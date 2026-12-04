@@ -752,12 +752,34 @@ class FakeRelay:
         return 200, json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}).encode()
 
 
-def make_relay(poster, armed=True, allow_network=True):
+# W62 C1 (relay I9): a reduction bundle is proven from its signed bytes by the relay's built-in rules over the contracts the
+# executor is configured with (reduction_targets); the owner's (to, selector) reduction_allowlist is only an optional extra
+REDUCTION_TARGETS = {"pools": (POOL,), "position_managers": (NPM,), "tokens": (TOKEN,)}
+REDUCTION_ALLOWLIST = ((POOL, "0x573ade81"), (POOL, "0x69328dec"), (TOKEN, X.SEL_APPROVE), (NPM, X.SEL_DECREASE_LIQUIDITY),
+                       (NPM, X.SEL_COLLECT))
+
+
+def make_relay(poster, armed=True, allow_network=True, reduction_allowlist=None, reduction_targets=REDUCTION_TARGETS):
     return relay_mod.EvmPrivateRelayTransport(chain="ethereum", relay_url=FLASHBOTS, balance_rpc_url=f"https://{RPC_HOST}/v1",
                                               sender_address=SENDER, min_gas_balance_wei=10 ** 17,
                                               balance_rpc_allowed_hosts=[RPC_HOST], auth_signer=lambda body: FB_SIG,
                                               env={"APEX_EVM_PRIVATE_RELAY_LIVE_ARMED": "1"} if armed else {},
-                                              allow_network=allow_network, poster=poster)
+                                              allow_network=allow_network, poster=poster, reduction_allowlist=reduction_allowlist,
+                                              reduction_targets=reduction_targets)
+
+
+def _word(v):
+    return format(int(v, 16) if isinstance(v, str) else v, "064x")
+
+
+def repay_data(amount=2500 * 10 ** 6, on_behalf=None, asset=None):
+    """Aave v3 repay(asset, amount, rateMode=2, onBehalfOf): onBehalfOf is the signer for a proven reduction (relay I9)."""
+    return "0x573ade81" + _word(asset or TOKEN) + _word(amount) + _word(2) + _word(on_behalf or SENDER)
+
+
+def withdraw_data(amount=10 ** 8, to=None, asset=None):
+    """Aave v3 withdraw(asset, amount, to): `to` is the signer for a proven reduction (relay I9)."""
+    return "0x69328dec" + _word(asset or TOKEN) + _word(amount) + _word(to or SENDER)
 
 
 class Signer:
@@ -930,7 +952,7 @@ def test_stage7_disarmed_or_halted_refuses_openings(tmp_path):
 
 def deleverage_plan(**kw):
     base = dict(action="REPAY", amount_usd="2500", intent_key="hf-guard-1",
-                txs=(approve(2500 * 10 ** 6, nonce=10), tx(data="0x573ade81" + "00" * 128, nonce=11)), window=WINDOW)
+                txs=(approve(2500 * 10 ** 6, nonce=10), tx(data=repay_data(), nonce=11)), window=WINDOW)
     base.update(kw)
     return X.DeleveragePlan(**base)
 
@@ -974,7 +996,7 @@ def test_stage7_deleverage_plan_with_forbidden_calldata_is_never_signed(tmp_path
 def test_stage7_reduction_eth_call_failure_is_a_warning_not_a_block(tmp_path):
     ex, rail, relay, poster, signer, sim, _ = stage7(tmp_path, sim="fail", armed=False, relay_armed=False)
     r = ex.execute_reduction({"action": "WITHDRAW", "protocol": "aave_v3", "contract": POOL, "intent_key": "wd-1",
-                              "amount_usd": "100"}, [tx(data="0x69328dec" + "00" * 96)], WINDOW)
+                              "amount_usd": "100"}, [tx(data=withdraw_data())], WINDOW)
     assert r.status == relay_mod.STATE_SENT and any(w.startswith("ETH_CALL_SIMULATION_NOT_OK") for w in r.warnings)
     r = ex.execute_reduction({"action": "WITHDRAW", "protocol": "aave_v3", "contract": POOL, "amount_usd": "100"},
                              [tx(nonce=30)], WINDOW)
@@ -1034,7 +1056,7 @@ def test_w62_a2_deleverage_without_a_valid_intent_key_is_refused_never_keyed_per
     r1 = ex.check_and_deleverage(tele, deleverage_plan(intent_key=bad))
     assert r1.status == "DELEVERAGE_INTENT_KEY_REQUIRED" and r1.reasons == ("INTENT_KEY_INVALID",), r1
     assert "HF_TELEMETRY_TIME_MISSING" in r1.triggered_by and ex.halted()   # HALT still latched: no new risk
-    other = (approve(2500 * 10 ** 6, nonce=12), tx(data="0x573ade81" + "00" * 128, nonce=13))
+    other = (approve(2500 * 10 ** 6, nonce=12), tx(data=repay_data(), nonce=13))
     r2 = ex.check_and_deleverage(tele, deleverage_plan(intent_key=bad, txs=other, window=_blk(1)))
     assert r2.status == "DELEVERAGE_INTENT_KEY_REQUIRED"
     assert signer.signed == [] and "eth_sendBundle" not in poster.calls and "eth_callBundle" not in poster.calls
@@ -1073,7 +1095,7 @@ def test_w62_a2_expired_deleverage_retries_only_with_its_own_nonces_and_survives
     assert r1.status == relay_mod.STATE_SENT and r1.transport_result["nonces"] == [10, 11]
     assert r1.transport_result["max_timestamp"] == WINDOW.max_timestamp and len(r1.transport_result["tx_hashes"]) == 2
     chain.head, chain.nonce = WINDOW.target_block + X.EXPIRY_CONFIRMATIONS, 10   # confirmed past, nonce unspent, no receipts
-    other_nonces = (approve(2500 * 10 ** 6, nonce=12), tx(data="0x573ade81" + "00" * 128, nonce=13))
+    other_nonces = (approve(2500 * 10 ** 6, nonce=12), tx(data=repay_data(), nonce=13))
     r2 = ex.check_and_deleverage(tele, deleverage_plan(txs=other_nonces, window=_blk(2)))
     assert r2.status == "DELEVERAGE_RETRY_NONCE_MISMATCH" and r2.reasons == ("EXPIRED_ATTEMPT_NONCES:10,11",)
     assert len(signer.signed) == 2 and poster.calls.count("eth_sendBundle") == 1
@@ -1157,7 +1179,7 @@ def test_w62_a2_at_most_one_deleverage_attempt_can_ever_land(tmp_path):
         r = ex.check_and_deleverage(tele, deleverage_plan(window=_blk(2 * i)))
         assert r.status == relay_mod.STATE_SENT, (i, r)
         keys.append(r.decision.intent["intent_key"])
-        bump = (approve(2500 * 10 ** 6, nonce=20 + i), tx(data="0x573ade81" + "00" * 128, nonce=21 + i))
+        bump = (approve(2500 * 10 ** 6, nonce=20 + i), tx(data=repay_data(), nonce=21 + i))
         chain.head = WINDOW.target_block + 2 * i + X.EXPIRY_CONFIRMATIONS  # that bundle's block passed (confirmed) without it
         assert ex.check_and_deleverage(tele, deleverage_plan(txs=bump, window=_blk(2 * i + 1))).status == \
             "DELEVERAGE_RETRY_NONCE_MISMATCH"
@@ -1181,15 +1203,15 @@ def test_w62_a2_expired_retry_pins_nonce_to_and_selector_per_slot(tmp_path):
     tele = X.HealthTelemetry("aave_v3", POOL, D("1.21"), NOW)
     assert ex.check_and_deleverage(tele, deleverage_plan()).status == relay_mod.STATE_SENT
     chain.head = WINDOW.target_block + X.EXPIRY_CONFIRMATIONS
-    swapped = (tx(data="0x573ade81" + "00" * 128, nonce=10), approve(2500 * 10 ** 6, nonce=11))
-    retarget = (approve(2500 * 10 ** 6, nonce=10), tx(data="0x573ade81" + "00" * 128, nonce=11, to=TOKEN))
+    swapped = (tx(data=repay_data(), nonce=10), approve(2500 * 10 ** 6, nonce=11))
+    retarget = (approve(2500 * 10 ** 6, nonce=10), tx(data=repay_data(), nonce=11, to=TOKEN))
     for i, txs in enumerate((swapped, retarget)):
         r = ex.check_and_deleverage(tele, deleverage_plan(txs=txs, window=_blk(2 + i)))
         assert r.status == "DELEVERAGE_RETRY_NONCE_MISMATCH" and r.reasons == ("EXPIRED_ATTEMPT_NONCES:10,11",), (i, r)
     assert len(signer.signed) == 2 and poster.calls.count("eth_sendBundle") == 1
     assert _expired_rows(rail)[0]["slots"] == [[10, TOKEN.lower(), X.SEL_APPROVE], [11, POOL.lower(), "0x573ade81"]]
     # a different amount in the same slots is allowed (the repay can be re-sized), and lands only at nonces 10 / 11
-    resized = (approve(2400 * 10 ** 6, nonce=10), tx(data="0x573ade81" + "11" * 128, nonce=11))
+    resized = (approve(2400 * 10 ** 6, nonce=10), tx(data=repay_data(amount=2400 * 10 ** 6), nonce=11))
     r = ex.check_and_deleverage(tele, deleverage_plan(txs=resized, amount_usd="2400", window=_blk(4)))
     assert r.status == relay_mod.STATE_SENT and r.decision.intent["intent_key"] == "hf-guard-1.r1", r
     assert [t.nonce for t in signer.signed] == [10, 11, 10, 11]

@@ -64,7 +64,11 @@ INVARIANTS
       PAYLOAD_NOTIONAL_UNVERIFIABLE) to be within the intent's notional plus its slippage allowance and, in the canary, the caps.
   W3  Reductions (reduce_only True), HALT and FLATTEN are never blocked by canary caps, order counts, arming flags or halt latches, and
       a position-holding bundle rail's transport is never latched by a halt (its unwind uses risk_reducing=True). A payload builder can
-      never turn a reduction into an opening and an unwind provider can only send reduce-only orders.
+      never turn a reduction into an opening and an unwind provider can only send reduce-only orders. On a bundle rail the relay waives
+      arming / halts only for a PROVEN reduction (onchain_relay_transports I9, W62 C1): EVM bundles prove it from their bytes (built-in
+      reduction rules over the transport's reduction_targets); for a Jito / Sui rail with an unwind provider the handler claims the
+      transport's one-time reduction minter at construction (a claim that fails refuses the wiring) and mints a proof ONLY inside
+      reduce() and flatten(). Anything else (an opening, a reduce-only order through submit()) is judged by the relay as an opening.
   W4  The canary counts every opening that reached a transport (refused or not) against its DURABLE order count and session notional
       (the larger of the intent's and the payload's notional), reserved under the OS lock before the send, so neither a refusal nor a
       restart can retry past the caps. MicroCanaryPolicy refuses a per-order cap above $50 or at / below $0, any non-Decimal, NaN,
@@ -703,6 +707,13 @@ class MainnetRailHandler:
         self._open_orders: Dict[str, Dict[str, Any]] = {}   # opening cloid -> venue, symbol, intent (cancelled by flatten)
         self._bundles: Dict[str, str] = {}
         self.last_flatten: Optional[Dict[str, Any]] = None
+        self._minter: Any = None                  # W3 / relay I9: Jito / Sui unwind proofs, minted only in reduce() and flatten()
+        if self.style == STYLE_BUNDLE and binding.unwind_orders is not None                 and not getattr(binding.transport, "REDUCTION_PROOF_FROM_BYTES", True):
+            try:
+                self._minter = binding.transport.claim_reduction_minter()
+            except Exception as exc:              # claimed elsewhere: this handler could never prove its unwind
+                raise MainnetWiringError("REDUCTION_MINTER_UNAVAILABLE",
+                                         f"{self.rail_id}: {getattr(exc, 'code', type(exc).__name__)}") from None
         self._mismatch = (frozenset({OUTCOME_REJECTED, OUTCOME_UNCONFIRMED, OUTCOME_UNSETTLED}
                                     | ({OUTCOME_PARTIAL} if policy.halt_on_partial_fill else set()))
                           if mode == MODE_LIVE_MAINNET_CANARY else frozenset({OUTCOME_UNCONFIRMED}))
@@ -963,7 +974,8 @@ class MainnetRailHandler:
             self.outcomes[o["intent_id"]] = rec
         return rec
 
-    def _dispatch(self, payload: Any, intent_id: str, *, reduce_only: bool, ordered: Optional[Decimal]) -> Tuple[str, str]:
+    def _dispatch(self, payload: Any, intent_id: str, *, reduce_only: bool, ordered: Optional[Decimal],
+                  prove: bool = False) -> Tuple[str, str]:
         """The one place a transport's send path is called. Never raises."""
         try:
             if self.style == STYLE_SUBMIT:
@@ -972,10 +984,16 @@ class MainnetRailHandler:
                 return _classify_ack(self.transport.send(dict(payload)), self.style, ordered)
             with self._state_lock:
                 self._bundles[intent_id] = payload
-            sim = self.transport.simulate(payload, risk_reducing=reduce_only)
+            proof = {}
+            if prove and reduce_only and self._minter is not None:
+                try:                                      # unproven (raised): the relay judges it as an opening (I9)
+                    proof = {"reduction_proof": self._minter.mint(payload)}
+                except Exception:
+                    proof = {}
+            sim = self.transport.simulate(payload, risk_reducing=reduce_only, **proof)
             if not sim.ok:
                 return OUTCOME_REJECTED, _clean(f"SIMULATION:{sim.status}:{sim.code}", 96)
-            res = self.transport.send(payload, risk_reducing=reduce_only)
+            res = self.transport.send(payload, risk_reducing=reduce_only, **proof)
             if res.status == "SENT":
                 return OUTCOME_ACCEPTED, _clean(f"SENT:{res.code}", 96)
             if res.status == "SEND_UNCONFIRMED":
@@ -984,7 +1002,7 @@ class MainnetRailHandler:
         except Exception as exc:                          # the outcome is unknown: the venue may hold it
             return OUTCOME_UNCONFIRMED, f"TRANSPORT_RAISED:{type(exc).__name__}"
 
-    def _send(self, o: Dict[str, Any], *, path: str) -> Dict[str, Any]:
+    def _send(self, o: Dict[str, Any], *, path: str, prove: bool = False) -> Dict[str, Any]:
         """Prepare, durably reserve the canary budget (openings), dispatch once, classify, react to a mismatch. Never raises."""
         payload, cloid, notional, refusal = self._prepare(o)
         if refusal:
@@ -1003,7 +1021,8 @@ class MainnetRailHandler:
             self._sent_cloids.add(cloid)
             if not o["reduce_only"] and self.style != STYLE_BUNDLE and isinstance(payload, Mapping):
                 self._open_orders[cloid] = {"venue": payload.get("venue"), "symbol": payload.get("symbol"), "intent_id": o["intent_id"]}
-        outcome, status = self._dispatch(payload, o["intent_id"], reduce_only=o["reduce_only"], ordered=self._ordered_size(payload))
+        outcome, status = self._dispatch(payload, o["intent_id"], reduce_only=o["reduce_only"], ordered=self._ordered_size(payload),
+                                         prove=prove)
         rec = self._record(o, outcome, [status], sent=True, path=path, payload_notional=notional, cloid=cloid)
         self._react(outcome, status, path)
         return rec
@@ -1049,7 +1068,7 @@ class MainnetRailHandler:
                 return {"sent": False, "rail_outcome": OUTCOME_BLOCKED, "detail": [exc.code]}
             if not o["reduce_only"]:
                 raise MainnetWiringError("REDUCE_PATH_TAKES_REDUCE_ONLY_ONLY", self.rail_id)
-            return self._send(o, path="REDUCE_ONLY")
+            return self._send(o, path="REDUCE_ONLY", prove=True)
 
     def halt(self, reason: str) -> Dict[str, Any]:
         """Latches this rail in memory and on disk (RAIL_HALT_<rail>, first reason kept, W7) and disarms the transport's openings. A
@@ -1142,7 +1161,7 @@ class MainnetRailHandler:
                         report["errors"].append(f"UNWIND_ORDER_REFUSED:{getattr(exc, 'code', type(exc).__name__)}")
                         continue
                     if self.mode in LIVE_MODES:
-                        report["unwind"].append(self._send(o, path="FLATTEN"))
+                        report["unwind"].append(self._send(o, path="FLATTEN", prove=True))
                     else:
                         report["unwind"].append({"intent_id": o["intent_id"], "rail_outcome": "PAPER_NOT_SENT"})
             elif self.rail_id not in POSITIONLESS_RAILS:

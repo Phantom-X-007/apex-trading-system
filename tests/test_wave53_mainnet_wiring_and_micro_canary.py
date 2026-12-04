@@ -51,9 +51,16 @@ RELAY_KEY = "0x" + "12" * 32                                         # test-only
 RELAY_ADDR = Account.from_key(RELAY_KEY).address.lower()
 
 
-def signed_evm_tx(nonce: int) -> str:
-    tx = {"type": 2, "chainId": 1, "nonce": nonce, "gas": 200_000, "to": "0xaAaAaAaaAaAaAaaAaAAAAAAAAaaaAaAaAaaAaaAa", "value": 0,
-          "data": b"", "maxFeePerGas": 30 * 10 ** 9, "maxPriorityFeePerGas": 10 ** 9}
+EVM_TARGET = "0xaAaAaAaaAaAaAaaAaAAAAAAAAaaaAaAaAaaAaaAa"
+REPAY_SELECTOR = "0x573ade81"
+REDUCTION_TARGETS = {"pools": [EVM_TARGET]}                             # W62 C1 (relay I9): reductions proven from the signed bytes
+
+
+def signed_evm_tx(nonce: int, *, reduction: bool = False) -> str:
+    repay = [int("c3" * 20, 16), 1, 2, int(RELAY_ADDR, 16)]                # repay(asset, 1, rateMode 2, onBehalfOf = us)
+    data = bytes.fromhex(REPAY_SELECTOR[2:]) + b"".join(v.to_bytes(32, "big") for v in repay) if reduction else b""
+    tx = {"type": 2, "chainId": 1, "nonce": nonce, "gas": 200_000, "to": EVM_TARGET, "value": 0,
+          "data": data, "maxFeePerGas": 30 * 10 ** 9, "maxPriorityFeePerGas": 10 ** 9}
     return "0x" + Account.sign_transaction(tx, RELAY_KEY).raw_transaction.hex().removeprefix("0x")
 CEX_KEY = "w53-dry-run-key-0001"
 CEX_SECRET = "w53-dry-run-secret-not-a-credential"
@@ -334,7 +341,8 @@ def _tag(o):
 def evm_builder(t):
     def build(o):
         n = _tag(o)
-        return t.build_bundle([signed_evm_tx(n)], target_block=100 + n % 1000, min_timestamp=0, max_timestamp=60).bundle_id
+        return t.build_bundle([signed_evm_tx(n, reduction=o["reduce_only"])], target_block=100 + n % 1000, min_timestamp=0,
+                              max_timestamp=60).bundle_id
     return build
 
 
@@ -365,7 +373,8 @@ def wire(tmp_path, env, *, mode=W.MODE_LIVE_MAINNET_CANARY, unwind=True, policy=
     fx.evm = FakeRelay(EVM_OK)
     fx.evm_t = R.EvmPrivateRelayTransport(chain="ethereum", relay_url=FLASHBOTS, balance_rpc_url=EVM_RPC, sender_address=RELAY_ADDR,
                                           min_gas_balance_wei=10 ** 17, balance_rpc_allowed_hosts=[EVM_RPC_HOST],
-                                          auth_signer=lambda body: FB_SIG, env=env, allow_network=True, poster=fx.evm)
+                                          auth_signer=lambda body: FB_SIG, env=env, allow_network=True, poster=fx.evm,
+                                          reduction_targets=REDUCTION_TARGETS)
     fx.jito = FakeRelay(JITO_OK)
     fx.jito_t = R.SolanaJitoBundleTransport(block_engine_url=JITO_FRA, simulation_rpc_url=SOL_RPC, simulation_allowed_hosts=[SOL_RPC_HOST],
                                             fee_payer=FEE_PAYER, max_tip_lamports=100_000, min_balance_lamports=5_000_000, env=env,
@@ -1292,7 +1301,7 @@ class _Rail:
 def _evm(env=None, poster=None, allow_network=False, **kw):
     params = dict(chain="ethereum", relay_url=FLASHBOTS, balance_rpc_url=EVM_RPC, sender_address=RELAY_ADDR, min_gas_balance_wei=10 ** 17,
                   balance_rpc_allowed_hosts=[EVM_RPC_HOST], auth_signer=lambda body: FB_SIG, env={} if env is None else env,
-                  allow_network=allow_network, poster=poster)
+                  allow_network=allow_network, poster=poster, reduction_targets=REDUCTION_TARGETS)
     params.update(kw)
     return R.EvmPrivateRelayTransport(**params)
 
@@ -1368,13 +1377,13 @@ def test_review_p0_2_relay_risk_reduction_needs_only_allow_network():
     t.halt("drill")
     opening = t.build_bundle([signed_evm_tx(1)], target_block=100, min_timestamp=0, max_timestamp=60)
     assert t.simulate(opening.bundle_id).code == "HALTED" and relay.calls == []
-    unwind = t.build_bundle([signed_evm_tx(2)], target_block=101, min_timestamp=0, max_timestamp=60)
+    unwind = t.build_bundle([signed_evm_tx(2, reduction=True)], target_block=101, min_timestamp=0, max_timestamp=60)
     assert t.simulate(unwind.bundle_id, risk_reducing=True).status == "SIMULATED_OK"
     assert t.send(unwind.bundle_id, risk_reducing=True).status == "SENT"
     assert t.cancel(unwind.bundle_id, "drill").code == "CANCELLED_LOCAL_AND_REMOTE"      # remote cancel without arming
     assert relay.methods() == ["eth_callBundle", "eth_getBalance", "eth_sendBundle", "eth_cancelBundle"]
     offline = _evm(env={}, poster=FakeRelay(EVM_OK), allow_network=False)
-    b = offline.build_bundle([signed_evm_tx(3)], target_block=102, min_timestamp=0, max_timestamp=60)
+    b = offline.build_bundle([signed_evm_tx(3, reduction=True)], target_block=102, min_timestamp=0, max_timestamp=60)
     assert offline.simulate(b.bundle_id, risk_reducing=True).code == "NETWORK_NOT_ALLOWED"
     with pytest.raises(R.TransportBlocked):
         t.simulate(unwind.bundle_id, risk_reducing="yes")

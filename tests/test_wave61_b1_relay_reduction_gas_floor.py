@@ -5,19 +5,48 @@ A risk-reducing send (health-factor deleverage, unwind) must never be blocked by
   * balance unreadable          -> sent, gas_floor.floor_waived_for_reduction == "BALANCE_UNVERIFIED"
   * balance below the bundle's own cost (EVM simulated gasFees, Jito tip, Sui gas budget) -> REDUCTION_UNFUNDABLE (cannot land)
 Openings keep the fail-closed GAS_FLOOR_BREACH / GAS_FLOOR_UNVERIFIED refusals exactly. Every call goes to an injected fake poster.
+W62 C1: the waiver needs a PROVEN reduction (I9): EVM bundles here call an allowlisted (to, selector); Jito / Sui sends carry a
+ReductionProof minted by the transport's one-time minter.
 """
 from __future__ import annotations
 
+import weakref
+
 import pytest
+from eth_account import Account
 
 from apex.live import onchain_relay_transports as T
-from tests.test_wave52_onchain_relay_and_fleet_launcher import (EVM_ARMED, JITO_ARMED, SUI_ARMED, SUI_SIG, SUI_TX, TX_1559,
-                                                                FakeRelay, evm, evm_ok_answers, jito, jito_ok_answers, sol_b64,
-                                                                sui, sui_answers)
-from tests.test_wave60_b2_multibuilder_and_v3_deploy import BUILDERS, HostRelay, evm_answers, evm_build, evm_fanout
+from tests.test_wave52_onchain_relay_and_fleet_launcher import (EVM_ARMED, JITO_ARMED, SUI_ARMED, SUI_SIG, SUI_TX, FakeRelay,
+                                                                evm, evm_ok_answers, jito, jito_ok_answers, sol_b64, sui,
+                                                                sui_answers)
+from tests.test_wave52_onchain_relay_and_fleet_launcher import SENDER_KEY
+from tests.test_wave60_b2_multibuilder_and_v3_deploy import BUILDERS, HostRelay, evm_answers, evm_fanout
 
 FEES = 10 ** 15                       # simulated gasFees in the EVM fixtures (GAS_FEES_WEI)
 EVM_FLOOR = 10 ** 17                  # min_gas_balance_wei in the evm() / evm_fanout() fixtures
+REDUCE_TARGET = "0xaAaAaAaaAaAaAaaAaAAAAAAAAaaaAaAaAaaAaaAa"
+REDUCE_SELECTOR = "0x573ade81"        # Aave repay(address,uint256,uint256,address)
+REDUCTION_TARGETS = {"pools": [REDUCE_TARGET]}   # W62 C1: the relay proves the repay from its bytes against these pools (I9)
+_ME = Account.from_key(SENDER_KEY).address.lower()
+
+
+def reduction_tx(nonce=0):
+    """A signed tx of ours: repay(asset, 1, 2, onBehalfOf=us) to a reduction-target pool, a PROVEN reduction (I9)."""
+    args = b"".join(int(v, 16).to_bytes(32, "big") if isinstance(v, str) else v.to_bytes(32, "big") for v in ("0x" + "c3" * 20, 1, 2, _ME))
+    tx = {"type": 2, "chainId": 1, "nonce": nonce, "gas": 200_000, "to": REDUCE_TARGET, "value": 0,
+          "data": bytes.fromhex(REDUCE_SELECTOR[2:]) + args, "maxFeePerGas": 30 * 10 ** 9, "maxPriorityFeePerGas": 10 ** 9}
+    return "0x" + Account.sign_transaction(tx, SENDER_KEY).raw_transaction.hex().removeprefix("0x")
+
+
+TX_1559 = reduction_tx(0)
+_MINTERS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def proof(t, bundle_id):
+    """A ReductionProof for this Jito / Sui transport (its one minter claimed once, as the executor owning the unwind would)."""
+    if t not in _MINTERS:
+        _MINTERS[t] = t.claim_reduction_minter()
+    return _MINTERS[t].mint(bundle_id)
 
 
 def _balance_failures():
@@ -35,7 +64,7 @@ BALANCE_FAILURES = _balance_failures()
 
 def _evm_ready(answers):
     relay = FakeRelay(answers)
-    t = evm(env=EVM_ARMED, poster=relay, allow_network=True)
+    t = evm(env=EVM_ARMED, poster=relay, allow_network=True, reduction_targets=REDUCTION_TARGETS)
     b = t.build_bundle([TX_1559], target_block=100, min_timestamp=0, max_timestamp=60)
     assert t.simulate(b.bundle_id).status == "SIMULATED_OK"
     return relay, t, b
@@ -103,7 +132,7 @@ def _jito_ready(answers):
 def test_jito_reduction_below_floor_or_unreadable_is_sent_opening_refused():
     relay, t, b = _jito_ready(jito_ok_answers(balance=1_000_000))                # tip covered, under the 5_000_000 floor
     assert t.send(b.bundle_id).code == "GAS_FLOOR_BREACH" and "sendBundle" not in relay.methods()
-    red = t.send(b.bundle_id, risk_reducing=True)
+    red = t.send(b.bundle_id, risk_reducing=True, reduction_proof=proof(t, b.bundle_id))
     assert (red.status, red.code) == ("SENT", "BLOCK_ENGINE_ACCEPTED")
     assert red.detail["gas_floor"]["floor_waived_for_reduction"] == "BELOW_FLOOR"
 
@@ -111,13 +140,13 @@ def test_jito_reduction_below_floor_or_unreadable_is_sent_opening_refused():
     answers["getBalance"] = ConnectionResetError("reset")
     relay2, t2, b2 = _jito_ready(answers)
     assert t2.send(b2.bundle_id).code == "GAS_FLOOR_UNVERIFIED"
-    red2 = t2.send(b2.bundle_id, risk_reducing=True)
+    red2 = t2.send(b2.bundle_id, risk_reducing=True, reduction_proof=proof(t2, b2.bundle_id))
     assert red2.status == "SENT" and red2.detail["gas_floor"]["floor_waived_for_reduction"] == "BALANCE_UNVERIFIED"
 
 
 def test_jito_reduction_below_its_own_tip_is_refused():
     relay, t, b = _jito_ready(jito_ok_answers(balance=9_999))
-    red = t.send(b.bundle_id, risk_reducing=True)
+    red = t.send(b.bundle_id, risk_reducing=True, reduction_proof=proof(t, b.bundle_id))
     assert (red.status, red.code) == ("BLOCKED", "REDUCTION_UNFUNDABLE") and "sendBundle" not in relay.methods()
     assert t.send(b.bundle_id).code == "GAS_FLOOR_BREACH"
 
@@ -136,7 +165,7 @@ def test_sui_reduction_below_floor_or_unreadable_is_sent_opening_refused():
     answers["suix_getBalance"] = {"totalBalance": "50000000"}                  # budget covered, under the 100_000_000 floor
     relay, t, p = _sui_ready(answers)
     assert t.send(p.bundle_id).code == "GAS_FLOOR_BREACH" and "sui_executeTransactionBlock" not in relay.methods()
-    red = t.send(p.bundle_id, risk_reducing=True)
+    red = t.send(p.bundle_id, risk_reducing=True, reduction_proof=proof(t, p.bundle_id))
     assert (red.status, red.code) == ("SENT", "EXECUTED_SUCCESS")
     assert red.detail["gas_floor"]["floor_waived_for_reduction"] == "BELOW_FLOOR"
 
@@ -144,7 +173,7 @@ def test_sui_reduction_below_floor_or_unreadable_is_sent_opening_refused():
     answers2["suix_getBalance"] = {"totalBalance": "NaN"}
     relay2, t2, p2 = _sui_ready(answers2)
     assert t2.send(p2.bundle_id).code == "GAS_FLOOR_UNVERIFIED"
-    red2 = t2.send(p2.bundle_id, risk_reducing=True)
+    red2 = t2.send(p2.bundle_id, risk_reducing=True, reduction_proof=proof(t2, p2.bundle_id))
     assert red2.status == "SENT" and red2.detail["gas_floor"]["floor_waived_for_reduction"] == "BALANCE_UNVERIFIED"
 
 
@@ -152,7 +181,7 @@ def test_sui_reduction_below_its_own_gas_budget_is_refused():
     answers = sui_answers()
     answers["suix_getBalance"] = {"totalBalance": "9999999"}
     relay, t, p = _sui_ready(answers)
-    red = t.send(p.bundle_id, risk_reducing=True)
+    red = t.send(p.bundle_id, risk_reducing=True, reduction_proof=proof(t, p.bundle_id))
     assert (red.status, red.code) == ("BLOCKED", "REDUCTION_UNFUNDABLE")
     assert "sui_executeTransactionBlock" not in relay.methods()
     assert t.send(p.bundle_id).code == "GAS_FLOOR_BREACH"
@@ -163,8 +192,8 @@ def _fan_ready(tmp_path, balance_answer):
     answers = evm_answers()
     answers["eth_getBalance"] = balance_answer
     relay = HostRelay(answers)
-    fan = evm_fanout(relay, tmp_path)
-    b = evm_build(fan)
+    fan = evm_fanout(relay, tmp_path, reduction_targets=REDUCTION_TARGETS)
+    b = fan.build_bundle([TX_1559], target_block=20_000_000, min_timestamp=0, max_timestamp=60)
     assert fan.simulate(b.bundle_id).status == "SIMULATED_OK"
     return relay, fan, b
 
