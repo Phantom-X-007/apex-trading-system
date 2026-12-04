@@ -372,11 +372,11 @@ def test_a_team_link_opened_in_the_owners_browser_keeps_the_owner_cookie(server,
     _, _, vtok = phones
     owner_ck = {"Cookie": f"{S.COOKIE}={TOKEN}"}
     for path, where in (("/?t=", "/?preview=investor"), ("/v2/?t=", "/v2/?preview=investor"),
-                        ("/?classic=1&t=", "/?classic=1&preview=investor")):
+                        ("/?classic=1&t=", "/?preview=investor")):              # W63 E2: the preview lives in the unified terminal
         code, _, h = _req(server, path + vtok, headers=owner_ck)
         assert code == 303 and h.get("Set-Cookie") is None and h["Location"] == where
     code, body, _ = _req(server, "/?preview=investor", headers=owner_ck)       # the read-only view of that link, the owner's cookie kept
-    assert code == 200 and b"viewer" in body
+    assert code == 200 and b'<meta name="apex-preview" content="investor">' in body and b'<meta name="apex-role" content="owner">' in body
     code, out, _ = _req(server, "/api/control", "POST", HALT, {**owner_ck, **OWNER_POST})
     assert code == 200 and json.loads(out)["ok"]                                # the kill switch still works in that browser
     assert any(e.get("action") == "viewer_link.owner_session_kept" for e in C.audit_tail(50))

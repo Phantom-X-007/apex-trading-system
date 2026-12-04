@@ -379,7 +379,8 @@ def test_direct_loopback_http_stays_non_secure_and_tailscale_header_cannot_be_sp
         assert code == 303 and hdrs.get("Set-Cookie") is None and hdrs.get("Location") == want_loc
     code, body, _ = _req(server, "/v2/?preview=investor&edition=terminal", headers=owner_ck)
     html_doc = body.decode("utf-8")
-    assert code == 200 and '<meta name="apex-role" content="viewer">' in html_doc
+    assert code == 200 and '<meta name="apex-role" content="owner">' in html_doc         # W63 E2: the owner's page in preview mode
+    assert '<meta name="apex-preview" content="investor">' in html_doc
     assert '<meta name="apex-edition-lock" content="terminal">' in html_doc
     assert '<body data-edition="terminal" data-edition-lock="terminal">' in html_doc
 
