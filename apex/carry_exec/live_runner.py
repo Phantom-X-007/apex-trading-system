@@ -37,16 +37,29 @@ Invariants
      openings only (engine.open_blockers), never engine.desired_qty's trims.
   R4 no opening before a clean boot reconciliation; no opening clip above the posture's clip cap (CapGuardLeg, defense in depth).
   R5 the status file holds no key, secret or account address: names only, and every value of a gate.ENV_KEYS variable is scrubbed.
+  R6 a journal that cannot be written (journal_fault: disk full, quota, I/O error, read-only volume, a file held open) never stops the
+     runner and never lets an order add exposure: the run drops to JOURNAL-LESS REDUCE-ONLY (flags.reduce_only; CapGuardLeg refuses any
+     Binance buy or HL sell), so margin defense (RED/BLACK), FLATTEN, funding stops and re-hedge reductions still go. The unwritten
+     records wait in memory, in order, and are written first by the next write that succeeds (each pass probes); then a
+     JOURNAL_RESUMED event lands and the reduce-only drop lifts. One alert line when it drops, one when it resumes; status "journal".
+     Any other OSError (a missing folder, a bad handle: a bug) still stops the run.
 Failure modes
   crash      the journal is fsync'd before every send (executor); a restart replays it, looks up every unanswered client id, and boots
              through reconcile_on_boot again. Disconnect or stale book: the engine prices no order off a stale book (engine.fresh).
   partial    the engine hedges or unwinds the excess leg of a partial fill (engine._resolve); the boot check skips coins still pending.
-  telemetry  a status write that fails is logged and the pass goes on (it is a view); a journal write that fails stops the run.
+  telemetry  a status write or a lock heartbeat that fails is logged once and the pass goes on (it is a view).
+  disk full  journal-less reduce-only (R6). The in-memory book stays exact and its client ids are never re-sent in this process. A crash
+             before the backlog is written restarts from an older journal: the boot check finds the drift (HALT; an empty HALT file
+             when even that cannot be written) and every reduction it sizes off the older, larger book is bounded at the venue: an
+             HL buy is reduce-only (it can never flip the short), a Binance sell is capped by the coins held above the baseline
+             (engine.bn_sellable) and by the venue's own balance check, and a re-derived client id the venue has already seen is
+             refused there. A restart on a still-full disk starts journal-less as well (the state lock's directory entry suffices).
 """
 from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import errno
 import json
 import os
 import sys
@@ -84,6 +97,9 @@ GLOBAL_HALT = "GLOBAL_HALT"
 SHADOW_JOURNAL = "shadow_decisions.jsonl"
 DEFAULT_STATE_DIRS = {PAPER_SHADOW: Path("state/carry_live/paper"), LIVE_MAINNET_CANARY: Path("state/carry_live/production"),
                       LIVE_MAINNET_FULL: Path("state/carry_live/production")}
+JOURNAL_FAULT_ERRNOS = frozenset(n for n in (errno.ENOSPC, getattr(errno, "EDQUOT", None), errno.EIO, errno.EROFS, errno.EFBIG)
+                                  if n is not None)
+JOURNAL_FAULT_WINERRORS = frozenset({112, 39, 32, 33})   # disk full, handle disk full, sharing / lock violation (a file held open)
 BOOT_DEFAULT_STEP = Decimal("1e-8")             # the boot check's tolerance when a venue's lot step cannot be read
 REDACTED = "[REDACTED]"
 _MIN_SECRET_LEN = 6
@@ -339,7 +355,38 @@ def write_status(path: Path, doc: Mapping[str, Any], env: Mapping[str, str]) -> 
     return out
 
 
+def journal_fault(e: BaseException) -> bool:
+    """A state-folder write refused by the volume (R6), not by a bug: disk full, quota, I/O error, read-only, a file held open."""
+    return isinstance(e, OSError) and (getattr(e, "winerror", None) in JOURNAL_FAULT_WINERRORS or e.errno in JOURNAL_FAULT_ERRNOS)
+
+
 # ------------------------------------------------------------------------------------------------ the executor, with the runner's flags
+class _RunnerLock(X.StateLock):
+    """The state lock, tolerant of a full volume: a heartbeat that cannot be written is logged once (the lock is still held; another
+    start takes it over only after lock_stale_ms), and a lock whose file was created but whose heartbeat could not be written is held."""
+    runner: Optional["CarryLiveRunner"] = None
+
+    def acquire(self) -> None:
+        try:
+            super().acquire()
+        except OSError as e:
+            if self.runner is None or not journal_fault(e) or not self.path.exists():
+                raise
+            self.held = True                               # the O_EXCL directory entry is ours; only its heartbeat bytes are missing
+            self.runner._state_fault("state lock", e)
+
+    def beat(self) -> None:
+        try:
+            super().beat()
+        except OSError as e:
+            if self.runner is None or not journal_fault(e):
+                raise
+            self.runner._state_fault("state lock heartbeat", e)
+        else:
+            if self.runner is not None:
+                self.runner._state_ok("state lock heartbeat")
+
+
 class _RunnerExecutor(X.PairExecutor):
     runner: Optional["CarryLiveRunner"] = None
 
@@ -349,7 +396,21 @@ class _RunnerExecutor(X.PairExecutor):
         if r is None:
             return fl
         return E.Flags(halt=fl.halt or r.global_halt(), flatten=fl.flatten,
-                       reduce_only=fl.reduce_only or r.posture.reduce_only or not r.boot.ok)
+                       reduce_only=fl.reduce_only or r.posture.reduce_only or not r.boot.ok or r.journal_down is not None)
+
+    def _journal(self, rec: Mapping[str, Any], sync: bool = True) -> None:
+        if self.runner is None:
+            super()._journal(rec, sync)
+        else:
+            self.runner.journal_append(rec, sync)
+
+    def write_status(self, *a, **kw) -> None:
+        try:
+            super().write_status(*a, **kw)
+        except OSError as e:                               # status.json is a view
+            if self.runner is None or not journal_fault(e):
+                raise
+            self.runner._state_fault("executor status", e)
 
 
 # ------------------------------------------------------------------------------------------------ the runner
@@ -383,6 +444,11 @@ class CarryLiveRunner:
         self.ex = _RunnerExecutor(self.dir, self.cfg, rc, self.bn, self.hl, self._targets, wall_ms, mono_ms, sleep,
                                   grant=self.posture.grant, log=log, books=books)
         self.ex.runner = self
+        self.ex.lock = _RunnerLock(self.dir / ".lock", wall_ms, rc.lock_stale_ms)
+        self.ex.lock.runner = self
+        self.journal_down: Optional[Dict[str, Any]] = None   # R6: set while journal-less reduce-only
+        self._backlog: List[Dict[str, Any]] = []             # records not yet on disk, in order
+        self._faulted: set = set()                           # state writes already alerted (logged once until they work again)
         self.started = False
 
     # -- inputs
@@ -396,6 +462,8 @@ class CarryLiveRunner:
 
     def clip_guard(self, it: E.Intent) -> str:
         """Why this order may not leave (R4), or "". Only an opening lead is judged; everything that bounds risk passes."""
+        if self.journal_down is not None and (it.venue, it.side) in ((E.BN, E.BUY), (E.HL, E.SELL)):
+            return "journal down: journal-less reduce-only, nothing that adds exposure leaves"
         if it.kind != E.OPEN or it.role != E.LEAD:
             return ""
         if self.posture.reduce_only or (self.ex.grant is not None and self.ex.grant.reduce_only):
@@ -407,6 +475,61 @@ class CarryLiveRunner:
         if value > self.posture.clip_cap_usdc:
             return f"opening clip {value.quantize(Decimal('0.01'))} USDC above the {self.posture.clip_cap_usdc} USDC clip cap"
         return ""
+
+    # -- the journal (R6)
+    def journal_append(self, rec: Mapping[str, Any], sync: bool = True) -> None:
+        """The executor's journal line. On a journal fault the record waits in the backlog and the run goes journal-less reduce-only;
+        while down, every append first writes the backlog, in order, and the first full write lifts the drop."""
+        snap = json.loads(E.dumps(rec))
+        if self.journal_down is None:
+            try:
+                self.ex.journal.append(snap, sync=sync)
+                return
+            except OSError as e:
+                if not journal_fault(e):
+                    raise
+                self._backlog.append(snap)
+                self._journal_fault(e)
+                return
+        self._backlog.append(snap)
+        self.flush_journal()
+
+    def flush_journal(self) -> bool:
+        """Writes the backlog, oldest first, one durable line at a time. True when it is all on disk and the run is journaled again."""
+        if self.journal_down is None:
+            return True
+        while self._backlog:
+            try:
+                self.ex.journal.append(self._backlog[0], sync=True)
+            except OSError as e:
+                if not journal_fault(e):
+                    raise
+                self.journal_down["faults"] += 1
+                return False
+            self._backlog.pop(0)
+            self.journal_down["written"] += 1
+        down, self.journal_down = self.journal_down, None
+        self.log(f"[carry-live] JOURNAL RESUMED: {down['written']} held record(s) written; reduce-only drop lifted")
+        self.journal_append({"k": "event", "event": "JOURNAL_RESUMED", "since_wall_ms": down["since_wall_ms"], "reason": down["reason"],
+                             "written": down["written"], "wall": self.wall_ms()})
+        return self.journal_down is None
+
+    def _journal_fault(self, e: OSError) -> None:
+        if self.journal_down is None:
+            why = errno.errorcode.get(e.errno or 0, "") or f"winerror {getattr(e, 'winerror', None)}"
+            self.journal_down = {"since_wall_ms": self.wall_ms(), "reason": why, "faults": 1, "written": 0}
+            self.log(f"[carry-live] ALERT JOURNAL DOWN ({why}): journal-less REDUCE-ONLY; margin defense, FLATTEN, funding stop and "
+                     "re-hedge reductions still go, nothing opens; it resumes by itself once a write succeeds")
+        else:
+            self.journal_down["faults"] += 1
+
+    def _state_fault(self, where: str, e: OSError) -> None:
+        if where not in self._faulted:
+            self._faulted.add(where)
+            self.log(f"[carry-live] {where} write failed ({type(e).__name__} {e.errno}); the run goes on")
+
+    def _state_ok(self, where: str) -> None:
+        self._faulted.discard(where)
 
     # -- lifecycle
     def start(self) -> None:
@@ -448,8 +571,17 @@ class CarryLiveRunner:
         if found:
             halt = self.dir / X.HALT
             if not halt.exists():
-                fsutil.write_durable(halt, {"by": "carry_live_runner", "why": "boot reconciliation drift", "findings": found,
-                                            "wall_ms": wall}, backup=False)
+                try:
+                    fsutil.write_durable(halt, {"by": "carry_live_runner", "why": "boot reconciliation drift", "findings": found,
+                                                "wall_ms": wall}, backup=False)
+                except OSError as e:                       # a full volume: an empty HALT is still a HALT (only its existence counts)
+                    if not journal_fault(e):
+                        raise
+                    self._state_fault("HALT", e)
+                    try:
+                        halt.touch()
+                    except OSError:                        # boot.ok stays False: openings are blocked either way
+                        pass
             self.log("[carry-live] BOOT DRIFT -> HALT: " + "; ".join(found[:3]))
         self.boot = BootReconcile(not found and not pending, True, tuple(found), tuple(pending), wall)
         return self.boot
@@ -460,7 +592,10 @@ class CarryLiveRunner:
             self.start()
         elif not self.boot.ok:
             self.reconcile_on_boot()
+        if self.journal_down is not None:                  # R6: each pass probes the volume
+            self.flush_journal()
         rep = self.ex.run_pass(send=self.posture.sends)
+        rep["journal_down"] = None if self.journal_down is None else dict(self.journal_down, backlog=len(self._backlog))
         self.passes += 1
         would = None
         if not self.posture.sends:
@@ -469,8 +604,9 @@ class CarryLiveRunner:
         self.last_rep = rep
         try:
             rep["status"] = self.write_status(rep)
+            self._state_ok("status")
         except OSError as e:                               # the status file is a view: the pass stands
-            self.log(f"[carry-live] status write failed: {type(e).__name__}")
+            self._state_fault("status", e)
         return rep
 
     def _shadow_record(self, rep: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -484,7 +620,12 @@ class CarryLiveRunner:
             return None
         rec = {"k": "shadow", "wall": self.wall_ms(), "mode": self.mode, "coin": d.coin, "reason": d.reason[:200],
                **d.intent.to_json()}
-        X.Journal(self.dir / SHADOW_JOURNAL).append(rec)
+        try:
+            X.Journal(self.dir / SHADOW_JOURNAL).append(rec)
+        except OSError as e:                               # the shadow journal is a record of what was not sent
+            if not journal_fault(e):
+                raise
+            self._state_fault("shadow journal", e)
         return json.loads(E.dumps(rec))
 
     def run(self, passes: Optional[int] = None) -> None:
@@ -493,8 +634,12 @@ class CarryLiveRunner:
             while passes is None or n < passes:
                 try:
                     self.run_pass()
-                except (OSError, gate.GateRefused):
+                except gate.GateRefused:
                     raise
+                except OSError as e:                       # R6: a state write the volume refused costs this pass, never the runner
+                    if not journal_fault(e):
+                        raise
+                    self._state_fault("pass", e)
                 except Exception as e:                     # one pass's fault; the next starts from the journal's book
                     self.log(f"[carry-live] pass failed: {type(e).__name__}: {str(e)[:200]}")
                 n += 1
@@ -528,9 +673,11 @@ class CarryLiveRunner:
                 "live_order_capable": LIVE_ORDER_CAPABLE, "strict_mainnet_only": STRICT_MAINNET_ONLY, "execution_mode": EXECUTION_MODE,
                 "posture": self.posture.to_json(), "env": self.cfg.env,
                 "effective": {"reduce_only": fl.reduce_only, "halt": fl.halt, "flatten": fl.flatten, "global_halt": self.global_halt(),
-                              "sends": self.posture.sends},
+                              "sends": self.posture.sends, "journal_down": self.journal_down is not None},
                 "heartbeat": {"wall_ms": wall, "utc": utc_iso(wall), "passes": self.passes},
                 "boot_reconcile": self.boot.to_json(),
+                "journal": {"down": self.journal_down is not None, "backlog": len(self._backlog),
+                            **({} if self.journal_down is None else self.journal_down)},
                 "production_gate": gate.production_readiness(),
                 "caps": {"total_cap_usdc": self.cfg.total_cap_usdc, "pair_cap_usdc": self.cfg.pair_cap_usdc,
                          "clip_usdc": self.cfg.clip_usdc, "canary_cap_usdc": CANARY_CAP_USDC, "hard_cap_usdc": gate.PRODUCTION_HARD_CAP_USDC},

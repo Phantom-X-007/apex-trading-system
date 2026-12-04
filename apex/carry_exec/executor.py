@@ -179,6 +179,7 @@ def replay(recs: Sequence[Mapping[str, Any]], cfg: E.Config) -> Tuple[Dict[str, 
     pairs: Dict[str, E.Pair] = {}
     baseline: Dict[str, Dict[str, Decimal]] = {"bn": {}, "hl": {}}
     intents: Dict[str, E.Intent] = {}
+    settled: set = set()
     for r in recs:
         k = r.get("k")
         if k == "baseline":
@@ -190,8 +191,10 @@ def replay(recs: Sequence[Mapping[str, Any]], cfg: E.Config) -> Tuple[Dict[str, 
             intents[it.cloid] = it
             E.apply_intent(pairs, it)
         elif k == "outcome":
-            it = intents.get(str(r.get("cloid")))
-            if it is not None:
+            cid = str(r.get("cloid"))
+            it = intents.get(cid)
+            if it is not None and cid not in settled:      # an outcome is terminal: a second line for the same id (a record whose
+                settled.add(cid)                           # fsync failed but whose bytes landed, re-written later) never counts twice
                 E.apply_outcome(pairs, it, E.Outcome.from_json(r), int(r.get("wall") or 0), cfg)
         elif k == "clip_end":
             E.end_clip(pairs, str(r["coin"]), int(r.get("cooldown_until") or 0))
