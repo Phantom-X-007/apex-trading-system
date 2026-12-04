@@ -63,6 +63,10 @@ import {
   readMonotonicNs,
   stripSensitiveWorkerEnv,
 } from "../deploy/multichain_route_cache_engine.mjs";
+import { SoakMetrics, elapsedMs } from "./soak_metrics.mjs";
+
+// Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
+const KEEPER_SOAK_METRICS = new SoakMetrics();
 import {
   LiveSignerError,
   defaultHaltFiles,
@@ -672,8 +676,10 @@ export async function runKeeperCycle({
   now = () => Date.now(),
   fsImpl = fs,
   live = null,
+  soakMetrics = KEEPER_SOAK_METRICS,
 } = {}) {
   const startedMs = now();
+  const soakStartNs = process.hrtime.bigint();
   let liveEthPriceUsdWad = null;
   let liveExecution = null;
   const cycleMonoStartNs = accelerator ? readMonotonicNs() : null;
@@ -977,6 +983,15 @@ export async function runKeeperCycle({
   }
 
   const totalReady = Object.values(keepers).reduce((sum, k) => sum + (k.ready || 0), 0);
+  const keeperStates = Object.entries(keepers);
+  soakMetrics.recordCycle({
+    latencyMs: elapsedMs(soakStartNs),
+    opportunities: totalReady,
+    profit: keeperStates.flatMap(([, k]) =>
+      (Array.isArray(k.opportunities) ? k.opportunities : []).filter((o) => o?.executable).map((o) => ({ usdWad: o.netProfitUsdWad }))),
+    rpcOk: keeperStates.some(([, k]) => k.status === "error") ? false : keeperStates.some(([, k]) => k.status === "ok") ? true : null,
+    errors: keeperStates.filter(([, k]) => k.status === "error").map(([key]) => `${key}_error`),
+  });
   let acceleratorTelemetry = null;
   if (accelerator && typeof accelerator.recordCycleLatency === "function" && cycleMonoStartNs !== null) {
     const cycleMonoEndNs = readMonotonicNs();
@@ -1018,6 +1033,7 @@ export async function runKeeperCycle({
     ...(acceleratorTelemetry ? { accelerator: acceleratorTelemetry } : {}),
     nativeFleetKernels: nativeKeeperKernelsStatus(),
     ...(live ? { liveExecution, ...live.statusFields() } : {}),
+    soakMetrics: soakMetrics.snapshot(),
   });
 
   // Persist atomic status & rotated redacted events log

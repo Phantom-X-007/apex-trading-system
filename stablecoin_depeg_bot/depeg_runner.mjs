@@ -56,6 +56,10 @@ import { computeD, getDyDetailed, getSpotPriceWad } from "./stableswap_math.mjs"
 import {
   LiveSignerError, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
+import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
+
+// Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
+const DEPEG_SOAK_METRICS = new SoakMetrics();
 import { buildDepegLivePlans, depegLiveSpec, loadDepegRoutes } from "./depeg_live_plans.mjs";
 import {
   ACTIVE_REDEMPTION_RAILS,
@@ -549,8 +553,14 @@ export async function runCycle({
   depegStatePath = null,
   curveQuoteHook = null,
   live = null,
+  soakMetrics = DEPEG_SOAK_METRICS,
 } = {}) {
   const nowMs = now();
+  const soakStartNs = process.hrtime.bigint();
+  const haltedSoak = () => {
+    soakMetrics.recordCycle({ latencyMs: elapsedMs(soakStartNs), opportunities: 0 });
+    return soakMetrics.snapshot();
+  };
   const statusFile = path.join(cfg.stateDir, sample ? "keeper_status.sample.json" : "keeper_status.json");
   const eventsFile = path.join(cfg.stateDir, "events.jsonl");
 
@@ -567,7 +577,7 @@ export async function runCycle({
   // 1. Fail-closed HALT kill switch check
   const halt = checkHalt(cfg.stateDir);
   if (halt.halted) {
-    const doc = { ...base, halted: true, haltReason: halt.reason, breaker: breaker.status(), scanner: null, alerts: 0, ...(live ? live.statusFields() : {}) };
+    const doc = { ...base, halted: true, haltReason: halt.reason, breaker: breaker.status(), scanner: null, alerts: 0, ...(live ? live.statusFields() : {}), soakMetrics: haltedSoak() };
     atomicWriteFileSync(statusFile, safeJson(doc));
     appendEvent(eventsFile, { ts: nowMs, type: "HALTED", cycle, reason: halt.reason });
     say(`HALTED (${halt.reason}) — skipping cycle ${cycle}`);
@@ -578,7 +588,7 @@ export async function runCycle({
   const brk = breaker.status();
   if (brk.tripped) {
     const reason = `breaker tripped: ${brk.reasons.join(",")}`;
-    const doc = { ...base, halted: true, haltReason: reason, breaker: brk, scanner: null, alerts: 0, ...(live ? live.statusFields() : {}) };
+    const doc = { ...base, halted: true, haltReason: reason, breaker: brk, scanner: null, alerts: 0, ...(live ? live.statusFields() : {}), soakMetrics: haltedSoak() };
     atomicWriteFileSync(statusFile, safeJson(doc));
     appendEvent(eventsFile, { ts: nowMs, type: "BREAKER_TRIPPED", cycle, reasons: brk.reasons });
     say(`BREAKER TRIPPED (${brk.reasons.join(",")}) — skipping cycle ${cycle}`);
@@ -708,6 +718,14 @@ export async function runCycle({
     evaluations: redemptionEvaluations,
   };
 
+  const scanPlans = Array.isArray(scan.plans) ? scan.plans : [];
+  soakMetrics.recordCycle({
+    latencyMs: elapsedMs(soakStartNs),
+    opportunities: scanPlans.length,
+    profit: scanPlans.map((pl) => ({ usdMicro: typeof pl.netProfitUsdMicro === "bigint" ? pl.netProfitUsdMicro : undefined })),
+    rpcOk: sample ? null : scan.status === "ERROR" ? false : scan.status === "OK" ? true : null,
+    errors: scan.status === "ERROR" ? [`${scan.scanner}_${scan.error ?? "SCAN_FAILED"}`] : [],
+  });
   const doc = {
     ...base,
     halted: false,
@@ -725,6 +743,7 @@ export async function runCycle({
     nextgenRedemptionParArb,
     alerts,
     ...(live ? { liveExecution, ...live.statusFields() } : {}),
+    soakMetrics: soakMetrics.snapshot(),
   };
   atomicWriteFileSync(statusFile, safeJson(doc));
   say(

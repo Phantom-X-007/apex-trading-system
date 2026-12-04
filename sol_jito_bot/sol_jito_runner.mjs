@@ -52,6 +52,7 @@ import {
   serializeJsonSafe,
   toStrictBigInt,
 } from "./sol_rpc_safety.mjs";
+import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 import {
   DEFAULT_MAX_TIP_SHARE_BP,
   DEFAULT_MIN_PROFIT_LAMPORTS,
@@ -116,6 +117,8 @@ import { SOL_ARMED_KEY, createSolLiveRuntime, readOpportunitySnapshot } from "./
 const __filename = fileURLToPath(import.meta.url);
 
 export const SCHEMA = "apex.sol_jito_bot.keeper_status.v1";
+// Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
+const SOL_JITO_SOAK_METRICS = new SoakMetrics();
 export const SHADOW_TELEMETRY_SCHEMA = "apex.sol_jito_bot.shadow_replay_summary.v1";
 
 // Public read-only Solana mainnet fallback (never contains private tokens)
@@ -1111,7 +1114,9 @@ export async function runScanOnce({
   nowFn = () => Date.now(),
   speedStack = null,
   live = null,
+  soakMetrics = SOL_JITO_SOAK_METRICS,
 } = {}) {
+  const soakStartNs = process.hrtime.bigint();
   // 1. Hard fail-closed disarmed guard BEFORE any I/O. The scan itself is always read-only: an armed process passes
   //    the keyless, disarmed scanner env here and the separate `live` runtime (sol_live_executor.mjs) for execution.
   enforceDisarmedMode(env);
@@ -1406,6 +1411,18 @@ export async function runScanOnce({
     // (`gas_balance_base_units`, `gasObservedAtMs`) at the top level, present only while the balance read is fresh.
     ...(live ? { ...live.statusFields(), liveError } : {}),
   };
+  soakMetrics.recordCycle({
+    latencyMs: elapsedMs(soakStartNs),
+    opportunities: lendingSummary.executableCount + lstSummary.executableCount,
+    profit: [lendingSummary.best, lstSummary.best].filter(Boolean).map((b) => ({
+      usd: b.netProfitUsd ?? undefined,
+      baseUnits: typeof b.netProfitLamports === "bigint" ? b.netProfitLamports : undefined,
+      unit: "lamports",
+    })),
+    rpcOk: cfg.useSample ? null : rpcError ? false : rpcHead ? true : null,
+    errors: rpcError ? ["RPC_HEAD_ERROR"] : [],
+  });
+  statusPayload.soakMetrics = soakMetrics.snapshot();
 
   atomicWriteJson(cfg.statusPath, statusPayload, 2);
   if (cfg.useSample) {

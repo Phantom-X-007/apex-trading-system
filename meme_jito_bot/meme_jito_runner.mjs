@@ -26,11 +26,17 @@ import {
 // never signs or broadcasts itself; the decision code below always runs with a keyless, disarmed environment.
 import { defaultHaltPaths, deriveScannerEnv, readLiveArmFlag } from '../sol_jito_bot/jito_bundle_broadcaster.mjs';
 import { MEME_ARMED_KEY, createMemeLiveRuntime } from './meme_live_executor.mjs';
+import {
+  SoakMetrics, createLoopHeartbeat, createThrottledJsonWriter, elapsedMs,
+} from '../keepers_evm/soak_metrics.mjs';
 
 const DEFAULT_DIR = fileURLToPath(new URL('../state/paper/meme_jito_bot/', import.meta.url));
 const READ_BYTES = 1_048_576;
 const ROTATE_BYTES = 4_194_304;
 const TICK_LIMIT = 32;
+// Wave 61 B10 (G2): keeper_status.json is otherwise rewritten only on change; the poll loop refreshes a heartbeat +
+// soak totals block at this cadence so a hung loop goes stale instead of looking like a quiet market.
+export const MEME_HEARTBEAT_MS = 15_000;
 const marketKey = ({ chain, venue, asset }) => [chain, venue, asset].join('|');
 const cleanJson = (value) => jsonExact(value).replace(/"(?:[^"\\]|\\.)*"/g, (token) =>
   JSON.stringify(scrubSecrets(JSON.parse(token))));
@@ -668,6 +674,7 @@ function releaseRunnerLock(fd, lockPath) {
 
 export async function runOnce({
   stateDir = DEFAULT_DIR, feedPath, sample = false, env = process.env, fetcher = fetch, probe = false, live = null,
+  statusExtra = null, onRecords = null,
 } = {}) {
   // `env` is always disarmed here: an armed process passes the keyless scanner env and its `live` runtime separately.
   assertDisarmed(env);
@@ -718,6 +725,9 @@ export async function runOnce({
     }
     if (feed?.ticks.length || !pathPresent(path)) save(path, book);
     flush(stateDir, path, book);
+    if (onRecords && records.length) {
+      try { onRecords(records); } catch { /* observer failure never breaks the runner */ }
+    }
     // Armed only: the decided records are durable on the tape now; every entry_intent (M2 included) and exit trigger
     // goes to the live executor, which journals each signed bundle before sending it (lookup first, no resend).
     if (live) {
@@ -727,6 +737,7 @@ export async function runOnce({
     const halted = haltPresent(stateDir);
     const telemetry = probe && !halted ? await probeNetwork(env, fetcher) : {};
     const result = status(book, limits, halted, live ? 'live_armed' : 'shadow', live ? { ...telemetry, ...live.statusFields() } : telemetry);
+    if (statusExtra) Object.assign(result, statusExtra); // last committed heartbeat + soak block (W61 B10)
     publishStatus(join(stateDir, 'keeper_status.json'), result);
     return result;
   } finally {
@@ -1149,9 +1160,43 @@ export async function main(args, { env = process.env, log = console.log, signals
     }
     let probe = true;
     let lastSequence = null;
+    // W61 B10: soak totals + main-loop heartbeat. `heartbeat_ms` is the last loop iteration (not the write time); the
+    // block is committed only after its own throttled atomic write succeeds, so a failed heartbeat write is counted,
+    // never raised, and never makes the on-change write below differ from disk.
+    const soak = new SoakMetrics({ snapshotMinMs: 0 });
+    const heartbeat = createLoopHeartbeat({ maxLoopGapMs: Math.max(60_000, pollMs * 4) });
+    const heartbeatWriter = createThrottledJsonWriter({
+      filePath: join(stateDir ?? DEFAULT_DIR, 'keeper_status.json'),
+      minIntervalMs: deps.heartbeatMs ?? MEME_HEARTBEAT_MS,
+      nowFn: deps.nowFn ?? Date.now,
+      serialize: (value) => jsonExact(value) + '\n',
+    });
+    let statusExtra = null;
     do {
       if (stopping) break;
-      const result = await runOnce({ stateDir, sample, env: runEnv, probe, live });
+      const cycleStartNs = process.hrtime.bigint();
+      let entries = 0;
+      const countEntries = (records) => {
+        entries += records.filter((row) => row.actions?.some((action) => action.kind === 'entry_intent')).length;
+      };
+      const result = await runOnce({
+        stateDir, sample, env: runEnv, probe, live, statusExtra: sample ? null : statusExtra, onRecords: countEntries,
+      });
+      if (!sample) {
+        const rpcOk = !probe ? null : result.rpcSlot !== undefined ? true : result.rpcStatus === 'unavailable' ? false : null;
+        soak.recordCycle({ latencyMs: elapsedMs(cycleStartNs), opportunities: entries, rpcOk, errors: rpcOk === false ? ['RPC_PROBE_UNAVAILABLE'] : [] });
+        const nowMs = (deps.nowFn ?? Date.now)();
+        heartbeat.beat(nowMs);
+        if (heartbeatWriter.due(nowMs)) {
+          const writer = heartbeatWriter.stats();
+          const next = {
+            ...heartbeat.block(nowMs),
+            heartbeatWriter: { writesTotal: writer.writesTotal, failuresTotal: writer.failuresTotal },
+            soakMetrics: soak.snapshot({ force: true }),
+          };
+          if (heartbeatWriter.write({ ...result, ...next }).written) statusExtra = next;
+        }
+      }
       if (result.sequence !== lastSequence || once || sample) print(cleanJson(result));
       probe = false;
       lastSequence = result.sequence;

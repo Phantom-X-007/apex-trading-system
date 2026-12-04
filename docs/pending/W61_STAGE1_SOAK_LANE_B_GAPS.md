@@ -1,4 +1,9 @@
-# W61 A5 — Stage 1 soak: Lane B gaps (proposals only, nothing here is implemented)
+# W61 A5 — Stage 1 soak: Lane B gaps
+
+Status (W61 B10, 2026-12-04): **G1 and G2 implemented** (shared helper `keepers_evm/soak_metrics.mjs`, 8 Lane B sleeves,
+meme heartbeat); G5 in a separate supervisor PR; **G3 skipped** (sealed `mev_bot/`, needs owner consent); **G4 no change**
+(recommended). The soak reader `apex/stage1_dry_run_soak.py` (Lane A) is unchanged; the fields it should read are listed
+under each item.
 
 Context: `apex/stage1_dry_run_soak.py` (Lane A) runs the 24h DISARMED soak today on top of the existing Lane B
 supervisor and the bots' own status files (`docs/STAGE1_DRY_RUN_SOAK_RUNBOOK.md`). None of the items below blocks the soak;
@@ -6,7 +11,45 @@ each makes its evidence stronger. Every item touches Lane B paths (`deploy/fleet
 `mev_bot/` which is sealed) and needs a dedicated `lane-b` PR with owner sign-off; `mev_bot/` items also need the owner's
 explicit consent to touch the sealed kit.
 
-## G1 — Uniform cumulative `soakMetrics` block in every sleeve status (priority: high)
+## G1 — Uniform cumulative `soakMetrics` block in every sleeve status (priority: high) — IMPLEMENTED (W61 B10)
+
+**Implemented.** One shared module, `keepers_evm/soak_metrics.mjs` (Lane B; zero dependencies, `node:` built-ins only;
+`keepers_evm/` is already the shared Lane B import location of four of the bots), builds the block. Each runner records one
+cycle after its scan and embeds `soakMetrics` in the status document it already writes atomically, so no new write sits
+on the scan / send path; `recordCycle` / `snapshot` catch and count their own faults (`metricsFaultsTotal`) and never
+raise. Wired: `sui_mev_bot`, `keepers_evm`, `evm_hidden_edges_bot`, `univ4_fluid_bot`, `oracle_rebase_bot`,
+`stablecoin_depeg_bot`, `sol_jito_bot`, `meme_jito_bot` (all `keeper_status.json`). Not wired: the sealed `mev_bot/`
+sleeves (consent) and the Lane A `pga_gas_optimizer` / `hypercore_evm_arb` (a Lane A PR can import the same helper).
+
+Shipped schema (`apex.soak_metrics.v1`, a superset of the proposal below; counters are process-lifetime, reset on restart):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `schema` | str | `"apex.soak_metrics.v1"` |
+| `sinceMs`, `asOfMs`, `uptimeMs` | int | PC wall clock ms of counter start / snapshot / difference |
+| `cyclesTotal` | int | completed scan cycles (halted cycles included, with 0 opportunities) |
+| `cyclesWithOpportunityTotal` | int | cycles with >= 1 opportunity |
+| `opportunitiesSeenTotal` | int | sum of per-cycle actionable counts (a setup visible for N cycles counts N times) |
+| `simulatedNetProfitUsdMicroTotal` | **str** (decimal int) | USD x 1e6, floored, summed per cycle: an upper bound, not realisable PnL |
+| `simulatedNetProfitUsdTotal` | str | the same total as an exact 6-place decimal |
+| `simulatedNetProfitBaseUnitsTotal` | {unit: str} | native totals where the bot has them: `mist` (Sui), `lamports` (Solana) |
+| `rpcCallsTotal`, `rpcErrorsTotal` | int | RPC observations: one per cycle that used RPC (Sui: the cycle's RTT count) |
+| `rpc` | object | `{healthy, consecutiveErrors, lastOkMs, lastErrorMs}` |
+| `errorsTotal`, `errorsByClass` | int, {class: int} | classes only (`<scanner>_<code>`, `RPC_HEAD_ERROR`, ...), never messages or URLs; 32 classes then `other` |
+| `scanLatencyMs` | object | `{p50, p95, max, samples, window}`; nearest rank over the last 512 cycles (`process.hrtime.bigint()`) |
+| `metricsFaultsTotal` | int | faults inside the helper (bad profit input etc.), counted not raised |
+
+Per-bot opportunity / profit sources: sui `profitable` + winner `directNetMist`; keepers `totalReady` + executable
+`netProfitUsdWad`; hidden-edges plans + `expectedNetUsdMicro`/`netProfitUsdMicro`; univ4 executable/biddable counts + best
+`rawNetProfitUsd`/`netAfterBidUsd`; oracle-rebase plans + `netProfitUsdMicro`; depeg plans + `netProfitUsdMicro`; sol-jito
+executable counts + best `netProfitUsd` and `netProfitLamports`; meme decided records carrying an `entry_intent`.
+
+**What the soak reader should read** (it already prefers the block when `schema` matches): `cyclesTotal`,
+`opportunitiesSeenTotal`, `simulatedNetProfitUsdMicroTotal` (string: parse with `Decimal`, which `_dec` already does),
+`rpcCallsTotal`, `rpcErrorsTotal`, `errorsTotal`, `scanLatencyMs.p95`; optional follow-ups: `errorsByClass`,
+`cyclesWithOpportunityTotal`, `simulatedNetProfitBaseUnitsTotal`, `sinceMs` (a changed `sinceMs` marks a restart).
+
+Original proposal:
 
 **Gap.** Each bot writes a different status shape. The soak can only read per-sample snapshots (verified explicit paths
 for `univ4_fluid_bot`, `sol_jito_bot`, `stablecoin_depeg_bot`, `hypercore_evm_arb`, `keepers_evm`, `sui_mev_bot`; a
@@ -43,7 +86,20 @@ already exposes `scans` / `latencySamplesMs` that the soak reads; leave it seale
 Tests: each bot's `node --test` asserts the block exists in `--once` dry-run output, counters are non-negative integers and
 monotonic across two cycles.
 
-## G2 — `meme_jito_bot` has no wall-clock heartbeat (priority: medium)
+## G2 — `meme_jito_bot` has no wall-clock heartbeat (priority: medium) — IMPLEMENTED (W61 B10)
+
+**Implemented (differs from the proposal: no separate file).** In poll mode (what the supervisor runs) the main loop
+itself refreshes a heartbeat + `soakMetrics` block in `keeper_status.json` every 15 s (`MEME_HEARTBEAT_MS`) through the
+helper's throttled atomic writer; a failed heartbeat write is counted (`heartbeatWriter.failuresTotal`), never raised,
+and the block is committed only after its write succeeds, so the existing on-change write never diverges from disk.
+Fields: `heartbeat_ms` = **the last main-loop iteration** (not the write time), `loop: {iterations, lastLoopMs,
+writtenMs, maxLoopGapMs, alive}`, `heartbeatWriter: {writesTotal, failuresTotal}`. A hung loop therefore goes stale
+instead of looking like a quiet market. `--sample`, `--once` output and bus mode are unchanged. Arming, signing and send
+logic are untouched. **Soak follow-up (Lane A):** set `heartbeat=True` for `meme_jito_bot` in the soak catalog (the
+status file is unchanged) and gate on `heartbeat_ms` age plus `loop.alive`. The supervisor keeps `statusFile: null` for
+meme in this change; pointing its deadman at `keeper_status.json` is now safe and can follow separately.
+
+Original proposal:
 
 **Gap.** Its runner rewrites `keeper_status.json` only when content changes and carries no clock stamp, so the supervisor
 has no deadman for it (`statusFile: null`) and the soak can only gate `status_present`, not freshness. A hung event loop
@@ -55,7 +111,7 @@ meme spec `statusFile: "heartbeat.json"` (keep `gasStatusFile: "keeper_status.js
 `heartbeat=True` with `status_file` unchanged plus a heartbeat path. Tests: supervisor deadman fires on a stale
 `heartbeat.json`; meme runner writes it while idle.
 
-## G3 — `mev_bot_atom` observes nothing while disarmed (priority: medium, sealed-adjacent → owner consent)
+## G3 — `mev_bot_atom` observes nothing while disarmed (priority: medium, sealed-adjacent → owner consent) — SKIPPED (sealed kit)
 
 **Gap.** Disarmed, `mev_bot/v3/atom_oev_solver.mjs` writes `atom_status.json` and exits 0 (`IDLE_DISARMED`). A 24h soak
 therefore proves only that it starts; it observes zero RedStone Atom auctions and computes zero would-be bids.
@@ -66,7 +122,7 @@ to Atom auction announcements, computes the exact BigInt Nash bid it would place
 `runArgs: ["--observe"]` with `idleExitWhenDisarmed` kept for the default mode. Tests: `--observe` with an armed flag exits
 2; no signing module is imported on the observe path (static check).
 
-## G4 — v2.5 and v3 cannot be soaked in one supervisor window (priority: low — recommend no change)
+## G4 — v2.5 and v3 cannot be soaked in one supervisor window (priority: low — recommend no change) — NO CHANGE
 
 **Gap.** `assertExclusiveBots` refuses `mev_bot` with `mev_bot_v3` in one instance, and the pid lock allows one supervisor
 per `state/`. Covering all 14 sleeves takes two Tokyo windows (`tokyo-v25`, `tokyo-v3`).
