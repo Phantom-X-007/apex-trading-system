@@ -17,7 +17,8 @@ Hard Zero-Trust & Lane-A Invariants:
       * ``/halt [all|<target>]``       — asserts ``state/paper/GLOBAL_HALT`` + per-desk/carry/bot HALT flags
       * ``/flatten [all|<target>]``    — asserts ``state/paper/GLOBAL_HALT`` + ``GLOBAL_FLATTEN`` + desk/carry FLATTEN flags
       * ``/halt all`` and ``/flatten all`` also create the live loops' own flags (W62 E1, ``LIVE_HALT_FLAGS`` /
-        ``LIVE_FLATTEN_FLAGS``: ``state/mainnet/HALT``, ``state/mainnet/book/FLATTEN``, ``state/bn_hl_pair/production/HALT``),
+        ``LIVE_FLATTEN_FLAGS``: ``state/mainnet/HALT``, ``state/mainnet/book/FLATTEN``, ``state/bn_hl_pair/production/HALT``,
+        ``state/carry_live/production/HALT`` and ``FLATTEN``),
         create-only and only where that loop's folder exists: never lifted, never overwritten, never ``ARMED``, no other file
       * ``/kill_bots [all|<bot_id>]``  — halts all 11/11 zero-cap bots (``mev_bot`` v2.5/v3 + 10 standalone bots)
       * ``/halt all``, ``/kill_bots all`` and the ``mev_bot`` target also write the Wave 58 MEV-family HALT files
@@ -75,11 +76,18 @@ LIVE_SCOPE_NOTE: str = "Live loops halted here. NOT halted: testnet hl_core_exec
 #   state/mainnet/HALT                apex.live.mainnet.HALT: nothing new opens; a trip's or a FLATTEN's closes still go
 #   state/mainnet/book/FLATTEN        apex.live.mainnet.FLATTEN (the hl_core_exec book): closes everything and holds it flat
 #   state/bn_hl_pair/production/HALT  apex.carry_exec production HALT: no openings, an unhedged clip is unwound
+#   state/carry_live/production/HALT  apex.carry_exec.live_runner's own (DEFAULT_STATE_DIRS, live modes): as above. That runner also
+#                                     reads state/paper/GLOBAL_HALT, which /halt all asserts; its own HALT stays if that one is cleared
+#   state/carry_live/production/FLATTEN  the same runner's FLATTEN (executor.FLATTEN): unwinds the book; GLOBAL_FLATTEN never reached it
 LIVE_HALT_FLAGS: Mapping[str, str] = {
     "HL mainnet loop": "state/mainnet/HALT",
     "bn_hl_pair production carry": "state/bn_hl_pair/production/HALT",
+    "carry_live production runner": "state/carry_live/production/HALT",
 }
-LIVE_FLATTEN_FLAGS: Mapping[str, str] = {"HL mainnet book": "state/mainnet/book/FLATTEN"}
+LIVE_FLATTEN_FLAGS: Mapping[str, str] = {
+    "HL mainnet book": "state/mainnet/book/FLATTEN",
+    "carry_live production book": "state/carry_live/production/FLATTEN",
+}
 _LIVE_FLAG_ALLOWLIST = frozenset({*LIVE_HALT_FLAGS.values(), *LIVE_FLATTEN_FLAGS.values()})
 
 # W62 H-1: Telegram update_ids are per bot token and restart at a random id after a week without updates, so a durable
@@ -937,7 +945,7 @@ class TelegramKillBridge:
             wrote += live_wrote
             preserved += live_preserved
             failed = any(v == "FAILED" for v in live.values())
-            all_live = all(v in {"WROTE", "PRESERVED"} for v in live.values())
+            all_live = not failed and any(v in {"WROTE", "PRESERVED"} for v in live.values())   # every loop deployed here got its flag
 
             reply = self._scrub(
                 (f"APEX GLOBAL HALT INCOMPLETE ({_utc_iso(now_s)})\n" if failed else f"APEX GLOBAL HALT ACTIVE ({_utc_iso(now_s)})\n")
@@ -1017,7 +1025,7 @@ class TelegramKillBridge:
             written.extend(live_written + more_written)
             live.update(more)
             failed = any(v == "FAILED" for v in live.values())
-            all_live = all(v in {"WROTE", "PRESERVED"} for v in live.values())
+            all_live = not failed and any(v in {"WROTE", "PRESERVED"} for v in live.values())   # every loop deployed here got its flag
             reply = self._scrub(
                 (f"APEX EMERGENCY FLATTEN INCOMPLETE ({_utc_iso(now_s)})\n" if failed else f"APEX EMERGENCY FLATTEN REQUESTED ({_utc_iso(now_s)})\n")
                 + f"- GLOBAL_HALT + GLOBAL_FLATTEN: WRITTEN\n"
