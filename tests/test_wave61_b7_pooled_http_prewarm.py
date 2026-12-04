@@ -484,3 +484,56 @@ def test_liveness_check_plain_socket() -> None:
     class E:
         sock = None
     assert P.idle_connection_alive(E()) is False
+
+
+# ================================================================================================ review fixes (PR #527)
+@pytest.mark.parametrize("status", [429, 418, 503])
+def test_keep_warm_backs_off_after_a_rate_limit_or_server_error(status: int) -> None:
+    """A probe answered 429 / 418 / 5xx is never followed by more probes until the backoff ends (an IP that keeps going after
+    429s gets banned, and the ban would block HALT / FLATTEN from the same IP); meanwhile the host runs write-free."""
+    net = FNet()
+    c = net.client(idle_ttl_s=20.0)
+    c.start_keep_warm({HL_HOST: PROBE_URL}, interval_s=5.0, per_host=1, background=False)
+    c.keep_warm_tick()                                         # opens one warm connection
+    net.now += 3.0
+    net.respond = lambda: (status, b"slow down", False)
+    assert c.keep_warm_tick()[HL_HOST]["probed"] == 0          # refused: not counted as a good probe
+    probes_after_refusal = len(net.wire)
+    assert probes_after_refusal == 1 and c.stats()["keep_warm_backoffs"] == 1
+    assert all(x.closed for x in net.conns[:1])                # the refused connection is closed, not parked
+    net.respond = lambda: (200, b"ok", False)
+    for _ in range(10):                                        # 30 s of ticks inside the 60 s backoff: zero further probes
+        net.now += 3.0
+        c.keep_warm_tick()
+    assert len(net.wire) == probes_after_refusal and c.stats()["keep_warm_backoff_ticks"] >= 10
+    assert c.idle_count(HL_HOST) >= 1                          # still kept warm, by reconnecting only
+    net.now += P.KEEP_WARM_BACKOFF_S                           # backoff over: probing resumes and resets the streak
+    c.keep_warm_tick()
+    net.now += 3.0
+    assert c.keep_warm_tick()[HL_HOST]["probed"] == 1 and len(net.wire) == probes_after_refusal + 1
+
+
+def test_keep_warm_backoff_doubles_per_consecutive_refusal_and_caps() -> None:
+    net = FNet()
+    c = net.client(idle_ttl_s=300.0)
+    c.start_keep_warm({HL_HOST: PROBE_URL}, interval_s=5.0, per_host=1, background=False)
+    c.keep_warm_tick()
+    net.respond = lambda: (429, b"", False)
+    waits = []
+    for _ in range(6):
+        net.now += 3.0
+        before = len(net.wire)
+        while len(net.wire) == before:                         # advance until the next probe is allowed
+            c.keep_warm_tick()
+            net.now += 1.0
+        waits.append(c._kw_backoff[HL_HOST][0] - net.now)
+    assert waits[0] < waits[1] < waits[2] and max(waits) <= P.KEEP_WARM_BACKOFF_MAX_S
+
+
+def test_stop_keep_warm_interrupts_the_top_up() -> None:
+    net = FNet()
+    c = net.client(idle_ttl_s=20.0)
+    stop = threading.Event()
+    stop.set()
+    assert c._top_up(HL_HOST, 3, 20.0, 5.0, "keep_warm", stop) == {"opened": 0, "idle": 0, "error": "STOPPED"}
+    assert net.conns == []

@@ -110,6 +110,9 @@ KEEP_WARM_MIN_INTERVAL_S = 1.0        # P8: fastest keep-warm tick (rate bound);
 KEEP_WARM_DEADLINE_S = 5.0            # P8: one keep-warm probe or connect, whole (min with request_deadline_s)
 KEEP_WARM_PROBE_MAX_BYTES = 64 * 1024  # P8: a time / ping answer is tiny; anything larger closes the connection
 KEEP_WARM_METHODS = frozenset({"GET", "HEAD"})   # P8: never a write
+KEEP_WARM_BACKOFF_S = 60.0           # P8: a 418 / 429 / 5xx probe answer suspends that host's probes at least this long ...
+KEEP_WARM_BACKOFF_MAX_S = 900.0      # ... doubling per consecutive refusal up to this; the host then runs in no-write mode
+KEEP_WARM_BACKOFF_STATUSES = frozenset({418, 429})   # plus any status >= 500
 _KEEP_WARM_PING_SEGMENTS = frozenset({"time", "ping", "status", "health", "healthz", "heartbeat", "gettime", "servertime",
                                       "systemstatus"})
 _HOST_RE = re.compile(r"[A-Za-z0-9.-]{1,253}")
@@ -431,6 +434,7 @@ class PooledMainnetHttpClient:
                                                   "evicted_ttl", "evicted_dead", "evicted_overflow", "closed_by_server",
                                                   "get_retries", "uncertain_drops", "errors", "dns_lookups", "dns_cache_hits",
                                                   "dns_timeouts", "deadline_exceeded", "prewarm_connects", "prewarm_failures",
+                                                  "keep_warm_backoffs", "keep_warm_backoff_ticks",
                                                   "keep_warm_ticks", "keep_warm_probes", "keep_warm_connects", "keep_warm_failures")}
         self._lat: Dict[str, Deque[float]] = {"hit": deque(maxlen=LATENCY_WINDOW), "miss": deque(maxlen=LATENCY_WINDOW)}
         # P8 keep-warm: off until start_keep_warm(); the plan is ((host, probe target or None), ...)
@@ -439,6 +443,9 @@ class PooledMainnetHttpClient:
         self._kw_stop: Optional[threading.Event] = None
         self._kw_thread: Optional[threading.Thread] = None
         self._kw_tick_lock = threading.Lock()                  # one tick at a time (background thread or keep_warm_tick())
+        # A venue that answers a probe with 418 / 429 / 5xx is not probed again until its backoff ends (Binance bans an IP that keeps
+        # going after 429s, and that ban would block HALT / FLATTEN sends from the same IP): host -> (suspended until, refusal streak)
+        self._kw_backoff: Dict[str, Tuple[float, int]] = {}
 
     # ------------------------------------------------------------------ lifecycle
     def __enter__(self) -> "PooledMainnetHttpClient":
@@ -846,7 +853,8 @@ class PooledMainnetHttpClient:
         self._gate()
         return {h: self._top_up(h, per_host, self.idle_ttl_s, self.request_deadline_s, "prewarm") for h in names}
 
-    def _top_up(self, host: str, per_host: int, fresh_age_s: float, deadline_s: float, counter: str) -> Dict[str, Any]:
+    def _top_up(self, host: str, per_host: int, fresh_age_s: float, deadline_s: float, counter: str,
+                stop: Optional[threading.Event] = None) -> Dict[str, Any]:
         key = (host, HTTPS_PORT)
         now = self._clock()
         with self._lock:
@@ -855,6 +863,9 @@ class PooledMainnetHttpClient:
         for _ in range(max(0, per_host - fresh)):
             if self._closed:
                 error = "CLIENT_CLOSED"
+                break
+            if stop is not None and stop.is_set():
+                error = "STOPPED"
                 break
             try:
                 conn, ip = self._new_connection(host, time.monotonic() + deadline_s)
@@ -995,6 +1006,12 @@ class PooledMainnetHttpClient:
                  stop: threading.Event) -> Dict[str, Any]:
         key = (host, HTTPS_PORT)
         step_s = min(self.request_deadline_s, KEEP_WARM_DEADLINE_S)
+        if target is not None:
+            with self._lock:
+                until = self._kw_backoff.get(host, (0.0, 0))[0]
+                if self._clock() < until:                      # backing off: no request to this host, reconnect-only mode
+                    target = None
+                    self._n["keep_warm_backoff_ticks"] += 1
         seen: List[_Idle] = []
         probed = 0
         for _ in range(self.max_idle_per_host):                # every parked connection looked at once per tick, at most
@@ -1020,7 +1037,7 @@ class PooledMainnetHttpClient:
                 probed += 1
         if stop.is_set() or self._closed:
             return {"probed": probed, "opened": 0, "idle": self.idle_count(host), "error": "STOPPED"}
-        top = self._top_up(host, per_host, max(0.0, self.idle_ttl_s - 1.5 * iv), step_s, "keep_warm")
+        top = self._top_up(host, per_host, max(0.0, self.idle_ttl_s - 1.5 * iv), step_s, "keep_warm", stop)
         return {"probed": probed, **top}
 
     def _kw_probe(self, key: Tuple[str, int], e: _Idle, method: str, target: str, step_s: float) -> bool:
@@ -1029,16 +1046,28 @@ class PooledMainnetHttpClient:
             raise PooledUrlRefused("KEEP_WARM_METHOD_REFUSED", method[:10])
         _arm_deadline(e.conn, time.monotonic() + step_s)
         try:
-            _status, _raw, keep = self._exchange(e.conn, method, target, {}, None, max_bytes=KEEP_WARM_PROBE_MAX_BYTES)
+            status, _raw, keep = self._exchange(e.conn, method, target, {}, None, max_bytes=KEEP_WARM_PROBE_MAX_BYTES)
         except Exception:
             _close_quietly(e.conn)
             with self._lock:
                 self._n["keep_warm_failures"] += 1
             return False
+        host = key[0]
+        refused = status in KEEP_WARM_BACKOFF_STATUSES or status >= 500
         with self._lock:
             self._n["keep_warm_probes"] += 1
+            if refused:                                        # rate limited / banned / down: stop probing, never just retry next tick
+                streak = self._kw_backoff.get(host, (0.0, 0))[1] + 1
+                wait = min(KEEP_WARM_BACKOFF_S * (2 ** (streak - 1)), KEEP_WARM_BACKOFF_MAX_S)
+                self._kw_backoff[host] = (self._clock() + wait, streak)
+                self._n["keep_warm_backoffs"] += 1
+            else:
+                self._kw_backoff.pop(host, None)
             if not keep:
                 self._n["closed_by_server"] += 1
+        if refused:
+            _close_quietly(e.conn)
+            return False
         if keep and not self._closed:
             self._put_idle(key, e.conn, e.ip)
         else:
