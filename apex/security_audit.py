@@ -478,6 +478,15 @@ def _read_text_safe(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
+def _read_listed(path: Path) -> str | None:
+    """Read a file found by a directory listing. None when it vanished between the listing and the read
+    (a temp file, an editor swap); the caller skips it. Any other OSError still raises, so the caller fails closed."""
+    try:
+        return _read_text_safe(path)
+    except FileNotFoundError:
+        return None
+
+
 def _line_number_for_offset(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
@@ -505,7 +514,9 @@ def check_hardcoded_secrets(root: Path) -> Tuple[List[Finding], int]:
     files = _iter_source_files(root, SOURCE_DIRS)
     for path in files:
         rel = _rel_posix(path, root)
-        text = _read_text_safe(path)
+        text = _read_listed(path)
+        if text is None:
+            continue
         for lineno, line in enumerate(text.splitlines(), 1):
             for rule_id, pat, msg in SECRET_PATTERNS:
                 for m in pat.finditer(line):
@@ -559,7 +570,9 @@ def check_static_v2_external_urls(root: Path) -> Tuple[List[Finding], int]:
 
     for path in files:
         rel = _rel_posix(path, root)
-        text = _read_text_safe(path)
+        text = _read_listed(path)
+        if text is None:
+            continue
         for lineno, line in enumerate(text.splitlines(), 1):
             for m in HTTP_URL_RE.finditer(line):
                 raw_url = m.group(0)
@@ -659,7 +672,9 @@ def check_static_v2_xss(root: Path) -> Tuple[List[Finding], int]:
 
     for path in files:
         rel = _rel_posix(path, root)
-        text = _read_text_safe(path)
+        text = _read_listed(path)
+        if text is None:
+            continue
         suffix = path.suffix.lower()
         if suffix in {".html", ".htm"}:
             for m in INLINE_SCRIPT_RE.finditer(text):
@@ -771,7 +786,9 @@ def check_unsafe_python_calls(root: Path) -> Tuple[List[Finding], int]:
 
     for path in targets:
         rel = _rel_posix(path, root)
-        src = _read_text_safe(path)
+        src = _read_listed(path)
+        if src is None:
+            continue
         try:
             tree = ast.parse(src, filename=rel)
         except SyntaxError as exc:
@@ -1387,7 +1404,9 @@ def check_strategy_purity(root: Path) -> Tuple[List[Finding], int]:
 
     for path in files:
         rel = _rel_posix(path, root)
-        src = _read_text_safe(path)
+        src = _read_listed(path)
+        if src is None:
+            continue
         try:
             tree = ast.parse(src, filename=rel)
         except SyntaxError as exc:

@@ -118,3 +118,23 @@ def test_docstring_states_the_real_scope() -> None:
     doc = sa.__doc__ or ""
     for must in ("apex/app/static/", "/?classic=1", "apex/live", "scripts", "REVIEWED_HTML_SINKS", "heuristic"):
         assert must in doc, must
+
+
+def test_file_deleted_between_listing_and_read_is_skipped(monkeypatch):
+    # a file that vanishes mid-scan (temp file, editor swap) must not crash a required gate (#617 review)
+    import apex.security_audit as sa
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    real = sa._read_text_safe
+    hit = []
+
+    def flaky(path):
+        if not hit and Path(path).suffix == ".js":
+            hit.append(path)
+            raise FileNotFoundError(path)
+        return real(path)
+
+    monkeypatch.setattr(sa, "_read_text_safe", flaky)
+    rep = sa.run_audit(root)
+    assert hit
+    assert rep is not None
