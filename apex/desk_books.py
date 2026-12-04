@@ -63,7 +63,9 @@ ENTER, EXIT = 0.8, 0.6          # percentile to enter the long side and to stay 
 COST_BP = tl.COST_BP
 LAST_HOUR = 12                  # no decision after 12:00 UTC: by then the 23:00 reading is stale
 FLOW_H, FLOW_MIN = 24, 12
-STAND_IN_H = 2
+STAND_IN_H = 2                  # REGISTERED (HL_EDGE section 46): the 22:00 then 21:00 hours stand in for a missed 23:00. Do not widen here:
+                                # a wider window is a different rule, proposed as separately labelled books in docs/pending/W62_DESK_BOOKS_WIDE_WINDOW.md
+MISSES = "misses.jsonl"         # W62 A2: one line per (day, status) a decision did not happen, so a lost day is visible, never silent
 BLEND_MIN = 3
 INFO = "https://api.hyperliquid.xyz/info"
 
@@ -86,10 +88,11 @@ def breadth(d: pd.DataFrame) -> pd.Series:
 
 
 def signals(row: pd.Timestamp, p: Dict[str, pd.DataFrame], wallet_state: Path = wallet_book.STATE, learner_state: Path = tape_learner.STATE, twap_state: Path = declared_flow.STATE, kronos_state: Path = kronos_fwd.STATE, fresh_state: Path = fresh_flow.STATE,
-            lifecycle_state: Path = twap_lifecycle.STATE) -> Dict[str, pd.Series]:
-    """Every book's signal at the close of hour `row`, on the coins eligible in that hour."""
+            lifecycle_state: Path = twap_lifecycle.STATE, stand_in_h: int = STAND_IN_H) -> Dict[str, pd.Series]:
+    """Every book's signal at the close of hour `row`, on the coins eligible in that hour. `stand_in_h` is the registered STAND_IN_H for the
+    scored books; only a separately registered book may pass another value (every hour tried is at or before `row`, so any value is causal)."""
     close, ntl = p["mid_close"], p["ntl"]
-    tries = [row - pd.Timedelta(hours=k) for k in range(STAND_IN_H + 1)]
+    tries = [row - pd.Timedelta(hours=k) for k in range(int(stand_in_h) + 1)]
     coins: List[str] = []
     for r in tries:
         if r in close.index:
@@ -187,9 +190,56 @@ def tape_close(p: Dict[str, pd.DataFrame], coin: str, at: pd.Timestamp) -> Optio
     return float(x.iloc[-1]) if len(x) else None
 
 
+def misses(state: Path = STATE) -> List[dict]:
+    p = Path(state) / MISSES
+    out = []
+    for line in p.read_text(encoding="utf-8").splitlines() if p.exists() else ():
+        try:
+            out.append(json.loads(line))
+        except ValueError:                                     # a torn last line is not a reason to lose the others
+            continue
+    return out
+
+
+def _note_miss(state: Path, day: str, status: str, now: pd.Timestamp) -> None:
+    """Appends (day, status) once. Observability only: it never makes a decision, and a day past LAST_HOUR is never decided afterwards."""
+    if any(m.get("day") == day and m.get("status") == status for m in misses(state)):
+        return
+    try:
+        Path(state).mkdir(parents=True, exist_ok=True)
+        with open(Path(state) / MISSES, "a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps({"day": day, "status": status, "first_seen": str(now)}) + "\n")
+    except OSError:
+        pass
+
+
+def missed_days(state: Path = STATE) -> List[dict]:
+    """Days lost for good: the deadline passed with no book decided. Each with the last reason seen before the deadline."""
+    decided = {j["day"] for j in journal(state)}
+    by_day: Dict[str, List[str]] = {}
+    for m in misses(state):
+        by_day.setdefault(m["day"], []).append(m["status"])
+    out = []
+    for day, seen in sorted(by_day.items()):
+        if "past the hour for today" in seen and day not in decided:
+            why = [x for x in seen if x != "past the hour for today"]
+            out.append({"day": day, "reason": why[-1] if why else "no tick before the deadline"})
+    return out
+
+
 def decide(state: Path = STATE, now: Optional[pd.Timestamp] = None, p: Optional[Dict[str, pd.DataFrame]] = None, mids: Callable = live_mids, sig: Callable = signals) -> dict:
-    """One decision a day for every book, appended once. Marks yesterday's weights first."""
+    """One decision a day for every book, appended once. Marks yesterday's weights first. A day that ends undecided is journalled in
+    MISSES with its reason (W62 A2); the rule itself is the registered one."""
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+    out = _decide(state, now, p, mids, sig)
+    day = str(now.floor("D").date())
+    decided_today = any(j["day"] == day for j in journal(state))
+    if out.get("status") not in ("ok", "decided today", "awaiting source") and not decided_today:
+        _note_miss(state, day, str(out.get("status")), now)
+    return out
+
+
+def _decide(state: Path, now: pd.Timestamp, p: Optional[Dict[str, pd.DataFrame]], mids: Callable, sig: Callable) -> dict:
     day, row = now.floor("D"), now.floor("D") - pd.Timedelta(hours=1)
     past = journal(state)
     done = {j["book"] for j in past if j["day"] == str(day.date())}
@@ -285,7 +335,9 @@ def status_line(state: Path = STATE) -> str:
     s = summary(state)
     cand = [r["book"] for r in s if r["verdict"] == "CANDIDATE"]
     parts = ", ".join(f"{r['book']} {r['total']:+.2%}" for r in s if r["days"]) or "first positions taken, nothing scored yet"
-    return f"Desk books (paper, daily, since {j[0]['day']}): {max(r['days'] for r in s)} scored days; {parts}. " + (f"Candidates: {', '.join(cand)}" if cand else f"First look at {tl.CHECKPOINT_DAYS[0]} days.")
+    lost = [m for m in missed_days(state) if m["day"] > j[-1]["day"]]
+    gap = f" {len(lost)} decision day(s) lost since the last decision ({lost[-1]['day']}: {lost[-1]['reason']})." if lost else ""
+    return f"Desk books (paper, daily, since {j[0]['day']}): {max(r['days'] for r in s)} scored days; {parts}.{gap} " + (f"Candidates: {', '.join(cand)}" if cand else f"First look at {tl.CHECKPOINT_DAYS[0]} days.")
 
 
 def table(state: Path = STATE) -> str:

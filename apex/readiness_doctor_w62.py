@@ -29,7 +29,7 @@ Checks:
   rust_stage_kernels_contract      stage_kernels/<n> agrees across core_bridge.py, stage_kernels.rs and the N-API twins.
   rust_native_build_freshness      (advisory) native N-API binary / PyO3 wheel present and newer than their Rust sources.
   owner_mainnet_posture            (advisory) arm_signed / flatten_keeps_stops / info_retry and the ARMED files.
-  owner_disk_space                 (advisory) free disk: WARN < 20 GB (the tape recorder stops), FAIL < 5 GB.
+  owner_disk_space                 (advisory) free disk: WARN < 20 GB (the tape recorder warns; it stops at 3 GB), FAIL < 5 GB.
 """
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ PAPER_SHADOW_ONLY: bool = True
 LIVE_ORDER_CAPABLE: bool = False
 
 EXPECTED_STAGE_KERNELS_CONTRACT: int = 2
-DISK_WARN_BYTES: int = 20 * 1024 ** 3      # apex/hl_recorder.py MIN_FREE_GB: the tape recorder stops below this
+DISK_WARN_BYTES: int = 20 * 1024 ** 3      # apex/hl_recorder.py WARN_FREE_GB: the tape recorder warns below this (stops at MIN_FREE_GB = 3 GB)
 DISK_FAIL_BYTES: int = 5 * 1024 ** 3
 REBUILD_HINT: str = "python -m apex.rust_build; cargo build --release --manifest-path rust/apex-napi/Cargo.toml"
 
@@ -1079,11 +1079,11 @@ def check_owner_disk_space(root: Path, owner_actions: list[str],
             errors.append("free disk below 5 GB: agents and SQLite stores fail (T3 SQLITE_FULL)")
         elif free < DISK_WARN_BYTES:
             band = "LT_20GB"
-            warnings.append("free disk below 20 GB: the HL tape recorder (MIN_FREE_GB=20) stops recording")
+            warnings.append("free disk below 20 GB: the HL tape recorder warns (WARN_FREE_GB=20) and stops recording at 3 GB (MIN_FREE_GB)")
         else:
             band = "GE_20GB"
     if band in ("LT_5GB", "LT_20GB"):
-        owner_actions.append("Disk: free space above 20 GB (prune merged worktrees) so the tape recorder records again.")
+        owner_actions.append("Disk: free space above 20 GB (prune merged worktrees) so the tape recorder leaves its low-disk band.")
     chk = _check("owner_disk_space", "Free Disk Space (advisory; WARN < 20 GB, FAIL < 5 GB)", errors,
                  f"free disk band {band}", {"band": band, "volatile": {"free_gb": None if free is None else round(free / 1024 ** 3, 1)}},
                  warnings=warnings, hard=False)
