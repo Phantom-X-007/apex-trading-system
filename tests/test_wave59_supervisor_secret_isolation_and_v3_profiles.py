@@ -182,7 +182,8 @@ const rmTree = (d) => { try { fs.rmSync(d, { recursive: true, force: true, maxRe
 
 
 # ================================================================================== 1. per-bot secret isolation
-EVM_SHARED = {"APEX_EVM_OPERATOR_PRIVATE_KEY_FILE", "APEX_EVM_RELAY_AUTH_KEY", "FLASHBOTS_SIGNER_KEY", "FLASHBOTS_AUTH_KEY"}
+EVM_SHARED: set[str] = set()  # W62 B2: the shared EVM operator / relay auth / Flashbots keys reach no bot
+EVM_SHARED_WITHHELD = {"APEX_EVM_OPERATOR_PRIVATE_KEY_FILE", "APEX_EVM_RELAY_AUTH_KEY", "FLASHBOTS_SIGNER_KEY", "FLASHBOTS_AUTH_KEY"}
 SOL_SHARED = {"APEX_SOL_PRIVATE_KEY", "APEX_SOL_KEYPAIR_FILE", "JITO_AUTH_KEYPAIR", "HELIUS_API_KEY", "TRITON_API_TOKEN"}
 HYPEREVM_OPERATOR = {"APEX_OPERATOR_KEY", "APEX_SEARCHER_KEY", "APEX_DEPLOYER_KEY", "APEX_PRIVATE_KEY", "APEX_OPERATOR_PRIVATE_KEY_FILE"}
 EXPECTED_SECRETS = {
@@ -302,7 +303,9 @@ def test_build_child_env_hands_each_bot_only_its_own_secrets(tmp_path: Path) -> 
         assert bots[bot_id]["allowed_secret_patterns"] == 0 and bots[bot_id]["secret_named"] == [], bot_id
     # a table without a policy (tests, the soak harness's already-stripped env) keeps the old passthrough, minus Telegram by name AND by
     # value; a plain object carrying a production id still gets that bot's policy
-    every = set().union(*EXPECTED_SECRETS.values()) | NEVER
+    for bot_id in bots:                                                                   # W62 B2: no bot holds a shared EVM key
+        assert not set(bots[bot_id]["secrets"]) & EVM_SHARED_WITHHELD, bot_id
+    every = set().union(*EXPECTED_SECRETS.values()) | NEVER | EVM_SHARED_WITHHELD
     legacy_want = every - TELEGRAM_BY_NAME - TELEGRAM_BY_VALUE
     assert set(out["legacy"]["null_spec"]) == legacy_want and set(out["legacy"]["unknown_id"]) == legacy_want
     assert out["legacy_admits_telegram_value"] is False
@@ -414,8 +417,10 @@ def test_every_secret_and_endpoint_variable_a_bot_reads_still_reaches_that_bot(t
                 "oracle_rebase_bot": "ORACLE_REBASE", "stablecoin_depeg_bot": "STABLE_DEPEG"}
     for bot_id, prefix in prefixes.items():
         assert out[bot_id]["prefix"] == prefix, bot_id
-        for name in (f"{prefix}_PRIVATE_KEY_FILE", f"{prefix}_PRIVATE_KEY", f"{prefix}_RELAY_AUTH_KEY_FILE", "APEX_EVM_OPERATOR_PRIVATE_KEY_FILE"):
+        for name in (f"{prefix}_PRIVATE_KEY_FILE", f"{prefix}_PRIVATE_KEY", f"{prefix}_RELAY_AUTH_KEY_FILE"):
             assert name in out[bot_id]["names"], (bot_id, name)
+        for name in ("APEX_EVM_OPERATOR_PRIVATE_KEY_FILE", "APEX_EVM_OPERATOR_PRIVATE_KEY", "APEX_EVM_RELAY_AUTH_KEY"):  # W62 B2
+            assert name not in out[bot_id]["names"], (bot_id, name)
 
 
 # ================================================================================== 2. meme_jito_bot gas-floor watchdog

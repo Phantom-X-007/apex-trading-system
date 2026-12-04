@@ -744,14 +744,69 @@ export function verifyFlashbotsSignatureHeader(header, body) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Key loading (bot-specific first, then the shared APEX operator key); values never reach an error or a log
+// Key loading (W62 B2/B4: bot-specific variables only); values never reach an error or a log
 // ---------------------------------------------------------------------------------------------------------------
+/**
+ * Shared names that are never a source when armed (W62 B2): one compromised bot must not hold every other bot's funds key
+ * (or relay reputation key). An armed bot whose own variable is missing reports SHARED_KEY_REFUSED when one of these is set.
+ */
+export const SHARED_OPERATOR_KEY_VARS = Object.freeze(["APEX_EVM_OPERATOR_PRIVATE_KEY_FILE", "APEX_EVM_OPERATOR_PRIVATE_KEY"]);
+export const SHARED_RELAY_AUTH_KEY_VARS = Object.freeze(["APEX_EVM_RELAY_AUTH_KEY_FILE", "APEX_EVM_RELAY_AUTH_KEY"]);
+
+/** The funds key of one bot: `<PREFIX>_PRIVATE_KEY_FILE` (preferred) or `<PREFIX>_PRIVATE_KEY`. Never the shared key. */
 export function keySourceCandidates(prefix) {
-  return [`${prefix}_PRIVATE_KEY_FILE`, `${prefix}_PRIVATE_KEY`, "APEX_EVM_OPERATOR_PRIVATE_KEY_FILE", "APEX_EVM_OPERATOR_PRIVATE_KEY"];
+  return [`${prefix}_PRIVATE_KEY_FILE`, `${prefix}_PRIVATE_KEY`];
 }
 
+/** The X-Flashbots-Signature reputation key of one bot (W62 B4: required in relays mode, never the funds key). */
 export function relayAuthKeyCandidates(prefix) {
-  return [`${prefix}_RELAY_AUTH_KEY_FILE`, `${prefix}_RELAY_AUTH_KEY`, "APEX_EVM_RELAY_AUTH_KEY_FILE", "APEX_EVM_RELAY_AUTH_KEY"];
+  return [`${prefix}_RELAY_AUTH_KEY_FILE`, `${prefix}_RELAY_AUTH_KEY`];
+}
+
+/** Key-file rule text shared by errors and help: POSIX owner + mode, and the Windows exception said out loud. */
+export const KEY_FILE_RULE =
+  "a regular file (not a symlink) of <= 4096 bytes; on POSIX owned by this process's user with mode 0600 (mode & 0o077 == 0); " +
+  "on Windows the owner/mode rule is skipped (POSIX modes do not exist there): restrict the file's ACL to the service account";
+
+/**
+ * W62 B5: read a small private key file without following a symlink. lstat (a symlink is refused), regular file <= 4 KiB,
+ * POSIX owner == this process and mode & 0o077 == 0, then open with O_NOFOLLOW and fstat the descriptor (same dev/ino, so a
+ * swap between the checks is refused). Throws Error with a fixed `reason`; never the contents.
+ */
+export function readPrivateKeyFile(file, { fsImpl = fs, platform = process.platform, uid = typeof process.getuid === "function" ? process.getuid() : null } = {}) {
+  const fail = (reason) => Object.assign(new Error(reason), { reason });
+  let st;
+  try {
+    st = fsImpl.lstatSync(file);
+  } catch {
+    throw fail("KEY_FILE_UNREADABLE");
+  }
+  if (st.isSymbolicLink()) throw fail("KEY_FILE_SYMLINK");
+  if (!st.isFile() || st.size > 4096) throw fail("KEY_FILE_NOT_SMALL_REGULAR");
+  if (platform !== "win32") {
+    if (uid === null || st.uid !== uid) throw fail("KEY_FILE_OWNER_MISMATCH");
+    if ((st.mode & 0o077) !== 0) throw fail("KEY_FILE_PERMISSIONS_TOO_OPEN");
+  }
+  let fd;
+  try {
+    fd = fsImpl.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  } catch {
+    throw fail("KEY_FILE_UNREADABLE");
+  }
+  try {
+    const ft = fsImpl.fstatSync(fd);
+    // Windows lstat reports dev 0 while fstat reports the volume serial: compare the file index there, dev + ino on POSIX
+    if (!ft.isFile() || ft.ino !== st.ino || (platform !== "win32" && ft.dev !== st.dev) || ft.size > 4096) throw fail("KEY_FILE_CHANGED");
+    return fsImpl.readFileSync(fd, "utf8");
+  } catch (err) {
+    throw err?.reason ? err : fail("KEY_FILE_UNREADABLE");
+  } finally {
+    try {
+      fsImpl.closeSync(fd);
+    } catch {
+      // best effort
+    }
+  }
 }
 
 /** The first configured variable name of `candidates` (no I/O, no value), or null. */
@@ -764,17 +819,16 @@ export function describeKeySource(env, candidates) {
 }
 
 /** Read the key named by `source` (file <= 4 KiB or env value) and return a signer. Errors name the variable only. */
-export function loadSignerFromSource(env, source, { fsImpl = fs } = {}) {
+export function loadSignerFromSource(env, source, { fsImpl = fs, platform, uid } = {}) {
   if (!source) throw new LiveSignerError("NO_KEY_CONFIGURED", "no operator key variable is set");
   let raw;
   if (source.kind === "file") {
     const file = String(env[source.name]).trim();
     try {
-      const st = fsImpl.statSync(file);
-      if (!st.isFile() || st.size > 4096) throw new Error("not a small regular file");
-      raw = fsImpl.readFileSync(file, "utf8");
-    } catch {
-      throw new LiveSignerError("KEY_FILE_UNREADABLE", `${source.name} does not name a readable key file`);
+      raw = readPrivateKeyFile(file, { fsImpl, ...(platform ? { platform } : {}), ...(uid !== undefined ? { uid } : {}) });
+    } catch (err) {
+      const reason = err?.reason ?? "KEY_FILE_UNREADABLE";
+      throw new LiveSignerError(reason, `${source.name} refused (${reason}): the key file must be ${KEY_FILE_RULE}`);
     }
   } else {
     raw = env[source.name];
@@ -1435,7 +1489,12 @@ export function loadEvmLiveConfig(env, spec) {
       return undefined;
     }
   };
-  if (!config.keySource) problems.push(`no operator key: set ${P}_PRIVATE_KEY_FILE (or APEX_EVM_OPERATOR_PRIVATE_KEY_FILE)`);
+  if (!config.keySource) {
+    const shared = SHARED_OPERATOR_KEY_VARS.find((n) => String(env?.[n] ?? "").trim() !== "");
+    problems.push(shared
+      ? `SHARED_KEY_REFUSED: ${shared} is never used when armed; set this bot's own ${P}_PRIVATE_KEY_FILE`
+      : `no operator key: set ${P}_PRIVATE_KEY_FILE (this bot's own key; the shared APEX_EVM_OPERATOR_PRIVATE_KEY[_FILE] is refused)`);
+  }
   config.priorityBidBps = guard(() => intEnv(env, `${P}_PRIORITY_BID_BPS`, 5_000, { min: 0, max: 9_500 })) ?? 0;
   config.gasBufferBps = guard(() => intEnv(env, `${P}_GAS_BUFFER_BPS`, 12_000, { min: 10_000, max: 20_000 })) ?? 12_000;
   config.profitToleranceBps = guard(() => intEnv(env, `${P}_PROFIT_TOLERANCE_BPS`, 1_000, { min: 0, max: 5_000 })) ?? 1_000;
@@ -1513,6 +1572,13 @@ export function loadEvmLiveConfig(env, spec) {
     config.chains.set(cid, c);
     if (config.primaryChainId === null) config.primaryChainId = cid;
   }
+  // W62 B4: relays mode signs X-Flashbots-Signature with a dedicated reputation key, never with the funds key
+  if (!config.relayAuthKeySource && [...config.chains.values()].some((c) => c.submitMode === "relays")) {
+    const shared = SHARED_RELAY_AUTH_KEY_VARS.find((n) => String(env?.[n] ?? "").trim() !== "");
+    problems.push(shared
+      ? `SHARED_KEY_REFUSED: ${shared} is never used when armed; set this bot's own ${P}_RELAY_AUTH_KEY_FILE`
+      : `NO_RELAY_AUTH_KEY: relays mode needs ${P}_RELAY_AUTH_KEY_FILE (a dedicated X-Flashbots-Signature key, never the funds key)`);
+  }
   return { armed, ok: problems.length === 0, problems, config };
 }
 
@@ -1578,7 +1644,14 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
   const lockDir = deps.lockDir ?? DEFAULT_SIGNER_LOCK_DIR;
   const breaker = deps.breaker ?? { check: () => ({ ok: true, reason: null }), recordRevert: () => {}, recordSuccess: () => {} };
   const signer = deps.signer ?? loadSignerFromSource(env, config.keySource, { fsImpl });
-  const relayAuthSigner = deps.relayAuthSigner ?? (config.relayAuthKeySource ? loadSignerFromSource(env, config.relayAuthKeySource, { fsImpl }) : signer);
+  const relayAuthSigner = deps.relayAuthSigner ?? (config.relayAuthKeySource ? loadSignerFromSource(env, config.relayAuthKeySource, { fsImpl }) : null);
+  // W62 B4: never sign relay auth with the funds key, and never open a relays-mode chain without a dedicated auth key
+  if (relayAuthSigner && lc(relayAuthSigner.address) === lc(signer.address)) {
+    throw new LiveSignerError("RELAY_AUTH_IS_FUNDS_KEY", `${config.prefix}_RELAY_AUTH_KEY must be a separate key, not the funds key`);
+  }
+  if (!relayAuthSigner && [...config.chains.values()].some((c) => c.submitMode === "relays")) {
+    throw new LiveSignerError("NO_RELAY_AUTH_KEY", `relays mode needs ${config.prefix}_RELAY_AUTH_KEY_FILE (never the funds key)`);
+  }
   const locks = [];
   const chains = new Map();
   const releaseAll = () => {

@@ -160,11 +160,18 @@ export function createMockEvm({
   };
 }
 
-/** A complete armed env for one bot prefix (key file, https RPC, private relays, caps). */
-export function armedEnv(prefix, { keyFile, chainId = 1, executor = null, extra = {} } = {}) {
+/** The dedicated X-Flashbots-Signature key writeKeyFile() puts next to the funds key (W62 B4: never the funds key). */
+export const RELAY_AUTH_KEY_LABEL = "relay-auth";
+export const relayAuthKeyFileFor = (keyFile) => path.join(path.dirname(String(keyFile)), "relay_auth.key");
+/** The address of the relay auth key writeKeyFile() writes (what every X-Flashbots-Signature must recover to). */
+export const relayAuthAddress = () => createSigner(testKey(RELAY_AUTH_KEY_LABEL)).address;
+
+/** A complete armed env for one bot prefix (funds key file, relay auth key file, https RPC, private relays, caps). */
+export function armedEnv(prefix, { keyFile, chainId = 1, executor = null, extra = {}, relayAuthKeyFile } = {}) {
   const env = {
     [`${prefix}_LIVE_ARMED`]: "1",
     [`${prefix}_PRIVATE_KEY_FILE`]: keyFile,
+    ...(relayAuthKeyFile === null ? {} : { [`${prefix}_RELAY_AUTH_KEY_FILE`]: relayAuthKeyFile ?? relayAuthKeyFileFor(keyFile) }),
     [`${prefix}_LIVE_CHAIN_IDS`]: String(chainId),
     [`${prefix}_LIVE_RPC_URLS_${chainId}`]: RPC_URL,
     [`${prefix}_SUBMIT_MODE_${chainId}`]: "relays",
@@ -176,8 +183,10 @@ export function armedEnv(prefix, { keyFile, chainId = 1, executor = null, extra 
   return env;
 }
 
+/** Writes the funds key (operator.key) and a separate relay auth key (relay_auth.key), both 0600; returns the funds key path. */
 export function writeKeyFile(dir, key = testKey()) {
   const f = path.join(dir, "operator.key");
   fs.writeFileSync(f, `${key}\n`, { mode: 0o600 });
+  fs.writeFileSync(relayAuthKeyFileFor(f), `${testKey(RELAY_AUTH_KEY_LABEL)}\n`, { mode: 0o600 });
   return f;
 }

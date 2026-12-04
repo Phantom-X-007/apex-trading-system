@@ -174,8 +174,9 @@ test("the key never leaks: JSON.stringify / util.inspect / Object.keys / loader 
     assert.ok(!msg.includes(hexBody.slice(0, 16)));
     const good = writeKeyFile(dir, key);
     assert.equal(S.loadSignerFromSource({ X_PRIVATE_KEY_FILE: good }, { name: "X_PRIVATE_KEY_FILE", kind: "file" }).address, signer.address);
-    assert.equal(S.loadSignerFromSource({ APEX_EVM_OPERATOR_PRIVATE_KEY: key }, { name: "APEX_EVM_OPERATOR_PRIVATE_KEY", kind: "env" }).address, signer.address);
+    assert.equal(S.loadSignerFromSource({ KEEPER_PRIVATE_KEY: key }, { name: "KEEPER_PRIVATE_KEY", kind: "env" }).address, signer.address);
     assert.deepEqual(S.describeKeySource({ KEEPER_PRIVATE_KEY_FILE: good, APEX_EVM_OPERATOR_PRIVATE_KEY: key }, S.keySourceCandidates("KEEPER")), { name: "KEEPER_PRIVATE_KEY_FILE", kind: "file" });
+    assert.equal(S.describeKeySource({ APEX_EVM_OPERATOR_PRIVATE_KEY: key }, S.keySourceCandidates("KEEPER")), null, "W62 B2: the shared key is never a source");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -481,7 +482,8 @@ test("EOA plan end to end: re-simulated, capped, signed, journaled BEFORE send, 
     assert.equal(mock.state.relayLog.length, 4, "2 relays x 2 target blocks");
     for (const e of mock.state.relayLog) {
       assert.equal(e.method, "eth_sendBundle");
-      assert.equal(e.signedBy, mock.signer.address, "every relay request carries a verifying X-Flashbots-Signature");
+      assert.equal(e.signedBy, S.createSigner(testKey("relay-auth")).address, "every relay request carries a verifying X-Flashbots-Signature");
+      assert.notEqual(e.signedBy, mock.signer.address, "W62 B4: signed by the dedicated relay auth key, never the funds key");
       assert.deepEqual(e.params[0].revertingTxHashes, []);
     }
     assert.deepEqual([...new Set(mock.state.relayLog.map((e) => e.params[0].blockNumber))].sort(), [S.toQuantity(20_000_001n), S.toQuantity(20_000_002n)]);
@@ -963,7 +965,7 @@ test("a builder's private eth_sendRawTransaction pool has no block expiry: the r
     const r = await session.executeOne({ id: "raw", chainId: 1, kind: "EOA", to: A(0x9006), data: `0x1c1b8772${"00".repeat(32)}`, expectedProfitWei: 10n ** 16n });
     assert.equal(r.outcome, "BROADCAST", JSON.stringify(r));
     assert.equal(mock.state.relayLog[0].method, "eth_sendRawTransaction");
-    assert.equal(mock.state.relayLog[0].signedBy, mock.signer.address);
+    assert.equal(mock.state.relayLog[0].signedBy, S.createSigner(testKey("relay-auth")).address, "W62 B4: the relay auth key, not the funds key");
     assert.equal(session.journal(1).record().expiring, false);
     mock.state.headNumber += 50n;
     assert.equal((await session.reconcile(1)).state, "PENDING_UNSEEN", "past the bundle window but not provably dead: keep blocking");
