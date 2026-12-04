@@ -59,6 +59,7 @@ from . import hl_core_exec as hx
 from . import inflight
 
 MAINNET_API = "https://api.hyperliquid.xyz"
+INFO_POST: Callable = hx.INFO_POST     # W62 G-2: default for every public info read here (http_keepalive.post; see hl_core_exec.INFO_POST)
 STATE = Path("state/mainnet")
 BOOK = STATE / "book"
 CONFIG = STATE / "config.json"
@@ -240,7 +241,7 @@ def _lev_read(address: str, coin: str, post: Callable) -> Tuple[Optional[float],
     return (_lev_num(lev.get("value")) if lev.get("type") == "cross" else None), False
 
 
-def warm_leverage(address: str, coins, post: Callable = requests.post, known: Optional[Mapping[str, float]] = None,
+def warm_leverage(address: str, coins, post: Callable = INFO_POST, known: Optional[Mapping[str, float]] = None,
                   clock: Callable[[], float] = time.monotonic, sleep: Optional[Callable] = None) -> dict:
     """Each coin's leverage for the margin check before an opening order (see LEV_WARM_MAX): from known (this pass's own), LEV_CACHE, or
     a paced read. {"lev": every coin, 1.0 where not read, "cached", "read", "failed", "skipped"}. Writes the cache once. Never raises."""
@@ -592,7 +593,7 @@ def _arm_token(rec: Optional[dict]) -> Optional[tuple]:
     return (rec.get("arm_id"), rec.get("at"), rec.get("cap_usd"), rec.get("runner"), rec.get("host"), rec.get("mac"))
 
 
-def arm(phrase: str, now: Optional[pd.Timestamp] = None, by: str = "owner", post: Callable = requests.post, check: Optional[Callable] = None) -> dict:
+def arm(phrase: str, now: Optional[pd.Timestamp] = None, by: str = "owner", post: Callable = INFO_POST, check: Optional[Callable] = None) -> dict:
     from . import stack_exec as se
     cfg = config()
     if phrase.strip() != arm_phrase(cfg):
@@ -665,7 +666,7 @@ def switch_on(key: str, cfg: Optional[dict] = None) -> bool:
         return False
 
 
-def info(body: dict, post: Callable = requests.post, pause: Optional[Callable] = None):
+def info(body: dict, post: Callable = INFO_POST, pause: Optional[Callable] = None):
     """A public read of the info endpoint (never an order: those go through ccxt and the signer). With info_retry on (audit E02), a 429,
     a 5xx, a timeout or a dropped connection is asked again after INFO_RETRY_S, so one lost answer no longer costs a limit or flatten
     pass five minutes (a FLATTEN made about 50 reads in a row before its first close). Another 4xx is never retried. The config is read
@@ -838,7 +839,7 @@ def _read_pool() -> ThreadPoolExecutor:
         return _READ_POOL[0]
 
 
-def account_read(address: str, post: Callable = requests.post) -> dict:
+def account_read(address: str, post: Callable = INFO_POST) -> dict:
     """The mainnet account as anyone can read it: perp equity, positions, margin, its mode, spot USDC and its approved agents.
     With oms_switches.PARTIAL_ACCOUNT_READ on, a failed side read (the agents, the builder dex, the spot outside a unified account) is
     named in "unread" instead of raised; the reads the equity rests on still raise."""
@@ -1303,7 +1304,7 @@ def pilot_cap_clipping_audit(targets: Mapping, per_coin_cap: Decimal = Decimal("
     return _clip_audit_result("WARN" if warn else "OK", msg, cap_d, clipped, [], total)
 
 
-def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post, cfg: Optional[dict] = None, save: bool = True) -> dict:
+def readiness(now: Optional[pd.Timestamp] = None, post: Callable = INFO_POST, cfg: Optional[dict] = None, save: bool = True) -> dict:
     """Every check the armed loop also makes before each pass. Public reads only."""
     from . import dynamic
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
@@ -1492,7 +1493,7 @@ def agent_expiry(cfg: dict, acct: dict, now: pd.Timestamp) -> Tuple[str, str]:
     return f"valid until {until:%Y-%m-%d} ({days:.0f} days)", "ok"
 
 
-def other_hosts_stops(address: str, post: Callable = requests.post) -> Tuple[List[str], Optional[str]]:
+def other_hosts_stops(address: str, post: Callable = INFO_POST) -> Tuple[List[str], Optional[str]]:
     """(the coins with a protective stop another machine placed resting on the account, why they could not be read or None). A public
     read of the open orders. After a move from one machine to another the old machine's stops are not this one's to cancel (cancel_all
     touches only its own), so arming waits until they are gone (review, 2026-11-18)."""
@@ -1672,7 +1673,7 @@ def _dry_venue_class():
 
 
 def dry_run(now: Optional[pd.Timestamp] = None, cfg: Optional[dict] = None, equity: Optional[float] = None, exchange=None,
-            post: Callable = requests.post) -> dict:
+            post: Callable = INFO_POST) -> dict:
     """The first live pass at the cap (or the account's equity when lower) through the live venue, on a simulated flat account in a fresh
     folder: the orders it would send, recorded by an exchange that sends nothing (DryMainnetVenue). Nothing is signed."""
     from . import stack_exec as se
@@ -1985,7 +1986,7 @@ class MainnetVenue(Venue):
     _acct: Optional[dict] = None                     # the last account_read, which the spot leg reads its balances from (one snapshot)
     _hype_sent = Decimal(0)                          # HYPE perp filled since that read, so the naked-short check sees this pass's own fills
 
-    def __init__(self, ex, address: str, cap_usd: float, post: Callable = requests.post, builder: Optional[set] = None,
+    def __init__(self, ex, address: str, cap_usd: float, post: Callable = INFO_POST, builder: Optional[set] = None,
                  modes: Optional[Dict[str, dict]] = None):
         self.ex, self.address, self.cap, self._post = ex, address, float(cap_usd), post
         self.close_only: bool = False
@@ -2888,7 +2889,7 @@ def _would_trip_pre(acct: Optional[dict], cfg: dict, cap: float, now: pd.Timesta
     return bool(isinstance(real_st, dict) and real_st and hx.check_halt(eq, dict(real_st), day, max_dd=dd, max_day=dl, at=now))
 
 
-def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, post: Callable = requests.post, exchange=None,
+def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, post: Callable = INFO_POST, exchange=None,
              reuse_exchange: bool = False) -> dict:
     """One pass of the armed loop. "full" in the result is True when the book's full pass ran (not the limits alone): main() counts the
     hour's full pass done only then. reuse_exchange: the loop's passes share one exchange object (shared_exchange); main() alone sets it.

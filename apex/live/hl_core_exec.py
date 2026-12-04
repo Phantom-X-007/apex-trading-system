@@ -32,9 +32,16 @@ import requests
 
 from ..desk.execution import (MARGIN_SKIP, MAX_SLICES, MAX_SLIPPAGE, STALE_SKIP, Executioner, HyperliquidTestnetVenue, PaperVenue, Venue, _cloid, price_band_breach,
                               read_book, sent_price, write_book)
+from .. import http_keepalive
 from ..desk.risk import RiskDecision, RiskLimits, flatten_decision, review
 from ..fsutil import is_corrupt, read_json_safe, replace_retry, write_durable
 from .order_gate import OrderGate
+
+# W62 G-2: the default for this module's public info reads (POST /info, never an order). requests.post opened a new TCP + TLS connection
+# per read; http_keepalive.post sends the same request on one kept-alive requests.Session per thread, with the caller's timeout unchanged,
+# no cookies kept, a socket idle over IDLE_MAX_S closed first, and only a stale-socket ConnectionError (never a timeout) re-sent once on a
+# new connection, exactly as requests.post would have sent it. The armed loops already pass it (mainnet.main, stack_testnet.main).
+INFO_POST: Callable = http_keepalive.post
 
 TARGETS = Path("state/fund/hl_shadow/hl_core_targets.json")
 STATE = Path("state/hl_core_exec")
@@ -137,7 +144,7 @@ NET_DOWN_S = 600.0
 _net_down_until = 0.0
 
 
-def mainnet_mids(post: Callable = requests.post, pause: Callable = time.sleep, clock: Callable = time.monotonic) -> Dict[str, float]:
+def mainnet_mids(post: Callable = INFO_POST, pause: Callable = time.sleep, clock: Callable = time.monotonic) -> Dict[str, float]:
     """Read again through about a minute of 5xx, 429 or a dropped connection. The limits are looked at once an hour, so one failed read
     skips them for an hour: on 2026-11-07 a 502 that lasted under a minute failed all four books' limit steps. A client error is not retried.
     After a read that failed on the connection through every retry, reads fail at once for NET_DOWN_S (see above)."""
