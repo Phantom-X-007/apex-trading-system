@@ -46,6 +46,13 @@ INVARIANTS
       unreadable balance it is sent with "BALANCE_UNVERIFIED" (an unfundable tx is rejected by the relay / chain anyway). It is
       refused (REDUCTION_UNFUNDABLE) only when the balance WAS read and is below the bundle's own cost, which cannot land: EVM
       simulated gasFees, Jito tip, Sui gas budget (the configured sender / fee payer pays, as the floor already assumes).
+  I11 BACKRUN ORDER (hard line 1, no front-run / sandwich shape). A bundle's legs are classed from the signed bytes, never from a
+      caller flag: OURS (EVM: the sender recovered from the signature is `sender_address`; Solana: `fee_payer` is one of the tx's
+      required signers), FOREIGN (any other readable signer) or UNKNOWN (signer unreadable). Every FOREIGN/UNKNOWN tx must come
+      before all of ours: a non-ours tx after one of ours is BUNDLE_SANDWICH_SHAPE_REFUSED when it touches a pool / contract an
+      earlier tx of ours touches (EVM `to` + access list + 7702 delegates; Solana writable static accounts), otherwise
+      BUNDLE_FOREIGN_TX_AFTER_OURS. A bundle that carries ours AND an UNKNOWN tx is BUNDLE_SIGNER_UNRECOVERABLE (order unprovable).
+      Backruns [victim..., ours...], liquidations / OEV [oracle update..., ours...] and all-ours bundles pass unchanged.
 
 FAILURE MODES
   crash mid-send       the in-memory registry is lost. bundle_id is deterministic, so a restarted caller rebuilds the same id and
@@ -943,6 +950,78 @@ def validate_evm_raw_tx(raw: Any) -> str:
     return raw.lower()
 
 
+LEG_OURS = "OURS"
+LEG_FOREIGN = "FOREIGN"
+LEG_UNKNOWN = "UNKNOWN"
+
+
+def check_bundle_order(legs: Sequence[Tuple[str, frozenset]]) -> Dict[str, int]:
+    """I11: legs are (role, touched pools/contracts) in bundle order. Raises TransportBlocked on a front-run or sandwich shape."""
+    roles = [role for role, _ in legs]
+    if LEG_OURS in roles and LEG_UNKNOWN in roles:
+        raise TransportBlocked("BUNDLE_SIGNER_UNRECOVERABLE",
+                               f"tx {roles.index(LEG_UNKNOWN)}: signer unreadable in a bundle that carries ours")
+    seen_ours: set = set()
+    any_ours = False
+    for j, (role, touched) in enumerate(legs):
+        if role == LEG_OURS:
+            any_ours = True
+            seen_ours |= touched
+        elif any_ours:
+            if touched & seen_ours:
+                raise TransportBlocked("BUNDLE_SANDWICH_SHAPE_REFUSED",
+                                       f"tx {j} (not ours) follows ours on a shared pool/contract")
+            raise TransportBlocked("BUNDLE_FOREIGN_TX_AFTER_OURS",
+                                   f"tx {j} (not ours) follows ours; foreign txs must lead (backrun only)")
+    return {role: roles.count(role) for role in (LEG_OURS, LEG_FOREIGN, LEG_UNKNOWN)}
+
+
+# typed tx -> (field count, index of `to`, index of accessList); yParity, r, s are always the last three fields
+_EVM_TYPED_FIELDS = {0x01: (11, 4, 7), 0x02: (12, 5, 8), 0x04: (13, 5, 8)}
+
+
+def _addr20(value: Any) -> Optional[str]:
+    return "0x" + value.hex() if isinstance(value, bytes) and len(value) == 20 else None
+
+
+def evm_tx_sender_and_touched(raw: str) -> Tuple[Optional[str], frozenset]:
+    """(lowercase sender recovered from the signature, or None if unreadable; addresses the tx names: to, access list, 7702)."""
+    try:
+        import rlp                                       # lazy: only bundle builds need it (requirements.lock pins rlp, eth-keys)
+        from eth_hash.auto import keccak
+        from eth_keys import keys as eth_keys
+        data = bytes.fromhex(raw[2:])
+        if data[0] >= 0xC0:                              # legacy: [nonce, gasPrice, gas, to, value, data, v, r, s]
+            items = rlp.decode(data, strict=True)
+            if not isinstance(items, list) or len(items) != 9:
+                return None, frozenset()
+            v = int.from_bytes(items[6], "big")
+            if v in (27, 28):
+                recid, unsigned = v - 27, rlp.encode(items[:6])
+            elif v >= 35:
+                chain = (v - 35) // 2
+                recid = (v - 35) % 2
+                unsigned = rlp.encode(items[:6] + [chain.to_bytes((chain.bit_length() + 7) // 8, "big"), b"", b""])
+            else:
+                return None, frozenset()
+            to, access, auth = items[3], [], []
+        else:
+            spec = _EVM_TYPED_FIELDS.get(data[0])
+            items = rlp.decode(data[1:], strict=True) if spec else None
+            if spec is None or not isinstance(items, list) or len(items) != spec[0]:
+                return None, frozenset()
+            recid = int.from_bytes(items[-3], "big")
+            unsigned = data[:1] + rlp.encode(items[:-3])
+            to, access = items[spec[1]], items[spec[2]]
+            auth = items[9] if data[0] == 0x04 else []
+        sig = eth_keys.Signature(vrs=(recid, int.from_bytes(items[-2], "big"), int.from_bytes(items[-1], "big")))
+        sender = "0x" + sig.recover_public_key_from_msg_hash(keccak(unsigned)).to_canonical_address().hex()
+        named = [to] + [e[0] for e in access if isinstance(e, list) and e] + [a[1] for a in auth if isinstance(a, list) and len(a) > 1]
+        return sender, frozenset(a for a in (_addr20(x) for x in named) if a)
+    except Exception:                                    # any decode / recovery failure: the signer is unknown, never guessed
+        return None, frozenset()
+
+
 def _strict_int(value: Any, name: str, lo: int, hi: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
         raise TransportBlocked("INT_OUT_OF_RANGE", f"{name} must be an int in [{lo}, {hi}]")
@@ -1022,7 +1101,12 @@ class EvmPrivateRelayTransport(_RelayTransportBase):
         txs = tuple(validate_evm_raw_tx(t) for t in raw_txs)
         if len(set(txs)) != len(txs):
             raise TransportBlocked("EVM_BUNDLE_DUPLICATE_TX")
-        block = _strict_int(target_block, "target_block", 1, 2 ** 63 - 1)
+        legs = []
+        for t in txs:
+            sender, touched = evm_tx_sender_and_touched(t)
+            legs.append((LEG_UNKNOWN if sender is None else LEG_OURS if sender == self.sender_address else LEG_FOREIGN, touched))
+        check_bundle_order(legs)                         # I11
+        block =_strict_int(target_block, "target_block", 1, 2 ** 63 - 1)
         lo = _strict_int(min_timestamp, "min_timestamp", 0, 2 ** 40)
         hi = _strict_int(max_timestamp, "max_timestamp", 1, 2 ** 40)
         if hi < lo or hi - lo > EVM_MAX_WINDOW_S:
@@ -1197,6 +1281,26 @@ def validate_solana_signed_tx(data: bytes) -> int:
     return count
 
 
+def solana_tx_signers_and_writable(data: bytes) -> Optional[Tuple[frozenset, frozenset]]:
+    """(required signer keys, writable static account keys) from a legacy or v0 message, or None when the message is unreadable."""
+    try:
+        count, off = _compact_u16(data, 0)
+        off += 64 * count
+        if data[off] & 0x80:                             # versioned message prefix: only v0 is defined
+            if data[off] & 0x7F:
+                return None
+            off += 1
+        n_req, n_ro_signed, n_ro_unsigned = data[off], data[off + 1], data[off + 2]
+        n_keys, off = _compact_u16(data, off + 3)
+        if n_req != count or n_req > n_keys or n_ro_signed > n_req or n_ro_unsigned > n_keys - n_req \
+                or len(data) < off + 32 * n_keys:
+            return None
+        keys = [data[off + 32 * i: off + 32 * (i + 1)] for i in range(n_keys)]
+        return frozenset(keys[:n_req]), frozenset(keys[:n_req - n_ro_signed] + keys[n_req:n_keys - n_ro_unsigned])
+    except (TransportBlocked, IndexError):
+        return None
+
+
 @dataclass(frozen=True)
 class JitoBundle:
     bundle_id: str
@@ -1237,6 +1341,7 @@ class SolanaJitoBundleTransport(_RelayTransportBase):
         if not isinstance(fee_payer, str) or len(b58decode(fee_payer, 64)) != 32:
             raise TransportBlocked("SOLANA_PUBKEY_INVALID", "fee_payer must be a base58 32-byte public key")
         self.fee_payer = fee_payer
+        self._fee_payer_key = b58decode(fee_payer, 64)
         self.max_tip_lamports = strict_decimal(max_tip_lamports, "max_tip_lamports", integral=True,
                                                min_value=Decimal(JITO_MIN_TIP_LAMPORTS))
         self.min_balance_lamports = strict_decimal(min_balance_lamports, "min_balance_lamports", integral=True,
@@ -1261,7 +1366,13 @@ class SolanaJitoBundleTransport(_RelayTransportBase):
             raw.append(data)
         if len(set(raw)) != len(raw):
             raise TransportBlocked("JITO_BUNDLE_DUPLICATE_TX")
-        tip = strict_decimal(tip_lamports, "tip_lamports", integral=True, min_value=Decimal(JITO_MIN_TIP_LAMPORTS))
+        legs = []
+        for data in raw:
+            parsed = solana_tx_signers_and_writable(data)
+            role = LEG_UNKNOWN if parsed is None else LEG_OURS if self._fee_payer_key in parsed[0] else LEG_FOREIGN
+            legs.append((role, frozenset() if parsed is None else parsed[1]))
+        check_bundle_order(legs)                         # I11
+        tip =strict_decimal(tip_lamports, "tip_lamports", integral=True, min_value=Decimal(JITO_MIN_TIP_LAMPORTS))
         if tip > self.max_tip_lamports:
             raise TransportBlocked("JITO_TIP_ABOVE_CAP", f"{tip} > max_tip_lamports {self.max_tip_lamports}")
         b64 = tuple(base64.b64encode(d).decode("ascii") for d in raw)
