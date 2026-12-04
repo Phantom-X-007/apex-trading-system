@@ -121,7 +121,7 @@ function slim(k, body) {                                  // what the pages read
 // raw logs or the control log are never kept; a view-only link keeps nothing and clears every kept answer it finds; and a refused token
 // (401: a link that was replaced or removed) clears the copy too.
 const CACHE_NS = "apex2.c.owner:";
-const NEVER_KEPT = /^\/api\/(phone|audit|logs?|docs?|services|account\/raw|latency|admin(?:\/[^?]*)?|candles|depth)(\?|$)/;   // every OWNER_ONLY route in server.py, plus /api/phone; candles and depth (Wave 40-E: up to 900 KB a coin, they exhausted the storage quota) are read fresh
+const NEVER_KEPT = /^\/api\/(phone|audit|logs?|docs?|services|account\/raw|latency|admin(?:\/[^?]*)?|candles|depth|live\/[a-z0-9_]+)(\?|$)/;   // every OWNER_ONLY route in server.py, plus /api/phone; candles and depth (Wave 40-E: up to 900 KB a coin, they exhausted the storage quota) are read fresh; the Wave 61 /api/live/* status feeds too (a kept copy could show an old OK)
 // The APEX TERMINAL edition, when this page has the Wave 42-F wire helpers (declared with the network code below; a test that runs only
 // the storage functions has none, and is then the full edition, exactly as before).
 function wireIsTerminal() {
@@ -266,17 +266,23 @@ function load(path, params) {
       }
       return body;
     })
-    .catch((e) => { if (ed === WIRE_ED) DATA[k] = { ...(DATA[k] || {}), err: e.message, errAt: Date.now() }; return null; })
+    .catch((e) => { if (ed === WIRE_ED) DATA[k] = { ...(DATA[k] || {}), err: e.message, errAt: Date.now(), errN: ((DATA[k] || {}).errN || 0) + 1 }; return null; })
     .finally(() => { if (INFLIGHT[k] === p) delete INFLIGHT[k]; scheduleRender(); });
   INFLIGHT[k] = p;
   return p;
 }
 const MAX_AGE = { "/api/apex2": 60000, "/api/candles": 60000, "/api/depth": 15000, "/api/ideas": 120000, "/api/shocks": 60000, "/api/strategies": 60000, "/api/research": 120000, "/api/docs": 300000, "/api/controls": 15000, "/api/portfolio": 30000, "/api/guide": 3600000, "/api/cockpit": 30000, "/api/sim-studio": 60000, "/api/war-room": 60000, "/api/ddq": 120000, "/api/admin/control-plane": 30000, "/api/arsenal": 60000, "/api/options": 60000, "/api/venues/connectivity": 30000, "/api/predictions": 60000 };
+// After a failed read a path waits 15 s before it is asked again; a Wave 61 /api/live/* status feed doubles that per failure in a row
+// (15 s, 30 s, 60 s, then every 120 s) so a missing route or a down PC is not hammered every refresh. A good answer resets it.
+function errCooldown(path, d) {
+  if (!/^\/api\/live\/[a-z0-9_]+$/.test(String(path))) return 15000;
+  return Math.min(120000, 15000 * Math.pow(2, Math.max(0, Math.min(4, (d.errN || 1) - 1))));
+}
 function ensure(path, params) {                           // ask the PC again when the answer is older than its age limit
   syncWireEdition();
   const k = keyOf(path, params), d = DATA[k];
   if (INFLIGHT[k] || document.hidden) return;
-  if (d && d.errAt && Date.now() - d.errAt < 15000) return;
+  if (d && d.errAt && Date.now() - d.errAt < errCooldown(path, d)) return;
   if (!d || d.cached || !d.at || Date.now() - d.at > (MAX_AGE[path] || 20000)) load(path, params);
 }
 const D = (path, params) => { const d = DATA[keyOf(path, params)]; return d ? d.body : undefined; };
@@ -1707,7 +1713,7 @@ PAGES.home = {
     if (R && R.tab === "cockpit") return pageExplainerHtml("home") + cockpitHtml();
     if (R && R.tab === "accounts") return pageExplainerHtml("home") + accountsHtml();
     if (R && R.tab === "neural") {
-      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v26.3.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
+      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v26.4.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
     }
     const A = acc();
     let acctSnap;
@@ -2892,7 +2898,7 @@ function clockProt(a2, a2m) {
 // ---------------------------------------------------------------- Treasury: where is the money
 PAGES.treasury = {
   needs: (R) => (R.tab === "venues" ? [["/api/overview"], ["/api/apex2"], ["/api/desk"], ["/api/mainnet"], ["/api/venues/connectivity"]] : R.tab === "licensing" ? [["/api/overview"], ["/api/apex2"], ["/api/mainnet"], ["/api/cockpit"]] : R.tab === "desk" ? [["/api/overview"], ["/api/apex2"], ["/api/mainnet"]]
-    : R.tab === "golive" ? [["/api/overview"], ["/api/mainnet"], ["/api/kill_status"], ["/api/strategies"], ["/api/apex2"], ["/api/mainnet/liquidity"]] : R.tab === "portfolio" ? [["/api/overview"], ["/api/portfolio"]]
+    : R.tab === "golive" ? [["/api/overview"], ["/api/mainnet"], ["/api/kill_status"], ["/api/strategies"], ["/api/apex2"], ["/api/mainnet/liquidity"]].concat(liveStackNeeds()) : R.tab === "portfolio" ? [["/api/overview"], ["/api/portfolio"]]
     : [["/api/overview"], ["/api/portfolio"], ["/api/mainnet"], ["/api/runners"], ["/api/apex2"], ["/api/desk"]]),
   render(R) {
     const exp = pageExplainerHtml("capital");
@@ -5524,15 +5530,30 @@ function researchHtml() {
    are saved with mainnet.config; arming needs the phrase the server names (ARM MAINNET $<cap>) typed in the confirmation box; Disarm,
    HALT and FLATTEN are one click away. The exchange stops' switch is not a control on the classic page either: it is shown, read-only. */
 UI.mn = {};
-// Wave 61: the Wave 60 live stack at a glance (war_room_viz.js renderLiveStackStatus). Read-only; it is handed only the existing read
-// feeds (/api/kill_status, /api/mainnet, the overview's intel_summary). A component with no feed renders NOT WIRED, never green.
+// Wave 61: the Wave 60 live stack at a glance (war_room_viz.js renderLiveStackStatus). Read-only: each card reads its own GET /api/live/*
+// feed (Wave 61 B8) on this page's refresh (every 20 s, backing off after failures, see errCooldown), plus the existing read feeds
+// (/api/kill_status, /api/mainnet, the overview's intel_summary) for the partial fallbacks. A failed, cached or missing read is handed
+// over as such and renders NO FEED, never green. Never read in the licensed edition. Go live is owner-only, so a view-only link never
+// reads them; the renderer is still told VIEWER and then never shows owner_detail (which the PC drops for viewers anyway).
+const LIVE_STACK_FEEDS = [["mt5_bridge", "/api/live/mt5_bridge"], ["stage5_7", "/api/live/stage5_7"], ["fleet_reconcile", "/api/live/fleet_reconcile"],
+  ["ws_health", "/api/live/ws_health"], ["carry_fade", "/api/live/carry_runner"], ["relay_fanout", "/api/live/relay_fanout"], ["rust_kernels", "/api/live/kernels"]];
+function liveStackNeeds() { return UI.edition === "terminal" || wireIsTerminal() ? [] : LIVE_STACK_FEEDS.map(([, ep]) => [ep]); }
+function liveStackFeeds() {
+  const out = {}, now = Date.now();
+  for (const [id, ep] of LIVE_STACK_FEEDS) {
+    const m = M(ep);
+    if (m.err && (!m.at || (m.errAt || 0) >= m.at)) out[id] = { err: String(m.err) };          // the newest read failed: no old answer is shown
+    else if (m.body !== undefined && !m.cached && m.at) out[id] = { body: m.body, read_age_s: Math.max(0, (now - m.at) / 1000) };
+  }
+  return out;
+}
 function liveStackHtml() {
   if (!(window.ApexWarRoom && typeof window.ApexWarRoom.renderLiveStackStatus === "function")) return "";
   const o = D("/api/overview"), km = M("/api/kill_status");
   const ks = D("/api/kill_status") !== undefined ? D("/api/kill_status") : (km.err ? null : undefined);
   try {
-    return window.ApexWarRoom.renderLiveStackStatus({ kill_status: ks, mainnet: D("/api/mainnet") || null, intel_summary: (o && o.intel_summary) || null },
-      { theme: UI.themeId, edition: UI.edition });
+    return window.ApexWarRoom.renderLiveStackStatus({ kill_status: ks, mainnet: D("/api/mainnet") || null, intel_summary: (o && o.intel_summary) || null,
+      live_feeds: liveStackFeeds() }, { theme: UI.themeId, edition: UI.edition, viewer: VIEWER });
   } catch (e) { return ""; }
 }
 
@@ -6024,7 +6045,7 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
-  // Wave 27–61 v26.3.0 Liquid-Glass Atelier, Wave 60 Live Stack Status, Stage 1 Live MEV Fleet, Paper + Live Mainnet Only, 7 Live Rails, Data Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
+  // Wave 27–61 v26.4.0 Liquid-Glass Atelier, Wave 60 Live Stack Status, Stage 1 Live MEV Fleet, Paper + Live Mainnet Only, 7 Live Rails, Data Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
   out.push({ mnemonic: "LIVESTACK", label: "Wave 60 Live Stack Status (MT5 Bridge, Stage 5–7 Executors, Reconciler, WSS, Carry Runner, Relay Fanout, Rust Kernels)", hint: "LIVESTACK · GO LIVE", go: "#/treasury/golive", focusSel: '[data-live-stack="1"]' });
   out.push({ mnemonic: "STAGE1", label: "Stage 1 Zero-Collateral MEV & Liquidation Live Fleet Command (14 Sleeves · 3 Contracts)", hint: "STAGE1 · MEV FLEET", go: "#/risk/warroom", focusSel: '[data-war-room="stage1-live-fleet"]' });
   out.push({ mnemonic: "FRONTIERS", label: "F01–F08 Causal Frontiers & Real-Lake Certification Truth Table", hint: "FRONTIERS · F01–F08", go: "#/risk/limits", focusSel: '[data-v23-frontiers-truth="1"]' });
