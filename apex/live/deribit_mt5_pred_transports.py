@@ -62,7 +62,8 @@ allow_network False by default). By the owner directive of 2026-12-02 the bridge
 require_demo_account defaults to False and require_real_account to True, so an opening needs a REAL account (DEMO and CONTEST refused;
 a demo-only bridge passes require_demo_account=True, require_real_account=False), and a CONTEST account is refused for every opening
 whatever the flags. Polymarket / Kalshi eligibility needs counsel
-(COUNSEL_ELIGIBILITY_REQUIRED); the geoblock is never worked around.
+(COUNSEL_ELIGIBILITY_REQUIRED, enforced on every opening: a hash-pinned owner counsel record, plus Polymarket's live geoblock check from the
+trading host; see "counsel record + geoblock gate"); the geoblock is never worked around.
 
 Mainnet only (owner directive 2026-12-02: nothing is testnet apart from PAPER). The URL transports (Deribit, Polymarket, Kalshi) take
 strict_mainnet_only=True by default and then refuse DERIBIT_TESTNET_URL, KALSHI_DEMO_URL and any URL carrying a testnet / demo / staging
@@ -85,7 +86,7 @@ import stat
 import threading
 import time
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from json.encoder import encode_basestring_ascii as _json_str
 from decimal import ROUND_CEILING, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow
 from pathlib import Path
@@ -748,9 +749,47 @@ class _GatedTransport:
             return "NETWORK_NOT_ALLOWED"
         return self._client_missing(op)
 
-    def _disarmed_opening(self, reduce_only: Any) -> Optional[Dict[str, Any]]:
-        """TRANSPORT_DISARMED for an opening while the flag is not exactly "1"; None for a validated reduction or when armed."""
-        return None if reduce_only is True or self.armed else _refusal("TRANSPORT_DISARMED")
+    NEEDS_ELIGIBILITY = False
+
+    def _disarmed_opening(self, reduce_only: Any, eligibility_checked: bool = False) -> Optional[Dict[str, Any]]:
+        """Inside the lock: TRANSPORT_DISARMED for an opening while the flag is not exactly "1"; for a venue that NEEDS_ELIGIBILITY,
+        ELIGIBILITY_NOT_CHECKED unless _opening_eligibility() passed for this same call before the lock was taken (it may have
+        seen the transport disarmed, or the payload as a reduction). None for a validated reduction or when cleared."""
+        if reduce_only is True:
+            return None
+        if not self.armed:
+            return _refusal("TRANSPORT_DISARMED")
+        if self.NEEDS_ELIGIBILITY and eligibility_checked is not True:
+            return _refusal("ELIGIBILITY_NOT_CHECKED")
+        return None
+
+    def _opening_eligibility(self, validated_reduce_only: Callable[[], Any]) -> Tuple[Optional[Dict[str, Any]], bool]:
+        """Run BEFORE the per-index lock, which reduce-only sends, cancels and lookups share: the eligibility check may wait on the
+        network (Polymarket geoblock), so it must never hold that lock. Returns (refusal or None, checked). Only an armed opening
+        whose payload validates with reduce_only not True is checked; anything else returns (None, False) and the locked path
+        refuses it with its own code (or sends the reduction)."""
+        if not self.NEEDS_ELIGIBILITY or self.block_reason("send") or not self.armed:
+            return None, False
+        try:
+            if validated_reduce_only() is True:
+                return None, False
+        except (TransportInputError, TransportBlocked):
+            return None, False
+        try:
+            self._eligibility_check()
+        except TransportBlocked as e:
+            return _refusal(e.reason), False
+        return None, True
+
+    def _eligibility_check(self) -> None:
+        """Venue eligibility for an OPENING (counsel record / geoblock); raises TransportBlocked. Never called under self._lock."""
+
+    def _env_now(self) -> Mapping[str, str]:
+        return os.environ if self._env is None else self._env
+
+    def _counsel_record(self) -> Dict[str, Any]:
+        today = datetime.fromtimestamp(int(self._clock_ms()) / 1000, timezone.utc).date()
+        return load_counsel_record(self.VENUE, self._env_now(), today)
 
     def _require_io(self, op: str) -> None:
         reason = self.block_reason(op)
@@ -783,6 +822,136 @@ class _GatedTransport:
 
 def _values(*secrets: _Secret) -> Tuple[str, ...]:
     return tuple(s.reveal() for s in secrets if s.present)
+
+
+# ===================================================================================================== counsel record + geoblock gate
+# COUNSEL_ELIGIBILITY_REQUIRED is enforced here (W62 B2): an OPENING on Polymarket or Kalshi needs, on every call,
+#   1. a pinned owner counsel record (hash-pinned, not cryptographically signed): env APEX_<VENUE>_COUNSEL_RECORD names a JSON file
+#      of COUNSEL_RECORD_FIELDS whose record_sha256 is sha256(canonical JSON of every other field) AND equals the owner's pin in env
+#      APEX_<VENUE>_COUNSEL_RECORD_SHA256 (editing the file breaks the hash; swapping files breaks the pin). The record must say
+#      eligible true, cover today's UTC date (opinion_date <= today < expiry_date), run at most COUNSEL_RECORD_MAX_VALIDITY_DAYS
+#      (366) from opinion_date to expiry_date (a longer record is refused, so counsel is re-confirmed at least yearly) and name this
+#      venue. A record under the repository's tests/ directory, or whose pin is a known checked-in fixture / bench pin
+#      (KNOWN_FIXTURE_COUNSEL_PINS), is COUNSEL_RECORD_FIXTURE_REFUSED before the file is read;
+#   2. Polymarket only: a live check of Polymarket's official geoblock endpoint (GET https://polymarket.com/api/geoblock -> {"blocked":
+#      bool, "ip", "country": ISO alpha-2, "region"}; docs.polymarket.com/developers/CLOB/geoblock, checked 2026-12-04) through the
+#      injected client, i.e. from the trading host. blocked true, a country other than the record's jurisdiction, an unreachable
+#      endpoint (Komdigi blocked Polymarket in Indonesia in May 2026: an ISP block shows up as unreachable) or a malformed answer
+#      refuses the opening. A pass is reused for GEOBLOCK_RECHECK_MS (2 min); a failure is cached for GEOBLOCK_NEGATIVE_CACHE_MS
+#      (45 s), so while the endpoint is down or blackholed every opening is refused at once without another network call. Kalshi
+#      documents no public geoblock endpoint (eligibility is account KYC), so Kalshi needs the counsel record only.
+# The check runs in send() BEFORE the per-index lock (_opening_eligibility), only for an armed opening whose validated reduce_only is
+# not True: a slow or blackholed geoblock call can never delay a reduce-only SELL, a cancel or a lookup waiting on that lock.
+# Reductions, lookups and cancels never pass through this gate; paper and shadow books never build a transport.
+COUNSEL_RECORD_SCHEMA = "apex.pred_counsel_record.v1"
+COUNSEL_RECORD_FIELDS = ("schema", "venue", "entity", "jurisdiction", "counsel", "opinion_date", "expiry_date", "eligible",
+                         "record_sha256")
+COUNSEL_RECORD_MAX_BYTES = 16 * 1024
+POLYMARKET_GEOBLOCK_URL = "https://polymarket.com/api/geoblock"
+POLYMARKET_GEOBLOCK_PATH = "/api/geoblock"
+GEOBLOCK_RECHECK_MS = 2 * 60 * 1000          # a pass is reused this long (review: <= 2 min)
+GEOBLOCK_NEGATIVE_CACHE_MS = 45 * 1000        # a failure is reused this long: a down endpoint refuses openings without a new call
+COUNSEL_RECORD_MAX_VALIDITY_DAYS = 366
+# Checked-in test fixtures (tests/fixtures/pred_counsel/*.json) and the latency bench's record (apex/latency_bench.py
+# _pred_counsel_env, 2026-01-01..2099-12-31): never accepted as a live counsel record.
+KNOWN_FIXTURE_COUNSEL_PINS = frozenset({
+    "e48ec175d44e63ffa42303f88ce710ec5b4c93235c98814fab50da08e6587ff2",     # tests/fixtures/pred_counsel/polymarket.json
+    "675ffb9a09665f8b99fbd16e0270219d4e36375940431f7e265828dc63524149",     # tests/fixtures/pred_counsel/kalshi.json
+    "7b323d996a0d3454cbdcbeacb39e37b7ce6ffb47b5f699bb09800d658f879443",     # latency_bench polymarket
+    "0e18f510a60fbc4a924d7c9d4b8db34a77d2b82b90ec8361e84062b478bdfc66",     # latency_bench kalshi
+})
+_REPO_TESTS_DIR = Path(__file__).resolve().parents[2] / "tests"
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_COUNTRY_RE = re.compile(r"[A-Z]{2}")
+
+
+def counsel_record_env(venue: str) -> Tuple[str, str]:
+    """(path env name, owner pin env name) for a prediction venue."""
+    tag = venue.upper()
+    return f"APEX_{tag}_COUNSEL_RECORD", f"APEX_{tag}_COUNSEL_RECORD_SHA256"
+
+
+def counsel_record_sha256(record: Mapping[str, Any]) -> str:
+    """sha256 hex of the canonical JSON (sorted keys, compact) of every field except record_sha256."""
+    body = {k: v for k, v in record.items() if k != "record_sha256"}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+
+
+def load_counsel_record(venue: str, env: Mapping[str, str], today: date) -> Dict[str, Any]:
+    """The venue's counsel record if every check passes; TransportBlocked(<COUNSEL_*>) otherwise. Fails closed on anything odd."""
+    path_env, pin_env = counsel_record_env(venue)
+    path, pin = env.get(path_env), env.get(pin_env)
+    if not path:
+        raise TransportBlocked("COUNSEL_RECORD_MISSING")
+    if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin):
+        raise TransportBlocked("COUNSEL_RECORD_PIN_MISSING")
+    if pin in KNOWN_FIXTURE_COUNSEL_PINS or _under_repo_tests(path):
+        raise TransportBlocked("COUNSEL_RECORD_FIXTURE_REFUSED")
+    try:
+        raw = Path(path).read_bytes()
+        if len(raw) > COUNSEL_RECORD_MAX_BYTES:
+            raise TransportBlocked("COUNSEL_RECORD_UNREADABLE")
+        doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys, parse_float=Decimal,
+                         parse_constant=_refuse_constant)
+    except TransportBlocked:
+        raise
+    except (OSError, ValueError, TransportError):
+        raise TransportBlocked("COUNSEL_RECORD_UNREADABLE") from None
+    if not isinstance(doc, dict) or set(doc) != set(COUNSEL_RECORD_FIELDS) or doc["schema"] != COUNSEL_RECORD_SCHEMA:
+        raise TransportBlocked("COUNSEL_RECORD_SCHEMA_INVALID")
+    texts = ("entity", "jurisdiction", "counsel", "opinion_date", "expiry_date", "record_sha256")
+    if any(not isinstance(doc[k], str) or not doc[k].strip() or _has_ctl(doc[k]) for k in texts) \
+            or not _COUNTRY_RE.fullmatch(doc["jurisdiction"]) or type(doc["eligible"]) is not bool:
+        raise TransportBlocked("COUNSEL_RECORD_SCHEMA_INVALID")
+    try:
+        if not (_ISO_DATE_RE.fullmatch(doc["opinion_date"]) and _ISO_DATE_RE.fullmatch(doc["expiry_date"])):
+            raise ValueError
+        start, end = date.fromisoformat(doc["opinion_date"]), date.fromisoformat(doc["expiry_date"])
+    except ValueError:
+        raise TransportBlocked("COUNSEL_RECORD_SCHEMA_INVALID") from None
+    if doc["venue"] != venue:
+        raise TransportBlocked("COUNSEL_RECORD_VENUE_MISMATCH")
+    digest = counsel_record_sha256(doc)
+    if not hmac.compare_digest(doc["record_sha256"], digest):
+        raise TransportBlocked("COUNSEL_RECORD_HASH_MISMATCH")
+    if not hmac.compare_digest(pin, digest):
+        raise TransportBlocked("COUNSEL_RECORD_PIN_MISMATCH")
+    if doc["eligible"] is not True:
+        raise TransportBlocked("COUNSEL_RECORD_NOT_ELIGIBLE")
+    if (end - start).days > COUNSEL_RECORD_MAX_VALIDITY_DAYS:
+        raise TransportBlocked("COUNSEL_RECORD_VALIDITY_TOO_LONG")
+    if today < start:
+        raise TransportBlocked("COUNSEL_RECORD_NOT_YET_VALID")
+    if today >= end:
+        raise TransportBlocked("COUNSEL_RECORD_EXPIRED")
+    return doc
+
+
+def _under_repo_tests(path: Any) -> bool:
+    try:
+        resolved = Path(path).resolve()
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return True                                       # unresolvable: fail closed
+    return resolved == _REPO_TESTS_DIR or _REPO_TESTS_DIR in resolved.parents
+
+
+def check_polymarket_geoblock(client: Any, jurisdiction: str) -> Dict[str, Any]:
+    """Ask Polymarket's geoblock endpoint through the injected client (the trading host's own IP). TransportBlocked unless the
+    answer is a 200 with blocked false and a country equal to the counsel record's jurisdiction."""
+    try:
+        status, doc = _http_call(client, HttpRequest("GET", POLYMARKET_GEOBLOCK_URL, POLYMARKET_GEOBLOCK_PATH, {}, b""))
+    except TransportError:
+        raise TransportBlocked("GEOBLOCK_UNREACHABLE") from None
+    if status != 200:
+        raise TransportBlocked("GEOBLOCK_UNREACHABLE")
+    if not isinstance(doc, Mapping) or type(doc.get("blocked")) is not bool or not isinstance(doc.get("country"), str) \
+            or not _COUNTRY_RE.fullmatch(doc["country"]):
+        raise TransportBlocked("GEOBLOCK_MALFORMED")
+    if doc["blocked"]:
+        raise TransportBlocked("GEOBLOCK_BLOCKED")
+    if doc["country"] != jurisdiction:
+        raise TransportBlocked("GEOBLOCK_JURISDICTION_MISMATCH")
+    return {"blocked": False, "country": doc["country"]}
 
 
 # ===================================================================================================== Deribit V2 options
@@ -1775,6 +1944,29 @@ class PolymarketClobTransport(_GatedTransport):
             return "NO_ORDER_SIGNER"
         return None
 
+    NEEDS_ELIGIBILITY = True
+
+    def _eligibility_check(self) -> None:
+        """COUNSEL_ELIGIBILITY_REQUIRED: owner counsel record, then the live geoblock check. A pass is reused for
+        GEOBLOCK_RECHECK_MS and a failure for GEOBLOCK_NEGATIVE_CACHE_MS (same jurisdiction). Runs outside self._lock; the cache
+        is two tuples replaced whole, so concurrent openings at worst ask the endpoint twice."""
+        record = self._counsel_record()
+        jurisdiction, now = record["jurisdiction"], int(self._clock_ms())
+        ok_at = getattr(self, "_geoblock_ok", None)
+        if ok_at is not None and ok_at[1] == jurisdiction and 0 <= now - ok_at[0] < GEOBLOCK_RECHECK_MS:
+            return
+        failed = getattr(self, "_geoblock_failed", None)
+        if failed is not None and failed[1] == jurisdiction and 0 <= now - failed[0] < GEOBLOCK_NEGATIVE_CACHE_MS:
+            raise TransportBlocked(failed[2])
+        self._geoblock_ok = None
+        try:
+            check_polymarket_geoblock(self._http, jurisdiction)
+        except TransportBlocked as e:
+            self._geoblock_failed = (now, jurisdiction, e.reason)
+            raise
+        self._geoblock_failed = None
+        self._geoblock_ok = (now, jurisdiction)
+
     def _secret_values(self) -> Tuple[str, ...]:
         return _values(self._api_key, self._api_secret, self._passphrase)
 
@@ -2027,6 +2219,11 @@ class PolymarketClobTransport(_GatedTransport):
 
     # ------------------------------------------------------------------ send / lookup / cancel
     def send(self, payload: Any) -> Dict[str, Any]:
+        payload = dict(payload) if isinstance(payload, Mapping) else payload   # one snapshot for the gate and the locked send
+        refused, checked = self._opening_eligibility(
+            lambda: (self.build_order(payload), _mapping(payload).get("reduce_only"))[1])   # before the lock
+        if refused:
+            return refused
         with self._lock:
             reason = self.block_reason("send")
             if reason:
@@ -2035,7 +2232,7 @@ class PolymarketClobTransport(_GatedTransport):
                 order, market, cloid, order_type = self.build_order(payload)
             except TransportInputError as e:
                 return _refusal(e.reason)
-            disarmed = self._disarmed_opening(_mapping(payload).get("reduce_only"))
+            disarmed = self._disarmed_opening(_mapping(payload).get("reduce_only"), checked)
             if disarmed:
                 return disarmed
             try:
@@ -2325,6 +2522,12 @@ class KalshiRestTransport(_GatedTransport):
             return "NO_SIGNER_INJECTED"
         return None
 
+    NEEDS_ELIGIBILITY = True
+
+    def _eligibility_check(self) -> None:
+        """COUNSEL_ELIGIBILITY_REQUIRED: owner counsel record (Kalshi documents no public geoblock endpoint)."""
+        self._counsel_record()
+
     def _secret_values(self) -> Tuple[str, ...]:
         return _values(self._key_id)
 
@@ -2343,6 +2546,10 @@ class KalshiRestTransport(_GatedTransport):
         return status, doc
 
     def send(self, payload: Any) -> Dict[str, Any]:
+        payload = dict(payload) if isinstance(payload, Mapping) else payload   # one snapshot for the gate and the locked send
+        refused, checked = self._opening_eligibility(lambda: build_kalshi_order_body(payload)["reduce_only"])   # before the lock
+        if refused:
+            return refused
         with self._lock:
             reason = self.block_reason("send")
             if reason:
@@ -2351,7 +2558,7 @@ class KalshiRestTransport(_GatedTransport):
                 body = build_kalshi_order_body(payload)
             except TransportInputError as e:
                 return _refusal(e.reason)
-            disarmed = self._disarmed_opening(body["reduce_only"])
+            disarmed = self._disarmed_opening(body["reduce_only"], checked)
             if disarmed:
                 return disarmed
             self._tickers.setdefault(body["client_order_id"], body["ticker"])

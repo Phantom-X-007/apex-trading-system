@@ -27,6 +27,7 @@ from typing import Any, Dict, List
 import pytest
 
 from apex.live import deribit_mt5_pred_transports as T
+from tests.pred_counsel_fixture import counsel_env, with_geoblock
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "apex" / "live" / "deribit_mt5_pred_transports.py"
@@ -46,8 +47,8 @@ SECRETS = (DRB_ID, DRB_SECRET, DRB_TOKEN, DRB_REFRESH, POLY_KEY, POLY_SECRET, PO
 ENV = {
     "deribit": {"APEX_DERIBIT_TRANSPORT_ARMED": "1"},
     "mt5": {"APEX_MT5_BRIDGE_ARMED": "1"},
-    "polymarket": {"APEX_POLYMARKET_TRANSPORT_ARMED": "1"},
-    "kalshi": {"APEX_KALSHI_TRANSPORT_ARMED": "1"},
+    "polymarket": {"APEX_POLYMARKET_TRANSPORT_ARMED": "1", **counsel_env("polymarket")},
+    "kalshi": {"APEX_KALSHI_TRANSPORT_ARMED": "1", **counsel_env("kalshi")},
 }
 NOW_MS = 1_800_000_000_000
 DRB_CLOID = "apx" + hashlib.sha256(b"w52-deribit").hexdigest()[:29]
@@ -570,7 +571,7 @@ def pm_transport(tmp_path, venue=None, **kw):
     venue = venue or PolyVenue()
     http = FakeHttp(venue)
     args = dict(address=POLY_ADDR, api_key=POLY_KEY, api_secret=POLY_SECRET, api_passphrase=POLY_PASS,
-                markets={PM_MARKET.market_id: PM_MARKET, PM_FINE.market_id: PM_FINE}, http=http, order_signer=pm_signer,
+                markets={PM_MARKET.market_id: PM_MARKET, PM_FINE.market_id: PM_FINE}, http=with_geoblock(http), order_signer=pm_signer,
                 index_path=tmp_path / "pm" / "index.json", allow_network=True, env=dict(ENV["polymarket"]), clock_s=lambda: 1_800_000_000,
                 clock_ms=lambda: NOW_MS)
     args.update(kw)
