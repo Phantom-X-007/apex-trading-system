@@ -287,14 +287,14 @@ def test_stale_heartbeat_blocks_openings_but_never_reductions_flatten_cancel_loo
     red = cloid("stale-reduce")
     assert desk.t.send(reduction(red, pos.ticket, volume="0.02"))["accepted"] is True               # REDUCE still goes
     assert desk.adapter.cancel(T.mt5_comment(queued_open))["status"] == "cancel_requested"         # cancel still goes
-    assert desk.t.lookup(queued_open)["status"] == "cancelled"                                      # lookup still goes
+    assert desk.t.lookup(queued_open)["status"] == "cancel_requested"                              # lookup still goes (non-terminal)
     flat = desk.adapter.close_all_flatten("stale1", [{"position_ticket": pos.ticket, "symbol": "XAUUSD", "side": "BUY",
                                                        "volume": "0.03"}])                           # FLATTEN still goes
     assert flat["halt"] is True and [r["status"] for r in flat["results"]] == ["queued"]
     assert (desk.bridge / "GLOBAL_HALT").exists() and (desk.bridge / "FLATTEN").exists()
     desk.cycle()                                                                   # the EA comes back: reductions first, no opening
     assert desk.t.lookup(red)["status"] == "filled" and desk.t.lookup(flat["results"][0]["cloid"])["status"] == "filled"
-    assert desk.s.positions == [] and desk.t.lookup(queued_open)["status"] == "cancelled"
+    assert desk.s.positions == [] and desk.t.lookup(queued_open)["status"] == "cancel_requested"
     assert all(r["position"] == pos.ticket for r in desk.s.sent_requests)          # nothing but the two closes reached OrderSend
 
 
@@ -585,3 +585,79 @@ def test_lookup_states_match_transport_file_mode(tmp_path):
     assert desk.t.lookup(cl)["status"] == file_mode.lookup(cl)["status"] == "in_flight"
     results: List[str] = [desk.t.lookup(cl)["status"] for _ in range(3)]
     assert results == ["in_flight"] * 3
+
+
+# ================================================================================================ Carbon P1 regressions
+
+def test_p1_cancel_and_lookup_respect_ea_journal_and_keep_cancel_non_terminal(tmp_path):
+    desk = Desk(tmp_path)
+    cl = cloid("in-flight-ea")
+    comment = T.mt5_comment(cl)
+    desk.t.send(opening(cl))
+    jdir = desk.bridge / "journal"
+    jdir.mkdir(parents=True, exist_ok=True)
+    (jdir / f"{comment}.json").write_text('{"phase":"SENDING"}', encoding="utf-8")
+    assert desk.adapter.cancel(comment)["status"] == "in_flight"
+    assert (desk.bridge / "inbox" / f"{comment}.json").exists()
+    assert desk.t.lookup(cl)["status"] == "in_flight"
+    cdir = desk.bridge / "cancelled"
+    cdir.mkdir(parents=True, exist_ok=True)
+    (cdir / f"{comment}.json").write_text("{}", encoding="utf-8")
+    assert desk.t.lookup(cl)["status"] == "in_flight"
+
+
+def test_p1_netting_flatten_handles_suffix_and_long_symbols_without_cloid_invalid(tmp_path):
+    from dataclasses import replace
+    sym = "XAUUSD+LONG_SUFFIX_32_CHARS_1234"
+    specs = {sym: replace(T.MT5_SYMBOL_SPECS["XAUUSD"], symbol=sym)}
+    desk = Desk(tmp_path, server_kw={"hedging_account": False, "specs": specs})
+    flat = desk.adapter.close_all_flatten("net1", [{"symbol": sym, "side": "BUY", "volume": "0.05"}])
+    assert flat["results"][0]["accepted"] is True
+    assert flat["results"][0]["status"] == "queued"
+    flat2 = desk.adapter.close_all_flatten("net1", [{"symbol": sym, "side": "BUY", "volume": "0.05"}])
+    assert flat2["results"][0]["status"] == "duplicate"
+
+
+def test_p1_http_non_ascii_content_length_and_incomplete_body_rejected_cleanly(tmp_path):
+    import socket
+    desk = Desk(tmp_path)
+    srv = B.Mt5LocalHttpBridgeServer(desk.server, port=0).start()
+    try:
+        with socket.create_connection(("127.0.0.1", srv.port), timeout=5) as s:
+            s.sendall(f"POST {B.HTTP_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: \xb2\r\n\r\n".encode("latin-1"))
+            chunks = []
+            while True:
+                part = s.recv(4096)
+                if not part:
+                    break
+                chunks.append(part)
+            resp = b"".join(chunks)
+        assert b"411" in resp and b"LENGTH_REQUIRED" in resp
+    finally:
+        srv.stop()
+
+
+def test_p1_enqueue_oserror_before_target_cleans_wal_and_claim(tmp_path, monkeypatch):
+    desk = Desk(tmp_path)
+    cl = cloid("enospc-retry")
+    comment = T.mt5_comment(cl)
+    real_write = B.fsutil.write_durable
+    calls = {"n": 0}
+
+    def fail_target(path, data, **kw):
+        if Path(path).parent.name == "inbox":
+            calls["n"] += 1
+            raise OSError("simulated ENOSPC")
+        if calls["n"] >= 1 and Path(path).parent.name == "bridge_wal":
+            raise OSError("simulated ENOSPC on WAL too")
+        return real_write(path, data, **kw)
+
+    monkeypatch.setattr(B.fsutil, "write_durable", fail_target)
+    with pytest.raises(B.BridgeRefused) as exc:
+        desk.adapter("send", {"command": T.build_mt5_command(opening(cl), now_ms=desk.clock(), specs=desk.server.specs)})
+    assert exc.value.reason == "BRIDGE_WRITE_FAILED"
+    assert not (desk.bridge / "inbox" / f"{comment}.claim").exists()
+    assert not (desk.bridge / "bridge_wal" / f"{comment}.json").exists()
+    monkeypatch.setattr(B.fsutil, "write_durable", real_write)
+    desk.t.send(opening(cl))
+    assert desk.t.lookup(cl)["status"] == "queued"

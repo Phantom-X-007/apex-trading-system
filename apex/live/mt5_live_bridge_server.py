@@ -85,6 +85,8 @@ EA_CMD_MAX_BYTES = 4_096                           # the EA's APEX_CMD_MAX_BYTES
 EA_MAX_TTL_MS = 300_000                            # the EA's APEX_MAX_TTL_MS
 MAX_NONCES = 100_000
 MAX_FLATTEN_POSITIONS = 256                        # the EA's MAX_REDUCTIONS_PER_TICK
+HTTP_SOCKET_TIMEOUT_S = 5.0
+MAX_CONCURRENT_HTTP = 16
 WAL_SCHEMA = "apex.mt5_live_bridge.wal.v1"
 
 INBOX, OUTBOX, EA_JOURNAL, WAL_DIR, CANCELLED_DIR = "inbox", "outbox", "journal", "bridge_wal", "cancelled"
@@ -284,7 +286,8 @@ class Mt5LiveBridgeServer:
             except OSError:
                 ok, reason = False, "BRIDGE_IO_ERROR"
         doc = {"schema": MT5_BRIDGE_SCHEMA, "kind": "response", "command": command, "nonce": nonce, "ts_ms": self._clock_ms(),
-               "ok": ok, "reason": reason, "result": T.scrub(result) if result is not None else None}
+               "ok": ok, "reason": reason,
+               "result": T.scrub(result, (self._secret.reveal(),)) if result is not None else None}
         return 200, _seal(self._secret, doc)
 
     def _authenticate(self, raw: Any) -> Dict[str, Any]:
@@ -447,20 +450,26 @@ class Mt5LiveBridgeServer:
         if len(data) > EA_CMD_MAX_BYTES:
             raise BridgeRefused("COMMAND_TOO_LARGE")
         claim, target = self._path(INBOX, f"{comment}.claim"), self._path(INBOX, f"{comment}.json")
+        wal_path = self._path(WAL_DIR, f"{comment}.json")
         self._write_wal(cmd, "INTENT")                               # write-ahead: the intent exists before anything the EA can see
-        claim.parent.mkdir(parents=True, exist_ok=True)
-        self._path(INBOX)
         try:
-            fd = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _O_NOFOLLOW)
-        except FileExistsError:
-            raise BridgeRefused("ALREADY_QUEUED") from None
-        os.close(fd)
-        try:
+            claim.parent.mkdir(parents=True, exist_ok=True)
+            self._path(INBOX)
+            try:
+                fd = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _O_NOFOLLOW)
+            except FileExistsError:
+                raise BridgeRefused("ALREADY_QUEUED") from None
+            os.close(fd)
             fsutil.write_durable(target, data, backup=False)
+        except BridgeRefused:
+            raise
         except OSError:
-            if not target.exists():                                  # nothing the EA can see: release the claim
+            if not target.exists():                                  # nothing the EA can see: release claim + WAL (needs 0 free blocks)
                 claim.unlink(missing_ok=True)
-                self._write_wal(cmd, "WRITE_FAILED")
+                try:
+                    self._write_wal(cmd, "WRITE_FAILED")
+                except OSError:
+                    wal_path.unlink(missing_ok=True)
                 raise BridgeRefused("BRIDGE_WRITE_FAILED") from None
             raise BridgeRefused("BRIDGE_WRITE_UNCERTAIN") from None
         self._write_wal(cmd, "QUEUED")
@@ -502,12 +511,14 @@ class Mt5LiveBridgeServer:
                 raise BridgeRefused("EA_ACK_INVALID")
             return {"record": ack}
         base = {"comment": comment, "retcode": 0, "volume_filled": "0"}
+        if self._path(EA_JOURNAL, name).exists():
+            return {"record": {**base, "status": "in_flight"}}         # EA reached WriteJournal(SENDING): never treat as dead
         if self._path(INBOX, name).exists():
             return {"record": {**base, "status": "queued"}}
         if self._path(CANCELLED_DIR, name).exists():
-            return {"record": {**base, "status": "cancelled"}}
+            return {"record": {**base, "status": "cancel_requested"}}  # non-terminal: EA may have read bytes before move
         wal = self._wal(comment)
-        if self._path(INBOX, f"{comment}.claim").exists() or self._path(EA_JOURNAL, name).exists() \
+        if self._path(INBOX, f"{comment}.claim").exists() \
                 or (wal is not None and wal.get("phase") != "WRITE_FAILED"):
             return {"record": {**base, "status": "in_flight"}}         # taken by the EA, or a write that died: never resent blind
         return {"record": None}
@@ -542,6 +553,8 @@ class Mt5LiveBridgeServer:
         name = f"{comment}.json"
         if self._path(OUTBOX, name).exists():
             return {"status": "already_acked", "comment": comment}
+        if self._path(EA_JOURNAL, name).exists():
+            return {"status": "in_flight", "comment": comment}         # EA already reached SENDING; keep inbox for crash recovery
         target = self._path(INBOX, name)
         cmd = T._read_json_file(target)
         if cmd is T._MISSING:
@@ -581,7 +594,7 @@ class Mt5LiveBridgeServer:
                 if side not in T.SIDES:
                     raise BridgeRefused("FLATTEN_POSITION_SIDE_INVALID")
                 key = ticket if type(ticket) is int else f"{pos.get('symbol')}-{side}"
-                cl = f"flatten-{flatten_id}-{key}"
+                cl = "apx" + hashlib.sha256(f"flatten|{flatten_id}|{key}".encode("utf-8")).hexdigest()[:21]
                 payload = {"venue": T.MT5_VENUE, "cloid": cl, "symbol": pos.get("symbol"), "side": "SELL" if side == "BUY" else "BUY",
                            "volume": pos.get("volume"), "reduce_only": True, "position_ticket": ticket}
                 try:
@@ -603,6 +616,8 @@ def _handler_for(bridge: Mt5LiveBridgeServer) -> type:
     class _Handler(BaseHTTPRequestHandler):
         server_version = "apex-mt5-bridge"
         sys_version = ""
+        timeout = HTTP_SOCKET_TIMEOUT_S
+        close_connection = True
 
         def log_message(self, format: str, *args: Any) -> None:      # noqa: A002 - never log paths, bodies or headers
             return
@@ -612,6 +627,7 @@ def _handler_for(bridge: Mt5LiveBridgeServer) -> type:
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
@@ -623,12 +639,18 @@ def _handler_for(bridge: Mt5LiveBridgeServer) -> type:
             if self.headers.get("Origin") is not None:              # a browser page: never a bridge client
                 return self._reply(403, _error_body("ORIGIN_REFUSED"))
             raw_len = self.headers.get("Content-Length")
-            if raw_len is None or not raw_len.isdigit():
+            if raw_len is None or not (raw_len.isascii() and raw_len.isdigit()):
                 return self._reply(411, _error_body("LENGTH_REQUIRED"))
             n = int(raw_len)
             if not 0 < n <= MAX_REQUEST_BYTES:
                 return self._reply(413, _error_body("REQUEST_TOO_LARGE"))
-            status, body = bridge.handle(self.rfile.read(n))
+            try:
+                raw = self.rfile.read(n)
+            except (TimeoutError, OSError):
+                return self._reply(408, _error_body("REQUEST_TIMEOUT"))
+            if len(raw) != n:
+                return self._reply(400, _error_body("INCOMPLETE_BODY"))
+            status, body = bridge.handle(raw)
             return self._reply(status, body)
 
         def _method_not_allowed(self) -> None:
@@ -639,19 +661,60 @@ def _handler_for(bridge: Mt5LiveBridgeServer) -> type:
     return _Handler
 
 
+class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, server_address: Tuple[str, int], handler_cls: type, *, max_workers: int = MAX_CONCURRENT_HTTP) -> None:
+        self._sem = threading.BoundedSemaphore(max_workers)
+        super().__init__(server_address, handler_cls)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        return                                                        # never dump tracebacks / body fragments on broken pipes
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._sem.acquire(blocking=False):
+            try:
+                body = _error_body("BRIDGE_BUSY")
+                resp = (
+                    b"HTTP/1.0 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+                    b"Cache-Control: no-store\r\nConnection: close\r\nContent-Length: "
+                    + str(len(body)).encode("ascii")
+                    + b"\r\n\r\n"
+                    + body
+                )
+                request.sendall(resp)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._sem.release()
+            self.shutdown_request(request)
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._sem.release()
+
+
 class Mt5LocalHttpBridgeServer:
     """Mt5LiveBridgeServer.handle over HTTP on 127.0.0.1 only (any other bind address, "localhost" and "0.0.0.0" included, is
     refused before a socket exists). For a second process on the MT5 host; the HMAC envelope is the authentication."""
 
-    def __init__(self, bridge: Mt5LiveBridgeServer, *, host: str = LOOPBACK_HOST, port: int = 0) -> None:
+    def __init__(self, bridge: Mt5LiveBridgeServer, *, host: str = LOOPBACK_HOST, port: int = 0,
+                 max_workers: int = MAX_CONCURRENT_HTTP) -> None:
         if not isinstance(bridge, Mt5LiveBridgeServer):
             raise BridgeConfigError("BRIDGE_SERVER_REQUIRED")
         if host != LOOPBACK_HOST:
             raise BridgeConfigError("NON_LOOPBACK_BIND_REFUSED")
         if type(port) is not int or not 0 <= port <= 65_535:
             raise BridgeConfigError("PORT_INVALID")
-        self._httpd = ThreadingHTTPServer((LOOPBACK_HOST, port), _handler_for(bridge))
-        self._httpd.daemon_threads = True
+        if type(max_workers) is not int or not 1 <= max_workers <= 256:
+            raise BridgeConfigError("MAX_WORKERS_INVALID")
+        self._httpd = _BoundedThreadingHTTPServer((LOOPBACK_HOST, port), _handler_for(bridge), max_workers=max_workers)
         if self._httpd.server_address[0] != LOOPBACK_HOST:
             self._httpd.server_close()
             raise BridgeConfigError("NON_LOOPBACK_BIND_REFUSED")
@@ -825,7 +888,21 @@ class Mt5BridgeHttpAdapter:
         if not isinstance(doc, Mapping) or type(age) is not int or hb.get("gate") in _STALE_REASONS:
             p.unlink(missing_ok=True)
             return None
-        fsutil.write_durable(p, T.dumps_exact(doc).encode("utf-8"), backup=False)
+        d.mkdir(parents=True, exist_ok=True)
+        T._refuse_link(d, p)
+        tmp = d / f".{HEARTBEAT_FILE}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        raw = T.dumps_exact(doc).encode("utf-8")
         stamp = (self._clock_ms() - age) * 1_000_000
-        os.utime(p, ns=(stamp, stamp))
+        try:
+            fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _O_NOFOLLOW, 0o600)
+            try:
+                os.write(fd, raw)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.utime(tmp, ns=(stamp, stamp))
+            fsutil.replace_retry(tmp, p)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
         return age
