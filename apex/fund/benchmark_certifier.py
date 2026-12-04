@@ -291,6 +291,15 @@ def _linear_scale(value: float, low_val: float, high_val: float, low_pts: float,
 
 def _sanitize_json(obj: Any) -> Any:
     """Recursively convert to strict RFC-8259 JSON-safe primitives, rejecting NaN/Inf."""
+    # Hot path (Wave 61 A4, proof-certificate verify on every signal envelope): exact builtin types are dispatched by type() before
+    # the generic chain below. Each branch returns exactly what the chain returns for that type (none of them has a to_dict).
+    t = type(obj)
+    if t is str or t is int or t is bool or obj is None:
+        return obj
+    if t is dict:
+        return {str(k): _sanitize_json(v) for k, v in obj.items()}
+    if t is list or t is tuple:
+        return [_sanitize_json(x) for x in obj]
     if obj is None or isinstance(obj, bool):
         return obj
     if isinstance(obj, int):
@@ -1501,7 +1510,9 @@ def compute_certificate_fingerprint(payload_without_hash: Mapping[str, Any]) -> 
         "domain": CERTIFICATION_DOMAIN_TAG,
         "payload": _sanitize_json(payload_without_hash),
     }
-    canonical = _strict_json_dumps(envelope)
+    # The envelope is already sanitized (and _sanitize_json is idempotent on its own output), so it is dumped directly with the
+    # exact _strict_json_dumps settings instead of being walked a second time. Same bytes, same fingerprint.
+    canonical = json.dumps(envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
