@@ -45,6 +45,7 @@ import {
   validateWsUrl,
 } from "./oracle_lag_watcher.mjs";
 import { rebaseArbConfigFromEnv, scanRebaseArb } from "./rebase_arb_scanner.mjs";
+import { O3_ONCHAIN_AGE_FILE, appendO3OnchainAgeRows } from "./o3_onchain_age_log.mjs";
 import {
   LiveSignerError, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
@@ -441,6 +442,10 @@ export async function runCycle(ctx) {
     }
   }
 
+  // W62 B16 (B6): live on-chain oracle reads only (never the --sample fixtures) go to the O3 evidence log.
+  const o3OnchainLog = !sample && Array.isArray(oracleLag.o3Rows) && oracleLag.o3Rows.length > 0
+    ? appendO3OnchainAgeRows(path.join(cfg.stateDir, O3_ONCHAIN_AGE_FILE), oracleLag.o3Rows)
+    : null;
   const scanners = {};
   for (const scan of [oracleLag, rebaseArb, pendleArb]) {
     scanners[scan.scanner] = {
@@ -522,6 +527,7 @@ export async function runCycle(ctx) {
     nextgenPendlePythGate,
     nativeFleetKernel: nativeFleetStatus(),
     alerts,
+    ...(o3OnchainLog ? { o3OnchainLog } : {}),
     ...(refStream && typeof refStream.stats === "function" ? { refStream: refStream.stats() } : {}),
     ...(acceleratorTelemetry ? { accelerator: acceleratorTelemetry } : {}),
     ...(live ? { liveExecution, ...live.statusFields() } : {}),

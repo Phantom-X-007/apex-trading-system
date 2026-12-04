@@ -1169,8 +1169,14 @@ test("PR #8: scanOracleLag merges WS stream with allMids fallback, runs concurre
       maxStaleGraceS: 60n,
     };
 
-    const s1 = await scanOracleLag({ cfg, rpc: mockRpc, refStream: fakeWsStream, decimalsCache, fetchImpl: mockFetch, nowMs: FIXED_NOW_MS });
+    const s1 = await scanOracleLag({ cfg, rpc: mockRpc, refStream: fakeWsStream, decimalsCache, fetchImpl: mockFetch, nowMs: FIXED_NOW_MS, clockMs: () => FIXED_NOW_MS + 7 });
     assert.equal(s1.status, "OK");
+    // W62 B16 (B6): the same on-chain reads come back as sealed O3-field rows (chain-clock age, no CEX/mid fill leg).
+    assert.equal(s1.summary.o3OnchainRows, 2);
+    assert.deepEqual(s1.o3Rows.map((r) => [r.asset, r.oracle_price, r.chain_lag_s, r.lag_ms, r.block_number, r.cross_clock]),
+      [["ETH", "3200", 100, 100_000, 100, false], ["BTC", "95000", 100, 100_000, 100, false]]);
+    assert.equal(s1.o3Rows[0].oracle_receipt_ms, FIXED_NOW_MS + 7);
+    assert.equal(s1.o3Rows[0].fill_model_applies, false);
     assert.equal(s1.plans.length, 2, "ETH from WS + BTC from HTTP fallback must both pre-stage");
     assert.equal(s1.results[0].refSource, "ws_hyperliquid_allmids");
     assert.equal(s1.results[1].refSource, "hyperliquid_allmids");
