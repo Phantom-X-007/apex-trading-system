@@ -10,11 +10,15 @@
  * costs 0 lamports (the tip is inside the transaction) and the swap's own minimum-out makes the fill all-or-nothing.
  *
  * Tips stay competitive: `calibrateTip(liveTipFloor)` (landed P50 x 1.15, the shadow formula) capped by
- * MEME_JITO_MAX_TIP_LAMPORTS. With no live floor known, the same formula runs on STATIC_TIP_FLOOR_P50_LAMPORTS (W62 C8),
- * never on the cap.
+ * MEME_JITO_MAX_TIP_LAMPORTS, for buys and sells alike. With no live floor known, a BUY runs the same formula on
+ * STATIC_TIP_FLOOR_P50_LAMPORTS (W62 C8, never the cap), while a reduce-only EXIT tips the cap (DEFAULT_MAX_TIP_LAMPORTS
+ * unless configured): an exit landing matters more than its tip. An exit the wallet cannot afford at the cap is re-sent
+ * once at the static tip, so the tip choice never blocks a reduction.
  *
- * Token-2022 entries (W62 C4): the mint's extension TLV list is parsed and a mint that can claw back, block, freeze, hook
- * or tax the position is refused before any buy (see token2022MintPolicy). Exits never run this check.
+ * Buy-side mint checks (W62 C4 + freeze authority): the base mint's freeze_authority must be None for SPL Token and
+ * Token-2022 alike, and a Token-2022 mint's extension TLV list is parsed so a mint that can claw back, block, freeze, hook
+ * or tax the position is refused before any buy (see memeMintBuyPolicy). Malformed mint data refuses the buy. Exits never
+ * run these checks.
  *
  * Positions (`<stateDir>/live_positions.json`, written temp -> fsync -> rename):
  *   PENDING_ENTRY --entry LANDED--> OPEN (held units read from the token account) --exit LANDED, balance 0--> CLOSED
@@ -84,6 +88,11 @@ export const DEFAULT_MICRO_LAMPORTS_PER_CU = 50_000n;
  * 0.02 SOL cap.
  */
 export const STATIC_TIP_FLOOR_P50_LAMPORTS = 10_000n;
+/**
+ * Default MEME_JITO_MAX_TIP_LAMPORTS (0.02 SOL): the ceiling on any one Jito tip. It is also what a reduce-only EXIT tips
+ * when no live tip floor is known, because a late exit in congestion costs more than the tip; a live floor overrides it.
+ */
+export const DEFAULT_MAX_TIP_LAMPORTS = 20_000_000n;
 /** W62 C4: default cap on a Token-2022 TransferFeeConfig (0 = any non-zero transfer fee is refused). */
 export const DEFAULT_MAX_TRANSFER_FEE_BPS = 0n;
 /** Longest a live position may be held per strategy (mirrors the exit ladder: M2 leaves within slots, M4 30 min). */
@@ -219,6 +228,8 @@ function memeBlockEngineUrls(env) {
 // -----------------------------------------------------------------------------
 
 const MINT_BASE_LEN = 82;
+/** Base mint: freeze_authority is a COption<Pubkey> at bytes 46..82 (u32 LE tag: 0 = None, 1 = Some, then 32 key bytes). */
+const MINT_FREEZE_AUTHORITY_OFFSET = 46;
 const ACCOUNT_TYPE_OFFSET = 165; // Token-2022 pads a mint with extensions to the 165-byte Account length, then 1 type byte
 const ACCOUNT_TYPE_MINT = 1;
 /** spl-token-2022 ExtensionType ids that a MINT may carry, by name. */
@@ -242,17 +253,21 @@ const HARMLESS_EXTENSIONS = new Set([3, 18, 19, 20, 21, 22, 23]);
  * entries fail closed; the reason names the extension (or its numeric type id).
  */
 export function token2022MintPolicy(data, { maxTransferFeeBps = DEFAULT_MAX_TRANSFER_FEE_BPS } = {}) {
-  const buf = Buffer.from(data ?? []);
+  const buf = mintBytes(data);
   const refuse = (reason) => ({ ok: false, reason, extensions: [] });
+  if (buf === null) return refuse("MINT_DATA_MALFORMED");
   if (buf.length < MINT_BASE_LEN) return refuse("MINT_DATA_MALFORMED");
   if (buf.length === MINT_BASE_LEN) return { ok: true, reason: "OK", extensions: [] };
   if (buf.length < ACCOUNT_TYPE_OFFSET + 1 || buf[ACCOUNT_TYPE_OFFSET] !== ACCOUNT_TYPE_MINT) return refuse("MINT_DATA_MALFORMED");
   if (buf.subarray(MINT_BASE_LEN, ACCOUNT_TYPE_OFFSET).some((b) => b !== 0)) return refuse("MINT_DATA_MALFORMED");
   const seen = [];
-  for (let off = ACCOUNT_TYPE_OFFSET + 1; off + 4 <= buf.length;) {
+  for (let off = ACCOUNT_TYPE_OFFSET + 1; buf.length - off >= 2;) {
+    // As spl-token-2022 get_extension_types: fewer than 2 trailing bytes cannot hold a type and are ignored; a non-zero
+    // type without room for its 2-byte length is InvalidAccountData on chain, so it is refused here too.
     const type = buf.readUInt16LE(off);
-    const len = buf.readUInt16LE(off + 2);
     if (type === 0) break; // Uninitialized: the rest is zero padding
+    if (buf.length - off < 4) return refuse("MINT_EXTENSION_MALFORMED");
+    const len = buf.readUInt16LE(off + 2);
     const v = buf.subarray(off + 4, off + 4 + len);
     if (v.length !== len || seen.includes(type)) return refuse("MINT_EXTENSION_MALFORMED");
     seen.push(type);
@@ -282,22 +297,70 @@ export function token2022MintPolicy(data, { maxTransferFeeBps = DEFAULT_MAX_TRAN
   return { ok: true, reason: "OK", extensions: seen.map((t) => EXTENSION_NAME.get(t)) };
 }
 
-/** Token program owning `mint` (SPL Token or Token-2022), read from chain; anything else, or a refused Token-2022 mint, fails closed. */
+/** Bytes of `data` (Buffer / Uint8Array / byte array), or null for anything else; never throws. */
+function mintBytes(data) {
+  try {
+    if (Buffer.isBuffer(data)) return data;
+    if (data instanceof Uint8Array || (Array.isArray(data) && data.every((b) => Number.isInteger(b) && b >= 0 && b <= 255))) return Buffer.from(data);
+  } catch {
+    // fall through: unreadable input is malformed
+  }
+  return null;
+}
+
+/**
+ * Pure: the base mint's freeze authority (identical layout under SPL Token and Token-2022). A live freeze authority lets
+ * the issuer freeze our token account after the buy, so the position could never be sold: tag 0 (None) passes, tag 1
+ * refuses as MINT_FREEZE_AUTHORITY_SET, any other tag (invalid on chain) as MINT_FREEZE_AUTHORITY_INVALID, and data
+ * shorter than the 82-byte base mint as MINT_DATA_MALFORMED. Never throws.
+ */
+export function mintFreezeAuthorityPolicy(data) {
+  const buf = mintBytes(data);
+  if (buf === null || buf.length < MINT_BASE_LEN) return { ok: false, reason: "MINT_DATA_MALFORMED" };
+  const tag = buf.readUInt32LE(MINT_FREEZE_AUTHORITY_OFFSET);
+  if (tag === 0) return { ok: true, reason: "OK" };
+  return { ok: false, reason: tag === 1 ? "MINT_FREEZE_AUTHORITY_SET" : "MINT_FREEZE_AUTHORITY_INVALID" };
+}
+
+/**
+ * Pure buy-side mint policy for `tokenProgram`: SPL Token mints are exactly 82 bytes; both programs need freeze_authority
+ * None; Token-2022 additionally passes token2022MintPolicy. Anything else (unknown program, malformed data) is refused.
+ * Never throws. Sells never call it.
+ */
+export function memeMintBuyPolicy(data, { tokenProgram, maxTransferFeeBps = DEFAULT_MAX_TRANSFER_FEE_BPS } = {}) {
+  if (tokenProgram !== SPL_TOKEN_PROGRAM_ID && tokenProgram !== SPL_TOKEN_2022_PROGRAM_ID) return { ok: false, reason: "MINT_TOKEN_PROGRAM_UNKNOWN" };
+  const buf = mintBytes(data);
+  if (buf === null || (tokenProgram === SPL_TOKEN_PROGRAM_ID && buf.length !== MINT_BASE_LEN)) return { ok: false, reason: "MINT_DATA_MALFORMED" };
+  const freeze = mintFreezeAuthorityPolicy(buf);
+  if (!freeze.ok) return freeze;
+  if (tokenProgram === SPL_TOKEN_PROGRAM_ID) return { ok: true, reason: "OK" };
+  let policy;
+  try {
+    policy = token2022MintPolicy(buf, { maxTransferFeeBps });
+  } catch {
+    return { ok: false, reason: "MINT_DATA_MALFORMED" };
+  }
+  return { ok: policy.ok, reason: policy.reason };
+}
+
+/**
+ * Token program owning `mint` (SPL Token or Token-2022), read from chain at confirmed commitment. The mint's data must pass
+ * memeMintBuyPolicy (freeze authority for both programs, Token-2022 extensions); anything else fails closed with a
+ * LiveExecutionRefusal. Buy path only.
+ */
 async function mintTokenProgram(rpc, mint, { maxTransferFeeBps = DEFAULT_MAX_TRANSFER_FEE_BPS } = {}) {
   const res = await rpc.getMultipleAccounts([mint], { encoding: "base64", commitment: "confirmed" });
   const info = res?.value?.[0];
   const owner = info?.owner;
   if (owner !== SPL_TOKEN_PROGRAM_ID && owner !== SPL_TOKEN_2022_PROGRAM_ID) throw new LiveExecutionRefusal("MINT_TOKEN_PROGRAM_UNKNOWN");
-  if (owner === SPL_TOKEN_2022_PROGRAM_ID) {
-    let snap;
-    try {
-      snap = decodeAccountSnapshot(info, "mint");
-    } catch {
-      throw new LiveExecutionRefusal("MINT_DATA_MALFORMED");
-    }
-    const policy = token2022MintPolicy(snap.data, { maxTransferFeeBps });
-    if (!policy.ok) throw new LiveExecutionRefusal(policy.reason);
+  let snap;
+  try {
+    snap = decodeAccountSnapshot(info, "mint");
+  } catch {
+    throw new LiveExecutionRefusal("MINT_DATA_MALFORMED");
   }
+  const policy = memeMintBuyPolicy(snap?.data, { tokenProgram: owner, maxTransferFeeBps });
+  if (!policy.ok) throw new LiveExecutionRefusal(policy.reason);
   return owner;
 }
 
@@ -385,7 +448,7 @@ export async function createMemeLiveRuntime({
       exitSlippageBps: big(env.MEME_JITO_EXIT_SLIPPAGE_BPS ?? DEFAULT_EXIT_SLIPPAGE_BPS, "MEME_JITO_EXIT_SLIPPAGE_BPS", { max: 5_000n }),
       computeUnitLimit: big(env.MEME_JITO_COMPUTE_UNIT_LIMIT ?? DEFAULT_COMPUTE_UNIT_LIMIT, "MEME_JITO_COMPUTE_UNIT_LIMIT", { min: 1n, max: 1_400_000n }),
       microLamportsPerCu: big(env.MEME_JITO_MICRO_LAMPORTS_PER_CU ?? DEFAULT_MICRO_LAMPORTS_PER_CU, "MEME_JITO_MICRO_LAMPORTS_PER_CU"),
-      maxTipLamports: big(limits?.maxTipLamports ?? env.MEME_JITO_MAX_TIP_LAMPORTS ?? 20_000_000n, "MEME_JITO_MAX_TIP_LAMPORTS", { min: 1_000n }),
+      maxTipLamports: big(limits?.maxTipLamports ?? env.MEME_JITO_MAX_TIP_LAMPORTS ?? DEFAULT_MAX_TIP_LAMPORTS, "MEME_JITO_MAX_TIP_LAMPORTS", { min: 1_000n }),
       maxTransferFeeBps: big(env.MEME_JITO_MAX_TRANSFER_FEE_BPS ?? DEFAULT_MAX_TRANSFER_FEE_BPS, "MEME_JITO_MAX_TRANSFER_FEE_BPS", { max: 10_000n }),
       maxConcurrent: Math.max(1, Number(limits?.maxConcurrent ?? 3)),
       reconcileMs: Math.max(250, Number.parseInt(env.MEME_JITO_LIVE_RECONCILE_MS ?? "1000", 10) || 1000),
@@ -418,12 +481,14 @@ export async function createMemeLiveRuntime({
         state.tipFloorAtMs = nowFn(); // keep the last floor (or the static P50); retry after the window
       }
     }
-    const currentTip = () => {
-      // W62 C8: no live floor -> the documented static P50, never the cap
-      const floor = state.tipFloorLamports ?? STATIC_TIP_FLOOR_P50_LAMPORTS;
+    const calibrated = (floor) => {
       const tip = minBig(cfg.maxTipLamports, calibrateTip(floor, { maxTipLamports: cfg.maxTipLamports }).tipLamports);
       return tip < 1_000n ? 1_000n : tip;
     };
+    /** BUY tip: the live floor, else (W62 C8) the documented static P50, never the cap. */
+    const currentTip = () => calibrated(state.tipFloorLamports ?? STATIC_TIP_FLOOR_P50_LAMPORTS);
+    /** EXIT tip: the live floor, else the cap, so a reduce-only exit is not the bundle that lands late in congestion. */
+    const currentExitTip = () => (state.tipFloorLamports === null ? cfg.maxTipLamports : calibrated(state.tipFloorLamports));
 
     async function submitEntry(record, action) {
       const market = record.market ?? {};
@@ -514,8 +579,17 @@ export async function createMemeLiveRuntime({
     }
 
     async function submitExit(position) {
+      const tip = currentExitTip();
+      let res = await submitExitWithTip(position, tip);
+      // An exit tipping the cap fallback that the wallet cannot afford is re-sent once at the static tip: the tip choice
+      // must never be what blocks a risk reduction (nothing was signed or journaled for the refused attempt).
+      const fallback = currentTip();
+      if (res?.ok === false && res.reason === "GAS_BELOW_FLOOR" && fallback < tip) res = await submitExitWithTip(position, fallback);
+      return res;
+    }
+
+    async function submitExitWithTip(position, tip) {
       const request = position.exitRequested;
-      const tip = currentTip();
       const exitSeq = Number(position.exitSeq ?? 0) + 1;
       const intentKey = makeIntentKey("meme_jito_bot", "exit", position.positionId, exitSeq);
       const res = await executor.submit({
@@ -534,6 +608,7 @@ export async function createMemeLiveRuntime({
           strategy: position.strategy,
           mint: position.mint,
           reason: request?.reason ?? null,
+          tipLamports: tip.toString(),
         },
         guard: memeExitGuard({ payer: signer.publicKey, tokenAta: position.tokenAta, mint: position.mint, tipLamports: tip }),
         buildInstructions: async ({ payer, tipAccount }) => {
@@ -792,6 +867,7 @@ export async function createMemeLiveRuntime({
             blockEngineEndpoints: blockEngine.redactedUrls,
             tipFloorLamports: state.tipFloorLamports === null ? null : state.tipFloorLamports.toString(),
             currentTipLamports: currentTip().toString(),
+            currentExitTipLamports: currentExitTip().toString(),
             stats: { ...ex.stats, ...stats, skipped: { ...stats.skipped }, recoveredAtStart },
             journal: ex.journal,
             positions: { open: by("OPEN"), pendingEntry: by("PENDING_ENTRY"), pendingExit: by("PENDING_EXIT"), closed: by("CLOSED"), abandoned: by("ENTRY_ABANDONED") },
