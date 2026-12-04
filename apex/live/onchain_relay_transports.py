@@ -1499,13 +1499,15 @@ class FanoutResult:
 
 
 def _publishes_fanout(fn: Callable[..., "FanoutResult"]) -> Callable[..., "FanoutResult"]:
-    """Wave 61 B8: after a fanout call has returned, hand its result to the status board (no I/O here; faults counted, never raised)."""
+    """Wave 61 B8: after a fanout call has returned, keep its result as the fanout's last record and touch the status board (no I/O
+    here; faults counted, never raised). The board holds _status_section weakly, so the section goes when this fanout does."""
     def wrapper(self: "MultiBuilderRelayFanout", *args: Any, **kwargs: Any) -> "FanoutResult":
         out = fn(self, *args, **kwargs)
         board = getattr(self, "_status_board", None)
         if board is not None:
             try:
-                board.set(self.status_family, _status_feeds.fanout_record(self.status_family, fn.__name__, out))
+                self._status_record = _status_feeds.fanout_record(self.status_family, fn.__name__, out)
+                board.touch()
             except Exception:
                 _status_feeds.PUBLISHER.count("errors")
         return out
@@ -1586,8 +1588,18 @@ class MultiBuilderRelayFanout:
         self.publish_status_to(status_path)
 
     def publish_status_to(self, status_path: Any) -> None:
-        """Opt in (or out, with None) to /api/live/relay_fanout: e.g. ROOT / live_status_feeds.RELAY_FANOUT_STATUS."""
+        """Opt in (or out, with None) to /api/live/relay_fanout: e.g. ROOT / live_status_feeds.RELAY_FANOUT_STATUS. One process per
+        status file (live_status_feeds.StatusPublisher)."""
+        old = getattr(self, "_status_board", None)
+        self._status_record = getattr(self, "_status_record", None)
         self._status_board = _status_feeds.board_for(status_path, _status_feeds.RELAY_FANOUT_SCHEMA)
+        if old is not None and old is not self._status_board:
+            old.set(self.status_family, None)
+        if self._status_board is not None:
+            self._status_board.set(self.status_family, self._status_section)
+
+    def _status_section(self) -> Optional[Dict[str, Any]]:
+        return self._status_record
 
     # ---- factories
     @classmethod

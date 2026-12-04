@@ -20,7 +20,9 @@ Writers (PR 2). The stage 5-7 executors, LiveVenueStateCache and MultiBuilderRel
 StatusBoard when they are given a status_path (opt-in; nothing is written otherwise). A live path only ever assigns a dict or a
 weak provider and sets an Event. One daemon thread per process (PUBLISHER) serialises and writes each board atomically, at most once
 per PUBLISH_MIN_INTERVAL_S, and rewrites it every period as a heartbeat. A board not rewritten for BOARD_STALE_S reads UNKNOWN. A
-writer fault is counted in PUBLISHER.counters and is never raised into an order, cancel or stream path.
+writer fault is counted in PUBLISHER.counters and is never raised into an order, cancel or stream path. One process per status file:
+boards are per process, so two processes given the same status_path overwrite each other's sections and the feed flickers between
+them. Give each process its own path (or only one process a path).
 """
 from __future__ import annotations
 
@@ -218,7 +220,9 @@ def _canon(obj: Any) -> bytes:
 
 def receipt_seal_ok(doc: Any) -> Tuple[bool, str]:
     """The fleet_reconciler seal (receipt_sha256 = sha256 of the canonical JSON of everything else) and its schema, recomputed here
-    with the stdlib so the server never imports the reconciler. Parity with fleet_reconciler.verify_reconcile_receipt is tested."""
+    with the stdlib so the server never imports the reconciler. Parity with fleet_reconciler.verify_reconcile_receipt is tested. The
+    seal is an unkeyed sha256: it detects a damaged (truncated, hand-edited, half-written) or unsealed receipt, not deliberate
+    tampering, since anyone who can write the file can recompute it."""
     import hashlib
     if not isinstance(doc, dict):
         return False, "NOT_A_MAPPING"
@@ -235,7 +239,7 @@ def receipt_seal_ok(doc: Any) -> Tuple[bool, str]:
 
 
 def fleet_reconcile(root: Path, *, env: Optional[Mapping[str, str]] = None, now: Optional[float] = None) -> Dict[str, Any]:
-    """The last sealed fleet_reconcile_receipt.json: pass kind, time, findings (code + rail), breaker. A tampered or unsealed receipt,
+    """The last sealed fleet_reconcile_receipt.json: pass kind, time, findings (code + rail), breaker. A damaged or unsealed receipt,
     or one older than FLEET_STALE_S, is UNKNOWN and carries no findings list (the panel then falls back to its partial feed)."""
     now = time.time() if now is None else now
     env = os.environ if env is None else env
@@ -412,6 +416,7 @@ STAGE5_7_SCHEMA, WS_HEALTH_SCHEMA, RELAY_FANOUT_SCHEMA = "apex.live.stage5_7_sta
 PUBLISH_MIN_INTERVAL_S = 1.0                            # a board is written at most once a second, however often it is touched
 PUBLISH_PERIOD_S = 5.0                                  # and rewritten at least this often while its process lives (the heartbeat)
 BOARD_STALE_S = 30.0                                    # six missed heartbeats: the writing process is gone or wedged -> UNKNOWN
+FANOUT_RECORD_STALE_S = 600.0                           # a fanout result older than this is history, not relay health -> UNKNOWN
 
 
 class StatusBoard:
@@ -471,7 +476,8 @@ class StatusBoard:
 class StatusPublisher:
     """The one writer thread (daemon, started with the first board) behind every StatusBoard in the process. It writes a board
     when it was touched and PUBLISH_MIN_INTERVAL_S has passed, or when its period is up, atomically (fsutil.write_durable, no .bak).
-    A failed write is counted in .counters and retried on the next period; nothing is ever raised to a caller."""
+    A failed write is counted in .counters and retried on the next period; nothing is ever raised to a caller. It owns each file it
+    writes outright (no read-merge), so one status file must have exactly one writing process."""
 
     def __init__(self, min_interval_s: float = PUBLISH_MIN_INTERVAL_S, clock=time.time, start_thread: bool = True) -> None:
         self.min_interval_s, self.clock, self.start_thread = min_interval_s, clock, start_thread
@@ -542,7 +548,8 @@ PUBLISHER = StatusPublisher()
 
 
 def board_for(path: Any, schema: str, period_s: float = PUBLISH_PERIOD_S) -> Optional[StatusBoard]:
-    """The process board for path, or None (counted) when it cannot be made: a status writer never stops its owner."""
+    """The process board for path, or None (counted) when it cannot be made: a status writer never stops its owner. One process per
+    status file: a second process writing the same path replaces this one's sections on every write (the feed flickers)."""
     try:
         return None if path is None else PUBLISHER.board(path, schema, period_s)
     except Exception:
@@ -627,7 +634,8 @@ WS_VENUE_KEYS = ("connected", "stale", "connections", "connections_up", "gapped_
 
 def ws_health(root: Path, *, now: Optional[float] = None) -> Dict[str, Any]:
     """LiveVenueStateCache.health_snapshot() as persisted by its board, venues that never connected left out (listed as unused).
-    No venue ever connected, a faulted provider or a stale board: UNKNOWN with no venues map."""
+    No venue ever connected, no used venue both connected and fresh (ALL_VENUES_STALE), a faulted provider or a stale board: UNKNOWN
+    with no venues map."""
     now = time.time() if now is None else now
     sections, out = _board_doc(root, WS_HEALTH_STATUS, WS_HEALTH_SCHEMA, "ws_health", now)
     if sections is None:
@@ -641,6 +649,9 @@ def ws_health(root: Path, *, now: Optional[float] = None) -> Dict[str, Any]:
             if isinstance(x, dict) and (x.get("connects") or x.get("connections"))}
     if not used:
         return {**out, "status": UNKNOWN, "reason": "NO_CONNECTIONS", "unused_venues": sorted(venues)}
+    if not any(x.get("connected") is True and x.get("stale") is False for x in used.values()):
+        return {**out, "status": UNKNOWN, "reason": "ALL_VENUES_STALE", "stale_venues": sorted(used),
+                "unused_venues": sorted(set(venues) - set(used))}
     return {**out, "venues": used, "unused_venues": sorted(set(venues) - set(used)), "snapshot_now_ms": h.get("now_ms")}
 
 
@@ -661,7 +672,9 @@ def fanout_record(family: str, op: str, result: Any) -> Dict[str, Any]:
 
 
 def relay_fanout(root: Path, *, now: Optional[float] = None) -> Dict[str, Any]:
-    """The last fanout result per bundle family; the top-level builders list (the panel's) is the most recent family's."""
+    """The last fanout result per bundle family; the top-level builders list (the panel's) is the most recent family's. age_s is the
+    newest record's age (board_age_s the file's). Newest record older than FANOUT_RECORD_STALE_S: UNKNOWN FANOUT_RECORD_STALE with no
+    builders key anywhere; any one family over the limit loses its builders list."""
     now = time.time() if now is None else now
     sections, out = _board_doc(root, RELAY_FANOUT_STATUS, RELAY_FANOUT_SCHEMA, "relay_fanout", now)
     if sections is None:
@@ -671,13 +684,29 @@ def relay_fanout(root: Path, *, now: Optional[float] = None) -> Dict[str, Any]:
         return {**out, "status": UNKNOWN, "reason": "NO_FANOUT_YET"}
     pub = lambda r: [{k: b.get(k) for k in ("builder", "status", "transport_status", "code", "latency_ms", "completion_rank")}  # noqa: E731
                      for b in r["builders"] if isinstance(b, dict)]
-    fams = {k: {"op": r.get("op"), "status": r.get("status"), "code": r.get("code"), "age_s": _age((r.get("at_ms") or 0) / 1000.0, now),
-                "builders": pub(r), "first_accepted_builder": r.get("first_accepted_builder"),
-                "first_accepted_latency_ms": r.get("first_accepted_latency_ms")} for k, r in sorted(recs.items())}
-    last = max(recs, key=lambda k: recs[k].get("at_ms") or 0)
-    return {**out, "family": last, "builders": fams[last]["builders"], "families": fams,
-            "owner_detail": {k: {"bundle_id": r.get("bundle_id"), "hosts": {b.get("builder"): b.get("host") for b in r["builders"]
-                                                                            if isinstance(b, dict)}} for k, r in sorted(recs.items())}}
+    # The board is rewritten every period, so its written_ms proves only that the process lives. Each record's own at_ms says how
+    # old the fanout result is: a record older than FANOUT_RECORD_STALE_S (or future-dated / unstamped) loses its builders list.
+    fresh: Dict[str, Tuple[str, Optional[float]]] = {}
+    for k, r in recs.items():
+        at = r.get("at_ms")
+        fresh[k] = _freshness(at / 1000.0 if type(at) is int and at > 0 else None, now, FANOUT_RECORD_STALE_S)
+    fams: Dict[str, Any] = {}
+    for k, r in sorted(recs.items()):
+        reason, age = fresh[k]
+        fam = {"op": r.get("op"), "status": r.get("status"), "code": r.get("code"), "age_s": age, "record_reason": reason}
+        if reason == OK:
+            fam.update(builders=pub(r), first_accepted_builder=r.get("first_accepted_builder"),
+                       first_accepted_latency_ms=r.get("first_accepted_latency_ms"))
+        fams[k] = fam
+    last = max(recs, key=lambda k: recs[k].get("at_ms") if type(recs[k].get("at_ms")) is int else 0)
+    reason, age = fresh[last]
+    owner = {k: {"bundle_id": r.get("bundle_id"), "hosts": {b.get("builder"): b.get("host") for b in r["builders"] if isinstance(b, dict)}}
+             for k, r in sorted(recs.items())}
+    base = {**out, "age_s": age, "board_age_s": out.get("age_s"), "stale_after_s": FANOUT_RECORD_STALE_S, "family": last}
+    if reason != OK:
+        return {**base, "status": UNKNOWN, "reason": "FANOUT_RECORD_STALE" if reason == "STALE" else f"FANOUT_RECORD_{reason}",
+                "families": fams, "owner_detail": owner}
+    return {**base, "builders": fams[last]["builders"], "families": fams, "owner_detail": owner}
 
 
 FEEDS = {"/api/live/mt5_bridge": mt5_bridge, "/api/live/fleet_reconcile": fleet_reconcile, "/api/live/carry_runner": carry_runner,
