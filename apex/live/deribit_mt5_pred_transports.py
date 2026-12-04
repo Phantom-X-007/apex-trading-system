@@ -72,6 +72,7 @@ the venue's production host (www.deribit.com, clob.polymarket.com, api.elections
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import hmac
 import ipaddress
@@ -80,10 +81,12 @@ import json
 import logging
 import os
 import re
+import stat
 import threading
 import time
 from dataclasses import dataclass
 from datetime import date, datetime
+from json.encoder import encode_basestring_ascii as _json_str
 from decimal import ROUND_CEILING, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
@@ -118,6 +121,7 @@ _NUM_RE = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 _LABEL_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 _CURRENCY_RE = re.compile(r"[A-Z]{2,10}")
 _KEY_NOISE_RE = re.compile(r"[\s_-]+")
+_CTL_RE = re.compile(r"[\x00-\x1f\x7f]")   # C0 controls and DEL (C1 0x80-0x9f and other non-ASCII are not control here)
 # An HTTP answer with one of these statuses may or may not have been acted on: unknown (raise), never a refusal.
 AMBIGUOUS_HTTP_STATUSES = (408, 425, 499)
 # Keys dropped from everything returned, at any depth, compared after lower-casing and removing "-", "_" and spaces, so "POLY_API_KEY",
@@ -189,8 +193,8 @@ def _exact(v: Any) -> bool:
 
 
 def _has_ctl(s: str) -> bool:
-    """A control character (header / log injection): below 0x20 or DEL."""
-    return any(ord(c) < 0x20 or ord(c) == 0x7F for c in s)
+    """A control character (header / log injection): below 0x20 or DEL. One compiled-regex scan (W61 B9 P8)."""
+    return _CTL_RE.search(s) is not None
 
 
 def plain(d: Decimal) -> str:
@@ -218,7 +222,36 @@ def ceil_step(x: Decimal, step: Decimal) -> Decimal:
 
 def dumps_exact(obj: Any) -> str:
     """Compact JSON with Decimal written as an exact JSON number and keys in the order given (the bytes signed are the bytes sent).
-    A float is refused, so one never reaches a venue."""
+    A float is refused, so one never reaches a venue.
+
+    W61 B9 P9: exact builtin types (dict, list, tuple, str, int, bool, None) are written here; strings go through the C escaper that
+    json.dumps(str) itself uses. Anything else (Decimal, float, subclasses, a non-text key, unsupported values) takes the original
+    path (_dumps_exact_slow) for that subtree, so the text and every refusal are the same."""
+    t = type(obj)
+    if t is str:
+        return _json_str(obj)
+    if obj is None:
+        return "null"
+    if obj is True:
+        return "true"
+    if obj is False:
+        return "false"
+    if t is int:
+        return str(obj)
+    if t is dict:
+        parts = []
+        for k, v in obj.items():
+            if type(k) is not str:
+                return _dumps_exact_slow(obj)
+            parts.append(_json_str(k) + ":" + dumps_exact(v))
+        return "{" + ",".join(parts) + "}"
+    if t is list or t is tuple:
+        return "[" + ",".join([dumps_exact(v) for v in obj]) + "]"
+    return _dumps_exact_slow(obj)
+
+
+def _dumps_exact_slow(obj: Any) -> str:
+    """dumps_exact for every type (the original walk): Decimal, subclasses and refusals."""
     if obj is None:
         return "null"
     if obj is True:
@@ -302,17 +335,61 @@ class _Secret:
         raise TypeError("a credential cannot be pickled or copied")
 
 
-def is_secret_key(key: Any) -> bool:
+_SECRET_KEY_CACHE_MAX_LEN = 256   # longer keys are judged without the cache, so a hostile answer cannot fill memory with huge keys
+
+
+def _is_secret_key_uncached(key: Any) -> bool:
     k = _KEY_NOISE_RE.sub("", str(key)).lower()
     return any(part in k for part in _SECRET_KEY_PARTS)
+
+
+_is_secret_text = functools.lru_cache(maxsize=4096)(_is_secret_key_uncached)
+
+
+def is_secret_key(key: Any) -> bool:
+    """The key looks like a credential. Exact str keys up to 256 characters are answered from a bounded LRU cache (W61 B9 P6: the
+    answer depends on the text only); anything else (str subclasses, whose str() may differ, other types, long keys) is judged
+    afresh."""
+    if type(key) is str and len(key) <= _SECRET_KEY_CACHE_MAX_LEN:
+        return _is_secret_text(key)
+    return _is_secret_key_uncached(key)
+
+
+def _mask_values(secret_values: Iterable[str]) -> Tuple[str, ...]:
+    """The secret values scrub masks: text of 4+ characters, longest first (the alternation must try a longer secret first)."""
+    return tuple(sorted({s for s in secret_values if isinstance(s, str) and len(s) >= 4}, key=len, reverse=True))
+
+
+def _secret_pattern(values: Tuple[str, ...]) -> Optional["re.Pattern[str]"]:
+    return re.compile("|".join(re.escape(s) for s in values), re.IGNORECASE) if values else None
+
+
+class _ScrubPattern:
+    """A transport's compiled secret-value pattern and the values it was built from (W61 B9 P6). It holds secrets, so repr is "***"
+    and it cannot be pickled or copied, like _Secret."""
+
+    __slots__ = ("values", "pattern")
+
+    def __init__(self, values: Tuple[str, ...]) -> None:
+        self.values = values
+        self.pattern = _secret_pattern(values)
+
+    def __repr__(self) -> str:
+        return REDACTED
+
+    __str__ = __repr__
+
+    def __reduce_ex__(self, protocol: Any) -> Any:
+        raise TypeError("a secret pattern cannot be pickled or copied")
 
 
 def scrub(obj: Any, secret_values: Iterable[str] = ()) -> Any:
     """obj as plain data with every secret-looking key dropped and every known secret value replaced by "***" inside text, in any
     letter case (a venue may echo a key upper-cased)."""
-    values = sorted({s for s in secret_values if isinstance(s, str) and len(s) >= 4}, key=len, reverse=True)
-    pattern = re.compile("|".join(re.escape(s) for s in values), re.IGNORECASE) if values else None
+    return _scrub_with(obj, _secret_pattern(_mask_values(secret_values)))
 
+
+def _scrub_with(obj: Any, pattern: Optional["re.Pattern[str]"]) -> Any:
     def walk(o: Any) -> Any:
         if isinstance(o, Mapping):
             return {str(k): walk(v) for k, v in o.items() if not is_secret_key(k)}
@@ -393,8 +470,14 @@ def refuse_testnet_url(url: Any, strict_mainnet_only: Any = True, *, production_
 
 
 def _is_link(p: Path) -> bool:
-    is_junction = getattr(p, "is_junction", None)
-    return p.is_symlink() or bool(callable(is_junction) and is_junction())
+    """p is a symlink or a Windows junction (mount-point reparse point). One os.lstat (W61 B9 P7) gives the answer Path.is_symlink()
+    plus Path.is_junction() gave with two: False when the path cannot be stat'ed (missing, bad name), as they return. Never cached:
+    a swapped folder is refused on the next access."""
+    try:
+        st = os.lstat(p)
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", None) == stat.IO_REPARSE_TAG_MOUNT_POINT
 
 
 def _refuse_link(*paths: Path) -> None:
@@ -615,7 +698,14 @@ class _GatedTransport:
         return ()
 
     def _clean(self, obj: Any) -> Any:
-        return scrub(obj, self._secret_values())
+        """scrub(obj, self._secret_values()) with the secret pattern compiled once and rebuilt only when the secret set changes (a
+        token refresh): the values are compared on every call, so a new secret is masked at once (W61 B9 P6)."""
+        values = _mask_values(self._secret_values())
+        cached = getattr(self, "_scrub_cache", None)
+        if cached is None or cached.values != values:
+            cached = _ScrubPattern(values)
+            self._scrub_cache = cached
+        return _scrub_with(obj, cached.pattern)
 
     def __repr__(self) -> str:
         client = "none" if self._client_missing("send") == "NO_CLIENT_INJECTED" else "injected"
