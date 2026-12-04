@@ -52,8 +52,14 @@ Failure modes
              before the backlog is written restarts from an older journal: the boot check finds the drift (HALT; an empty HALT file
              when even that cannot be written) and every reduction it sizes off the older, larger book is bounded at the venue: an
              HL buy is reduce-only (it can never flip the short), a Binance sell is capped by the coins held above the baseline
-             (engine.bn_sellable) and by the venue's own balance check, and a re-derived client id the venue has already seen is
-             refused there. A restart on a still-full disk starts journal-less as well (the state lock's directory entry suffices).
+             (engine.bn_sellable) and by the venue's own balance check. A re-derived client id is NOT always refused at the venue:
+             Binance spot rejects a duplicate newClientOrderId only while the earlier order is still open (binance_spot.py header), so
+             a re-sent IOC may execute again; it is still a sell capped by the holdings above the baseline, and the HL side is
+             reduce-only, so a duplicate can only reduce. A restart on a still-full disk starts journal-less as well: the state lock's
+             directory entry suffices, and its modification time is its heartbeat (an empty lock younger than lock_stale_ms is held).
+  lock lost  every heartbeat first reads the lock back (reads work on a full disk): a lock that is gone or carries another
+             runner's token (or, unparseable, is another file) means a second runner took the state folder over. This one sends
+             nothing more and exits (LockLost, ALERT LOCK LOST); it never writes that runner's journal or status.
 """
 from __future__ import annotations
 
@@ -100,6 +106,14 @@ DEFAULT_STATE_DIRS = {PAPER_SHADOW: Path("state/carry_live/paper"), LIVE_MAINNET
 JOURNAL_FAULT_ERRNOS = frozenset(n for n in (errno.ENOSPC, getattr(errno, "EDQUOT", None), errno.EIO, errno.EROFS, errno.EFBIG)
                                   if n is not None)
 JOURNAL_FAULT_WINERRORS = frozenset({112, 39, 32, 33})   # disk full, handle disk full, sharing / lock violation (a file held open)
+# R6 backlog bound: events no replay reads (engine.apply_event reads only BROKEN and MARGIN_DEFENSE_BLACK) that a journal-less run
+# repeats every pass. At most BACKLOG_REPEAT_KEEP identical copies (all fields but "wall") are held, and at most BACKLOG_DROPPABLE_MAX of
+# them in all; the rest are counted, not held, and the counts land in JOURNAL_RESUMED. Intent, outcome, clip, clip_end, baseline, start
+# and every other record are always held.
+BACKLOG_COALESCE_EVENTS = frozenset({"INVARIANT", "DUPLICATE_ID_REFUSED", "I2_BREACH", "NEUTRALIZE_FALLBACK", "FUNDING_STOP",
+                                     "MARGIN_DEFENSE_RED"})
+BACKLOG_REPEAT_KEEP = 3
+BACKLOG_DROPPABLE_MAX = 500
 BOOT_DEFAULT_STEP = Decimal("1e-8")             # the boot check's tolerance when a venue's lot step cannot be read
 REDACTED = "[REDACTED]"
 _MIN_SECRET_LEN = 6
@@ -361,9 +375,14 @@ def journal_fault(e: BaseException) -> bool:
 
 
 # ------------------------------------------------------------------------------------------------ the executor, with the runner's flags
+class LockLost(gate.GateRefused):
+    """Another runner holds this state folder now: this one sends nothing more and exits."""
+
+
 class _RunnerLock(X.StateLock):
-    """The state lock, tolerant of a full volume: a heartbeat that cannot be written is logged once (the lock is still held; another
-    start takes it over only after lock_stale_ms), and a lock whose file was created but whose heartbeat could not be written is held."""
+    """The state lock, tolerant of a full volume: a lock whose file was created but whose heartbeat could not be written is held, and a
+    heartbeat that cannot be written stamps the file's modification time instead (metadata: it lands on a full volume), so another
+    start sees a live heartbeat and is refused. Every heartbeat first checks the lock is still this runner's (LockLost otherwise)."""
     runner: Optional["CarryLiveRunner"] = None
 
     def acquire(self) -> None:
@@ -373,18 +392,63 @@ class _RunnerLock(X.StateLock):
             if self.runner is None or not journal_fault(e) or not self.path.exists():
                 raise
             self.held = True                               # the O_EXCL directory entry is ours; only its heartbeat bytes are missing
+            self.stamp()
             self.runner._state_fault("state lock", e)
 
+    def owner(self) -> str:
+        """"mine", "gone" or "other". Mine only on proof: our token in the file, or (bytes unreadable or unparseable) the very file this
+        runner created or last wrote. Reads and stat work on a full volume."""
+        try:
+            st = os.stat(self.path)
+        except FileNotFoundError:
+            return "gone"
+        try:
+            doc = json.loads(self.path.read_text(encoding="utf-8"))
+            tok = doc.get("token") if isinstance(doc, dict) else None
+        except (OSError, ValueError):
+            tok = None
+        if tok is not None:
+            return "mine" if tok == self.token else "other"
+        return "mine" if self.ident is not None and (st.st_dev, st.st_ino) == self.ident else "other"
+
+    def verify(self) -> None:
+        """LockLost unless this runner still holds the lock."""
+        if not self.held:
+            if self.runner is not None and self.runner.lock_lost is not None:
+                raise LockLost(self.runner.lock_lost)
+            return
+        who = self.owner()
+        if who != "mine":
+            self.held = False                              # never release (unlink) the other runner's lock
+            why = f"state lock {self.path} {'is gone' if who == 'gone' else 'is held by another runner'}"
+            if self.runner is not None:
+                self.runner._lock_lost(why)
+            raise LockLost(why)
+
     def beat(self) -> None:
+        if not self.held:
+            return
+        self.verify()                                      # before the write: never overwrite another runner's lock
         try:
             super().beat()
         except OSError as e:
             if self.runner is None or not journal_fault(e):
                 raise
+            self.verify()                                  # the write failed: is the lock still ours? (a read works on a full volume)
+            self.stamp()                                   # the heartbeat as the modification time
             self.runner._state_fault("state lock heartbeat", e)
         else:
             if self.runner is not None:
                 self.runner._state_ok("state lock heartbeat")
+
+    def release(self) -> None:
+        if self.held:
+            try:
+                if self.owner() == "mine":
+                    self.path.unlink()
+            except OSError:
+                pass
+            self.held = False
 
 
 class _RunnerExecutor(X.PairExecutor):
@@ -448,6 +512,10 @@ class CarryLiveRunner:
         self.ex.lock.runner = self
         self.journal_down: Optional[Dict[str, Any]] = None   # R6: set while journal-less reduce-only
         self._backlog: List[Dict[str, Any]] = []             # records not yet on disk, in order
+        self._held_sigs: Dict[str, int] = {}                 # coalescible event signature -> copies held in the backlog
+        self._held_droppable = 0
+        self._coalesced: Dict[str, int] = {}                 # event name -> copies counted, not held
+        self.lock_lost: Optional[str] = None                 # set once another runner took the state folder over
         self._faulted: set = set()                           # state writes already alerted (logged once until they work again)
         self.started = False
 
@@ -462,6 +530,8 @@ class CarryLiveRunner:
 
     def clip_guard(self, it: E.Intent) -> str:
         """Why this order may not leave (R4), or "". Only an opening lead is judged; everything that bounds risk passes."""
+        if self.lock_lost is not None:                     # another runner owns the folder and its book: nothing leaves this one
+            return f"lock lost: {self.lock_lost}"
         if self.journal_down is not None and (it.venue, it.side) in ((E.BN, E.BUY), (E.HL, E.SELL)):
             return "journal down: journal-less reduce-only, nothing that adds exposure leaves"
         if it.kind != E.OPEN or it.role != E.LEAD:
@@ -488,11 +558,25 @@ class CarryLiveRunner:
             except OSError as e:
                 if not journal_fault(e):
                     raise
-                self._backlog.append(snap)
                 self._journal_fault(e)
+                self._hold(snap)
                 return
-        self._backlog.append(snap)
+        self._hold(snap)
         self.flush_journal()
+
+    def _hold(self, snap: Dict[str, Any]) -> None:
+        """Into the backlog, bounded (BACKLOG_*): a coalescible event repeated beyond the bound is counted, not held."""
+        ev = snap.get("event") if snap.get("k") == "event" else None
+        if ev in BACKLOG_COALESCE_EVENTS:
+            sig = E.dumps({k: v for k, v in snap.items() if k != "wall"})
+            if self._held_sigs.get(sig, 0) >= BACKLOG_REPEAT_KEEP or self._held_droppable >= BACKLOG_DROPPABLE_MAX:
+                self._coalesced[ev] = self._coalesced.get(ev, 0) + 1
+                if self.journal_down is not None:
+                    self.journal_down["coalesced"] = self.journal_down.get("coalesced", 0) + 1
+                return
+            self._held_sigs[sig] = self._held_sigs.get(sig, 0) + 1
+            self._held_droppable += 1
+        self._backlog.append(snap)
 
     def flush_journal(self) -> bool:
         """Writes the backlog, oldest first, one durable line at a time. True when it is all on disk and the run is journaled again."""
@@ -509,9 +593,11 @@ class CarryLiveRunner:
             self._backlog.pop(0)
             self.journal_down["written"] += 1
         down, self.journal_down = self.journal_down, None
-        self.log(f"[carry-live] JOURNAL RESUMED: {down['written']} held record(s) written; reduce-only drop lifted")
+        coalesced, self._coalesced, self._held_sigs, self._held_droppable = self._coalesced, {}, {}, 0
+        self.log(f"[carry-live] JOURNAL RESUMED: {down['written']} held record(s) written, {sum(coalesced.values())} repeated "
+                 "event(s) coalesced; reduce-only drop lifted")
         self.journal_append({"k": "event", "event": "JOURNAL_RESUMED", "since_wall_ms": down["since_wall_ms"], "reason": down["reason"],
-                             "written": down["written"], "wall": self.wall_ms()})
+                             "written": down["written"], "coalesced": dict(sorted(coalesced.items())), "wall": self.wall_ms()})
         return self.journal_down is None
 
     def _journal_fault(self, e: OSError) -> None:
@@ -530,6 +616,12 @@ class CarryLiveRunner:
 
     def _state_ok(self, where: str) -> None:
         self._faulted.discard(where)
+
+    def _lock_lost(self, why: str) -> None:
+        if self.lock_lost is None:
+            self.lock_lost = why
+            self.log(f"[carry-live] ALERT LOCK LOST ({why}): another runner owns this state folder; this one sends nothing more and "
+                     "exits without writing its journal or status")
 
     # -- lifecycle
     def start(self) -> None:
@@ -588,10 +680,14 @@ class CarryLiveRunner:
 
     # -- one pass
     def run_pass(self) -> Dict[str, Any]:
+        if self.lock_lost is not None:
+            raise LockLost(self.lock_lost)
         if not self.started:
             self.start()
-        elif not self.boot.ok:
-            self.reconcile_on_boot()
+        else:
+            self.ex.lock.verify()                          # before the backlog flush or any read: the folder is still ours
+            if not self.boot.ok:
+                self.reconcile_on_boot()
         if self.journal_down is not None:                  # R6: each pass probes the volume
             self.flush_journal()
         rep = self.ex.run_pass(send=self.posture.sends)

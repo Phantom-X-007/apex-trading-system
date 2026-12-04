@@ -204,27 +204,53 @@ def replay(recs: Sequence[Mapping[str, Any]], cfg: E.Config) -> Tuple[Dict[str, 
 
 
 class StateLock:
-    """One executor per state folder. The holder rewrites its heartbeat every pass; a lock whose heartbeat is older than stale_ms
-    (a killed process) is taken over. Two hosts on one account are not covered: the single-writer rule (ARCHITECTURE 7) is."""
+    """One executor per state folder. The holder rewrites its heartbeat every pass and stamps the lock file's modification time with
+    the same wall clock; a lock whose heartbeat (the later of its beat_ms and its modification time) is older than stale_ms (a killed
+    process) is taken over. A lock whose bytes cannot be read or parsed (created on a full volume, its heartbeat never written) is
+    judged by its modification time alone, never as heartbeat 0: an empty lock younger than stale_ms is held. Two hosts on one account
+    are not covered: the single-writer rule (ARCHITECTURE 7) is."""
 
     def __init__(self, path: Path, wall_ms: Callable[[], int], stale_ms: int):
         self.path, self.wall_ms, self.stale_ms, self.held = Path(path), wall_ms, int(stale_ms), False
         self.token = hashlib.sha256(os.urandom(16)).hexdigest()[:16]
+        self.ident: Optional[Tuple[int, int]] = None       # (st_dev, st_ino) of the lock file this holder last wrote or created
+
+    def heartbeat_ms(self) -> int:
+        """The holder's last heartbeat: max(beat_ms written in the file, the file's modification time). FileNotFoundError: no lock."""
+        mtime = os.stat(self.path).st_mtime_ns // 1_000_000
+        try:
+            beat = int(json.loads(self.path.read_text(encoding="utf-8")).get("beat_ms") or 0)
+        except (OSError, ValueError, TypeError, AttributeError):
+            beat = 0                                       # unreadable or unparseable: the modification time is the heartbeat
+        return max(beat, mtime)
+
+    def stamp(self) -> None:
+        """The lock file's modification time := wall_ms(). Metadata only, so it still lands on a volume with no free space."""
+        try:
+            ns = int(self.wall_ms()) * 1_000_000
+            os.utime(self.path, ns=(ns, ns))
+            st = os.stat(self.path)
+            self.ident = (st.st_dev, st.st_ino)
+        except OSError:
+            pass
 
     def acquire(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        for _ in range(2):
+        for _ in range(3):
             try:
                 fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                st = os.fstat(fd)
+                self.ident = (st.st_dev, st.st_ino)
                 with os.fdopen(fd, "w") as f:
                     f.write(json.dumps({"token": self.token, "pid": os.getpid(), "beat_ms": self.wall_ms()}))
                 self.held = True
+                self.stamp()
                 return
             except FileExistsError:
                 try:
-                    beat = int(json.loads(self.path.read_text(encoding="utf-8")).get("beat_ms") or 0)
-                except (OSError, ValueError):
-                    beat = 0
+                    beat = self.heartbeat_ms()
+                except FileNotFoundError:                  # released between the create and the read: create again
+                    continue
                 if self.wall_ms() - beat < self.stale_ms:
                     raise gate.GateRefused(f"another executor holds {self.path} (heartbeat {self.wall_ms() - beat} ms ago)")
                 try:
@@ -239,6 +265,7 @@ class StateLock:
             try:
                 tmp.write_text(json.dumps({"token": self.token, "pid": os.getpid(), "beat_ms": self.wall_ms()}), encoding="utf-8")
                 fsutil.replace_retry(tmp, self.path)
+                self.stamp()
             finally:
                 try:
                     tmp.unlink()

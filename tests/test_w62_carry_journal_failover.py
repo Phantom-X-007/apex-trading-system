@@ -2,11 +2,14 @@
 margin defense (RED/BLACK), FLATTEN, funding stop and re-hedge reductions still go, nothing that adds exposure leaves, one alert line
 says so, and it resumes by itself once a write succeeds (the held records land first, in order, so the journal replays to the book).
 A crash before then restarts from an older journal: every reduction sized off that larger book is bounded at the venue (HL reduce-only,
-Binance sells capped by holdings, a re-derived client id refused), so no duplicate close increases exposure. Any other OSError still
-stops the run. Deterministic: the two-venue simulator, injected clocks, a monkeypatched volume. No network, no keys, no live orders."""
+Binance sells capped by the holdings above the baseline; a re-derived Binance client id is accepted again once the earlier order is no
+longer open, so it is the cap, not the id, that bounds it), so no duplicate close increases exposure. Any other OSError still stops the
+run. The state lock: an empty lock made on a full disk is judged by its modification time (never as heartbeat 0), a failed heartbeat
+stamps that time, and a runner whose lock another runner took over stops sending and exits (LOCK_LOST). The backlog is bounded. Deterministic: the two-venue simulator, injected clocks, a monkeypatched volume. No network, no keys, no live orders."""
 from __future__ import annotations
 
 import errno
+import os
 from decimal import Decimal as D
 
 import pytest
@@ -142,7 +145,9 @@ def test_a_crash_while_journal_less_restarts_on_a_full_disk_and_no_duplicate_clo
     assert hl.flip_attempts == 0 and bn.free.get("SOL", D(0)) >= 0
     assert all(n == 1 for n in hl.executions.values()) and all(n == 1 for n in bn.executions.values())
     resent = [k for k, v in {**hl.sends, **bn.sends}.items() if v > 1]
-    assert resent, "the restart re-derives client ids it already used journal-less; the venue refuses every one of them"
+    assert resent, ("the restart re-derives client ids it already used journal-less. The simulator refuses a repeat; Binance spot "
+                    "accepts one once the earlier order is no longer open, and the bounds above (sells capped by holdings over the "
+                    "baseline, HL reduce-only) are what keep a re-sent order from adding exposure")
     assert hl.pos.get("SOL", D(0)) == 0
 
 
@@ -193,3 +198,167 @@ def test_replay_counts_one_outcome_per_client_id(tmp_path):
             {"k": "outcome", "cloid": "0xa", "coin": "SOL", "wall": 1, **out.to_json()}]
     pairs, _, _ = X.replay(recs, E.Config())
     assert pairs["SOL"].perp == D("-2")
+
+
+# ------------------------------------------------------------------------------------------------ the state lock on a full volume
+def _lock_bytes_fail(monkeypatch, full):
+    """While full["on"], the lock's O_EXCL create succeeds (a directory entry) but its heartbeat bytes cannot be written."""
+    real = os.fdopen
+
+    class _NoSpace:
+        def __init__(self, f):
+            self.f = f
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.f.close()
+
+        def write(self, *a):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(X.os, "fdopen", lambda fd, *a, **kw: _NoSpace(real(fd, *a, **kw)) if full["on"] else real(fd, *a, **kw))
+
+
+def _two_runners(tmp_path, owner_key):
+    clock, m, bn, hl = world()
+    d = tmp_path / "prod"
+    write_armed(d, owner_key, clock.wall_ms())
+    return clock, bn, hl, d
+
+
+def _sent(bn, hl):
+    return sum(hl.sends.values()) + sum(bn.sends.values())
+
+
+@pytest.mark.parametrize("usurper_on_full_disk", [True, False])
+def test_a_runner_started_on_a_full_disk_keeps_its_empty_lock_and_stops_once_taken_over(tmp_path, owner_key, monkeypatch,
+                                                                                       usurper_on_full_disk):
+    """The reviewer's probe. Old code read the empty lock as heartbeat 0: the second start took it one second later and both ran."""
+    clock, bn, hl, d = _two_runners(tmp_path, owner_key)
+    full = _volume(monkeypatch)
+    _lock_bytes_fail(monkeypatch, full)
+    full["on"] = True
+    logs = []
+    a = runner(LR.LIVE_MAINNET_CANARY, d, clock, bn, hl)
+    a.log = logs.append
+    b = runner(LR.LIVE_MAINNET_CANARY, d, clock, bn, hl)
+    try:
+        a.start()
+        assert (d / ".lock").stat().st_size == 0 and a.ex.lock.held and a.journal_down is not None
+        clock.advance(1_000)
+        with pytest.raises(LR.gate.GateRefused, match="another executor holds"):
+            b.start()                                       # an empty lock younger than lock_stale_ms is held
+        for _ in range(4):                                  # failed heartbeats stamp the modification time: 80 s later, still held
+            a.run_pass()
+            clock.advance(20_000)
+            with pytest.raises(LR.gate.GateRefused, match="another executor holds"):
+                b.start()
+        assert a.lock_lost is None
+        clock.advance(31_000)                               # the first runner hangs past lock_stale_ms: the second takes over
+        full["on"] = usurper_on_full_disk
+        b.start()
+        assert b.ex.lock.held
+        full["on"] = True
+        before = _sent(bn, hl)
+        with pytest.raises(LR.LockLost):
+            a.run_pass()
+        with pytest.raises(LR.LockLost):
+            a.run_pass()                                    # and every pass after: it never sends again
+        assert a.lock_lost and _sent(bn, hl) == before and "lock lost" in a.clip_guard(None)
+        assert sum(1 for s in logs if "ALERT LOCK LOST" in s) == 1
+        a.stop()
+        assert (d / ".lock").exists() and b.ex.lock.owner() == "mine"     # the first never unlinks the second's lock
+    finally:
+        a.stop()
+        b.stop()
+
+
+def test_a_runner_whose_lock_is_taken_over_exits_from_run(tmp_path, owner_key, monkeypatch):
+    clock, bn, hl, d = _two_runners(tmp_path, owner_key)
+    a = runner(LR.LIVE_MAINNET_CANARY, d, clock, bn, hl)
+    b = runner(LR.LIVE_MAINNET_CANARY, d, clock, bn, hl)
+    try:
+        a.run_pass()
+        clock.advance(31_000)
+        b.start()                                           # a stale heartbeat: taken over (b holds its own token now)
+        with pytest.raises(LR.gate.GateRefused) as ei:
+            a.run(passes=5)                                 # old code: a overwrote b's lock with its own heartbeat and ran on
+        assert type(ei.value).__name__ == "LockLost"
+        assert b.ex.lock.owner() == "mine" and a.passes == 1          # the first pass only
+    finally:
+        b.stop()
+
+
+def test_a_written_lock_whose_heartbeat_writes_start_failing_is_not_taken_over(tmp_path, owner_key, monkeypatch):
+    """The lock holds beat_ms from before the disk filled; failed heartbeats stamp the modification time, the later of the two counts."""
+    clock, bn, hl, d = _two_runners(tmp_path, owner_key)
+    full = _volume(monkeypatch)
+    a = runner(LR.LIVE_MAINNET_CANARY, d, clock, bn, hl)
+    b = runner(LR.LIVE_MAINNET_CANARY, d, clock, bn, hl)
+    try:
+        a.run_pass()
+        full["on"] = True
+        for _ in range(4):
+            clock.advance(20_000)
+            a.run_pass()
+        with pytest.raises(LR.gate.GateRefused, match="another executor holds"):
+            b.start()                                       # old code: beat_ms 80 s old -> stale -> taken over while a still runs
+        assert a.lock_lost is None
+    finally:
+        a.stop()
+        b.stop()
+
+
+def test_state_lock_judges_an_unreadable_lock_by_its_modification_time(tmp_path):
+    clock = {"t": 1_795_654_800_000}
+    path = tmp_path / ".lock"
+
+    def wall():
+        return clock["t"]
+    for body in ("", "{not json", "[]"):
+        path.write_text(body, encoding="utf-8")
+        ns = (clock["t"] - 5_000) * 1_000_000
+        os.utime(path, ns=(ns, ns))
+        with pytest.raises(LR.gate.GateRefused):
+            X.StateLock(path, wall, 30_000).acquire()       # old code: heartbeat 0, taken over at once
+        ns = (clock["t"] - 31_000) * 1_000_000
+        os.utime(path, ns=(ns, ns))
+        lk = X.StateLock(path, wall, 30_000)
+        lk.acquire()                                        # a dead process's empty lock goes stale after lock_stale_ms
+        assert lk.held and lk.heartbeat_ms() == clock["t"]
+        lk.release()
+        assert not path.exists()
+
+
+# ------------------------------------------------------------------------------------------------ the backlog bound
+def test_backlog_coalesces_repeated_events_and_keeps_every_outcome(tmp_path, owner_key, monkeypatch):
+    clock, bn, hl, d = _two_runners(tmp_path, owner_key)
+    full = _volume(monkeypatch)
+    r = runner(LR.LIVE_MAINNET_CANARY, d, clock, bn, hl)
+    monkeypatch.setattr(LR, "BACKLOG_DROPPABLE_MAX", 60, raising=False)   # small, so the fsync'd resume stays quick
+    full["on"] = True
+    n = 200
+    for i in range(n):
+        r.journal_append({"k": "event", "event": "INVARIANT", "breaches": ["I2 SOL unhedged"], "wall": i})
+        r.journal_append({"k": "event", "event": "INVARIANT", "breaches": [f"I2 SOL gap {i}"], "wall": i})   # distinct each time
+        r.journal_append({"k": "event", "event": "DUPLICATE_ID_REFUSED", "coin": "SOL", "cloid": "0x1", "wall": i})
+        r.journal_append({"k": "outcome", "cloid": f"0x{i:x}", "coin": "SOL", "state": "UNSENT", "wall": i})
+        r.journal_append({"k": "event", "event": "BROKEN", "coin": "SOL", "wall": i})
+    held = r._backlog
+    assert len(held) <= 2 * n + 60                                        # old code: 5 * n, unbounded
+    ev = lambda name: [x for x in held if x.get("event") == name]   # noqa: E731
+    assert sum(1 for x in held if x.get("k") == "outcome") == n            # every outcome is held
+    assert len(ev("BROKEN")) == n                                          # a replayed event is never coalesced
+    assert len([x for x in ev("INVARIANT") if x["breaches"] == ["I2 SOL unhedged"]]) == LR.BACKLOG_REPEAT_KEEP
+    assert len(ev("DUPLICATE_ID_REFUSED")) == LR.BACKLOG_REPEAT_KEEP
+    assert len(ev("INVARIANT")) + len(ev("DUPLICATE_ID_REFUSED")) <= LR.BACKLOG_DROPPABLE_MAX
+    dropped = 3 * n - len(ev("INVARIANT")) - len(ev("DUPLICATE_ID_REFUSED"))
+    assert r.journal_down["coalesced"] == dropped
+    full["on"] = False
+    assert r.flush_journal() is True and not r._backlog
+    recs = X.Journal(d / X.JOURNAL).read()
+    res = [x for x in recs if x.get("event") == "JOURNAL_RESUMED"]
+    assert len(res) == 1 and sum(res[0]["coalesced"].values()) == dropped
+    assert sum(1 for x in recs if x.get("k") == "outcome") == n
