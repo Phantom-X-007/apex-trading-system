@@ -175,10 +175,61 @@ def _lots(quantity: Decimal, lot_size: Decimal) -> Decimal:
     return (quantity // lot_size) * lot_size
 
 
+STP_REFUSAL = "self_trade"
+
+
+class DeskSelfTradeGuard:
+    """Desk-wide self-trade prevention (W62 A5, hard line 1: no wash volume between our own books).
+
+    One guard is shared by every ShadowRunner of the meme desk (each strategy family / wallet runs its own runner and passes the
+    same guard); a runner built without one gets a private guard, which still nets its own markets. Our trades are netted per
+    TOKEN (chain, asset) per SLOT across every venue and book: an ENTRY whose side (long entry = buy, short entry = sell) is
+    opposite to a trade any of our books already made on that token in that slot is refused and logged; it never fills. Exits
+    are risk reductions and are never refused; they are recorded so a later entry in the same slot cannot cross them. The matched
+    control book is a counterfactual benchmark, not a trading book, and is neither checked nor recorded.
+    """
+
+    def __init__(self, keep_slots: int = 256):
+        if type(keep_slots) is not int or keep_slots < 1:
+            raise ValueError("keep_slots must be a positive int")
+        self.keep_slots = keep_slots
+        self._trades: dict[tuple[str, str, int], dict[str, set[str]]] = {}
+        self._max_slot = -1
+        self.refusals: list[tuple[str, str, str, int, str, tuple[str, ...]]] = []
+
+    @staticmethod
+    def _key(market: Instrument, slot: int) -> tuple[str, str, int]:
+        return market.chain, market.asset, slot
+
+    def opposite_books(self, market: Instrument, slot: int, side: str) -> tuple[str, ...]:
+        other = "sell" if side == "buy" else "buy"
+        return tuple(sorted(self._trades.get(self._key(market, slot), {}).get(other, ())))
+
+    def record(self, market: Instrument, slot: int, side: str, book: str) -> None:
+        if side not in ("buy", "sell"):
+            raise ValueError("side must be buy or sell")
+        self._trades.setdefault(self._key(market, slot), {}).setdefault(side, set()).add(book)
+        if slot > self._max_slot:
+            self._max_slot = slot
+            floor = slot - self.keep_slots
+            for key in [k for k in self._trades if k[2] < floor]:
+                del self._trades[key]
+
+    def refuse(self, market: Instrument, slot: int, side: str, book: str, against: tuple[str, ...]) -> None:
+        self.refusals.append((book, market.chain, market.asset, slot, side, against))
+
+
 class ShadowRunner:
-    def __init__(self, limits: DeskLimits = DeskLimits(), *, control_seed: str = "wave21-b"):
+    def __init__(self, limits: DeskLimits = DeskLimits(), *, control_seed: str = "wave21-b", book_id: str = "meme",
+                 stp_guard: DeskSelfTradeGuard | None = None):
+        if not isinstance(book_id, str) or not book_id:
+            raise ValueError("book_id must be a non-empty string")
+        if stp_guard is not None and not isinstance(stp_guard, DeskSelfTradeGuard):
+            raise ValueError("stp_guard must be a DeskSelfTradeGuard")
         self.limits = limits
         self.control_seed = control_seed
+        self.book_id = book_id
+        self.stp_guard = stp_guard if stp_guard is not None else DeskSelfTradeGuard()
         self._strategy, self._control = _Book(), _Book()
         self._last_ms = -1
         self._watermarks: dict[Instrument, Stamp] = {}
@@ -267,6 +318,16 @@ class ShadowRunner:
         qty = _lots(max(ZERO, intent.budget_sol - fixed_cost) / unit_cost, quote.lot_size)
         if not qty or qty > depth:
             return None
+        trader = f"{self.book_id}:{signal.strategy}"
+        if book is self._strategy:
+            side = "buy" if buy else "sell"
+            crossing = self.stp_guard.opposite_books(signal.market, now.slot, side)
+            if crossing:
+                del book.pending[tick.market]
+                self.misses.append((intent.id, STP_REFUSAL))
+                self.stp_guard.refuse(signal.market, now.slot, side, trader, crossing)
+                return None
+            self.stp_guard.record(signal.market, now.slot, side, trader)
         cost = quote.costs(buy, qty * price)
         position = _Position(intent, now, price, qty, qty, price, -cost,
                              _lots(qty / 2, quote.lot_size))
@@ -321,6 +382,8 @@ class ShadowRunner:
         qty = _lots(min(target, depth), quote.lot_size)
         if not qty:
             return
+        if book is self._strategy:                       # exits are never refused, only recorded for netting
+            self.stp_guard.record(tick.market, now.slot, "buy" if buy else "sell", f"{self.book_id}:{signal.strategy}")
         cost = quote.costs(buy, qty * mark)
         move = (position.entry_price - mark) if buy else (mark - position.entry_price)
         delta = qty * move - cost
@@ -483,8 +546,9 @@ class ShadowRunner:
 
 
 def replay(batches, *, through_ms: int | None = None, limits: DeskLimits = DeskLimits(),
-           control_seed: str = "wave21-b") -> ShadowRunner:
-    runner = ShadowRunner(limits, control_seed=control_seed)
+           control_seed: str = "wave21-b", book_id: str = "meme",
+           stp_guard: DeskSelfTradeGuard | None = None) -> ShadowRunner:
+    runner = ShadowRunner(limits, control_seed=control_seed, book_id=book_id, stp_guard=stp_guard)
     for batch in batches:
         if through_ms is None or batch.ms <= through_ms:
             runner.step(batch)
