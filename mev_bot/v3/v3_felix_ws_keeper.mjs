@@ -12,6 +12,9 @@
  *   - armed, every pre-send read leaves in ONE micro-batched round trip, the nonce comes from memory, and the signed
  *     transaction is broadcast to every verified endpoint in parallel (createFastBroadcastProvider)
  *   - the Felix breaker (felix_breaker_state.json + HALT) is mirrored in memory like the arbitrage keeper's (FastBreaker)
+ *   - scoreFelixTroveBatch (Wave 60 PR-B6): an advisory trove batch scorer served by the Rust N-API kernel
+ *     atom_oev_nash_bid_and_felix_batch, with the exact JS BigInt twin as fallback (APEX_NAPI_DISABLE=1, APEX_RUST_CORE=0 or
+ *     no addon); it ranks, it never sends (every send still goes through the sealed keeper's gates and proceeds probe)
  *
  * Ships DISARMED: it signs only when APEX_FELIX_LIVE_ARMED=1 AND APEX_MEV_V3_LIVE_ARMED=1 (either alone: dry run), with
  * the launch lock intact, https:// (or loopback http://) RPC URLs and a wss:// (or loopback ws://) WS URL. State:
@@ -44,6 +47,50 @@ import {
 
 export const FELIX_V3_MODE_ARMED = "LIVE_ARMED_FELIX_DIRECT_EOA_V3";
 export const FELIX_V3_MODE_DRY = "DRY_RUN_FELIX_KEEPER_V3";
+
+/** The Rust N-API bridge (only when it loaded with every contract matching) and the exact JS BigInt twin of the stage kernel. */
+async function loadFelixStageKernel(env = process.env) {
+  let twin = null;
+  try {
+    twin = (await import("../../rust/apex-napi/fleet_twins.mjs")).atom_oev_nash_bid_and_felix_batch ?? null;
+  } catch {
+    twin = null;
+  }
+  if (env.APEX_NAPI_DISABLE === "1" || env.APEX_RUST_CORE === "0") return { bridge: null, twin, reason: "disabled (APEX_NAPI_DISABLE=1 or APEX_RUST_CORE=0)" };
+  try {
+    const b = (await import("../../rust/apex-napi/index.mjs")).default;
+    if (b?.nativeLoaded === true && b.stageLoaded === true) return { bridge: b, twin, reason: "loaded" };
+    return { bridge: null, twin, reason: (b?.nativeLoaded ? b.stageLoadReason : b?.loadReason) ?? "rust/apex-napi did not load" };
+  } catch {
+    return { bridge: null, twin, reason: "rust/apex-napi/index.mjs absent" };
+  }
+}
+const FELIX_STAGE = await loadFelixStageKernel();
+
+/** Which engine scores Felix trove batches in this process ("rust", "js_twin" or "unavailable"), and why. */
+export function felixKernelStatus(stage = FELIX_STAGE) {
+  return { engine: stage.bridge ? "rust" : stage.twin ? "js_twin" : "unavailable", reason: stage.reason };
+}
+
+/**
+ * Advisory Felix trove batch scorer: liquidatable = collateral value x 1e4 < debt x mcr_bp (ICR strictly below MCR), seized =
+ * min(collateral value, debt x (1e4 + bonus) / 1e4), net = seized - debt - gas, profitable = liquidatable and net > 0 and
+ * net >= minProfitWei; profitable indices sorted by net (highest first, then index). Every amount is wei of one unit (feUSD;
+ * the caller converts gas). The Rust kernel when loaded, else the exact JS twin (which throws the real refusal); with neither
+ * it fails closed (nothing profitable). It decides no send.
+ */
+export function scoreFelixTroveBatch({ mcrBp, minProfitWei = 0n, troves }, stage = FELIX_STAGE) {
+  const input = { felix: { mcr_bp: mcrBp, min_profit_wei: minProfitWei, troves } };
+  if (stage.bridge) {
+    try {
+      return { engine: "rust", ...stage.bridge.atom_oev_nash_bid_and_felix_batch(input).felix };
+    } catch {
+      // the exact twin decides, and throws the same refusal for a real one
+    }
+  }
+  if (stage.twin) return { engine: "js_twin", ...stage.twin(input).felix };
+  return { engine: "unavailable", troves: [], profitable_count: 0n, profitable_indices: [], total_net_profit_wei: 0n };
+}
 
 /** The environment the sealed loadFelixConfig sees: APEX_FELIX_LIVE_ARMED stays "1" only with APEX_MEV_V3_LIVE_ARMED=1. */
 export function effectiveFelixArmedEnv(env = process.env) {
@@ -163,7 +210,7 @@ export function createFelixWsKeeper({
     v3state.last = latency;
     const out = {
       ...ev, mode: keeper.state.armed ? FELIX_V3_MODE_ARMED : FELIX_V3_MODE_DRY, kitVersion: V3_KIT_VERSION, latency,
-      transport: typeof provider?.stats === "function" ? provider.stats() : null, ...gas.fields(),
+      transport: typeof provider?.stats === "function" ? provider.stats() : null, ...gas.fields(), troveScorer: felixKernelStatus().engine,
     };
     try {                                               // the fleet supervisor's gas-floor telemetry
       const status = { asOfUtc: ev.asOfUtc ?? new Date(now()).toISOString(), mode: out.mode, armed: keeper.state.armed, lastBlock: ev.blockNumber ?? null, breaker: ev.breaker ?? null, ...gas.fields() };
@@ -197,7 +244,10 @@ export function createFelixWsKeeper({
     releaseLock();
   }
 
-  return { init, scanOnce, startBackground, stopBackground, keeper, state: keeper.state, breaker, mirror, headTracker, scanRpc, counted, v3state, gas };
+  return {
+    init, scanOnce, startBackground, stopBackground, keeper, state: keeper.state, breaker, mirror, headTracker, scanRpc, counted, v3state, gas,
+    scoreTroves: scoreFelixTroveBatch, troveScorer: felixKernelStatus,
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------

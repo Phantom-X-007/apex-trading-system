@@ -1,19 +1,26 @@
 /**
  * Zero-dependency ESM loader for `rust/apex-napi` (Node-API v8 native addon).
  *
- * Exposes all 16 `apex-core` Rust hot-path kernels (13 AMM/speed-stack + 3 fleet kernels) to Node.js with exact BigInt/string
- * inputs & outputs (JS `number` floats are unconditionally refused at the native boundary).
+ * Exposes all 17 `apex-core` Rust hot-path kernels (13 AMM/speed-stack + 3 fleet kernels + the Stage 1 Atom OEV bid / Felix
+ * batch kernel) to Node.js with exact BigInt/string inputs & outputs (JS `number` floats are unconditionally refused at the
+ * native boundary).
  *
  * Fail-closed guarantee:
  *   - If the compiled native binary is absent, disabled (`APEX_NAPI_DISABLE=1`), fails to
- *     load, misses any kernel export, or fails any of the 4 contract checks, `nativeLoaded`
- *     is `false` (never crashes on import, safe for CI without prebuilt binaries).
+ *     load, misses any of the 16 core kernel exports, or fails any of the 4 core contract checks
+ *     (`EXPECTED_CONTRACTS`), `nativeLoaded` is `false` (never crashes on import, safe for CI
+ *     without prebuilt binaries).
  *   - When `nativeLoaded === false`:
  *       * `eval_meme_shield_bitmask` returns `{ passed: false, fail_bitmask: FAIL_INVALID_INPUT }`.
  *       * `eval_jito_ev_lamports` returns `{ passed: false, net_lamports: JITO_EV_INVALID }`.
- *       * All 14 quote/pricing/borrow/fleet kernels throw `ApexNapiUnavailableError`.
- *   - Exact JS BigInt twins of the 3 fleet kernels live in `./fleet_twins.mjs` (pure, no native code) for callers
- *     that want a bit-identical fallback instead of the fail-closed throw.
+ *       * All 14 core quote/pricing/borrow/fleet kernels throw `ApexNapiUnavailableError`.
+ *   - The Stage 1 group (`STAGE_KERNELS`, contract `EXPECTED_STAGE_CONTRACTS`, Wave 60 PR-B6) is verified on its own:
+ *     `stageLoaded` is `true` only when the core group loaded AND the binary exports the stage kernel with a matching
+ *     `stage_kernels_contract()`. Otherwise the stage kernel throws `ApexNapiUnavailableError` and the 16 core kernels are
+ *     unaffected (an older binary keeps serving them). `KERNELS` / `EXPECTED_CONTRACTS` stay the 16 core kernels / 4 core
+ *     contracts; `ALL_KERNELS` lists all 17.
+ *   - Exact JS BigInt twins of the 3 fleet kernels and the stage kernel live in `./fleet_twins.mjs` (pure, no native
+ *     code) for callers that want a bit-identical fallback instead of the fail-closed throw.
  *
  * Build locally:
  *   cargo build --release --manifest-path rust/apex-napi/Cargo.toml
@@ -23,7 +30,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { FLEET_KERNELS, FLEET_KERNELS_CONSTS, FLEET_KERNELS_CONTRACT_VERSION } from "./fleet_twins.mjs";
+import {
+  FLEET_KERNELS,
+  FLEET_KERNELS_CONSTS,
+  FLEET_KERNELS_CONTRACT_VERSION,
+  STAGE_KERNELS_CONSTS,
+  STAGE_KERNELS_CONTRACT_VERSION,
+  STAGE_NAPI_KERNELS,
+} from "./fleet_twins.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -118,7 +132,13 @@ export const EXPECTED_CONTRACTS = Object.freeze({
   fleet_kernels: buildContract(`fleet_kernels/${FLEET_KERNELS_CONTRACT_VERSION}`, FLEET_KERNELS_CONSTS),
 });
 
+/** The Stage 1 group's own contract, checked separately so a stale binary never disables the 16 core kernels. */
+export const EXPECTED_STAGE_CONTRACTS = Object.freeze({
+  stage_kernels: buildContract(`stage_kernels/${STAGE_KERNELS_CONTRACT_VERSION}`, STAGE_KERNELS_CONSTS),
+});
+
 export { FLEET_KERNELS };
+export const STAGE_KERNELS = STAGE_NAPI_KERNELS;
 
 export const KERNELS = Object.freeze([
   "eval_meme_shield_bitmask",
@@ -136,6 +156,9 @@ export const KERNELS = Object.freeze([
   "mc_optimal_multichain_cycle_borrow",
   ...FLEET_KERNELS,
 ]);
+
+/** All 17 kernels: the 16 core kernels, then the Stage 1 group. */
+export const ALL_KERNELS = Object.freeze([...KERNELS, ...STAGE_KERNELS]);
 
 const REQUIRED_EXPORTS = Object.freeze([
   "version",
@@ -172,6 +195,21 @@ export function candidateBinaryPaths() {
   ];
 }
 
+/** The Stage 1 group: every export present and the contract verbatim, else unavailable (the core group is unaffected). */
+function verifyStageGroup(raw) {
+  try {
+    for (const name of ["stage_kernels_contract", ...STAGE_KERNELS]) {
+      if (typeof raw[name] !== "function") return { ok: false, reason: `missing stage export '${name}' (older native binary)` };
+    }
+    if (raw.stage_kernels_contract() !== EXPECTED_STAGE_CONTRACTS.stage_kernels) {
+      return { ok: false, reason: "contract mismatch for stage_kernels (stale native binary)" };
+    }
+    return { ok: true, reason: "loaded" };
+  } catch (err) {
+    return { ok: false, reason: `stage group check failed (${err instanceof Error ? err.message : String(err)})` };
+  }
+}
+
 function tryLoadNative(options = {}) {
   if (options.disabled || process.env.APEX_NAPI_DISABLE === "1") {
     return {
@@ -179,6 +217,8 @@ function tryLoadNative(options = {}) {
       binaryPath: null,
       version: null,
       reason: "disabled (APEX_NAPI_DISABLE=1)",
+      stageLoaded: false,
+      stageReason: "disabled (APEX_NAPI_DISABLE=1)",
       raw: null,
     };
   }
@@ -203,6 +243,8 @@ function tryLoadNative(options = {}) {
       version: null,
       reason:
         "native addon binary not found; build with `cargo build --release --manifest-path rust/apex-napi/Cargo.toml`",
+      stageLoaded: false,
+      stageReason: "native addon binary not found",
       raw: null,
     };
   }
@@ -236,11 +278,14 @@ function tryLoadNative(options = {}) {
         throw new Error("unsupported native DLMM fee power range");
       }
 
+      const stage = verifyStageGroup(raw);
       return {
         nativeLoaded: true,
         binaryPath: candidate,
         version: raw.version(),
         reason: "loaded",
+        stageLoaded: stage.ok,
+        stageReason: stage.reason,
         raw,
       };
     } catch (err) {
@@ -253,8 +298,26 @@ function tryLoadNative(options = {}) {
     binaryPath: null,
     version: null,
     reason: `failed to load native addon (${lastErr})`,
+    stageLoaded: false,
+    stageReason: "native addon did not load",
     raw: null,
   };
+}
+
+/** The addon returns lists as array-like objects ({"0": .., length: n}); the JS twin returns Arrays. */
+function fromArrayLike(obj) {
+  const n = Number(obj.length);
+  const out = new Array(n);
+  for (let i = 0; i < n; i += 1) out[i] = obj[String(i)];
+  return out;
+}
+
+function normalizeStageOutput(res) {
+  if (res.felix !== null && typeof res.felix === "object") {
+    res.felix.troves = fromArrayLike(res.felix.troves);
+    res.felix.profitable_indices = fromArrayLike(res.felix.profitable_indices);
+  }
+  return res;
 }
 
 /**
@@ -266,16 +329,22 @@ export function createBridge(options = {}) {
   const loaded = tryLoadNative(options);
   const raw = loaded.raw;
 
-  const unavailableThrow = (kernel) => () => {
-    throw new ApexNapiUnavailableError(kernel, loaded.reason);
+  const unavailableThrow = (kernel, reason = loaded.reason) => () => {
+    throw new ApexNapiUnavailableError(kernel, reason);
   };
+  const stageLoaded = loaded.nativeLoaded && loaded.stageLoaded === true;
 
   const api = {
     nativeLoaded: loaded.nativeLoaded,
     binaryPath: loaded.binaryPath,
     loadReason: loaded.reason,
+    stageLoaded,
+    stageLoadReason: loaded.stageReason,
     KERNELS,
+    STAGE_KERNELS,
+    ALL_KERNELS,
     EXPECTED_CONTRACTS,
+    EXPECTED_STAGE_CONTRACTS,
     FAIL_INVALID_INPUT,
     JITO_EV_INVALID,
 
@@ -293,7 +362,11 @@ export function createBridge(options = {}) {
               fleet_kernels: raw.fleet_kernels_contract(),
             }
           : null,
+        stageLoaded,
+        stageReason: loaded.stageReason,
+        stageContracts: stageLoaded ? { stage_kernels: raw.stage_kernels_contract() } : null,
         kernels: [...KERNELS],
+        stageKernels: [...STAGE_KERNELS],
       };
     },
 
@@ -302,6 +375,7 @@ export function createBridge(options = {}) {
     solana_amm_contract: loaded.nativeLoaded ? raw.solana_amm_contract : () => null,
     multichain_amm_contract: loaded.nativeLoaded ? raw.multichain_amm_contract : () => null,
     fleet_kernels_contract: loaded.nativeLoaded ? raw.fleet_kernels_contract : () => null,
+    stage_kernels_contract: stageLoaded ? raw.stage_kernels_contract : () => null,
 
     // Group 1: speed_stack (fail closed cleanly with refusal values when unloaded)
     eval_meme_shield_bitmask: loaded.nativeLoaded
@@ -358,6 +432,11 @@ export function createBridge(options = {}) {
     mc_hypercore_evm_arb_quote: loaded.nativeLoaded
       ? raw.mc_hypercore_evm_arb_quote
       : unavailableThrow("mc_hypercore_evm_arb_quote"),
+
+    // Group 5: stage_kernels (Stage 1 Atom OEV bid + Felix batch, verified on its own; exact JS twin in ./fleet_twins.mjs)
+    atom_oev_nash_bid_and_felix_batch: stageLoaded
+      ? (...args) => normalizeStageOutput(raw.atom_oev_nash_bid_and_felix_batch(...args))
+      : unavailableThrow("atom_oev_nash_bid_and_felix_batch", loaded.nativeLoaded ? loaded.stageReason : loaded.reason),
   };
 
   return Object.freeze(api);
@@ -369,12 +448,15 @@ export const {
   nativeLoaded,
   binaryPath,
   loadReason,
+  stageLoaded,
+  stageLoadReason,
   status,
   version,
   speed_stack_contract,
   solana_amm_contract,
   multichain_amm_contract,
   fleet_kernels_contract,
+  stage_kernels_contract,
   eval_meme_shield_bitmask,
   eval_jito_ev_lamports,
   hl_alo_maker_price_str,
@@ -391,6 +473,7 @@ export const {
   mc_erc4626_pendle_quote,
   mc_pga_nash_tip_wei,
   mc_hypercore_evm_arb_quote,
+  atom_oev_nash_bid_and_felix_batch,
 } = defaultBridge;
 
 export default defaultBridge;

@@ -243,5 +243,6 @@ fn apex_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::solana_amm::pybind::register(m)?;
     crate::multichain_amm::pybind::register(m)?;
     crate::fleet_kernels::pybind::register(m)?;
+    crate::stage_kernels::pybind::register(m)?;
     Ok(())
 }

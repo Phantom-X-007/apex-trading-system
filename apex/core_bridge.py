@@ -25,6 +25,11 @@ best flash borrow, bit for bit the same from the Rust and from the plain-int Pyt
 The fleet kernels (fast_erc4626_pendle_quote, fast_pga_nash_tip_wei, fast_hypercore_evm_arb_quote) follow the same rule with
 their own contract (fleet_kernels_contract): OpenZeppelin ERC-4626 previews with Pendle PT yield and Pyth/Chainlink lag edge, a
 Priority Gas Auction Tullock-Nash tip, and a HyperCore vs HyperEVM basis pricer. They decide nothing and send nothing.
+
+The stage kernels (fast_sor_optimal_split, fast_center_book_netting, fast_options_bs_svi_greeks, fast_clmm_univ3_range_math,
+fast_pred_dutch_book_kelly) follow the same rule with their own contract (stage_kernels_contract): a smart-order-router split,
+center-book netting, Black-Scholes on an SVI smile (deterministic float, bit-identical twin), Uniswap V3/V4 range math and a
+prediction-market Dutch book with fractional Kelly. They price and size; they send nothing.
 """
 from __future__ import annotations
 
@@ -296,7 +301,8 @@ def _safe_version() -> Optional[str]:
 
 def hot_path_status() -> Dict[str, object]:
     """Which engine decides each speed-stack kernel right now, and why not the Rust where it is not; the Solana AMM, multi-chain
-    AMM and fleet kernels likewise, under "solana_amm", "multichain_amm" and "fleet_kernels". Reports facts, decides nothing."""
+    AMM, fleet and stage kernels likewise, under "solana_amm", "multichain_amm", "fleet_kernels" and "stage_kernels". Reports
+    facts, decides nothing."""
     routes = {k: _speed_route(k) for k in SPEED_STACK_KERNELS}
     return {
         "rust_built": _core is not None,
@@ -308,6 +314,7 @@ def hot_path_status() -> Dict[str, object]:
         "solana_amm": _solana_amm_status(),
         "multichain_amm": _multichain_amm_status(),
         "fleet_kernels": _fleet_kernels_status(),
+        "stage_kernels": _stage_kernels_status(),
     }
 
 
@@ -2415,6 +2422,687 @@ def fast_hypercore_evm_arb_quote(*, size_e18, core_px_e18, evm_px_e18, buy_on_ev
         _amm_int(max_quote_age_ms, "max_quote_age_ms", 0, _U64_MAX),
     )
     return dict(zip(_FK_ARB_FIELDS, _fk_call("hypercore_evm_arb", _fk_arb_py, arb)))
+
+
+# ------------------------------------------------------------------------------------------------ stage kernels (Wave 60 PR-B6)
+# Five exact decision kernels for Stages 2-7: a smart-order-router split, center-book netting, Black-Scholes on an SVI smile,
+# Uniswap V3/V4 range math and a prediction-market Dutch book with fractional Kelly. Each has a compiled Rust implementation
+# (rust/apex-core/src/stage_kernels.rs) and the plain Python twin below, line for line; Rust is dispatched only when registered
+# AND its contract() matches stage_kernels_contract() verbatim. The option kernel is f64 but built from IEEE +, -, *, / and
+# sqrt only (its own exp, ln and normal CDF), so both engines give the same bits. They price and size; they send nothing.
+SK_BPS_DENOM = 10_000
+SK_PX_SCALE = 100_000_000                                         # Kernel 1 and 2 prices and quantities at 1e8
+SK_MICRO = 1_000_000                                              # Kernel 5 prices, fees, fractions and USD at 1e6
+SK_E18 = 1_000_000_000_000_000_000
+SK_Q96 = 1 << 96
+SK_MAX_VENUES = 64
+SK_MAX_INTENTS = 4_096
+SK_MIN_OUTCOMES = 2
+SK_MAX_OUTCOMES = 64
+SK_MAX_TROVES = 1_024
+SK_CL_MAX_TICK = 443_636                                          # |tick| where sqrtPriceX96 still fits u128
+SK_DAYS_PER_YEAR = 365
+SK_MAX_HORIZON_DAYS = 36_500
+SK_ATOM_MAX_SOLVERS = 10_000
+SK_OPT_MAX_PRICE = 1_000_000_000_000                              # option spot and strike within [1e-12, 1e12]
+SK_OPT_MAX_YEARS = 100
+SK_OPT_MAX_ABS_RATE = 1
+SK_OPT_MAX_SVI = 100
+SK_OPT_NCDF_HART_WEST = 1                                         # the normal CDF rule: Hart 1968 as published by West 2005
+SK_NET_REDUCTION_FIRST = 1                                        # netting rule: a risk reduction crosses internally first
+SK_FELIX_MAX_MCR_BP = 100_000
+STAGE_KERNELS_CONTRACT_VERSION = 1
+_SK_CONTRACT_FIELDS = (
+    "SK_BPS_DENOM", "SK_PX_SCALE", "SK_MICRO", "SK_E18", "SK_Q96", "SK_MAX_VENUES", "SK_MAX_INTENTS", "SK_MIN_OUTCOMES",
+    "SK_MAX_OUTCOMES", "SK_MAX_TROVES", "SK_CL_MAX_TICK", "SK_DAYS_PER_YEAR", "SK_MAX_HORIZON_DAYS", "SK_ATOM_MAX_SOLVERS",
+    "SK_OPT_MAX_PRICE", "SK_OPT_MAX_YEARS", "SK_OPT_MAX_ABS_RATE", "SK_OPT_MAX_SVI", "SK_OPT_NCDF_HART_WEST", "SK_NET_REDUCTION_FIRST",
+    "SK_FELIX_MAX_MCR_BP",
+)
+STAGE_KERNELS = {
+    "sor_split": "sk_sor_optimal_split",
+    "netting": "sk_center_book_netting_fast",
+    "options_svi": "sk_options_bs_svi_greeks",
+    "clmm_range": "sk_clmm_univ3_range_math",
+    "dutch_kelly": "sk_pred_dutch_book_kelly",
+}
+_SK_SOR_FIELDS = ("fills", "filled_qty", "residual_qty", "gross_notional", "total_fees", "all_in_notional", "vwap_px", "all_in_px",
+                  "venues_used")
+_SK_FILL_FIELDS = ("venue_id", "qty", "notional", "fee")
+_SK_NET_FIELDS = ("assets", "attributions", "gross_qty", "net_abs_qty", "cancelled_internal", "savings_bps")
+_SK_ASSET_FIELDS = ("asset_idx", "net_residual", "gross_qty", "buy_qty", "sell_qty", "cancelled_internal", "savings_bps", "intents")
+_SK_ATTR_FIELDS = ("pod_id", "asset_idx", "exec_qty", "internal_qty")
+_SK_OPT_FIELDS = ("forward", "log_moneyness", "total_variance", "iv", "price", "delta", "gamma", "vega", "theta", "rv_price",
+                  "vrp_edge_bp")
+_SK_CL_FIELDS = ("sqrt_price_lower_x96", "sqrt_price_upper_x96", "sqrt_price_current_x96", "sqrt_price_spot_x96", "liquidity",
+                 "amount0_used", "amount1_used", "amount0_spot", "amount1_spot", "value_entry_token1", "value_pos_spot_token1",
+                 "value_hodl_spot_token1", "il_bp", "il_drag_bp", "gas_amort_bp", "net_ev_apr_bp", "in_range_spot")
+_SK_DUTCH_FIELDS = ("sum_all_in", "is_dutch_book", "arb_edge_bp", "shares", "leg_costs", "total_cost", "guaranteed_profit",
+                    "profit_bp")
+_SK_KELLY_FIELDS = ("edge", "full_frac", "frac", "capped", "stake", "shares", "expected_profit")
+_SK_OVERFLOW = "overflow: a value does not fit its integer type"
+_sk_contract_seen: list = [None, None, False]
+
+
+def stage_kernels_contract() -> str:
+    """Every rule the stage Rust kernels and the Python/JS twins must share, as one line (stage_kernels.rs `contract()`)."""
+    values = globals()
+    return f"stage_kernels/{STAGE_KERNELS_CONTRACT_VERSION}" + "".join(f";{name}={values[name]}" for name in _SK_CONTRACT_FIELDS)
+
+
+def _sk_contract_matches(core) -> bool:
+    rules = (STAGE_KERNELS_CONTRACT_VERSION, *map(globals().__getitem__, _SK_CONTRACT_FIELDS))
+    if _sk_contract_seen[0] is core and _sk_contract_seen[1] == rules:
+        return _sk_contract_seen[2]
+    try:
+        contract = getattr(core, "stage_kernels_contract", None)
+        ok = contract is not None and contract() == stage_kernels_contract()
+    except Exception:
+        ok = False
+    _sk_contract_seen[:] = [core, rules, ok]
+    return ok
+
+
+def _sk_route(kernel: str):
+    """(the compiled function, "rust") when the Rust may decide, else (None, why the Python decides)."""
+    if _core is None:
+        return None, "python: the Rust core is not built"
+    if os.environ.get(SWITCH, "1") == "0":
+        return None, f"python: switched off ({SWITCH}=0)"
+    fn = getattr(_core, STAGE_KERNELS[kernel], None)
+    if fn is None:
+        return None, "python: this build does not register the kernel"
+    if not _sk_contract_matches(_core):
+        return None, "python: this build's rules differ from the Python's (stale wheel, or a rule changed here)"
+    return fn, "rust"
+
+
+def _stage_kernels_status() -> Dict[str, object]:
+    """The same report for the stage kernels (Wave 60 PR-B6), checked against their own contract."""
+    routes = {k: _sk_route(k) for k in STAGE_KERNELS}
+    return {
+        "kernels": {k: ("rust" if r[0] is not None else "python") for k, r in routes.items()},
+        "reasons": {k: r[1] for k, r in routes.items()},
+        "contract": stage_kernels_contract(),
+    }
+
+
+def _sk_call(kernel: str, twin, *args):
+    fn, _ = _sk_route(kernel)
+    if fn is not None:
+        try:
+            return fn(*args)
+        except Exception:
+            pass                                      # the twin decides, and raises its own ValueError for a real refusal
+    return twin(*args)
+
+
+# exact Python twins (line for line with stage_kernels.rs)
+def _sk_fit(v: int) -> int:
+    if v > _U128_MAX:
+        raise ValueError(_SK_OVERFLOW)
+    return v
+
+
+def _sk_floor(a: int, b: int, d: int) -> int:
+    return _sk_fit(a * b // d)
+
+
+def _sk_ceil(a: int, b: int, d: int) -> int:
+    return _sk_fit(-(-(a * b) // d))
+
+
+def _sk_add(a: int, b: int) -> int:
+    return _sk_fit(a + b)
+
+
+def _sk_pos(mag: int) -> int:
+    if mag > _I128_MAX:
+        raise ValueError(_SK_OVERFLOW)
+    return mag
+
+
+def _sk_neg(mag: int) -> int:
+    if mag > 1 << 127:
+        raise ValueError(_SK_OVERFLOW)
+    return -mag
+
+
+def _sk_diff(a: int, b: int) -> int:
+    return _sk_pos(a - b) if a >= b else _sk_neg(b - a)
+
+
+def _sk_i128(v: int) -> int:
+    if not _I128_MIN <= v <= _I128_MAX:
+        raise ValueError(_SK_OVERFLOW)
+    return v
+
+
+def _sk_sor_py(is_buy: bool, total: int, venues: tuple) -> tuple:
+    if total == 0:
+        raise ValueError("total_qty must be positive")
+    if not venues:
+        raise ValueError("at least one venue is required")
+    if len(venues) > SK_MAX_VENUES:
+        raise ValueError("at most 64 venues")
+    for i, v in enumerate(venues):
+        if v[1] == 0:
+            raise ValueError("best_px must be positive")
+        if v[3] >= SK_BPS_DENOM:
+            raise ValueError("taker_fee_bp must be below 10000")
+        if any(w[0] == v[0] for w in venues[:i]):
+            raise ValueError("duplicate venue_id")
+
+    def key(i: int) -> tuple:
+        vid, px, _depth, fee, _cap, _head = venues[i]
+        return (px * (SK_BPS_DENOM + fee), vid) if is_buy else (-(px * (SK_BPS_DENOM - fee)), vid)
+
+    fills = [(v[0], 0, 0, 0) for v in venues]
+    remaining = total
+    for i in sorted(range(len(venues)), key=key):
+        if remaining == 0:
+            break
+        vid, px, depth, fee, cap, head = venues[i]
+        take = min(remaining, depth, min(min(cap, head) * SK_PX_SCALE // px, _U128_MAX))
+        if take == 0:
+            continue
+        notional = _sk_ceil(take, px, SK_PX_SCALE) if is_buy else _sk_floor(take, px, SK_PX_SCALE)
+        fills[i] = (vid, take, notional, _sk_ceil(notional, fee, SK_BPS_DENOM))
+        remaining -= take
+    gross = fees = used = 0
+    for _vid, qty, notional, f in fills:
+        gross = _sk_add(gross, notional)
+        fees = _sk_add(fees, f)
+        used += qty > 0
+    all_in = _sk_add(gross, fees) if is_buy else gross - fees
+    filled = total - remaining
+
+    def per_unit(n: int) -> int:
+        if filled == 0:
+            return 0
+        return _sk_ceil(n, SK_PX_SCALE, filled) if is_buy else _sk_floor(n, SK_PX_SCALE, filled)
+
+    return fills, filled, remaining, gross, fees, all_in, per_unit(gross), per_unit(all_in), used
+
+
+def _sk_pro_rata(capacity: int, tier: list, total: int) -> list:
+    shares, rems, given = [], [], 0
+    for pos, (_i, mag) in enumerate(tier):
+        q, r = divmod(capacity * mag, total)
+        shares.append(_sk_fit(q))
+        rems.append((r, pos))
+        given = _sk_add(given, q)
+    leftover = capacity - given
+    rems.sort(key=lambda x: (-x[0], tier[x[1]][0]))
+    for _r, pos in rems:
+        if leftover == 0:
+            break
+        shares[pos] += 1
+        leftover -= 1
+    return shares
+
+
+def _sk_netting_py(intents: tuple) -> tuple:
+    if not intents:
+        raise ValueError("at least one intent is required")
+    if len(intents) > SK_MAX_INTENTS:
+        raise ValueError("at most 4096 intents")
+    by_asset: Dict[int, list] = {}
+    for i, (_pod, asset, q, _red) in enumerate(intents):
+        if q == 0:
+            raise ValueError("signed_qty must be non-zero")
+        acc = by_asset.setdefault(asset, [0, 0, []])
+        if q > 0:
+            acc[0] = _sk_add(acc[0], q)
+        else:
+            acc[1] = _sk_add(acc[1], -q)
+        acc[2].append(i)
+    internal = [0] * len(intents)
+    assets = []
+    gross_t = net_t = cancelled_t = 0
+    for asset in sorted(by_asset):
+        buy, sell, members = by_asset[asset]
+        gross = _sk_add(buy, sell)
+        net = _sk_diff(buy, sell)
+        cancelled = gross - abs(net)
+        savings = _sk_floor(cancelled, SK_BPS_DENOM, gross)
+        gross_t = _sk_add(gross_t, gross)
+        net_t = _sk_add(net_t, abs(net))
+        cancelled_t = _sk_add(cancelled_t, cancelled)
+        if net == 0:
+            for i in members:
+                internal[i] = abs(intents[i][2])
+        else:
+            dominant_buy = net > 0
+            capacity = min(buy, sell)
+            for i in members:
+                if (intents[i][2] > 0) != dominant_buy:
+                    internal[i] = abs(intents[i][2])
+            for want_reduction in (True, False):
+                tier = [(i, abs(intents[i][2])) for i in members
+                        if (intents[i][2] > 0) == dominant_buy and intents[i][3] == want_reduction]
+                if not tier:
+                    continue
+                tier_total = 0
+                for _i, m in tier:
+                    tier_total = _sk_add(tier_total, m)
+                if capacity >= tier_total:
+                    for i, m in tier:
+                        internal[i] = m
+                    capacity -= tier_total
+                else:
+                    for (i, _m), share in zip(tier, _sk_pro_rata(capacity, tier, tier_total)):
+                        internal[i] = share
+                    capacity = 0
+        assets.append((asset, net, gross, buy, sell, cancelled, savings, len(members)))
+    attributions = []
+    for i, (pod, asset, q, _red) in enumerate(intents):
+        mag = abs(q)
+        if q > 0:
+            attributions.append((pod, asset, _sk_pos(mag - internal[i]), _sk_pos(internal[i])))
+        else:
+            attributions.append((pod, asset, _sk_neg(mag - internal[i]), _sk_neg(internal[i])))
+    return assets, attributions, gross_t, net_t, cancelled_t, _sk_floor(cancelled_t, SK_BPS_DENOM, gross_t)
+
+
+# Deterministic float primitives: the same IEEE +, -, *, / and sqrt, in the same order, as stage_kernels.rs (never libm).
+_SK_LN2_HI = 0.6931471803691238                                  # fdlibm's split of ln 2 (32 trailing zero bits in HI)
+_SK_LN2_LO = 1.9082149292705877e-10
+_SK_LOG2E = 1.4426950408889634                                    # f64::consts::LOG2_E
+_SK_SQRT2 = 1.4142135623730951                                    # f64::consts::SQRT_2
+_SK_INV_SQRT_2PI = 0.3989422804014327
+_SK_MIN_POSITIVE = sys.float_info.min
+_SK_EXP_COEF = (1.0 / 6227020800.0, 1.0 / 479001600.0, 1.0 / 39916800.0, 1.0 / 3628800.0, 1.0 / 362880.0, 1.0 / 40320.0,
+                1.0 / 5040.0, 1.0 / 720.0, 1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 1.0 / 2.0, 1.0, 1.0)
+_SK_LN_COEF = (1.0 / 25.0, 1.0 / 23.0, 1.0 / 21.0, 1.0 / 19.0, 1.0 / 17.0, 1.0 / 15.0, 1.0 / 13.0, 1.0 / 11.0, 1.0 / 9.0,
+               1.0 / 7.0, 1.0 / 5.0, 1.0 / 3.0, 1.0)
+
+
+def _sk_exp(x: float) -> float:
+    if x != x:
+        return x
+    if x > 709.0:
+        return math.inf
+    if x < -708.0:
+        return 0.0
+    k = math.floor(x * _SK_LOG2E + 0.5)
+    kf = float(k)
+    r = (x - kf * _SK_LN2_HI) - kf * _SK_LN2_LO
+    p = _SK_EXP_COEF[0]
+    for c in _SK_EXP_COEF[1:]:
+        p = p * r + c
+    return p * math.ldexp(1.0, k)
+
+
+def _sk_ln(x: float) -> float:
+    if not (x >= _SK_MIN_POSITIVE and x < math.inf):
+        return math.nan
+    m, e = math.frexp(x)
+    m, e = m * 2.0, e - 1                             # m in [1, 2), as the Rust reads it from the bits
+    if m > _SK_SQRT2:
+        m *= 0.5
+        e += 1
+    z = (m - 1.0) / (m + 1.0)
+    s = z * z
+    p = _SK_LN_COEF[0]
+    for c in _SK_LN_COEF[1:]:
+        p = p * s + c
+    ef = float(e)
+    return ef * _SK_LN2_HI + (ef * _SK_LN2_LO + 2.0 * z * p)
+
+
+def _sk_ncdf(x: float) -> float:
+    xa = abs(x)
+    if xa > 37.0:
+        c = 0.0
+    else:
+        e = _sk_exp(-(xa * xa) * 0.5)
+        if xa < 7.07106781186547:
+            n = 3.52624965998911e-02 * xa + 0.700383064443688
+            n = n * xa + 6.37396220353165
+            n = n * xa + 33.912866078383
+            n = n * xa + 112.079291497871
+            n = n * xa + 221.213596169931
+            n = n * xa + 220.206867912376
+            d = 8.83883476483184e-02 * xa + 1.75566716318264
+            d = d * xa + 16.064177579207
+            d = d * xa + 86.7807322029461
+            d = d * xa + 296.564248779674
+            d = d * xa + 637.333633378831
+            d = d * xa + 793.826512519948
+            d = d * xa + 440.413735824752
+            c = e * n / d
+        else:
+            b = xa + 0.65
+            b = xa + 4.0 / b
+            b = xa + 3.0 / b
+            b = xa + 2.0 / b
+            b = xa + 1.0 / b
+            c = e / b / 2.506628274631
+    return 1.0 - c if x > 0.0 else c
+
+
+def _sk_bs_price(spot: float, strike: float, df: float, d1: float, d2: float, is_call: bool) -> float:
+    if is_call:
+        p = spot * _sk_ncdf(d1) - strike * df * _sk_ncdf(d2)
+    else:
+        p = strike * df * _sk_ncdf(-d2) - spot * _sk_ncdf(-d1)
+    return p if p > 0.0 else 0.0
+
+
+def _sk_options_py(spot: float, strike: float, t: float, rate: float, is_call: bool, svi: tuple, rv: float) -> tuple:
+    a, b, rho, m, sigma = svi
+    if not all(math.isfinite(v) for v in (spot, strike, t, rate, a, b, rho, m, sigma, rv)):
+        raise ValueError("non-finite: every option input must be finite")
+    max_px, max_svi = float(SK_OPT_MAX_PRICE), float(SK_OPT_MAX_SVI)
+    if not (1e-12 <= spot <= max_px):
+        raise ValueError("spot must be within [1e-12, 1e12]")
+    if not (1e-12 <= strike <= max_px):
+        raise ValueError("strike must be within [1e-12, 1e12]")
+    if not (0.0 < t <= float(SK_OPT_MAX_YEARS)):
+        raise ValueError("t_years must be in (0, 100]")
+    if not abs(rate) <= float(SK_OPT_MAX_ABS_RATE):
+        raise ValueError("rate must be within [-1, 1]")
+    if not (0.0 <= b <= max_svi):
+        raise ValueError("svi b must be in [0, 100]")
+    if not abs(rho) < 1.0:
+        raise ValueError("svi rho must satisfy |rho| < 1")
+    if not (0.0 < sigma <= max_svi):
+        raise ValueError("svi sigma must be in (0, 100]")
+    if not abs(a) <= max_svi:
+        raise ValueError("svi a must be within [-100, 100]")
+    if not abs(m) <= max_svi:
+        raise ValueError("svi m must be within [-100, 100]")
+    if not (0.0 <= rv <= max_svi):
+        raise ValueError("realized_vol must be in [0, 100]")
+    rt = rate * t
+    df = _sk_exp(-rt)
+    forward = spot * _sk_exp(rt)
+    k = _sk_ln(strike / forward)
+    km = k - m
+    w = a + b * (rho * km + math.sqrt(km * km + sigma * sigma))
+    if not (w > 0.0 and math.isfinite(w)):
+        raise ValueError("SVI total variance must be positive")
+    sw = math.sqrt(w)
+    st = math.sqrt(t)
+    iv = math.sqrt(w / t)
+    d1 = (-k + 0.5 * w) / sw
+    d2 = d1 - sw
+    price = _sk_bs_price(spot, strike, df, d1, d2, is_call)
+    pdf = _sk_exp(-0.5 * d1 * d1) * _SK_INV_SQRT_2PI
+    nd1 = _sk_ncdf(d1)
+    delta = nd1 if is_call else nd1 - 1.0
+    gamma = pdf / (spot * sw)
+    vega = spot * pdf * st
+    common = -(spot * pdf * iv) / (2.0 * st)
+    theta = common - rate * strike * df * _sk_ncdf(d2) if is_call else common + rate * strike * df * _sk_ncdf(-d2)
+    wr = rv * rv * t
+    if wr > 0.0:
+        swr = math.sqrt(wr)
+        d1r = (-k + 0.5 * wr) / swr
+        rv_price = _sk_bs_price(spot, strike, df, d1r, d1r - swr, is_call)
+    else:
+        x = spot - strike * df if is_call else strike * df - spot
+        rv_price = x if x > 0.0 else 0.0
+    vrp = (price - rv_price) / spot * 10000.0
+    out = (forward, k, w, iv, price, delta, gamma, vega, theta, rv_price, vrp)
+    if not all(math.isfinite(v) for v in out):
+        raise ValueError("non-finite: an option output is not finite")
+    return out
+
+
+_SK_TICK_RATIO_Q128 = (
+    0xfffcb933bd6fad37aa2d162d1a594001, 0xfff97272373d413259a46990580e213a, 0xfff2e50f5f656932ef12357cf3c7fdcc,
+    0xffe5caca7e10e4e61c3624eaa0941cd0, 0xffcb9843d60f6159c9db58835c926644, 0xff973b41fa98c081472e6896dfb254c0,
+    0xff2ea16466c96a3843ec78b326b52861, 0xfe5dee046a99a2a811c461f1969c3053, 0xfcbe86c7900a88aedcffc83b479aa3a4,
+    0xf987a7253ac413176f2b074cf7815e54, 0xf3392b0822b70005940c7a398e4b70f3, 0xe7159475a2c29b7443b29c7fa6e889d9,
+    0xd097f3bdfd2022b8845ad8f792aa5825, 0xa9f746462d870fdf8a65dc1f90e061e5, 0x70d869a156d2a1b890bb3df62baf32f7,
+    0x31be135f97d08fd981231505542fcfa6, 0x9aa508b5b7a84e1c677de54f3e99bc9, 0x5d6af8dedb81196699c329225ee604,
+    0x2216e584f5fa1ea926041bedfe98,
+)
+
+
+def _sk_sqrt_at_tick(tick: int) -> int:
+    """Uniswap V3 TickMath.getSqrtRatioAtTick, exactly, for |tick| <= SK_CL_MAX_TICK."""
+    if not -SK_CL_MAX_TICK <= tick <= SK_CL_MAX_TICK:
+        raise ValueError("tick must be within +-443636")
+    a = abs(tick)
+    ratio = _SK_TICK_RATIO_Q128[0] if a & 1 else 1 << 128
+    for i in range(1, len(_SK_TICK_RATIO_Q128)):
+        if a & (1 << i):
+            ratio = (ratio * _SK_TICK_RATIO_Q128[i]) >> 128
+    if tick > 0:
+        ratio = ((1 << 256) - 1) // ratio
+    return _sk_fit((ratio >> 32) + (1 if ratio & 0xFFFFFFFF else 0))
+
+
+def _sk_liq_for_amounts(sp: int, a: int, b: int, amount0: int, amount1: int) -> int:
+    liq0 = lambda lo, hi: _sk_fit(amount0 * ((lo * hi) >> 96) // (hi - lo))          # noqa: E731
+    liq1 = lambda lo, hi: _sk_fit((amount1 << 96) // (hi - lo))                       # noqa: E731
+    if sp <= a:
+        return liq0(a, b)
+    if sp < b:
+        l0 = liq0(sp, b)
+        return min(l0, liq1(a, sp))
+    return liq1(a, b)
+
+
+def _sk_amounts_for_liq(sp: int, a: int, b: int, liq: int) -> Tuple[int, int]:
+    amt0 = lambda lo, hi: _sk_fit(((liq << 96) * (hi - lo) // hi) // lo)            # noqa: E731
+    amt1 = lambda lo, hi: _sk_fit((liq * (hi - lo)) >> 96)                           # noqa: E731
+    if sp <= a:
+        return amt0(a, b), 0
+    if sp < b:
+        return amt0(sp, b), amt1(a, sp)
+    return 0, amt1(a, b)
+
+
+def _sk_amounts_mint(sp: int, a: int, b: int, liq: int) -> Tuple[int, int]:
+    """What Pool.mint charges for L at sp: SqrtPriceMath.getAmount0Delta / getAmount1Delta with roundUp = true."""
+    cdiv = lambda n, d: -(-n // d)                                                    # noqa: E731
+    amt0 = lambda lo, hi: _sk_fit(cdiv(cdiv((liq << 96) * (hi - lo), hi), lo))         # noqa: E731
+    amt1 = lambda lo, hi: _sk_fit(cdiv(liq * (hi - lo), SK_Q96))                       # noqa: E731
+    if sp <= a:
+        return amt0(a, b), 0
+    if sp < b:
+        return amt0(sp, b), amt1(a, sp)
+    return 0, amt1(a, b)
+
+
+def _sk_value_token1(amount0: int, sp: int) -> int:
+    return _sk_fit((amount0 * sp * sp) >> 192)
+
+
+def _sk_signed_ceil(num: int, mult: int, den: int) -> int:
+    return _sk_pos(_sk_ceil(num, mult, den)) if num >= 0 else _sk_neg(_sk_floor(-num, mult, den))
+
+
+def _sk_clmm_py(p: tuple) -> tuple:
+    amount0, amount1, lo, hi, cur, spot, fee_apr, gas, horizon = p
+    sa, sb, sc, ss = (_sk_sqrt_at_tick(t) for t in (lo, hi, cur, spot))
+    if lo >= hi:
+        raise ValueError("tick_lower must be below tick_upper")
+    if amount0 == 0 and amount1 == 0:
+        raise ValueError("amount0 and amount1 are both zero")
+    if horizon == 0 or horizon > SK_MAX_HORIZON_DAYS:
+        raise ValueError("horizon_days must be in 1..=36500")
+    liq = _sk_liq_for_amounts(sc, sa, sb, amount0, amount1)
+    if liq == 0:
+        raise ValueError("liquidity floors to zero")
+    u0, u1 = _sk_amounts_mint(sc, sa, sb, liq)
+    s0, s1 = _sk_amounts_for_liq(ss, sa, sb, liq)
+    value_entry = _sk_add(_sk_value_token1(u0, sc), u1)
+    value_pos = _sk_add(_sk_value_token1(s0, ss), s1)
+    value_hodl = _sk_add(_sk_value_token1(u0, ss), u1)
+    if value_entry == 0 or value_hodl == 0:
+        raise ValueError("position value floors to zero")
+    il = _sk_signed_ceil(_sk_diff(value_hodl, value_pos), SK_BPS_DENOM, value_hodl)
+    drag = _sk_signed_ceil(il, SK_DAYS_PER_YEAR, horizon)
+    gas_bp = _sk_pos(-(-_sk_ceil(gas, SK_BPS_DENOM * SK_DAYS_PER_YEAR, value_entry) // horizon))
+    net = _sk_i128(_sk_i128(fee_apr - drag) - gas_bp)
+    return ((sa, sb, sc, ss), (liq, u0, u1, s0, s1), (value_entry, value_pos, value_hodl), (il, drag, gas_bp, net),
+            lo <= spot < hi)
+
+
+def _sk_kelly_py(k: tuple) -> tuple:
+    p_model, p_mkt, fee, max_frac, mult, bankroll = k
+    if p_model > SK_MICRO:
+        raise ValueError("p_model must be at most 1000000 micro")
+    if p_mkt == 0 or p_mkt >= SK_MICRO:
+        raise ValueError("p_mkt must be in 1..=999999 micro")
+    all_in = p_mkt + fee
+    if all_in >= SK_MICRO:
+        raise ValueError("p_mkt + fee must be below 1000000 micro")
+    if max_frac > SK_MICRO:
+        raise ValueError("max_frac must be at most 1000000 micro")
+    if mult > SK_MICRO:
+        raise ValueError("kelly_mult must be at most 1000000 micro")
+    edge = p_model - all_in
+    full = _sk_floor(edge, SK_MICRO, SK_MICRO - all_in) if edge > 0 else 0
+    scaled = _sk_floor(full, mult, SK_MICRO)
+    frac = min(scaled, max_frac)
+    stake = _sk_floor(bankroll, frac, SK_MICRO)
+    shares = _sk_floor(stake, SK_MICRO, all_in)
+    payoff = _sk_floor(shares, p_model, SK_MICRO)
+    return edge, full, frac, scaled > max_frac, stake, shares, _sk_diff(payoff, stake)
+
+
+def _sk_dutch_py(asks: tuple, fees: tuple, budget: int, kelly: Optional[tuple]) -> tuple:
+    if len(asks) != len(fees):
+        raise ValueError("asks and fees must have the same length")
+    if not SK_MIN_OUTCOMES <= len(asks) <= SK_MAX_OUTCOMES:
+        raise ValueError("a market has 2 to 64 outcomes")
+    all_in = []
+    for ask, fee in zip(asks, fees):
+        if ask == 0 or ask >= SK_MICRO:
+            raise ValueError("every ask must be in 1..=999999 micro")
+        if fee >= SK_MICRO:
+            raise ValueError("every fee must be below 1000000 micro")
+        all_in.append(ask + fee)
+    total = sum(all_in)
+    n = len(asks)
+    is_dutch = total < SK_MICRO
+    edge = _sk_floor(SK_MICRO - total, SK_BPS_DENOM, total) if is_dutch else 0
+    shares = _sk_floor(budget - n, SK_MICRO, total) if is_dutch and budget > n else 0
+    legs = []
+    cost = 0
+    for c in all_in:
+        legs.append(_sk_ceil(shares, c, SK_MICRO))
+        cost = _sk_add(cost, legs[-1])
+    profit = _sk_diff(shares, cost)
+    if cost == 0:
+        profit_bp = 0
+    elif profit >= 0:
+        profit_bp = _sk_pos(_sk_floor(profit, SK_BPS_DENOM, cost))
+    else:
+        profit_bp = _sk_neg(_sk_ceil(-profit, SK_BPS_DENOM, cost))
+    return total, is_dutch, edge, shares, legs, cost, profit, profit_bp, None if kelly is None else _sk_kelly_py(kelly)
+
+
+def _sk_real(value, what: str) -> float:
+    """A float for the option kernel: a bool, a string or a Decimal is refused; NaN and Inf pass here and the kernel refuses them."""
+    if _is_flag(value) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{what} must be a float")
+    return float(value)
+
+
+# public stage bridge wrappers
+def fast_sor_optimal_split(total_qty, venues, *, is_buy=True) -> Dict[str, object]:
+    """Greedy all-in cost-minimising split of `total_qty` (base at 1e8) across `venues`: dicts with venue_id, best_px (1e8),
+    depth_qty (1e8), taker_fee_bp, max_notional_cap=u128 max, margin_headroom=u128 max (quote at 1e8), or 6-tuples in that order.
+    Cheapest all-in price first (px * (1e4 + fee) buying, px * (1e4 - fee) selling, the highest first), ties to the lower id;
+    each venue takes at most its depth and floor(min(cap, headroom) * 1e8 / px). Notional rounds against us, fees up. Returns
+    per-venue fills in input order, filled and residual quantity, gross, fees, all-in notional, VWAP and all-in price."""
+    vs = []
+    for row in _amm_items(venues, "venues", max_len=SK_MAX_VENUES + 1):
+        if isinstance(row, dict):
+            v = _fk_section(row, "venue", ("venue_id", "best_px", "depth_qty", "taker_fee_bp"),
+                            {"max_notional_cap": _U128_MAX, "margin_headroom": _U128_MAX})
+            row = (v["venue_id"], v["best_px"], v["depth_qty"], v["taker_fee_bp"], v["max_notional_cap"], v["margin_headroom"])
+        f = _amm_items(row, "a venue", n=6)
+        vs.append((
+            _amm_int(f[0], "venue_id", 0, _U32_MAX), _amm_int(f[1], "best_px", 0, _U128_MAX), _amm_int(f[2], "depth_qty", 0, _U128_MAX),
+            _amm_int(f[3], "taker_fee_bp", 0, _U32_MAX), _amm_int(f[4], "max_notional_cap", 0, _U128_MAX),
+            _amm_int(f[5], "margin_headroom", 0, _U128_MAX),
+        ))
+    r = _sk_call("sor_split", _sk_sor_py, _amm_flag(is_buy, "is_buy"), _amm_int(total_qty, "total_qty", 0, _U128_MAX), tuple(vs))
+    out: Dict[str, object] = dict(zip(_SK_SOR_FIELDS, r))
+    out["fills"] = [dict(zip(_SK_FILL_FIELDS, f)) for f in r[0]]
+    return out
+
+
+def fast_center_book_netting(intents) -> Dict[str, object]:
+    """Nets multi-pod signed intents (dicts pod_id, asset_idx, signed_qty (1e8, non-zero), is_reduction=False, or 4-tuples) per
+    asset: net residual (what still goes to a venue), gross, cancelled internally and savings bps, conserving
+    sum(signed) == net and sum(|signed|) == |net| + cancelled. Each intent's attribution splits it into exec_qty + internal_qty:
+    the minority side crosses in full, the majority side crosses reductions first, then pro rata by size (largest remainder)."""
+    xs = []
+    for row in _amm_items(intents, "intents", max_len=SK_MAX_INTENTS + 1):
+        if isinstance(row, dict):
+            v = _fk_section(row, "intent", ("pod_id", "asset_idx", "signed_qty"), {"is_reduction": False})
+            row = (v["pod_id"], v["asset_idx"], v["signed_qty"], v["is_reduction"])
+        f = _amm_items(row, "an intent", n=4)
+        xs.append((_amm_int(f[0], "pod_id", 0, _U32_MAX), _amm_int(f[1], "asset_idx", 0, _U32_MAX),
+                   _amm_int(f[2], "signed_qty", _I128_MIN, _I128_MAX), _amm_flag(f[3], "is_reduction")))
+    r = _sk_call("netting", _sk_netting_py, tuple(xs))
+    out: Dict[str, object] = dict(zip(_SK_NET_FIELDS, r))
+    out["assets"] = [dict(zip(_SK_ASSET_FIELDS, a)) for a in r[0]]
+    out["attributions"] = [dict(zip(_SK_ATTR_FIELDS, a)) for a in r[1]]
+    return out
+
+
+def fast_options_bs_svi_greeks(*, spot, strike, t_years, svi, is_call=True, rate=0.0, realized_vol=0.0) -> Dict[str, object]:
+    """Black-Scholes at the SVI-implied vol: k = ln(K / F), F = S e^(rT), w = a + b (rho (k - m) + sqrt((k - m)^2 + sigma^2)),
+    iv = sqrt(w / T). `svi` is a dict (a, b, rho, m, sigma) or a 5-tuple. Returns forward, log_moneyness, total_variance, iv,
+    price, delta, gamma, vega (per 1.00 vol), theta (per year), rv_price (the price at `realized_vol`) and vrp_edge_bp
+    ((price - rv_price) / spot * 1e4). Refuses T <= 0, S or K outside [1e-12, 1e12], b < 0, |rho| >= 1, sigma <= 0, w <= 0
+    and any NaN or Inf in or out (ValueError)."""
+    if isinstance(svi, dict):
+        s = _fk_section(svi, "svi", ("a", "b", "rho", "m", "sigma"), {})
+        svi = (s["a"], s["b"], s["rho"], s["m"], s["sigma"])
+    sv = tuple(_sk_real(x, f"svi {name}") for x, name in zip(_amm_items(svi, "svi", n=5), ("a", "b", "rho", "m", "sigma")))
+    args = (_sk_real(spot, "spot"), _sk_real(strike, "strike"), _sk_real(t_years, "t_years"), _sk_real(rate, "rate"),
+            _amm_flag(is_call, "is_call"), sv, _sk_real(realized_vol, "realized_vol"))
+    return dict(zip(_SK_OPT_FIELDS, _sk_call("options_svi", _sk_options_py, *args)))
+
+
+def fast_clmm_univ3_range_math(*, amount0, amount1, tick_lower, tick_upper, tick_current, tick_spot=None, fee_apr_bp=0,
+                               gas_cost_token1=0, horizon_days=365) -> Dict[str, object]:
+    """Uniswap V3/V4 position math, exactly: getSqrtRatioAtTick for every tick (|tick| <= 443636), L from (amount0, amount1) at
+    tick_current (getLiquidityForAmounts), what Pool.mint charges for L (rounded up, never above the offer), what burning L
+    returns at tick_spot (default: tick_current; rounded down), value in
+    raw token1, impermanent loss vs HODL (il_bp, rounded up), il_drag_bp = il_bp * 365 / horizon_days, gas_amort_bp =
+    gas * 1e4 * 365 / (value_entry * horizon_days) (both rounded up) and net_ev_apr_bp = fee_apr_bp - il_drag - gas_amort."""
+    p = (
+        _amm_int(amount0, "amount0", 0, _U128_MAX), _amm_int(amount1, "amount1", 0, _U128_MAX),
+        _amm_int(tick_lower, "tick_lower", _I32_MIN, _I32_MAX), _amm_int(tick_upper, "tick_upper", _I32_MIN, _I32_MAX),
+        _amm_int(tick_current, "tick_current", _I32_MIN, _I32_MAX),
+        _amm_int(tick_current if tick_spot is None else tick_spot, "tick_spot", _I32_MIN, _I32_MAX),
+        _amm_int(fee_apr_bp, "fee_apr_bp", 0, _U32_MAX), _amm_int(gas_cost_token1, "gas_cost_token1", 0, _U128_MAX),
+        _amm_int(horizon_days, "horizon_days", 0, _U32_MAX),
+    )
+    sqrts, amounts, values, bps, in_range = _sk_call("clmm_range", _sk_clmm_py, p)
+    return dict(zip(_SK_CL_FIELDS, (*sqrts, *amounts, *values, *bps, in_range)))
+
+
+def fast_pred_dutch_book_kelly(asks, fees, *, budget_micro=0, kelly=None) -> Dict[str, object]:
+    """Prediction-market Dutch book in exact micro-units (1e6 = $1 / certainty): S = sum(ask_i + fee_i); when S < 1e6 the arb
+    edge is floor((1e6 - S) * 1e4 / S) bps and an equal-payout basket of floor((budget - n) * 1e6 / S) micro-shares per outcome
+    costs ceil(shares * (ask_i + fee_i) / 1e6) per leg (never more than the budget). `kelly` (optional dict): p_model, p_mkt,
+    max_frac, bankroll (micro-USD), fee=0, kelly_mult=1e6 -> full Kelly (p - c) / (1 - c) for all-in c = p_mkt + fee, scaled by
+    kelly_mult, capped at max_frac, stake, micro-shares and expected profit."""
+    a = tuple(_amm_int(x, "ask", 0, _U64_MAX) for x in _amm_items(asks, "asks", max_len=SK_MAX_OUTCOMES + 1))
+    f = tuple(_amm_int(x, "fee", 0, _U64_MAX) for x in _amm_items(fees, "fees", max_len=SK_MAX_OUTCOMES + 1))
+    k = None
+    if kelly is not None:
+        s = _fk_section(kelly, "kelly", ("p_model", "p_mkt", "max_frac", "bankroll"), {"fee": 0, "kelly_mult": SK_MICRO})
+        k = (_amm_int(s["p_model"], "p_model", 0, _U32_MAX), _amm_int(s["p_mkt"], "p_mkt", 0, _U32_MAX),
+             _amm_int(s["fee"], "fee", 0, _U32_MAX), _amm_int(s["max_frac"], "max_frac", 0, _U32_MAX),
+             _amm_int(s["kelly_mult"], "kelly_mult", 0, _U32_MAX), _amm_int(s["bankroll"], "bankroll", 0, _U128_MAX))
+    r = _sk_call("dutch_kelly", _sk_dutch_py, a, f, _amm_int(budget_micro, "budget_micro", 0, _U128_MAX), k)
+    out: Dict[str, object] = dict(zip(_SK_DUTCH_FIELDS, r[:8]))
+    out["leg_costs"] = list(r[4])
+    out["kelly"] = None if r[8] is None else dict(zip(_SK_KELLY_FIELDS, r[8]))
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ flow_mm (HL_EDGE 97, xyz_mm 102)
