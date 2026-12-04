@@ -732,7 +732,7 @@ MODULE_STANCE_RULES: Dict[str, StanceRule] = {
     "apex/cross_venue.py": StanceRule(
         categories=(FINDING_BLOCKED_INFRA,),
         levers=(LEVER_3,),
-        owner_unblock="Owner: Tokyo VPS (bypasses PC OKX DNS block) + Bybit/OKX public archive fetch & exchange accounts",
+        owner_unblock="Owner: counsel's written answer on Bybit/OKX eligibility first, then Bybit/OKX public archive fetch & exchange accounts (a server abroad is for latency on venues the owner may legally use, never for reaching a blocked one)",
         notes="Cluster 270 stalled purely on missing Bybit/OKX archive data; unlocks funding_exits (287) and H5-H7.",
         subsystem="B_paper_and_research_strategies",
     ),
@@ -1785,7 +1785,7 @@ def _build_master_desks_summary(root: Path) -> List[Dict[str, Any]]:
             "present": all(_exists(p) for p in ("apex/live/stack_exec.py", "apex/carry_exec/engine.py")),
             "status": "RUNNING_NEEDS_SAMEDAY_AND_VPS",
             "verified_evidence": "carry_sameday SR 1.34 vs live day-late 0.01 dev; carry_exec 4-state margin defense & 0.40%/h HL cap guard shipped; HYPE unified spot hedge shipped.",
-            "next_step": "Start carry_sameday forward record -> live switch on owner go; move HL runtime to Tokyo VPS; re-rank crypto_book on Binance funding; unblock Bybit/OKX archives on Tokyo VPS.",
+            "next_step": "Start carry_sameday forward record -> live switch on owner go; move HL runtime to Tokyo VPS; re-rank crypto_book on Binance funding; Bybit/OKX archives only once counsel confirms eligibility (a server abroad is for latency on venues the owner may legally use, never for reaching a blocked one).",
         },
         {
             "desk": "3. Fade & Shocks Desk",
@@ -1849,7 +1849,7 @@ def _build_master_desks_summary(root: Path) -> List[Dict[str, Any]]:
             "present": _exists("apex/flow_calendar_desk.py") or _exists("apex/twap_lifecycle.py"),
             "status": "BUILT_H7_BASIS_ONLY_AND_H5_VIP",
             "verified_evidence": "Wave 22-A (#290) real data: H5 HL 8h drift +4.00 bp gross (SR +1.85, needs VIP maker); H7 extreme funding reverts 86.9-100%, BUT unhedged directional fade loses -327.89 bp (z -3.04) -> delta-neutral basis ONLY! H9-H13, TWAP-follow & solvent Depeg-With-Redemption built.",
-            "next_step": "Unblock Bybit/OKX archives on Tokyo VPS for H6/H7 delta-neutral basis & H8; wire Coupling #4 TWAP veto onto weekend fade; keep H3/H4 feasibility note before staking.",
+            "next_step": "Bybit/OKX archives for H6/H7 delta-neutral basis & H8 only once counsel confirms eligibility (a server abroad is for latency on venues the owner may legally use, never for reaching a blocked one); wire Coupling #4 TWAP veto onto weekend fade; keep H3/H4 feasibility note before staking.",
         },
     ]
 
@@ -1980,11 +1980,11 @@ def _build_top_15_actions(root: Path) -> List[Dict[str, Any]]:
         {
             "rank": 11,
             "action_id": "ACT-11-BYBIT-OKX-ARCHIVES-AND-H7-BASIS",
-            "title": "Unblock Tokyo Server Bybit/OKX Archive Recorders & Enforce H7 Delta-Neutral Perp-vs-Spot Basis Only",
+            "title": "Counsel-Cleared Bybit/OKX Archive Recorders & Enforce H7 Delta-Neutral Perp-vs-Spot Basis Only",
             "subsystem": "D_master_strategy_desks",
             "lever": LEVER_6,
             "owner_type": "JOINT_OWNER_AGENT",
-            "exact_unblock": "Owner: Tokyo VPS (bypasses PC OKX DNS block) + Binance/Bybit/OKX accounts; Agent: schedule archive fetch feeding cross_venue (270), funding_exits (287), H5-H8, keeping H7 strictly delta-neutral (perp vs spot) and H5 restricted to VIP/rebate maker tier.",
+            "exact_unblock": "Owner: counsel's written answer on Binance/Bybit/OKX eligibility, then accounts (a server abroad is for latency on venues the owner may legally use, never for reaching a blocked one); Agent: schedule archive fetch feeding cross_venue (270), funding_exits (287), H5-H8, keeping H7 strictly delta-neutral (perp vs spot) and H5 restricted to VIP/rebate maker tier.",
             "target_paths": ["apex/detective_funding_loops.py", "apex/cross_venue.py", "apex/flow_calendar_desk.py"],
             "expected_impact": "Unblocks cross-venue carry & settlement-mismatch loops while applying Wave 22-A's decisive H7 proof (86.9-100% funding reversion, but unhedged directional fade loses -327.89 bp -> basis-only!).",
             "hard_line_guard": "HL4: honest real-data discipline prevents deploying negative-EV directional H7 fade.",

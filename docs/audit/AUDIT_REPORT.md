@@ -43,8 +43,8 @@ protections held. Order sizes and prices follow the exchange's own rounding.
 - then raise `HARD_CAP_USD` (now $5,000 in code) to the size the evidence supports. Capacity is not the limit: costs stay under the
   backtests' assumption up to $250k.
 
-**Legal first:** APEX already re-resolves Bybit, OKX and Binance through outside DNS to get past Indonesia's filter (V01). A VPN is being
-considered. Get counsel before any venue account, VPN or DNS workaround, and open accounts in the fund entity's name only where that
+**Legal first:** APEX re-resolved Bybit, OKX and Binance through outside DNS, which got past Indonesia's filter (V01); removed
+2026-12-04 (only Hyperliquid and data hosts keep the fallback). A VPN was considered; it is not a fix. Get counsel before any venue account, VPN or DNS workaround, and open accounts in the fund entity's name only where that
 entity is allowed. A Tokyo server changes where we connect from, not who may trade (V11).
 
 ## 2. Top 15, ranked by what they could cost
@@ -59,7 +59,7 @@ entity is allowed. A Tokyo server changes where we connect from, not who may tra
 | 6 | A9 | high | The phone can't see whether HALT/FLATTEN worked, and there is no kill path when the app or PC is down | open: heartbeat, runbook |
 | 7 | E05 | high | Exchange stops chase the price both ways; none fired in 70 synthetic worst weeks | drafted (OFF switch) |
 | 8 | E17 / V03 | high | Second-machine alarm reads only 6 h back, skips a failed read and skips fills with no client id; a stolen agent key reaches the whole account | drafted V03; E17 open |
-| 9 | V01 / V11 | high | DNS workaround around Indonesia's exchange filter; VPN considered; jurisdiction of the fund entity unchecked | needs counsel |
+| 9 | V01 / V11 | high | DNS workaround around Indonesia's exchange filter; VPN considered; jurisdiction of the fund entity unchecked | V01 diff applied 2026-12-04; needs counsel |
 | 10 | V02 | high | Idempotency assumes the venue drops a repeated client id; Binance/OKX don't after a fill, OKX refuses the id format | blocks any second venue |
 | 11 | Y05 / E13 | high | The hourly job can't fit its steps: alerts run ~38 min in, recorders starved since 11-20 09:25, test suites and research compete on the same PC | drafted Y05 |
 | 12 | Y11 / Y10 | high (fund) | The ledger records two paper books only: the carry book, testnet and any mainnet fill have no tamper-evident record; no outside party holds its hashes | built, OFF: fills lines + `ledger_verify --held` (docs/LEDGER.md) |

@@ -680,7 +680,7 @@ def test_fetch_get_json_does_not_retry_a_client_error():
 
 @pytest.mark.parametrize("body", [b"<html>blocked</html>", b"", b"\xff\xfe"])
 def test_fetch_a_block_page_is_reported_as_blocked(body):
-    with pytest.raises(fm.BlockedError, match="VPS"):
+    with pytest.raises(fm.BlockedError, match="blocked here, stopping"):
         fm.get_json("https://www.okx.com/api/v5/market/history-candles", lambda u, t: (200, body), NOSLEEP)
 
 
