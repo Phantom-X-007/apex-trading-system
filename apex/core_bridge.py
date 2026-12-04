@@ -2451,7 +2451,7 @@ SK_OPT_MAX_SVI = 100
 SK_OPT_NCDF_HART_WEST = 1                                         # the normal CDF rule: Hart 1968 as published by West 2005
 SK_NET_REDUCTION_FIRST = 1                                        # netting rule: a risk reduction crosses internally first
 SK_FELIX_MAX_MCR_BP = 100_000
-STAGE_KERNELS_CONTRACT_VERSION = 1
+STAGE_KERNELS_CONTRACT_VERSION = 2                                # 2: SOR margin headroom counts notional + taker fee
 _SK_CONTRACT_FIELDS = (
     "SK_BPS_DENOM", "SK_PX_SCALE", "SK_MICRO", "SK_E18", "SK_Q96", "SK_MAX_VENUES", "SK_MAX_INTENTS", "SK_MIN_OUTCOMES",
     "SK_MAX_OUTCOMES", "SK_MAX_TROVES", "SK_CL_MAX_TICK", "SK_DAYS_PER_YEAR", "SK_MAX_HORIZON_DAYS", "SK_ATOM_MAX_SOLVERS",
@@ -2602,7 +2602,8 @@ def _sk_sor_py(is_buy: bool, total: int, venues: tuple) -> tuple:
         if remaining == 0:
             break
         vid, px, depth, fee, cap, head = venues[i]
-        take = min(remaining, depth, min(min(cap, head) * SK_PX_SCALE // px, _U128_MAX))
+        head_notional = head * SK_BPS_DENOM // (SK_BPS_DENOM + fee)  # notional + ceil fee <= head for any notional up to here
+        take = min(remaining, depth, min(min(cap, head_notional) * SK_PX_SCALE // px, _U128_MAX))
         if take == 0:
             continue
         notional = _sk_ceil(take, px, SK_PX_SCALE) if is_buy else _sk_floor(take, px, SK_PX_SCALE)
@@ -3010,7 +3011,9 @@ def fast_sor_optimal_split(total_qty, venues, *, is_buy=True) -> Dict[str, objec
     """Greedy all-in cost-minimising split of `total_qty` (base at 1e8) across `venues`: dicts with venue_id, best_px (1e8),
     depth_qty (1e8), taker_fee_bp, max_notional_cap=u128 max, margin_headroom=u128 max (quote at 1e8), or 6-tuples in that order.
     Cheapest all-in price first (px * (1e4 + fee) buying, px * (1e4 - fee) selling, the highest first), ties to the lower id;
-    each venue takes at most its depth and floor(min(cap, headroom) * 1e8 / px). Notional rounds against us, fees up. Returns
+    each venue takes at most its depth and floor(min(cap, floor(headroom * 1e4 / (1e4 + fee))) * 1e8 / px), so the notional
+    alone stays within max_notional_cap and notional + taker fee within margin_headroom (both sides; contract stage_kernels/2).
+    Notional rounds against us, fees up. Returns
     per-venue fills in input order, filled and residual quantity, gross, fees, all-in notional, VWAP and all-in price."""
     vs = []
     for row in _amm_items(venues, "venues", max_len=SK_MAX_VENUES + 1):

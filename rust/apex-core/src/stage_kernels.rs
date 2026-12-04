@@ -1,9 +1,9 @@
 //! Stage kernels (Wave 60 PR-B6): six exact decision kernels for Stages 1, 2, 3, 5, 6 and 7 of the master strategy.
 //!
 //!   sor_optimal_split            Stages 2 & 3: greedy all-in (price + taker fee) cost-minimising split of one parent order
-//!                                across venues, capped per venue by displayed depth, a notional cap and the notional the free
-//!                                margin still supports. Exact 1e8 integers; returns per-venue fills, VWAP, all-in price and the
-//!                                unfilled residual.
+//!                                across venues, capped per venue by displayed depth, a notional cap (notional only) and the
+//!                                free-margin headroom (notional + taker fee, contract 2). Exact 1e8 integers; returns per-venue
+//!                                fills, VWAP, all-in price and the unfilled residual.
 //!   center_book_netting_fast     Stages 2-7: nets multi-pod signed intents per asset. Exact conservation per asset:
 //!                                sum(signed) == net residual and sum(|signed|) == |net residual| + cancelled internally; a risk
 //!                                reduction is crossed internally first (an internal cross cannot fail on a venue).
@@ -20,6 +20,7 @@
 //!   atom_oev_nash_bid_and_felix_batch  Stage 1 (HyperEVM, served to Node by rust/apex-napi): the RedStone Atom OEV sealed-bid
 //!                                rule of mev_bot/v3/atom_oev_solver.mjs evalAtomBid, bit for bit (plus the expected net profit
 //!                                and profit per gas), and a Felix CDP trove batch scorer (sorted profitable liquidations).
+//!                                The scorer is RANK-ONLY: see `felix_trove_batch` for the exact gap to Liquity V2 payouts.
 //!
 //! Integers are exact (u32/u64/u128/i128 with 256- and 384-bit intermediates); nothing here reads a clock, opens a file or a
 //! socket, or touches a key. Rounding always favours the cautious answer (costs up, proceeds down, losses up).
@@ -33,7 +34,8 @@ use std::fmt;
 use crate::multichain_amm::{mul_div_ceil, mul_div_floor};
 
 /// Bumped whenever any rule below changes. apex/core_bridge.py and rust/apex-napi/index.mjs check `contract()` verbatim.
-pub const CONTRACT_VERSION: u32 = 1;
+/// 2 (Wave 61 B3): the SOR margin-headroom cap includes the taker fee (notional + ceil fee <= margin_headroom).
+pub const CONTRACT_VERSION: u32 = 2;
 
 pub const SK_BPS_DENOM: u128 = 10_000;
 /// Prices and quantities of Kernels 1 and 2 are integers at 1e8.
@@ -227,9 +229,11 @@ pub struct SorVenue {
     pub depth_qty: u128,
     /// Taker fee in bps (< 10_000).
     pub taker_fee_bp: u32,
-    /// Most notional this venue may take, quote at 1e8.
+    /// Most notional this venue may take, quote at 1e8 (the fill's notional alone; the fee is not counted here).
     pub max_notional_cap: u128,
-    /// Notional the venue's free margin still supports (the caller applies leverage), quote at 1e8.
+    /// Quote the venue's free margin still supports (the caller applies leverage), quote at 1e8. A fill's notional PLUS its
+    /// ceil-rounded taker fee never exceeds it, buying or selling (both debit margin). The fee is counted 1:1 against this
+    /// leverage-scaled figure, so at leverage L > 1 the caller still reserves (L - 1) * fee of headroom itself.
     pub margin_headroom: u128,
 }
 
@@ -261,7 +265,9 @@ pub struct SorSplit {
 }
 
 /// Kernel 1: fill `total_qty` from the cheapest all-in venue first (fractional knapsack: optimal for one price level per
-/// venue); ties broken by the lower venue_id. Refuses a zero quantity, a zero price, a fee of 100 % or more, a duplicate
+/// venue); ties broken by the lower venue_id. Per venue: qty <= depth, notional <= max_notional_cap and
+/// notional + fee <= margin_headroom, via a notional ceiling floor(headroom * 1e4 / (1e4 + fee_bp)): any notional n at or below
+/// it has n + ceil(n * fee_bp / 1e4) = ceil(n * (1e4 + fee_bp) / 1e4) <= headroom. Refuses a zero quantity, a zero price, a fee of 100 % or more, a duplicate
 /// venue id, an empty list or more than SK_MAX_VENUES venues.
 pub fn sor_optimal_split(is_buy: bool, total_qty: u128, venues: &[SorVenue]) -> R<SorSplit> {
     if total_qty == 0 {
@@ -302,7 +308,10 @@ pub fn sor_optimal_split(is_buy: bool, total_qty: u128, venues: &[SorVenue]) -> 
             break;
         }
         let v = &venues[i];
-        let cap = v.max_notional_cap.min(v.margin_headroom);
+        // floor(h * 1e4 / (1e4 + fee)) <= h, so it always fits; the qty bound below caps a quotient past u128 at u128::MAX.
+        let head_notional = mul_div_floor(v.margin_headroom, SK_BPS_DENOM, SK_BPS_DENOM + v.taker_fee_bp as u128)
+            .ok_or(StageError::Overflow)?;
+        let cap = v.max_notional_cap.min(head_notional);
         let qty_cap = mul_div_floor(cap, SK_PX_SCALE, v.best_px).unwrap_or(u128::MAX);
         let take = remaining.min(v.depth_qty).min(qty_cap);
         if take == 0 {
@@ -1339,6 +1348,24 @@ pub struct FelixBatch {
 }
 
 /// Scores a batch of Felix troves for liquidation (advisory: the sealed keeper's own probe decides any send).
+///
+/// RANK-ONLY, NOT LIQUIDATOR PnL. `net = seized - debt - gas` is the repay-debt-and-seize-collateral-plus-bonus model
+/// (Liquity V1 / Aave style). Liquity V2, which Felix forks, pays the `batchLiquidateTroves` caller differently:
+///   * the caller repays no debt and receives no collateral bonus. The debt is offset against the Stability Pool (BOLD/feUSD
+///     burned), which takes the collateral up to debt * (1 + LIQUIDATION_PENALTY_SP) at the oracle price (any excess returns
+///     to the borrower as a collateral surplus), or else is redistributed to other troves at LIQUIDATION_PENALTY_REDISTRIBUTION;
+///     the penalty (`liq_bonus_bp` here) accrues to SP depositors or those troves, never to the caller;
+///   * the caller's whole gross reward is gas compensation per liquidated trove: the fixed gas-token deposit
+///     ETH_GAS_COMPENSATION (Liquity V2: 0.0375 WETH) plus min(coll_qty / COLL_GAS_COMPENSATION_DIVISOR,
+///     COLL_GAS_COMPENSATION_CAP) of the collateral token (Liquity V2: divisor 200 = 0.5 %, cap 2 tokens).
+///
+/// So the caller's real net is gas_comp_deposit_value + min(coll_qty / 200, cap) * price - gas: positive even for an
+/// underwater trove (collateral < debt, scored here as a loss), saturating at the cap, and independent of `liq_bonus_bp`
+/// and of debt. apex/felix_cdp_liquidation_watcher.py prices that reward (0.5 % collateral rate, observed Felix feUSD gas
+/// compensation 0). Not corrected here because an exact rule needs inputs this kernel does not take (collateral quantity
+/// in token units and its price for the per-token cap, the converted gas-token deposit) and Felix's deployed constants, which
+/// are not pinned in this repo; changing the N-API input shape also changes mev_bot/v3's keeper call (mev_bot/ edits need owner consent). Behaviour is
+/// therefore unchanged (contract 2 changes only the SOR rule); treat `profitable` / `total_net_profit_wei` as a ranking.
 pub fn felix_trove_batch(mcr_bp: u32, min_profit_wei: u128, troves: &[FelixTrove]) -> R<FelixBatch> {
     if mcr_bp as u128 <= SK_BPS_DENOM || mcr_bp > 100_000 {
         return Err(StageError::Invalid("mcr_bp must be in 10001..=100000"));
@@ -1715,7 +1742,7 @@ mod tests {
     fn sor_sell_prefers_highest_net_bid_and_caps_bind() {
         // sell: A nets 100 * 0.9995 = 99.95, B 100.01 * 0.999 = 99.91999: A first
         let mut a = venue(7, 100 * PX, 10 * PX, 5);
-        a.margin_headroom = 300 * PX; // 3 units of notional room
+        a.max_notional_cap = 300 * PX; // 3 units of notional room (the notional cap counts the notional only)
         let b = venue(3, 10_001_000_000, 10 * PX, 10);
         let r = sor_optimal_split(false, 5 * PX, &[a, b]).unwrap();
         assert_eq!(r.fills[0].qty, 3 * PX);
@@ -1732,6 +1759,42 @@ mod tests {
         z.max_notional_cap = 0;
         let r = sor_optimal_split(true, PX, &[z]).unwrap();
         assert_eq!((r.filled_qty, r.vwap_px, r.all_in_px, r.venues_used), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn sor_margin_headroom_includes_the_taker_fee() {
+        // Wave 61 B3 regression: contract 1 filled 3 units here (notional 300, fee 0.15: 300.15 of 300 headroom).
+        let mut a = venue(1, 100 * PX, 10 * PX, 5);
+        a.margin_headroom = 300 * PX;
+        for is_buy in [true, false] {
+            let r = sor_optimal_split(is_buy, 5 * PX, &[a]).unwrap();
+            let f = r.fills[0];
+            assert_eq!(f.qty, 299_850_074, "floor(floor(300e8 * 1e4 / 10005) * 1e8 / 100e8)");
+            assert!(f.notional + f.fee <= a.margin_headroom);
+            assert_eq!(r.residual_qty, 5 * PX - 299_850_074);
+        }
+        let r = sor_optimal_split(true, 5 * PX, &[a]).unwrap();
+        assert_eq!((r.fills[0].notional, r.fills[0].fee), (29_985_007_400, 14_992_504));
+        // tight: one more unit of qty would break the headroom
+        let n1 = ceil_md(299_850_075, 100 * PX, PX).unwrap();
+        assert!(n1 + ceil_md(n1, 5, 10_000).unwrap() > a.margin_headroom);
+        // headroom exactly notional + fee fills in full; one wei less does not
+        a.margin_headroom = 300 * PX + 15_000_000;
+        assert_eq!(sor_optimal_split(true, 3 * PX, &[a]).unwrap().filled_qty, 3 * PX);
+        a.margin_headroom -= 1;
+        assert!(sor_optimal_split(true, 3 * PX, &[a]).unwrap().filled_qty < 3 * PX);
+        // a fee-free venue keeps the full headroom; the notional cap alone still admits notional == cap
+        let mut z = venue(2, 100 * PX, 10 * PX, 0);
+        z.margin_headroom = 300 * PX;
+        assert_eq!(sor_optimal_split(true, 5 * PX, &[z]).unwrap().filled_qty, 3 * PX);
+        let mut c = venue(3, 100 * PX, 10 * PX, 5);
+        c.max_notional_cap = 300 * PX;
+        let r = sor_optimal_split(true, 5 * PX, &[c]).unwrap();
+        assert_eq!((r.fills[0].qty, r.fills[0].notional), (3 * PX, 300 * PX));
+        // u128::MAX headroom never overflows the ceiling
+        let mut m = venue(4, PX, PX, 9_999);
+        m.margin_headroom = u128::MAX;
+        assert_eq!(sor_optimal_split(true, PX, &[m]).unwrap().filled_qty, PX);
     }
 
     #[test]
@@ -1762,10 +1825,12 @@ mod tests {
             let r = sor_optimal_split(is_buy, total, &vs).unwrap();
             prop_assert_eq!(r.filled_qty + r.residual_qty, total);
             prop_assert_eq!(r.fills.iter().map(|f| f.qty).sum::<u128>(), r.filled_qty);
-            let cap_qty = |v: &SorVenue| mul_div_floor(v.max_notional_cap.min(v.margin_headroom), PX, v.best_px).unwrap_or(u128::MAX).min(v.depth_qty);
+            let head = |v: &SorVenue| mul_div_floor(v.margin_headroom, 10_000, 10_000 + v.taker_fee_bp as u128).unwrap();
+            let cap_qty = |v: &SorVenue| mul_div_floor(v.max_notional_cap.min(head(v)), PX, v.best_px).unwrap_or(u128::MAX).min(v.depth_qty);
             for (v, f) in vs.iter().zip(&r.fills) {
                 prop_assert!(f.qty <= cap_qty(v));
-                prop_assert!(f.notional <= v.max_notional_cap.min(v.margin_headroom));
+                prop_assert!(f.notional <= v.max_notional_cap);
+                prop_assert!(f.notional + f.fee <= v.margin_headroom, "notional + fee over the margin headroom");
                 prop_assert!(f.fee <= f.notional);
             }
             let key = |v: &SorVenue| mul_wide(v.best_px, if is_buy { 10_000 + v.taker_fee_bp as u128 } else { 10_000 - v.taker_fee_bp as u128 });
@@ -2194,7 +2259,7 @@ mod tests {
     fn contract_text_carries_every_rule() {
         assert_eq!(
             contract(),
-            "stage_kernels/1;SK_BPS_DENOM=10000;SK_PX_SCALE=100000000;SK_MICRO=1000000;SK_E18=1000000000000000000;\
+            "stage_kernels/2;SK_BPS_DENOM=10000;SK_PX_SCALE=100000000;SK_MICRO=1000000;SK_E18=1000000000000000000;\
              SK_Q96=79228162514264337593543950336;SK_MAX_VENUES=64;SK_MAX_INTENTS=4096;SK_MIN_OUTCOMES=2;SK_MAX_OUTCOMES=64;\
              SK_MAX_TROVES=1024;SK_CL_MAX_TICK=443636;SK_DAYS_PER_YEAR=365;SK_MAX_HORIZON_DAYS=36500;SK_ATOM_MAX_SOLVERS=10000;\
              SK_OPT_MAX_PRICE=1000000000000;SK_OPT_MAX_YEARS=100;SK_OPT_MAX_ABS_RATE=1;SK_OPT_MAX_SVI=100;SK_OPT_NCDF_HART_WEST=1;\
