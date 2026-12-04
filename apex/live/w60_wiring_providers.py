@@ -79,7 +79,8 @@ class PredictionPositionReader:
     polymarket: the CLOB's own balance of the outcome token (GET /balance-allowance, asset_type CONDITIONAL, 6-decimal base units),
     the token taken from the transport's configured PolymarketMarket. kalshi: GET /portfolio/positions narrowed to the ticker, every
     page until the cursor ends (pages exhausted: None); position > 0 is YES contracts, < 0 NO contracts; no row for the ticker after
-    a complete scan is a known 0. Both go through the transport's own client, credentials, lock and block_reason."""
+    a complete scan is a known 0. Both go through the transport's own client, credentials and block_reason; each request is signed
+    under the transport's lock and sent outside it, so a slow read never delays a send (an exit) on that transport."""
 
     def __init__(self, polymarket: Any = None, kalshi: Any = None) -> None:
         self.venues = {"polymarket": polymarket, "kalshi": kalshi}
@@ -102,12 +103,13 @@ class PredictionPositionReader:
             return None
         token = m.yes_token_id if outcome == "YES" else m.no_token_id
         query = urlencode([("asset_type", "CONDITIONAL"), ("token_id", token), ("signature_type", str(t.signature_type))])
-        with t._lock:
+        with t._lock:                                      # signed under the transport's lock ...
             headers = T.polymarket_l2_headers(address=t.address, api_key=t._api_key.reveal(), secret=t._api_secret.reveal(),
                                               passphrase=t._passphrase.reveal(), timestamp=int(t._clock_s()), method="GET",
                                               request_path=POLY_BALANCE_PATH)
-            status, doc = T._http_call(t._http, T.HttpRequest("GET", f"{t.base_url}{POLY_BALANCE_PATH}?{query}", POLY_BALANCE_PATH,
-                                                              headers))
+            req = T.HttpRequest("GET", f"{t.base_url}{POLY_BALANCE_PATH}?{query}", POLY_BALANCE_PATH, headers)
+            http = t._http
+        status, doc = T._http_call(http, req)              # ... sent outside it: a slow read never holds up a send (W62 A-14)
         bal = doc.get("balance") if status == 200 and isinstance(doc, Mapping) else None
         if isinstance(bal, int) and not isinstance(bal, bool):
             bal = str(bal)
@@ -116,24 +118,39 @@ class PredictionPositionReader:
         return Decimal(bal).scaleb(-6)                     # POLY_BASE_UNITS: outcome shares carry 6 decimals
 
     @staticmethod
+    def _kalshi_get(t: Any, path: str, query: Mapping[str, Any]) -> Tuple[int, Any]:
+        """KalshiRestTransport._request for a GET, split (W62 A-14): the request is signed under the transport's lock (its signer
+        and clock), the HTTP is done outside it, so paging a slow positions read never holds up a send. Same bytes, same
+        fail-closed statuses (5xx and the ambiguous ones raise); tests pin it against _request."""
+        with t._lock:
+            headers = T.kalshi_auth_headers(key_id=t._key_id.reveal(), timestamp_ms=int(t._clock_ms()), method="GET", path=path,
+                                            signer=t._signer)
+            full = path + ("?" + urlencode(list(query.items())) if query else "")
+            req = T.HttpRequest("GET", t.base_url + full, full, headers, b"")
+            http = t._http
+        status, doc = T._http_call(http, req)
+        if status >= 500 or status in T.AMBIGUOUS_HTTP_STATUSES:
+            raise T.TransportError(f"HTTP_{status}")
+        return status, doc
+
+    @staticmethod
     def _kalshi(t: Any, ticker: str, outcome: str) -> Optional[Decimal]:
         hits: List[Mapping[str, Any]] = []
         cursor: Optional[str] = None
-        with t._lock:
-            for _ in range(t.max_lookup_pages):
-                query: Dict[str, Any] = {"ticker": ticker, "limit": t.page_limit, **({"cursor": cursor} if cursor else {})}
-                status, doc = t._request("GET", KALSHI_POSITIONS_PATH, query=query)
-                rows = doc.get("market_positions") if isinstance(doc, Mapping) else None
-                if status != 200 or not isinstance(rows, list):
-                    return None
-                hits += [r for r in rows if isinstance(r, Mapping) and r.get("ticker") == ticker]
-                cursor = doc.get("cursor")
-                if not cursor:
-                    break
-                if not isinstance(cursor, str):
-                    return None
-            else:
-                return None                                # ran out of pages: unresolved, never "not there"
+        for _ in range(t.max_lookup_pages):
+            query: Dict[str, Any] = {"ticker": ticker, "limit": t.page_limit, **({"cursor": cursor} if cursor else {})}
+            status, doc = PredictionPositionReader._kalshi_get(t, KALSHI_POSITIONS_PATH, query)
+            rows = doc.get("market_positions") if isinstance(doc, Mapping) else None
+            if status != 200 or not isinstance(rows, list):
+                return None
+            hits += [r for r in rows if isinstance(r, Mapping) and r.get("ticker") == ticker]
+            cursor = doc.get("cursor")
+            if not cursor:
+                break
+            if not isinstance(cursor, str):
+                return None
+        else:
+            return None                                    # ran out of pages: unresolved, never "not there"
         if len(hits) > 1:
             return None
         if not hits:
