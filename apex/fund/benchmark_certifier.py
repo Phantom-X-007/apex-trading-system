@@ -43,11 +43,19 @@ EXECUTION_MODE_GUARD: str = "PAPER_SHADOW_ONLY"
 CERTIFICATION_SCHEMA_VERSION: str = "APEX_BENCHMARK_CERT_V1"
 CERTIFICATION_DOMAIN_TAG: str = "APEX_WAVE11_BENCHMARK_CERT_V1"
 PREVIEW_MODE_TAG: str = "OFFLINE_CERTIFICATION_PREVIEW"
+PREVIEW_SYNTHETIC_VERDICT: str = "PREVIEW_SYNTHETIC"  # W62 F7: synthetic inputs never print a certified verdict
+PREVIEW_SYNTHETIC_GRADE: str = "PREVIEW"
 
 ANNUALIZATION_PERIODS_CRYPTO: int = 365
 DEFAULT_FIRM_TRIALS: int = REGISTRY_TRIALS  # Matches apex/trials.py REGISTRY_TRIALS without external import
 DEFAULT_FIRM_SR_SD: float = 0.91  # Matches apex/hl_edge.py FIRM_SR_SD (GROUND_TRUTH.md §5)
 EULER_GAMMA: float = 0.5772156649015329
+# W62 F1/F7 statistical gates (the effective-N method is documented at compute_effective_trials)
+DSR_GATE: float = 0.90  # GROUND_TRUTH.md §5 PORTFOLIO_GATES: DSR > 0.90
+PBO_HARD_GATE: float = 0.50  # PBO above this is a hard fail (more likely overfit than not)
+HOLDOUT_SHARPE_GATE: float = 0.50  # GROUND_TRUTH.md §5: a holdout survives at Sharpe above 0.5
+EFFECTIVE_N_METHOD_RAW: str = "RAW_N_NO_FAMILY_CORRELATION"
+EFFECTIVE_N_METHOD_FAMILIES: str = "FAMILY_CLUSTERED_AVG_CORR_OR_EIGEN"
 
 DEFAULT_AUM_TIERS_USD: Tuple[float, ...] = (
     100_000.0,
@@ -384,6 +392,15 @@ class StrategyBenchmarkInput:
     purged_cv_embargo_verified: Optional[bool] = None
     holdout_sharpe: Optional[float] = None
     trade_count: int = 200
+    # W62 F1: measured family structure of the registered trials -> effective-N DSR (None: raw N gates).
+    trial_families: Optional[Mapping[str, Mapping[str, Any]]] = None
+    # W62 F7: the variants this strategy was selected from (aligned with `returns`, the selected one included):
+    # PBO is then COMPUTED here by CSCV instead of taken on the caller's word.
+    candidate_returns: Optional[Mapping[str, Sequence[float]]] = None
+    # W62 F7: forward paper-run Sharpe (GROUND_TRUTH §5: passing the gates earns a forward run, not capital).
+    forward_sharpe: Optional[float] = None
+    # W62 F7: synthetic / preview inputs never print a certified verdict.
+    is_synthetic_preview: bool = False
 
     # Pillar 8: OMS Kill-Switch & Reconciliation Safety
     live_order_path_verified: Optional[bool] = None
@@ -522,6 +539,24 @@ class StrategyBenchmarkInput:
             object.__setattr__(self, "sleeve_weights", clean_sw)
 
         object.__setattr__(self, "n_trials", _ensure_positive_int(self.n_trials, "n_trials"))
+        if self.trial_families is not None:
+            # Fail closed at construction: families must be well-formed and account for every registered trial.
+            compute_effective_trials(self.trial_families, n_trials_raw=self.n_trials)
+        if self.candidate_returns is not None:
+            if not isinstance(self.candidate_returns, Mapping) or len(self.candidate_returns) < 2:
+                raise ValueError("candidate_returns must map >= 2 candidate ids to return series")
+            clean_cand: Dict[str, Tuple[float, ...]] = {}
+            for k, seq in sorted(self.candidate_returns.items(), key=lambda kv: str(kv[0])):
+                vals = _ensure_finite_sequence(seq, f"candidate_returns[{k!r}]", min_len=8)
+                if len(vals) != len(self.returns):
+                    raise ValueError(f"candidate_returns[{k!r}] length {len(vals)} != len(returns) {len(self.returns)}")
+                clean_cand[str(k)] = vals
+            if self.returns not in clean_cand.values():
+                raise ValueError("candidate_returns must include the selected strategy's own return series")
+            object.__setattr__(self, "candidate_returns", clean_cand)
+        if self.forward_sharpe is not None:
+            object.__setattr__(self, "forward_sharpe", _ensure_finite_float(self.forward_sharpe, "forward_sharpe"))
+        object.__setattr__(self, "is_synthetic_preview", _ensure_bool(self.is_synthetic_preview, "is_synthetic_preview"))
         object.__setattr__(self, "firm_sr_sd", _ensure_non_negative_float(self.firm_sr_sd, "firm_sr_sd"))
         if self.pbo is not None:
             object.__setattr__(self, "pbo", _ensure_unit_interval(self.pbo, "pbo"))
@@ -779,6 +814,14 @@ class CertificationReport:
     warnings: Tuple[str, ...]
     high_sharpe_skepticism_triggered: bool
     certificate_sha256: str
+    # W62 F1/F7 statistical-gate evidence (defaults keep older positional constructions valid)
+    dsr_raw_n: Optional[float] = None
+    n_trials_raw: int = DEFAULT_FIRM_TRIALS
+    n_trials_effective: float = float(DEFAULT_FIRM_TRIALS)
+    effective_n_method: str = EFFECTIVE_N_METHOD_RAW
+    pbo_source: str = "NOT_SUPPLIED"
+    purged_cv_source: str = "NOT_SUPPLIED"
+    is_synthetic_preview: bool = False
 
     def to_payload_without_hash(self) -> Dict[str, Any]:
         return _sanitize_json(
@@ -812,6 +855,15 @@ class CertificationReport:
                 "conditional_cap_reasons": list(self.conditional_cap_reasons),
                 "warnings": list(self.warnings),
                 "high_sharpe_skepticism_triggered": bool(self.high_sharpe_skepticism_triggered),
+                "dsr_raw_n": None if self.dsr_raw_n is None else _clean_round(self.dsr_raw_n, 6),
+                "dsr_effective_n": _clean_round(self.dsr, 6),
+                "dsr_gate": DSR_GATE,
+                "n_trials_raw": int(self.n_trials_raw),
+                "n_trials_effective": _clean_round(self.n_trials_effective, 6),
+                "effective_n_method": self.effective_n_method,
+                "pbo_source": self.pbo_source,
+                "purged_cv_source": self.purged_cv_source,
+                "is_synthetic_preview": bool(self.is_synthetic_preview),
             }
         )
 
@@ -1010,41 +1062,71 @@ def compute_tail_metrics(
     )
 
 
+def _expected_max_sharpe_period(trials: float, sr_sd: float, ppy: int) -> float:
+    """E[max SR] across `trials` independent trials, per-period units (Bailey & Lopez de Prado 2014, eq. for SR_0).
+
+    `trials` may be a non-integer effective count (W62 F1): the formula only needs 1/N.
+    """
+    if trials <= 1.0 or sr_sd <= 0.0:
+        return 0.0
+    p1 = min(1.0 - 1e-15, max(1e-15, 1.0 - 1.0 / trials))
+    p2 = min(1.0 - 1e-15, max(1e-15, 1.0 - 1.0 / (trials * math.e)))
+    z1 = _STD_NORM.inv_cdf(p1)
+    z2 = _STD_NORM.inv_cdf(p2)
+    var_sr_period = (sr_sd * sr_sd) / float(ppy)
+    return math.sqrt(var_sr_period) * ((1.0 - EULER_GAMMA) * z1 + EULER_GAMMA * z2)
+
+
 def compute_psr_dsr(
     returns: Sequence[float],
     n_trials: int = DEFAULT_FIRM_TRIALS,
     firm_sr_sd: float = DEFAULT_FIRM_SR_SD,
     periods_per_year: int = ANNUALIZATION_PERIODS_CRYPTO,
+    *,
+    n_trials_effective: Optional[float] = None,
 ) -> Dict[str, float]:
-    """Compute Bailey & Lopez de Prado (2012, 2014) PSR and Deflated Sharpe Ratio (DSR)."""
+    """Compute Bailey & Lopez de Prado (2012, 2014) PSR and Deflated Sharpe Ratio (DSR).
+
+    Without `n_trials_effective` the output is exactly the pre-W62 dict (DSR deflated by the raw registry count).
+    With it (W62 F1), "dsr" / "expected_max_sharpe_*" are deflated by the effective number of independent
+    trials and the raw-N figures are kept beside them as "dsr_raw_n" / "expected_max_sharpe_ann_raw_n".
+    """
     clean = _ensure_finite_sequence(returns, "returns", min_len=1)
     trials = _ensure_positive_int(n_trials, "n_trials")
     sr_sd = _ensure_non_negative_float(firm_sr_sd, "firm_sr_sd")
     ppy = _ensure_positive_int(periods_per_year, "periods_per_year")
+    eff: Optional[float] = None
+    if n_trials_effective is not None:
+        eff = _ensure_finite_float(n_trials_effective, "n_trials_effective")
+        if eff < 1.0 or eff > float(trials) + 1e-9:
+            raise ValueError(f"n_trials_effective must be in [1, n_trials={trials}], got {eff!r}")
 
     n = len(clean)
     mean_r, std_r = _sample_mean_std(clean)
 
     # Expected max Sharpe across `trials` independent trials (per-period units)
-    if trials <= 1 or sr_sd <= 0.0:
-        sr0_period = 0.0
-    else:
-        p1 = min(1.0 - 1e-15, max(1e-15, 1.0 - 1.0 / trials))
-        p2 = min(1.0 - 1e-15, max(1e-15, 1.0 - 1.0 / (trials * math.e)))
-        z1 = _STD_NORM.inv_cdf(p1)
-        z2 = _STD_NORM.inv_cdf(p2)
-        var_sr_period = (sr_sd * sr_sd) / float(ppy)
-        sr0_period = math.sqrt(var_sr_period) * ((1.0 - EULER_GAMMA) * z1 + EULER_GAMMA * z2)
-
+    sr0_raw_period = _expected_max_sharpe_period(float(trials), sr_sd, ppy)
+    sr0_period = sr0_raw_period if eff is None else _expected_max_sharpe_period(eff, sr_sd, ppy)
     sr0_ann = sr0_period * math.sqrt(ppy)
 
+    def _with_effective(out: Dict[str, float], dsr_raw: float) -> Dict[str, float]:
+        if eff is None:
+            return out
+        out["dsr_raw_n"] = _clean_round(dsr_raw, 6)
+        out["dsr_effective_n"] = out["dsr"]
+        out["n_trials_raw"] = trials
+        out["n_trials_effective"] = _clean_round(eff, 6)
+        out["expected_max_sharpe_ann_raw_n"] = _clean_round(sr0_raw_period * math.sqrt(ppy), 6)
+        out["expected_max_sharpe_ann_effective_n"] = out["expected_max_sharpe_ann"]
+        return out
+
     if n < 10 or std_r <= _EPS:
-        return {
+        return _with_effective({
             "psr": 0.0,
             "dsr": 0.0,
             "expected_max_sharpe_period": _clean_round(sr0_period, 8),
             "expected_max_sharpe_ann": _clean_round(sr0_ann, 6),
-        }
+        }, 0.0)
 
     sr_period = mean_r / std_r
     skew, ex_kurt = _fisher_moments(clean, mean_r, std_r)
@@ -1057,12 +1139,128 @@ def compute_psr_dsr(
     dsr_z = ((sr_period - sr0_period) * scale) / denom
     psr = _STD_NORM.cdf(psr_z)
     dsr = _STD_NORM.cdf(dsr_z)
+    dsr_raw = _STD_NORM.cdf(((sr_period - sr0_raw_period) * scale) / denom)
 
-    return {
+    return _with_effective({
         "psr": _clean_round(psr, 6),
         "dsr": _clean_round(dsr, 6),
         "expected_max_sharpe_period": _clean_round(sr0_period, 8),
         "expected_max_sharpe_ann": _clean_round(sr0_ann, 6),
+    }, dsr_raw)
+
+
+# --------------------------------------------------------------------------- Effective number of independent trials (W62 F1)
+# Why: the firm registry counts every registered cluster as one trial (REGISTRY_TRIALS). Many clusters are
+# variants of the same family (trend, carry, fade, ...) whose results are strongly correlated, so treating all
+# of them as independent overstates the luck-max Sharpe: at N=320, sd 0.91 the E[max SR] is ~2.65/yr and a true
+# Sharpe of 2.0 over three years scores DSR ~0.13. The deflation must use the EFFECTIVE number of independent
+# trials, measured from the correlation of the trials' own results, cluster by cluster:
+#
+#   per family f with M_f trials (families are treated as mutually independent: the conservative direction,
+#   since any cross-family correlation would only lower the count further):
+#     (a) average pairwise correlation rho_f of the M_f trials' return series:
+#           N_f = rho_f + (1 - rho_f) * M_f
+#         Bailey & Lopez de Prado (2014), "The Deflated Sharpe Ratio: Correcting for Selection Bias, Backtest
+#         Overfitting and Non-Normality", J. Portfolio Management 40(5) (number of independent trials implied by
+#         an average correlation); a negative rho_f is floored at 0 (N_f = M_f, never above the raw count).
+#     (b) eigenvalues lambda_1..lambda_M of the family's M_f x M_f correlation matrix:
+#           N_f = 1 + (M_f - 1) * (1 - Var(lambda) / M_f)        (Var with ddof = 1)
+#         Nyholt (2004), "A simple correction for multiple testing for SNPs in linkage disequilibrium with each
+#         other", Am. J. Hum. Genet. 74(4): 765-769 (identity -> M_f, all-ones -> 1).
+#   N_eff = sum_f N_f, clamped to [number of families, N_raw]; the families must account for every registered
+#   trial (sum M_f == N_raw), so no trial can be dropped by leaving it out.
+#
+# Both DSRs are reported (raw N and effective N); the GROUND_TRUTH §5 gate (DSR > 0.90) reads the effective one,
+# and PBO, holdout and forward stay hard gates beside it. With no measured family correlation the effective count
+# IS the raw count (method RAW_N_NO_FAMILY_CORRELATION): the gate never relaxes on an assumption.
+
+
+def effective_trials_avg_corr(n_trials: int, avg_corr: float) -> float:
+    """N_eff = rho + (1 - rho) * M for M trials with average pairwise correlation rho (Bailey & Lopez de Prado 2014)."""
+    m = _ensure_positive_int(n_trials, "n_trials")
+    rho = _ensure_finite_float(avg_corr, "avg_corr")
+    if rho < -1.0 or rho > 1.0:
+        raise ValueError(f"avg_corr must be in [-1, 1], got {rho!r}")
+    rho = max(0.0, rho)  # anti-correlated trials are not counted as MORE than independent
+    return min(float(m), max(1.0, rho + (1.0 - rho) * m))
+
+
+def effective_trials_eigen(corr_matrix: Sequence[Sequence[float]]) -> float:
+    """Nyholt (2004) M_eff = 1 + (M - 1) * (1 - Var(lambda) / M) from the eigenvalues of a correlation matrix."""
+    m = len(corr_matrix)
+    if m == 0:
+        raise ValueError("corr_matrix must be non-empty")
+    for i in range(m):
+        if len(corr_matrix[i]) != m:
+            raise ValueError("corr_matrix must be square")
+        for j in range(m):
+            v = _ensure_finite_float(corr_matrix[i][j], f"corr_matrix[{i}][{j}]")
+            if v < -1.0 - 1e-9 or v > 1.0 + 1e-9:
+                raise ValueError(f"corr_matrix[{i}][{j}] must be in [-1, 1], got {v!r}")
+            if abs(v - _ensure_finite_float(corr_matrix[j][i], f"corr_matrix[{j}][{i}]")) > 1e-9:
+                raise ValueError("corr_matrix must be symmetric")
+        if abs(float(corr_matrix[i][i]) - 1.0) > 1e-9:
+            raise ValueError(f"corr_matrix[{i}][{i}] must be 1")
+    if m == 1:
+        return 1.0
+    eigenvalues, _ = _jacobi_eigen_symmetric(corr_matrix)
+    var_lam = statistics.variance(eigenvalues)
+    return min(float(m), max(1.0, 1.0 + (m - 1) * (1.0 - var_lam / m)))
+
+
+def compute_effective_trials(
+    trial_families: Mapping[str, Mapping[str, Any]],
+    *,
+    n_trials_raw: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Effective number of independent trials over registered trial families (see the block comment above).
+
+    trial_families: {family: {"trials": M_f, "avg_corr": rho_f}} or {family: {"corr_matrix": M_f x M_f}}.
+    When `n_trials_raw` is given the families must account for exactly that many trials.
+    """
+    if not isinstance(trial_families, Mapping) or not trial_families:
+        raise ValueError("trial_families must be a non-empty mapping")
+    rows: List[Dict[str, Any]] = []
+    total_m = 0
+    total_eff = 0.0
+    for fam in sorted(trial_families, key=str):
+        spec = trial_families[fam]
+        if not isinstance(fam, str) or not fam.strip():
+            raise ValueError(f"trial family name must be a non-empty string, got {fam!r}")
+        if not isinstance(spec, Mapping):
+            raise ValueError(f"trial_families[{fam!r}] must be a mapping")
+        has_corr = "corr_matrix" in spec
+        has_avg = "avg_corr" in spec
+        if has_corr == has_avg:
+            raise ValueError(f"trial_families[{fam!r}] needs exactly one of 'avg_corr' (with 'trials') or 'corr_matrix'")
+        if has_corr:
+            mat = spec["corr_matrix"]
+            if isinstance(mat, (str, bytes)) or not isinstance(mat, Sequence):
+                raise ValueError(f"trial_families[{fam!r}].corr_matrix must be a square matrix")
+            m_f = len(mat)
+            if "trials" in spec and _ensure_positive_int(spec["trials"], f"{fam}.trials") != m_f:
+                raise ValueError(f"trial_families[{fam!r}].trials disagrees with corr_matrix size {m_f}")
+            n_f = effective_trials_eigen(mat)
+            rows.append({"family": fam, "trials": m_f, "method": "nyholt_eigen", "n_effective": _clean_round(n_f, 6)})
+        else:
+            m_f = _ensure_positive_int(spec.get("trials"), f"{fam}.trials")
+            rho = _ensure_finite_float(spec["avg_corr"], f"{fam}.avg_corr")
+            n_f = effective_trials_avg_corr(m_f, rho)
+            rows.append({"family": fam, "trials": m_f, "method": "avg_pairwise_corr", "avg_corr": _clean_round(rho, 6),
+                         "n_effective": _clean_round(n_f, 6)})
+        total_m += m_f
+        total_eff += n_f
+    if n_trials_raw is not None:
+        raw = _ensure_positive_int(n_trials_raw, "n_trials_raw")
+        if total_m != raw:
+            raise ValueError(f"trial_families account for {total_m} trials but the registry holds {raw}: every trial must be in a family")
+    n_eff = min(float(total_m), max(float(len(rows)), total_eff))
+    return {
+        "method": EFFECTIVE_N_METHOD_FAMILIES,
+        "n_trials_raw": total_m,
+        "n_trials_effective": _clean_round(n_eff, 6),
+        "families": rows,
+        "formula": "sum_f N_f; N_f = rho+(1-rho)M (avg corr) or 1+(M-1)(1-Var(lambda)/M) (Nyholt eigen)",
     }
 
 
@@ -1478,7 +1676,18 @@ def check_causal_invariance(
     perturbation: float = 0.25,
     tol: float = 1e-12,
 ) -> bool:
-    """Verify modifying future observations [split_index:] leaves prefix outputs [:split_index] invariant."""
+    """Verify modifying future observations [split_index:] leaves prefix outputs [:split_index] invariant.
+
+    W62 F11: a single small upward shift of the future is not a test: a function that peeks at the SIGN of the
+    next move (``x[t+1] > x[t]``) is invariant to it and passed. The future is now replaced five ways and the
+    prefix must be bit-identical (within ``tol``) under every one:
+      1. the original small upward drift (``perturbation``),
+      2. a large downward shift (flips every forward sign and level comparison),
+      3. a large alternating-sign shock (flips the next-step direction at every future bar),
+      4. the future reversed in time,
+      5. the future removed (the function sees the prefix only; its first ``split_index`` outputs must agree).
+    A signal that reads any bar >= split_index through any monotone or sign transform fails at least one.
+    """
     clean = list(_ensure_finite_sequence(series, "series", min_len=2))
     if isinstance(split_index, bool) or not isinstance(split_index, int):
         raise ValueError(f"split_index must be int, got {split_index!r}")
@@ -1486,17 +1695,37 @@ def check_causal_invariance(
         raise ValueError(f"split_index must be in [1, {len(clean) - 1}], got {split_index}")
     pert = _ensure_finite_float(perturbation, "perturbation")
     eps = _ensure_non_negative_float(tol, "tol")
+    n = len(clean)
 
-    out_base = _ensure_finite_sequence(signal_fn(tuple(clean)), "signal_fn(base)", min_len=len(clean))
-    perturbed = list(clean)
-    for i in range(split_index, len(perturbed)):
-        perturbed[i] = perturbed[i] + pert * (1.0 + (i - split_index) * 0.1)
-    out_pert = _ensure_finite_sequence(signal_fn(tuple(perturbed)), "signal_fn(perturbed)", min_len=len(clean))
+    out_base = _ensure_finite_sequence(signal_fn(tuple(clean)), "signal_fn(base)", min_len=n)
+    if len(out_base) != n:
+        return False
 
-    if len(out_base) != len(clean) or len(out_pert) != len(clean):
+    big = 10.0 * (max(abs(v) for v in clean) + 1.0)
+    futures: List[List[float]] = []
+    futures.append([clean[i] + pert * (1.0 + (i - split_index) * 0.1) for i in range(split_index, n)])
+    futures.append([clean[i] - big * (1.0 + (i - split_index) * 0.1) for i in range(split_index, n)])
+    futures.append([clean[i] + (big if (i - split_index) % 2 == 0 else -big) for i in range(split_index, n)])
+    futures.append(list(reversed(clean[split_index:])))
+
+    for fut in futures:
+        perturbed = clean[:split_index] + fut
+        out_pert = _ensure_finite_sequence(signal_fn(tuple(perturbed)), "signal_fn(perturbed)", min_len=n)
+        if len(out_pert) != n:
+            return False
+        for i in range(split_index):
+            if abs(out_base[i] - out_pert[i]) > eps:
+                return False
+
+    # Truncation: the prefix alone must reproduce the prefix outputs.
+    try:
+        out_trunc = _ensure_finite_sequence(signal_fn(tuple(clean[:split_index])), "signal_fn(truncated)", min_len=split_index)
+    except (ValueError, IndexError, ZeroDivisionError):
+        return False
+    if len(out_trunc) != split_index:
         return False
     for i in range(split_index):
-        if abs(out_base[i] - out_pert[i]) > eps:
+        if abs(out_base[i] - out_trunc[i]) > eps:
             return False
     return True
 
@@ -1618,12 +1847,53 @@ def certify_strategy_or_stack(
 
     # Core analytics
     tail = compute_tail_metrics(inp.returns, periods_per_year=inp.periods_per_year)
+    # W62 F1: effective number of independent trials (raw N when no measured family correlation is supplied)
+    if inp.trial_families is not None:
+        eff_info = compute_effective_trials(inp.trial_families, n_trials_raw=inp.n_trials)
+        n_trials_eff = float(eff_info["n_trials_effective"])
+        eff_method = EFFECTIVE_N_METHOD_FAMILIES
+    else:
+        eff_info = None
+        n_trials_eff = float(inp.n_trials)
+        eff_method = EFFECTIVE_N_METHOD_RAW
     psr_dsr = compute_psr_dsr(
         inp.returns,
         n_trials=inp.n_trials,
         firm_sr_sd=inp.firm_sr_sd,
         periods_per_year=inp.periods_per_year,
+        n_trials_effective=n_trials_eff,
     )
+    # W62 F7: PBO computed by CSCV from the candidate set when supplied; otherwise it is only the caller's word.
+    pbo_val: Optional[float] = inp.pbo
+    pbo_source = "NOT_SUPPLIED" if inp.pbo is None else "CALLER_ATTESTED"
+    pbo_detail: Optional[Dict[str, Any]] = None
+    if inp.candidate_returns is not None:
+        cand_ids = sorted(inp.candidate_returns)
+        n_rows = len(inp.returns)
+        n_splits = 8 if n_rows >= 8 else 4
+        matrix = [[inp.candidate_returns[c][t] for c in cand_ids] for t in range(n_rows)]
+        pbo_detail = compute_decimal_cscv_pbo(matrix, n_splits=n_splits)
+        computed_pbo = float(pbo_detail["pbo"])
+        if inp.pbo is not None and abs(inp.pbo - computed_pbo) > 0.05:
+            warnings.append(f"Caller PBO {inp.pbo:.3f} disagrees with computed CSCV PBO {computed_pbo:.3f}; computed value used")
+        pbo_val = computed_pbo
+        pbo_source = "COMPUTED_CSCV"
+    # W62 F7: purged walk-forward computed from the returns themselves when long enough; it overrides the attestation.
+    purged_cv_ok: Optional[bool] = inp.purged_cv_embargo_verified
+    purged_cv_source = "NOT_SUPPLIED" if inp.purged_cv_embargo_verified is None else "CALLER_ATTESTED"
+    purged_cv_detail: Optional[Dict[str, Any]] = None
+    if len(inp.returns) >= 60:
+        try:
+            purged_cv_detail = compute_decimal_purged_walk_forward(
+                inp.returns, n_splits=5, embargo=max(2, len(inp.returns) // 100), periods_per_year=inp.periods_per_year,
+            )
+        except ValueError:
+            purged_cv_detail = None
+        if purged_cv_detail is not None:
+            purged_cv_ok = bool(
+                purged_cv_detail["mean_oos_ann_sharpe"] > 0 and purged_cv_detail["positive_fold_ratio"] >= Decimal("0.6")
+            )
+            purged_cv_source = "COMPUTED_PURGED_WALK_FORWARD"
     cap_res = compute_aum_capacity_curve(inp)
     stress_res = run_cost_multiplier_stress(inp)
 
@@ -1982,7 +2252,7 @@ def certify_strategy_or_stack(
         + _linear_scale(dsr_val, 0.90, 0.95, 0.0, 5.0)
     )
     p7_unverified = False
-    if inp.pbo is None:
+    if pbo_val is None:
         pbo_pts = 15.0
         p7_cond_cap = True
         p7_unverified = True
@@ -1991,12 +2261,24 @@ def certify_strategy_or_stack(
         conditional_cap_reasons.append(msg)
     else:
         pbo_pts = (
-            _linear_scale(inp.pbo, 0.60, 0.25, 0.0, 24.0)
-            + _linear_scale(inp.pbo, 0.25, 0.10, 0.0, 6.0)
+            _linear_scale(pbo_val, 0.60, 0.25, 0.0, 24.0)
+            + _linear_scale(pbo_val, 0.25, 0.10, 0.0, 6.0)
         )
-    if inp.purged_cv_embargo_verified is True:
+        if pbo_source == "CALLER_ATTESTED":
+            p7_cond_cap = True
+            p7_unverified = True
+            msg = "UNVERIFIED_ATTESTATION: pbo is caller-supplied, not computed (supply candidate_returns for CSCV)"
+            p7_findings.append(msg)
+            conditional_cap_reasons.append(msg)
+    if purged_cv_ok is True:
         cv_pts = 15.0
-    elif inp.purged_cv_embargo_verified is None:
+        if purged_cv_source == "CALLER_ATTESTED":
+            p7_cond_cap = True
+            p7_unverified = True
+            msg = "UNVERIFIED_ATTESTATION: purged CV is caller-attested, not computed (< 60 bars)"
+            p7_findings.append(msg)
+            conditional_cap_reasons.append(msg)
+    elif purged_cv_ok is None:
         cv_pts = 7.5
         p7_cond_cap = True
         p7_unverified = True
@@ -2009,11 +2291,47 @@ def certify_strategy_or_stack(
 
     if inp.holdout_sharpe is not None:
         hold_pts = _linear_scale(inp.holdout_sharpe, 0.0, 0.50, 0.0, 10.0)
-        if inp.holdout_sharpe < 0.50:
-            p7_findings.append(f"Holdout Sharpe ({inp.holdout_sharpe:.3f}) below 0.50 APEX holdout survival bar")
+        if inp.holdout_sharpe < HOLDOUT_SHARPE_GATE:
+            p7_hard_fail = True
+            msg = f"Holdout Sharpe ({inp.holdout_sharpe:.3f}) below the {HOLDOUT_SHARPE_GATE:.2f} holdout survival gate (GROUND_TRUTH.md §5)"
+            p7_findings.append(msg)
+            hard_fail_reasons.append(msg)
     else:
         hold_pts = 0.0
-        p7_findings.append("Out-of-sample holdout Sharpe not supplied")
+        p7_cond_cap = True
+        msg = "UNVERIFIED_ATTESTATION: out-of-sample holdout Sharpe not supplied"
+        p7_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+
+    # Forward paper run (GROUND_TRUTH §5: a gate pass earns a forward run; the run itself is a hard gate)
+    if inp.forward_sharpe is not None:
+        if inp.forward_sharpe <= 0.0:
+            p7_hard_fail = True
+            msg = f"Forward paper-run Sharpe ({inp.forward_sharpe:.3f}) is not positive"
+            p7_findings.append(msg)
+            hard_fail_reasons.append(msg)
+    else:
+        p7_cond_cap = True
+        msg = "UNVERIFIED_ATTESTATION: forward paper-run Sharpe not supplied (gates earn a forward run, not capital)"
+        p7_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+
+    if pbo_val is not None and pbo_val > PBO_HARD_GATE:
+        p7_hard_fail = True
+        msg = f"PBO={pbo_val:.3f} > {PBO_HARD_GATE:.2f} ({pbo_source}): the selection is more likely overfit than not"
+        p7_findings.append(msg)
+        hard_fail_reasons.append(msg)
+
+    # DSR gate (GROUND_TRUTH §5 PORTFOLIO_GATES): below the gate FAILS, it does not merely cap the grade (W62 F7).
+    if dsr_val < DSR_GATE:
+        p7_hard_fail = True
+        raw_lbl = "" if psr_dsr.get("dsr_raw_n") is None else f"; raw-N DSR={psr_dsr['dsr_raw_n']:.3f} at N={inp.n_trials}"
+        msg = (
+            f"DSR={dsr_val:.3f} at effective N={n_trials_eff:.2f} ({eff_method}){raw_lbl} "
+            f"below the {DSR_GATE:.2f} gate (GROUND_TRUTH.md §5)"
+        )
+        p7_findings.append(msg)
+        hard_fail_reasons.append(msg)
 
     trades_pts = _linear_scale(float(inp.trade_count), 0.0, 100.0, 0.0, 10.0)
     if inp.trade_count < 100:
@@ -2024,17 +2342,17 @@ def certify_strategy_or_stack(
     # High-Sharpe-Is-A-Bug institutional skepticism rule (GROUND_TRUTH.md §6.3)
     if stress_1x.net_sharpe >= 3.0:
         unproven_reasons: List[str] = []
-        if dsr_val < 0.90:
-            unproven_reasons.append(f"DSR={dsr_val:.3f} < 0.90")
-        if inp.pbo is None:
+        if dsr_val < DSR_GATE:
+            unproven_reasons.append(f"DSR={dsr_val:.3f} < {DSR_GATE:.2f}")
+        if pbo_val is None:
             unproven_reasons.append("PBO unverified")
-        elif inp.pbo > 0.25:
-            unproven_reasons.append(f"PBO={inp.pbo:.3f} > 0.25")
+        elif pbo_val > 0.25:
+            unproven_reasons.append(f"PBO={pbo_val:.3f} > 0.25")
         if stress_2x.net_sharpe < 1.0:
             unproven_reasons.append(f"2x-cost Sharpe={stress_2x.net_sharpe:.3f} < 1.0")
-        if inp.purged_cv_embargo_verified is not True:
+        if purged_cv_ok is not True:
             unproven_reasons.append("purged CV unverified")
-        if inp.holdout_sharpe is None or inp.holdout_sharpe < 0.50:
+        if inp.holdout_sharpe is None or inp.holdout_sharpe < HOLDOUT_SHARPE_GATE:
             unproven_reasons.append("holdout Sharpe unverified or < 0.50")
 
         if unproven_reasons:
@@ -2046,20 +2364,14 @@ def certify_strategy_or_stack(
                 f"without full anti-overfit proof: {detail})"
             )
             p7_findings.append(msg)
-            if dsr_val < 0.50 or (inp.pbo is not None and inp.pbo > 0.50):
+            if dsr_val < 0.50 or (pbo_val is not None and pbo_val > PBO_HARD_GATE):
                 p7_hard_fail = True
                 hard_fail_reasons.append(msg)
             else:
                 p7_cond_cap = True
                 conditional_cap_reasons.append(msg)
 
-    if not p7_hard_fail and (dsr_val < 0.50 or (inp.pbo is not None and inp.pbo > 0.50)):
-        p7_cond_cap = True
-        pbo_lbl = "unverified" if inp.pbo is None else f"{inp.pbo:.3f}"
-        msg = f"Statistical overfit risk: DSR={dsr_val:.3f} (N={inp.n_trials}), PBO={pbo_lbl}"
-        p7_findings.append(msg)
-        conditional_cap_reasons.append(msg)
-    elif p7_unverified and not p7_hard_fail and not high_sharpe_skepticism:
+    if p7_unverified and not p7_hard_fail and not high_sharpe_skepticism:
         p7_score = min(max(p7_score, 55.0), 68.0)
 
     p7 = _build_pillar(
@@ -2070,12 +2382,25 @@ def certify_strategy_or_stack(
         metrics={
             "psr": psr_val,
             "dsr": dsr_val,
+            "dsr_effective_n": dsr_val,
+            "dsr_raw_n": psr_dsr.get("dsr_raw_n"),
+            "dsr_gate": DSR_GATE,
             "n_trials": inp.n_trials,
+            "n_trials_effective": n_trials_eff,
+            "effective_n_method": eff_method,
+            "effective_n_families": None if eff_info is None else eff_info["families"],
             "firm_sr_sd": inp.firm_sr_sd,
             "expected_max_sharpe_ann": exp_max_sr_ann,
-            "pbo": inp.pbo,
-            "purged_cv_embargo_verified": inp.purged_cv_embargo_verified,
+            "expected_max_sharpe_ann_raw_n": psr_dsr.get("expected_max_sharpe_ann_raw_n"),
+            "pbo": pbo_val,
+            "pbo_source": pbo_source,
+            "pbo_cscv": None if pbo_detail is None else {k: v for k, v in pbo_detail.items()},
+            "purged_cv_embargo_verified": purged_cv_ok,
+            "purged_cv_source": purged_cv_source,
+            "purged_cv_mean_oos_ann_sharpe": None if purged_cv_detail is None else purged_cv_detail["mean_oos_ann_sharpe"],
+            "purged_cv_positive_fold_ratio": None if purged_cv_detail is None else purged_cv_detail["positive_fold_ratio"],
             "holdout_sharpe": inp.holdout_sharpe,
+            "forward_sharpe": inp.forward_sharpe,
             "trade_count": inp.trade_count,
             "high_sharpe_skepticism_triggered": high_sharpe_skepticism,
         },
@@ -2353,6 +2678,12 @@ def certify_strategy_or_stack(
             verdict = "FAIL"
         grade = _score_grade(composite_score, capped_conditional=(verdict == "CONDITIONAL"))
 
+    # W62 F7: a synthetic / preview input never prints a certified (or any graded) verdict.
+    if inp.is_synthetic_preview:
+        verdict = PREVIEW_SYNTHETIC_VERDICT
+        grade = PREVIEW_SYNTHETIC_GRADE
+        warnings.append("PREVIEW_SYNTHETIC: simulated returns; no verdict or grade is issued on synthetic input")
+
     # Build unsealed report payload -> compute deterministic SHA-256 fingerprint -> return sealed report
     unsealed = CertificationReport(
         schema_version=CERTIFICATION_SCHEMA_VERSION,
@@ -2368,7 +2699,7 @@ def certify_strategy_or_stack(
         psr=psr_val,
         dsr=dsr_val,
         expected_max_sharpe_ann=exp_max_sr_ann,
-        pbo=inp.pbo,
+        pbo=pbo_val,
         effective_num_bets=_clean_round(enb_val, 6),
         max_pairwise_corr=_clean_round(max_corr_val, 6),
         capacity_curve=cap_res.points,
@@ -2385,6 +2716,13 @@ def certify_strategy_or_stack(
         warnings=tuple(warnings),
         high_sharpe_skepticism_triggered=high_sharpe_skepticism,
         certificate_sha256="",
+        dsr_raw_n=psr_dsr.get("dsr_raw_n"),
+        n_trials_raw=inp.n_trials,
+        n_trials_effective=n_trials_eff,
+        effective_n_method=eff_method,
+        pbo_source=pbo_source,
+        purged_cv_source=purged_cv_source,
+        is_synthetic_preview=inp.is_synthetic_preview,
     )
     fingerprint = compute_certificate_fingerprint(unsealed.to_payload_without_hash())
     return CertificationReport(
@@ -2418,6 +2756,13 @@ def certify_strategy_or_stack(
         warnings=unsealed.warnings,
         high_sharpe_skepticism_triggered=unsealed.high_sharpe_skepticism_triggered,
         certificate_sha256=fingerprint,
+        dsr_raw_n=unsealed.dsr_raw_n,
+        n_trials_raw=unsealed.n_trials_raw,
+        n_trials_effective=unsealed.n_trials_effective,
+        effective_n_method=unsealed.effective_n_method,
+        pbo_source=unsealed.pbo_source,
+        purged_cv_source=unsealed.purged_cv_source,
+        is_synthetic_preview=unsealed.is_synthetic_preview,
     )
 
 
@@ -2472,25 +2817,9 @@ def _deterministic_preview_returns(
 def _flagship_preview_inputs(as_of_utc: str) -> Tuple[StrategyBenchmarkInput, ...]:
     """Construct honest, transparently simulated offline preview profiles for APEX's 5 flagship stacks."""
     n_bars = 730  # 2 full UTC crypto calendar years
-    preview_attestations: Dict[str, bool] = {
-        "lookahead_shuffle_passed": True,
-        "future_perturbation_passed": True,
-        "arrival_latency_modeled": True,
-        "no_mid_fills_verified": True,
-        "purged_cv_embargo_verified": True,
-        "live_order_path_verified": True,
-        "idempotent_cloid_verified": True,
-        "reconciliation_verified": True,
-        "kill_switch_verified": True,
-        "reductions_never_blocked": True,
-        "paper_live_separation_verified": True,
-        "nan_inf_guard_verified": True,
-        "closed_bar_only_verified": True,
-        "schema_hash_verified": True,
-        "hash_chain_ledger_verified": True,
-        "deterministic_replay_verified": True,
-        "registry_trial_logged": True,
-    }
+    # W62 F7: a synthetic preview attests nothing (every attestation used to read True) and is flagged so the
+    # certifier never prints a certified verdict or grade for it.
+    preview_attestations: Dict[str, Any] = {"is_synthetic_preview": True}
 
     hl_core_inp = StrategyBenchmarkInput(
         strategy_id="hl_core",
