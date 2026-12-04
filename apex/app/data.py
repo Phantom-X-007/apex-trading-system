@@ -11062,7 +11062,7 @@ def doc(name: str) -> dict:
 # the UI never hands this payload to the APEX TERMINAL edition, and nothing here carries a path, address, URL or secret.
 FRONTIER_ENGINES_V22_1_SCHEMA = "apex.frontier_engines_v22_1.v1"
 # The roll-up keeps its v22.1 key and schema (backward compatible); "version" is the Control Center release that built it.
-FRONTIER_ENGINES_V22_1_VERSION = "26.5.0"
+FRONTIER_ENGINES_V22_1_VERSION = "26.6.0"
 # (key, file, schema, wave, label, evidence class) in refresh-stage order (27..39).
 _FRONTIER_ENGINE_SNAPSHOTS: Tuple[Tuple[str, str, str, str, str, str], ...] = (
     ("atomic_flash_loan_engine", "atomic_flash_loan_engine.json", "apex.atomic_flash_loan_engine.v1", "36-A",

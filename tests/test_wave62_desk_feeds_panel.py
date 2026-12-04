@@ -1,4 +1,4 @@
-"""Wave 62 A17 (Pure Lane A, v26.5.0 / apex-shell-v26-5): Risk > Liquidation and rate desks, a read-only panel group over the five #543 feeds.
+"""Wave 62 A17 (Pure Lane A, v26.6.0 / apex-shell-v26-6): Risk > Liquidation and rate desks, a read-only panel group over the five #543 feeds.
 
 GET /api/desk/{o4_alert, o2_liq_map_engine, o1_liquidation_shadow, o3_oracle_lag, r1_rate_map} answer the #530 envelope (status
 OK/UNKNOWN, reason, age_s, stale_after_s, source; owner_detail dropped for viewers). desk_feeds_viz.js draws one card per desk (O4, O2,
@@ -194,15 +194,15 @@ def _opts(viewer: bool = False) -> dict:
 
 # ------------------------------------------------------------------ 1. Lockstep, syntax, CSP, read-only, registration, audit, lane
 def test_wave62_lockstep_syntax_csp_registration_audit_and_lane_a():
-    assert V.VERSION == "26.5.0" and V.SHELL == "apex-shell-v26-5"
+    assert V.VERSION == "26.6.0" and V.SHELL == "apex-shell-v26-6"
     sw = SW_JS.read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v26-5";' in sw
+    assert 'const SHELL = "apex-shell-v26-6";' in sw
     assert NODE is not None, "Node.js is required for JS syntax verification"
     for js in (SW_JS, DESK_JS, APP_JS):
         r = subprocess.run([NODE, "--check", str(js)], capture_output=True, text=True, timeout=30)
         assert r.returncode == 0, f"node --check failed on {js.name}: {r.stderr}"
     desk = DESK_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "26.5.0";' in desk and b"\r" not in DESK_JS.read_bytes()
+    assert 'const VERSION = "26.6.0";' in desk and b"\r" not in DESK_JS.read_bytes()
     for txt in (desk, APP_CSS.read_text(encoding="utf-8")):
         assert "http://" not in txt.lower() and "https://" not in txt.lower()
         assert "eval(" not in txt and "new Function" not in txt

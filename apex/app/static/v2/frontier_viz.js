@@ -2793,6 +2793,8 @@
     const role = m ? String(m.getAttribute("content") || "").toLowerCase() : "";
     if (role !== "owner") return false;
     if (document.body && (document.body.classList.contains("viewer") || document.body.classList.contains("investor-preview"))) return false;
+    const pv = document.querySelector('meta[name="apex-preview"]');            // W63 E2: the server-marked owner preview
+    if (pv && String(pv.getAttribute("content") || "").toLowerCase() === "investor") return false;
     try {
       if (typeof sessionStorage !== "undefined" && sessionStorage.getItem("apexPreview") === "investor") return false;
     } catch (_) {}
@@ -4926,7 +4928,7 @@
 
   /* ------------------------------------------------------------------ Public Export */
   const ApexFrontier = Object.freeze({
-    version: "26.5.0",
+    version: "26.6.0",
     SLEEVE_DIRECTORY: SLEEVE_DIRECTORY,
     esc: esc,
     escapeHtml: esc,

@@ -13,8 +13,37 @@
 const meta = (n) => (document.querySelector(`meta[name="${n}"]`) || {}).content || "";
 const TOKEN = meta("apex-token");
 const ROLE = meta("apex-role") || "owner";
-const IS_PREVIEW = ROLE === "owner" && (() => { try { return typeof sessionStorage !== "undefined" && sessionStorage.getItem("apexPreview") === "investor"; } catch (_) { return false; } })();
+// W63 E2: the server marks the owner's page in preview mode (?preview=investor, or a team link opened in the owner's browser) with
+// <meta name="apex-preview" content="investor">; the in-app "Preview Investor View" button keeps using sessionStorage. Owner only.
+const IS_PREVIEW = ROLE === "owner" && (meta("apex-preview") === "investor" || (() => { try { return typeof sessionStorage !== "undefined" && sessionStorage.getItem("apexPreview") === "investor"; } catch (_) { return false; } })());
 const VIEWER = ROLE === "viewer" || IS_PREVIEW, WHO = IS_PREVIEW ? "Investor preview" : meta("apex-who");
+// A risk reduction: HALT or FLATTEN switched on, or mainnet disarmed (server.py _risk_reduction). In the owner's investor preview these
+// stay reachable and are sent with the owner's authority (no X-APEX-View-As): a preview never blocks the kill switch (AGENTS.md).
+const isRiskReduction = (action, params) => action === "mainnet.disarm" || (/^(mainnet|runner)\.(halt|flatten)$/.test(action) && !!params && params.value === true);
+const KILL_IN_PREVIEW = (action, params) => IS_PREVIEW && isRiskReduction(action, params);
+// W63 E8: a link opens the page as /?t=<token> (on a phone the server keeps it, on the PC it redirects). Once the page is loaded the
+// token lives in the page and the cookie, so take it out of the address bar, the history entry and anything shared from this tab
+// (history.replaceState on the current entry, so Back does not bring the token back either).
+function stripLinkToken(loc, hist) {
+  try {
+    if (!loc || !hist || typeof hist.replaceState !== "function") return false;
+    const u = new URL(loc.href);
+    if (!u.searchParams.has("t")) return false;
+    u.searchParams.delete("t");
+    hist.replaceState(hist.state, "", u.pathname + u.search + u.hash);
+    return true;
+  } catch (_) { return false; }
+}
+if (typeof location !== "undefined" && typeof history !== "undefined") stripLinkToken(location, history);
+// The address to leave the investor preview for: this page without ?preview / ?view_as (and never a token), or null when it has none.
+function previewExitUrl(href) {
+  try {
+    const u = new URL(href);
+    if (!u.searchParams.has("preview") && !u.searchParams.has("view_as")) return null;
+    for (const k of ["preview", "view_as", "t"]) u.searchParams.delete(k);
+    return u.pathname + u.search + u.hash;
+  } catch (_) { return null; }
+}
 // Wave 57: Honor server-injected licensed-seat bootstrap lock (<meta name="apex-edition-lock" content="terminal">
 // and <body data-edition-lock="terminal">) BEFORE first render, cache hydration, or any internal API fetch.
 const EDITION_LOCK = (() => {
@@ -32,6 +61,35 @@ const $$ = (s, el = document) => Array.from(el.querySelectorAll(s));
 const view = $("#view");
 if (VIEWER) document.body.classList.add("viewer");
 if (IS_PREVIEW) document.body.classList.add("investor-preview");
+// W63 E2: in the owner's investor preview a banner over every page says so, keeps Exit one tap away, and says the kill switch still works.
+function previewBanner(doc) {
+  try {
+    return previewBannerEl(doc);
+  } catch (_) { return null; }                            // a missing banner never stops the page (or its HALT) from loading
+}
+function previewBannerEl(doc) {
+  const main = doc && typeof doc.querySelector === "function" ? doc.querySelector(".main") : null;
+  if (!main || typeof doc.getElementById !== "function" || typeof doc.createElement !== "function" || doc.getElementById("preview-banner")) return null;
+  const el = doc.createElement("div");
+  el.id = "preview-banner";
+  el.className = "preview-banner";
+  el.setAttribute("role", "status");
+  const txt = doc.createElement("span");
+  txt.className = "pb-text";
+  const b = doc.createElement("b");
+  b.textContent = "Investor preview";
+  txt.appendChild(b);
+  txt.appendChild(doc.createTextNode(" · what a team link sees. Your owner session is unchanged; HALT and FLATTEN still work."));
+  const btn = doc.createElement("button");
+  btn.className = "ghost small";
+  btn.setAttribute("data-exit-preview", "1");
+  btn.textContent = "Exit preview";
+  el.appendChild(txt);
+  el.appendChild(btn);
+  main.insertBefore(el, main.firstChild);
+  return el;
+}
+if (IS_PREVIEW && typeof document !== "undefined") previewBanner(document);
 if (EDITION_LOCKED_TERMINAL && typeof document !== "undefined" && document.body) {
   if (document.body.dataset) document.body.dataset.edition = "terminal";
   if (document.body.hasAttribute && document.body.hasAttribute("data-at-env")) document.body.removeAttribute("data-at-env");
@@ -239,9 +297,16 @@ async function api(path, params) {
 }
 async function post(path, body) {                         // never the edition header: a control or risk reduction is never downgraded
   const hdrs = { "X-APEX-Token": TOKEN, "Content-Type": "application/json" };
-  if (typeof IS_PREVIEW !== "undefined" && IS_PREVIEW) hdrs["X-APEX-View-As"] = "viewer";
+  if (typeof IS_PREVIEW !== "undefined" && IS_PREVIEW && !POST_AS_OWNER) hdrs["X-APEX-View-As"] = "viewer";
   const r = await fetch(path, { method: "POST", headers: hdrs, body: JSON.stringify(body) });
   return r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
+}
+// W63 E2: a risk reduction sent from the owner's investor preview goes as the owner's, without X-APEX-View-As (a preview POST is
+// otherwise read-only). Set only by sendControl() around one call: post() reads it before its first await, so it never leaks.
+let POST_AS_OWNER = false;
+function sendControl(body, asOwner) {
+  POST_AS_OWNER = !!asOwner;
+  try { return post("/api/control", body); } finally { POST_AS_OWNER = false; }
 }
 function load(path, params) {
   syncWireEdition();
@@ -439,8 +504,22 @@ function recheckSafetyStatus() {
     if (!wireIsTerminal()) load(p);
   }
 }
+// W63 (audit E4 follow-up): a risk reduction whose connection was reset (fetch rejects: no answer was read) is sent once more after a
+// short pause. HALT/FLATTEN on and disarm are idempotent switch files, so a second send of one that did land changes nothing. Only a
+// transport failure is retried; an HTTP answer (even a 5xx) is reported as it is. Any other control is never resent.
+const RISK_RETRY_DELAY_MS = 400;
+async function postControl(body, riskReduction, sleep) {
+  const asOwner = riskReduction && IS_PREVIEW;
+  try {
+    return await sendControl(body, asOwner);
+  } catch (err) {
+    if (!riskReduction) throw err;
+    await (sleep || ((ms) => new Promise((r) => setTimeout(r, ms))))(RISK_RETRY_DELAY_MS);
+    return await sendControl(body, asOwner);
+  }
+}
 async function control(action, params) {
-  if (VIEWER) { toast("View only", "This link can look but not change anything.", true); return { ok: false }; }
+  if (VIEWER && !KILL_IN_PREVIEW(action, params)) { toast("View only", "This link can look but not change anything.", true); return { ok: false }; }
   if (!V2_ACTIONS.includes(action)) { toast("Not available here", "Use the classic view for this control.", true); return { ok: false }; }
   const d = { ...describe(action, params), real: /^mainnet\.(arm|approve|flatten|halt)$/.test(action) };
   const isSafetyAction = /^(mainnet|runner)\.(halt|flatten)$/.test(action);
@@ -451,7 +530,7 @@ async function control(action, params) {
   if (phrase) clean.confirm = typed;
   let res;
   try {
-    res = await post("/api/control", { action, params: clean });
+    res = await postControl({ action, params: clean }, isRiskReduction(action, clean));
   } catch (err) {
     const errMsg = (err && err.message) ? err.message : String(err || "network error");
     if (isSafetyAction) {
@@ -482,7 +561,7 @@ async function control(action, params) {
   return res || { ok: false, error: "empty response" };
 }
 // A control button, or nothing: never for a view-only link, never in the licensed APEX TERMINAL edition (Wave 39-C IP firewall).
-const act = (action, params, label, cls = "ghost", extra = "") => VIEWER || UI.edition === "terminal" || !V2_ACTIONS.includes(action) ? "" : `<button class="${cls}" data-act="${action}" data-params='${esc(JSON.stringify(params))}' ${extra}>${label}</button>`;
+const act = (action, params, label, cls = "ghost", extra = "") => (VIEWER && !KILL_IN_PREVIEW(action, params)) || UI.edition === "terminal" || !V2_ACTIONS.includes(action) ? "" : `<button class="${cls}" data-act="${action}" data-params='${esc(JSON.stringify(params))}' ${extra}>${label}</button>`;
 // Toasts of one kind fold into one (2026-11-21: three "Status check" toasts stacked over Markets on the PC): the newest message and a
 // count, and its time to go starts again; a tap dismisses it. At most three kinds show at once. live.js sends its toasts through this one.
 function toast(title, msg, bad) {
@@ -972,7 +1051,7 @@ function haltTarget() {                                   // which HALT the swit
 }
 function haltButton(cls) {
   const h = haltTarget();
-  if (!h || VIEWER || UI.edition === "terminal") return "";
+  if (!h || (VIEWER && !IS_PREVIEW) || UI.edition === "terminal") return "";   // W63 E2: the owner's preview keeps its HALT
   const what = h.action === "mainnet.halt" ? "no new orders, reductions still go" : "no orders at all from this runner, its own limit flattens still fire";   // audit A5: a runner's HALT holds every order
   const stale = h.cached ? " (saved copy)" : "";
   // Audit A8: top button is never a blind toggle that lifts HALT on a stray tap; lifting lives on Risk (with typed phrase on mainnet).
@@ -1714,7 +1793,7 @@ PAGES.home = {
     if (R && R.tab === "cockpit") return pageExplainerHtml("home") + cockpitHtml();
     if (R && R.tab === "accounts") return pageExplainerHtml("home") + accountsHtml();
     if (R && R.tab === "neural") {
-      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v26.5.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
+      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v26.6.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
     }
     const A = acc();
     let acctSnap;
@@ -2202,7 +2281,7 @@ PAGES.risk = {
     prot.push(clockProt(a2, a2m));
     // stop everything
     const h = haltTarget();
-    const stopAll = VIEWER ? '<div class="muted small">View-only link: no controls.</div>' : h ? `<div class="toolbar">${act(h.action, h.params, h.on ? "Lift HALT" : h.action === "mainnet.halt" ? "HALT: reductions only" : "HALT: no orders", `halt ${h.on ? "on" : ""}`)}${act(h.fl.action, h.fl.params, h.fl.on ? "Lift FLATTEN" : "FLATTEN: close everything", h.fl.on ? "danger on" : "danger solid")}</div>
+    const stopAll = VIEWER && !IS_PREVIEW ? '<div class="muted small">View-only link: no controls.</div>' : h ? `<div class="toolbar">${act(h.action, h.params, h.on ? "Lift HALT" : h.action === "mainnet.halt" ? "HALT: reductions only" : "HALT: no orders", `halt ${h.on ? "on" : ""}`)}${act(h.fl.action, h.fl.params, h.fl.on ? "Lift FLATTEN" : "FLATTEN: close everything", h.fl.on ? "danger on" : "danger solid")}</div>
       <span class="small muted">For ${esc(UI.money === "live" ? "the mainnet copy" : runnerLabel(h.name || ""))}. Each asks you first; Flatten asks you to type a phrase. ${h.unknown ? pill(h.err ? "Status unavailable (" + h.err + ") · one-way HALT stays ready" : "Status unverified · one-way HALT stays ready", "bad") : ""} ${UI.haltUnconfirmed && UI.haltUnconfirmed.action === h.action ? pill("Last HALT UNCONFIRMED · retry available", "bad") : ""} ${h.on ? pill("HALT is on", "warn") : ""} ${h.fl.on ? pill("FLATTEN is on", "bad") : ""}</span>`
       : `<div class="muted small">Reading which runner this money trades…</div>`;
     const activeFlags = (o.flags || []).filter((f) => UI.money === "testnet" || !/testnet/i.test(String((f && f.runner) || "")));
@@ -6065,7 +6144,7 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
-  // Wave 27–61 v26.5.0 Liquid-Glass Atelier, Wave 60 Live Stack Status, Stage 1 Live MEV Fleet, Paper + Live Mainnet Only, 7 Live Rails, Data Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
+  // Wave 27–61 v26.6.0 Liquid-Glass Atelier, Wave 60 Live Stack Status, Stage 1 Live MEV Fleet, Paper + Live Mainnet Only, 7 Live Rails, Data Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
   out.push({ mnemonic: "LIQDESKS", label: "Liquidation & Rate Desks (O4 Manipulation Radar, O2 Liq Map, O1 Shadow Log, O3 Oracle Lag, R1 Rate Map, R2 Paper Book)", hint: "LIQDESKS · RISK", go: "#/risk/desks", focusSel: '[data-desk-feeds="1"]' });
   out.push({ mnemonic: "LIVESTACK", label: "Wave 60 Live Stack Status (MT5 Bridge, Stage 5–7 Executors, Reconciler, WSS, Carry Runner, Relay Fanout, Rust Kernels)", hint: "LIVESTACK · GO LIVE", go: "#/treasury/golive", focusSel: '[data-live-stack="1"]' });
   out.push({ mnemonic: "STAGE1", label: "Stage 1 Zero-Collateral MEV & Liquidation Live Fleet Command (14 Sleeves · 3 Contracts)", hint: "STAGE1 · MEV FLEET", go: "#/risk/warroom", focusSel: '[data-war-room="stage1-live-fleet"]' });
@@ -6914,7 +6993,10 @@ document.addEventListener("click", (e) => {
     if (IS_PREVIEW) {
       try { sessionStorage.removeItem("apexPreview"); } catch (_) {}
       purgeCache(null);
-      if (typeof location !== "undefined" && location.reload) location.reload();
+      // W63 E2: a preview the server marked (?preview=investor) would come back on a reload: open the same page without it.
+      const out = typeof location !== "undefined" ? previewExitUrl(location.href) : null;
+      if (out && location.replace) location.replace(out);
+      else if (typeof location !== "undefined" && location.reload) location.reload();
     }
     return;
   }
@@ -7080,20 +7162,8 @@ setInterval(() => { const R = route(); if (!document.hidden && R.sec === "system
 checkBuild();
 setInterval(() => { if (!document.hidden) checkBuild(); }, 30000);
 
-// Audit A18: strip ?t=<token> from the address bar once the HttpOnly cookie is set and the manifest carries the start URL
-// (so screenshots and screen shares do not leak the owner token).
-try {
-  if (typeof location !== "undefined" && typeof history !== "undefined" && history.replaceState && /[?&]t=/.test(location.search || "")) {
-    const standalone = (typeof window !== "undefined" && window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) || (typeof navigator !== "undefined" && navigator.standalone === true);
-    const hasManifest = typeof document !== "undefined" && document.querySelector && !!document.querySelector('link[rel="manifest"]');
-    if (standalone || hasManifest) {
-      const sp = new URLSearchParams(location.search);
-      sp.delete("t");
-      const q = sp.toString();
-      history.replaceState(null, "", location.pathname + (q ? "?" + q : "") + (location.hash || ""));
-    }
-  }
-} catch (_) {}
+// Audit A18 / W63 E8: ?t=<token> is stripped from the address bar at the top of this file (stripLinkToken), before anything renders,
+// and unconditionally: the web-app manifest's start_url no longer carries the token (server.py), so nothing depends on it staying.
 
 // Phone PWA app-shell service worker: register /sw.js over HTTPS and reload cleanly when the PC serves an updated page.
 if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {

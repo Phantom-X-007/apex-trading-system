@@ -2283,17 +2283,14 @@ navSync();
 clock();
 refreshStrip().then(render);
 
-// Audit A18: strip ?t=<token> from the address bar once the HttpOnly cookie is set and the manifest holds the start URL.
+// Audit A18 / W63 E8: strip ?t=<token> from the address bar once the page has loaded (the token lives in the page and the HttpOnly
+// cookie). Unconditional: the web-app manifest's start_url no longer carries the token (server.py), so nothing depends on it staying.
 try {
   if (typeof location !== "undefined" && typeof history !== "undefined" && history.replaceState && /[?&]t=/.test(location.search || "")) {
-    const standalone = (typeof window !== "undefined" && window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) || (typeof navigator !== "undefined" && navigator.standalone === true);
-    const hasManifest = typeof document !== "undefined" && document.querySelector && !!document.querySelector('link[rel="manifest"]');
-    if (standalone || hasManifest) {
-      const sp = new URLSearchParams(location.search);
-      sp.delete("t");
-      const q = sp.toString();
-      history.replaceState(null, "", location.pathname + (q ? "?" + q : "") + (location.hash || ""));
-    }
+    const sp = new URLSearchParams(location.search);
+    sp.delete("t");
+    const q = sp.toString();
+    history.replaceState(null, "", location.pathname + (q ? "?" + q : "") + (location.hash || ""));
   }
 } catch (_) {}
 

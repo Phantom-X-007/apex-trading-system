@@ -252,6 +252,11 @@ dialog#confirm.danger #cf-ok { background: var(--danger); color: var(--bg); bord
 @keyframes toast-in { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
 .tabbar { display: none; }
 body.viewer .owner-only { display: none !important; }
+/* W63 E2: the owner's investor preview banner (app.js previewBanner): Exit one tap away, the kill switch still works */
+.preview-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 8px 16px 0; padding: 8px 12px; border: 1px solid var(--amber); border-radius: 10px; background: var(--warn-bg); color: var(--text2); font-size: 13px; line-height: 1.4; min-width: 0; }
+.preview-banner .pb-text { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
+.preview-banner b { color: var(--warn); }
+.preview-banner button { flex: 0 0 auto; }
 
 /* ------------------------------------------------------------------ phone: watching and deciding */
 @media (max-width: 1100px) {
@@ -1069,7 +1074,7 @@ pre.block { font-size: 12px; }
   .s1f-sleeve-card, .s1f-contract-card { padding: 11px 12px; }
 }
 
-/* Wave 61 v26.5.0 Wave 60 Live Stack Status panel (Capital > Go live, read-only, dedicated live status feeds) */
+/* Wave 61 v26.6.0 Wave 60 Live Stack Status panel (Capital > Go live, read-only, dedicated live status feeds) */
 .lsk-panel { display: flex; flex-direction: column; gap: 14px; padding: 16px; border-radius: 14px; margin-bottom: 14px; min-width: 0; max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere; border: 1px solid var(--edge); background-color: var(--card); color: var(--text); }
 .lsk-panel *, .lsk-panel *::before, .lsk-panel *::after { box-sizing: border-box; }
 .lsk-panel:focus { outline: none; }
@@ -1113,7 +1118,7 @@ pre.block { font-size: 12px; }
   .lsk-card { padding: 11px 12px; }
 }
 
-/* Wave 62 v26.5.0 Liquidation & rate desks (Risk > Liquidation and rate desks, read-only; desk_feeds_viz.js) */
+/* Wave 62 v26.6.0 Liquidation & rate desks (Risk > Liquidation and rate desks, read-only; desk_feeds_viz.js) */
 .dsk-panel { display: flex; flex-direction: column; gap: 14px; min-width: 0; max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere; }
 .dsk-panel *, .dsk-panel *::before, .dsk-panel *::after { box-sizing: border-box; }
 .dsk-panel:focus { outline: none; }
