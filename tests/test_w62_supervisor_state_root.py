@@ -85,3 +85,23 @@ def test_node_state_root_suite() -> None:
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0, out[-4000:]
     assert re.search(r"^# fail 0$", out, re.M), out[-2000:]
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_real_checkout_relocated_plan_is_forced_disarmed_and_watches_the_real_global_halt(tmp_path: Path) -> None:
+    """W62 review P1-1 / P1-2: a relocated root never arms and still names the checkout's real state/paper/GLOBAL_HALT."""
+    env = {**_clean_env(), "APEX_FLEET_LIVE_ARMED": "1", "SUI_MEV_LIVE_ARMED": "1"}
+    proc = subprocess.run([NODE, str(SUPERVISOR), "--dry-run-plan", "--state-root", str(tmp_path / "paper_state")],
+                          cwd=ROOT, env=env, capture_output=True, text=True, timeout=120, check=False)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    plan = json.loads(proc.stdout)
+    assert plan["fleet_live_armed"] is False and plan["fleet_arm_note"] == "STATE_ROOT_RELOCATED_DISARMED"
+    assert plan["summary"]["live_armed_effective"] == 0
+    assert plan["global_halt"]["default_path"] == "state/paper/GLOBAL_HALT"
+    run = subprocess.run([NODE, str(SUPERVISOR), "--once", "--state-root", str(tmp_path / "paper_state"), "--only", "sui_mev_bot"],
+                         cwd=ROOT, env=env, capture_output=True, text=True, timeout=120, check=False)
+    assert run.returncode == 2 and "DISARMED soaks only" in run.stderr, run.stderr[-2000:]
+    assert not (tmp_path / "paper_state").exists()
+    bad = subprocess.run([NODE, str(SUPERVISOR), "--dry-run-plan", "--state-root", "state/mainnet"], cwd=ROOT, env=_clean_env(),
+                         capture_output=True, text=True, timeout=120, check=False)
+    assert bad.returncode == 2 and "state/soak" in bad.stderr

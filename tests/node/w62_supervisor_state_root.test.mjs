@@ -249,3 +249,149 @@ describe("unsafe state roots are refused", () => {
     assert.match(fleet.USAGE, /APEX_FLEET_STATE_ROOT/);
   });
 });
+
+// ===============================================================================================================
+// W62 review fixes (P1-1, P1-2, P2). Each of these failed on the reviewed head 1f4f3899.
+describe("review P1-1: the checkout's real state/paper/GLOBAL_HALT halts a relocated fleet (read only)", () => {
+  test("--once under a relocated root with <root>/state/paper/GLOBAL_HALT present: exit 3, the bot never starts", async () => {
+    const root = stubTree();
+    const realHalt = path.join(root, "state", "paper", "GLOBAL_HALT");
+    fs.mkdirSync(path.dirname(realHalt), { recursive: true });
+    fs.writeFileSync(realHalt, "owner stop\n");
+    const sr = path.join(root, "state", "soak", "paper_state");
+    const plan = JSON.parse((await cli(["--dry-run-plan", "--root", root, "--state-root", sr, "--only", "sui_mev_bot"])).out);
+    assert.equal(plan.global_halt.present, true);
+    assert.equal(plan.global_halt.default_present, true);
+    assert.equal(plan.global_halt.default_path, "state/paper/GLOBAL_HALT");
+    const r = await cli(["--once", "--root", root, "--state-root", sr, "--only", "sui_mev_bot"]);
+    assert.equal(r.code, fleet.EXIT.GLOBAL_HALT, r.err + r.out);
+    assert.equal(fs.existsSync(path.join(sr, "sui_mev_bot", "keeper_status.json")), false, "the bot was never started");
+    assert.ok(fs.readFileSync(path.join(sr, "sui_mev_bot", "HALT"), "utf8").startsWith(fleet.HALT_MARKER));
+    const status = JSON.parse(fs.readFileSync(path.join(sr, "fleet_supervisor_status.json"), "utf8"));
+    assert.equal(status.global_halt.present, true);
+    assert.equal(status.global_halt.note, "owner stop");
+    assert.equal(fs.readFileSync(realHalt, "utf8"), "owner stop\n", "the real GLOBAL_HALT is only read");
+    assert.deepEqual(fs.readdirSync(path.dirname(realHalt)), ["GLOBAL_HALT"], "nothing written into the real state/paper");
+    assert.equal(fs.existsSync(path.join(sr, "GLOBAL_HALT")), false, "the relocated GLOBAL_HALT is not invented");
+  });
+
+  test("an unreadable real GLOBAL_HALT halts too; the default root probes only its own file", () => {
+    const root = stubTree();
+    const sr = path.join(root, "state", "soak", "x");
+    const cfg = fleet.resolveConfig({ root, stateRoot: sr, only: ["sui_mev_bot"] });
+    assert.equal(cfg.paths.globalHaltDefault, path.join(root, "state", "paper", "GLOBAL_HALT"));
+    const probed = [];
+    const probe = (f) => {
+      probed.push(f);
+      if (f === cfg.paths.globalHaltDefault) throw Object.assign(new Error("denied"), { code: "EACCES" });
+      return { present: false, error: null };
+    };
+    const sup = new fleet.FleetSupervisor({ cfg, env: cleanEnv(), probe, lock: false });
+    const h = sup.checkGlobalHalt();
+    assert.equal(h.present, true);
+    assert.match(h.error, /^DEFAULT_GLOBAL_HALT_UNREADABLE:EACCES$/);
+    const dcfg = fleet.resolveConfig({ root, only: ["sui_mev_bot"] });
+    const seen = [];
+    const dsup = new fleet.FleetSupervisor({ cfg: dcfg, env: cleanEnv(), probe: (f) => (seen.push(f), { present: false, error: null }), lock: false });
+    assert.equal(dsup.checkGlobalHalt().present, false);
+    assert.deepEqual(seen, [dcfg.paths.globalHalt]);
+  });
+});
+
+describe("review P1-2: a relocated state root is forced disarmed", () => {
+  const ARMED = { APEX_FLEET_LIVE_ARMED: "1", SUI_MEV_LIVE_ARMED: "1" };
+
+  test("plan: fleet_live_armed false with STATE_ROOT_RELOCATED_DISARMED; the default root (control) still reads the flag", async () => {
+    const root = stubTree();
+    const cfgFile = path.join(mkTmp("apex-soak-cfg-"), "fleet.json");
+    fs.writeFileSync(cfgFile, JSON.stringify({ bots: { sui_mev_bot: { allowLive: true } } }));
+    const sr = path.join(root, "state", "soak", "armed_try");
+    const rel = JSON.parse((await cli(["--dry-run-plan", "--root", root, "--state-root", sr, "--config", cfgFile], cleanEnv(ARMED))).out);
+    assert.equal(rel.fleet_live_armed, false);
+    assert.equal(rel.fleet_arm_note, fleet.STATE_ROOT_RELOCATED_NOTE);
+    assert.equal(rel.summary.live_armed_effective, 0);
+    assert.equal(rel.bots.find((b) => b.id === "sui_mev_bot").live_armed_effective, "0");
+    const dflt = JSON.parse((await cli(["--dry-run-plan", "--root", root, "--config", cfgFile], cleanEnv(ARMED))).out);
+    assert.equal(dflt.fleet_live_armed, true, "control: the default root is unchanged");
+    assert.equal(dflt.bots.find((b) => b.id === "sui_mev_bot").live_armed_effective, "1");
+    const cfg = fleet.resolveConfig({ root, stateRoot: sr, bots: { sui_mev_bot: { allowLive: true } } });
+    const sup = new fleet.FleetSupervisor({ cfg, env: cleanEnv(ARMED), lock: false });
+    assert.equal(sup.fleetLiveArmed, false);
+    assert.equal(sup.bots.get("sui_mev_bot").liveEffective, "0");
+  });
+
+  test("--run / --once under a relocated root with any arming value set: config error (exit 2), nothing created", async () => {
+    const root = stubTree();
+    const sr = path.join(root, "state", "soak", "armed_try");
+    for (const env of [{ APEX_FLEET_LIVE_ARMED: "1" }, { SUI_MEV_LIVE_ARMED: "1" }, { keeper_live_armed: "yes" }]) {
+      for (const mode of ["--run", "--once"]) {
+        const r = await cliStopAfter([mode, "--root", root, "--state-root", sr, "--only", "sui_mev_bot"], cleanEnv(env), 5000);
+        assert.equal(r.code, fleet.EXIT.USAGE, `${mode} ${JSON.stringify(env)}`);
+        assert.match(r.err, /DISARMED soaks only/);
+      }
+    }
+    assert.equal(fs.existsSync(sr), false);
+    const ok = await cli(["--once", "--root", root, "--state-root", sr, "--only", "sui_mev_bot"], cleanEnv({ SUI_MEV_LIVE_ARMED: "0" }));
+    assert.equal(ok.code, 0, ok.err);
+  });
+});
+
+describe("review P2: state roots are judged on real paths", () => {
+  test("state/, state/mainnet, state/testnet and other state/ folders are refused; state/soak/* and outside state/ pass", async () => {
+    const root = stubTree();
+    for (const bad of ["state", "state/mainnet", "state/testnet", "state/carry/x", "state/soak"]) {
+      const r = await cli(["--dry-run-plan", "--root", root, "--state-root", bad]);
+      assert.equal(r.code, fleet.EXIT.USAGE, bad);
+      assert.match(r.err, /config error/);
+    }
+    assert.throws(() => fleet.resolveConfig({ root, stateRoot: path.join(root, "state", "mainnet") }), /state\/soak/);
+    for (const good of ["state/soak/a", "soak/paper_state"]) {
+      const r = await cli(["--dry-run-plan", "--root", root, "--state-root", good]);
+      assert.equal(r.code, 0, `${good}: ${r.err}`);
+    }
+  });
+
+  test("a junction / symlink into state/paper, state/mainnet or the repository is refused; a dangling one too", async () => {
+    const root = stubTree();
+    for (const d of ["paper", "mainnet"]) fs.mkdirSync(path.join(root, "state", d), { recursive: true });
+    const outside = mkTmp("apex-soak-link-");
+    const link = (name, target) => {
+      const p = path.join(outside, name);
+      fs.symlinkSync(target, p, "junction");
+      return p;
+    };
+    const toPaper = link("to_paper", path.join(root, "state", "paper"));
+    const toMainnet = link("to_mainnet", path.join(root, "state", "mainnet"));
+    const toRoot = link("to_root", root);
+    const cases = [toPaper, path.join(toPaper, "soak"), toMainnet, path.join(toMainnet, "x"), toRoot, path.join(toRoot, "state"), path.join(toRoot, "state", "mainnet")];
+    for (const bad of cases) {
+      assert.throws(() => fleet.resolveConfig({ root, stateRoot: bad }), ConfigErrorLike, bad);
+      const r = await cli(["--dry-run-plan", "--root", root, "--state-root", bad]);
+      assert.equal(r.code, fleet.EXIT.USAGE, bad);
+    }
+    // through the repository link, state/soak is still fine (it is the same place as <root>/state/soak)
+    assert.equal(fleet.resolveConfig({ root, stateRoot: path.join(toRoot, "state", "soak", "ok") }).stateRootRelocated, true);
+    const gone = mkTmp("apex-soak-gone-");
+    const dangling = link("dangling", gone);
+    fs.rmSync(gone, { recursive: true, force: true });
+    assert.throws(() => fleet.resolveConfig({ root, stateRoot: path.join(dangling, "x") }), /cannot be resolved/);
+  });
+});
+
+/** cli() whose --run is stopped (SIGINT) after `ms`: a supervisor that wrongly starts finishes fast instead of hanging the suite. */
+async function cliStopAfter(argv, env, ms) {
+  const out = [];
+  const err = [];
+  const signals = new EventEmitter();
+  const timer = setTimeout(() => signals.emit("SIGINT"), ms);
+  try {
+    const code = await fleet.main(argv, { env, stdout: (s) => out.push(s), stderr: (s) => err.push(s), signals, tunables: FAST });
+    return { code, out: out.join(""), err: err.join("") };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function ConfigErrorLike(e) {
+  return e instanceof Error && /state root|state\/soak|state\/paper/.test(e.message);
+}
