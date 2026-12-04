@@ -35,7 +35,7 @@ def write_jsonl(path, rows):
 
 
 # ------------------------------------------------------------------------------------------------ (a) strict default
-def test_unstamped_rows_are_not_owned_by_default_in_every_reader(tmp_path):
+def test_unstamped_rows_are_not_owned_by_default_in_every_reader(tmp_path, monkeypatch):
     journal = tmp_path / "carry_journal.jsonl"
     write_jsonl(journal, [{"k": "intent", "cloid": "apx-U1"}, {"k": "intent", "cloid": "apx-U2"}])
     assert P.jsonl_ids(journal, "cloid", kind="intent", host="machine-B") == frozenset()
@@ -45,6 +45,7 @@ def test_unstamped_rows_are_not_owned_by_default_in_every_reader(tmp_path):
     assert P.record_ids(recs, events={"INTENT"}, host="machine-B", legacy_unstamped_owned=True) == {"apx-m1"}
     router = tmp_path / "router_journal.jsonl"
     c = "0x" + "d" * 32
+    monkeypatch.setenv("APEX_HOST_ID", "apex-server")       # a shared host id stamps nothing (W63): an unstamped entry
     R.HashChainJournal(router, lambda: 1).append("submit", {"kind": "order", "cloid": c})
     assert P.router_journal_ids(router, host="machine-B") == frozenset()
     assert P.router_journal_ids(router, host="machine-B", legacy_unstamped_owned=True) == {c}
@@ -127,7 +128,8 @@ def test_router_reader_verifies_once_per_signature_and_never_caches_a_failure(tm
     path = tmp_path / "router_journal.jsonl"
     j = R.HashChainJournal(path, lambda: 1)
     a = "0x" + "a" * 32
-    j.append("submit", {"kind": "order", "cloid": a, "host": "machine-B"})
+    monkeypatch.setenv("APEX_HOST_ID", "machine-B")         # the journal stamps the writing machine (W63)
+    j.append("submit", {"kind": "order", "cloid": a})
     scans = []
     real = R._scan
 
@@ -140,7 +142,7 @@ def test_router_reader_verifies_once_per_signature_and_never_caches_a_failure(tm
         assert P.router_journal_ids(path, host="machine-B") == {a}
     assert len(scans) == 1
     b = "0x" + "b" * 32
-    j.append("submit", {"kind": "order", "cloid": b, "host": "machine-B"})
+    j.append("submit", {"kind": "order", "cloid": b})
     assert P.router_journal_ids(path, host="machine-B") == {a, b}
     assert len(scans) == 2
     path.write_bytes(path.read_bytes()[:-5])                                 # cut: raises every time, never a cached answer
