@@ -462,6 +462,14 @@ def test_pilot_twin_nan_inf_quarantine_and_legacy_base():
     assert df.iloc[0]["equity"] == pytest.approx(5050.0)
     assert df.iloc[0]["net"] == pytest.approx(0.01)
 
+    # Wave 61: a non-finite / non-positive base still fails closed; base=None is the explicit "no starting equity" mode the
+    # comparison series in summarise() use, and leaves the first close unscored (NaN) instead of inventing a return.
+    for bad in (float("nan"), float("inf"), 0.0, -1.0):
+        with pytest.raises(ValueError):
+            PT.daily_closes(marks, pd.Timestamp("2026-11-10"), bad, pd.Timestamp("2026-11-11T01:00:00"))
+    nob = PT.daily_closes(marks, pd.Timestamp("2026-11-10"), None, pd.Timestamp("2026-11-11T01:00:00"))
+    assert len(nob) == 1 and nob.iloc[0]["equity"] == pytest.approx(5050.0) and pd.isna(nob.iloc[0]["net"])
+
     # Legacy start_rec cap_usd preserved honestly even under small cap drift
     assert PT.resolve_initial_equity(marks, {"cap_usd": 5000.0}, 5500.0) == 5000.0
     assert PT.initial_equity_source(marks, {"cap_usd": 5000.0}, 5500.0) == "legacy_start_record_base"

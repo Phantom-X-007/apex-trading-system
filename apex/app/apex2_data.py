@@ -1382,7 +1382,7 @@ def _load_total_system_12pillar_suite(sum_d: Dict[str, Any], *, wait_s: Optional
         return json.loads(json.dumps(norm, allow_nan=False))
 
     # Non-blocking request path: never spawn a multi-second pure-Python Jacobi/replay simulation inside HTTP/SSE
-    # request threads (it starves the GIL and delays concurrent cockpit/kill-switch requests). Serve disk snapshot
+    # request threads (it starves the GIL and delays concurrent cockpit/kill-switch calls). Serve disk snapshot
     # (`grand_main_summary.json`) or warm in-memory cache immediately; otherwise report honest NOT_INITIALIZED.
     return _unavailable_total_system_suite(
         "NOT_INITIALIZED",

@@ -445,7 +445,10 @@ def test_routing_roster_matches_the_go_live_connector() -> None:
         if vid == "drift":
             assert theirs == "HARD_BLOCKED" and status == "PERMANENTLY_BLOCKED"
         elif vid == "icmarkets_mt5":
-            assert theirs == "DEMO_ONLY" and status == "DEMO_ONLY"
+            # Wave 53/57: the go-live connector lists MT5 as LIVE_AUTHORIZED_DISARMED (APEX's own book); it is still never an
+            # Intafaced hedge route, which stays DEMO_ONLY with hedging refused
+            assert theirs == mvc.LIVE_AUTHORIZED_DISARMED and status == "DEMO_ONLY"
+            assert ia.resolve_hedge_route(vid)["hedge_allowed"] is False
         else:
             assert theirs == "ACTIVE" and status == "ACTIVE"
     assert tuple(mvc.GUARD_VENUES) == ("drift", "icmarkets_mt5")

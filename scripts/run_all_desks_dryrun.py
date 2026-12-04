@@ -498,7 +498,9 @@ def _stage_3_forward_books_scorer(
         },
         "summary_line": (
             f"{s['books_scored_total']}/{s['active_books_total']} active books scored "
-            f"(51/51 fwd-only, 0 missing, {s['retired_excluded_count']} retired excluded, "
+            f"({int(s.get('forward_only_51_scored', 0))}/{int(s.get('forward_only_51_total', 0))} fwd-only, "
+            f"{int(s.get('books_missing_forward_record', 0))} missing real forward record, "
+            f"{s['retired_excluded_count']} retired excluded, "
             f"origin={res['data_origin']})"
         ),
     }

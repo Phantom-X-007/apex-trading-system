@@ -277,9 +277,12 @@ def test_all_desks_dryrun_cli_end_to_end_offline_and_tamper_guards(tmp_path: Pat
         check=False,
         timeout=180,
     )
-    assert proc.returncode == 0, f"CLI failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    # Wave 57 A3 (#481): a forward record counts only when it comes from the real state folder (ORIGIN_REAL_STATE). This offline
+    # run has none, so stage 3 honestly FAILs (86 books without a real forward record) and the CLI exits 1; the other 6 stages pass.
+    assert proc.returncode == 1, f"CLI rc={proc.returncode}:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "APEX FULL-POWER ALL-DESKS END-TO-END DRY-RUN SCORECARD" in proc.stdout
-    assert "OVERALL DRY-RUN VERDICT: PASS (7/7 stages PASS)" in proc.stdout
+    assert "OVERALL DRY-RUN VERDICT: FAIL (6/7 stages PASS)" in proc.stdout
+    assert "86 missing real forward record" in proc.stdout and " 0 missing" not in proc.stdout
     assert out_file.is_file()
 
     scorecard = json.loads(out_file.read_text(encoding="utf-8"))
@@ -299,7 +302,7 @@ def test_all_desks_dryrun_cli_end_to_end_offline_and_tamper_guards(tmp_path: Pat
     inv = scorecard["inventory"]
     assert inv["desks_passed"] == 10 and inv["desks_total"] == 10
     assert inv["live_venue_rails_disarmed"] == 7 and inv["live_venue_rails_total"] == 7
-    assert inv["active_strategies_bound"] == inv["active_strategies_total"] >= 74
+    assert inv["active_strategies_bound"] == inv["active_strategies_total"] >= 73   # Wave 57: ws_book_cache is a helper, not a strategy
     assert inv["master_engines_active"] == 12 and inv["master_engines_total"] == 12
     assert inv["families_active_dryrun"] == 22 and inv["families_total"] == 22
     assert inv["lake_domains_covered"] == 20 and inv["lake_domains_total"] == 20
@@ -308,10 +311,14 @@ def test_all_desks_dryrun_cli_end_to_end_offline_and_tamper_guards(tmp_path: Pat
     assert inv["flashloan_safety_gates_passed"] == 8 and inv["flashloan_safety_gates_total"] == 8
     assert inv["bubloo_ladders_admitted"] == 2 and inv["bubloo_rugs_blocked"] == 3
 
-    assert scorecard["summary"]["all_stages_passed"] is True
-    assert scorecard["summary"]["stages_passed"] == 7
+    assert scorecard["summary"]["all_stages_passed"] is False
+    assert scorecard["summary"]["stages_passed"] == 6
     assert len(scorecard["stages"]) == 7
-    assert all(st["passed"] is True and st["live_order_capable"] is False for st in scorecard["stages"])
+    assert all(st["live_order_capable"] is False for st in scorecard["stages"])
+    failed = [st for st in scorecard["stages"] if st["passed"] is not True]
+    assert [st["stage_id"] for st in failed] == ["3_forward_books_universal_scorer_86"]
+    assert failed[0]["seal_verified"] is True
+    assert failed[0]["metrics"]["books_missing_forward_record"] == failed[0]["metrics"]["active_books_total"] >= 86
 
     # Tamper rejection on scorecard
     tampered = copy.deepcopy(scorecard)

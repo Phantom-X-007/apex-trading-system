@@ -404,10 +404,13 @@ def test_a_team_link_gets_the_desk_without_the_owners_records(srv):
 def test_a_team_link_sees_addresses_masked_and_no_pc_path(srv):
     code, m = get(srv, "/api/mainnet", VIEW)
     assert code == 200 and m["config"]["address"] == "0xabab…abab" and m["config"]["agent_address"] == "0xcdcd…cdcd"
-    assert FULL_ADDR not in json.dumps(m) and m["book"]["journal"][0]["hash"] == "0x" + "ef" * 32   # a hash is not an address
+    assert FULL_ADDR not in json.dumps(m) and "arm_phrase" not in m
+    assert "journal" not in m["book"]                                                                # Wave 57 B3: journal rows are owner-only
     assert get(srv, "/api/testnet", VIEW)[1]["address"] == "0xabab…abab"
     assert get(srv, "/api/services", VIEW)[0] == 403                                                 # H-02: raw logs/machine status are owner-only
-    assert get(srv, "/api/mainnet", OWNER)[1]["config"]["address"] == FULL_ADDR
+    om = get(srv, "/api/mainnet", OWNER)[1]
+    assert om["config"]["address"] == FULL_ADDR
+    assert om["book"]["journal"][0]["hash"] == "0x" + "ef" * 32                                       # the owner keeps the journal; a hash is not an address
     assert get(srv, "/api/testnet", OWNER)[1]["address"] == FULL_ADDR
     assert get(srv, "/api/services", OWNER)[1]["machine"]["root"].endswith("apex")
 

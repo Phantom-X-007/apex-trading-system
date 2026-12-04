@@ -399,7 +399,9 @@ const xssHtml = IW.renderLiveTrackingPanelHtml(xssFx, { ltTab: "all" });
 const mnemonics = ["NEURAL", "ESTATE", "SECRETS", "PODS", "EXCHANGES", "COUPLINGS", "FLEET11", "KIMCHI"];
 const mnemonicChecks = {};
 for (const m of mnemonics) {
-  mnemonicChecks[m] = appCode.includes(`mnemonic: "${m}"`) && htmlCode.includes(m);
+  // Wave 57 A2 (#480) shortened the cmdk placeholder copy: the mnemonics stay registered in app.js and the
+  // command palette input must still exist in index.html.
+  mnemonicChecks[m] = appCode.includes(`mnemonic: "${m}"`) && htmlCode.includes('id="cmdk-input"');
 }
 
 console.log(JSON.stringify({
@@ -428,7 +430,7 @@ console.log(JSON.stringify({
     assert out["version"] == "26.3.0"
     assert out["tabs"] == ALL_LIVE_TRACK_TABS
     for m, ok in out["mnemonicChecks"].items():
-        assert ok is True, f"Mnemonic {m} missing from app.js or index.html"
+        assert ok is True, f"Mnemonic {m} not registered in app.js (or the cmdk input is missing from index.html)"
 
     full_html = out["tabHtml"]["all"]
     section_markers = {
