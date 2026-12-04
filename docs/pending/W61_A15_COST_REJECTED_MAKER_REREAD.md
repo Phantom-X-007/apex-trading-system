@@ -102,6 +102,54 @@ already up. Neither change touches a rule, a constant or a bar.*
 
 `python -m apex.cost_rejected_maker_reread run --data-root C:/Users/User/apex-trading-system/data --out C:/Users/User/apex-trading-system/reports/cost_rejected_maker_reread.json`
 
-## 7. Result
+## 7. Result (appended 2026-12-04, after the run; sections 1-6 were committed at `0252a1be` and amended pre-run at `a99c65ab`)
 
-(appended after the run)
+Run from this branch on the PC data; report saved to the PC's `reports/cost_rejected_maker_reread.json` (gitignored; sha256
+`8eff7275b841f910caefbb4d390f2f78f375b920be70ec2e0c1b73fd6c662cad`). Test = `data/lab/test` 2020-01..2023-12, 14 coins; build =
+`data/lab/build` 2024-01..2025-12, 31 coins. `y2026` not read. DSR at 320 trials is 0.00 for every book.
+
+**Causality proof (test, cut 2021-12-31 12:00): passes for V, M and A.** Prefix equal after mirroring the future; post-cut decisions
+changed; the perfect-foresight control changed its prefix every time. The rule fed the next bar changed its prefix for V, not for M or A at
+this cut (reported; not a clause).
+
+Sharpe (daily, `sqrt(365)`), verdict scenario in bold:
+
+| Rule | period | gross | taker 4.5 | maker fee-only bound | **maker queue 1.5** | queue 2x cost | queue 0 bp (HYPOTHETICAL) | one bar late | events (entries) | break-even maker fee |
+|---|---|---|---|---|---|---|---|---|---|---|
+| V `volume_jam` | test | -0.56 | -0.74 | -0.62 | **-0.76** | -0.82 | -0.70 | -0.60 | 122 (109) | -17.9 bp |
+| | build | +0.27 | -0.01 | +0.18 | +0.06 | -0.03 | +0.16 | -0.11 | 144 (138) | +2.5 bp |
+| M `higher_moments` | test | +0.61 | +0.25 | +0.49 | **+0.37** | +0.25 | +0.49 | -0.13 | 62,438 (5,792) | +6.2 bp |
+| | build | -0.75 | -1.06 | -0.85 | -0.97 | -1.08 | -0.87 | -0.43 | 47,155 (4,870) | -13.0 bp |
+| A `aftershock_decay` | test | +0.81 | +0.65 | +0.76 | **+0.72** | +0.66 | +0.77 | +0.64 | 748 (659) | +20.9 bp |
+| | build | -0.73 | -0.86 | -0.77 | -0.83 | -0.87 | -0.78 | -0.77 | 698 (624) | -26.1 bp |
+| C `cme_settlement` (BTC) | test | -0.19 | -0.48 | -0.28 | **-0.40** | -0.49 | -0.31 | +0.09 | 48 event bars | -5.1 bp |
+
+Fill model on test (maker queue): entry fill rate 0.96 / 0.97 / 0.98 / 0.98, forced taker exits 3.7 % / 2.6 % / 1.5 % / 4.3 %, adverse
+selection of filled entries 7.1 / 2.5 / 2.5 / 1.3 bp (V / M / A / C). PBO over holds {3, 6, 12} h on test: V 0.80, M 0.95, A 0.62. Hold
+Sharpes on test: V -0.47 / -0.76 / -0.83; M +0.39 / +0.37 / +0.07; A +0.24 / +0.72 / +0.98. Rule C learned **short** on build (24 event
+bars, mean -30.7 bp) and the test event bars averaged **+6.5 bp** (t 0.42): the sign did not carry.
+
+| Rule | clauses failed | Verdict |
+|---|---|---|
+| V `volume_jam` | 1, 3, 4, 5, 7 | **FAIL** (gross negative on test: no fee fixes it) |
+| M `higher_moments` | 1, 2, 4, 5, 7 | **FAIL** (test +0.37 < 0.75; build -0.97; one bar late negative; PBO 0.95) |
+| A `aftershock_decay` | 1, 2, 5, 7 | **FAIL** (test +0.72, just under 0.75; **build -0.83**: the sign does not hold on the second sample) |
+| C `cme_settlement` | 1, 3, 5, 6 | **FAIL** (learned sign reversed on test; 48 events, information only as registered) |
+
+**How to read it, without flattering it.**
+
+- **The maker fill did what it can, and it is not enough anywhere.** Going from taker to the maker queue added +0.07 (A), +0.12 (M) and
+  lost -0.02 (V) on test: the 3 bp saved per side is mostly paid back as adverse selection (2.5-7.1 bp on filled entries) and forced taker
+  exits. The 1-hour bar trades through a 1 bp level 96-98 % of the time, so the queue model here is close to "fills on the adverse side
+  almost always": that is the adverse case the kernel is built to charge.
+- **A is the only near miss, and it is not one.** +0.72 on 2020-2023 with a positive one-bar-late and double cost, but -0.83 on 2024-2025:
+  the two samples disagree in sign, and the 12-hour hold reading +0.98 on test is a pick from three (PBO 0.62), not evidence. Its usable half
+  (cascades continue) is already the O2 cascade-follow item (Track F #6, measured fail on development).
+- **Cost was not the binding reason for any of the four.** V and C lose gross on test; M and A have gross edges on one sample that reverse on
+  the other. Together with `round_numbers` (gross -4.16 under the same physics, Wave 26-A), **every cost-rejected family that can be placed
+  on an hourly bar has now been re-read at the maker queue and fails.** The two that cannot (`delist_last_minutes`, `contract_spec_changes`)
+  stay blocked on data named in section 1; `margin_rules_misread` and `builder_vol_spill` stay closed on their premises.
+- **No cheaper tier changes this.** The 0 bp line (hypothetical: no cheaper HL perp tier is verified in the repo) is below 0.75 for all
+  four on test, and the break-even maker fees on build are negative for M and A.
+
+Nothing in sections 1-6 was changed after the run. No holdout was opened.
