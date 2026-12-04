@@ -830,6 +830,7 @@ class PairExecutor:
             if out.state == E.UNKNOWN:
                 break
         rep["invariants"] = E.check_invariants(self.pairs, mk, self.cfg)
+        rep["open_risk"] = E.open_risk_report(self.pairs, mk, self.cfg)      # not a breach: reductions beside an unknown (W62 A-1)
         if rep["invariants"]:
             self._journal({"k": "event", "event": "INVARIANT", "breaches": rep["invariants"], "wall": self.wall_ms()})
             self.log("[pair-exec] INVARIANT " + "; ".join(rep["invariants"]))
@@ -871,6 +872,7 @@ class PairExecutor:
                "wall_ms": self.wall_ms(), "flags": asdict(fl), "fx": mk.fx, "fx_errors": list(mk.fx_errors), "venue_ok": dict(mk.venue_ok),
                "margin_defense": {"state": book_def.state, "coin": book_def.coin, "d_sigma": book_def.d_sigma, "reason": book_def.reason},
                "blockers": list(mk.blockers), "findings": list(self.findings), "pairs": pairs, "invariants": list(rep.get("invariants", ())),
+               "open_risk": rep.get("open_risk"),
                "last_decisions": list(rep.get("decisions", ()))[-5:], "orders_this_pass": len(rep.get("orders", ())),
                "user_stream": None if self.stream is None else {"up": self.stream.up, "reconnects": self.stream.reconnects}}
         from apex import fsutil
