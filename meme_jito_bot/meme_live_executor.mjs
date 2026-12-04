@@ -10,7 +10,11 @@
  * costs 0 lamports (the tip is inside the transaction) and the swap's own minimum-out makes the fill all-or-nothing.
  *
  * Tips stay competitive: `calibrateTip(liveTipFloor)` (landed P50 x 1.15, the shadow formula) capped by
- * MEME_JITO_MAX_TIP_LAMPORTS, or the cap itself when no live floor is known.
+ * MEME_JITO_MAX_TIP_LAMPORTS. With no live floor known, the same formula runs on STATIC_TIP_FLOOR_P50_LAMPORTS (W62 C8),
+ * never on the cap.
+ *
+ * Token-2022 entries (W62 C4): the mint's extension TLV list is parsed and a mint that can claw back, block, freeze, hook
+ * or tax the position is refused before any buy (see token2022MintPolicy). Exits never run this check.
  *
  * Positions (`<stateDir>/live_positions.json`, written temp -> fsync -> rename):
  *   PENDING_ENTRY --entry LANDED--> OPEN (held units read from the token account) --exit LANDED, balance 0--> CLOSED
@@ -46,6 +50,7 @@ import {
   createLiveSolanaRpcClient,
   createPreSendJournal,
   createSolGasTelemetry,
+  decodeAccountSnapshot,
   defaultHaltPaths,
   deriveScannerEnv,
   makeIntentKey,
@@ -72,6 +77,14 @@ export const DEFAULT_ENTRY_SLIPPAGE_BPS = 1_000n;
 export const DEFAULT_EXIT_SLIPPAGE_BPS = 2_000n;
 export const DEFAULT_COMPUTE_UNIT_LIMIT = 400_000n;
 export const DEFAULT_MICRO_LAMPORTS_PER_CU = 50_000n;
+/**
+ * W62 C8: the documented static Jito landed-tip P50 used when no live tip floor is known (10,000 lamports = 0.00001 SOL,
+ * the same P50 default as sol_jito_bot/jito_tip_engine.mjs). The tip is then calibrateTip(P50) = 11,500 lamports, never the
+ * 0.02 SOL cap.
+ */
+export const STATIC_TIP_FLOOR_P50_LAMPORTS = 10_000n;
+/** W62 C4: default cap on a Token-2022 TransferFeeConfig (0 = any non-zero transfer fee is refused). */
+export const DEFAULT_MAX_TRANSFER_FEE_BPS = 0n;
 /** Longest a live position may be held per strategy (mirrors the exit ladder: M2 leaves within slots, M4 30 min). */
 export const LIVE_MAX_HOLD_MS = Object.freeze({ M1: 600_000, M2: 2_000, M3: 600_000, M4: 1_800_000, M7: 600_000, M8: 600_000, M9: 600_000 });
 
@@ -178,11 +191,90 @@ function memeBlockEngineUrls(env) {
   return resolveBlockEngineUrls({ urls: env.MEME_JITO_BLOCK_ENGINE_URLS ?? "", regions: env.MEME_JITO_BLOCK_ENGINE_REGIONS ?? "" });
 }
 
-/** Token program owning `mint` (SPL Token or Token-2022), read from chain; anything else fails closed. */
-async function mintTokenProgram(rpc, mint) {
+// -----------------------------------------------------------------------------
+// Token-2022 mint extension policy (W62 C4)
+// -----------------------------------------------------------------------------
+
+const MINT_BASE_LEN = 82;
+const ACCOUNT_TYPE_OFFSET = 165; // Token-2022 pads a mint with extensions to the 165-byte Account length, then 1 type byte
+const ACCOUNT_TYPE_MINT = 1;
+/** spl-token-2022 ExtensionType ids that a MINT may carry, by name. */
+export const TOKEN_2022_EXTENSION = Object.freeze({
+  TransferFeeConfig: 1, MintCloseAuthority: 3, ConfidentialTransferMint: 4, DefaultAccountState: 6, NonTransferable: 9,
+  InterestBearingConfig: 10, PermanentDelegate: 12, TransferHook: 14, ConfidentialTransferFeeConfig: 16, MetadataPointer: 18,
+  TokenMetadata: 19, GroupPointer: 20, TokenGroup: 21, GroupMemberPointer: 22, TokenGroupMember: 23, ConfidentialMintBurn: 24,
+  ScaledUiAmount: 25, Pausable: 26,
+});
+const EXTENSION_NAME = new Map(Object.entries(TOKEN_2022_EXTENSION).map(([k, v]) => [v, k]));
+/** Metadata / grouping only, or a close authority that cannot act while supply > 0: tradable as-is. */
+const HARMLESS_EXTENSIONS = new Set([3, 18, 19, 20, 21, 22, 23]);
+
+/**
+ * Pure: whether a mint account's data may be bought. SPL Token and plain Token-2022 (82 bytes) pass. With extensions the
+ * TLV list after byte 166 is parsed (type u16 LE, length u16 LE, value) and the mint is refused for PermanentDelegate,
+ * TransferHook, NonTransferable, Pausable, ConfidentialMintBurn, InterestBearingConfig / ScaledUiAmount (the UI amount the
+ * quote shows is not what is held), ConfidentialTransferFeeConfig, DefaultAccountState != Initialized (Frozen),
+ * ConfidentialTransferMint without auto-approve, and a TransferFeeConfig whose older or newer fee exceeds
+ * `maxTransferFeeBps`. Metadata / group pointers and MintCloseAuthority stay tradable. Unknown, duplicate or malformed
+ * entries fail closed; the reason names the extension (or its numeric type id).
+ */
+export function token2022MintPolicy(data, { maxTransferFeeBps = DEFAULT_MAX_TRANSFER_FEE_BPS } = {}) {
+  const buf = Buffer.from(data ?? []);
+  const refuse = (reason) => ({ ok: false, reason, extensions: [] });
+  if (buf.length < MINT_BASE_LEN) return refuse("MINT_DATA_MALFORMED");
+  if (buf.length === MINT_BASE_LEN) return { ok: true, reason: "OK", extensions: [] };
+  if (buf.length < ACCOUNT_TYPE_OFFSET + 1 || buf[ACCOUNT_TYPE_OFFSET] !== ACCOUNT_TYPE_MINT) return refuse("MINT_DATA_MALFORMED");
+  if (buf.subarray(MINT_BASE_LEN, ACCOUNT_TYPE_OFFSET).some((b) => b !== 0)) return refuse("MINT_DATA_MALFORMED");
+  const seen = [];
+  for (let off = ACCOUNT_TYPE_OFFSET + 1; off + 4 <= buf.length;) {
+    const type = buf.readUInt16LE(off);
+    const len = buf.readUInt16LE(off + 2);
+    if (type === 0) break; // Uninitialized: the rest is zero padding
+    const v = buf.subarray(off + 4, off + 4 + len);
+    if (v.length !== len || seen.includes(type)) return refuse("MINT_EXTENSION_MALFORMED");
+    seen.push(type);
+    off += 4 + len;
+    const name = EXTENSION_NAME.get(type);
+    if (!name) return refuse(`MINT_EXTENSION_UNKNOWN:${type}`);
+    if (HARMLESS_EXTENSIONS.has(type)) continue;
+    if (type === TOKEN_2022_EXTENSION.TransferFeeConfig) {
+      if (len !== 108) return refuse("MINT_EXTENSION_MALFORMED");
+      // older (epoch u64, maximum_fee u64, bps u16) at 72, newer at 90: the higher one bounds what this position can pay
+      const bps = BigInt(Math.max(v.readUInt16LE(72 + 16), v.readUInt16LE(90 + 16)));
+      if (bps > BigInt(maxTransferFeeBps)) return refuse(`MINT_TRANSFER_FEE_ABOVE_CAP:${bps}`);
+      continue;
+    }
+    if (type === TOKEN_2022_EXTENSION.DefaultAccountState) {
+      if (len !== 1) return refuse("MINT_EXTENSION_MALFORMED");
+      if (v[0] !== 1) return refuse(v[0] === 2 ? "MINT_DEFAULT_ACCOUNT_STATE_FROZEN" : "MINT_DEFAULT_ACCOUNT_STATE_INVALID");
+      continue;
+    }
+    if (type === TOKEN_2022_EXTENSION.ConfidentialTransferMint) {
+      if (len !== 65) return refuse("MINT_EXTENSION_MALFORMED");
+      if (v[32] !== 1) return refuse("MINT_CONFIDENTIAL_TRANSFER_APPROVAL_REQUIRED");
+      continue;
+    }
+    return refuse(`MINT_EXTENSION_REFUSED:${name}`);
+  }
+  return { ok: true, reason: "OK", extensions: seen.map((t) => EXTENSION_NAME.get(t)) };
+}
+
+/** Token program owning `mint` (SPL Token or Token-2022), read from chain; anything else, or a refused Token-2022 mint, fails closed. */
+async function mintTokenProgram(rpc, mint, { maxTransferFeeBps = DEFAULT_MAX_TRANSFER_FEE_BPS } = {}) {
   const res = await rpc.getMultipleAccounts([mint], { encoding: "base64", commitment: "confirmed" });
-  const owner = res?.value?.[0]?.owner;
+  const info = res?.value?.[0];
+  const owner = info?.owner;
   if (owner !== SPL_TOKEN_PROGRAM_ID && owner !== SPL_TOKEN_2022_PROGRAM_ID) throw new LiveExecutionRefusal("MINT_TOKEN_PROGRAM_UNKNOWN");
+  if (owner === SPL_TOKEN_2022_PROGRAM_ID) {
+    let snap;
+    try {
+      snap = decodeAccountSnapshot(info, "mint");
+    } catch {
+      throw new LiveExecutionRefusal("MINT_DATA_MALFORMED");
+    }
+    const policy = token2022MintPolicy(snap.data, { maxTransferFeeBps });
+    if (!policy.ok) throw new LiveExecutionRefusal(policy.reason);
+  }
   return owner;
 }
 
@@ -270,6 +362,7 @@ export async function createMemeLiveRuntime({
       computeUnitLimit: big(env.MEME_JITO_COMPUTE_UNIT_LIMIT ?? DEFAULT_COMPUTE_UNIT_LIMIT, "MEME_JITO_COMPUTE_UNIT_LIMIT", { min: 1n, max: 1_400_000n }),
       microLamportsPerCu: big(env.MEME_JITO_MICRO_LAMPORTS_PER_CU ?? DEFAULT_MICRO_LAMPORTS_PER_CU, "MEME_JITO_MICRO_LAMPORTS_PER_CU"),
       maxTipLamports: big(limits?.maxTipLamports ?? env.MEME_JITO_MAX_TIP_LAMPORTS ?? 20_000_000n, "MEME_JITO_MAX_TIP_LAMPORTS", { min: 1_000n }),
+      maxTransferFeeBps: big(env.MEME_JITO_MAX_TRANSFER_FEE_BPS ?? DEFAULT_MAX_TRANSFER_FEE_BPS, "MEME_JITO_MAX_TRANSFER_FEE_BPS", { max: 10_000n }),
       maxConcurrent: Math.max(1, Number(limits?.maxConcurrent ?? 3)),
       reconcileMs: Math.max(250, Number.parseInt(env.MEME_JITO_LIVE_RECONCILE_MS ?? "1000", 10) || 1000),
       maxHoldCapMs: Math.max(1_000, Number.parseInt(env.MEME_JITO_LIVE_MAX_HOLD_MS ?? "1800000", 10) || 1_800_000),
@@ -298,11 +391,13 @@ export async function createMemeLiveRuntime({
         state.tipFloorLamports = await fetchTipFloor({ env: scannerEnv, fetcher: fetchImpl });
         state.tipFloorAtMs = nowFn();
       } catch {
-        state.tipFloorAtMs = nowFn(); // keep the cap; retry after the window
+        state.tipFloorAtMs = nowFn(); // keep the last floor (or the static P50); retry after the window
       }
     }
     const currentTip = () => {
-      const tip = state.tipFloorLamports !== null ? minBig(cfg.maxTipLamports, calibrateTip(state.tipFloorLamports, { maxTipLamports: cfg.maxTipLamports }).tipLamports) : cfg.maxTipLamports;
+      // W62 C8: no live floor -> the documented static P50, never the cap
+      const floor = state.tipFloorLamports ?? STATIC_TIP_FLOOR_P50_LAMPORTS;
+      const tip = minBig(cfg.maxTipLamports, calibrateTip(floor, { maxTipLamports: cfg.maxTipLamports }).tipLamports);
       return tip < 1_000n ? 1_000n : tip;
     };
 
@@ -320,7 +415,7 @@ export async function createMemeLiveRuntime({
       const tip = currentTip();
       let tokenProgram;
       try {
-        tokenProgram = await mintTokenProgram(rpc, mint);
+        tokenProgram = await mintTokenProgram(rpc, mint, { maxTransferFeeBps: cfg.maxTransferFeeBps });
       } catch (err) {
         return skip(err?.code ?? "MINT_UNREADABLE");
       }
