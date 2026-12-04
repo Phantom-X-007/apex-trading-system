@@ -174,7 +174,8 @@ class Signer:
     def __init__(self):
         self.seen = []
 
-    def __call__(self, action, nonce):
+    def __call__(self, action, nonce, vault_address):          # W62 B6: the transport passes the vaultAddress it posts
+        assert vault_address is None
         self.seen.append((json.loads(json.dumps(action)), nonce))
         return {"r": "0x" + "ab" * 32, "s": "0x" + "cd" * 32, "v": 27}
 
@@ -336,11 +337,11 @@ def test_hl_signer_missing_or_failing_sends_nothing():
     t = HLUniversalTransport(MARKETS, user_address=ADDR, http_post=fake, allow_network=True, armed=True)
     assert "NO_SIGNER" in t.submit(hl_order())["reason"]
 
-    def bad(action, nonce):
+    def bad(action, nonce, vault_address):
         raise RuntimeError("hsm offline " + SECRET)
     r = hl(fake, signer=bad).submit(hl_order())
     assert r["sent"] is False and SECRET not in json.dumps(r)
-    r = hl(fake, signer=lambda a, n: {"r": "nothex", "s": "0x1", "v": 27}).submit(hl_order())
+    r = hl(fake, signer=lambda a, n, v: {"r": "nothex", "s": "0x1", "v": 27}).submit(hl_order())
     assert "malformed signature" in r["reason"] and fake.calls == []
 
 
