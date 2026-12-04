@@ -16,6 +16,9 @@ Hard Zero-Trust & Lane-A Invariants:
   - Supported owner commands:
       * ``/halt [all|<target>]``       — asserts ``state/paper/GLOBAL_HALT`` + per-desk/carry/bot HALT flags
       * ``/flatten [all|<target>]``    — asserts ``state/paper/GLOBAL_HALT`` + ``GLOBAL_FLATTEN`` + desk/carry FLATTEN flags
+      * ``/halt all`` and ``/flatten all`` also create the live loops' own flags (W62 E1, ``LIVE_HALT_FLAGS`` /
+        ``LIVE_FLATTEN_FLAGS``: ``state/mainnet/HALT``, ``state/mainnet/book/FLATTEN``, ``state/bn_hl_pair/production/HALT``),
+        create-only and only where that loop's folder exists: never lifted, never overwritten, never ``ARMED``, no other file
       * ``/kill_bots [all|<bot_id>]``  — halts all 11/11 zero-cap bots (``mev_bot`` v2.5/v3 + 10 standalone bots)
       * ``/halt all``, ``/kill_bots all`` and the ``mev_bot`` target also write the Wave 58 MEV-family HALT files
         (``mev_bot_v3/HALT``, ``mev_bot/felix_HALT``, ``mev_bot_atom/HALT`` + legacy ``mev_bot/v3/HALT``), preserving existing ones
@@ -63,6 +66,26 @@ HALT_SCOPE_DISCLAIMER: str = (
     "NOT halted: HL mainnet loop, hl_core_exec runners, bn_hl_pair carry executor. "
     "Use Control Center HALT/FLATTEN or state/mainnet/HALT."
 )
+
+LIVE_SCOPE_NOTE: str = "Live loops halted here. NOT halted: testnet hl_core_exec runners. Lift only at the Control Center."
+
+# W62 E1: the ONLY files outside state/paper this bridge may touch, relative to the checkout root exactly as the loops read them.
+# Each is created only when absent (an existing flag and its reason are kept), only when its loop's folder already exists on this
+# host, and is never removed: the phone takes risk off and never puts it back. ARMED is never among them (_safe_live_flag_path).
+#   state/mainnet/HALT                apex.live.mainnet.HALT: nothing new opens; a trip's or a FLATTEN's closes still go
+#   state/mainnet/book/FLATTEN        apex.live.mainnet.FLATTEN (the hl_core_exec book): closes everything and holds it flat
+#   state/bn_hl_pair/production/HALT  apex.carry_exec production HALT: no openings, an unhedged clip is unwound
+LIVE_HALT_FLAGS: Mapping[str, str] = {
+    "HL mainnet loop": "state/mainnet/HALT",
+    "bn_hl_pair production carry": "state/bn_hl_pair/production/HALT",
+}
+LIVE_FLATTEN_FLAGS: Mapping[str, str] = {"HL mainnet book": "state/mainnet/book/FLATTEN"}
+_LIVE_FLAG_ALLOWLIST = frozenset({*LIVE_HALT_FLAGS.values(), *LIVE_FLATTEN_FLAGS.values()})
+
+# W62 H-1: Telegram update_ids are per bot token and restart at a random id after a week without updates, so a durable
+# watermark is trusted only when it carries THIS bot's id and is younger than this (Telegram keeps an update at most 24 h).
+WATERMARK_MAX_AGE_S: int = 6 * 86_400
+_BOT_ID_RE = re.compile(r"^\s*([0-9]{1,20}):")
 
 DEFAULT_MAX_MESSAGE_AGE_S: int = 120
 DEFAULT_MAX_FUTURE_SKEW_S: int = 30
@@ -362,6 +385,73 @@ def _safe_paper_path(root: Path, rel_posix: str) -> Path:
     return target
 
 
+def _safe_live_flag_path(root: Path, rel_posix: str) -> Path:
+    """W62 E1: resolve one of the allowlisted live flag paths, refusing anything else, ARMED, and any symlink on the way."""
+    if rel_posix not in _LIVE_FLAG_ALLOWLIST:
+        raise BridgeError("LIVE_FLAG_NOT_ALLOWED", "Only the allowlisted live HALT/FLATTEN flags may be written")
+    parts = rel_posix.split("/")
+    if any(p.upper() == "ARMED" for p in parts):
+        raise BridgeError("FORBIDDEN_ARMED_PATH", "Telegram kill bridge NEVER touches ARMED paths")
+    root_res = root.resolve()
+    cur = root_res
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise BridgeError("SYMLINK_FORBIDDEN", f"Refusing symlink component: {part}")
+    try:
+        cur.resolve().relative_to((root_res / "state").resolve())
+    except ValueError as exc:
+        raise BridgeError("PATH_TRAVERSAL_BLOCKED", "Resolved path escapes the state root") from exc
+    return cur
+
+
+def _bot_id_of(token: Any) -> Optional[int]:
+    """The numeric bot id prefixing a Telegram bot token (``<id>:<secret>``); None when unknown. Never the secret part."""
+    m = _BOT_ID_RE.match(token) if isinstance(token, str) else None
+    return int(m.group(1)) if m else None
+
+
+def _watermark_reset_reason(doc: Mapping[str, Any], bot_id: Optional[int], now_s: int) -> Optional[str]:
+    """None when a durable update_id watermark may be trusted, else why it is reset (W62 H-1)."""
+    stored = doc.get("bot_id")
+    if stored is not None and type(stored) is not int:
+        return "BOT_ID_MALFORMED"
+    if stored != bot_id:
+        return "BOT_ID_CHANGED"
+    at = doc.get("updated_at_s")
+    if type(at) is not int:
+        return "WATERMARK_UNDATED"
+    if now_s - at > WATERMARK_MAX_AGE_S:
+        return "WATERMARK_EXPIRED"
+    return None
+
+
+def _create_empty_flag(path: Path) -> bool:
+    """W62 H-2 disk-full fallback: every loop only tests that a HALT/FLATTEN flag exists, and an empty file needs a directory entry
+    but no data block. O_EXCL never follows a symlink nor truncates. True only when ``path`` is a regular file afterwards."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    try:
+        os.close(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
+        pass
+    except OSError:
+        return False
+    return path.is_file() and not path.is_symlink()
+
+
+def _write_flag_json(path: Path, payload: Mapping[str, Any]) -> None:
+    """Write a HALT/FLATTEN flag with its payload; on a write error (disk full) create it empty instead. Raises the original error
+    only when the flag still does not exist, so a halt is never reported that did not happen."""
+    try:
+        _atomic_write_json(path, payload)
+    except OSError:
+        if not _create_empty_flag(path):
+            raise
+
+
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False) + "\n").encode("utf-8")
@@ -388,6 +478,17 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
 
 
 def _write_flag_preserve_existing(path: Path, payload: Mapping[str, Any]) -> str:
+    """Create a flag only when absent (an existing one is PRESERVED); created empty on a write error (W62 H-2)."""
+    existed = path.is_file() and not path.is_symlink()
+    try:
+        return _write_flag_preserve_existing_full(path, payload)
+    except OSError:
+        if not _create_empty_flag(path):
+            raise
+        return "PRESERVED" if existed else "WROTE"
+
+
+def _write_flag_preserve_existing_full(path: Path, payload: Mapping[str, Any]) -> str:
     if path.is_symlink():
         raise BridgeError("SYMLINK_FORBIDDEN", "Refusing symlink flag target")
     if path.exists():
@@ -597,6 +698,7 @@ class TelegramKillBridge:
         self._audit_path = _safe_paper_path(config.root, "telegram_kill_bridge/audit.jsonl")
         self._global_halt_path = _safe_paper_path(config.root, "GLOBAL_HALT")
         self._global_flatten_path = _safe_paper_path(config.root, "GLOBAL_FLATTEN")
+        self._bot_id: Optional[int] = _bot_id_of(config.bot_token)
 
     def _scrub(self, text: Any) -> str:
         return scrub_text(text, extra_secrets=self._extra_secrets)
@@ -661,7 +763,9 @@ class TelegramKillBridge:
         return self._transport
 
     # --- durable anti-replay ---
-    def _load_last_update_id(self) -> Tuple[int, bool]:
+    def _load_last_update_id(self, now_s: int) -> Tuple[int, bool]:
+        """(last_update_id, healthy). A watermark from another bot token, undated or older than WATERMARK_MAX_AGE_S is reset to
+        (-1, True) and audited (W62 H-1)."""
         if not self._replay_path.exists():
             return -1, True
         try:
@@ -669,9 +773,14 @@ class TelegramKillBridge:
             val = doc.get("last_update_id")
             if type(val) is not int or val < -1:
                 return -1, False
-            return val, True
         except Exception:
             return -1, False
+        reason = _watermark_reset_reason(doc, self._bot_id, now_s)
+        if reason is not None:
+            if val >= 0:
+                self._append_audit({"at": _utc_iso(now_s), "code": "REPLAY_WATERMARK_RESET", "reason": reason, "last_update_id": val})
+            return -1, True
+        return val, True
 
     def _save_last_update_id(self, update_id: int, now_s: int) -> None:
         _atomic_write_json(
@@ -679,6 +788,8 @@ class TelegramKillBridge:
             {
                 "schema": "apex.ops.telegram_kill_bridge.replay.v1",
                 "last_update_id": update_id,
+                "bot_id": self._bot_id,
+                "updated_at_s": now_s,
                 "updated_at_utc": _utc_iso(now_s),
             },
         )
@@ -767,9 +878,37 @@ class TelegramKillBridge:
             preserved += 1 if outcome == "PRESERVED" else 0
         return written, wrote, preserved
 
+    def _write_live_flags(self, flags: Mapping[str, str], *, marker: str, scope: str, update_id: int,
+                          now_s: int) -> Tuple[List[str], int, int, List[str], Dict[str, str]]:
+        """W62 E1: create the live loops' own allowlisted flags, create-only. A loop whose folder does not exist on this host is
+        NOT_DEPLOYED (nothing created); an error is FAILED and never reported as halted. Returns (written, wrote, preserved, reply
+        lines, {path: outcome})."""
+        written: List[str] = []
+        wrote = preserved = 0
+        lines: List[str] = []
+        outcomes: Dict[str, str] = {}
+        for label, rel in flags.items():
+            try:
+                p = _safe_live_flag_path(self.config.root, rel)
+                if not p.parent.is_dir():
+                    outcome = "NOT_DEPLOYED"
+                else:
+                    outcome = _write_flag_preserve_existing(
+                        p, self._flag_payload(marker=marker, scope=scope, update_id=update_id, now_s=now_s))
+            except Exception as exc:
+                outcome = "FAILED"
+                self._append_audit({"at": _utc_iso(now_s), "code": "LIVE_FLAG_WRITE_FAILED", "path": rel, "error": type(exc).__name__})
+            if outcome in {"WROTE", "PRESERVED"}:
+                written.append(rel)
+                wrote += 1 if outcome == "WROTE" else 0
+                preserved += 1 if outcome == "PRESERVED" else 0
+            outcomes[rel] = outcome
+            lines.append(f"- {label} ({rel}): {outcome.replace('_', ' ')}")
+        return written, wrote, preserved, lines, outcomes
+
     def _exec_halt(self, args: Sequence[str], *, update_id: int, now_s: int) -> BridgeResult:
         if not args or (len(args) == 1 and args[0].strip().lower() == "all"):
-            _atomic_write_json(
+            _write_flag_json(
                 self._global_halt_path,
                 self._flag_payload(marker=HALT_MARKER, scope="GLOBAL_ALL", update_id=update_id, now_s=now_s),
             )
@@ -792,24 +931,32 @@ class TelegramKillBridge:
             written.extend(mev_written)
             wrote += mev_wrote
             preserved += mev_preserved
+            live_written, live_wrote, live_preserved, live_lines, live = self._write_live_flags(
+                LIVE_HALT_FLAGS, marker=HALT_MARKER, scope="GLOBAL_ALL", update_id=update_id, now_s=now_s)
+            written.extend(live_written)
+            wrote += live_wrote
+            preserved += live_preserved
+            failed = any(v == "FAILED" for v in live.values())
+            all_live = all(v in {"WROTE", "PRESERVED"} for v in live.values())
 
             reply = self._scrub(
-                f"APEX GLOBAL HALT ACTIVE ({_utc_iso(now_s)})\n"
-                f"- GLOBAL_HALT: WRITTEN\n"
+                (f"APEX GLOBAL HALT INCOMPLETE ({_utc_iso(now_s)})\n" if failed else f"APEX GLOBAL HALT ACTIVE ({_utc_iso(now_s)})\n")
+                + f"- GLOBAL_HALT: WRITTEN\n"
                 f"- Desks halted: {len(APEX_DESKS)}/{len(APEX_DESKS)} + carry_exec\n"
                 f"- Zero-cap bots halted: {len(ZERO_CAP_BOTS)}/{len(ZERO_CAP_BOTS)} (incl. mev_bot v2.5/v3/Felix/Atom)\n"
-                f"- Newly written: {wrote}, existing preserved: {preserved}\n"
-                f"- {HALT_SCOPE_DISCLAIMER}"
+                + "".join(line + "\n" for line in live_lines)
+                + f"- Newly written: {wrote}, existing preserved: {preserved}\n"
+                f"- {LIVE_SCOPE_NOTE if all_live else HALT_SCOPE_DISCLAIMER}"
             )
             return BridgeResult(
-                ok=True,
-                code="GLOBAL_HALT_WRITTEN",
+                ok=not failed,
+                code="HALT_WRITE_FAILED" if failed else "GLOBAL_HALT_WRITTEN",
                 authorized=True,
                 command="/halt all",
                 update_id=update_id,
                 reply_text=reply,
                 written_paths=tuple(written),
-                details={"global_halt_active": True, "wrote": wrote, "preserved": preserved},
+                details={"global_halt_active": True, "wrote": wrote, "preserved": preserved, "live_flags": live},
             )
 
         if len(args) != 1:
@@ -825,7 +972,7 @@ class TelegramKillBridge:
             )
         rel = MANAGED_HALT_TARGETS[cand]
         p = _safe_paper_path(self.config.root, rel)
-        _atomic_write_json(p, self._flag_payload(marker=HALT_MARKER, scope=f"TARGET:{cand}", update_id=update_id, now_s=now_s))
+        _write_flag_json(p, self._flag_payload(marker=HALT_MARKER, scope=f"TARGET:{cand}", update_id=update_id, now_s=now_s))
         written = [f"state/paper/{rel}"]
         if cand == "mev_bot":
             written.extend(self._write_mev_family_halts(scope_prefix="TARGET", update_id=update_id, now_s=now_s)[0])
@@ -846,11 +993,11 @@ class TelegramKillBridge:
     def _exec_flatten(self, args: Sequence[str], *, update_id: int, now_s: int) -> BridgeResult:
         """Write paper/ops HALT + FLATTEN flags strictly under state/paper (never touches ARMED or signs orders)."""
         if not args or (len(args) == 1 and args[0].strip().lower() == "all"):
-            _atomic_write_json(
+            _write_flag_json(
                 self._global_halt_path,
                 self._flag_payload(marker=HALT_MARKER, scope="FLATTEN_GLOBAL_HALT", update_id=update_id, now_s=now_s),
             )
-            _atomic_write_json(
+            _write_flag_json(
                 self._global_flatten_path,
                 self._flag_payload(marker=FLATTEN_MARKER, scope="GLOBAL_FLATTEN", update_id=update_id, now_s=now_s),
             )
@@ -862,21 +1009,32 @@ class TelegramKillBridge:
                     self._flag_payload(marker=FLATTEN_MARKER, scope=f"FLATTEN:{tid}", update_id=update_id, now_s=now_s),
                 )
                 written.append(f"state/paper/{rel}")
+            # W62 E1: the mainnet book's FLATTEN first (its closes still go under HALT), then the live HALTs
+            live_written, _, _, live_lines, live = self._write_live_flags(
+                LIVE_FLATTEN_FLAGS, marker=FLATTEN_MARKER, scope="GLOBAL_FLATTEN", update_id=update_id, now_s=now_s)
+            more_written, _, _, more_lines, more = self._write_live_flags(
+                LIVE_HALT_FLAGS, marker=HALT_MARKER, scope="FLATTEN_GLOBAL_HALT", update_id=update_id, now_s=now_s)
+            written.extend(live_written + more_written)
+            live.update(more)
+            failed = any(v == "FAILED" for v in live.values())
+            all_live = all(v in {"WROTE", "PRESERVED"} for v in live.values())
             reply = self._scrub(
-                f"APEX EMERGENCY FLATTEN REQUESTED ({_utc_iso(now_s)})\n"
-                f"- GLOBAL_HALT + GLOBAL_FLATTEN: WRITTEN\n"
+                (f"APEX EMERGENCY FLATTEN INCOMPLETE ({_utc_iso(now_s)})\n" if failed else f"APEX EMERGENCY FLATTEN REQUESTED ({_utc_iso(now_s)})\n")
+                + f"- GLOBAL_HALT + GLOBAL_FLATTEN: WRITTEN\n"
                 f"- Targets flagged: {len(MANAGED_FLATTEN_TARGETS)} desks/carry\n"
-                f"- Note: Live mainnet exchange flatten requires Control Center owner action or HL API wallet revocation."
+                + "".join(line + "\n" for line in live_lines + more_lines)
+                + (f"- {LIVE_SCOPE_NOTE}" if all_live else
+                   "- Note: a live loop not flagged here needs Control Center owner action or HL API wallet revocation.")
             )
             return BridgeResult(
-                ok=True,
-                code="GLOBAL_FLATTEN_WRITTEN",
+                ok=not failed,
+                code="HALT_WRITE_FAILED" if failed else "GLOBAL_FLATTEN_WRITTEN",
                 authorized=True,
                 command="/flatten all",
                 update_id=update_id,
                 reply_text=reply,
                 written_paths=tuple(written),
-                details={"global_flatten_active": True, "targets_count": len(MANAGED_FLATTEN_TARGETS)},
+                details={"global_flatten_active": True, "targets_count": len(MANAGED_FLATTEN_TARGETS), "live_flags": live},
             )
 
         if len(args) != 1:
@@ -892,7 +1050,7 @@ class TelegramKillBridge:
             )
         rel = MANAGED_FLATTEN_TARGETS[cand]
         p = _safe_paper_path(self.config.root, rel)
-        _atomic_write_json(p, self._flag_payload(marker=FLATTEN_MARKER, scope=f"FLATTEN:{cand}", update_id=update_id, now_s=now_s))
+        _write_flag_json(p, self._flag_payload(marker=FLATTEN_MARKER, scope=f"FLATTEN:{cand}", update_id=update_id, now_s=now_s))
         return BridgeResult(
             ok=True,
             code="TARGET_FLATTEN_WRITTEN",
@@ -907,7 +1065,7 @@ class TelegramKillBridge:
     def _exec_kill_bots(self, args: Sequence[str], *, update_id: int, now_s: int) -> BridgeResult:
         """Halt all 11/11 zero-cap bots (mev_bot v2.5/v3 + 10 standalone bots) or one allowlisted bot."""
         if not args or (len(args) == 1 and args[0].strip().lower() == "all"):
-            _atomic_write_json(
+            _write_flag_json(
                 self._global_halt_path,
                 self._flag_payload(marker=HALT_MARKER, scope="KILL_BOTS_ALL", update_id=update_id, now_s=now_s),
             )
@@ -961,7 +1119,7 @@ class TelegramKillBridge:
             )
         rel = f"{cand}/HALT"
         p = _safe_paper_path(self.config.root, rel)
-        _atomic_write_json(p, self._flag_payload(marker=HALT_MARKER, scope=f"KILL_BOT:{cand}", update_id=update_id, now_s=now_s))
+        _write_flag_json(p, self._flag_payload(marker=HALT_MARKER, scope=f"KILL_BOT:{cand}", update_id=update_id, now_s=now_s))
         written = [f"state/paper/{rel}"]
         if cand == "mev_bot":
             written.extend(self._write_mev_family_halts(scope_prefix="KILL_BOT", update_id=update_id, now_s=now_s)[0])
@@ -1066,14 +1224,18 @@ class TelegramKillBridge:
         args = parts[1:]
         is_risk_reduction = cmd in {"/halt", "/flatten", "/kill_bots"}
 
-        # Durable anti-replay (never blocks emergency risk-reduction if replay file is corrupt)
-        last_uid, replay_healthy = self._load_last_update_id()
+        # Durable anti-replay. Never blocks emergency risk reduction (W62 H-1): a corrupt file, a watermark from another bot token or
+        # Telegram's week-idle random id reset must not swallow the owner's /halt; a repeated HALT/FLATTEN only re-asserts flags.
+        last_uid, replay_healthy = self._load_last_update_id(now)
         if not replay_healthy:
             if not is_risk_reduction:
                 return BridgeResult(
                     ok=False, code="REPLAY_STATE_CORRUPT", authorized=True, command=cmd, update_id=update_id,
                     reply_text="FAILED CLOSED: anti-replay state file unreadable.",
                 )
+        elif update_id <= last_uid and is_risk_reduction:
+            self._append_audit({"at": _utc_iso(now), "code": "REPLAY_UPDATE_ID_RISK_REDUCTION_ALLOWED", "command": cmd,
+                                "update_id": update_id, "last_update_id": last_uid})
         elif update_id <= last_uid:
             return BridgeResult(
                 ok=False, code="REPLAY_UPDATE_ID", authorized=True, command=cmd, update_id=update_id,
@@ -1143,7 +1305,7 @@ class TelegramKillBridge:
             raise BridgeError("BRIDGE_DISARMED", f"Telegram bridge is disarmed ({self.config.disarmed_reason})")
         now = int(self._clock() if now_s is None else now_s)
         call = self._require_transport()
-        last_uid, healthy = self._load_last_update_id()
+        last_uid, healthy = self._load_last_update_id(now)   # foreign/stale watermarks are reset: never seed a high offset (W62 H-1)
         offset = (last_uid + 1) if (healthy and last_uid >= 0) else 0
         resp = call("getUpdates", {"offset": offset, "timeout": 0, "allowed_updates": ["message"]}, timeout_s)
         updates = resp.get("result") if isinstance(resp, Mapping) else None

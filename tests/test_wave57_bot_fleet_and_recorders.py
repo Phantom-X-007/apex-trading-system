@@ -194,6 +194,17 @@ def test_04_poll_offset_does_not_advance_on_unhandled_global_halt_oserror(tmp_pa
         real_atomic_write(path, payload)
 
     monkeypatch.setattr(tg, "_atomic_write_json", flaky_atomic_write)
+    # W62 H-2: the empty-file fallback must fail too for the write to stay unhandled (a full disk now still gets an empty HALT)
+    real_empty = tg._create_empty_flag
+    empty_fail_once = {"armed": True}
+
+    def flaky_empty(path: Path) -> bool:
+        if path.name == "GLOBAL_HALT" and empty_fail_once["armed"]:
+            empty_fail_once["armed"] = False
+            return False
+        return real_empty(path)
+
+    monkeypatch.setattr(tg, "_create_empty_flag", flaky_empty)
 
     bot = tg.TelegramKillSwitchBot(tg.KillSwitchConfig(root=tmp_path, owner_chat_id=OWNER_CHAT), transport=transport)
     with pytest.raises(OSError, match="transient disk full"):
@@ -232,9 +243,11 @@ def test_05_stale_and_future_halt_bypass_freshness_with_age_s_and_replay_guard(t
     assert res_stale.details["age_s"] == 300
     assert "300s" in (res_stale.reply_text or "")
 
-    # Replaying update_id=4 is still rejected
+    # W62 H-1: replaying update_id=4 as /halt re-asserts the halt; as any other command it is still rejected
     replay = bot.handle_update(_upd(4, "/halt all", date_s=T0_S - 300), now_s=T0_S)
-    assert replay.ok is False and replay.code == "REPLAY_UPDATE_ID"
+    assert replay.ok is True and replay.code == "GLOBAL_HALT_WRITTEN"
+    replay_status = bot.handle_update(_upd(4, "/status"), now_s=T0_S)
+    assert replay_status.ok is False and replay_status.code == "REPLAY_UPDATE_ID"
 
     # Owner future-dated targeted /halt executes with negative age_s
     res_future = bot.handle_update(_upd(5, "/halt mev_bot", date_s=T0_S + 60), now_s=T0_S)

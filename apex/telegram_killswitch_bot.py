@@ -94,6 +94,12 @@ DEFAULT_MAX_FUTURE_SKEW_S: int = 30
 DEFAULT_TAP_TTL_S: int = 60
 MAX_TAP_TTL_S: int = 300
 DEFAULT_HIGH_SIZE_TAP_THRESHOLD_USD: Decimal = Decimal("10000")
+# W62 H-1: Telegram update_ids are per bot token, and after a week with no updates the next id is chosen at random. A durable
+# watermark (anti-replay or getUpdates offset) is therefore trusted only when it carries THIS bot's id and is younger than this;
+# otherwise it is reset. Safe: Telegram keeps an update at most 24 h and never redelivers one confirmed by an earlier getUpdates,
+# and every non-/halt command is also refused once older than max_message_age_s (<= 1 h).
+WATERMARK_MAX_AGE_S: int = 6 * 86_400
+_BOT_ID_RE = re.compile(r"^\s*([0-9]{1,20}):")
 _MAX_HTTP_BYTES: int = 1_048_576
 _MAX_JSON_BYTES: int = 4_194_304
 
@@ -416,6 +422,55 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
         raise
 
 
+def _bot_id_of(token: Any) -> int | None:
+    """The numeric bot id that prefixes a Telegram bot token (``<id>:<secret>``); None when unknown. Never the secret part."""
+    m = _BOT_ID_RE.match(token) if isinstance(token, str) else None
+    return int(m.group(1)) if m else None
+
+
+def _watermark_reset_reason(doc: Mapping[str, Any], bot_id: int | None, now_s: int) -> str | None:
+    """None when a durable update_id watermark may be trusted, else why it must be reset (W62 H-1): written under another bot token
+    (or before bot ids were recorded), undated, or older than WATERMARK_MAX_AGE_S."""
+    stored = doc.get("bot_id")
+    if stored is not None and type(stored) is not int:
+        return "BOT_ID_MALFORMED"
+    if stored != bot_id:
+        return "BOT_ID_CHANGED"
+    at = doc.get("updated_at_s")
+    if type(at) is not int:
+        return "WATERMARK_UNDATED"
+    if now_s - at > WATERMARK_MAX_AGE_S:
+        return "WATERMARK_EXPIRED"
+    return None
+
+
+def _create_empty_flag(path: Path) -> bool:
+    """W62 H-2 disk-full fallback for a HALT flag: every loop only tests that the file exists, and an empty file needs a directory
+    entry but no data block, so O_CREAT|O_EXCL still lands when the payload write fails with ENOSPC. Never follows or replaces a
+    symlink, never truncates an existing file. True only when ``path`` is a regular file afterwards."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    try:
+        os.close(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
+        pass
+    except OSError:
+        return False
+    return path.is_file() and not path.is_symlink()
+
+
+def _write_flag_json(path: Path, payload: Mapping[str, Any]) -> None:
+    """Write a HALT flag with its JSON payload; when that fails (disk full) create it empty instead. Raises the original error only
+    when the flag still does not exist, so a halt is never reported that did not happen."""
+    try:
+        _atomic_write_json(path, payload)
+    except OSError:
+        if not _create_empty_flag(path):
+            raise
+
+
 def _is_fleet_global_halt_mirror(path: Path) -> bool:
     """True when `path` is a fleet-supervisor GLOBAL_HALT mirror marker that Telegram may atomically upgrade."""
     try:
@@ -428,7 +483,18 @@ def _is_fleet_global_halt_mirror(path: Path) -> bool:
 
 
 def _write_halt_preserve_existing(path: Path, payload: Mapping[str, Any]) -> str:
-    """Create HALT atomically if absent, upgrade fleet mirror markers, and preserve existing breaker/owner HALTs."""
+    """Create HALT atomically if absent, upgrade fleet mirror markers, and preserve existing breaker/owner HALTs. On a write error
+    (disk full) the HALT is created empty instead (W62 H-2); the error is raised only when no HALT exists afterwards."""
+    existed = path.is_file() and not path.is_symlink()
+    try:
+        return _write_halt_preserve_existing_full(path, payload)
+    except OSError:
+        if not _create_empty_flag(path):
+            raise
+        return "ALREADY_HALTED" if existed else "WROTE"
+
+
+def _write_halt_preserve_existing_full(path: Path, payload: Mapping[str, Any]) -> str:
     if path.is_symlink():
         raise KillSwitchError("SYMLINK_FORBIDDEN", "Refusing symlink HALT target")
     if path.is_file():
@@ -654,7 +720,9 @@ class TelegramKillSwitchBot:
         self._audit_path = _safe_paper_path(config.root, "telegram_killswitch/audit.jsonl")
         self._global_halt_path = _safe_paper_path(config.root, "GLOBAL_HALT")
         self._heartbeat_path = _safe_paper_path(config.root, "telegram_killswitch/heartbeat.json")
-        self._poll_offset: int = self._load_poll_offset()
+        self._bot_id: int | None = _bot_id_of(config.bot_token or os.environ.get(BOT_TOKEN_ENV_VAR))
+        self._poll_offset: int = 0                      # in-process getUpdates offset; durable copy read per poll (W62 H-1)
+        self._poll_offset_at_s: int | None = None
 
     def _scrub(self, text: Any) -> str:
         return scrub_sensitive_text(text, extra_secrets=self._extra_secrets)
@@ -671,8 +739,9 @@ class TelegramKillSwitchBot:
             pass
 
     # --- durable anti-replay state ---
-    def _load_last_update_id(self) -> tuple[int, bool]:
-        """Return (last_update_id, state_healthy). Missing file initializes cleanly to (-1, True)."""
+    def _load_last_update_id(self, now_s: int) -> tuple[int, bool]:
+        """Return (last_update_id, state_healthy). Missing file initializes cleanly to (-1, True). A watermark written under another
+        bot token, or older than WATERMARK_MAX_AGE_S, is reset to (-1, True) and audited (W62 H-1)."""
         if not self._replay_path.exists():
             return -1, True
         try:
@@ -680,9 +749,14 @@ class TelegramKillSwitchBot:
             val = data.get("last_update_id")
             if type(val) is not int or val < -1:
                 return -1, False
-            return val, True
         except Exception:
             return -1, False
+        reason = _watermark_reset_reason(data, self._bot_id, now_s)
+        if reason is not None:
+            if val >= 0:
+                self._append_audit({"at": _utc_iso(now_s), "code": "REPLAY_WATERMARK_RESET", "reason": reason, "last_update_id": val})
+            return -1, True
+        return val, True
 
     def _save_last_update_id(self, update_id: int, now_s: int) -> None:
         _atomic_write_json(
@@ -690,18 +764,23 @@ class TelegramKillSwitchBot:
             {
                 "schema": "apex.telegram_killswitch.replay.v1",
                 "last_update_id": update_id,
+                "bot_id": self._bot_id,
+                "updated_at_s": now_s,
                 "updated_at_utc": _utc_iso(now_s),
             },
         )
 
-    def _load_poll_offset(self) -> int:
-        """Read durable getUpdates poll offset (separate from authenticated anti-replay watermark)."""
+    def _load_poll_offset(self, now_s: int) -> int:
+        """Read durable getUpdates poll offset (separate from authenticated anti-replay watermark). 0 unless it was written by this
+        bot token within WATERMARK_MAX_AGE_S: a foreign or stale offset would confirm (drop) this bot's pending /halt (W62 H-1)."""
         if not self._poll_offset_path.exists():
             return 0
         try:
             data = _read_regular_json(self._poll_offset_path)
             val = data.get("next_offset")
-            return val if (type(val) is int and val >= 0) else 0
+            if type(val) is not int or val < 0 or _watermark_reset_reason(data, self._bot_id, now_s) is not None:
+                return 0
+            return val
         except Exception:
             return 0
 
@@ -712,6 +791,8 @@ class TelegramKillSwitchBot:
                 {
                     "schema": "apex.telegram_killswitch.poll_offset.v1",
                     "next_offset": next_offset,
+                    "bot_id": self._bot_id,
+                    "updated_at_s": now_s,
                     "updated_at_utc": _utc_iso(now_s),
                 },
             )
@@ -852,7 +933,7 @@ class TelegramKillSwitchBot:
                 errors.append(f"{target_id}:{self._scrub(exc)}")
 
         global_payload = self._halt_payload(scope="GLOBAL_ALL", update_id=update_id, now_s=now_s)
-        _atomic_write_json(self._global_halt_path, global_payload)
+        _write_flag_json(self._global_halt_path, global_payload)   # W62 H-2: created empty if the disk is full
         halted.insert(0, "state/paper/GLOBAL_HALT")
         wrote_count += 1
 
@@ -1490,8 +1571,9 @@ class TelegramKillSwitchBot:
                     reply_text="REJECTED: future-dated message outside clock skew tolerance.",
                 )
 
-        # Step 4: Durable monotonically increasing update_id anti-replay guard
-        last_uid, replay_healthy = self._load_last_update_id()
+        # Step 4: Durable monotonically increasing update_id anti-replay guard (never blocks /halt: re-halting is harmless, and a
+        # watermark from another bot token or a week-idle id reset must not swallow the owner's halt; W62 H-1)
+        last_uid, replay_healthy = self._load_last_update_id(now)
         if not replay_healthy:
             if cmd != "/halt":
                 self._append_audit({"at": _utc_iso(now), "code": "REPLAY_STATE_CORRUPT", "update_id": update_id})
@@ -1504,6 +1586,8 @@ class TelegramKillSwitchBot:
                     reply_text="FAILED CLOSED: anti-replay state file unreadable.",
                 )
             # Risk reduction (/halt) is never blocked by corrupt replay metadata once owner auth passes
+        elif update_id <= last_uid and cmd == "/halt":
+            self._append_audit({"at": _utc_iso(now), "code": "REPLAY_UPDATE_ID_HALT_ALLOWED", "update_id": update_id, "last_update_id": last_uid})
         elif update_id <= last_uid:
             self._append_audit({"at": _utc_iso(now), "code": "REPLAY_UPDATE_ID", "update_id": update_id, "last_update_id": last_uid})
             return CommandResult(
@@ -1622,9 +1706,10 @@ class TelegramKillSwitchBot:
         """Fetch updates once via transport, execute commands, and reply ONLY to verified owner."""
         now = _validate_positive_int(now_s, "now_s")
         call = self._require_transport()
-        last_uid, healthy = self._load_last_update_id()
+        last_uid, healthy = self._load_last_update_id(now)
         replay_offset = (last_uid + 1) if (healthy and last_uid >= 0) else 0
-        offset = max(self._poll_offset, self._load_poll_offset(), replay_offset)
+        mem_fresh = self._poll_offset_at_s is not None and now - self._poll_offset_at_s <= WATERMARK_MAX_AGE_S
+        offset = max(self._poll_offset if mem_fresh else 0, self._load_poll_offset(now), replay_offset)
         try:
             resp = call("getUpdates", {"offset": offset, "timeout": 0, "allowed_updates": ["message"]}, timeout_s)
         except Exception as exc:
@@ -1640,8 +1725,8 @@ class TelegramKillSwitchBot:
             # updates never stall polling, while an unhandled exception (e.g. OSError writing GLOBAL_HALT) retries.
             res = self.handle_update(upd, now_s=now)
             upd_id = upd.get("update_id") if isinstance(upd, Mapping) else None
-            if type(upd_id) is int and upd_id >= 0 and upd_id + 1 > self._poll_offset:
-                self._poll_offset = upd_id + 1
+            if type(upd_id) is int and upd_id >= 0 and (upd_id + 1 > self._poll_offset or not mem_fresh):
+                self._poll_offset, self._poll_offset_at_s, mem_fresh = upd_id + 1, now, True
                 self._save_poll_offset(self._poll_offset, now)
             results.append(res)
             # NEVER send a reply to an unauthorized sender!

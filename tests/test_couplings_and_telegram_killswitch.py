@@ -1338,9 +1338,12 @@ def test_74_stale_and_future_messages_rejected(tmp_path: Path):
     assert "121s" in (stale_halt.reply_text or "")
     assert (tmp_path / "state" / "paper" / "GLOBAL_HALT").is_file()
 
-    # Replay protection still holds for /halt
+    # W62 H-1: a replayed /halt halts again (harmless re-assertion, audited); replay protection holds for every other command
     replay_halt = bot.handle_update(_make_update(3, "/halt all", date_s=T0_S - 121), now_s=T0_S)
-    assert replay_halt.ok is False and replay_halt.code == "REPLAY_UPDATE_ID"
+    assert replay_halt.ok is True and replay_halt.code == "GLOBAL_HALT_WRITTEN"
+    assert (tmp_path / "state" / "paper" / "GLOBAL_HALT").is_file()
+    replay_status = bot.handle_update(_make_update(3, "/status"), now_s=T0_S)
+    assert replay_status.ok is False and replay_status.code == "REPLAY_UPDATE_ID"
 
     future_halt = bot.handle_update(_make_update(4, "/halt all", date_s=T0_S + 45), now_s=T0_S)
     assert future_halt.ok is True and future_halt.code == "GLOBAL_HALT_WRITTEN"
@@ -1352,12 +1355,18 @@ def test_75_anti_replay_rejects_duplicate_and_lower_update_ids_durably(tmp_path:
     bot1 = tg.TelegramKillSwitchBot(cfg)
     assert bot1.handle_update(_make_update(50, "/status"), now_s=T0_S).ok is True
     assert bot1.handle_update(_make_update(50, "/status"), now_s=T0_S).code == "REPLAY_UPDATE_ID"
-    assert bot1.handle_update(_make_update(49, "/halt all"), now_s=T0_S).code == "REPLAY_UPDATE_ID"
+    assert bot1.handle_update(_make_update(49, "/status"), now_s=T0_S).code == "REPLAY_UPDATE_ID"
+    # W62 H-1: a lower-id /halt is never swallowed (it only re-asserts HALT) and never rolls the watermark back
+    assert bot1.handle_update(_make_update(49, "/halt all"), now_s=T0_S).code == "GLOBAL_HALT_WRITTEN"
+    replay_file = tmp_path / "state" / "paper" / "telegram_killswitch" / "replay_state.json"
+    assert json.loads(replay_file.read_text(encoding="utf-8"))["last_update_id"] == 50
 
     # Restart bot (new instance reads durable replay_state.json from disk)
     bot2 = tg.TelegramKillSwitchBot(cfg)
-    assert bot2.handle_update(_make_update(50, "/halt all"), now_s=T0_S).code == "REPLAY_UPDATE_ID"
+    assert bot2.handle_update(_make_update(50, "/status"), now_s=T0_S).code == "REPLAY_UPDATE_ID"
+    assert bot2.handle_update(_make_update(50, "/halt all"), now_s=T0_S).code == "GLOBAL_HALT_WRITTEN"
     assert bot2.handle_update(_make_update(51, "/status"), now_s=T0_S).ok is True
+    assert bot2.handle_update(_make_update(51, "/status"), now_s=T0_S).code == "REPLAY_UPDATE_ID"
 
 
 def test_76_corrupt_replay_state_blocks_status_but_never_blocks_fresh_halt(tmp_path: Path):
