@@ -230,7 +230,8 @@ def test_hyperliquid_book_mids_orders_fills_and_margin():
                                                 "status": "open", "statusTimestamp": NOW}]}
     c.apply_frame("hyperliquid", p.parse(j(upd), NOW))
     assert c.get_order_status("hyperliquid", hl_cloid) | {"ts_ms": 0} == {
-        "status": "partially_filled", "filled_qty": "0.6", "avg_fill_price": None, "venue_order_id": "77", "ts_ms": 0, "source": "ws"}
+        "status": "partially_filled", "filled_qty": "0.6", "avg_fill_price": None, "venue_order_id": "77", "ts_ms": 0, "source": "ws",
+        "qty_unit": "base", "venue_filled_qty": "0.6"}
     fill = {"channel": "userEvents", "data": {"fills": [{"coin": "BTC", "px": "97000", "sz": "0.4", "side": "B", "time": NOW + 1,
                                                          "oid": 77, "tid": 9001, "hash": "0x00", "cloid": hl_cloid}]}}
     c.apply_frame("hyperliquid", p.parse(j(fill), NOW + 1))
@@ -327,12 +328,12 @@ def test_bybit_private_order_execution_wallet_and_controls():
     assert (m.equity_usd, m.used_margin_usd) == (D("4900.5"), D("1000"))
     assert p.parse(j({"op": "auth", "success": True, "ret_msg": ""}), NOW).control == "auth_ok"
     assert p.parse(j({"success": True, "ret_msg": "pong", "op": "ping"}), NOW).control == "pong"
-    assert p.parse(j({"op": "subscribe", "success": False, "ret_msg": "bad topic"}), NOW).control == "error:bad topic"
+    assert p.parse(j({"op": "subscribe", "success": False, "ret_msg": "bad topic"}), NOW).control == "error:subscribe"
 
 
 # ================================================================================================ OKX
 def test_okx_bbo_orders_account_and_text_pong():
-    c, p = W.LiveVenueStateCache(), W.make_parser("okx")
+    c, p = W.LiveVenueStateCache(), W.make_parser("okx", ct_val={"BTC-USDT-SWAP": D("0.01")})
     bbo = {"arg": {"channel": "bbo-tbt", "instId": "BTC-USDT-SWAP"},
            "data": [{"asks": [["97001.1", "12", "0", "3"]], "bids": [["97001", "40", "0", "5"]], "ts": str(NOW - 1), "seqId": 123456}]}
     c.apply_frame("okx", p.parse(j(bbo), NOW))
@@ -351,7 +352,7 @@ def test_okx_bbo_orders_account_and_text_pong():
     orders["data"][0].update({"state": "filled", "accFillSz": "5", "fillSz": "3", "fillPx": "97001.2", "tradeId": "242589208"})
     c.apply_frame("okx", p.parse(j(orders), NOW + 1))
     st = c.get_order_status("okx", cloid(3))
-    assert (st["status"], st["filled_qty"]) == ("filled", "5")
+    assert (st["status"], st["filled_qty"], st["qty_unit"]) == ("filled", "0.05", "base")                     # 5 contracts x 0.01
     acct = {"arg": {"channel": "account"}, "data": [{"totalEq": "10000", "adjEq": "9800", "imr": "1200", "uTime": str(NOW)}]}
     c.apply_frame("okx", p.parse(j(acct), NOW))
     m = c.get_fresh_margin("okx", NOW)
@@ -383,7 +384,8 @@ def test_deribit_ticker_orders_trades_portfolio_and_heartbeat():
          "amount": 10, "price": 97000.5, "timestamp": NOW}]}}
     c.apply_frame("deribit", p.parse(j(trades), NOW + 1))
     st = c.get_order_status("deribit", cloid(4))
-    assert (st["status"], st["filled_qty"], st["avg_fill_price"]) == ("partially_filled", "10", "97000.5")
+    assert (st["status"], st["filled_qty"], st["avg_fill_price"]) == ("partially_filled", None, "97000.5")     # inverse: USD
+    assert (st["venue_filled_qty"], st["qty_unit"]) == ("10", "usd")
     orders["params"]["data"].update({"order_state": "cancelled", "filled_amount": 10})
     c.apply_frame("deribit", p.parse(j(orders), NOW + 2))
     assert c.get_order_status("deribit", cloid(4))["status"] == "canceled"
@@ -435,7 +437,7 @@ def test_polymarket_book_price_change_orders_and_trades():
     assert (st["status"], st["filled_qty"], st["avg_fill_price"]) == ("partially_filled", "4", "0.57")
     c.apply_frame("polymarket", p.parse(j({**order, "type": "UPDATE", "size_matched": "10"}), NOW + 3))
     assert c.get_order_status("polymarket", order["id"])["status"] == "filled"
-    assert p.parse(j({**trade, "id": "x2", "status": "FAILED"}), NOW).orders == ()
+    assert [e.event for e in p.parse(j({**trade, "id": "x2", "status": "FAILED"}), NOW).orders] == ["fill_failed"]
     assert p.parse("PONG", NOW).control == "pong"
 
 
@@ -581,7 +583,7 @@ def test_runner_subscribes_reads_pings_reconnects_and_stops():
     c = W.LiveVenueStateCache()
     bbo = j({"arg": {"channel": "bbo-tbt", "instId": "BTC-USDT"}, "data": [{"asks": [["97001", "1", "0", "1"]],
                                                                           "bids": [["97000", "1", "0", "1"]], "ts": str(NOW), "seqId": 1}]})
-    s1 = FakeSocket([bbo, "{not json", "pong"])                                                   # then the venue drops it
+    s1 = FakeSocket([j({"event": "login", "code": "0", "msg": ""}), bbo, "{not json", "pong"])     # then the venue drops it
     s2 = FakeSocket([bbo.replace('"seqId": 1', '"seqId": 2'), "__SILENCE__"], close_after=False)
     fake = FakeConnect([s1, s2])
     clock = iter(range(NOW, NOW + 10_000))
@@ -604,7 +606,7 @@ def test_runner_subscribes_reads_pings_reconnects_and_stops():
     assert "ping" in s2.sent and s2.closed                                                       # app ping on silence; graceful stop
     h = c.health_snapshot(NOW + 5_000)["venues"]["okx"]
     assert (h["connects"], h["reconnects"], h["rejected_frames"], h["connected"]) == (2, 1, 1, False)
-    assert h["messages"] == 4 and h["errors"] >= 1 and delays                                    # backoff consulted between them
+    assert h["messages"] == 5 and h["errors"] >= 1 and delays                                    # backoff consulted between them
     assert c.get_fresh_quote("okx", "BTC-USDT", NOW + 50).bid == D("97000")
 
 
@@ -980,3 +982,318 @@ def test_modules_are_read_only_mainnet_only_float_free_and_unreachable():
     from tests.test_live_reachability import compute_live_reachable
     reach = compute_live_reachable(ROOT)
     assert "apex/live/live_ws_streams.py" not in reach and "apex/live/cex_signed_transports.py" not in reach
+
+
+# ================================================================================================ PR #506 review regressions
+def test_a1_okx_contract_and_deribit_inverse_fills_are_base_units_or_none():
+    row = {"instId": "BTC-USDT-SWAP", "clOrdId": cloid(80), "ordId": "9", "state": "filled", "side": "buy", "accFillSz": "3",
+           "fillSz": "3", "fillPx": "100000", "tradeId": "77", "uTime": str(NOW)}
+    frame = j({"arg": {"channel": "orders"}, "data": [row]})
+    c = W.LiveVenueStateCache()
+    c.apply_frame("okx", W.make_parser("okx").parse(frame, NOW))                                 # no ctVal: contracts, not base
+    st = c.get_order_status("okx", cloid(80))
+    assert (st["status"], st["filled_qty"], st["venue_filled_qty"], st["qty_unit"]) == ("filled", None, "3", "contracts")
+    c = W.LiveVenueStateCache()
+    c.apply_frame("okx", W.make_parser("okx", ct_val={"BTC-USDT-SWAP": D("0.01")}).parse(frame, NOW))
+    st = c.get_order_status("okx", cloid(80))
+    assert (st["filled_qty"], st["avg_fill_price"], st["qty_unit"]) == ("0.03", "100000", "base")
+    inverse = j({"arg": {"channel": "orders"}, "data": [{**row, "instId": "BTC-USD-SWAP"}]})
+    c = W.LiveVenueStateCache()
+    c.apply_frame("okx", W.make_parser("okx", ct_val={"BTC-USD-SWAP": D("100")}).parse(inverse, NOW))   # USD face value: never base
+    assert c.get_order_status("okx", cloid(80))["filled_qty"] is None
+    spot = j({"arg": {"channel": "orders"}, "data": [{**row, "instId": "BTC-USDT"}]})
+    c = W.LiveVenueStateCache()
+    c.apply_frame("okx", W.make_parser("okx").parse(spot, NOW))
+    assert c.get_order_status("okx", cloid(80))["filled_qty"] == "3"
+    with pytest.raises(ValueError):
+        W.make_parser("okx", ct_val={"BTC-USDT-SWAP": "0.01"})
+    p = W.make_parser("deribit")
+    for name, want in (("BTC-PERPETUAL", None), ("BTC-27DEC26", None), ("BTC_USDC-PERPETUAL", "0.5"), ("BTC-27DEC26-100000-C", "0.5")):
+        c = W.LiveVenueStateCache()
+        c.apply_frame("deribit", p.parse(j({"jsonrpc": "2.0", "method": "subscription", "params": {
+            "channel": "user.orders.any.btc.raw", "data": {"order_id": "o1", "label": cloid(81), "order_state": "filled",
+                                                           "filled_amount": "0.5", "instrument_name": name}}}), NOW))
+        assert c.get_order_status("deribit", cloid(81))["filled_qty"] == want, name
+
+
+def test_a2_non_final_orders_from_before_a_reconnect_or_while_down_are_not_served():
+    c, p = W.LiveVenueStateCache(), W.make_parser("binance")
+    upd = lambda X, z, n: j({"e": "ORDER_TRADE_UPDATE", "E": n, "o": {"s": "BTCUSDT", "c": cloid(82), "i": 5, "S": "BUY", "X": X,
+                                                                       "x": X, "z": z, "l": "0", "T": n}})
+    c.mark_connected("binance", True, NOW, conn="u1")
+    c.apply_frame("binance", p.parse(upd("NEW", "0", 1), NOW), conn="u1")
+    assert c.get_order_status("binance", cloid(82))["status"] == "open"
+    c.mark_connected("binance", False, NOW + 1, conn="u1")
+    assert c.get_order_status("binance", cloid(82)) is None                                      # down: may have changed unseen
+    c.mark_connected("binance", True, NOW + 2, conn="u1")
+    assert c.get_order_status("binance", cloid(82)) is None                                      # reconnected: still from before
+    c.apply_frame("binance", p.parse(upd("PARTIALLY_FILLED", "0.1", 2), NOW + 3), conn="u1")
+    assert c.get_order_status("binance", cloid(82))["filled_qty"] == "0.1"                       # a fresh event: served again
+    c.apply_frame("binance", p.parse(upd("FILLED", "0.2", 3), NOW + 4), conn="u1")
+    c.mark_connected("binance", False, NOW + 5, conn="u1")
+    assert c.get_order_status("binance", cloid(82))["status"] == "filled"                        # final: sticky, still served
+    # fills without the venue's cumulative that straddle a reconnect: the size is not known
+    c.mark_connected("hyperliquid", True, NOW, conn="h1")
+    fill = lambda tid: W.LiveOrderEvent("hyperliquid", "BTC", "open", NOW, cloid=cloid(83), event="fill", fill_qty=D("1"),
+                                        fill_price=D("100"), fill_id=tid)
+    c.apply_order_event(fill("t1"), conn="h1")
+    assert c.get_order_status("hyperliquid", cloid(83))["filled_qty"] == "1"
+    c.mark_connected("hyperliquid", True, NOW + 1, conn="h1")
+    c.apply_order_event(fill("t2"), conn="h1")
+    assert c.get_order_status("hyperliquid", cloid(83))["filled_qty"] is None
+    # one connection's reconnect never resets another's baselines or its connected flag
+    c.mark_connected("bybit", True, NOW, conn="lin")
+    c.mark_connected("bybit", True, NOW, conn="spot")
+    assert c.detect_sequence_gap("bybit", "s", 10, conn="lin") is False
+    c.reset_sequences("bybit", conn="spot")
+    c.mark_connected("bybit", False, NOW, conn="spot")
+    assert c.detect_sequence_gap("bybit", "s", 12, conn="lin") is True
+    h = c.health_snapshot(NOW)["venues"]["bybit"]
+    assert (h["connected"], h["connections"], h["connections_up"]) == (True, 2, 1)
+
+
+def test_a3_polymarket_failed_trades_are_reversed_and_maker_fills_credit_the_maker():
+    c, p = W.LiveVenueStateCache(), W.make_parser("polymarket")
+    taker, maker = "0x" + "a" * 64, "0x" + "b" * 64
+    tr = {"event_type": "trade", "id": "t-1", "taker_order_id": taker, "asset_id": "123", "side": "BUY", "size": "10", "price": "0.5",
+          "status": "MATCHED", "maker_orders": [{"order_id": maker, "matched_amount": "4", "price": "0.49", "asset_id": "123"}]}
+    c.apply_frame("polymarket", p.parse(j(tr), NOW))
+    assert c.get_order_status("polymarket", taker)["filled_qty"] == "10"
+    st = c.get_order_status("polymarket", maker)
+    assert (st["filled_qty"], st["avg_fill_price"]) == ("4", "0.49")                             # our resting order, as maker
+    c.apply_frame("polymarket", p.parse(j({**tr, "status": "FAILED"}), NOW + 1))
+    assert c.get_order_status("polymarket", taker)["filled_qty"] == "0"
+    assert c.get_order_status("polymarket", maker)["filled_qty"] == "0"
+    c.apply_frame("polymarket", p.parse(j({**tr, "status": "CONFIRMED"}), NOW + 2))             # a failed id never counts again
+    assert c.get_order_status("polymarket", taker)["filled_qty"] == "0"
+    c2 = W.LiveVenueStateCache()
+    c2.apply_frame("polymarket", p.parse(j({**tr, "id": "t-2", "status": "FAILED"}), NOW))      # FAILED seen first
+    c2.apply_frame("polymarket", p.parse(j({**tr, "id": "t-2", "status": "MATCHED"}), NOW + 1))
+    assert c2.get_order_status("polymarket", taker)["filled_qty"] == "0"
+    order = {"event_type": "order", "id": taker, "asset_id": "123", "side": "BUY", "original_size": "20", "size_matched": "10",
+             "type": "UPDATE"}
+    c.apply_frame("polymarket", p.parse(j(order), NOW + 3))                                    # venue says 10 matched, a fill failed
+    assert c.get_order_status("polymarket", taker)["filled_qty"] is None
+    with pytest.raises(W.MalformedFrame):
+        p.parse(j({k: v for k, v in tr.items() if k != "id"}), NOW)
+
+
+def test_a4_error_frames_are_counted_close_the_connection_and_private_subs_wait_for_auth():
+    c = W.LiveVenueStateCache()
+    c.apply_frame("okx", W.make_parser("okx").parse(j({"event": "error", "code": "60011", "msg": "Please log in"}), NOW))
+    h = c.health_snapshot(NOW)["venues"]["okx"]
+    assert (h["errors"], h["control_errors"]) == (1, 1)
+    der = W.make_parser("deribit").parse(j({"jsonrpc": "2.0", "id": 9, "result": {"access_token": "tok-secret", "expires_in": 900}}), NOW)
+    assert der.control == "auth_ok" and "tok-secret" not in repr(der)
+    # auth acknowledged: subscriptions follow it
+    s1 = FakeSocket([j({"op": "auth", "success": True, "ret_msg": "", "conn_id": "x"}), "__SILENCE__"], close_after=False)
+    r = W.MainnetWsStreamRunner(c, "bybit", "wss://stream.bybit.com/v5/private", auth_messages=lambda: ['{"op":"auth"}'],
+                                subscriptions=W.bybit_subscriptions(private=True), connect=FakeConnect([s1]), allow_network=True,
+                                clock_ms=lambda: NOW, ping_interval_ms=50)
+
+    async def run_until(runner, cond):
+        task = asyncio.ensure_future(runner.run())
+        for _ in range(400):
+            await asyncio.sleep(0.005)
+            if cond():
+                break
+        runner.stop()
+        await asyncio.wait_for(task, 5)
+    asyncio.run(run_until(r, lambda: len(s1.sent) >= 2))
+    assert s1.sent[:2] == ['{"op":"auth"}', W.bybit_subscriptions(private=True)[0]]
+    # auth refused: nothing private subscribed, closed, alerted, backed off
+    alerts, halves = [], []
+    s2 = FakeSocket([j({"op": "auth", "success": False, "ret_msg": "Invalid apikey key-123", "ret_code": 10003})], close_after=False)
+    r2 = W.MainnetWsStreamRunner(c, "bybit", "wss://stream.bybit.com/v5/private", auth_messages=lambda: ['{"op":"auth"}'],
+                                 subscriptions=W.bybit_subscriptions(private=True), connect=FakeConnect([s2]), allow_network=True,
+                                 clock_ms=lambda: NOW, backoff_base_ms=2, jitter=lambda hi: halves.append(hi) or 0,
+                                 on_alert=lambda v, why: alerts.append((v, why)), max_reconnects=0)
+    asyncio.run(r2.run())
+    assert s2.sent == ['{"op":"auth"}'] and s2.closed and r2.last_outcome == "control_error" and halves == [2]
+    assert alerts == [("bybit", "error:auth:10003")] and "key-123" not in repr(alerts)
+    # no acknowledgement at all: auth_timeout, nothing private subscribed
+    s3 = FakeSocket(["__SILENCE__"], close_after=False)
+    r3 = W.MainnetWsStreamRunner(c, "okx", "wss://ws.okx.com:8443/ws/v5/private", auth_messages=lambda: ['{"op":"login"}'],
+                                 subscriptions=W.okx_subscriptions(private=True), connect=FakeConnect([s3]), allow_network=True,
+                                 clock_ms=lambda: NOW, auth_timeout_ms=30, backoff_base_ms=1, jitter=lambda hi: 0, max_reconnects=0)
+    asyncio.run(r3.run())
+    assert s3.sent == ['{"op":"login"}'] and r3.last_outcome == "auth_timeout" and r3.failures == 1
+
+
+class GapSocket(FakeSocket):
+    def __init__(self):
+        super().__init__([j({"channel": "heartbeats", "sequence_num": 0, "events": []}),
+                          j({"channel": "heartbeats", "sequence_num": 5, "events": []})], close_after=False)
+
+
+def test_a5_gap_driven_reconnects_back_off_and_are_capped_per_minute():
+    c = W.LiveVenueStateCache()
+    halves, delays = [], []
+    r = W.MainnetWsStreamRunner(c, "coinbase_adv", "wss://advanced-trade-ws.coinbase.com", connect=lambda *a, **k: _Ctx(GapSocket()),
+                                allow_network=True, clock_ms=lambda: NOW, backoff_base_ms=2, jitter=lambda hi: halves.append(hi) or hi,
+                                max_reconnects=4, max_resyncs_per_min=2)
+
+    async def fake_wait(ms):
+        delays.append(ms)
+    r._wait_stop = fake_wait
+    asyncio.run(r.run())
+    assert halves == [2, 4, 8, 16, 32]                                                           # each gap-ended connection counts
+    assert delays[:2] == [4, 8] and all(d > 50_000 for d in delays[2:])                          # third resync in a minute: waits
+    assert c.health_snapshot(NOW)["venues"]["coinbase_adv"]["resyncs"] == 5
+
+
+class _Ctx:
+    def __init__(self, sock):
+        self.sock = sock
+
+    async def __aenter__(self):
+        return self.sock
+
+    async def __aexit__(self, *a):
+        return False
+
+
+def test_a6_binance_listen_key_expiry_stops_the_connection_and_urls_resolve_per_connect():
+    p = W.make_parser("binance")
+    key = "pqia91ma19a5s61cv6a81va65sdf19v8a65a1a5s61cv6a81va65sdf19v8a65a1"
+    f = p.parse(j({"e": "listenKeyExpired", "E": NOW, "listenKey": key}), NOW)
+    assert f.control == "error:listenKeyExpired" and key not in repr(f)
+    keys = iter(["A1" * 16, "B2" * 16])
+    s1 = FakeSocket([j({"e": "listenKeyExpired", "E": NOW, "listenKey": "A1" * 16}), "never read"], close_after=False)
+    s2 = FakeSocket(["__SILENCE__"], close_after=False)
+    fake, alerts = FakeConnect([s1, s2]), []
+    c = W.LiveVenueStateCache()
+    r = W.MainnetWsStreamRunner(c, "binance", lambda: W.binance_user_stream_url(next(keys)), connect=fake, allow_network=True,
+                                clock_ms=lambda: NOW, ping_interval_ms=50, backoff_base_ms=1, jitter=lambda hi: 0,
+                                on_alert=lambda v, why: alerts.append(why))
+    assert r.host == "?"                                                                         # nothing resolved at construction
+
+    async def main():
+        task = asyncio.ensure_future(r.run())
+        for _ in range(400):
+            await asyncio.sleep(0.005)
+            if len(fake.calls) == 2:
+                break
+        r.stop()
+        await asyncio.wait_for(task, 5)
+    asyncio.run(main())
+    assert [u for u, _ in fake.calls] == ["wss://fstream.binance.com/ws/" + "A1" * 16, "wss://fstream.binance.com/ws/" + "B2" * 16]
+    assert alerts == ["error:listenKeyExpired"] and s1.frames == ["never read"] and r.host == "fstream.binance.com"
+    assert c.health_snapshot(NOW)["venues"]["binance"]["control_errors"] == 1
+    bad = W.MainnetWsStreamRunner(c, "binance", lambda: "wss://testnet.binancefuture.com/ws/x", connect=FakeConnect([]),
+                                  allow_network=True, backoff_base_ms=1, jitter=lambda hi: 0, max_reconnects=0)
+    asyncio.run(bad.run())
+    assert bad.last_outcome == "error"                                                           # refused URL: never connected
+
+
+def test_b1_coinbase_lookup_and_margin_pagination_fail_closed_and_known_orders_are_never_absent():
+    page = lambda **kw: {"orders": [], **kw}
+    for bad in (page(), page(has_next="false", cursor=""), page(has_next=True, cursor=""), page(has_next=None)):
+        t = cb(FakeCB({**TIME, ("GET", "/api/v3/brokerage/orders/historical/batch"): bad}))
+        with pytest.raises(MalformedVenueResponse):
+            t.lookup_order_by_cloid("coinbase_adv", "BTC-USD", cloid(90))
+    fake = FakeCB({**TIME, ("POST", "/api/v3/brokerage/orders"): {"success": True, "success_response": {"order_id": OID}},
+                   ("GET", f"/api/v3/brokerage/orders/historical/{OID}"): (404, {"error": "NOT_FOUND"}),
+                   ("GET", "/api/v3/brokerage/orders/historical/batch"): page(has_next=False, cursor=""),
+                   ("POST", "/api/v3/brokerage/orders/batch_cancel"): {"results": [{"success": True, "order_id": OID}]}})
+    t = cb(fake)
+    assert t.submit(cb_order(cloid=cloid(91), tif="Alo", price=D("90000")))["status"] == "accepted"   # created, not yet indexed
+    with pytest.raises(VenueUnknownError):
+        t.lookup_order_by_cloid("coinbase_adv", "BTC-USD", cloid(91))                            # created: never "absent"
+    n_lookups = len(fake.calls)
+    assert t.cancel_by_cloid("coinbase_adv", "BTC-USD", cloid(91)) == {"status": "canceled"}
+    assert [c.path for c in fake.calls[n_lookups:]] == ["/api/v3/brokerage/orders/batch_cancel"]    # straight to the cancel
+    acct = {"accounts": [{"currency": "USD", "available_balance": {"value": "10"}, "hold": {"value": "1"}}]}
+    with pytest.raises(MalformedVenueResponse):
+        cb(FakeCB({**TIME, ("GET", "/api/v3/brokerage/accounts"): acct})).fetch_margin_snapshot()      # no has_next: not the end
+
+
+def test_b2_coinbase_quote_in_the_gap_frame_is_refused_and_updates_never_repair():
+    c, p = W.LiveVenueStateCache(), W.make_parser("coinbase_adv")
+    tick = lambda n, kind, bid: j({"channel": "ticker", "timestamp": "2026-12-04T10:00:00Z", "sequence_num": n, "events": [
+        {"type": kind, "tickers": [{"product_id": "BTC-USD", "best_bid": bid, "best_bid_quantity": "1", "best_ask": "97001",
+                                    "best_ask_quantity": "1"}]}]})
+    c.apply_frame("coinbase_adv", p.parse(tick(0, "snapshot", "97000"), NOW))
+    assert c.apply_frame("coinbase_adv", p.parse(tick(5, "update", "96000"), NOW)) == ("connection",)
+    assert c.get_fresh_quote("coinbase_adv", "BTC-USD", NOW) is None
+    c.apply_frame("coinbase_adv", p.parse(tick(6, "update", "96500"), NOW))
+    assert c.get_fresh_quote("coinbase_adv", "BTC-USD", NOW) is None                             # an update never repairs
+    c.apply_frame("coinbase_adv", p.parse(tick(7, "snapshot", "96600"), NOW))
+    assert c.get_fresh_quote("coinbase_adv", "BTC-USD", NOW).bid == D("96600")
+
+
+def test_b3_coinbase_market_flatten_without_price_and_a_one_tick_stop_are_never_blocked():
+    def create(call):
+        fake.routes[("GET", f"/api/v3/brokerage/orders/historical/{OID}")] = {"order": {
+            "order_id": OID, "client_order_id": call.body["client_order_id"], "status": "OPEN", "filled_size": "0"}}
+        return {"success": True, "success_response": {"order_id": OID}}
+    fake = FakeCB({**TIME, ("POST", "/api/v3/brokerage/orders"): create})
+    t = cb(fake, armed=False)
+    o = {k: v for k, v in cb_order(side="sell", reduce_only=True, market=True, cloid=cloid(92), qty=D("0.25")).items() if k != "price"}
+    assert t.submit(o)["sent"] is True
+    assert fake.to("/api/v3/brokerage/orders", "POST")[-1].body["order_configuration"] == {"market_market_ioc": {"base_size": "0.25"}}
+    stop = t.place_stop_trigger(cb_order(kind="stop_loss", side="sell", reduce_only=True, trigger=D("0.01"), cloid=cloid(93),
+                                         qty=D("1")))
+    assert stop["sent"] is True
+    assert fake.to("/api/v3/brokerage/orders", "POST")[-1].body["order_configuration"]["stop_limit_stop_limit_gtc"]["limit_price"] == "0.01"
+    opening = {k: v for k, v in cb_order(market=True, cloid=cloid(94)).items() if k != "price"}
+    assert "MARKET_ONLY_FOR_REDUCTIONS" in cb(fake).submit(opening)["reason"]
+
+
+def test_b4_coinbase_missing_filled_size_or_hold_is_malformed_not_zero():
+    with pytest.raises(MalformedVenueResponse):
+        C.coinbase_order_answer({"status": "FILLED"})
+    assert C.coinbase_order_answer({"status": "OPEN"})["filled_qty"] is None
+    assert C.coinbase_order_answer({"status": "FILLED", "filled_size": "0.5"})["filled_qty"] == "0.5"
+    acct = {"accounts": [{"currency": "USD", "available_balance": {"value": "10"}}], "has_next": False}
+    with pytest.raises(MalformedVenueResponse):
+        cb(FakeCB({**TIME, ("GET", "/api/v3/brokerage/accounts"): acct})).fetch_margin_snapshot()
+
+
+def test_b5_bybit_reordered_delta_never_touches_the_book_and_prev_seq_never_rewinds():
+    c, p = W.LiveVenueStateCache(), W.make_parser("bybit")
+    c.apply_frame("bybit", p.parse(bybit_book("snapshot", 10, [["97000", "1"]], [["97001", "1"]]), NOW))
+    c.apply_frame("bybit", p.parse(bybit_book("delta", 11, [["97000", "0"], ["96999", "2"]], []), NOW))
+    c.apply_frame("bybit", p.parse(bybit_book("delta", 11, [["97000.5", "5"]], []), NOW))        # replayed: stale
+    c.apply_frame("bybit", p.parse(bybit_book("delta", 12, [], [["97002", "1"]]), NOW))
+    q = c.get_fresh_quote("bybit", "BTCUSDT", NOW)
+    assert (q.bid, q.bid_sz) == (D("96999"), D("2"))                                             # the stale level never landed
+    assert c.health_snapshot(NOW)["venues"]["bybit"]["out_of_order"] == 1
+    c2 = W.LiveVenueStateCache()
+    assert c2.detect_sequence_gap("okx", "p", 10) is False
+    assert c2.detect_sequence_gap("okx", "p", 8, prev_seq=10) is False                           # backwards: stale
+    assert c2.detect_sequence_gap("okx", "p", 11) is False                                       # the baseline stayed at 10
+
+
+def test_b6_gap_marks_clear_on_reconnect_and_id_maps_are_bounded(monkeypatch):
+    c, p = W.LiveVenueStateCache(), W.make_parser("bybit")
+    c.apply_frame("bybit", p.parse(bybit_book("snapshot", 10, [["97000", "1"]], [["97001", "1"]]), NOW), conn="c9")
+    c.apply_frame("bybit", p.parse(bybit_book("delta", 13, [], []), NOW), conn="c9")
+    assert c.gapped_streams("bybit") == ("orderbook.1.BTCUSDT:perp",)
+    c.reset_sequences("bybit", conn="c9")
+    assert c.gapped_streams("bybit") == () and c.get_fresh_quote("bybit", "BTCUSDT", NOW) is None   # mark and pre-gap quote gone
+    small = W.LiveVenueStateCache(max_orders=10)
+    for i in range(100):
+        for oid in (f"x{i}", f"y{i}"):                                                           # one order, two venue ids
+            small.apply_order_event(W.LiveOrderEvent("bybit", "BTCUSDT", "open", NOW, cloid=cloid(2000 + i), venue_order_id=oid))
+    assert len(small._orders) == 10 and len(small._oid_alias) <= 20
+    monkeypatch.setattr(C, "COINBASE_MAX_ORDER_IDS", 3)
+    t = cb(FakeCB(TIME))
+    for i in range(6):
+        t._remember_order_id(cloid(3000 + i), f"{i:08d}-0000-0000-0000-000000000000")
+    assert list(t._order_ids) == [cloid(3003), cloid(3004), cloid(3005)]
+
+
+def test_b7_bybit_auth_text_and_coinbase_bearer_tokens_are_scrubbed():
+    f = W.make_parser("bybit").parse(j({"op": "auth", "success": False, "ret_msg": "apikey AKIA-secret-1 invalid"}), NOW)
+    assert f.control == "error:auth" and "AKIA" not in f.control
+    tok = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJrZXkifQ.c2lnbmF0dXJlLWJ5dGVz"
+    fake = FakeCB({**TIME, ("POST", "/api/v3/brokerage/orders"): (401, {"error": tok, "message": f"bad token {tok}"})})
+    t = cb(fake, creds=None, jwt_signer=lambda *a: tok)
+    r = t.submit(cb_order(cloid=cloid(95)))
+    assert r["sent"] is True and tok[:20] not in r["reason"]
+    assert tok not in str(t._refusal("/x", 401, tok, f"echo {tok}"))
+    t2 = cb(FakeCB({**TIME, ("GET", "/api/v3/brokerage/orders/historical/batch"): {"orders": [], "has_next": False}}))
+    t2.lookup_order_by_cloid("coinbase_adv", "BTC-USD", cloid(96))
+    issued = t2._tokens[-1]
+    assert issued.count(".") == 2 and issued not in str(t2._refusal("/x", 400, "c", f"echo {issued}"))

@@ -60,6 +60,7 @@ import re
 import secrets as _token_source
 import threading
 import time
+from collections import OrderedDict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, Decimal, localcontext
@@ -111,6 +112,8 @@ COINBASE_JWT_TTL_S = 120                                        # the venue's ow
 COINBASE_IOC_LIMIT_CONFIG = "sor_limit_ioc"                     # Coinbase's limit IOC order_configuration key
 COINBASE_LOOKUP_PAGE, COINBASE_LOOKUP_MAX_PAGES, COINBASE_ACCOUNT_MAX_PAGES = 100, 5, 10
 COINBASE_USD_CASH = frozenset({"USD", "USDC"})                  # balances counted 1:1 as USD equity
+COINBASE_MAX_ORDER_IDS = 10_000                                 # cloid -> order_id map kept per process, oldest dropped first
+COINBASE_RECENT_TOKENS = 8                                      # the newest request JWTs, scrubbed from every message like a key
 INSTRUMENT_VENUES = frozenset(CRED_ENV) | {COINBASE_VENUE}
 
 # Read 2026-12-02 from search snippets of the venues' docs, not from the full pages, or carried from APEX's own signing KATs: confirm
@@ -136,6 +139,8 @@ UNVERIFIED_VENUE_SPECS = (
     "is dropped either way)",
     "coinbase: accounts' available_balance + hold in USD/USDC count as equity and hold as margin in use; other assets count only with "
     "an injected usd price",
+    "coinbase: list answers carry has_next (bool) and a non-empty cursor while has_next is true; any other shape is read as malformed",
+    "coinbase: an order's filled_size is always present once it is past PENDING; a final order without it is read as malformed",
 )
 
 _BINANCE_UNKNOWN = frozenset({"-1006", "-1007"})        # "execution status unknown"
@@ -1262,9 +1267,29 @@ def coinbase_order_configuration(kind: str, base_size: Decimal, *, limit_price: 
 
 
 def coinbase_order_answer(d: Any) -> Dict[str, Any]:
+    """{"status", "filled_qty"} of a Coinbase order. filled_size missing on an open order reads as no fill known (filled_qty None);
+    missing on any other status is malformed, never a zero fill."""
     if not isinstance(d, Mapping) or not isinstance(d.get("status"), str):
         raise MalformedVenueResponse("coinbase order has no status")
-    return _answer(_CB_STATES.get(d["status"], "unknown"), _fill(d.get("filled_size") or "0", "filled_size"), d["status"])
+    st = _CB_STATES.get(d["status"], "unknown")
+    raw = d.get("filled_size")
+    if raw is None or raw == "":
+        if st != "open":
+            raise MalformedVenueResponse("coinbase order has no filled_size")
+        return _answer(st, None, d["status"])
+    return _answer(st, _fill(raw, "filled_size"), d["status"])
+
+
+def _coinbase_next_cursor(d: Mapping[str, Any], what: str) -> Optional[str]:
+    """None at the last page (has_next is exactly False); the cursor of the next page when has_next is True and a cursor is given;
+    MalformedVenueResponse for anything else, so a malformed page never reads as the end of the list."""
+    has_next = d.get("has_next")
+    if has_next is False:
+        return None
+    cursor = d.get("cursor")
+    if has_next is not True or not isinstance(cursor, str) or not cursor:
+        raise MalformedVenueResponse(f"coinbase {what} page has no has_next flag or no cursor to follow")
+    return cursor
 
 
 class CoinbaseAdvSignedTransport(CexSignedTransport):
@@ -1294,13 +1319,28 @@ class CoinbaseAdvSignedTransport(CexSignedTransport):
         self._creds = creds                                         # type: ignore[assignment]  (same secret_values() interface)
         self._jwt_signer, self._usd_price, self.lookup_max_pages = jwt_signer, usd_price, lookup_max_pages
         self._key_cache: Optional[Tuple[str, Any]] = None
-        self._order_ids: Dict[str, str] = {}                        # cloid -> venue order_id (from create and lookup answers)
+        # cloid -> venue order_id, from a confirmed create or a lookup row: either proves the order exists at the venue
+        self._order_ids: "OrderedDict[str, str]" = OrderedDict()
+        self._tokens: "deque[str]" = deque(maxlen=COINBASE_RECENT_TOKENS)
 
     def __repr__(self) -> str:
         return (f"CoinbaseAdvSignedTransport(venue={self.VENUE!r}, instruments={len(self.instruments)}, wired={self.wired}, "
                 f"armed={self.owner_armed}, creds={'***' if (self._creds or self._jwt_signer) else 'none'})")
 
     __str__ = __repr__
+
+    def _secrets(self) -> Tuple[str, ...]:
+        """The key's own values and the newest request JWTs (a bearer token, from the signer or from the key) for scrub()."""
+        with self._lock:
+            tokens = tuple(self._tokens)
+        return (self._creds.secret_values() if self._creds else ()) + tokens
+
+    def _remember_order_id(self, cloid: str, oid: str) -> None:
+        with self._lock:
+            self._order_ids[cloid] = oid
+            self._order_ids.move_to_end(cloid)
+            while len(self._order_ids) > COINBASE_MAX_ORDER_IDS:
+                self._order_ids.popitem(last=False)
 
     # ------------------------------------------------------------------ signing
     def _need_creds(self) -> Any:
@@ -1318,12 +1358,15 @@ class CoinbaseAdvSignedTransport(CexSignedTransport):
                 raise PreSendRefusal(scrub(f"JWT_SIGNER_FAILED:{type(e).__name__}", self._secrets())) from None
             if not isinstance(tok, str) or not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", tok):
                 raise PreSendRefusal("JWT_SIGNER_FAILED: not a compact JWS")
-            return tok
-        creds = self._creds
-        assert isinstance(creds, CoinbaseAdvCredentials)
-        if self._key_cache is None:
-            self._key_cache = _coinbase_signing_key(creds)
-        return build_coinbase_jwt(creds, method, host, path, now_s, _key=self._key_cache)
+        else:
+            creds = self._creds
+            assert isinstance(creds, CoinbaseAdvCredentials)
+            if self._key_cache is None:
+                self._key_cache = _coinbase_signing_key(creds)
+            tok = build_coinbase_jwt(creds, method, host, path, now_s, _key=self._key_cache)
+        with self._lock:
+            self._tokens.append(tok)
+        return tok
 
     # ------------------------------------------------------------------ requests
     def _call(self, method: str, path: str, *, params: Sequence[Tuple[str, str]] = (), body: Any = None, signed: bool = True) -> Any:
@@ -1353,29 +1396,51 @@ class CoinbaseAdvSignedTransport(CexSignedTransport):
         return _int_ms(d.get("epochMillis") if isinstance(d, Mapping) else None, "epochMillis")
 
     def prepare(self, order: Mapping[str, Any]) -> PreparedOrder:
-        p = super().prepare(order)
-        want_market = order.get("market", False)
+        """The shared checks, then Coinbase's own: a market order only as a reduction (it needs no price: an emergency flatten is never
+        refused for the lack of one), and a stop's 10 % worst price kept on at least one tick."""
+        want_market = order.get("market", False) if isinstance(order, Mapping) else False
         if not isinstance(want_market, bool):
             raise PreSendRefusal("BAD_MARKET_FLAG")
-        if want_market and not p.is_stop:
-            if not p.reduce_only:
+        market_order = want_market and isinstance(order, Mapping) and order.get("kind", "order") == "order"
+        if market_order:
+            if order.get("reduce_only", False) is not True:
                 raise PreSendRefusal("MARKET_ONLY_FOR_REDUCTIONS")
-            p = replace(p, tif="Mkt")
+            inst = self.instruments.get((order.get("symbol"), order.get("market_type", PERP)))
+            if order.get("price") is None and inst is not None:
+                order = {**order, "price": inst.tick_size}       # a placeholder the shared checks read; never sent (market_market_ioc)
+        p = super().prepare(order)
+        if market_order:
+            p = replace(p, tif="Mkt", price=None)
+        if p.is_stop:
+            self._stop_limit(p)                                     # refused here, before the cloid is recorded, if it cannot be built
         return p
+
+    @staticmethod
+    def _stop_limit(p: PreparedOrder) -> Decimal:
+        """A sell stop's limit: 10 % under the trigger, rounded down on the tick, never below one tick."""
+        i = p.inst
+        try:
+            with localcontext(EXACT):
+                worst = p.trigger * (1 - TRIGGER_SLIPPAGE)          # type: ignore[operator]
+            lim = round_to_step(worst, i.tick_size, ROUND_FLOOR)
+            return max(lim, i.tick_size)
+        except (TypeError, ValueError, ArithmeticError) as e:
+            raise PreSendRefusal(f"BAD_STOP:{str(e)[:40]}") from None
 
     def _create(self, p: PreparedOrder) -> Optional[Dict[str, Any]]:
         i = p.inst
-        if p.is_stop:
-            with localcontext(EXACT):
-                worst = p.trigger * (1 - TRIGGER_SLIPPAGE)          # type: ignore[operator]
-            lim = cex_round_price(worst, i.tick_size, p.side, aggressive=True)
-            cfg = coinbase_order_configuration("stop_limit_stop_limit_gtc", p.qty, limit_price=lim, stop_price=p.trigger)
-        elif p.tif == "Mkt":
-            cfg = coinbase_order_configuration("market_market_ioc", p.qty)
-        elif p.tif == "Alo":
-            cfg = coinbase_order_configuration("limit_limit_gtc", p.qty, limit_price=p.price, post_only=True)
-        else:
-            cfg = coinbase_order_configuration(COINBASE_IOC_LIMIT_CONFIG, p.qty, limit_price=p.price)
+        try:
+            if p.is_stop:
+                cfg = coinbase_order_configuration("stop_limit_stop_limit_gtc", p.qty, limit_price=self._stop_limit(p),
+                                                   stop_price=p.trigger)
+            elif p.tif == "Mkt":
+                cfg = coinbase_order_configuration("market_market_ioc", p.qty)
+            elif p.tif == "Alo":
+                cfg = coinbase_order_configuration("limit_limit_gtc", p.qty, limit_price=p.price, post_only=True)
+            else:
+                cfg = coinbase_order_configuration(COINBASE_IOC_LIMIT_CONFIG, p.qty, limit_price=p.price)
+        except ValueError as e:                                     # nothing was sent: a refusal, never a raw error
+            raise PreSendRefusal(f"BAD_ORDER:{str(e)[:60]}") from None
         body = {"client_order_id": p.cloid, "product_id": i.venue_symbol, "side": p.side.upper(), "order_configuration": cfg}
         d = self._call("POST", "/api/v3/brokerage/orders", body=body)
         if not isinstance(d, Mapping) or not isinstance(d.get("success"), bool):
@@ -1385,8 +1450,7 @@ class CoinbaseAdvSignedTransport(CexSignedTransport):
             oid = sr.get("order_id") if isinstance(sr, Mapping) else None
             if not isinstance(oid, str) or not _CB_ORDER_ID.fullmatch(oid):
                 raise MalformedVenueResponse("coinbase create answer has no order_id")
-            with self._lock:
-                self._order_ids[p.cloid] = oid
+            self._remember_order_id(p.cloid, oid)
             return None                                             # an acknowledgement only: settled by lookup
         er = d.get("error_response") if isinstance(d.get("error_response"), Mapping) else {}
         reason = str(er.get("new_order_failure_reason") or er.get("preview_failure_reason") or er.get("error") or
@@ -1400,8 +1464,7 @@ class CoinbaseAdvSignedTransport(CexSignedTransport):
             return None
         oid = row.get("order_id")
         if isinstance(oid, str) and _CB_ORDER_ID.fullmatch(oid):
-            with self._lock:
-                self._order_ids[cloid] = oid
+            self._remember_order_id(cloid, oid)
         return coinbase_order_answer(row)
 
     def _find_row(self, inst: CexInstrument, cloid: str) -> Optional[Mapping[str, Any]]:
@@ -1428,9 +1491,12 @@ class CoinbaseAdvSignedTransport(CexSignedTransport):
             for r in rows:
                 if isinstance(r, Mapping) and r.get("client_order_id") == cloid:
                     return r
-            cursor = d.get("cursor") if isinstance(d.get("cursor"), str) else ""
-            if d.get("has_next") is not True or not cursor:
+            nxt = _coinbase_next_cursor(d, "order list")
+            if nxt is None:
+                if oid is not None:                                 # it was created (or seen): absence here is index lag
+                    raise VenueUnknownError(f"coinbase: {cloid} has an order_id but is not listed yet; absence is not proven")
                 return None
+            cursor = nxt
         raise VenueUnknownError(f"coinbase: {cloid} not in the newest {self.lookup_max_pages * COINBASE_LOOKUP_PAGE} orders; "
                                 "absence is not proven")
 
@@ -1439,8 +1505,12 @@ class CoinbaseAdvSignedTransport(CexSignedTransport):
         return None if row is None else self._row_for(cloid, row)
 
     def _cancel_one(self, inst: CexInstrument, cloid: str, is_stop: bool) -> None:
-        row = self._find_row(inst, cloid)
-        oid = row.get("order_id") if row is not None else None
+        """Cancels by the order_id this process already holds for cloid (no lookup in front of a cancel); otherwise finds it first."""
+        with self._lock:
+            oid: Any = self._order_ids.get(cloid)
+        if oid is None:
+            row = self._find_row(inst, cloid)
+            oid = row.get("order_id") if row is not None else None
         if not isinstance(oid, str) or not _CB_ORDER_ID.fullmatch(oid):
             raise VenueHttpError(f"coinbase: no order under {cloid}", 0, "NOT_FOUND")
         d = self._call("POST", "/api/v3/brokerage/orders/batch_cancel", body={"order_ids": [oid]})
@@ -1465,7 +1535,7 @@ class CoinbaseAdvSignedTransport(CexSignedTransport):
                     raise MalformedVenueResponse("coinbase account row has no currency")
                 avail_d, hold_d = a.get("available_balance"), a.get("hold")
                 avail = _fill(avail_d.get("value") if isinstance(avail_d, Mapping) else None, "available_balance")
-                hold = _fill(hold_d.get("value") if isinstance(hold_d, Mapping) else "0", "hold")
+                hold = _fill(hold_d.get("value") if isinstance(hold_d, Mapping) else None, "hold")    # missing: malformed, never 0
                 cur = a["currency"]
                 with localcontext(EXACT):
                     if cur in COINBASE_USD_CASH:
@@ -1476,9 +1546,10 @@ class CoinbaseAdvSignedTransport(CexSignedTransport):
                             eq, used = eq + (avail + hold) * px, used + hold * px
                         else:
                             unpriced += 1                          # left out: equity is understated, never overstated
-            cursor = d.get("cursor") if isinstance(d.get("cursor"), str) else ""
-            if d.get("has_next") is not True or not cursor:
+            nxt = _coinbase_next_cursor(d, "accounts")
+            if nxt is None:
                 break
+            cursor = nxt
         else:
             raise MalformedVenueResponse("coinbase accounts did not end within the page limit")
         return eq, used, (("equity_usd", wire(eq)), ("hold_usd", wire(used)), ("unpriced_assets", str(unpriced)))

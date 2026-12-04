@@ -21,22 +21,31 @@ sequence has a gap that no snapshot has repaired yet. A venue quote that fails v
 the quote held for that market, so the last good price is never served past the venue's own bad one. get_fresh_margin returns None for a
 read that is stale, in the future, or incomplete (a venue frame that carries balances without the margin in use, or a non-USD account).
 
-Sequence state, per (venue, stream key)
+Sequence state, per (venue, connection, stream key): each runner is one connection with its own id, so one connection's reconnect
+never resets or reads another's baselines (Bybit linear and spot, Binance perp, spot and user stream are separate connections).
   FIRST   the first number seen sets the baseline (also after reset_sequences, which the runner calls on every connect).
   OK      contiguous streams: seq == last + 1 (or prev_seq == last when the venue sends its own prev); monotonic streams: seq > last.
   STALE   seq <= last: a duplicate or a reordered frame. Its quotes are dropped; the baseline does not move.
-  GAP     anything else on a contiguous stream: frames were missed. The stream is marked gapped (its quotes are refused), the gap is
-          counted and returned so the runner resyncs (reconnect -> the venue's own snapshot). A later SNAPSHOT frame on that stream
-          clears it; a delta never does.
+  GAP     anything else on a contiguous stream: frames were missed. The stream is marked gapped (its quotes are refused, including any
+          quote in the very frame that showed the gap), the gap is counted and returned so the runner resyncs (reconnect -> the venue's
+          own snapshot). A later SNAPSHOT frame on that stream clears it; a delta never does. reset_sequences (a new connection) drops
+          the quotes of that connection's gapped streams and their gap marks: the next quote is the new connection's own.
 
 Order lifecycle (get_order_status): keyed by cloid (or by the venue order id when the venue has no client id, as Polymarket), the
 venue order id aliased to it. A final state (filled, canceled, rejected, expired) is sticky: a late "open" never revives it. Filled size
-is max(the venue's own cumulative figure, the sum of distinct fills), each fill counted once by its fill id. The answer has the shape the
-transports' lookups return ({"status", "filled_qty"}), stamped with its source "ws".
+is max(the venue's own cumulative figure, the sum of distinct fills), each fill counted once by its fill id, and a fill the venue later
+reports FAILED (Polymarket) taken back out. filled_qty is in BASE units, as the transports' lookups: OKX derivatives report contracts
+(converted with the owner's ctVal map; unknown -> filled_qty None) and Deribit inverse instruments report USD (filled_qty None); the
+venue's own figure stays visible as venue_filled_qty / qty_unit. A non-final order whose last event came before its connection's
+latest (re)connect, or whose connection is down, is answered None: events may have been missed, so the rail asks REST. The answer has
+the shape the transports' lookups return ({"status", "filled_qty"}), stamped with its source "ws".
 
 Failure modes: disconnect -> marked disconnected at once, reconnect with exponential backoff and jitter, sequences reset; silence for two
-ping intervals -> the socket is treated as dead and reopened; an unreadable frame -> counted and skipped, the connection kept; a crash ->
-nothing persisted here (the cache is rebuilt from the venues' snapshots on the next connect, the rails' journals stay authoritative).
+ping intervals -> the socket is treated as dead and reopened; an unreadable frame -> counted and skipped, the connection kept; a venue
+error frame (auth refused, subscribe refused, Binance listenKeyExpired) -> counted, on_alert called, the connection closed and backed
+off; with auth messages, subscriptions go only after the venue's auth acknowledgement (none within auth_timeout_ms -> closed, backed
+off); gap-ended connections count toward the backoff like failures and resyncs are capped per minute; a crash -> nothing persisted here
+(the cache is rebuilt from the venues' snapshots on the next connect, the rails' journals stay authoritative).
 """
 from __future__ import annotations
 
@@ -94,6 +103,10 @@ MAX_ORDERS_TRACKED = 10_000
 MAX_FILL_IDS_PER_ORDER = 512
 MAX_FRAME_CHARS = 2_000_000
 USD_LIKE = frozenset({"USD", "USDC", "USDT"})
+DEFAULT_AUTH_TIMEOUT_MS = 10_000      # auth sent and no acknowledgement within this: closed and backed off, nothing private subscribed
+DEFAULT_MAX_RESYNCS_PER_MIN = 6       # gap-driven reconnects per connection per rolling minute; more wait for the window
+HEALTHY_CONNECTION_MS = 60_000        # a connection that lived this long with frames restarts the failure count before its own ending
+QTY_UNITS = frozenset({"base", "contracts", "usd"})
 
 # Not read from the venues' own pages for this PR (carried from APEX's REST transports, the venues' changelogs as remembered, and
 # public client libraries): confirm each against a mainnet read-only session before a runner is wired.
@@ -102,7 +115,14 @@ UNVERIFIED_VENUE_SPECS = (
     "binance: bookTicker 'u' increases but is not contiguous (monotonic check only); ACCOUNT_UPDATE carries balances, not margin in use",
     "bybit: orderbook.1 delta 'u' is contiguous per topic and 'u'=1 or type=snapshot restarts it; wallet totalInitialMargin is USD",
     "okx: bbo-tbt pushes a full best bid/offer with an increasing seqId (prevSeqId when present); SWAP sizes are contracts",
+    "okx: orders accFillSz/fillSz are contracts for SWAP/FUTURES/OPTION (x ctVal = base for linear), base for SPOT; -USD- inverse "
+    "contracts are USD face value",
     "deribit: user.portfolio.{currency} equity/initial_margin are in that currency (only usdc/usdt are USD-like here)",
+    "deribit: inverse BTC-PERPETUAL / BTC-27DEC26 amounts are USD; *_USDC linear, spot and options amounts are base",
+    "deribit: public/auth answers result.access_token (read as auth_ok, the token is never kept)",
+    "binance: a user stream sends e=listenKeyExpired and then nothing; the listen key must be renewed and the URL rebuilt",
+    "polymarket: trade carries id, taker_order_id, size, maker_orders[{order_id, matched_amount, price}] and status MATCHED/MINED/"
+    "CONFIRMED/RETRYING/FAILED; a FAILED trade's fills never happened",
     "polymarket: price_change carries price_changes[{asset_id,price,size,side}] (older pushes: asset_id + changes[]); no client id",
     "coinbase: sequence_num is contiguous per connection across channels; user channel orders carry client_order_id",
 )
@@ -294,8 +314,10 @@ class LiveQuoteSnapshot:
 
 @dataclass(frozen=True)
 class LiveOrderEvent:
-    """An order update (event 'order': status and the venue's cumulative fill) or a single fill (event 'fill': fill_qty at fill_price,
-    fill_id the venue's trade id). Exact Decimal; ts_ms receipt time on this PC."""
+    """An order update (event 'order': status and the venue's cumulative fill), a single fill (event 'fill': fill_qty at fill_price,
+    fill_id the venue's trade id) or a fill the venue says never happened (event 'fill_failed': fill_id, taken back out). Exact
+    Decimal; ts_ms receipt time on this PC. qty_unit: what fill_qty and cum_filled_qty count ('base', or the venue's 'contracts' /
+    'usd' when the parser could not turn them into base units)."""
     venue: str
     symbol: str
     order_status: str
@@ -309,6 +331,7 @@ class LiveOrderEvent:
     cum_filled_qty: Optional[Decimal] = None
     fill_id: Optional[str] = None
     exch_ts_ms: Optional[int] = None
+    qty_unit: str = "base"
 
     def __post_init__(self) -> None:
         if self.venue not in LIVE_WS_VENUES:
@@ -316,8 +339,12 @@ class LiveOrderEvent:
         _sym(self.symbol)
         if self.order_status not in ORDER_STATUSES:
             raise MalformedFrame(f"order_status {str(self.order_status)[:20]!r} is not a normalised status")
-        if self.event not in ("order", "fill"):
-            raise MalformedFrame("event must be 'order' or 'fill'")
+        if self.event not in ("order", "fill", "fill_failed"):
+            raise MalformedFrame("event must be 'order', 'fill' or 'fill_failed'")
+        if self.qty_unit not in QTY_UNITS:
+            raise MalformedFrame("qty_unit must be base, contracts or usd")
+        if self.event == "fill_failed" and not (isinstance(self.fill_id, str) and self.fill_id):
+            raise MalformedFrame("a failed fill needs the fill id it takes back")
         if self.cloid is None and self.venue_order_id is None:
             raise MalformedFrame("an order event needs a cloid or a venue order id")
         if self.side not in (None, "buy", "sell"):
@@ -401,10 +428,27 @@ class _OrderRecord:
     venue_cum: Decimal = Decimal(0)
     fill_sum: Decimal = Decimal(0)
     fill_notional: Decimal = Decimal(0)
-    fill_ids: "OrderedDict[str, None]" = field(default_factory=OrderedDict)
+    # fill id -> (qty, notional) counted, or None: a fill the venue reported FAILED (never counted, never counted again)
+    fill_ids: "OrderedDict[str, Optional[Tuple[Decimal, Decimal]]]" = field(default_factory=OrderedDict)
+    qty_unit: str = "base"
+    mixed_units: bool = False
+    got_cum: bool = False
+    had_failed_fill: bool = False
+    conn: str = ""
+    epoch: int = 0
+    spans_reconnect: bool = False
 
     def filled(self) -> Decimal:
         return max(self.venue_cum, self.fill_sum)
+
+    def base_qty_known(self) -> bool:
+        """filled() is a base-unit figure the rail may act on: base units throughout, no failed fill that a venue cumulative may still
+        include, and either the venue's own cumulative or no reconnect (where fills may have been missed) during the order's life."""
+        if self.mixed_units or self.qty_unit != "base":
+            return False
+        if self.had_failed_fill and self.venue_cum > self.fill_sum:
+            return False
+        return self.got_cum or not self.spans_reconnect
 
 
 @dataclass
@@ -419,13 +463,18 @@ class _VenueHealth:
     gaps: int = 0
     resyncs: int = 0
     errors: int = 0
+    control_errors: int = 0
     last_msg_ms: int = 0
     last_connect_ms: int = 0
 
 
+_FILL_MISSING = object()
+
+
 class LiveVenueStateCache:
     """The one in-memory store every runner writes and every reader asks. All reads and writes hold one lock; a read is a dict lookup
-    and a few comparisons, no I/O. Nothing here is persisted or holds a credential."""
+    and a few comparisons, no I/O. Nothing here is persisted or holds a credential. Connection-scoped state (sequence baselines, gap
+    marks, connect epochs) is keyed by (venue, conn): conn is the runner's own id ("" for a caller feeding frames directly)."""
 
     def __init__(self, *, max_future_skew_ms: int = MAX_FUTURE_SKEW_MS, stale_connection_ms: int = STALE_CONNECTION_MS,
                  max_orders: int = MAX_ORDERS_TRACKED):
@@ -436,13 +485,17 @@ class LiveVenueStateCache:
         self.max_future_skew_ms, self.stale_connection_ms, self.max_orders = max_future_skew_ms, stale_connection_ms, max_orders
         self._lock = threading.RLock()
         self._quotes: Dict[Tuple[str, str, str], LiveQuoteSnapshot] = {}       # (venue, market, symbol)
+        self._quote_conn: Dict[Tuple[str, str, str], str] = {}                  # (venue, market, symbol) -> conn that delivered it
         self._by_symbol: Dict[Tuple[str, str], set] = {}                        # (venue, symbol) -> markets held
         self._mids: Dict[Tuple[str, str], Tuple[Decimal, int]] = {}
         self._margins: Dict[str, LiveMarginEvent] = {}
         self._orders: "OrderedDict[Tuple[str, str], _OrderRecord]" = OrderedDict()
         self._oid_alias: Dict[Tuple[str, str], Tuple[str, str]] = {}
-        self._seq: Dict[Tuple[str, str], int] = {}
-        self._gapped: Dict[Tuple[str, str], int] = {}                           # (venue, stream) -> gap count while unrepaired
+        self._seq: Dict[Tuple[str, str, str], int] = {}                         # (venue, conn, stream) -> last seq
+        self._gapped: Dict[Tuple[str, str, str], int] = {}                      # (venue, conn, stream) -> gap count while unrepaired
+        self._conn_up: Dict[Tuple[str, str], bool] = {}                         # (venue, conn) -> connected now
+        self._epoch: Dict[Tuple[str, str], int] = {}                            # (venue, conn) -> connects so far
+        self._conn_ids = 0
         self._health: Dict[str, _VenueHealth] = {v: _VenueHealth() for v in LIVE_WS_VENUES}
 
     # ------------------------------------------------------------------ connection bookkeeping (the runner calls these)
@@ -451,14 +504,27 @@ class LiveVenueStateCache:
             raise ValueError(f"unknown venue {str(venue)[:20]!r}")
         return self._health[venue]
 
-    def mark_connected(self, venue: str, connected: bool, now_ms: int) -> None:
+    def new_connection_id(self, venue: str) -> str:
+        """A fresh connection id for one runner of `venue` (an opaque counter: no URL, key or account in it)."""
+        with self._lock:
+            self._h(venue)
+            self._conn_ids += 1
+            return f"c{self._conn_ids}"
+
+    def mark_connected(self, venue: str, connected: bool, now_ms: int, *, conn: str = "") -> None:
+        """One connection up or down. Each connect starts a new epoch for (venue, conn): an order whose last event came in an earlier
+        epoch is no longer served as current. The venue reads connected while any of its connections is."""
         with self._lock:
             h = self._h(venue)
+            k = (venue, conn)
             if connected:
+                seen = k in self._epoch
+                self._epoch[k] = self._epoch.get(k, 0) + 1
                 h.connects += 1
-                h.reconnects += 1 if h.connects > 1 else 0
+                h.reconnects += 1 if seen else 0
                 h.last_connect_ms = now_ms
-            h.connected = bool(connected)
+            self._conn_up[k] = bool(connected)
+            h.connected = any(up for (v, _c), up in self._conn_up.items() if v == venue)
 
     def note_message(self, venue: str, now_ms: int) -> None:
         with self._lock:
@@ -478,82 +544,95 @@ class LiveVenueStateCache:
         with self._lock:
             self._h(venue).resyncs += 1
 
-    def reset_sequences(self, venue: str) -> None:
-        """A new connection: every stream of the venue starts a fresh baseline. Gapped streams stay gapped until their snapshot."""
+    def reset_sequences(self, venue: str, *, conn: str = "") -> None:
+        """A new connection: every stream of (venue, conn) starts a fresh baseline. The quotes of its gapped streams are dropped with
+        their gap marks, so nothing from before the gap is served and the next quote is the new connection's own."""
         with self._lock:
             self._h(venue)
-            for k in [k for k in self._seq if k[0] == venue]:
+            for k in [k for k in self._seq if k[0] == venue and k[1] == conn]:
                 del self._seq[k]
+            gone = {k[2] for k in self._gapped if k[0] == venue and k[1] == conn}
+            for k in [k for k in self._gapped if k[0] == venue and k[1] == conn]:
+                del self._gapped[k]
+            if gone:
+                for qk in [qk for qk, q in self._quotes.items()
+                           if qk[0] == venue and self._quote_conn.get(qk, "") == conn and q.stream_key in gone]:
+                    self._drop_quote(*qk)
 
     # ------------------------------------------------------------------ sequences
-    def _seq_verdict(self, venue: str, chk: SeqCheck) -> str:
-        key = (venue, chk.stream_key)
+    def _seq_verdict(self, venue: str, conn: str, chk: SeqCheck) -> str:
+        key = (venue, conn, chk.stream_key)
         last = self._seq.get(key)
         if chk.reset or last is None:
             self._seq[key] = chk.seq
             return "first"
-        if chk.prev_seq is not None and chk.prev_seq == last:
-            self._seq[key] = chk.seq
-            return "ok"
         if chk.seq <= last:
-            return "stale"
+            return "stale"                                  # never moves the baseline back, whatever prev_seq says
         self._seq[key] = chk.seq
-        if chk.prev_seq is None and (not chk.contiguous or chk.seq == last + 1):
+        if chk.prev_seq is not None:
+            if chk.prev_seq == last:
+                return "ok"
+        elif not chk.contiguous or chk.seq == last + 1:
             return "ok"
         self._gapped[key] = self._gapped.get(key, 0) + 1
         self._h(venue).gaps += 1
         return "gap"
 
     def detect_sequence_gap(self, venue: str, stream_key: str, seq: int, *, prev_seq: Optional[int] = None,
-                            contiguous: bool = True) -> bool:
-        """True when frames were missed on (venue, stream_key): the stream is marked gapped (its quotes are refused until a snapshot)
-        and the caller resyncs. A duplicate or reordered number is not a gap (False) and leaves the baseline where it was."""
+                            contiguous: bool = True, conn: str = "") -> bool:
+        """True when frames were missed on (venue, conn, stream_key): the stream is marked gapped (its quotes are refused until a
+        snapshot) and the caller resyncs. A duplicate or reordered number is not a gap (False) and leaves the baseline where it was."""
         if type(seq) is not int or seq < 0 or (prev_seq is not None and type(prev_seq) is not int):
             raise ValueError("seq and prev_seq must be ints")
         with self._lock:
             self._h(venue)
-            return self._seq_verdict(venue, SeqCheck(stream_key, seq, prev_seq, contiguous)) == "gap"
+            return self._seq_verdict(venue, conn, SeqCheck(stream_key, seq, prev_seq, contiguous)) == "gap"
 
     def gapped_streams(self, venue: str) -> Tuple[str, ...]:
         with self._lock:
-            return tuple(sorted(s for (v, s) in self._gapped if v == venue))
+            return tuple(sorted({s for (v, _c, s) in self._gapped if v == venue}))
 
     # ------------------------------------------------------------------ writes
-    def apply_frame(self, venue: str, frame: ParsedFrame) -> Tuple[str, ...]:
-        """Applies one parsed frame atomically. Returns the stream keys that just went into a gap (the runner resyncs them)."""
+    def apply_frame(self, venue: str, frame: ParsedFrame, *, conn: str = "") -> Tuple[str, ...]:
+        """Applies one parsed frame atomically. Returns the stream keys that just went into a gap (the runner resyncs them). A quote
+        in the frame that showed its stream's gap is not applied; a venue error frame is counted."""
         gaps: List[str] = []
         with self._lock:
             h = self._h(venue)
             stale_streams = set()
             for chk in frame.seq_checks:
-                verdict = self._seq_verdict(venue, chk)
+                verdict = self._seq_verdict(venue, conn, chk)
                 if verdict == "gap":
                     gaps.append(chk.stream_key)
                 elif verdict == "stale":
                     stale_streams.add(chk.stream_key)
                     h.out_of_order += 1
+            if frame.control.startswith("error:"):
+                h.errors += 1
+                h.control_errors += 1
             for market, symbol, _reason in frame.invalid_quotes:
                 h.invalid_quotes += 1
                 self._drop_quote(venue, market, symbol)
             for q in frame.quotes:
-                if q.venue == venue and q.stream_key not in stale_streams:
-                    self._apply_quote(q)
+                if q.venue == venue and q.stream_key not in stale_streams and q.stream_key not in gaps:
+                    self._apply_quote(q, conn)
             for sym, mid in frame.mids:
                 if frame.recv_ms > 0:
                     self._mids[(venue, sym)] = (mid, frame.recv_ms)
             for e in frame.orders:
                 if e.venue == venue:
-                    self._apply_order(e)
+                    self._apply_order(e, conn)
             for m in frame.margins:
                 if m.venue == venue:
                     self._apply_margin(m)
         return tuple(gaps)
 
-    def apply_quote(self, q: LiveQuoteSnapshot) -> bool:
+    def apply_quote(self, q: LiveQuoteSnapshot, *, conn: str = "") -> bool:
         with self._lock:
-            return self._apply_quote(q)
+            return self._apply_quote(q, conn)
 
     def _drop_quote(self, venue: str, market: str, symbol: str) -> None:
+        self._quote_conn.pop((venue, market, symbol), None)
         if self._quotes.pop((venue, market, symbol), None) is not None:
             ms = self._by_symbol.get((venue, symbol))
             if ms is not None:
@@ -561,9 +640,9 @@ class LiveVenueStateCache:
                 if not ms:
                     del self._by_symbol[(venue, symbol)]
 
-    def _apply_quote(self, q: LiveQuoteSnapshot) -> bool:
+    def _apply_quote(self, q: LiveQuoteSnapshot, conn: str = "") -> bool:
         key = (q.venue, q.market, q.symbol)
-        gkey = (q.venue, q.stream_key)
+        gkey = (q.venue, conn, q.stream_key)
         if gkey in self._gapped:
             if not q.snapshot:
                 return False                                # a delta never repairs a gap
@@ -573,8 +652,12 @@ class LiveVenueStateCache:
             self._h(q.venue).out_of_order += 1
             return False
         self._quotes[key] = q
+        self._quote_conn[key] = conn
         self._by_symbol.setdefault((q.venue, q.symbol), set()).add(q.market)
         return True
+
+    def _quote_gapped(self, key: Tuple[str, str, str], q: LiveQuoteSnapshot) -> bool:
+        return (key[0], self._quote_conn.get(key, ""), q.stream_key) in self._gapped
 
     def apply_margin(self, m: LiveMarginEvent) -> None:
         with self._lock:
@@ -590,9 +673,9 @@ class LiveVenueStateCache:
             return
         self._margins[m.venue] = m
 
-    def apply_order_event(self, e: LiveOrderEvent) -> None:
+    def apply_order_event(self, e: LiveOrderEvent, *, conn: str = "") -> None:
         with self._lock:
-            self._apply_order(e)
+            self._apply_order(e, conn)
 
     def _order_key(self, e: LiveOrderEvent) -> Tuple[str, str]:
         if e.cloid is not None:
@@ -613,30 +696,48 @@ class LiveVenueStateCache:
         self._oid_alias[(e.venue, e.venue_order_id or "")] = key
         return key
 
-    def _apply_order(self, e: LiveOrderEvent) -> None:
+    def _apply_order(self, e: LiveOrderEvent, conn: str = "") -> None:
         key = self._order_key(e)
         rec = self._orders.get(key)
+        epoch = self._epoch.get((e.venue, conn), 0)
         if rec is None:
-            rec = _OrderRecord(e.venue, e.symbol, "open" if e.event == "fill" else e.order_status, e.cloid, e.venue_order_id, e.side,
-                               e.ts_ms)
+            rec = _OrderRecord(e.venue, e.symbol, e.order_status if e.event == "order" else "open", e.cloid, e.venue_order_id, e.side,
+                               e.ts_ms, qty_unit=e.qty_unit, conn=conn, epoch=epoch)
             self._orders[key] = rec
             self._evict()
         else:
             self._orders.move_to_end(key)
+            if (rec.conn, rec.epoch) != (conn, epoch):
+                rec.spans_reconnect = True                  # a reconnect (or another connection) in between: events may be missing
+            rec.conn, rec.epoch = conn, epoch
+            if e.qty_unit != rec.qty_unit:
+                rec.mixed_units = True
         rec.ts_ms = max(rec.ts_ms, e.ts_ms)
         rec.venue_order_id = rec.venue_order_id or e.venue_order_id
         rec.side = rec.side or e.side
         with localcontext(EXACT):
             if e.cum_filled_qty is not None:
                 rec.venue_cum = max(rec.venue_cum, e.cum_filled_qty)
+                rec.got_cum = True
             if e.event == "fill" and e.fill_price is not None:
                 fid = e.fill_id or f"{e.exch_ts_ms}:{wire(e.fill_qty)}@{wire(e.fill_price)}"
                 if fid not in rec.fill_ids:
-                    rec.fill_ids[fid] = None
+                    notional = e.fill_qty * e.fill_price
+                    rec.fill_ids[fid] = (e.fill_qty, notional)
                     if len(rec.fill_ids) > MAX_FILL_IDS_PER_ORDER:
                         rec.fill_ids.popitem(last=False)
                     rec.fill_sum += e.fill_qty
-                    rec.fill_notional += e.fill_qty * e.fill_price
+                    rec.fill_notional += notional
+            elif e.event == "fill_failed" and e.fill_id:
+                prev = rec.fill_ids.get(e.fill_id, _FILL_MISSING)
+                if prev is not None and prev is not _FILL_MISSING:
+                    qty, notional = prev                    # type: ignore[misc]
+                    rec.fill_sum -= qty
+                    rec.fill_notional -= notional
+                rec.fill_ids[e.fill_id] = None              # a later MATCHED/CONFIRMED of the same id is never counted
+                rec.had_failed_fill = True
+                if len(rec.fill_ids) > MAX_FILL_IDS_PER_ORDER:
+                    rec.fill_ids.popitem(last=False)
         if e.event == "order" and rec.status not in FINAL_STATUSES:
             rec.status = e.order_status                     # the first final state wins: nothing rewrites it afterwards
 
@@ -646,8 +747,10 @@ class LiveVenueStateCache:
             if victim is None:
                 victim = next(iter(self._orders))
             rec = self._orders.pop(victim)
-            if rec.venue_order_id is not None:
+            if rec.venue_order_id is not None and self._oid_alias.get((rec.venue, rec.venue_order_id)) == victim:
                 self._oid_alias.pop((rec.venue, rec.venue_order_id), None)
+        if len(self._oid_alias) > 2 * self.max_orders:         # aliases whose order is gone (a re-pointed or evicted id)
+            self._oid_alias = {k: v for k, v in self._oid_alias.items() if v in self._orders}
 
     # ------------------------------------------------------------------ reads (fail closed)
     def get_fresh_quote(self, venue: str, symbol: str, now_ms: int, max_age_ms: int = DEFAULT_QUOTE_MAX_AGE_MS, *,
@@ -661,8 +764,9 @@ class LiveVenueStateCache:
                 if not ms or len(ms) != 1:
                     return None
                 market = next(iter(ms))
-            q = self._quotes.get((venue, market, symbol))
-            if q is None or (venue, q.stream_key) in self._gapped:
+            key = (venue, market, symbol)
+            q = self._quotes.get(key)
+            if q is None or self._quote_gapped(key, q):
                 return None
         if q.ts_ms > now_ms + self.max_future_skew_ms or now_ms - q.ts_ms > max_age_ms or not q.bid < q.ask:
             return None
@@ -700,9 +804,10 @@ class LiveVenueStateCache:
         return VenueMarginSnapshot(venue, m.equity, m.margin_used if m.margin_used is not None else Decimal(0), m.ts_ms, detail)
 
     def get_order_status(self, venue: str, cloid: str) -> Optional[Dict[str, Any]]:
-        """{"status", "filled_qty", "avg_fill_price", "venue_order_id", "ts_ms", "source": "ws"} for an order seen on the private
-        stream under cloid (or "oid:<venue id>"), None when none was seen. A stream read is never proof of absence: on None the rail
-        still asks the venue's REST lookup."""
+        """{"status", "filled_qty" (base units, or None when not known in base units), "avg_fill_price", "venue_order_id", "ts_ms",
+        "qty_unit", "venue_filled_qty", "source": "ws"} for an order seen on the private stream under cloid (or "oid:<venue id>").
+        None when none was seen, and None for a non-final order whose connection is down or has reconnected since its last event (it
+        may have changed unseen). A stream read is never proof of absence: on None the rail still asks the venue's REST lookup."""
         if not isinstance(cloid, str):
             return None
         with self._lock:
@@ -712,7 +817,13 @@ class LiveVenueStateCache:
                 rec = self._orders.get(alias) if alias else None
             if rec is None:
                 return None
+            ck = (venue, rec.conn)
+            if ck in self._conn_up and rec.status not in FINAL_STATUSES:
+                if not self._conn_up[ck] or self._epoch.get(ck, 0) != rec.epoch:
+                    return None
             filled = rec.filled()
+            known = rec.base_qty_known()
+            unit = "mixed" if rec.mixed_units else rec.qty_unit
             status = rec.status
             avg = None
             if rec.fill_sum > 0:
@@ -721,8 +832,8 @@ class LiveVenueStateCache:
             vid, ts = rec.venue_order_id, rec.ts_ms
         if status == "open" and filled > 0:
             status = "partially_filled"
-        return {"status": status, "filled_qty": wire(filled), "avg_fill_price": None if avg is None else wire(avg),
-                "venue_order_id": vid, "ts_ms": ts, "source": "ws"}
+        return {"status": status, "filled_qty": wire(filled) if known else None, "avg_fill_price": None if avg is None else wire(avg),
+                "venue_order_id": vid, "ts_ms": ts, "qty_unit": unit, "venue_filled_qty": wire(filled), "source": "ws"}
 
     def health_snapshot(self, now_ms: int) -> Dict[str, Any]:
         """Per-venue counters: connected, stale, gaps, reconnects, messages... Counts and ages only: no URL, key, account id or
@@ -730,15 +841,17 @@ class LiveVenueStateCache:
         out: Dict[str, Any] = {}
         with self._lock:
             for v, h in self._health.items():
-                quotes = [q for (qv, _m, _s), q in self._quotes.items() if qv == v]
-                fresh = sum(1 for q in quotes if (v, q.stream_key) not in self._gapped and 0 <= now_ms - q.ts_ms <= DEFAULT_QUOTE_MAX_AGE_MS)
+                quotes = [(k, q) for k, q in self._quotes.items() if k[0] == v]
+                fresh = sum(1 for k, q in quotes if not self._quote_gapped(k, q) and 0 <= now_ms - q.ts_ms <= DEFAULT_QUOTE_MAX_AGE_MS)
                 age = now_ms - h.last_msg_ms if h.last_msg_ms else None
                 m = self._margins.get(v)
                 out[v] = {"connected": h.connected, "stale": (not h.connected) or age is None or age > self.stale_connection_ms,
                           "last_msg_age_ms": age, "messages": h.messages, "connects": h.connects, "reconnects": h.reconnects,
+                          "connections": sum(1 for (cv, _c) in self._conn_up if cv == v),
+                          "connections_up": sum(1 for (cv, _c), up in self._conn_up.items() if cv == v and up),
                           "rejected_frames": h.rejected_frames, "invalid_quotes": h.invalid_quotes, "out_of_order": h.out_of_order,
-                          "gaps": h.gaps, "gapped_streams": sum(1 for (gv, _s) in self._gapped if gv == v), "resyncs": h.resyncs,
-                          "errors": h.errors, "quotes": len(quotes), "fresh_quotes": fresh,
+                          "gaps": h.gaps, "gapped_streams": sum(1 for (gv, _c, _s) in self._gapped if gv == v), "resyncs": h.resyncs,
+                          "errors": h.errors, "control_errors": h.control_errors, "quotes": len(quotes), "fresh_quotes": fresh,
                           "orders_tracked": sum(1 for (ov, _c) in self._orders if ov == v),
                           "margin_fresh": m is not None and m.complete and 0 <= now_ms - m.ts_ms <= DEFAULT_MARGIN_MAX_AGE_MS}
         return {"venues": out, "strict_mainnet_only": STRICT_MAINNET_ONLY, "live_order_capable": LIVE_ORDER_CAPABLE, "now_ms": now_ms}
@@ -771,11 +884,12 @@ def _quote_or_invalid(venue: str, market: str, symbol: str, bid: Any, ask: Any, 
 
 class _Book:
     """A small price -> size book for one market side pair, for venues that push deltas (Bybit orderbook.1, Polymarket)."""
-    __slots__ = ("bids", "asks")
+    __slots__ = ("bids", "asks", "seq")
 
     def __init__(self) -> None:
         self.bids: Dict[Decimal, Decimal] = {}
         self.asks: Dict[Decimal, Decimal] = {}
+        self.seq: Optional[int] = None                     # the last update id applied to this book (Bybit)
 
     def set_levels(self, side: Dict[Decimal, Decimal], levels: Iterable[Tuple[Any, Any]], *, replace_all: bool) -> None:
         if replace_all:
@@ -973,6 +1087,9 @@ class BinanceParser(VenueFrameParser):
             code = err.get("code") if isinstance(err, Mapping) else d.get("code")
             return ParsedFrame(control=f"error:{str(code)[:12]}")
         ev = d.get("e")
+        if ev == "listenKeyExpired":
+            # the user stream is dead from here on (the frame names the key: it is never copied anywhere)
+            return ParsedFrame(control="error:listenKeyExpired")
         if ev == "bookTicker" or (ev is None and {"u", "s", "b", "B", "a", "A"} <= set(d)):
             sym = _sym(d.get("s"))
             u = d.get("u")
@@ -1038,7 +1155,8 @@ class BybitParser(VenueFrameParser):
         if op in ("subscribe", "auth"):
             if d.get("success") is True:
                 return ParsedFrame(control="auth_ok" if op == "auth" else "subscribed")
-            return ParsedFrame(control=f"error:{str(d.get('ret_msg', ''))[:40]}")
+            code = d.get("ret_code")                        # never the venue's free text: an auth answer may echo what was sent
+            return ParsedFrame(control=f"error:{op}" + (f":{code}" if type(code) is int else ""))
         topic = d.get("topic")
         if not isinstance(topic, str):
             return ParsedFrame(control="ignored")
@@ -1052,15 +1170,24 @@ class BybitParser(VenueFrameParser):
             if kind not in ("snapshot", "delta") or type(u) is not int:
                 raise MalformedFrame("orderbook frame has no type or update id")
             snap = kind == "snapshot" or u == 1
-            book = self._books.get((self.market, sym))
-            if book is None:
-                if not snap:
-                    return ParsedFrame(control="ignored")          # a delta before any snapshot builds nothing
-                book = self._books[(self.market, sym)] = _Book()
-            book.set_levels(book.bids, _levels(data.get("b", []), "b"), replace_all=snap)
-            book.set_levels(book.asks, _levels(data.get("a", []), "a"), replace_all=snap)
             skey = f"{topic}:{self.market}"
             chk = (SeqCheck(skey, u, contiguous=True, reset=snap),)
+            book = self._books.get((self.market, sym))
+            if snap:
+                book = self._books[(self.market, sym)] = _Book()
+            elif book is None or book.seq is None:
+                return ParsedFrame(control="ignored")          # a delta before any snapshot builds nothing
+            elif u <= book.seq:
+                return ParsedFrame(seq_checks=chk)             # a repeated or reordered delta never touches the book
+            elif u != book.seq + 1:
+                del self._books[(self.market, sym)]            # frames missed: the book is unknown until the next snapshot
+                return ParsedFrame(seq_checks=chk)
+            bids, asks = _levels(data.get("b", []), "b"), _levels(data.get("a", []), "a")
+            work = _Book()                                    # applied to a copy: a bad level leaves the held book as it was
+            work.bids, work.asks = (dict(book.bids), dict(book.asks)) if not snap else ({}, {})
+            work.set_levels(work.bids, bids, replace_all=snap)
+            work.set_levels(work.asks, asks, replace_all=snap)
+            book.bids, book.asks, book.seq = work.bids, work.asks, u
             b, a = book.best()
             if b is None or a is None:
                 return ParsedFrame(invalid_quotes=((self.market, sym, "one side of the book is empty"),), seq_checks=chk)
@@ -1114,8 +1241,35 @@ def okx_market(inst_id: str) -> str:
     return SPOT
 
 
+def _ct_val_map(ct_val: Optional[Mapping[str, Any]]) -> Dict[str, Decimal]:
+    out: Dict[str, Decimal] = {}
+    for k, v in (ct_val or {}).items():
+        _sym(k, "instId")
+        if not isinstance(v, Decimal) or not v.is_finite() or v <= 0:
+            raise ValueError("ct_val values must be finite Decimals above zero (base units per contract)")
+        out[k] = v
+    return out
+
+
 class OkxParser(VenueFrameParser):
+    """OKX V5. ct_val: {instId: base units per contract} (the instrument's ctVal, linear contracts only) so order sizes on
+    SWAP/FUTURES/OPTION become base units; an instrument missing from it, and every -USD- inverse contract, stays in contracts and
+    its filled_qty is None."""
     VENUE = OKX
+
+    def __init__(self, ct_val: Optional[Mapping[str, Any]] = None) -> None:
+        super().__init__()
+        self.ct_val = _ct_val_map(ct_val)
+
+    def _unit(self, inst: str) -> Tuple[str, Optional[Decimal]]:
+        mk = okx_market(inst)
+        if mk == SPOT:
+            return "base", None
+        parts = inst.split("-")
+        if mk in (PERP, FUTURE) and len(parts) > 1 and parts[1] == "USD":
+            return "contracts", None                           # inverse: contracts of a USD face value
+        cv = self.ct_val.get(inst)
+        return ("base", cv) if cv is not None else ("contracts", None)
 
     def _parse(self, raw: Any, recv_ms: int) -> ParsedFrame:
         if raw in ("pong", b"pong"):
@@ -1164,14 +1318,20 @@ class OkxParser(VenueFrameParser):
                     raise MalformedFrame("okx order row is not an object")
                 inst, cloid, oid = _sym(r.get("instId"), "instId"), _cloid(r.get("clOrdId")), _oid(r.get("ordId"))
                 ts = _opt_ms(r.get("uTime"))
-                evs.append(LiveOrderEvent(OKX, inst, _map_status(_OKX_STATES, r.get("state")), recv_ms, cloid=cloid, venue_order_id=oid,
-                                          side=_side(r.get("side")), cum_filled_qty=_opt_nonneg(r.get("accFillSz"), "accFillSz"),
-                                          exch_ts_ms=ts))
+                unit, mult = self._unit(inst)
+                cum = _opt_nonneg(r.get("accFillSz"), "accFillSz")
                 fsz = _opt_nonneg(r.get("fillSz"), "fillSz")
+                if mult is not None:
+                    with localcontext(EXACT):
+                        cum = None if cum is None else cum * mult
+                        fsz = None if fsz is None else fsz * mult
+                evs.append(LiveOrderEvent(OKX, inst, _map_status(_OKX_STATES, r.get("state")), recv_ms, cloid=cloid, venue_order_id=oid,
+                                          side=_side(r.get("side")), cum_filled_qty=cum, exch_ts_ms=ts, qty_unit=unit))
                 if fsz is not None and fsz > 0 and r.get("tradeId"):
                     evs.append(LiveOrderEvent(OKX, inst, "open", recv_ms, cloid=cloid, venue_order_id=oid, event="fill",
                                               side=_side(r.get("side")), fill_qty=fsz, fill_price=_pos(r.get("fillPx"), "fillPx"),
-                                              fill_id=_oid(r.get("tradeId")), exch_ts_ms=_opt_ms(r.get("fillTime")) or ts))
+                                              fill_id=_oid(r.get("tradeId")), exch_ts_ms=_opt_ms(r.get("fillTime")) or ts,
+                                              qty_unit=unit))
             return ParsedFrame(orders=tuple(evs))
         if ch == "account":
             ms = []
@@ -1205,6 +1365,12 @@ def deribit_market(name: str) -> str:
     return FUTURE
 
 
+def deribit_qty_unit(name: str) -> str:
+    """'usd' for an inverse perp or future (BTC-PERPETUAL, BTC-27DEC26: amounts are USD); 'base' for *_USDC linear contracts, spot
+    and options (amounts in the base coin)."""
+    return "usd" if deribit_market(name) in (PERP, FUTURE) and "_" not in name else "base"
+
+
 class DeribitParser(VenueFrameParser):
     VENUE = DERIBIT
 
@@ -1223,6 +1389,9 @@ class DeribitParser(VenueFrameParser):
             e = d.get("error")
             return ParsedFrame(control=f"error:{str(e.get('code') if isinstance(e, Mapping) else e)[:12]}")
         if method != "subscription":
+            res = d.get("result")
+            if isinstance(res, Mapping) and "access_token" in res:
+                return ParsedFrame(control="auth_ok")              # public/auth answered: the token itself is never kept
             return ParsedFrame(control="subscribed" if "result" in d else "ignored")
         p = d.get("params")
         ch = p.get("channel") if isinstance(p, Mapping) else None
@@ -1244,11 +1413,12 @@ class DeribitParser(VenueFrameParser):
             for r in rows:
                 if not isinstance(r, Mapping):
                     raise MalformedFrame("user.orders row is not an object")
-                evs.append(LiveOrderEvent(DERIBIT, _sym(r.get("instrument_name"), "instrument_name"),
+                name = _sym(r.get("instrument_name"), "instrument_name")
+                evs.append(LiveOrderEvent(DERIBIT, name,
                                           _map_status(_DERIBIT_STATES, r.get("order_state")), recv_ms, cloid=_cloid(r.get("label")),
                                           venue_order_id=_oid(r.get("order_id")), side=_side(r.get("direction")),
                                           cum_filled_qty=_opt_nonneg(r.get("filled_amount"), "filled_amount"),
-                                          exch_ts_ms=_opt_ms(r.get("last_update_timestamp"))))
+                                          exch_ts_ms=_opt_ms(r.get("last_update_timestamp")), qty_unit=deribit_qty_unit(name)))
             return ParsedFrame(orders=tuple(evs))
         if ch.startswith("user.trades."):
             rows = data if isinstance(data, list) else [data]
@@ -1256,11 +1426,12 @@ class DeribitParser(VenueFrameParser):
             for r in rows:
                 if not isinstance(r, Mapping):
                     raise MalformedFrame("user.trades row is not an object")
-                evs.append(LiveOrderEvent(DERIBIT, _sym(r.get("instrument_name"), "instrument_name"), "open", recv_ms,
+                name = _sym(r.get("instrument_name"), "instrument_name")
+                evs.append(LiveOrderEvent(DERIBIT, name, "open", recv_ms,
                                           cloid=_cloid(r.get("label")), venue_order_id=_oid(r.get("order_id")), event="fill",
                                           side=_side(r.get("direction")), fill_qty=_pos(r.get("amount"), "amount"),
                                           fill_price=_pos(r.get("price"), "price"), fill_id=_oid(r.get("trade_id")),
-                                          exch_ts_ms=_opt_ms(r.get("timestamp"))))
+                                          exch_ts_ms=_opt_ms(r.get("timestamp")), qty_unit=deribit_qty_unit(name)))
             return ParsedFrame(orders=tuple(evs))
         if ch.startswith("user.portfolio."):
             if not isinstance(data, Mapping):
@@ -1348,16 +1519,45 @@ class PolymarketParser(VenueFrameParser):
             return ParsedFrame(orders=(LiveOrderEvent(POLYMARKET, _sym(r.get("asset_id"), "asset_id"), st, recv_ms, venue_order_id=oid,
                                                       side=_side(r.get("side")), cum_filled_qty=matched, exch_ts_ms=ts),))
         if et == "trade":
-            if r.get("status") == "FAILED":
-                return ParsedFrame(control="ignored")              # a failed match moved nothing
-            oid = _oid(r.get("taker_order_id"))
-            if oid is None:
-                return ParsedFrame(control="ignored")
-            return ParsedFrame(orders=(LiveOrderEvent(POLYMARKET, _sym(r.get("asset_id"), "asset_id"), "open", recv_ms, venue_order_id=oid,
-                                                      event="fill", side=_side(r.get("side")), fill_qty=_pos(r.get("size"), "size"),
-                                                      fill_price=_pos(r.get("price"), "price"), fill_id=_oid(r.get("id")),
-                                                      exch_ts_ms=ts),))
+            return self._trade(r, recv_ms, ts)
         return ParsedFrame(control="ignored")
+
+    def _trade(self, r: Mapping[str, Any], recv_ms: int, ts: Optional[int]) -> ParsedFrame:
+        """One match as a fill on every order it names: the taker order (size at price) and each maker_orders[] entry (its own
+        matched_amount at its own price), so a resting order of ours is credited when it is the maker. The fill id is trade id +
+        order id, so MATCHED, MINED and CONFIRMED of one trade count once per order, and FAILED takes exactly that back out. Orders
+        that are not ours get records under ids nobody asks for (bounded by the cache's eviction)."""
+        tid = _oid(r.get("id"))
+        if tid is None:
+            raise MalformedFrame("trade has no id")
+        asset = _sym(r.get("asset_id"), "asset_id")
+        failed = r.get("status") == "FAILED"
+        legs: List[Tuple[str, str, Any, Any, Optional[str]]] = []
+        taker = _oid(r.get("taker_order_id"))
+        if taker is not None:
+            legs.append((taker, asset, r.get("size"), r.get("price"), _side(r.get("side"))))
+        makers = r.get("maker_orders")
+        if makers is not None and not isinstance(makers, list):
+            raise MalformedFrame("maker_orders is not a list")
+        for m in makers or []:
+            if not isinstance(m, Mapping):
+                raise MalformedFrame("a maker order is not an object")
+            moid = _oid(m.get("order_id"))
+            if moid is None:
+                raise MalformedFrame("a maker order has no order_id")
+            masset = m.get("asset_id")
+            legs.append((moid, _sym(masset, "asset_id") if masset is not None else asset, m.get("matched_amount"),
+                         m.get("price", r.get("price")), _side(m.get("side"))))
+        evs = []
+        for oid, a, size, px, side in legs:
+            fid = f"{tid}:{oid}"
+            if failed:                                          # the match never settled: its fills are taken back out
+                evs.append(LiveOrderEvent(POLYMARKET, a, "open", recv_ms, venue_order_id=oid, event="fill_failed", side=side,
+                                          fill_id=fid, exch_ts_ms=ts))
+            else:
+                evs.append(LiveOrderEvent(POLYMARKET, a, "open", recv_ms, venue_order_id=oid, event="fill", side=side,
+                                          fill_qty=_pos(size, "size"), fill_price=_pos(px, "price"), fill_id=fid, exch_ts_ms=ts))
+        return ParsedFrame(orders=tuple(evs)) if evs else ParsedFrame(control="ignored")
 
 
 _CB_STATES = {"PENDING": "open", "OPEN": "open", "QUEUED": "open", "CANCEL_QUEUED": "open", "EDIT_QUEUED": "open", "FILLED": "filled",
@@ -1387,6 +1587,7 @@ class CoinbaseParser(VenueFrameParser):
             if not isinstance(ev, Mapping):
                 raise MalformedFrame("coinbase event is not an object")
             if ch in ("ticker", "ticker_batch"):
+                snap = ev.get("type") == "snapshot"                # only the venue's snapshot may repair a gapped connection
                 for t in ev.get("tickers") or []:
                     if not isinstance(t, Mapping):
                         raise MalformedFrame("ticker is not an object")
@@ -1394,7 +1595,7 @@ class CoinbaseParser(VenueFrameParser):
                     mk = PERP if "-PERP" in pid else SPOT
                     q, bad = _quote_or_invalid(COINBASE, mk, pid, t.get("best_bid"), t.get("best_ask"), t.get("best_bid_quantity"),
                                                t.get("best_ask_quantity"), recv_ms, seq=seq if type(seq) is int else None,
-                                               exch_ts_ms=ts, stream_key="connection")
+                                               exch_ts_ms=ts, stream_key="connection", snapshot=snap)
                     quotes += [q] if q else []
                     bad_rows += [bad] if bad else []
             elif ch == "user":
@@ -1409,14 +1610,16 @@ class CoinbaseParser(VenueFrameParser):
         return ParsedFrame(quotes=tuple(quotes), invalid_quotes=tuple(bad_rows), orders=tuple(orders), seq_checks=chk)
 
 
-def make_parser(venue: str, *, market: str = PERP) -> VenueFrameParser:
-    """The parser for one connection of `venue` (Binance and Bybit public connections carry one market each)."""
+def make_parser(venue: str, *, market: str = PERP, ct_val: Optional[Mapping[str, Any]] = None) -> VenueFrameParser:
+    """The parser for one connection of `venue` (Binance and Bybit public connections carry one market each; OKX takes its ctVal
+    map so contract sizes become base units)."""
     if venue == BINANCE:
         return BinanceParser(market)
     if venue == BYBIT:
         return BybitParser(market)
-    table = {HYPERLIQUID: HyperliquidParser, OKX: OkxParser, DERIBIT: DeribitParser, POLYMARKET: PolymarketParser,
-             COINBASE: CoinbaseParser}
+    if venue == OKX:
+        return OkxParser(ct_val)
+    table = {HYPERLIQUID: HyperliquidParser, DERIBIT: DeribitParser, POLYMARKET: PolymarketParser, COINBASE: CoinbaseParser}
     if venue not in table:
         raise ValueError(f"unknown venue {str(venue)[:20]!r}")
     return table[venue]()
@@ -1558,19 +1761,28 @@ def backoff_delay_ms(attempt: int, *, base_ms: int = 500, max_ms: int = 30_000, 
 
 
 SubscriptionSource = Union[Sequence[str], Callable[[], Sequence[str]]]
+UrlSource = Union[str, Callable[[], str]]
+
+# how a connection ended: these count toward the backoff even when frames arrived
+_BAD_ENDINGS = frozenset({"gap", "control_error", "auth_timeout"})
 
 
 class MainnetWsStreamRunner:
-    """One venue connection: connect, (auth), subscribe, read frames into the cache, keep alive, reconnect with backoff, resync on a
-    gap, stop on request. Opens nothing unless allow_network is True and run() is awaited; constructing it opens nothing.
-    Subscriptions and auth messages may be a callable so a credential-bearing message is built at connect time and never stored."""
+    """One venue connection: connect, (auth, wait for the venue's acknowledgement), subscribe, read frames into the cache, keep alive,
+    reconnect with backoff, resync on a gap, stop on request. Opens nothing unless allow_network is True and run() is awaited;
+    constructing it opens nothing and calls nothing. Subscriptions, auth messages and the URL itself may be callables so a
+    credential-bearing message, or a Binance user-stream URL with a freshly renewed listen key, is built at connect time and never
+    stored. Each runner has its own connection id in the cache, so its reconnects never touch another connection's state."""
 
-    def __init__(self, cache: LiveVenueStateCache, venue: str, url: str, *, subscriptions: SubscriptionSource = (),
+    def __init__(self, cache: LiveVenueStateCache, venue: str, url: UrlSource, *, subscriptions: SubscriptionSource = (),
                  auth_messages: Optional[Callable[[], Sequence[str]]] = None, parser: Optional[VenueFrameParser] = None,
                  market: str = PERP, allow_network: bool = False, connect: Optional[Callable[..., Any]] = None,
                  clock_ms: Optional[Callable[[], int]] = None, ping_interval_ms: Optional[int] = None,
                  backoff_base_ms: int = 500, backoff_max_ms: int = 30_000, jitter: Optional[Callable[[int], int]] = None,
-                 on_resync: Optional[Callable[[str, Tuple[str, ...]], None]] = None, max_reconnects: Optional[int] = None):
+                 on_resync: Optional[Callable[[str, Tuple[str, ...]], None]] = None, max_reconnects: Optional[int] = None,
+                 await_auth: Optional[bool] = None, auth_timeout_ms: int = DEFAULT_AUTH_TIMEOUT_MS,
+                 max_resyncs_per_min: int = DEFAULT_MAX_RESYNCS_PER_MIN, on_alert: Optional[Callable[[str, str], None]] = None,
+                 conn_id: Optional[str] = None):
         if not isinstance(cache, LiveVenueStateCache):
             raise ValueError("cache must be a LiveVenueStateCache")
         if venue not in LIVE_WS_VENUES:
@@ -1578,31 +1790,46 @@ class MainnetWsStreamRunner:
         if allow_network is not True and allow_network is not False:
             raise ValueError("allow_network must be True or False")
         self.cache, self.venue = cache, venue
-        self._url = validate_mainnet_wss_url(url, venue=venue)
-        self.host = url_host(self._url)
+        if callable(url):
+            self._url_src: UrlSource = url                      # resolved and checked on every connect, never stored
+            self.host = "?"
+        else:
+            self._url_src = validate_mainnet_wss_url(url, venue=venue)
+            self.host = url_host(self._url_src)
         self.parser = parser or make_parser(venue, market=market)
         if self.parser.VENUE != venue:
             raise ValueError("parser is for another venue")
         self._subs, self._auth = subscriptions, auth_messages
+        if await_auth is not None and not isinstance(await_auth, bool):
+            raise ValueError("await_auth must be True, False or None")
+        self.await_auth = (auth_messages is not None) if await_auth is None else await_auth
         self.allow_network = allow_network
         self._connect = connect
         self.clock_ms: Callable[[], int] = clock_ms or (lambda: time.time_ns() // 1_000_000)
         self.ping_interval_ms = ping_interval_ms if ping_interval_ms is not None else APP_PING_INTERVAL_MS[venue]
         for name, v, lo, hi in (("ping_interval_ms", self.ping_interval_ms, 1, 300_000), ("backoff_base_ms", backoff_base_ms, 1, 60_000),
-                                ("backoff_max_ms", backoff_max_ms, 1, 600_000)):
+                                ("backoff_max_ms", backoff_max_ms, 1, 600_000), ("auth_timeout_ms", auth_timeout_ms, 1, 120_000),
+                                ("max_resyncs_per_min", max_resyncs_per_min, 1, 600)):
             if type(v) is not int or not lo <= v <= hi:
                 raise ValueError(f"{name} must be an int from {lo} to {hi}")
         if max_reconnects is not None and (type(max_reconnects) is not int or max_reconnects < 0):
             raise ValueError("max_reconnects must be a non-negative int or None")
+        if conn_id is not None and (not isinstance(conn_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", conn_id)):
+            raise ValueError("conn_id must be 1-40 letters, digits and _ . -")
         self.backoff_base_ms, self.backoff_max_ms, self._jitter = backoff_base_ms, backoff_max_ms, jitter
-        self.on_resync, self.max_reconnects = on_resync, max_reconnects
+        self.auth_timeout_ms, self.max_resyncs_per_min = auth_timeout_ms, max_resyncs_per_min
+        self.on_resync, self.on_alert, self.max_reconnects = on_resync, on_alert, max_reconnects
+        self.conn_id = conn_id or cache.new_connection_id(venue)
         self._stop = threading.Event()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._stop_evt: Optional[asyncio.Event] = None
         self._ws: Any = None
         self.attempts = 0
         self.sent: int = 0
+        self.failures = 0
+        self.last_outcome = ""
         self._got_frames = False
+        self._resync_times: List[float] = []
 
     def __repr__(self) -> str:
         return f"MainnetWsStreamRunner(venue={self.venue!r}, host={self.host!r}, allow_network={self.allow_network})"
@@ -1632,6 +1859,20 @@ class MainnetWsStreamRunner:
             raise ValueError("subscription and auth messages must be text")
         return out
 
+    def _resolve_url(self) -> str:
+        if not callable(self._url_src):
+            return self._url_src
+        u = validate_mainnet_wss_url(self._url_src(), venue=self.venue)
+        self.host = url_host(u)
+        return u
+
+    def _alert(self, reason: str) -> None:
+        if self.on_alert is not None:
+            try:
+                self.on_alert(self.venue, reason[:60])
+            except Exception:
+                self.cache.note_error(self.venue)
+
     async def _send(self, ws: Any, msg: str) -> None:
         await ws.send(msg)
         self.sent += 1
@@ -1642,6 +1883,13 @@ class MainnetWsStreamRunner:
         from websockets.asyncio.client import connect           # imported only when a live connection is really opened
         return connect
 
+    def _resync_wait_ms(self, now_s: float) -> int:
+        """0 while fewer than max_resyncs_per_min gap-driven reconnects fell in the last minute; else the ms until the oldest leaves."""
+        self._resync_times = [t for t in self._resync_times if now_s - t < 60]
+        if len(self._resync_times) <= self.max_resyncs_per_min:
+            return 0
+        return max(0, int((self._resync_times[0] + 60 - now_s) * 1000))
+
     async def run(self) -> None:
         """Connect and read until stop(). Raises WsNetworkDisabled at once when allow_network is not True (nothing opened)."""
         if self.allow_network is not True:
@@ -1651,35 +1899,54 @@ class MainnetWsStreamRunner:
         if self._stop.is_set():
             self._stop_evt.set()
         connect = self._connector()
-        failures = 0
+        conn = self.conn_id
         while not self._stop.is_set():
             if self.max_reconnects is not None and self.attempts > self.max_reconnects:
                 break
             self.attempts += 1
             self._got_frames = False
-            healthy = False
+            outcome = "closed"
+            started = self._loop.time()
             try:
-                async with connect(self._url, ping_interval=20, ping_timeout=20, open_timeout=10, close_timeout=5,
+                url = self._resolve_url()
+                async with connect(url, ping_interval=20, ping_timeout=20, open_timeout=10, close_timeout=5,
                                    max_size=MAX_FRAME_CHARS) as ws:
                     self._ws = ws
                     self.parser.reset()
-                    self.cache.reset_sequences(self.venue)
-                    self.cache.mark_connected(self.venue, True, int(self.clock_ms()))
-                    for m in self._messages(self._auth) + self._messages(self._subs):
+                    self.cache.reset_sequences(self.venue, conn=conn)
+                    self.cache.mark_connected(self.venue, True, int(self.clock_ms()), conn=conn)
+                    auth, subs = self._messages(self._auth), self._messages(self._subs)
+                    for m in auth:
                         await self._send(ws, m)
-                    healthy = await self._read_loop(ws)
+                    pending = subs if (auth and self.await_auth) else []
+                    if not pending:
+                        for m in subs:
+                            await self._send(ws, m)
+                    outcome = await self._read_loop(ws, pending)
             except asyncio.CancelledError:
-                self.cache.mark_connected(self.venue, False, int(self.clock_ms()))
+                self.cache.mark_connected(self.venue, False, int(self.clock_ms()), conn=conn)
                 raise
             except Exception:                                   # any socket / protocol failure: reconnect (never carries a secret)
                 self.cache.note_error(self.venue)
+                outcome = "error"
             finally:
                 self._ws = None
-                self.cache.mark_connected(self.venue, False, int(self.clock_ms()))
+                self.cache.mark_connected(self.venue, False, int(self.clock_ms()), conn=conn)
+            self.last_outcome = outcome
             if self._stop.is_set():
                 break
-            failures = 0 if (healthy or self._got_frames) else failures + 1
-            delay = backoff_delay_ms(failures, base_ms=self.backoff_base_ms, max_ms=self.backoff_max_ms, jitter=self._jitter)
+            now_s = self._loop.time()
+            bad = outcome in _BAD_ENDINGS or not self._got_frames
+            if not bad:
+                self.failures = 0
+            else:
+                if self._got_frames and (now_s - started) * 1000 >= HEALTHY_CONNECTION_MS:
+                    self.failures = 0                           # a long healthy connection: this ending starts a new count
+                self.failures += 1                              # consecutive gap / error endings back off like failed connects
+            delay = backoff_delay_ms(self.failures, base_ms=self.backoff_base_ms, max_ms=self.backoff_max_ms, jitter=self._jitter)
+            if outcome == "gap":
+                self._resync_times.append(now_s)
+                delay = max(delay, self._resync_wait_ms(now_s))
             await self._wait_stop(delay)
 
     async def _wait_stop(self, delay_ms: int) -> None:
@@ -1689,33 +1956,45 @@ class MainnetWsStreamRunner:
         except asyncio.TimeoutError:
             pass
 
-    async def _read_loop(self, ws: Any) -> bool:
-        """Reads until stop, silence for two ping intervals, a gap (resync by reconnecting: True) or a closed socket (raises)."""
-        assert self._stop_evt is not None
+    async def _read_loop(self, ws: Any, pending: Sequence[str] = ()) -> str:
+        """Reads until stop ("stop"), silence for two ping intervals ("silent"), a gap ("gap": resync by reconnecting), a venue
+        error frame ("control_error"), no auth acknowledgement in time ("auth_timeout"), or a closed socket (raises). Subscriptions
+        in `pending` go only after the venue's auth_ok."""
+        assert self._stop_evt is not None and self._loop is not None
         silent = 0
         ping = app_ping_message(self.venue)
-        got_any = False
+        pending = list(pending)
+        deadline = self._loop.time() + self.auth_timeout_ms / 1000 if pending else None
         while not self._stop.is_set():
+            wait_s = self.ping_interval_ms / 1000
+            if deadline is not None:
+                wait_s = max(0, min(wait_s, deadline - self._loop.time()))
             recv = asyncio.ensure_future(ws.recv())
             stop = asyncio.ensure_future(self._stop_evt.wait())
-            done, _ = await asyncio.wait({recv, stop}, timeout=self.ping_interval_ms / 1000, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait({recv, stop}, timeout=wait_s, return_when=asyncio.FIRST_COMPLETED)
             if recv not in done:
                 recv.cancel()
             if stop not in done:
                 stop.cancel()
             if stop in done or self._stop.is_set():
                 await ws.close()
-                return True
+                return "stop"
             if recv not in done:
+                if deadline is not None and self._loop.time() >= deadline:
+                    self.cache.note_error(self.venue)
+                    self._alert("auth_timeout")
+                    await ws.close()
+                    return "auth_timeout"                       # nothing private was subscribed
                 silent += 1
                 if silent >= 2:
-                    return got_any                              # dead socket: reopen
+                    await ws.close()
+                    return "silent"                             # dead socket: reopen
                 if ping is not None:
                     await self._send(ws, ping)
                 continue
             silent = 0
             raw = recv.result()                                 # a closed socket raises here: reconnect
-            got_any = self._got_frames = True
+            self._got_frames = True
             now = int(self.clock_ms())
             self.cache.note_message(self.venue, now)
             try:
@@ -1725,7 +2004,15 @@ class MainnetWsStreamRunner:
                 continue
             for reply in frame.replies:
                 await self._send(ws, reply)
-            gaps = self.cache.apply_frame(self.venue, frame)
+            gaps = self.cache.apply_frame(self.venue, frame, conn=self.conn_id)
+            if frame.control.startswith("error:"):              # auth or subscribe refused, listen key expired: never read on blind
+                self._alert(frame.control)
+                await ws.close()
+                return "control_error"
+            if frame.control == "auth_ok" and pending:
+                for m in pending:
+                    await self._send(ws, m)
+                pending, deadline = [], None
             if gaps:
                 self.cache.note_resync(self.venue)
                 if self.on_resync is not None:
@@ -1734,6 +2021,6 @@ class MainnetWsStreamRunner:
                     except Exception:
                         self.cache.note_error(self.venue)
                 await ws.close()                                # resync: a fresh connection brings the venue's snapshots
-                return True
+                return "gap"
         await ws.close()
-        return True
+        return "stop"
