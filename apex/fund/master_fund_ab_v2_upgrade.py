@@ -217,7 +217,11 @@ FORBIDDEN_PATH_PARTS: frozenset[str] = frozenset({
     ".git",
 })
 REAL_WINDOW_START: str = "2024-02-01"
-REAL_WINDOW_END: str = "2026-09-30"
+# W62 F6: refusing the y2026 folder by name was not enough - hl/d1 read through 2026-09-30 covers the HL holdout (2025-07-01..2026-09-30)
+# and Binance funding covers the 858-perp holdout (2025-01-01..2026-09-30). The real window now ends the day before the first sealed
+# window of hl/d1 (apex.holdout_guard.SEALED_WINDOWS), and every loaded series is clipped to development and asserted clean.
+REAL_WINDOW_END: str = "2025-06-30"
+HOLDOUT_GUARD_PURPOSE: str = "master_fund_ab_v2_upgrade"
 PREFERRED_CRYPTO_COINS: Tuple[str, ...] = (
     "BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "AVAX", "LINK",
     "ADA", "SUI", "AAVE", "ARB", "OP", "NEAR", "UNI", "LTC",
@@ -2709,6 +2713,13 @@ def load_real_local_lake_panel(
     """Read-only loader for real local ``data/`` parquets across all 5 pillars (strictly exact Decimal)."""
     import pandas as pd
 
+    from apex import holdout_guard as HG  # W62 F6: date-window guard, not only folder names
+
+    def _dev_only(obj: Any, dataset: str) -> Any:
+        clean = HG.clip_to_development(obj, dataset=dataset)
+        HG.assert_no_holdout_rows(clean.index, HOLDOUT_GUARD_PURPOSE, dataset=dataset)
+        return clean
+
     root = Path(data_dir).resolve()
     _assert_safe_read_path(root)
     hl_d1_dir = root / "hl" / "d1"
@@ -2743,7 +2754,7 @@ def load_real_local_lake_panel(
         df_px = df_px.copy()
         df_px.index = idx.floor("D")
         df_px = df_px[~df_px.index.duplicated(keep="last")].sort_index()
-        df_px = df_px.loc[start_date:end_date]
+        df_px = _dev_only(df_px.loc[start_date:end_date], f"hl/d1/{coin}.parquet")
         if len(df_px) < 120:
             continue
 
@@ -2774,7 +2785,7 @@ def load_real_local_lake_panel(
             hf_s.index = hf_idx
             hf_s = hf_s[~hf_s.index.duplicated(keep="last")].sort_index()
             hf_days = (hf_s.index.round("h") - pd.Timedelta(hours=1)).floor("D")
-            hf_daily = hf_s.groupby(hf_days).sum().loc[start_date:end_date]
+            hf_daily = _dev_only(hf_s.groupby(hf_days).sum().loc[start_date:end_date], f"funding/hyperliquid_{coin}.parquet")
             for ts, val in hf_daily.items():
                 if pd.notna(val) and math.isfinite(float(val)):
                     c_hf[ts.strftime("%Y-%m-%d")] = _dec_from_boundary_scalar(float(val), f"hf[{coin}]")
@@ -2794,7 +2805,7 @@ def load_real_local_lake_panel(
                 bf_idx = bf_idx.tz_convert("UTC").tz_localize(None)
             bf_s.index = bf_idx
             bf_s = bf_s[~bf_s.index.duplicated(keep="last")].sort_index()
-            bf_daily = bf_s.groupby(bf_s.index.round("h").floor("D")).sum().loc[start_date:end_date]
+            bf_daily = _dev_only(bf_s.groupby(bf_s.index.round("h").floor("D")).sum().loc[start_date:end_date], f"funding/binance_{coin}USDT.parquet")
             for ts, val in bf_daily.items():
                 if pd.notna(val) and math.isfinite(float(val)):
                     c_bf[ts.strftime("%Y-%m-%d")] = _dec_from_boundary_scalar(float(val), f"bf[{coin}]")

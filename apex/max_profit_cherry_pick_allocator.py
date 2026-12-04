@@ -46,6 +46,7 @@ from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_EVEN, localco
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from apex import holdout_guard as HG
 from apex import master_fund_compound_study as mfs
 from apex.collateral_stacking_engine import build_collateral_stacking_snapshot
 from apex.trials import REGISTRY_TRIALS
@@ -698,6 +699,18 @@ H1_PREFERRED_COINS: Tuple[str, ...] = (
 )
 
 
+# W62 F6: this allocator is not a registered study, so it opens no holdout. It no longer reads data/lab/y2026, and every series it
+# reads from a folder a sealed window covers (hl/xyz, hl/d1) is clipped to development and asserted clean before any number.
+HOLDOUT_GUARD_PURPOSE: str = "max_profit_cherry_pick_allocator"
+
+
+def _dev_frame(df: Any, root: Path, path: Path) -> Any:
+    dataset = path.relative_to(root).as_posix()
+    clean = HG.clip_to_development(df, dataset=dataset)
+    HG.assert_no_holdout_rows(clean.index, HOLDOUT_GUARD_PURPOSE, dataset=dataset)
+    return clean
+
+
 def _load_local_real_bundle(root: Path) -> MultiVerticalBundle:
     """Load real local parquets strictly read-only into an exact-Decimal MultiVerticalBundle."""
     import pandas as pd  # noqa: PLC0415 - lazy local parquet dependency
@@ -820,7 +833,10 @@ def _load_local_real_bundle(root: Path) -> MultiVerticalBundle:
         for p in sorted(hl_xyz_d1.glob("xyz_*.parquet")):
             sym = p.stem.replace("xyz_", "")
             df = pd.read_parquet(p, columns=["c"])
-            if len(df) < 120 or "c" not in df.columns:
+            if "c" not in df.columns:
+                continue
+            df = _dev_frame(df, root, p)                        # xyz_holdout 2026-07-01..2026-11-06
+            if len(df) < 120:
                 continue
             idx = pd.to_datetime(df.index).strftime("%Y-%m-%d")
             tmap: Dict[str, Decimal] = {}
@@ -868,7 +884,7 @@ def _load_local_real_bundle(root: Path) -> MultiVerticalBundle:
     paxg_closes: Dict[str, Decimal] = dict(spot_closes.get("PAXG", {}))
     hl_paxg = root / "hl" / "d1" / "PAXG.parquet"
     if hl_paxg.is_file():
-        df = pd.read_parquet(hl_paxg, columns=["c"])
+        df = _dev_frame(pd.read_parquet(hl_paxg, columns=["c"]), root, hl_paxg)   # hl_native_holdout
         if not df.empty and "c" in df.columns:
             idx = pd.to_datetime(df.index).strftime("%Y-%m-%d")
             for ds, val in zip(idx, df["c"].tolist()):
@@ -884,7 +900,7 @@ def _load_local_real_bundle(root: Path) -> MultiVerticalBundle:
                 if min_d <= ds <= max_d and val is not None and math.isfinite(val) and val > 0:
                     paxg_closes[ds] = _dec_from_parquet(val, f"live_paxg.{ds}")
 
-    # 8. Intraday 1h -> 4h closed session bars (h1_fresh + lab/build + lab/y2026 + live_hl)
+    # 8. Intraday 1h -> 4h closed session bars (h1_fresh + lab/build + live_hl). W62 F6: data/lab/y2026 is a sealed holdout, not read.
     h4_session_bars: Dict[str, Dict[str, Tuple[FourHourBar, ...]]] = {}
     for coin in H1_PREFERRED_COINS:
         frames = []
@@ -892,7 +908,6 @@ def _load_local_real_bundle(root: Path) -> MultiVerticalBundle:
         for candidate in (
             root / "lab" / "build" / f"{coin}.parquet",
             root / "h1_fresh" / f"{coin}.parquet",
-            root / "lab" / "y2026" / f"{coin}.parquet",
             root / "live_hl" / f"{coin}_1h.parquet",
         ):
             if not candidate.is_file():
@@ -900,6 +915,7 @@ def _load_local_real_bundle(root: Path) -> MultiVerticalBundle:
             df = pd.read_parquet(candidate)
             if df.empty or "close" not in df.columns:
                 continue
+            df = _dev_frame(df, root, candidate)
             cols = [c for c in ("open", "high", "low", "close") if c in df.columns]
             sub = df[cols].copy()
             if "open" not in sub.columns:
@@ -1837,14 +1853,14 @@ def _run_intraday_h1_strategies(
             "CRYPTO_H1_ASIA_SESSION_BREAKOUT",
             "Intraday 1h Asia-Range Breakout (4h Session Bars)",
             "CRYPTO_TREND",
-            "h1_fresh+lab_y2026+live_hl",
+            "h1_fresh+lab_build+live_hl",
             a1, a2, tc_a,
         ),
         StrategyResult(
             "CRYPTO_H1_FAST_HULL_MOMENTUM",
             "Intraday 1h Fast-EMA/Hull Trend Continuation (8h/24h/72h)",
             "CRYPTO_TREND",
-            "h1_fresh+lab_y2026+live_hl",
+            "h1_fresh+lab_build+live_hl",
             h1, h2, tc_h,
         ),
     ]
