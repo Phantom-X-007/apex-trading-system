@@ -798,10 +798,22 @@ class FakeChain:
             raise ConnectionError("rpc down")
         if self.mode == "malformed":
             return {"head_block": str(self.head)}
+        bind = {"chain_id": req["chain_id"], "address": req["address"], "read_block": self.head}
+        if self.mode == "wrong_chain":
+            bind["chain_id"] = req["chain_id"] + 1
+        elif self.mode == "no_chain_id":
+            del bind["chain_id"]
+        elif self.mode == "wrong_address":
+            bind["address"] = "0x" + "ab" * 20
+        elif self.mode == "read_block_lags":                          # nonce / receipts read at an older block than the head
+            bind["read_block"] = self.head - 3
+        elif self.mode == "no_read_block":
+            del bind["read_block"]
         if self.mode == "list_receipts":
-            return {"head_block": self.head, "head_timestamp": self.ts, "nonce": self.nonce, "receipts": list(req["tx_hashes"])}
+            return {**bind, "head_block": self.head, "head_timestamp": self.ts, "nonce": self.nonce,
+                    "receipts": list(req["tx_hashes"])}
         rec = {h: h in self.found for h in req["tx_hashes"]} if self.receipts else None
-        return {"head_block": self.head, "head_timestamp": self.ts, "nonce": self.nonce, "receipts": rec}
+        return {**bind, "head_block": self.head, "head_timestamp": self.ts, "nonce": self.nonce, "receipts": rec}
 
 
 def tx(data="0x617ba037" + "00" * 128, to=POOL, nonce=7, chain_id=1, **kw):
@@ -984,9 +996,9 @@ def test_stage7_deleverage_retries_as_a_new_bundle_after_a_failure_before_broadc
     nxt2 = X.BundleWindow(WINDOW.target_block + 2, WINDOW.min_timestamp, WINDOW.max_timestamp)
     r4 = ex.check_and_deleverage(tele, deleverage_plan(window=nxt2))
     assert r4.status == "DUPLICATE_LOOKUP_REQUIRED" and poster.calls.count("eth_sendBundle") == 1
-    # W62 A-2: the chain moved past r3's target block, no receipt and the signer nonce unspent -> EXPIRED_NOT_INCLUDED, then a
-    # retry (.r2) with the SAME nonces: the emergency deleverage is never run only once
-    chain.head, chain.nonce = WINDOW.target_block + 2, 10
+    # W62 A-2: the chain moved EXPIRY_CONFIRMATIONS past r3's target block, no receipt and the signer nonce unspent ->
+    # EXPIRED_NOT_INCLUDED, then a retry (.r2) with the SAME nonces: the emergency deleverage is never run only once
+    chain.head, chain.nonce = WINDOW.target_block + 1 + X.EXPIRY_CONFIRMATIONS, 10
     nxt3 = X.BundleWindow(WINDOW.target_block + 3, WINDOW.min_timestamp, WINDOW.max_timestamp)
     r5 = ex.check_and_deleverage(tele, deleverage_plan(window=nxt3))
     assert r5.status == relay_mod.STATE_SENT, r5
@@ -997,16 +1009,30 @@ def test_stage7_deleverage_retries_as_a_new_bundle_after_a_failure_before_broadc
     assert expired[0]["nonces"] == [10, 11] and r5.transport_result["nonces"] == [10, 11]
 
 
-def test_stage7_deleverage_retry_with_frozen_telemetry_and_fallback_key(tmp_path):
+def test_stage7_deleverage_retry_with_frozen_telemetry(tmp_path):
     ex, rail, relay, poster, signer, sim, clock = stage7(tmp_path, armed=False)
     poster.fail["eth_callBundle"] = 1
     tele = X.HealthTelemetry("aave_v3", POOL, D("1.21"), None)              # recv_ms frozen / missing: the watchdog fires
-    plan = deleverage_plan(intent_key="not a valid key!")                  # the executor derives the key
-    assert ex.check_and_deleverage(tele, plan).status == "RELAY_SIMULATION_FAILED"
-    assert ex.check_and_deleverage(tele, plan).status == "DELEVERAGE_RETRY_NEEDS_NEW_TARGET_BLOCK"
+    assert ex.check_and_deleverage(tele, deleverage_plan()).status == "RELAY_SIMULATION_FAILED"
+    assert ex.check_and_deleverage(tele, deleverage_plan()).status == "DELEVERAGE_RETRY_NEEDS_NEW_TARGET_BLOCK"
     nxt = X.BundleWindow(WINDOW.target_block + 1, WINDOW.min_timestamp, WINDOW.max_timestamp)
-    r = ex.check_and_deleverage(tele, deleverage_plan(intent_key="not a valid key!", window=nxt))
-    assert r.status == relay_mod.STATE_SENT, r
+    r = ex.check_and_deleverage(tele, deleverage_plan(window=nxt))
+    assert r.status == relay_mod.STATE_SENT and r.decision.intent["intent_key"] == "hf-guard-1.r1", r
+
+
+@pytest.mark.parametrize("bad", ["not a valid key!", "", None, "bad/key"])
+def test_w62_a2_deleverage_without_a_valid_intent_key_is_refused_never_keyed_per_block(tmp_path, bad):
+    """S4: a key derived from the target block made a retry at block + 1 look like a brand-new deleverage (no lookup, probe or
+    nonce pin), so attempt 0 at nonces 10/11 and a plan at 12/13 could both land."""
+    ex, rail, relay, poster, signer, sim, clock = stage7(tmp_path, armed=False, chain=FakeChain(nonce=10))
+    tele = X.HealthTelemetry("aave_v3", POOL, D("1.21"), None)
+    r1 = ex.check_and_deleverage(tele, deleverage_plan(intent_key=bad))
+    assert r1.status == "DELEVERAGE_INTENT_KEY_REQUIRED" and r1.reasons == ("INTENT_KEY_INVALID",), r1
+    assert "HF_TELEMETRY_TIME_MISSING" in r1.triggered_by and ex.halted()   # HALT still latched: no new risk
+    other = (approve(2500 * 10 ** 6, nonce=12), tx(data="0x573ade81" + "00" * 128, nonce=13))
+    r2 = ex.check_and_deleverage(tele, deleverage_plan(intent_key=bad, txs=other, window=_blk(1)))
+    assert r2.status == "DELEVERAGE_INTENT_KEY_REQUIRED"
+    assert signer.signed == [] and "eth_sendBundle" not in poster.calls and "eth_callBundle" not in poster.calls
 
 
 def test_stage7_deleverage_attempt_that_may_have_been_broadcast_is_never_resent(tmp_path):
@@ -1041,7 +1067,7 @@ def test_w62_a2_expired_deleverage_retries_only_with_its_own_nonces_and_survives
     r1 = ex.check_and_deleverage(tele, deleverage_plan())
     assert r1.status == relay_mod.STATE_SENT and r1.transport_result["nonces"] == [10, 11]
     assert r1.transport_result["max_timestamp"] == WINDOW.max_timestamp and len(r1.transport_result["tx_hashes"]) == 2
-    chain.head = WINDOW.target_block + 1                                   # past the target block; nonce unknown, no receipts
+    chain.head, chain.nonce = WINDOW.target_block + X.EXPIRY_CONFIRMATIONS, 10   # confirmed past, nonce unspent, no receipts
     other_nonces = (approve(2500 * 10 ** 6, nonce=12), tx(data="0x573ade81" + "00" * 128, nonce=13))
     r2 = ex.check_and_deleverage(tele, deleverage_plan(txs=other_nonces, window=_blk(2)))
     assert r2.status == "DELEVERAGE_RETRY_NONCE_MISMATCH" and r2.reasons == ("EXPIRED_ATTEMPT_NONCES:10,11",)
@@ -1053,7 +1079,7 @@ def test_w62_a2_expired_deleverage_retries_only_with_its_own_nonces_and_survives
     assert r4.status == relay_mod.STATE_SENT and r4.decision.intent["intent_key"] == "hf-guard-1.r1"
     assert len(_expired_rows(rail)) == 1                                  # the expiry is journalled once, not re-probed
     # crash + restart: the durable journal still pins the nonces and still expires the next broadcast attempt
-    chain.head = WINDOW.target_block + 3
+    chain.head = WINDOW.target_block + 2 + X.EXPIRY_CONFIRMATIONS
     rail2 = defi.DefiYieldClmmRail(tmp_path / "defi.json", env={}, halt_path=tmp_path / "GLOBAL_HALT",
                                    max_action_notional_usd=D("100000"), clock_ms=clock)
     poster2, signer2 = FakeRelay(), Signer()
@@ -1066,8 +1092,11 @@ def test_w62_a2_expired_deleverage_retries_only_with_its_own_nonces_and_survives
     assert [t.nonce for t in signer2.signed] == [10, 11] and len(_expired_rows(rail2)) == 2
 
 
-@pytest.mark.parametrize("case", ["no_probe", "window_open", "receipt_found", "nonce_spent_receipts_unknown", "probe_raises",
-                                  "probe_malformed", "receipts_malformed"])
+@pytest.mark.parametrize("case", ["no_probe", "window_open", "one_confirmation", "timestamp_past_only", "receipt_found",
+                                  "nonce_spent_receipts_unknown", "nonce_spent_receipts_false", "nonce_inside_range_receipts_false",
+                                  "nonce_missing_receipts_false", "nonce_not_int", "probe_raises", "probe_malformed",
+                                  "receipts_malformed", "receipts_partial", "wrong_chain", "no_chain_id", "wrong_address",
+                                  "read_block_lags", "no_read_block"])
 def test_w62_a2_possibly_included_deleverage_is_never_expired_on_doubt(tmp_path, case):
     chain = FakeChain()
     ex, rail, relay, poster, signer, sim, clock = stage7(tmp_path, armed=False, chain=None if case == "no_probe" else chain)
@@ -1077,23 +1106,45 @@ def test_w62_a2_possibly_included_deleverage_is_never_expired_on_doubt(tmp_path,
     chain.head, chain.nonce = WINDOW.target_block + 5, 10
     if case == "window_open":
         chain.head, chain.ts = WINDOW.target_block, WINDOW.max_timestamp
+    elif case == "one_confirmation":                                      # one block past: a shallow reorg can still include it
+        chain.head = WINDOW.target_block + X.EXPIRY_CONFIRMATIONS - 1
+    elif case == "timestamp_past_only":                                   # max_timestamp passed, target block not confirmed past
+        chain.head, chain.ts = WINDOW.target_block + 1, WINDOW.max_timestamp + 600
     elif case == "receipt_found":
         chain.found.add(r1.transport_result["tx_hashes"][1])              # one tx landed: positive evidence wins over the nonce
     elif case == "nonce_spent_receipts_unknown":
         chain.nonce, chain.receipts = 12, False
+    elif case == "nonce_spent_receipts_false":                            # S1: landed (nonce 12) but the receipt index is unsynced
+        chain.nonce = 12
+    elif case == "nonce_inside_range_receipts_false":                     # S1b: tx@10 consumed, receipts answer False
+        chain.nonce = 11
+    elif case == "nonce_missing_receipts_false":                          # no nonce: receipts alone never prove absence
+        chain.nonce = None
+    elif case == "nonce_not_int":
+        chain.nonce = "10"
     elif case == "probe_raises":
         chain.mode = "raise"
     elif case == "probe_malformed":
         chain.mode = "malformed"
     elif case == "receipts_malformed":                                    # receipts not a mapping: doubt, even with the window past
         chain.mode = "list_receipts"
+    elif case == "receipts_partial":                                      # a hash the probe did not answer for
+        real = chain.__call__
+
+        def partial(req):
+            ans = real(req)
+            ans["receipts"].pop(req["tx_hashes"][0])
+            return ans
+        ex._chain_probe = partial
+    else:                                                                 # unbound answers: other chain / account / read block
+        chain.mode = case
     r2 = ex.check_and_deleverage(tele, deleverage_plan(window=_blk(6)))
     assert r2.status == "DUPLICATE_LOOKUP_REQUIRED", (case, r2)
     assert poster.calls.count("eth_sendBundle") == 1 and len(signer.signed) == 2 and _expired_rows(rail) == []
 
 
 def test_w62_a2_at_most_one_deleverage_attempt_can_ever_land(tmp_path):
-    chain = FakeChain()
+    chain = FakeChain(nonce=10)
     ex, rail, relay, poster, signer, sim, clock = stage7(tmp_path, armed=False, halt=True, chain=chain)
     tele = X.HealthTelemetry("aave_v3", POOL, D("1.21"), NOW)
     keys = []
@@ -1102,7 +1153,7 @@ def test_w62_a2_at_most_one_deleverage_attempt_can_ever_land(tmp_path):
         assert r.status == relay_mod.STATE_SENT, (i, r)
         keys.append(r.decision.intent["intent_key"])
         bump = (approve(2500 * 10 ** 6, nonce=20 + i), tx(data="0x573ade81" + "00" * 128, nonce=21 + i))
-        chain.head = WINDOW.target_block + 2 * i + 1                       # that bundle's block passed without it
+        chain.head = WINDOW.target_block + 2 * i + X.EXPIRY_CONFIRMATIONS  # that bundle's block passed (confirmed) without it
         assert ex.check_and_deleverage(tele, deleverage_plan(txs=bump, window=_blk(2 * i + 1))).status == \
             "DELEVERAGE_RETRY_NONCE_MISMATCH"
     assert keys == ["hf-guard-1"] + [f"hf-guard-1.r{n}" for n in range(1, 5)]
@@ -1116,6 +1167,44 @@ def test_w62_a2_at_most_one_deleverage_attempt_can_ever_land(tmp_path):
     chain.head = WINDOW.target_block + 100
     assert ex3.check_and_deleverage(tele, deleverage_plan(window=_blk(50))).status == "DUPLICATE_LOOKUP_REQUIRED"
     assert signer3.signed == [] and poster3.calls == []
+
+
+def test_w62_a2_expired_retry_pins_nonce_to_and_selector_per_slot(tmp_path):
+    """S3: the same nonce set with the calls swapped (or re-targeted) would let leaked raw txs of two attempts combine."""
+    chain = FakeChain(nonce=10)
+    ex, rail, relay, poster, signer, sim, clock = stage7(tmp_path, armed=False, chain=chain)
+    tele = X.HealthTelemetry("aave_v3", POOL, D("1.21"), NOW)
+    assert ex.check_and_deleverage(tele, deleverage_plan()).status == relay_mod.STATE_SENT
+    chain.head = WINDOW.target_block + X.EXPIRY_CONFIRMATIONS
+    swapped = (tx(data="0x573ade81" + "00" * 128, nonce=10), approve(2500 * 10 ** 6, nonce=11))
+    retarget = (approve(2500 * 10 ** 6, nonce=10), tx(data="0x573ade81" + "00" * 128, nonce=11, to=TOKEN))
+    for i, txs in enumerate((swapped, retarget)):
+        r = ex.check_and_deleverage(tele, deleverage_plan(txs=txs, window=_blk(2 + i)))
+        assert r.status == "DELEVERAGE_RETRY_NONCE_MISMATCH" and r.reasons == ("EXPIRED_ATTEMPT_NONCES:10,11",), (i, r)
+    assert len(signer.signed) == 2 and poster.calls.count("eth_sendBundle") == 1
+    assert _expired_rows(rail)[0]["slots"] == [[10, TOKEN.lower(), X.SEL_APPROVE], [11, POOL.lower(), "0x573ade81"]]
+    # a different amount in the same slots is allowed (the repay can be re-sized), and lands only at nonces 10 / 11
+    resized = (approve(2400 * 10 ** 6, nonce=10), tx(data="0x573ade81" + "11" * 128, nonce=11))
+    r = ex.check_and_deleverage(tele, deleverage_plan(txs=resized, amount_usd="2400", window=_blk(4)))
+    assert r.status == relay_mod.STATE_SENT and r.decision.intent["intent_key"] == "hf-guard-1.r1", r
+    assert [t.nonce for t in signer.signed] == [10, 11, 10, 11]
+
+
+def test_w62_a2_attempt_with_several_possibly_broadcast_results_is_never_expired(tmp_path):
+    """Only the attempt's last RESULT was probed: an earlier possibly-broadcast bundle (other hashes / nonces) went unchecked."""
+    chain = FakeChain(nonce=10)
+    ex, rail, relay, poster, signer, sim, clock = stage7(tmp_path, armed=False, chain=chain)
+    tele = X.HealthTelemetry("aave_v3", POOL, D("1.21"), NOW)
+    r1 = ex.check_and_deleverage(tele, deleverage_plan())
+    assert r1.status == relay_mod.STATE_SENT
+    cloid = r1.decision.cloid
+    later = dict(r1.transport_result, nonces=[20, 21], slots=[[20, TOKEN.lower(), X.SEL_APPROVE], [21, POOL.lower(), "0x573ade81"]],
+                 tx_hashes=["0x" + "a1" * 32, "0x" + "a2" * 32], broadcast="UNKNOWN")
+    rail.journal.append("RESULT", cloid, later)
+    chain.head = WINDOW.target_block + 5
+    r2 = ex.check_and_deleverage(tele, deleverage_plan(window=_blk(6)))
+    assert r2.status == "DUPLICATE_LOOKUP_REQUIRED", r2
+    assert _expired_rows(rail) == [] and poster.calls.count("eth_sendBundle") == 1 and len(signer.signed) == 2
 
 
 def test_w62_a2_chain_probe_must_be_callable(tmp_path):
