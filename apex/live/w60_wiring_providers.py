@@ -289,20 +289,24 @@ def _stamp(row: Mapping[str, Any], field: str) -> Any:
     return None
 
 
-def host_owned_ids(rows: Iterable[Tuple[Optional[str], Any, Any]], host: Optional[str] = None) -> FrozenSet[str]:
+def host_owned_ids(rows: Iterable[Tuple[Optional[str], Any, Any]], host: Optional[str] = None, *,
+                   legacy_unstamped_owned: bool = False) -> FrozenSet[str]:
     """The ids, out of (id, recorded host, recorded boot) rows of ONE journal, that THIS machine (host, default exch_stops.host_id())
     may treat as its own for cancel purposes. Fails toward not-owned, so a state/ folder copied to a second machine never lets that
     machine's boot reconcile cancel the first machine's resting orders (the reconciler then halts the rail with FOREIGN_ORDER):
       a row stamped with another host (or with a stamp that is not a name) is not owned;
       a row stamped with this host is owned, unless this host's name is one machines share (SHARED_HOST_IDS): then it proves nothing
         and the row counts as unstamped;
-      an unstamped row is owned only while no row of the journal (of any kind, with an id or not) names another host: once one does,
-        the journal has been on another machine and its unstamped rows may be that machine's;
+      an UNSTAMPED row is NOT owned by default (W62 A-9 review): no writer stamps its host yet, so an unstamped row is as likely a
+        copied journal's as this machine's. A caller whose ids are safe without a stamp opts in with legacy_unstamped_owned=True
+        (e.g. mainnet SENT, whose ids carry the host tag CloidOwnership checks anyway); even then an unstamped row is owned only
+        while no row of the journal (of any kind, with an id or not) names another host;
       a boot id recorded under two hosts makes every row of that boot unreadable (one boot runs on one machine);
       an id with any not-owned row is not owned, whatever its other rows say.
     Rows with no id still count as evidence of which hosts wrote the journal."""
     me = str(host if host is not None else xs.host_id()).strip()
     shared = not me or me.lower() in SHARED_HOST_IDS
+    legacy = legacy_unstamped_owned is True
     norm: List[Tuple[Optional[str], Any, Any]] = []
     for i, h, b in rows:
         if h is not None and not isinstance(h, str):
@@ -322,35 +326,98 @@ def host_owned_ids(rows: Iterable[Tuple[Optional[str], Any, Any]], host: Optiona
     mine, not_mine = set(), set()
     for i, h, _ in norm:
         if isinstance(i, str) and i:
-            (mine if (h == me and not shared) or (h is None and not elsewhere) else not_mine).add(_norm_id(i))
+            (mine if (h == me and not shared) or (h is None and legacy and not elsewhere) else not_mine).add(_norm_id(i))
     return frozenset(mine - not_mine)
 
 
-def jsonl_ids(path: Path, key: str, *, kind: Optional[str] = None, host: Optional[str] = None) -> FrozenSet[str]:
-    """The ids under `key` in a JSONL record file (rows with k == kind only, when given) that THIS machine owns (host_owned_ids:
-    every row's HOST_FIELD / BOOT_FIELD stamps are read): mainnet SENT ("c"), the carry_exec journal (kind "intent", "cloid"). A
-    missing file is no ids; any other read error raises (owns then raises: FOREIGN_ORDER, no cancel). A torn line is skipped: its
-    intent was fsync'd before any send, so a line that never landed was never sent."""
+# Per-reader result cache (W62 A-9 review): the boot reconcile calls owns() per order and each call re-read (and, for the router,
+# re-verified) the whole journal: ~170 ms / ~0.7 s per call on a 50k-row journal. A result is reused only while the file's
+# (st_size, st_mtime_ns, st_ino) is unchanged across the read, for the same reader parameters and resolved host; an append, a
+# rewrite or a replace changes the signature and forces a fresh read. Errors are never cached (they raise again next call).
+_READ_CACHE: Dict[Tuple[Any, ...], Tuple[Tuple[int, int, int], FrozenSet[str]]] = {}
+_READ_CACHE_LOCK = threading.Lock()
+_READ_CACHE_MAX = 64
+
+
+def _file_sig(st: Any) -> Tuple[int, int, int]:
+    return (int(st.st_size), int(st.st_mtime_ns), int(getattr(st, "st_ino", 0) or 0))
+
+
+def _cached_file_ids(p: Path, params: Tuple[Any, ...], compute: Callable[[bytes], FrozenSet[str]]) -> FrozenSet[str]:
     try:
-        raw = Path(path).read_bytes()
+        sig = _file_sig(p.stat())
     except FileNotFoundError:
         return frozenset()
-    rows: List[Tuple[Optional[str], Any, Any]] = []
-    for ln in raw.split(b"\n"):
-        try:
-            j = json.loads(ln.decode("utf-8")) if ln.strip() else None
-        except (UnicodeDecodeError, ValueError):
-            continue
-        if isinstance(j, dict):
-            v = j.get(key) if kind is None or j.get("k") == kind else None
-            rows.append((v if isinstance(v, str) and v else None, _stamp(j, HOST_FIELD), _stamp(j, BOOT_FIELD)))
-    return host_owned_ids(rows, host)
+    key = (str(p.absolute()), params)
+    with _READ_CACHE_LOCK:
+        hit = _READ_CACHE.get(key)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    try:
+        raw = p.read_bytes()
+    except FileNotFoundError:
+        return frozenset()
+    out = compute(raw)
+    try:
+        after = _file_sig(p.stat())
+    except OSError:
+        return out
+    if after == sig and len(raw) == sig[0]:                  # the bytes read are the bytes the signature describes
+        with _READ_CACHE_LOCK:
+            _READ_CACHE.pop(key, None)
+            while len(_READ_CACHE) >= _READ_CACHE_MAX:
+                _READ_CACHE.pop(next(iter(_READ_CACHE)))
+            _READ_CACHE[key] = (sig, out)
+    return out
 
 
-def record_ids(records: Iterable[Any], *, events: Optional[Iterable[str]] = None, host: Optional[str] = None) -> FrozenSet[str]:
+def clear_read_cache() -> None:
+    """Drop every cached reader result (tests; a caller that wants a guaranteed fresh read)."""
+    with _READ_CACHE_LOCK:
+        _READ_CACHE.clear()
+
+
+def _me(host: Optional[str]) -> str:
+    return str(host if host is not None else xs.host_id()).strip()
+
+
+def jsonl_ids(path: Path, key: str, *, kind: Optional[str] = None, host: Optional[str] = None,
+              legacy_unstamped_owned: bool = False) -> FrozenSet[str]:
+    """The ids under `key` in a JSONL record file (rows with k == kind only, when given) that THIS machine owns (host_owned_ids:
+    every row's HOST_FIELD / BOOT_FIELD stamps are read; unstamped rows only with legacy_unstamped_owned=True): mainnet SENT ("c"),
+    the carry_exec journal (kind "intent", "cloid"). A missing file is no ids; any other read error raises (owns then raises:
+    FOREIGN_ORDER, no cancel). A torn LAST line is skipped: its intent was fsync'd before any send, so a line that never landed was
+    never sent. An undecodable line anywhere else raises: a corrupt middle line could be the only row naming another host."""
+    me = _me(host)
+    legacy = legacy_unstamped_owned is True
+
+    def compute(raw: bytes) -> FrozenSet[str]:
+        lines = raw.split(b"\n")
+        last = max((n for n, ln in enumerate(lines) if ln.strip()), default=-1)
+        rows: List[Tuple[Optional[str], Any, Any]] = []
+        for n, ln in enumerate(lines):
+            if not ln.strip():
+                continue
+            try:
+                j = json.loads(ln.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                if n == last:
+                    continue
+                raise ValueError(f"journal line {n + 1} does not decode (only a torn last line is skipped)") from None
+            if isinstance(j, dict):
+                v = j.get(key) if kind is None or j.get("k") == kind else None
+                rows.append((v if isinstance(v, str) and v else None, _stamp(j, HOST_FIELD), _stamp(j, BOOT_FIELD)))
+        return host_owned_ids(rows, me, legacy_unstamped_owned=legacy)
+
+    return _cached_file_ids(Path(path), ("jsonl", key, kind, me, legacy), compute)
+
+
+def record_ids(records: Iterable[Any], *, events: Optional[Iterable[str]] = None, host: Optional[str] = None,
+               legacy_unstamped_owned: bool = False) -> FrozenSet[str]:
     """The same over a rail journal's verified records (mt5 / prediction / deribit HashChainJournal.records(): "event", "cloid",
     "data"; hl_universal_router envelopes: "kind", "body" with its "cloid"): the cloids of rows whose event / kind is in `events`
-    (all rows when None) that THIS machine owns. Pass only verified records: an unreadable journal must raise in the caller."""
+    (all rows when None) that THIS machine owns (unstamped rows only with legacy_unstamped_owned=True). Pass only verified records:
+    an unreadable journal must raise in the caller. Not cached here (no file to sign); the caller owns records()' cost."""
     want = None if events is None else frozenset(events)
     rows: List[Tuple[Optional[str], Any, Any]] = []
     for r in records:
@@ -361,25 +428,28 @@ def record_ids(records: Iterable[Any], *, events: Optional[Iterable[str]] = None
         ev = r.get("event", r.get("kind"))
         rows.append((c if isinstance(c, str) and c and (want is None or ev in want) else None,
                      _stamp(r, HOST_FIELD), _stamp(r, BOOT_FIELD)))
-    return host_owned_ids(rows, host)
+    return host_owned_ids(rows, host, legacy_unstamped_owned=legacy_unstamped_owned)
 
 
-def router_journal_ids(path: Path, *, host: Optional[str] = None) -> FrozenSet[str]:
+def router_journal_ids(path: Path, *, host: Optional[str] = None, legacy_unstamped_owned: bool = False) -> FrozenSet[str]:
     """HLUniversalRouter's (and every DualGateRail's) journal: the cloids its verified "submit" / "stop_submit" lines record that THIS
-    machine owns. A missing file is no ids; a journal that does not verify (cut, torn, rewritten, a symlink) raises, so owns raises
-    and nothing is cancelled."""
+    machine owns (unstamped rows only with legacy_unstamped_owned=True). A missing file is no ids; a journal that does not verify
+    (cut, torn, rewritten, a symlink) raises, so owns raises and nothing is cancelled. The verified result is cached per file
+    signature (_cached_file_ids); the symlink check runs on every call."""
     from . import hl_universal_router as R
     p = Path(path)
     if p.is_symlink() or p.parent.is_symlink():
         raise ValueError("router journal path is a symlink")
-    try:
-        raw = p.read_bytes()
-    except FileNotFoundError:
-        return frozenset()
-    problems, lines, _ = R._scan(raw)
-    if problems:
-        raise ValueError(f"router journal does not verify: {problems[0]}")
-    return record_ids((json.loads(ln) for ln in lines), events=R._SENT_KINDS, host=host)
+    me = _me(host)
+    legacy = legacy_unstamped_owned is True
+
+    def compute(raw: bytes) -> FrozenSet[str]:
+        problems, lines, _ = R._scan(raw)
+        if problems:
+            raise ValueError(f"router journal does not verify: {problems[0]}")
+        return record_ids((json.loads(ln) for ln in lines), events=R._SENT_KINDS, host=me, legacy_unstamped_owned=legacy)
+
+    return _cached_file_ids(p, ("router", me, legacy), compute)
 
 
 class CloidOwnership:

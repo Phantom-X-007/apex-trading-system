@@ -39,18 +39,23 @@ def test_copied_carry_journal_from_machine_a_is_not_owned_on_machine_b(tmp_path,
     assert P.jsonl_ids(journal, "cloid", kind="intent") == frozenset()
     own_b = P.CloidOwnership(CEX, known_ids=lambda: P.jsonl_ids(journal, "cloid", kind="intent"))
     assert own_b(order(CEX, "1", "apx-A1")) is False and own_b(order(CEX, "2", "apx-A2")) is False
-    monkeypatch.setenv("APEX_HOST_ID", "machine-A")                                     # on A itself both rows are A's own
-    assert P.jsonl_ids(journal, "cloid", kind="intent") == frozenset({"apx-A1", "apx-A2"})
+    monkeypatch.setenv("APEX_HOST_ID", "machine-A")                                     # on A: its stamped row is its own;
+    assert P.jsonl_ids(journal, "cloid", kind="intent") == frozenset({"apx-A1"})       # the unstamped one only on opt-in
+    assert P.jsonl_ids(journal, "cloid", kind="intent", legacy_unstamped_owned=True) == frozenset({"apx-A1", "apx-A2"})
 
 
-def test_own_rows_are_owned_and_an_unstamped_journal_keeps_todays_behaviour(tmp_path):
+def test_own_rows_are_owned_and_unstamped_rows_only_on_opt_in(tmp_path):
     journal = tmp_path / "carry_journal.jsonl"
     write_jsonl(journal, [{"k": "intent", "cloid": "apx-B1", "host": "machine-B"}, {"k": "intent", "cloid": "apx-B0"},
                           {"k": "outcome", "cloid": "apx-out", "host": "machine-B"}])
-    assert P.jsonl_ids(journal, "cloid", kind="intent", host="machine-B") == frozenset({"apx-B1", "apx-B0"})
+    assert P.jsonl_ids(journal, "cloid", kind="intent", host="machine-B") == frozenset({"apx-B1"})
+    assert P.jsonl_ids(journal, "cloid", kind="intent", host="machine-B",
+                       legacy_unstamped_owned=True) == frozenset({"apx-B1", "apx-B0"})
     legacy = tmp_path / "legacy.jsonl"
     write_jsonl(legacy, [{"k": "intent", "cloid": "apx-L1"}, {"k": "intent", "cloid": "apx-L2"}])
-    assert P.jsonl_ids(legacy, "cloid", kind="intent", host="machine-B") == frozenset({"apx-L1", "apx-L2"})
+    assert P.jsonl_ids(legacy, "cloid", kind="intent", host="machine-B") == frozenset()          # strict default
+    assert P.jsonl_ids(legacy, "cloid", kind="intent", host="machine-B",
+                       legacy_unstamped_owned=True) == frozenset({"apx-L1", "apx-L2"})
 
 
 def test_mixed_journal_owns_only_this_hosts_rows(tmp_path):
@@ -69,8 +74,9 @@ def test_boot_id_seen_under_two_hosts_is_not_owned_and_shared_names_prove_nothin
     rows = [("c1", "machine-B", "boot-1"), ("c2", "machine-A", "boot-1"), ("c3", "machine-B", "boot-2")]
     assert P.host_owned_ids(rows, "machine-B") == frozenset({"c3"})
     shared = [("s1", "apex-server", None), ("s2", None, None)]
-    assert P.host_owned_ids(shared, "apex-server") == frozenset({"s1", "s2"})         # as unstamped: today's behaviour
-    assert P.host_owned_ids(shared + [("s3", "machine-A", None)], "apex-server") == frozenset()
+    assert P.host_owned_ids(shared, "apex-server") == frozenset()                       # as unstamped: not owned by default
+    assert P.host_owned_ids(shared, "apex-server", legacy_unstamped_owned=True) == frozenset({"s1", "s2"})
+    assert P.host_owned_ids(shared + [("s3", "machine-A", None)], "apex-server", legacy_unstamped_owned=True) == frozenset()
     assert P.host_owned_ids(shared, "machine-B") == frozenset()                         # "apex-server" is not machine-B
     hx = "0x" + "AB" * 16
     assert P.host_owned_ids([(hx, "machine-B", None)], "machine-B") == frozenset({hx.lower()})
