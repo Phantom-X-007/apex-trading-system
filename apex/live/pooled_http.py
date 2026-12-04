@@ -33,10 +33,19 @@ Gates (all checked on every request, before any DNS lookup or socket)
      waits at most min(dns_timeout_s, time left); a stuck lookup is abandoned (DNS_FAILED, pre-wire), concurrent misses for one host
      share one lookup, and at most DNS_MAX_INFLIGHT lookups may be outstanding at once (DNS_BUSY beyond that). Validated (all-public, P3) answers are cached per host for dns_cache_ttl_s (default 30 s,
      0 disables), so the hot path spawns no thread; a host whose every address failed to connect is dropped from the cache.
+  P7 Prewarm (Wave 61 B7): prewarm(hosts, per_host) opens and parks verified connections before the first order through the same
+     path as a request's own connect (P1-P6: gates, URL checks, public pinned address, TLS verification, deadline). No request byte
+     is written. idle_ttl_s is bound to [IDLE_TTL_MIN_S, IDLE_TTL_MAX_S].
+  P8 Keep-warm (Wave 61 B7, off by default): start_keep_warm({host: probe URL or None}) refreshes each host's parked connections
+     before idle_ttl_s with ONLY the caller's GET / HEAD of a time / ping / status endpoint (no query, header or body: never a write,
+     never an order endpoint), or, with None, by re-connecting without writing anything. Bounded rate (interval >= 1 s, a few
+     probes / connects per host per tick, each bounded by KEEP_WARM_DEADLINE_S), one daemon thread or caller-driven ticks,
+     stop_keep_warm() / close() stop it. The request path never starts a thread for it nor waits on it.
 
 Request lifecycle and the no-blind-resend rule (GROUND_TRUTH 0: lookup first, never resend blind)
   ACQUIRE  newest idle connection for (host, 443) younger than idle_ttl_s whose socket is still quiet (a readable idle socket means
-           the server closed it or sent junk: it is discarded BEFORE anything is written), else a new pinned connection. Connect /
+           the server closed it or sent junk: it is discarded BEFORE anything is written; TLS 1.3 session tickets that arrived after
+           the handshake are consumed without writing and do not count), else a new pinned connection. Connect /
            handshake failures move on to the next checked address: nothing has been written yet.
   SEND     request + response read. GET / HEAD only: a connection-broken error (reset, remote disconnect, bad status line, broken
            pipe) is retried on a FRESH connection up to get_retries times. Every other method (POST / PUT / DELETE / PATCH): once
@@ -53,6 +62,8 @@ Invariants
   H4 close() closes every idle connection; a connection checked out at close time is closed when it comes back; a closed client
      refuses every request.
   H5 request() returns or raises within request_deadline_s (plus scheduling jitter) whatever DNS or the venue does (P5, P6).
+  H6 Keep-warm writes nothing but its validated GET / HEAD probe, only on a connection it has taken out of the pool and checked quiet;
+     close() and stop_keep_warm() leave no keep-warm thread behind (bounded join).
 
 Failure modes
   DNS failure / empty / private answer / DNS timeout / DNS_BUSY -> pre-wire refusal (pre_wire True), safe for any method. Deadline
@@ -93,6 +104,18 @@ HTTPS_PORT = 443
 DEFAULT_CONNECT_TIMEOUT_S = 5.0
 DEFAULT_READ_TIMEOUT_S = 10.0
 DEFAULT_IDLE_TTL_S = 20.0             # below the common 60 s server keep-alive: an idle socket is retired before the server drops it
+IDLE_TTL_MIN_S, IDLE_TTL_MAX_S = 0.0, 300.0   # idle_ttl_s bound (0 = never reuse); a peer-closed socket is caught by the liveness check
+PREWARM_MAX_HOSTS = 16                # P7: hosts per prewarm() / keep-warm plan
+KEEP_WARM_MIN_INTERVAL_S = 1.0        # P8: fastest keep-warm tick (rate bound); the slowest is idle_ttl_s / 2
+KEEP_WARM_DEADLINE_S = 5.0            # P8: one keep-warm probe or connect, whole (min with request_deadline_s)
+KEEP_WARM_PROBE_MAX_BYTES = 64 * 1024  # P8: a time / ping answer is tiny; anything larger closes the connection
+KEEP_WARM_METHODS = frozenset({"GET", "HEAD"})   # P8: never a write
+KEEP_WARM_BACKOFF_S = 60.0           # P8: a 418 / 429 / 5xx probe answer suspends that host's probes at least this long ...
+KEEP_WARM_BACKOFF_MAX_S = 900.0      # ... doubling per consecutive refusal up to this; the host then runs in no-write mode
+KEEP_WARM_BACKOFF_STATUSES = frozenset({418, 429})   # plus any status >= 500
+_KEEP_WARM_PING_SEGMENTS = frozenset({"time", "ping", "status", "health", "healthz", "heartbeat", "gettime", "servertime",
+                                      "systemstatus"})
+_HOST_RE = re.compile(r"[A-Za-z0-9.-]{1,253}")
 DEFAULT_MAX_IDLE_PER_HOST = 4
 DEFAULT_MAX_IDLE_TOTAL = 32
 DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -302,18 +325,40 @@ def make_tls_context(min_tls: str = "1.3") -> ssl.SSLContext:
 
 
 def idle_connection_alive(conn: Any) -> bool:
-    """An idle keep-alive connection is usable only while its socket is quiet: readable means EOF (server closed) or unsolicited bytes."""
+    """An idle keep-alive connection is usable only while its socket is quiet: readable means EOF (server closed) or unsolicited bytes.
+
+    One exception (Wave 61 B7, P7): a TLS 1.3 server sends its NewSessionTicket records just after the handshake, so a connection
+    opened by prewarm() and never used yet is readable although nothing is wrong. A readable TLS socket is therefore read once without
+    blocking: OpenSSL consumes TLS-only records itself and reports "want read" when no application byte follows (quiet: alive); EOF,
+    close_notify, an alert or any application byte means dead. Nothing is ever written here."""
     sock = getattr(conn, "sock", None)
     if sock is None:
         return False
-    try:
-        pending = getattr(sock, "pending", None)
-        if callable(pending) and pending():
+    for _ in range(4):                                         # bounded: a few rounds of post-handshake records at most
+        try:
+            pending = getattr(sock, "pending", None)
+            if callable(pending) and pending():
+                return False                                   # decrypted application bytes already buffered: unsolicited
+            readable, _, _ = select.select([sock], [], [], 0)
+        except (OSError, ValueError):
             return False
-        readable, _, _ = select.select([sock], [], [], 0)
-    except (OSError, ValueError):
-        return False
-    return not readable
+        if not readable:
+            return True
+        if not isinstance(sock, ssl.SSLSocket):
+            return False                                       # plain socket: readable is EOF or junk
+        try:
+            prev = sock.gettimeout()
+            sock.settimeout(0.0)
+            try:
+                data = sock.recv(1)
+            finally:
+                sock.settimeout(prev)
+        except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+            continue                                           # only TLS records (session tickets) were waiting: look again
+        except (OSError, ValueError):
+            return False                                       # close_notify, alert, reset, EOF in violation of protocol
+        return False                                           # b"" (EOF) or an unsolicited application byte
+    return False
 
 
 @dataclass
@@ -360,7 +405,7 @@ class PooledMainnetHttpClient:
                                 ("max_response_bytes", max_response_bytes, 1024, 64 * 1024 * 1024), ("get_retries", get_retries, 0, 3)):
             if type(v) is not int or not lo <= v <= hi:
                 raise ValueError(f"{name} must be an int in [{lo}, {hi}]")
-        for name, f, lo, hi in (("idle_ttl_s", idle_ttl_s, 0.0, 300.0), ("connect_timeout_s", connect_timeout_s, 0.1, 60.0),
+        for name, f, lo, hi in (("idle_ttl_s", idle_ttl_s, IDLE_TTL_MIN_S, IDLE_TTL_MAX_S), ("connect_timeout_s", connect_timeout_s, 0.1, 60.0),
                                 ("read_timeout_s", read_timeout_s, 0.1, 120.0), ("request_deadline_s", request_deadline_s, 0.5, 300.0),
                                 ("dns_timeout_s", dns_timeout_s, 0.1, 30.0), ("dns_cache_ttl_s", dns_cache_ttl_s, 0.0, 300.0)):
             if isinstance(f, bool) or not isinstance(f, (int, float)) or not lo <= float(f) <= hi:   # NaN fails the range check
@@ -388,8 +433,19 @@ class PooledMainnetHttpClient:
         self._n: Dict[str, int] = {k: 0 for k in ("requests", "pool_hits", "pool_misses", "connects", "connect_failures",
                                                   "evicted_ttl", "evicted_dead", "evicted_overflow", "closed_by_server",
                                                   "get_retries", "uncertain_drops", "errors", "dns_lookups", "dns_cache_hits",
-                                                  "dns_timeouts", "deadline_exceeded")}
+                                                  "dns_timeouts", "deadline_exceeded", "prewarm_connects", "prewarm_failures",
+                                                  "keep_warm_backoffs", "keep_warm_backoff_ticks",
+                                                  "keep_warm_ticks", "keep_warm_probes", "keep_warm_connects", "keep_warm_failures")}
         self._lat: Dict[str, Deque[float]] = {"hit": deque(maxlen=LATENCY_WINDOW), "miss": deque(maxlen=LATENCY_WINDOW)}
+        # P8 keep-warm: off until start_keep_warm(); the plan is ((host, probe target or None), ...)
+        self._kw_plan: Optional[Tuple[Tuple[str, Optional[str]], ...]] = None
+        self._kw_method, self._kw_interval_s, self._kw_per_host = "GET", 0.0, 1
+        self._kw_stop: Optional[threading.Event] = None
+        self._kw_thread: Optional[threading.Thread] = None
+        self._kw_tick_lock = threading.Lock()                  # one tick at a time (background thread or keep_warm_tick())
+        # A venue that answers a probe with 418 / 429 / 5xx is not probed again until its backoff ends (Binance bans an IP that keeps
+        # going after 429s, and that ban would block HALT / FLATTEN sends from the same IP): host -> (suspended until, refusal streak)
+        self._kw_backoff: Dict[str, Tuple[float, int]] = {}
 
     # ------------------------------------------------------------------ lifecycle
     def __enter__(self) -> "PooledMainnetHttpClient":
@@ -402,9 +458,13 @@ class PooledMainnetHttpClient:
         with self._lock:
             self._closed = True
             pools, self._idle = self._idle, {}
+            stop = self._kw_stop
+        if stop is not None:
+            stop.set()                                         # the keep-warm thread exits at its next check (H4)
         for q in pools.values():
             for e in q:
                 _close_quietly(e.conn)
+        self.stop_keep_warm()
 
     @property
     def closed(self) -> bool:
@@ -514,13 +574,20 @@ class PooledMainnetHttpClient:
         return got
 
     def _put_idle(self, key: Tuple[str, int], conn: Any, ip: str) -> None:
+        self._park(key, _Idle(conn, ip, self._clock()))
+
+    def _park(self, key: Tuple[str, int], entry: _Idle) -> None:
+        """Back into the idle pool at its last_used position (oldest left, newest right), then the per-host and total bounds."""
         overflow: List[Any] = []
         with self._lock:
             if self._closed or self.max_idle_per_host == 0 or self.max_idle_total == 0:
-                overflow.append(conn)
+                overflow.append(entry.conn)
             else:
                 q = self._idle.setdefault(key, deque())
-                q.append(_Idle(conn, ip, self._clock()))
+                i = len(q)
+                while i > 0 and q[i - 1].last_used > entry.last_used:
+                    i -= 1
+                q.insert(i, entry)
                 while len(q) > self.max_idle_per_host:
                     overflow.append(q.popleft().conn)
                     self._n["evicted_overflow"] += 1
@@ -530,6 +597,18 @@ class PooledMainnetHttpClient:
                     self._n["evicted_overflow"] += 1
         for c in overflow:
             _close_quietly(c)
+
+    def _take_unseen(self, key: Tuple[str, int], seen: List[_Idle], min_age_s: float) -> Optional[_Idle]:
+        """The oldest idle entry for key idle for min_age_s or more and not yet in seen, taken OUT of the pool (so no request can use
+        it while keep-warm checks it). Entries used more recently are never touched."""
+        now = self._clock()
+        with self._lock:
+            for e in self._idle.get(key, ()):
+                if now - e.last_used >= min_age_s and not any(e is s for s in seen):
+                    self._idle[key].remove(e)
+                    seen.append(e)
+                    return e
+        return None
 
     def _lookup(self, host: str, deadline_at: float) -> List[Any]:
         """Bounded getaddrinfo (P6): the resolver runs on a daemon worker; the caller waits at most min(dns_timeout_s, time left).
@@ -717,16 +796,283 @@ class PooledMainnetHttpClient:
         for e in q:
             _close_quietly(e.conn)
 
-    def _exchange(self, conn: Any, method: str, target: str, headers: Dict[str, str], data: Optional[bytes]) -> Tuple[int, bytes, bool]:
+    def _exchange(self, conn: Any, method: str, target: str, headers: Dict[str, str], data: Optional[bytes],
+                  max_bytes: Optional[int] = None) -> Tuple[int, bytes, bool]:
+        limit = self.max_response_bytes if max_bytes is None else max_bytes
         send_headers = dict(headers)
         send_headers.setdefault("Accept-Encoding", "identity")
         conn.request(method, target, body=data, headers=send_headers)
         resp = conn.getresponse()
-        raw = resp.read(self.max_response_bytes + 1)
-        if len(raw) > self.max_response_bytes:
+        raw = resp.read(limit + 1)
+        if len(raw) > limit:
             raise ResponseTooLarge("REPLY_TOO_LARGE", pre_wire=False)
         keep = not bool(getattr(resp, "will_close", True)) and bool(resp.isclosed())
         return int(resp.status), bytes(raw), keep
+
+    # ------------------------------------------------------------------ P7 prewarm / P8 keep-warm (Wave 61 B7)
+    def _gate(self) -> None:
+        if self._closed:
+            raise PooledNetworkBlocked("CLIENT_CLOSED")
+        if self.allow_network is not True:
+            raise PooledNetworkBlocked("NETWORK_DISABLED", "allow_network is False")
+
+    def _checked_host(self, host: Any) -> str:
+        """A bare host name through the same mainnet / SSRF URL checks as a request (P2): the canonical lower-case host."""
+        if not isinstance(host, str) or not _HOST_RE.fullmatch(host):
+            raise PooledUrlRefused("URL_HOST_INVALID", "a bare host name is required")
+        return self._check("GET", f"https://{host}/", None, None)[1]
+
+    def _checked_hosts(self, hosts: Union[str, Iterable[str]]) -> List[str]:
+        items = [hosts] if isinstance(hosts, str) else list(hosts)
+        names: List[str] = []
+        for h in items:
+            c = self._checked_host(h)
+            if c not in names:
+                names.append(c)
+        if not 1 <= len(names) <= PREWARM_MAX_HOSTS:
+            raise ValueError(f"between 1 and {PREWARM_MAX_HOSTS} hosts")
+        return names
+
+    def _check_per_host(self, per_host: Any) -> int:
+        if self.idle_ttl_s <= 0 or self.max_idle_per_host == 0 or self.max_idle_total == 0:
+            raise ValueError("this pool parks no idle connection (idle_ttl_s 0 or max_idle 0): nothing to warm")
+        if type(per_host) is not int or not 1 <= per_host <= self.max_idle_per_host:
+            raise ValueError(f"per_host must be an int in [1, max_idle_per_host={self.max_idle_per_host}]")
+        return per_host
+
+    def prewarm(self, hosts: Union[str, Iterable[str]], per_host: int = 1) -> Dict[str, Dict[str, Any]]:
+        """P7: open and park up to per_host verified connections per host ahead of the first order, so that order reuses a warm socket
+        instead of paying TCP + TLS (2 network round trips) on the order path. Same path as a request's own connect: mainnet / SSRF
+        URL checks, bounded cached DNS with every answer public, pinned address, TLS 1.3 with certificate + host name verified, bounded
+        by request_deadline_s per connection. No request byte is written. A connection that is not quiet after the handshake is
+        dropped. Idle connections already parked and younger than idle_ttl_s count toward per_host.
+        -> {host: {"opened": n, "idle": parked now, "error": code or None}}; a connect failure on one host does not stop the others.
+        Refuses (nothing opened) when the client is closed, allow_network is False, or any host fails the checks."""
+        names = self._checked_hosts(hosts)
+        per_host = self._check_per_host(per_host)
+        self._gate()
+        return {h: self._top_up(h, per_host, self.idle_ttl_s, self.request_deadline_s, "prewarm") for h in names}
+
+    def _top_up(self, host: str, per_host: int, fresh_age_s: float, deadline_s: float, counter: str,
+                stop: Optional[threading.Event] = None) -> Dict[str, Any]:
+        key = (host, HTTPS_PORT)
+        now = self._clock()
+        with self._lock:
+            fresh = sum(1 for e in self._idle.get(key, ()) if now - e.last_used <= fresh_age_s)
+        opened, error = 0, None
+        for _ in range(max(0, per_host - fresh)):
+            if self._closed:
+                error = "CLIENT_CLOSED"
+                break
+            if stop is not None and stop.is_set():
+                error = "STOPPED"
+                break
+            try:
+                conn, ip = self._new_connection(host, time.monotonic() + deadline_s)
+            except PooledHttpError as e:
+                error = e.code
+                with self._lock:
+                    self._n[f"{counter}_failures"] += 1
+                break
+            _arm_deadline(conn, None)                          # parked: the next request arms its own deadline
+            if not self._alive(conn):
+                _close_quietly(conn)
+                error = "NOT_QUIET_AFTER_HANDSHAKE"
+                with self._lock:
+                    self._n[f"{counter}_failures"] += 1
+                break
+            with self._lock:
+                self._n[f"{counter}_connects"] += 1
+            self._put_idle(key, conn, ip)
+            opened += 1
+        return {"opened": opened, "idle": self.idle_count(host), "error": error}
+
+    def _checked_probe(self, method: str, host: str, url: Any) -> str:
+        """A keep-warm probe: a plain GET / HEAD of a time / ping / status endpoint on the same host. No query string (so no
+        parameters and no signature), no header, no body; the last path segment must name a ping-like endpoint, which keeps every
+        order / cancel / transfer / exchange path out by construction. -> the request target."""
+        _m, h, target, _hd, _d = self._check(method, url, None, None)
+        if h != host:
+            raise PooledUrlRefused("KEEP_WARM_PROBE_REFUSED", "probe host differs from its key")
+        if "?" in target:
+            raise PooledUrlRefused("KEEP_WARM_PROBE_REFUSED", "query string")
+        last = target.rstrip("/").rsplit("/", 1)[-1].lower().replace("-", "").replace("_", "")
+        if last not in _KEEP_WARM_PING_SEGMENTS:
+            raise PooledUrlRefused("KEEP_WARM_PROBE_REFUSED", "not a time / ping / status endpoint")
+        return target
+
+    def start_keep_warm(self, probes: Mapping[str, Optional[str]], *, interval_s: Optional[float] = None,
+                        per_host: Optional[int] = None, probe_method: str = "GET", background: bool = True) -> None:
+        """P8 (off by default): keep per_host warm connections per host so no order after a quiet spell pays a cold connect.
+        probes maps host -> probe URL or None. Every interval_s (default idle_ttl_s / 2, bound [KEEP_WARM_MIN_INTERVAL_S,
+        idle_ttl_s / 2]) each idle connection of the host that has been quiet for interval_s / 2 or more is taken out of the pool,
+        checked quiet (else dropped), and then:
+          probe URL  refreshed with exactly that one GET (or HEAD) of a time / ping / status endpoint (_checked_probe): never a write,
+                     never an order endpoint, never a header, body or query string; a connection kept alive by the server goes back.
+          None       put back untouched: no request byte is ever written to that host; freshness comes from re-connecting.
+        Then the host is topped up to per_host connections that will still be inside idle_ttl_s at the next tick (prewarm's path).
+        Rate bound: per tick per host at most max_idle_per_host probes and per_host connects, each bounded by KEEP_WARM_DEADLINE_S.
+        background True runs the ticks on one daemon thread ("apex-pooled-keepwarm"); False only stores the plan and the caller
+        drives keep_warm_tick() from its own scheduler (no thread at all). The request path never starts or waits on any of it.
+        stop_keep_warm() and close() stop it."""
+        if not isinstance(probe_method, str) or probe_method.upper() not in KEEP_WARM_METHODS:
+            raise PooledUrlRefused("KEEP_WARM_METHOD_REFUSED", str(probe_method)[:10])
+        method = probe_method.upper()
+        if not isinstance(probes, Mapping) or not 1 <= len(probes) <= PREWARM_MAX_HOSTS:
+            raise ValueError(f"probes must map 1 to {PREWARM_MAX_HOSTS} hosts to a probe URL or None")
+        plan: List[Tuple[str, Optional[str]]] = []
+        for host, url in probes.items():
+            h = self._checked_host(host)
+            if any(h == x for x, _t in plan):
+                raise ValueError("duplicate host in probes")
+            if url is not None and not isinstance(url, str):
+                raise PooledUrlRefused("KEEP_WARM_PROBE_REFUSED", "a probe is one URL string or None")
+            plan.append((h, None if url is None else self._checked_probe(method, h, url)))
+        hi = self.idle_ttl_s / 2.0
+        iv = hi if interval_s is None else interval_s
+        if isinstance(iv, bool) or not isinstance(iv, (int, float)) or not KEEP_WARM_MIN_INTERVAL_S <= float(iv) <= hi:
+            raise ValueError(f"interval_s must be a number in [{KEEP_WARM_MIN_INTERVAL_S}, idle_ttl_s / 2 = {hi}]")
+        ph = self._check_per_host(min(2, self.max_idle_per_host) if per_host is None else per_host)
+        if background is not True and background is not False:
+            raise ValueError("background must be True or False")
+        self._gate()
+        thread: Optional[threading.Thread] = None
+        with self._lock:
+            if self._kw_plan is not None or (self._kw_thread is not None and self._kw_thread.is_alive()):
+                raise ValueError("keep-warm is already running: stop_keep_warm() first")
+            self._kw_plan, self._kw_method, self._kw_interval_s, self._kw_per_host = tuple(plan), method, float(iv), ph
+            if background:
+                stop = threading.Event()
+                thread = threading.Thread(target=self._kw_loop, args=(stop,), name="apex-pooled-keepwarm", daemon=True)
+                self._kw_stop, self._kw_thread = stop, thread
+        if thread is not None:
+            try:
+                thread.start()
+            except BaseException:
+                self.stop_keep_warm()
+                raise
+
+    @property
+    def keep_warm_running(self) -> bool:
+        with self._lock:
+            t = self._kw_thread
+            return self._kw_plan is not None or (t is not None and t.is_alive())
+
+    def stop_keep_warm(self, timeout_s: Optional[float] = None) -> bool:
+        """Stop keep-warm (idempotent). Waits for the background thread up to timeout_s (default: one keep-warm step + 2 s). A
+        connection the thread holds at that moment goes back to the pool (or is closed if the client is closed). -> thread gone."""
+        with self._lock:
+            stop, thread = self._kw_stop, self._kw_thread
+            self._kw_plan, self._kw_stop, self._kw_thread = None, None, None
+        if stop is not None:
+            stop.set()
+        if thread is None or thread is threading.current_thread():
+            return True
+        thread.join(min(self.request_deadline_s, KEEP_WARM_DEADLINE_S) + 2.0 if timeout_s is None else timeout_s)
+        return not thread.is_alive()
+
+    def keep_warm_tick(self) -> Dict[str, Dict[str, Any]]:
+        """One keep-warm pass now, on the caller's thread (start_keep_warm(background=False) for a caller-driven schedule)."""
+        with self._lock:
+            stop = self._kw_stop
+        return self._kw_tick(stop or threading.Event())
+
+    def _kw_loop(self, stop: threading.Event) -> None:
+        while not stop.is_set() and not self._closed:
+            try:
+                self._kw_tick(stop)
+            except Exception:                                  # a tick never kills the thread; counted, retried next tick
+                with self._lock:
+                    self._n["keep_warm_failures"] += 1
+            if stop.wait(self._kw_interval_s):
+                return
+
+    def _kw_tick(self, stop: threading.Event) -> Dict[str, Dict[str, Any]]:
+        with self._kw_tick_lock:
+            with self._lock:
+                plan, method, iv, per_host = self._kw_plan, self._kw_method, self._kw_interval_s, self._kw_per_host
+            if plan is None or self._closed or self.allow_network is not True:
+                return {}
+            with self._lock:
+                self._n["keep_warm_ticks"] += 1
+            out: Dict[str, Dict[str, Any]] = {}
+            for host, target in plan:
+                if stop.is_set() or self._closed:
+                    break
+                out[host] = self._kw_host(host, target, method, iv, per_host, stop)
+            return out
+
+    def _kw_host(self, host: str, target: Optional[str], method: str, iv: float, per_host: int,
+                 stop: threading.Event) -> Dict[str, Any]:
+        key = (host, HTTPS_PORT)
+        step_s = min(self.request_deadline_s, KEEP_WARM_DEADLINE_S)
+        if target is not None:
+            with self._lock:
+                until = self._kw_backoff.get(host, (0.0, 0))[0]
+                if self._clock() < until:                      # backing off: no request to this host, reconnect-only mode
+                    target = None
+                    self._n["keep_warm_backoff_ticks"] += 1
+        seen: List[_Idle] = []
+        probed = 0
+        for _ in range(self.max_idle_per_host):                # every parked connection looked at once per tick, at most
+            if stop.is_set() or self._closed:
+                break
+            e = self._take_unseen(key, seen, iv / 2.0)         # one used within iv / 2 (its reply proved it alive) is left be
+            if e is None:
+                break
+            if self._clock() - e.last_used > self.idle_ttl_s:
+                with self._lock:
+                    self._n["evicted_ttl"] += 1
+                _close_quietly(e.conn)
+                continue
+            if not self._alive(e.conn):                        # peer closed it while parked: dropped, never written to
+                with self._lock:
+                    self._n["evicted_dead"] += 1
+                _close_quietly(e.conn)
+                continue
+            if target is None:
+                self._park(key, e)                             # no request allowed on this host: back untouched
+                continue
+            if self._kw_probe(key, e, method, target, step_s):
+                probed += 1
+        if stop.is_set() or self._closed:
+            return {"probed": probed, "opened": 0, "idle": self.idle_count(host), "error": "STOPPED"}
+        top = self._top_up(host, per_host, max(0.0, self.idle_ttl_s - 1.5 * iv), step_s, "keep_warm", stop)
+        return {"probed": probed, **top}
+
+    def _kw_probe(self, key: Tuple[str, int], e: _Idle, method: str, target: str, step_s: float) -> bool:
+        if method not in KEEP_WARM_METHODS:                    # unreachable (start_keep_warm refuses it); never a write
+            _close_quietly(e.conn)
+            raise PooledUrlRefused("KEEP_WARM_METHOD_REFUSED", method[:10])
+        _arm_deadline(e.conn, time.monotonic() + step_s)
+        try:
+            status, _raw, keep = self._exchange(e.conn, method, target, {}, None, max_bytes=KEEP_WARM_PROBE_MAX_BYTES)
+        except Exception:
+            _close_quietly(e.conn)
+            with self._lock:
+                self._n["keep_warm_failures"] += 1
+            return False
+        host = key[0]
+        refused = status in KEEP_WARM_BACKOFF_STATUSES or status >= 500
+        with self._lock:
+            self._n["keep_warm_probes"] += 1
+            if refused:                                        # rate limited / banned / down: stop probing, never just retry next tick
+                streak = self._kw_backoff.get(host, (0.0, 0))[1] + 1
+                wait = min(KEEP_WARM_BACKOFF_S * (2 ** (streak - 1)), KEEP_WARM_BACKOFF_MAX_S)
+                self._kw_backoff[host] = (self._clock() + wait, streak)
+                self._n["keep_warm_backoffs"] += 1
+            else:
+                self._kw_backoff.pop(host, None)
+            if not keep:
+                self._n["closed_by_server"] += 1
+        if refused:
+            _close_quietly(e.conn)
+            return False
+        if keep and not self._closed:
+            self._put_idle(key, e.conn, e.ip)
+        else:
+            _close_quietly(e.conn)
+        return True
 
     # ------------------------------------------------------------------ adapters (each transport's exact callable shape)
     def as_hl_post(self) -> Callable[[str, Mapping[str, str], str], Tuple[int, str]]:
