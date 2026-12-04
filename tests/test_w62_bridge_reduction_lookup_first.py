@@ -153,3 +153,112 @@ def test_the_ledger_names_the_router_cloid_the_router_used(tmp_path):
     res = bridge(tmp_path, v).cycle(hype("-150"), B.BridgeFlags(), NOW)["results"]
     last = B.DispatchLedger(tmp_path / "l.jsonl").history().last[(B.CARRY_STRATEGY_ID, "HYPE")]
     assert res[0]["router_cloid"] == last["router_cloid"] == v.reduces()[0]["cloid"] and last["from_pos"] == D("-150")
+
+
+# ------------------------------------------------------------------------------------------------ B8: the lookup-first bound
+BOUND = getattr(B, "REDUCE_LOOKUP_BOUND_MS", 10 * GRACE)
+
+
+def _fresh(pos, t):
+    """The HYPE hedge read at wall time t, with books quoted at t (so the BTC opening is priced, not refused as stale)."""
+    q = {s: B.Quote(x.bid, x.ask, t - 100) for s, x in inputs().quotes.items()}
+    return B.BridgeInputs(positions={B.CARRY_STRATEGY_ID: {"HYPE": D(pos)}}, quotes=q, equity_usd=D("100000"),
+                          capital_usd=inputs().capital_usd, spot_held_frac=D("0.05"))
+
+
+def _with_opening(tmp_path, v):
+    return B.HlCarryAndFadeBridge(router=router(tmp_path, v), carry_source=carry_doc(legs={"BTC": 0.01}, perp_hype=-0.03),
+                                  fade_source=None, ledger_path=tmp_path / "l.jsonl", netting=False)
+
+
+def _stuck_then(tmp_path, v, make_unsettleable):
+    """An UNKNOWN reduction the venue never placed, then a venue that cannot settle it; 2 hours of 60 s cycles."""
+    br = _with_opening(tmp_path, v)
+    v.lost, v.act = True, False
+    c0 = br.cycle(_fresh("-150", NOW), B.BridgeFlags(), NOW)["results"]
+    assert c0[0]["status"] == R.UNKNOWN and c0[0]["qty"] == "50"
+    v.lost = False
+    make_unsettleable(br)
+    pos, cycles = "-150", []
+    for i in range(1, 121):
+        t = NOW + i * GRACE
+        res = br.cycle(_fresh(pos, t), B.BridgeFlags(), t)
+        cycles.append((t, res))
+        if any(r["status"] == R.FILLED and r["symbol"] == "HYPE" for r in res["results"]):
+            pos = "-100"                                     # the read after the fresh reduction filled
+    return br, cycles
+
+
+def _assert_bounded(v, cycles):
+    hype = [(t, r) for t, res in cycles for r in res["results"] if r["symbol"] == "HYPE"]
+    went = [(t, r) for t, r in hype if r["status"] == R.FILLED]
+    assert len(went) == 1, "old code: held on all 120 cycles over 2 hours"
+    t_go, r_go = went[0]
+    assert t_go - NOW >= BOUND and all(r["status"] == B.HELD_LOOKUP for t, r in hype if t < t_go)
+    assert r_go["reduce_only"] and r_go["qty"] == "50" and "LOOKUP_FIRST_BOUND" in " ".join(r_go["reasons"])
+    alerts = [a for _, res in cycles for a in res.get("alerts", [])]
+    assert len(alerts) == 1 and "ALERT LOOKUP_FIRST_BOUND" in alerts[0]
+    assert all(o["reduce_only"] for o in v.reduces()) and len(v.reduces()) == 2
+    btc = [r for _, res in cycles for r in res["results"] if r["symbol"] == "BTC"]
+    assert btc and all(r["status"] == B.HELD for r in btc)  # openings stay held while the old attempt is unsettled
+    return t_go
+
+
+def test_a_lookup_that_keeps_failing_holds_the_reduction_only_up_to_the_bound(tmp_path):
+    v = Venue()
+
+    def down(br):
+        v.lookup_down = True
+    br, cycles = _stuck_then(tmp_path, v, down)
+    _assert_bounded(v, cycles)
+    v.lookup_down = False                                    # the venue answers again: the old attempt was never placed
+    t = cycles[-1][0] + GRACE
+    res = br.cycle(_fresh("-100", t), B.BridgeFlags(), t)["results"]
+    assert all(r["status"] != B.HELD for r in res if r["symbol"] == "BTC") and len(v.reduces()) == 2
+
+
+def test_an_unmapped_venue_status_is_bounded_like_a_failed_lookup(tmp_path):
+    v = Venue()
+
+    def scheduled_cancel(br):
+        cid = B.DispatchLedger(tmp_path / "l.jsonl").history().last[(B.CARRY_STRATEGY_ID, "HYPE")]["router_cloid"]
+        v.known[cid] = {"status": "scheduledCancel", "filled_qty": "0"}          # the transport maps it to UNKNOWN
+    br, cycles = _stuck_then(tmp_path, v, scheduled_cancel)
+    _assert_bounded(v, cycles)
+    first = [r for t, res in cycles for r in res["results"] if r["symbol"] == "HYPE"][0]
+    assert "UNKNOWN at the venue" in first["reasons"][0]
+
+
+def test_a_restart_keeps_the_escalated_attempt_and_its_openings_held(tmp_path):
+    v = Venue()
+
+    def down(br):
+        v.lookup_down = True
+    _stuck_then(tmp_path, v, down)
+    br2 = _with_opening(tmp_path, v)                         # a new process: the ledger's escalate line names the old attempt
+    t = NOW + 200 * GRACE
+    res = br2.cycle(_fresh("-100", t), B.BridgeFlags(), t)["results"]
+    assert [r["status"] for r in res if r["symbol"] == "BTC"] == [B.HELD] and len(v.reduces()) == 2
+
+
+def test_a_known_resting_order_is_never_escalated(tmp_path):
+    v = Venue()
+
+    def resting(br):
+        cid = B.DispatchLedger(tmp_path / "l.jsonl").history().last[(B.CARRY_STRATEGY_ID, "HYPE")]["router_cloid"]
+        v.known[cid] = {"status": "resting", "filled_qty": "0"}
+    _, cycles = _stuck_then(tmp_path, v, resting)
+    hype = [r for _, res in cycles for r in res["results"] if r["symbol"] == "HYPE"]
+    assert all(r["status"] == B.HELD_LOOKUP for r in hype) and len(v.reduces()) == 1
+
+
+def test_a_flatten_is_never_held_past_or_before_the_bound(tmp_path):
+    v = Venue()
+    br = bridge(tmp_path, v)
+    v.lost, v.act = True, False
+    br.cycle(hype("-150"), B.BridgeFlags(), NOW)
+    v.lost, v.lookup_down = False, True
+    for t in (NOW + GRACE, NOW + BOUND + GRACE):
+        res = br.cycle(hype("-150"), B.BridgeFlags(flatten=True, flatten_epoch_ms=t), t)["results"]
+        assert [(r["status"], r["action"]) for r in res] == [(R.FILLED, R.FLATTEN)]
+    assert all(o["reduce_only"] for o in v.reduces())
