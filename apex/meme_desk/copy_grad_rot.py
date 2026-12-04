@@ -7,6 +7,7 @@ from decimal import Decimal, localcontext
 from typing import Sequence
 
 from apex.meme_desk.sniper_engine import TradeSignal, w33_is_drift_reference
+from apex.sanctions_screen import SanctionsScreen
 from apex.meme_shield import (
     D, ZERO, BundlerReport, Buy, Instrument, Observation, ShieldSnapshot, Stamp,
     WashReport, copy_excluded_wallets, digest, evaluate_exit_triggers, number, require_causal,
@@ -81,10 +82,14 @@ class KOLRoster(Observation):
 def plan_wallet_copy(
     view: ShieldSnapshot, buy: Buy, ranking: WalletRanking, *,
     factory_blacklist: frozenset[str] = frozenset(), bundler_wallets: frozenset[str] = frozenset(),
-    kol_roster: KOLRoster | None = None,
+    kol_roster: KOLRoster | None = None, sanctions: SanctionsScreen | None = None,
 ) -> TradeSignal | None:
+    """Copy a ranked wallet's buy. `sanctions` (W62 A8): a copied wallet or token deployer (who earns creator fees) on the
+    owner's OFAC SDN list refuses the copy."""
     decision = view.decision
     require_causal(decision, buy, *((kol_roster,) if kol_roster else ()))
+    if sanctions is not None and sanctions.is_sanctioned(buy.buyer, view.launch.deployer):
+        return None
     if not ranking.decision.available_by(decision):
         raise ValueError("future wallet ranking")
     report = evaluate_exit_triggers(view)

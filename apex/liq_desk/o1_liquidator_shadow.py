@@ -298,6 +298,7 @@ class UnderwaterLoanCandidate:
     is_meme_collateral: bool = False
     o4_attack_flagged: bool = False
     override_close_factor: Decimal | None = None
+    borrower_address: str | None = None
 
 
 @dataclass(frozen=True)
@@ -358,6 +359,9 @@ def _coerce_candidate(raw: UnderwaterLoanCandidate | Mapping[str, Any]) -> Under
                 raw.get("override_close_factor"), "override_close_factor", allow_zero=False, max_val=_ONE
             )
         ),
+        borrower_address=(
+            None if raw.get("borrower_address") is None else _strict_str(raw.get("borrower_address"), "borrower_address")
+        ),
     )
 
 
@@ -388,9 +392,28 @@ def score_liquidation_candidate(
     candidate: UnderwaterLoanCandidate | Mapping[str, Any],
     now_ms: int,
     cfg: O1ShadowConfig | None = None,
+    *,
+    sanctions: Any = None,
 ) -> dict[str, Any]:
-    """Score a single Solana/EVM lending liquidation candidate with exact Decimal flash-loan EV."""
+    """Score a single Solana/EVM lending liquidation candidate with exact Decimal flash-loan EV. `sanctions` (W62 A8, an
+    apex.sanctions_screen.SanctionsScreen): liquidating a borrower on the owner's OFAC SDN list takes their collateral, so the
+    candidate is VETO_SANCTIONED_COUNTERPARTY (checked against borrower_address and an address-shaped borrower_tag)."""
     c = _coerce_candidate(candidate)
+    row = _score_liquidation_candidate(c, now_ms, cfg)
+    if sanctions is not None:
+        verdict = sanctions.check(c.borrower_address, c.borrower_tag)
+        row["sanctions_screen"] = verdict["status"]
+        if verdict["hits"]:
+            row.update(actionable=False, decision="VETO_SANCTIONED_COUNTERPARTY", reason_code="SANCTIONED_COUNTERPARTY",
+                       sanctions_list_sha256=verdict["list_sha256"])
+    return row
+
+
+def _score_liquidation_candidate(
+    c: UnderwaterLoanCandidate,
+    now_ms: int,
+    cfg: O1ShadowConfig | None,
+) -> dict[str, Any]:
     now = _strict_int(now_ms, "now_ms", min_val=1)
     conf = cfg or O1ShadowConfig()
     _strict_int(conf.max_observation_age_ms, "cfg.max_observation_age_ms", min_val=1)
@@ -546,11 +569,12 @@ def evaluate_o1_liquidator_shadow_snapshot(
     now_ms: int,
     *,
     cfg: O1ShadowConfig | None = None,
+    sanctions: Any = None,
 ) -> dict[str, Any]:
-    """Evaluate a batch of Solana & EVM lending liquidation candidates into a sealed snapshot."""
+    """Evaluate a batch of Solana & EVM lending liquidation candidates into a sealed snapshot (`sanctions`: W62 A8 screen)."""
     now = _strict_int(now_ms, "now_ms", min_val=1)
     conf = cfg or O1ShadowConfig()
-    scored = [score_liquidation_candidate(cand, now, conf) for cand in candidates]
+    scored = [score_liquidation_candidate(cand, now, conf, sanctions=sanctions) for cand in candidates]
     # Deterministic ranking: actionable first, then descending risk_adjusted_ev_usd, then candidate_id
     scored.sort(
         key=lambda row: (
