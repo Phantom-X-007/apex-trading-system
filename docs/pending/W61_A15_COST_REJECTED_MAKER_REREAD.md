@@ -88,9 +88,15 @@ Reported with every verdict: DSR at the firm `REGISTRY_TRIALS` (`apex.trials`) a
 
 ## 5. Causality proof (every rule)
 
-`prefix_sha256` of the position matrix through a cut equals itself after every bar after the cut is rescaled (prices x 1.37, volume x 3),
-the post-cut decisions change, and a deliberately leaky negative control (the rule fed `r_{t+1}`) changes its prefix hash (the proof
-catches a leak). Rule C's direction uses `build` only and is a constant on `test`.
+`prefix_sha256` of every decision made at bars up to a cut (event signs through the cut, positions through cut + 1, the position the cut's
+close sets) equals itself after every bar after the cut is **mirrored** (prices reflected about the cut's close, `P' = P_cut^2 / P`, so
+every later return changes sign; volume x 3); the post-cut decisions must change; and the perfect-foresight negative control (sign of the
+next bar's return, decided at this bar) must change its prefix hash (the proof catches a leak). The rule fed the next bar is also run and
+reported. Rule C's direction uses `build` only and is a constant on `test`.
+
+*Amended before any real-data run (same PR, second commit): the first draft hashed positions only through the cut, which cannot see a
+one-bar leak (the position at the cut is set at the previous close), and rescaled prices x 1.37, which does not flip a return that was
+already up. Neither change touches a rule, a constant or a bar.*
 
 ## 6. Run
 
