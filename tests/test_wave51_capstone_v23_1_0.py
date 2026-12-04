@@ -55,6 +55,7 @@ import pytest
 from apex import estate_verticals_gap_auditor as EVGA
 from apex import max_profit_turn_on_ladder as LAD
 from apex import security_audit as SA
+from apex import universal_strategy_infra_adapter as USIA
 from apex.app import apex2_data as A2
 from apex.app import data as D
 from apex.app import kill_status as KS
@@ -320,7 +321,8 @@ def test_data_py_wave50_51_dual_seal_loaders_verify_cache_and_fail_closed(w51_se
 
     lr = D.live_rail_promotion_matrix_snapshot(st)
     assert lr["available"] is True and lr["status"] == "verified"
-    assert lr["active_strategies_count"] == 73 and lr["active_with_live_rail_count"] == 73
+    n_active = USIA.catalog_derived_counts(ROOT)["active_strategy_count"]  # Wave 62: the catalog's own count
+    assert lr["active_strategies_count"] == n_active and lr["active_with_live_rail_count"] == n_active
     assert lr["live_rails_total_count"] == 7 and lr["live_rails_disarmed_count"] == 7
     assert lr["retired_mapped_to_live_rail_count"] == 0 and lr["retired_estate_registry_count"] == 31
     assert len(lr["live_rails"]) == 7
@@ -887,6 +889,7 @@ def _assert_clean_w51_page(page: Any, errors: Any, label: str) -> str:
 def test_gate8_playwright_wave51_all_8_workspaces_3_editions_3_roles_3_viewports(w51_sealed_state):
     pw = pytest.importorskip("playwright.sync_api")
     stub = _Wave51Gate8Stub(w51_sealed_state)
+    n_active = USIA.catalog_derived_counts(ROOT)["active_strategy_count"]  # Wave 62: the catalog's own count
     viewports = (
         ("desktop_1440", {"width": 1440, "height": 900}),
         ("laptop_1280", {"width": 1280, "height": 800}),
@@ -915,7 +918,7 @@ def test_gate8_playwright_wave51_all_8_workspaces_3_editions_3_roles_3_viewports
                         txt = _assert_clean_w51_page(page, errors, f"{vp_name} owner prime {ws_name} ({route_hash})")
                         if route_hash == "#/home/neural":
                             page.wait_for_selector('[data-v23-1-wave51-readiness="1"]', state="visible", timeout=15000)
-                            assert "73/73 Active Strategies" in txt
+                            assert f"{n_active}/{n_active} Active Strategies" in txt
                             assert "0/20" in txt or "0.00%" in txt or "20" in txt
                             assert "86/86 Scored" in txt and "86 Missing" in txt
                             # P12 EVGA prose preserves "risk-reducing" verbatim (zero "ri[redacted]")

@@ -116,8 +116,9 @@ def test_live_rail_promotion_matrix_enforces_paper_and_mainnet_only_policy():
     assert snap["micro_canary_max_usd"] == "50.00"
 
     s = snap["summary"]
-    assert s["active_strategies_count"] == 73
-    assert s["active_with_live_rail_count"] == 73
+    n_active = USIA.catalog_derived_counts(ROOT)["active_strategy_count"]  # Wave 62: the catalog's own count
+    assert s["active_strategies_count"] == n_active
+    assert s["active_with_live_rail_count"] == n_active
     assert s["active_missing_live_rail_count"] == 0
     assert s["live_rails_total_count"] == 7
     assert s["live_rails_disarmed_count"] == 7
@@ -166,8 +167,9 @@ def test_universal_strategy_infra_adapter_wave53_metadata_and_74_rails():
     assert snap["micro_canary_max_usd"] == "50.00"
 
     summ = snap["summary"]
-    assert summ["active_strategy_count"] == 73
-    assert summ["active_with_live_rail_count"] == 73
+    n_active = USIA.catalog_derived_counts(ROOT)["active_strategy_count"]  # Wave 62: the catalog's own count
+    assert summ["active_strategy_count"] == n_active
+    assert summ["active_with_live_rail_count"] == n_active
     assert summ["active_missing_live_rail_count"] == 0
     assert summ["all_rails_disarmed_by_default"] is True
 

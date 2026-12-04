@@ -1178,6 +1178,63 @@ _CATALOG_ROWS: tuple[CatalogSpec, ...] = (
        "Single-writer shadow replay of the meme desk books on point-in-time public quotes; it trades nothing itself.", helper_role="SHADOW_RUNNER"),
     _c("meme_desk/sniper_engine", "Meme Sniper Entry and Exit Plans (M1/M2/M7)", DESK_MEME, (_SOL,), AC_MEME, STATUS_PAPER_SLEEVE,
        "Plans paper entries on fresh token launches and executable exits, buying from the launch curve before late retail buyers arrive."),
+    # ---------------- desk modules that were classified by the AST heuristic until Wave 62 ----------------
+    # These rows pin the class each module already had (desk, venues and asset class equal the heuristic's, so the
+    # rail binding, Rust coverage and the apex/live/top_profit_live_dispatcher.py active mirror are unchanged). Their
+    # explicit live-rail binding is in CURATED_STRATEGY_LIVE_RAIL_MAP.
+    _c("ground_truth/g1_g3_public_recorders", "G1 Thermal STAC Catalog and G3 Grid Queue Recorder", DESK_GROUND_TRUTH, (_HL,), AC_MULTI, _AUTO,
+       "Builds the G1 data-centre satellite-thermal site catalog and the G3 public grid interconnection-queue record with point-in-time causality for the Ground-Truth desk."),
+    _c("liq_desk/o1_liquidator_shadow", "O1 Flash-Loan Liquidator Shadow Scorer", DESK_LIQ_ORACLE, (_HL, _EVM), AC_DEFI, _AUTO,
+       "Scores underwater loans on Solana and EVM lending protocols for a flash-loan liquidation, earning the protocol's liquidation bonus from borrowers who let their health factor fall."),
+    _c("liq_desk/o2_o4_cascade_and_radar", "O2 Registered Cascade Trials and O4 Self-Defence", DESK_LIQ_ORACLE, (_HL, _EVM), AC_DEFI, _AUTO,
+       "Registers and evaluates the two O2 Hyperliquid liquidation-cascade continuation trials with matched random-level controls, behind the O4 manipulation-radar veto."),
+    _c("liq_desk/o3_oracle_lag_analyzer", "O3 Oracle-Lag Net Fill Edge Analyzer", DESK_LIQ_ORACLE, (_HL, _EVM), AC_DEFI, _AUTO,
+       "Measures Pyth and Chainlink oracle lag per feed and protocol and the no-mid-fill edge against an executable CEX quote, taking the other side of protocols that price off a stale oracle."),
+    _c("meme_desk/deployer_graph", "Meme Deployer Funding-Graph Reputation", DESK_MEME, (_SOL, _HL), AC_MEME, _AUTO,
+       "Clusters launch deployers by a cross-chain three-hop funding graph and scores factory-network reputation so the desk refuses tokens from known dump factories."),
+    _c("meme_desk/m7_m10_expansion_engine", "Meme M7-M10 Expansion and H1/H2 Shield", DESK_MEME, (_SOL, _HL), AC_MEME, _AUTO,
+       "Multi-launchpad block-0 sniping and the M8-M10 meme signals, gated by the H1 wash-volume and H2 bundler-overhang shield, buying ahead of late retail on launch curves."),
+    _c("meme_desk/meme_desk_suite", "Unified Meme Desk Suite (M1-M10)", DESK_MEME, (_SOL, _HL), AC_MEME, _AUTO,
+       "Runs every meme desk signal M1-M10 through one exact-Decimal cost model and causal proof, the desk's combined paper book."),
+    _c("meme_desk/meme_recorder", "Multi-Launchpad Mint Tape Recorder", DESK_MEME, (_SOL, _HL), AC_MEME, STATUS_HELPER,
+       "Append-only recorder of new mints and their first 120 seconds of tape across launchpads; it trades nothing itself.", helper_role="DATA_RECORDER"),
+    _c("sessions/s3_selection", "S3 Session Selection Study (Walk-Forward, PBO)", DESK_SESSION, (_HL, _MT5, _BN), AC_MULTI, STATUS_HELPER,
+       "Registered research study that picks the S3 session by purged walk-forward with a CSCV PBO and a random-pick control; the S3 strategy itself is the Session Desk row.", helper_role="STUDY_RUNNER"),
+    _c("strategies/w49_14c_closure_suite", "Section 14C Top-10 Closure Suite", DESK_TREND, (_HL, _BN), AC_CRYPTO_PERP, _AUTO,
+       "Implements the open Section 14C closure items, from buy-the-breakers and the absorption gate to stop throttles and stat-arb, each with its own holdout and causality proof."),
+    # ---------------- Wave 61 recorders, shadow logs, alert writers, feed bridges and replay books (infrastructure) ----
+    # None of these decides a trade: each records, converts, labels or replays evidence for a strategy that already has
+    # its own row (O1-O4, M1-M10/H1-H2, R1-R3). Counting them as strategies double-counts the desk.
+    _c("liq_desk/o1_liquidation_shadow_log", "O1 Realized-Liquidation Shadow Log", DESK_LIQ_ORACLE, (_EVM,), AC_DEFI, STATUS_HELPER,
+       "Logs liquidations that really happened on chain and whether a transaction from APEX would have landed first, the outcome side of the O1 shadow scorer; it trades nothing itself.",
+       helper_role="SHADOW_LOG"),
+    _c("liq_desk/o2_liq_map_adapter", "O2 Liquidation-Map Snapshot Adapter", DESK_LIQ_ORACLE, (_HL,), AC_CRYPTO_PERP, STATUS_HELPER,
+       "Converts recorded public Hyperliquid liquidation-map snapshots into the O2 engine's inputs and records what the engine would have said; it trades nothing itself.",
+       helper_role="FEED_ADAPTER"),
+    _c("liq_desk/o3_oracle_lag_recorder", "O3 Oracle-Lag Recorder", DESK_LIQ_ORACLE, (_EVM, _BN, _CB), AC_DEFI, STATUS_HELPER,
+       "Records public oracle prices against an executable exchange bid and ask so the O3 analyzer runs on measured lag; it trades nothing itself.",
+       helper_role="DATA_RECORDER"),
+    _c("liq_desk/o4_alert_writer", "O4 Manipulation-Radar Alert Writer", DESK_LIQ_ORACLE, (_HL,), AC_CRYPTO_PERP, STATUS_HELPER,
+       "Writes the O4 manipulation alert file the order gate reads to block opening orders in a market under attack (shadow path by default); it trades nothing itself.",
+       helper_role="RISK_ALERT_WRITER"),
+    _c("meme_desk/feed_frame_bridge", "Meme Relay Feed-Frame Bridge", DESK_MEME, (_SOL,), AC_MEME, STATUS_HELPER,
+       "Read-only bridge from the Solana relay's feed frames to the Python meme shield and recorder rows; it trades nothing itself.",
+       helper_role="FEED_BRIDGE"),
+    _c("meme_desk/listing_recorder", "Exchange Listing Announcement Recorder", DESK_MEME, (_BN, _UP, _BY, _OKX, _CB), AC_CRYPTO_SPOT, STATUS_HELPER,
+       "Records public exchange listing announcements with publication and receipt times so listing-latency claims can be measured; it trades nothing itself.",
+       helper_role="DATA_RECORDER"),
+    _c("meme_desk/shield_outcomes", "Meme Shield Dead-at-24h Labeller", DESK_MEME, (_SOL,), AC_MEME, STATUS_HELPER,
+       "Labels recorded mints dead or alive at 24 hours and runs the meme shield calibration gate on them; it trades nothing itself.",
+       helper_role="OUTCOME_LABELLER"),
+    _c("meme_desk/wash_bundler_tape", "H1/H2 Raw-Tape Feature Extractor", DESK_MEME, (_SOL,), AC_MEME, STATUS_HELPER,
+       "Computes the H1 wash-volume and H2 bundler-unload inputs from the raw trade tape for the existing shield scorers; it trades nothing itself.",
+       helper_role="FEATURE_EXTRACTOR"),
+    _c("rates/r1_supplement_feeds", "R1 OKX Funding Supplement Feed", DESK_RATE, (_OKX,), AC_RATES, STATUS_HELPER,
+       "Adds OKX public perp funding quotes to the hourly R1 USD rate-map recorder; it trades nothing itself.",
+       helper_role="DATA_RECORDER"),
+    _c("rates/r2_paper_book", "R2 Rate-Arbitrage Replay Book", DESK_RATE, (_IB, _DER, _YLD, _HL), AC_RATES, STATUS_HELPER,
+       "Replays the R2 decision of the Rate Desk row through the recorded R1 rate-map history with stresses and a random-entry control; it holds no strategy of its own.",
+       helper_role="REPLAY_HARNESS"),
     # ---------------- apex/carry_exec (Lane B live-path carry executor: catalogued only) ----------------
     _c("carry_exec/binance_spot", "Pair Executor Binance Spot Client", DESK_CARRY, (_BN,), AC_CRYPTO_SPOT, STATUS_HELPER,
        "Binance spot client for the Lane B carry pair executor that never resends an order; catalogued only, never imported here.", helper_role="VENUE_CLIENT"),
@@ -1216,7 +1273,10 @@ CLOSED_STRATEGY_IDS: frozenset[str] = frozenset(
 _WORD_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 _HELPER_STEM_RE = re.compile(
     r"^(?:run_.*|.*_data|data|io|.*_io|loader|loaders|recorder|.*_recorder|report|.*_report|types|base|"
-    r"fees|fills|costs|params|stats|ticks|sim|utils?|helpers?|features|indicators|controls|config|schema|constants)$"
+    r"fees|fills|costs|params|stats|ticks|sim|utils?|helpers?|features|indicators|controls|config|schema|constants|"
+    # Wave 62: infrastructure stems (recorders, shadow logs, alert writers, feed bridges, adapters, replay harnesses,
+    # status feeds, readiness doctors, outcome labellers) are never strategies, even before a catalog row exists.
+    r".*_recorders|.*_log|.*_writer|.*_bridge|.*_feeds?|.*_adapter|.*_replay|.*_doctor|.*_status|.*_outcomes)$"
 )
 _DESK_KEYWORDS: tuple[tuple[str, str], ...] = (
     ("meme", DESK_MEME), ("pump", DESK_MEME), ("liquidat", DESK_LIQ_ORACLE), ("oracle", DESK_LIQ_ORACLE),
@@ -1680,6 +1740,62 @@ def build_universal_strategy_registry(
         entries.append(_build_entry(spec, facts, curated=curated))
     entries.sort(key=lambda e: e["strategy_id"])
     return entries
+
+
+def _catalog_path_hint(rel_key: str) -> str:
+    return f"apex/{rel_key}.py"
+
+
+def uncatalogued_strategy_modules(repo_root: Path | str | None = None) -> tuple[str, ...]:
+    """Scanned modules that have no curated catalog row (they fall back to the AST heuristic), sorted."""
+    root = default_repo_root() if repo_root is None else Path(repo_root)
+    return tuple(rel_key for rel_key, _mp, _p in discover_strategy_modules(root) if rel_key not in CURATED_CATALOG)
+
+
+def orphan_catalog_rows(repo_root: Path | str | None = None) -> tuple[str, ...]:
+    """Curated catalog rows whose module is no longer on disk, sorted."""
+    root = default_repo_root() if repo_root is None else Path(repo_root)
+    on_disk = {rel_key for rel_key, _mp, _p in discover_strategy_modules(root)}
+    return tuple(sorted(key for key in CURATED_CATALOG if key not in on_disk))
+
+
+def catalog_gap_message(missing: Sequence[str] = (), orphans: Sequence[str] = ()) -> str:
+    """Plain instruction for a module the catalog does not classify (or a row whose module is gone)."""
+    parts: list[str] = []
+    for key in missing:
+        parts.append(
+            f"add a catalog row for {_catalog_path_hint(key)} in apex/universal_strategy_infra_adapter.py "
+            f"_CATALOG_ROWS (strategy: _AUTO or a lifecycle status; recorder/log/bridge/adapter/replay/doctor: "
+            f"STATUS_HELPER with a helper_role)"
+        )
+    for key in orphans:
+        parts.append(f"remove the catalog row for {_catalog_path_hint(key)}: the module is no longer on disk")
+    return "; ".join(parts)
+
+
+def catalog_derived_counts(repo_root: Path | str | None = None) -> dict[str, Any]:
+    """Estate counts derived from the curated catalog alone (no AST scan), for modules on disk.
+
+    This is the number tests pin against instead of a literal: it moves only when a catalog row is added or
+    re-classed, never silently because a file appeared. Raises ``UNCATALOGUED_STRATEGY_MODULE`` when any
+    scanned module has no row (or a row has no module), naming the exact row to add or remove.
+    """
+    root = default_repo_root() if repo_root is None else Path(repo_root)
+    missing = uncatalogued_strategy_modules(root)
+    orphans = orphan_catalog_rows(root)
+    if missing or orphans:
+        raise UniversalAdapterError("UNCATALOGUED_STRATEGY_MODULE", catalog_gap_message(missing, orphans))
+    rows = [CURATED_CATALOG[rel_key] for rel_key, _mp, _p in discover_strategy_modules(root)]
+    active = [r for r in rows if r.status == _AUTO or r.status in ACTIVE_STATUSES]
+    helpers = [r for r in rows if r.status == STATUS_HELPER]
+    retired = [r for r in rows if r.status == STATUS_CLOSED]
+    return {
+        "total_modules": len(rows),
+        "active_strategy_count": len(active),
+        "helper_only_count": len(helpers),
+        "retired_permanently_count": len(retired),
+        "active_strategy_ids": tuple(sorted(r.key.replace("/", ".") for r in active)),
+    }
 
 
 def summarize_registry(entries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
