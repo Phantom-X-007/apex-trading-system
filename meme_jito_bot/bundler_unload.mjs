@@ -75,8 +75,9 @@ function clusterAt(bundle, transfers, cut, excluded) {
 
 /**
  * Remaining bundle-cluster balance over every holder frame in `view` (receipt-causal). `strictAdvance` (default, as
- * Python) throws when the last two frames share a source ms; the runner passes false so two snapshots inside one
- * block-second only skip velocity and projection instead of halting the feed.
+ * Python) throws when the last two frames share a source ms; the runner passes false so snapshots inside one
+ * block-second measure velocity against the last earlier-ms frame (or skip it when there is none) instead of halting
+ * the feed. `projection` is null when the exit ETA would exceed Number.MAX_SAFE_INTEGER ms.
  */
 export function trackBundlerUnload(view, { perpListed = false, shortOpen = false, strictAdvance = true } = {}) {
   const decision = requireCausal(view.decision, [view.launch, ...view.events]);
@@ -109,18 +110,28 @@ export function trackBundlerUnload(view, { perpListed = false, shortOpen = false
   let velocity = 0n;
   let projection = null;
   let engineH2Inputs = null;
-  const elapsed = absolute.length >= 2 ? lastMs - absolute.at(-2)[0] : 0;
-  if (absolute.length >= 2 && elapsed <= 0 && strictAdvance) throw new Error('Holder frames must advance in source time');
-  if (absolute.length >= 2 && elapsed > 0) {
-    const [prevMs, prevAbs] = absolute.at(-2);
+  if (absolute.length >= 2 && lastMs - absolute.at(-2)[0] <= 0 && strictAdvance) {
+    throw new Error('Holder frames must advance in source time');
+  }
+  // Lenient (runner) mode: same-ms snapshots compare against the last frame with an EARLIER source ms, so a burst of
+  // frames inside one block-second still yields velocity instead of skipping it. Strict mode never gets here with one.
+  const prev = absolute.slice(0, -1).findLast(([ms]) => ms < lastMs) ?? null;
+  const elapsed = prev ? lastMs - prev[0] : 0;
+  if (prev) {
+    const [prevMs, prevAbs] = prev;
     const unloaded = prevAbs > lastAbs ? prevAbs - lastAbs : 0n;
     velocity = ratioUnits(unloaded * BigInt(HOUR_MS), supply * BigInt(elapsed));
     if (unloaded && lastAbs) {
-      const eta = ceilDiv(lastAbs * BigInt(elapsed), unloaded);
-      projection = {
-        kind: 'bundler_projection', ref: 'tape-bundler-exit:' + last.ref, at: stamp(last.at),
-        ...(last.seen ? { seen: stamp(last.seen) } : {}), estimatedExitMs: lastMs + Number(eta),
-      };
+      // A tiny unload against a large stack gives an ETA past Number.MAX_SAFE_INTEGER ms; a Number there is inexact
+      // and `bundlerOverhang` would reject it on every frame (halting the feed and every exit). Such an exit is
+      // effectively never: emit no projection (Python keeps the unbounded int; no fixture reaches this range).
+      const exitMs = BigInt(lastMs) + ceilDiv(lastAbs * BigInt(elapsed), unloaded);
+      if (exitMs <= BigInt(Number.MAX_SAFE_INTEGER)) {
+        projection = {
+          kind: 'bundler_projection', ref: 'tape-bundler-exit:' + last.ref, at: stamp(last.at),
+          ...(last.seen ? { seen: stamp(last.seen) } : {}), estimatedExitMs: Number(exitMs),
+        };
+      }
     }
     if (elapsed <= DAY_MS) {
       engineH2Inputs = {
