@@ -721,6 +721,9 @@ const EVM_RELAY_ENDPOINTS = Object.freeze([/^APEX_EVM_(?:RELAYS|SEQUENCER_URLS)_
 /** An EVM bot: secret NAMES only under its own prefixes; credentialed VALUES also under the shared endpoint lists. */
 const evmBotPolicy = (...own) => secretPolicy(own, [...own, ...EVM_RELAY_ENDPOINTS]);
 const SOLANA_SHARED = Object.freeze([/^APEX_SOL_/, /^JITO_/, /^HELIUS_/, /^TRITON_/]);
+// W62 B2: APEX_SOL_* is sol_jito_bot's own hot key; the meme sniper (third-party swap API, Token-2022 mints) signs only with
+// its own MEME_JITO_PRIVATE_KEY[_FILE] and receives the shared Solana provider credentials, never APEX_SOL_*
+const SOLANA_PROVIDERS = Object.freeze(SOLANA_SHARED.filter((re) => re.source !== "^APEX_SOL_"));
 
 /** Bot id -> { allowedSecretPatterns, ownEnvPatterns }, matched against the upper-cased variable name. */
 export const CHILD_SECRET_POLICIES = Object.freeze({
@@ -737,7 +740,7 @@ export const CHILD_SECRET_POLICIES = Object.freeze({
   pga_gas_optimizer: secretPolicy([], [/^PGA_/]),          // read-only fee advisory: no secret, only its own RPC / WS endpoints
   hypercore_evm_arb: secretPolicy([], [/^HYPERCORE_ARB_/]), // read-only radar: no secret, only its own RPC / WS endpoints
   sol_jito_bot: secretPolicy([/^SOL_JITO_/, /^SOL_RPC_/, ...SOLANA_SHARED]),
-  meme_jito_bot: secretPolicy([/^MEME_JITO_/, ...SOLANA_SHARED]),
+  meme_jito_bot: secretPolicy([/^MEME_JITO_/, ...SOLANA_PROVIDERS]),
 });
 
 /** The policy for a spec: its own pattern lists, else the production policy of its id, else null (legacy passthrough). */

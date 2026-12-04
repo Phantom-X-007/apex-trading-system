@@ -29,6 +29,7 @@ import fs from "node:fs";
 import {
   SPL_TOKEN_2022_PROGRAM_ID,
   SPL_TOKEN_PROGRAM_ID,
+  SolanaKeypairError,
   WSOL_MINT,
   composeSwapInstructions,
   getAssociatedTokenAddress,
@@ -89,6 +90,28 @@ function big(value, label, { min = 0n, max = null } = {}) {
 }
 
 const minBig = (a, b) => (a < b ? a : b);
+
+// -----------------------------------------------------------------------------
+// Operator key (W62 B2): the meme sniper signs only with its OWN hot wallet, never sol_jito_bot's APEX_SOL_* key
+// -----------------------------------------------------------------------------
+
+export const MEME_KEY_ENV = "MEME_JITO_PRIVATE_KEY";
+export const MEME_KEY_FILE_ENV = "MEME_JITO_PRIVATE_KEY_FILE";
+/** sol_jito_bot's key variables: never a meme_jito_bot key source (the sniper calls a third-party swap API and trades Token-2022 mints). */
+export const SOL_JITO_KEY_VARS = Object.freeze(["APEX_SOL_PRIVATE_KEY", "APEX_SOL_KEYPAIR_FILE"]);
+
+/**
+ * Loads meme_jito_bot's own signer from exactly one of MEME_JITO_PRIVATE_KEY / MEME_JITO_PRIVATE_KEY_FILE (same formats and
+ * key-file rule as sol_jito_bot's loader). With neither set, a set APEX_SOL_* variable is refused as SHARED_KEY_REFUSED.
+ */
+export function loadMemeKeypair({ env = process.env, ...opts } = {}) {
+  const own = [MEME_KEY_ENV, MEME_KEY_FILE_ENV].some((n) => typeof env?.[n] === "string" && env[n].trim() !== "");
+  const shared = SOL_JITO_KEY_VARS.find((n) => typeof env?.[n] === "string" && env[n].trim() !== "");
+  if (!own && shared) {
+    throw new SolanaKeypairError("SHARED_KEY_REFUSED", `${shared} is sol_jito_bot's key; meme_jito_bot needs its own ${MEME_KEY_FILE_ENV}`);
+  }
+  return loadSolanaKeypair({ ...opts, env, keyEnv: MEME_KEY_ENV, keyFileEnv: MEME_KEY_FILE_ENV });
+}
 
 // -----------------------------------------------------------------------------
 // Live position ledger
@@ -198,7 +221,7 @@ export async function createMemeLiveRuntime({
   nowFn = () => Date.now(),
   signerLockDir,
   haltPaths = null,
-  keyLoader = loadSolanaKeypair,
+  keyLoader = loadMemeKeypair,
   swapProvider = null,
   onEvent = null,
   requireMainnetGenesis = true,
@@ -232,7 +255,8 @@ export async function createMemeLiveRuntime({
   try {
     signer = keyLoader({ env });
   } catch (err) {
-    throw refusal([`KEYPAIR_REFUSED (${err?.code ?? "KEYPAIR_INVALID"})`]);
+    const code = err?.code ?? "KEYPAIR_INVALID";
+    throw refusal([code === "KEY_MISSING" || code === "SHARED_KEY_REFUSED" ? `KEYPAIR_REFUSED (${code}): set ${MEME_KEY_FILE_ENV}` : `KEYPAIR_REFUSED (${code})`]);
   }
   const lock = acquireSolSignerLock({ pubkey: signer.publicKey, ...(signerLockDir ? { dir: signerLockDir } : {}), nowFn });
   if (!lock.ok) throw refusal([lock.reason]);

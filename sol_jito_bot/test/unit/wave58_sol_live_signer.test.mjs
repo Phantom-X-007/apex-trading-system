@@ -202,8 +202,12 @@ test("keypair file: regular file only, chmod-600 enforced on POSIX, contents nev
   const file = path.join(dir, "id.json");
   fs.writeFileSync(file, JSON.stringify([...seed, ...signer.publicKeyBytes]), { mode: 0o600 });
   assert.equal(S.loadSolanaKeypair({ env: { APEX_SOL_KEYPAIR_FILE: file }, platform: "win32" }).publicKey, signer.publicKey);
-  const openFs = { statSync: () => ({ isFile: () => true, size: 200, mode: 0o100644 }), readFileSync: () => { throw new Error("must not read"); } };
-  assert.throws(() => S.loadSolanaKeypair({ env: { APEX_SOL_KEYPAIR_FILE: file }, fsImpl: openFs, platform: "linux" }), (e) => e.code === "KEY_FILE_PERMISSIONS_TOO_OPEN");
+  const openFs = {
+    lstatSync: () => ({ isFile: () => true, isSymbolicLink: () => false, size: 200, mode: 0o100644, uid: 1000 }),
+    openSync: () => { throw new Error("must not open"); },
+    readFileSync: () => { throw new Error("must not read"); },
+  };
+  assert.throws(() => S.loadSolanaKeypair({ env: { APEX_SOL_KEYPAIR_FILE: file }, fsImpl: openFs, platform: "linux", uid: 1000 }), (e) => e.code === "KEY_FILE_PERMISSIONS_TOO_OPEN");
   assert.throws(() => S.loadSolanaKeypair({ env: { APEX_SOL_KEYPAIR_FILE: path.join(dir, "missing.json") } }), (e) => e.code === "KEY_FILE_UNREADABLE");
   assert.throws(() => S.loadSolanaKeypair({ env: { APEX_SOL_KEYPAIR_FILE: dir }, platform: "win32" }), (e) => e.code === "KEY_FILE_INVALID");
 });
