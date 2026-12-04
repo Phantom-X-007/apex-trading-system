@@ -2,7 +2,8 @@
 
 python -m apex.gate_recorder        record now
 
-What is recorded (found by a scout pass on 2026-11-11; docs/HL_EDGE.md section 47):
+What is recorded (found by a scout pass on 2026-11-11; docs/HL_EDGE.md section 47). Licensing status per source is in SOURCE_LICENSING:
+only upbit_flags uses a documented public API; the other three are UNDOCUMENTED web/internal endpoints with a TODO (W62 A9).
   upbit_flags    Upbit's per-market warning and its five caution flags (price, volume soaring, deposits soaring, global price gap, small accounts)
   upbit_wallets  Upbit's deposit and withdrawal state per currency (working, withdraw_only, paused)
   binance_gates  Binance's deposit and withdrawal switches per coin and network
@@ -28,6 +29,44 @@ from .fsutil import write_parquet_atomic
 STATE = Path("state/gates")
 FIRST_COUNT = "2026-12-09"
 
+# Data licensing (W62 A9). Each source is either a DOCUMENTED public API or an UNDOCUMENTED web / internal endpoint. A documented
+# public replacement is used wherever one exists; where the documented equivalent needs an API key (signed USER_DATA / JWT), the
+# recorder keeps the keyless endpoint, marks it UNDOCUMENTED and carries a TODO: such an endpoint has no published terms, can change
+# or vanish without notice, and its data must not feed a registered rule until it is moved to the documented API.
+DOCUMENTED = "DOCUMENTED"
+UNDOCUMENTED = "UNDOCUMENTED"
+SOURCE_LICENSING: Dict[str, Dict[str, str]] = {
+    "upbit_flags": {
+        "status": DOCUMENTED,
+        "endpoint": "https://api.upbit.com/v1/market/all?is_details=true",
+        "docs": "Upbit Open API, Quotation API: market list (is_details adds market_event warning / caution)",
+        "todo": "",
+    },
+    "upbit_wallets": {
+        "status": UNDOCUMENTED,
+        "endpoint": "https://ccx.upbit.com/api/v1/status/wallet",
+        "docs": "internal web endpoint; documented equivalent is GET https://api.upbit.com/v1/status/wallet (Exchange API, JWT auth)",
+        "todo": "TODO(W62-A9): move to the documented /v1/status/wallet once the owner provides a read-only Upbit API key",
+    },
+    "binance_gates": {
+        "status": UNDOCUMENTED,
+        "endpoint": "https://www.binance.com/bapi/capital/v1/public/capital/getNetworkCoinAll",
+        "docs": "binance.com web bapi; documented equivalent is GET /sapi/v1/capital/config/getall (USER_DATA, signed)",
+        "todo": "TODO(W62-A9): move to /sapi/v1/capital/config/getall once the owner provides a read-only Binance API key",
+    },
+    "binance_borrow": {
+        "status": UNDOCUMENTED,
+        "endpoint": "https://www.binance.com/bapi/margin/v1/public/margin/vip/spec/list-all",
+        "docs": "binance.com web bapi; documented equivalent is GET /sapi/v1/margin/crossMarginData (USER_DATA, signed)",
+        "todo": "TODO(W62-A9): move to /sapi/v1/margin/crossMarginData once the owner provides a read-only Binance API key",
+    },
+}
+
+
+def undocumented_sources() -> list:
+    """Sources still on an undocumented endpoint: their rows are recorded but must not back a registered rule yet."""
+    return sorted(k for k, v in SOURCE_LICENSING.items() if v["status"] == UNDOCUMENTED)
+
 
 def _get(url: str):
     r = requests.get(url, timeout=60)
@@ -38,7 +77,7 @@ def _get(url: str):
 
 def upbit_flags() -> pd.DataFrame:
     rows = []
-    for m in _get("https://api.upbit.com/v1/market/all?is_details=true"):
+    for m in _get(SOURCE_LICENSING["upbit_flags"]["endpoint"]):              # DOCUMENTED public Quotation API
         e = m.get("market_event") or {}
         rows.append({"market": m["market"], "warning": bool(e.get("warning")), **{k.lower(): bool(v) for k, v in (e.get("caution") or {}).items()}})
     return pd.DataFrame(rows)
@@ -46,12 +85,12 @@ def upbit_flags() -> pd.DataFrame:
 
 def upbit_wallets() -> pd.DataFrame:
     return pd.DataFrame([{"currency": w["currency"], "wallet_state": w.get("wallet_state"), "block_state": w.get("block_state"), "block_elapsed_minutes": w.get("block_elapsed_minutes")}
-                         for w in _get("https://ccx.upbit.com/api/v1/status/wallet")])
+                         for w in _get(SOURCE_LICENSING["upbit_wallets"]["endpoint"])])  # UNDOCUMENTED, see TODO
 
 
 def binance_gates() -> pd.DataFrame:
     rows = []
-    for c in _get("https://www.binance.com/bapi/capital/v1/public/capital/getNetworkCoinAll"):
+    for c in _get(SOURCE_LICENSING["binance_gates"]["endpoint"]):            # UNDOCUMENTED, see TODO
         for n in c.get("networkList") or [{}]:
             rows.append({"coin": c["coin"], "deposit_all": bool(c.get("depositAllEnable")), "withdraw_all": bool(c.get("withdrawAllEnable")), "network": n.get("network"),
                          "deposit": n.get("depositEnable"), "withdraw": n.get("withdrawEnable"), "busy": n.get("busy"), "deposit_note": (n.get("depositDesc") or "")[:120]})
@@ -60,7 +99,7 @@ def binance_gates() -> pd.DataFrame:
 
 def binance_borrow() -> pd.DataFrame:
     rows = []
-    for a in _get("https://www.binance.com/bapi/margin/v1/public/margin/vip/spec/list-all"):
+    for a in _get(SOURCE_LICENSING["binance_borrow"]["endpoint"]):           # UNDOCUMENTED, see TODO
         base = next((s for s in a.get("specs") or [] if str(s.get("vipLevel")) == "0"), None)
         if base:
             rows.append({"asset": a["assetName"], "daily_rate": float(base["dailyInterestRate"]), "borrow_limit": float(base["borrowLimit"])})
@@ -100,7 +139,7 @@ def status_line(state: Path = STATE) -> str:
     n = {k: len(list((Path(state) / k).glob("*/*.parquet"))) for k in SOURCES}
     if not any(n.values()):
         return ""
-    return "Gate recorder: hourly snapshots so far " + ", ".join(f"{k} {v}" for k, v in n.items()) + f". Record only; events are counted on {FIRST_COUNT}, no price read before."
+    return "Gate recorder: hourly snapshots so far " + ", ".join(f"{k} {v}" for k, v in n.items()) + f". Record only; events are counted on {FIRST_COUNT}, no price read before." +         (f" Undocumented endpoints (no rule until moved): {', '.join(undocumented_sources())}." if undocumented_sources() else "")
 
 
 if __name__ == "__main__":
