@@ -15,6 +15,7 @@ import json
 import math
 import os
 import secrets
+import sys
 import time
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
@@ -363,13 +364,96 @@ def _remember_clock_offset(address: str, offset_ms: int) -> None:
         _CLOCK_OFFSET_CACHE[address.lower()] = (_clamp_clock_offset(offset_ms), time.monotonic())
 
 
+# ------------------------------------------------------------------ one fast signature per batch (W62 G-1)
+# ccxt's sign_l1_action costs ~5 ms (pure-Python EIP-712 + ecdsa) and batch_request used to pay it twice: once inside
+# create_orders_request, once again with expiresAfter. apex.live.live_signers.HyperliquidL1Signer signs the same digest in ~50 us.
+# States, per exchange object (cached in ex.__dict__[_FAST_SIGNER_ATTR]):
+#   UNBUILT -> READY (a signer that passed the self-check) | FALLBACK (False: ccxt signs exactly as before, said once on stderr).
+# Invariants
+#   F1 The wire action, nonce and expiresAfter are built by ccxt's own create_orders_request code, unchanged; only its throwaway first
+#      signature is skipped (_NoSignProxy), and the action is then signed ONCE over the same (action, nonce, vault None, expiresAfter).
+#   F2 Mainnet only: the fast signer's phantom-agent source is always "a"; a sandbox (testnet, source "b") exchange keeps ccxt.
+#   F3 Before first use the fast signer and ccxt sign one probe action; both must recover to the key's own address, else FALLBACK.
+#   F4 r and s go on the wire in ccxt's own format ("0x" + 64 hex digits), so the request bytes are what ccxt would have sent.
+#   F5 Any error building the signer is FALLBACK, never a crash and never a key in a message; an error while signing a batch is raised
+#      before anything is sent (send_batch reads it as "never signed").
+# Failure modes: a ccxt upgrade that changes its hash/encoding fails F3 (FALLBACK, loud); an exchange whose sign_l1_action was replaced
+# on the instance (simulators, tests) keeps that replacement; no key or a non-ccxt exchange keeps ex.sign_l1_action.
+_FAST_SIGNER_ATTR = "_apex_hl_fast_signer"
+_PROBE_NONCE = 1_700_000_000_000
+_PROBE_ACTION = {"type": "order", "grouping": "na",
+                 "orders": [{"a": 0, "b": True, "p": "1", "s": "1", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": "0x" + "0" * 32}]}
+FAST_SIGNER_FALLBACKS: List[str] = []   # why each exchange object fell back to ccxt's signer (read by tests and the operator)
+
+
+class _NoSignProxy:
+    """ex as create_orders_request sees it, except that its sign_l1_action signs nothing (the action is signed once, afterwards).
+    Every other attribute is ex's own, so the action, nonce and vault are exactly ccxt's; ex itself is never modified."""
+
+    def __init__(self, ex) -> None:
+        self._ex = ex
+
+    def __getattr__(self, name):
+        return getattr(self._ex, name)
+
+    def sign_l1_action(self, action, nonce, vault=None, expires=None):
+        return None
+
+
+def _wire_sig(sig: Mapping) -> dict:
+    return {"r": "0x%064x" % int(str(sig["r"]), 16), "s": "0x%064x" % int(str(sig["s"]), 16), "v": int(sig["v"])}
+
+
+def _fast_hl_signer(ex):
+    """The fast signer for this exchange object (built and checked once), or None: ccxt then signs exactly as before."""
+    state = getattr(ex, "__dict__", {}).get(_FAST_SIGNER_ATTR)
+    if state is not None:
+        return state or None
+    signer, why = None, ""
+    try:
+        from ccxt.hyperliquid import hyperliquid as _CcxtHyperliquid
+        key = getattr(ex, "privateKey", None)
+        if not isinstance(ex, _CcxtHyperliquid):
+            why = "not a ccxt hyperliquid exchange"
+        elif "sign_l1_action" in ex.__dict__:
+            why = "sign_l1_action is replaced on this exchange"
+        elif (ex.options or {}).get("sandboxMode"):
+            why = "sandbox (testnet) exchange: the fast signer signs mainnet only"
+        elif not isinstance(key, str) or not key.strip():
+            why = "no private key"
+        else:
+            from ..live.live_signers import HyperliquidL1Signer, recover_hl_l1_signer
+            fast = HyperliquidL1Signer(key)
+            expires = _PROBE_NONCE + int(BATCH_EXPIRES_S * 1000)
+            got = {recover_hl_l1_signer(_PROBE_ACTION, _PROBE_NONCE, _wire_sig(s), None, expires) for s in
+                   (fast.sign_l1_action(_PROBE_ACTION, _PROBE_NONCE, None, expires),
+                    ex.sign_l1_action(_PROBE_ACTION, _PROBE_NONCE, None, expires))}
+            if got != {fast.address}:
+                why = "self-check: the fast signature and ccxt's do not recover to the key's address"
+            else:
+                signer = fast
+    except Exception as e:                     # eth/ccxt raise many types; the key is never echoed (type name only)
+        why = f"could not build the fast signer ({type(e).__name__})"
+    if signer is None:
+        FAST_SIGNER_FALLBACKS.append(why)
+        print(f"APEX WARNING: Hyperliquid batches signed by ccxt (~5 ms, slow path): {why}", file=sys.stderr, flush=True)
+    try:
+        ex.__dict__[_FAST_SIGNER_ATTR] = signer or False
+    except (AttributeError, TypeError):
+        pass
+    return signer
+
+
 def batch_request(ex, legs: Sequence[BatchLeg], clock_offset_ms: int = 0) -> dict:
     """The one signed action for these legs: built by ccxt's create_orders_request, checked against the legs field by field, then signed
-    again with an expiry. Raises when the action is not exactly these orders. Nothing is sent here.
+    with an expiry. Raises when the action is not exactly these orders. Nothing is sent here.
+    With the fast signer (mainnet, F1-F5 above) ccxt builds the action without signing it and the action is signed once; otherwise ccxt
+    builds and signs it, and it is signed again with the expiry, as before.
     clock_offset_ms: positive (exchange_ms - local_ms) added to expiresAfter so a slow local clock does not produce already-expired batches (DST-6)."""
     raw = [{"symbol": l.sym, "type": "market", "side": "buy" if l.order.side > 0 else "sell", "amount": l.amount, "price": l.price,
             "params": {"reduceOnly": l.order.reduce_only, "clientOrderId": l.order.cloid, "slippage": l.slippage}} for l in legs]
-    req = ex.create_orders_request(raw)
+    fast = _fast_hl_signer(ex)
+    req = ex.create_orders_request(raw) if fast is None else type(ex).create_orders_request(_NoSignProxy(ex), raw)
     action = req["action"]
     wire = action.get("orders")
     if (action.get("type") != "order" or action.get("grouping") != "na" or "builder" in action or req.get("vaultAddress")
@@ -395,7 +479,10 @@ def batch_request(ex, legs: Sequence[BatchLeg], clock_offset_ms: int = 0) -> dic
         if bad:
             raise RuntimeError(f"the action built differs from the {o.coin} order: " + ", ".join(bad))
     expires = int(req["nonce"]) + int(BATCH_EXPIRES_S * 1000) + _clamp_clock_offset(clock_offset_ms)
-    req["signature"] = ex.sign_l1_action(action, req["nonce"], None, expires)
+    if fast is None:
+        req["signature"] = ex.sign_l1_action(action, req["nonce"], None, expires)
+    else:
+        req["signature"] = _wire_sig(fast.sign_l1_action(action, req["nonce"], None, expires))
     req["expiresAfter"] = expires
     return req
 
