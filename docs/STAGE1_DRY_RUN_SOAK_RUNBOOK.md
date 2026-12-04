@@ -27,11 +27,12 @@ Tool: `python3 -m apex.stage1_dry_run_soak` (Lane A, `apex/stage1_dry_run_soak.p
 | 7 | The soak orchestrator, monitor, durable report and per-sleeve verdicts | Lane A | **built here** |
 | 8 | Uniform cumulative per-bot soak counters, a heartbeat for `meme_jito_bot`, an observe mode for `mev_bot_atom` | Lane B | proposed in `docs/pending/W61_STAGE1_SOAK_LANE_B_GAPS.md` (not blocking: the soak runs today on snapshot metrics) |
 
-Known trap (Lane A follow-up, not changed here): `deploy/env_templates/stage1_7_tokyo.env.example` sets
-`APEX_FLEET_PROFILE=tokyo-mev` **and** an `APEX_FLEET_ONLY` list that includes `sui_mev_bot`. The supervisor intersects
-the two, so with that template `sui_mev_bot` silently never runs (verified with `--dry-run-plan`), and the v3 sleeves can
-never be selected. The soak tool removes `APEX_FLEET_ONLY` / `APEX_FLEET_PROFILE` from the supervisor's environment and
-passes `--profile` explicitly, so the soak is not affected; fix the template before relying on it for the armed service.
+Fixed trap (Wave 61 A9): `deploy/env_templates/stage1_7_tokyo.env.example` used to set `APEX_FLEET_PROFILE=tokyo-mev`
+**and** an `APEX_FLEET_ONLY` list naming `sui_mev_bot`. The supervisor intersects the two, so `sui_mev_bot` silently never
+ran and the v3 sleeves could never be selected. The template now sets `APEX_FLEET_PROFILE=tokyo` (9 sleeves, v2.5 path;
+switch to `tokyo-v3` for the 11-sleeve v3 path) with an empty `APEX_FLEET_ONLY`, and `deploy/preflight_stage1_7_vps.mjs`
+fails a template (and warns on a shell) whose `APEX_FLEET_ONLY` names a bot outside its profile. The soak tool still removes
+`APEX_FLEET_ONLY` / `APEX_FLEET_PROFILE` from the supervisor's environment and passes `--profile` explicitly.
 
 ## 2. Plans: which sleeves soak where
 

@@ -83,10 +83,10 @@ count, so the soak samples them every 30 s (sample-based uptime).
 **Proposal.** Add per-bot `uptime_total_ms`, `deadman_kills_total` and `last_state_change_ms` to the status snapshot in
 `deploy/fleet_supervisor.mjs`. The soak would then use them instead of sample ratios when present.
 
-## Lane A follow-up found during this work (not Lane B, not changed in this PR)
+## Lane A follow-up found during this work (resolved by Wave 61 A9)
 
-`deploy/env_templates/stage1_7_tokyo.env.example` pairs `APEX_FLEET_PROFILE=tokyo-mev` with an `APEX_FLEET_ONLY` list that
-includes `sui_mev_bot`; the supervisor intersects them, so `sui_mev_bot` never runs with that template (verified with
-`node deploy/fleet_supervisor.mjs --dry-run-plan`). Fix in a separate Lane A PR together with
-`deploy/preflight_stage1_7_vps.mjs` (its Tokyo `fleetProfiles` list and the template tests), e.g. drop `APEX_FLEET_ONLY`
-from the template and document `tokyo-mev` + a second `tokyo-sui` unit, or profile `tokyo` / `tokyo-v3`.
+`deploy/env_templates/stage1_7_tokyo.env.example` paired `APEX_FLEET_PROFILE=tokyo-mev` with an `APEX_FLEET_ONLY` list that
+included `sui_mev_bot`; the supervisor intersects them, so `sui_mev_bot` never ran with that template (verified with
+`node deploy/fleet_supervisor.mjs --dry-run-plan`). Resolved in Lane A only, with no supervisor change: the template now uses
+profile `tokyo` (or `tokyo-v3`) with an empty `APEX_FLEET_ONLY`, and `deploy/preflight_stage1_7_vps.mjs` rejects an ONLY bot
+outside the profile (its profile mirror is pinned to the supervisor's `VPS_PROFILES` by the template tests).
