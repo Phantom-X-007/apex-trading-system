@@ -1250,6 +1250,10 @@ class BotRuntime {
     this.totalStarts = 0;
     this.totalFailures = 0;
     this.lastExit = null;
+    // W61 B10 (G5) soak counters, supervisor-process lifetime: first spawn, completed child runtimes, deadman stops.
+    this.firstStartedMs = null;
+    this.completedUptimeMs = 0;
+    this.deadmanStopsTotal = 0;
     this.quarantinedSinceMs = null;
     this.stopReason = null;
     this.stopRequestedMs = null;
@@ -1425,6 +1429,11 @@ export class FleetSupervisor {
         pid: b.pid,
         started_ms: b.startedMs,
         uptime_ms: b.startedMs !== null && b.alive() ? now - b.startedMs : null,
+        first_started_ms: b.firstStartedMs,
+        cumulative_uptime_ms: b.completedUptimeMs + (b.startedMs !== null && b.alive() ? Math.max(0, now - b.startedMs) : 0),
+        restarts_total: Math.max(0, b.totalStarts - 1),
+        last_exit_code: b.lastExit ? b.lastExit.code : null,
+        deadman_stops_total: b.deadmanStopsTotal,
         total_starts: b.totalStarts,
         total_failures: b.totalFailures,
         consecutive_failures: b.consecutiveFailures,
@@ -2033,7 +2042,8 @@ export class FleetSupervisor {
     bot.heartbeat = hb;
     if (!hb.ok || hb.age_ms > bot.spec.heartbeatStaleMs) {
       this.emit("DEADMAN_STALE", { bot: bot.spec.id, reason: hb.reason ?? "STALE", age_ms: hb.age_ms, limit_ms: bot.spec.heartbeatStaleMs });
-      this.requestStop(bot, "DEADMAN_STALE", now);
+      const wasStopping = bot.state === "STOPPING";
+      if (this.requestStop(bot, "DEADMAN_STALE", now) && !wasStopping) bot.deadmanStopsTotal++;
     }
   }
 
@@ -2075,6 +2085,7 @@ export class FleetSupervisor {
     bot.tail = [];
     bot.state = "RUNNING";
     bot.totalStarts++;
+    if (bot.firstStartedMs === null) bot.firstStartedMs = now;
     child.once("error", (err) => {
       if (child.pid === undefined) this.onBotExit(bot, gen, { code: null, signal: null, error: err });
       else this.emit("BOT_CHILD_ERROR", { bot: bot.spec.id, error: scrubSecrets(err && err.message) });
@@ -2142,6 +2153,7 @@ export class FleetSupervisor {
     if (bot.killTimer) clearTimeout(bot.killTimer);
     bot.killTimer = null;
     const runtimeMs = bot.startedMs === null ? 0 : now - bot.startedMs;
+    bot.completedUptimeMs += Math.max(0, runtimeMs);
     const stopReason = bot.stopReason;
     const forced = bot.forceKilled;
     const dying = bot.child;
