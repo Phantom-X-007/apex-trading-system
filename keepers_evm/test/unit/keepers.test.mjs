@@ -1447,22 +1447,73 @@ test("PR #8: runKeeperCycle scans PegKeeperV2, Sky, and Avantis concurrently via
       }),
     });
 
-    const out = await runKeeperCycle({ config: cfg, ethRpc, baseRpc, now: () => Number(blockTs) * 1000 });
+    // W62 B16 P2: the latency write is observation and runs only after the live money path has returned.
+    let latencyFileAtExecute = null;
+    const live = {
+      execute: async () => {
+        latencyFileAtExecute = fs.readdirSync(dir).filter((f) => f.startsWith("o1_measured_latency_"));
+        return { planned: 0, broadcast: 0, results: [] };
+      },
+      statusFields: () => ({}),
+    };
+    const out = await runKeeperCycle({ config: cfg, ethRpc, baseRpc, live, now: () => Number(blockTs) * 1000 });
+    assert.deepEqual(latencyFileAtExecute, [], "no O1 latency file is written before live.execute returns");
     assert.equal(out.scanConcurrency, "parallel_allSettled");
     assert.ok(peakInFlight >= 2, `expected concurrent RPC calls across keepers, got peakInFlight=${peakInFlight}`);
     assert.equal(out.keepers.curve_pegkeeper_v2.status, "ok");
     assert.equal(out.keepers.avantis_base.status, "ok");
     assert.equal(out.keepers.sky_bark_redo.status, "error");
     assert.equal(out.totalReady, 2);
-    // W62 B16: fulfilled scans are timed into the per-chain O1 latency file; the errored Sky scan adds nothing, and one
-    // sample is below the minimum, so the top-level `detect_ms` O1 reads stays absent (O1 keeps ASSUMED).
+    // W62 B16: fulfilled scans are timed into the per-chain O1 latency file; the errored Sky scan adds nothing. Both
+    // fulfilled scans simulated a candidate, so each also adds one `detect_ms` sample; one sample is below the minimum,
+    // so neither top-level key exists (O1 keeps ASSUMED).
     const ethLat = JSON.parse(fs.readFileSync(path.join(dir, "o1_measured_latency_ethereum.json"), "utf8"));
     const baseLat = JSON.parse(fs.readFileSync(path.join(dir, "o1_measured_latency_base.json"), "utf8"));
+    assert.equal(ethLat.measurements.detect_ms_proxy_scan.count, 1);
     assert.equal(ethLat.measurements.detect_ms.count, 1);
     assert.equal(baseLat.measurements.detect_ms.count, 1);
     assert.ok(ethLat.measurements.detect_ms.max >= 25, "the 30 ms fake RPC delay is inside the measured scan");
     assert.equal("detect_ms" in ethLat, false);
-    assert.deepEqual(out.o1MeasuredLatency.ethereum, { ok: true, detectMs: null, samples: 1 });
+    assert.equal("detect_ms_proxy_scan" in ethLat, false);
+    assert.deepEqual(out.o1MeasuredLatency.ethereum, { ok: true, detectMs: null, samples: 1, proxyScanMs: null, proxySamples: 1 });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("W62 B16 P1-a: a cycle with no fulfilled scan still rewrites an existing O1 latency file so stale samples age out", async () => {
+  const dir = makeTempDir("apex-keeper-o1-age-");
+  try {
+    const nowMs = 1_700_060_000_000;
+    const fp = path.join(dir, "o1_measured_latency_ethereum.json");
+    const staleAt = nowMs - 7 * 60 * 60 * 1000; // older than the 6 h sample window
+    const stale = {
+      schema: "apex.o1_measured_latency.v1", chain: "ethereum", asOfMs: staleAt, maxSampleAgeMs: 6 * 60 * 60 * 1000,
+      detect_ms: 50,
+      measurements: { detect_ms: { samples: Array.from({ length: 10 }, () => [staleAt, 50]), count: 10 } },
+    };
+    fs.writeFileSync(fp, JSON.stringify(stale), "utf8");
+    // Every RPC call fails: the ETH/USD oracle is unreadable, so no scan is fulfilled this cycle.
+    const ethRpc = makeEvmRpc("https://eth.example.invalid", {
+      fetchImpl: makeJsonFetchMock(async () => {
+        throw new Error("rpc down");
+      }),
+      retries: 0,
+    });
+    const cfg = loadRunnerConfig({
+      KEEPER_LIVE_ARMED: "0",
+      KEEPER_STATE_DIR: dir,
+      KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ id: "pk-1", address: "0x9999999999999999999999999999999999999991" }]),
+    });
+    const out = await runKeeperCycle({ config: cfg, ethRpc, now: () => nowMs });
+    const doc = JSON.parse(fs.readFileSync(fp, "utf8"));
+    assert.equal(doc.asOfMs, nowMs, "the file is refreshed every cycle the scan block runs");
+    assert.equal("detect_ms" in doc, false, "the expired figure is gone, so O1 falls back to ASSUMED");
+    assert.deepEqual(doc.measurements, {});
+    assert.equal(out.o1MeasuredLatency.ethereum.ok, true);
+    // No base file existed and no base sample arrived: nothing is created for it.
+    assert.equal(fs.existsSync(path.join(dir, "o1_measured_latency_base.json")), false);
+    assert.equal("base" in out.o1MeasuredLatency, false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -6,8 +6,11 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  O1_LATENCY_MAX_SAMPLE_AGE_MS,
   O1_LATENCY_MIN_SAMPLES,
   O1_LATENCY_SCHEMA,
+  O1_MEASURABLE_KEYS,
+  O1_PROXY_KEYS,
   buildO1LatencyDoc,
   o1LatencyPath,
   startMonotonicTimer,
@@ -105,11 +108,79 @@ test("output is accepted by the O1 --latency-overrides contract (int ms in 0..60
 test("recordO1ScanLatency maps keepers to chains and ignores unknown keepers", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-o1lat-"));
   try {
-    const out = recordO1ScanLatency(dir, { sky_bark_redo: 40, curve_pegkeeper_v2: 60, avantis_base: 12, mystery: 1 }, T0);
+    const out = recordO1ScanLatency(dir, {
+      sky_bark_redo: { ms: 40, simulated: true }, curve_pegkeeper_v2: 60, avantis_base: { ms: 12, simulated: false }, mystery: 1,
+    }, T0);
     assert.deepEqual(Object.keys(out).sort(), ["base", "ethereum"]);
-    assert.equal(out.ethereum.samples, 2);
-    assert.equal(out.base.samples, 1);
+    assert.equal(out.ethereum.proxySamples, 2);
+    assert.equal(out.ethereum.samples, 1, "only the scan that simulated a candidate feeds the O1 detect_ms");
+    assert.equal(out.base.proxySamples, 1);
+    assert.equal(out.base.samples, 0);
     assert.deepEqual(fs.readdirSync(dir).sort(), ["o1_measured_latency_base.json", "o1_measured_latency_ethereum.json"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P1-b: idle whole-scan wall time is a proxy key O1 never reads, however many samples there are", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-o1lat-"));
+  try {
+    for (let i = 0; i < 20; i++) recordO1ScanLatency(dir, { curve_pegkeeper_v2: { ms: 3, simulated: false } }, T0 + i);
+    const doc = JSON.parse(fs.readFileSync(o1LatencyPath(dir, "ethereum"), "utf8"));
+    assert.equal(doc.detect_ms_proxy_scan, 3);
+    assert.equal("detect_ms" in doc, false, "O1 keeps ASSUMED: an idle multicall is not its health check + bundle build");
+    assert.match(doc.measurements.detect_ms_proxy_scan.what, /proxy/);
+    assert.deepEqual(O1_PROXY_KEYS.filter((k) => O1_MEASURABLE_KEYS.includes(k)), []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P1-b: the O1 detect_ms appears only from >= minSamples scans that simulated a candidate", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-o1lat-"));
+  try {
+    for (let i = 0; i < O1_LATENCY_MIN_SAMPLES - 1; i++) {
+      recordO1ScanLatency(dir, { sky_bark_redo: { ms: 90, simulated: true }, curve_pegkeeper_v2: { ms: 2, simulated: false } }, T0 + i);
+    }
+    let doc = JSON.parse(fs.readFileSync(o1LatencyPath(dir, "ethereum"), "utf8"));
+    assert.equal("detect_ms" in doc, false);
+    recordO1ScanLatency(dir, { sky_bark_redo: { ms: 90, simulated: true } }, T0 + 100);
+    doc = JSON.parse(fs.readFileSync(o1LatencyPath(dir, "ethereum"), "utf8"));
+    assert.equal(doc.detect_ms, 90, "the fast idle pegkeeper scans do not drag the O1 figure down");
+    assert.equal(doc.measurements.detect_ms.source, "MEASURED_LOCAL_MONOTONIC");
+    assert.match(doc.measurements.detect_ms.what, /eth_estimateGas/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P1-a: an empty cycle rewrites an existing file (samples expire) and creates no file for an idle chain", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-o1lat-"));
+  try {
+    for (let i = 0; i < 10; i++) recordO1ScanLatency(dir, { sky_bark_redo: { ms: 70, simulated: true } }, T0 + i);
+    assert.equal(JSON.parse(fs.readFileSync(o1LatencyPath(dir, "ethereum"), "utf8")).detect_ms, 70);
+    const later = T0 + O1_LATENCY_MAX_SAMPLE_AGE_MS + 100;
+    const out = recordO1ScanLatency(dir, {}, later);
+    const doc = JSON.parse(fs.readFileSync(o1LatencyPath(dir, "ethereum"), "utf8"));
+    assert.equal(doc.asOfMs, later);
+    assert.equal("detect_ms" in doc, false);
+    assert.deepEqual(Object.keys(out), ["ethereum"]);
+    assert.equal(fs.existsSync(o1LatencyPath(dir, "base")), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P2: a failed rename removes the tmp file and keeps the last good file", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-o1lat-"));
+  try {
+    const fp = o1LatencyPath(dir, "ethereum");
+    assert.equal(updateO1LatencyFile(fp, { chain: "ethereum", nowMs: T0, add: add(3) }).ok, true);
+    const failing = { ...fs, renameSync: () => { throw Object.assign(new Error("EPERM"), { name: "Error" }); } };
+    const res = updateO1LatencyFile(fp, { chain: "ethereum", nowMs: T0 + 1, add: add(4), fsImpl: failing });
+    assert.deepEqual(res, { ok: false, error: "Error" });
+    assert.deepEqual(fs.readdirSync(dir), ["o1_measured_latency_ethereum.json"], "no *.tmp litter");
+    assert.equal(JSON.parse(fs.readFileSync(fp, "utf8")).measurements.detect_ms.count, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

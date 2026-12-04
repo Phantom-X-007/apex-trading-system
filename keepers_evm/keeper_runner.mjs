@@ -799,7 +799,7 @@ export async function runKeeperCycle({
     // Run Curve PegKeeperV2, Sky Dog.bark()/Clipper.redo(), and Avantis Base concurrently via Promise.allSettled!
     const hasSkyTargets = config.sky.vaults.length > 0 || config.sky.auctions.length > 0;
     const scanTasks = [];
-    const scanMs = {}; // W62 B16: monotonic duration of each fulfilled scan (on-chain checks + gas estimate)
+    const scanMs = {}; // W62 B16: monotonic wall time of each fulfilled scan (whole scan, idle or not)
     const timedScan = (key, fn) => {
       const elapsed = startMonotonicTimer();
       return fn().then((value) => {
@@ -900,14 +900,16 @@ export async function runKeeperCycle({
         const outcome = settled[i];
         if (outcome.status === "fulfilled") {
           keepers[task.key] = { status: "ok", ...outcome.value };
+          if (typeof scanMs[task.key] === "number") {
+            // W62 B16: did this scan carry at least one candidate through eth_call + eth_estimateGas?
+            const opps = Array.isArray(outcome.value?.opportunities) ? outcome.value.opportunities : [];
+            scanMs[task.key] = { ms: scanMs[task.key], simulated: opps.some((o) => o?.simulated === true) };
+          }
         } else {
           const msg = errText(outcome.reason, 180);
           keepers[task.key] = { status: "error", error: msg, ready: 0, opportunities: [] };
           events.push({ ts: new Date(now()).toISOString(), level: "error", event: task.errorEvent, error: msg });
         }
-      }
-      if (typeof config.o1LatencyDir === "string" && Object.keys(scanMs).length > 0) {
-        o1Latency = recordO1ScanLatency(config.o1LatencyDir, scanMs, Math.floor(now()), fsImpl);
       }
     }
 
@@ -994,6 +996,13 @@ export async function runKeeperCycle({
         events.push({ ts: new Date(now()).toISOString(), level: "error", event: "live_execution_error", error: errText(err, 180) });
       }
     }
+
+    // W62 B16: observation only, after the money path. Runs every cycle the scan block runs - even when every scan
+    // errored or none was configured - so an existing per-chain file is rewritten and its samples age out while the
+    // keeper is alive (a dead keeper stops refreshing asOfMs; the O1 reader rejects the file by age). Never throws.
+    if (typeof config.o1LatencyDir === "string") {
+      o1Latency = recordO1ScanLatency(config.o1LatencyDir, scanMs, Math.floor(now()), fsImpl);
+    }
   }
 
   const totalReady = Object.values(keepers).reduce((sum, k) => sum + (k.ready || 0), 0);
@@ -1073,24 +1082,54 @@ export async function runKeeperCycle({
 }
 
 /**
- * W62 B16 (W61_LIQ_LANE_B_GAPS B2): fold this cycle's fulfilled scan durations into the per-chain O1 latency file as
- * `detect_ms` (the scanner's own eth_call eligibility check + eth_estimateGas, timed on the monotonic clock). Errored
- * scans add nothing. Returns a small per-chain summary for the status file; never throws.
+ * W62 B16 (W61_LIQ_LANE_B_GAPS B2): fold this cycle's fulfilled scan wall times into the per-chain O1 latency files.
+ *
+ * - `detect_ms_proxy_scan` (every fulfilled scan): the WHOLE scan's wall time on the monotonic clock. On an idle cycle
+ *   that is mostly one multicall eth_call, and pegkeeper + sky share the ethereum file, so it is NOT O1's
+ *   "health check + bundle build" for Aave; it is not an O1 override key and O1 never reads it.
+ * - `detect_ms` (only scans that carried >= 1 candidate through eth_call + eth_estimateGas, i.e. an opportunity with
+ *   `simulated: true`): eligibility reads + candidate calldata + simulation, the closest local analogue of O1's detect
+ *   step. It includes every candidate simulated that scan, so it errs slow (the conservative side for "would we have
+ *   landed first"). O1 reads it only once >= minSamples such samples are fresh.
+ *
+ * `scansByKeeper` = {keeper: {ms, simulated} | ms}. Called every cycle the scan block runs, even with no samples: a
+ * chain whose file already exists is rewritten so its samples expire on schedule; a chain without a file and without
+ * samples is left alone (no empty files). Errored scans add nothing. Returns a per-chain summary; never throws.
  */
 export const O1_SCAN_CHAINS = Object.freeze({ curve_pegkeeper_v2: "ethereum", sky_bark_redo: "ethereum", avantis_base: "base" });
 
-export function recordO1ScanLatency(dir, scanMsByKeeper, nowMs, fsImpl = fs) {
+export function recordO1ScanLatency(dir, scansByKeeper, nowMs, fsImpl = fs) {
   const byChain = {};
-  for (const [keeper, ms] of Object.entries(scanMsByKeeper)) {
+  for (const chain of new Set(Object.values(O1_SCAN_CHAINS))) byChain[chain] = { detect_ms_proxy_scan: [], detect_ms: [] };
+  for (const [keeper, scan] of Object.entries(scansByKeeper || {})) {
     const chain = O1_SCAN_CHAINS[keeper];
     if (!chain) continue;
-    (byChain[chain] ||= []).push({ ms, what: `keeper scan on-chain check + gas estimate (${keeper})` });
+    const ms = typeof scan === "number" ? scan : scan?.ms;
+    byChain[chain].detect_ms_proxy_scan.push({ ms, what: "keeper whole-scan wall time, idle or not (proxy; O1 does not read it)" });
+    if (scan?.simulated === true) {
+      byChain[chain].detect_ms.push({ ms, what: "keeper scan that eth_call + eth_estimateGas simulated >= 1 candidate" });
+    }
   }
   const out = {};
-  for (const [chain, items] of Object.entries(byChain)) {
-    const res = updateO1LatencyFile(o1LatencyPath(dir, chain), { chain, nowMs, add: { detect_ms: items }, fsImpl });
+  for (const [chain, add] of Object.entries(byChain)) {
+    const filePath = o1LatencyPath(dir, chain);
+    const hasSamples = add.detect_ms_proxy_scan.length > 0;
+    let exists = false;
+    try {
+      exists = fsImpl.existsSync(filePath);
+    } catch {
+      exists = false;
+    }
+    if (!hasSamples && !exists) continue;
+    const res = updateO1LatencyFile(filePath, { chain, nowMs, add, fsImpl });
     out[chain] = res.ok
-      ? { ok: true, detectMs: res.doc.detect_ms ?? null, samples: res.doc.measurements.detect_ms?.count ?? 0 }
+      ? {
+          ok: true,
+          detectMs: res.doc.detect_ms ?? null,
+          samples: res.doc.measurements.detect_ms?.count ?? 0,
+          proxyScanMs: res.doc.detect_ms_proxy_scan ?? null,
+          proxySamples: res.doc.measurements.detect_ms_proxy_scan?.count ?? 0,
+        }
       : { ok: false, error: res.error };
   }
   return out;

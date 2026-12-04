@@ -29,6 +29,13 @@ if (!res.ok) process.exit(3);
 """
 
 
+IDLE_SCRIPT = """
+import { recordO1ScanLatency } from "./keepers_evm/keeper_runner.mjs";
+const [dir] = process.argv.slice(1);
+for (let i = 0; i < 20; i++) recordO1ScanLatency(dir, { curve_pegkeeper_v2: { ms: 4, simulated: false } }, 1764806400000 + i);
+"""
+
+
 def _write(tmp_path: Path, n: int) -> dict:
     fp = tmp_path / "o1_measured_latency_ethereum.json"
     subprocess.run([NODE, "--input-type=module", "-e", SCRIPT, str(fp), str(n)], cwd=ROOT, check=True, timeout=60)
@@ -51,5 +58,14 @@ def test_enough_samples_relabel_detect_ms_measured(tmp_path: Path) -> None:
 
 def test_too_few_samples_leave_o1_assumed(tmp_path: Path) -> None:
     doc = _write(tmp_path, 3)
+    assert "detect_ms" not in doc
+    assert _lat(doc)["detect_ms"] == {"ms": O1LogConfig().detect_ms_assumed, "source": "ASSUMED"}
+
+
+def test_idle_scan_proxy_is_never_read_by_o1(tmp_path: Path) -> None:
+    """P1-b: idle whole-scan wall time (one multicall) is written as `detect_ms_proxy_scan`, which O1 ignores."""
+    subprocess.run([NODE, "--input-type=module", "-e", IDLE_SCRIPT, str(tmp_path)], cwd=ROOT, check=True, timeout=60)
+    doc = json.loads((tmp_path / "o1_measured_latency_ethereum.json").read_text(encoding="utf-8"))
+    assert doc["detect_ms_proxy_scan"] == 4
     assert "detect_ms" not in doc
     assert _lat(doc)["detect_ms"] == {"ms": O1LogConfig().detect_ms_assumed, "source": "ASSUMED"}

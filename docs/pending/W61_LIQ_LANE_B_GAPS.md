@@ -16,5 +16,11 @@
 | B6 | `oracle_rebase_bot/oracle_lag_watcher.mjs` emits dry-run pre-stage plans from the same divergence/heartbeat rule. Have it append its observations in the O3 row schema (`apex.liq_desk.o3_oracle_lag_row.v1`) so Lane A can score its on-chain reads (it reads Pyth `getPriceUnsafe()` on chain, which is the true protocol-side age that Hermes cannot give). | `oracle_rebase_bot/` | O3 per-protocol lag: the on-chain Pyth age is the number the section asks for; Lane A can only see Hermes (a lower bound). |
 | B7 | IBKR read-only market-data adapter for SPX options (European, SPX/SPXW) once the account exists. | new, under the broker/adapter layer (`apex/execution/brokers.py` is Lane B) | R1 SPX box. |
 
+**B2 status: OPEN.** W62 B16 (PR #545, `keepers_evm/o1_measured_latency.mjs`) only covers part of the EVM side: the
+keeper runner writes `state/paper/keepers_evm/o1_measured_latency_<chain>.json`. Idle whole-scan wall time goes under
+`detect_ms_proxy_scan`, which O1 does not read. The O1 `detect_ms` appears only after at least 8 fresh scans that
+simulated a candidate (eth_call + eth_estimateGas on pegkeeper / sky / avantis, not Aave). Submit-to-land, competitor
+latency and the Solana Jito path are still unmeasured. A reader must reject the file once `now - asOfMs > maxSampleAgeMs`.
+
 Owner decisions this list needs: B1-B3 and B6 touch the sealed/live bot folders (owner yes + evidence); B4 changes
 live runner configuration (owner go per runner); B5 and B7 need accounts/keys only the owner can create.
