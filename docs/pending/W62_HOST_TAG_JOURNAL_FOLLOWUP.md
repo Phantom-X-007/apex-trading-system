@@ -3,12 +3,12 @@
 Status: IN REVIEW (W63, Lane B, one small PR per writer, owner review). Nothing here is armed or wired: the writers stamp, no
 reader is wired into a running loop yet.
 
-| # | writer                                                        | stamps                         | where                                   | PR                         |
-|---|---------------------------------------------------------------|--------------------------------|-----------------------------------------|----------------------------|
-| 0 | shared writer helper `apex/live/host_stamp.py`                | -                              | `stamp()` / `stamped()`                 | W63 carry PR (with 1)      |
-| 1 | carry_exec journal (`apex/carry_exec/executor.py`)            | every row (`Journal.append`)   | row top level                           | W63 carry PR               |
-| 2 | HL universal router / DualGateRail / CEX multi-venue rail     | every row (`HashChainJournal.append`) | `body`                           | W63 router PR (stacked on 1) |
-| 3-5 | mt5 / prediction / deribit rail kernel (`_try_append`)      | every row                      | `data`                                  | W63 rails PR (stacked on 1) |
+| #   | writer                                                     | stamps                                 | where           | PR                      |
+|-----|------------------------------------------------------------|----------------------------------------|-----------------|-------------------------|
+| 0   | shared writer helper `apex/live/host_stamp.py`             | -                                      | `stamp()`       | #618 (with 1)           |
+| 1   | carry_exec journal (`apex/carry_exec/executor.py`)         | every row (`Journal.append`)           | row top level   | #618                    |
+| 2   | HL universal router / DualGateRail / CEX multi-venue rail  | every entry (`HashChainJournal.append`) | `body`         | #619 (stacked on #618)  |
+| 3-5 | mt5 / prediction / deribit rail kernel                     | every record (`_RailBase._try_append`) | `data`          | #621 (stacked on #618)  |
 
 `host_stamp.stamp()` is `{"host": exch_stops.host_id(), "boot_id": <this boot>}`; a shared or empty host id (`SHARED_HOST_IDS`,
 pinned equal to `mainnet.SHARED_HOST_IDS` and the readers') stamps nothing, exactly as the readers count such a stamp as none, so
