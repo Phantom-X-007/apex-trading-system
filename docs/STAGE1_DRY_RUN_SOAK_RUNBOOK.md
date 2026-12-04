@@ -84,7 +84,9 @@ sudo systemctl stop apex-mev-fleet
 
 # 3. the 24h soak (survives SSH drops inside tmux; Ctrl-C ends early with INCOMPLETE)
 tmux new -s soak
-python3 -m apex.stage1_dry_run_soak run --plan tokyo-v3 --require-build      # 86400 s, sample every 30 s
+# W62 D3: run this from a checkout used only for soaking (the mev_bot sleeves write <root>/state/paper/<id>):
+#   touch state/paper/SOAK_ROOT   (never in the go-live checkout)
+python3 -m apex.stage1_dry_run_soak run --plan tokyo-v3 --require-build --state-root state/paper   # 86400 s, every 30 s
 #   run dir: state/soak/stage1/tokyo-v3_<UTC>/  (samples.jsonl, report.json, report.md, supervisor.log)
 
 # if the soak process itself dies (reboot, OOM): continue the same window
@@ -108,9 +110,18 @@ are marked `fake_fleet: true` and never count in `merge`.
 
 ## 5. DISARMED contract (refusal = exit 2, nothing started)
 
-- any environment variable `*_ARMED`, `*_ALLOW_LIVE`, `*_OPT_IN` other than empty or `0` (names reported, never values);
+- any environment variable `*_ARMED`, `*_ALLOW_LIVE`, `*_OPT_IN`, or one of the listed gates the pattern misses
+  (`APEX_O4_ALERT_WRITER_ARM`, `APEX_LIVE_CONFIRM`, ...; `ARM_ENV_EXPLICIT`) other than empty or `0`, or `APEX_MAINNET_MODE`
+  set to any `LIVE*` value (names reported, never values; W62 D3);
+- a state root that is the checkout's real `state/paper` without a `SOAK_ROOT` marker in it (W62 D3). The soak's own state
+  root is `--state-root`, by default `state/soak/stage1/paper_state`, so a breaker or HALT latched in the soak never carries
+  into go-live. Until the supervisor takes `--state-root` (Lane B proposal, `docs/pending/W62_OPS_LANE_B_FOLLOWUPS.md`) a
+  real (non-attach) run needs a dedicated soak checkout: `touch state/paper/SOAK_ROOT` there and pass
+  `--state-root state/paper`. The mev_bot family always needs that, because its sealed code fixes `state/paper/<id>`;
+- a host lease (`fleet_owner.json`, #577) in the state root held by another fleet host id, an unreadable lease, or a
+  generic / empty host id (the supervisor would exit 2 mid-soak); a go-live `state/paper` lease of another host is a WARN;
 - any `ARMED` / `*_ARMED` latch file under `state/` (`state/mainnet/ARMED`, `state/carry/ARMED`, …);
-- `state/paper/GLOBAL_HALT` or a plan sleeve's `HALT` file present;
+- `GLOBAL_HALT` or a plan sleeve's `HALT` file present in the state root;
 - the supervisor's `--dry-run-plan` missing / disabling a plan sleeve, enabling an extra one, or reporting
   `fleet_live_armed` / a bot `live_armed_effective` / `allow_live`;
 - less than 1 GiB free disk; Node < 22; missing supervisor entry; missing `mev_bot/node_modules` (Tokyo plans);

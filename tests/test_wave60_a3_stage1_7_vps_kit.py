@@ -130,8 +130,8 @@ def test_bootstrap_structural_safety_invariants():
                "net.ipv4.tcp_fastopen=3", "net.ipv4.tcp_tw_reuse=1", "net.core.rmem_max=16777216",
                "net.core.wmem_max=16777216", "net.core.netdev_max_backlog=16384"):
         assert kv in text, kv
-    # chrony < 5 ms clock gate, never on the kill-switch path
-    assert 'MAX_CLOCK_OFFSET_S="0.005"' in text and "chronyc -n tracking" in text
+    # chrony clock gate (W62: refuse at 50 ms, alarm at 5 ms), never on the kill-switch path
+    assert 'MAX_CLOCK_OFFSET_S="0.050"' in text and 'CLOCK_ALARM_OFFSET_S="0.005"' in text and "chronyc -n tracking" in text
     assert "ExecStartPre=/usr/local/sbin/apex-clock-gate" in text
     assert "apex-mev-fleet.service.d" in text and "apex-telegram-killswitch.service.d" not in text
     # non-root user + root-owned chmod 700 /etc/apex + chmod 600 per-stage stubs

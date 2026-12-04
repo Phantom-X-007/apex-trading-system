@@ -405,7 +405,9 @@ def test_cli_fake_fleet_run_then_evaluate(tmp_path, capsys, monkeypatch):
     code = soak.main(["run", "--plan", "eu-solana", "--fake-fleet", "--duration-s", "10", "--interval-s", "1",
                       "--run-dir", str(run_dir)], env=dict(CLEAN_ENV))
     assert code == soak.EXIT_OK
-    assert (run_dir / "fake_root" / "state" / "paper" / "fleet_supervisor_status.json").exists()
+    # W62 D3: the fleet writes the dedicated soak state root, never <root>/state/paper
+    assert (run_dir / "fake_root" / "state" / "soak" / "stage1" / "paper_state" / "fleet_supervisor_status.json").exists()
+    assert not (run_dir / "fake_root" / "state" / "paper").exists()
     code = soak.main(["evaluate", str(run_dir)])
     assert code == soak.EXIT_OK and "eu-solana" in capsys.readouterr().out
     code = soak.main(["run", "--plan", "eu-solana", "--duration-s", "5", "--interval-s", "10"], env=dict(CLEAN_ENV))
