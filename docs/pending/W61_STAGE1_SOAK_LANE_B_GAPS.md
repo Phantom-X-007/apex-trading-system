@@ -75,7 +75,17 @@ per `state/`. Covering all 14 sleeves takes two Tokyo windows (`tokyo-v25`, `tok
 `merge` reports per-path readiness. If a single window is ever required, the narrowest change is a supervisor flag
 `--soak-disarmed` that waives `exclusiveWith` only when `APEX_FLEET_LIVE_ARMED` is not `"1"` and no bot has `allowLive`.
 
-## G5 — Supervisor counters for soak evidence (priority: low)
+## G5 — Supervisor counters for soak evidence (priority: low) — IMPLEMENTED (W61 B10 PR2)
+
+**Implemented.** Each entry of `bots` in `state/paper/fleet_supervisor_status.json` now also carries (supervisor-process
+lifetime): `first_started_ms` (first successful spawn; `started_ms` keeps its meaning = current child),
+`cumulative_uptime_ms` (completed child runtimes + the running child's age), `restarts_total` (`total_starts - 1`),
+`last_exit_code` (`last_exit.code`, `null` before any exit or on a signal), `deadman_stops_total` (deadman-requested
+stops, counted once per child). **What the soak reader should read:** `cumulative_uptime_ms` delta / window for uptime
+instead of the sample ratio, `restarts_total` delta (or the existing `total_failures`) for the restart gate,
+`deadman_stops_total` delta, `last_exit_code` for the report. `last_state_change_ms` from the proposal is not added.
+
+Original proposal:
 
 **Gap.** The supervisor status exposes `total_failures` and the current heartbeat but no cumulative uptime or deadman-kill
 count, so the soak samples them every 30 s (sample-based uptime).
