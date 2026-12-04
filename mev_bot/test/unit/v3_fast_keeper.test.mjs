@@ -242,7 +242,7 @@ describe("the sealed v2.5 kit stays sealed and self-contained", () => {
     const kit = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..", "..");
     const rootModules = fs.readdirSync(kit).filter((x) => x.endsWith(".mjs"));
     assert.deepEqual(rootModules.filter((f) => !SEALED_FILES.includes(`mev_bot/${f}`)), [], "v3 lives in mev_bot/v3/, never at the sealed root");
-    assert.deepEqual(fs.readdirSync(path.join(kit, "v3")).sort(), ["atom_oev_solver.mjs", "v3_fast_keeper.mjs", "v3_fast_rpc.mjs", "v3_felix_ws_keeper.mjs", "v3_local_sizer.mjs"]);
+    assert.deepEqual(fs.readdirSync(path.join(kit, "v3")).sort(), ["atom_oev_solver.mjs", "deploy_v3_and_atom.mjs", "v3_fast_keeper.mjs", "v3_fast_rpc.mjs", "v3_felix_ws_keeper.mjs", "v3_local_sizer.mjs", "verify_v3_seal.mjs"]);
     for (const f of SEALED_FILES.filter((x) => x.endsWith(".mjs"))) {
       const src = fs.readFileSync(path.join(kit, "..", f), "utf-8");
       assert.doesNotMatch(src, /v3\/v3_|v3_fast_|v3_felix_|v3_local_sizer/, `${f} must not depend on v3`);
