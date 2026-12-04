@@ -12,7 +12,7 @@
 # `fleet-supervisor` from the external root-owned mode-600 /etc/apex/mev-fleet.env (profile "fleet").
 
 # Stage 1: Reproducible Release build of `rust/apex-napi` on Linux x86_64
-FROM --platform=linux/amd64 rust:1.88-slim-bookworm AS rust-builder
+FROM --platform=linux/amd64 rust:1.88-slim-bookworm@sha256:38bc5a86d998772d4aec2348656ed21438d20fcdce2795b56ca434cf21430d89 AS rust-builder
 
 WORKDIR /build
 COPY rust/apex-core ./rust/apex-core
@@ -24,7 +24,7 @@ RUN cargo build --release --locked --manifest-path rust/apex-napi/Cargo.toml \
 # Stage 2: Node.js 22 LTS, the official nodejs.org x64 tarball checked against the SHA-256 that the launch-lock-sealed
 # mev_bot/setup_tokyo_vps.sh pins for the bare-metal VPS. Version and hash are read from that script, never typed here: the images and
 # the VPS run byte-identical Node, and a bump goes through the owner's reseal of the script.
-FROM --platform=linux/amd64 debian:bookworm-slim AS node-runtime
+FROM --platform=linux/amd64 debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS node-runtime
 
 COPY mev_bot/setup_tokyo_vps.sh /tmp/node-pin.sh
 RUN set -eu; \
@@ -71,7 +71,7 @@ deployedBytecodeKeccak: keccak256(c.deployedBytecode), abi: c.abi, bytecode: c.b
 # modules and the eleven bots as committed (tests, env files and keys never enter the build context), mev_bot's production node_modules
 # and artifacts from fleet-build, the Linux addon from rust-builder. No compiler, npm, curl or secret. Made for a read-only root
 # filesystem: at run time only the state/paper mount and the /tmp tmpfs are writable (deploy/compose.yml).
-FROM --platform=linux/amd64 debian:bookworm-slim AS fleet
+FROM --platform=linux/amd64 debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS fleet
 
 ENV NODE_ENV=production \
     APEX_FLEET_LIVE_ARMED=0
@@ -115,7 +115,7 @@ RUN node mev_bot/verify_launch_lock.mjs --require-artifact \
 CMD ["node", "deploy/fleet_supervisor.mjs", "--run"]
 
 # Stage 5: Minimal non-root Python 3.13 + Node 22 production runtime (the default target)
-FROM --platform=linux/amd64 python:3.13-slim AS runtime
+FROM --platform=linux/amd64 python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS runtime
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
