@@ -120,11 +120,14 @@ def test_master_blueprint_12_of_12_active_clmm_live_scanner_and_dynamic_runner(t
         + bp_default["summary"]["live_paper_or_scanner_active"]
         + bp_default["summary"]["dry_run_ready_for_keys"]
     )
-    assert active_total == 12
+    # Wave 57 A3 zero-data honesty (#481): an empty state folder backs no engine, so all 12 report OFFLINE, never "active"
+    assert active_total == 0
+    assert bp_default["summary"]["offline_engines"] == 12
 
     eng5 = next(e for g in bp_default["groups"] for e in g["engines"] if e["id"] == "V4_V5_CLMM_JIT_REFI")
     assert eng5["rank"] == 5
-    assert eng5["status"] == "LIVE_SCANNER_ACTIVE"
+    assert eng5["status"] == "OFFLINE"
+    assert eng5["live_proof"].startswith("NO DATA")
     assert eng5["clmm_scanner_metrics"]["execution_mode"] == "DRY_RUN_PLAN_ONLY"
     assert eng5["clmm_scanner_metrics"]["live_order_capable"] is False
     assert eng5["clmm_scanner_metrics"]["pools_scored"] >= 3
@@ -173,7 +176,8 @@ def test_master_blueprint_12_of_12_active_clmm_live_scanner_and_dynamic_runner(t
     assert "LIVE_ONCHAIN_MEV_SNAPSHOT" in eng5_live["live_proof"]
     eng10_live = next(e for g in bp_live["groups"] for e in g["engines"] if e["id"] == "STACK_OMNI_ALL_PILLARS")
     assert "stack_combo" in eng10_live["name"]
-    assert "stack_combo" in eng10_live["live_proof"]
+    # Wave 53/57: engine 10's proof names the runner only when mainnet is armed; without a live_edge_book snapshot it is honest NO DATA
+    assert eng10_live["status"] == "OFFLINE" and eng10_live["live_proof"].startswith("NO DATA")
     assert "stack_combo" in bp_live["concentrated_launch_calibration"]["allocation_weights"][1]["bucket"]
 
 

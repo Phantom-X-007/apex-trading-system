@@ -1185,6 +1185,8 @@ _CATALOG_ROWS: tuple[CatalogSpec, ...] = (
        "Pure core of the Lane B pair executor that holds Binance spot against a short Hyperliquid perp to collect funding from leveraged longs, behind the owner production gate."),
     _c("carry_exec/executor", "Pair Executor I/O Loop", DESK_CARRY, (_BN, _HL), AC_BASIS, STATUS_HELPER,
        "Journal, replay, reconcile and kill-switch loop around the pure pair engine; catalogued only, never imported here.", helper_role="EXECUTION_PLUMBING"),
+    _c("carry_exec/live_runner", "Pair Executor Stage 2 Runner Daemon", DESK_CARRY, (_BN, _HL), AC_BASIS, STATUS_HELPER,
+       "Disarmed-by-default daemon that wraps the pair executor and engine with run modes, boot reconciliation, the fleet kill switch and status telemetry; it adds no strategy of its own and is never imported here.", helper_role="EXECUTION_PLUMBING"),
     _c("carry_exec/gate", "Pair Executor Production Gate", DESK_CARRY, (_BN, _HL), AC_BASIS, STATUS_HELPER,
        "Declares where the pair executor may send orders and the owner's production gate; catalogued only, never imported here.", helper_role="EXECUTION_PLUMBING"),
     _c("carry_exec/hl_perp", "Pair Executor HL Perp Leg", DESK_CARRY, (_HL,), AC_CRYPTO_PERP, STATUS_HELPER,

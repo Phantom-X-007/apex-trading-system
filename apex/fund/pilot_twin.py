@@ -161,13 +161,18 @@ def mark_other(folder: Path, mids: Dict[str, float]) -> Optional[dict]:
         return None
 
 
-def daily_closes(marks: List[dict], first_day: pd.Timestamp, base: float, now: pd.Timestamp) -> pd.DataFrame:
+def daily_closes(marks: List[dict], first_day: pd.Timestamp, base: Optional[float], now: pd.Timestamp) -> pd.DataFrame:
     """One row per finished UTC day from first_day with a close (the last finite positive mark before its midnight, within
     MARK_MAX_LAG_H): net over the previous close, which is `base` (the starting equity, flat) before the first; span is the
-    days that move covers. Non-finite (NaN/Inf), non-positive, or unparseable-timestamp marks are quarantined before selection."""
-    base_val = _finite_positive(base)
-    if base_val is None:
-        raise ValueError(f"base equity must be finite and positive, got {base!r}")
+    days that move covers. Non-finite (NaN/Inf), non-positive, or unparseable-timestamp marks are quarantined before selection.
+    base=None is the explicit "no starting equity" mode for comparison series (the stack_core paper book, gross): the first close then
+    has net NaN (unscored, never invented). Any other base must be finite and positive or this raises (fail closed)."""
+    if base is None:
+        base_val = float("nan")
+    else:
+        base_val = _finite_positive(base)
+        if base_val is None:
+            raise ValueError(f"base equity must be finite and positive, got {base!r}")
     clean_marks: List[tuple] = []
     for x in marks or ():
         if not isinstance(x, Mapping):
@@ -493,10 +498,10 @@ def summarise(daily: pd.Series, marks: List[dict], trips: List[dict], first: pd.
            "max_dd": round(float((1 - eq / eq.cummax().clip(lower=1.0)).max()), 5) if len(r) else 0.0,
            "trips": sum(1 for t in trips if "at" in t), "sharpe": round(pi.sharpe(r), 3)}
     other = daily_closes([{"at": m["at"], "equity": (m.get("stack_core_paper") or {}).get("equity")} for m in marks if (m.get("stack_core_paper") or {}).get("equity")],
-                         first, float("nan"), now)
-    gross = daily_closes([{"at": m["at"], "equity": m.get("gross")} for m in marks if m.get("gross")], first, float("nan"), now)
+                         first, None, now)
+    gross = daily_closes([{"at": m["at"], "equity": m.get("gross")} for m in marks if m.get("gross")], first, None, now)
     ogross = daily_closes([{"at": m["at"], "equity": (m.get("stack_core_paper") or {}).get("gross")} for m in marks if (m.get("stack_core_paper") or {}).get("gross")],
-                          first, float("nan"), now)
+                          first, None, now)
     if len(other) > 2 and len(r):
         k = (gross["equity"] / ogross["equity"]).shift(1)    # yesterday's gross ratio scales today's return
         o = other["net"].where(other["span"] == 1) * k

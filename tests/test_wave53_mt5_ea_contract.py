@@ -5,6 +5,7 @@ Offline only. The MT5 terminal is a Mt5SimState in memory and the bridge a tmp_p
 and read back by the real transport's lookup(). The static half checks the .mq5 source itself and fails on every guard mutated away."""
 from __future__ import annotations
 
+import ast
 import hashlib
 import inspect
 import json
@@ -749,13 +750,51 @@ def test_every_ack_reads_through_normalize_and_nothing_is_left_half_written(tmp_
 
 # ===================================================================================================== module boundary and docs
 
+def _docstring_nodes(tree: ast.AST) -> set:
+    out = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                out.add(id(first.value))
+    return out
+
+
+def _executable_refs(src: str, needle: str) -> list:
+    """Every import of `needle` and every non-docstring string literal naming it (importlib / __import__ / runpy targets).
+    Prose in comments and docstrings is not a reference: Wave 60 PR-B4's mt5_live_bridge_server.py names the verifier as the EA
+    contract's pin in its module docstring and never imports it."""
+    tree = ast.parse(src)
+    docs = _docstring_nodes(tree)
+    refs = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            refs += [a.name for a in node.names if needle in a.name]
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if needle in mod or any(needle in a.name for a in node.names):
+                refs.append(f"from {mod} import {', '.join(a.name for a in node.names)}")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and needle in node.value and id(node) not in docs:
+            refs.append(node.value[:80])
+    return refs
+
+
 def test_verifier_is_offline_and_never_imported_by_live_code():
     assert V.LIVE_ORDER_CAPABLE is False and T.LIVE_ORDER_CAPABLE is False
     for base in ("apex", "scripts"):
         for p in (ROOT / base).rglob("*.py"):
             if p.name == "mt5_ea_verifier.py":
                 continue
-            assert "mt5_ea_verifier" not in p.read_text(encoding="utf-8", errors="replace"), p
+            src = p.read_text(encoding="utf-8", errors="replace")
+            if "mt5_ea_verifier" not in src:
+                continue
+            assert _executable_refs(src, "mt5_ea_verifier") == [], p
+    # the scan itself still catches every executable form
+    for bad in ("import apex.live.mt5_ea_verifier", "from apex.live import mt5_ea_verifier",
+                "from apex.live.mt5_ea_verifier import main", "importlib.import_module('apex.live.mt5_ea_verifier')",
+                "def f():\n    '''doc'''\n    return __import__('apex.live.mt5_ea_verifier')"):
+        assert _executable_refs(bad, "mt5_ea_verifier"), bad
+    assert _executable_refs('"""names apex/live/mt5_ea_verifier.py"""\n# mt5_ea_verifier\nx = 1\n', "mt5_ea_verifier") == []
 
 
 def test_owner_readme_covers_install_canary_and_halt():

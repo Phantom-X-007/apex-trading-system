@@ -526,6 +526,9 @@ def fast_env(tmp_path, monkeypatch, sample_fresh, sample_next, now_ms):
     return state, calls
 
 
+RUN_REPORT = "fast_public_refresh_status.json"
+
+
 def _snapshot_bytes(state: Path) -> dict[str, bytes]:
     return {p.name: p.read_bytes() for p in state.glob("*.json")}
 
@@ -542,9 +545,13 @@ def test_fast_refresh_updates_the_public_feeds_and_preserves_everything_else(fas
     assert rep["input_mode"] == "live-public" and rep["provenance_updated"] is True and rep["baselines_created"] == []
     assert rep["now_ms"] >= now_ms
     changed = {k for k in after if before.get(k) != after[k]}
-    expected = {f"{n}.json" for n in PUBLIC_FEEDS} | {"venue_measurements.json", "master_couplings.json", "intel_summary.json", B.PROVENANCE_FILE}
+    # Wave 57 A3: every run also persists its own report (fast_public_refresh_status.json), never a feed
+    expected = {f"{n}.json" for n in PUBLIC_FEEDS} | {"venue_measurements.json", "master_couplings.json", "intel_summary.json", B.PROVENANCE_FILE,
+                                                       RUN_REPORT}
     assert changed == expected, sorted(changed ^ expected)
-    assert set(after) - set(before) == {"master_couplings.json"}
+    assert set(after) - set(before) == {"master_couplings.json", RUN_REPORT}
+    status = json.loads(after[RUN_REPORT])
+    assert status["ok"] is True and status["status"] == "OK" and status["feeds_refreshed"] == rep["feeds_refreshed"]
     # everything else is byte-identical: the backtest file, and every offline fixture the sidecar vouches for
     assert after["max_profit_verticals.json"] == before["max_profit_verticals.json"]
     for name, filename in B.SNAPSHOT_FILES.items():
@@ -632,6 +639,10 @@ def test_when_no_public_feed_answers_nothing_is_restamped(fast_env, monkeypatch,
     after = _snapshot_bytes(state)
     assert rep["feeds_refreshed"] == [] and rep["input_mode"] is None and rep["intel_summary_sha12"] is None
     assert {"ops_sentinel", "telemetry_spine", "oev_oracle", "r1_usd_rate_map"} <= set(rep["isolated_errors"])
+    # Wave 57 A3: the run persists its own outage report (a run record, not a feed); every feed file stays byte-identical
+    assert RUN_REPORT not in before
+    status = json.loads(after.pop(RUN_REPORT))
+    assert status["ok"] is False and status["status"] == "TOTAL_OUTAGE" and status["refreshed_count"] == 0
     assert after == before, "an outage must not re-stamp stale data as fresh, nor replace a live venue file with a sample"
 
 
