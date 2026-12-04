@@ -53,11 +53,12 @@ RELAY_ADDR = Account.from_key(RELAY_KEY).address.lower()
 
 EVM_TARGET = "0xaAaAaAaaAaAaAaaAaAAAAAAAAaaaAaAaAaaAaaAa"
 REPAY_SELECTOR = "0x573ade81"
-REDUCTION_ALLOWLIST = [(EVM_TARGET, REPAY_SELECTOR)]                   # W62 C1 (relay I9): reductions proven from the signed bytes
+REDUCTION_TARGETS = {"pools": [EVM_TARGET]}                             # W62 C1 (relay I9): reductions proven from the signed bytes
 
 
 def signed_evm_tx(nonce: int, *, reduction: bool = False) -> str:
-    data = bytes.fromhex(REPAY_SELECTOR[2:]) + bytes(96) if reduction else b""
+    repay = [int("c3" * 20, 16), 1, 2, int(RELAY_ADDR, 16)]                # repay(asset, 1, rateMode 2, onBehalfOf = us)
+    data = bytes.fromhex(REPAY_SELECTOR[2:]) + b"".join(v.to_bytes(32, "big") for v in repay) if reduction else b""
     tx = {"type": 2, "chainId": 1, "nonce": nonce, "gas": 200_000, "to": EVM_TARGET, "value": 0,
           "data": data, "maxFeePerGas": 30 * 10 ** 9, "maxPriorityFeePerGas": 10 ** 9}
     return "0x" + Account.sign_transaction(tx, RELAY_KEY).raw_transaction.hex().removeprefix("0x")
@@ -373,7 +374,7 @@ def wire(tmp_path, env, *, mode=W.MODE_LIVE_MAINNET_CANARY, unwind=True, policy=
     fx.evm_t = R.EvmPrivateRelayTransport(chain="ethereum", relay_url=FLASHBOTS, balance_rpc_url=EVM_RPC, sender_address=RELAY_ADDR,
                                           min_gas_balance_wei=10 ** 17, balance_rpc_allowed_hosts=[EVM_RPC_HOST],
                                           auth_signer=lambda body: FB_SIG, env=env, allow_network=True, poster=fx.evm,
-                                          reduction_allowlist=REDUCTION_ALLOWLIST)
+                                          reduction_targets=REDUCTION_TARGETS)
     fx.jito = FakeRelay(JITO_OK)
     fx.jito_t = R.SolanaJitoBundleTransport(block_engine_url=JITO_FRA, simulation_rpc_url=SOL_RPC, simulation_allowed_hosts=[SOL_RPC_HOST],
                                             fee_payer=FEE_PAYER, max_tip_lamports=100_000, min_balance_lamports=5_000_000, env=env,
@@ -1300,7 +1301,7 @@ class _Rail:
 def _evm(env=None, poster=None, allow_network=False, **kw):
     params = dict(chain="ethereum", relay_url=FLASHBOTS, balance_rpc_url=EVM_RPC, sender_address=RELAY_ADDR, min_gas_balance_wei=10 ** 17,
                   balance_rpc_allowed_hosts=[EVM_RPC_HOST], auth_signer=lambda body: FB_SIG, env={} if env is None else env,
-                  allow_network=allow_network, poster=poster, reduction_allowlist=REDUCTION_ALLOWLIST)
+                  allow_network=allow_network, poster=poster, reduction_targets=REDUCTION_TARGETS)
     params.update(kw)
     return R.EvmPrivateRelayTransport(**params)
 

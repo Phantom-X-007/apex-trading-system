@@ -25,14 +25,16 @@ from tests.test_wave60_b2_multibuilder_and_v3_deploy import BUILDERS, HostRelay,
 FEES = 10 ** 15                       # simulated gasFees in the EVM fixtures (GAS_FEES_WEI)
 EVM_FLOOR = 10 ** 17                  # min_gas_balance_wei in the evm() / evm_fanout() fixtures
 REDUCE_TARGET = "0xaAaAaAaaAaAaAaaAaAAAAAAAAaaaAaAaAaaAaaAa"
-REDUCE_SELECTOR = "0x573ade81"        # e.g. Aave repay(address,uint256,uint256,address)
-REDUCTION_ALLOWLIST = [(REDUCE_TARGET, REDUCE_SELECTOR)]
+REDUCE_SELECTOR = "0x573ade81"        # Aave repay(address,uint256,uint256,address)
+REDUCTION_TARGETS = {"pools": [REDUCE_TARGET]}   # W62 C1: the relay proves the repay from its bytes against these pools (I9)
+_ME = Account.from_key(SENDER_KEY).address.lower()
 
 
 def reduction_tx(nonce=0):
-    """A signed tx of ours calling the allowlisted (to, selector): a PROVEN reduction (I9)."""
+    """A signed tx of ours: repay(asset, 1, 2, onBehalfOf=us) to a reduction-target pool, a PROVEN reduction (I9)."""
+    args = b"".join(int(v, 16).to_bytes(32, "big") if isinstance(v, str) else v.to_bytes(32, "big") for v in ("0x" + "c3" * 20, 1, 2, _ME))
     tx = {"type": 2, "chainId": 1, "nonce": nonce, "gas": 200_000, "to": REDUCE_TARGET, "value": 0,
-          "data": bytes.fromhex(REDUCE_SELECTOR[2:]) + bytes(96), "maxFeePerGas": 30 * 10 ** 9, "maxPriorityFeePerGas": 10 ** 9}
+          "data": bytes.fromhex(REDUCE_SELECTOR[2:]) + args, "maxFeePerGas": 30 * 10 ** 9, "maxPriorityFeePerGas": 10 ** 9}
     return "0x" + Account.sign_transaction(tx, SENDER_KEY).raw_transaction.hex().removeprefix("0x")
 
 
@@ -62,7 +64,7 @@ BALANCE_FAILURES = _balance_failures()
 
 def _evm_ready(answers):
     relay = FakeRelay(answers)
-    t = evm(env=EVM_ARMED, poster=relay, allow_network=True, reduction_allowlist=REDUCTION_ALLOWLIST)
+    t = evm(env=EVM_ARMED, poster=relay, allow_network=True, reduction_targets=REDUCTION_TARGETS)
     b = t.build_bundle([TX_1559], target_block=100, min_timestamp=0, max_timestamp=60)
     assert t.simulate(b.bundle_id).status == "SIMULATED_OK"
     return relay, t, b
@@ -190,7 +192,7 @@ def _fan_ready(tmp_path, balance_answer):
     answers = evm_answers()
     answers["eth_getBalance"] = balance_answer
     relay = HostRelay(answers)
-    fan = evm_fanout(relay, tmp_path, reduction_allowlist=REDUCTION_ALLOWLIST)
+    fan = evm_fanout(relay, tmp_path, reduction_targets=REDUCTION_TARGETS)
     b = fan.build_bundle([TX_1559], target_block=20_000_000, min_timestamp=0, max_timestamp=60)
     assert fan.simulate(b.bundle_id).status == "SIMULATED_OK"
     return relay, fan, b

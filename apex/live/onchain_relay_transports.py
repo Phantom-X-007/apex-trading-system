@@ -40,8 +40,21 @@ INVARIANTS
   I9  risk_reducing=True is only a CLAIM; the reduction waiver needs PROOF (W62 C1). A PROVEN reduction (an unwind) skips arming and
       the halt latch and needs only allow_network=True; it never skips the simulation gate, the never-resend rule (I3), the preflight
       (auth signer) or the public-mempool block (I5). Proof:
-        EVM            from the signed bytes: every tx is ours (I11 sender recovery), is not a 7702 tx, and its (to, 4-byte selector)
-                       is on the owner-configured `reduction_allowlist` (constructor; default EMPTY, so nothing is proven).
+        EVM            from the signed bytes (evm_reduction_problem): every tx is ours (I11 sender recovery), not a 7702 tx, value 0,
+                       not a wrapper (multicall / aggregate) and each call matches a built-in rule WITH argument checks against the
+                       `reduction_targets` the transport is constructed with (pools, position_managers, optional tokens):
+                         Aave v3 / HyperLend repay(asset, amount, rateMode, onBehalfOf)   to in pools, onBehalfOf == sender
+                         Aave v3 / HyperLend withdraw(asset, amount, to)                  to-contract in pools, to == sender
+                         Morpho Blue repay(params, assets, shares, onBehalf, data)       to in pools, onBehalf == sender, data empty
+                         Morpho Blue withdrawCollateral(params, assets, onBehalf, recv)  to in pools, onBehalf == recv == sender
+                         Uniswap v3 NPM decreaseLiquidity(params)                       to in position_managers
+                         Uniswap v3 NPM collect(params)                                 to in position_managers, recipient == sender
+                         ERC-20 approve(spender, amount)   spender in pools | position_managers, amount < 2**255, a LATER call
+                                                           in the same bundle goes to that spender (token in tokens when set)
+                       or its (to, selector) is on the owner's optional `reduction_allowlist` EXTRA (still: ours, value 0, no 7702;
+                       a wrapper or a selector with a built-in rule above is refused on the allowlist, so its argument checks
+                       can never be skipped). Default: no targets and no allowlist, so nothing is proven until the owner's code
+                       passes the contracts its executor uses (DefiClmmYieldLiveExecutor refuses to boot otherwise).
         Solana / Sui   bytes not decoded here: a ReductionProof minted for THIS bundle_id by the transport's one-time minter
                        (claim_reduction_minter(), handed to the risk module / executor that owns the unwind path). The proof is an
                        HMAC of the bundle_id under a per-transport secret made at construction: never valid for another bundle or
@@ -591,6 +604,9 @@ class _Record:
     remote_cancel_acked: bool = False                      # the venue acknowledged a remote cancel
 
 
+_MINTER_CLAIM_LOCK = threading.Lock()
+
+
 def _reduction_tag(key: bytes, bundle_id: str) -> bytes:
     return hmac.new(key, b"apex-relay-reduction-proof\x00" + bundle_id.encode("utf-8"), hashlib.sha256).digest()
 
@@ -801,8 +817,8 @@ class _RelayTransportBase:
     def claim_reduction_minter(self) -> ReductionProofMinter:
         """The one ReductionProof minter of this transport, handed out ONCE (to the risk module / executor that owns the unwind)."""
         if self.REDUCTION_PROOF_FROM_BYTES:
-            raise TransportBlocked("REDUCTION_PROOF_FROM_BYTES", "EVM reductions are proven by the owner's reduction_allowlist")
-        with self._lock:
+            raise TransportBlocked("REDUCTION_PROOF_FROM_BYTES", "EVM reductions are proven from the signed bytes")
+        with _MINTER_CLAIM_LOCK:                            # one lock for every claim: a fanout claims all its legs or none
             if self._reduction_minter_claimed:
                 raise TransportBlocked("REDUCTION_MINTER_ALREADY_CLAIMED")
             self._reduction_minter_claimed = True
@@ -1165,12 +1181,27 @@ def evm_tx_sender_and_touched(raw: str) -> Tuple[Optional[str], frozenset]:
 
 
 MAX_REDUCTION_ALLOWLIST = 64
+MAX_REDUCTION_TARGETS = 64                       # per kind
+REDUCTION_TARGET_KINDS = ("pools", "position_managers", "tokens")
 _EVM_SELECTOR_RE = re.compile(r"0x[0-9a-fA-F]{8}")
+_APPROVAL_CEILING = 2 ** 255                     # an approval at / above this is "infinite": never part of a proven reduction
+SEL_REDUCE_APPROVE = "0x095ea7b3"                # approve(address,uint256)
+SEL_AAVE_REPAY = "0x573ade81"                    # repay(address,uint256,uint256,address)
+SEL_AAVE_WITHDRAW = "0x69328dec"                 # withdraw(address,uint256,address)
+SEL_MORPHO_REPAY = "0x20b76e81"                  # repay((address,address,address,address,uint256),uint256,uint256,address,bytes)
+SEL_MORPHO_WITHDRAW_COLLATERAL = "0x8720316d"    # withdrawCollateral((address,address,address,address,uint256),uint256,address,address)
+SEL_NPM_DECREASE_LIQUIDITY = "0x0c49ccbe"        # decreaseLiquidity((uint256,uint128,uint256,uint256,uint256))
+SEL_NPM_COLLECT = "0xfc6f7865"                   # collect((uint256,address,uint128,uint128))
+RULED_SELECTORS = frozenset({SEL_REDUCE_APPROVE, SEL_AAVE_REPAY, SEL_AAVE_WITHDRAW, SEL_MORPHO_REPAY, SEL_MORPHO_WITHDRAW_COLLATERAL,
+                             SEL_NPM_DECREASE_LIQUIDITY, SEL_NPM_COLLECT})   # argument checks are mandatory: never on the allowlist
+# wrappers execute calldata this module does not read: never proven, refused on the owner allowlist too
+WRAPPER_SELECTORS = frozenset({"0xac9650d8", "0x5ae401dc", "0x1f0464d1", "0x252dba42", "0x82ad56cb", "0x174dea71", "0x399542e9",
+                               "0xbce38bd7", "0xc3077fa9"})
 
 
-def evm_tx_call(raw: str) -> Optional[Tuple[str, str]]:
-    """(lowercase `to`, lowercase 4-byte selector) of a signed legacy / 2930 / 1559 tx, or None: a contract creation, calldata under
-    4 bytes, a 7702 tx (it rewrites our account's code: never a proven reduction) or anything unreadable."""
+def evm_tx_fields(raw: str) -> Optional[Tuple[str, int, bytes]]:
+    """(lowercase `to`, value wei, calldata) of a signed legacy / 2930 / 1559 tx, or None: a contract creation, a 7702 tx (it
+    rewrites our account's code: never a proven reduction) or anything unreadable."""
     try:
         import rlp                                       # lazy, as in evm_tx_sender_and_touched
         data = bytes.fromhex(raw[2:])
@@ -1185,23 +1216,109 @@ def evm_tx_call(raw: str) -> Optional[Tuple[str, str]]:
                 return None
         else:
             return None
-        to, calldata = _addr20(items[to_i]), items[to_i + 2]   # [.., to, value, data, ..] in every listed type
-        if to is None or not isinstance(calldata, bytes) or len(calldata) < 4:
+        to, value, calldata = _addr20(items[to_i]), items[to_i + 1], items[to_i + 2]   # [.., to, value, data, ..] in each type
+        if to is None or not isinstance(value, bytes) or not isinstance(calldata, bytes):
             return None
-        return to, "0x" + calldata[:4].hex()
+        return to, int.from_bytes(value, "big"), calldata
     except Exception:
         return None
+
+
+def evm_tx_call(raw: str) -> Optional[Tuple[str, str]]:
+    """(lowercase `to`, 4-byte selector) of a signed legacy / 2930 / 1559 tx with calldata of at least 4 bytes, else None."""
+    f = evm_tx_fields(raw)
+    return (f[0], "0x" + f[2][:4].hex()) if f is not None and len(f[2]) >= 4 else None
+
+
+def _abi_words(data: bytes, n: int) -> Optional[List[int]]:
+    body = data[4:]
+    if len(body) != 32 * n:                          # exact static length: no trailing bytes a contract might read
+        return None
+    return [int.from_bytes(body[i:i + 32], "big") for i in range(0, len(body), 32)]
+
+
+def _abi_addr(word: int) -> Optional[str]:
+    return "0x%040x" % word if 0 < word < 2 ** 160 else None
+
+
+def _reduction_rule(i: int, calls: Sequence[Tuple[str, int, bytes]], sender: str, targets: Mapping[str, frozenset]) -> bool:
+    to, _value, data = calls[i]
+    sel = "0x" + data[:4].hex()
+    pools, npms, tokens = targets["pools"], targets["position_managers"], targets["tokens"]
+    if sel == SEL_AAVE_REPAY:
+        w = _abi_words(data, 4)
+        return w is not None and to in pools and _abi_addr(w[0]) is not None and _abi_addr(w[3]) == sender
+    if sel == SEL_AAVE_WITHDRAW:
+        w = _abi_words(data, 3)
+        return w is not None and to in pools and _abi_addr(w[0]) is not None and _abi_addr(w[2]) == sender
+    if sel == SEL_MORPHO_REPAY:                      # 5-word params, assets, shares, onBehalf, offset(data) = 9 words, len 0
+        w = _abi_words(data, 10)
+        return w is not None and to in pools and _abi_addr(w[7]) == sender and w[8] == 9 * 32 and w[9] == 0
+    if sel == SEL_MORPHO_WITHDRAW_COLLATERAL:
+        w = _abi_words(data, 8)
+        return w is not None and to in pools and _abi_addr(w[6]) == sender and _abi_addr(w[7]) == sender
+    if sel == SEL_NPM_DECREASE_LIQUIDITY:
+        w = _abi_words(data, 5)
+        return w is not None and to in npms and w[1] < 2 ** 128
+    if sel == SEL_NPM_COLLECT:
+        w = _abi_words(data, 4)
+        return w is not None and to in npms and _abi_addr(w[1]) == sender
+    if sel == SEL_REDUCE_APPROVE:
+        w = _abi_words(data, 2)
+        spender = _abi_addr(w[0]) if w is not None else None
+        return (w is not None and spender in (pools | npms) and w[1] < _APPROVAL_CEILING and (not tokens or to in tokens)
+                and any(c[0] == spender for c in calls[i + 1:]))
+    return False
+
+
+def evm_reduction_problem(calls: Sequence[Tuple[str, int, bytes]], sender: str, targets: Mapping[str, frozenset],
+                          allowlist: frozenset = frozenset()) -> Optional[str]:
+    """I9: None when every (to, value, calldata) call is a PROVEN reduction for `sender` (rules above, or the owner's allowlist extra),
+    else the first reason. Pure; the caller has already checked that every tx is ours and not 7702."""
+    if not calls:
+        return "NO_CALLS"
+    for i, (to, value, data) in enumerate(calls):
+        if value != 0:
+            return f"VALUE_NOT_ZERO:{i}"
+        if len(data) < 4:
+            return f"NO_CALLDATA:{i}"
+        sel = "0x" + data[:4].hex()
+        if sel in WRAPPER_SELECTORS:
+            return f"WRAPPER_SELECTOR:{i}"
+        if not _reduction_rule(i, calls, sender, targets) and (to, sel) not in allowlist:
+            return f"NOT_A_PROVEN_REDUCTION:{i}:{sel}"
+    return None
+
+
+def _reduction_targets(value: Any) -> Dict[str, frozenset]:
+    if value is None:
+        return {k: frozenset() for k in REDUCTION_TARGET_KINDS}
+    if not isinstance(value, Mapping) or not set(value) <= set(REDUCTION_TARGET_KINDS):
+        raise TransportBlocked("REDUCTION_TARGETS_INVALID", f"a mapping with keys {', '.join(REDUCTION_TARGET_KINDS)}")
+    out = {}
+    for kind in REDUCTION_TARGET_KINDS:
+        addrs = value.get(kind, ())
+        if isinstance(addrs, (str, bytes)) or not isinstance(addrs, (list, tuple, set, frozenset)) \
+                or len(addrs) > MAX_REDUCTION_TARGETS:
+            raise TransportBlocked("REDUCTION_TARGETS_INVALID", f"{kind}: a sequence of at most {MAX_REDUCTION_TARGETS} addresses")
+        if any(not isinstance(a, str) or not _EVM_ADDR_RE.fullmatch(a) or int(a, 16) == 0 for a in addrs):
+            raise TransportBlocked("REDUCTION_TARGETS_INVALID", f"{kind}: entries are non-zero 0x + 40 hex addresses")
+        out[kind] = frozenset(a.lower() for a in addrs)
+    return out
 
 
 def _reduction_allowlist(values: Any) -> frozenset:
     if values is None:
         return frozenset()
-    if isinstance(values, (str, bytes)) or not isinstance(values, (list, tuple, set, frozenset))             or len(values) > MAX_REDUCTION_ALLOWLIST:
+    if isinstance(values, (str, bytes)) or not isinstance(values, (list, tuple, set, frozenset)) \
+            or len(values) > MAX_REDUCTION_ALLOWLIST:
         raise TransportBlocked("REDUCTION_ALLOWLIST_INVALID", f"a sequence of at most {MAX_REDUCTION_ALLOWLIST} (to, selector) pairs")
     out = set()
     for v in values:
-        if not isinstance(v, (tuple, list)) or len(v) != 2 or not isinstance(v[0], str) or not _EVM_ADDR_RE.fullmatch(v[0])                 or not isinstance(v[1], str) or not _EVM_SELECTOR_RE.fullmatch(v[1]):
-            raise TransportBlocked("REDUCTION_ALLOWLIST_INVALID", "entries are (0x + 40 hex address, 0x + 8 hex selector)")
+        if not isinstance(v, (tuple, list)) or len(v) != 2 or not isinstance(v[0], str) or not _EVM_ADDR_RE.fullmatch(v[0]) \
+                or not isinstance(v[1], str) or not _EVM_SELECTOR_RE.fullmatch(v[1])                 or v[1].lower() in WRAPPER_SELECTORS | RULED_SELECTORS:
+            raise TransportBlocked("REDUCTION_ALLOWLIST_INVALID", "entries are (0x + 40 hex address, 0x + 8 hex selector): not a "
+                                   "wrapper, not a selector with a built-in rule (use reduction_targets)")
         out.add((v[0].lower(), v[1].lower()))
     return frozenset(out)
 
@@ -1222,7 +1339,7 @@ class EvmBundle:
     min_timestamp: int
     max_timestamp: int
     replacement_uuid: str
-    reduction_proven: bool = False                       # I9: every tx ours and on the owner's reduction_allowlist
+    reduction_proven: bool = False                       # I9: every tx ours, not 7702, and a proven reduction call
 
 
 class EvmPrivateRelayTransport(_RelayTransportBase):
@@ -1241,7 +1358,8 @@ class EvmPrivateRelayTransport(_RelayTransportBase):
                  cancel_style: str = "eth_cancelBundle", env: Optional[Mapping[str, str]] = None, allow_network: bool = False,
                  poster: Optional[Poster] = None, timeout_s: int = DEFAULT_TIMEOUT_S,
                  test_allow_private_hosts: bool = False, foreign_signer_allowlist: Optional[Sequence[str]] = None,
-                 reduction_allowlist: Optional[Sequence[Tuple[str, str]]] = None) -> None:
+                 reduction_allowlist: Optional[Sequence[Tuple[str, str]]] = None,
+                 reduction_targets: Optional[Mapping[str, Sequence[str]]] = None) -> None:
         if broadcast_mode != "private_relay":
             raise TransportBlocked("PUBLIC_MEMPOOL_FORBIDDEN", f"broadcast_mode={_clean_text(broadcast_mode)}")
         super().__init__(env=env, allow_network=allow_network, poster=poster, timeout_s=timeout_s,
@@ -1263,7 +1381,8 @@ class EvmPrivateRelayTransport(_RelayTransportBase):
                                               allow_private_for_tests=self._test_private)
         self.sender_address = sender_address.lower()
         self.foreign_signer_allowlist = _signer_allowlist(foreign_signer_allowlist, _evm_signer)     # I11, owner-configured
-        self.reduction_allowlist = _reduction_allowlist(reduction_allowlist)                       # I9, owner-configured
+        self.reduction_allowlist = _reduction_allowlist(reduction_allowlist)                       # I9, owner's optional extra
+        self.reduction_targets = _reduction_targets(reduction_targets)                             # I9, the executor's contracts
         self.min_gas_balance_wei = strict_decimal(min_gas_balance_wei, "min_gas_balance_wei", integral=True,
                                                   min_value=Decimal(0))
         self._auth_signer = auth_signer
@@ -1303,11 +1422,29 @@ class EvmPrivateRelayTransport(_RelayTransportBase):
             raise TransportBlocked("EVM_TIMESTAMP_WINDOW_INVALID", f"need min <= max and window <= {EVM_MAX_WINDOW_S}s")
         bid = _bundle_id("evm_bundle", {"chain_id": self.chain_id, "txs": list(txs), "block": block, "min_ts": lo, "max_ts": hi})
         ruuid = str(uuid.UUID(bytes=hashlib.sha256(bid.encode("ascii")).digest()[:16], version=4))
-        proven = bool(self.reduction_allowlist) and all(leg[0] == LEG_OURS for leg in legs)             and all(evm_tx_call(t) in self.reduction_allowlist for t in txs)                    # I9: proof from the bytes
+        fields = [evm_tx_fields(t) for t in txs]                                                   # I9: proof from the bytes
+        proven = all(leg[0] == LEG_OURS for leg in legs) and all(f is not None for f in fields) \
+            and evm_reduction_problem(fields, self.sender_address, self.reduction_targets, self.reduction_allowlist) is None
         return self._register(bid, EvmBundle(bid, self.chain, self.chain_id, txs, block, lo, hi, ruuid, proven))
 
     def _bytes_prove_reduction(self, rec: _Record) -> bool:
         return getattr(rec.bundle, "reduction_proven", False) is True
+
+    def reduction_problem(self, calls: Sequence[Tuple[str, int, str]]) -> Optional[str]:
+        """Boot self-check (I9): None when unsigned (to, value_wei, 0x calldata) calls signed by sender_address would be a PROVEN
+        reduction here, else the reason. Never raises."""
+        try:
+            parsed = [(to.lower(), value, bytes.fromhex(data[2:])) for to, value, data in calls
+                      if isinstance(to, str) and _EVM_ADDR_RE.fullmatch(to) and type(value) is int
+                      and isinstance(data, str) and data[:2] == "0x"]
+            if len(parsed) != len(calls):
+                return "CALL_MALFORMED"
+            return evm_reduction_problem(parsed, self.sender_address, self.reduction_targets, self.reduction_allowlist)
+        except Exception as exc:
+            return f"CALL_MALFORMED:{type(exc).__name__}"
+
+    def can_prove_reduction(self, calls: Sequence[Tuple[str, int, str]]) -> bool:
+        return self.reduction_problem(calls) is None
 
     def _simulation(self, rec: _Record) -> Tuple[RelayEndpoint, Dict[str, Any]]:
         b: EvmBundle = rec.bundle
@@ -1908,16 +2045,16 @@ class MultiBuilderRelayFanout:
                 raise TransportBlocked("FANOUT_MIXED_CHAINS", "every EVM builder must target the same chain")
             if len({t.sender_address.lower() for t in transports}) != 1:
                 raise TransportBlocked("FANOUT_MIXED_SENDERS", "every EVM builder must share one sender_address")
+            if len({(t.reduction_allowlist, tuple(sorted(t.reduction_targets.items()))) for t in transports}) != 1:
+                raise TransportBlocked("FANOUT_MIXED_REDUCTION_RULES", "every builder must share one reduction_allowlist / targets (I9)")
         elif family is SolanaJitoBundleTransport:
             if len({t.fee_payer for t in transports}) != 1:
                 raise TransportBlocked("FANOUT_MIXED_SENDERS", "every Jito builder must share one fee_payer")
-        if len({getattr(t, "foreign_signer_allowlist", frozenset()) for t in transports}) != 1:
-            raise TransportBlocked("FANOUT_MIXED_SENDERS", "every builder must share one foreign_signer_allowlist (I11)")
-        if len({getattr(t, "reduction_allowlist", frozenset()) for t in transports}) != 1:
-            raise TransportBlocked("FANOUT_MIXED_REDUCTION_ALLOWLIST", "every builder must share one reduction_allowlist (I9)")
         elif family is SuiPtbTransport:
             if len({t.sender.lower() for t in transports}) != 1:
                 raise TransportBlocked("FANOUT_MIXED_SENDERS", "every Sui builder must share one sender")
+        if len({getattr(t, "foreign_signer_allowlist", frozenset()) for t in transports}) != 1:
+            raise TransportBlocked("FANOUT_MIXED_SENDERS", "every builder must share one foreign_signer_allowlist (I11)")
         hosts = [_send_host(t) for t in transports]
         if len(set(hosts)) != len(hosts):
             raise TransportBlocked("FANOUT_DUPLICATE_HOST", "two builders post to the same relay host")
@@ -1978,7 +2115,8 @@ class MultiBuilderRelayFanout:
                               max_workers: Optional[int] = None, global_halt_path: Optional[str] = None,
                               fanout_timeout_s: Optional[Any] = None,
                               foreign_signer_allowlist: Optional[Sequence[str]] = None,
-                              reduction_allowlist: Optional[Sequence[Tuple[str, str]]] = None) -> "MultiBuilderRelayFanout":
+                              reduction_allowlist: Optional[Sequence[Tuple[str, str]]] = None,
+                              reduction_targets: Optional[Mapping[str, Sequence[str]]] = None) -> "MultiBuilderRelayFanout":
         """Flashbots + Titan + beaverbuild + BuilderNet (or a subset / owner-allowlisted custom HTTPS relays) on Ethereum mainnet."""
         chosen = dict(ETHEREUM_BUILDER_RELAYS if builders is None else builders)
         allowed = ETHEREUM_BUILDER_HOSTS | _hosts(extra_allowed_hosts, "extra_allowed_hosts")
@@ -1993,7 +2131,8 @@ class MultiBuilderRelayFanout:
                 min_gas_balance_wei=min_gas_balance_wei, auth_signer=auth_signer,
                 cancel_style=BUILDER_CANCEL_STYLES.get(name, "eth_cancelBundle"), env=env, allow_network=allow_network,
                 poster=poster, timeout_s=timeout_s, test_allow_private_hosts=test_allow_private_hosts,
-                foreign_signer_allowlist=foreign_signer_allowlist, reduction_allowlist=reduction_allowlist)))
+                foreign_signer_allowlist=foreign_signer_allowlist, reduction_allowlist=reduction_allowlist,
+                reduction_targets=reduction_targets)))
         return cls(legs, simulation_mode=simulation_mode, max_workers=max_workers, global_halt_path=global_halt_path,
                    fanout_timeout_s=fanout_timeout_s)
 
@@ -2071,13 +2210,25 @@ class MultiBuilderRelayFanout:
         """One minter holding every leg's proof key (Jito / Sui), handed out once per leg (I9). Claims all legs or none."""
         legs = [self._transports[n] for n in self._names]
         if any(t.REDUCTION_PROOF_FROM_BYTES for t in legs):
-            raise TransportBlocked("REDUCTION_PROOF_FROM_BYTES", "EVM reductions are proven by the owner's reduction_allowlist")
-        if any(t._reduction_minter_claimed for t in legs):
-            raise TransportBlocked("REDUCTION_MINTER_ALREADY_CLAIMED")
-        keys: Dict[str, bytes] = {}
-        for t in legs:
-            keys.update(t.claim_reduction_minter()._keys)
-        return ReductionProofMinter(keys)
+            raise TransportBlocked("REDUCTION_PROOF_FROM_BYTES", "EVM reductions are proven from the signed bytes")
+        with _MINTER_CLAIM_LOCK:                            # atomic across legs: all or none
+            if any(t._reduction_minter_claimed for t in legs):
+                raise TransportBlocked("REDUCTION_MINTER_ALREADY_CLAIMED")
+            for t in legs:
+                t._reduction_minter_claimed = True
+        return ReductionProofMinter({t._reduction_key_id: t._reduction_secret for t in legs})
+
+    def reduction_problem(self, calls: Sequence[Tuple[str, int, str]]) -> Optional[str]:
+        """EVM boot self-check (I9) on every leg: None when the calls would be a proven reduction on all of them."""
+        for n in self._names:
+            t = self._transports[n]
+            why = t.reduction_problem(calls) if callable(getattr(t, "reduction_problem", None)) else "NO_BYTE_PROOF"
+            if why is not None:
+                return f"{n}:{why}"
+        return None
+
+    def can_prove_reduction(self, calls: Sequence[Tuple[str, int, str]]) -> bool:
+        return self.reduction_problem(calls) is None
 
     def _proven(self, bundle_id: Any, risk_reducing: Any, reduction_proof: Any) -> bool:
         if risk_reducing is not True and risk_reducing is not False:

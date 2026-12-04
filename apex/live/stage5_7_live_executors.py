@@ -82,7 +82,10 @@ INVARIANTS
      own edge gates would pass; leg 2 never exceeds what leg 1 filled;
   I5 a Stage 7 opening is broadcast only after a passing eth_call simulation of exactly the bundle being sent;
   I6 an approve / increaseAllowance of MAX_UINT256 (or any amount >= 2**255) and any non-mainnet chain id are never signed or sent;
-  I7 flatten_all / check_and_deleverage are never blocked by arming, HALT or stale data.
+  I7 flatten_all / check_and_deleverage are never blocked by arming, HALT or stale data. Stage 7: the relay waives its own arming
+     and halt latch only for a reduction it PROVES from the signed bytes (relay I9, W62 C1), so the executor refuses to boot
+     (ExecutorConfigError) unless its relay proves the repay / withdraw / LP-unwind shapes for every pool and position manager
+     the executor is configured with (the rail's contract_allowlist, else the relay's own reduction_targets).
 
 FAILURE MODES
   crash mid-workflow   every leg's id is deterministic (rail cloid from cycle + tag; Stage 7 cloid from intent_key): the next pass rebuilds
@@ -1571,9 +1574,7 @@ class DefiClmmYieldLiveExecutor:
             raise ExecutorConfigError("chain_probe must be callable or None")
         self._chain_probe = chain_probe
         self._bridge = _RelayBridge(self)
-        if isinstance(rail.transport, defi.DisarmedNoopTransport):
-            rail.transport = self._bridge
-        else:
+        if not isinstance(rail.transport, defi.DisarmedNoopTransport):
             raise ExecutorConfigError("the rail already sends through another transport")
         self.rail = rail
         self.relay = relay
@@ -1598,10 +1599,47 @@ class DefiClmmYieldLiveExecutor:
         owner = owner if owner is not None else getattr(relay, "sender_address", None)
         self.signer_address: Optional[str] = (owner.lower() if isinstance(owner, str) and _ADDR_RE.fullmatch(owner)
                                               and int(owner, 16) != 0 else None)
+        self._reduction_self_check(rail, relay)
+        rail.transport = self._bridge                             # bound only once every boot check passed
         self._lock = threading.RLock()
         self._jobs: Dict[str, Tuple[Tuple[EvmTx, ...], BundleWindow, str]] = {}
         self._halted = False
         _attach_status(self, "DEFI_YIELD_ACTIVE_CLMM_LP", status_path)
+
+    def _reduction_self_check(self, rail: defi.DefiYieldClmmRail, relay: Any) -> None:
+        """Boot check (I7): the HF watchdog halts the relay before it deleverages, so the relay must PROVE the deleverage from its
+        bytes (relay I9). Sample repay / withdraw / LP-unwind calls for every configured pool and position manager must pass
+        relay.reduction_problem; a gap fails here, never during an emergency."""
+        problem = getattr(relay, "reduction_problem", None)
+        if not callable(problem):
+            raise ExecutorConfigError("relay cannot prove a reduction from the bytes (I9): an HF deleverage would be refused")
+        me = self.signer_address
+        if me is None or str(getattr(relay, "sender_address", "")).lower() != me:
+            raise ExecutorConfigError("signer_address must equal the relay sender_address: other legs are never a proven reduction")
+        pinned = getattr(rail, "_allow", {}) or {}
+        targets = getattr(relay, "reduction_targets", None) or {}
+        pools = {a for p in EVM_PROTOCOLS - EVM_CLMM_PROTOCOLS for a in pinned.get(p, ())} or set(targets.get("pools", ()))
+        npms = {a for p in EVM_CLMM_PROTOCOLS for a in pinned.get(p, ())} or set(targets.get("position_managers", ()))
+        if not pools and not npms:
+            raise ExecutorConfigError("no pool / position manager configured: the relay could never prove a deleverage")
+        word = lambda v: format(v, "064x")                                            # noqa: E731
+        addr = lambda a: word(int(a, 16))                                             # noqa: E731
+        token = min(targets.get("tokens", ()) or ("0x" + "00" * 19 + "01",))
+        samples = []
+        for pool in sorted(pools):
+            samples.append((pool, [(token, 0, SEL_APPROVE + addr(pool) + word(1)),
+                                   (pool, 0, "0x573ade81" + addr(token) + word(1) + word(2) + addr(me))]))   # repay(.., onBehalfOf=me)
+            samples.append((pool, [(pool, 0, "0x69328dec" + addr(token) + word(1) + addr(me))]))           # withdraw(.., to=me)
+        for npm in sorted(npms):
+            samples.append((npm, [(npm, 0, SEL_DECREASE_LIQUIDITY + word(1) + word(1) + word(0) + word(0) + word(2 ** 32)),
+                                  (npm, 0, SEL_COLLECT + word(1) + addr(me) + word(MAX_UINT128) + word(MAX_UINT128))]))
+        for contract, calls in samples:
+            try:
+                why = problem(calls)
+            except Exception as e:
+                why = f"RAISED:{type(e).__name__}"
+            if why is not None:
+                raise ExecutorConfigError(f"relay cannot prove the deleverage for {contract}: {str(why)[:80]}")
 
     # -- state
     def armed(self) -> bool:
