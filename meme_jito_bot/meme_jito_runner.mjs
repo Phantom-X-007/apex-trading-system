@@ -14,6 +14,7 @@ import {
   bundlerOverhang, exitTriggers, fastShield, fastShieldGate, memeShieldBitmaskInputs, washVolumeRadar,
 } from './fast_shield.mjs';
 import { evalMemeShieldBitmask, loadNativeShieldKernel, nativeShieldStatus } from './native_shield_kernel.mjs';
+import { detectWashCessation, washFeaturesWire, washHistoryRow, washTapeFeatures } from './wash_tape.mjs';
 import { exitLadder, planStrategies } from './snipe_and_copy.mjs';
 import {
   DECISIONS as H1H2_DECISIONS,
@@ -385,6 +386,26 @@ export function evaluateMemeCandidateWithH1H2Shield({
   };
 }
 
+// W62 B15 LB2: the H1 short reads "fake volume stopped" from the runner's own tape when no external status rides on
+// the frame. A market already blacklisted by earlier blacklist-grade windows shorts on a tape-derived cessation, as
+// the Python `score_wash_volume(flagged windows, detect_wash_cessation(...).status)` does. Shadow output only.
+const WASH_HISTORY_LIMIT = 16;
+function washFromTape(book, row, key, view, now) {
+  const funding = view.events.filter((item) => item.kind === 'funding');
+  const features = washTapeFeatures(now, view.wash.previous, view.wash.current, funding);
+  const history = (row.washHistory ?? []).filter((item) => item.decision.ms < now.ms);
+  const cessation = detectWashCessation(history, features);
+  const status = view.wash.status ?? cessation.status;
+  const radar = washVolumeRadar(now, view.wash.previous, view.wash.current, { funding, status, perpListed: view.perpListed });
+  const tapeShort = !view.wash.status && cessation.status.ceased && view.perpListed === true && book.washBlacklist.includes(key);
+  row.washHistory = [...history, washHistoryRow(features)].slice(-WASH_HISTORY_LIMIT);
+  return {
+    ...radar, shortSignal: radar.shortSignal || tapeShort,
+    tape: { ...washFeaturesWire(features), ceased: cessation.status.ceased, flaggedWindows: cessation.flaggedWindows,
+      statusSource: view.wash.status ? 'external' : 'tape' },
+  };
+}
+
 function tick(book, input, limits, halted) {
   const start = performance.now();
   const { view, quote } = normalizeTick(input);
@@ -405,9 +426,7 @@ function tick(book, input, limits, halted) {
   // Instant bitmask (native N-API when loaded) only when an upstream screener snapshot rides on the frame.
   const bitmask = view.shieldSnapshot ? evalMemeShieldBitmask(memeShieldBitmaskInputs(report, view.shieldSnapshot)) : null;
   const bitmaskBlocks = bitmask !== null && !bitmask.passed;
-  const wash = view.wash ? washVolumeRadar(now, view.wash.previous, view.wash.current, {
-    funding: view.events.filter((item) => item.kind === 'funding'), status: view.wash.status, perpListed: view.perpListed,
-  }) : null;
+  const wash = view.wash ? washFromTape(book, row, key, view, now) : null;
   const evaluateOverhang = view.bundlerProjection || fast.bundlerWallets.size && view.events.some((item) => item.kind === 'holders');
   const overhang = evaluateOverhang ? bundlerOverhang(view, view.bundlerProjection, { perpListed: view.perpListed }) : null;
   book.lastMs = now.ms;

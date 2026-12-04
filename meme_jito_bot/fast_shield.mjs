@@ -266,6 +266,8 @@ export function washVolumeRadar(decision, previous, current, { funding = [], sta
     const size = notional(trade);
     if (size % LAMPORTS_PER_SOL === 0n) rounds.set(size, (rounds.get(size) ?? 0) + 1);
   }
+  // Token flow edges: transfers (sender -> recipient) and trades (seller -> buyer). A wallet pair trading back
+  // and forth is the textbook wash print the transfer-only check missed (W61 LB1); a self-trade is flagged apart.
   const transfers = new Map();
   for (const move of current.transfers) {
     quantity(move);
@@ -273,6 +275,10 @@ export function washVolumeRadar(decision, previous, current, { funding = [], sta
     const recipient = identity(move.recipient);
     if (sender !== recipient) add(transfers, sender, recipient);
   }
+  for (const trade of current.trades) {
+    if (trade.seller !== trade.buyer) add(transfers, trade.seller, trade.buyer);
+  }
+  const selfTrades = current.trades.some((trade) => trade.buyer === trade.seller);
   const circular = [...transfers].some(([a, peers]) => peers.some((b) => transfers.get(b)?.includes(a)));
   const funders = new Map();
   for (const link of funding) {
@@ -283,6 +289,7 @@ export function washVolumeRadar(decision, previous, current, { funding = [], sta
   const flags = [];
   if (perTrader >= 10n * LAMPORTS_PER_SOL) flags.push('volume_per_trader');
   if (circular) flags.push('circular_flows');
+  if (selfTrades) flags.push('self_trades');
   if (shared) flags.push('shared_funder');
   if (volume > priorVolume && Number(current.holderCount) <= Number(previous.holderCount)) flags.push('flat_holders_rising_volume');
   if ([...rounds.values()].some((count) => count >= 3)) flags.push('round_size_repeat');
