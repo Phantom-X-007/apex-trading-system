@@ -334,7 +334,7 @@ def test_telegram_halt_rejects_bad_secret_chat_stale_future_and_every_non_halt_c
     assert code == 200 and res["code"] == "GLOBAL_HALT_WRITTEN"
 
 
-def test_telegram_halt_is_idempotent_replay_refused_and_never_touches_armed(root):
+def test_telegram_halt_is_idempotent_replayed_halt_re_halts_and_never_touches_armed(root):
     code, res = _tg(root, _upd(10, "/halt"))
     assert code == 200 and res["ok"] and res["code"] == "GLOBAL_HALT_WRITTEN" and res["written_count"] > 10
     assert res["risk_reducing_only"] is True and res["live_order_capable"] is False
@@ -343,21 +343,23 @@ def test_telegram_halt_is_idempotent_replay_refused_and_never_touches_armed(root
     code, res = _tg(root, _upd(11, "/halt@ApexDeskBot all"))                # a second HALT: answered again, nothing lifted
     assert code == 200 and res["code"] == "GLOBAL_HALT_WRITTEN"
     assert (_paper(root) / "GLOBAL_HALT").exists() and desk_flag.read_text(encoding="utf-8") == first
-    code, res = _tg(root, _upd(10, "/halt"))                                 # the same update again: refused, the halt stays
-    assert code == 409 and res["code"] == "REPLAY_UPDATE_ID" and (_paper(root) / "GLOBAL_HALT").exists()
+    code, res = _tg(root, _upd(10, "/halt"))                                 # W62 H-1: a replayed HALT halts again, nothing lifted
+    assert code == 200 and res["code"] == "GLOBAL_HALT_WRITTEN" and desk_flag.read_text(encoding="utf-8") == first
     code, res = _tg(root, _upd(12, "/flatten"))
     assert code == 200 and res["code"] == "GLOBAL_FLATTEN_WRITTEN" and (_paper(root) / "GLOBAL_FLATTEN").exists()
     code, res = _tg(root, _upd(13, "/halt carry_exec"))
     assert code == 200 and res["code"] == "TARGET_HALT_WRITTEN"
     code, res = _tg(root, _upd(14, "/status"))
     assert code == 200 and res["code"] == "STATUS_OK" and "KILL STATUS" in res["reply_text"]
+    code, res = _tg(root, _upd(14, "/status"))                               # any other replayed command is still refused
+    assert code == 409 and res["code"] == "REPLAY_UPDATE_ID"
     code, res = _tg(root, _upd(15, "/halt not_a_desk"))
     assert code == 400 and res["code"] == "INVALID_TARGET"
     assert list(root.rglob("ARMED")) == [] and not (root / "state" / "mainnet").exists()
     wire = json.dumps(res) + Path(C.AUDIT).read_text(encoding="utf-8")
     assert FAKE_SECRET not in wire and FAKE_BOT_TOKEN not in wire
-    assert [a["code"] for a in _audit_lines()][-6:] == ["GLOBAL_HALT_WRITTEN", "REPLAY_UPDATE_ID", "GLOBAL_FLATTEN_WRITTEN",
-                                                         "TARGET_HALT_WRITTEN", "STATUS_OK", "INVALID_TARGET"]
+    assert [a["code"] for a in _audit_lines()][-7:] == ["GLOBAL_HALT_WRITTEN", "GLOBAL_HALT_WRITTEN", "GLOBAL_FLATTEN_WRITTEN",
+                                                         "TARGET_HALT_WRITTEN", "STATUS_OK", "REPLAY_UPDATE_ID", "INVALID_TARGET"]
 
 
 def test_telegram_halt_on_a_kill_switch_slot_answers_halt_and_flatten_only(root):
@@ -411,7 +413,9 @@ def test_owner_telegram_halt_over_http_disarmed_then_armed(server, monkeypatch):
     assert code == 200 and json.loads(out)["code"] == "GLOBAL_HALT_WRITTEN"
     assert (D.ROOT / "state" / "paper" / "GLOBAL_HALT").exists() and list(D.ROOT.rglob("ARMED")) == []
     code, out, _ = _req(server, S.TELEGRAM_HALT_PATH, "POST", _upd(40, "/halt", date=now), hdrs)
-    assert code == 409 and json.loads(out)["code"] == "REPLAY_UPDATE_ID"
+    assert code == 200 and json.loads(out)["code"] == "GLOBAL_HALT_WRITTEN"      # W62 H-1: a replayed HALT halts again
+    code, out, _ = _req(server, S.TELEGRAM_HALT_PATH, "POST", _upd(40, "/status", date=now), hdrs)
+    assert code == 409 and json.loads(out)["code"] == "REPLAY_UPDATE_ID"         # any other replayed command is refused
     assert _req(server, S.TELEGRAM_HALT_PATH, headers={"X-APEX-Token": TOKEN})[0] == 404     # POST only
     clients = [a.get("client") for a in _audit_lines() if a.get("action") == "telegram.halt"]
     assert clients and all(c and c.startswith("127.0.0.1") for c in clients)
@@ -467,16 +471,19 @@ def _race(fn, args_list):
     return out
 
 
-def test_p1_1_concurrent_telegram_halts_keep_replay_single_use_and_never_roll_back(root):
+def test_p1_1_concurrent_telegram_halts_all_halt_never_roll_back_and_other_replays_stay_single_use(root):
     same = _race(lambda: _tg(root, _upd(60, "/halt")), [()] * 12)          # one update delivered 12 times at once
-    codes = sorted(code for code, _ in same)
-    assert codes == [200] + [409] * 11, codes
-    assert sorted(r["code"] for _, r in same) == ["GLOBAL_HALT_WRITTEN"] + ["REPLAY_UPDATE_ID"] * 11
+    assert [code for code, _ in same] == [200] * 12, same                   # W62 H-1: every copy re-asserts HALT, none errors
+    assert {r["code"] for _, r in same} == {"GLOBAL_HALT_WRITTEN"}
     many = _race(lambda uid: _tg(root, _upd(uid, "/halt" if uid % 2 else "/flatten")), [(u,) for u in range(61, 81)])
-    assert all(code in (200, 409) for code, _ in many) and not any(code == 500 for code, _ in many), many
-    replay = json.loads((_paper(root) / "telegram_kill_bridge" / "replay_state.json").read_text(encoding="utf-8"))
-    assert replay["last_update_id"] == 80                                    # never rolled back below the newest accepted id
-    assert _tg(root, _upd(80, "/halt"))[0] == 409 and _tg(root, _upd(79, "/halt"))[0] == 409
+    assert all(code == 200 for code, _ in many), many                       # a HALT/FLATTEN is never refused as a replay
+    replay_path = _paper(root) / "telegram_kill_bridge" / "replay_state.json"
+    assert json.loads(replay_path.read_text(encoding="utf-8"))["last_update_id"] == 80   # never rolled back below the newest id
+    assert _tg(root, _upd(80, "/halt"))[0] == 200 and _tg(root, _upd(79, "/halt"))[0] == 200
+    assert json.loads(replay_path.read_text(encoding="utf-8"))["last_update_id"] == 80   # a replayed HALT does not roll it back
+    status = _race(lambda: _tg(root, _upd(81, "/status")), [()] * 12)       # any other command stays single use under a race
+    assert sorted(code for code, _ in status) == [200] + [409] * 11, status
+    assert _tg(root, _upd(79, "/status"))[1]["code"] == "REPLAY_UPDATE_ID"
     assert (_paper(root) / "GLOBAL_HALT").exists() and list(root.rglob("ARMED")) == []
 
 
