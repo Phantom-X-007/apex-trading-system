@@ -7,7 +7,10 @@ Why this module exists:
   2. Engine 2 — Wash-Trade & Self-Cross Directed-Graph Ring Detector (`detect_wash_trade_rings`)
   3. Engine 3 — Pre-Settlement / Funding-Print & Oracle-Push Detector (`detect_settlement_marking`)
   4. Engine 4 — Strictly Causal Toxic-Sniping & House-MM Adverse-Selection Fingerprinting
-     (`score_account_toxicity_causal`)
+     (`score_account_toxicity_causal`, scoped to fills against APEX's own house-MM accounts), and the three-plane-safe
+     house-MM toxicity input (`score_own_fill_toxicity`, W62 A10b): markouts of APEX's OWN fills plus public-tape VPIN
+     (`compute_public_tape_vpin`). APEX never reads individual Intafaced customer orders; the IntafacedHouseMM toxicity
+     gate takes its `toxic_score` from the own-fill / public-tape score.
   5. Unified compliance & `IntafacedHouseMM` advisory report (`run_exchange_surveillance_report`)
 - Pure Python stdlib + NumPy only: zero network I/O, zero disk I/O, zero wall-clock reads,
   zero signing/keys, strictly offline, deterministic, `advisory_only=True`, and JSON-safe
@@ -1843,6 +1846,10 @@ def score_account_toxicity_causal(
     """
     if not _is_int_strict(as_of_ms) or int(as_of_ms) < 0:
         raise ValueError(f"as_of_ms must be int >= 0, got {as_of_ms!r}")
+    if house_mm_accounts is None or not any(str(a).strip() for a in house_mm_accounts):
+        # W62 A10b (I-1): only fills against APEX's own house-MM accounts are scored; a whole-tape scan of every
+        # account is never run (three-plane isolation).
+        raise ValueError("house_mm_accounts (APEX's own MM accounts) is required: no whole-tape account scan")
 
     cfg = config or ToxicityScoringConfig(
         horizon_ms=int(horizon_ms),
@@ -2105,6 +2112,121 @@ def score_account_toxicity_causal(
 
 
 # ------------------------------------------------------------------------------------------------ Unified Report
+def compute_public_tape_vpin(
+    public_trades: Sequence[Mapping[str, Any]],
+    as_of_ms: int,
+    *,
+    bucket_notional_usd: float,
+    n_buckets: int = 50,
+) -> Optional[float]:
+    """Volume-synchronized probability of informed trading from the PUBLIC tape (aggressor side as printed).
+
+    Trades with ts_ms <= as_of_ms are packed in order into equal-notional buckets (a trade spanning a boundary is split);
+    VPIN = mean over the last `n_buckets` full buckets of |buy - sell| / bucket. None until one bucket is full.
+    """
+    if not _is_int_strict(as_of_ms) or not _is_finite_pos(bucket_notional_usd) or not _is_int_strict(n_buckets) or n_buckets < 1:
+        raise ValueError("as_of_ms int, bucket_notional_usd > 0 and n_buckets >= 1 are required")
+    rows = []
+    for t in public_trades:
+        if not isinstance(t, Mapping):
+            raise TypeError("public_trades entries must be mappings")
+        ts, px, qty, side = t.get("ts_ms"), t.get("price"), t.get("qty", t.get("size")), t.get("aggressor_side")
+        if not _is_int_strict(ts) or not _is_finite_pos(px) or not _is_finite_pos(qty) or side not in VALID_SIDES:
+            raise ValueError(f"invalid public trade {t!r}")
+        if int(ts) <= int(as_of_ms):
+            rows.append((int(ts), float(px) * float(qty), side))
+    rows.sort(key=lambda r: r[0])
+    imbalances: List[float] = []
+    buy = sell = 0.0
+    cap = float(bucket_notional_usd)
+    for _ts, ntl, side in rows:
+        while ntl > 0.0:
+            room = cap - (buy + sell)
+            take = min(room, ntl)
+            if side == "buy":
+                buy += take
+            else:
+                sell += take
+            ntl -= take
+            if buy + sell >= cap * (1 - 1e-12):
+                imbalances.append(abs(buy - sell) / cap)
+                buy = sell = 0.0
+    if not imbalances:
+        return None
+    recent = imbalances[-int(n_buckets):]
+    return float(sum(recent) / len(recent))
+
+
+def score_own_fill_toxicity(
+    own_fills: Sequence[Mapping[str, Any]],
+    mid_series: PriceSeriesInput,
+    as_of_ms: int,
+    *,
+    public_trades: Sequence[Mapping[str, Any]] = (),
+    horizon_ms: int = 5_000,
+    vpin_bucket_notional_usd: float = 50_000.0,
+    vpin_buckets: int = 50,
+    adverse_markout_scale_bp: float = 10.0,
+) -> Dict[str, Dict[str, Any]]:
+    """House-MM toxicity per symbol from APEX's OWN fills and the public tape only (W62 A10b, three-plane safe).
+
+    own_fills: {"ts_ms", "symbol", "side" (APEX's side), "qty", "price"}. A fill counts once `ts_ms + horizon_ms <= as_of_ms`.
+    markout_bp = side_sign x (mid(t + h) - mid(t)) / mid(t) x 1e4 (positive = good for APEX); adverse_bp = max(0, -mean).
+    toxic_score = 0.5 x min(1, adverse_bp / adverse_markout_scale_bp) + 0.5 x VPIN (VPIN alone when no fill matured,
+    adverse part alone when the tape has no full bucket). Feeds IntafacedHouseMM.compute_quotes(toxic_score=...).
+    """
+    if not _is_int_strict(as_of_ms) or int(as_of_ms) < 0 or not _is_int_strict(horizon_ms) or horizon_ms <= 0:
+        raise ValueError("as_of_ms >= 0 and horizon_ms > 0 must be ints")
+    as_of = int(as_of_ms)
+    fills = []
+    for f in own_fills:
+        if not isinstance(f, Mapping):
+            raise TypeError("own_fills entries must be mappings")
+        ts, sym, side, qty, px = f.get("ts_ms"), f.get("symbol"), f.get("side"), f.get("qty"), f.get("price")
+        if not _is_int_strict(ts) or not isinstance(sym, str) or not sym.strip() or side not in VALID_SIDES \
+                or not _is_finite_pos(qty) or not _is_finite_pos(px):
+            raise ValueError(f"invalid own fill {f!r}")
+        if int(ts) + int(horizon_ms) <= as_of:
+            fills.append((int(ts), sym, side, float(qty) * float(px)))
+    symbols = sorted({f[1] for f in fills} | {str(t.get("symbol")) for t in public_trades if isinstance(t, Mapping)
+                                              and isinstance(t.get("symbol"), str)})
+    mid_map = _normalize_price_series_by_symbol(mid_series, symbols, as_of_ms=as_of) if symbols else {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for sym in symbols:
+        marks, weights = [], []
+        if sym in mid_map:
+            m_ts, m_px = mid_map[sym]
+            for ts, fsym, side, ntl in fills:
+                if fsym != sym or m_ts.size == 0:
+                    continue
+                m0 = _lookup_price_at_or_before(m_ts, m_px, ts)
+                mh = _lookup_price_at_or_before(m_ts, m_px, ts + int(horizon_ms))
+                if m0 is None or mh is None or m0 <= 0.0:
+                    continue
+                marks.append((1.0 if side == "buy" else -1.0) * (mh - m0) / m0 * 1e4)
+                weights.append(ntl)
+        tape = [t for t in public_trades if isinstance(t, Mapping) and t.get("symbol", sym) == sym]
+        vpin = compute_public_tape_vpin(tape, as_of, bucket_notional_usd=vpin_bucket_notional_usd, n_buckets=vpin_buckets)
+        mean_mk = float(np.average(marks, weights=weights)) if marks else None
+        adverse = None if mean_mk is None else max(0.0, -mean_mk)
+        parts = []
+        if adverse is not None:
+            parts.append(min(1.0, adverse / float(adverse_markout_scale_bp)))
+        if vpin is not None:
+            parts.append(vpin)
+        score = None if not parts else (0.5 * parts[0] + 0.5 * parts[1] if len(parts) == 2 else parts[0])
+        out[sym] = {
+            "symbol": sym,
+            "own_fills_matured": len(marks),
+            "own_markout_bp": _json_float(mean_mk, 4),
+            "adverse_selection_bp": _json_float(adverse, 4),
+            "public_vpin": _json_float(vpin, 6),
+            "toxic_score": _json_float(score, 6),
+            "inputs": "APEX_OWN_FILLS+PUBLIC_TAPE",
+        }
+    return out
+
+
 def _infer_as_of_ms(
     order_events: Sequence[OrderEvent],
     trade_events: Sequence[TradeEvent],
@@ -2228,7 +2350,7 @@ def run_exchange_surveillance_report(
             house_mm_accounts=house_mm_accounts,
             config=tox_cfg,
         )
-        if eff_mid_series is not None
+        if eff_mid_series is not None and house_mm_accounts  # W62 A10b: only fills against APEX's own MM accounts
         else {}
     )
     tox_alerts = _alerts_from_toxicity_profiles(tox_profiles)
