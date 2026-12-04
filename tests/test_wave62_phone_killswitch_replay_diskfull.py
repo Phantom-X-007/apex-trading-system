@@ -227,6 +227,8 @@ def test_h2_bridge_never_reports_a_halt_that_did_not_happen(tmp_path, monkeypatc
 MAINNET_HALT = Path("state/mainnet/HALT")
 MAINNET_FLATTEN = Path("state/mainnet/book/FLATTEN")
 PAIR_HALT = Path("state/bn_hl_pair/production/HALT")
+CARRY_HALT = Path("state/carry_live/production/HALT")
+CARRY_FLATTEN = Path("state/carry_live/production/FLATTEN")
 
 
 def _deploy(root: Path, *dirs: str) -> None:
@@ -234,10 +236,10 @@ def _deploy(root: Path, *dirs: str) -> None:
         (root / d).mkdir(parents=True, exist_ok=True)
 
 
-def test_e1_allowlist_is_exactly_the_three_live_flags_and_never_armed(tmp_path):
+def test_e1_allowlist_is_exactly_the_five_live_flags_and_never_armed(tmp_path):
     assert set(bridge.LIVE_HALT_FLAGS.values()) | set(bridge.LIVE_FLATTEN_FLAGS.values()) == {
-        MAINNET_HALT.as_posix(), MAINNET_FLATTEN.as_posix(), PAIR_HALT.as_posix()}
-    for bad in ("state/mainnet/ARMED", "state/bn_hl_pair/production/ARMED", "state/mainnet/../mainnet/HALT", "state/paper/HALT"):
+        MAINNET_HALT.as_posix(), MAINNET_FLATTEN.as_posix(), PAIR_HALT.as_posix(), CARRY_HALT.as_posix(), CARRY_FLATTEN.as_posix()}
+    for bad in ("state/mainnet/ARMED", "state/bn_hl_pair/production/ARMED", "state/carry_live/production/ARMED", "state/mainnet/../mainnet/HALT", "state/paper/HALT"):
         with pytest.raises(bridge.BridgeError):
             bridge._safe_live_flag_path(tmp_path, bad)
 
@@ -249,7 +251,8 @@ def test_e1_halt_all_creates_live_halts_only_where_the_loop_exists(tmp_path):
     assert (tmp_path / MAINNET_HALT).is_file() and (tmp_path / PAIR_HALT).is_file()
     assert not (tmp_path / MAINNET_FLATTEN).exists()                     # a HALT never flattens the book
     assert MAINNET_HALT.as_posix() in res.written_paths and PAIR_HALT.as_posix() in res.written_paths
-    assert res.details["live_flags"] == {MAINNET_HALT.as_posix(): "WROTE", PAIR_HALT.as_posix(): "WROTE"}
+    assert res.details["live_flags"] == {MAINNET_HALT.as_posix(): "WROTE", PAIR_HALT.as_posix(): "WROTE",
+                                         CARRY_HALT.as_posix(): "NOT_DEPLOYED"}
     assert "Live loops halted here" in (res.reply_text or "")
     assert list(tmp_path.rglob("ARMED")) == []
 
@@ -269,8 +272,10 @@ def test_e1_partial_deploy_halts_mainnet_and_leaves_the_missing_pair_folder_alon
     assert (tmp_path / MAINNET_HALT).is_file()
     assert not (tmp_path / MAINNET_FLATTEN).exists() and not (tmp_path / "state" / "mainnet" / "book").exists()
     assert not (tmp_path / "state" / "bn_hl_pair").exists()
-    assert res.details["live_flags"] == {MAINNET_FLATTEN.as_posix(): "NOT_DEPLOYED", MAINNET_HALT.as_posix(): "WROTE",
-                                         PAIR_HALT.as_posix(): "NOT_DEPLOYED"}
+    assert res.details["live_flags"] == {MAINNET_FLATTEN.as_posix(): "NOT_DEPLOYED", CARRY_FLATTEN.as_posix(): "NOT_DEPLOYED",
+                                         MAINNET_HALT.as_posix(): "WROTE", PAIR_HALT.as_posix(): "NOT_DEPLOYED",
+                                         CARRY_HALT.as_posix(): "NOT_DEPLOYED"}
+    assert not (tmp_path / "state" / "carry_live").exists()
 
 
 def test_e1_flatten_all_creates_book_flatten_and_live_halts(tmp_path):
@@ -300,11 +305,38 @@ def test_e1_existing_live_flags_and_armed_are_preserved_and_never_lifted(tmp_pat
     assert (tmp_path / MAINNET_HALT).is_file() and (tmp_path / PAIR_HALT).is_file()
 
 
+def test_e1_halt_all_reaches_the_carry_live_runner_and_flatten_all_flattens_it(tmp_path):
+    """The carry live runner (apex.carry_exec.live_runner) keeps HALT/FLATTEN under state/carry_live/production, not bn_hl_pair."""
+    from apex.carry_exec import executor as CX
+    from apex.carry_exec import live_runner as LR
+    assert Path(LR.DEFAULT_STATE_DIRS[LR.LIVE_MAINNET_FULL]) / CX.HALT == CARRY_HALT
+    assert Path(LR.DEFAULT_STATE_DIRS[LR.LIVE_MAINNET_CANARY]) / CX.FLATTEN == CARRY_FLATTEN
+    _deploy(tmp_path, "state/carry_live/production")
+    b = _bridge(tmp_path)
+    res = b.handle_update(_upd(40, "/halt all"), now_s=T0_S)
+    assert res.ok is True and res.details["live_flags"][CARRY_HALT.as_posix()] == "WROTE"
+    assert (tmp_path / CARRY_HALT).is_file() and not (tmp_path / CARRY_FLATTEN).exists()      # a HALT never flattens
+    res = b.handle_update(_upd(41, "/flatten all"), now_s=T0_S)
+    assert res.ok is True and res.code == "GLOBAL_FLATTEN_WRITTEN", res
+    assert res.details["live_flags"][CARRY_FLATTEN.as_posix()] == "WROTE" and CARRY_FLATTEN.as_posix() in res.written_paths
+    assert res.details["live_flags"][CARRY_HALT.as_posix()] == "PRESERVED"
+    assert not (tmp_path / "state" / "mainnet").exists() and not (tmp_path / "state" / "bn_hl_pair").exists()
+    assert list(tmp_path.rglob("ARMED")) == []
+
+
+def test_e1_carry_live_paper_folder_is_never_written(tmp_path):
+    _deploy(tmp_path, "state/carry_live/paper")
+    res = _bridge(tmp_path).handle_update(_upd(42, "/flatten all"), now_s=T0_S)
+    assert res.ok is True and res.details["live_flags"][CARRY_FLATTEN.as_posix()] == "NOT_DEPLOYED"
+    assert sorted(p.name for p in (tmp_path / "state" / "carry_live").iterdir()) == ["paper"]
+    assert list((tmp_path / "state" / "carry_live" / "paper").iterdir()) == []
+
+
 def test_e1_targeted_halt_never_touches_live_flags(tmp_path):
-    _deploy(tmp_path, "state/mainnet/book", "state/bn_hl_pair/production")
+    _deploy(tmp_path, "state/mainnet/book", "state/bn_hl_pair/production", "state/carry_live/production")
     res = _bridge(tmp_path).handle_update(_upd(30, "/halt carry_exec"), now_s=T0_S)
     assert res.ok is True and res.code == "TARGET_HALT_WRITTEN"
-    for rel in (MAINNET_HALT, MAINNET_FLATTEN, PAIR_HALT):
+    for rel in (MAINNET_HALT, MAINNET_FLATTEN, PAIR_HALT, CARRY_HALT, CARRY_FLATTEN):
         assert not (tmp_path / rel).exists(), rel
 
 
