@@ -8,6 +8,18 @@ Public market data only. It has no keys and cannot place orders. Files are gzip 
 Clocks: trades, bbo and book rows are stamped with the exchange's own time; ctx rows (the feed sends no time on them) with this PC's clock when read, in the
 same `time` column. Connect and disconnect events go to data/hl/tape_conn/<day>.jsonl. See docs/DATA_CONTRACTS.md.
 Thinned so a year stays on disk: best bid and offer at most once a second per coin, depth every 10 seconds, funding and open interest every minute. Trades are never thinned.
+
+Disk (W62 A1). Until 2026-12-04 the recorder refused to start below 20 GB free and exited 0 with nothing written: 1,175 of 1,184 starts from
+2026-11-29 wrote 0 rows, and nothing told the owner, so the 14 desk books, the tape lab and fresh_flow starved. Now:
+  * MIN_FREE_GB = 3 GB is the hard floor (the PC itself misbehaves below about that; see memory note on SQLITE_FULL). Below it nothing is recorded,
+    the run is SKIPPED LOUDLY: data/hl/tape_status.json (status_path: beside the tape, like tape_conn) says "skipped_low_disk" with the free figure, the log says SKIPPED, the process
+    exits 3 (so the scheduled task shows a failure, not success) and apex.hl_status turns the status file into an owner alert.
+  * WARN_FREE_GB = 20 GB: between the floor and this, it records and warns (status "recording_low_disk", an hl_status problem line).
+  * Size-capped rotation of its own output: when the tape folder holds more than TAPE_CAP_GB (default 40 GB, about 4 months at the
+    late-November rate of about 330 MB a UTC day; APEX_TAPE_CAP_GB overrides, 0 turns deletion off), whole closed UTC days are removed
+    oldest first, every kind of that day together, never one of the newest TAPE_KEEP_DAYS (35) days, and only while holding the
+    compactor's lock (apex.compact). Each removed day is logged and listed in the status file. Retention is therefore "the newest 40 GB,
+    and at least 35 days". The tape lab keeps its own hourly state, so removing raw days does not change its panel.
 """
 from __future__ import annotations
 
@@ -18,6 +30,7 @@ import csv
 import gzip
 import io
 import json
+import os
 import shutil
 import sys
 import time
@@ -40,7 +53,13 @@ BBO_EVERY_MS = 1_000
 BOOK_EVERY_MS = 10_000
 CTX_EVERY_MS = 60_000
 FLUSH_S = 15
-MIN_FREE_GB = 20.0
+MIN_FREE_GB = 3.0             # hard floor: below it nothing is written and the run is skipped loudly (status file, log, exit 3)
+WARN_FREE_GB = 20.0           # between the floor and this the recorder records and warns
+TAPE_CAP_GB = 40.0            # the newest 40 GB of tape are kept (APEX_TAPE_CAP_GB overrides; 0 keeps everything)
+TAPE_KEEP_DAYS = 35           # rotation never removes one of the newest 35 UTC days, whatever the cap says
+ROTATE_EVERY_S = 3600
+STATUS_EVERY_S = 60
+SKIP_EXIT = 3                 # the process exit code of a run skipped for disk
 HYPE_SPOT = "@107"           # the HYPE/USDC spot market: the hedge's most expensive side
 MAX_BACKOFF_S = 60
 MAX_BAD_NOTES = 20           # enough to diagnose, and a feed that changes format cannot fill the disk
@@ -272,9 +291,110 @@ async def _refresh(ws, watch: CoinWatch, now: float) -> None:
             await asyncio.sleep(0.02)
 
 
-def disk_ok(root: Path = ROOT, min_gb: float = MIN_FREE_GB) -> bool:
+def free_gb(root: Path = ROOT) -> float:
+    root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
-    return shutil.disk_usage(root).free / 1e9 >= min_gb
+    return shutil.disk_usage(root).free / 1e9
+
+
+def disk_ok(root: Path = ROOT, min_gb: float = MIN_FREE_GB) -> bool:
+    return free_gb(root) >= min_gb
+
+
+def disk_state(free: float, floor: float = MIN_FREE_GB, warn: float = WARN_FREE_GB) -> str:
+    """'skipped_low_disk' under the floor, 'recording_low_disk' under the warning line, else 'recording'."""
+    if not np.isfinite(free) or free < floor:
+        return "skipped_low_disk"
+    return "recording_low_disk" if free < warn else "recording"
+
+
+def status_path(root: Path = ROOT) -> Path:
+    """<tape>_status.json beside the tape (not inside it: apex.compact walks every folder of the tape root). A tape written elsewhere, a test's
+    or the nautilus testnet tap's, keeps its own status and cannot overwrite the real one."""
+    root = Path(root)
+    return root.parent / f"{root.name}_status.json"
+
+
+def write_status(update: dict, path: Optional[Path] = None) -> dict:
+    """Merge `update` into the status file, whole-or-nothing (temp file then replace). apex.hl_status reads it. A failure must not stop the tape."""
+    path = Path(path or status_path())
+    try:
+        old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        if not isinstance(old, dict):
+            old = {}
+    except (OSError, ValueError):
+        old = {}
+    out = {**old, **update, "at": pd.Timestamp.now(tz="UTC").isoformat(), "floor_gb": MIN_FREE_GB, "warn_gb": WARN_FREE_GB}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(out, sort_keys=True), encoding="utf-8", newline="\n")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return out
+
+
+def tape_cap_gb() -> float:
+    """TAPE_CAP_GB unless APEX_TAPE_CAP_GB names another finite, non-negative figure. 0 turns deletion off."""
+    raw = os.environ.get("APEX_TAPE_CAP_GB", "").strip()
+    try:
+        v = float(raw) if raw else TAPE_CAP_GB
+    except ValueError:
+        return TAPE_CAP_GB
+    return v if np.isfinite(v) and v >= 0 else TAPE_CAP_GB
+
+
+def _day_sizes(root: Path) -> Dict[str, int]:
+    """Bytes per UTC day folder, over every kind (<root>/<kind>/<YYYY-MM-DD>/...)."""
+    out: Dict[str, int] = defaultdict(int)
+    for kind in Path(root).iterdir() if Path(root).exists() else ():
+        if not kind.is_dir():
+            continue
+        for day in kind.iterdir():
+            if not day.is_dir() or len(day.name) != 10:
+                continue
+            try:
+                pd.Timestamp(day.name)
+            except ValueError:
+                continue
+            out[day.name] += sum(f.stat().st_size for f in day.rglob("*") if f.is_file())
+    return dict(out)
+
+
+def rotate(root: Path = ROOT, cap_gb: Optional[float] = None, keep_days: int = TAPE_KEEP_DAYS, now: Optional[pd.Timestamp] = None,
+           lock=None) -> dict:
+    """Removes whole closed UTC days, oldest first, while the tape is above `cap_gb`. Never one of the newest `keep_days` days (today
+    counts), and only while holding the compactor's lock; without the lock nothing is removed this time. Returns what it did."""
+    cap = tape_cap_gb() if cap_gb is None else float(cap_gb)
+    sizes = _day_sizes(root)
+    total = sum(sizes.values())
+    out = {"cap_gb": cap, "keep_days": int(keep_days), "tape_gb": round(total / 1e9, 3), "removed_days": [], "over_cap_kept": False}
+    if cap <= 0 or total <= cap * 1e9:
+        return out
+    today = now if now is not None else pd.Timestamp.now(tz="UTC")
+    if today.tzinfo is not None:
+        today = today.tz_convert("UTC").tz_localize(None)
+    oldest_kept = (today.floor("D") - pd.Timedelta(days=max(int(keep_days), 1) - 1)).strftime("%Y-%m-%d")
+    with (lock or writer_lock)(root, wait=0) as held:
+        if not held:
+            out["lock_busy"] = True
+            return out
+        for day in sorted(sizes):
+            if total <= cap * 1e9:
+                break
+            if day >= oldest_kept:
+                out["over_cap_kept"] = True                     # the cap is too small for the days that must stay: say so, delete nothing newer
+                break
+            for kind in Path(root).iterdir():
+                d = kind / day
+                if kind.is_dir() and d.is_dir():
+                    shutil.rmtree(d, ignore_errors=True)
+            total -= sizes[day]
+            out["removed_days"].append(day)
+            note(f"rotated out tape day {day} ({sizes[day] / 1e9:.2f} GB): the tape is capped at {cap:g} GB")
+    out["tape_gb"] = round(total / 1e9, 3)
+    return out
 
 
 async def record(coins: List[str], minutes: Optional[float] = None, tape: Optional[Tape] = None, refresh=None, every_s: float = REFRESH_S,
@@ -288,7 +408,44 @@ async def record(coins: List[str], minutes: Optional[float] = None, tape: Option
     stop_at = time.time() + minutes * 60 if minutes else None
     backoff, reconnects, bad = 1, 0, 0
     memory = MemoryWatch()
-    while (stop_at is None or time.time() < stop_at) and disk_ok():
+    status_at = rotate_at = 0.0
+    warned = False
+
+    def _disk() -> bool:
+        """The floor check, with the status file kept current (at most once a minute) and a single warning per run in the warning band."""
+        nonlocal status_at, warned
+        ok = disk_ok(tape.root)
+        now = time.time()
+        if not ok or now - status_at >= STATUS_EVERY_S:
+            try:
+                free = free_gb(tape.root)
+            except OSError:
+                free = float("nan")
+            state = "skipped_low_disk" if not ok else disk_state(free)
+            write_status({"state": state, "free_gb": round(free, 2) if np.isfinite(free) else None, "rows": tape.rows}, status_path(tape.root))
+            status_at = now
+            if state == "recording_low_disk" and not warned:
+                note(f"WARNING: {free:.1f} GB free, under {WARN_FREE_GB:g} GB. Recording on; the hard floor is {MIN_FREE_GB:g} GB")
+                warned = True
+        return ok
+
+    def _rotate() -> None:
+        nonlocal rotate_at
+        now = time.time()
+        if now - rotate_at < ROTATE_EVERY_S:
+            return
+        rotate_at = now
+        try:
+            r = rotate(tape.root)
+        except OSError as e:                                   # a day that cannot be removed now is tried next hour
+            note(f"could not rotate the tape: {type(e).__name__}: {str(e)[:120]}")
+            return
+        write_status({"rotation": r}, status_path(tape.root))
+        if r.get("over_cap_kept"):
+            note(f"WARNING: the tape is {r['tape_gb']:.1f} GB, over its {r['cap_gb']:g} GB cap, but only the newest {r['keep_days']} days are left")
+
+    _rotate()
+    while (stop_at is None or time.time() < stop_at) and _disk():
         try:
             async with websockets.connect(WS_URL, ping_interval=20, max_size=2 ** 24) as ws:
                 for s in subscriptions(watch.coins):
@@ -314,7 +471,8 @@ async def record(coins: List[str], minutes: Optional[float] = None, tape: Option
                     if now - last >= FLUSH_S:
                         tape.flush()
                         last = now
-                        if not disk_ok():
+                        _rotate()
+                        if not _disk():
                             break
         except (OSError, ConnectionError, websockets.WebSocketException, asyncio.IncompleteReadError) as e:   # the tape gets a gap, never a crash
             note(f"reconnecting after {type(e).__name__}: {str(e)[:120]}")
@@ -324,14 +482,51 @@ async def record(coins: List[str], minutes: Optional[float] = None, tape: Option
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, MAX_BACKOFF_S)
     tape.flush()
-    return {"rows": tape.rows, "reconnects": reconnects, "coins": len(watch.coins), "bad_messages": bad}
+    out = {"rows": tape.rows, "reconnects": reconnects, "coins": len(watch.coins), "bad_messages": bad}
+    if not disk_ok(tape.root):
+        out["skipped_low_disk"] = True
+    return out
 
 
-def run_logged(top: int, minutes: Optional[float] = None) -> None:
+def skip_if_no_disk(root: Path = ROOT, status: Optional[Path] = None) -> Optional[dict]:
+    """Before anything else: under the hard floor the run is skipped, loudly. Returns the status written, or None when there is room.
+    The status keeps `skipped_since` (first skip of the streak) and `skips_in_row`, so hl_status can say how long the tape has been lost."""
     try:
+        free = free_gb(root)
+    except OSError:
+        free = float("nan")
+    if disk_state(free) != "skipped_low_disk":
+        return None
+    status = Path(status or status_path(root))
+    try:
+        old = json.loads(status.read_text(encoding="utf-8"))
+        old = old if isinstance(old, dict) else {}
+    except (OSError, ValueError):
+        old = {}
+    streak = old.get("state") == "skipped_low_disk"
+    now = pd.Timestamp.now(tz="UTC").isoformat()
+    st = write_status({"state": "skipped_low_disk", "free_gb": round(free, 2) if np.isfinite(free) else None, "rows": 0,
+                       "skipped_since": old.get("skipped_since", now) if streak else now,
+                       "skips_in_row": int(old.get("skips_in_row", 0)) + 1 if streak else 1}, status)
+    note(f"SKIPPED: {free:.1f} GB free, under the {MIN_FREE_GB:g} GB floor. Nothing recorded; tape lost since {st['skipped_since']} "
+         f"({st['skips_in_row']} starts in a row). Free disk space")
+    return st
+
+
+def run_logged(top: int, minutes: Optional[float] = None) -> int:
+    """Returns the process exit code: 0 after recording, SKIP_EXIT when the disk floor stopped the run."""
+    try:
+        if skip_if_no_disk() is not None:
+            return SKIP_EXIT
         cs = top_coins(top)
         note(f"started, recording {len(cs)} coins")
-        note(f"finished {json.dumps(asyncio.run(record(cs, minutes, refresh=lambda: top_coins(top))))}")
+        out = asyncio.run(record(cs, minutes, refresh=lambda: top_coins(top)))
+        note(f"finished {json.dumps(out)}")
+        if out.get("skipped_low_disk"):
+            skip_if_no_disk()
+            return SKIP_EXIT
+        write_status({"state": "finished", "rows": out["rows"], "skipped_since": None, "skips_in_row": 0})
+        return 0
     except BaseException as e:                             # including Ctrl-C and SystemExit: the reason it ended is what this log is for
         note(f"stopped by {type(e).__name__}: {str(e)[:200]}\n{traceback.format_exc()[-1500:]}")
         raise
@@ -407,4 +602,4 @@ if __name__ == "__main__":
     if x.what == "costs":
         report_costs()
     else:
-        run_logged(x.top, x.minutes)
+        sys.exit(run_logged(x.top, x.minutes))

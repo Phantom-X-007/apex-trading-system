@@ -1,5 +1,5 @@
 # Prefer "APEX Install Tasks.bat" (scripts\install_all_tasks.ps1): it installs this task to run whether or not anyone is logged on.
-# Registers the market recorder: starts at logon, restarts if it stops, only one copy at a time. It stops itself below 20 GB of free disk.
+# Registers the market recorder: starts at logon, restarts if it stops, only one copy at a time. It warns below 20 GB of free disk and skips (exit 3, status file) below 3 GB.
 # Public market data only. It has no keys. Remove it with:  Unregister-ScheduledTask -TaskName "APEX recorder" -Confirm:$false
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "python_path.ps1")

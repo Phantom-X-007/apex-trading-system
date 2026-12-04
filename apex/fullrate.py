@@ -24,7 +24,7 @@ A conn row marks every point where a venue's feed stopped being continuous (conn
 a bbo only when it changes, so silence can mean "unchanged" or "not listening"; the study needs these rows to tell the two apart.
 
 Bounded by design: memory (a flush every few seconds or every 20,000 rows, and a buffer that is dropped, with a conn row, if the disk
-cannot keep up), disk (a daily cap spread over the day's hours, 21 days kept, and a free-space floor above the main recorder's 20 GB so
+cannot keep up), disk (a daily cap spread over the day's hours, 21 days kept, and a free-space floor above the main recorder's 20 GB warning line (its hard floor is 3 GB since W62 A1) so
 this one always yields first), restarts (reconnects back off to a minute; a STOP file ends it cleanly and keeps it ended).
 
 Stream names and fields were checked against the official pages on 2026-11-17:
@@ -88,7 +88,7 @@ class Config:
     trades: bool = True
     daily_cap_gb: float = 1.5        # an estimate until a first day is on disk: the status file shows what a day really takes
     retention_days: int = 21
-    min_free_gb: float = 25.0        # the main recorder stops at 20 GB free (hl_recorder.MIN_FREE_GB); this one must give way before that
+    min_free_gb: float = 25.0        # the main recorder warns under 20 GB (hl_recorder.WARN_FREE_GB) and stops at 3 (MIN_FREE_GB); this one gives way first
     flush_s: float = 5.0
     flush_rows: int = 20_000
 

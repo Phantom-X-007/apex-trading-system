@@ -179,6 +179,7 @@ def test_a_death_leaves_its_reason_in_the_log(tmp_path, monkeypatch):
         raise ValueError("feed changed")
 
     monkeypatch.setattr(hr, "top_coins", boom)
+    monkeypatch.chdir(tmp_path)                                           # run_logged's disk check reads (and creates) data/hl/tape here
     with pytest.raises(ValueError):
         hr.run_logged(30)
     text = hr.LOG.read_text(encoding="utf-8")

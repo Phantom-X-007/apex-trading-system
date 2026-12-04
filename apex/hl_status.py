@@ -553,6 +553,40 @@ def _naive_utc(ts: pd.Timestamp) -> pd.Timestamp:
     return t.tz_convert("UTC").tz_localize(None) if t.tzinfo is not None else t
 
 
+RECORDER_STATUS_STALE_MIN = 15   # the recorder rewrites its status at least once a minute while it runs and at every 5-minute start
+
+
+def recorder_disk_lines(now: pd.Timestamp, tape: Path = TAPE) -> Tuple[List[str], List[str]]:
+    """The tape recorder's own disk status (apex.hl_recorder.status_path, W62 A1). A run skipped under its hard floor used to exit 0 with
+    nothing written and no word to anyone; now it is a problem naming how long the tape has been lost. Recording in the warning band is a
+    problem too, so the owner frees space before the floor is reached. Unreadable or absent status says nothing here: the tape's own
+    freshness check (check(), TAPE_STALE_MIN) still alerts when no rows arrive."""
+    from .hl_recorder import MIN_FREE_GB, WARN_FREE_GB, status_path      # here because the recorder imports this module
+    st = _json(status_path(Path(tape)))
+    if not st:
+        return [], []
+    state, free = st.get("state"), st.get("free_gb")
+    floor = st["floor_gb"] if isinstance(st.get("floor_gb"), (int, float)) else MIN_FREE_GB
+    warn = st["warn_gb"] if isinstance(st.get("warn_gb"), (int, float)) else WARN_FREE_GB
+    free_s = f"{float(free):.1f} GB" if isinstance(free, (int, float)) else "unknown space"
+    age = _age_h(st.get("at"), now)
+    if state == "skipped_low_disk":
+        since = str(st.get("skipped_since") or st.get("at") or "")[:16].replace("T", " ")
+        n = int(st.get("skips_in_row") or 1)
+        msg = (f"the market recorder is SKIPPING for disk: {free_s} free, under its {floor:g} GB floor. No tape since {since} UTC "
+               f"({n} start{'s' if n != 1 else ''} in a row); the desk books, tape lab and fresh_flow get nothing. Free disk space")
+        return [f"Recorder disk: skipped, {free_s} free"], [msg]
+    if state == "recording_low_disk" and age is not None and age * 60 <= RECORDER_STATUS_STALE_MIN:
+        return ([f"Recorder disk: recording, {free_s} free (warns under {warn:g} GB, stops under {floor:g} GB)"],
+                [f"the market recorder is recording with only {free_s} free; it stops under {floor:g} GB. Free disk space"])
+    rot = st.get("rotation") or {}
+    extra = f", tape {rot['tape_gb']:.1f} of {rot['cap_gb']:g} GB cap" if isinstance(rot.get("tape_gb"), (int, float)) and rot.get("cap_gb") else ""
+    bad = []
+    if rot.get("over_cap_kept"):
+        bad.append(f"the tape is over its {float(rot.get('cap_gb') or 0):g} GB cap with only the newest {rot.get('keep_days')} days left; raise APEX_TAPE_CAP_GB or free space")
+    return [f"Recorder disk: {state or 'unknown'}, {free_s} free{extra}"], bad
+
+
 def recorder_freshness_lines(now: pd.Timestamp, root: Path = Path(".")) -> Tuple[List[str], List[str]]:
     """Alert when newest hour file under state/gates/<kind>, state/wallet_book/snaps, or state/vault_book/snaps
     exceeds stale_s from apex.data_contracts. Only checks directories that exist on disk."""
@@ -1211,6 +1245,7 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
                  lambda: api_wallet_expiry_lines(now), lambda: _adl_lines(),
                  lambda: backup_lines(BACKUP_STATUS, now),
                  lambda: recorder_freshness_lines(now),
+                 lambda: recorder_disk_lines(now, tape),
                  lambda: venue_funding_run_lines(now),
                  lambda: telegram_heartbeat_lines(now),
                  lambda: __import__("apex.app.kill_status", fromlist=["status_lines"]).status_lines(Path("."), now)):
@@ -1228,7 +1263,7 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
     free = shutil.disk_usage(".").free / 1e9
     lines.append(f"Disk free: {free:.0f} GB")
     if free < MIN_DISK_GB:
-        bad.append(f"disk is low: {free:.0f} GB free, and the recorder stops at 20")
+        bad.append(f"disk is low: {free:.0f} GB free; the recorder warns under 20 and stops at 3")
     commit = commit_free_gb() if commit_gb is None else commit_gb
     if commit is not None:
         lines.append(f"Memory free including page file: {commit:.0f} GB")
