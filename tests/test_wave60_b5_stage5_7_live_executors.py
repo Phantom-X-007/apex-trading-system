@@ -228,14 +228,57 @@ def test_stage5_hedge_refused_latches_halt_and_unwinds_the_filled_option(tmp_pat
     assert r2.status == "REFUSED" and "HALTED" in r2.reasons
 
 
-def test_stage5_hedge_unknown_unwinds_option_and_takes_back_whole_hedge_reduce_only(tmp_path):
+class LookupHedgeRouter(FakeHedgeRouter):
+    """A hedge router that also answers lookups by nonce (as HLRouterDeltaHedge does through the HL transport)."""
+
+    def __init__(self, answers=None, records=None):
+        super().__init__(answers)
+        self.records = dict(records or {})
+        self.lookups: list = []
+
+    def lookup(self, order, answer):
+        self.lookups.append(order.nonce)
+        return self.records.get(order.nonce)
+
+
+def test_stage5_already_at_venue_hedge_is_looked_up_not_torn_down(tmp_path):
+    # crash-retry: the router answers ALREADY_AT_VENUE (the hedge went out before the crash); the venue record says it filled
+    router = LookupHedgeRouter([{"status": "ALREADY_AT_VENUE"}])
+    ex, rail, venue, router, _ = stage5(tmp_path, router=router)
+    cloid = rail.cloid(option_order())
+    router.records[f"{cloid}|hedge"] = {"status": "FILLED", "filled_qty": "0.4"}
+    r = ex.execute_option_with_hedge(option_order(), option_delta=D("-0.4"), hedge=hedge_spec(), margin=margin())
+    assert r.status == "HEDGED", r
+    assert router.lookups == [f"{cloid}|hedge"] and len(router.orders) == 1    # no take-back, no option unwind
+    assert not rail.halted() and [s["reduce_only"] for s in venue.sends()] == [False]
+    assert r.hedge.raw.get("resolved_by_lookup") is True
+
+
+def test_stage5_hedge_unknown_without_a_position_read_takes_nothing_back(tmp_path):
     router = FakeHedgeRouter([RuntimeError("socket died"), {"status": "FILLED", "filled_qty": "0.4"}])
     ex, rail, venue, router, _ = stage5(tmp_path, router=router)
     r = ex.execute_option_with_hedge(option_order(), option_delta=D("-0.4"), hedge=hedge_spec(), margin=margin())
-    assert r.status == "HEDGE_FAILED_UNWOUND" and r.hedge_fill_known is False
-    back = router.orders[1]
-    assert back.reduce_only is True and back.side == "SELL" and back.qty == D("0.400") and back.risk_action == "HALT"
-    assert rail.halted()
+    assert r.status == "HEDGE_FAILED_UNWIND_INCOMPLETE" and r.hedge_fill_known is False and rail.halted()
+    assert "RECONCILE_REQUIRED" in r.reasons and "HEDGE_POSITION_UNREADABLE" in r.reasons
+    assert len(router.orders) == 1                                            # no blind reduce-only take-back of the whole hedge
+    unwind = venue.sends()[-1]                                                # the CONFIRMED option fill is still unwound
+    assert unwind["reduce_only"] is True and D(unwind["amount"]) == D("1")
+
+
+@pytest.mark.parametrize("venue_net,takeback", [(D("0.4"), None), (D("0.6"), D("0.200"))])
+def test_stage5_hedge_unknown_takeback_never_strips_an_earlier_trades_hedge(tmp_path, venue_net, takeback):
+    ex, rail, venue, router, _ = stage5(tmp_path)
+    assert ex.execute_option_with_hedge(option_order(), option_delta=D("-0.4"), hedge=hedge_spec(), margin=margin()).status == "HEDGED"
+    ex.hedge_position_reader = lambda symbol: venue_net if symbol == "BTC" else None   # BTC net long: earlier 0.4 (+ this trade)
+    router.answers = [RuntimeError("socket died")]
+    r = ex.execute_option_with_hedge(option_order(cycle="c2"), option_delta=D("-0.4"), hedge=hedge_spec(), margin=margin())
+    assert r.status == "HEDGE_FAILED_UNWIND_INCOMPLETE" and "RECONCILE_REQUIRED" in r.reasons
+    assert "HEDGE_TAKEBACK_CAPPED_BY_POSITION" in r.reasons
+    backs = [o for o in router.orders if o.reduce_only]
+    if takeback is None:
+        assert backs == []                                                    # the 0.4 on the venue is the EARLIER trade's hedge
+    else:
+        assert len(backs) == 1 and backs[0].side == "SELL" and backs[0].qty == takeback and backs[0].risk_action == "HALT"
 
 
 def test_stage5_hedge_timeout_or_resting_is_a_failure(tmp_path):
@@ -263,18 +306,60 @@ def test_stage5_partial_hedge_inside_owner_tolerance_is_hedged(tmp_path):
     assert r.status == "HEDGED" and "PARTIAL_WITHIN_TOLERANCE" in r.reasons and not rail.halted()
 
 
-def test_stage5_option_fill_unknown_halts_and_unwinds_whole_order(tmp_path):
-    class Raises(FakeDeribit):
-        def send(self, payload):
-            if not payload["reduce_only"]:
-                self.calls.append(("send", dict(payload)))
-                raise TimeoutError("venue timeout")
-            return super().send(payload)
+class RaisingDeribit(FakeDeribit):
+    """Openings time out (the reply is lost, the venue keeps no record the lookup can find) while raise_openings is set."""
 
-    ex, rail, venue, router, _ = stage5(tmp_path, venue=Raises())
+    raise_openings = True
+
+    def send(self, payload):
+        if not payload["reduce_only"] and self.raise_openings:
+            self.calls.append(("send", dict(payload)))
+            raise TimeoutError("venue timeout")
+        return super().send(payload)
+
+
+class PositionedDeribit(RaisingDeribit):
+    """Also answers private/get_position (signed net size per instrument), like DeribitV2SignedTransport.position."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.positions: dict = {}
+
+    def position(self, instrument_name):
+        return {"instrument_name": instrument_name, "size": str(self.positions.get(instrument_name, D(0)))}
+
+
+def test_stage5_option_fill_unknown_unwinds_only_what_the_venue_position_shows(tmp_path):
+    venue = PositionedDeribit()
+    venue.positions[drb.instrument_name(option_order().leg)] = D("1")      # the order landed; only the reply was lost
+    ex, rail, venue, router, _ = stage5(tmp_path, venue=venue)
     r = ex.execute_option_with_hedge(option_order(), option_delta=D("-0.4"), hedge=hedge_spec(), margin=margin())
-    assert r.status.startswith("OPTION_FILL_UNKNOWN") and rail.halted() and router.orders == []
+    assert r.status == "OPTION_FILL_UNKNOWN_UNWIND_INCOMPLETE" and rail.halted() and router.orders == []
+    assert "OPTION_UNWIND_CAPPED_BY_POSITION" in r.reasons and "RECONCILE_REQUIRED" in r.reasons
     assert venue.sends()[-1]["reduce_only"] is True and D(venue.sends()[-1]["amount"]) == D("1")
+    assert [c for c in venue.calls if c[0] == "lookup"]                    # looked up by cloid before anything was decided
+
+
+def test_stage5_option_fill_unknown_never_closes_an_earlier_hedged_trade(tmp_path):
+    venue = PositionedDeribit()
+    venue.raise_openings = False
+    ex, rail, venue, router, _ = stage5(tmp_path, venue=venue)
+    assert ex.execute_option_with_hedge(option_order(), option_delta=D("-0.4"), hedge=hedge_spec(), margin=margin()).status == "HEDGED"
+    venue.positions[drb.instrument_name(option_order().leg)] = D("1")      # the earlier, hedged contract
+    venue.raise_openings = True
+    before = len(venue.sends())
+    r = ex.execute_option_with_hedge(option_order(cycle="c2"), option_delta=D("-0.4"), hedge=hedge_spec(), margin=margin())
+    assert r.status == "OPTION_FILL_UNKNOWN_UNWIND_INCOMPLETE" and rail.halted()
+    assert [s for s in venue.sends()[before:] if s["reduce_only"]] == []    # a reduce-only SELL 1 would strip the earlier hedge
+    assert len(ex.book()[0]) == 1 and len(router.orders) == 1
+
+
+def test_stage5_option_fill_unknown_without_a_position_read_sends_nothing(tmp_path):
+    ex, rail, venue, router, _ = stage5(tmp_path, venue=RaisingDeribit())
+    r = ex.execute_option_with_hedge(option_order(), option_delta=D("-0.4"), hedge=hedge_spec(), margin=margin())
+    assert r.status == "OPTION_FILL_UNKNOWN_UNWIND_INCOMPLETE" and rail.halted() and router.orders == []
+    assert "OPTION_POSITION_UNREADABLE" in r.reasons and "RECONCILE_REQUIRED" in r.reasons
+    assert [s for s in venue.sends() if s["reduce_only"]] == [] and r.unwind == ()
 
 
 @pytest.mark.parametrize("mg,reason", [
@@ -540,12 +625,46 @@ def test_stage6_partial_leg2_exits_leg1_surplus(tmp_path):
     assert ex1["side"] == "SELL" and ex1["count"] == 5 and ex1["reduce_only"] is True
 
 
-def test_stage6_leg1_unknown_halts_and_exits(tmp_path):
-    ex, rail, poly, kalshi = stage6(tmp_path, kalshi=FakeBinaryVenue("kalshi", raise_on_buy=True))
+def held(table):
+    """A position reader over {(venue, market_id, outcome): shares}."""
+    return lambda venue, market_id, outcome: table.get((venue, market_id, outcome), D(0))
+
+
+def test_stage6_leg1_unknown_halts_and_exits_what_the_venue_shows(tmp_path):
+    ex, rail, poly, kalshi = stage6(tmp_path, kalshi=FakeBinaryVenue("kalshi", raise_on_buy=True),
+                                    position_reader=held({("kalshi", "kalshi-MKT-1", "NO"): D("10")}))
     a, b = pair()
     r = ex.execute_dutch_book_pair(a, b, shares=D("10"), cycle=CYCLE, event_key="EVT-9")
-    assert r.rail_halted and rail.halted() and poly.sends() == []
-    assert kalshi.sends()[-1]["side"] == "SELL" and kalshi.sends()[-1]["reduce_only"] is True
+    assert r.status == "LEG1_UNKNOWN_EXITED" and r.rail_halted and rail.halted() and poly.sends() == []
+    assert "RECONCILE_REQUIRED" in r.reasons and "EXIT_CAPPED_BY_POSITION" in r.reasons
+    assert kalshi.sends()[-1]["side"] == "SELL" and kalshi.sends()[-1]["reduce_only"] is True and kalshi.sends()[-1]["count"] == 10
+    assert len([c for c in kalshi.calls if c[0] == "lookup"]) >= 2           # looked up twice by cloid before calling it unknown
+
+
+def test_stage6_leg1_unknown_never_sells_an_earlier_hedged_pair(tmp_path):
+    ex, rail, poly, kalshi = stage6(tmp_path)
+    a, b = pair()
+    assert ex.execute_dutch_book_pair(a, b, shares=D("10"), cycle=CYCLE, event_key="EVT-A").status == "PAIR_HEDGED"
+    kalshi.raise_on_buy = True
+    r = ex.execute_dutch_book_pair(a, b, shares=D("10"), cycle="c2", event_key="EVT-B")
+    assert r.status == "RAIL_HALT" and rail.halted() and "POSITION_UNREADABLE" in r.reasons and "RECONCILE_REQUIRED" in r.reasons
+    assert [s for s in kalshi.sends() if s["side"] == "SELL"] == [] and r.exits == ()
+    # with a position read that shows only the earlier pair's 10 NO, the cap is 0: still nothing sold
+    ex2, rail2, poly2, kalshi2 = stage6(tmp_path / "r", position_reader=held({("kalshi", "kalshi-MKT-1", "NO"): D("10")}))
+    assert ex2.execute_dutch_book_pair(a, b, shares=D("10"), cycle=CYCLE, event_key="EVT-A").status == "PAIR_HEDGED"
+    kalshi2.raise_on_buy = True
+    r = ex2.execute_dutch_book_pair(a, b, shares=D("10"), cycle="c2", event_key="EVT-B")
+    assert r.status == "LEG1_UNKNOWN_EXITED" and "EXIT_CAPPED_BY_POSITION" in r.reasons and r.exits == ()
+    assert [s for s in kalshi2.sends() if s["side"] == "SELL"] == [] and len(ex2.positions()) == 2
+
+
+def test_stage6_leg2_unknown_exits_leg1_fill_but_never_sells_leg2_blind(tmp_path):
+    ex, rail, poly, kalshi = stage6(tmp_path, poly=FakeBinaryVenue("polymarket", raise_on_buy=True))
+    a, b = pair()
+    r = ex.execute_dutch_book_pair(a, b, shares=D("10"), cycle=CYCLE, event_key="EVT-L2")
+    assert r.status == "RAIL_HALT" and r.leg1_filled == D("10") and rail.halted() and "RECONCILE_REQUIRED" in r.reasons
+    assert kalshi.sends()[-1]["side"] == "SELL" and kalshi.sends()[-1]["count"] == 10   # leg 1's CONFIRMED fill is exited
+    assert [s for s in poly.sends() if s["side"] == "SELL"] == []                       # leg 2 unknown and unreadable: no blind SELL
 
 
 def test_stage6_notional_caps_and_disarmed(tmp_path):
@@ -608,11 +727,15 @@ class FakeRelay:
     def __init__(self, balance_wei=10 ** 18):
         self.calls = []
         self.balance_wei = balance_wei
+        self.fail: dict = {}                           # method -> how many more calls raise a network error
 
     def __call__(self, url, body, headers):
         req = json.loads(body.decode())
         self.calls.append(req["method"])
         m = req["method"]
+        if self.fail.get(m, 0) > 0:
+            self.fail[m] -= 1
+            raise ConnectionError("rpc blip")
         if m == "eth_callBundle":
             n = len(req["params"][0]["txs"])
             res = {"results": [{"txHash": "0x" + "01" * 32, "gasUsed": 21000} for _ in range(n)], "totalGasUsed": 21000 * n,
@@ -822,6 +945,56 @@ def test_stage7_reduction_eth_call_failure_is_a_warning_not_a_block(tmp_path):
     assert r.status == "REFUSED" and "INTENT_KEY_INVALID" in r.reasons
 
 
+def test_stage7_deleverage_retries_as_a_new_bundle_after_a_failure_before_broadcast(tmp_path):
+    ex, rail, relay, poster, signer, sim, clock = stage7(tmp_path, armed=False, halt=True)
+    poster.fail["eth_callBundle"] = 1                                        # one transient relay-simulation network error
+    tele = X.HealthTelemetry("aave_v3", POOL, D("1.21"), NOW - 2_000)
+    r1 = ex.check_and_deleverage(tele, deleverage_plan())
+    assert r1.status == "RELAY_SIMULATION_FAILED" and r1.transport_result["broadcast"] is False
+    assert r1.transport_result["target_block"] == WINDOW.target_block and "eth_sendBundle" not in poster.calls
+    # the same plan again: the same bundle id is already SIMULATION_FAILED at the relay, so a new target block is required
+    r2 = ex.check_and_deleverage(tele, deleverage_plan())
+    assert r2.status == "DELEVERAGE_RETRY_NEEDS_NEW_TARGET_BLOCK" and poster.calls == ["eth_callBundle"]
+    nxt = X.BundleWindow(WINDOW.target_block + 1, WINDOW.min_timestamp, WINDOW.max_timestamp)
+    r3 = ex.check_and_deleverage(tele, deleverage_plan(window=nxt))
+    assert r3.status == relay_mod.STATE_SENT, r3                             # never permanently blocked by one transient error
+    assert r3.decision.intent["intent_key"] == "hf-guard-1.r1" and r3.decision.risk_reducing is True
+    assert poster.calls.count("eth_sendBundle") == 1
+    # once SENT, the next tick is lookup-first: never a second broadcast
+    nxt2 = X.BundleWindow(WINDOW.target_block + 2, WINDOW.min_timestamp, WINDOW.max_timestamp)
+    r4 = ex.check_and_deleverage(tele, deleverage_plan(window=nxt2))
+    assert r4.status == "DUPLICATE_LOOKUP_REQUIRED" and poster.calls.count("eth_sendBundle") == 1
+
+
+def test_stage7_deleverage_retry_with_frozen_telemetry_and_fallback_key(tmp_path):
+    ex, rail, relay, poster, signer, sim, clock = stage7(tmp_path, armed=False)
+    poster.fail["eth_callBundle"] = 1
+    tele = X.HealthTelemetry("aave_v3", POOL, D("1.21"), None)              # recv_ms frozen / missing: the watchdog fires
+    plan = deleverage_plan(intent_key="not a valid key!")                  # the executor derives the key
+    assert ex.check_and_deleverage(tele, plan).status == "RELAY_SIMULATION_FAILED"
+    assert ex.check_and_deleverage(tele, plan).status == "DELEVERAGE_RETRY_NEEDS_NEW_TARGET_BLOCK"
+    nxt = X.BundleWindow(WINDOW.target_block + 1, WINDOW.min_timestamp, WINDOW.max_timestamp)
+    r = ex.check_and_deleverage(tele, deleverage_plan(intent_key="not a valid key!", window=nxt))
+    assert r.status == relay_mod.STATE_SENT, r
+
+
+def test_stage7_deleverage_attempt_that_may_have_been_broadcast_is_never_resent(tmp_path):
+    ex, rail, relay, poster, signer, sim, clock = stage7(tmp_path, armed=False)
+    poster.fail["eth_sendBundle"] = 1                                        # the send left the process; the reply was lost
+    tele = X.HealthTelemetry("aave_v3", POOL, D("1.21"), NOW)
+    r1 = ex.check_and_deleverage(tele, deleverage_plan())
+    assert r1.status == relay_mod.STATE_SEND_UNCONFIRMED and r1.transport_result["broadcast"] == "UNKNOWN"
+    nxt = X.BundleWindow(WINDOW.target_block + 1, WINDOW.min_timestamp, WINDOW.max_timestamp)
+    r2 = ex.check_and_deleverage(tele, deleverage_plan(window=nxt))
+    assert r2.status == "DUPLICATE_LOOKUP_REQUIRED" and poster.calls.count("eth_sendBundle") == 1
+    # a crash between the write-ahead INTENT and its RESULT: also lookup first, nothing signed or sent
+    ex2, rail2, relay2, poster2, signer2, *_ = stage7(tmp_path / "crash", armed=False)
+    req = {"action": "REPAY", "protocol": "aave_v3", "contract": POOL, "amount_usd": "2500", "intent_key": "hf-guard-1"}
+    rail2.journal.append_if_absent("INTENT", rail2.evaluate(req).cloid, {"crashed": True})
+    r3 = ex2.check_and_deleverage(tele, deleverage_plan(window=nxt))
+    assert r3.status == "DUPLICATE_LOOKUP_REQUIRED" and signer2.signed == [] and poster2.calls == []
+
+
 def clmm_position(**kw):
     base = dict(protocol="hyperswap_v3", contract=NPM, token_id=42, tick_lower=600, tick_upper=1020, tick_spacing=60,
                 current_tick=1200, telemetry_recv_ms=NOW - 3_000)
@@ -829,15 +1002,47 @@ def clmm_position(**kw):
     return X.ClmmPosition(**base)
 
 
-def rebalance_txs(order=(X.SEL_DECREASE_LIQUIDITY, X.SEL_COLLECT, X.SEL_MINT), to=NPM):
-    return tuple(tx(data=sel + "00" * 160, to=to, nonce=40 + i) for i, sel in enumerate(order))
+TOKEN1 = "0x" + "d4" * 20
+FOREIGN = "0x" + "66" * 20
+
+
+def abi_word(v):
+    return format(v % 2 ** 256, "064x")                                     # two's complement for a negative int24
+
+
+def clmm_calldata(sel, tail="", **kw):
+    """NonfungiblePositionManager calldata for one rebalance step, valid for clmm_position() / rebalance_plan() unless overridden."""
+    if sel == X.SEL_DECREASE_LIQUIDITY:
+        f = dict(token_id=42, liquidity=10 ** 12, amount0_min=0, amount1_min=999 * 10 ** 15, deadline=NOW // 1000 + 120)
+        keys = ("token_id", "liquidity", "amount0_min", "amount1_min", "deadline")
+    elif sel == X.SEL_COLLECT:
+        f = dict(token_id=42, recipient=SENDER, amount0_max=2 ** 128 - 1, amount1_max=2 ** 128 - 1)
+        keys = ("token_id", "recipient", "amount0_max", "amount1_max")
+    elif sel == X.SEL_MINT:
+        f = dict(token0=TOKEN, token1=TOKEN1, fee=3000, tick_lower=1140, tick_upper=1260, amount0_desired=5 * 10 ** 17,
+                 amount1_desired=5 * 10 ** 17, amount0_min=499 * 10 ** 15, amount1_min=499 * 10 ** 15, recipient=SENDER,
+                 deadline=NOW // 1000 + 120)
+        keys = ("token0", "token1", "fee", "tick_lower", "tick_upper", "amount0_desired", "amount1_desired", "amount0_min",
+                "amount1_min", "recipient", "deadline")
+    else:                                                                     # increaseLiquidity
+        f = dict(token_id=42, a=1, b=1, c=0, d=0, deadline=NOW // 1000 + 120)
+        keys = tuple(f)
+    f.update(kw)
+    vals = [int(f[k], 16) if isinstance(f[k], str) else f[k] for k in keys]
+    return sel + "".join(abi_word(v) for v in vals) + tail
+
+
+def rebalance_txs(order=(X.SEL_DECREASE_LIQUIDITY, X.SEL_COLLECT, X.SEL_MINT), to=NPM, steps=None, value_wei=0):
+    steps = steps or {}
+    return tuple(tx(data=clmm_calldata(sel, **steps.get(sel, {})), to=to, nonce=40 + i, value_wei=value_wei)
+                 for i, sel in enumerate(order))
 
 
 def rebalance_plan(**kw):
     base = dict(new_tick_lower=1140, new_tick_upper=1260, amount_usd="5000", max_slippage_bp="20", deadline_unix_s=NOW // 1000 + 300,
                 now_unix_s=NOW // 1000, uncollected_fees_usd="12.5", expected_fee_usd="30", expected_lvr_usd="8", gas_usd="4",
                 hedge_verified=True, hedge_ref="hl:BTC:short:1", residual_delta_frac="0.01", intent_key="rebal-1",
-                txs=rebalance_txs(), window=WINDOW)
+                txs=rebalance_txs(), window=WINDOW, expected_amounts_out=(0, 10 ** 18))   # out of range above: all token1
     base.update(kw)
     return X.RebalancePlan(**base)
 
@@ -876,6 +1081,66 @@ def test_stage7_clmm_rebalance_gates(tmp_path, pos_kw, plan_kw, why):
     r = ex.rebalance_clmm_position(clmm_position(**pos_kw), rebalance_plan(**plan_kw))
     assert r.status == "REFUSED" and why in r.reasons, r
     assert signer.signed == [] and poster.calls == []
+
+
+DEC, COL, MINT = X.SEL_DECREASE_LIQUIDITY, X.SEL_COLLECT, X.SEL_MINT
+
+
+@pytest.mark.parametrize("steps,plan_kw,why", [
+    ({DEC: dict(amount0_min=0, amount1_min=0)}, {}, "DECREASE_AMOUNT_MIN_OUTSIDE_SLIPPAGE"),          # zero mins
+    ({DEC: dict(amount1_min=990 * 10 ** 15)}, {}, "DECREASE_AMOUNT_MIN_OUTSIDE_SLIPPAGE"),            # 100 bp > 20 bp plan
+    ({DEC: dict(deadline=2 ** 256 - 1)}, {}, "DECREASE_DEADLINE_OUTSIDE_PLAN"),                       # max deadline
+    ({DEC: dict(deadline=NOW // 1000)}, {}, "DECREASE_DEADLINE_OUTSIDE_PLAN"),
+    ({DEC: dict(token_id=43)}, {}, "DECREASE_TOKEN_ID_MISMATCH"),
+    ({DEC: dict(liquidity=0)}, {}, "DECREASE_LIQUIDITY_INVALID"),
+    ({COL: dict(recipient=FOREIGN)}, {}, "COLLECT_RECIPIENT_NOT_SIGNER"),                            # foreign recipient
+    ({COL: dict(token_id=7)}, {}, "COLLECT_TOKEN_ID_MISMATCH"),
+    ({COL: dict(amount1_max=10 ** 17)}, {}, "COLLECT_MAX_INVALID"),
+    ({MINT: dict(recipient=FOREIGN)}, {}, "MINT_RECIPIENT_NOT_SIGNER"),
+    ({MINT: dict(tick_lower=1080)}, {}, "MINT_TICKS_NOT_PLAN_RANGE"),
+    ({MINT: dict(tick_upper=-1260)}, {}, "MINT_TICKS_NOT_PLAN_RANGE"),
+    ({MINT: dict(amount0_min=0, amount1_min=0)}, {}, "MINT_AMOUNT_MIN_OUTSIDE_SLIPPAGE"),
+    ({MINT: dict(amount0_min=6 * 10 ** 17)}, {}, "MINT_AMOUNT_MIN_OUTSIDE_SLIPPAGE"),                 # min above desired
+    ({MINT: dict(deadline=2 ** 256 - 1)}, {}, "MINT_DEADLINE_OUTSIDE_PLAN"),
+    ({MINT: dict(token0=TOKEN1, token1=TOKEN)}, {}, "MINT_POOL_INVALID"),
+    ({MINT: dict(tail="00" * 32)}, {}, "REBALANCE_CALLDATA_MALFORMED"),                              # trailing bytes
+    ({}, dict(expected_amounts_out=None), "EXPECTED_AMOUNTS_OUT_INVALID"),
+    ({}, dict(expected_amounts_out=(0, 0)), "EXPECTED_AMOUNTS_OUT_INVALID"),
+    ({}, dict(txs=rebalance_txs(value_wei=1)), "REBALANCE_TX_VALUE_NOT_ZERO"),
+    ({}, dict(txs=rebalance_txs(order=(DEC, COL, X.SEL_INCREASE_LIQUIDITY))), "REBALANCE_INCREASE_LIQUIDITY_CANNOT_BIND_RANGE"),
+])
+def test_stage7_clmm_rebalance_calldata_is_bound_to_the_plan(tmp_path, steps, plan_kw, why):
+    ex, rail, relay, poster, signer, sim, _ = stage7(tmp_path)
+    kw = dict(plan_kw)
+    kw.setdefault("txs", rebalance_txs(steps=steps))
+    r = ex.rebalance_clmm_position(clmm_position(), rebalance_plan(**kw))
+    assert r.status == "REFUSED" and why in r.reasons, r
+    assert signer.signed == [] and poster.calls == []
+
+
+def test_stage7_clmm_rebalance_needs_a_known_signer_and_decodes_negative_ticks(tmp_path):
+    ex, *_ = stage7(tmp_path)
+    assert ex.signer_address == SENDER                                       # default: the relay's sender
+    ex.signer_address = None
+    reasons, _ = ex.rebalance_reasons(clmm_position(), rebalance_plan())
+    assert "SIGNER_ADDRESS_UNKNOWN" in reasons
+    with pytest.raises(X.ExecutorConfigError):
+        stage7_rail = defi.DefiYieldClmmRail(tmp_path / "s2.json", halt_path=None)
+        X.DefiClmmYieldLiveExecutor(stage7_rail, make_relay(FakeRelay()), tx_signer=Signer(), eth_call_simulator=Simulator(),
+                                    signer_address="not-an-address")
+    assert X.abi_int24(int(abi_word(-887220), 16)) == -887220 and X.abi_int24(int(abi_word(1260), 16)) == 1260
+    assert X.abi_int24(2 ** 24) is None
+    pos = clmm_position(tick_lower=-1020, tick_upper=-600, current_tick=-1200)
+    steps = {MINT: dict(tick_lower=-1260, tick_upper=-1140)}
+    ex2, rail2, relay2, poster2, signer2, *_ = stage7(tmp_path / "neg")
+    r = ex2.rebalance_clmm_position(pos, rebalance_plan(new_tick_lower=-1260, new_tick_upper=-1140,
+                                                         txs=rebalance_txs(steps=steps), expected_amounts_out=(10 ** 18, 0),
+                                                         ))
+    assert r.status == "REFUSED" and "DECREASE_AMOUNT_MIN_OUTSIDE_SLIPPAGE" in r.reasons   # mins were set for token1, not token0
+    steps[DEC] = dict(amount0_min=999 * 10 ** 15, amount1_min=0)
+    r = ex2.rebalance_clmm_position(pos, rebalance_plan(new_tick_lower=-1260, new_tick_upper=-1140, intent_key="rebal-neg",
+                                                         txs=rebalance_txs(steps=steps), expected_amounts_out=(10 ** 18, 0)))
+    assert r.status == relay_mod.STATE_SENT, r
 
 
 def test_stage7_in_range_position_is_left_alone(tmp_path):

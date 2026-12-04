@@ -34,30 +34,42 @@ STATE TRANSITIONS
   Stage 5 execute_option_with_hedge
     PLAN -(gates fail)-> REFUSED
          -(option REJECTED / not accepted)-> OPTION_NOT_PLACED | -(filled 0)-> OPTION_NOT_FILLED
-         -(option fill unknown)-> HALT + reduce-only unwind of the whole order -> OPTION_FILL_UNKNOWN_UNWOUND | ..._UNWIND_INCOMPLETE
-         -(filled f > 0)-> hedge -(confirmed within max_unhedged_delta)-> HEDGED
+         -(option fill unknown after a second lookup by cloid)-> HALT + reduce-only unwind capped at (venue position - booked
+           position on the instrument), nothing without a position read -> OPTION_FILL_UNKNOWN_UNWIND_INCOMPLETE (RECONCILE_REQUIRED)
+         -(filled f > 0)-> hedge -(an unknown answer, ALREADY_AT_VENUE included, is looked up by its nonce first)
+                                 -(confirmed within max_unhedged_delta)-> HEDGED
                                  -(refused / UNKNOWN / RESTING / partial / timed out)-> HALT, option unwind (f contracts, reduce-only,
-                                   market) + hedge unwind (whatever may have filled, reduce-only)
+                                   market) + hedge take-back (the confirmed fill; unknown: capped at venue net - booked hedges, or
+                                   nothing and RECONCILE_REQUIRED)
                                    -> HEDGE_FAILED_UNWOUND | HEDGE_FAILED_UNWIND_INCOMPLETE  (unhedged_delta_residual recorded)
   Stage 6 execute_dutch_book_pair
     PLAN -(price / fee / edge / caps / gates fail)-> REFUSED (no transport touched)
          -> leg1 (thinner) -(nothing filled)-> LEG1_NOT_FILLED
-                           -(fill unknown)-> RAIL_HALT, reduce-only exit of leg 1 -> LEG1_UNKNOWN_EXITED | RAIL_HALT
+                           -(fill unknown after a second lookup)-> RAIL_HALT, reduce-only exit of leg 1 capped at (shares held
+                             - shares booked on that market / outcome), none without a position read -> LEG1_UNKNOWN_EXITED | RAIL_HALT
                            -(filled f1)-> leg2 sized floor(f1, common step)
                                -(filled in full)-> PAIR_HEDGED
                                -(partial / refused)-> reduce-only exit of each leg's surplus -> PAIR_PARTIAL_SURPLUS_EXITED | RAIL_HALT
-                               -(unknown)-> RAIL_HALT, reduce-only exit of both legs -> LEG2_UNKNOWN_EXITED | RAIL_HALT
+                               -(unknown after a second lookup)-> RAIL_HALT, exit of leg 1's confirmed f1 and of leg 2 capped as
+                                 above -> LEG2_UNKNOWN_EXITED | RAIL_HALT   (every unknown fill: RECONCILE_REQUIRED)
   Stage 7 open / reduction / deleverage / rebalance
     CHECK (executor gates, calldata, chain) -> rail.execute -> bridge: sign -> relay bundle -> eth_call simulation (must return ok and
     the exact bundle_id and tx hashes) -> relay eth_callBundle -> relay eth_sendBundle -> SENT | SEND_UNCONFIRMED | SEND_FAILED.
     An opening whose simulation fails is never broadcast (SIMULATION_REFUSED); a reduction's simulation failure is a warning only
     (the relay still simulates, and a reverting bundle is dropped whole: revertingTxHashes is always empty).
+    Watchdog retry: an attempt whose journalled RESULT says broadcast False is dead; the next tick uses intent_key + ".r<n>" and must
+    target a later block (a new bundle id), else DELEVERAGE_RETRY_NEEDS_NEW_TARGET_BLOCK. An attempt that may have been broadcast
+    (no RESULT, or broadcast True / UNKNOWN) keeps its key: DUPLICATE_LOOKUP_REQUIRED, never resent.
+    CLMM rebalance: decreaseLiquidity / collect / mint calldata is ABI-decoded and bound to the plan (token id, ticks, deadlines,
+    slippage-bounded mins, recipient == signer) before anything is signed.
 
 INVARIANTS
   I1 no opening unless every arming flag (executor, rail, transport) is exactly "1" and nothing is halted;
   I2 a naked short option is refused by this executor before the rail sees it (the rail refuses it again: two independent blocks);
-  I3 a filled option contract is never left both unhedged and open: either the hedge confirms or the rail is halted and the filled
-     contracts are unwound reduce-only, and the receipt says whether the unwind was confirmed;
+  I3 a CONFIRMED filled option contract is never left both unhedged and open: either the hedge confirms or the rail is halted and
+     the filled contracts are unwound reduce-only, and the receipt says whether the unwind was confirmed; a fill nobody can confirm
+     is never torn down blind (a reduce-only on a shared instrument is bounded by the NET position, which holds earlier hedged
+     trades): it is capped by a position read or left to reconciliation with the rail halted;
   I4 a Dutch-book pair is only started when sum(p_i + fee_i / shares) < 1 - min_edge_buffer at the exact fee schedules, and both rails'
      own edge gates would pass; leg 2 never exceeds what leg 1 filled;
   I5 a Stage 7 opening is broadcast only after a passing eth_call simulation of exactly the bundle being sent;
@@ -67,8 +79,9 @@ INVARIANTS
 FAILURE MODES
   crash mid-workflow   every leg's id is deterministic (rail cloid from cycle + tag; Stage 7 cloid from intent_key): the next pass rebuilds
                        the same ids and the rails' lookup-first returns DUPLICATE instead of sending again.
-  disconnect / timeout a send that raised is SEND_UNKNOWN at the rail; the executor resolves it by one lookup and otherwise assumes the
-                       worst (whole order filled) and unwinds reduce-only, which the venue bounds by the real position.
+  disconnect / timeout a send that raised is SEND_UNKNOWN at the rail; the executor looks it up by its deterministic id (twice) and
+                       otherwise unwinds only what a venue position read shows this trade can have added, or nothing (HALT +
+                       RECONCILE_REQUIRED): never the whole order blind, which could close an earlier hedged trade.
   partial fill         the working remainder of a partly filled leg is cancelled before anything is sized from it; a cancel that cannot
                        be confirmed halts the rail.
   stale book / margin  openings refuse on a stale mark (rail), stale portfolio margin (Stage 5), stale HF telemetry (Stage 7 openings);
@@ -87,6 +100,7 @@ import time
 from dataclasses import dataclass, field
 from decimal import (ROUND_FLOOR, ROUND_HALF_EVEN, Context, Decimal, DecimalException, DivisionByZero, Inexact, InvalidOperation,
                      Overflow, Rounded)
+from fractions import Fraction
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
@@ -95,8 +109,10 @@ from . import deribit_options_exec as drb
 from . import prediction_markets_exec as pmx
 from .deribit_mt5_pred_transports import (DERIBIT_PRODUCTION_HOST, KALSHI_FEE_RATE, KALSHI_PRODUCTION_HOST,
                                           POLYMARKET_PRODUCTION_HOST, kalshi_fee_cents)
-from .hl_universal_router import EXIT_SLIPPAGE, FLATTEN, OPEN, REDUCE, HLUniversalOrderIntent
-from .onchain_relay_transports import (EVM_CHAINS, STATE_SEND_UNCONFIRMED, STATE_SENT, STATE_SIMULATED_OK, validate_evm_raw_tx)
+from .hl_universal_router import EXIT_SLIPPAGE, FLATTEN, OPEN, REDUCE, VENUE_HL, HLUniversalOrderIntent
+from .hl_universal_router import _answer as hl_answer
+from .onchain_relay_transports import (EVM_CHAINS, STATE_SEND_FAILED, STATE_SEND_UNCONFIRMED, STATE_SENDING, STATE_SENT,
+                                       STATE_SIMULATED_OK, validate_evm_raw_tx)
 from .onchain_relay_transports import TransportBlocked as RelayBlocked
 
 LIVE_ORDER_CAPABLE = False            # no live entry point imports this module; flipping it is the owner's Lane B promotion
@@ -123,6 +139,8 @@ DEFAULT_EMERGENCY_HF_FLOOR = Decimal("1.35")
 DEFAULT_MAX_FEE_PER_GAS_WEI = 500 * 10 ** 9          # 500 gwei: a local ceiling, not a venue rule
 MIN_GAS_LIMIT, MAX_GAS_LIMIT = 21_000, 30_000_000
 CLOCK_SLACK_MS = 1_000
+MAX_DELEVERAGE_ATTEMPTS = 32          # per intent key: attempt 0 is the key itself, attempt n the key + ".r<n>"
+MAX_UINT128 = 2 ** 128 - 1
 
 _X = Context(prec=80, rounding=ROUND_HALF_EVEN, traps=[InvalidOperation, DivisionByZero, Overflow, Inexact, Rounded])
 _ZERO, _ONE = Decimal(0), Decimal(1)
@@ -320,6 +338,20 @@ def _cancel_rest(transport: Any, cloid: str) -> Tuple[bool, Optional[Decimal]]:
     return _status(rec) not in _WORKING_STATUSES, filled
 
 
+def read_position(reader: Optional[Callable[..., Any]], *args: Any) -> Optional[Decimal]:
+    """A venue position read through an injected reader: a number, or a mapping carrying "size" (signed, long > 0) or "shares".
+    None when there is no reader, it raised, or the answer is not an exact number (the caller then refuses to guess)."""
+    if reader is None:
+        return None
+    try:
+        ans = reader(*args)
+        if isinstance(ans, Mapping):
+            ans = ans.get("size", ans.get("shares"))
+        return num(ans, "position")
+    except Exception:
+        return None
+
+
 def _closed(res: drb.ExecResult, size: Decimal, transport: Any) -> bool:
     """A reduce-only close the venue confirms done for at least size."""
     if res.status == drb.NOTHING_TO_REDUCE:
@@ -417,6 +449,21 @@ class HLRouterDeltaHedge:
         if not callable(getattr(router, "execute", None)):
             raise ExecutorConfigError("HLRouterDeltaHedge needs an HLUniversalRouter (execute)")
         self.router = router
+        self._cloids: Dict[str, str] = {}
+
+    def lookup(self, order: HedgeOrder, answer: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+        """The venue's record of a hedge order, by the cloid the router answered with (or the one it gave this nonce before), read
+        with the router's own parser. None when there is no cloid to ask about or the venue has no record."""
+        cloid = answer.get("cloid") if isinstance(answer, Mapping) else None
+        cloid = cloid if isinstance(cloid, str) and cloid else self._cloids.get(order.nonce)
+        ask = getattr(getattr(self.router, "transport", None), "lookup_order_by_cloid", None)
+        if not cloid or not callable(ask):
+            return None
+        rec = ask(VENUE_HL, order.symbol, cloid)
+        if not isinstance(rec, Mapping):
+            return None
+        status, filled = hl_answer(rec)
+        return {"status": status, "filled_qty": filled, "cloid": cloid}
 
     def __call__(self, order: HedgeOrder) -> Mapping[str, Any]:
         s = order.spec
@@ -434,6 +481,8 @@ class HLRouterDeltaHedge:
                                         price=price, nonce_bucket=order.nonce, action=action, reduce_only=order.reduce_only,
                                         stop_loss_trigger=stop, bid=bid, ask=ask, quote_recv_ms=s.quote_recv_ms)
         res = self.router.execute(intent)
+        if isinstance(res.cloid, str) and res.cloid:
+            self._cloids[order.nonce] = res.cloid
         return {"status": res.status, "filled_qty": res.filled_qty, "cloid": res.cloid, "reasons": ",".join(res.reasons)}
 
 
@@ -466,13 +515,25 @@ class DeribitVolLiveExecutor:
 
     rail: a DeribitOptionsRail; transport: its DeribitV2SignedTransport (or a double with lookup / send / cancel). The rail must send
     through this transport: a rail on the default DisarmedTransport is wired to it here, any other transport is refused.
-    hedge_router: callable(HedgeOrder) -> {"status", "filled_qty"} (HLRouterDeltaHedge, or a Deribit perp hedge callable)."""
+    hedge_router: callable(HedgeOrder) -> {"status", "filled_qty"} (HLRouterDeltaHedge, or a Deribit perp hedge callable).
+    hedge_lookup: callable(HedgeOrder, answer) -> the venue's record of that hedge (default: hedge_router.lookup when it has one).
+    hedge_position_reader: callable(symbol) -> the venue's signed net perp position (long > 0); option_position_reader:
+    callable(instrument_name) -> the signed net option position (default: transport.position, Deribit private/get_position).
+
+    Unknown fills are never torn down blind. A reduce-only order on a shared instrument is bounded by the account's NET position,
+    which holds every earlier hedged trade too, so an unwind sized from a fill nobody confirmed could close another trade's leg.
+    Order: look the order up by its deterministic id; if it is still unknown, unwind at most (venue position - what this executor
+    has booked on that instrument), capped at this trade's size; with no position read, send nothing and flag RECONCILE_REQUIRED
+    (the rail stays halted either way)."""
 
     def __init__(self, rail: drb.DeribitOptionsRail, transport: Any, hedge_router: Optional[Callable[[HedgeOrder], Any]], *,
                  env: Optional[Mapping[str, str]] = None, now_ms: Optional[Callable[[], int]] = None,
                  max_margin_age_ms: int = 15_000, max_im_utilization: Any = Decimal("0.50"),
                  max_mm_utilization: Any = Decimal("0.35"), contract_multiplier: Any = Decimal("1"),
-                 max_unhedged_delta: Any = Decimal("0"), max_hedge_qty: Any = Decimal("50"), hedge_timeout_ms: int = 5_000) -> None:
+                 max_unhedged_delta: Any = Decimal("0"), max_hedge_qty: Any = Decimal("50"), hedge_timeout_ms: int = 5_000,
+                 hedge_lookup: Optional[Callable[[HedgeOrder, Mapping[str, Any]], Any]] = None,
+                 hedge_position_reader: Optional[Callable[[str], Any]] = None,
+                 option_position_reader: Optional[Callable[[str], Any]] = None) -> None:
         if not isinstance(rail, drb.DeribitOptionsRail):
             raise ExecutorConfigError("rail must be a DeribitOptionsRail")
         require_mainnet_transport(transport, DERIBIT_PRODUCTION_HOST, "deribit transport")
@@ -498,6 +559,15 @@ class DeribitVolLiveExecutor:
         self.hedge_timeout_ms = hedge_timeout_ms
         if self.contract_multiplier <= 0 or self.max_unhedged_delta < 0 or self.max_hedge_qty <= 0:
             raise ExecutorConfigError("contract_multiplier and max_hedge_qty must be > 0, max_unhedged_delta >= 0")
+        hedge_lookup = hedge_lookup if hedge_lookup is not None else getattr(hedge_router, "lookup", None)
+        option_position_reader = (option_position_reader if option_position_reader is not None
+                                  else getattr(transport, "position", None))
+        for f in (hedge_lookup, hedge_position_reader, option_position_reader):
+            if f is not None and not callable(f):
+                raise ExecutorConfigError("hedge_lookup and the position readers must be callable")
+        self.hedge_lookup = hedge_lookup
+        self.hedge_position_reader = hedge_position_reader
+        self.option_position_reader = option_position_reader
         self._lock = threading.RLock()
         self._halted = False
         self._options: Dict[Tuple[str, str], drb.OptionPosition] = {}
@@ -602,19 +672,51 @@ class DeribitVolLiveExecutor:
             res = self.rail.submit(order)
             if res.status in (drb.REJECTED, drb.NOT_ACCEPTED):
                 return VolExecReceipt("OPTION_NOT_PLACED", res.reasons, res)
-            filled, vstatus = _venue_fill(res, self.transport)
-            remainder_open = filled is not None and vstatus in _WORKING_STATUSES
-            if remainder_open:                                    # the rest could fill later, unhedged: cancel it first
-                confirmed, final = _cancel_rest(self.transport, res.cloid)
-                filled = final if confirmed else None
+            filled = self._option_fill(res)
+            if filled is None:                                    # one more lookup by the deterministic cloid before giving up
+                filled = self._option_fill(res)
             if filled is None:
                 return self._fail_unknown_option(order, res, delta)
             if filled <= 0:
                 return VolExecReceipt("OPTION_NOT_FILLED", res.reasons, res, _ZERO)
             return self._hedge_fill(order, res, filled, delta, hedge)
 
+    def _option_fill(self, res: drb.ExecResult) -> Optional[Decimal]:
+        """The option's final fill (venue record or one lookup; a resting remainder cancelled first), or None when unknowable."""
+        filled, vstatus = _venue_fill(res, self.transport)
+        if filled is not None and vstatus in _WORKING_STATUSES:   # the rest could fill later, unhedged: cancel it first
+            confirmed, final = _cancel_rest(self.transport, res.cloid)
+            filled = final if confirmed else None
+        return filled
+
     def _signed(self, side: str, amount: Decimal) -> Decimal:
         return amount if side == "BUY" else amount.copy_negate()
+
+    def _added_by_trade(self, venue_signed: Optional[Decimal], booked_signed: Decimal, side: str, cap: Decimal) -> Optional[Decimal]:
+        """How much of `side` this trade can have added: venue net - this executor's booked net, in the trade's direction, within
+        [0, cap]. None when the venue position could not be read."""
+        if venue_signed is None:
+            return None
+        added = sub(venue_signed, booked_signed)
+        added = added if side == "BUY" else added.copy_negate()
+        return min(cap, max(_ZERO, added))
+
+    def _booked_option(self, instrument: str) -> Decimal:
+        return add(*[self._signed(p.side, p.amount) for (name, _), p in self._options.items() if name == instrument])
+
+    def _booked_hedge(self, symbol: str) -> Decimal:
+        return add(*[self._signed(p.side, p.qty) for (sym, _), p in self._hedges.items() if sym == symbol])
+
+    def _lookup_hedge(self, horder: HedgeOrder, fill: HedgeFill) -> HedgeFill:
+        """An unknown hedge answer (a raise, a timeout, DUPLICATE / ALREADY_AT_VENUE on a crash-retry) is looked up by its
+        deterministic nonce / cloid before anything is decided from it. A known answer from the lookup replaces it."""
+        if fill.known or self.hedge_lookup is None:
+            return fill
+        try:
+            got = read_hedge_answer(self.hedge_lookup(horder, dict(fill.raw)))
+        except Exception:
+            return fill
+        return HedgeFill(got.status, got.filled_qty, dict(got.raw, resolved_by_lookup=True)) if got.known else fill
 
     def _hedge_fill(self, order: drb.OptionOrder, res: drb.ExecResult, filled: Decimal, delta: Decimal,
                     hedge: HedgeSpec) -> VolExecReceipt:
@@ -637,6 +739,7 @@ class DeribitVolLiveExecutor:
             fill = HedgeFill("UNKNOWN", None, {"error": type(e).__name__})
         if self._now_ms() - t0 > self.hedge_timeout_ms and fill.status != "FILLED":
             fill = HedgeFill("UNKNOWN", None, dict(fill.raw, timed_out=True))
+        fill = self._lookup_hedge(horder, fill)
         signed_hedge = self._signed(side, fill.filled_qty) if fill.filled_qty is not None else _ZERO
         residual = add(position_delta, signed_hedge)              # what stays unhedged (the lot-step remainder at best)
         got = fill.filled_qty if fill.known else None
@@ -652,14 +755,25 @@ class DeribitVolLiveExecutor:
 
     def _fail_hedge(self, order: drb.OptionOrder, res: drb.ExecResult, filled: Decimal, position_delta: Decimal, size: Decimal,
                     side: str, fill: HedgeFill, residual: Decimal, hedge: HedgeSpec) -> VolExecReceipt:
-        """The hedge failed or cannot be confirmed: HALT, unwind the filled option contracts reduce-only (market), and take back whatever
-        part of the hedge may have filled (reduce-only, so it can never open)."""
+        """The hedge failed or cannot be confirmed: HALT, unwind the filled option contracts reduce-only (market), and take back the
+        part of the hedge this trade added (reduce-only, so it can never open): the confirmed fill, else at most what the venue
+        position shows above this executor's booked hedges; with neither, nothing is sent and the receipt asks for reconciliation."""
         self.halt()
         unwinds: List[Any] = []
+        why: List[str] = [f"HEDGE_{fill.status}"]
         opt_res = self._unwind_option(order, filled)
         unwinds.append(opt_res)
         confirmed = _closed(opt_res, filled, self.transport)
-        exposure = fill.filled_qty if fill.known else size        # unknown: assume the whole hedge filled (reduce-only bounds it)
+        if fill.known:
+            exposure: Optional[Decimal] = fill.filled_qty
+        else:
+            exposure = self._added_by_trade(read_position(self.hedge_position_reader, hedge.symbol),
+                                            self._booked_hedge(hedge.symbol), side, size)
+            if exposure is not None:
+                exposure = floor_step(exposure, num(hedge.qty_step, "hedge_qty_step"))
+            why += ["HEDGE_TAKEBACK_CAPPED_BY_POSITION" if exposure is not None else "HEDGE_POSITION_UNREADABLE",
+                    "RECONCILE_REQUIRED"]
+            confirmed = False                                     # a fill nobody confirmed may still land: never "unwound"
         if exposure and exposure > 0:
             back = self._send_hedge(HedgeOrder(hedge.symbol, "SELL" if side == "BUY" else "BUY", exposure, f"{res.cloid}|hedge-unwind",
                                                True, "HALT", hedge))
@@ -669,20 +783,34 @@ class DeribitVolLiveExecutor:
         status = "HEDGE_FAILED_UNWOUND" if confirmed else "HEDGE_FAILED_UNWIND_INCOMPLETE"
         _journal(self.rail, "EXEC5_HEDGE_FAILED", res.cloid, self._now_ms(),
                  {"filled": filled, "hedge_status": fill.status, "hedge_filled": fill.filled_qty,
-                  "unhedged_delta_residual": residual, "hedge_fill_known": fill.known, "unwind_confirmed": confirmed})
-        return VolExecReceipt(status, (f"HEDGE_{fill.status}",), res, filled, position_delta, size, side, fill, residual, fill.known,
+                  "unhedged_delta_residual": residual, "hedge_fill_known": fill.known, "hedge_takeback": exposure,
+                  "unwind_confirmed": confirmed, "reasons": list(why)})
+        return VolExecReceipt(status, tuple(why), res, filled, position_delta, size, side, fill, residual, fill.known,
                               True, tuple(unwinds), confirmed)
 
     def _fail_unknown_option(self, order: drb.OptionOrder, res: drb.ExecResult, delta: Decimal) -> VolExecReceipt:
-        """The option's fill cannot be known: HALT and unwind the whole order reduce-only (the venue bounds it by the real position);
-        nothing is hedged against a number nobody knows."""
+        """The option's fill cannot be known even after a second lookup by its cloid: HALT, nothing is hedged against a number nobody
+        knows, and the unwind is capped at what this trade can have added (venue position - this executor's booked position on the
+        instrument, at most the order amount). A reduce-only of the whole order could close an earlier, hedged trade's contracts and
+        leave its hedge naked. No position read: nothing is sent, RECONCILE_REQUIRED. The receipt is never "unwound" (the order may
+        still fill)."""
         self.halt()
         amount = num(order.amount, "amount")
-        opt_res = self._unwind_option(order, amount)
-        confirmed = _closed(opt_res, amount, self.transport)
-        _journal(self.rail, "EXEC5_OPTION_UNKNOWN", res.cloid, self._now_ms(), {"amount": amount, "unwind_confirmed": confirmed})
-        return VolExecReceipt("OPTION_FILL_UNKNOWN_UNWOUND" if confirmed else "OPTION_FILL_UNKNOWN_UNWIND_INCOMPLETE",
-                              ("OPTION_FILL_UNKNOWN",), res, None, None, None, None, None, None, False, True, (opt_res,), confirmed)
+        why = ["OPTION_FILL_UNKNOWN"]
+        try:
+            instrument = drb.instrument_name(order.leg)
+            cap = self._added_by_trade(read_position(self.option_position_reader, instrument), self._booked_option(instrument),
+                                       order.side, amount)
+        except drb.RailInputError:
+            cap = None
+        why += ["OPTION_UNWIND_CAPPED_BY_POSITION" if cap is not None else "OPTION_POSITION_UNREADABLE", "RECONCILE_REQUIRED"]
+        unwinds: Tuple[Any, ...] = ()
+        if cap is not None and cap > 0:
+            unwinds = (self._unwind_option(order, cap),)
+        _journal(self.rail, "EXEC5_OPTION_UNKNOWN", res.cloid, self._now_ms(),
+                 {"amount": amount, "unwind_amount": cap, "reasons": list(why)})
+        return VolExecReceipt("OPTION_FILL_UNKNOWN_UNWIND_INCOMPLETE", tuple(why), res, None, None, None, None, None, None, False,
+                              True, unwinds, False)
 
     def _unwind_option(self, order: drb.OptionOrder, amount: Decimal) -> drb.ExecResult:
         close = "BUY" if order.side == "SELL" else "SELL"
@@ -871,12 +999,21 @@ class PredictionArbLiveExecutor:
     """Stage 6. Dutch-book / cross-venue pairs on the binary-markets rail (module docstring: states, invariants, failures).
 
     The rail must send through a PredictionVenueRouter over the two transports given: a rail on the default DisarmedTransport is
-    wired to one here; a rail on any other transport is refused."""
+    wired to one here; a rail on any other transport is refused.
+
+    position_reader: callable(venue, market_id, outcome) -> shares held at the venue. A leg whose fill stays unknown after a second
+    lookup by its cloid is exited only up to (shares held - shares this executor has booked on that market / outcome), at most the
+    leg's size: a reduce-only SELL of the whole leg could sell an earlier hedged pair's shares. No reader: no exit, the rail halts
+    and the receipt says RECONCILE_REQUIRED."""
 
     def __init__(self, rail: pmx.PredictionMarketsRail, polymarket: Any, kalshi: Any, *, env: Optional[Mapping[str, str]] = None,
                  now_ms: Optional[Callable[[], int]] = None, min_edge_buffer: Any = Decimal("0.01"),
                  polymarket_fee_bps: Any = Decimal("0"), kalshi_fee_rate: Any = KALSHI_FEE_RATE,
-                 max_market_notional_usd: Any = Decimal("500"), max_total_notional_usd: Any = Decimal("2000")) -> None:
+                 max_market_notional_usd: Any = Decimal("500"), max_total_notional_usd: Any = Decimal("2000"),
+                 position_reader: Optional[Callable[[str, str, str], Any]] = None) -> None:
+        if position_reader is not None and not callable(position_reader):
+            raise ExecutorConfigError("position_reader must be callable")
+        self.position_reader = position_reader
         if not isinstance(rail, pmx.PredictionMarketsRail):
             raise ExecutorConfigError("rail must be a PredictionMarketsRail")
         require_mainnet_transport(polymarket, POLYMARKET_PRODUCTION_HOST, "polymarket transport")
@@ -1063,6 +1200,32 @@ class PredictionArbLiveExecutor:
                                                strategy_id=strategy_id, reduce_only=True))
         return res, _closed(res, shares, self.router.for_venue(leg.venue))
 
+    def _resolve_leg(self, res: drb.ExecResult, venue: str) -> Optional[Decimal]:
+        """A leg's final fill; one more lookup by its deterministic cloid before it is called unknown."""
+        f, _ = self._leg_fill(res, venue)
+        return f if f is not None else self._leg_fill(res, venue)[0]
+
+    def _unknown_exit_cap(self, leg: ArbLeg, size: Decimal) -> Optional[Decimal]:
+        """What a leg whose fill is unknown can have added: venue shares held - shares booked here on that market / outcome, within
+        [0, size] and on the venue's size step. None without a usable position read (then nothing is sold)."""
+        held = read_position(self.position_reader, leg.venue, leg.market_id, leg.outcome)
+        if held is None:
+            return None
+        booked = add(*[p.shares for p in self._positions
+                       if (p.venue, p.market_id, p.outcome) == (leg.venue, leg.market_id, leg.outcome)])
+        return floor_step(min(size, max(_ZERO, sub(held, booked))), self._rule(leg.venue).size_step)
+
+    def _exit_unknown(self, leg: ArbLeg, size: Decimal, cycle: str, tag: str,
+                      strategy_id: str) -> Tuple[Optional[drb.ExecResult], bool, str]:
+        """(exit result or None, nothing left open that this leg can have added, reason) for a leg whose fill is unknown."""
+        cap = self._unknown_exit_cap(leg, size)
+        if cap is None:
+            return None, False, "POSITION_UNREADABLE"
+        if cap <= 0:
+            return None, True, "EXIT_CAPPED_BY_POSITION"
+        ex, ok = self._exit(leg, cap, cycle, tag, strategy_id)
+        return ex, ok, "EXIT_CAPPED_BY_POSITION"
+
     def _run_pair(self, plan: ArbPlan, cycle: str, event_key: str, strategy_id: str) -> ArbReceipt:
         l1, l2 = plan.first, plan.second
         p1, p2 = num(l1.limit_price, "limit_price"), num(l2.limit_price, "limit_price")
@@ -1070,12 +1233,14 @@ class PredictionArbLiveExecutor:
                                             implied_prob(p2, plan.fees[1], plan.shares)))
         if res1.status in (drb.REJECTED, drb.NOT_ACCEPTED):
             return ArbReceipt("LEG1_NOT_PLACED", res1.reasons, plan, res1, _ZERO)
-        f1, _ = self._leg_fill(res1, l1.venue)
-        if f1 is None:                                            # unknown: halt and sell back whatever leg 1 may hold
+        f1 = self._resolve_leg(res1, l1.venue)
+        if f1 is None:                                            # unknown: halt; sell back only what leg 1 can have added
             self.halt()
-            ex, ok = self._exit(l1, plan.shares, cycle, derived_tag("arbx1", event_key), strategy_id)
-            return ArbReceipt("LEG1_UNKNOWN_EXITED" if ok else "RAIL_HALT", ("LEG1_FILL_UNKNOWN",), plan, res1, None, exits=(ex,),
-                              rail_halted=True)
+            ex, ok, why = self._exit_unknown(l1, plan.shares, cycle, derived_tag("arbx1", event_key), strategy_id)
+            _journal(self.rail, "EXEC6_RESULT", f"arb:{event_key}:{cycle}", self._now_ms(),
+                     {"status": "LEG1_FILL_UNKNOWN", "exit": why, "exit_confirmed": ok})
+            return ArbReceipt("LEG1_UNKNOWN_EXITED" if ok else "RAIL_HALT", ("LEG1_FILL_UNKNOWN", why, "RECONCILE_REQUIRED"), plan,
+                              res1, None, exits=(ex,) if ex is not None else (), rail_halted=True)
         if f1 <= 0:
             return ArbReceipt("LEG1_NOT_FILLED", res1.reasons, plan, res1, _ZERO)
         step = max(self._rule(l1.venue).size_step, self._rule(l2.venue).size_step)
@@ -1087,13 +1252,15 @@ class PredictionArbLiveExecutor:
         if q2 > 0:
             res2 = self.rail.submit(self._order(l2, q2, cycle, derived_tag("arb2", event_key), strategy_id,
                                                 implied_prob(p1, _ZERO, q2)))
-            f2 = _ZERO if res2.status in (drb.REJECTED, drb.NOT_ACCEPTED) else self._leg_fill(res2, l2.venue)[0]
-        if f2 is None:                                            # leg 2 unknown: halt, exit both legs reduce-only
+            f2 = _ZERO if res2.status in (drb.REJECTED, drb.NOT_ACCEPTED) else self._resolve_leg(res2, l2.venue)
+        if f2 is None:                                            # leg 2 unknown: halt, exit leg 1's confirmed fill, leg 2 capped
             self.halt()
             ex1, ok1 = self._exit(l1, f1, cycle, derived_tag("arbx1", event_key), strategy_id)
-            ex2, ok2 = self._exit(l2, q2, cycle, derived_tag("arbx2", event_key), strategy_id)
-            return ArbReceipt("LEG2_UNKNOWN_EXITED" if ok1 and ok2 else "RAIL_HALT", ("LEG2_FILL_UNKNOWN",), plan, res1, f1, res2,
-                              None, exits=(ex1, ex2), rail_halted=True)
+            ex2, ok2, why = self._exit_unknown(l2, q2, cycle, derived_tag("arbx2", event_key), strategy_id)
+            _journal(self.rail, "EXEC6_RESULT", f"arb:{event_key}:{cycle}", self._now_ms(),
+                     {"status": "LEG2_FILL_UNKNOWN", "leg1_filled": f1, "exit": why, "exit_confirmed": ok1 and ok2})
+            return ArbReceipt("LEG2_UNKNOWN_EXITED" if ok1 and ok2 else "RAIL_HALT", ("LEG2_FILL_UNKNOWN", why, "RECONCILE_REQUIRED"),
+                              plan, res1, f1, res2, None, exits=tuple(e for e in (ex1, ex2) if e is not None), rail_halted=True)
         hedged = min(floor_step(f2, step), f1) if f2 > 0 else _ZERO
         surplus1, surplus2 = sub(f1, hedged), sub(f2, hedged)
         exits: List[drb.ExecResult] = []
@@ -1207,8 +1374,9 @@ class RebalancePlan:
     hedge_ref: str
     residual_delta_frac: Any
     intent_key: str
-    txs: Tuple[EvmTx, ...]        # (decreaseLiquidity, collect, mint | increaseLiquidity)
+    txs: Tuple[EvmTx, ...]        # (decreaseLiquidity, collect, mint)
     window: BundleWindow
+    expected_amounts_out: Any = None   # (token0, token1) base units decreaseLiquidity is expected to free; binds its amount mins
 
 
 @dataclass(frozen=True)
@@ -1248,6 +1416,42 @@ def calldata_problem(data: str) -> Optional[str]:
     return "INFINITE_APPROVAL_BLOCKED" if amount >= INFINITE_APPROVAL_FLOOR else None
 
 
+def abi_words(data: str, n: int) -> Optional[List[int]]:
+    """The n 32-byte words of a call whose only argument is a static tuple of n fields; None unless the calldata is exactly
+    selector + n words (no trailing bytes)."""
+    body = data[10:] if isinstance(data, str) else ""
+    if len(body) != 64 * n:
+        return None
+    try:
+        return [int(body[64 * i:64 * (i + 1)], 16) for i in range(n)]
+    except ValueError:
+        return None
+
+
+def abi_address(word: int) -> Optional[str]:
+    return None if word >> 160 else f"0x{word:040x}"
+
+
+def abi_int24(word: int) -> Optional[int]:
+    """A sign-extended int24 word (two's complement over 256 bits); None when it is not one."""
+    v = word - 2 ** 256 if word >= 2 ** 255 else word
+    return v if -2 ** 23 <= v < 2 ** 23 and (v if v >= 0 else v + 2 ** 256) == word else None
+
+
+def min_within_slippage(amount_min: int, expected: int, slippage_bp: Decimal) -> bool:
+    """expected x (1 - slippage_bp / 10000) <= amount_min <= expected, in exact integers (a zero expectation needs a zero min)."""
+    s = Fraction(slippage_bp)
+    return 0 <= amount_min <= expected and amount_min * 10_000 * s.denominator >= expected * (10_000 * s.denominator - s.numerator)
+
+
+def _attempt_key(base: str, n: int) -> str:
+    """Attempt n of a deterministic intent key: the key itself for attempt 0, key + ".r<n>" after (hashed when that is too long)."""
+    if n == 0:
+        return base
+    key = f"{base}.r{n}"
+    return key if _intent_key_ok(key) else f"r{n}.{hashlib.sha256(base.encode('utf-8', 'surrogatepass')).hexdigest()[:48]}"
+
+
 class _RelayBridge:
     """The DefiYieldClmmRail transport: rail intent -> sign -> bundle -> eth_call simulation -> relay simulate -> relay send."""
 
@@ -1264,13 +1468,15 @@ class DefiClmmYieldLiveExecutor:
     """Stage 7. On-chain yield / lending / CLMM execution through DefiYieldClmmRail and EvmPrivateRelayTransport (module docstring).
 
     tx_signer: callable(EvmTx) -> {"raw_tx": "0x02...", "tx_hash": "0x" + 64 hex} (the key lives in the signer, never here).
-    eth_call_simulator: callable(request) -> {"ok": True, "bundle_id": <the bundle's id>, "tx_hashes": [...], "error": None}."""
+    eth_call_simulator: callable(request) -> {"ok": True, "bundle_id": <the bundle's id>, "tx_hashes": [...], "error": None}.
+    signer_address: the account the signer signs for (default tx_signer.address, else the relay's sender_address); CLMM collect /
+    mint recipients must be exactly this address."""
 
     def __init__(self, rail: defi.DefiYieldClmmRail, relay: Any, *, tx_signer: Callable[[EvmTx], Any],
                  eth_call_simulator: Callable[[Mapping[str, Any]], Any], env: Optional[Mapping[str, str]] = None,
                  clock_ms: Optional[Callable[[], int]] = None, emergency_hf_floor: Any = DEFAULT_EMERGENCY_HF_FLOOR,
                  max_hf_telemetry_age_ms: int = 30_000, max_fee_per_gas_wei: int = DEFAULT_MAX_FEE_PER_GAS_WEI,
-                 max_slippage_bp: Any = defi.MAX_SLIPPAGE_BP) -> None:
+                 max_slippage_bp: Any = defi.MAX_SLIPPAGE_BP, signer_address: Optional[str] = None) -> None:
         if not isinstance(rail, defi.DefiYieldClmmRail):
             raise ExecutorConfigError("rail must be a DefiYieldClmmRail")
         chain_id = getattr(relay, "chain_id", None)
@@ -1303,6 +1509,12 @@ class DefiClmmYieldLiveExecutor:
         self.max_slippage_bp = num(max_slippage_bp, "max_slippage_bp")
         if not _ZERO <= self.max_slippage_bp <= defi.MAX_SLIPPAGE_BP:
             raise ExecutorConfigError("max_slippage_bp must be within the rail's ceiling")
+        if signer_address is not None and not (isinstance(signer_address, str) and _ADDR_RE.fullmatch(signer_address)):
+            raise ExecutorConfigError("signer_address must be a 0x address")
+        owner = signer_address if signer_address is not None else getattr(tx_signer, "address", None)
+        owner = owner if owner is not None else getattr(relay, "sender_address", None)
+        self.signer_address: Optional[str] = (owner.lower() if isinstance(owner, str) and _ADDR_RE.fullmatch(owner)
+                                              and int(owner, 16) != 0 else None)
         self._lock = threading.RLock()
         self._jobs: Dict[str, Tuple[Tuple[EvmTx, ...], BundleWindow, str]] = {}
         self._halted = False
@@ -1433,6 +1645,7 @@ class DefiClmmYieldLiveExecutor:
             return {"status": "NO_TX_PLAN", "broadcast": False}
         txs, window, mode = job
         reducing = mode == "REDUCE"
+        blk = window.target_block                                 # journalled with every result: a retry must target a later block
         warnings: List[str] = []
         signed: List[str] = []
         hashes: List[str] = []
@@ -1442,18 +1655,18 @@ class DefiClmmYieldLiveExecutor:
                 raw, h = out.get("raw_tx"), out.get("tx_hash")
                 raw = validate_evm_raw_tx(raw)
             except Exception as e:
-                return {"status": "SIGNER_FAILED", "broadcast": False, "error": type(e).__name__}
+                return {"status": "SIGNER_FAILED", "broadcast": False, "error": type(e).__name__, "target_block": blk}
             if not raw.startswith("0x02") or not (isinstance(h, str) and _TX_HASH_RE.fullmatch(h)):
-                return {"status": "SIGNED_TX_INVALID", "broadcast": False}
+                return {"status": "SIGNED_TX_INVALID", "broadcast": False, "target_block": blk}
             signed.append(raw)
             hashes.append(h.lower())
         if len(set(hashes)) != len(hashes):
-            return {"status": "SIGNED_TX_INVALID", "broadcast": False}
+            return {"status": "SIGNED_TX_INVALID", "broadcast": False, "target_block": blk}
         try:
             bundle = self.relay.build_bundle(signed, target_block=window.target_block, min_timestamp=window.min_timestamp,
                                              max_timestamp=window.max_timestamp)
         except RelayBlocked as e:
-            return {"status": "BUNDLE_INVALID", "broadcast": False, "code": e.code}
+            return {"status": "BUNDLE_INVALID", "broadcast": False, "code": e.code, "target_block": blk}
         bid = bundle.bundle_id
         sim_ok, sim_why = self._eth_call(bid, signed, hashes, window)
         if not sim_ok:
@@ -1462,16 +1675,24 @@ class DefiClmmYieldLiveExecutor:
                     self.relay.cancel(bid, "SIMULATION_REFUSED")
                 except Exception:
                     pass
-                return {"status": "SIMULATION_REFUSED", "broadcast": False, "bundle_id": bid, "code": sim_why}
+                return {"status": "SIMULATION_REFUSED", "broadcast": False, "bundle_id": bid, "code": sim_why, "target_block": blk}
             warnings.append(f"ETH_CALL_{sim_why}:REDUCTION_NOT_BLOCKED")
         rs = self.relay.simulate(bid, risk_reducing=reducing)
         if rs.status != STATE_SIMULATED_OK:
-            return {"status": "RELAY_SIMULATION_FAILED", "broadcast": False, "bundle_id": bid, "code": rs.code,
-                    "warnings": warnings}
+            # a bundle the relay already holds as sending / sent is not "not broadcast", whatever this call did
+            on_wire = rs.code in (f"STATE_{STATE_SENDING}", f"STATE_{STATE_SENT}", f"STATE_{STATE_SEND_UNCONFIRMED}")
+            return {"status": "RELAY_SIMULATION_FAILED", "broadcast": "UNKNOWN" if on_wire else False, "bundle_id": bid,
+                    "code": rs.code, "warnings": warnings, "target_block": blk}
         sent = self.relay.send(bid, risk_reducing=reducing)
-        broadcast: Any = True if sent.status == STATE_SENT else "UNKNOWN" if sent.status == STATE_SEND_UNCONFIRMED else False
+        if sent.status == STATE_SENT:
+            broadcast: Any = True
+        elif sent.status == STATE_SEND_FAILED or (sent.status == "BLOCKED" and sent.code != "DUPLICATE_SEND_REFUSED") \
+                or (sent.status == "CANCELLED" and sent.code == "CANCELLED_BEFORE_WIRE"):
+            broadcast = False                                     # refused before the wire, or explicitly rejected by the relay
+        else:
+            broadcast = "UNKNOWN"                                 # unconfirmed, a duplicate of a sent bundle, or anything unread
         return {"status": sent.status, "broadcast": broadcast, "bundle_id": bid, "code": sent.code, "tx_hashes": hashes,
-                "warnings": warnings}
+                "warnings": warnings, "target_block": blk}
 
     def _eth_call(self, bundle_id: str, raw: List[str], hashes: List[str], window: BundleWindow) -> Tuple[bool, str]:
         req = {"chain_id": self.chain_id, "bundle_id": bundle_id, "raw_txs": list(raw), "tx_hashes": list(hashes),
@@ -1531,22 +1752,59 @@ class DefiClmmYieldLiveExecutor:
             problems = self.tx_problems(plan.txs, opening=False)
             if problems:
                 return DefiReceipt("DELEVERAGE_PLAN_INVALID", tuple(problems), triggered_by=tuple(why))
-            key = plan.intent_key if _intent_key_ok(plan.intent_key) else derived_tag(
-                "hf", f"{telemetry.protocol}.{telemetry.contract}.{plan.action}.{telemetry.recv_ms}")
+            # The fallback key carries the bundle's target block: recv_ms is frozen exactly when telemetry goes stale.
+            base = plan.intent_key if _intent_key_ok(plan.intent_key) else derived_tag(
+                "hf", f"{telemetry.protocol}.{telemetry.contract}.{plan.action}.{telemetry.recv_ms}.{plan.window.target_block}")
             req: Dict[str, Any] = {"action": plan.action, "protocol": telemetry.protocol, "contract": telemetry.contract,
-                                   "intent_key": key, "amount_usd": plan.amount_usd}
+                                   "amount_usd": plan.amount_usd}
             if plan.max_slippage_bp is not None:
                 req["max_slippage_bp"] = plan.max_slippage_bp
             if plan.deadline_s is not None:
                 req["deadline_s"] = plan.deadline_s
-            rec = self._run(req, tuple(plan.txs), plan.window, opening=False, triggered_by=tuple(why))
-            return rec
+            key, dead_block = self._deleverage_attempt(req, base)
+            if key is None:
+                return DefiReceipt("DELEVERAGE_ATTEMPTS_EXHAUSTED", (f"ATTEMPTS:{MAX_DELEVERAGE_ATTEMPTS}", "RECONCILE_REQUIRED"),
+                                   triggered_by=tuple(why))
+            if dead_block is not None and plan.window.target_block <= dead_block:
+                # the same txs at the same block and timestamps are the same bundle id, which the relay already holds as failed
+                return DefiReceipt("DELEVERAGE_RETRY_NEEDS_NEW_TARGET_BLOCK",
+                                   (f"PRIOR_ATTEMPT_NOT_BROADCAST:target_block={dead_block}",), triggered_by=tuple(why))
+            req["intent_key"] = key
+            return self._run(req, tuple(plan.txs), plan.window, opening=False, triggered_by=tuple(why))
+
+    def _deleverage_attempt(self, req: Mapping[str, Any], base: str) -> Tuple[Optional[str], Optional[int]]:
+        """(the intent key this deleverage uses, the highest target block an earlier attempt of the same key built WITHOUT
+        broadcasting). Read from the rail's durable journal, so it survives a crash: attempt n is skipped only when every RESULT it
+        journalled says broadcast is False (failed before the wire: relay simulation network error, signer error, gas-floor
+        block). An attempt with an INTENT and no RESULT (crash mid-send) or any RESULT that is not False may have been broadcast:
+        its key is reused, and the rail answers DUPLICATE_LOOKUP_REQUIRED (lookup first, never a blind resend). (None, block) when
+        every attempt is used up."""
+        dead_block: Optional[int] = None
+        for n in range(MAX_DELEVERAGE_ATTEMPTS):
+            key = _attempt_key(base, n)
+            try:
+                cloid = self.rail.evaluate(dict(req, intent_key=key)).cloid
+                rows = self.rail.journal.lookup(cloid) if cloid else []
+            except Exception:
+                return key, dead_block                            # unreadable: the rail's own lookup-first decides
+            intents = [r for r in rows if r.get("kind") == "INTENT"]
+            if not intents:
+                return key, dead_block                            # never journalled: a genuinely new attempt
+            results = [r.get("payload") for r in rows if r.get("kind") == "RESULT"]
+            if len(results) < len(intents) or not all(isinstance(p, Mapping) and p.get("broadcast") is False for p in results):
+                return key, None                                  # may be on chain: lookup first
+            for p in results:
+                b = p.get("target_block")
+                if type(b) is int:
+                    dead_block = b if dead_block is None else max(dead_block, b)
+        return None, dead_block
 
     # -- CLMM out-of-range rebalance and fee harvest
     def rebalance_reasons(self, pos: ClmmPosition, plan: RebalancePlan) -> Tuple[List[str], Optional[str]]:
         """(refusal reasons, NO_ACTION reason). Enforces: EVM CLMM protocol, position out of range, the new range on the tick grid and
         around the current tick, slippage ceiling, deadline freshness, telemetry freshness, a verified perp hedge, positive net-of-gas
-        EV, and the three steps decreaseLiquidity -> collect -> mint / increaseLiquidity against the position manager."""
+        EV, and the three steps decreaseLiquidity -> collect -> mint against the position manager, their calldata bound to the
+        plan (rebalance_calldata_reasons). increaseLiquidity is refused: its ticks are not in its calldata, so it cannot be bound."""
         if not isinstance(pos, ClmmPosition) or not isinstance(plan, RebalancePlan):
             return ["REBALANCE_INPUT_INVALID"], None
         reasons: List[str] = []
@@ -1597,15 +1855,76 @@ class DefiClmmYieldLiveExecutor:
                 sels = [t.data[:10].lower() if isinstance(t.data, str) else "" for t in txs]
                 if sels[0] != SEL_DECREASE_LIQUIDITY or sels[1] != SEL_COLLECT or sels[2] not in (SEL_MINT, SEL_INCREASE_LIQUIDITY):
                     reasons.append("REBALANCE_STEP_ORDER_INVALID")
+                elif sels[2] == SEL_INCREASE_LIQUIDITY:
+                    reasons.append("REBALANCE_INCREASE_LIQUIDITY_CANNOT_BIND_RANGE")   # its ticks are not in its calldata
+                else:
+                    reasons += self.rebalance_calldata_reasons(pos, plan, slip)
                 if any(not isinstance(t.to, str) or t.to.lower() != str(pos.contract).lower() for t in txs):
                     reasons.append("REBALANCE_TARGET_NOT_POSITION_MANAGER")
         except ExecutorInputError as e:
             reasons.append(e.code)
         return reasons, None
 
+    def rebalance_calldata_reasons(self, pos: ClmmPosition, plan: RebalancePlan, slip: Decimal) -> List[str]:
+        """Binds the signed calldata to the plan (the selectors alone would let any params through):
+          decreaseLiquidity(tokenId, liquidity, amount0Min, amount1Min, deadline): tokenId == pos.token_id, 0 < liquidity <= uint128,
+            each min within max_slippage_bp of plan.expected_amounts_out (so a min is > 0 wherever an amount is expected), and
+            now < deadline <= plan.deadline_unix_s;
+          collect(tokenId, recipient, amount0Max, amount1Max): same tokenId, recipient == the signer, maxes within uint128 and at least
+            the expected amounts (fees come on top);
+          mint(token0, token1, fee, tickLower, tickUpper, amount0Desired, amount1Desired, amount0Min, amount1Min, recipient,
+            deadline): token0 < token1, ticks == the plan's new range, some amount desired, each min within max_slippage_bp of its
+            desired amount, recipient == the signer, deadline as above.
+        Every step carries value 0 (no native value is ever sent to the position manager)."""
+        out: List[str] = []
+        txs = plan.txs
+        owner = self.signer_address
+        if owner is None:
+            out.append("SIGNER_ADDRESS_UNKNOWN")
+        if any(t.value_wei != 0 for t in txs):
+            out.append("REBALANCE_TX_VALUE_NOT_ZERO")
+        exp = plan.expected_amounts_out
+        if not (isinstance(exp, (tuple, list)) and len(exp) == 2
+                and all(not isinstance(v, bool) and isinstance(v, int) and 0 <= v <= MAX_UINT256 for v in exp) and any(exp)):
+            out.append("EXPECTED_AMOUNTS_OUT_INVALID")
+            exp = None
+        now_s, last_s = plan.now_unix_s, plan.deadline_unix_s
+        dec_w, col_w, mint_w = abi_words(txs[0].data, 5), abi_words(txs[1].data, 4), abi_words(txs[2].data, 11)
+        if dec_w is None or col_w is None or mint_w is None:
+            return out + ["REBALANCE_CALLDATA_MALFORMED"]
+        token, liquidity, a0min, a1min, deadline = dec_w
+        if token != pos.token_id:
+            out.append("DECREASE_TOKEN_ID_MISMATCH")
+        if not 0 < liquidity <= MAX_UINT128:
+            out.append("DECREASE_LIQUIDITY_INVALID")
+        if not now_s < deadline <= last_s:
+            out.append("DECREASE_DEADLINE_OUTSIDE_PLAN")
+        if exp is not None and not (min_within_slippage(a0min, exp[0], slip) and min_within_slippage(a1min, exp[1], slip)):
+            out.append("DECREASE_AMOUNT_MIN_OUTSIDE_SLIPPAGE")
+        token, recipient, a0max, a1max = col_w
+        if token != pos.token_id:
+            out.append("COLLECT_TOKEN_ID_MISMATCH")
+        if owner is not None and abi_address(recipient) != owner:
+            out.append("COLLECT_RECIPIENT_NOT_SIGNER")
+        if a0max > MAX_UINT128 or a1max > MAX_UINT128 or (exp is not None and (a0max < exp[0] or a1max < exp[1])):
+            out.append("COLLECT_MAX_INVALID")
+        t0, t1, fee, lo, hi, d0, d1, m0, m1, recipient, deadline = mint_w
+        a0, a1 = abi_address(t0), abi_address(t1)
+        if a0 is None or a1 is None or not 0 < t0 < t1 or fee >= 2 ** 24:
+            out.append("MINT_POOL_INVALID")
+        if abi_int24(lo) != plan.new_tick_lower or abi_int24(hi) != plan.new_tick_upper:
+            out.append("MINT_TICKS_NOT_PLAN_RANGE")
+        if owner is not None and abi_address(recipient) != owner:
+            out.append("MINT_RECIPIENT_NOT_SIGNER")
+        if not now_s < deadline <= last_s:
+            out.append("MINT_DEADLINE_OUTSIDE_PLAN")
+        if not (d0 or d1) or not (min_within_slippage(m0, d0, slip) and min_within_slippage(m1, d1, slip)):
+            out.append("MINT_AMOUNT_MIN_OUTSIDE_SLIPPAGE")
+        return out
+
     def rebalance_clmm_position(self, pos: ClmmPosition, plan: RebalancePlan) -> DefiReceipt:
         """Pull an out-of-range position, harvest its fees and re-mint it around the price, as ONE all-or-nothing bundle
-        (decreaseLiquidity -> collect -> mint / increaseLiquidity). An opening: armed, unhalted, simulated before broadcast."""
+        (decreaseLiquidity -> collect -> mint). An opening: armed, unhalted, simulated before broadcast."""
         with self._lock:
             reasons, no_action = self.rebalance_reasons(pos, plan)
             if no_action:
