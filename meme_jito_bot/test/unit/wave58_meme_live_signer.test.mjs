@@ -142,9 +142,16 @@ function memeNetwork(options = {}) {
     ...options,
   });
   net.setAccount(PAYER, { lamports: 5_000_000_000n });
-  net.setAccount(MINT, { lamports: 1_461_600n, owner: S.SPL_TOKEN_PROGRAM_ID, data: Buffer.alloc(82) });
+  net.setAccount(MINT, { lamports: 1_461_600n, owner: S.SPL_TOKEN_PROGRAM_ID, data: initializedMint() });
   net.scenario = scenario;
   return net;
+}
+
+/** An initialized 82-byte SPL Token mint (is_initialized = 1, no freeze authority): the buy policy refuses uninitialized mints. */
+function initializedMint() {
+  const buf = Buffer.alloc(82);
+  buf[45] = 1;
+  return buf;
 }
 
 function tokenData(amount) {
@@ -254,7 +261,7 @@ test('M2 live position lifecycle: lands -> OPEN -> max-hold exit is reduce-only 
   assert.equal(pos.heldUnits, '200000000000');
   // GLOBAL_HALT now present: new entries are refused, but the exit (a risk reduction) is never blocked.
   writeFileSync(join(haltDir, 'GLOBAL_HALT'), '');
-  net.setAccount(pubkeyFor('other-mint'), { lamports: 1n, owner: S.SPL_TOKEN_PROGRAM_ID, data: Buffer.alloc(82) });
+  net.setAccount(pubkeyFor('other-mint'), { lamports: 1n, owner: S.SPL_TOKEN_PROGRAM_ID, data: initializedMint() });
   await live.onRecords([{ market: { chain: 'solana', venue: 'pump.fun', asset: pubkeyFor('other-mint') }, actions: [{ kind: 'entry_intent', strategy: 'M1', budgetLamports: STAKE, triggerRef: 'other' }] }]);
   assert.equal(net.calls.sentBundles.length, 1, 'no entry while halted');
   assert.match(JSON.stringify(live.statusFields().live.lastRefusals), /HALTED/);
@@ -364,7 +371,7 @@ test('Jupiter v6 /swap-instructions path: wrap-SOL setup, byte-exact route guard
   ]);
   // Hard Line 5 inside a Jupiter route leg: refused at build, nothing signed or sent.
   drift = true;
-  net.setAccount(pubkeyFor('second-mint'), { lamports: 1n, owner: S.SPL_TOKEN_PROGRAM_ID, data: Buffer.alloc(82) });
+  net.setAccount(pubkeyFor('second-mint'), { lamports: 1n, owner: S.SPL_TOKEN_PROGRAM_ID, data: initializedMint() });
   await live.onRecords([rec('migration-2', pubkeyFor('second-mint'))]);
   assert.equal(net.calls.sentBundles.length, 1);
   assert.match(JSON.stringify(live.statusFields().live.lastRefusals), /BLOCKED_PROTOCOL_DRIFT/);
@@ -444,7 +451,7 @@ test('armed: simulation failure or a budget-breaking fill never reaches sendBund
   const net = memeNetwork();
   const failing = createFakeSolanaNetwork({ tipFloorSol: '0.00001', simulate: () => ({ err: { InstructionError: [3, { Custom: 6002 }] } }) });
   failing.setAccount(PAYER, { lamports: 5_000_000_000n });
-  failing.setAccount(MINT, { lamports: 1n, owner: S.SPL_TOKEN_PROGRAM_ID, data: Buffer.alloc(82) });
+  failing.setAccount(MINT, { lamports: 1n, owner: S.SPL_TOKEN_PROGRAM_ID, data: initializedMint() });
   const live = await runtimeFor(t, failing, { stateDir: dir });
   const record = (asset, chain = 'solana', venue = 'pump.fun') => ({ market: { chain, venue, asset }, actions: [{ kind: 'entry_intent', strategy: 'M2', budgetLamports: STAKE, triggerRef: `r-${asset}` }] });
   await live.onRecords([record(MINT)]);

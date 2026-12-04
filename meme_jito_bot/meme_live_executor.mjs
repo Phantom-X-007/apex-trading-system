@@ -11,14 +11,17 @@
  *
  * Tips stay competitive: `calibrateTip(liveTipFloor)` (landed P50 x 1.15, the shadow formula) capped by
  * MEME_JITO_MAX_TIP_LAMPORTS, for buys and sells alike. With no live floor known, a BUY runs the same formula on
- * STATIC_TIP_FLOOR_P50_LAMPORTS (W62 C8, never the cap), while a reduce-only EXIT tips the cap (DEFAULT_MAX_TIP_LAMPORTS
- * unless configured): an exit landing matters more than its tip. An exit the wallet cannot afford at the cap is re-sent
- * once at the static tip, so the tip choice never blocks a reduction.
+ * STATIC_TIP_FLOOR_P50_LAMPORTS (W62 C8, never the cap). A reduce-only EXIT with no USABLE live floor (none, or older than
+ * EXIT_TIP_FLOOR_MAX_AGE_MS) tips by its own proceeds, set from the sell quote inside buildInstructions:
+ * min(cap, max(static tip, quote.outAmount x EXIT_TIP_PROCEEDS_BPS / 10,000)), dropping to the static tip whenever that
+ * would push the guard's floor (minOut - tip - fee) below zero. The wallet check still reserves cap + fee; an exit the
+ * wallet cannot afford at that reserve is re-sent once at the static tip, so the tip choice never blocks a reduction.
+ * The floor is refreshed (single flight, never awaited) at the start of every tick; a failed fetch never ages it back in.
  *
- * Buy-side mint checks (W62 C4 + freeze authority): the base mint's freeze_authority must be None for SPL Token and
- * Token-2022 alike, and a Token-2022 mint's extension TLV list is parsed so a mint that can claw back, block, freeze, hook
- * or tax the position is refused before any buy (see memeMintBuyPolicy). Malformed mint data refuses the buy. Exits never
- * run these checks.
+ * Buy-side mint checks (W62 C4 + freeze authority): the base mint must be initialized and its freeze_authority None for
+ * SPL Token and Token-2022 alike, and a Token-2022 mint's extension TLV list is parsed so a mint that can claw back,
+ * block, freeze, hook or tax the position is refused before any buy (see memeMintBuyPolicy). Malformed or uninitialized
+ * mint data refuses the buy. Exits never run these checks.
  *
  * Positions (`<stateDir>/live_positions.json`, written temp -> fsync -> rename):
  *   PENDING_ENTRY --entry LANDED--> OPEN (held units read from the token account) --exit LANDED, balance 0--> CLOSED
@@ -89,10 +92,23 @@ export const DEFAULT_MICRO_LAMPORTS_PER_CU = 50_000n;
  */
 export const STATIC_TIP_FLOOR_P50_LAMPORTS = 10_000n;
 /**
- * Default MEME_JITO_MAX_TIP_LAMPORTS (0.02 SOL): the ceiling on any one Jito tip. It is also what a reduce-only EXIT tips
- * when no live tip floor is known, because a late exit in congestion costs more than the tip; a live floor overrides it.
+ * Default MEME_JITO_MAX_TIP_LAMPORTS (0.02 SOL): the ceiling on any one Jito tip, and the lamports an EXIT without a usable
+ * live floor reserves in the wallet check (its actual tip is proceeds-based, see EXIT_TIP_PROCEEDS_BPS).
  */
 export const DEFAULT_MAX_TIP_LAMPORTS = 20_000_000n;
+/**
+ * W62 review P1: with no usable live floor an EXIT tips 5% of its quoted proceeds (500 bps of quote.outAmount), at least
+ * the static tip and at most the cap. A flat cap tip cost 10% of a default 0.2 SOL stake per exit (and more than a dust
+ * exit returned); 5% still outbids the landed P50 for any exit worth more than ~0.00023 SOL.
+ */
+export const EXIT_TIP_PROCEEDS_BPS = 500n;
+/**
+ * W62 review P2: a live tip floor older than this (60 s) is treated as missing for EXITS (proceeds-based tip instead), so
+ * an exit never tips a floor from a quieter market minutes ago. Only a SUCCESSFUL fetch sets the floor's age.
+ */
+export const EXIT_TIP_FLOOR_MAX_AGE_MS = 60_000;
+/** Minimum spacing of live tip-floor fetch attempts (successful or not). */
+export const TIP_FLOOR_REFRESH_MS = 10_000;
 /** W62 C4: default cap on a Token-2022 TransferFeeConfig (0 = any non-zero transfer fee is refused). */
 export const DEFAULT_MAX_TRANSFER_FEE_BPS = 0n;
 /** Longest a live position may be held per strategy (mirrors the exit ladder: M2 leaves within slots, M4 30 min). */
@@ -194,12 +210,18 @@ export function memeEntryGuard({ payer, tokenAta, mint, budgetLamports, tipLampo
   };
 }
 
-/** Sell: token units sold <= the planned amount, and net lamports received >= minimum out - tip - fee. */
-export function memeExitGuard({ payer, tokenAta, mint, tipLamports }) {
+/**
+ * Sell: token units sold <= the planned amount, and net lamports received >= minimum out - tip - fee. The tip is the one
+ * the plan built into the transaction (`plan.expectedTip.lamports`, which the signer checks against the tip instruction),
+ * so a proceeds-based exit tip chosen from the quote is guarded exactly.
+ */
+export function memeExitGuard({ payer, tokenAta, mint }) {
   return ({ addresses, pre, post, signed, plan }) => {
     const iPayer = addresses.indexOf(payer);
     const iAta = addresses.indexOf(tokenAta);
     if (iPayer < 0 || iAta < 0 || !pre[iPayer] || !post[iPayer]) return { ok: false, reason: "GUARD_ACCOUNTS_MISSING" };
+    const tipLamports = plan?.expectedTip?.lamports;
+    if (typeof tipLamports !== "bigint" || tipLamports < 0n) return { ok: false, reason: "GUARD_TIP_MISSING" };
     const fee = BASE_SIGNATURE_FEE_LAMPORTS + signed.analysis.priorityFeeLamports;
     const sold = tokenAmountOf(pre[iAta], { mint, owner: payer }) - tokenAmountOf(post[iAta], { mint, owner: payer });
     const net = post[iPayer].lamports - pre[iPayer].lamports;
@@ -228,6 +250,8 @@ function memeBlockEngineUrls(env) {
 // -----------------------------------------------------------------------------
 
 const MINT_BASE_LEN = 82;
+/** Base mint: is_initialized is a bool at byte 45 (1 = initialized). */
+const MINT_IS_INITIALIZED_OFFSET = 45;
 /** Base mint: freeze_authority is a COption<Pubkey> at bytes 46..82 (u32 LE tag: 0 = None, 1 = Some, then 32 key bytes). */
 const MINT_FREEZE_AUTHORITY_OFFSET = 46;
 const ACCOUNT_TYPE_OFFSET = 165; // Token-2022 pads a mint with extensions to the 165-byte Account length, then 1 type byte
@@ -323,14 +347,15 @@ export function mintFreezeAuthorityPolicy(data) {
 }
 
 /**
- * Pure buy-side mint policy for `tokenProgram`: SPL Token mints are exactly 82 bytes; both programs need freeze_authority
- * None; Token-2022 additionally passes token2022MintPolicy. Anything else (unknown program, malformed data) is refused.
- * Never throws. Sells never call it.
+ * Pure buy-side mint policy for `tokenProgram`: SPL Token mints are exactly 82 bytes; both programs need is_initialized
+ * (byte 45) === 1 and freeze_authority None; Token-2022 additionally passes token2022MintPolicy. Anything else (unknown
+ * program, malformed or uninitialized data) is refused. Never throws. Sells never call it.
  */
 export function memeMintBuyPolicy(data, { tokenProgram, maxTransferFeeBps = DEFAULT_MAX_TRANSFER_FEE_BPS } = {}) {
   if (tokenProgram !== SPL_TOKEN_PROGRAM_ID && tokenProgram !== SPL_TOKEN_2022_PROGRAM_ID) return { ok: false, reason: "MINT_TOKEN_PROGRAM_UNKNOWN" };
   const buf = mintBytes(data);
   if (buf === null || (tokenProgram === SPL_TOKEN_PROGRAM_ID && buf.length !== MINT_BASE_LEN)) return { ok: false, reason: "MINT_DATA_MALFORMED" };
+  if (buf.length < MINT_BASE_LEN || buf[MINT_IS_INITIALIZED_OFFSET] !== 1) return { ok: false, reason: "MINT_DATA_MALFORMED" };
   const freeze = mintFreezeAuthorityPolicy(buf);
   if (!freeze.ok) return freeze;
   if (tokenProgram === SPL_TOKEN_PROGRAM_ID) return { ok: true, reason: "OK" };
@@ -456,7 +481,11 @@ export async function createMemeLiveRuntime({
     };
     const state = {
       tipFloorLamports: null,
-      tipFloorAtMs: null,
+      /** When the current floor was fetched SUCCESSFULLY (its age); a failed fetch never touches it. */
+      tipFloorFetchedAtMs: null,
+      /** When the last fetch was STARTED (success or failure): rate-limits attempts to one per TIP_FLOOR_REFRESH_MS. */
+      tipFloorAttemptAtMs: null,
+      tipFloorInFlight: null,
       lastReconcileMs: 0,
       lastTick: null,
       queue: [],
@@ -472,14 +501,27 @@ export async function createMemeLiveRuntime({
       return { ok: false, reason };
     };
 
-    async function refreshTipFloor() {
-      if (state.tipFloorAtMs !== null && nowFn() - state.tipFloorAtMs < 10_000) return;
-      try {
-        state.tipFloorLamports = await fetchTipFloor({ env: scannerEnv, fetcher: fetchImpl });
-        state.tipFloorAtMs = nowFn();
-      } catch {
-        state.tipFloorAtMs = nowFn(); // keep the last floor (or the static P50); retry after the window
-      }
+    /**
+     * Single-flight live floor refresh, at most one attempt per TIP_FLOOR_REFRESH_MS. Never throws. Only a successful
+     * fetch moves tipFloorFetchedAtMs, so a failing endpoint lets the last floor age out instead of looking fresh.
+     */
+    function refreshTipFloor() {
+      if (state.tipFloorInFlight) return state.tipFloorInFlight;
+      if (state.tipFloorAttemptAtMs !== null && nowFn() - state.tipFloorAttemptAtMs < TIP_FLOOR_REFRESH_MS) return Promise.resolve();
+      state.tipFloorAttemptAtMs = nowFn();
+      const p = (async () => {
+        try {
+          const floor = await fetchTipFloor({ env: scannerEnv, fetcher: fetchImpl });
+          state.tipFloorLamports = floor;
+          state.tipFloorFetchedAtMs = nowFn();
+        } catch {
+          // keep the last floor and its original age; retry after the window
+        } finally {
+          state.tipFloorInFlight = null;
+        }
+      })();
+      state.tipFloorInFlight = p;
+      return p;
     }
     const calibrated = (floor) => {
       const tip = minBig(cfg.maxTipLamports, calibrateTip(floor, { maxTipLamports: cfg.maxTipLamports }).tipLamports);
@@ -487,8 +529,34 @@ export async function createMemeLiveRuntime({
     };
     /** BUY tip: the live floor, else (W62 C8) the documented static P50, never the cap. */
     const currentTip = () => calibrated(state.tipFloorLamports ?? STATIC_TIP_FLOOR_P50_LAMPORTS);
-    /** EXIT tip: the live floor, else the cap, so a reduce-only exit is not the bundle that lands late in congestion. */
-    const currentExitTip = () => (state.tipFloorLamports === null ? cfg.maxTipLamports : calibrated(state.tipFloorLamports));
+    /** The static tip (calibrateTip of the documented P50): the least any bundle tips. */
+    const staticTip = () => calibrated(STATIC_TIP_FLOOR_P50_LAMPORTS);
+    const tipFloorAgeMs = (now = nowFn()) => (state.tipFloorFetchedAtMs === null ? null : now - state.tipFloorFetchedAtMs);
+    /** A live floor an EXIT may tip: known and fetched successfully within EXIT_TIP_FLOOR_MAX_AGE_MS. */
+    const usableExitFloor = (now = nowFn()) => {
+      const age = tipFloorAgeMs(now);
+      return state.tipFloorLamports !== null && age !== null && age <= EXIT_TIP_FLOOR_MAX_AGE_MS ? state.tipFloorLamports : null;
+    };
+    /** EXIT tip with a usable live floor (calibrated); null means the exit tips by its proceeds (exitProceedsTip). */
+    const currentExitTip = () => {
+      const floor = usableExitFloor();
+      return floor === null ? null : calibrated(floor);
+    };
+    /** Lamports one exit pays in fees besides the tip (base signature + CU limit x CU price), as the guard counts them. */
+    const exitFeeLamports = BASE_SIGNATURE_FEE_LAMPORTS + (cfg.computeUnitLimit * cfg.microLamportsPerCu + 999_999n) / 1_000_000n;
+    /**
+     * Pure on the quote: min(cap, max(static, outAmount x EXIT_TIP_PROCEEDS_BPS / 10,000)); the static tip whenever that
+     * would leave minOut - tip - fee below zero, so an exit always goes and never tips the cap for dust.
+     */
+    const exitProceedsTip = (quote) => {
+      const floorTip = staticTip();
+      const out = typeof quote?.outAmount === "bigint" ? quote.outAmount : 0n;
+      const minOut = typeof quote?.minOutAmount === "bigint" ? quote.minOutAmount : 0n;
+      let tip = minBig(cfg.maxTipLamports, (out * EXIT_TIP_PROCEEDS_BPS) / 10_000n);
+      if (tip < floorTip) tip = floorTip;
+      if (minOut - tip - exitFeeLamports < 0n) tip = floorTip;
+      return tip;
+    };
 
     async function submitEntry(record, action) {
       const market = record.market ?? {};
@@ -579,16 +647,21 @@ export async function createMemeLiveRuntime({
     }
 
     async function submitExit(position) {
-      const tip = currentExitTip();
-      let res = await submitExitWithTip(position, tip);
-      // An exit tipping the cap fallback that the wallet cannot afford is re-sent once at the static tip: the tip choice
-      // must never be what blocks a risk reduction (nothing was signed or journaled for the refused attempt).
-      const fallback = currentTip();
-      if (res?.ok === false && res.reason === "GAS_BELOW_FLOOR" && fallback < tip) res = await submitExitWithTip(position, fallback);
+      // A usable live floor fixes the tip now; otherwise the tip is set from the sell quote (proceeds-based) and the wallet
+      // check reserves the cap. Never awaits a tip-floor fetch.
+      const floorTip = currentExitTip();
+      const policy = floorTip === null ? { mode: "proceeds", reserve: cfg.maxTipLamports } : { mode: "live_floor", tip: floorTip, reserve: floorTip };
+      let res = await submitExitWithTip(position, policy);
+      // An exit whose tip reserve the wallet cannot afford is re-sent once at the static tip: the tip choice must never be
+      // what blocks a risk reduction (nothing was signed or journaled for the refused attempt).
+      const fallback = staticTip();
+      if (res?.ok === false && res.reason === "GAS_BELOW_FLOOR" && fallback < policy.reserve) {
+        res = await submitExitWithTip(position, { mode: "static", tip: fallback, reserve: fallback });
+      }
       return res;
     }
 
-    async function submitExitWithTip(position, tip) {
+    async function submitExitWithTip(position, policy) {
       const request = position.exitRequested;
       const exitSeq = Number(position.exitSeq ?? 0) + 1;
       const intentKey = makeIntentKey("meme_jito_bot", "exit", position.positionId, exitSeq);
@@ -597,7 +670,7 @@ export async function createMemeLiveRuntime({
         layout: "swap",
         reduceOnly: true,
         allowRetry: false,
-        requiredLamports: tip + BASE_SIGNATURE_FEE_LAMPORTS,
+        requiredLamports: policy.reserve + BASE_SIGNATURE_FEE_LAMPORTS,
         simAddresses: [position.tokenAta],
         labels: [position.market?.venue, position.strategy],
         meta: {
@@ -608,15 +681,16 @@ export async function createMemeLiveRuntime({
           strategy: position.strategy,
           mint: position.mint,
           reason: request?.reason ?? null,
-          tipLamports: tip.toString(),
+          tipMode: policy.mode, // the journal records the tip actually signed (tipLamports) beside this
         },
-        guard: memeExitGuard({ payer: signer.publicKey, tokenAta: position.tokenAta, mint: position.mint, tipLamports: tip }),
+        guard: memeExitGuard({ payer: signer.publicKey, tokenAta: position.tokenAta, mint: position.mint }),
         buildInstructions: async ({ payer, tipAccount }) => {
           const [snap] = await readAccountSnapshots(rpc, [position.tokenAta], { commitment: "confirmed" });
           const held = tokenAmountOf(snap, { mint: position.mint, owner: payer });
           const amount = request?.fraction === "half" ? held / 2n : held;
           if (amount < 1n) throw new LiveExecutionRefusal("EXIT_NOTHING_TO_SELL");
           const quote = await provider.quote({ inputMint: position.mint, outputMint: WSOL_MINT, amount, slippageBps: cfg.exitSlippageBps });
+          const tip = policy.mode === "proceeds" ? exitProceedsTip(quote) : policy.tip;
           const ix = await provider.swapInstructions({ quote, userPublicKey: payer, wrapAndUnwrapSol: true });
           return {
             instructions: composeSwapInstructions({
@@ -684,6 +758,8 @@ export async function createMemeLiveRuntime({
       const now = nowFn();
       if (!force && now - state.lastReconcileMs < cfg.reconcileMs) return state.lastTick;
       state.lastReconcileMs = now;
+      // Keep the live floor fresh for exits without ever waiting on it: started here, not awaited (it never throws).
+      void refreshTipFloor();
       const reconciled = await executor.reconcile();
       // Read post-landing holdings at confirmed commitment so orphaned "processed" slots never falsely close a position;
       // a balance that cannot be read leaves the position where it is (never "closed" by a failed read).
@@ -867,7 +943,11 @@ export async function createMemeLiveRuntime({
             blockEngineEndpoints: blockEngine.redactedUrls,
             tipFloorLamports: state.tipFloorLamports === null ? null : state.tipFloorLamports.toString(),
             currentTipLamports: currentTip().toString(),
-            currentExitTipLamports: currentExitTip().toString(),
+            tipFloorAgeMs: tipFloorAgeMs(nowMs),
+            // null = no usable live floor: the exit tips min(cap, max(static, proceeds x exitTipProceedsBps / 10,000))
+            currentExitTipLamports: currentExitTip()?.toString() ?? null,
+            exitTipMode: currentExitTip() === null ? "proceeds" : "live_floor",
+            exitTipProceedsBps: EXIT_TIP_PROCEEDS_BPS.toString(),
             stats: { ...ex.stats, ...stats, skipped: { ...stats.skipped }, recoveredAtStart },
             journal: ex.journal,
             positions: { open: by("OPEN"), pendingEntry: by("PENDING_ENTRY"), pendingExit: by("PENDING_EXIT"), closed: by("CLOSED"), abandoned: by("ENTRY_ABANDONED") },

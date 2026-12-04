@@ -27,6 +27,7 @@ const SIGNER = S.solanaSignerFromSeed(seedFor('w62-meme-operator'));
 /** Token-2022 mint data: 82-byte base, zero padding to 165, AccountType = Mint, then TLV entries [type, value]. */
 function mint2022(entries = []) {
   const parts = [Buffer.alloc(165), Buffer.from([1])];
+  parts[0][45] = 1; // is_initialized
   for (const [type, value] of entries) {
     const head = Buffer.alloc(4);
     head.writeUInt16LE(type, 0);
