@@ -76,8 +76,14 @@ cluster 149/156 universe.
 
 ## 5. Causality proof
 
-`prefix_sha256` over the event list and weights through a cut is unchanged when every price and every flow after the cut is rescaled; the
-post-cut events change; a leaky negative control (the trigger fed `P_{t+7}`) changes its prefix hash.
+`prefix_sha256` over the signal inputs as known at each close (7-day price change, worst flow change), the trigger and the weights, through
+a cut (2023-07-01), is unchanged when every price after the cut is mirrored about the cut's close (every later move changes sign) and every
+flow after the cut is scaled x 0.3; the post-cut triggers change; a leaky negative control (the trigger fed the next 7 days' price change,
+`P_{t+7} / P_t - 1`) changes its prefix hash.
+
+*Amended before any real-data run (same PR): the first draft hashed only the event list and weights and rescaled prices; a leak then shows
+only if an event happens to sit near the cut. Hashing the signal inputs makes the negative control bite every time. No rule, constant,
+window or clause changed.*
 
 ## 6. Run
 
