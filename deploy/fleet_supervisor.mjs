@@ -1009,7 +1009,17 @@ function resolveBot(spec, override, { root, stateRoot, only, tunables }) {
   const ov = override ?? {};
   for (const k of Object.keys(ov)) if (!BOT_OVERRIDE_KEYS.includes(k)) throw new ConfigError(`bot ${spec.id}: unsupported override "${scrubSecrets(k)}"`);
   for (const k of ["enabled", "allowLive"]) if (ov[k] !== undefined && typeof ov[k] !== "boolean") throw new ConfigError(`bot ${spec.id}: ${k} must be a boolean`);
-  const enabled = (ov.enabled ?? spec.enabled ?? true) === true && (only ? only.has(spec.id) : true);
+  let enabled = (ov.enabled ?? spec.enabled ?? true) === true && (only ? only.has(spec.id) : true);
+  // A bot whose own code fixes its state folder under <root>/state/paper cannot follow a --state-root elsewhere: its HALT,
+  // status and keys would stay in the real paper state while the supervisor watched (and halted) an empty folder. Under any
+  // other state root it is never spawned (DISABLED, STATE_NOT_RELOCATABLE) and the plan lists it.
+  const stateRelocatable = Boolean(spec.command) || !FIXED_STATE_DIR_BOTS.has(spec.id);
+  const relocated = path.relative(path.join(root, "state", "paper"), stateRoot) !== "";
+  let reason = null;
+  if (enabled && relocated && !stateRelocatable) {
+    enabled = false;
+    reason = "STATE_NOT_RELOCATABLE";
+  }
 
   const stateDir = path.join(stateRoot, spec.stateDir ?? spec.id);
   if (!within(stateRoot, stateDir)) throw new ConfigError(`bot ${spec.id}: stateDir escapes the state root`);
@@ -1029,7 +1039,6 @@ function resolveBot(spec, override, { root, stateRoot, only, tunables }) {
   let onceArgv;
   let entry = null;
   let deployed;
-  let reason = null;
   if (spec.command) {
     command = spec.command;
     runArgv = [...(spec.args ?? [])];
@@ -1043,7 +1052,7 @@ function resolveBot(spec, override, { root, stateRoot, only, tunables }) {
     runArgv = [abs, ...argList(`${spec.id}.runArgs`, ov.runArgs ?? spec.runArgs)];
     onceArgv = [abs, ...argList(`${spec.id}.onceArgs`, ov.onceArgs ?? spec.onceArgs)];
     deployed = isFile(abs);
-    if (!deployed) reason = "ENTRY_NOT_FOUND";
+    if (!deployed && !reason) reason = "ENTRY_NOT_FOUND";
   }
   if (enabled && deployed) {
     const fixedStateDir = path.join(root, "state", "paper", spec.stateDir ?? spec.id);
@@ -1075,6 +1084,7 @@ function resolveBot(spec, override, { root, stateRoot, only, tunables }) {
     cwd: root,
     stateDirName: spec.stateDir ?? spec.id,
     stateDir,
+    stateRelocatable,
     stateDirEnv: STATE_DIR_ENV[spec.id],
     haltFile: path.join(stateDir, "HALT"),
     statusPath: spec.statusFile ? path.join(stateDir, spec.statusFile) : null,
@@ -1120,7 +1130,17 @@ export function assertExclusiveBots(bots) {
  */
 export function resolveConfig(input = {}) {
   const root = path.resolve(input.root ?? DEFAULT_ROOT);
-  const stateRoot = path.resolve(input.stateRoot ?? path.join(root, "state", "paper"));
+  const defaultStateRoot = path.join(root, "state", "paper");
+  if (input.stateRoot !== undefined && input.stateRoot !== null && (typeof input.stateRoot !== "string" || !input.stateRoot.trim())) {
+    throw new ConfigError("--state-root / APEX_FLEET_STATE_ROOT must name a directory");
+  }
+  const stateRoot = path.resolve(input.stateRoot ?? defaultStateRoot);
+  if (path.relative(root, stateRoot) === "" || within(stateRoot, root)) {
+    throw new ConfigError("the state root cannot be the repository root or a folder that contains it");
+  }
+  if (within(defaultStateRoot, stateRoot)) {
+    throw new ConfigError("the state root cannot be inside state/paper (it would nest inside the real fleet's bot folders)");
+  }
   const tunables = resolveTunables(input.tunables);
   let profile = null;
   if (input.profile) {
@@ -2681,7 +2701,11 @@ export class FleetSupervisor {
 export function buildPlan(cfg, env = process.env) {
   const arm = fleetArmedFromEnv(env);
   const halt = probeFile(cfg.paths.globalHalt);
-  const rel = (f) => path.relative(cfg.root, f).split(path.sep).join("/");
+  const rel = (f) => {
+    const r = path.relative(cfg.root, f);
+    return (r.startsWith("..") || path.isAbsolute(r) ? f : r).split(path.sep).join("/");   // a state root outside the checkout: absolute
+  };
+  const stateRootDefault = path.relative(path.join(cfg.root, "state", "paper"), cfg.stateRoot) === "";
   const bots = cfg.bots.map((b) => {
     const parentEnv = b.enabled && b.deployed ? env : {};
     const childEnv = buildChildEnv(parentEnv, b, { fleetLiveArmed: arm.armed });
@@ -2696,11 +2720,13 @@ export function buildPlan(cfg, env = process.env) {
       gas_floor: gasFloor.minBalance,
       enabled: b.enabled,
       deployed: b.deployed,
-      plan: !b.enabled ? "DISABLED" : !b.deployed ? `NOT_DEPLOYED (${b.reason ?? "NO_RUNNER"})` : "SUPERVISE",
+      plan: !b.enabled ? (b.reason === "STATE_NOT_RELOCATABLE" ? "DISABLED (STATE_NOT_RELOCATABLE)" : "DISABLED")
+        : !b.deployed ? `NOT_DEPLOYED (${b.reason ?? "NO_RUNNER"})` : "SUPERVISE",
       entry: b.entry,
       run_command: display(b.runArgv),
       once_command: display(b.onceArgv),
       state_dir: rel(b.stateDir),
+      state_relocatable: b.stateRelocatable !== false,
       halt_file: rel(b.haltFile),
       status_file: b.statusPath ? rel(b.statusPath) : null,
       deadman_stale_ms: b.statusPath ? b.heartbeatStaleMs : null,
@@ -2723,6 +2749,10 @@ export function buildPlan(cfg, env = process.env) {
     root: cfg.root,
     fleet_live_armed: arm.armed,
     fleet_arm_note: arm.note,
+    state_root: rel(cfg.stateRoot),
+    state_root_default: stateRootDefault,
+    // bots whose own code fixes their state under <root>/state/paper: under any other state root they are never spawned
+    state_not_relocatable: bots.filter((b) => !b.state_relocatable).map((b) => b.id),
     global_halt: { path: rel(cfg.paths.globalHalt), present: halt.present, error: halt.error },
     paths: { status: rel(cfg.paths.status), events: rel(cfg.paths.events), release_dir: rel(cfg.paths.releaseDir), lock: rel(cfg.paths.lock), owner_lease: cfg.paths.ownerLease ? rel(cfg.paths.ownerLease) : null },
     tunables: cfg.tunables,
@@ -2730,7 +2760,7 @@ export function buildPlan(cfg, env = process.env) {
       bots: bots.length,
       supervised: bots.filter((b) => b.plan === "SUPERVISE").length,
       not_deployed: bots.filter((b) => b.plan.startsWith("NOT_DEPLOYED")).length,
-      disabled: bots.filter((b) => b.plan === "DISABLED").length,
+      disabled: bots.filter((b) => b.plan.startsWith("DISABLED")).length,
       live_armed_effective: bots.filter((b) => b.live_armed_effective === "1").length,
     },
     bots,
@@ -3057,11 +3087,15 @@ export async function auditFleetNextgenReadiness({
 // ------------------------------------------------------------------------------------------------------------------
 // CLI
 // ------------------------------------------------------------------------------------------------------------------
-export const USAGE = `usage: node deploy/fleet_supervisor.mjs (--dry-run-plan | --once | --run) [--root DIR] [--only id,id] [--profile NAME] [--config FILE] [--metrics-port PORT] [--metrics-file FILE] [--help]
+export const USAGE = `usage: node deploy/fleet_supervisor.mjs (--dry-run-plan | --once | --run) [--root DIR] [--state-root DIR] [--only id,id] [--profile NAME] [--config FILE] [--metrics-port PORT] [--metrics-file FILE] [--help]
   --dry-run-plan     print the supervision plan as JSON; spawns nothing, writes nothing
   --once             run every bot once in its own one-shot mode, write status, exit (1 if a bot failed, 3 if GLOBAL_HALT)
   --run              supervise until SIGINT / SIGTERM (stays up and refuses restarts while GLOBAL_HALT exists; SIGUSR2 engages GLOBAL_HALT)
   --root DIR         repository root (default: the parent of deploy/; state lives in DIR/state/paper)
+  --state-root DIR   fleet state root (env APEX_FLEET_STATE_ROOT; relative to --root; default DIR/state/paper): lock, host lease,
+                     status, events, GLOBAL_HALT and every bot's state folder live under it. Bots whose own code fixes their state
+                     in state/paper (mev_bot, mev_bot_v3, mev_bot_felix_v3, mev_bot_atom) are never spawned under another root
+                     (DISABLED (STATE_NOT_RELOCATABLE); --dry-run-plan lists them in state_not_relocatable)
   --only a,b         supervise only these bot ids (env APEX_FLEET_ONLY); naming mev_bot_v3, mev_bot_felix_v3 or mev_bot_atom opts into them
   --profile NAME     supervise a VPS profile preset: tokyo-mev, tokyo-sui, eu-solana-meme, tokyo, solana, all (the eleven), or the
                      opt-in tokyo-v3 (mev_bot swapped for the three v3 bots) / tokyo-atom (env APEX_FLEET_PROFILE)
@@ -3070,7 +3104,7 @@ export const USAGE = `usage: node deploy/fleet_supervisor.mjs (--dry-run-plan | 
   --metrics-file F   optional atomic Prometheus .prom snapshot path (env APEX_FLEET_METRICS_FILE)
 Disarmed by default: every *_LIVE_ARMED is forced to "0" unless APEX_FLEET_LIVE_ARMED=1 AND the bot has allowLive: true
 AND each of its arming keys is exactly 1. Each bot receives only its own secrets; Telegram variables reach no bot.
-Emergency stop: create state/paper/GLOBAL_HALT or send SIGUSR2.`;
+Emergency stop: create <state root>/GLOBAL_HALT (default state/paper/GLOBAL_HALT) or send SIGUSR2.`;
 
 class UsageError extends Error {
   constructor(message) {
@@ -3080,10 +3114,11 @@ class UsageError extends Error {
 }
 
 export function parseArgs(argv) {
-  const out = { mode: null, root: null, only: null, profile: null, config: null, metricsPort: null, metricsFile: null, help: false };
+  const out = { mode: null, root: null, stateRoot: null, only: null, profile: null, config: null, metricsPort: null, metricsFile: null, help: false };
   const modes = { "--dry-run-plan": "dry-run-plan", "--once": "once", "--run": "run" };
   const valueFlags = {
     "--root": "root",
+    "--state-root": "stateRoot",
     "--only": "only",
     "--profile": "profile",
     "--config": "config",
@@ -3112,14 +3147,19 @@ function buildConfig(args, env, deps) {
   const only = onlyRaw ? onlyRaw.split(",").map((s) => s.trim()).filter(Boolean) : null;
   const profileRaw = args.profile ?? env.APEX_FLEET_PROFILE ?? "";
   const profile = profileRaw ? profileRaw.trim() : null;
+  const root = path.resolve(args.root ?? env.APEX_FLEET_ROOT ?? deps.root ?? DEFAULT_ROOT);
+  const stateRootRaw = args.stateRoot ?? env.APEX_FLEET_STATE_ROOT;
+  if (stateRootRaw !== undefined && stateRootRaw !== null && !String(stateRootRaw).trim()) {
+    throw new ConfigError("--state-root / APEX_FLEET_STATE_ROOT must name a directory");
+  }
   return resolveConfig({
-    root: args.root ?? env.APEX_FLEET_ROOT ?? deps.root ?? DEFAULT_ROOT,
+    root,
     tunables: { ...(file.tunables ?? {}), ...(deps.tunables ?? {}) },
     bots: file.bots,
     only,
     profile,
     fleet: deps.fleet,
-    stateRoot: deps.stateRoot,
+    stateRoot: stateRootRaw ? path.resolve(root, String(stateRootRaw).trim()) : deps.stateRoot,
   });
 }
 
