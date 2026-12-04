@@ -158,6 +158,16 @@ Deribit send 68.9 -> 52.5 µs, Kalshi send 476 -> 439 µs.
   `meme_shield_eval` (2.9 against 2.2 µs) and `cpmm_quote` (4.3 against 3.2 µs), the native route is slower than the Python twin.
 - Exact change: cache `(core, os.environ.get(SWITCH), route)` per kernel and re-resolve only when the switch value or the module object
   changes (one dict lookup plus one env read). Keep the strict-mode and fallback-logging behavior exactly.
+- Shipped (W61 A10, lane-b): every family's route (speed, Solana AMM, multi-chain AMM, fleet, stage) is resolved once into
+  `_ROUTES`, keyed by the `_core` object and whether the switch is "0"; any write to a module attribute drops the cache, so a
+  swapped core or a changed rule re-resolves. One env read per call; strict mode and fallback logging are unchanged. Native is
+  still slower than the twin for `jito_ev`, `meme_shield` and `cpmm_quote` (PyO3 argument conversion costs more than the twin's
+  arithmetic: 1.89 / 2.13 / 3.34 us native against 1.56 / 1.93 / 2.98 us twin, after the cache). `TWIN_FASTER` (twin by
+  default for those three) ships EMPTY: it would make `hot_path_status()` report "python" for them and fail the readiness gates
+  that require 13 native kernels (`apex/pre_account_readiness_verifier.py`, `apex/zero_cap_4chain_deployment_harness.py`).
+  Follow-up PR: populate it together with those consumers. A generation counter keeps a resolve raced by a module write from
+  caching a stale route. Bench p50 before -> after (route cache only, from the measured run): hl_alo 2.7 -> 2.0 us;
+  `hl_alo_dispatch.wrapper_native` 2.5 -> 2.0 us (raw 0.6).
 - Ops note (not code): this machine's `apex_core` build does not register the Wave 60 stage kernels (`sor_split`, `netting`,
   `dutch_kelly`, ...; `hot_path_status()["stage_kernels"]` says "this build does not register the kernel"), so they run as Python
   twins here. Rebuilding is the research job `rust_build` (`python -m apex.rust_build`), an owner-scheduled action.
