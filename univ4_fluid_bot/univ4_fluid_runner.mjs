@@ -81,6 +81,10 @@ import {
   searchLiquidityAwareRoute,
   toStrictBigInt,
 } from "../deploy/multichain_route_cache_engine.mjs";
+import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
+
+// Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
+const UNIV4_SOAK_METRICS = new SoakMetrics();
 
 const __filename = fileURLToPath(import.meta.url);
 export const SCHEMA = "APEX_UNIV4_FLUID_STATUS_V1";
@@ -1554,7 +1558,9 @@ export async function runScanOnce({
   wsHead = null,
   now = () => Date.now(),
   live = null,
+  soakMetrics = UNIV4_SOAK_METRICS,
 } = {}) {
+  const soakStartNs = process.hrtime.bigint();
   const cfg = config || loadRunnerConfig(env);
   enforceDisarmedMode(env);
   let liveExecution = null;
@@ -1735,6 +1741,14 @@ export async function runScanOnce({
     }
   }
 
+  soakMetrics.recordCycle({
+    latencyMs: elapsedMs(soakStartNs),
+    opportunities: univ4Summary.executableCount + fluidSummary.executableCount + oevSummary.biddableCount,
+    profit: [univ4Summary.best?.rawNetProfitUsd, fluidSummary.best?.rawNetProfitUsd, oevSummary.best?.netAfterBidUsd]
+      .filter((usd) => usd !== undefined && usd !== null).map((usd) => ({ usd })),
+    rpcOk: rpcError ? false : rpcHead ? true : null,
+    errors: rpcError ? ["RPC_HEAD_ERROR"] : [],
+  });
   const statusPayload = {
     schema: SCHEMA,
     updatedUtc: new Date(scanAtMs).toISOString(),
@@ -1789,6 +1803,7 @@ export async function runScanOnce({
     dryRunGuardDecisionsCount: guardDecisions.length,
     broadcastsAttempted: liveExecution?.broadcast ?? 0,
     ...(live ? { liveExecution, ...live.statusFields() } : {}),
+    soakMetrics: soakMetrics.snapshot(),
   };
 
   atomicWriteJson(cfg.statusPath, statusPayload);

@@ -48,6 +48,10 @@ import { rebaseArbConfigFromEnv, scanRebaseArb } from "./rebase_arb_scanner.mjs"
 import {
   LiveSignerError, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
+import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
+
+// Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
+const ORACLE_REBASE_SOAK_METRICS = new SoakMetrics();
 import { buildOracleRebaseLivePlans, loadOracleRebaseRoutes, oracleRebaseLiveSpec } from "./oracle_rebase_live_plans.mjs";
 import { pendleArbConfigFromEnv, scanPendleArb } from "./pendle_arb_scanner.mjs";
 import {
@@ -343,8 +347,10 @@ export async function runCycle(ctx) {
     decimalsCache = null,
     triggerSource = "http_poll",
     live = null,
+    soakMetrics = ORACLE_REBASE_SOAK_METRICS,
   } = ctx;
   const nowMs = now();
+  const soakStartNs = process.hrtime.bigint();
   const cycleMonoStartNs = accelerator ? readMonotonicNs() : null;
   const halt = checkHalt(cfg.stateDir);
   const brk = breaker.status();
@@ -363,7 +369,11 @@ export async function runCycle(ctx) {
 
   if (halt.halted || brk.tripped) {
     const reason = halt.halted ? `HALT: ${halt.reason}` : `BREAKER: ${brk.reasons.join(",")}`;
-    const doc = { ...base, halted: true, haltReason: reason, breaker: brk, scanners: {}, alerts: 0, ...(live ? live.statusFields() : {}) };
+    soakMetrics.recordCycle({ latencyMs: elapsedMs(soakStartNs), opportunities: 0 });
+    const doc = {
+      ...base, halted: true, haltReason: reason, breaker: brk, scanners: {}, alerts: 0, ...(live ? live.statusFields() : {}),
+      soakMetrics: soakMetrics.snapshot(),
+    };
     atomicWriteFileSync(statusFile, safeJson(doc));
     appendEvent(eventsFile, { ts: nowMs, type: "HALTED", cycle, reason });
     say(`cycle ${cycle} HALTED (${reason}); no scanner ran`);
@@ -493,6 +503,16 @@ export async function runCycle(ctx) {
     };
   }
 
+  const scans = [oracleLag, rebaseArb, pendleArb];
+  soakMetrics.recordCycle({
+    latencyMs: elapsedMs(soakStartNs),
+    opportunities: scans.reduce((n, sc) => n + (Array.isArray(sc.plans) ? sc.plans.length : 0), 0),
+    profit: scans.flatMap((sc) => (Array.isArray(sc.plans) ? sc.plans : []).map((pl) => ({
+      usdMicro: typeof pl.netProfitUsdMicro === "bigint" ? pl.netProfitUsdMicro : undefined,
+    }))),
+    rpcOk: sample ? null : scans.some((sc) => sc.status === "ERROR") ? false : scans.some((sc) => sc.status === "OK") ? true : null,
+    errors: scans.filter((sc) => sc.status === "ERROR").map((sc) => `${sc.scanner}_${sc.error ?? "SCAN_FAILED"}`),
+  });
   const doc = {
     ...base,
     halted: false,
@@ -505,6 +525,7 @@ export async function runCycle(ctx) {
     ...(refStream && typeof refStream.stats === "function" ? { refStream: refStream.stats() } : {}),
     ...(acceleratorTelemetry ? { accelerator: acceleratorTelemetry } : {}),
     ...(live ? { liveExecution, ...live.statusFields() } : {}),
+    soakMetrics: soakMetrics.snapshot(),
   };
   atomicWriteFileSync(statusFile, safeJson(doc));
   say(`cycle ${cycle} ${Object.entries(scanners).map(([k, v]) => `${k}=${v.status}`).join(" ")} alerts=${alerts}${live ? ` live_broadcast=${liveExecution?.broadcast ?? 0}` : ""}`);

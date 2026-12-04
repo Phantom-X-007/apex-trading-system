@@ -63,6 +63,7 @@ import {
   searchLiquidityAwareRoute,
   toStrictBigInt,
 } from '../deploy/multichain_route_cache_engine.mjs';
+import { SoakMetrics, elapsedMs, errorClass } from '../keepers_evm/soak_metrics.mjs';
 import {
   LIVE_BROADCAST_CAPABLE as SUI_GAS_POOL_LIVE_BROADCAST_CAPABLE,
   SCHEMA as GAS_POOL_SCHEMA,
@@ -301,6 +302,8 @@ export function createSuiKeeper({
   haltFiles = null,
   now = Date.now,
   gasTelemetry = createSuiGasTelemetry({ now, floorMist: config.minOperatorSui ?? 1_000_000_000n }),
+  // Wave 61 B10: cumulative soak totals embedded in keeper_status.json (observation only, never raises).
+  soakMetrics = new SoakMetrics({ nowFn: now }),
 } = {}) {
   const pending = join(config.stateDir, 'submission_pending');
   const liveSignerWired = Boolean(signer && typeof signer === 'object' && signer.liveSigner === true);
@@ -1012,6 +1015,7 @@ export function createSuiKeeper({
 
   async function tickOnce() {
     const report = status();
+    const soakStartNs = process.hrtime.bigint();
     // Reconcile any ambiguous `submission_pending` lock on every tick (never blindly resend).
     const rec = await reconcile();
     if (rec.action !== 'NONE') report.pendingReconciliation = rec;
@@ -1023,12 +1027,23 @@ export function createSuiKeeper({
     if (producer) {
       try { report.producer = producer.describe(); } catch { report.producer = { error: 'PRODUCER_DESCRIBE_FAILED' }; }
     }
+    const failedClosed = report.reason === 'SCAN_FAILED_CLOSED';
+    soakMetrics.recordCycle({
+      latencyMs: elapsedMs(soakStartNs),
+      opportunities: report.profitable,
+      profit: typeof report.latestQuote?.directNetMist === 'bigint' ? { baseUnits: report.latestQuote.directNetMist, unit: 'mist' } : null,
+      rpcOk: failedClosed ? false : report.rttMetrics?.totalRtts > 0 ? true : null,
+      rpcCalls: report.rttMetrics?.totalRtts,
+      errors: failedClosed ? ['SCAN_FAILED_CLOSED'] : [],
+    });
+    report.soakMetrics = soakMetrics.snapshot();
     try {
       mkdirSync(config.stateDir, { recursive: true });
       writeStatus(config.stateDir, report);
-    } catch {
+    } catch (err) {
       telemetryFault = true;
       report.reason = 'TELEMETRY_WRITE_FAILED';
+      soakMetrics.recordError(errorClass(err, 'TELEMETRY_WRITE_FAILED'));
     }
     return report;
   }
