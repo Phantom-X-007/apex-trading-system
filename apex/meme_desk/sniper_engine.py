@@ -77,9 +77,13 @@ def normalize_launchpad(chain: str, venue: str) -> tuple[str, str]:
 
 def plan_sniper(
     view: ShieldSnapshot, *, factory_blacklist: frozenset[str] = frozenset(),
-    tip_floor: TipFloor | None = None, max_tip_sol: Decimal = D(".02"),
+    tip_floor: TipFloor | None = None, max_tip_sol: Decimal = D(".02"), sanctions: object | None = None,
 ) -> TradeSignal | None:
+    """`sanctions` (W62 A8, an apex.sanctions_screen.SanctionsScreen): a deployer on the owner's OFAC SDN list earns creator
+    fees from our buy, so the snipe is refused."""
     launch = view.launch
+    if sanctions is not None and sanctions.is_sanctioned(launch.deployer):
+        return None
     chain, venue = normalize_launchpad(launch.chain, launch.venue)
     report = evaluate_fast_gate(view)
     if (not report.allowed or launch.deployer in factory_blacklist or not launch.earlier_success
