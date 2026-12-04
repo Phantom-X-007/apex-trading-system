@@ -137,7 +137,7 @@ class FakeHL:
         return [p["action"]["orders"][0] for p in self.posts]
 
 
-def hl_signer(action, nonce):
+def hl_signer(action, nonce, vault_address):
     return {"r": "0x" + "ab" * 32, "s": "0x" + "cd" * 32, "v": 27}
 
 

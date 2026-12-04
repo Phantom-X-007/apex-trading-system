@@ -19,8 +19,10 @@ State transitions of one submit (the router calls it once per cloid and settles 
             the venue's precision (round_hl_size ROUND_DOWN, round_hl_price), $10 minimum for openings, dex allowlist for openings,
             wire and arming as above, a signer present. Any refusal -> {"status": "rejected", "sent": False}: nothing left this
             process, so nothing can be at the venue under the cloid.
-  SIGN      sign_action(action, nonce) on the exact action that is posted (key order a, b, p, s, r, t, c as the venue hashes it).
-            A signer error is a refusal as above (nothing sent).
+  SIGN      sign_action(action, nonce, vault_address) on the exact action that is posted (key order a, b, p, s, r, t, c as the
+            venue hashes it); vault_address is the vaultAddress this transport posts (None = no vault), so a signer bound to another
+            vault refuses (live_signers.HyperliquidL1Signer: HL_VAULT_MISMATCH) and a two-argument callable fails. A signer error is
+            a refusal as above (nothing sent).
   POST      one POST to /exchange, never repeated here.
             HTTP 5xx, 408, a 3xx redirect (never followed), a timeout or any transport error, or an answer that cannot be read ->
             VenueUnknownError raised: the order may be at the venue, so the router's lookup settles it (UNKNOWN). Any other 4xx is
@@ -509,17 +511,28 @@ class HLUniversalTransport(WireGate):
     VENUE = VENUE_HL
 
     def __init__(self, markets: Union[Mapping[str, HLMarket], Iterable[HLMarket]], *, user_address: str,
-                 sign_action: Optional[Callable[[Mapping[str, Any], int], Mapping[str, Any]]] = None,
+                 sign_action: Optional[Callable[[Mapping[str, Any], int, Optional[str]], Mapping[str, Any]]] = None,
                  http_post: Optional[Callable[[str, Mapping[str, str], str], Tuple[int, str]]] = None,
                  allow_network: bool = False, armed: Optional[bool] = None, env: Optional[Mapping[str, str]] = None,
                  base_url: str = HL_MAINNET_URL, allowed_dexes: Iterable[str] = HIP3_DEXES,
                  clock_ms: Optional[Callable[[], int]] = None, margin_dexes: Sequence[str] = ("", "xyz"),
-                 min_order_usd: Decimal = MIN_ORDER_USD, trigger_slippage: Decimal = TRIGGER_SLIPPAGE):
+                 min_order_usd: Decimal = MIN_ORDER_USD, trigger_slippage: Decimal = TRIGGER_SLIPPAGE,
+                 vault_address: Optional[str] = None):
         self._init_gate(allow_network=allow_network, armed=armed, env=env, http=http_post)
         if not isinstance(user_address, str) or not _ADDR.fullmatch(user_address):
             raise ValueError("user_address must be 0x + 40 hex (the account the info reads are for)")
         if sign_action is not None and not callable(sign_action):
             raise ValueError("sign_action must be callable")
+        # W62 B6: the signer hashes its vault into every action, so the posted vaultAddress must be that same vault (or both None);
+        # trading a vault, the account the info reads and lookups are for is the vault itself. The decisive check is at signing
+        # (_exchange passes the vault it posts; the signer refuses another): this one only catches a visible mismatch early, as a
+        # wrapper (lambda, functools.partial) hides the signer's vault_address from it.
+        if vault_address is not None and (not isinstance(vault_address, str) or not _ADDR.fullmatch(vault_address)
+                                          or vault_address.lower() != user_address.lower()):
+            raise ValueError("vault_address must be 0x + 40 hex and equal user_address (the vault is the traded account)")
+        signer_vault = getattr(getattr(sign_action, "__self__", sign_action), "vault_address", None)
+        if sign_action is not None and (signer_vault.lower() if isinstance(signer_vault, str) else "") != (vault_address or "").lower():
+            raise ValueError("sign_action signs for a different vault than this transport posts (vaultAddress)")
         if isinstance(allowed_dexes, (str, bytes)) or any(not isinstance(d, str) or not _DEX.fullmatch(d) for d in allowed_dexes):
             raise ValueError("allowed_dexes must be a collection of dex names")
         if isinstance(margin_dexes, (str, bytes)) or any(d != "" and (not isinstance(d, str) or not _DEX.fullmatch(d))
@@ -538,6 +551,7 @@ class HLUniversalTransport(WireGate):
         self.margin_dexes = tuple(dict.fromkeys(margin_dexes))
         self.min_order_usd, self.trigger_slippage = min_order_usd, trigger_slippage
         self._sign = sign_action
+        self.vault_address = None if vault_address is None else vault_address.lower()
         self.clock_ms: Callable[[], int] = clock_ms or (lambda: time.time_ns() // 1_000_000)
         self._nonce_lock = threading.Lock()
         self._last_nonce = 0
@@ -654,13 +668,13 @@ class HLUniversalTransport(WireGate):
             raise PreSendRefusal("NO_SIGNER: sign_action was not injected")
         nonce = self.next_nonce()
         try:
-            sig = self._sign(action, nonce)
+            sig = self._sign(action, nonce, self.vault_address)
         except Exception as e:
             raise PreSendRefusal(f"SIGNER_FAILED:{type(e).__name__}") from None
         if not (isinstance(sig, Mapping) and isinstance(sig.get("r"), str) and isinstance(sig.get("s"), str)
                 and _SIG_HEX.fullmatch(sig["r"]) and _SIG_HEX.fullmatch(sig["s"]) and type(sig.get("v")) is int):
             raise PreSendRefusal("SIGNER_FAILED:malformed signature")
-        return self._post("/exchange", {"action": action, "nonce": nonce, "signature": dict(sig), "vaultAddress": None})
+        return self._post("/exchange", {"action": action, "nonce": nonce, "signature": dict(sig), "vaultAddress": self.vault_address})
 
     # ------------------------------------------------------------------ the router's protocol
     def lookup_order_by_cloid(self, venue: str, symbol: str, cloid: str) -> Optional[Mapping[str, Any]]:

@@ -267,7 +267,8 @@ def _tx(**kw: Any) -> Dict[str, Any]:
 def test_evm_eip1559_round_trip_all_mainnet_chains() -> None:
     assert L.MAINNET_EVM_CHAIN_IDS == frozenset({1, 10, 56, 137, 8453, 42161, 43114, 999, 130, 146})
     for chain in sorted(L.MAINNET_EVM_CHAIN_IDS):
-        signer = L.build_evm_eip1559_signer(chain, KEY_A, expected_address=ADDR_A)
+        signer = L.build_evm_eip1559_signer(chain, KEY_A, expected_address=ADDR_A,
+                                            allowed_calls={POOL: [L.DEFI_SELECTORS["aave_v3_supply"]]})
         data = L.encode_defi_calldata("aave_v3_supply", asset=USDC, amount=1_000_000, on_behalf_of=ADDR_A)
         out = signer.sign_transaction(_tx(data=data))
         assert out.raw_tx.startswith("0x02") and out.chain_id == chain and out.sender == ADDR_A
@@ -295,11 +296,11 @@ def test_evm_refuses_non_mainnet_chain(chain: Any) -> None:
 ])
 def test_evm_tx_validation(bad: Dict[str, Any]) -> None:
     with pytest.raises(L.SignerRefusal):
-        L.EvmEip1559Signer(KEY_A, 1).sign_transaction(_tx(**bad))
+        L.EvmEip1559Signer(KEY_A, 1, allow_any_call=True).sign_transaction(_tx(**bad))
 
 
 def test_evm_forbidden_approvals() -> None:
-    signer = L.EvmEip1559Signer(KEY_A, 42161)
+    signer = L.EvmEip1559Signer(KEY_A, 42161, approval_spenders=[POOL], allow_any_call=True)   # W62 B3: needs a listed spender
     from eth_abi import encode
     approve = lambda amt: "0x" + L.SEL_APPROVE + encode(["address", "uint256"], [POOL, amt]).hex()
     with pytest.raises(L.SignerRefusal, match="UNLIMITED_APPROVAL_FORBIDDEN"):
@@ -396,12 +397,13 @@ def test_defi_refusals(name: str, params: Dict[str, Any]) -> None:
 
 
 def test_evm_sign_defi_call_and_key_hygiene() -> None:
-    signer = L.EvmEip1559Signer.from_env(8453, {L.EVM_PRIVATE_KEY_ENV: KEY_B})
+    signer = L.EvmEip1559Signer.from_env(8453, {L.EVM_PRIVATE_KEY_ENV: KEY_B},
+                                         allowed_calls={POOL: [L.DEFI_SELECTORS["erc4626_deposit"]]})
     out = signer.sign_defi_call("erc4626_deposit", to=POOL, nonce=0, gas=200_000, max_fee_per_gas=10 ** 9,
                                 max_priority_fee_per_gas=10 ** 8, assets=10 ** 6, receiver=ADDR_B)
     assert Account.recover_transaction(out.raw_tx) == ADDR_B
     assert KEY_B[2:] not in repr(signer) + repr(out) and ADDR_B not in repr(signer)
-    capped = L.EvmEip1559Signer(KEY_B, 1, max_fee_cap_wei=10 ** 9)
+    capped = L.EvmEip1559Signer(KEY_B, 1, max_fee_cap_wei=10 ** 9, allow_any_call=True)
     with pytest.raises(L.SignerRefusal, match="EVM_MAX_FEE_ABOVE_CAP"):
         capped.sign_transaction(_tx(maxFeePerGas=2 * 10 ** 9, maxPriorityFeePerGas=1))
     with pytest.raises(TypeError):

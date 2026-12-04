@@ -330,7 +330,8 @@ def test_canonical_msgpack_matches_frozen_copy_and_msgpack_python() -> None:
 def test_hl_sign_l1_action_differential_against_frozen_eth_account_path() -> None:
     rng = random.Random(610602)
     signers = [L.HyperliquidL1Signer(k, allowed_action_types=L.HL_L1_ACTION_TYPES) for k in _keys(rng, 3)]
-    signers.append(L.HyperliquidL1Signer(_keys(rng, 0)[2], vault_address=to_checksum_address("0x" + "ab" * 20)))
+    signers.append(L.HyperliquidL1Signer(_keys(rng, 0)[2], vault_address=to_checksum_address("0x" + "ab" * 20),
+                                         vault_wired=True))
     ok = refused = 0
     for i in range(5000):
         s = signers[i % len(signers)]
@@ -339,9 +340,18 @@ def test_hl_sign_l1_action_differential_against_frozen_eth_account_path() -> Non
         if rng.random() < 0.04:
             nonce = rng.choice([-1, 2 ** 64, 1.0, True, Decimal("1.5"), None])
         vault = None if rng.random() < 0.7 else _addr(rng)
+        if s.vault_address is not None and rng.random() < 0.6:
+            vault = rng.choice([s.vault_address, s.vault_address.lower()])
         expires = None if rng.random() < 0.7 else rng.choice([1, 2 ** 64 - 1, rng.getrandbits(63) + 1, 0])
         new = _outcome(s.sign_l1_action, action, nonce, vault, expires)
         old = _outcome(old_hl_sign, s, action, nonce, vault, expires)
+        if s.vault_address is not None and (vault is None or vault.lower() != s.vault_address.lower()):
+            # W62 B6 review: a vault-bound signer refuses any explicit vault but its own, None included (after the action checks)
+            early = old[0] == "SignerRefusal" and old[1] in ("HL_ACTION_NOT_A_MAPPING", "HL_ACTION_TYPE_REFUSED",
+                                                             "HL_BUILDER_FIELD_REFUSED")
+            assert new == (old if early else ("SignerRefusal", "HL_VAULT_MISMATCH")), (i, action, nonce, vault, expires)
+            refused += 1
+            continue
         assert new == old, (i, action, nonce, vault, expires)
         if new[0] == "ok":
             ok += 1
@@ -450,8 +460,8 @@ def _rand_evm_tx(rng: random.Random, chain_id: int, sender: str) -> Dict[str, An
 def test_evm_sign_transaction_differential_against_frozen_eth_account_path() -> None:
     rng = random.Random(610604)
     keys = _keys(rng, 2)
-    signers = [L.EvmEip1559Signer(k, c) for k in keys for c in (1, 137, 8453, 42161, 999)]
-    signers.append(L.EvmEip1559Signer(keys[0], 1, max_fee_cap_wei=10 ** 12))
+    signers = [L.EvmEip1559Signer(k, c, allow_any_call=True) for k in keys for c in (1, 137, 8453, 42161, 999)]   # W62 B3 opt-out
+    signers.append(L.EvmEip1559Signer(keys[0], 1, max_fee_cap_wei=10 ** 12, allow_any_call=True))
     ok = refused = 0
     for i in range(3000):
         s = signers[i % len(signers)]
@@ -466,7 +476,7 @@ def test_evm_sign_transaction_differential_against_frozen_eth_account_path() -> 
                 assert Account.recover_transaction(new[1].raw_tx) == s.address
         else:
             refused += 1
-    assert ok > 2000 and refused > 300
+    assert ok > 1500 and refused > 300        # W62 B3 review: value sent to a random non-beneficiary with < 4 bytes of data is refused
 
 
 def test_differential_under_eth_keys_native_backend(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -476,7 +486,7 @@ def test_differential_under_eth_keys_native_backend(monkeypatch: pytest.MonkeyPa
     key = _keys(rng, 1)[3]
     hl = L.HyperliquidL1Signer(key, allowed_action_types=L.HL_L1_ACTION_TYPES)
     poly = L.PolymarketEip712Signer(key)
-    evm = L.EvmEip1559Signer(key, 1)
+    evm = L.EvmEip1559Signer(key, 1, allow_any_call=True)
     for s in (hl, poly, evm):
         assert s._sk._cc is None and s._sk._ek is not None
     for i in range(12):
@@ -538,7 +548,7 @@ def test_setup_runs_once_per_signer_never_per_call(monkeypatch: pytest.MonkeyPat
     assert (dom.n, typ.n, key.n, cc.n) == (1, 1, 1, 1)
     poly = L.PolymarketEip712Signer(k)
     assert (dom.n, typ.n, key.n, cc.n) == (3, 2, 2, 2)
-    evm = L.EvmEip1559Signer(k, 1)
+    evm = L.EvmEip1559Signer(k, 1, allow_any_call=True)
     assert (dom.n, typ.n, key.n, cc.n) == (3, 2, 3, 3)
     before = (dom.n, typ.n, key.n, cc.n, ek.n)
     _forbid(monkeypatch, Account, "sign_typed_data")
@@ -553,7 +563,7 @@ def test_setup_runs_once_per_signer_never_per_call(monkeypatch: pytest.MonkeyPat
 
 # ================================================================================================ 4. hygiene
 @pytest.mark.parametrize("make", [lambda k: L.HyperliquidL1Signer(k), lambda k: L.PolymarketEip712Signer(k),
-                                  lambda k: L.EvmEip1559Signer(k, 1)])
+                                  lambda k: L.EvmEip1559Signer(k, 1, allow_any_call=True)])
 def test_key_holder_hygiene_and_sign_failure_never_echoes_key(make: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     key = "0x" + "5a" * 32
     s = make(key)

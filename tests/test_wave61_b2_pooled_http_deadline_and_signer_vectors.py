@@ -549,7 +549,8 @@ EVM_HASH = "0x41dc2760eeba4997307aa986becbaa591b7515f794e79020eb6b092db27470eb"
 
 
 def test_evm_eip1559_fixed_vector_matches_eth_account() -> None:
-    out = L.EvmEip1559Signer(KEY_A, 1).sign_transaction(dict(EVM_TX))
+    signer = L.EvmEip1559Signer(KEY_A, 1, allowed_calls={EVM_TX["to"]: [""]}, beneficiaries=[EVM_TX["to"]])   # W62 B3: fail closed
+    out = signer.sign_transaction(dict(EVM_TX))
     assert (out.raw_tx, out.tx_hash, out.chain_id, out.nonce, out.sender) == (EVM_RAW, EVM_HASH, 1, 0, ADDR_A)
     ref = Account.sign_transaction({**EVM_TX, "type": 2, "chainId": 1, "data": b""}, KEY_A)   # RFC 6979: deterministic
     assert "0x" + bytes(ref.raw_transaction).hex() == EVM_RAW and "0x" + bytes(ref.hash).hex() == EVM_HASH
