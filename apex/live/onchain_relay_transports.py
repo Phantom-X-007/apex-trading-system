@@ -252,8 +252,8 @@ def _clean_text(value: Any, limit: int = 160) -> str:
     return out[:limit]
 
 
-def _assert_json_safe(obj: Any, path: str = "$", depth: int = 0) -> None:
-    """Refuses floats (and non-JSON types, and nesting deeper than MAX_JSON_DEPTH) anywhere in an outgoing payload."""
+def _assert_json_safe_walk(obj: Any, path: str = "$", depth: int = 0) -> None:
+    """The reference walk: refuses floats (and non-JSON types, and nesting deeper than MAX_JSON_DEPTH) with the failing path."""
     if depth > MAX_JSON_DEPTH:
         raise TransportBlocked("PAYLOAD_TOO_DEEP", path[:64])
     if obj is None or isinstance(obj, (bool, str)):
@@ -264,15 +264,71 @@ def _assert_json_safe(obj: Any, path: str = "$", depth: int = 0) -> None:
         return
     if isinstance(obj, (list, tuple)):
         for i, item in enumerate(obj):
-            _assert_json_safe(item, f"{path}[{i}]", depth + 1)
+            _assert_json_safe_walk(item, f"{path}[{i}]", depth + 1)
         return
     if isinstance(obj, dict):
         for k, v in obj.items():
             if not isinstance(k, str):
                 raise TransportBlocked("NON_STRING_KEY", path)
-            _assert_json_safe(v, f"{path}.{k}", depth + 1)
+            _assert_json_safe_walk(v, f"{path}.{k}", depth + 1)
         return
     raise TransportBlocked("NON_JSON_TYPE", f"{path}: {type(obj).__name__}")
+
+
+class _NotPlainJson(Exception):
+    """Internal: the exact-type walk cannot vouch for this payload; the reference walk decides."""
+
+
+_NoneType = type(None)
+
+
+def _plain_json_walk(obj: Any, depth: int) -> None:
+    """Returns only when `obj` is built from EXACT dict / list / tuple / str / int / bool / None (str keys) within MAX_JSON_DEPTH,
+    i.e. a payload the reference walk accepts. Raises _NotPlainJson for anything else (a float, a subclass, a non-str key, too deep).
+    It runs no user code (exact builtins only) and builds no path text, so falling back to the reference walk changes nothing."""
+    t = type(obj)
+    if t is dict:
+        if depth >= MAX_JSON_DEPTH and (depth > MAX_JSON_DEPTH or obj):
+            raise _NotPlainJson
+        depth += 1
+        for k, v in obj.items():
+            if type(k) is not str:
+                raise _NotPlainJson
+            tv = type(v)
+            if tv is str or tv is int or tv is bool or tv is _NoneType:
+                continue
+            if tv is dict or tv is list or tv is tuple:
+                _plain_json_walk(v, depth)
+                continue
+            raise _NotPlainJson
+    elif t is list or t is tuple:
+        if depth >= MAX_JSON_DEPTH and (depth > MAX_JSON_DEPTH or obj):
+            raise _NotPlainJson
+        depth += 1
+        for v in obj:
+            tv = type(v)
+            if tv is str or tv is int or tv is bool or tv is _NoneType:
+                continue
+            if tv is dict or tv is list or tv is tuple:
+                _plain_json_walk(v, depth)
+                continue
+            raise _NotPlainJson
+    elif t is str or t is int or t is bool or t is _NoneType:
+        if depth > MAX_JSON_DEPTH:
+            raise _NotPlainJson
+    else:
+        raise _NotPlainJson
+
+
+def _assert_json_safe(obj: Any, path: str = "$", depth: int = 0) -> None:
+    """Refuses floats (and non-JSON types, and nesting deeper than MAX_JSON_DEPTH) anywhere in an outgoing payload.
+
+    Fast path (W61 B12 / P10): an exact-type walk that builds no path strings. Anything it cannot vouch for (every refusal, and
+    every subclass) goes to the reference walk from the top, so acceptance, refusal code and path text are the reference's."""
+    try:
+        _plain_json_walk(obj, depth)
+    except _NotPlainJson:
+        _assert_json_safe_walk(obj, path, depth)
 
 
 def canonical_json(obj: Any) -> bytes:
