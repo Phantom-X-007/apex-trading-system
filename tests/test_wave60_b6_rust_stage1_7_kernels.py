@@ -2,7 +2,7 @@
 
 Five PyO3 kernels (SOR split, center-book netting, BS + SVI greeks, Uniswap V3 range math, Dutch book + Kelly) against the
 plain-Python twins in apex/core_bridge.py, bit for bit (floats compared by their hex bits, refusals by their text), with the
-native module when this Python has a build carrying stage_kernels/1 and in forced-fallback mode (APEX_RUST_CORE=0) always.
+native module when this Python has a build carrying stage_kernels/2 and in forced-fallback mode (APEX_RUST_CORE=0) always.
 The 17th N-API kernel (Atom OEV bid + Felix batch) is held to its JS twin and to mev_bot/v3/atom_oev_solver.mjs evalAtomBidJs
 through Node when Node (and the mev_bot dependencies) are present. Nothing here sends, signs or opens a socket.
 """
@@ -30,7 +30,7 @@ I128_MAX = (1 << 127) - 1
 PX = CB.SK_PX_SCALE
 E18 = CB.SK_E18
 GOLDEN_CONTRACT = (
-    "stage_kernels/1;SK_BPS_DENOM=10000;SK_PX_SCALE=100000000;SK_MICRO=1000000;SK_E18=1000000000000000000;"
+    "stage_kernels/2;SK_BPS_DENOM=10000;SK_PX_SCALE=100000000;SK_MICRO=1000000;SK_E18=1000000000000000000;"
     "SK_Q96=79228162514264337593543950336;SK_MAX_VENUES=64;SK_MAX_INTENTS=4096;SK_MIN_OUTCOMES=2;SK_MAX_OUTCOMES=64;"
     "SK_MAX_TROVES=1024;SK_CL_MAX_TICK=443636;SK_DAYS_PER_YEAR=365;SK_MAX_HORIZON_DAYS=36500;SK_ATOM_MAX_SOLVERS=10000;"
     "SK_OPT_MAX_PRICE=1000000000000;SK_OPT_MAX_YEARS=100;SK_OPT_MAX_ABS_RATE=1;SK_OPT_MAX_SVI=100;SK_OPT_NCDF_HART_WEST=1;"
@@ -38,7 +38,7 @@ GOLDEN_CONTRACT = (
 )
 NATIVE = CB._core is not None and CB._sk_contract_matches(CB._core) and all(
     hasattr(CB._core, fn) for fn in CB.STAGE_KERNELS.values())
-needs_native = pytest.mark.skipif(not NATIVE, reason="apex_core with stage_kernels/1 is not built for this Python")
+needs_native = pytest.mark.skipif(not NATIVE, reason="apex_core with stage_kernels/2 is not built for this Python")
 NODE = shutil.which("node")
 
 
@@ -344,6 +344,40 @@ def test_netting_conserves_and_reductions_cross_first() -> None:
                 assert all(attrs[i][2] == 0 for i in dominant if intents[i][3])
         for x, at in zip(intents, attrs):
             assert at[2] + at[3] == x[2]
+
+
+def test_sor_margin_headroom_counts_the_taker_fee() -> None:
+    """Wave 61 B3 regression: contract 1 capped only the notional by margin_headroom, so 3 units at 100 with a 5 bp fee filled
+    300 + 0.15 against 300 of headroom. Contract 2 keeps notional + ceil fee <= headroom (both sides); the notional cap alone
+    is unchanged. Checked on the public wrapper (Rust when built, else the twin) and on the twin directly."""
+    venue = {"venue_id": 1, "best_px": 100 * PX, "depth_qty": 10 * PX, "taker_fee_bp": 5, "margin_headroom": 300 * PX}
+    for is_buy in (True, False):
+        wrapped = CB.fast_sor_optimal_split(5 * PX, [venue], is_buy=is_buy)["fills"][0]
+        twin = CB._sk_sor_py(is_buy, 5 * PX, ((1, 100 * PX, 10 * PX, 5, U128, 300 * PX),))[0][0]
+        assert (wrapped["qty"], wrapped["notional"], wrapped["fee"]) == twin[1:]
+        assert twin[1] == 299_850_074
+        assert twin[2] + twin[3] <= 300 * PX
+    buy = CB.fast_sor_optimal_split(5 * PX, [venue])["fills"][0]
+    assert (buy["notional"], buy["fee"]) == (29_985_007_400, 14_992_504)
+    # the notional cap alone still admits notional == cap (fee not counted there)
+    capped = CB.fast_sor_optimal_split(5 * PX, [{**venue, "margin_headroom": U128, "max_notional_cap": 300 * PX}])["fills"][0]
+    assert (capped["qty"], capped["notional"]) == (3 * PX, 300 * PX)
+    # exact boundary: headroom == notional + fee fills in full, one unit less does not
+    exact = 300 * PX + 15_000_000
+    assert CB.fast_sor_optimal_split(3 * PX, [{**venue, "margin_headroom": exact}])["filled_qty"] == 3 * PX
+    assert CB.fast_sor_optimal_split(3 * PX, [{**venue, "margin_headroom": exact - 1}])["filled_qty"] < 3 * PX
+    rng = random.Random(61)
+    checked = 0
+    for _ in range(2_000):
+        is_buy, total, venues = _sor_args(rng)
+        try:
+            fills = CB._sk_sor_py(is_buy, total, venues)[0]
+        except ValueError:
+            continue
+        for v, (_vid, _qty, notional, fee) in zip(venues, fills):
+            assert notional <= v[4] and notional + fee <= v[5]
+            checked += 1
+    assert checked > 1_000
 
 
 def test_sor_dutch_and_clmm_never_create_value() -> None:

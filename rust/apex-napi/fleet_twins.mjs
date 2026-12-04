@@ -437,10 +437,11 @@ export function fleet_kernels_contract() {
 // ================================================================================================ 17. stage kernels (Wave 60 PR-B6)
 /**
  * Exact JS BigInt twin of the 17th native kernel `atom_oev_nash_bid_and_felix_batch` (rust/apex-core/src/stage_kernels.rs,
- * contract `stage_kernels/1`, shared with the 5 PyO3 stage kernels and apex/core_bridge.py). Same signature, output shape,
+ * contract `stage_kernels/2`, shared with the 5 PyO3 stage kernels and apex/core_bridge.py). Same signature, output shape,
  * boundary decoding and refusal text as the native addon (index.mjs turns the addon's array-like objects into Arrays).
  */
-export const STAGE_KERNELS_CONTRACT_VERSION = 1;
+// 2 (Wave 61 B3): the PyO3 SOR margin-headroom cap counts notional + taker fee; the Atom and Felix rules here are unchanged.
+export const STAGE_KERNELS_CONTRACT_VERSION = 2;
 
 export const STAGE_KERNELS_CONSTS = Object.freeze([
   ["SK_BPS_DENOM", 10_000n],
@@ -564,7 +565,11 @@ function atomNashBid(a) {
   };
 }
 
-/** The Felix trove batch scorer, line for line with stage_kernels.rs felix_trove_batch. */
+/**
+ * The Felix trove batch scorer, line for line with stage_kernels.rs felix_trove_batch. RANK-ONLY: seized - debt - gas is not
+ * what Liquity V2 pays the liquidator (gas compensation only; the bonus goes to the Stability Pool). The exact gap is
+ * documented on felix_trove_batch in stage_kernels.rs.
+ */
 function felixTroveBatch({ mcrBp, minProfitWei, troves }) {
   if (mcrBp <= BPS || mcrBp > SK.SK_FELIX_MAX_MCR_BP) throw invalid("mcr_bp must be in 10001..=100000");
   if (minProfitWei > I128_MAX) throw invalid("min_profit_wei must be at most 2^127 - 1");
