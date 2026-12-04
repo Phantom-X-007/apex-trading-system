@@ -16,10 +16,18 @@ STATE TRANSITIONS (reconcile_boot / reconcile_periodic; one pass)
      pending orders SENDING | SEND_UNCONFIRMED | UNKNOWN -> lookup first: the venue's own open orders, then the rail's lookup callable;
        FILLED / CANCELLED / REJECTED settle, RESTING / PARTIAL become tracked, NOT_FOUND settles only past LOOKUP_GRACE_MS, anything
        else (no callable, raising, unknown answer) -> PENDING_UNRESOLVED -> RAIL_HALT. Nothing is ever resent.
-     orphans: an open venue order whose cloid / comment is not tracked -> cancel callable -> ORPHAN_CANCELLED, or ORPHAN_CANCEL_FAILED
-       -> RAIL_HALT. A reduce-only orphan is never cancelled (it may be a protective stop): ORPHAN_REDUCE_ONLY_KEPT -> RAIL_HALT.
+     orphans: an open venue order whose cloid / comment is not tracked, checked in this order (mirrors apex/live/reconcile.py):
+       not proven ours (adapter.owns absent, raising or not exactly True) -> FOREIGN_ORDER -> RAIL_HALT, never cancelled (hand-placed,
+         another runner's);
+       one of the caller's resting intents (protective stops, resting closes) -> RESTING_INTENT_KEPT, never cancelled;
+       reduce-only -> ORPHAN_REDUCE_ONLY_KEPT, trigger / OCO / stop (protective) -> ORPHAN_PROTECTIVE_KEPT, both RAIL_HALT, kept;
+       a PERIODIC pass -> ORPHAN_HELD_PERIODIC -> RAIL_HALT (the pending snapshot predates the venue read, so a fresh order could look
+         orphaned); venue created_ms younger than lookup_grace_ms (or in the future) -> ORPHAN_TOO_RECENT -> RAIL_HALT, kept;
+       otherwise (BOOT only) cancel callable -> ORPHAN_CANCELLED, or ORPHAN_CANCEL_FAILED -> RAIL_HALT.
      drift: |live_qty - expected_qty| > tol_qty or |live_notional - expected_notional| > tol_usd -> POSITION_DRIFT -> RAIL_HALT, and with
-       auto_unwind_on_drift a reduce-only order toward the expected size that never crosses zero (never opens risk).
+       auto_unwind_on_drift a reduce-only order toward the expected size that never crosses zero (never opens risk), only on quantity
+       drift, never on a DeltaPair leg (a one-sided unwind leaves naked delta), and never on a rail whose pass saw a pending order,
+       a tracked order missing from the venue or an unreadable venue (the book may be stale): UNWIND_SKIPPED records why.
   4  Stage 1 (state/paper, 14 sleeves): every pre-send record (pending_tx.json, chains/*/pending_tx.json, felix_pending_tx.json,
      v3_pending_tx.json, Sui submission_pending, EVM live_pending_tx_*.json, Solana live_journal/*.json not LANDED / FAILED_ONCHAIN /
      EXPIRED, today's atom_bid_journal.json bid ids) is an orphaned on-chain send unless stage1_lookup answers a settled state;
@@ -120,6 +128,12 @@ TRACKED_ORDER_NOT_ON_VENUE = "TRACKED_ORDER_NOT_ON_VENUE"
 ORPHAN_CANCELLED = "ORPHAN_CANCELLED"
 ORPHAN_CANCEL_FAILED = "ORPHAN_CANCEL_FAILED"
 ORPHAN_REDUCE_ONLY_KEPT = "ORPHAN_REDUCE_ONLY_KEPT"
+ORPHAN_PROTECTIVE_KEPT = "ORPHAN_PROTECTIVE_KEPT"
+ORPHAN_HELD_PERIODIC = "ORPHAN_HELD_PERIODIC"
+ORPHAN_TOO_RECENT = "ORPHAN_TOO_RECENT"
+FOREIGN_ORDER = "FOREIGN_ORDER"
+RESTING_INTENT_KEPT = "RESTING_INTENT_KEPT"
+UNWIND_SKIPPED = "UNWIND_SKIPPED"
 POSITION_MATCHED = "POSITION_MATCHED"
 POSITION_DRIFT = "POSITION_DRIFT"
 DUPLICATE_POSITION_KEY = "DUPLICATE_POSITION_KEY"
@@ -133,9 +147,11 @@ DELTA_UNVERIFIABLE = "DELTA_UNVERIFIABLE"
 SLIPPAGE_BREAKER_TRIP = "SLIPPAGE_BREAKER_TRIP"
 
 _HALTING = frozenset({RAIL_HALT_MARKER_PRESENT, RAIL_NOT_WIRED_WITH_STATE, VENUE_UNREADABLE, PENDING_UNRESOLVED, ORPHAN_CANCEL_FAILED,
-                      ORPHAN_REDUCE_ONLY_KEPT, POSITION_DRIFT, DUPLICATE_POSITION_KEY, STAGE1_ORPHAN_PENDING, STAGE1_JOURNAL_CORRUPT,
+                      ORPHAN_REDUCE_ONLY_KEPT, ORPHAN_PROTECTIVE_KEPT, ORPHAN_HELD_PERIODIC, ORPHAN_TOO_RECENT, FOREIGN_ORDER, POSITION_DRIFT, DUPLICATE_POSITION_KEY, STAGE1_ORPHAN_PENDING, STAGE1_JOURNAL_CORRUPT,
                       DELTA_DRIFT_BREACH, DELTA_UNVERIFIABLE, SLIPPAGE_BREAKER_TRIP})
-_REJECT_OUTCOMES = frozenset({"REJECTED", "VENUE_REJECTED", "PARTIAL", "PARTIAL_FILL_ANOMALY", "UNSETTLED", "SEND_UNCONFIRMED"})
+# A rail whose pass saw any of these is not unwound: its live book may not yet reflect a fill the pass just learned about.
+_UNWIND_BLOCKERS = frozenset({PENDING_RESOLVED, PENDING_UNRESOLVED, TRACKED_ORDER_NOT_ON_VENUE, VENUE_UNREADABLE})
+_REJECT_OUTCOMES =frozenset({"REJECTED", "VENUE_REJECTED", "PARTIAL", "PARTIAL_FILL_ANOMALY", "UNSETTLED", "SEND_UNCONFIRMED"})
 
 _EXACT = Context(prec=80, rounding=ROUND_HALF_EVEN, traps=[InvalidOperation])
 _MAX_ABS_EXPONENT = 40
@@ -303,6 +319,8 @@ class VenueOpenOrder:
     cloid: Optional[str] = None        # client order id (HL cloid, CEX clientOrderId, Deribit label)
     comment: Optional[str] = None      # MT5 order comment (the bridge's tag)
     reduce_only: bool = False
+    protective: bool = False           # a trigger / stop / take-profit / OCO leg (spot stops carry no reduce-only flag): never cancelled
+    created_ms: Optional[int] = None   # the venue's own order time, UTC epoch ms; used only to hold back a cancel, never to allow one
 
     def __post_init__(self) -> None:
         _rail(self.rail)
@@ -311,8 +329,10 @@ class VenueOpenOrder:
         _id(self.venue_order_id, "venue_order_id")
         _id(self.cloid, "cloid", allow_empty=True)
         _id(self.comment, "comment", allow_empty=True)
-        if type(self.reduce_only) is not bool:
-            raise ReconcileContractError("reduce_only must be a bool")
+        if type(self.reduce_only) is not bool or type(self.protective) is not bool:
+            raise ReconcileContractError("reduce_only and protective must be bools")
+        if self.created_ms is not None and (type(self.created_ms) is not int or self.created_ms <= 0):
+            raise ReconcileContractError("created_ms must be None or a positive int (epoch ms)")
 
     def ids(self) -> Set[str]:
         return {i for i in (self.cloid, self.comment) if i}
@@ -346,7 +366,9 @@ class DeltaPair:
 @dataclass(frozen=True)
 class RailAdapter:
     """A rail's venue access. read_* are read-only; lookup(record) answers an order's outcome by client id (lookup first, never
-    resend); cancel(order) cancels one orphan; unwind(order) sends one reduce-only order (used only with auto_unwind_on_drift)."""
+    resend); cancel(order) cancels one orphan; unwind(order) sends one reduce-only order (used only with auto_unwind_on_drift);
+    owns(order) answers exactly True only for an order this rail's runner placed (its own client-id scheme, as reconcile.ours()).
+    owns is required before any cancel: without it every untracked open order is FOREIGN_ORDER and nothing is cancelled."""
     rail: str
     read_positions: Callable[[], Iterable[LiveVenuePosition]]
     read_open_orders: Callable[[], Iterable[VenueOpenOrder]]
@@ -355,12 +377,13 @@ class RailAdapter:
     unwind: Optional[Callable[[Mapping[str, Any]], Any]] = None
     tol_qty: Decimal = Decimal(0)
     tol_usd: Decimal = Decimal(1)
+    owns: Optional[Callable[[VenueOpenOrder], Any]] = None
 
     def __post_init__(self) -> None:
         _rail(self.rail)
         if not callable(self.read_positions) or not callable(self.read_open_orders):
             raise ReconcileContractError("read_positions and read_open_orders must be callable")
-        for name in ("lookup", "cancel", "unwind"):
+        for name in ("lookup", "cancel", "unwind", "owns"):
             if getattr(self, name) is not None and not callable(getattr(self, name)):
                 raise ReconcileContractError(f"{name} must be callable or None")
         object.__setattr__(self, "tol_qty", _dec(self.tol_qty, "tol_qty", lo=Decimal(0)))
@@ -732,6 +755,7 @@ class FleetReconciler:
         self._pairs = tuple(delta_pairs)
         if not all(isinstance(p, DeltaPair) for p in self._pairs) or len({p.pair_id for p in self._pairs}) != len(self._pairs):
             raise ReconcileContractError("delta_pairs must be DeltaPair with unique ids")
+        self._pair_legs: Set[Tuple[str, str, str]] = {leg for p in self._pairs for leg in p.legs}
         self._stage1 = None if stage1_root is None else Stage1PendingJournalCheck(stage1_root, lookup=stage1_lookup)
         self.auto_unwind_on_drift = auto_unwind_on_drift
         self.lookup_grace_ms = lookup_grace_ms
@@ -851,8 +875,44 @@ class FleetReconciler:
         return {"rail": adapter.rail, "venue": live.venue, "symbol": live.symbol, "side": "SELL" if lq > 0 else "BUY", "qty": size,
                 "reduce_only": True, "cloid": _cloid("unwind", adapter.rail, live.venue, live.symbol, lq, exp)}
 
+    def _orphan(self, adapter: RailAdapter, o: VenueOpenOrder, phase: str, intents: Set[str], now_ms: int) -> Dict[str, Any]:
+        """One untracked open order -> one finding. Only an owned, non-protective, non-intent, old-enough order on a BOOT pass is
+        cancelled; every other case keeps the order (and halts the rail unless it is a declared resting intent)."""
+        base = {"rail": adapter.rail, "venue": o.venue, "symbol": o.symbol, "cloid": o.cloid or o.comment or "",
+                "detail": {"venue_order_id": o.venue_order_id, "reduce_only": o.reduce_only, "protective": o.protective}}
+
+        def row(kind: str, code: Optional[str] = None) -> Dict[str, Any]:
+            return {"kind": kind, **base, "detail": {**base["detail"], **({"code": code} if code else {})}}
+
+        if adapter.owns is None:
+            return row(FOREIGN_ORDER, "NO_OWNS_CALLABLE")
+        try:
+            owned = adapter.owns(o) is True
+        except Exception as exc:
+            return row(FOREIGN_ORDER, f"OWNS_ERROR:{type(exc).__name__}")
+        if not owned:
+            return row(FOREIGN_ORDER, "NOT_OURS")
+        if {i.lower() for i in o.ids()} & intents:
+            return row(RESTING_INTENT_KEPT)
+        if o.reduce_only:
+            return row(ORPHAN_REDUCE_ONLY_KEPT)
+        if o.protective:
+            return row(ORPHAN_PROTECTIVE_KEPT)
+        if phase != "BOOT":
+            return row(ORPHAN_HELD_PERIODIC, "CANCEL_ONLY_AT_BOOT")
+        if o.created_ms is not None and now_ms - o.created_ms < self.lookup_grace_ms:
+            return row(ORPHAN_TOO_RECENT, "WITHIN_LOOKUP_GRACE")
+        if adapter.cancel is None:
+            return row(ORPHAN_CANCEL_FAILED, "NO_CANCEL_CALLABLE")
+        try:
+            ok, code = _ack_ok(adapter.cancel(o)), "NOT_CONFIRMED"
+        except Exception as exc:
+            ok, code = False, f"CANCEL_ERROR:{type(exc).__name__}"
+        return row(ORPHAN_CANCELLED) if ok else row(ORPHAN_CANCEL_FAILED, code)
+
     def _rail_pass(self, rail: str, expected: List[ExpectedPosition], pending: List[PendingOrderRecord], now_ms: int,
-                   live_by_rail: Dict[str, Optional[List[LiveVenuePosition]]]) -> List[Dict[str, Any]]:
+                   live_by_rail: Dict[str, Optional[List[LiveVenuePosition]]], phase: str = "BOOT",
+                   intents: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
         f: List[Dict[str, Any]] = []
         adapter = self._adapters.get(rail)
         marker, reason = DurableRailState(self.state_dir, rail).halt_marker()
@@ -888,25 +948,14 @@ class FleetReconciler:
         for o in sorted(orders or (), key=lambda x: (x.venue, x.venue_order_id)):
             if o.ids() & tracked:
                 continue
-            base = {"rail": rail, "venue": o.venue, "symbol": o.symbol, "cloid": o.cloid or o.comment or "",
-                    "detail": {"venue_order_id": o.venue_order_id, "reduce_only": o.reduce_only}}
-            if o.reduce_only:
-                f.append({"kind": ORPHAN_REDUCE_ONLY_KEPT, **base})
-                continue
-            if adapter.cancel is None:
-                f.append({"kind": ORPHAN_CANCEL_FAILED, **base, "detail": {**base["detail"], "code": "NO_CANCEL_CALLABLE"}})
-                continue
-            try:
-                ok, code = _ack_ok(adapter.cancel(o)), "NOT_CONFIRMED"
-            except Exception as exc:
-                ok, code = False, f"CANCEL_ERROR:{type(exc).__name__}"
-            f.append({"kind": ORPHAN_CANCELLED if ok else ORPHAN_CANCEL_FAILED, **base,
-                      "detail": {**base["detail"], **({} if ok else {"code": code})}})
+            f.append(self._orphan(adapter, o, phase, intents or set(), now_ms))
         if positions is not None:
-            f.extend(self._drift(adapter, expected, positions))
+            stale = sorted({x["kind"] for x in f if x["kind"] in _UNWIND_BLOCKERS})
+            f.extend(self._drift(adapter, expected, positions, unwind_block=",".join(stale)))
         return f
 
-    def _drift(self, adapter: RailAdapter, expected: List[ExpectedPosition], positions: List[LiveVenuePosition]) -> List[Dict[str, Any]]:
+    def _drift(self, adapter: RailAdapter, expected: List[ExpectedPosition], positions: List[LiveVenuePosition], *,
+               unwind_block: str = "") -> List[Dict[str, Any]]:
         f: List[Dict[str, Any]] = []
         rail = adapter.rail
         exp_map: Dict[Tuple[str, str, str], ExpectedPosition] = {}
@@ -933,6 +982,11 @@ class FleetReconciler:
                 continue
             f.append({"kind": POSITION_DRIFT, **row})
             if not self.auto_unwind_on_drift or l_ is None:
+                continue
+            skip = (f"STALE_BOOK:{unwind_block}" if unwind_block else "DELTA_PAIR_LEG" if key in self._pair_legs
+                    else "NOTIONAL_ONLY_DRIFT" if dq <= adapter.tol_qty else None)
+            if skip:
+                f.append({"kind": UNWIND_SKIPPED, **row, "detail": {"code": skip}})
                 continue
             order = self._unwind_order(adapter, eq, l_)
             if order is None:
@@ -971,22 +1025,28 @@ class FleetReconciler:
 
     # ---- the pass
     def reconcile_boot(self, expected: Sequence[ExpectedPosition] = (), pending: Sequence[PendingOrderRecord] = (), *,
-                       now_ms: int) -> Dict[str, Any]:
-        """The boot gate: must PASS for a rail before any opening order is allowed on it (opening_allowed)."""
-        return self._reconcile("BOOT", expected, pending, now_ms)
+                       now_ms: int, intents: Iterable[str] = ()) -> Dict[str, Any]:
+        """The boot gate: must PASS for a rail before any opening order is allowed on it (opening_allowed). intents: client ids of
+        orders meant to rest besides the pending records (protective stops, resting closes; exch_stops.status / is_own_stop); they
+        are never cancelled. The only pass that may cancel an orphan."""
+        return self._reconcile("BOOT", expected, pending, now_ms, intents)
 
     def reconcile_periodic(self, expected: Sequence[ExpectedPosition] = (), pending: Sequence[PendingOrderRecord] = (), *,
-                           now_ms: int) -> Dict[str, Any]:
-        """Same checks on a schedule; a finding halts the rail, a clean pass never clears a latch."""
-        return self._reconcile("PERIODIC", expected, pending, now_ms)
+                           now_ms: int, intents: Iterable[str] = ()) -> Dict[str, Any]:
+        """Same checks on a schedule; a finding halts the rail, a clean pass never clears a latch, and an orphan is never cancelled
+        (ORPHAN_HELD_PERIODIC halts the rail instead: the pending snapshot predates the venue read)."""
+        return self._reconcile("PERIODIC", expected, pending, now_ms, intents)
 
     def _reconcile(self, phase: str, expected: Sequence[ExpectedPosition], pending: Sequence[PendingOrderRecord],
-                   now_ms: int) -> Dict[str, Any]:
+                   now_ms: int, intents: Iterable[str] = ()) -> Dict[str, Any]:
         if type(now_ms) is not int or now_ms <= 0:
             raise ReconcileContractError("now_ms must be a positive int (UTC epoch ms)")
         expected, pending = list(expected), list(pending)
         if not all(isinstance(p, ExpectedPosition) for p in expected) or not all(isinstance(p, PendingOrderRecord) for p in pending):
             raise ReconcileContractError("expected must be ExpectedPosition and pending PendingOrderRecord")
+        if isinstance(intents, (str, bytes)):
+            raise ReconcileContractError("intents must be an iterable of client ids, not one string")
+        intent_ids = {_id(i, "intent").lower() for i in intents}
         ts = _utc(now_ms)
         with self._lock:
             report: Dict[str, Any] = {"schema": RECEIPT_SCHEMA, "module": MODULE_ID, "phase": phase, "ts_utc": ts, "now_ms": now_ms,
@@ -1011,7 +1071,8 @@ class FleetReconciler:
             live_by_rail: Dict[str, Optional[List[LiveVenuePosition]]] = {}
             for rail in STAGE_RAILS:
                 report["findings"].extend(self._rail_pass(rail, [p for p in expected if p.rail == rail],
-                                                          [p for p in pending if p.rail == rail], now_ms, live_by_rail))
+                                                          [p for p in pending if p.rail == rail], now_ms, live_by_rail,
+                                                          phase, intent_ids))
             if self._stage1 is not None:
                 s1 = self._stage1.run(now_ms)
                 report["stage1"] = {k: (len(v) if isinstance(v, list) else v) for k, v in s1.items()}
@@ -1070,19 +1131,26 @@ class FleetReconciler:
         window = list(fills)[-policy.window:]
         reasons: List[str] = []
         detail: Dict[str, Any] = {"window_fills": len(window)}
-        if any(not isinstance(r, Mapping) or r.get("ok") is not True for r in window):
+        # summarize_slippage_gap counts meter rejects (ok False) and leaves them out of the means, as the reject streak is the policy
+        # for those; anything else that is not a sound ok record fails the whole summary closed.
+        summary = summarize_slippage_gap(window)
+        detail.update(summary_status=summary["status"], fill_rejects=summary["rejected"])
+        if summary["status"] == "fail_closed":
             reasons.append("SLIPPAGE_TELEMETRY_UNSOUND")
+            detail["unsound_reason"] = summary["reason"]
+        elif summary["status"] == "no_data":
+            if summary["rejected"]:                   # fills happened but not one could be measured: fail closed
+                reasons.append("SLIPPAGE_TELEMETRY_UNSOUND")
+                detail["unsound_reason"] = "no_measurable_fill"
+        elif summary["status"] == "ok":
+            detail.update(mean_gap_bp=summary["mean_gap_bp"], worst_gap_bp=summary["worst_gap_bp"])
+            if summary["worst_gap_bp"] > policy.max_single_fill_slip_bp:
+                reasons.append("SINGLE_FILL_SLIP_BREACH")
+            if summary["mean_gap_bp"] > policy.max_avg_slip_bp:
+                reasons.append("ROLLING_AVG_SLIP_BREACH")
         else:
-            summary = summarize_slippage_gap(window)
-            detail["summary_status"] = summary["status"]
-            if summary["status"] == "fail_closed":
-                reasons.append(f"SLIPPAGE_TELEMETRY_UNSOUND:{summary['reason']}")
-            elif summary["status"] == "ok":
-                detail.update(mean_gap_bp=summary["mean_gap_bp"], worst_gap_bp=summary["worst_gap_bp"])
-                if summary["worst_gap_bp"] > policy.max_single_fill_slip_bp:
-                    reasons.append("SINGLE_FILL_SLIP_BREACH")
-                if summary["mean_gap_bp"] > policy.max_avg_slip_bp:
-                    reasons.append("ROLLING_AVG_SLIP_BREACH")
+            reasons.append("SLIPPAGE_TELEMETRY_UNSOUND")
+            detail["unsound_reason"] = "unknown_summary_status"
         streak = 0
         for o in reversed(list(outcomes)):
             if not isinstance(o, str):

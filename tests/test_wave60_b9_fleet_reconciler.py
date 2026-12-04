@@ -30,9 +30,14 @@ def _pos(cls, rail, qty, notional, *, venue=None, symbol=None, delta=None, margi
                delta_usd=None if delta is None else D(delta))
 
 
-def _order(rail, oid, *, cloid=None, comment=None, reduce_only=False):
+def _order(rail, oid, *, cloid=None, comment=None, reduce_only=False, **kw):
     v, s = VENUE[rail]
-    return fr.VenueOpenOrder(rail=rail, venue=v, symbol=s, venue_order_id=oid, cloid=cloid, comment=comment, reduce_only=reduce_only)
+    return fr.VenueOpenOrder(rail=rail, venue=v, symbol=s, venue_order_id=oid, cloid=cloid, comment=comment, reduce_only=reduce_only,
+                             **kw)
+
+
+def _mine(o):
+    return True
 
 
 class Calls:
@@ -380,13 +385,16 @@ def test_orphan_orders_cancelled_and_cancel_failure_halts(tmp_path):
     pend = [fr.PendingOrderRecord(rail="MT5_GOLD_FX_BRIDGE", venue="icmarkets", cloid="apx-mt5-tracked", state="PARTIAL",
                                   created_ms=NOW - 9000)]
     rec = _reconciler(tmp_path, calls, overrides={
-        "CEX_MULTI_VENUE_PERP_SPOT": {"orders": [_order("CEX_MULTI_VENUE_PERP_SPOT", "1", cloid="manual-xyz")], "cancel": ok_cancel},
+        "CEX_MULTI_VENUE_PERP_SPOT": {"orders": [_order("CEX_MULTI_VENUE_PERP_SPOT", "1", cloid="apx-stale")], "cancel": ok_cancel,
+                                      "owns": _mine},
         "MT5_GOLD_FX_BRIDGE": {"orders": [_order("MT5_GOLD_FX_BRIDGE", "2", comment="apx-mt5-tracked"),
-                                          _order("MT5_GOLD_FX_BRIDGE", "3")], "cancel": bad_cancel},
-        "DERIBIT_OPTIONS_VOL_SURFACE": {"orders": [_order("DERIBIT_OPTIONS_VOL_SURFACE", "4", cloid="x1")], "cancel": raising_cancel},
-        "PREDICTION_MARKETS_WEATHER": {"orders": [_order("PREDICTION_MARKETS_WEATHER", "5", cloid="x2")]},
+                                          _order("MT5_GOLD_FX_BRIDGE", "3", comment="apx-mt5-old")], "cancel": bad_cancel,
+                               "owns": _mine},
+        "DERIBIT_OPTIONS_VOL_SURFACE": {"orders": [_order("DERIBIT_OPTIONS_VOL_SURFACE", "4", cloid="x1")], "cancel": raising_cancel,
+                                        "owns": _mine},
+        "PREDICTION_MARKETS_WEATHER": {"orders": [_order("PREDICTION_MARKETS_WEATHER", "5", cloid="x2")], "owns": _mine},
         "HL_UNIVERSAL_PERP_HIP3": {"orders": [_order("HL_UNIVERSAL_PERP_HIP3", "6", cloid="stop-1", reduce_only=True)],
-                                   "cancel": ok_cancel}})
+                                   "cancel": ok_cancel, "owns": _mine}})
     out = rec.reconcile_boot(exp, pend, now_ms=NOW)
     kinds = {(f["rail"], f["kind"]) for f in out["findings"]}
     assert ("CEX_MULTI_VENUE_PERP_SPOT", fr.ORPHAN_CANCELLED) in kinds
@@ -400,6 +408,118 @@ def test_orphan_orders_cancelled_and_cancel_failure_halts(tmp_path):
                                    "PREDICTION_MARKETS_WEATHER"]
     for rail in out["rails_halted"]:
         assert (tmp_path / "state" / f"RAIL_HALT_{rail}").exists()
+
+
+def test_review_p0_1_foreign_protective_and_intent_orders_are_never_cancelled(tmp_path):
+    """P0-1: an untracked order is cancelled only when owns() proves it ours and it is not a protective / intent order."""
+    calls = Calls()
+    exp, _ = _book()
+
+    def cancel(o):
+        calls.cancels.append(o.venue_order_id)
+        return True
+
+    def owns_apx(o):
+        return bool(o.cloid and o.cloid.lower().startswith("apx-"))
+
+    def owns_raises(o):
+        raise RuntimeError("id scheme unavailable")
+
+    cex = "CEX_MULTI_VENUE_PERP_SPOT"
+    rec = _reconciler(tmp_path, calls, overrides={
+        cex: {"cancel": cancel, "owns": owns_apx, "orders": [
+            _order(cex, "10", cloid="manual-hand-placed"),                    # hand-placed: not ours
+            _order(cex, "11", cloid="apx-spot-sl-1", protective=True),        # spot stop-loss / OCO leg: no reduce-only flag on spot
+            _order(cex, "12", cloid="APX-TP-9"),                              # a declared resting intent (case-insensitive)
+            _order(cex, "13", cloid="apx-orphan-1")]},                        # ours, stale, plain: the only one cancelled
+        "HL_UNIVERSAL_PERP_HIP3": {"cancel": cancel, "orders": [_order("HL_UNIVERSAL_PERP_HIP3", "20", cloid="0x" + "c" * 32)]},
+        "MT5_GOLD_FX_BRIDGE": {"cancel": cancel, "owns": owns_raises, "orders": [_order("MT5_GOLD_FX_BRIDGE", "30", comment="x")]}})
+    out = rec.reconcile_boot(exp, now_ms=NOW, intents=["apx-tp-9"])
+    assert calls.cancels == ["13"]
+    by_oid = {f["detail"]["venue_order_id"]: f for f in out["findings"] if "venue_order_id" in f.get("detail", {})}
+    assert by_oid["10"]["kind"] == fr.FOREIGN_ORDER and by_oid["10"]["detail"]["code"] == "NOT_OURS"
+    assert by_oid["11"]["kind"] == fr.ORPHAN_PROTECTIVE_KEPT
+    assert by_oid["12"]["kind"] == fr.RESTING_INTENT_KEPT
+    assert by_oid["13"]["kind"] == fr.ORPHAN_CANCELLED
+    assert by_oid["20"]["kind"] == fr.FOREIGN_ORDER and by_oid["20"]["detail"]["code"] == "NO_OWNS_CALLABLE"
+    assert by_oid["30"]["kind"] == fr.FOREIGN_ORDER and by_oid["30"]["detail"]["code"] == "OWNS_ERROR:RuntimeError"
+    assert out["rails"][cex]["reasons"] == [fr.FOREIGN_ORDER, fr.ORPHAN_PROTECTIVE_KEPT]
+    assert out["rails_halted"] == ["HL_UNIVERSAL_PERP_HIP3", cex, "MT5_GOLD_FX_BRIDGE"]
+    # an intent alone (owned) does not halt the rail
+    calls2 = Calls()
+    out2 = _reconciler(tmp_path / "b", calls2, overrides={cex: {"cancel": cancel, "owns": owns_apx,
+                                                                "orders": [_order(cex, "12", cloid="apx-tp-9")]}}
+                       ).reconcile_boot(exp, now_ms=NOW, intents={"apx-tp-9"})
+    assert out2["verdict"] == "PASS" and calls2.cancels == []
+    with pytest.raises(fr.ReconcileContractError):
+        rec.reconcile_boot(exp, now_ms=NOW, intents="apx-tp-9")
+    with pytest.raises(fr.ReconcileContractError):
+        fr.VenueOpenOrder(rail=cex, venue="binance", symbol="BTCUSDT", venue_order_id="1", protective="yes")
+
+
+def test_review_p1_2_periodic_pass_and_young_orders_are_never_cancelled(tmp_path):
+    """P1-2: the periodic pass's pending snapshot predates its venue read, so it never cancels; nor does boot within the grace."""
+    calls = Calls()
+    exp, _ = _book()
+    rail = "DERIBIT_OPTIONS_VOL_SURFACE"
+    orders = []
+
+    def cancel(o):
+        calls.cancels.append(o.venue_order_id)
+        return True
+
+    adapter_args = {"cancel": cancel, "owns": _mine, "orders": orders}
+    rec = _reconciler(tmp_path, calls, overrides={rail: adapter_args})
+    assert rec.reconcile_boot(exp, now_ms=NOW)["verdict"] == "PASS"
+    # an order this runner placed after the caller snapshotted `pending` but before the venue read
+    orders.append(_order(rail, "41", cloid="apx-drb-fresh"))                     # the adapter reads this same list
+    out = rec.reconcile_periodic(exp, [], now_ms=NOW + 60_000)
+    assert calls.cancels == []
+    assert out["rails"][rail]["reasons"] == [fr.ORPHAN_HELD_PERIODIC]
+    assert rec.opening_allowed(rail)[0] is False
+    # boot: an order younger than the lookup grace (or stamped in the future) is kept; an older one is cancelled
+    calls2 = Calls()
+    young = [_order(rail, "50", cloid="apx-a", created_ms=NOW - 1_000), _order(rail, "51", cloid="apx-b", created_ms=NOW + 5_000),
+             _order(rail, "52", cloid="apx-c", created_ms=NOW - fr.LOOKUP_GRACE_MS)]
+
+    def cancel2(o):
+        calls2.cancels.append(o.venue_order_id)
+        return True
+    out2 = _reconciler(tmp_path / "b", calls2, overrides={rail: {"cancel": cancel2, "owns": _mine, "orders": young}}
+                       ).reconcile_boot(exp, now_ms=NOW)
+    assert calls2.cancels == ["52"]
+    assert out2["rails"][rail]["reasons"] == [fr.ORPHAN_TOO_RECENT]
+    with pytest.raises(fr.ReconcileContractError):
+        _order(rail, "53", created_ms=1.0)
+
+
+def test_review_p1_3_unwind_skips_stale_book_hedge_legs_and_notional_only_drift(tmp_path):
+    """P1-3: no reduce-only unwind on a rail whose book may be stale, on a DeltaPair leg, or on notional-only drift."""
+    exp, live = _book()
+    mt5, hl = "MT5_GOLD_FX_BRIDGE", "HL_UNIVERSAL_PERP_HIP3"
+    # MT5: a SENDING order that this very pass learns FILLED (+0.5); the venue position already shows it, the book does not
+    live = [p for p in live if p.rail not in (mt5, hl)] + [_pos(fr.LiveVenuePosition, mt5, "2.5", "62.5"),
+                                                          _pos(fr.LiveVenuePosition, hl, "-0.15", "-15000")]   # hedge leg drift
+    pend = [fr.PendingOrderRecord(rail=mt5, venue="icmarkets", cloid="apx-mt5-new", state="SENDING", created_ms=NOW - 600_000)]
+    calls = Calls()
+
+    def unwind(order):
+        calls.unwinds.append(order)
+        return True
+    ov = {r: {"unwind": unwind} for r in fr.STAGE_RAILS}
+    ov[mt5]["lookup"] = lambda r: "FILLED"
+    out = _reconciler(tmp_path, calls, live=live, auto_unwind_on_drift=True, overrides=ov).reconcile_boot(exp, pend, now_ms=NOW)
+    assert calls.unwinds == []
+    skipped = {f["rail"]: f["detail"]["code"] for f in out["findings"] if f["kind"] == fr.UNWIND_SKIPPED}
+    assert skipped == {mt5: "STALE_BOOK:PENDING_RESOLVED", hl: "DELTA_PAIR_LEG"}
+    assert {mt5, hl} <= set(out["rails_halted"])                                     # drift still halts both rails
+    # notional-only drift (qty inside tol_qty) halts but never unwinds
+    calls2 = Calls()
+    live2 = [p for p in _book()[1] if p.rail != mt5] + [_pos(fr.LiveVenuePosition, mt5, "2.05", "51.25")]
+    out2 = _reconciler(tmp_path / "b", calls2, live=live2, auto_unwind_on_drift=True,
+                       overrides={mt5: {"unwind": unwind, "tol_qty": D("0.1")}}).reconcile_boot(exp, now_ms=NOW)
+    assert calls.unwinds == [] and out2["rails"][mt5]["reasons"] == [fr.POSITION_DRIFT]
+    assert [f["detail"]["code"] for f in out2["findings"] if f["kind"] == fr.UNWIND_SKIPPED] == ["NOTIONAL_ONLY_DRIFT"]
 
 
 # ------------------------------------------------------------------------------------------------------------ cross-venue delta
@@ -552,8 +672,7 @@ def test_slippage_breaker_trips_rail_halt(tmp_path, case):
     elif case == "streak":
         outcomes = ["VENUE_ACCEPTED", "VENUE_REJECTED", "PARTIAL_FILL_ANOMALY", "REJECTED"]
     else:
-        fills[2] = record_fill_slippage(symbol="BTC", side="BUY", decision_mid=D("100000"), fill_px=D("100030"), qty=D("0.01"),
-                                        modelled_slip_bp=D("2"), decision_ts_ms=NOW, fill_ts_ms=0, cloid="c", venue="hyperliquid")
+        fills[2] = dict(fills[2], gap_bp=D("0.5"))                                # gap != realised - modelled: tampered telemetry
     res = rec.evaluate_slippage_breaker("HL_UNIVERSAL_PERP_HIP3", fills, outcomes, POLICY, now_ms=NOW + 10)
     want = {"single": "SINGLE_FILL_SLIP_BREACH", "rolling": "ROLLING_AVG_SLIP_BREACH", "streak": "CONSECUTIVE_REJECT_STREAK",
             "unsound": "SLIPPAGE_TELEMETRY_UNSOUND"}[case]
@@ -569,6 +688,26 @@ def test_slippage_breaker_trips_rail_halt(tmp_path, case):
     nxt = rec.reconcile_periodic(exp, now_ms=NOW + 60_000)
     assert nxt["breaker_trips"][0]["rail"] == "HL_UNIVERSAL_PERP_HIP3"
     assert nxt["rails"]["HL_UNIVERSAL_PERP_HIP3"]["status"] == "RAIL_HALT"
+
+
+def test_review_one_meter_reject_is_counted_not_a_trip_but_all_rejects_fail_closed(tmp_path):
+    """A single ok=False fill record is counted and left out (as summarize_slippage_gap does), so max_consecutive_rejects stays the
+    policy for rejects; a window in which no fill could be measured still fails closed."""
+    rec = _reconciler(tmp_path, Calls())
+    exp, _ = _book()
+    rec.reconcile_boot(exp, now_ms=NOW)
+    reject = record_fill_slippage(symbol="BTC", side="BUY", decision_mid=D("100000"), fill_px=D("100030"), qty=D("0.01"),
+                                  modelled_slip_bp=D("2"), decision_ts_ms=NOW, fill_ts_ms=0, cloid="c", venue="hyperliquid")
+    assert reject["ok"] is False
+    fills = [_fill(i, "100000", "100030") for i in range(4)] + [reject]
+    res = rec.evaluate_slippage_breaker("HL_UNIVERSAL_PERP_HIP3", fills, ["VENUE_ACCEPTED"], POLICY, now_ms=NOW + 10)
+    assert res["tripped"] is False, res["reasons"]
+    assert res["detail"]["fill_rejects"] == 1 and res["detail"]["mean_gap_bp"] == "1.000000"
+    assert rec.opening_allowed("HL_UNIVERSAL_PERP_HIP3") == (True, "CLEAR")
+    res2 = rec.evaluate_slippage_breaker("HL_UNIVERSAL_PERP_HIP3", [reject, reject], [], POLICY, now_ms=NOW + 20)
+    assert res2["tripped"] is True and res2["reasons"] == ["SLIPPAGE_TELEMETRY_UNSOUND"]
+    assert res2["detail"]["unsound_reason"] == "no_measurable_fill"
+    assert rec.opening_allowed("HL_UNIVERSAL_PERP_HIP3")[0] is False
 
 
 # ------------------------------------------------------------------------------------------------------------ contracts + scrubbing
