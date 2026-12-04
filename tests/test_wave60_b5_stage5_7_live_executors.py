@@ -752,12 +752,17 @@ class FakeRelay:
         return 200, json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}).encode()
 
 
-def make_relay(poster, armed=True, allow_network=True):
+# W62 C1 (relay I9): the owner's (to, selector) reduction allowlist; a reduction bundle is proven from its signed bytes
+REDUCTION_ALLOWLIST = ((POOL, "0x573ade81"), (POOL, "0x69328dec"), (TOKEN, X.SEL_APPROVE), (NPM, X.SEL_DECREASE_LIQUIDITY),
+                       (NPM, X.SEL_COLLECT))
+
+
+def make_relay(poster, armed=True, allow_network=True, reduction_allowlist=REDUCTION_ALLOWLIST):
     return relay_mod.EvmPrivateRelayTransport(chain="ethereum", relay_url=FLASHBOTS, balance_rpc_url=f"https://{RPC_HOST}/v1",
                                               sender_address=SENDER, min_gas_balance_wei=10 ** 17,
                                               balance_rpc_allowed_hosts=[RPC_HOST], auth_signer=lambda body: FB_SIG,
                                               env={"APEX_EVM_PRIVATE_RELAY_LIVE_ARMED": "1"} if armed else {},
-                                              allow_network=allow_network, poster=poster)
+                                              allow_network=allow_network, poster=poster, reduction_allowlist=reduction_allowlist)
 
 
 class Signer:

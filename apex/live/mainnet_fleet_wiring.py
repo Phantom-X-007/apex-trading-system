@@ -64,7 +64,10 @@ INVARIANTS
       PAYLOAD_NOTIONAL_UNVERIFIABLE) to be within the intent's notional plus its slippage allowance and, in the canary, the caps.
   W3  Reductions (reduce_only True), HALT and FLATTEN are never blocked by canary caps, order counts, arming flags or halt latches, and
       a position-holding bundle rail's transport is never latched by a halt (its unwind uses risk_reducing=True). A payload builder can
-      never turn a reduction into an opening and an unwind provider can only send reduce-only orders.
+      never turn a reduction into an opening and an unwind provider can only send reduce-only orders. On a bundle rail the relay waives
+      arming / halts only for a PROVEN reduction (onchain_relay_transports I9, W62 C1): EVM bundles prove it from their bytes (the
+      owner's reduction_allowlist); Jito / Sui bundles need RailBinding.reduction_proof. An unproven bundle reduction is judged by the
+      relay as an opening.
   W4  The canary counts every opening that reached a transport (refused or not) against its DURABLE order count and session notional
       (the larger of the intent's and the payload's notional), reserved under the OS lock before the send, so neither a refusal nor a
       restart can retry past the caps. MicroCanaryPolicy refuses a per-order cap above $50 or at / below $0, any non-Decimal, NaN,
@@ -569,13 +572,16 @@ class RailBinding:
         linear CEX pairs and prediction markets; every other payload (a BTC-quoted pair, an inverse contract, an option premium in coin,
         MT5 lots, a bundle) needs the owner's USD estimator or its openings are refused.
     unwind_orders(reason) -> reduce-only fleet orders (intent_id, symbol, side, reduce_only True, notional_usd optional) for flatten.
-    arm_env: override for the transport's own arm flag name (default: read from the transport class)."""
+    arm_env: override for the transport's own arm flag name (default: read from the transport class).
+    reduction_proof(bundle_id) -> ReductionProof for a reduce-only Jito / Sui bundle the owner's code built, minted with the minter it
+        claimed from that transport (claim_reduction_minter). Not needed for EVM (proven from the bytes, I9)."""
     rail_id: str
     transport: Any
     payload_builder: Callable[[Mapping[str, Any]], Any]
     payload_notional_usd: Optional[Callable[[Any], Any]] = None
     unwind_orders: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None
     arm_env: Optional[str] = None
+    reduction_proof: Optional[Callable[[str], Any]] = None
 
     def __post_init__(self) -> None:
         if self.rail_id not in RAIL_STYLES:
@@ -584,7 +590,7 @@ class RailBinding:
             raise MainnetWiringError("TRANSPORT_TYPE_NOT_FOR_RAIL", f"{self.rail_id} <- {type(self.transport).__name__}")
         if not callable(self.payload_builder):
             raise MainnetWiringError("PAYLOAD_BUILDER_NOT_CALLABLE", self.rail_id)
-        for name in ("payload_notional_usd", "unwind_orders"):
+        for name in ("payload_notional_usd", "unwind_orders", "reduction_proof"):
             fn = getattr(self, name)
             if fn is not None and not callable(fn):
                 raise MainnetWiringError(f"{name.upper()}_NOT_CALLABLE", self.rail_id)
@@ -972,10 +978,16 @@ class MainnetRailHandler:
                 return _classify_ack(self.transport.send(dict(payload)), self.style, ordered)
             with self._state_lock:
                 self._bundles[intent_id] = payload
-            sim = self.transport.simulate(payload, risk_reducing=reduce_only)
+            proof = {}
+            if reduce_only and self.binding.reduction_proof is not None:
+                try:                                      # unproven (None / raised): the relay judges it as an opening (I9)
+                    proof = {"reduction_proof": self.binding.reduction_proof(payload)}
+                except Exception:
+                    proof = {}
+            sim = self.transport.simulate(payload, risk_reducing=reduce_only, **proof)
             if not sim.ok:
                 return OUTCOME_REJECTED, _clean(f"SIMULATION:{sim.status}:{sim.code}", 96)
-            res = self.transport.send(payload, risk_reducing=reduce_only)
+            res = self.transport.send(payload, risk_reducing=reduce_only, **proof)
             if res.status == "SENT":
                 return OUTCOME_ACCEPTED, _clean(f"SENT:{res.code}", 96)
             if res.status == "SEND_UNCONFIRMED":

@@ -413,9 +413,13 @@ def test_halt_during_flight_stops_legs_not_yet_on_the_wire(tmp_path):
 
 
 def test_risk_reducing_send_follows_i9_under_global_halt(tmp_path):
+    to, sel = "0xaAaAaAaaAaAaAaaAaAAAAAAAAaaaAaAaAaaAaaAa", "0x573ade81"             # W62 C1: a PROVEN reduction (I9)
+    raw = "0x" + Account.sign_transaction({"type": 2, "chainId": 1, "nonce": 0, "gas": 200_000, "to": to, "value": 0,
+                                           "data": bytes.fromhex(sel[2:]) + bytes(96), "maxFeePerGas": 30 * 10 ** 9,
+                                           "maxPriorityFeePerGas": 10 ** 9}, SENDER_KEY).raw_transaction.hex().removeprefix("0x")
     relay = HostRelay(evm_answers())
-    fan = evm_fanout(relay, tmp_path)
-    b = evm_build(fan)
+    fan = evm_fanout(relay, tmp_path, reduction_allowlist=[(to, sel)])
+    b = fan.build_bundle([raw], target_block=20_000_000, min_timestamp=0, max_timestamp=60)
     fan.simulate(b.bundle_id)
     (tmp_path / "GLOBAL_HALT").write_text("{}", encoding="utf-8")
     fan.halt("flatten")
