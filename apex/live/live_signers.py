@@ -242,6 +242,90 @@ def _check_expected(acct: Any, expected_address: Optional[str]) -> None:
         raise SignerConfigError("KEY_ADDRESS_MISMATCH", f"key is {mask_address(acct.address)}, expected {mask_address(expected_address)}")
 
 
+# ------------------------------------------------------------------------------------------------ precomputed signing (Wave 61 B6)
+# The HL, Polymarket and EVM signers used to go through eth_account per call, which rebuilds the generic EIP-712 / transaction encoder
+# and re-derives the public key every time. They now hash the fixed parts once per signer and keep one key object. The digests, the
+# ECDSA call and the output encodings are the ones eth_account produces (pinned by the SDK / py_order_utils / eth_account vectors and
+# by tests/test_wave61_b6_signer_precompute.py, a randomized differential test against a frozen copy of the eth_account path).
+EIP712_DOMAIN_TYPE = "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+
+
+def _eip712_domain_separator(name: str, version: str, chain_id: int, verifying_contract: str) -> bytes:
+    """hashStruct(EIP712Domain) for the four-field domain (name, version, chainId, verifyingContract), as eth_account encodes it."""
+    from eth_hash.auto import keccak
+    return keccak(keccak(EIP712_DOMAIN_TYPE.encode("ascii")) + keccak(name.encode("utf-8")) + keccak(version.encode("utf-8"))
+                  + chain_id.to_bytes(32, "big") + bytes(12) + bytes.fromhex(verifying_contract[2:]))
+
+
+def _eip712_type_hash(primary: str, fields: Sequence[Mapping[str, str]]) -> bytes:
+    """keccak(encodeType) for a struct with no nested struct types."""
+    from eth_hash.auto import keccak
+    return keccak((primary + "(" + ",".join(f"{f['type']} {f['name']}" for f in fields) + ")").encode("ascii"))
+
+
+class _Secp256k1Key(_NoCopy):
+    """One secp256k1 signing key, built once per signer. sign(digest) -> (recovery id 0|1, r, s), exactly what eth_account's sign path
+    gets from eth_keys' PrivateKey.sign_msg_hash: under eth_keys' coincurve backend that is coincurve's sign_recoverable(digest,
+    hasher=None) (RFC 6979, low-S) on a key object rebuilt per call, here kept; under any other backend, the eth_keys key's own
+    sign_msg_hash. The backend is resolved once, when the signer is built. Never repr'd, pickled or copied (S1)."""
+
+    def __init__(self, raw: bytes) -> None:
+        from eth_keys import keys
+        from eth_keys.backends.coincurve import CoinCurveECCBackend
+        self._cc: Any = None
+        self._ek: Any = None
+        failed = ""
+        try:
+            ek = keys.PrivateKey(raw)
+            if isinstance(ek.backend, CoinCurveECCBackend):
+                import coincurve
+                self._cc = coincurve.PrivateKey(raw)
+            else:
+                self._ek = ek
+        except Exception as e:
+            failed = type(e).__name__
+        if failed:                                # never echo the key; raised outside the handler, so no __context__ is kept
+            raise SignerConfigError("PRIVATE_KEY_INVALID", failed)
+
+    def sign(self, digest: bytes) -> Tuple[int, int, int]:
+        if self._cc is not None:
+            sig = self._cc.sign_recoverable(digest, hasher=None)
+            return sig[64], int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:64], "big")
+        v, r, s = self._ek.sign_msg_hash(digest).vrs
+        return v, r, s
+
+    def __repr__(self) -> str:
+        return "_Secp256k1Key(***)"
+
+    __str__ = __repr__
+
+
+def _signing_key(acct: Any) -> _Secp256k1Key:
+    return _Secp256k1Key(bytes(acct.key))
+
+
+def _rlp(item: Any) -> bytes:
+    """RLP (Ethereum yellow paper, appendix B) of bytes and (nested) lists of bytes."""
+    if isinstance(item, bytes):
+        if len(item) == 1 and item[0] < 0x80:
+            return item
+        return _rlp_prefix(len(item), 0x80) + item
+    body = b"".join([_rlp(x) for x in item])
+    return _rlp_prefix(len(body), 0xC0) + body
+
+
+def _rlp_prefix(n: int, offset: int) -> bytes:
+    if n < 56:
+        return bytes((offset + n,))
+    nb = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes((offset + 55 + len(nb),)) + nb
+
+
+def _rlp_uint(v: int) -> bytes:
+    """A non-negative integer as RLP wants it: minimal big-endian bytes, zero as the empty string."""
+    return v.to_bytes((v.bit_length() + 7) // 8, "big") if v else b""
+
+
 # ================================================================================================ canonical MessagePack
 def canonical_msgpack(obj: Any) -> bytes:
     """MessagePack bytes for Hyperliquid's action wire subset, byte-identical to msgpack-python's packb(obj) (use_bin_type=True):
@@ -256,7 +340,16 @@ def canonical_msgpack(obj: Any) -> bytes:
 def _pack(o: Any, out: bytearray, depth: int) -> None:
     if depth > MSGPACK_MAX_DEPTH:
         raise SignerRefusal("MSGPACK_TOO_DEEP")
-    if o is None:
+    t = type(o)                                   # exact-type fast path for the action wire's hot types (P12); the same bytes as the
+    if t is str:                                  # generic chain below, which still handles subclasses and every other type
+        _pack_str(o, out)
+    elif t is dict:
+        _pack_map(o, out, depth)
+    elif t is int:
+        _pack_int(o, out)
+    elif t is list:
+        _pack_array(o, out, depth)
+    elif o is None:
         out.append(0xC0)
     elif o is True:
         out.append(0xC3)
@@ -265,21 +358,7 @@ def _pack(o: Any, out: bytearray, depth: int) -> None:
     elif isinstance(o, int):
         _pack_int(o, out)
     elif isinstance(o, str):
-        b = o.encode("utf-8")
-        n = len(b)
-        if n < 32:
-            out.append(0xA0 | n)
-        elif n <= 0xFF:
-            out += bytes((0xD9, n))
-        elif n <= 0xFFFF:
-            out.append(0xDA)
-            out += struct.pack(">H", n)
-        elif n <= 0xFFFFFFFF:
-            out.append(0xDB)
-            out += struct.pack(">I", n)
-        else:
-            raise SignerRefusal("MSGPACK_STR_TOO_LONG")
-        out += b
+        _pack_str(o, out)
     elif isinstance(o, (bytes, bytearray)):
         n = len(o)
         if n <= 0xFF:
@@ -294,38 +373,64 @@ def _pack(o: Any, out: bytearray, depth: int) -> None:
             raise SignerRefusal("MSGPACK_BIN_TOO_LONG")
         out += bytes(o)
     elif isinstance(o, (list, tuple)):
-        n = len(o)
-        if n < 16:
-            out.append(0x90 | n)
-        elif n <= 0xFFFF:
-            out.append(0xDC)
-            out += struct.pack(">H", n)
-        elif n <= 0xFFFFFFFF:
-            out.append(0xDD)
-            out += struct.pack(">I", n)
-        else:
-            raise SignerRefusal("MSGPACK_ARRAY_TOO_LONG")
-        for item in o:
-            _pack(item, out, depth + 1)
+        _pack_array(o, out, depth)
     elif isinstance(o, Mapping):
-        n = len(o)
-        if n < 16:
-            out.append(0x80 | n)
-        elif n <= 0xFFFF:
-            out.append(0xDE)
-            out += struct.pack(">H", n)
-        elif n <= 0xFFFFFFFF:
-            out.append(0xDF)
-            out += struct.pack(">I", n)
-        else:
-            raise SignerRefusal("MSGPACK_MAP_TOO_LONG")
-        for k, v in o.items():
-            if not isinstance(k, str):
-                raise SignerRefusal("MSGPACK_KEY_NOT_STR", type(k).__name__)
-            _pack(k, out, depth + 1)
-            _pack(v, out, depth + 1)
+        _pack_map(o, out, depth)
     else:
         raise SignerRefusal("MSGPACK_TYPE_REFUSED", type(o).__name__)
+
+
+def _pack_str(o: str, out: bytearray) -> None:
+    b = o.encode("utf-8")
+    n = len(b)
+    if n < 32:
+        out.append(0xA0 | n)
+    elif n <= 0xFF:
+        out += bytes((0xD9, n))
+    elif n <= 0xFFFF:
+        out.append(0xDA)
+        out += struct.pack(">H", n)
+    elif n <= 0xFFFFFFFF:
+        out.append(0xDB)
+        out += struct.pack(">I", n)
+    else:
+        raise SignerRefusal("MSGPACK_STR_TOO_LONG")
+    out += b
+
+
+def _pack_array(o: Sequence[Any], out: bytearray, depth: int) -> None:
+    n = len(o)
+    if n < 16:
+        out.append(0x90 | n)
+    elif n <= 0xFFFF:
+        out.append(0xDC)
+        out += struct.pack(">H", n)
+    elif n <= 0xFFFFFFFF:
+        out.append(0xDD)
+        out += struct.pack(">I", n)
+    else:
+        raise SignerRefusal("MSGPACK_ARRAY_TOO_LONG")
+    for item in o:
+        _pack(item, out, depth + 1)
+
+
+def _pack_map(o: Mapping[Any, Any], out: bytearray, depth: int) -> None:
+    n = len(o)
+    if n < 16:
+        out.append(0x80 | n)
+    elif n <= 0xFFFF:
+        out.append(0xDE)
+        out += struct.pack(">H", n)
+    elif n <= 0xFFFFFFFF:
+        out.append(0xDF)
+        out += struct.pack(">I", n)
+    else:
+        raise SignerRefusal("MSGPACK_MAP_TOO_LONG")
+    for k, v in o.items():
+        if not isinstance(k, str):
+            raise SignerRefusal("MSGPACK_KEY_NOT_STR", type(k).__name__)
+        _pack(k, out, depth + 1)
+        _pack(v, out, depth + 1)
 
 
 def _pack_int(v: int, out: bytearray) -> None:
@@ -412,6 +517,7 @@ class HyperliquidL1Signer(_NoCopy):
 
     def __init__(self, private_key: Union[str, bytes], *, expected_address: Optional[str] = None,
                  allowed_action_types: Iterable[str] = HL_DEFAULT_ACTIONS, vault_address: Optional[str] = None) -> None:
+        from eth_hash.auto import keccak
         self._acct = _load_eth_account(private_key)
         _check_expected(self._acct, expected_address)
         allowed = frozenset(allowed_action_types) if not isinstance(allowed_action_types, str) else frozenset({allowed_action_types})
@@ -419,6 +525,11 @@ class HyperliquidL1Signer(_NoCopy):
             raise SignerConfigError("HL_ACTION_TYPES_INVALID", ",".join(sorted(str(a) for a in allowed - HL_L1_ACTION_TYPES))[:80])
         self.allowed_action_types = allowed
         self.vault_address = None if vault_address is None else _address(vault_address, "vault_address", allow_zero=False)
+        # Fixed per signer (P3): "\x19\x01" || domain separator, and the Agent struct prefix typeHash || keccak("a") (mainnet source).
+        d = HL_EIP712_DOMAIN
+        self._eip712_prefix = b"\x19\x01" + _eip712_domain_separator(d["name"], d["version"], d["chainId"], d["verifyingContract"])
+        self._agent_prefix = _eip712_type_hash("Agent", HL_AGENT_TYPES["Agent"]) + keccak(HL_SOURCE_MAINNET.encode("utf-8"))
+        self._sk = _signing_key(self._acct)
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None, *, var: str = HL_PRIVATE_KEY_ENV, **kw: Any) -> "HyperliquidL1Signer":
@@ -437,7 +548,7 @@ class HyperliquidL1Signer(_NoCopy):
 
     def sign_l1_action(self, action: Mapping[str, Any], nonce: int, vault_address: Optional[str] = None,
                        expires_after: Optional[int] = None) -> Dict[str, Any]:
-        from eth_account import Account
+        from eth_hash.auto import keccak
         if not isinstance(action, Mapping):
             raise SignerRefusal("HL_ACTION_NOT_A_MAPPING")
         kind = action.get("type")
@@ -447,11 +558,15 @@ class HyperliquidL1Signer(_NoCopy):
             raise SignerRefusal("HL_BUILDER_FIELD_REFUSED", "APEX never pays a builder fee")
         vault = vault_address if vault_address is not None else self.vault_address
         h = hl_action_hash(action, nonce, vault, expires_after)
+        failed = ""
         try:
-            signed = Account.sign_typed_data(self._acct.key, full_message=hl_l1_typed_data(h))
+            # = the EIP-712 digest of hl_l1_typed_data(h): keccak(0x1901 || domainSeparator || hashStruct(Agent{"a", h}))
+            v_raw, r, s = self._sk.sign(keccak(self._eip712_prefix + keccak(self._agent_prefix + h)))
         except Exception as e:
-            raise SignerError("HL_SIGN_FAILED", type(e).__name__) from None
-        return {"r": hex(signed.r), "s": hex(signed.s), "v": int(signed.v)}
+            failed = type(e).__name__
+        if failed:                                    # raised outside the handler: no __context__ is kept (S1)
+            raise SignerError("HL_SIGN_FAILED", failed)
+        return {"r": hex(r), "s": hex(s), "v": v_raw + 27}
 
     def __call__(self, action: Mapping[str, Any], nonce: int) -> Dict[str, Any]:
         return self.sign_l1_action(action, nonce)
@@ -543,6 +658,13 @@ class PolymarketEip712Signer(_NoCopy):
     def __init__(self, private_key: Union[str, bytes], *, expected_address: Optional[str] = None) -> None:
         self._acct = _load_eth_account(private_key)
         _check_expected(self._acct, expected_address)
+        # Fixed per signer (P5): "\x19\x01" || domain separator for both exchanges, the Order type hash and the field layout.
+        self._eip712_prefix = {nr: b"\x19\x01" + _eip712_domain_separator(POLY_EXCHANGE_NAME, "1", POLYGON_CHAIN_ID,
+                                                                          POLY_NEG_RISK_CTF_EXCHANGE if nr else POLY_CTF_EXCHANGE)
+                               for nr in (False, True)}
+        self._order_type_hash = _eip712_type_hash("Order", POLY_ORDER_TYPES["Order"])
+        self._order_fields = tuple((f["name"], f["type"] == "address") for f in POLY_ORDER_TYPES["Order"])
+        self._sk = _signing_key(self._acct)
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None, *, var: str = POLY_PRIVATE_KEY_ENV, **kw: Any) -> "PolymarketEip712Signer":
@@ -558,15 +680,25 @@ class PolymarketEip712Signer(_NoCopy):
     __str__ = __repr__
 
     def sign_order(self, order: Mapping[str, Any], neg_risk: bool) -> Dict[str, str]:
-        from eth_account import Account
-        typed = polymarket_typed_data(order, neg_risk)
-        if typed["message"]["signer"] != self.address:
-            raise SignerRefusal("POLY_SIGNER_NOT_THIS_KEY", f"order signer {mask_address(typed['message']['signer'])}")
+        from eth_hash.auto import keccak
+        if not isinstance(neg_risk, bool):            # checked first, as polymarket_typed_data builds the domain before the message
+            raise SignerRefusal("POLY_NEG_RISK_INVALID")
+        msg = polymarket_order_message(order)
+        if msg["signer"] != self.address:
+            raise SignerRefusal("POLY_SIGNER_NOT_THIS_KEY", f"order signer {mask_address(msg['signer'])}")
+        failed = ""
         try:
-            signed = Account.sign_typed_data(self._acct.key, full_message=typed)
+            # = the EIP-712 digest of polymarket_typed_data(order, neg_risk): uint words big-endian, addresses left-padded to 32 bytes
+            enc = b"".join([bytes(12) + bytes.fromhex(msg[name][2:]) if is_addr else msg[name].to_bytes(32, "big")
+                            for name, is_addr in self._order_fields])
+            digest = keccak(self._eip712_prefix[neg_risk] + keccak(self._order_type_hash + enc))
+            v_raw, r, s = self._sk.sign(digest)
         except Exception as e:
-            raise SignerError("POLY_SIGN_FAILED", type(e).__name__) from None
-        return {"signature": "0x" + bytes(signed.signature).hex(), "order_hash": "0x" + bytes(signed.message_hash).hex()}
+            failed = type(e).__name__
+        if failed:                                    # raised outside the handler: no __context__ is kept (S1)
+            raise SignerError("POLY_SIGN_FAILED", failed)
+        sig = r.to_bytes(32, "big") + s.to_bytes(32, "big") + bytes((v_raw + 27,))
+        return {"signature": "0x" + sig.hex(), "order_hash": "0x" + digest.hex()}
 
     def __call__(self, order: Mapping[str, Any], neg_risk: bool) -> Dict[str, str]:
         return self.sign_order(order, neg_risk)
@@ -892,6 +1024,7 @@ class EvmEip1559Signer(_NoCopy):
         _check_expected(self._acct, expected_address)
         self.chain_id = chain_id
         self.max_fee_cap_wei = None if max_fee_cap_wei is None else _int_strict(max_fee_cap_wei, "max_fee_cap_wei", 1)
+        self._sk = _signing_key(self._acct)           # built once (P4)
 
     @classmethod
     def from_env(cls, chain_id: int, env: Optional[Mapping[str, str]] = None, *, var: str = EVM_PRIVATE_KEY_ENV,
@@ -954,16 +1087,29 @@ class EvmEip1559Signer(_NoCopy):
                 "maxFeePerGas": max_fee, "maxPriorityFeePerGas": prio, "accessList": access_list}
 
     def sign_transaction(self, tx: Mapping[str, Any]) -> SignedEvmTx:
-        from eth_account import Account
+        from eth_hash.auto import keccak
         built = self.build_transaction(tx)
+        failed = ""
         try:
-            signed = Account.sign_transaction(built, self._acct.key)
+            # EIP-1559 envelope, as eth_account serializes it: sign keccak(0x02 || rlp(fields)), then emit
+            # 0x02 || rlp(fields + [yParity, r, s]) (integers minimal big-endian, zero as empty) and tx_hash = keccak(raw).
+            fields: List[Any] = [
+                _rlp_uint(built["chainId"]), _rlp_uint(built["nonce"]), _rlp_uint(built["maxPriorityFeePerGas"]),
+                _rlp_uint(built["maxFeePerGas"]), _rlp_uint(built["gas"]), bytes.fromhex(built["to"][2:]), _rlp_uint(built["value"]),
+                bytes.fromhex(built["data"][2:]),
+                [[bytes.fromhex(e["address"][2:]), [bytes.fromhex(k[2:]) for k in e["storageKeys"]]] for e in built["accessList"]],
+            ]
+            y_parity, r, s = self._sk.sign(keccak(b"\x02" + _rlp(fields)))
+            raw_b = b"\x02" + _rlp(fields + [_rlp_uint(y_parity), _rlp_uint(r), _rlp_uint(s)])
+            tx_hash = keccak(raw_b)
         except Exception as e:
-            raise SignerError("EVM_SIGN_FAILED", type(e).__name__) from None
-        raw = "0x" + bytes(signed.raw_transaction).hex()
+            failed = type(e).__name__
+        if failed:                                    # raised outside the handler: no __context__ is kept (S1)
+            raise SignerError("EVM_SIGN_FAILED", failed)
+        raw = "0x" + raw_b.hex()
         if not raw.startswith("0x02"):
             raise SignerError("EVM_SIGNED_NOT_TYPE2")
-        return SignedEvmTx(raw, "0x" + bytes(signed.hash).hex(), self.address, built["chainId"], built["nonce"])
+        return SignedEvmTx(raw, "0x" + tx_hash.hex(), self.address, built["chainId"], built["nonce"])
 
     def sign_defi_call(self, action: str, *, to: str, nonce: int, gas: int, max_fee_per_gas: int, max_priority_fee_per_gas: int,
                        value: int = 0, **params: Any) -> SignedEvmTx:
