@@ -113,6 +113,8 @@ MAX_RESPONSE_BYTES = 2 * 1024 * 1024         # local bound on any venue reply
 MAX_TRACKED_BUNDLES = 65536                  # local bound on the in-memory registry; sent/sending/cancelled records are never evicted
 MAX_JSON_DEPTH = 32                          # local bound on outgoing payload nesting
 DEFAULT_TIMEOUT_S = 10
+FANOUT_TIMEOUT_MIN_S = Decimal("0.01")      # hard deadline bounds for one MultiBuilderRelayFanout race
+FANOUT_TIMEOUT_MAX_S = Decimal(300)
 _UINT256_MAX = 2 ** 256 - 1
 
 WEI_PER_ETH = 10 ** 18
@@ -797,6 +799,15 @@ class _RelayTransportBase:
             rec.detail["simulation"] = {**dict(simulation_detail), "adopted_from": _clean_text(source, 40)}
         return True
 
+    def _latch_local_cancel(self, bundle_id: str) -> None:
+        """Synchronously latches STATE_CANCELLED on this transport before any remote cancel network I/O."""
+        try:
+            rec = self._get(bundle_id)
+        except TransportBlocked:
+            return
+        with self._lock:
+            rec.state = STATE_CANCELLED
+
     def cancel(self, bundle_id: str, reason: str = "operator") -> TransportResult:
         """Local cancel latch for the bundle; never blocked by halt, arming or simulation (I8). Where the venue has a remote cancel it
         is (re)tried on every call while the send may have reached the venue and no cancel has been acknowledged."""
@@ -1473,7 +1484,7 @@ class MultiBuilderRelayFanout:
     """Races one simulated, signed bundle across several allowlisted private relays of one venue family (F1-F6 above)."""
 
     def __init__(self, builders: Any, *, simulation_mode: str = "primary", max_workers: Optional[int] = None,
-                 global_halt_path: Optional[str] = None) -> None:
+                 global_halt_path: Optional[str] = None, fanout_timeout_s: Optional[Any] = None) -> None:
         pairs = list(builders.items()) if isinstance(builders, Mapping) else list(builders) if isinstance(builders, (list, tuple)) else None
         if not pairs or not 1 <= len(pairs) <= MAX_FANOUT_BUILDERS:
             raise TransportBlocked("FANOUT_BUILDERS_INVALID", f"1..{MAX_FANOUT_BUILDERS} (name, transport) pairs")
@@ -1494,8 +1505,17 @@ class MultiBuilderRelayFanout:
             raise TransportBlocked("FANOUT_TRANSPORT_UNSUPPORTED", family.__name__)
         if any(type(t) is not family for t in transports):
             raise TransportBlocked("FANOUT_MIXED_VENUES", "every builder must be the same transport family")
-        if family is EvmPrivateRelayTransport and len({t.chain_id for t in transports}) != 1:
-            raise TransportBlocked("FANOUT_MIXED_CHAINS", "every EVM builder must target the same chain")
+        if family is EvmPrivateRelayTransport:
+            if len({t.chain_id for t in transports}) != 1:
+                raise TransportBlocked("FANOUT_MIXED_CHAINS", "every EVM builder must target the same chain")
+            if len({t.sender_address.lower() for t in transports}) != 1:
+                raise TransportBlocked("FANOUT_MIXED_SENDERS", "every EVM builder must share one sender_address")
+        elif family is SolanaJitoBundleTransport:
+            if len({t.fee_payer for t in transports}) != 1:
+                raise TransportBlocked("FANOUT_MIXED_SENDERS", "every Jito builder must share one fee_payer")
+        elif family is SuiPtbTransport:
+            if len({t.sender.lower() for t in transports}) != 1:
+                raise TransportBlocked("FANOUT_MIXED_SENDERS", "every Sui builder must share one sender")
         hosts = [_send_host(t) for t in transports]
         if len(set(hosts)) != len(hosts):
             raise TransportBlocked("FANOUT_DUPLICATE_HOST", "two builders post to the same relay host")
@@ -1506,12 +1526,21 @@ class MultiBuilderRelayFanout:
             raise TransportBlocked("FANOUT_MAX_WORKERS_INVALID", f"integer 1..{MAX_FANOUT_BUILDERS}")
         if global_halt_path is not None and (not isinstance(global_halt_path, str) or not global_halt_path):
             raise TransportBlocked("GLOBAL_HALT_PATH_INVALID")
+        # A send leg can make two sequential HTTP calls (balance gate, then send), each bounded by the leg's own timeout.
+        max_leg_s = max(int(getattr(t, "_timeout_s", DEFAULT_TIMEOUT_S)) for t in transports)
+        ft = Decimal(max(2 * max_leg_s + 5, 15)) if fanout_timeout_s is None else fanout_timeout_s
+        if isinstance(ft, bool) or not isinstance(ft, (int, Decimal)):
+            raise TransportBlocked("FANOUT_TIMEOUT_INVALID", "fanout_timeout_s must be an int or Decimal of seconds")
+        ft = Decimal(ft)
+        if not ft.is_finite() or not FANOUT_TIMEOUT_MIN_S <= ft <= FANOUT_TIMEOUT_MAX_S:
+            raise TransportBlocked("FANOUT_TIMEOUT_INVALID", f"fanout_timeout_s must be in [{FANOUT_TIMEOUT_MIN_S}, {FANOUT_TIMEOUT_MAX_S}]")
         self._names: Tuple[str, ...] = tuple(names)
         self._transports: Dict[str, _RelayTransportBase] = dict(zip(names, transports))
         self._hosts: Dict[str, str] = dict(zip(names, hosts))
         self.family = family.__name__
         self.simulation_mode = simulation_mode
         self.max_workers = workers
+        self.fanout_timeout_s: Decimal = ft
         self.global_halt_path = global_halt_path or DEFAULT_GLOBAL_HALT_PATH
         self._halted = threading.Event()
         self._halt_reason: Optional[str] = None
@@ -1526,7 +1555,8 @@ class MultiBuilderRelayFanout:
                               auth_signer: Optional[Callable[[bytes], str]] = None, env: Optional[Mapping[str, str]] = None,
                               allow_network: bool = False, poster: Optional[Poster] = None, timeout_s: int = DEFAULT_TIMEOUT_S,
                               test_allow_private_hosts: bool = False, simulation_mode: str = "primary",
-                              max_workers: Optional[int] = None, global_halt_path: Optional[str] = None) -> "MultiBuilderRelayFanout":
+                              max_workers: Optional[int] = None, global_halt_path: Optional[str] = None,
+                              fanout_timeout_s: Optional[Any] = None) -> "MultiBuilderRelayFanout":
         """Flashbots + Titan + beaverbuild + BuilderNet (or a subset / owner-allowlisted custom HTTPS relays) on Ethereum mainnet."""
         chosen = dict(ETHEREUM_BUILDER_RELAYS if builders is None else builders)
         allowed = ETHEREUM_BUILDER_HOSTS | _hosts(extra_allowed_hosts, "extra_allowed_hosts")
@@ -1541,7 +1571,8 @@ class MultiBuilderRelayFanout:
                 min_gas_balance_wei=min_gas_balance_wei, auth_signer=auth_signer,
                 cancel_style=BUILDER_CANCEL_STYLES.get(name, "eth_cancelBundle"), env=env, allow_network=allow_network,
                 poster=poster, timeout_s=timeout_s, test_allow_private_hosts=test_allow_private_hosts)))
-        return cls(legs, simulation_mode=simulation_mode, max_workers=max_workers, global_halt_path=global_halt_path)
+        return cls(legs, simulation_mode=simulation_mode, max_workers=max_workers, global_halt_path=global_halt_path,
+                   fanout_timeout_s=fanout_timeout_s)
 
     @classmethod
     def for_jito_regions(cls, *, simulation_rpc_url: str, simulation_allowed_hosts: Sequence[str], fee_payer: str,
@@ -1549,7 +1580,8 @@ class MultiBuilderRelayFanout:
                          allow_non_optimal_region: bool = False, env: Optional[Mapping[str, str]] = None,
                          allow_network: bool = False, poster: Optional[Poster] = None, timeout_s: int = DEFAULT_TIMEOUT_S,
                          test_allow_private_hosts: bool = False, simulation_mode: str = "primary",
-                         max_workers: Optional[int] = None, global_halt_path: Optional[str] = None) -> "MultiBuilderRelayFanout":
+                         max_workers: Optional[int] = None, global_halt_path: Optional[str] = None,
+                              fanout_timeout_s: Optional[Any] = None) -> "MultiBuilderRelayFanout":
         """Jito block engines in several regions (Frankfurt + Amsterdam + NY by default). Tokyo keeps the transport's refusal unless
         allow_non_optimal_region=True, and then carries its warning."""
         if isinstance(regions, str) or not isinstance(regions, (list, tuple)):
@@ -1563,14 +1595,15 @@ class MultiBuilderRelayFanout:
                 simulation_allowed_hosts=simulation_allowed_hosts, fee_payer=fee_payer, max_tip_lamports=max_tip_lamports,
                 min_balance_lamports=min_balance_lamports, allow_non_optimal_region=allow_non_optimal_region, env=env,
                 allow_network=allow_network, poster=poster, timeout_s=timeout_s, test_allow_private_hosts=test_allow_private_hosts)))
-        return cls(legs, simulation_mode=simulation_mode, max_workers=max_workers, global_halt_path=global_halt_path)
+        return cls(legs, simulation_mode=simulation_mode, max_workers=max_workers, global_halt_path=global_halt_path,
+                   fanout_timeout_s=fanout_timeout_s)
 
     @classmethod
     def for_sui(cls, *, endpoints: Mapping[str, str], allowed_hosts: Sequence[str], sender: str, max_gas_budget_mist: Any,
                 gas_floor_mist: Any, request_type: str = "WaitForLocalExecution", env: Optional[Mapping[str, str]] = None,
                 allow_network: bool = False, poster: Optional[Poster] = None, timeout_s: int = DEFAULT_TIMEOUT_S,
                 test_allow_private_hosts: bool = False, simulation_mode: str = "primary", max_workers: Optional[int] = None,
-                global_halt_path: Optional[str] = None) -> "MultiBuilderRelayFanout":
+                global_halt_path: Optional[str] = None, fanout_timeout_s: Optional[Any] = None) -> "MultiBuilderRelayFanout":
         """Sui endpoints, e.g. {"shio": <Shio-facing JSON-RPC>, "mainnet_rpc": <direct full node>}; every host owner-allowlisted."""
         if not isinstance(endpoints, Mapping):
             raise TransportBlocked("SUI_ENDPOINTS_INVALID", "a name -> url mapping")
@@ -1579,7 +1612,8 @@ class MultiBuilderRelayFanout:
                                        request_type=request_type, env=env, allow_network=allow_network, poster=poster,
                                        timeout_s=timeout_s, test_allow_private_hosts=test_allow_private_hosts))
                 for name, url in endpoints.items()]
-        return cls(legs, simulation_mode=simulation_mode, max_workers=max_workers, global_halt_path=global_halt_path)
+        return cls(legs, simulation_mode=simulation_mode, max_workers=max_workers, global_halt_path=global_halt_path,
+                   fanout_timeout_s=fanout_timeout_s)
 
     # ---- introspection
     @property
@@ -1624,8 +1658,9 @@ class MultiBuilderRelayFanout:
         outs = tuple(BuilderOutcome(n, self._hosts[n], "SKIPPED", code, None, False, None, dict(detail or {})) for n in self._names)
         return FanoutResult(status, code, bundle_id, outs)
 
-    def _race(self, call: Callable[[str], Any], names: Sequence[str]) -> Tuple[Dict[str, BuilderOutcome], List[str]]:
-        """Runs call(name) for every name on a bounded pool; returns outcomes and the completion order."""
+    def _race(self, call: Callable[[str], Any], names: Sequence[str], *,
+              timeout_status: str = "ERROR", timeout_code: str = "FANOUT_TIMEOUT") -> Tuple[Dict[str, BuilderOutcome], List[str]]:
+        """Runs call(name) for every name on a bounded pool with a hard deadline; never hangs on a stalled leg."""
         outcomes: Dict[str, BuilderOutcome] = {}
         order: List[str] = []
         if not names:
@@ -1641,9 +1676,11 @@ class MultiBuilderRelayFanout:
                 res = exc
             return name, res, _elapsed_ms(t0)
 
-        with ThreadPoolExecutor(max_workers=min(self.max_workers, len(names)), thread_name_prefix="apex-fanout") as pool:
-            futures = [pool.submit(run, n) for n in names]
-            for fut in as_completed(futures):
+        pool = ThreadPoolExecutor(max_workers=min(self.max_workers, len(names)), thread_name_prefix="apex-fanout")
+        fut_to_name = {pool.submit(run, n): n for n in names}
+        timed_out = False
+        try:
+            for fut in as_completed(fut_to_name, timeout=float(self.fanout_timeout_s)):
                 name, res, latency = fut.result()
                 order.append(name)
                 if isinstance(res, TransportResult):
@@ -1656,6 +1693,18 @@ class MultiBuilderRelayFanout:
                     out = BuilderOutcome(name, self._hosts[name], "ERROR", "LEG_EXCEPTION", latency, False, len(order),
                                          {"error": type(res).__name__})
                 outcomes[name] = out
+        except TimeoutError:
+            timed_out = True
+            elapsed = _elapsed_ms(t0)
+            for fut, name in fut_to_name.items():
+                if name not in outcomes:
+                    fut.cancel()
+                    outcomes[name] = BuilderOutcome(
+                        name, self._hosts[name], timeout_status, timeout_code, elapsed,
+                        timeout_status == STATE_SEND_UNCONFIRMED, None, {"timeout_s": str(self.fanout_timeout_s)},
+                    )
+        finally:
+            pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
         return outcomes, order
 
     # ---- lifecycle
@@ -1741,6 +1790,8 @@ class MultiBuilderRelayFanout:
             return self._blocked("SIMULATION_REQUIRED", bundle_id)
         with self._lock:                                    # claim: one dispatch per bundle_id (F4)
             previous = self._states.get(bundle_id)
+            if previous is None:
+                return self._blocked("UNKNOWN_BUNDLE", None)
             if previous == STATE_CANCELLED:
                 return self._blocked("CANCELLED", bundle_id)
             if previous in _FANOUT_TERMINAL:
@@ -1753,7 +1804,12 @@ class MultiBuilderRelayFanout:
                     if self._states.get(bundle_id) == FANOUT_DISPATCHED:
                         self._states[bundle_id] = previous
                 return self._blocked(block[0], bundle_id, block[1])
-        outcomes, order = self._race(lambda n: self._transports[n].send(bundle_id, risk_reducing=risk_reducing), eligible)
+        outcomes, order = self._race(
+            lambda n: self._transports[n].send(bundle_id, risk_reducing=risk_reducing),
+            eligible,
+            timeout_status=STATE_SEND_UNCONFIRMED,
+            timeout_code="FANOUT_SEND_TIMEOUT",
+        )
         for n in self._names:
             if n not in outcomes:
                 outcomes[n] = BuilderOutcome(n, self._hosts[n], "SKIPPED", "SIMULATION_REQUIRED", None, False, None,
@@ -1761,7 +1817,12 @@ class MultiBuilderRelayFanout:
         accepted = tuple(n for n in order if outcomes[n].status == STATE_SENT)
         unconfirmed = tuple(n for n in self._names if outcomes[n].status == STATE_SEND_UNCONFIRMED)
         failed = tuple(n for n in self._names if n not in accepted and n not in unconfirmed)
-        reached = [n for n in eligible if self._transports[n].bundle_state(bundle_id) in _NEVER_RESEND]
+        reached = [
+            n for n in eligible
+            if self._transports[n].bundle_state(bundle_id) in _NEVER_RESEND
+            or outcomes[n].status in _NEVER_RESEND
+            or bool(outcomes[n].detail.get("remote_submitted"))
+        ]
         if accepted:
             status, code = STATE_SENT, "FANOUT_ACCEPTED" if not (unconfirmed or failed) else "FANOUT_ACCEPTED_PARTIAL"
         elif unconfirmed:
@@ -1779,14 +1840,21 @@ class MultiBuilderRelayFanout:
                             outcomes[first_name].latency_ms if first_name else None, accepted, failed, unconfirmed)
 
     def cancel(self, bundle_id: str, reason: str = "operator") -> FanoutResult:
-        """Cancels on EVERY builder (F5): no halt, arming or simulation precondition, never raises."""
+        """Cancels on EVERY builder (F5): synchronously latches local STATE_CANCELLED first, then fans out remote cancels."""
         try:
             why = _clean_text(reason)
             if isinstance(bundle_id, str):
                 with self._lock:
                     if bundle_id in self._states:           # unknown ids are still fanned out, but never tracked here
                         self._states[bundle_id] = STATE_CANCELLED
-            outcomes, _order = self._race(lambda n: self._transports[n].cancel(bundle_id, why), self._names)
+                for n in self._names:                       # latch EVERY builder locally before any remote cancel HTTP call
+                    self._transports[n]._latch_local_cancel(bundle_id)
+            outcomes, _order = self._race(
+                lambda n: self._transports[n].cancel(bundle_id, why),
+                self._names,
+                timeout_status="CANCELLED",
+                timeout_code="CANCELLED_LOCAL_REMOTE_PENDING",
+            )
             ordered = tuple(outcomes[n] for n in self._names)
             pending = tuple(o.builder for o in ordered if o.code == "CANCELLED_LOCAL_REMOTE_PENDING" or o.status != "CANCELLED")
             code = "CANCELLED_ALL_BUILDERS" if not pending else "CANCELLED_REMOTE_PENDING"

@@ -152,7 +152,7 @@ export async function loadV2Verifier() {
  */
 export function verifyV3Seal({
   root = REPO_ROOT, requireArtifact = false, requireManifest = false, manifestPath = null,
-  artifactsDir = null, v2Verify = null, files = COVERED_FILES,
+  artifactsDir = null, v2Verify = null, v2RequireArtifact = null, files = COVERED_FILES,
 } = {}) {
   const errors = [];
   const artDir = artifactsDir ?? path.join(root, "mev_bot", "artifacts");
@@ -213,7 +213,8 @@ export function verifyV3Seal({
 
   let v2 = { checked: false, ok: null, checkedFiles: 0, errors: [] };
   if (typeof v2Verify === "function") {
-    const r = v2Verify({ requireArtifact });
+    const reqV2Art = v2RequireArtifact === null ? requireArtifact : Boolean(v2RequireArtifact);
+    const r = v2Verify({ requireArtifact: reqV2Art });
     v2 = { checked: true, ok: r.ok, checkedFiles: r.checkedFiles, bytecodeChecked: Boolean(r.bytecodeChecked), errors: r.errors };
     if (!r.ok) errors.push(...r.errors.map((e) => `V2_LAUNCH_LOCK: ${e}`));
   }

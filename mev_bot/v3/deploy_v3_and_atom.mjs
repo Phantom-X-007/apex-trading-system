@@ -223,8 +223,11 @@ export function validateDeployConfig({ env = process.env, broadcast = false, tar
     else if (a === ethers.ZeroAddress) errors.push(`${name.toUpperCase()}_ADDRESS_ZERO: ${envName} is the zero address`);
     roles[name] = a && a !== ethers.ZeroAddress ? a : null;
   }
-  // Cold-key separation: owner and treasury stay offline; the hot operator and the hot deployer hold neither role.
-  const pairs = [["owner", "operator"], ["treasury", "operator"], ["owner", "deployer"], ["treasury", "deployer"], ["operator", "deployer"]];
+  // Cold-key separation: all 4 roles (cold owner, cold treasury, hot operator, single-shot deployer) must be pairwise distinct.
+  const pairs = [
+    ["owner", "treasury"], ["owner", "operator"], ["treasury", "operator"],
+    ["owner", "deployer"], ["treasury", "deployer"], ["operator", "deployer"],
+  ];
   const all = { ...roles, deployer };
   for (const [a, b] of pairs) {
     if (all[a] && all[b] && all[a] === all[b]) errors.push(`COLD_KEY_SEPARATION: ${a} equals ${b} (${all[a]})`);
@@ -428,14 +431,18 @@ function buildPlan(targetKey, artifact, chainId, args, constructorArgs) {
 /** ApexAtomicFlashExecutorV3(owner, operator, treasury): pure, deterministic, no network. */
 export function buildV3DeployPlan({ artifact, owner, operator, treasury, chainId = HYPEREVM_CHAIN_ID }) {
   const r = { owner: checkedRole("owner", owner), operator: checkedRole("operator", operator), treasury: checkedRole("treasury", treasury) };
-  if (r.owner === r.operator || r.treasury === r.operator) throw new Error("COLD_KEY_SEPARATION: owner / treasury must not be the operator");
+  if (r.owner === r.operator || r.treasury === r.operator || r.owner === r.treasury) {
+    throw new Error("COLD_KEY_SEPARATION: owner, treasury, and operator must be pairwise distinct");
+  }
   return buildPlan("v3", artifact, chainId, [r.owner, r.operator, r.treasury], r);
 }
 
 /** ApexRedStoneAtomAdapter(owner, operator, treasury, perTxCap, dailyCap) on HyperEVM: pure, deterministic, no network. */
 export function buildAtomDeployPlan({ artifact, owner, operator, treasury, perTxBidCapWei = 0n, dailyBidCapWei = 0n, chainId = HYPEREVM_CHAIN_ID }) {
   const r = { owner: checkedRole("owner", owner), operator: checkedRole("operator", operator), treasury: checkedRole("treasury", treasury) };
-  if (r.owner === r.operator || r.treasury === r.operator) throw new Error("COLD_KEY_SEPARATION: owner / treasury must not be the operator");
+  if (r.owner === r.operator || r.treasury === r.operator || r.owner === r.treasury) {
+    throw new Error("COLD_KEY_SEPARATION: owner, treasury, and operator must be pairwise distinct");
+  }
   const per = BigInt(perTxBidCapWei);
   const day = BigInt(dailyBidCapWei);
   if (per < 0n || day < 0n || per > day) throw new Error("ATOM_BID_CAP_INVALID: 0 <= perTx <= daily");
@@ -471,14 +478,37 @@ async function defaultReadRoles(address, plan, provider) {
   return { owner: ethers.getAddress(owner), operator: ethers.getAddress(operator), treasury: ethers.getAddress(treasury) };
 }
 
-async function switchBigBlocksOff(setBigBlocksImpl, wallet, log) {
+export function sanitizeErrorText(err, forbidden = []) {
+  let msg = String(err?.message || err);
+  msg = msg.replace(/https?:\/\/[^\s"'<>]+/gi, (m) => redactRpcUrl(m));
+  for (const secret of forbidden) {
+    const s = String(secret || "").trim();
+    if (s.length >= 8) {
+      const bare = s.replace(/^0x/i, "");
+      msg = msg.split(s).join("<REDACTED>").split(bare).join("<REDACTED>");
+    }
+  }
+  return msg.slice(0, 600);
+}
+
+async function waitForCode(provider, address, sleepImpl, attempts = 6) {
+  let code = "0x";
+  for (let i = 0; i < attempts; i += 1) {
+    code = await provider.getCode(address);
+    if (code && code !== "0x") return code;
+    if (i + 1 < attempts) await sleepImpl(250);
+  }
+  return code;
+}
+
+async function switchBigBlocksOff(setBigBlocksImpl, wallet, log, forbidden = []) {
   let lastErr = null;
   for (let i = 1; i <= BIG_BLOCK_OFF_ATTEMPTS; i += 1) {
     try {
       await setBigBlocksImpl(wallet, false, { broadcast: true, nonce: Date.now() + i });
       return { reverted: true, attempts: i, error: null };
     } catch (err) {
-      lastErr = String(err?.message || err).slice(0, 160);
+      lastErr = sanitizeErrorText(err, forbidden).slice(0, 160);
       log(`[V3 DEPLOY] big blocks off attempt ${i}/${BIG_BLOCK_OFF_ATTEMPTS} failed: ${lastErr}`);
     }
   }
@@ -540,63 +570,82 @@ export async function executeLiveDeploy({
         data: step.plan.data, gasLimit: step.gasLimit, nonce: step.nonce, chainId, type: 2,
         maxFeePerGas: BigInt(fees.maxFeePerGas), maxPriorityFeePerGas: BigInt(fees.maxPriorityFeePerGas),
       });
+      // Tracked from the moment it is on the wire: a sent-but-unconfirmed deployment still gets a receipt (lookup first, never resend).
+      const entry = { step, txHash: tx.hash, receipt: null };
+      results.push(entry);
       log(`[V3 DEPLOY] ${step.plan.contractName}: tx ${tx.hash} -> ${step.predicted}; waiting up to ${waitMs / 1000}s...`);
       const receipt = await provider.waitForTransaction(tx.hash, 1, waitMs);
       if (!receipt || Number(receipt.status) !== 1) throw new Error(`DEPLOY_NOT_CONFIRMED: ${step.plan.contractName} status ${receipt?.status ?? "timeout"}, tx ${tx.hash}`);
       const addr = receipt.contractAddress ? ethers.getAddress(receipt.contractAddress) : null;
       if (addr !== step.predicted) throw new Error(`DEPLOY_ADDRESS_MISMATCH: ${addr} != predicted ${step.predicted}`);
-      results.push({ step, txHash: tx.hash, receipt });
+      entry.receipt = receipt;
     }
   } finally {
     if (bigOn) {
-      bigOff = await switchBigBlocksOff(setBigBlocksImpl, wallet, log);
+      bigOff = await switchBigBlocksOff(setBigBlocksImpl, wallet, log, forbidden);
       if (bigOff.reverted) log("[V3 DEPLOY] big blocks switched OFF: the hot keys use fast small blocks again.");
       else log("[V3 DEPLOY] WARNING: big blocks could NOT be switched off. Run now: APEX_DEPLOY_ARMED=1 node mev_bot/hl_big_blocks.mjs --off --broadcast");
     }
     try {
-      fs.closeSync(lockFd);
+      // Persist every already-confirmed contract's receipt even if a later target in `--target both` failed,
+      // preserving single-shot duplicate-deployment protection across partial failures.
+      for (const entry of results) {
+        if (entry.writtenPath) continue;
+        const { step, txHash, receipt } = entry;
+        const { plan } = step;
+        let verified = { runtimeBytecodeMatchesArtifact: false, ownerOk: false, operatorOk: false, treasuryOk: false };
+        if (receipt) try {
+          const code = await waitForCode(provider, step.predicted, sleepImpl);
+          const roles = await readRoles(step.predicted, plan, provider);
+          verified = {
+            runtimeBytecodeMatchesArtifact: Boolean(code && code !== "0x") && ethers.keccak256(code) === plan.deployedBytecodeKeccak,
+            ownerOk: roles.owner === plan.constructorArgs.owner,
+            operatorOk: roles.operator === plan.constructorArgs.operator,
+            treasuryOk: roles.treasury === plan.constructorArgs.treasury,
+          };
+        } catch {
+          // Leave verified flags false while still writing the receipt for single-shot forensics.
+        }
+        const doc = {
+          schema: RECEIPT_SCHEMA,
+          kitVersion: 3,
+          target: plan.target,
+          contractName: plan.contractName,
+          chainId,
+          chainName: plan.chainName,
+          contractAddress: step.predicted,
+          txHash,
+          status: receipt ? "CONFIRMED" : "SENT_UNCONFIRMED",
+          blockNumber: receipt?.blockNumber ?? null,
+          gasUsed: receipt?.gasUsed != null ? BigInt(receipt.gasUsed).toString() : null,
+          deployerAddress: from,
+          ownerAddress: plan.constructorArgs.owner,
+          treasuryAddress: plan.constructorArgs.treasury,
+          operatorAddress: plan.constructorArgs.operator,
+          constructorArgs: plan.constructorArgs,
+          bytecodeSha256: plan.bytecodeSha256,
+          deployedBytecodeKeccak: plan.deployedBytecodeKeccak,
+          initCodeSha256: plan.initCodeSha256,
+          planSha256: plan.planSha256,
+          bigBlocks: { used: bigBlocks, revertedToSmall: bigOff.reverted },
+          verified,
+        };
+        entry.verified = verified;
+        entry.writtenPath = writeReceiptAtomic(path.join(outDir, plan.receiptFile), doc, { forbidden });
+      }
     } finally {
-      fs.rmSync(lockFile, { force: true });
+      try {
+        fs.closeSync(lockFd);
+      } finally {
+        fs.rmSync(lockFile, { force: true });
+      }
     }
   }
 
-  const written = [];
-  for (const { step, txHash, receipt } of results) {
-    const { plan } = step;
-    const code = await provider.getCode(step.predicted);
-    const roles = await readRoles(step.predicted, plan, provider);
-    const verified = {
-      runtimeBytecodeMatchesArtifact: Boolean(code && code !== "0x") && ethers.keccak256(code) === plan.deployedBytecodeKeccak,
-      ownerOk: roles.owner === plan.constructorArgs.owner,
-      operatorOk: roles.operator === plan.constructorArgs.operator,
-      treasuryOk: roles.treasury === plan.constructorArgs.treasury,
-    };
-    const doc = {
-      schema: RECEIPT_SCHEMA,
-      kitVersion: 3,
-      target: plan.target,
-      contractName: plan.contractName,
-      chainId,
-      chainName: plan.chainName,
-      contractAddress: step.predicted,
-      txHash,
-      blockNumber: receipt.blockNumber ?? null,
-      gasUsed: receipt.gasUsed != null ? BigInt(receipt.gasUsed).toString() : null,
-      deployerAddress: from,
-      ownerAddress: plan.constructorArgs.owner,
-      treasuryAddress: plan.constructorArgs.treasury,
-      operatorAddress: plan.constructorArgs.operator,
-      constructorArgs: plan.constructorArgs,
-      bytecodeSha256: plan.bytecodeSha256,
-      deployedBytecodeKeccak: plan.deployedBytecodeKeccak,
-      initCodeSha256: plan.initCodeSha256,
-      planSha256: plan.planSha256,
-      bigBlocks: { used: bigBlocks, revertedToSmall: bigOff.reverted },
-      verified,
-    };
-    written.push(writeReceiptAtomic(path.join(outDir, plan.receiptFile), doc, { forbidden }));
-    if (!Object.values(verified).every(Boolean)) {
-      throw new Error(`POST_DEPLOY_VERIFICATION_FAILED: ${plan.contractName} at ${step.predicted} — do not arm; see ${plan.receiptFile}`);
+  const written = results.map((e) => e.writtenPath);
+  for (const entry of results) {
+    if (!Object.values(entry.verified || {}).every(Boolean)) {
+      throw new Error(`POST_DEPLOY_VERIFICATION_FAILED: ${entry.step.plan.contractName} at ${entry.step.predicted} — do not arm; see ${entry.step.plan.receiptFile}`);
     }
   }
   if (bigBlocks && !bigOff.reverted) throw new Error(`BIG_BLOCKS_STILL_ON: ${bigOff.error ?? "unknown"} — contracts deployed, receipts written`);
@@ -671,9 +720,16 @@ async function main(argv = process.argv.slice(2), env = process.env) {
   }
 
   // ------------------------------------------------------------------------------------------- ARMED LIVE DEPLOYMENT
-  const { verifyV3Seal } = await import("./verify_v3_seal.mjs");
-  const seal = verifyV3Seal({ requireArtifact: true, artifactsDir: args.artifactsDir });
-  if (!seal.ok) errors.push(`V3_SEAL_NOT_VERIFIED: ${seal.errors.slice(0, 4).join("; ")}`);
+  const { verifyV3Seal, loadV2Verifier } = await import("./verify_v3_seal.mjs");
+  const seal = verifyV3Seal({
+    requireArtifact: true,
+    artifactsDir: args.artifactsDir,
+    v2Verify: await loadV2Verifier(),
+    v2RequireArtifact: false,
+  });
+  if (!seal.ok || !seal.v2LaunchLock?.checked || !seal.v2LaunchLock?.ok) {
+    errors.push(`V3_SEAL_NOT_VERIFIED: ${seal.errors.slice(0, 4).join("; ") || "v2 launch lock unchecked"}`);
+  }
   if (errors.length || plans.length === 0) {
     throw new Error(`CONSTITUTIONAL_GUARD: refusing --broadcast — ${errors.length ? errors.join("; ") : "no plan (roles missing)"}`);
   }
@@ -703,7 +759,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   main().then(
     (code) => process.exit(code),
     (err) => {
-      console.error("[V3 DEPLOY ERR]", String(err?.message || err).slice(0, 600));
+      const secrets = [process.env.APEX_DEPLOYER_KEY].filter(Boolean);
+      console.error("[V3 DEPLOY ERR]", sanitizeErrorText(err, secrets));
       process.exit(1);
     },
   );

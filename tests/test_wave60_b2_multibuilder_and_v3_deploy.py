@@ -452,6 +452,79 @@ def test_cancel_partial_remote_failure_still_latches_everywhere(tmp_path):
     assert fan.cancel(b.bundle_id).code == "CANCELLED_ALL_BUILDERS"
 
 
+def test_cancel_latches_every_builder_locally_before_any_remote_cancel(tmp_path):
+    relay = HostRelay(evm_answers())
+    fan = evm_fanout(relay, tmp_path, max_workers=1)                   # one worker: remote cancels run strictly one by one
+    b = evm_build(fan)
+    fan.simulate(b.bundle_id)
+    assert fan.send(b.bundle_id).status == "SENT"
+    seen = []
+
+    def on_cancel(req):
+        seen.append(tuple(fan.transport(n).bundle_state(b.bundle_id) for n in BUILDERS))
+        return None
+
+    relay.answers["eth_cancelBundle"] = on_cancel
+    res = fan.cancel(b.bundle_id)
+    assert res.code == "CANCELLED_ALL_BUILDERS"
+    assert seen and all(s == ("CANCELLED",) * len(BUILDERS) for s in seen)
+
+
+def test_hung_leg_hits_the_fanout_deadline_and_is_never_resent(tmp_path):
+    relay = HostRelay(evm_answers(), delays={HOST["beaverbuild"]: 1.5})
+    fan = evm_fanout(relay, tmp_path, fanout_timeout_s=Decimal("0.3"))
+    assert fan.fanout_timeout_s == Decimal("0.3")
+    b = evm_build(fan)
+    fan.simulate(b.bundle_id)
+    t0 = time.monotonic()
+    res = fan.send(b.bundle_id)
+    assert time.monotonic() - t0 < 1.2                                  # returned at the deadline, not after the hung leg
+    assert res.status == "SENT" and res.code == "FANOUT_ACCEPTED_PARTIAL"
+    hung = res.outcome("beaverbuild")
+    assert (hung.status, hung.code) == ("SEND_UNCONFIRMED", "FANOUT_SEND_TIMEOUT")   # may have reached the wire: never resend
+    assert "beaverbuild" in res.unconfirmed_builders
+    assert fan.send(b.bundle_id).code == "DUPLICATE_FANOUT_REFUSED"
+
+
+def test_fanout_timeout_validation_and_default(tmp_path):
+    relay = HostRelay(evm_answers())
+    assert evm_fanout(relay, tmp_path).fanout_timeout_s == Decimal(2 * T.DEFAULT_TIMEOUT_S + 5)
+    for bad in (0.5, True, Decimal("0"), Decimal("300.01"), Decimal("NaN"), "10"):
+        with pytest.raises(T.TransportBlocked) as e:
+            evm_fanout(relay, tmp_path, fanout_timeout_s=bad)
+        assert e.value.code == "FANOUT_TIMEOUT_INVALID", bad
+
+
+def test_fanout_refuses_builders_with_different_senders(tmp_path):
+    relay = HostRelay(evm_answers())
+    fan = evm_fanout(relay, tmp_path)
+    other = T.EvmPrivateRelayTransport(chain="ethereum", relay_url="https://rpc.titanbuilder.xyz/", relay_allowed_hosts=[HOST["titan"]],
+                                       balance_rpc_url=EVM_RPC, balance_rpc_allowed_hosts=[EVM_RPC_HOST],
+                                       sender_address="0x" + "99" * 20, min_gas_balance_wei=0)
+    with pytest.raises(T.TransportBlocked) as e:
+        T.MultiBuilderRelayFanout([("flashbots", fan.transport("flashbots")), ("titan", other)])
+    assert e.value.code == "FANOUT_MIXED_SENDERS"
+
+
+def test_wire_rejection_after_a_concurrent_cancel_is_not_reported_as_blocked(tmp_path):
+    relay = HostRelay(evm_answers())
+    fan = evm_fanout(relay, tmp_path)
+    b = evm_build(fan)
+    fan.simulate(b.bundle_id)
+    rejected = (200, json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "no"}}).encode())
+
+    def cancel_then_reject(req):
+        for n in BUILDERS:                                              # a cancel lands while the bundle is on the wire
+            fan.transport(n)._latch_local_cancel(b.bundle_id)
+        return rejected
+
+    relay.answers["eth_sendBundle"] = cancel_then_reject
+    res = fan.send(b.bundle_id)
+    assert relay.methods("eth_sendBundle")                             # the bundle did leave the process
+    assert res.status != "BLOCKED"
+    assert fan.send(b.bundle_id).status == "BLOCKED" and fan.send(b.bundle_id).code != "SIMULATION_REQUIRED"
+
+
 def test_cancel_before_send_and_unknown_bundle_never_raise(tmp_path):
     relay = HostRelay(evm_answers())
     fan = evm_fanout(relay, tmp_path, env={})                          # not armed, no network: cancel still works

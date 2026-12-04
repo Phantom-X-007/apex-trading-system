@@ -13,6 +13,7 @@ import { ethers } from "ethers";
 import {
   validateDeployConfig, buildV3DeployPlan, buildAtomDeployPlan, computeArtifactBytecodeSha256, loadDeployArtifact, compileV3Artifacts,
   deployRpcUrlProblem, chainProblem, parseDeployArgs, executeLiveDeploy, writeReceiptAtomic, stableStringify, TARGETS, RECEIPT_SCHEMA,
+  sanitizeErrorText,
 } from "../../v3/deploy_v3_and_atom.mjs";
 import {
   verifyV3Seal, scanArmedDefaults, scanSecrets, buildV3Manifest, COVERED_FILES, loadV2Verifier,
@@ -80,8 +81,9 @@ describe("validateDeployConfig", () => {
     assert.equal(text.includes(DEPLOYER_KEY.slice(2).toLowerCase()), false);
   });
 
-  test("cold-key separation: owner / treasury / operator / deployer pairwise distinct (owner may equal treasury)", () => {
+  test("cold-key separation: all 4 roles (owner / treasury / operator / deployer) must be pairwise distinct", () => {
     const cases = [
+      [{ APEX_TREASURY_ADDRESS: OWNER }, "owner equals treasury"],
       [{ APEX_OPERATOR_ADDRESS: OWNER }, "owner equals operator"],
       [{ APEX_OPERATOR_ADDRESS: TREASURY }, "treasury equals operator"],
       [{ APEX_OWNER_ADDRESS: DEPLOYER }, "owner equals deployer"],
@@ -95,7 +97,6 @@ describe("validateDeployConfig", () => {
         assert.ok(r.errors.some((e) => e.startsWith("COLD_KEY_SEPARATION") && e.includes(why)), `${why}: ${r.errors}`);
       }
     }
-    assert.equal(validateDeployConfig({ env: { ...ARMED_ENV, APEX_TREASURY_ADDRESS: OWNER }, broadcast: true }).ok, true);
     const missing = validateDeployConfig({ env: { ...ARMED_ENV, APEX_TREASURY_ADDRESS: "" }, broadcast: true });
     assert.ok(codes(missing).includes("TREASURY_ADDRESS_MISSING"));
     const zero = validateDeployConfig({ env: { ...ARMED_ENV, APEX_OWNER_ADDRESS: ethers.ZeroAddress }, broadcast: true });
@@ -351,6 +352,51 @@ describe("executeLiveDeploy (injected fakes)", () => {
     assert.equal(res.bigBlocks.used, false);
     assert.equal(c.events.some((e) => e.startsWith("big:")), false);
     fs.rmSync(out, { recursive: true, force: true });
+  });
+
+  test("--target both: a later failure still writes the confirmed contract's receipt, so a rerun cannot deploy it twice", async () => {
+    const out = tmpDir("partial");
+    const c = fakeChain();
+    const plans = bothPlans();
+    c.register(plans);
+    const send = c.fakeWallet.sendTransaction;
+    const wallet = { ...c.fakeWallet, sendTransaction: async (tx) => (tx.nonce === 8 ? Promise.reject(new Error("rpc 503")) : send(tx)) };
+    const args = { plans, wallet, provider: c.provider, chainId: 999, outDir: out, fees: FEES, setBigBlocksImpl: c.setBigBlocksImpl,
+      readRoles: rolesFromPlan, sleepImpl: async () => {}, haltFiles: [], forbidden: [DEPLOYER_KEY], log: () => {} };
+    await assert.rejects(executeLiveDeploy(args), /rpc 503/);
+    const v3 = JSON.parse(fs.readFileSync(path.join(out, "deployed_v3_executor.json"), "utf-8"));
+    assert.equal(v3.status, "CONFIRMED");
+    assert.ok(Object.values(v3.verified).every(Boolean));
+    assert.equal(fs.existsSync(path.join(out, "deployed_atom_adapter.json")), false);
+    assert.equal(fs.existsSync(path.join(out, "deploy_v3_and_atom.lock")), false);
+    await assert.rejects(executeLiveDeploy({ ...args, wallet: c.fakeWallet }), /ALREADY_DEPLOYED/);
+    fs.rmSync(out, { recursive: true, force: true });
+  });
+
+  test("a sent but unconfirmed deployment is recorded SENT_UNCONFIRMED and blocks a blind resend", async () => {
+    const out = tmpDir("unconf");
+    const c = fakeChain({ chainId: 1 });
+    const plan = buildV3DeployPlan({ artifact: ARTS.v3, owner: OWNER, operator: OPERATOR, treasury: TREASURY, chainId: 1 });
+    c.register([plan]);
+    const args = { plans: [plan], wallet: c.fakeWallet, provider: { ...c.provider, waitForTransaction: async () => null }, chainId: 1,
+      outDir: out, fees: FEES, readRoles: rolesFromPlan, sleepImpl: async () => {}, haltFiles: [], forbidden: [DEPLOYER_KEY], log: () => {} };
+    await assert.rejects(executeLiveDeploy(args), /DEPLOY_NOT_CONFIRMED/);
+    const r = JSON.parse(fs.readFileSync(path.join(out, "deployed_v3_executor.json"), "utf-8"));
+    assert.equal(r.status, "SENT_UNCONFIRMED");
+    assert.equal(r.txHash, ethers.keccak256(ethers.toUtf8Bytes("tx7")));
+    assert.equal(Object.values(r.verified).some(Boolean), false);
+    await assert.rejects(executeLiveDeploy({ ...args, provider: c.provider }), /ALREADY_DEPLOYED/);
+    assert.equal(c.sent.length, 1);
+    fs.rmSync(out, { recursive: true, force: true });
+  });
+
+  test("sanitizeErrorText strips RPC URL paths / queries and the deployer key", () => {
+    const err = new Error(`bad response (requestUrl="https://rpc.example.com/v1/SECRETAPIKEY123?key=abc", key ${DEPLOYER_KEY} ${DEPLOYER_KEY.slice(2)})`);
+    const msg = sanitizeErrorText(err, [DEPLOYER_KEY]);
+    assert.equal(msg.includes("SECRETAPIKEY123"), false);
+    assert.equal(msg.includes("key=abc"), false);
+    assert.equal(msg.toLowerCase().includes(DEPLOYER_KEY.slice(2)), false);
+    assert.ok(msg.includes("rpc.example.com"));
   });
 
   test("writeReceiptAtomic refuses a document that carries the key", () => {
