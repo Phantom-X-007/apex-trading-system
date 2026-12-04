@@ -76,14 +76,18 @@ const formatMicro = (micro) => {
 // Any run of >= 20 token characters is treated as a possible key / token / hex secret, unless it is a plain identifier:
 // `_`-separated words that are each single-case (lower or UPPER, digits allowed) and at most 16 chars, e.g.
 // `ERR_SOCKET_CONNECTION_TIMEOUT` or `erc4626_donation_SCAN_FAILED`. A `-` inside a long run (UUID-style keys) or a
-// mixed-case / long segment (base64url, hex keys) is never an identifier.
-const LONG_RUN_RE = /[A-Za-z0-9_-]{20,}/g;
+// mixed-case / long segment (base64url, hex keys) is never an identifier. `.` and `:` count as part of a run (a key
+// split by dots or colons is still one run), and a segment of >= 12 hex chars holding both a digit and a letter is a
+// hex key chunk, never a word (`erc4626` stays an identifier: `r` is not hex).
+const LONG_RUN_RE = /[A-Za-z0-9_.:-]{20,}/g;
 const IDENT_SEGMENT_RE = /^(?:[a-z0-9]{1,16}|[A-Z0-9]{1,16})$/;
-const isIdentifierRun = (run) => !run.includes("-") && run.split("_").every((seg) => seg === "" || IDENT_SEGMENT_RE.test(seg));
+const HEX_CHUNK_RE = /^(?=[0-9A-Fa-f]*[0-9])(?=[0-9A-Fa-f]*[A-Fa-f])[0-9A-Fa-f]{12,}$/;
+const isIdentifierRun = (run) =>
+  !run.includes("-") && run.split(/[_.:]/).every((seg) => seg === "" || (IDENT_SEGMENT_RE.test(seg) && !HEX_CHUNK_RE.test(seg)));
 
 /** True when a raw error class could carry a URL, a credential or a token (it is then counted as REDACTED_ERROR_CLASS). */
 export function looksSecret(raw) {
-  const s = String(raw);
+  const s = typeof raw === "string" ? raw : String(raw);
   if (s.length > MAX_ERROR_CLASS_LEN || s.includes("://") || s.includes("@")) return true;
   // runs are checked after the same sanitising the class gets, so `/`-separated pieces cannot hide by being short
   const runs = s.replace(/[^A-Za-z0-9_.:-]/g, "_").match(LONG_RUN_RE) ?? [];
@@ -98,8 +102,9 @@ export function looksSecret(raw) {
 export function errorClass(err, fallback = "Error") {
   try {
     const raw = typeof err === "string" ? err : err?.code ?? err?.name ?? fallback;
-    if (looksSecret(raw)) return REDACTED_ERROR_CLASS;
-    const s = String(raw).replace(/[^A-Za-z0-9_.:-]/g, "_");
+    const text = String(raw); // stringified once: a stateful toString cannot show one value to the check and another to the output
+    if (looksSecret(text)) return REDACTED_ERROR_CLASS;
+    const s = text.replace(/[^A-Za-z0-9_.:-]/g, "_");
     return CLASS_RE.test(s) ? s : "Error";
   } catch {
     return "Error";

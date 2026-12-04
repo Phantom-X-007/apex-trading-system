@@ -174,6 +174,23 @@ describe("counters, errors and latency", () => {
     assert.doesNotMatch(JSON.stringify(b), /alchemy|https|KEY|abcdefghij/);
   });
 
+  it("errorClass redacts keys split by dots, colons or into short single-case words (review #538)", () => {
+    for (const raw of [
+      "aB3dE5gH7jK9mN1pQ3s.T5vX7zQwErTyUiOp", // mixed case split by a dot
+      "4Nd1mBQtrMJVYVfKf2P.Jy9NZUZdTAsp7D4xWLs.4gDB4T", // base58 Solana key split by dots
+      "6f9619ff.8b86.d011.b42d.00cf4fc964ff", // dotted UUID
+      "aB3dE5gH7jK9:aB3dE5gH7jK9:aB3dE5gH7jK9", // colon-split mixed case
+      "0123456789abcdef_0123456789abcdef", // 32-hex split into two single-case 16-char words
+      "0123456789ABCDEF_0123456789ABCDEF",
+    ]) {
+      assert.equal(errorClass(raw), REDACTED_ERROR_CLASS, raw);
+      assert.equal(looksSecret(raw), true, raw);
+    }
+    let calls = 0; // a stateful toString shows one value to the check and another to the output: stringified once
+    const sneaky = { toString: () => (calls++ === 0 ? "SAFE" : "x_https://eth.g.alchemy.com/v2/KEY") };
+    assert.doesNotMatch(errorClass({ code: sneaky }), /https|alchemy|KEY/);
+  });
+
   it("errorClass keeps plain codes, names and bot labels", () => {
     for (const ok of [
       "ECONNREFUSED", "ERR_SOCKET_CONNECTION_TIMEOUT", "UND_ERR_CONNECT_TIMEOUT", "TELEMETRY_WRITE_FAILED",
