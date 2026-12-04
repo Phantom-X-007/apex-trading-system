@@ -47,6 +47,16 @@ POOL, NPM, TOKEN7 = B5.POOL, B5.NPM, B5.TOKEN
 CAP = 10 ** 30                                              # the owner's book-sized approval cap (test figure)
 CFG = {"forbidden_addresses": ["0x" + "ee" * 20]}           # Intafaced's builder-fee address stand-in
 TARGETS = {"pools": (POOL,), "position_managers": (NPM,), "tokens": (TOKEN7,)}
+_REAL_SIGNED_ARM = getattr(WR, "signed_arm_present", None)                    # before the autouse stand-in below replaces it
+
+
+@pytest.fixture(autouse=True)
+def signed_arm(monkeypatch):
+    """The repo's state/mainnet/ARMED is absent (mainnet ships disarmed), so every send-capable builder would refuse with
+    MAINNET_SIGNED_ARM_REQUIRED; these tests stand in a signed ARMED on this host. The gate itself is tested below with this off."""
+    state = {"armed": True}
+    monkeypatch.setattr(WR, "signed_arm_present", lambda: state["armed"], raising=False)
+    return state
 
 
 @pytest.fixture()
@@ -525,8 +535,14 @@ def test_stage7_deleverage_stays_lookup_first_when_the_chain_does_not_prove_expi
         rpc.nonce = 12
     else:
         rpc.found = set(r1.transport_result["tx_hashes"])
+    wire = list(relay._poster.calls)
     r2 = WR.stage7_deleverage(ex, tele, B5.deleverage_plan(window=B5._blk(2)))
-    assert r2.status != relay_mod.STATE_SENT and "DUPLICATE" in (r2.status + "".join(r2.reasons))
+    assert r2.status != relay_mod.STATE_SENT
+    expect = {"wrong_chain": "CHAIN_PROBE_NONCE_UNAVAILABLE",          # no confirmed nonce for THIS chain: refused, lookup first
+              "nonce_spent": "PLAN_NONCE_NOT_CONFIRMED",               # attempt 0 landed (nonce moved): a stale plan is never sent
+              "receipt_found": "DUPLICATE"}[mode]                      # same key: the executor's own lookup-first
+    assert expect in (r2.status + "".join(r2.reasons)) and ex.halted()
+    assert relay._poster.calls == wire                                 # nothing new left the process
 
 
 def test_a_caller_key_alone_is_what_the_executor_refuses(tmp_path, pub):
@@ -534,6 +550,199 @@ def test_a_caller_key_alone_is_what_the_executor_refuses(tmp_path, pub):
     tele = X.HealthTelemetry("aave_v3", POOL, D("1.21"), B5.NOW)
     assert ex.check_and_deleverage(tele, B5.deleverage_plan(intent_key="")).status == "DELEVERAGE_INTENT_KEY_REQUIRED"
     assert WR.stage7_deleverage(ex, tele, B5.deleverage_plan(intent_key="")).status == relay_mod.STATE_SENT
+
+
+# ----------------------------------------------------------------------------------------------- #548 review P1-1: confirmed nonce
+def test_p1_1_a_plan_past_an_in_flight_attempt_is_refused_under_the_same_key_and_the_expired_retry_reuses_it(tmp_path, pub):
+    """The runner counts in-flight txs: attempt 0 holds nonces 10, 11 (pending), the next tick's plan arrives at 12, 13. Keyed by the
+    plan's own nonces that would be a NEW key with no journal history and both bundles could land. Keyed by the chain's confirmed
+    nonce (still 10) it is the same key, and the plan is refused before anything is signed."""
+    rpc = ChainRpc(head=B5.WINDOW.target_block, nonce=10)
+    ex, rail, relay = _stage7(tmp_path, rpc=rpc, env=LIVE, relay_env=LIVE)
+    tele = X.HealthTelemetry("aave_v3", POOL, D("1.21"), B5.NOW)
+    key = WR.deleverage_intent_key(1, B5.SENDER, "aave_v3", POOL, 10)
+    r0 = WR.stage7_deleverage(ex, tele, B5.deleverage_plan())
+    assert r0.status == relay_mod.STATE_SENT and r0.decision.intent["intent_key"] == key and r0.transport_result["nonces"] == [10, 11]
+    wire = list(relay._poster.calls)
+    ahead = (B5.approve(2500 * 10 ** 6, nonce=12), B5.tx(data=B5.repay_data(), nonce=13))
+    r1 = WR.stage7_deleverage(ex, tele, B5.deleverage_plan(txs=ahead, window=B5._blk(1)))
+    assert r1.status == "PLAN_NONCE_NOT_CONFIRMED" and "LOOKUP_FIRST" in r1.reasons
+    assert r1.transport_result["intent_key"] == key and r1.transport_result["confirmed_nonce"] == 10   # the same key, not a new one
+    assert r1.transport_result["plan_nonce"] == 12 and relay._poster.calls == wire and ex.halted()
+    # the same nonces again while attempt 0 is unexpired: the same key, the executor answers lookup-first
+    r2 = WR.stage7_deleverage(ex, tele, B5.deleverage_plan(window=B5._blk(1)))
+    assert r2.status != relay_mod.STATE_SENT and "DUPLICATE" in (r2.status + "".join(r2.reasons)) and relay._poster.calls == wire
+    # attempt 0 expires per #568 (head past target + confirmations, nonce unspent, no receipt): the plan at 12, 13 is still refused,
+    # and the retry at 10, 11 goes under the same key (attempt 1), pinned to attempt 0's slots
+    rpc.head = B5.WINDOW.target_block + X.EXPIRY_CONFIRMATIONS
+    assert WR.stage7_deleverage(ex, tele, B5.deleverage_plan(txs=ahead, window=B5._blk(2))).status == "PLAN_NONCE_NOT_CONFIRMED"
+    r3 = WR.stage7_deleverage(ex, tele, B5.deleverage_plan(window=B5._blk(2)))
+    assert r3.status == relay_mod.STATE_SENT and r3.decision.intent["intent_key"] == key + ".r1"
+    assert r3.transport_result["nonces"] == [10, 11]
+
+
+@pytest.mark.parametrize("probe_case", ["raises", "malformed", "other_address", "not_at_head", "no_probe_on_executor"])
+def test_p1_1_no_confirmed_nonce_is_refused_never_a_fallback_to_the_plan_nonces(tmp_path, pub, probe_case):
+    rpc = ChainRpc(head=B5.WINDOW.target_block, nonce=10)
+    ex, rail, relay = _stage7(tmp_path, rpc=rpc, env=LIVE)
+    good = ex._chain_probe
+
+    def probe(req):
+        ans = dict(good(req))
+        if probe_case == "raises":
+            raise ConnectionError("rpc down")
+        if probe_case == "malformed":
+            ans["nonce"] = "10"
+        elif probe_case == "other_address":
+            ans["address"] = USER
+        elif probe_case == "not_at_head":
+            ans["read_block"] = ans["head_block"] - 1
+        return ans
+    ex._chain_probe = None if probe_case == "no_probe_on_executor" else probe
+    wire = list(relay._poster.calls)
+    r = WR.stage7_deleverage(ex, X.HealthTelemetry("aave_v3", POOL, D("1.21"), B5.NOW), B5.deleverage_plan())
+    assert r.status == "CHAIN_PROBE_NONCE_UNAVAILABLE" and r.transport_result["intent_key"] is None
+    assert relay._poster.calls == wire and ex.halted() and "HF_BELOW_EMERGENCY_FLOOR" in r.triggered_by
+    # healthy telemetry never reads the chain: the executor's own NO_ACTION
+    assert WR.stage7_deleverage(ex, X.HealthTelemetry("aave_v3", POOL, D("1.90"), B5.NOW), B5.deleverage_plan()).status == "NO_ACTION"
+
+
+# ----------------------------------------------------------------------------------------------- #548 review P1-2: per-protocol shapes
+MORPHO, HLEND, PENDLE, HLP = "0x" + "a7" * 20, "0x" + "a8" * 20, "0x" + "a9" * 20, "0x" + "aa" * 20
+
+
+def rail7p(tmp_path, pins):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    return B5.defi.DefiYieldClmmRail(tmp_path / "defi.json", env={"APEX_DEFI_CLMM_LIVE_ARMED": "1"}, halt_path=tmp_path / "GLOBAL_HALT",
+                                     max_action_notional_usd=D("100000"), clock_ms=B5.Clock(), contract_allowlist=pins)
+
+
+def morpho_repay_data(pool_token=TOKEN7, assets=2500 * 10 ** 6, on_behalf=None):
+    w = B5._word
+    params = w(pool_token) + w(pool_token) + w("0x" + "0d" * 20) + w("0x" + "0e" * 20) + w(86 * 10 ** 16)
+    return relay_mod.SEL_MORPHO_REPAY + params + w(assets) + w(0) + w(on_behalf or B5.SENDER) + w(9 * 32) + w(0)
+
+
+def test_p1_2_morpho_blue_gets_morpho_calls_and_its_deleverage_signs_and_sends(tmp_path, pub):
+    rail = rail7p(tmp_path, {"morpho_blue": [MORPHO]})
+    kw = WR.stage7_signer_kwargs(rail, tokens=[TOKEN7], max_approval_amount=CAP)
+    assert kw["allowed_calls"] == {MORPHO: sorted([relay_mod.SEL_MORPHO_REPAY, relay_mod.SEL_MORPHO_WITHDRAW_COLLATERAL]), TOKEN7: [X.SEL_APPROVE]}
+    assert WR.SEL_REPAY not in kw["allowed_calls"][MORPHO] and kw["approval_spenders"] == [MORPHO]
+    rpc = ChainRpc(head=B5.WINDOW.target_block, nonce=10)
+    ex, _, relay = _stage7(tmp_path, rail=rail, rpc=rpc, env=LIVE,
+                           signer=WR.Stage7TxSigner(LS.EvmEip1559Signer(B5.SENDER_KEY, 1, **kw)))
+    approve = B5.tx(data=X.SEL_APPROVE + "00" * 12 + MORPHO[2:] + format(2500 * 10 ** 6, "064x"), to=TOKEN7, nonce=10)
+    plan = B5.deleverage_plan(txs=(approve, B5.tx(data=morpho_repay_data(), to=MORPHO, nonce=11)))
+    r = WR.stage7_deleverage(ex, X.HealthTelemetry("morpho_blue", MORPHO, D("1.21"), B5.NOW), plan)
+    assert r.status == relay_mod.STATE_SENT, r                       # signed (Morpho calls allowed) and proven by the relay
+    # a signer bound to the old Aave-shaped calls for a Morpho pool is refused at BUILD, never at signing in an emergency
+    aave_shaped = _policy(rail, allowed_calls={TOKEN7: [X.SEL_APPROVE], MORPHO: [WR.SEL_REPAY, WR.SEL_WITHDRAW]})
+    with pytest.raises(WR.WiringRefused, match="STAGE7_SIGNER_DELEVERAGE_CALLS_MISSING"):
+        _stage7(tmp_path / "old", rail=rail7p(tmp_path / "old", {"morpho_blue": [MORPHO]}), signer=signer7(rail, **aave_shaped))
+
+
+def test_p1_2_hyperlend_gets_aave_calls_and_a_mixed_book_gets_each_protocols_own(tmp_path, pub):
+    rail = rail7p(tmp_path, {"hyperlend": [HLEND], "morpho_blue": [MORPHO], "aave_v3": [POOL], "hyperswap_v3": [NPM]})
+    kw = WR.stage7_signer_kwargs(rail, tokens=[TOKEN7], max_approval_amount=CAP)
+    assert kw["allowed_calls"] == {HLEND: [WR.SEL_REPAY, WR.SEL_WITHDRAW], POOL: [WR.SEL_REPAY, WR.SEL_WITHDRAW],
+                                   MORPHO: sorted([relay_mod.SEL_MORPHO_REPAY, relay_mod.SEL_MORPHO_WITHDRAW_COLLATERAL]),
+                                   NPM: sorted([X.SEL_DECREASE_LIQUIDITY, X.SEL_COLLECT]), TOKEN7: [X.SEL_APPROVE]}
+    assert kw["approval_spenders"] == sorted([HLEND, MORPHO, POOL, NPM])
+    assert WR.stage7_reduction_targets(rail, [TOKEN7]) == {"pools": tuple(sorted([HLEND, MORPHO, POOL])), "position_managers": (NPM,),
+                                                           "tokens": (TOKEN7,)}
+    ex, _, _ = _stage7(tmp_path, rail=rail, signer=WR.Stage7TxSigner(LS.EvmEip1559Signer(B5.SENDER_KEY, 1, **kw)))
+    assert ex.signer_address == B5.SENDER.lower()
+
+
+@pytest.mark.parametrize("proto, addr", [("pendle", PENDLE), ("hlp_vault", HLP)])
+def test_p1_2_pendle_and_hlp_vault_are_not_reduction_targets_and_refuse_the_build_without_an_owner_shape(tmp_path, pub, proto, addr):
+    rail = rail7p(tmp_path, {"aave_v3": [POOL], proto: [addr]})
+    for build in (lambda: WR.stage7_reduction_targets(rail, [TOKEN7]),
+                  lambda: WR.stage7_signer_kwargs(rail, tokens=[TOKEN7], max_approval_amount=CAP),
+                  lambda: WR.build_stage7_relay(rail, tokens=[TOKEN7], env=LIVE, **relay_kw()),
+                  lambda: WR.build_evm_fanout(rail, tokens=[TOKEN7], env=LIVE, root=tmp_path, **fanout_kw())):
+        with pytest.raises(WR.WiringRefused) as e:
+            build()
+        assert e.value.code == "STAGE7_PROTOCOL_NOT_REDUCIBLE" and proto in str(e.value)
+    with pytest.raises(WR.WiringRefused, match="STAGE7_PROTOCOL_NOT_REDUCIBLE"):
+        _stage7(tmp_path, rail=rail, relay=B5.make_relay(B5.FakeRelay()), signer=B5.Signer())
+    assert isinstance(rail.transport, B5.defi.DisarmedNoopTransport)
+    # the owner's explicit proven shape: on the signer (and a spender), on the relay's reduction_allowlist, never a relay "pool"
+    sel = "0x12345678"
+    shapes = {proto: [sel]}
+    t = WR.stage7_reduction_targets(rail, [TOKEN7], reduction_shapes=shapes)
+    assert t["pools"] == (POOL,) and addr not in t["pools"] + t["position_managers"]
+    kw = WR.stage7_signer_kwargs(rail, tokens=[TOKEN7], max_approval_amount=CAP, reduction_shapes=shapes)
+    assert kw["allowed_calls"][addr] == [sel] and addr in kw["approval_spenders"]
+    relay = WR.build_stage7_relay(rail, tokens=[TOKEN7], env=RELAY_ARMED, reduction_shapes=shapes, **relay_kw())
+    assert (addr, sel) in relay.reduction_allowlist and addr not in relay.reduction_targets["pools"]
+    signer = WR.Stage7TxSigner(LS.EvmEip1559Signer(B5.SENDER_KEY, 1, **kw))
+    with pytest.raises(WR.WiringRefused, match="RELAY_OWNER_REDUCTION_SHAPE_MISSING"):        # a relay that cannot prove it
+        _stage7(tmp_path / "m", rail=rail, signer=signer, reduction_shapes=shapes,
+                relay=relay_mod.EvmPrivateRelayTransport(env=RELAY_ARMED, reduction_targets=t, **relay_kw()))
+    for bad, code in [({"aave_v3": [sel]}, "STAGE7_REDUCTION_SHAPE_BUILT_IN"), ({proto: [WR.SEL_REPAY]}, "STAGE7_REDUCTION_SHAPES_INVALID"),
+                      ({proto: sel}, "STAGE7_REDUCTION_SHAPES_INVALID"), ({proto: []}, "STAGE7_REDUCTION_SHAPES_INVALID"),
+                      ({"meteora_dlmm": [sel]}, "STAGE7_REDUCTION_SHAPES_INVALID")]:
+        with pytest.raises(WR.WiringRefused) as e:
+            WR.stage7_reduction_targets(rail, [TOKEN7], reduction_shapes=bad)
+        assert e.value.code == code
+
+
+# ----------------------------------------------------------------------------------------------- #548 review owner notes
+def test_fleet_state_dir_override_must_be_absolute(tmp_path):
+    assert WR.fleet_state_dir(tmp_path, {F.FLEET_DIR_ENV: str(tmp_path / "x")}) == tmp_path / "x"
+    for rel in ("state/mainnet_fleet", "fleet", "./x"):
+        with pytest.raises(WR.WiringRefused, match="FLEET_STATE_DIR_NOT_ABSOLUTE"):
+            WR.build_fleet_reconciler([], root=tmp_path, env={F.FLEET_DIR_ENV: rel})
+    assert WR.status_paths(tmp_path, env={})["fleet_reconcile"] == tmp_path / "state" / "mainnet_fleet"
+
+
+def test_signed_arm_gate_refuses_every_send_capable_builder_unless_reductions_only(tmp_path, pub, signed_arm):
+    signed_arm["armed"] = False
+    rail = rail7_(tmp_path)
+    builds = {
+        "relay": lambda env=RELAY_ARMED, **k: WR.build_stage7_relay(rail, tokens=[TOKEN7], env=env, **k, **relay_kw()),
+        "fanout": lambda env=LIVE, **k: WR.build_evm_fanout(rail, tokens=[TOKEN7], env=env, root=tmp_path, **k, **fanout_kw()),
+        "deribit": lambda env=LIVE, **k: WR.build_deribit_vol_executor(None, None, None, hl_transport=None, env=env, root=tmp_path, **k),
+        "prediction": lambda env=LIVE, **k: WR.build_prediction_arb_executor(None, None, None, env=env, root=tmp_path, **k),
+        "stage7": lambda env=LIVE, **k: WR.build_defi_clmm_executor(rail, None, tx_signer=None, eth_call_simulator=None,
+                                                                    chain_probe=None, tokens=[TOKEN7], max_approval_amount=CAP,
+                                                                    env=env, **k),
+    }
+    for name, build in builds.items():
+        with pytest.raises(WR.WiringRefused, match="MAINNET_SIGNED_ARM_REQUIRED"):
+            build()
+        assert build(env={}) is None                                                           # not a live mode: nothing built
+        with pytest.raises(WR.WiringRefused, match="REQUIRE_SIGNED_ARM_NOT_BOOL"):
+            build(require_signed_arm="no")
+        with pytest.raises(WR.WiringRefused, match="REDUCTIONS_ONLY_NOT_BOOL"):
+            build(reductions_only=1)
+    assert WR.build_stage7_relay(rail, tokens=[TOKEN7], env=RELAY_ARMED, require_signed_arm=False, **relay_kw()).armed
+    # reductions_only: built without the signed ARMED, every opening flag hidden (executor and relay disarmed), the deleverage still goes
+    full = {**RELAY_ARMED, X.STAGE7_ARM_ENV: "1"}
+    relay = WR.build_stage7_relay(rail, tokens=[TOKEN7], env=full, reductions_only=True, **relay_kw())
+    assert not relay.armed and isinstance(relay._env, WR.ReductionsOnlyEnv) and relay._env.get("APEX_MAINNET_MODE") == LIVE["APEX_MAINNET_MODE"]
+    assert set(WR.OPENING_ARM_ENVS).isdisjoint(relay._env) and relay._env.get(X.STAGE7_ARM_ENV) is None
+    ex, _, _ = _stage7(tmp_path, rail=rail, relay=relay, env=full, reductions_only=True)
+    assert not ex.armed()
+    r = ex.execute_open(B5.supply_req(), [B5.tx()], B5.WINDOW)
+    assert r.status == "REFUSED" and any(x.startswith("EXECUTOR_DISARMED") for x in r.reasons)
+    assert WR.stage7_deleverage(ex, X.HealthTelemetry("aave_v3", POOL, D("1.21"), B5.NOW), B5.deleverage_plan()).status == relay_mod.STATE_SENT
+
+
+def test_signed_arm_present_reads_the_signed_record_on_this_host(monkeypatch):
+    import apex.live.mainnet as MN
+    for rec, elsewhere, want in [(None, None, False), ({"host": "other-box"}, "other-box", False), ({"host": HOST}, None, True),
+                                 ("not-a-dict", None, False)]:
+        monkeypatch.setattr(MN, "armed", lambda rec=rec: rec)
+        monkeypatch.setattr(MN, "armed_elsewhere", lambda r=None, elsewhere=elsewhere: elsewhere)
+        assert _REAL_SIGNED_ARM() is want
+
+    def boom():
+        raise OSError("unreadable")
+    monkeypatch.setattr(MN, "armed", boom)
+    assert _REAL_SIGNED_ARM() is False
+    assert WR.live_mode({}) is False and _REAL_SIGNED_ARM is not WR.signed_arm_present      # the autouse stand-in is in place
 
 
 def test_stage7_rebalance_gets_exact_expected_amounts_and_unknown_is_refused_by_the_executor(tmp_path, pub):
