@@ -21,6 +21,7 @@ import pandas as pd
 
 from apex.tape_io import hour_path, read_path
 
+from . import holdout_guard as HG
 from .backtest.metrics import sharpe
 from .hl_data import _candles, _funding, post
 from .hl_edge import TARGET_VOL, _show, balanced, report
@@ -31,6 +32,9 @@ ROOT = Path("data/hl/xyz")
 DEXES = ("xyz", "io", "para")          # the only builder dexes with volume on 2026-11-06
 OPENED = Path("reports/hl_xyz_holdouts_opened.txt")
 DEV_END, HOLD_START, HOLD_END = "2026-06-30", "2026-07-01", "2026-11-06"
+# The same dates are apex.holdout_guard's `xyz_holdout` window: every opening below records it (open_once(..., windows=...)), and a
+# development slice is checked against it, so only a recorded opening reads those rows.
+HOLDOUT_WINDOW = "xyz_holdout"
 DEV_SHARPE, HOLD_SHARPE = 0.75, 0.5
 GROWTH_TAKER_BP, STANDARD_TAKER_BP = 0.9, 9.0
 MIN_USD = 1e6                          # trailing 30-day median daily volume
@@ -656,7 +660,9 @@ def survives(base: float, late: float, double: float) -> bool:
 
 
 def _slice(r: pd.Series, holdout: bool) -> pd.Series:
-    return r[HOLD_START:HOLD_END] if holdout else r[:DEV_END]
+    if holdout:
+        return r[HOLD_START:HOLD_END]
+    return HG.guard_frame(r[:DEV_END], "hl_xyz_development", dataset="hl/xyz")
 
 
 def tests(d: Dict[str, object]) -> Dict[str, dict]:
@@ -714,7 +720,7 @@ def run(open_holdout: Optional[str] = None) -> Dict[str, bool]:
     if open_holdout:
         if not out.get(open_holdout):
             raise SystemExit(f"{open_holdout} did not pass development, so its holdout stays locked")
-        open_once(open_holdout, OPENED, __file__)
+        open_once(open_holdout, OPENED, __file__, windows=(HOLDOUT_WINDOW,))
         _judge(open_holdout, t[open_holdout], True)
     return out
 
@@ -766,7 +772,7 @@ def run_more(open_holdout: Optional[str] = None) -> None:
     if open_holdout == "premium_fade":
         if not ok:
             raise SystemExit("premium_fade did not pass development, so its holdout stays locked")
-        open_once("premium_fade", OPENED, __file__)
+        open_once("premium_fade", OPENED, __file__, windows=(HOLDOUT_WINDOW,))
         _judge("premium_fade", t, True)
     a, b = weekend_fade(d)[0], weekend_fade(d, skip_holidays=True)[0]
     _show("weekend_fade", report(a[a.index <= HOLD_END], weekend_fade(d)[1]))

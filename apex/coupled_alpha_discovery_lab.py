@@ -76,6 +76,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from apex import holdout_guard as HG
 from apex.ensemble.frontier_meta_ensemble import compute_hrp_weights
 from apex.features.frontier_feature_store import (
     _assert_viewer_safe,
@@ -113,6 +114,9 @@ OOS_START: pd.Timestamp = pd.Timestamp("2024-01-01")
 DEV_END: pd.Timestamp = pd.Timestamp("2024-12-31 23:59:59")
 HOLDOUT_FROM: str = "2025-01-01"
 FORBIDDEN_PATH_PARTS: frozenset = frozenset({"m1_oos", "y2026", "mainnet", "testnet", ".git"})
+# Every read is also checked against the sealed DATE windows (apex/holdout_guard.py). The development cut above sits before each
+# window, so the check never fires on the registered design; a cut moved into a window raises instead of reading it.
+HOLDOUT_GUARD_PURPOSE: str = "coupled_alpha_discovery_lab"
 
 # ---------------------------------------------------------------------------
 # Costs (Hyperliquid) & pass bar
@@ -339,8 +343,10 @@ def _read_pre_holdout(
     counter: _LoadCounter,
     *,
     columns: Optional[Sequence[str]] = None,
+    purpose: str = HOLDOUT_GUARD_PURPOSE,
 ) -> Optional[pd.DataFrame]:
-    """The ONLY parquet read in this module: refuses sealed parts, drops every row after 2024-12-31 23:59:59."""
+    """The ONLY parquet read in this module: refuses sealed parts, drops every row after 2024-12-31 23:59:59, then checks what is left
+    against the sealed date windows under ``purpose`` (the reading module)."""
     for seg in rel:
         for part in str(seg).replace("\\", "/").split("/"):
             if part.lower() in FORBIDDEN_PATH_PARTS or part == "..":
@@ -366,7 +372,7 @@ def _read_pre_holdout(
     df = df.loc[~df.index.duplicated(keep="last")]
     if len(df) and df.index.max() > DEV_END:  # pragma: no cover - defensive
         raise CoupledLabInputError("holdout row survived the read choke point")
-    return df
+    return HG.guard_read(df, purpose, path, root=base)
 
 
 def _asof_lagged(raw: np.ndarray, *, limit: int) -> np.ndarray:

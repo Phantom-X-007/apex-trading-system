@@ -52,7 +52,8 @@ SEALED_WINDOWS: Tuple[SealedWindow, ...] = (
     SealedWindow(
         "hl_native_holdout", ("hl/d1", "funding/hyperliquid_"), "2025-07-01", "2026-09-30",
         "docs/HL_EDGE.md cluster 38 'Locked holdout 2025-07-01 to 2026-04-03' and later HL clusters 'holdout 2025-07-01 to 2026-09-30'; "
-        "apex/hl_edge.py HOLDOUT_START / BULK_END; GROUND_TRUTH section 5. End = the latest registered end (union of the clusters)",
+        "apex/hl_edge.py HOLDOUT_START / BULK_END; GROUND_TRUTH section 5. End = 2026-09-30, the end most HL clusters "
+        "registered; cluster 52 runs to the latest close and cluster 269 to 2026-10-31 (AMBIGUOUS_WINDOWS: the owner settles the end)",
     ),
     SealedWindow(
         "binance_858_holdout", ("universe", "funding/binance_"), "2025-01-01", "2026-09-30",
@@ -68,10 +69,24 @@ SEALED_WINDOWS: Tuple[SealedWindow, ...] = (
 # Seen in the repo but not registrable without guessing a scope or an end: listed for the owner, never enforced here.
 AMBIGUOUS_WINDOWS: Tuple[Dict[str, str], ...] = (
     {"window": "frontier SEALED_FROM 2026-09-01", "source": "apex/frontiers/common.py:39, apex/features/frontier_feature_store.py:74, "
-     "apex/missed_frontiers_f01_f08_engine.py:63, apex/data_catalog.py:411", "why": "no dataset scope and no end day are stated"},
-    {"window": "HL_EDGE 141 2024-01-01 to the end of data/lab/y2026 on data/lab/build + y2026", "source": "apex/shock_cross.py:9, "
-     "apex/buy_the_breakers.py:8", "why": "a per-registration holdout: data/lab/build (2024-25) is the development set of every other lab "
-     "study, so a global window would seal development data"},
+     "apex/missed_frontiers_f01_f08_engine.py:63, apex/data_catalog.py:411; docs/pending/WAVE40B_EIGHT_FRONTIERS_F01_F08_PROPOSAL.md:31 "
+     "(F02/F04 study window to 2026-08-31 on data/m1, data/depth and the BTC/ETH H1 files; '2026-09-01 onward ... never read')",
+     "why": "stated only in a pending proposal (no HL_EDGE registration) and with no end day; the 2026-09-01..2026-11-22 end seen for the "
+     "Shizu lab is in an archived handoff only (docs/archive/AGENT_HANDOFF_2026-11-12_to_25.md:1185), not a registration"},
+    {"window": "hl_native_holdout end 2026-09-30", "source": "docs/HL_EDGE.md:50 and :185 (clusters 38, 47-49: to 2026-04-03), :1026, "
+     ":1105, :3850, :5849 (to 2026-09-30), :3257 (cluster 269 hl_inflow: to 2026-10-31), :323 (cluster 52 hype_flow: 'to the latest close')",
+     "why": "the registered end is not one date: the union of the registrations is open-ended (cluster 52), not 2026-09-30. Extending the "
+     "window seals the hl/d1 rows after 2026-09-30 that the cherry-pick allocator reads for PAXG, so it is the owner's call"},
+)
+
+# Holdouts that the registration text settles as belonging to ONE registration, not to a dataset: never a firm-wide window here (a
+# global window would seal other studies' development data). Each is guarded by its study's own opening record.
+REGISTRATION_SCOPED_HOLDOUTS: Tuple[Dict[str, str], ...] = (
+    {"holdout": "HL_EDGE 141 shock_cross_section: 2024-01-01 to the end of data/lab/y2026, on data/lab/build + data/lab/y2026",
+     "source": "docs/HL_EDGE.md section 141 'The holdout (2024-01-01 to the end of `data/lab/y2026`, `data/lab/build` and `y2026`, opened "
+     "once)' and 'Holdout data (clarification). data/lab/build and data/lab/y2026 joined per coin; the period ends at their last bar'",
+     "guard": "apex/shock_cross.py OPENED = reports/shock_cross_holdout_opened.txt (refuses a second opening); the y2026 part is also "
+     "the firm-wide lab_y2026 window. data/lab/build is the development set of every other lab study, so it stays unsealed"},
 )
 
 # open_once records written before windows were recorded (they name a purpose only). Mapped only where the study's own code states the
@@ -103,6 +118,29 @@ def windows_for(dataset: str) -> Tuple[SealedWindow, ...]:
                 out.append(w)
                 break
     return tuple(out)
+
+
+def dataset_of(path: Any, root: Any = None) -> str:
+    """The dataset name of a file a reader opened: its path relative to ``root`` (the data folder the reader was given) when it lies
+    under it, else what follows the last ``data/``. When neither names a sealed folder, the longest tail of the path that does is used,
+    so a lake copied to a folder not called ``data`` (a fixture, a mirror) is still recognised. Over-matching only refuses more."""
+    p = Path(str(path))
+    if root is not None:
+        try:
+            rel = p.resolve().relative_to(Path(str(root)).resolve()).as_posix()
+            if windows_for(rel):
+                return rel
+        except (OSError, ValueError):
+            pass
+    d = _norm_dataset(str(p))
+    if windows_for(d):
+        return d
+    parts = d.split("/")
+    for i in range(1, len(parts)):
+        tail = "/".join(parts[i:])
+        if windows_for(tail):
+            return tail
+    return d
 
 
 def _days(index: Iterable[Any]) -> pd.Series:
@@ -196,6 +234,17 @@ def assert_no_holdout_rows(index: Iterable[Any], purpose: str, *, dataset: str, 
 def guard_frame(df: Any, purpose: str, *, dataset: str, records: Optional[Path] = None) -> Any:
     """``assert_no_holdout_rows`` on ``df.index``; returns ``df`` unchanged when it passes."""
     assert_no_holdout_rows(df.index, purpose, dataset=dataset, records=records)
+    return df
+
+
+def guard_read(df: Any, purpose: str, path: Any, *, root: Any = None, index: Any = None, records: Optional[Path] = None) -> Any:
+    """``guard_frame`` for a frame just read from ``path`` (dataset ``dataset_of(path, root)``); ``index`` overrides ``df.index`` when the
+    time is a column. A file no window seals costs nothing. Returns ``df`` unchanged when it passes."""
+    if not purpose or not isinstance(purpose, str):
+        raise ValueError("purpose must name the registration (the open_once name) or the reader")
+    ds = dataset_of(path, root)
+    if windows_for(ds) and len(df):
+        assert_no_holdout_rows(df.index if index is None else index, purpose, dataset=ds, records=records)
     return df
 
 

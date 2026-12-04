@@ -52,6 +52,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from apex import holdout_guard as HG
 from apex.trials import REGISTRY_TRIALS
 
 # ---------------------------------------------------------------------------
@@ -69,6 +70,9 @@ PILLAR_ID: str = "P14"
 STUDY_START: pd.Timestamp = pd.Timestamp("2023-06-13")
 DEV_END: pd.Timestamp = pd.Timestamp("2025-06-30")
 SEALED_FROM: str = "2025-07-01"
+# Every read is also checked against the sealed DATE windows (apex/holdout_guard.py). The development cut above sits before each
+# window, so the check never fires on the registered design; a cut moved into a window raises instead of reading it.
+HOLDOUT_GUARD_PURPOSE: str = "hl_tradable_kalman_statarb"
 OOS_BOUNDARY: pd.Timestamp = pd.Timestamp("2024-07-01")   # chronological stability split inside the development window
 MIN_STATS_DAYS: int = 250                                  # fewer days than this: trades are counted, no Sharpe is claimed
 
@@ -969,7 +973,8 @@ def load_hl_dev_panel(data: Path, coins: Sequence[str]) -> Optional[Dict[str, An
         p = data / "hl" / "d1" / f"{c}.parquet"
         try:
             if p.is_file() and c in vol.columns:
-                closes[c] = _clip_series(pd.read_parquet(p, columns=["c"])["c"].astype("float64")).reindex(idx)
+                closes[c] = HG.guard_read(_clip_series(pd.read_parquet(p, columns=["c"])["c"].astype("float64")), HOLDOUT_GUARD_PURPOSE,
+                                          p, root=data).reindex(idx)
         except (OSError, ValueError, KeyError):
             continue
     if not closes:

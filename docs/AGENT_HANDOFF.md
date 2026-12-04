@@ -95,4 +95,5 @@
    - Desk-book wide-window books (register in `docs/HL_EDGE.md` if wanted): `docs/pending/W62_DESK_BOOKS_WIDE_WINDOW.md`.
    - O4 alert writer arming (`APEX_O4_ALERT_WRITER_ARM`) and `APEX_MANIPULATION_ALERT_PATH` per runner.
    - Lane B over-caution proposals (exit band, testnet escalation default, day-loss latch): `docs/pending/W62_OPS_LANE_B_FOLLOWUPS.md`.
+   - Holdout guard remainder (W63, `docs/pending/W62_HOLDOUT_GUARD_REMAINING.md`): 7 more readers behind `apex/holdout_guard` (assert-only, output-identical), 15 not readers, 4 forward by design, 44 files (47 rows) left for owner rulings. Owner settles the `hl_native_holdout` end (cluster 52 runs "to the latest close", 269 to 2026-10-31), the frontier `SEALED_FROM` scope, and `master_fund_compound_study`.
    - Carried from Wave 61: confirm `FANOUT_RECORD_STALE_S = 600`; register H6 / merged O2 cluster / R2 if wanted; hosts + read-only RPC for the 24h Stage 1 soak; Pyth Hermes API key; Felix profit model still rank-only (`mev_bot/v3` edit needs consent).
