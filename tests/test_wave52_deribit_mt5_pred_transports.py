@@ -678,7 +678,10 @@ def test_polymarket_index_symlink_refused(tmp_path, monkeypatch):
     assert _reason(e) == "SYMLINK_REFUSED"
 
 
-def test_polymarket_unresolved_and_damaged_index_fail_closed(tmp_path):
+def test_polymarket_unresolved_and_damaged_index_fail_closed(tmp_path, monkeypatch):
+    local_hash = T._poly_local_order_hash
+    monkeypatch.setattr(T, "_poly_local_order_hash", lambda order, neg_risk: None)   # no order hash at all (W62 A-13 computes one)
+
     def boom(req):
         if req.method == "POST":
             raise ConnectionResetError("peer reset")
@@ -690,6 +693,7 @@ def test_polymarket_unresolved_and_damaged_index_fail_closed(tmp_path):
     with pytest.raises(T.LookupUnresolved):                            # no order id known: never "not there"
         t.lookup(PM_CLOID)
     assert t.send(pm_open())["status"] == "SEND_UNRESOLVED"
+    monkeypatch.setattr(T, "_poly_local_order_hash", local_hash)
     t2, _v2, _h2 = pm_transport(tmp_path / "second", venue=boom)
     with pytest.raises(T.TransportError):
         t2.send(pm_open())
@@ -1340,7 +1344,8 @@ def test_module_flags_imports_and_live_boundary():
         top = mod.split(".")[0]
         assert mod not in forbidden and top not in forbidden - {"urllib"}, mod
         assert top == "apex" or top in sys.stdlib_module_names, mod
-    assert {m for m in imported if m.startswith("apex")} == {"apex"}
+    # apex.fsutil, plus the signer module's pure EIP-712 order hash, imported lazily when a signer returns none (W62 A-13)
+    assert {m for m in imported if m.startswith("apex")} == {"apex", "apex.live.live_signers"}
     assert "urllib.parse" in imported and not any(m.startswith("urllib.") and m != "urllib.parse" for m in imported)
     from tests.test_live_reachability import compute_live_reachable
     assert "apex/live/deribit_mt5_pred_transports.py" not in compute_live_reachable(ROOT)
