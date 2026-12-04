@@ -66,6 +66,7 @@ FAILURE MODES
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
@@ -289,6 +290,9 @@ _CUSTOMER_EXACT_KEYS: FrozenSet[str] = frozenset({
 _MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
 _DERIBIT_RE = re.compile(r"(BTC|ETH)-([1-9]|[12][0-9]|3[01])(" + "|".join(_MONTHS) + r")([0-9]{2})-([1-9][0-9]{0,6})-(C|P)")
 _SCAN_MAX_DEPTH = 12
+_TESTNET_SCAN_KEYS: FrozenSet[str] = _ENDPOINT_KEYS | {"venue", "symbol", "instrument", "chain", "market"}   # built once, not per key
+_WALK_LEAF_TYPES: FrozenSet[type] = frozenset({str, int, bool, float, type(None), Decimal})   # never a Mapping, list or tuple
+_WALK_SEQ_TYPES: FrozenSet[type] = frozenset({list, tuple})
 
 
 class EnvelopeRefusal(ValueError):
@@ -397,14 +401,24 @@ def _walk(obj: Any, depth: int = 0) -> Iterable[Tuple[Optional[str], Any]]:
     """Every (key, value) pair in a nested mapping / list structure; list items come with key None."""
     if depth > _SCAN_MAX_DEPTH:
         raise EnvelopeRefusal("MALFORMED_CANDIDATE", "candidate nested too deeply")
-    if isinstance(obj, Mapping):
+    # Hot path (Wave 61 A4): exact builtin types are classified by type() before the typing.Mapping isinstance check, and a scalar
+    # leaf is not descended into unless that descent would hit the depth bound (which must still raise). Same pairs, same order,
+    # same refusals as the plain recursive walk (tests/test_wave61_a4_latency_bench.py holds the original as a reference).
+    t = type(obj)
+    if t is dict or (t not in _WALK_SEQ_TYPES and t not in _WALK_LEAF_TYPES and isinstance(obj, Mapping)):
+        deeper = depth + 1
+        bound = deeper > _SCAN_MAX_DEPTH
         for k, v in obj.items():
             yield (k if isinstance(k, str) else None), v
-            yield from _walk(v, depth + 1)
-    elif isinstance(obj, (list, tuple)):
+            if bound or type(v) not in _WALK_LEAF_TYPES:
+                yield from _walk(v, deeper)
+    elif t in _WALK_SEQ_TYPES or (t not in _WALK_LEAF_TYPES and isinstance(obj, (list, tuple))):
+        deeper = depth + 1
+        bound = deeper > _SCAN_MAX_DEPTH
         for v in obj:
             yield None, v
-            yield from _walk(v, depth + 1)
+            if bound or type(v) not in _WALK_LEAF_TYPES:
+                yield from _walk(v, deeper)
 
 
 def _names_drift(obj: Any) -> bool:
@@ -440,7 +454,7 @@ def refuse_testnet_markers(obj: Any) -> None:
             raise EnvelopeRefusal("TESTNET_TARGET_REFUSED", f"{_clean(k, 32)} must be {NETWORK_MAINNET}")
         if kl in _TESTNET_FLAG_KEYS and v is not False:
             raise EnvelopeRefusal("TESTNET_TARGET_REFUSED", f"{_clean(k, 32)} flag set")
-        if kl in _ENDPOINT_KEYS | {"venue", "symbol", "instrument", "chain", "market"} and isinstance(v, str) \
+        if kl in _TESTNET_SCAN_KEYS and isinstance(v, str) \
                 and _TESTNET_RE.search(v):
             raise EnvelopeRefusal("TESTNET_TARGET_REFUSED", f"{_clean(k, 32)} names a test environment")
 
@@ -490,6 +504,12 @@ def _stat(value: Any, name: str) -> Decimal:
 def _utc_ms(ts: Any) -> int:
     if not isinstance(ts, str):
         raise EnvelopeRefusal("CERT_FIELD_INVALID", "certified_at_utc")
+    if type(ts) is str:                           # a pure function of the text: parsed once (strptime is ~15 us), refusals not cached
+        return _utc_ms_cached(ts)
+    return _utc_ms_parse(ts)
+
+
+def _utc_ms_parse(ts: str) -> int:
     for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S.%fZ"):
         try:
             dt = datetime.strptime(ts, fmt).replace(tzinfo=timezone.utc)
@@ -498,6 +518,9 @@ def _utc_ms(ts: Any) -> int:
         delta = dt - _EPOCH
         return delta.days * 86_400_000 + delta.seconds * 1000 + delta.microseconds // 1000
     raise EnvelopeRefusal("CERT_FIELD_INVALID", "certified_at_utc is not ISO-8601 UTC (Z)")
+
+
+_utc_ms_cached = functools.lru_cache(maxsize=1024)(_utc_ms_parse)
 
 
 def _pillar(cert: Mapping[str, Any], pillar_id: str) -> Mapping[str, Any]:
