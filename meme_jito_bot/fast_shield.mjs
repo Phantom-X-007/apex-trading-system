@@ -3,6 +3,7 @@ import {
   receipt, requireCausal, stamp, stampOrder,
 } from './meme_rpc_jito.mjs';
 
+import { trackBundlerUnload } from './bundler_unload.mjs';
 import { evalMemeShieldBitmask } from './native_shield_kernel.mjs';
 
 const TYPES = new Set(['history', 'funding', 'buy', 'sell', 'transfer', 'holders', 'liquidity', 'authority', 'social']);
@@ -303,11 +304,14 @@ export function bundlerOverhang(view, projection, { perpListed = false } = {}) {
   const { decision, supply, get } = bucketEvents(view);
   const frame = latest(get('holders'));
   if (!frame) throw new Error('Missing bundler holder observation');
-  const bundle = launchBundleBuys(view.launch, get('buy')).filter((buy) => availableBy(receipt(buy), stamp(frame.at)));
-  const wallets = [...new Set(bundle.map((buy) => buy.buyer))].sort();
+  // W62 LB3: count the bundle *cluster* (buyers plus wallets they handed tokens to, receipt-causal per frame), so a
+  // stack parked in a fresh wallet no longer drops out; with no supplied projection, use the tape's own exit ETA.
+  const tape = trackBundlerUnload(view, { perpListed: perpListed === true, strictAdvance: false });
+  const wallets = tape.cluster;
   const balances = new Map(rankHolders(frame, supply));
   const remaining = sum(wallets.map((wallet) => balances.get(wallet) ?? 0n));
   const overhang = remaining * BPS > supply * 1000n;
+  projection = projection ?? tape.projection;
   let until = null;
   if (projection) {
     requireCausal(decision, [projection]);
