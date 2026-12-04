@@ -1454,6 +1454,15 @@ test("PR #8: runKeeperCycle scans PegKeeperV2, Sky, and Avantis concurrently via
     assert.equal(out.keepers.avantis_base.status, "ok");
     assert.equal(out.keepers.sky_bark_redo.status, "error");
     assert.equal(out.totalReady, 2);
+    // W62 B16: fulfilled scans are timed into the per-chain O1 latency file; the errored Sky scan adds nothing, and one
+    // sample is below the minimum, so the top-level `detect_ms` O1 reads stays absent (O1 keeps ASSUMED).
+    const ethLat = JSON.parse(fs.readFileSync(path.join(dir, "o1_measured_latency_ethereum.json"), "utf8"));
+    const baseLat = JSON.parse(fs.readFileSync(path.join(dir, "o1_measured_latency_base.json"), "utf8"));
+    assert.equal(ethLat.measurements.detect_ms.count, 1);
+    assert.equal(baseLat.measurements.detect_ms.count, 1);
+    assert.ok(ethLat.measurements.detect_ms.max >= 25, "the 30 ms fake RPC delay is inside the measured scan");
+    assert.equal("detect_ms" in ethLat, false);
+    assert.deepEqual(out.o1MeasuredLatency.ethereum, { ok: true, detectMs: null, samples: 1 });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

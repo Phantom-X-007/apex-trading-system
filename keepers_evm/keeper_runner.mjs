@@ -64,6 +64,7 @@ import {
   stripSensitiveWorkerEnv,
 } from "../deploy/multichain_route_cache_engine.mjs";
 import { SoakMetrics, elapsedMs } from "./soak_metrics.mjs";
+import { o1LatencyPath, startMonotonicTimer, updateO1LatencyFile } from "./o1_measured_latency.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const KEEPER_SOAK_METRICS = new SoakMetrics();
@@ -579,6 +580,7 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
     breakerStatePath,
     statusPath,
     eventsPath,
+    o1LatencyDir: stateDir, // W62 B16: measured detect_ms per chain for the O1 shadow log (--latency-overrides)
     pgaAdvisoryPath: pgaAdvisoryRaw ? path.resolve(pgaAdvisoryRaw) : null,
     pollMs: Math.floor(pollMsRaw),
     maxLogBytes: Number(env.KEEPER_LOG_MAX_BYTES || 10 * 1024 * 1024),
@@ -705,6 +707,7 @@ export async function runKeeperCycle({
   const nextgenRoutingPlans = [];
   let pgaAdvisorySummary = null;
   let ethUsdOracleSummary = null;
+  let o1Latency = null;
 
   if (!breakerStatus.ok) {
     events.push({
@@ -796,6 +799,14 @@ export async function runKeeperCycle({
     // Run Curve PegKeeperV2, Sky Dog.bark()/Clipper.redo(), and Avantis Base concurrently via Promise.allSettled!
     const hasSkyTargets = config.sky.vaults.length > 0 || config.sky.auctions.length > 0;
     const scanTasks = [];
+    const scanMs = {}; // W62 B16: monotonic duration of each fulfilled scan (on-chain checks + gas estimate)
+    const timedScan = (key, fn) => {
+      const elapsed = startMonotonicTimer();
+      return fn().then((value) => {
+        scanMs[key] = elapsed();
+        return value;
+      });
+    };
 
     if (config.pegKeeper.enabled && resolvedEthRpc && config.pegKeeper.pools.length > 0 && ethPriceUsdWad === null) {
       keepers.curve_pegkeeper_v2 = oracleBlocked(ethOracle);
@@ -803,7 +814,7 @@ export async function runKeeperCycle({
       scanTasks.push({
         key: "curve_pegkeeper_v2",
         errorEvent: "pegkeeper_scan_error",
-        promise: scanPegKeepersV2({
+        promise: timedScan("curve_pegkeeper_v2", () => scanPegKeepersV2({
           rpc: resolvedEthRpc,
           pools: config.pegKeeper.pools,
           ethPriceUsdWad,
@@ -812,7 +823,7 @@ export async function runKeeperCycle({
           maxBaseFeeWei: config.pegKeeper.maxBaseFeeWei,
           priorityFeeWei: ethPriorityFeeWei,
           nowS: () => Math.floor(now() / 1000),
-        }),
+        })),
       });
     } else if (config.pegKeeper.enabled) {
       keepers.curve_pegkeeper_v2 = {
@@ -829,7 +840,7 @@ export async function runKeeperCycle({
       scanTasks.push({
         key: "sky_bark_redo",
         errorEvent: "sky_scan_error",
-        promise: scanSkyBarkRedo({
+        promise: timedScan("sky_bark_redo", () => scanSkyBarkRedo({
           rpc: resolvedEthRpc,
           dogAddress: config.sky.dogAddress,
           vatAddress: config.sky.vatAddress,
@@ -841,7 +852,7 @@ export async function runKeeperCycle({
           minProfitUsdWad: config.sky.minProfitUsdWad,
           maxBaseFeeWei: config.sky.maxBaseFeeWei,
           priorityFeeWei: skyPriorityFeeWei,
-        }),
+        })),
       });
     } else if (config.sky.enabled) {
       keepers.sky_bark_redo = {
@@ -858,7 +869,7 @@ export async function runKeeperCycle({
       scanTasks.push({
         key: "avantis_base",
         errorEvent: "avantis_scan_error",
-        promise: scanAvantisBase({
+        promise: timedScan("avantis_base", () => scanAvantisBase({
           rpc: resolvedBaseRpc,
           tradingContract: config.avantis.tradingContract,
           keeperAddress: config.keeperAddress,
@@ -871,7 +882,7 @@ export async function runKeeperCycle({
           maxL2BaseFeeWei: config.avantis.maxL2BaseFeeWei,
           l2PriorityFeeWei: basePriorityFeeWei,
           nowS: () => Math.floor(now() / 1000),
-        }),
+        })),
       });
     } else if (config.avantis.enabled) {
       keepers.avantis_base = {
@@ -894,6 +905,9 @@ export async function runKeeperCycle({
           keepers[task.key] = { status: "error", error: msg, ready: 0, opportunities: [] };
           events.push({ ts: new Date(now()).toISOString(), level: "error", event: task.errorEvent, error: msg });
         }
+      }
+      if (typeof config.o1LatencyDir === "string" && Object.keys(scanMs).length > 0) {
+        o1Latency = recordO1ScanLatency(config.o1LatencyDir, scanMs, Math.floor(now()), fsImpl);
       }
     }
 
@@ -1031,6 +1045,7 @@ export async function runKeeperCycle({
     scanConcurrency: "parallel_allSettled",
     ...(pgaAdvisorySummary ? { pgaAdvisory: pgaAdvisorySummary } : {}),
     ...(acceleratorTelemetry ? { accelerator: acceleratorTelemetry } : {}),
+    ...(o1Latency ? { o1MeasuredLatency: o1Latency } : {}),
     nativeFleetKernels: nativeKeeperKernelsStatus(),
     ...(live ? { liveExecution, ...live.statusFields() } : {}),
     soakMetrics: soakMetrics.snapshot(),
@@ -1055,6 +1070,30 @@ export async function runKeeperCycle({
   );
 
   return statusDoc;
+}
+
+/**
+ * W62 B16 (W61_LIQ_LANE_B_GAPS B2): fold this cycle's fulfilled scan durations into the per-chain O1 latency file as
+ * `detect_ms` (the scanner's own eth_call eligibility check + eth_estimateGas, timed on the monotonic clock). Errored
+ * scans add nothing. Returns a small per-chain summary for the status file; never throws.
+ */
+export const O1_SCAN_CHAINS = Object.freeze({ curve_pegkeeper_v2: "ethereum", sky_bark_redo: "ethereum", avantis_base: "base" });
+
+export function recordO1ScanLatency(dir, scanMsByKeeper, nowMs, fsImpl = fs) {
+  const byChain = {};
+  for (const [keeper, ms] of Object.entries(scanMsByKeeper)) {
+    const chain = O1_SCAN_CHAINS[keeper];
+    if (!chain) continue;
+    (byChain[chain] ||= []).push({ ms, what: `keeper scan on-chain check + gas estimate (${keeper})` });
+  }
+  const out = {};
+  for (const [chain, items] of Object.entries(byChain)) {
+    const res = updateO1LatencyFile(o1LatencyPath(dir, chain), { chain, nowMs, add: { detect_ms: items }, fsImpl });
+    out[chain] = res.ok
+      ? { ok: true, detectMs: res.doc.detect_ms ?? null, samples: res.doc.measurements.detect_ms?.count ?? 0 }
+      : { ok: false, error: res.error };
+  }
+  return out;
 }
 
 // -----------------------------------------------------------------------------
