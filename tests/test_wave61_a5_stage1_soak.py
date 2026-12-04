@@ -410,3 +410,166 @@ def test_cli_fake_fleet_run_then_evaluate(tmp_path, capsys, monkeypatch):
     assert code == soak.EXIT_OK and "eu-solana" in capsys.readouterr().out
     code = soak.main(["run", "--plan", "eu-solana", "--duration-s", "5", "--interval-s", "10"], env=dict(CLEAN_ENV))
     assert code == soak.EXIT_REFUSED
+
+
+# ----------------------------------------------------------------------------------------------- W61 B10 follow-up
+def _gates(report, sid):
+    return {g["gate"]: g for g in report["sleeves"][sid]["gates"]}
+
+
+def _row(state="RUNNING", **kw):
+    base = {"state": state, "total_failures": 0, "status_file": "OK", "status_fresh": True, "fingerprint": None,
+            "error": None, "latency_ms": "100", "opportunities": 1, "cumulative": None}
+    base.update(kw)
+    return base
+
+
+def _samples(sid, rows, t0=1_796_000_000_000, step_ms=60_000):
+    return [{"schema": soak.SAMPLE_SCHEMA, "seq": i, "t_ms": t0 + i * step_ms, "plan": "x", "armed_violations": [],
+             "sleeves": {sid: r}} for i, r in enumerate(rows)]
+
+
+def test_soak_metrics_v1_and_v2_are_read_and_unknown_schemas_are_not():
+    assert soak.SOAK_METRICS_SCHEMA == "apex.soak_metrics.v1"
+    assert set(soak.SOAK_METRICS_SCHEMAS) == {"apex.soak_metrics.v1", "apex.soak_metrics.v2"}
+    for schema in soak.SOAK_METRICS_SCHEMAS:
+        obj = {"soakMetrics": {"schema": schema, "sinceMs": 1_796_000_000_000, "cyclesTotal": 3,
+                               "opportunitiesSeenTotal": 2, "simulatedNetProfitUsdMicroTotal": "-1500000"}}
+        m = soak.extract_metrics(soak.SLEEVE_BY_ID["sui_mev_bot"], obj)
+        assert m["source"] == "soakMetrics", schema
+        assert m["cumulative"]["cyclesTotal"] == 3 and m["cumulative"]["sinceMs"] == 1_796_000_000_000
+        assert m["cumulative"]["simulatedNetProfitUsdMicroTotal"] == -1_500_000
+    other = soak.extract_metrics(soak.SLEEVE_BY_ID["sui_mev_bot"],
+                                 {"soakMetrics": {"schema": "apex.soak_metrics.v9", "cyclesTotal": 3}})
+    assert other["source"] != "soakMetrics" and other["cumulative"] is None
+
+
+def test_fake_run_with_v2_blocks_reads_cumulative_totals(tmp_path):
+    code, report, _, _ = _run(tmp_path, scenario={"soak_schema": "apex.soak_metrics.v2"})
+    assert code == soak.EXIT_OK, report["sleeve_verdicts"]
+    m = report["sleeves"]["mev_bot_v3"]["metrics"]
+    assert m["metric_sources"] == ["soakMetrics"] and m["cumulative_delta"]["opportunitiesSeenTotal"] > 0
+
+
+def test_cumulative_totals_survive_a_bot_restart():
+    # counters restart from 0 with a new sinceMs: the increase after the restart is kept, not dropped
+    cums = [{"sinceMs": 1, "cyclesTotal": 10, "simulatedNetProfitUsdMicroTotal": 500},
+            {"sinceMs": 1, "cyclesTotal": 15, "simulatedNetProfitUsdMicroTotal": 300},  # net profit may go down
+            {"sinceMs": 2, "cyclesTotal": 4, "simulatedNetProfitUsdMicroTotal": 900},  # restarted: +4, +900
+            {"sinceMs": 2, "cyclesTotal": 6, "simulatedNetProfitUsdMicroTotal": 1000}]
+    delta, restarts = soak._cumulative_window(cums)
+    assert delta["cyclesTotal"] == 5 + 4 + 2 and restarts == 1
+    assert delta["simulatedNetProfitUsdMicroTotal"] == -200 + 900 + 100
+    # rows sampled before sinceMs was recorded: a drop of a monotone counter still marks the restart
+    legacy, _ = soak._cumulative_window([{"cyclesTotal": 10}, {"cyclesTotal": 3}, {"cyclesTotal": 5}])
+    assert legacy["cyclesTotal"] == 3 + 2
+    assert soak._counter_delta([None, None]) is None and soak._counter_delta([7]) == 0
+    assert soak._counter_delta([5, 8, 2, 3]) == 3 + 2 + 1  # supervisor restart: counts again from 0
+
+
+def test_fake_run_bot_restart_keeps_the_window_total(tmp_path):
+    code, report, _, _ = _run(tmp_path, scenario={"bot_restart_at_poll": 5})
+    m = report["sleeves"]["mev_bot_v3"]["metrics"]
+    n = report["samples"]
+    assert m["bot_counter_restarts"] == 1
+    assert m["cumulative_delta"]["cyclesTotal"] == n - 1  # one cycle per poll, nothing lost across the restart
+
+
+def test_meme_liveness_is_judged_by_the_reader_clock_never_a_persisted_flag(tmp_path):
+    sl = soak.SLEEVE_BY_ID["meme_jito_bot"]
+    assert sl.loop_heartbeat_max_age_s == soak.LOOP_HEARTBEAT_MAX_AGE_S == 3 * soak.MEME_HEARTBEAT_CADENCE_S == 45
+    assert sl.heartbeat is False and sl.status_file == "keeper_status.json"
+    now = 1_796_000_000_000
+    d = tmp_path / "state" / "paper" / "meme_jito_bot"
+    d.mkdir(parents=True)
+    for age_ms, alive in ((0, True), (45_000, True), (45_001, False), (600_000, False), (-6_000, False)):
+        (d / "keeper_status.json").write_text(json.dumps({
+            "liveArmed": False, "heartbeat_ms": now - age_ms,
+            "loop": {"iterations": 9, "lastLoopMs": now - age_ms, "writtenMs": now, "alive": True}}))
+        row = soak.take_sample(tmp_path, "eu-solana", 0, now, soak.Thresholds())["sleeves"]["meme_jito_bot"]
+        assert row["loop_heartbeat_age_ms"] == age_ms and row["loop_alive"] is alive, age_ms
+    (d / "keeper_status.json").write_text(json.dumps({"liveArmed": False, "loop": {"alive": True}}))
+    row = soak.take_sample(tmp_path, "eu-solana", 0, now, soak.Thresholds())["sleeves"]["meme_jito_bot"]
+    assert row["loop_heartbeat_age_ms"] is None and row["loop_alive"] is False
+    # other sleeves carry no loop fields
+    assert "loop_alive" not in soak.take_sample(tmp_path, "eu-solana", 0, now, soak.Thresholds())["sleeves"]["sol_jito_bot"]
+
+
+def test_meme_loop_heartbeat_gate_in_fake_runs(tmp_path):
+    (tmp_path / "ok").mkdir()
+    (tmp_path / "hung").mkdir()
+    code, report, _, _ = _run(tmp_path / "ok", plan="eu-solana", duration_s=300, interval_s=10)
+    g = _gates(report, "meme_jito_bot")["loop_heartbeat"]
+    assert g["status"] == soak.PASS and g["measured"] == "1.0000"
+    assert report["sleeve_verdicts"]["meme_jito_bot"] == soak.V_PASS
+    # the loop hangs at poll 3 while the writer keeps writing (and still claims loop.alive: true)
+    code, report, _, _ = _run(tmp_path / "hung", plan="eu-solana", duration_s=300, interval_s=10,
+                              scenario={"hung_loop": {"meme_jito_bot": 3}})
+    g = _gates(report, "meme_jito_bot")["loop_heartbeat"]
+    assert g["status"] == soak.FAIL and report["sleeve_verdicts"]["meme_jito_bot"] == soak.V_FAIL
+    assert report["sleeves"]["meme_jito_bot"]["metrics"]["loop_heartbeat_max_age_ms"] > 45_000
+    assert report["sleeve_verdicts"]["sol_jito_bot"] == soak.V_PASS
+
+
+def test_meme_without_heartbeat_ms_warns_instead_of_passing():
+    rows = [_row(loop_heartbeat_age_ms=None, loop_alive=False) for _ in range(5)]
+    r = soak.evaluate_sleeve("meme_jito_bot", _samples("meme_jito_bot", rows), 300, 60,
+                             soak.Thresholds().scaled(300))
+    g = {x["gate"]: x for x in r["gates"]}
+    assert g["loop_heartbeat"]["status"] == soak.WARN and "pre-W61 B10" in g["loop_heartbeat"]["note"]
+    assert r["verdict"] == soak.V_WARN
+
+
+def test_uptime_and_restarts_use_supervisor_running_totals_when_published():
+    # every sample happens to see RUNNING (sample ratio 1.0), but the supervisor's running total says up half the time
+    rows = [_row(cumulative_uptime_ms=i * 30_000, restarts_total=i, deadman_stops_total=0) for i in range(6)]
+    r = soak.evaluate_sleeve("keepers_evm", _samples("keepers_evm", rows), 300, 60, soak.Thresholds().scaled(300))
+    g = {x["gate"]: x for x in r["gates"]}
+    assert g["uptime"]["status"] == soak.FAIL and g["uptime"]["measured"] == "0.5000"
+    assert "cumulative_uptime_ms" in g["uptime"]["note"]
+    assert g["restarts"]["measured"] == 5 and g["restarts"]["status"] == soak.FAIL
+    assert "supervisor_restarts_total" in g["restarts"]["note"]
+    assert g["deadman_stops"]["status"] == soak.PASS
+    assert r["metrics"]["uptime_source"] == "supervisor_cumulative_uptime_ms"
+    # a supervisor restart resets its totals: the increase after the reset still counts
+    rows = [_row(cumulative_uptime_ms=v, restarts_total=k, deadman_stops_total=d)
+            for v, k, d in ((0, 0, 0), (60_000, 0, 0), (120_000, 0, 0), (50_000, 1, 1), (110_000, 1, 1),
+                            (170_000, 1, 1))]
+    r = soak.evaluate_sleeve("keepers_evm", _samples("keepers_evm", rows), 300, 60, soak.Thresholds().scaled(300))
+    g = {x["gate"]: x for x in r["gates"]}
+    assert g["uptime"]["measured"] == str((Decimal(290_000) / Decimal(300_000)).quantize(Decimal("0.0001")))
+    assert g["restarts"]["measured"] == 1 and g["restarts"]["status"] == soak.PASS
+    assert g["deadman_stops"]["status"] == soak.WARN and r["metrics"]["deadman_stops"] == 1
+
+
+def test_idle_sleeve_and_legacy_supervisor_keep_the_sample_based_gates(tmp_path):
+    rows = [_row(state="IDLE_DISARMED", cumulative_uptime_ms=0, restarts_total=0) for _ in range(5)]
+    r = soak.evaluate_sleeve("mev_bot_atom", _samples("mev_bot_atom", rows), 300, 60, soak.Thresholds().scaled(300))
+    g = {x["gate"]: x for x in r["gates"]}
+    assert g["uptime"]["status"] == soak.PASS and r["metrics"]["uptime_source"] == "sample_states"
+    code, report, _, _ = _run(tmp_path, scenario={"legacy_supervisor": True, "crash": {"keepers_evm": 2}},
+                              duration_s=120, interval_s=2)
+    g = _gates(report, "keepers_evm")
+    m = report["sleeves"]["keepers_evm"]["metrics"]
+    assert m["uptime_source"] == "sample_states" and m["restart_source"] == "supervisor_total_failures"
+    assert g["uptime"]["status"] == soak.FAIL and g["restarts"]["status"] == soak.FAIL
+    assert g["deadman_stops"]["status"] == soak.NA
+    assert report["sleeve_verdicts"]["sui_mev_bot"] == soak.V_PASS
+
+
+def test_fake_run_counts_deadman_stops_from_the_supervisor(tmp_path):
+    code, report, _, _ = _run(tmp_path, scenario={"deadman": {"sui_mev_bot": 20}}, duration_s=120, interval_s=2)
+    g = _gates(report, "sui_mev_bot")
+    m = report["sleeves"]["sui_mev_bot"]["metrics"]
+    assert g["deadman_stops"]["status"] == soak.WARN and m["deadman_stops"] >= 2
+    assert m["restart_source"] == "supervisor_restarts_total" and m["restarts"] == m["deadman_stops"]
+    assert m["uptime_source"] == "supervisor_cumulative_uptime_ms"
+
+
+def test_simulated_profit_is_reported_as_an_upper_bound(tmp_path):
+    code, report, _, cfg = _run(tmp_path)
+    assert "UPPER BOUND" in report["sim_profit_note"]
+    m = report["sleeves"]["mev_bot_v3"]["metrics"]
+    assert m["sim_profit_is_upper_bound"] is True and "UPPER BOUND" in m["sim_profit_note"]
+    md = (cfg.run_dir / "report.md").read_text(encoding="utf-8")
+    assert "Sim profit USD (upper bound)" in md and "never realised PnL" in md and "≤ sum " in md
