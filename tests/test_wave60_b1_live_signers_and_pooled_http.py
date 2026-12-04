@@ -437,6 +437,39 @@ def test_coinbase_es256_rest_jwt_verifies() -> None:
     assert "BEGIN" not in repr(signer) and "org-1" not in repr(signer)
 
 
+def _leak_surface(e: BaseException) -> str:
+    return " ".join([repr(e), repr(e.args), repr(e.__context__), repr(e.__cause__), repr(getattr(e, "object", None))])
+
+
+def test_non_ascii_key_text_never_leaks_the_key_into_the_exception(rsa_pem: bytes) -> None:
+    body = rsa_pem.decode().splitlines()[3]                           # a line of key material
+    bom_env = "﻿" + rsa_pem.decode().strip().replace("\n", "\\n")
+    with pytest.raises(L.SignerConfigError, match="PEM_NOT_ASCII") as e1:
+        L.KalshiRsaPssSigner.from_env({L.KALSHI_PEM_ENV: bom_env})
+    with pytest.raises(L.SignerConfigError, match="PEM_NOT_ASCII") as e2:
+        L.KalshiRsaPssSigner(rsa_pem.replace(b"-----END", "“".encode() + b"-----END"))
+    ec_pem = _pem(ec.generate_private_key(ec.SECP256R1()))
+    ec_body = ec_pem.decode().splitlines()[1]
+    name = "organizations/org-1/apiKeys/key-9a8b"
+    with pytest.raises(L.SignerConfigError, match="CDP_SECRET_NOT_ASCII") as e3:
+        L.CoinbaseCdpJwtSigner(name, "﻿" + ec_pem.decode())
+    with pytest.raises(L.SignerConfigError, match="CDP_SECRET_NOT_ASCII") as e4:
+        L.CoinbaseCdpJwtSigner(name, "﻿".encode() + ec_pem)
+    for exc, secret in ((e1, body), (e2, body), (e3, ec_body), (e4, ec_body)):
+        assert secret not in _leak_surface(exc.value)
+
+
+def test_coinbase_es256_jwt_decodes_with_pyjwt() -> None:
+    jwt = pytest.importorskip("jwt")                                    # independent implementation, not the module's verify_jwt
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = "organizations/org-1/apiKeys/key-9a8b"
+    signer = L.CoinbaseCdpJwtSigner(name, _pem(key).decode(), clock_s=lambda: 1_733_000_000.7)
+    tok = signer.rest_jwt("GET", "/api/v3/brokerage/accounts")
+    claims = jwt.decode(tok, key.public_key(), algorithms=["ES256"], options={"verify_exp": False, "verify_nbf": False})
+    assert claims["uri"] == "GET api.coinbase.com/api/v3/brokerage/accounts" and claims["iss"] == "cdp" and claims["sub"] == name
+    assert jwt.get_unverified_header(tok)["kid"] == name
+
+
 def test_coinbase_ed25519_pem_and_raw_and_ws() -> None:
     key = ed25519.Ed25519PrivateKey.generate()
     signer = L.CoinbaseCdpJwtSigner("kid-ed", _pem(key), clock_s=lambda: 100)

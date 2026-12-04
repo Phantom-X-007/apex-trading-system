@@ -586,7 +586,17 @@ def recover_polymarket_signer(order: Mapping[str, Any], neg_risk: bool, signatur
 # ================================================================================================ Signer 3: Kalshi RSA-PSS
 def _load_pem_private_key(pem: Union[str, bytes]) -> Any:
     from cryptography.hazmat.primitives import serialization
-    data = pem.encode("ascii", "strict") if isinstance(pem, str) else bytes(pem)
+    # Check before converting: a Unicode{En,De}codeError carries the whole key text in e.args / e.object (and on __context__).
+    if isinstance(pem, str):
+        if not pem.isascii():
+            raise SignerConfigError("PEM_NOT_ASCII")
+        data = pem.encode("ascii")
+    elif isinstance(pem, (bytes, bytearray)):
+        data = bytes(pem)
+        if not data.isascii():
+            raise SignerConfigError("PEM_NOT_ASCII")
+    else:
+        raise SignerConfigError("PEM_PRIVATE_KEY_INVALID", type(pem).__name__)
     try:
         return serialization.load_pem_private_key(data, password=None)
     except Exception as e:                        # never echo the PEM
@@ -984,7 +994,14 @@ def _load_cdp_key(secret: Union[str, bytes]) -> Tuple[Any, str]:
     """(private key, alg) from a CDP secret: an EC P-256 PEM (ES256), an Ed25519 PEM, or a base64 Ed25519 secret of 64 bytes (seed ||
     public key, as the CDP portal issues it) or 32 bytes (seed) -> EdDSA."""
     from cryptography.hazmat.primitives.asymmetric import ec, ed25519
-    text = secret.decode("ascii", "strict") if isinstance(secret, (bytes, bytearray)) else secret
+    if isinstance(secret, (bytes, bytearray)):
+        if not bytes(secret).isascii():           # never let a UnicodeDecodeError carry the secret
+            raise SignerConfigError("CDP_SECRET_NOT_ASCII")
+        text = bytes(secret).decode("ascii")
+    else:
+        text = secret
+    if isinstance(text, str) and not text.isascii():
+        raise SignerConfigError("CDP_SECRET_NOT_ASCII")
     if not isinstance(text, str) or not text.strip():
         raise SignerConfigError("CDP_SECRET_MISSING")
     text = text.strip().replace("\\n", "\n")
