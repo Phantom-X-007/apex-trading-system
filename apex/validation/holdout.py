@@ -15,7 +15,7 @@ import hashlib
 import json
 import subprocess
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import pandas as pd
 
@@ -55,8 +55,11 @@ def _last_hash(name: str, records: Path) -> Optional[str]:
     return last
 
 
-def open_once(name: str, path: Path, source: str, what: str = "holdout", now: Optional[pd.Timestamp] = None) -> bool:
-    """Records the opening of `name` before its holdout is read, or refuses a second one (SystemExit). True for an approved re-read."""
+def open_once(name: str, path: Path, source: str, what: str = "holdout", now: Optional[pd.Timestamp] = None,
+              windows: Sequence[str] = ()) -> bool:
+    """Records the opening of `name` before its holdout is read, or refuses a second one (SystemExit). True for an approved re-read.
+    `windows` names the apex.holdout_guard.SEALED_WINDOWS this opening covers (W62 F6); the guard admits rows of a window only for a
+    record that names it. Omitted, the record is written exactly as before."""
     path = Path(path)
     h = code_hash(source)
     records = path.parent / RECORDS
@@ -68,6 +71,8 @@ def open_once(name: str, path: Path, source: str, what: str = "holdout", now: Op
                          f"into {approval}: {h}")
     t = (now if now is not None else pd.Timestamp.now(tz="UTC")).strftime("%Y-%m-%dT%H:%M:%SZ")
     rec = {"name": name, "what": what, "opened": t, "commit": _commit(source), "module": Path(source).name, "code_hash": h, "file": str(path)}
+    if windows:
+        rec["windows"] = sorted({str(w) for w in windows})
     if reopen:
         rec.update(reopen_approved=str(approval), previous_code_hash=_last_hash(name, records) or "unknown (opened before records were kept)")
         print(f"note: {name}'s {what} is re-read under the owner's approval ({approval}); recorded with both code hashes", flush=True)
