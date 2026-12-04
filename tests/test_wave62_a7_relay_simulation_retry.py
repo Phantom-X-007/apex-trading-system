@@ -66,8 +66,9 @@ SEND_OK = {"evm": "RELAY_ACCEPTED", "jito": "BLOCK_ENGINE_ACCEPTED", "sui": "EXE
 
 # ===================================================================================================== the audit probe
 def test_sui_reduction_dry_run_connection_reset_is_retryable_not_latched():
-    """The W62 audit probe: one ConnectionResetError on a Sui reduction's dry run, then a healthy RPC."""
-    t, relay, bid = make("sui", ConnectionResetError("reset by peer"), armed=False)
+    """The W62 audit probe: one ConnectionResetError on a Sui reduction's dry run, then a healthy RPC. Armed, so the test does not
+    depend on how the reduction waiver is proven (W62 C1): A-7 is about the latch, not the gates."""
+    t, relay, bid = make("sui", ConnectionResetError("reset by peer"))
     r = t.simulate(bid, risk_reducing=True)
     assert (r.status, r.code) == (T.SIMULATION_UNAVAILABLE, "NETWORK_ERROR") and r.network_called is True
     assert r.ok is False and r.detail["simulation_unavailable_count"] == 1 and t.bundle_state(bid) == T.STATE_BUILT
