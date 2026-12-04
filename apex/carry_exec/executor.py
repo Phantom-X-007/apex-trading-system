@@ -31,7 +31,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from apex import fsutil
 from apex.fund import carry_forward_book as cfb
-from apex.live import inflight
+from apex.live import host_stamp, inflight
 
 from . import engine as E
 from . import gate
@@ -153,8 +153,10 @@ class Journal:
         self.path = Path(path)
 
     def append(self, rec: Mapping[str, Any], sync: bool = True) -> None:
-        """Raises OSError when it cannot be written: the caller then sends nothing."""
-        inflight.append_lines(self.path, [json.loads(E.dumps(rec))], sync=sync)
+        """Raises OSError when it cannot be written: the caller then sends nothing. Every row carries the machine that wrote it
+        (host_stamp: host, boot_id; none on a shared or empty host id), so a journal copied to another machine is not that machine's
+        to cancel (w60_wiring_providers.jsonl_ids). Replay reads named keys only, so stamped and older unstamped rows replay alike."""
+        inflight.append_lines(self.path, [host_stamp.stamped(json.loads(E.dumps(rec)))], sync=sync)
 
     def read(self) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
