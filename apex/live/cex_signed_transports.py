@@ -1,7 +1,8 @@
 """Concrete signed REST transports for CexMultiVenueExecutor (PR #455): Binance USD-M perps and spot, Bybit V5 linear perps and spot,
-OKX V5 SWAP perps and spot. Each turns the rail's Decimal order dicts (qty in BASE units) into the venue's own request, rounded to the
-venue's own tick and step, signs it with the venue's HMAC scheme and sends it through an HTTP callable the owner injects.
-CexRoutingTransport puts the three behind the one transport the executor takes.
+OKX V5 SWAP perps and spot, and (Wave 60 PR-B3) Coinbase Advanced Trade spot. Each turns the rail's Decimal order dicts (qty in BASE
+units) into the venue's own request, rounded to the venue's own tick and step, signs it with the venue's scheme (HMAC for Binance, Bybit
+and OKX; an ES256 or EdDSA JWT for Coinbase) and sends it through an HTTP callable the owner injects. CexRoutingTransport puts them all
+behind the one transport the executor takes.
 
 Not wired anywhere. No live entry point imports this module (tests/test_live_reachability.py), so LIVE_ORDER_CAPABLE is False and that
 is literally true; wiring it and flipping the constant is the owner's Lane B promotion.
@@ -12,7 +13,8 @@ Two locks, as hl_universal_transport.WireGate
   ARMED   armed=True, or armed=None and APEX_CEX_MULTI_VENUE_LIVE_ARMED is exactly "1". It holds OPENINGS only: a reduction (reduce_only
           True, every stop, every cancel), a lookup and a margin read need only the wire (the rail's invariant I2).
   Credentials come from the environment only (read_creds_from_env: BINANCE_API_KEY / _SECRET, BYBIT_API_KEY / _SECRET, OKX_API_KEY /
-  _SECRET / _PASSPHRASE), never from a file, and are never in a repr, a log line or an exception (scrub()).
+  _SECRET / _PASSPHRASE; read_coinbase_creds_from_env: COINBASE_API_KEY_NAME / COINBASE_API_PRIVATE_KEY, or an injected JWT signer),
+  never from a file, and are never in a repr, a log line or an exception (scrub()).
   Clock: a signed request goes only while a server-time read made in the last TIME_SYNC_MAX_AGE_MS put this PC within MAX_CLOCK_SKEW_MS
   of the venue (the read is made when needed, through the same wire). The request carries THIS PC's time; the venue's time is never
   added to it (GROUND_TRUTH 0.2: clocks are never mixed). A venue "timestamp outside recvWindow" answer drops the read.
@@ -55,18 +57,20 @@ import hmac
 import json
 import os
 import re
+import secrets as _token_source
 import threading
 import time
+from collections import OrderedDict, deque
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, Decimal, localcontext
 from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import urlencode
 
 from .hl_universal_transport import (BUY, EXACT, SELL, ClockSkewError, DisarmedHttpBlocked, HttpRequest, MalformedVenueResponse,
-                                     PreSendRefusal, TransportError, VenueHttpError, VenueMarginSnapshot, VenueUnknownError, WireGate,
-                                     check_base_url, http_answer, nonneg_dec, outcome_unknown_status, parse_venue_json, pos_dec,
-                                     refused_answer, scrub, wire)
+                                     TRIGGER_SLIPPAGE, PreSendRefusal, TransportError, VenueHttpError, VenueMarginSnapshot,
+                                     VenueUnknownError, WireGate, check_base_url, http_answer, nonneg_dec, outcome_unknown_status,
+                                     parse_venue_json, pos_dec, refused_answer, scrub, wire)
 
 LIVE_ORDER_CAPABLE = False            # no live entry point imports this module; flipping it is the owner's Lane B promotion
 EXECUTION_MODE = "DISARMED_UNWIRED"
@@ -84,6 +88,7 @@ CLOID_RULES: Dict[str, Tuple["re.Pattern[str]", int]] = {
     "binance": (re.compile(r"[.A-Z:/a-z0-9_-]{1,36}"), 36),       # newClientOrderId / clientAlgoId
     "bybit": (re.compile(r"[A-Za-z0-9_-]{1,36}"), 36),            # orderLinkId
     "okx": (re.compile(r"[A-Za-z0-9]{1,32}"), 32),                # clOrdId / algoClOrdId: case-sensitive letters and digits
+    "coinbase_adv": (re.compile(r"[A-Za-z0-9_-]{1,128}"), 36),    # client_order_id: the venue returns the existing order on a repeat
 }
 CRED_ENV: Dict[str, Tuple[str, str, Optional[str]]] = {
     "binance": ("BINANCE_API_KEY", "BINANCE_API_SECRET", None),
@@ -99,6 +104,17 @@ BYBIT_URL = "https://api.bybit.com"
 BYBIT_HOSTS = frozenset({"api.bybit.com", "api-testnet.bybit.com", "api-demo.bybit.com"})
 OKX_URL = "https://www.okx.com"
 OKX_HOSTS = frozenset({"www.okx.com", "eea.okx.com", "us.okx.com"})
+COINBASE_VENUE = "coinbase_adv"
+COINBASE_URL = "https://api.coinbase.com"
+COINBASE_ALLOWED_HOSTS = frozenset({"api.coinbase.com"})      # mainnet only: no sandbox host is accepted
+COINBASE_KEY_ENV, COINBASE_PRIVATE_KEY_ENV = "COINBASE_API_KEY_NAME", "COINBASE_API_PRIVATE_KEY"
+COINBASE_JWT_TTL_S = 120                                        # the venue's own ceiling for a request JWT
+COINBASE_IOC_LIMIT_CONFIG = "sor_limit_ioc"                     # Coinbase's limit IOC order_configuration key
+COINBASE_LOOKUP_PAGE, COINBASE_LOOKUP_MAX_PAGES, COINBASE_ACCOUNT_MAX_PAGES = 100, 5, 10
+COINBASE_USD_CASH = frozenset({"USD", "USDC"})                  # balances counted 1:1 as USD equity
+COINBASE_MAX_ORDER_IDS = 10_000                                 # cloid -> order_id map kept per process, oldest dropped first
+COINBASE_RECENT_TOKENS = 8                                      # the newest request JWTs, scrubbed from every message like a key
+INSTRUMENT_VENUES = frozenset(CRED_ENV) | {COINBASE_VENUE}
 
 # Read 2026-12-02 from search snippets of the venues' docs, not from the full pages, or carried from APEX's own signing KATs: confirm
 # each on the venue's testnet or demo account before arming.
@@ -115,6 +131,16 @@ UNVERIFIED_VENUE_SPECS = (
     "okx: algoClOrdId charset and length (assumed as clOrdId: 1-32 letters and digits) and 51603 for an unknown algo order",
     "okx: codes 50102/50112 (timestamp), 50001/50004/50013/50026 (outcome unknown); adjEq and imr empty outside multi-currency/PM",
     "okx: spot conditional stop triggered on last price (slTriggerPxType last); SWAP stops on mark",
+    "coinbase: limit IOC is order_configuration.sor_limit_ioc (no limit_limit_ioc key is documented); stop is stop_limit_stop_limit_gtc "
+    "with STOP_DIRECTION_STOP_DOWN and a limit 10 % under the trigger (spot has no stop-market)",
+    "coinbase: GET /orders/historical/batch filtered by product_ids lists every status newest first; the cloid is matched on "
+    "client_order_id across at most COINBASE_LOOKUP_MAX_PAGES pages, after which absence is UNKNOWN, never assumed",
+    "coinbase: success=false with UNKNOWN_FAILURE_REASON is read as outcome unknown; a 401 may be a clock or a key fault (the clock read "
+    "is dropped either way)",
+    "coinbase: accounts' available_balance + hold in USD/USDC count as equity and hold as margin in use; other assets count only with "
+    "an injected usd price",
+    "coinbase: list answers carry has_next (bool) and a non-empty cursor while has_next is true; any other shape is read as malformed",
+    "coinbase: an order's filled_size is always present once it is past PENDING; a final order without it is read as malformed",
 )
 
 _BINANCE_UNKNOWN = frozenset({"-1006", "-1007"})        # "execution status unknown"
@@ -266,7 +292,7 @@ class CexInstrument:
 
     def __post_init__(self) -> None:
         bad = [k for k, ok in (
-            ("venue", self.venue in CRED_ENV), ("market_type", self.market_type in (PERP, SPOT)),
+            ("venue", self.venue in INSTRUMENT_VENUES), ("market_type", self.market_type in (PERP, SPOT)),
             ("symbol", isinstance(self.symbol, str) and bool(re.fullmatch(r"[A-Z0-9]{1,20}(?:[-_/][A-Z0-9]{1,20}){0,3}", self.symbol))),
             ("tick_size", _pos_d(self.tick_size)), ("step_size", _pos_d(self.step_size)),
             ("min_qty", _nonneg_d(self.min_qty)), ("min_notional", _nonneg_d(self.min_notional)),
@@ -1097,10 +1123,442 @@ class OkxV5SignedTransport(CexSignedTransport):
         return eq, used, (("adjEq", wire(eq)), ("imr", wire(used)))
 
 
+# ------------------------------------------------------------------------------------------------ Coinbase Advanced Trade (spot)
+_PEM = re.compile(r"-----BEGIN (EC |)PRIVATE KEY-----\n[A-Za-z0-9+/=\n]{40,4096}-----END (EC |)PRIVATE KEY-----\n?")
+_B64_KEY = re.compile(r"[A-Za-z0-9+/]{43,88}={0,2}")
+_CB_KEY_NAME = re.compile(r"[A-Za-z0-9/_:.-]{8,256}")
+_CB_ORDER_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
+_CB_UNKNOWN = frozenset({"UNKNOWN_FAILURE_REASON", "INTERNAL_SERVER_ERROR", "UNKNOWN"})
+_CB_STATES = {"PENDING": "open", "OPEN": "open", "QUEUED": "open", "CANCEL_QUEUED": "open", "EDIT_QUEUED": "open",
+              "FILLED": "filled", "CANCELLED": "canceled", "EXPIRED": "expired", "FAILED": "rejected"}
+CoinbaseJwtSigner = Callable[[str, str, str, int], str]        # (METHOD, host, path without query, now in s) -> compact JWT
+
+
+def _b64url(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+
+class CoinbaseAdvCredentials:
+    """A Coinbase CDP API key: its name (organizations/{org}/apiKeys/{id}, or a key id) and its private key, either an EC P-256 PEM
+    (signs ES256) or an Ed25519 key as base64 (signs EdDSA). Immutable, never printed, never pickled."""
+    __slots__ = ("venue", "_key_name", "_private_key", "algorithm")
+
+    def __init__(self, key_name: str, private_key: str):
+        if not isinstance(key_name, str) or not _CB_KEY_NAME.fullmatch(key_name):
+            raise ValueError("coinbase key name is not 8-256 characters of letters, digits and / _ : . -")
+        if not isinstance(private_key, str):
+            raise ValueError("coinbase private key must be text")
+        pk = private_key.replace("\\n", "\n").replace("\r", "").strip()
+        if pk.startswith("-----BEGIN"):
+            pk += "\n"
+            if not _PEM.fullmatch(pk):
+                raise ValueError("coinbase private key is not a PEM private key block")
+            alg = "ES256" if "BEGIN EC PRIVATE KEY" in pk else "PKCS8"      # PKCS8: EC or Ed25519, told apart on load
+        elif _B64_KEY.fullmatch(pk):
+            try:
+                raw = base64.b64decode(pk, validate=True)
+            except ValueError:
+                raise ValueError("coinbase private key is not base64") from None
+            if len(raw) not in (32, 64):
+                raise ValueError("coinbase Ed25519 key must decode to 32 or 64 bytes")
+            alg = "EdDSA"
+        else:
+            raise ValueError("coinbase private key is neither a PEM block nor a base64 Ed25519 key")
+        for k, v in (("venue", COINBASE_VENUE), ("_key_name", key_name), ("_private_key", pk), ("algorithm", alg)):
+            object.__setattr__(self, k, v)
+
+    def __setattr__(self, k: str, v: Any) -> None:
+        raise AttributeError("credentials are immutable")
+
+    def __delattr__(self, k: str) -> None:
+        raise AttributeError("credentials are immutable")
+
+    def __repr__(self) -> str:
+        return "CoinbaseAdvCredentials(key_name='***', private_key='***')"
+
+    __str__ = __repr__
+
+    def __reduce__(self) -> Any:
+        raise TypeError("credentials are not serialised")
+
+    def secret_values(self) -> Tuple[str, ...]:
+        lines = tuple(x for x in self._private_key.splitlines() if len(x) >= 16 and not x.startswith("-----"))
+        return (self._key_name, self._private_key) + lines
+
+
+def read_coinbase_creds_from_env(env: Optional[Mapping[str, str]] = None) -> CoinbaseAdvCredentials:
+    """COINBASE_API_KEY_NAME and COINBASE_API_PRIVATE_KEY from the environment (a literal \\n in the key is read as a newline). Never
+    reads a file; missing -> MissingCredentials naming the variables, never a value."""
+    src = os.environ if env is None else env
+    missing = [n for n in (COINBASE_KEY_ENV, COINBASE_PRIVATE_KEY_ENV) if not src.get(n)]
+    if missing:
+        raise MissingCredentials(f"{COINBASE_VENUE}: {', '.join(missing)} not set in the environment")
+    return CoinbaseAdvCredentials(src[COINBASE_KEY_ENV], src[COINBASE_PRIVATE_KEY_ENV])
+
+
+def _coinbase_signing_key(creds: CoinbaseAdvCredentials) -> Tuple[str, Any]:
+    """(JWT alg, the cryptography private key object). Errors never carry key material."""
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+    except ImportError:                                          # pragma: no cover - cryptography is in requirements.lock
+        raise PreSendRefusal("NO_JWT_SIGNER: the cryptography package is not installed") from None
+    try:
+        if creds.algorithm == "EdDSA":
+            raw = base64.b64decode(creds._private_key, validate=True)
+            return "EdDSA", ed25519.Ed25519PrivateKey.from_private_bytes(raw[:32])
+        key = serialization.load_pem_private_key(creds._private_key.encode("ascii"), password=None)
+    except Exception:
+        raise PreSendRefusal("BAD_COINBASE_KEY: the private key could not be loaded") from None
+    if isinstance(key, ec.EllipticCurvePrivateKey) and isinstance(key.curve, ec.SECP256R1):
+        return "ES256", key
+    if isinstance(key, ed25519.Ed25519PrivateKey):
+        return "EdDSA", key
+    raise PreSendRefusal("BAD_COINBASE_KEY: only EC P-256 (ES256) and Ed25519 (EdDSA) keys sign Coinbase requests")
+
+
+def build_coinbase_jwt(creds: CoinbaseAdvCredentials, method: str, host: str, path: str, now_s: int, *,
+                       nonce: Optional[str] = None, _key: Optional[Tuple[str, Any]] = None) -> str:
+    """The request JWT Coinbase's CDP keys sign: header {alg, kid, nonce, typ}, claims {iss "cdp", sub key name, nbf now, exp now+120,
+    uri "METHOD host/path"} (the path without its query). ES256 signatures are raw r||s (RFC 7518 3.4), not DER."""
+    if type(now_s) is not int or now_s <= 0:
+        raise ValueError("now_s must be a positive int of seconds")
+    if method not in ("GET", "POST", "DELETE", "PUT") or host not in COINBASE_ALLOWED_HOSTS or not path.startswith("/") or "?" in path:
+        raise ValueError("JWT uri must be METHOD + an allowed host + a path without query")
+    alg, key = _key or _coinbase_signing_key(creds)
+    n = nonce if nonce is not None else _token_source.token_hex(16)
+    if not re.fullmatch(r"[0-9a-f]{16,64}", n):
+        raise ValueError("nonce must be 16-64 lower-case hex")
+    header = {"alg": alg, "kid": creds._key_name, "nonce": n, "typ": "JWT"}
+    claims = {"iss": "cdp", "sub": creds._key_name, "nbf": now_s, "exp": now_s + COINBASE_JWT_TTL_S, "uri": f"{method} {host}{path}"}
+    signing_input = (_b64url(json.dumps(header, separators=(",", ":")).encode("utf-8")) + "." +
+                     _b64url(json.dumps(claims, separators=(",", ":")).encode("utf-8")))
+    if alg == "ES256":
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+        r, s_ = decode_dss_signature(key.sign(signing_input.encode("ascii"), ec.ECDSA(hashes.SHA256())))
+        sig = r.to_bytes(32, "big") + s_.to_bytes(32, "big")
+    else:
+        sig = key.sign(signing_input.encode("ascii"))
+    return signing_input + "." + _b64url(sig)
+
+
+def coinbase_order_configuration(kind: str, base_size: Decimal, *, limit_price: Optional[Decimal] = None,
+                                 stop_price: Optional[Decimal] = None, post_only: bool = False) -> Dict[str, Any]:
+    """{kind: {...}} for limit_limit_gtc (post_only), sor_limit_ioc, market_market_ioc and stop_limit_stop_limit_gtc (a sell stop:
+    STOP_DIRECTION_STOP_DOWN). Sizes and prices as the venue spells them (wire), never a float."""
+    size = wire(pos_dec(base_size, "base_size"))
+    if kind == "market_market_ioc":
+        return {kind: {"base_size": size}}
+    lim = wire(pos_dec(limit_price, "limit_price"))
+    if kind == "limit_limit_gtc":
+        if not isinstance(post_only, bool):
+            raise ValueError("post_only must be True or False")
+        return {kind: {"base_size": size, "limit_price": lim, "post_only": post_only}}
+    if kind == COINBASE_IOC_LIMIT_CONFIG:
+        return {kind: {"base_size": size, "limit_price": lim}}
+    if kind == "stop_limit_stop_limit_gtc":
+        stop = pos_dec(stop_price, "stop_price")
+        if pos_dec(limit_price, "limit_price") > stop:
+            raise ValueError("a sell stop's limit must not be above its stop price")
+        return {kind: {"base_size": size, "limit_price": lim, "stop_price": wire(stop), "stop_direction": "STOP_DIRECTION_STOP_DOWN"}}
+    raise ValueError(f"unknown order configuration {str(kind)[:30]!r}")
+
+
+def coinbase_order_answer(d: Any) -> Dict[str, Any]:
+    """{"status", "filled_qty"} of a Coinbase order. filled_size missing on an open order reads as no fill known (filled_qty None);
+    missing on any other status is malformed, never a zero fill."""
+    if not isinstance(d, Mapping) or not isinstance(d.get("status"), str):
+        raise MalformedVenueResponse("coinbase order has no status")
+    st = _CB_STATES.get(d["status"], "unknown")
+    raw = d.get("filled_size")
+    if raw is None or raw == "":
+        if st != "open":
+            raise MalformedVenueResponse("coinbase order has no filled_size")
+        return _answer(st, None, d["status"])
+    return _answer(st, _fill(raw, "filled_size"), d["status"])
+
+
+def _coinbase_next_cursor(d: Mapping[str, Any], what: str) -> Optional[str]:
+    """None at the last page (has_next is exactly False); the cursor of the next page when has_next is True and a cursor is given;
+    MalformedVenueResponse for anything else, so a malformed page never reads as the end of the list."""
+    has_next = d.get("has_next")
+    if has_next is False:
+        return None
+    cursor = d.get("cursor")
+    if has_next is not True or not isinstance(cursor, str) or not cursor:
+        raise MalformedVenueResponse(f"coinbase {what} page has no has_next flag or no cursor to follow")
+    return cursor
+
+
+class CoinbaseAdvSignedTransport(CexSignedTransport):
+    """Coinbase Advanced Trade spot on api.coinbase.com (mainnet only). Openings buy, reductions and stops sell (the shared prepare());
+    spot never borrows, so a reduce-only sell is bounded by the account's own balance. Requests carry a fresh JWT from an injected
+    signer (jwt_signer(method, host, path, now_s)) or from CoinbaseAdvCredentials (ES256 / EdDSA via cryptography).
+    Market orders: an order with "market": True is sent as market_market_ioc only when it is a reduction (an emergency flatten)."""
+    VENUE = COINBASE_VENUE
+    HOSTS = COINBASE_ALLOWED_HOSTS
+
+    def __init__(self, instruments: Iterable[CexInstrument], *, base_url: str = COINBASE_URL,
+                 creds: Optional[CoinbaseAdvCredentials] = None, jwt_signer: Optional[CoinbaseJwtSigner] = None,
+                 usd_price: Optional[Callable[[str], Optional[Decimal]]] = None, lookup_max_pages: int = COINBASE_LOOKUP_MAX_PAGES,
+                 **kw: Any):
+        self.base_url = check_base_url(base_url, COINBASE_ALLOWED_HOSTS)
+        if creds is not None and not isinstance(creds, CoinbaseAdvCredentials):
+            raise ValueError("creds must be CoinbaseAdvCredentials (read_coinbase_creds_from_env)")
+        if jwt_signer is not None and not callable(jwt_signer):
+            raise ValueError("jwt_signer must be callable")
+        if usd_price is not None and not callable(usd_price):
+            raise ValueError("usd_price must be callable")
+        if type(lookup_max_pages) is not int or not 1 <= lookup_max_pages <= 20:
+            raise ValueError("lookup_max_pages must be an int from 1 to 20")
+        super().__init__(instruments, **kw)
+        if any(i.market_type != SPOT for i in self.instruments.values()):
+            raise ValueError("coinbase_adv instruments must be spot")
+        self._creds = creds                                         # type: ignore[assignment]  (same secret_values() interface)
+        self._jwt_signer, self._usd_price, self.lookup_max_pages = jwt_signer, usd_price, lookup_max_pages
+        self._key_cache: Optional[Tuple[str, Any]] = None
+        # cloid -> venue order_id, from a confirmed create or a lookup row: either proves the order exists at the venue
+        self._order_ids: "OrderedDict[str, str]" = OrderedDict()
+        self._tokens: "deque[str]" = deque(maxlen=COINBASE_RECENT_TOKENS)
+
+    def __repr__(self) -> str:
+        return (f"CoinbaseAdvSignedTransport(venue={self.VENUE!r}, instruments={len(self.instruments)}, wired={self.wired}, "
+                f"armed={self.owner_armed}, creds={'***' if (self._creds or self._jwt_signer) else 'none'})")
+
+    __str__ = __repr__
+
+    def _secrets(self) -> Tuple[str, ...]:
+        """The key's own values and the newest request JWTs (a bearer token, from the signer or from the key) for scrub()."""
+        with self._lock:
+            tokens = tuple(self._tokens)
+        return (self._creds.secret_values() if self._creds else ()) + tokens
+
+    def _remember_order_id(self, cloid: str, oid: str) -> None:
+        with self._lock:
+            self._order_ids[cloid] = oid
+            self._order_ids.move_to_end(cloid)
+            while len(self._order_ids) > COINBASE_MAX_ORDER_IDS:
+                self._order_ids.popitem(last=False)
+
+    # ------------------------------------------------------------------ signing
+    def _need_creds(self) -> Any:
+        if self._jwt_signer is None and self._creds is None:
+            raise PreSendRefusal("NO_CREDENTIALS: pass read_coinbase_creds_from_env() or a jwt_signer")
+        return self._creds or self._jwt_signer
+
+    def _jwt(self, method: str, path: str) -> str:
+        now_s = self._signing_ts_ms(SPOT) // 1000
+        host = self.base_url[8:]
+        if self._jwt_signer is not None:
+            try:
+                tok = self._jwt_signer(method, host, path, now_s)
+            except Exception as e:
+                raise PreSendRefusal(scrub(f"JWT_SIGNER_FAILED:{type(e).__name__}", self._secrets())) from None
+            if not isinstance(tok, str) or not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", tok):
+                raise PreSendRefusal("JWT_SIGNER_FAILED: not a compact JWS")
+        else:
+            creds = self._creds
+            assert isinstance(creds, CoinbaseAdvCredentials)
+            if self._key_cache is None:
+                self._key_cache = _coinbase_signing_key(creds)
+            tok = build_coinbase_jwt(creds, method, host, path, now_s, _key=self._key_cache)
+        with self._lock:
+            self._tokens.append(tok)
+        return tok
+
+    # ------------------------------------------------------------------ requests
+    def _call(self, method: str, path: str, *, params: Sequence[Tuple[str, str]] = (), body: Any = None, signed: bool = True) -> Any:
+        query = urlencode(list(params))
+        text = None if method == "GET" else json.dumps(body if body is not None else {}, separators=(",", ":"))
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if signed:
+            self._need_creds()
+            headers["Authorization"] = f"Bearer {self._jwt(method, path)}"
+        status, raw = self._http(method, f"{self.base_url}{path}" + (f"?{query}" if query else ""), headers, text)
+        try:
+            d = self._parse(raw)
+        except MalformedVenueResponse:
+            if status >= 400:
+                raise self._refusal(path, status, "", "") from None
+            raise
+        if status < 400:
+            return d
+        if status == 401:
+            self._drop_clock(SPOT)                                  # nbf/exp outside the window reads as 401: read the clock again
+        err = d if isinstance(d, Mapping) else {}
+        code = err.get("error") or err.get("error_details") or err.get("code") or ""
+        raise self._refusal(path, status, code, err.get("message", ""))
+
+    def _server_time_ms(self, market_type: str) -> int:
+        d = self._call("GET", "/api/v3/brokerage/time", signed=False)
+        return _int_ms(d.get("epochMillis") if isinstance(d, Mapping) else None, "epochMillis")
+
+    def prepare(self, order: Mapping[str, Any]) -> PreparedOrder:
+        """The shared checks, then Coinbase's own: a market order only as a reduction (it needs no price: an emergency flatten is never
+        refused for the lack of one), and a stop's 10 % worst price kept on at least one tick."""
+        want_market = order.get("market", False) if isinstance(order, Mapping) else False
+        if not isinstance(want_market, bool):
+            raise PreSendRefusal("BAD_MARKET_FLAG")
+        market_order = want_market and isinstance(order, Mapping) and order.get("kind", "order") == "order"
+        if market_order:
+            if order.get("reduce_only", False) is not True:
+                raise PreSendRefusal("MARKET_ONLY_FOR_REDUCTIONS")
+            inst = self.instruments.get((order.get("symbol"), order.get("market_type", PERP)))
+            if order.get("price") is None and inst is not None:
+                order = {**order, "price": inst.tick_size}       # a placeholder the shared checks read; never sent (market_market_ioc)
+        p = super().prepare(order)
+        if market_order:
+            p = replace(p, tif="Mkt", price=None)
+        if p.is_stop:
+            self._stop_limit(p)                                     # refused here, before the cloid is recorded, if it cannot be built
+        return p
+
+    @staticmethod
+    def _stop_limit(p: PreparedOrder) -> Decimal:
+        """A sell stop's limit: 10 % under the trigger, rounded down on the tick, never below one tick."""
+        i = p.inst
+        try:
+            with localcontext(EXACT):
+                worst = p.trigger * (1 - TRIGGER_SLIPPAGE)          # type: ignore[operator]
+            lim = round_to_step(worst, i.tick_size, ROUND_FLOOR)
+            return max(lim, i.tick_size)
+        except (TypeError, ValueError, ArithmeticError) as e:
+            raise PreSendRefusal(f"BAD_STOP:{str(e)[:40]}") from None
+
+    def _create(self, p: PreparedOrder) -> Optional[Dict[str, Any]]:
+        i = p.inst
+        try:
+            if p.is_stop:
+                cfg = coinbase_order_configuration("stop_limit_stop_limit_gtc", p.qty, limit_price=self._stop_limit(p),
+                                                   stop_price=p.trigger)
+            elif p.tif == "Mkt":
+                cfg = coinbase_order_configuration("market_market_ioc", p.qty)
+            elif p.tif == "Alo":
+                cfg = coinbase_order_configuration("limit_limit_gtc", p.qty, limit_price=p.price, post_only=True)
+            else:
+                cfg = coinbase_order_configuration(COINBASE_IOC_LIMIT_CONFIG, p.qty, limit_price=p.price)
+        except ValueError as e:                                     # nothing was sent: a refusal, never a raw error
+            raise PreSendRefusal(f"BAD_ORDER:{str(e)[:60]}") from None
+        body = {"client_order_id": p.cloid, "product_id": i.venue_symbol, "side": p.side.upper(), "order_configuration": cfg}
+        d = self._call("POST", "/api/v3/brokerage/orders", body=body)
+        if not isinstance(d, Mapping) or not isinstance(d.get("success"), bool):
+            raise MalformedVenueResponse("coinbase create answer has no success flag")
+        if d["success"]:
+            sr = d.get("success_response")
+            oid = sr.get("order_id") if isinstance(sr, Mapping) else None
+            if not isinstance(oid, str) or not _CB_ORDER_ID.fullmatch(oid):
+                raise MalformedVenueResponse("coinbase create answer has no order_id")
+            self._remember_order_id(p.cloid, oid)
+            return None                                             # an acknowledgement only: settled by lookup
+        er = d.get("error_response") if isinstance(d.get("error_response"), Mapping) else {}
+        reason = str(er.get("new_order_failure_reason") or er.get("preview_failure_reason") or er.get("error") or
+                     d.get("failure_reason") or "")
+        if not reason or reason in _CB_UNKNOWN:
+            raise VenueUnknownError(f"coinbase create: {scrub(reason, self._secrets())[:40] or 'no reason'}, outcome unknown")
+        raise self._refusal("/api/v3/brokerage/orders", 200, reason, er.get("message", ""))
+
+    def _row_for(self, cloid: str, row: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(row, Mapping) or row.get("client_order_id") != cloid:
+            return None
+        oid = row.get("order_id")
+        if isinstance(oid, str) and _CB_ORDER_ID.fullmatch(oid):
+            self._remember_order_id(cloid, oid)
+        return coinbase_order_answer(row)
+
+    def _find_row(self, inst: CexInstrument, cloid: str) -> Optional[Mapping[str, Any]]:
+        with self._lock:
+            oid = self._order_ids.get(cloid)
+        if oid is not None:
+            try:
+                d = self._call("GET", f"/api/v3/brokerage/orders/historical/{oid}")
+            except VenueHttpError as e:
+                if e.http_status != 404:
+                    raise
+            else:
+                row = d.get("order") if isinstance(d, Mapping) else None
+                if not isinstance(row, Mapping) or row.get("client_order_id") != cloid:
+                    raise MalformedVenueResponse("coinbase order answer does not carry this cloid")
+                return row
+        cursor = ""
+        for _ in range(self.lookup_max_pages):
+            params = [("product_ids", inst.venue_symbol), ("limit", str(COINBASE_LOOKUP_PAGE))] + ([("cursor", cursor)] if cursor else [])
+            d = self._call("GET", "/api/v3/brokerage/orders/historical/batch", params=params)
+            rows = d.get("orders") if isinstance(d, Mapping) else None
+            if not isinstance(rows, list):
+                raise MalformedVenueResponse("coinbase order list has no orders")
+            for r in rows:
+                if isinstance(r, Mapping) and r.get("client_order_id") == cloid:
+                    return r
+            nxt = _coinbase_next_cursor(d, "order list")
+            if nxt is None:
+                if oid is not None:                                 # it was created (or seen): absence here is index lag
+                    raise VenueUnknownError(f"coinbase: {cloid} has an order_id but is not listed yet; absence is not proven")
+                return None
+            cursor = nxt
+        raise VenueUnknownError(f"coinbase: {cloid} not in the newest {self.lookup_max_pages * COINBASE_LOOKUP_PAGE} orders; "
+                                "absence is not proven")
+
+    def _lookup_one(self, inst: CexInstrument, cloid: str, is_stop: bool) -> Optional[Dict[str, Any]]:
+        row = self._find_row(inst, cloid)
+        return None if row is None else self._row_for(cloid, row)
+
+    def _cancel_one(self, inst: CexInstrument, cloid: str, is_stop: bool) -> None:
+        """Cancels by the order_id this process already holds for cloid (no lookup in front of a cancel); otherwise finds it first."""
+        with self._lock:
+            oid: Any = self._order_ids.get(cloid)
+        if oid is None:
+            row = self._find_row(inst, cloid)
+            oid = row.get("order_id") if row is not None else None
+        if not isinstance(oid, str) or not _CB_ORDER_ID.fullmatch(oid):
+            raise VenueHttpError(f"coinbase: no order under {cloid}", 0, "NOT_FOUND")
+        d = self._call("POST", "/api/v3/brokerage/orders/batch_cancel", body={"order_ids": [oid]})
+        results = d.get("results") if isinstance(d, Mapping) else None
+        if not isinstance(results, list):
+            raise MalformedVenueResponse("coinbase batch_cancel answer has no results")
+        mine = next((r for r in results if isinstance(r, Mapping) and r.get("order_id") == oid), None)
+        if mine is None:
+            raise MalformedVenueResponse("coinbase batch_cancel answer does not name the order")
+        if mine.get("success") is not True:
+            raise self._refusal("/api/v3/brokerage/orders/batch_cancel", 200, mine.get("failure_reason", ""), "")
+
+    def _margin(self) -> Tuple[Decimal, Decimal, Tuple[Tuple[str, str], ...]]:
+        eq, used, unpriced, cursor = Decimal(0), Decimal(0), 0, ""
+        for _ in range(COINBASE_ACCOUNT_MAX_PAGES):
+            d = self._call("GET", "/api/v3/brokerage/accounts", params=[("limit", "250")] + ([("cursor", cursor)] if cursor else []))
+            rows = d.get("accounts") if isinstance(d, Mapping) else None
+            if not isinstance(rows, list):
+                raise MalformedVenueResponse("coinbase accounts answer has no accounts")
+            for a in rows:
+                if not isinstance(a, Mapping) or not isinstance(a.get("currency"), str):
+                    raise MalformedVenueResponse("coinbase account row has no currency")
+                avail_d, hold_d = a.get("available_balance"), a.get("hold")
+                avail = _fill(avail_d.get("value") if isinstance(avail_d, Mapping) else None, "available_balance")
+                hold = _fill(hold_d.get("value") if isinstance(hold_d, Mapping) else None, "hold")    # missing: malformed, never 0
+                cur = a["currency"]
+                with localcontext(EXACT):
+                    if cur in COINBASE_USD_CASH:
+                        eq, used = eq + avail + hold, used + hold
+                    elif avail + hold > 0:
+                        px = self._usd_price(cur) if self._usd_price is not None else None
+                        if isinstance(px, Decimal) and px.is_finite() and px > 0:
+                            eq, used = eq + (avail + hold) * px, used + hold * px
+                        else:
+                            unpriced += 1                          # left out: equity is understated, never overstated
+            nxt = _coinbase_next_cursor(d, "accounts")
+            if nxt is None:
+                break
+            cursor = nxt
+        else:
+            raise MalformedVenueResponse("coinbase accounts did not end within the page limit")
+        return eq, used, (("equity_usd", wire(eq)), ("hold_usd", wire(used)), ("unpriced_assets", str(unpriced)))
+
+
 # ------------------------------------------------------------------------------------------------ one transport for the rail
 class CexRoutingTransport:
-    """The one transport CexMultiVenueExecutor takes: each call goes to its venue's transport. An order for a venue it does not hold
-    is refused, nothing sent."""
+    """The one transport CexMultiVenueExecutor takes: each call goes to its venue's transport ("binance", "bybit", "okx",
+    "coinbase_adv"). An order for a venue it does not hold is refused, nothing sent."""
 
     def __init__(self, transports: Union[Mapping[str, CexSignedTransport], Iterable[CexSignedTransport]]):
         rows = list(transports.values()) if isinstance(transports, Mapping) else list(transports)
