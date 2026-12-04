@@ -118,6 +118,7 @@ def test_crash_after_intent_before_post_restart_looks_up_first(tmp_path, monkeyp
 
 
 def test_crash_without_order_hash_never_resends(tmp_path, monkeypatch):
+    monkeypatch.setattr(T, "_poly_local_order_hash", lambda order, neg_risk: None)   # no hash at all (W62 A-13 computes one)
     t, venue, _http = pm_transport(tmp_path, order_signer=lambda o, n: {"signature": "0x" + "1b" * 65})
     real = T.PolymarketClobTransport._request
     monkeypatch.setattr(T.PolymarketClobTransport, "_request",
@@ -429,6 +430,8 @@ def test_ack_the_order_hash_cannot_find_is_fsyncd_and_never_resent(tmp_path, mon
         if signer_hash:
             out["order_hash"] = signer_hash                                   # not the id the CLOB gives the order
         return out
+    if signer_hash is None:
+        monkeypatch.setattr(T, "_poly_local_order_hash", lambda order, neg_risk: None)   # no hash at all (W62 A-13 computes one)
     t, venue, _http = pm_transport(tmp_path, order_signer=signer)
     assert t.send(pm_open(cloid=OTHER))["accepted"] is True                   # the journal exists already
     cut = _power_cut(monkeypatch, tmp_path)
