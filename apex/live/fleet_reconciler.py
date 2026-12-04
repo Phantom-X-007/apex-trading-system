@@ -22,7 +22,8 @@ STATE TRANSITIONS (reconcile_boot / reconcile_periodic; one pass)
        one of the caller's resting intents (protective stops, resting closes) -> RESTING_INTENT_KEPT, never cancelled;
        reduce-only -> ORPHAN_REDUCE_ONLY_KEPT, trigger / OCO / stop (protective) -> ORPHAN_PROTECTIVE_KEPT, both RAIL_HALT, kept;
        a PERIODIC pass -> ORPHAN_HELD_PERIODIC -> RAIL_HALT (the pending snapshot predates the venue read, so a fresh order could look
-         orphaned); venue created_ms younger than lookup_grace_ms (or in the future) -> ORPHAN_TOO_RECENT -> RAIL_HALT, kept;
+         orphaned); venue created_ms younger than lookup_grace_ms (or in the future) -> ORPHAN_TOO_RECENT, kept, rail RECHECK (not
+         cleared, not halted; the caller re-runs reconcile_boot after rails[rail].recheck_after_ms);
        otherwise (BOOT only) cancel callable -> ORPHAN_CANCELLED, or ORPHAN_CANCEL_FAILED -> RAIL_HALT.
      drift: |live_qty - expected_qty| > tol_qty or |live_notional - expected_notional| > tol_usd -> POSITION_DRIFT -> RAIL_HALT, and with
        auto_unwind_on_drift a reduce-only order toward the expected size that never crosses zero (never opens risk), only on quantity
@@ -35,13 +36,17 @@ STATE TRANSITIONS (reconcile_boot / reconcile_periodic; one pass)
   5  cross-venue delta: for each DeltaPair the signed delta_usd of its live legs is summed; |net| > max_net_delta_usd ->
      DELTA_DRIFT_BREACH, a leg unreadable -> DELTA_UNVERIFIABLE; both halt only the pair's rails (surgical).
   6  every newly halted rail gets its durable RAIL_HALT_<rail> marker (DurableRailState.write_halt: first reason kept, the same marker
-     MainnetFleetRuntime reads before every opening); the receipt is written.
+     MainnetFleetRuntime reads before every opening; a sticky reason escalates this module's own recoverable marker); a rail halted
+     only for VENUE_UNREADABLE / PENDING_UNRESOLVED is cleared by a later fully passing pass on it (latch and own marker removed,
+     also after a restart); FOREIGN, DRIFT, orphan, delta, Stage 1 and breaker halts stay sticky; the receipt is written.
   evaluate_slippage_breaker: execution_slippage_meter records over a rolling window + the venue outcome streak -> SLIPPAGE_BREAKER_TRIP
-     -> RAIL_HALT (in process + durable marker).
+     -> breaker OPEN (durable marker) -> after its cooldown HALF_OPEN (opening_clip = BREAKER_HALF_OPEN_CLIP) -> a clean evaluation
+     with a half-open fill -> CLOSED (own marker removed); a trip from HALF_OPEN doubles the cooldown.
 
 INVARIANTS
   R1  opening_allowed(rail) is True only after a pass cleared that rail in this process, with no in-process latch, no breaker trip, no
-      GLOBAL_HALT file and no RAIL_HALT marker (both re-probed on every call; unknown = halted). Latches never clear in process.
+      GLOBAL_HALT file and no RAIL_HALT marker (both re-probed on every call; unknown = halted). Only recoverable latches (read /
+      lookup errors) clear, and only on a fully passing pass; a breaker closes only after a measured clean half-open fill.
   R2  reduction_allowed() is always True: halts, drift, orphans and breakers never block risk coming down.
   R3  The reconciler opens no risk: the only order it can originate is a reduce-only unwind, sized so the position never crosses zero.
   R4  Money is exact Decimal: float, bool, NaN, Infinity and out-of-range exponents are refused in every contract.
@@ -146,12 +151,38 @@ DELTA_DRIFT_BREACH = "DELTA_DRIFT_BREACH"
 DELTA_UNVERIFIABLE = "DELTA_UNVERIFIABLE"
 SLIPPAGE_BREAKER_TRIP = "SLIPPAGE_BREAKER_TRIP"
 
+RAIL_LATCH_CLEARED = "RAIL_LATCH_CLEARED"
+RAIL_HALT_MARKER_CLEARED = "RAIL_HALT_MARKER_CLEARED"
+SLIPPAGE_BREAKER_OPEN = "SLIPPAGE_BREAKER_OPEN"
+SLIPPAGE_BREAKER_HALF_OPEN = "SLIPPAGE_BREAKER_HALF_OPEN"
+
+# ORPHAN_TOO_RECENT is not halting: it leaves the rail RECHECK (not cleared, openings blocked) until a BOOT pass after the grace.
 _HALTING = frozenset({RAIL_HALT_MARKER_PRESENT, RAIL_NOT_WIRED_WITH_STATE, VENUE_UNREADABLE, PENDING_UNRESOLVED, ORPHAN_CANCEL_FAILED,
-                      ORPHAN_REDUCE_ONLY_KEPT, ORPHAN_PROTECTIVE_KEPT, ORPHAN_HELD_PERIODIC, ORPHAN_TOO_RECENT, FOREIGN_ORDER, POSITION_DRIFT, DUPLICATE_POSITION_KEY, STAGE1_ORPHAN_PENDING, STAGE1_JOURNAL_CORRUPT,
-                      DELTA_DRIFT_BREACH, DELTA_UNVERIFIABLE, SLIPPAGE_BREAKER_TRIP})
+                      ORPHAN_REDUCE_ONLY_KEPT, ORPHAN_PROTECTIVE_KEPT, ORPHAN_HELD_PERIODIC, FOREIGN_ORDER, POSITION_DRIFT,
+                      DUPLICATE_POSITION_KEY, STAGE1_ORPHAN_PENDING, STAGE1_JOURNAL_CORRUPT, DELTA_DRIFT_BREACH, DELTA_UNVERIFIABLE,
+                      SLIPPAGE_BREAKER_TRIP})
+# Halts caused only by a read / lookup error: a later fully passing pass on the rail (venue read, every pending order resolved, no
+# orphan, positions matched, no delta breach) clears the latch and its own RAIL_HALT marker. Every other halt is sticky (operator).
+_RECOVERABLE = frozenset({VENUE_UNREADABLE, PENDING_UNRESOLVED})
+# Marker reasons this module wrote for a recoverable cause (ORPHAN_TOO_RECENT: older builds latched that timing state as a halt).
+_RECOVERABLE_MARKERS = frozenset(f"{MODULE_ID}:{k}" for k in _RECOVERABLE | {ORPHAN_TOO_RECENT})
+_BREAKER_MARKER_PREFIX = f"{MODULE_ID}:{SLIPPAGE_BREAKER_TRIP}:"
 # A rail whose pass saw any of these is not unwound: its live book may not yet reflect a fill the pass just learned about.
 _UNWIND_BLOCKERS = frozenset({PENDING_RESOLVED, PENDING_UNRESOLVED, TRACKED_ORDER_NOT_ON_VENUE, VENUE_UNREADABLE})
-_REJECT_OUTCOMES =frozenset({"REJECTED", "VENUE_REJECTED", "PARTIAL", "PARTIAL_FILL_ANOMALY", "UNSETTLED", "SEND_UNCONFIRMED"})
+# PARTIAL is a normal IOC outcome (filled what the book had), not a reject; PARTIAL_FILL_ANOMALY still counts.
+_REJECT_OUTCOMES = frozenset({"REJECTED", "VENUE_REJECTED", "PARTIAL_FILL_ANOMALY", "UNSETTLED", "SEND_UNCONFIRMED"})
+
+# Slippage breaker recovery (in process; timing only, not money). A trip is OPEN for its cooldown, then HALF_OPEN: opening_allowed
+# stays False (as does the durable RAIL_HALT marker, so a marker-only consumer stays blocked) and opening_clip answers
+# BREAKER_HALF_OPEN_CLIP. The first clean evaluation that measured a fill made after the half-open start CLOSES the breaker (its own
+# marker removed). A trip while HALF_OPEN, or within BREAKER_MEMORY_MS of the last close, doubles the cooldown (capped); a trip while
+# OPEN restarts the same cooldown. A restart forgets the timer: the breaker's marker is then sticky (operator).
+BREAKER_BASE_COOLDOWN_MS = 15 * 60_000
+BREAKER_MAX_COOLDOWN_MS = 24 * 3_600_000
+BREAKER_MEMORY_MS = 24 * 3_600_000
+BREAKER_HALF_OPEN_CLIP = Decimal("0.25")
+BREAKER_CLOSED, BREAKER_OPEN, BREAKER_HALF_OPEN = "CLOSED", "OPEN", "HALF_OPEN"
+VERDICT_RECHECK, RAIL_RECHECK = "RECHECK", "RECHECK"
 
 _EXACT = Context(prec=80, rounding=ROUND_HALF_EVEN, traps=[InvalidOperation])
 _MAX_ABS_EXPONENT = 40
@@ -394,7 +425,7 @@ class RailAdapter:
 class SlippageBreakerPolicy:
     max_avg_slip_bp: Decimal           # rolling mean of gap_bp (realised - modelled) above this trips
     max_single_fill_slip_bp: Decimal   # any one fill's gap_bp above this trips
-    max_consecutive_rejects: int       # a trailing streak of this many rejects / partials / unconfirmed trips
+    max_consecutive_rejects: int       # a trailing streak of this many rejects / partial-fill anomalies / unconfirmed trips
     window: int = 20                   # fills in the rolling window (most recent last)
 
     def __post_init__(self) -> None:
@@ -764,12 +795,27 @@ class FleetReconciler:
         self._rail_latch: Dict[str, str] = {}
         self._cleared: Set[str] = set()
         self._breaker_trips: List[Dict[str, Any]] = []
+        self._breaker: Dict[str, Dict[str, Any]] = {}
 
     # ---- gates
-    def opening_allowed(self, rail: str) -> Tuple[bool, str]:
-        """(allowed, reason). R1: cleared by a pass in this process, no latch, no GLOBAL_HALT file, no RAIL_HALT marker."""
+    def opening_allowed(self, rail: str, *, now_ms: Optional[int] = None) -> Tuple[bool, str]:
+        """(allowed, reason). R1: cleared by a pass in this process, no latch, no open or half-open slippage breaker (without now_ms a
+        tripped breaker counts as OPEN), no GLOBAL_HALT file, no RAIL_HALT marker. Full clip only; see opening_clip."""
+        return self._gate(rail, now_ms, half_open_ok=False)
+
+    def opening_clip(self, rail: str, *, now_ms: int) -> Tuple[Decimal, str]:
+        """(fraction of the normal opening clip, reason): 1 when opening_allowed, BREAKER_HALF_OPEN_CLIP while the rail's slippage
+        breaker is HALF_OPEN and nothing else blocks it, else 0. Only a clip-aware caller may open on a half-open rail."""
+        ok, why = self._gate(rail, now_ms, half_open_ok=True)
+        if not ok:
+            return Decimal(0), why
+        return (BREAKER_HALF_OPEN_CLIP, why) if why == SLIPPAGE_BREAKER_HALF_OPEN else (Decimal(1), why)
+
+    def _gate(self, rail: str, now_ms: Optional[int], *, half_open_ok: bool) -> Tuple[bool, str]:
         if rail not in STAGE_RAILS:
             return False, "UNKNOWN_RAIL"
+        if now_ms is not None and (type(now_ms) is not int or now_ms <= 0):
+            return False, "BAD_NOW_MS"
         with self._lock:
             if self._global_latch:
                 return False, f"GLOBAL_HALT_LATCHED:{self._global_latch}"
@@ -777,13 +823,39 @@ class FleetReconciler:
                 return False, f"RAIL_HALT_LATCHED:{self._rail_latch[rail]}"
             if rail not in self._cleared:
                 return False, "NOT_RECONCILED"
+            phase = self._breaker_phase(rail, now_ms)
+            if phase == BREAKER_OPEN:
+                return False, SLIPPAGE_BREAKER_OPEN
+            if phase == BREAKER_HALF_OPEN and not half_open_ok:
+                return False, f"{SLIPPAGE_BREAKER_HALF_OPEN}:USE_OPENING_CLIP"
+            own_marker = self._breaker[rail]["marker_reason"] if phase == BREAKER_HALF_OPEN else None
         gh, err = fleet.probe_flag(self.global_halt_path)
         if gh != "absent":
             return False, f"GLOBAL_HALT_FILE:{err or 'PRESENT'}"
         marker, reason = DurableRailState(self.state_dir, rail).halt_marker()
-        if marker != "absent":
+        if marker != "absent" and not (marker == "active" and own_marker and reason == own_marker):
             return False, f"RAIL_HALT_MARKER:{reason}"
-        return True, "CLEAR"
+        return (True, SLIPPAGE_BREAKER_HALF_OPEN) if phase == BREAKER_HALF_OPEN else (True, "CLEAR")
+
+    def _breaker_phase(self, rail: str, now_ms: Optional[int]) -> str:
+        b = self._breaker.get(rail)
+        if b is None or b["state"] == BREAKER_CLOSED:
+            return BREAKER_CLOSED
+        if now_ms is None or now_ms < b["tripped_at_ms"] + b["cooldown_ms"]:
+            return BREAKER_OPEN
+        return BREAKER_HALF_OPEN
+
+    def breaker_state(self, rail: str, *, now_ms: Optional[int] = None) -> Dict[str, Any]:
+        """The rail's breaker: phase, trips, tripped_at_ms, cooldown_ms, half_open_at_ms. After a trip the caller passes only outcomes
+        observed after tripped_at_ms (fills at or before it are left out automatically); a stale reject streak trips again."""
+        _rail(rail)
+        with self._lock:
+            b = dict(self._breaker.get(rail) or {})
+            phase = self._breaker_phase(rail, now_ms)
+        out = {"rail": rail, "phase": phase, "trips": b.get("trips", 0), "tripped_at_ms": b.get("tripped_at_ms"),
+               "cooldown_ms": b.get("cooldown_ms"), "closed_at_ms": b.get("closed_at_ms")}
+        out["half_open_at_ms"] = b["tripped_at_ms"] + b["cooldown_ms"] if b else None
+        return out
 
     @staticmethod
     def reduction_allowed(rail: str = "") -> bool:
@@ -792,12 +864,42 @@ class FleetReconciler:
 
     # ---- halts
     def _latch_rail(self, rail: str, reason: str, ts: str) -> Dict[str, Any]:
+        """First reason kept, except that a sticky reason replaces a recoverable one, in process and in this module's own marker (so
+        a later clean pass or a restart cannot clear a halt that was escalated)."""
         with self._lock:
-            first = rail not in self._rail_latch
-            self._rail_latch.setdefault(rail, reason)
+            prev = self._rail_latch.get(rail)
+            upgrade = prev in _RECOVERABLE and reason not in _RECOVERABLE
+            if prev is None or upgrade:
+                self._rail_latch[rail] = reason
             self._cleared.discard(rail)
-        marker = DurableRailState(self.state_dir, rail).write_halt(f"{MODULE_ID}:{reason}", ts) if first else "LATCH_ALREADY_HELD"
+            if prev is not None and not upgrade:
+                return {"rail": rail, "reason": reason, "marker": "LATCH_ALREADY_HELD"}
+            st = DurableRailState(self.state_dir, rail)
+            want = f"{MODULE_ID}:{reason}"
+            marker = st.write_halt(want, ts)
+            if marker == "RAIL_HALT_MARKER_ALREADY_PRESENT" and reason not in _RECOVERABLE:
+                state, cur = st.halt_marker()
+                if state == "active" and cur in _RECOVERABLE_MARKERS:
+                    marker = self._replace_marker(st, cur, want, ts)
         return {"rail": rail, "reason": reason, "marker": marker}
+
+    @staticmethod
+    def _replace_marker(st: DurableRailState, expect: str, want: Optional[str], ts: str) -> str:
+        """Compare-and-replace (want) or compare-and-remove (want None) of a marker this module wrote; any other marker is left alone."""
+        state, cur = st.halt_marker()
+        if state == "absent" and want is None:
+            return "RAIL_HALT_MARKER_ABSENT"
+        if state != "active" or cur != expect or fleet.probe_flag(st.halt_path)[0] != "active":
+            return "RAIL_HALT_MARKER_CHANGED"
+        try:
+            if want is None:
+                os.remove(st.halt_path)
+                return "RAIL_HALT_MARKER_REMOVED"
+            doc = {"rail_id": st.rail_id, "reason": _clean(want), "triggered_at_utc": _clean(ts, 40), "source": MODULE_ID}
+            write_durable(st.halt_path, json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("ascii"), backup=False)
+            return "RAIL_HALT_MARKER_ESCALATED"
+        except Exception as exc:
+            return f"RAIL_HALT_MARKER_REPLACE_FAILED:{type(exc).__name__}"
 
     def _latch_global(self, reason: str, ts: str) -> Dict[str, Any]:
         with self._lock:
@@ -901,7 +1003,9 @@ class FleetReconciler:
         if phase != "BOOT":
             return row(ORPHAN_HELD_PERIODIC, "CANCEL_ONLY_AT_BOOT")
         if o.created_ms is not None and now_ms - o.created_ms < self.lookup_grace_ms:
-            return row(ORPHAN_TOO_RECENT, "WITHIN_LOOKUP_GRACE")
+            out = row(ORPHAN_TOO_RECENT, "WITHIN_LOOKUP_GRACE")          # not cleared yet: re-check with a BOOT pass after this
+            out["detail"]["recheck_after_ms"] = o.created_ms + self.lookup_grace_ms
+            return out
         if adapter.cancel is None:
             return row(ORPHAN_CANCEL_FAILED, "NO_CANCEL_CALLABLE")
         try:
@@ -916,8 +1020,11 @@ class FleetReconciler:
         f: List[Dict[str, Any]] = []
         adapter = self._adapters.get(rail)
         marker, reason = DurableRailState(self.state_dir, rail).halt_marker()
-        if marker != "absent":
-            f.append({"kind": RAIL_HALT_MARKER_PRESENT, "rail": rail, "detail": {"reason": reason}})
+        breaker = self._breaker.get(rail)
+        if marker != "absent" and not (marker == "active" and breaker and self._breaker_phase(rail, now_ms) != BREAKER_CLOSED
+                                       and reason == breaker["marker_reason"]):          # the live breaker gates its own marker
+            f.append({"kind": RAIL_HALT_MARKER_PRESENT, "rail": rail,
+                      "detail": {"reason": reason, "recoverable": marker == "active" and reason in _RECOVERABLE_MARKERS}})
         if adapter is None:
             live_by_rail[rail] = None
             if expected or pending:
@@ -1033,8 +1140,8 @@ class FleetReconciler:
 
     def reconcile_periodic(self, expected: Sequence[ExpectedPosition] = (), pending: Sequence[PendingOrderRecord] = (), *,
                            now_ms: int, intents: Iterable[str] = ()) -> Dict[str, Any]:
-        """Same checks on a schedule; a finding halts the rail, a clean pass never clears a latch, and an orphan is never cancelled
-        (ORPHAN_HELD_PERIODIC halts the rail instead: the pending snapshot predates the venue read)."""
+        """Same checks on a schedule; a finding halts the rail, a fully passing pass clears only a recoverable latch, and an orphan
+        is never cancelled (ORPHAN_HELD_PERIODIC halts the rail instead: the pending snapshot predates the venue read)."""
         return self._reconcile("PERIODIC", expected, pending, now_ms, intents)
 
     def _reconcile(self, phase: str, expected: Sequence[ExpectedPosition], pending: Sequence[PendingOrderRecord],
@@ -1087,26 +1194,50 @@ class FleetReconciler:
 
             rails: Dict[str, Dict[str, Any]] = {}
             for rail in STAGE_RAILS:
-                reasons = sorted({x["kind"] for x in report["findings"] if x.get("rail") == rail and x["kind"] in _HALTING})
-                if rail in self._rail_latch and not reasons:
-                    reasons = [f"LATCHED:{self._rail_latch[rail]}"]
-                if reasons:
-                    if not reasons[0].startswith("LATCHED:"):
-                        report["halts"].append(self._latch_rail(rail, reasons[0], ts))
+                rows = [x for x in report["findings"] if x.get("rail") == rail]
+                reasons = sorted({x["kind"] for x in rows if x["kind"] in _HALTING})
+                markers = [x["detail"] for x in rows if x["kind"] == RAIL_HALT_MARKER_PRESENT]
+                own_marker = markers[0]["reason"] if markers and all(m["recoverable"] for m in markers) else None
+                blocking = [k for k in reasons if not (k == RAIL_HALT_MARKER_PRESENT and own_marker)]
+                recheck = [x["detail"]["recheck_after_ms"] for x in rows if x["kind"] == ORPHAN_TOO_RECENT]
+                latch = self._rail_latch.get(rail)
+                if blocking:
+                    sticky = [k for k in blocking if k not in _RECOVERABLE]
+                    report["halts"].append(self._latch_rail(rail, (sticky or blocking)[0], ts))
                     rails[rail] = {"status": RAIL_HALTED, "reasons": reasons}
+                elif latch is not None and latch not in _RECOVERABLE:
+                    rails[rail] = {"status": RAIL_HALTED, "reasons": [f"LATCHED:{latch}"]}
+                elif recheck:
+                    rails[rail] = {"status": RAIL_RECHECK, "reasons": [ORPHAN_TOO_RECENT] + ([f"LATCHED:{latch}"] if latch else []),
+                                   "recheck_after_ms": max(recheck)}
                 elif rail not in self._adapters:
-                    rails[rail] = {"status": RAIL_NOT_WIRED, "reasons": []}
-                else:
-                    rails[rail] = {"status": RAIL_CLEAR, "reasons": []}
+                    rails[rail] = ({"status": RAIL_HALTED, "reasons": reasons} if reasons
+                                   else {"status": RAIL_NOT_WIRED, "reasons": []})
+                else:                       # a fully passing pass: a recoverable latch and this module's recoverable marker clear
+                    if latch is not None:
+                        del self._rail_latch[rail]
+                        report["findings"].append({"kind": RAIL_LATCH_CLEARED, "rail": rail, "detail": {"reason": latch}})
+                    if own_marker:
+                        code = self._replace_marker(DurableRailState(self.state_dir, rail), own_marker, None, ts)
+                        report["findings"].append({"kind": RAIL_HALT_MARKER_CLEARED, "rail": rail,
+                                                   "detail": {"reason": own_marker, "code": code}})
+                        if code not in ("RAIL_HALT_MARKER_REMOVED", "RAIL_HALT_MARKER_ABSENT"):
+                            rails[rail] = {"status": RAIL_HALTED, "reasons": reasons}
+                            continue
                     self._cleared.add(rail)
+                    phase = self._breaker_phase(rail, now_ms)
+                    rails[rail] = ({"status": RAIL_CLEAR, "reasons": []} if phase == BREAKER_CLOSED else
+                                   {"status": RAIL_HALTED, "reasons": [SLIPPAGE_BREAKER_OPEN if phase == BREAKER_OPEN
+                                                                       else SLIPPAGE_BREAKER_HALF_OPEN]})
             return self._finish(report, rails=rails)
 
     def _finish(self, report: Dict[str, Any], *, rails: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
         report["rails"] = rails
         report["rails_cleared"] = [r for r in STAGE_RAILS if rails[r]["status"] == RAIL_CLEAR]
         report["rails_halted"] = [r for r in STAGE_RAILS if rails[r]["status"] == RAIL_HALTED]
+        report["rails_recheck"] = [r for r in STAGE_RAILS if rails[r]["status"] == RAIL_RECHECK]
         report["verdict"] = (VERDICT_GLOBAL_HALT if report["global_halt"] else VERDICT_RAIL_HALT if report["rails_halted"]
-                             else VERDICT_PASS)
+                             else VERDICT_RECHECK if report["rails_recheck"] else VERDICT_PASS)
         report["breaker_trips"] = list(self._breaker_trips)
         doc = seal_receipt(report)
         try:
@@ -1128,9 +1259,15 @@ class FleetReconciler:
         _rail(rail)
         if not isinstance(policy, SlippageBreakerPolicy) or type(now_ms) is not int or now_ms <= 0:
             raise ReconcileContractError("policy must be SlippageBreakerPolicy and now_ms a positive int")
+        with self._lock:
+            b = dict(self._breaker.get(rail) or {})
+            phase = self._breaker_phase(rail, now_ms)
         window = list(fills)[-policy.window:]
+        if b:                                        # a fill is judged once: those up to the last trip are already accounted for
+            window = [r for r in window if not (isinstance(r, Mapping) and r.get("ok") is True and type(r.get("fill_ts_ms")) is int
+                                                and r["fill_ts_ms"] <= b["tripped_at_ms"])]
         reasons: List[str] = []
-        detail: Dict[str, Any] = {"window_fills": len(window)}
+        detail: Dict[str, Any] = {"window_fills": len(window), "breaker_phase": phase}
         # summarize_slippage_gap counts meter rejects (ok False) and leaves them out of the means, as the reject streak is the policy
         # for those; anything else that is not a sound ok record fails the whole summary closed.
         summary = summarize_slippage_gap(window)
@@ -1168,17 +1305,49 @@ class FleetReconciler:
                                              "max_single_fill_slip_bp": policy.max_single_fill_slip_bp,
                                              "max_consecutive_rejects": policy.max_consecutive_rejects}}
         if reasons:
-            result["halt"] = self._latch_rail(rail, f"{SLIPPAGE_BREAKER_TRIP}:{reasons[0]}", result["ts_utc"])
-            with self._lock:
-                self._breaker_trips.append({"rail": rail, "ts_utc": result["ts_utc"], "reasons": list(reasons)})
+            result["halt"] = self._trip_breaker(rail, b, phase, reasons, now_ms, result["ts_utc"])
+        elif phase == BREAKER_HALF_OPEN and any(isinstance(r, Mapping) and r.get("ok") is True and type(r.get("fill_ts_ms")) is int
+                                                and r["fill_ts_ms"] >= b["tripped_at_ms"] + b["cooldown_ms"] for r in window):
+            with self._lock:             # a clean evaluation that measured a half-open fill closes the breaker
+                live = self._breaker[rail]
+                code = (self._replace_marker(DurableRailState(self.state_dir, rail), live["marker_reason"], None, result["ts_utc"])
+                        if live["marker_reason"] else "RAIL_HALT_MARKER_ABSENT")
+                if code in ("RAIL_HALT_MARKER_REMOVED", "RAIL_HALT_MARKER_ABSENT"):
+                    live.update(state=BREAKER_CLOSED, closed_at_ms=now_ms)
+            result["breaker_close"] = {"code": code, "closed": live["state"] == BREAKER_CLOSED}
+        result["breaker"] = self.breaker_state(rail, now_ms=now_ms)
         return seal_receipt(result)
+
+    def _trip_breaker(self, rail: str, b: Dict[str, Any], phase: str, reasons: List[str], now_ms: int, ts: str) -> Dict[str, Any]:
+        """OPEN the breaker: restart the same cooldown while OPEN, double it (capped) from HALF_OPEN or within BREAKER_MEMORY_MS of the
+        last close, else BREAKER_BASE_COOLDOWN_MS. Durable RAIL_HALT marker (a recoverable marker of this module is escalated)."""
+        if phase == BREAKER_OPEN:
+            trips, cooldown = b["trips"], b["cooldown_ms"]
+        elif phase == BREAKER_HALF_OPEN or (b.get("closed_at_ms") is not None and now_ms - b["closed_at_ms"] < BREAKER_MEMORY_MS):
+            trips, cooldown = b["trips"] + 1, min(2 * b["cooldown_ms"], BREAKER_MAX_COOLDOWN_MS)
+        else:
+            trips, cooldown = 1, BREAKER_BASE_COOLDOWN_MS
+        want = f"{_BREAKER_MARKER_PREFIX}{reasons[0]}"
+        with self._lock:
+            st = DurableRailState(self.state_dir, rail)
+            marker = st.write_halt(want, ts)
+            state, cur = st.halt_marker()
+            if state == "active" and cur in _RECOVERABLE_MARKERS:
+                marker = self._replace_marker(st, cur, want, ts)
+                state, cur = st.halt_marker()
+            own = cur if state == "active" and isinstance(cur, str) and cur.startswith(_BREAKER_MARKER_PREFIX) else None
+            self._breaker[rail] = {"state": BREAKER_OPEN, "trips": trips, "tripped_at_ms": now_ms, "cooldown_ms": cooldown,
+                                   "closed_at_ms": None, "marker_reason": own}
+            self._breaker_trips.append({"rail": rail, "ts_utc": ts, "reasons": list(reasons)})
+        return {"rail": rail, "reason": f"{SLIPPAGE_BREAKER_TRIP}:{reasons[0]}", "marker": marker}
 
     def status(self) -> Dict[str, Any]:
         with self._lock:
             return {"module": MODULE_ID, "live_order_capable": LIVE_ORDER_CAPABLE, "strict_mainnet_only": STRICT_MAINNET_ONLY,
                     "global_latch": self._global_latch, "rail_latches": dict(self._rail_latch),
                     "cleared": [r for r in STAGE_RAILS if r in self._cleared], "wired": sorted(self._adapters),
-                    "breaker_trips": len(self._breaker_trips)}
+                    "breaker_trips": len(self._breaker_trips),
+                    "breakers": {r: {k: v for k, v in b.items() if k != "marker_reason"} for r, b in sorted(self._breaker.items())}}
 
 
 __all__ = [

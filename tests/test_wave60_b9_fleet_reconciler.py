@@ -282,13 +282,13 @@ def test_unresolved_pending_latches_surgical_rail_halt(tmp_path, lookup, age_ms,
 def test_rail_halt_marker_is_sticky_and_shared_with_mainnet_wiring(tmp_path):
     from apex.live.mainnet_fleet_wiring import DurableRailState
     exp, _ = _book()
-    pend = [fr.PendingOrderRecord(rail="PREDICTION_MARKETS_WEATHER", venue="polymarket", cloid="apx-pm-1", state="SENDING",
-                                  created_ms=NOW - 600_000)]
-    rec = _reconciler(tmp_path, Calls())
-    assert rec.reconcile_boot(exp, pend, now_ms=NOW)["rails_halted"] == ["PREDICTION_MARKETS_WEATHER"]
+    orders = [_order("PREDICTION_MARKETS_WEATHER", "7", cloid="hand-placed")]          # no owns callable -> FOREIGN_ORDER (sticky)
+    rec = _reconciler(tmp_path, Calls(), overrides={"PREDICTION_MARKETS_WEATHER": {"orders": orders}})
+    assert rec.reconcile_boot(exp, now_ms=NOW)["rails_halted"] == ["PREDICTION_MARKETS_WEATHER"]
     state, reason = DurableRailState(tmp_path / "state", "PREDICTION_MARKETS_WEATHER").halt_marker()
     assert state == "active" and reason.startswith(fr.MODULE_ID)
-    # the pending record is gone now, but neither a periodic pass nor a restart clears the halt
+    # the foreign order is gone now, but neither a periodic pass nor a restart clears a sticky halt
+    orders.clear()
     out = rec.reconcile_periodic(exp, now_ms=NOW + 60_000)
     assert out["rails"]["PREDICTION_MARKETS_WEATHER"]["status"] == "RAIL_HALT"
     rec2 = _reconciler(tmp_path, Calls())
