@@ -434,6 +434,192 @@ export function fleet_kernels_contract() {
   return FLEET_KERNELS_CONTRACT;
 }
 
+// ================================================================================================ 17. stage kernels (Wave 60 PR-B6)
+/**
+ * Exact JS BigInt twin of the 17th native kernel `atom_oev_nash_bid_and_felix_batch` (rust/apex-core/src/stage_kernels.rs,
+ * contract `stage_kernels/1`, shared with the 5 PyO3 stage kernels and apex/core_bridge.py). Same signature, output shape,
+ * boundary decoding and refusal text as the native addon (index.mjs turns the addon's array-like objects into Arrays).
+ */
+export const STAGE_KERNELS_CONTRACT_VERSION = 1;
+
+export const STAGE_KERNELS_CONSTS = Object.freeze([
+  ["SK_BPS_DENOM", 10_000n],
+  ["SK_PX_SCALE", 100_000_000n],
+  ["SK_MICRO", 1_000_000n],
+  ["SK_E18", 1_000_000_000_000_000_000n],
+  ["SK_Q96", 1n << 96n],
+  ["SK_MAX_VENUES", 64n],
+  ["SK_MAX_INTENTS", 4_096n],
+  ["SK_MIN_OUTCOMES", 2n],
+  ["SK_MAX_OUTCOMES", 64n],
+  ["SK_MAX_TROVES", 1_024n],
+  ["SK_CL_MAX_TICK", 443_636n],
+  ["SK_DAYS_PER_YEAR", 365n],
+  ["SK_MAX_HORIZON_DAYS", 36_500n],
+  ["SK_ATOM_MAX_SOLVERS", 10_000n],
+  ["SK_OPT_MAX_PRICE", 1_000_000_000_000n],
+  ["SK_OPT_MAX_YEARS", 100n],
+  ["SK_OPT_MAX_ABS_RATE", 1n],
+  ["SK_OPT_MAX_SVI", 100n],
+  ["SK_OPT_NCDF_HART_WEST", 1n],
+  ["SK_NET_REDUCTION_FIRST", 1n],
+  ["SK_FELIX_MAX_MCR_BP", 100_000n],
+]);
+
+export const STAGE_KERNELS_CONTRACT =
+  `stage_kernels/${STAGE_KERNELS_CONTRACT_VERSION}` +
+  STAGE_KERNELS_CONSTS.map(([k, v]) => `;${k}=${v.toString()}`).join("");
+
+export const STAGE_NAPI_KERNELS = Object.freeze(["atom_oev_nash_bid_and_felix_batch"]);
+
+const SK = Object.fromEntries(STAGE_KERNELS_CONSTS);
+const minOf = (...xs) => xs.reduce((a, b) => (b < a ? b : a));
+
+function parseAtom(v) {
+  const o = expectObject(v, "Atom OEV section");
+  return {
+    gross_bonus_wei: reqU(o, "gross_bonus_wei", 128),
+    cost_wei: optU(o, "cost_wei", 128, 0n),
+    spent_today_wei: optU(o, "spent_today_wei", 128, 0n),
+    token_raw_per_hype: reqU(o, "token_raw_per_hype", 128),
+    solvers: reqU(o, "solvers", 32),
+    share_floor_bps: reqU(o, "share_floor_bps", 32),
+    share_ceil_bps: reqU(o, "share_ceil_bps", 32),
+    per_tx_bid_cap_wei: reqU(o, "per_tx_bid_cap_wei", 128),
+    daily_cap_wei: reqU(o, "daily_cap_wei", 128),
+    min_profit_wei: reqU(o, "min_profit_wei", 128),
+    gas_units: optU(o, "gas_units", 128, 0n),
+  };
+}
+
+function parseFelix(v) {
+  const o = expectObject(v, "Felix batch section");
+  const mcrBp = reqU(o, "mcr_bp", 32);
+  const minProfitWei = optU(o, "min_profit_wei", 128, 0n);
+  const list = req(o, "troves");
+  if (!Array.isArray(list)) throw new TypeError("troves must be an Array");
+  if (BigInt(list.length) > SK.SK_MAX_TROVES) {
+    throw new RangeError(`troves: ${list.length} items, at most ${SK.SK_MAX_TROVES}`);
+  }
+  const troves = list.map((item) => {
+    const t = expectObject(item, "a Felix trove");
+    return {
+      debt_wei: reqU(t, "debt_wei", 128),
+      collateral_value_wei: reqU(t, "collateral_value_wei", 128),
+      liq_bonus_bp: reqU(t, "liq_bonus_bp", 32),
+      gas_cost_wei: optU(t, "gas_cost_wei", 128, 0n),
+    };
+  });
+  return { mcrBp, minProfitWei, troves };
+}
+
+/** The Atom sealed-bid rule, line for line with stage_kernels.rs atom_oev_nash_bid (and atom_oev_solver.mjs evalAtomBid). */
+function atomNashBid(a) {
+  if (a.solvers > SK.SK_ATOM_MAX_SOLVERS) throw invalid("solvers must be at most 10000");
+  if (!(a.share_floor_bps > 0n && a.share_floor_bps <= a.share_ceil_bps && a.share_ceil_bps < BPS)) {
+    throw invalid("the bid share band must satisfy 0 < floor <= ceil < 10000 bps");
+  }
+  if (a.min_profit_wei === 0n) throw invalid("min_profit_wei must be positive");
+  const dailyLeft = a.daily_cap_wei > a.spent_today_wei ? a.daily_cap_wei - a.spent_today_wei : 0n;
+  const n = a.solvers;
+  const nash = n > 1n ? (BPS * (n - 1n)) / n : a.share_floor_bps;
+  const share = minOf(a.share_ceil_bps, nash > a.share_floor_bps ? nash : a.share_floor_bps);
+  const no = (reason) => ({
+    should_bid: false,
+    reason,
+    bid_wei: 0n,
+    expected_net_profit_wei: 0n,
+    profit_per_gas_wei: 0n,
+    share_bps: 0n,
+    nash_share_bps: share,
+    min_net_profit_token_raw: 0n,
+    daily_remaining_cap_wei: dailyLeft,
+  });
+  if (a.token_raw_per_hype === 0n) return no("NO_TOKEN_PRICE");
+  if (a.gross_bonus_wei <= a.cost_wei) return no("NO_VALUE");
+  const value = a.gross_bonus_wei - a.cost_wei;
+  const floorWei = ceilMd(value, a.share_floor_bps, BPS);
+  const ceilWei = floorMd(value, a.share_ceil_bps, BPS);
+  if (floorWei > ceilWei) return no("BAND_EMPTY");
+  const aimed = floorMd(value, share, BPS);
+  const target = minOf(ceilWei, aimed > floorWei ? aimed : floorWei);
+  const capLeft = minOf(a.per_tx_bid_cap_wei, dailyLeft);
+  const bid = minOf(target, capLeft, value > a.min_profit_wei ? value - a.min_profit_wei : 0n);
+  if (bid === 0n || bid < floorWei) return no(bid === capLeft ? "CAP_BELOW_FLOOR" : "NET_BELOW_FLOOR");
+  const net = value - bid;
+  if (net < a.min_profit_wei) return no("NET_BELOW_MIN");
+  const withMin = bid + a.min_profit_wei;
+  if (withMin > U128_MAX) throw overflow();
+  const minNetProfit = ceilMd(withMin, a.token_raw_per_hype, SK.SK_E18);
+  return {
+    should_bid: true,
+    reason: "OK",
+    bid_wei: bid,
+    expected_net_profit_wei: net,
+    profit_per_gas_wei: a.gas_units > 0n ? net / a.gas_units : 0n,
+    share_bps: floorMd(bid, BPS, value),
+    nash_share_bps: share,
+    min_net_profit_token_raw: minNetProfit,
+    daily_remaining_cap_wei: dailyLeft,
+  };
+}
+
+/** The Felix trove batch scorer, line for line with stage_kernels.rs felix_trove_batch. */
+function felixTroveBatch({ mcrBp, minProfitWei, troves }) {
+  if (mcrBp <= BPS || mcrBp > SK.SK_FELIX_MAX_MCR_BP) throw invalid("mcr_bp must be in 10001..=100000");
+  if (minProfitWei > I128_MAX) throw invalid("min_profit_wei must be at most 2^127 - 1");
+  if (BigInt(troves.length) > SK.SK_MAX_TROVES) throw invalid("at most 1024 troves");
+  const rows = troves.map((t, i) => {
+    if (t.debt_wei === 0n) throw invalid("trove debt_wei must be positive");
+    if (t.liq_bonus_bp > BPS) throw invalid("trove liq_bonus_bp must be at most 10000");
+    const liquidatable = t.collateral_value_wei * BPS < t.debt_wei * mcrBp;
+    let claim = (t.debt_wei * (BPS + t.liq_bonus_bp)) / BPS;
+    if (claim > U128_MAX) claim = U128_MAX;
+    const seized = t.collateral_value_wei < claim ? t.collateral_value_wei : claim;
+    const gross = seized >= t.debt_wei ? posI128(seized - t.debt_wei) : negI128(t.debt_wei - seized);
+    const net = checkedI128(gross - posI128(t.gas_cost_wei));
+    return {
+      index: BigInt(i),
+      liquidatable,
+      seized_wei: seized,
+      net_profit_wei: net,
+      profitable: liquidatable && net > 0n && net >= minProfitWei,
+    };
+  });
+  const picked = rows
+    .filter((r) => r.profitable)
+    .sort((a, b) => {
+      if (a.net_profit_wei !== b.net_profit_wei) return a.net_profit_wei > b.net_profit_wei ? -1 : 1;
+      return a.index < b.index ? -1 : a.index > b.index ? 1 : 0;
+    });
+  let total = 0n;
+  for (const r of picked) total = checkedI128(total + r.net_profit_wei);
+  return {
+    troves: rows,
+    profitable_count: BigInt(picked.length),
+    profitable_indices: picked.map((r) => r.index),
+    total_net_profit_wei: total,
+  };
+}
+
+/** Kernel 17 JS twin: `{ atom?, felix? }` -> `{ atom: {...} | null, felix: {...} | null }` (any section's refusal refuses). */
+export function atom_oev_nash_bid_and_felix_batch(...args) {
+  expectArgc(args, 1, "atom_oev_nash_bid_and_felix_batch");
+  const obj = expectObject(args[0], "Atom/Felix input");
+  const atomIn = optSection(obj, "atom");
+  const atom = atomIn === null ? null : parseAtom(atomIn);
+  const felixIn = optSection(obj, "felix");
+  const felix = felixIn === null ? null : parseFelix(felixIn);
+  const atomOut = atom === null ? null : atomNashBid(atom);
+  const felixOut = felix === null ? null : felixTroveBatch(felix);
+  return { atom: atomOut, felix: felixOut };
+}
+
+/** Pure contract line (identical to the native `stage_kernels_contract()` and Python `stage_kernels_contract()`). */
+export function stage_kernels_contract() {
+  return STAGE_KERNELS_CONTRACT;
+}
+
 export default Object.freeze({
   FLEET_KERNELS,
   FLEET_KERNELS_CONSTS,
@@ -442,4 +628,9 @@ export default Object.freeze({
   mc_erc4626_pendle_quote,
   mc_pga_nash_tip_wei,
   mc_hypercore_evm_arb_quote,
+  STAGE_KERNELS_CONSTS,
+  STAGE_KERNELS_CONTRACT,
+  STAGE_NAPI_KERNELS,
+  stage_kernels_contract,
+  atom_oev_nash_bid_and_felix_batch,
 });

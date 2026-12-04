@@ -1,4 +1,5 @@
-//! Safe Node-API kernel wrappers for all 16 `apex_core` hot-path kernels (13 AMM/speed-stack + 3 fleet kernels).
+//! Safe Node-API kernel wrappers for all 17 `apex_core` hot-path kernels (13 AMM/speed-stack + 3 fleet kernels + the
+//! Stage 1 Atom OEV bid / Felix batch kernel).
 //!
 //! Zero `unsafe` code, zero floating-point types (`f32`/`f64`), zero wall clocks, zero I/O,
 //! zero secret/key handling. Every integer input is decoded strictly from JS `BigInt` or exact
@@ -7,9 +8,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 
 use apex_core::fleet_kernels::{self, Erc4626Vault, HyperArbInput, OracleLag, PendlePt};
+use apex_core::stage_kernels::{self, AtomBidInput, FelixTrove, SK_MAX_TROVES};
 use apex_core::multichain_amm::{
     self, ClobLevel, CurveStableSwapPool, DeepBookClobPool, EvmTick, EvmV3V4Pool, MultiChainHop,
     WoofiPmmPool, MC_CURVE_MAX_ITERATIONS, MC_MAX_COINS, MC_MAX_HOPS, MC_MAX_LEVELS, MC_MAX_TICKS,
@@ -125,6 +127,10 @@ pub fn multichain_amm_contract(env: &Env, _info: CbInfo) -> NapiResult<JsVal> {
 
 pub fn fleet_kernels_contract(env: &Env, _info: CbInfo) -> NapiResult<JsVal> {
     env.create_string(&fleet_kernels::contract())
+}
+
+pub fn stage_kernels_contract(env: &Env, _info: CbInfo) -> NapiResult<JsVal> {
+    env.create_string(&stage_kernels::contract())
 }
 
 // ------------------------------------------------------------------------------------------------ 1-3. speed_stack
@@ -909,5 +915,120 @@ pub fn mc_hypercore_evm_arb_quote(env: &Env, info: CbInfo) -> NapiResult<JsVal> 
     env.set_prop(out, c"basis_bps", env.create_bigint_i128(q.basis_bps)?)?;
     env.set_prop(out, c"edge_bps", env.create_bigint_i128(q.edge_bps)?)?;
     env.set_prop(out, c"profitable", env.create_bool(q.profitable)?)?;
+    Ok(out)
+}
+
+// ------------------------------------------------------------------------------------------------ 17. stage_kernels (Stage 1)
+fn parse_atom_section(env: &Env, val: JsVal) -> NapiResult<AtomBidInput> {
+    let obj = env.expect_object(val, "Atom OEV section")?;
+    Ok(AtomBidInput {
+        gross_bonus_wei: req_u128(env, obj, c"gross_bonus_wei", "gross_bonus_wei")?,
+        cost_wei: opt_u128(env, obj, c"cost_wei", "cost_wei", 0)?,
+        spent_today_wei: opt_u128(env, obj, c"spent_today_wei", "spent_today_wei", 0)?,
+        token_raw_per_hype: req_u128(env, obj, c"token_raw_per_hype", "token_raw_per_hype")?,
+        solvers: req_u32(env, obj, c"solvers", "solvers")?,
+        share_floor_bps: req_u32(env, obj, c"share_floor_bps", "share_floor_bps")?,
+        share_ceil_bps: req_u32(env, obj, c"share_ceil_bps", "share_ceil_bps")?,
+        per_tx_bid_cap_wei: req_u128(env, obj, c"per_tx_bid_cap_wei", "per_tx_bid_cap_wei")?,
+        daily_cap_wei: req_u128(env, obj, c"daily_cap_wei", "daily_cap_wei")?,
+        min_profit_wei: req_u128(env, obj, c"min_profit_wei", "min_profit_wei")?,
+        gas_units: opt_u128(env, obj, c"gas_units", "gas_units", 0)?,
+    })
+}
+
+fn parse_felix_section(env: &Env, val: JsVal) -> NapiResult<(u32, u128, Vec<FelixTrove>)> {
+    let obj = env.expect_object(val, "Felix batch section")?;
+    let mcr_bp = req_u32(env, obj, c"mcr_bp", "mcr_bp")?;
+    let min_profit_wei = opt_u128(env, obj, c"min_profit_wei", "min_profit_wei", 0)?;
+    let troves_v = env.get_prop_req(obj, c"troves", "troves")?;
+    let n = env.expect_array_len(troves_v, "troves", SK_MAX_TROVES)?;
+    let mut troves = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = env.expect_object(env.get_element(troves_v, i as u32)?, "a Felix trove")?;
+        troves.push(FelixTrove {
+            debt_wei: req_u128(env, t, c"debt_wei", "debt_wei")?,
+            collateral_value_wei: req_u128(env, t, c"collateral_value_wei", "collateral_value_wei")?,
+            liq_bonus_bp: req_u32(env, t, c"liq_bonus_bp", "liq_bonus_bp")?,
+            gas_cost_wei: opt_u128(env, t, c"gas_cost_wei", "gas_cost_wei", 0)?,
+        });
+    }
+    Ok((mcr_bp, min_profit_wei, troves))
+}
+
+/// An array-like object {"0": .., "1": .., length: n} (index.mjs turns it into an Array; this binding has no array maker).
+fn array_like(env: &Env, items: Vec<JsVal>) -> NapiResult<JsVal> {
+    let out = env.create_object()?;
+    let n = items.len() as u64;
+    for (i, v) in items.into_iter().enumerate() {
+        let key = CString::new(i.to_string()).map_err(|_| NapiErr::error("array index key"))?;
+        env.set_prop(out, key.as_c_str(), v)?;
+    }
+    env.set_prop(out, c"length", env.create_bigint_u64(n)?)?;
+    Ok(out)
+}
+
+/// Kernel 17: RedStone Atom OEV sealed-bid Nash rule (bit for bit with mev_bot/v3/atom_oev_solver.mjs evalAtomBid) and a
+/// Felix CDP trove batch scorer. Input `{ atom?: {...}, felix?: { mcr_bp, min_profit_wei?, troves: [...] } }`; each section
+/// is optional (absent, `undefined` or `null`) and any section's refusal refuses the call (RangeError with the Rust text).
+pub fn atom_oev_nash_bid_and_felix_batch(env: &Env, info: CbInfo) -> NapiResult<JsVal> {
+    let [in_v] = expect_argc::<1>(env, info, "atom_oev_nash_bid_and_felix_batch")?;
+    let obj = env.expect_object(in_v, "Atom/Felix input")?;
+    let atom = match opt_section(env, obj, c"atom")? {
+        None => None,
+        Some(v) => Some(parse_atom_section(env, v)?),
+    };
+    let felix = match opt_section(env, obj, c"felix")? {
+        None => None,
+        Some(v) => Some(parse_felix_section(env, v)?),
+    };
+    let (a, f) = stage_kernels::atom_oev_nash_bid_and_felix_batch(
+        atom.as_ref(),
+        felix.as_ref().map(|(mcr, min, troves)| (*mcr, *min, troves.as_slice())),
+    )
+    .map_err(|e| NapiErr::range_err(e.to_string()))?;
+    let out = env.create_object()?;
+    let atom_v = match a {
+        None => env.create_null()?,
+        Some(b) => {
+            let o = env.create_object()?;
+            env.set_prop(o, c"should_bid", env.create_bool(b.should_bid)?)?;
+            env.set_prop(o, c"reason", env.create_string(b.reason)?)?;
+            env.set_prop(o, c"bid_wei", env.create_bigint_u128(b.bid_wei)?)?;
+            env.set_prop(o, c"expected_net_profit_wei", env.create_bigint_u128(b.expected_net_profit_wei)?)?;
+            env.set_prop(o, c"profit_per_gas_wei", env.create_bigint_u128(b.profit_per_gas_wei)?)?;
+            env.set_prop(o, c"share_bps", env.create_bigint_u128(b.share_bps)?)?;
+            env.set_prop(o, c"nash_share_bps", env.create_bigint_u128(b.nash_share_bps)?)?;
+            env.set_prop(o, c"min_net_profit_token_raw", env.create_bigint_u128(b.min_net_profit_token_raw)?)?;
+            env.set_prop(o, c"daily_remaining_cap_wei", env.create_bigint_u128(b.daily_remaining_cap_wei)?)?;
+            o
+        }
+    };
+    env.set_prop(out, c"atom", atom_v)?;
+    let felix_v = match f {
+        None => env.create_null()?,
+        Some(batch) => {
+            let mut rows = Vec::with_capacity(batch.troves.len());
+            for s in &batch.troves {
+                let o = env.create_object()?;
+                env.set_prop(o, c"index", env.create_bigint_u32(s.index)?)?;
+                env.set_prop(o, c"liquidatable", env.create_bool(s.liquidatable)?)?;
+                env.set_prop(o, c"seized_wei", env.create_bigint_u128(s.seized_wei)?)?;
+                env.set_prop(o, c"net_profit_wei", env.create_bigint_i128(s.net_profit_wei)?)?;
+                env.set_prop(o, c"profitable", env.create_bool(s.profitable)?)?;
+                rows.push(o);
+            }
+            let mut picked = Vec::with_capacity(batch.profitable_indices.len());
+            for &i in &batch.profitable_indices {
+                picked.push(env.create_bigint_u32(i)?);
+            }
+            let o = env.create_object()?;
+            env.set_prop(o, c"troves", array_like(env, rows)?)?;
+            env.set_prop(o, c"profitable_count", env.create_bigint_u64(picked.len() as u64)?)?;
+            env.set_prop(o, c"profitable_indices", array_like(env, picked)?)?;
+            env.set_prop(o, c"total_net_profit_wei", env.create_bigint_i128(batch.total_net_profit_wei)?)?;
+            o
+        }
+    };
+    env.set_prop(out, c"felix", felix_v)?;
     Ok(out)
 }

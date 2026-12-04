@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
  * Comprehensive parity, adversarial type-safety, fail-closed, and hrtime.bigint() latency
- * verification suite for `rust/apex-napi` across all 16 `apex-core` hot-path kernels
- * (13 AMM/speed-stack kernels + 3 fleet kernels, the latter also cross-checked against the
- * exact JS BigInt twins in `fleet_twins.mjs`).
+ * verification suite for `rust/apex-napi` across all 17 `apex-core` hot-path kernels
+ * (13 AMM/speed-stack kernels + 3 fleet kernels + the Stage 1 Atom OEV bid / Felix batch kernel; the
+ * last 4 also cross-checked against the exact JS BigInt twins in `fleet_twins.mjs`, and the stage
+ * kernel by a seeded randomized native-vs-twin sweep).
  *
  * Usage:
  *   node rust/apex-napi/test_napi_parity.mjs           # human-readable report + assertions
@@ -16,11 +17,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import bridge, {
+  ALL_KERNELS,
   ApexNapiUnavailableError,
   EXPECTED_CONTRACTS,
+  EXPECTED_STAGE_CONTRACTS,
   FAIL_INVALID_INPUT,
   JITO_EV_INVALID,
   KERNELS,
+  STAGE_KERNELS,
   createBridge,
 } from "./index.mjs";
 import * as fleetTwins from "./fleet_twins.mjs";
@@ -301,6 +305,7 @@ print(json.dumps({
         "solana_amm": CB.solana_amm_contract(),
         "multichain_amm": CB.multichain_amm_contract(),
         "fleet_kernels": CB.fleet_kernels_contract(),
+        "stage_kernels": CB.stage_kernels_contract(),
     },
     "results": results,
 }))
@@ -328,7 +333,10 @@ function testFailClosedWhenAbsent() {
   assert.equal(absent.solana_amm_contract(), null);
   assert.equal(absent.multichain_amm_contract(), null);
   assert.equal(absent.fleet_kernels_contract(), null);
+  assert.equal(absent.stage_kernels_contract(), null);
+  assert.equal(absent.stageLoaded, false);
   assert.equal(absent.status().nativeLoaded, false);
+  assert.equal(absent.status().stageContracts, null);
 
   const ms = absent.eval_meme_shield_bitmask(true, true, true, 0n, 0n, 0n, 10_000_000n, 0n, false, false);
   assert.deepEqual(ms, { passed: false, fail_bitmask: FAIL_INVALID_INPUT });
@@ -336,9 +344,12 @@ function testFailClosedWhenAbsent() {
   const jev = absent.eval_jito_ev_lamports(1_000_000n, 1_000n, 1_000n, 5_000n, 0n);
   assert.deepEqual(jev, { passed: false, net_lamports: JITO_EV_INVALID });
 
-  for (const name of KERNELS.slice(2)) {
+  for (const name of [...KERNELS.slice(2), ...STAGE_KERNELS]) {
     assert.throws(() => absent[name](), ApexNapiUnavailableError, `${name} must throw when unloaded`);
   }
+  assert.deepEqual([...ALL_KERNELS], [...KERNELS, ...STAGE_KERNELS]);
+  assert.equal(ALL_KERNELS.length, 17);
+  assert.deepEqual(Object.keys(EXPECTED_CONTRACTS), ["speed_stack", "solana_amm", "multichain_amm", "fleet_kernels"]);
 
   const disabled = createBridge({ disabled: true });
   assert.equal(disabled.nativeLoaded, false);
@@ -1039,6 +1050,57 @@ function buildParityVectors() {
     { label: "fk_arb/clock_skew_refusal", kernel: "mc_hypercore_evm_arb_quote", args: [fleetArb({ evm_quote_ms: 1_700_000_000_501n })] },
     { label: "fk_arb/overflow_refusal", kernel: "mc_hypercore_evm_arb_quote", args: [fleetArb({ size_e18: U128_MAX, evm_px_e18: U128_MAX / 2n })] },
     { label: "fk_arb/zero_size_refusal", kernel: "mc_hypercore_evm_arb_quote", args: [fleetArb({ size_e18: 0n })] },
+    ...stageVectors(),
+  ];
+}
+
+// ------------------------------------------------------------------------------------------------ 17. stage kernel vectors
+const STAGE_KERNEL = "atom_oev_nash_bid_and_felix_batch";
+
+function stageAtom(over = {}) {
+  return {
+    gross_bonus_wei: 12n * E18,
+    token_raw_per_hype: E18,
+    solvers: 6n,
+    share_floor_bps: 7_800n,
+    share_ceil_bps: 8_600n,
+    per_tx_bid_cap_wei: 100n * E18,
+    daily_cap_wei: 1_000n * E18,
+    min_profit_wei: E18 / 100n,
+    ...over,
+  };
+}
+
+function stageTrove(debt, coll, bonus = 500n, gas = E18) {
+  return { debt_wei: debt * E18, collateral_value_wei: coll * E18, liq_bonus_bp: bonus, gas_cost_wei: gas };
+}
+
+function stageVectors() {
+  const troves = [stageTrove(1_000n, 1_050n), stageTrove(1_000n, 1_200n), stageTrove(1_000n, 900n), stageTrove(100n, 104n)];
+  const v = (label, input) => ({ label: `sk_atom_felix/${label}`, kernel: STAGE_KERNEL, args: [input] });
+  return [
+    v("golden_atom_and_felix", { atom: stageAtom({ gas_units: 1_000_000n }), felix: { mcr_bp: 11_000n, troves } }),
+    v("atom_only_strings", { atom: stageAtom({ gross_bonus_wei: "5000000000000000000", cost_wei: "250000000000000000", spent_today_wei: "1" }) }),
+    v("atom_20_solvers_ceiling", { atom: stageAtom({ solvers: 20n }) }),
+    v("atom_3_solvers_floor", { atom: stageAtom({ solvers: 3n }) }),
+    v("atom_no_token_price", { atom: stageAtom({ token_raw_per_hype: 0n }) }),
+    v("atom_no_value", { atom: stageAtom({ cost_wei: 12n * E18 }) }),
+    v("atom_cap_below_floor", { atom: stageAtom({ per_tx_bid_cap_wei: E18 }) }),
+    v("atom_daily_cap_spent", { atom: stageAtom({ spent_today_wei: 1_000n * E18 }) }),
+    v("atom_net_below_floor", { atom: stageAtom({ gross_bonus_wei: 2n * E18 / 100n }) }),
+    v("atom_band_empty", { atom: stageAtom({ gross_bonus_wei: 3n, min_profit_wei: 1n }) }),
+    v("felix_only_min_profit", { felix: { mcr_bp: "11000", min_profit_wei: 4n * E18, troves } }),
+    v("felix_empty_batch", { felix: { mcr_bp: 15_000n, troves: [] }, atom: null }),
+    v("felix_icr_equals_mcr_healthy", { felix: { mcr_bp: 11_000n, troves: [stageTrove(1_000n, 1_100n)] } }),
+    v("neither_section", {}),
+    v("atom_overflow_refusal", { atom: stageAtom({ token_raw_per_hype: U128_MAX }) }),
+    v("atom_band_refusal", { atom: stageAtom({ share_ceil_bps: 10_000n }) }),
+    v("atom_min_profit_zero_refusal", { atom: stageAtom({ min_profit_wei: 0n }) }),
+    v("atom_solvers_refusal", { atom: stageAtom({ solvers: 10_001n }) }),
+    v("felix_mcr_refusal", { felix: { mcr_bp: 10_000n, troves } }),
+    v("felix_zero_debt_refusal", { felix: { mcr_bp: 11_000n, troves: [{ ...stageTrove(1n, 1n), debt_wei: 0n }] } }),
+    v("felix_gas_overflow_refusal", { felix: { mcr_bp: 11_000n, troves: [stageTrove(1n, 1n, 0n, U128_MAX)] } }),
+    v("felix_bonus_refusal", { felix: { mcr_bp: 11_000n, troves: [stageTrove(1n, 1n, 10_001n)] } }),
   ];
 }
 
@@ -1226,10 +1288,31 @@ function testAdversarialTypeAndFloatRefusals() {
     [RangeError, (k) => k.mc_hypercore_evm_arb_quote({ ...arbIn, slippage_bps: 10_000n })],
     [RangeError, (k) => k.mc_hypercore_evm_arb_quote({ ...arbIn, core_fee_ppm: 1n << 32n })],
   ];
+  const felixIn = { mcr_bp: 11_000n, troves: [stageTrove(1_000n, 1_050n)] };
+  cases.push(
+    [TypeError, (k) => k.atom_oev_nash_bid_and_felix_batch()],
+    [TypeError, (k) => k.atom_oev_nash_bid_and_felix_batch([])],
+    [TypeError, (k) => k.atom_oev_nash_bid_and_felix_batch({ atom: stageAtom({ gross_bonus_wei: 1e18 }) })],
+    [TypeError, (k) => k.atom_oev_nash_bid_and_felix_batch({ atom: stageAtom({ solvers: NaN }) })],
+    [TypeError, (k) => k.atom_oev_nash_bid_and_felix_batch({ atom: { ...stageAtom(), min_profit_wei: undefined } })],
+    [TypeError, (k) => k.atom_oev_nash_bid_and_felix_batch({ atom: [] })],
+    [RangeError, (k) => k.atom_oev_nash_bid_and_felix_batch({ atom: stageAtom({ cost_wei: -1n }) })],
+    [RangeError, (k) => k.atom_oev_nash_bid_and_felix_batch({ atom: stageAtom({ solvers: 1n << 32n }) })],
+    [TypeError, (k) => k.atom_oev_nash_bid_and_felix_batch({ felix: { ...felixIn, troves: {} } })],
+    [TypeError, (k) => k.atom_oev_nash_bid_and_felix_batch({ felix: { ...felixIn, troves: [null] } })],
+    [TypeError, (k) => k.atom_oev_nash_bid_and_felix_batch({ felix: { ...felixIn, troves: [{ ...stageTrove(1n, 1n), debt_wei: 1.5 }] } })],
+    [RangeError, (k) => k.atom_oev_nash_bid_and_felix_batch({ felix: { ...felixIn, troves: new Array(1_025).fill(stageTrove(1n, 1n)) } })],
+  );
   for (const [cls, call] of cases) {
     assert.throws(() => call(bridge), cls, `native: ${call}`);
     assert.throws(() => call(fleetTwins), cls, `JS twin: ${call}`);
   }
+  assert.deepEqual(
+    bridge.atom_oev_nash_bid_and_felix_batch({ atom: null, felix: undefined }),
+    { atom: null, felix: null },
+  );
+  const felixOut = bridge.atom_oev_nash_bid_and_felix_batch({ felix: felixIn }).felix;
+  assert.ok(Array.isArray(felixOut.troves) && Array.isArray(felixOut.profitable_indices), "index.mjs returns real Arrays");
   assert.deepEqual(
     bridge.mc_erc4626_pendle_quote({ ...vaultIn, pendle: null, oracle: undefined }),
     bridge.mc_erc4626_pendle_quote(vaultIn),
@@ -1238,7 +1321,87 @@ function testAdversarialTypeAndFloatRefusals() {
   assert.equal(bridge.mc_erc4626_pendle_quote(vaultIn).pendle, null);
 }
 
-// ------------------------------------------------------------------------------------------------ 4. Microsecond latency benchmark (all 13 kernels)
+// ------------------------------------------------------------------------------------------------ 3b. stage kernel randomized sweep
+/** Deterministic xorshift64* so the sweep is reproducible run to run. */
+function makeRng(seed) {
+  let x = BigInt.asUintN(64, seed);
+  return (bits) => {
+    let out = 0n;
+    for (let got = 0; got < bits; got += 64) {
+      x ^= x >> 12n;
+      x = BigInt.asUintN(64, x ^ (x << 25n));
+      x ^= x >> 27n;
+      out = (out << 64n) | BigInt.asUintN(64, x * 0x2545f4914f6cdd1dn);
+    }
+    return BigInt.asUintN(bits, out);
+  };
+}
+
+function runStageRandomSweep(n) {
+  const rnd = makeRng(0x60b6n);
+  const pick = (xs) => xs[Number(rnd(16) % BigInt(xs.length))];
+  let mismatches = 0;
+  let refusals = 0;
+  for (let i = 0; i < n; i += 1) {
+    // Mostly valid inputs (the value path), with every refusal (band, solvers, MCR, bonus, zero debt, overflow) still drawn.
+    const floor = 1n + (rnd(16) % 9_000n);
+    const ceil = floor + (rnd(16) % 2_000n);
+    const value = rnd(pick([8, 40, 64, 80, 96]));
+    const debtBits = pick([8, 40, 64, 64, 90, 126]);
+    const input = {
+      atom: {
+        gross_bonus_wei: value + rnd(8),
+        cost_wei: pick([0n, rnd(8), rnd(40), value]),
+        spent_today_wei: pick([0n, rnd(40), rnd(80)]),
+        token_raw_per_hype: pick([E18, E18, rnd(64), rnd(100), 0n]),
+        solvers: pick([0n, 1n, 2n, 6n, 20n, rnd(16) % 10_500n]),
+        share_floor_bps: floor,
+        share_ceil_bps: pick([floor, ceil > 9_999n ? 9_999n : ceil, ceil > 9_999n ? 9_999n : ceil, 10_000n]),
+        per_tx_bid_cap_wei: pick([rnd(40), rnd(70), rnd(100), U128_MAX]),
+        daily_cap_wei: pick([rnd(40), rnd(70), rnd(100), U128_MAX]),
+        min_profit_wei: pick([1n, rnd(8) + 1n, rnd(40) + 1n, rnd(60), rnd(90)]),
+        gas_units: pick([0n, rnd(20), rnd(32)]),
+      },
+      felix: {
+        mcr_bp: pick([11_000n, 11_000n, 15_000n, 10_001n + (rnd(16) % 90_000n), 10_000n]),
+        min_profit_wei: pick([0n, rnd(30), rnd(60)]),
+        troves: Array.from({ length: Number(rnd(4)) }, () => {
+          const debt = rnd(debtBits);
+          return {
+            debt_wei: debt,
+            collateral_value_wei: pick([debt, debt + rnd(debtBits - 4), debt - debt / 20n, rnd(debtBits)]),
+            liq_bonus_bp: pick([0n, 500n, 1_000n, rnd(16) % 10_100n]),
+            gas_cost_wei: pick([0n, rnd(16), rnd(debtBits - 8), rnd(127)]),
+          };
+        }),
+      },
+    };
+    const sections = rnd(2);
+    if (sections === 0n) input.atom = null;
+    if (sections === 1n && rnd(1) === 0n) input.felix = null;
+    let nodeRes;
+    let jsRes;
+    try {
+      nodeRes = { ok: true, value: serializeExact(bridge.atom_oev_nash_bid_and_felix_batch(input)) };
+    } catch (err) {
+      nodeRes = { ok: false, error: `${err.name}: ${err.message}` };
+    }
+    try {
+      jsRes = { ok: true, value: serializeExact(fleetTwins.atom_oev_nash_bid_and_felix_batch(input)) };
+    } catch (err) {
+      jsRes = { ok: false, error: `${err.name}: ${err.message}` };
+    }
+    if (JSON.stringify(nodeRes) !== JSON.stringify(jsRes)) {
+      mismatches += 1;
+      if (mismatches <= 3) console.error("stage sweep mismatch", JSON.stringify(serializeExact(input)), nodeRes, jsRes);
+    }
+    if (!nodeRes.ok) refusals += 1;
+  }
+  assert.equal(mismatches, 0, `stage kernel randomized sweep: ${mismatches} native vs JS twin mismatches`);
+  return { vectors: n, mismatches, refusals };
+}
+
+// ------------------------------------------------------------------------------------------------ 4. Microsecond latency benchmark (all 17 kernels)
 function benchmarkKernel(fn, warmup = 500, samples = 2_000) {
   for (let i = 0; i < warmup; i++) fn();
   const timesNs = new Array(samples);
@@ -1257,7 +1420,7 @@ function benchmarkKernel(fn, warmup = 500, samples = 2_000) {
   };
 }
 
-function runBenchmarks(vectors) {
+function runBenchmarks(vectors, kernels) {
   const firstValidByKernel = new Map();
   for (const vec of vectors) {
     if (!firstValidByKernel.has(vec.kernel) && !vec.label.endsWith("_refusal")) {
@@ -1265,7 +1428,7 @@ function runBenchmarks(vectors) {
     }
   }
   const results = {};
-  for (const kernel of KERNELS) {
+  for (const kernel of kernels) {
     const vec = firstValidByKernel.get(kernel);
     assert.ok(vec, `missing benchmark vector for ${kernel}`);
     const fn = bridge[kernel];
@@ -1289,27 +1452,38 @@ function main() {
   assert.equal(bridge.multichain_amm_contract(), EXPECTED_CONTRACTS.multichain_amm);
   assert.equal(bridge.fleet_kernels_contract(), EXPECTED_CONTRACTS.fleet_kernels);
   assert.equal(bridge.fleet_kernels_contract(), fleetTwins.FLEET_KERNELS_CONTRACT);
+  assert.equal(bridge.stageLoaded, true, `Expected the stage kernel group to load (${bridge.stageLoadReason})`);
+  assert.equal(bridge.stage_kernels_contract(), EXPECTED_STAGE_CONTRACTS.stage_kernels);
+  assert.equal(bridge.stage_kernels_contract(), fleetTwins.STAGE_KERNELS_CONTRACT);
 
   testAdversarialTypeAndFloatRefusals();
 
   const vectors = buildParityVectors();
   const coveredKernels = new Set(vectors.map((v) => v.kernel));
-  assert.equal(coveredKernels.size, KERNELS.length, `Parity vectors must cover all ${KERNELS.length} kernels`);
+  assert.equal(coveredKernels.size, ALL_KERNELS.length, `Parity vectors must cover all ${ALL_KERNELS.length} kernels`);
 
   const pythonBin = detectPython();
-  const pyTwin = runPythonReference(pythonBin, vectors, 0);
-  const pyRust = runPythonReference(pythonBin, vectors, 1);
+  // The stage N-API kernel has no Python twin: its third leg is the JS twin (plus the randomized sweep below).
+  const pyVectors = vectors.filter((v) => !fleetTwins.STAGE_NAPI_KERNELS.includes(v.kernel));
+  const pyTwinRaw = runPythonReference(pythonBin, pyVectors, 0);
+  const pyRustRaw = runPythonReference(pythonBin, pyVectors, 1);
+  const pyIndex = new Map(pyVectors.map((v, i) => [v, i]));
+  const pyAt = (raw, vec) => (pyIndex.has(vec) ? raw.results[pyIndex.get(vec)] : null);
+  const pyTwin = { contracts: pyTwinRaw.contracts, results: vectors.map((vec) => pyAt(pyTwinRaw, vec)) };
+  const pyRust = { contracts: pyRustRaw.contracts, results: vectors.map((vec) => pyAt(pyRustRaw, vec)) };
 
   assert.equal(bridge.speed_stack_contract(), pyTwin.contracts.speed_stack);
   assert.equal(bridge.solana_amm_contract(), pyTwin.contracts.solana_amm);
   assert.equal(bridge.multichain_amm_contract(), pyTwin.contracts.multichain_amm);
   assert.equal(bridge.fleet_kernels_contract(), pyTwin.contracts.fleet_kernels);
+  assert.equal(bridge.stage_kernels_contract(), pyTwin.contracts.stage_kernels);
 
   let passedCount = 0;
   let refusalCount = 0;
 
   for (let i = 0; i < vectors.length; i++) {
     const vec = vectors[i];
+    const isStage = fleetTwins.STAGE_NAPI_KERNELS.includes(vec.kernel);
     const refTwin = pyTwin.results[i];
     const refRust = pyRust.results[i];
     assert.deepEqual(refTwin, refRust, `${vec.label}: Python twin vs PyO3 Rust disagreed`);
@@ -1323,14 +1497,16 @@ function main() {
       nodeRes = { ok: false, error: `${err.name}: ${err.message}` };
     }
 
-    assert.equal(
-      nodeRes.ok,
-      refTwin.ok,
-      `${vec.label}: ok mismatch (node=${JSON.stringify(nodeRes)}, python=${JSON.stringify(refTwin)})`,
-    );
+    if (!isStage) {
+      assert.equal(
+        nodeRes.ok,
+        refTwin.ok,
+        `${vec.label}: ok mismatch (node=${JSON.stringify(nodeRes)}, python=${JSON.stringify(refTwin)})`,
+      );
+    }
     if (vec.expectRefusal) assert.equal(nodeRes.ok, false, vec.label);
     if (vec.expectedFee !== undefined) assert.equal(nodeRes.value.fee, vec.expectedFee.toString(), vec.label);
-    if (fleetTwins.FLEET_KERNELS.includes(vec.kernel)) {
+    if (fleetTwins.FLEET_KERNELS.includes(vec.kernel) || isStage) {
       // Third leg: the exact JS BigInt twin must agree with the native build bit for bit (values AND refusal text).
       let jsRes;
       try {
@@ -1339,7 +1515,7 @@ function main() {
         jsRes = { ok: false, error: `${err.name}: ${err.message}` };
       }
       assert.deepEqual(jsRes, nodeRes, `${vec.label}: JS BigInt twin vs native mismatch`);
-      if (!refTwin.ok) {
+      if (!isStage && !refTwin.ok) {
         assert.equal(
           refTwin.error.replace(/^ValueError: /, ""),
           nodeRes.error.replace(/^RangeError: /, ""),
@@ -1347,7 +1523,12 @@ function main() {
         );
       }
     }
-    if (nodeRes.ok) {
+    if (vec.expectRefusal === undefined && isStage && vec.label.endsWith("_refusal")) {
+      assert.equal(nodeRes.ok, false, `${vec.label}: expected a refusal`);
+    }
+    if (nodeRes.ok && isStage) {
+      passedCount += 1;
+    } else if (nodeRes.ok) {
       assert.deepEqual(
         nodeRes.value,
         refTwin.value,
@@ -1359,10 +1540,14 @@ function main() {
     }
   }
 
-  const latency = runBenchmarks(vectors);
-  const maxP50Us = Math.max(...Object.values(latency).map((r) => r.p50_us));
-  const maxP99Us = Math.max(...Object.values(latency).map((r) => r.p99_us));
-  for (const [k, r] of Object.entries(latency)) {
+  const stageSweep = runStageRandomSweep(4_000);
+
+  const latency = runBenchmarks(vectors, KERNELS);
+  const stageLatency = runBenchmarks(vectors, STAGE_KERNELS);
+  const allLatency = { ...latency, ...stageLatency };
+  const maxP50Us = Math.max(...Object.values(allLatency).map((r) => r.p50_us));
+  const maxP99Us = Math.max(...Object.values(allLatency).map((r) => r.p99_us));
+  for (const [k, r] of Object.entries(allLatency)) {
     assert.ok(r.p50_us < 100, `${k}: p50 latency ${r.p50_us} us exceeded 100 us target`);
   }
 
@@ -1371,26 +1556,32 @@ function main() {
     nativeLoaded: bridge.nativeLoaded,
     binaryPath: bridge.binaryPath,
     version: bridge.version(),
-    kernelsVerified: coveredKernels.size,
+    kernelsVerified: KERNELS.filter((k) => coveredKernels.has(k)).length,
+    stageKernelsVerified: STAGE_KERNELS.filter((k) => coveredKernels.has(k)).length,
+    allKernelsVerified: coveredKernels.size,
+    stageLoaded: bridge.stageLoaded,
     vectorsTotal: vectors.length,
     vectorsValueParity: passedCount,
     vectorsRefusalParity: refusalCount,
+    stageRandomSweep: stageSweep,
     maxP50Us: Number(maxP50Us.toFixed(2)),
     maxP99Us: Number(maxP99Us.toFixed(2)),
     latency,
+    stageLatency,
   };
 
   if (JSON_MODE) {
     console.log(JSON.stringify(summary, null, 2));
   } else {
-    console.log(`[APEX-NAPI PARITY PASS] ${summary.kernelsVerified}/${KERNELS.length} kernels, ${summary.vectorsTotal} vectors (${passedCount} value parity, ${refusalCount} refusal parity), 0 mismatches`);
+    console.log(`[APEX-NAPI PARITY PASS] ${summary.allKernelsVerified}/${ALL_KERNELS.length} kernels (${summary.kernelsVerified} core + ${summary.stageKernelsVerified} stage), ${summary.vectorsTotal} vectors (${passedCount} value parity, ${refusalCount} refusal parity), 0 mismatches`);
+    console.log(`  stage kernel randomized sweep: ${stageSweep.vectors} vectors (${stageSweep.refusals} refusals), ${stageSweep.mismatches} native vs JS twin mismatches`);
     console.log(`  binary:  ${summary.binaryPath}`);
     console.log(`  version: ${summary.version}`);
     console.log("  latency (hrtime.bigint, warmup=500, samples=2000):");
-    for (const [k, r] of Object.entries(latency)) {
+    for (const [k, r] of Object.entries(allLatency)) {
       console.log(`    ${k.padEnd(36)} p50=${String(r.p50_us).padStart(6)} us  p95=${String(r.p95_us).padStart(6)} us  p99=${String(r.p99_us).padStart(6)} us`);
     }
-    console.log(`  max p99 across all ${KERNELS.length} kernels: ${summary.maxP99Us} us`);
+    console.log(`  max p99 across all ${ALL_KERNELS.length} kernels: ${summary.maxP99Us} us`);
   }
 }
 

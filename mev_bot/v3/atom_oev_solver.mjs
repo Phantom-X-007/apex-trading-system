@@ -5,6 +5,9 @@
  * The auctioneer wire format (field names, signed digest) is UNVERIFIED until RedStone solver onboarding (spec section 10); it
  * lives only in parseOpportunity / bidDigest / the submit payload. The sealed-executor calldata comes from an injected planner.
  * The wallet must be the adapter's operator key: operationData carries its signature over the adapter's atomDigest.
+ * The bid rule (evalAtomBid) runs in the Rust N-API kernel atom_oev_nash_bid_and_felix_batch (rust/apex-napi, Wave 60 PR-B6)
+ * when it loads with a matching contract; any input outside u128, a native refusal, APEX_NAPI_DISABLE=1, APEX_RUST_CORE=0 or
+ * a missing addon falls back to evalAtomBidJs, the exact BigInt rule, which gives the same answer bit for bit.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -22,6 +25,25 @@ export const ATOM_LIQ_TUPLE = "tuple(address atomRelay, bytes atomUpdateCalldata
 const PAY_BID = new ethers.Interface(["function payBid(uint256 amount) payable"]);   // Atom executor bid hook (research G section 1.1)
 const [BPS, E18, U64_MAX, ABI] = [10_000n, 10n ** 18n, (1n << 64n) - 1n, ethers.AbiCoder.defaultAbiCoder()];
 const minB = (...xs) => xs.reduce((a, b) => (b < a ? b : a));
+
+/** The Rust N-API bridge when it loaded with every contract matching, else null (the exact BigInt rule decides). */
+async function loadAtomNative(env = process.env) {
+  if (env.APEX_NAPI_DISABLE === "1" || env.APEX_RUST_CORE === "0") return { bridge: null, reason: "disabled (APEX_NAPI_DISABLE=1 or APEX_RUST_CORE=0)" };
+  try {
+    const m = await import("../../rust/apex-napi/index.mjs");
+    const b = m.default;
+    if (b?.nativeLoaded === true && b.stageLoaded === true) return { bridge: b, reason: "loaded" };
+    return { bridge: null, reason: (b?.nativeLoaded ? b.stageLoadReason : b?.loadReason) ?? "rust/apex-napi did not load" };
+  } catch {
+    return { bridge: null, reason: "rust/apex-napi/index.mjs absent" };
+  }
+}
+const ATOM_NATIVE = await loadAtomNative();
+
+/** Which engine decides evalAtomBid in this process ("rust" or "js"), and why. Reports facts, decides nothing. */
+export function atomKernelStatus() {
+  return { engine: ATOM_NATIVE.bridge ? "rust" : "js", reason: ATOM_NATIVE.reason };
+}
 
 /** Armed endpoints must be https (wss for the feed) or loopback; the URL is never echoed (it may embed a key). */
 export function validateArmedRpcUrl(url, { ws = false } = {}) {
@@ -58,8 +80,38 @@ export function loadAtomConfig(env = process.env) {
  * clamped to [floor, ceil] (78-86% by default), then cut to the per-tx cap, the daily cap left and value - minNet. A cut
  * below the floor would not compete: no bid. A lost sealed bid burns nothing on chain and a won bundle that fails reverts
  * whole in the adapter (bid unpaid), so lostRevertBurnWei = 0. minNetProfit = ceil((bid + minNet) * tokenRawPerHype / 1e18).
+ * Served by the Rust kernel when it can answer exactly (evalAtomBidNative); otherwise by evalAtomBidJs below.
  */
-export function evalAtomBid({ grossBonusWei, costWei = 0n, spentTodayWei = 0n, tokenRawPerHype = null }, cfg) {
+export function evalAtomBid(args, cfg) {
+  return evalAtomBidNative(args, cfg) ?? evalAtomBidJs(args, cfg);
+}
+
+/**
+ * The Rust N-API answer, or null whenever the exact BigInt rule must decide: no addon, a token price the rule refuses, a
+ * config field that is not already a BigInt (the rule would throw on mixed types), any value outside u128, or any native
+ * refusal (overflow, a band or minNet the config loader would reject). Never throws.
+ */
+export function evalAtomBidNative({ grossBonusWei, costWei = 0n, spentTodayWei = 0n, tokenRawPerHype = null }, cfg, bridge = ATOM_NATIVE.bridge) {
+  if (!bridge) return null;
+  try {
+    if (!/^\d{1,78}$/.test(String(tokenRawPerHype ?? "")) || BigInt(tokenRawPerHype) <= 0n) return null;
+    const keys = ["solvers", "shareFloorBps", "shareCeilBps", "perTxCapWei", "dailyCapWei", "minNetWei"];
+    if (!keys.every((k) => typeof cfg?.[k] === "bigint")) return null;
+    const atom = {
+      gross_bonus_wei: BigInt(grossBonusWei), cost_wei: BigInt(costWei), spent_today_wei: BigInt(spentTodayWei), token_raw_per_hype: BigInt(tokenRawPerHype),
+      solvers: cfg.solvers, share_floor_bps: cfg.shareFloorBps, share_ceil_bps: cfg.shareCeilBps, per_tx_bid_cap_wei: cfg.perTxCapWei,
+      daily_cap_wei: cfg.dailyCapWei, min_profit_wei: cfg.minNetWei,
+    };
+    const r = bridge.atom_oev_nash_bid_and_felix_batch({ atom }).atom;
+    if (!r.should_bid) return { bid: false, reason: r.reason, bidWei: 0n, netWei: 0n, shareBps: 0n, minNetProfit: 0n, lostRevertBurnWei: 0n };
+    return { bid: true, reason: "OK", bidWei: r.bid_wei, netWei: r.expected_net_profit_wei, shareBps: r.share_bps, minNetProfit: r.min_net_profit_token_raw, lostRevertBurnWei: 0n };
+  } catch {
+    return null;
+  }
+}
+
+/** The exact BigInt rule (the reference the Rust kernel is held to, bit for bit). */
+export function evalAtomBidJs({ grossBonusWei, costWei = 0n, spentTodayWei = 0n, tokenRawPerHype = null }, cfg) {
   const no = (reason) => ({ bid: false, reason, bidWei: 0n, netWei: 0n, shareBps: 0n, minNetProfit: 0n, lostRevertBurnWei: 0n });
   if (!/^\d{1,78}$/.test(String(tokenRawPerHype ?? "")) || BigInt(tokenRawPerHype) <= 0n) return no("NO_TOKEN_PRICE");
   const value = BigInt(grossBonusWei) - BigInt(costWei);
