@@ -3,13 +3,17 @@
 Two sources, one order path:
   carry_sameday  state/fund/hl_shadow/hl_core_sameday_targets.json (apex/fund/hl_sameday_writer.py, schema
                  apex.hl_core_sameday_targets.v1): binance_sleeve_perps {coin: signed fraction of capital} plus hype_sleeve.perp_HYPE,
-                 whose short is never larger than the HYPE spot actually held (hl_core_exec.perp_targets' rule; spot_held_frac).
+                 whose short is never larger than the HYPE spot actually held (hl_core_exec.perp_targets' rule). The spot held is
+                 BridgeInputs.spot_held_frac, read again EVERY cycle: unread (None), negative or non-finite, the HYPE symbol holds
+                 (no opening, no reduction), so a missed spot read never buys back the hedge and a spot sale shrinks it next cycle.
   fade_forward   state/paper/fade_forward_signal.json or an injected dict (schema apex.fade_forward_signal.v1):
                  {"schema", "as_of_utc", "expires_utc"?, "positions": {"xyz:TSLA": signed fraction of capital}, "content_sha256"?}.
                  The weekend fade trades HIP-3 builder markets only (dex:COIN on an allowed dex).
 Each becomes per-symbol target quantities (weight x the strategy's capital / mid, floored toward zero to the symbol's step), then legs
-against the strategy's own current position, then intents through center_book_netting_seam.net_pod_intents (OFF unless
-APEX_CENTER_BOOK_NETTING_ENABLED=1), then orders to HLUniversalRouter.execute, or, with no router, a dry-run plan that sends nothing.
+against the strategy's own current position, then orders to HLUniversalRouter.execute, or, with no router, a dry-run plan that sends
+nothing. Cross-strategy netting (center_book_netting_seam) is hard-disabled here, whatever APEX_CENTER_BOOK_NETTING_ENABLED says
+(NETTING_DISABLED): a crossed quantity would leave as one center_book order that no strategy's own position books, so the next
+snapshot would re-send it and per-strategy reduce-only would be judged against the account's net.
 
 Not wired anywhere: no live entry point imports this module, so LIVE_ORDER_CAPABLE is False and that is literally true. The router it
 calls is itself disarmed (APEX_HL_UNIVERSAL_LIVE_ARMED, the proof gate, an exchange stop on every opening) and its default transport
@@ -23,17 +27,26 @@ State of a target source (TargetSnapshot.state)
   MISSING  no file                                                                 -> hold, except an explicit FLATTEN
 Invariants
   B1 reduction first: every risk-reducing leg dispatches before any risk-adding one, and an opening is held back this cycle when any
-     reduction came back INVALID, BLOCKED, REJECTED or UNKNOWN.
+     reduction came back anything but FILLED (or the dry-run transport's DRY_RUN): PARTIAL, UNKNOWN, INVALID, BLOCKED, REJECTED, ...
   B2 fail closed on openings: a non-FRESH source, HALT/GLOBAL_HALT, unread or non-finite equity, a missing, crossed or stale quote, or a
      cap breach refuses openings; none of them ever blocks a reduction or a FLATTEN (AGENTS.md).
   B3 caps: |target notional| <= per_coin_lev_cap x equity per (strategy, symbol); the whole plan's gross <= gross_lev_cap x equity
      (targets scaled pro rata, floored to step: scaling only ever shrinks an opening).
-  B4 idempotency: a leg's cloid is sha256 over (strategy_id, target_ts_ms, coin, side, role): the same snapshot always yields the same
-     ids, and a crossing's reduce and open halves (same side) never share one. A dispatch ledger (fsync'd before the router call) refuses
-     a bridge cloid dispatched before; the router's own registry and venue lookup sit behind it.
+  B4 idempotency: an opening's cloid is sha256 over (strategy_id, target_ts_ms, coin, side, role); a reduction's also covers its size.
+     The same snapshot always yields the same ids, and a crossing's reduce and open halves (same side) never share one. A dispatch
+     ledger (fsync'd before the router call, its outcome appended after) refuses an OPENING dispatched before. A reduction is never
+     refused for having been tried: it is refused only when that exact reduction (same id, so same size) already came back FILLED;
+     otherwise it goes again under attempt_cloid(id, n), n = the ledger's count of earlier attempts. So the remainder of a PARTIAL
+     (new size), a retry after UNKNOWN (next attempt) and a later FLATTEN (new epoch) all go, each under a fresh deterministic id the
+     router then looks up first; reduce-only bounds any overlap with an earlier attempt the venue did fill.
   B5 money is Decimal end to end; a binary float or NaN/Inf anywhere in a target fails that source closed.
-Failure modes: crash after the ledger line, before the router call: the cloid is in the ledger, so a restart never re-dispatches it
-(the next snapshot carries new ids). Router error: its UNKNOWN result holds the cycle's openings (B1).
+  B6 a FLATTEN names its request (flatten_epoch_ms > 0, BridgeFlags refuses 0): its legs' ids are fixed by it, and a new request (a new
+     epoch; from_files defaults it to the FLATTEN file's mtime) gets new ids.
+Failure modes: crash after the ledger line, before the router call: an opening's cloid is in the ledger, so a restart never
+re-dispatches it (the next snapshot carries new ids); a reduction goes again under its next attempt id. Router error: its UNKNOWN
+result holds the cycle's openings (B1) and the reduction retries next cycle. Ledger unwritable: openings are refused, reductions go
+(the bridge also counts attempts in memory, so retries in one process still advance); only after a restart with the ledger still
+unwritable can a retry reuse an attempt id the router already claimed (DUPLICATE_SUPPRESSED, which holds openings).
 """
 from __future__ import annotations
 
@@ -64,7 +77,9 @@ HEDGE_COIN = "HYPE"
 FRESH, STALE, EXPIRED, CORRUPT, MISSING = "FRESH", "STALE", "EXPIRED", "CORRUPT", "MISSING"
 REDUCE_ROLE, OPEN_ROLE = "reduce", "open"
 PLANNED_DRY_RUN, DUPLICATE_BRIDGE, HELD = "PLANNED_DRY_RUN", "DUPLICATE_SUPPRESSED_BRIDGE", "HELD_REDUCTION_INCOMPLETE"
-_REDUCTION_FAILED = frozenset({R.INVALID, R.BLOCKED, R.REJECTED, R.UNKNOWN})
+_REDUCTION_DONE = frozenset({R.FILLED, R.DRY_RUN})        # any other answer to a reduction holds the cycle's openings (B1)
+NETTING_DISABLED = ("NETTING_DISABLED: cross-strategy netting is off in this bridge until crossed quantities are booked per strategy "
+                    "(APEX_CENTER_BOOK_NETTING_ENABLED is ignored)")
 
 CARRY_MAX_AGE_MS = 26 * 3_600_000           # a daily same-day writer plus two hours of slack
 FADE_MAX_AGE_MS = 12 * 3_600_000            # Sunday 20:00 in, Monday 04:00 out: an 8 h hold plus slack
@@ -134,9 +149,22 @@ def _iso_ms(raw: Any, name: str) -> int:
 
 
 # ------------------------------------------------------------------------------------------------ deterministic ids (B4)
-def bridge_cloid(strategy_id: str, target_ts_ms: int, coin: str, side: str, role: str) -> str:
-    raw = json.dumps(["apex.hl_carry_fade_bridge.v1", str(strategy_id), int(target_ts_ms), str(coin), str(side), str(role)],
-                     separators=(",", ":"))
+def bridge_cloid(strategy_id: str, target_ts_ms: int, coin: str, side: str, role: str, qty: Optional[Decimal] = None) -> str:
+    """An opening's id (qty None) names its decision; a reduction's also names its size, so the remainder of a partial is a new id."""
+    parts: List[Any] = ["apex.hl_carry_fade_bridge.v1", str(strategy_id), int(target_ts_ms), str(coin), str(side), str(role)]
+    if qty is not None:
+        parts.append(format(fin(qty, "qty").normalize(), "f"))
+    raw = json.dumps(parts, separators=(",", ":"))
+    return "0x" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def attempt_cloid(base: str, attempt: int) -> str:
+    """Attempt n of a reduction: attempt 0 is the plan's own id; every retry a fresh, deterministic one (B4)."""
+    if type(attempt) is not int or attempt < 0:
+        raise BridgeError(f"attempt {attempt!r} is not a non-negative int")
+    if attempt == 0:
+        return base
+    raw = json.dumps(["apex.hl_carry_fade_bridge.retry.v1", str(base).lower(), attempt], separators=(",", ":"))
     return "0x" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
@@ -149,10 +177,11 @@ class TargetSnapshot:
     weights: Mapping[str, Decimal] = field(default_factory=dict)
     reason: str = ""
     sealed: bool = False
+    hedge_frac: Decimal = Decimal(0)        # |hype_sleeve.perp_HYPE| wanted; applied per cycle against the spot held (hedge_weights)
 
     def to_json(self) -> Dict[str, Any]:
         return {"strategy_id": self.strategy_id, "state": self.state, "ts_ms": self.ts_ms, "reason": self.reason, "sealed": self.sealed,
-                "weights": {k: str(v) for k, v in sorted(self.weights.items())}}
+                "weights": {k: str(v) for k, v in sorted(self.weights.items())}, "hedge_frac": str(self.hedge_frac)}
 
 
 Source = Union[None, str, Path, bytes, Mapping[str, Any]]
@@ -230,9 +259,9 @@ def _age_state(ts_ms: int, now_ms: int, max_age_ms: int) -> Tuple[str, str]:
     return FRESH, ""
 
 
-def load_carry_snapshot(src: Source, now_ms: int, max_age_ms: int = CARRY_MAX_AGE_MS,
-                        spot_held_frac: Decimal = Decimal(0)) -> TargetSnapshot:
-    """carry_sameday targets (module docstring). Never raises: a bad source comes back CORRUPT or MISSING with the reason."""
+def load_carry_snapshot(src: Source, now_ms: int, max_age_ms: int = CARRY_MAX_AGE_MS) -> TargetSnapshot:
+    """carry_sameday targets (module docstring). Never raises: a bad source comes back CORRUPT or MISSING with the reason. The HYPE
+    hedge is not in weights: it is hedge_frac, sized each cycle against the spot held (hedge_weights)."""
     sid = CARRY_STRATEGY_ID
     try:
         exact, plain, why = _decode(src)
@@ -249,12 +278,10 @@ def load_carry_snapshot(src: Source, now_ms: int, max_age_ms: int = CARRY_MAX_AG
         perp_hype = fin(hype["perp_HYPE"], "hype_sleeve.perp_HYPE")
         if perp_hype > 0:
             raise BridgeError("hype_sleeve.perp_HYPE is a long: the hedge is a short")
-        held = fin(spot_held_frac, "spot_held_frac")
-        hedge = min(abs(perp_hype), max(held, Decimal(0)))            # never a short larger than the spot held
-        if hedge:
-            w[HEDGE_COIN] = w.get(HEDGE_COIN, Decimal(0)) - hedge
+        if abs(perp_hype) > MAX_WEIGHT_ABS:
+            raise BridgeError(f"hype_sleeve.perp_HYPE: |{perp_hype}| above {MAX_WEIGHT_ABS}x capital")
         state, reason = _age_state(ts, now_ms, max_age_ms)
-        return TargetSnapshot(sid, state, ts, w, reason, sealed)
+        return TargetSnapshot(sid, state, ts, w, reason, sealed, abs(perp_hype))
     except (ValueError, TypeError, OSError) as e:        # BridgeError is a ValueError; NaN/Inf, torn, unreadable
         return TargetSnapshot(sid, CORRUPT, reason=f"{type(e).__name__}: {str(e)[:160]}")
 
@@ -289,6 +316,25 @@ def load_fade_snapshot(src: Source, now_ms: int, max_age_ms: int = FADE_MAX_AGE_
         return TargetSnapshot(sid, CORRUPT, reason=f"{type(e).__name__}: {str(e)[:160]}")
 
 
+def hedge_weights(snap: TargetSnapshot, spot_held_frac: Any) -> Tuple[Optional[Dict[str, Decimal]], str]:
+    """(weights with the HYPE hedge applied, ""), or (None, why) when the snapshot wants a hedge and the spot held this cycle is unread,
+    negative or not finite: the caller then holds the HYPE symbol (no opening, no reduction). The short is never larger than the spot
+    held (hl_core_exec.perp_targets' rule)."""
+    w = dict(snap.weights)
+    if not snap.hedge_frac:
+        return w, ""
+    try:
+        held = fin(spot_held_frac, "spot_held_frac") if spot_held_frac is not None else None
+    except BridgeError:
+        held = None
+    if held is None or held < 0:
+        return None, f"{snap.strategy_id} {HEDGE_COIN}: spot held unread or invalid this cycle: the hedge leg holds"
+    hedge = min(snap.hedge_frac, held)
+    if hedge:
+        w[HEDGE_COIN] = w.get(HEDGE_COIN, Decimal(0)) - hedge
+    return w, ""
+
+
 # ------------------------------------------------------------------------------------------------ inputs
 @dataclass(frozen=True)
 class Quote:
@@ -309,17 +355,30 @@ class BridgeInputs:
     equity_usd: Optional[Decimal]
     capital_usd: Mapping[str, Decimal]                        # strategy_id -> capital its weights are fractions of
     steps: Mapping[str, Decimal] = field(default_factory=dict)
+    spot_held_frac: Optional[Decimal] = None                  # HYPE spot held NOW, as a fraction of carry capital; None: unread -> HYPE holds
 
 
 @dataclass(frozen=True)
 class BridgeFlags:
     halt: bool = False
     flatten: bool = False
-    flatten_epoch_ms: int = 0                                 # names the flatten request: its legs' ids are fixed by it
+    flatten_epoch_ms: int = 0                                 # names the flatten request (B6): required (> 0) whenever flatten
+
+    def __post_init__(self) -> None:
+        if self.flatten and (type(self.flatten_epoch_ms) is not int or self.flatten_epoch_ms <= 0):
+            raise BridgeError("a FLATTEN must name its request: flatten_epoch_ms > 0 (an epoch of 0 would reuse one id for every flatten)")
 
     @classmethod
     def from_files(cls, halt_files: Sequence[Path] = (), flatten_files: Sequence[Path] = (), flatten_epoch_ms: int = 0) -> "BridgeFlags":
-        return cls(any(Path(p).exists() for p in halt_files), any(Path(p).exists() for p in flatten_files), int(flatten_epoch_ms))
+        """flatten_epoch_ms 0 here means: name the request by the newest FLATTEN file's mtime (a re-written file is a new request)."""
+        epochs: List[int] = []
+        for p in flatten_files:
+            try:
+                epochs.append(max(1, Path(p).stat().st_mtime_ns // 1_000_000))
+            except OSError:
+                continue                                      # not there (or gone since): not a flatten request
+        epoch = int(flatten_epoch_ms) if flatten_epoch_ms else (max(epochs) if epochs else 0)
+        return cls(any(Path(p).exists() for p in halt_files), bool(epochs), epoch if epochs else int(flatten_epoch_ms))
 
 
 @dataclass(frozen=True)
@@ -481,9 +540,14 @@ def plan_legs(snapshots: Mapping[str, TargetSnapshot], inp: BridgeInputs, flags:
         if snap.state in (CORRUPT, MISSING):
             refused.append(f"{sid}: {snap.state} ({snap.reason}): hold")
             continue
-        t = _targets(snap, inp, cfg, refused)
+        w, why = hedge_weights(snap, inp.spot_held_frac)
+        hold: frozenset = frozenset()
+        if w is None:                                          # the hedge cannot be sized this cycle: HYPE neither opens nor reduces
+            refused.append(why)
+            w, hold = {s: v for s, v in snap.weights.items() if s != HEDGE_COIN}, frozenset({HEDGE_COIN})
+        t = _targets(replace(snap, weights=w), inp, cfg, refused)
         for s in held:                                         # a position its strategy no longer lists goes to 0
-            if s not in snap.weights:
+            if s not in w and s not in hold:
                 t[s] = Decimal(0)
         wanted[sid] = t
         ts_of[sid] = snap.ts_ms
@@ -537,58 +601,73 @@ def plan_legs(snapshots: Mapping[str, TargetSnapshot], inp: BridgeInputs, flags:
                         refused.append(f"{sid} {sym} open {side} {qty}: refused ({'; '.join(why)})")
                         continue
                 action = R.FLATTEN if flags.flatten else (R.REDUCE if role == REDUCE_ROLE else R.OPEN)
-                legs.append(Leg(bridge_cloid(sid, ts_of[sid], sym, side, role), sid, sym, side, qty, q.mid, role == REDUCE_ROLE,
-                                action, role, ts_of[sid]))
+                cid = bridge_cloid(sid, ts_of[sid], sym, side, role, qty if role == REDUCE_ROLE else None)
+                legs.append(Leg(cid, sid, sym, side, qty, q.mid, role == REDUCE_ROLE, action, role, ts_of[sid]))
     legs.sort(key=lambda l: 0 if l.reduce_only else 1)          # B1: stable, reductions first
     return BridgePlan(tuple(legs), tuple(refused), dict(snapshots))
 
 
-def net_plan(plan: BridgePlan, now_ms: int, enabled: bool) -> BridgePlan:
-    """The plan through the Center Book netting seam: opposing same-symbol OPENINGS of different pods cross inside the book; reductions
-    pass untouched and first. Off, or failed closed, the plan comes back exactly as given."""
+def net_plan(plan: BridgePlan, now_ms: int, requested: bool = False) -> BridgePlan:
+    """Cross-strategy netting is hard-disabled (NETTING_DISABLED, module docstring): the plan comes back exactly as given, every leg
+    under its own strategy, and the netting record says netting was requested and why it is off."""
     intents = [{"cloid": l.cloid, "pod": l.strategy_id, "symbol": l.symbol, "side": 1 if l.side == R.BUY else -1, "qty": l.qty,
                 "ref_px": l.ref_px, "ts_ms": int(now_ms), "reduce_only": l.reduce_only, "is_risk_reduction": l.reduce_only,
                 "action": l.action} for l in plan.legs]
-    res = NS.net_pod_intents(intents, enabled=enabled, now_ms=int(now_ms))
-    by_cloid = {l.cloid: l for l in plan.legs}
-    out: List[Leg] = []
-    for i in res.intents_out:
-        if i["cloid"] in by_cloid:
-            out.append(by_cloid[i["cloid"]])
-            continue
-        src = tuple(i.get("netted_from") or ())
-        ts = min(by_cloid[c].target_ts_ms for c in src)
-        out.append(Leg(i["cloid"], NS.NETTED_POD, i["symbol"], R.BUY if i["side"] == 1 else R.SELL, i["qty"], i["ref_px"], False,
-                       R.OPEN, OPEN_ROLE, ts, src))
-    out.sort(key=lambda l: 0 if l.reduce_only else 1)
-    return replace(plan, legs=tuple(out), netting=res.record())
+    rec = dict(NS.net_pod_intents(intents, enabled=False, now_ms=int(now_ms)).record())
+    rec.update(requested=bool(requested), disabled_reason=NETTING_DISABLED)
+    return replace(plan, netting=rec)
 
 
 # ------------------------------------------------------------------------------------------------ dispatch ledger (B4)
+@dataclass
+class LedgerHistory:
+    seen: set = field(default_factory=set)                # every cloid dispatched (an opening in here never goes again)
+    attempts: Dict[str, int] = field(default_factory=dict)  # a reduction's plan id -> attempts dispatched so far
+    filled: set = field(default_factory=set)              # plan ids of reductions some attempt of which came back FILLED
+
+
 class DispatchLedger:
-    """Bridge cloids dispatched to the router, one fsync'd JSON line each, written BEFORE the router call."""
+    """Bridge cloids dispatched to the router: one fsync'd JSON line each, written BEFORE the router call ({"k": "dispatch"}), and
+    its answer appended after it ({"k": "outcome"}). A line without "k" (the first format) is a dispatch whose base is its cloid."""
 
     def __init__(self, path: Path):
         self.path = Path(path)
 
-    def seen(self) -> set:
-        out = set()
+    def history(self) -> LedgerHistory:
+        h = LedgerHistory()
         try:
             raw = self.path.read_bytes()
         except FileNotFoundError:
-            return out
+            return h
         for ln in raw.split(b"\n"):
             try:
                 j = json.loads(ln.decode("utf-8"))
             except (UnicodeDecodeError, ValueError):
                 continue                                   # a torn last line: its router call never happened
-            if isinstance(j, dict) and isinstance(j.get("cloid"), str):
-                out.add(j["cloid"].lower())
-        return out
+            if not isinstance(j, dict) or not isinstance(j.get("cloid"), str):
+                continue
+            c = j["cloid"].lower()
+            base = j["base"].lower() if isinstance(j.get("base"), str) else c
+            if j.get("k") == "outcome":
+                if j.get("status") == R.FILLED:
+                    h.filled.add(base)
+                continue
+            h.seen.add(c)
+            h.attempts[base] = h.attempts.get(base, 0) + 1
+        return h
 
-    def record(self, leg: Leg, now_ms: int) -> None:
-        inflight.append_lines(self.path, [{"cloid": leg.cloid, "strategy_id": leg.strategy_id, "symbol": leg.symbol, "side": leg.side,
-                                           "qty": str(leg.qty), "role": leg.role, "t_ms": int(now_ms)}], sync=True)
+    def seen(self) -> set:
+        return self.history().seen
+
+    def record(self, leg: Leg, now_ms: int, base: Optional[str] = None, attempt: int = 0) -> None:
+        inflight.append_lines(self.path, [{"k": "dispatch", "cloid": leg.cloid, "base": base or leg.cloid, "attempt": int(attempt),
+                                           "strategy_id": leg.strategy_id, "symbol": leg.symbol, "side": leg.side, "qty": str(leg.qty),
+                                           "role": leg.role, "t_ms": int(now_ms)}], sync=True)
+
+    def record_outcome(self, cloid: str, base: str, status: str, filled_qty: Optional[Decimal], now_ms: int) -> None:
+        inflight.append_lines(self.path, [{"k": "outcome", "cloid": cloid, "base": base, "status": str(status),
+                                           "filled_qty": None if filled_qty is None else str(filled_qty), "t_ms": int(now_ms)}],
+                              sync=True)
 
 
 # ------------------------------------------------------------------------------------------------ the bridge
@@ -597,21 +676,21 @@ class HlCarryAndFadeBridge:
 
     def __init__(self, *, router: Optional[R.HLUniversalRouter] = None, carry_source: Source = DEFAULT_CARRY_TARGETS,
                  fade_source: Source = DEFAULT_FADE_SIGNAL, config: BridgeConfig = BridgeConfig(),
-                 ledger_path: Optional[Path] = None, netting: Optional[bool] = None, env: Optional[Mapping[str, str]] = None,
-                 spot_held_frac: Decimal = Decimal(0)):
+                 ledger_path: Optional[Path] = None, netting: Optional[bool] = None, env: Optional[Mapping[str, str]] = None):
         if router is not None and not isinstance(router, R.HLUniversalRouter):
             raise BridgeError("router must be an HLUniversalRouter (STRICT_MAINNET_ONLY: the Hyperliquid rail)")
         self.router, self.carry_source, self.fade_source, self.cfg = router, carry_source, fade_source, config
         self.ledger = DispatchLedger(ledger_path) if ledger_path is not None else (DispatchLedger(DEFAULT_LEDGER) if router else None)
-        self.netting = NS.netting_enabled(env) if netting is None else netting is True
-        self.spot_held_frac = spot_held_frac
+        self.netting_requested = NS.netting_enabled(env) if netting is None else netting is True
+        self.netting = False                                  # hard-disabled: NETTING_DISABLED
+        self._mem_attempts: Dict[str, int] = {}              # attempts this process dispatched, should the ledger not record them
 
     def snapshots(self, now_ms: int) -> Dict[str, TargetSnapshot]:
-        return {CARRY_STRATEGY_ID: load_carry_snapshot(self.carry_source, now_ms, self.cfg.carry_max_age_ms, self.spot_held_frac),
+        return {CARRY_STRATEGY_ID: load_carry_snapshot(self.carry_source, now_ms, self.cfg.carry_max_age_ms),
                 FADE_STRATEGY_ID: load_fade_snapshot(self.fade_source, now_ms, self.cfg.fade_max_age_ms)}
 
     def plan(self, inp: BridgeInputs, flags: BridgeFlags, now_ms: int) -> BridgePlan:
-        return net_plan(plan_legs(self.snapshots(now_ms), inp, flags, now_ms, self.cfg), now_ms, self.netting)
+        return net_plan(plan_legs(self.snapshots(now_ms), inp, flags, now_ms, self.cfg), now_ms, self.netting_requested)
 
     def order_for(self, leg: Leg, q: Quote) -> R.HLUniversalOrderIntent:
         """The router intent of one leg: IOC through the touch (openings by open_slip, reductions by the router's EXIT_SLIPPAGE), an
@@ -630,33 +709,55 @@ class HlCarryAndFadeBridge:
                                         market_type=R.PERP, bid=q.bid, ask=q.ask, quote_recv_ms=q.recv_ms)
 
     def dispatch(self, plan: BridgePlan, inp: BridgeInputs, now_ms: int) -> List[Dict[str, Any]]:
+        """B1 and B4: reductions first; an opening dispatched before never goes again; a reduction goes again under its next attempt id
+        unless that exact reduction already came back FILLED."""
         out: List[Dict[str, Any]] = []
-        seen = self.ledger.seen() if (self.router is not None and self.ledger is not None) else set()
+        hist = self.ledger.history() if (self.router is not None and self.ledger is not None) else LedgerHistory()
         reduction_failed = False
         for leg in plan.legs:
-            row = {"cloid": leg.cloid, "strategy_id": leg.strategy_id, "symbol": leg.symbol, "side": leg.side, "qty": str(leg.qty),
-                   "reduce_only": leg.reduce_only, "action": leg.action, "router_cloid": "", "reasons": []}
+            base = leg.cloid.lower()
+            row = {"cloid": leg.cloid, "base_cloid": leg.cloid, "attempt": 0, "strategy_id": leg.strategy_id, "symbol": leg.symbol,
+                   "side": leg.side, "qty": str(leg.qty), "reduce_only": leg.reduce_only, "action": leg.action, "router_cloid": "",
+                   "reasons": []}
             if not leg.reduce_only and reduction_failed:
                 out.append({**row, "status": HELD, "reasons": ["a reduction this cycle did not complete"]})
                 continue
             if self.router is None:
                 out.append({**row, "status": PLANNED_DRY_RUN})
                 continue
-            if leg.cloid.lower() in seen:
-                out.append({**row, "status": DUPLICATE_BRIDGE, "reasons": ["bridge cloid already dispatched"]})
-                continue
-            it = self.order_for(leg, inp.quotes[leg.symbol])
+            if leg.reduce_only:
+                if base in hist.filled:
+                    out.append({**row, "status": DUPLICATE_BRIDGE, "reasons": ["this exact reduction already came back FILLED"]})
+                    continue
+                attempt = max(hist.attempts.get(base, 0), self._mem_attempts.get(base, 0))
+                send = replace(leg, cloid=attempt_cloid(leg.cloid, attempt))
+            else:
+                if base in hist.seen:
+                    out.append({**row, "status": DUPLICATE_BRIDGE, "reasons": ["bridge cloid already dispatched"]})
+                    continue
+                attempt, send = 0, leg
+            row.update(cloid=send.cloid, attempt=attempt)
+            it = self.order_for(send, inp.quotes[leg.symbol])
             try:
-                self.ledger.record(leg, now_ms)
+                self.ledger.record(send, now_ms, base=leg.cloid, attempt=attempt)
             except OSError as e:
                 if not leg.reduce_only:                    # an opening never goes without its ledger line; a reduction always may
                     out.append({**row, "status": R.BLOCKED, "reasons": [f"LEDGER_UNAVAILABLE:{type(e).__name__}"]})
                     continue
                 row["reasons"].append(f"LEDGER_UNAVAILABLE:{type(e).__name__}")
-            seen.add(leg.cloid.lower())
+            hist.seen.add(send.cloid.lower())
+            hist.attempts[base] = attempt + 1
+            self._mem_attempts[base] = attempt + 1
             res = self.router.execute(it)
-            if leg.reduce_only and res.status in _REDUCTION_FAILED:
-                reduction_failed = True
+            try:
+                self.ledger.record_outcome(send.cloid, leg.cloid, res.status, res.filled_qty, now_ms)
+            except OSError as e:                           # the next cycle then retries a reduction (reduce-only bounds it)
+                row["reasons"].append(f"LEDGER_OUTCOME_UNAVAILABLE:{type(e).__name__}")
+            if leg.reduce_only:
+                if res.status == R.FILLED:
+                    hist.filled.add(base)
+                elif res.status not in _REDUCTION_DONE:
+                    reduction_failed = True
             out.append({**row, "status": res.status, "router_cloid": res.cloid, "reasons": row["reasons"] + list(res.reasons),
                         "filled_qty": None if res.filled_qty is None else str(res.filled_qty)})
         return out

@@ -6,6 +6,7 @@ from __future__ import annotations
 import datetime as _dt
 import hashlib
 import json
+import os
 import socket
 from decimal import Decimal as D
 from pathlib import Path
@@ -130,7 +131,7 @@ def test_shadow_leg_never_reaches_the_venue_even_when_called_directly(tmp_path):
     it = E.Intent("0xabc", E.HL, "SOL", "SOL", E.SELL, D("1"), D("100"), None, D("10"), False, E.LEAD, E.OPEN, 1, 0)
     out = r.hl.send(it)
     assert out.state == E.UNSENT and "paper shadow" in out.reason and r.hl.refused == 1
-    assert r.hl.lookup(it).state == E.UNSENT and not hl.sends
+    assert r.hl.lookup(it).state == E.UNKNOWN and not hl.sends            # paper never settles an order: it stays pending
     with pytest.raises(gate.GateRefused):
         r.bn.enable_ws_orders("wss://ws-api.binance.com/ws-api/v3")
     assert r.bn.warm() is False
@@ -434,9 +435,10 @@ def fade_doc(age_ms=600_000, positions=None, expires_in_ms=None):
     return doc
 
 
-def inputs(positions=None, equity="100000", quotes=None, steps=None):
+def inputs(positions=None, equity="100000", quotes=None, steps=None, spot=None):
     return B.BridgeInputs(positions=positions or {B.CARRY_STRATEGY_ID: {"ETH": D("1")}}, quotes=quotes or QUOTES,
-                          equity_usd=None if equity is None else D(equity), capital_usd=CAPITAL, steps=steps or {})
+                          equity_usd=None if equity is None else D(equity), capital_usd=CAPITAL, steps=steps or {},
+                          spot_held_frac=spot)
 
 
 class RecTransport:
@@ -541,9 +543,33 @@ def test_fade_signal_rules_expiry_flattens_and_native_symbols_are_refused():
 
 
 def test_hype_hedge_short_never_exceeds_the_spot_held():
-    snap = B.load_carry_snapshot(carry_doc(perp_hype=-0.1), NOW, spot_held_frac=D("0.03"))
-    assert snap.weights["HYPE"] == D("-0.03")
-    assert "HYPE" not in B.load_carry_snapshot(carry_doc(perp_hype=-0.1), NOW).weights
+    snap = B.load_carry_snapshot(carry_doc(perp_hype=-0.1), NOW)
+    assert "HYPE" not in snap.weights and snap.hedge_frac == D("0.1")
+    assert B.hedge_weights(snap, D("0.03"))[0]["HYPE"] == D("-0.03")
+    assert B.hedge_weights(snap, D("0.5"))[0]["HYPE"] == D("-0.1")
+    assert B.hedge_weights(snap, None)[0] is None and B.hedge_weights(snap, D("-0.01"))[0] is None
+    assert B.hedge_weights(snap, D("NaN"))[0] is None and B.hedge_weights(snap, 0.03)[0] is None       # a float is unread too
+    assert "HYPE" not in B.hedge_weights(B.load_carry_snapshot(carry_doc(), NOW), None)[0]          # no hedge wanted: no hold
+
+
+def test_hype_hedge_is_sized_from_the_spot_held_every_cycle_and_holds_when_unread():
+    """Review P1: the spot held is a per-cycle input. Unread, the HYPE short is neither bought back (unhedging the spot) nor grown;
+    a later spot sale shrinks the short the next cycle."""
+    br = B.HlCarryAndFadeBridge(carry_source=carry_doc(legs={"BTC": 0.05}, perp_hype=-0.1), fade_source=None, netting=False)
+    pos = {B.CARRY_STRATEGY_ID: {"BTC": D("0.05"), "HYPE": D("-100")}}           # 0.03 x 100,000 / 30 = 100 HYPE short held
+    unread = br.plan(inputs(positions=pos), B.BridgeFlags(), NOW)
+    assert [l for l in unread.legs if l.symbol == "HYPE"] == []
+    assert any("spot held unread" in w for w in unread.refused)
+    same = br.plan(inputs(positions=pos, spot=D("0.03")), B.BridgeFlags(), NOW)
+    assert [l for l in same.legs if l.symbol == "HYPE"] == []
+    sold = br.plan(inputs(positions=pos, spot=D("0.01")), B.BridgeFlags(), NOW)       # two thirds of the spot sold since
+    assert [(l.symbol, l.side, l.qty, l.reduce_only) for l in sold.legs] == [("HYPE", R.BUY, D("66.66667"), True)]
+    more = br.plan(inputs(positions=pos, spot=D("0.2")), B.BridgeFlags(), NOW)        # capped at perp_HYPE's 0.1
+    assert [(l.symbol, l.side, l.qty) for l in more.legs] == [("HYPE", R.SELL, D("233.33333"))]
+    flat = br.plan(inputs(positions=pos), B.BridgeFlags(flatten=True, flatten_epoch_ms=NOW), NOW)    # an owner FLATTEN still goes
+    assert ("HYPE", R.BUY, D("100")) in [(l.symbol, l.side, l.qty) for l in flat.legs]
+    with pytest.raises(TypeError):
+        B.HlCarryAndFadeBridge(spot_held_frac=D("0.03"))                         # no constructor constant to go stale
 
 
 # ================================================================================================ bridge: caps and fail-closed openings
@@ -596,28 +622,31 @@ def test_a_failed_reduction_holds_every_opening_this_cycle(tmp_path):
     assert all(s == B.HELD for ro, s in st[1:]) and len(t.sent()) == 1
 
 
-def test_center_book_netting_crosses_opposing_pod_openings(tmp_path):
-    carry = carry_doc(legs={"xyz:TSLA": 0.02, "BTC": 0.01})           # carry long 5 TSLA, fade short 6.25: net short 1.25
+def test_cross_strategy_netting_is_hard_disabled_even_when_requested(tmp_path):
+    """Review P1: a crossed leftover sent as center_book is booked by no strategy, so the next snapshot re-sends it. Netting is off
+    whatever the env flag or the constructor says; every leg goes under its own strategy and the next snapshot sends nothing more."""
+    carry = carry_doc(legs={"xyz:TSLA": 0.02, "BTC": 0.01})           # carry long 5 TSLA, fade short 6.25
     inp = inputs(positions={})
     off = B.HlCarryAndFadeBridge(carry_source=carry, fade_source=fade_doc(), netting=False).plan(inp, B.BridgeFlags(), NOW)
-    on = B.HlCarryAndFadeBridge(carry_source=carry, fade_source=fade_doc(), netting=True).plan(inp, B.BridgeFlags(), NOW)
-    assert len([l for l in off.legs if l.symbol == "xyz:TSLA"]) == 2 and off.netting["netting_active"] is False
-    tsla = [l for l in on.legs if l.symbol == "xyz:TSLA"]
-    assert len(tsla) == 1 and tsla[0].strategy_id == NS.NETTED_POD and tsla[0].side == R.SELL and tsla[0].qty == D("1.25")
-    assert set(tsla[0].netted_from) == {l.cloid for l in off.legs if l.symbol == "xyz:TSLA"}
-    assert on.netting["netting_active"] is True and D(on.netting["crossed_notional_usd"]) == D("5") * QUOTES["xyz:TSLA"].mid
-    assert [l.cloid for l in on.legs if l.symbol == "BTC"] == [l.cloid for l in off.legs if l.symbol == "BTC"]
+    for br in (B.HlCarryAndFadeBridge(carry_source=carry, fade_source=fade_doc(), netting=True),
+               B.HlCarryAndFadeBridge(carry_source=carry, fade_source=fade_doc(), env={NS.ENV_FLAG: "1"})):
+        assert br.netting is False and br.netting_requested is True
+        on = br.plan(inp, B.BridgeFlags(), NOW)
+        assert [l.cloid for l in on.legs] == [l.cloid for l in off.legs]
+        assert {l.strategy_id for l in on.legs if l.symbol == "xyz:TSLA"} == {B.CARRY_STRATEGY_ID, B.FADE_STRATEGY_ID}
+        assert on.netting["netting_active"] is False and on.netting["requested"] is True
+        assert on.netting["disabled_reason"] == B.NETTING_DISABLED and "NETTING_DISABLED" in B.NETTING_DISABLED
+    assert B.HlCarryAndFadeBridge(env={}).netting_requested is False and B.HlCarryAndFadeBridge(env={NS.ENV_FLAG: "true"}).netting is False
     t = RecTransport()
-    rep = B.HlCarryAndFadeBridge(router=router(tmp_path, t), carry_source=carry, fade_source=fade_doc(), ledger_path=tmp_path / "l.jsonl",
-                                 netting=True).cycle(inp, B.BridgeFlags(), NOW)
-    assert [o["strategy_id"] for o in t.sent() if o["symbol"] == "xyz:TSLA"] == [NS.NETTED_POD]
-    assert all(r["status"] == R.FILLED for r in rep["results"])
-
-
-def test_netting_env_flag_reads_only_the_exact_value():
-    assert B.HlCarryAndFadeBridge(env={NS.ENV_FLAG: "1"}).netting is True
-    assert B.HlCarryAndFadeBridge(env={NS.ENV_FLAG: "true"}).netting is False
-    assert B.HlCarryAndFadeBridge(env={}).netting is False
+    br = B.HlCarryAndFadeBridge(router=router(tmp_path, t), carry_source=carry, fade_source=fade_doc(), ledger_path=tmp_path / "l.jsonl",
+                                netting=True)
+    rep = br.cycle(inp, B.BridgeFlags(), NOW)
+    assert sorted(o["strategy_id"] for o in t.sent() if o["symbol"] == "xyz:TSLA") == [B.CARRY_STRATEGY_ID, B.FADE_STRATEGY_ID]
+    assert NS.NETTED_POD not in {o["strategy_id"] for o in t.sent()} and all(r["status"] == R.FILLED for r in rep["results"])
+    n = len(t.sent())
+    br.carry_source, br.fade_source = carry_doc(age_ms=3_000_000, legs={"xyz:TSLA": 0.02, "BTC": 0.01}), fade_doc(age_ms=500_000)
+    booked = inputs(positions={B.CARRY_STRATEGY_ID: {"xyz:TSLA": D("5"), "BTC": D("0.01")}, B.FADE_STRATEGY_ID: {"xyz:TSLA": D("-6.25")}})
+    assert br.cycle(booked, B.BridgeFlags(), NOW + 60_000)["results"] == [] and len(t.sent()) == n      # a new snapshot re-sends nothing
 
 
 def test_cloids_are_deterministic_and_never_dispatched_twice(tmp_path):
@@ -663,3 +692,138 @@ def test_disarmed_router_blocks_openings_but_flattens_go(tmp_path):
     assert by[("ETH", True)]["status"] == R.FILLED
     assert all(r["status"] == R.BLOCKED and "DISARMED" in r["reasons"] for r in rep["results"] if not r["reduce_only"])
     assert [o["reduce_only"] for o in t.sent()] == [True]
+
+
+# ================================================================================================ review fixes (PR #511)
+class PartialTransport(RecTransport):
+    """Every order fills a quarter of its size; stops rest."""
+
+    def submit(self, order):
+        self.orders.append(dict(order))
+        if order.get("kind") == "stop_loss":
+            return {"status": "resting", "filled_qty": "0"}
+        return {"status": "partially_filled", "filled_qty": str(D(order["qty"]) / 4)}
+
+
+def test_the_remainder_of_a_partial_flatten_goes_next_cycle(tmp_path):
+    """Review P0: the bridge id had no size and the ledger suppressed any seen id, so a partial FLATTEN's remainder never went."""
+    t = PartialTransport()
+    br = B.HlCarryAndFadeBridge(router=router(tmp_path, t), carry_source=None, fade_source=None, ledger_path=tmp_path / "l.jsonl",
+                                netting=False)
+    fl = B.BridgeFlags(flatten=True, flatten_epoch_ms=NOW)
+    r1 = br.cycle(inputs(positions={B.CARRY_STRATEGY_ID: {"ETH": D("4")}}), fl, NOW)["results"]
+    assert [(r["qty"], r["status"], r["filled_qty"]) for r in r1] == [("4", R.PARTIAL, "1")]
+    r2 = br.cycle(inputs(positions={B.CARRY_STRATEGY_ID: {"ETH": D("3")}}), fl, NOW + 2000)["results"]
+    assert [(r["qty"], r["status"], r["action"]) for r in r2] == [("3", R.PARTIAL, R.FLATTEN)]
+    assert r2[0]["cloid"] != r1[0]["cloid"] and r2[0]["router_cloid"] != r1[0]["router_cloid"]
+    lagged = br.cycle(inputs(positions={B.CARRY_STRATEGY_ID: {"ETH": D("3")}}), fl, NOW + 4000)["results"]      # position not re-read yet
+    assert [(r["status"], r["attempt"]) for r in lagged] == [(R.PARTIAL, 1)] and lagged[0]["cloid"] != r2[0]["cloid"]
+    sent = t.sent()
+    assert len(sent) == 3 and all(o["reduce_only"] for o in sent) and [o["qty"] for o in sent] == [D("4"), D("3"), D("3")]
+
+
+def test_a_partial_reduction_holds_the_cycles_openings(tmp_path):
+    """Review P0: PARTIAL is not a completed reduction, so the openings after it wait (B1)."""
+    t = PartialTransport()
+    br = B.HlCarryAndFadeBridge(router=router(tmp_path, t), carry_source=carry_doc(), fade_source=fade_doc(),
+                                ledger_path=tmp_path / "l.jsonl", netting=False)
+    st = [(r["reduce_only"], r["status"]) for r in br.cycle(inputs(), B.BridgeFlags(), NOW)["results"]]
+    assert st[0] == (True, R.PARTIAL) and len(st) > 1 and all(s == B.HELD for ro, s in st[1:])
+    assert len(t.sent()) == 1
+
+
+def test_a_reduction_that_came_back_unknown_retries_under_a_new_id_and_a_filled_one_never_resends(tmp_path):
+    """Review P0: after UNKNOWN (venue down) the retry was DUPLICATE_SUPPRESSED_BRIDGE for the snapshot's whole life."""
+    t = RecTransport(fail_reduce=True)
+    br = B.HlCarryAndFadeBridge(router=router(tmp_path, t), carry_source=carry_doc(age_ms=30 * 3_600_000), fade_source=None,
+                                ledger_path=tmp_path / "l.jsonl", netting=False)
+    c1 = br.cycle(inputs(), B.BridgeFlags(), NOW)["results"]
+    assert [r["status"] for r in c1] == [R.UNKNOWN] and [r.get("attempt") for r in c1] in ([0], [None])
+    t.fail_reduce = False
+    c2 = br.cycle(inputs(), B.BridgeFlags(), NOW + 60_000)["results"]
+    assert [r["status"] for r in c2] == [R.FILLED] and [r["attempt"] for r in c2] == [1]
+    assert c2[0]["base_cloid"] == c1[0]["base_cloid"] and c2[0]["cloid"] == B.attempt_cloid(c1[0]["base_cloid"], 1) != c1[0]["cloid"]
+    n = len(t.sent())
+    c3 = br.cycle(inputs(), B.BridgeFlags(), NOW + 120_000)["results"]                 # positions not re-read: the same reduction
+    assert [r["status"] for r in c3] == [B.DUPLICATE_BRIDGE] and len(t.sent()) == n
+    br2 = B.HlCarryAndFadeBridge(router=router(tmp_path, t, "rail2.jsonl"), carry_source=carry_doc(age_ms=30 * 3_600_000),
+                                 fade_source=None, ledger_path=tmp_path / "l.jsonl", netting=False)          # a restart: same ledger
+    assert [r["status"] for r in br2.cycle(inputs(), B.BridgeFlags(), NOW + 180_000)["results"]] == [B.DUPLICATE_BRIDGE]
+    assert len(t.sent()) == n
+    hist = B.DispatchLedger(tmp_path / "l.jsonl").history()
+    assert hist.attempts[c1[0]["base_cloid"].lower()] == 2 and c1[0]["base_cloid"].lower() in hist.filled
+
+
+def test_a_flatten_must_name_its_request_and_a_new_request_goes_again(tmp_path):
+    """Review P0: flatten_epoch_ms defaulted to 0, so every FLATTEN of a symbol/side shared one id and a later one was suppressed."""
+    with pytest.raises(B.BridgeError, match="flatten_epoch_ms"):
+        B.BridgeFlags(flatten=True)
+    with pytest.raises(B.BridgeError):
+        B.BridgeFlags(flatten=True, flatten_epoch_ms=-5)
+    assert B.BridgeFlags.from_files(flatten_files=[tmp_path / "nope"]) == B.BridgeFlags()
+    f = tmp_path / "FLATTEN"
+    f.write_text("", encoding="utf-8")
+    os.utime(f, ns=(NOW * 1_000_000, NOW * 1_000_000))
+    fl1 = B.BridgeFlags.from_files(flatten_files=[f])
+    assert fl1.flatten is True and fl1.flatten_epoch_ms == NOW
+    assert B.BridgeFlags.from_files(flatten_files=[f], flatten_epoch_ms=7).flatten_epoch_ms == 7
+    t = RecTransport()
+    br = B.HlCarryAndFadeBridge(router=router(tmp_path, t), carry_source=None, fade_source=None, ledger_path=tmp_path / "l.jsonl",
+                                netting=False)
+    pos = inputs(positions={B.CARRY_STRATEGY_ID: {"ETH": D("4")}})
+    assert [r["status"] for r in br.cycle(pos, fl1, NOW)["results"]] == [R.FILLED]
+    week = NOW + 7 * 86_400_000
+    os.utime(f, ns=(week * 1_000_000, week * 1_000_000))                    # the owner re-writes FLATTEN a week later
+    fl2 = B.BridgeFlags.from_files(flatten_files=[f])
+    assert fl2.flatten_epoch_ms == week
+    assert [r["status"] for r in br.cycle(pos, fl2, NOW + 1000)["results"]] == [R.FILLED] and len(t.sent()) == 2
+
+
+def _crash_live_send_then_reset(tmp_path, owner_key):
+    """A canary run that crashes right after its first venue send: the order sits at the venue, its outcome never journaled."""
+    clock, m, bn, hl = world()
+    d = tmp_path / "prod"
+    write_armed(d, owner_key, clock.wall_ms())
+    r = runner(LR.LIVE_MAINNET_CANARY, d, clock, bn, hl)
+
+    class Crash(BaseException):
+        pass
+
+    def boom(it, out):
+        raise Crash()
+    r.ex.hooks["after_send"] = boom
+    with pytest.raises(Crash):
+        r.run_pass()
+    if hasattr(r.ex.lock, "release"):
+        r.ex.lock.release()
+    pairs, _, _ = X.replay(X.Journal(d / X.JOURNAL).read(), E.Config())
+    assert pairs["SOL"].pending and hl.pos.get("SOL", D(0)) != 0
+    gate.reset_runtime()
+    clock.advance(60_000)
+    return clock, bn, hl, d
+
+
+def test_paper_refuses_a_state_folder_that_holds_a_live_book(tmp_path, owner_key):
+    """Review P1: paper against the production folder answered the pending lookup UNSENT and booked a real short as flat."""
+    clock, bn, hl, d = _crash_live_send_then_reset(tmp_path, owner_key)
+    before = (d / X.JOURNAL).read_bytes()
+    with pytest.raises(gate.GateRefused, match="live book"):
+        runner(LR.PAPER_SHADOW, d, clock, bn, hl)
+    assert (d / X.JOURNAL).read_bytes() == before                                  # not a line written
+    assert LR.live_journal_findings([{"k": "start", "env": gate.PRODUCTION}]) and not LR.live_journal_findings(
+        [{"k": "start", "env": gate.TESTNET}, {"k": "baseline"}, {"k": "event"}])
+
+
+def test_paper_lookup_leaves_a_pending_order_pending(tmp_path, owner_key, monkeypatch):
+    """Review P1, second lock: even with the folder check bypassed, paper's lookup never settles a pending order as unsent."""
+    clock, bn, hl, d = _crash_live_send_then_reset(tmp_path, owner_key)
+    monkeypatch.setattr(LR, "refuse_paper_on_live_state", lambda state_dir: None, raising=False)
+    p = runner(LR.PAPER_SHADOW, d, clock, bn, hl)
+    try:
+        p.run_pass()
+    finally:
+        p.stop()
+    recs = X.Journal(d / X.JOURNAL).read()
+    assert not [x for x in recs if x.get("k") == "outcome" and x.get("via") == "shadow"]
+    pairs, _, _ = X.replay(recs, E.Config())
+    assert pairs["SOL"].pending, "the real in-flight order is still pending, not booked as never sent"

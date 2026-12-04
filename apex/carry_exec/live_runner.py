@@ -8,6 +8,8 @@ Modes (MODES; CLI --mode paper|canary|live)
   PAPER_SHADOW         the default. $0 live risk: every pass reads the venues, runs the whole engine (caps, margin defense, funding stop,
                        book freshness, the cache's books) and journals what it WOULD send to shadow_decisions.jsonl; nothing is sent. Two
                        locks: PairExecutor.run_pass(send=False), and venue legs wrapped in ShadowLeg, whose send() never reaches a venue.
+                       It refuses a state folder whose journal is a live book (intent or production records), and its lookup()
+                       answers UNKNOWN, so a paper run never settles a real pending order as unsent.
   LIVE_MAINNET_CANARY  STRICT_MAINNET_ONLY: the production hosts, only through gate.production_grant(). The book is capped at
                        CANARY_CAP_USDC (5,000, the Day-1 pilot) and every opening clip at CANARY_CLIP_CEILING_USDC, whatever the config
                        or the ARMED record say (the tighter wins), and a CapGuardLeg refuses any opening lead above it at the send.
@@ -181,14 +183,16 @@ class _Forward:
 
 
 class ShadowLeg(_Forward):
-    """PAPER_SHADOW's leg: reads go to the venue, orders never do. send() and lookup() answer UNSENT; the WS order path cannot open."""
+    """PAPER_SHADOW's leg: reads go to the venue, orders never do. send() answers UNSENT; the WS order path cannot open. lookup()
+    answers UNKNOWN: paper never asks a venue about an order and never settles one, so a pending intent it did not make is left
+    pending (the executor records only established answers), never booked as unsent with zero fill."""
 
     def send(self, it: E.Intent) -> E.Outcome:
         self.refused += 1
         return E.Outcome(E.UNSENT, reason="paper shadow: never sent", via="shadow")
 
     def lookup(self, it: E.Intent) -> E.Outcome:
-        return E.Outcome(E.UNSENT, reason="paper shadow: never sent", via="shadow")
+        return E.Outcome(E.UNKNOWN, reason="paper shadow: never looked up, left pending", via="shadow")
 
     def warm(self) -> bool:
         return False
@@ -208,6 +212,26 @@ class CapGuardLeg(_Forward):
             return E.Outcome(E.UNSENT, reason=f"cap guard: {why}", via="cap_guard")
         self.passed += 1
         return self._inner.send(it)
+
+
+def live_journal_findings(recs: Sequence[Mapping[str, Any]]) -> List[str]:
+    """Why a journal belongs to a run that sent orders (any intent record, or a start on the production env): PAPER_SHADOW refuses
+    such a state folder, so a paper run can never replay, settle or reconcile a real book. Pure."""
+    out: List[str] = []
+    n_int = sum(1 for r in recs if r.get("k") == "intent")
+    if n_int:
+        out.append(f"{n_int} intent record(s): orders were sent from this state folder")
+    if any(r.get("k") == "start" and r.get("env") == gate.PRODUCTION for r in recs):
+        out.append("a production start record")
+    return out
+
+
+def refuse_paper_on_live_state(state_dir: Path) -> None:
+    """GateRefused when state_dir's journal holds production or order-intent records (live_journal_findings)."""
+    found = live_journal_findings(X.Journal(Path(state_dir) / X.JOURNAL).read())
+    if found:
+        raise gate.GateRefused(f"paper shadow refuses {Path(state_dir).name}: its journal is a live book ({'; '.join(found)}); "
+                               "use a paper state folder")
 
 
 # ------------------------------------------------------------------------------------------------ boot reconciliation (pure)
@@ -343,6 +367,8 @@ class CarryLiveRunner:
         self.global_halt_paths = tuple(Path(p) for p in (global_halt_paths if global_halt_paths is not None
                                                           else (DEFAULT_GLOBAL_HALT, self.dir / GLOBAL_HALT)))
         self.posture = resolve_posture(mode, self.env, self.dir, wall_ms(), grant_fn)
+        if not self.posture.sends:
+            refuse_paper_on_live_state(self.dir)          # before the executor takes the lock or writes a line
         rc = rc or X.RunConfig()
         if not self.posture.sends:
             rc = replace(rc, ws_orders=False)
