@@ -75,7 +75,9 @@ INVARIANTS
       fault, non-200, JSON-RPC error, unreadable or malformed reply) returns SIMULATION_UNAVAILABLE and leaves the record BUILT
       (a SIMULATED_OK record drops back to BUILT: send needs the latest attempt to pass), counted in
       detail.simulation_unavailable_count. The id is the signed bytes, so a latch on a transient fault would strand a signed
-      reduction (Sui, Jito) for good.
+      reduction (Sui, Jito) for good. A record that reached MAX_SIMULATION_UNAVAILABLE such results is refused without network
+      (SIMULATION_UNAVAILABLE_CAP) so a persistent fault never hammers a relay at tick rate: the caller builds new bytes (next
+      block / blockhash / re-signed PTB), which is a new record.
 
 FAILURE MODES
   crash mid-send       the in-memory registry is lost. bundle_id is deterministic, so a restarted caller rebuilds the same id and
@@ -107,6 +109,10 @@ MULTI-BUILDER FANOUT (Wave 60 PR-B2, MultiBuilderRelayFanout)
   F1  one deterministic bundle_id: every builder must derive the same id from the same signed bytes, or the build is refused.
   F2  send needs SIMULATED_OK on at least one builder. In "primary" simulation mode the primary's pass is adopted by peers whose
       record for the SAME bundle_id is still BUILT (same signed bytes, same target: I2 holds); a peer that failed is never revived.
+      Send goes only to builders that passed (or adopted) the LATEST fanout simulate: when the primary's latest result is not
+      SIMULATED_OK every adopted peer is revoked (BUILT; SIMULATION_FAILED on a definite verdict) and the fanout drops to BUILT.
+      A definite failing verdict (I12) from ANY builder, in either mode, latches the fanout and every leg SIMULATION_FAILED: the
+      bytes are identical, so a later pass elsewhere never sends them.
   F3  an opening send is refused while the fanout halt, any builder's transport halt, or the GLOBAL_HALT file is present (a stat
       error other than "not found" counts as present). risk_reducing=True follows I9 and skips the halt latches; each leg applies I10.
   F4  a fanout bundle_id is dispatched once; a dispatch in which no builder reached SENDING is released (nothing left the process).
@@ -150,6 +156,7 @@ _EXACT = Context(prec=80, rounding=ROUND_HALF_EVEN, traps=[InvalidOperation, Div
 _MAX_ABS_EXPONENT = 40                       # accepted Decimal magnitudes: |adjusted exponent| and fraction digits <= 40
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024         # local bound on any venue reply
 MAX_TRACKED_BUNDLES = 65536                  # local bound on the in-memory registry; sent/sending/cancelled records are never evicted
+MAX_SIMULATION_UNAVAILABLE = 8               # I12: no-verdict simulate results per record before it is refused locally (rebuild)
 MAX_JSON_DEPTH = 32                          # local bound on outgoing payload nesting
 DEFAULT_TIMEOUT_S = 10
 FANOUT_TIMEOUT_MIN_S = Decimal("0.01")      # hard deadline bounds for one MultiBuilderRelayFanout race
@@ -774,6 +781,10 @@ class _RelayTransportBase:
             return TransportResult("BLOCKED", "HALTED", rec.bundle_id, method, payload, False, {"reason": self._halt_reason})
         if rec.state in (STATE_CANCELLED, STATE_SIMULATION_FAILED) or rec.state in _NEVER_RESEND:
             return TransportResult("BLOCKED", f"STATE_{rec.state}", rec.bundle_id, method, payload, False)
+        if rec.simulation_unavailable >= MAX_SIMULATION_UNAVAILABLE:  # I12 cap: no network; new bytes are a new record
+            return TransportResult("BLOCKED", "SIMULATION_UNAVAILABLE_CAP", rec.bundle_id, method, payload, False,
+                                   {"simulation_unavailable_count": rec.simulation_unavailable, "state": rec.state,
+                                    "action": "REBUILD_BUNDLE"})
         if not self._may_call(risk_reducing):
             return TransportResult("DRY_RUN", "NETWORK_NOT_ALLOWED" if risk_reducing else self._offline_code(), rec.bundle_id, method,
                                    payload, False, {"relay_host": endpoint.host})
@@ -914,6 +925,24 @@ class _RelayTransportBase:
             rec.state = STATE_SIMULATED_OK
             rec.detail["simulation"] = {**dict(simulation_detail), "adopted_from": _clean_text(source, 40)}
         return True
+
+    def _revoke_peer_simulation(self, bundle_id: str, *, definite: bool) -> Optional[str]:
+        """Fanout only (F2): the latest simulate of these bytes did not pass. A definite verdict (I12) on the identical bytes latches a
+        BUILT / SIMULATED_OK record SIMULATION_FAILED; otherwise only a pass adopted from a peer is withdrawn (back to BUILT). No
+        network; in-flight, sent, failed and cancelled records are never touched. Returns the record state (None if unknown)."""
+        try:
+            rec = self._get(bundle_id)
+        except TransportBlocked:
+            return None
+        with self._lock:
+            sim = rec.detail.get("simulation")
+            if definite and rec.state in (STATE_BUILT, STATE_SIMULATED_OK):
+                rec.state = STATE_SIMULATION_FAILED
+                rec.detail.pop("simulation", None)
+            elif rec.state == STATE_SIMULATED_OK and isinstance(sim, dict) and "adopted_from" in sim:
+                rec.state = STATE_BUILT
+                rec.detail.pop("simulation", None)
+            return rec.state
 
     def _latch_local_cancel(self, bundle_id: str) -> None:
         """Synchronously latches STATE_CANCELLED on this transport before any remote cancel network I/O."""
@@ -1830,6 +1859,7 @@ class MultiBuilderRelayFanout:
         self._halt_reason: Optional[str] = None
         self._lock = threading.Lock()
         self._states: "OrderedDict[str, str]" = OrderedDict()
+        self._sim_passed: Dict[str, Tuple[str, ...]] = {}   # builders that passed / adopted the LATEST simulate per bundle (F2)
         # Wave 61 B8 (opt-in): the last result per bundle family on the status board; written by the publisher's thread, never here.
         chain = getattr(transports[0], "chain", None)
         self.status_family = f"{self.family}:{chain}" if isinstance(chain, str) and chain else self.family
@@ -2031,6 +2061,7 @@ class MultiBuilderRelayFanout:
                 if victim is None or victim == bid:
                     break
                 del self._states[victim]
+                self._sim_passed.pop(victim, None)
         return built[0]
 
     @_publishes_fanout
@@ -2040,7 +2071,7 @@ class MultiBuilderRelayFanout:
         state = self.fanout_state(bundle_id) if isinstance(bundle_id, str) else None
         if state is None:
             return self._blocked("UNKNOWN_BUNDLE", None)
-        if state == STATE_CANCELLED or state in _FANOUT_TERMINAL:
+        if state in (STATE_CANCELLED, STATE_SIMULATION_FAILED) or state in _FANOUT_TERMINAL:
             return self._blocked(f"STATE_{state}", bundle_id)
         if not risk_reducing:
             block = self._opening_block()
@@ -2064,11 +2095,26 @@ class MultiBuilderRelayFanout:
         elif self.simulation_mode == "primary":
             for n in self._names[1:]:
                 outcomes[n] = BuilderOutcome(n, self._hosts[n], "SKIPPED", "PRIMARY_SIMULATION_NOT_OK", None, False, None, {})
+        definite = [n for n in names if outcomes[n].status == STATE_SIMULATION_FAILED]
+        if definite or not passed:                          # F2: the latest attempt did not pass everywhere it had to
+            for n in self._names:
+                if n in names and outcomes[n].status == STATE_SIMULATION_FAILED:
+                    continue
+                st = self._transports[n]._revoke_peer_simulation(bundle_id, definite=bool(definite))
+                if n not in names and st is not None:       # a primary-mode peer: report what this attempt did to it
+                    outcomes[n] = BuilderOutcome(n, self._hosts[n], "SKIPPED", "PRIMARY_SIMULATION_NOT_OK", None, False, None,
+                                                 {"state": st})
+            with self._lock:
+                self._sim_passed.pop(bundle_id, None)
+                if self._states.get(bundle_id) in ("BUILT", STATE_SIMULATED_OK):
+                    self._states[bundle_id] = STATE_SIMULATION_FAILED if definite else "BUILT"
+            passed = []
         ordered = tuple(outcomes[n] for n in self._names)
         if passed:
             with self._lock:
-                if self._states.get(bundle_id) == "BUILT":
+                if self._states.get(bundle_id) in ("BUILT", STATE_SIMULATED_OK):
                     self._states[bundle_id] = STATE_SIMULATED_OK
+                    self._sim_passed[bundle_id] = tuple(n for n in self._names if outcomes[n].status == STATE_SIMULATED_OK)
             return FanoutResult(STATE_SIMULATED_OK, "SIMULATION_OK", bundle_id, ordered,
                                 accepted_builders=tuple(n for n in self._names if outcomes[n].status == STATE_SIMULATED_OK),
                                 failed_builders=tuple(n for n in self._names if outcomes[n].status != STATE_SIMULATED_OK))
@@ -2095,11 +2141,15 @@ class MultiBuilderRelayFanout:
             return self._blocked("CANCELLED", bundle_id)
         if state in _FANOUT_TERMINAL:
             return self._blocked("DUPLICATE_FANOUT_REFUSED", bundle_id, {"state": state})
+        if state == STATE_SIMULATION_FAILED:
+            return self._blocked(f"STATE_{state}", bundle_id)
         if not risk_reducing:
             block = self._opening_block()
             if block:
                 return self._blocked(block[0], bundle_id, block[1])
-        eligible = [n for n in self._names if self._transports[n].bundle_state(bundle_id) == STATE_SIMULATED_OK]
+        with self._lock:                                    # F2: only builders that passed / adopted the LATEST simulate
+            latest = self._sim_passed.get(bundle_id, ()) if self._states.get(bundle_id) == STATE_SIMULATED_OK else ()
+        eligible = [n for n in latest if self._transports[n].bundle_state(bundle_id) == STATE_SIMULATED_OK]
         if not eligible:
             return self._blocked("SIMULATION_REQUIRED", bundle_id)
         with self._lock:                                    # claim: one dispatch per bundle_id (F4)
@@ -2110,6 +2160,8 @@ class MultiBuilderRelayFanout:
                 return self._blocked("CANCELLED", bundle_id)
             if previous in _FANOUT_TERMINAL:
                 return self._blocked("DUPLICATE_FANOUT_REFUSED", bundle_id, {"state": previous})
+            if previous != STATE_SIMULATED_OK:              # a simulate that did not pass won the race since the gate
+                return self._blocked("SIMULATION_REQUIRED", bundle_id, {"state": previous})
             self._states[bundle_id] = FANOUT_DISPATCHED
         if not risk_reducing:
             block = self._opening_block()                   # a halt between the gate and the claim wins
@@ -2198,7 +2250,8 @@ class MultiBuilderRelayFanout:
 
 
 __all__ = [
-    "LIVE_ORDER_CAPABLE", "TransportBlocked", "TransportResult", "SIMULATION_UNAVAILABLE", "RelayEndpoint", "strict_decimal", "validate_relay_url",
+    "LIVE_ORDER_CAPABLE", "TransportBlocked", "TransportResult", "SIMULATION_UNAVAILABLE", "MAX_SIMULATION_UNAVAILABLE",
+    "RelayEndpoint", "strict_decimal", "validate_relay_url",
     "canonical_json", "parse_reply", "rpc_payload", "https_post_pinned", "wei_to_eth", "lamports_to_sol", "mist_to_sui",
     "EvmBundle", "EvmPrivateRelayTransport", "validate_evm_raw_tx", "EVM_CHAINS",
     "JitoBundle", "SolanaJitoBundleTransport", "validate_solana_signed_tx", "b58decode", "JITO_BLOCK_ENGINE_HOSTS",

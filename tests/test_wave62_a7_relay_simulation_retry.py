@@ -195,7 +195,9 @@ def test_fanout_all_mode_verdict_beats_a_transport_fault_and_faults_alone_stay_r
     sim = fan.simulate(b.bundle_id)
     assert (sim.status, sim.code) == (T.STATE_SIMULATION_FAILED, "SIMULATION_ERROR")
     assert fan.transport("titan").bundle_state(b.bundle_id) == T.STATE_SIMULATION_FAILED
-    assert {fan.transport(n).bundle_state(b.bundle_id) for n in ("flashbots", "beaverbuild", "buildernet")} == {T.STATE_BUILT}
+    # F2: a definite verdict on the identical bytes latches the fanout and every leg, so no later pass can send them
+    assert fan.fanout_state(b.bundle_id) == T.STATE_SIMULATION_FAILED
+    assert {fan.transport(n).bundle_state(b.bundle_id) for n in BUILDERS} == {T.STATE_SIMULATION_FAILED}
 
     answers2 = evm_answers()
     answers2["eth_callBundle"] = (503, b"busy")
@@ -204,3 +206,156 @@ def test_fanout_all_mode_verdict_beats_a_transport_fault_and_faults_alone_stay_r
     sim2 = fan2.simulate(b2.bundle_id)
     assert (sim2.status, sim2.code) == (T.SIMULATION_UNAVAILABLE, "HTTP_STATUS")
     assert all(fan2.transport(n).bundle_state(b2.bundle_id) == T.STATE_BUILT for n in BUILDERS)
+
+
+# ===================================================================================================== W62 A-7 review: fanout + cap
+SIM_OK_EVM = evm_answers()["eth_callBundle"]
+
+
+def _sequence(*answers):
+    """An answer that walks through `answers` call by call and repeats the last one."""
+    calls = {"n": 0}
+
+    def answer(req):
+        calls["n"] += 1
+        return answers[min(calls["n"], len(answers)) - 1]
+    return answer
+
+
+@pytest.mark.parametrize("second,status,peer_state,fan_state", [
+    (ConnectionResetError("reset"), T.SIMULATION_UNAVAILABLE, T.STATE_BUILT, T.STATE_BUILT),
+    ((503, b"busy"), T.SIMULATION_UNAVAILABLE, T.STATE_BUILT, T.STATE_BUILT),
+    ({"error": "execution reverted"}, T.STATE_SIMULATION_FAILED, T.STATE_SIMULATION_FAILED, T.STATE_SIMULATION_FAILED),
+])
+def test_fanout_primary_mode_peers_lose_an_adopted_pass_when_the_primary_resimulate_does_not_pass(tmp_path, second, status,
+                                                                                                  peer_state, fan_state):
+    """Review P1 (probe596): sim 1 passes and peers adopt it; sim 2 on the primary hits a fault (or a revert). The old head left the
+    peers SIMULATED_OK, and send went out to them (SENT FANOUT_ACCEPTED_PARTIAL) although the latest attempt had no pass."""
+    answers = evm_answers()
+    answers["eth_callBundle"] = _sequence(SIM_OK_EVM, second)
+    relay = HostRelay(answers)
+    fan = evm_fanout(relay, tmp_path)
+    b = evm_build(fan)
+    assert fan.simulate(b.bundle_id).status == T.STATE_SIMULATED_OK
+    assert all(fan.transport(n).bundle_state(b.bundle_id) == T.STATE_SIMULATED_OK for n in BUILDERS)
+    sim = fan.simulate(b.bundle_id)
+    assert sim.status == status
+    assert fan.transport(BUILDERS[0]).bundle_state(b.bundle_id) == peer_state
+    assert {fan.transport(n).bundle_state(b.bundle_id) for n in BUILDERS[1:]} == {peer_state}
+    assert fan.fanout_state(b.bundle_id) == fan_state
+    snd = fan.send(b.bundle_id)
+    assert snd.status == "BLOCKED" and snd.code in ("SIMULATION_REQUIRED", "STATE_SIMULATION_FAILED")
+    assert relay.methods("eth_sendBundle") == [] and relay.methods("eth_getBalance") == []
+    assert len(relay.methods("eth_callBundle")) == 2                           # the primary only, twice
+
+
+def test_fanout_primary_mode_a_retry_after_a_fault_passes_and_sends(tmp_path):
+    answers = evm_answers()
+    answers["eth_callBundle"] = _sequence(SIM_OK_EVM, ConnectionResetError("reset"), SIM_OK_EVM)
+    relay = HostRelay(answers)
+    fan = evm_fanout(relay, tmp_path)
+    b = evm_build(fan)
+    fan.simulate(b.bundle_id)
+    assert fan.simulate(b.bundle_id).status == T.SIMULATION_UNAVAILABLE
+    assert fan.simulate(b.bundle_id).status == T.STATE_SIMULATED_OK
+    sent = fan.send(b.bundle_id)
+    assert (sent.status, sent.code) == (T.STATE_SENT, "FANOUT_ACCEPTED") and len(relay.methods("eth_sendBundle")) == len(BUILDERS)
+
+
+def test_fanout_primary_mode_blocked_resimulate_also_withdraws_the_pass(tmp_path):
+    """A latest attempt that never reached the venue (here: the primary's record is at the I12 cap) is not a pass either."""
+    relay = HostRelay(evm_answers())
+    fan = evm_fanout(relay, tmp_path)
+    b = evm_build(fan)
+    assert fan.simulate(b.bundle_id, risk_reducing=True).status == T.STATE_SIMULATED_OK
+    fan.transport(BUILDERS[0])._records[b.bundle_id].simulation_unavailable = T.MAX_SIMULATION_UNAVAILABLE
+    sim = fan.simulate(b.bundle_id, risk_reducing=True)
+    assert (sim.status, sim.code) == ("BLOCKED", "SIMULATION_UNAVAILABLE_CAP")
+    assert {fan.transport(n).bundle_state(b.bundle_id) for n in BUILDERS[1:]} == {T.STATE_BUILT}
+    assert fan.send(b.bundle_id, risk_reducing=True).code == "SIMULATION_REQUIRED"
+    assert relay.methods("eth_sendBundle") == []
+
+
+def test_fanout_all_mode_a_definite_verdict_is_terminal_even_if_the_others_pass_later(tmp_path):
+    """Review P2 (probe596): titan says reverted while the others fault; on the re-simulate the others pass. The old head sent the
+    bundle titan had definitively said reverts."""
+    from tests.test_wave60_b2_multibuilder_and_v3_deploy import HOST
+    answers = evm_answers()
+    answers[(HOST["titan"], "eth_callBundle")] = {"error": "execution reverted"}
+    for n in ("flashbots", "beaverbuild", "buildernet"):
+        answers[(HOST[n], "eth_callBundle")] = flaky(TimeoutError("slow"), SIM_OK_EVM)
+    relay = HostRelay(answers)
+    fan = evm_fanout(relay, tmp_path, simulation_mode="all")
+    b = evm_build(fan)
+    assert fan.simulate(b.bundle_id).status == T.STATE_SIMULATION_FAILED
+    assert fan.fanout_state(b.bundle_id) == T.STATE_SIMULATION_FAILED
+    again = fan.simulate(b.bundle_id)
+    assert (again.status, again.code) == ("BLOCKED", "STATE_SIMULATION_FAILED")
+    snd = fan.send(b.bundle_id)
+    assert (snd.status, snd.code) == ("BLOCKED", "STATE_SIMULATION_FAILED")
+    assert fan.send(b.bundle_id, risk_reducing=True).code == "STATE_SIMULATION_FAILED"
+    assert relay.methods("eth_sendBundle") == [] and len(relay.methods("eth_callBundle")) == 4
+    for n in BUILDERS:                                                         # a leg reached directly cannot send the bytes either
+        assert fan.transport(n).send(b.bundle_id).code == "SIMULATION_REQUIRED"
+
+
+def test_fanout_all_mode_a_verdict_in_the_same_attempt_as_passes_is_terminal(tmp_path):
+    from tests.test_wave60_b2_multibuilder_and_v3_deploy import HOST
+    answers = evm_answers()
+    answers[(HOST["flashbots"], "eth_callBundle")] = {"error": "execution reverted"}
+    relay = HostRelay(answers)
+    fan = evm_fanout(relay, tmp_path, simulation_mode="all")
+    b = evm_build(fan)
+    sim = fan.simulate(b.bundle_id)
+    assert (sim.status, sim.code) == (T.STATE_SIMULATION_FAILED, "SIMULATION_ERROR")
+    assert fan.send(b.bundle_id).status == "BLOCKED" and relay.methods("eth_sendBundle") == []
+
+
+def test_fanout_all_mode_send_goes_only_to_builders_that_passed_the_latest_attempt(tmp_path):
+    from tests.test_wave60_b2_multibuilder_and_v3_deploy import HOST
+    answers = evm_answers()
+    answers[(HOST["beaverbuild"], "eth_callBundle")] = _sequence(SIM_OK_EVM, (503, b"busy"))
+    relay = HostRelay(answers)
+    fan = evm_fanout(relay, tmp_path, simulation_mode="all")
+    b = evm_build(fan)
+    assert set(fan.simulate(b.bundle_id).accepted_builders) == set(BUILDERS)
+    sim = fan.simulate(b.bundle_id)
+    assert sim.status == T.STATE_SIMULATED_OK and "beaverbuild" not in sim.accepted_builders
+    sent = fan.send(b.bundle_id)
+    assert sent.status == T.STATE_SENT and HOST["beaverbuild"] not in {h for h, _ in relay.methods("eth_sendBundle")}
+    assert len(relay.methods("eth_sendBundle")) == len(BUILDERS) - 1
+
+
+@pytest.mark.parametrize("kind", ["evm", "jito", "sui"])
+@pytest.mark.parametrize("risk_reducing", [False, True])
+def test_unavailable_simulations_are_capped_per_record_then_refused_without_network(kind, risk_reducing):
+    """Review P3: a persistent fault cannot hammer a relay at tick rate; after the cap the record needs new bytes (a rebuild)."""
+    assert T.MAX_SIMULATION_UNAVAILABLE == 8
+    t, relay, bid = make(kind, (503, b"busy"), n=10 ** 6)
+    for attempt in range(1, T.MAX_SIMULATION_UNAVAILABLE + 1):
+        r = t.simulate(bid, risk_reducing=risk_reducing)
+        assert r.status == T.SIMULATION_UNAVAILABLE and r.detail["simulation_unavailable_count"] == attempt
+    calls = len(relay.calls)
+    for _ in range(50):
+        r = t.simulate(bid, risk_reducing=risk_reducing)
+        assert (r.status, r.code, r.network_called) == ("BLOCKED", "SIMULATION_UNAVAILABLE_CAP", False)
+        assert r.detail["action"] == "REBUILD_BUNDLE"
+    assert len(relay.calls) == calls and t.bundle_state(bid) == T.STATE_BUILT
+    assert t.send(bid, risk_reducing=risk_reducing).code == "SIMULATION_REQUIRED"
+    assert relay.methods().count(SIM_METHOD[kind]) == T.MAX_SIMULATION_UNAVAILABLE
+
+
+def test_the_cap_is_per_record_new_bytes_simulate_again():
+    answers = evm_ok_answers()
+    healthy = answers["eth_callBundle"]
+    answers["eth_callBundle"] = flaky((503, b"busy"), healthy, n=T.MAX_SIMULATION_UNAVAILABLE)
+    relay = FakeRelay(answers)
+    t = evm(env=EVM_ARMED, poster=relay, allow_network=True)
+    bid = t.build_bundle([TX_1559], target_block=100, min_timestamp=0, max_timestamp=60).bundle_id
+    for _ in range(T.MAX_SIMULATION_UNAVAILABLE):
+        t.simulate(bid)
+    assert t.simulate(bid).code == "SIMULATION_UNAVAILABLE_CAP"
+    assert t.build_bundle([TX_1559], target_block=100, min_timestamp=0, max_timestamp=60).bundle_id == bid   # same bytes, same record
+    assert t.simulate(bid).code == "SIMULATION_UNAVAILABLE_CAP"
+    bid2 = t.build_bundle([TX_1559], target_block=101, min_timestamp=0, max_timestamp=60).bundle_id
+    assert bid2 != bid and t.simulate(bid2).status == T.STATE_SIMULATED_OK

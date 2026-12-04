@@ -318,28 +318,37 @@ def test_send_requires_a_passing_simulation(tmp_path):
     sim = fan.simulate(b.bundle_id)
     assert sim.status == "SIMULATION_FAILED" and sim.code == "SIMULATION_REVERTED"
     assert all(sim.outcome(n).code == "PRIMARY_SIMULATION_NOT_OK" for n in BUILDERS[1:])
-    assert all(fan.transport(n).bundle_state(b.bundle_id) == "BUILT" for n in BUILDERS[1:])
+    # W62 A-7 review (F2): a definite verdict on the identical bytes latches every leg and the fanout
+    assert all(fan.transport(n).bundle_state(b.bundle_id) == "SIMULATION_FAILED" for n in BUILDERS[1:])
     res = fan.send(b.bundle_id)
-    assert (res.status, res.code) == ("BLOCKED", "SIMULATION_REQUIRED")
+    assert (res.status, res.code) == ("BLOCKED", "STATE_SIMULATION_FAILED")
     assert relay.methods("eth_sendBundle") == [] and relay.methods("eth_getBalance") == []
 
 
 def test_all_mode_sends_only_to_builders_that_passed_and_never_revives_a_failure(tmp_path):
     answers = evm_answers()
-    answers[(HOST["flashbots"], "eth_callBundle")] = {"error": "execution reverted"}
     answers[(HOST["beaverbuild"], "eth_callBundle")] = (200, json.dumps({"jsonrpc": "2.0", "id": 1,
                                                                           "error": {"code": -32601, "message": "method not found"}}).encode())
     relay = HostRelay(answers)
     fan = evm_fanout(relay, tmp_path, simulation_mode="all")
     b = evm_build(fan)
     sim = fan.simulate(b.bundle_id)
-    assert sim.status == "SIMULATED_OK" and set(sim.accepted_builders) == {"titan", "buildernet"}
+    assert sim.status == "SIMULATED_OK" and set(sim.accepted_builders) == {"flashbots", "titan", "buildernet"}
     assert len(relay.methods("eth_callBundle")) == 4
     res = fan.send(b.bundle_id)
     assert res.status == "SENT"
-    assert {h for h, _ in relay.methods("eth_sendBundle")} == {HOST["titan"], HOST["buildernet"]}
-    assert res.outcome("flashbots").code == "SIMULATION_REQUIRED" and res.outcome("flashbots").latency_ms is None
-    assert fan.transport("flashbots").bundle_state(b.bundle_id) == "SIMULATION_FAILED"
+    assert {h for h, _ in relay.methods("eth_sendBundle")} == {HOST["flashbots"], HOST["titan"], HOST["buildernet"]}
+    assert res.outcome("beaverbuild").code == "SIMULATION_REQUIRED" and res.outcome("beaverbuild").latency_ms is None
+    assert fan.transport("beaverbuild").bundle_state(b.bundle_id) == "BUILT"
+    # W62 A-7 review (F2): a definite failing verdict from ANY builder is terminal for the identical bytes (never sent)
+    answers2 = evm_answers()
+    answers2[(HOST["flashbots"], "eth_callBundle")] = {"error": "execution reverted"}
+    relay2 = HostRelay(answers2)
+    fan2 = evm_fanout(relay2, tmp_path, simulation_mode="all")
+    b2 = evm_build(fan2)
+    assert fan2.simulate(b2.bundle_id).status == "SIMULATION_FAILED"
+    assert fan2.send(b2.bundle_id).code == "STATE_SIMULATION_FAILED" and relay2.methods("eth_sendBundle") == []
+    assert {fan2.transport(n).bundle_state(b2.bundle_id) for n in BUILDERS} == {"SIMULATION_FAILED"}
 
 
 # ===================================================================================================== halts
