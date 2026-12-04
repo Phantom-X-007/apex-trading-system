@@ -1,6 +1,7 @@
-"""W62 A-1: an unknown outcome on one pair freezes only that pair. Every other pair keeps its risk reductions (BLACK margin defense,
-FLATTEN, funding stop, the excess leg of an unhedged pair); openings and anything that adds exposure still wait book-wide, and the
-pending pair itself is never sent another order before its lookup lands (lookup first, never resend)."""
+"""W62 A-1: an unknown outcome on one pair freezes only that pair. Every other pair keeps its risk-driven reductions (RED/BLACK margin
+defense, FLATTEN, funding stop, leverage trim, the excess leg of an unhedged pair), each leading on the stuck venue; ordinary exits,
+openings and anything that adds exposure still wait book-wide, and the pending pair itself is never sent another order before its
+lookup lands (lookup first, never resend)."""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -127,3 +128,83 @@ def test_i2_allows_a_reduction_clip_beside_an_unknown_but_never_two_openings():
     assert not [b for b in E.check_invariants({"ETH": _eth_pending(), "SOL": closing}, mk, CFG) if b.startswith("I2")]
     opening = E.Pair("SOL", spot=D("12"), perp=D("-10"), seq=1, clip=E.Clip(1, E.OPEN, E.BN, D("2"), WALL), attempts={E.LEAD: 1})
     assert [b for b in E.check_invariants({"ETH": _eth_pending(), "SOL": opening}, mk, CFG) if b.startswith("I2")]
+
+
+# ---- review round 2 (P1, P2, I2 by order direction)
+def _eth_pending_hl() -> E.Pair:
+    """ETH's HL hedge sell went UNKNOWN: the HL order path is the stuck one."""
+    p = E.Pair("ETH", spot=D("1.1"), perp=D("-1"), seq=4)
+    it = E.Intent("apx-eth-hl-unknown", E.HL, "ETH", "ETH", E.SELL, D("0.1"), D("3000"), None, D("30"), False, E.HEDGE, E.OPEN, 4, 0,
+                  WALL)
+    p.pending = {it.cloid: it}
+    p.clip = E.Clip(4, E.OPEN, E.BN, D("0.1"), WALL)
+    return p
+
+
+def _thin(mk: E.Market, coin: str, venue: str) -> E.Market:
+    """A thinner book on one venue, so the auto lead picks that venue (the less liquid leg)."""
+    cv = mk.coins[coin]
+    cv = replace(cv, bn=_book("100", qty="4")) if venue == E.BN else replace(cv, hl=_book("100", qty="4"))
+    return replace(mk, coins={**mk.coins, coin: cv})
+
+
+def test_an_ordinary_exit_waits_beside_an_unknown_lookup():
+    """P9: SOL's target 1000 -> 300 is a plain exit, not risk. Beside ETH's unknown HL hedge it used to sell Binance spot first and then
+    hedge into the stuck HL path, leaving SOL's short unhedged. It now waits for the lookup; a third coin's exit waits too."""
+    mk = _thin(_market(), "SOL", E.BN)
+    targets = {"ETH": D("3300"), "SOL": D("300")}
+    free = E.decide({"SOL": E.Pair("SOL", spot=D("10"), perp=D("-10"))}, mk, E.Flags(), CFG, targets, WALL)
+    assert free.kind == E.SEND and free.new_clip.kind == E.CLOSE                          # it would exit otherwise
+    for eth in (_eth_pending_hl(), _eth_pending()):
+        d = E.decide({"ETH": eth, "SOL": E.Pair("SOL", spot=D("10"), perp=D("-10"))}, mk, E.Flags(), CFG, targets, WALL)
+        assert (d.kind, d.coin, d.intent) == (E.WAIT, "ETH", None) and "lookup first" in d.reason
+    mk3 = replace(mk, coins={**mk.coins, "BTC": _cv("BTC", "50")})
+    pairs = {"ETH": _eth_pending_hl(), "SOL": E.Pair("SOL", spot=D("10"), perp=D("-10")), "BTC": E.Pair("BTC", spot=D("10"), perp=D("-10"))}
+    d = E.decide(pairs, mk3, E.Flags(), CFG, {**targets, "SOL": D("1000"), "BTC": D("100")}, WALL)
+    assert d.kind == E.WAIT and d.intent is None
+    # a leverage trim (HL leverage past lev_trim) is risk-driven: it still goes, leading on the stuck venue (HL)
+    lev = replace(mk, hl_account_value=D("500"), hl_total_ntl=D("4000"))
+    d = E.decide({"ETH": _eth_pending_hl(), "SOL": E.Pair("SOL", spot=D("10"), perp=D("-10"))}, lev, E.Flags(), CFG, TARGETS, WALL)
+    assert (d.kind, d.coin, d.intent.venue, d.intent.side, d.intent.reduce_only) == (E.SEND, "SOL", E.HL, E.BUY, True)
+
+
+def test_a_red_close_leads_on_the_venue_of_the_unknown_order():
+    """RED on SOL beside an unknown: the close leads on the stuck venue, so if it sticks too SOL stays hedged; it never sells the
+    hedge on the healthy venue first and then gets stuck buying back the short."""
+    def sol() -> E.Pair:
+        return E.Pair("SOL", spot=D("10"), perp=D("-10"))
+
+    mk = _thin(_market(sol_liq="114"), "SOL", E.BN)                                      # auto lead would be Binance
+    assert E.coin_margin_defense(sol(), mk.coins["SOL"], mk, CFG).state == E.DEFENSE_RED
+    assert E.decide({"SOL": sol()}, mk, E.Flags(), CFG, TARGETS, WALL).intent.venue == E.BN
+    pairs = {"ETH": _eth_pending_hl(), "SOL": sol()}
+    d = E.decide(pairs, mk, E.Flags(), CFG, TARGETS, WALL)
+    assert (d.kind, d.coin, d.intent.venue, d.intent.side, d.intent.reduce_only) == (E.SEND, "SOL", E.HL, E.BUY, True)
+    E.apply_clip(pairs, d.new_clip, "SOL")
+    E.apply_intent(pairs, d.intent)                                                       # stuck too: no outcome
+    assert (pairs["SOL"].spot, pairs["SOL"].perp) == (D("10"), D("-10"))
+    assert E.decide(pairs, mk, E.Flags(), CFG, TARGETS, WALL).kind == E.WAIT
+    mk_hl = _thin(_market(sol_liq="114"), "SOL", E.HL)                                   # auto lead would be HL; Binance is stuck
+    assert E.decide({"SOL": sol()}, mk_hl, E.Flags(), CFG, TARGETS, WALL).intent.venue == E.HL
+    for fl in (E.Flags(), E.Flags(flatten=True)):
+        d = E.decide({"ETH": _eth_pending(), "SOL": sol()}, mk_hl, fl, CFG, TARGETS, WALL)
+        assert (d.kind, d.coin, d.intent.venue, d.intent.side) == (E.SEND, "SOL", E.BN, E.SELL)
+
+
+def test_i2_counts_what_orders_do_not_the_clip_kind():
+    """A REPAIR or CLOSE clip whose pending order is a Binance buy (a neutralize) adds exposure: beside ETH's unknown buy that is two
+    adding pairs, an I2 breach. A reducing close beside it is no breach but is reported as a separate open-risk count."""
+    mk = _market()
+    buy = E.Intent("apx-sol", E.BN, "SOL", "SOLUSDT", E.BUY, D("2"), D("100"), D("100.5"), D("50"), False, E.UNWIND, E.REPAIR, 2, 0, WALL)
+    for kind in (E.REPAIR, E.CLOSE):
+        sol = E.Pair("SOL", spot=D("8"), perp=D("-10"), seq=2, clip=E.Clip(2, kind, E.BN, D("2"), WALL))
+        it = replace(buy, kind=kind)
+        sol.pending = {it.cloid: it}
+        bad = [b for b in E.check_invariants({"ETH": _eth_pending(), "SOL": sol}, mk, CFG) if b.startswith("I2")]
+        assert bad and "ETH, SOL" in bad[0], kind
+    sell = E.Intent("apx-sol-s", E.BN, "SOL", "SOLUSDT", E.SELL, D("2"), D("100"), D("99.5"), D("50"), False, E.LEAD, E.CLOSE, 2, 0, WALL)
+    closing = E.Pair("SOL", spot=D("10"), perp=D("-10"), seq=2, clip=E.Clip(2, E.CLOSE, E.BN, D("2"), WALL), pending={sell.cloid: sell})
+    pairs = {"ETH": _eth_pending(), "SOL": closing}
+    assert not [b for b in E.check_invariants(pairs, mk, CFG) if b.startswith("I2")]
+    assert E.open_risk_report(pairs, mk, CFG) == {"count": 2, "coins": ["ETH", "SOL"], "adding": ["ETH"]}
+    assert E.open_risk_report({"ETH": _eth_pending(), "SOL": E.Pair("SOL", spot=D("10"), perp=D("-10"))}, mk, CFG) is None
