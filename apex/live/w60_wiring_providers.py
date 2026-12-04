@@ -52,6 +52,7 @@ BINANCE_FAPI_LISTEN_KEY_URL = "https://fapi.binance.com/fapi/v1/listenKey"
 MAINNET_ORDER_PREFIX = "0x" + hashlib.sha256(b"apex.live.mainnet.order").hexdigest()[:8]   # == mainnet.ORDER_PREFIX (test-pinned)
 HYPE = "HYPE"
 _HEX_ID = re.compile(r"0x[0-9a-fA-F]{1,64}")
+SHARED_HOST_IDS = ("apex-server",)    # == mainnet.SHARED_HOST_IDS (test-pinned): a host id two machines can share has no own tag
 _DIGITS = re.compile(r"[0-9]{1,78}")
 _ADDR = re.compile(r"0x[0-9a-fA-F]{40}")
 
@@ -179,6 +180,8 @@ class HLPerpPositionReader:
     def __call__(self, symbol: str) -> Optional[Decimal]:
         try:
             dex, coin = (symbol.split(":", 1) if ":" in symbol else ("", symbol))
+            if not coin or "/" in symbol or coin == coin.lower():     # a CCXT-style or lower-cased name is no HL coin: unknown, never a known 0
+                return None
             st = self.info({"type": "clearinghouseState", "user": self.user, **({"dex": dex} if dex else {})})
             rows = st.get("assetPositions") if isinstance(st, Mapping) else None
             if not isinstance(rows, list) or not coin:
@@ -290,14 +293,26 @@ class CloidOwnership:
         for f in (known_ids, legacy_stop_ids):
             if f is not None and not callable(f):
                 raise ValueError("known_ids and legacy_stop_ids must be callables")
+        if hl_core_prefixes is True and str(host if host is not None else xs.host_id()) in SHARED_HOST_IDS:
+            raise ValueError("hl_core_prefixes needs a host id unique to this machine (set APEX_HOST_ID): a shared id tags every machine alike")
         self.rail, self.known_ids, self.legacy_stop_ids = rail, known_ids, legacy_stop_ids
         self.hl_core_prefixes, self.host = hl_core_prefixes is True, host
+
+    def _foreign(self, c: str) -> bool:
+        """An order or stop id this system makes under ANOTHER machine's tag (mainnet.foreign_cloid, inlined): never ours, whatever a
+        copied state/ file says, so the reconciler can never cancel a sibling machine's resting order."""
+        if len(c) != 34:
+            return False
+        for pre in (MAINNET_ORDER_PREFIX, xs.STOP_PREFIX_V2):
+            if c.startswith(pre):
+                return c[len(pre):len(pre) + 8] != xs.host_tag(self.host)
+        return False
 
     def __call__(self, order: Any) -> bool:
         if getattr(order, "rail", None) != self.rail:
             return False
         ids = {_norm_id(i) for i in (getattr(order, "cloid", None), getattr(order, "comment", None)) if isinstance(i, str) and i}
-        if not ids:
+        if not ids or any(self._foreign(c) for c in ids):
             return False
         if self.hl_core_prefixes:
             own = MAINNET_ORDER_PREFIX + xs.host_tag(self.host)
@@ -400,6 +415,9 @@ class OkxCtValProvider(_PublicSpecCache):
         for r in data:
             inst = r.get("instId") if isinstance(r, Mapping) else None
             cv = exact(r.get("ctVal")) if isinstance(inst, str) and isinstance(r.get("ctVal"), str) else None
+            mult = r.get("ctMult")
+            if mult not in (None, "", "1"):                 # ctVal x ctMult is the real size; only a unit multiplier is mapped
+                continue
             if inst and r.get("ctType") == "linear" and cv is not None and cv > 0:
                 if inst in out:
                     return None
@@ -473,7 +491,13 @@ class BinanceListenKeyUrl:
             raise W.WsNetworkDisabled("NETWORK_NOT_ALLOWED")
         if not callable(self._http) or not self._key.present:
             raise W.WsNetworkDisabled("NO_CLIENT_OR_API_KEY")
-        status, text = self._http(method, BINANCE_FAPI_LISTEN_KEY_URL, {"X-MBX-APIKEY": self._key.reveal()}, None)
+        failed = None
+        try:
+            status, text = self._http(method, BINANCE_FAPI_LISTEN_KEY_URL, {"X-MBX-APIKEY": self._key.reveal()}, None)
+        except Exception as exc:                            # never let the client's exception (and its request detail) escape:
+            failed = type(exc).__name__                     # raise outside the handler so nothing rides on __context__ either
+        if failed is not None:
+            raise W.MalformedFrame(f"binance listenKey {method}: {failed}")
         doc = T.parse_json_exact(text) if status == 200 else None
         key = doc.get("listenKey") if isinstance(doc, Mapping) else None
         if not isinstance(key, str):

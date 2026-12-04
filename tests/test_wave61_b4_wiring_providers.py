@@ -619,3 +619,51 @@ def test_integration_carry_bridge_hedge_is_capped_by_the_read_spot():
                              spot_held_frac=P.HypeSpotHeldFracReader(Info(RuntimeError("down")), USER)(D("30"), D("1000")))
     w2, why2 = br.hedge_weights(snap, inputs.spot_held_frac)
     assert w2 is None and "unread" in why2                                                  # unread: the HYPE symbol holds
+
+
+# ===================================================================================================== review fixes (PR #519)
+def test_known_ids_never_claim_another_machines_tagged_ids(tmp_path):
+    """A state/ copied from machine A holds A's ids; machine B's owns() must never claim them (else B cancels A's live order)."""
+    from apex.live import mainnet
+    a_order, b_order = mainnet.order_cloid("p1", "machine-A"), mainnet.order_cloid("p1", "machine-B")
+    a_stop = xs.stop_cloid("BTC", -1, 0.1, 90000.0, host="machine-A")
+    sent = tmp_path / "sent_cloids.jsonl"
+    sent.write_text("\n".join(json.dumps({"c": c}) for c in (a_order, a_stop, b_order)) + "\n")
+    assert mainnet.foreign_cloid(a_order, "machine-B") is True
+    own_b = P.CloidOwnership(HL, host="machine-B", known_ids=lambda: P.jsonl_ids(sent, "c"))
+    assert own_b(order(HL, "1", a_order)) is False and own_b(order(HL, "2", a_stop)) is False
+    assert own_b(order(HL, "3", b_order)) is True                                      # this machine's own recorded id still counts
+    core_b = P.CloidOwnership(HL, host="machine-B", hl_core_prefixes=True, known_ids=lambda: P.jsonl_ids(sent, "c"))
+    assert core_b(order(HL, "1", a_order)) is False
+    assert P.CloidOwnership(CEX, host="machine-B", known_ids=lambda: ["apx-AbC123"])(order(CEX, "4", "apx-AbC123")) is True
+
+
+def test_core_prefixes_refuse_a_shared_host_id(monkeypatch):
+    from apex.live import mainnet
+    assert P.SHARED_HOST_IDS == tuple(mainnet.SHARED_HOST_IDS)
+    with pytest.raises(ValueError, match="APEX_HOST_ID"):
+        P.CloidOwnership(HL, hl_core_prefixes=True, host="apex-server")
+    monkeypatch.setenv("APEX_HOST_ID", "apex-server")
+    with pytest.raises(ValueError):
+        P.CloidOwnership(HL, hl_core_prefixes=True)
+    P.CloidOwnership(HL, known_ids=lambda: [])                                          # known_ids alone needs no unique host
+
+
+def test_hl_reader_unknown_symbol_format_is_none_not_zero():
+    r = P.HLPerpPositionReader(Info(ch(("BTC", "-0.25"))), USER)
+    assert r("BTC/USDC:USDC") is None and r("btc") is None and r("SOL") == D(0) and r("kPEPE") == D(0)
+
+
+def test_okx_ct_mult_other_than_one_is_not_mapped():
+    doc = {"code": "0", "data": [{"instId": "X-USDT-SWAP", "ctVal": "10", "ctMult": "100", "ctType": "linear"},
+                                 {"instId": "Y-USDT-SWAP", "ctVal": "10", "ctMult": "1", "ctType": "linear"}]}
+    prov = P.OkxCtValProvider(fetcher=Fetch(lambda url: (200, json.dumps(doc))), allow_network=True, clock_ms=Clock())
+    assert prov.ct_val("X-USDT-SWAP") is None and prov.ct_val("Y-USDT-SWAP") == D("10")
+
+
+def test_binance_listen_key_client_exception_is_wrapped_without_detail():
+    def http(method, url, headers, body):
+        raise RuntimeError(f"boom {headers['X-MBX-APIKEY']}")
+    with pytest.raises(W.MalformedFrame) as e:
+        P.BinanceListenKeyUrl(http, "secret-key-123", allow_network=True)()
+    assert "secret-key-123" not in repr(e.value) and e.value.__context__ is None and e.value.__cause__ is None
