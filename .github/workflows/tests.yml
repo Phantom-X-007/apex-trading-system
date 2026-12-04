@@ -251,6 +251,43 @@ jobs:
             tests/test_firepit_preliq_evc_engine.py \
             tests/test_fast_gate_coverage.py
 
+      # W62 J-1: the Wave 60+ Lane B live-transport, signer, relay, carry, fleet and status-feed suites ran weekly only. Every
+      # tests/test_wave6N_*.py file is either listed here or exempted with a reason in tests/test_fast_gate_coverage.py
+      # (Playwright and slow Lane A benchmark/soak suites stay weekly), so a new Wave 6x money-path suite cannot skip this gate.
+      - name: Wave 60+ live money-path suite (signers, transports, relays, carry, fleet, status feeds)
+        shell: bash
+        run: |
+          set -euo pipefail
+          XDIST_ARGS=()
+          if .venv/bin/python -c "import xdist" 2>/dev/null; then
+            XDIST_ARGS=(-n auto --dist loadscope)
+          fi
+          .venv/bin/python -B -u -m pytest -q -p no:cacheprovider "${XDIST_ARGS[@]}" \
+            tests/test_wave60_a2_mt5_live_ea_protocol.py \
+            tests/test_wave60_a3_stage1_7_vps_kit.py \
+            tests/test_wave60_a4_signal_envelope_bridge.py \
+            tests/test_wave60_b1_live_signers_and_pooled_http.py \
+            tests/test_wave60_b2_multibuilder_and_v3_deploy.py \
+            tests/test_wave60_b3_live_ws_and_coinbase.py \
+            tests/test_wave60_b4_mt5_live_bridge.py \
+            tests/test_wave60_b5_stage5_7_live_executors.py \
+            tests/test_wave60_b6_rust_stage1_7_kernels.py \
+            tests/test_wave60_b8_carry_live_runner.py \
+            tests/test_wave60_b9_fleet_reconciler.py \
+            tests/test_wave61_b1_relay_reduction_gas_floor.py \
+            tests/test_wave61_b2_pooled_http_deadline_and_signer_vectors.py \
+            tests/test_wave61_b4_wiring_providers.py \
+            tests/test_wave61_b5_poly_index_journal.py \
+            tests/test_wave61_b6_signer_precompute.py \
+            tests/test_wave61_b7_pooled_http_prewarm.py \
+            tests/test_wave61_b9_transport_hotspots.py \
+            tests/test_wave61_b10_soak_status_counters.py \
+            tests/test_wave61_b10_supervisor_soak_counters.py \
+            tests/test_wave61_b12_binance_query_fastpath.py \
+            tests/test_wave61_b12_json_safe_fastpath.py \
+            tests/test_wave61_live_status_feeds.py \
+            tests/test_wave61_live_status_writers.py
+
   full-suite:
     name: Full Offline Research Suite (Nightly / Manual)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
