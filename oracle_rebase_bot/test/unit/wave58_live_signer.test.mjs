@@ -98,6 +98,9 @@ describe("runCycle armed end to end", () => {
       assert.equal(doc.armed, true);
       assert.equal(doc.broadcastCapable, true);
       assert.equal(doc.gas_balance_base_units, "3000000000000000000");
+      // W62 B16 (B6): --sample fixtures never reach the O3 on-chain evidence log.
+      assert.equal(doc.o3OnchainLog, undefined);
+      assert.equal(fs.existsSync(path.join(stateDir, "o3_onchain_oracle_age.jsonl")), false);
       assert.equal(doc.liveExecution.broadcast, 1, JSON.stringify(doc.liveExecution));
       assert.ok(doc.liveExecution.planSkips.length >= 5 && doc.liveExecution.planSkips.every((s) => s.reason === "NO_EXECUTION_ROUTE"));
       const sent = S.parseSignedEip1559(mock.bundleTxs()[0]);

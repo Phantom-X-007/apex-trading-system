@@ -42,6 +42,7 @@ import {
   splitList,
   errText,
 } from "./rpc_safety.mjs";
+import { buildO3OnchainAgeRows } from "./o3_onchain_age_log.mjs";
 
 export const SCANNER_NAME = "oracle_lag";
 export const ACTION_PRESTAGE = "PRESTAGE";
@@ -963,6 +964,7 @@ export async function scanOracleLag({
   fetchImpl = globalThis.fetch,
   nowMs = Date.now(),
   sample = false,
+  clockMs = () => Date.now(),
 } = {}) {
   if (!cfg.enabled) {
     return { scanner: SCANNER_NAME, status: "DISABLED", results: [], plans: [], summary: {} };
@@ -1091,6 +1093,7 @@ export async function scanOracleLag({
           : []
         : await mapWithConcurrency(chunks, concurrency, (chunk) => callMany(rpc, chunk, { blockTag }));
     const replies = chunkReplies.flat();
+    const oracleReceiptMs = Math.floor(clockMs()); // W62 B16: PC receipt of the on-chain reads (never subtracted from chain time)
 
     for (let i = 0; i < replies.length; i++) {
       const { idx, role, decCacheKey } = callMeta[i];
@@ -1154,12 +1157,23 @@ export async function scanOracleLag({
     });
 
     const plans = results.filter((r) => r.executable).map(buildPreStagePlan);
+    // W62 B16 (B6): the same on-chain reads as sealed O3-field rows for Lane A. Evidence only: a fault here never
+    // changes the scan's status, results or plans.
+    let o3 = { rows: [], skipped: {} };
+    try {
+      o3 = buildO3OnchainAgeRows({ feeds, perFeed, head, receiptMs: oracleReceiptMs, chainName: cfg.chainName, chainId: cfg.chainId });
+    } catch {
+      o3 = { rows: [], skipped: { BUILD_FAULT: feeds.length } };
+    }
     return {
       scanner: SCANNER_NAME,
       status: "OK",
       results,
       plans,
+      o3Rows: o3.rows,
       summary: {
+        o3OnchainRows: o3.rows.length,
+        o3OnchainSkipped: o3.skipped,
         blockNumber: head.number,
         blockTimestampS: head.timestampS,
         refSource: primaryRefSource,
