@@ -91,6 +91,36 @@ window or clause changed.*
 writes `reports/g2_protocol_reality.json` (gitignored), the census first, then development, then (only on a full development pass) the
 holdout.
 
-## 7. Result
+## 7. Result (appended 2026-12-04, after the run; sections 1-6 committed at `0252a1be`, section 5 amended pre-run at `59f06989`)
 
-(appended after the run)
+Run from this branch on the PC data; report saved to the PC's `reports/g2_protocol_reality.json` (gitignored; sha256
+`8a90b5fe144781fec6a7e3c5ac0ea3d5e8698f46e375e82de087c3e1c0b9dc96`). The development run was handed panels cut at 2024-12-31.
+
+**Census.** 271 tokens with fees, 174 with revenue, 173 with both, **73** of those with a Binance perp, 29 also with TVL; **51** have at
+least one complete 30-day fee and revenue window inside development. `data/llama` holds `tvl/` and `stable.parquet` only. Missing: FDV
+history (so `fdv_to_tvl` is not computed; never part of the trigger) and any fee/revenue data under `data/llama` itself.
+
+**Causality proof (cut 2023-07-01): passes.** `prefix_sha256` `a69c83dc5191771e...` equal after mirroring prices and scaling flows after the
+cut; post-cut triggers changed; the leaky control (next 7 days' price change) changed its prefix.
+
+**Development, 2022-03-01 .. 2024-12-31 (verdict hold 7 days, BTC-hedged, 10 slots, `hl_multi._net` costs):**
+
+| measure | value | bar | clause |
+|---|---|---|---|
+| events (coins) | 134 (26); 38 / 37 / 59 by year | >= 100 | 5 pass |
+| book Sharpe | **-0.67** (-7.3 %/yr, max DD 25.9 %) | >= 0.75 | 1 **fail** |
+| double cost | -0.81 | > 0 | 2 fail |
+| one day late | -0.33 | > 0 | 3 fail |
+| 200 random-date controls | median -0.01, p95 +0.72 | Sharpe > p95 | 4 fail |
+| PBO over holds 3 / 7 / 14 | 0.92 (Sharpes -0.52 / -0.67 / -0.53) | < 0.5 | 6 fail |
+| per-event gross (hedged) | mean -121 bp, t -0.89, hit rate 60 % | information | |
+| PSR / DSR at 320 trials | 0.12 / 0.00 | information | |
+
+**Verdict: `g2_protocol_reality` FAILS development (clauses 1, 2, 3, 4, 6). The 2025-01-01 .. 2026-09-30 holdout stays locked and was not
+opened** (`reports/g2_protocol_reality_holdouts_opened.txt` does not exist).
+
+**How to read it.** The short wins 60 % of the time and still loses 121 bp an event on average: when a token's price runs while its fees
+fall, the losers are the ones that keep running (squeeze tails), the same side cluster 156 lost on. The prior in section 4 held. The
+inverse (long the pump) is not tested here: it would be a new registration, and it would be judged on the locked holdout only. With fees
+and revenue in hand and no FDV, the remaining G2 streams need data APEX does not have (team/VC wallets, miner flows, mint flows, CEX
+reserves: an indexer account, named in the audit as D3a).
