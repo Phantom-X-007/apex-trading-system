@@ -1410,6 +1410,63 @@ def _hl_fee_tier_maker_bps(effective_14d_vol_usd: Decimal) -> Decimal:
     return HL_PERP_MAKER_BP
 
 
+def derive_hedged_spot_legs(
+    spot_leg_ledger: Iterable[Mapping[str, Any]] | None,
+    registered_hedged_legs: Iterable[str],
+) -> dict[str, Any]:
+    """Hyperliquid SPOT volume per REGISTERED hedged leg, read from ledger fill rows (W62 A6).
+
+    Each row: {"leg_id": str, "venue": "hyperliquid", "market_type": "spot", "notional_usd": >= 0, "net_pnl_usd": signed, the leg's
+    own P&L net of fees and EXCLUDING any fee-tier credit}. Rows on other venues / market types are ignored; spot volume whose leg
+    is not in the registry is reported as unregistered and never counted. Returns {"legs": {leg_id: (volume, pnl)},
+    "unregistered_spot_usd": Decimal}."""
+    registry = set()
+    for leg in registered_hedged_legs or ():
+        registry.add(_require_str(leg, "registered_hedged_legs[]"))
+    legs: dict[str, tuple[Decimal, Decimal]] = {}
+    unregistered = _ZERO
+    for i, row in enumerate(spot_leg_ledger or ()):
+        if not isinstance(row, Mapping):
+            raise EdgeMatrixValidationError("INVALID_LEDGER_ROW", f"spot_leg_ledger[{i}] must be a mapping")
+        if str(row.get("venue", "")).strip().lower() != "hyperliquid" or str(row.get("market_type", "")).strip().lower() != "spot":
+            continue
+        leg_id = _require_str(row.get("leg_id"), f"spot_leg_ledger[{i}].leg_id")
+        vol = _require_decimal(row.get("notional_usd"), f"spot_leg_ledger[{i}].notional_usd", allow_negative=False)
+        pnl = _require_decimal(row.get("net_pnl_usd"), f"spot_leg_ledger[{i}].net_pnl_usd", allow_negative=True)
+        with localcontext(_CTX):
+            if leg_id not in registry:
+                unregistered += vol
+                continue
+            v0, p0 = legs.get(leg_id, (_ZERO, _ZERO))
+            legs[leg_id] = (v0 + vol, p0 + pnl)
+    return {"legs": legs, "unregistered_spot_usd": unregistered}
+
+
+def ledger_verified_spot_volume(perp_14d_volume_usd: Decimal, legs: Mapping[str, tuple[Decimal, Decimal]]) -> dict[str, Any]:
+    """Spot volume that may earn the 2x fee-tier credit: registered hedged legs only, minus every leg whose share of the fee-tier
+    credit exceeds its own net P&L (that leg exists for the credit: volume farming, hard line 1). The credit is the perp maker
+    saving tier_gain x perp volume, attributed to each leg by its share (2 x leg volume) of the effective 14d volume; refusing a
+    leg can drop the tier, so this repeats until no leg is refused."""
+    counted = dict(legs)
+    refused: list[str] = []
+    with localcontext(_CTX):
+        while True:
+            spot = sum((v for v, _ in counted.values()), _ZERO)
+            effective = perp_14d_volume_usd + _TWO * spot
+            gain_bp = max(_ZERO, HL_PERP_MAKER_BP - _hl_fee_tier_maker_bps(effective))
+            credit_usd = gain_bp * perp_14d_volume_usd / _BPS
+            bad = sorted(
+                leg for leg, (vol, pnl) in counted.items()
+                if effective > _ZERO and credit_usd * _TWO * vol / effective > pnl
+            )
+            if not bad:
+                return {"spot_usd": spot, "fee_tier_credit_usd": credit_usd, "counted_legs": tuple(sorted(counted)),
+                        "refused_legs": tuple(refused)}
+            for leg in bad:
+                counted.pop(leg)
+                refused.append(leg)
+
+
 def _xyz_slippage_bp(tier: str) -> Decimal:
     norm = tier.strip().upper()
     if norm == "TOP_10":
@@ -1772,7 +1829,12 @@ class CrossExchangeLoopholeScanner:
         min_net_bps: Decimal | int | str = _D("0.5"),
         tactic_tags: Iterable[str] = (),
         quote_ts_ms: int | None = None,
+        spot_leg_ledger: Iterable[Mapping[str, Any]] | None = None,
+        registered_hedged_legs: Iterable[str] = (),
     ) -> EdgeOpportunityEvaluation:
+        """genuine_economic_flow=False still raises, but True is no longer trusted (W62 A6): the spot volume that earns the 2x
+        fee-tier credit is min(spot_14d_volume_usd, ledger-verified spot volume of registered hedged legs whose own net P&L
+        covers their share of the credit). With no ledger, spot volume counts zero."""
         assert_legal_hard_line_1(
             tactic_tags=tactic_tags,
             genuine_economic_flow=genuine_economic_flow,
@@ -1787,6 +1849,10 @@ class CrossExchangeLoopholeScanner:
         spot_cost = _require_decimal(spot_basis_amortized_cost_bps, "spot_basis_amortized_cost_bps", allow_negative=False)
         turns = _require_decimal(annual_turnover_turns, "annual_turnover_turns", allow_negative=False, allow_zero=False)
         hurdle = _require_decimal(min_net_bps, "min_net_bps", allow_negative=False)
+        ledger = derive_hedged_spot_legs(spot_leg_ledger, registered_hedged_legs)
+        verified = ledger_verified_spot_volume(perp_vol, ledger["legs"])
+        declared_spot_vol = spot_vol
+        spot_vol = min(declared_spot_vol, verified["spot_usd"])
 
         with localcontext(_CTX):
             effective_vol = perp_vol + _TWO * spot_vol
@@ -1838,7 +1904,11 @@ class CrossExchangeLoopholeScanner:
             as_of_ms=ts,
             notes=(
                 f"effective_14d_vol_usd={_dec_str(effective_vol, 2)}; "
-                f"target_maker_bps={_dec_str(target_maker_bp, 4)}; growth_mode={growth_on}"
+                f"target_maker_bps={_dec_str(target_maker_bp, 4)}; growth_mode={growth_on}; "
+                f"declared_spot_usd={_dec_str(declared_spot_vol, 2)}; "
+                f"ledger_verified_spot_usd={_dec_str(verified['spot_usd'], 2)}; "
+                f"unregistered_spot_usd={_dec_str(ledger['unregistered_spot_usd'], 2)}; "
+                f"refused_legs={','.join(verified['refused_legs']) or 'none'}"
             ),
         )
 
@@ -2726,6 +2796,14 @@ def build_default_reference_quotes(now_ms: int = SAMPLE_NOW_MS) -> dict[str, dic
             "annual_turnover_turns": _D("240"),
             "genuine_economic_flow": True,
             "quote_ts_ms": ts,
+            # W62 A6: the 2x spot credit counts only ledger-verified registered hedged legs (sample fills, offline fixture)
+            "registered_hedged_legs": ("hype_basis_1", "hype_basis_2"),
+            "spot_leg_ledger": (
+                {"leg_id": "hype_basis_1", "venue": "hyperliquid", "market_type": "spot", "notional_usd": _D("125000000"),
+                 "net_pnl_usd": _D("12000")},
+                {"leg_id": "hype_basis_2", "venue": "hyperliquid", "market_type": "spot", "notional_usd": _D("125000000"),
+                 "net_pnl_usd": _D("12000")},
+            ),
         },
         EDGE_SPX_DERIBIT_BOX_CARRY: {
             "box_venue": "ibkr",

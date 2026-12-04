@@ -493,6 +493,12 @@ def test_edge4_hip3_growth_mode_and_spot_2x_tier_climb() -> None:
         perp_14d_volume_usd=D("200000000"),
         spot_14d_volume_usd=D("1000000000"),
         spot_basis_amortized_cost_bps=D("0.40"),
+        registered_hedged_legs=("leg_a", "leg_b"),
+        spot_leg_ledger=[
+            {"leg_id": leg, "venue": "hyperliquid", "market_type": "spot", "notional_usd": D("500000000"),
+             "net_pnl_usd": D("20000")}
+            for leg in ("leg_a", "leg_b")
+        ],
     )
     # hip3 saving = 3.0 - 0.3 = 2.7; tier gain = 1.5 - (-0.3) = 1.8; gross = 4.5
     # cost = 0.3 + 0.4 = 0.7; net = 3.8
