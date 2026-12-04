@@ -818,6 +818,17 @@ def _risk_reduction(action: str, params) -> bool:
     return action in RISK_REDUCTIONS and isinstance(params, dict) and params.get("value") is True
 
 
+def _preview_risk_reduction(path: str, raw: bytes) -> bool:
+    """An owner POST sent from the investor preview that is a risk reduction on /api/control (W63 E2): the only preview POST let through."""
+    if path != "/api/control":
+        return False
+    try:
+        body = json.loads(raw or b"{}")
+    except (ValueError, json.JSONDecodeError):
+        return False
+    return isinstance(body, dict) and _risk_reduction(str(body.get("action", "")), body.get("params"))
+
+
 class App(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 128                           # W62 E4: listen() backlog; the default 5 could refuse a HALT connection under a burst
@@ -1122,14 +1133,16 @@ class Handler(BaseHTTPRequestHandler):
             if role != "owner" and self._ok(self._cookie_token()):
                 # Red-team finding #6: a team link opened in the owner's browser (one sent mid-drawdown) never replaces the owner's
                 # session, which would leave HALT/FLATTEN refused. The owner sees that link's read-only view as the investor preview.
+                # W63 E2: that preview is the owner's page in preview mode (_page preview=True), which keeps Exit and the kill controls and
+                # sends X-APEX-View-As on its API calls; the preview lives in the unified terminal only, so the classic flag is dropped.
                 C.audit({"action": "viewer_link.owner_session_kept", "ok": True, "client": self._who()})
-                loc = "/v2/" if url.path in ("/v2", "/v2/") else ("/?classic=1" if want_classic else "/")
-                loc += ("&" if "?" in loc else "?") + "preview=investor"
+                loc = "/v2/?preview=investor" if url.path in ("/v2", "/v2/") else "/?preview=investor"
                 if role == "licensed" or self._terminal_edition_requested(q):
                     loc += "&edition=terminal"
                 return self._send(303, b"", "text/plain", {"Location": loc})
             want_preview = role == "owner" and self._view_as_viewer_requested(q)
-            eff_role = "viewer" if want_preview else role
+            if want_preview and self._view_as_viewer_requested():      # an edge (Caddy) downgrade by header: the read-only page, as before
+                role, want_preview = "viewer", False
             # Desktop keeps SameSite=Strict; remote phones over Tailscale HTTPS use SameSite=Lax so iOS top-level links from Telegram/Notes/QR keep the session (every API/POST also requires X-APEX-Token).
             cookie = f"{COOKIE}={t}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000" if self._local() else f"{COOKIE}={t}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000; Secure"
             if self._local():                                # on the PC: drop it from the address bar
@@ -1139,21 +1152,30 @@ class Handler(BaseHTTPRequestHandler):
                 if (q.get("edition") or [""])[0].strip().lower() == "terminal":
                     loc += ("&edition=terminal" if "?" in loc else "?edition=terminal")
                 return self._send(303, b"", "text/plain", {"Location": loc, "Set-Cookie": cookie})
-            ed_lock = "terminal" if (eff_role == "licensed" or self._terminal_edition_requested(q)) else None
-            return self._page(t, eff_role, {"Set-Cookie": cookie}, v2=is_v2, edition_lock=ed_lock)   # on a phone: keep the link, so Add to Home Screen saves one that opens
+            ed_lock = "terminal" if (role == "licensed" or self._terminal_edition_requested(q)) else None
+            return self._page(t, role, {"Set-Cookie": cookie}, v2=(is_v2 or want_preview), edition_lock=ed_lock,
+                              preview=want_preview)   # on a phone: keep the link, so Add to Home Screen saves one that opens
         tok = self._cookie_token() or self.headers.get("X-APEX-Token", "")
         real_role = self._role(tok)
         authed = real_role is not None
-        role = "viewer" if (real_role == "owner" and self._view_as_viewer_requested(q)) else real_role
+        downgraded = real_role == "owner" and self._view_as_viewer_requested(q)
+        # W63 E2: the owner's own ?preview=investor gets the owner's page in preview mode; an X-APEX-View-As header on a page load can
+        # only come from an edge proxy downgrading the session (the browser never sends it on a navigation): that stays the viewer page.
+        owner_preview = downgraded and not self._view_as_viewer_requested()
+        role = "viewer" if downgraded else real_role
         ed_lock = "terminal" if (real_role == "licensed" or self._terminal_edition_requested(q)) else None
         if url.path in ("/", "/index.html"):
             if not authed:
                 return self._send(401, LOCKED.encode(), "text/html; charset=utf-8")
             want_classic = (q.get("classic") or [""])[0] == "1"
+            if owner_preview:                                # W63 E2: the owner's own page in preview mode (see _page)
+                return self._page(tok, "owner", v2=True, edition_lock=ed_lock, preview=True)
             return self._page(tok, role, v2=(not want_classic), edition_lock=ed_lock)
         if url.path in ("/v2", "/v2/", "/v2/index.html"):      # alias to the same unified APEX Terminal
             if not authed:
                 return self._send(401, LOCKED.encode(), "text/html; charset=utf-8")
+            if owner_preview:
+                return self._page(tok, "owner", v2=True, edition_lock=ed_lock, preview=True)
             return self._page(tok, role, v2=True, edition_lock=ed_lock)
         if url.path.startswith("/v2/"):                      # its script, style and bundled fonts, and nothing else in that folder
             p = (STATIC / "v2" / url.path[len("/v2/"):]).resolve()
@@ -1366,8 +1388,12 @@ class Handler(BaseHTTPRequestHandler):
             C.audit({"action": "view_only.refused", "path": self.path[:200], "ok": False, "error": "view-only link", "client": self._who()})
             return self._json(403, {"ok": False, "error": "This is a view-only link: only the owner can change anything."})
         if (self.headers.get("X-APEX-View-As") or "").strip().lower() == "viewer":
-            C.audit({"action": "investor_preview.refused", "path": self.path[:200], "ok": False, "error": "investor preview mode is read-only", "client": self._who()})
-            return self._json(403, {"ok": False, "error": "Investor preview mode is read-only."})
+            # W63 E2: the investor preview is the owner's own page, so its risk reductions (HALT, FLATTEN, disarm on /api/control) go
+            # through as the owner's: a preview never blocks the kill switch (AGENTS.md). Everything else stays refused.
+            if not _preview_risk_reduction(urllib.parse.urlparse(self.path).path, raw):
+                C.audit({"action": "investor_preview.refused", "path": self.path[:200], "ok": False, "error": "investor preview mode is read-only", "client": self._who()})
+                return self._json(403, {"ok": False, "error": "Investor preview mode is read-only."})
+            C.audit({"action": "investor_preview.risk_reduction", "path": self.path[:200], "ok": True, "client": self._who()})
         if not (self.headers.get("Content-Type") or "").startswith("application/json"):
             return self._json(415, {"ok": False, "error": "json only"})
         url = urllib.parse.urlparse(self.path)
@@ -1441,7 +1467,13 @@ class Handler(BaseHTTPRequestHandler):
         C.audit({"action": "viewer.add", **seat, "ok": True, "client": self._who()})
         return self._json(200, {"ok": True, **seat})
 
-    def _page(self, tok: str, role: str, extra: dict = None, v2: bool = False, edition_lock: str = None):
+    def _page(self, tok: str, role: str, extra: dict = None, v2: bool = False, edition_lock: str = None, preview: bool = False):
+        """The app page for this token. preview (W63 E2): an owner asking for the investor preview (?preview=investor, or a team link
+        opened in the owner's browser) gets the owner's page with <meta name="apex-preview" content="investor">, never a viewer page
+        that carries the owner's token: the page then shows the viewer projection (its API calls carry X-APEX-View-As: viewer, which
+        the API answers through for_viewer) while its Exit button and HALT/FLATTEN stay reachable. Only an owner page takes the flag;
+        a team or licensed link's page is unchanged."""
+        preview = bool(preview) and role == "owner" and v2
         name = R.viewer_name(tok) if role != "owner" else "owner"
         shown = "viewer" if role == "licensed" else role     # the page knows owner and viewer only: a licensed link gets the read-only one
         lock = edition_lock or ("terminal" if role == "licensed" else None)
@@ -1467,6 +1499,9 @@ class Handler(BaseHTTPRequestHandler):
             .replace("{{ROLE}}", html.escape(shown, quote=True))
             .replace("{{WHO}}", html.escape(name or "team", quote=True))
         )
+        if preview:
+            role_meta = f'<meta name="apex-role" content="{html.escape(shown, quote=True)}">'
+            page = page.replace(role_meta, f'{role_meta}\n<meta name="apex-preview" content="investor">', 1)
         if lock:
             esc_lock = html.escape(lock, quote=True)
             role_meta = f'<meta name="apex-role" content="{html.escape(shown, quote=True)}">'
