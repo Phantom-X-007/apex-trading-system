@@ -1,4 +1,4 @@
-"""Unified Full-App Stage 1-3 Live Readiness Doctor CLI (Wave 59 PR-A3, Pure Lane A).
+"""Unified Full-App Stage 1-7 Live Readiness Doctor CLI (Wave 59 PR-A3, extended in Wave 62 A2; Pure Lane A).
 
 Read-only, fail-closed, viewer-safe readiness verifier covering the entire APEX estate:
   - Stage 1: Zero-Collateral MEV, Liquidation & Arbitrage Fleet (sealed 18/18 launch lock,
@@ -16,6 +16,15 @@ Read-only, fail-closed, viewer-safe readiness verifier covering the entire APEX 
     server/version/sw.js SHELL lockstep, check_lane_guard.py <-> .github/CODEOWNERS parity,
     programmatic 7/7 apex.security_audit with optional --skip-audit, and Intafaced
     three-plane isolation verification).
+  - Stages 4-7 and the Wave 60-62 live stack (apex/readiness_doctor_w62.py): MT5 bridge (Stage 4), Stage 5-7 executors
+    and their fail-closed hooks, the Wave 61/62 safety posture (relay gas floor I10, pooled_http deadline, Polymarket
+    v2 journal + lock, fail-closed EVM signer, HL vault binding, RAIL_HOLD vs RAIL_HALT, carry pending isolation,
+    Telegram mainnet kill path, netfix block list, O4 gate seal), the 12 live/desk status feeds, the Rust
+    stage_kernels contract, and the owner posture (kill-path switches, ARMED files, disk floor).
+
+Verdict: hard checks decide it (READY_DISARMED only when every hard check passes and nothing is armed); advisory checks
+(`hard: false`) are reported and only block on FAIL. Volatile fields (`volatile`, `volatile_detail`: feed ages, free
+disk) are shown but left out of `content_sha256`, so two runs on an unchanged tree hash the same.
 
 Safety invariants:
   - Pure Lane A (`PAPER_SHADOW_ONLY = True`, `LIVE_ORDER_CAPABLE = False`).
@@ -57,12 +66,22 @@ LIVE_ORDER_CAPABLE: bool = False
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
 THREE_PLANE_ISOLATED: bool = True
 VIEWER_SAFE: bool = True
-SCHEMA: str = "apex.full_app_readiness_doctor.v1"
+SCHEMA: str = "apex.full_app_readiness_doctor.v2"
 
 VERDICT_READY_DISARMED: str = "READY_DISARMED"
 VERDICT_READY_ARMED: str = "READY_ARMED"
 VERDICT_ATTENTION_NEEDED: str = "ATTENTION_NEEDED"
 VERDICT_BLOCKED: str = "BLOCKED"
+STAGE_KEYS: tuple[str, ...] = (
+    "stage1_mev_fleet",
+    "stage2_funded_mainnet",
+    "stage3_universal_fleet_and_governance",
+    "stage4_mt5_bridge",
+    "stage5_7_executors",
+    "live_stack_safety_w61_62",
+    "live_feeds_and_kernels",
+    "owner_posture",
+)
 VALID_VERDICTS: frozenset[str] = frozenset({
     VERDICT_READY_DISARMED,
     VERDICT_READY_ARMED,
@@ -416,12 +435,15 @@ def _make_check(
     status: str,
     detail: str,
     details: Mapping[str, Any] | None = None,
+    *,
+    hard: bool = True,
 ) -> dict[str, Any]:
     return {
         "check_id": check_id,
         "title": title,
         "status": status,
         "ok": status == STATUS_PASS,
+        "hard": bool(hard),
         "detail": sanitize_text(detail),
         "details": _sanitize_deep(dict(details or {})),
     }
@@ -1908,9 +1930,21 @@ def _dedupe_preserve_order(items: Sequence[str]) -> list[str]:
     return out
 
 
+_VOLATILE_KEYS: frozenset[str] = frozenset({"volatile", "volatile_detail", "elapsed_ms"})
+
+
+def _strip_volatile(value: Any) -> Any:
+    """The report without its run-to-run fields (feed ages, free disk), for content_sha256."""
+    if isinstance(value, Mapping):
+        return {k: _strip_volatile(v) for k, v in value.items() if k not in _VOLATILE_KEYS}
+    if isinstance(value, list):
+        return [_strip_volatile(v) for v in value]
+    return value
+
+
 def _canonical_sha256(payload: Mapping[str, Any]) -> str:
     encoded = json.dumps(
-        payload,
+        _strip_volatile(payload),
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,
@@ -1923,8 +1957,11 @@ def run_readiness_doctor(
     root: Path | str = Path("."),
     *,
     skip_audit: bool = False,
+    env: Mapping[str, str] | None = None,
+    now: float | None = None,
+    disk_usage: Any = None,
 ) -> dict[str, Any]:
-    """Run the full Stage 1-3 read-only readiness doctor against `root`."""
+    """Run the full Stage 1-7 read-only readiness doctor against `root` (env / now / disk_usage are injectable for tests)."""
     t0 = time.perf_counter()
     root_path = Path(root).resolve()
     owner_actions: list[str] = []
@@ -1952,15 +1989,23 @@ def run_readiness_doctor(
     c_s3_iso = _check_s3_intafaced_three_plane_isolation(root_path)
     s3_checks = [c_s3_fleet, c_s3_parity, c_s3_audit, c_s3_iso]
 
-    all_checks = s1_checks + s2_checks + s3_checks
+    # Stages 4-7, Wave 61/62 safety posture, live feeds, Rust contract, owner posture (lazy: that module imports this one)
+    from apex import readiness_doctor_w62 as _w62
+
+    w62 = _w62.run_w62_checks(root_path, owner_actions, env=env, now=now, disk_usage=disk_usage)
+
+    all_checks = s1_checks + s2_checks + s3_checks + [c for checks in w62.values() for c in checks]
     pass_count = sum(1 for c in all_checks if c["status"] == STATUS_PASS)
     warn_count = sum(1 for c in all_checks if c["status"] == STATUS_WARN)
     fail_count = sum(1 for c in all_checks if c["status"] == STATUS_FAIL)
+    hard_checks = [c for c in all_checks if c.get("hard", True)]
+    hard_warn_count = sum(1 for c in hard_checks if c["status"] == STATUS_WARN)
+    advisory_warn_count = warn_count - hard_warn_count
     any_armed = bool(s1_armed or s2_armed)
 
     if fail_count > 0:
         overall_verdict = VERDICT_BLOCKED
-    elif warn_count > 0:
+    elif hard_warn_count > 0:
         overall_verdict = VERDICT_ATTENTION_NEEDED
     elif any_armed:
         overall_verdict = VERDICT_READY_ARMED
@@ -1984,6 +2029,31 @@ def run_readiness_doctor(
             "status": _stage_status(s3_checks),
             "checks": s3_checks,
         },
+        "stage4_mt5_bridge": {
+            "title": "Stage 4 -- MT5 Gold/FX Bridge (IC Markets, live-authorized, disarmed)",
+            "status": _stage_status(w62["stage4_mt5_bridge"]),
+            "checks": w62["stage4_mt5_bridge"],
+        },
+        "stage5_7_executors": {
+            "title": "Stages 5-7 -- Deribit Vol + Hedge, Prediction Dutch-Book, DeFi Yield/CLMM Executors",
+            "status": _stage_status(w62["stage5_7_executors"]),
+            "checks": w62["stage5_7_executors"],
+        },
+        "live_stack_safety_w61_62": {
+            "title": "Wave 61/62 Live-Stack Safety Posture (pure AST/text)",
+            "status": _stage_status(w62["live_stack_safety_w61_62"]),
+            "checks": w62["live_stack_safety_w61_62"],
+        },
+        "live_feeds_and_kernels": {
+            "title": "Live Status Feeds & Rust Stage Kernels",
+            "status": _stage_status(w62["live_feeds_and_kernels"]),
+            "checks": w62["live_feeds_and_kernels"],
+        },
+        "owner_posture": {
+            "title": "Owner Posture (report-only: kill-path switches, ARMED files, disk)",
+            "status": _stage_status(w62["owner_posture"]),
+            "checks": w62["owner_posture"],
+        },
     }
 
     body: dict[str, Any] = _sanitize_deep({
@@ -2000,6 +2070,10 @@ def run_readiness_doctor(
             "warned": warn_count,
             "failed": fail_count,
             "any_armed": any_armed,
+            "hard_checks": len(hard_checks),
+            "hard_passed": sum(1 for c in hard_checks if c["status"] == STATUS_PASS),
+            "hard_warned": hard_warn_count,
+            "advisory_warned": advisory_warn_count,
         },
         "stages": stages,
         "owner_action_items": _dedupe_preserve_order(owner_actions),
@@ -2025,10 +2099,11 @@ def format_ascii_report(report: Mapping[str, Any]) -> str:
     bar = "=" * 96
     sub = "-" * 96
     lines.append(bar)
-    lines.append(f"APEX FULL-APP STAGE 1-3 LIVE READINESS DOCTOR | VERDICT: {verdict}")
+    lines.append(f"APEX FULL-APP STAGE 1-7 LIVE READINESS DOCTOR | VERDICT: {verdict}")
     lines.append(
         f"Schema: {report.get('schema')} | Checks: {summary.get('passed', 0)}/{summary.get('total_checks', 0)} PASS"
-        f", {summary.get('warned', 0)} WARN, {summary.get('failed', 0)} FAIL"
+        f", {summary.get('warned', 0)} WARN ({summary.get('advisory_warned', 0)} advisory), {summary.get('failed', 0)} FAIL"
+        f" | Hard: {summary.get('hard_passed', 0)}/{summary.get('hard_checks', 0)} PASS"
         f" | Armed: {'YES' if summary.get('any_armed') else 'NO (DISARMED)'}"
         f" | Elapsed: {report.get('elapsed_ms', 0)} ms"
     )
@@ -2039,18 +2114,20 @@ def format_ascii_report(report: Mapping[str, Any]) -> str:
     lines.append(bar)
 
     stages = report.get("stages") or {}
-    for stage_key in ("stage1_mev_fleet", "stage2_funded_mainnet", "stage3_universal_fleet_and_governance"):
+    for stage_key in STAGE_KEYS:
         st = stages.get(stage_key)
         if not isinstance(st, Mapping):
             continue
         lines.append(f"[{st.get('status', 'FAIL'):<4}] {st.get('title', stage_key)}")
         lines.append(sub)
-        lines.append(f"  {'STATUS':<6} | {'CHECK ID':<34} | DETAIL")
+        lines.append(f"  {'STATUS':<6} | {'CHECK ID (adv = advisory)':<34} | DETAIL")
         lines.append(f"  {'-' * 6}-+-{'-' * 34}-+-{'-' * 48}")
         for chk in st.get("checks", ()):
             c_status = str(chk.get("status", "FAIL"))
-            c_id = str(chk.get("check_id", ""))
+            c_id = str(chk.get("check_id", "")) + ("" if chk.get("hard", True) else " (adv)")
             c_detail = str(chk.get("detail", ""))
+            if chk.get("volatile_detail"):
+                c_detail += f" [{sanitize_text(chk['volatile_detail'], max_len=64)}]"
             lines.append(f"  {c_status:<6} | {c_id:<34} | {c_detail}")
         lines.append("")
 
@@ -2069,7 +2146,7 @@ def format_ascii_report(report: Mapping[str, Any]) -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m apex.full_app_readiness_doctor",
-        description="APEX Unified Full-App Stage 1-3 Live Readiness Doctor (Pure Lane A, read-only, viewer-safe).",
+        description="APEX Unified Full-App Stage 1-7 Live Readiness Doctor (Pure Lane A, read-only, viewer-safe).",
     )
     parser.add_argument("--root", type=Path, default=Path("."), help="Repository root directory (default: .)")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit strict viewer-safe JSON output")
