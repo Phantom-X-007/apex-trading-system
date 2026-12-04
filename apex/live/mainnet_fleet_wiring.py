@@ -34,6 +34,10 @@ DURABLE STATE (under state_dir, beside the launcher's journal and GLOBAL_HALT)
                                canary session is the owner archiving these files by hand (or a new state_dir).
   RAIL_HALT_<RAIL>             the rail's halt latch: written on the first halt (its reason is kept), read on start and on every
                                opening. The owner removes it by hand and restarts to re-arm the rail.
+  RAIL_HOLD_<RAIL>             fleet_reconciler's own recoverable hold (a venue read or pending-lookup error, an open or half-open
+                               slippage breaker): only the reconciler writes and removes it; this module only reads it, refusing
+                               openings while it is present (re-read on every opening, never latched in memory). The reconciler never
+                               removes RAIL_HALT_<RAIL>, so a halt written here cannot be lifted by a clean reconcile pass.
   A state file or marker that is a symlink / junction, sits under a linked folder, is not a regular file, or cannot be read or parsed
   fails closed: openings on that rail are refused (reductions still go).
 
@@ -142,6 +146,7 @@ MAX_CANARY_SESSION_USD = HARD_MAX_CANARY_ORDER_USD * MAX_CANARY_ORDERS_PER_RAIL
 CANARY_STATE_SUBDIR = "mainnet_canary"
 CANARY_STATE_SCHEMA = "apex.mainnet.rail_canary_state.v1"
 RAIL_HALT_PREFIX = "RAIL_HALT_"
+RAIL_HOLD_PREFIX = "RAIL_HOLD_"
 MAX_STATE_BYTES = 64 * 1024
 STATE_LOCK_TIMEOUT_S = 5
 _LOCK_POLL_S = 0.02                       # timing only, not money
@@ -387,6 +392,7 @@ class DurableRailState:
         self.counter_path = base / CANARY_STATE_SUBDIR / f"{rail_id}.json"
         self.lock_path = base / CANARY_STATE_SUBDIR / f"{rail_id}.lock"
         self.halt_path = base / f"{RAIL_HALT_PREFIX}{rail_id}"
+        self.hold_path = base / f"{RAIL_HOLD_PREFIX}{rail_id}"
         self._tlock = threading.Lock()
 
     @contextmanager
@@ -475,18 +481,26 @@ class DurableRailState:
 
     def halt_marker(self) -> Tuple[str, Optional[str]]:
         """('absent', None) | ('active', reason) | ('unknown', code). Unknown is a halt (fail closed)."""
-        state, err = fleet.probe_flag(self.halt_path)
+        return self._marker_at(self.halt_path, "RAIL_HALT_MARKER")
+
+    def hold_marker(self) -> Tuple[str, Optional[str]]:
+        """RAIL_HOLD_<rail> (fleet_reconciler's own recoverable hold), answered like halt_marker; unknown is a hold (fail closed)."""
+        return self._marker_at(self.hold_path, "RAIL_HOLD")
+
+    @staticmethod
+    def _marker_at(path: Path, tag: str) -> Tuple[str, Optional[str]]:
+        state, err = fleet.probe_flag(path)
         if state == "absent":
             return "absent", None
         if state != "active":
-            return "unknown", f"RAIL_HALT_MARKER_{err}"
+            return "unknown", f"{tag}_{err}"
         try:
-            raw = _read_regular(self.halt_path, 4096)
+            raw = _read_regular(path, 4096)
             doc = json.loads((raw or b"").decode("ascii"), parse_float=_refuse_json_float, parse_constant=_refuse_json_float)
             reason = doc.get("reason") if isinstance(doc, dict) else None
-            return "active", _clean(reason) if isinstance(reason, str) and reason else "RAIL_HALT_MARKER_PRESENT"
+            return "active", _clean(reason) if isinstance(reason, str) and reason else f"{tag}_PRESENT"
         except Exception:
-            return "active", "RAIL_HALT_MARKER_UNREADABLE"
+            return "active", f"{tag}_UNREADABLE"
 
     def write_halt(self, reason: str, ts_utc: str) -> str:
         """Writes RAIL_HALT_<rail> once (the first reason is kept). Never raises; returns what happened."""
@@ -780,6 +794,9 @@ class MainnetRailHandler:
             reasons.append("PAPER_MODE_NEVER_SENDS")
         if self.halted:
             reasons.append(f"RAIL_HALTED:{self.halt_reason}")
+        hold, why = self.state.hold_marker()          # re-read every time: the reconciler lifts its own recoverable hold
+        if hold != "absent":
+            reasons.append(f"RAIL_HOLD:{why}")
         if self._env_get(MAINNET_MODE_ENV) != self.mode:
             reasons.append("MAINNET_MODE_ENV_MISMATCH")
         if not self.transport_armed:

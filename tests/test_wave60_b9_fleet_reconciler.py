@@ -266,7 +266,7 @@ def test_unresolved_pending_latches_surgical_rail_halt(tmp_path, lookup, age_ms,
                                   created_ms=NOW - age_ms)]
     rec = _reconciler(tmp_path, Calls(), overrides={"DERIBIT_OPTIONS_VOL_SURFACE": {"lookup": lk}})
     out = rec.reconcile_boot(exp, pend, now_ms=NOW)
-    marker = tmp_path / "state" / "RAIL_HALT_DERIBIT_OPTIONS_VOL_SURFACE"
+    marker = tmp_path / "state" / "RAIL_HOLD_DERIBIT_OPTIONS_VOL_SURFACE"          # recoverable: the reconciler's own hold file
     if expect_halt:
         assert out["verdict"] == "RAIL_HALT" and out["rails_halted"] == ["DERIBIT_OPTIONS_VOL_SURFACE"]
         assert out["rails"]["DERIBIT_OPTIONS_VOL_SURFACE"]["reasons"] == [fr.PENDING_UNRESOLVED]
@@ -275,6 +275,7 @@ def test_unresolved_pending_latches_surgical_rail_halt(tmp_path, lookup, age_ms,
         assert "PENDING_UNRESOLVED" in json.loads(marker.read_text())["reason"]
     else:
         assert out["verdict"] == "PASS" and not marker.exists()
+    assert not (tmp_path / "state" / "RAIL_HALT_DERIBIT_OPTIONS_VOL_SURFACE").exists()
     text = (tmp_path / "state" / fr.RECEIPT_NAME).read_text()
     assert "SECRETSECRET" not in text and "Bearer" not in text
 
@@ -282,13 +283,13 @@ def test_unresolved_pending_latches_surgical_rail_halt(tmp_path, lookup, age_ms,
 def test_rail_halt_marker_is_sticky_and_shared_with_mainnet_wiring(tmp_path):
     from apex.live.mainnet_fleet_wiring import DurableRailState
     exp, _ = _book()
-    pend = [fr.PendingOrderRecord(rail="PREDICTION_MARKETS_WEATHER", venue="polymarket", cloid="apx-pm-1", state="SENDING",
-                                  created_ms=NOW - 600_000)]
-    rec = _reconciler(tmp_path, Calls())
-    assert rec.reconcile_boot(exp, pend, now_ms=NOW)["rails_halted"] == ["PREDICTION_MARKETS_WEATHER"]
+    orders = [_order("PREDICTION_MARKETS_WEATHER", "7", cloid="hand-placed")]          # no owns callable -> FOREIGN_ORDER (sticky)
+    rec = _reconciler(tmp_path, Calls(), overrides={"PREDICTION_MARKETS_WEATHER": {"orders": orders}})
+    assert rec.reconcile_boot(exp, now_ms=NOW)["rails_halted"] == ["PREDICTION_MARKETS_WEATHER"]
     state, reason = DurableRailState(tmp_path / "state", "PREDICTION_MARKETS_WEATHER").halt_marker()
     assert state == "active" and reason.startswith(fr.MODULE_ID)
-    # the pending record is gone now, but neither a periodic pass nor a restart clears the halt
+    # the foreign order is gone now, but neither a periodic pass nor a restart clears a sticky halt
+    orders.clear()
     out = rec.reconcile_periodic(exp, now_ms=NOW + 60_000)
     assert out["rails"]["PREDICTION_MARKETS_WEATHER"]["status"] == "RAIL_HALT"
     rec2 = _reconciler(tmp_path, Calls())
@@ -681,7 +682,7 @@ def test_slippage_breaker_trips_rail_halt(tmp_path, case):
         assert "ROLLING_AVG_SLIP_BREACH" not in res["reasons"]                    # (3*1 + 28 + 1) / 5 = 6.4 <= 8
     if case == "rolling":
         assert "SINGLE_FILL_SLIP_BREACH" not in res["reasons"]
-    assert res["halt"]["marker"] == "RAIL_HALT_MARKER_WRITTEN"
+    assert res["halt"]["marker"] == "RAIL_HOLD_WRITTEN"
     assert rec.opening_allowed("HL_UNIVERSAL_PERP_HIP3")[0] is False
     assert rec.opening_allowed("CEX_MULTI_VENUE_PERP_SPOT") == (True, "CLEAR")
     assert fr.verify_reconcile_receipt(res)["ok"] is True
