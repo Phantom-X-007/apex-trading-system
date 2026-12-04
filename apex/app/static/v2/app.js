@@ -1707,7 +1707,7 @@ PAGES.home = {
     if (R && R.tab === "cockpit") return pageExplainerHtml("home") + cockpitHtml();
     if (R && R.tab === "accounts") return pageExplainerHtml("home") + accountsHtml();
     if (R && R.tab === "neural") {
-      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v26.2.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
+      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v26.3.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
     }
     const A = acc();
     let acctSnap;
@@ -2892,11 +2892,11 @@ function clockProt(a2, a2m) {
 // ---------------------------------------------------------------- Treasury: where is the money
 PAGES.treasury = {
   needs: (R) => (R.tab === "venues" ? [["/api/overview"], ["/api/apex2"], ["/api/desk"], ["/api/mainnet"], ["/api/venues/connectivity"]] : R.tab === "licensing" ? [["/api/overview"], ["/api/apex2"], ["/api/mainnet"], ["/api/cockpit"]] : R.tab === "desk" ? [["/api/overview"], ["/api/apex2"], ["/api/mainnet"]]
-    : R.tab === "golive" ? [["/api/overview"], ["/api/mainnet"], ["/api/strategies"], ["/api/apex2"], ["/api/mainnet/liquidity"]] : R.tab === "portfolio" ? [["/api/overview"], ["/api/portfolio"]]
+    : R.tab === "golive" ? [["/api/overview"], ["/api/mainnet"], ["/api/kill_status"], ["/api/strategies"], ["/api/apex2"], ["/api/mainnet/liquidity"]] : R.tab === "portfolio" ? [["/api/overview"], ["/api/portfolio"]]
     : [["/api/overview"], ["/api/portfolio"], ["/api/mainnet"], ["/api/runners"], ["/api/apex2"], ["/api/desk"]]),
   render(R) {
     const exp = pageExplainerHtml("capital");
-    if (R.tab === "golive") return exp + preAccountDualMeterHtml() + goliveHtml();
+    if (R.tab === "golive") return exp + liveStackHtml() + preAccountDualMeterHtml() + goliveHtml();
     if (R.tab === "portfolio") return exp + portfolioHtml();
     if (R.tab === "desk") return exp + intafacedDeskHtml();
     if (R.tab === "licensing") return exp + licensingHtml();
@@ -5524,6 +5524,18 @@ function researchHtml() {
    are saved with mainnet.config; arming needs the phrase the server names (ARM MAINNET $<cap>) typed in the confirmation box; Disarm,
    HALT and FLATTEN are one click away. The exchange stops' switch is not a control on the classic page either: it is shown, read-only. */
 UI.mn = {};
+// Wave 61: the Wave 60 live stack at a glance (war_room_viz.js renderLiveStackStatus). Read-only; it is handed only the existing read
+// feeds (/api/kill_status, /api/mainnet, the overview's intel_summary). A component with no feed renders NOT WIRED, never green.
+function liveStackHtml() {
+  if (!(window.ApexWarRoom && typeof window.ApexWarRoom.renderLiveStackStatus === "function")) return "";
+  const o = D("/api/overview"), km = M("/api/kill_status");
+  const ks = D("/api/kill_status") !== undefined ? D("/api/kill_status") : (km.err ? null : undefined);
+  try {
+    return window.ApexWarRoom.renderLiveStackStatus({ kill_status: ks, mainnet: D("/api/mainnet") || null, intel_summary: (o && o.intel_summary) || null },
+      { theme: UI.themeId, edition: UI.edition });
+  } catch (e) { return ""; }
+}
+
 function goliveHtml() {
   const m = D("/api/mainnet"), mm = M("/api/mainnet");
   if (!m) return `<div class="card">${failNote("/api/mainnet", null, "the mainnet pilot")}</div>`;
@@ -6012,7 +6024,8 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
-  // Wave 27–59 v26.2.0 Liquid-Glass Atelier, Stage 1 Live MEV Fleet, Paper + Live Mainnet Only, 7 Live Rails, Data Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
+  // Wave 27–61 v26.3.0 Liquid-Glass Atelier, Wave 60 Live Stack Status, Stage 1 Live MEV Fleet, Paper + Live Mainnet Only, 7 Live Rails, Data Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
+  out.push({ mnemonic: "LIVESTACK", label: "Wave 60 Live Stack Status (MT5 Bridge, Stage 5–7 Executors, Reconciler, WSS, Carry Runner, Relay Fanout, Rust Kernels)", hint: "LIVESTACK · GO LIVE", go: "#/treasury/golive", focusSel: '[data-live-stack="1"]' });
   out.push({ mnemonic: "STAGE1", label: "Stage 1 Zero-Collateral MEV & Liquidation Live Fleet Command (14 Sleeves · 3 Contracts)", hint: "STAGE1 · MEV FLEET", go: "#/risk/warroom", focusSel: '[data-war-room="stage1-live-fleet"]' });
   out.push({ mnemonic: "FRONTIERS", label: "F01–F08 Causal Frontiers & Real-Lake Certification Truth Table", hint: "FRONTIERS · F01–F08", go: "#/risk/limits", focusSel: '[data-v23-frontiers-truth="1"]' });
   out.push({ mnemonic: "LIVERAILS", label: "7-Venue Live-Rail Readiness Matrix (74/74 Active -> 7 Disarmed Rails · 31 Retired Locked)", hint: "LIVERAILS · 7 RAILS", go: "#/strategies/stacks", focusSel: '[data-v23-1-live-rail-matrix="1"]' });
