@@ -1531,12 +1531,15 @@ const ALERT_TIMEOUT_MS = 10_000;
 const ALERT_RECENT_MS = 3_600_000; // a DEADMAN_STALE or a failed HALT/quarantine write stays an open problem for an hour
 const CLOCK_CHECK_MS = 60_000;
 const CLOCK_STALE_MS = 30 * 60_000; // the drift timer rewrites the file every 5 minutes
+const ALERT_CLEAR_HOLD_MS = 5 * 60_000; // an all-clear is sent only after nothing has been open for this long
+const alertUrgentKey = (k) => k.startsWith("GLOBAL_HALT") || k.includes("_WRITE_FAILED");
 
 function alertHttpUrl(raw) {
   const s = String(raw ?? "").trim();
   if (!s) return null;
   try {
     const u = new URL(s);
+    if (u.username || u.password) return null; // fetch refuses credentials in a URL: every send would fail silently
     return u.protocol === "https:" || u.protocol === "http:" ? u.href : null;
   } catch {
     return null;
@@ -1557,7 +1560,8 @@ export function fleetAlertConfig(env = {}) {
     repeatMs: secs("APEX_FLEET_ALERT_REPEAT_S", 30 * 60_000),
     heartbeatMs: secs("APEX_FLEET_HEARTBEAT_EVERY_S", 15 * 60_000),
     clockFile: String(env.APEX_CLOCK_DRIFT_STATUS ?? "").trim() || CLOCK_DRIFT_DEFAULT,
-    host: String(env.APEX_FLEET_HOST_ID ?? "").trim().slice(0, 64) || os.hostname(),
+    // printable ASCII only: a non-ASCII or control character makes the Title header invalid and every send would throw
+    host: (String(env.APEX_FLEET_HOST_ID ?? "").trim() || os.hostname()).replace(/[^\x20-\x7e]/g, "?").slice(0, 64),
   });
 }
 
@@ -1635,7 +1639,7 @@ export class FleetSupervisor {
     this.pendingGlobalHalt = null;
     this.emptyHaltIds = new Map(); // per-bot HALT files this process created EMPTY (disk full): released like HALT_MARKER files
     this.alertCfg = fleetAlertConfig(env);
-    this.alertState = { told: new Set(), wasOpen: false, lastAttemptMs: -Infinity, lastSentMs: -Infinity, inFlight: false, hbInFlight: false,
+    this.alertState = { told: new Set(), closedAt: new Map(), emptySinceMs: null, wasOpen: false, lastAttemptMs: -Infinity, lastSentMs: -Infinity, inFlight: false, hbInFlight: false,
       hbLastMs: -Infinity, clockCheckedMs: -Infinity, clock: null, recent: new Map() };
     this.fetchImpl = fetchImpl;
     this.timer = null;
@@ -2338,13 +2342,22 @@ export class FleetSupervisor {
     }
     if (!cfg.url) return;
     const open = this.alertConditions(now);
-    for (const k of a.told) if (!open.has(k)) a.told.delete(k); // a problem that closes and reopens is new again
+    // A closed problem stays "told" for repeatMs before it can be NEW again, so a flapping condition (a clock or gas balance
+    // hovering at its limit) cannot burn the ntfy quota and get the real GLOBAL_HALT push refused with 429. Urgent keys are
+    // forgotten at once: a GLOBAL_HALT or a failed HALT write that reopens is always pushed as NEW.
+    for (const k of a.told) {
+      if (open.has(k)) { a.closedAt.delete(k); continue; }
+      if (alertUrgentKey(k) || now - (a.closedAt.get(k) ?? now) >= cfg.repeatMs) { a.told.delete(k); a.closedAt.delete(k); }
+      else if (!a.closedAt.has(k)) a.closedAt.set(k, now);
+    }
+    if (open.size) a.emptySinceMs = null;
+    else if (a.emptySinceMs === null) a.emptySinceMs = now;
     if (a.inFlight || now - a.lastAttemptMs < ALERT_MIN_GAP_MS) return;
     const fresh = [...open.keys()].filter((k) => !a.told.has(k));
     const repeat = open.size > 0 && now - a.lastSentMs >= cfg.repeatMs;
-    const cleared = open.size === 0 && a.wasOpen === true;
+    const cleared = open.size === 0 && a.wasOpen === true && now - a.emptySinceMs >= ALERT_CLEAR_HOLD_MS; // clear for 5 min first
     if (!fresh.length && !repeat && !cleared) return;
-    const urgent = [...open.keys()].some((k) => k.startsWith("GLOBAL_HALT") || k.includes("_WRITE_FAILED"));
+    const urgent = [...open.keys()].some(alertUrgentKey);
     const lines = cleared
       ? ["all clear: no open fleet problem"]
       : [...fresh.map((k) => `NEW ${open.get(k)}`), ...[...open.keys()].filter((k) => !fresh.includes(k)).map((k) => `OPEN ${open.get(k)}`)];
@@ -2355,6 +2368,7 @@ export class FleetSupervisor {
     const keys = new Set(open.keys());
     this.alertSend("NTFY", cfg.url, { method: "POST", headers, body }, (err) => {
       if (err) return;
+      if (cleared) { a.told.clear(); a.closedAt.clear(); } // after an all-clear every problem is NEW again
       for (const k of keys) a.told.add(k);
       a.wasOpen = keys.size > 0;
       a.lastSentMs = now;
@@ -3445,7 +3459,10 @@ Emergency stop: create <state root>/GLOBAL_HALT (default state/paper/GLOBAL_HALT
 Alerts (off unless set): APEX_FLEET_ALERT_URL ntfy topic URL [+ APEX_FLEET_NTFY_TOKEN, APEX_FLEET_ALERT_REPEAT_S, default 1800]
   pushes GLOBAL_HALT, QUARANTINED, HALTED, GAS_FLOOR, DEADMAN_STALE, failed HALT writes and clock_drift.json alarms
   (APEX_CLOCK_DRIFT_STATUS, default ${CLOCK_DRIFT_DEFAULT}) and repeats while open; APEX_FLEET_HEARTBEAT_URL is an outside
-  dead-man pinged every APEX_FLEET_HEARTBEAT_EVERY_S (default 900). Neither is ever logged or passed to a bot.`;
+  dead-man pinged every APEX_FLEET_HEARTBEAT_EVERY_S (default 900). A ping means only "this supervisor is alive and holds
+  its lock", NOT "the fleet is trading": it keeps pinging while GLOBAL_HALT is engaged. Neither is ever logged or passed to a bot.
+  After a full-disk halt and a restart, empty per-bot HALT files left by the earlier process are not released when GLOBAL_HALT
+  is lifted: delete <state root>/<bot>/HALT by hand once the bot is safe to resume.`;
 
 class UsageError extends Error {
   constructor(message) {

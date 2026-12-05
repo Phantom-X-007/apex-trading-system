@@ -267,6 +267,9 @@ describe("R-062 / N-003: alerts leave the host, repeat while open, and never blo
     fs.unlinkSync(cfg.paths.globalHalt);
     await waitFor(() => s.state === "RUNNING", 5_000, "halt lifted");
     offset += 2 * 60_000;
+    await settle(200);
+    assert.equal(spy.calls.length, 2, "no all-clear until nothing has been open for 5 minutes (anti-flap)");
+    offset += 4 * 60_000;
     await waitFor(() => spy.calls.length === 3, 5_000, "all clear");
     assert.match(spy.calls[2].init.body, /all clear/);
     offset += 60 * 60_000;
@@ -342,5 +345,35 @@ describe("R-062 / N-003: alerts leave the host, repeat while open, and never blo
     assert.ok(events().some((e) => e.type === "CLOCK_DRIFT" && e.state === "alarm" && e.offset_s === "0.007"));
     assert.match(spy.calls[0].init.body, /clock alarm offset 0\.007s/);
     assert.equal(spy.calls[0].init.headers.Priority, "4");
+  });
+
+  test("review P2: a flapping problem cannot burn the ntfy quota; a reopening GLOBAL_HALT is always pushed as NEW", async () => {
+    const spy = spyFetch();
+    const { s } = makeSup({ fetchImpl: spy.f, env: { APEX_FLEET_ALERT_URL: TOPIC } }); // constructed, never started: alertTick driven by hand
+    let open = new Map();
+    s.alertConditions = () => new Map(open);
+    let t = 2_000_000_000_000;
+    for (let i = 0; i < 30; i++) { // a clock alarm flipping every minute for 30 minutes
+      open = i % 2 === 0 ? new Map([["CLOCK", "clock alarm"]]) : new Map();
+      s.alertTick(t);
+      await settle(10);
+      t += 60_000;
+    }
+    assert.ok(spy.calls.length <= 2, `flapping sent ${spy.calls.length} pushes`); // old code: 29
+    const before = spy.calls.length;
+    open = new Map([["GLOBAL_HALT", "GLOBAL_HALT engaged"]]);
+    s.alertTick(t); await settle(10); t += 60_000;
+    open = new Map(); s.alertTick(t); await settle(10); t += 60_000;
+    open = new Map([["GLOBAL_HALT", "GLOBAL_HALT engaged"]]);
+    s.alertTick(t); await settle(10);
+    const halts = spy.calls.slice(before).filter((c) => /NEW GLOBAL_HALT/.test(c.init.body));
+    assert.equal(halts.length, 2, "each GLOBAL_HALT that reopens is pushed as NEW");
+    assert.equal(halts[1].init.headers.Priority, "5");
+  });
+
+  test("review P3: a URL with credentials is refused at config time; the host label is printable ASCII", () => {
+    const c = fleet.fleetAlertConfig({ APEX_FLEET_ALERT_URL: "https://user:pass@ntfy.invalid/t", APEX_FLEET_HOST_ID: "tōkyo\n1" });
+    assert.equal(c.url, null);
+    assert.match(c.host, /^[\x20-\x7e]+$/);
   });
 });
