@@ -1608,6 +1608,19 @@ test('signer lock inode verification prevents unlinking a newly-linked lock even
   assert.deepEqual(readdirSync(dir).filter((name) => name.includes('.tmp') || name.endsWith('.reap')), []);
 });
 
+test('W65: a replacement that reuses the same inode (as ext4 does) with the same PID is still not ours', (t) => {
+  // Overwriting in place keeps the inode on every OS, which reproduces ext4's immediate inode reuse deterministically.
+  const dir = temp(t, 'sui-w65-ino-reuse-');
+  const file = suiSignerLockPath(OPERATOR, dir);
+  const first = acquireSuiSignerLock({ address: OPERATOR, dir, pid: 8002, isAlive: () => false, now: () => NOW });
+  assert.equal(first.ok, true);
+  assert.equal(first.held(), true);
+  writeFileSync(file, JSON.stringify({ pid: 8002, replaced: true })); // same inode, same pid, not our token
+  assert.equal(first.held(), false, 'held() detects a same-inode replacement');
+  assert.equal(first.release(), false, 'release() refuses to unlink it');
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).replaced, true);
+});
+
 test('zero-address treasury is rejected in live signer + verifySignablePtb; external armed signer enforces GLOBAL_HALT', async (t) => {
   const dir = temp(t, 'sui-b7-zero-halt-');
   const keypair = operatorKeypair();
