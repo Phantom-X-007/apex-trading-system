@@ -838,8 +838,9 @@ def _values(*secrets: _Secret) -> Tuple[str, ...]:
 #      APEX_<VENUE>_COUNSEL_RECORD_SHA256 (editing the file breaks the hash; swapping files breaks the pin). The record must say
 #      eligible true, cover today's UTC date (opinion_date <= today < expiry_date), run at most COUNSEL_RECORD_MAX_VALIDITY_DAYS
 #      (366) from opinion_date to expiry_date (a longer record is refused, so counsel is re-confirmed at least yearly) and name this
-#      venue. A record under the repository's tests/ directory, or whose pin is a known checked-in fixture / bench pin
-#      (KNOWN_FIXTURE_COUNSEL_PINS), is COUNSEL_RECORD_FIXTURE_REFUSED before the file is read;
+#      venue. A record anywhere under the repository checkout (not only tests/), or whose pin is a known checked-in fixture / bench
+#      pin (KNOWN_FIXTURE_COUNSEL_PINS), is COUNSEL_RECORD_FIXTURE_REFUSED before the file is read; so is one whose counsel or entity
+#      text says it is "not a legal opinion" (COUNSEL_NOT_AN_OPINION_PHRASE, what every APEX-minted test / bench record writes);
 #   2. Polymarket only: a live check of Polymarket's official geoblock endpoint (GET https://polymarket.com/api/geoblock -> {"blocked":
 #      bool, "ip", "country": ISO alpha-2, "region"}; docs.polymarket.com/developers/CLOB/geoblock, checked 2026-12-04) through the
 #      injected client, i.e. from the trading host. blocked true, a country other than the record's jurisdiction, an unreachable
@@ -868,9 +869,10 @@ KNOWN_FIXTURE_COUNSEL_PINS = frozenset({
     "0e18f510a60fbc4a924d7c9d4b8db34a77d2b82b90ec8361e84062b478bdfc66",     # latency_bench kalshi
 })
 # N-008: the bench mints a fresh-token record whose pin is never on the list above, so the text is checked too: a record whose
-# counsel or entity contains one of these words (case-insensitive) is COUNSEL_RECORD_FIXTURE_REFUSED.
-COUNSEL_FIXTURE_WORDS = ("bench", "fixture")
-_REPO_TESTS_DIR = Path(__file__).resolve().parents[2] / "tests"
+# counsel or entity contains this phrase (casefold) is COUNSEL_RECORD_FIXTURE_REFUSED. A bare word ("bench", "fixture") is not
+# used: it refuses real names (Benchmark Legal LLP, Bench & Partners, Workbench Law, Fixtures & Fittings Holdings).
+COUNSEL_NOT_AN_OPINION_PHRASE = "not a legal opinion"
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 _ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _COUNTRY_RE = re.compile(r"[A-Z]{2}")
 
@@ -895,7 +897,7 @@ def load_counsel_record(venue: str, env: Mapping[str, str], today: date) -> Dict
         raise TransportBlocked("COUNSEL_RECORD_MISSING")
     if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin):
         raise TransportBlocked("COUNSEL_RECORD_PIN_MISSING")
-    if pin in KNOWN_FIXTURE_COUNSEL_PINS or _under_repo_tests(path):
+    if pin in KNOWN_FIXTURE_COUNSEL_PINS or _under_repo_checkout(path):
         raise TransportBlocked("COUNSEL_RECORD_FIXTURE_REFUSED")
     try:
         raw = Path(path).read_bytes()
@@ -913,8 +915,8 @@ def load_counsel_record(venue: str, env: Mapping[str, str], today: date) -> Dict
     if any(not isinstance(doc[k], str) or not doc[k].strip() or _has_ctl(doc[k]) for k in texts) \
             or not _COUNTRY_RE.fullmatch(doc["jurisdiction"]) or type(doc["eligible"]) is not bool:
         raise TransportBlocked("COUNSEL_RECORD_SCHEMA_INVALID")
-    if any(word in doc[k].casefold() for k in ("counsel", "entity") for word in COUNSEL_FIXTURE_WORDS):
-        raise TransportBlocked("COUNSEL_RECORD_FIXTURE_REFUSED")    # N-008: a bench / test record is never a live opinion
+    if any(COUNSEL_NOT_AN_OPINION_PHRASE in doc[k].casefold() for k in ("counsel", "entity")):
+        raise TransportBlocked("COUNSEL_RECORD_FIXTURE_REFUSED")    # N-008: a record that says it is no opinion is never one
     try:
         if not (_ISO_DATE_RE.fullmatch(doc["opinion_date"]) and _ISO_DATE_RE.fullmatch(doc["expiry_date"])):
             raise ValueError
@@ -939,12 +941,14 @@ def load_counsel_record(venue: str, env: Mapping[str, str], today: date) -> Dict
     return doc
 
 
-def _under_repo_tests(path: Any) -> bool:
+def _under_repo_checkout(path: Any) -> bool:
+    """N-008: True for a path anywhere under this repository checkout (fixtures, bench output, state/ copies): a live counsel
+    record is an owner file kept outside the code tree."""
     try:
         resolved = Path(path).resolve()
     except (OSError, ValueError, TypeError, RuntimeError):
         return True                                       # unresolvable: fail closed
-    return resolved == _REPO_TESTS_DIR or _REPO_TESTS_DIR in resolved.parents
+    return resolved == _REPO_ROOT or _REPO_ROOT in resolved.parents
 
 
 def check_polymarket_geoblock(client: Any, jurisdiction: str) -> Dict[str, Any]:

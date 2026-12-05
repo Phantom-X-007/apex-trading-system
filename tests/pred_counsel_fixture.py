@@ -43,7 +43,7 @@ def mint_record(venue: str) -> tuple:
     path = d / f"{venue}.json"
     if venue not in _MINTED:
         rec = {"schema": "apex.pred_counsel_record.v1", "venue": venue,
-               "entity": f"APEX test entity {_MINTED['token']} (minted test record, not a legal opinion)", "jurisdiction": JURISDICTION,
+               "entity": f"APEX test entity {_MINTED['token']} (minted test record)", "jurisdiction": JURISDICTION,
                "counsel": "Test Counsel LLP (test only)", "opinion_date": MINT_OPINION_DATE, "expiry_date": MINT_EXPIRY_DATE,
                "eligible": True}
         rec["record_sha256"] = hashlib.sha256(json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
