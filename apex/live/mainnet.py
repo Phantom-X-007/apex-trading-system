@@ -964,6 +964,10 @@ def account_read(address: str, post: Callable = INFO_POST) -> dict:
         equity_d = usdc_d
     # Positions on the builder dex are read whatever the mode, so one that is there is never invisible to the book or to the flat-start check.
     bx = side("builder_dex", None)
+    if partial and "builder_dex" not in unread and not isinstance(bx, dict):
+        # #660 review: no object at all (null, a list) is no answer from that dex: it is unread, so the main book still runs close-only
+        # with the builder stops left resting, instead of the whole loop holding. An object missing fields still raises below (R-247).
+        unread.append("builder_dex")
     if "builder_dex" not in unread:                  # an answer that came is read in full, or raised (R-247), as a NaN in it always was
         b_used, b_pos, b_liq = _perp_state(bx, "builder ")
         used_d += b_used

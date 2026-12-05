@@ -105,6 +105,15 @@ def test_a_partial_builder_dex_answer_is_refused_never_read_as_flat(world, cut, 
         M.account_read(ADDR, partial(world, with_leg, dex=True))
 
 
+@pytest.mark.parametrize("answer", [None, [], "nope"])
+def test_a_builder_dex_answer_that_is_no_object_is_unread_not_a_whole_loop_hold(world, answer, monkeypatch):
+    """#660 review P2: null/non-object from the builder dex marks only that dex unread (partial reads on); the main book is read."""
+    monkeypatch.setattr(sw, "PARTIAL_ACCOUNT_READ", True)
+    world.pos = dict(POS)
+    out = M.account_read(ADDR, partial(world, lambda a: answer, dex=True))
+    assert "builder_dex" in out.get("unread", []) and out["positions"] == POS
+
+
 # ------------------------------------------------------------------------------------------------ R-247: the armed loop (old-fail)
 @pytest.mark.parametrize("cut", sorted(CUTS))
 def test_a_partial_answer_on_an_open_book_holds_sends_nothing_and_keeps_stops(world, monkeypatch, cut):
