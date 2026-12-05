@@ -114,7 +114,8 @@ def test_cap_guard_refuses_anything_that_adds_exposure_while_the_journal_is_down
 
 
 def test_a_crash_while_journal_less_restarts_on_a_full_disk_and_no_duplicate_close_adds_exposure(tmp_path, owner_key, monkeypatch):
-    """The backlog is lost: the restart replays a book larger than the venues hold, re-derives the same client ids, and still only reduces."""
+    """The backlog is lost: the restart replays a book larger than the venues hold. The boot check clamps it to the venues' legs
+    (BOOT_DRIFT_CLAMP, N-001), so the FLATTEN that follows is sized from what the venues hold, re-sends no client id and only reduces."""
     clock, m, bn, hl, d, b = _build_then_disarm(tmp_path, owner_key)
     full = _volume(monkeypatch)
     b.start()
@@ -131,24 +132,30 @@ def test_a_crash_while_journal_less_restarts_on_a_full_disk_and_no_duplicate_clo
     try:
         c.start()                                             # old code: OSError at the start record, every restart
         assert c.journal_down is not None and c.boot.ok is False and (d / X.HALT).exists()
-        assert c.ex.pairs["SOL"].spot > bn.free.get("SOL", D(0))        # the replayed book is the older, larger one
+        assert X.replay(X.Journal(d / X.JOURNAL).read(), c.cfg)[0]["SOL"].spot > bn.free.get("SOL", D(0))   # the older, larger book
+        assert c.drift_hold is not None and c.drift_hold["clamp"] is not None     # proposed on the first read (#663 review P1-1)
+        assert not any(r.get("event") == X.VENUE_CLAMP for r in c._backlog)       # applied only once a later read agrees
         for _ in range(25):
             c.run_pass()
             seen.append(_exposure(bn, hl))
             clock.advance(500)
+        clamp = [r for r in c._backlog if r.get("event") == X.VENUE_CLAMP]
+        assert len(clamp) == 1 and int(clamp[0]["seq"]) >= X.CLAMP_SEQ_GAP     # confirmed, and clip numbers past the lost backlog
     finally:
         c.stop()
     spot, short = trimmed
     for s, h in seen:                                         # monotone: no leg ever grows, the short never flips
         assert s <= spot and h <= short and h >= 0 and s >= 0
+        assert s >= h                                         # never a naked residual short: spot covers the HL short (#663 P3)
         spot, short = s, h
     assert hl.flip_attempts == 0 and bn.free.get("SOL", D(0)) >= 0
     assert all(n == 1 for n in hl.executions.values()) and all(n == 1 for n in bn.executions.values())
     resent = [k for k, v in {**hl.sends, **bn.sends}.items() if v > 1]
-    assert resent, ("the restart re-derives client ids it already used journal-less. The simulator refuses a repeat; Binance spot "
-                    "accepts one once the earlier order is no longer open, and the bounds above (sells capped by holdings over the "
-                    "baseline, HL reduce-only) are what keep a re-sent order from adding exposure")
-    assert hl.pos.get("SOL", D(0)) == 0
+    assert not resent, ("sized from the venues' legs, the restart never re-derives a client id it used journal-less. Were one re-sent, "
+                        "Binance spot accepts it once the earlier order is no longer open; the venue bounds (sells capped by holdings "
+                        "over the baseline, HL reduce-only) would still keep it from adding exposure")
+    mid = D("100")                                            # flat by the engine's own rule: both legs at or under dust_usdc
+    assert -hl.pos.get("SOL", D(0)) * mid <= c.cfg.dust_usdc and bn.free.get("SOL", D(0)) * mid <= c.cfg.dust_usdc
 
 
 def test_a_restart_on_a_full_disk_starts_journal_less_and_resumes_when_space_returns(tmp_path, owner_key, monkeypatch):

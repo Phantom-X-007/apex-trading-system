@@ -39,6 +39,9 @@ from . import ws_book_cache as W
 
 JOURNAL, STATUS, CONFIG = "journal.jsonl", "status.json", "config.json"
 HALT, FLATTEN, REBASELINE, ARMED = "HALT", "FLATTEN", "REBASELINE", "ARMED"
+VENUE_CLAMP = "BOOT_DRIFT_CLAMP"                 # event: after boot drift the venue's legs replace the journal's (live_runner.venue_clamp)
+CLAMP_SEQ_GAP = 1_000_000_000                    # a clamp's seq jump past a lost backlog: a pass starts at most 3 x max_orders_per_pass
+                                                 # clips (18 at the default), so reaching it takes ~35 years of 20 s passes journal-less
 CARRY_STATE = Path("state/paper/carry_book/book_state.json")
 
 _POOL: Dict[str, Any] = {"pool": None}
@@ -202,7 +205,20 @@ def replay(recs: Sequence[Mapping[str, Any]], cfg: E.Config) -> Tuple[Dict[str, 
             E.end_clip(pairs, str(r["coin"]), int(r.get("cooldown_until") or 0))
         elif k == "event":
             E.apply_event(pairs, r)
+            if r.get("event") == VENUE_CLAMP:
+                apply_venue_clamp(pairs, str(r["coin"]), E.D(r["spot"]), E.D(r["perp"]), int(r.get("seq") or 0))
     return pairs, baseline, set(intents)
+
+
+def apply_venue_clamp(pairs: Dict[str, E.Pair], coin: str, spot: Decimal, perp: Decimal, seq: int = 0) -> None:
+    """A BOOT_DRIFT_CLAMP record: the pair's legs become what the venues hold (only ever closer to zero than the journal's), and the
+    journal's open clip ends with them, so no hedge or unwind is ever sized off legs the venues no longer hold. Its seq (the journal's
+    seq + CLAMP_SEQ_GAP) moves the pair's clip numbers past any a lost backlog could have used: no client id is derived twice."""
+    p = E.ensure(pairs, coin)
+    p.spot, p.perp = spot, perp
+    p.seq = max(p.seq, int(seq))
+    if p.clip is not None and not p.pending:
+        E.end_clip(pairs, coin)
 
 
 def lock_ident(st: os.stat_result) -> Tuple[int, int, int]:
@@ -219,8 +235,10 @@ class StateLock:
     """One executor per state folder. The holder rewrites its heartbeat every pass and stamps the lock file's modification time with
     the same wall clock; a lock whose heartbeat (the later of its beat_ms and its modification time) is older than stale_ms (a killed
     process) is taken over. A lock whose bytes cannot be read or parsed (created on a full volume, its heartbeat never written) is
-    judged by its modification time alone, never as heartbeat 0: an empty lock younger than stale_ms is held. Two hosts on one account
-    are not covered: the single-writer rule (ARCHITECTURE 7) is."""
+    judged by its modification time alone, never as heartbeat 0: an empty lock younger than stale_ms is held. Every heartbeat first
+    proves the lock is still this holder's (owner(); GateRefused otherwise, never an overwrite); a heartbeat whose bytes cannot be
+    written is stamped instead, and one that cannot be stamped either stops the run before the lock goes stale. Two hosts on one
+    account are not covered: the single-writer rule (ARCHITECTURE 7) is."""
 
     def __init__(self, path: Path, wall_ms: Callable[[], int], stale_ms: int):
         self.path, self.wall_ms, self.stale_ms, self.held = Path(path), wall_ms, int(stale_ms), False
@@ -269,18 +287,61 @@ class StateLock:
                     pass
         raise gate.GateRefused(f"could not take {self.path}")
 
+    def owner(self) -> str:
+        """"mine", "gone" or "other". Mine only on proof: this holder's token in the file, or (bytes unreadable or unparseable) the very
+        file this holder created, last wrote or last stamped, by lock_ident (device, inode AND modification time). Reads and stat work on
+        a full volume."""
+        try:
+            st = os.stat(self.path)
+        except FileNotFoundError:
+            return "gone"
+        try:
+            doc = json.loads(self.path.read_text(encoding="utf-8"))
+            tok = doc.get("token") if isinstance(doc, dict) else None
+        except (OSError, ValueError):
+            tok = None
+        if tok is not None:
+            return "mine" if tok == self.token else "other"
+        return "mine" if self.ident is not None and lock_ident(st) == self.ident else "other"   # not (dev, ino): reused on ext4
+
+    def _verify_mine(self) -> None:
+        """GateRefused (the run stops) unless this holder still holds the lock: never overwrite another executor's (#663 review P1-3)."""
+        who = self.owner()
+        if who != "mine":
+            self.held = False
+            raise gate.GateRefused(f"state lock {self.path} {'is gone' if who == 'gone' else 'is held by another executor'}: stop")
+
+    def _beat_unwritten(self, e: OSError) -> None:
+        """The heartbeat's bytes did not land (a full volume): stamp the modification time instead (metadata), so the heartbeat stays
+        alive and no other executor takes the folder while this one trades; then e is re-raised and reported (_state_fault). A stamp
+        that fails too stops the run (GateRefused): an unstamped lock goes stale and a second executor would take the book."""
+        try:
+            ns = int(self.wall_ms()) * 1_000_000
+            os.utime(self.path, ns=(ns, ns))
+            self.ident = lock_ident(os.stat(self.path))
+        except OSError as e2:
+            raise gate.GateRefused(f"state lock {self.path}: heartbeat unwritten ({e.errno}) and unstamped ({e2.errno}); stop before "
+                                   "it goes stale and another executor takes the book") from e
+        self._verify_mine()
+
     def beat(self) -> None:
-        if self.held:
-            tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        if not self.held:
+            return
+        self._verify_mine()                                # before the write: never overwrite another executor's lock
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
             try:
                 tmp.write_text(json.dumps({"token": self.token, "pid": os.getpid(), "beat_ms": self.wall_ms()}), encoding="utf-8")
                 fsutil.replace_retry(tmp, self.path)
-                self.stamp()
-            finally:
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
+            except OSError as e:
+                self._beat_unwritten(e)
+                raise
+            self.stamp()
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
     def release(self) -> None:
         if self.held:
@@ -352,6 +413,16 @@ class PairExecutor:
         self.books = books                               # injected (tests) or built at start when rc.ws_books
         self.feeds: List[Any] = []
         self._min_book_ts: Dict[Tuple[str, str], int] = {}    # (venue, symbol) -> min mono_ms after a fill on that venue
+        self._faulted: set = set()                       # views and heartbeats whose write failed (logged once until they work again)
+
+    # -- views and heartbeats (R-182): best effort, reported, never silent; the journal alone stays write-ahead
+    def _state_fault(self, where: str, e: OSError) -> None:
+        if where not in self._faulted:
+            self._faulted.add(where)
+            self.log(f"[pair-exec] ALERT {where} write failed ({type(e).__name__} {e.errno}); the pass goes on")
+
+    def _state_ok(self, where: str) -> None:
+        self._faulted.discard(where)
 
     # -- start
     def start(self) -> None:
@@ -839,7 +910,11 @@ class PairExecutor:
     def run_pass(self, send: bool = True) -> Dict[str, Any]:
         if not self.started:
             self.start()
-        self.lock.beat()
+        try:
+            self.lock.beat()                               # a heartbeat, not a journal line: a full disk never ends the pass here
+            self._state_ok("state lock heartbeat")
+        except OSError as e:
+            self._state_fault("state lock heartbeat", e)
         rep: Dict[str, Any] = {"wall_ms": self.wall_ms(), "orders": [], "events": [], "lookups": [], "decisions": []}
         fl = self.flags(rep)
         rep["flags"] = asdict(fl)
@@ -874,7 +949,11 @@ class PairExecutor:
         if rep["invariants"]:
             self._journal({"k": "event", "event": "INVARIANT", "breaches": rep["invariants"], "wall": self.wall_ms()})
             self.log("[pair-exec] INVARIANT " + "; ".join(rep["invariants"]))
-        self.write_status(mk, fl, targets, rep)
+        try:
+            self.write_status(mk, fl, targets, rep)        # status.json is a view: the pass and its reductions stand without it
+            self._state_ok("executor status")
+        except OSError as e:
+            self._state_fault("executor status", e)
         return rep
 
     def write_status(self, mk: E.Market, fl: E.Flags, targets: Optional[Mapping[str, Decimal]], rep: Mapping[str, Any]) -> None:
@@ -920,7 +999,8 @@ class PairExecutor:
 
     def run(self, passes: Optional[int] = None) -> None:
         """The loop: one pass every pass_interval_s. An exception in a pass is logged and the loop goes on; a journal that cannot be
-        written stops it (nothing may be sent without its intent on disk)."""
+        written stops it (nothing may be sent without its intent on disk). A heartbeat or status write that fails does not (a view,
+        _state_fault). The live runner (live_runner.py, R6) goes journal-less reduce-only instead of stopping."""
         n = 0
         try:
             while passes is None or n < passes:
