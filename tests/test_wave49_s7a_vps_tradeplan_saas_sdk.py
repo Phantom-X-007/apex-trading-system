@@ -741,15 +741,35 @@ def test_intafaced_three_plane_isolation_mechanical_verifier_and_draft() -> None
         customer_plane_id=p3_addr,
     )
     assert cert["schema"] == IA.THREE_PLANE_AUDIT_SCHEMA
-    assert cert["ok"] is True
-    assert cert["three_plane_isolated"] is True
-    assert cert["violations"] == []
+    # W65 R-101: no violations is not isolation. Entity linkage, customer order reads and fund custody are NOT_CHECKED here.
+    assert cert["violations"] == [] and cert["no_violations_found"] is True
+    assert cert["ok"] is False and cert["three_plane_isolated"] is False
+    assert cert["isolation_status"] == "NOT_CHECKED"
+    for plane in cert["plane_checks"].values():
+        assert plane["status"] == "NOT_CHECKED"
+    assert cert["plane_checks"]["plane_1_apex_proprietary"]["identifier_real_and_distinct"] == "PASS"
+    assert cert["plane_checks"]["plane_1_apex_proprietary"]["venue_entity_linkage"] == "NOT_CHECKED"
+    assert cert["plane_checks"]["plane_1_apex_proprietary"]["customer_order_reads"] == "NOT_CHECKED"
+    assert cert["plane_checks"]["plane_2_intafaced_builder"]["locked_fee_spec"] == "PASS"
     assert cert["paper_shadow_only"] is True
     assert cert["live_order_capable"] is False
     assert cert["routing_guards"]["drift_status"] == IA.ROUTE_STATUS_PERMANENTLY_BLOCKED
     assert cert["routing_guards"]["mt5_status"] == IA.ROUTE_STATUS_DEMO_ONLY
     assert not _has_float(cert)
-    assert IA.verify_three_plane_audit_certificate(cert) == (True, "ok")
+    assert IA.verify_three_plane_audit_certificate(cert) == (False, "isolation_not_checked")
+    bare = IA.audit_three_plane_isolation()                                    # symbolic ids prove nothing either
+    assert bare["plane_checks"]["plane_1_apex_proprietary"]["identifier_real_and_distinct"] == "NOT_CHECKED"
+    assert IA.verify_three_plane_audit_certificate(bare) == (False, "isolation_not_checked")
+    # a re-sealed forgery that claims isolation without the per-check evidence is refused
+    forged = copy.deepcopy(cert)
+    forged.update(ok=True, three_plane_isolated=True, isolation_status="ISOLATED")
+    forged.pop("audit_sha256")
+    forged["audit_sha256"] = IA._canonical_json_sha256(forged)
+    assert IA.verify_three_plane_audit_certificate(forged) == (False, "isolation_claim_unsupported")
+    # the 0x-less spelling of the same address is the same plane
+    no_prefix = IA.audit_three_plane_isolation(apex_plane_id=p1_addr, builder_plane_id=p1_addr[2:], customer_plane_id=p3_addr)
+    assert "PLANE_IDENTIFIER_COLLISION_ISOLATION_BREACH" in no_prefix["violations"]
+    assert no_prefix["isolation_status"] == "BREACH"
 
     # Raw 0x addresses are hashed to 16-hex fingerprints, never leaked into output
     blob = json.dumps(cert, sort_keys=True, allow_nan=False)
@@ -777,7 +797,7 @@ def test_intafaced_three_plane_isolation_mechanical_verifier_and_draft() -> None
     ]
     for kwargs, expected_code in breach_cases:
         res = IA.audit_three_plane_isolation(**kwargs)
-        assert res["ok"] is False
+        assert res["ok"] is False and res["isolation_status"] == "BREACH"
         assert expected_code in res["violations"], (kwargs, res["violations"])
         assert IA.verify_three_plane_audit_certificate(res) == (False, "isolation_failed")
 

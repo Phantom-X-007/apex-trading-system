@@ -1723,8 +1723,11 @@ class IntafacedHouseMM:
         apex_account_mode: str = "unified",
         builder_address_mode: str = "standard",
     ):
-        # W62 A10 (I-3): three-plane isolation is verified at construction, fail closed. With real identifiers the
-        # evidence says real_addresses_verified=True; without them the symbolic plane ids are checked (paper / fixtures).
+        # W62 A10 (I-3): the string-level isolation guard runs at construction, fail closed (identical identifiers or the
+        # wrong declared modes refuse). W65 R-101: it never certifies isolation. Two distinct strings say nothing about
+        # Hyperliquid's entity links (master / sub-account / agent / approved builder), which only the Stage 2 C04
+        # linkage read can see, so the evidence reports isolated=False, status NOT_CHECKED and real_addresses_verified=
+        # False even when real addresses are supplied (`real_addresses_supplied` records that they were).
         from .intafaced_mm_engine import verify_three_plane_isolation  # local: the engine imports this module
 
         if (apex_mm_account is None) != (intafaced_builder_address is None):
@@ -1736,7 +1739,8 @@ class IntafacedHouseMM:
             apex_account_mode,
             builder_address_mode,
         )
-        evidence["real_addresses_verified"] = real
+        evidence["real_addresses_supplied"] = real
+        evidence["real_addresses_verified"] = False
         self.isolation_evidence: Dict[str, Any] = evidence
         self.symbol = str(symbol)
         self.order_path = str(order_path)
@@ -2439,17 +2443,58 @@ def load_r1_usd_rate_map(state_dir: Optional[Union[str, Path]] = None) -> Tuple[
 
 
 # ------------------------------------------------------------------------------------------------ Wave 49: Three-Plane Isolation Verifier
-THREE_PLANE_AUDIT_SCHEMA = "apex.intafaced_three_plane_audit.v1"
+# W65 R-101: v2 reports a PASS / FAIL / NOT_CHECKED status per check and per plane. The audit can only check what it is
+# handed (declared modes, the locked spec, whether identifiers are real and distinct); it cannot read Hyperliquid's entity
+# links (userRole / subAccounts / extraAgents / approvedBuilders), customer order reads or fund custody, so those stay
+# NOT_CHECKED and `three_plane_isolated` stays False. An absence of violations is never reported as isolation.
+THREE_PLANE_AUDIT_SCHEMA = "apex.intafaced_three_plane_audit.v2"
+CHECK_PASS = "PASS"
+CHECK_FAIL = "FAIL"
+CHECK_NOT_CHECKED = "NOT_CHECKED"
+ISOLATION_STATUS_ISOLATED = "ISOLATED"
+ISOLATION_STATUS_NOT_CHECKED = "NOT_CHECKED"
+ISOLATION_STATUS_BREACH = "BREACH"
+_EVM_ADDRESS_RE = re.compile(r"(?:0x)?[0-9a-f]{40}")
 
 
-def _plane_fingerprint(identifier: Optional[str]) -> Optional[str]:
-    """Return a 16-hex SHA-256 fingerprint of a plane identifier without echoing any raw address or secret."""
+def _plane_norm(identifier: Optional[str]) -> Optional[str]:
+    """Lower-case, stripped identifier; a 40-hex EVM address loses its optional `0x` so `0xAB..` and `ab..` collide."""
     if identifier is None:
         return None
     norm = str(identifier).strip().lower()
     if not norm:
         return None
+    if _EVM_ADDRESS_RE.fullmatch(norm) and norm.startswith("0x"):
+        norm = norm[2:]
+    return norm
+
+
+def _plane_fingerprint(identifier: Optional[str]) -> Optional[str]:
+    """Return a 16-hex SHA-256 fingerprint of a plane identifier without echoing any raw address or secret."""
+    norm = _plane_norm(identifier)
+    if norm is None:
+        return None
     return hashlib.sha256(f"apex-plane-v1:{norm}".encode("utf-8")).hexdigest()[:16]
+
+
+def _plane_status(checks: Mapping[str, str]) -> str:
+    """FAIL if any check failed, PASS only if every check passed, else NOT_CHECKED."""
+    values = list(checks.values())
+    if CHECK_FAIL in values:
+        return CHECK_FAIL
+    if values and all(v == CHECK_PASS for v in values):
+        return CHECK_PASS
+    return CHECK_NOT_CHECKED
+
+
+def _isolation_status(plane_checks: Mapping[str, Mapping[str, Any]], violations: Sequence[str]) -> str:
+    """BREACH on any violation or failed plane; ISOLATED only when every plane PASSED; NOT_CHECKED otherwise."""
+    statuses = [p.get("status") for p in plane_checks.values() if isinstance(p, Mapping)]
+    if violations or CHECK_FAIL in statuses:
+        return ISOLATION_STATUS_BREACH
+    if len(statuses) == 3 and all(s == CHECK_PASS for s in statuses):
+        return ISOLATION_STATUS_ISOLATED
+    return ISOLATION_STATUS_NOT_CHECKED
 
 
 def _to_exact_decimal(value: Any) -> Optional[Decimal]:
@@ -2485,7 +2530,12 @@ def audit_three_plane_isolation(
 
     Returns a float-free, address-free dictionary sealed with canonical ``audit_sha256``.
     Any breach of plane separation, customer-order/fund access, unified-vs-standard mode isolation,
-    or drift from ``INTAFACED_LOCKED_SPEC`` sets ``ok = False`` and records explicit violation codes.
+    or drift from ``INTAFACED_LOCKED_SPEC`` records explicit violation codes and ``isolation_status = "BREACH"``.
+
+    W65 R-101: the audit never certifies isolation from an absence of findings. ``plane_checks`` gives every check a
+    PASS / FAIL / NOT_CHECKED status; caller declarations ("APEX does not read customer orders") and Hyperliquid entity
+    linkage are NOT_CHECKED, so with no violations the result is ``isolation_status = "NOT_CHECKED"`` and
+    ``ok = three_plane_isolated = False``. ``no_violations_found`` carries the plain lint result.
     """
     violations: List[str] = []
 
@@ -2509,10 +2559,23 @@ def audit_three_plane_isolation(
     p1 = _plane_fingerprint(apex_plane_id)
     p2 = _plane_fingerprint(builder_plane_id)
     p3 = _plane_fingerprint(customer_plane_id)
+    collision = False
     if not p1 or not p2 or not p3:
         violations.append("MISSING_PLANE_IDENTIFIER")
     elif len({p1, p2, p3}) != 3:
+        collision = True
         violations.append("PLANE_IDENTIFIER_COLLISION_ISOLATION_BREACH")
+
+    def _identifier_check(fp: Optional[str], raw: Optional[str]) -> str:
+        # PASS only for a real 40-hex address that collides with no other plane; a symbolic name proves nothing.
+        if fp is None or collision:
+            return CHECK_FAIL
+        norm = _plane_norm(raw)
+        return CHECK_PASS if norm is not None and _EVM_ADDRESS_RE.fullmatch(norm) else CHECK_NOT_CHECKED
+
+    def _declared(breach_declared: bool) -> str:
+        # A caller's "no" is a declaration, not evidence: FAIL when a breach is declared, else NOT_CHECKED.
+        return CHECK_FAIL if breach_declared else CHECK_NOT_CHECKED
 
     # Verify locked 2026-11-23 economic & risk parameters with exact Decimal arithmetic
     ov = dict(spec_overrides or {})
@@ -2557,11 +2620,54 @@ def audit_three_plane_isolation(
     if PAPER_SHADOW_ONLY is not True or LIVE_ORDER_CAPABLE is not False:
         violations.append("ADAPTER_NOT_PAPER_SHADOW_ONLY")
 
+    def _spec(*keys: str) -> str:
+        # The locked-spec values ARE checked here (exact Decimal against INTAFACED_LOCKED_SPEC): PASS or FAIL.
+        return CHECK_FAIL if any(f"LOCKED_SPEC_DRIFT:{k}" in violations for k in keys) else CHECK_PASS
+
+    mode_apex = CHECK_FAIL if any(v.startswith("APEX_ACCOUNT_MODE_MISMATCH") for v in violations) else CHECK_NOT_CHECKED
+    mode_builder = CHECK_FAIL if any(v.startswith("BUILDER_ADDRESS_MODE_MISMATCH") for v in violations) else CHECK_NOT_CHECKED
+    p3_identifier = CHECK_FAIL if (p3 is None or collision) else CHECK_NOT_CHECKED  # one id cannot stand for every customer
+    plane_checks: Dict[str, Dict[str, Any]] = {
+        "plane_1_apex_proprietary": {
+            "identifier_real_and_distinct": _identifier_check(p1, apex_plane_id),
+            "account_mode_on_venue": mode_apex,                      # declared here; only a venue read can confirm
+            "venue_entity_linkage": CHECK_NOT_CHECKED,               # userRole/subAccounts/extraAgents/approvedBuilders
+            "customer_order_reads": _declared(apex_reads_customer_orders is not False),
+            "customer_funds_custody": _declared(apex_holds_customer_funds is not False),
+            "builder_fee_receipt": _declared(builder_fee_accrues_to_apex is not False),
+        },
+        "plane_2_intafaced_builder": {
+            "identifier_real_and_distinct": _identifier_check(p2, builder_plane_id),
+            "account_mode_on_venue": mode_builder,
+            "venue_entity_linkage": CHECK_NOT_CHECKED,
+            "locked_fee_spec": _spec("perp_builder_fee_frac", "all_in_taker_frac", "spot_builder_fee_frac",
+                                     "copy_trading_v1_scope"),
+        },
+        "plane_3_customer_self_custody": {
+            "identifier_real_and_distinct": p3_identifier,
+            "custody_model": _declared(any(v.startswith("CUSTOMER_CUSTODY_MODEL_DRIFT") for v in violations)),
+            "risk_limits_source": _declared(any(v.startswith("RISK_LIMITS_SOURCE_FORBIDDEN") for v in violations)),
+            "sanctions_lists": _declared("OPENSANCTIONS_LIST_COUNT_MUST_BE_4" in violations),
+            "locked_customer_spec": _spec("default_slippage_frac", "stop_loss_slippage_frac", "one_click_cap_usd",
+                                          "margin_warning_frac", "transfer_card_fx_markup_frac", "referral_tier1_frac",
+                                          "referral_tier2_frac", "referral_lifetime_volume_capped",
+                                          "stop_loss_reduce_only"),
+        },
+    }
+    for plane in plane_checks.values():
+        plane["status"] = _plane_status(plane)
+    isolation_status = _isolation_status(plane_checks, violations)
+
     doc: Dict[str, Any] = {
         "schema": THREE_PLANE_AUDIT_SCHEMA,
         "locked_on": INTAFACED_LOCKED_SPEC["locked_on"],
-        "ok": len(violations) == 0,
-        "three_plane_isolated": len(violations) == 0,
+        # ok / three_plane_isolated are True only when every plane was actually verified (never from "no violations").
+        "ok": isolation_status == ISOLATION_STATUS_ISOLATED,
+        "three_plane_isolated": isolation_status == ISOLATION_STATUS_ISOLATED,
+        "isolation_status": isolation_status,
+        "no_violations_found": len(violations) == 0,
+        "plane_checks": plane_checks,
+        "linkage_evidence_source": "NONE: Hyperliquid entity links are read only by the Stage 2 C04 arm-time check",
         "paper_shadow_only": PAPER_SHADOW_ONLY,
         "live_order_capable": LIVE_ORDER_CAPABLE,
         "planes": {
@@ -2608,7 +2714,12 @@ def audit_three_plane_isolation(
 
 
 def verify_three_plane_audit_certificate(doc: Mapping[str, Any]) -> Tuple[bool, str]:
-    """Fail-closed SHA-256 and invariant verifier for an ``audit_three_plane_isolation`` certificate."""
+    """Fail-closed SHA-256 and invariant verifier for an ``audit_three_plane_isolation`` certificate.
+
+    ``(True, "ok")`` only when the seal holds, there are no violations, and every plane's checks all PASSED. A clean
+    audit that could not verify a plane returns ``(False, "isolation_not_checked")``; a re-sealed document whose flags
+    claim more than its per-check statuses support returns ``(False, "isolation_claim_unsupported")``.
+    """
     if not isinstance(doc, Mapping) or doc.get("schema") != THREE_PLANE_AUDIT_SCHEMA:
         return False, "invalid_schema"
     digest = doc.get("audit_sha256")
@@ -2617,6 +2728,24 @@ def verify_three_plane_audit_certificate(doc: Mapping[str, Any]) -> Tuple[bool, 
     body = {k: v for k, v in doc.items() if k != "audit_sha256"}
     if _canonical_json_sha256(body) != digest:
         return False, "digest_mismatch"
-    if doc.get("ok") is not True or doc.get("three_plane_isolated") is not True or doc.get("violations"):
+    planes = doc.get("plane_checks")
+    if not isinstance(planes, Mapping) or len(planes) != 3:
+        return False, "invalid_schema"
+    allowed = {CHECK_PASS, CHECK_FAIL, CHECK_NOT_CHECKED}
+    for plane in planes.values():
+        if not isinstance(plane, Mapping) or any(v not in allowed for v in plane.values()):
+            return False, "invalid_schema"
+        checks = {k: v for k, v in plane.items() if k != "status"}
+        if plane.get("status") != _plane_status(checks):
+            return False, "isolation_claim_unsupported"
+    violations = doc.get("violations")
+    derived = _isolation_status(planes, violations if isinstance(violations, list) else ["INVALID_VIOLATIONS"])
+    isolated = derived == ISOLATION_STATUS_ISOLATED
+    if (doc.get("isolation_status") != derived or doc.get("three_plane_isolated") is not isolated
+            or doc.get("ok") is not isolated):
+        return False, "isolation_claim_unsupported"
+    if derived == ISOLATION_STATUS_BREACH:
         return False, "isolation_failed"
+    if derived != ISOLATION_STATUS_ISOLATED:
+        return False, "isolation_not_checked"
     return True, "ok"

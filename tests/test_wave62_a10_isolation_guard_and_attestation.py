@@ -18,7 +18,8 @@ def test_allowlist_accepts_mm_inputs_and_symbol_keyed_maps():
                "ts_ms": 1}], "mark_prices": {"BTC": "100", "ETH": "3000"}, "public_trades": [{"price": "1", "size": "2",
                "aggressor_side": "sell", "ts_ms": 2}], "cloid": "ifx-0"}
     ev = mm.verify_three_plane_isolation(APEX, BUILDER, payload=payload)
-    assert ev["isolated"] is True and ev["input_guard"] == "ALLOWLIST"
+    assert ev["isolated"] is False and ev["input_guard"] == "ALLOWLIST"          # W65 R-101: screened, not certified
+    assert ev["customer_order_inputs"] == 0 and ev["checks"]["payload_key_allowlist"] == "PASS"
 
 
 @pytest.mark.parametrize("payload", [
@@ -39,9 +40,12 @@ def test_denylist_still_wins_with_its_message():
 
 def test_house_mm_verifies_isolation_at_construction():
     house = ia.IntafacedHouseMM()
-    assert house.isolation_evidence["isolated"] is True and house.isolation_evidence["real_addresses_verified"] is False
+    assert house.isolation_evidence["isolated"] is False and house.isolation_evidence["real_addresses_verified"] is False
+    assert house.isolation_evidence["real_addresses_supplied"] is False
     real = ia.IntafacedHouseMM(apex_mm_account=APEX, intafaced_builder_address=BUILDER)
-    assert real.isolation_evidence["real_addresses_verified"] is True
+    # W65 R-101: real addresses are supplied and string-compared, but entity linkage is not read here, so never "verified"
+    assert real.isolation_evidence["real_addresses_supplied"] is True
+    assert real.isolation_evidence["real_addresses_verified"] is False and real.isolation_evidence["status"] == "NOT_CHECKED"
     with pytest.raises(mm.ThreePlaneIsolationError):
         ia.IntafacedHouseMM(apex_mm_account=APEX, intafaced_builder_address=APEX.upper().replace("0X", "0x"))
     with pytest.raises(mm.ThreePlaneIsolationError):
