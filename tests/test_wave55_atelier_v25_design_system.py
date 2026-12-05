@@ -1,8 +1,8 @@
-"""Wave 55 W55-ATELIER (Pure Lane A, shipped v25.0.0; kept current for v26.6.0 / apex-shell-v26-6) — Ground-up Obsidian x Liquid-Glass
+"""Wave 55 W55-ATELIER (Pure Lane A, shipped v25.0.0; kept current for v26.7.0 / apex-shell-v26-7) — Ground-up Obsidian x Liquid-Glass
 Atelier Design System. Wave 56 (tests/test_wave56_liquid_glass_atelier_v26.py) added 12 artworks (30 in all) and swapped five card plates.
 
 Verifies offline (zero network beyond 127.0.0.1, zero live orders, zero Lane B files):
-  1. Lockstep v26.6.0 / apex-shell-v26-6 across version.py, sw.js (all 30 artworks + atelier_os.css + atelier_gallery.js precached),
+  1. Lockstep v26.7.0 / apex-shell-v26-7 across version.py, sw.js (all 30 artworks + atelier_os.css + atelier_gallery.js precached),
      the V2 modules, data.py, EVGA and refresh_live_master_app.py.
   2. All 18 self-hosted `/static/art/*.png` artworks (7 heroes 16:9 + 11 cards 4:3) exist with valid PNG headers and are served
      HTTP 200 `image/png` natively by the real `apex.app.server.App` (no server.py change).
@@ -95,26 +95,26 @@ def _balanced_braces(css: str) -> bool:
     return depth == 0
 
 
-# ------------------------------------------------------------------------------------------ 1. Lockstep v26.6.0 & SHELL
+# ------------------------------------------------------------------------------------------ 1. Lockstep v26.7.0 & SHELL
 def test_lockstep_v25_0_0_and_shell_apex_shell_v25_0_precaches_all_18_artworks():
-    assert V.VERSION == "26.6.0"
-    assert V.SHELL == "apex-shell-v26-6" and V.SHELL != "apex-shell-v26-1-0"
+    assert V.VERSION == "26.7.0"
+    assert V.SHELL == "apex-shell-v26-7" and V.SHELL != "apex-shell-v26-1-0"
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v26-6";' in sw and "apex-shell-v24-0" not in sw and "apex-shell-v25-0" not in sw
+    assert 'const SHELL = "apex-shell-v26-7";' in sw and "apex-shell-v24-0" not in sw and "apex-shell-v25-0" not in sw
     block = re.search(r"const V2_PRECACHE = \[(.*?)\];", sw, re.S).group(1)
     listed_art = re.findall(r'"/static/art/([a-z0-9-]+\.png)"', block)
     assert set(ART_FILES) <= set(listed_art) and len(listed_art) == len(set(listed_art)) == 30          # Wave 56: 18 + 12
     assert '"/v2/atelier_os.css"' in block and '"/v2/atelier_gallery.js"' in block
     for name in ("atelier_gallery.js", "intel_workbench.js"):
-        assert 'const VERSION = "26.6.0";' in (V2 / name).read_text(encoding="utf-8"), name
+        assert 'const VERSION = "26.7.0";' in (V2 / name).read_text(encoding="utf-8"), name
     for name in ("edition_studio.js", "alert_triage.js"):
-        assert 'const VERSION = "26.6.0";' in (V2 / name).read_text(encoding="utf-8"), name
-    assert 'version: "26.6.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
-    assert "v26.6.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
-    assert "v26.6.0" in (V2 / "atelier_os.css").read_text(encoding="utf-8").splitlines()[0]
-    assert D.FRONTIER_ENGINES_V22_1_VERSION == "26.6.0"
-    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.6.0"
-    assert RLM.CONTROL_CENTER_VERSION == "26.6.0"
+        assert 'const VERSION = "26.7.0";' in (V2 / name).read_text(encoding="utf-8"), name
+    assert 'version: "26.7.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert "v26.7.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
+    assert "v26.7.0" in (V2 / "atelier_os.css").read_text(encoding="utf-8").splitlines()[0]
+    assert D.FRONTIER_ENGINES_V22_1_VERSION == "26.7.0"
+    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.7.0"
+    assert RLM.CONTROL_CENTER_VERSION == "26.7.0"
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
@@ -149,7 +149,7 @@ def test_all_18_artworks_exist_and_are_served_http_200_image_png_by_the_real_ser
         for asset, ct in (("/v2/atelier_os.css", "text/css"), ("/v2/atelier_gallery.js", "javascript")):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}{asset}", timeout=5) as resp:
                 assert resp.status == 200 and ct in (resp.headers.get("Content-Type") or "").lower()
-                assert "26.6.0" in resp.read().decode("utf-8")
+                assert "26.7.0" in resp.read().decode("utf-8")
     finally:
         srv.shutdown()
         srv.server_close()
@@ -249,7 +249,7 @@ def test_node_vm_stage_map_firewall_viewer_links_escaping_and_honest_empty_state
     r = subprocess.run([NODE, "-e", _HARNESS, str(V2 / "atelier_gallery.js")], capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert r.returncode == 0, r.stderr
     o = json.loads(r.stdout)
-    assert o["version"] == "26.6.0"
+    assert o["version"] == "26.7.0"
     assert set(ART_FILES) <= {a.rsplit("/", 1)[1] for a in o["art"]} and len(o["art"]) == len(set(o["art"])) == 30
 
     m = o["map"]
@@ -339,7 +339,7 @@ def test_playwright_wave55_matrix_desktop_laptop_mobile_csp_images_overflow(tmp_
                     stub.role = "owner"
                     ctx, page, errors = _ctx(browser, vp, "localStorage.setItem('apex2.edition', JSON.stringify('prime'));" + CSP_RECORDER)
                     _go(page, stub.url, "#/home")
-                    page.wait_for_function("() => document.querySelector('#brand-edition')?.textContent?.includes('v26.6.0')", timeout=20000)
+                    page.wait_for_function("() => document.querySelector('#brand-edition')?.textContent?.includes('v26.7.0')", timeout=20000)
                     seen_art: set[str] = set()
                     for name, route_hash, key in ROUTES:
                         if route_hash != "#/home":
