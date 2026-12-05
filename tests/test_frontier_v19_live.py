@@ -193,7 +193,10 @@ def test_x_apex_view_as_viewer_downgrades_owner_get_and_html(server, root, monke
     code, html_own, _ = _req(server, "/v2/", headers=ck)
     assert code == 200 and b'<meta name="apex-role" content="owner">' in html_own
     code, html_q, _ = _req(server, "/v2/?preview=investor", headers=ck)
-    assert code == 200 and b'<meta name="apex-role" content="viewer">' in html_q
+    # W63 E2 (#620): the owner's own preview renders the OWNER page in preview mode (Exit and HALT stay reachable);
+    # its API reads carry X-APEX-View-As and get the viewer projection, as asserted above.
+    assert code == 200 and b'<meta name="apex-role" content="owner">' in html_q
+    assert b'<meta name="apex-preview" content="investor">' in html_q
     code, html_h, _ = _req(server, "/", headers={**ck, "X-APEX-View-As": "viewer"})
     assert code == 200 and b'<meta name="apex-role" content="viewer">' in html_h
 
@@ -218,12 +221,16 @@ def test_x_apex_view_as_viewer_blocks_post_and_audits(server, root):
         "X-APEX-View-As": "viewer",
         "Content-Type": "application/json",
     }
-    body = {"action": "runner.halt", "params": {"target": "paper", "value": True}}
+    # W63 E2 (#620): lifting a halt (anything but a risk reduction) stays refused from the preview...
+    body = {"action": "runner.halt", "params": {"target": "paper", "value": False}}
     code, out, _ = _req(server, "/api/control", "POST", body, hdr)
     assert code == 403
     payload = json.loads(out)
     assert payload == {"ok": False, "error": "Investor preview mode is read-only."}
     assert not (D.EXEC / "paper" / "HALT").exists()
+    # ...while HALT itself is never blocked by the preview
+    code, _, _ = _req(server, "/api/control", "POST", {"action": "runner.halt", "params": {"target": "paper", "value": True}}, hdr)
+    assert code != 403
 
     code_sd, out_sd, _ = _req(server, "/api/shutdown", "POST", {}, hdr)
     assert code_sd == 403
