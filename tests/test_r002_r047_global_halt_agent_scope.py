@@ -52,6 +52,19 @@ def test_global_halt_before_the_first_pass_opens_nothing(world, monkeypatch):
     assert not any(i["ok"] for i in M.readiness(post=world.post, save=False)["items"] if i["key"] == "halt")
 
 
+def test_global_halt_is_named_in_readiness_and_told_once(world, monkeypatch):
+    """#665 review P2: the readiness line says which file holds the loop and how to lift it; the owner is told once, not every pass."""
+    _armed(world, monkeypatch)
+    _global_halt()
+    told = []
+    monkeypatch.setattr(M, "_alert", lambda msg: told.append(msg) or True)
+    for _ in range(3):
+        M.one_pass(env=env_ok(), post=world.post)
+    assert sum("GLOBAL_HALT" in m for m in told) == 1, told
+    halt = [i for i in M.readiness(post=world.post, save=False)["items"] if i["key"] == "halt"][0]
+    assert not halt["ok"] and "state/paper/GLOBAL_HALT" in str(halt.get("detail", halt))
+
+
 def test_global_halt_keeps_the_limits_and_a_flatten_still_closes_with_the_stops_resting(world, monkeypatch):
     _armed(world, monkeypatch, stops=True)
     M.one_pass(env=env_ok(), post=world.post)

@@ -1621,7 +1621,10 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = INFO_POST, cf
     items.append(_item("armed", a is not None and not away, "Armed by the owner", (f"since {a['at']}" + (f" on {a['host']}" if a.get("host") else "")
                        + (f". That is not this machine ({host_id()}): the loop here does not run on it. Disarm, then arm here if this machine is to trade" if away else ""))
                        if a else f"type {arm_phrase(cfg)} once everything above is green"))
-    items.append(_item("halt", not halt_in_place() and not FLATTEN.exists(), "No HALT or FLATTEN", "HALT or FLATTEN is in place" if halt_in_place() or FLATTEN.exists() else ""))
+    gh = _flag_present(GLOBAL_HALT)
+    items.append(_item("halt", not halt_in_place() and not FLATTEN.exists(), "No HALT or FLATTEN",
+                       ("GLOBAL_HALT (the phone / fleet kill) is in place: delete state/paper/GLOBAL_HALT on this host to lift it" if gh
+                        else "HALT or FLATTEN is in place" if halt_in_place() or FLATTEN.exists() else "")))
     hp = host_problem()
     items.append(_item("host", hp is None, "This machine has a name of its own", hp or f"{host_id()}: its orders and stops carry this name"))
     stops_ok = xs.switched_on(cfg)
@@ -3355,6 +3358,9 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         if not _load(TOLD).get("risk_unreadable", "").startswith("restored"):
             _tell_once("risk_unreadable", "", "")
     halted, flat = halt_in_place(), FLATTEN.exists()
+    # #665 review: the fleet's GLOBAL_HALT now holds this loop too; say so once, so the owner knows why Stage 2 stopped opening
+    _tell_once("global_halt", "1" if _flag_present(GLOBAL_HALT) else "", "APEX mainnet: the fleet's GLOBAL_HALT (phone / fleet kill) is in "
+               "place, so the funded loop opens nothing; FLATTEN, the limits and stops still act. Delete state/paper/GLOBAL_HALT on this host to lift it.")
     closing = flat or (bool(tripped) and tripped != RISK_UNREADABLE)
     if close_only_reason and not keep_armed and not (flat if cap_mismatch_reason and not hard_close_reason else (closing or would_trip_pre)):
         return _disarm_with_stops(close_only_short, close_only_reason)
