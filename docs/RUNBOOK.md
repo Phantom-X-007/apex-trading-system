@@ -34,6 +34,9 @@ Words used here:
    - `Disk free: ... GB`: more than 50 GB is comfortable; the recorder stops at 20.
    - `Outside heartbeat: set`: something outside the PC notices when the PC itself stops.
 4. If you run real money: the Go live page shows the loop **armed** and its last check within 5 minutes, and your positions on Hyperliquid look as expected.
+5. **Weekly, if any Stage 1 bot is armed: sweep profits from hot wallets.** Proceeds that land on a hot key (Felix liquidation rewards,
+   Solana proceeds) stay there; nothing moves them. Move everything above each wallet's gas floor to the cold treasury, and do it sooner
+   when a hot balance passes about 3× its floor (deploy/README_VPS_FLEET.md, "Keys, executors and sweeps").
 
 ## 3. What an alert means, and what to do
 
@@ -44,11 +47,11 @@ Most of them repeat hourly until fixed. **The first group is the only urgent one
 
 | Alert says | What it means | What to do |
 |---|---|---|
-| `APEX MAINNET LOOP IS QUIET` | The real-money loop is armed but has not checked its limits for 12 minutes: it crashed, or the PC restarted or lost its internet. Positions are open with nothing watching them. | Open Hyperliquid on your phone and look at the positions. If the PC restarted: sign in and double-click `APEX Mainnet.bat` (section 4). If you cannot reach the PC soon, close the positions on Hyperliquid yourself. |
+| `APEX MAINNET LOOP IS QUIET` | The real-money loop is armed but has not checked its limits for 12 minutes: it crashed, or the PC restarted or lost its internet. Positions are open with nothing watching them. A loop that comes back (a server restarts it by itself; on the PC when the internet returns) trades back toward its targets. | Open Hyperliquid on your phone and look at the positions. **First stop the loop from trading:** press FLATTEN (or HALT) on Go live (the phone bot's `/halt` does not reach this loop yet: use the app), or, if you cannot reach the app, revoke the APEX API wallet from another machine (next section, step 1). **Then confirm it took:** Go live shows "FLATTEN acknowledgement: flattened" or "HALT acknowledgement: acknowledged" (a revoked wallet shows as gone under More -> API on Hyperliquid). **Only then** close by hand on Hyperliquid whatever is still open. If the PC restarted: sign in and double-click `APEX Mainnet.bat` (section 4). |
 | `APEX has stopped reporting` | The PC (or its watcher) went silent while mainnet is armed: power, internet or a crash. | As above: look at Hyperliquid first, then the PC. |
 | `APEX MAINNET DISARMED: ...` | The loop disarmed itself for the reason given (a failed readiness check, an expired API wallet...). Nothing manages the account now. | Open Hyperliquid and check positions. Read the reason in the app's Go live page before arming again. |
 | `APEX MAINNET: a limit tripped` | A loss limit was hit. The loop is closing everything and keeps the book flat. | Nothing urgent: this is the protection working. Restarting after a trip is a decision, not a fix. |
-| `APEX mainnet: ... failed order(s)` / `the flatten left ... open` | Some orders did not go through. The loop retries. | Look at the positions on Hyperliquid. If it repeats for more than an hour, close what is left there by hand. |
+| `APEX mainnet: ... failed order(s)` / `the flatten left ... open` | Some orders did not go through. The loop retries. | Look at the positions on Hyperliquid. If it repeats for more than an hour: press FLATTEN on Go live first (unless it is already set) so the loop stops trading toward its targets, and only then close what is left there by hand. |
 | `APEX MAINNET IS NOT RUNNING HERE: it was armed on ...` | The arming belongs to another machine (for example the server). This PC will not trade it. | Expected after a move. Arm only on the machine that should trade. |
 | `APEX mainnet is holding (...)` | It cannot read the account or the market for a while; stops still run where they can, nothing new is traded. | Usually Hyperliquid or the internet. If it lasts over an hour, look at the account. |
 
@@ -106,7 +109,13 @@ paper passes (at their next hour), the Control Center and the clock sync. You ne
 keepalive (startup + 2 minutes, then every 15) starts your launcher `state\mainnet\run.ps1` hidden whenever mainnet is armed on this PC and
 its loop is not running: after a reboot, a crash or a closed window. A loop started that way writes HALT first and tells your phone
 ("MAINNET LOOP RESTARTED ... under HALT"): the 10 % and 3 % limits, FLATTEN and the exchange stops run, nothing new opens until you lift
-HALT in the app. To stop the loop for good, disarm (closing its window is no longer enough). Its output goes to `logs\mainnet_loop.log`.
+HALT in the app. To stop the loop for good, disarm (closing its window is no longer enough), but only once the account is flat. Its
+output goes to `logs\mainnet_loop.log`.
+
+**Disarm with positions open stops the limits (audit R-044).** A disarmed loop no longer checks the 10 % drawdown or the 3 % day-loss
+limit, so open positions are left with only the exchange stops, if any. With positions open, use HALT (nothing new opens; the limits,
+FLATTEN and the exchange stops keep running) or FLATTEN (closes everything and keeps the book flat) instead. Disarm only after Go live
+shows the account flat. Disarm stays your last-resort stop if the loop itself misbehaves.
 Off (the default): as described above.
 
 **The BIOS setting (once per PC).** Windows cannot switch the PC on after a power cut; the PC's own firmware can. Restart the PC and
