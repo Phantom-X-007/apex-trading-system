@@ -19,7 +19,7 @@ from tests.test_wave52_deribit_mt5_pred_transports import (ENV, FakeHttp, KALSHI
 
 def record(venue="polymarket", **over):
     rec = {"schema": T.COUNSEL_RECORD_SCHEMA, "venue": venue, "entity": "APEX test entity", "jurisdiction": "SG",
-           "counsel": "Fixture Counsel LLP", "opinion_date": "2026-07-01", "expiry_date": "2027-07-01", "eligible": True}
+           "counsel": "Test Counsel LLP", "opinion_date": "2026-07-01", "expiry_date": "2027-07-01", "eligible": True}
     rec.update(over)
     rec.setdefault("record_sha256", T.counsel_record_sha256(rec))
     return rec

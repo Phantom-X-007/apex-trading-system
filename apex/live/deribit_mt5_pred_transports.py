@@ -478,7 +478,14 @@ def _is_link(p: Path) -> bool:
         st = os.lstat(p)
     except (OSError, ValueError):
         return False
-    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", None) == stat.IO_REPARSE_TAG_MOUNT_POINT
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", None) == _mount_point_tag()
+
+
+def _mount_point_tag() -> int:
+    """Windows-only stat constant (0xA0000003, winnt.h). Read per call with a fallback (R-020): the bare attribute raised
+    AttributeError on Linux, crashing every Polymarket / MT5 file access there; a Linux stat has no st_reparse_tag, so the
+    comparison is simply False and S_ISLNK still refuses symlinks."""
+    return getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
 
 
 def _refuse_link(*paths: Path) -> None:
@@ -860,6 +867,9 @@ KNOWN_FIXTURE_COUNSEL_PINS = frozenset({
     "7b323d996a0d3454cbdcbeacb39e37b7ce6ffb47b5f699bb09800d658f879443",     # latency_bench polymarket
     "0e18f510a60fbc4a924d7c9d4b8db34a77d2b82b90ec8361e84062b478bdfc66",     # latency_bench kalshi
 })
+# N-008: the bench mints a fresh-token record whose pin is never on the list above, so the text is checked too: a record whose
+# counsel or entity contains one of these words (case-insensitive) is COUNSEL_RECORD_FIXTURE_REFUSED.
+COUNSEL_FIXTURE_WORDS = ("bench", "fixture")
 _REPO_TESTS_DIR = Path(__file__).resolve().parents[2] / "tests"
 _ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _COUNTRY_RE = re.compile(r"[A-Z]{2}")
@@ -903,6 +913,8 @@ def load_counsel_record(venue: str, env: Mapping[str, str], today: date) -> Dict
     if any(not isinstance(doc[k], str) or not doc[k].strip() or _has_ctl(doc[k]) for k in texts) \
             or not _COUNTRY_RE.fullmatch(doc["jurisdiction"]) or type(doc["eligible"]) is not bool:
         raise TransportBlocked("COUNSEL_RECORD_SCHEMA_INVALID")
+    if any(word in doc[k].casefold() for k in ("counsel", "entity") for word in COUNSEL_FIXTURE_WORDS):
+        raise TransportBlocked("COUNSEL_RECORD_FIXTURE_REFUSED")    # N-008: a bench / test record is never a live opinion
     try:
         if not (_ISO_DATE_RE.fullmatch(doc["opinion_date"]) and _ISO_DATE_RE.fullmatch(doc["expiry_date"])):
             raise ValueError
