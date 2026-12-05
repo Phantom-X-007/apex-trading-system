@@ -64,9 +64,13 @@ def test_send_path_is_one_fsync_no_rewrite_and_no_reread(tmp_path, monkeypatch):
     assert t.send(pm_open(cloid="apx" + "0" * 29))["accepted"] is True        # first send creates the journal (+ dir fsync on POSIX)
     calls = {"fsync": 0, "write_durable": 0, "disk": 0}
     real_fsync, real_wd, real_disk = os.fsync, fsutil.write_durable, T.PolymarketClobTransport._index_disk
+    me = threading.get_ident()
 
     def fsync(fd):
-        calls["fsync"] += 1
+        # count this test's own sends only: os.fsync is patched process-wide, and a background thread left by an earlier test in
+        # the same worker (e.g. a durable alert outbox flush) made this flaky on the Linux gate (W66)
+        if threading.get_ident() == me:
+            calls["fsync"] += 1
         return real_fsync(fd)
 
     def wd(*a, **k):
