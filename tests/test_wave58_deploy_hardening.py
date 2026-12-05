@@ -415,6 +415,8 @@ def test_compose_fleet_healthcheck_parses_the_real_supervisor_health_json(tmp_pa
                                   env={**os.environ, "APEX_FLEET_METRICS_PORT": str(port_)})
 
         for label, snap, want in SCENARIOS:
+            # SCENARIOS are built at import; under a long parallel run their heartbeat is minutes old by now (Linux CI, W65 #637)
+            snap = {**snap, "supervisor": {**snap["supervisor"], "heartbeat_ms": int(time.time() * 1000)}}
             scenario.write_text(json.dumps(snap), encoding="utf-8")
             status.write_text(json.dumps(snap), encoding="utf-8")
             r = probe()

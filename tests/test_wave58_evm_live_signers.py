@@ -59,7 +59,7 @@ def test_bot_node_suites_pass_including_live_signer_suites(folder: str) -> None:
     files = _suite_files(folder)
     assert any("wave58" in Path(f).name and "live" in Path(f).name for f in files), f"{folder} lacks its wave58 live-signer suite"
     proc = subprocess.run(
-        [NODE, "--test", *files], cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8",
+        [NODE, "--test", "--test-reporter=tap", *files], cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8",
         env=_clean_env({}), timeout=900, check=False,
     )
     tail = (proc.stdout or "")[-4000:] + (proc.stderr or "")[-2000:]

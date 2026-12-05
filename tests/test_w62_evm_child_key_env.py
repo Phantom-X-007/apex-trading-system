@@ -33,7 +33,7 @@ def test_evm_policies_admit_no_shared_key_namespace() -> None:
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
 def test_node_evm_child_key_env_suite() -> None:
-    proc = subprocess.run([NODE, "--test", str(ROOT / "tests/node/w62_evm_child_key_env.test.mjs")],
+    proc = subprocess.run([NODE, "--test", "--test-reporter=tap", str(ROOT / "tests/node/w62_evm_child_key_env.test.mjs")],
                           cwd=ROOT, env=_clean_env(), capture_output=True, text=True, timeout=300, check=False)
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0, out[-4000:]
