@@ -86,6 +86,10 @@ INVARIANTS
      and halt latch only for a reduction it PROVES from the signed bytes (relay I9, W62 C1), so the executor refuses to boot
      (ExecutorConfigError) unless its relay proves the repay / withdraw / LP-unwind shapes for every pool and position manager
      the executor is configured with (the rail's contract_allowlist, else the relay's own reduction_targets).
+     W65 N-006: the shape proof is necessary, not sufficient. Under HALT / disarmed the relay delivers repay and LP-exit steps from the
+     bytes alone; a WITHDRAW / withdrawCollateral step (and any owner-allowlisted extra) goes out only when the relay's own-RPC
+     health_reader reads NO debt on that position. With debt open it is refused (BLOCKED HALTED / NOT_ARMED,
+     reduction_health_unproven): REPAY first, withdraw after the debt is gone.
 
 FAILURE MODES
   crash mid-workflow   every leg's id is deterministic (rail cloid from cycle + tag; Stage 7 cloid from intent_key): the next pass rebuilds
