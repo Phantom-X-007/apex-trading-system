@@ -425,7 +425,7 @@ def test_a_failed_heartbeat_stamp_is_reported_not_silent(tmp_path, owner_key, mo
     real_utime = os.utime
 
     def ro(path, *args, **kw):
-        if str(path).endswith(".lock"):
+        if isinstance(path, int) or str(path).endswith(".lock"):    # the stamp goes through the lock's handle where FD_UTIME
             raise OSError(errno.EROFS, "read-only file system")
         return real_utime(path, *args, **kw)
 

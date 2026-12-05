@@ -60,16 +60,28 @@ Failure modes
   lock lost  every heartbeat first reads the lock back (reads work on a full disk): a lock that is gone or carries another
              runner's token (or, unparseable, is another file: executor.lock_ident, which an inode number reused by ext4 does not
              fool) means a second runner took the state folder over. This one sends
-             nothing more and exits (LockLost, ALERT LOCK LOST); it never writes that runner's journal or status.
+             nothing more and exits (LockLost, ALERT LOCK LOST); it never writes that runner's journal or status. Nothing restarts
+             it, so the loss, and every state fault that concerns the lock (a heartbeat or stamp the volume refused), also goes to the
+             owner's phone (phone_alert, wired by the CLI): once per loss or fault episode, from a background thread started after
+             the stop is already in force, so the alert never blocks or delays it.
+  stamp race the heartbeat stamp opens the lock once, proves it is this runner's on that handle (its token in the bytes read there,
+             or executor.lock_ident of os.fstat equal to the recorded one) and stamps the same handle (os.utime(fd) where
+             os.supports_fd has it: POSIX). A takeover between the check and the stamp then stamps at most this runner's own
+             unlinked file, never the new holder's, and the next check reports LockLost. Windows has no descriptor utime: the stamp
+             goes by path while the checked handle is held open; Python opens it without FILE_SHARE_DELETE, so a takeover's unlink or
+             replace of that file is refused until the handle closes. The residual window (a rename onto the path by a writer that
+             ignores the share mode) is documented, not closed by construction.
 """
 from __future__ import annotations
 
 import argparse
 import datetime as _dt
 import errno
+import hashlib
 import json
 import os
 import sys
+import threading
 import time
 from dataclasses import asdict, dataclass, replace
 from decimal import ROUND_FLOOR, Decimal
@@ -118,6 +130,34 @@ BACKLOG_DROPPABLE_MAX = 500
 BOOT_DEFAULT_STEP = Decimal("1e-8")             # the boot check's tolerance when a venue's lot step cannot be read
 REDACTED = "[REDACTED]"
 _MIN_SECRET_LEN = 6
+LOCK_FAULT_PREFIX = "state lock"                # _state_fault places that concern the lock: they reach the phone too
+FD_UTIME = os.utime in os.supports_fd           # stamp through the checked handle (POSIX); False on Windows: by path, handle held
+AlertFn = Callable[[str, str], Any]             # (text, notice id) -> anything; must not need the caller to wait
+
+
+def phone_alert(text: str, nid: str) -> bool:
+    """The repo's real-money phone path, not a new one: mainnet's durable outbox (apex.live.mainnet.notice, deduplicated by id while it
+    waits, retried by every mainnet pass and by the hourly hl_status.alert -> _flush_mainnet_outbox), then one immediate flush through
+    hl_status.popup (ntfy, with alert_config.ntfy_headers' access token). When the outbox cannot be written: one direct strict popup.
+    Both modules are already in tests/test_live_reachability.py's live graph (apex/live/mainnet.py is an entry point and imports
+    hl_status.popup), so this adds no module to it. Never raises, prints nothing: the topic URL and its token never pass through here."""
+    try:
+        from apex.live import mainnet
+        queued = bool(mainnet.notice(text, nid))
+    except Exception:
+        queued = False
+    if queued:
+        try:
+            mainnet.flush_outbox()
+        except Exception:
+            pass
+        return True
+    try:
+        from apex.hl_status import popup
+        popup(text, strict=True)
+        return True
+    except Exception:
+        return False
 
 
 # ------------------------------------------------------------------------------------------------ posture
@@ -393,22 +433,62 @@ class _RunnerLock(X.StateLock):
             if self.runner is None or not journal_fault(e) or not self.path.exists():
                 raise
             self.held = True                               # the O_EXCL directory entry is ours; only its heartbeat bytes are missing
+            # a partial write moved the mtime after acquire() recorded the identity: re-read it, or our own fresh lock reads as
+            # "another runner's" (#655 review P2). Safe: an O_EXCL lock younger than lock_stale_ms cannot have been taken over.
+            self.ident = X.lock_ident(os.stat(self.path))
             self.stamp()
             self.runner._state_fault("state lock", e)
 
     def stamp(self) -> None:
         """As X.StateLock.stamp, but a stamp that fails (EROFS, EACCES) is reported, never silent (#651 review): an unstamped heartbeat
-        goes stale while this runner trades, so another start could take the book over."""
+        goes stale while this runner trades, so another start could take the book over. And it never stamps another runner's lock
+        (module docstring, stamp race): one handle is opened, proven this runner's (_mine_fd) and stamped (os.utime(fd) where FD_UTIME,
+        else by path while that handle is held). A lock gone or not ours at that handle is a lock loss (LockLost), never a stamp."""
         try:
-            ns = int(self.wall_ms()) * 1_000_000
-            os.utime(self.path, ns=(ns, ns))
-            self.ident = X.lock_ident(os.stat(self.path))
+            fd = os.open(str(self.path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        except FileNotFoundError:
+            self._lost("gone")
         except OSError as e:
-            if self.runner is not None:
-                self.runner._state_fault("state lock stamp", e)
+            self._stamp_fault(e)
             return
+        try:
+            if not self._mine_fd(fd):
+                self._lost("other")
+            ns = int(self.wall_ms()) * 1_000_000
+            os.utime(fd if FD_UTIME else self.path, ns=(ns, ns))
+            self.ident = X.lock_ident(os.fstat(fd))      # the stamped file's own identity, read on the stamped handle
+        except OSError as e:
+            self._stamp_fault(e)
+            return
+        finally:
+            os.close(fd)
         if self.runner is not None:
             self.runner._state_ok("state lock stamp")
+
+    def _stamp_fault(self, e: OSError) -> None:
+        if self.runner is not None:
+            self.runner._state_fault("state lock stamp", e)
+
+    def _mine_fd(self, fd: int) -> bool:
+        """owner() == "mine", judged on one open handle: this runner's token in the bytes read through it, or (no token readable) the
+        handle's file is the very one this runner created, wrote or stamped (X.lock_ident)."""
+        st = os.fstat(fd)
+        try:
+            doc = json.loads(os.read(fd, 1 << 16).decode("utf-8"))
+            tok = doc.get("token") if isinstance(doc, dict) else None
+        except (OSError, ValueError):
+            tok = None
+        if tok is not None:
+            return tok == self.token
+        return self.ident is not None and X.lock_ident(st) == self.ident
+
+    def _lost(self, who: str) -> None:
+        """This runner no longer holds the lock: never touch (or later unlink) the other runner's, alert, and raise LockLost."""
+        self.held = False
+        why = f"state lock {self.path} {'is gone' if who == 'gone' else 'is held by another runner'}"
+        if self.runner is not None:
+            self.runner._lock_lost(why)
+        raise LockLost(why)
 
     def owner(self) -> str:
         """"mine", "gone" or "other". Mine only on proof: our token in the file, or (bytes unreadable or unparseable) the very file this
@@ -435,11 +515,7 @@ class _RunnerLock(X.StateLock):
             return
         who = self.owner()
         if who != "mine":
-            self.held = False                              # never release (unlink) the other runner's lock
-            why = f"state lock {self.path} {'is gone' if who == 'gone' else 'is held by another runner'}"
-            if self.runner is not None:
-                self.runner._lock_lost(why)
-            raise LockLost(why)
+            self._lost(who)                                # never release (unlink) the other runner's lock
 
     def beat(self) -> None:
         if not self.held:
@@ -499,8 +575,12 @@ class CarryLiveRunner:
                  wall_ms: Callable[[], int], mono_ms: Callable[[], int], sleep: Callable[[float], None],
                  cfg: Optional[E.Config] = None, rc: Optional[X.RunConfig] = None, env: Optional[Mapping[str, str]] = None,
                  status_path: Optional[Path] = None, global_halt_paths: Optional[Sequence[Path]] = None,
-                 books: Optional[W.BookCache] = None, grant_fn: Optional[GrantFn] = None, log: Callable[[str], None] = print):
+                 books: Optional[W.BookCache] = None, grant_fn: Optional[GrantFn] = None, log: Callable[[str], None] = print,
+                 alert: Optional[AlertFn] = None):
         self.mode = mode
+        self.alert = alert                               # phone_alert from the CLI; None (library, tests): the log line only
+        self._alert_seq = 0
+        self._alert_threads: List[threading.Thread] = []
         self.dir = Path(state_dir)
         self.env: Mapping[str, str] = dict(os.environ if env is None else env)
         self.wall_ms, self.mono_ms, self.sleep, self.log = wall_ms, mono_ms, sleep, log
@@ -629,15 +709,49 @@ class CarryLiveRunner:
         if where not in self._faulted:
             self._faulted.add(where)
             self.log(f"[carry-live] {where} write failed ({type(e).__name__} {e.errno}); the run goes on")
+            if where.startswith(LOCK_FAULT_PREFIX):        # once per episode, like the log line
+                self._phone(f"carry_exec ({self.mode}) ALERT {where} write failed ({type(e).__name__} {e.errno}) on {self.dir}: "
+                            "its heartbeat may go stale while this runner trades, so another start could take the book over. "
+                            "The run goes on; free the volume or fix its permissions.")
 
     def _state_ok(self, where: str) -> None:
         self._faulted.discard(where)
 
     def _lock_lost(self, why: str) -> None:
         if self.lock_lost is None:
-            self.lock_lost = why
+            self.lock_lost = why                           # the stop is in force before anything else here
             self.log(f"[carry-live] ALERT LOCK LOST ({why}): another runner owns this state folder; this one sends nothing more and "
                      "exits without writing its journal or status")
+            self._phone(f"carry_exec ({self.mode}) ALERT LOCK LOST ({why}): this runner stopped and nothing restarts it. If no "
+                        "other runner is alive on this state folder the book has no manager: check it and restart the right one.")
+
+    def _phone(self, text: str) -> None:
+        """text to the owner's phone through self.alert, on a background (non-daemon: the process waits for it at exit) thread, so the
+        caller never waits on the network. Secrets scrubbed; a failure is logged by type only. No alert wired: the log line only."""
+        if self.alert is None:
+            return
+        alert, log = self.alert, self.log
+
+        def send(text: str, nid: str) -> None:
+            try:
+                alert(text, nid)
+            except Exception as e:
+                log(f"[carry-live] phone alert failed: {type(e).__name__}")
+        try:                                               # nothing here may replace the caller's LockLost
+            self._alert_seq += 1
+            seed = f"{self.dir}|{os.getpid()}|{id(self)}|{self.wall_ms()}|{self._alert_seq}"     # unique per alert, no lock token
+            nid = "carry_exec:" + hashlib.sha256(seed.encode()).hexdigest()[:16]
+            t = threading.Thread(target=send, args=(scrub(text, secret_values(self.env))[0], nid), name="carry-live-alert",
+                                 daemon=False)
+            t.start()
+            self._alert_threads.append(t)
+        except Exception as e:                             # no thread: the log line stands; the stop is never blocked
+            self.log(f"[carry-live] phone alert not started: {type(e).__name__}")
+
+    def wait_alerts(self, timeout_s: float = 30.0) -> None:
+        """Joins the alert threads started so far (tests; a caller that wants them out before it exits)."""
+        for t in list(self._alert_threads):
+            t.join(timeout_s)
 
     # -- lifecycle
     def start(self) -> None:
@@ -869,7 +983,7 @@ def _network_runner(mode: str, a: argparse.Namespace, state: Path, status: Path,
         rc = replace(rc, coins=tuple(sorted(set(rc.coins) | set(tg))))
     tfn = X.fixed_targets(tg) if tg else (lambda w: X.carry_targets(X.CARRY_STATE, w, rc))
     return CarryLiveRunner(mode, state, bn=bn, hl=hl, targets_fn=tfn, wall_ms=wall, mono_ms=lambda: int(time.monotonic() * 1000),
-                           sleep=time.sleep, cfg=cfg, rc=rc, env=env, status_path=status, global_halt_paths=halts)
+                           sleep=time.sleep, cfg=cfg, rc=rc, env=env, status_path=status, global_halt_paths=halts, alert=phone_alert)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
