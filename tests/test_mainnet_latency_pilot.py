@@ -101,7 +101,7 @@ def outcome(fn):
 
 
 SIDE_SETS = [(), ("userAbstraction",), ("spotClearinghouseState",), ("builder",), ("extraAgents",),
-             ("spotClearinghouseState", "extraAgents"), ("builder", "extraAgents", "spotClearinghouseState"), ("clearinghouseState",)]
+             ("spotClearinghouseState", "extraAgents"), ("builder", "extraAgents", "spotClearinghouseState"), ("clearinghouseState",), ("subAccounts",)]
 
 
 @pytest.mark.parametrize("partial", [False, True])
@@ -129,7 +129,7 @@ def test_account_read_order_of_reads_before_the_change_is_what_lazy_scheduling_r
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(M, "_read_pool", lambda: LazyPool())
         M.account_read(ADDR, failing_post(fake_post(), (), log))
-    assert log == ["clearinghouseState", "userAbstraction", "spotClearinghouseState", "builder", "extraAgents"]
+    assert log == ["clearinghouseState", "userAbstraction", "spotClearinghouseState", "builder", "extraAgents", "subAccounts"]       # R-047: read last, never raised
 
 
 def test_account_read_missing_account_value_still_raises_the_same_error():

@@ -9,8 +9,9 @@ What it is
   - hedge: off by default. The HYPE spot-and-short sleeve (MainnetSpot, docs/design/mainnet_spot_leg.md) runs only on a unified account,
     with oms_switches.MAINNET_SPOT_HEDGE on and a hedge_share in config.json: spot bought first, the short never past the spot held.
   Its own limits: a 10 % drawdown from peak or a 3 % day flattens the book and holds it flat until the owner resets risk.json (owner,
-  2026-11-16). Both are checked on the capped book and on the account's own value (limit_equity), so a withdrawal reads as a loss:
-  reset risk.json after moving money out. The venue refuses any order that would take real margin use past MARGIN_MAX.
+  2026-11-16). Both are checked on the capped book and on the account's own value (limit_equity). A deposit or withdrawal in the
+  account's ledger is taken out of the peak and the day's start (oms_switches.TRANSFER_ADJUST, _adjust_risk_for_transfers), so
+  sweeping profits out does not read as a loss; with that switch off it does, and risk.json is reset by hand after moving money out. The venue refuses any order that would take real margin use past MARGIN_MAX.
 
 Keys
   An API wallet (agent) the owner creates on app.hyperliquid.xyz and approves for the account. An agent can place and cancel orders and
@@ -65,7 +66,10 @@ BOOK = STATE / "book"
 CONFIG = STATE / "config.json"
 ARMED = STATE / "ARMED"
 HALT = STATE / "HALT"
-FLATTEN = BOOK / "FLATTEN"                       # hl_core_exec.cycle's own operator flatten: closes everything and holds it flat
+# R-002 (audit 2026-12-05, CEIL-5): the fleet-wide phone kill (apex.telegram_killswitch_bot "/halt all") writes this file; the loop reads
+# it as its own HALT (halt_in_place). Relative to the working directory, as STATE is; deploy/compose.yml mounts ../state into mainnet.
+GLOBAL_HALT = Path("state/paper/GLOBAL_HALT")
+FLATTEN = BOOK / "FLATTEN"                      # hl_core_exec.cycle's own operator flatten: closes everything and holds it flat
 LAUNCHER = STATE / "run.ps1"                     # the owner's; its content is never read here
 SERVER_KEY = STATE / "server_key.json"           # on a server, where there is no launcher: deploy/mainnet_start.py's record that the key check passed. No key in it
 DRY = STATE / "dry_run.json"
@@ -110,7 +114,10 @@ DEFAULTS = {"cap_usd": DEFAULT_CAP_USD, "max_dd": 0.10, "max_day": 0.03, "runner
             # fails (arming is refused, and an armed loop goes close-only with its stops kept: policy_keys) when the account or the API
             # wallet is one of them, or when the list is not a list of 0x addresses. allow_non_unified_mode: APEX trades a unified account
             # only; a standard ("default") or "disabled" mode fails readiness the same way unless the owner sets this to the JSON value true.
-            "forbidden_addresses": [], "allow_non_unified_mode": False}
+            "forbidden_addresses": [], "allow_non_unified_mode": False,
+            # R-047 (CEIL-1), set by hand like forbidden_addresses: the master's sub-accounts the owner accepts the API wallet can also trade.
+            # Empty: any sub-account fails readiness (agent_scope), as does any API wallet on the account other than agent_address.
+            "allowed_sub_accounts": []}
 SWITCHES =("info_retry", "flatten_keeps_stops", "exch_stop_trail", "arm_signed", "mainnet_batch_orders", "carry_sameday", "pilot_renorm")
 # The HYPE spot leg (docs/design/mainnet_spot_leg.md). config.json hedge_share is the owner's share of the book for it, set by hand (never by
 # set_config); spot HYPE is not collateral on a unified account, so each buy leaves the account at most HEDGE_BUILD_MARGIN margin use after its
@@ -464,6 +471,24 @@ ARM_SIGNED_ALWAYS = True
 
 def arm_signature_required(cfg: Optional[dict] = None) -> bool:
     return ARM_SIGNED_ALWAYS or switch_on("arm_signed", cfg)
+
+
+def _flag_present(p: Path) -> bool:
+    """A kill flag is there unless the OS says it is not: a path that cannot be looked at (a permission error, a broken mount) counts as
+    present, so an entry fails closed. Only "no such file" or "not a folder" reads as absent."""
+    try:
+        os.stat(p)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
+def halt_in_place() -> bool:
+    """Every HALT check the loop makes: this loop's own state/mainnet/HALT, or the fleet-wide state/paper/GLOBAL_HALT (R-002). Either one:
+    nothing new opens; the limits, a trip's or a FLATTEN's closes and the reductions still act, and the stops resting stay. Never raises."""
+    return _flag_present(HALT) or _flag_present(GLOBAL_HALT)
 
 
 def armed(path: Path = ARMED) -> Optional[dict]:
@@ -877,7 +902,7 @@ def liq_near(liq: Dict[str, dict], warn: float = LIQ_WARN) -> List[str]:
 # need the first now go at once on ACCOUNT_READ_WORKERS kept threads (each keeps its own connection through http_keepalive) while this
 # thread makes the first. Every answer, and every error, is taken in the order the reads were made before, so what is raised, what is named
 # "unread" and what is returned are the same.
-ACCOUNT_READ_WORKERS = 4
+ACCOUNT_READ_WORKERS = 5
 _READ_POOL: List[ThreadPoolExecutor] = []
 _READ_POOL_LOCK = threading.Lock()
 
@@ -923,7 +948,8 @@ def account_read(address: str, post: Callable = INFO_POST) -> dict:
     partial = sw.PARTIAL_ACCOUNT_READ
     unread: List[str] = []
     bodies = {"mode": {"type": "userAbstraction", "user": address}, "spot": {"type": "spotClearinghouseState", "user": address},
-              "builder_dex": {"type": "clearinghouseState", "user": address, "dex": BUILDER_DEX}, "agents": {"type": "extraAgents", "user": address}}
+              "builder_dex": {"type": "clearinghouseState", "user": address, "dex": BUILDER_DEX}, "agents": {"type": "extraAgents", "user": address},
+              "sub_accounts": {"type": "subAccounts", "user": address}}
     pool = _read_pool()
     ahead = {k: pool.submit(info, b, post) for k, b in bodies.items()}
 
@@ -996,7 +1022,9 @@ def account_read(address: str, post: Callable = INFO_POST) -> dict:
     out = {"equity": _dec_to_float(equity_d, "equity"), "margin_used": _dec_to_float(used_d, "margin_used"),
            "positions": pos, "liq": liq, "mode": mode, "spot_usdc": _dec_to_float(usdc_d, "spot_usdc"),
            "spot_hype": _dec_to_float(hype_d, "spot_hype"),
-           "agents": [str(a.get("address", "")).lower() for a in agents if isinstance(a, dict)], "agent_valid_until": until}
+           "agents": [str(a.get("address", "")).lower() for a in agents if isinstance(a, dict)], "agent_valid_until": until,
+           "sub_accounts": _address_list(lambda: got("sub_accounts"), "subAccountUser"),
+           "agents_read": None if "agents" in unread else _address_list(lambda: agents, "address")}
     if partial:
         if "spot" in unread:
             out["spot_usdc"] = out["spot_hype"] = None      # not read is not $0
@@ -1034,10 +1062,13 @@ READY_WHO: Dict[str, Dict[str, str]] = {
     "approved": {"who": "owner", "todo": "Approve the strategy shares for real money on Go live, under Shares (Approve, or Approve all)."},
     "dry_run": {"who": "owner", "todo": "Press Dry run at the top of Go live once shares are approved; it only simulates and sends nothing. Repeat it if the last one is over 24 hours old."},
     "armed": {"who": "owner", "todo": "Arming is yours alone and comes last: when every other check is green, type {phrase} in the Arm box on Go live. The app never arms itself."},
-    "halt": {"who": "owner", "todo": "Lift HALT or FLATTEN on Go live, under Emergency, once you are sure trading should go on."},
+    "halt": {"who": "owner", "todo": "Lift HALT or FLATTEN on Go live, under Emergency, once you are sure trading should go on. A phone "
+                                     "/halt all leaves state/paper/GLOBAL_HALT, which holds this loop too: lift it where it was set."},
     "exch_stops": {"who": "system", "todo": "Nothing to do: this line is for information and never blocks arming."},
     "separation": {"who": "owner", "todo": "List Intafaced's builder-fee address (and any other address APEX must never trade as) under forbidden_addresses "
                    "in state/mainnet/config.json. If it names a match, enter a different APEX account or API wallet: the two must stay apart."},
+    "agent_scope": {"who": "owner", "todo": "On app.hyperliquid.xyz remove every API wallet but the one entered here, and empty and remove the account's "
+                    "sub-accounts (or list the ones you accept under allowed_sub_accounts in state/mainnet/config.json): the API wallet can trade them all."},
     "host": {"who": "owner", "todo": "Set APEX_HOST_ID in deploy/.env to a name no other machine uses (not apex-server), then recreate the services."},
     "agent_expiry": {"who": "owner", "todo": "Before the date shown, renew the API wallet on app.hyperliquid.xyz (or make a new one and enter its address). Once it has expired this blocks arming and the armed loop holds."},
     "foreign_stops": {"who": "owner", "todo": "Flatten on that machine, or cancel them on app.hyperliquid.xyz (open orders): disarming there leaves its protective stops resting. Then check again."},
@@ -1402,6 +1433,47 @@ def separation(cfg: Mapping) -> Tuple[bool, str, bool]:
     return True, f"account and API wallet are none of the {len(forbidden)} forbidden address(es)", False
 
 
+def _address_list(read: Callable, key: str) -> Optional[List[str]]:
+    """The lower-case addresses of a public list answer (null is none, as the venue answers for an account with none), or None when it
+    did not read: an error, not a list, or any entry without a 0x address under key. Never raises."""
+    try:
+        doc = read()
+        if doc is None:
+            return []
+        if not isinstance(doc, list):
+            return None
+        out = [_addr(e.get(key)).lower() if isinstance(e, dict) and isinstance(e.get(key), str) else "" for e in doc]
+        return None if "" in out else out
+    except Exception:                                # requests and JSON raise many types; a bad address raises ValueError
+        return None
+
+
+def agent_scope(cfg: Mapping, acct: Mapping) -> Tuple[bool, str, bool]:
+    """(ok, detail, soft) for R-047 (audit 2026-12-05, CEIL-1): an API wallet can trade the master and every one of its sub-accounts and
+    vaults, so the account must name no API wallet but the configured one and no sub-account the owner did not list in config.json
+    allowed_sub_accounts. Red (hard) on either; unread (soft: the loop holds, arming is refused) when a list did not read; never a pass."""
+    raw = cfg.get("allowed_sub_accounts", [])
+    try:
+        allowed = {_addr(a).lower() for a in raw} if isinstance(raw, list) and all(isinstance(a, str) and a.strip() for a in raw) else None
+    except ValueError:
+        allowed = None
+    if allowed is None:
+        return False, "allowed_sub_accounts in config.json is not a list of 0x addresses: fix it before arming", False
+    agents, subs = acct.get("agents_read"), acct.get("sub_accounts")
+    if agents is None or subs is None:
+        return False, "not verified: the account's " + " and ".join(n for n, v in (("API wallets", agents), ("sub-accounts", subs)) if v is None) \
+            + " did not read; nothing new opens until they do", True
+    ours = str(cfg.get("agent_address") or "").strip().lower()
+    extra = sorted({a for a in agents if a != ours})
+    unlisted = sorted({s for s in subs if s not in allowed})
+    if extra or unlisted:
+        return False, ("; ".join(([f"{len(extra)} other API wallet(s) can trade this account ({', '.join(_mask(a) for a in extra)[:120]}): remove "
+                                   "them on app.hyperliquid.xyz, API"] if extra else [])
+                                 + ([f"{len(unlisted)} sub-account(s) the API wallet can also trade ({', '.join(_mask(s) for s in unlisted)[:120]}): "
+                                     "empty and remove them, or list them under allowed_sub_accounts in config.json"] if unlisted else []))), False
+    return True, f"only the configured API wallet; {len(subs)} sub-account(s), all listed", False
+
+
 def mode_ok(mode: str, cfg: Mapping) -> bool:
     """A unified account, or a plain one only with the owner's allow_non_unified_mode set to true (W62 I-4). Anything else: never."""
     return mode == UNIFIED or (mode in PLAIN_MODES and cfg.get("allow_non_unified_mode") is True)
@@ -1418,6 +1490,16 @@ def policy_keys(mode: Optional[str]) -> Tuple[str, ...]:
     return ("separation", "mode") if mode in PLAIN_MODES else ("separation",)
 
 
+def _withdrawal_note() -> str:
+    """What a withdrawal does to the limits (CEIL, audit 2026-12-05: the old text said it always reads as a loss, which kept profits
+    on the venue): with oms_switches.TRANSFER_ADJUST on, the ledger's deposits and withdrawals move the peak and the day's start."""
+    from . import oms_switches as sw
+    if sw.TRANSFER_ADJUST:
+        return ("a deposit or withdrawal is taken out of the peak and the day's start at the next pass, so sweeping profits off the "
+                "venue does not read as a loss (the pass reports it as transfer_adjust_usd)")
+    return "a withdrawal counts as a loss, so reset state/mainnet/book/risk.json after moving money out"
+
+
 def readiness(now: Optional[pd.Timestamp] = None, post: Callable = INFO_POST, cfg: Optional[dict] = None, save: bool = True) -> dict:
     """Every check the armed loop also makes before each pass. Public reads only."""
     from . import dynamic
@@ -1426,7 +1508,7 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = INFO_POST, cf
     items: List[dict] = []
     items.append(_item("limits", cfg["max_dd"] <= 0.10 and cfg["max_day"] <= 0.03 and 0 < cfg["cap_usd"] <= HARD_CAP_USD,
                        "Limits set", f"cap ${cfg['cap_usd']:,.0f}, flatten at {cfg['max_dd']:.0%} drawdown or a {cfg['max_day']:.0%} day, on the capped book "
-                       "and on the whole account; a withdrawal counts as a loss, so reset state/mainnet/book/risk.json after moving money out"))
+                       "and on the whole account; " + _withdrawal_note()))
     items.append(_item("address", bool(cfg["address"]), "Account address entered", cfg["address"] or "enter the mainnet account's address in the app"))
     items.append(_item("agent", bool(cfg["agent_address"]) and cfg["agent_address"].lower() != cfg["address"].lower(),
                        "API wallet (agent) address entered", cfg["agent_address"] or "create an API wallet on app.hyperliquid.xyz and enter its address"))
@@ -1467,6 +1549,8 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = INFO_POST, cf
                            "it can trade and can never withdraw" if approved else ("the account named no API wallet at all: approve it on app.hyperliquid.xyz, "
                            "or the exchange's list was not read in full" if not acct["agents"] else "approve the API wallet on app.hyperliquid.xyz"),
                            soft=not acct["agents"]))
+        sc_ok, sc_why, sc_soft = agent_scope(cfg, acct)
+        items.append(_item("agent_scope", sc_ok, "No other API wallet or unlisted sub-account on the account", sc_why, soft=sc_soft))
         exp_line, exp_state = agent_expiry(cfg, acct, now)
         items.append({**_item("agent_expiry", exp_state != "expired", "API wallet not expired", exp_line, soft=True),
                       **({"warn": True} if exp_state == "soon" else {})})
@@ -1490,7 +1574,7 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = INFO_POST, cf
         # account past the cap later; that must not disarm it).
         items.append(_item("within_cap", acct["equity"] <= cfg["cap_usd"] * 1.02, "No more than the cap in the account",
                            f"${acct['equity']:,.2f} against a ${cfg['cap_usd']:,.0f} cap" + ("" if acct["equity"] <= cfg["cap_usd"] * 1.02 else
-                           ": keep the rest elsewhere; moving it out later reads as a loss to the limits, so reset state/mainnet/book/risk.json after any withdrawal")))
+                           ": keep the rest elsewhere; " + _withdrawal_note())))
         items.append(_item("flat_start", not acct["positions"], "No positions it does not own", "the copy starts flat" if not acct["positions"] else
                            f"close {', '.join(sorted(acct['positions']))} first: the copy only manages what it opened"))
     ok, why = testnet_health(now, cfg["runner"])
@@ -1537,7 +1621,10 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = INFO_POST, cf
     items.append(_item("armed", a is not None and not away, "Armed by the owner", (f"since {a['at']}" + (f" on {a['host']}" if a.get("host") else "")
                        + (f". That is not this machine ({host_id()}): the loop here does not run on it. Disarm, then arm here if this machine is to trade" if away else ""))
                        if a else f"type {arm_phrase(cfg)} once everything above is green"))
-    items.append(_item("halt", not HALT.exists() and not FLATTEN.exists(), "No HALT or FLATTEN", "HALT or FLATTEN is in place" if HALT.exists() or FLATTEN.exists() else ""))
+    gh = _flag_present(GLOBAL_HALT)
+    items.append(_item("halt", not halt_in_place() and not FLATTEN.exists(), "No HALT or FLATTEN",
+                       ("GLOBAL_HALT (the phone / fleet kill) is in place: delete state/paper/GLOBAL_HALT on this host to lift it" if gh
+                        else "HALT or FLATTEN is in place" if halt_in_place() or FLATTEN.exists() else "")))
     hp = host_problem()
     items.append(_item("host", hp is None, "This machine has a name of its own", hp or f"{host_id()}: its orders and stops carry this name"))
     stops_ok = xs.switched_on(cfg)
@@ -1838,7 +1925,7 @@ def dry_run(now: Optional[pd.Timestamp] = None, cfg: Optional[dict] = None, equi
     ok = (rec.get("status") in ("traded", "resized") and not rec.get("failed") and gross <= MAX_GROSS + (share or 0.0) + 1e-6 and not preview
           and len(orders) >= 1 and not venue.held_back)
     notes = (rec.get("notes") or [])[-5:]
-    if HALT.exists():
+    if halt_in_place():
         notes = ["HALT is in place: the dry run ignores it and shows what the first pass sends once HALT is lifted"] + notes
     if venue.held_back:
         notes = [f"{len(venue.held_back)} opening order(s) the live venue would hold back ({', '.join(sorted(set(venue.held_back)))[:120]})"] + notes
@@ -2174,7 +2261,7 @@ class MainnetVenue(Venue):
         allowed to open that pass the same checks. An isolated-only market opens at its own leverage outside the margin the loop reads,
         and a delisted one only reduces (review, 2026-11-18). Under HALT: none, so the planner skips every opening (NOT_OPENABLE) and no
         refusal reads as a failed order. Coins are Hyperliquid's own names (kPEPE), from the market's info, where ccxt's base is KPEPE."""
-        return set() if (HALT.exists() or self.close_only) else self._listed_open()
+        return set() if (halt_in_place() or self.close_only) else self._listed_open()
 
     def _listed_open(self) -> set:
         """openable() without HALT: the markets this venue lists as open to new positions."""
@@ -2288,8 +2375,8 @@ class MainnetVenue(Venue):
 
     def limit_equity(self) -> float:
         """The account's own value, not capped: hl_core_exec._account_halt checks the drawdown and day limits on it as well as on the
-        capped book, so a loss in money above the cap is seen (review, 2026-11-18). A withdrawal reads as a loss too: after moving
-        money out, reset state/mainnet/book/risk.json. The spot leg's HYPE is in it: a buy turns USDC into HYPE, not into a loss.
+        capped book, so a loss in money above the cap is seen (review, 2026-11-18). A deposit or withdrawal is taken out of the limits'
+        baselines by _adjust_risk_for_transfers (TRANSFER_ADJUST), so it does not read as a loss or a gain. The spot leg's HYPE is in it: a buy turns USDC into HYPE, not into a loss.
         With HYPE held and no fresh HYPE price the leg is valued as _hedge_value says (W62 A-15): the check always runs, never skipped."""
         return self.real_account()[0] + self._hedge_value()
 
@@ -2448,7 +2535,7 @@ class MainnetVenue(Venue):
         require_mainnet(self.ex)
         if not armed() and not self.dry:
             return Fill(o.coin, False, error="not armed")
-        if HALT.exists() and not o.reduce_only and not self.dry:      # HALT: nothing new; a trip's or a FLATTEN's closes still go
+        if halt_in_place() and not o.reduce_only and not self.dry:      # HALT: nothing new; a trip's or a FLATTEN's closes still go
             return Fill(o.coin, False, error="halted: HALT refuses opening orders, reductions only")
         if self.close_only and not o.reduce_only and not self.dry:
             return Fill(o.coin, False, error="close_only: this pass refuses opening orders, reductions only")
@@ -2620,7 +2707,7 @@ class MainnetVenue(Venue):
                 bound = _arm_token(getattr(self.ex, "_apex_expected_arm", None))
                 if bound is not None and _arm_token(cur) != bound:
                     raise RuntimeError("refusing: mainnet arm record changed mid-pass")
-                if not reducing and (HALT.exists() or self.close_only):
+                if not reducing and (halt_in_place() or self.close_only):
                     raise RuntimeError("halted: HALT refuses opening orders, reductions only")
             except Exception as e:
                 refused.append(e)
@@ -2650,7 +2737,7 @@ class MainnetVenue(Venue):
                 inflight.record_close(SENT, cid, inflight.UNSENT, via=r.via, detail=r.error[:120])
             if r.via != "unbuilt" and not o.reduce_only:     # an opening whose action expired unanswered is priced again next pass
                 return Fill(o.coin, False, error=f"{STALE_SKIP}: its batch never reached the book; priced again next pass")
-            if not o.reduce_only and (HALT.exists() or self.close_only):
+            if not o.reduce_only and (halt_in_place() or self.close_only):
                 return Fill(o.coin, False, error="halted: HALT refuses opening orders, reductions only")
             try:                                     # its own send, under its id, with a new open record first
                 record_sent(cid, order={"coin": o.coin, "side": o.side, "qty": p[3], "pass": getattr(self, "pass_id", None)})
@@ -2956,7 +3043,7 @@ class MainnetSpot:
             if px_d <= 0:
                 raise RuntimeError("non-positive HYPE mid")
             if side > 0:
-                if HALT.exists() or v.close_only or getattr(v, "unread", None):
+                if halt_in_place() or v.close_only or getattr(v, "unread", None):
                     return False, "reductions only: no spot buy under HALT, close-only or a partial account read"
                 v.refresh()
                 fresh = v.mids().get(hx.HEDGE_COIN)
@@ -3270,7 +3357,10 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
                 pass
         if not _load(TOLD).get("risk_unreadable", "").startswith("restored"):
             _tell_once("risk_unreadable", "", "")
-    halted, flat = HALT.exists(), FLATTEN.exists()
+    halted, flat = halt_in_place(), FLATTEN.exists()
+    # #665 review: the fleet's GLOBAL_HALT now holds this loop too; say so once, so the owner knows why Stage 2 stopped opening
+    _tell_once("global_halt", "1" if _flag_present(GLOBAL_HALT) else "", "APEX mainnet: the fleet's GLOBAL_HALT (phone / fleet kill) is in "
+               "place, so the funded loop opens nothing; FLATTEN, the limits and stops still act. Delete state/paper/GLOBAL_HALT on this host to lift it.")
     closing = flat or (bool(tripped) and tripped != RISK_UNREADABLE)
     if close_only_reason and not keep_armed and not (flat if cap_mismatch_reason and not hard_close_reason else (closing or would_trip_pre)):
         return _disarm_with_stops(close_only_short, close_only_reason)
@@ -3400,7 +3490,7 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         if degraded:
             out["degraded"] = degraded
         if halted:
-            out["halt"] = "HALT in place: limits checked, reductions only" + (f"; another machine's orders on the account: {', '.join(foreign)[:120]}" if foreign else "")
+            out["halt"] = ("HALT in place" if _flag_present(HALT) else "the fleet's GLOBAL_HALT in place (the phone kill)") + ": limits checked, reductions only" + (f"; another machine's orders on the account: {', '.join(foreign)[:120]}" if foreign else "")
     if hold and isinstance(out, dict):
         out = {**out, "held": "; ".join(i["label"] + (": " + str(i.get("detail")) if i.get("detail") else "") for i in soft)}
     _tell_once("degraded", "close-only" if degraded else "", f"APEX MAINNET CLOSE-ONLY: {'; '.join(degraded)[:240]}. A FLATTEN and the limits "
@@ -3451,6 +3541,7 @@ def _readiness_fallback(cfg: dict, post: Callable = INFO_POST) -> dict:
             ok = bool(cfg["agent_address"]) and cfg["agent_address"].lower() in agents
             return ok, ("it can trade and can never withdraw" if ok else "approve the API wallet on app.hyperliquid.xyz"), not agents
         check("agent_approved", "API wallet approved on the account", approved)
+        check("agent_scope", "No other API wallet or unlisted sub-account on the account", lambda: agent_scope(cfg, acct))
     return {"items": items, "account": acct, "fallback": True}
 
 

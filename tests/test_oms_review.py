@@ -212,6 +212,8 @@ def _post(url, json=None, timeout=None):
         return Resp({"balances": []})
     if t in ("extraAgents", "userFillsByTime"):
         return Resp([])
+    if t == "subAccounts":                             # R-047: none
+        return Resp(None)
     if t == "allMids":
         return Resp({"BTC": "100000"})
     raise AssertionError(t)
