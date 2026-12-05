@@ -62,7 +62,8 @@ Scanners that are not configured report `UNCONFIGURED` (never a crash). Run one 
   `FIREPIT_QUOTES_FILE` (your off-chain pricer: UNI price, buy slippage, gas, and per-token `priceUsd`, `unwindSlippageBps`,
   `swapFeeBps`, `marginalGasUsd`; stale quotes fail the scan, a token without a quote is treated as illiquid, never guessed).
 - **Morpho:** `MORPHO_TARGETS_FILE` (`{targets:[{marketId, borrower, preLiquidation, loanPriceUsd}]}`, e.g. an indexer export;
-  optional `MORPHO_DISCOVERY_BLOCKS` adds borrowers seen in recent `Borrow` logs) plus `MORPHO_NATIVE_PRICE_USD` for gas in USD.
+  `MORPHO_DISCOVERY_BLOCKS` adds borrowers seen in recent `Borrow` logs: default one day of blocks at `MORPHO_BLOCK_TIME_MS`,
+  capped at 10,000 (7,200 at 12 s), `0` = off) plus `MORPHO_NATIVE_PRICE_USD` for gas in USD.
 - **Euler:** `EULER_EVC`, `EULER_VAULTS`, and owners via `EULER_OWNERS` / `EULER_OWNERS_FILE`; `EULER_LIQUIDATOR_OWNER` is an
   address only (never a key).
 

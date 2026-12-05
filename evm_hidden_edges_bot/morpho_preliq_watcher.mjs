@@ -487,7 +487,26 @@ export function parseTargets(json) {
   }));
 }
 
+/**
+ * Borrow-log discovery bounds (over-caution fix: the default used to be 0 = off, which removed the only fragmented
+ * pre-liquidation market found). One eth_getLogs per known market per cycle over a window of at most
+ * MORPHO_DISCOVERY_MAX_BLOCKS (the cap discoverBorrowers has always enforced, and the common provider eth_getLogs range
+ * limit). The default window is one day of blocks at MORPHO_BLOCK_TIME_MS, ceil(86_400_000 / blockTimeMs), clamped to
+ * that cap: 7,200 blocks at Ethereum's 12 s (the same 1-day horizon as MORPHO_ALERT_HORIZON_BLOCKS), the full 10,000
+ * on faster chains. Explicit MORPHO_DISCOVERY_BLOCKS=0 still turns discovery off. Discovery stays read-only.
+ */
+export const MORPHO_DISCOVERY_MAX_BLOCKS = 10_000;
+export const MORPHO_DISCOVERY_DEFAULT_WINDOW_MS = 86_400_000;
+export function defaultMorphoDiscoveryBlocks(blockTimeMs) {
+  const bt = BigInt(blockTimeMs);
+  if (bt <= 0n) throw new SafetyError("INVALID_INPUT", "blockTimeMs must be > 0");
+  const n = (BigInt(MORPHO_DISCOVERY_DEFAULT_WINDOW_MS) + bt - 1n) / bt;
+  return Number(n > BigInt(MORPHO_DISCOVERY_MAX_BLOCKS) ? BigInt(MORPHO_DISCOVERY_MAX_BLOCKS) : n < 1n ? 1n : n);
+}
+
 export function morphoConfigFromEnv(env = process.env) {
+  const blockTimeMs = BigInt(reqInt("MORPHO_BLOCK_TIME_MS", Number(env.MORPHO_BLOCK_TIME_MS || 12_000), { min: 100, max: 3_600_000 }));
+  const discoveryRaw = String(env.MORPHO_DISCOVERY_BLOCKS ?? "").trim();
   return {
     enabled: parseFlag01("MORPHO_ENABLED", env.MORPHO_ENABLED, true),
     rpcUrls: splitList(env.MORPHO_RPC_URLS || env.HIDDEN_EDGES_RPC_URLS),
@@ -495,14 +514,16 @@ export function morphoConfigFromEnv(env = process.env) {
     chain: String(env.MORPHO_CHAIN_NAME || "ethereum").toLowerCase(),
     morpho: env.MORPHO_BLUE ? reqAddress("MORPHO_BLUE", env.MORPHO_BLUE) : null,
     targetsFile: env.MORPHO_TARGETS_FILE || null,
-    blockTimeMs: BigInt(reqInt("MORPHO_BLOCK_TIME_MS", Number(env.MORPHO_BLOCK_TIME_MS || 12_000), { min: 100, max: 3_600_000 })),
+    blockTimeMs,
     gasUnits: BigInt(reqInt("MORPHO_GAS_UNITS", Number(env.MORPHO_GAS_UNITS || 600_000), { min: 21_000, max: 30_000_000 })),
     nativePriceUsdWad: env.MORPHO_NATIVE_PRICE_USD ? reqPos("MORPHO_NATIVE_PRICE_USD", parseDecimalToScaled("MORPHO_NATIVE_PRICE_USD", env.MORPHO_NATIVE_PRICE_USD, 18)) : null,
     dexSwapFeeBps: reqBps("MORPHO_DEX_SWAP_FEE_BPS", BigInt(env.MORPHO_DEX_SWAP_FEE_BPS || "5")),
     dexSlippageBps: reqBps("MORPHO_DEX_SLIPPAGE_BPS", BigInt(env.MORPHO_DEX_SLIPPAGE_BPS || "10")),
     flashLoanFeeBps: reqBps("MORPHO_FLASH_FEE_BPS", BigInt(env.MORPHO_FLASH_FEE_BPS || "0")),
     maxHeadLagS: reqInt("MORPHO_MAX_HEAD_LAG_S", Number(env.MORPHO_MAX_HEAD_LAG_S || 90), { min: 1 }),
-    discoveryBlocks: reqInt("MORPHO_DISCOVERY_BLOCKS", Number(env.MORPHO_DISCOVERY_BLOCKS || 0), { min: 0, max: 10_000 }),
+    discoveryBlocks: discoveryRaw === ""
+      ? defaultMorphoDiscoveryBlocks(blockTimeMs)
+      : reqInt("MORPHO_DISCOVERY_BLOCKS", Number(discoveryRaw), { min: 0, max: MORPHO_DISCOVERY_MAX_BLOCKS }),
     optimizer: {
       minNetProfitUsdMicro: parseDecimalToScaled("MORPHO_MIN_NET_PROFIT_USD", env.MORPHO_MIN_NET_PROFIT_USD || "5", 6),
       maxTelemetryAgeMs: reqInt("MORPHO_MAX_TELEMETRY_AGE_MS", Number(env.MORPHO_MAX_TELEMETRY_AGE_MS || 15_000), { min: 1 }),
@@ -513,7 +534,7 @@ export function morphoConfigFromEnv(env = process.env) {
 
 /** Optional: borrowers that opened or grew a loan in the last N blocks, from Borrow logs (bounded window). */
 export async function discoverBorrowers({ rpc, morpho, marketId, fromBlock, toBlock }) {
-  if (toBlock < fromBlock || toBlock - fromBlock > 10_000n) throw new SafetyError("INVALID_INPUT", "log window must be 0..10000 blocks");
+  if (toBlock < fromBlock || toBlock - fromBlock > BigInt(MORPHO_DISCOVERY_MAX_BLOCKS)) throw new SafetyError("INVALID_INPUT", "log window must be 0..10000 blocks");
   const logs = await rpc.call("eth_getLogs", [{ address: morpho, fromBlock: toQuantity(fromBlock), toBlock: toQuantity(toBlock), topics: [eventTopic(BORROW_EVENT_SIG), marketId] }]);
   if (!Array.isArray(logs)) throw new SafetyError("RPC_MALFORMED", "eth_getLogs did not return an array");
   const out = new Set();
@@ -536,7 +557,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
   const gasCostUsdMicro = (cfg.gasUnits * gasPriceWei * cfg.nativePriceUsdWad) / (WAD * 10n ** 12n);
 
   if (cfg.discoveryBlocks > 0) {
-    // Optional Borrow-log discovery: borrowers of markets we already know a PreLiquidation contract for.
+    // Borrow-log discovery (on by default, bounded): borrowers of markets we already know a PreLiquidation contract for.
     const known = new Set(targets.map((t) => `${t.marketId}:${t.borrower}`));
     const byMarket = new Map();
     for (const t of targets) if (!byMarket.has(t.marketId)) byMarket.set(t.marketId, t);
