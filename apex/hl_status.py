@@ -47,6 +47,27 @@ CLOCK_SKEW_HARD_S = 10.0        # above CLOCK_SKEW_S an alert needs two readings
 CLOCK_STALE_H = 3
 DAILY_REMIND_H = 24             # a problem whose kind starts with one of DAILY_KINDS is sent again this often while it lasts
 DAILY_KINDS = ("nothing outside this PC",)
+# Real-money problems (audit R-063, 2026-12-05): told again on a timer while they last, 60 -> 120 -> 240 -> 360 min (QUIET's ladder in
+# apex/live/quiet_alert.py), the ladder starting again once the problem clears; and listed first and in full in the morning summary.
+# Everything else keeps the tell-once rule. Matched on the problem's own text, at its start, so the list is the sources' own wording:
+#   mainnet_lines: unreadable risk file (TRIPPED), flat after a limit, DISARMED with positions open, legs near liquidation, reconcile
+#     disagreement while armed ("mainnet: the venue and the book disagree"), mainnet notices the phone has not taken;
+#   api_wallet_expiry_lines: the mainnet API wallet has EXPIRED (not the 14-day warning);
+#   _adl_lines: a mainnet position in the top ADL-risk band;
+#   kill_status.status_lines: mainnet ALARM (FLATTEN/HALT not picked up, FLATTEN incomplete, ARMED with a dead loop), carry_exec critical
+#     (Stage 2 carry), Zero-cap fleet UNKNOWN fail-closed (Stage 1 fleet).
+MONEY_REPEAT_MIN = (60, 120, 240, 360)
+MONEY_REPEAT_SLACK_MIN = 5       # the tick is hourly and can start a little early: 55 min after the last reminder counts as the hour
+MONEY_PATTERNS = (
+    r"mainnet(?:'s |\s+is\s|\s+legs\s|:\s)",
+    r"mainnet API wallet expired\b",
+    r"\d+ mainnet notice\(s\) have not reached the phone",
+    r"ALARM: (?:FLATTEN|HALT|mainnet)\b",
+    r"carry_exec \(",
+    r"Zero-cap fleet ",
+    r"\S+ \S+ is in the top ADL-risk band",
+)
+_MONEY_RX = re.compile("|".join(f"(?:{p})" for p in MONEY_PATTERNS))
 TAPE_STALE_MIN = 10
 TRADE_STALE_H = 3
 TARGET_TAPE_GRACE_H = 3          # the recorder looks hourly and this reads the last full hour, so a new coin can take two hours to show
@@ -1304,6 +1325,54 @@ def _log_alert(text: str, out: dict) -> None:
         pass
 
 
+def is_money(problem) -> bool:
+    """A real-money problem (MONEY_PATTERNS): repeated on a timer while it lasts and listed first in the morning summary."""
+    return bool(_MONEY_RX.match(str(problem or "").lstrip()))
+
+
+def money_first(problems) -> Tuple[List[str], List[str]]:
+    """(real-money problems, the others), each in its own order."""
+    ps = [str(p) for p in (problems or [])]
+    return [p for p in ps if is_money(p)], [p for p in ps if not is_money(p)]
+
+
+def _repeat_gap(prev: Optional[float]) -> float:
+    """The next reminder gap in minutes after one of prev minutes: the first is MONEY_REPEAT_MIN[0], then double, capped at the last."""
+    try:
+        p = float(prev)
+    except (TypeError, ValueError):
+        return float(MONEY_REPEAT_MIN[0])
+    return float(min(max(p * 2, MONEY_REPEAT_MIN[0]), MONEY_REPEAT_MIN[-1]))
+
+
+def _ntfy_auth() -> dict:
+    """The ntfy access-token header (alert_config.ntfy_headers, audit V08/R-065), the same one the dead-man sends. Never raises."""
+    try:
+        from .alert_config import ntfy_headers
+        h = ntfy_headers()
+        return dict(h) if isinstance(h, dict) else {}
+    except Exception:
+        return {}
+
+
+def _urgent_local(code: int) -> None:
+    """ntfy refused the push (HTTP 401/403): the topic is protected and the access token is missing or wrong, so no alert reaches the
+    phone. Said loudly on this machine: the alert log and stderr (delivery_lines also makes it a problem on the health page). Names
+    no topic, address or token. Never raises."""
+    msg = (f"URGENT: phone alerts are REFUSED by ntfy (HTTP {code}): the topic needs an access token and the one set here is missing or "
+           "wrong. Set it on the Phones page or in APEX_NTFY_TOKEN. Until then no alert reaches the phone")
+    try:
+        print(msg, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+    try:
+        ALERT_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(ALERT_LOG, "a", encoding="utf-8") as f:
+            f.write(f"{pd.Timestamp.now(tz='UTC')} {msg}\n")
+    except Exception:
+        pass
+
+
 def popup(text: str, screen: bool = True, strict: bool = False) -> dict:
     """A message to the owner by every channel there is: the phone topic (ntfy) and, on Windows, this PC's screen. Each is always tried:
     the phone push used to run first and raise, so with the internet down the screen message (the only channel that works offline) was
@@ -1320,10 +1389,14 @@ def popup(text: str, screen: bool = True, strict: bool = False) -> dict:
     if url:
         try:
             import requests
-            requests.post(url, data=text.encode("utf-8"), headers={"Title": "APEX", "Tags": "chart_with_upwards_trend"}, timeout=15).raise_for_status()
+            headers = {"Title": "APEX", "Tags": "chart_with_upwards_trend", **_ntfy_auth()}     # a protected topic needs the token (R-065)
+            requests.post(url, data=text.encode("utf-8"), headers=headers, timeout=15).raise_for_status()
             out["phone"] = "sent"
         except Exception as e:                       # no network, a refused topic, a rate limit: the screen is still tried
             out["phone"] = f"failed: {_why(e)}"
+            code = getattr(getattr(e, "response", None), "status_code", None)
+            if code in (401, 403):
+                _urgent_local(code)
     if screen and sys.platform == "win32" and not os.environ.get("APEX_NO_SCREEN"):     # the test suite sets it: no popups on the PC
         # From an S4U task (the hourly tasks since 2026-11-12) there may be no screen to reach. A phone push that went out is enough.
         try:
@@ -1411,7 +1484,11 @@ def alert(path: Path = ALERTS, notify=popup, **kw) -> List[str]:
     """Run the checks each hour and tell the owner once when a problem appears, once when it clears, and again only if it comes back
     (a DAILY_KINDS problem: once a day while it lasts). A problem counts as told only when phone_taken: with a topic set, a message the
     screen showed but the phone did not take is sent to the phone again next hour (not to the screen again). What the last message
-    reached is kept beside the problems (ALERT_LAST): channels and error types, never the topic."""
+    reached is kept beside the problems (ALERT_LAST): channels and error types, never the topic.
+    A real-money problem (is_money, audit R-063) is told again while it lasts, at most once per gap: 60 min after it was told, then 120,
+    240 and every 360 min (the gap kept per kind in "repeat_min" beside "told_at"; both dropped when it clears, so a return starts at 60
+    again). A reminder the phone did not take stays due and is tried next hour without moving the ladder. Real-money items come first in
+    the message. kw["now"] (a test's clock) is passed to check() and also times the reminders."""
     _flush_mainnet_outbox()
     bad = check(**kw)[1]
     saved = _json(Path(path))
@@ -1419,16 +1496,25 @@ def alert(path: Path = ALERTS, notify=popup, **kw) -> List[str]:
     shown = set(saved.get("screen_only") or [])                # on the screen, still owed to the phone
     told_at = saved.get("told_at") if isinstance(saved.get("told_at"), dict) else {}
     texts = saved.get("texts") if isinstance(saved.get("texts"), dict) else {}
-    now = pd.Timestamp.now(tz="UTC")
+    every = saved.get("repeat_min") if isinstance(saved.get("repeat_min"), dict) else {}
+    now = pd.Timestamp(kw["now"]) if kw.get("now") is not None else pd.Timestamp.now(tz="UTC")
+    now = now.tz_localize("UTC") if now.tzinfo is None else now.tz_convert("UTC")
     at = now.isoformat(timespec="seconds")
     kinds = {_kind(x): x for x in bad}
+    money = {k for k, x in kinds.items() if is_money(x)}
 
     def again(k: str) -> bool:
+        a = _age_h(told_at.get(k), now)
+        if k in money:
+            gap = every.get(k)
+            gap = float(gap) if isinstance(gap, (int, float)) and gap > 0 else float(MONEY_REPEAT_MIN[0])
+            return a is None or a * 60 >= gap - MONEY_REPEAT_SLACK_MIN
         if not k.startswith(DAILY_KINDS):
             return False
-        a = _age_h(told_at.get(k), now)
         return a is None or a >= DAILY_REMIND_H
     fresh = [x for k, x in kinds.items() if k not in known or again(k)]
+    fresh = [x for x in fresh if _kind(x) in money] + [x for x in fresh if _kind(x) not in money]     # real money first
+    repeats = {_kind(x) for x in fresh if _kind(x) in money and _kind(x) in known}
     cleared = [k for k in known if k not in kinds] + [k for k in saved.get("cleared_owed") or [] if k not in kinds and k not in known]
     cleared = list(dict.fromkeys(cleared))
     last = saved.get(ALERT_LAST)
@@ -1436,7 +1522,9 @@ def alert(path: Path = ALERTS, notify=popup, **kw) -> List[str]:
     owed_clear: List[str] = []
     screen_only = sorted(k for k in shown if k in kinds and k not in known)
     if fresh or cleared:
-        parts = (["APEX needs attention. " + " | ".join(fresh)] if fresh else []) + (
+        head = "APEX REAL MONEY needs attention. " if any(_kind(x) in money for x in fresh) else "APEX needs attention. "
+        items = [("still open: " + x if _kind(x) in repeats else x) for x in fresh]
+        parts = ([head + " | ".join(items)] if fresh else []) + (
             ["Cleared: " + " | ".join(str(texts.get(k) or k)[:200] for k in cleared)] if cleared else [])
         text = ("" if fresh else "APEX: ") + " ".join(parts)
         screen = not fresh or any(_kind(x) not in shown for x in fresh)
@@ -1451,6 +1539,8 @@ def alert(path: Path = ALERTS, notify=popup, **kw) -> List[str]:
         if ok:
             told += [_kind(x) for x in fresh]
             told_at.update({_kind(x): at for x in fresh})
+            for k in (_kind(x) for x in fresh if _kind(x) in money):     # the next gap: 60 for a new one, else double, at most 360
+                every[k] = _repeat_gap(every.get(k)) if k in repeats else float(MONEY_REPEAT_MIN[0])
             screen_only = [k for k in screen_only if k not in told]
         else:                                        # the screen showed it, the phone did not take it: the phone is tried again next hour
             screen_only = sorted(set(screen_only) | {_kind(x) for x in fresh})
@@ -1459,6 +1549,7 @@ def alert(path: Path = ALERTS, notify=popup, **kw) -> List[str]:
     told = list(dict.fromkeys(told))
     _save_alerts(Path(path), {"problems": told, "screen_only": screen_only, "cleared_owed": owed_clear,
                               "told_at": {k: v for k, v in told_at.items() if k in kinds},
+                              "repeat_min": {k: v for k, v in every.items() if k in money},
                               "texts": {k: x[:300] for k, x in kinds.items()}, **({ALERT_LAST: last} if last else {})})
     return bad
 
@@ -1488,7 +1579,12 @@ def delivery_lines(path: Path = None) -> Tuple[List[str], List[str]]:
     how = "; ".join(f"{k} {v}" for k, v in ch.items()) if isinstance(ch, dict) else str(ch or "")
     if last.get("delivered"):
         return [f"Last alert: {str(last.get('at'))[:16]} UTC, {how or 'sent'}"], []
-    return [f"Last alert: NOT DELIVERED at {str(last.get('at'))[:16]} UTC ({how}); it is tried again each hour"], []
+    line = f"Last alert: NOT DELIVERED at {str(last.get('at'))[:16]} UTC ({how}); it is tried again each hour"
+    refused = re.search(r"HTTP (401|403)\b", how)
+    if refused:                                       # a protected topic without the right token: nothing reaches the phone (R-065)
+        return [line], [f"URGENT: phone alerts are REFUSED by ntfy (HTTP {refused.group(1)}): the topic needs an access token and the one "
+                        "set here is missing or wrong. Set it on the Phones page or in APEX_NTFY_TOKEN"]
+    return [line], []
 
 
 def main() -> int:
