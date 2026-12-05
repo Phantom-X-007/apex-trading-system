@@ -22,6 +22,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { BPS, GWEI, WAD, mulDivDown, mulDivUp, redactUrl } from "./evm_rpc.mjs";
+import { assertEvmBackrunBundle } from "./bundle_order_guard.mjs";
 
 export const SCHEMA = "apex.keepers_evm.flashblocks_timeboost_router.v1";
 export const LIVE_BROADCAST_CAPABLE = false;
@@ -112,6 +113,21 @@ function isForbiddenEdgeKind(kind) {
   const norm = kind.toLowerCase().replace(/-/g, "_");
   if (FORBIDDEN_EDGE_TOKENS.has(norm)) return true;
   return norm.split(/[^a-z0-9]+/).some((tok) => FORBIDDEN_EDGE_TOKENS.has(tok));
+}
+
+/**
+ * Backrun-only order (hard line 1) read from the SIGNED bundle bytes, never from `opportunityKind`: when the caller hands the
+ * signed raw txs (`bundleTxs`) and our signer address, any non-backrun shape is a refusal reason. Without bytes the order is
+ * unverified (`bundleOrderVerified: false`); the label can only ever refuse, never prove a shape.
+ */
+function bundleOrderGate(bundleTxs, ourSignerAddress, foreignSignerAllowlist) {
+  if (bundleTxs === null || bundleTxs === undefined) return { verified: false, reason: null };
+  try {
+    assertEvmBackrunBundle(bundleTxs, { ourAddress: ourSignerAddress, foreignSignerAllowlist });
+    return { verified: true, reason: null };
+  } catch (err) {
+    return { verified: false, reason: err?.code ?? "BUNDLE_ORDER_REFUSED" };
+  }
 }
 
 function strictShareCeilingWei(profitWei, maxShareBp) {
@@ -246,9 +262,13 @@ export function scoreBaseFlashblocksInclusion({
   maxTipShareBp = 3_500n,
   opportunityKind = "atomic_arb",
   revmGateResult = null,
+  bundleTxs = null,
+  ourSignerAddress = null,
+  foreignSignerAllowlist = [],
   env = process.env,
 } = {}) {
   assertKeeperDisarmed(env);
+  const order = bundleOrderGate(bundleTxs, ourSignerAddress, foreignSignerAllowlist);
 
   const expProfit = reqBigInt(expectedNetProfitWei, "expectedNetProfitWei");
   const gasUnits = reqBigInt(estimatedGasUnits, "estimatedGasUnits", { min: 1n });
@@ -267,6 +287,7 @@ export function scoreBaseFlashblocksInclusion({
   if (!revmGateResult || revmGateResult.passed !== true) {
     reasons.push("REVM_PREGATE_REQUIRED_OR_FAILED");
   }
+  if (order.reason) reasons.push(order.reason);
   if (expProfit <= minNet) {
     reasons.push("EXPECTED_NET_PROFIT_BELOW_MIN_FLOOR");
   }
@@ -311,6 +332,7 @@ export function scoreBaseFlashblocksInclusion({
     publicMempoolAllowed: false,
     zeroMempoolLeakage: true,
     revmGateVerified: revmGateResult?.passed === true,
+    bundleOrderVerified: order.verified,
     subBlockIndex: subIdx,
     subBlockIntervalMs: BASE_FLASHBLOCKS_SUB_BLOCK_MS,
     standardBlockMs: BASE_STANDARD_BLOCK_MS,
@@ -344,9 +366,13 @@ export function evaluateArbitrumTimeboostBid({
   fcfsWinProbBp = 3_000n, // 30.00% inclusion probability on standard FCFS
   opportunityKind = "atomic_arb",
   revmGateResult = null,
+  bundleTxs = null,
+  ourSignerAddress = null,
+  foreignSignerAllowlist = [],
   env = process.env,
 } = {}) {
   assertKeeperDisarmed(env);
+  const order = bundleOrderGate(bundleTxs, ourSignerAddress, foreignSignerAllowlist);
 
   const expProfit = reqBigInt(expectedNetProfitWei, "expectedNetProfitWei");
   const bidWei = reqBigInt(expressLaneBidWei, "expressLaneBidWei", { min: 0n });
@@ -364,6 +390,7 @@ export function evaluateArbitrumTimeboostBid({
   if (!revmGateResult || revmGateResult.passed !== true) {
     reasons.push("REVM_PREGATE_REQUIRED_OR_FAILED");
   }
+  if (order.reason) reasons.push(order.reason);
   if (expProfit <= minNet) {
     reasons.push("EXPECTED_NET_PROFIT_BELOW_MIN_FLOOR");
   }
@@ -399,6 +426,7 @@ export function evaluateArbitrumTimeboostBid({
       publicMempoolAllowed: false,
       zeroMempoolLeakage: true,
       revmGateVerified: revmGateResult?.passed === true,
+      bundleOrderVerified: order.verified,
       expectedNetProfitWei: expProfit,
       expressLaneBidWei: bidWei,
       strictBidCeilingWei,
@@ -429,6 +457,7 @@ export function evaluateArbitrumTimeboostBid({
       publicMempoolAllowed: false,
       zeroMempoolLeakage: true,
       revmGateVerified: true,
+      bundleOrderVerified: order.verified,
       expectedNetProfitWei: expProfit,
       expressLaneBidWei: bidWei,
       strictBidCeilingWei,
@@ -462,6 +491,7 @@ export function evaluateArbitrumTimeboostBid({
       publicMempoolAllowed: false,
       zeroMempoolLeakage: true,
       revmGateVerified: true,
+      bundleOrderVerified: order.verified,
       expectedNetProfitWei: expProfit,
       expressLaneBidWei: bidWei,
       strictBidCeilingWei,
@@ -498,6 +528,7 @@ export function evaluateArbitrumTimeboostBid({
     publicMempoolAllowed: false,
     zeroMempoolLeakage: true,
     revmGateVerified: true,
+    bundleOrderVerified: order.verified,
     expectedNetProfitWei: expProfit,
     expressLaneBidWei: bidWei,
     strictBidCeilingWei,
@@ -522,9 +553,13 @@ export function planFourBuilderBundleFanout({
   builderHealth = null,
   opportunityKind = "atomic_arb",
   revmGateResult = null,
+  bundleTxs = null,
+  ourSignerAddress = null,
+  foreignSignerAllowlist = [],
   env = process.env,
 } = {}) {
   assertKeeperDisarmed(env);
+  const order = bundleOrderGate(bundleTxs, ourSignerAddress, foreignSignerAllowlist);
 
   const expProfit = reqBigInt(expectedNetProfitWei, "expectedNetProfitWei");
   const gasUnits = reqBigInt(estimatedGasUnits, "estimatedGasUnits", { min: 1n });
@@ -540,6 +575,7 @@ export function planFourBuilderBundleFanout({
   if (!revmGateResult || revmGateResult.passed !== true) {
     reasons.push("REVM_PREGATE_REQUIRED_OR_FAILED");
   }
+  if (order.reason) reasons.push(order.reason);
   if (expProfit <= minNet) {
     reasons.push("EXPECTED_NET_PROFIT_BELOW_MIN_FLOOR");
   }
@@ -596,6 +632,7 @@ export function planFourBuilderBundleFanout({
     publicMempoolAllowed: false,
     zeroMempoolLeakage: true,
     revmGateVerified: revmGateResult?.passed === true,
+    bundleOrderVerified: order.verified,
     estimatedGasUnits: gasUnits,
     expectedNetProfitWei: expProfit,
     strictTipCeilingWei: effectiveCeil > 0n ? effectiveCeil : 0n,

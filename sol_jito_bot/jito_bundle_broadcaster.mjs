@@ -58,6 +58,7 @@ import {
   buildSignedV0Transaction,
   isValidPubkey,
 } from "./sol_live_tx_signer.mjs";
+import { assertJitoBackrunBundle } from "./jito_bundle_order_guard.mjs";
 
 export const BROADCASTER_SCHEMA = "apex.sol_jito.bundle_broadcaster.v1";
 export const LIVE_EXECUTOR_BROADCAST_CAPABLE = true;
@@ -378,6 +379,9 @@ export function createLiveSolanaRpcClient({ rpcUrls, fetchImpl = globalThis.fetc
  * Jito Block Engine JSON-RPC client (`/api/v1/bundles`, https only, multi-region). An optional `x-jito-auth` UUID is
  * sent as a header and never logged. `sendBundle` fails over ONLY when the previous region provably did not take the
  * request; a JSON-RPC rejection is final and an ambiguous transport failure is reported as `unknown` (no resend).
+ * Backrun only (hard line 1): before any I/O `sendBundle` classes every leg from the signed bytes against our fee payer
+ * (`ourSigner` here or per call; they must agree) and refuses (LiveExecutionRefusal, nothing sent) unless the order passes
+ * `assertJitoBackrunBundle`. No caller label is read.
  */
 export function createJitoBlockEngineClient({
   urls,
@@ -385,12 +389,15 @@ export function createJitoBlockEngineClient({
   timeoutMs = 3_000,
   authUuid = null,
   nowFn = () => Date.now(),
+  ourSigner = null,
+  foreignSignerAllowlist = null,
 } = {}) {
   const endpoints = resolveBlockEngineUrls({ urls });
   if (!endpoints.length) throw new RangeError("At least one https Jito Block Engine URL is required when armed");
   if (typeof fetchImpl !== "function") throw new TypeError("fetch implementation is required");
   const auth = typeof authUuid === "string" && authUuid.trim() ? authUuid.trim() : null;
   if (auth && !/^[A-Za-z0-9-]{8,128}$/.test(auth)) throw new RangeError("Jito auth UUID has an invalid format");
+  if (ourSigner !== null && !isValidPubkey(ourSigner)) throw new RangeError("ourSigner must be a base58 public key");
   const headers = auth ? { "x-jito-auth": auth } : {};
   const safe = endpoints.map((u) => redactUrl(u));
   const cooldown = endpoints.map(() => 0);
@@ -431,12 +438,18 @@ export function createJitoBlockEngineClient({
      * Sends ONE bundle of base64 transactions. Returns `{ status: "SENT", bundleId, endpoint }`, `{ status: "REJECTED" }`
      * (the engine answered with a JSON-RPC error) or `{ status: "UNKNOWN" }` (the request may have arrived).
      */
-    async sendBundle(transactionsBase64) {
+    async sendBundle(transactionsBase64, { ourSigner: callSigner = null } = {}) {
       if (!Array.isArray(transactionsBase64) || transactionsBase64.length < 1 || transactionsBase64.length > MAX_BUNDLE_TRANSACTIONS) {
         throw new RangeError(`a bundle holds 1-${MAX_BUNDLE_TRANSACTIONS} transactions`);
       }
       if (!transactionsBase64.every((t) => typeof t === "string" && /^[A-Za-z0-9+/]+={0,2}$/.test(t) && t.length <= 1_700)) {
         throw new RangeError("bundle transactions must be canonical base64 strings");
+      }
+      if (ourSigner !== null && callSigner !== null && ourSigner !== callSigner) throw new LiveExecutionRefusal("BUNDLE_SIGNER_MISMATCH");
+      try {
+        assertJitoBackrunBundle(transactionsBase64, { ourFeePayer: ourSigner ?? callSigner, foreignSignerAllowlist });
+      } catch (err) {
+        throw new LiveExecutionRefusal(err?.code ?? "BUNDLE_ORDER_REFUSED", err?.message ?? "");
       }
       const errors = [];
       for (let k = 0; k < endpoints.length; k++) {
@@ -1061,6 +1074,11 @@ export function createLiveBundleExecutor({
     if (!reduceOnly && journal.pending().length >= maxPendingBundles) return refuse("journal", "MAX_PENDING_BUNDLES");
     if (!reduceOnly && journal.recentFailedOnchain().length > 0) return refuse("journal", "ONCHAIN_FAILURE_LATCHED");
     if (journal.get(signed.txSignature)) return refuse("journal", "ALREADY_JOURNALED");
+    try {
+      assertJitoBackrunBundle([signed.base64], { ourFeePayer: signer.publicKey });
+    } catch (err) {
+      return refuse("bundle_order", err?.code ?? "BUNDLE_ORDER_REFUSED", { txSignature: signed.txSignature });
+    }
 
     try {
       journal.recordSigned({
@@ -1080,9 +1098,10 @@ export function createLiveBundleExecutor({
     stats.broadcastsAttempted += 1;
     let sent;
     try {
-      sent = await blockEngine.sendBundle([signed.base64]);
+      sent = await blockEngine.sendBundle([signed.base64], { ourSigner: signer.publicKey });
     } catch (err) {
-      sent = { status: "UNKNOWN", detail: errText(err, 160) };
+      // a LiveExecutionRefusal is thrown before any I/O: definitely not sent
+      sent = { status: err instanceof LiveExecutionRefusal ? "REJECTED" : "UNKNOWN", detail: errText(err, 160) };
     }
     if (sent.status === "SENT") {
       journal.markSent(signed.txSignature, { bundleId: sent.bundleId, endpoint: sent.endpoint });

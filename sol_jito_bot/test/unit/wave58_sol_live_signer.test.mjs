@@ -468,8 +468,11 @@ test("Block Engine client: sendBundle wire format + x-jito-auth, 429 failover, a
     return handler(url, body);
   };
   const ok = (id, result) => new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), { status: 200 });
-  const tx = "AQID";
+  // W65: a real signed tx paid by our signer (the client now refuses unreadable bytes and bundles with no leg of ours)
+  const txMsg = Buffer.concat([Buffer.from([1, 0, 0, 1]), S.base58Decode(PAYER), Buffer.alloc(32, 9), Buffer.from([0])]);
+  const tx = Buffer.concat([Buffer.from([1]), Buffer.from(SIGNER.sign(txMsg)), txMsg]).toString("base64");
   let client = B.createJitoBlockEngineClient({
+    ourSigner: PAYER,
     urls: ["https://frankfurt.mainnet.block-engine.jito.wtf", "https://ny.mainnet.block-engine.jito.wtf"],
     authUuid: "0f2b5c1e-1111-4222-8333-944455556666",
     fetchImpl: mk((url, body) => (url.includes("frankfurt") ? new Response("{}", { status: 429, headers: { "retry-after": "2" } }) : ok(body.id, "ab".repeat(32)))),
@@ -486,6 +489,7 @@ test("Block Engine client: sendBundle wire format + x-jito-auth, 429 failover, a
 
   seen.length = 0;
   client = B.createJitoBlockEngineClient({
+    ourSigner: PAYER,
     urls: ["https://frankfurt.mainnet.block-engine.jito.wtf", "https://ny.mainnet.block-engine.jito.wtf"],
     fetchImpl: mk(() => {
       throw Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
@@ -495,6 +499,7 @@ test("Block Engine client: sendBundle wire format + x-jito-auth, 429 failover, a
   assert.equal(seen.length, 1, "an ambiguous failure is never re-sent to another region");
 
   client = B.createJitoBlockEngineClient({
+    ourSigner: PAYER,
     urls: ["https://frankfurt.mainnet.block-engine.jito.wtf"],
     fetchImpl: mk((url, body) => new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32602, message: "bundle rejected" } }), { status: 200 })),
   });
