@@ -74,11 +74,13 @@ def test_send_path_is_one_fsync_no_rewrite_and_no_reread(tmp_path, monkeypatch):
         return real_fsync(fd)
 
     def wd(*a, **k):
-        calls["write_durable"] += 1
+        if threading.get_ident() == me:                                       # this test's own sends only (W66)
+            calls["write_durable"] += 1
         return real_wd(*a, **k)
 
     def disk(*a, **k):
-        calls["disk"] += 1
+        if threading.get_ident() == me:                                       # this test's own sends only (W66)
+            calls["disk"] += 1
         return real_disk(*a, **k)
     monkeypatch.setattr(os, "fsync", fsync)
     monkeypatch.setattr(fsutil, "write_durable", wd)
