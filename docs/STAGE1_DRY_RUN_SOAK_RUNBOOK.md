@@ -60,7 +60,9 @@ Arming paths in the merged matrix: `v3_path` = `tokyo-v3` + `eu-solana` (13 slee
 
 The env file for the soak holds **RPC URLs and addresses only**. Do not put any private key, keypair path, mnemonic or
 Telegram token in it yet; the soak tool strips every secret-named variable from the supervisor's environment anyway and
-lists the names it withheld in `meta.json`.
+lists the names it withheld in `meta.json`. A key-file variable (`*_KEY_FILE`, `*_KEYFILE`, `*_KEYPAIR_PATH`,
+`*_KEY_PATH`, `*_KEYSTORE`) that names an existing file **refuses the run** (W65): checked by variable name and file
+existence only, the file is never opened and its path and contents are never printed.
 
 ## 4. Owner commands (Tokyo; repeat with `--plan eu-solana` on the EU/US host)
 
@@ -105,8 +107,16 @@ Attach instead of stopping the service (systemd or Docker `fleet-supervisor` alr
 tool cannot strip secrets from the service's environment; it still checks DISARMED on every sample.
 
 Self-test of the harness without any network or bot (what the PR ran):
-`python -m apex.stage1_dry_run_soak run --plan tokyo-v3 --fake-fleet --duration-s 120 --interval-s 5`. Fake-fleet reports
-are marked `fake_fleet: true` and never count in `merge`.
+`python -m apex.stage1_dry_run_soak run --plan tokyo-v3 --fake-fleet --duration-s 120 --interval-s 5`. Only a fake fleet
+may scale the thresholds to `--duration-s`; its report carries `fake_fleet: true`,
+`soak_evidence: HARNESS_SELF_TEST_NOT_A_SOAK`, `counts_as_soak: false` and a "HARNESS SELF-TEST — NOT A SOAK" banner, and
+never counts in `merge`.
+
+**Only a full 24h window is a soak (W65, audit R-004).** A real or attach run is always judged against the full
+`Thresholds()` (`min_duration_s` 86 400), whatever `--duration-s` says, in `run` and in `evaluate`. `--duration-s 3300`
+still works for a rehearsal but reads `INCOMPLETE` (exit 1, `soak_evidence: SHORT_WINDOW_NOT_A_SOAK`, "NOT A SOAK"
+banner), never `PASS`. `merge` treats any sleeve whose report window is under 86 400 s as not soaked (`soaked: false`,
+listed in `blocking_sleeves`), whatever verdict that report carries.
 
 ## 5. DISARMED contract (refusal = exit 2, nothing started)
 
@@ -118,6 +128,10 @@ are marked `fake_fleet: true` and never count in `merge`.
   into go-live. Until the supervisor takes `--state-root` (Lane B proposal, `docs/pending/W62_OPS_LANE_B_FOLLOWUPS.md`) a
   real (non-attach) run needs a dedicated soak checkout: `touch state/paper/SOAK_ROOT` there and pass
   `--state-root state/paper`. The mev_bot family always needs that, because its sealed code fixes `state/paper/<id>`;
+- a run folder (`--run-dir` / `--resume`) inside the checkout's go-live state (`state/paper`, `state/mainnet`,
+  `state/testnet`), refused before anything is written, and a state root inside `state/mainnet` or `state/testnet` (W65,
+  audit N-005); the default run folder `state/soak/stage1/<plan>_<UTC>` is outside them;
+- a key-file variable that names an existing file (`KEY_FILE_PRESENT:<NAME>`, name only; W65, audit N-004 / section 3);
 - a host lease (`fleet_owner.json`, #577) in the state root held by another fleet host id, an unreadable lease, or a
   generic / empty host id (the supervisor would exit 2 mid-soak); a go-live `state/paper` lease of another host is a WARN;
 - any `ARMED` / `*_ARMED` latch file under `state/` (`state/mainnet/ARMED`, `state/carry/ARMED`, …);
@@ -135,7 +149,7 @@ Mid-soak, any sample that shows the supervisor `fleet_live_armed`, a bot `live_a
 | Gate | PASS | WARN | FAIL |
 |---|---|---|---|
 | `disarmed_invariant` | 0 breaches | — | any breach |
-| `duration` | window ≥ 86 400 s | — | shorter → `INCOMPLETE` |
+| `duration` | window ≥ 86 400 s (never scaled for a real or attach run) | — | shorter → `INCOMPLETE` |
 | `uptime` | supervisor `cumulative_uptime_ms` increase ≥ 98 % of the sampled window (restart-aware); without that field (or for the idle atom): state `RUNNING` (atom: `IDLE_DISARMED`) in ≥ 98 % of samples | — | < 98 % |
 | `no_quarantine_or_halt` | never `QUARANTINED` / `BOT_HALTED` / `GLOBAL_HALTED` / `NOT_DEPLOYED` | — | any |
 | `restarts` | ≤ 6 per 24 h: supervisor `restarts_total` increase (any restart: crash, clean exit, deadman); without that field, `total_failures` increase | — | more |
@@ -147,12 +161,20 @@ Mid-soak, any sample that shows the supervisor `fleet_live_armed`, a bot `live_a
 | `rpc_errors` | ≤ 1 % of readable samples carry an RPC / scanner error | ≤ 5 % | > 5 % |
 | `latency_p95` | ≤ ceiling (mev_bot / v3 / felix 850 ms, sol / meme 1 000 ms, pga / hypercore 2 000 ms, sui / atom 1 500 ms, EVM scanners 3 000 ms) | ≤ 1.5 × ceiling | above; `N/A` when the sleeve publishes no latency |
 | `opportunity_visibility` | > 0 opportunities seen | 0 (quiet market or missing telemetry) | — |
+| `accepted_plans` (W65, audit R-117) | > 0 plans accepted by the bot's own pre-send gate (`acceptedCount`, summed over samples) | 0 evaluated and 0 opportunities (quiet market or dead scanner), or no `evaluatedCount` / `plannedCount` / `acceptedCount` in the status (`ACCEPTED_PLANS_UNMEASURED`) | candidates evaluated or opportunities seen, but 0 accepted (`ZERO_ACCEPTED_PLANS`: armed, the bot would never send) |
+| `sim_net_profit` (W65) | simulated net (cumulative `soakMetrics` total, else peak snapshot) ≥ 0 | < 0 (`NEGATIVE_SIMULATED_NET_PROFIT`) | — ; `N/A` when the sleeve publishes no profit |
 | `monitor_coverage` | samples × interval ≥ 95 % of the window | below | — |
 
 Plan gates: supervisor status fresh (≤ 60 s) in ≥ 98 % of samples, `GLOBAL_HALT` never, fleet disarmed throughout.
 Verdicts: sleeve `PASS` / `PASS_WITH_WARNINGS` / `FAIL` / `INCOMPLETE` / `NOT_SOAKED`; the run is `FAIL` if any gate fails.
+Zero opportunities seen and negative simulated net profit are WARNs: they can never read a clean `PASS`, and the owner
+sees them as `PASS_WITH_WARNINGS`; the economic go / no-go per bot stays the owner's review (the soak is the operations gate).
+Each report carries `soak_evidence` (`FULL_24H_WINDOW` / `SHORT_WINDOW_NOT_A_SOAK` / `HARNESS_SELF_TEST_NOT_A_SOAK`) and
+`counts_as_soak` (true only for a full window with a `PASS` / `PASS_WITH_WARNINGS` verdict).
 
-Metrics reported per sleeve: opportunities (peak and mean per-sample snapshot, samples with ≥ 1), simulated net profit in
+Metrics reported per sleeve: candidates evaluated and plans accepted by the bot's pre-send gate (per-cycle counts summed
+over the samples, so a sampled count, not a window total; `candidates_evaluated_sampled`, `plans_accepted_sampled`,
+`candidate_samples`), opportunities (peak and mean per-sample snapshot, samples with ≥ 1), simulated net profit in
 USD (peak / mean snapshot), latency p50 / p95, restarts (+ source), deadman stops, last exit code, uptime source, last
 redacted error, and the metric source (`explicit` verified status paths, `generic` documented key scan, or the cumulative
 `soakMetrics` block). Snapshot values are views of each bot's own status file. When a bot publishes `soakMetrics`
