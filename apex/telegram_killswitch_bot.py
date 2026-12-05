@@ -86,6 +86,13 @@ HALT_SCOPE_DISCLAIMER: str = (
     "NOT halted: HL mainnet loop, hl_core_exec runners, bn_hl_pair carry executor. "
     "Use Control Center HALT/FLATTEN or state/mainnet/HALT."
 )
+# W66 (after #665): /halt all writes state/paper/GLOBAL_HALT, and the funded HL mainnet loop on this host reads that file as its own
+# HALT (apex.live.mainnet.halt_in_place). Only the per-target /halt leaves mainnet untouched, so it keeps HALT_SCOPE_DISCLAIMER.
+GLOBAL_HALT_SCOPE_NOTE: str = (
+    "HL mainnet loop on this host: HELD by GLOBAL_HALT (opens nothing; FLATTEN, limits and stops still act). "
+    "NOT halted: hl_core_exec testnet runners, bn_hl_pair carry executor. "
+    "Lift: delete state/paper/GLOBAL_HALT on this host (Control Center Lift HALT clears only state/mainnet/HALT)."
+)
 BOT_TOKEN_ENV_VAR: str = "APEX_TELEGRAM_BOT_TOKEN"
 OWNER_CHAT_ID_ENV_VAR: str = "APEX_TELEGRAM_OWNER_CHAT_ID"
 
@@ -955,7 +962,7 @@ class TelegramKillSwitchBot:
             lines.append(f"- Message age: {age_s}s")
         for tid in failed_targets:
             lines.append(f"- FAILED: {tid}")
-        lines.append(f"- {HALT_SCOPE_DISCLAIMER}")
+        lines.append(f"- {GLOBAL_HALT_SCOPE_NOTE}")
         reply = self._scrub("\n".join(lines))
         return CommandResult(
             ok=not partial,

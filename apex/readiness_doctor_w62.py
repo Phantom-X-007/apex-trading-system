@@ -22,7 +22,8 @@ Checks:
   w62_hl_vault_bound               vault hashed into the signing call; a vault signer must be wired (#574 B6).
   w62_fleet_rail_hold_split        RAIL_HOLD (recoverable read errors) vs sticky RAIL_HALT (#565).
   w62_carry_pending_isolation      an unknown outcome freezes only its own pair (#567).
-  w62_telegram_mainnet_kill        /halt and /flatten create mainnet HALT/FLATTEN create-only; /arm refused (#575).
+  w62_telegram_mainnet_kill        the phone kill path the deploy files start holds mainnet: the bot's /halt all writes
+                                   state/paper/GLOBAL_HALT and mainnet.halt_in_place() reads it (#665); /arm refused (#575).
   w62_netfix_no_override           blocked exchange domains never get a DNS fallback; no env override (#571).
   w62_o4_gate_seal                 the order gate verifies the O4 alert seal (#550).
   live_status_feeds                7 /api/live/* + 5 /api/desk/* routes registered and viewer-safe; each feed's current status.
@@ -102,6 +103,9 @@ W62_INSPECTED_FILES: tuple[str, ...] = (
     "apex/live/mainnet_fleet_wiring.py",
     "apex/carry_exec/engine.py",
     "apex/ops/telegram_kill_bridge.py",
+    "apex/telegram_killswitch_bot.py",
+    "apex/live/mainnet.py",
+    "deploy/systemd/apex-telegram-killswitch.service",
     "apex/netfix.py",
     "apex/live/order_gate.py",
     "apex/app/server.py",
@@ -660,9 +664,80 @@ def check_w62_carry_pending(root: Path) -> dict[str, Any]:
                   "an unknown outcome freezes only its own pair; other pairs keep risk-driven reductions", {"pending_isolated": isolated})
 
 
+PHONE_BOT_MODULE = "apex.telegram_killswitch_bot"
+PHONE_BRIDGE_MODULE = "apex.ops.telegram_kill_bridge"
+PHONE_KILL_MODULES: tuple[str, ...] = (PHONE_BOT_MODULE, PHONE_BRIDGE_MODULE)
+PHONE_KILL_DEPLOY_FILES: tuple[str, ...] = ("deploy/compose.yml", "deploy/systemd/apex-telegram-killswitch.service")
+_RUN_MODULE_RE = re.compile(r"-m\s+(apex(?:\.[A-Za-z_][A-Za-z0-9_]*)+)")
+
+
+def _phone_kill_deployed(root: Path) -> list[str]:
+    """The phone kill modules the deploy files start (`python -m <module>`), in PHONE_KILL_MODULES order. A deploy file that is
+    absent is skipped; one that cannot be read is skipped too (the check then fails on 'no phone kill path deployed')."""
+    seen: set[str] = set()
+    for rel in PHONE_KILL_DEPLOY_FILES:
+        text, err = D._read_text_regular(root / rel)
+        if err is None and text is not None:
+            seen.update(m.group(1) for m in _RUN_MODULE_RE.finditer(text))
+    return [m for m in PHONE_KILL_MODULES if m in seen]
+
+
+def _check_phone_bot_global_halt(root: Path, errors: list[str]) -> None:
+    """The deployed bot (apex.telegram_killswitch_bot): /halt all writes state/paper/GLOBAL_HALT (an empty flag on a full disk), never
+    an ARMED path, refuses /arm; and the funded mainnet loop reads that file as its own HALT (R-002, #665). The bot's container mounts
+    state/mainnet read-only, so GLOBAL_HALT is the only way the phone holds Stage 2."""
+    rel = "apex/telegram_killswitch_bot.py"
+    tree, text, err = _parse(root, rel)
+    if err:
+        errors.append(err)
+    elif tree is not None and text is not None:
+        if not re.search(r"""_global_halt_path\s*=\s*_safe_paper_path\(\s*[\w.]+\s*,\s*["']GLOBAL_HALT["']\s*\)""", text):
+            errors.append(f"{rel}:global_halt_path_not_state/paper/GLOBAL_HALT")
+        halt_all = _any_func(tree, "_exec_halt_all")
+        if halt_all is None or "_write_flag_json(self._global_halt_path" not in _segment(text, halt_all):
+            errors.append(f"{rel}:halt_all_does_not_write_GLOBAL_HALT")
+        writer, empty = _func(tree.body, "_write_flag_json"), _func(tree.body, "_create_empty_flag")
+        if writer is None or not _calls(writer, "_create_empty_flag") or empty is None or "O_EXCL" not in _segment(text, empty):
+            errors.append(f"{rel}:GLOBAL_HALT_lacks_disk_full_fallback")
+        safe = _func(tree.body, "_safe_paper_path")
+        if safe is None or '"FORBIDDEN_ARMED_PATH"' not in _segment(text, safe):
+            errors.append(f"{rel}:paper_path_does_not_refuse_ARMED")
+        if '"COMMAND_FORBIDDEN_NEVER_ARMS_MAINNET"' not in text or '"/arm"' not in text:
+            errors.append(f"{rel}:arm_commands_not_refused")
+    mrel = "apex/live/mainnet.py"
+    tree, text, err = _parse(root, mrel)
+    if err:
+        errors.append(err)
+    elif tree is not None and text is not None:
+        node = _nodes(tree.body).get("GLOBAL_HALT")
+        if node is None or _segment(text, node).replace("'", '"') != 'Path("state/paper/GLOBAL_HALT")':
+            errors.append(f"{mrel}:GLOBAL_HALT_not_state/paper/GLOBAL_HALT")
+        hip = _func(tree.body, "halt_in_place")
+        if hip is None or "_flag_present(GLOBAL_HALT)" not in _segment(text, hip):
+            errors.append(f"{mrel}:halt_in_place_ignores_GLOBAL_HALT")
+
+
 def check_w62_telegram_kill(root: Path) -> dict[str, Any]:
-    rel = "apex/ops/telegram_kill_bridge.py"
+    """The phone kill path that is actually deployed holds the funded mainnet loop. The deploy files name the module: the bot
+    (apex.telegram_killswitch_bot, deploy/compose.yml + systemd) is checked through GLOBAL_HALT and mainnet.halt_in_place(); the
+    bridge (apex.ops.telegram_kill_bridge) is checked only when a deploy file starts it. Neither started: FAIL."""
     errors: list[str] = []
+    deployed = _phone_kill_deployed(root)
+    if not deployed:
+        errors.append(f"no_phone_kill_path_deployed({','.join(PHONE_KILL_DEPLOY_FILES)})")
+    if PHONE_BOT_MODULE in deployed:
+        _check_phone_bot_global_halt(root, errors)
+    if PHONE_BRIDGE_MODULE in deployed:
+        _check_phone_bridge_create_only(root, errors)
+    return _check("w62_telegram_mainnet_kill", "Deployed Phone Kill Path Holds Mainnet (#575, #665)", errors,
+                  "deployed: " + ", ".join(deployed) + (" (/halt all writes state/paper/GLOBAL_HALT; mainnet.halt_in_place() reads it; "
+                                                        "/arm refused)" if PHONE_BOT_MODULE in deployed else "")
+                  + (" (bridge: mainnet HALT/FLATTEN create-only)" if PHONE_BRIDGE_MODULE in deployed else ""),
+                  {"deployed": deployed, "bridge_checked": PHONE_BRIDGE_MODULE in deployed})
+
+
+def _check_phone_bridge_create_only(root: Path, errors: list[str]) -> None:
+    rel = "apex/ops/telegram_kill_bridge.py"
     tree, text, err = _parse(root, rel)
     if err:
         errors.append(err)
@@ -690,8 +765,6 @@ def check_w62_telegram_kill(root: Path) -> dict[str, Any]:
             errors.append(f"{rel}:_write_live_flags_not_allowlisted_create_only")
         if '"COMMAND_FORBIDDEN_NEVER_ARMS_MAINNET"' not in text or '"/arm"' not in text:
             errors.append(f"{rel}:arm_commands_not_refused")
-    return _check("w62_telegram_mainnet_kill", "Telegram Kill Path Writes Mainnet HALT/FLATTEN Create-Only (#575)", errors,
-                  "/halt and /flatten create state/mainnet/HALT and state/mainnet/book/FLATTEN create-only (O_EXCL); /arm refused", {})
 
 
 def _env_keys(tree: ast.Module) -> list[str]:

@@ -1,4 +1,4 @@
-"""Wave 27 PR 13 + Wave 30-D + Wave 33-E + Wave 35-D + Wave 38-C + Wave 41-F + Wave 42-F + Wave 46-C + Wave 49 + Wave 51–61 Capstone (v23.1.0 -> v23.2.0 -> v24.0.0 -> v25.0.0 -> v26.0.0 -> v26.1.0 -> v26.1.1 -> v26.2.0 -> v26.3.0 -> v26.8.0) — Live All-Desks Control Center Refresh Orchestrator (Pure Lane A).
+"""Wave 27 PR 13 + Wave 30-D + Wave 33-E + Wave 35-D + Wave 38-C + Wave 41-F + Wave 42-F + Wave 46-C + Wave 49 + Wave 51–61 Capstone (v23.1.0 -> v23.2.0 -> v24.0.0 -> v25.0.0 -> v26.0.0 -> v26.1.0 -> v26.1.1 -> v26.2.0 -> v26.3.0 -> v26.9.0) — Live All-Desks Control Center Refresh Orchestrator (Pure Lane A).
 
 Strictly read-only public HTTPS + local disk lake/state orchestrator that refreshes
 all 38 institutional/Master Strategy/Solana feeds plus all 20 live cross-desk,
@@ -243,7 +243,7 @@ ZERO_CAP_4CHAIN_PREFLIGHT_SCHEMA: str = "apex.zero_cap_4chain_preflight.v1"
 LIVE_FUNDING_READINESS_SCHEMA: str = "apex.live_funding_readiness.v1"
 MULTI_VENUE_GOLIVE_CONNECTOR_SCHEMA: str = "apex.multi_venue_golive_connector.v1"
 REFRESH_REPORT_SCHEMA: str = "apex.live_master_refresh_report.v1"
-CONTROL_CENTER_VERSION: str = "26.8.0"
+CONTROL_CENTER_VERSION: str = "26.9.0"
 CORE_STAGES_TOTAL: int = 26
 
 # Wave 41-F: Stages 27–39 — (stage, state name, module, expected schema, module verifier, evidence class).
