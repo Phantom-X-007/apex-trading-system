@@ -94,6 +94,9 @@ node deploy/tomorrow_golive_launch.mjs --dry-run-manifest
         {"bots": {"mev_bot": {"enabled": true, "allowLive": true}}}
         ```
      3. **Per-bot armed flag (`/etc/apex/fleet.env`, `chmod 600`):** set `APEX_MEV_LIVE_ARMED=1` (keeping all other `*_LIVE_ARMED=0`), then restart `apex-mev-fleet` (`sudo systemctl restart apex-mev-fleet`) and confirm `live_armed_effective: "1"` ONLY for `mev_bot` in fleet status.
+     Before that restart, set both of these too, or the armed start is refused (exit 2, #645):
+     - **Explicit fleet host id:** install `deploy/systemd/apex-mev-fleet.service.d/host-id.conf.example` as `/etc/systemd/system/apex-mev-fleet.service.d/host-id.conf` with this host's own id (not its hostname, e.g. `tokyo-mev-1`). If the supervisor already ran on this host under the hostname, stop it and delete `state/paper/fleet_owner.json` once before the first armed start (`deploy/README.md`, "The fleet host lease").
+     - **One key and one executor per armed bot per chain:** two armed bots on the same key or executor on one chain refuse with `SIGNER_COLLISION`. Arming only `mev_bot`, as here, never collides; arming more bots needs one `<PREFIX>_PRIVATE_KEY_FILE` and one `<PREFIX>_EXECUTOR_V3_ADDRESS_<chainId>` each (`deploy/README_VPS_FLEET.md`, "Keys, executors and sweeps").
    - Monitor the first 2 hours live: confirm revert-gas breaker thresholds, positive realized profit net of HYPE gas, and `0.15 HYPE` gas floor alerting.
 
 ---
@@ -323,7 +326,7 @@ Send `/halt all` from the authorized owner Telegram chat and verify within **≤
 3. Every running dry-run fleet bot transitions to `halted: true` in its `keeper_status.json` (and exits `3` under `--once`) without making further scan/quote RPC calls.
 4. `pga_gas_optimizer/fee_advisory.json` flips to `halted: true`, causing all downstream PGA advisory consumers to fail closed (`ADVISORY_HALTED`).
 
-**Multi-host rule (Phase 4 adds a second VPS):** a `/halt` only reaches the host whose kill switch received it, because `GLOBAL_HALT` is a file in that host's `state/paper`. Give every host (Tokyo, and the Frankfurt / Amsterdam / New York Solana VPS) its own kill switch with its **own** bot token in its own `/etc/apex/telegram.env`: Telegram serves one `getUpdates` poller per token, so two hosts sharing a token steal each other's commands. Run this step on every host, and in an incident send `/halt all` to every host's bot (or create `state/paper/GLOBAL_HALT` on each). `APEX_FLEET_HOST_ID` (systemd `%H`, compose falls back to `APEX_HOST_ID`) names each supervisor's host.
+**Multi-host rule (Phase 4 adds a second VPS):** a `/halt` only reaches the host whose kill switch received it, because `GLOBAL_HALT` is a file in that host's `state/paper`. Give every host (Tokyo, and the Frankfurt / Amsterdam / New York Solana VPS) its own kill switch with its **own** bot token in its own `/etc/apex/telegram.env`: Telegram serves one `getUpdates` poller per token, so two hosts sharing a token steal each other's commands. Run this step on every host, and in an incident send `/halt all` to every host's bot (or create `state/paper/GLOBAL_HALT` on each). `APEX_FLEET_HOST_ID` names each supervisor's host. Set it explicitly per host with the drop-in `deploy/systemd/apex-mev-fleet.service.d/host-id.conf.example` (installed as `host-id.conf`, a unique id that is not the hostname, e.g. `tokyo-mev-1`); compose falls back to `APEX_HOST_ID`. The unit's `%H` (the hostname) is only the disarmed default: with any bot armed the supervisor refuses it (exit 2, #645).
 
 ### Step 5 — Verify Mainnet `stack_core` Emergency Markers (Phase 2 Host)
 

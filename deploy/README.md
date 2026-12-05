@@ -122,9 +122,27 @@ The first scoring pass takes about 15 minutes, as it paces its requests. The hou
 ### The fleet host lease (`state/paper/fleet_owner.json`)
 
 The MEV fleet supervisor (`deploy/fleet_supervisor.mjs`) records which host owns a `state/paper` folder in
-`state/paper/fleet_owner.json`: the host id, boot id, pid namespace and a heartbeat. The host id is `APEX_FLEET_HOST_ID` (the
-systemd unit sets it to `%H`, the hostname), else the hostname. A generic name (`localhost`, `ubuntu`, `debian`, `apex-server`)
-is refused, so set `APEX_FLEET_HOST_ID` in a drop-in on a host that has one.
+`state/paper/fleet_owner.json`: the host id, boot id, pid namespace and a heartbeat. The host id is `APEX_FLEET_HOST_ID`.
+
+- **Set an explicit fleet host id on every host (#645).** The unit's `APEX_FLEET_HOST_ID=%H` is only the **disarmed default**:
+  `%H` is the machine hostname, which a cloned VM image keeps. With any bot armed, the supervisor refuses to start (exit 2)
+  when `APEX_FLEET_HOST_ID` is missing or equals the machine hostname. Install the drop-in with this host's own id, one that
+  is not its hostname (for example `tokyo-mev-1`):
+
+  ```bash
+  sudo install -d -m 755 /etc/systemd/system/apex-mev-fleet.service.d
+  sudo install -m 644 deploy/systemd/apex-mev-fleet.service.d/host-id.conf.example \
+    /etc/systemd/system/apex-mev-fleet.service.d/host-id.conf
+  sudoedit /etc/systemd/system/apex-mev-fleet.service.d/host-id.conf   # replace REPLACE_WITH_UNIQUE_HOST_ID
+  sudo systemctl daemon-reload
+  ```
+
+  The template's placeholder `REPLACE_WITH_UNIQUE_HOST_ID` and the generic names `localhost`, `ubuntu`, `debian` and
+  `apex-server` are refused whether armed or not. A second host or a cloned image gets a new id **and** its own keys.
+- **One-off migration to the explicit id.** A lease written under the hostname (what the unit's `%H` disarmed default resolves to) belongs to a different
+  host id, so after you set the explicit id the supervisor refuses it (exit 2, "this state root is leased to fleet host …").
+  Stop the old supervisor first (`sudo systemctl stop apex-mev-fleet`), then delete `state/paper/fleet_owner.json` on this host
+  and start again. Do this once, on the host that owns the state, never while its fleet may still run.
 
 - A `state/` copied to another host carries the first host's lease. The supervisor there refuses to start (exit 2) instead of
   running a second fleet on the same keys. That is the point of the lease: do not work around it.
