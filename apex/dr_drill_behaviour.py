@@ -122,7 +122,8 @@ def _import_targets(drill_id: str, root: Path) -> dict:
         try:
             mod = importlib.import_module(name)
         except Exception as exc:                              # an import that fails for any reason fails the drill, never passes it
-            raise _DrillFailure("MODULE_IMPORT_FAILED", f"{name}: {type(exc).__name__}") from None
+            missing = f" ({exc.name})" if isinstance(exc, ModuleNotFoundError) and exc.name else ""
+            raise _DrillFailure("MODULE_IMPORT_FAILED", f"{name}: {type(exc).__name__}{missing}") from None
         source = getattr(mod, "__file__", None)
         if not source or not Path(source).is_file():
             raise _DrillFailure("MODULE_MISSING", f"{name} has no source file (a stale import is not the code under test)")
