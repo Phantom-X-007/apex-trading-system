@@ -68,9 +68,9 @@ def test_stamp_is_the_readers_host_id_and_refuses_shared_names(machine, monkeypa
     row = {"k": "intent", "cloid": "c1"}
     machine("machine-A")
     assert HS.stamped(row) == {**row, "host": "machine-A", "boot_id": "boot-1"} and row == {"k": "intent", "cloid": "c1"}
-    monkeypatch.setattr(xs, "host_id", lambda env=None: "   ")
+    monkeypatch.setattr(HS, "host_id", lambda env=None: "   ")
     assert HS.stamp() == {}
-    monkeypatch.setattr(xs, "host_id", lambda env=None: (_ for _ in ()).throw(OSError("no hostname")))
+    monkeypatch.setattr(HS, "host_id", lambda env=None: (_ for _ in ()).throw(OSError("no hostname")))
     assert HS.stamp() == {}                                                # never raises: the row is written unstamped
 
 

@@ -9,11 +9,16 @@ reader is wired into a running loop yet.
 | 1   | carry_exec journal (`apex/carry_exec/executor.py`)         | every row (`Journal.append`)           | row top level   | #618                    |
 | 2   | HL universal router / DualGateRail / CEX multi-venue rail  | every entry (`HashChainJournal.append`) | `body`         | #619 (stacked on #618)  |
 | 3-5 | mt5 / prediction / deribit rail kernel                     | every record (`_RailBase._try_append`) | `data`          | #621 (stacked on #618)  |
+| 6   | Stage 5 / 6 executors (`apex/live/stage5_7_live_executors.py`) | every EXEC5_/EXEC6_ row (`_journal`) | `data`          | this PR (W63 review P2) |
 
 `host_stamp.stamp()` is `{"host": exch_stops.host_id(), "boot_id": <this boot>}`; a shared or empty host id (`SHARED_HOST_IDS`,
 pinned equal to `mainnet.SHARED_HOST_IDS` and the readers') stamps nothing, exactly as the readers count such a stamp as none, so
 those rows stay unstamped and not owned by default. `stamp()` never raises (a row that cannot be stamped is written unstamped,
-never refused, so a reduction is never blocked). New rows carry the stamp inside the hashed record; old rows are read and verified
+never refused, so a reduction is never blocked) but is never quiet: it first records a structured alert
+(`host_stamp.record_fault`: ERROR log `ALERT HOST_STAMP_FAILED {json}` and `host_stamp.FAULTS`). A writer that must not write an
+unstamped row calls `stamp_checked()`, which raises `HostStampError`: Stage 5 / 6 refuse an opening whose plan row cannot be stamped
+(`HOST_STAMP_FAILED`) and write every other row unstamped with `host_stamp_fault`. `host_stamp` is a leaf (stdlib only; its
+`host_id()` is test-pinned equal to `exch_stops.host_id`). New rows carry the stamp inside the hashed record; old rows are read and verified
 unchanged, and files mixing old and new rows verify and replay. Ids journaled before a writer stamped stay unowned without the
 reviewed `legacy_unstamped_owned=True` opt-in (see below).
 
