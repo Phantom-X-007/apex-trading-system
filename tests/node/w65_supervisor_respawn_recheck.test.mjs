@@ -223,16 +223,19 @@ describe("P3: dotenv vault, no needless read of mev_bot/.env, skew floor", () =>
     assert.throws(() => fleet.armedSignerCollisions(cfg, v3Env()), (e) => e instanceof fleet.ConfigError && /SIGNER_ENV_UNREADABLE: mev_bot_v3 loads mev_bot\/\.env/.test(e.message));
   });
 
-  test("heartbeatFutureToleranceMs = max(min(15 s, stale / 2), 2 x tickMs); an invalid stale limit still fails closed", () => {
+  test("heartbeatFutureToleranceMs never exceeds the stale limit or 15 s; an invalid stale limit still fails closed", () => {
     assert.equal(fleet.heartbeatFutureToleranceMs(120_000, 500), 15_000);
-    assert.equal(fleet.heartbeatFutureToleranceMs(400, 500), 1_000);
+    assert.equal(fleet.heartbeatFutureToleranceMs(400, 500), 400);              // the tick floor is capped at the stale limit
+    assert.equal(fleet.heartbeatFutureToleranceMs(2_000, 5_000), 2_000);
+    assert.equal(fleet.heartbeatFutureToleranceMs(100, 10_000), 100);            // never above the 15 s ceiling either
+    assert.equal(fleet.heartbeatFutureToleranceMs(60_000, 10_000), 15_000);
     assert.equal(fleet.heartbeatFutureToleranceMs(400, 20), 200);
     assert.equal(fleet.heartbeatFutureToleranceMs(400), 200);
     assert.equal(fleet.heartbeatFutureToleranceMs(Number.NaN, 500), 0);
     const dir = mkTmp();
     const file = path.join(dir, "keeper_status.json");
     const now = Date.now();
-    fs.writeFileSync(file, JSON.stringify({ heartbeat_ms: now + 800 }));
+    fs.writeFileSync(file, JSON.stringify({ heartbeat_ms: now + 300 }));   // inside 400 (capped tick floor), outside 200 (half the stale limit)
     assert.equal(fleet.readHeartbeat(file, now, { futureToleranceMs: fleet.heartbeatFutureToleranceMs(400, 500) }).ok, true);
     assert.equal(fleet.readHeartbeat(file, now, { futureToleranceMs: fleet.heartbeatFutureToleranceMs(400) }).reason, "FUTURE_DATED");
   });

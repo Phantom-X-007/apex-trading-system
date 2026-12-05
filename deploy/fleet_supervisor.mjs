@@ -1622,7 +1622,7 @@ function stampFromJson(obj) {
 export const HEARTBEAT_FUTURE_TOLERANCE_MS = 15_000;
 
 /**
- * One bot's skew allowance: max(min(15 s, half its stale limit), 2 x tickMs). The cap keeps a short stale limit from being
+ * One bot's skew allowance: min(stale limit, 15 s, max(min(15 s, half its stale limit), 2 x tickMs)). The cap keeps a short stale limit from being
  * outlasted by a future stamp; the floor keeps a very short stale limit from turning skew below the supervisor's own
  * sampling granularity into a FUTURE_DATED deadman stop.
  */
@@ -1630,7 +1630,9 @@ export function heartbeatFutureToleranceMs(heartbeatStaleMs, tickMs = 0) {
   const half = Math.floor(Number(heartbeatStaleMs) / 2);
   if (!Number.isFinite(half) || half < 0) return 0; // an invalid stale limit fails closed: no future stamp is skew
   const tick = Number(tickMs);
-  return Math.max(Math.min(HEARTBEAT_FUTURE_TOLERANCE_MS, half), Number.isFinite(tick) && tick > 0 ? 2 * Math.floor(tick) : 0);
+  const floor = Number.isFinite(tick) && tick > 0 ? 2 * Math.floor(tick) : 0;
+  // never above the stale limit nor the 15 s ceiling (#652 review P1): a frozen future stamp must not hide a dead bot longer
+  return Math.min(Number(heartbeatStaleMs), HEARTBEAT_FUTURE_TOLERANCE_MS, Math.max(Math.min(HEARTBEAT_FUTURE_TOLERANCE_MS, half), floor));
 }
 
 export function readHeartbeat(file, now, { futureToleranceMs = HEARTBEAT_FUTURE_TOLERANCE_MS } = {}) {
@@ -3025,7 +3027,7 @@ export class FleetSupervisor {
         this.writeBotHalt(bot, now, `GAS_FLOOR_BREACHED:${result.asset}:${result.status}`, GAS_FLOOR_HALT_MARKER);
       }
       if (bot.alive()) this.requestStop(bot, "GAS_FLOOR_BREACHED", now);
-      else if (["PENDING", "BACKOFF"].includes(bot.state)) bot.state = "BOT_HALTED";
+      else if (["PENDING", "BACKOFF", "REFUSED_SIGNER_COLLISION"].includes(bot.state)) bot.state = "BOT_HALTED";
       return false;
     }
     return true;
