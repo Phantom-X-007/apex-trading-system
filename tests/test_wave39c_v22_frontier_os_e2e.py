@@ -63,14 +63,14 @@ CHANGED_FILES = (
 
 # ------------------------------------------------------------------------------------------ 1. versions, assets, syntax
 def test_v22_version_lockstep_across_every_shell_module():
-    assert V.VERSION == "26.7.0"
-    assert V.SHELL == "apex-shell-v26-7"
+    assert V.VERSION == "26.8.0"
+    assert V.SHELL == "apex-shell-v26-8"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "26.7.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
-    assert 'version: "26.7.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
-    assert 'const VERSION = "26.7.0";' in (V2 / "edition_studio.js").read_text(encoding="utf-8")
-    assert 'const VERSION = "26.7.0";' in (V2 / "alert_triage.js").read_text(encoding="utf-8")
-    assert "v26.7.0" in (ROOT / "scripts" / "refresh_live_master_app.py").read_text(encoding="utf-8")
+    assert 'const VERSION = "26.8.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'version: "26.8.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "26.8.0";' in (V2 / "edition_studio.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "26.8.0";' in (V2 / "alert_triage.js").read_text(encoding="utf-8")
+    assert "v26.8.0" in (ROOT / "scripts" / "refresh_live_master_app.py").read_text(encoding="utf-8")
 
 
 def test_index_html_loads_frontier_last_and_the_studio_before_app():
@@ -425,7 +425,7 @@ def _owner_prime(page, url: str, label: str) -> None:
     _go(page, url, "#/home/launch")
     page.wait_for_selector('[data-fos-command-hud="1"]', state="visible", timeout=15000)
     assert page.evaluate("() => document.body.dataset.edition") == "prime"
-    assert page.locator("#brand-edition").text_content().startswith("APEX PRIME · v26.7.0")
+    assert page.locator("#brand-edition").text_content().startswith("APEX PRIME · v26.8.0")
     assert page.locator('canvas.fos-scope-canvas[data-fos-scope="1"]').count() == 1
     page.evaluate("() => { window.__cv = document.querySelector('canvas[data-fos-scope]'); }")
     assert page.locator("#health-line").is_hidden(), "with the HUD mounted the health line keeps quiet"
@@ -498,7 +498,8 @@ def _owner_intafaced(page, url: str, label: str) -> None:
     _wait_hash(page, "#/intafaced")
     page.wait_for_function("() => document.body.dataset.edition === 'intafaced'", timeout=5000)
     page.wait_for_selector('[data-fos-isolation="1"]', state="visible", timeout=10000)
-    assert "3-PLANE ISOLATED" in page.locator('[data-fos-isolation="1"]').text_content()
+    banner = page.locator('[data-fos-isolation="1"]').text_content()
+    assert "3-PLANE DESIGN" in banner and "3-PLANE ISOLATED" not in banner          # W66: design text, never a claim
     assert page.locator('[data-fos-command-hud][data-edition="intafaced"]').count() == 1
     page.wait_for_selector('[data-fos-hedge-matrix="1"]', state="attached", timeout=10000)
     assert page.locator('[data-fos-mm-ladder]').count() >= 1

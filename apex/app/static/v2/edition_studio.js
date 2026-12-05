@@ -1,4 +1,4 @@
-/* APEX Frontier Command OS: 3-Edition Studio (window.ApexEditionStudio), Wave 39-B, v26.7.0.
+/* APEX Frontier Command OS: 3-Edition Studio (window.ApexEditionStudio), Wave 39-B, v26.8.0.
 
    Three editions of one OS:
      prime      APEX PRIME      full internal fund & asset-management OS (every desk, engine, control)
@@ -22,7 +22,7 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "26.7.0";
+  const VERSION = "26.8.0";
   const SAFE_HASH_ROUTE_RE = /^#\/[a-z0-9/_-]*$/i;
   const SLUG_RE = /^[a-z0-9_-]{1,32}$/;
   const EDITION_IDS = Object.freeze(["prime", "intafaced", "terminal"]);
@@ -224,7 +224,7 @@
       accentName: "Electric Cyan",
       tagline: "In-house MM & Intafaced desk",
       purpose: "Quote, hedge and guard our own market-making book on Intafaced, alongside the 14 execution venues.",
-      scopeLabel: "MM DESK · 3-PLANE ISOLATED",
+      scopeLabel: "MM DESK · 3-PLANE DESIGN",
       viewerScopeLabel: "MM DESK · OWNER ONLY",
       shield: "3-PLANE",
       viewerShield: "OWNER ONLY",
@@ -591,7 +591,7 @@
   /* Hyperliquid base-tier perp fees (docs/GROUND_TRUTH.md; venue_profiles.py: unverified base tier). */
   const HL_BASE = deepFreeze({ taker_bp: 4.5, maker_bp: 1.5 });
 
-  const ISOLATION_TEXT = "3-PLANE ISOLATED · APEX Unified-Mode MM Account ≠ Intafaced Standard-Mode Builder Address · Zero Individual Customer Order Read · Zero Custody of Customer Funds";
+  const ISOLATION_TEXT = "3-PLANE DESIGN · APEX Unified-Mode MM Account ≠ Intafaced Standard-Mode Builder Address · Zero Individual Customer Order Read · Zero Custody of Customer Funds";
 
   /* ------------------------------------------------------------------ 7. MM quote planner (Avellaneda-Stoikov, bps from mid) */
   const MM_SYMBOLS = deepFreeze({
@@ -1005,6 +1005,38 @@
 
   /* Wave 41-F: Edition 2 live binding to the sealed Wave 41-E desk snapshot (payload.frontier_engines_v22_1.intafaced_mm_desk). app.js
      hands this roll-up over only for APEX PRIME / APEX INTAFACED; the licensed edition never receives it. Absent, the desk says so. */
+  /* W66: isolation pill state from what the sealed desk check returned, never from constants. FAILED only when a check
+     actually failed (BREACH, any FAIL, customer funds held or customer order inputs read); VERIFIED only when the payload
+     says ISOLATED with three_plane_isolated true; everything else (NOT_CHECKED, missing, unknown) is NOT CHECKED. */
+  const ISO_CHECK_VALUES = deepFreeze({ PASS: "ok", FAIL: "crit", NOT_CHECKED: "warn" });
+
+  function isolationOf(desk) {
+    const d = isObj(desk) ? desk : {};
+    const status = String(d.isolation_status || "").toUpperCase();
+    const raw = isObj(d.isolation_checks) ? d.isolation_checks : {};
+    const checks = Object.keys(raw).slice(0, 12).filter(function (k) {
+      return Object.prototype.hasOwnProperty.call(ISO_CHECK_VALUES, raw[k]);
+    }).map(function (k) { return { name: cleanText(k, 40), value: raw[k] }; });
+    const failed = status === "BREACH" || checks.some(function (c) { return c.value === "FAIL"; }) ||
+      d.apex_holds_customer_funds === true || toNum(d.customer_order_inputs, 0) > 0;
+    const verified = !failed && d.three_plane_isolated === true && status === "ISOLATED" &&
+      checks.every(function (c) { return c.value === "PASS"; });
+    return { state: failed ? "FAILED" : verified ? "VERIFIED" : "NOT_CHECKED", checks: checks };
+  }
+
+  function isolationPill(iso, failedText) {
+    if (iso.state === "FAILED") return pill(failedText || "ISOLATION CHECK FAILED", "crit");
+    if (iso.state === "VERIFIED") return pill("THREE-PLANE ISOLATED · VERIFIED", "ok");
+    return pill("ISOLATION NOT CHECKED", "warn");
+  }
+
+  function isolationChecksHtml(iso) {
+    if (!iso.checks.length) return "";
+    return '<div class="fos-badges" data-fos-iso-checks="1" aria-label="Isolation checks">' + iso.checks.map(function (c) {
+      return pill(c.name.replace(/_/g, " ").toUpperCase() + " · " + c.value.replace(/_/g, " "), ISO_CHECK_VALUES[c.value]);
+    }).join("") + "</div>";
+  }
+
   function mmDeskOf(payload) {
     const fe = isObj(payload) && isObj(payload.frontier_engines_v22_1) ? payload.frontier_engines_v22_1 : null;
     const mm = fe && isObj(fe.intafaced_mm_desk) ? fe.intafaced_mm_desk : null;
@@ -1029,7 +1061,7 @@
     const yld = isObj(mm.r1_margin_yield) ? mm.r1_margin_yield : {};
     const fees = isObj(mm.fees) ? mm.fees : {};
     const quotes = arr(mm.quotes).filter(isObj).slice(0, 6);
-    const isolated = mm.three_plane_isolated === true && mm.apex_holds_customer_funds !== true && toNum(mm.customer_order_inputs, 0) === 0;
+    const iso = isolationOf(mm);
     const drift = String(route.drift_status || "").toUpperCase();
     const mt5 = String(route.mt5_status || "").toUpperCase();
     const actions = quotes.filter(function (q) { return String(q.action || "NONE").toUpperCase() !== "NONE"; }).length;
@@ -1047,12 +1079,13 @@
       '<section class="fos-plate" data-fos-mm-live="1" aria-label="Intafaced MM desk telemetry">' +
       '<div class="fos-head"><h3 class="fos-title"><span class="fos-idx">03 //</span> MM Desk Telemetry · Wave 41-E</h3>' +
       pill("SEALED SNAPSHOT · " + (mm.is_live_data === true ? "LIVE DATA" : "OFFLINE FIXTURE"), mm.is_live_data === true ? "ok" : "") + "</div>" +
-      '<div class="fos-badges" data-fos-mm-badges="1">' +
-      pill(isolated ? "THREE-PLANE ISOLATED · VERIFIED" : "ISOLATION CHECK FAILED", isolated ? "ok" : "crit") +
+      '<div class="fos-badges" data-fos-mm-badges="1" data-fos-iso-state="' + esc(iso.state) + '">' +
+      isolationPill(iso) +
       pill(drift === "PERMANENTLY_BLOCKED" ? "DRIFT HARD-BLOCKED" : "DRIFT STATUS UNKNOWN", drift === "PERMANENTLY_BLOCKED" ? "ok" : "crit") +
       pill(mt5 === "DEMO_ONLY" ? "MT5 DEMO_ONLY" : "MT5 STATUS UNKNOWN", mt5 === "DEMO_ONLY" ? "ok" : "warn") +
       pill("PAPER SHADOW · ZERO LIVE ORDERS", "accent") +
       "</div>" +
+      isolationChecksHtml(iso) +
       '<div class="fos-kpis" data-fos-mm-live-kpis="1">' +
       kpi("A", "Adaptive toxic-flow quotes", String(quotes.length) + " books", quotes.length ? "ok" : "muted",
           String(actions) + " defensive actions (widen / pull)", "SEALED · Wave 41-E") +
@@ -1065,7 +1098,7 @@
       "</div>" +
       '<div class="fos-scroll"><table class="fos-table" data-fos-mm-quotes="1"><thead><tr><th>Book</th><th>Scenario</th><th>Action</th><th>Bid distance</th><th>Ask distance</th></tr></thead><tbody>' +
       rows + "</tbody></table></div>" +
-      '<p class="fos-prov">Quotes are scenario fixtures run through the toxic-flow engine; nothing is sent. APEX (unified mode) and the builder-fee address (standard mode) stay separate planes.</p>' +
+      '<p class="fos-prov">Quotes are scenario fixtures run through the toxic-flow engine; nothing is sent. APEX (unified mode) and the builder-fee address (standard mode) are separate planes by design; venue entity linkage is only read at arm time.</p>' +
       "</section>"
     );
   }
@@ -1083,13 +1116,14 @@
     }
     const mm = pickSnap(payload, "mm_quoting");
     const desk = mmDeskOf(payload);
-    const breach = !!(mm && mm.available && mm.three_plane_isolated === false) || !!(desk && desk.three_plane_isolated !== true);
+    const iso = isolationOf(desk);
+    const breach = !!(mm && mm.available && mm.three_plane_isolated === false) || iso.state === "FAILED";
     return (
       '<section class="fos-root" data-fos-intafaced-desk="1" data-edition="intafaced" aria-label="APEX INTAFACED market-making desk">' +
       '<div class="fos-isolation' + (breach ? " is-breach" : "") + '" data-fos-isolation="1" role="note">' +
       '<span class="fos-shield-glyph" aria-hidden="true">◆</span>' +
       "<span>" + esc(ISOLATION_TEXT) + "</span>" +
-      (breach ? pill("ISOLATION CHECK FAILED · QUOTING MUST STAY OFF", "crit") : pill("VERIFIED BY DESIGN", "ok")) +
+      (breach ? pill("ISOLATION CHECK FAILED · QUOTING MUST STAY OFF", "crit") : isolationPill(iso)) +
       "</div>" +
       '<div class="fos-console">' +
       '<div class="fos-head"><h2 class="fos-h1"><span class="fos-idx">02 //</span> APEX INTAFACED · MM Command</h2>' + pill("In-house MM + 14 venues", "accent") + "</div>" +

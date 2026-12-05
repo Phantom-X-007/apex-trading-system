@@ -1,4 +1,4 @@
-/* APEX Control Center v26.7.0 · Wave 62 A17 — Liquidation & rate desks (window.ApexDeskFeeds). Read-only.
+/* APEX Control Center v26.8.0 · Wave 62 A17 — Liquidation & rate desks (window.ApexDeskFeeds). Read-only.
 
    Renders the five Lane B read-only status feeds (#543, the #530 envelope) as one panel group on Risk › Desks:
      O4 manipulation radar   GET /api/desk/o4_alert
@@ -18,7 +18,7 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "26.7.0";
+  const VERSION = "26.8.0";
   const FEEDS = Object.freeze([
     Object.freeze({ key: "o4_alert", path: "/api/desk/o4_alert" }),
     Object.freeze({ key: "o2_liq_map_engine", path: "/api/desk/o2_liq_map_engine" }),

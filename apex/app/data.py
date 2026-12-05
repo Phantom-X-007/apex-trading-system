@@ -11062,7 +11062,7 @@ def doc(name: str) -> dict:
 # the UI never hands this payload to the APEX TERMINAL edition, and nothing here carries a path, address, URL or secret.
 FRONTIER_ENGINES_V22_1_SCHEMA = "apex.frontier_engines_v22_1.v1"
 # The roll-up keeps its v22.1 key and schema (backward compatible); "version" is the Control Center release that built it.
-FRONTIER_ENGINES_V22_1_VERSION = "26.7.0"
+FRONTIER_ENGINES_V22_1_VERSION = "26.8.0"
 # (key, file, schema, wave, label, evidence class) in refresh-stage order (27..39).
 _FRONTIER_ENGINE_SNAPSHOTS: Tuple[Tuple[str, str, str, str, str, str], ...] = (
     ("atomic_flash_loan_engine", "atomic_flash_loan_engine.json", "apex.atomic_flash_loan_engine.v1", "36-A",
@@ -11313,7 +11313,14 @@ def _fe_mm(raw: dict) -> dict:
             quotes.append({"symbol": q["symbol"], "scenario": _fe_tok(q.get("scenario")), "action": _fe_tok(q.get("action")),
                            "bid_distance_bp": _fe_num(q.get("bid_distance_bp"), 2), "ask_distance_bp": _fe_num(q.get("ask_distance_bp"), 2),
                            "reduce_only": q.get("reduce_only") is True, "pulled_sides": len(q.get("pulled_sides") or [])})
+    # W66: carry what the isolation check actually returned (ISOLATED / NOT_CHECKED / BREACH and each PASS / FAIL /
+    # NOT_CHECKED check) so the desk can tell "not verified" from "failed"; unknown values are dropped, never upgraded.
+    checks = iso.get("checks") if isinstance(iso.get("checks"), dict) else {}
+    iso_checks = {k: v for k, v in list(checks.items())[:12]
+                  if _fe_tok(k) and v in ("PASS", "FAIL", "NOT_CHECKED")}
+    iso_status = iso.get("status") if iso.get("status") in ("ISOLATED", "NOT_CHECKED", "BREACH") else None
     return {"three_plane_isolated": raw.get("three_plane_isolated") is True and iso.get("isolated") is True,
+            "isolation_status": iso_status, "isolation_checks": iso_checks,
             "distinct_planes": iso.get("distinct_planes") is True, "apex_mode": _fe_tok(iso.get("apex_mode")),
             "builder_mode": _fe_tok(iso.get("builder_mode")), "apex_holds_customer_funds": iso.get("apex_holds_customer_funds") is True,
             "customer_order_inputs": _fe_int(iso.get("customer_order_inputs")), "is_live_data": raw.get("is_live_data") is True,
