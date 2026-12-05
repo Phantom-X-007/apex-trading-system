@@ -25,8 +25,8 @@ RUNBOOK = ROOT / "docs" / "RUNBOOK.md"
 MONDAY = ROOT / "docs" / "MONDAY_ZERO_CAPITAL_LAUNCH.md"
 FLEET_README = ROOT / "deploy" / "README_VPS_FLEET.md"
 
-# Outside this PR's owned files; still assigns the dead 2.0 value. Remove the entry when that runbook is corrected.
-KNOWN_PENDING = frozenset({"docs/TUESDAY_GO_LIVE_RUNBOOK.md"})
+# Files allowed to pre-fill a value while they wait for a fix (none: the Tuesday runbook was corrected in W65).
+KNOWN_PENDING: frozenset[str] = frozenset()
 TEXT_SUFFIXES = {".md", ".txt", ".example", ".env", ".py", ".mjs", ".js", ".cjs", ".ts", ".sh", ".ps1", ".yml", ".yaml",
                  ".json", ".toml", ".ini", ".cfg", ".service", ".timer", ".conf", ".html", ".css"}
 
