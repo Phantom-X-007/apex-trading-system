@@ -327,7 +327,8 @@ def for_viewer(path: str, obj):
         out.pop("ledger", None)                                # exchange error text in the stops record can carry an address
     elif path == "/api/mainnet":                               # Wave 57 B3: strip owner-only cap_usd, arm_phrase, HMAC mac, dry_run sizing & journal rows
         phrase = out.pop("arm_phrase", None)
-        out = _drop_keys(out, frozenset({"cap_usd", "arm_phrase"}))
+        # W66: a viewer sees only "halt"; which file holds it (the loop's own HALT or the fleet's GLOBAL_HALT) is the owner's
+        out = _drop_keys(out, frozenset({"cap_usd", "arm_phrase", "halt_own", "global_halt", "halt_by"}))
         if isinstance(out.get("armed"), dict):
             out["armed"] = {k: v for k, v in out["armed"].items() if k != "mac"}
         if isinstance(out.get("dry_run"), dict):
