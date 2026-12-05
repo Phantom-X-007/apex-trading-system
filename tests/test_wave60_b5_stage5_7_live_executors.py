@@ -995,9 +995,12 @@ def test_stage7_deleverage_plan_with_forbidden_calldata_is_never_signed(tmp_path
 
 def test_stage7_reduction_eth_call_failure_is_a_warning_not_a_block(tmp_path):
     ex, rail, relay, poster, signer, sim, _ = stage7(tmp_path, sim="fail", armed=False, relay_armed=False)
-    r = ex.execute_reduction({"action": "WITHDRAW", "protocol": "aave_v3", "contract": POOL, "intent_key": "wd-1",
-                              "amount_usd": "100"}, [tx(data=withdraw_data())], WINDOW)
+    r = ex.execute_reduction({"action": "REPAY", "protocol": "aave_v3", "contract": POOL, "intent_key": "wd-1",
+                              "amount_usd": "100"}, [tx(data=repay_data())], WINDOW)
     assert r.status == relay_mod.STATE_SENT and any(w.startswith("ETH_CALL_SIMULATION_NOT_OK") for w in r.warnings)
+    r = ex.execute_reduction({"action": "WITHDRAW", "protocol": "aave_v3", "contract": POOL, "intent_key": "wd-2",
+                              "amount_usd": "100"}, [tx(data=withdraw_data(), nonce=31)], WINDOW)
+    assert r.status == "BLOCKED" and r.transport_result["code"] == "NOT_ARMED", r   # W65 N-006: no HF reading, disarmed
     r = ex.execute_reduction({"action": "WITHDRAW", "protocol": "aave_v3", "contract": POOL, "amount_usd": "100"},
                              [tx(nonce=30)], WINDOW)
     assert r.status == "REFUSED" and "INTENT_KEY_INVALID" in r.reasons

@@ -115,7 +115,11 @@ def test_evm_rule_proven_reduction_waives_arming_and_halt(why, txs):
     assert t.proves_reduction(bid) is True, why
     sim = t.simulate(bid, risk_reducing=True)
     assert sim.status == "SIMULATED_OK" and "reduction_unproven" not in sim.detail
-    assert t.send(bid, risk_reducing=True).status == "SENT"
+    sent = t.send(bid, risk_reducing=True)
+    if "withdraw" not in why:               # repays and the LP exit are health-neutral from the bytes
+        assert sent.status == "SENT"
+    else:                                   # W65 N-006: may lower the HF; with no own-RPC no-debt reading the halt holds
+        assert sent.code == "HALTED" and sent.detail["reduction_health_unproven"] == "HEALTH_READER_NOT_CONFIGURED"
 
 
 def test_evm_rule_proof_alone_never_opens_and_has_no_token_route():

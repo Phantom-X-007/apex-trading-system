@@ -50,7 +50,7 @@ INVARIANTS
                          Morpho Blue withdrawCollateral(params, assets, onBehalf, recv)  to in pools, onBehalf == recv == sender
                          Uniswap v3 NPM decreaseLiquidity(params)                       to in position_managers
                          Uniswap v3 NPM collect(params)                                 to in position_managers, recipient == sender
-                         ERC-20 approve(spender, amount)   spender in pools | position_managers, amount < 2**255, a LATER call
+                         ERC-20 approve(spender, amount)   spender in pools | position_managers, amount < 2**128, a LATER call
                                                            in the same bundle goes to that spender (token in tokens when set)
                        or its (to, selector) is on the owner's optional `reduction_allowlist` EXTRA (still: ours, value 0, no 7702;
                        a wrapper or a selector with a built-in rule above is refused on the allowlist, so its argument checks
@@ -62,6 +62,19 @@ INVARIANTS
                        another transport (a fanout minter holds one key per leg).
       An unproven claim is treated as an OPENING (arming, halt latches, GLOBAL_HALT and the reserve gas floor all apply) and its
       result carries detail.reduction_unproven = True.
+      EVM HEALTH (W65 N-006): a proven shape may still LOWER a loan's health factor (a full collateral withdraw with debt open walks
+      it to the liquidation edge). The SEND waiver (arming, halt latches, GLOBAL_HALT, floor) needs, on top of the shape:
+        (a) a HEALTH-NEUTRAL bundle: every call is rule-proven (not an allowlist extra) and is an approval, an Aave / Morpho repay,
+            or an NPM decreaseLiquidity / collect (debt only falls; an NPM position our own wallet operates is not lending
+            collateral); or
+        (b) the owner's optional `health_reader` (OUR OWN RPC, host-allowlisted exactly like balance_rpc, never a relay host) reads,
+            before the send, NO DEBT on every position the bundle withdraws from: Aave getUserAccountData(sender).totalDebtBase == 0
+            on each pool withdrawn from, Morpho position(id, sender).borrowShares == 0 for each withdrawCollateral market (id =
+            keccak256 of the 5 marketParams words in the calldata). Proven shapes can never borrow, so no debt before = no debt
+            after. Debt open, a failed / malformed read, no health_reader, or an allowlist-extra call: the send is an OPENING.
+      Nothing the RELAY says is trusted for this (a third-party builder can forge any field of its eth_callBundle reply). A refused
+      send's result carries detail.reduction_health_unproven = the reason. Simulation keeps the shape waiver (a read, no broadcast).
+      Not here (follow-up): proving a withdraw safe WITH debt open needs our own simulation of the after-state.
   I10 The reserve gas floor (min_gas_balance_wei / min_balance_lamports / gas_floor_mist) gates OPENINGS only: an opening below the
       floor is GAS_FLOOR_BREACH, an opening whose balance cannot be read or judged is GAS_FLOOR_UNVERIFIED. A risk reduction is never
       blocked by the reserve floor: below the floor it is sent with gas_floor.floor_waived_for_reduction = "BELOW_FLOOR"; with an
@@ -845,6 +858,16 @@ class _RelayTransportBase:
     def _bytes_prove_reduction(self, rec: _Record) -> bool:
         return False
 
+    def _reduction_health(self, rec: _Record) -> Optional[str]:
+        return None                                         # N-006 is EVM-only (lending health factor); token routes unchanged
+
+    def reduction_health_problem(self, bundle_id: str) -> Optional[str]:
+        """N-006: None when a proven reduction may skip HALT / arming at SEND, else the reason. Never raises."""
+        try:
+            return self._reduction_health(self._get(bundle_id))
+        except Exception:
+            return "HEALTH_FACTOR_UNAVAILABLE"
+
     def proves_reduction(self, bundle_id: str, reduction_proof: Any = None) -> bool:
         """I9: True only when this bundle is a PROVEN risk reduction on this transport. Never raises."""
         try:
@@ -876,7 +899,11 @@ class _RelayTransportBase:
 
     def send(self, bundle_id: str, *, risk_reducing: bool = False, reduction_proof: Any = None) -> TransportResult:
         proven = self._proven(bundle_id, risk_reducing, reduction_proof)
-        return self._flag_unproven(self._send_gated(bundle_id, proven), risk_reducing, proven)
+        unsafe = self.reduction_health_problem(bundle_id) if proven else None
+        res = self._flag_unproven(self._send_gated(bundle_id, proven and unsafe is None), risk_reducing, proven and unsafe is None)
+        if unsafe is not None:                              # N-006: a shape that may lower the HF is sent only as an opening
+            res.detail["reduction_health_unproven"] = unsafe
+        return res
 
     def _may_call(self, risk_reducing: bool) -> bool:
         """I1 for an opening; for a PROVEN risk reduction only allow_network (I9)."""
@@ -1234,7 +1261,7 @@ MAX_REDUCTION_ALLOWLIST = 64
 MAX_REDUCTION_TARGETS = 64                       # per kind
 REDUCTION_TARGET_KINDS = ("pools", "position_managers", "tokens")
 _EVM_SELECTOR_RE = re.compile(r"0x[0-9a-fA-F]{8}")
-_APPROVAL_CEILING = 2 ** 255                     # an approval at / above this is "infinite": never part of a proven reduction
+_APPROVAL_CEILING = 2 ** 128                     # at / above: never part of a proven reduction (= live_signers' cap, N-006)
 SEL_REDUCE_APPROVE = "0x095ea7b3"                # approve(address,uint256)
 SEL_AAVE_REPAY = "0x573ade81"                    # repay(address,uint256,uint256,address)
 SEL_AAVE_WITHDRAW = "0x69328dec"                 # withdraw(address,uint256,address)
@@ -1244,6 +1271,13 @@ SEL_NPM_DECREASE_LIQUIDITY = "0x0c49ccbe"        # decreaseLiquidity((uint256,ui
 SEL_NPM_COLLECT = "0xfc6f7865"                   # collect((uint256,address,uint128,uint128))
 RULED_SELECTORS = frozenset({SEL_REDUCE_APPROVE, SEL_AAVE_REPAY, SEL_AAVE_WITHDRAW, SEL_MORPHO_REPAY, SEL_MORPHO_WITHDRAW_COLLATERAL,
                              SEL_NPM_DECREASE_LIQUIDITY, SEL_NPM_COLLECT})   # argument checks are mandatory: never on the allowlist
+# N-006: rule-proven calls that cannot lower a lending health factor (debt only falls; an NPM position is not lending collateral)
+_HEALTH_NEUTRAL_SELECTORS = frozenset({SEL_REDUCE_APPROVE, SEL_AAVE_REPAY, SEL_MORPHO_REPAY, SEL_NPM_DECREASE_LIQUIDITY,
+                                       SEL_NPM_COLLECT})
+SEL_AAVE_GET_USER_ACCOUNT_DATA = "0xbf92857c"    # getUserAccountData(address) -> 6 words; word 1 = totalDebtBase
+SEL_MORPHO_POSITION = "0x93c52062"               # position(bytes32,address) -> (supplyShares, borrowShares, collateral)
+HEALTH_READ_TTL_NS = 2 * 10 ** 9                 # one no-debt reading serves the fanout pre-check and its legs' sends, no longer
+HEALTH_AAVE, HEALTH_MORPHO = "aave", "morpho"
 # wrappers execute calldata this module does not read: never proven, refused on the owner allowlist too
 WRAPPER_SELECTORS = frozenset({"0xac9650d8", "0x5ae401dc", "0x1f0464d1", "0x252dba42", "0x82ad56cb", "0x174dea71", "0x399542e9",
                                "0xbce38bd7", "0xc3077fa9"})
@@ -1340,6 +1374,31 @@ def evm_reduction_problem(calls: Sequence[Tuple[str, int, bytes]], sender: str, 
     return None
 
 
+def evm_reduction_health_reads(calls: Sequence[Tuple[str, int, bytes]], sender: str,
+                               targets: Mapping[str, frozenset]) -> Optional[Tuple[Tuple[str, str, str], ...]]:
+    """N-006, pure: for calls that already PROVE a reduction, the no-debt reads that make the send health-safe.
+    () = health-neutral (approvals, repays, NPM exits only); ((kind, contract, market_id_hex), ...) = one read per position the
+    bundle withdraws from; None = not provable this way (an allowlist-extra call, or keccak unavailable). Never raises."""
+    try:
+        reads = []
+        for i, (to, _value, data) in enumerate(calls):
+            sel = "0x" + data[:4].hex()
+            if not _reduction_rule(i, calls, sender, targets):
+                return None                              # an owner allowlist extra: its effect on the HF is unknown
+            if sel in _HEALTH_NEUTRAL_SELECTORS:
+                continue
+            if sel == SEL_AAVE_WITHDRAW:
+                reads.append((HEALTH_AAVE, to, ""))
+            elif sel == SEL_MORPHO_WITHDRAW_COLLATERAL:
+                from eth_hash.auto import keccak         # lazy, as in evm_tx_sender_and_touched
+                reads.append((HEALTH_MORPHO, to, keccak(data[4:4 + 5 * 32]).hex()))   # Id = keccak256(abi.encode(params))
+            else:
+                return None
+        return tuple(sorted(set(reads)))
+    except Exception:
+        return None
+
+
 def _reduction_targets(value: Any) -> Dict[str, frozenset]:
     if value is None:
         return {k: frozenset() for k in REDUCTION_TARGET_KINDS}
@@ -1390,6 +1449,8 @@ class EvmBundle:
     max_timestamp: int
     replacement_uuid: str
     reduction_proven: bool = False                       # I9: every tx ours, not 7702, and a proven reduction call
+    # N-006: None = may lower the HF and cannot be read safe; () = health-neutral; else the no-debt reads (evm_reduction_health_reads)
+    reduction_health_reads: Optional[Tuple[Tuple[str, str, str], ...]] = None
 
 
 class EvmPrivateRelayTransport(_RelayTransportBase):
@@ -1398,7 +1459,7 @@ class EvmPrivateRelayTransport(_RelayTransportBase):
     ARM_ENV = "APEX_EVM_PRIVATE_RELAY_LIVE_ARMED"
     REDUCTION_PROOF_FROM_BYTES = True
     VENUE = "evm_private_relay"
-    ALLOWED_METHODS = frozenset({"eth_callBundle", "eth_sendBundle", "eth_cancelBundle", "eth_getBalance"})
+    ALLOWED_METHODS = frozenset({"eth_callBundle", "eth_sendBundle", "eth_cancelBundle", "eth_getBalance", "eth_call"})
     SUPPORTS_REMOTE_CANCEL = True
     SIMULATION_VERDICT_CODES = frozenset({"SIMULATION_ERROR", "SIMULATION_REVERTED"})
 
@@ -1410,7 +1471,8 @@ class EvmPrivateRelayTransport(_RelayTransportBase):
                  poster: Optional[Poster] = None, timeout_s: int = DEFAULT_TIMEOUT_S,
                  test_allow_private_hosts: bool = False, foreign_signer_allowlist: Optional[Sequence[str]] = None,
                  reduction_allowlist: Optional[Sequence[Tuple[str, str]]] = None,
-                 reduction_targets: Optional[Mapping[str, Sequence[str]]] = None) -> None:
+                 reduction_targets: Optional[Mapping[str, Sequence[str]]] = None,
+                 health_reader_url: Optional[str] = None, health_reader_allowed_hosts: Optional[Sequence[str]] = None) -> None:
         if broadcast_mode != "private_relay":
             raise TransportBlocked("PUBLIC_MEMPOOL_FORBIDDEN", f"broadcast_mode={_clean_text(broadcast_mode)}")
         super().__init__(env=env, allow_network=allow_network, poster=poster, timeout_s=timeout_s,
@@ -1430,6 +1492,14 @@ class EvmPrivateRelayTransport(_RelayTransportBase):
         self.relay = validate_relay_url(relay_url, relay_hosts, allow_private_for_tests=self._test_private)
         self.balance_rpc = validate_relay_url(balance_rpc_url, _hosts(balance_rpc_allowed_hosts, "balance_rpc_allowed_hosts"),
                                               allow_private_for_tests=self._test_private)
+        self.health_reader: Optional[RelayEndpoint] = None                                          # N-006, OUR OWN RPC
+        if health_reader_url is not None:
+            self.health_reader = validate_relay_url(health_reader_url, _hosts(health_reader_allowed_hosts,
+                                                                              "health_reader_allowed_hosts"),
+                                                    allow_private_for_tests=self._test_private)
+            if self.health_reader.host == self.relay.host or self.health_reader.host in relay_hosts \
+                    or self.health_reader.host in ETHEREUM_BUILDER_HOSTS:
+                raise TransportBlocked("HEALTH_READER_IS_RELAY", "the no-debt read must come from our own RPC, never a builder")
         self.sender_address = sender_address.lower()
         self.foreign_signer_allowlist = _signer_allowlist(foreign_signer_allowlist, _evm_signer)     # I11, owner-configured
         self.reduction_allowlist = _reduction_allowlist(reduction_allowlist)                       # I9, owner's optional extra
@@ -1476,7 +1546,8 @@ class EvmPrivateRelayTransport(_RelayTransportBase):
         fields = [evm_tx_fields(t) for t in txs]                                                   # I9: proof from the bytes
         proven = all(leg[0] == LEG_OURS for leg in legs) and all(f is not None for f in fields) \
             and evm_reduction_problem(fields, self.sender_address, self.reduction_targets, self.reduction_allowlist) is None
-        return self._register(bid, EvmBundle(bid, self.chain, self.chain_id, txs, block, lo, hi, ruuid, proven))
+        reads = evm_reduction_health_reads(fields, self.sender_address, self.reduction_targets) if proven else None   # N-006
+        return self._register(bid, EvmBundle(bid, self.chain, self.chain_id, txs, block, lo, hi, ruuid, proven, reads))
 
     def _bytes_prove_reduction(self, rec: _Record) -> bool:
         return getattr(rec.bundle, "reduction_proven", False) is True
@@ -1529,7 +1600,47 @@ class EvmPrivateRelayTransport(_RelayTransportBase):
         detail: Dict[str, Any] = {"txs": len(rows), "gas_fees_wei": str(fees)}
         if isinstance(gas, int) and not isinstance(gas, bool):
             detail["total_gas_used"] = gas
-        return True, "SIMULATION_OK", detail
+        return True, "SIMULATION_OK", detail             # N-006: nothing in this (relay-supplied) reply opens the HALT waiver
+
+    def _reduction_health(self, rec: _Record) -> Optional[str]:
+        """N-006: None when a proven reduction cannot lower a health factor: health-neutral bytes, or our own RPC reads no debt on
+        every position the bundle withdraws from. Otherwise the reason (the send is then an opening). Fails closed."""
+        reads = getattr(rec.bundle, "reduction_health_reads", None)
+        if reads == ():
+            return None
+        if reads is None:
+            return "HEALTH_UNPROVABLE_CALL"
+        if self.health_reader is None:
+            return "HEALTH_READER_NOT_CONFIGURED"
+        if self._allow_network is not True:
+            return "HEALTH_READ_NOT_ALLOWED"
+        if rec.state != STATE_SIMULATED_OK:                  # nothing to send yet: no read, no waiver
+            return "HEALTH_READ_SKIPPED"
+        with self._lock:
+            cached = rec.detail.get("reduction_health")
+        if isinstance(cached, tuple) and time.monotonic_ns() - cached[0] <= HEALTH_READ_TTL_NS:
+            return cached[1]
+        verdict: Optional[str] = None
+        for kind, contract, market in reads:
+            if kind == HEALTH_AAVE:
+                data, words, debt_word = SEL_AAVE_GET_USER_ACCOUNT_DATA + "%064x" % int(self.sender_address, 16), 6, 1
+            else:
+                data, words, debt_word = SEL_MORPHO_POSITION + market + "%064x" % int(self.sender_address, 16), 3, 1
+            try:
+                raw = self._post(self.health_reader, rpc_payload("eth_call", [{"to": contract, "data": data}, "latest"]))
+                if not isinstance(raw, str) or raw[:2] != "0x" or len(raw) != 2 + 64 * words \
+                        or not re.fullmatch(r"[0-9a-fA-F]*", raw[2:]):
+                    verdict = "HEALTH_READ_FAILED"
+                    break
+                if int(raw[2 + 64 * debt_word:2 + 64 * (debt_word + 1)], 16) != 0:
+                    verdict = "DEBT_OPEN"                    # a withdraw could lower the HF: fail closed (no own-sim here)
+                    break
+            except Exception:
+                verdict = "HEALTH_READ_FAILED"
+                break
+        with self._lock:
+            rec.detail["reduction_health"] = (time.monotonic_ns(), verdict)
+        return verdict
 
     def _balance(self, rec: _Record) -> Tuple[RelayEndpoint, Dict[str, Any]]:
         return self.balance_rpc, rpc_payload("eth_getBalance", [self.sender_address, "latest"])
@@ -2103,6 +2214,8 @@ class MultiBuilderRelayFanout:
                 raise TransportBlocked("FANOUT_MIXED_SENDERS", "every EVM builder must share one sender_address")
             if len({(t.reduction_allowlist, tuple(sorted(t.reduction_targets.items()))) for t in transports}) != 1:
                 raise TransportBlocked("FANOUT_MIXED_REDUCTION_RULES", "every builder must share one reduction_allowlist / targets (I9)")
+            if len({t.health_reader for t in transports}) != 1:
+                raise TransportBlocked("FANOUT_MIXED_HEALTH_READERS", "every builder must share one health_reader (N-006)")
         elif family is SolanaJitoBundleTransport:
             if len({t.fee_payer for t in transports}) != 1:
                 raise TransportBlocked("FANOUT_MIXED_SENDERS", "every Jito builder must share one fee_payer")
@@ -2173,7 +2286,9 @@ class MultiBuilderRelayFanout:
                               fanout_timeout_s: Optional[Any] = None,
                               foreign_signer_allowlist: Optional[Sequence[str]] = None,
                               reduction_allowlist: Optional[Sequence[Tuple[str, str]]] = None,
-                              reduction_targets: Optional[Mapping[str, Sequence[str]]] = None) -> "MultiBuilderRelayFanout":
+                              reduction_targets: Optional[Mapping[str, Sequence[str]]] = None,
+                              health_reader_url: Optional[str] = None,
+                              health_reader_allowed_hosts: Optional[Sequence[str]] = None) -> "MultiBuilderRelayFanout":
         """Flashbots + Titan + beaverbuild + BuilderNet (or a subset / owner-allowlisted custom HTTPS relays) on Ethereum mainnet."""
         chosen = dict(ETHEREUM_BUILDER_RELAYS if builders is None else builders)
         allowed = ETHEREUM_BUILDER_HOSTS | _hosts(extra_allowed_hosts, "extra_allowed_hosts")
@@ -2189,7 +2304,8 @@ class MultiBuilderRelayFanout:
                 cancel_style=BUILDER_CANCEL_STYLES.get(name, "eth_cancelBundle"), env=env, allow_network=allow_network,
                 poster=poster, timeout_s=timeout_s, test_allow_private_hosts=test_allow_private_hosts,
                 foreign_signer_allowlist=foreign_signer_allowlist, reduction_allowlist=reduction_allowlist,
-                reduction_targets=reduction_targets)))
+                reduction_targets=reduction_targets, health_reader_url=health_reader_url,
+                health_reader_allowed_hosts=health_reader_allowed_hosts)))
         return cls(legs, simulation_mode=simulation_mode, max_workers=max_workers, global_halt_path=global_halt_path,
                    fanout_timeout_s=fanout_timeout_s)
 
@@ -2448,6 +2564,9 @@ class MultiBuilderRelayFanout:
     @_publishes_fanout
     def send(self, bundle_id: str, *, risk_reducing: bool = False, reduction_proof: Any = None) -> FanoutResult:
         risk_reducing = self._proven(bundle_id, risk_reducing, reduction_proof)    # I9: the waiver needs proof on every leg
+        if risk_reducing:                                   # N-006: and the health proof on every leg that passed simulation
+            simmed = [n for n in self._names if self._transports[n].bundle_state(bundle_id) == STATE_SIMULATED_OK]
+            risk_reducing = all(self._transports[n].reduction_health_problem(bundle_id) is None for n in simmed)
         state = self.fanout_state(bundle_id) if isinstance(bundle_id, str) else None
         if state is None:
             return self._blocked("UNKNOWN_BUNDLE", None)
