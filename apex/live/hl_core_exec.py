@@ -369,7 +369,26 @@ def _load(path: Path) -> dict:
                 d["tripped"] = bak["tripped"]
         except (OSError, ValueError):
             pass
+    t = _TRIP_UNSAVED.get(_risk_key(p))
+    if t and isinstance(d, dict) and not d.get("tripped"):  # a trip this process acted on but could not save stays tripped (review of #633)
+        d = dict(d)
+        d["tripped"] = t
     return d
+
+
+# Review of #633 (R-016): a trip that cannot be written to risk.json (a full disk) was acted on from memory, then forgotten: after a UTC
+# day roll the day-loss check starts again from the equity then, and the book could open again while the disk stayed full. {risk.json
+# path: why} for this process: _load reads the trip back into the state and _save drops it only once a tripped state has been written.
+_TRIP_UNSAVED: Dict[str, str] = {}
+
+
+def _risk_key(p) -> str:
+    return os.path.normcase(os.path.abspath(os.fspath(p)))
+
+
+def unsaved_trip(path) -> str:
+    """The trip this process holds for that risk.json and could not save, "" when none."""
+    return _TRIP_UNSAVED.get(_risk_key(path), "")
 
 
 def _save(path: Path, d: dict) -> None:
@@ -377,10 +396,19 @@ def _save(path: Path, d: dict) -> None:
     (review, 2026-11-18), and through one shared .tmp name one could move the other's half-written file into place. Durable: flushed to
     disk before the rename, the last good version kept as .bak (fsutil.write_durable)."""
     p = Path(path)
-    if p.name == RISK_NAME:
-        set_aside_if_damaged(p)                             # never written over: the damaged bytes are kept for the owner to look at
-        d = {k: v for k, v in d.items() if k != "risk_unreadable"}
-    write_durable(p, json.dumps(d, indent=1))
+    if p.name != RISK_NAME:
+        write_durable(p, json.dumps(d, indent=1))
+        return
+    set_aside_if_damaged(p)                                 # never written over: the damaged bytes are kept for the owner to look at
+    d = {k: v for k, v in d.items() if k != "risk_unreadable"}
+    try:
+        write_durable(p, json.dumps(d, indent=1))
+    except OSError:
+        if d.get("tripped"):                                # remembered until a tripped state is written (_TRIP_UNSAVED)
+            _TRIP_UNSAVED[_risk_key(p)] = str(d["tripped"])
+        raise
+    if d.get("tripped"):
+        _TRIP_UNSAVED.pop(_risk_key(p), None)
 
 
 RISK_NAME = "risk.json"
@@ -897,8 +925,8 @@ def watch(venue: Venue, spot, state: Path, now: pd.Timestamp, max_dd: Optional[f
             why = confirmed_halt(venue, spot, px_val, st, str(now.date()), max_dd=max_dd, max_day=max_day, at=now)
             try:
                 _save(state / "risk.json", st)
-            except OSError:                                 # R-016 (a full disk): a trip found with positions held is acted on from memory
-                if not (why and has_pos):                   # this pass and found again at the next; anything else raises as before
+            except OSError:                                 # R-016 (a full disk): a trip is acted on from memory; _save keeps it in this
+                if not why:                                 # process (_TRIP_UNSAVED) so a flat book stays flat; anything else raises as before
                     raise
     except Exception:                                       # FLATTEN can never be blocked by a risk-math or risk-file exception
         if flat_flag and has_pos:

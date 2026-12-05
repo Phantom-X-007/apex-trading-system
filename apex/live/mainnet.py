@@ -347,7 +347,7 @@ def risk_tripped(path: Optional[Path] = None) -> str:
         return RISK_UNREADABLE
     if not isinstance(d, dict):
         return RISK_UNREADABLE
-    tripped = str(d.get("tripped") or "")
+    tripped = str(d.get("tripped") or "") or hx.unsaved_trip(p)     # review of #633: a trip acted on that could not be saved (a full disk)
     if not tripped and sw.BAK_TRIP_STICKY:
         try:
             bak = json.loads(p.with_name(p.name + ".bak").read_text(encoding="utf-8"))
@@ -3054,6 +3054,9 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         r = _readiness_fallback(cfg, post)
     if r.get("save_error"):
         degraded.append(f"readiness.json not written ({r['save_error']})")
+    unsaved = hx.unsaved_trip(RISK)                  # review of #633: a trip this process acted on that book/risk.json does not hold yet
+    if unsaved:
+        degraded.append(f"limit trip not saved to book/risk.json ({unsaved[:80]})")
     # First check whether ARMED changed while readiness() ran — a superseded pass must never disarm or touch a newer arm's stops.
     cur_a_after_rd = armed()
     if not cur_a_after_rd or _arm_token(cur_a_after_rd) != _arm_token(a):
@@ -3062,11 +3065,6 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     tripped_pre = risk_tripped()
     would_trip_pre = tripped_pre != RISK_UNREADABLE and _would_trip_pre(r.get("account"), cfg, effective_cap, now)
     closing_pre = FLATTEN.exists() or (bool(tripped_pre) and tripped_pre != RISK_UNREADABLE) or would_trip_pre
-    if r.get("fallback") and not closing_pre:        # the identity checks did not run: nothing to close, so nothing is done
-        _tell_once("readiness_failed", degraded[0][:60], f"APEX MAINNET IS HOLDING: the readiness check failed ({degraded[0][:160]}). Nothing "
-                   "new opens; a FLATTEN or a limit trip still closes. Check the loop's log.")
-        return {"status": "held", "reason": f"{degraded[0]}; nothing opens, a FLATTEN or a limit trip still closes", "degraded": degraded}
-    _tell_once("readiness_failed", "", "")
 
     def _disarm_with_stops(why_short: str, why_label: str, *, preserve_stops: bool = False) -> dict:
         cur_before = armed()
@@ -3120,6 +3118,11 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         if not policy_close and (not closing_pre or identity_bad):
             return _disarm_with_stops(why_short, why_label, preserve_stops=any(i["key"] in ("funds",) + POLICY_KEYS for i in hard))
         hard_close_reason, hard_close_short = why_label, why_short
+    if r.get("fallback") and not closing_pre:        # only the identity lines ran (they passed, or a broken one disarmed above): nothing to
+        _tell_once("readiness_failed", degraded[0][:60], f"APEX MAINNET IS HOLDING: the readiness check failed ({degraded[0][:160]}). Nothing "
+                   "new opens; a FLATTEN or a limit trip still closes. Check the loop's log.")      # close, so nothing is done
+        return {"status": "held", "reason": f"{degraded[0]}; nothing opens, a FLATTEN or a limit trip still closes", "degraded": degraded}
+    _tell_once("readiness_failed", "", "")
     _tell_once("policy_close_only", hard_close_short if policy_close else "",
                f"APEX MAINNET CLOSE-ONLY: {hard_close_reason}. The loop stays armed: nothing new opens, the protective stops stay, and a "
                "FLATTEN or a limit trip still closes. Fix it (forbidden_addresses or allow_non_unified_mode in state/mainnet/config.json, "
@@ -3223,6 +3226,10 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
                 degraded.append("state/mainnet/.lock token not written (disk full)")
             if degraded:                             # R-016: a pass that cannot record what it does opens nothing; it still closes
                 venue.close_only, lo = True, True
+                try:                                 # and the signer refuses opening orders too (the backstop under the venue)
+                    setattr(ex, "_apex_close_only", True)
+                except (AttributeError, TypeError):
+                    pass
             if cancel_first:                         # the stops come off first, under HALT too
                 _exch_stops(venue, cfg, now, flatten=True)
             mode = (r.get("account") or {}).get("mode")
@@ -3345,14 +3352,39 @@ RISK_CHECK = STATE / "risk_check.json"           # passes in a row that found bo
 
 
 def _readiness_fallback(cfg: dict, post: Callable = INFO_POST) -> dict:
-    """R-016: readiness() raised. The account alone, read as readiness reads it: enough for one_pass to act on a FLATTEN or a trip.
-    No other item, so nothing disarms on it; one_pass holds unless the book is being closed, and a closing pass is close-only."""
+    """R-016: readiness() raised. The account read as readiness reads it, and the identity lines readiness builds from it (address,
+    agent, separation, mode, agent_approved), with the same rules: enough for one_pass to act on a FLATTEN or a trip, and to disarm with
+    no order sent when the identity is broken (review of #633: the API wallet no longer approved by the account must never sign the
+    closes). A check that itself raises is FAILED (hard). one_pass holds unless the book is being closed; a closing pass is close-only."""
+    items: List[dict] = []
+
+    def check(key: str, label: str, fn: Callable[[], Tuple[bool, str, bool]]) -> None:
+        try:
+            ok, detail, soft = fn()
+        except Exception as e:                       # the check could not be made: it is failed, never passed
+            ok, detail, soft = False, f"check raised {type(e).__name__}: {str(e)[:100]}", False
+        items.append(_item(key, ok, label, detail, soft=soft))
+
+    check("address", "Account address entered", lambda: (bool(cfg["address"]), cfg["address"] or "enter the mainnet account's address in the app", False))
+    check("agent", "API wallet (agent) address entered",
+          lambda: (bool(cfg["agent_address"]) and cfg["agent_address"].lower() != cfg["address"].lower(), cfg["agent_address"] or "not entered", False))
+    check("separation", "Account kept apart from Intafaced's builder-fee address", lambda: (*separation(cfg)[:2], False))
+    acct = None
     try:
         acct = account_read(cfg["address"], post)
-        item = _item("account", True, "Mainnet account readable", f"equity ${acct['equity']:,.2f}, {len(acct['positions'])} positions")
+        items.append(_item("account", True, "Mainnet account readable", f"equity ${acct['equity']:,.2f}, {len(acct['positions'])} positions"))
     except Exception as e:                           # requests and JSON raise many types: no answer, the pass holds (soft)
-        acct, item = None, _item("account", False, "Mainnet account readable", f"{type(e).__name__}: {str(e)[:120]}", soft=True)
-    return {"items": [item], "account": acct, "fallback": True}
+        acct = None
+        items.append(_item("account", False, "Mainnet account readable", f"{type(e).__name__}: {str(e)[:120]}", soft=True))
+    if acct is not None:
+        check("mode", "Account mode supported", lambda: (mode_ok(acct["mode"], cfg), f"mode {acct['mode']!r}", False))
+
+        def approved() -> Tuple[bool, str, bool]:    # as readiness: an empty list holds (soft); a list naming other wallets disarms
+            agents = acct["agents"]
+            ok = bool(cfg["agent_address"]) and cfg["agent_address"].lower() in agents
+            return ok, ("it can trade and can never withdraw" if ok else "approve the API wallet on app.hyperliquid.xyz"), not agents
+        check("agent_approved", "API wallet approved on the account", approved)
+    return {"items": items, "account": acct, "fallback": True}
 
 
 def _risk_unreadable(venue, cfg: dict, now: pd.Timestamp, mode: Optional[str] = None) -> Optional[dict]:
