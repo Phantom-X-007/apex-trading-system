@@ -6,8 +6,9 @@ ledger and the carry executor were tested nightly only. This pins the list so it
 from __future__ import annotations
 
 import re
-import sys
 from pathlib import Path
+
+from tests import fast_gate_suites as FGS
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "tests.yml"
@@ -124,140 +125,12 @@ WAVE_12_16_TESTS = [
 
 
 # W62 J-1 + W65 (audit R-006/R-029): the Wave 58+ live money-path suites (EVM/Solana/Sui live signers, kill switch, readiness
-# doctor, Lane B transports, relays, carry runner, fleet reconciler, status feeds). Until W62/W65 they ran only in the weekly
-# full suite. Covers both naming schemes: tests/test_waveNN_*.py and tests/test_wNN_*.py.
-WAVE_58_PLUS_TESTS = [
-    "tests/test_w61_a11_o1_liquidation_shadow_log.py",
-    "tests/test_w61_a11_o2_liq_map_adapter.py",
-    "tests/test_w61_a11_o4_alert_writer.py",
-    "tests/test_w61_a12_replay_outcomes_listings.py",
-    "tests/test_w61_meme_feed_bridge_and_tape.py",
-    "tests/test_w61_track_c_recorders.py",
-    "tests/test_w62_a1_recorder_disk.py",
-    "tests/test_w62_a2_desk_book_misses.py",
-    "tests/test_w62_a9_host_tag_strict_default.py",
-    "tests/test_w62_a9_untagged_ownership_host.py",
-    "tests/test_w62_b15_bundler_unload_parity.py",
-    "tests/test_w62_b15_label_feed_parity.py",
-    "tests/test_w62_b15_m8_listing_parity.py",
-    "tests/test_w62_b15_relay_24h_probe.py",
-    "tests/test_w62_b15_wash_tape_parity.py",
-    "tests/test_w62_b16_o1_measured_latency.py",
-    "tests/test_w62_b16_o3_onchain_age_rows.py",
-    "tests/test_w62_b16_order_gate_o4_seal.py",
-    "tests/test_w62_b2_clock_gate.py",
-    "tests/test_w62_bridge_reduction_lookup_first.py",
-    "tests/test_w62_bridge_reduction_lookup_first_bound.py",
-    "tests/test_w62_c1_meme_cusum_kill_rule.py",
-    "tests/test_w62_carry_journal_failover.py",
-    "tests/test_w62_carry_pending_isolation.py",
-    "tests/test_w62_certifier_effective_trials.py",
-    "tests/test_w62_controls_disk_halt.py",
-    "tests/test_w62_d3_soak_arming_state_root.py",
-    "tests/test_w62_evm_child_key_env.py",
-    "tests/test_w62_g1_fast_batch_signer.py",
-    "tests/test_w62_g2_keepalive_info_reads.py",
-    "tests/test_w62_holdout_window_guard.py",
-    "tests/test_w62_i4_a15_account_separation.py",
-    "tests/test_w62_meme_child_key_env.py",
-    "tests/test_w62_supervisor_state_root.py",
-    "tests/test_w62_testnet_disk_close.py",
-    "tests/test_w63_holdout_guard_conversions.py",
-    "tests/test_w63_host_stamp_carry_journal.py",
-    "tests/test_w63_host_stamp_rail_journals.py",
-    "tests/test_w63_host_stamp_router_journal.py",
-    "tests/test_wave58_deploy_hardening.py",
-    "tests/test_wave58_evm_live_signers.py",
-    "tests/test_wave58_rust_dlmm_fee_power.py",
-    "tests/test_wave58_s1_bots_bugfixes.py",
-    "tests/test_wave58_s1_supervisor_and_solana.py",
-    "tests/test_wave58_solana_live_signers.py",
-    "tests/test_wave58_sui_live_signer.py",
-    "tests/test_wave59_full_app_readiness_doctor.py",
-    "tests/test_wave59_security_audit_all_bots.py",
-    "tests/test_wave59_stage1_telemetry_and_killswitch.py",
-    "tests/test_wave59_supervisor_secret_isolation_and_v3_profiles.py",
-    "tests/test_wave60_a2_mt5_live_ea_protocol.py",
-    "tests/test_wave60_a3_stage1_7_vps_kit.py",
-    "tests/test_wave60_a4_signal_envelope_bridge.py",
-    "tests/test_wave60_b1_live_signers_and_pooled_http.py",
-    "tests/test_wave60_b2_multibuilder_and_v3_deploy.py",
-    "tests/test_wave60_b3_live_ws_and_coinbase.py",
-    "tests/test_wave60_b4_mt5_live_bridge.py",
-    "tests/test_wave60_b5_stage5_7_live_executors.py",
-    "tests/test_wave60_b6_rust_stage1_7_kernels.py",
-    "tests/test_wave60_b8_carry_live_runner.py",
-    "tests/test_wave60_b9_fleet_reconciler.py",
-    "tests/test_wave61_a10_core_bridge_dispatch.py",
-    "tests/test_wave61_b10_soak_status_counters.py",
-    "tests/test_wave61_b10_supervisor_soak_counters.py",
-    "tests/test_wave61_b12_binance_query_fastpath.py",
-    "tests/test_wave61_b12_json_safe_fastpath.py",
-    "tests/test_wave61_b1_relay_reduction_gas_floor.py",
-    "tests/test_wave61_b2_pooled_http_deadline_and_signer_vectors.py",
-    "tests/test_wave61_b4_wiring_providers.py",
-    "tests/test_wave61_b5_poly_index_journal.py",
-    "tests/test_wave61_b6_signer_precompute.py",
-    "tests/test_wave61_b7_pooled_http_prewarm.py",
-    "tests/test_wave61_b9_transport_hotspots.py",
-    "tests/test_wave61_desk_status_feeds.py",
-    "tests/test_wave61_live_status_feeds.py",
-    "tests/test_wave61_live_status_writers.py",
-    "tests/test_wave62_a10_isolation_guard_and_attestation.py",
-    "tests/test_wave62_a10b_own_fill_toxicity_and_inventory.py",
-    "tests/test_wave62_a4_o2_participation_cap.py",
-    "tests/test_wave62_a5_meme_self_trade_prevention.py",
-    "tests/test_wave62_a6_hip3_fee_tier_ledger.py",
-    "tests/test_wave62_a7_o3_tos_gate.py",
-    "tests/test_wave62_a7_relay_simulation_retry.py",
-    "tests/test_wave62_a8_sanctions_screen.py",
-    "tests/test_wave62_a9_gate_recorder_licensing.py",
-    "tests/test_wave62_b1_bundle_order_rule.py",
-    "tests/test_wave62_b2_pred_counsel_gate.py",
-    "tests/test_wave62_c1_relay_reduction_proof.py",
-    "tests/test_wave62_fleet_reconciler_recovery.py",
-    "tests/test_wave62_forward_books_recording_fix.py",
-    "tests/test_wave62_forward_books_significance.py",
-    "tests/test_wave62_live_signers_hardening.py",
-    "tests/test_wave62_phone_killswitch_replay_diskfull.py",
-    "tests/test_wave62_poly_journal_crash.py",
-    "tests/test_wave62_pred_journal_append.py",
-    "tests/test_wave62_providers_read_lock.py",
-    "tests/test_wave62_readiness_doctor.py",
-    "tests/test_wave62_stage7_boot_per_protocol_shapes.py",
-    "tests/test_wave62_strategy_catalog_completeness.py",
-]
-
-# Wave 58+ suites deliberately left to the weekly full suite. A Lane B suite (`_bN` in its name) may be exempted only when it
-# needs a browser; everything else must name a reason. Adding a tests/test_wave6N_*.py or tests/test_w6N_*.py file without
-# listing it in WAVE_58_PLUS_TESTS (and the workflow) or here fails test_every_wave_58_plus_suite_is_gated_or_exempted.
-WAVE_58_PLUS_EXEMPT = {
-    "tests/test_wave59_ui_stage1_fleet_panel.py": "playwright: rendered Stage 1 fleet panel (browser suites stay weekly)",
-    "tests/test_wave61_live_stack_status_panel.py": "playwright: rendered UI panel (browser suites stay weekly)",
-    "tests/test_wave62_desk_feeds_panel.py": "playwright: rendered desk feeds panel (browser suites stay weekly)",
-    "tests/test_wave61_a4_latency_bench.py": "slow: Lane A offline latency benchmark (~31 s), no live code path changes",
-    "tests/test_wave61_a5_stage1_soak.py": "slow: Lane A DISARMED dry-run soak orchestrator (~25 s), imports no Lane B module",
-    "tests/test_w65_soak_full_window_gate.py": "slow: Lane A 24h soak-gate replay (~25 s), imports no Lane B module",
-}
-
-# W65 (audit R-006): the suites the independent audit named. A planted break in the three signer files showed up in zero Fast
-# Gate outputs while these suites caught it, so each is pinned by name on top of the wave rule above.
-AUDIT_R006_SIGNER_TESTS = [
-    "tests/test_wave58_evm_live_signers.py",
-    "tests/test_wave58_solana_live_signers.py",
-    "tests/test_wave58_sui_live_signer.py",
-    "tests/test_wave62_live_signers_hardening.py",
-]
-AUDIT_R006_KILL_SWITCH_TESTS = [
-    "tests/test_couplings_and_telegram_killswitch.py",
-    "tests/test_wave59_stage1_telemetry_and_killswitch.py",
-    "tests/test_wave62_phone_killswitch_replay_diskfull.py",
-]
-# W65 (audit R-029): the doctor's own suites, next to the doctor run itself (see test_the_readiness_doctor_runs_and_fails_on_blocked_only).
-AUDIT_R029_DOCTOR_TESTS = [
-    "tests/test_wave59_full_app_readiness_doctor.py",
-    "tests/test_wave62_readiness_doctor.py",
-]
+# doctor, Lane B transports, relays, carry runner, fleet reconciler, status feeds) ran only in the weekly full suite until W62/W65.
+# The Fast Gate step no longer lists them by hand: tests/fast_gate_suites.py discovers every tests/test_waveNN_*.py and
+# tests/test_wNN_*.py (NN >= 58) at run time, minus a reasoned EXEMPT dict, so a Lane A PR that adds one never edits .github/.
+WAVE58_STEP = "Wave 58+ live money-path suite (signers, kill switch, doctor, transports, relays, carry, fleet, status feeds)"
+DISCOVERY_CALL = "listing=$(.venv/bin/python -B tests/fast_gate_suites.py)"
+AUDIT_SUITES = FGS.MUST_RUN
 
 # W65 (audit R-006): every live-signing bot folder whose node unit suite must run in Fast Gate (mev_bot runs via `npm test`).
 NODE_BOT_SUITES = [
@@ -272,19 +145,12 @@ NODE_BOT_SUITES = [
     "hypercore_evm_arb",
     "pga_gas_optimizer",
 ]
+# Node suite globs outside the bot folders: fleet supervisor (tests/node) and deploy/test (fleet_supervisor.mjs GLOBAL_HALT,
+# multichain_route_cache_engine.mjs, soak, relay; no other CI job ran them before W65).
+NODE_GLOBS = ["tests/node/*.test.mjs", "deploy/test/*.test.mjs"]
 NODE_STEP = "Live-signing bot unit suites + fleet supervisor tests (node)"
-DOCTOR_STEP = "Full-app readiness doctor (fails on BLOCKED only)"
-
-_WAVE_FILE = re.compile(r"^test_w(?:ave)?(\d+)_(.+)\.py$")
-
-
-def _wave_58_plus_files() -> list[str]:
-    out = []
-    for path in sorted((ROOT / "tests").glob("test_w*.py")):
-        m = _WAVE_FILE.match(path.name)
-        if m and int(m.group(1)) >= 58:
-            out.append(f"tests/{path.name}")
-    return out
+DOCTOR_STEP = "Full-app readiness doctor (fails unless READY_DISARMED or ATTENTION_NEEDED)"
+SETUP_GUARD = "!cancelled() && steps.venv.outcome == 'success'"
 
 
 def _fast_gate_text() -> str:
@@ -303,10 +169,14 @@ def _fast_gate_steps() -> list[dict]:
     return job["steps"]
 
 
-def _step_run(name: str) -> str:
+def _step(name: str) -> dict:
     steps = [s for s in _fast_gate_steps() if s.get("name") == name]
     assert len(steps) == 1, f"Fast Gate must have exactly one step named {name!r}"
-    return steps[0]["run"]
+    return steps[0]
+
+
+def _step_run(name: str) -> str:
+    return _step(name)["run"]
 
 
 def test_every_lane_b_core_file_has_its_tests_in_the_fast_gate_job():
@@ -314,8 +184,6 @@ def test_every_lane_b_core_file_has_its_tests_in_the_fast_gate_job():
     missing = [t for tests in CORE_TESTS.values() for t in tests if t not in gate]
     missing += [t for t in WAVE_7_11_TESTS if t not in gate]
     missing += [t for t in WAVE_12_16_TESTS if t not in gate]
-    missing += [t for t in WAVE_58_PLUS_TESTS if t not in gate]
-    missing += [t for t in AUDIT_R006_SIGNER_TESTS + AUDIT_R006_KILL_SWITCH_TESTS + AUDIT_R029_DOCTOR_TESTS if t not in gate]
     assert not missing, f"Fast Gate does not run: {', '.join(missing)}"
 
 
@@ -323,104 +191,207 @@ def test_every_pinned_module_and_test_file_exists():
     absent = [p for mod, tests in CORE_TESTS.items() for p in (mod, *tests) if not (ROOT / p).exists()]
     absent += [t for t in WAVE_7_11_TESTS if not (ROOT / t).exists()]
     absent += [t for t in WAVE_12_16_TESTS if not (ROOT / t).exists()]
-    absent += [t for t in WAVE_58_PLUS_TESTS if not (ROOT / t).exists()]
-    absent += [t for t in WAVE_58_PLUS_EXEMPT if not (ROOT / t).exists()]
-    absent += [t for t in AUDIT_R006_SIGNER_TESTS + AUDIT_R006_KILL_SWITCH_TESTS + AUDIT_R029_DOCTOR_TESTS
-               if not (ROOT / t).exists()]
+    absent += [t for t in (*FGS.EXEMPT, *FGS.EXTRA, *FGS.MUST_RUN) if not (ROOT / t).exists()]
     absent += [f"{b}/test/unit/*.test.mjs" for b in NODE_BOT_SUITES if not list((ROOT / b / "test" / "unit").glob("*.test.mjs"))]
-    absent += ["tests/node/*.test.mjs"] if not list((ROOT / "tests" / "node").glob("*.test.mjs")) else []
+    absent += [g for g in NODE_GLOBS if not list(ROOT.glob(g))]
     assert not absent, f"pinned but not in the repo: {', '.join(absent)}"
 
 
-def test_audit_suites_are_never_exempted():
-    named = AUDIT_R006_SIGNER_TESTS + AUDIT_R006_KILL_SWITCH_TESTS + AUDIT_R029_DOCTOR_TESTS
-    assert not set(named) & set(WAVE_58_PLUS_EXEMPT), "an audit-named suite (R-006/R-029) cannot be exempted"
+def test_the_wave_58_plus_step_runs_the_discovered_list_and_fails_closed():
+    """The step runs exactly `python tests/fast_gate_suites.py`'s output, under pipefail, and stops on an empty list."""
+    run = _step_run(WAVE58_STEP)
+    assert "set -euo pipefail" in run
+    assert DISCOVERY_CALL in run, "the Wave 58+ step must run the list discovered by tests/fast_gate_suites.py"
+    assert 'mapfile -t SUITES <<< "$listing"' in run
+    assert '[ -z "$listing" ]' in run and "exit 1" in run, "an empty discovered list must fail the step"
+    assert re.search(r'-m pytest .*"\$\{SUITES\[@\]\}"\s*$', run.strip(), re.S), "pytest must run the discovered suites"
+    assert not re.search(r"tests/test_w(ave)?\d+_", run), "Wave 58+ suites are discovered, not listed by hand"
+    assert FGS.main() == 0
 
 
-def test_every_wave_58_plus_suite_is_gated_or_exempted():
-    """A new tests/test_wave6N_*.py or tests/test_w6N_*.py (wave >= 58) must run in Fast Gate or carry a reasoned exemption."""
-    gate = _fast_gate_text()
-    unlisted = [t for t in _wave_58_plus_files() if t not in WAVE_58_PLUS_TESTS and t not in WAVE_58_PLUS_EXEMPT]
-    assert not unlisted, (
-        f"Wave 58+ suites neither in Fast Gate nor exempted: {', '.join(unlisted)}. Add each to WAVE_58_PLUS_TESTS and the "
-        f"'Wave 58+ live money-path suite' step of {WORKFLOW.relative_to(ROOT).as_posix()}, or to WAVE_58_PLUS_EXEMPT with a reason")
-    assert not set(WAVE_58_PLUS_TESTS) & set(WAVE_58_PLUS_EXEMPT), "a suite cannot be both gated and exempt"
-    assert len(WAVE_58_PLUS_TESTS) == len(set(WAVE_58_PLUS_TESTS)), "duplicate entry in WAVE_58_PLUS_TESTS"
-    stale = [t for t in WAVE_58_PLUS_EXEMPT if t in gate]
-    assert not stale, f"exempted suites already run in Fast Gate (drop the exemption): {', '.join(stale)}"
+def test_discovery_gates_every_wave_58_plus_suite_not_exempted():
+    found = FGS.suites()
+    assert found and len(found) == len(set(found)), "empty or duplicated discovered list"
+    waves = FGS.wave_files()
+    assert all(t in found for t in waves if t not in FGS.EXEMPT)
+    assert not set(found) & set(FGS.EXEMPT), "a suite cannot be both gated and exempt"
+    assert all(t in found for t in FGS.EXTRA)
+    stale = [t for t in FGS.EXEMPT if t not in waves]
+    assert not stale, f"EXEMPT names a file that is not a Wave 58+ suite in the repo: {', '.join(stale)}"
+
+
+def test_audit_suites_are_discovered_and_never_exempted():
+    """Audit R-006/R-029: the signer, kill-switch and doctor suites must run in the Wave 58+ step, never be exempted."""
+    found = FGS.suites()
+    assert not set(AUDIT_SUITES) & set(FGS.EXEMPT), "an audit-named suite (R-006/R-029) cannot be exempted"
+    missing = [t for t in AUDIT_SUITES if t not in found]
+    assert not missing, f"audit-named suites not in the discovered Fast Gate list: {', '.join(missing)}"
+    for must in ("tests/test_wave58_evm_live_signers.py", "tests/test_wave58_solana_live_signers.py",
+                 "tests/test_wave58_sui_live_signer.py", "tests/test_couplings_and_telegram_killswitch.py",
+                 "tests/test_wave59_full_app_readiness_doctor.py", "tests/test_wave62_readiness_doctor.py"):
+        assert must in AUDIT_SUITES, must
 
 
 def test_wave_58_plus_exemptions_are_reasoned_and_lane_b_only_for_browsers():
-    for test, reason in WAVE_58_PLUS_EXEMPT.items():
+    """Each exemption names its kind and reason; a suite that exercises Lane B code (by what it imports and the paths it
+    reads, see fast_gate_suites.lane_b_targets) may be exempted only when it needs a browser."""
+    for test, reason in FGS.EXEMPT.items():
         kind, _, why = reason.partition(":")
         assert kind in {"playwright", "slow"} and why.strip(), f"{test}: exemption needs 'playwright: ...' or 'slow: ...'"
-        m = _WAVE_FILE.match(Path(test).name)
-        assert m and int(m.group(1)) >= 58, f"{test} is not a Wave 58+ suite"
-        if re.match(r"b\d", m.group(2)):
-            assert kind == "playwright", f"{test}: a Lane B suite may skip Fast Gate only when it needs a browser"
+        m = FGS.WAVE_FILE.match(Path(test).name)
+        assert m and int(m.group(1)) >= FGS.WAVE_FLOOR, f"{test} is not a Wave 58+ suite"
+        if kind != "playwright":
+            targets = FGS.lane_b_targets(test)
+            assert not targets, f"{test}: a suite that tests Lane B code ({', '.join(targets[:3])}) may skip Fast Gate only " \
+                                f"when it needs a browser"
+        if kind == "playwright":
+            assert "playwright" in (ROOT / test).read_text(encoding="utf-8").lower(), f"{test}: not a Playwright suite"
+
+
+def test_lane_b_classifier_reads_what_a_suite_tests(tmp_path):
+    """lane_b_targets() follows imports, import_module, tests.* imports and built paths; a compared string is not a target."""
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tmp_path / "keepers_evm").mkdir()
+    (tmp_path / "keepers_evm" / "keeper_runner.mjs").write_text("", encoding="utf-8")
+    cases = {
+        "test_w70_a1_imports.py": ("from apex.live import mainnet\n", True),
+        "test_w70_a2_nested.py": ("def test_x():\n    import apex.carry_exec.engine as e\n", True),
+        "test_w70_a3_dynamic.py": ("import importlib\nM = importlib.import_module('apex.fsutil')\n", True),
+        "test_w70_a4_path.py": ("from pathlib import Path\nROOT = Path('.')\nX = ROOT / 'sui_mev_bot' / 'a.mjs'\n", True),
+        "test_w70_a5_src.py": ("def _src(r):\n    return r\nX = _src('keepers_evm/keeper_runner.mjs')\n", True),
+        "test_w70_a6_via_test.py": ("from tests.test_w70_a1_imports import mainnet\n", True),
+        "test_w70_a7_lane_a.py": ("import apex.stage1_dry_run_soak as s\nBAD = ('apex.live', 'apex/live/')\nS = {'keepers_evm': 1}\n",
+                                  False),
+    }
+    for name, (src, _) in cases.items():
+        (tests_dir / name).write_text(src, encoding="utf-8")
+    got = {name: bool(FGS.lane_b_targets(f"tests/{name}", tmp_path)) for name in cases}
+    assert got == {name: want for name, (_, want) in cases.items()}
 
 
 def test_every_live_signing_bot_node_suite_runs_in_fast_gate():
-    """Audit R-006: each bot folder's test/unit suite and the tests/node supervisor suites run on every PR."""
+    """Audit R-006: each bot folder's test/unit suite, tests/node and deploy/test run on every PR, all of them even if one fails."""
     run = _step_run(NODE_STEP)
     missing = [b for b in NODE_BOT_SUITES if not re.search(rf"(^|\s){re.escape(b)}(\s|\\|;|$)", run, re.M)]
     assert not missing, f"node step does not run: {', '.join(missing)}"
     assert '"$bot"/test/unit/*.test.mjs' in run and "node --test" in run
-    assert "tests/node/*.test.mjs" in run
+    missing_globs = [g for g in NODE_GLOBS if g not in run]
+    assert not missing_globs, f"node step does not run: {', '.join(missing_globs)}"
+    # Collect-then-fail: a red bot must not stop the later bots, tests/node or deploy/test from running.
+    assert 'failed+=("$label")' in run and '"${#failed[@]}" -gt 0' in run
+    assert run.rstrip().endswith("fi") and run.count("exit 1") == 1, "the only exit is the final collected-failure check"
     # A folder with its own node unit suite (mev_bot excepted: it runs via `npm test` in the MEV kit step) must be listed.
     discovered = sorted(p.parent.parent.name for p in ROOT.glob("*/test/unit") if p.is_dir() and list(p.glob("*.test.mjs")))
     unlisted = [d for d in discovered if d != "mev_bot" and d not in NODE_BOT_SUITES]
     assert not unlisted, f"bot folders with node unit suites not in Fast Gate: {', '.join(unlisted)}"
-    step = [s for s in _fast_gate_steps() if s.get("name") == NODE_STEP][0]
+    step = _step(NODE_STEP)
     assert step.get("env", {}).get("APEX_ETHERS_MODULE", "").endswith("mev_bot/node_modules/ethers/lib.esm/index.js")
     names = [s.get("name", "") for s in _fast_gate_steps()]
     assert names.index(NODE_STEP) > next(i for i, n in enumerate(names) if n.startswith("MEV kit")), \
         "the node step needs mev_bot's npm ci (ethers) to have run first"
 
 
-def test_the_readiness_doctor_runs_and_fails_on_blocked_only():
-    """Audit R-029: the doctor runs on every PR; BLOCKED fails the job, ATTENTION_NEEDED (exit 2) and advisory WARNs do not."""
+def _doctor_allowlist(run: str) -> set[str]:
+    m = re.search(r'case "\$verdict" in\s*\n\s*([A-Z_|]+)\)\s*\n\s*;;\s*\n\s*\*\)(.*?)esac', run, re.S)
+    assert m, "the doctor step must read the verdict through a `case` allowlist with a failing `*)` branch"
+    assert "exit 1" in m.group(2), "an unlisted verdict must fail the step"
+    return set(m.group(1).split("|"))
+
+
+def test_the_readiness_doctor_runs_and_fails_closed_on_any_unlisted_verdict():
+    """Audit R-029: the doctor runs on every PR; only READY_DISARMED and ATTENTION_NEEDED (exit 2, advisory WARNs) pass.
+    BLOCKED, READY_ARMED, an unknown verdict or a crash fail the job."""
     run = _step_run(DOCTOR_STEP)
     assert "-m apex.full_app_readiness_doctor --json --skip-audit" in run
     assert "|| rc=$?" in run, "a non-zero doctor exit (2 = ATTENTION_NEEDED) must not end the step before the verdict is read"
-    assert '"$verdict" = "BLOCKED"' in run and "exit 1" in run
     assert "set -euo pipefail" in run, "a crash or missing JSON must still fail the step"
     from apex import full_app_readiness_doctor as doctor
 
-    assert doctor.VERDICT_BLOCKED == "BLOCKED"
+    assert _doctor_allowlist(run) == {doctor.VERDICT_READY_DISARMED, doctor.VERDICT_ATTENTION_NEEDED}
+    assert doctor.VERDICT_BLOCKED == "BLOCKED" and doctor.VERDICT_READY_ARMED not in _doctor_allowlist(run)
     assert doctor.exit_code_for_verdict(doctor.VERDICT_ATTENTION_NEEDED) == 2
 
 
-def test_the_coverage_rule_catches_a_new_unlisted_wave_6x_lane_b_suite(tmp_path, monkeypatch):
-    """Mutation: a fresh tests/test_wave62_b1_*.py or tests/test_w63_b2_*.py that nobody listed must be reported."""
+def test_check_steps_run_after_an_earlier_failure_but_not_after_broken_setup():
+    """One red step must not hide the others: every check step after setup runs unless the run was cancelled or the venv
+    failed to build; the job itself still fails when any step failed."""
+    steps = _fast_gate_steps()
+    venv = [i for i, s in enumerate(steps) if s.get("id") == "venv"]
+    assert len(venv) == 1 and steps[venv[0]]["name"] == "Packages from requirements.lock"
+    checks = [s for s in steps[venv[0] + 1:] if not s.get("name", "").startswith("Install pytest-xdist")]
+    assert len(checks) >= 10
+    unguarded = [s["name"] for s in checks if SETUP_GUARD not in str(s.get("if", ""))]
+    assert not unguarded, f"check steps without `if: ${{{{ {SETUP_GUARD} }}}}`: {', '.join(unguarded)}"
+    assert not [s["name"] for s in steps if "continue-on-error" in s], "continue-on-error would hide a red step"
+    assert "github.event_name == 'pull_request'" in _step("Two-Lane PR path guard (Lane A vs Lane B separation)")["if"]
+
+
+def test_the_coverage_rule_catches_a_new_wave_6x_suite_automatically(tmp_path):
+    """Mutation: a fresh tests/test_wave62_b1_*.py or tests/test_w66_b2_*.py is gated with no edit anywhere; wave < 58 is not."""
     tests_dir = tmp_path / "tests"
     tests_dir.mkdir()
-    for t in (*WAVE_58_PLUS_TESTS, *WAVE_58_PLUS_EXEMPT):
+    for t in (*FGS.wave_files(), *FGS.EXEMPT):
         (tmp_path / t).write_text("", encoding="utf-8")
-    (tests_dir / "test_wave62_b1_new_money_path.py").write_text("", encoding="utf-8")
-    (tests_dir / "test_w63_b2_new_signer.py").write_text("", encoding="utf-8")
-    (tests_dir / "test_wave57_old.py").write_text("", encoding="utf-8")
-    (tests_dir / "test_w57_old.py").write_text("", encoding="utf-8")
-    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
-    found = [t for t in _wave_58_plus_files() if t not in WAVE_58_PLUS_TESTS and t not in WAVE_58_PLUS_EXEMPT]
-    assert found == ["tests/test_w63_b2_new_signer.py", "tests/test_wave62_b1_new_money_path.py"]
+    for name in ("test_wave62_b1_new_money_path.py", "test_w66_b2_new_signer.py", "test_wave57_old.py", "test_w57_old.py"):
+        (tests_dir / name).write_text("", encoding="utf-8")
+    found = FGS.suites(tmp_path)
+    assert "tests/test_wave62_b1_new_money_path.py" in found and "tests/test_w66_b2_new_signer.py" in found
+    assert "tests/test_wave57_old.py" not in found and "tests/test_w57_old.py" not in found
+    assert not set(found) & set(FGS.EXEMPT)
 
 
-def test_dropping_an_audit_suite_from_the_workflow_is_caught(monkeypatch):
-    """Mutation: deleting a signer suite, a bot folder or the doctor's BLOCKED check from the workflow fails these tests."""
+def _with_workflow(monkeypatch, old: str, new: str) -> None:
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert old in text, old
+    mutated = text.replace(old, new, 1)
+    orig = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: mutated if self == WORKFLOW else orig(self, *a, **k))
+
+
+def test_dropping_the_discovery_from_the_workflow_is_caught(monkeypatch):
     import pytest
 
-    text = WORKFLOW.read_text(encoding="utf-8")
-    module = sys.modules[__name__]
-    for victim in ("            tests/test_wave58_sui_live_signer.py \\\n", " pga_gas_optimizer;", '"$verdict" = "BLOCKED"'):
-        assert victim in text, victim
-        mutated = text.replace(victim, " ;" if victim == " pga_gas_optimizer;" else "", 1)
-        monkeypatch.setattr(Path, "read_text", lambda self, *a, _m=mutated, **k: _m if self == WORKFLOW else _orig(self, *a, **k))
-        with pytest.raises(AssertionError):
-            module.test_every_lane_b_core_file_has_its_tests_in_the_fast_gate_job()
-            module.test_every_live_signing_bot_node_suite_runs_in_fast_gate()
-            module.test_the_readiness_doctor_runs_and_fails_on_blocked_only()
-        monkeypatch.undo()
+    _with_workflow(monkeypatch, DISCOVERY_CALL, 'listing="tests/test_wave62_strategy_catalog_completeness.py"')
+    with pytest.raises(AssertionError):
+        test_the_wave_58_plus_step_runs_the_discovered_list_and_fails_closed()
 
 
-_orig = Path.read_text
+def test_dropping_a_bot_from_the_node_step_is_caught(monkeypatch):
+    import pytest
+
+    _with_workflow(monkeypatch, " pga_gas_optimizer;", " ;")
+    with pytest.raises(AssertionError):
+        test_every_live_signing_bot_node_suite_runs_in_fast_gate()
+
+
+def test_stopping_the_node_step_at_the_first_red_bot_is_caught(monkeypatch):
+    import pytest
+
+    _with_workflow(monkeypatch, 'failed+=("$label")\n', 'failed+=("$label")\n              exit 1\n')
+    with pytest.raises(AssertionError):
+        test_every_live_signing_bot_node_suite_runs_in_fast_gate()
+
+
+def test_letting_a_blocked_doctor_pass_is_caught(monkeypatch):
+    import pytest
+
+    _with_workflow(monkeypatch, "READY_DISARMED|ATTENTION_NEEDED)", "READY_DISARMED|ATTENTION_NEEDED|BLOCKED)")
+    with pytest.raises(AssertionError):
+        test_the_readiness_doctor_runs_and_fails_closed_on_any_unlisted_verdict()
+
+
+def test_exempting_an_audit_suite_is_caught(monkeypatch):
+    import pytest
+
+    monkeypatch.setitem(FGS.EXEMPT, "tests/test_wave58_sui_live_signer.py", "playwright: not really")
+    with pytest.raises(AssertionError):
+        test_audit_suites_are_discovered_and_never_exempted()
+
+
+def test_exempting_a_lane_b_suite_as_slow_is_caught(monkeypatch):
+    import pytest
+
+    monkeypatch.setitem(FGS.EXEMPT, "tests/test_wave61_a4_latency_bench.py", "slow: imports apex.live.live_signers")
+    with pytest.raises(AssertionError):
+        test_wave_58_plus_exemptions_are_reasoned_and_lane_b_only_for_browsers()
