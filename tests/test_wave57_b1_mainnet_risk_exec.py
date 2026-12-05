@@ -105,6 +105,8 @@ def test_b1_1_hard_readiness_failure_runs_flatten_close_only_preserving_stops_un
 
 @pytest.mark.parametrize("bad_key", ["agent_approved", "mode", "address", "launcher"])
 def test_b1_1_identity_hard_failure_disarms_immediately_preserving_stops_when_closing(monkeypatch, bad_key):
+    """R-170 (audit 2026-12-05): the launcher is the exception. With a FLATTEN pending and positions open the key is already in the
+    loop's environment, so a broken run.ps1 no longer drops the closes: the pass runs close-only, stays armed and keeps the stops."""
     ready_cfg()
     M.set_config({"cap_usd": 5_000.0, "exch_stops": True})
     green = lambda now=None, post=None, cfg=None: {"items": [{"key": "armed", "ok": False, "label": "x"}, {"key": "limits", "ok": True, "label": "y"}]}
@@ -126,10 +128,13 @@ def test_b1_1_identity_hard_failure_disarms_immediately_preserving_stops_when_cl
     })
 
     r = M.one_pass(env=ENV_OK, exchange=FakeEx(), post=fake_post(positions={"ETH": 1.0}))
+    assert cancelled == []  # preserves exchange stops while held != []
+    if bad_key == "launcher":
+        assert r["status"] != "disarmed" and M.armed() is not None and ran == [1], r
+        return
     assert r["status"] == "disarmed"
     assert M.armed() is None
     assert ran == []        # never trades an account whose identity/keys/mode failed
-    assert cancelled == []  # preserves exchange stops while held != []
 
 
 # ============================================================================== 2 [CRITICAL] Transfer adjustment & ZeroDivisionError
