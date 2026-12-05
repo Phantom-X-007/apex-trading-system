@@ -637,6 +637,9 @@ def test_oms_l7_tripped_bak_is_sticky(tmp_path, monkeypatch, enabled):
         hx._save(p, {"peak": 10_000.0, "day": "2026-11-21", "day_start": 10_000.0, "tripped": "drawdown 10.4%"})
     monkeypatch.setattr(fsutil, "replace_retry", real)
 
+    # Review of #633 (R-016): the process that failed to save the trip holds it either way (hx._TRIP_UNSAVED) ...
+    assert hx._load(p).get("tripped") == "drawdown 10.4%" and M.risk_tripped(p) == "drawdown 10.4%"
+    monkeypatch.setattr(hx, "_TRIP_UNSAVED", {})      # ... so the .bak rule is checked as a restart sees it: a new process
     loaded = hx._load(p)
     mn_trip = M.risk_tripped(p)
     if enabled:

@@ -9,6 +9,7 @@ python -m apex.live.stack_exec
 from __future__ import annotations
 
 import argparse
+import errno
 import inspect
 import json
 import logging
@@ -116,6 +117,9 @@ LOCK = Path("state/hl_core_exec/.lock")
 LOCK_STALE_S = 30 * 60        # a token from before the OS lock whose heartbeat is this old: its holder hung, and the lock is taken over
 LOCK_WAIT_S = 10 * 60         # the hourly pass waits this long for a fast-watch pass to finish; the fast watch does not wait
 _HELD: Dict[str, str] = {}    # this process's locks: {path: token}, for refresh_lock
+
+
+DISK_FULL = tuple(e for e in (errno.ENOSPC, getattr(errno, "EDQUOT", None), errno.EFBIG) if e is not None)
 
 
 class Locked(RuntimeError):
@@ -244,15 +248,19 @@ def refresh_lock() -> None:
 
 
 @contextmanager
-def state_lock(wait_s: Optional[float] = None, path: Optional[Path] = None, pause: Callable = time.sleep):
+def state_lock(wait_s: Optional[float] = None, path: Optional[Path] = None, pause: Callable = time.sleep, degrade_token: bool = False):
     """Holds LOCK for the block, waiting up to wait_s (LOCK_WAIT_S) for it. Not re-entrant: a holder must call run(), not hourly().
     The lock itself is the OS's (flock on POSIX, msvcrt.locking on Windows) on <LOCK>.os.lock (a .lock name, so backups and checks that skip *.lock skip it), a file that is never removed: the OS lets it go
     when the holder's process dies, in any container sharing the folder, so no PID has to be judged and no file raced over. LOCK, the token
-    file ("<pid> <time> <host>"), is still written while held and removed after, for the keepalive's restart check and for diagnosis."""
+    file ("<pid> <time> <host>"), is still written while held and removed after, for the keepalive's restart check and for diagnosis.
+    degrade_token (the mainnet loop, R-016): a token that cannot be written for want of space (ENOSPC, EDQUOT, EFBIG) does not hold the
+    pass up: the OS lock is held all the same, so no second holder can enter, and the block runs at once. The block is given False then
+    (True when the token was written), so its caller can run close-only. Every other caller, and every other error, is as before."""
     p = Path(path or LOCK)
     wait_s = LOCK_WAIT_S if wait_s is None else wait_s
     p.parent.mkdir(parents=True, exist_ok=True)
     token = f"{os.getpid()} {time.time():.6f} {host_id()}"
+    token_ok = True
     end = time.time() + wait_s
     fd = os.open(p.with_name(p.name + ".os.lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
     try:
@@ -265,6 +273,9 @@ def state_lock(wait_s: Optional[float] = None, path: Optional[Path] = None, paus
                         p.write_text(token, encoding="utf-8")
                         break
                     except OSError as e:                    # Windows: a reader has it open this moment; tried again after the pause
+                        if degrade_token and e.errno in DISK_FULL:
+                            token_ok = False                # held under the OS lock alone (see the docstring)
+                            break
                         held_by = f"(token file not writable: {type(e).__name__})"
                 _os_unlock(fd)                              # a holder from before the OS lock is still alive: wait for it
             held_by = held_by or _read(p) or "another process"
@@ -273,7 +284,7 @@ def state_lock(wait_s: Optional[float] = None, path: Optional[Path] = None, paus
             pause(1.0)
         _HELD[str(p)] = token
         try:
-            yield
+            yield token_ok
         finally:
             _HELD.pop(str(p), None)
             try:
@@ -1149,7 +1160,10 @@ def margin_modes(path: Path = MODES, now: Optional[pd.Timestamp] = None, post: C
                 out[u["name"]] = {"mode": u.get("marginMode") or "cross", "lev": int(u.get("maxLeverage") or 1), "delisted": bool(u.get("isDelisted"))}
     except (requests.RequestException, ValueError, KeyError):
         return old.get("markets", {})
-    hx._save(path, {"ran": now.isoformat(), "markets": out})
+    try:                                                    # a day's cache: a full disk must not stop the pass (R-016)
+        hx._save(path, {"ran": now.isoformat(), "markets": out})
+    except OSError:
+        pass
     return out
 
 
@@ -1522,14 +1536,17 @@ def flatten_now(venue, spot, state: Path, now: pd.Timestamp, trigger: str, px: f
     if band is not None:
         rec.setdefault("notes", []).append(f"exit band: closes may pay up to {float(band):.1%} ({EXIT_BAND} in this book's folder)"
                                            + (f"; its record failed ({band_fault}), so the widest" if band_fault else ""))
-    st = hx._load(state / "risk.json")
-    if px and not rec.get("failed") and rec["status"] == "flattened":
-        st["hedge_ref"] = px
-    hx._save(state / "risk.json", st)
-    last = {k: v for k, v in hx._load(state / "last_run.json").items() if k not in ("unclosed", "flatten_left")}
-    hx._save(state / "last_run.json", {**last, "ran": now.isoformat(), "status": rec["status"], "trigger": trigger, "hedge_gap": rec.get("hedge_gap"),
-                                       "failed": rec.get("failed", 0), "notes": rec.get("notes", [])[-3:], "exits_due": {},      # flat: nothing is due
-                                       **({"unclosed": rec["unclosed"], "flatten_left": rec.get("flatten_left")} if rec.get("unclosed") else {})})
+    try:                                                    # R-016: the closes have gone; records that cannot be written (a full disk) are named
+        st = hx._load(state / "risk.json")                  # in the result, and the next pass works the flatten out again from the account
+        if px and not rec.get("failed") and rec["status"] == "flattened":
+            st["hedge_ref"] = px
+        hx._save(state / "risk.json", st)
+        last = {k: v for k, v in hx._load(state / "last_run.json").items() if k not in ("unclosed", "flatten_left")}
+        hx._save(state / "last_run.json", {**last, "ran": now.isoformat(), "status": rec["status"], "trigger": trigger, "hedge_gap": rec.get("hedge_gap"),
+                                           "failed": rec.get("failed", 0), "notes": rec.get("notes", [])[-3:], "exits_due": {},      # flat: nothing is due
+                                           **({"unclosed": rec["unclosed"], "flatten_left": rec.get("flatten_left")} if rec.get("unclosed") else {})})
+    except OSError as e:
+        rec.setdefault("notes", []).append(f"flatten records not written ({type(e).__name__}: {str(e)[:80]})")
     return rec
 
 
@@ -1607,9 +1624,14 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     modes = margin_modes()
     held_use = held_margin_use(venue, spot, px, modes) if hedge_share is None else 0.0
     watch = {"ran": now.isoformat(), "no_price": stuck, "margin_use": round(held_use, 3) if held_use != float("inf") else None}
-    hx._save(state / "last_watch.json", watch)
+    closing = bool(trigger) and not trigger.startswith(hx.MOVE_PREFIX)
+    try:
+        hx._save(state / "last_watch.json", watch)
+    except OSError:                                         # R-016: a status view. A flatten goes on without it; any other pass fails as before
+        if not closing:
+            raise
     refresh_lock()
-    if trigger and not trigger.startswith(hx.MOVE_PREFIX):  # a tripped limit (drawdown, day loss, the account's own) or an operator FLATTEN: flat
+    if closing:                                             # a tripped limit (drawdown, day loss, the account's own) or an operator FLATTEN: flat
         return flatten_now(venue, spot, state, now, trigger, px, limits, max_dd, max_day, limits_only)     # at once, building no targets
     try:                                                    # no flatten this pass: the next one starts its exit band from 0.5 % again
         (state / EXIT_BAND).unlink(missing_ok=True)
