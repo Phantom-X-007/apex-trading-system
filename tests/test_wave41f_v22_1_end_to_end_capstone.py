@@ -165,16 +165,16 @@ def capstone(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
 
 # ------------------------------------------------------------------------------------------ 1. lockstep version
 def test_lockstep_v22_1_0_across_version_shell_modules_banner_and_auditor():
-    # Wave 47's max-profit turn-on order owns the current lockstep bump (v26.7.0 / apex-shell-v26-7); the Wave 41-F roll-up keeps its v22_1 key and schema.
-    assert V.VERSION == "26.7.0" and V.SHELL == "apex-shell-v26-7"
-    assert 'const SHELL = "apex-shell-v26-7";' in (STATIC / "sw.js").read_text(encoding="utf-8")
+    # Wave 47's max-profit turn-on order owns the current lockstep bump (v26.8.0 / apex-shell-v26-8); the Wave 41-F roll-up keeps its v22_1 key and schema.
+    assert V.VERSION == "26.8.0" and V.SHELL == "apex-shell-v26-8"
+    assert 'const SHELL = "apex-shell-v26-8";' in (STATIC / "sw.js").read_text(encoding="utf-8")
     for name in ("intel_workbench.js", "edition_studio.js", "alert_triage.js"):
-        assert 'const VERSION = "26.7.0";' in (V2 / name).read_text(encoding="utf-8"), name
-    assert 'version: "26.7.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
-    assert "v26.7.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
+        assert 'const VERSION = "26.8.0";' in (V2 / name).read_text(encoding="utf-8"), name
+    assert 'version: "26.8.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert "v26.8.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
     src = Path(RLM.__file__).read_text(encoding="utf-8")
-    assert RLM.CONTROL_CENTER_VERSION == "26.7.0" and "v22.1.0" in src and "v22.0.0" not in src
-    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.7.0" and D.FRONTIER_ENGINES_V22_1_VERSION == "26.7.0"
+    assert RLM.CONTROL_CENTER_VERSION == "26.8.0" and "v22.1.0" in src and "v22.0.0" not in src
+    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.8.0" and D.FRONTIER_ENGINES_V22_1_VERSION == "26.8.0"
     assert D.FRONTIER_ENGINES_V22_1_SCHEMA == "apex.frontier_engines_v22_1.v1"
     for path in [STATIC / "sw.js", ROOT / "apex" / "app" / "version.py", V2 / "frontier_os.css", *sorted(V2.glob("*.js"))]:
         text = path.read_text(encoding="utf-8")
@@ -211,7 +211,7 @@ def test_stage_table_is_27_to_39_with_lazy_engine_imports_and_no_fast_path_use()
 
 def test_offline_refresh_runs_39_stages_and_seals_all_13_snapshots(capstone):
     state, rep = capstone["state"], capstone["report"]
-    assert rep["stages_completed"] == rep["stages_total"] == 51 and rep["control_center_version"] == "26.7.0"
+    assert rep["stages_completed"] == rep["stages_total"] == 51 and rep["control_center_version"] == "26.8.0"
     assert {k: v for k, v in rep["isolated_errors"].items() if v != "BENCH_SKIPPED"} == {}
     assert rep["paper_shadow_only"] is True and rep["live_order_capable"] is False
     assert not (state / "mainnet" / "ARMED").exists()
@@ -273,7 +273,7 @@ def test_fast_public_refresh_never_runs_the_frontier_engines_and_keeps_their_row
 # ------------------------------------------------------------------------------------------ 3. honest 16-pillar / 20-domain credit
 def test_gap_audit_runs_last_and_credits_every_new_engine_honestly(capstone):
     gap = json.loads((capstone["state"] / "estate_verticals_gap_audit.json").read_text(encoding="utf-8"))
-    assert EVGA.verify_snapshot_integrity(gap) and gap["target_control_center_version"] == "26.7.0" and gap["capstone_wave"] == "46-C"
+    assert EVGA.verify_snapshot_integrity(gap) and gap["target_control_center_version"] == "26.8.0" and gap["capstone_wave"] == "46-C"
     s = gap["summary"]
     assert s["frontier_engine_snapshots_sealed"] == s["frontier_engine_snapshots_total"] == 13
     assert s["frontiers_built_causal_proofed"] == 8 and s["frontiers_real_data_backtested"] == 0      # offline: nothing inflated
@@ -316,7 +316,7 @@ def test_gap_audit_drops_all_credit_for_a_tampered_or_missing_snapshot(capstone,
 # ------------------------------------------------------------------------------------------ 4. data layer
 def test_frontier_engines_summary_is_verified_viewer_safe_cached_and_fail_closed(capstone, tmp_path, monkeypatch):
     out = D.frontier_wave40_41_engines_summary(capstone["state"])
-    assert out["schema"] == "apex.frontier_engines_v22_1.v1" and out["version"] == "26.7.0"
+    assert out["schema"] == "apex.frontier_engines_v22_1.v1" and out["version"] == "26.8.0"
     assert out["engines_verified"] == out["engines_total"] == 13 and out["engines_tampered"] == out["engines_not_built"] == 0
     assert out["paper_shadow_only"] is True and out["live_order_capable"] is False and out["live_order_count"] == 0
     assert out["terminal_edition_visible"] is False and out["edition_scope"] == "prime_and_intafaced_only"
@@ -324,6 +324,10 @@ def test_frontier_engines_summary_is_verified_viewer_safe_cached_and_fail_closed
     mm = out["intafaced_mm_desk"]
     # W65 R-101: the paper desk cannot verify entity linkage, so it never claims isolation (fail closed in the UI)
     assert mm["three_plane_isolated"] is False and mm["apex_holds_customer_funds"] is False and mm["customer_order_inputs"] is None
+    # W66: the summary carries what the check returned so the desk can say NOT CHECKED instead of FAILED
+    assert mm["isolation_status"] == "NOT_CHECKED"
+    assert mm["isolation_checks"]["identifiers_distinct"] == "PASS" and mm["isolation_checks"]["venue_entity_linkage"] == "NOT_CHECKED"
+    assert set(mm["isolation_checks"].values()) <= {"PASS", "NOT_CHECKED"} and "FAIL" not in mm["isolation_checks"].values()
     assert mm["hedge_router"]["active_venue_count"] == 14 and mm["hedge_router"]["guard_count"] == 2
     assert mm["hedge_router"]["drift_status"] == "PERMANENTLY_BLOCKED" and mm["hedge_router"]["mt5_status"] == "DEMO_ONLY"
     ik = out["zero_cap_hot_path"]["infra_kit"]
@@ -432,14 +436,22 @@ out.mm = S.renderIntafacedDeskHtml({ frontier_engines_v22_1: fe }, {});
 out.mmMissing = S.renderIntafacedDeskHtml({}, {});
 out.mmTampered = S.renderIntafacedDeskHtml({ frontier_engines_v22_1: { intafaced_mm_desk: { status: "tampered" } } }, {});
 out.mmViewer = S.renderIntafacedDeskHtml({ frontier_engines_v22_1: fe }, { viewer: true });
+const iso = (patch) => { const f = JSON.parse(JSON.stringify(fe)); Object.assign(f.intafaced_mm_desk, patch); return S.renderIntafacedDeskHtml({ frontier_engines_v22_1: f }, {}); };
+out.mmBreach = iso({ isolation_status: "BREACH" });
+out.mmCheckFail = iso({ isolation_checks: Object.assign({}, fe.intafaced_mm_desk.isolation_checks, { venue_entity_linkage: "FAIL" }) });
+out.mmFunds = iso({ apex_holds_customer_funds: true });
+out.mmVerified = iso({ three_plane_isolated: true, isolation_status: "ISOLATED", isolation_checks: { identifiers_distinct: "PASS", venue_entity_linkage: "PASS" } });
+out.mmClaimOnly = iso({ three_plane_isolated: true, isolation_status: "NOT_CHECKED" });
+out.mmNoStatus = iso({ isolation_status: null, isolation_checks: {} });
+out.mmBadCheck = iso({ isolation_checks: { "<img src=x>": "PASS", venue_entity_linkage: "MAYBE" } });
 out.licensed = ["overview", "algos", "costs", "research"].map((t) => S.renderLicensedTerminalHtml({ frontier_engines_v22_1: fe, usd_rate_map: null, stream: {} }, { tab: t }));
 out.optLicensed = A.renderOptionsView(op, { licensed: true });
 out.optTerminal = A.renderOptionsView(op, { edition: "terminal" });
 out.optOwner = A.renderOptionsView(op, {});
 """ % (json.dumps(fe), json.dumps(fx), json.dumps(options)), tmp_path)
-    assert out["version"] == ["26.7.0", "26.7.0"]
+    assert out["version"] == ["26.8.0", "26.8.0"]
     floor = out["floor"]
-    assert 'data-fos-frontier-floor="1"' in floor and 'data-fos-floor-version="26.7.0"' in floor and "13/13 engines sealed" in floor
+    assert 'data-fos-frontier-floor="1"' in floor and 'data-fos-floor-version="26.8.0"' in floor and "13/13 engines sealed" in floor
     # Wave 42-F added the fifth (public recorder) drawer, Wave 46-C the sixth (Wave 43-46 snapshots); all six stay closed on first open
     assert floor.count('<details class="fos-deep-drawer" data-fos-drawer="floor-') == 6 and " open>" not in floor
     assert 'data-fos-drawer="floor-fusion" open>' in out["floorOpen"]
@@ -455,10 +467,25 @@ out.optOwner = A.renderOptionsView(op, {});
     for html in (out["pulse"], out["deckTerminal"], out["deckNoOpt"]):
         assert "data-fos-frontier-floor" not in html
     mm = out["mm"]
-    for text in ('data-fos-mm-live="1"', "ISOLATION CHECK FAILED", "DRIFT HARD-BLOCKED", "MT5 DEMO_ONLY", "14 active · 2 guards",
-                 "PAPER SHADOW · ZERO LIVE ORDERS", "R1 idle margin yield"):
+    for text in ('data-fos-mm-live="1"', "ISOLATION NOT CHECKED", "DRIFT HARD-BLOCKED", "MT5 DEMO_ONLY", "14 active · 2 guards",
+                 "PAPER SHADOW · ZERO LIVE ORDERS", "R1 idle margin yield", 'data-fos-iso-state="NOT_CHECKED"', 'data-fos-iso-checks="1"',
+                 '<span class="fos-pill is-ok">IDENTIFIERS DISTINCT · PASS</span>',
+                 '<span class="fos-pill is-warn">VENUE ENTITY LINKAGE · NOT CHECKED</span>'):
         assert text in mm, text
     assert "THREE-PLANE ISOLATED · VERIFIED" not in mm and 'data-fos-isolation="1"' in mm   # W65 R-101: never from constants
+    # W66: NOT_CHECKED is amber, never the red FAILED pill and never a breach banner
+    assert "ISOLATION CHECK FAILED" not in mm and "is-breach" not in mm and "VERIFIED BY DESIGN" not in mm
+    for key in ("mmBreach", "mmCheckFail", "mmFunds"):                           # red only when a check actually failed
+        assert "is-breach" in out[key] and "ISOLATION CHECK FAILED · QUOTING MUST STAY OFF" in out[key], key
+        assert 'data-fos-iso-state="FAILED"' in out[key] and "ISOLATION NOT CHECKED" not in out[key], key
+    assert '<span class="fos-pill is-crit">VENUE ENTITY LINKAGE · FAIL</span>' in out["mmCheckFail"]
+    assert 'data-fos-iso-state="VERIFIED"' in out["mmVerified"] and "THREE-PLANE ISOLATED · VERIFIED" in out["mmVerified"]
+    for key in ("mmClaimOnly", "mmNoStatus"):                                    # a bare flag or a missing status never verifies
+        assert 'data-fos-iso-state="NOT_CHECKED"' in out[key] and "THREE-PLANE ISOLATED · VERIFIED" not in out[key], key
+        assert "ISOLATION CHECK FAILED" not in out[key], key
+    assert 'data-fos-iso-checks="1"' not in out["mmNoStatus"]
+    bad = out["mmBadCheck"]                                                      # unknown values dropped, names escaped
+    assert "MAYBE" not in bad and "<img" not in bad and "&lt;IMG SRC=X&gt; · PASS" in bad
     assert 'data-fos-mm-live="0"' in out["mmMissing"] and "AWAITING SEALED DESK SNAPSHOT" in out["mmMissing"]
     assert "SNAPSHOT FAILED ITS SEAL · HIDDEN" in out["mmTampered"] and "data-fos-mm-live" not in out["mmViewer"]
     for html in out["licensed"]:
@@ -498,8 +525,8 @@ def _view_text(page) -> str:
 def _prime_flow(page, url: str, label: str) -> None:
     _go(page, url, "#/home/overview")
     page.wait_for_selector('[data-fos-frontier-floor="1"]', state="visible", timeout=20000)
-    assert page.locator("#brand-edition").text_content().startswith("APEX PRIME · v26.7.0")
-    assert page.get_attribute('[data-fos-frontier-floor="1"]', "data-fos-floor-version") == "26.7.0"
+    assert page.locator("#brand-edition").text_content().startswith("APEX PRIME · v26.8.0")
+    assert page.get_attribute('[data-fos-frontier-floor="1"]', "data-fos-floor-version") == "26.8.0"
     page.wait_for_function("() => /13\\/13/.test((document.querySelector('[data-fos-floor-strip=\"1\"]') || {}).innerText || '')", timeout=15000)
     assert page.locator('[data-fos-frontier-floor="1"] details[open]').count() == 0             # compact first open
     page.locator('[data-fos-drawer="floor-fusion"] > summary').click()
@@ -521,9 +548,10 @@ def _intafaced_flow(page, url: str, label: str) -> None:
     page.wait_for_selector('[data-fos-mm-live="1"]', state="visible", timeout=20000)
     assert page.evaluate("() => document.body.dataset.edition") == "intafaced"
     txt = page.locator('[data-fos-mm-live="1"]').inner_text()
-    for text in ("ISOLATION CHECK FAILED", "DRIFT HARD-BLOCKED", "MT5 DEMO_ONLY", "14 active · 2 guards"):
+    for text in ("ISOLATION NOT CHECKED", "DRIFT HARD-BLOCKED", "MT5 DEMO_ONLY", "14 active · 2 guards", "VENUE ENTITY LINKAGE · NOT CHECKED"):
         assert text in txt, (label, text)
     assert "THREE-PLANE ISOLATED · VERIFIED" not in txt, label                 # W65 R-101
+    assert "ISOLATION CHECK FAILED" not in txt, label                          # W66: NOT_CHECKED is not a failure
     assert page.locator('[data-fos-mm-quotes="1"] tbody tr').count() >= 1
     _no_overflow(page, f"{label} intafaced desk")
 

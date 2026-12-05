@@ -32,7 +32,7 @@ from apex.fsutil import replace_retry
 
 SCHEMA_VERSION: str = "APEX_MAX_PROFIT_LIVE_BLUEPRINT_V1"
 ENGINE_ID: str = "max_profit_live_blueprint"
-ENGINE_VERSION: str = "26.7.0"
+ENGINE_VERSION: str = "26.8.0"
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
 # What this engine does inside the paper/shadow tier (it never sends orders).
 ENGINE_ROLE: str = "MASTER_PROFIT_AGGREGATOR_READONLY"

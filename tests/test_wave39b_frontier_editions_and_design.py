@@ -454,7 +454,7 @@ def test_js_static_security_invariants(path: Path):
     # No inline DOM handler attributes inside any HTML string the module renders.
     assert re.search(r"""\son(?:click|change|input|load|error|mouseover|focus|blur|submit|keydown|keyup)\s*=(?!=)\s*\\?["']""", src, re.IGNORECASE) is None
     assert "esc(" in src
-    assert 'VERSION = "26.7.0"' in src
+    assert 'VERSION = "26.8.0"' in src
 
 
 def test_studio_never_renders_data_act_and_triage_only_health_refresh():
@@ -600,7 +600,7 @@ def test_css_wcag_contrast_for_text_tokens_on_every_surface():
 # ------------------------------------------------------------------ 3. Edition registry, nav & routing
 def test_edition_registry_and_normalization(vm_out):
     so = vm_out["studio"]
-    assert so["version"] == "26.7.0"
+    assert so["version"] == "26.8.0"
     assert so["editionIds"] == ["prime", "intafaced", "terminal"]
     eds = so["editions"]
     assert eds["prime"]["name"] == "APEX PRIME" and eds["prime"]["accent"] == "#ff6a2b" and eds["prime"]["ipFirewall"] is False
@@ -689,8 +689,11 @@ def test_prime_lens_bar(vm_out):
 def test_intafaced_desk_isolation_banner_and_locked_specs(vm_out):
     html = vm_out["studio"]["intafacedFull"]
     assert 'data-fos-intafaced-desk="1"' in html and 'data-edition="intafaced"' in html
-    assert ("3-PLANE ISOLATED · APEX Unified-Mode MM Account ≠ Intafaced Standard-Mode Builder Address · "
+    assert ("3-PLANE DESIGN · APEX Unified-Mode MM Account ≠ Intafaced Standard-Mode Builder Address · "
             "Zero Individual Customer Order Read · Zero Custody of Customer Funds") in html
+    # W66: no sealed desk check in this payload, so the banner says NOT CHECKED (amber), never a hard-coded verification
+    assert "3-PLANE ISOLATED" not in html and "VERIFIED BY DESIGN" not in html
+    assert '<span class="fos-pill is-warn">ISOLATION NOT CHECKED</span>' in html and "is-breach" not in html
     assert html.index('data-fos-isolation="1"') < html.index('data-fos-intafaced-kpis="1"')
     for spec in ("0.025%", "0.070%", "0.10%", "$10,000", "80%", "2%", "10%", "0%", "20% / 10%", "Self-custody", "beta.intafaced.com"):
         assert spec in html, spec
@@ -767,6 +770,7 @@ def test_intafaced_hedge_matrix_toxic_strip_and_empty_states(vm_out):
 
     breach = so["intafacedBreach"]
     assert "is-breach" in breach and "ISOLATION CHECK FAILED" in breach
+    assert "ISOLATION NOT CHECKED" not in breach
 
     viewer = so["intafacedViewer"]
     assert 'data-fos-restricted="1"' in viewer and 'href="#/licensed"' in viewer
@@ -916,7 +920,7 @@ def test_bind_interactive_controls_delegation(vm_out):
 # ------------------------------------------------------------------ 6. Alert triage: 3 buckets, HUD & drawer
 def test_triage_three_bucket_separation(vm_out):
     to = vm_out["triage"]
-    assert to["version"] == "26.7.0"
+    assert to["version"] == "26.8.0"
     t = to["tri"]
     assert t["source"] == "overview.alert_triage"
     assert [a["id"] for a in t["actionable_live"]] == ["mainnet:halt01", "flag:testnet01"]

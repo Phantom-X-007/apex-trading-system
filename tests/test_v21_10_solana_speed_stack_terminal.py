@@ -603,10 +603,10 @@ def test_sanitizer_only_trusts_feed_backed_true_for_engine_rows():
 
 # ------------------------------------------------------------------ 8. Version sync, CSP 'self', JS syntax
 def test_version_shell_csp_self_security_audit_and_js_syntax():
-    assert V.VERSION == "26.7.0"
-    assert V.SHELL == "apex-shell-v26-7"
+    assert V.VERSION == "26.8.0"
+    assert V.SHELL == "apex-shell-v26-8"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "26.7.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "26.8.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
     assert f'version: "{V.VERSION}"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
 
     for path in (V2 / "intel_workbench.js", V2 / "app.css", V2 / "index.html", SW_JS):
@@ -750,7 +750,7 @@ def test_solana_speed_stack_card_render_breach_offline_cmdk_and_xss(tmp_path, ca
         capture_output=True, text=True, encoding="utf-8", timeout=60, check=True,
     )
     out = json.loads(proc.stdout)
-    assert out["version"] == "26.7.0" and out["guard"] == 500 and out["engines"] == list(ENGINES)
+    assert out["version"] == "26.8.0" and out["guard"] == 500 and out["engines"] == list(ENGINES)
 
     # Healthy, feed-backed card inside the full workbench
     html = out["liveHtml"]
