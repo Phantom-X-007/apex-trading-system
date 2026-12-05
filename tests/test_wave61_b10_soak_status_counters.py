@@ -111,7 +111,7 @@ def test_offline_sample_status_carries_the_block_and_the_soak_reads_it(bot: str,
 @needs_node
 def test_node_suites_for_helper_and_meme_heartbeat() -> None:
     files = [ROOT / "keepers_evm/test/unit/soak_metrics.test.mjs", ROOT / "meme_jito_bot/test/unit/soak_heartbeat.test.mjs"]
-    proc = subprocess.run([NODE, "--test", *map(str, files)], cwd=ROOT, env=_clean_env({}), capture_output=True,
+    proc = subprocess.run([NODE, "--test", "--test-reporter=tap", *map(str, files)], cwd=ROOT, env=_clean_env({}), capture_output=True,
                           text=True, timeout=300, check=False)
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0, out[-4000:]

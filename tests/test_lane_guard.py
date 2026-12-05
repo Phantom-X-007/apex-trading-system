@@ -281,6 +281,43 @@ def test_codeowners_covers_every_lane_b_path():
     assert _codeowners_last_match(rules, "deploy/systemd/apex-mev-fleet.service") is not None
 
 
+def test_codeowners_and_lane_b_are_the_same_path_set():
+    """W62 J-5: parity both ways. An owner-review rule on a path the lane guard calls Lane A (or the reverse) is drift: either the
+    path is money-path and belongs in LANE_B_EXACT / LANE_B_PREFIXES, or it is offline research and leaves CODEOWNERS."""
+    patterns = [pattern.lstrip("/") for pattern, _ in _codeowners_rules()]
+    assert len(patterns) == len(set(patterns)), f"duplicate CODEOWNERS rules: {sorted(p for p in patterns if patterns.count(p) > 1)}"
+    owned_dirs = {p for p in patterns if p.endswith("/")}
+    owned_files = set(patterns) - owned_dirs
+    assert owned_dirs == set(LG.LANE_B_PREFIXES), (
+        f"CODEOWNERS folders not Lane B: {sorted(owned_dirs - set(LG.LANE_B_PREFIXES))}; "
+        f"Lane B folders without a CODEOWNERS rule: {sorted(set(LG.LANE_B_PREFIXES) - owned_dirs)}")
+    # Exact Lane B files inside a Lane B folder (the 11 apex/live/ core files) are owned through that folder's rule.
+    exact = {p for p in LG.LANE_B_EXACT if not p.startswith(LG.LANE_B_PREFIXES)}
+    assert owned_files == exact, (
+        f"CODEOWNERS files not Lane B: {sorted(owned_files - exact)}; "
+        f"Lane B files without their own CODEOWNERS rule: {sorted(exact - owned_files)}")
+    assert not [p for p in owned_files if p.startswith(LG.LANE_B_PREFIXES)], "file rule shadowed by a Lane B folder rule"
+
+
+def test_w62_offline_paper_modules_left_codeowners_and_stay_lane_a():
+    # PAPER_SHADOW_ONLY / LIVE_ORDER_CAPABLE=False and outside the live import graph (tests/test_live_reachability.py);
+    # licensing.py keeps its viewer can_control hard lock under the CRITICAL security_audit check instead.
+    for path in (
+        "apex/app/licensing.py",
+        "apex/fund/multi_venue_router.py",
+        "apex/fund/master_all_stacks_executor.py",
+        "apex/fund/live_edge_paper_trader.py",
+        "apex/fund/max_profit_live_blueprint.py",
+        "apex/fund/cross_venue_funding_arb_engine.py",
+        "apex/fund/onchain_mev_scanner.py",
+        "apex/fund/hyperlend_liquidation_indexer.py",
+        "apex/fund/solana_jito_bubloo_extractor.py",
+        "apex/fund/bubblemap_cluster_alpha.py",
+    ):
+        assert LG.is_lane_a_code(path), path
+        assert _codeowners_last_match(_codeowners_rules(), path) is None, path
+
+
 def test_w57_promoted_deploy_risk_and_conftest_paths_are_lane_b():
     promoted = (
         "apex/desk/risk.py",

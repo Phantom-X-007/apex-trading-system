@@ -80,7 +80,7 @@ def test_real_checkout_default_plan_is_unchanged() -> None:
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
 def test_node_state_root_suite() -> None:
-    proc = subprocess.run([NODE, "--test", str(ROOT / "tests/node/w62_supervisor_state_root.test.mjs")],
+    proc = subprocess.run([NODE, "--test", "--test-reporter=tap", str(ROOT / "tests/node/w62_supervisor_state_root.test.mjs")],
                           cwd=ROOT, env=_clean_env(), capture_output=True, text=True, timeout=300, check=False)
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0, out[-4000:]

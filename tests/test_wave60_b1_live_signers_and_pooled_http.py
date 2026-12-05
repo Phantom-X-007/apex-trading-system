@@ -6,6 +6,7 @@ import base64
 import copy
 import http.client
 import json
+import os
 import pickle
 import socket
 import ssl
@@ -240,6 +241,7 @@ def test_kalshi_loading_paths_and_refusals(rsa_pem: bytes, tmp_path: Any) -> Non
     assert L.KalshiRsaPssSigner.from_env({L.KALSHI_PEM_ENV: escaped}).key_size == 2048
     f = tmp_path / "k.pem"
     f.write_bytes(rsa_pem)
+    os.chmod(f, 0o600)   # the loader refuses a group/world-readable key on POSIX (W62 key-file rules); Linux CI's umask gives 644
     assert L.KalshiRsaPssSigner.from_env({L.KALSHI_PEM_PATH_ENV: str(f)}).key_size == 2048
     assert L.build_kalshi_rsa_pss_signer(pem_path=f).key_size == 2048
     with pytest.raises(L.SignerConfigError, match="KEY_ENV_MISSING"):

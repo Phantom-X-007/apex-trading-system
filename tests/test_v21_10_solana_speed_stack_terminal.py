@@ -838,7 +838,7 @@ def test_sol_rpc_allowlist_adds_only_get_genesis_hash_and_stays_read_only():
     node = shutil.which("node")
     if node:
         proc = subprocess.run(
-            [node, "--test", str(SOL_BOT / "test" / "unit" / "sol_jito.test.mjs")],
+            [node, "--test", "--test-reporter=tap", str(SOL_BOT / "test" / "unit" / "sol_jito.test.mjs")],
             capture_output=True, text=True, encoding="utf-8", timeout=120,
         )
         assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]

@@ -415,13 +415,15 @@ def test_compose_fleet_healthcheck_parses_the_real_supervisor_health_json(tmp_pa
                                   env={**os.environ, "APEX_FLEET_METRICS_PORT": str(port_)})
 
         for label, snap, want in SCENARIOS:
+            # SCENARIOS are built at import; under a long parallel run their heartbeat is minutes old by now (Linux CI, W65 #637)
+            snap = {**snap, "supervisor": {**snap["supervisor"], "heartbeat_ms": int(time.time() * 1000)}}
             scenario.write_text(json.dumps(snap), encoding="utf-8")
             status.write_text(json.dumps(snap), encoding="utf-8")
             r = probe()
             assert r.returncode == want, (label, r.stdout, r.stderr)
             assert (want == 0) == ("unhealthy:" not in r.stdout), (label, r.stdout)
         # the status file is the tick loop's own heartbeat: stale, missing or corrupt is unhealthy even with a healthy /health
-        scenario.write_text(json.dumps(SCENARIOS[0][1]), encoding="utf-8")
+        scenario.write_text(json.dumps(_snapshot(dict.fromkeys(TOKYO3, "RUNNING"))), encoding="utf-8")
         stale = _snapshot(dict.fromkeys(TOKYO3, "RUNNING"))
         stale["supervisor"]["heartbeat_ms"] -= 300_000
         status.write_text(json.dumps(stale), encoding="utf-8")
@@ -430,7 +432,7 @@ def test_compose_fleet_healthcheck_parses_the_real_supervisor_health_json(tmp_pa
         assert probe().returncode == 1
         status.unlink()
         assert probe().returncode == 1
-        status.write_text(json.dumps(SCENARIOS[0][1]), encoding="utf-8")
+        status.write_text(json.dumps(_snapshot(dict.fromkeys(TOKYO3, "RUNNING"))), encoding="utf-8")   # a fresh heartbeat (W65 #637)
         assert probe().returncode == 0
     finally:
         proc.stdin.close()

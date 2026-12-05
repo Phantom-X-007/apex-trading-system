@@ -49,6 +49,7 @@ jobs:
           cache-dependency-glob: "requirements.lock"
 
       - name: Packages from requirements.lock
+        id: venv
         run: |
           uv venv --python 3.13 .venv
           uv pip install --python .venv/bin/python -r requirements.lock
@@ -62,8 +63,10 @@ jobs:
               || echo "::warning::pytest-xdist unavailable under requirements.lock; falling back to sequential pytest"
           fi
 
+      # From here on every check step runs once setup succeeded, even after an earlier check failed (`!cancelled()`), so one
+      # red step does not hide the others' results; the job still fails if any step failed.
       - name: Two-Lane PR path guard (Lane A vs Lane B separation)
-        if: github.event_name == 'pull_request'
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' && github.event_name == 'pull_request' }}
         env:
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
@@ -73,9 +76,11 @@ jobs:
             --require-lane-b-label
 
       - name: Static security audit (7/7 PASS)
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
         run: .venv/bin/python -B -u -m apex.security_audit --root .
 
       - name: Launch-kit cryptographic integrity lock
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
         run: |
           if [ -d mev_bot ]; then
             node mev_bot/verify_launch_lock.mjs
@@ -85,13 +90,15 @@ jobs:
 
       # The sealed bytecode must be reproducible from source with the pinned solc, and the contract + keeper
       # unit/adversarial suite (in-process EVM, no network) must pass. Fork and live-node suites stay manual.
+      # W62 J-4: no dependency install scripts run (only keccak, which loads its prebuilds / JS twin, and macOS-only fsevents have one).
       - name: MEV kit - pinned compile, bytecode seal, unit + adversarial tests
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
           if [ -d mev_bot ]; then
             cd mev_bot
-            npm ci --no-audit --no-fund
+            npm ci --ignore-scripts --no-audit --no-fund
             npm run compile
             node verify_launch_lock.mjs --require-artifact
             npm test
@@ -99,7 +106,80 @@ jobs:
             echo "mev_bot/ not on this branch."
           fi
 
+      # W65 (audit R-006): the live-signing bots' own unit suites (EVM, Solana, Sui signers, key isolation, fixes), the fleet
+      # supervisor tests (tests/node) and deploy/test (fleet_supervisor.mjs GLOBAL_HALT, multichain_route_cache_engine.mjs,
+      # soak, relay) ran on no PR. Pure node:test, no network, no dependencies of their own; the keepers_evm Keccak cross-check
+      # loads ethers from the mev_bot `npm ci` above. Every suite runs even after one fails; the step fails at the end if any
+      # did. Pinned in tests/test_fast_gate_coverage.py.
+      - name: Live-signing bot unit suites + fleet supervisor tests (node)
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
+        shell: bash
+        env:
+          APEX_ETHERS_MODULE: ${{ github.workspace }}/mev_bot/node_modules/ethers/lib.esm/index.js
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          node --version
+          failed=()
+          run_suite() {  # run_suite <label> <dir> <test files relative to dir...>
+            local label=$1 dir=$2
+            shift 2
+            echo "::group::$label ($# files)"
+            if [ "$#" -eq 0 ]; then
+              echo "::error::$label has no *.test.mjs suites"
+              failed+=("$label (no suites)")
+            elif ! (cd "$dir" && node --test "$@"); then
+              echo "::error::$label node suites failed"
+              failed+=("$label")
+            fi
+            echo "::endgroup::"
+          }
+          for bot in keepers_evm evm_hidden_edges_bot oracle_rebase_bot stablecoin_depeg_bot univ4_fluid_bot \
+                     sol_jito_bot meme_jito_bot sui_mev_bot hypercore_evm_arb pga_gas_optimizer; do
+            files=("$bot"/test/unit/*.test.mjs)
+            run_suite "$bot" "$bot" "${files[@]#"$bot"/}"
+          done
+          node_files=(tests/node/*.test.mjs)
+          run_suite "tests/node" . "${node_files[@]}"
+          deploy_files=(deploy/test/*.test.mjs)
+          run_suite "deploy/test" . "${deploy_files[@]}"
+          if [ "${#failed[@]}" -gt 0 ]; then
+            echo "::error::node suites failed: ${failed[*]}"
+            exit 1
+          fi
+
+      # W65 (audit R-029): the go-live doctor must not say BLOCKED on a merged tree. The verdict must be in the allowlist below
+      # (an unknown, missing or new verdict fails closed); ATTENTION_NEEDED (exit 2) and advisory WARNs (disk, N-API build,
+      # owner posture) are reported, not enforced. READY_ARMED fails too: CI must never see an armed tree.
+      - name: Full-app readiness doctor (fails unless READY_DISARMED or ATTENTION_NEEDED)
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rc=0
+          .venv/bin/python -B -u -m apex.full_app_readiness_doctor --json --skip-audit > "$RUNNER_TEMP/doctor.json" || rc=$?
+          verdict=$(.venv/bin/python -B -c "import json; print(json.load(open('$RUNNER_TEMP/doctor.json'))['overall_verdict'])")
+          .venv/bin/python -B -c "
+          import json
+          r = json.load(open('$RUNNER_TEMP/doctor.json'))
+          print('verdict', r['overall_verdict'], r['summary'])
+          for stage in r['stages'].values():
+              for c in stage['checks']:
+                  if c['status'] != 'PASS':
+                      print(c['status'], 'hard' if c.get('hard', True) else 'advisory', c['check_id'], '-', c['detail'])
+          "
+          echo "doctor exit=$rc verdict=$verdict"
+          case "$verdict" in
+            READY_DISARMED|ATTENTION_NEEDED)
+              ;;
+            *)
+              echo "::error::full_app_readiness_doctor verdict is '$verdict' (allowed: READY_DISARMED, ATTENTION_NEEDED)"
+              exit 1
+              ;;
+          esac
+
       - name: JavaScript syntax check (sw.js + v2/*.js)
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -115,6 +195,7 @@ jobs:
           echo "Checked ${#js_files[@]} JavaScript files cleanly."
 
       - name: Targeted live-path, reachability, lane-guard, risk & UI test suite
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -145,6 +226,7 @@ jobs:
       # Wave 12-CI: the 17 Wave 7-11 institutional engine suites are pinned here and mirrored in tests/test_fast_gate_coverage.py.
       # Wave 12-16 CI Lock #2: the 27 mainnet-readiness, live-security, Monday MEV & zero-capital extraction suites are pinned here too.
       - name: Lane B core money-path suite (execution, stops, OMS, risk, ledger, carry)
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -250,6 +332,30 @@ jobs:
             tests/test_sui_ptb_zero_contract_engine.py \
             tests/test_firepit_preliq_evc_engine.py \
             tests/test_fast_gate_coverage.py
+
+      # W62 J-1 + W65 (audit R-006/R-029): the Wave 58+ live signers (EVM, Solana, Sui), the kill switch (Telegram, phone,
+      # GLOBAL_HALT), the readiness doctor and the Wave 60+ Lane B transport, relay, carry, fleet and status-feed suites ran
+      # weekly only. tests/fast_gate_suites.py DISCOVERS the list at run time: every tests/test_waveNN_*.py and
+      # tests/test_wNN_*.py (NN >= 58) minus its reasoned EXEMPT dict, so a new Wave 58+ suite is gated the day it lands and a
+      # Lane A PR adding one never edits .github/. It exits non-zero on an empty list or a missing audit-named (MUST_RUN) suite;
+      # tests/test_fast_gate_coverage.py pins the rules (Lane B suites may be exempted only for a browser).
+      - name: Wave 58+ live money-path suite (signers, kill switch, doctor, transports, relays, carry, fleet, status feeds)
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          XDIST_ARGS=()
+          if .venv/bin/python -c "import xdist" 2>/dev/null; then
+            XDIST_ARGS=(-n auto --dist loadscope)
+          fi
+          listing=$(.venv/bin/python -B tests/fast_gate_suites.py)
+          mapfile -t SUITES <<< "$listing"
+          if [ -z "$listing" ] || [ "${#SUITES[@]}" -eq 0 ]; then
+            echo "::error::tests/fast_gate_suites.py discovered no Wave 58+ suites" >&2
+            exit 1
+          fi
+          echo "Running ${#SUITES[@]} discovered Wave 58+ suites"
+          .venv/bin/python -B -u -m pytest -q -p no:cacheprovider "${XDIST_ARGS[@]}" "${SUITES[@]}"
 
   full-suite:
     name: Full Offline Research Suite (Nightly / Manual)

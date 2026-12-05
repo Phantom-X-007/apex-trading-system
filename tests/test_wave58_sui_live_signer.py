@@ -371,6 +371,6 @@ console.log(JSON.stringify({ blocked, disarmedArmed: disarmed.liveArmed, disarme
 
 
 def test_node_unit_suite_wave58_sui_live_signer_passes() -> None:
-    proc = _node("--test", "sui_mev_bot/test/unit/wave58_sui_live_signer.test.mjs", timeout=60)
+    proc = _node("--test", "--test-reporter=tap", "sui_mev_bot/test/unit/wave58_sui_live_signer.test.mjs", timeout=60)
     assert proc.returncode == 0, f"JS live signer suite failed:\n{proc.stdout}\n{proc.stderr}"
     assert "# fail 0" in proc.stdout

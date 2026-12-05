@@ -36,7 +36,7 @@ def test_status_snapshot_exposes_every_counter() -> None:
 
 @needs_node
 def test_node_counter_suite() -> None:
-    proc = subprocess.run([NODE, "--test", str(ROOT / "tests/node/wave61_b10_fleet_supervisor_counters.test.mjs")],
+    proc = subprocess.run([NODE, "--test", "--test-reporter=tap", str(ROOT / "tests/node/wave61_b10_fleet_supervisor_counters.test.mjs")],
                           cwd=ROOT, env=_clean_env(), capture_output=True, text=True, timeout=300, check=False)
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0, out[-4000:]
