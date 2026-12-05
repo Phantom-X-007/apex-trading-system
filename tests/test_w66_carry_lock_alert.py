@@ -217,3 +217,43 @@ def test_the_cli_runner_is_wired_to_the_phone():
     calls = [n for n in ast.walk(ast.parse(src.lstrip())) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "CarryLiveRunner"]
     assert len(calls) == 1
     assert any(k.arg == "alert" and getattr(k.value, "id", "") == "phone_alert" for k in calls[0].keywords)
+
+
+def test_a_partial_lock_write_at_start_is_still_ours_not_lost(tmp_path, owner_key, monkeypatch):
+    """#655 review P2: ENOSPC after a few bytes of the lock landed moved its mtime; the runner read its own lock as another's."""
+    import builtins
+    from tests.test_wave60_b8_carry_live_runner import runner, world, write_armed
+    clock, _m, bn, hl = world()
+    d = tmp_path / "prod"
+    write_armed(d, owner_key, clock.wall_ms())
+    real_fdopen = os.fdopen
+
+    class _Partial:
+        def __init__(self, f):
+            self.f = f
+        def write(self, s):
+            self.f.write(s[:7])
+            self.f.flush()
+            st = os.stat(lock_path)                          # the partial write moved the mtime (forced: NTFS defers it)
+            os.utime(lock_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+            raise OSError(errno.ENOSPC, "no space left on device")
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            self.f.close()
+            return False
+        def __getattr__(self, k):
+            return getattr(self.f, k)
+
+    def fdopen(fd, *a, **kw):
+        f = real_fdopen(fd, *a, **kw)
+        return _Partial(f) if "w" in (a[0] if a else kw.get("mode", "r")) else f
+
+    a = runner(LR.LIVE_MAINNET_CANARY, d, clock, bn, hl)
+    lock_path = a.ex.lock.path
+    monkeypatch.setattr(os, "fdopen", fdopen)
+    try:
+        a.ex.lock.acquire()
+    finally:
+        monkeypatch.setattr(os, "fdopen", real_fdopen)
+    assert a.ex.lock.held and a.lock_lost is None

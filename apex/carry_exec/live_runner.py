@@ -433,6 +433,9 @@ class _RunnerLock(X.StateLock):
             if self.runner is None or not journal_fault(e) or not self.path.exists():
                 raise
             self.held = True                               # the O_EXCL directory entry is ours; only its heartbeat bytes are missing
+            # a partial write moved the mtime after acquire() recorded the identity: re-read it, or our own fresh lock reads as
+            # "another runner's" (#655 review P2). Safe: an O_EXCL lock younger than lock_stale_ms cannot have been taken over.
+            self.ident = X.lock_ident(os.stat(self.path))
             self.stamp()
             self.runner._state_fault("state lock", e)
 
