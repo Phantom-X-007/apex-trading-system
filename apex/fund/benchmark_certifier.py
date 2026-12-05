@@ -56,6 +56,17 @@ PBO_HARD_GATE: float = 0.50  # PBO above this is a hard fail (more likely overfi
 HOLDOUT_SHARPE_GATE: float = 0.50  # GROUND_TRUTH.md §5: a holdout survives at Sharpe above 0.5
 EFFECTIVE_N_METHOD_RAW: str = "RAW_N_NO_FAMILY_CORRELATION"
 EFFECTIVE_N_METHOD_FAMILIES: str = "FAMILY_CLUSTERED_AVG_CORR_OR_EIGEN"
+# W66 (R-197): the certifier measures the trial families itself from the registered trials' return series.
+EFFECTIVE_N_METHOD_MEASURED: str = "MEASURED_TRIAL_RETURNS_CLUSTERED_NYHOLT"
+# Two registered trials belong to one family when the |correlation| of their returns reaches this level (single
+# linkage, so a family is a connected component). Pure-noise trials of a few hundred bars sit near |rho| ~ 0.05.
+FAMILY_LINK_CORR: float = 0.30
+# W66 (R-197): evidence sources. Only a check the certifier ran itself can lift a verdict above CONDITIONAL.
+EVIDENCE_COMPUTED_CAUSAL: str = "COMPUTED_CAUSAL_INVARIANCE"
+EVIDENCE_COMPUTED_COSTS: str = "COMPUTED_COST_CHARGE_ON_GROSS_RETURNS"
+EVIDENCE_CALLER_ATTESTED: str = "CALLER_ATTESTED"
+EVIDENCE_NOT_SUPPLIED: str = "NOT_SUPPLIED"
+CAUSAL_CHECK_MIN_BARS: int = 20
 
 DEFAULT_AUM_TIERS_USD: Tuple[float, ...] = (
     100_000.0,
@@ -392,8 +403,17 @@ class StrategyBenchmarkInput:
     purged_cv_embargo_verified: Optional[bool] = None
     holdout_sharpe: Optional[float] = None
     trade_count: int = 200
-    # W62 F1: measured family structure of the registered trials -> effective-N DSR (None: raw N gates).
+    # W62 F1 / W66 (R-197): caller-labelled families are REFUSED (a caller could claim one family at correlation 1
+    # and deflate by N=1). Kept only so an old caller gets a clear refusal instead of a TypeError.
     trial_families: Optional[Mapping[str, Mapping[str, Any]]] = None
+    # W66 (R-197): the return series of every registered trial (exactly n_trials of them, aligned with `returns`,
+    # the selected one included). The certifier measures their correlations, builds the families itself and
+    # deflates the DSR by the effective N (see compute_measured_effective_trials). None: the raw N gates.
+    registered_trial_returns: Optional[Mapping[str, Sequence[float]]] = None
+    # W66 (R-197): the signal function and the input series it is computed from. When supplied the certifier runs
+    # check_causal_invariance itself; a caller's lookahead / future-perturbation flags alone only cap the verdict.
+    signal_fn: Optional[Callable[[Sequence[float]], Sequence[float]]] = field(default=None, compare=False, repr=False)
+    signal_series: Optional[Sequence[float]] = None
     # W62 F7: the variants this strategy was selected from (aligned with `returns`, the selected one included):
     # PBO is then COMPUTED here by CSCV instead of taken on the caller's word.
     candidate_returns: Optional[Mapping[str, Sequence[float]]] = None
@@ -539,9 +559,47 @@ class StrategyBenchmarkInput:
             object.__setattr__(self, "sleeve_weights", clean_sw)
 
         object.__setattr__(self, "n_trials", _ensure_positive_int(self.n_trials, "n_trials"))
+        if self.n_trials < REGISTRY_TRIALS:
+            # W66 (R-197): a certificate deflates by every trial the firm has run (GROUND_TRUTH §5); a smaller
+            # declared count (n_trials=1 made a pure-noise strategy certify) is refused, never silently raised.
+            raise ValueError(
+                f"n_trials={self.n_trials} is below the firm registry count REGISTRY_TRIALS={REGISTRY_TRIALS} "
+                "(apex/trials.py): a certificate must deflate by every registered trial"
+            )
         if self.trial_families is not None:
-            # Fail closed at construction: families must be well-formed and account for every registered trial.
-            compute_effective_trials(self.trial_families, n_trials_raw=self.n_trials)
+            raise ValueError(
+                "caller-supplied trial_families are refused: families are built by the certifier from the measured "
+                "correlations of registered_trial_returns (W66, R-197)"
+            )
+        if self.registered_trial_returns is not None:
+            if not isinstance(self.registered_trial_returns, Mapping):
+                raise ValueError("registered_trial_returns must map registered trial ids to return series")
+            if len(self.registered_trial_returns) != self.n_trials:
+                raise ValueError(
+                    f"registered_trial_returns holds {len(self.registered_trial_returns)} series but n_trials={self.n_trials}: "
+                    "every registered trial must be supplied (every trial must be in a family)"
+                )
+            clean_trials: Dict[str, Tuple[float, ...]] = {}
+            for k, seq in sorted(self.registered_trial_returns.items(), key=lambda kv: str(kv[0])):
+                if not isinstance(k, str) or not k.strip():
+                    raise ValueError(f"registered trial id must be a non-empty string, got {k!r}")
+                vals = _ensure_finite_sequence(seq, f"registered_trial_returns[{k!r}]", min_len=2)
+                if len(vals) != len(self.returns):
+                    raise ValueError(f"registered_trial_returns[{k!r}] length {len(vals)} != len(returns) {len(self.returns)}")
+                clean_trials[k] = vals
+            if len(clean_trials) != self.n_trials:
+                raise ValueError("registered trial ids must be distinct")
+            if self.returns not in clean_trials.values():
+                raise ValueError("registered_trial_returns must include the selected strategy's own return series")
+            object.__setattr__(self, "registered_trial_returns", clean_trials)
+        if (self.signal_fn is None) != (self.signal_series is None):
+            raise ValueError("signal_fn and signal_series must be supplied together")
+        if self.signal_fn is not None:
+            if not callable(self.signal_fn):
+                raise ValueError("signal_fn must be callable")
+            object.__setattr__(
+                self, "signal_series", _ensure_finite_sequence(self.signal_series, "signal_series", min_len=CAUSAL_CHECK_MIN_BARS)
+            )
         if self.candidate_returns is not None:
             if not isinstance(self.candidate_returns, Mapping) or len(self.candidate_returns) < 2:
                 raise ValueError("candidate_returns must map >= 2 candidate ids to return series")
@@ -1167,11 +1225,21 @@ def compute_psr_dsr(
 #           N_f = 1 + (M_f - 1) * (1 - Var(lambda) / M_f)        (Var with ddof = 1)
 #         Nyholt (2004), "A simple correction for multiple testing for SNPs in linkage disequilibrium with each
 #         other", Am. J. Hum. Genet. 74(4): 765-769 (identity -> M_f, all-ones -> 1).
+#         Var(lambda) needs no eigendecomposition: the eigenvalues of a correlation matrix R sum to tr(R) = M and
+#         their squares sum to tr(R^2) = sum_ij r_ij^2, so Var(lambda) = (sum_ij r_ij^2 - M) / (M - 1).
 #   N_eff = sum_f N_f, clamped to [number of families, N_raw]; the families must account for every registered
 #   trial (sum M_f == N_raw), so no trial can be dropped by leaving it out.
 #
+# W66 (R-197): in a certification the families and their correlations are NOT the caller's. A caller who could
+# label all 320 trials as one family at correlation 1 deflated by N = 1 (DSR = PSR) and certified pure noise. The
+# certifier now takes the return series of every registered trial (registered_trial_returns, exactly
+# REGISTRY_TRIALS or more of them, the selected one included), measures the pairwise Pearson correlations itself,
+# links two trials when |rho_ij| >= FAMILY_LINK_CORR and takes each connected component as a family (single
+# linkage), then applies (b) per family through compute_effective_trials (compute_measured_effective_trials).
+# Uncorrelated trials stay singleton families and each count as one full trial, so honest noise keeps N_eff ~ N_raw.
+#
 # Both DSRs are reported (raw N and effective N); the GROUND_TRUTH §5 gate (DSR > 0.90) reads the effective one,
-# and PBO, holdout and forward stay hard gates beside it. With no measured family correlation the effective count
+# and PBO, holdout and forward stay hard gates beside it. With no measured trial returns the effective count
 # IS the raw count (method RAW_N_NO_FAMILY_CORRELATION): the gate never relaxes on an assumption.
 
 
@@ -1203,9 +1271,97 @@ def effective_trials_eigen(corr_matrix: Sequence[Sequence[float]]) -> float:
             raise ValueError(f"corr_matrix[{i}][{i}] must be 1")
     if m == 1:
         return 1.0
-    eigenvalues, _ = _jacobi_eigen_symmetric(corr_matrix)
-    var_lam = statistics.variance(eigenvalues)
+    # Var(lambda) (ddof = 1) from the trace identities sum(lambda) = M, sum(lambda^2) = sum_ij r_ij^2: exact, O(M^2)
+    sum_sq = math.fsum(float(v) * float(v) for row in corr_matrix for v in row)
+    var_lam = max(0.0, (sum_sq - float(m)) / float(m - 1))
     return min(float(m), max(1.0, 1.0 + (m - 1) * (1.0 - var_lam / m)))
+
+
+def measure_trial_families(
+    trial_returns: Mapping[str, Sequence[float]],
+    *,
+    link_corr: float = FAMILY_LINK_CORR,
+) -> Dict[str, Any]:
+    """Families of registered trials built from their own returns (W66, R-197): no caller label enters.
+
+    Pearson correlation of every pair; trials i and j are linked when |rho_ij| >= link_corr; each connected
+    component is one family, named by its first trial id in sorted order. A constant series correlates with
+    nothing and stays its own family (counted as one full trial).
+    Returns {"families": {name: {"corr_matrix": ...}}, "members": {name: [trial ids]}}.
+    """
+    if not isinstance(trial_returns, Mapping) or not trial_returns:
+        raise ValueError("trial_returns must be a non-empty mapping of trial id -> return series")
+    link = _ensure_unit_interval(link_corr, "link_corr")
+    ids = sorted(trial_returns, key=str)
+    series = [_ensure_finite_sequence(trial_returns[k], f"trial_returns[{k!r}]", min_len=2) for k in ids]
+    t_len = len(series[0])
+    if any(len(s) != t_len for s in series):
+        raise ValueError("all trial return series must have the same length")
+    # Standardise once so rho_ij is one dot product: z = (x - mean) / ||x - mean||
+    zs: List[Optional[Tuple[float, ...]]] = []
+    for s in series:
+        mu = math.fsum(s) / t_len
+        dev = [v - mu for v in s]
+        norm = math.sqrt(math.fsum(d * d for d in dev))
+        zs.append(None if norm <= _EPS else tuple(d / norm for d in dev))
+    k = len(ids)
+    corr: List[List[float]] = [[1.0 if i == j else 0.0 for j in range(k)] for i in range(k)]
+    parent = list(range(k))
+
+    def _find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for i in range(k):
+        zi = zs[i]
+        if zi is None:
+            continue
+        for j in range(i + 1, k):
+            zj = zs[j]
+            if zj is None:
+                continue
+            rho = max(-1.0, min(1.0, sum(map(float.__mul__, zi, zj))))
+            corr[i][j] = corr[j][i] = rho
+            if abs(rho) >= link:
+                ri, rj = _find(i), _find(j)
+                if ri != rj:
+                    parent[max(ri, rj)] = min(ri, rj)
+    groups: Dict[int, List[int]] = {}
+    for i in range(k):
+        groups.setdefault(_find(i), []).append(i)
+    families: Dict[str, Dict[str, Any]] = {}
+    members: Dict[str, List[str]] = {}
+    for root in sorted(groups):
+        idx = groups[root]
+        name = f"family_{ids[idx[0]]}"
+        families[name] = {"corr_matrix": [[corr[a][b] for b in idx] for a in idx]}
+        members[name] = [ids[a] for a in idx]
+    return {"families": families, "members": members, "link_corr": link}
+
+
+def compute_measured_effective_trials(
+    trial_returns: Mapping[str, Sequence[float]],
+    *,
+    n_trials_raw: int,
+    link_corr: float = FAMILY_LINK_CORR,
+) -> Dict[str, Any]:
+    """Effective N over the registered trials, with families measured here (measure_trial_families) and N_f by
+    Nyholt (2004) through compute_effective_trials. The trials must number exactly n_trials_raw (>= REGISTRY_TRIALS)."""
+    raw = _ensure_positive_int(n_trials_raw, "n_trials_raw")
+    if raw < REGISTRY_TRIALS:
+        raise ValueError(f"n_trials_raw={raw} is below REGISTRY_TRIALS={REGISTRY_TRIALS}")
+    measured = measure_trial_families(trial_returns, link_corr=link_corr)
+    info = compute_effective_trials(measured["families"], n_trials_raw=raw)
+    members = measured["members"]
+    info["method"] = EFFECTIVE_N_METHOD_MEASURED
+    info["link_corr"] = measured["link_corr"]
+    info["n_families"] = len(members)
+    info["largest_family_size"] = max(len(v) for v in members.values())
+    # Report only multi-trial families by name (singletons are counted, not listed, to keep the certificate small)
+    info["families"] = [dict(row, members=members[row["family"]]) for row in info["families"] if row["trials"] > 1]
+    return info
 
 
 def compute_effective_trials(
@@ -1847,11 +2003,15 @@ def certify_strategy_or_stack(
 
     # Core analytics
     tail = compute_tail_metrics(inp.returns, periods_per_year=inp.periods_per_year)
-    # W62 F1: effective number of independent trials (raw N when no measured family correlation is supplied)
-    if inp.trial_families is not None:
-        eff_info = compute_effective_trials(inp.trial_families, n_trials_raw=inp.n_trials)
+    # Defensive re-check (fail closed against an object mutated after construction): never below the registry.
+    if inp.n_trials < REGISTRY_TRIALS or inp.trial_families is not None:
+        raise ValueError(f"certification refused: n_trials must be >= REGISTRY_TRIALS={REGISTRY_TRIALS} and families are measured, not supplied")
+    # W62 F1 / W66: effective number of independent trials, families measured here from the registered trials'
+    # own returns (raw N when they are not supplied)
+    if inp.registered_trial_returns is not None:
+        eff_info = compute_measured_effective_trials(inp.registered_trial_returns, n_trials_raw=inp.n_trials)
         n_trials_eff = float(eff_info["n_trials_effective"])
-        eff_method = EFFECTIVE_N_METHOD_FAMILIES
+        eff_method = EFFECTIVE_N_METHOD_MEASURED
     else:
         eff_info = None
         n_trials_eff = float(inp.n_trials)
@@ -1918,12 +2078,35 @@ def certify_strategy_or_stack(
     p1_findings: List[str] = []
     p1_hard_fail = False
     p1_cond_cap = False
+    # W66 (R-197): run the causal check here when the signal is supplied. It replaces the future five ways at three
+    # split points (check_causal_invariance); a reversed or replaced future is the lookahead shuffle, so one
+    # computed pass answers both flags. A computed fail is a hard fail whatever the caller attested, and a failure
+    # the caller reports is a hard fail whatever the computed check says (a caller's word can only lower a verdict).
+    causal_source = EVIDENCE_NOT_SUPPLIED
+    causal_computed: Optional[bool] = None
+    if inp.signal_fn is not None and inp.signal_series is not None:
+        n_sig = len(inp.signal_series)
+        try:
+            causal_computed = all(
+                check_causal_invariance(inp.signal_fn, inp.signal_series, split_index=s)
+                for s in sorted({max(1, n_sig // 4), n_sig // 2, min(n_sig - 1, (3 * n_sig) // 4)})
+            )
+        except Exception as exc:  # a signal that raises on a perturbed or shortened input is not proven causal
+            causal_computed = False
+            p1_findings.append(f"Causal check raised {type(exc).__name__}: treated as a failed proof")
+        causal_source = EVIDENCE_COMPUTED_CAUSAL
+        if causal_computed is False:
+            p1_hard_fail = True
+            msg = "Computed causal invariance FAILED: the signal's past changes when the future is replaced (GROUND_TRUTH.md §6.5)"
+            p1_findings.append(msg)
+            hard_fail_reasons.append(msg)
+
     if inp.lookahead_shuffle_passed is False:
         p1_hard_fail = True
         msg = "Lookahead label-shuffling test FAILED (GROUND_TRUTH.md §6.5 mandatory gate)"
         p1_findings.append(msg)
         hard_fail_reasons.append(msg)
-    elif inp.lookahead_shuffle_passed is None:
+    elif inp.lookahead_shuffle_passed is None and causal_computed is None:
         p1_cond_cap = True
         msg = "UNVERIFIED_ATTESTATION: lookahead_shuffle_passed not provided"
         p1_findings.append(msg)
@@ -1934,11 +2117,27 @@ def certify_strategy_or_stack(
         msg = "Future-perturbation causal invariance test FAILED (GROUND_TRUTH.md §0.2)"
         p1_findings.append(msg)
         hard_fail_reasons.append(msg)
-    elif inp.future_perturbation_passed is None:
+    elif inp.future_perturbation_passed is None and causal_computed is None:
         p1_cond_cap = True
         msg = "UNVERIFIED_ATTESTATION: future_perturbation_passed not provided"
         p1_findings.append(msg)
         conditional_cap_reasons.append(msg)
+
+    if causal_computed is None and (inp.lookahead_shuffle_passed is True or inp.future_perturbation_passed is True):
+        causal_source = EVIDENCE_CALLER_ATTESTED
+        p1_cond_cap = True
+        msg = ("UNVERIFIED_ATTESTATION: causal tests are caller-attested, not computed "
+               "(supply signal_fn and signal_series so the certifier runs check_causal_invariance)")
+        p1_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+
+    def _causal_flag(caller: Optional[bool]) -> Optional[bool]:
+        if caller is False:
+            return False
+        return caller if causal_computed is None else causal_computed
+
+    lookahead_eff = _causal_flag(inp.lookahead_shuffle_passed)
+    future_eff = _causal_flag(inp.future_perturbation_passed)
 
     if p1_hard_fail:
         p1_score = 0.0
@@ -1972,8 +2171,9 @@ def certify_strategy_or_stack(
         hard_fail=p1_hard_fail,
         conditional_cap=p1_cond_cap,
         metrics={
-            "lookahead_shuffle_passed": inp.lookahead_shuffle_passed,
-            "future_perturbation_passed": inp.future_perturbation_passed,
+            "lookahead_shuffle_passed": lookahead_eff,
+            "future_perturbation_passed": future_eff,
+            "causal_source": causal_source,
             "arrival_latency_modeled": inp.arrival_latency_modeled,
             "day_late_sharpe": inp.day_late_sharpe,
         },
@@ -1994,14 +2194,29 @@ def certify_strategy_or_stack(
         p2_findings.append(msg)
         hard_fail_reasons.append(msg)
 
+    # W66 (R-197): when the returns are declared gross (booked before costs, e.g. at mid) the certifier charges the
+    # spread, fee and slippage itself at 1x/2x/3x (_reconstruct_gross_returns), so a fill at mid cannot survive the
+    # 2x hard gate. Returns declared net carry the caller's word for that, which only caps the verdict.
+    execution_source = EVIDENCE_COMPUTED_COSTS if not inp.returns_are_net_of_base_costs else (
+        EVIDENCE_NOT_SUPPLIED if inp.no_mid_fills_verified is None else EVIDENCE_CALLER_ATTESTED
+    )
+    no_mid_fills_capped = False
     if inp.no_mid_fills_verified is False:
         p2_cond_cap = True
         msg = "Execution realism gap: no-mid-fills invariant unverified (GROUND_TRUTH.md §6.2)"
         p2_findings.append(msg)
         conditional_cap_reasons.append(msg)
-    elif inp.no_mid_fills_verified is None:
+    elif execution_source == EVIDENCE_NOT_SUPPLIED:
         p2_cond_cap = True
+        no_mid_fills_capped = True
         msg = "UNVERIFIED_ATTESTATION: no_mid_fills_verified not provided"
+        p2_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+    elif execution_source == EVIDENCE_CALLER_ATTESTED:
+        p2_cond_cap = True
+        no_mid_fills_capped = True
+        msg = ("UNVERIFIED_ATTESTATION: no_mid_fills_verified is caller-attested on returns declared net of costs "
+               "(supply gross returns, returns_are_net_of_base_costs=False, so the certifier charges the costs itself)")
         p2_findings.append(msg)
         conditional_cap_reasons.append(msg)
 
@@ -2019,7 +2234,7 @@ def certify_strategy_or_stack(
         p2_score = min(p2_score, 20.0)
     if inp.no_mid_fills_verified is False:
         p2_score = min(p2_score, 25.0)
-    elif inp.no_mid_fills_verified is None and not p2_hard_fail:
+    elif no_mid_fills_capped and not p2_hard_fail:
         p2_score = min(p2_score, 65.0)
 
     p2 = _build_pillar(
@@ -2035,6 +2250,8 @@ def certify_strategy_or_stack(
             "annual_net_return_2x": _clean_round(stress_2x.annual_net_return, 6),
             "cost_breakeven_mult": stress_res.cost_breakeven_mult,
             "no_mid_fills_verified": inp.no_mid_fills_verified,
+            "returns_are_net_of_base_costs": inp.returns_are_net_of_base_costs,
+            "execution_realism_source": execution_source,
         },
         findings=p2_findings,
     )
@@ -2389,6 +2606,8 @@ def certify_strategy_or_stack(
             "n_trials_effective": n_trials_eff,
             "effective_n_method": eff_method,
             "effective_n_families": None if eff_info is None else eff_info["families"],
+            "effective_n_family_count": None if eff_info is None else eff_info["n_families"],
+            "effective_n_link_corr": None if eff_info is None else eff_info["link_corr"],
             "firm_sr_sd": inp.firm_sr_sd,
             "expected_max_sharpe_ann": exp_max_sr_ann,
             "expected_max_sharpe_ann_raw_n": psr_dsr.get("expected_max_sharpe_ann_raw_n"),
@@ -4042,6 +4261,9 @@ def certify_batch_candidates(
             raise ValueError(f"invalid data_origin {cand.data_origin!r} for {cand.spec_id}")
         if cand.spec_kind not in ("FRONTIER", "PILLAR"):
             raise ValueError(f"invalid spec_kind {cand.spec_kind!r} for {cand.spec_id}")
+        if isinstance(cand.n_trials, bool) or not isinstance(cand.n_trials, int) or cand.n_trials < REGISTRY_TRIALS:
+            # W66 (R-197): a declared trial count below the firm registry is refused, as in certify_strategy_or_stack
+            raise ValueError(f"n_trials={cand.n_trials!r} for {cand.spec_id} is below REGISTRY_TRIALS={REGISTRY_TRIALS}")
 
         proof = cand.causal_proof if isinstance(cand.causal_proof, Mapping) else {}
         p_sha = proof.get("prefix_sha256")

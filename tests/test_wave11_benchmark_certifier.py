@@ -73,6 +73,14 @@ def _healthy_returns(n: int = 730, ann_return: float = 0.28, ann_vol: float = 0.
     )
 
 
+def _causal_ema_signal(xs):
+    out, acc = [], 0.0
+    for i, x in enumerate(xs):
+        acc = x if i == 0 else 0.8 * acc + 0.2 * x
+        out.append(acc)
+    return out
+
+
 def _make_healthy_input(**overrides) -> StrategyBenchmarkInput:
     # 4-year track record (1460 bars) with verified anti-overfit evidence so DSR >= 0.90
     # even after deflating across all N=320 firm trials (E[max SR_ann] ~= 2.65).
@@ -503,7 +511,16 @@ class TestFailClosedCertificationGating:
         for k in range(5):
             weak = _healthy_returns(n=1460, ann_return=0.05, ann_vol=0.10, seed=f"healthy_cand_{k}")
             cands[f"variant_{k}"] = tuple(r * 0.5 - 0.0003 for r in weak)
-        inp = _make_healthy_input(candidate_returns=cands, forward_sharpe=1.2)
+        # W66 (R-197): the caller's causal and no-mid-fill attestations alone only cap the verdict ...
+        attested = certify_strategy_or_stack(_make_healthy_input(candidate_returns=cands, forward_sharpe=1.2))
+        assert attested.verdict == "CONDITIONAL"
+        assert any("causal tests are caller-attested" in r for r in attested.conditional_cap_reasons)
+        assert any("no_mid_fills_verified is caller-attested" in r for r in attested.conditional_cap_reasons)
+        # ... the certifier's own checks lift it: it runs the causal test and charges the costs on gross returns
+        inp = _make_healthy_input(
+            candidate_returns=cands, forward_sharpe=1.2, returns_are_net_of_base_costs=False,
+            signal_fn=_causal_ema_signal, signal_series=tuple(100.0 + math.sin(i / 4.0) + 0.02 * i for i in range(120)),
+        )
         rep = certify_strategy_or_stack(inp)
         assert isinstance(rep, CertificationReport)
         assert len(rep.pillar_scores) == 10

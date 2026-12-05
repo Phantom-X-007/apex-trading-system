@@ -553,11 +553,15 @@ def test_max_profit_live_blueprint_offline_no_data_when_empty(tmp_path: Path):
 def test_benchmark_certifier_unprovided_attestations_conditional():
     rets = BC._deterministic_preview_returns("unatt", 730, target_ann_return=0.28, target_ann_vol=0.11, tail_shock_scale=0.9)
     # W62 F7: at the raw registry N=320 this 2-year Sharpe ~2.5 fails the DSR > 0.90 gate outright (hard fail,
-    # not a cap); the attestation-cap path below is exercised with a single registered trial.
+    # not a cap). W66 (R-197): a declared n_trials below the registry is refused, so the attestation-cap path below
+    # is exercised with a 4-year record that clears the DSR gate at the full registry count.
     raw_rep = BC.certify_strategy_or_stack(BC.StrategyBenchmarkInput(strategy_id="unattested", returns=rets, holdout_sharpe=1.5))
     assert raw_rep.verdict == "FAIL"
     assert any("below the 0.90 gate" in r for r in raw_rep.hard_fail_reasons)
-    inp = BC.StrategyBenchmarkInput(strategy_id="unattested", returns=rets, holdout_sharpe=1.5, n_trials=1)
+    with pytest.raises(ValueError, match="REGISTRY_TRIALS"):
+        BC.StrategyBenchmarkInput(strategy_id="unattested", returns=rets, holdout_sharpe=1.5, n_trials=1)
+    rets = BC._deterministic_preview_returns("unatt", 1460, target_ann_return=0.36, target_ann_vol=0.10, tail_shock_scale=0.6)
+    inp = BC.StrategyBenchmarkInput(strategy_id="unattested", returns=rets, holdout_sharpe=1.5)
     assert inp.pbo is None and inp.lookahead_shuffle_passed is None and inp.kill_switch_verified is None
     rep = BC.certify_strategy_or_stack(inp)
     assert rep.verdict == "CONDITIONAL"
@@ -566,7 +570,12 @@ def test_benchmark_certifier_unprovided_attestations_conditional():
         "causal_integrity", "execution_cost_resilience", "dsr_pbo_discipline",
         "oms_kill_switch_safety", "data_freshness_fail_closed", "cryptographic_auditability",
     ):
-        assert by_id[pid].status == "CONDITIONAL", pid
+        # the 4-year Sharpe-3.6 record also trips the high-Sharpe rule (PBO unverified), which scores pillar 7 lower
+        if pid == "dsr_pbo_discipline":
+            assert by_id[pid].status != "PASS" and by_id[pid].conditional_cap is True, pid
+            assert by_id[pid].metrics["high_sharpe_skepticism_triggered"] is True
+        else:
+            assert by_id[pid].status == "CONDITIONAL", pid
         assert any("UNVERIFIED_ATTESTATION" in f for f in by_id[pid].findings), pid
 
 

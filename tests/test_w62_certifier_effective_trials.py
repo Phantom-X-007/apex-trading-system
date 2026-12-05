@@ -42,6 +42,24 @@ def _even_families(n_fam: int, per_fam: int, rho: float) -> dict:
     return {f"family_{i:02d}": {"trials": per_fam, "avg_corr": rho} for i in range(n_fam)}
 
 
+def _correlated_trials(selected: Sequence[float], *, n_fam: int, per_fam: int, rho: float, seed: int) -> dict:
+    """n_fam families of per_fam registered trials, pairwise correlation ~rho inside a family and ~0 across.
+    Family 0 is built around the selected series, which is included verbatim as trial f00_00."""
+    rng = random.Random(seed)
+    n = len(selected)
+    sd = statistics.pstdev(selected)
+    a, b = math.sqrt(rho), math.sqrt(1.0 - rho)
+    trials = {}
+    for f in range(n_fam):
+        base = list(selected) if f == 0 else [rng.gauss(0.0, sd) for _ in range(n)]
+        for k in range(per_fam):
+            if f == 0 and k == 0:
+                trials["f00_00"] = tuple(selected)
+            else:
+                trials[f"f{f:02d}_{k:02d}"] = tuple(a * x + b * rng.gauss(0.0, sd) for x in base)
+    return trials
+
+
 # --------------------------------------------------------------------------- effective-N formulas on known structures
 class TestEffectiveTrialsFormulas:
     @pytest.mark.parametrize(
@@ -115,10 +133,19 @@ class TestFamiliesMustSumToRegistry:
         with pytest.raises(ValueError, match="every trial must be in a family"):
             BC.compute_effective_trials(fams, n_trials_raw=REGISTRY_TRIALS)
 
-    def test_input_construction_fails_closed_on_partial_families(self) -> None:
-        rets = _exact_sharpe_returns(1095, 2.0)
+    def test_input_construction_fails_closed_on_partial_trials(self) -> None:
+        rets = _exact_sharpe_returns(200, 2.0)
+        rng = random.Random(3)
+        trials = {f"t{i:03d}": tuple(rng.gauss(0.0, 0.005) for _ in range(200)) for i in range(REGISTRY_TRIALS - 2)}
+        trials["selected"] = tuple(rets)
         with pytest.raises(ValueError, match="every trial must be in a family"):
-            BC.StrategyBenchmarkInput(strategy_id="x", returns=rets, trial_families=_even_families(7, 40, 0.6))
+            BC.StrategyBenchmarkInput(strategy_id="x", returns=rets, registered_trial_returns=trials)
+
+    def test_caller_labelled_families_are_refused(self) -> None:
+        # W66 (R-197): one claimed family at correlation 1 used to deflate by N = 1; labels are no longer accepted
+        rets = _exact_sharpe_returns(1095, 2.0)
+        with pytest.raises(ValueError, match="trial_families are refused"):
+            BC.StrategyBenchmarkInput(strategy_id="x", returns=rets, trial_families=_even_families(8, 40, 0.6))
 
     @pytest.mark.parametrize(
         "spec",
@@ -163,30 +190,33 @@ class TestDeflatedSharpeEffectiveN:
             BC.compute_psr_dsr(_exact_sharpe_returns(200, 1.0), n_trials=320, n_trials_effective=bad)
 
     def test_report_shows_raw_and_effective_n(self) -> None:
-        rets = _exact_sharpe_returns(1095, 2.0)
+        rets = _exact_sharpe_returns(400, 2.0)
         rep = BC.certify_strategy_or_stack(BC.StrategyBenchmarkInput(strategy_id="raw", returns=rets))
         assert rep.effective_n_method == BC.EFFECTIVE_N_METHOD_RAW
         assert rep.n_trials_raw == 320 and rep.n_trials_effective == pytest.approx(320.0)
         assert rep.verdict == "FAIL" and any("below the 0.90 gate" in r for r in rep.hard_fail_reasons)
 
-        fams = _even_families(8, 40, 0.6)
-        rep2 = BC.certify_strategy_or_stack(BC.StrategyBenchmarkInput(strategy_id="eff", returns=rets, trial_families=fams))
+        # 8 measured families of 40 trials (the selected one in family 0); the certifier builds the families itself
+        trials = _correlated_trials(rets, n_fam=8, per_fam=40, rho=0.6, seed=21)
+        rep2 = BC.certify_strategy_or_stack(BC.StrategyBenchmarkInput(strategy_id="eff", returns=rets, registered_trial_returns=trials))
         payload = rep2.to_dict()
-        assert payload["effective_n_method"] == BC.EFFECTIVE_N_METHOD_FAMILIES
-        assert payload["n_trials_raw"] == 320 and payload["n_trials_effective"] == pytest.approx(132.8)
+        assert payload["effective_n_method"] == BC.EFFECTIVE_N_METHOD_MEASURED
+        assert payload["n_trials_raw"] == 320 and 8.0 <= payload["n_trials_effective"] < 320.0
         assert payload["dsr_raw_n"] == pytest.approx(rep.dsr, abs=1e-6)
         assert payload["dsr_effective_n"] > payload["dsr_raw_n"]
         assert payload["dsr_gate"] == BC.DSR_GATE
         p7 = next(p for p in rep2.pillar_scores if p.pillar_id == "dsr_pbo_discipline")
-        assert p7.metrics["effective_n_families"] and p7.metrics["dsr_raw_n"] == payload["dsr_raw_n"]
+        assert p7.metrics["effective_n_family_count"] == 8 and len(p7.metrics["effective_n_families"]) == 8
+        assert p7.metrics["dsr_raw_n"] == payload["dsr_raw_n"]
         ok, _ = BC.verify_certificate_integrity(payload)
         assert ok is True
 
 
 # --------------------------------------------------------------------------- hard statistical gates (F7)
 def _strong_input(**overrides) -> BC.StrategyBenchmarkInput:
-    """A Sharpe-2.0, 3-year record at a single registered trial (DSR ~ PSR ~ 1) so the other gates are isolated."""
-    kw = dict(strategy_id="gate_probe", returns=_exact_sharpe_returns(1095, 2.0), n_trials=1, pbo=0.10,
+    """A Sharpe-3.6, 4-year record that clears the DSR gate even at the raw registry N (W66: n_trials can no longer
+    be declared below REGISTRY_TRIALS), so the other gates are isolated."""
+    kw = dict(strategy_id="gate_probe", returns=_exact_sharpe_returns(1460, 3.6), pbo=0.10,
               holdout_sharpe=1.5, forward_sharpe=1.0)
     kw.update(overrides)
     return BC.StrategyBenchmarkInput(**kw)
@@ -204,7 +234,7 @@ class TestHardStatisticalGates:
             ({"holdout_sharpe": 0.49}, "holdout survival gate"),
             ({"forward_sharpe": 0.0}, "Forward paper-run Sharpe"),
             ({"forward_sharpe": -0.3}, "Forward paper-run Sharpe"),
-            ({"n_trials": 320}, "below the 0.90 gate"),
+            ({"returns": _exact_sharpe_returns(1460, 2.0)}, "below the 0.90 gate"),
         ],
     )
     def test_each_gate_is_a_hard_fail(self, overrides: dict, needle: str) -> None:
