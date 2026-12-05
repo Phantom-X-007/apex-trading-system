@@ -119,6 +119,7 @@ from urllib.parse import urlsplit
 from . import defi_yield_clmm_exec as defi
 from . import live_status_feeds as status_feeds
 from . import deribit_options_exec as drb
+from . import host_stamp
 from . import prediction_markets_exec as pmx
 from .deribit_mt5_pred_transports import (DERIBIT_PRODUCTION_HOST, KALSHI_FEE_RATE, KALSHI_PRODUCTION_HOST,
                                           POLYMARKET_PRODUCTION_HOST, kalshi_fee_cents)
@@ -344,13 +345,33 @@ def _status(rec: Mapping[str, Any]) -> str:
 _WORKING_STATUSES = frozenset({"open", "untriggered", "live", "resting", "new", "partially_filled", "unmatched", "delayed"})
 
 
-def _journal(rail: Any, event: str, ref: str, ts_ms: int, data: Mapping[str, Any]) -> bool:
-    """Best effort executor event in the rail's own hash-chained journal (drb / pmx journal API). True when written."""
+JOURNAL_WRITER = "stage5_7_live_executors"
+
+
+def _journal(rail: Any, event: str, ref: str, ts_ms: int, data: Mapping[str, Any], *, opening: bool = False) -> Optional[str]:
+    """Executor event in the rail's own hash-chained journal (drb / pmx journal API), stamped inside the hash with the machine that
+    wrote it (host_stamp, as the rail's own records are), so a restart on this machine owns its Stage 5 / 6 rows and a copy of the
+    journal on another machine does not (w60_wiring_providers.record_ids). None when written, else why not.
+
+    A stamp fault (no name of its own, a shared or unreadable host id) is never quiet: host_stamp.record_fault alerts. An opening's
+    plan row (opening=True) is then NOT written and the caller refuses the opening (HOST_STAMP_FAILED, fail closed). Every other row
+    records what already went out (results, hedges, unwinds, FLATTEN): it is written unstamped with host_stamp.FAULT_FIELD naming the
+    fault, so a reduction is never blocked by the stamp. A failed journal write alerts too (JOURNAL_WRITE_FAILED)."""
     try:
-        rail.journal.append(event, ref, ts_ms, data)
-        return True
-    except Exception:
-        return False
+        st: Dict[str, str] = host_stamp.stamp_checked()
+    except Exception as e:
+        code = getattr(e, "code", host_stamp.HOST_ID_UNREADABLE)
+        host_stamp.record_fault(code, writer=JOURNAL_WRITER, event=event, detail=getattr(e, "detail", type(e).__name__))
+        if opening:
+            return "HOST_STAMP_FAILED"
+        st = {host_stamp.FAULT_FIELD: code}
+    try:
+        rail.journal.append(event, ref, ts_ms, {**data, **st})
+        return None
+    except Exception as e:
+        host_stamp.record_fault("JOURNAL_WRITE_FAILED", writer=JOURNAL_WRITER, event=event, detail=type(e).__name__,
+                                alert="JOURNAL_WRITE_FAILED")
+        return "JOURNAL_WRITE_FAILED"
 
 
 def _venue_fill(res: drb.ExecResult, transport: Any) -> Tuple[Optional[Decimal], str]:
@@ -724,9 +745,10 @@ class DeribitVolLiveExecutor:
                 plan_ref = self.rail.cloid(order)
             except drb.RailInputError:
                 return VolExecReceipt("REFUSED", ("INSTRUMENT_INVALID",))
-            if not _journal(self.rail, "EXEC5_PLAN", plan_ref, self._now_ms(),
-                            {"option_delta": delta, "hedge_symbol": hedge.symbol, "multiplier": self.contract_multiplier}):
-                return VolExecReceipt("REFUSED", ("JOURNAL_WRITE_FAILED",))
+            why = _journal(self.rail, "EXEC5_PLAN", plan_ref, self._now_ms(),
+                           {"option_delta": delta, "hedge_symbol": hedge.symbol, "multiplier": self.contract_multiplier}, opening=True)
+            if why:
+                return VolExecReceipt("REFUSED", (why,))
             res = self.rail.submit(order)
             if res.status in (drb.REJECTED, drb.NOT_ACCEPTED):
                 return VolExecReceipt("OPTION_NOT_PLACED", res.reasons, res)
@@ -1232,10 +1254,11 @@ class PredictionArbLiveExecutor:
             reasons += plan_reasons
             if reasons or plan is None:
                 return ArbReceipt("REFUSED", tuple(dict.fromkeys(reasons)), plan)
-            if not _journal(self.rail, "EXEC6_PLAN", f"arb:{event_key}:{cycle}", self._now_ms(),
-                            {"shares": plan.shares, "cost_usd": plan.cost_usd, "net_edge_usd": plan.net_edge_usd,
-                             "first": plan.first.venue, "second": plan.second.venue}):
-                return ArbReceipt("REFUSED", ("JOURNAL_WRITE_FAILED",), plan)
+            why = _journal(self.rail, "EXEC6_PLAN", f"arb:{event_key}:{cycle}", self._now_ms(),
+                           {"shares": plan.shares, "cost_usd": plan.cost_usd, "net_edge_usd": plan.net_edge_usd,
+                            "first": plan.first.venue, "second": plan.second.venue}, opening=True)
+            if why:
+                return ArbReceipt("REFUSED", (why,), plan)
             return self._run_pair(plan, cycle, event_key, strategy_id)
 
     def _order(self, leg: ArbLeg, shares: Decimal, cycle: str, tag: str, strategy_id: str, implied: Decimal) -> pmx.BinaryOrder:

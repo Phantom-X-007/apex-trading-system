@@ -112,4 +112,5 @@ def test_host_stamp_module_itself_makes_no_network_imports():
             seen.update(a.name.split(".")[0] for a in node.names)
         elif isinstance(node, ast.ImportFrom):
             seen.add("." * node.level + (node.module or ""))
-    assert seen == {"__future__", "functools", "pathlib", "typing", ".", "psutil"}, seen   # "." is exch_stops (host_id)
+    assert seen == {"__future__", "collections", "functools", "json", "logging", "os", "socket", "threading", "pathlib", "typing",
+                    "psutil"}, seen                       # a leaf: no apex module (W63 review); socket for gethostname only
