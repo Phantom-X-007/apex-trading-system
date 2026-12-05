@@ -1146,11 +1146,17 @@ def test_m8_drift_mt5_live_kamino_and_unknown_venue_blocks():
 
 
 def test_m8_routes_a_real_router_plan_end_to_end():
+    import datetime as dt
+
     from apex.fund.multi_venue_router import build_multi_venue_routing_plan
 
     scan = {"cross_venue_funding_spreads": [{"symbol": "BTC", "spread_ann_pct": "40", "breakeven_days": "3", "ext_venue": "binance", "action": "short HL"}],
             "hyperliquid_spot_perp_basis": [{"symbol": "ETH", "basis_bp": "12"}]}
-    plan = build_multi_venue_routing_plan(capital_usd=D("200000.00"), edge_scan=scan, mode="institutional")
+    # The router adds its MT5 gold leg only while venue_calendar has the IC Markets CFD session open, so the plan is pinned to a
+    # Wednesday session: on the wall clock the weekly Sunday nightly (gold closed) built a plan with no MT5 ticket at all.
+    wed_open = dt.datetime(2026, 12, 2, 14, 0, tzinfo=dt.timezone.utc)
+    plan = build_multi_venue_routing_plan(capital_usd=D("200000.00"), edge_scan=scan, mode="institutional", now_utc=wed_open)
+    assert any(t["venue"] == "mt5" for t in plan["tickets"])
     assert plan["tickets_count"] >= 2
     failed_closed = _route(plan["tickets"])  # router tickets carry no account mode: MT5 must fail closed
     assert codes(failed_closed) == ["MT5_LIVE_FORBIDDEN"] and len(failed_closed["routed_tickets"]) == plan["tickets_count"] - 1

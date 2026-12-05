@@ -33,16 +33,16 @@ What is **not** gated today, which is the gap CI Lock #3 closes:
 
 ## 3. The patch (exact diff)
 
-It adds two steps at the end of the `fast-gate` job, after the `Lane B core money-path suite` step and before `full-suite:`. Nothing else in the file moves. The job `name:` is untouched, so the required check name stays exactly `Fast Gate (Security, JS, Live & UI)`.
+It adds two steps at the end of the `fast-gate` job, after its last step (today the `Wave 58+ live money-path suite` step) and before `full-suite:`. The hunk context was refreshed on 2026-12-05 (W66) because the workflow and `tests/test_fast_gate_coverage.py` had grown since Wave 43-B and the original context no longer applied; the added lines are unchanged. Nothing else in the file moves. The job `name:` is untouched, so the required check name stays exactly `Fast Gate (Security, JS, Live & UI)`.
 
 ```diff
 diff --git a/.github/workflows/tests.yml b/.github/workflows/tests.yml
-index b06c87c..7cbe42f 100644
+index 93423c9..4b546bc 100644
 --- a/.github/workflows/tests.yml
 +++ b/.github/workflows/tests.yml
-@@ -251,6 +251,26 @@ jobs:
-             tests/test_firepit_preliq_evc_engine.py \
-             tests/test_fast_gate_coverage.py
+@@ -357,6 +357,26 @@ jobs:
+           echo "Running ${#SUITES[@]} discovered Wave 58+ suites"
+           .venv/bin/python -B -u -m pytest -q -p no:cacheprovider "${XDIST_ARGS[@]}" "${SUITES[@]}"
  
 +      # Wave 17-43 CI Lock #3: the curated regression pack (anchors, Wave 17-34 and Wave 35-43 suites) is defined once, in
 +      # scripts/run_ci_lock3_wave17_43_gate.py, so this file never drifts from it. Headless-browser tests deselect themselves
@@ -80,13 +80,13 @@ The file already mirrors the Wave 7-11 and Wave 12-16 pins. This adds the matchi
 
 ```diff
 diff --git a/tests/test_fast_gate_coverage.py b/tests/test_fast_gate_coverage.py
-index 81c116c..132eb3c 100644
+index a0728af..37cfcf8 100644
 --- a/tests/test_fast_gate_coverage.py
 +++ b/tests/test_fast_gate_coverage.py
-@@ -139,3 +139,15 @@ def test_every_pinned_module_and_test_file_exists():
-     absent += [t for t in WAVE_7_11_TESTS if not (ROOT / t).exists()]
-     absent += [t for t in WAVE_12_16_TESTS if not (ROOT / t).exists()]
-     assert not absent, f"pinned but not in the repo: {', '.join(absent)}"
+@@ -395,3 +395,15 @@ def test_exempting_a_lane_b_suite_as_slow_is_caught(monkeypatch):
+     monkeypatch.setitem(FGS.EXEMPT, "tests/test_wave61_a4_latency_bench.py", "slow: imports apex.live.live_signers")
+     with pytest.raises(AssertionError):
+         test_wave_58_plus_exemptions_are_reasoned_and_lane_b_only_for_browsers()
 +
 +
 +# Wave 17-43 CI Lock #3: the curated pack is defined once, in the local gate runner, and Fast Gate runs that runner.
