@@ -48,6 +48,10 @@
  *                                       writes its status and exits) while it is not armed: idle, never a crash; an armed
  *                                       exit 0 is a crash like any other. Idle still obeys a stop: its HALT file makes it
  *                                       BOT_HALTED, GLOBAL_HALT makes it GLOBAL_HALTED (both restart it fresh when lifted)
+ *   PENDING/BACKOFF -> REFUSED_SIGNER_COLLISION   an ARMED bot's spawn re-runs the signer collision check (its .env may
+ *                                       have changed since start); a hit holds it unspawned (event + alert), re-checked
+ *                                       every max(tickMs, backoffBaseMs). Never kills a running bot; HALT / GLOBAL_HALT /
+ *                                       shutdown act on it as on PENDING
  *   any live state -> GLOBAL_HALTED     GLOBAL_HALT; QUARANTINED / BOT_HALTED / DISABLED / NOT_DEPLOYED are kept
  *   NOT_DEPLOYED / DISABLED             entry file missing / owner disabled: never spawned, never a crash
  *   Run lasting >= stableRunMs resets the backoff exponent (not the rolling crash window).
@@ -1309,14 +1313,19 @@ export function resolveSignerSources(botId, childEnv) {
   return { keyName, chains };
 }
 
+/** True when a child environment holds every one of the bot's arming keys at "1". */
+function childEnvArmed(bot, childEnv) {
+  const keys = bot.requiredArmedKeys?.length ? bot.requiredArmedKeys : [bot.liveArmedKey];
+  return keys.length > 0 && keys.every((k) => k && childEnv[k] === "1");
+}
+
 /** The enabled, deployed bots whose child environment has every arming key at "1", each with that environment. */
 export function effectivelyArmedBots(cfg, env = process.env, { fleetLiveArmed = effectiveFleetArm(cfg, env).armed } = {}) {
   const out = [];
   for (const bot of cfg.bots ?? []) {
     if (!bot.enabled || !bot.deployed) continue;
     const childEnv = buildChildEnv(env, bot, { fleetLiveArmed });
-    const keys = bot.requiredArmedKeys?.length ? bot.requiredArmedKeys : [bot.liveArmedKey];
-    if (keys.length && keys.every((k) => k && childEnv[k] === "1")) out.push({ bot, childEnv });
+    if (childEnvArmed(bot, childEnv)) out.push({ bot, childEnv });
   }
   return out;
 }
@@ -1415,11 +1424,21 @@ function rawKeyDigest(value, salt) {
 /**
  * What one bot's own .env adds to its child environment for the collision check: signer-relevant names only (executor,
  * chain ids, key-file paths). A raw <PREFIX>_PRIVATE_KEY becomes presence plus a salted digest; its value is not kept. Every
- * other variable is dropped unread. null when the bot loads no .env or it is absent; unreadable refuses (the bot would too).
+ * other variable is dropped unread. null when the bot loads no .env or it is absent. Unreadable refuses: loadEnvFile bots
+ * would fail too, while dotenv (mev_bot / mev_bot_v3) swallows read errors and starts without it; refusing is still the safe
+ * direction, since the file the bot may yet read could not be checked. For those two: a DOTENV_KEY in the child environment
+ * refuses (dotenv would decrypt .env.vault, which is not mirrored), and when APEX_EXECUTOR_ADDRESS (the only name they take
+ * from it) is already set, dotenv cannot change it, so mev_bot/.env (it holds the operator key) is not read at all.
  */
 function botDotenvAdds(botId, childEnv, root, salt, readImpl) {
   const spec = Object.hasOwn(BOT_DOTENV, botId) ? BOT_DOTENV[botId] : null;
   if (!spec) return null;
+  if (spec.syntax === "dotenv") {
+    if (Object.keys(childEnv).some((k) => k.toUpperCase() === "DOTENV_KEY" && String(childEnv[k] ?? "") !== "")) {
+      throw new ConfigError(`SIGNER_ENV_VAULT: DOTENV_KEY reaches ${botId}, so dotenv would load ${spec.file}.vault, which this check does not mirror. Remove DOTENV_KEY from its environment; nothing was started`);
+    }
+    if (Object.hasOwn(childEnv, "APEX_EXECUTOR_ADDRESS")) return null;
+  }
   let parsed;
   try {
     parsed = parseEnvText(readImpl(path.resolve(root, spec.file)), spec.syntax);
@@ -1446,14 +1465,31 @@ function botDotenvAdds(botId, childEnv, root, salt, readImpl) {
 /** Refuse (ConfigError, exit 2) before anything starts when two armed bots would share a key source or an executor on a chain. */
 export function assertArmedSignersDistinct(cfg, env = process.env, opts = {}) {
   const hits = armedSignerCollisions(cfg, env, opts);
-  if (!hits.length) return;
+  if (hits.length) throw new ConfigError(signerCollisionMessage(hits));
+}
+
+function signerCollisionMessage(hits) {
   const lines = hits.map((c) => c.kind === "KEY"
     ? `${c.bots[0]} (${c.via[0]}) and ${c.bots[1]} (${c.via[1]}) resolve to the same key on chain ${c.chainId}`
     : `${c.bots[0]} (${c.via[0]}) and ${c.bots[1]} (${c.via[1]}) resolve to the same executor on chain ${c.chainId} (an executor has one operator)`);
-  throw new ConfigError(
-    `SIGNER_COLLISION: ${lines.join("; ")}. Give every armed bot its own <PREFIX>_PRIVATE_KEY_FILE and its own ` +
-      `<PREFIX>_EXECUTOR_V3_ADDRESS_<chain>, or disarm one of them; nothing was started`,
-  );
+  return `SIGNER_COLLISION: ${lines.join("; ")}. Give every armed bot its own <PREFIX>_PRIVATE_KEY_FILE and its own ` +
+    `<PREFIX>_EXECUTOR_V3_ADDRESS_<chain>, or disarm one of them; nothing was started`;
+}
+
+/**
+ * #648 review P2-2: the start check re-run for ONE armed bot right before each spawn, against the whole armed fleet as its
+ * .env files read NOW (bots re-read their own .env on every respawn). Returns null when it may start, else the refusal
+ * (names only, never a value): a collision this bot is part of, or any check error (an unreadable .env, DOTENV_KEY).
+ */
+export function armedSignerRefusal(cfg, env, botId, opts = {}) {
+  let hits;
+  try {
+    hits = armedSignerCollisions(cfg, env, opts);
+  } catch (e) {
+    return e instanceof ConfigError ? e.message : `SIGNER_CHECK_FAILED: ${(e && e.code) || "EIO"}`;
+  }
+  const mine = hits.filter((c) => c.bots.includes(botId));
+  return mine.length ? signerCollisionMessage(mine) : null;
 }
 
 /**
@@ -1585,10 +1621,16 @@ function stampFromJson(obj) {
  */
 export const HEARTBEAT_FUTURE_TOLERANCE_MS = 15_000;
 
-/** One bot's skew allowance: min(15 s, half its stale limit), so a short stale limit is never outlasted by a future stamp. */
-export function heartbeatFutureToleranceMs(heartbeatStaleMs) {
+/**
+ * One bot's skew allowance: max(min(15 s, half its stale limit), 2 x tickMs). The cap keeps a short stale limit from being
+ * outlasted by a future stamp; the floor keeps a very short stale limit from turning skew below the supervisor's own
+ * sampling granularity into a FUTURE_DATED deadman stop.
+ */
+export function heartbeatFutureToleranceMs(heartbeatStaleMs, tickMs = 0) {
   const half = Math.floor(Number(heartbeatStaleMs) / 2);
-  return Number.isFinite(half) && half >= 0 ? Math.min(HEARTBEAT_FUTURE_TOLERANCE_MS, half) : 0;
+  if (!Number.isFinite(half) || half < 0) return 0; // an invalid stale limit fails closed: no future stamp is skew
+  const tick = Number(tickMs);
+  return Math.max(Math.min(HEARTBEAT_FUTURE_TOLERANCE_MS, half), Number.isFinite(tick) && tick > 0 ? 2 * Math.floor(tick) : 0);
 }
 
 export function readHeartbeat(file, now, { futureToleranceMs = HEARTBEAT_FUTURE_TOLERANCE_MS } = {}) {
@@ -1617,7 +1659,7 @@ export function readHeartbeat(file, now, { futureToleranceMs = HEARTBEAT_FUTURE_
 // ------------------------------------------------------------------------------------------------------------------
 // Supervisor
 // ------------------------------------------------------------------------------------------------------------------
-const LIVE_STATES = new Set(["PENDING", "STARTING", "RUNNING", "BACKOFF", "STOPPING"]);
+const LIVE_STATES = new Set(["PENDING", "STARTING", "RUNNING", "BACKOFF", "STOPPING", "REFUSED_SIGNER_COLLISION"]);
 const ONCE_TERMINAL = new Set(["DISABLED", "NOT_DEPLOYED", "COMPLETED", "FAILED", "BOT_HALTED", "GLOBAL_HALTED", "QUARANTINED", "STOPPED"]);
 
 class BotRuntime {
@@ -1641,6 +1683,7 @@ class BotRuntime {
     this.completedUptimeMs = 0;
     this.deadmanStopsTotal = 0;
     this.quarantinedSinceMs = null;
+    this.signerRefusal = null;
     this.stopReason = null;
     this.stopRequestedMs = null;
     this.killTimer = null;
@@ -1991,6 +2034,7 @@ export class FleetSupervisor {
         backoff_ms: b.backoffMs,
         next_start_ms: b.state === "BACKOFF" ? b.nextStartMs : null,
         quarantined_since_ms: b.quarantinedSinceMs,
+        signer_refusal: b.signerRefusal,
         last_exit: b.lastExit,
         heartbeat: b.heartbeat,
         live_armed_key: b.spec.liveArmedKey,
@@ -2560,6 +2604,7 @@ export class FleetSupervisor {
       const id = bot.spec.id;
       if (bot.state === "QUARANTINED") open.set(`QUARANTINED:${id}`, `${id} QUARANTINED (crash loop; owner release needed)`);
       if (bot.state === "BOT_HALTED") open.set(`HALTED:${id}`, `${id} HALTED (its HALT file is present)`);
+      if (bot.state === "REFUSED_SIGNER_COLLISION") open.set(`SIGNER_COLLISION:${id}`, `${id} REFUSED_SIGNER_COLLISION (armed respawn refused: shared key or executor)`);
       if (bot.gasWatchdog?.breached) open.set(`GAS_FLOOR:${id}`, `${id} GAS_FLOOR ${bot.gasWatchdog.status ?? "BREACHED"}`);
     }
     for (const [key, at] of this.alertState.recent) {
@@ -2797,7 +2842,7 @@ export class FleetSupervisor {
       this.requestStop(bot, "GLOBAL_HALT", now);
       return;
     }
-    if (["PENDING", "STARTING", "RUNNING", "BACKOFF", "STOPPING", "IDLE_DISARMED"].includes(bot.state)) {
+    if (["PENDING", "STARTING", "RUNNING", "BACKOFF", "STOPPING", "IDLE_DISARMED", "REFUSED_SIGNER_COLLISION"].includes(bot.state)) {
       bot.state = "GLOBAL_HALTED"; // an idle bot halts too, and restarts fresh when GLOBAL_HALT is lifted
       bot.nextStartMs = 0;
     }
@@ -3030,6 +3075,7 @@ export class FleetSupervisor {
         return;
       case "PENDING":
       case "BACKOFF":
+      case "REFUSED_SIGNER_COLLISION":
         if (now >= bot.nextStartMs) this.trySpawn(bot, now);
         return;
       default:
@@ -3082,7 +3128,7 @@ export class FleetSupervisor {
     const interval = Math.max(this.t.tickMs, Math.min(5_000, Math.floor(bot.spec.heartbeatStaleMs / 4)));
     if (now - bot.startedMs < this.t.heartbeatGraceMs || now - bot.lastHbCheckMs < interval) return;
     bot.lastHbCheckMs = now;
-    const hb = readHeartbeat(bot.spec.statusPath, now, { futureToleranceMs: heartbeatFutureToleranceMs(bot.spec.heartbeatStaleMs) });
+    const hb = readHeartbeat(bot.spec.statusPath, now, { futureToleranceMs: heartbeatFutureToleranceMs(bot.spec.heartbeatStaleMs, this.t.tickMs) });
     bot.heartbeat = hb;
     if (!hb.ok || hb.age_ms > bot.spec.heartbeatStaleMs) {
       this.emit("DEADMAN_STALE", { bot: bot.spec.id, reason: hb.reason ?? "STALE", age_ms: hb.age_ms, limit_ms: bot.spec.heartbeatStaleMs });
@@ -3107,6 +3153,22 @@ export class FleetSupervisor {
         this.emit("BOT_HALT_PRESENT", { bot: bot.spec.id, error: ownHalt.error });
       }
       return;
+    }
+    // #648 review P2-2: an armed bot re-reads its own .env on every start, so the collision check runs again here, last
+    if (this.mode === "run" && childEnvArmed(bot.spec, env)) {
+      const refusal = armedSignerRefusal(this.cfg, this.env, bot.spec.id, { fleetLiveArmed: this.fleetLiveArmed });
+      if (refusal) {
+        const changed = bot.state !== "REFUSED_SIGNER_COLLISION" || bot.signerRefusal !== refusal;
+        bot.state = "REFUSED_SIGNER_COLLISION";
+        bot.signerRefusal = refusal;
+        bot.nextStartMs = now + Math.max(this.t.tickMs, this.t.backoffBaseMs);
+        if (changed) this.emit("BOT_REFUSED_SIGNER_COLLISION", { bot: bot.spec.id, reason: scrubSecrets(refusal) });
+        return;
+      }
+    }
+    if (bot.signerRefusal !== null) {
+      bot.signerRefusal = null;
+      this.emit("SIGNER_COLLISION_CLEARED", { bot: bot.spec.id });
     }
     const argv = this.mode === "once" ? bot.spec.onceArgv : bot.spec.runArgv;
     const gen = ++bot.gen;
