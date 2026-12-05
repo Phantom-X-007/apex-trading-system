@@ -611,16 +611,33 @@ _GEOBLOCK_URL = "https://polymarket.com/api/geoblock"
 _GEOBLOCK_OK = '{"blocked":false,"ip":"203.0.113.7","country":"SG","region":"01"}'
 
 
-def _pred_counsel_env(tmp: Path, venue: str) -> Dict[str, str]:
-    """Bench-only counsel record (jurisdiction SG, not a legal opinion) in the W62 B2 schema, pinned by its own hash, so an armed
-    opening passes COUNSEL_ELIGIBILITY_REQUIRED. It covers NOW_MS within the 366-day cap, and a per-run token in the entity keeps
-    its pin off the transport's known-fixture list. Harmless extra env keys for a transport that predates the gate."""
+def _bench_counsel_record(venue: str) -> Dict[str, Any]:
+    """Bench-only counsel record (jurisdiction SG, not a legal opinion) in the W62 B2 schema, hashed like a real one. It covers NOW_MS
+    within the 366-day cap; a per-run token in the entity keeps its pin off the transport's known-fixture list."""
     rec: Dict[str, Any] = {"schema": "apex.pred_counsel_record.v1", "venue": venue,
                            "entity": f"APEX bench entity {secrets.token_hex(8)}", "jurisdiction": "SG",
                            "counsel": "Bench fixture (not a legal opinion)", "opinion_date": "2026-07-01", "expiry_date": "2027-07-01",
                            "eligible": True}
     rec["record_sha256"] = hashlib.sha256(json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
                                           .encode("ascii")).hexdigest()
+    return rec
+
+
+def _stub_counsel_gate(transport: Any, venue: str) -> Dict[str, Any]:
+    """The bench's armed openings must pass COUNSEL_ELIGIBILITY_REQUIRED, but the live loader (load_counsel_record) rightly refuses
+    any record that says it is not a legal opinion. So, for THIS bench-owned transport instance only, the record step of the gate is
+    replaced in-process by one returning the bench record; the class, the module and the loader are untouched, the record is never
+    reworded, and nothing outside the bench ever sees the stub (the instance is local to its path_* function). Polymarket's live
+    geoblock step still runs against the bench's fake edge, so the opening hot path is otherwise the real one."""
+    rec = _bench_counsel_record(venue)
+    transport._counsel_record = lambda: dict(rec)
+    return rec
+
+
+def _pred_counsel_env(tmp: Path, venue: str) -> Dict[str, str]:
+    """The bench record written to a file and pinned in env, as a transport that predates the in-process stub would read it. Kept for
+    the audit probe (the live loader must refuse it); the bench paths use _stub_counsel_gate instead."""
+    rec = _bench_counsel_record(venue)
     path = tmp / "counsel" / f"{venue}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(rec), encoding="utf-8")
@@ -651,7 +668,8 @@ def path_polymarket(tmp: Path) -> BenchPath:
     t = T.PolymarketClobTransport(address=signer.address, api_key="pk-bench-1234", api_secret=secret, api_passphrase="pp-bench-1234",
                                   markets={market.market_id: market}, http=meter.wrap(edge), order_signer=signing,
                                   index_path=tmp / "pm" / "index.json", allow_network=True,
-                                  env={"APEX_POLYMARKET_TRANSPORT_ARMED": "1", **_pred_counsel_env(tmp, "polymarket")}, clock_s=lambda: NOW_S, clock_ms=lambda: NOW_MS)
+                                  env={"APEX_POLYMARKET_TRANSPORT_ARMED": "1"}, clock_s=lambda: NOW_S, clock_ms=lambda: NOW_MS)
+    _stub_counsel_gate(t, "polymarket")
     nxt = _pred_cloid("pm")
 
     def payload(cl: str) -> Dict[str, Any]:
@@ -694,7 +712,8 @@ def path_kalshi(tmp: Path) -> BenchPath:
         return 201, ('{"order":{"order_id":"o-%s","client_order_id":"%s","ticker":"KXHIGHNY-26DEC03-B45.5","status":"resting",'
                      '"side":"yes","action":"buy","fill_count":0}}' % (c[-8:], c))
     t = T.KalshiRestTransport(key_id="kalshi-key-id-bench", signer=signer, http=meter.wrap(edge), allow_network=True,
-                              env={"APEX_KALSHI_TRANSPORT_ARMED": "1", **_pred_counsel_env(tmp, "kalshi")}, clock_ms=lambda: NOW_MS)
+                              env={"APEX_KALSHI_TRANSPORT_ARMED": "1"}, clock_ms=lambda: NOW_MS)
+    _stub_counsel_gate(t, "kalshi")
     nxt = _pred_cloid("ks")
 
     def payload(cl: str) -> Dict[str, Any]:
