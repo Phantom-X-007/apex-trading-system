@@ -216,10 +216,10 @@ def test_server_phone_v2_token_samesite_lax_manifest_kill_status_and_a11_a12(mon
             assert r.status == 200 and "/static/app.js?v=" in body and "APEX Terminal" not in body
         assert R.links_url(tok) == f"https://apex-pc.tailtest.ts.net/v2/?t={tok}"
 
-        # 1c. Remote /manifest.webmanifest defaults start_url to /v2/?t=<tok>
+        # 1c. Remote /manifest.webmanifest defaults start_url to /v2/, never with the token (W63 E8)
         req_mr = urllib.request.Request(f"http://127.0.0.1:{port}/manifest.webmanifest", headers={"Host": "apex-pc.tailtest.ts.net", "Cookie": f"{S.COOKIE}={tok}"})
         with urllib.request.urlopen(req_mr, timeout=5) as r:
-            assert json.loads(r.read().decode("utf-8"))["start_url"] == f"/v2/?t={tok}"
+            assert json.loads(r.read().decode("utf-8"))["start_url"] == "/v2/"
 
         # 2. Local visit to /v2/?t=<tok> returns 303 redirect to /v2/
         class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -231,11 +231,11 @@ def test_server_phone_v2_token_samesite_lax_manifest_kill_status_and_a11_a12(mon
         assert ei.value.code == 303
         assert ei.value.headers.get("Location") == "/v2/"
 
-        # 3. /manifest.webmanifest?start=v2 sets start_url to /v2/?t=<tok>
+        # 3. /manifest.webmanifest?start=v2 sets start_url to /v2/ (no token)
         req_m = urllib.request.Request(f"http://127.0.0.1:{port}/manifest.webmanifest?start=v2", headers={"Cookie": f"{S.COOKIE}={tok}"})
         with urllib.request.urlopen(req_m, timeout=5) as r:
             man = json.loads(r.read().decode("utf-8"))
-            assert man["start_url"] == f"/v2/?t={tok}"
+            assert man["start_url"] == "/v2/" and tok not in json.dumps(man)
 
         # 4. Audit A11: /static/v2/DATA_MAP.md is refused (404)
         with pytest.raises(urllib.error.HTTPError) as e_md:

@@ -50,6 +50,14 @@ STATIC = Path(__file__).resolve().parent / "static"
 TOKEN_FILE = D.APP / "token"
 DEFAULT_PORT = 8765
 COOKIE = "apex_cc"
+# W63 E8: how long a browser keeps a link's cookie. The owner's is short and renewed on every owner page load (sliding), so a PC or phone
+# in use stays signed in while a lost or idle one drops the owner session after this long without opening the app; opening the owner's
+# link again signs it back in. A team link (view only, revocable from Phones) keeps a year.
+OWNER_COOKIE_MAX_AGE_S = 14 * 24 * 3600
+# Remote (HTTPS, Secure) owner sessions keep 90 days: an installed iOS web app has its own cookie store and its LOCKED page has no
+# sign-in, so a 14-day idle expiry there would take HALT off the owner's phone until the app is re-added (W63 review).
+OWNER_COOKIE_REMOTE_MAX_AGE_S = 90 * 24 * 3600
+TEAM_COOKIE_MAX_AGE_S = 365 * 24 * 3600
 OWNER_ONLY = (
     "/api/log",
     "/api/logs",
@@ -305,6 +313,9 @@ def for_viewer(path: str, obj):
                     a["flows"] = {kk: v for kk, v in a["flows"].items() if kk != "events"}
                 out[k] = a
         out = mask_addresses(out)
+    elif path == "/api/controls" and isinstance(out.get("jobs"), list):   # W63 E7 (defense in depth): no job log path or pid
+        out["jobs"] = [{**j, "last": ({k: j["last"][k] for k in C.JOB_LAST_VIEWER_KEYS if k in j["last"]} or None)}
+                       if isinstance(j, dict) and isinstance(j.get("last"), dict) else j for j in out["jobs"]]
     elif path == "/api/testnet":                               # H-02: drop raw operational logs for view-only links
         for k in ("keepalive", "loop_log"):
             out.pop(k, None)
@@ -742,7 +753,7 @@ def routes():
         "/api/log": lambda q: D.log_tail(q1(q, "name"), int(q1(q, "n", "400") or 400), q1(q, "grep")),
         "/api/docs": lambda q: {"docs": D.docs_list()},
         "/api/doc": lambda q: D.doc(q1(q, "name")),
-        "/api/controls": lambda q: C.catalog(),
+        "/api/controls": lambda q: C.catalog(),          # the viewer projection by default; the GET handler passes the owner's role
         "/api/audit": lambda q: {"audit": C.audit_tail(int(q1(q, "n", "300") or 300))},
         "/api/apex2": lambda q: A2.page(),
         "/api/candles": lambda q: A2.candles(q1(q, "coin"), q1(q, "interval", "1h") or "1h"),   # one public mainnet read, cached 60 s
@@ -1144,7 +1155,8 @@ class Handler(BaseHTTPRequestHandler):
             if want_preview and self._view_as_viewer_requested():      # an edge (Caddy) downgrade by header: the read-only page, as before
                 role, want_preview = "viewer", False
             # Desktop keeps SameSite=Strict; remote phones over Tailscale HTTPS use SameSite=Lax so iOS top-level links from Telegram/Notes/QR keep the session (every API/POST also requires X-APEX-Token).
-            cookie = f"{COOKIE}={t}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000" if self._local() else f"{COOKIE}={t}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000; Secure"
+            max_age = self._owner_cookie_age() if self._role(t) == "owner" else TEAM_COOKIE_MAX_AGE_S   # the token's own role, not an edge-downgraded one
+            cookie = f"{COOKIE}={t}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}" if self._local() else f"{COOKIE}={t}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}; Secure"
             if self._local():                                # on the PC: drop it from the address bar
                 loc = "/v2/" if url.path in ("/v2", "/v2/") else ("/?classic=1" if want_classic else "/")
                 if want_preview:
@@ -1164,19 +1176,23 @@ class Handler(BaseHTTPRequestHandler):
         owner_preview = downgraded and not self._view_as_viewer_requested()
         role = "viewer" if downgraded else real_role
         ed_lock = "terminal" if (real_role == "licensed" or self._terminal_edition_requested(q)) else None
+        renew = None                                         # W63 E8: an owner page load renews the owner's short cookie (sliding)
+        if real_role == "owner" and self._ok(self._cookie_token()):
+            ck = self._cookie_token()
+            renew = {"Set-Cookie": f"{COOKIE}={ck}; Path=/; HttpOnly; SameSite=Strict; Max-Age={self._owner_cookie_age()}" if self._local() else f"{COOKIE}={ck}; Path=/; HttpOnly; SameSite=Lax; Max-Age={self._owner_cookie_age()}; Secure"}
         if url.path in ("/", "/index.html"):
             if not authed:
                 return self._send(401, LOCKED.encode(), "text/html; charset=utf-8")
             want_classic = (q.get("classic") or [""])[0] == "1"
             if owner_preview:                                # W63 E2: the owner's own page in preview mode (see _page)
-                return self._page(tok, "owner", v2=True, edition_lock=ed_lock, preview=True)
-            return self._page(tok, role, v2=(not want_classic), edition_lock=ed_lock)
+                return self._page(tok, "owner", renew, v2=True, edition_lock=ed_lock, preview=True)
+            return self._page(tok, role, renew, v2=(not want_classic), edition_lock=ed_lock)
         if url.path in ("/v2", "/v2/", "/v2/index.html"):      # alias to the same unified APEX Terminal
             if not authed:
                 return self._send(401, LOCKED.encode(), "text/html; charset=utf-8")
             if owner_preview:
-                return self._page(tok, "owner", v2=True, edition_lock=ed_lock, preview=True)
-            return self._page(tok, role, v2=True, edition_lock=ed_lock)
+                return self._page(tok, "owner", renew, v2=True, edition_lock=ed_lock, preview=True)
+            return self._page(tok, role, renew, v2=True, edition_lock=ed_lock)
         if url.path.startswith("/v2/"):                      # its script, style and bundled fonts, and nothing else in that folder
             p = (STATIC / "v2" / url.path[len("/v2/"):]).resolve()
             # .woff2 (2026-11-21): the type faces ship with the page (static/v2/fonts), since Inter and JetBrains Mono are not installed on
@@ -1185,11 +1201,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, b"not found", "text/plain")
             ctype = V2_TYPES[p.suffix]
             return self._send(200, p.read_bytes(), ctype, cache="public, max-age=31536000, immutable" if "v" in q else "no-cache")
-        if url.path == "/manifest.webmanifest":              # makes the page installable; opened from the home screen it carries its own link
+        if url.path == "/manifest.webmanifest":              # makes the page installable
             start_q = (q.get("start") or [""])[0]
             start_v2 = (start_q == "v2") or (not self._local() and start_q != "classic")
             base = "/v2/" if start_v2 else "/"
-            start = f"{base}?t={tok}" if authed else base
+            # W63 E8: never the token. A start_url with ?t= puts the owner's link in the installed app's settings, the browser history and
+            # every launch's address; the installed app opens on the cookie instead (Android shares the browser's; iOS 17+ copies Safari's
+            # cookies at Add to Home Screen). If that cookie has expired, opening the link once signs the app back in.
+            start = base
             man = {"name": "APEX Terminal", "short_name": "APEX", "start_url": start, "scope": "/", "display": "standalone",
                    "background_color": "#060706", "theme_color": "#060706",
                    "icons": [{"src": "/static/icons/apex-four-vane-192.png", "sizes": "192x192", "type": "image/png"},
@@ -1336,6 +1355,8 @@ class Handler(BaseHTTPRequestHandler):
                         res = A2.cockpit(D.ROOT, role=hrole, total_system_wait_s=1.5)
                     except TypeError:
                         res = A2.cockpit(D.ROOT, role=hrole)
+                elif url.path == "/api/controls":            # W63 E7: read only; job log paths and pids for the owner only
+                    res = C.catalog(role=hrole)
                 else:
                     res = fn(q)
                 if terminal and url.path == "/api/apex2" and isinstance(res, dict) and _rate_map(res) is None:
@@ -1466,6 +1487,9 @@ class Handler(BaseHTTPRequestHandler):
         seat = {"id": res.get("id"), "name": res.get("name"), "role": res.get("role", "viewer"), "edition": res.get("edition")}
         C.audit({"action": "viewer.add", **seat, "ok": True, "client": self._who()})
         return self._json(200, {"ok": True, **seat})
+
+    def _owner_cookie_age(self) -> int:
+        return OWNER_COOKIE_MAX_AGE_S if self._local() else OWNER_COOKIE_REMOTE_MAX_AGE_S
 
     def _page(self, tok: str, role: str, extra: dict = None, v2: bool = False, edition_lock: str = None, preview: bool = False):
         """The app page for this token. preview (W63 E2): an owner asking for the investor preview (?preview=investor, or a team link

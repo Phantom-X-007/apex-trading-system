@@ -162,7 +162,9 @@ def test_job_hygiene_reaps_old_running_records_and_fixes_eta(tmp_path, monkeypat
     monkeypatch.setattr(C, "_REAPED_JOB_FILES", set())
     monkeypatch.setattr(C, "_alive", lambda pid: False)
 
-    C.jobs_state()
+    assert all(j["last"] is None or j["last"]["status"] == "done" for j in C.jobs_state("owner"))   # derived on read...
+    assert all(json.loads(p.read_text(encoding="utf-8"))["status"] == "running" for p in (old1, old2, newest))  # ...not written (W63 E7)
+    C.reap_job_files()                                                     # the owner's job.run writes it down
     for p in (old1, old2, newest):
         assert json.loads(p.read_text(encoding="utf-8"))["status"] == "done"
 
