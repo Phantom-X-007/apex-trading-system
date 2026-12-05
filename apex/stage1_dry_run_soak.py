@@ -22,6 +22,11 @@ Subcommands::
 
 Exit codes: 0 PASS / PASS_WITH_WARNINGS, 1 FAIL / INCOMPLETE, 2 refused (armed, halted, coverage, usage).
 
+Full window (W65, audit R-004): a real or attach run is always judged against the full 24h ``Thresholds()``; a shorter
+``--duration-s`` reads INCOMPLETE. Only ``--fake-fleet`` may scale, and its report says HARNESS_SELF_TEST_NOT_A_SOAK.
+``merge`` never counts a window under 86 400 s. A sleeve whose own pre-send gate accepted 0 plans while it had candidates
+FAILS (R-117); zero opportunities and negative simulated net profit are WARNs, never a clean PASS.
+
 DISARMED contract (any breach refuses the run before anything starts, or aborts it mid-soak):
   * no environment variable named ``*_ARMED`` / ``*_ALLOW_LIVE`` / ``*_OPT_IN`` (this covers ``*_TRANSPORT_ARMED`` and
     ``APEX_MT5_ALLOW_LIVE``), nor one of the explicitly listed arming gates that the pattern misses (``ARM_ENV_EXPLICIT``:
@@ -83,7 +88,7 @@ SOAK_METRICS_SCHEMA = "apex.soak_metrics.v1"  # per-bot block (W61 B10 #534), se
 # Every soakMetrics schema this reader understands. v2 is accepted ahead of time: the cumulative fields read here are the
 # same in both, so a Lane B bump never silently drops a sleeve back to snapshot metrics.
 SOAK_METRICS_SCHEMAS: Tuple[str, ...] = ("apex.soak_metrics.v1", "apex.soak_metrics.v2")
-VERSION = "w62d3.1"
+VERSION = "w65.1"
 
 # meme_jito_bot main-loop heartbeat (W61 B10): the loop refreshes `heartbeat_ms` (= its last iteration, PC ms) in
 # keeper_status.json every MEME_HEARTBEAT_CADENCE_S. Liveness is judged HERE, on this host's clock, as
@@ -211,10 +216,18 @@ class Thresholds:
     min_free_disk_bytes: int = 1 << 30
 
     def scaled(self, duration_s: int) -> "Thresholds":
+        """Harness self-test only (--fake-fleet): a real run is always judged against the full 24h window."""
         return replace(self, min_duration_s=int(duration_s))
 
     def as_dict(self) -> Dict[str, Any]:
         return {k: (str(v) if isinstance(v, Decimal) else v) for k, v in asdict(self).items()}
+
+
+# W65 (audit R-004 / FLEET-1 / ALARM-5): the one window that counts as a soak. Shorter real runs read INCOMPLETE, a fake
+# fleet may scale but its report is labelled HARNESS_SELF_TEST_NOT_A_SOAK, and merge never counts either as soaked.
+SOAK_MIN_DURATION_S = 86_400
+EVIDENCE_SOAK, EVIDENCE_SHORT, EVIDENCE_SELF_TEST = ("FULL_24H_WINDOW", "SHORT_WINDOW_NOT_A_SOAK",
+                                                     "HARNESS_SELF_TEST_NOT_A_SOAK")
 
 
 # --------------------------------------------------------------------------------------------------- small helpers
@@ -333,6 +346,33 @@ SECRET_ENV_RE = re.compile(
     r"(PRIVATE_?KEY|SECRET|MNEMONIC|SEED_?PHRASE|KEYPAIR|PASSWORD|PASSPHRASE|API_?KEY|AUTH_?TOKEN|BOT_TOKEN|"
     r"_TOKEN$|SIGNER_KEY|DEPLOYER_KEY|OPERATOR_KEY|SOLVER_KEY|^TELEGRAM_)", re.IGNORECASE)
 STRIP_SELECTION_ENV = ("APEX_FLEET_ONLY", "APEX_FLEET_PROFILE")
+# Variables that name a key FILE (SUI_KEY_FILE, SOL_KEYPAIR_PATH, ...). The soak needs no key: such a variable must be
+# unset or name a path that does not exist. Checked by name and existence only; the file is never opened or printed.
+KEY_FILE_ENV_RE = re.compile(r"(?:KEY_?FILE|KEYPAIR_?(?:PATH|FILE)|KEY_?PATH|KEYSTORE(?:_?(?:PATH|FILE))?)$",
+                             re.IGNORECASE)
+# Go-live state of a checkout: a soak never writes its run folder (or, outside a SOAK_ROOT checkout, its state) there.
+GO_LIVE_STATE_DIRS = ("state/paper", "state/mainnet", "state/testnet")
+
+
+def key_file_env_present(env: Mapping[str, str]) -> List[str]:
+    """Names (never values) of key-file variables whose path exists. Existence only; an unreadable path counts."""
+    out = []
+    for k, v in env.items():
+        val = str(v).strip()
+        if not val or not KEY_FILE_ENV_RE.search(k):
+            continue
+        try:
+            exists = os.path.lexists(os.path.expanduser(val))
+        except (OSError, ValueError):
+            exists = True  # fail closed
+        if exists:
+            out.append(k)
+    return sorted(out)
+
+
+def run_dir_problems(root: Path, run_dir: Path) -> List[str]:
+    """Refusals for a run folder inside the checkout's go-live state (N-005)."""
+    return [f"RUN_DIR_IN_GO_LIVE_STATE:{d}" for d in GO_LIVE_STATE_DIRS if _same_or_inside(Path(run_dir), root / d)]
 
 
 def env_arming_violations(env: Mapping[str, str]) -> List[str]:
@@ -464,6 +504,8 @@ def state_root_problems(root: Path, state_root: Path, plan: str, supervisor: str
     and its root is an isolated folder under the run dir (CLI), so nothing it writes can reach go-live."""
     if supervisor == "fake":
         return []
+    if any(_same_or_inside(state_root, root / d) for d in GO_LIVE_STATE_DIRS[1:]):
+        return ["STATE_ROOT_IS_GO_LIVE_STATE"]       # state/mainnet, state/testnet: never, SOAK_ROOT or not
     live = live_paper_root(root)
     if _same_or_inside(state_root, live):
         if not (live / SOAK_ROOT_MARKER).is_file():
@@ -499,7 +541,7 @@ def build_child_env(env: Mapping[str, str]) -> Tuple[Dict[str, str], Dict[str, L
             child[k] = "0"
             forced.append(k)
             continue
-        if SECRET_ENV_RE.search(ku):
+        if SECRET_ENV_RE.search(ku) or KEY_FILE_ENV_RE.search(ku):
             stripped_secrets.append(k)
             continue
         child[k] = v
@@ -616,6 +658,12 @@ def preflight(root: Path, plan: str, env: Mapping[str, str], *, require_build: b
         refusals.append(f"SLEEVE_HALT:{sid}")
     checks.append(_check("sleeve_halt_files", FAIL if halted else PASS,
                          ("HALT present: " + ", ".join(halted)) if halted else "no sleeve HALT file", True))
+    key_files = key_file_env_present(env)
+    refusals.extend(f"KEY_FILE_PRESENT:{k}" for k in key_files)
+    checks.append(_check("key_files_absent", FAIL if key_files else PASS,
+                         (f"{len(key_files)} key-file variable(s) name an existing file (the soak needs no key; unset "
+                          f"them): {', '.join(key_files)}") if key_files else
+                         "no key-file variable names an existing file (checked by name and existence only)", True))
     secrets = sorted(k for k in env if SECRET_ENV_RE.search(k.upper()))
     checks.append(_check("secret_env", WARN if secrets else PASS,
                          (f"{len(secrets)} secret-named variable(s) in this shell will be withheld from the soak "
@@ -676,6 +724,8 @@ _GENERIC_PROFIT_KEYS = re.compile(r"^(?:best|total|top)?NetProfitUsd$|^(?:best|t
 _CUM_KEYS = ("cyclesTotal", "opportunitiesSeenTotal", "simulatedNetProfitUsdMicroTotal", "rpcCallsTotal",
              "rpcErrorsTotal", "errorsTotal")
 _MONOTONE_CUM_KEYS = frozenset(_CUM_KEYS) - {"simulatedNetProfitUsdMicroTotal"}  # profit may legitimately go down
+_EVALUATED_KEYS = frozenset({"evaluatedCount", "plannedCount"})
+_ACCEPTED_KEYS = frozenset({"acceptedCount"})
 _LATENCY_KEYS = ("latencyMs", "latency_ms", "scanLatencyMs", "scan_latency_ms", "lastScanMs", "cycleMs", "cycle_ms")
 _HEARTBEAT_KEYS_MS = ("heartbeat_ms", "heartbeatMs", "updated_ms", "ts_ms", "timestampMs")
 _HEARTBEAT_KEYS_ISO = ("asOfUtc", "updatedUtc")
@@ -727,7 +777,8 @@ def extract_metrics(sleeve: Sleeve, obj: Any) -> Dict[str, Any]:
     counters start again from 0) from a counter that went down.
     """
     m: Dict[str, Any] = {"source": "none", "opportunities": None, "sim_profit_usd": None, "latency_ms": None,
-                         "error": None, "rpc_ok": None, "live_flag": None, "cumulative": None}
+                         "error": None, "rpc_ok": None, "live_flag": None, "cumulative": None,
+                         "candidates_evaluated": None, "plans_accepted": None}
     if not isinstance(obj, Mapping):
         return m
     for k in ("liveArmed", "live_armed", "liveOrderCapable"):
@@ -779,6 +830,11 @@ def extract_metrics(sleeve: Sleeve, obj: Any) -> Dict[str, Any]:
                 if d is not None and d >= 0:
                     m["latency_ms"] = d
                     break
+    # pre-send plan gate counts of this cycle (evaluatedCount / plannedCount, acceptedCount in the bots' gate blocks)
+    ev = _walk_numeric(obj, lambda k: k in _EVALUATED_KEYS)
+    acc = _walk_numeric(obj, lambda k: k in _ACCEPTED_KEYS)
+    m["candidates_evaluated"] = int(sum(ev)) if ev else None
+    m["plans_accepted"] = int(sum(acc)) if acc else None
     err = None
     for p in sleeve.error_paths:
         v = _dget(obj, p)
@@ -854,6 +910,8 @@ def take_sample(root: Path, plan: str, seq: int, now_ms: int, thresholds: Thresh
             "latency_ms": None if met["latency_ms"] is None else str(met["latency_ms"]),
             "error": met["error"],
             "cumulative": met["cumulative"],
+            "candidates_evaluated": met["candidates_evaluated"],
+            "plans_accepted": met["plans_accepted"],
             "last_exit": _red(b.get("last_exit"), 120),
             # supervisor running totals (W61 B10 PR2, #536); None on a supervisor that does not publish them yet
             "cumulative_uptime_ms": _int_or_none(b.get("cumulative_uptime_ms")),
@@ -1061,6 +1119,30 @@ def evaluate_sleeve(sid: str, samples: Sequence[Mapping[str, Any]], window_s: in
     gates.append(_gate("opportunity_visibility", PASS if seen_any else WARN,
                        max(opps) if opps else (cumulative or {}).get("opportunitiesSeenTotal"), "> 0",
                        "" if seen_any else "NO_OPPORTUNITIES_OBSERVED (quiet market or missing telemetry)"))
+    # Arming rule (audit R-117 / FLEET-1): a bot that saw something to act on but whose own pre-send gate accepted 0
+    # plans over the window would never send once armed -> FAIL. "0 evaluated" (quiet or dead scanner) stays a WARN,
+    # distinct from "N evaluated, 0 accepted"; a sleeve that publishes no gate counts can never read a clean PASS.
+    evals = [r["candidates_evaluated"] for r in present if isinstance(r.get("candidates_evaluated"), int)]
+    accs = [r["plans_accepted"] for r in present if isinstance(r.get("plans_accepted"), int)]
+    evaluated, accepted = (sum(evals) if evals else None), (sum(accs) if accs else None)
+    if evaluated is None and accepted is None:
+        st, note = WARN, "ACCEPTED_PLANS_UNMEASURED (no evaluatedCount / acceptedCount in the status)"
+    elif (accepted or 0) > 0:
+        st, note = PASS, ""
+    elif (evaluated or 0) > 0 or seen_any:
+        st, note = FAIL, (f"ZERO_ACCEPTED_PLANS: {evaluated or 0} candidates evaluated, opportunities seen "
+                          f"{'yes' if seen_any else 'no'}, 0 accepted: armed, this bot would never send")
+    else:
+        st, note = WARN, "0 evaluated, 0 accepted (quiet market or dead scanner)"
+    gates.append(_gate("accepted_plans", st, {"evaluated": evaluated, "accepted": accepted}, "> 0 accepted", note))
+    cum_profit = (cumulative or {}).get("simulatedNetProfitUsdMicroTotal")
+    net = (Decimal(cum_profit) / Decimal(1_000_000)) if cum_profit is not None else (max(profits) if profits else None)
+    if net is None:
+        gates.append(_gate("sim_net_profit", NA, None, ">= 0", "sleeve publishes no simulated profit"))
+    else:
+        src = "cumulative" if cum_profit is not None else "peak snapshot"
+        gates.append(_gate("sim_net_profit", WARN if net < 0 else PASS, str(net), ">= 0",
+                           f"NEGATIVE_SIMULATED_NET_PROFIT ({src}, upper bound)" if net < 0 else src))
     coverage = _ratio(n * interval_s, max(window_s, 1)) if window_s else Decimal(1)
     gates.append(_gate("monitor_coverage", PASS if coverage >= t.min_monitor_coverage else WARN,
                        str(min(coverage, Decimal(1))), str(t.min_monitor_coverage), "samples x interval / window"))
@@ -1084,6 +1166,9 @@ def evaluate_sleeve(sid: str, samples: Sequence[Mapping[str, Any]], window_s: in
         "sim_profit_usd_mean_snapshot": str((sum(profits, Decimal(0)) / len(profits)).quantize(Decimal("0.000001")))
         if profits else None,
         "cumulative_delta": cumulative,
+        "candidates_evaluated_sampled": evaluated,  # per-cycle gate counts summed over the samples (sampled, not total)
+        "plans_accepted_sampled": accepted,
+        "candidate_samples": sum(1 for e in evals if e > 0),
         "bot_counter_restarts": bot_counter_restarts,
         "latency_p50_ms": None if p50 is None else str(p50),
         "latency_p95_ms": None if p95 is None else str(p95),
@@ -1104,7 +1189,9 @@ def evaluate_sleeve(sid: str, samples: Sequence[Mapping[str, Any]], window_s: in
 
 def evaluate(samples: Sequence[Mapping[str, Any]], plan: str, *, interval_s: int, thresholds: Thresholds,
              meta: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-    t = thresholds
+    self_test = bool((meta or {}).get("fake_fleet"))
+    t = thresholds if self_test else replace(thresholds, min_duration_s=max(thresholds.min_duration_s,
+                                                                            SOAK_MIN_DURATION_S))
     window_s = 0
     if len(samples) >= 2:
         window_s = int((samples[-1]["t_ms"] - samples[0]["t_ms"]) / 1000)
@@ -1133,7 +1220,10 @@ def evaluate(samples: Sequence[Mapping[str, Any]], plan: str, *, interval_s: int
         overall = V_WARN
     else:
         overall = V_PASS
+    evidence = EVIDENCE_SELF_TEST if self_test else (EVIDENCE_SOAK if window_s >= SOAK_MIN_DURATION_S else EVIDENCE_SHORT)
     return {
+        "soak_evidence": evidence,
+        "counts_as_soak": evidence == EVIDENCE_SOAK and overall in (V_PASS, V_WARN),
         "schema": REPORT_SCHEMA, "version": VERSION, "execution_mode": EXECUTION_MODE, "plan": plan,
         "profile": PLANS[plan]["profile"], "host": PLANS[plan]["host"], "clock": "pc_ms",
         "started_utc": _iso(samples[0]["t_ms"]) if samples else None,
@@ -1145,9 +1235,18 @@ def evaluate(samples: Sequence[Mapping[str, Any]], plan: str, *, interval_s: int
     }
 
 
+def _dash(v: Any) -> str:
+    return "-" if v is None else str(v)
+
+
 def render_markdown(report: Mapping[str, Any]) -> str:
+    evidence = report.get("soak_evidence") or EVIDENCE_SHORT
+    banner = {EVIDENCE_SELF_TEST: "**HARNESS SELF-TEST — NOT A SOAK** (fake fleet, thresholds scaled to the requested "
+                                  "window): never evidence for arming.",
+              EVIDENCE_SHORT: f"**NOT A SOAK**: window under {SOAK_MIN_DURATION_S} s; never evidence for arming."}
     lines = [f"# Stage 1 dry-run soak — {report['plan']} (`{report['profile']}`)", "",
-             f"- Verdict: **{report['verdict']}**",
+             *([banner[evidence], ""] if evidence in banner else []),
+             f"- Verdict: **{report['verdict']}** (evidence: {evidence})",
              f"- Window: {report['window_s']} s ({report['started_utc']} → {report['ended_utc']}), "
              f"{report['samples']} samples every {report['interval_s']} s, required {report['thresholds']['min_duration_s']} s",
              f"- Fake fleet: {bool((report.get('meta') or {}).get('fake_fleet'))}; attach: "
@@ -1155,8 +1254,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
              "| Plan gate | Status | Measured | Threshold |", "|---|---|---|---|"]
     for g in report["plan_gates"]:
         lines.append(f"| {g['gate']} | {g['status']} | {json.dumps(g['measured'])} | {json.dumps(g['threshold'])} |")
-    lines += ["", "| Sleeve | Lane | Verdict | Uptime | Restarts | RPC err | p95 ms | Opp peak | "
-              "Sim profit USD (upper bound) | Failing / warning gates |", "|---|---|---|---|---|---|---|---|---|---|"]
+    lines += ["", "| Sleeve | Lane | Verdict | Uptime | Restarts | RPC err | p95 ms | Opp peak | Evaluated / accepted | "
+              "Sim profit USD (upper bound) | Failing / warning gates |", "|---|---|---|---|---|---|---|---|---|---|---|"]
     for sid, s in report["sleeves"].items():
         g = {x["gate"]: x for x in s.get("gates", [])}
         flagged = ", ".join(f"{x['gate']}={x['status']}" for x in s.get("gates", []) if x["status"] not in (PASS, NA))
@@ -1177,6 +1276,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             f"| {sid} | {s['lane']} | **{s['verdict']}** | {(g.get('uptime') or {}).get('measured', '-')} | "
             f"{restarts_cell} | {(g.get('rpc_errors') or {}).get('measured', '-')} | "
             f"{m.get('latency_p95_ms') or '-'} | {'-' if opp is None else opp} | "
+            f"{_dash(m.get('candidates_evaluated_sampled'))} / {_dash(m.get('plans_accepted_sampled'))} | "
             f"{prof or '-'} | {flagged or '-'} |")
     lines += ["", "Opportunity / profit columns: peak per-sample snapshot of the bot's own status file, or `sum` = "
               "cumulative increase over the window (restart-aware) when the bot publishes the soakMetrics block. "
@@ -1251,7 +1351,8 @@ class FakeFleetLauncher:
     ``armed_at_poll`` int (supervisor reports fleet_live_armed), ``latency_ms`` {sid: ms}, ``quiet`` [sid],
     ``deadman`` {sid: every_n_polls} (a deadman stop + restart), ``hung_loop`` {sid: from_poll} (the loop heartbeat
     freezes while the writer keeps writing), ``legacy_supervisor`` bool (no #536 running totals), ``soak_schema`` str,
-    ``bot_restart_at_poll`` int (soakMetrics counters restart from 0 with a new sinceMs).
+    ``bot_restart_at_poll`` int (soakMetrics counters restart from 0 with a new sinceMs), ``refuse_all`` [sid] (the
+    bot's own pre-send gate evaluates plans but accepts none).
     """
 
     kind = "fake"
@@ -1329,6 +1430,9 @@ class FakeFleetLauncher:
                                          "scanLatencyMs": {"p50": lat // 2, "p95": lat}}
             else:
                 status["engines"] = {"x": {"executableCount": opp, "bestNetProfitUsd": f"{opp * 3.75:.2f}"}}
+            refuse_all = sid in (self.sc.get("refuse_all") or [])  # the bot's own gate refuses every plan (R-117)
+            status["planGate"] = {"evaluatedCount": 0 if quiet else 1 + opp,
+                                  "acceptedCount": 0 if quiet or refuse_all else opp}
             if not sl.heartbeat:
                 status.pop("heartbeat_ms")
             if sl.loop_heartbeat_max_age_s is not None:  # meme: stamp = last loop iteration, v2 block (no alive flag)
@@ -1384,6 +1488,12 @@ def run_soak(cfg: RunConfig, *, env: Mapping[str, str], launcher: Any,
     clock_ms = clock_ms or _now_ms
     sleep = sleep or time.sleep
     run_dir = cfg.run_dir
+    rd_problems = run_dir_problems(cfg.root, run_dir)
+    if rd_problems:  # refused before anything is written
+        say(f"REFUSED: {', '.join(rd_problems)}")
+        return EXIT_REFUSED, {"schema": REPORT_SCHEMA, "verdict": "REFUSED", "refusals": rd_problems}
+    # Only the harness self-test may scale the window; a real run is judged against the full 24h (evaluate enforces it).
+    thresholds = cfg.thresholds.scaled(cfg.duration_s) if cfg.fake_fleet else cfg.thresholds
     run_dir.mkdir(parents=True, exist_ok=True)
     kind = "fake" if cfg.fake_fleet else ("attach" if cfg.attach else getattr(launcher, "kind", "real"))
     pf_kw: Dict[str, Any] = {"state_root": cfg.state_root, "supervisor": kind}
@@ -1453,12 +1563,12 @@ def run_soak(cfg: RunConfig, *, env: Mapping[str, str], launcher: Any,
                 break
             if seq % 20 == 0:
                 interim = evaluate(samples, cfg.plan, interval_s=cfg.interval_s,
-                                   thresholds=cfg.thresholds.scaled(cfg.duration_s), meta=meta)
+                                   thresholds=thresholds, meta=meta)
                 _write_reports(run_dir, interim)
             sleep(max(0.0, min(cfg.interval_s, (deadline - clock_ms()) / 1000)))
     finally:
         launcher.stop()
-    report = evaluate(samples, cfg.plan, interval_s=cfg.interval_s, thresholds=cfg.thresholds.scaled(cfg.duration_s),
+    report = evaluate(samples, cfg.plan, interval_s=cfg.interval_s, thresholds=thresholds,
                       meta=meta)
     _write_reports(run_dir, report)
     say(f"verdict {report['verdict']} -> {run_dir / 'report.json'}")
@@ -1472,22 +1582,26 @@ def merge_reports(reports: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     for rep in sorted(reports, key=lambda r: r.get("ended_utc") or ""):
         if rep.get("schema") != REPORT_SCHEMA or "sleeves" not in rep:
             continue
+        fake = bool((rep.get("meta") or {}).get("fake_fleet")) or rep.get("soak_evidence") == EVIDENCE_SELF_TEST
+        window = _int_or_none(rep.get("window_s")) or 0
         for sid, s in rep["sleeves"].items():
             best[sid] = {"verdict": s["verdict"], "plan": rep["plan"], "ended_utc": rep.get("ended_utc"),
-                         "window_s": rep.get("window_s"), "fake_fleet": bool((rep.get("meta") or {}).get("fake_fleet"))}
-    matrix = {sid: best.get(sid, {"verdict": V_NOT_SOAKED}) for sid in SLEEVE_BY_ID}
+                         "window_s": rep.get("window_s"), "fake_fleet": fake,
+                         # a window under 24h is never soaked, whatever verdict its (possibly scaled) report carries
+                         "soaked": not fake and window >= SOAK_MIN_DURATION_S}
+    matrix = {sid: best.get(sid, {"verdict": V_NOT_SOAKED, "soaked": False}) for sid in SLEEVE_BY_ID}
     ok = {V_PASS, V_WARN}
     paths = {}
     for name, sids in ARMING_PATHS.items():
-        missing = [s for s in sids if matrix[s]["verdict"] not in ok]
+        missing = [s for s in sids if matrix[s]["verdict"] not in ok or not matrix[s]["soaked"]]
         fake = any(matrix[s].get("fake_fleet") for s in sids)
         paths[name] = {"ready_for_owner_arming_review": not missing and not fake, "blocking_sleeves": missing,
                        "fake_fleet_evidence": fake}
-    complete = all(v["verdict"] in ok and not v.get("fake_fleet") for v in matrix.values())
+    complete = all(v["verdict"] in ok and v["soaked"] for v in matrix.values())
     return {"schema": MATRIX_SCHEMA, "version": VERSION, "sleeves": matrix, "arming_paths": paths,
             "stage1_all_14_soaked": complete,
             "note": "A PASS is evidence for the owner's arming review, never an arming action. Fake-fleet runs "
-                    "never count."}
+                    f"and windows under {SOAK_MIN_DURATION_S} s never count."}
 
 
 # --------------------------------------------------------------------------------------------------- CLI
@@ -1543,6 +1657,10 @@ def main(argv: Optional[Sequence[str]] = None, env: Optional[Mapping[str, str]] 
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         root = Path(args.root).resolve()
         run_dir = Path(args.resume or args.run_dir or root / "state" / "soak" / "stage1" / f"{args.plan}_{stamp}")
+        rd_problems = run_dir_problems(root, run_dir)  # against the real checkout, before a fake root replaces it
+        if rd_problems:
+            print("REFUSED: " + ", ".join(rd_problems), file=sys.stderr)
+            return EXIT_REFUSED
         overrides: Dict[str, Any] = {}
         if args.fake_fleet:
             root = run_dir / "fake_root"
@@ -1585,7 +1703,8 @@ def main(argv: Optional[Sequence[str]] = None, env: Optional[Mapping[str, str]] 
             print("no samples / plan in run dir", file=sys.stderr)
             return EXIT_REFUSED
         rep = evaluate(samples, plan, interval_s=int(meta.get("interval_s", 30)),
-                       thresholds=Thresholds().scaled(int(meta.get("duration_s", 86_400))), meta=meta)
+                       thresholds=(Thresholds().scaled(int(meta.get("duration_s", SOAK_MIN_DURATION_S)))
+                                   if meta.get("fake_fleet") else Thresholds()), meta=meta)
         _write_reports(run_dir, rep)
         print(render_markdown(rep))
         return EXIT_OK if rep["verdict"] in (V_PASS, V_WARN) else EXIT_FAILED
