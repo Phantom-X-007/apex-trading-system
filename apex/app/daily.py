@@ -37,11 +37,35 @@ def _total(w: dict):
     return w.get("total_pnl") if w.get("total_pnl") is not None else w.get("net_realized")
 
 
+def _split(problems) -> tuple:
+    """(real-money problems, the others): hl_status.money_first (audit R-063). If that cannot be had, none counts as money and the
+    summary reads as before."""
+    ps = [str(p) for p in (problems or [])]
+    try:
+        from apex.hl_status import money_first
+        return money_first(ps)
+    except Exception:
+        return [], ps
+
+
+def _problem_lines(problems) -> tuple:
+    """(real-money lines, other lines). Real-money problems every one and in their own words (as stored, up to 300 characters); the
+    others as before: the first 3, 140 characters each, then "..."."""
+    money, other = _split(problems)
+    head = ([f"REAL MONEY still open ({len(money)}):"] + ["! " + p for p in money]) if money else []
+    tail = []
+    if other:                                        # the hourly alert tells a problem once: this is its daily reminder while it lasts (lane E1)
+        tail.append(f"{'Also still open' if money else 'Still open'} ({len(other)}): " + " | ".join(p[:140] for p in other[:3])
+                    + (" | ..." if len(other) > 3 else ""))
+    return head, tail
+
+
 def text(desk: dict, notices: Optional[list] = None, problems: Optional[list] = None) -> str:
     A = desk["mainnet"] if desk.get("active") == "mainnet" else desk["live"]
     tag = "REAL MONEY" if desk.get("active") == "mainnet" else "testnet"
-    if not A.get("ok"):
-        return f"APEX daily ({tag}): the account could not be read: {A.get('error')}. Check the Control Center."
+    if not A.get("ok"):                               # the open problems still go out: an unreadable account must not hide them
+        return "\n".join([f"APEX daily ({tag}): the account could not be read: {A.get('error')}. Check the Control Center."]
+                         + [x for part in _problem_lines(problems) for x in part])
     d1, tr = (A.get("windows") or {}).get("1d") or {}, (A.get("windows") or {}).get("track") or {}
     wr = lambda w: f"{round(100 * w['win_rate'])}% of {w['closed']}" if w.get("win_rate") is not None else f"0 of {w.get('closed', 0)}"
     part = lambda w: f"P&L {_m(_total(w))}" + (f" (realized {_m(w.get('net_realized'))})" if w.get("total_pnl") is not None else " realized")
@@ -52,6 +76,8 @@ def text(desk: dict, notices: Optional[list] = None, problems: Optional[list] = 
     since = f"Since the reset, {_stamp(A.get('track_since'))}" if reset else f"Since {_stamp(A.get('track_since'), clock=False)}"
     eq = A.get("equity")
     lines = [f"APEX daily · {tag} · equity " + (f"${eq:,.2f}" if isinstance(eq, (int, float)) and eq else "– (the balance could not be read)")]
+    money_lines, other_lines = _problem_lines(problems)
+    lines += money_lines                                 # real money right under the heading (audit R-063)
     if not d1.get("from_reset"):                         # the 24 hours began after the count did: a period of its own
         lines.append(f"Last 24 h: {part(d1)}, {wr(d1)} won")
     F = desk.get("full") or {}
@@ -84,8 +110,7 @@ def text(desk: dict, notices: Optional[list] = None, problems: Optional[list] = 
         lines.append(f"Best paper book: {best['book']} {_m((s.get('realized') or 0) + (best.get('upnl') or 0))}")
     for n in (notices or [])[:3]:
         lines.append("• " + n.get("text", ""))
-    if problems:                                     # the hourly alert tells a problem once: this is its daily reminder while it lasts (lane E1)
-        lines.append(f"Still open ({len(problems)}): " + " | ".join(str(p)[:140] for p in problems[:3]) + (" | ..." if len(problems) > 3 else ""))
+    lines += other_lines                                 # the others where they always were
     return "\n".join(lines)
 
 
