@@ -568,16 +568,24 @@ def require_testnet_gate(env: Mapping[str, str] = os.environ) -> bool:
     return str(env.get(REQUIRE_TESTNET_ENV, "")).strip().lower() in ("1", "true", "yes", "on")
 
 
+LAUNCHER_UNREADABLE = "state/mainnet/run.ps1 could not be read"
+LAUNCHER_EMPTY = "state/mainnet/run.ps1 is empty: fill in your account address and API wallet key"
+# R-170 (audit 2026-12-05): a launcher read that fails (a Windows file lock, an antivirus scan) or finds the file emptied (an editor's
+# truncate-then-write save) is a passing state, not a broken identity: the running loop already holds the key in its environment. Soft:
+# the armed loop holds (nothing opens; a FLATTEN and the limits still close) and reads it again next pass. arm() still refuses on it.
+LAUNCHER_PASSING = (LAUNCHER_UNREADABLE, LAUNCHER_EMPTY)
+
+
 def _launcher_is_unfilled(path: Path) -> Optional[str]:
     """Non-secret reason if run.ps1 is still an unfilled template or empty; None if filled. Never prints or returns secret values."""
     try:
         raw = path.read_bytes()
     except OSError:
-        return "state/mainnet/run.ps1 could not be read"
+        return LAUNCHER_UNREADABLE
     enc = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
     text = raw.decode(enc, errors="ignore").replace("\r\n", "\n").replace("\r", "\n")
     if not text.strip():
-        return "state/mainnet/run.ps1 is empty: fill in your account address and API wallet key"
+        return LAUNCHER_EMPTY
     norm = text.encode("utf-8")
     for tpl in (Path("scripts/mainnet_run.ps1.template"), _LAUNCHER_TEMPLATE):
         try:
@@ -881,6 +889,32 @@ def _read_pool() -> ThreadPoolExecutor:
         return _READ_POOL[0]
 
 
+def _perp_state(st, where: str) -> Tuple[Decimal, Dict[str, float], Dict[str, dict]]:
+    """R-247 (audit 2026-12-05): the margin used and the positions of one clearinghouseState answer. totalMarginUsed, the assetPositions
+    list and every row's szi must be there: an answer missing any is a partial answer, raised, never read as a flat account."""
+    ms = st.get("marginSummary") if isinstance(st, dict) else None
+    if not isinstance(ms, dict):
+        raise RuntimeError(f"the {where}answer carried no marginSummary: a partial answer is not a flat account")
+    used_d = _finite_dec(ms.get("totalMarginUsed"), f"{where}marginSummary.totalMarginUsed")
+    rows = st.get("assetPositions")
+    if not isinstance(rows, list):
+        raise RuntimeError(f"the {where}answer carried no assetPositions list: a partial answer is not a flat account")
+    pos: Dict[str, float] = {}
+    liq: Dict[str, dict] = {}
+    for p in rows:
+        if not isinstance(p, dict) or not isinstance(p.get("position"), dict):
+            raise RuntimeError(f"malformed {where}assetPositions entry: {type(p).__name__}")
+        pinfo = p["position"]
+        coin = pinfo.get("coin")
+        q_d = _finite_dec(pinfo.get("szi"), f"{where}position[{coin}].szi")
+        if not isinstance(coin, str) or not coin:
+            raise RuntimeError(f"malformed {where}assetPositions entry: no coin")
+        if q_d != 0:
+            pos[coin] = _dec_to_float(q_d, f"{where}position[{coin}].szi")
+            _liq_of(pinfo, liq)
+    return used_d, pos, liq
+
+
 def account_read(address: str, post: Callable = INFO_POST) -> dict:
     """The mainnet account as anyone can read it: perp equity, positions, margin, its mode, spot USDC and its approved agents.
     With oms_switches.PARTIAL_ACCOUNT_READ on, a failed side read (the agents, the builder dex, the spot outside a unified account) is
@@ -910,16 +944,7 @@ def account_read(address: str, post: Callable = INFO_POST) -> dict:
         # Read as $0 this was a "funds" failure, which disarms with positions open (review, 2026-11-18). An answer without the figure is no answer.
         raise RuntimeError("the account's answer carried no accountValue: not reading an equity from it")
     equity_d = _finite_dec(ms["accountValue"], "marginSummary.accountValue")
-    used_d = _finite_dec(ms.get("totalMarginUsed"), "marginSummary.totalMarginUsed", allow_empty=True)
-    pos, liq = {}, {}
-    for p in st.get("assetPositions") or []:
-        if not isinstance(p, dict) or not isinstance(p.get("position") or {}, dict):
-            raise RuntimeError(f"malformed assetPositions entry: {type(p).__name__}")
-        pinfo = p.get("position") or {}
-        q_d = _finite_dec(pinfo.get("szi"), f"position[{pinfo.get('coin')}].szi", allow_empty=True)
-        if q_d != 0:
-            pos[pinfo["coin"]] = _dec_to_float(q_d, f"position[{pinfo.get('coin')}].szi")
-            _liq_of(pinfo, liq)
+    used_d, pos, liq = _perp_state(st, "")           # raised: readiness's "account" item is soft, so the armed loop holds (R-247)
     mode = str(got("mode")).strip('"')
     if partial and mode != UNIFIED:                  # outside a unified account the spot wallet is not in the equity: reported only
         spot = side("spot", None)
@@ -938,16 +963,16 @@ def account_read(address: str, post: Callable = INFO_POST) -> dict:
             raise RuntimeError(f"unified account: spot USDC {_dec_to_float(usdc_d, 'spot.USDC.total'):.2f} below the perp value {_dec_to_float(equity_d, 'marginSummary.accountValue'):.2f}; not reading an equity from it")
         equity_d = usdc_d
     # Positions on the builder dex are read whatever the mode, so one that is there is never invisible to the book or to the flat-start check.
-    bx = side("builder_dex", {}) or {}
-    for p in bx.get("assetPositions") or []:
-        if not isinstance(p, dict) or not isinstance(p.get("position") or {}, dict):
-            raise RuntimeError(f"malformed builder assetPositions entry: {type(p).__name__}")
-        pinfo = p.get("position") or {}
-        q_d = _finite_dec(pinfo.get("szi"), f"builder.position[{pinfo.get('coin')}].szi", allow_empty=True)
-        if q_d != 0:
-            pos[pinfo["coin"]] = _dec_to_float(q_d, f"builder.position[{pinfo.get('coin')}].szi")
-            _liq_of(pinfo, liq)
-    used_d += _finite_dec((bx.get("marginSummary") or {}).get("totalMarginUsed"), "builder.marginSummary.totalMarginUsed", allow_empty=True)
+    bx = side("builder_dex", None)
+    if partial and "builder_dex" not in unread and not isinstance(bx, dict):
+        # #660 review: no object at all (null, a list) is no answer from that dex: it is unread, so the main book still runs close-only
+        # with the builder stops left resting, instead of the whole loop holding. An object missing fields still raises below (R-247).
+        unread.append("builder_dex")
+    if "builder_dex" not in unread:                  # an answer that came is read in full, or raised (R-247), as a NaN in it always was
+        b_used, b_pos, b_liq = _perp_state(bx, "builder ")
+        used_d += b_used
+        pos.update(b_pos)
+        liq.update(b_liq)
     if mode == UNIFIED:                              # the margin posted from the one USDC balance, as the exchange holds it (hold 37,954 of
         hold_d = sum(
             (_finite_dec(b.get("hold"), "spot.USDC.hold", allow_empty=True) for b in (spot or {}).get("balances") or [] if isinstance(b, dict) and b.get("coin") == "USDC"),
@@ -1409,7 +1434,7 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = INFO_POST, cf
     items.append({**_item("separation", sep_ok, "Account kept apart from Intafaced's builder-fee address", sep_why),
                   **({"warn": True} if sep_warn else {})})
     key_ok, key_where = key_in_place(cfg)
-    items.append(_item("launcher", key_ok, "Key launcher in place", key_where))
+    items.append(_item("launcher", key_ok, "Key launcher in place", key_where, soft=key_where in LAUNCHER_PASSING))
     try:                                             # the PC clock against Hyperliquid's (hl_status.clock_lines, from the hourly tick's measure)
         from .. import hl_status as _hs
         c_lines, c_bad = _hs.clock_lines(CLOCK_HEALTH, now)
@@ -3141,8 +3166,10 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         why_short = "readiness failed: " + "; ".join(i["key"] for i in hard)
         why_label = "readiness failed: " + "; ".join(i["label"] for i in hard)
         policy = policy_keys((r.get("account") or {}).get("mode"))
-        identity_bad = any(i["key"] in ("address", "agent", "launcher", "agent_approved", "mode", "armed") and i["key"] not in policy
-                           for i in hard)
+        # R-170: while the book is being closed (FLATTEN or a trip) the launcher is not an identity line: the key is already in this
+        # process's environment and the signer is close-only here, so a deleted or unfilled run.ps1 never drops the closes.
+        identity = ("address", "agent", "agent_approved", "mode", "armed") + (() if closing_pre else ("launcher",))
+        identity_bad = any(i["key"] in identity and i["key"] not in policy for i in hard)
         policy_close = all(i["key"] in policy for i in hard)
         acct_h = r.get("account")
         # R-017 (audit 2026-12-05): any other failure that is not a broken identity (the owner set every share to 0, the funds, the
