@@ -55,6 +55,7 @@ class World:
         self.equity, self.pos = 5000.0, {}
         self.mids = {"BTC": "100000", "ETH": "3000", "HYPE": "40", "SOL": "150"}
         self.agents = [{"address": AGENT.lower(), "name": "apex"}]
+        self.subs = None                                # the account's subAccounts answer (R-047)
         self.fills, self.sent, self.half = [], [], False
         self.account_value = None                       # None: equity; "missing": no accountValue in the answer
         self.markets = {f"{c}/USDC:USDC": {"base": c, "swap": True, "quote": "USDC"} for c in coins}
@@ -82,6 +83,10 @@ class World:
             return Resp({"balances": []})
         if t == "extraAgents":
             return Resp(self.agents)
+        if t == "subAccounts":                          # R-047: null is the venue's answer for no sub-account; an Exception is raised
+            if isinstance(self.subs, Exception):
+                raise self.subs
+            return Resp(self.subs)
         if t == "allMids":
             return Resp(self.mids)
         if t == "metaAndAssetCtxs":

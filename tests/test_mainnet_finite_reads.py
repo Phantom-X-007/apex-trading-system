@@ -52,6 +52,8 @@ def _post_for(
             return _Resp(spot)
         if t == "extraAgents":
             return _Resp(agents)
+        if t == "subAccounts":                         # R-047: none
+            return _Resp(None)
         raise AssertionError(f"unexpected info call: {json}")
 
     return post

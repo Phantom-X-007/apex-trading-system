@@ -53,6 +53,8 @@ def fake_post(equity=1000.0, positions=None, mode="default", agents=(AGENT,), mi
             return Resp({"balances": []})
         if t == "extraAgents":
             return Resp([{"address": a, "name": "apex"} for a in agents])
+        if t == "subAccounts":                         # R-047: none
+            return Resp(None)
         if t == "allMids":
             return Resp(mids or {"BTC": "100000"})
         if t in ("userFillsByTime", "frontendOpenOrders"):         # no fills, no open orders: read each pass since the foreign-fill check
@@ -90,7 +92,7 @@ def test_readiness_reads_the_account_publicly_and_names_each_gap(monkeypatch):
     assert not r["ready"]
     assert items["within_cap"]["ok"]
     over = {i["key"]: i for i in M.readiness(NOW, fake_post(equity=6000.0), save=False)["items"]}["within_cap"]
-    assert not over["ok"] and "risk.json" in over["detail"]                         # taking money above the cap out reads as a loss
+    assert not over["ok"] and "transfer_adjust_usd" in over["detail"] and "reads as a loss" not in over["detail"]   # CEIL: TRANSFER_ADJUST
     r = M.readiness(NOW, fake_post(mode="portfolioMargin"), save=False)             # a mode nobody has measured: not accepted
     assert not {i["key"]: i for i in r["items"]}["mode"]["ok"]
     r = M.readiness(NOW, fake_post(mode="unifiedAccount"), save=False)              # unified with no spot dollars behind the perp value: unread
@@ -271,6 +273,8 @@ def test_a_unified_account_is_read_by_its_spot_dollars():
             return Resp({"balances": [{"coin": "USDC", "total": "5003.12", "hold": "379.5"}, {"coin": "HYPE", "total": "3"}]})
         if t == "extraAgents":
             return Resp([])
+        if t == "subAccounts":
+            return Resp(None)
         raise AssertionError(t)
     a = M.account_read(ADDR, post)
     assert a["equity"] == pytest.approx(5003.12) and a["mode"] == "unifiedAccount" and a["margin_used"] == 379.5   # what the exchange holds from the one balance
@@ -905,10 +909,13 @@ def test_the_limits_also_read_the_accounts_own_value_above_the_cap():
     assert why == "real account drawdown 41.7%" and st["tripped"] == why
 
 
-def test_the_readiness_list_says_a_withdrawal_counts_as_a_loss():
+@pytest.mark.parametrize("adjust", [True, False])
+def test_the_readiness_list_says_what_a_withdrawal_does_to_the_limits(monkeypatch, adjust):
+    """CEIL (audit 2026-12-05): with TRANSFER_ADJUST on a withdrawal moves the baselines and is not a loss; the reset by hand only without it."""
+    monkeypatch.setattr(sw, "TRANSFER_ADJUST", adjust)
     ready_cfg()
     item = next(i for i in M.readiness(NOW, fake_post(), save=False)["items"] if i["key"] == "limits")
-    assert "withdrawal" in item["detail"] and "risk.json" in item["detail"]
+    assert "withdrawal" in item["detail"] and ("risk.json" in item["detail"]) is (not adjust)
 
 
 def test_the_loop_tells_the_owner_of_a_trip_a_failed_order_an_unfinished_flatten_and_a_stuck_exit_once_each(monkeypatch):

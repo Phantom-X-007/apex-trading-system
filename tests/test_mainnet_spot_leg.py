@@ -275,6 +275,8 @@ def unified_post(usdc=5000.0, hype=0.0, perp=None, mids=None):
             return Resp({"balances": [{"coin": "USDC", "total": str(usdc), "hold": "0"}] + ([{"coin": "HYPE", "total": str(hype), "hold": "0"}] if hype else [])})
         if t == "extraAgents":
             return Resp([])
+        if t == "subAccounts":                         # R-047: none
+            return Resp(None)
         if t == "allMids":
             return Resp({} if json.get("dex") else (mids if mids is not None else {"HYPE": "40", "@107": "40"}))
         raise AssertionError(t)

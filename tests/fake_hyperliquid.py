@@ -333,6 +333,8 @@ class World:
             return n.acct(b["user"]).mode
         if t == "extraAgents":
             return [{"address": a, "name": "apex", "validUntil": 9999999999999} for a in n.acct(b["user"]).agents]
+        if t == "subAccounts":                         # R-047: null is Hyperliquid's answer for an account with no sub-account
+            return None
         if t == "userFillsByTime":
             ac = n.acct(b["user"])
             st = int(b.get("startTime") or 0)
