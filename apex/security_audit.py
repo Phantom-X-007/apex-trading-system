@@ -16,7 +16,8 @@ figure is not read as wider than it is):
    inline event handlers, javascript: URIs, eval/new Function/document.write, and a
    line-level heuristic for HTML sinks (innerHTML/outerHTML/insertAdjacentHTML) that
    interpolate a raw property read (``${d.x}``, ``+ d.x +`` or ``= d.x``) without
-   esc(). Reviewed-safe sinks are listed in REVIEWED_HTML_SINKS, each with a reason.
+   esc(). Reviewed-safe sinks are listed in REVIEWED_HTML_SINKS, each with a reason
+   and the exact number of sink lines it covers in that file (more or fewer fails).
    It is a heuristic: a sink fed by a local variable or a helper's return value is
    not traced; those helpers are expected to escape their own inputs.
 4. unsafe_python_calls - the .py files of UNSAFE_CALL_DIRS (apex/app, apex/desk,
@@ -334,34 +335,38 @@ HTML_SINK_RE = re.compile(r"\.(?:innerHTML|outerHTML)\s*\+?=(?!=)|\.insertAdjace
 RAW_PROPERTY_READ_RE = re.compile(
     r"""^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*|\[\d+\])+(?:\s*\|\|\s*(?:"[^"]*"|'[^']*'|``))?$"""
 )
-# Reviewed HTML sinks whose raw property read is safe, keyed by (file, expression). Every entry needs a reason; an entry whose reason is
-# empty is not honoured. A new sink reading data without esc() fails the audit until it is escaped or reviewed here.
-REVIEWED_HTML_SINKS: Dict[Tuple[str, str], str] = {
-    ("apex/app/static/app.js", "d.effect"):
-        "confirmDialog(): d comes from describe(), the page's own action table; its HTML is authored copy and every request "
-        "parameter it shows is esc()-wrapped there (dir, gear value).",
-    ("apex/app/static/v2/app.js", "d.effect"):
-        "confirmDialog(): d comes from describe(), the page's own action table; its HTML is authored copy and every request "
-        "parameter it shows is esc()-wrapped there (dir, gear value).",
-    ("apex/app/static/app.js", 'opts.empty || "No data yet."'):
-        "chart(): opts.empty is authored HTML passed by the page's own callers, never server data.",
-    ("apex/app/static/app.js", "h.s.color"):
-        "chart() hover dots: series colours come from the page's own palette constants, never server data.",
-    ("apex/app/static/app.js", "s.color"):
-        "chart() legend swatch: series colours come from the page's own palette constants; the series name is esc()-wrapped.",
-    ("apex/app/static/v2/app.js", "b.innerHTML"):
-        "command HUD refresh: copies markup between two nodes the page itself rendered (the fresh HUD built by its own escaping "
-        "renderer), so it adds nothing that was not already escaped.",
-    ("apex/app/static/v2/app.js", "res.html"):
-        "ApexIntelWorkbench render*ResultsHtml(): intel_workbench.js builds this HTML and esc()-wraps every data field itself.",
-    ("apex/app/static/v2/live.js", "x.cls"):
-        "drawHeat(): class list built from fixed strings and the computed tier/side flags, never server text.",
-    ("apex/app/static/v2/live.js", "x.href"):
-        "drawHeat(): '#/coin/' + encodeURIComponent(coin), so the coin cannot leave the attribute.",
-    ("apex/app/static/v2/live.js", "x.style"):
-        "drawHeat(): numbers formatted with toFixed() and a colour from heatFill(), never server text.",
-    ("apex/app/static/v2/live.js", "x.inner"):
-        "drawHeat(): tileInner() esc()-wraps the coin and formats every figure through fsusd()/fpct().",
+# Reviewed HTML sinks whose raw property read is safe, keyed by (file, expression) -> (count, reason). Every entry needs a reason; an
+# entry whose reason is empty, or whose count is not a positive int, is not honoured. A new sink reading data without esc() fails the
+# audit until it is escaped or reviewed here. W64: count pins how many sink lines in that file read that expression (comment lines not
+# counted), so a review covers those sinks only: one more is a violation (static_v2_xss.reviewed_sink_count_exceeded), and so is one
+# fewer while some remain (static_v2_xss.reviewed_sink_stale), because a pin left above the real count would let that many new sinks
+# in unreviewed. An entry with no sink left is caught by tests/test_security_audit_scope_w63.py, which pins the real tree exactly.
+REVIEWED_HTML_SINKS: Dict[Tuple[str, str], Tuple[int, str]] = {
+    ("apex/app/static/app.js", "d.effect"): (
+        1, "confirmDialog(): d comes from describe(), the page's own action table; its HTML is authored copy and every request "
+        "parameter it shows is esc()-wrapped there (dir, gear value)."),
+    ("apex/app/static/v2/app.js", "d.effect"): (
+        1, "confirmDialog(): d comes from describe(), the page's own action table; its HTML is authored copy and every request "
+        "parameter it shows is esc()-wrapped there (dir, gear value)."),
+    ("apex/app/static/app.js", 'opts.empty || "No data yet."'): (
+        1, "chart(): opts.empty is authored HTML passed by the page's own callers, never server data."),
+    ("apex/app/static/app.js", "h.s.color"): (
+        1, "chart() hover dots: series colours come from the page's own palette constants, never server data."),
+    ("apex/app/static/app.js", "s.color"): (
+        1, "chart() legend swatch: series colours come from the page's own palette constants; the series name is esc()-wrapped."),
+    ("apex/app/static/v2/app.js", "b.innerHTML"): (
+        1, "command HUD refresh: copies markup between two nodes the page itself rendered (the fresh HUD built by its own escaping "
+        "renderer), so it adds nothing that was not already escaped."),
+    ("apex/app/static/v2/app.js", "res.html"): (
+        3, "ApexIntelWorkbench render*ResultsHtml(): intel_workbench.js builds this HTML and esc()-wraps every data field itself."),
+    ("apex/app/static/v2/live.js", "x.cls"): (
+        1, "drawHeat(): class list built from fixed strings and the computed tier/side flags, never server text."),
+    ("apex/app/static/v2/live.js", "x.href"): (
+        1, "drawHeat(): '#/coin/' + encodeURIComponent(coin), so the coin cannot leave the attribute."),
+    ("apex/app/static/v2/live.js", "x.style"): (
+        1, "drawHeat(): numbers formatted with toFixed() and a colour from heatFill(), never server text."),
+    ("apex/app/static/v2/live.js", "x.inner"): (
+        1, "drawHeat(): tileInner() esc()-wraps the coin and formats every figure through fsusd()/fpct()."),
 }
 
 # Reviewed GET /api/* routes explicitly classified as viewer-safe (every non-ping
@@ -649,9 +654,15 @@ def _raw_html_sink_reads(line: str) -> List[str]:
     return list(dict.fromkeys(found))
 
 
-def _html_sink_reviewed(rel: str, expr: str) -> bool:
-    reason = REVIEWED_HTML_SINKS.get((rel, expr))
-    return isinstance(reason, str) and bool(reason.strip())
+def _reviewed_sink_pin(rel: str, expr: str) -> int:
+    """The pinned count of a reviewed (file, expression) sink, or 0 when it is not reviewed (missing, malformed, blank reason)."""
+    entry = REVIEWED_HTML_SINKS.get((rel, expr))
+    if not (isinstance(entry, tuple) and len(entry) == 2):
+        return 0
+    count, reason = entry
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        return 0
+    return count if isinstance(reason, str) and reason.strip() else 0
 
 
 def check_static_v2_xss(root: Path) -> Tuple[List[Finding], int]:
@@ -716,6 +727,7 @@ def check_static_v2_xss(root: Path) -> Tuple[List[Finding], int]:
                         )
                     )
         else:
+            reviewed_lines: Dict[str, List[int]] = {}
             for lineno, line in enumerate(text.splitlines(), 1):
                 stripped = line.lstrip()
                 if stripped.startswith("//") or stripped.startswith("*"):
@@ -732,7 +744,8 @@ def check_static_v2_xss(root: Path) -> Tuple[List[Finding], int]:
                         )
                     )
                 for expr in _raw_html_sink_reads(line):
-                    if _html_sink_reviewed(rel, expr):
+                    if _reviewed_sink_pin(rel, expr):
+                        reviewed_lines.setdefault(expr, []).append(lineno)
                         continue
                     findings.append(
                         Finding(
@@ -745,7 +758,32 @@ def check_static_v2_xss(root: Path) -> Tuple[List[Finding], int]:
                             snippet=line.strip()[:120],
                         )
                     )
+            findings.extend(_reviewed_sink_count_findings(rel, reviewed_lines))
     return findings, len(files)
+
+
+def _reviewed_sink_count_findings(rel: str, reviewed_lines: Dict[str, List[int]]) -> List[Finding]:
+    """W64: each reviewed (file, expression) sink must occur exactly as often as REVIEWED_HTML_SINKS pins it (sorted: deterministic)."""
+    out: List[Finding] = []
+    for (frel, expr) in sorted(k for k in REVIEWED_HTML_SINKS if k[0] == rel):
+        pin = _reviewed_sink_pin(frel, expr)
+        if not pin:
+            continue
+        seen = reviewed_lines.get(expr, [])
+        if len(seen) > pin:
+            out.append(Finding(
+                check_id="static_v2_xss.reviewed_sink_count_exceeded", severity="CRITICAL", file=rel, line=seen[pin],
+                message=f"{rel}: HTML sink reading {expr[:60]!r} occurs {len(seen)} times but REVIEWED_HTML_SINKS reviewed {pin} "
+                        "(lines " + ", ".join(map(str, seen)) + "): escape the new sink, or review it and raise the count",
+                snippet=expr[:120]))
+        elif 0 < len(seen) < pin:                         # none left (or no file): tests/test_security_audit_scope_w63.py pins the
+            # real tree exactly, so synthetic audit fixtures that reuse a reviewed file name with no sinks in it stay clean
+            out.append(Finding(
+                check_id="static_v2_xss.reviewed_sink_stale", severity="CRITICAL", file=rel, line=seen[-1],
+                message=f"{rel}: REVIEWED_HTML_SINKS pins {pin} HTML sinks reading {expr[:60]!r} but {len(seen)} remain: lower the "
+                        "count (or drop the entry), or the slack would let new sinks in unreviewed",
+                snippet=expr[:120]))
+    return out
 
 
 # --------------------------------------------------------------------------- check 4: unsafe python calls in served and live code

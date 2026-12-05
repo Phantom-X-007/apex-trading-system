@@ -68,18 +68,96 @@ def test_reviewed_sink_needs_a_reason(tmp_path: Path, monkeypatch: pytest.Monkey
     _make_clean_repo(tmp_path)
     (tmp_path / "apex" / "app" / "static" / "v2" / "chart.js").write_text("el.innerHTML = res.html;\n", encoding="utf-8")
     key = ("apex/app/static/v2/chart.js", "res.html")
-    monkeypatch.setitem(sa.REVIEWED_HTML_SINKS, key, "renderer escapes every field itself")
+    monkeypatch.setitem(sa.REVIEWED_HTML_SINKS, key, (1, "renderer escapes every field itself"))
     assert "static_v2_xss.unescaped_html_sink" not in _ids(sa.run_audit(tmp_path))
-    monkeypatch.setitem(sa.REVIEWED_HTML_SINKS, key, "   ")             # a blank reason is not a review
+    monkeypatch.setitem(sa.REVIEWED_HTML_SINKS, key, (1, "   "))        # a blank reason is not a review
     assert "static_v2_xss.unescaped_html_sink" in _ids(sa.run_audit(tmp_path))
 
 
 def test_every_reviewed_sink_has_a_real_reason() -> None:
     assert sa.REVIEWED_HTML_SINKS
-    for (rel, expr), reason in sa.REVIEWED_HTML_SINKS.items():
-        assert rel.startswith("apex/app/static/") and rel.endswith((".js", ".mjs", ".html")), rel
+    for (rel, expr), (count, reason) in sa.REVIEWED_HTML_SINKS.items():
+        assert rel.startswith("apex/app/static/") and rel.endswith((".js", ".mjs")), rel   # only scripts are sink-scanned
+        assert (REPO_ROOT / rel).is_file(), rel                    # an entry for a deleted file is stale (the audit skips absent files)
         assert sa.RAW_PROPERTY_READ_RE.match(expr), expr
+        assert type(count) is int and count >= 1, (rel, expr)
         assert isinstance(reason, str) and len(reason.strip()) >= 40, (rel, expr)
+
+
+# W64: each review is pinned to how many sinks in that file read the expression; more or fewer is a finding.
+V2_APP = "apex/app/static/v2/app.js"
+
+
+def _copy_real_v2_app(tmp_path: Path) -> Path:
+    _make_clean_repo(tmp_path)
+    dst = tmp_path / V2_APP
+    dst.write_bytes((REPO_ROOT / V2_APP).read_bytes())
+    return dst
+
+
+def test_temp_copy_of_a_reviewed_file_passes_as_is(tmp_path: Path) -> None:
+    _copy_real_v2_app(tmp_path)
+    report = sa.run_audit(tmp_path)
+    assert not [f for f in report["findings"] if f["check_id"].startswith("static_v2_xss")], report["findings"]
+
+
+@pytest.mark.parametrize("sink", ["host.innerHTML = res.html;", "el.innerHTML = `<p>${d.effect}</p>`;"])
+def test_a_second_identical_sink_in_a_reviewed_file_fails(tmp_path: Path, sink: str) -> None:
+    dst = _copy_real_v2_app(tmp_path)
+    with dst.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write("\nfunction later(host, el, res, d) {\n  " + sink + "\n}\n")
+    report = sa.run_audit(tmp_path)
+    assert report["ok"] is False
+    hits = [f for f in report["findings"] if f["check_id"] == "static_v2_xss.reviewed_sink_count_exceeded"]
+    assert len(hits) == 1 and hits[0]["file"] == V2_APP and hits[0]["severity"] == "CRITICAL"
+    expr = "res.html" if "res.html" in sink else "d.effect"
+    assert V2_APP in hits[0]["message"] and repr(expr) in hits[0]["message"]
+    assert hits[0]["line"] == len(dst.read_text(encoding="utf-8").splitlines()) - 1   # the added sink's line
+    assert "static_v2_xss.unescaped_html_sink" not in _ids(report)
+
+
+def test_real_tree_sink_counts_equal_the_pins_exactly() -> None:
+    # The audit flags fewer-than-pinned only while the file still has the expression; this pins the zero case on the real tree.
+    for (rel, expr), (count, _) in sorted(sa.REVIEWED_HTML_SINKS.items()):
+        lines = (REPO_ROOT / rel).read_text(encoding="utf-8").splitlines()
+        live = [ln for ln in lines if not ln.lstrip().startswith(("//", "*"))]
+        assert sum(expr in sa._raw_html_sink_reads(ln) for ln in live) == count, (rel, expr, count)
+
+
+def test_fewer_sinks_than_pinned_is_a_stale_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _make_clean_repo(tmp_path)
+    (tmp_path / "apex" / "app" / "static" / "v2" / "chart.js").write_text("el.innerHTML = res.html;\n", encoding="utf-8")
+    key = ("apex/app/static/v2/chart.js", "res.html")
+    monkeypatch.setitem(sa.REVIEWED_HTML_SINKS, key, (2, "renderer escapes every field itself"))
+    report = sa.run_audit(tmp_path)
+    stale = [f for f in report["findings"] if f["check_id"] == "static_v2_xss.reviewed_sink_stale"]
+    assert report["ok"] is False and len(stale) == 1 and stale[0]["file"] == key[0] and "'res.html'" in stale[0]["message"]
+    monkeypatch.setitem(sa.REVIEWED_HTML_SINKS, key, (1, "renderer escapes every field itself"))
+    assert not [f for f in sa.run_audit(tmp_path)["findings"] if f["check_id"].startswith("static_v2_xss")]
+
+
+@pytest.mark.parametrize("count", [0, -1, True, "1", 1.0, None])
+def test_a_malformed_count_is_not_a_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count) -> None:
+    _make_clean_repo(tmp_path)
+    (tmp_path / "apex" / "app" / "static" / "v2" / "chart.js").write_text("el.innerHTML = res.html;\n", encoding="utf-8")
+    monkeypatch.setitem(sa.REVIEWED_HTML_SINKS, ("apex/app/static/v2/chart.js", "res.html"), (count, "renderer escapes every field itself"))
+    assert "static_v2_xss.unescaped_html_sink" in _ids(sa.run_audit(tmp_path))
+
+
+def test_commented_out_sinks_do_not_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _make_clean_repo(tmp_path)
+    (tmp_path / "apex" / "app" / "static" / "v2" / "chart.js").write_text(
+        "el.innerHTML = res.html;\n// el.innerHTML = res.html;\n", encoding="utf-8")
+    monkeypatch.setitem(sa.REVIEWED_HTML_SINKS, ("apex/app/static/v2/chart.js", "res.html"), (1, "renderer escapes every field itself"))
+    assert not [f for f in sa.run_audit(tmp_path)["findings"] if f["check_id"].startswith("static_v2_xss")]
+
+
+def test_count_findings_are_deterministic(tmp_path: Path) -> None:
+    dst = _copy_real_v2_app(tmp_path)
+    with dst.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write("\nhost.innerHTML = res.html;\nel.innerHTML = d.effect;\n")
+    a, b = sa.run_audit(tmp_path)["findings"], sa.run_audit(tmp_path)["findings"]
+    assert a == b and [f["snippet"] for f in a if f["check_id"].endswith("count_exceeded")] == ["d.effect", "res.html"]
 
 
 @pytest.mark.parametrize("rel", ["apex/live/bad_live.py", "apex/ops/bad_ops.py", "apex/carry_exec/bad_carry.py", "scripts/bad_script.py"])
