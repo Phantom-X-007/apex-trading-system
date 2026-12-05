@@ -438,11 +438,11 @@ def test_preflight_fails_fleet_only_outside_profile(tmp_path):
 
 
 def test_kit_has_zero_secret_findings_under_security_audit_patterns(tmp_path):
-    """The templates' names put them in security_audit's .env exclusion, so scan copies with neutral names too."""
+    """W66: checked-in *.env.example templates are scanned by the audit as-is; scan copies with neutral names too."""
     deploy = tmp_path / "deploy"
     deploy.mkdir()
     for host, path in TEMPLATES.items():
-        assert security_audit.is_excluded_path(path.relative_to(ROOT))  # never read by the audit as-is
+        assert not security_audit.is_excluded_path(path.relative_to(ROOT))  # read by the audit as-is
         shutil.copy2(path, deploy / f"stage1_7_{host}_template.example")
     shutil.copy2(BOOTSTRAP, deploy / BOOTSTRAP.name)
     shutil.copy2(PREFLIGHT, deploy / PREFLIGHT.name)
