@@ -103,6 +103,16 @@ Do not. `deploy/systemd/apex-mev-fleet.service` and `deploy/compose.yml` ship pe
 
 Only the explicitly allowlisted bot then sees `1`; every sibling stays `0`, and the supervisor logs `LIVE_ARMED_PASSTHROUGH`. Follow the owner sign-off steps in `docs/ZERO_CAPITAL_FLEET_RUNBOOK.md` first. The Lane-A sibling bots refuse any non-`0` value on their own, so for them the supervisor flag alone changes nothing.
 
+## Keys, executors and sweeps
+
+Read this before arming anything; the key-layout names are in `deploy/env_templates/stage1_7_{tokyo,eu}.env.example`.
+
+- **Separated, not isolated.** One hot wallet per bot separates wallets; it does not isolate them while all bots run as the same Unix user. The unit runs every bot as `User=apex` (`deploy/systemd/apex-mev-fleet.service`), and the key-file rule only requires each file to be owned by that user, so any one compromised bot or npm dependency can read every sibling's key file and environment. Real isolation needs one Unix user per bot (open follow-up, audit R-013 / N-002: per-bot `User=` or `DynamicUser=` plus `LoadCredential=` in the unit; Lane B). Until then, fund each hot wallet to its gas cap only.
+- **One executor per contract-based EVM bot.** The V3 executor has exactly one operator, so it can serve only one bot's key. Following the key layout alone, with one shared `APEX_EXECUTOR_V3_ADDRESS_<chainId>`, four of the five contract-based EVM bots (`KEEPER`, `HIDDEN_EDGES`, `UNIV4_FLUID`, `ORACLE_REBASE`, `STABLE_DEPEG`) refuse to start with `EXECUTOR_OPERATOR_MISMATCH`. Deploy one executor per bot per chain, with `operator()` set to that bot's own key, and point each bot at its own with `<PREFIX>_EXECUTOR_V3_ADDRESS_<chainId>` (it takes precedence over the shared name).
+- **Sweep profits from hot wallets on a schedule.** The V3 executor sweeps its profit to the cold treasury in the same transaction, but proceeds that land on a hot key stay there: Felix liquidation rewards go to the keeper's own address, and Solana proceeds stay on the fee payer. Nothing sweeps them automatically. At least weekly, and whenever a hot balance rises above about 3× its gas floor, move everything above the gas floor to the cold treasury.
+- **The HyperEVM keeper's gas cap is set in `mev_bot/.env`, not in `deploy/.env`.** It is an owner decision; see `docs/MONDAY_ZERO_CAPITAL_LAUNCH.md` Step 5, "Gas cap".
+- **The clock alarm is alert-only.** The start gate refuses to start the fleet at a chrony offset of 50 ms or more. The 5 ms drift check (`apex-clock-drift.timer`) only logs to the journal and writes `/var/lib/apex/clock_drift.json`; it stops nothing and does not reach your phone yet.
+
 ## Readiness soak harness (`deploy/soak_all_bots.mjs`)
 
 ```bash

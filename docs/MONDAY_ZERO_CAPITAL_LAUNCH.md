@@ -213,13 +213,27 @@ console.log({ scans: lines.length, medianMs: med, p95Ms: lats[Math.floor(lats.le
 
    # Standard safety guardrails (match mev_bot/env.example)
    APEX_MIN_PROFIT_USD=0.50
-   APEX_MAX_GAS_GWEI=2.0
+   # Gas cap: OWNER decision, deliberately not pre-filled here (see "Gas cap" below)
    APEX_PRIORITY_GWEI=0.01
    APEX_MAX_TX_GAS=2500000                  # Must stay under 3,000,000 small-block limit
    APEX_PROFIT_SLACK=0.3
    APEX_MAX_CONSECUTIVE_REVERTS=3
    APEX_TX_TIMEOUT_MS=30000
    ```
+   **Gas cap (owner decision, make it explicitly before arming).** The v2.5 keeper (`mev_bot/hyperevm_ws_keeper.mjs` via
+   `loadConfig` in `mev_bot/keeper_engine.mjs`) reads its all-in gas cap (base fee plus priority bid, in gwei) from
+   `APEX_MAX_GAS_GWEI` in `mev_bot/.env` and nowhere else; the same name in `deploy/.env` or the Stage 1 templates is read by
+   nothing, which is why those lines were removed. If you do not set it, the loaded default is **500 gwei** (also what
+   `mev_bot/env.example` ships; the code refuses anything above 1000). The trade-off is yours:
+   - **2 gwei cannot earn in cascades.** During liquidation cascades the HyperEVM base fee alone runs at 7–200 gwei, so at
+     2 gwei the keeper cannot even send; it earns about nothing.
+   - **500 gwei is the default that runs.** One worst-case attempt at 500 gwei costs about **1.25 HYPE**
+     (`APEX_MAX_TX_GAS` 2,500,000 gas × 500 gwei), on top of the per-transaction and daily priority caps above; the hard
+     bound is the hot wallet minus its gas floor.
+   - The same variable, when set in `mev_bot/.env`, also caps the one-time executor deploy (`mev_bot/deploy_executor.mjs`,
+     which uses 2 gwei when it is unset).
+
+   Write the value you chose into `mev_bot/.env` yourself, or leave it unset and accept 500. Nobody else picks it.
 2. **Restart PM2 to arm the keeper:**
    ```bash
    chmod 600 mev_bot/.env
@@ -236,6 +250,11 @@ console.log({ scans: lines.length, medianMs: med, p95Ms: lats[Math.floor(lats.le
      The circuit breaker automatically writes this exact same `HALT` file on `3` consecutive on-chain reverts, a `30 s` stuck/ambiguous tx, or reaching `APEX_MAX_DAILY_GAS_HYPE`. **Never delete `HALT` to resume without first diagnosing the root cause.**
    - **Layer 2 — On-chain cold-owner `pause()` (blocks execution at the contract level):**
      From the cold `owner` wallet (hardware wallet / block explorer / offline signer), call `pause()` on `APEX_EXECUTOR_ADDRESS`. Use immediately on any suspicion of VPS or operator-key compromise, then rotate `operator` via cold owner before calling `unpause()`.
+
+4. **Operating checklist (once armed):**
+   - **Sweep profits from hot wallets on a schedule** (at least weekly, and whenever a hot balance rises above about 3× its gas floor). The executor sweeps its own arbitrage profit to the cold treasury in the same transaction, but proceeds that land on a hot key do not move by themselves: Felix liquidation rewards go to the keeper's own address, and Solana proceeds stay on the fee payer. Nothing sweeps them today; move everything above the gas floor to the cold treasury yourself.
+   - **Keys are separated, not isolated.** One hot wallet per bot separates wallets; it does not isolate them while all bots on a host run as the same Unix user (`User=apex` in `deploy/systemd/apex-mev-fleet.service`). Keep each hot wallet at its gas cap only. One Unix user per bot is an open follow-up (audit R-013 / N-002).
+   - **Each contract-based EVM bot needs its own executor.** If you arm the Stage 1 EVM bots beside this keeper, each needs its own executor whose `operator()` is that bot's own key (`<PREFIX>_EXECUTOR_V3_ADDRESS_<chainId>`); with one shared executor four of the five refuse to start with `EXECUTOR_OPERATOR_MISMATCH`. See `deploy/README_VPS_FLEET.md`, "Keys, executors and sweeps".
 
 ---
 
