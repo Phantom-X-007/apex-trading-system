@@ -115,9 +115,21 @@ def _good(**kw):
     return ev
 
 
-def _build(root, evidence=None, state=None):
+def clean_linkage_reader(body):
+    """W65 R-103 fixture: the public Hyperliquid linkage of an unlinked master (no network; tests mock the reader)."""
+    return {"userRole": {"role": "user"}, "subAccounts": None, "extraAgents": [], "approvedBuilders": []}[body["type"]]
+
+
+def clean_linkage_capture(observed_at_ms=None):
+    """The same clean answers as an apex.hl_linkage_capture.v1 file (what the owner captures at arm time)."""
+    clean = {"userRole": {"role": "user"}, "subAccounts": None, "extraAgents": [], "approvedBuilders": []}
+    return {"schema": "apex.hl_linkage_capture.v1", "observed_at_ms": NOW_MS if observed_at_ms is None else observed_at_ms,
+            "answers": {WALLET_A: clean, WALLET_B: {"userRole": {"role": "user"}}}}
+
+
+def _build(root, evidence=None, state=None, linkage_reader=clean_linkage_reader):
     return build_live_funding_readiness_snapshot(root, state if state is not None else root.parent / "no_state", now_ms=NOW_MS,
-                                                 evidence=evidence)
+                                                 evidence=evidence, linkage_reader=linkage_reader)
 
 
 def _check(snapshot, prefix):
@@ -896,7 +908,9 @@ def test_the_final_scrub_is_wired_in_as_a_safety_net(green, monkeypatch):
 def test_isolation_addresses_are_compared_in_memory_and_only_a_boolean_leaves(green):
     snap = _build(green, _good(three_plane=_plane(builder_address=WALLET_B)))
     evidence = _check(snap, "C04")["evidence"]
+    linkage = evidence.pop("linkage")                                # W65 R-103: booleans and counts only, never an address
     assert evidence == {"apex_account_unified": True, "builder_account_standard": True, "addresses_distinct": True}
+    assert all(isinstance(x, (bool, int)) for x in linkage.values())
     assert WALLET_A not in _canonical(snap).decode() and WALLET_B not in _canonical(snap).decode()
 
 
@@ -914,9 +928,13 @@ def test_cli_json_reports_blocked_with_exit_2_and_changes_nothing(green, tmp_pat
 
 def test_cli_exit_0_only_when_the_scale_gate_is_ready_for_owner_review(green, tmp_path, capsys):
     path = _write(tmp_path / "evidence.json", json.dumps(_good()))
-    code = v.main(["--repo-root", str(green), "--state-dir", str(tmp_path / "none"), "--now-ms", str(NOW_MS), "--evidence", str(path)])
+    linkage = _write(tmp_path / "linkage.json", json.dumps(clean_linkage_capture()))
+    code = v.main(["--repo-root", str(green), "--state-dir", str(tmp_path / "none"), "--now-ms", str(NOW_MS), "--evidence", str(path),
+                   "--hl-linkage", str(linkage)])
     text = capsys.readouterr().out
     assert code == 0 and "READY_FOR_OWNER_REVIEW" in text and "authorizes nothing" in text
+    # W65 R-103: without the captured linkage C04 stays UNVERIFIED, so the scale gate is not ready
+    assert v.main(["--repo-root", str(green), "--state-dir", str(tmp_path / "none"), "--now-ms", str(NOW_MS), "--evidence", str(path)]) == 2
     path = _write(tmp_path / "evidence2.json", json.dumps(_good(dry_run=_dry(ok=False))))
     assert v.main(["--repo-root", str(green), "--state-dir", str(tmp_path / "none"), "--now-ms", str(NOW_MS), "--evidence", str(path)]) == 2
 

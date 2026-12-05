@@ -35,6 +35,15 @@ Safety contract
 
 The three-plane rule (docs/INTAFACED_APEX.md section 4): APEX's unified-mode trading account stays separate from Intafaced's
 standard-mode builder-fee address; APEX never reads customer orders and holds no customer funds.
+
+W65 R-103 (audit ISO-4): two different address strings can be one Hyperliquid entity, so C04 also needs the public linkage of
+the APEX trading master: ``userRole`` (a plain user, not a sub-account, agent or vault), ``subAccounts`` (none beyond an
+owner-listed ``expected_sub_accounts``), ``extraAgents`` (none beyond the configured API wallet ``agent_address``),
+``approvedBuilders`` (none), and the builder's own ``userRole`` (a plain user, not linked to the APEX master). The library reads
+them only through an injected ``linkage_reader`` and never opens a socket; the CLI builds one from a captured
+``apex.hl_linkage_capture.v1`` file (``--hl-linkage``, read like every other evidence file, at most 24 hours old).
+Without a reader, or with an unreadable answer, those facts stay UNVERIFIED and C04 cannot PASS. It reads APEX's own linkage
+only: it never asks who else approved a builder.
 """
 
 from __future__ import annotations
@@ -52,7 +61,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Mapping, NamedTuple, Sequence
+from typing import Any, Callable, Mapping, NamedTuple, Sequence
 
 SCHEMA = "apex.live_funding_readiness.v1"
 PAPER_SHADOW_ONLY = True
@@ -253,6 +262,8 @@ REASON_TEXT: dict[str, str] = {
     "ISOLATION_VIOLATED": "A three-plane isolation fact is violated.",
     "ADDRESSES_IDENTICAL": "The APEX trading address and the Intafaced builder address are the same.",
     "ADDRESS_INVALID": "An address was supplied in an unusable form.",
+    "LINKAGE_UNVERIFIED": "A Hyperliquid entity-linkage fact (userRole, subAccounts, extraAgents, approvedBuilders) was not read or was unreadable.",
+    "LINKAGE_VIOLATED": "Hyperliquid links the APEX trading master to another entity: a builder approval, an unexpected sub-account, vault or agent, or the builder address.",
     "BUILDER_FEE_STATIC_UNVERIFIED": "The static builder-fee setting could not be read from the source.",
     "RUNNER_MISSING": "A testnet-side loop has no readable status.",
     "RUNNER_STALE": "A testnet-side loop status is older than its freshness window.",
@@ -305,7 +316,7 @@ REMEDIATION: dict[str, str] = {
     "C01_CORE_FILES_16": "Restore or review the 16 Lane B core files against the approved commit; do not edit them without Lane B approval. Record the core manifest digest at sign-off and pin it with expected_core_manifest_sha256.",
     "C02_SECURITY_AUDIT_7_OF_7": "Run python -m apex.security_audit --root . and fix every violation. The funding gate needs 7 of 7 checks PASS and 0 violations.",
     "C03_MAINNET_DISARMED": "Confirm on the owner host that state/mainnet/ARMED is absent. If it exists, the owner disarms through the Control Center. Arming is an owner-only step after this gate.",
-    "C04_THREE_PLANE_ACCOUNT_ISOLATION": "Supply the sanitized account facts: APEX trading account in unified mode, Intafaced builder-fee address in standard mode, and two different addresses.",
+    "C04_THREE_PLANE_ACCOUNT_ISOLATION": "Supply the sanitized account facts: APEX trading account in unified mode, Intafaced builder-fee address in standard mode, and two different addresses. Then capture the public info answers (userRole, subAccounts, extraAgents, approvedBuilders of the APEX master; userRole of the builder) at arm time into an apex.hl_linkage_capture.v1 file and pass it with --hl-linkage: the APEX master must be a plain user with no approved builder, no sub-account or vault, and no agent other than its configured API wallet, and the builder must be an independent user (INTAFACED generates, holds and funds the builder key).",
     "C05_THREE_PLANE_OPERATIONAL_ISOLATION": "Confirm APEX never pays a builder fee, never reads customer orders, and shares no keys, host or state directory with Intafaced or the zero-collateral hosts.",
     "C06_TESTNET_RUNNERS_HEALTH_PARITY": "Bring the testnet twin, fast watch, quiet alert and twin execution loops to a fresh healthy state on the owner host. Do not restart active runners without owner approval.",
     "C07_DRY_RUN_FRESH_PASSING": "Run python -m apex.live.mainnet --dry-run on the owner host at the intended cap_usd with approved shares (it sends nothing). Repeat until it records ok, not preview, at least one order, zero failed, zero held back, within 24 hours.",
@@ -747,7 +758,87 @@ def _builder_fee_fact(root: Path) -> bool | None:
     return value["builderFee"] is False
 
 
-def _check_account_isolation(config: Mapping[str, Any] | None, evidence: Mapping[str, Any]) -> dict[str, Any]:
+# W65 R-103 (audit ISO-4): two different address strings can still be ONE Hyperliquid entity (master and sub-account, an agent
+# signing for a master, a vault, an approved builder). At arm time C04 reads the public linkage of the APEX trading master
+# through an injected reader (``linkage_reader(body) -> parsed JSON``; tests mock it, the library never opens a socket) and
+# passes only when every linkage fact was read and clean. This module never opens a socket: the CLI reads a captured file. Unread or malformed answers stay None (UNVERIFIED, never PASS).
+# Addresses are compared in memory and never written to the report: only booleans and counts leave this function.
+LinkageReader = Callable[[Mapping[str, Any]], Any]
+LINKAGE_CAPTURE_SCHEMA = "apex.hl_linkage_capture.v1"
+LINKAGE_CAPTURE_MAX_AGE_MS = 24 * _HOUR_MS
+_HL_ROLES = frozenset({"user", "agent", "vault", "subAccount", "missing"})
+_UNREAD = object()
+
+
+def _linkage_read(reader: LinkageReader | None, body: Mapping[str, Any]) -> Any:
+    if reader is None:
+        return _UNREAD
+    try:
+        return reader(dict(body))
+    except Exception:                    # any read or parse failure is a missing fact, never a pass
+        return _UNREAD
+
+
+def _hl_role(reader: LinkageReader | None, address: str) -> tuple[str | None, str | None]:
+    """(role, the master or user it is linked to) from the public userRole answer; (None, None) when unread or malformed."""
+    doc = _linkage_read(reader, {"type": "userRole", "user": address})
+    if not isinstance(doc, Mapping) or doc.get("role") not in _HL_ROLES:
+        return None, None
+    data = doc.get("data")
+    data = data if isinstance(data, Mapping) else {}
+    linked_raw = data.get("master") if doc["role"] == "subAccount" else data.get("user") if doc["role"] == "agent" else None
+    linked = _normal_address(linked_raw)
+    if doc["role"] in ("subAccount", "agent") and linked is None:
+        return None, None
+    return doc["role"], linked
+
+
+def _hl_address_list(reader: LinkageReader | None, body: Mapping[str, Any], key: str | None) -> list[str] | None:
+    """Addresses in a public list answer (null means none); None when unread or any entry is malformed."""
+    doc = _linkage_read(reader, body)
+    if doc is None:
+        return []
+    if not isinstance(doc, list):
+        return None
+    out: list[str] = []
+    for entry in doc:
+        raw = entry.get(key) if (key is not None and isinstance(entry, Mapping)) else (entry if key is None else None)
+        addr = _normal_address(raw)
+        if addr is None:
+            return None
+        out.append(addr)
+    return out
+
+
+def _linkage_facts(reader: LinkageReader | None, apex: str | None, builder: str | None, agent: str | None,
+                   expected_subs: frozenset[str]) -> dict[str, Any]:
+    """Booleans and counts only. True is a clean read, False a link that must block arming, None an unread fact."""
+    facts: dict[str, Any] = {"linkage_read": reader is not None, "apex_master_plain_user": None,
+                             "apex_no_approved_builder": None, "apex_no_unexpected_sub_account": None,
+                             "apex_no_extra_agent": None, "builder_independent_user": None}
+    if apex is None:
+        return facts
+    role, _ = _hl_role(reader, apex)
+    facts["apex_master_plain_user"] = None if role is None else role == "user"
+    subs = _hl_address_list(reader, {"type": "subAccounts", "user": apex}, "subAccountUser")
+    agents = _hl_address_list(reader, {"type": "extraAgents", "user": apex}, "address")
+    builders = _hl_address_list(reader, {"type": "approvedBuilders", "user": apex}, None)
+    facts["apex_no_approved_builder"] = None if builders is None else len(builders) == 0
+    facts["apex_no_unexpected_sub_account"] = None if subs is None else all(
+        s in expected_subs and s != builder for s in subs)
+    facts["apex_no_extra_agent"] = None if agents is None else all(a == agent and a != builder for a in agents)
+    if builder is not None:
+        b_role, b_linked = _hl_role(reader, builder)
+        # "missing" (no such account yet) proves nothing either way; any role but a plain user is a link
+        facts["builder_independent_user"] = None if b_role in (None, "missing") else (b_role == "user" and b_linked != apex)
+    facts["sub_account_count"] = len(subs) if subs is not None else None
+    facts["extra_agent_count"] = len(agents) if agents is not None else None
+    facts["approved_builder_count"] = len(builders) if builders is not None else None
+    return facts
+
+
+def _check_account_isolation(config: Mapping[str, Any] | None, evidence: Mapping[str, Any],
+                             linkage_reader: LinkageReader | None = None) -> dict[str, Any]:
     plane = evidence.get("three_plane")
     plane = plane if isinstance(plane, Mapping) else {}
     apex_raw = plane.get("apex_address", (config or {}).get("address"))
@@ -760,17 +851,51 @@ def _check_account_isolation(config: Mapping[str, Any] | None, evidence: Mapping
         "builder_account_standard": _mode_fact(plane.get("builder_account_mode"), "standard"),
         "addresses_distinct": distinct,
     }
+    agent = _normal_address(plane.get("apex_agent_address", (config or {}).get("agent_address")))
+    expected_raw = plane.get("expected_sub_accounts")
+    expected = frozenset(a for a in (_normal_address(x) for x in expected_raw) if a) if isinstance(expected_raw, list) else frozenset()
+    linkage = _linkage_facts(linkage_reader, apex, builder, agent, expected)
+    link_keys = ("apex_master_plain_user", "apex_no_approved_builder", "apex_no_unexpected_sub_account",
+                 "apex_no_extra_agent", "builder_independent_user")
     codes: list[str] = []
     if distinct is False:
         codes.append("ADDRESSES_IDENTICAL")
     if any(v is False for k, v in facts.items() if k != "addresses_distinct"):
         codes.append("ISOLATION_VIOLATED")
+    if any(linkage[k] is False for k in link_keys):
+        codes.append("LINKAGE_VIOLATED")
     if unusable:
         codes.append("ADDRESS_INVALID")
     if any(v is None for v in facts.values()):
         codes.append("ISOLATION_FACT_MISSING")
-    status = FAIL if ("ADDRESSES_IDENTICAL" in codes or "ISOLATION_VIOLATED" in codes) else (UNVERIFIED if codes else PASS)
-    return _result("C04_THREE_PLANE_ACCOUNT_ISOLATION", status, codes, facts)
+    if any(linkage[k] is None for k in link_keys):
+        codes.append("LINKAGE_UNVERIFIED")
+    red = ("ADDRESSES_IDENTICAL" in codes or "ISOLATION_VIOLATED" in codes or "LINKAGE_VIOLATED" in codes)
+    status = FAIL if red else (UNVERIFIED if codes else PASS)
+    return _result("C04_THREE_PLANE_ACCOUNT_ISOLATION", status, codes, {**facts, "linkage": linkage})
+
+
+def linkage_reader_from_capture(doc: Any, now_ms: int) -> LinkageReader | None:
+    """Reader over a captured ``apex.hl_linkage_capture.v1`` file: the owner's raw public info answers at arm time.
+
+    Shape: ``{"schema", "observed_at_ms", "answers": {address: {"userRole": ..., "subAccounts": ..., "extraAgents": ...,
+    "approvedBuilders": ...}}}`` (addresses in any case). A wrong schema, or a capture older than 24 hours or from the future,
+    gives no reader (UNVERIFIED). A request the capture does not answer raises inside the reader, so that fact is UNVERIFIED.
+    """
+    if not isinstance(doc, Mapping) or doc.get("schema") != LINKAGE_CAPTURE_SCHEMA:
+        return None
+    observed = doc.get("observed_at_ms")
+    answers = doc.get("answers")
+    if type(observed) is not int or not isinstance(answers, Mapping):
+        return None
+    if not (now_ms - LINKAGE_CAPTURE_MAX_AGE_MS <= observed <= now_ms + 5 * 60 * 1000):
+        return None
+    table = {str(k).strip().lower(): v for k, v in answers.items() if isinstance(v, Mapping)}
+
+    def read(body: Mapping[str, Any]) -> Any:
+        return table[str(body["user"]).lower()][body["type"]]
+
+    return read
 
 
 def _check_operational_isolation(root: Path, evidence: Mapping[str, Any], receipt: Mapping[str, Any] | None = None,
@@ -1340,13 +1465,18 @@ def build_live_funding_readiness_snapshot(
     *,
     now_ms: int | None = None,
     evidence: Mapping[str, Any] | None = None,
+    linkage_reader: LinkageReader | None = None,
 ) -> dict[str, Any]:
     """Build the sealed, viewer-safe pre-funding report from local source, allowlisted state files and sanitized evidence.
 
     ``evidence`` may carry (all optional, all validated): ``security_audit`` (the ``run_audit`` or ``--json`` result),
     ``expected_core_manifest_sha256``, ``armed_present``, ``mainnet_config``, ``dry_run``, ``testnet_runners``
     ({id: {at_ms, healthy, twin_mismatch}}) and ``three_plane`` (apex_account_mode, builder_account_mode, apex_address,
-    builder_address, customer_order_fields_read, shared_keys_hosts_state). Supplied facts replace what the files would say.
+    builder_address, customer_order_fields_read, shared_keys_hosts_state, optional apex_agent_address and
+    expected_sub_accounts). Supplied facts replace what the files would say.
+
+    ``linkage_reader`` (W65 R-103) answers public Hyperliquid info bodies (``{"type": "userRole", "user": ...}`` and
+    subAccounts / extraAgents / approvedBuilders). Without it C04 can never PASS: the linkage stays UNVERIFIED.
     """
     clock = time.time_ns() // 1_000_000 if now_ms is None else now_ms
     if type(clock) is not int or clock <= 0:
@@ -1378,7 +1508,7 @@ def build_live_funding_readiness_snapshot(
         _check_core_files(root, ev),
         _check_security_audit(ev.get("security_audit")) if audit_supplied else _check_security_audit_from_receipt(receipt, receipt_status),
         _check_disarmed(state, ev),
-        _check_account_isolation(config, ev),
+        _check_account_isolation(config, ev, linkage_reader),
         _check_operational_isolation(root, ev, receipt, receipt_status),
         _check_testnet_runners(root, state, config, ev, clock, oms["switches"]),
         _check_dry_run(dry, dry_reason, config_cap, clock, config),
@@ -1435,6 +1565,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--evidence", type=Path, default=None, help="Sanitized evidence JSON file (see build_live_funding_readiness_snapshot).")
     parser.add_argument("--security-audit-report", type=Path, default=None, help="Saved output of python -m apex.security_audit --json.")
     parser.add_argument("--run-security-audit", action="store_true", help="Run the offline static security audit now.")
+    parser.add_argument("--hl-linkage", type=Path, default=None,
+                        help="Captured public Hyperliquid linkage answers (apex.hl_linkage_capture.v1, 24 hours or newer) for C04.")
     parser.add_argument("--oms-table", action="store_true", help="Print the 21-switch Markdown table and exit.")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Print the full snapshot as JSON.")
     args = parser.parse_args(argv)
@@ -1451,7 +1583,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         evidence["security_audit"] = doc
     elif args.run_security_audit:
         evidence["security_audit"] = _run_security_audit(root)
-    snapshot = build_live_funding_readiness_snapshot(root, args.state_dir, now_ms=args.now_ms, evidence=evidence)
+    reader = None
+    if args.hl_linkage is not None:
+        capture, _ = _read_json(args.hl_linkage.absolute().parent, args.hl_linkage.absolute())
+        reader = linkage_reader_from_capture(capture, time.time_ns() // 1_000_000 if args.now_ms is None else args.now_ms)
+    snapshot = build_live_funding_readiness_snapshot(root, args.state_dir, now_ms=args.now_ms, evidence=evidence,
+                                                     linkage_reader=reader)
     if args.as_json:
         print(json.dumps(snapshot, indent=2, sort_keys=True, default=str))
     else:
