@@ -20,13 +20,13 @@ const POOL = A(0x9101);
 const STRANGER = A(0xabab);
 const [EVC, VAULT, COL, VERIFIER, SWAPPER, LIQ] = [A(0xe0c), A(0xa11), A(0xc01), A(0x7e1), A(0x5a9), A(0x11d)];
 
-async function open(dir, mock, { prefix = "KEEPER", spec = keeperLiveSpec({}), extra = {} } = {}) {
+async function open(dir, mock, { prefix = "KEEPER", spec = keeperLiveSpec({}), extra = {}, fsImpl } = {}) {
   fs.mkdirSync(dir, { recursive: true });
   const env = armedEnv(prefix, { keyFile: writeKeyFile(dir), extra });
   const events = [];
   const session = await S.openEvmLiveSession({
     config: S.resolveLiveArming(env, spec).config, env, stateDir: path.join(dir, "state"),
-    deps: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [], onEvent: (e) => events.push(e) },
+    deps: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [], onEvent: (e) => events.push(e), ...(fsImpl ? { fsImpl } : {}) },
   });
   return { session, events };
 }
@@ -193,6 +193,36 @@ test("replaced / consumed nonce: refused until our own hash is found (a lagging 
     session.close();
   }
 }));
+
+test("a lost nonce-mark write after our own tx mined (full disk) heals on the next pass instead of blocking the chain", () => withDir(async (dir) => {
+  const mock = positive();
+  let markFails = false;
+  const fsImpl = { ...fs, renameSync: (from, to) => {
+    if (markFails && path.basename(String(to)).startsWith("live_nonce_mark_")) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+    return fs.renameSync(from, to);
+  } };
+  const { session } = await open(dir, mock, { extra: POOLS, fsImpl });
+  try {
+    const a = (await session.executePlans([pk(mock)])).results[0];
+    assert.equal(a.outcome, "BROADCAST");
+    mock.mine(a.txHash);
+    markFails = true; // the settle's mark write is lost (and nothing new may be signed while the mark cannot be written)
+    const during = (await session.executePlans([pk(mock)])).results[0];
+    assert.notEqual(during.outcome, "BROADCAST", JSON.stringify(during));
+    markFails = false; // disk healthy again
+    const after = (await session.executePlans([pk(mock)])).results[0];
+    assert.equal(after.outcome, "BROADCAST", `our own mined hash must heal the mark, not read as FOREIGN_NONCE: ${JSON.stringify(after)}`);
+    assert.equal(after.nonce, 1);
+  } finally {
+    session.close();
+  }
+}));
+
+test("calldata that is neither empty nor a whole selector is refused, even against an owner '0x' row", () => {
+  const policy = { rules: new Map([[`1|${POOL}|0x`, 0n]]), takeCallees: new Set() };
+  assert.equal(S.callPolicyProblem(policy, { chainId: 1, to: POOL, data: "0x" }), null);
+  for (const data of ["0x123456", "0x1", "0x1234567", "0xzz345678"]) assert.match(S.callPolicyProblem(policy, { chainId: 1, to: POOL, data }), /^CALL_DATA_MALFORMED/, data);
+});
 
 // keccak256 of the raw signed tx produced for these allowed plans by the pre-W65 session (same key, chain, fees)
 const PINNED = {

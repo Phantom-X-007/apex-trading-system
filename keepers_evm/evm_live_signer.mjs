@@ -1726,7 +1726,8 @@ export function decodeEvcBatchItems(data) {
 /** null when the call is allowed, else "CODE: detail". Pure; evaluated on the exact (to, data, value) about to be signed. */
 export function callPolicyProblem(policy, { chainId, to, data, value = 0n }) {
   const d = lc(data ?? "0x");
-  const selector = d.length >= 10 ? d.slice(0, 10) : "0x";
+  if (d !== "0x" && (d.length < 10 || d.length % 2 !== 0 || !/^0x[0-9a-f]*$/.test(d))) return `CALL_DATA_MALFORMED: calldata is neither empty nor a whole selector`;
+  const selector = d === "0x" ? "0x" : d.slice(0, 10);
   const max = policy?.rules?.get(`${chainId}|${lc(to)}|${selector}`);
   if (max === undefined) return `CALL_NOT_ALLOWLISTED: (${maskAddress(to)}, ${selector}) is not in this bot's allowlist`;
   if (value > max) return `CALL_VALUE_NOT_ALLOWED: value ${value} > allowed ${max}`;
@@ -2158,6 +2159,9 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         maxBlockNumber: c.submitMode === "relays" ? (headNum + BigInt(ch.submitter.bundleBlocks ?? config.bundleBlocks ?? 3)).toString() : null,
         expiring: ch.submitter.expiring === true, signedAtMs: now(), state: "SIGNED",
       };
+      // the nonce mark names this signed hash BEFORE the journal and the send: a later settle whose mark write is lost (full
+      // disk, crash) then heals on the next pass (our hash found mined) instead of blocking the chain as FOREIGN_NONCE forever
+      if (!ch.mark.write(Number(nonce), lc(signed.txHash))) return skip("NONCE_MARK_UNWRITABLE", "nothing was sent");
       if (!ch.journal.write(journalRec)) return skip("JOURNAL_FAILED", "PENDING_RECORD_UNWRITABLE (nothing was sent)");
       // ---- broadcast (HALT re-checked once more; a refusal here provably never left the process) ----------------
       const h2 = halt();
