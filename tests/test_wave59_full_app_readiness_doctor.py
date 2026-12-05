@@ -461,6 +461,44 @@ def test_s3_shell_mismatch_codeowners_drift_and_three_plane_contamination(tmp_pa
     assert cmap["s3_intafaced_three_plane_isolation"]["details"]["contamination_hits"]
 
 
+def test_s3_three_plane_check_reports_what_the_isolation_audit_returned(tmp_path: Path, monkeypatch):
+    # W66 (#650, W65 R-101): the audit says NOT_CHECKED for planes it cannot verify; the doctor never prints "isolation intact".
+    from apex.desk import intafaced_adapter as IA
+
+    root = _clone_doctor_repo(tmp_path / "repo")
+    chk = DOC._check_s3_intafaced_three_plane_isolation(root)
+    d = chk["details"]
+    assert chk["status"] == DOC.STATUS_PASS                               # the static lint is clean; nothing failed
+    assert d["isolation_audit_status"] == "NOT_CHECKED" and d["isolation_audit_verdict"] == "isolation_not_checked"
+    assert d["three_plane_isolated"] is False
+    assert d["plane_statuses"] == {"plane_1_apex_proprietary": "NOT_CHECKED", "plane_2_intafaced_builder": "NOT_CHECKED",
+                                   "plane_3_customer_self_custody": "NOT_CHECKED"}
+    assert chk["detail"].startswith("isolation audit returned NOT_CHECKED (plane_1_apex_proprietary NOT_CHECKED")
+    assert "isolation is not verified here" in chk["detail"] and "intact" not in chk["detail"]
+
+    real_audit = IA.audit_three_plane_isolation
+    monkeypatch.setattr(IA, "audit_three_plane_isolation", lambda: real_audit(apex_holds_customer_funds=True))
+    chk = DOC._check_s3_intafaced_three_plane_isolation(root)               # a breach the audit finds fails the check
+    assert chk["status"] == DOC.STATUS_FAIL and chk["details"]["isolation_audit_status"] == "BREACH"
+    assert any(e.startswith("isolation_audit_breach:APEX_MUST_NEVER_HOLD_CUSTOMER_FUNDS") for e in chk["details"]["errors"])
+
+    def forged():                                                          # flags that claim more than the checks support
+        doc = dict(real_audit())
+        doc["ok"] = doc["three_plane_isolated"] = True
+        doc["isolation_status"] = "ISOLATED"
+        return doc
+    monkeypatch.setattr(IA, "audit_three_plane_isolation", forged)
+    chk = DOC._check_s3_intafaced_three_plane_isolation(root)
+    assert chk["status"] == DOC.STATUS_FAIL and chk["details"]["three_plane_isolated"] is False
+    assert any(e.startswith("isolation_audit_certificate_invalid:") for e in chk["details"]["errors"])
+
+    def boom():
+        raise RuntimeError("audit unavailable")
+    monkeypatch.setattr(IA, "audit_three_plane_isolation", boom)
+    chk = DOC._check_s3_intafaced_three_plane_isolation(root)               # an audit that cannot run never passes
+    assert chk["status"] == DOC.STATUS_FAIL and "isolation_audit_unavailable:RuntimeError" in chk["details"]["errors"]
+
+
 # ---------------------------------------------------------------------------
 # 4. Estate Docs & Handoff Hygiene Verification
 # ---------------------------------------------------------------------------

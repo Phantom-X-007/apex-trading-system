@@ -28,7 +28,8 @@ Checks:
   live_status_feeds                7 /api/live/* + 5 /api/desk/* routes registered and viewer-safe; each feed's current status.
   rust_stage_kernels_contract      stage_kernels/<n> agrees across core_bridge.py, stage_kernels.rs and the N-API twins.
   rust_native_build_freshness      (advisory) native N-API binary / PyO3 wheel present and newer than their Rust sources.
-  owner_mainnet_posture            (advisory) arm_signed / flatten_keeps_stops / info_retry and the ARMED files.
+  owner_mainnet_posture            (advisory) flatten_keeps_stops / info_retry in config, that the loop accepts only a record arm()
+                                   signed (ARM_SIGNED_ALWAYS, #640), and the ARMED files.
   owner_disk_space                 (advisory) free disk: WARN < 20 GB (the tape recorder warns; it stops at 3 GB), FAIL < 5 GB.
   owner_foreign_host_journals      (advisory, never FAIL) a host-stamped journal holds rows another machine wrote (state/ copied
                                    between machines): WARN with journal names and foreign-row counts only.
@@ -65,6 +66,7 @@ STAGE57_ARM_ENVS: dict[str, str] = {
 }
 OWNER_CONFIG_SWITCHES: tuple[str, ...] = ("arm_signed", "flatten_keeps_stops", "info_retry")
 ARMED_FILES: tuple[str, ...] = ("state/mainnet/ARMED", "state/carry/ARMED", "state/bn_hl_pair/production/ARMED")
+MAINNET_LOOP_REL = "apex/live/mainnet.py"  # read as text/AST only (ARM_SIGNED_ALWAYS); never imported here
 
 LIVE_ROUTES: tuple[str, ...] = (
     "/api/live/mt5_bridge", "/api/live/fleet_reconcile", "/api/live/carry_runner", "/api/live/kernels",
@@ -1028,6 +1030,7 @@ def check_owner_mainnet_posture(root: Path, owner_actions: list[str]) -> dict[st
     errors: list[str] = []
     warnings: list[str] = []
     switches: dict[str, bool] = {k: False for k in OWNER_CONFIG_SWITCHES}
+    fks_written = False
     cfg_rel = "state/mainnet/config.json"
     probe = D._probe_lstat_rel(root, cfg_rel)
     cfg_state = "absent"
@@ -1043,8 +1046,21 @@ def check_owner_mainnet_posture(root: Path, owner_actions: list[str]) -> dict[st
             cfg_state = "present"
             # Only these three keys are read; the mainnet loop counts a switch on only as the JSON value true.
             switches = {k: doc.get(k) is True for k in OWNER_CONFIG_SWITCHES}
-    if not switches["arm_signed"]:
-        warnings.append("arm_signed is off: any ARMED file counts as armed, not only one arm() signed (audit Y07)")
+            fks_written = "flatten_keeps_stops" in doc
+    # W66 (#640, R-001): the loop accepts only an ARMED record arm() signed, whatever config.json says (ARM_SIGNED_ALWAYS), and Go
+    # live writes arm_signed and flatten_keeps_stops true into config.json. Confirmed from the loop's own source (AST, never
+    # imported); if that constant is missing or not True the old Y07 warning stands, because then the config switch decides.
+    consts, _cerr = D._extract_top_level_constants(root / MAINNET_LOOP_REL)
+    arm_signed_always = isinstance(consts, dict) and consts.get("ARM_SIGNED_ALWAYS") is True
+    if not arm_signed_always and not switches["arm_signed"]:
+        warnings.append("arm_signed is off and apex/live/mainnet.py does not set ARM_SIGNED_ALWAYS = True: an unsigned ARMED file "
+                        "may count as armed (audit Y07)")
+    if cfg_state == "present" and fks_written and not switches["flatten_keeps_stops"]:
+        warnings.append("flatten_keeps_stops is off in state/mainnet/config.json: a FLATTEN cancels the reduce-only stops before "
+                        "closing; Go live (arm()) refuses until it is true and turns it on (R-017)")
+    elif not switches["flatten_keeps_stops"]:
+        warnings.append("flatten_keeps_stops not yet written to state/mainnet/config.json (the loop default is on); the first Go live "
+                        "writes it true (R-017)")
     armed_present: list[str] = []
     for rel in ARMED_FILES:
         pr = D._probe_lstat_rel(root, rel)
@@ -1054,15 +1070,18 @@ def check_owner_mainnet_posture(root: Path, owner_actions: list[str]) -> dict[st
             armed_present.append(rel)
     if armed_present:
         warnings.append(f"ARMED present: {','.join(armed_present)}")
-    if not switches["arm_signed"] or not switches["flatten_keeps_stops"] or not switches["info_retry"]:
+    if (not arm_signed_always and not switches["arm_signed"]) or not switches["info_retry"]:
         owner_actions.append(
             "Owner posture: set the audited kill-path switches to JSON true in state/mainnet/config.json before arming "
-            "(arm_signed Y07, flatten_keeps_stops E03/E04, info_retry E02); only the owner edits that file."
+            + ("(arm_signed Y07, info_retry E02)" if not arm_signed_always else "(info_retry E02)")
+            + "; Go live writes arm_signed and flatten_keeps_stops itself. Only the owner edits that file."
         )
     return _check("owner_mainnet_posture", "Owner Mainnet Posture: Kill-Path Switches & ARMED Files (advisory)", errors,
                   f"config {cfg_state}: " + ", ".join(f"{k}={'on' if v else 'off'}" for k, v in switches.items())
+                  + f" | signed ARMED only: {'always (ARM_SIGNED_ALWAYS)' if arm_signed_always else 'per config switch'}"
                   + f" | ARMED files present: {len(armed_present)}",
-                  {"config_state": cfg_state, "switches": switches, "armed_files_present": armed_present},
+                  {"config_state": cfg_state, "switches": switches, "arm_signed_always": arm_signed_always,
+                   "flatten_keeps_stops_written": fks_written, "armed_files_present": armed_present},
                   warnings=warnings, hard=False)
 
 

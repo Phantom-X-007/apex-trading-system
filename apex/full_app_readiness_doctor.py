@@ -1896,12 +1896,45 @@ def _check_s3_intafaced_three_plane_isolation(root: Path) -> dict[str, Any]:
             if acct and builder and acct == builder:
                 errors.append("config_plane_collision:apex_account_equals_intafaced_builder")
 
+    # W66: report what the isolation audit itself returns (W65 R-101, #650). The checks above are a static lint; they never prove
+    # isolation, and the audit reports NOT_CHECKED for every plane it cannot verify (Hyperliquid entity links are read only by the
+    # Stage 2 C04 arm-time check). A BREACH, a failed seal/invariant check or an audit that cannot run fails this check.
+    audit_status: str | None = None
+    audit_verdict: str | None = None
+    plane_statuses: dict[str, str] = {}
+    audit_violations: list[str] = []
+    try:
+        from apex.desk import intafaced_adapter as _ia  # local import: pure, paper-only, no I/O
+
+        audit_doc = _ia.audit_three_plane_isolation()
+        _sealed_ok, audit_verdict = _ia.verify_three_plane_audit_certificate(audit_doc)
+        audit_status = str(audit_doc.get("isolation_status"))
+        planes = audit_doc.get("plane_checks")
+        if isinstance(planes, Mapping):
+            plane_statuses = {str(k): str(v.get("status")) for k, v in planes.items() if isinstance(v, Mapping)}
+        raw_violations = audit_doc.get("violations")
+        audit_violations = [str(v) for v in raw_violations[:5]] if isinstance(raw_violations, list) else ["invalid_violations"]
+    except Exception as exc:  # noqa: BLE001 - an audit that cannot run is reported as a failure, never as a pass
+        errors.append(f"isolation_audit_unavailable:{type(exc).__name__}")
+    if audit_status is not None:
+        if audit_verdict not in ("ok", "isolation_not_checked", "isolation_failed"):
+            errors.append(f"isolation_audit_certificate_invalid:{audit_verdict}")
+        if audit_status == "BREACH" or audit_violations:
+            errors.append(f"isolation_audit_breach:{','.join(audit_violations) or 'plane_failed'}")
+        elif audit_status not in ("ISOLATED", "NOT_CHECKED"):
+            errors.append(f"isolation_audit_unknown_status:{audit_status[:32]}")
+    planes_text = ", ".join(f"{k} {v}" for k, v in plane_statuses.items()) or "no plane statuses"
+
     status = STATUS_FAIL if errors else STATUS_PASS
-    detail = (
-        f"3-plane isolation intact (intafaced_adapter paper-only, 0 cross-contamination markers across {live_files_scanned} apex/live/*.py files)"
-        if not errors
-        else f"Three-plane isolation failure: {'; '.join(errors)}"
-    )
+    if errors:
+        detail = f"Three-plane isolation failure: {'; '.join(errors)}"
+    elif audit_status == "ISOLATED":
+        detail = (f"isolation audit returned ISOLATED ({planes_text}); static lint clean (intafaced_adapter paper-only, "
+                  f"0 cross-contamination markers across {live_files_scanned} apex/live/*.py files)")
+    else:
+        detail = (f"isolation audit returned {audit_status} ({planes_text}): isolation is not verified here, venue entity "
+                  f"linkage is read only by the Stage 2 C04 arm-time check; static lint clean (intafaced_adapter paper-only, "
+                  f"0 cross-contamination markers across {live_files_scanned} apex/live/*.py files)")
     return _make_check(
         "s3_intafaced_three_plane_isolation",
         "Intafaced 3-Plane Isolation Invariants",
@@ -1911,6 +1944,10 @@ def _check_s3_intafaced_three_plane_isolation(root: Path) -> dict[str, Any]:
             "live_files_scanned": live_files_scanned,
             "contamination_hits": contamination_hits,
             "errors": errors,
+            "isolation_audit_status": audit_status,
+            "isolation_audit_verdict": audit_verdict,
+            "plane_statuses": plane_statuses,
+            "three_plane_isolated": audit_status == "ISOLATED" and not errors,
         },
     )
 

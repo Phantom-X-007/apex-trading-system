@@ -122,8 +122,10 @@ def test_pass_fixture_every_new_check_and_verdict_shape(repo: Path):
         assert cmap[cid]["hard"] is (cid not in ADVISORY), cid
         if cid not in ADVISORY:
             assert cmap[cid]["status"] == DOC.STATUS_PASS, (cid, cmap[cid]["detail"])
-    # advisory WARNs (no native build in a temp tree, arm_signed off) never block READY_DISARMED
+    # advisory WARNs (no native build in a temp tree, flatten_keeps_stops not yet written by Go live) never block READY_DISARMED
     assert cmap["owner_mainnet_posture"]["status"] == DOC.STATUS_WARN
+    assert cmap["owner_mainnet_posture"]["details"]["arm_signed_always"] is True
+    assert any("flatten_keeps_stops not yet written" in w for w in cmap["owner_mainnet_posture"]["details"]["warnings"])
     assert rep["summary"]["hard_warned"] == 0 and rep["summary"]["failed"] == 0
     assert rep["overall_verdict"] == DOC.VERDICT_READY_DISARMED
     assert list(rep["stages"]) == list(DOC.STAGE_KEYS)
@@ -354,9 +356,24 @@ def test_owner_posture_switches_armed_files_and_corrupt_config(repo: Path):
     assert "cap_usd" not in json.dumps(chk)                       # nothing else is read from the config
 
     _write_json(cfg, {"arm_signed": "true", "flatten_keeps_stops": True, "info_retry": 1})   # only JSON true counts
+    rep = _run(repo)
+    chk = _checks(rep)["owner_mainnet_posture"]
+    assert chk["details"]["switches"]["arm_signed"] is False and chk["details"]["switches"]["info_retry"] is False
+    # W66 (#640): the loop accepts only a record arm() signed whatever config says, so arm_signed off is no longer a warning
+    assert chk["status"] == DOC.STATUS_PASS and chk["details"]["warnings"] == [] and chk["details"]["arm_signed_always"] is True
+    assert "signed ARMED only: always (ARM_SIGNED_ALWAYS)" in chk["detail"] and "any ARMED" not in json.dumps(rep)
+    assert any("info_retry E02" in a and "arm_signed Y07" not in a for a in rep["owner_action_items"])
+
+    _write_json(cfg, {"arm_signed": True, "flatten_keeps_stops": False, "info_retry": True})   # explicitly off: a real gap
     chk = _checks(_run(repo))["owner_mainnet_posture"]
-    assert chk["status"] == DOC.STATUS_WARN and chk["details"]["switches"]["arm_signed"] is False
-    assert chk["details"]["switches"]["info_retry"] is False
+    assert chk["status"] == DOC.STATUS_WARN and chk["details"]["flatten_keeps_stops_written"] is True
+    assert any("flatten_keeps_stops is off" in w and "cancels the reduce-only stops" in w for w in chk["details"]["warnings"])
+
+    _write_json(cfg, {"arm_signed": True, "info_retry": True})                    # not yet written: advisory until the first Go live
+    chk = _checks(_run(repo))["owner_mainnet_posture"]
+    assert chk["status"] == DOC.STATUS_WARN and chk["details"]["flatten_keeps_stops_written"] is False
+    assert chk["details"]["warnings"] == [
+        "flatten_keeps_stops not yet written to state/mainnet/config.json (the loop default is on); the first Go live writes it true (R-017)"]
 
     (repo / "state" / "carry").mkdir(parents=True)
     (repo / "state" / "carry" / "ARMED").write_text("owner\n", encoding="utf-8")
@@ -367,6 +384,22 @@ def test_owner_posture_switches_armed_files_and_corrupt_config(repo: Path):
     rep = _run(repo)
     assert _checks(rep)["owner_mainnet_posture"]["status"] == DOC.STATUS_FAIL
     assert rep["overall_verdict"] == DOC.VERDICT_BLOCKED
+
+
+def test_owner_posture_arm_signed_warning_returns_if_the_loop_stops_enforcing_signatures(repo: Path):
+    # W66: the doctor only drops the Y07 warning because apex/live/mainnet.py sets ARM_SIGNED_ALWAYS = True (#640, read by AST).
+    _write_json(repo / "state" / "mainnet" / "config.json", {"flatten_keeps_stops": True, "info_retry": True})
+    chk = _checks(_run(repo))["owner_mainnet_posture"]
+    assert chk["status"] == DOC.STATUS_PASS and chk["details"]["arm_signed_always"] is True
+    _mutate(repo, "apex/live/mainnet.py", "ARM_SIGNED_ALWAYS = True", "ARM_SIGNED_ALWAYS = False")
+    rep = _run(repo)
+    chk = _checks(rep)["owner_mainnet_posture"]
+    assert chk["status"] == DOC.STATUS_WARN and chk["details"]["arm_signed_always"] is False
+    assert any("unsigned ARMED file may count as armed" in w for w in chk["details"]["warnings"])
+    assert "signed ARMED only: per config switch" in chk["detail"]
+    assert any("arm_signed Y07" in a for a in rep["owner_action_items"])
+    (repo / "apex" / "live" / "mainnet.py").unlink()                             # unreadable source: never assumed enforced
+    assert _checks(_run(repo))["owner_mainnet_posture"]["details"]["arm_signed_always"] is False
 
 
 @pytest.mark.parametrize("free_gb,status,verdict", [
