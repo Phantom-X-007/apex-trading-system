@@ -457,7 +457,9 @@ test("live config preflight (no I/O): key, https-only endpoints without userinfo
 // ---------------------------------------------------------------------------------------------------------------
 async function openSession({ dir, mock, prefix = "KEEPER", spec = keeperLiveSpec({}), executor = null, extraEnv = {}, haltFiles = [], breaker, clock } = {}) {
   const keyFile = writeKeyFile(dir);
-  const env = armedEnv(prefix, { keyFile, executor, extra: extraEnv });
+  // W65: the call policy only admits configured callees; the test pools 0x9001..0x9004 are configured PegKeeper pools
+  const pools = JSON.stringify([0x9001, 0x9002, 0x9003, 0x9004].map((n) => ({ address: A(n) })));
+  const env = armedEnv(prefix, { keyFile, executor, extra: { KEEPER_PEGKEEPER_POOLS_JSON: pools, ...extraEnv } });
   const arming = S.resolveLiveArming(env, executor ? { ...spec, requiresV3: () => true } : spec);
   const events = [];
   const session = await S.openEvmLiveSession({
@@ -603,7 +605,7 @@ test("a HALT that appears after signing but before broadcast: nothing leaves the
     return fs.statSync(f, ...rest);
   } };
   const keyFile = writeKeyFile(dir);
-  const env = armedEnv("KEEPER", { keyFile });
+  const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ address: pool }]) } });
   const arming = S.resolveLiveArming(env, keeperLiveSpec({}));
   const session = await S.openEvmLiveSession({ config: arming.config, env, stateDir: path.join(dir, "state"), deps: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [halt], fsImpl } });
   try {
@@ -757,7 +759,7 @@ test("sequencer mode (L2): eth_sendRawTransaction only to the configured sequenc
     const keyFile = writeKeyFile(dir);
     const env = {
       KEEPER_LIVE_ARMED: "1", KEEPER_PRIVATE_KEY_FILE: keyFile, KEEPER_LIVE_CHAIN_IDS: "8453", KEEPER_LIVE_RPC_URLS_8453: RPC_URL,
-      KEEPER_SEQUENCER_URLS_8453: SEQUENCER_URL,
+      KEEPER_SEQUENCER_URLS_8453: SEQUENCER_URL, KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ address: target }]),
     };
     const cfg = S.resolveLiveArming(env, keeperLiveSpec({})).config;
     assert.equal(cfg.chains.get(8453).submitMode, "sequencer", "Base defaults to sequencer submission");
@@ -889,7 +891,7 @@ test("keepers live plans: Sky Dog.bark / Clipper.redo re-encoded with the live b
       ],
     },
   };
-  const takes = parseSkyTakes(JSON.stringify([{ clipper: A(0x800), auctionId: "42", amt: "1000000000000000000", max: "3000000000000000000000000000000", who: A(0x900), data: "0x1234", minProfitDaiWad: "25000000000000000000" }]));
+  const takes = parseSkyTakes(JSON.stringify([{ clipper: A(0x800), auctionId: "42", amt: "1000000000000000000", max: "3000000000000000000000000000000", who: A(0x900), data: "0x1234", minProfitDaiWad: "25000000000000000000" }]), { callees: A(0x900) });
   const { plans, skipped } = buildKeeperLivePlans({ keepers, ethPriceUsdWad: 3_000n * WAD, beneficiary, takes });
   assert.deepEqual(skipped, []);
   assert.deepEqual(plans.map((p) => p.source), ["sky_dog_bark", "sky_clipper_redo", "sky_clipper_take"]);
@@ -899,7 +901,7 @@ test("keepers live plans: Sky Dog.bark / Clipper.redo re-encoded with the live b
   assert.equal(plans[1].data, E.encodeClipperRedo({ id: 42n, kpr: beneficiary }));
   assert.equal(plans[2].data.slice(0, 10), E.EOA_SELECTORS.clipperTake);
   assert.deepEqual(buildKeeperLivePlans({ keepers, ethPriceUsdWad: null, beneficiary }).skipped, [{ reason: "NO_LIVE_ETH_USD_PRICE" }]);
-  assert.throws(() => parseSkyTakes(JSON.stringify([{ clipper: A(1), auctionId: "1", amt: "1", max: "1", who: A(2), minProfitDaiWad: "0" }])), /minProfitDaiWad must be > 0/);
+  assert.throws(() => parseSkyTakes(JSON.stringify([{ clipper: A(1), auctionId: "1", amt: "1", max: "1", who: A(2), minProfitDaiWad: "0" }]), { callees: A(2) }), /minProfitDaiWad must be > 0/);
   assert.equal(resolveKeeperBeneficiary({ KEEPER_BENEFICIARY_ADDRESS: S.ZERO_ADDRESS }, A(0xabc)), A(0xabc), "a zero beneficiary falls back to the signer");
   assert.equal(resolveKeeperBeneficiary({ KEEPER_BENEFICIARY_ADDRESS: A(0xdef) }, A(0xabc)), A(0xdef));
 
@@ -908,7 +910,7 @@ test("keepers live plans: Sky Dog.bark / Clipper.redo re-encoded with the live b
   const mock = createMockEvm({ onCall: () => ({ result: `0x${word(7n)}` }) });
   try {
     const keyFile = writeKeyFile(dir);
-    const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: path.join(dir, "state"), KEEPER_SKY_TAKES_JSON: JSON.stringify([{ clipper: A(0x800), auctionId: "42", amt: "1000000000000000000", max: "3000000000000000000000000000000", who: A(0x900), data: "0x1234", minProfitDaiWad: "25000000000000000000" }]) } });
+    const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: path.join(dir, "state"), KEEPER_SKY_DOG_ADDRESS: A(0x700), KEEPER_SKY_AUCTIONS_JSON: JSON.stringify([{ ilk: "ETH-A", clipper: A(0x800), auctionId: 42 }]), KEEPER_SKY_TAKE_CALLEES: A(0x900), KEEPER_SKY_TAKES_JSON: JSON.stringify([{ clipper: A(0x800), auctionId: "42", amt: "1000000000000000000", max: "3000000000000000000000000000000", who: A(0x900), data: "0x1234", minProfitDaiWad: "25000000000000000000" }]) } });
     const config = loadRunnerConfig({ ...env, KEEPER_LIVE_ARMED: "0" });
     const breaker = createKeeperBreaker({ statePath: config.breakerStatePath, haltPath: config.haltPath });
     const live = await openKeeperLive({ env, config, armedConfig: S.resolveLiveArming(env, keeperLiveSpec(env)).config, breaker, deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } } });
@@ -959,7 +961,7 @@ test("a builder's private eth_sendRawTransaction pool has no block expiry: the r
   const mock = createMockEvm({ onCall: () => ({ result: `0x${word(1n)}` }) });
   try {
     const keyFile = writeKeyFile(dir);
-    const env = { ...armedEnv("KEEPER", { keyFile }), KEEPER_RELAYS_1: `buildernet=${RELAY_URL}|eth_sendRawTransaction`, KEEPER_DROP_AFTER_MS: "60000" };
+    const env = { ...armedEnv("KEEPER", { keyFile }), KEEPER_RELAYS_1: `buildernet=${RELAY_URL}|eth_sendRawTransaction`, KEEPER_DROP_AFTER_MS: "60000", KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ address: A(0x9006) }]) };
     const cfg = S.resolveLiveArming(env, keeperLiveSpec({})).config;
     const session = await S.openEvmLiveSession({ config: cfg, env, stateDir: path.join(dir, "state"), deps: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [], now: () => clock } });
     const r = await session.executeOne({ id: "raw", chainId: 1, kind: "EOA", to: A(0x9006), data: `0x1c1b8772${"00".repeat(32)}`, expectedProfitWei: 10n ** 16n });
@@ -1003,7 +1005,7 @@ test("PegKeeperV2.update live return regression: 1 wei or sub-gas eth_call retur
   const mock = createMockEvm({ onCall: ({ to }) => (to === pool ? { result: `0x${word(liveReturnRaw)}` } : null) });
   try {
     const keyFile = writeKeyFile(dir);
-    const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: path.join(dir, "state") } });
+    const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: path.join(dir, "state"), KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ address: pool }]) } });
     const config = loadRunnerConfig({ ...env, KEEPER_LIVE_ARMED: "0" });
     const breaker = createKeeperBreaker({ statePath: config.breakerStatePath, haltPath: config.haltPath });
     const live = await openKeeperLive({ env, config, armedConfig: S.resolveLiveArming(env, keeperLiveSpec(env)).config, breaker, deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } } });
@@ -1054,7 +1056,7 @@ test("custom KEEPER_HALT_FILE outside stateDir is enforced fail-closed at h1/h2 
   try {
     const keyFile = writeKeyFile(dir);
     const stateDir = path.join(dir, "state");
-    const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: stateDir, KEEPER_HALT_FILE: customHalt } });
+    const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: stateDir, KEEPER_HALT_FILE: customHalt, KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ address: pool }]) } });
     const config = loadRunnerConfig({ ...env, KEEPER_LIVE_ARMED: "0" });
     const breaker = createKeeperBreaker({ statePath: config.breakerStatePath, haltPath: config.haltPath });
     // Note: do NOT pass deps.live.haltFiles — exercise openKeeperLive's real haltFiles assembly (with repoRoot isolated to dir)

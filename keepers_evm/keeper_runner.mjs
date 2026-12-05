@@ -1766,7 +1766,7 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
   });
   try {
     const beneficiary = resolveKeeperBeneficiary(env, session.signerAddress);
-    const takes = parseSkyTakes(env.KEEPER_SKY_TAKES_JSON);
+    const takes = parseSkyTakes(env.KEEPER_SKY_TAKES_JSON, { callees: env.KEEPER_SKY_TAKE_CALLEES });
     config.keeperAddress = beneficiary;
     return {
       signerAddress: session.signerAddress,

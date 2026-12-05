@@ -1621,6 +1621,162 @@ export function computePriorityBid({ expectedProfitWei = null, gasLimit, baseFee
   return bid > maxPriorityWei ? maxPriorityWei : bid;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// W65 call policy (SIGN-1 / R-214): a per-bot (chainId, to, selector) -> maxValueWei allowlist built at session open
+// from the builders' own env. Empty -> every call is refused. value > 0 needs an explicit owner row; EVC batch items
+// may never move or approve ERC-20; a Clipper.take `who` must be an owner-listed callee.
+// ---------------------------------------------------------------------------------------------------------------
+const sig4 = (s) => functionSelector(s);
+export const POLICY_SELECTORS = Object.freeze({
+  pegKeeperUpdate: sig4("update(address)"), dogBark: sig4("bark(bytes32,address,address)"), clipperRedo: sig4("redo(uint256,address)"),
+  clipperTake: sig4("take(uint256,uint256,uint256,address,bytes)"), evcBatch: sig4("batch((address,address,uint256,bytes)[])"),
+});
+/** The only EVC self-calls the Euler builder emits; anything else on the EVC (call, controlCollateral, batch...) could wrap a transfer. */
+const EVC_SELF_SELECTORS = Object.freeze([sig4("enableController(address,address)"), sig4("enableCollateral(address,address)")]);
+const V3_STEP = "(address,address,address,uint8,uint256,uint256,bytes)";
+/** ApexAtomicFlashExecutorV3 entrypoints (pinned equal to executor_v3_encoder V3_SELECTORS by test). */
+export const V3_ENTRY_SELECTORS = Object.freeze([
+  "executeUniV4Unlock(address,bytes,address,uint256)", `executeFlashSteps(uint8,address,address,uint256,${V3_STEP}[],address,uint256)`,
+  `executeMorphoPreLiq(address,bytes,${V3_STEP}[],address,uint256)`, `executeBatchSteps(${V3_STEP}[],address,uint256)`,
+].map(sig4));
+export const ERC20_MOVE_SELECTORS = Object.freeze(["transfer(address,uint256)", "approve(address,uint256)", "transferFrom(address,address,uint256)"].map(sig4));
+const SEL_RE = /^0x(?:[0-9a-f]{8})?$/;
+
+function jsonRows(raw) {
+  try {
+    const v = JSON.parse(String(raw ?? "").trim() || "[]");
+    return Array.isArray(v) ? v : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Build the session's call policy. Throws CALL_POLICY_INVALID on a malformed ${P}_ALLOWED_CALLS_JSON row. */
+export function buildEvmCallPolicy({ config, env = {} }) {
+  const rules = new Map();
+  const add = (chainId, to, selector, maxValueWei = 0n) => {
+    if (isValidAddress(to)) rules.set(`${chainId}|${lc(to)}|${selector}`, maxValueWei);
+  };
+  const chainIds = [...(config.chains?.keys?.() ?? [])];
+  const everywhere = (to, selector) => chainIds.forEach((cid) => add(cid, to, selector));
+  for (const c of config.chains?.values?.() ?? []) if (c.executorV3) V3_ENTRY_SELECTORS.forEach((s) => add(c.chainId, c.executorV3, s));
+  if (config.prefix === "KEEPER") {
+    if (env.KEEPER_ENABLE_PEGKEEPER !== "0") jsonRows(env.KEEPER_PEGKEEPER_POOLS_JSON).forEach((p) => everywhere(p?.address, POLICY_SELECTORS.pegKeeperUpdate));
+    if (env.KEEPER_ENABLE_SKY !== "0") {
+      everywhere(String(env.KEEPER_SKY_DOG_ADDRESS ?? "").trim(), POLICY_SELECTORS.dogBark);
+      jsonRows(env.KEEPER_SKY_AUCTIONS_JSON).forEach((a) => everywhere(a?.clipper, POLICY_SELECTORS.clipperRedo));
+    }
+    jsonRows(env.KEEPER_SKY_TAKES_JSON).forEach((t) => everywhere(t?.clipper, POLICY_SELECTORS.clipperTake));
+  }
+  if (config.prefix === "HIDDEN_EDGES") add(Number(env.EULER_CHAIN_ID || 1), String(env.EULER_EVC ?? "").trim(), POLICY_SELECTORS.evcBatch);
+  const P = config.prefix;
+  const explicit = String(env[`${P}_ALLOWED_CALLS_JSON`] ?? "").trim();
+  if (explicit) {
+    let rows;
+    try {
+      rows = JSON.parse(explicit);
+    } catch {
+      rows = null;
+    }
+    if (!Array.isArray(rows)) throw new LiveSignerError("CALL_POLICY_INVALID", `${P}_ALLOWED_CALLS_JSON must be a JSON array`);
+    rows.forEach((r, i) => {
+      const sel = lc(r?.selector);
+      const max = /^\d{1,30}$/.test(String(r?.maxValueWei ?? "0")) ? BigInt(r?.maxValueWei ?? 0) : null;
+      const cids = r?.chainId === undefined ? chainIds : [Number(r.chainId)];
+      if (!isValidAddress(r?.to) || !SEL_RE.test(sel) || max === null || cids.some((c) => !Number.isSafeInteger(c) || c <= 0)) {
+        throw new LiveSignerError("CALL_POLICY_INVALID", `${P}_ALLOWED_CALLS_JSON[${i}] needs to, selector (0x + 8 hex, or 0x for no data), maxValueWei`);
+      }
+      cids.forEach((cid) => add(cid, r.to, sel, max));
+    });
+  }
+  const takeCallees = new Set(String(env.KEEPER_SKY_TAKE_CALLEES ?? "").split(",").map((s) => lc(s.trim())).filter((a) => isValidAddress(a)));
+  return { rules, takeCallees, size: rules.size };
+}
+
+/** ABI-decode EVC.batch((address,address,uint256,bytes)[]) calldata into items, or null when malformed. */
+export function decodeEvcBatchItems(data) {
+  try {
+    const b = hexToBytes(`0x${String(data).slice(10)}`);
+    const w = (off) => {
+      if (!Number.isSafeInteger(off) || off < 0 || off + 32 > b.length) throw new Error("short");
+      return bytesToBigInt(b.subarray(off, off + 32));
+    };
+    const num = (off) => {
+      const v = w(off);
+      if (v > BigInt(b.length)) throw new Error("offset");
+      return Number(v);
+    };
+    const arr = num(0);
+    const n = num(arr);
+    if (n < 1 || n > 64) return null;
+    const items = [];
+    for (let i = 0; i < n; i++) {
+      const t = arr + 32 + num(arr + 32 + 32 * i);
+      const dOff = t + num(t + 96);
+      const len = num(dOff);
+      if (dOff + 32 + len > b.length) return null;
+      items.push({ target: `0x${w(t).toString(16).padStart(40, "0")}`, value: w(t + 64), data: bytesToHex(b.subarray(dOff + 32, dOff + 32 + len)) });
+    }
+    return items;
+  } catch {
+    return null;
+  }
+}
+
+/** null when the call is allowed, else "CODE: detail". Pure; evaluated on the exact (to, data, value) about to be signed. */
+export function callPolicyProblem(policy, { chainId, to, data, value = 0n }) {
+  const d = lc(data ?? "0x");
+  if (d !== "0x" && (d.length < 10 || d.length % 2 !== 0 || !/^0x[0-9a-f]*$/.test(d))) return `CALL_DATA_MALFORMED: calldata is neither empty nor a whole selector`;
+  const selector = d === "0x" ? "0x" : d.slice(0, 10);
+  const max = policy?.rules?.get(`${chainId}|${lc(to)}|${selector}`);
+  if (max === undefined) return `CALL_NOT_ALLOWLISTED: (${maskAddress(to)}, ${selector}) is not in this bot's allowlist`;
+  if (value > max) return `CALL_VALUE_NOT_ALLOWED: value ${value} > allowed ${max}`;
+  if (selector === POLICY_SELECTORS.clipperTake) {
+    const who = d.length >= 10 + 64 * 4 ? `0x${d.slice(10 + 64 * 3 + 24, 10 + 64 * 4)}` : "";
+    if (!policy.takeCallees.has(who)) return "TAKE_CALLEE_NOT_ALLOWLISTED: Clipper.take who is not on KEEPER_SKY_TAKE_CALLEES";
+  }
+  if (selector === POLICY_SELECTORS.evcBatch) {
+    const items = decodeEvcBatchItems(d);
+    if (!items) return "EVC_BATCH_MALFORMED: cannot decode the batch items";
+    for (const [i, it] of items.entries()) {
+      if (ERC20_MOVE_SELECTORS.includes(it.data.slice(0, 10))) return `EVC_ITEM_TOKEN_MOVE: item ${i} is an ERC-20 transfer/approve/transferFrom`;
+      if (it.value > 0n) return `EVC_ITEM_VALUE: item ${i} carries value`;
+      if (lc(it.target) === lc(to) && !EVC_SELF_SELECTORS.includes(it.data.slice(0, 10))) return `EVC_ITEM_EVC_CALL: item ${i} calls the EVC beyond enableController/enableCollateral`;
+    }
+  }
+  return null;
+}
+
+/** The durable nonce mark of one (chain, signer): { next, lastHash } = the latest nonce this journal accounts for. */
+export const nonceMarkPath = (stateDir, chainId, address) => path.join(stateDir, `live_nonce_mark_${chainId}_${lc(address)}.json`);
+function createNonceMark(file, fsImpl) {
+  return {
+    file,
+    read() {
+      let raw;
+      try {
+        raw = fsImpl.readFileSync(file, "utf8");
+      } catch (err) {
+        return err?.code === "ENOENT" ? null : { corrupt: true };
+      }
+      try {
+        const m = JSON.parse(raw);
+        return Number.isSafeInteger(m?.next) && m.next >= 0 ? m : { corrupt: true };
+      } catch {
+        return { corrupt: true };
+      }
+    },
+    write(next, lastHash = null) {
+      try {
+        fsyncWrite(fsImpl, file, `${JSON.stringify({ schema: "APEX_EVM_LIVE_NONCE_MARK_V1", next, lastHash })}\n`);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  };
+}
+
 /**
  * Open a live session for one bot (call only after loadEvmLiveConfig(...).ok). Order: key -> signer locks (every chain)
  * -> eth_chainId check -> V3 executor checks (code, operator == signer, not paused, treasury != signer) -> journals +
@@ -1652,6 +1808,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
   if (!relayAuthSigner && [...config.chains.values()].some((c) => c.submitMode === "relays")) {
     throw new LiveSignerError("NO_RELAY_AUTH_KEY", `relays mode needs ${config.prefix}_RELAY_AUTH_KEY_FILE (never the funds key)`);
   }
+  const callPolicy = buildEvmCallPolicy({ config, env });
   const locks = [];
   const chains = new Map();
   const releaseAll = () => {
@@ -1703,7 +1860,8 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       const journal = createPendingJournal(pendingJournalPath(stateDir, c.chainId, signer.address), { fsImpl });
       journal.load();
       const telemetry = createGasTelemetry({ rpc, address: signer.address, gasAsset: c.gasAsset, floorWei: config.gasFloorWei ?? 0n, now });
-      chains.set(c.chainId, { cfg: c, rpc, submitter, journal, telemetry, last: null, lastReconcile: null });
+      const mark = createNonceMark(nonceMarkPath(stateDir, c.chainId, signer.address), fsImpl);
+      chains.set(c.chainId, { cfg: c, rpc, submitter, journal, mark, telemetry, last: null, lastReconcile: null });
     }
   } catch (err) {
     releaseAll();
@@ -1717,6 +1875,33 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     recent.push(r);
     if (recent.length > 25) recent.shift();
   };
+
+  /**
+   * After a settle: a mined record moves the mark past its nonce; any other outcome leaves it at the record's nonce and
+   * remembers the hash (only that hash, found mined later, can explain a +1 nonce without a foreign transaction).
+   */
+  const markSettled = (ch, rec, mined) => ch.mark.write(mined ? rec.nonce + 1 : rec.nonce, mined ? null : lc(rec.hash));
+
+  /** null when the chain's latest nonce is the one this journal accounts for; else refuse (and record) FOREIGN_NONCE. */
+  async function foreignNonceProblem(ch, latest) {
+    const m = ch.mark.read();
+    if (m?.corrupt) return `NONCE_MARK_CORRUPT: ${path.basename(ch.mark.file)}; check the wallet, then remove it`;
+    if (!m) {
+      // first send ever on this (chain, key): adopt the chain's nonce as the baseline (the journal is clear here)
+      if (!ch.mark.write(Number(latest))) return "NONCE_MARK_UNWRITABLE (nothing was signed)";
+      emit("LIVE_NONCE_BASELINE", { chainId: ch.cfg.chainId, nonce: Number(latest) });
+      return null;
+    }
+    if (BigInt(m.next) === latest) return null;
+    if (latest === BigInt(m.next) + 1n && m.lastHash && isValidMinedReceipt(await ch.rpc.call("eth_getTransactionReceipt", [m.lastHash]), m.lastHash)) {
+      // our own last transaction did land after all (a lagging read node): account for it, nothing foreign happened
+      if (!ch.mark.write(Number(latest), m.lastHash)) return "NONCE_MARK_UNWRITABLE (nothing was signed)";
+      emit("LIVE_NONCE_MARK_HEALED", { chainId: ch.cfg.chainId, hash: m.lastHash, nonce: Number(latest) });
+      return null;
+    }
+    emit("LIVE_FOREIGN_NONCE", { chainId: ch.cfg.chainId, expected: m.next, latest: Number(latest) });
+    return `FOREIGN_NONCE: chain nonce ${latest} != journal ${m.next}; a transaction this journal does not know used this key. Check the wallet, then remove ${path.basename(ch.mark.file)}`;
+  }
 
   async function reconcile(chainId) {
     const ch = chains.get(chainId);
@@ -1739,6 +1924,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
           breaker.recordRevert({ chainId, gasCostWei });
         }
         if (!ch.journal.settle(rec.hash)) return (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash });
+        markSettled(ch, rec, true);
         stats.reconciled += 1;
         emit(ok ? "LIVE_TX_MINED" : "LIVE_TX_REVERTED", { chainId, hash: rec.hash, nonce: rec.nonce, gasCostWei: gasCostWei.toString() });
         return (ch.lastReconcile = { state: ok ? "MINED_SUCCESS" : "MINED_REVERTED", hash: rec.hash, gasCostWei: gasCostWei.toString() });
@@ -1755,6 +1941,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         const again = await ch.rpc.call("eth_getTransactionReceipt", [rec.hash]);
         if (isValidMinedReceipt(again, rec.hash)) return reconcile(chainId);
         if (!ch.journal.settle(rec.hash)) return (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash });
+        markSettled(ch, rec, false); // the mark stays at rec.nonce: the next send sees FOREIGN_NONCE until our hash is found
         stats.reconciled += 1;
         emit("LIVE_NONCE_CONSUMED_BY_OTHER", { chainId, hash: rec.hash, nonce: rec.nonce });
         return (ch.lastReconcile = { state: "NONCE_CONSUMED_BY_OTHER", hash: rec.hash });
@@ -1762,6 +1949,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       if (rec.state === "SIGNED_NOT_SENT") {
         // written, then refused before any endpoint got the bytes: the transaction cannot exist anywhere else
         if (!ch.journal.settle(rec.hash)) return (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash });
+        markSettled(ch, rec, false);
         stats.reconciled += 1;
         return (ch.lastReconcile = { state: "NEVER_SENT", hash: rec.hash });
       }
@@ -1769,6 +1957,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         const maxBlock = BigInt(rec.maxBlockNumber ?? "0");
         if (headNum > maxBlock + 1n) {
           if (!ch.journal.settle(rec.hash)) return (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash });
+          markSettled(ch, rec, false);
           stats.reconciled += 1;
           stats.dropped += 1;
           emit("LIVE_TX_EXPIRED_UNMINED", { chainId, hash: rec.hash, nonce: rec.nonce, maxBlockNumber: maxBlock.toString() });
@@ -1780,6 +1969,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       if (known && typeof known === "object" && lc(known.hash) === lc(rec.hash)) return (ch.lastReconcile = { state: "PENDING_KNOWN", hash: rec.hash });
       if (known === null && now() - Number(rec.signedAtMs ?? now()) > config.dropAfterMs) {
         if (!ch.journal.settle(rec.hash)) return (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash });
+        markSettled(ch, rec, false);
         stats.reconciled += 1;
         stats.dropped += 1;
         emit("LIVE_TX_DROPPED_UNKNOWN", { chainId, hash: rec.hash, nonce: rec.nonce });
@@ -1939,6 +2129,12 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       if (worstCost > c.maxTxCostWei) return skip("GAS_CAP", `TX_COST_ABOVE_CAP: ${worstCost}`);
       const expectedCost = gasLimit * (windowBaseFee + priority);
       if (effectiveProfitWei - expectedCost < c.minNetProfitWei) return skip("UNPROFITABLE", `NET_BELOW_MIN: ${effectiveProfitWei - expectedCost}`);
+      // ---- call policy (W65): the exact (to, data, value) about to be signed ----------------------------------
+      const refused = callPolicyProblem(callPolicy, { chainId: c.chainId, to: plan.to, data, value });
+      if (refused) {
+        emit("LIVE_CALL_REFUSED", { chainId: c.chainId, opportunityId: base.id, reason: refused.slice(0, 120) });
+        return skip("POLICY_REFUSED", refused);
+      }
       // ---- nonce ---------------------------------------------------------------------------------------------
       const [latestHex, pendingHex] = await Promise.all([
         ch.rpc.call("eth_getTransactionCount", [from, "latest"]),
@@ -1947,6 +2143,9 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       const nonce = parseQuantity(latestHex, "nonce");
       const pending = parseQuantity(pendingHex, "pending nonce");
       if (pending > nonce) return skip("BLOCKED_PENDING", `UNKNOWN_PENDING_TX: pending ${pending} > latest ${nonce}`);
+      if (pending < nonce) return skip("BLOCKED_PENDING", `NONCE_RPC_DISAGREE: pending ${pending} < latest ${nonce}`);
+      const foreign = await foreignNonceProblem(ch, nonce);
+      if (foreign) return skip("BLOCKED_FOREIGN_NONCE", foreign);
       // ---- sign (HALT re-checked immediately before) -----------------------------------------------------------
       const h1 = halt();
       if (h1.halted) return skip("HALTED", h1.reason);
@@ -1960,6 +2159,9 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         maxBlockNumber: c.submitMode === "relays" ? (headNum + BigInt(ch.submitter.bundleBlocks ?? config.bundleBlocks ?? 3)).toString() : null,
         expiring: ch.submitter.expiring === true, signedAtMs: now(), state: "SIGNED",
       };
+      // the nonce mark names this signed hash BEFORE the journal and the send: a later settle whose mark write is lost (full
+      // disk, crash) then heals on the next pass (our hash found mined) instead of blocking the chain as FOREIGN_NONCE forever
+      if (!ch.mark.write(Number(nonce), lc(signed.txHash))) return skip("NONCE_MARK_UNWRITABLE", "nothing was sent");
       if (!ch.journal.write(journalRec)) return skip("JOURNAL_FAILED", "PENDING_RECORD_UNWRITABLE (nothing was sent)");
       // ---- broadcast (HALT re-checked once more; a refusal here provably never left the process) ----------------
       const h2 = halt();
