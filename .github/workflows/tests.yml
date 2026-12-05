@@ -100,6 +100,59 @@ jobs:
             echo "mev_bot/ not on this branch."
           fi
 
+      # W65 (audit R-006): the live-signing bots' own unit suites (EVM, Solana, Sui signers, key isolation, fixes) and the
+      # fleet supervisor tests ran on no PR. Pure node:test, no network, no dependencies of their own; the keepers_evm
+      # Keccak cross-check loads ethers from the mev_bot `npm ci` above. Pinned in tests/test_fast_gate_coverage.py.
+      - name: Live-signing bot unit suites + fleet supervisor tests (node)
+        shell: bash
+        env:
+          APEX_ETHERS_MODULE: ${{ github.workspace }}/mev_bot/node_modules/ethers/lib.esm/index.js
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          node --version
+          for bot in keepers_evm evm_hidden_edges_bot oracle_rebase_bot stablecoin_depeg_bot univ4_fluid_bot \
+                     sol_jito_bot meme_jito_bot sui_mev_bot hypercore_evm_arb pga_gas_optimizer; do
+            files=("$bot"/test/unit/*.test.mjs)
+            if [ "${#files[@]}" -eq 0 ]; then
+              echo "ERROR: $bot/test/unit has no *.test.mjs suites" >&2
+              exit 1
+            fi
+            echo "::group::$bot (${#files[@]} files)"
+            (cd "$bot" && node --test "${files[@]#"$bot"/}")
+            echo "::endgroup::"
+          done
+          node_files=(tests/node/*.test.mjs)
+          if [ "${#node_files[@]}" -eq 0 ]; then
+            echo "ERROR: no tests/node/*.test.mjs suites" >&2
+            exit 1
+          fi
+          node --test "${node_files[@]}"
+
+      # W65 (audit R-029): the go-live doctor must not say BLOCKED on a merged tree. Only BLOCKED fails this step:
+      # ATTENTION_NEEDED (exit 2) and advisory WARNs (disk, N-API build, owner posture) are reported, not enforced.
+      - name: Full-app readiness doctor (fails on BLOCKED only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rc=0
+          .venv/bin/python -B -u -m apex.full_app_readiness_doctor --json --skip-audit > "$RUNNER_TEMP/doctor.json" || rc=$?
+          verdict=$(.venv/bin/python -B -c "import json; print(json.load(open('$RUNNER_TEMP/doctor.json'))['overall_verdict'])")
+          .venv/bin/python -B -c "
+          import json
+          r = json.load(open('$RUNNER_TEMP/doctor.json'))
+          print('verdict', r['overall_verdict'], r['summary'])
+          for stage in r['stages'].values():
+              for c in stage['checks']:
+                  if c['status'] != 'PASS':
+                      print(c['status'], 'hard' if c.get('hard', True) else 'advisory', c['check_id'], '-', c['detail'])
+          "
+          echo "doctor exit=$rc verdict=$verdict"
+          if [ "$verdict" = "BLOCKED" ]; then
+            echo "::error::full_app_readiness_doctor verdict is BLOCKED"
+            exit 1
+          fi
+
       - name: JavaScript syntax check (sw.js + v2/*.js)
         shell: bash
         run: |
@@ -252,10 +305,12 @@ jobs:
             tests/test_firepit_preliq_evc_engine.py \
             tests/test_fast_gate_coverage.py
 
-      # W62 J-1: the Wave 60+ Lane B live-transport, signer, relay, carry, fleet and status-feed suites ran weekly only. Every
-      # tests/test_wave6N_*.py file is either listed here or exempted with a reason in tests/test_fast_gate_coverage.py
-      # (Playwright and slow Lane A benchmark/soak suites stay weekly), so a new Wave 6x money-path suite cannot skip this gate.
-      - name: Wave 60+ live money-path suite (signers, transports, relays, carry, fleet, status feeds)
+      # W62 J-1 + W65 (audit R-006/R-029): the Wave 58+ live signers (EVM, Solana, Sui), the kill switch (Telegram, phone,
+      # GLOBAL_HALT), the readiness doctor and the Wave 60+ Lane B transport, relay, carry, fleet and status-feed suites ran
+      # weekly only. Every tests/test_wave5N_/6N_*.py and tests/test_wNN_*.py file (wave >= 58) is either listed here or
+      # exempted with a reason in tests/test_fast_gate_coverage.py (Playwright and slow Lane A benchmark/soak suites stay
+      # weekly), so a new Wave 58+ money-path suite cannot skip this gate.
+      - name: Wave 58+ live money-path suite (signers, kill switch, doctor, transports, relays, carry, fleet, status feeds)
         shell: bash
         run: |
           set -euo pipefail
@@ -264,6 +319,56 @@ jobs:
             XDIST_ARGS=(-n auto --dist loadscope)
           fi
           .venv/bin/python -B -u -m pytest -q -p no:cacheprovider "${XDIST_ARGS[@]}" \
+            tests/test_w61_a11_o1_liquidation_shadow_log.py \
+            tests/test_w61_a11_o2_liq_map_adapter.py \
+            tests/test_w61_a11_o4_alert_writer.py \
+            tests/test_w61_a12_replay_outcomes_listings.py \
+            tests/test_w61_meme_feed_bridge_and_tape.py \
+            tests/test_w61_track_c_recorders.py \
+            tests/test_w62_a1_recorder_disk.py \
+            tests/test_w62_a2_desk_book_misses.py \
+            tests/test_w62_a9_host_tag_strict_default.py \
+            tests/test_w62_a9_untagged_ownership_host.py \
+            tests/test_w62_b15_bundler_unload_parity.py \
+            tests/test_w62_b15_label_feed_parity.py \
+            tests/test_w62_b15_m8_listing_parity.py \
+            tests/test_w62_b15_relay_24h_probe.py \
+            tests/test_w62_b15_wash_tape_parity.py \
+            tests/test_w62_b16_o1_measured_latency.py \
+            tests/test_w62_b16_o3_onchain_age_rows.py \
+            tests/test_w62_b16_order_gate_o4_seal.py \
+            tests/test_w62_b2_clock_gate.py \
+            tests/test_w62_bridge_reduction_lookup_first.py \
+            tests/test_w62_bridge_reduction_lookup_first_bound.py \
+            tests/test_w62_c1_meme_cusum_kill_rule.py \
+            tests/test_w62_carry_journal_failover.py \
+            tests/test_w62_carry_pending_isolation.py \
+            tests/test_w62_certifier_effective_trials.py \
+            tests/test_w62_controls_disk_halt.py \
+            tests/test_w62_d3_soak_arming_state_root.py \
+            tests/test_w62_evm_child_key_env.py \
+            tests/test_w62_g1_fast_batch_signer.py \
+            tests/test_w62_g2_keepalive_info_reads.py \
+            tests/test_w62_holdout_window_guard.py \
+            tests/test_w62_i4_a15_account_separation.py \
+            tests/test_w62_meme_child_key_env.py \
+            tests/test_w62_supervisor_state_root.py \
+            tests/test_w62_testnet_disk_close.py \
+            tests/test_w63_holdout_guard_conversions.py \
+            tests/test_w63_host_stamp_carry_journal.py \
+            tests/test_w63_host_stamp_rail_journals.py \
+            tests/test_w63_host_stamp_router_journal.py \
+            tests/test_wave58_deploy_hardening.py \
+            tests/test_wave58_evm_live_signers.py \
+            tests/test_wave58_rust_dlmm_fee_power.py \
+            tests/test_wave58_s1_bots_bugfixes.py \
+            tests/test_wave58_s1_supervisor_and_solana.py \
+            tests/test_wave58_solana_live_signers.py \
+            tests/test_wave58_sui_live_signer.py \
+            tests/test_wave59_full_app_readiness_doctor.py \
+            tests/test_wave59_security_audit_all_bots.py \
+            tests/test_wave59_stage1_telemetry_and_killswitch.py \
+            tests/test_wave59_supervisor_secret_isolation_and_v3_profiles.py \
             tests/test_wave60_a2_mt5_live_ea_protocol.py \
             tests/test_wave60_a3_stage1_7_vps_kit.py \
             tests/test_wave60_a4_signal_envelope_bridge.py \
@@ -275,6 +380,11 @@ jobs:
             tests/test_wave60_b6_rust_stage1_7_kernels.py \
             tests/test_wave60_b8_carry_live_runner.py \
             tests/test_wave60_b9_fleet_reconciler.py \
+            tests/test_wave61_a10_core_bridge_dispatch.py \
+            tests/test_wave61_b10_soak_status_counters.py \
+            tests/test_wave61_b10_supervisor_soak_counters.py \
+            tests/test_wave61_b12_binance_query_fastpath.py \
+            tests/test_wave61_b12_json_safe_fastpath.py \
             tests/test_wave61_b1_relay_reduction_gas_floor.py \
             tests/test_wave61_b2_pooled_http_deadline_and_signer_vectors.py \
             tests/test_wave61_b4_wiring_providers.py \
@@ -282,12 +392,33 @@ jobs:
             tests/test_wave61_b6_signer_precompute.py \
             tests/test_wave61_b7_pooled_http_prewarm.py \
             tests/test_wave61_b9_transport_hotspots.py \
-            tests/test_wave61_b10_soak_status_counters.py \
-            tests/test_wave61_b10_supervisor_soak_counters.py \
-            tests/test_wave61_b12_binance_query_fastpath.py \
-            tests/test_wave61_b12_json_safe_fastpath.py \
+            tests/test_wave61_desk_status_feeds.py \
             tests/test_wave61_live_status_feeds.py \
-            tests/test_wave61_live_status_writers.py
+            tests/test_wave61_live_status_writers.py \
+            tests/test_wave62_a10_isolation_guard_and_attestation.py \
+            tests/test_wave62_a10b_own_fill_toxicity_and_inventory.py \
+            tests/test_wave62_a4_o2_participation_cap.py \
+            tests/test_wave62_a5_meme_self_trade_prevention.py \
+            tests/test_wave62_a6_hip3_fee_tier_ledger.py \
+            tests/test_wave62_a7_o3_tos_gate.py \
+            tests/test_wave62_a7_relay_simulation_retry.py \
+            tests/test_wave62_a8_sanctions_screen.py \
+            tests/test_wave62_a9_gate_recorder_licensing.py \
+            tests/test_wave62_b1_bundle_order_rule.py \
+            tests/test_wave62_b2_pred_counsel_gate.py \
+            tests/test_wave62_c1_relay_reduction_proof.py \
+            tests/test_wave62_fleet_reconciler_recovery.py \
+            tests/test_wave62_forward_books_recording_fix.py \
+            tests/test_wave62_forward_books_significance.py \
+            tests/test_wave62_live_signers_hardening.py \
+            tests/test_wave62_phone_killswitch_replay_diskfull.py \
+            tests/test_wave62_poly_journal_crash.py \
+            tests/test_wave62_pred_journal_append.py \
+            tests/test_wave62_providers_read_lock.py \
+            tests/test_wave62_readiness_doctor.py \
+            tests/test_wave62_stage7_boot_per_protocol_shapes.py \
+            tests/test_wave62_strategy_catalog_completeness.py \
+            tests/test_couplings_and_telegram_killswitch.py
 
   full-suite:
     name: Full Offline Research Suite (Nightly / Manual)
