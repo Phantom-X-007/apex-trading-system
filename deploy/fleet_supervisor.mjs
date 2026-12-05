@@ -299,6 +299,46 @@ export function writeFileExclusiveSync(file, text, { requireLink = false } = {})
   }
 }
 
+/**
+ * R-082 (FLEET-3) disk-full fallback: create `file` EMPTY with O_CREAT|O_EXCL. An empty file needs a directory entry but no
+ * data block, so it lands when the payload write fails with ENOSPC (the Telegram bot's W62 H-2 fallback); every HALT reader
+ * tests existence only. Never truncates or replaces an existing file. Returns { result: "WROTE" | "EXISTS", id } (id names
+ * the inode this call created) or throws.
+ */
+export function createEmptyFileExclusiveSync(file) {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+  } catch {
+    /* the open below reports it */
+  }
+  let fd;
+  try {
+    fd = fs.openSync(file, "wx", 0o644);
+  } catch (e) {
+    if (!(e && e.code === "EEXIST")) throw e;
+    if (!fs.lstatSync(file).isFile()) throw new Error(`${path.basename(file)} is not a file`);
+    return { result: "EXISTS", id: null };
+  }
+  try {
+    fs.fsyncSync(fd);
+  } catch {
+    /* metadata only; the caller's directory fsync decides durability */
+  } finally {
+    fs.closeSync(fd);
+  }
+  return { result: "WROTE", id: fileIdentity(file) };
+}
+
+/** dev:ino:ctime of `file` by path (lstat), or null. Names one creation of a file: a re-created file differs in ctime. */
+export function fileIdentity(file) {
+  try {
+    const st = fs.lstatSync(file, { bigint: true });
+    return st.isFile() ? `${st.dev}:${st.ino}:${st.ctimeNs}` : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Fail-closed existence probe: only ENOENT means absent; any other error reports present with the code. */
 export function probeFile(file) {
   try {
@@ -632,6 +672,8 @@ export const CHILD_SECRET_KEY_RE = new RegExp(
   "i",
 );
 export const CHILD_TELEGRAM_KEY_RE = /TELEGRAM/i;
+// R-062: the supervisor's own alert channel (an ntfy topic is a secret) never reaches a child, whatever its spelling
+export const FLEET_ALERT_ENV_RE = /^APEX_FLEET_(?:ALERT_URL|NTFY_TOKEN|HEARTBEAT_URL)$/i;
 // A Telegram bot token anywhere in a value: bare (TG_BOT=<id>:<secret>) or inside https://api.telegram.org/bot<token>/...
 export const TELEGRAM_BOT_TOKEN_VALUE_RE = /(?:^|\/|\b)(?:bot)?\d{6,14}:[A-Za-z0-9_-]{20,80}\b/i;
 
@@ -908,7 +950,7 @@ export function buildChildEnv(parentEnv, spec, { fleetLiveArmed = false } = {}) 
   const seen = new Map();
   const policy = childSecretPolicy(spec);
   for (const [k, v] of Object.entries(parentEnv ?? {})) {
-    if (v === undefined || v === null) continue;
+    if (v === undefined || v === null || FLEET_ALERT_ENV_RE.test(k)) continue; // the alert topic / token stay with the supervisor
     if (ARMED_KEY_RE.test(k)) {
       const up = k.toUpperCase();
       if (!seen.has(up)) seen.set(up, new Set());
@@ -1477,6 +1519,76 @@ function pidAlive(pid) {
   }
 }
 
+// ---- outbound alerts (R-062 DAY2-1, N-003) ----------------------------------------------------------------------
+// Off unless configured: APEX_FLEET_ALERT_URL (an ntfy topic URL; optional APEX_FLEET_NTFY_TOKEN Bearer) gets one message per
+// change in the open problems and a repeat every APEX_FLEET_ALERT_REPEAT_S while any stays open; APEX_FLEET_HEARTBEAT_URL (an
+// outside dead-man, e.g. healthchecks.io) gets a GET every APEX_FLEET_HEARTBEAT_EVERY_S while the supervisor holds its lock.
+// Sends are fire-and-forget after the halt work of a tick, one in flight per channel, with a timeout: an alert never blocks or
+// delays a halt. No URL, topic or token is ever logged or handed to a child (FLEET_ALERT_ENV_RE).
+export const CLOCK_DRIFT_DEFAULT = "/var/lib/apex/clock_drift.json"; // deploy/stage1_7_vps_bootstrap.sh apex-clock-gate --watch
+const ALERT_MIN_GAP_MS = 60_000;
+const ALERT_TIMEOUT_MS = 10_000;
+const ALERT_RECENT_MS = 3_600_000; // a DEADMAN_STALE or a failed HALT/quarantine write stays an open problem for an hour
+const CLOCK_CHECK_MS = 60_000;
+const CLOCK_STALE_MS = 30 * 60_000; // the drift timer rewrites the file every 5 minutes
+const ALERT_CLEAR_HOLD_MS = 5 * 60_000; // an all-clear is sent only after nothing has been open for this long
+const alertUrgentKey = (k) => k.startsWith("GLOBAL_HALT") || k.includes("_WRITE_FAILED");
+
+function alertHttpUrl(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    if (u.username || u.password) return null; // fetch refuses credentials in a URL: every send would fail silently
+    return u.protocol === "https:" || u.protocol === "http:" ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The fleet's alert settings from the operator's environment. Everything off when unset or malformed. */
+export function fleetAlertConfig(env = {}) {
+  const secs = (name, dflt) => {
+    const raw = String(env[name] ?? "").trim();
+    const n = /^\d{1,6}$/.test(raw) ? Number(raw) * 1000 : NaN;
+    return n >= 60_000 && n <= 86_400_000 ? n : dflt;
+  };
+  return Object.freeze({
+    url: alertHttpUrl(env.APEX_FLEET_ALERT_URL),
+    token: String(env.APEX_FLEET_NTFY_TOKEN ?? "").trim(),
+    heartbeatUrl: alertHttpUrl(env.APEX_FLEET_HEARTBEAT_URL),
+    repeatMs: secs("APEX_FLEET_ALERT_REPEAT_S", 30 * 60_000),
+    heartbeatMs: secs("APEX_FLEET_HEARTBEAT_EVERY_S", 15 * 60_000),
+    clockFile: String(env.APEX_CLOCK_DRIFT_STATUS ?? "").trim() || CLOCK_DRIFT_DEFAULT,
+    // printable ASCII only: a non-ASCII or control character makes the Title header invalid and every send would throw
+    host: (String(env.APEX_FLEET_HOST_ID ?? "").trim() || os.hostname()).replace(/[^\x20-\x7e]/g, "?").slice(0, 64),
+  });
+}
+
+/** N-003: the clock alarm file. null when absent (no timer on this host); any other state but a fresh "ok" is an alarm. */
+export function readClockDrift(file, nowMs) {
+  const bad = (state) => ({ state, alarm: true, offset_s: null });
+  let doc;
+  try {
+    const st = fs.lstatSync(file);
+    if (!st.isFile() || st.size > 4096) return bad("UNREADABLE");
+    doc = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (e) {
+    return e && e.code === "ENOENT" ? null : bad("UNREADABLE");
+  }
+  const at = Date.parse(doc?.at_utc);
+  if (!doc || doc.schema !== "apex.clock_drift.v1" || !Number.isFinite(at)) return bad("UNREADABLE");
+  const offset = /^-?\d{1,6}(?:\.\d{1,12})?$/.test(String(doc.offset_s)) ? String(doc.offset_s) : null;
+  if (Math.abs(nowMs - at) > CLOCK_STALE_MS) return { ...bad("STALE"), offset_s: offset };
+  const state = ["ok", "alarm", "blocked", "unsynced"].includes(doc.state) ? doc.state : "UNKNOWN";
+  return { state, alarm: state !== "ok", offset_s: offset };
+}
+
+function alertErrorCode(e) {
+  if (e && (e.name === "TimeoutError" || e.name === "AbortError")) return "TIMEOUT";
+  return scrubSecrets(String((e && (e.code || e.name)) || "SEND_FAILED")).slice(0, 40);
+}
+
 export class FleetSupervisor {
   /**
    * @param {object} o
@@ -1498,6 +1610,7 @@ export class FleetSupervisor {
     gasBalances = null,
     gasFloorHaltOnBreach = false,
     metricsFile = null,
+    fetchImpl = globalThis.fetch,
   } = {}) {
     assertExclusiveBots(cfg.bots); // resolveConfig refuses the pair already; a hand-built cfg must not slip past it
     this.cfg = cfg;
@@ -1524,6 +1637,11 @@ export class FleetSupervisor {
     this.haltError = null;
     this.globalHaltWriteFailed = false;
     this.pendingGlobalHalt = null;
+    this.emptyHaltIds = new Map(); // per-bot HALT files this process created EMPTY (disk full): released like HALT_MARKER files
+    this.alertCfg = fleetAlertConfig(env);
+    this.alertState = { told: new Set(), closedAt: new Map(), emptySinceMs: null, wasOpen: false, lastAttemptMs: -Infinity, lastSentMs: -Infinity, inFlight: false, hbInFlight: false,
+      hbLastMs: -Infinity, clockCheckedMs: -Infinity, clock: null, recent: new Map() };
+    this.fetchImpl = fetchImpl;
     this.timer = null;
     this.seq = 0;
     this.recent = [];
@@ -1551,6 +1669,7 @@ export class FleetSupervisor {
   // ---- events and status ------------------------------------------------------------------------------------------
   emit(type, fields = {}) {
     const ev = scrubDeep({ schema: EVENT_SCHEMA, ts_ms: this.clock(), seq: ++this.seq, type, ...fields });
+    if (type === "DEADMAN_STALE" || /_WRITE_FAILED$/.test(type)) this.alertState.recent.set(`${type}:${ev.bot ?? "fleet"}`, ev.ts_ms);
     this.recent.push({ ts_ms: ev.ts_ms, type, bot: ev.bot ?? null });
     if (this.recent.length > 12) this.recent.shift();
     const line = JSON.stringify(ev);
@@ -2160,6 +2279,101 @@ export class FleetSupervisor {
       this.emit("TICK_ERROR", { error: scrubSecrets(e && e.message) });
     }
     this.maintainStatus(now);
+    try {
+      this.alertTick(now); // after every halt action of this pass; never awaited
+    } catch (e) {
+      this.emit("ALERT_ERROR", { error: alertErrorCode(e) });
+    }
+  }
+
+  // ---- outbound alerts (R-062 DAY2-1, N-003) ---------------------------------------------------------------------
+  /** Open problems now, keyed: GLOBAL_HALT, quarantine, bot HALT, gas floor, recent deadman kills / failed writes, clock. */
+  alertConditions(now) {
+    const open = new Map();
+    if (this.state === "GLOBAL_HALTED") open.set("GLOBAL_HALT", `GLOBAL_HALT engaged${this.haltError ? ` (${this.haltError})` : ""}`);
+    if (this.globalHaltWriteFailed) open.set("GLOBAL_HALT_NOT_ON_DISK", "GLOBAL_HALT held in memory only: the disk write failed");
+    for (const bot of this.bots.values()) {
+      const id = bot.spec.id;
+      if (bot.state === "QUARANTINED") open.set(`QUARANTINED:${id}`, `${id} QUARANTINED (crash loop; owner release needed)`);
+      if (bot.state === "BOT_HALTED") open.set(`HALTED:${id}`, `${id} HALTED (its HALT file is present)`);
+      if (bot.gasWatchdog?.breached) open.set(`GAS_FLOOR:${id}`, `${id} GAS_FLOOR ${bot.gasWatchdog.status ?? "BREACHED"}`);
+    }
+    for (const [key, at] of this.alertState.recent) {
+      if (now - at > ALERT_RECENT_MS) this.alertState.recent.delete(key);
+      else open.set(key, `${key.replace(":", " ")} within the last hour`);
+    }
+    const c = this.alertState.clock;
+    if (c && c.alarm) open.set("CLOCK", `clock ${c.state}${c.offset_s ? ` offset ${c.offset_s}s` : ""} (clock_drift.json)`);
+    return open;
+  }
+
+  /** Fire-and-forget request: one in flight per channel, bounded by a timeout. Never throws, never logs the URL. */
+  alertSend(channel, url, init, onDone) {
+    const flag = channel === "HEARTBEAT" ? "hbInFlight" : "inFlight";
+    this.alertState[flag] = true;
+    Promise.resolve()
+      .then(() => this.fetchImpl(url, { ...init, signal: AbortSignal.timeout(ALERT_TIMEOUT_MS) }))
+      .then((res) => {
+        if (!res || !res.ok) throw Object.assign(new Error("http"), { code: `HTTP_${res ? res.status : "NONE"}` });
+        onDone(null);
+      })
+      .catch((e) => {
+        this.emit(channel === "HEARTBEAT" ? "ALERT_HEARTBEAT_FAILED" : "ALERT_SEND_FAILED", { error: alertErrorCode(e) });
+        onDone(e);
+      })
+      .finally(() => {
+        this.alertState[flag] = false;
+      });
+  }
+
+  alertTick(now) {
+    if (this.mode !== "run" || this.finished) return;
+    const a = this.alertState;
+    const cfg = this.alertCfg;
+    if (now - a.clockCheckedMs >= CLOCK_CHECK_MS) {
+      a.clockCheckedMs = now;
+      const c = readClockDrift(cfg.clockFile, now);
+      if ((c?.state ?? null) !== (a.clock?.state ?? null)) this.emit("CLOCK_DRIFT", { state: c ? c.state : "ABSENT", offset_s: c?.offset_s ?? null });
+      a.clock = c;
+    }
+    if (cfg.heartbeatUrl && !a.hbInFlight && now - a.hbLastMs >= cfg.heartbeatMs) {
+      a.hbLastMs = now;
+      this.alertSend("HEARTBEAT", cfg.heartbeatUrl, { method: "GET" }, () => {});
+    }
+    if (!cfg.url) return;
+    const open = this.alertConditions(now);
+    // A closed problem stays "told" for repeatMs before it can be NEW again, so a flapping condition (a clock or gas balance
+    // hovering at its limit) cannot burn the ntfy quota and get the real GLOBAL_HALT push refused with 429. Urgent keys are
+    // forgotten at once: a GLOBAL_HALT or a failed HALT write that reopens is always pushed as NEW.
+    for (const k of a.told) {
+      if (open.has(k)) { a.closedAt.delete(k); continue; }
+      if (alertUrgentKey(k) || now - (a.closedAt.get(k) ?? now) >= cfg.repeatMs) { a.told.delete(k); a.closedAt.delete(k); }
+      else if (!a.closedAt.has(k)) a.closedAt.set(k, now);
+    }
+    if (open.size) a.emptySinceMs = null;
+    else if (a.emptySinceMs === null) a.emptySinceMs = now;
+    if (a.inFlight || now - a.lastAttemptMs < ALERT_MIN_GAP_MS) return;
+    const fresh = [...open.keys()].filter((k) => !a.told.has(k));
+    const repeat = open.size > 0 && now - a.lastSentMs >= cfg.repeatMs;
+    const cleared = open.size === 0 && a.wasOpen === true && now - a.emptySinceMs >= ALERT_CLEAR_HOLD_MS; // clear for 5 min first
+    if (!fresh.length && !repeat && !cleared) return;
+    const urgent = [...open.keys()].some(alertUrgentKey);
+    const lines = cleared
+      ? ["all clear: no open fleet problem"]
+      : [...fresh.map((k) => `NEW ${open.get(k)}`), ...[...open.keys()].filter((k) => !fresh.includes(k)).map((k) => `OPEN ${open.get(k)}`)];
+    const body = scrubSecrets([`fleet host ${cfg.host}: ${open.size} open`, ...lines.slice(0, 15), lines.length > 15 ? `+${lines.length - 15} more` : ""].join("\n").trim());
+    const headers = { Title: `APEX fleet ${cfg.host}`.slice(0, 120), Priority: cleared ? "3" : urgent ? "5" : "4", Tags: cleared ? "white_check_mark" : "rotating_light" };
+    if (cfg.token) headers.Authorization = `Bearer ${cfg.token}`;
+    a.lastAttemptMs = now;
+    const keys = new Set(open.keys());
+    this.alertSend("NTFY", cfg.url, { method: "POST", headers, body }, (err) => {
+      if (err) return;
+      if (cleared) { a.told.clear(); a.closedAt.clear(); } // after an all-clear every problem is NEW again
+      for (const k of keys) a.told.add(k);
+      a.wasOpen = keys.size > 0;
+      a.lastSentMs = now;
+      this.emit("ALERT_SENT", { open: keys.size, new: fresh.length, cleared });
+    });
   }
 
   anyChildAlive() {
@@ -2275,11 +2489,30 @@ export class FleetSupervisor {
   }
 
   writeBotHalt(bot, now, reason, marker = HALT_MARKER) {
+    let r;
     try {
-      const r = writeFileExclusiveSync(bot.spec.haltFile, this.haltText(now, reason, marker));
-      this.emit(r === "WROTE" ? "BOT_HALT_WRITTEN" : "BOT_HALT_PRESERVED", { bot: bot.spec.id, marker });
+      r = writeFileExclusiveSync(bot.spec.haltFile, this.haltText(now, reason, marker));
     } catch (e) {
-      this.emit("BOT_HALT_WRITE_FAILED", { bot: bot.spec.id, error: scrubSecrets((e && e.code) || "EIO") });
+      try {
+        // R-082: disk full -> an EMPTY HALT still lands and every bot's reader halts on existence alone
+        const made = createEmptyFileExclusiveSync(bot.spec.haltFile);
+        if (made.result === "WROTE" && marker === HALT_MARKER) this.emptyHaltIds.set(bot.spec.haltFile, made.id);
+        this.emit(made.result === "WROTE" ? "BOT_HALT_WRITTEN" : "BOT_HALT_PRESERVED", { bot: bot.spec.id, marker, empty: true, error: scrubSecrets((e && e.code) || "EIO") });
+      } catch {
+        this.emit("BOT_HALT_WRITE_FAILED", { bot: bot.spec.id, error: scrubSecrets((e && e.code) || "EIO") });
+      }
+      return;
+    }
+    this.emit(r === "WROTE" ? "BOT_HALT_WRITTEN" : "BOT_HALT_PRESERVED", { bot: bot.spec.id, marker });
+  }
+
+  /** True when `file` is still the empty HALT this process created (same inode, still empty): ours to release. */
+  ownEmptyHalt(file) {
+    const id = this.emptyHaltIds.get(file);
+    try {
+      return Boolean(id) && fileIdentity(file) === id && fs.lstatSync(file).size === 0;
+    } catch {
+      return false;
     }
   }
 
@@ -2336,7 +2569,9 @@ export class FleetSupervisor {
   releaseOwnHaltMarkers() {
     if (this.checkGlobalHalt().present) return;
     for (const bot of this.managedBots()) {
-      if (!readHead(bot.spec.haltFile, 64).startsWith(HALT_MARKER)) continue;
+      const ownEmpty = this.ownEmptyHalt(bot.spec.haltFile);
+      this.emptyHaltIds.delete(bot.spec.haltFile);
+      if (!ownEmpty && !readHead(bot.spec.haltFile, 64).startsWith(HALT_MARKER)) continue;
       try {
         fs.unlinkSync(bot.spec.haltFile);
         this.emit("HALT_MARKER_RELEASED", { bot: bot.spec.id });
@@ -2357,8 +2592,18 @@ export class FleetSupervisor {
   }
 
   persistGlobalHalt() {
+    let first = null;
     try {
-      const result = writeFileExclusiveSync(this.paths.globalHalt, this.pendingGlobalHalt, { requireLink: true });
+      let result;
+      try {
+        result = writeFileExclusiveSync(this.paths.globalHalt, this.pendingGlobalHalt, { requireLink: true });
+      } catch (e) {
+        // R-082 (FLEET-3): the text did not land (ENOSPC, EDQUOT, EIO): an EMPTY GLOBAL_HALT needs no data block, so it survives
+        // a restart or reboot inside the full-disk window, and every reader (this supervisor, the bots, kill_status) halts on it
+        first = e;
+        result = createEmptyFileExclusiveSync(this.paths.globalHalt).result;
+        this.emit("GLOBAL_HALT_WRITTEN_EMPTY", { result, error: scrubSecrets((e && e.code) || "EIO") });
+      }
       if (result === "EXISTS" && !fs.lstatSync(this.paths.globalHalt).isFile()) throw new Error("GLOBAL_HALT is not a file");
       if (process.platform !== "win32") {
         const directory = fs.openSync(path.dirname(this.paths.globalHalt), "r");
@@ -2373,7 +2618,7 @@ export class FleetSupervisor {
       this.haltError = null;
     } catch (e) {
       this.globalHaltWriteFailed = true;
-      this.emit("GLOBAL_HALT_WRITE_FAILED", { error: scrubSecrets((e && e.code) || "EIO") });
+      this.emit("GLOBAL_HALT_WRITE_FAILED", { error: scrubSecrets(((first ?? e) && (first ?? e).code) || "EIO") });
     }
   }
 
@@ -3210,7 +3455,14 @@ export const USAGE = `usage: node deploy/fleet_supervisor.mjs (--dry-run-plan | 
   --metrics-file F   optional atomic Prometheus .prom snapshot path (env APEX_FLEET_METRICS_FILE)
 Disarmed by default: every *_LIVE_ARMED is forced to "0" unless APEX_FLEET_LIVE_ARMED=1 AND the bot has allowLive: true
 AND each of its arming keys is exactly 1. Each bot receives only its own secrets; Telegram variables reach no bot.
-Emergency stop: create <state root>/GLOBAL_HALT (default state/paper/GLOBAL_HALT) or send SIGUSR2.`;
+Emergency stop: create <state root>/GLOBAL_HALT (default state/paper/GLOBAL_HALT) or send SIGUSR2. On a full disk it lands empty.
+Alerts (off unless set): APEX_FLEET_ALERT_URL ntfy topic URL [+ APEX_FLEET_NTFY_TOKEN, APEX_FLEET_ALERT_REPEAT_S, default 1800]
+  pushes GLOBAL_HALT, QUARANTINED, HALTED, GAS_FLOOR, DEADMAN_STALE, failed HALT writes and clock_drift.json alarms
+  (APEX_CLOCK_DRIFT_STATUS, default ${CLOCK_DRIFT_DEFAULT}) and repeats while open; APEX_FLEET_HEARTBEAT_URL is an outside
+  dead-man pinged every APEX_FLEET_HEARTBEAT_EVERY_S (default 900). A ping means only "this supervisor is alive and holds
+  its lock", NOT "the fleet is trading": it keeps pinging while GLOBAL_HALT is engaged. Neither is ever logged or passed to a bot.
+  After a full-disk halt and a restart, empty per-bot HALT files left by the earlier process are not released when GLOBAL_HALT
+  is lifted: delete <state root>/<bot>/HALT by hand once the bot is safe to resume.`;
 
 class UsageError extends Error {
   constructor(message) {
