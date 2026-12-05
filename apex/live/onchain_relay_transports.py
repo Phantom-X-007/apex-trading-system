@@ -50,7 +50,7 @@ INVARIANTS
                          Morpho Blue withdrawCollateral(params, assets, onBehalf, recv)  to in pools, onBehalf == recv == sender
                          Uniswap v3 NPM decreaseLiquidity(params)                       to in position_managers
                          Uniswap v3 NPM collect(params)                                 to in position_managers, recipient == sender
-                         ERC-20 approve(spender, amount)   spender in pools | position_managers, amount < 2**255, a LATER call
+                         ERC-20 approve(spender, amount)   spender in pools | position_managers, amount < 2**128, a LATER call
                                                            in the same bundle goes to that spender (token in tokens when set)
                        or its (to, selector) is on the owner's optional `reduction_allowlist` EXTRA (still: ours, value 0, no 7702;
                        a wrapper or a selector with a built-in rule above is refused on the allowlist, so its argument checks
@@ -62,6 +62,12 @@ INVARIANTS
                        another transport (a fanout minter holds one key per leg).
       An unproven claim is treated as an OPENING (arming, halt latches, GLOBAL_HALT and the reserve gas floor all apply) and its
       result carries detail.reduction_unproven = True.
+      EVM HEALTH (W65 N-006): a proven shape may still LOWER a loan's health factor (a full collateral withdraw with debt open walks
+      it to the liquidation edge). The SEND waiver (arming, halt latches, GLOBAL_HALT, floor) needs, on top of the shape: a
+      repay-only bundle (rule-proven approvals + at least one repay, nothing else: debt only falls), or a passing simulation whose
+      reply reports healthFactorBefore / healthFactorAfter (uint256 WAD, as Aave's getUserAccountData; uint256 max = no debt)
+      with after >= before. No reading, an unreadable one or a falling one: the send is an OPENING and its result carries
+      detail.reduction_health_unproven = the reason. Simulation keeps the shape waiver (a read, needed to measure the HF).
   I10 The reserve gas floor (min_gas_balance_wei / min_balance_lamports / gas_floor_mist) gates OPENINGS only: an opening below the
       floor is GAS_FLOOR_BREACH, an opening whose balance cannot be read or judged is GAS_FLOOR_UNVERIFIED. A risk reduction is never
       blocked by the reserve floor: below the floor it is sent with gas_floor.floor_waived_for_reduction = "BELOW_FLOOR"; with an
@@ -845,6 +851,16 @@ class _RelayTransportBase:
     def _bytes_prove_reduction(self, rec: _Record) -> bool:
         return False
 
+    def _reduction_health(self, rec: _Record) -> Optional[str]:
+        return None                                         # N-006 is EVM-only (lending health factor); token routes unchanged
+
+    def reduction_health_problem(self, bundle_id: str) -> Optional[str]:
+        """N-006: None when a proven reduction may skip HALT / arming at SEND, else the reason. Never raises."""
+        try:
+            return self._reduction_health(self._get(bundle_id))
+        except Exception:
+            return "HEALTH_FACTOR_UNAVAILABLE"
+
     def proves_reduction(self, bundle_id: str, reduction_proof: Any = None) -> bool:
         """I9: True only when this bundle is a PROVEN risk reduction on this transport. Never raises."""
         try:
@@ -876,7 +892,11 @@ class _RelayTransportBase:
 
     def send(self, bundle_id: str, *, risk_reducing: bool = False, reduction_proof: Any = None) -> TransportResult:
         proven = self._proven(bundle_id, risk_reducing, reduction_proof)
-        return self._flag_unproven(self._send_gated(bundle_id, proven), risk_reducing, proven)
+        unsafe = self.reduction_health_problem(bundle_id) if proven else None
+        res = self._flag_unproven(self._send_gated(bundle_id, proven and unsafe is None), risk_reducing, proven and unsafe is None)
+        if unsafe is not None:                              # N-006: a shape that may lower the HF is sent only as an opening
+            res.detail["reduction_health_unproven"] = unsafe
+        return res
 
     def _may_call(self, risk_reducing: bool) -> bool:
         """I1 for an opening; for a PROVEN risk reduction only allow_network (I9)."""
@@ -1234,7 +1254,7 @@ MAX_REDUCTION_ALLOWLIST = 64
 MAX_REDUCTION_TARGETS = 64                       # per kind
 REDUCTION_TARGET_KINDS = ("pools", "position_managers", "tokens")
 _EVM_SELECTOR_RE = re.compile(r"0x[0-9a-fA-F]{8}")
-_APPROVAL_CEILING = 2 ** 255                     # an approval at / above this is "infinite": never part of a proven reduction
+_APPROVAL_CEILING = 2 ** 128                     # at / above: never part of a proven reduction (= live_signers' cap, N-006)
 SEL_REDUCE_APPROVE = "0x095ea7b3"                # approve(address,uint256)
 SEL_AAVE_REPAY = "0x573ade81"                    # repay(address,uint256,uint256,address)
 SEL_AAVE_WITHDRAW = "0x69328dec"                 # withdraw(address,uint256,address)
@@ -1244,6 +1264,7 @@ SEL_NPM_DECREASE_LIQUIDITY = "0x0c49ccbe"        # decreaseLiquidity((uint256,ui
 SEL_NPM_COLLECT = "0xfc6f7865"                   # collect((uint256,address,uint128,uint128))
 RULED_SELECTORS = frozenset({SEL_REDUCE_APPROVE, SEL_AAVE_REPAY, SEL_AAVE_WITHDRAW, SEL_MORPHO_REPAY, SEL_MORPHO_WITHDRAW_COLLATERAL,
                              SEL_NPM_DECREASE_LIQUIDITY, SEL_NPM_COLLECT})   # argument checks are mandatory: never on the allowlist
+_REPAY_SELECTORS = frozenset({SEL_AAVE_REPAY, SEL_MORPHO_REPAY})              # N-006: debt only falls; HF cannot drop
 # wrappers execute calldata this module does not read: never proven, refused on the owner allowlist too
 WRAPPER_SELECTORS = frozenset({"0xac9650d8", "0x5ae401dc", "0x1f0464d1", "0x252dba42", "0x82ad56cb", "0x174dea71", "0x399542e9",
                                "0xbce38bd7", "0xc3077fa9"})
@@ -1390,6 +1411,7 @@ class EvmBundle:
     max_timestamp: int
     replacement_uuid: str
     reduction_proven: bool = False                       # I9: every tx ours, not 7702, and a proven reduction call
+    reduction_repay_only: bool = False                   # N-006: proven, and only approvals + at least one repay
 
 
 class EvmPrivateRelayTransport(_RelayTransportBase):
@@ -1476,7 +1498,11 @@ class EvmPrivateRelayTransport(_RelayTransportBase):
         fields = [evm_tx_fields(t) for t in txs]                                                   # I9: proof from the bytes
         proven = all(leg[0] == LEG_OURS for leg in legs) and all(f is not None for f in fields) \
             and evm_reduction_problem(fields, self.sender_address, self.reduction_targets, self.reduction_allowlist) is None
-        return self._register(bid, EvmBundle(bid, self.chain, self.chain_id, txs, block, lo, hi, ruuid, proven))
+        sels = ["0x" + f[2][:4].hex() for f in fields] if proven else []
+        repay_only = proven and any(s in _REPAY_SELECTORS for s in sels) and all(
+            s in _REPAY_SELECTORS | {SEL_REDUCE_APPROVE} and _reduction_rule(i, fields, self.sender_address, self.reduction_targets)
+            for i, s in enumerate(sels))
+        return self._register(bid, EvmBundle(bid, self.chain, self.chain_id, txs, block, lo, hi, ruuid, proven, repay_only))
 
     def _bytes_prove_reduction(self, rec: _Record) -> bool:
         return getattr(rec.bundle, "reduction_proven", False) is True
@@ -1529,7 +1555,21 @@ class EvmPrivateRelayTransport(_RelayTransportBase):
         detail: Dict[str, Any] = {"txs": len(rows), "gas_fees_wei": str(fees)}
         if isinstance(gas, int) and not isinstance(gas, bool):
             detail["total_gas_used"] = gas
+        try:                                                 # N-006: optional; absent / unreadable means "no reading"
+            hf = [_amount_from_reply(result.get(k), k, allow_hex=True) for k in ("healthFactorBefore", "healthFactorAfter")]
+            detail["health_factor"] = {"before": str(hf[0]), "after": str(hf[1])}
+        except TransportBlocked:
+            pass
         return True, "SIMULATION_OK", detail
+
+    def _reduction_health(self, rec: _Record) -> Optional[str]:
+        """N-006: None when a proven reduction cannot lower the health factor (repay-only, or the simulated HF does not fall)."""
+        if getattr(rec.bundle, "reduction_repay_only", False) is True:
+            return None
+        hf = (rec.detail.get("simulation") or {}).get("health_factor")
+        if not isinstance(hf, dict) or not isinstance(hf.get("before"), str) or not isinstance(hf.get("after"), str):
+            return "HEALTH_FACTOR_UNAVAILABLE"
+        return None if int(hf["after"]) >= int(hf["before"]) else "HEALTH_FACTOR_FALLS"
 
     def _balance(self, rec: _Record) -> Tuple[RelayEndpoint, Dict[str, Any]]:
         return self.balance_rpc, rpc_payload("eth_getBalance", [self.sender_address, "latest"])
@@ -2448,6 +2488,9 @@ class MultiBuilderRelayFanout:
     @_publishes_fanout
     def send(self, bundle_id: str, *, risk_reducing: bool = False, reduction_proof: Any = None) -> FanoutResult:
         risk_reducing = self._proven(bundle_id, risk_reducing, reduction_proof)    # I9: the waiver needs proof on every leg
+        if risk_reducing:                                   # N-006: and the HF proof on every leg that passed simulation
+            simmed = [n for n in self._names if self._transports[n].bundle_state(bundle_id) == STATE_SIMULATED_OK]
+            risk_reducing = all(self._transports[n].reduction_health_problem(bundle_id) is None for n in simmed)
         state = self.fanout_state(bundle_id) if isinstance(bundle_id, str) else None
         if state is None:
             return self._blocked("UNKNOWN_BUNDLE", None)
