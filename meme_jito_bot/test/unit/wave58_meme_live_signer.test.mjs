@@ -10,6 +10,7 @@ import test from 'node:test';
 
 import { main, runOnce } from '../../meme_jito_runner.mjs';
 import { LIVE_MAX_HOLD_MS, createMemeLiveRuntime } from '../../meme_live_executor.mjs';
+import { stampDecisions, withConfirmedTx } from './w67_live_risk_helpers.mjs';
 import * as S from '../../../sol_jito_bot/sol_live_tx_signer.mjs';
 import * as B from '../../../sol_jito_bot/jito_bundle_broadcaster.mjs';
 import { createAtaIdempotentIx } from '../../../sol_jito_bot/sol_live_executor.mjs';
@@ -178,14 +179,14 @@ async function runtimeFor(t, net, { stateDir, env = armedEnv(), haltPaths = [], 
     env,
     stateDir,
     limits: { maxConcurrent: 3, maxTipLamports: 20_000_000n },
-    fetchImpl: net.fetch,
+    fetchImpl: withConfirmedTx(net.fetch, PAYER), // zero-delta confirmed txs: these tests do not exercise the risk ledger
     signerLockDir: lockDir ?? temp(t),
     haltPaths,
     swapProvider,
     ...(clock ? { nowFn: () => clock.now } : {}),
   });
   t.after(() => rt.release());
-  return rt;
+  return stampDecisions(rt, clock ? () => clock.now : undefined);
 }
 
 // =============================================================================
@@ -196,7 +197,7 @@ test('M2 preserved: decoded frame -> M2 entry_intent -> simulate(sigVerify) -> a
   const dir = temp(t);
   writeFileSync(join(dir, 'feed.jsonl'), json(m2Frame()) + '\n');
   const net = memeNetwork();
-  const live = await runtimeFor(t, net, { stateDir: dir });
+  const live = await runtimeFor(t, net, { stateDir: dir, clock: { now: EPOCH + 10 } }); // decided at the frame's own time
   const scannerEnv = B.deriveScannerEnv(armedEnv());
   const result = await runOnce({ stateDir: dir, env: scannerEnv, live });
 

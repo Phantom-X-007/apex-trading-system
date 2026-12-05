@@ -30,6 +30,7 @@ import {
   mintFreezeAuthorityPolicy,
   token2022MintPolicy,
 } from '../../meme_live_executor.mjs';
+import { stampDecisions } from './w67_live_risk_helpers.mjs';
 import * as S from '../../../sol_jito_bot/sol_live_tx_signer.mjs';
 import { createAtaIdempotentIx } from '../../../sol_jito_bot/sol_live_executor.mjs';
 import { FAKE_BLOCK_ENGINE_URL, FAKE_RPC_URL, createFakeSolanaNetwork, pubkeyFor, seedFor } from '../../../sol_jito_bot/test/helpers/fake_solana_network.mjs';
@@ -168,7 +169,7 @@ async function runtime(t, net, { swapProvider = localPumpEncoder(), fetchImpl = 
     ...(clock ? { nowFn: () => clock.now } : {}),
   });
   t.after(() => rt.release());
-  return rt;
+  return stampDecisions(rt, clock ? () => clock.now : undefined);
 }
 
 const TIP_FLOOR_URL = 'https://bundles.jito.wtf/api/v1/bundles/tip_floor';
