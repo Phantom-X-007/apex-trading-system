@@ -1074,7 +1074,7 @@ pre.block { font-size: 12px; }
   .s1f-sleeve-card, .s1f-contract-card { padding: 11px 12px; }
 }
 
-/* Wave 61 v26.8.0 Wave 60 Live Stack Status panel (Capital > Go live, read-only, dedicated live status feeds) */
+/* Wave 61 v26.9.0 Wave 60 Live Stack Status panel (Capital > Go live, read-only, dedicated live status feeds) */
 .lsk-panel { display: flex; flex-direction: column; gap: 14px; padding: 16px; border-radius: 14px; margin-bottom: 14px; min-width: 0; max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere; border: 1px solid var(--edge); background-color: var(--card); color: var(--text); }
 .lsk-panel *, .lsk-panel *::before, .lsk-panel *::after { box-sizing: border-box; }
 .lsk-panel:focus { outline: none; }
@@ -1118,7 +1118,7 @@ pre.block { font-size: 12px; }
   .lsk-card { padding: 11px 12px; }
 }
 
-/* Wave 62 v26.8.0 Liquidation & rate desks (Risk > Liquidation and rate desks, read-only; desk_feeds_viz.js) */
+/* Wave 62 v26.9.0 Liquidation & rate desks (Risk > Liquidation and rate desks, read-only; desk_feeds_viz.js) */
 .dsk-panel { display: flex; flex-direction: column; gap: 14px; min-width: 0; max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere; }
 .dsk-panel *, .dsk-panel *::before, .dsk-panel *::after { box-sizing: border-box; }
 .dsk-panel:focus { outline: none; }

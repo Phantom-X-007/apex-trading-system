@@ -262,7 +262,8 @@ def test_e1_halt_all_on_a_host_without_live_loops_creates_nothing_outside_paper(
     assert res.ok is True and res.code == "GLOBAL_HALT_WRITTEN"
     assert sorted(p.name for p in (tmp_path / "state").iterdir()) == ["paper"]   # no mainnet / bn_hl_pair folder conjured
     assert set(res.details["live_flags"].values()) == {"NOT_DEPLOYED"}
-    assert "NOT halted" in (res.reply_text or "") or bridge.HALT_SCOPE_DISCLAIMER[:20] in (res.reply_text or "")
+    assert bridge.GLOBAL_HALT_SCOPE_NOTE in (res.reply_text or "")     # W66: GLOBAL_HALT holds mainnet, so the reply says so
+    assert "NOT halted: HL mainnet loop" not in (res.reply_text or "")
 
 
 def test_e1_partial_deploy_halts_mainnet_and_leaves_the_missing_pair_folder_alone(tmp_path):

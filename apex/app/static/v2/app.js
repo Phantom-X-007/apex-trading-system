@@ -1026,11 +1026,23 @@ function goLivePill() {
   }
   return `<a class="top-golive" href="#/treasury/golive" title="Open New Account Setup & Go-Live launch checklist">Go live ›</a>`;
 }
+// W66 (after #665): the funded loop also holds on the fleet's state/paper/GLOBAL_HALT. Only the owner is told which file and how to lift it;
+// a viewer sees "halted". Lift HALT clears only state/mainnet/HALT, so it is not offered while GLOBAL_HALT holds the loop.
+const MN_GLOBAL_HALT_NOTE = "Held by the fleet's GLOBAL_HALT (phone / fleet kill) — delete state/paper/GLOBAL_HALT on this host to lift";
+function mnOwnHalt(mn) { return !!(mn && (Object.prototype.hasOwnProperty.call(mn, "halt_own") ? mn.halt_own : mn.halt)); }
+function mnGlobalHaltNote(mn, cls = "small warn-t") { return mn && mn.global_halt && !VIEWER ? `<div class="${cls}" data-global-halt="1">${esc(MN_GLOBAL_HALT_NOTE)}.</div>` : ""; }
+function mnHaltAct(mn, cls = "ghost") {                   // the loop's own HALT switch: no "Lift" while the fleet's GLOBAL_HALT holds it
+  const own = mnOwnHalt(mn);
+  if (mn && mn.global_halt) return own ? "" : act("mainnet.halt", { value: true }, "Also halt this loop", cls);
+  return act("mainnet.halt", { value: !own }, own ? "Lift halt" : "Halt", cls);
+}
 function haltTarget() {                                   // which HALT the switch at the top means: the runner (or mainnet copy) of the money chosen
   if (UI.money === "live") {
     const mn = D("/api/mainnet"), mm = M("/api/mainnet");
     if (mn && typeof mn === "object") {
-      return { action: "mainnet.halt", on: !!mn.halt, cached: !!mm.cached, unknown: false, params: { value: !mn.halt }, fl: { action: "mainnet.flatten", on: !!mn.flatten, params: { value: !mn.flatten } } };
+      // W66: "halt" is what the loop reads (its own HALT or the fleet's GLOBAL_HALT); the switch toggles only its own state/mainnet/HALT
+      const own = mnOwnHalt(mn), fleet = !!mn.global_halt;
+      return { action: "mainnet.halt", on: !!mn.halt || own || fleet, own, fleet, cached: !!mm.cached, unknown: false, params: { value: !own }, fl: { action: "mainnet.flatten", on: !!mn.flatten, params: { value: !mn.flatten } } };
     }
     // Fail-safe on /api/mainnet 503 or telemetry outage: keep owner's one-way set-HALT / set-FLATTEN clickable!
     return {
@@ -1055,7 +1067,7 @@ function haltButton(cls) {
   const what = h.action === "mainnet.halt" ? "no new orders, reductions still go" : "no orders at all from this runner, its own limit flattens still fire";   // audit A5: a runner's HALT holds every order
   const stale = h.cached ? " (saved copy)" : "";
   // Audit A8: top button is never a blind toggle that lifts HALT on a stray tap; lifting lives on Risk (with typed phrase on mainnet).
-  if (h.on) return `<a class="ghost ${cls} on" href="#/risk" title="Halted: ${what}. Open Risk to review or lift the halt.">HALTED${stale} · Risk ›</a>`;
+  if (h.on) return `<a class="ghost ${cls} on" href="#/risk" title="${esc(`Halted: ${what}. ${h.fleet && !VIEWER ? MN_GLOBAL_HALT_NOTE + "." : "Open Risk to review or lift the halt."}`)}">HALTED${stale} · Risk ›</a>`;
   const setParams = h.action === "mainnet.halt" ? { value: true } : { target: h.name, value: true };
   const unconfirmed = !!(UI.haltUnconfirmed && UI.haltUnconfirmed.action === h.action);
   const label = unconfirmed ? "HALT · RETRY" : `HALT${stale}`;
@@ -1793,7 +1805,7 @@ PAGES.home = {
     if (R && R.tab === "cockpit") return pageExplainerHtml("home") + cockpitHtml();
     if (R && R.tab === "accounts") return pageExplainerHtml("home") + accountsHtml();
     if (R && R.tab === "neural") {
-      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v26.8.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
+      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v26.9.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
     }
     const A = acc();
     let acctSnap;
@@ -1863,7 +1875,7 @@ function venueChipsHtml() {                              // one chip per venue t
 function needs() {
   const out = [], o = D("/api/overview"), dk = D("/api/desk"), mn = D("/api/mainnet");
   if (mn && mn.flatten) out.push({ text: "[Mainnet] FLATTEN is active on real-money account", go: "#/risk", where: "Risk" });
-  if (mn && mn.halt) out.push({ text: "[Mainnet] HALT is active on real-money account", go: "#/risk", where: "Risk" });
+  if (mn && mn.halt) out.push({ text: mn.global_halt && !VIEWER ? `[Mainnet] ${MN_GLOBAL_HALT_NOTE}` : "[Mainnet] HALT is active on real-money account", go: "#/risk", where: "Risk" });
   if (o) {
     for (const b of (o.health && o.health.bad) || []) out.push({ text: b, go: "#/system/status", where: "System", health: true });
     for (const f of o.flags || []) {
@@ -2281,8 +2293,8 @@ PAGES.risk = {
     prot.push(clockProt(a2, a2m));
     // stop everything
     const h = haltTarget();
-    const stopAll = VIEWER && !IS_PREVIEW ? '<div class="muted small">View-only link: no controls.</div>' : h ? `<div class="toolbar">${act(h.action, h.params, h.on ? "Lift HALT" : h.action === "mainnet.halt" ? "HALT: reductions only" : "HALT: no orders", `halt ${h.on ? "on" : ""}`)}${act(h.fl.action, h.fl.params, h.fl.on ? "Lift FLATTEN" : "FLATTEN: close everything", h.fl.on ? "danger on" : "danger solid")}</div>
-      <span class="small muted">For ${esc(UI.money === "live" ? "the mainnet copy" : runnerLabel(h.name || ""))}. Each asks you first; Flatten asks you to type a phrase. ${h.unknown ? pill(h.err ? "Status unavailable (" + h.err + ") · one-way HALT stays ready" : "Status unverified · one-way HALT stays ready", "bad") : ""} ${UI.haltUnconfirmed && UI.haltUnconfirmed.action === h.action ? pill("Last HALT UNCONFIRMED · retry available", "bad") : ""} ${h.on ? pill("HALT is on", "warn") : ""} ${h.fl.on ? pill("FLATTEN is on", "bad") : ""}</span>`
+    const stopAll = VIEWER && !IS_PREVIEW ? '<div class="muted small">View-only link: no controls.</div>' : h ? `<div class="toolbar">${h.fleet ? (h.own ? "" : act(h.action, { value: true }, "Also HALT this loop", "halt")) : act(h.action, h.params, h.on ? "Lift HALT" : h.action === "mainnet.halt" ? "HALT: reductions only" : "HALT: no orders", `halt ${h.on ? "on" : ""}`)}${act(h.fl.action, h.fl.params, h.fl.on ? "Lift FLATTEN" : "FLATTEN: close everything", h.fl.on ? "danger on" : "danger solid")}</div>
+      <span class="small muted">For ${esc(UI.money === "live" ? "the mainnet copy" : runnerLabel(h.name || ""))}. Each asks you first; Flatten asks you to type a phrase. ${h.unknown ? pill(h.err ? "Status unavailable (" + h.err + ") · one-way HALT stays ready" : "Status unverified · one-way HALT stays ready", "bad") : ""} ${UI.haltUnconfirmed && UI.haltUnconfirmed.action === h.action ? pill("Last HALT UNCONFIRMED · retry available", "bad") : ""} ${h.on ? pill("HALT is on", "warn") : ""} ${h.fl.on ? pill("FLATTEN is on", "bad") : ""}</span>${h.fleet ? mnGlobalHaltNote({ global_halt: true }) : ""}`
       : `<div class="muted small">Reading which runner this money trades…</div>`;
     const activeFlags = (o.flags || []).filter((f) => UI.money === "testnet" || !/testnet/i.test(String((f && f.runner) || "")));
     const flags = activeFlags.length ? `<div class="small">In force now: ${activeFlags.map((f) => pill(`${f.flag} · ${runnerLabel(f.runner)}`, "warn")).join(" ")}</div>` : "";
@@ -5724,7 +5736,7 @@ function goliveHtml() {
     <div class="row">${wizardHtml}</div>
     <div class="row"><section class="card wide"><h2>Readiness <span class="aside small muted">${items.length ? `${green} of ${items.length} green · checked ${when(rd.ran)}` : ""}</span></h2>${check}
         ${ctl(m.armed ? "Armed" : "Arm", m.armed ? `since ${when(m.armed.at)} at ${usd(m.armed.cap_usd)}` : `Type <code>${esc(m.arm_phrase)}</code> once every other check is green.`, armBtn)}
-        ${ctl("Emergency", "Halt stops all orders. Flatten closes everything with real orders and holds it flat.", `${act("mainnet.halt", { value: !m.halt }, m.halt ? "Lift halt" : "Halt", "ghost")} ${act("mainnet.flatten", { value: !m.flatten }, m.flatten ? "Lift flatten" : "Flatten", m.flatten ? "ghost" : "danger")}`)}</section>
+        ${ctl("Emergency", "Halt stops all orders. Flatten closes everything with real orders and holds it flat." + mnGlobalHaltNote(m), `${mnHaltAct(m)} ${act("mainnet.flatten", { value: !m.flatten }, m.flatten ? "Lift flatten" : "Flatten", m.flatten ? "ghost" : "danger")}`)}</section>
       <section class="card"><h2>Account</h2>
         <label class="fld"><b>Mainnet account address</b><span class="small soft">Your Hyperliquid account (public).</span><input class="field" id="mn-addr" value="${val("address", c.address)}" placeholder="0x…" ${VIEWER ? "readonly" : ""} autocomplete="off"></label>
         <label class="fld"><b>API wallet address</b><span class="small soft">Create it on app.hyperliquid.xyz → API, approve it, and put its key only in the launcher.</span><input class="field" id="mn-agent" value="${val("agent_address", c.agent_address)}" placeholder="0x…" ${VIEWER ? "readonly" : ""} autocomplete="off"></label>
@@ -6144,7 +6156,7 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
-  // Wave 27–61 v26.8.0 Liquid-Glass Atelier, Wave 60 Live Stack Status, Stage 1 Live MEV Fleet, Paper + Live Mainnet Only, 7 Live Rails, Data Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
+  // Wave 27–61 v26.9.0 Liquid-Glass Atelier, Wave 60 Live Stack Status, Stage 1 Live MEV Fleet, Paper + Live Mainnet Only, 7 Live Rails, Data Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
   out.push({ mnemonic: "LIQDESKS", label: "Liquidation & Rate Desks (O4 Manipulation Radar, O2 Liq Map, O1 Shadow Log, O3 Oracle Lag, R1 Rate Map, R2 Paper Book)", hint: "LIQDESKS · RISK", go: "#/risk/desks", focusSel: '[data-desk-feeds="1"]' });
   out.push({ mnemonic: "LIVESTACK", label: "Wave 60 Live Stack Status (MT5 Bridge, Stage 5–7 Executors, Reconciler, WSS, Carry Runner, Relay Fanout, Rust Kernels)", hint: "LIVESTACK · GO LIVE", go: "#/treasury/golive", focusSel: '[data-live-stack="1"]' });
   out.push({ mnemonic: "STAGE1", label: "Stage 1 Zero-Collateral MEV & Liquidation Live Fleet Command (14 Sleeves · 3 Contracts)", hint: "STAGE1 · MEV FLEET", go: "#/risk/warroom", focusSel: '[data-war-room="stage1-live-fleet"]' });

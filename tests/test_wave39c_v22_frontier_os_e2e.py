@@ -63,14 +63,14 @@ CHANGED_FILES = (
 
 # ------------------------------------------------------------------------------------------ 1. versions, assets, syntax
 def test_v22_version_lockstep_across_every_shell_module():
-    assert V.VERSION == "26.8.0"
-    assert V.SHELL == "apex-shell-v26-8"
+    assert V.VERSION == "26.9.0"
+    assert V.SHELL == "apex-shell-v26-9"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "26.8.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
-    assert 'version: "26.8.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
-    assert 'const VERSION = "26.8.0";' in (V2 / "edition_studio.js").read_text(encoding="utf-8")
-    assert 'const VERSION = "26.8.0";' in (V2 / "alert_triage.js").read_text(encoding="utf-8")
-    assert "v26.8.0" in (ROOT / "scripts" / "refresh_live_master_app.py").read_text(encoding="utf-8")
+    assert 'const VERSION = "26.9.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'version: "26.9.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "26.9.0";' in (V2 / "edition_studio.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "26.9.0";' in (V2 / "alert_triage.js").read_text(encoding="utf-8")
+    assert "v26.9.0" in (ROOT / "scripts" / "refresh_live_master_app.py").read_text(encoding="utf-8")
 
 
 def test_index_html_loads_frontier_last_and_the_studio_before_app():
@@ -425,7 +425,7 @@ def _owner_prime(page, url: str, label: str) -> None:
     _go(page, url, "#/home/launch")
     page.wait_for_selector('[data-fos-command-hud="1"]', state="visible", timeout=15000)
     assert page.evaluate("() => document.body.dataset.edition") == "prime"
-    assert page.locator("#brand-edition").text_content().startswith("APEX PRIME · v26.8.0")
+    assert page.locator("#brand-edition").text_content().startswith("APEX PRIME · v26.9.0")
     assert page.locator('canvas.fos-scope-canvas[data-fos-scope="1"]').count() == 1
     page.evaluate("() => { window.__cv = document.querySelector('canvas[data-fos-scope]'); }")
     assert page.locator("#health-line").is_hidden(), "with the HUD mounted the health line keeps quiet"
