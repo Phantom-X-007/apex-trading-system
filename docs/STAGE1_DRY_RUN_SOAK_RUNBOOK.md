@@ -194,3 +194,7 @@ flag (W61 B10 v1 wrote it as always `true`; `apex.loop_heartbeat.v2` drops it).
 A PASS is evidence for the owner's arming review, never an arming action. Continue with the Wave 59 checklist: fund hot
 operator gas above the floors, deploy the executor(s), delete the deployer key, opt in `allowLive: true` per bot in the
 supervisor config, flip the selected `*_LIVE_ARMED=1` and `APEX_FLEET_LIVE_ARMED=1`. Never arm v2.5 and v3 on one key.
+An armed start also needs (#645, both exit 2 otherwise) an explicit `APEX_FLEET_HOST_ID` that is not the machine hostname
+(the `host-id.conf` drop-in from `deploy/systemd/apex-mev-fleet.service.d/host-id.conf.example`; a lease written under the
+hostname is deleted once after the old supervisor stops), and one key file and one `<PREFIX>_EXECUTOR_V3_ADDRESS_<chainId>`
+per armed bot per chain, or the start refuses with `SIGNER_COLLISION`. See `deploy/README.md`, "The fleet host lease".
