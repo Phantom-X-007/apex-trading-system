@@ -724,3 +724,12 @@ def test_launch_and_child_exceptions_are_live_and_exact():
         tree = _parse_source(ROOT, rel)
         assert tree is not None and rel in walked, rel
         assert set(calls) <= {s for _l, s in _dynamic_code_uses(tree)}, f"{rel}: reviewed dynamic code no longer present"
+
+
+def test_live_signal_pins_hold_in_this_gate(monkeypatch):
+    """R-007's pin check, run from this Lane B gate file: Fast Gate (.github/workflows/tests.yml) runs an explicit file list that
+    tests/test_live_signal_pins.py is not on yet, and changing that list is a separate .github PR."""
+    import json
+    from tests import test_live_signal_pins as pins
+    pinned = json.loads(pins.PINS.read_text(encoding="utf-8"))["pins"]
+    assert pins.differences(pins.compute(monkeypatch), pinned) == [], "live signal output changed: run tests/test_live_signal_pins.py"
