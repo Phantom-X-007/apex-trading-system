@@ -230,6 +230,17 @@ const readLockPid = (file) => {
   }
 };
 
+// The lock's own random token. ext4 hands a freed inode number straight to the next file, so (dev, ino) alone cannot tell
+// our lock from a replacement written a moment later (Linux CI, W65 #637); the token in the content can.
+const readLockToken = (file) => {
+  try {
+    const token = JSON.parse(readFileSync(file, 'utf8'))?.token;
+    return typeof token === 'string' && token.length >= 16 ? token : null;
+  } catch {
+    return null;
+  }
+};
+
 export function suiSignerLockPath(address, dir = DEFAULT_SIGNER_LOCK_DIR) {
   return join(dir, `.signer_lock_sui_${normalizeSuiAddress(address)}.lock`);
 }
@@ -248,7 +259,7 @@ const sameFile = (a, b) => Boolean(a && b && a.ino === b.ino && a.dev === b.dev)
  * temp file + `linkSync`, and both `.reap` and `<lock>` are verified by inode (`lstatSync(..., { bigint: true })`)
  * before every `rmSync` so concurrent reapers can never unlink a newly-linked lock or another reaper's `.reap`.
  */
-function reapStaleLock(file, holder, holderStat, pid, isAlive) {
+function reapStaleLock(file, holder, holderStat, pid, isAlive, holderToken = null) {
   const reap = `${file}.reap`;
   const take = () => {
     const tmp = `${reap}.${pid}.${randomUUID()}.tmp`;
@@ -278,7 +289,8 @@ function reapStaleLock(file, holder, holderStat, pid, isAlive) {
     if (!sameFile(safeLstat(reap), myReapStat)) return false;
     const currentLockStat = safeLstat(file);
     if (!currentLockStat) return true;
-    if (!sameFile(currentLockStat, holderStat) || readLockPid(file) !== holder) return false; // replaced by a new contender
+    // replaced by a new contender (the token catches a replacement that reused the freed inode number)
+    if (!sameFile(currentLockStat, holderStat) || readLockPid(file) !== holder || readLockToken(file) !== holderToken) return false;
     rmSync(file, { force: true });
     return true;
   } finally {
@@ -297,17 +309,19 @@ export function acquireSuiSignerLock({ address, dir = DEFAULT_SIGNER_LOCK_DIR, p
   if (LOCKS_HELD_IN_PROCESS.has(file)) return refuse('SIGNER_LOCK_HELD: this process already signs for this key');
   let released = false;
   let myLockStat = null;
+  const myToken = randomUUID();
+  const mine = () => sameFile(safeLstat(file), myLockStat) && readLockPid(file) === pid && readLockToken(file) === myToken;
   const release = () => {
     if (released) return false;
     released = true;
     LOCKS_HELD_IN_PROCESS.delete(file);
-    if (sameFile(safeLstat(file), myLockStat) && readLockPid(file) === pid) {
+    if (mine()) {
       rmSync(file, { force: true });
       return true;
     }
     return false;
   };
-  const held = () => !released && sameFile(safeLstat(file), myLockStat) && readLockPid(file) === pid;
+  const held = () => !released && mine();
   try {
     mkdirSync(dir, { recursive: true });
     for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -315,7 +329,7 @@ export function acquireSuiSignerLock({ address, dir = DEFAULT_SIGNER_LOCK_DIR, p
       let code = null;
       let tmpStat = null;
       try {
-        writeFileSync(tmp, JSON.stringify({ pid, chain: 'sui', address: normalizeSuiAddress(address), acquiredAtUtc: new Date(now()).toISOString() }), { flag: 'wx', mode: 0o600 });
+        writeFileSync(tmp, JSON.stringify({ pid, token: myToken, chain: 'sui', address: normalizeSuiAddress(address), acquiredAtUtc: new Date(now()).toISOString() }), { flag: 'wx', mode: 0o600 });
         tmpStat = lstatSync(tmp, { bigint: true });
         linkSync(tmp, file);
       } catch (err) {
@@ -331,11 +345,12 @@ export function acquireSuiSignerLock({ address, dir = DEFAULT_SIGNER_LOCK_DIR, p
       if (code !== 'EEXIST') return refuse(`SIGNER_LOCK_UNAVAILABLE (${code})`);
       const holderStat = safeLstat(file);
       const holder = readLockPid(file);
+      const holderToken = readLockToken(file);
       if (!holderStat) continue;
       if (holder == null) return refuse('SIGNER_LOCK_CORRUPT: delete it once no keeper signs with this key');
       if (holder !== pid && isAlive(holder)) return refuse(`SIGNER_LOCK_HELD: pid ${holder} already signs for this key`);
       if (!sameFile(safeLstat(file), holderStat)) return refuse('SIGNER_LOCK_RACE: another keeper is reclaiming this lock');
-      if (!reapStaleLock(file, holder, holderStat, pid, isAlive)) return refuse('SIGNER_LOCK_RACE: another keeper is reclaiming this lock');
+      if (!reapStaleLock(file, holder, holderStat, pid, isAlive, holderToken)) return refuse('SIGNER_LOCK_RACE: another keeper is reclaiming this lock');
     }
   } catch (err) {
     return refuse(`SIGNER_LOCK_UNAVAILABLE (${err?.code || 'ERROR'})`);
