@@ -1152,8 +1152,9 @@ class Handler(BaseHTTPRequestHandler):
                     loc += "&edition=terminal"
                 return self._send(303, b"", "text/plain", {"Location": loc})
             want_preview = role == "owner" and self._view_as_viewer_requested(q)
+            edge_down = False
             if want_preview and self._view_as_viewer_requested():      # an edge (Caddy) downgrade by header: the read-only page, as before
-                role, want_preview = "viewer", False
+                role, want_preview, edge_down = "viewer", False, True  # W64: and no owner token in it (see _page)
             # Desktop keeps SameSite=Strict; remote phones over Tailscale HTTPS use SameSite=Lax so iOS top-level links from Telegram/Notes/QR keep the session (every API/POST also requires X-APEX-Token).
             max_age = self._owner_cookie_age() if self._role(t) == "owner" else TEAM_COOKIE_MAX_AGE_S   # the token's own role, not an edge-downgraded one
             cookie = f"{COOKIE}={t}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}" if self._local() else f"{COOKIE}={t}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}; Secure"
@@ -1165,7 +1166,7 @@ class Handler(BaseHTTPRequestHandler):
                     loc += ("&edition=terminal" if "?" in loc else "?edition=terminal")
                 return self._send(303, b"", "text/plain", {"Location": loc, "Set-Cookie": cookie})
             ed_lock = "terminal" if (role == "licensed" or self._terminal_edition_requested(q)) else None
-            return self._page(t, role, {"Set-Cookie": cookie}, v2=(is_v2 or want_preview), edition_lock=ed_lock,
+            return self._page("" if edge_down else t, role, {"Set-Cookie": cookie}, v2=(is_v2 or want_preview), edition_lock=ed_lock,
                               preview=want_preview)   # on a phone: keep the link, so Add to Home Screen saves one that opens
         tok = self._cookie_token() or self.headers.get("X-APEX-Token", "")
         real_role = self._role(tok)
@@ -1175,6 +1176,7 @@ class Handler(BaseHTTPRequestHandler):
         # only come from an edge proxy downgrading the session (the browser never sends it on a navigation): that stays the viewer page.
         owner_preview = downgraded and not self._view_as_viewer_requested()
         role = "viewer" if downgraded else real_role
+        page_tok = "" if (downgraded and not owner_preview) else tok   # W64: an edge-downgraded page never carries the owner's token
         ed_lock = "terminal" if (real_role == "licensed" or self._terminal_edition_requested(q)) else None
         renew = None                                         # W63 E8: an owner page load renews the owner's short cookie (sliding)
         if real_role == "owner" and self._ok(self._cookie_token()):
@@ -1186,13 +1188,13 @@ class Handler(BaseHTTPRequestHandler):
             want_classic = (q.get("classic") or [""])[0] == "1"
             if owner_preview:                                # W63 E2: the owner's own page in preview mode (see _page)
                 return self._page(tok, "owner", renew, v2=True, edition_lock=ed_lock, preview=True)
-            return self._page(tok, role, renew, v2=(not want_classic), edition_lock=ed_lock)
+            return self._page(page_tok, role, renew, v2=(not want_classic), edition_lock=ed_lock)
         if url.path in ("/v2", "/v2/", "/v2/index.html"):      # alias to the same unified APEX Terminal
             if not authed:
                 return self._send(401, LOCKED.encode(), "text/html; charset=utf-8")
             if owner_preview:
                 return self._page(tok, "owner", renew, v2=True, edition_lock=ed_lock, preview=True)
-            return self._page(tok, role, renew, v2=True, edition_lock=ed_lock)
+            return self._page(page_tok, role, renew, v2=True, edition_lock=ed_lock)
         if url.path.startswith("/v2/"):                      # its script, style and bundled fonts, and nothing else in that folder
             p = (STATIC / "v2" / url.path[len("/v2/"):]).resolve()
             # .woff2 (2026-11-21): the type faces ship with the page (static/v2/fonts), since Inter and JetBrains Mono are not installed on
@@ -1288,6 +1290,10 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/ping":
                 return self._json(200, self.server.routes["/api/ping"](q))
             hdr_tok = self.headers.get("X-APEX-Token", "")
+            if not hdr_tok and self._view_as_viewer_requested() and self._ok(self._cookie_token()):
+                # W64: an edge-downgraded owner page carries no token (see _page), so its reads authenticate by the HttpOnly owner cookie,
+                # only with the edge's X-APEX-View-As header (never the query), which forces the viewer projection below. POST is unchanged.
+                hdr_tok = self._cookie_token()
             real_hrole = self._role(hdr_tok)
             if not real_hrole:
                 return self._json(401, {"error": "unauthorized"})
@@ -1496,7 +1502,9 @@ class Handler(BaseHTTPRequestHandler):
         opened in the owner's browser) gets the owner's page with <meta name="apex-preview" content="investor">, never a viewer page
         that carries the owner's token: the page then shows the viewer projection (its API calls carry X-APEX-View-As: viewer, which
         the API answers through for_viewer) while its Exit button and HALT/FLATTEN stay reachable. Only an owner page takes the flag;
-        a team or licensed link's page is unchanged."""
+        a team or licensed link's page is unchanged. W64: an owner session that an edge (Caddy) downgrades by the X-APEX-View-As header
+        is rendered as the read-only viewer page with an empty tok: a page rendered as viewer by an edge downgrade never carries a token
+        the API accepts as owner. Its reads authenticate by the HttpOnly cookie plus that header (viewer projection only, see _get)."""
         preview = bool(preview) and role == "owner" and v2
         name = R.viewer_name(tok) if role != "owner" else "owner"
         shown = "viewer" if role == "licensed" else role     # the page knows owner and viewer only: a licensed link gets the read-only one
