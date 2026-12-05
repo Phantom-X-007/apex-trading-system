@@ -32,7 +32,7 @@ class Rail:
 
     def reduce(self, order):
         self.reduced.append(order)
-        return {"ok": True}
+        return {"ok": True, "filled_notional_usd": str(order["notional_usd"])}   # the venue reports the fill
 
     def halt(self, reason):
         pass
@@ -54,13 +54,13 @@ def full(state, clock, *, rail=None, budget="300", limit="50", cap="100", feed=T
                                   full_mode=True, open_budget_usd={HL: budget}, day_loss_limit_usd={HL: limit}, **kw)
     fl.register_rail(HL, rail if rail is not None else Rail())
     if feed:
-        assert fl.update_day_pnl(HL, "0", "0")["ok"]
+        assert fl.update_day_pnl(HL, "0", "0", clock())["ok"]
     return fl
 
 
 def opening(k, notional="100"):
     return F.StrategyIntent(intent_id=f"w66-open-{k}", rail_id=HL, strategy_id="s66", symbol="BTC", side="BUY",
-                            notional_usd=notional, proof_gate_passed=True)
+                            notional_usd=notional, proof_gate_passed=True, max_slippage_bps="0")
 
 
 def reduction(k, notional="100"):
@@ -105,11 +105,11 @@ def test_day_loss_breach_latches_close_only_and_survives_restart_and_a_new_utc_d
     clock, rail = Clock(), Rail()
     fl = full(tmp_path, clock, rail=rail)
     assert one(fl.run_cycle([opening(0)]))["status"] == "DISPATCHED"
-    rep = fl.update_day_pnl(HL, "-30", "-20")                           # realised + marked = -50 reaches the $50 limit
+    rep = fl.update_day_pnl(HL, "-30", "-20", clock())                  # realised + marked = -50 reaches the $50 limit
     assert rep["latched"] is True and (tmp_path / f"{F.DAY_LOSS_LATCH_PREFIX}{HL}").is_file()
     assert one(fl.run_cycle([opening(1)]))["live_block_reasons"] == ["DAY_LOSS_LATCHED_CLOSE_ONLY"]
     assert one(fl.run_cycle([reduction(0)]))["status"] == "DISPATCHED" and len(rail.reduced) == 1   # close-only, not frozen
-    assert fl.update_day_pnl(HL, "10", "0")["latched"] is True           # a recovery never clears it in-process
+    assert fl.update_day_pnl(HL, "10", "0", clock())["latched"] is True  # a recovery never clears it in-process
     assert one(fl.run_cycle([opening(2)]))["live_block_reasons"] == ["DAY_LOSS_LATCHED_CLOSE_ONLY"]
     clock.dt += timedelta(days=1)                                         # a new UTC day and a restart keep the latch
     again = full(tmp_path, clock, rail=rail)
@@ -124,16 +124,16 @@ def test_pnl_feed_missing_stale_or_from_the_previous_utc_day_refuses_openings(tm
     clock = Clock(datetime(2026, 12, 5, 23, 59, 0, tzinfo=timezone.utc))
     fl = full(tmp_path, clock, feed=False)
     assert one(fl.run_cycle([opening(0)]))["live_block_reasons"] == ["DAY_PNL_UNKNOWN_FAIL_CLOSED"]
-    fl.update_day_pnl(HL, "0", "0")
+    fl.update_day_pnl(HL, "0", "0", clock())
     clock.dt += timedelta(seconds=90)                                     # 00:00:30 the next UTC day: yesterday's P&L is void
     assert one(fl.run_cycle([opening(1)]))["live_block_reasons"] == ["DAY_PNL_UNKNOWN_FAIL_CLOSED"]
-    fl.update_day_pnl(HL, "0", "0")
+    fl.update_day_pnl(HL, "0", "0", clock())
     clock.dt += timedelta(seconds=F.DAY_PNL_MAX_AGE_S + 1)
     assert one(fl.run_cycle([opening(2)]))["live_block_reasons"] == ["DAY_PNL_UNKNOWN_FAIL_CLOSED"]
-    assert fl.update_day_pnl(HL, 1.5, "0") == {"ok": False, "code": "DAY_PNL_INVALID"}   # a float is refused, and drops the reading
-    assert fl.update_day_pnl(HL, "NaN", "0")["ok"] is False
+    assert fl.update_day_pnl(HL, 1.5, "0", clock()) == {"ok": False, "code": "DAY_PNL_INVALID"}   # a float: refused, reading dropped
+    assert fl.update_day_pnl(HL, "NaN", "0", clock())["ok"] is False
     assert one(fl.run_cycle([opening(3)]))["live_block_reasons"] == ["DAY_PNL_UNKNOWN_FAIL_CLOSED"]
-    fl.update_day_pnl(HL, "0", "0")
+    fl.update_day_pnl(HL, "0", "0", clock())
     assert one(fl.run_cycle([opening(4)]))["status"] == "DISPATCHED"
 
 
@@ -214,7 +214,7 @@ def test_venue_truth_is_read_each_cycle_and_a_failed_read_refuses_openings(tmp_p
             return self.venue_open
 
         def day_pnl_usd(self):
-            return self.pnl
+            return (*self.pnl, Clock()())                                 # (realised, marked, as_of_utc)
 
     rail = VenueRail(venue_open="280", pnl=("0", "0"))
     fl = full(tmp_path, Clock(), rail=rail, feed=False)

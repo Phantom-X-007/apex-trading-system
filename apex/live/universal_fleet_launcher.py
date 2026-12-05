@@ -25,11 +25,15 @@ MODES
                             FULL adds the cumulative walls (R-049 / CEIL-4). It refuses to start when any rail with a cap > 0 lacks
                             open_budget_usd or day_loss_limit_usd (no defaults: absent -> refused). Per opening, after the halt check
                             and BEFORE the write-ahead record: no day-loss latch (memory or DAY_LOSS_LATCH_<RAIL> file; unreadable ->
-                            refused), a P&L reading of the current UTC day no older than DAY_PNL_MAX_AGE_S, then under the rail lock
-                            open + notional <= budget is reserved with write_durable in fleet_full_risk/<RAIL>.json. Openings that
-                            never reach the venue (or that the handler refused) give the reservation back; a CONFIRMED reduction frees
-                            budget (record_reduction, floored at 0); venue truth (sync_venue_open_notional, or a handler's
-                            venue_open_notional_usd() read each cycle) replaces the tracked figure. None of it runs before a reduction.
+                            refused), a P&L reading dated (as_of_utc) on the current UTC day and no older than DAY_PNL_MAX_AGE_S, then
+                            under the rail lock total + notional x (1 + max_slippage_bps/1e4) <= budget is reserved IN FLIGHT under
+                            the client id with write_durable in fleet_full_risk/<RAIL>.json (schema v2: open_by_symbol, unknown_usd,
+                            inflight). After the send: DISPATCHED settles it on its symbol, unconfirmed keeps it in flight until a
+                            lookup of that order id (resolve_inflight / a handler's lookup_order_open_notional_usd), never sent gives it
+                            back. A reduction frees only its venue-reported filled notional, on its own symbol, capped at that symbol
+                            (record_reduction). Venue truth (sync_venue_open_notional, or a handler's venue_open_notional_usd()) replaces
+                            open_by_symbol / unknown_usd and never in-flight openings. Reductions are all sent first; releases, venue,
+                            P&L and lookup reads and every budget lock come after the last one (PR #666 review).
   No rail is live-locked (LIVE_LOCKED_RAILS is empty): by the owner directive of 2026-12-02 MT5_GOLD_FX_BRIDGE is eligible for real
   IC Markets money like the other six rails, and like them it dispatches only when the owner arms it (everything ships disarmed).
   MAINNET ONLY (TESTNET_ALLOWED is False; owner directive 2026-12-02: nothing is testnet apart from PAPER): an intent whose id, strategy
@@ -61,9 +65,11 @@ INVARIANTS
       verify, an empty (wiped) journal, a missing journal with a surviving .bak, a journal that is not a regular file or is larger
       than MAX_JOURNAL_BYTES, or a chain on disk that no longer extends the one in memory, all block live dispatch.
   L5  Money is exact Decimal; float and bool are refused as numbers; NaN/Infinity and unbounded exponents are refused.
-  L6  FULL: a rail's durable open notional never goes above its budget through this launcher; every opening's notional is reserved
-      durably before it can reach the venue; a day-loss latch is never cleared in-process or by a new UTC day; no budget, latch or
-      P&L check (and no budget write) ever runs before a reduction is sent.
+  L6  FULL: a rail's durable open notional (unresolved in-flight openings included) never goes above its budget through this
+      launcher; every opening's slippage upper bound is reserved durably before it can reach the venue; a reduction frees at most its
+      venue-reported fill and only on its own symbol; only a lookup of that order id clears an unresolved in-flight amount (a venue
+      sync never does); a day-loss latch is never cleared in-process or by a new UTC day; no budget lock, venue / P&L read, latch or
+      P&L check (and no budget write) ever runs before a reduction of the cycle is sent.
 
 FAILURE MODES
   crash after the write-ahead record and before submit returns -> on restart the id is in the journal and is never resent;
@@ -74,10 +80,13 @@ FAILURE MODES
   submit raises / times out -> DISPATCH_ERROR_UNCONFIRMED, never retried here.
   journal unwritable / locked by a stuck writer / tampered -> live dispatch blocked; halt still runs and reports the journal error.
   GLOBAL_HALT unreadable / symlinked -> treated as halted.
-  FULL: crash after the budget reservation -> the reservation stays (over-counted, the safe side) until a venue sync replaces it; budget
-              file corrupt, linked, unwritable (disk full) or missing while the journal shows openings on the rail -> that rail is
-              close-only until sync_venue_open_notional rewrites it; P&L feed missing, stale or from another UTC day -> openings
-              refused; latch file unwritable -> the in-process latch still holds and the journal records it.
+  FULL: crash after the budget reservation -> it stays in flight (over-counted, the safe side) until resolve_inflight after a lookup;
+              budget file corrupt (or its total disagrees with its parts), unwritable (disk full) or missing while the journal shows
+              openings on the rail -> that rail is close-only until sync_venue_open_notional rewrites it (a linked one stays refused);
+              a v1 file -> its total is one unknown bucket only a venue sync clears; a reduction with no reported fill, or a release
+              that fails -> nothing freed until the next venue sync; P&L feed missing, undated, stale or from another UTC day ->
+              openings refused; latch file unwritable -> the in-process latch holds, the journal records it, and a restart re-latches
+              from the journal and retries the file (DAY_LOSS_LATCH_FILE_WRITTEN consumes the record).
 """
 from __future__ import annotations
 
@@ -127,11 +136,16 @@ JOURNAL_LOCK_WAIT_S = 10                      # dispatch / cycle path: longest w
 JOURNAL_LOCK_TIMEOUT_S = 2                    # the halt path waits at most this long for the journal, and only after dispatching
 GENESIS = "GENESIS"
 FULL_RISK_SUBDIR = "fleet_full_risk"          # FULL: <RAIL>.json durable open notional (+ <RAIL>.lock)
-OPEN_BUDGET_SCHEMA = "apex.fleet.rail_open_notional.v1"
+OPEN_BUDGET_SCHEMA = "apex.fleet.rail_open_notional.v2"
+OPEN_BUDGET_SCHEMA_V1 = "apex.fleet.rail_open_notional.v1"   # read only: its total migrates to the unknown bucket
 DAY_LOSS_LATCH_PREFIX = "DAY_LOSS_LATCH_"     # FULL: state_dir/DAY_LOSS_LATCH_<RAIL>, removed only by the owner (then restart)
 DAY_PNL_MAX_AGE_S = 300                       # FULL: an older (or other UTC day's) P&L reading refuses openings (staleness, not money)
-_RISK_FILE_MAX_BYTES = 4096
-_OPEN_KEYS = frozenset({"schema", "rail_id", "open_notional_usd", "last_op", "ts_utc"})
+_RISK_FILE_MAX_BYTES = 256 * 1024
+MAX_BUDGET_ENTRIES = 256                      # FULL: per rail, at most this many tracked symbols and in-flight openings
+_OPEN_KEYS_V1 = frozenset({"schema", "rail_id", "open_notional_usd", "last_op", "ts_utc"})
+_OPEN_KEYS = frozenset({"schema", "rail_id", "open_notional_usd", "open_by_symbol", "unknown_usd", "inflight", "last_op", "ts_utc"})
+_INFLIGHT_KEYS = frozenset({"symbol", "usd", "sent"})
+_CLIENT_ID_RE = re.compile(r"0x[0-9a-f]{32}")
 _LOCK_POLL_NS = 20_000_000                    # 20 ms between OS lock attempts (timing only, not money)
 
 _ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}")
@@ -500,6 +514,59 @@ def verify_fleet_journal(path: Any) -> Dict[str, Any]:
     return {k: v for k, v in res.items() if not k.startswith("_")}
 
 
+# FULL budget state: {"by_symbol": {symbol: usd}, "unknown": usd, "inflight": {client_id: (symbol, usd, sent)}}
+def _empty_open() -> Dict[str, Any]:
+    return {"by_symbol": {}, "unknown": Decimal(0), "inflight": {}}
+
+
+def _open_total(state: Mapping[str, Any]) -> Decimal:
+    return _dsum([state["unknown"], *state["by_symbol"].values(), *(row[1] for row in state["inflight"].values())])
+
+
+def _usd_str(value: Any, name: str) -> Decimal:
+    if not isinstance(value, str):
+        raise ValueError(f"{name}: not a string")
+    return _strict_decimal(value, name, lo=Decimal(0), hi=MAX_NOTIONAL_USD)
+
+
+def _parse_open_doc(doc: Any, rail_id: str) -> Dict[str, Any]:
+    """A budget file's state. v1 (one total) migrates to the unknown bucket. v2 must be well formed and its total must equal its
+    parts. Raises on anything else (the caller reads that as CORRUPT, close-only)."""
+    if not isinstance(doc, dict) or doc.get("rail_id") != rail_id:
+        raise ValueError("schema")
+    if doc.get("schema") == OPEN_BUDGET_SCHEMA_V1 and set(doc) == _OPEN_KEYS_V1:
+        return {**_empty_open(), "unknown": _usd_str(doc["open_notional_usd"], "open_notional_usd")}
+    if doc.get("schema") != OPEN_BUDGET_SCHEMA or set(doc) != _OPEN_KEYS:
+        raise ValueError("schema")
+    by, inflight = doc["open_by_symbol"], doc["inflight"]
+    if not isinstance(by, dict) or not isinstance(inflight, dict) or max(len(by), len(inflight)) > MAX_BUDGET_ENTRIES:
+        raise ValueError("entries")
+    state = {**_empty_open(), "unknown": _usd_str(doc["unknown_usd"], "unknown_usd")}
+    for sym, v in by.items():
+        if not _SYMBOL_RE.fullmatch(sym) or _usd_str(v, "open_by_symbol") <= 0:
+            raise ValueError("open_by_symbol")
+        state["by_symbol"][sym] = _usd_str(v, "open_by_symbol")
+    for cid, row in inflight.items():
+        if not _CLIENT_ID_RE.fullmatch(cid) or not isinstance(row, dict) or set(row) != _INFLIGHT_KEYS \
+                or not isinstance(row["symbol"], str) or not _SYMBOL_RE.fullmatch(row["symbol"]) or type(row["sent"]) is not bool:
+            raise ValueError("inflight")
+        state["inflight"][cid] = (row["symbol"], _usd_str(row["usd"], "inflight"), row["sent"])
+    if _open_total(state) != _usd_str(doc["open_notional_usd"], "open_notional_usd"):
+        raise ValueError("total disagrees with its parts")
+    return state
+
+
+def _reported_fill_usd(ack: Any) -> Optional[Decimal]:
+    """A reduction's venue-reported FILLED USD notional (ack["filled_notional_usd"], > 0), or None: anything else frees nothing."""
+    if not isinstance(ack, Mapping) or ack.get("sent") is False:
+        return None
+    try:
+        filled = _strict_decimal(ack.get("filled_notional_usd"), "filled_notional_usd", lo=Decimal(0), hi=MAX_NOTIONAL_USD)
+    except ValueError:
+        return None
+    return filled if filled > 0 else None
+
+
 @contextmanager
 def _os_file_lock(lock_path: Path, deadline_ns: int, prefix: str) -> Iterator[None]:
     """The OS lock on lock_path (never through a link), polled until deadline_ns. Raises FleetJournalError(<prefix>_LOCK_*)."""
@@ -682,6 +749,8 @@ class UniversalFleetLauncher:
         self._cycle_seq = 0
         self.global_halt_path = self.state_dir / GLOBAL_HALT_NAME
         self.journal = FleetJournal(self.state_dir / JOURNAL_NAME)
+        if full_mode:
+            self._restore_unwritten_latches()
 
     # ---- registration and gates
     def register_rail(self, rail_id: str, handler: Any) -> None:
@@ -720,7 +789,7 @@ class UniversalFleetLauncher:
     def _now(self) -> str:
         return self._now_dt().replace(tzinfo=None).isoformat(timespec="microseconds")
 
-    # ---- FULL mode: durable per-rail open-notional budget and day-loss latch (R-049 / CEIL-4)
+    # ---- FULL mode: durable per-rail open-notional budget and day-loss latch (R-049 / CEIL-4; PR #666 review fixes)
     @staticmethod
     def _rail_amounts(values: Optional[Mapping[str, Any]], name: str) -> Dict[str, Decimal]:
         out: Dict[str, Decimal] = {}
@@ -748,8 +817,8 @@ class UniversalFleetLauncher:
         finally:
             self._risk_lock.release()
 
-    def _read_open(self, rail_id: str) -> Decimal:
-        """The rail's durable open notional (caller holds _rail_lock). Raises FleetJournalError: corrupt, linked, or missing while the
+    def _read_open(self, rail_id: str) -> Dict[str, Any]:
+        """The rail's durable budget state (caller holds _rail_lock). Raises FleetJournalError: corrupt, linked, or missing while the
         journal shows openings on the rail -> the caller refuses openings (close-only) until the venue sync rewrites it."""
         path = self._open_path(rail_id)
         refusal = _symlink_refusal(path, with_bak=False)
@@ -762,26 +831,51 @@ class UniversalFleetLauncher:
         if missing:
             if rail_id in self.journal.opened_rails:
                 raise FleetJournalError("OPEN_BUDGET_STATE_MISSING_RECONCILE_FROM_VENUE")
-            return Decimal(0)
+            return _empty_open()
         try:
-            doc = json.loads(_read_bounded(path, _RISK_FILE_MAX_BYTES).decode("ascii"), parse_float=_refuse_float,
-                             parse_constant=_refuse_constant)
-            if not isinstance(doc, dict) or set(doc) != _OPEN_KEYS or doc["schema"] != OPEN_BUDGET_SCHEMA \
-                    or doc["rail_id"] != rail_id or not isinstance(doc["open_notional_usd"], str):
-                raise ValueError("schema")
-            return _strict_decimal(doc["open_notional_usd"], "open_notional_usd", lo=Decimal(0), hi=MAX_NOTIONAL_USD)
+            return _parse_open_doc(json.loads(_read_bounded(path, _RISK_FILE_MAX_BYTES).decode("ascii"), parse_float=_refuse_float,
+                                              parse_constant=_refuse_constant), rail_id)
         except Exception:
             raise FleetJournalError("OPEN_BUDGET_STATE_CORRUPT") from None
 
-    def _write_open(self, rail_id: str, value: Decimal, op: str) -> None:
-        doc = {"schema": OPEN_BUDGET_SCHEMA, "rail_id": rail_id, "open_notional_usd": str(value), "last_op": op, "ts_utc": self._now()}
+    def _write_open(self, rail_id: str, state: Mapping[str, Any], op: str) -> None:
+        by = {s: v for s, v in state["by_symbol"].items() if v > 0}
+        if max(len(by), len(state["inflight"])) > MAX_BUDGET_ENTRIES:
+            raise FleetJournalError("OPEN_BUDGET_TOO_MANY_ENTRIES")
+        doc = {"schema": OPEN_BUDGET_SCHEMA, "rail_id": rail_id, "open_notional_usd": format(_open_total(state), "f"),
+               "open_by_symbol": {s: format(v, "f") for s, v in sorted(by.items())}, "unknown_usd": format(state["unknown"], "f"),
+               "inflight": {c: {"symbol": r[0], "usd": format(r[1], "f"), "sent": r[2]} for c, r in sorted(state["inflight"].items())},
+               "last_op": op, "ts_utc": self._now()}
         try:
             write_durable(self._open_path(rail_id), _canon(doc), backup=False)
         except Exception as exc:                          # disk full / unwritable -> the opening is refused (fail closed)
             raise FleetJournalError(f"OPEN_BUDGET_WRITE_FAILED:{type(exc).__name__}") from None
 
+    _RECOVERABLE = ("OPEN_BUDGET_STATE_CORRUPT", "OPEN_BUDGET_STATE_MISSING_RECONCILE_FROM_VENUE")
+
+    def _mutate(self, rail_id: str, op: str, timeout_s: int, fn: Callable[[Dict[str, Any]], Optional[str]],
+                recover: bool = False) -> Optional[str]:
+        """Read, change and durably write the rail's budget state under _rail_lock. fn returns a refusal (nothing written) or None.
+        recover (venue sync only): a corrupt or missing file starts from empty. Raises FleetJournalError."""
+        with self._rail_lock(rail_id, timeout_s):
+            try:
+                state = self._read_open(rail_id)
+            except FleetJournalError as exc:
+                if not recover or exc.code not in self._RECOVERABLE:
+                    raise
+                state = _empty_open()
+            refusal = fn(state)
+            if refusal is None:
+                self._write_open(rail_id, state, op)
+            return refusal
+
+    @staticmethod
+    def _reserve_amount(it: StrategyIntent) -> Decimal:
+        """The most an opening may put on: notional x (1 + max_slippage_bps / 1e4), the handler's payload ceiling (review P2-5)."""
+        return _EXACT.multiply(it.notional_usd, _EXACT.add(Decimal(1), _EXACT.divide(it.max_slippage_bps, Decimal(10000))))
+
     def _reserve_opening(self, it: StrategyIntent) -> Optional[str]:
-        """FULL: reserve the opening's notional durably BEFORE the write-ahead record and submit; None or the refusal."""
+        """FULL: reserve the opening's upper bound durably (in flight, by client id) BEFORE the write-ahead record; None or refusal."""
         rail = it.rail_id
         if rail in self._venue_read_error:
             return f"OPEN_NOTIONAL_UNKNOWN_FAIL_CLOSED:{self._venue_read_error[rail]}"
@@ -791,24 +885,56 @@ class UniversalFleetLauncher:
         budget = self._budgets.get(rail)
         if budget is None:
             return "OPEN_BUDGET_NOT_SET"
+        amount = self._reserve_amount(it)
+
+        def reserve(state: Dict[str, Any]) -> Optional[str]:
+            if it.client_id in state["inflight"]:
+                return "OPEN_BUDGET_INFLIGHT_DUPLICATE"
+            if _EXACT.add(_open_total(state), amount) > budget:
+                return "OPEN_BUDGET_EXCEEDED"
+            state["inflight"][it.client_id] = (it.symbol, amount, False)
+            return None
         try:
-            with self._rail_lock(rail, JOURNAL_LOCK_WAIT_S):
-                total = _EXACT.add(self._read_open(rail), it.notional_usd)
-                if total > budget:
-                    return "OPEN_BUDGET_EXCEEDED"
-                self._write_open(rail, total, "OPEN_RESERVED")
+            return self._mutate(rail, "OPEN_RESERVED", JOURNAL_LOCK_WAIT_S, reserve)
         except FleetJournalError as exc:
             return f"OPEN_BUDGET_UNAVAILABLE_CLOSE_ONLY:{exc.code}"
-        return None
 
-    def _release(self, rail_id: str, amount: Decimal, op: str) -> Optional[str]:
-        """Frees budget (floored at 0); never gates anything. On error the budget stays over-counted (the safe side)."""
+    def _settle_opening(self, it: StrategyIntent, d: Dict[str, Any], outcome: str) -> None:
+        """After an opening's send. SETTLE (DISPATCHED): the reservation becomes the symbol's open notional. UNCONFIRMED: it stays in
+        flight, marked sent, until a lookup of that order id resolves it. RELEASE (never reached the venue): it is given back."""
+        def settle(state: Dict[str, Any]) -> Optional[str]:
+            row = state["inflight"].pop(it.client_id, None)
+            if outcome == "RELEASE":
+                return None
+            sym, amount = (row[0], row[1]) if row is not None else (it.symbol, self._reserve_amount(it))
+            if outcome == "UNCONFIRMED":
+                state["inflight"][it.client_id] = (sym, amount, True)
+            else:
+                state["by_symbol"][sym] = _EXACT.add(state["by_symbol"].get(sym, Decimal(0)), amount)
+            return None
         try:
-            with self._rail_lock(rail_id, JOURNAL_LOCK_TIMEOUT_S):
-                self._write_open(rail_id, max(Decimal(0), _EXACT.subtract(self._read_open(rail_id), amount)), op)
+            err = self._mutate(it.rail_id, f"OPEN_{outcome}", JOURNAL_LOCK_WAIT_S, settle)
+        except FleetJournalError as exc:                  # a failed release leaves it over-counted (the safe side)
+            err = exc.code
+        if err:
+            d["open_budget_release_error" if outcome == "RELEASE" else "open_budget_settle_error"] = err
+
+    def _free(self, rail_id: str, rows: Sequence[Tuple[str, Decimal]]) -> Dict[str, Any]:
+        """Venue-reported reduction fills free budget on their own symbol only, each capped at that symbol's figure; never the
+        unknown bucket or an in-flight opening (review P1). On error the budget stays over-counted (the safe side)."""
+        def free(state: Dict[str, Any]) -> Optional[str]:
+            for sym, amount in rows:
+                left = _EXACT.subtract(state["by_symbol"].get(sym, Decimal(0)), min(amount, state["by_symbol"].get(sym, Decimal(0))))
+                if left > 0:
+                    state["by_symbol"][sym] = left
+                else:
+                    state["by_symbol"].pop(sym, None)
+            return None
+        try:
+            self._mutate(rail_id, "REDUCTION_FILLED", JOURNAL_LOCK_TIMEOUT_S, free)
         except FleetJournalError as exc:
-            return exc.code
-        return None
+            return {"ok": False, "code": exc.code}
+        return {"ok": True, "code": None}
 
     def _day_loss_refusal(self, rail_id: str) -> Optional[str]:
         if rail_id not in self._loss_latched:
@@ -824,55 +950,141 @@ class UniversalFleetLauncher:
             return "DAY_PNL_UNKNOWN_FAIL_CLOSED"
         return None
 
+    def _full_rail(self, rail_id: str) -> None:
+        if not self.full_mode or rail_id not in self._budgets:
+            raise FleetJournalError("OPEN_BUDGET_NOT_SET")
+
     def sync_venue_open_notional(self, rail_id: str, notional_usd: Any) -> Dict[str, Any]:
-        """Venue truth (USD notional of open positions plus resting opening orders) replaces the tracked open notional."""
+        """Venue truth replaces the tracked open notional. A {symbol: usd} map (positions plus resting openings) replaces
+        open_by_symbol and clears the unknown bucket; one USD figure replaces the unknown bucket and clears the map. Unresolved
+        in-flight openings are KEPT (total = venue + unresolved): only a lookup of that order id clears one (resolve_inflight)."""
         try:
-            if not self.full_mode or rail_id not in self._budgets:
-                raise FleetJournalError("OPEN_BUDGET_NOT_SET")
-            value = _strict_decimal(notional_usd, "venue_open_notional_usd", lo=Decimal(0), hi=MAX_NOTIONAL_USD)
-            with self._rail_lock(rail_id, JOURNAL_LOCK_WAIT_S):
-                self._write_open(rail_id, value, "VENUE_SYNC")
+            self._full_rail(rail_id)
+            if isinstance(notional_usd, Mapping):
+                if len(notional_usd) > MAX_BUDGET_ENTRIES:
+                    raise ValueError("too many symbols")
+                by: Dict[str, Decimal] = {}
+                for sym, v in notional_usd.items():
+                    if not isinstance(sym, str) or not _SYMBOL_RE.fullmatch(sym):
+                        raise ValueError("symbol")
+                    amount = _strict_decimal(v, "venue_open_notional_usd", lo=Decimal(0), hi=MAX_NOTIONAL_USD)
+                    if amount > 0:
+                        by[sym] = amount
+                unknown = Decimal(0)
+            else:
+                by, unknown = {}, _strict_decimal(notional_usd, "venue_open_notional_usd", lo=Decimal(0), hi=MAX_NOTIONAL_USD)
+            out: Dict[str, Decimal] = {}
+
+            def sync(state: Dict[str, Any]) -> Optional[str]:
+                state["by_symbol"], state["unknown"] = by, unknown
+                out["total"] = _open_total(state)
+                return None
+            self._mutate(rail_id, "VENUE_SYNC", JOURNAL_LOCK_WAIT_S, sync, recover=True)
         except ValueError:
             return {"ok": False, "code": "VENUE_OPEN_NOTIONAL_INVALID"}
         except FleetJournalError as exc:
             return {"ok": False, "code": exc.code}
-        return {"ok": True, "open_notional_usd": str(value)}
+        return {"ok": True, "open_notional_usd": format(out["total"], "f")}
 
-    def record_reduction(self, rail_id: str, notional_usd: Any) -> Dict[str, Any]:
-        """A CONFIRMED reduction frees budget. Called after the send, so it can never hold a reduction back."""
+    def resolve_inflight(self, rail_id: str, client_id: str, open_notional_usd: Any) -> Dict[str, Any]:
+        """Call ONLY with the answer of a venue lookup of that order id (lookup first, never assume): the order's open notional at
+        the venue now (filled plus resting, "0" when the venue holds nothing for it). The unresolved reservation leaves flight and
+        that figure is added to its symbol."""
         try:
-            if not self.full_mode or rail_id not in self._budgets:
-                raise FleetJournalError("OPEN_BUDGET_NOT_SET")
-            amount = _strict_decimal(notional_usd, "reduction_notional_usd", lo=Decimal(0), hi=MAX_NOTIONAL_USD)
-        except (ValueError, FleetJournalError) as exc:
-            return {"ok": False, "code": getattr(exc, "code", "REDUCTION_NOTIONAL_INVALID")}
-        err = self._release(rail_id, amount, "REDUCTION")
+            self._full_rail(rail_id)
+            value = _strict_decimal(open_notional_usd, "lookup_open_notional_usd", lo=Decimal(0), hi=MAX_NOTIONAL_USD)
+            if not isinstance(client_id, str) or not _CLIENT_ID_RE.fullmatch(client_id):
+                raise ValueError("client_id")
+
+            def resolve(state: Dict[str, Any]) -> Optional[str]:
+                row = state["inflight"].pop(client_id, None)
+                if row is None:
+                    return "INFLIGHT_ORDER_ID_UNKNOWN"
+                if value > 0:
+                    state["by_symbol"][row[0]] = _EXACT.add(state["by_symbol"].get(row[0], Decimal(0)), value)
+                return None
+            err = self._mutate(rail_id, "INFLIGHT_RESOLVED_BY_LOOKUP", JOURNAL_LOCK_WAIT_S, resolve)
+        except ValueError:
+            return {"ok": False, "code": "LOOKUP_ANSWER_INVALID"}
+        except FleetJournalError as exc:
+            return {"ok": False, "code": exc.code}
         return {"ok": err is None, "code": err}
 
-    def update_day_pnl(self, rail_id: str, realised_usd: Any, marked_usd: Any) -> Dict[str, Any]:
-        """Today's (UTC day by the launcher clock) realised P&L plus the mark of what is open, signed USD. A loss reaching the
-        rail's day_loss_limit_usd latches the rail close-only, in memory and durably (DAY_LOSS_LATCH_<RAIL>), until the owner
-        removes the file and restarts; a new UTC day never clears it. An invalid reading drops the last one (fail closed)."""
+    def record_reduction(self, rail_id: str, symbol: str, filled_notional_usd: Any) -> Dict[str, Any]:
+        """A reduction's venue-reported FILLED notional frees budget on that symbol only, capped at the symbol's tracked figure. Call
+        it only after every reduction of the cycle was sent: it may wait on the budget lock (review P2-2)."""
+        try:
+            self._full_rail(rail_id)
+            if not isinstance(symbol, str) or not _SYMBOL_RE.fullmatch(symbol):
+                raise ValueError("symbol")
+            amount = _strict_decimal(filled_notional_usd, "filled_notional_usd", lo=Decimal(0), hi=MAX_NOTIONAL_USD)
+        except (ValueError, FleetJournalError) as exc:
+            return {"ok": False, "code": getattr(exc, "code", "REDUCTION_NOTIONAL_INVALID")}
+        return self._free(rail_id, [(symbol, amount)])
+
+    def _write_latch_file(self, rail_id: str, doc: Dict[str, Any]) -> bool:
+        """True when the DAY_LOSS_LATCH_<RAIL> file exists afterwards (already there, or written now)."""
+        path = self._latch_path(rail_id)
+        try:
+            state, err = probe_flag(path)
+            if state == "active":
+                return True
+            if (state, err) == ("absent", None) and _symlink_refusal(path, with_bak=False) is None:
+                write_durable(path, _canon(doc), backup=False)
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _restore_unwritten_latches(self) -> None:
+        """Restart (review P3): a DAY_LOSS_LATCH journal entry whose file write failed (a full disk), not consumed by a later
+        DAY_LOSS_LATCH_FILE_WRITTEN, re-latches the rail in memory; the file write is retried so the owner can clear it as usual."""
+        pending: Dict[str, str] = {}
+        for line in list(self.journal._lines):
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            p = entry.get("payload") if isinstance(entry, dict) else None
+            if not isinstance(p, dict) or p.get("rail_id") not in self._loss_limits:
+                continue
+            if entry.get("kind") == "DAY_LOSS_LATCH" and p.get("latch_file_write_failed") is True:
+                pending[p["rail_id"]] = _clean(p.get("reason"), 120)
+            elif entry.get("kind") == "DAY_LOSS_LATCH_FILE_WRITTEN":
+                pending.pop(p["rail_id"], None)
+        for rail, reason in sorted(pending.items()):
+            self._loss_latched[rail] = f"DAY_LOSS_LATCH_JOURNAL:{reason}"
+            doc = {"rail_id": rail, "reason": reason, "latched_at_utc": self._now(), "restored_from_journal": True}
+            if self._write_latch_file(rail, doc):
+                try:
+                    self.journal.append("DAY_LOSS_LATCH_FILE_WRITTEN", {"rail_id": rail}, self._now(),
+                                        lock_timeout_s=JOURNAL_LOCK_TIMEOUT_S)
+                except FleetJournalError:
+                    pass
+
+    def update_day_pnl(self, rail_id: str, realised_usd: Any, marked_usd: Any, as_of_utc: Any) -> Dict[str, Any]:
+        """Today's (UTC day) realised P&L plus the mark of what is open, signed USD, as of as_of_utc (an aware datetime: when the
+        figure was true, not when it was passed on). A reading admits openings only while 0 <= now - as_of <= DAY_PNL_MAX_AGE_S on the
+        same UTC day. A loss reaching the rail's day_loss_limit_usd latches the rail close-only whatever the reading's age, in memory
+        and durably (DAY_LOSS_LATCH_<RAIL>), until the owner removes the file and restarts. An invalid reading drops the last one."""
         limit = self._loss_limits.get(rail_id)
         if not self.full_mode or limit is None:
             return {"ok": False, "code": "DAY_LOSS_LIMIT_NOT_SET"}
         try:
+            if not isinstance(as_of_utc, datetime) or as_of_utc.utcoffset() is None:
+                raise ValueError("as_of_utc must be an aware datetime")
+            as_of = as_of_utc.astimezone(timezone.utc)
             total = _EXACT.add(_strict_decimal(realised_usd, "realised_usd", lo=-MAX_NOTIONAL_USD, hi=MAX_NOTIONAL_USD),
                                _strict_decimal(marked_usd, "marked_usd", lo=-MAX_NOTIONAL_USD, hi=MAX_NOTIONAL_USD))
-        except (ValueError, ArithmeticError):
+        except (ValueError, ArithmeticError, OverflowError):
             self._day_pnl.pop(rail_id, None)
             return {"ok": False, "code": "DAY_PNL_INVALID"}
-        now = self._now_dt()
-        self._day_pnl[rail_id] = (now, total)
+        self._day_pnl[rail_id] = (as_of, total)
         if -total >= limit and rail_id not in self._loss_latched:
-            reason = f"DAY_LOSS_LIMIT:{now.date().isoformat()}:{total}<=-{limit}"
+            reason = f"DAY_LOSS_LIMIT:{as_of.date().isoformat()}:{total}<=-{limit}"
             self._loss_latched[rail_id] = reason
-            doc = {"rail_id": rail_id, "reason": reason, "latched_at_utc": self._now()}
-            try:
-                if probe_flag(self._latch_path(rail_id)) == ("absent", None) and \
-                        _symlink_refusal(self._latch_path(rail_id), with_bak=False) is None:
-                    write_durable(self._latch_path(rail_id), _canon(doc), backup=False)
-            except Exception:                             # the in-process latch still holds; the journal record says so
+            doc: Dict[str, Any] = {"rail_id": rail_id, "reason": reason, "latched_at_utc": self._now()}
+            if not self._write_latch_file(rail_id, doc):  # the in-process latch still holds; the journal record says so (P3)
                 doc["latch_file_write_failed"] = True
             try:
                 self.journal.append("DAY_LOSS_LATCH", doc, self._now(), lock_timeout_s=JOURNAL_LOCK_TIMEOUT_S)
@@ -881,13 +1093,18 @@ class UniversalFleetLauncher:
         return {"ok": True, "day_pnl_usd": str(total), "latched": rail_id in self._loss_latched}
 
     def _poll_rail_risk(self) -> None:
-        """FULL, once per live cycle: a handler's venue_open_notional_usd() (venue truth first) and day_pnl_usd() -> (realised,
-        marked). A failing venue read refuses that rail's openings this cycle; a failing P&L read drops the reading."""
+        """FULL, once per live cycle, after every reduction was sent and before any opening: per rail a handler's
+        lookup_order_open_notional_usd(client_id) for each SENT unresolved opening (None: still unknown), venue_open_notional_usd()
+        (venue truth: a {symbol: usd} map or one figure) and day_pnl_usd() -> (realised, marked, as_of_utc). A failing venue read
+        refuses that rail's openings this cycle; a failing P&L read drops the reading; a failing lookup keeps the order counted."""
         self._venue_read_error = {}
         for rail, h in self._handlers.items():
             if rail not in self._budgets:
                 continue
+            lookup = getattr(h, "lookup_order_open_notional_usd", None)
             read_open, read_pnl = getattr(h, "venue_open_notional_usd", None), getattr(h, "day_pnl_usd", None)
+            if callable(lookup):
+                self._resolve_by_lookup(rail, lookup)
             if callable(read_open):
                 try:
                     res = self.sync_venue_open_notional(rail, read_open())
@@ -897,10 +1114,24 @@ class UniversalFleetLauncher:
                     self._venue_read_error[rail] = _clean(res["code"], 80)
             if callable(read_pnl):
                 try:
-                    realised, marked = read_pnl()
-                    self.update_day_pnl(rail, realised, marked)
+                    realised, marked, as_of = read_pnl()
+                    self.update_day_pnl(rail, realised, marked, as_of)
                 except Exception:
                     self._day_pnl.pop(rail, None)
+
+    def _resolve_by_lookup(self, rail_id: str, lookup: Callable[[str], Any]) -> None:
+        try:
+            with self._rail_lock(rail_id, JOURNAL_LOCK_WAIT_S):
+                ids = sorted(c for c, row in self._read_open(rail_id)["inflight"].items() if row[2] is True)
+        except FleetJournalError:
+            return
+        for cid in ids:                                   # only orders whose send finished unconfirmed (never one being sent now)
+            try:
+                answer = lookup(cid)
+            except Exception:                             # cannot be asked: stays unresolved and counted
+                continue
+            if answer is not None:
+                self.resolve_inflight(rail_id, cid, answer)
 
     def _halt_check(self) -> Optional[str]:
         """None only when no latch is set AND GLOBAL_HALT reads as cleanly absent; otherwise the reason (fail closed)."""
@@ -974,8 +1205,6 @@ class UniversalFleetLauncher:
             refresh_err = self.journal.refresh()               # see other writers' dispatches before evaluating
             if refresh_err:
                 journal_errors.append(f"REFRESH:{refresh_err}")
-            if live and self.full_mode:
-                self._poll_rail_risk()
             ordered = sorted(intents, key=lambda i: (VENUE_RAILS.index(i.rail_id), i.intent_id))
             fleet_reasons, gates = self._fleet_block_reasons()
             book, crossed = self._center_book(ordered)
@@ -1051,17 +1280,27 @@ class UniversalFleetLauncher:
     def _block(d: Dict[str, Any], reasons: List[str]) -> None:
         d.update(status="BLOCKED", live_block_reasons=reasons, would_dispatch_live=False)
 
-    def _unreserve(self, it: StrategyIntent, d: Dict[str, Any], reserved: bool) -> None:
-        """A reserved FULL opening that never reached the venue (or that the handler refused) gives its budget back."""
-        if reserved:
-            err = self._release(it.rail_id, it.notional_usd, "RELEASE_NOT_SENT")
-            if err:
-                d["open_budget_release_error"] = err
-
     def _dispatch(self, ordered: Sequence[StrategyIntent], decisions: List[Dict[str, Any]], ts: str,
                   journal_errors: List[str]) -> None:
+        pairs = list(zip(ordered, decisions))
+        if not self.full_mode:
+            self._dispatch_pass(pairs, ts, journal_errors, None)
+            return
+        # FULL (L6d, review P2-2): every reduction is sent first. Their budget releases, the venue / P&L / lookup poll and every
+        # budget lock come only after the last reduction is out, then the openings.
+        freed: Dict[str, List[Tuple[Dict[str, Any], str, Decimal]]] = {}
+        self._dispatch_pass([p for p in pairs if p[0].reduce_only], ts, journal_errors, freed)
+        for rail, rows in freed.items():
+            res = self._free(rail, [(sym, amount) for _d, sym, amount in rows])
+            for d, _sym, _amount in rows:
+                d["open_budget"] = dict(res)
+        self._poll_rail_risk()
+        self._dispatch_pass([p for p in pairs if not p[0].reduce_only], ts, journal_errors, None)
+
+    def _dispatch_pass(self, pairs: Sequence[Tuple[StrategyIntent, Dict[str, Any]]], ts: str, journal_errors: List[str],
+                       freed: Optional[Dict[str, List[Tuple[Dict[str, Any], str, Decimal]]]]) -> None:
         stop: Optional[str] = None
-        for it, d in zip(ordered, decisions):
+        for it, d in pairs:
             if d["status"] != "DISPATCH_PENDING":
                 continue
             if stop is not None and not it.reduce_only:
@@ -1088,13 +1327,15 @@ class UniversalFleetLauncher:
             except FleetJournalError as exc:
                 if exc.code == "DUPLICATE_INTENT_ID_ALREADY_DISPATCHED":   # another process/instance got there first
                     self._block(d, [exc.code])
-                    self._unreserve(it, d, reserved)
+                    if reserved:
+                        self._settle_opening(it, d, "RELEASE")
                     continue
                 journal_errors.append(exc.code)
                 if not it.reduce_only:
                     stop = f"JOURNAL_WRITE_FAILED:{exc.code}"
                     self._block(d, [stop])
-                    self._unreserve(it, d, reserved)
+                    if reserved:
+                        self._settle_opening(it, d, "RELEASE")
                     continue
                 d["write_ahead_error"] = exc.code
                 self._fallback_dispatched.add(it.intent_id)
@@ -1120,11 +1361,13 @@ class UniversalFleetLauncher:
                 except Exception as exc:                       # outcome unknown: journaled, never resent (L2)
                     d.update(status="DISPATCH_ERROR_UNCONFIRMED", error=type(exc).__name__)
                 result_status = "BLOCKED_AT_HANDLER" if d["status"] == "BLOCKED" else d["status"]
-            if d["status"] not in _LIVE_RISK_STATES:
-                self._unreserve(it, d, reserved)
-            elif self.full_mode and it.reduce_only and d["status"] == "DISPATCHED" and \
-                    (not isinstance(ack, Mapping) or ack.get("rail_outcome") in (None, "VENUE_ACCEPTED")):
-                d["open_budget"] = self.record_reduction(it.rail_id, it.notional_usd)
+            if reserved:                                          # FULL opening: settle, keep in flight, or give it back
+                self._settle_opening(it, d, {"DISPATCHED": "SETTLE", "DISPATCH_ERROR_UNCONFIRMED": "UNCONFIRMED"}.get(
+                    d["status"], "RELEASE"))
+            elif freed is not None and it.reduce_only and d["status"] in _LIVE_RISK_STATES:
+                fill = _reported_fill_usd(ack)                    # only a venue-reported fill frees budget (review P2-4)
+                if fill is not None:                              # released after every reduction is sent (review P2-2)
+                    freed.setdefault(it.rail_id, []).append((d, it.symbol, fill))
             try:
                 self.journal.append("LIVE_DISPATCH_RESULT", {"intent_id": it.intent_id, "client_id": it.client_id,
                                                              "status": result_status}, ts, lock_timeout_s=lock_s)
