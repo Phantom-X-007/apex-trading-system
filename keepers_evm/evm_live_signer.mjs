@@ -1633,6 +1633,18 @@ export const POLICY_SELECTORS = Object.freeze({
 });
 /** The only EVC self-calls the Euler builder emits; anything else on the EVC (call, controlCollateral, batch...) could wrap a transfer. */
 const EVC_SELF_SELECTORS = Object.freeze([sig4("enableController(address,address)"), sig4("enableCollateral(address,address)")]);
+/**
+ * W67 EVC item ALLOWLIST (closes the W65 review P2): the liquidation + unwind selectors the Euler builder emits. An item
+ * that can send value out (withdraw / redeem / borrow / repayWithShares) must name a receiver that is ours: the liquidator
+ * sub-account or an owner-listed swapper. Anything else needs an explicit owner ${P}_ALLOWED_CALLS_JSON row.
+ */
+export const EVC_ITEM_SELECTORS = Object.freeze([
+  "liquidate(address,address,uint256,uint256)", "repayWithShares(uint256,address)", "disableController()", "verifyDebtMax(address,address,uint256,uint256)",
+].map(sig4));
+/** selector -> ABI word index of the receiver argument. */
+export const EVC_RECEIVER_ARG = Object.freeze(Object.fromEntries([
+  ["withdraw(uint256,address,address)", 1], ["redeem(uint256,address,address)", 1], ["borrow(uint256,address)", 1], ["repayWithShares(uint256,address)", 1],
+].map(([s, i]) => [sig4(s), i])));
 const V3_STEP = "(address,address,address,uint8,uint256,uint256,bytes)";
 /** ApexAtomicFlashExecutorV3 entrypoints (pinned equal to executor_v3_encoder V3_SELECTORS by test). */
 export const V3_ENTRY_SELECTORS = Object.freeze([
@@ -1652,8 +1664,9 @@ function jsonRows(raw) {
 }
 
 /** Build the session's call policy. Throws CALL_POLICY_INVALID on a malformed ${P}_ALLOWED_CALLS_JSON row. */
-export function buildEvmCallPolicy({ config, env = {} }) {
+export function buildEvmCallPolicy({ config, env = {}, signerAddress = null }) {
   const rules = new Map();
+  const ownerRows = new Set();
   const add = (chainId, to, selector, maxValueWei = 0n) => {
     if (isValidAddress(to)) rules.set(`${chainId}|${lc(to)}|${selector}`, maxValueWei);
   };
@@ -1686,11 +1699,47 @@ export function buildEvmCallPolicy({ config, env = {} }) {
       if (!isValidAddress(r?.to) || !SEL_RE.test(sel) || max === null || cids.some((c) => !Number.isSafeInteger(c) || c <= 0)) {
         throw new LiveSignerError("CALL_POLICY_INVALID", `${P}_ALLOWED_CALLS_JSON[${i}] needs to, selector (0x + 8 hex, or 0x for no data), maxValueWei`);
       }
-      cids.forEach((cid) => add(cid, r.to, sel, max));
+      cids.forEach((cid) => {
+        add(cid, r.to, sel, max);
+        ownerRows.add(`${cid}|${lc(r.to)}|${sel}`);
+      });
     });
   }
   const takeCallees = new Set(String(env.KEEPER_SKY_TAKE_CALLEES ?? "").split(",").map((s) => lc(s.trim())).filter((a) => isValidAddress(a)));
-  return { rules, takeCallees, size: rules.size };
+  // EVC item receivers that are ours: the liquidator sub-account (owner XOR EULER_LIQUIDATOR_SUB_ID) + owner-listed swappers.
+  const evcReceivers = new Set();
+  if (config.prefix === "HIDDEN_EDGES") {
+    const owner = String(env.EULER_LIQUIDATOR_OWNER ?? "").trim() || String(signerAddress ?? "");
+    const subId = Number(String(env.EULER_LIQUIDATOR_SUB_ID ?? "").trim() || 255);
+    if ((owner && !isValidAddress(owner)) || !Number.isSafeInteger(subId) || subId < 0 || subId > 255) {
+      throw new LiveSignerError("CALL_POLICY_INVALID", "EULER_LIQUIDATOR_OWNER / EULER_LIQUIDATOR_SUB_ID do not name a liquidator sub-account");
+    }
+    if (owner) evcReceivers.add(`0x${(BigInt(owner) ^ BigInt(subId)).toString(16).padStart(40, "0")}`);
+    for (const s of String(env.HIDDEN_EDGES_EULER_SWAPPERS ?? "").split(",").map((x) => x.trim()).filter(Boolean)) {
+      if (!isValidAddress(s)) throw new LiveSignerError("CALL_POLICY_INVALID", "HIDDEN_EDGES_EULER_SWAPPERS has an invalid address");
+      evcReceivers.add(lc(s));
+    }
+  }
+  return { rules, ownerRows, takeCallees, evcReceivers, size: rules.size };
+}
+
+/** null when one EVC batch item is allowed, else "CODE: detail". */
+function evcItemProblem(policy, { chainId, evc, item: it, i }) {
+  const sel = it.data.length >= 10 ? it.data.slice(0, 10) : "0x";
+  if (ERC20_MOVE_SELECTORS.includes(sel)) return `EVC_ITEM_TOKEN_MOVE: item ${i} is an ERC-20 transfer/approve/transferFrom`;
+  if (it.value > 0n) return `EVC_ITEM_VALUE: item ${i} carries value`;
+  if (lc(it.target) === lc(evc)) {
+    return EVC_SELF_SELECTORS.includes(sel) ? null : `EVC_ITEM_EVC_CALL: item ${i} calls the EVC beyond enableController/enableCollateral`;
+  }
+  const arg = EVC_RECEIVER_ARG[sel];
+  if (arg !== undefined) {
+    const w = it.data.slice(10 + 64 * arg, 10 + 64 * (arg + 1));
+    const receiver = w.length === 64 && w.startsWith("0".repeat(24)) ? `0x${w.slice(24)}` : "";
+    if (!policy?.evcReceivers?.has(receiver)) return `EVC_ITEM_RECEIVER_NOT_OURS: item ${i} (${sel}) pays a receiver that is neither the liquidator sub-account nor an owner-listed swapper`;
+    return null;
+  }
+  if (EVC_ITEM_SELECTORS.includes(sel) || policy?.ownerRows?.has(`${chainId}|${lc(it.target)}|${sel}`)) return null;
+  return `EVC_ITEM_NOT_ALLOWLISTED: item ${i} (${maskAddress(it.target)}, ${sel}) is not an allowlisted EVC item`;
 }
 
 /** ABI-decode EVC.batch((address,address,uint256,bytes)[]) calldata into items, or null when malformed. */
@@ -1738,10 +1787,9 @@ export function callPolicyProblem(policy, { chainId, to, data, value = 0n }) {
   if (selector === POLICY_SELECTORS.evcBatch) {
     const items = decodeEvcBatchItems(d);
     if (!items) return "EVC_BATCH_MALFORMED: cannot decode the batch items";
-    for (const [i, it] of items.entries()) {
-      if (ERC20_MOVE_SELECTORS.includes(it.data.slice(0, 10))) return `EVC_ITEM_TOKEN_MOVE: item ${i} is an ERC-20 transfer/approve/transferFrom`;
-      if (it.value > 0n) return `EVC_ITEM_VALUE: item ${i} carries value`;
-      if (lc(it.target) === lc(to) && !EVC_SELF_SELECTORS.includes(it.data.slice(0, 10))) return `EVC_ITEM_EVC_CALL: item ${i} calls the EVC beyond enableController/enableCollateral`;
+    for (const [i, item] of items.entries()) {
+      const bad = evcItemProblem(policy, { chainId, evc: to, item, i });
+      if (bad) return bad;
     }
   }
   return null;
@@ -1808,7 +1856,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
   if (!relayAuthSigner && [...config.chains.values()].some((c) => c.submitMode === "relays")) {
     throw new LiveSignerError("NO_RELAY_AUTH_KEY", `relays mode needs ${config.prefix}_RELAY_AUTH_KEY_FILE (never the funds key)`);
   }
-  const callPolicy = buildEvmCallPolicy({ config, env });
+  const callPolicy = buildEvmCallPolicy({ config, env, signerAddress: signer.address });
   const locks = [];
   const chains = new Map();
   const releaseAll = () => {
