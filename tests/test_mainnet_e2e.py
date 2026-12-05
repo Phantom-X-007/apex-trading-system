@@ -730,7 +730,7 @@ def test_r6_under_halt_openings_are_planned_out_not_sent_and_refused(world):
 def test_r7_under_halt_with_a_flatten_the_stops_come_off_before_and_are_synced_after(world, monkeypatch):
     ready(world, monkeypatch)
     monkeypatch.setattr(M, "make_exchange", lambda a, k: world)
-    M.set_config({"exch_stops": True})
+    M.set_config({"exch_stops": True, "flatten_keeps_stops": False})      # the switch off (on by default since R-017)
     events = []
     world.open = []
 

@@ -130,10 +130,11 @@ def armed_loop(monkeypatch, items, mode, positions, flatten=False, **cfg_kw):
     """An armed loop whose readiness answers `items` on an account in `mode` holding `positions`; flatten_keeps_stops OFF, so a disarm
     with nothing closing would cancel the stops (the reviewer's probe). Returns (calls, alerts, fake exchange)."""
     ready_cfg()
-    M.set_config({"cap_usd": 5_000.0, "exch_stops": True, "flatten_keeps_stops": False})
+    M.set_config({"cap_usd": 5_000.0, "exch_stops": True})
     if cfg_kw:
         M._save(M.CONFIG, {**M.config(), **cfg_kw})
     M.arm("ARM MAINNET $5,000", now=NOW, check=GREEN)
+    M.set_config({"flatten_keeps_stops": False})          # off after arming: arm() refuses while it is off (R-017)
     M.BOOK.mkdir(parents=True, exist_ok=True)
     if flatten:
         M.FLATTEN.write_text("owner flatten\n", encoding="utf-8")

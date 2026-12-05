@@ -49,9 +49,10 @@ def isolated(tmp_path, monkeypatch):
 @pytest.mark.parametrize("trigger_mode", ["flatten", "tripped"])
 def test_b1_1_hard_readiness_failure_runs_flatten_close_only_preserving_stops_until_flat(monkeypatch, fail_item, trigger_mode):
     ready_cfg()
-    M.set_config({"cap_usd": 5_000.0, "exch_stops": True, "flatten_keeps_stops": False})
+    M.set_config({"cap_usd": 5_000.0, "exch_stops": True})
     green = lambda now=None, post=None, cfg=None: {"items": [{"key": "armed", "ok": False, "label": "x"}, {"key": "limits", "ok": True, "label": "y"}]}
     M.arm("ARM MAINNET $5,000", now=NOW, check=green)
+    M.set_config({"flatten_keeps_stops": False})          # off after arming: arm() refuses while it is off (R-017)
 
     M.BOOK.mkdir(parents=True, exist_ok=True)
     if trigger_mode == "flatten":
@@ -105,9 +106,10 @@ def test_b1_1_hard_readiness_failure_runs_flatten_close_only_preserving_stops_un
 @pytest.mark.parametrize("bad_key", ["agent_approved", "mode", "address", "launcher"])
 def test_b1_1_identity_hard_failure_disarms_immediately_preserving_stops_when_closing(monkeypatch, bad_key):
     ready_cfg()
-    M.set_config({"cap_usd": 5_000.0, "exch_stops": True, "flatten_keeps_stops": False})
+    M.set_config({"cap_usd": 5_000.0, "exch_stops": True})
     green = lambda now=None, post=None, cfg=None: {"items": [{"key": "armed", "ok": False, "label": "x"}, {"key": "limits", "ok": True, "label": "y"}]}
     M.arm("ARM MAINNET $5,000", now=NOW, check=green)
+    M.set_config({"flatten_keeps_stops": False})          # off after arming: arm() refuses while it is off (R-017)
     M.BOOK.mkdir(parents=True, exist_ok=True)
     M.FLATTEN.write_text("owner flatten\n", encoding="utf-8")
     M._save(M.STATE / "exch_stops.json", {"ran": NOW.isoformat(), "resting": {"ETH": {"cloid": "0x" + "b" * 32, "trigger": 2500.0}}})
@@ -634,9 +636,10 @@ def test_carbon_r1_1_close_only_signer_allows_spot_hype_sell_and_closes_unsent(m
 
 def test_carbon_r1_2_flash_drawdown_below_min_equity_trips_flattens_and_keeps_stops(monkeypatch):
     ready_cfg()
-    M.set_config({"flatten_keeps_stops": False, "exch_stops": True})
+    M.set_config({"exch_stops": True})
     green = lambda now=None, post=None, cfg=None: {"items": [{"key": "armed", "ok": False, "label": "a"}, {"key": "limits", "ok": True, "label": "l"}]}
     M.arm(M.arm_phrase(), now=NOW, check=green)
+    M.set_config({"flatten_keeps_stops": False})          # off after arming: arm() refuses while it is off (R-017)
     today = str(pd.Timestamp.now(tz="UTC").tz_localize(None).date())
     # Prior pass was healthy and UNTRIPPED; equity now flash-crashed from $5000 to $45 (< MIN_EQUITY_USD)
     M._save(M.RISK, {"peak": 5_000.0, "day": today, "day_start": 5_000.0,
@@ -671,7 +674,9 @@ def test_carbon_r1_2_flash_drawdown_below_min_equity_trips_flattens_and_keeps_st
     assert M.armed() is None  # disarmed only AFTER flattening cleanly
 
     # If identity_bad ALSO fails alongside funds while positions are held, disarm immediately WITHOUT cancelling stops!
+    M.set_config({"flatten_keeps_stops": True})
     M.arm(M.arm_phrase(), now=NOW, check=green)
+    M.set_config({"flatten_keeps_stops": False})
     xs.remember(M.STATE, ran="2026-12-02T12:00:00", resting={"BTC": {"c": "0x1"}}, failed={}, error="")
     se_calls.clear()
     stops_cancelled.clear()

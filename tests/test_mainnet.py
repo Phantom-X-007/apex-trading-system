@@ -224,7 +224,8 @@ def test_a_pass_does_nothing_unarmed_and_disarms_itself_when_readiness_fails(mon
     M._save(M.ARMED, {"at": "now"})
     said = []
     monkeypatch.setattr(M, "_alert", said.append)
-    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [{"key": "agent_approved", "ok": False, "label": "API wallet approved on the account"}]})
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [{"key": "agent_approved", "ok": False, "label": "API wallet approved on the account"}],
+                                                                "account": {"mode": "default", "positions": {}}})      # read as flat
     r = M.one_pass(env={"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "k"})
     assert r["status"] == "disarmed" and M.armed() is None
     assert len(said) == 1 and "DISARMED" in said[0]              # the owner hears of it: nothing manages the account after this
@@ -539,7 +540,7 @@ def test_switched_on_a_pass_leaves_one_stop_for_every_position_it_holds_afterwar
 
 def test_a_flatten_cancels_the_stops_before_it_closes_anything(monkeypatch):
     ex, post, events, said = armed_pass(monkeypatch, {"BTC": 0.01})
-    M.set_config({"exch_stops": True})
+    M.set_config({"exch_stops": True, "flatten_keeps_stops": False})      # the switch off (on by default since R-017)
     M.one_pass(env=ENV, post=post, exchange=ex)
     assert len(ex.open) == 1
     M.FLATTEN.parent.mkdir(parents=True, exist_ok=True)
@@ -561,7 +562,8 @@ def test_the_loop_cancels_its_stops_before_it_disarms_itself_and_says_what_may_b
     M.set_config({"exch_stops": True})
     M.one_pass(env=ENV, post=post, exchange=ex)
     assert len(ex.open) == 1
-    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [{"key": "agent_approved", "ok": False, "label": "API wallet approved on the account"}]})
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [{"key": "agent_approved", "ok": False, "label": "API wallet approved on the account"}],
+                                                                "account": {"mode": "default", "positions": {}}})      # read as flat
     armed_at_cancel = []
     real = ex.cancel_orders
     ex.cancel_orders = lambda *a, **k: armed_at_cancel.append(bool(M.armed())) or real(*a, **k)
@@ -573,7 +575,8 @@ def test_the_loop_cancels_its_stops_before_it_disarms_itself_and_says_what_may_b
     monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [], "account": {"mode": "default"}})
     M.one_pass(env=ENV, post=post, exchange=ex)
     assert len(ex.open) == 1
-    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [{"key": "agent_approved", "ok": False, "label": "API wallet approved on the account"}]})
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [{"key": "agent_approved", "ok": False, "label": "API wallet approved on the account"}],
+                                                                "account": {"mode": "default", "positions": {}}})      # read as flat
     ex.cancel_orders = lambda *a, **k: (_ for _ in ()).throw(ValueError("User or API Wallet does not exist"))
     r = M.one_pass(env=ENV, post=post, exchange=ex)
     assert r["status"] == "disarmed" and M.armed() is None and len(ex.open) == 1
@@ -834,7 +837,7 @@ def test_a_stop_that_cannot_be_cancelled_before_a_flatten_is_reported_before_the
     Now he is told before the runner is called, and once."""
     ex, post, events, said = armed_pass(monkeypatch, {"BTC": 0.01})
     monkeypatch.setattr(M, "_alert", lambda msg: (said.append(msg), events.append("told")))
-    M.set_config({"exch_stops": True})
+    M.set_config({"exch_stops": True, "flatten_keeps_stops": False})      # the switch off (on by default since R-017)
     M.one_pass(env=ENV, post=post, exchange=ex)
     assert len(ex.open) == 1 and said == []
     ex.cancel_orders = lambda *a, **k: (_ for _ in ()).throw(ValueError("exchange said no"))
@@ -1212,9 +1215,10 @@ def test_codex_r3_lifting_flatten_mid_cap_drift_pass_never_sends_opening_orders(
 def test_codex_r4_stale_pass_stop_cleanup_never_cancels_newer_arm_stop_or_mutates_bookkeeping(monkeypatch):
     """Codex Round-4 Finding 1: re-arming during stop lookup blocks cancellation AND leaves exch_stops.json untouched."""
     ready_cfg()
-    M.set_config({"cap_usd": 30_000.0, "exch_stops": True, "flatten_keeps_stops": False})
+    M.set_config({"cap_usd": 30_000.0, "exch_stops": True})
     green = lambda now=None, post=None, cfg=None: {"items": [{"key": "armed", "ok": False, "label": "x"}, {"key": "limits", "ok": True, "label": "y"}]}
     arm_30k = M.arm("ARM MAINNET $30,000", now=NOW, check=green)
+    M.set_config({"flatten_keeps_stops": False})          # off after arming: arm() refuses while it is off (R-017)
 
     orig_book = {"ran": NOW.isoformat(), "resting": {"ETH": {"cloid": xs.stop_cloid("ETH", -1, 1.0, 2500.0), "trigger": 2500.0}}, "told": ""}
     M._save(M.STATE / "exch_stops.json", orig_book)
@@ -1231,7 +1235,7 @@ def test_codex_r4_stale_pass_stop_cleanup_never_cancels_newer_arm_stop_or_mutate
 
     # Simulate owner lowering cap to $5k and re-arming RIGHT DURING xs.resting() stop lookup!
     def resting_during_rearm(ex_in, dexes):
-        M.set_config({"cap_usd": 5_000.0})
+        M.set_config({"cap_usd": 5_000.0, "flatten_keeps_stops": True})
         M.arm("ARM MAINNET $5,000", now=NOW, check=green)
         return ({"ETH": [{"cloid": xs.stop_cloid("ETH", -1, 1.0, 2500.0), "trigger": 2500.0}]}, 0)
 

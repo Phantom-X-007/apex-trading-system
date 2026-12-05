@@ -246,18 +246,22 @@ def test_e03_with_the_switch_a_close_that_fills_half_keeps_a_stop_for_what_is_le
 
 
 # ------------------------------------------------------------------------------------------------ E04
-def test_e04_an_automatic_disarm_with_positions_open_keeps_their_stops(world, monkeypatch):
+@pytest.mark.parametrize("switch", [True, False])
+def test_e04_an_automatic_disarm_with_positions_open_keeps_their_stops(world, monkeypatch, switch):
     """Audit E04: a hard readiness failure while armed (here the owner set every share to 0) disarmed the loop and cancelled its
-    reduce-only exchange stops, leaving the positions open with nothing on the PC or the exchange managing them."""
+    reduce-only exchange stops, leaving the positions open with nothing on the PC or the exchange managing them. R-017 (audit
+    2026-12-05): with positions open it no longer disarms at all, whatever flatten_keeps_stops says: close-only, the stops kept, the
+    limits and a FLATTEN still act, and nothing opens."""
     _armed_with_book(world, monkeypatch, stops=True)
-    M.set_config({"flatten_keeps_stops": True})
+    M.set_config({"flatten_keeps_stops": switch})
     monkeypatch.setattr(dynamic, "mainnet_shares", lambda *a, **k: {"sleeves": {}, "carry": 0.0, "proposals": []})
+    n = len(world.sent)
     out = M.one_pass(env=env_ok(), post=world.post)
-    assert out["status"] == "disarmed"                          # this part holds today
+    assert out["status"] != "disarmed" and M.armed() and out.get("close_only_policy") and world.sent[n:] == []
     held = {c for c, q in world.pos.items() if q}
     assert held and held <= {r["coin"] for r in world.open}, f"positions {sorted(held)} left open, stops resting: {world.open}"
-    assert len(world.said) == 1 and "left in place because positions are open" in world.said[0]
-    assert M.one_pass(env=env_ok(), post=world.post)["status"] == "off" and len(world.said) == 1     # said once, not again unarmed
+    assert len(world.said) == 1 and "CLOSE-ONLY" in world.said[0] and "positions open" in world.said[0]
+    assert M.one_pass(env=env_ok(), post=world.post)["status"] != "disarmed" and len(world.said) == 1     # said once
 
 
 def test_e04_with_the_switch_a_flat_account_still_has_its_stops_cancelled_before_the_disarm(world, monkeypatch):
@@ -268,10 +272,11 @@ def test_e04_with_the_switch_a_flat_account_still_has_its_stops_cancelled_before
     assert M.one_pass(env=env_ok(), post=world.post)["status"] == "disarmed" and world.open == []
 
 
-def test_e04_switch_off_the_disarm_cancels_the_stops_as_before(world, monkeypatch):
+def test_e04_switch_off_a_flat_account_has_its_stops_cancelled_before_the_disarm_as_before(world, monkeypatch):
     _armed_with_book(world, monkeypatch, stops=True)
+    world.pos = {}
     monkeypatch.setattr(dynamic, "mainnet_shares", lambda *a, **k: {"sleeves": {}, "carry": 0.0, "proposals": []})
-    assert M.one_pass(env=env_ok(), post=world.post)["status"] == "disarmed" and world.open == [] and world.pos
+    assert M.one_pass(env=env_ok(), post=world.post)["status"] == "disarmed" and world.open == []
 
 
 # ------------------------------------------------------------------------------------------------ E05 (risk committee 1.1, verified)
