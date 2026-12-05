@@ -704,11 +704,16 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
         st = _load(state / "risk.json")
         was_tripped = bool(st.get("tripped"))
         why = confirmed_halt(venue, spot, px_val, st, str(now.date()), max_dd=max_dd, max_day=max_day, at=now)
-        _save(state / "risk.json", st)
     except Exception:
         if not flat_flag:
             raise
         st, was_tripped, why = {}, False, None
+    else:
+        try:
+            _save(state / "risk.json", st)
+        except OSError:                                     # R-016 (a full disk): a trip or a FLATTEN closes from memory, and the next pass
+            if not (why or flat_flag):                      # finds the trip again from the same peak; any other cycle fails as before
+                raise
     if why and not was_tripped:
         # OMS review 2026-11-20 (H1): a new trip is confirmed on a second read CONFIRM_S later, after venue.refresh(), but the flatten was
         # priced from `mids`, the read before that pause. In a fast fall a reduce-only IOC sell at that mid less MAX_SLIPPAGE sits above
@@ -835,7 +840,12 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
     except Exception as e:                                  # ccxt and requests raise many types
         rec["status"] = "error"
         rec["notes"].append(f"cycle stopped part way: {type(e).__name__}: {str(e)[:200]}. Retried next hour")
-    _append_journal(state / "journal.jsonl", rec)
+    try:
+        _append_journal(state / "journal.jsonl", rec)
+    except OSError as e:                                    # R-016: a flatten's closes have gone and its result is returned; any other cycle
+        if not why:                                         # fails as before
+            raise
+        rec["notes"].append(f"journal not written ({type(e).__name__})")
     return rec
 
 
@@ -885,7 +895,11 @@ def watch(venue: Venue, spot, state: Path, now: pd.Timestamp, max_dd: Optional[f
             why = st.get("tripped")
         else:
             why = confirmed_halt(venue, spot, px_val, st, str(now.date()), max_dd=max_dd, max_day=max_day, at=now)
-            _save(state / "risk.json", st)
+            try:
+                _save(state / "risk.json", st)
+            except OSError:                                 # R-016 (a full disk): a trip found with positions held is acted on from memory
+                if not (why and has_pos):                   # this pass and found again at the next; anything else raises as before
+                    raise
     except Exception:                                       # FLATTEN can never be blocked by a risk-math or risk-file exception
         if flat_flag and has_pos:
             return "operator flatten", px_val

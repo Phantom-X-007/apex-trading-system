@@ -1535,7 +1535,10 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = INFO_POST, cf
           **({"leverage_reads": lev} if lev else {}),
           **({"pilot_clipping_audit": clip_audit} if clip_audit else {})}
     if save:
-        _save(READY, out)
+        try:                                         # a report: a full disk (or a reader holding it) must never stop the pass (R-016)
+            _save(READY, out)
+        except OSError as e:
+            out["save_error"] = f"{type(e).__name__}: {str(e)[:120]}"
     return out
 
 
@@ -2392,7 +2395,7 @@ class MainnetVenue(Venue):
         if HALT.exists() and not o.reduce_only and not self.dry:      # HALT: nothing new; a trip's or a FLATTEN's closes still go
             return Fill(o.coin, False, error="halted: HALT refuses opening orders, reductions only")
         if self.close_only and not o.reduce_only and not self.dry:
-            return Fill(o.coin, False, error="close_only: cap-mismatch pass refuses opening orders, reductions only")
+            return Fill(o.coin, False, error="close_only: this pass refuses opening orders, reductions only")
         if getattr(self, "unread", None) and not o.reduce_only:     # oms_switches.PARTIAL_ACCOUNT_READ: part of the account went unread this
             return Fill(o.coin, False, error="partial account read: " + ", ".join(self.unread) + " not read; reductions only")    # pass
         if not o.reduce_only:                        # the first opening of a pass reads every planned market's leverage (LEV_WARM_MAX);
@@ -3041,7 +3044,16 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         _told_away(away, env)                        # the loop ends on "off": without this the owner heard nothing (review, 2026-11-18)
         return {"status": "off", "reason": f"state/mainnet/ARMED was made on {away!r} and this machine is {host_id(env)!r}, so this loop does not run: two armed "
                                            "loops on one account would each trade the whole book. Disarm in the app, check that no other loop runs, and arm again on this machine"}
-    r = readiness(now, post, cfg)
+    # R-016 (audit 2026-12-05): a fault before the kill path must not stop FLATTEN or the limits. A write that fails (a full disk) or a
+    # report helper that raises makes the pass DEGRADED: it still closes on a FLATTEN or a trip, and it opens nothing (close-only).
+    degraded: List[str] = []
+    try:
+        r = readiness(now, post, cfg)
+    except Exception as e:                           # only the account read is needed to act on a FLATTEN or a trip
+        degraded.append(f"readiness raised {type(e).__name__}: {str(e)[:120]}")
+        r = _readiness_fallback(cfg, post)
+    if r.get("save_error"):
+        degraded.append(f"readiness.json not written ({r['save_error']})")
     # First check whether ARMED changed while readiness() ran — a superseded pass must never disarm or touch a newer arm's stops.
     cur_a_after_rd = armed()
     if not cur_a_after_rd or _arm_token(cur_a_after_rd) != _arm_token(a):
@@ -3050,6 +3062,11 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     tripped_pre = risk_tripped()
     would_trip_pre = tripped_pre != RISK_UNREADABLE and _would_trip_pre(r.get("account"), cfg, effective_cap, now)
     closing_pre = FLATTEN.exists() or (bool(tripped_pre) and tripped_pre != RISK_UNREADABLE) or would_trip_pre
+    if r.get("fallback") and not closing_pre:        # the identity checks did not run: nothing to close, so nothing is done
+        _tell_once("readiness_failed", degraded[0][:60], f"APEX MAINNET IS HOLDING: the readiness check failed ({degraded[0][:160]}). Nothing "
+                   "new opens; a FLATTEN or a limit trip still closes. Check the loop's log.")
+        return {"status": "held", "reason": f"{degraded[0]}; nothing opens, a FLATTEN or a limit trip still closes", "degraded": degraded}
+    _tell_once("readiness_failed", "", "")
 
     def _disarm_with_stops(why_short: str, why_label: str, *, preserve_stops: bool = False) -> dict:
         cur_before = armed()
@@ -3173,6 +3190,8 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         if held is not None:
             return held
         tripped = risk_tripped()
+        if tripped == RISK_UNREADABLE:               # not restored (R-016: a full disk, FLATTEN pending): it closes, nothing opens
+            degraded.append("book/risk.json unreadable and not restored")
     else:
         if RISK_CHECK.exists():
             try:
@@ -3186,11 +3205,11 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     if close_only_reason and not policy_close and not (flat if cap_mismatch_reason and not hard_close_reason else (closing or would_trip_pre)):
         return _disarm_with_stops(close_only_short, close_only_reason)
     t_open = time.monotonic()
-    if closing and not (switch_on("flatten_keeps_stops", cfg) or bool(hard_close_reason)) and "builder_dex" not in unread:     # the stops come off first, under HALT too
-        _exch_stops(venue, cfg, now, flatten=True)
+    cancel_first = closing and not (switch_on("flatten_keeps_stops", cfg) or bool(hard_close_reason)) and "builder_dex" not in unread
     # With flatten_keeps_stops on (audit E03, 2026-11-21) they are not cancelled first. Reduce-only, they cannot add to what the closes
     # take off, and the sync after the run (it runs whenever the book is being closed) cancels the stop of every position the pass closed
     # and keeps the rest protected. Cancelled first, a pass cut off after the cancels (the network, a crash) left neither closes nor stops.
+    # R-016: they come off only once the book's lock is held, right before the closes (a pass that cannot take the lock cancels nothing).
     foreign_fail_hold = sw.FOREIGN_WATERMARK and not foreign_ok
     foreign_reduce = (sw.FOREIGN_HALT_REDUCE and halted and not flat and not closing and not hold
                       and not foreign_fail_hold and _is_foreign_halt(foreign))
@@ -3198,8 +3217,14 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     transfer_delta = 0.0
     spot = None
     try:
-        with se.state_lock(wait_s=LOCK_WAIT_S, path=LOCK):     # the mainnet book's own lock: a testnet pass never holds this pass up
+        with se.state_lock(wait_s=LOCK_WAIT_S, path=LOCK, degrade_token=True) as token_ok:     # the mainnet book's own lock: a testnet pass never holds this pass up
             _tell_once("locked", "", "")
+            if token_ok is False:                    # the OS lock is held (two loops still never both trade); only its diagnostic token is missing
+                degraded.append("state/mainnet/.lock token not written (disk full)")
+            if degraded:                             # R-016: a pass that cannot record what it does opens nothing; it still closes
+                venue.close_only, lo = True, True
+            if cancel_first:                         # the stops come off first, under HALT too
+                _exch_stops(venue, cfg, now, flatten=True)
             mode = (r.get("account") or {}).get("mode")
             transfer_delta = _adjust_risk_for_transfers(venue, cfg, now, mode=mode)
             spot = spot_leg(venue, mode)      # NoSpot unless the owner's switch is on (design note)
@@ -3298,10 +3323,14 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
             out["foreign_check_failed"] = True
         if transfer_delta != 0.0:
             out["transfer_adjust_usd"] = round(transfer_delta, 2)
+        if degraded:
+            out["degraded"] = degraded
         if halted:
             out["halt"] = "HALT in place: limits checked, reductions only" + (f"; another machine's orders on the account: {', '.join(foreign)[:120]}" if foreign else "")
     if hold and isinstance(out, dict):
         out = {**out, "held": "; ".join(i["label"] + (": " + str(i.get("detail")) if i.get("detail") else "") for i in soft)}
+    _tell_once("degraded", "close-only" if degraded else "", f"APEX MAINNET CLOSE-ONLY: {'; '.join(degraded)[:240]}. A FLATTEN and the limits "
+               "still close; nothing new opens until it clears. Free disk space on this machine.")
     if isinstance(out, dict):
         _tell_owner(out)
         try:                                         # last: the pass and its limit check completed
@@ -3315,6 +3344,17 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
 RISK_CHECK = STATE / "risk_check.json"           # passes in a row that found book/risk.json unreadable: HALT from the second (review of lane E1)
 
 
+def _readiness_fallback(cfg: dict, post: Callable = INFO_POST) -> dict:
+    """R-016: readiness() raised. The account alone, read as readiness reads it: enough for one_pass to act on a FLATTEN or a trip.
+    No other item, so nothing disarms on it; one_pass holds unless the book is being closed, and a closing pass is close-only."""
+    try:
+        acct = account_read(cfg["address"], post)
+        item = _item("account", True, "Mainnet account readable", f"equity ${acct['equity']:,.2f}, {len(acct['positions'])} positions")
+    except Exception as e:                           # requests and JSON raise many types: no answer, the pass holds (soft)
+        acct, item = None, _item("account", False, "Mainnet account readable", f"{type(e).__name__}: {str(e)[:120]}", soft=True)
+    return {"items": [item], "account": acct, "fallback": True}
+
+
 def _risk_unreadable(venue, cfg: dict, now: pd.Timestamp, mode: Optional[str] = None) -> Optional[dict]:
     """book/risk.json does not read. The first pass that finds it holds (nothing is run or sent) and the next one looks again: a file
     held for a moment by a scanner is not a damaged one. From the second pass: HALT (nothing new opens), the damaged file kept aside
@@ -3322,7 +3362,12 @@ def _risk_unreadable(venue, cfg: dict, now: pd.Timestamp, mode: Optional[str] = 
     fresh state whose peak and day start are the equity now, so the 10 % and 3 % limits run again. Nothing is closed for the damage
     itself; the owner is told FLATTEN is there. None once restored (the pass goes on); a result to return while holding."""
     n = int(_load(RISK_CHECK).get("passes") or 0) + 1
-    _save(RISK_CHECK, {"passes": n, "last": now.isoformat(timespec="seconds")})
+    try:
+        _save(RISK_CHECK, {"passes": n, "last": now.isoformat(timespec="seconds")})
+    except OSError:                                  # R-016: not counted (a full disk). A FLATTEN goes on (the book reads as tripped, so it
+        if FLATTEN.exists():                         # closes); otherwise hold, as on a first pass: nothing is sent
+            return None
+        return {"status": "held", "reason": "state/mainnet/book/risk.json could not be read and the check could not be recorded; nothing is sent"}
     if n < 2:
         return {"status": "held", "reason": "state/mainnet/book/risk.json could not be read; it is looked at again at the next pass before anything is decided"}
     STATE.mkdir(parents=True, exist_ok=True)
@@ -3881,7 +3926,10 @@ def _exch_stops(venue, cfg: dict, now: pd.Timestamp, flatten: bool = False) -> d
         if told:
             _alert(f"APEX mainnet: a protective stop on the exchange could not be placed or cancelled ({told[:200]}). The loop's own limits run as before; "
                    "see state/mainnet/exch_stops.json.")
-        xs.remember(STATE, told=told)
+        try:
+            xs.remember(STATE, told=told)
+        except OSError:                              # a note of what the owner was told: a full disk must not fail the pass (R-016)
+            pass
     return out
 
 
@@ -4152,7 +4200,10 @@ def _hold(now: pd.Timestamp, soft: List[dict]) -> bool:
     if mins >= HOLD_ALERT_MIN and not alerted:
         _alert(f"APEX mainnet is holding ({why}) for {mins:.0f} min: stops still run where the account can be read, nothing new is traded.")
         alerted = True
-    _save(HELD, {"since": str(since), "why": why, "alerted": alerted})
+    try:                                             # a record of the hold: a full disk must not fail the pass (R-016)
+        _save(HELD, {"since": str(since), "why": why, "alerted": alerted})
+    except OSError:
+        pass
     return True
 
 
