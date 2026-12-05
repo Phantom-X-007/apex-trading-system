@@ -1000,7 +1000,8 @@ def test_stage7_reduction_eth_call_failure_is_a_warning_not_a_block(tmp_path):
     assert r.status == relay_mod.STATE_SENT and any(w.startswith("ETH_CALL_SIMULATION_NOT_OK") for w in r.warnings)
     r = ex.execute_reduction({"action": "WITHDRAW", "protocol": "aave_v3", "contract": POOL, "intent_key": "wd-2",
                               "amount_usd": "100"}, [tx(data=withdraw_data(), nonce=31)], WINDOW)
-    assert r.status == "BLOCKED" and r.transport_result["code"] == "NOT_ARMED", r   # W65 N-006: no HF reading, disarmed
+    assert r.status == "REFUSED" and r.reasons == ("TX_NOT_A_REDUCTION:WITHDRAW_DEBT_UNPROVEN:NO_DEBT_READER",), r   # W66 R-209
+    assert len(signer.signed) == 1                                           # only the repay was ever signed
     r = ex.execute_reduction({"action": "WITHDRAW", "protocol": "aave_v3", "contract": POOL, "amount_usd": "100"},
                              [tx(nonce=30)], WINDOW)
     assert r.status == "REFUSED" and "INTENT_KEY_INVALID" in r.reasons
