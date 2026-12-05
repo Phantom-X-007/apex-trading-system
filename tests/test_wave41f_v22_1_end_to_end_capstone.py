@@ -322,7 +322,8 @@ def test_frontier_engines_summary_is_verified_viewer_safe_cached_and_fail_closed
     assert out["terminal_edition_visible"] is False and out["edition_scope"] == "prime_and_intafaced_only"
     assert [e["stage"] for e in out["engines"].values()] == list(range(27, 40))
     mm = out["intafaced_mm_desk"]
-    assert mm["three_plane_isolated"] is True and mm["apex_holds_customer_funds"] is False and mm["customer_order_inputs"] == 0
+    # W65 R-101: the paper desk cannot verify entity linkage, so it never claims isolation (fail closed in the UI)
+    assert mm["three_plane_isolated"] is False and mm["apex_holds_customer_funds"] is False and mm["customer_order_inputs"] is None
     assert mm["hedge_router"]["active_venue_count"] == 14 and mm["hedge_router"]["guard_count"] == 2
     assert mm["hedge_router"]["drift_status"] == "PERMANENTLY_BLOCKED" and mm["hedge_router"]["mt5_status"] == "DEMO_ONLY"
     ik = out["zero_cap_hot_path"]["infra_kit"]
@@ -454,10 +455,10 @@ out.optOwner = A.renderOptionsView(op, {});
     for html in (out["pulse"], out["deckTerminal"], out["deckNoOpt"]):
         assert "data-fos-frontier-floor" not in html
     mm = out["mm"]
-    for text in ('data-fos-mm-live="1"', "THREE-PLANE ISOLATED · VERIFIED", "DRIFT HARD-BLOCKED", "MT5 DEMO_ONLY", "14 active · 2 guards",
+    for text in ('data-fos-mm-live="1"', "ISOLATION CHECK FAILED", "DRIFT HARD-BLOCKED", "MT5 DEMO_ONLY", "14 active · 2 guards",
                  "PAPER SHADOW · ZERO LIVE ORDERS", "R1 idle margin yield"):
         assert text in mm, text
-    assert "ISOLATION CHECK FAILED" not in mm and 'data-fos-isolation="1"' in mm
+    assert "THREE-PLANE ISOLATED · VERIFIED" not in mm and 'data-fos-isolation="1"' in mm   # W65 R-101: never from constants
     assert 'data-fos-mm-live="0"' in out["mmMissing"] and "AWAITING SEALED DESK SNAPSHOT" in out["mmMissing"]
     assert "SNAPSHOT FAILED ITS SEAL · HIDDEN" in out["mmTampered"] and "data-fos-mm-live" not in out["mmViewer"]
     for html in out["licensed"]:
@@ -520,8 +521,9 @@ def _intafaced_flow(page, url: str, label: str) -> None:
     page.wait_for_selector('[data-fos-mm-live="1"]', state="visible", timeout=20000)
     assert page.evaluate("() => document.body.dataset.edition") == "intafaced"
     txt = page.locator('[data-fos-mm-live="1"]').inner_text()
-    for text in ("THREE-PLANE ISOLATED · VERIFIED", "DRIFT HARD-BLOCKED", "MT5 DEMO_ONLY", "14 active · 2 guards"):
+    for text in ("ISOLATION CHECK FAILED", "DRIFT HARD-BLOCKED", "MT5 DEMO_ONLY", "14 active · 2 guards"):
         assert text in txt, (label, text)
+    assert "THREE-PLANE ISOLATED · VERIFIED" not in txt, label                 # W65 R-101
     assert page.locator('[data-fos-mm-quotes="1"] tbody tr').count() >= 1
     _no_overflow(page, f"{label} intafaced desk")
 

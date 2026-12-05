@@ -35,7 +35,7 @@ This audit draft formally documents and mechanically verifies the non-negotiable
 - **Nino (Intafaced Factory):** Decides Intafaced product roadmap, money rules, and factory engineering (`INTAFACED/intafaced` `main` and `https://beta.intafaced.com`).
 
 ### Verified Launch Economics & Risk Guardrails (`INTAFACED_LOCKED_SPEC`)
-All figures below are encoded as exact `decimal.Decimal` values in `apex/desk/intafaced_adapter.py` and verified fail-closed by `audit_three_plane_isolation()`:
+All figures below are encoded as exact `decimal.Decimal` values in `apex/desk/intafaced_adapter.py` and checked fail-closed by `audit_three_plane_isolation()` (these locked values are the checks it can actually PASS; see section 5 for what it cannot see):
 
 | Parameter | Locked Value (`2026-11-23`) | Exact Decimal Representation | Verification Scope |
 | :--- | :--- | :--- | :--- |
@@ -68,14 +68,16 @@ All figures below are encoded as exact `decimal.Decimal` values in `apex/desk/in
 Run locally (strictly read-only, zero network calls, zero secret reads, zero raw `0x` addresses emitted):
 
 ```powershell
-python -X specialize=0 -c "import json; from apex.desk import intafaced_adapter as ia; doc = ia.audit_three_plane_isolation(); ok, reason = ia.verify_three_plane_audit_certificate(doc); assert ok, reason; print(json.dumps(doc, indent=2, sort_keys=True))"
+python -X specialize=0 -c "import json; from apex.desk import intafaced_adapter as ia; doc = ia.audit_three_plane_isolation(); print(ia.verify_three_plane_audit_certificate(doc)); print(json.dumps(doc, indent=2, sort_keys=True))"
 ```
 
-Expected assertions:
-- `doc["schema"] == "apex.intafaced_three_plane_audit.v1"`
-- `doc["ok"] is True` and `doc["three_plane_isolated"] is True`
-- `doc["violations"] == []`
-- `verify_three_plane_audit_certificate(doc) == (True, "ok")`
+Expected assertions (W65 R-101: the audit never reports isolation from an absence of findings):
+- `doc["schema"] == "apex.intafaced_three_plane_audit.v2"`
+- `doc["violations"] == []` and `doc["no_violations_found"] is True`
+- `doc["isolation_status"] == "NOT_CHECKED"`, `doc["ok"] is False` and `doc["three_plane_isolated"] is False`
+- `verify_three_plane_audit_certificate(doc) == (False, "isolation_not_checked")`
+- `doc["plane_checks"]` marks the locked fee and customer specs `PASS`, and Hyperliquid entity linkage, customer order reads, customer fund custody and builder-fee receipt `NOT_CHECKED`: they are declarations here. Entity linkage (`userRole`, `subAccounts`, `extraAgents`, `approvedBuilders` of the APEX master) is read only by the Stage 2 C04 arm-time check.
+- `tests/test_w65_intafaced_isolation_static_ban.py` fails on any APEX call to builder attribution (`approvedBuilders`, `maxBuilderFee`, `approveBuilderFee`, `referral`, `builder_fills`) or any Intafaced builder address in code, and pins the liquidation map as aggregate-only.
 
 ---
 

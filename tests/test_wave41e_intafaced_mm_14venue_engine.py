@@ -106,9 +106,11 @@ def _reseal(snap: Dict[str, Any]) -> Dict[str, Any]:
 # ================================================================================================ 1. isolation
 def test_isolation_passes_with_distinct_unified_and_standard_planes() -> None:
     ev = mm.verify_three_plane_isolation(APEX_ADDR, BUILDER_ADDR, apex_mode="unified", builder_mode="standard")
-    assert ev["isolated"] is True and ev["distinct_planes"] is True
-    assert ev["apex_receives_builder_fee"] is False and ev["apex_holds_customer_funds"] is False
-    assert ev["customer_order_inputs"] == 0
+    # W65 R-101: the string guard passes but never certifies isolation (entity linkage is read only by Stage 2 C04)
+    assert ev["isolated"] is False and ev["status"] == "NOT_CHECKED" and ev["distinct_planes"] == "NOT_CHECKED"
+    assert ev["apex_receives_builder_fee"] == "NOT_CHECKED" and ev["apex_holds_customer_funds"] == "NOT_CHECKED"
+    assert ev["customer_order_inputs"] == "NOT_CHECKED"                       # no payload was screened
+    assert ev["checks"]["identifiers_distinct"] == "PASS" and ev["checks"]["venue_entity_linkage"] == "NOT_CHECKED"
     assert APEX_ADDR not in json.dumps(ev) and BUILDER_ADDR not in json.dumps(ev)  # identifiers are never echoed
 
 
@@ -163,7 +165,8 @@ def test_isolation_rejects_any_customer_order_input(payload: Dict[str, Any]) -> 
 def test_isolation_accepts_clean_payload_and_own_client_order_ids() -> None:
     # APEX's own idempotent client order ids are not customer orders.
     ev = mm.verify_three_plane_isolation(APEX_ADDR, BUILDER_ADDR, payload={"cloid": "ifx-0", "client_order_id": "x"})
-    assert ev["isolated"] is True
+    assert ev["isolated"] is False and ev["customer_order_inputs"] == 0          # screened, but not proof of isolation
+    assert ev["checks"]["payload_key_allowlist"] == "PASS" and ev["checks"]["payload_value_provenance"] == "NOT_CHECKED"
 
 
 @pytest.mark.parametrize("bad_key", ["customer_orders", "customerId", "end_user_fill", "user_order", "retail_order_flow"])
@@ -991,7 +994,7 @@ def test_snapshot_schema_flags_seal_and_zero_floats(tmp_path: Path) -> None:
     snap = mm.build_intafaced_mm_desk_snapshot(state_dir=_empty_state_dir(tmp_path))
     assert snap["schema"] == "apex.intafaced_mm_desk.v1"
     assert snap["paper_shadow_only"] is True and snap["live_order_capable"] is False
-    assert snap["three_plane_isolated"] is True and snap["execution_mode"] == "PAPER_SHADOW_ONLY"
+    assert snap["three_plane_isolated"] is False and snap["execution_mode"] == "PAPER_SHADOW_ONLY"   # W65 R-101
     assert snap["is_live_data"] is False
     assert isinstance(snap["snapshot_sha256"], str) and len(snap["snapshot_sha256"]) == 64
     int(snap["snapshot_sha256"], 16)
@@ -1000,7 +1003,8 @@ def test_snapshot_schema_flags_seal_and_zero_floats(tmp_path: Path) -> None:
     assert _strict_loads(text) == snap                                       # round-trips with floats forbidden
     assert mm.verify_intafaced_mm_desk_snapshot(snap) is True
     assert mm.verify_intafaced_mm_desk_snapshot(json.loads(text)) is True    # survives a JSON round trip
-    assert snap["isolation"]["real_addresses_verified"] is False and snap["isolation"]["isolated"] is True
+    assert snap["isolation"]["real_addresses_verified"] is False and snap["isolation"]["isolated"] is False
+    assert snap["isolation"]["status"] == "NOT_CHECKED"
     assert snap["locked_spec"] == ia.intafaced_locked_spec_wire()
     assert snap["hedge_routing"]["drift_status"] == "PERMANENTLY_BLOCKED"
     assert snap["hedge_routing"]["mt5_status"] == "DEMO_ONLY"
@@ -1170,7 +1174,10 @@ def test_snapshot_tamper_is_rejected(tmp_path: Path) -> None:
     for fn in (
         lambda d: d.update(live_order_capable=True),
         lambda d: d.update(paper_shadow_only=False),
-        lambda d: d.update(three_plane_isolated=False),
+        lambda d: d.update(three_plane_isolated=True),               # W65 R-101: a claim the desk cannot verify
+        lambda d: d["isolation"].update(isolated=True),
+        lambda d: d["isolation"].update(status="ISOLATED"),
+        lambda d: d["isolation"].update(real_addresses_verified=True),
         lambda d: d.update(execution_mode="LIVE"),
         lambda d: d.update(schema="apex.intafaced_mm_desk.v2"),
     ):
@@ -1237,7 +1244,7 @@ def test_owned_modules_never_import_the_live_money_path(name: str) -> None:
 
 
 def test_constitutional_constants_on_all_new_surfaces() -> None:
-    assert mm.PAPER_SHADOW_ONLY is True and mm.LIVE_ORDER_CAPABLE is False and mm.THREE_PLANE_ISOLATED is True
+    assert mm.PAPER_SHADOW_ONLY is True and mm.LIVE_ORDER_CAPABLE is False and mm.THREE_PLANE_ISOLATED is False
     assert ia.PAPER_SHADOW_ONLY is True and ia.LIVE_ORDER_CAPABLE is False
     assert cvmr.PAPER_SHADOW_ONLY is True and cvmr.LIVE_ORDER_CAPABLE is False
     assert myo.EXECUTION_MODE_DRY_RUN == "DRY_RUN_PLAN_ONLY"

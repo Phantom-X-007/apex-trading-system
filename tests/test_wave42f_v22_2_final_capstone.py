@@ -919,8 +919,9 @@ def _intafaced_flow(page, stub: _WireStub, label: str) -> None:
     page.wait_for_selector('[data-fos-mm-live="1"]', state="visible", timeout=20000)
     assert page.evaluate("() => document.body.dataset.edition") == "intafaced"
     txt = page.locator('[data-fos-mm-live="1"]').inner_text()
-    for text in ("THREE-PLANE ISOLATED · VERIFIED", "DRIFT HARD-BLOCKED", "MT5 DEMO_ONLY"):
+    for text in ("ISOLATION CHECK FAILED", "DRIFT HARD-BLOCKED", "MT5 DEMO_ONLY"):
         assert text in txt, (label, text)
+    assert "THREE-PLANE ISOLATED · VERIFIED" not in txt, label                 # W65 R-101
     _no_overflow(page, f"{label} intafaced desk")
 
 

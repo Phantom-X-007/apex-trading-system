@@ -2531,7 +2531,11 @@ __all__ = [
 MM_DESK_SCHEMA = "apex.intafaced_mm_desk.v1"
 PAPER_SHADOW_ONLY = True
 LIVE_ORDER_CAPABLE = False
-THREE_PLANE_ISOLATED = True
+# W65 R-101: this paper desk never reads Hyperliquid entity links (userRole / subAccounts / extraAgents / approvedBuilders),
+# so it cannot claim isolation. The snapshot says three_plane_isolated=False with status NOT_CHECKED; only the Stage 2 C04
+# arm-time linkage read (apex/live_funding_readiness_verifier.py) can see whether two addresses are one entity.
+THREE_PLANE_ISOLATED = False
+THREE_PLANE_ISOLATION_STATUS = "NOT_CHECKED"
 EXECUTION_MODE_PAPER_SHADOW = "PAPER_SHADOW_ONLY"
 DEFAULT_SNAPSHOT_AS_OF_MS = 1_795_996_800_000  # 2026-11-30T00:00:00Z, fixture clock used when no clock is supplied
 
@@ -2661,6 +2665,9 @@ def _ct_equal(a: str, b: str) -> bool:
 
 
 # ------------------------------------------------------------------------------------------------ three-plane isolation
+_NOT_CHECKED = "NOT_CHECKED"
+
+
 class ThreePlaneIsolationError(ValueError):
     """Raised (fail closed) when the APEX MM plane and Intafaced's builder-fee plane are not provably separate."""
 
@@ -2713,6 +2720,12 @@ def verify_three_plane_isolation(
     `standard`; and `payload` (any extra inputs the caller is about to use) carries no customer-order field or value
     (denylist, checked first) AND uses only PERMITTED_ISOLATION_INPUT_KEYS at every depth (allowlist, W62 A10 I-3).
     The identifiers are never echoed back, only compared.
+
+    W65 R-101: passing is NOT isolation. The evidence reports what was compared (`checks`, PASS or NOT_CHECKED) and keeps
+    `isolated=False`, `status="NOT_CHECKED"`: two distinct strings can still be one Hyperliquid entity (master and
+    sub-account, agent, approved builder), allowlisted key names can carry customer-derived values, and builder-fee
+    receipt and customer-fund custody are never observed here. `customer_order_inputs` is a count only when a payload
+    was screened.
     """
     apex_id = _norm_plane_address(apex_mm_addr, "apex_mm_addr")
     builder_id = _norm_plane_address(intafaced_builder_addr, "intafaced_builder_addr")
@@ -2729,15 +2742,27 @@ def verify_three_plane_isolation(
         unlisted = _find_unlisted_input_key(payload)
         if unlisted is not None:
             raise ThreePlaneIsolationError(f"input key not on the isolation allowlist at {unlisted}: refused")
+    screened = payload is not None
     return {
-        "isolated": True,
-        "distinct_planes": True,
+        "isolated": False,
+        "status": THREE_PLANE_ISOLATION_STATUS,
+        "distinct_planes": _NOT_CHECKED,                  # distinct identifiers are not distinct entities
         "apex_mode": ia.APEX_PLANE_MODE,
         "builder_mode": ia.BUILDER_PLANE_MODE,
-        "customer_order_inputs": 0,
-        "apex_receives_builder_fee": False,
-        "apex_holds_customer_funds": False,
+        "customer_order_inputs": 0 if screened else _NOT_CHECKED,
+        "apex_receives_builder_fee": _NOT_CHECKED,
+        "apex_holds_customer_funds": _NOT_CHECKED,
         "input_guard": "ALLOWLIST",
+        "checks": {
+            "identifiers_distinct": "PASS",
+            "declared_account_modes": "PASS",
+            "account_modes_on_venue": _NOT_CHECKED,
+            "venue_entity_linkage": _NOT_CHECKED,
+            "payload_key_allowlist": "PASS" if screened else _NOT_CHECKED,
+            "payload_value_provenance": _NOT_CHECKED,
+            "builder_fee_receipt": _NOT_CHECKED,
+            "customer_funds_custody": _NOT_CHECKED,
+        },
     }
 
 
@@ -3294,7 +3319,12 @@ def verify_intafaced_mm_desk_snapshot(doc: Any) -> bool:
         if not isinstance(doc, Mapping) or doc["schema"] != MM_DESK_SCHEMA:
             return False
         if (doc["paper_shadow_only"] is not True or doc["live_order_capable"] is not False
-                or doc["three_plane_isolated"] is not True or doc["execution_mode"] != EXECUTION_MODE_PAPER_SHADOW):
+                or doc["three_plane_isolated"] is not False or doc["execution_mode"] != EXECUTION_MODE_PAPER_SHADOW):
+            return False
+        # W65 R-101: the desk never verifies isolation, so a snapshot whose evidence claims it is a forgery.
+        iso = doc["isolation"]
+        if (not isinstance(iso, Mapping) or iso.get("isolated") is not False
+                or iso.get("status") != THREE_PLANE_ISOLATION_STATUS or iso.get("real_addresses_verified") is not False):
             return False
         if _contains_float(doc):
             return False
@@ -3319,6 +3349,7 @@ __all__ += [
     "PAPER_SHADOW_ONLY",
     "LIVE_ORDER_CAPABLE",
     "THREE_PLANE_ISOLATED",
+    "THREE_PLANE_ISOLATION_STATUS",
     "ThreePlaneIsolationError",
     "verify_three_plane_isolation",
     "AdaptiveAction",
