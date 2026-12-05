@@ -193,6 +193,32 @@ def test_unknown_path_is_refused():
         LB.run(["nope"])
 
 
+def test_bench_counsel_stub_is_per_instance_and_the_record_is_never_reworded(tmp_path, loopback_only):
+    """W65 N-008 companion: the bench passes the counsel gate by stubbing ITS OWN transport instance, never the class, the module
+    loader or the record's text (which still says it is not a legal opinion, so the live loader refuses it)."""
+    pytest.importorskip("eth_account")
+    pytest.importorskip("cryptography")
+    from apex.live import deribit_mt5_pred_transports as T
+    classes = (T.PolymarketClobTransport, T.KalshiRestTransport)
+    before = ({c: c.__dict__.get("_counsel_record") for c in classes}, T.load_counsel_record,
+              [c for c in T.PolymarketClobTransport.__mro__ if "_counsel_record" in c.__dict__][0].__dict__["_counsel_record"])
+    assert LB.path_polymarket(tmp_path / "pm").name == "polymarket"   # the armed opening sends (stage callable already ran once)
+    assert LB.path_kalshi(tmp_path / "ks").name == "kalshi"
+    after = ({c: c.__dict__.get("_counsel_record") for c in classes}, T.load_counsel_record,
+             [c for c in T.PolymarketClobTransport.__mro__ if "_counsel_record" in c.__dict__][0].__dict__["_counsel_record"])
+    assert after == before
+    assert not (tmp_path / "pm" / "counsel").exists() and not (tmp_path / "ks" / "counsel").exists()
+    for venue in ("polymarket", "kalshi"):
+        rec = LB._bench_counsel_record(venue)
+        assert "not a legal opinion" in rec["counsel"].casefold() and rec["venue"] == venue
+
+        class Box:
+            pass
+        box = Box()
+        assert LB._stub_counsel_gate(box, venue)["record_sha256"] == box._counsel_record()["record_sha256"]
+        assert not hasattr(Box, "_counsel_record")
+
+
 # ================================================================================================ 2. Lane A identity: references
 # The original implementations, verbatim from feat/agent-desk before Wave 61 A4.
 def _ref_sanitize_json(obj: Any) -> Any:
