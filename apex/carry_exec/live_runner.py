@@ -25,13 +25,18 @@ State transitions of one run
   boot       reconcile_on_boot() compares the journal's book (baseline + every pair) with what Binance and Hyperliquid hold now:
                match                 -> boot_ok: openings may go (subject to every other check)
                drift                 -> a durable HALT file (the owner clears it, after REBASELINE if the drift is foreign) and a
-                                        BOOT_RECONCILE_DRIFT journal event; every leg the journal holds beyond the venue is clamped
-                                        to the venue (venue_clamp, a BOOT_DRIFT_CLAMP record replay applies: journal-only legs are
-                                        closed) and the DRIFT HOLD starts (R7); reductions, unwinds and FLATTEN still go, sized
-                                        from the clamped legs
-               venue unread, pending -> reduce-only until a later pass reconciles cleanly (pending intents are looked up first)
-  drift hold the boot check re-runs every pass while it holds; it lifts only once the boot check is clean AND the HALT file is gone
-             (the owner reconciled: REBASELINE for foreign holdings, then HALT removed). DRIFT_HOLD_CLEARED is journaled.
+                                        BOOT_RECONCILE_DRIFT journal event; the DRIFT HOLD starts (R7). Every leg the journal holds
+                                        beyond the venue is clamped to the venue (venue_clamp: journal-only legs are closed) once
+                                        two reads at least one pass apart agree on the venue legs (the first only proposes it,
+                                        drift_hold["clamp"]); then a BOOT_DRIFT_CLAMP record replay applies, with a seq past any a
+                                        lost backlog used. Reductions, unwinds and FLATTEN still go; while a clamp is unconfirmed,
+                                        none on that coin beyond what the last read shows
+               venue unread, pending -> reduce-only until a later pass reconciles cleanly (pending intents are looked up first). An
+                                        answer missing its assetPositions / balances list is unread (DataError), never flat
+  drift hold the boot check re-runs every pass while it holds. HALT that could not be written is retried every pass; the hold lifts
+             only once HALT was SEEN, is gone again, the boot check is clean and no clamp is pending (the owner reconciled:
+             REBASELINE for foreign holdings, then HALT removed). DRIFT_HOLD_CLEARED is journaled; a drift or clamp record without one
+             rebuilds the hold at the next start (drift_hold_from_journal), with HALT written again if missing.
   pass       flags = the executor's own (HALT, FLATTEN, ARMED re-verified every pass) OR GLOBAL_HALT OR not boot_ok OR reduce-only
              posture; the engine decides; live modes send, paper journals; the status file is rewritten atomically.
 Invariants
@@ -356,6 +361,33 @@ def reconcile_drift(pairs: Mapping[str, E.Pair], baseline: Mapping[str, Mapping[
     return found, pending
 
 
+def venue_legs(pairs: Mapping[str, E.Pair], baseline: Mapping[str, Mapping[str, Decimal]], bn_total: Mapping[str, Decimal],
+               hl_pos: Mapping[str, Decimal], specs: Mapping[str, X.CoinSpec]) -> Dict[str, Tuple[Decimal, Decimal]]:
+    """{coin: (spot, perp)} the venues hold above the baseline, for every pair of the book. Pure."""
+    out: Dict[str, Tuple[Decimal, Decimal]] = {}
+    for c in sorted(pairs):
+        s = specs.get(c) or X.CoinSpec(c, f"{c}USDT", c)
+        out[c] = (E.D(bn_total.get(s.bn_base, Decimal(0))) - E.D((baseline.get("bn") or {}).get(s.bn_base, Decimal(0))),
+                  E.D(hl_pos.get(c, Decimal(0))) - E.D((baseline.get("hl") or {}).get(c, Decimal(0))))
+    return out
+
+
+def drift_hold_from_journal(recs: Sequence[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The drift hold a restart inherits (#663 review P1-2): a BOOT_RECONCILE_DRIFT or BOOT_DRIFT_CLAMP record with no later
+    DRIFT_HOLD_CLEARED. HALT is not yet seen by this process, so it is written again if missing and the owner lifts it once more. Pure."""
+    hold: Optional[Dict[str, Any]] = None
+    for r in recs:
+        ev = r.get("event") if r.get("k") == "event" else None
+        if ev in ("BOOT_RECONCILE_DRIFT", X.VENUE_CLAMP):
+            if hold is None:
+                hold = {"since_wall_ms": int(r.get("wall") or 0), "findings": [], "halt_seen": False, "clamp": None, "rebuilt": True}
+            if ev == "BOOT_RECONCILE_DRIFT":
+                hold["findings"] = [str(f) for f in r.get("findings") or ()]
+        elif ev == "DRIFT_HOLD_CLEARED":
+            hold = None
+    return hold
+
+
 def venue_clamp(pairs: Mapping[str, E.Pair], baseline: Mapping[str, Mapping[str, Decimal]], bn_total: Mapping[str, Decimal],
                 hl_pos: Mapping[str, Decimal], specs: Mapping[str, X.CoinSpec],
                 steps: Optional[Mapping[Tuple[str, str], Decimal]] = None) -> Dict[str, Tuple[Decimal, Decimal]]:
@@ -363,13 +395,12 @@ def venue_clamp(pairs: Mapping[str, E.Pair], baseline: Mapping[str, Mapping[str,
     to the venue's (a journal-only leg is closed), never past zero and never grown (more on the venue than in the journal is foreign or
     unexplained: it stays drift for the owner). Pending coins are skipped, as in reconcile_drift. Pure: no clock, no I/O."""
     steps = steps or {}
+    legs = venue_legs(pairs, baseline, bn_total, hl_pos, specs)
     out: Dict[str, Tuple[Decimal, Decimal]] = {}
     for c, p in sorted(pairs.items()):
         if p.pending:
             continue
-        s = specs.get(c) or X.CoinSpec(c, f"{c}USDT", c)
-        v_spot = E.D(bn_total.get(s.bn_base, Decimal(0))) - E.D((baseline.get("bn") or {}).get(s.bn_base, Decimal(0)))
-        v_perp = E.D(hl_pos.get(c, Decimal(0))) - E.D((baseline.get("hl") or {}).get(c, Decimal(0)))
+        v_spot, v_perp = legs[c]
         spot = min(p.spot, max(v_spot, Decimal(0))) if p.spot > 0 else p.spot
         perp = max(p.perp, min(v_perp, Decimal(0))) if p.perp < 0 else p.perp
         if p.spot - spot > steps.get((E.BN, c), BOOT_DEFAULT_STEP) or perp - p.perp >= steps.get((E.HL, c), BOOT_DEFAULT_STEP):
@@ -521,23 +552,6 @@ class _RunnerLock(X.StateLock):
             self.runner._lock_lost(why)
         raise LockLost(why)
 
-    def owner(self) -> str:
-        """"mine", "gone" or "other". Mine only on proof: our token in the file, or (bytes unreadable or unparseable) the very file this
-        runner created, last wrote or last stamped, by X.lock_ident (device, inode AND modification time). Reads and stat work on a full
-        volume."""
-        try:
-            st = os.stat(self.path)
-        except FileNotFoundError:
-            return "gone"
-        try:
-            doc = json.loads(self.path.read_text(encoding="utf-8"))
-            tok = doc.get("token") if isinstance(doc, dict) else None
-        except (OSError, ValueError):
-            tok = None
-        if tok is not None:
-            return "mine" if tok == self.token else "other"
-        return "mine" if self.ident is not None and X.lock_ident(st) == self.ident else "other"   # not (dev, ino): reused on ext4
-
     def verify(self) -> None:
         """LockLost unless this runner still holds the lock."""
         if not self.held:
@@ -548,12 +562,17 @@ class _RunnerLock(X.StateLock):
         if who != "mine":
             self._lost(who)                                # never release (unlink) the other runner's lock
 
+    def _verify_mine(self) -> None:                        # X.StateLock.beat's check before the write: LockLost, the runner's stop
+        self.verify()
+
+    def _beat_unwritten(self, e: OSError) -> None:         # the stamp fallback is beat()'s own below (verify, fd-proven stamp, alert)
+        pass
+
     def beat(self) -> None:
         if not self.held:
             return
-        self.verify()                                      # before the write: never overwrite another runner's lock
         try:
-            super().beat()
+            super().beat()                                 # verify() first (_verify_mine): never overwrite another runner's lock
         except OSError as e:
             if self.runner is None or not journal_fault(e):
                 raise
@@ -668,6 +687,13 @@ class CarryLiveRunner:
             if self.drift_hold is not None or not self.boot.ok:
                 return ("drift hold or no clean boot reconciliation: the journal may be older than the venues, nothing that adds "
                         "exposure leaves")
+        clamp = (self.drift_hold or {}).get("clamp")
+        if clamp is not None and it.coin in clamp["legs"]:   # an unconfirmed clamp: no reduction beyond what the last read shows
+            v_spot, v_perp = clamp["legs"][it.coin]
+            room = max(-v_perp, Decimal(0)) if (it.venue, it.side) == (E.HL, E.BUY) else max(v_spot, Decimal(0))
+            if it.qty > room:
+                return (f"drift clamp unconfirmed on {it.coin}: the last venue read shows {cfb.S(room)} to reduce there, the order is "
+                        f"{cfb.S(it.qty)} (sized off the journal's legs; the next read confirms)")
         if it.kind != E.OPEN or it.role != E.LEAD:
             return ""
         if self.posture.reduce_only or (self.ex.grant is not None and self.ex.grant.reduce_only):
@@ -797,6 +823,11 @@ class CarryLiveRunner:
             return
         self.ex.start()
         self.started = True
+        if self.drift_hold is None:                        # a hold the owner never lifted survives the restart (#663 review P1-2)
+            self.drift_hold = drift_hold_from_journal(self.ex.journal.read())
+            if self.drift_hold is not None:
+                self.log("[carry-live] ALERT DRIFT HOLD inherited from the journal: nothing that adds exposure leaves until the owner "
+                         "reconciles and removes HALT")
         self.reconcile_on_boot()
 
     def stop(self) -> None:
@@ -831,39 +862,69 @@ class CarryLiveRunner:
             self.ex._journal({"k": "event", "event": "BOOT_RECONCILE_DRIFT", "findings": found, "wall": wall})
         if found:
             if self.drift_hold is None:
-                self.drift_hold = {"since_wall_ms": wall, "findings": list(found)}
+                self.drift_hold = {"since_wall_ms": wall, "findings": list(found), "halt_seen": False, "clamp": None}
                 self.log("[carry-live] ALERT DRIFT HOLD: the journal disagrees with the venues; nothing that adds exposure leaves "
                          "until the owner reconciles (REBASELINE if foreign) and removes HALT")
                 self._phone(f"carry_exec ({self.mode}) ALERT DRIFT HOLD on {self.dir}: the journal disagrees with the venues "
                             f"({'; '.join(found[:2])}). Legs are sized from the venues; nothing that adds exposure leaves until you "
                             "reconcile (REBASELINE if foreign) and remove HALT.")
-            for c, (spot, perp) in venue_clamp(self.ex.pairs, self.ex.baseline, total, pos, self.ex.specs, steps).items():
-                p = self.ex.pairs[c]                       # write-ahead (or held, journal down), then the book: replay agrees
-                self.ex._journal({"k": "event", "event": X.VENUE_CLAMP, "coin": c, "spot": spot, "perp": perp, "was_spot": p.spot,
-                                  "was_perp": p.perp, "wall": wall})
-                X.apply_venue_clamp(self.ex.pairs, c, spot, perp)
-                self.log(f"[carry-live] BOOT DRIFT CLAMP {c}: spot {cfb.S(p.spot)}, perp {cfb.S(p.perp)} (the venues' legs)")
-            halt = self.dir / X.HALT
-            if not halt.exists():
-                try:
-                    fsutil.write_durable(halt, {"by": "carry_live_runner", "why": "boot reconciliation drift", "findings": found,
-                                                "wall_ms": wall}, backup=False)
-                except OSError as e:                       # a full volume: an empty HALT is still a HALT (only its existence counts)
-                    if not journal_fault(e):
-                        raise
-                    self._state_fault("HALT", e)
-                    try:
-                        halt.touch()
-                    except OSError:                        # boot.ok stays False: openings are blocked either way
-                        pass
+            self._clamp_step(total, pos, steps, wall)
             self.log("[carry-live] BOOT DRIFT -> HALT: " + "; ".join(found[:3]))
-        elif self.drift_hold is not None and not pending and not (self.dir / X.HALT).exists():
-            self.ex._journal({"k": "event", "event": "DRIFT_HOLD_CLEARED", "since_wall_ms": self.drift_hold["since_wall_ms"],
-                              "wall": wall})
-            self.drift_hold = None
-            self.log("[carry-live] DRIFT HOLD cleared: the venues match the journal and the owner removed HALT")
+        elif self.drift_hold is not None:
+            self.drift_hold["clamp"] = None                # the venues agree with the book: nothing left to clamp
+        if self.drift_hold is not None:
+            halt = self.dir / X.HALT
+            if halt.exists():
+                self.drift_hold["halt_seen"] = True
+            elif found or not self.drift_hold["halt_seen"]:  # never written yet (full volume: retried every pass), or drift is back
+                self._write_halt(list(found) or self.drift_hold["findings"], wall)
+                self.drift_hold["halt_seen"] = halt.exists()
+            elif not pending and self.drift_hold["clamp"] is None:   # HALT seen, now gone, the book matches: the owner reconciled
+                self.ex._journal({"k": "event", "event": "DRIFT_HOLD_CLEARED", "since_wall_ms": self.drift_hold["since_wall_ms"],
+                                  "wall": wall})
+                self.drift_hold = None
+                self.log("[carry-live] DRIFT HOLD cleared: the venues match the journal and the owner removed HALT")
         self.boot = BootReconcile(not found and not pending, True, tuple(found), tuple(pending), wall)
         return self.boot
+
+    def _clamp_step(self, total: Mapping[str, Decimal], pos: Mapping[str, Decimal], steps: Mapping[Tuple[str, str], Decimal],
+                    wall: int) -> None:
+        """venue_clamp, confirmed (#663 review P1-1): a clamp is applied only once two reads at least one pass apart agree on the venue
+        legs of every coin it cuts. The first read only proposes it (drift_hold["clamp"]); a read that disagrees replaces the proposal.
+        Applied: journaled write-ahead (or held, journal down) with a seq past any a lost backlog used, then the book: replay agrees."""
+        assert self.drift_hold is not None
+        prop = venue_clamp(self.ex.pairs, self.ex.baseline, total, pos, self.ex.specs, steps)
+        if not prop:
+            self.drift_hold["clamp"] = None
+            return
+        legs = {c: v for c, v in venue_legs(self.ex.pairs, self.ex.baseline, total, pos, self.ex.specs).items() if c in prop}
+        held = self.drift_hold.get("clamp")
+        if held is None or held["passes"] >= self.passes or held["legs"] != legs:
+            self.drift_hold["clamp"] = {"passes": self.passes, "wall": wall, "legs": legs, "proposal": prop}
+            self.log(f"[carry-live] BOOT DRIFT CLAMP proposed for {sorted(prop)}; applied once a read a pass later agrees")
+            return
+        for c, (spot, perp) in prop.items():
+            p = self.ex.pairs[c]
+            seq = p.seq + X.CLAMP_SEQ_GAP
+            self.ex._journal({"k": "event", "event": X.VENUE_CLAMP, "coin": c, "spot": spot, "perp": perp, "was_spot": p.spot,
+                              "was_perp": p.perp, "seq": seq, "wall": wall})
+            X.apply_venue_clamp(self.ex.pairs, c, spot, perp, seq)
+            self.log(f"[carry-live] BOOT DRIFT CLAMP {c}: spot {cfb.S(p.spot)}, perp {cfb.S(p.perp)} (the venues' legs, read twice)")
+        self.drift_hold["clamp"] = None
+
+    def _write_halt(self, findings: Sequence[str], wall: int) -> None:
+        halt = self.dir / X.HALT
+        try:
+            fsutil.write_durable(halt, {"by": "carry_live_runner", "why": "boot reconciliation drift", "findings": list(findings),
+                                        "wall_ms": wall}, backup=False)
+        except OSError as e:                               # a full volume: an empty HALT is still a HALT (only its existence counts)
+            if not journal_fault(e):
+                raise
+            self._state_fault("HALT", e)
+            try:
+                halt.touch()
+            except OSError:                                # unseen: the hold stands and the next pass writes it again
+                pass
 
     # -- one pass
     def run_pass(self) -> Dict[str, Any]:

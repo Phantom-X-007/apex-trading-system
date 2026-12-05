@@ -133,17 +133,20 @@ def test_a_crash_while_journal_less_restarts_on_a_full_disk_and_no_duplicate_clo
         c.start()                                             # old code: OSError at the start record, every restart
         assert c.journal_down is not None and c.boot.ok is False and (d / X.HALT).exists()
         assert X.replay(X.Journal(d / X.JOURNAL).read(), c.cfg)[0]["SOL"].spot > bn.free.get("SOL", D(0))   # the older, larger book
-        assert c.ex.pairs["SOL"].spot == bn.free.get("SOL", D(0)) and c.ex.pairs["SOL"].perp == hl.pos.get("SOL", D(0))  # clamped
-        assert c.drift_hold is not None and any(r.get("event") == X.VENUE_CLAMP for r in c._backlog)
+        assert c.drift_hold is not None and c.drift_hold["clamp"] is not None     # proposed on the first read (#663 review P1-1)
+        assert not any(r.get("event") == X.VENUE_CLAMP for r in c._backlog)       # applied only once a later read agrees
         for _ in range(25):
             c.run_pass()
             seen.append(_exposure(bn, hl))
             clock.advance(500)
+        clamp = [r for r in c._backlog if r.get("event") == X.VENUE_CLAMP]
+        assert len(clamp) == 1 and int(clamp[0]["seq"]) >= X.CLAMP_SEQ_GAP     # confirmed, and clip numbers past the lost backlog
     finally:
         c.stop()
     spot, short = trimmed
     for s, h in seen:                                         # monotone: no leg ever grows, the short never flips
         assert s <= spot and h <= short and h >= 0 and s >= 0
+        assert s >= h                                         # never a naked residual short: spot covers the HL short (#663 P3)
         spot, short = s, h
     assert hl.flip_attempts == 0 and bn.free.get("SOL", D(0)) >= 0
     assert all(n == 1 for n in hl.executions.values()) and all(n == 1 for n in bn.executions.values())

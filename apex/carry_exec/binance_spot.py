@@ -371,10 +371,14 @@ class BinanceSpot:
         return self._request("GET", "/api/v3/account", [("omitZeroBalances", "true")], signed=True, weight=20)
 
     def balances(self) -> Tuple[Dict[str, Decimal], Dict[str, Decimal]]:
-        """(free, free + locked) per asset."""
+        """(free, free + locked) per asset. An answer without a balances list is unread (DataError), never "holds 0" (#663 review
+        P1-1). An asset absent from a present list holds 0: account() asks omitZeroBalances=true, which leaves zero balances out."""
         acct = self.account()
+        rows = acct.get("balances") if isinstance(acct, dict) else None
+        if not isinstance(rows, list):
+            raise E.DataError("account: no balances list (an incomplete answer is unread, never zero)")
         free, total = {}, {}
-        for b in acct.get("balances") or ():
+        for b in rows:
             f, l = E.D(b["free"]), E.D(b["locked"])
             free[str(b["asset"])], total[str(b["asset"])] = f, f + l
         return free, total

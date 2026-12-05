@@ -103,9 +103,14 @@ class HlPerp:
         return self.info({"type": "clearinghouseState", "user": self.address})
 
     def positions(self, st: Optional[Mapping[str, Any]] = None) -> Dict[str, Decimal]:
+        """{coin: szi} of every open position. An answer without an assetPositions list is unread (DataError), never flat: a flat
+        account answers with an empty list (#663 review P1-1)."""
         st = st if st is not None else self.state()
+        aps = st.get("assetPositions") if isinstance(st, Mapping) else None
+        if not isinstance(aps, list):
+            raise E.DataError("clearinghouseState: no assetPositions list (an incomplete answer is unread, never flat)")
         out = {}
-        for ap in st.get("assetPositions") or ():
+        for ap in aps:
             p = ap.get("position") or {}
             q = E.D(p.get("szi", "0"))
             if q != 0:

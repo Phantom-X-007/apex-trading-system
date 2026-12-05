@@ -119,11 +119,13 @@ def test_drift_hold_blocks_every_add_until_the_owner_reconciles_and_sizes_reduct
     c = runner(LR.LIVE_MAINNET_CANARY, d, clock, bn, hl, target="1500", alert=lambda text, nid: pages.append(text))
     try:
         c.start()
-        assert c.drift_hold is not None and (d / X.HALT).exists() and c.ex.pairs["SOL"].perp == hl.pos["SOL"]
+        assert c.drift_hold is not None and (d / X.HALT).exists() and c.drift_hold["clamp"] is not None
+        assert c.ex.pairs["SOL"].perp == D("-15")             # proposed on the first read, applied once a read a pass later agrees
         c.wait_alerts()
         assert len(pages) == 1 and "DRIFT HOLD" in pages[0]
         short0, spot0 = -hl.pos["SOL"], bn.free["SOL"]
         reps = passes(c, clock, 6)
+        assert c.drift_hold["clamp"] is None and c.ex.pairs["SOL"].perp == hl.pos["SOL"]
         assert -hl.pos["SOL"] <= short0 and bn.free["SOL"] < spot0          # the excess spot is sold; the short never grows
         assert not [o for r in reps for o in r["orders"] if (o["venue"], o["side"]) in ((E.HL, E.SELL), (E.BN, E.BUY))]
         hl_sell = E.Intent("0x1", E.HL, "SOL", "SOL", E.SELL, D("1"), D("100"), None, D("10"), False, E.HEDGE, E.REPAIR, 1, 0)
