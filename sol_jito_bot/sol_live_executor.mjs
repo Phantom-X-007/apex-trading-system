@@ -501,7 +501,7 @@ export async function createSolLiveRuntime({
   try {
     const scannerEnv = deriveScannerEnv(env);
     const rpc = createLiveSolanaRpcClient({ rpcUrls, fetchImpl, timeoutMs: cfg.rpcTimeoutMs ?? 4_000, nowFn });
-    const blockEngine = createJitoBlockEngineClient({ urls: beUrls, fetchImpl, authUuid: env.SOL_JITO_AUTH_UUID ?? null, nowFn });
+    const blockEngine = createJitoBlockEngineClient({ urls: beUrls, fetchImpl, authUuid: env.SOL_JITO_AUTH_UUID ?? null, nowFn, ourSigner: signer.publicKey });
     const floor = env.SOL_JITO_MIN_SOL_BALANCE_LAMPORTS ? big(env.SOL_JITO_MIN_SOL_BALANCE_LAMPORTS, "SOL_JITO_MIN_SOL_BALANCE_LAMPORTS", { min: 1n }) : DEFAULT_SOL_GAS_FLOOR_LAMPORTS;
     const gas = createSolGasTelemetry({ rpc, pubkey: signer.publicKey, floorLamports: floor, nowFn });
     const cache = createBlockhashLeaderCache({ rpc, env: scannerEnv, commitment: "confirmed", nowFn });

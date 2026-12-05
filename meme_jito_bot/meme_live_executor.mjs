@@ -443,7 +443,7 @@ export async function createMemeLiveRuntime({
   try {
     const scannerEnv = deriveScannerEnv(env);
     const rpc = createLiveSolanaRpcClient({ rpcUrls, fetchImpl, nowFn });
-    const blockEngine = createJitoBlockEngineClient({ urls: beUrls, fetchImpl, authUuid: env.MEME_JITO_AUTH_UUID ?? null, nowFn });
+    const blockEngine = createJitoBlockEngineClient({ urls: beUrls, fetchImpl, authUuid: env.MEME_JITO_AUTH_UUID ?? null, nowFn, ourSigner: signer.publicKey });
     const floor = env.MEME_JITO_MIN_SOL_BALANCE_LAMPORTS ? big(env.MEME_JITO_MIN_SOL_BALANCE_LAMPORTS, "MEME_JITO_MIN_SOL_BALANCE_LAMPORTS", { min: 1n }) : DEFAULT_SOL_GAS_FLOOR_LAMPORTS;
     const gas = createSolGasTelemetry({ rpc, pubkey: signer.publicKey, floorLamports: floor, nowFn });
     const cache = createBlockhashLeaderCache({ rpc, env: scannerEnv, commitment: "confirmed", nowFn });
