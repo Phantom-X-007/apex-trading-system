@@ -103,8 +103,9 @@ NEW_CHECK_IDS = (
     "w62_polymarket_journal", "w62_evm_signer_fail_closed", "w62_hl_vault_bound", "w62_fleet_rail_hold_split",
     "w62_carry_pending_isolation", "w62_telegram_mainnet_kill", "w62_netfix_no_override", "w62_o4_gate_seal",
     "live_status_feeds", "rust_stage_kernels_contract", "rust_native_build_freshness", "owner_mainnet_posture", "owner_disk_space",
+    "owner_foreign_host_journals",
 )
-ADVISORY = {"rust_native_build_freshness", "owner_mainnet_posture", "owner_disk_space"}
+ADVISORY = {"rust_native_build_freshness", "owner_mainnet_posture", "owner_disk_space", "owner_foreign_host_journals"}
 
 
 # ---------------------------------------------------------------------------
@@ -115,7 +116,7 @@ def test_pass_fixture_every_new_check_and_verdict_shape(repo: Path):
     rep = _run(repo)
     cmap = _checks(rep)
     assert rep["schema"] == "apex.full_app_readiness_doctor.v2"
-    assert rep["summary"]["total_checks"] == 32 and len(cmap) == 32
+    assert rep["summary"]["total_checks"] == 33 and len(cmap) == 33
     for cid in NEW_CHECK_IDS:
         assert cid in cmap, cid
         assert cmap[cid]["hard"] is (cid not in ADVISORY), cid
