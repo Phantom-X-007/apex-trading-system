@@ -791,7 +791,7 @@ def a_alerts(p: dict) -> dict:
         if not AC.alert_url():
             raise Refusal("set up phone alerts first")
         import requests
-        r = requests.post(AC.alert_url(), data="APEX test: phone alerts work. Real alerts look like this.".encode(), headers={"Title": "APEX", "Tags": "white_check_mark"}, timeout=15)
+        r = requests.post(AC.alert_url(), data="APEX test: phone alerts work. Real alerts look like this.".encode(), headers={"Title": "APEX", "Tags": "white_check_mark", **AC.ntfy_headers()}, timeout=15)
         if r.status_code >= 300:
             raise Refusal(f"ntfy answered {r.status_code}")
         return {"note": "test sent: it should be on your phone within seconds"}

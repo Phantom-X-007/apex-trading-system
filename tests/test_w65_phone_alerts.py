@@ -100,8 +100,21 @@ def test_every_ntfy_publisher_reachable_from_lane_a_sends_the_same_authorization
     assert {h.get("Authorization") for h in seen} == {FAKE_AUTH["Authorization"]}
 
 
-# Lane B publishers this Lane A PR cannot change (reported in the PR): a new publisher anywhere else must carry the token.
-KNOWN_LANE_B_GAPS = {"apex/app/controls.py"}         # the Phones page "send a test alert" button posts without ntfy_headers()
+# Every ntfy publisher must carry the token (the Phones page test button was fixed in a W65 lane-b follow-up).
+KNOWN_LANE_B_GAPS: set[str] = set()
+
+
+def test_the_phones_page_test_alert_sends_the_access_token(monkeypatch):
+    from apex import alert_config as AC
+    from apex.app import controls as C
+    import requests
+    seen = []
+    monkeypatch.setattr(AC, "alert_url", lambda *a, **k: "https://ntfy.invalid/apex-test-topic")
+    monkeypatch.setattr(AC, "load", lambda *a, **k: {"topic": "apex-test-topic"})
+    monkeypatch.setattr(AC, "ntfy_headers", lambda *a, **k: dict(FAKE_AUTH))
+    monkeypatch.setattr(requests, "post", lambda url, data=None, headers=None, timeout=None: seen.append(headers) or type("R", (), {"status_code": 200})())
+    assert "test sent" in C.a_alerts({"value": "test"})["note"]
+    assert seen and seen[0].get("Authorization") == FAKE_AUTH["Authorization"]
 
 
 def test_no_new_ntfy_publisher_forgets_the_token():
