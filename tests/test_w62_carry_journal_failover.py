@@ -275,6 +275,57 @@ def test_a_runner_started_on_a_full_disk_keeps_its_empty_lock_and_stops_once_tak
         b.stop()
 
 
+class _ReusedInode:
+    """A stat result whose (st_dev, st_ino) is another file's: what ext4 reports for a file created right after one was unlinked."""
+
+    def __init__(self, st, dev_ino):
+        self._st, (self.st_dev, self.st_ino) = st, dev_ino
+
+    def __getattr__(self, name):
+        return getattr(self._st, name)
+
+
+@pytest.mark.parametrize("usurper_on_full_disk", [True, False])
+def test_an_empty_lock_taken_over_on_a_reused_inode_is_still_lost(tmp_path, owner_key, monkeypatch, usurper_on_full_disk):
+    """Linux Fast Gate (ext4): the takeover unlinks the first runner's empty lock and O_EXCL-creates its own, which gets the freed inode
+    number back. Old code judged an empty lock by (st_dev, st_ino) alone, read it as its own and both runners traded one book. The
+    reuse is forced here on every volume: after the takeover the lock path stats with the first lock's (st_dev, st_ino)."""
+    clock, bn, hl, d = _two_runners(tmp_path, owner_key)
+    full = _volume(monkeypatch)
+    _lock_bytes_fail(monkeypatch, full)
+    full["on"] = True
+    lock = d / ".lock"
+    a = runner(LR.LIVE_MAINNET_CANARY, d, clock, bn, hl)
+    b = runner(LR.LIVE_MAINNET_CANARY, d, clock, bn, hl)
+    try:
+        a.start()
+        a.run_pass()
+        first = os.stat(lock)
+        assert first.st_size == 0 and a.ex.lock.owner() == "mine"
+        clock.advance(121_000)                              # the first runner hangs past lock_stale_ms
+        full["on"] = usurper_on_full_disk
+        b.start()
+        full["on"] = True
+        assert b.ex.lock.held and (lock.stat().st_size == 0) == usurper_on_full_disk
+        real_stat, reuse = os.stat, {"on": True}
+        monkeypatch.setattr(os, "stat", lambda p, *a, **kw: _ReusedInode(real_stat(p, *a, **kw), (first.st_dev, first.st_ino))
+                            if reuse["on"] and isinstance(p, (str, os.PathLike)) and os.path.abspath(p) == os.path.abspath(lock)
+                            else real_stat(p, *a, **kw))
+        assert (os.stat(lock).st_dev, os.stat(lock).st_ino) == (first.st_dev, first.st_ino)   # the inode number came back
+        before = _sent(bn, hl)
+        with pytest.raises(LR.LockLost):
+            a.run_pass()
+        with pytest.raises(LR.LockLost):
+            a.run_pass()
+        assert a.lock_lost and _sent(bn, hl) == before and "lock lost" in a.clip_guard(None)
+        a.stop()
+        reuse["on"] = False                                 # b recorded its lock's real inode
+        assert lock.exists() and b.ex.lock.owner() == "mine"   # the first never unlinks the second's lock
+    finally:
+        a.stop()
+        b.stop()
+
+
 def test_a_runner_whose_lock_is_taken_over_exits_from_run(tmp_path, owner_key, monkeypatch):
     clock, bn, hl, d = _two_runners(tmp_path, owner_key)
     a = runner(LR.LIVE_MAINNET_CANARY, d, clock, bn, hl)
@@ -362,3 +413,22 @@ def test_backlog_coalesces_repeated_events_and_keeps_every_outcome(tmp_path, own
     res = [x for x in recs if x.get("event") == "JOURNAL_RESUMED"]
     assert len(res) == 1 and sum(res[0]["coalesced"].values()) == dropped
     assert sum(1 for x in recs if x.get("k") == "outcome") == n
+
+
+def test_a_failed_heartbeat_stamp_is_reported_not_silent(tmp_path, owner_key, monkeypatch):
+    """#651 review P2: os.utime failing (EROFS/EACCES) left the heartbeat stale with nothing logged; it is now a reported state fault."""
+    clock, bn, hl, d = _two_runners(tmp_path, owner_key)
+    logs = []
+    a = runner(LR.LIVE_MAINNET_CANARY, d, clock, bn, hl)
+    a.log = logs.append
+    a.start()
+    real_utime = os.utime
+
+    def ro(path, *args, **kw):
+        if str(path).endswith(".lock"):
+            raise OSError(errno.EROFS, "read-only file system")
+        return real_utime(path, *args, **kw)
+
+    monkeypatch.setattr(os, "utime", ro)
+    a.ex.lock.stamp()
+    assert any("state lock stamp write failed" in line for line in logs), logs

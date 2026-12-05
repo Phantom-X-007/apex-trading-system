@@ -58,7 +58,8 @@ Failure modes
              reduce-only, so a duplicate can only reduce. A restart on a still-full disk starts journal-less as well: the state lock's
              directory entry suffices, and its modification time is its heartbeat (an empty lock younger than lock_stale_ms is held).
   lock lost  every heartbeat first reads the lock back (reads work on a full disk): a lock that is gone or carries another
-             runner's token (or, unparseable, is another file) means a second runner took the state folder over. This one sends
+             runner's token (or, unparseable, is another file: executor.lock_ident, which an inode number reused by ext4 does not
+             fool) means a second runner took the state folder over. This one sends
              nothing more and exits (LockLost, ALERT LOCK LOST); it never writes that runner's journal or status.
 """
 from __future__ import annotations
@@ -395,9 +396,24 @@ class _RunnerLock(X.StateLock):
             self.stamp()
             self.runner._state_fault("state lock", e)
 
+    def stamp(self) -> None:
+        """As X.StateLock.stamp, but a stamp that fails (EROFS, EACCES) is reported, never silent (#651 review): an unstamped heartbeat
+        goes stale while this runner trades, so another start could take the book over."""
+        try:
+            ns = int(self.wall_ms()) * 1_000_000
+            os.utime(self.path, ns=(ns, ns))
+            self.ident = X.lock_ident(os.stat(self.path))
+        except OSError as e:
+            if self.runner is not None:
+                self.runner._state_fault("state lock stamp", e)
+            return
+        if self.runner is not None:
+            self.runner._state_ok("state lock stamp")
+
     def owner(self) -> str:
         """"mine", "gone" or "other". Mine only on proof: our token in the file, or (bytes unreadable or unparseable) the very file this
-        runner created or last wrote. Reads and stat work on a full volume."""
+        runner created, last wrote or last stamped, by X.lock_ident (device, inode AND modification time). Reads and stat work on a full
+        volume."""
         try:
             st = os.stat(self.path)
         except FileNotFoundError:
@@ -409,7 +425,7 @@ class _RunnerLock(X.StateLock):
             tok = None
         if tok is not None:
             return "mine" if tok == self.token else "other"
-        return "mine" if self.ident is not None and (st.st_dev, st.st_ino) == self.ident else "other"
+        return "mine" if self.ident is not None and X.lock_ident(st) == self.ident else "other"   # not (dev, ino): reused on ext4
 
     def verify(self) -> None:
         """LockLost unless this runner still holds the lock."""

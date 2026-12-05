@@ -205,6 +205,16 @@ def replay(recs: Sequence[Mapping[str, Any]], cfg: E.Config) -> Tuple[Dict[str, 
     return pairs, baseline, set(intents)
 
 
+def lock_ident(st: os.stat_result) -> Tuple[int, int, int]:
+    """A lock file's identity when its bytes carry no token (an empty lock created on a full volume): (st_dev, st_ino, st_mtime_ns).
+    (st_dev, st_ino) alone is not an identity: ext4 hands a freed inode number to the very next file created, so the lock a takeover
+    unlinks and re-creates comes back with the old holder's (st_dev, st_ino). The modification time tells them apart: every holder
+    stamps it with its wall clock (metadata, so it lands on a full volume) and a takeover happens only once the old holder's stamp is
+    lock_stale_ms old, so the new lock's time is later (its stamp, or its creation when even the stamp failed). A change the holder did
+    not make reads as another runner's lock: the safe side (LockLost stops openings), never two holders."""
+    return (st.st_dev, st.st_ino, st.st_mtime_ns)
+
+
 class StateLock:
     """One executor per state folder. The holder rewrites its heartbeat every pass and stamps the lock file's modification time with
     the same wall clock; a lock whose heartbeat (the later of its beat_ms and its modification time) is older than stale_ms (a killed
@@ -215,7 +225,7 @@ class StateLock:
     def __init__(self, path: Path, wall_ms: Callable[[], int], stale_ms: int):
         self.path, self.wall_ms, self.stale_ms, self.held = Path(path), wall_ms, int(stale_ms), False
         self.token = hashlib.sha256(os.urandom(16)).hexdigest()[:16]
-        self.ident: Optional[Tuple[int, int]] = None       # (st_dev, st_ino) of the lock file this holder last wrote or created
+        self.ident: Optional[Tuple[int, int, int]] = None  # lock_ident() of the lock file this holder last wrote, created or stamped
 
     def heartbeat_ms(self) -> int:
         """The holder's last heartbeat: max(beat_ms written in the file, the file's modification time). FileNotFoundError: no lock."""
@@ -231,8 +241,7 @@ class StateLock:
         try:
             ns = int(self.wall_ms()) * 1_000_000
             os.utime(self.path, ns=(ns, ns))
-            st = os.stat(self.path)
-            self.ident = (st.st_dev, st.st_ino)
+            self.ident = lock_ident(os.stat(self.path))
         except OSError:
             pass
 
@@ -241,8 +250,7 @@ class StateLock:
         for _ in range(3):
             try:
                 fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                st = os.fstat(fd)
-                self.ident = (st.st_dev, st.st_ino)
+                self.ident = lock_ident(os.fstat(fd))
                 with os.fdopen(fd, "w") as f:
                     f.write(json.dumps({"token": self.token, "pid": os.getpid(), "beat_ms": self.wall_ms()}))
                 self.held = True
