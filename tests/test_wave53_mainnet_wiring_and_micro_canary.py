@@ -402,8 +402,13 @@ def wire(tmp_path, env, *, mode=W.MODE_LIVE_MAINNET_CANARY, unwind=True, policy=
                             unwind_orders=unwinder(DEFI)),
         MEV: W.RailBinding(MEV, fx.jito_t, jito_builder(fx.jito_t), payload_notional_usd=lambda bid: mev_notional),
     }
+    full = mode == W.MODE_LIVE_MAINNET_FULL and bool(caps)          # R-049: FULL needs a budget and a day-loss limit per capped rail
     fx.rt = W.MainnetFleetRuntime(tmp_path / "state", mode=mode, bindings=[bindings[r] for r in rails], canary_policy=policy,
-                                  owner_caps_usd=caps, env=env, clock=CLOCK, extra_mainnet_hosts=OWNER_HOSTS)
+                                  owner_caps_usd=caps, env=env, clock=CLOCK, extra_mainnet_hosts=OWNER_HOSTS,
+                                  owner_open_budgets_usd={r: "100000" for r in caps} if full else None,
+                                  owner_day_loss_limits_usd={r: "1000" for r in caps} if full else None)
+    for r in (caps if full else ()):
+        assert fx.rt.launcher.update_day_pnl(r, "0", "0", CLOCK())["ok"]
     return fx
 
 
@@ -552,6 +557,45 @@ def test_full_mode_rejection_does_not_halt_but_an_unconfirmed_send_latches_the_r
     assert rep["decisions"][0]["rail_outcome"] == "SEND_UNCONFIRMED" and fx.rt.handlers[HL].halted
     assert fx.unwind_calls == []                                          # FULL: the owner decides on a flatten
     assert "RAIL_HALTED" in fx.rt.run_cycle([intent(HL, 3)])["decisions"][0]["live_block_reasons"][0]
+
+
+def test_full_runtime_open_budget_counts_openings_and_only_a_venue_reported_fill_frees_it(tmp_path):
+    fx = wire(tmp_path, live_env(W.MODE_LIVE_MAINNET_FULL), mode=W.MODE_LIVE_MAINNET_FULL, caps={HL: "1000"},
+              hl_answers=[HL_FILLED, HL_FILLED, HL_FILLED], rails=(HL,))
+    budget = tmp_path / "state" / F.FULL_RISK_SUBDIR / f"{HL}.json"
+    assert fx.rt.run_cycle([intent(HL, 0)])["decisions"][0]["rail_outcome"] == "VENUE_ACCEPTED"
+    doc = json.loads(budget.read_text("ascii"))                  # the slippage upper bound: 20 x (1 + 50 bps) (review P2-5)
+    assert doc["open_notional_usd"] == "20.100" and doc["open_by_symbol"] == {"xyz:TSLA": "20.100"}
+    red = fx.rt.run_cycle([intent(HL, 1, side="SELL", reduce_only=True)])["decisions"][0]
+    assert red["path"] == "REDUCE_ONLY" and red["rail_outcome"] == "VENUE_ACCEPTED"
+    assert red["filled_notional_usd"] is None and "open_budget" not in red   # the transport reports no fill price: nothing freed
+    assert json.loads(budget.read_text("ascii"))["open_notional_usd"] == "20.100"
+    real = fx.hl_t.submit                                         # a venue that reports its fill price frees exactly that fill
+    fx.hl_t.submit = lambda payload: {**real(payload), "avg_px": "250"}
+    red = fx.rt.run_cycle([intent(HL, 2, side="SELL", reduce_only=True)])["decisions"][0]
+    assert red["filled_notional_usd"] == "20.00" and red["open_budget"] == {"ok": True, "code": None}
+    assert json.loads(budget.read_text("ascii"))["open_by_symbol"] == {"xyz:TSLA": "0.100"}
+    assert fx.rt.launcher.sync_venue_open_notional(HL, {"xyz:TSLA": "0"})["open_notional_usd"] == "0"
+
+
+def test_full_runtime_frees_budget_only_after_every_reduction_is_sent(tmp_path):
+    fx = wire(tmp_path, live_env(W.MODE_LIVE_MAINNET_FULL), mode=W.MODE_LIVE_MAINNET_FULL, caps={HL: "1000"}, rails=(HL,))
+    events = []
+    real_submit, real_record = fx.hl_t.submit, fx.rt.launcher.record_reduction
+
+    def submit(payload):
+        events.append("send")
+        return {**real_submit(payload), "avg_px": "250"}
+
+    def record(*a):
+        events.append("free")
+        return real_record(*a)
+
+    fx.hl_t.submit, fx.rt.launcher.record_reduction = submit, record
+    fx.rt.launcher.sync_venue_open_notional(HL, {"xyz:TSLA": "100"})
+    fx.rt.run_cycle([intent(HL, k, side="SELL", reduce_only=True) for k in range(3)])
+    assert events == ["send"] * 3 + ["free"] * 3                   # review P2-2: no reduction waits on the budget lock
+    assert json.loads((tmp_path / "state" / F.FULL_RISK_SUBDIR / f"{HL}.json").read_text("ascii"))["open_notional_usd"] == "40.00"
 
 
 # ===================================================================================================== micro-canary policy

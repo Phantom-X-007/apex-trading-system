@@ -11,7 +11,12 @@ three runtime modes, and no testnet mode at all:
                            <= $100 per rail per session, <= 2 openings per rail (counted DURABLY under state_dir), and the first
                            surprise (a venue refusal, a partial fill, an unsettled or unconfirmed send) latches that rail's halt
                            (DURABLY: RAIL_HALT_<rail>) and starts its reduce-only unwind.
-  LIVE_MAINNET_FULL        tier LIVE_MAINNET. Real money under the owner's per-rail caps (UniversalFleetLauncher venue caps).
+  LIVE_MAINNET_FULL        tier LIVE_MAINNET. Real money under the owner's per-rail caps (UniversalFleetLauncher venue caps, a per-cycle
+                           rate) AND the launcher's FULL walls: a durable per-rail open-notional budget and a per-rail day-loss latch
+                           (owner_open_budgets_usd / owner_day_loss_limits_usd, no defaults; a capped rail without both refuses to
+                           start). The owner's runner feeds launcher.update_day_pnl(rail, realised, marked, as_of_utc) and
+                           sync_venue_open_notional(rail, {symbol: usd}) (R-049 / CEIL-4). A reduction frees budget only for its
+                           venue-reported fill on its own symbol, after every reduction of the cycle was sent (PR #666 review).
 
 What it wires. MainnetFleetRuntime owns one UniversalFleetLauncher and registers one MainnetRailHandler per wired rail. A RailBinding
 hands a handler the rail's concrete signed mainnet transport (PR #461 HLUniversalTransport / CEX transports, PR #462 Deribit / MT5 bridge /
@@ -965,23 +970,41 @@ class MainnetRailHandler:
                 "payload_notional_usd": _dstr(notional) if notional is not None else None}
 
     def _record(self, o: Mapping[str, Any], outcome: str, detail: Sequence[str], *, sent: bool, path: str,
-                payload_notional: Optional[Decimal] = None, cloid: Optional[str] = None) -> Dict[str, Any]:
+                payload_notional: Optional[Decimal] = None, cloid: Optional[str] = None,
+                filled_notional: Optional[Decimal] = None) -> Dict[str, Any]:
         rec = {"rail_id": self.rail_id, "intent_id": o["intent_id"], "client_id": o["client_id"], "venue_cloid": cloid,
                "reduce_only": o["reduce_only"], "rail_outcome": outcome, "detail": [_clean(d, 120) for d in detail], "sent": sent,
                "path": path, "notional_usd": _dstr(o["notional_usd"]),
-               "payload_notional_usd": _dstr(payload_notional) if payload_notional is not None else None}
+               "payload_notional_usd": _dstr(payload_notional) if payload_notional is not None else None,
+               "filled_notional_usd": _dstr(filled_notional) if filled_notional is not None else None}
         with self._state_lock:
             self.outcomes[o["intent_id"]] = rec
         return rec
 
-    def _dispatch(self, payload: Any, intent_id: str, *, reduce_only: bool, ordered: Optional[Decimal],
-                  prove: bool = False) -> Tuple[str, str]:
-        """The one place a transport's send path is called. Never raises."""
+    def _fill_notional(self, payload: Any, ack: Any) -> Optional[Decimal]:
+        """A reduction's FILLED USD notional as the venue reports it: filled_notional_usd, or filled_qty x avg_px priced by this rail's
+        own payload-notional rule. None when the venue reports no fill or no fill price (FULL then frees no budget, review P2-4)."""
         try:
-            if self.style == STYLE_SUBMIT:
-                return _classify_ack(self.transport.submit(dict(payload)), self.style, ordered)
-            if self.style == STYLE_SEND:
-                return _classify_ack(self.transport.send(dict(payload)), self.style, ordered)
+            if not isinstance(ack, Mapping) or not isinstance(payload, Mapping):
+                return None
+            if ack.get("filled_notional_usd") is not None:
+                value = _money(ack["filled_notional_usd"], "filled_notional_usd")
+                return value if value > 0 else None
+            key, qty, px = RAIL_SIZE_FIELDS.get(self.rail_id), ack.get("filled_qty"), ack.get("avg_px")
+            if key is None or qty is None or px is None or _money(qty, "filled_qty") <= 0 or _money(px, "avg_px") <= 0:
+                return None
+            return self._payload_notional({**payload, key: _dstr(_money(qty, "filled_qty")), "price": _dstr(_money(px, "avg_px"))})
+        except Exception:
+            return None
+
+    def _dispatch(self, payload: Any, intent_id: str, *, reduce_only: bool, ordered: Optional[Decimal],
+                  prove: bool = False) -> Tuple[str, str, Optional[Decimal]]:
+        """The one place a transport's send path is called: (outcome, status, a reduction's venue-reported fill). Never raises."""
+        try:
+            if self.style in (STYLE_SUBMIT, STYLE_SEND):
+                ack = (self.transport.submit if self.style == STYLE_SUBMIT else self.transport.send)(dict(payload))
+                outcome, status = _classify_ack(ack, self.style, ordered)
+                return outcome, status, self._fill_notional(payload, ack) if reduce_only else None
             with self._state_lock:
                 self._bundles[intent_id] = payload
             proof = {}
@@ -992,15 +1015,15 @@ class MainnetRailHandler:
                     proof = {}
             sim = self.transport.simulate(payload, risk_reducing=reduce_only, **proof)
             if not sim.ok:
-                return OUTCOME_REJECTED, _clean(f"SIMULATION:{sim.status}:{sim.code}", 96)
+                return OUTCOME_REJECTED, _clean(f"SIMULATION:{sim.status}:{sim.code}", 96), None
             res = self.transport.send(payload, risk_reducing=reduce_only, **proof)
             if res.status == "SENT":
-                return OUTCOME_ACCEPTED, _clean(f"SENT:{res.code}", 96)
+                return OUTCOME_ACCEPTED, _clean(f"SENT:{res.code}", 96), None      # a relay reports no fill: nothing freed
             if res.status == "SEND_UNCONFIRMED":
-                return OUTCOME_UNCONFIRMED, _clean(f"SEND_UNCONFIRMED:{res.code}", 96)
-            return OUTCOME_REJECTED, _clean(f"{res.status}:{res.code}", 96)
+                return OUTCOME_UNCONFIRMED, _clean(f"SEND_UNCONFIRMED:{res.code}", 96), None
+            return OUTCOME_REJECTED, _clean(f"{res.status}:{res.code}", 96), None
         except Exception as exc:                          # the outcome is unknown: the venue may hold it
-            return OUTCOME_UNCONFIRMED, f"TRANSPORT_RAISED:{type(exc).__name__}"
+            return OUTCOME_UNCONFIRMED, f"TRANSPORT_RAISED:{type(exc).__name__}", None
 
     def _send(self, o: Dict[str, Any], *, path: str, prove: bool = False) -> Dict[str, Any]:
         """Prepare, durably reserve the canary budget (openings), dispatch once, classify, react to a mismatch. Never raises."""
@@ -1021,9 +1044,10 @@ class MainnetRailHandler:
             self._sent_cloids.add(cloid)
             if not o["reduce_only"] and self.style != STYLE_BUNDLE and isinstance(payload, Mapping):
                 self._open_orders[cloid] = {"venue": payload.get("venue"), "symbol": payload.get("symbol"), "intent_id": o["intent_id"]}
-        outcome, status = self._dispatch(payload, o["intent_id"], reduce_only=o["reduce_only"], ordered=self._ordered_size(payload),
-                                         prove=prove)
-        rec = self._record(o, outcome, [status], sent=True, path=path, payload_notional=notional, cloid=cloid)
+        outcome, status, filled = self._dispatch(payload, o["intent_id"], reduce_only=o["reduce_only"],
+                                                 ordered=self._ordered_size(payload), prove=prove)
+        rec = self._record(o, outcome, [status], sent=True, path=path, payload_notional=notional, cloid=cloid,
+                           filled_notional=filled)
         self._react(outcome, status, path)
         return rec
 
@@ -1205,7 +1229,8 @@ class MainnetFleetRuntime:
     def __init__(self, state_dir: Any, *, mode: str = MODE_PAPER_SHADOW, bindings: Sequence[RailBinding] = (),
                  canary_policy: Optional[MicroCanaryPolicy] = None, owner_caps_usd: Optional[Mapping[str, Any]] = None,
                  env: Optional[Mapping[str, str]] = None, clock: Optional[Callable[[], Any]] = None,
-                 extra_mainnet_hosts: Iterable[str] = ()) -> None:
+                 extra_mainnet_hosts: Iterable[str] = (), owner_open_budgets_usd: Optional[Mapping[str, Any]] = None,
+                 owner_day_loss_limits_usd: Optional[Mapping[str, Any]] = None) -> None:
         if mode not in RUNTIME_MODES:
             raise MainnetWiringError("MODE_INVALID", f"one of {RUNTIME_MODES} (there is no testnet mode)")
         policy = MicroCanaryPolicy() if canary_policy is None else canary_policy
@@ -1227,7 +1252,10 @@ class MainnetFleetRuntime:
         if mode != MODE_LIVE_MAINNET_FULL:                       # canary (and its paper preview): the canary session cap per rail
             caps = {r: min(caps.get(r, policy.max_session_notional_usd), policy.max_session_notional_usd) for r in RAIL_STYLES}
         launcher_mode = fleet.MODE_SHADOW_DRY_RUN if mode == MODE_PAPER_SHADOW else fleet.MODE_LIVE_OWNER_ARMED
-        self.launcher = fleet.UniversalFleetLauncher(state_dir, mode=launcher_mode, venue_caps_usd=caps, env=self._env, clock=clock)
+        self.launcher = fleet.UniversalFleetLauncher(state_dir, mode=launcher_mode, venue_caps_usd=caps, env=self._env, clock=clock,
+                                                     full_mode=mode == MODE_LIVE_MAINNET_FULL,
+                                                     open_budget_usd=owner_open_budgets_usd,
+                                                     day_loss_limit_usd=owner_day_loss_limits_usd)
         self.handlers: Dict[str, MainnetRailHandler] = {}
         self.wiring: Dict[str, Dict[str, Any]] = {}
         for b in bindings:
@@ -1291,6 +1319,10 @@ class MainnetFleetRuntime:
             seen.add(it.intent_id)
             (reductions if it.reduce_only else openings).append(it)
         reduced = [self._reduce(it, self._ts()) for it in reductions]   # BEFORE any opening is admitted (review P1-3)
+        if self.launcher.full_mode:              # FULL budget: only venue-reported fills, freed after EVERY reduction is sent (P2-2/4)
+            for d in reduced:
+                if d.get("filled_notional_usd") is not None:
+                    d["open_budget"] = self.launcher.record_reduction(d["rail_id"], d["symbol"], d["filled_notional_usd"])
         admitted: List[fleet.StrategyIntent] = []
         reserved: Dict[str, Tuple[int, Decimal]] = {}
         for it in openings:
@@ -1378,7 +1410,8 @@ class MainnetFleetRuntime:
                 "notional_usd": _dstr(it.notional_usd), "reduce_only": True, "client_id": it.client_id, "path": "REDUCE_ONLY",
                 "status": status, "live_block_reasons": [] if rec["sent"] else rec["detail"],
                 "would_dispatch_live": rec["sent"], "rail_outcome": rec["rail_outcome"], "rail_detail": rec["detail"],
-                "payload_notional_usd": None, "write_ahead": write_ahead}
+                "payload_notional_usd": None, "write_ahead": write_ahead,
+                "filled_notional_usd": rec.get("filled_notional_usd") if rec["sent"] else None}
 
     # ---- halt and status
     def emergency_global_halt(self, reason: str) -> Dict[str, Any]:
