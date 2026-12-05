@@ -11,7 +11,10 @@ three runtime modes, and no testnet mode at all:
                            <= $100 per rail per session, <= 2 openings per rail (counted DURABLY under state_dir), and the first
                            surprise (a venue refusal, a partial fill, an unsettled or unconfirmed send) latches that rail's halt
                            (DURABLY: RAIL_HALT_<rail>) and starts its reduce-only unwind.
-  LIVE_MAINNET_FULL        tier LIVE_MAINNET. Real money under the owner's per-rail caps (UniversalFleetLauncher venue caps).
+  LIVE_MAINNET_FULL        tier LIVE_MAINNET. Real money under the owner's per-rail caps (UniversalFleetLauncher venue caps, a per-cycle
+                           rate) AND the launcher's FULL walls: a durable per-rail open-notional budget and a per-rail day-loss latch
+                           (owner_open_budgets_usd / owner_day_loss_limits_usd, no defaults; a capped rail without both refuses to
+                           start). The owner's runner feeds launcher.update_day_pnl / sync_venue_open_notional (R-049 / CEIL-4).
 
 What it wires. MainnetFleetRuntime owns one UniversalFleetLauncher and registers one MainnetRailHandler per wired rail. A RailBinding
 hands a handler the rail's concrete signed mainnet transport (PR #461 HLUniversalTransport / CEX transports, PR #462 Deribit / MT5 bridge /
@@ -1205,7 +1208,8 @@ class MainnetFleetRuntime:
     def __init__(self, state_dir: Any, *, mode: str = MODE_PAPER_SHADOW, bindings: Sequence[RailBinding] = (),
                  canary_policy: Optional[MicroCanaryPolicy] = None, owner_caps_usd: Optional[Mapping[str, Any]] = None,
                  env: Optional[Mapping[str, str]] = None, clock: Optional[Callable[[], Any]] = None,
-                 extra_mainnet_hosts: Iterable[str] = ()) -> None:
+                 extra_mainnet_hosts: Iterable[str] = (), owner_open_budgets_usd: Optional[Mapping[str, Any]] = None,
+                 owner_day_loss_limits_usd: Optional[Mapping[str, Any]] = None) -> None:
         if mode not in RUNTIME_MODES:
             raise MainnetWiringError("MODE_INVALID", f"one of {RUNTIME_MODES} (there is no testnet mode)")
         policy = MicroCanaryPolicy() if canary_policy is None else canary_policy
@@ -1227,7 +1231,10 @@ class MainnetFleetRuntime:
         if mode != MODE_LIVE_MAINNET_FULL:                       # canary (and its paper preview): the canary session cap per rail
             caps = {r: min(caps.get(r, policy.max_session_notional_usd), policy.max_session_notional_usd) for r in RAIL_STYLES}
         launcher_mode = fleet.MODE_SHADOW_DRY_RUN if mode == MODE_PAPER_SHADOW else fleet.MODE_LIVE_OWNER_ARMED
-        self.launcher = fleet.UniversalFleetLauncher(state_dir, mode=launcher_mode, venue_caps_usd=caps, env=self._env, clock=clock)
+        self.launcher = fleet.UniversalFleetLauncher(state_dir, mode=launcher_mode, venue_caps_usd=caps, env=self._env, clock=clock,
+                                                     full_mode=mode == MODE_LIVE_MAINNET_FULL,
+                                                     open_budget_usd=owner_open_budgets_usd,
+                                                     day_loss_limit_usd=owner_day_loss_limits_usd)
         self.handlers: Dict[str, MainnetRailHandler] = {}
         self.wiring: Dict[str, Dict[str, Any]] = {}
         for b in bindings:
@@ -1374,6 +1381,8 @@ class MainnetFleetRuntime:
             pass
         status = ("DISPATCH_ERROR_UNCONFIRMED" if rec["rail_outcome"] == OUTCOME_UNCONFIRMED
                   else ("DISPATCHED" if rec["sent"] else "BLOCKED"))
+        if rec["rail_outcome"] == OUTCOME_ACCEPTED and self.launcher.full_mode:   # a confirmed reduction frees FULL budget (post-send)
+            self.launcher.record_reduction(it.rail_id, it.notional_usd)
         return {"intent_id": it.intent_id, "rail_id": it.rail_id, "strategy_id": it.strategy_id, "symbol": it.symbol, "side": it.side,
                 "notional_usd": _dstr(it.notional_usd), "reduce_only": True, "client_id": it.client_id, "path": "REDUCE_ONLY",
                 "status": status, "live_block_reasons": [] if rec["sent"] else rec["detail"],

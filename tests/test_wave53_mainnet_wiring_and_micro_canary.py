@@ -402,8 +402,13 @@ def wire(tmp_path, env, *, mode=W.MODE_LIVE_MAINNET_CANARY, unwind=True, policy=
                             unwind_orders=unwinder(DEFI)),
         MEV: W.RailBinding(MEV, fx.jito_t, jito_builder(fx.jito_t), payload_notional_usd=lambda bid: mev_notional),
     }
+    full = mode == W.MODE_LIVE_MAINNET_FULL and bool(caps)          # R-049: FULL needs a budget and a day-loss limit per capped rail
     fx.rt = W.MainnetFleetRuntime(tmp_path / "state", mode=mode, bindings=[bindings[r] for r in rails], canary_policy=policy,
-                                  owner_caps_usd=caps, env=env, clock=CLOCK, extra_mainnet_hosts=OWNER_HOSTS)
+                                  owner_caps_usd=caps, env=env, clock=CLOCK, extra_mainnet_hosts=OWNER_HOSTS,
+                                  owner_open_budgets_usd={r: "100000" for r in caps} if full else None,
+                                  owner_day_loss_limits_usd={r: "1000" for r in caps} if full else None)
+    for r in (caps if full else ()):
+        assert fx.rt.launcher.update_day_pnl(r, "0", "0")["ok"]
     return fx
 
 
@@ -552,6 +557,17 @@ def test_full_mode_rejection_does_not_halt_but_an_unconfirmed_send_latches_the_r
     assert rep["decisions"][0]["rail_outcome"] == "SEND_UNCONFIRMED" and fx.rt.handlers[HL].halted
     assert fx.unwind_calls == []                                          # FULL: the owner decides on a flatten
     assert "RAIL_HALTED" in fx.rt.run_cycle([intent(HL, 3)])["decisions"][0]["live_block_reasons"][0]
+
+
+def test_full_runtime_open_budget_counts_openings_and_a_confirmed_reduction_frees_it(tmp_path):
+    fx = wire(tmp_path, live_env(W.MODE_LIVE_MAINNET_FULL), mode=W.MODE_LIVE_MAINNET_FULL, caps={HL: "1000"},
+              hl_answers=[HL_FILLED, HL_FILLED], rails=(HL,))
+    budget = tmp_path / "state" / F.FULL_RISK_SUBDIR / f"{HL}.json"
+    assert fx.rt.run_cycle([intent(HL, 0)])["decisions"][0]["rail_outcome"] == "VENUE_ACCEPTED"
+    assert json.loads(budget.read_text("ascii"))["open_notional_usd"] == "20"
+    red = fx.rt.run_cycle([intent(HL, 1, side="SELL", reduce_only=True)])["decisions"][0]
+    assert red["path"] == "REDUCE_ONLY" and red["rail_outcome"] == "VENUE_ACCEPTED"
+    assert json.loads(budget.read_text("ascii"))["open_notional_usd"] == "0"
 
 
 # ===================================================================================================== micro-canary policy
