@@ -94,11 +94,12 @@ DEFAULTS = {"cap_usd": DEFAULT_CAP_USD, "max_dd": 0.10, "max_day": 0.03, "runner
             "builder": True,
             # Protective stops resting on the exchange (exch_stops.py). Off: no trigger order is built, and the signer refuses one.
             "exch_stops": False, "exch_stop_pct": xs.STOP_PCT,
-            # The audit's kill-path fixes (2026-11-21, docs/audit/pending_fixes). Each OFF until the owner sets it to the JSON value true:
-            # info_retry (E02) asks a public read again when the venue did not answer; flatten_keeps_stops (E03, E04) leaves the reduce-only
-            # stops resting while a flatten closes the book and when the loop disarms itself with positions open; exch_stop_trail (E05)
-            # never moves a stop away from the price; arm_signed (Y07) counts only an ARMED that arm() wrote as armed.
-            "info_retry": False, "flatten_keeps_stops": False, "exch_stop_trail": False, "arm_signed": False,
+            # The audit's kill-path fixes (2026-11-21, docs/audit/pending_fixes). info_retry and exch_stop_trail are OFF until the owner
+            # sets the JSON value true: info_retry (E02) asks a public read again when the venue did not answer; exch_stop_trail (E05) never
+            # moves a stop away from the price. arm_signed (Y07) counts only an ARMED that arm() wrote as armed; flatten_keeps_stops (E03,
+            # E04) leaves the reduce-only stops resting while a flatten closes the book. Both ON since the audit of 2026-12-05 (R-001,
+            # R-017); arm() refuses while flatten_keeps_stops is set off in config.json.
+            "info_retry": False, "flatten_keeps_stops": True, "exch_stop_trail": False, "arm_signed": True,
             # Latency and pilot-shape switches (2026-12-01), OFF until the owner sets the JSON value true: mainnet_batch_orders sends a pass's
             # orders as one signed action per group (MainnetVenue.submit_many); carry_sameday trades the same-day carry signal (carry_targets);
             # pilot_renorm scales the carry down so no leg passes MAX_COIN instead of clipping legs one by one (renorm_carry, S01).
@@ -424,6 +425,7 @@ def arm_phrase(cfg: Optional[dict] = None) -> str:
     return f"ARM MAINNET ${float((cfg or config())['cap_usd']):,.0f}"
 
 
+ARM_REQUIRES = ("flatten_keeps_stops",)          # arm() refuses while it is off (R-017)
 ARM_KEY = "arm.key"                              # next to ARMED: the secret arm() signs the record with (audit Y07). Never shown or sent
 
 
@@ -609,6 +611,9 @@ def arm(phrase: str, now: Optional[pd.Timestamp] = None, by: str = "owner", post
     cfg = config()
     if phrase.strip() != arm_phrase(cfg):
         raise ValueError(f"type {arm_phrase(cfg)} to arm")
+    off = [k for k in ARM_REQUIRES if not switch_on(k, cfg)]
+    if off:                                          # R-017 (audit 2026-12-05): never armed with the stops cancelled on a self-disarm or a flatten
+        raise ValueError(f"not ready: {' and '.join(off)} must be on (the JSON value true, or absent) in state/mainnet/config.json")
     r = (check or readiness)(now=now, post=post, cfg=cfg)
     ignored = {"armed"} if require_testnet_gate() else {"armed", "testnet"}
     blocking = [i for i in r["items"] if not i["ok"] and i["key"] not in ignored]
@@ -3072,7 +3077,7 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
             return {"status": "held", "reason": "arm record changed before disarm; leaving newer arm intact"}
         acct = r.get("account")
         held = sorted(acct.get("positions") or {}) if isinstance(acct, dict) else None       # None: the account was not read
-        keep_stops = (switch_on("flatten_keeps_stops", cfg) or closing_pre or preserve_stops) and held != []
+        keep_stops = held != []                      # R-017: whatever the switches say (preserve_stops and closing_pre are kept by it)
         if keep_stops:
             # Audit E04 (2026-11-21): with positions open, or none known, the reduce-only stops are all that is left protecting them once
             # the loop disarms, so they stay. Only an account read as flat has its stops cancelled first, as before.
@@ -3105,6 +3110,7 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     hard_close_reason: Optional[str] = None
     hard_close_short: Optional[str] = None
     policy_close = False                             # W62 I-4 review: every hard failure is an owner policy line, not a broken identity
+    keep_armed = False
     if hard:
         why_short = "readiness failed: " + "; ".join(i["key"] for i in hard)
         why_label = "readiness failed: " + "; ".join(i["label"] for i in hard)
@@ -3112,10 +3118,15 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         identity_bad = any(i["key"] in ("address", "agent", "launcher", "agent_approved", "mode", "armed") and i["key"] not in policy
                            for i in hard)
         policy_close = all(i["key"] in policy for i in hard)
+        acct_h = r.get("account")
+        # R-017 (audit 2026-12-05): any other failure that is not a broken identity (the owner set every share to 0, the funds, the
+        # limits line) with positions open, or none known, never disarms either: close-only, stops kept, a FLATTEN or a trip still closes.
+        # Once the account reads flat the next pass disarms as before.
+        keep_armed = policy_close or (not identity_bad and (not isinstance(acct_h, dict) or bool(acct_h.get("positions"))))
         # A policy failure (separation, or a plain standard/disabled mode without the owner's override) never disarms on its own: the
         # loop stays armed close-only, nothing new opens, the protective stops stay, and a FLATTEN or a limit trip still runs. Disarming
         # here dropped a pending FLATTEN and, with flatten_keeps_stops off, cancelled the stops of an open position. arm() still refuses.
-        if not policy_close and (not closing_pre or identity_bad):
+        if not keep_armed and (not closing_pre or identity_bad):
             return _disarm_with_stops(why_short, why_label, preserve_stops=any(i["key"] in ("funds",) + POLICY_KEYS for i in hard))
         hard_close_reason, hard_close_short = why_label, why_short
     if r.get("fallback") and not closing_pre:        # only the identity lines ran (they passed, or a broken one disarmed above): nothing to
@@ -3127,6 +3138,9 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
                f"APEX MAINNET CLOSE-ONLY: {hard_close_reason}. The loop stays armed: nothing new opens, the protective stops stay, and a "
                "FLATTEN or a limit trip still closes. Fix it (forbidden_addresses or allow_non_unified_mode in state/mainnet/config.json, "
                "or the account's mode on app.hyperliquid.xyz); arming again is refused while it is red.")
+    _tell_once("held_close_only", hard_close_short if keep_armed and not policy_close else "",
+               f"APEX MAINNET CLOSE-ONLY: {hard_close_reason}, with positions open. The loop stays armed: nothing new opens, the protective "
+               "stops stay, and a FLATTEN or a limit trip still closes. FLATTEN in the app to close them; once the account is flat the loop disarms.")
     close_only_reason = cap_mismatch_reason or hard_close_reason
     close_only_short = cap_mismatch_reason or hard_close_short
     soft = [i for i in blocking if is_soft(i)]
@@ -3205,7 +3219,7 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
             _tell_once("risk_unreadable", "", "")
     halted, flat = HALT.exists(), FLATTEN.exists()
     closing = flat or (bool(tripped) and tripped != RISK_UNREADABLE)
-    if close_only_reason and not policy_close and not (flat if cap_mismatch_reason and not hard_close_reason else (closing or would_trip_pre)):
+    if close_only_reason and not keep_armed and not (flat if cap_mismatch_reason and not hard_close_reason else (closing or would_trip_pre)):
         return _disarm_with_stops(close_only_short, close_only_reason)
     t_open = time.monotonic()
     cancel_first = closing and not (switch_on("flatten_keeps_stops", cfg) or bool(hard_close_reason)) and "builder_dex" not in unread
@@ -3296,7 +3310,7 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
             )
             if isinstance(out, dict):
                 out["close_only_retry"] = close_only_reason
-        elif policy_close and not cap_mismatch_reason:
+        elif (policy_close or (keep_armed and (rem_pos is None or bool(rem_pos)))) and not cap_mismatch_reason:     # R-017: flat, it disarms
             if isinstance(out, dict):                # stays armed close-only with its stops until the owner fixes the policy line
                 out["close_only_policy"] = close_only_reason
         else:

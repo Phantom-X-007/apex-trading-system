@@ -2,6 +2,21 @@
 import pytest
 
 
+def pytest_configure(config):
+    config.addinivalue_line("markers", "real_arm_defaults: run with mainnet's shipped arm_signed default (on)")
+
+
+@pytest.fixture(autouse=True)
+def legacy_mainnet_arm_defaults(request, monkeypatch):
+    """R-001 (audit 2026-12-05) ships arm_signed ON: only an ARMED that arm() signed counts. Older tests write state/mainnet/ARMED by hand
+    to stand for an armed loop, and test other behaviour, so they keep the earlier default (off). A test of the shipped default is marked
+    real_arm_defaults."""
+    if request.node.get_closest_marker("real_arm_defaults"):
+        return
+    from apex.live import mainnet as M
+    monkeypatch.setitem(M.DEFAULTS, "arm_signed", False)
+
+
 @pytest.fixture(autouse=True)
 def no_owner_gear(monkeypatch, tmp_path_factory):
     """The owner's state/testnet/gear.txt must not reach a test: each one starts with no gear file unless it writes its own."""
