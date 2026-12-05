@@ -25,8 +25,13 @@ State transitions of one run
   boot       reconcile_on_boot() compares the journal's book (baseline + every pair) with what Binance and Hyperliquid hold now:
                match                 -> boot_ok: openings may go (subject to every other check)
                drift                 -> a durable HALT file (the owner clears it, after REBASELINE if the drift is foreign) and a
-                                        BOOT_RECONCILE_DRIFT journal event; reductions, unwinds and FLATTEN still go
+                                        BOOT_RECONCILE_DRIFT journal event; every leg the journal holds beyond the venue is clamped
+                                        to the venue (venue_clamp, a BOOT_DRIFT_CLAMP record replay applies: journal-only legs are
+                                        closed) and the DRIFT HOLD starts (R7); reductions, unwinds and FLATTEN still go, sized
+                                        from the clamped legs
                venue unread, pending -> reduce-only until a later pass reconciles cleanly (pending intents are looked up first)
+  drift hold the boot check re-runs every pass while it holds; it lifts only once the boot check is clean AND the HALT file is gone
+             (the owner reconciled: REBASELINE for foreign holdings, then HALT removed). DRIFT_HOLD_CLEARED is journaled.
   pass       flags = the executor's own (HALT, FLATTEN, ARMED re-verified every pass) OR GLOBAL_HALT OR not boot_ok OR reduce-only
              posture; the engine decides; live modes send, paper journals; the status file is rewritten atomically.
 Invariants
@@ -43,19 +48,24 @@ Invariants
      records wait in memory, in order, and are written first by the next write that succeeds (each pass probes); then a
      JOURNAL_RESUMED event lands and the reduce-only drop lifts. One alert line when it drops, one when it resumes; status "journal".
      Any other OSError (a missing folder, a bad handle: a bug) still stops the run.
+  R7 after boot drift nothing that adds exposure leaves until the owner reconciles (N-001): while the boot check is not clean or the
+     drift hold stands, CapGuardLeg refuses every Binance buy and HL sell (whatever its role), so a journal older than the venues can
+     never grow the short or buy spot; and no reduction is sized off a leg the venue does not hold (venue_clamp only moves a leg
+     toward zero, never away: holdings beyond the journal stay drift, for the owner's REBASELINE).
 Failure modes
   crash      the journal is fsync'd before every send (executor); a restart replays it, looks up every unanswered client id, and boots
              through reconcile_on_boot again. Disconnect or stale book: the engine prices no order off a stale book (engine.fresh).
   partial    the engine hedges or unwinds the excess leg of a partial fill (engine._resolve); the boot check skips coins still pending.
   telemetry  a status write or a lock heartbeat that fails is logged once and the pass goes on (it is a view).
   disk full  journal-less reduce-only (R6). The in-memory book stays exact and its client ids are never re-sent in this process. A crash
-             before the backlog is written restarts from an older journal: the boot check finds the drift (HALT; an empty HALT file
-             when even that cannot be written) and every reduction it sizes off the older, larger book is bounded at the venue: an
-             HL buy is reduce-only (it can never flip the short), a Binance sell is capped by the coins held above the baseline
-             (engine.bn_sellable) and by the venue's own balance check. A re-derived client id is NOT always refused at the venue:
-             Binance spot rejects a duplicate newClientOrderId only while the earlier order is still open (binance_spot.py header), so
-             a re-sent IOC may execute again; it is still a sell capped by the holdings above the baseline, and the HL side is
-             reduce-only, so a duplicate can only reduce. A restart on a still-full disk starts journal-less as well: the state lock's
+             before the backlog is written restarts from an older journal (NF-1: the old book's re-hedge sold 3 SOL short on an
+             account a journal-less FLATTEN had left flat, 141 orders in 12 passes): the boot check finds the drift (HALT; an empty
+             HALT file when even that cannot be written), clamps the replayed legs to the venues' (venue_clamp) and holds (R7), so
+             the restart sends nothing for legs already closed and nothing that adds exposure. What is still sent is bounded at the
+             venue: an HL buy is reduce-only, a Binance sell is capped by the coins held above the baseline (engine.bn_sellable). A
+             re-derived client id is NOT always refused at the venue: Binance spot rejects a duplicate newClientOrderId only while
+             the earlier order is still open (binance_spot.py header), so a re-sent IOC may execute again; it is still a sell capped
+             by the holdings above the baseline. A restart on a still-full disk starts journal-less as well: the state lock's
              directory entry suffices, and its modification time is its heartbeat (an empty lock younger than lock_stale_ms is held).
   lock lost  every heartbeat first reads the lock back (reads work on a full disk): a lock that is gone or carries another
              runner's token (or, unparseable, is another file: executor.lock_ident, which an inode number reused by ext4 does not
@@ -346,6 +356,27 @@ def reconcile_drift(pairs: Mapping[str, E.Pair], baseline: Mapping[str, Mapping[
     return found, pending
 
 
+def venue_clamp(pairs: Mapping[str, E.Pair], baseline: Mapping[str, Mapping[str, Decimal]], bn_total: Mapping[str, Decimal],
+                hl_pos: Mapping[str, Decimal], specs: Mapping[str, X.CoinSpec],
+                steps: Optional[Mapping[Tuple[str, str], Decimal]] = None) -> Dict[str, Tuple[Decimal, Decimal]]:
+    """{coin: (spot, perp)} for every judged coin whose journal leg goes beyond what its venue holds above the baseline: that leg is cut
+    to the venue's (a journal-only leg is closed), never past zero and never grown (more on the venue than in the journal is foreign or
+    unexplained: it stays drift for the owner). Pending coins are skipped, as in reconcile_drift. Pure: no clock, no I/O."""
+    steps = steps or {}
+    out: Dict[str, Tuple[Decimal, Decimal]] = {}
+    for c, p in sorted(pairs.items()):
+        if p.pending:
+            continue
+        s = specs.get(c) or X.CoinSpec(c, f"{c}USDT", c)
+        v_spot = E.D(bn_total.get(s.bn_base, Decimal(0))) - E.D((baseline.get("bn") or {}).get(s.bn_base, Decimal(0)))
+        v_perp = E.D(hl_pos.get(c, Decimal(0))) - E.D((baseline.get("hl") or {}).get(c, Decimal(0)))
+        spot = min(p.spot, max(v_spot, Decimal(0))) if p.spot > 0 else p.spot
+        perp = max(p.perp, min(v_perp, Decimal(0))) if p.perp < 0 else p.perp
+        if p.spot - spot > steps.get((E.BN, c), BOOT_DEFAULT_STEP) or perp - p.perp >= steps.get((E.HL, c), BOOT_DEFAULT_STEP):
+            out[c] = (spot, perp)
+    return out
+
+
 # ------------------------------------------------------------------------------------------------ telemetry helpers (pure)
 def secret_values(env: Mapping[str, str]) -> List[str]:
     """Every value of a gate.ENV_KEYS variable (keys, secrets, key files, account addresses) present in env: what must never be written."""
@@ -552,7 +583,8 @@ class _RunnerExecutor(X.PairExecutor):
         if r is None:
             return fl
         return E.Flags(halt=fl.halt or r.global_halt(), flatten=fl.flatten,
-                       reduce_only=fl.reduce_only or r.posture.reduce_only or not r.boot.ok or r.journal_down is not None)
+                       reduce_only=fl.reduce_only or r.posture.reduce_only or not r.boot.ok or r.journal_down is not None
+                       or r.drift_hold is not None)
 
     def _journal(self, rec: Mapping[str, Any], sync: bool = True) -> None:
         if self.runner is None:
@@ -560,13 +592,14 @@ class _RunnerExecutor(X.PairExecutor):
         else:
             self.runner.journal_append(rec, sync)
 
-    def write_status(self, *a, **kw) -> None:
-        try:
-            super().write_status(*a, **kw)
-        except OSError as e:                               # status.json is a view
-            if self.runner is None or not journal_fault(e):
-                raise
-            self.runner._state_fault("executor status", e)
+    def _state_fault(self, where: str, e: OSError) -> None:
+        """A heartbeat or status.json the volume refused: the runner's alert path. Any other OSError is a bug and stops the run."""
+        if self.runner is None:
+            super()._state_fault(where, e)
+        elif not journal_fault(e):
+            raise e
+        else:
+            self.runner._state_fault(where, e)       # its lock reports its own recovery (_RunnerLock: a stamp is not a heartbeat)
 
 
 # ------------------------------------------------------------------------------------------------ the runner
@@ -611,6 +644,7 @@ class CarryLiveRunner:
         self._held_sigs: Dict[str, int] = {}                 # coalescible event signature -> copies held in the backlog
         self._held_droppable = 0
         self._coalesced: Dict[str, int] = {}                 # event name -> copies counted, not held
+        self.drift_hold: Optional[Dict[str, Any]] = None     # R7: set by boot drift, lifted only by the owner's reconcile
         self.lock_lost: Optional[str] = None                 # set once another runner took the state folder over
         self._faulted: set = set()                           # state writes already alerted (logged once until they work again)
         self.started = False
@@ -628,8 +662,12 @@ class CarryLiveRunner:
         """Why this order may not leave (R4), or "". Only an opening lead is judged; everything that bounds risk passes."""
         if self.lock_lost is not None:                     # another runner owns the folder and its book: nothing leaves this one
             return f"lock lost: {self.lock_lost}"
-        if self.journal_down is not None and (it.venue, it.side) in ((E.BN, E.BUY), (E.HL, E.SELL)):
-            return "journal down: journal-less reduce-only, nothing that adds exposure leaves"
+        if (it.venue, it.side) in ((E.BN, E.BUY), (E.HL, E.SELL)):
+            if self.journal_down is not None:
+                return "journal down: journal-less reduce-only, nothing that adds exposure leaves"
+            if self.drift_hold is not None or not self.boot.ok:
+                return ("drift hold or no clean boot reconciliation: the journal may be older than the venues, nothing that adds "
+                        "exposure leaves")
         if it.kind != E.OPEN or it.role != E.LEAD:
             return ""
         if self.posture.reduce_only or (self.ex.grant is not None and self.ex.grant.reduce_only):
@@ -787,10 +825,24 @@ class CarryLiveRunner:
             self.boot = BootReconcile(False, False, (f"venue read failed: {type(e).__name__}",), (), wall)
             self.log(f"[carry-live] boot reconcile: venue unread ({type(e).__name__}); reduce-only until it reads")
             return self.boot
-        found, pending = reconcile_drift(self.ex.pairs, self.ex.baseline, total, pos, self.ex.specs, self._steps())
+        steps = self._steps()
+        found, pending = reconcile_drift(self.ex.pairs, self.ex.baseline, total, pos, self.ex.specs, steps)
         if found and tuple(found) != self.boot.findings:      # journaled once per distinct drift, not on every retry
             self.ex._journal({"k": "event", "event": "BOOT_RECONCILE_DRIFT", "findings": found, "wall": wall})
         if found:
+            if self.drift_hold is None:
+                self.drift_hold = {"since_wall_ms": wall, "findings": list(found)}
+                self.log("[carry-live] ALERT DRIFT HOLD: the journal disagrees with the venues; nothing that adds exposure leaves "
+                         "until the owner reconciles (REBASELINE if foreign) and removes HALT")
+                self._phone(f"carry_exec ({self.mode}) ALERT DRIFT HOLD on {self.dir}: the journal disagrees with the venues "
+                            f"({'; '.join(found[:2])}). Legs are sized from the venues; nothing that adds exposure leaves until you "
+                            "reconcile (REBASELINE if foreign) and remove HALT.")
+            for c, (spot, perp) in venue_clamp(self.ex.pairs, self.ex.baseline, total, pos, self.ex.specs, steps).items():
+                p = self.ex.pairs[c]                       # write-ahead (or held, journal down), then the book: replay agrees
+                self.ex._journal({"k": "event", "event": X.VENUE_CLAMP, "coin": c, "spot": spot, "perp": perp, "was_spot": p.spot,
+                                  "was_perp": p.perp, "wall": wall})
+                X.apply_venue_clamp(self.ex.pairs, c, spot, perp)
+                self.log(f"[carry-live] BOOT DRIFT CLAMP {c}: spot {cfb.S(p.spot)}, perp {cfb.S(p.perp)} (the venues' legs)")
             halt = self.dir / X.HALT
             if not halt.exists():
                 try:
@@ -805,6 +857,11 @@ class CarryLiveRunner:
                     except OSError:                        # boot.ok stays False: openings are blocked either way
                         pass
             self.log("[carry-live] BOOT DRIFT -> HALT: " + "; ".join(found[:3]))
+        elif self.drift_hold is not None and not pending and not (self.dir / X.HALT).exists():
+            self.ex._journal({"k": "event", "event": "DRIFT_HOLD_CLEARED", "since_wall_ms": self.drift_hold["since_wall_ms"],
+                              "wall": wall})
+            self.drift_hold = None
+            self.log("[carry-live] DRIFT HOLD cleared: the venues match the journal and the owner removed HALT")
         self.boot = BootReconcile(not found and not pending, True, tuple(found), tuple(pending), wall)
         return self.boot
 
@@ -816,7 +873,7 @@ class CarryLiveRunner:
             self.start()
         else:
             self.ex.lock.verify()                          # before the backlog flush or any read: the folder is still ours
-            if not self.boot.ok:
+            if not self.boot.ok or self.drift_hold is not None:
                 self.reconcile_on_boot()
         if self.journal_down is not None:                  # R6: each pass probes the volume
             self.flush_journal()
@@ -899,7 +956,8 @@ class CarryLiveRunner:
                 "live_order_capable": LIVE_ORDER_CAPABLE, "strict_mainnet_only": STRICT_MAINNET_ONLY, "execution_mode": EXECUTION_MODE,
                 "posture": self.posture.to_json(), "env": self.cfg.env,
                 "effective": {"reduce_only": fl.reduce_only, "halt": fl.halt, "flatten": fl.flatten, "global_halt": self.global_halt(),
-                              "sends": self.posture.sends, "journal_down": self.journal_down is not None},
+                              "sends": self.posture.sends, "journal_down": self.journal_down is not None,
+                              "drift_hold": self.drift_hold},
                 "heartbeat": {"wall_ms": wall, "utc": utc_iso(wall), "passes": self.passes},
                 "boot_reconcile": self.boot.to_json(),
                 "journal": {"down": self.journal_down is not None, "backlog": len(self._backlog),

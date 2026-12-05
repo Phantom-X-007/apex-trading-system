@@ -39,6 +39,7 @@ from . import ws_book_cache as W
 
 JOURNAL, STATUS, CONFIG = "journal.jsonl", "status.json", "config.json"
 HALT, FLATTEN, REBASELINE, ARMED = "HALT", "FLATTEN", "REBASELINE", "ARMED"
+VENUE_CLAMP = "BOOT_DRIFT_CLAMP"                 # event: after boot drift the venue's legs replace the journal's (live_runner.venue_clamp)
 CARRY_STATE = Path("state/paper/carry_book/book_state.json")
 
 _POOL: Dict[str, Any] = {"pool": None}
@@ -202,7 +203,18 @@ def replay(recs: Sequence[Mapping[str, Any]], cfg: E.Config) -> Tuple[Dict[str, 
             E.end_clip(pairs, str(r["coin"]), int(r.get("cooldown_until") or 0))
         elif k == "event":
             E.apply_event(pairs, r)
+            if r.get("event") == VENUE_CLAMP:
+                apply_venue_clamp(pairs, str(r["coin"]), E.D(r["spot"]), E.D(r["perp"]))
     return pairs, baseline, set(intents)
+
+
+def apply_venue_clamp(pairs: Dict[str, E.Pair], coin: str, spot: Decimal, perp: Decimal) -> None:
+    """A BOOT_DRIFT_CLAMP record: the pair's legs become what the venues hold (only ever closer to zero than the journal's), and the
+    journal's open clip ends with them, so no hedge or unwind is ever sized off legs the venues no longer hold."""
+    p = E.ensure(pairs, coin)
+    p.spot, p.perp = spot, perp
+    if p.clip is not None and not p.pending:
+        E.end_clip(pairs, coin)
 
 
 def lock_ident(st: os.stat_result) -> Tuple[int, int, int]:
@@ -352,6 +364,16 @@ class PairExecutor:
         self.books = books                               # injected (tests) or built at start when rc.ws_books
         self.feeds: List[Any] = []
         self._min_book_ts: Dict[Tuple[str, str], int] = {}    # (venue, symbol) -> min mono_ms after a fill on that venue
+        self._faulted: set = set()                       # views and heartbeats whose write failed (logged once until they work again)
+
+    # -- views and heartbeats (R-182): best effort, reported, never silent; the journal alone stays write-ahead
+    def _state_fault(self, where: str, e: OSError) -> None:
+        if where not in self._faulted:
+            self._faulted.add(where)
+            self.log(f"[pair-exec] ALERT {where} write failed ({type(e).__name__} {e.errno}); the pass goes on")
+
+    def _state_ok(self, where: str) -> None:
+        self._faulted.discard(where)
 
     # -- start
     def start(self) -> None:
@@ -839,8 +861,12 @@ class PairExecutor:
     def run_pass(self, send: bool = True) -> Dict[str, Any]:
         if not self.started:
             self.start()
-        self.lock.beat()
-        rep: Dict[str, Any] = {"wall_ms": self.wall_ms(), "orders": [], "events": [], "lookups": [], "decisions": []}
+        try:
+            self.lock.beat()                               # a heartbeat, not a journal line: a full disk never ends the pass here
+            self._state_ok("state lock heartbeat")
+        except OSError as e:
+            self._state_fault("state lock heartbeat", e)
+        rep: Dict[str, Any] ={"wall_ms": self.wall_ms(), "orders": [], "events": [], "lookups": [], "decisions": []}
         fl = self.flags(rep)
         rep["flags"] = asdict(fl)
         targets = self.targets_fn(self.wall_ms())
@@ -874,7 +900,11 @@ class PairExecutor:
         if rep["invariants"]:
             self._journal({"k": "event", "event": "INVARIANT", "breaches": rep["invariants"], "wall": self.wall_ms()})
             self.log("[pair-exec] INVARIANT " + "; ".join(rep["invariants"]))
-        self.write_status(mk, fl, targets, rep)
+        try:
+            self.write_status(mk, fl, targets, rep)        # status.json is a view: the pass and its reductions stand without it
+            self._state_ok("executor status")
+        except OSError as e:
+            self._state_fault("executor status", e)
         return rep
 
     def write_status(self, mk: E.Market, fl: E.Flags, targets: Optional[Mapping[str, Decimal]], rep: Mapping[str, Any]) -> None:
@@ -920,7 +950,8 @@ class PairExecutor:
 
     def run(self, passes: Optional[int] = None) -> None:
         """The loop: one pass every pass_interval_s. An exception in a pass is logged and the loop goes on; a journal that cannot be
-        written stops it (nothing may be sent without its intent on disk)."""
+        written stops it (nothing may be sent without its intent on disk). A heartbeat or status write that fails does not (a view,
+        _state_fault). The live runner (live_runner.py, R6) goes journal-less reduce-only instead of stopping."""
         n = 0
         try:
             while passes is None or n < passes:
