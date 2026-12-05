@@ -1,0 +1,12 @@
+# R-081: this host's fleet id for apex-mev-fleet.service, set explicitly per host. It overrides the unit's default
+# APEX_FLEET_HOST_ID=%H (the hostname, which a cloned VM image keeps). An ARMED supervisor refuses (exit 2) a missing id or one
+# equal to the machine hostname, and every supervisor refuses this placeholder and generic names (localhost, ubuntu, debian,
+# apex-server). Pick a fleet id that is not the hostname, e.g. tokyo-mev-1 or frankfurt-sol-1.
+# Install on each host with its OWN id, then reload:
+#   sudo install -d -m 755 /etc/systemd/system/apex-mev-fleet.service.d
+#   sudo install -m 644 deploy/systemd/apex-mev-fleet.service.d/host-id.conf.example /etc/systemd/system/apex-mev-fleet.service.d/host-id.conf
+#   sudoedit /etc/systemd/system/apex-mev-fleet.service.d/host-id.conf   # replace the placeholder below
+#   sudo systemctl daemon-reload
+# One key set lives on exactly one host: a second host or a cloned image gets a new id AND its own keys, never a copy of these.
+[Service]
+Environment=APEX_FLEET_HOST_ID=REPLACE_WITH_UNIQUE_HOST_ID
