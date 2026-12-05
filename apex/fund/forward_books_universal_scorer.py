@@ -35,6 +35,10 @@ Design guarantees:
      beta to BTC, R^2 and the beta-hedged Sharpe sit next to the raw Sharpe; books with a
      scheduled trading day (``SCHEDULED_TRADING_BOOKS``) meet the stale-zero guard on
      their scheduled days only.
+     **W66 (audit N-009):** the ledger is rebuilt daily, so each day is a new look; Holm now
+     runs on always-valid p-values (one-sided normal mixture, Robbins 1970, Ville's
+     inequality), which keeps the family-wise false-PROVEN rate at alpha over every daily
+     re-scoring instead of one look. Display only: nothing here reaches an order path.
   4b. **W53 truth guards:** ``STALE_ZERO_FEED_GUARD`` (``trailing_zero_days >= 5`` or
      ``zero_day_share > 50%`` -> ``truth_flag = "FLAT_OR_NO_SIGNALS"``, never ``PROVEN_POSITIVE``)
      and ``BASE_EQUITY_DRIFT_GUARD`` (a single day ``<= -50%`` is a cap-change base drift, e.g.
@@ -55,6 +59,7 @@ from __future__ import annotations
 import argparse
 import ast
 import csv
+import functools
 import hashlib
 import hmac
 import io
@@ -68,6 +73,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import (
+    ROUND_CEILING,
     ROUND_HALF_EVEN,
     ROUND_HALF_UP,
     Context,
@@ -177,8 +183,28 @@ UNDERPERFORMING_RETURN_PCT: Decimal = Decimal("-2.00")
 # legs: carry, stack blends), while BH's FDR guarantee needs positive regression dependence and bounds a rate, not the chance of
 # any false PROVEN_POSITIVE label.
 PROVEN_POSITIVE_MIN_T_STAT: Decimal = Decimal("2")
-MULTIPLE_TESTING_METHOD: str = "HOLM_1979_ONE_SIDED_T"
 MULTIPLE_TESTING_ALPHA: Decimal = Decimal("0.05")
+# W66 (audit N-009) - the ledger is rebuilt every day, so every day is a new look at every book. Holm on the fixed-sample p-value
+# holds alpha for ONE look; re-scored daily from day 28 to day 180, 11 % of single zero-edge books and 32 % of 10-book families
+# showed at least one false PROVEN_POSITIVE day. Holm now runs on ALWAYS-VALID p-values: p_n = min(1, 1 / L_n), L_n the one-sided
+# normal-mixture likelihood ratio of Robbins (1970) over the book's standardised daily returns,
+#     L_n = 2 * sqrt(rho / (n + rho)) * exp(z^2 n / (2 (n + rho))) * Phi(z * sqrt(n / (n + rho))),
+# z the p-matched normal score of the book's Student t (n - 1 df) and rho the precision of a half-normal prior on the daily
+# standardised mean. Under H0 (mean <= 0) L_n is a non-negative supermartingale with L_0 = 1, so by Ville's inequality (1939)
+# P(L_n >= 1 / a on ANY day n) <= a: the bound holds for every number of looks, irregular looks and looks past any horizon, with no
+# state carried between runs. Holm on such p-values keeps the chance of ANY false PROVEN_POSITIVE day, over every look and every
+# book, at <= alpha under any dependence: a first false rejection needs some true-null book with p_n <= alpha / m0 on some day.
+# References: H. Robbins, "Statistical methods related to the law of the iterated logarithm", Ann. Math. Statist. 41 (1970)
+# 1397-1409; J. Ville, "Etude critique de la notion de collectif" (1939); R. Johari, P. Koomen, L. Pekelis, D. Walsh, "Always
+# valid inference: continuous monitoring of A/B tests", Operations Research 70 (2022) 1806-1821; S. Howard, A. Ramdas,
+# J. McAuliffe, J. Sekhon, "Time-uniform, nonparametric, nonasymptotic confidence sequences", Ann. Statist. 49 (2021) 1055-1080.
+# rho is fixed once (not fitted to any book) so the boundary is tightest at the planned 182-day verdict horizon (the tape lab's
+# 28 / 56 / 112 / 182 schedule). The sd is estimated (plug-in), which is why the t is mapped to z through its own p-value; the
+# seeded simulation in tests/test_w66_forward_books_sequential.py checks the false-PROVEN rate under daily re-scoring.
+MULTIPLE_TESTING_METHOD: str = "HOLM_1979_ALWAYS_VALID_NORMAL_MIXTURE"
+SEQUENTIAL_METHOD: str = "ROBBINS_1970_ONE_SIDED_NORMAL_MIXTURE"
+SEQUENTIAL_PLANNED_HORIZON_DAYS: int = 182
+SEQUENTIAL_MIXTURE_RHO: Decimal = Decimal("27")
 SIGNIFICANCE_SIGNIFICANT: str = "SIGNIFICANT"
 SIGNIFICANCE_NOT_SIGNIFICANT: str = "NOT_SIGNIFICANT"
 SIGNIFICANCE_NOT_JUDGED: str = "NOT_JUDGED"
@@ -2708,6 +2734,120 @@ def holm_significance(
     return out
 
 
+_SQRT2 = math.sqrt(2.0)
+
+
+def _norm_sf(z: float) -> float:
+    return 0.5 * math.erfc(z / _SQRT2)
+
+
+def _norm_isf(p: float) -> float:
+    """The z with P(Z >= z) = p (bisection on ``erfc``), clamped to [-40, 40]."""
+    if p <= 0.0:
+        return 40.0
+    if p >= 1.0:
+        return -40.0
+    lo, hi = -40.0, 40.0
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        if _norm_sf(mid) > p:
+            lo = mid
+        else:
+            hi = mid
+        if hi - lo < 1e-12:
+            break
+    return 0.5 * (lo + hi)
+
+
+def mixture_log_likelihood_ratio(z: float, n_days: int, rho: float = float(SEQUENTIAL_MIXTURE_RHO)) -> float:
+    """log L_n of the one-sided (half-normal prior) normal mixture, Robbins (1970); ``z`` = S_n / (sd * sqrt(n))."""
+    if n_days < 1 or rho <= 0.0 or not math.isfinite(z):
+        raise ValueError("mixture_log_likelihood_ratio needs n_days >= 1, rho > 0 and a finite z")
+    w = z * math.sqrt(n_days / (n_days + rho))
+    phi = 0.5 * math.erfc(-w / _SQRT2)
+    if phi <= 0.0:
+        return -math.inf
+    return math.log(2.0) + 0.5 * math.log(rho / (n_days + rho)) + 0.5 * w * w + math.log(phi)
+
+
+def _t_to_z(t_stat: float, n_days: int) -> float:
+    """The normal score with the same one-sided p-value as ``t_stat`` under Student t with n - 1 df."""
+    return _norm_isf(student_t_sf(t_stat, n_days - 1))
+
+
+def sequential_p_value(t_stat: Decimal, n_days: int, *, rho: Decimal = SEQUENTIAL_MIXTURE_RHO) -> float:
+    """Always-valid one-sided p-value min(1, 1 / L_n) of H0: mean daily return <= 0 for a book with ``n_days`` days."""
+    if n_days < 2:
+        raise ValueError("sequential_p_value needs >= 2 days")
+    log_l = mixture_log_likelihood_ratio(_t_to_z(float(t_stat), n_days), n_days, float(rho))
+    return 1.0 if log_l <= 0.0 else math.exp(-log_l)
+
+
+@functools.lru_cache(maxsize=8192)
+def _sequential_t_threshold_float(n_days: int, level: float, rho: float) -> float:
+    target = math.log(1.0 / level)
+    lo, hi = 0.0, 50.0
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        if mixture_log_likelihood_ratio(mid, n_days, rho) >= target:
+            hi = mid
+        else:
+            lo = mid
+        if hi - lo < 1e-12:
+            break
+    return student_t_isf(_norm_sf(hi), n_days - 1)
+
+
+def sequential_t_threshold(n_days: int, level: Decimal, *, rho: Decimal = SEQUENTIAL_MIXTURE_RHO) -> Decimal:
+    """The smallest Student t (n - 1 df) whose always-valid p-value is <= ``level`` on day ``n_days``, rounded UP to 4 dp so a
+    t that clears the rounded threshold clears the exact one (cached; a pure function of its arguments)."""
+    if n_days < 2 or not (_ZERO < level < Decimal("0.5")):
+        raise ValueError("sequential_t_threshold needs n_days >= 2 and 0 < level < 0.5")
+    raw = _D(format(_sequential_t_threshold_float(int(n_days), float(level), float(rho)), ".15g"))
+    return raw.quantize(_Q4, rounding=ROUND_CEILING)
+
+
+def sequential_holm_significance(
+    candidates: Sequence[Tuple[str, Decimal, int]],
+    *,
+    alpha: Decimal = MULTIPLE_TESTING_ALPHA,
+    min_t: Decimal = PROVEN_POSITIVE_MIN_T_STAT,
+    rho: Decimal = SEQUENTIAL_MIXTURE_RHO,
+) -> Dict[str, Dict[str, Any]]:
+    """W66 (audit N-009). Holm's step-down over ALWAYS-VALID p-values (``sequential_p_value``), so the family-wise error holds over
+    every daily re-scoring, not only one look. Sorted by the always-valid p ascending (ties by name), rank k is tested at
+    alpha / (m - k + 1): rejected iff t >= ``sequential_t_threshold(n, that level)`` (the same event as p_n <= level, read on the
+    rounded threshold so the ledger verifier can recheck it) and the first acceptance stops all later rejections. SIGNIFICANT
+    needs the rejection AND t >= ``min_t``. Same keys as ``holm_significance`` plus the sequential ones."""
+    m = len(candidates)
+    rows = []
+    for name, t_stat, n_days in candidates:
+        if n_days < 2:
+            raise ValueError(f"sequential_holm_significance needs >= 2 days for {name!r}")
+        rows.append((sequential_p_value(t_stat, n_days, rho=rho), name, t_stat, n_days))
+    rows.sort(key=lambda r: (r[0], r[1]))
+    out: Dict[str, Dict[str, Any]] = {}
+    still_rejecting = True
+    for k, (p_seq, name, t_stat, n_days) in enumerate(rows, start=1):
+        level = alpha / _D(m - k + 1)
+        seq_t = sequential_t_threshold(n_days, level, rho=rho)
+        rejected = still_rejecting and t_stat >= seq_t
+        if not rejected:
+            still_rejecting = False
+        out[name] = {
+            "significance": SIGNIFICANCE_SIGNIFICANT if (rejected and t_stat >= min_t) else SIGNIFICANCE_NOT_SIGNIFICANT,
+            "p_value_one_sided": _float_to_dec_str(student_t_sf(float(t_stat), n_days - 1), _Q8),
+            "p_value_sequential": _float_to_dec_str(p_seq, _Q8),
+            "holm_rank": k,
+            "holm_family_size": m,
+            "holm_alpha_at_rank": _dec_str(level, _Q8),
+            "sequential_method": SEQUENTIAL_METHOD,
+            "sequential_t_threshold": _dec_str(seq_t, _Q4),
+            "corrected_t_threshold": _dec_str(max(seq_t, min_t), _Q4),
+        }
+    return out
+
+
 def find_duplicate_return_series(series_by_book: Mapping[str, Sequence[DailyReturnPoint]]) -> Dict[str, str]:
     """W62 F13. Books whose (day, return) series are identical, exactly: ``{duplicate: representative}``, the representative being
     the alphabetically first book of its group (pm_core_n -> pm_core_m, weekend_nh -> weekend_fade). Empty series never match."""
@@ -2889,7 +3029,7 @@ def score_single_book(
     t_stat = compute_t_stat(raw_rets)
     judged = bool(data_origin == ORIGIN_REAL_STATE and scored_days_int >= min_verdict_days and not anomaly_detected)
     # Standing alone the book is a family of one; build_forward_books_universal_ledger re-tests it across every independent judged book.
-    sig = holm_significance([(spec.name, t_stat, scored_days_int)])[spec.name] if judged else None
+    sig = sequential_holm_significance([(spec.name, t_stat, scored_days_int)])[spec.name] if judged else None
     verdict = _final_positive_verdict(
         verdict, point_bar_passed=point_bar_passed, stale_zero=bool(stale["stale_zero_feed_flagged"]),
         significance=(sig["significance"] if sig else SIGNIFICANCE_NOT_JUDGED),
@@ -3189,7 +3329,7 @@ def build_forward_books_universal_ledger(
         duplicate_groups.setdefault(rep_name, []).append(dup)
     independent_forward = sorted(r["book"] for r in scored_books if r["has_forward_record"] and not r["duplicate_of"])
 
-    # W62 F4: Holm across the INDEPENDENT judged books; a duplicate inherits its representative's test
+    # W62 F4 / W66: Holm on always-valid p-values across the INDEPENDENT judged books; a duplicate inherits its representative's test
     def _t(name: str) -> Decimal:
         return compute_t_stat([p.raw_return for p in series_by_book[name]])
 
@@ -3197,14 +3337,14 @@ def build_forward_books_universal_ledger(
         (r["book"], _t(r["book"]), r["scored_days_int"])
         for r in scored_books if r["significance_judged"] and not r["duplicate_of"]
     ]
-    holm = holm_significance(holm_candidates)
+    holm = sequential_holm_significance(holm_candidates)
     for r in scored_books:
         if not r["significance_judged"]:
             continue
         src = r["duplicate_of"] or r["book"]
         res = holm.get(src)
         if res is None:                                      # representative not judged (cannot happen for an identical series)
-            res = holm_significance([(r["book"], _t(r["book"]), r["scored_days_int"])])[r["book"]]
+            res = sequential_holm_significance([(r["book"], _t(r["book"]), r["scored_days_int"])])[r["book"]]
         r.update(res)
         if r["duplicate_of"]:
             r["significance_inherited_from"] = src
@@ -3328,8 +3468,15 @@ def build_forward_books_universal_ledger(
             },
             "multiple_testing": {
                 "method": MULTIPLE_TESTING_METHOD,
-                "reference": "Holm (1979) Scand. J. Statist. 6:65-70; one-sided Student t on the mean daily return, n - 1 df",
+                "reference": (
+                    "Holm (1979) Scand. J. Statist. 6:65-70 on always-valid p-values: one-sided normal mixture, Robbins (1970) Ann. "
+                    "Math. Statist. 41:1397-1409, Ville (1939); t on the mean daily return, n - 1 df, mapped to z by its p-value"
+                ),
                 "family_wise_alpha": _dec_str(MULTIPLE_TESTING_ALPHA, _Q4),
+                "sequential_method": SEQUENTIAL_METHOD,
+                "sequential_mixture_rho": _dec_str(SEQUENTIAL_MIXTURE_RHO, _Q4),
+                "sequential_planned_horizon_days": SEQUENTIAL_PLANNED_HORIZON_DAYS,
+                "sequential_guarantee": "family-wise alpha over every daily re-scoring (any number of looks), not one look",
                 "min_t_stat": _dec_str(PROVEN_POSITIVE_MIN_T_STAT, _Q4),
                 "min_days": int(min_verdict_days),
                 "family_size": len(holm_candidates),
@@ -3368,6 +3515,29 @@ def build_forward_books_universal_ledger(
 # ---------------------------------------------------------------------------
 # Fail-closed verifier & safe atomic writer
 # ---------------------------------------------------------------------------
+def _sequential_fields_ok(row: Mapping[str, Any]) -> bool:
+    """W66. A judged row's always-valid Holm fields recomputed from its own rank, family size and day count: the level, the
+    sequential t threshold, the displayed corrected threshold, and t >= the threshold whenever the row is SIGNIFICANT."""
+    if row.get("significance_judged") is not True or row.get("sequential_method") != SEQUENTIAL_METHOD:
+        return False
+    rank, fam, n = row.get("holm_rank"), row.get("holm_family_size"), row.get("t_stat_days")
+    if any(not isinstance(v, int) or isinstance(v, bool) for v in (rank, fam, n)) or not (1 <= rank <= fam) or n < 2:
+        return False
+    with localcontext(_DEC_CTX):
+        level = MULTIPLE_TESTING_ALPHA / _D(fam - rank + 1)
+    if row.get("holm_alpha_at_rank") != _dec_str(level, _Q8):
+        return False
+    seq_t = sequential_t_threshold(n, level)
+    if row.get("sequential_t_threshold") != _dec_str(seq_t, _Q4):
+        return False
+    if row.get("corrected_t_threshold") != _dec_str(max(seq_t, PROVEN_POSITIVE_MIN_T_STAT), _Q4):
+        return False
+    t_v = _dec_parse(row.get("t_stat"))
+    if row.get("significance") == SIGNIFICANCE_SIGNIFICANT and (t_v is None or t_v < max(seq_t, PROVEN_POSITIVE_MIN_T_STAT)):
+        return False
+    return True
+
+
 def verify_forward_books_ledger(payload: Any) -> bool:
     """Fail-closed verifier for ``apex.forward_books_universal_ledger.v1``.
 
@@ -3488,6 +3658,8 @@ def verify_forward_books_ledger(payload: Any) -> bool:
                     t_v = _dec_parse(row.get("t_stat"))
                     if sig_v != SIGNIFICANCE_SIGNIFICANT or t_v is None or t_v < PROVEN_POSITIVE_MIN_T_STAT:
                         return False
+                if "sequential_t_threshold" in row and not _sequential_fields_ok(row):
+                    return False                         # W66: the always-valid bar is recomputed, never trusted
                 if row.get("forward_verdict") == VERDICT_POSITIVE_SO_FAR and (
                     sig_v == SIGNIFICANCE_SIGNIFICANT or row.get("point_estimate_bar_passed") is not True
                 ):
@@ -3590,6 +3762,14 @@ def verify_forward_books_ledger(payload: Any) -> bool:
                 return False
             judged_rows = [r for r in books if r.get("significance_judged") is True]
             if mt.get("family_size") != sum(1 for r in judged_rows if not r.get("duplicate_of")):
+                return False
+            seq_rows = [r for r in books if "sequential_t_threshold" in r]
+            if mt.get("method") == MULTIPLE_TESTING_METHOD:  # W66: a sequential ledger carries the bar on every judged book
+                if mt.get("sequential_method") != SEQUENTIAL_METHOD or len(seq_rows) != len(judged_rows):
+                    return False
+                if mt.get("sequential_mixture_rho") != _dec_str(SEQUENTIAL_MIXTURE_RHO, _Q4):
+                    return False
+            elif seq_rows:
                 return False
             if mt.get("judged_books") != sorted(str(r.get("book")) for r in judged_rows):
                 return False

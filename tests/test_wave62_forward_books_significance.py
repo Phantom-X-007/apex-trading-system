@@ -328,6 +328,14 @@ def test_the_app_payload_carries_the_judged_books(built, tmp_path):
     lambda L: L["books_by_name"]["pm_core_n"].__setitem__("duplicate_of", ""),
     lambda L: L["books_by_name"]["pm_core_m"].__setitem__("causal_proof", FBU.CAUSAL_PROOF_TEMPLATE_PASSED),
     lambda L: L["summary"]["verdict_counts"].__setitem__(FBU.VERDICT_PROVEN_POSITIVE, 9),
+    # W66 (audit N-009): the always-valid bar is recomputed by the verifier, never trusted from the file
+    lambda L: L["books_by_name"]["pm_core_m"].__setitem__("sequential_t_threshold", "2.0000"),
+    lambda L: L["books_by_name"]["pm_core_m"].__setitem__("corrected_t_threshold", "2.0000"),
+    lambda L: L["books_by_name"]["pm_core_m"].__setitem__("t_stat", "2.5000"),
+    lambda L: L["books_by_name"]["pm_core_m"].__setitem__("holm_family_size", 1),
+    lambda L: [L["books_by_name"]["pm_core_m"].pop(k) for k in ("sequential_t_threshold", "sequential_method")],
+    lambda L: L["summary"]["multiple_testing"].__setitem__("method", "HOLM_1979_ONE_SIDED_T"),
+    lambda L: L["summary"]["multiple_testing"].__setitem__("sequential_mixture_rho", "1.0000"),
 ])
 def test_the_verifier_refuses_resealed_tampering_with_the_w62_fields(built, mutate):
     L = json.loads(json.dumps(built["ledger"]))
