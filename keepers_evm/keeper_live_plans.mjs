@@ -76,10 +76,15 @@ function pegKeeperProfitWeiFromReturn(o, ethPriceUsdWad, toWei) {
   };
 }
 
-/** Owner-configured Clipper.take entries: [{ clipper, auctionId, amt, max, who, data, minProfitDaiWad }]. */
-export function parseSkyTakes(raw) {
+/**
+ * Owner-configured Clipper.take entries: [{ clipper, auctionId, amt, max, who, data, minProfitDaiWad }]. W65: every
+ * `who` (the exchange callee that receives the collateral) must be on the owner list KEEPER_SKY_TAKE_CALLEES
+ * (comma-separated); an empty list refuses every take. The live session re-checks the signed calldata.
+ */
+export function parseSkyTakes(raw, { callees = process.env.KEEPER_SKY_TAKE_CALLEES } = {}) {
   const s = String(raw ?? "").trim();
   if (!s) return [];
+  const allowed = new Set(String(callees ?? "").split(",").map((x) => lc(x.trim())).filter((x) => isValidAddress(x)));
   let rows;
   try {
     rows = JSON.parse(s);
@@ -89,6 +94,7 @@ export function parseSkyTakes(raw) {
   if (!Array.isArray(rows) || rows.length > 32) throw new LiveSignerError("CONFIG_INVALID", "KEEPER_SKY_TAKES_JSON must be an array of at most 32 entries");
   return rows.map((r, i) => {
     if (!isValidAddress(r?.clipper) || !isValidAddress(r?.who)) throw new LiveSignerError("CONFIG_INVALID", `KEEPER_SKY_TAKES_JSON[${i}] needs clipper and who addresses`);
+    if (!allowed.has(lc(r.who))) throw new LiveSignerError("TAKE_CALLEE_NOT_ALLOWLISTED", `KEEPER_SKY_TAKES_JSON[${i}].who is not on KEEPER_SKY_TAKE_CALLEES`);
     const minProfitDaiWad = toBig(r.minProfitDaiWad ?? "0");
     if (minProfitDaiWad <= 0n) throw new LiveSignerError("CONFIG_INVALID", `KEEPER_SKY_TAKES_JSON[${i}].minProfitDaiWad must be > 0 (the callee's on-chain floor)`);
     // validate the calldata shape now so a bad entry never reaches the session
