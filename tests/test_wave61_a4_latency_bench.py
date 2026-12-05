@@ -108,7 +108,9 @@ def test_fast_mode_structure_and_budget(fast_report):
     r = fast_report
     assert r["schema"] == LB.SCHEMA and r["mode"] == "fast" and r["live_order_capable"] is False
     assert [p["path"] for p in r["paths"]] == list(LB.PATH_NAMES)
-    assert r["elapsed_s"] < 30, f"fast mode took {r['elapsed_s']} s (budget: a few seconds; 30 s ceiling for slow CI runners)"
+    # a few seconds locally; the Linux Fast Gate runs this beside ~110 suites on parallel workers (55 s seen, W65 #637)
+    ceiling = 120 if (os.environ.get("CI") or os.environ.get("PYTEST_XDIST_WORKER")) else 30
+    assert r["elapsed_s"] < ceiling, f"fast mode took {r['elapsed_s']} s (budget: a few seconds; {ceiling} s ceiling here)"
     ran = [p for p in r["paths"] if not p.get("skipped")]
     assert {p["path"] for p in ran} >= {"envelope", "rust_kernels", "binance", "okx", "bybit", "deribit", "solana_jito", "sui_ptb"}
     for p in ran:

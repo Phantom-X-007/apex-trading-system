@@ -29,7 +29,7 @@ TODAY = date(2027, 1, 15)
 def linux_stat():
     """The stat module as Linux has it: no IO_REPARSE_TAG_MOUNT_POINT."""
     ns = types.SimpleNamespace(**{k: getattr(real_stat, k) for k in dir(real_stat) if not k.startswith("_")})
-    del ns.IO_REPARSE_TAG_MOUNT_POINT
+    ns.__dict__.pop("IO_REPARSE_TAG_MOUNT_POINT", None)   # Linux's stat never had it: `del` raised there (W65 #637)
     return ns
 
 
