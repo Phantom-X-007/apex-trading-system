@@ -1246,6 +1246,121 @@ export function assertExclusiveBots(bots) {
 }
 
 /**
+ * N-011 / R-122: where each signing bot's key and executor come from, read from the environment the CHILD receives (names
+ * and paths only, never a key's contents). It mirrors loadEvmLiveConfig (keepers_evm/evm_live_signer.mjs: the key is the first
+ * set of <PREFIX>_PRIVATE_KEY_FILE / <PREFIX>_PRIVATE_KEY; the chains are <PREFIX>_LIVE_CHAIN_IDS, else the bot's defaults; the
+ * executor is <PREFIX>_EXECUTOR_V3_ADDRESS_<chain>, else the shared APEX_EXECUTOR_V3_ADDRESS_<chain>) and the HyperEVM v2.5 / v3
+ * keepers' APEX_EXECUTOR_ADDRESS on chain 999. tests/node/w65_supervisor_start_refusals.test.mjs pins the mirror to the bots' code.
+ */
+const chainIdsOf = (env, prefix, defaults) => {
+  const raw = String(env[`${prefix}_LIVE_CHAIN_IDS`] ?? "").trim();
+  return [...new Set((raw ? raw.split(",") : defaults.map((v) => String(v || 1))).map((s) => s.trim()).filter((s) => /^\d{1,10}$/.test(s) && Number(s) > 0).map(Number))];
+};
+export const SIGNER_SOURCES = Object.freeze({
+  keepers_evm: { prefix: "KEEPER", chains: () => [1] },
+  evm_hidden_edges_bot: { prefix: "HIDDEN_EDGES", chains: (e) => [e.MORPHO_CHAIN_ID, e.EULER_CHAIN_ID] },
+  univ4_fluid_bot: { prefix: "UNIV4_FLUID", chains: () => [1] },
+  oracle_rebase_bot: { prefix: "ORACLE_REBASE", chains: (e) => [e.REBASE_ARB_CHAIN_ID, e.PENDLE_ARB_CHAIN_ID, e.ORACLE_LAG_CHAIN_ID] },
+  stablecoin_depeg_bot: { prefix: "STABLE_DEPEG", chains: () => [1] },
+});
+const HYPEREVM_EXECUTOR_BOTS = new Set(["mev_bot", "mev_bot_v3"]);
+const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+
+/** Identity tokens of a key file: its resolved (real) path and, when stat works, its device and inode. Never opens it. */
+function keyFileIdentity(file, cwd, statImpl) {
+  let p = path.resolve(cwd, file);
+  try {
+    p = fs.realpathSync.native(p);
+  } catch {
+    /* missing: the bot refuses it at its own start; the path still identifies it */
+  }
+  const ids = [`path:${process.platform === "win32" ? p.toLowerCase() : p}`];
+  try {
+    const st = statImpl(p);
+    if (st && st.ino) ids.push(`inode:${st.dev}:${st.ino}`);
+  } catch {
+    /* unreadable metadata: the path alone */
+  }
+  return ids;
+}
+
+/**
+ * The key source and per-chain executors one bot resolves from its CHILD environment (names only): { keyName, chains:
+ * [{ chainId, executor, executorVia }] }, or null for a bot that signs with no shared-capable source.
+ */
+export function resolveSignerSources(botId, childEnv) {
+  const env = childEnv ?? {};
+  if (HYPEREVM_EXECUTOR_BOTS.has(botId)) {
+    const ex = String(env.APEX_EXECUTOR_ADDRESS ?? "").trim();
+    return { keyName: null, chains: [{ chainId: 999, executor: EVM_ADDRESS_RE.test(ex) ? ex.toLowerCase() : null, executorVia: "APEX_EXECUTOR_ADDRESS" }] };
+  }
+  const src = Object.hasOwn(SIGNER_SOURCES, botId) ? SIGNER_SOURCES[botId] : null;
+  if (!src) return null;
+  const P = src.prefix;
+  const keyName = [`${P}_PRIVATE_KEY_FILE`, `${P}_PRIVATE_KEY`].find((n) => String(env[n] ?? "").trim() !== "") ?? null;
+  const chains = chainIdsOf(env, P, src.chains(env)).map((chainId) => {
+    const own = String(env[`${P}_EXECUTOR_V3_ADDRESS_${chainId}`] ?? "").trim();
+    const executorVia = own ? `${P}_EXECUTOR_V3_ADDRESS_${chainId}` : `APEX_EXECUTOR_V3_ADDRESS_${chainId}`;
+    const ex = own || String(env[executorVia] ?? "").trim();
+    return { chainId, executor: EVM_ADDRESS_RE.test(ex) ? ex.toLowerCase() : null, executorVia };
+  });
+  return { keyName, chains };
+}
+
+/** The enabled, deployed bots whose child environment has every arming key at "1", each with that environment. */
+export function effectivelyArmedBots(cfg, env = process.env, { fleetLiveArmed = effectiveFleetArm(cfg, env).armed } = {}) {
+  const out = [];
+  for (const bot of cfg.bots ?? []) {
+    if (!bot.enabled || !bot.deployed) continue;
+    const childEnv = buildChildEnv(env, bot, { fleetLiveArmed });
+    const keys = bot.requiredArmedKeys?.length ? bot.requiredArmedKeys : [bot.liveArmedKey];
+    if (keys.length && keys.every((k) => k && childEnv[k] === "1")) out.push({ bot, childEnv });
+  }
+  return out;
+}
+
+/**
+ * Every pair of EFFECTIVELY ARMED bots (the environment buildChildEnv would hand them has all their arming keys at "1") that
+ * resolve to the same key source on one chain, or to the same executor address on one chain. Disarmed bots never count.
+ * Returns [{ kind: "KEY" | "EXECUTOR", chainId, bots: [a, b], via: [nameA, nameB] }].
+ */
+export function armedSignerCollisions(cfg, env = process.env, { fleetLiveArmed = effectiveFleetArm(cfg, env).armed, statImpl = (p) => fs.statSync(p, { bigint: true }) } = {}) {
+  const seen = new Map();
+  const out = [];
+  const claim = (token, entry, kind, chainId) => {
+    const prior = seen.get(token);
+    if (!prior) return void seen.set(token, entry);
+    if (prior.bot !== entry.bot && !out.some((c) => c.kind === kind && c.chainId === chainId && c.bots[0] === prior.bot && c.bots[1] === entry.bot)) {
+      out.push({ kind, chainId, bots: [prior.bot, entry.bot], via: [prior.via, entry.via] });
+    }
+  };
+  for (const { bot, childEnv } of effectivelyArmedBots(cfg, env, { fleetLiveArmed })) {
+    const src = resolveSignerSources(bot.id, childEnv);
+    if (!src) continue;
+    const { keyName } = src;
+    const keyIds = !keyName ? [] : keyName.endsWith("_FILE") ? keyFileIdentity(String(childEnv[keyName]).trim(), bot.cwd ?? cfg.root ?? ".", statImpl) : [`env:${keyName}`];
+    for (const c of src.chains) {
+      for (const id of keyIds) claim(`key:${c.chainId}:${id}`, { bot: bot.id, via: keyName }, "KEY", c.chainId);
+      if (c.executor) claim(`exec:${c.chainId}:${c.executor}`, { bot: bot.id, via: c.executorVia }, "EXECUTOR", c.chainId);
+    }
+  }
+  return out;
+}
+
+/** Refuse (ConfigError, exit 2) before anything starts when two armed bots would share a key source or an executor on a chain. */
+export function assertArmedSignersDistinct(cfg, env = process.env, opts = {}) {
+  const hits = armedSignerCollisions(cfg, env, opts);
+  if (!hits.length) return;
+  const lines = hits.map((c) => c.kind === "KEY"
+    ? `${c.bots[0]} (${c.via[0]}) and ${c.bots[1]} (${c.via[1]}) resolve to the same key on chain ${c.chainId}`
+    : `${c.bots[0]} (${c.via[0]}) and ${c.bots[1]} (${c.via[1]}) resolve to the same executor on chain ${c.chainId} (an executor has one operator)`);
+  throw new ConfigError(
+    `SIGNER_COLLISION: ${lines.join("; ")}. Give every armed bot its own <PREFIX>_PRIVATE_KEY_FILE and its own ` +
+      `<PREFIX>_EXECUTOR_V3_ADDRESS_<chain>, or disarm one of them; nothing was started`,
+  );
+}
+
+/**
  * Validate and resolve a configuration. `input`: { root, stateRoot, paths, tunables, bots: {id: override}, only, profile, gasFloors, fleet }.
  * `fleet` (a replacement bot table with explicit `command` / `args`) is for programmatic use and tests; the --config
  * file can only set `tunables` and per-bot `enabled` / `allowLive` / `runArgs` / `onceArgs` / `heartbeatStaleMs`,
@@ -1367,7 +1482,14 @@ function stampFromJson(obj) {
   return null;
 }
 
-export function readHeartbeat(file, now, { futureToleranceMs = 5_000 } = {}) {
+/**
+ * FLEET-6: a heartbeat stamped up to this far AHEAD of the supervisor clock is clock skew (chrony stepping, a bot stamping
+ * from another clock), read as age 0; beyond it the stamp is FUTURE_DATED and fails closed (a deadman stop). Kept well under
+ * heartbeatGraceMs / heartbeatStaleMs: a frozen stamp at most this far ahead delays the deadman by at most this long.
+ */
+export const HEARTBEAT_FUTURE_TOLERANCE_MS = 15_000;
+
+export function readHeartbeat(file, now, { futureToleranceMs = HEARTBEAT_FUTURE_TOLERANCE_MS } = {}) {
   let st;
   try {
     st = fs.statSync(file);
@@ -1495,16 +1617,36 @@ const HOST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** Image / distribution default hostnames shared by many machines: as a host id they would let two hosts share one lease. */
 export const GENERIC_HOST_IDS = Object.freeze(["localhost", "localhost.localdomain", "localhost6", "ubuntu", "debian", "apex-server"]);
 
-/** This host's fleet id: APEX_FLEET_HOST_ID (the unit sets it to %H), else the hostname. Generic or empty names are refused. */
-export function fleetHostId(env = process.env) {
-  const raw = String(env.APEX_FLEET_HOST_ID ?? "").trim() || String(os.hostname() ?? "").trim();
+/** The drop-in template's placeholder (deploy/systemd/apex-mev-fleet.service.d/host-id.conf.example) and its kind: never an id. */
+const PLACEHOLDER_HOST_ID_RE = /^(?:replace[-_]?with|change[-_]?me)|placeholder/i;
+
+/**
+ * This host's fleet id: APEX_FLEET_HOST_ID, else (disarmed only) the hostname. R-081: an ARMED fleet (`requireExplicit`)
+ * needs an explicit fleet id, never the hostname: the unit's default APEX_FLEET_HOST_ID=%H IS the hostname (a cloned VM image
+ * keeps it), so an id equal to os.hostname() is refused too; set it in the drop-in
+ * deploy/systemd/apex-mev-fleet.service.d/host-id.conf.example. Generic, placeholder or empty names are always refused.
+ */
+export function fleetHostId(env = process.env, { requireExplicit = false, hostname = os.hostname() } = {}) {
+  const explicit = String(env.APEX_FLEET_HOST_ID ?? "").trim();
+  if (requireExplicit && (!explicit || explicit.toLowerCase() === String(hostname ?? "").trim().toLowerCase())) {
+    throw new LockError(
+      "an armed fleet needs an explicit APEX_FLEET_HOST_ID that is not the machine hostname (systemd %H, which a cloned image keeps): " +
+        "set this host's unique fleet id in the host-id.conf drop-in",
+      { refused: true },
+    );
+  }
+  const raw = explicit || String(os.hostname() ?? "").trim();
   if (!raw) throw new LockError("the fleet host id is empty: set APEX_FLEET_HOST_ID to this host's unique name", { refused: true });
+  if (PLACEHOLDER_HOST_ID_RE.test(raw)) throw new LockError(`APEX_FLEET_HOST_ID is still the template placeholder: set this host's unique name`, { refused: true });
   if (!HOST_ID_RE.test(raw)) throw new LockError("APEX_FLEET_HOST_ID must match " + HOST_ID_RE.source, { refused: true });
   if (GENERIC_HOST_IDS.includes(raw.toLowerCase())) {
     throw new LockError(`the fleet host id "${raw}" is a generic default shared by many machines: set APEX_FLEET_HOST_ID to this host's unique name`, { refused: true });
   }
   return raw;
 }
+
+/** A `.recovery` owner.json's nonce, or null (none written, garbage, or no string nonce). */
+const recoveryNonceOf = (owner) => (owner && typeof owner === "object" && typeof owner.nonce === "string" ? owner.nonce : null);
 
 /** Lock nonces held by live supervisors in THIS process: a lock naming our own pid is ours only if its nonce is here. */
 const HELD_LOCK_NONCES = new Set();
@@ -1840,8 +1982,8 @@ export class FleetSupervisor {
    * let two starters that both judged the old folder stale each remove "the" folder and mkdir a new one: the second
    * removal deleted the first starter's fresh folder and both replaced the dead holder's lock (two fleets on one key).
    * Here the stale folder is first renamed to a unique name (of several concurrent clearers exactly one wins the rename,
-   * the others see ENOENT), the renamed folder is removed only if it is still the very folder judged stale (same dev and
-   * inode; otherwise it is handed back), and nobody enters the critical section on the strength of a clearance. The
+   * the others see ENOENT), the renamed folder is removed only if it is still the very folder judged stale (same dev,
+   * inode, owner nonce and mtime, and still stale; otherwise it is handed back), and nobody enters the critical section on the strength of a clearance. The
    * per-tick lock check (verifyLockHeld) is the backstop for anything that still slips through.
    */
   enterRecovery(recovery) {
@@ -1879,7 +2021,7 @@ export class FleetSupervisor {
     if (owner && owner.nonce === nonce) fs.rmSync(recovery, { recursive: true, force: true });
   }
 
-  /** null while `.recovery` may belong to a live recovery; otherwise the identity (dev, ino) of the stale folder judged. */
+  /** null while `.recovery` may belong to a live recovery; otherwise the stale folder judged: (dev, ino), owner nonce (or null), mtime. */
   staleRecovery(recovery) {
     let st;
     try {
@@ -1899,7 +2041,7 @@ export class FleetSupervisor {
       /* killed before the owner was written, or garbage */
     }
     if (owner && typeof owner === "object" && this.judgeHolder(owner) !== "dead") return null;
-    return { dev: st.dev, ino: st.ino };
+    return { dev: st.dev, ino: st.ino, nonce: recoveryNonceOf(owner), mtimeMs: Number(st.mtimeMs) };
   }
 
   /** Rename the judged-stale `.recovery` away and delete it only if it is still that folder. True when it was cleared. */
@@ -1912,12 +2054,18 @@ export class FleetSupervisor {
       throw e;
     }
     let st = null;
+    let owner = null;
     try {
       st = fs.lstatSync(grave, { bigint: true });
+      owner = JSON.parse(readHead(path.join(grave, "owner.json"), 512));
     } catch {
-      /* vanished */
+      /* vanished, or no / garbage owner.json (nonce null) */
     }
-    if (st && st.dev === judged.dev && st.ino === judged.ino) {
+    // (dev, ino) alone is not identity: ext4 hands a freed inode straight to the next mkdir, so a third start's fresh
+    // .recovery can carry the judged folder's inode. Also require the judged owner nonce (or its absence) and that it is
+    // still stale by its own mtime; anything else is a successor's folder and goes back.
+    const sameFolder = st && st.dev === judged.dev && st.ino === judged.ino && recoveryNonceOf(owner) === (judged.nonce ?? null);
+    if (sameFolder && Number(st.mtimeMs) === judged.mtimeMs && Date.now() - judged.mtimeMs > RECOVERY_STALE_MS) {
       fs.rmSync(grave, { recursive: true, force: true });
       this.emit("LOCK_RECOVERY_STALE_CLEARED", { stale_after_ms: RECOVERY_STALE_MS });
       return true;
@@ -2120,7 +2268,7 @@ export class FleetSupervisor {
    */
   checkLease() {
     if (!this.paths.ownerLease) return null;
-    const hostId = fleetHostId(this.env);
+    const hostId = fleetHostId(this.env, { requireExplicit: this.botsArmed === true });
     const held = this.readLease();
     if (!held) return null;
     if (held.host_id !== hostId) {
@@ -2146,7 +2294,7 @@ export class FleetSupervisor {
     const now = this.clock();
     const lease = {
       schema: "apex.fleet_owner.v1",
-      host_id: fleetHostId(this.env),
+      host_id: fleetHostId(this.env, { requireExplicit: this.botsArmed === true }),
       boot_id: bootId(),
       pid: process.pid,
       pid_ns: pidNamespace(),
@@ -2220,6 +2368,10 @@ export class FleetSupervisor {
     if (this.state !== "INIT") throw new Error("supervisor already started");
     this.mode = mode;
     if (mode === "once") this.fleetLiveArmed = false;
+    // N-011 / R-122: before the lock, the lease or any child: two armed bots on one key or one executor per chain refuse
+    if (mode === "run") assertArmedSignersDistinct(this.cfg, this.env, { fleetLiveArmed: this.fleetLiveArmed });
+    // R-081: with any bot armed the lease needs an explicit fleet host id, never the hostname (checkLease / acquireLease)
+    this.botsArmed = this.fleetLiveArmed && effectivelyArmedBots(this.cfg, this.env, { fleetLiveArmed: true }).length > 0;
     this.acquireLock();
     this.startedMs = this.clock();
     this.state = "RUNNING";
@@ -3550,6 +3702,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     for (const bot of cfg.bots) {
       if (bot.enabled && bot.deployed) buildChildEnv(env, bot);
     }
+    if (args.mode === "run") assertArmedSignersDistinct(cfg, env);
   } catch (e) {
     stderr(`config error: ${scrubSecrets(e && e.message)}\n`);
     return EXIT.USAGE;
@@ -3633,7 +3786,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       }
     }
     // exit 2 (not restarted by systemd) only for a deliberate refusal; a lock I/O error or a recovery in progress is 1
-    const refused = e instanceof LockError && e.refused;
+    const refused = (e instanceof LockError && e.refused) || e instanceof ConfigError;
     stderr(`${refused ? "refused" : "fatal"}: ${scrubSecrets(e && e.message)}\n`);
     sup.killAllNow();
     return refused ? EXIT.USAGE : EXIT.FAILED;
