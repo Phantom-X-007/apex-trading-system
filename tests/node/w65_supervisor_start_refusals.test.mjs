@@ -313,7 +313,7 @@ describe("FLEET-6: clock skew of a few seconds is not a deadman kill", () => {
   test("a healthy bot stamping its heartbeat 10 s ahead is never stopped by the deadman", async (ctx) => {
     const root = mkTmp();
     const tun = fleet.resolveConfig({ root, fleet: [{ id: "univ4_fluid_bot", label: "u", command: process.execPath, args: ["-e", childScript(10_000), path.join(root, "m")], statusFile: "keeper_status.json", liveArmedKey: "UNIV4_FLUID_LIVE_ARMED" }],
-      tunables: { ...FAST, heartbeatGraceMs: 100, heartbeatStaleMs: 400 } });
+      tunables: { ...FAST, heartbeatGraceMs: 100, heartbeatStaleMs: 30_000 } }); // tolerance min(15 s, 30 s / 2) covers 10 s
     const s = makeSup(ctx, tun, cleanEnv({ APEX_FLEET_HOST_ID: "w65-fleet-host" }));
     s.start();
     await sleep(2_000);
