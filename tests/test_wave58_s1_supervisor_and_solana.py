@@ -1,5 +1,6 @@
 """Wave 58 Stage 1 regression coverage for DR report provenance and launch defaults."""
 
+import copy
 import hashlib
 import json
 from decimal import Decimal
@@ -9,6 +10,16 @@ import pytest
 from apex import dr_drill_verifier as drills
 from apex import tuesday_golive_preflight as preflight
 from apex import zero_capital_orchestrator as orchestrator
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _dr_behaviour_drills_once():
+    """R-043: every DR snapshot carries the five behaviour drills, which run the real mainnet loop and carry runner (~5 s). They run
+    once, for real, per module here; each snapshot this module builds reuses that report."""
+    report = drills.behaviour.run_behaviour_drills()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(drills.behaviour, "run_behaviour_drills", lambda root=None: copy.deepcopy(report))
+        yield
 
 
 @pytest.mark.parametrize("extra", [{}, {"provenance": "live", "is_sample": False, "fixture": False}])

@@ -91,7 +91,7 @@ DEFAULT_DR_DRILL_MAX_AGE_MS: int = 24 * 3_600 * 1000    # 24 hours
 DEFAULT_FUTURE_TOLERANCE_MS: int = 60 * 1000            # 60 seconds
 
 # Pure-stdlib DR drill verifier constants (mirrors apex/dr_drill_verifier.py without importing apex.*)
-DR_DRILL_SCHEMA: str = "apex.dr_drill.v1"
+DR_DRILL_SCHEMA: str = "apex.dr_drill.v2"
 DR_DRILL_SAMPLE_NOW_MS: int = 1_796_083_200_000
 DR_DRILL_IDS: tuple[str, ...] = (
     "DR1_MEV_STOLEN_OPERATOR_KEY",
@@ -104,6 +104,17 @@ DR_DRILL_IDS: tuple[str, ...] = (
     "DR8_THREE_PLANE_ISOLATION_BOUNDARY",
     "DR9_MEV_CORRUPT_BREAKER_STATE",
 )
+# R-043: DR1-DR9 score typed configuration (CONFIG_SCORED); these five run the real mainnet loop and carry runner on mocked venues.
+DR_CONFIG_SCORED: str = "CONFIG_SCORED"
+DR_BEHAVIOUR_EXERCISED: str = "BEHAVIOUR_EXERCISED"
+DR_BEHAVIOUR_IDS: tuple[str, ...] = (
+    "E03_FLATTEN_KEEPS_STOPS_AND_CLOSES_ON_A_FULL_DISK",
+    "E04_SELF_DISARM_KEEPS_STOPS_WITH_POSITIONS_OPEN",
+    "M1_HALT_AND_PHONE_GLOBAL_HALT_KEEP_THE_LIMITS",
+    "R6_CARRY_JOURNAL_FULL_DISK_AND_LOCK_TAKEOVER",
+    "R7_CARRY_RESTART_AFTER_BOOT_DRIFT_HOLDS",
+)
+DR_CODE_UNPINNED: str = "CODE_UNDER_TEST_UNPINNED"
 _DR_SNAPSHOT_FIELDS: frozenset[str] = frozenset({
     "schema",
     "paper_shadow_only",
@@ -115,6 +126,10 @@ _DR_SNAPSHOT_FIELDS: frozenset[str] = frozenset({
     "all_drills_passed",
     "failed_drills",
     "drills",
+    "behaviour_drill_count",
+    "behaviour_passed_count",
+    "behaviour_drills",
+    "code_under_test",
     "content_sha256",
 })
 
@@ -893,7 +908,29 @@ def _dr_no_address(value: object) -> bool:
 _DR_PROVENANCE_FIELDS = frozenset({"provenance", "is_sample", "fixture"})
 # The built-in CLI sample carries no source metadata and allows --now-ms overrides.
 # Its drill outcomes are invariant to that clock and independently identify the sample.
-_DR_BUILTIN_SAMPLE_DRILLS_SHA256 = "71e3c0b5dea3b0f139a9bdf1adc82ed33f5365647b788fa1e720c7f611bfffd5"
+_DR_BUILTIN_SAMPLE_DRILLS_SHA256 = "4c4d0d29a44f44b5c90688ac49013dde0fdf23d51869a6dfd89920b91c07c719"   # v2: the drills carry their evidence label
+
+
+def _dr_drill_consistent(d: object, drill_id: str, evidence: str) -> bool:
+    """Mirror of dr_drill_verifier._drill_consistent: its id and evidence label, PASS exactly when it has checks and all are ok."""
+    if not isinstance(d, Mapping) or d.get("drill_id") != drill_id or d.get("evidence") != evidence:
+        return False
+    checks = d.get("checks")
+    if type(checks) is not list or not all(isinstance(c, Mapping) and type(c.get("ok")) is bool for c in checks):
+        return False
+    passed = bool(checks) and all(c["ok"] for c in checks)
+    return d.get("passed") is passed and d.get("status") == ("PASS" if passed else "FAIL")
+
+
+def _dr_code_ok(code: object) -> bool:
+    """Mirror of dr_drill_verifier._code_ok: the commit (40 hex or "unknown"), a dirty flag, and a SHA-256 (or null) per drilled file."""
+    if not isinstance(code, Mapping) or set(code) != {"commit", "dirty", "files"} or type(code["dirty"]) is not bool:
+        return False
+    commit, files = code["commit"], code["files"]
+    if not (commit == "unknown" or (type(commit) is str and re.fullmatch(r"[0-9a-f]{40}", commit))):
+        return False
+    return type(files) is dict and bool(files) and all(
+        type(k) is str and (v is None or (type(v) is str and _SHA256_HEX_RE.fullmatch(v) is not None)) for k, v in files.items())
 
 
 def _verify_dr_drill_snapshot_pure(snapshot: object) -> bool:
@@ -912,15 +949,27 @@ def _verify_dr_drill_snapshot_pure(snapshot: object) -> bool:
             or not _dr_no_address(payload)
         ):
             return False
-        drills = payload["drills"]
-        if type(drills) is not list or [d.get("drill_id") for d in drills if isinstance(d, Mapping)] != list(DR_DRILL_IDS):
+        drills, exercised, code = payload["drills"], payload["behaviour_drills"], payload["code_under_test"]
+        if (
+            type(drills) is not list
+            or len(drills) != len(DR_DRILL_IDS)
+            or not all(_dr_drill_consistent(d, i, DR_CONFIG_SCORED) for d, i in zip(drills, DR_DRILL_IDS))
+            or type(exercised) is not list
+            or len(exercised) != len(DR_BEHAVIOUR_IDS)
+            or not all(_dr_drill_consistent(d, i, DR_BEHAVIOUR_EXERCISED) for d, i in zip(exercised, DR_BEHAVIOUR_IDS))
+            or not _dr_code_ok(code)
+        ):
             return False
-        failed = [d["drill_id"] for d in drills if d.get("passed") is not True or d.get("status") != "PASS"]
+        config_failed = [d["drill_id"] for d in drills if not d["passed"]]
+        failed = (config_failed + [d["drill_id"] for d in exercised if not d["passed"]]
+                  + ([DR_CODE_UNPINNED] if code["commit"] == "unknown" else []))
         if (
             payload["failed_drills"] != failed
             or payload["all_drills_passed"] is not (not failed)
             or payload["drill_count"] != len(DR_DRILL_IDS)
-            or payload["passed_count"] != len(drills) - len(failed)
+            or payload["passed_count"] != len(drills) - len(config_failed)
+            or payload["behaviour_drill_count"] != len(DR_BEHAVIOUR_IDS)
+            or payload["behaviour_passed_count"] != sum(1 for d in exercised if d["passed"])
         ):
             return False
         recomputed = hashlib.sha256(_canonical_json(payload)).hexdigest()
@@ -943,6 +992,10 @@ def _evaluate_dr_drill_file(
         "is_sample": False,
         "drill_count": 0,
         "passed_count": 0,
+        "behaviour_drill_count": 0,
+        "behaviour_passed_count": 0,
+        "code_commit": None,
+        "code_dirty": None,
         "all_drills_passed": False,
         "age_h": None,
         "ok": False,
@@ -957,10 +1010,14 @@ def _evaluate_dr_drill_file(
     if err is not None or not isinstance(data, dict):
         return False, f"state/dr_drill.json {err or 'is not a JSON object'}", summary
     if not _verify_dr_drill_snapshot_pure(data):
-        return False, "state/dr_drill.json failed schema, 9-drill, address-safety, or SHA-256 verification", summary
+        return False, "state/dr_drill.json failed schema, 9+5-drill, evidence-label, address-safety, or SHA-256 verification", summary
     summary["verified"] = True
     summary["drill_count"] = int(data["drill_count"])
     summary["passed_count"] = int(data["passed_count"])
+    summary["behaviour_drill_count"] = int(data["behaviour_drill_count"])
+    summary["behaviour_passed_count"] = int(data["behaviour_passed_count"])
+    summary["code_commit"] = str(data["code_under_test"]["commit"])
+    summary["code_dirty"] = bool(data["code_under_test"]["dirty"])
     summary["all_drills_passed"] = bool(data["all_drills_passed"])
 
     snap_now = data.get("now_ms")
@@ -989,16 +1046,19 @@ def _evaluate_dr_drill_file(
         )
     summary["fresh"] = True
     if summary["drill_count"] != len(DR_DRILL_IDS) or not summary["all_drills_passed"]:
-        failed = [sanitize_text(str(x), max_len=48) for x in (data.get("failed_drills") or [])[:9]]
+        failed = [sanitize_text(str(x), max_len=56) for x in (data.get("failed_drills") or [])[:15]]
         return (
             False,
-            f"DR drills incomplete/failed ({summary['passed_count']}/{len(DR_DRILL_IDS)} passed; failed={','.join(failed) or 'unknown'})",
+            f"DR drills incomplete/failed ({summary['passed_count']}/{len(DR_DRILL_IDS)} config scored, "
+            f"{summary['behaviour_passed_count']}/{len(DR_BEHAVIOUR_IDS)} behaviour exercised; failed={','.join(failed) or 'unknown'})",
             summary,
         )
     summary["ok"] = True
     return (
         True,
-        f"All {summary['passed_count']}/{len(DR_DRILL_IDS)} DR drills verified ({summary['age_h']}h old, live fixture)",
+        f"{summary['passed_count']}/{len(DR_DRILL_IDS)} DR drills config scored (typed values) and "
+        f"{summary['behaviour_passed_count']}/{len(DR_BEHAVIOUR_IDS)} behaviour drills exercised the code at "
+        f"{summary['code_commit'][:12]}{' (dirty)' if summary['code_dirty'] else ''} ({summary['age_h']}h old, live fixture)",
         summary,
     )
 
@@ -2330,7 +2390,7 @@ def evaluate_live_account_track(
 
             sys_failed: list[str] = []
             owner_failed: list[str] = []
-            if not isinstance(items_raw, list):
+            if not isinstance(items_raw, list) or not items_raw:     # R-043: an empty item list means no check ran, never ready
                 sys_failed.append("items_missing")
             else:
                 for key, item in sorted(ready_items_by_key.items()):

@@ -22,6 +22,14 @@ checks. Nothing is read from the network, a key store or the live state director
                                      the corrupt file as evidence, and block all sends until the operator repairs or removes it
 
 A drill whose fixture is missing, malformed, stale (older than 24 h of the explicit now_ms) or from the future FAILS: nothing is assumed.
+A drill that produces no checks FAILS, and an empty list where a drill needs observations (DR8's observed payload keys) is invalid.
+
+What these nine prove (R-043, audit 2026-12-05 ARM-3): they are CONFIG_SCORED, arithmetic on the values typed into the fixtures. They
+passed 9/9 on a copy with apex/live/mainnet.py deleted, so they are labelled as such in every result and never read as a passed
+rehearsal of the code. The snapshot also carries five BEHAVIOUR_EXERCISED drills (apex/dr_drill_behaviour.py: E03, E04, M1, R6, R7),
+which import the real mainnet loop and carry runner and drive them end to end against mocked venues, and the code under test (git
+commit, dirty flag, SHA-256 of every drilled file). all_drills_passed needs all fourteen to pass and a known commit; a behaviour drill
+whose module is missing or fails to import FAILS.
 Switch and limit values are the operator's configured ones (from state/mainnet/config.json and apex/live/oms_switches.py); the ceilings
 they are held to are this module's constants, copied from mev_bot/README_DEPLOY.md, mev_bot/env.example, mev_bot/keeper_engine.mjs (v2.2),
 apex/live/oms_switches.py and apex/live/mainnet.py. Floats are refused in fixtures: money and ratios are Decimal, int or decimal strings.
@@ -41,9 +49,15 @@ from decimal import Context, Decimal, InvalidOperation, ROUND_DOWN, ROUND_UP, lo
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from apex import dr_drill_behaviour as behaviour
+
 PAPER_SHADOW_ONLY = True
 LIVE_ORDER_CAPABLE = False
-SCHEMA = "apex.dr_drill.v1"
+SCHEMA = "apex.dr_drill.v2"           # v2 (R-043): evidence labels, behaviour drills and the code under test
+CONFIG_SCORED = behaviour.CONFIG_SCORED
+BEHAVIOUR_EXERCISED = behaviour.BEHAVIOUR_EXERCISED
+BEHAVIOUR_IDS = behaviour.BEHAVIOUR_IDS
+CODE_UNPINNED = "CODE_UNDER_TEST_UNPINNED"
 LAUNCH_DATE = "2026-12-01"
 
 DR1 = "DR1_MEV_STOLEN_OPERATOR_KEY"
@@ -655,7 +669,7 @@ def _dr7(r: _Reader) -> tuple[list[dict], dict]:
 def _dr8(r: _Reader) -> tuple[list[dict], dict]:
     unified, builder = r.address("apex_unified_address"), r.address("intafaced_builder_address")
     unified_mode, builder_mode = r.text("apex_account_mode"), r.text("intafaced_account_mode")
-    keys = r.strings("observed_payload_keys", allow_empty=True)
+    keys = r.strings("observed_payload_keys")             # an empty observation proves nothing (R-043): invalid, never a pass
     passed, total, violations = r.integer("audit_passed", 0, 1000), r.integer("audit_total", 0, 1000), r.integer("audit_violations", 0, 10**6)
     r.finish()
     flagged = sorted({key for key in keys if any(part in re.sub(r"[^a-z]", "", key.lower()) for part in _FORBIDDEN_FIELD_PARTS)})
@@ -817,7 +831,7 @@ _DRILLS: dict[str, Callable[[_Reader], tuple[list[dict], dict]]] = {
 
 # ---- evaluation --------------------------------------------------------------------------------------------------------------------
 def _failure(drill_id: str, code: str, detail: str) -> dict:
-    return {"drill_id": drill_id, "status": "FAIL", "passed": False, "checks": [], "metrics": {},
+    return {"drill_id": drill_id, "evidence": CONFIG_SCORED, "status": "FAIL", "passed": False, "checks": [], "metrics": {},
             "reasons": [code], "detail": _mask(detail)[:160]}
 
 
@@ -857,8 +871,10 @@ def evaluate_drill(drill_id: str, fixture: object, *, now_ms: int) -> dict:
             return _failure(drill_id, exc.code, exc.detail)
         except ArithmeticError:
             return _failure(drill_id, "FIXTURE_INVALID", "fixture arithmetic out of range")
+        if not checks:                                   # a drill that checked nothing has not passed (R-043)
+            return _failure(drill_id, "NO_CHECKS", "the drill produced no checks")
         failed = [c["check"] for c in checks if not c["ok"]]
-        return _jsonable({"drill_id": drill_id, "status": "FAIL" if failed else "PASS", "passed": not failed,
+        return _jsonable({"drill_id": drill_id, "evidence": CONFIG_SCORED, "status": "FAIL" if failed else "PASS", "passed": not failed,
                           "checks": checks, "metrics": metrics, "reasons": failed, "detail": ""})
 
 
@@ -878,22 +894,66 @@ def _canonical_json(payload: object) -> bytes:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
 
 
-def build_dr_drill_snapshot(fixtures: Mapping[str, object], *, now_ms: int) -> dict:
-    """Run every drill and return the canonical, SHA-256 stamped snapshot."""
+def _drill_consistent(d: object, drill_id: str, evidence: str) -> bool:
+    """One drill result is its own id and evidence label, PASS exactly when it has checks and every one is ok."""
+    if not isinstance(d, Mapping) or d.get("drill_id") != drill_id or d.get("evidence") != evidence:
+        return False
+    checks = d.get("checks")
+    if type(checks) is not list or not all(isinstance(c, Mapping) and type(c.get("ok")) is bool for c in checks):
+        return False
+    passed = bool(checks) and all(c["ok"] for c in checks)
+    return d.get("passed") is passed and d.get("status") == ("PASS" if passed else "FAIL")
+
+
+def _code_ok(code: object) -> bool:
+    if not isinstance(code, Mapping) or set(code) != {"commit", "dirty", "files"} or type(code["dirty"]) is not bool:
+        return False
+    commit, files = code["commit"], code["files"]
+    if not (commit == "unknown" or (type(commit) is str and re.fullmatch(r"[0-9a-f]{40}", commit))):
+        return False
+    return type(files) is dict and bool(files) and all(
+        type(k) is str and (v is None or (type(v) is str and _SHA256.fullmatch(v))) for k, v in files.items())
+
+
+def _behaviour_section(report: object) -> tuple[list[dict], dict]:
+    """A behaviour report (dr_drill_behaviour.run_behaviour_drills) checked for shape: the five drills in order, each labelled
+    BEHAVIOUR_EXERCISED and self-consistent, and the code under test. Anything else is a ValueError, never a pass."""
+    if not isinstance(report, Mapping) or set(report) != {"code_under_test", "drills"}:
+        raise ValueError("behaviour report must hold code_under_test and drills")
+    drills = report["drills"]
+    if type(drills) is not list or len(drills) != len(BEHAVIOUR_IDS) or not all(
+            _drill_consistent(d, i, BEHAVIOUR_EXERCISED) for d, i in zip(drills, BEHAVIOUR_IDS)):
+        raise ValueError("behaviour report must hold the five behaviour drills in order, each consistent")
+    if not _code_ok(report["code_under_test"]):
+        raise ValueError("behaviour report has no valid code_under_test")
+    return json.loads(_canonical_json(drills)), json.loads(_canonical_json(report["code_under_test"]))
+
+
+def build_dr_drill_snapshot(fixtures: Mapping[str, object], *, now_ms: int, behaviour_report: object = None) -> dict:
+    """Score the nine config drills, run the five behaviour drills against this checkout (or take a report run_behaviour_drills made),
+    and return the canonical, SHA-256 stamped snapshot."""
     drills = run_drills(fixtures, now_ms=now_ms)
-    failed = [d["drill_id"] for d in drills if not d["passed"]]
+    report = behaviour.run_behaviour_drills() if behaviour_report is None else behaviour_report
+    exercised, code = _behaviour_section(report)
+    failed = [d["drill_id"] for d in drills + exercised if not d["passed"]]
+    if code["commit"] == "unknown":
+        failed.append(CODE_UNPINNED)
+    config_failed = [d for d in drills if not d["passed"]]
     payload = {
         "schema": SCHEMA, "paper_shadow_only": PAPER_SHADOW_ONLY, "live_order_capable": LIVE_ORDER_CAPABLE,
         "launch_date": LAUNCH_DATE, "now_ms": now_ms, "drill_count": len(drills),
-        "passed_count": len(drills) - len(failed), "all_drills_passed": not failed, "failed_drills": failed,
-        "drills": drills,
+        "passed_count": len(drills) - len(config_failed), "all_drills_passed": not failed, "failed_drills": failed,
+        "drills": drills, "behaviour_drill_count": len(exercised),
+        "behaviour_passed_count": sum(1 for d in exercised if d["passed"]), "behaviour_drills": exercised,
+        "code_under_test": code,
     }
     canonical = _canonical_json(payload)
     return json.loads(canonical) | {"content_sha256": hashlib.sha256(canonical).hexdigest()}
 
 
 _SNAPSHOT_FIELDS = {"schema", "paper_shadow_only", "live_order_capable", "launch_date", "now_ms", "drill_count",
-                    "passed_count", "all_drills_passed", "failed_drills", "drills", "content_sha256"}
+                    "passed_count", "all_drills_passed", "failed_drills", "drills", "behaviour_drill_count",
+                    "behaviour_passed_count", "behaviour_drills", "code_under_test", "content_sha256"}
 
 
 def _no_address(value: object) -> bool:
@@ -918,12 +978,19 @@ def verify_dr_drill_snapshot(snapshot: object) -> bool:
         if (payload["schema"] != SCHEMA or payload["paper_shadow_only"] is not True
                 or payload["live_order_capable"] is not False or not _no_address(payload)):
             return False
-        drills = payload["drills"]
-        if type(drills) is not list or [d.get("drill_id") for d in drills if isinstance(d, Mapping)] != list(DRILL_IDS):
+        drills, exercised, code = payload["drills"], payload["behaviour_drills"], payload["code_under_test"]
+        if (type(drills) is not list or len(drills) != len(DRILL_IDS)
+                or not all(_drill_consistent(d, i, CONFIG_SCORED) for d, i in zip(drills, DRILL_IDS))):
             return False
-        failed = [d["drill_id"] for d in drills if d.get("passed") is not True or d.get("status") != "PASS"]
+        if (type(exercised) is not list or len(exercised) != len(BEHAVIOUR_IDS)
+                or not all(_drill_consistent(d, i, BEHAVIOUR_EXERCISED) for d, i in zip(exercised, BEHAVIOUR_IDS)) or not _code_ok(code)):
+            return False
+        config_failed = [d["drill_id"] for d in drills if not d["passed"]]
+        failed = config_failed + [d["drill_id"] for d in exercised if not d["passed"]] + ([CODE_UNPINNED] if code["commit"] == "unknown" else [])
         if (payload["failed_drills"] != failed or payload["all_drills_passed"] is not (not failed)
-                or payload["drill_count"] != len(drills) or payload["passed_count"] != len(drills) - len(failed)):
+                or payload["drill_count"] != len(drills) or payload["passed_count"] != len(drills) - len(config_failed)
+                or payload["behaviour_drill_count"] != len(exercised)
+                or payload["behaviour_passed_count"] != sum(1 for d in exercised if d["passed"])):
             return False
         return hmac.compare_digest(claimed, hashlib.sha256(_canonical_json(payload)).hexdigest())
     except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
@@ -1017,6 +1084,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     fixtures = sample_fixtures(args.now_ms) if args.offline_sample else json.loads(args.fixtures.read_text(encoding="utf-8"))
     snapshot = build_dr_drill_snapshot(fixtures, now_ms=args.now_ms)
     _write_snapshot(args.out, snapshot)
+    code = snapshot["code_under_test"]
+    print(f"DR drills: {snapshot['passed_count']}/{snapshot['drill_count']} config scored (typed values, not a run of the code); "
+          f"{snapshot['behaviour_passed_count']}/{snapshot['behaviour_drill_count']} behaviour exercised against commit "
+          f"{code['commit'][:12]}{' (dirty)' if code['dirty'] else ''}; failed: {', '.join(snapshot['failed_drills']) or 'none'}")
     return 0 if snapshot["all_drills_passed"] else 2
 
 

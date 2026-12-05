@@ -23,6 +23,16 @@ SAMPLE_BYTECODE = "0x608060405234801561001057600080fd5b50"
 SAMPLE_BYTECODE_SHA = hashlib.sha256(SAMPLE_BYTECODE.encode("utf-8")).hexdigest()
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _dr_behaviour_drills_once():
+    """R-043: every DR snapshot carries the five behaviour drills, which run the real mainnet loop and carry runner (~5 s). They run
+    once, for real, per module here; each snapshot this module builds reuses that report."""
+    report = ddv.behaviour.run_behaviour_drills()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(ddv.behaviour, "run_behaviour_drills", lambda root=None: copy.deepcopy(report))
+        yield
+
+
 def _sha256_lf(text: str) -> str:
     return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8")).hexdigest()
 
@@ -1296,3 +1306,67 @@ def test_mainnet_armed_honestly_flags_absent_empty_and_non_empty(tmp_path: Path)
     assert snap_absent["track2_funded_mainnet"]["flags"]["armed_non_empty"] is False
     assert snap_absent["tracks"]["tuesday_funded_hl_strategies"]["mainnet_armed_non_empty"] is False
     assert _gate_map(snap_absent["track2_funded_mainnet"])["mainnet_armed"]["category"] == tgp.CATEGORY_OWNER_ACTION
+
+
+# ===========================================================================
+# R-043 (audit 2026-12-05, ARM-3): empty readiness, config-scored vs behaviour-exercised DR drills
+# ===========================================================================
+
+def test_mainnet_readiness_with_an_empty_item_list_is_a_system_blocker(tmp_path: Path):
+    """The audit's probe wrote {"ready": true, "items": []} by hand and the gate read it as green: no check ran, so it is never ready."""
+    root = _build_full_go_repo(tmp_path)
+    rpath = root / "state" / "mainnet" / "readiness.json"
+    rdoc = json.loads(rpath.read_text(encoding="utf-8"))
+    rdoc["items"], rdoc["ready"] = [], True
+    _write_json(rpath, rdoc)
+    gate = _gate_map(tgp.evaluate_live_account_track(root, now_ms=BASE_NOW_MS))["mainnet_readiness"]
+    assert gate["category"] == tgp.CATEGORY_SYSTEM_BLOCKER and gate["ok"] is False
+
+
+def _reseal_dr(snap: dict) -> dict:
+    body = {k: v for k, v in snap.items() if k != "content_sha256"}
+    snap["content_sha256"] = hashlib.sha256(tgp._canonical_json(body)).hexdigest()
+    return snap
+
+
+def test_dr_gate_names_config_scored_and_behaviour_exercised_with_the_commit(tmp_path: Path):
+    root = _build_full_go_repo(tmp_path)
+    ok, detail, summary = tgp._evaluate_dr_drill_file(root / "state" / "dr_drill.json", now_ms=BASE_NOW_MS)
+    snap = json.loads((root / "state" / "dr_drill.json").read_text(encoding="utf-8"))
+    assert ok and summary["behaviour_passed_count"] == 5 and summary["code_commit"] == snap["code_under_test"]["commit"]
+    assert "config scored" in detail and "behaviour drills exercised the code at " + snap["code_under_test"]["commit"][:12] in detail
+
+
+@pytest.mark.parametrize("break_it", ["behaviour_failed", "behaviour_missing", "empty_checks", "v1_schema", "commit_unknown"])
+def test_dr_gate_refuses_a_snapshot_without_passed_behaviour_drills(tmp_path: Path, break_it: str):
+    root = _build_full_go_repo(tmp_path)
+    path = root / "state" / "dr_drill.json"
+    snap = json.loads(path.read_text(encoding="utf-8"))
+    if break_it == "behaviour_failed":                      # honest: a module missing, sealed as such
+        d = snap["behaviour_drills"][0]
+        d.update({"status": "FAIL", "passed": False, "checks": [], "reasons": ["MODULE_MISSING"]})
+        snap["failed_drills"], snap["all_drills_passed"], snap["behaviour_passed_count"] = [d["drill_id"]], False, 4
+    elif break_it == "behaviour_missing":                   # a v1-shaped snapshot: the nine config drills only
+        for key in ("behaviour_drills", "behaviour_drill_count", "behaviour_passed_count", "code_under_test"):
+            snap.pop(key)
+    elif break_it == "empty_checks":                        # a hand-written PASS with nothing checked
+        snap["drills"][0]["checks"] = []
+    elif break_it == "v1_schema":
+        snap["schema"] = "apex.dr_drill.v1"
+    else:
+        snap["code_under_test"]["commit"] = "unknown"
+        snap["failed_drills"], snap["all_drills_passed"] = [tgp.DR_CODE_UNPINNED], False
+    _write_json(path, _reseal_dr(snap))
+    ok, detail, summary = tgp._evaluate_dr_drill_file(path, now_ms=BASE_NOW_MS)
+    assert not ok
+    if break_it in ("behaviour_failed", "commit_unknown"):
+        assert summary["verified"] and ("E03_" in detail or tgp.DR_CODE_UNPINNED in detail)
+    else:
+        assert not summary["verified"]
+
+
+def test_dr_mirror_constants_match_the_verifier():
+    assert tgp.DR_DRILL_SCHEMA == ddv.SCHEMA and tgp.DR_DRILL_IDS == ddv.DRILL_IDS and tgp.DR_BEHAVIOUR_IDS == ddv.BEHAVIOUR_IDS
+    assert (tgp.DR_CONFIG_SCORED, tgp.DR_BEHAVIOUR_EXERCISED, tgp.DR_CODE_UNPINNED) == (
+        ddv.CONFIG_SCORED, ddv.BEHAVIOUR_EXERCISED, ddv.CODE_UNPINNED)
+    assert tgp._DR_SNAPSHOT_FIELDS == frozenset(ddv._SNAPSHOT_FIELDS)
