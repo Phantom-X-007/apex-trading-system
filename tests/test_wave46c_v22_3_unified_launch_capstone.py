@@ -175,17 +175,17 @@ def manifest_base(capstone, tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 # ------------------------------------------------------------------------------------------ 1. lockstep version
 def test_lockstep_v22_3_0_across_version_shell_modules_banner_auditor_and_data():
-    assert V.VERSION == "26.6.0" and V.SHELL == "apex-shell-v26-6"
+    assert V.VERSION == "26.7.0" and V.SHELL == "apex-shell-v26-7"
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v26-6";' in sw and "apex-shell-v22-2" not in sw
+    assert 'const SHELL = "apex-shell-v26-7";' in sw and "apex-shell-v22-2" not in sw
     for name in ("intel_workbench.js", "edition_studio.js", "alert_triage.js"):
-        assert 'const VERSION = "26.6.0";' in (V2 / name).read_text(encoding="utf-8"), name
-    assert 'version: "26.6.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
-    assert "v26.6.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
+        assert 'const VERSION = "26.7.0";' in (V2 / name).read_text(encoding="utf-8"), name
+    assert 'version: "26.7.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert "v26.7.0" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
     src = Path(RLM.__file__).read_text(encoding="utf-8")
-    assert RLM.CONTROL_CENTER_VERSION == "26.6.0" and "(51 stages)" in src and "Wave 46-C" in src
-    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.6.0" and EVGA.CAPSTONE_WAVE == "46-C"
-    assert D.FRONTIER_ENGINES_V22_1_VERSION == "26.6.0" and D.WAVE43_46_SNAPSHOTS_SCHEMA == "apex.wave43_46_snapshots_v22_3.v1"
+    assert RLM.CONTROL_CENTER_VERSION == "26.7.0" and "(51 stages)" in src and "Wave 46-C" in src
+    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.7.0" and EVGA.CAPSTONE_WAVE == "46-C"
+    assert D.FRONTIER_ENGINES_V22_1_VERSION == "26.7.0" and D.WAVE43_46_SNAPSHOTS_SCHEMA == "apex.wave43_46_snapshots_v22_3.v1"
     for path in (ROOT / "apex" / "app" / "version.py", STATIC / "sw.js"):
         text = path.read_text(encoding="utf-8")
         assert "22.2.0" not in text and "apex-shell-v22-2" not in text, path.name
@@ -228,7 +228,7 @@ def test_stage_table_44_to_51_is_lazy_and_ordered_before_the_ledger_reseal_and_t
 def test_offline_refresh_runs_51_of_51_with_zero_network_and_every_new_seal_valid(capstone):
     state, rep = capstone["state"], capstone["report"]
     assert capstone["transport_calls"] == []
-    assert rep["stages_completed"] == rep["stages_total"] == 51 and rep["control_center_version"] == "26.6.0"
+    assert rep["stages_completed"] == rep["stages_total"] == 51 and rep["control_center_version"] == "26.7.0"
     assert {k: v for k, v in rep["isolated_errors"].items() if v != "BENCH_SKIPPED"} == {}
     assert rep["paper_shadow_only"] is True and rep["live_order_capable"] is False and not (state / "mainnet" / "ARMED").exists()
     w = rep["wave43_46_snapshots_v22_3"]
@@ -464,7 +464,7 @@ def test_write_atomic_retries_transient_windows_reader_contention(tmp_path, monk
 def test_gap_audit_22_3_0_46c_credits_wave43_46_seals_only_for_what_they_prove(capstone, tmp_path):
     state = capstone["state"]
     gap = _load(state / "estate_verticals_gap_audit.json")
-    assert EVGA.verify_snapshot_integrity(gap) and gap["target_control_center_version"] == "26.6.0" and gap["capstone_wave"] == "46-C"
+    assert EVGA.verify_snapshot_integrity(gap) and gap["target_control_center_version"] == "26.7.0" and gap["capstone_wave"] == "46-C"
     s = gap["summary"]
     assert s["wave43_46_snapshots_total"] == 8 and s["wave43_46_snapshots_sealed"] == 7 and s["wave43_46_snapshots_credited"] == 1
     assert s["wave43_46_real_data_recorded_failures"] == 0
@@ -515,8 +515,8 @@ def test_gap_audit_22_3_0_46c_credits_wave43_46_seals_only_for_what_they_prove(c
 def test_wave43_46_block_is_verified_viewer_safe_cached_and_fail_closed(capstone, tmp_path, monkeypatch):
     fe = D.frontier_wave40_41_engines_summary(capstone["state"])
     out = fe["wave43_46_snapshots"]
-    assert fe["version"] == "26.6.0" and fe["engines_verified"] == fe["engines_total"] == 13
-    assert out["schema"] == "apex.wave43_46_snapshots_v22_3.v1" and out["version"] == "26.6.0" and out["available"] is True
+    assert fe["version"] == "26.7.0" and fe["engines_verified"] == fe["engines_total"] == 13
+    assert out["schema"] == "apex.wave43_46_snapshots_v22_3.v1" and out["version"] == "26.7.0" and out["available"] is True
     assert out["snapshots_total"] == 8 and out["snapshots_verified"] == 7 and out["snapshots_not_built"] == 1 and out["snapshots_tampered"] == 0
     assert out["synthetic_plumbing_labs"] == 5 and out["real_data_labs"] == 0 and out["live_order_count"] == 0
     assert out["paper_shadow_only"] is True and out["live_order_capable"] is False
@@ -692,7 +692,7 @@ const tampered = JSON.parse(JSON.stringify(gm)); tampered.live_launch_hub.tomorr
 out.tampered = A.launchManifestOf(tampered);
 out.legacy = !!A.launchManifestOf({ tomorrow_launch_manifest: gm.live_launch_hub.tomorrow_launch_manifest });
 """ % (json.dumps(gm), json.dumps(gx)), tmp_path)
-    assert out["version"] == "26.6.0" and out["found"] is True and out["source"] == "TOMORROW_LAUNCH_MANIFEST"
+    assert out["version"] == "26.7.0" and out["found"] is True and out["source"] == "TOMORROW_LAUNCH_MANIFEST"
     assert out["families"] == 22 and out["bots"] == 11 and out["lock"] == [18, 18, True] and out["regions"] == 2
     page = out["html"]
     assert 'data-v46-launch-readiness="1"' in page and 'data-v46-source="TOMORROW_LAUNCH_MANIFEST"' in page
@@ -727,7 +727,7 @@ out.empty = W.renderFrontierCommandFloorHtml({}, {});
 out.terminal = W.renderHomeUpgradeDeckHtml({ frontier_engines_v22_1: fe }, { homeLens: "alpha", frontierEngines: fe, edition: "terminal" });
 out.prime = W.renderHomeUpgradeDeckHtml({}, { homeLens: "alpha", frontierEngines: fe, edition: "prime" });
 """ % (json.dumps(fe), json.dumps(fx)), tmp_path)
-    assert out["version"] == "26.6.0"
+    assert out["version"] == "26.7.0"
     floor = out["floor"]
     assert floor.count('<details class="fos-deep-drawer" data-fos-drawer="floor-') == 6 and " open>" not in floor
     assert 'data-fos-drawer="floor-wave43-46">' in floor and 'data-fos-drawer="floor-wave43-46" open>' in out["open"]
@@ -750,8 +750,8 @@ def _prime_flow(page, stub: _WireStub, label: str) -> None:
     stub.log.clear()
     _go(page, stub.url, "#/home/overview")
     page.wait_for_selector('[data-fos-frontier-floor="1"]', state="visible", timeout=20000)
-    assert page.locator("#brand-edition").text_content().startswith("APEX PRIME · v26.6.0")
-    assert page.get_attribute('[data-fos-frontier-floor="1"]', "data-fos-floor-version") == "26.6.0"
+    assert page.locator("#brand-edition").text_content().startswith("APEX PRIME · v26.7.0")
+    assert page.get_attribute('[data-fos-frontier-floor="1"]', "data-fos-floor-version") == "26.7.0"
     assert page.locator('[data-fos-frontier-floor="1"] details[open]').count() == 0                 # compact first open
     drawer = page.locator('[data-fos-drawer="floor-wave43-46"]')
     assert drawer.count() == 1 and "7/8 sealed" in drawer.locator("summary").inner_text()
