@@ -244,10 +244,21 @@ def test_preflight_offline_json(host):
     assert hashlib.sha256(canon.encode("utf-8")).hexdigest() == report["content_sha256"]
 
 
+def _without_live_clock(out: str) -> str:
+    """The clock_sync check measures the host's live offset (e.g. "0.005 ms" vs "0.007 ms" on the Linux gate, W66) and the report's content_sha256
+    covers it: compare everything else exactly."""
+    doc = json.loads(out)
+    doc.pop("content_sha256", None)
+    for c in doc.get("checks", []):
+        if isinstance(c, dict) and c.get("id") == "clock_sync":
+            c["detail"] = re.sub(r"\d+(?:\.\d+)? ms", "<ms>", str(c.get("detail", "")))
+    return json.dumps(doc, sort_keys=True)
+
+
 def test_preflight_json_is_deterministic():
     a = _run_preflight("--host", "all", "--json")
     b = _run_preflight("--host", "all", "--json")
-    assert a.stdout == b.stdout and a.stdout
+    assert a.stdout and _without_live_clock(a.stdout) == _without_live_clock(b.stdout)
 
 
 def test_preflight_runtime_region_and_armed_shell():
