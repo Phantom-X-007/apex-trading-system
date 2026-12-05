@@ -98,7 +98,8 @@ DEFAULTS = {"cap_usd": DEFAULT_CAP_USD, "max_dd": 0.10, "max_day": 0.03, "runner
             # sets the JSON value true: info_retry (E02) asks a public read again when the venue did not answer; exch_stop_trail (E05) never
             # moves a stop away from the price. arm_signed (Y07) counts only an ARMED that arm() wrote as armed; flatten_keeps_stops (E03,
             # E04) leaves the reduce-only stops resting while a flatten closes the book. Both ON since the audit of 2026-12-05 (R-001,
-            # R-017); arm() refuses while flatten_keeps_stops is set off in config.json.
+            # R-017); Go live (arm()) sets both to true in config.json where a saved file holds them otherwise (ARM_REQUIRES), and a saved
+            # arm_signed false is not honoured (ARM_SIGNED_ALWAYS).
             "info_retry": False, "flatten_keeps_stops": True, "exch_stop_trail": False, "arm_signed": True,
             # Latency and pilot-shape switches (2026-12-01), OFF until the owner sets the JSON value true: mainnet_batch_orders sends a pass's
             # orders as one signed action per group (MainnetVenue.submit_many); carry_sameday trades the same-day carry signal (carry_targets);
@@ -373,11 +374,14 @@ def _addr(a) -> str:
 def set_config(updates: dict, path: Path = CONFIG) -> dict:
     """Only the account address, the agent's address, a cap at or under HARD_CAP_USD and the switch and distance of the stops that rest
     on the exchange can be set here. The limits are fixed by the owner's decision of 2026-11-16 and change only in code. A cap change
-    disarms: the owner arms again at the new figure. The exchange stops can only take risk off, so changing them does not."""
+    disarms: the owner arms again at the new figure. The exchange stops can only take risk off, so changing them does not.
+    Only the keys already in the file and the keys set here are written (review of #640): writing {**DEFAULTS, **file} back froze the
+    defaults of the day into config.json, so a later safer default never reached a config the app had saved once."""
     from . import stack_exec as se
     lock_path = Path(path).parent / ".cfg.lock"
     with se.state_lock(wait_s=10.0, path=lock_path):
-        c = config(path)
+        raw = _load(path)
+        c = {**DEFAULTS, **raw}
         allowed = {"address", "agent_address", "cap_usd", "exch_stops", "exch_stop_pct", "exch_stop_by_weight", "exch_stop_leg_loss", *SWITCHES}
         bad = set(updates) - allowed
         if bad:
@@ -417,7 +421,7 @@ def set_config(updates: dict, path: Path = CONFIG) -> dict:
             if cap != float(c["cap_usd"]):
                 disarm("cap changed")
             c["cap_usd"] = cap
-        _save(path, c)
+        _save(path, {k: v for k, v in c.items() if k in raw or k in updates})
         return c
 
 
@@ -425,7 +429,7 @@ def arm_phrase(cfg: Optional[dict] = None) -> str:
     return f"ARM MAINNET ${float((cfg or config())['cap_usd']):,.0f}"
 
 
-ARM_REQUIRES = ("flatten_keeps_stops",)          # arm() refuses while it is off (R-017)
+ARM_REQUIRES = ("flatten_keeps_stops", "arm_signed")     # Go live turns each on in config.json and never arms with one off (R-001, R-017)
 ARM_KEY = "arm.key"                              # next to ARMED: the secret arm() signs the record with (audit Y07). Never shown or sent
 
 
@@ -452,14 +456,24 @@ def _arm_key(folder: Path, create: bool = False) -> Optional[bytes]:
     return k.encode() if len(k) >= 32 else None
 
 
+# R-001 (audit 2026-12-05, review of #640): only an ARMED that arm() signed counts, whatever config.json says. The app's saves had frozen
+# arm_signed as false in the owner's config (set_config wrote the defaults of the day), and a saved false cannot be told from a chosen one,
+# so a false there no longer lets a hand-written record arm. Code, not config: only a test of other behaviour sets it False (tests/conftest.py).
+ARM_SIGNED_ALWAYS = True
+
+
+def arm_signature_required(cfg: Optional[dict] = None) -> bool:
+    return ARM_SIGNED_ALWAYS or switch_on("arm_signed", cfg)
+
+
 def armed(path: Path = ARMED) -> Optional[dict]:
-    """The ARMED record, or None. With arm_signed on (audit Y07, in the config beside it) only a record arm() signed counts: one written by
-    hand, by a script or copied in from elsewhere is not armed, which can only take risk off."""
+    """The ARMED record, or None. Only a record arm() signed counts (audit Y07, R-001: ARM_SIGNED_ALWAYS): one written by hand, by a
+    script or copied in from elsewhere is not armed, which can only take risk off."""
     p = Path(path)
     if not p.exists():
         return None
     rec = _load(p)
-    if switch_on("arm_signed", config(p.parent / CONFIG.name)):
+    if arm_signature_required(config(p.parent / CONFIG.name)):
         key = _arm_key(p.parent)
         if key is None or not hmac.compare_digest(str(rec.get("mac") or ""), _arm_mac(rec, key)):
             return None
@@ -611,9 +625,6 @@ def arm(phrase: str, now: Optional[pd.Timestamp] = None, by: str = "owner", post
     cfg = config()
     if phrase.strip() != arm_phrase(cfg):
         raise ValueError(f"type {arm_phrase(cfg)} to arm")
-    off = [k for k in ARM_REQUIRES if not switch_on(k, cfg)]
-    if off:                                          # R-017 (audit 2026-12-05): never armed with the stops cancelled on a self-disarm or a flatten
-        raise ValueError(f"not ready: {' and '.join(off)} must be on (the JSON value true, or absent) in state/mainnet/config.json")
     r = (check or readiness)(now=now, post=post, cfg=cfg)
     ignored = {"armed"} if require_testnet_gate() else {"armed", "testnet"}
     blocking = [i for i in r["items"] if not i["ok"] and i["key"] not in ignored]
@@ -627,9 +638,24 @@ def arm(phrase: str, now: Optional[pd.Timestamp] = None, by: str = "owner", post
                 or str(latest.get("address") or "").lower() != str(cfg.get("address") or "").lower()
                 or str(latest.get("agent_address") or "").lower() != str(cfg.get("agent_address") or "").lower()):
             raise ValueError(f"config changed while arming (cap now ${float(latest['cap_usd']):,.0f}); run readiness and arm again")
+        # R-001 / R-017 (audit 2026-12-05, review of #640): Go live turns arm_signed and flatten_keeps_stops on in config.json. A config
+        # the app saved before held both as false (set_config wrote the defaults of the day), and a saved false cannot be told from the
+        # owner's own: arming is the owner's consent to the safer pair. Only those two keys are written, every other key kept as it is;
+        # the record names what changed (config_turned_on). To undo flatten_keeps_stops, set it to false in config.json after arming
+        # (the next Go live turns it on again); arm_signed false is no longer honoured (ARM_SIGNED_ALWAYS).
+        raw = _load(CONFIG)
+        if CONFIG.exists() and not raw:              # unreadable: never replaced by the two keys alone
+            raise ValueError(f"not ready: {CONFIG} could not be read")
+        turned_on = [k for k in ARM_REQUIRES if raw.get(k) is not True]
+        if turned_on:
+            _save(CONFIG, {**raw, **{k: True for k in turned_on}})
+        off = [k for k in ARM_REQUIRES if not switch_on(k, config())]
+        if off:                                      # the write did not take: never armed with them off
+            raise ValueError(f"not ready: {' and '.join(off)} could not be set on in state/mainnet/config.json")
         # host: which machine armed. one_pass and the signer refuse an ARMED made on another one (armed_elsewhere).
         rec = {"arm_id": secrets.token_hex(16), "at": (now or pd.Timestamp.now(tz="UTC")).isoformat(), "by": by,
-               "cap_usd": float(cfg["cap_usd"]), "runner": cfg["runner"], "host": host_id()}
+               "cap_usd": float(cfg["cap_usd"]), "runner": cfg["runner"], "host": host_id(),
+               **({"config_turned_on": turned_on} if turned_on else {})}
         try:                                             # signed whatever arm_signed says, so switching it on later needs no new arming
             (ARMED.parent / ARM_KEY).unlink(missing_ok=True)       # a new secret at every arming: no earlier record (a disarmed one) verifies
             key = _arm_key(ARMED.parent, create=True)
@@ -637,7 +663,7 @@ def arm(phrase: str, now: Optional[pd.Timestamp] = None, by: str = "owner", post
             key = None
         if key is not None:
             rec["mac"] = _arm_mac(rec, key)
-        elif switch_on("arm_signed", cfg):
+        else:                                        # arm_signed is on from here (ARM_REQUIRES)
             raise ValueError(f"could not make or read {ARMED.parent / ARM_KEY}: with arm_signed on an unsigned ARMED would not count")
         _save(ARMED, rec)
         return rec
@@ -3015,7 +3041,7 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     cfg = config()
     a = armed()
     if not a:
-        _tell_once("unsigned_armed", "1" if switch_on("arm_signed", cfg) and ARMED.exists() else "", "APEX mainnet: state/mainnet/ARMED is there but arm() did not write it "
+        _tell_once("unsigned_armed", "1" if arm_signature_required(cfg) and ARMED.exists() else "", "APEX mainnet: state/mainnet/ARMED is there but arm() did not write it "
                    "(it carries no valid signature), so it does not count and nothing trades. Something other than the app wrote it: find out what. "
                    "Disarm and arm again in the app to arm for real.")
         _stops_left_unarmed()

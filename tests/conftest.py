@@ -1,4 +1,6 @@
 """Shared test isolation."""
+import sys
+
 import pytest
 
 
@@ -8,13 +10,15 @@ def pytest_configure(config):
 
 @pytest.fixture(autouse=True)
 def legacy_mainnet_arm_defaults(request, monkeypatch):
-    """R-001 (audit 2026-12-05) ships arm_signed ON: only an ARMED that arm() signed counts. Older tests write state/mainnet/ARMED by hand
-    to stand for an armed loop, and test other behaviour, so they keep the earlier default (off). A test of the shipped default is marked
-    real_arm_defaults."""
-    if request.node.get_closest_marker("real_arm_defaults"):
+    """R-001 (audit 2026-12-05) ships arm_signed ON and ARM_SIGNED_ALWAYS: only an ARMED that arm() signed counts, whatever config.json
+    says. Older tests write state/mainnet/ARMED by hand to stand for an armed loop, and test other behaviour, so they keep the earlier
+    rule (the config switch, off by default). A test of the shipped rule is marked real_arm_defaults. Patched only when apex.live.mainnet
+    is already imported (review of #640): a test that never uses it is not made to import it."""
+    M = sys.modules.get("apex.live.mainnet")
+    if M is None or request.node.get_closest_marker("real_arm_defaults"):
         return
-    from apex.live import mainnet as M
     monkeypatch.setitem(M.DEFAULTS, "arm_signed", False)
+    monkeypatch.setattr(M, "ARM_SIGNED_ALWAYS", False)
 
 
 @pytest.fixture(autouse=True)
