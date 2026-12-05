@@ -62,7 +62,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -1251,6 +1251,7 @@ export function assertExclusiveBots(bots) {
  * set of <PREFIX>_PRIVATE_KEY_FILE / <PREFIX>_PRIVATE_KEY; the chains are <PREFIX>_LIVE_CHAIN_IDS, else the bot's defaults; the
  * executor is <PREFIX>_EXECUTOR_V3_ADDRESS_<chain>, else the shared APEX_EXECUTOR_V3_ADDRESS_<chain>) and the HyperEVM v2.5 / v3
  * keepers' APEX_EXECUTOR_ADDRESS on chain 999. tests/node/w65_supervisor_start_refusals.test.mjs pins the mirror to the bots' code.
+ * armedSignerCollisions adds what a bot's own .env fills in for unset variables (BOT_DOTENV; tests/node/w65_supervisor_bot_dotenv.test.mjs).
  */
 const chainIdsOf = (env, prefix, defaults) => {
   const raw = String(env[`${prefix}_LIVE_CHAIN_IDS`] ?? "").trim();
@@ -1299,10 +1300,11 @@ export function resolveSignerSources(botId, childEnv) {
   const P = src.prefix;
   const keyName = [`${P}_PRIVATE_KEY_FILE`, `${P}_PRIVATE_KEY`].find((n) => String(env[n] ?? "").trim() !== "") ?? null;
   const chains = chainIdsOf(env, P, src.chains(env)).map((chainId) => {
-    const own = String(env[`${P}_EXECUTOR_V3_ADDRESS_${chainId}`] ?? "").trim();
-    const executorVia = own ? `${P}_EXECUTOR_V3_ADDRESS_${chainId}` : `APEX_EXECUTOR_V3_ADDRESS_${chainId}`;
-    const ex = own || String(env[executorVia] ?? "").trim();
-    return { chainId, executor: EVM_ADDRESS_RE.test(ex) ? ex.toLowerCase() : null, executorVia };
+    // the bots' exact fallback (evm_live_signer): `own || shared`, trimmed after, so a whitespace-only own value is no fallback
+    const own = `${P}_EXECUTOR_V3_ADDRESS_${chainId}`;
+    const shared = `APEX_EXECUTOR_V3_ADDRESS_${chainId}`;
+    const ex = String(env[own] || env[shared] || "").trim();
+    return { chainId, executor: EVM_ADDRESS_RE.test(ex) ? ex.toLowerCase() : null, executorVia: env[own] ? own : shared };
   });
   return { keyName, chains };
 }
@@ -1334,17 +1336,111 @@ export function armedSignerCollisions(cfg, env = process.env, { fleetLiveArmed =
       out.push({ kind, chainId, bots: [prior.bot, entry.bot], via: [prior.via, entry.via] });
     }
   };
+  const salt = randomBytes(32); // this call only: raw-key digests are comparable within one check, never across
   for (const { bot, childEnv } of effectivelyArmedBots(cfg, env, { fleetLiveArmed })) {
-    const src = resolveSignerSources(bot.id, childEnv);
+    const fromFile = botDotenvAdds(bot.id, childEnv, cfg.root ?? ".", salt, readEnvFile);
+    const effEnv = fromFile ? { ...childEnv, ...fromFile.env } : childEnv;
+    const src = resolveSignerSources(bot.id, effEnv);
     if (!src) continue;
+    const label = (name) => (fromFile && Object.hasOwn(fromFile.env, name) ? `${name} in ${fromFile.file}` : name);
     const { keyName } = src;
-    const keyIds = !keyName ? [] : keyName.endsWith("_FILE") ? keyFileIdentity(String(childEnv[keyName]).trim(), bot.cwd ?? cfg.root ?? ".", statImpl) : [`env:${keyName}`];
+    let keyIds = [];
+    if (keyName && keyName.endsWith("_FILE")) keyIds = keyFileIdentity(String(effEnv[keyName]).trim(), bot.cwd ?? cfg.root ?? ".", statImpl);
+    else if (keyName) keyIds = [fromFile?.digests.get(keyName) ?? rawKeyDigest(childEnv[keyName], salt)].filter(Boolean);
     for (const c of src.chains) {
-      for (const id of keyIds) claim(`key:${c.chainId}:${id}`, { bot: bot.id, via: keyName }, "KEY", c.chainId);
-      if (c.executor) claim(`exec:${c.chainId}:${c.executor}`, { bot: bot.id, via: c.executorVia }, "EXECUTOR", c.chainId);
+      for (const id of keyIds) claim(`key:${c.chainId}:${id}`, { bot: bot.id, via: label(keyName) }, "KEY", c.chainId);
+      if (c.executor) claim(`exec:${c.chainId}:${c.executor}`, { bot: bot.id, via: label(c.executorVia) }, "EXECUTOR", c.chainId);
     }
   }
   return out;
+}
+
+/**
+ * P2-1: bots that fill UNSET variables from a .env of their own at start, before they arm, so a key, executor or chain list
+ * there never reaches the child environment the supervisor builds. "line" mirrors loadEnvFile (evm_hidden_edges_bot/
+ * rpc_and_safety.mjs, oracle_rebase_bot + stablecoin_depeg_bot rpc_safety.mjs: first occurrence wins); "dotenv" mirrors dotenv
+ * 16 parse + populate without override (mev_bot/hyperevm_ws_keeper.mjs, mev_bot/v3/v3_fast_keeper.mjs: last occurrence wins).
+ */
+export const BOT_DOTENV = Object.freeze({
+  evm_hidden_edges_bot: Object.freeze({ file: "evm_hidden_edges_bot/.env", syntax: "line" }),
+  oracle_rebase_bot: Object.freeze({ file: "oracle_rebase_bot/.env", syntax: "line" }),
+  stablecoin_depeg_bot: Object.freeze({ file: "stablecoin_depeg_bot/.env", syntax: "line" }),
+  mev_bot: Object.freeze({ file: "mev_bot/.env", syntax: "dotenv" }),
+  mev_bot_v3: Object.freeze({ file: "mev_bot/.env", syntax: "dotenv" }),
+});
+const DOTENV_LINE = /(?:^|^)\s*(?:export\s+)?([\w.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?(?:$|$)/gm;
+const SIGNER_ENV_NAME_RE = /(?:^|_)EXECUTOR(?:_V3)?_ADDRESS(?:_\d+)?$|_LIVE_CHAIN_IDS$|_CHAIN_ID$|_PRIVATE_KEY(?:_FILE)?$/;
+const ENV_FILE_MAX_BYTES = 1024 * 1024;
+
+/** The variables a bot's own .env would set, in the order and with the precedence the bot applies them (Map name -> value). */
+export function parseEnvText(text, syntax) {
+  const out = new Map();
+  if (syntax === "dotenv") {
+    const src = String(text).replace(/\r\n?/gm, "\n");
+    for (const m of src.matchAll(DOTENV_LINE)) {
+      let v = (m[2] || "").trim();
+      const quote = v[0];
+      v = v.replace(/^(['"`])([\s\S]*)\1$/gm, "$2");
+      if (quote === '"') v = v.replace(/\\n/g, "\n").replace(/\\r/g, "\r");
+      out.set(m[1], v);
+    }
+    return out;
+  }
+  for (const rawLine of String(text).split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    if (!/^[A-Z][A-Z0-9_]*$/.test(key) || out.has(key)) continue;
+    let val = line.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) val = val.slice(1, -1);
+    out.set(key, val);
+  }
+  return out;
+}
+
+function readEnvFile(file) {
+  const st = fs.statSync(file);
+  if (!st.isFile() || st.size > ENV_FILE_MAX_BYTES) throw Object.assign(new Error("not a small regular file"), { code: "NOT_A_SMALL_FILE" });
+  return fs.readFileSync(file, "utf8");
+}
+
+/** P2-2: a keyed digest (this call's random salt) of a raw key value, normalised as the signer reads it; never logged. */
+function rawKeyDigest(value, salt) {
+  const v = String(value ?? "").trim().replace(/^0x/i, "").toLowerCase();
+  return v ? `raw:${createHmac("sha256", salt).update(v).digest("hex")}` : null;
+}
+
+/**
+ * What one bot's own .env adds to its child environment for the collision check: signer-relevant names only (executor,
+ * chain ids, key-file paths). A raw <PREFIX>_PRIVATE_KEY becomes presence plus a salted digest; its value is not kept. Every
+ * other variable is dropped unread. null when the bot loads no .env or it is absent; unreadable refuses (the bot would too).
+ */
+function botDotenvAdds(botId, childEnv, root, salt, readImpl) {
+  const spec = Object.hasOwn(BOT_DOTENV, botId) ? BOT_DOTENV[botId] : null;
+  if (!spec) return null;
+  let parsed;
+  try {
+    parsed = parseEnvText(readImpl(path.resolve(root, spec.file)), spec.syntax);
+  } catch (e) {
+    if (e && e.code === "ENOENT") return null;
+    throw new ConfigError(`SIGNER_ENV_UNREADABLE: ${botId} loads ${spec.file} at start; it could not be checked for a shared key or executor (${(e && e.code) || "EIO"}). Fix or remove it; nothing was started`);
+  }
+  const added = {};
+  const digests = new Map();
+  for (const [name, value] of parsed) {
+    if (Object.hasOwn(childEnv, name) || !SIGNER_ENV_NAME_RE.test(name)) continue;
+    if (!name.endsWith("_PRIVATE_KEY")) {
+      added[name] = value;
+      continue;
+    }
+    const digest = rawKeyDigest(value, salt);
+    added[name] = digest ? "(set in .env)" : "";
+    if (digest) digests.set(name, digest);
+  }
+  parsed.clear();
+  return { file: spec.file, env: added, digests };
 }
 
 /** Refuse (ConfigError, exit 2) before anything starts when two armed bots would share a key source or an executor on a chain. */
@@ -1488,6 +1584,12 @@ function stampFromJson(obj) {
  * heartbeatGraceMs / heartbeatStaleMs: a frozen stamp at most this far ahead delays the deadman by at most this long.
  */
 export const HEARTBEAT_FUTURE_TOLERANCE_MS = 15_000;
+
+/** One bot's skew allowance: min(15 s, half its stale limit), so a short stale limit is never outlasted by a future stamp. */
+export function heartbeatFutureToleranceMs(heartbeatStaleMs) {
+  const half = Math.floor(Number(heartbeatStaleMs) / 2);
+  return Number.isFinite(half) && half >= 0 ? Math.min(HEARTBEAT_FUTURE_TOLERANCE_MS, half) : 0;
+}
 
 export function readHeartbeat(file, now, { futureToleranceMs = HEARTBEAT_FUTURE_TOLERANCE_MS } = {}) {
   let st;
@@ -1995,7 +2097,11 @@ export class FleetSupervisor {
       if (!judged) throw new LockError("supervisor lock recovery is in progress (" + path.basename(recovery) + "); retry later");
       const cleared = this.clearStaleRecovery(recovery, judged);
       throw new LockError(
-        (cleared ? "cleared a stale supervisor lock recovery (" : "another start is clearing a stale supervisor lock recovery (") +
+        (cleared
+          ? "cleared a stale supervisor lock recovery ("
+          : this.recoveryMismatch
+            ? `handed back a supervisor lock recovery that is not the folder judged stale (${this.recoveryMismatch === "not stale" ? "it is not stale" : `its ${this.recoveryMismatch} did not match`}; `
+            : "another start is clearing a stale supervisor lock recovery (it renamed the folder first; ") +
           path.basename(recovery) +
           "); exiting so the next start takes the lock normally",
       );
@@ -2047,6 +2153,7 @@ export class FleetSupervisor {
   /** Rename the judged-stale `.recovery` away and delete it only if it is still that folder. True when it was cleared. */
   clearStaleRecovery(recovery, judged) {
     const grave = `${recovery}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
+    this.recoveryMismatch = null; // which field handed the folder back: "inode" | "nonce" | "mtime" | "not stale"
     try {
       fs.renameSync(recovery, grave);
     } catch (e) {
@@ -2064,12 +2171,17 @@ export class FleetSupervisor {
     // (dev, ino) alone is not identity: ext4 hands a freed inode straight to the next mkdir, so a third start's fresh
     // .recovery can carry the judged folder's inode. Also require the judged owner nonce (or its absence) and that it is
     // still stale by its own mtime; anything else is a successor's folder and goes back.
-    const sameFolder = st && st.dev === judged.dev && st.ino === judged.ino && recoveryNonceOf(owner) === (judged.nonce ?? null);
-    if (sameFolder && Number(st.mtimeMs) === judged.mtimeMs && Date.now() - judged.mtimeMs > RECOVERY_STALE_MS) {
+    const sameInode = Boolean(st) && st.dev === judged.dev && st.ino === judged.ino;
+    const mismatch = !sameInode ? "inode"
+      : recoveryNonceOf(owner) !== (judged.nonce ?? null) ? "nonce"
+      : Number(st.mtimeMs) !== judged.mtimeMs ? "mtime"
+      : Date.now() - judged.mtimeMs > RECOVERY_STALE_MS ? null : "not stale";
+    if (!mismatch) {
       fs.rmSync(grave, { recursive: true, force: true });
       this.emit("LOCK_RECOVERY_STALE_CLEARED", { stale_after_ms: RECOVERY_STALE_MS });
       return true;
     }
+    this.recoveryMismatch = mismatch;
     // a newer .recovery replaced the stale one between the judgement and the rename: hand it back untouched
     try {
       fs.renameSync(grave, recovery);
@@ -2970,7 +3082,7 @@ export class FleetSupervisor {
     const interval = Math.max(this.t.tickMs, Math.min(5_000, Math.floor(bot.spec.heartbeatStaleMs / 4)));
     if (now - bot.startedMs < this.t.heartbeatGraceMs || now - bot.lastHbCheckMs < interval) return;
     bot.lastHbCheckMs = now;
-    const hb = readHeartbeat(bot.spec.statusPath, now);
+    const hb = readHeartbeat(bot.spec.statusPath, now, { futureToleranceMs: heartbeatFutureToleranceMs(bot.spec.heartbeatStaleMs) });
     bot.heartbeat = hb;
     if (!hb.ok || hb.age_ms > bot.spec.heartbeatStaleMs) {
       this.emit("DEADMAN_STALE", { bot: bot.spec.id, reason: hb.reason ?? "STALE", age_ms: hb.age_ms, limit_ms: bot.spec.heartbeatStaleMs });
