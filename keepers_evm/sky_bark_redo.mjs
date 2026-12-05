@@ -16,6 +16,7 @@
 
 import {
   BPS,
+  MULTICALL3_ADDRESS,
   RAD,
   RAY,
   WAD,
@@ -23,10 +24,13 @@ import {
   decodeAddressAt,
   decodeBoolAt,
   decodeRevertReason,
+  decodeAggregate3,
   decodeUint256At,
+  encodeAggregate3,
   encodeCall,
   errText,
   formatBigIntDecimal,
+  isValidAddress,
   isValidBytes32,
   mulDivDown,
   mulDivUp,
@@ -56,6 +60,7 @@ export const SKY_SELECTORS = Object.freeze({
   clipperList: "0x0f560cd7",   // Clipper.list() -> uint256[] (active auction ids)
   clipperCount: "0x06661abd",  // Clipper.count() -> uint256
   spotterIlks: "0xd9638d36",   // Spotter.ilks(bytes32) -> (address pip, uint256 mat)
+  spotterPoke: "0x1504460f",   // Spotter.poke(bytes32) (permissionless: writes Vat.ilks(ilk).spot from the ilk's pip)
   clipperRedo: "0xd843416d",   // Clipper.redo(uint256,address)
   clipperTip: "0x2755cd2d",    // Clipper.tip() -> uint256 (RAD)
   clipperChip: "0xb61500e4",   // Clipper.chip() -> uint256 (WAD)
@@ -83,6 +88,22 @@ export function encodeDogBark(ilk, urn, kpr) {
 
 export function encodeClipperRedo(auctionId, kpr) {
   return encodeCall(SKY_SELECTORS.clipperRedo, padUint256(auctionId), padAddress(kpr));
+}
+
+export function encodeSpotterPoke(ilk) {
+  return encodeCall(SKY_SELECTORS.spotterPoke, padBytes32(resolveIlkBytes32(ilk)));
+}
+
+/**
+ * EARN-2/EARN-8 (R-072 fix 3): one atomic Multicall3.aggregate3 tx = [Spotter.poke(ilk), Dog.bark(...)], poke first, both
+ * allowFailure=false (a failed poke or a still-safe vault reverts the whole tx). Multicall3 is msg.sender of both calls;
+ * Dog.bark pays `kpr`, so the bounty still goes to the beneficiary. No APEX contract is involved.
+ */
+export function encodeSkyPokeBark({ spotter, dog, ilk, barkData }) {
+  return encodeAggregate3([
+    { target: normalizeAddress(spotter, "spotter"), allowFailure: false, callData: encodeSpotterPoke(ilk) },
+    { target: normalizeAddress(dog, "dog"), allowFailure: false, callData: barkData },
+  ]);
 }
 
 /**
@@ -490,6 +511,60 @@ export async function discoverClipperAuctions(rpc, { clipper, ilkLabel = null, b
   return ids.filter((id) => id > 0n).map((auctionId) => ({ ilk: ilkLabel ?? clip, ilkLabel: ilkLabel ?? clip, clipper: clip, auctionId }));
 }
 
+export const SKY_DISCOVERY_MAX_CLIPPERS = 16;
+export const SKY_DISCOVERY_MAX_AUCTIONS = 256;
+
+/**
+ * R-027 Sky part: per-cycle, read-only auction discovery. `configuredClippers` (Map clipper -> ilk label | null) is the
+ * owner's own Clipper.redo allowlist; discovery never widens it. (1) Dog.ilks(ilk).clip is read on chain for `ilks`:
+ * a clipper the Dog points to that is not configured is returned in `skipped` (CLIPPER_NOT_CONFIGURED) and never listed.
+ * (2) Clipper.list() runs on configured clippers only (at most 16); auctions are capped at `maxAuctions` (<= 256).
+ */
+export async function discoverSkyAuctions(rpc, { dogAddress = null, ilks = [], configuredClippers = new Map(), maxAuctions = 64, multicallAddress } = {}) {
+  const allowed = new Map();
+  for (const [c, label] of configuredClippers) if (isValidAddress(c)) allowed.set(c.toLowerCase(), label ?? null);
+  const skipped = [];
+  const ilkRows = [];
+  for (const ilk of new Set(ilks)) {
+    try {
+      const hex = resolveIlkBytes32(ilk);
+      if (!ilkRows.some((r) => r.hex === hex)) ilkRows.push({ hex, label: String(ilk) });
+    } catch {
+      // an unparseable ilk label is not discoverable
+    }
+  }
+  if (dogAddress && ilkRows.length > 0) {
+    const dog = normalizeAddress(dogAddress, "dogAddress");
+    const res = await rpc.multicall3(
+      ilkRows.map((r) => ({ target: dog, allowFailure: true, callData: encodeCall(SKY_SELECTORS.dogIlks, padBytes32(r.hex)) })),
+      multicallAddress ? { multicallAddress } : {},
+    );
+    res.forEach((r, i) => {
+      let clip = ZERO_ADDRESS;
+      try {
+        if (r?.success) clip = decodeAddressAt(r.returnData, 0);
+      } catch {
+        return;
+      }
+      if (clip === ZERO_ADDRESS) return;
+      if (!allowed.has(clip)) skipped.push({ ilk: ilkRows[i].label, clipper: clip, reason: "CLIPPER_NOT_CONFIGURED" });
+      else if (allowed.get(clip) === null) allowed.set(clip, ilkRows[i].label);
+    });
+  }
+  const entries = [...allowed].slice(0, SKY_DISCOVERY_MAX_CLIPPERS);
+  const settled = await Promise.allSettled(
+    entries.map(([clipper, ilkLabel]) => discoverClipperAuctions(rpc, { clipper, ilkLabel, maxAuctions: SKY_DISCOVERY_MAX_AUCTIONS })),
+  );
+  const auctions = [];
+  const errors = [];
+  settled.forEach((s, i) => {
+    if (s.status === "fulfilled") auctions.push(...s.value);
+    else errors.push({ clipper: entries[i][0], error: errText(s.reason, 120) });
+  });
+  const cap = Math.max(1, Math.min(Math.floor(Number(maxAuctions)) || 1, SKY_DISCOVERY_MAX_AUCTIONS));
+  return { auctions: auctions.slice(0, cap), truncated: auctions.length > cap, skipped, errors, clippersListed: entries.length };
+}
+
 /**
  * Unified RPC scanner for Sky/Maker `Dog.bark()` vaults and `Clipper.redo()` auctions.
  * Reads all state in batched Multicall3 calls and dry-run simulates every profitable trigger.
@@ -531,6 +606,19 @@ export async function scanSkyBarkRedo({
   if (Array.isArray(vaults) && vaults.length > 0) {
     const dogAddr = normalizeAddress(dogAddress, "dogAddress");
     const vatAddr = normalizeAddress(vatAddress, "vatAddress");
+    const spotterAddr = spotterAddress ? normalizeAddress(spotterAddress, "spotterAddress") : null;
+    const mcAddr = normalizeAddress(multicallAddress ?? MULTICALL3_ADDRESS, "multicallAddress");
+    const pokedSpots = new Map();
+    // Post-poke Vat.ilks(ilk).spot, read lazily (only for vaults safe on the stored spot); null when unreadable.
+    const pokedSpot = (ilkHex) => {
+      if (!pokedSpots.has(ilkHex)) {
+        pokedSpots.set(ilkHex, rpc.multicall3([
+          { target: spotterAddr, allowFailure: true, callData: encodeSpotterPoke(ilkHex) },
+          { target: vatAddr, allowFailure: true, callData: encodeCall(SKY_SELECTORS.vatIlks, padBytes32(ilkHex)) },
+        ], mcOpts).then((r) => (r[0]?.success && r[1]?.success ? decodeUint256At(r[1].returnData, 2) : null), () => null));
+      }
+      return pokedSpots.get(ilkHex);
+    };
     const normVaults = vaults.map((v, idx) => ({
       ilkLabel: String(v.ilkLabel || v.ilk || `ilk_${idx}`),
       ilkHex: resolveIlkBytes32(v.ilkBytes32 || v.ilk),
@@ -687,7 +775,7 @@ export async function scanSkyBarkRedo({
           continue;
         }
 
-        const pre = evaluateSkyBark({
+        const evalArgs = {
           ilkLabel: v.ilkLabel,
           ilkBytes32: v.ilkHex,
           urn: v.urn,
@@ -710,7 +798,22 @@ export async function scanSkyBarkRedo({
           ethPriceUsdWad: ethPx,
           stablePriceUsdWad,
           minProfitUsdWad,
-        });
+        };
+        let pre = evaluateSkyBark(evalArgs);
+        // EARN-2/EARN-8: a vault safe on the stored Vat.spot may be unsafe once Spotter.poke(ilk) writes the pip's
+        // current price. Read the post-poke spot (poke then Vat.ilks in one read-only multicall) and, if it is unsafe
+        // there, bark through [poke, bark] in one tx. Only the configured Spotter is ever poked.
+        let poke = null;
+        if (spotterAddr && pre.skipReason === "VAULT_HEALTHY_CANNOT_BARK") {
+          const pokedSpotRay = await pokedSpot(v.ilkHex);
+          if (pokedSpotRay !== null && pokedSpotRay > 0n && pokedSpotRay < meta.spotRay) {
+            const pokedPre = evaluateSkyBark({ ...evalArgs, spotRay: pokedSpotRay });
+            if (pokedPre.skipReason !== "VAULT_HEALTHY_CANNOT_BARK") {
+              poke = { pokeRequired: true, spotterAddress: spotterAddr, storedSpotRay: meta.spotRay.toString(), pokedSpotRay: pokedSpotRay.toString() };
+              pre = { ...pokedPre, ...poke };
+            }
+          }
+        }
 
         if (!pre.executable) {
           opportunities.push(pre);
@@ -718,12 +821,16 @@ export async function scanSkyBarkRedo({
         }
 
         const callData = encodeDogBark(v.ilkHex, v.urn, kprAddr);
-        const tx = { from: kprAddr, to: dogAddr, data: callData };
+        const sendTx = poke
+          ? { to: mcAddr, data: encodeSkyPokeBark({ spotter: spotterAddr, dog: dogAddr, ilk: v.ilkHex, barkData: callData }) }
+          : { to: dogAddr, data: callData };
+        const tx = { from: kprAddr, ...sendTx };
         let simGasRaw;
         let simAuctionId = null;
         try {
           const simOut = await rpc.eth_call(tx, "latest");
-          if (simOut !== "0x") simAuctionId = decodeUint256At(simOut, 0).toString();
+          const barkOut = poke ? (decodeAggregate3(simOut)[1]?.returnData ?? "0x") : simOut;
+          if (barkOut !== "0x") simAuctionId = decodeUint256At(barkOut, 0).toString();
           simGasRaw = await rpc.eth_estimateGas(tx, "latest");
         } catch (err) {
           const rev = err?.data ? decodeRevertReason(err.data) : errText(err, 120);
@@ -731,35 +838,14 @@ export async function scanSkyBarkRedo({
           continue;
         }
 
+        // With a poke, the estimate covers poke + bark, so the profit gate pays for both.
         const bufferedGas = mulDivUp(simGasRaw, BigInt(gasBufferBps), BPS);
-        const post = evaluateSkyBark({
-          ilkLabel: v.ilkLabel,
-          ilkBytes32: v.ilkHex,
-          urn: v.urn,
-          inkWad,
-          artWad,
-          rateRay: meta.rateRay,
-          spotRay: meta.spotRay,
-          chopWad: meta.chopWad,
-          dogHoleRad,
-          dogDirtRad,
-          ilkHoleRad: meta.ilkHoleRad,
-          ilkDirtRad: meta.ilkDirtRad,
-          tipRad: cMeta.tipRad,
-          chipWad: cMeta.chipWad,
-          dustRad: meta.dustRad,
-          gasUnits: bufferedGas,
-          baseFeeWei,
-          priorityFeeWei,
-          maxBaseFeeWei,
-          maxTxGas,
-          ethPriceUsdWad: ethPx,
-          stablePriceUsdWad,
-          minProfitUsdWad,
-        });
+        const post = evaluateSkyBark({ ...evalArgs, ...(poke ? { spotRay: BigInt(poke.pokedSpotRay) } : {}), gasUnits: bufferedGas });
 
         opportunities.push({
           ...post,
+          ...(poke ?? {}),
+          ...(poke ? { pokeBarkTx: sendTx } : {}),
           action: post.executable ? "SIMULATED_READY" : "SKIP",
           simulated: true,
           simAuctionId,
