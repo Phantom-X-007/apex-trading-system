@@ -30,6 +30,8 @@ Checks:
   rust_native_build_freshness      (advisory) native N-API binary / PyO3 wheel present and newer than their Rust sources.
   owner_mainnet_posture            (advisory) arm_signed / flatten_keeps_stops / info_retry and the ARMED files.
   owner_disk_space                 (advisory) free disk: WARN < 20 GB (the tape recorder warns; it stops at 3 GB), FAIL < 5 GB.
+  owner_foreign_host_journals      (advisory, never FAIL) a host-stamped journal holds rows another machine wrote (state/ copied
+                                   between machines): WARN with journal names and foreign-row counts only.
 """
 from __future__ import annotations
 
@@ -39,6 +41,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -1093,6 +1096,134 @@ def check_owner_disk_space(root: Path, owner_actions: list[str],
 
 
 # ---------------------------------------------------------------------------
+# Foreign-host journal rows (W62 A-9 / W63 host stamps; report-only)
+# ---------------------------------------------------------------------------
+
+# The host-stamp contract of apex/live/host_stamp.py (#618, #619, #621, #627), restated here because this module never imports
+# apex.live: tests pin HOST_FIELD, SHARED_HOST_IDS and host_id() equal to host_stamp's.
+HOST_FIELD: str = "host"
+SHARED_HOST_IDS: tuple[str, ...] = ("apex-server",)
+# Stamped journals at a fixed path: the carry pair executor (apex/carry_exec/executor.py Journal.append, #618) under
+# scripts/run_bn_hl_pair.py's state/bn_hl_pair/<env> and apex.carry_exec.live_runner's DEFAULT_STATE_DIRS. The router (#619), the
+# mt5 / prediction / deribit rails (#621) and the Stage 5 / 6 executors (#627) stamp too, but their journal path is the caller's
+# (no default in the repo, nothing wires them yet): add it here when a runner wires one.
+STAMPED_JOURNALS: tuple[str, ...] = (
+    "state/bn_hl_pair/testnet/journal.jsonl",
+    "state/bn_hl_pair/production/journal.jsonl",
+    "state/carry_live/paper/journal.jsonl",
+    "state/carry_live/production/journal.jsonl",
+)
+JOURNAL_MAX_LINES: int = 200_000          # bounded work: at most this many lines per journal (counted from the start)
+JOURNAL_MAX_BYTES: int = 64 * 1024 ** 2   # and at most this many bytes per journal
+JOURNAL_MAX_LINE_BYTES: int = 1024 ** 2   # a longer line is skipped unparsed
+
+
+def host_id(env: Mapping[str, str] = os.environ) -> str:
+    """This machine's name with the exact rule of apex.live.host_stamp.host_id() (test-pinned equal): APEX_HOST_ID where it is
+    set (stripped), otherwise the hostname."""
+    return str(env.get("APEX_HOST_ID") or "").strip() or socket.gethostname()
+
+
+def _row_host(row: Mapping[str, Any]) -> Any:
+    """The row's host stamp where the readers look for it: top level, then "body" (router), then "data" (rails, Stage 5 / 6)."""
+    for r in (row, row.get("body"), row.get("data")):
+        if isinstance(r, Mapping) and r.get(HOST_FIELD) not in (None, ""):
+            return r[HOST_FIELD]
+    return None
+
+
+def _scan_journal(path: Path, own: str, shared: bool) -> tuple[int, int, bool]:
+    """(foreign-stamped rows, stamped rows, truncated) over at most JOURNAL_MAX_LINES lines / JOURNAL_MAX_BYTES bytes.
+    A row is foreign when its stamp is not this machine's name `own` (a stamp that is not a string counts as foreign); a stamp equal
+    to this machine's name when that name is shared counts as no stamp, as w60_wiring_providers.host_owned_ids counts it. Only
+    counts leave this function, never row contents."""
+    foreign = stamped = lines = read = 0
+    with open(path, "rb") as f:
+        while lines < JOURNAL_MAX_LINES and read < JOURNAL_MAX_BYTES:
+            raw = f.readline(JOURNAL_MAX_LINE_BYTES + 1)
+            if not raw:
+                return foreign, stamped, False
+            read += len(raw)
+            lines += 1
+            if len(raw) > JOURNAL_MAX_LINE_BYTES:              # oversized line: skip the rest of it unparsed
+                while raw and not raw.endswith(b"\n") and read < JOURNAL_MAX_BYTES:
+                    raw = f.readline(JOURNAL_MAX_LINE_BYTES)
+                    read += len(raw)
+                continue
+            try:
+                row = json.loads(raw)
+            except (ValueError, UnicodeDecodeError):
+                continue                                         # a torn or corrupt line names no host
+            if not isinstance(row, dict):
+                continue
+            h = _row_host(row)
+            if h is None:
+                continue
+            if isinstance(h, str):
+                h = h.strip()
+                if not h or (shared and h == own):
+                    continue
+            stamped += 1
+            if not isinstance(h, str) or h != own:
+                foreign += 1
+        return foreign, stamped, bool(f.read(1))
+
+
+def check_owner_foreign_host_journals(root: Path, owner_actions: list[str], env: Mapping[str, str]) -> dict[str, Any]:
+    """Advisory, never FAIL, read-only: WARN when a stamped journal holds rows another machine wrote."""
+    title = "Journals Stamped by Another Machine (advisory; state/ copied between machines)"
+    st = D._probe_lstat_rel(root, "state")
+    if st["error"] is not None or not st["present"] or not st["is_dir"]:
+        why = "no state/ folder here (fresh worktree)" if st["error"] is None and not st["present"] else "state/ is not a plain folder"
+        return _check("owner_foreign_host_journals", title, [], f"{why}: nothing scanned",
+                      {"state_present": False, "journals_scanned": [], "foreign_rows": {}, "unreadable": [], "truncated": []},
+                      hard=False)
+    try:
+        own = host_id(env).strip()
+    except Exception:                                    # an unreadable hostname: every stamped row is reported as foreign
+        own = ""
+    shared = not own or own.lower() in SHARED_HOST_IDS
+    scanned: list[str] = []
+    unreadable: list[str] = []
+    truncated: list[str] = []
+    foreign_rows: dict[str, int] = {}
+    stamped_rows = 0
+    for rel in STAMPED_JOURNALS:
+        pr = D._probe_lstat_rel(root, rel)
+        if pr["error"] is None and not pr["present"]:
+            continue
+        if pr["error"] is not None or not pr["is_file"]:
+            unreadable.append(rel)
+            continue
+        try:
+            n_foreign, n_stamped, cut = _scan_journal(root / rel, own, shared)
+        except OSError:
+            unreadable.append(rel)
+            continue
+        scanned.append(rel)
+        stamped_rows += n_stamped
+        if cut:
+            truncated.append(rel)
+        if n_foreign:
+            foreign_rows[rel] = n_foreign
+    warnings = [f"{rel}: {n} row(s) stamped by another machine" for rel, n in foreign_rows.items()]
+    if foreign_rows:
+        owner_actions.append(
+            "Foreign-host journals: state/ holds journal rows another machine wrote (a copied state/ folder). Their orders are not "
+            "this machine's to cancel (the boot reconcile halts with FOREIGN_ORDER); archive the copied journals before arming here."
+        )
+    ok = (f"{len(scanned)} stamped journal(s) scanned, {stamped_rows} stamped row(s), "
+          f"{sum(foreign_rows.values())} from another machine"
+          + (f", {len(unreadable)} unreadable (skipped)" if unreadable else "")
+          + (f", {len(truncated)} capped at {JOURNAL_MAX_LINES} lines" if truncated else "")
+          + (" | this machine's host id is shared or empty: every stamped row is another machine's" if shared and stamped_rows else ""))
+    return _check("owner_foreign_host_journals", title, [], ok,
+                  {"state_present": True, "host_id_shared_or_empty": shared, "journals_scanned": scanned, "foreign_rows": foreign_rows,
+                   "unreadable": unreadable, "truncated": truncated},
+                  warnings=warnings, hard=False)
+
+
+# ---------------------------------------------------------------------------
 # Entry point used by apex.full_app_readiness_doctor.run_readiness_doctor
 # ---------------------------------------------------------------------------
 
@@ -1112,5 +1243,6 @@ def run_w62_checks(root: Path, owner_actions: list[str], *, env: Mapping[str, st
             check_live_status_feeds(root, now=now, env=env), check_rust_stage_kernels_contract(root),
             check_rust_native_build(root, owner_actions),
         ],
-        "owner_posture": [check_owner_mainnet_posture(root, owner_actions), check_owner_disk_space(root, owner_actions, disk_usage)],
+        "owner_posture": [check_owner_mainnet_posture(root, owner_actions), check_owner_disk_space(root, owner_actions, disk_usage),
+                          check_owner_foreign_host_journals(root, owner_actions, env)],
     }

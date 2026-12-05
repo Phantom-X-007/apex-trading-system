@@ -125,8 +125,8 @@ def test_real_repo_cli_default_ascii_and_full_security_audit():
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
     out = proc.stdout
     assert "VERDICT: READY_DISARMED" in out
-    # Wave 62: 32 checks; every hard check passes (advisory WARNs -- stale native build, owner switches, disk -- vary per host)
-    assert re.search(r"Checks: \d+/32 PASS, \d+ WARN \(\d+ advisory\), 0 FAIL \| Hard: (\d+)/\1 PASS", out), out[:600]
+    # Wave 62: 33 checks; every hard check passes (advisory WARNs -- stale native build, owner switches, disk, foreign-host journals -- vary per host)
+    assert re.search(r"Checks: \d+/33 PASS, \d+ WARN \(\d+ advisory\), 0 FAIL \| Hard: (\d+)/\1 PASS", out), out[:600]
     assert "7/7 PASS, 0 violations" in out
     assert "OWNER GO-LIVE ACTION ITEMS:" in out
     # Pure color-free ASCII output
@@ -165,7 +165,7 @@ def test_real_repo_cli_json_schema_viewer_safe_and_deterministic():
     assert data1["three_plane_isolated"] is True
     assert data1["security_audit_skipped"] is True
     summary = data1["summary"]
-    assert summary["total_checks"] == 32 and summary["failed"] == 0 and summary["any_armed"] is False
+    assert summary["total_checks"] == 33 and summary["failed"] == 0 and summary["any_armed"] is False
     assert summary["hard_passed"] == summary["hard_checks"] and summary["hard_warned"] == 0
     assert summary["warned"] == summary["advisory_warned"]
     assert data1["content_sha256"] == data2["content_sha256"]
