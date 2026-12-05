@@ -413,3 +413,22 @@ def test_backlog_coalesces_repeated_events_and_keeps_every_outcome(tmp_path, own
     res = [x for x in recs if x.get("event") == "JOURNAL_RESUMED"]
     assert len(res) == 1 and sum(res[0]["coalesced"].values()) == dropped
     assert sum(1 for x in recs if x.get("k") == "outcome") == n
+
+
+def test_a_failed_heartbeat_stamp_is_reported_not_silent(tmp_path, owner_key, monkeypatch):
+    """#651 review P2: os.utime failing (EROFS/EACCES) left the heartbeat stale with nothing logged; it is now a reported state fault."""
+    clock, bn, hl, d = _two_runners(tmp_path, owner_key)
+    logs = []
+    a = runner(LR.LIVE_MAINNET_CANARY, d, clock, bn, hl)
+    a.log = logs.append
+    a.start()
+    real_utime = os.utime
+
+    def ro(path, *args, **kw):
+        if str(path).endswith(".lock"):
+            raise OSError(errno.EROFS, "read-only file system")
+        return real_utime(path, *args, **kw)
+
+    monkeypatch.setattr(os, "utime", ro)
+    a.ex.lock.stamp()
+    assert any("state lock stamp write failed" in line for line in logs), logs

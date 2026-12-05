@@ -396,6 +396,20 @@ class _RunnerLock(X.StateLock):
             self.stamp()
             self.runner._state_fault("state lock", e)
 
+    def stamp(self) -> None:
+        """As X.StateLock.stamp, but a stamp that fails (EROFS, EACCES) is reported, never silent (#651 review): an unstamped heartbeat
+        goes stale while this runner trades, so another start could take the book over."""
+        try:
+            ns = int(self.wall_ms()) * 1_000_000
+            os.utime(self.path, ns=(ns, ns))
+            self.ident = X.lock_ident(os.stat(self.path))
+        except OSError as e:
+            if self.runner is not None:
+                self.runner._state_fault("state lock stamp", e)
+            return
+        if self.runner is not None:
+            self.runner._state_ok("state lock stamp")
+
     def owner(self) -> str:
         """"mine", "gone" or "other". Mine only on proof: our token in the file, or (bytes unreadable or unparseable) the very file this
         runner created, last wrote or last stamped, by X.lock_ident (device, inode AND modification time). Reads and stat work on a full
