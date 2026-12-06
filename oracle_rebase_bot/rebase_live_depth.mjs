@@ -34,8 +34,13 @@ export const MAX_TICK_SCAN_COUNT = 128;
 
 const PPM = 1_000_000n;
 const MAX_U128 = (1n << 128n) - 1n;
-const MIN_TICK = -887_272n;
-const MAX_TICK = 887_272n;
+export const MIN_TICK = -887_272n; // TickMath.MIN_TICK
+export const MAX_TICK = 887_272n; // TickMath.MAX_TICK
+// UniswapV3Factory.enableFeeAmount: require(tickSpacing > 0 && tickSpacing < 16384). A pool reporting anything else is
+// not a V3 pool: its row is refused before its spacing ever reaches the tick cache or a tick / bitmap read.
+export const MAX_V3_TICK_SPACING = 16_383n;
+export const INT16_MIN = -32_768n;
+export const INT16_MAX = 32_767n;
 export const MIN_SQRT_RATIO = 4_295_128_739n; // TickMath.MIN_SQRT_RATIO = sqrtAtTick(MIN_TICK)
 export const MAX_SQRT_RATIO = 1_461_446_703_485_210_103_287_273_052_203_988_822_378_723_970_342n; // sqrtAtTick(MAX_TICK)
 const ceilDivPos = (n, d) => (n === 0n ? 0n : (n + d - 1n) / d);
@@ -159,7 +164,7 @@ export function quoteV2ExactIn(amountIn, reserveIn, reserveOut, feeBps) {
 export function v3Boundaries(tick, spacing, zeroForOne, count) {
   const t = BigInt(tick);
   const sp = BigInt(spacing);
-  if (sp <= 0n) throw new SafetyError("INVALID_INPUT", "tickSpacing must be positive");
+  if (sp <= 0n || sp > MAX_V3_TICK_SPACING) throw new SafetyError("LIVE_DEPTH_POOL_INVALID", "tickSpacing is not a V3 spacing");
   const lower = t - (((t % sp) + sp) % sp);
   const out = [];
   for (let k = 0n; k <= BigInt(count); k++) {

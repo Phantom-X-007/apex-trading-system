@@ -51,7 +51,7 @@ import {
 } from "./rpc_safety.mjs";
 import {
   DEFAULT_TICK_SCAN_COUNT, FN_BALANCE_OF, FN_MAX_DEPOSIT, FN_POOL_FEE, FN_POOL_LIQUIDITY, FN_POOL_TICK_SPACING, FN_POOL_TICKS, FN_TICK_BITMAP,
-  MAX_TICK_SCAN_COUNT, SIZING_LIVE, SIZING_STATIC_FALLBACK, assertSlot0Consistent, planV3Ticks, quoteV2ExactIn, quoteV3ExactIn,
+  INT16_MAX, INT16_MIN, MAX_TICK, MAX_TICK_SCAN_COUNT, MAX_V3_TICK_SPACING, MIN_TICK, SIZING_LIVE, SIZING_STATIC_FALLBACK, assertSlot0Consistent, planV3Ticks, quoteV2ExactIn, quoteV3ExactIn,
   sizeRebaseRouteExact, sqrtPriceAtTick, v3BitmapWords, v3Boundaries, v3OnChainStops, validateV3Pool,
 } from "./rebase_live_depth.mjs";
 
@@ -559,11 +559,18 @@ export function sampleRebaseArbInputs(nowMs) {
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 const PPM = 1_000_000n;
-const liveDepthConfigured = (v) => Boolean(v.assetAddress && v.assetPriceUsd && v.flashLiquidityHolder);
+// assetPriceUsd is checked for PRESENCE: a configured price of 0 (or "0") is a bad price that refuses the row, never
+// "unconfigured" (which would size it from the static defaults)
+const liveDepthConfigured = (v) => Boolean(v.assetAddress && v.assetPriceUsd != null && v.flashLiquidityHolder);
 const ROUND1_MAX_ITEMS = 148; // readAtLiveHead's single-call fast path: items + 2 head reads <= its 150-call chunk
 const PREFETCH_MAX_TICKS = 24;
 const TICK_CACHE_MAX = 4_096;
-const REFUSE_CODES = new Set(["LIVE_DEPTH_STATE_MISMATCH", "LIVE_DEPTH_SLOT0_INCONSISTENT", "LIVE_DEPTH_FEE_INVALID", "LIVE_DEPTH_POOL_INVALID"]);
+// Only a genuinely unavailable read (a failed call, the pinned tick read, the read range reaching the tick bounds) sizes
+// a live row from the static config, bound by what the head read witnessed. Every other error - a bad row config, a
+// pool that is not a V3 pool, an invariant failure - refuses the row.
+const FALLBACK_CODES = new Set(["LIVE_DEPTH_READ_FAILED", "TICK_RANGE_EDGE"]);
+const refuseCode = (e) => (/^[A-Z][A-Z0-9_]{0,63}$/.test(String(e?.code)) ? e.code : "ROW_EVAL_ERROR");
+const validSpacing = (sp) => typeof sp === "bigint" && sp > 0n && sp <= MAX_V3_TICK_SPACING;
 
 /**
  * Per V3 pool (`chainId:pool`), the tick, spacing and initialized ticks the last scan saw. The next head multicall
@@ -572,7 +579,10 @@ const REFUSE_CODES = new Set(["LIVE_DEPTH_STATE_MISMATCH", "LIVE_DEPTH_SLOT0_INC
  */
 export const V3_TICK_CACHE = new Map();
 
-/** Initialized ticks within `count` spacings of `tick` in the bitmap words read, nearest first (at most PREFETCH_MAX_TICKS). */
+/**
+ * Initialized ticks within `count` spacings of `tick` in the bitmap words read, nearest first (at most
+ * PREFETCH_MAX_TICKS), and only ticks in [MIN_TICK, MAX_TICK]: a bitmap bit outside the tick range is never cached.
+ */
 function initializedNear(bitmap, tick, spacing, count) {
   const sp = BigInt(spacing);
   const c = BigInt(tick) / sp - (BigInt(tick) % sp < 0n ? 1n : 0n);
@@ -580,10 +590,27 @@ function initializedNear(bitmap, tick, spacing, count) {
   for (let d = 0n; d <= BigInt(count) + 1n && out.length < PREFETCH_MAX_TICKS; d++) {
     for (const x of d === 0n ? [c] : [c - d, c + d]) {
       const bits = bitmap.get(x >> 8n);
-      if (bits !== undefined && ((bits >> (x & 255n)) & 1n) === 1n) out.push(x * sp);
+      if (bits !== undefined && ((bits >> (x & 255n)) & 1n) === 1n && x * sp >= MIN_TICK && x * sp <= MAX_TICK) out.push(x * sp);
     }
   }
   return out.slice(0, PREFETCH_MAX_TICKS);
+}
+
+/**
+ * The round-1 prefetch reads for one cached pool, or null when the entry is not one a V3 pool can produce (then the
+ * entry is dropped, never sent): one bad entry must not fail the shared head multicall for every vault.
+ */
+function prefetchItems(c) {
+  try {
+    if (!c || typeof c.tick !== "bigint" || c.tick < MIN_TICK || c.tick > MAX_TICK || !validSpacing(c.spacing)) return null;
+    if (!Number.isSafeInteger(c.count) || c.count < 1 || c.count > MAX_TICK_SCAN_COUNT || !Array.isArray(c.init)) return null;
+    if (c.init.length > PREFETCH_MAX_TICKS || c.init.some((t) => typeof t !== "bigint" || t < MIN_TICK || t > MAX_TICK)) return null;
+    const words = v3BitmapWords(c.tick, c.spacing, c.count);
+    if (words.some((w) => w < INT16_MIN || w > INT16_MAX)) return null;
+    return { words, ticks: c.init };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -595,11 +622,15 @@ function initializedNear(bitmap, tick, spacing, count) {
  */
 function prepareLiveDepth(v, pv, shape, head, tickCache, cacheKey) {
   if (!liveDepthConfigured(v)) return { result: { liveDepth: null, reason: "LIVE_DEPTH_UNCONFIGURED" } };
-  if (!shape || pv.rateWad === null) return { result: { liveDepth: null, reason: "LIVE_DEPTH_READ_FAILED" } };
   let witnessed = null;
-  const settle = (e) => (REFUSE_CODES.has(e?.code)
-    ? { liveDepth: null, reason: null, refuse: e.code }
-    : { liveDepth: null, reason: "LIVE_DEPTH_READ_FAILED", witnessed });
+  // Fallback ONLY on an unavailable read (e null, or a FALLBACK_CODES error); anything else refuses the row. Any error
+  // also evicts this pool's tick-cache entry, so nothing it produced is prefetched again.
+  const settle = (e) => {
+    if (e != null) tickCache.delete(cacheKey);
+    return e == null || FALLBACK_CODES.has(e?.code)
+      ? { liveDepth: null, reason: "LIVE_DEPTH_READ_FAILED", witnessed }
+      : { liveDepth: null, reason: null, refuse: refuseCode(e) };
+  };
   try {
     const v2 = String(v.poolKind || "v3_slot0").toLowerCase() === "v2_reserves";
     const L = pv.live;
@@ -607,11 +638,19 @@ function prepareLiveDepth(v, pv, shape, head, tickCache, cacheKey) {
     const feeBps = v2 ? BigInt(v.dexSwapFeeBps ?? 30) : L.feePpm == null ? null : (L.feePpm + 99n) / 100n;
     // a paused / broken pool (dynamic fee() = 1e6 ppm) refuses THIS row; it never reaches evaluateRebaseArb
     if ((!v2 && L.feePpm != null && L.feePpm >= PPM) || (feeBps !== null && (feeBps < 0n || feeBps >= BPS))) refuse("LIVE_DEPTH_FEE_INVALID", "pool fee is not below 100%");
+    // a spacing no V3 factory allows (0, negative, >= 16384) is not a V3 pool: refuse before it reaches the cache
+    if (!v2 && L.tickSpacing != null && !validSpacing(L.tickSpacing)) refuse("LIVE_DEPTH_POOL_INVALID", "tickSpacing is not a V3 spacing");
+    // the pool's own facts first: they bind any fallback below, whatever the row config says
+    witnessed = { dexSwapFeeBps: feeBps, liquidityZero: !v2 && L.liquidity === 0n, lenderUsdMicro: null, vaultCapUsdMicro: null };
+    // the row's live-depth config: a bad value refuses the row (it never falls back to the static defaults)
     const count = reqInt("tickScanCount", Number(v.tickScanCount ?? DEFAULT_TICK_SCAN_COUNT), { min: 1, max: MAX_TICK_SCAN_COUNT });
+    const assetPriceUsdMicro = reqPos("assetPriceUsdMicro", parseDecimalToScaled("assetPriceUsd", v.assetPriceUsd, 6));
+    if (!shape || pv.rateWad === null) return { result: settle(null) };
     if (!v2 && pv.sqrtPriceX96 !== null && pv.tick != null) {
       assertSlot0Consistent(pv.sqrtPriceX96, pv.tick);
-      if (L.tickSpacing != null && L.tickSpacing > 0n) {
+      if (L.tickSpacing != null) {
         const prev = tickCache.get(cacheKey);
+        if (prev && prev.spacing !== L.tickSpacing) { pv.bitmap = new Map(); pv.pre = new Map(); } // read under another spacing
         const fromBitmap = pv.bitmap.size ? initializedNear(pv.bitmap, pv.tick, L.tickSpacing, count) : null;
         if (tickCache.size >= TICK_CACHE_MAX && !prev) tickCache.clear();
         tickCache.set(cacheKey, { tick: pv.tick, spacing: L.tickSpacing, count, init: fromBitmap ?? (prev?.spacing === L.tickSpacing ? prev.init : []) });
@@ -620,19 +659,18 @@ function prepareLiveDepth(v, pv, shape, head, tickCache, cacheKey) {
     let down = pv.poolRateWad;
     let up = pv.poolRateUpWad;
     if (!v2) {
-      if (pv.sqrtPriceX96 === null) return { result: { liveDepth: null, reason: "LIVE_DEPTH_READ_FAILED" } };
+      if (pv.sqrtPriceX96 === null) return { result: settle(null) };
       down = poolRateWadFromSqrtPriceX96(pv.sqrtPriceX96, shape);
       up = poolRateWadFromSqrtPriceX96(pv.sqrtPriceX96, { ...shape, roundUp: true });
     }
-    if (down === null || up === null) return { result: { liveDepth: null, reason: "LIVE_DEPTH_READ_FAILED" } };
+    if (down === null || up === null) return { result: settle(null) };
     const direction = pv.rateWad > up ? DIR_BUY_DEX_REDEEM_VAULT : pv.rateWad < down ? DIR_DEPOSIT_VAULT_SELL_DEX : null;
-    if (!direction) return { result: { liveDepth: null, reason: "NO_DISLOCATION" } };
+    if (!direction) return { result: { liveDepth: null, reason: "NO_DISLOCATION", witnessed } };
     const buy = direction === DIR_BUY_DEX_REDEEM_VAULT;
-    const assetPriceUsdMicro = reqPos("assetPriceUsdMicro", parseDecimalToScaled("assetPriceUsd", v.assetPriceUsd, 6));
     const [vaultDecimals, assetDecimals] = shape.vaultIsToken0 ? [shape.token0Decimals, shape.token1Decimals] : [shape.token1Decimals, shape.token0Decimals];
     const toUsd = (raw) => (raw == null ? null : mulDivFloor(raw, assetPriceUsdMicro, 10n ** BigInt(assetDecimals)));
     const vaultCapRaw = buy ? L.redeemBufRaw : L.maxDepositRaw;
-    witnessed = { dexSwapFeeBps: feeBps, liquidityZero: !v2 && L.liquidity === 0n, lenderUsdMicro: toUsd(L.lenderRaw), vaultCapUsdMicro: toUsd(vaultCapRaw) };
+    witnessed = { ...witnessed, lenderUsdMicro: toUsd(L.lenderRaw), vaultCapUsdMicro: toUsd(vaultCapRaw) };
     if (L.lenderRaw == null || vaultCapRaw == null) return { result: settle(null) };
     const base = { direction, vaultCapRaw, lenderRaw: L.lenderRaw, assetDecimals, vaultDecimals, assetPriceUsdMicro, assetAddress: v.assetAddress.toLowerCase() };
     const evidence = { blockNumber: head.number, capacitySource: buy ? "redeem_buffer_balance" : "max_deposit", vaultCapRaw, lenderRaw: L.lenderRaw };
@@ -758,13 +796,15 @@ export async function scanRebaseArb({ cfg, rpc, nowMs = Date.now(), sample = fal
     // same one-block read, while the read stays one call.
     for (let idx = 0; idx < vaults.length; idx++) {
       const v = vaults[idx];
-      const c = liveDepthConfigured(v) && String(v.poolKind || "v3_slot0").toLowerCase() !== "v2_reserves" ? tickCache.get(`${cfg.chainId}:${String(v.poolAddress).toLowerCase()}`) : null;
+      const key = `${cfg.chainId}:${String(v.poolAddress).toLowerCase()}`;
+      const c = liveDepthConfigured(v) && String(v.poolKind || "v3_slot0").toLowerCase() !== "v2_reserves" ? tickCache.get(key) : null;
       if (!c) continue;
-      const words = v3BitmapWords(c.tick, c.spacing, c.count);
-      if (calls.length + words.length + c.init.length > ROUND1_MAX_ITEMS) continue;
+      const pre = prefetchItems(c);
+      if (!pre) { tickCache.delete(key); continue; } // an entry no V3 pool can produce is dropped, never sent
+      if (calls.length + pre.words.length + pre.ticks.length > ROUND1_MAX_ITEMS) continue;
       const pool = String(v.poolAddress).toLowerCase();
-      for (const w of words) { calls.push({ target: pool, fn: FN_TICK_BITMAP, args: [w] }); callMeta.push({ idx, role: "bitmap", key: w }); }
-      for (const t of c.init) { calls.push({ target: pool, fn: FN_POOL_TICKS, args: [t] }); callMeta.push({ idx, role: "pre", key: t }); }
+      for (const w of pre.words) { calls.push({ target: pool, fn: FN_TICK_BITMAP, args: [w] }); callMeta.push({ idx, role: "bitmap", key: w }); }
+      for (const t of pre.ticks) { calls.push({ target: pool, fn: FN_POOL_TICKS, args: [t] }); callMeta.push({ idx, role: "pre", key: t }); }
     }
 
     // Vault rate and pool price come from one block on the VERIFIED chain; a head that is not provably live is our
@@ -824,10 +864,12 @@ export async function scanRebaseArb({ cfg, rpc, nowMs = Date.now(), sample = fal
     // of them, pinned to the witnessed head block. A row that fails here falls back alone.
     const prepared = vaults.map((v, idx) => {
       if (rowChainSkip(v, chainId)) return { result: { liveDepth: null, reason: null } };
+      const key = `${cfg.chainId}:${String(v.poolAddress).toLowerCase()}`;
       try {
-        return prepareLiveDepth(v, perVault[idx], poolShape[idx], head, tickCache, `${cfg.chainId}:${String(v.poolAddress).toLowerCase()}`);
-      } catch {
-        return { result: { liveDepth: null, reason: "LIVE_DEPTH_READ_FAILED" } };
+        return prepareLiveDepth(v, perVault[idx], poolShape[idx], head, tickCache, key);
+      } catch (e) {
+        tickCache.delete(key); // an unexpected error refuses the row (never a static-default plan) and evicts its pool
+        return { result: { liveDepth: null, reason: null, refuse: refuseCode(e) } };
       }
     });
     const pinned = prepared.filter((p) => p.items);
