@@ -1814,7 +1814,7 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
         else forward.push(plan);
       }
       const res = await session.executePlans(forward);
-      eulerCooldown.record(res?.results, cycle);
+      eulerCooldown.record(res?.results, cycle, e.cooldownKeys);
       return { ...res, scanOnlyChains, planSkips: [...m.skipped, ...e.skipped, ...refused] };
     },
     statusFields: () => session.statusFields(),

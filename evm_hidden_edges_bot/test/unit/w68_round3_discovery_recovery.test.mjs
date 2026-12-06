@@ -22,6 +22,7 @@ import * as LP from "../../hidden_edges_live_plans.mjs";
 import * as R from "../../hidden_edges_runner.mjs";
 import * as S from "../../rpc_and_safety.mjs";
 import * as W from "../../morpho_preliq_watcher.mjs";
+import * as EUL from "../../euler_evc_scanner.mjs";
 
 const WAD = 10n ** 18n;
 const E6 = 10n ** 6n;
@@ -387,7 +388,7 @@ describe("W68 round 3 P2-a: an Euler plan whose batch simulation reverts cannot 
     const { plans, skipped } = await LP.buildEulerEvcPlans({
       eulerPlans: [readyEuler(liquidator, { opportunityId: "hot", violator: addr(0x111), expectedNetUsdMicro: 9_000_000_000n }), readyEuler(liquidator, { opportunityId: "ok", violator: addr(0x222) })],
       routes: new Map([[VAULT, eulerRoute(1)]]), evc: EVC, chainId: 1, signerAddress: signer.address, liquidatorSubAccountId: 255, nowMs: NOW, nativeUsdMicro: ETH_USD,
-      maxPlans: 1, cooldown: (id) => (id === "euler_evc:hot" ? "reverted" : null),
+      maxPlans: 1, cooldown: (key) => (key.startsWith("euler_evc:hot|") ? "reverted" : null),
       ethCall: async (_cid, { data }) => {
         reads.push(data);
         return `0x${w64(1_000n)}${w64(10_000n)}`;
@@ -396,6 +397,59 @@ describe("W68 round 3 P2-a: an Euler plan whose batch simulation reverts cannot 
     assert.deepEqual(plans.map((p) => p.id), ["euler_evc:ok"]);
     assert.deepEqual(skipped.map((s) => [s.id, s.reason.split(":")[0]]), [["euler_evc:hot", "SIM_REVERT_COOLDOWN"]]);
     assert.equal(reads.length, 1, "the cooling plan was not read");
+  });
+
+  // ---- PR #738 round-3 review (P2): the cool-down must key on the exact plan, not a truncated id ----------------------
+  it("scanned ids are distinct across all 256 EVC sub-accounts of one owner and pass reqId (before: one id for all 256)", () => {
+    const owner = addr(0x12345678);
+    const vault = addr(0xeeeeee);
+    const ids = EUL.enumerateSubAccounts(owner).map(({ address }) => EUL.eulerOpportunityId("ethereum", vault, address));
+    assert.equal(new Set(ids).size, 256);
+    for (const id of ids) assert.equal(S.reqId("opportunityId", id), id);
+    // the longest chain name still fits
+    assert.equal(S.reqId("opportunityId", EUL.eulerOpportunityId("x".repeat(40), vault, owner)).length <= 96, true);
+  });
+
+  it("a reverting sub-account does not cool down its healthy sibling, even ranked above it (before: both skipped)", async () => {
+    const owner = addr(0x12345678);
+    const [sub0, sub1] = [0, 1].map((i) => EUL.deriveEvcSubAccount(owner, i));
+    const onCall = (c) => {
+      const ok = checkLiquidationOk(c);
+      if (ok) return ok;
+      if (c.to === EVC && String(c.data).toLowerCase().includes(hex(sub0))) return { revert: "0x" };
+      return null;
+    };
+    await withArmed({ euler: eulerRoute(1), onCall }, async ({ live, mock, liquidator }) => {
+      const p0 = readyEuler(liquidator, { opportunityId: EUL.eulerOpportunityId("ethereum", VAULT, sub0), violator: sub0, expectedNetUsdMicro: 1_000_000_000n });
+      const p1 = readyEuler(liquidator, { opportunityId: EUL.eulerOpportunityId("ethereum", VAULT, sub1), violator: sub1, expectedNetUsdMicro: 80_000_000n });
+      const c1 = await live.execute({ morpho: { plans: [] }, euler: { plans: [p0] }, nowMs: NOW });
+      assert.deepEqual(c1.results.map((r) => r.outcome), ["SIMULATION_FAILED"]);
+      const c2 = await live.execute({ morpho: { plans: [] }, euler: { plans: [p0, p1] }, nowMs: NOW });
+      assert.deepEqual(c2.results.map((r) => [r.id, r.outcome]), [[`euler_evc:${p1.opportunityId}`, "BROADCAST"]], JSON.stringify(c2));
+      assert.deepEqual(c2.planSkips.map((s) => [s.id, s.reason.split(":")[0]]), [[`euler_evc:${p0.opportunityId}`, "SIM_REVERT_COOLDOWN"]]);
+      assert.equal(sentCount(mock) > 0, true);
+    });
+  });
+
+  it("the cool-down keys on the collateral set: a changed set is a new plan; a transport outage never counts", async () => {
+    const signer = SG.createSigner(`0x${"5a".repeat(32)}`);
+    const liquidator = LP.evcSubAccount(signer.address, 255);
+    const keys = [];
+    const opp = readyEuler(liquidator, { opportunityId: "same", violator: addr(0x111) });
+    const { cooldownKeys } = await LP.buildEulerEvcPlans({
+      eulerPlans: [opp], routes: new Map([[VAULT, eulerRoute(1)]]), evc: EVC, chainId: 1, signerAddress: signer.address, liquidatorSubAccountId: 255,
+      nowMs: NOW, nativeUsdMicro: ETH_USD, maxPlans: 1, cooldown: (k) => { keys.push(k); return null; },
+      ethCall: async () => `0x${w64(1_000n)}${w64(10_000n)}`,
+    });
+    assert.equal(keys.length, 1);
+    assert.match(keys[0], /^euler_evc:same\|0x[0-9a-f]{40}/);
+    assert.equal(cooldownKeys.get("euler_evc:same"), keys[0]);
+    const cd = LP.createSimRevertCooldown();
+    cd.record([{ id: "euler_evc:same", source: "euler_evc", outcome: "SIMULATION_FAILED" }], 1, cooldownKeys);
+    assert.notEqual(cd.reasonFor(keys[0], 2), null, "the exact plan cools down");
+    assert.equal(cd.reasonFor("euler_evc:same|0xother", 2), null, "the same violator with another collateral set is read");
+    cd.record([{ id: "euler_evc:x", source: "euler_evc", outcome: "SIMULATION_FAILED", reason: "REVERTED_TRANSPORT" }], 1);
+    assert.equal(cd.reasonFor("euler_evc:x", 2), null, "a transport outage is not the plan's fault");
   });
 });
 

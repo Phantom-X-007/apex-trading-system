@@ -256,23 +256,29 @@ export function createSimRevertCooldown({ maxCycles = SIM_REVERT_COOLDOWN_MAX_CY
       const e = entries.get(id);
       return e && cycle < e.until ? `the batch simulation reverted ${e.strikes} time(s) in a row; next read at cycle ${e.until}` : null;
     },
-    /** Record one cycle's signer results (only euler_evc plans count). */
-    record(results, cycle) {
+    /**
+     * Record one cycle's signer results (only euler_evc plans count). `keys` (optional, from buildEulerEvcPlans'
+     * cooldownKeys) maps a plan id to its cool-down key (the plan id plus its collateral set), so a plan whose
+     * collateral legs changed is a new plan and is read again. A transport outage (REVERTED_TRANSPORT: no endpoint
+     * answered the simulation) says nothing about the plan and does not count.
+     */
+    record(results, cycle, keys = null) {
       for (const r of Array.isArray(results) ? results : []) {
         if (!r || r.source !== "euler_evc" || typeof r.id !== "string") continue;
+        const key = (keys instanceof Map ? keys.get(r.id) : null) ?? r.id;
         if (r.outcome === "BROADCAST") {
-          entries.delete(r.id);
+          entries.delete(key);
           continue;
         }
-        if (r.outcome !== "SIMULATION_FAILED") continue;
-        const strikes = Math.min((entries.get(r.id)?.strikes ?? 0) + 1, 30);
-        entries.delete(r.id);
+        if (r.outcome !== "SIMULATION_FAILED" || r.reason === "REVERTED_TRANSPORT") continue;
+        const strikes = Math.min((entries.get(key)?.strikes ?? 0) + 1, 30);
+        entries.delete(key);
         if (entries.size >= maxEntries) {
           let drop = null;
           for (const [k, v] of entries) if (drop === null || v.until < drop[1].until || (v.until === drop[1].until && k < drop[0])) drop = [k, v];
           entries.delete(drop[0]);
         }
-        entries.set(r.id, { strikes, until: cycle + 1 + Math.min(2 ** strikes, maxCycles) });
+        entries.set(key, { strikes, until: cycle + 1 + Math.min(2 ** strikes, maxCycles) });
       }
     },
     get size() {
@@ -313,13 +319,16 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
   const ready = [];
   const candidates = eulerPlans.filter((p) => p && p.kind === "EULER_EVC_BATCH_PLAN" && p.wouldExecute === true)
     .sort((a, b) => (netOf(b) > netOf(a) ? 1 : netOf(b) < netOf(a) ? -1 : 0));
+  const cooldownKeys = new Map();
   for (const p of candidates) {
     const id = `euler_evc:${p.opportunityId}`;
     if (chainRefusal) {
       skipped.push({ id, reason: chainRefusal });
       continue;
     }
-    const cooling = typeof cooldown === "function" ? cooldown(id) : null;
+    // cool-down identity: the plan (liability vault + violator sub-account, via the id) and its exact collateral set
+    const coolKey = `${id}|${[...collateralVaultsOf(p)].sort().join(",")}`;
+    const cooling = typeof cooldown === "function" ? cooldown(coolKey) : null;
     if (cooling) {
       skipped.push({ id, reason: `SIM_REVERT_COOLDOWN: ${String(cooling).slice(0, 120)}` });
       continue;
@@ -340,7 +349,7 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
       const listed = new Set((Array.isArray(route.collaterals) ? route.collaterals : []).map(lc));
       if (collaterals.some((c) => !listed.has(c))) throw new LiveSignerError("COLLATERAL_NOT_LISTED", "a collateral leg is not in this route's collaterals");
       if (!absent(route.minYieldBps) && !strictInt(route.minYieldBps, 1, 10_000)) throw new LiveSignerError("ROUTES_INVALID", "minYieldBps must be an integer in (0, 10000]");
-      ready.push({ p, id, route, liquidator, collaterals, expectedProfitWei, minYieldBps: BigInt(route.minYieldBps ?? 9_950) });
+      ready.push({ p, id, coolKey, route, liquidator, collaterals, expectedProfitWei, minYieldBps: BigInt(route.minYieldBps ?? 9_950) });
     } catch (err) {
       fail(id, err);
     }
@@ -375,11 +384,12 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
           ...buildEulerUnwindItems(r.route.items, ctx),
         ];
         plans.push({ id: r.id, source: "euler_evc", chainId, kind: "EOA", to: lc(evc), data: encodeEvcBatch(items, { evcAddress: evc }), value: 0n, expectedProfitWei: r.expectedProfitWei });
+        cooldownKeys.set(r.id, r.coolKey);
       } catch (err) {
         fail(r.id, err);
       }
     });
   }
   for (const r of ready.slice(next)) skipped.push({ id: r.id, reason: "MAX_PLANS_PER_CYCLE: not read this cycle, better plans fill the signer's per-cycle cut" });
-  return { plans, skipped };
+  return { plans, skipped, cooldownKeys };
 }
