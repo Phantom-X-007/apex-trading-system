@@ -4,8 +4,9 @@
  *   Fluid calls) or executeFlashSteps (0 bp Morpho / Balancer / Euler flash, or Aave).
  * The scanner finds and sizes the dislocation; the on-chain route is an owner-verified template keyed by opportunityId
  * in STABLE_DEPEG_EXECUTION_ROUTES_JSON ("amount": "FROM_PLAN" takes the scanner's optimal flash size through a
- * per-route `flashUsdMicroToRaw` scale). Only plans the redemption / par-arb gate ACCEPTED (never a hard knife-catch
- * on a broken peg) reach the signer; the executor enforces minProfit > 0 atomically.
+ * per-route `flashUsdMicroToRaw` scale). Only plans the gate ACCEPTED (never a hard knife-catch on a broken peg) reach
+ * the signer: the atomic-route gate for FLASH_STEPS / BATCH_STEPS routes, the redemption / par-arb gate otherwise; the
+ * executor enforces minProfit > 0 atomically.
  */
 
 import { bindV3Route, parseRouteTable, usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
@@ -29,6 +30,15 @@ export function depegLiveSpec(env = {}) {
     requiresV3: () => true,
     gasAsset: (cid) => (cid === 999 ? "HYPE" : cid === 43114 ? "AVAX" : cid === 196 ? "OKB" : cid === 9745 ? "XPL" : "ETH"),
   };
+}
+
+/**
+ * R-118 / KEEPERS-B-2: classify by the bound route, not the scanner kind. A V3 executeFlashSteps / executeBatchSteps
+ * route is one atomic transaction whose minProfit (> 0, enforced by bindV3Route) and no-balance-decrease checks run on
+ * chain, so it ends flat plus profit and never holds depeg inventory.
+ */
+export function isAtomicDepegRoute(route) {
+  return Boolean(route) && DEPEG_LIVE_PATHS.has(String(route.path));
 }
 
 export function loadDepegRoutes(env) {

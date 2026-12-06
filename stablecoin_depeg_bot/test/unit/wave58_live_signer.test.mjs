@@ -82,7 +82,7 @@ describe("depeg live plans", () => {
 });
 
 describe("runCycle armed end to end", () => {
-  it("sample plans the redemption gate did not accept are never signed; an accepted one is probed, signed and bundled", async () => {
+  it("R-118: the routed atomic plan passes the atomic-route gate and is probed, signed and bundled from runCycle itself; unrouted plans keep the solvency gate", async () => {
     const dir = tempDir();
     const mock = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor(30_000_000n) }); // $30 USDC -> $27 minProfit = 0.009 ETH > ~0.0053 ETH gas
     try {
@@ -97,13 +97,15 @@ describe("runCycle armed end to end", () => {
         assert.equal(doc.liveArmed, true);
         assert.equal(doc.dryRunOnly, false);
         assert.equal(doc.gas_balance_base_units, "3000000000000000000");
-        assert.equal(doc.liveExecution.broadcast, 0);
-        const own = doc.liveExecution.planSkips.find((s) => s.id === "stable_depeg:eth-usds-usdc-sky-litepsm");
-        assert.equal(own.reason, "REDEMPTION_GATE_NOT_ACCEPTED", "the sample has no verified live depeg state: fail closed");
-        assert.equal(mock.state.relayLog.length, 0);
-        const sample = doc.scanner.plans.find((p) => p.opportunityId === "eth-usds-usdc-sky-litepsm");
-        const out = await live.execute({ plans: [sample], acceptedIds: new Set(["eth-usds-usdc-sky-litepsm"]) });
-        assert.equal(out.broadcast, 1, JSON.stringify(out));
+        const evals = doc.nextgenRedemptionParArb.evaluations;
+        const own = evals.find((e) => e.opportunityId === "eth-usds-usdc-sky-litepsm");
+        assert.equal(own.gate, "ATOMIC_V3_ROUTE");
+        assert.equal(own.accepted, true, JSON.stringify(own.reasons));
+        const others = evals.filter((e) => e.opportunityId !== "eth-usds-usdc-sky-litepsm");
+        assert.ok(others.length > 0 && others.every((e) => e.gate !== "ATOMIC_V3_ROUTE" && e.accepted === false), "unrouted plans keep the solvency gate");
+        assert.ok(evals.every((e) => !(e.accepted && e.hardKnifeCatchBlocked)));
+        assert.equal(doc.liveExecution.broadcast, 1, JSON.stringify(doc.liveExecution));
+        assert.ok(doc.liveExecution.planSkips.every((s) => s.reason === "NO_EXECUTION_ROUTE"));
         const sent = S.parseSignedEip1559(mock.bundleTxs()[0]);
         assert.equal(sent.from, mock.signer.address);
         assert.equal(E.abiDecode([`${E.STEP_TUPLE}[]`, "address", "uint256"], `0x${sent.tx.data.slice(10)}`)[2], 27_000_000n);

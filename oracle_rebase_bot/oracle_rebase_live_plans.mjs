@@ -4,9 +4,10 @@
  *   trades -> executeFlashSteps (0 bp Morpho / Balancer / Euler, or Aave) or executeBatchSteps.
  * The scanners detect and size the edge (oracle-lag execution stays exactly as the scanners rank it); the on-chain route
  * is an owner-verified template keyed by opportunityId in ORACLE_REBASE_EXECUTION_ROUTES_JSON ("amount": "FROM_PLAN"
- * takes the scanner's optimal flash size through a per-route `flashUsdMicroToRaw` scale). Only plans whose
- * Pyth / Chainlink latency + Pendle spread gate ACCEPTED them reach the signer; the executor enforces minProfit > 0
- * atomically and the session signs with minProfit just under the probed profit.
+ * takes the scanner's optimal flash size through a per-route `flashUsdMicroToRaw` scale). Only gate-ACCEPTED plans
+ * reach the signer: atomic rebase / Pendle parity / matured-PT plans on an atomic route through the signer-simulation
+ * gate, oracle-lag and pull-to-par plans through the Pyth / Chainlink latency + Pendle spread gate; the executor
+ * enforces minProfit > 0 atomically and the session signs with minProfit just under the probed profit.
  */
 
 import { bindV3Route, parseRouteTable, usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
@@ -32,6 +33,14 @@ export function oracleRebaseLiveSpec(env = {}) {
     requiresV3: () => true,
     gasAsset: () => "ETH",
   };
+}
+
+/**
+ * KEEPERS-B-1: an owner V3 executeFlashSteps / executeBatchSteps route is one atomic transaction; the signer eth_calls
+ * and profit-probes that exact calldata and signs an on-chain minProfit (> 0, enforced by bindV3Route).
+ */
+export function isAtomicOracleRebaseRoute(route) {
+  return Boolean(route) && ORACLE_REBASE_LIVE_PATHS.has(String(route.path));
 }
 
 export function loadOracleRebaseRoutes(env) {
