@@ -539,8 +539,9 @@ export function createJupiterExternalQuoter({
       onlyDirectRoutes: "true",
       maxAccounts: "20",
     });
-    const dex = JUPITER_DEX_LABELS[request.venue];
-    if (dex) params.set("dexes", dex);
+    // Own keys only: a venue named "constructor" / "toString" must not put `function Object() { ... }` into the query.
+    const dex = Object.hasOwn(JUPITER_DEX_LABELS, request.venue) ? JUPITER_DEX_LABELS[request.venue] : null;
+    if (typeof dex === "string" && dex) params.set("dexes", dex);
     return readOnlyJsonGet(fetchImpl, `${JUPITER_QUOTE_URL}?${params}`, { apiKey, timeoutMs });
   };
 }

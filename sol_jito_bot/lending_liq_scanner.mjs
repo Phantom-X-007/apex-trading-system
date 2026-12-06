@@ -27,6 +27,7 @@ import {
   checkSlotFreshness,
   errText,
   formatUsdMicros,
+  findBlockedProtocolPath,
   isBlockedProtocol,
   minBigInt,
   mulDivDown,
@@ -249,8 +250,23 @@ export function evaluateLendingLiquidation(obligation, jitoConfig = {}) {
     }
   }
 
+  // 1b. Hard Line 5: the same refusal for Drift's staked SOL (dSOL) and for Drift named anywhere else in the obligation:
+  //     collateral / debt symbols and mints (text or raw bytes), reserve and lookup-table addresses, and every program id,
+  //     account and instruction-data payload of a supplied `execution` block.
+  const namedField = ["collateralSymbol", "collateralMint", "collateralAsset", "debtSymbol", "debtMint", "debtAsset"].find((f) =>
+    isBlockedProtocol(obligation?.[f]),
+  );
+  const blockedPath = namedField ?? findBlockedProtocolPath(obligation);
+  if (blockedPath != null) {
+    return reject("BLOCKED_PROTOCOL_DRIFT", `Rejected fail-closed: Drift / Drift's dSOL (Hard Line 5) found in ${blockedPath}`, {
+      blocked: true,
+      blockedField: blockedPath,
+    });
+  }
+
   // 2. Strict allowlist verification for lending protocol, flash provider, and unwind DEX
-  const protoMeta = VERIFIED_LENDING_PROTOCOLS[protocolKey];
+  // Own keys only: a prototype name ("constructor", "__proto__") must never pass as a verified lending protocol.
+  const protoMeta = Object.hasOwn(VERIFIED_LENDING_PROTOCOLS, protocolKey) ? VERIFIED_LENDING_PROTOCOLS[protocolKey] : null;
   if (!protoMeta) {
     return reject(
       "UNVERIFIED_LENDING_PROTOCOL",
