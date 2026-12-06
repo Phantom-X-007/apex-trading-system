@@ -18,13 +18,20 @@
  * build can never decide. A native throw falls back to the twin (which raises its own refusal for a real one), and
  * `crossCheck: true` runs both and serves the twin on any mismatch. `APEX_RUST_CORE=0` forces the twins.
  *
- * Nothing here sends, signs or holds a key: it answers numbers, and the disarmed runner acts on them.
+ * W67 (SPEED-2 / R-230, SPEED-5 / R-233):
+ *   - Meteora DLMM `baseFeePowerFactor` (0..9) is the 20th pool field, as in `rust/apex-napi/src/kernels.rs` and the Python
+ *     twin: base fee = base_factor * bin_step * 10 * 10^power. A DLMM quote with power > 0 routes to native only when the build
+ *     reports `solana_dlmm_fee_power_max() == 9` (the bridge `rust/apex-napi/index.mjs` refuses any other build), else the twin.
+ *   - `selfTest: true` runs fixed parity vectors through native and twin once per load; any mismatch or one-sided refusal routes
+ *     every kernel back to the twins. The armed runner loads with its keyless scanner env (`scannerEnv`), never the signing env.
+ *
+ * Nothing here sends, signs or holds a key: it answers numbers, and the runner acts on them.
  */
 
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { enforceDisarmedMode, errText } from "./sol_rpc_safety.mjs";
+import { LiveArmViolationError, enforceDisarmedMode, errText } from "./sol_rpc_safety.mjs";
 
 export const NATIVE_SPEED_SCHEMA = "apex.sol_jito.native_speed_kernels.v1";
 export const NATIVE_ADDON_SPECIFIERS = Object.freeze(["../rust/apex-napi/index.mjs"]);
@@ -85,6 +92,8 @@ export const DLMM_FEE_PRECISION = 1_000_000_000n;
 export const DLMM_MAX_FEE_RATE = 100_000_000n;
 export const DLMM_BASIS_POINT_MAX = 10_000n;
 export const DLMM_VARIABLE_FEE_SCALE = 100_000_000_000n;
+/** solana_amm.rs `DLMM_MAX_BASE_FEE_POWER` (also `solana_dlmm_fee_power_max()`); not part of the contract text. */
+export const DLMM_MAX_BASE_FEE_POWER = 9n;
 export const TRANSFER_FEE_BPS_DENOM = 10_000n;
 export const FLASH_REFERRAL_BPS_DENOM = 10_000n;
 export const MAX_TICKS = 1_024;
@@ -244,7 +253,11 @@ const DLMM_PARAM_FIELDS = Object.freeze([
   ["lastUpdateTimestamp", I64_MIN, I64_MAX],
 ]);
 
-/** DLMM pool tuple (19 fields, the binding's order). Every fee parameter is required: none is assumed. */
+/**
+ * DLMM pool tuple (20 fields: the binding's 19, then `baseFeePowerFactor`). Every fee parameter is required: none is assumed,
+ * except the base fee power, which defaults to 0 exactly as the Rust binding and the Python twin do (Meteora stores 0 for every
+ * pool created before the field existed). A power above 9 is refused, as on chain.
+ */
 export function normalizeDlmmPool(p) {
   if (!p || typeof p !== "object") refuse("a DLMM pool must be an object");
   const bins = items(required(p, "bins"), "bins", { maxLen: MAX_BINS }).map((b) => {
@@ -266,6 +279,7 @@ export function normalizeDlmmPool(p) {
     int(required(p, "clockUnixTs"), "clockUnixTs", I64_MIN, I64_MAX),
     ...DLMM_PARAM_FIELDS.map(([k, lo, hi]) => int(required(p, k), k, lo, hi)),
     ...transferTuple(p),
+    int(p.baseFeePowerFactor ?? 0n, "baseFeePowerFactor", 0n, DLMM_MAX_BASE_FEE_POWER),
   ];
 }
 
@@ -430,9 +444,10 @@ function dlmmReady(pool) {
   return [ir, vr];
 }
 
-function dlmmFeeRate(va, binStep, baseFactor, control) {
+function dlmmFeeRate(va, binStep, baseFactor, control, power = 0n) {
   const variable = control > 0n ? ceilDiv(control * (va * binStep) ** 2n, DLMM_VARIABLE_FEE_SCALE) : 0n;
-  return minB(baseFactor * binStep * 10n + variable, DLMM_MAX_FEE_RATE);
+  // solana_amm.rs `dlmm_ready`: base = base_factor * bin_step * 10 * 10^base_fee_power_factor (only the base fee scales).
+  return minB(baseFactor * binStep * 10n * 10n ** power + variable, DLMM_MAX_FEE_RATE);
 }
 
 function dlmmBinSwap(remaining, price, reserveOut, rate, swapForY) {
@@ -449,7 +464,7 @@ function dlmmBinSwap(remaining, price, reserveOut, rate, swapForY) {
 }
 
 function dlmmRun(amount, pool, refs) {
-  const [activeId, binStep, bins, swapForY, , baseFactor, , , , control, maxVa, va, , , , inBps, inMax, outBps, outMax] = pool;
+  const [activeId, binStep, bins, swapForY, , baseFactor, , , , control, maxVa, va, , , , inBps, inMax, outBps, outMax, power = 0n] = pool;
   const [ir, vr] = refs;
   const poolIn = amount - transferFee(amount, inBps, inMax);
   let remaining = poolIn;
@@ -465,7 +480,7 @@ function dlmmRun(amount, pool, refs) {
       activeEnd = binId;
       const reserveOut = swapForY ? reserveY : reserveX;
       if (reserveOut > 0n) {
-        const [u, f, o] = dlmmBinSwap(remaining, price, reserveOut, dlmmFeeRate(vaEnd, binStep, baseFactor, control), swapForY);
+        const [u, f, o] = dlmmBinSwap(remaining, price, reserveOut, dlmmFeeRate(vaEnd, binStep, baseFactor, control, power), swapForY);
         remaining -= u;
         used += u;
         fee += f;
@@ -628,10 +643,30 @@ const registry = {
   module: null,
   addon: null,
   families: { speed_stack: false, solana_amm: false },
+  dlmmFeePower: false,
+  selfTest: null,
   reason: "native addon not loaded (exact JS twins decide)",
   fns: new Map(),
   stats: { nativeCalls: 0, jsCalls: 0, nativeErrors: 0, parityChecks: 0, parityMismatches: 0 },
 };
+
+// A key-bearing env must never reach the read-only math loader (same key-name rule as `deriveScannerEnv`).
+const SECRET_ENV_KEY_RE = /(?:PRIVATE_KEY|KEYPAIR|MNEMONIC|SEED_PHRASE|SECRET_KEY|JITO_AUTH)/i;
+
+/** True when the module reports exactly the DLMM fee power range this twin implements (0..9). */
+function dlmmFeePowerCapable(mod, viaBridge) {
+  if (typeof mod?.solana_dlmm_fee_power_max === "function") {
+    try {
+      const max = mod.solana_dlmm_fee_power_max();
+      return (typeof max === "bigint" || Number.isSafeInteger(max)) && BigInt(max) === DLMM_MAX_BASE_FEE_POWER;
+    } catch {
+      return false;
+    }
+  }
+  // `rust/apex-napi/index.mjs` refuses to load any binary whose `solana_dlmm_fee_power_max()` is not 9 (it does not re-export
+  // the probe), so a loaded bridge is capable; an injected module without the probe is not.
+  return viaBridge && mod?.nativeLoaded === true;
+}
 
 function safeContract(mod, name) {
   try {
@@ -648,6 +683,8 @@ export function resetNativeSpeedKernels() {
   registry.module = null;
   registry.addon = null;
   registry.families = { speed_stack: false, solana_amm: false };
+  registry.dlmmFeePower = false;
+  registry.selfTest = null;
   registry.reason = "native addon not loaded (exact JS twins decide)";
   registry.fns = new Map();
   registry.stats = { nativeCalls: 0, jsCalls: 0, nativeErrors: 0, parityChecks: 0, parityMismatches: 0 };
@@ -657,27 +694,51 @@ export function resetNativeSpeedKernels() {
  * Tries the optional native addon once. Never throws for a missing / broken / stale addon: the twins keep deciding.
  * Honors `APEX_NAPI_DISABLE=1` and `APEX_RUST_CORE=0`.
  * `importFn(urlHref)` is injectable for hermetic tests; `crossCheck` runs native and twin side by side.
+ *
+ * Armed processes (SPEED-2): pass the runner's keyless, disarmed `scannerEnv` (`deriveScannerEnv`). It must be disarmed and
+ * carry no key-named variable, so this read-only math loader never sees signing material; the raw armed env still throws.
+ * `selfTest: true` runs `runNativeParitySelfTest()` once per load (also on an already-loaded registry) and routes every
+ * kernel back to the twins on any mismatch.
  */
 export async function loadNativeSpeedKernels({
   env = process.env,
+  scannerEnv = null,
   importFn = null,
   specifiers = NATIVE_ADDON_SPECIFIERS,
   baseUrl = import.meta.url,
   crossCheck = false,
   force = false,
+  selfTest = false,
 } = {}) {
-  enforceDisarmedMode(env);
-  if (registry.loaded && !force) return nativeSpeedStatus();
+  let gateEnv = env;
+  if (scannerEnv !== null) {
+    if (!scannerEnv || typeof scannerEnv !== "object") throw new LiveArmViolationError("scannerEnv must be an env object");
+    if (Object.keys(scannerEnv).some((k) => SECRET_ENV_KEY_RE.test(k))) {
+      throw new LiveArmViolationError("native speed kernels take a keyless scanner env (a key-named variable is present)");
+    }
+    gateEnv = scannerEnv;
+  }
+  enforceDisarmedMode(gateEnv);
+  if (registry.loaded && !force) {
+    if (selfTest === true && registry.selfTest === null) runNativeParitySelfTest();
+    return nativeSpeedStatus();
+  }
   resetNativeSpeedKernels();
   registry.crossCheck = crossCheck === true;
   registry.loaded = true;
+  await loadAddon({ env: gateEnv, importFn, specifiers, baseUrl });
+  if (selfTest === true) runNativeParitySelfTest();
+  return nativeSpeedStatus();
+}
+
+async function loadAddon({ env, importFn, specifiers, baseUrl }) {
   if (env?.[NATIVE_DISABLE_SWITCH] === "1") {
     registry.reason = `disabled (${NATIVE_DISABLE_SWITCH}=1): exact JS twins decide`;
-    return nativeSpeedStatus();
+    return;
   }
   if (env?.[RUST_CORE_SWITCH] === "0") {
     registry.reason = `switched off (${RUST_CORE_SWITCH}=0): exact JS twins decide`;
-    return nativeSpeedStatus();
+    return;
   }
   const load = typeof importFn === "function" ? importFn : (href) => import(href);
   for (const spec of specifiers) {
@@ -718,6 +779,7 @@ export async function loadNativeSpeedKernels({
     for (const [name, family] of Object.entries(SPEED_KERNELS)) {
       if (registry.families[family] && typeof mod[name] === "function") registry.fns.set(name, mod[name]);
     }
+    registry.dlmmFeePower = registry.families.solana_amm && dlmmFeePowerCapable(mod, typeof importFn !== "function");
     registry.module = mod;
     registry.addon = spec;
     registry.reason = registry.fns.size
@@ -725,7 +787,6 @@ export async function loadNativeSpeedKernels({
       : "native addon contract mismatch (stale build): exact JS twins decide";
     break;
   }
-  return nativeSpeedStatus();
 }
 
 export function nativeSpeedStatus() {
@@ -740,6 +801,8 @@ export function nativeSpeedStatus() {
     reason: registry.reason,
     crossCheck: registry.crossCheck,
     families: { ...registry.families },
+    dlmmFeePowerNative: registry.dlmmFeePower && registry.fns.size > 0,
+    selfTest: registry.selfTest ? { ...registry.selfTest, mismatches: [...registry.selfTest.mismatches] } : null,
     kernels,
     stats: { ...registry.stats },
     contracts: { speedStack: speedStackContract(), solanaAmm: solanaAmmContract() },
@@ -748,8 +811,9 @@ export function nativeSpeedStatus() {
 
 const canon = (value) => JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? `${v}n` : v));
 
-function dispatch(name, buildNativeArgs, fromNative, twin) {
-  const fn = registry.fns.get(name);
+/** Native when the kernel is routed and `allowNative`, else (or on a native throw) the exact twin. */
+function dispatch(name, buildNativeArgs, fromNative, twin, allowNative = true) {
+  const fn = allowNative ? registry.fns.get(name) : undefined;
   if (fn) {
     let nativeRes;
     try {
@@ -853,6 +917,7 @@ const dlmmNativePool = ([
   tInMax,
   tOutBps,
   tOutMax,
+  baseFeePowerFactor = 0n,
 ]) => ({
   active_id: activeId,
   bin_step: binStep,
@@ -873,7 +938,12 @@ const dlmmNativePool = ([
   transfer_fee_in_max: tInMax,
   transfer_fee_out_bps: tOutBps,
   transfer_fee_out_max: tOutMax,
+  // 20th field (kernels.rs `parse_dlmm_pool`, optional there, default 0): without it a native quote understates the fee 10^power.
+  base_fee_power_factor: baseFeePowerFactor,
 });
+
+/** A DLMM tuple with a non-zero fee power may route to native only on a build that implements the power (SPEED-5). */
+const dlmmNativeAllowed = (pool) => pool[19] === 0n || registry.dlmmFeePower;
 
 const cpmmObj = ([amountInPool, fee, amountOut, amountOutNet]) => ({ amountInPool, fee, amountOut, amountOutNet });
 const clmmObj = ([amountInPool, amountInUsed, fee, amountOut, amountOutNet, sqrtPriceEndX64, liquidityEnd, ticksCrossed, exhausted]) => ({
@@ -996,6 +1066,7 @@ export function solanaDlmmQuote(amountIn, pool) {
       ]);
     },
     () => dlmmObj(dlmmRun(amount, p, dlmmReady(p))),
+    dlmmNativeAllowed(p),
   );
 }
 
@@ -1078,6 +1149,7 @@ export function solanaOptimalCycleBorrow({
       ]);
     },
     () => borrowObj(optimalBorrowRun(...args)),
+    canonHops.every(([kind, p]) => kind !== "dlmm" || dlmmNativeAllowed(p)),
   );
 }
 
@@ -1127,8 +1199,142 @@ export function evalJitoEvLamports({
   );
 }
 
+// ------------------------------------------------------------------------------------------------ startup parity self-test
+const SELF_TEST_DLMM_POOL = Object.freeze({
+  activeId: 0n,
+  binStep: 20n,
+  bins: [[0n, Q64, 0n, 2_000_000n]],
+  swapForY: true,
+  clockUnixTs: 1_000n,
+  baseFactor: 1_000n,
+  filterPeriod: 30n,
+  decayPeriod: 600n,
+  reductionFactor: 5_000n,
+  variableFeeControl: 0n,
+  maxVolatilityAccumulator: 350_000n,
+  volatilityAccumulator: 0n,
+  volatilityReference: 0n,
+  indexReference: 0n,
+  lastUpdateTimestamp: 1_000n,
+});
+const SELF_TEST_CPMM_A = Object.freeze({ reserveIn: 5_000_000_000_000n, reserveOut: 5_060_000_000_000n, feeNum: 25n, feeDen: 10_000n });
+const SELF_TEST_CPMM_B = Object.freeze({ reserveIn: 5_000_000_000_000n, reserveOut: 5_000_000_000_000n, feeNum: 25n, feeDen: 10_000n });
+
+/** Fixed vectors covering every routed kernel, DLMM fee power 0 and 2 included (`dlmmPower` vectors need the capability). */
+const SELF_TEST_VECTORS = Object.freeze([
+  ["cpmm", false, () => solanaCpmmQuote(1_000_000_000n, SELF_TEST_CPMM_A)],
+  [
+    "cpmm_fee_on_output_transfer",
+    false,
+    () =>
+      solanaCpmmQuote(777_777n, {
+        reserveIn: 9_000_000n,
+        reserveOut: 11_000_000n,
+        feeNum: 30n,
+        feeDen: 10_000n,
+        feeOnOutput: true,
+        transferFeeInBps: 10n,
+        transferFeeInMax: 500n,
+        transferFeeOutBps: 25n,
+        transferFeeOutMax: 10_000n,
+      }),
+  ],
+  [
+    "clmm_cross_tick",
+    false,
+    () =>
+      solanaClmmQuote(1_000_000_000n, {
+        sqrtPriceX64: Q64,
+        liquidity: 1_000_000_000_000n,
+        ticks: [[Q64 - (1n << 50n), 100_000_000_000n]],
+        aToB: true,
+        feePpm: 400n,
+        sqrtPriceLimitX64: MIN_SQRT_PRICE_X64 + 1n,
+      }),
+  ],
+  ["dlmm_power_0", false, () => solanaDlmmQuote(1_000_000n, SELF_TEST_DLMM_POOL)],
+  ["dlmm_power_2", true, () => solanaDlmmQuote(1_000_000n, { ...SELF_TEST_DLMM_POOL, baseFeePowerFactor: 2n })],
+  ["prescreen", false, () => solanaCyclePrescreen([[18_631_211_514_446_647_132n, 25n, 10_000n], [Q64, 25n, 10_000n]])],
+  [
+    "borrow_cpmm_cycle",
+    false,
+    () =>
+      solanaOptimalCycleBorrow({
+        hops: [{ kind: "cpmm", ...SELF_TEST_CPMM_A }, { kind: "cpmm", ...SELF_TEST_CPMM_B }],
+        flashFeeNum: 1n,
+        flashFeeDen: 10_000n,
+        borrowMax: 100_000_000_000n,
+      }),
+  ],
+  [
+    "jito_ev",
+    false,
+    () =>
+      evalJitoEvLamports({
+        grossEdgeLamports: 450_000n,
+        jitoTipLamports: 60_000n,
+        priorityFeeLamports: 15_000n,
+        baseFeeLamports: 5_000n,
+        minNetLamports: 25_000n,
+      }),
+  ],
+]);
+
+/**
+ * Startup parity self-test (SPEED-2): every fixed vector runs through native and twin side by side. A value mismatch, or a
+ * vector one side refuses and the other answers, routes EVERY kernel back to the exact twins (fail closed). Both refusing is
+ * agreement. Operational stats and the cross-check setting are restored afterwards. Never throws for a kernel answer.
+ */
+export function runNativeParitySelfTest() {
+  const result = { ran: false, passed: true, vectors: 0, nativeChecked: 0, mismatches: [] };
+  if (!registry.fns.size) {
+    registry.selfTest = result;
+    return { ...result, mismatches: [] };
+  }
+  result.ran = true;
+  const savedStats = { ...registry.stats };
+  const savedCrossCheck = registry.crossCheck;
+  registry.crossCheck = true;
+  try {
+    for (const [label, needsDlmmPower, run] of SELF_TEST_VECTORS) {
+      if (needsDlmmPower && !registry.dlmmFeePower) continue;
+      result.vectors += 1;
+      const before = { ...registry.stats };
+      let out = null;
+      let refused = false;
+      try {
+        out = run();
+      } catch (err) {
+        if (!(err instanceof SpeedKernelRefusal)) throw err;
+        refused = true;
+      }
+      const nativeAnswered = registry.stats.nativeCalls > before.nativeCalls;
+      const nativeThrew = registry.stats.nativeErrors > before.nativeErrors;
+      if (!nativeAnswered && !nativeThrew) continue; // kernel not routed to native (stale family / not exported)
+      result.nativeChecked += 1;
+      if (nativeAnswered && refused) result.mismatches.push(`${label}: native answered, twin refused`);
+      else if (nativeThrew && !refused) result.mismatches.push(`${label}: native refused, twin answered`);
+      else if (out?.parityMismatch === true) result.mismatches.push(`${label}: value mismatch`);
+    }
+  } catch (err) {
+    result.mismatches.push(`self-test error: ${errText(err, 120)}`);
+  } finally {
+    registry.crossCheck = savedCrossCheck;
+    registry.stats = savedStats;
+  }
+  result.passed = result.mismatches.length === 0;
+  registry.selfTest = result;
+  if (!result.passed) {
+    registry.fns = new Map();
+    registry.dlmmFeePower = false;
+    registry.reason = `native startup parity self-test failed (${result.mismatches[0].slice(0, 120)}): exact JS twins decide`;
+  }
+  return { ...result, mismatches: [...result.mismatches] };
+}
+
 // Best-effort fail-closed auto-load of `rust/apex-napi/index.mjs` at module init.
-// Only attempts when disarmed (`SOL_JITO_LIVE_ARMED` unset or "0") so CLI armed checks exit cleanly.
+// Only attempts when disarmed (`SOL_JITO_LIVE_ARMED` unset or "0") so CLI armed checks exit cleanly; an armed runner loads the
+// kernels itself with its keyless scanner env and `selfTest: true` (SPEED-2).
 if (!process.env.SOL_JITO_LIVE_ARMED || process.env.SOL_JITO_LIVE_ARMED === "0") {
   try {
     await loadNativeSpeedKernels({ env: process.env });

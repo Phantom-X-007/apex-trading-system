@@ -19,6 +19,11 @@
  *       Flash-borrow SOL -> Buy discounted LST on CLMM/DLMM/Phoenix -> Instant-unstake via Sanctum -> Flash-repay + Jito tip.
  *   - Direction 2 (`SANCTUM_MINT_LST_CLMM_SELL`):
  *       Flash-borrow SOL -> Mint LST via Sanctum -> Sell premium LST on CLMM/DLMM/Phoenix -> Flash-repay + Jito tip.
+ *
+ * W67 (SOLJITO-1): the default slippage buffer is the deep-pool `DEFAULT_LST_SLIPPAGE_BUFFER_BP` (8 bp, overridable through
+ * `jitoConfig.lstSlippageBufferBp` / `SOL_JITO_LST_SLIPPAGE_BPS`), the same figure the live opportunity producer sizes with and
+ * the armed runner hands the live Jupiter legs, so scanner, producer and live path price one worst case. An optional absolute
+ * per-bundle tip ceiling (`jitoConfig.maxTipLamports`, SOLJITO-6) lowers an over-share tip; it never raises one.
  */
 
 import {
@@ -30,6 +35,7 @@ import {
   checkSlotFreshness,
   errText,
   formatLamportsAsSol,
+  formatUsdMicros,
   isBlockedProtocol,
   maxBigInt,
   mulDivDown,
@@ -112,6 +118,46 @@ export const ARB_DIRECTIONS = Object.freeze({
   DISCOUNT_UNSTAKE: "CLMM_BUY_LST_SANCTUM_UNSTAKE",
   PREMIUM_MINT_SELL: "SANCTUM_MINT_LST_CLMM_SELL",
 });
+
+/** Deep LST/SOL pools: 8 bp per leg is a realistic worst case (30 bp kills the 10-60 bp arbitrage this book exists for). */
+export const DEFAULT_LST_SLIPPAGE_BUFFER_BP = 8n;
+
+/**
+ * Applies an absolute tip ceiling to a calibrated (executable) bid: the tip only goes down, so net profit only goes up and the
+ * share only shrinks. Refuses when the ceiling sits below the tip floor the bid was anchored to (it would never land).
+ */
+export function applyAbsoluteTipCap(jito, maxTipLamports, solPriceUsdMicros = DEFAULT_SOL_PRICE_USD_MICROS) {
+  if (maxTipLamports === null || maxTipLamports === undefined) return { ok: true, jito, capped: false };
+  let cap;
+  try {
+    cap = toStrictBigInt(maxTipLamports, "maxTipLamports", { min: 1_000n });
+  } catch (err) {
+    return { ok: false, reason: "INVALID_TIP_CAP", detail: errText(err, 120) };
+  }
+  if (jito.optimalTipLamports <= cap) return { ok: true, jito, capped: false };
+  const floor = jito.requiredTipFloorLamports ?? 1_000n;
+  if (cap < floor) {
+    return { ok: false, reason: "TIP_CAP_BELOW_TIP_FLOOR", detail: `maxTipLamports (${cap}) < tip floor (${floor})` };
+  }
+  const net = jito.preTipSurplusLamports - cap;
+  const netUsdMicros = mulDivDown(net, solPriceUsdMicros, LAMPORTS_PER_SOL);
+  return {
+    ok: true,
+    capped: true,
+    jito: {
+      ...jito,
+      optimalTipLamports: cap,
+      optimalTipSol: formatLamportsAsSol(cap),
+      totalCostLamports: jito.totalTxFeeLamports + cap,
+      netProfitLamports: net,
+      netProfitSol: formatLamportsAsSol(net),
+      netProfitUsdMicros: netUsdMicros,
+      netProfitUsd: formatUsdMicros(netUsdMicros),
+      effectiveTipShareBp: mulDivUp(cap, BPS, jito.preTipSurplusLamports),
+      tipCappedFromLamports: jito.optimalTipLamports,
+    },
+  };
+}
 
 /**
  * Evaluates a single Sanctum LST / CLMM atomic flash-arb candidate using exact BigInt lamport math.
@@ -257,10 +303,11 @@ export function evaluateLstClmmArb(opportunity, jitoConfig = {}) {
       min: 0n,
       max: 2_000n,
     });
-    slippageBufferBp = toStrictBigInt(opportunity?.slippageBufferBp ?? 5n, "slippageBufferBp", {
-      min: 0n,
-      max: 500n,
-    });
+    slippageBufferBp = toStrictBigInt(
+      opportunity?.slippageBufferBp ?? jitoConfig.lstSlippageBufferBp ?? DEFAULT_LST_SLIPPAGE_BUFFER_BP,
+      "slippageBufferBp",
+      { min: 0n, max: 500n },
+    );
     flashFeeBp = toStrictBigInt(
       opportunity?.flashFeeBp ?? VERIFIED_LENDING_PROTOCOLS[flashProvider].defaultFlashFeeBp,
       "flashFeeBp",
@@ -426,7 +473,7 @@ export function evaluateLstClmmArb(opportunity, jitoConfig = {}) {
   }
 
   // 7. Calibrate Jito tip-floor auction, priority fee, CU cap & minProfitLamports
-  const jito = calibrateJitoBundleBid({
+  const calibrated = calibrateJitoBundleBid({
     grossProfitLamports,
     computeUnits,
     microLamportsPerCu: opportunity?.microLamportsPerCu ?? jitoConfig.microLamportsPerCu ?? 20_000n,
@@ -445,16 +492,22 @@ export function evaluateLstClmmArb(opportunity, jitoConfig = {}) {
     tipAccountSeed: sanctumSlotCheck.currentSlot + BigInt(lstSymbol.length),
   });
 
-  if (!jito.executable) {
-    return reject(jito.reason, jito.detail, {
+  if (!calibrated.executable) {
+    return reject(calibrated.reason, calibrated.detail, {
       direction,
       rawSpreadBp,
       borrowSolLamports,
       grossProfitLamports,
-      jito,
+      jito: calibrated,
       slotLag: worstSlotLag,
     });
   }
+  // Optional absolute per-bundle tip ceiling (SOLJITO-6): unset keeps the share-of-profit tip exactly as calibrated.
+  const tipCap = applyAbsoluteTipCap(calibrated, jitoConfig.maxTipLamports ?? null, solPriceUsdMicros);
+  if (!tipCap.ok) {
+    return reject(tipCap.reason, tipCap.detail, { direction, rawSpreadBp, borrowSolLamports, grossProfitLamports, jito: calibrated, slotLag: worstSlotLag });
+  }
+  const jito = tipCap.jito;
 
   const atomicV0Plan = {
     txVersion: "v0",
@@ -513,6 +566,8 @@ export function evaluateLstClmmArb(opportunity, jitoConfig = {}) {
     slotLag: worstSlotLag,
     jito,
     atomicV0Plan,
+    // Provenance of a live-producer candidate (exact sizing evidence); informational, never read by the live path.
+    ...(opportunity?.producer && typeof opportunity.producer === "object" ? { producer: opportunity.producer } : {}),
   };
 
   const evCheck = verifyBundleEv(result, { maxTipShareBp: jitoConfig.maxTipShareBp ?? 7_500n });

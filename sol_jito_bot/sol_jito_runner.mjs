@@ -22,6 +22,18 @@
  *   - ATOMIC STATE: writes `state/paper/sol_jito_bot/keeper_status.json`,
  *     `state/paper/sol_jito_bot/keeper_status.sample.json` (in `--sample` mode), and rotated
  *     `state/paper/sol_jito_bot/events.jsonl`.
+ *   - W67 (Lane B):
+ *     SPEED-2 / R-230: the armed loop runs the same speed stack as the disarmed soak (background blockhash / fee / leader
+ *       cache, leader-aware tip controller, contract- and self-test-verified native N-API kernels), built from the keyless
+ *       scanner env; every cache read fails closed on staleness and falls back to the RPC head.
+ *     SOLJITO-1: `live_opportunity_producer.mjs` sizes exact zero-collateral KLend flash borrows from a read-only pool snapshot
+ *       (`SOL_JITO_POOL_SNAPSHOT_FILE`) and feeds the scan when the opportunity file is absent, or supplements it (file entries win
+ *       on an id collision; explicit inputs and `--sample` are untouched). One deep-pool slippage figure
+ *       (`SOL_JITO_LST_SLIPPAGE_BPS`, default 8 bp) prices scanner, producer and, unless `SOL_JITO_LIVE_SLIPPAGE_BPS` is set,
+ *       the live Jupiter legs.
+ *     SOLJITO-9 / R-225: armed cycles walk the top `SOL_JITO_MAX_CANDIDATES_PER_CYCLE` (default 5, 1..16) candidates by net
+ *       profit (then id) until one bundle is sent, so a refused #1 no longer starves #2..#K; only sent bundles count against
+ *       `SOL_JITO_MAX_SUBMISSIONS_PER_CYCLE`, and any global refusal (halt, gas, blockhash, pending cap, latch) stops the walk.
  */
 
 import crypto from "node:crypto";
@@ -66,11 +78,17 @@ import {
   scanLendingLiquidations,
 } from "./lending_liq_scanner.mjs";
 import {
+  DEFAULT_LST_SLIPPAGE_BUFFER_BP,
   SAMPLE_LST_CLMM_OPPORTUNITIES,
   SUPPORTED_LSTS,
   VERIFIED_CLMM_VENUES,
   scanLstClmmOpportunities,
 } from "./lst_clmm_scanner.mjs";
+import {
+  createLiveOpportunityProducer,
+  createPoolSnapshotFileSource,
+  loadProducerConfig,
+} from "./live_opportunity_producer.mjs";
 import {
   USDC_MINT,
   WSOL_MINT,
@@ -215,6 +233,26 @@ function parseOptionalPositiveIntEnv(env, key, fallback, min = 1) {
   return n;
 }
 
+export const DEFAULT_MAX_CANDIDATES_PER_CYCLE = 5;
+export const MAX_CANDIDATES_PER_CYCLE_CEILING = 16;
+
+/** SOLJITO-9: how many ranked candidates one armed cycle may try (strict integer 1..16, default 5). */
+function parseMaxCandidatesPerCycle(env) {
+  const raw = env?.SOL_JITO_MAX_CANDIDATES_PER_CYCLE;
+  if (raw === undefined || String(raw).trim() === "") return DEFAULT_MAX_CANDIDATES_PER_CYCLE;
+  const s = String(raw).trim();
+  const n = /^\d{1,3}$/.test(s) ? Number(s) : NaN;
+  if (!Number.isSafeInteger(n) || n < 1 || n > MAX_CANDIDATES_PER_CYCLE_CEILING) {
+    throw new RangeError(`SOL_JITO_MAX_CANDIDATES_PER_CYCLE must be an integer in [1, ${MAX_CANDIDATES_PER_CYCLE_CEILING}]`);
+  }
+  return n;
+}
+
+/** Bundles one cycle may SEND: the executor's own `SOL_JITO_MAX_SUBMISSIONS_PER_CYCLE` rule (1..4, default 1), mirrored. */
+function parseMaxSendsPerCycle(env) {
+  return Math.max(1, Math.min(4, Number.parseInt(env?.SOL_JITO_MAX_SUBMISSIONS_PER_CYCLE ?? "1", 10) || 1));
+}
+
 export function loadRunnerConfig(env = process.env, overrides = {}) {
   enforceDisarmedMode(env);
 
@@ -267,6 +305,8 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
       4,
       1,
     ),
+    maxCandidatesPerCycle: parseMaxCandidatesPerCycle(env),
+    maxSendsPerCycle: parseMaxSendsPerCycle(env),
     jitoConfig: {
       tipFloorP50Lamports: parseOptionalBigIntEnv(env, "SOL_JITO_TIP_FLOOR_P50_LAMPORTS", 15_000n, {
         min: 0n,
@@ -311,6 +351,13 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
         { min: 1n },
       ),
       urgencyTier,
+      // SOLJITO-1: one deep-pool slippage figure for scanner, producer and (by default) the live Jupiter legs.
+      lstSlippageBufferBp: parseOptionalBigIntEnv(env, "SOL_JITO_LST_SLIPPAGE_BPS", DEFAULT_LST_SLIPPAGE_BUFFER_BP, {
+        min: 0n,
+        max: 500n,
+      }),
+      // SOLJITO-6: optional absolute per-bundle tip ceiling (unset = share-of-profit tip only, never a flat low cap).
+      maxTipLamports: parseOptionalBigIntEnv(env, "SOL_JITO_MAX_TIP_LAMPORTS", null, { min: 1_000n }),
     },
   };
 }
@@ -1099,6 +1146,161 @@ export function emitShadowReplayTelemetry({
   return { outputPath, payload };
 }
 
+// -----------------------------------------------------------------------------
+// SOLJITO-9 / R-225: armed top-K candidate walk (no head-of-line blocking)
+// -----------------------------------------------------------------------------
+
+const liveCandidateId = (c) => String(c?.obligationId ?? c?.opportunityId ?? c?.routeId ?? "");
+
+/** Executable candidates in deterministic order: net profit descending, then id ascending. */
+export function rankLiveCandidates(candidates = []) {
+  return [...(Array.isArray(candidates) ? candidates : [])]
+    .filter((c) => c?.executable === true && typeof c.netProfitLamports === "bigint")
+    .sort((a, b) => {
+      if (a.netProfitLamports !== b.netProfitLamports) return a.netProfitLamports > b.netProfitLamports ? -1 : 1;
+      const ia = liveCandidateId(a);
+      const ib = liveCandidateId(b);
+      return ia < ib ? -1 : ia > ib ? 1 : 0;
+    });
+}
+
+const CANDIDATE_LOCAL_STAGES = Object.freeze(new Set(["build", "guard", "bundle_order"]));
+const CANDIDATE_LOCAL_JOURNAL_RE = /^(?:INTENT_IN_FLIGHT|INTENT_ALREADY_LANDED|INTENT_NOT_RETRYABLE|ALREADY_JOURNALED)\b/;
+
+/**
+ * One executor result row -> "sent" (a broadcast was attempted, whatever its answer), "next" (refused for this candidate only:
+ * unresolved plan, build, simulation error, profit guard, own journal intent) or "stop" (global: halt, gas, blockhash, pre-state
+ * or simulation RPC failure, pending cap, on-chain latch, unknown). Unknown shapes stop the walk (fail closed).
+ */
+export function classifyLiveResult(row) {
+  if (!row || typeof row !== "object") return "stop";
+  if (row.status === "SKIPPED") return "next";
+  const reason = String(row.reason ?? "");
+  if (row.stage === "send") return "sent";
+  if (CANDIDATE_LOCAL_STAGES.has(row.stage)) return "next";
+  if (row.stage === "simulate") return reason.startsWith("SIM_RPC_FAILED") ? "stop" : "next";
+  if (row.stage === "journal") return CANDIDATE_LOCAL_JOURNAL_RE.test(reason) ? "next" : "stop";
+  return "stop";
+}
+
+/**
+ * Walks the top `maxCandidates` ranked candidates through `live.runCycle`, ONE candidate per call, until `maxSends` bundles were
+ * broadcast or a global refusal stops it. Each call keeps the executor's own guarantees (lookup-first reconcile before submit,
+ * at most one submission, gas refresh). With no candidate it still runs one empty cycle (reconcile + gas telemetry).
+ */
+export async function runLiveCycleTopK({
+  live,
+  candidates = [],
+  jitoConfig = {},
+  maxCandidates = DEFAULT_MAX_CANDIDATES_PER_CYCLE,
+  maxSends = 1,
+} = {}) {
+  const k = Math.max(1, Math.min(MAX_CANDIDATES_PER_CYCLE_CEILING, Number.isSafeInteger(maxCandidates) ? maxCandidates : DEFAULT_MAX_CANDIDATES_PER_CYCLE));
+  const sendCap = Math.max(1, Math.min(4, Number.isSafeInteger(maxSends) ? maxSends : 1));
+  const ranked = rankLiveCandidates(candidates);
+  const top = ranked.slice(0, k);
+  if (!top.length) {
+    const empty = await live.runCycle({ candidates: [], jitoConfig });
+    return { ...empty, candidates: ranked.length, attempted: 0, sends: 0, maxCandidatesPerCycle: k, stopReason: "NO_CANDIDATES" };
+  }
+  const results = [];
+  let submitted = 0;
+  let sends = 0;
+  let attempted = 0;
+  let reconciled = null;
+  let stopReason = "CANDIDATES_EXHAUSTED";
+  for (const cand of top) {
+    attempted += 1;
+    const cycle = await live.runCycle({ candidates: [cand], jitoConfig });
+    submitted += Number(cycle?.submitted ?? 0);
+    reconciled = cycle?.reconciled ?? reconciled;
+    const rows = Array.isArray(cycle?.results) ? cycle.results : [];
+    results.push(...rows);
+    const verdicts = rows.map(classifyLiveResult);
+    sends += verdicts.filter((v) => v === "sent").length;
+    if (verdicts.includes("stop") || !rows.length) {
+      stopReason = `GLOBAL_REFUSAL: ${String(rows.find((r) => classifyLiveResult(r) === "stop")?.reason ?? "NO_RESULT").slice(0, 80)}`;
+      break;
+    }
+    if (sends >= sendCap) {
+      stopReason = "SEND_CAP_REACHED";
+      break;
+    }
+  }
+  return {
+    candidates: ranked.length,
+    attempted,
+    submitted,
+    sends,
+    maxCandidatesPerCycle: k,
+    stopReason,
+    results: results.slice(0, 16),
+    reconciled,
+  };
+}
+
+function mergeLstInputs(base, produced) {
+  if (!produced.length) return base;
+  const ids = new Set(base.map((o) => String(o?.opportunityId ?? "")));
+  return [...base, ...produced.filter((o) => !ids.has(String(o?.opportunityId ?? "")))];
+}
+
+/**
+ * Builds the read-only live opportunity producer (SOLJITO-1) from `SOL_JITO_POOL_SNAPSHOT_FILE`, or wraps an injected source.
+ * Returns null when no source is configured or `SOL_JITO_PRODUCER=0`. Throws on an invalid producer config (fail closed).
+ */
+export function createRunnerOpportunityProducer({ env, source = null } = {}) {
+  const config = loadProducerConfig(env);
+  if (!config.enabled) return null;
+  const resolved = source ?? (config.snapshotFile
+    ? createPoolSnapshotFileSource({ file: path.resolve(config.snapshotFile), maxAgeMs: config.snapshotMaxAgeMs })
+    : null);
+  if (!resolved) return null;
+  return createLiveOpportunityProducer({ source: resolved, config, env });
+}
+
+/**
+ * SPEED-2 / R-230: one speed-stack builder for the disarmed soak and the armed loop. `env` must be disarmed (an armed process
+ * passes its keyless scanner env): native kernels load with the contract gate plus the startup parity self-test, then the
+ * read-only blockhash / fee / leader cache starts. `SOL_JITO_SPEED_STACK=0` disables it; any failure degrades to no speed stack
+ * (each scan then reads its head over RPC), never to an unverified one.
+ */
+export async function startRunnerSpeedStack({
+  env,
+  cfg,
+  rpcClient = null,
+  fetchImpl = globalThis.fetch,
+  log = (s) => process.stderr.write(s),
+  createStack = createSolJitoSpeedStack,
+  loadKernels = loadNativeSpeedKernels,
+} = {}) {
+  enforceDisarmedMode(env);
+  if (env.SOL_JITO_SPEED_STACK === "0") return { speedStack: null, rpcClient, reason: "SPEED_STACK_DISABLED" };
+  try {
+    await loadKernels({ env, selfTest: true });
+  } catch (err) {
+    log(`[sol_jito_runner] native kernels unavailable (exact JS twins decide): ${errText(err, 160)}\n`);
+  }
+  try {
+    const rpc = rpcClient ?? createSolanaReadOnlyRpcClient({ rpcUrls: cfg.rpcUrls, timeoutMs: cfg.rpcTimeoutMs, env, fetchImpl });
+    const leaderReader = createLeaderScheduleReader({ rpcUrls: cfg.rpcUrls, timeoutMs: cfg.rpcTimeoutMs, env, fetchImpl });
+    const speedStack = createStack({
+      env,
+      rpcClient: rpc,
+      leaderReader,
+      jitoValidatorIdentities: String(env.SOL_JITO_JITO_VALIDATORS ?? "")
+        .split(/[,\s]+/)
+        .map((v) => v.trim())
+        .filter(Boolean),
+    });
+    speedStack.start();
+    return { speedStack, rpcClient: rpc, reason: "OK" };
+  } catch (err) {
+    log(`[sol_jito_runner] speed stack disabled: ${errText(err, 200)}\n`);
+    return { speedStack: null, rpcClient, reason: "SPEED_STACK_FAILED" };
+  }
+}
+
 /**
  * Executes a single strictly disarmed, read-only Solana Jito scan cycle.
  */
@@ -1114,6 +1316,7 @@ export async function runScanOnce({
   nowFn = () => Date.now(),
   speedStack = null,
   live = null,
+  opportunityProducer = null,
   soakMetrics = SOL_JITO_SOAK_METRICS,
 } = {}) {
   const soakStartNs = process.hrtime.bigint();
@@ -1222,11 +1425,32 @@ export async function runScanOnce({
     : cfg.useSample
       ? SAMPLE_LENDING_OBLIGATIONS
       : [];
-  const lstInputs = Array.isArray(lstOpportunities)
+  const baseLstInputs = Array.isArray(lstOpportunities)
     ? lstOpportunities
     : cfg.useSample
       ? SAMPLE_LST_CLMM_OPPORTUNITIES
       : [];
+
+  // 3a. SOLJITO-1: read-only live producer (never in --sample, never while halted or without a head). Its entries supplement
+  //     the explicit / file inputs; on an id collision the explicit entry wins.
+  let producerCycle = null;
+  let producerSkipped = null;
+  if (opportunityProducer) {
+    if (cfg.useSample) producerSkipped = "SAMPLE_MODE";
+    else if (!breakerStatus.ok) producerSkipped = "BREAKER_HALTED";
+    else if (rpcError || !rpcHead?.slot) producerSkipped = "NO_RPC_HEAD";
+    else {
+      try {
+        producerCycle = await opportunityProducer.produce({ headSlot: rpcHead.slot, nowMs: scanAtMs, jitoConfig: effectiveJitoConfig });
+      } catch (err) {
+        producerCycle = { ok: false, reason: "PRODUCER_ERROR", detail: errText(err, 160), lstOpportunities: [] };
+      }
+    }
+  }
+  const lstInputs = mergeLstInputs(
+    baseLstInputs,
+    Array.isArray(producerCycle?.lstOpportunities) ? producerCycle.lstOpportunities : [],
+  );
 
   let lendingSummary = {
     scannedCount: 0,
@@ -1312,7 +1536,14 @@ export async function runScanOnce({
         const src = inputById.get(String(c.obligationId ?? c.opportunityId ?? ""));
         return src?.execution ? { ...c, execution: src.execution } : c;
       });
-      liveCycle = await live.runCycle({ candidates: liveCandidates, jitoConfig: effectiveJitoConfig });
+      // SOLJITO-9: a refused #1 no longer ends the cycle; the walk stops at the first sent bundle or a global refusal.
+      liveCycle = await runLiveCycleTopK({
+        live,
+        candidates: liveCandidates,
+        jitoConfig: effectiveJitoConfig,
+        maxCandidates: cfg.maxCandidatesPerCycle ?? DEFAULT_MAX_CANDIDATES_PER_CYCLE,
+        maxSends: cfg.maxSendsPerCycle ?? 1,
+      });
     } catch (err) {
       liveError = errText(err, 200);
       breakerStatus = safetyBreaker.recordFailure({ kind: "SOL_LIVE_CYCLE_ERROR", detail: liveError, revertBurnLamports: 0n });
@@ -1353,6 +1584,8 @@ export async function runScanOnce({
       maxTipShareBp: effectiveJitoConfig.maxTipShareBp.toString(),
       minProfitLamports: effectiveJitoConfig.minProfitLamports.toString(),
       microLamportsPerCu: effectiveJitoConfig.microLamportsPerCu.toString(),
+      lstSlippageBufferBp: String(effectiveJitoConfig.lstSlippageBufferBp ?? DEFAULT_LST_SLIPPAGE_BUFFER_BP),
+      maxTipLamports: effectiveJitoConfig.maxTipLamports == null ? null : String(effectiveJitoConfig.maxTipLamports),
     },
     engines: {
       lendingLiquidations: {
@@ -1394,6 +1627,17 @@ export async function runScanOnce({
     dryRunGuardDecisionsCount: guardDecisions.length,
     broadcastsAttempted: 0,
     ...(liveCatalog ? { liveCatalog } : {}),
+    ...(opportunityProducer
+      ? {
+          liveProducer: {
+            ...opportunityProducer.statusSummary(),
+            ranThisCycle: producerCycle !== null,
+            ...(producerSkipped ? { skipped: producerSkipped } : {}),
+            ...(producerCycle?.reason === "PRODUCER_ERROR" ? { ok: false, reason: "PRODUCER_ERROR" } : {}),
+            producedThisCycle: Array.isArray(producerCycle?.lstOpportunities) ? producerCycle.lstOpportunities.length : 0,
+          },
+        }
+      : {}),
     ...(speedStack
       ? {
           speedStack: {
@@ -1451,9 +1695,14 @@ export async function runScanOnce({
         ? {
             liveArmed: true,
             liveSubmitted: liveCycle?.submitted ?? 0,
+            liveAttempted: liveCycle?.attempted ?? 0,
+            liveStopReason: liveCycle?.stopReason ?? null,
             liveResults: (liveCycle?.results ?? []).map((r) => ({ id: r.id, status: r.status, reason: r.reason })),
             liveError,
           }
+        : {}),
+      ...(opportunityProducer
+        ? { liveProducerProduced: Array.isArray(producerCycle?.lstOpportunities) ? producerCycle.lstOpportunities.length : 0 }
         : {}),
       ...(liveCatalog
         ? {
@@ -1494,10 +1743,29 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
     maxRollingFailures: cfg.maxRollingFailures,
     maxConsecutiveFailures: cfg.maxConsecutiveFailures,
   });
+  // SOLJITO-1: the read-only producer is configured from the keyless scanner env BEFORE the key / lock / network, so a bad
+  // producer config refuses with nothing held. Explicit inputs (deps) override it, as the opportunity file always did.
+  let opportunityProducer = null;
+  if (!deps.obligations && !deps.lstOpportunities) {
+    try {
+      opportunityProducer =
+        deps.opportunityProducer !== undefined
+          ? deps.opportunityProducer
+          : createRunnerOpportunityProducer({ env: scannerEnv, source: deps.poolSnapshotSource ?? null });
+    } catch (err) {
+      log(`[sol_jito_runner] ARMED PREFLIGHT REFUSED (${SOL_ARMED_KEY}=1): producer config: ${errText(err, 200)}\n`);
+      process.exitCode = 2;
+      return { ok: false, exitCode: 2, armed: true, problems: [`PRODUCER_CONFIG_INVALID (${errText(err, 160)})`] };
+    }
+  }
+  // The live Jupiter legs take the same deep-pool slippage the scanner and producer price with, unless the operator set
+  // SOL_JITO_LIVE_SLIPPAGE_BPS explicitly (the leg-2 on-chain profit floor of R-219 is unchanged either way).
+  const liveSlippageExplicit = env.SOL_JITO_LIVE_SLIPPAGE_BPS !== undefined && String(env.SOL_JITO_LIVE_SLIPPAGE_BPS).trim() !== "";
+  const runtimeEnv = liveSlippageExplicit ? env : { ...env, SOL_JITO_LIVE_SLIPPAGE_BPS: String(cfg.jitoConfig.lstSlippageBufferBp) };
   let runtime;
   try {
     runtime = await (deps.createRuntime ?? createSolLiveRuntime)({
-      env,
+      env: runtimeEnv,
       cfg,
       fetchImpl: deps.fetchImpl ?? globalThis.fetch,
       nowFn: deps.nowFn,
@@ -1533,6 +1801,24 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
     process.exitCode = 2;
     return { ok: false, exitCode: 2, armed: true, problems: [errText(err, 200)] };
   }
+  // SPEED-2 / R-230: the armed loop runs the same speed stack as the disarmed soak, from the keyless scanner env and the same
+  // read-only client. `--once` has no background cache to warm, so it only loads the verified kernels.
+  let speedStack = null;
+  if (!cli.once) {
+    try {
+      const built = await (deps.startSpeedStack ?? startRunnerSpeedStack)({ env: scannerEnv, cfg, rpcClient: scanRpc, fetchImpl, log });
+      speedStack = built?.speedStack ?? null;
+    } catch (err) {
+      log(`[sol_jito_runner] speed stack disabled: ${errText(err, 200)}\n`);
+      speedStack = null;
+    }
+  } else {
+    try {
+      await (deps.loadKernels ?? loadNativeSpeedKernels)({ env: scannerEnv, selfTest: true });
+    } catch (err) {
+      log(`[sol_jito_runner] native kernels unavailable (exact JS twins decide): ${errText(err, 160)}\n`);
+    }
+  }
   const scanArgs = {
     env: scannerEnv,
     config: cfg,
@@ -1540,6 +1826,8 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
     fetchImpl,
     rpcClient: scanRpc,
     live: runtime,
+    speedStack,
+    opportunityProducer,
     obligations: deps.obligations ?? null,
     lstOpportunities: deps.lstOpportunities ?? null,
   };
@@ -1579,13 +1867,14 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
   }, cfg.pollMs);
   const shutdown = () => {
     clearInterval(timer);
+    if (speedStack) speedStack.stop();
     runtime.release();
     process.removeListener("exit", releaseOnExit);
     process.exitCode = 0;
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
-  return { ok: true, exitCode: 0, armed: true, loop, stop: shutdown, runtime };
+  return { ok: true, exitCode: 0, armed: true, loop, stop: shutdown, runtime, speedStack, opportunityProducer };
 }
 
 // -----------------------------------------------------------------------------
@@ -1668,36 +1957,27 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       return { ok: false, exitCode: 1, error: errText(err, 240) };
     }
   }
-  // Speed stack (loop mode only; SOL_JITO_SPEED_STACK=0 disables): background processed-blockhash / fee / leader-schedule
-  // cache so each scan reads its chain head with zero RTTs, plus native N-API kernels when the addon is built.
-  let speedStack = null;
-  if (!cli.once && !cfg.useSample && env.SOL_JITO_SPEED_STACK !== "0") {
+  // SOLJITO-1: the same read-only producer the armed loop uses (shadow here; never in --sample).
+  let opportunityProducer = null;
+  if (!cfg.useSample) {
     try {
-      await loadNativeSpeedKernels({ env });
-      sharedRpc =
-        sharedRpc ??
-        createSolanaReadOnlyRpcClient({
-          rpcUrls: cfg.rpcUrls,
-          timeoutMs: cfg.rpcTimeoutMs,
-          env,
-        });
-      const leaderReader = createLeaderScheduleReader({ rpcUrls: cfg.rpcUrls, timeoutMs: cfg.rpcTimeoutMs, env });
-      speedStack = createSolJitoSpeedStack({
-        env,
-        rpcClient: sharedRpc,
-        leaderReader,
-        jitoValidatorIdentities: String(env.SOL_JITO_JITO_VALIDATORS ?? "")
-          .split(/[,\s]+/)
-          .map((v) => v.trim())
-          .filter(Boolean),
-      });
-      speedStack.start();
+      opportunityProducer = createRunnerOpportunityProducer({ env, source: deps.poolSnapshotSource ?? null });
     } catch (err) {
-      process.stderr.write(`[sol_jito_runner] speed stack disabled: ${errText(err, 200)}\n`);
-      speedStack = null;
+      process.stderr.write(`[sol_jito_runner] FATAL: producer config: ${errText(err, 240)}\n`);
+      process.exitCode = 1;
+      return { ok: false, exitCode: 1, error: errText(err, 240) };
     }
   }
-  const scanArgs = { env, config: cfg, breaker, rpcClient: sharedRpc, catalogFeeder: sharedFeeder, speedStack };
+  // Speed stack (loop mode only; SOL_JITO_SPEED_STACK=0 disables): background processed-blockhash / fee / leader-schedule
+  // cache so each scan reads its chain head with zero RTTs, plus contract- and self-test-verified native N-API kernels. The
+  // armed loop builds it with the same `startRunnerSpeedStack`, so the soak measures the path that trades (SPEED-2).
+  let speedStack = null;
+  if (!cli.once && !cfg.useSample) {
+    const built = await startRunnerSpeedStack({ env, cfg, rpcClient: sharedRpc });
+    speedStack = built.speedStack;
+    sharedRpc = built.rpcClient;
+  }
+  const scanArgs = { env, config: cfg, breaker, rpcClient: sharedRpc, catalogFeeder: sharedFeeder, speedStack, opportunityProducer };
 
   if (cli.once) {
     const res = await runScanOnce(scanArgs);
