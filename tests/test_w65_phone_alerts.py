@@ -222,11 +222,15 @@ def test_a_lasting_money_problem_repeats_on_a_backing_off_timer_and_others_do_no
     probs = [OTHER[0], MONEY]
     for m in range(0, 24 * 60 + 1, 60):               # hourly ticks for a day
         _run(monkeypatch, path, probs, m, sent)
-    first = sent[0][1]
-    assert first.startswith("APEX REAL MONEY needs attention. " + MONEY) and OTHER[0] in first
-    reminders = [m for m, t in sent[1:]]
+    # R-066 / DAY2-6: URGENT real-money alerts are sent first and NEVER batched with lower-priority notes (OTHER[0])
+    initial = [t for m, t in sent if m == 0]
+    assert len(initial) == 2
+    assert initial[0] == "APEX REAL MONEY needs attention. " + MONEY and OTHER[0] not in initial[0]
+    assert initial[1] == "APEX needs attention. " + OTHER[0] and MONEY not in initial[1]
+    later = [(m, t) for m, t in sent if m > 0]
+    reminders = [m for m, _ in later]
     assert reminders == [60, 180, 420, 780, 1140], reminders       # gaps 60, 120, 240, 360, 360 (old code: none at all)
-    assert all(t.startswith("APEX REAL MONEY needs attention. still open: " + MONEY) and OTHER[0] not in t for _, t in sent[1:])
+    assert all(t.startswith("APEX REAL MONEY needs attention. still open: " + MONEY) and OTHER[0] not in t for _, t in later)
     assert json.loads(path.read_text(encoding="utf-8"))["repeat_min"] == {H._kind(MONEY): 360.0}
 
 

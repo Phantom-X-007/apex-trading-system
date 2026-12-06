@@ -31,6 +31,7 @@ import pstats
 import re
 import secrets
 import shutil
+import socket
 import ssl
 import sys
 import tempfile
@@ -972,6 +973,7 @@ class LoopbackTlsServer:
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
 
             def do_POST(self) -> None:                       # noqa: N802
                 n = int(self.headers.get("Content-Length") or 0)
@@ -987,8 +989,21 @@ class LoopbackTlsServer:
             def log_message(self, *a: Any) -> None:
                 return None
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class _NoDelayThreadingHTTPServer(ThreadingHTTPServer):
+            """R-237 / SPEED-9: disable Nagle on accepted sockets so loopback TLS measures APEX, not 43 ms Nagle + delayed-ACK."""
+
+            def get_request(self) -> Tuple[Any, Any]:
+                conn, addr = super().get_request()
+                try:
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except BaseException:
+                    conn.close()
+                    raise
+                return conn, addr
+
+        self.httpd = _NoDelayThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.httpd.daemon_threads = True
+        self.httpd.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         sctx.minimum_version = ssl.TLSVersion.TLSv1_3
         sctx.load_cert_chain(str(cert), str(key))

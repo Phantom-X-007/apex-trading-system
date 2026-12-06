@@ -1373,13 +1373,157 @@ def _urgent_local(code: int) -> None:
         pass
 
 
-def popup(text: str, screen: bool = True, strict: bool = False) -> dict:
+# Three distinct alert priority classes (audit R-066 / DAY2-6, 2026-12-05):
+#   URGENT   (priority=5, tag rotating_light, title "APEX URGENT")            — live-money alarms, NEVER batched with lower-priority notes
+#   OPS      (priority=3, tag warning,        title "APEX")                   — operational warnings & recovery / cleared notices
+#   RESEARCH (priority=2, tag chart_with_upwards_trend, title "APEX Research") — paper/research notes & daily digest
+ALERT_URGENT = "URGENT"
+ALERT_OPS = "OPS"
+ALERT_RESEARCH = "RESEARCH"
+ALERT_TIERS = {
+    ALERT_URGENT: {"priority": 5, "tags": "rotating_light", "title": "APEX URGENT"},
+    ALERT_OPS: {"priority": 3, "tags": "warning", "title": "APEX"},
+    ALERT_RESEARCH: {"priority": 2, "tags": "chart_with_upwards_trend", "title": "APEX Research"},
+}
+_RETRY_PREFIX_RX = re.compile(r"^\(from \d{2}:\d{2} UTC\)\s*")
+_ENVELOPE_PREFIX_RX = re.compile(r"^(?:APEX REAL MONEY needs attention\.\s*|APEX needs attention\.\s*)")
+_STILL_OPEN_RX = re.compile(r"^still open:\s*", re.I)
+_CLEARED_PREFIX_RX = re.compile(r"^(?:APEX:\s*)?Cleared:\s*", re.I)
+_DAILY_DIGEST_RX = re.compile(r"^APEX daily\b", re.I)
+_RECOVERY_OPS_RX = re.compile(
+    r"^(?:"
+    r"APEX mainnet loop is watching again\b"
+    r"|APEX:\s+(?:the (?:hourly tick|testnet loop) is running again|PC back online)\b"
+    r"|APEX mainnet is disarmed\.(?:\s|$)"
+    r"|APEX mainnet is holding\b"
+    r"|APEX mainnet:\s+\d+\s+opening order\(s\) were held back\b"
+    r"|APEX mainnet:\s+the HYPE spot and its short differ\b"
+    r"|APEX mainnet:\s+a reduction of\b"
+    r")",
+    re.I,
+)
+_NON_LIVE_RX = re.compile(r"\b(?:testnet|paper)\b", re.I)
+_URGENT_DIRECT_RX = re.compile(
+    r"\bAPEX MAINNET\b"
+    r"|APEX mainnet loop is still quiet\b"
+    r"|quiet-loop watcher is not running\b"
+    r"|APEX has stopped reporting:.*(?:[Mm]ainnet is ARMED|with [Mm]ainnet ARMED)"
+    r"|APEX mainnet:.*(?:from liquidation|protective stop on the exchange could not be placed|failed order\(s\)|first order in \S+ failed)"
+    r"|\bLOCK LOST\b"
+    r"|\block lost\b"
+    r"|\bALERT state lock\b"
+)
+_URGENT_LIVE_RX = re.compile(
+    r"\b(?:mainnet|live)\b.*\bquiet\b"
+    r"|\bdisarmed\b.*\bposition\(?s?\)?\s+open\b"
+    r"|\b(?:circuit[- ]?breaker|loss[- ]?trip|revert[- ]?gas breaker|gas[- ]?floor halt|breaker tripped)\b"
+    r"|\b(?:flatten_incomplete|flatten incomplete|flatten left\b.*\bopen)\b"
+    r"|\b(?:naked\s+(?:hedge|short|leg)|unhedged\s+leg)\b"
+    r"|\b(?:boot\s+)?reconcile\b.*\bdisagree"
+    r"|\bvenue and the book disagree\b"
+    r"|\b(?:fleet\s+quarantine|quarantined|GLOBAL_HALT)\b"
+    r"|\bfleet\b.*\bHALT\b"
+    r"|\bHALT\b.*\bfleet\b",
+    re.I,
+)
+_RESEARCH_RX = re.compile(
+    r"^(?:"
+    r"paper scoring\b"
+    r"|builder market paper scoring\b"
+    r"|(?:the )?paper runner\b"
+    r"|paper hedge gap\b"
+    r"|(?:the )?stack_[a-z0-9_]+ (?:runner|book|hedge gap)\b"
+    r"|stack_dyn:\s"
+    r"|macro shadow\b"
+    r"|estate shadow\b"
+    r"|bayes_band\b"
+    r"|outcome_taker\b"
+    r"|twap_lifecycle\b"
+    r"|outcome market\b"
+    r"|funding is low\b"
+    r"|carry funding missing on latest day\b"
+    r"|execution attribution is stale\b"
+    r"|weekend_fade(?:'s)?\b"
+    r"|markets out of growth mode\b"
+    r"|(?:research|paper)\s+(?:note|digest|summary)\b"
+    r")"
+    r"|\bhas FAILED its forward rule\b"
+    r"|\bpaper score failed\b"
+    r"|\bfailed to score\b"
+    r"|\bwas not scored today\b"
+    r"|\badds nothing to the composite\b",
+    re.I,
+)
+
+
+def _classify_item(item: str) -> str:
+    s = _STILL_OPEN_RX.sub("", _RETRY_PREFIX_RX.sub("", str(item or "").strip()))
+    if not s:
+        return ALERT_OPS
+    if _DAILY_DIGEST_RX.match(s):
+        return ALERT_RESEARCH
+    if _RECOVERY_OPS_RX.match(s):
+        return ALERT_OPS
+    if is_money(s) or _URGENT_DIRECT_RX.search(s):
+        return ALERT_URGENT
+    is_non_live = bool(_NON_LIVE_RX.search(s)) and "mainnet" not in s.lower()
+    if not is_non_live and _URGENT_LIVE_RX.search(s):
+        return ALERT_URGENT
+    if _RESEARCH_RX.search(s):
+        return ALERT_RESEARCH
+    return ALERT_OPS
+
+
+def classify_alert(text: str) -> str:
+    """Classify an alert or problem into ALERT_URGENT (priority 5), ALERT_OPS (priority 3), or ALERT_RESEARCH (priority 2)."""
+    s = _RETRY_PREFIX_RX.sub("", str(text or "").strip())
+    if not s:
+        return ALERT_OPS
+    if _DAILY_DIGEST_RX.match(s):
+        return ALERT_RESEARCH
+    if _CLEARED_PREFIX_RX.match(s):
+        body = _CLEARED_PREFIX_RX.sub("", s, count=1).strip()
+        parts = [p.strip() for p in body.split(" | ") if p.strip()]
+        if parts and all(_classify_item(p) == ALERT_RESEARCH for p in parts):
+            return ALERT_RESEARCH
+        return ALERT_OPS
+    if _RECOVERY_OPS_RX.match(s):
+        return ALERT_OPS
+    has_env = bool(_ENVELOPE_PREFIX_RX.match(s))
+    inner = _ENVELOPE_PREFIX_RX.sub("", s, count=1).strip() if has_env else s
+    if has_env:
+        active = re.split(r"\s+Cleared:\s+", inner, maxsplit=1)[0].strip()
+        if _classify_item(active) == ALERT_URGENT:
+            return ALERT_URGENT
+        parts = [p.strip() for p in active.split(" | ") if p.strip()]
+        if any(_classify_item(p) == ALERT_URGENT for p in parts):
+            return ALERT_URGENT
+        if parts and all(_classify_item(p) == ALERT_RESEARCH for p in parts):
+            return ALERT_RESEARCH
+        if re.match(r"^paper scoring ran without\b", active, re.I):
+            return ALERT_RESEARCH
+        return ALERT_OPS
+    return _classify_item(inner)
+
+
+def alert_headers(text: str = "", *, tier: Optional[str] = None) -> dict:
+    """ntfy Title, Priority, and Tags headers for `tier` (or inferred from `text` via classify_alert)."""
+    resolved = classify_alert(text) if tier is None else str(tier).strip().upper()
+    if resolved not in ALERT_TIERS:
+        raise ValueError(f"unknown alert tier: {tier!r} (expected one of {', '.join(ALERT_TIERS)})")
+    spec = ALERT_TIERS[resolved]
+    return {"Title": spec["title"], "Priority": str(spec["priority"]), "Tags": spec["tags"]}
+
+
+def popup(text: str, screen: bool = True, strict: bool = False, *, tier: Optional[str] = None) -> dict:
     """A message to the owner by every channel there is: the phone topic (ntfy) and, on Windows, this PC's screen. Each is always tried:
     the phone push used to run first and raise, so with the internet down the screen message (the only channel that works offline) was
     never attempted and nothing was recorded (three outages, 2026-11-17/18). Raises only when nothing was delivered, so the hour tries
     again; with strict, also when a phone topic is set and the phone did not take it (phone_taken), the error's .channels saying what
-    did. screen=False: the phone only, for a retry of a message the screen already showed. Returns {channel: "sent" | "failed: <error
-    type>"}, written to logs/hl_alerts.log after the sending."""
+    did. screen=False: the phone only, for a retry of a message the screen already showed. tier: explicit ALERT_URGENT / ALERT_OPS /
+    ALERT_RESEARCH override (when None, inferred from text via classify_alert). Returns {channel: "sent" | "failed: <error type>"},
+    written to logs/hl_alerts.log after the sending."""
+    tier_hdrs = alert_headers(text, tier=tier)
     out, screen_error = {}, None
     try:
         from .alert_config import alert_url
@@ -1389,7 +1533,7 @@ def popup(text: str, screen: bool = True, strict: bool = False) -> dict:
     if url:
         try:
             import requests
-            headers = {"Title": "APEX", "Tags": "chart_with_upwards_trend", **_ntfy_auth()}     # a protected topic needs the token (R-065)
+            headers = {**tier_hdrs, **_ntfy_auth()}  # distinct tier Priority/Tags/Title (R-066) + protected topic token (R-065)
             requests.post(url, data=text.encode("utf-8"), headers=headers, timeout=15).raise_for_status()
             out["phone"] = "sent"
         except Exception as e:                       # no network, a refused topic, a rate limit: the screen is still tried
@@ -1416,6 +1560,9 @@ def popup(text: str, screen: bool = True, strict: bool = False) -> dict:
         e.channels = out
         raise e
     return out
+
+
+_DEFAULT_POPUP = popup
 
 
 class MemoryWatch:
@@ -1455,14 +1602,35 @@ _STAMP = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?
 _MEASURE = re.compile(r"(?<![A-Za-z0-9_.])(?:[-+−]?\$\s?\d[\d,]*(?:\.\d+)?|[-+−]?\d[\d,]*(?:\.\d+)?(?:(?=\s?" + _UNIT + r")|(?![A-Za-z0-9_])))")
 
 
+# Streak clauses added from the 2nd consecutive failure (e.g. ", 2 hours in a row") or singular->plural transitions ("(1 start in a row)"
+# vs "(2 starts in a row)", ", 1 cycle in a row" vs ", 2 cycles in a row") must not change an ongoing problem's identity key and emit a
+# false "Cleared:" while the failure continues (audit R-070 / DAY2-11, 2026-12-05).
+_STREAK_UNIT = r"(?:hours?|hrs?|cycles?|starts?|hourly\s+passes|passes|runs?)"
+_STREAK_CLAUSE = re.compile(
+    r"\s*\(\s*(?:\d+|#)\s+" + _STREAK_UNIT + r"\s+in\s+a\s+row\s*\)"
+    r"|,\s*(?:for\s+)?(?:\d+|#)\s+" + _STREAK_UNIT + r"\s+in\s+a\s+row\b",
+    re.I,
+)
+_STREAK_PLAIN = re.compile(r"\b(?:\d+|#)\s+(hours?|hrs?|cycles?|starts?|passes|runs?)\s+in\s+a\s+row\b", re.I)
+_STREAK_SINGULAR = {
+    "hour": "hour", "hours": "hour", "hr": "hr", "hrs": "hr",
+    "cycle": "cycle", "cycles": "cycle", "start": "start", "starts": "start",
+    "pass": "pass", "passes": "pass", "run": "run", "runs": "run",
+}
+
+
 def _kind(problem: str) -> str:
     problem = re.sub(r"0x[0-9a-fA-F]+", "#", problem)        # an object's address in an error text is not a new problem (review, 2026-11-18)
     problem = _STAMP.sub("#", problem)                        # a time stamp in the text moves every hour
+    problem = _STREAK_CLAUSE.sub("", problem)                 # strip optional streak count so hour 1 and hour 2 share one identity (R-070)
+    problem = _STREAK_PLAIN.sub(lambda m: f"# {_STREAK_SINGULAR[m.group(1).lower()]} in a row", problem)
     return _MEASURE.sub("#", problem)                         # "stopped 12 min ago" and "stopped 72 min ago" are one problem
 
 
-def _send(notify, text: str, screen: bool):
-    """notify(text); for the default popup, with screen=False when the screen has already shown this message and only the phone is owed."""
+def _send(notify, text: str, screen: bool, *, tier: Optional[str] = None):
+    """notify(text); for the default popup, passes screen and explicit tier (R-066); monkeypatched popup keeps (text, screen=screen)."""
+    if notify is _DEFAULT_POPUP:
+        return popup(text, screen=screen, tier=tier)
     if notify is popup:
         return popup(text, screen=screen)
     return notify(text)
@@ -1492,11 +1660,24 @@ def alert(path: Path = ALERTS, notify=popup, **kw) -> List[str]:
     _flush_mainnet_outbox()
     bad = check(**kw)[1]
     saved = _json(Path(path))
-    known = [k for k in saved.get("problems", []) if isinstance(k, str)]
-    shown = set(saved.get("screen_only") or [])                # on the screen, still owed to the phone
-    told_at = saved.get("told_at") if isinstance(saved.get("told_at"), dict) else {}
-    texts = saved.get("texts") if isinstance(saved.get("texts"), dict) else {}
-    every = saved.get("repeat_min") if isinstance(saved.get("repeat_min"), dict) else {}
+    known = list(dict.fromkeys(_kind(k) for k in saved.get("problems", []) if isinstance(k, str)))
+    shown = {_kind(k) for k in (saved.get("screen_only") or []) if isinstance(k, str)}   # on the screen, still owed to the phone
+    told_at: dict = {}
+    if isinstance(saved.get("told_at"), dict):
+        for k, v in saved["told_at"].items():
+            if isinstance(k, str):
+                told_at[_kind(k)] = v
+    texts: dict = {}
+    if isinstance(saved.get("texts"), dict):
+        for k, v in saved["texts"].items():
+            if isinstance(k, str):
+                texts[_kind(k)] = v
+    every: dict = {}
+    if isinstance(saved.get("repeat_min"), dict):
+        for k, v in saved["repeat_min"].items():
+            if isinstance(k, str):
+                every[_kind(k)] = v
+    cleared_owed_prev = list(dict.fromkeys(_kind(k) for k in (saved.get("cleared_owed") or []) if isinstance(k, str)))
     now = pd.Timestamp(kw["now"]) if kw.get("now") is not None else pd.Timestamp.now(tz="UTC")
     now = now.tz_localize("UTC") if now.tzinfo is None else now.tz_convert("UTC")
     at = now.isoformat(timespec="seconds")
@@ -1515,38 +1696,88 @@ def alert(path: Path = ALERTS, notify=popup, **kw) -> List[str]:
     fresh = [x for k, x in kinds.items() if k not in known or again(k)]
     fresh = [x for x in fresh if _kind(x) in money] + [x for x in fresh if _kind(x) not in money]     # real money first
     repeats = {_kind(x) for x in fresh if _kind(x) in money and _kind(x) in known}
-    cleared = [k for k in known if k not in kinds] + [k for k in saved.get("cleared_owed") or [] if k not in kinds and k not in known]
+    cleared = [k for k in known if k not in kinds] + [k for k in cleared_owed_prev if k not in kinds and k not in known]
     cleared = list(dict.fromkeys(cleared))
     last = saved.get(ALERT_LAST)
     told = [k for k in known if k in kinds]                    # still open, already told
     owed_clear: List[str] = []
     screen_only = sorted(k for k in shown if k in kinds and k not in known)
     if fresh or cleared:
-        head = "APEX REAL MONEY needs attention. " if any(_kind(x) in money for x in fresh) else "APEX needs attention. "
-        items = [("still open: " + x if _kind(x) in repeats else x) for x in fresh]
-        parts = ([head + " | ".join(items)] if fresh else []) + (
-            ["Cleared: " + " | ".join(str(texts.get(k) or k)[:200] for k in cleared)] if cleared else [])
-        text = ("" if fresh else "APEX: ") + " ".join(parts)
-        screen = not fresh or any(_kind(x) not in shown for x in fresh)
-        try:
-            sent = _send(notify, text, screen)
-        except Exception as e:                       # nothing reached anyone: the problems are not saved as told, so the next hour tries again
-            channels = str(e)[len("no alert channel delivered: "):] if isinstance(e, AlertFailed) else f"failed: {_why(e)}"
-            _save_alerts(Path(path), {**saved, "problems": known, ALERT_LAST: {"at": at, "delivered": False, "channels": channels, "problems": len(fresh)}})
-            raise
-        ok = phone_taken(sent)
-        last = {"at": at, "delivered": ok, "channels": sent if isinstance(sent, dict) else "sent", "problems": len(fresh), "cleared": len(cleared)}
-        if ok:
-            told += [_kind(x) for x in fresh]
-            told_at.update({_kind(x): at for x in fresh})
-            for k in (_kind(x) for x in fresh if _kind(x) in money):     # the next gap: 60 for a new one, else double, at most 360
-                every[k] = _repeat_gap(every.get(k)) if k in repeats else float(MONEY_REPEAT_MIN[0])
-            screen_only = [k for k in screen_only if k not in told]
-        else:                                        # the screen showed it, the phone did not take it: the phone is tried again next hour
-            screen_only = sorted(set(screen_only) | {_kind(x) for x in fresh})
-            told += [k for k in (_kind(x) for x in fresh) if k in known]      # a daily reminder that did not go stays told; it is tried again
-            owed_clear = cleared
+        # R-066 / DAY2-6: split into distinct alert tiers; URGENT alarms are NEVER grouped with OPS, RESEARCH, or Cleared items.
+        fresh_urgent = [x for x in fresh if classify_alert(x) == ALERT_URGENT]
+        fresh_ops = [x for x in fresh if classify_alert(x) == ALERT_OPS]
+        fresh_research = [x for x in fresh if classify_alert(x) == ALERT_RESEARCH]
+        cleared_texts = [str(texts.get(k) or k)[:200] for k in cleared]
+        cleared_tier = (ALERT_RESEARCH
+                        if (cleared and all(classify_alert(str(texts.get(k) or k)) == ALERT_RESEARCH for k in cleared))
+                        else ALERT_OPS)
+        batches: List[Tuple[str, List[str], List[str], str]] = []
+        for x in fresh_urgent:
+            item = "still open: " + x if _kind(x) in repeats else x
+            batches.append((ALERT_URGENT, [x], [], "APEX REAL MONEY needs attention. " + item))
+        cleared_attached = False
+        if fresh_ops:
+            items_ops = [("still open: " + x if _kind(x) in repeats else x) for x in fresh_ops]
+            head_ops = "APEX REAL MONEY needs attention. " if any(_kind(x) in money for x in fresh_ops) else "APEX needs attention. "
+            parts_ops = [head_ops + " | ".join(items_ops)] + (["Cleared: " + " | ".join(cleared_texts)] if cleared else [])
+            batches.append((ALERT_OPS, fresh_ops, cleared, " ".join(parts_ops)))
+            cleared_attached = True
+        if fresh_research:
+            items_res = [("still open: " + x if _kind(x) in repeats else x) for x in fresh_research]
+            if cleared and not cleared_attached and cleared_tier == ALERT_RESEARCH:
+                parts_res = ["APEX needs attention. " + " | ".join(items_res), "Cleared: " + " | ".join(cleared_texts)]
+                batches.append((ALERT_RESEARCH, fresh_research, cleared, " ".join(parts_res)))
+                cleared_attached = True
+            else:
+                batches.append((ALERT_RESEARCH, fresh_research, [], "APEX needs attention. " + " | ".join(items_res)))
+        if cleared and not cleared_attached:
+            batches.append((cleared_tier, [], cleared, "APEX: Cleared: " + " | ".join(cleared_texts)))
+
+        delivered_any = False
+        failed_last = None
+        remaining_fresh = len(fresh)
+        remaining_cleared = list(cleared)
+        for tier, batch_fresh, batch_cleared, text in batches:
+            screen = not batch_fresh or any(_kind(x) not in shown for x in batch_fresh)
+            try:
+                sent = _send(notify, text, screen, tier=tier)
+            except Exception as e:                   # unsent items are not saved as told, so the next hour tries again
+                channels = str(e)[len("no alert channel delivered: "):] if isinstance(e, AlertFailed) else f"failed: {_why(e)}"
+                saved_told = list(dict.fromkeys(told))
+                err_state = {
+                    **saved,
+                    "problems": saved_told if delivered_any else known,
+                    "screen_only": screen_only,
+                    "cleared_owed": list(dict.fromkeys(owed_clear + remaining_cleared)) if delivered_any else cleared_owed_prev,
+                    "told_at": {k: v for k, v in told_at.items() if k in kinds},
+                    "repeat_min": {k: v for k, v in every.items() if k in money},
+                    ALERT_LAST: {"at": at, "delivered": False, "channels": channels, "problems": remaining_fresh},
+                }
+                if delivered_any:
+                    err_state["texts"] = {k: x[:300] for k, x in kinds.items()}
+                _save_alerts(Path(path), err_state)
+                raise
+            ok = phone_taken(sent)
+            cur_last = {"at": at, "delivered": ok, "channels": sent if isinstance(sent, dict) else "sent",
+                        "problems": len(batch_fresh), "cleared": len(batch_cleared), "tier": tier}
+            if not ok:
+                failed_last = cur_last
+            last = failed_last or cur_last
+            remaining_fresh = max(0, remaining_fresh - len(batch_fresh))
+            remaining_cleared = [k for k in remaining_cleared if k not in batch_cleared]
+            if ok:
+                delivered_any = True
+                told += [_kind(x) for x in batch_fresh]
+                told_at.update({_kind(x): at for x in batch_fresh})
+                for k in (_kind(x) for x in batch_fresh if _kind(x) in money):   # next gap: 60 for new, else double, at most 360
+                    every[k] = _repeat_gap(every.get(k)) if k in repeats else float(MONEY_REPEAT_MIN[0])
+                screen_only = [k for k in screen_only if k not in told]
+            else:                                    # the screen showed it, the phone did not take it: the phone is tried again next hour
+                screen_only = sorted(set(screen_only) | {_kind(x) for x in batch_fresh})
+                told += [k for k in (_kind(x) for x in batch_fresh) if k in known]
+                owed_clear.extend(batch_cleared)
     told = list(dict.fromkeys(told))
+    owed_clear = list(dict.fromkeys(owed_clear))
     _save_alerts(Path(path), {"problems": told, "screen_only": screen_only, "cleared_owed": owed_clear,
                               "told_at": {k: v for k, v in told_at.items() if k in kinds},
                               "repeat_min": {k: v for k, v in every.items() if k in money},
