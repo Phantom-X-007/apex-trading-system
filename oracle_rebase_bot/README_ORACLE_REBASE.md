@@ -116,11 +116,13 @@ used refuse-only) and this PC's clock.
     that anchor; and the PC-clock window (more than 30 s behind or 15 s ahead of this PC: `STALE_HEAD` /
     `HEAD_AHEAD_OF_CLOCK`). A newer block arriving proves nothing either: a steadily lagging RPC keeps producing them.
   - **Positive proof, required:** a fresh `publish_time` from Pyth Hermes, a publisher independent of the RPC, within
-    30 s of the head (publish time plus how long we have held it). The Hermes stream hands over only frames that were
-    received within `ORACLE_LAG_MAX_REF_AGE_MS`, are strictly newer than every `publish_time` in the first frames after
-    connecting (the snapshot Hermes replays on subscribe is never proof), and pass the PC-clock bounds: a frame more
-    than 5 s ahead of this PC or older than `ORACLE_LAG_MAX_REF_AGE_MS` (+1 s) is rejected when it arrives, counted
-    (`rejectedPublishTime`), and never replaces the cached quote, so one bad frame does not stop the scanners.
+    30 s of the head (publish time plus how long we have held it, measured on the monotonic clock, so a wall-clock step
+    cannot stretch or drop it). The Hermes stream hands over only frames that were held at most
+    `ORACLE_LAG_MAX_REF_AGE_MS`, are strictly newer than every `publish_time` in the first accepted frame of each price
+    id after connecting (the snapshot Hermes replays on subscribe is never proof), and pass the PC-clock bounds: a frame
+    more than 5 s ahead of this PC or older than `ORACLE_LAG_MAX_REF_AGE_MS` (+1 s) is rejected when it arrives, counted
+    (`rejectedPublishTime`), and changes nothing else (not the cached quote, not the connect snapshot), so one bad frame
+    does not stop the scanners.
   - **The bot does not plan without Hermes.** With no `pyth_hermes` stream, or no fresh frame after its connect
     snapshot, every scanner reports `ERROR HEAD_LIVENESS_UNPROVEN` and emits nothing; that is the accepted cost.
     `--once` opens the Hermes stream, waits up to 15 s for such a frame, runs its one cycle and closes the stream; with
@@ -145,7 +147,8 @@ closed: inside one file the scan errors (`INPUT_FILE_INVALID`), across scanners 
 
 **Refusals an operator will meet.**
 - `ORACLE_LAG_WS_PROTOCOL=pyth_hermes` without `ORACLE_LAG_WS_URL`, with empty `ORACLE_LAG_WS_PRICE_IDS_JSON`, or with a
-  price id that is not 32 bytes of hex: exit 2 (`BAD_CONFIG`). A Hermes `publish_time` must be a JSON integer of seconds;
+  price id that is not 32 bytes of hex, or that maps two price ids to one symbol (or lists one id twice): exit 2
+  (`BAD_CONFIG`). A Hermes `publish_time` must be a JSON integer of seconds;
   a string, an array, a fraction or a millisecond value rejects the frame. A keyed Hermes endpoint carries its key in
   the URL path; it is redacted in every log line.
 - `*_CHAIN_NAME` naming a different chain than `*_CHAIN_ID`: exit 2 (`BAD_CONFIG`). Leave it blank.
