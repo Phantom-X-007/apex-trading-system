@@ -105,7 +105,25 @@ function liquidationStep(snapshot, market, quote) {
   }
   const step = { ...plainStep(liquidationTarget, callData), tokenOut: collateralToken };
   if (protocol === "felix") return step;
-  return { ...step, tokenIn: debtToken, amountIn: optimalDebtToCover };
+  // Approve the buffered flash principal: a Morpho repay-by-shares (or an Aave full close) one block later pulls the
+  // repaid assets plus the interest accrued since the simulated head. The executor resets the approval to 0.
+  return { ...step, tokenIn: debtToken, amountIn: flashPrincipal(quote) };
+}
+
+/** The flash principal and approval: repaid assets plus the accrued-interest buffer (the excess is repaid unused). */
+export function flashPrincipal(quote) {
+  const buffered = quote.flashAmount ?? 0n;
+  return buffered > quote.optimalDebtToCover ? buffered : quote.optimalDebtToCover;
+}
+
+/** repayBufferBps / repayBufferMinWei and the snapshot's optional morphoAccrual { borrowRatePerSecWad, elapsedSec }. */
+export function repayBufferConfig({ repayBufferBps, repayBufferMinWei, morphoAccrual } = {}) {
+  return {
+    ...(repayBufferBps === undefined ? {} : { bps: repayBufferBps }),
+    ...(repayBufferMinWei === undefined ? {} : { minWei: repayBufferMinWei }),
+    ...(morphoAccrual && typeof morphoAccrual === "object"
+      ? { borrowRatePerSecWad: morphoAccrual.borrowRatePerSecWad, elapsedSec: morphoAccrual.elapsedSec } : {}),
+  };
 }
 
 /**
@@ -119,7 +137,7 @@ function liquidationStep(snapshot, market, quote) {
  */
 export async function buildOraclePushPlan({
   rpc, executor, executorCodeHash, operator, oracleTarget, maxOracleAgeMs, gasLimit, minProfitWei, minNetProfitWei,
-  readSnapshot, readSignedUpdate, buildUnwind, now = Date.now, env = process.env,
+  readSnapshot, readSignedUpdate, buildUnwind, now = Date.now, env = process.env, repayBufferBps, repayBufferMinWei,
 }) {
   if (![executor, operator, oracleTarget].every(address) || !isHexString(executorCodeHash, 32) ||
       !positive(gasLimit) || !positive(minProfitWei) || !positive(minNetProfitWei) || !time(maxOracleAgeMs) || maxOracleAgeMs === 0) return null;
@@ -147,6 +165,7 @@ export async function buildOraclePushPlan({
     const quote = optimizeFlashloan({
       market, amm: snapshot.amm, providers: snapshot.providers, minDebt: snapshot.minDebt,
       baseGasCost: ceilDiv(baseCostWei * profitUnit, profitUnitWei),
+      repayBuffer: repayBufferConfig({ repayBufferBps, repayBufferMinWei, morphoAccrual: snapshot.morphoAccrual }),
     });
     if (!quote) return null;
     const liquidation = liquidationStep(snapshot, market, quote);
@@ -154,7 +173,7 @@ export async function buildOraclePushPlan({
     if (!Array.isArray(unwind) || !unwind.length) return null;
     const steps = [plainStep(oracleTarget, update.calldata), liquidation, ...unwind];
     const encode = (floor) => quote.flashloanSource
-      ? EXEC.encodeFunctionData("executeFlashSteps", [quote.flashKind, quote.provider, snapshot.debtToken, quote.optimalDebtToCover, steps, snapshot.debtToken, floor])
+      ? EXEC.encodeFunctionData("executeFlashSteps", [quote.flashKind, quote.provider, snapshot.debtToken, flashPrincipal(quote), steps, snapshot.debtToken, floor])
       : EXEC.encodeFunctionData("executeBatchSteps", [steps, snapshot.debtToken, floor]);
     const simulate = (data, maxFeePerGas, maxPriorityFeePerGas) => rpc.call("eth_call", [{
       to: executor, from: operator, data, gas: toQuantity(gasLimit),
@@ -187,7 +206,8 @@ export async function buildOraclePushPlan({
       armed: LIVE_ORDER_CAPABLE && (env.APEX_V3_ORACLE_PUSH_ARMED ?? DEFAULT_ORACLE_PUSH_ARMED) === "1",
       chainId: CHAIN_ID, blockHash, expiresAtMs, executor, operator, executorCalldata,
       oracleCalldata: update.calldata, liquidationCalldata: liquidation.callData,
-      optimalDebtToCover: quote.optimalDebtToCover, expectedNetProfitWei, minProfitWei: minProfitRaw * profitUnitWei / profitUnit,
+      optimalDebtToCover: quote.optimalDebtToCover, flashAmount: quote.flashloanSource ? flashPrincipal(quote) : 0n,
+      repayBuffer: quote.repayBuffer ?? 0n, expectedNetProfitWei, minProfitWei: minProfitRaw * profitUnitWei / profitUnit,
       minProfitRaw, gasLimit, ...fees, flashloanSource: quote.flashloanSource,
     };
   } catch {
