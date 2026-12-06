@@ -638,9 +638,9 @@ function balanceChangeOwner(owner) {
 }
 
 /**
- * Cross-checks dry-run balance changes (when the transport returns them): the treasury's delta in the PTB asset must
- * reach the profit floor, and the operator may lose at most the gas budget in SUI and nothing in any other coin.
- * Returns null when consistent, else a refusal reason. Unparseable rows fail closed.
+ * Cross-checks the dry run's balance changes (the caller refuses a missing or empty list): the treasury's delta in the
+ * PTB asset must reach the profit floor, and the operator may lose at most the gas budget in SUI and nothing in any
+ * other coin. Returns null when consistent, else a refusal reason. Unparseable rows fail closed.
  */
 function balanceChangeProblem(changes, { treasury, operator, assetType, minProfitUnits, gasBudgetMist }) {
   let treasuryDelta = 0n;
@@ -800,17 +800,22 @@ export function createLiveSuiSigner({
         return no('LIVE_SIMULATION_PROFIT_BELOW_FLOOR');
       }
     }
-    if (sim.balanceChanges !== undefined && sim.balanceChanges !== null) {
-      if (!Array.isArray(sim.balanceChanges)) return no('LIVE_SIMULATION_BALANCE_CHANGES_INVALID');
-      const problem = balanceChangeProblem(sim.balanceChanges, {
-        treasury,
-        operator: address,
-        assetType: request.assetType ?? null,
-        minProfitUnits: request.minProfitUnits != null ? exactUint(String(request.minProfitUnits), 'minimum profit', 0n) : null,
-        gasBudgetMist: exactUint(String(request.gasBudgetMist), 'gas budget', 1n),
-      });
-      if (problem) return no(problem);
-    }
+    // Unavailable evidence never skips the guard: without this dry run's balance changes nothing is signed.
+    const changes = sim.balanceChanges;
+    if (changes === undefined || changes === null) return no('LIVE_SIMULATION_BALANCE_CHANGES_MISSING');
+    if (!Array.isArray(changes)) return no('LIVE_SIMULATION_BALANCE_CHANGES_INVALID');
+    const problem = balanceChangeProblem(changes, {
+      treasury,
+      operator: address,
+      assetType: request.assetType ?? null,
+      minProfitUnits: request.minProfitUnits != null ? exactUint(String(request.minProfitUnits), 'minimum profit', 0n) : null,
+      gasBudgetMist: exactUint(String(request.gasBudgetMist), 'gas budget', 1n),
+    });
+    if (problem) return no(problem);
+    // Rows are net per (owner, coin) and the operator's gas coin is always spent from, so an empty list is legitimate
+    // only if the gas charge equals the storage rebate to the MIST and no coin reaches any address. Such a transaction
+    // pays the treasury nothing and cannot be told apart from a transport that dropped the rows, so it is refused.
+    if (changes.length === 0) return no('LIVE_SIMULATION_BALANCE_CHANGES_EMPTY');
     const after = gates();
     if (after.length) return no(after[0]);
     return Object.freeze({
