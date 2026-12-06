@@ -330,6 +330,13 @@ export function buildEulerUnwindItems(items, ctx) {
  */
 export const SIM_REVERT_COOLDOWN_MAX_CYCLES = 64;
 export const SIM_REVERT_COOLDOWN_MAX_ENTRIES = 1_024;
+/**
+ * W68 round 9: signer SIMULATION_FAILED reasons that say the read endpoints failed, not the plan: no endpoint answered
+ * the simulation (REVERTED_TRANSPORT) or the V3 probe (PROBE_REVERT_UNDECODED_TRANSPORT), or the estimate came from an
+ * endpoint off the accepted head block (ESTIMATE_BLOCK_MISMATCH*). They never cool a plan down.
+ */
+export const isTransportSimReason = (reason) => reason === "REVERTED_TRANSPORT" || reason === "PROBE_REVERT_UNDECODED_TRANSPORT"
+  || (typeof reason === "string" && reason.startsWith("ESTIMATE_BLOCK_MISMATCH"));
 export function createSimRevertCooldown({ maxCycles = SIM_REVERT_COOLDOWN_MAX_CYCLES, maxEntries = SIM_REVERT_COOLDOWN_MAX_ENTRIES } = {}) {
   const entries = new Map(); // id -> { strikes, until }
   return {
@@ -341,8 +348,8 @@ export function createSimRevertCooldown({ maxCycles = SIM_REVERT_COOLDOWN_MAX_CY
     /**
      * Record one cycle's signer results (only euler_evc plans count). `keys` (optional, from buildEulerEvcPlans'
      * cooldownKeys) maps a plan id to its cool-down key (the plan id plus its collateral set), so a plan whose
-     * collateral legs changed is a new plan and is read again. A transport outage (REVERTED_TRANSPORT: no endpoint
-     * answered the simulation) says nothing about the plan and does not count.
+     * collateral legs changed is a new plan and is read again. A transport outage (isTransportSimReason, e.g.
+     * REVERTED_TRANSPORT: no endpoint answered the simulation) says nothing about the plan and does not count.
      */
     record(results, cycle, keys = null) {
       for (const r of Array.isArray(results) ? results : []) {
@@ -352,7 +359,7 @@ export function createSimRevertCooldown({ maxCycles = SIM_REVERT_COOLDOWN_MAX_CY
           entries.delete(key);
           continue;
         }
-        if (r.outcome !== "SIMULATION_FAILED" || r.reason === "REVERTED_TRANSPORT") continue;
+        if (r.outcome !== "SIMULATION_FAILED" || isTransportSimReason(r.reason)) continue;
         const strikes = Math.min((entries.get(key)?.strikes ?? 0) + 1, 30);
         entries.delete(key);
         if (entries.size >= maxEntries) {
