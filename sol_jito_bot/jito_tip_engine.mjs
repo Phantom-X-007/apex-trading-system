@@ -59,6 +59,12 @@ export const URGENCY_TIERS = Object.freeze({
   URGENT: "urgent",
 });
 
+/** Where the P50 / P75 / P95 tip floors came from: operator env floors ("fixed") or Jito's published percentiles ("live"). */
+export const TIP_FLOOR_SOURCES = Object.freeze({
+  FIXED: "fixed",
+  LIVE: "live",
+});
+
 /** Deterministically pick a public Jito tip account for read-only bundle plans. */
 export function selectJitoTipAccount(seed = 0n) {
   const n = toStrictBigInt(seed, "tipAccountSeed", { min: 0n });
@@ -150,6 +156,12 @@ export function normalizeTipFloorCurve({
  *   5. Optimal tip >= `max(minTipLamports, floorAnchor)` AND <= `floor(preTipSurplus * maxTipShareBp / 10_000n)`
  *   6. `netProfitLamports = preTipSurplusLamports - optimalTipLamports >= minProfitLamports` (and `> 0n`)
  *   7. Zero-revert-burn atomic guarantee (`revertTipBurnLamports === 0n`)
+ *
+ * W68 PR #748 P1-2: `tipFloorSource` is "fixed" (operator env floors, default) or "live" (Jito's published landed-tip
+ * percentiles). A FIXED floor above the share / profit ceiling still refuses (the operator chose that floor). A LIVE floor
+ * may only move the bid within [minTip, min(maxTipShareBp x surplus, surplus - minProfit)]: when it sits above that ceiling
+ * the bid is the ceiling and `belowFloor` is true. A bundle that does not land costs nothing (zero revert burn), so a capped
+ * underbid is always better than a refusal; the live floor can never by itself refuse a bundle the fixed floors would send.
  */
 export function calibrateJitoBundleBid({
   grossProfitLamports,
@@ -169,6 +181,7 @@ export function calibrateJitoBundleBid({
   currentSlot = null,
   maxSlotLag = DEFAULT_MAX_SLOT_LAG,
   tipAccountSeed = 0n,
+  tipFloorSource = TIP_FLOOR_SOURCES.FIXED,
 } = {}) {
   const reject = (reason, detail = "", extra = {}) => ({
     executable: false,
@@ -239,6 +252,11 @@ export function calibrateJitoBundleBid({
     );
   }
 
+  const floorSource = String(tipFloorSource ?? TIP_FLOOR_SOURCES.FIXED).toLowerCase();
+  if (floorSource !== TIP_FLOOR_SOURCES.FIXED && floorSource !== TIP_FLOOR_SOURCES.LIVE) {
+    return reject("INVALID_TIP_FLOOR_SOURCE", `Unsupported tipFloorSource: ${floorSource.slice(0, 32)}`);
+  }
+
   // 4. Validate urgency tier -> tip floor anchor
   const tier = String(urgencyTier || URGENCY_TIERS.COMPETITIVE).toLowerCase();
   let floorAnchorLamports;
@@ -294,9 +312,14 @@ export function calibrateJitoBundleBid({
   }
 
   // 6. Tip caps from maxTipShareBp and minProfitLamports
-  const requiredTipFloorLamports = maxBigInt(minTip, floorAnchorLamports);
+  const tipFloorAnchorLamports = maxBigInt(minTip, floorAnchorLamports);
   const maxTipByShareLamports = mulDivDown(preTipSurplusLamports, maxShareBp, BPS);
   const maxTipByProfitLamports = preTipSurplusLamports - minProfit;
+  // Live floor above the ceiling: bid the ceiling (never below minTip; if the ceiling is below minTip the fixed floors
+  // refuse too, so the checks below still refuse it).
+  const liveCeilingLamports = minBigInt(maxTipByShareLamports, maxTipByProfitLamports);
+  const belowFloor = floorSource === TIP_FLOOR_SOURCES.LIVE && tipFloorAnchorLamports > liveCeilingLamports && liveCeilingLamports >= minTip;
+  const requiredTipFloorLamports = belowFloor ? liveCeilingLamports : tipFloorAnchorLamports;
 
   if (maxTipByProfitLamports < minTip) {
     return reject(
@@ -392,7 +415,10 @@ export function calibrateJitoBundleBid({
     atomicTipPlacement: "IN_BUNDLE_ATOMIC_V0_TX",
     urgencyTier: tier,
     tipFloorCurveLamports: curve,
+    tipFloorSource: floorSource,
+    tipFloorAnchorLamports,
     requiredTipFloorLamports,
+    belowFloor,
     computeUnits: cu,
     maxTxComputeUnits: SOL_MAX_TX_COMPUTE_UNITS,
     signatureCount: sigs,
@@ -456,4 +482,48 @@ export function verifyBundleEv(plan, { maxTipShareBp = DEFAULT_MAX_TIP_SHARE_BP 
   } catch (err) {
     return { ok: false, reason: "INVALID_BUNDLE_PLAN_FIELDS", detail: errText(err, 160) };
   }
+}
+
+/**
+ * Applies the absolute per-bundle tip ceiling (`SOL_JITO_MAX_TIP_LAMPORTS`, SOLJITO-6) to a calibrated (executable) bid:
+ * the tip only goes down, so net profit only goes up and the share only shrinks. Every scanner that produces a tip calls it.
+ * A ceiling below the tip floor the bid was anchored to:
+ *   - fixed floor (operator env): refuses `TIP_CAP_BELOW_TIP_FLOOR` (unchanged; the operator set both numbers);
+ *   - live floor (Jito's published percentiles, W68 PR #748 P1-2): bids the ceiling and marks `belowFloor` (a bundle
+ *     that does not land costs nothing, so a capped underbid beats a refusal).
+ */
+export function applyAbsoluteTipCap(jito, maxTipLamports, solPriceUsdMicros = DEFAULT_SOL_PRICE_USD_MICROS) {
+  if (maxTipLamports === null || maxTipLamports === undefined) return { ok: true, jito, capped: false };
+  let cap;
+  try {
+    cap = toStrictBigInt(maxTipLamports, "maxTipLamports", { min: JITO_MIN_TIP_LAMPORTS });
+  } catch (err) {
+    return { ok: false, reason: "INVALID_TIP_CAP", detail: errText(err, 120) };
+  }
+  if (jito.optimalTipLamports <= cap) return { ok: true, jito, capped: false };
+  const floor = jito.requiredTipFloorLamports ?? JITO_MIN_TIP_LAMPORTS;
+  const live = jito.tipFloorSource === TIP_FLOOR_SOURCES.LIVE;
+  if (cap < floor && !live) {
+    return { ok: false, reason: "TIP_CAP_BELOW_TIP_FLOOR", detail: `maxTipLamports (${cap}) < tip floor (${floor})` };
+  }
+  const net = jito.preTipSurplusLamports - cap;
+  const netUsdMicros = mulDivDown(net, solPriceUsdMicros, LAMPORTS_PER_SOL);
+  const anchor = jito.tipFloorAnchorLamports ?? floor;
+  return {
+    ok: true,
+    capped: true,
+    jito: {
+      ...jito,
+      optimalTipLamports: cap,
+      optimalTipSol: formatLamportsAsSol(cap),
+      totalCostLamports: jito.totalTxFeeLamports + cap,
+      netProfitLamports: net,
+      netProfitSol: formatLamportsAsSol(net),
+      netProfitUsdMicros: netUsdMicros,
+      netProfitUsd: formatUsdMicros(netUsdMicros),
+      effectiveTipShareBp: mulDivUp(cap, BPS, jito.preTipSurplusLamports),
+      tipCappedFromLamports: jito.optimalTipLamports,
+      belowFloor: jito.belowFloor === true || cap < anchor,
+    },
+  };
 }
