@@ -643,17 +643,38 @@ export async function ethCall(rpc, to, data, blockTag = "latest") {
 /**
  * Multicall3.aggregate3 over many calls, chunked, all pinned to one block tag. Each call allows failure; the
  * returned array keeps input order. Throws if the reply length does not match the request (fail closed).
+ * Chunks are independent reads of the same pinned block, so up to `concurrency` of them are in flight at once (a
+ * 2,000-borrower scan is 28 chunks: 28 sequential round trips before, 4 waves now); any failed chunk fails the call.
  */
-export async function multicall3(rpc, calls, { blockTag = "latest", address = MULTICALL3_ADDRESS, chunkSize = 150 } = {}) {
-  const out = [];
-  for (let i = 0; i < calls.length; i += chunkSize) {
-    const chunk = calls.slice(i, i + chunkSize);
+export async function multicall3(rpc, calls, { blockTag = "latest", address = MULTICALL3_ADDRESS, chunkSize = 150, concurrency = 8 } = {}) {
+  const chunks = [];
+  for (let i = 0; i < calls.length; i += chunkSize) chunks.push(calls.slice(i, i + chunkSize));
+  const parts = await mapLimit(chunks, concurrency, async (chunk) => {
     const data = FN_AGGREGATE3.data([chunk.map((c) => [reqAddress("call.target", c.target), true, c.callData])]);
     const raw = await ethCall(rpc, address, data, blockTag);
     const [rows] = FN_AGGREGATE3.decode(raw);
     if (rows.length !== chunk.length) throw new SafetyError("MULTICALL_LENGTH_MISMATCH", `${rows.length} results for ${chunk.length} calls`);
-    for (const [success, returnData] of rows) out.push({ success, returnData });
-  }
+    return rows.map(([success, returnData]) => ({ success, returnData }));
+  });
+  return parts.flat();
+}
+/** Ordered async map with at most `limit` calls in flight. The first rejection stops new work and rejects the whole map. */
+export async function mapLimit(items, limit, fn) {
+  reqInt("limit", limit, { min: 1, max: 64 });
+  const out = new Array(items.length);
+  let next = 0;
+  let failed = false;
+  const worker = async () => {
+    for (let k = next++; k < items.length && !failed; k = next++) {
+      try {
+        out[k] = await fn(items[k], k);
+      } catch (e) {
+        failed = true;
+        throw e;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
   return out;
 }
 /** callMany(rpc, [{target, fn, args}]) -> [{ok, value, error?}] with each output decoded strictly. */

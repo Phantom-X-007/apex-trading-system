@@ -578,17 +578,10 @@ export async function discoverFluidOpportunities({ rpc, config, nowMs = Date.now
 
   const tokens = [...new Set(pools.filter((p) => p.venue === "fluid").flatMap((p) => [p.token0, p.token1]))]
     .filter((t) => t !== ZERO_ADDRESS).sort();
-  const decimals = await batch(tokens.map((t) => request(t, SEL.decimals)));
-  const scales = new Map([[ZERO_ADDRESS, 10n ** 18n]]);
-  tokens.forEach((token, i) => {
-    try {
-      const precision = decodeUint256At(getData(decimals[i]));
-      if (precision > 36n) throw new Error("UNSUPPORTED_DECIMALS");
-      scales.set(token, 10n ** precision);
-    } catch {
-      failures.push(token);
-    }
-  });
+  // Token decimals and the V4 tick reads below both depend only on the first batch: the decimals request is sent
+  // now and awaited after the tick reads, so the two share a round trip.
+  const decimalsRead = batch(tokens.map((t) => request(t, SEL.decimals)));
+  decimalsRead.catch(() => {}); // rethrown by the await below; never an unhandled rejection in between
   // Fluid's getVaultLiquidation(vault, 0) already returns the protocol maximum liquidatable ceiling.
   // Skip redundant extra eth_calls unless caller explicitly configures custom sub-probes or opts into cascade probes.
   if (cfg.cascadeProbeAmounts.size > 0 || cfg.maxCascadeProbesPerVault > 0n) {
@@ -893,6 +886,18 @@ export async function discoverFluidOpportunities({ rpc, config, nowMs = Date.now
       // Optional StateView.getTickBitmap unavailable on this RPC; pools stay on single-tick fallback.
     }
   }
+
+  const decimals = await decimalsRead;
+  const scales = new Map([[ZERO_ADDRESS, 10n ** 18n]]);
+  tokens.forEach((token, i) => {
+    try {
+      const precision = decodeUint256At(getData(decimals[i]));
+      if (precision > 36n) throw new Error("UNSUPPORTED_DECIMALS");
+      scales.set(token, 10n ** precision);
+    } catch {
+      failures.push(token);
+    }
+  });
 
   const legs = pools.sort(byKey).flatMap((pool) => {
     try { return directions(pool, scales); } catch { failures.push(pool.id); return []; }
