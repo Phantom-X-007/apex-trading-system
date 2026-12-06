@@ -31,6 +31,7 @@ import { epochMs, exactUint, suiGasMist } from './ptb_builder.mjs';
 import { DEFAULT_RPC_URL, isGraphqlUrl, redactUrl, validateArmedSuiRpcUrl } from './sui_rpc.mjs';
 import {
   commandArguments, decodeTransactionData, decodeTransactionKind, encodeTransactionData, fromBase64Strict, normalizeSuiAddress,
+  sameTypeTag,
 } from './sui_bcs_ptb.mjs';
 import { suiTransactionDigest, verifySuiTransactionSignature } from './sui_ed25519_signer.mjs';
 import {
@@ -584,6 +585,7 @@ export function buildFrozenPtbExecutionRequest({
   epoch = null,
   profitResult = null,
   minProfitUnits = null,
+  assetType = null,
 } = {}) {
   const fingerprint = createHash('sha256').update(Buffer.from(bytes, 'base64')).digest('hex');
   const gasPayment = gasCoinLease
@@ -608,6 +610,7 @@ export function buildFrozenPtbExecutionRequest({
     epoch: epoch !== null && epoch !== undefined ? String(epoch) : null,
     profitResult: Number.isInteger(profitResult) && profitResult >= 0 ? profitResult : null,
     minProfitUnits: minProfitUnits !== null && minProfitUnits !== undefined ? String(minProfitUnits) : null,
+    assetType: typeof assetType === 'string' && assetType.trim() ? assetType : null,
     fingerprint,
     gasPayment,
   });
@@ -627,6 +630,39 @@ function outcomeFromEffects(executed, base) {
     checkpoint: executed.checkpoint ?? null,
     error: executed.error ?? null,
   });
+}
+
+function balanceChangeOwner(owner) {
+  const raw = typeof owner === 'string' ? owner : owner?.AddressOwner ?? owner?.address ?? null;
+  return typeof raw === 'string' ? normalizeSuiAddress(raw) : null;
+}
+
+/**
+ * Cross-checks dry-run balance changes (when the transport returns them): the treasury's delta in the PTB asset must
+ * reach the profit floor, and the operator may lose at most the gas budget in SUI and nothing in any other coin.
+ * Returns null when consistent, else a refusal reason. Unparseable rows fail closed.
+ */
+function balanceChangeProblem(changes, { treasury, operator, assetType, minProfitUnits, gasBudgetMist }) {
+  let treasuryDelta = 0n;
+  let operatorSui = 0n;
+  try {
+    for (const change of changes) {
+      const owner = balanceChangeOwner(change?.owner);
+      const amount = typeof change?.amount === 'string' && /^-?[0-9]{1,40}$/.test(change.amount) ? BigInt(change.amount)
+        : (typeof change?.amount === 'bigint' ? change.amount : null);
+      if (owner === null || amount === null || typeof change?.coinType !== 'string') return 'LIVE_SIMULATION_BALANCE_CHANGES_INVALID';
+      if (owner === treasury && assetType && sameTypeTag(change.coinType, assetType)) treasuryDelta += amount;
+      if (owner === operator) {
+        if (sameTypeTag(change.coinType, '0x2::sui::SUI')) operatorSui += amount;
+        else if (amount < 0n) return 'LIVE_SIMULATION_OPERATOR_PRINCIPAL_LOSS';
+      }
+    }
+  } catch {
+    return 'LIVE_SIMULATION_BALANCE_CHANGES_INVALID';
+  }
+  if (operatorSui < -gasBudgetMist) return 'LIVE_SIMULATION_OPERATOR_PRINCIPAL_LOSS';
+  if (assetType && minProfitUnits !== null && treasuryDelta < minProfitUnits) return 'LIVE_SIMULATION_TREASURY_DELTA_BELOW_FLOOR';
+  return null;
 }
 
 function profitFromSimulation(sim, profitResult) {
@@ -763,6 +799,17 @@ export function createLiveSuiSigner({
       if (request.minProfitUnits != null && profitUnits < exactUint(String(request.minProfitUnits), 'minimum profit', 0n)) {
         return no('LIVE_SIMULATION_PROFIT_BELOW_FLOOR');
       }
+    }
+    if (sim.balanceChanges !== undefined && sim.balanceChanges !== null) {
+      if (!Array.isArray(sim.balanceChanges)) return no('LIVE_SIMULATION_BALANCE_CHANGES_INVALID');
+      const problem = balanceChangeProblem(sim.balanceChanges, {
+        treasury,
+        operator: address,
+        assetType: request.assetType ?? null,
+        minProfitUnits: request.minProfitUnits != null ? exactUint(String(request.minProfitUnits), 'minimum profit', 0n) : null,
+        gasBudgetMist: exactUint(String(request.gasBudgetMist), 'gas budget', 1n),
+      });
+      if (problem) return no(problem);
     }
     const after = gates();
     if (after.length) return no(after[0]);
@@ -1077,6 +1124,7 @@ export function createPtbSubmissionSeam({
       epoch: head.epoch ?? null,
       profitResult: row.ptb.profitResult ?? null,
       minProfitUnits: row.ptb.minProfitUnits ?? null,
+      assetType: row.ptb.assetType ?? null,
     });
 
     let treasuryVerified = false;
