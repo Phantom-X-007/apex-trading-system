@@ -17,6 +17,7 @@ import {
   DISARMED_BY_DEFAULT,
   EXTRA_APPROVED_SIGNATURES,
   GWEI,
+  KNOWN_L1_CHAIN_IDS,
   LIVE_BROADCAST_CAPABLE,
   ORACLE_REBASE_FLASHLOAN_LENDER_FEES_BPS,
   OracleEvidenceError,
@@ -28,6 +29,8 @@ import {
   buildOracleLagEvidence,
   computeOracleRebaseGasAccounting,
   computeOracleRebasePriorityBidWei,
+  isKnownL1Chain,
+  isL2RollupChain,
   lintOracleRebaseV3Route,
   makeOracleRebaseArbQuote,
   sizeOracleRebaseFlashloan,
@@ -194,6 +197,9 @@ describe("W67-MAX oracle_lag_evidence: safety invariants & buildOracleLagEvidenc
     assert.equal(staleCl.verified, false);
     assert.equal(staleCl.stale, true);
     assert.equal(staleCl.reason, "CHAINLINK_STALE");
+    // P2-4: failed verification clears raw pyth/chainlink payloads
+    assert.equal(staleCl.pyth, null);
+    assert.equal(staleCl.chainlink, null);
     assert.equal(attachVerifiedOracleLagEvidence({ kind: "ORACLE_LAG_PRESTAGE_PLAN" }, staleCl).qualified, false);
 
     // 2. Stale Pyth
@@ -207,6 +213,8 @@ describe("W67-MAX oracle_lag_evidence: safety invariants & buildOracleLagEvidenc
     assert.equal(stalePyth.oracleLagDetected, false);
     assert.equal(stalePyth.stale, true);
     assert.equal(stalePyth.reason, "PYTH_STALE");
+    assert.equal(stalePyth.pyth, null);
+    assert.equal(stalePyth.chainlink, null);
 
     // 3. Wide Pyth confidence (> 25 bps)
     const wideConf = buildOracleLagEvidence({
@@ -221,6 +229,8 @@ describe("W67-MAX oracle_lag_evidence: safety invariants & buildOracleLagEvidenc
     assert.equal(wideConf.stale, false);
     assert.ok(wideConf.confidenceRatioBps > 25n);
     assert.equal(wideConf.reason, "PYTH_WIDE_CONFIDENCE");
+    assert.equal(wideConf.pyth, null);
+    assert.equal(wideConf.chainlink, null);
 
     // 4. Future Chainlink timestamp
     const futureCl = buildOracleLagEvidence({
@@ -233,6 +243,8 @@ describe("W67-MAX oracle_lag_evidence: safety invariants & buildOracleLagEvidenc
     assert.equal(futureCl.stale, true);
     assert.equal(futureCl.chainlinkAgeS, -5n);
     assert.equal(futureCl.reason, "CHAINLINK_FUTURE_TIMESTAMP");
+    assert.equal(futureCl.pyth, null);
+    assert.equal(futureCl.chainlink, null);
 
     // 5. Future Pyth timestamp
     const futurePyth = buildOracleLagEvidence({
@@ -245,6 +257,8 @@ describe("W67-MAX oracle_lag_evidence: safety invariants & buildOracleLagEvidenc
     assert.equal(futurePyth.stale, true);
     assert.equal(futurePyth.pythAgeS, -2n);
     assert.equal(futurePyth.reason, "PYTH_FUTURE_TIMESTAMP");
+    assert.equal(futurePyth.pyth, null);
+    assert.equal(futurePyth.chainlink, null);
 
     // 6. Sub-threshold noise (15 bps < 50 bps threshold, not near heartbeat)
     const noise = buildOracleLagEvidence({
@@ -283,7 +297,7 @@ describe("W67-MAX oracle_lag_evidence: safety invariants & buildOracleLagEvidenc
     assert.equal(zeroDivHb.oracleLagDetected, false);
     assert.equal(zeroDivHb.reason, "ZERO_DIVERGENCE");
 
-    // 9. DEX spot fallback works cleanly and rejects non-BigInt floats fail-closed
+    // 9. P2-1: DEX spot populates ev.dexSpot (NEVER spoofs ev.pyth with conf=0) and guards tiny prices
     const dexEv = buildOracleLagEvidence({
       chainlink: freshCl,
       dexSpot: { priceWad: 3_225_600_000_000_000_000_000n, publishTime: NOW_S - 1n }, // +80 bps
@@ -293,6 +307,63 @@ describe("W67-MAX oracle_lag_evidence: safety invariants & buildOracleLagEvidenc
     assert.equal(dexEv.oracleLagDetected, true);
     assert.equal(dexEv.divergenceBps, 80n);
     assert.equal(dexEv.refSource, "dex_spot");
+    assert.equal(dexEv.pyth, null, "DEX spot must NEVER spoof ev.pyth");
+    assert.equal(dexEv.pythPriceWad, null);
+    assert.equal(dexEv.dexSpot.priceWad, 3_225_600_000_000_000_000_000n);
+    assert.equal(attachVerifiedOracleLagEvidence({ kind: "ORACLE_LAG_PRESTAGE_PLAN" }, dexEv).qualified, false);
+
+    // Tiny DEX spot price underflow (raw 1n at 25 decimals -> 0n in WAD) fails closed
+    const tinyUnderflow = buildOracleLagEvidence({
+      chainlink: freshCl,
+      dexSpot: { price: 1n, decimals: 25, publishTime: NOW_S - 1n },
+      nowS: NOW_S,
+      deviationBps: 50n,
+    });
+    assert.equal(tinyUnderflow.verified, false);
+    assert.equal(tinyUnderflow.reason, "DEX_SPOT_PRICE_UNDERFLOW");
+    assert.equal(tinyUnderflow.dexSpot, null);
+
+    // 10. P2-2: Heartbeat-only trigger refused when requireConfidenceAdjusted=true and confAdj===0
+    const hbInConfBand = buildOracleLagEvidence({
+      chainlink: { ...freshCl, updatedAt: NOW_S - 3_580n }, // 20s to heartbeat
+      pyth: { price: 320_320_000_000n, conf: 480_000_000n, expo: -8, publishTime: NOW_S - 1n }, // +10 bps div, 15 bps conf -> confAdj = 0
+      nowS: NOW_S,
+      deviationBps: 50n,
+      heartbeatS: 3_600n,
+      preStageLeadS: 30n,
+      requireConfidenceAdjusted: true,
+    });
+    assert.equal(hbInConfBand.verified, true);
+    assert.equal(hbInConfBand.confidenceAdjustedDivergenceBps, 0n);
+    assert.equal(hbInConfBand.oracleLagDetected, false);
+    assert.equal(hbInConfBand.reason, "DIVERGENCE_WITHIN_CONFIDENCE_BAND");
+
+    const hbAboveConfBand = buildOracleLagEvidence({
+      chainlink: { ...freshCl, updatedAt: NOW_S - 3_580n },
+      pyth: { price: 320_960_000_000n, conf: 320_000_000n, expo: -8, publishTime: NOW_S - 1n }, // +30 bps div, 10 bps conf -> confAdj = 20 > 0
+      nowS: NOW_S,
+      deviationBps: 50n,
+      heartbeatS: 3_600n,
+      preStageLeadS: 30n,
+      requireConfidenceAdjusted: true,
+    });
+    assert.equal(hbAboveConfBand.oracleLagDetected, true);
+    assert.equal(hbAboveConfBand.reason, "ORACLE_LAG_HEARTBEAT_IMMINENT");
+
+    // 11. P2-3: Explicit Chainlink decimals and Pyth expo required (no silent 8 / -8 fallback)
+    const { decimals: _d, ...clNoDec } = freshCl;
+    const missingDec = buildOracleLagEvidence({ chainlink: clNoDec, pyth: freshPyth, nowS: NOW_S, deviationBps: 50n });
+    assert.equal(missingDec.verified, false);
+    assert.equal(missingDec.reason, "CHAINLINK_MALFORMED");
+    assert.equal(missingDec.chainlink, null);
+    assert.equal(missingDec.pyth, null);
+
+    const { expo: _e, ...pythNoExpo } = freshPyth;
+    const missingExpo = buildOracleLagEvidence({ chainlink: freshCl, pyth: pythNoExpo, nowS: NOW_S, deviationBps: 50n });
+    assert.equal(missingExpo.verified, false);
+    assert.equal(missingExpo.reason, "PYTH_MALFORMED");
+    assert.equal(missingExpo.pyth, null);
+    assert.equal(missingExpo.chainlink, null);
 
     const floatMalformed = buildOracleLagEvidence({
       chainlink: { ...freshCl, answer: 3200.5 }, // float refused!
@@ -302,6 +373,8 @@ describe("W67-MAX oracle_lag_evidence: safety invariants & buildOracleLagEvidenc
     });
     assert.equal(floatMalformed.oracleLagDetected, false);
     assert.equal(floatMalformed.reason, "CHAINLINK_MALFORMED");
+    assert.equal(floatMalformed.chainlink, null);
+    assert.equal(floatMalformed.pyth, null);
   });
 });
 
@@ -453,7 +526,28 @@ describe("W67-MAX KEEPERS-B-7 atomic V3 route lint (`lintOracleRebaseV3Route`)",
     });
     assert.ok(lintOracleRebaseV3Route(drainRecip, { executor: EXECUTOR }).reasons.includes("UNSAFE_STEP_RECIPIENT"));
 
-    // 8. bindLintedOracleRebaseV3Route throws OracleEvidenceError BEFORE encoding unsafe routes
+    // 8. P2-6: Optional allowedTargets strictly enforces target/router allowlist
+    const targetOk = lintOracleRebaseV3Route(validFlashRoute(), {
+      executor: EXECUTOR,
+      allowedTargets: [ROUTER, WSTETH],
+    });
+    assert.equal(targetOk.ok, true);
+    const targetBlocked = lintOracleRebaseV3Route(validFlashRoute(), {
+      executor: EXECUTOR,
+      allowedTargets: [WSTETH], // ROUTER missing!
+    });
+    assert.equal(targetBlocked.ok, false);
+    assert.ok(targetBlocked.reasons.includes("UNAPPROVED_TARGET"));
+    assert.throws(
+      () => bindLintedOracleRebaseV3Route(validFlashRoute(), {
+        executor: EXECUTOR,
+        flashUsdMicro: 1_000_000n,
+        allowedTargets: [WSTETH],
+      }),
+      (err) => err instanceof OracleEvidenceError && err.code === "UNAPPROVED_TARGET",
+    );
+
+    // 9. bindLintedOracleRebaseV3Route throws OracleEvidenceError BEFORE encoding unsafe routes
     assert.throws(
       () => bindLintedOracleRebaseV3Route(validFlashRoute({ minProfit: "0" }), { executor: EXECUTOR, flashUsdMicro: 1_000_000n }),
       (err) => err instanceof OracleEvidenceError && err.code === "NON_POSITIVE_MIN_PROFIT",
@@ -464,13 +558,39 @@ describe("W67-MAX KEEPERS-B-7 atomic V3 route lint (`lintOracleRebaseV3Route`)",
 describe("W67-MAX KEEPERS-B-11 L2 L1-data-fee accounting & global multi-lender flashloan sizer", () => {
   const ETH_3000 = 3_000n * USD_MICRO;
 
-  it("enforces L1 data fee on Arbitrum / Base / Optimism for Pendle parity, matured-PT redeem & LST rebase plans", () => {
-    for (const cid of [42161, 8453, 10]) {
+  it("P1-1: enforces strictly positive L1 data fee on ALL non-L1 chains (including Base/OP/Arb Sepolia, Nova, zkSync & explicit 0n) for Pendle / matured-PT / LST rebase plans", () => {
+    for (const l1Cid of [1, 11155111, 17000, 560048, 999]) {
+      assert.equal(KNOWN_L1_CHAIN_IDS.has(l1Cid), true);
+      assert.equal(isKnownL1Chain(l1Cid), true);
+      assert.equal(isL2RollupChain(l1Cid), false);
+      const l1Gas = computeOracleRebaseGasAccounting({ chainId: l1Cid, gasUnits: 250_000n, baseFeePerGasWei: 10n * GWEI });
+      assert.equal(l1Gas.l1DataFeeWei, 0n);
+    }
+
+    const nonL1Chains = [42161, 421614, 42170, 8453, 84532, 10, 11155420, 324, 5000, 34443, 7777777, 57073];
+    for (const cid of nonL1Chains) {
+      assert.equal(isL2RollupChain(cid), true);
       assert.throws(
         () => computeOracleRebaseGasAccounting({ chainId: cid, gasUnits: 320_000n, baseFeePerGasWei: 100_000_000n }),
         (err) => err instanceof OracleEvidenceError && err.code === "L2_L1_DATA_FEE_REQUIRED",
+        `chainId=${cid} must refuse omitted l1DataFeeWei`,
+      );
+      assert.throws(
+        () => computeOracleRebaseGasAccounting({ chainId: cid, gasUnits: 320_000n, baseFeePerGasWei: 100_000_000n, l1DataFeeWei: 0n }),
+        (err) => err instanceof OracleEvidenceError && err.code === "L2_L1_DATA_FEE_REQUIRED",
+        `chainId=${cid} must refuse explicit l1DataFeeWei=0n`,
       );
     }
+
+    // Explicit opt-out requireL1FeeOnL2: false permits 0n when explicitly requested
+    const optOut = computeOracleRebaseGasAccounting({
+      chainId: 421614,
+      gasUnits: 320_000n,
+      baseFeePerGasWei: 100_000_000n,
+      l1DataFeeWei: 0n,
+      requireL1FeeOnL2: false,
+    });
+    assert.equal(optOut.l1DataFeeWei, 0n);
 
     const pendlePlan = {
       kind: "PENDLE_PARITY_ARB_PLAN",
@@ -558,6 +678,34 @@ describe("W67-MAX KEEPERS-B-11 L2 L1-data-fee accounting & global multi-lender f
       maxInput: 500n * WAD,
     });
 
+    // P1-2: omitting wei conversion (or omitting tokenUsdMicro) MUST fail closed with MISSING_WEI_CONVERSION
+    assert.throws(
+      () => sizeOracleRebaseFlashloan({
+        lenders: [{ id: "BALANCER", capacity: 100n * WAD }],
+        quote,
+        minBorrow: 1n * WAD,
+        maxBorrow: 100n * WAD,
+        chainId: 1,
+        gasUnits: 350_000n,
+        baseFeePerGasWei: 10n * GWEI,
+      }),
+      (err) => err instanceof OracleEvidenceError && err.code === "MISSING_WEI_CONVERSION",
+    );
+    assert.throws(
+      () => sizeOracleRebaseFlashloan({
+        lenders: [{ id: "BALANCER", capacity: 100n * WAD }],
+        quote,
+        minBorrow: 1n * WAD,
+        maxBorrow: 100n * WAD,
+        chainId: 1,
+        gasUnits: 350_000n,
+        baseFeePerGasWei: 10n * GWEI,
+        tokenDecimals: 6,
+        nativeUsdMicro: ETH_3000, // missing tokenUsdMicro!
+      }),
+      (err) => err instanceof OracleEvidenceError && err.code === "MISSING_WEI_CONVERSION",
+    );
+
     // Deep 5-bps AAVE_V3 beats shallow 0-bps BALANCER/MORPHO/EULER!
     const sized = sizeOracleRebaseFlashloan({
       lenders: [
@@ -573,6 +721,8 @@ describe("W67-MAX KEEPERS-B-11 L2 L1-data-fee accounting & global multi-lender f
       gasUnits: 350_000n,
       baseFeePerGasWei: 50_000_000n, // 0.05 gwei
       l1DataFeeWei: 300_000_000_000_000n, // 0.0003 ETH L1 data fee
+      weiNumerator: 1n,
+      weiDenominator: 1n,
       bidShareBps: 5_000n,
       minNetProfitWei: 1_000_000_000_000_000n, // 0.001 ETH floor
     });
@@ -596,6 +746,8 @@ describe("W67-MAX KEEPERS-B-11 L2 L1-data-fee accounting & global multi-lender f
       gasUnits: 350_000n,
       baseFeePerGasWei: 50_000_000n,
       l1DataFeeWei: 1n * WAD,
+      weiNumerator: 1n,
+      weiDenominator: 1n,
       maxTxCostWei: 2n * WAD,
       minNetProfitWei: 1_000_000_000_000_000n,
     });
@@ -614,10 +766,30 @@ describe("W67-MAX KEEPERS-B-11 L2 L1-data-fee accounting & global multi-lender f
       gasUnits: 350_000n,
       baseFeePerGasWei: 50_000_000n,
       l1DataFeeWei: 200_000_000_000_000n,
+      weiNumerator: 1n,
+      weiDenominator: 1n,
       minNetProfitWei: 1_000_000_000_000_000n,
     });
     assert.equal(zeroBpsWins.lenderId, "EULER");
     assert.equal(zeroBpsWins.flashFeeBps, 0n);
+
+    // P2-5: Geometric probes find small exact optimum (2.5e7) inside huge maxBorrow (1e30) to unit granularity
+    const tinyPeak = 25_000_000n;
+    const hugeDomain = sizeOracleRebaseFlashloan({
+      lenders: [{ id: "BALANCER", capacity: 10n ** 30n }],
+      quote: (x) => (x >= 2n * tinyPeak ? x : x + x * (2n * tinyPeak - x)),
+      minBorrow: 1n,
+      maxBorrow: 10n ** 30n,
+      chainId: 1,
+      gasUnits: 100_000n,
+      baseFeePerGasWei: 1n * GWEI,
+      weiNumerator: 1n,
+      weiDenominator: 1n,
+      maxTxCostWei: 10n ** 24n,
+      minNetProfitWei: 1n,
+    });
+    assert.ok(hugeDomain !== null, "must locate small optimum inside 1e30 borrow domain");
+    assert.equal(hugeDomain.borrowAmount, tinyPeak);
 
     // Priority bid floor clamping check
     const bidClamp = computeOracleRebasePriorityBidWei({

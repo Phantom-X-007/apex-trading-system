@@ -15,13 +15,17 @@ import {
   DISARMED_BY_DEFAULT,
   DepegOptimizerError,
   GWEI,
+  KNOWN_L1_CHAIN_IDS,
   LIVE_BROADCAST_CAPABLE,
+  OP_STACK_MIN_CALLDATA_GAS,
   USD_MICRO,
   WAD,
   computeDepegGasAccounting,
   computeDynamicPriorityBidWei,
   computeFlashloanFee,
   estimateOpStackL1DataFeeWei,
+  isKnownL1Chain,
+  isL2RollupChain,
   makeRoundTripSplitQuote,
   quoteSplitSwap,
   sizeDepegFlashloan,
@@ -246,6 +250,27 @@ describe("W67-MAX global multi-lender flashloan optimizer", () => {
     }
     assert.equal(res.netProfitWei, bruteBestNet);
     assert.equal(res.borrowAmount, bruteBestX);
+  });
+
+  it("P2-5: geometric probes find small exact optimum (2.5e7) inside huge maxBorrow (1e30) to unit granularity", () => {
+    const peak = 25_000_000n;
+    // Strictly concave quadratic peaking uniquely at x = 25_000_000n (f(peak-1) < f(peak) > f(peak+1))
+    const quote = (x) => (x >= 2n * peak ? x : x + x * (2n * peak - x));
+    const res = sizeDepegFlashloan({
+      lenders: [{ id: "MORPHO", capacity: 10n ** 30n }],
+      quote,
+      minBorrow: 1n,
+      maxBorrow: 10n ** 30n,
+      chainId: 1,
+      gasUnits: 100_000n,
+      baseFeePerGasWei: 1n * GWEI,
+      weiNumerator: 1n,
+      weiDenominator: 1n,
+      maxTxCostWei: 10n ** 24n,
+      minNetProfitWei: 1n,
+    });
+    assert.ok(res !== null, "must find small peak inside 1e30 borrow domain");
+    assert.equal(res.borrowAmount, peak, `expected exact peak ${peak}, got ${res.borrowAmount}`);
   });
 });
 
@@ -502,13 +527,41 @@ describe("W67-MAX multi-venue split-swap valuation (Curve StableSwap-NG + UniV3/
 });
 
 describe("W67-MAX KEEPERS-B-11 L2 L1-data-fee accounting & dynamic profit-share priority bid", () => {
-  it("fails closed if l1DataFeeWei is omitted on Base/Arbitrum/Optimism and rejects arbs unprofitable after L1 data fee", () => {
-    for (const cid of [8453, 42161, 10]) {
+  it("P1-1 & P2-7: fails closed on any non-L1 rollup (including L2 testnets & explicit l1DataFeeWei=0n), enforces OP-Stack 100-byte floor, and rejects arbs unprofitable after L1 data fee", () => {
+    // Known L1 allowlist allows omitted or 0n l1DataFeeWei
+    for (const l1Cid of [1, 11155111, 17000, 560048, 999]) {
+      assert.equal(KNOWN_L1_CHAIN_IDS.has(l1Cid), true);
+      assert.equal(isKnownL1Chain(l1Cid), true);
+      assert.equal(isL2RollupChain(l1Cid), false);
+      const l1Gas = computeDepegGasAccounting({ chainId: l1Cid, gasUnits: 200_000n, baseFeePerGasWei: 10n * GWEI });
+      assert.equal(l1Gas.l1DataFeeWei, 0n);
+    }
+
+    // EVERY chain outside KNOWN_L1_CHAIN_IDS fails closed when l1DataFeeWei is omitted OR explicitly 0n
+    const nonL1Chains = [8453, 84532, 10, 11155420, 42161, 421614, 42170, 324, 5000, 34443, 7777777, 57073];
+    for (const cid of nonL1Chains) {
+      assert.equal(isL2RollupChain(cid), true);
       assert.throws(
         () => computeDepegGasAccounting({ chainId: cid, gasUnits: 300_000n, baseFeePerGasWei: 50_000_000n }),
         (err) => err instanceof DepegOptimizerError && err.code === "L2_L1_DATA_FEE_REQUIRED",
+        `chainId=${cid} must refuse omitted l1DataFeeWei`,
+      );
+      assert.throws(
+        () => computeDepegGasAccounting({ chainId: cid, gasUnits: 300_000n, baseFeePerGasWei: 50_000_000n, l1DataFeeWei: 0n }),
+        (err) => err instanceof DepegOptimizerError && err.code === "L2_L1_DATA_FEE_REQUIRED",
+        `chainId=${cid} must refuse explicit l1DataFeeWei=0n`,
       );
     }
+
+    // Explicit opt-out requireL1FeeOnL2: false permits 0n on testnets/dry-runs
+    const optOut = computeDepegGasAccounting({
+      chainId: 84532,
+      gasUnits: 300_000n,
+      baseFeePerGasWei: 50_000_000n,
+      l1DataFeeWei: 0n,
+      requireL1FeeOnL2: false,
+    });
+    assert.equal(optOut.l1DataFeeWei, 0n);
 
     // Arb makes $3.00 gross (0.001 ETH at $3,000 ETH).
     // Base L2 execution gas = 300k * 0.05 gwei = 0.000015 ETH ($0.045) -> looks hugely profitable!
@@ -538,16 +591,42 @@ describe("W67-MAX KEEPERS-B-11 L2 L1-data-fee accounting & dynamic profit-share 
     const highL1 = sizeDepegFlashloan({ ...baseArgs, l1DataFeeWei: 1_200_000_000_000_000n }); // 0.0012 ETH L1 fee
     assert.equal(highL1, null, "rejected when L1 data fee makes L2 arb unprofitable");
 
-    // Verify OP-Stack Ecotone/Fjord L1 data fee estimator exact integer math
-    const opL1 = estimateOpStackL1DataFeeWei({
-      zeroBytes: 100n,
-      nonZeroBytes: 400n,
-      l1BaseFeeWei: 20n * GWEI,
-      blobBaseFeeWei: 2n * GWEI,
-      baseFeeScalar: 1_368n,
-      blobBaseFeeScalar: 810_949n,
+    // P2-7: OP-Stack Ecotone/Fjord L1 data fee estimator enforces 100-byte (1,600 gas) minimum floor on tiny calldata
+    const tinyOpL1 = estimateOpStackL1DataFeeWei({
+      zeroBytes: 0n,
+      nonZeroBytes: 4n, // only 64 gas raw, MUST be floored to 1,600 gas (100 bytes * 16)
+      txOverheadGas: 0n,
+      l1BaseFeeWei: 10n * GWEI,
+      blobBaseFeeWei: 0n,
+      baseFeeScalar: 1_000_000n,
+      blobBaseFeeScalar: 0n,
     });
-    assert.ok(opL1 > 0n);
+    const expectedFloor = (OP_STACK_MIN_CALLDATA_GAS * 16n * 1_000_000n * 10n * GWEI) / 16_000_000n;
+    assert.equal(tinyOpL1, expectedFloor, "tiny non-empty OP-Stack calldata uses 100-byte Fjord minimum floor");
+
+    // P2-7: Zero scalars / zero base fees producing l1DataFeeWei === 0n on non-empty calldata are refused fail-closed!
+    assert.throws(
+      () => estimateOpStackL1DataFeeWei({
+        zeroBytes: 10n,
+        nonZeroBytes: 100n,
+        l1BaseFeeWei: 20n * GWEI,
+        blobBaseFeeWei: 2n * GWEI,
+        baseFeeScalar: 0n,
+        blobBaseFeeScalar: 0n,
+      }),
+      (err) => err instanceof DepegOptimizerError && err.code === "L2_L1_DATA_FEE_ZERO",
+    );
+    assert.throws(
+      () => estimateOpStackL1DataFeeWei({
+        zeroBytes: 10n,
+        nonZeroBytes: 100n,
+        l1BaseFeeWei: 0n,
+        blobBaseFeeWei: 0n,
+        baseFeeScalar: 1_368n,
+        blobBaseFeeScalar: 810_949n,
+      }),
+      (err) => err instanceof DepegOptimizerError && err.code === "L2_L1_DATA_FEE_ZERO",
+    );
   });
 
   it("dynamic profit-share priority bid obeys all 4 cap branches and ALWAYS guarantees netProfitWei - priorityBidWei >= minNetProfitWei > 0", () => {

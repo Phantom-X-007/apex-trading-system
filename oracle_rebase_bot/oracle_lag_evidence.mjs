@@ -65,16 +65,39 @@ export const MAX_LENDERS = 16;
 
 const lc = (s) => String(s ?? "").toLowerCase();
 
-/** Known L2 rollup chain IDs requiring explicit KEEPERS-B-11 L1 data-fee accounting. */
+/**
+ * Explicit allowlist of non-rollup L1 chain IDs that do NOT post L1 calldata/blobs.
+ * Fail-closed KEEPERS-B-11 policy: every chain outside this allowlist (including Base, OP,
+ * Arbitrum One/Nova, Sepolia L2 testnets, zkSync, Mantle, Mode, Zora, Ink, etc.) requires
+ * a strictly positive `l1DataFeeWei > 0n` unless `requireL1FeeOnL2: false` is explicitly set.
+ */
+export const KNOWN_L1_CHAIN_IDS = Object.freeze(new Set([
+  1,         // Ethereum mainnet
+  11155111,  // Ethereum Sepolia
+  17000,     // Ethereum Holesky
+  560048,    // Ethereum Hoodi
+  999,       // HyperEVM
+]));
+
+/** Known major L2 rollup chain IDs (informational subset; enforcement uses `!KNOWN_L1_CHAIN_IDS.has(chainId)`). */
 export const L2_ROLLUP_CHAIN_IDS = Object.freeze(new Set([
-  10,      // Optimism
-  130,     // Unichain
-  480,     // World Chain
-  8453,    // Base
-  42161,   // Arbitrum One
-  59144,   // Linea
-  81457,   // Blast
-  534352,  // Scroll
+  10,        // Optimism
+  130,       // Unichain
+  324,       // zkSync Era
+  480,       // World Chain
+  5000,      // Mantle
+  8453,      // Base
+  34443,     // Mode
+  42161,     // Arbitrum One
+  42170,     // Arbitrum Nova
+  57073,     // Ink
+  59144,     // Linea
+  81457,     // Blast
+  84532,     // Base Sepolia
+  421614,    // Arbitrum Sepolia
+  534352,    // Scroll
+  7777777,   // Zora
+  11155420,  // OP Sepolia
 ]));
 
 /** Supported oracle_rebase flashloan lenders and default fee schedule (bps). */
@@ -271,7 +294,7 @@ export function buildOracleLagEvidence({
     const answeredInRound = chainlink.answeredInRound !== undefined
       ? toBigIntStrictOrNull(chainlink.answeredInRound)
       : roundId;
-    const decimals = chainlink.decimals ?? 8;
+    const decimals = chainlink.decimals;
 
     if (answer === null || updatedAt === null || roundId === null || !Number.isSafeInteger(decimals) || decimals < 0 || decimals > 18) {
       reasons.push("CHAINLINK_MALFORMED");
@@ -316,9 +339,12 @@ export function buildOracleLagEvidence({
 
   // --- 1b. Validate Pyth Hermes or DEX Spot Reference Price ---
   let pythPriceWad = null;
+  let dexSpotPriceWad = null;
+  let refPriceWad = null;
   let pythAgeS = null;
   let confidenceRatioBps = null;
   let normalizedPyth = null;
+  let normalizedDexSpot = null;
   let refSource = "pyth_hermes";
 
   if (pyth !== null && pyth !== undefined) {
@@ -329,7 +355,7 @@ export function buildOracleLagEvidence({
       const price = toBigIntStrictOrNull(pyth.price);
       const conf = toBigIntStrictOrNull(pyth.conf);
       const publishTime = toBigIntStrictOrNull(pyth.publishTime ?? pyth.publishTimeS);
-      const expo = pyth.expo ?? -8;
+      const expo = pyth.expo;
 
       if (
         price === null ||
@@ -365,9 +391,14 @@ export function buildOracleLagEvidence({
           }
           const shift = 18 + expo;
           pythPriceWad = shift >= 0 ? price * (10n ** BigInt(shift)) : price / (10n ** BigInt(-shift));
-          if (pythPriceWad <= 0n) reasons.push("PYTH_PRICE_UNDERFLOW");
+          if (pythPriceWad <= 0n) {
+            reasons.push("PYTH_PRICE_UNDERFLOW");
+            pythPriceWad = null;
+          } else {
+            refPriceWad = pythPriceWad;
+          }
         }
-        if (price > 0n && conf >= 0n && publishTime > 0n) {
+        if (price > 0n && conf >= 0n && publishTime > 0n && pythPriceWad !== null) {
           normalizedPyth = {
             price,
             conf,
@@ -387,20 +418,27 @@ export function buildOracleLagEvidence({
       const publishTime = toBigIntStrictOrNull(dexSpot.publishTime ?? dexSpot.updatedAt ?? dexSpot.updatedAtS);
       const conf = dexSpot.conf !== undefined ? toBigIntStrictOrNull(dexSpot.conf) : 0n;
       let spotWad = null;
+      let spotUnderflow = false;
       if (dexSpot.priceWad !== undefined && dexSpot.priceWad !== null) {
         spotWad = toBigIntStrictOrNull(dexSpot.priceWad);
       } else if (dexSpot.price !== undefined && dexSpot.price !== null) {
         const rawPx = toBigIntStrictOrNull(dexSpot.price);
-        const dec = dexSpot.decimals ?? 18;
+        const dec = dexSpot.decimals;
         if (rawPx !== null && Number.isSafeInteger(dec) && dec >= 0 && dec <= 36) {
-          spotWad = rawPx > 0n ? scaleToWad(rawPx, dec) : rawPx;
+          if (rawPx > 0n) {
+            spotWad = scaleToWad(rawPx, dec);
+            if (spotWad <= 0n) spotUnderflow = true;
+          } else {
+            spotWad = rawPx;
+          }
         }
       }
       if (spotWad === null || conf === null || publishTime === null) {
         reasons.push("DEX_SPOT_MALFORMED");
         stale = true;
       } else {
-        if (spotWad <= 0n) reasons.push("DEX_SPOT_NON_POSITIVE_PRICE");
+        if (spotUnderflow) reasons.push("DEX_SPOT_PRICE_UNDERFLOW");
+        else if (spotWad <= 0n) reasons.push("DEX_SPOT_NON_POSITIVE_PRICE");
         if (conf < 0n) reasons.push("DEX_SPOT_NEGATIVE_CONFIDENCE");
         if (publishTime <= 0n) {
           reasons.push("DEX_SPOT_ZERO_TIMESTAMP");
@@ -417,16 +455,17 @@ export function buildOracleLagEvidence({
           }
         }
         if (spotWad > 0n && conf >= 0n) {
-          pythPriceWad = spotWad;
+          dexSpotPriceWad = spotWad;
+          refPriceWad = spotWad;
           confidenceRatioBps = mulDivCeil(conf, BPS, spotWad);
           if (confidenceRatioBps > maxConfBps) {
             reasons.push("PYTH_WIDE_CONFIDENCE");
           }
+          // Never spoof a DEX spot price into `ev.pyth` (same-block-manipulable, no Hermes attestation).
           if (publishTime > 0n) {
-            normalizedPyth = {
-              price: spotWad / (10n ** 10n), // 8-dec canonical representation
-              conf: conf / (10n ** 10n),
-              expo: -8,
+            normalizedDexSpot = {
+              priceWad: spotWad,
+              confWad: conf,
               publishTimeS: publishTime,
               publishTimeMs: Number(publishTime * 1_000n),
             };
@@ -447,8 +486,8 @@ export function buildOracleLagEvidence({
   let deviationTriggered = false;
   let heartbeatTriggered = false;
 
-  if (chainlinkPriceWad !== null && chainlinkPriceWad > 0n && pythPriceWad !== null && pythPriceWad > 0n) {
-    const diffWad = pythPriceWad - chainlinkPriceWad;
+  if (chainlinkPriceWad !== null && chainlinkPriceWad > 0n && refPriceWad !== null && refPriceWad > 0n) {
+    const diffWad = refPriceWad - chainlinkPriceWad;
     signedDivergenceBps = (diffWad * BPS) / chainlinkPriceWad;
     divergenceBps = (absBig(diffWad) * BPS) / chainlinkPriceWad; // conservative floor
     direction = diffWad > 0n ? "UP" : diffWad < 0n ? "DOWN" : "FLAT";
@@ -476,6 +515,9 @@ export function buildOracleLagEvidence({
   } else if (divergenceBps === 0n) {
     reasons.push("ZERO_DIVERGENCE");
     primaryReason = "ZERO_DIVERGENCE";
+  } else if (requireConfidenceAdjusted && confidenceAdjustedDivergenceBps === 0n) {
+    reasons.push("DIVERGENCE_WITHIN_CONFIDENCE_BAND");
+    primaryReason = "DIVERGENCE_WITHIN_CONFIDENCE_BAND";
   } else if (deviationTriggered && heartbeatTriggered) {
     oracleLagDetected = true;
     primaryReason = "ORACLE_LAG_DEVIATION_AND_HEARTBEAT";
@@ -504,6 +546,8 @@ export function buildOracleLagEvidence({
     deviationBps: devThresh,
     chainlinkPriceWad,
     pythPriceWad,
+    dexSpotPriceWad,
+    refPriceWad,
     chainlinkAgeS,
     pythAgeS,
     heartbeatS: hbS,
@@ -514,8 +558,10 @@ export function buildOracleLagEvidence({
     stale,
     reason: primaryReason,
     reasons: [...new Set(reasons)],
-    pyth: normalizedPyth,
-    chainlink: normalizedChainlink,
+    // Clear raw feed payloads whenever verification fails so callers cannot consume unverified quotes.
+    pyth: verified ? normalizedPyth : null,
+    dexSpot: verified ? normalizedDexSpot : null,
+    chainlink: verified ? normalizedChainlink : null,
   };
 }
 
@@ -577,11 +623,13 @@ function checkTemplateRecipients(tpl, executorLc) {
  * Strictly validates before binding/signing:
  *   - non-zero, valid-checksum `executor`
  *   - `path` in `{FLASH_STEPS, BATCH_STEPS}`
- *   - `minProfit > 0` (exact uint256)
+ *   - `minProfit > 0` (exact uint256, backed on-chain by `ApexAtomicFlashExecutorV3` `ZeroMinProfit` / `InsufficientProfit`)
  *   - non-empty steps (`1..MAX_STEPS`)
- *   - approved selectors only & zero arbitrary-call smuggling (`raw` steps refused unless explicitly opted in
- *     with an allowlisted non-smuggling selector; forbidden approval/permit/multicall/transfer selectors always
- *     refused; step targets cannot be `executor` or `ZERO_ADDRESS`; step recipients must stay `$EXECUTOR`)
+ *   - approved selectors only & zero arbitrary-call smuggling (`allowRawSteps` is `false` by default; forbidden
+ *     approval/permit/multicall/transfer selectors are always refused; step targets cannot be `executor` or
+ *     `ZERO_ADDRESS`; step recipients must stay `$EXECUTOR`)
+ *   - target-address allowlisting requires passing `allowedTargets` (refuses any step whose `target`/router is outside
+ *     `allowedTargets` with `UNAPPROVED_TARGET`, matching on-chain `TargetNotAllowed` backed by `minProfit > 0`)
  *   - exact borrow binding (`FROM_PLAN` with positive `flashUsdMicroToRaw`, or `FROM_BORROW`) on `FLASH_STEPS`,
  *     plus verifying step 0 actually consumes the dynamic borrowed amount
  *   - flat settlement token parity (`loanToken === profitToken` on `FLASH_STEPS`, final `tokenOut === profitToken`,
@@ -594,6 +642,7 @@ export function lintOracleRebaseV3Route(
   {
     executor = null,
     allowedSelectors = APPROVED_ORACLE_REBASE_SELECTORS,
+    allowedTargets = null,
     allowRawSteps = false,
     requireBorrowBinding = true,
   } = {},
@@ -719,6 +768,21 @@ export function lintOracleRebaseV3Route(
     const allowedSet = allowedSelectors instanceof Set
       ? new Set([...allowedSelectors].map(lc))
       : new Set(Array.from(allowedSelectors ?? [], lc));
+    let allowedTargetSet = null;
+    if (allowedTargets !== null && allowedTargets !== undefined) {
+      if (!(allowedTargets instanceof Set) && !Array.isArray(allowedTargets)) {
+        add("INVALID_ALLOWED_TARGETS");
+      } else {
+        allowedTargetSet = new Set();
+        for (const t of allowedTargets) {
+          if (typeof t !== "string" || !isValidAddress(t, { allowZero: false })) {
+            add("INVALID_ALLOWED_TARGETS");
+          } else {
+            allowedTargetSet.add(lc(t));
+          }
+        }
+      }
+    }
 
     // Pre-check templates for raw smuggling, unknown kinds, and unsafe recipients
     for (let i = 0; i < rawSteps.length; i++) {
@@ -763,6 +827,9 @@ export function lintOracleRebaseV3Route(
       const s = encodedSteps[i];
       if (s.target === ZERO_ADDRESS || (normExecutor !== null && s.target === normExecutor)) {
         add("SELF_CALL_OR_ZERO_TARGET");
+      }
+      if (allowedTargetSet !== null && !allowedTargetSet.has(s.target)) {
+        add("UNAPPROVED_TARGET");
       }
 
       const sel = selectorOf(s.callData);
@@ -870,6 +937,7 @@ export function bindLintedOracleRebaseV3Route(
     flashUsdMicro = null,
     nativeUsdMicro = null,
     allowedSelectors = APPROVED_ORACLE_REBASE_SELECTORS,
+    allowedTargets = null,
     allowRawSteps = false,
     requireBorrowBinding = true,
   } = {},
@@ -877,6 +945,7 @@ export function bindLintedOracleRebaseV3Route(
   const lint = lintOracleRebaseV3Route(route, {
     executor,
     allowedSelectors,
+    allowedTargets,
     allowRawSteps,
     requireBorrowBinding,
   });
@@ -918,8 +987,13 @@ export function bindLintedOracleRebaseV3Route(
 // 3. KEEPERS-B-11 Exact L2 L1-Data-Fee Accounting & Multi-Lender Flashloan Sizer (`sizeOracleRebaseFlashloan`)
 // ---------------------------------------------------------------------------------------------------------------
 
+export function isKnownL1Chain(chainId) {
+  return Number.isSafeInteger(chainId) && KNOWN_L1_CHAIN_IDS.has(chainId);
+}
+
+/** Fail-closed rollup classification: any valid chain outside `KNOWN_L1_CHAIN_IDS` requires L1 data-fee accounting. */
 export function isL2RollupChain(chainId) {
-  return Number.isSafeInteger(chainId) && L2_ROLLUP_CHAIN_IDS.has(chainId);
+  return Number.isSafeInteger(chainId) && chainId >= 1 && !KNOWN_L1_CHAIN_IDS.has(chainId);
 }
 
 /**
@@ -927,7 +1001,8 @@ export function isL2RollupChain(chainId) {
  *   `baseGasWei      = gasUnits * baseFeePerGasWei`
  *   `fixedGasCostWei = baseGasWei + l1DataFeeWei`
  *   `totalTxCostWei  = baseGasWei + priorityBidWei + l1DataFeeWei`
- * Fails closed on L2 rollups (Arbitrum, Base, Optimism, etc.) when `l1DataFeeWei` is omitted.
+ * Fails closed on EVERY chain outside `KNOWN_L1_CHAIN_IDS` when `requireL1FeeOnL2` is true and
+ * `l1DataFeeWei` is omitted or `0n`.
  */
 export function computeOracleRebaseGasAccounting({
   chainId = 1,
@@ -947,11 +1022,14 @@ export function computeOracleRebaseGasAccounting({
   let l1Fee;
   if (l1DataFeeWei === null || l1DataFeeWei === undefined) {
     if (isL2 && requireL1FeeOnL2) {
-      fail("L2_L1_DATA_FEE_REQUIRED", `chainId=${cid} is an L2 rollup and requires explicit l1DataFeeWei (KEEPERS-B-11)`);
+      fail("L2_L1_DATA_FEE_REQUIRED", `chainId=${cid} is not in KNOWN_L1_CHAIN_IDS and requires l1DataFeeWei > 0n (KEEPERS-B-11)`);
     }
     l1Fee = 0n;
   } else {
     l1Fee = reqBigInt(l1DataFeeWei, "l1DataFeeWei", { min: 0n });
+    if (isL2 && requireL1FeeOnL2 && l1Fee <= 0n) {
+      fail("L2_L1_DATA_FEE_REQUIRED", `chainId=${cid} requires strictly positive l1DataFeeWei > 0n (KEEPERS-B-11)`);
+    }
   }
 
   const baseGasWei = units * baseFee;
@@ -1261,7 +1339,7 @@ export function sizeOracleRebaseFlashloan({
 
   let weiNum;
   let weiDen;
-  if (weiNumerator !== null || weiDenominator !== null) {
+  if (weiNumerator !== null && weiDenominator !== null) {
     weiNum = reqBigInt(weiNumerator, "weiNumerator", { min: 1n });
     weiDen = reqBigInt(weiDenominator, "weiDenominator", { min: 1n });
   } else if (tokenDecimals !== null && tokenUsdMicro !== null && nativeUsdMicro !== null) {
@@ -1269,9 +1347,10 @@ export function sizeOracleRebaseFlashloan({
     weiNum = reqBigInt(tokenUsdMicro, "tokenUsdMicro", { min: 1n }) * WAD;
     weiDen = (10n ** BigInt(dec)) * reqBigInt(nativeUsdMicro, "nativeUsdMicro", { min: 1n });
   } else {
-    // Native WETH / ETH 1:1 wei default when conversion is not overridden
-    weiNum = 1n;
-    weiDen = 1n;
+    fail(
+      "MISSING_WEI_CONVERSION",
+      "provide explicit (weiNumerator, weiDenominator) or (tokenDecimals, tokenUsdMicro, nativeUsdMicro)",
+    );
   }
 
   const quoteCache = new Map();
@@ -1349,13 +1428,66 @@ export function sizeOracleRebaseFlashloan({
 
     const probeIdx = (i) => evalAmount(amountAt(i));
 
+    const refineIntervalToUnit = (loBound, hiBound) => {
+      let rLo = loBound < minB ? minB : loBound;
+      let rHi = hiBound > cap ? cap : hiBound;
+      for (let iter = 0; iter < 256 && rHi - rLo > 2n; iter++) {
+        const third = (rHi - rLo) / 3n;
+        const m1 = rLo + maxBig(1n, third);
+        const m2 = rHi - maxBig(1n, third);
+        const f1 = evalAmount(m1);
+        const f2 = evalAmount(m2);
+        if (f1 !== null && f2 !== null && f1 < f2) {
+          rLo = m1;
+        } else if (f1 !== null && f2 !== null && f1 > f2) {
+          rHi = m2;
+        } else {
+          const mid = (rLo + rHi) / 2n;
+          const fMid = evalAmount(mid);
+          if (fMid !== null && f1 !== null && fMid > f1) {
+            rLo = m1;
+            rHi = m2;
+          } else {
+            rHi = m2;
+          }
+        }
+      }
+      for (let x = rLo; x <= rHi && x <= rLo + 4n; x++) evalAmount(x);
+    };
+
     probeIdx(0n);
     probeIdx(lastIdx);
     for (const kp of kinkPoints) {
       if (typeof kp === "bigint" && kp >= minB && kp <= cap) evalAmount(kp);
     }
 
+    // Dyadic geometric probes down to minB + 1n so huge maxBorrow (e.g. 1e30) never misses small optima
+    if ((lotSize === null || lotSize === undefined) && span > 0n) {
+      const geoSet = new Set([minB, cap]);
+      for (let delta = span; delta > 0n; delta >>= 1n) {
+        geoSet.add(minB + delta);
+      }
+      geoSet.add(minB + 1n);
+      for (const kp of kinkPoints) {
+        if (typeof kp === "bigint" && kp >= minB && kp <= cap) geoSet.add(kp);
+      }
+      const geoPoints = [...geoSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      let bestGeoIdx = 0;
+      let bestGeoNet = null;
+      for (let gi = 0; gi < geoPoints.length; gi++) {
+        const net = evalAmount(geoPoints[gi]);
+        if (net !== null && (bestGeoNet === null || net > bestGeoNet)) {
+          bestGeoNet = net;
+          bestGeoIdx = gi;
+        }
+      }
+      const geoLo = bestGeoIdx > 0 ? geoPoints[bestGeoIdx - 1] : minB;
+      const geoHi = bestGeoIdx + 1 < geoPoints.length ? geoPoints[bestGeoIdx + 1] : cap;
+      refineIntervalToUnit(geoLo, geoHi);
+    }
+
     if (lastIdx > 0n) {
+      const preLatticeBestNet = bestNetWei;
       let lo = 0n;
       let hi = lastIdx;
       while (hi - lo > 6n) {
@@ -1384,18 +1516,13 @@ export function sizeOracleRebaseFlashloan({
         if (left < mid) intervals.push([left, mid - 1n]);
       }
 
-      if ((lotSize === null || lotSize === undefined) && bestAmount > 0n && step > 1n) {
-        let rLo = bestAmount > minB + step ? bestAmount - step : minB;
-        let rHi = bestAmount + step < cap ? bestAmount + step : cap;
-        for (let iter = 0; iter < 48 && rHi - rLo > 2n; iter++) {
-          const m1 = rLo + (rHi - rLo) / 3n;
-          const m2 = rHi - (rHi - rLo) / 3n;
-          const f1 = evalAmount(m1);
-          const f2 = evalAmount(m2);
-          if (f1 !== null && f2 !== null && f1 < f2) rLo = m1;
-          else rHi = m2;
-        }
-        for (let x = rLo; x <= rHi && x <= rLo + 4n; x++) evalAmount(x);
+      if (
+        (lotSize === null || lotSize === undefined) &&
+        bestAmount > 0n &&
+        step > 1n &&
+        (preLatticeBestNet === null || (bestNetWei !== null && bestNetWei > preLatticeBestNet))
+      ) {
+        refineIntervalToUnit(bestAmount > minB + step ? bestAmount - step : minB, bestAmount + step < cap ? bestAmount + step : cap);
       }
     }
 

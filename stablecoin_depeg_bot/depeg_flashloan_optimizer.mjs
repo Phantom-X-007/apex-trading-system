@@ -68,17 +68,44 @@ export const DEPEG_FLASHLOAN_LENDER_FEES_BPS = Object.freeze({
 
 export const DEPEG_FLASHLOAN_LENDER_ORDER = Object.freeze(Object.keys(DEPEG_FLASHLOAN_LENDER_FEES_BPS));
 
-/** Known L2 rollup chain IDs requiring explicit KEEPERS-B-11 L1 data-fee accounting. */
-export const L2_ROLLUP_CHAIN_IDS = Object.freeze(new Set([
-  10,      // Optimism
-  130,     // Unichain
-  480,     // World Chain
-  8453,    // Base
-  42161,   // Arbitrum One
-  59144,   // Linea
-  81457,   // Blast
-  534352,  // Scroll
+/**
+ * Explicit allowlist of non-rollup L1 chain IDs that do NOT post L1 calldata/blobs.
+ * Fail-closed KEEPERS-B-11 policy: every chain outside this allowlist (including Base, OP,
+ * Arbitrum One/Nova, Sepolia L2 testnets, zkSync, Mantle, Mode, Zora, Ink, etc.) requires
+ * a strictly positive `l1DataFeeWei > 0n` unless `requireL1FeeOnL2: false` is explicitly set.
+ */
+export const KNOWN_L1_CHAIN_IDS = Object.freeze(new Set([
+  1,         // Ethereum mainnet
+  11155111,  // Ethereum Sepolia
+  17000,     // Ethereum Holesky
+  560048,    // Ethereum Hoodi
+  999,       // HyperEVM
 ]));
+
+/** Known major L2 rollup chain IDs (informational subset; enforcement uses `!KNOWN_L1_CHAIN_IDS.has(chainId)`). */
+export const L2_ROLLUP_CHAIN_IDS = Object.freeze(new Set([
+  10,        // Optimism
+  130,       // Unichain
+  324,       // zkSync Era
+  480,       // World Chain
+  5000,      // Mantle
+  8453,      // Base
+  34443,     // Mode
+  42161,     // Arbitrum One
+  42170,     // Arbitrum Nova
+  57073,     // Ink
+  59144,     // Linea
+  81457,     // Blast
+  84532,     // Base Sepolia
+  421614,    // Arbitrum Sepolia
+  534352,    // Scroll
+  7777777,   // Zora
+  11155420,  // OP Sepolia
+]));
+
+/** OP-Stack Fjord minimum billed transaction size (100 bytes => 1,600 gas units at 16 gas/byte). */
+export const OP_STACK_FJORD_MIN_TX_BYTES = 100n;
+export const OP_STACK_MIN_CALLDATA_GAS = OP_STACK_FJORD_MIN_TX_BYTES * 16n;
 
 export class DepegOptimizerError extends SafetyError {
   constructor(code, message) {
@@ -198,15 +225,22 @@ export function deriveWeiConversion({
 // 1. KEEPERS-B-11 Exact L2 L1-Data-Fee Accounting & Dynamic Profit-Share Priority Bid
 // ---------------------------------------------------------------------------------------------------------------
 
+export function isKnownL1Chain(chainId) {
+  return Number.isSafeInteger(chainId) && KNOWN_L1_CHAIN_IDS.has(chainId);
+}
+
+/** Fail-closed rollup classification: any valid chain outside `KNOWN_L1_CHAIN_IDS` requires L1 data-fee accounting. */
 export function isL2RollupChain(chainId) {
-  return Number.isSafeInteger(chainId) && L2_ROLLUP_CHAIN_IDS.has(chainId);
+  return Number.isSafeInteger(chainId) && chainId >= 1 && !KNOWN_L1_CHAIN_IDS.has(chainId);
 }
 
 /**
  * OP-Stack Ecotone/Fjord exact BigInt L1 data-fee estimator (Base / Optimism / Unichain / Blast):
- *   weightedGasPrice = 16 * baseFeeScalar * l1BaseFeeWei + blobBaseFeeScalar * blobBaseFeeWei
- *   l1DataFeeWei     = ceil((calldataGas * weightedGasPrice) / (16 * 1e6))
- * where `calldataGas = 4 * zeroBytes + 16 * nonZeroBytes + txOverheadGas`.
+ *   effectiveCalldataGas = max(4 * zeroBytes + 16 * nonZeroBytes + txOverheadGas, 100 * 16) [on non-empty calldata]
+ *   weightedGasPrice     = 16 * baseFeeScalar * l1BaseFeeWei + blobBaseFeeScalar * blobBaseFeeWei
+ *   l1DataFeeWei         = ceil((effectiveCalldataGas * weightedGasPrice) / (16 * 1e6))
+ * Enforces the 100-byte Fjord minimum floor on non-empty calldata and refuses zero scalars / zero base fees
+ * that would produce `l1DataFeeWei === 0n` on non-empty L2 calldata.
  */
 export function estimateOpStackL1DataFeeWei({
   zeroBytes = 0n,
@@ -224,10 +258,16 @@ export function estimateOpStackL1DataFeeWei({
   const baseScalar = reqBigInt(baseFeeScalar, "baseFeeScalar");
   const blobScalar = reqBigInt(blobBaseFeeScalar, "blobBaseFeeScalar");
   const overhead = reqBigInt(txOverheadGas, "txOverheadGas");
-  const calldataGas = 4n * z + 16n * nz + overhead;
-  if (calldataGas === 0n) return 0n;
+  const hasCalldata = z + nz > 0n;
+  const rawCalldataGas = 4n * z + 16n * nz + overhead;
+  if (!hasCalldata && rawCalldataGas === 0n) return 0n;
+  const effectiveCalldataGas = hasCalldata ? maxBig(rawCalldataGas, OP_STACK_MIN_CALLDATA_GAS) : rawCalldataGas;
   const weighted = 16n * baseScalar * l1Base + blobScalar * blobBase;
-  return ceilDiv(calldataGas * weighted, 16_000_000n);
+  const feeWei = ceilDiv(effectiveCalldataGas * weighted, 16_000_000n);
+  if (hasCalldata && feeWei <= 0n) {
+    fail("L2_L1_DATA_FEE_ZERO", "non-empty OP-Stack calldata produced l1DataFeeWei=0 (zero scalars/fees refused)");
+  }
+  return feeWei;
 }
 
 /**
@@ -235,7 +275,8 @@ export function estimateOpStackL1DataFeeWei({
  *   `baseGasWei     = gasUnits * baseFeePerGasWei`
  *   `fixedGasCostWei = baseGasWei + l1DataFeeWei`
  *   `totalTxCostWei  = baseGasWei + priorityBidWei + l1DataFeeWei`
- * Fails closed on L2 rollups when `requireL1FeeOnL2` is true and `l1DataFeeWei` is omitted.
+ * Fails closed on EVERY chain outside `KNOWN_L1_CHAIN_IDS` when `requireL1FeeOnL2` is true and
+ * `l1DataFeeWei` is omitted or `0n`.
  */
 export function computeDepegGasAccounting({
   chainId = 1,
@@ -254,11 +295,14 @@ export function computeDepegGasAccounting({
   let l1Fee;
   if (l1DataFeeWei === null || l1DataFeeWei === undefined) {
     if (isL2 && requireL1FeeOnL2) {
-      fail("L2_L1_DATA_FEE_REQUIRED", `chainId=${cid} is an L2 rollup and requires explicit l1DataFeeWei (KEEPERS-B-11)`);
+      fail("L2_L1_DATA_FEE_REQUIRED", `chainId=${cid} is not in KNOWN_L1_CHAIN_IDS and requires l1DataFeeWei > 0n (KEEPERS-B-11)`);
     }
     l1Fee = 0n;
   } else {
     l1Fee = reqBigInt(l1DataFeeWei, "l1DataFeeWei", { min: 0n });
+    if (isL2 && requireL1FeeOnL2 && l1Fee <= 0n) {
+      fail("L2_L1_DATA_FEE_REQUIRED", `chainId=${cid} requires strictly positive l1DataFeeWei > 0n (KEEPERS-B-11)`);
+    }
   }
 
   const baseGasWei = units * baseFee;
@@ -997,7 +1041,34 @@ export function sizeDepegFlashloan({
 
     const probeIdx = (i) => evalAmount(amountAt(i));
 
-    // Seed endpoints + kink points (e.g., PSM reserve caps) + ternary search
+    const refineIntervalToUnit = (loBound, hiBound) => {
+      let rLo = loBound < minB ? minB : loBound;
+      let rHi = hiBound > cap ? cap : hiBound;
+      for (let iter = 0; iter < 256 && rHi - rLo > 2n; iter++) {
+        const third = (rHi - rLo) / 3n;
+        const m1 = rLo + maxBig(1n, third);
+        const m2 = rHi - maxBig(1n, third);
+        const f1 = evalAmount(m1);
+        const f2 = evalAmount(m2);
+        if (f1 !== null && f2 !== null && f1 < f2) {
+          rLo = m1;
+        } else if (f1 !== null && f2 !== null && f1 > f2) {
+          rHi = m2;
+        } else {
+          const mid = (rLo + rHi) / 2n;
+          const fMid = evalAmount(mid);
+          if (fMid !== null && f1 !== null && fMid > f1) {
+            rLo = m1;
+            rHi = m2;
+          } else {
+            rHi = m2;
+          }
+        }
+      }
+      for (let x = rLo; x <= rHi && x <= rLo + 4n; x++) evalAmount(x);
+    };
+
+    // Seed endpoints + kink points (e.g., PSM reserve caps)
     probeIdx(0n);
     probeIdx(lastIdx);
     for (const kp of extraKinks) {
@@ -1006,7 +1077,33 @@ export function sizeDepegFlashloan({
       }
     }
 
+    // Dyadic geometric probes down to minB + 1n so huge maxBorrow (e.g. 1e30) never misses small optima
+    if ((lotSize === null || lotSize === undefined) && span > 0n) {
+      const geoSet = new Set([minB, cap]);
+      for (let delta = span; delta > 0n; delta >>= 1n) {
+        geoSet.add(minB + delta);
+      }
+      geoSet.add(minB + 1n);
+      for (const kp of extraKinks) {
+        if (typeof kp === "bigint" && kp >= minB && kp <= cap) geoSet.add(kp);
+      }
+      const geoPoints = [...geoSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      let bestGeoIdx = 0;
+      let bestGeoNet = null;
+      for (let gi = 0; gi < geoPoints.length; gi++) {
+        const net = evalAmount(geoPoints[gi]);
+        if (net !== null && (bestGeoNet === null || net > bestGeoNet)) {
+          bestGeoNet = net;
+          bestGeoIdx = gi;
+        }
+      }
+      const geoLo = bestGeoIdx > 0 ? geoPoints[bestGeoIdx - 1] : minB;
+      const geoHi = bestGeoIdx + 1 < geoPoints.length ? geoPoints[bestGeoIdx + 1] : cap;
+      refineIntervalToUnit(geoLo, geoHi);
+    }
+
     if (lastIdx > 0n) {
+      const preLatticeBestNet = bestNetWei;
       let lo = 0n;
       let hi = lastIdx;
       while (hi - lo > 6n) {
@@ -1037,19 +1134,14 @@ export function sizeDepegFlashloan({
         if (left < mid) intervals.push([left, mid - 1n]);
       }
 
-      // Local sub-lot exact polish around the certified lattice peak (when lotSize not fixed)
-      if ((lotSize === null || lotSize === undefined) && bestAmount > 0n && step > 1n) {
-        let rLo = bestAmount > minB + step ? bestAmount - step : minB;
-        let rHi = bestAmount + step < cap ? bestAmount + step : cap;
-        for (let iter = 0; iter < 48 && rHi - rLo > 2n; iter++) {
-          const m1 = rLo + (rHi - rLo) / 3n;
-          const m2 = rHi - (rHi - rLo) / 3n;
-          const f1 = evalAmount(m1);
-          const f2 = evalAmount(m2);
-          if (f1 !== null && f2 !== null && f1 < f2) rLo = m1;
-          else rHi = m2;
-        }
-        for (let x = rLo; x <= rHi && x <= rLo + 4n; x++) evalAmount(x);
+      // Local sub-lot exact polish down to unit granularity whenever the lattice improved the incumbent
+      if (
+        (lotSize === null || lotSize === undefined) &&
+        bestAmount > 0n &&
+        step > 1n &&
+        (preLatticeBestNet === null || (bestNetWei !== null && bestNetWei > preLatticeBestNet))
+      ) {
+        refineIntervalToUnit(bestAmount > minB + step ? bestAmount - step : minB, bestAmount + step < cap ? bestAmount + step : cap);
       }
     }
 
