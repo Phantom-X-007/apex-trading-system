@@ -1173,7 +1173,11 @@ export function makeSuiGraphqlClient(url, {
   async function getTransactionEffects(digest) {
     await verify();
     const data = await gql(GQL_TX_EFFECTS_QUERY, { digest: validateTxDigest(digest) }, 'transactionEffects');
-    return data.transactionEffects ? normalizeGraphqlEffects(data.transactionEffects) : null;
+    if (!data.transactionEffects) return null;
+    const executed = normalizeGraphqlEffects(data.transactionEffects);
+    // A reply about another transaction is not the answer to this lookup (same rule as the JSON-RPC client).
+    if (executed.digest !== digest) throw error('GraphQL transactionEffects reply names another transaction digest');
+    return executed;
   }
 
   async function multiGetObjects(ids) {

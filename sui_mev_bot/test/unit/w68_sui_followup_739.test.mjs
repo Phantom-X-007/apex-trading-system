@@ -219,8 +219,10 @@ test('F1 armed wave: a poisoned lane is refused by its own lease, its two siblin
   assert.equal(report.reason, 'SUBMISSION_CONFIRMED');
   assert.equal(report.submitted, 2);
   assert.equal(new Set(signed).size, 2, 'two lanes, two distinct gas coins, one submission each');
-  const poisoned = report.waveDispatches.find((d) => d.id === 'lane_poisoned');
-  assert.deepEqual([poisoned.reason, poisoned.submitted, poisoned.gasPoolRejected], ['GAS_POOL_REJECTED', 0, ['SUI_CANDIDATE_OBJECTS_MALFORMED']]);
+  // #745 review P2: the poisoned candidate is now refused by the pool's rule before scheduling (no lane, no lease).
+  assert.equal(report.waveDispatches.find((d) => d.id === 'lane_poisoned'), undefined, 'the poisoned candidate gets no lane');
+  assert.deepEqual(report.candidateObjectRejections.map((r) => [r.id, r.reason]), [['lane_poisoned', 'SUI_CANDIDATE_OBJECTS_MALFORMED']]);
+  assert.deepEqual(report.gasPoolRejected, ['SUI_CANDIDATE_OBJECTS_MALFORMED']);
   assert.equal(pool.activeLeaseCount(), 0);
 });
 

@@ -149,25 +149,34 @@ function extractCoinBalanceFromRow(row) {
   return strictMist(typeof raw === "number" && Number.isSafeInteger(raw) ? BigInt(raw) : raw, "coin balance", 0n);
 }
 
+/** True when `raw` spells a real object id (strict rule) equal to `expected`; any other spelling is not a match. */
+function sameStrictId(raw, expected) {
+  try {
+    return canonicalCoinId(raw, "row.owner", true) === expected;
+  } catch {
+    return false;
+  }
+}
+
 function parseCoinObjectRow(rawRow, expectedId, { owner = null, coinType = "0x2::sui::SUI" } = {}) {
   if (!rawRow || typeof rawRow !== "object") return null;
   if (rawRow.error && !rawRow.data) return null;
   const row = rawRow.data && typeof rawRow.data === "object" ? rawRow.data : rawRow;
   const rawId = row.objectId ?? row.coinObjectId ?? row.coinId ?? row.address;
   if (typeof rawId !== "string" || !rawId.trim()) return null;
-  const actualId = canonicalCoinId(rawId, "objectId");
+  const actualId = canonicalCoinId(rawId, "objectId", true); // a chain row: strict ids only
   if (actualId !== expectedId) {
     throw new SuiGasPoolError("COIN_OBJECT_ID_MISMATCH", `multiGetObjects returned ${actualId} for requested ${expectedId}`);
   }
   if (owner && row.owner !== undefined && row.owner !== null) {
     if (typeof row.owner !== "object") return null;
-    const expectedOwner = canonicalCoinId(owner, "owner");
+    const expectedOwner = canonicalCoinId(owner, "owner", true);
     const rowOwner = row.owner.kind === "AddressOwner"
       ? row.owner.address
       : typeof row.owner.AddressOwner === "string"
         ? row.owner.AddressOwner
         : null;
-    if (!rowOwner || canonicalCoinId(rowOwner, "row.owner") !== expectedOwner) return null;
+    if (!rowOwner || !sameStrictId(rowOwner, expectedOwner)) return null;
   }
   if (typeof row.type === "string" && row.type.trim().length > 0) {
     if (!sameTypeTag(row.type, `0x2::coin::Coin<${coinType}>`)) return null;
@@ -251,6 +260,42 @@ function parseSharedObjects(rawObjects = [], strict = false) {
     .map(([objectId, info]) => ({ objectId, version: info.version, mutable: info.mutable }));
 }
 
+/**
+ * The one rule for a candidate's object lists, used by `reservePtb` and by every caller that must refuse a candidate
+ * before it is scheduled, simulated, leased or signed. Absent (`undefined`) is an empty list; anything else that is
+ * not a well-formed list (a non-list, a bad item, version 0, a non-boolean `mutable`, two versions of one owned
+ * object, a refused id spelling) is refused with the reason the pool reports. Never throws on candidate data.
+ */
+function parseCandidateObjectSets(ownedObjects, sharedObjects, strict) {
+  try {
+    return {
+      refused: null,
+      detail: null,
+      owned: parseOwnedObjects(ownedObjects === undefined ? [] : ownedObjects, strict),
+      shared: parseSharedObjects(sharedObjects === undefined ? [] : sharedObjects, strict),
+    };
+  } catch (err) {
+    if (!(err instanceof SuiGasPoolError)) throw err;
+    return {
+      refused: err.code === "INVALID_OBJECT_ID" ? "SUI_OBJECT_ID_SPELLING_REFUSED" : "SUI_CANDIDATE_OBJECTS_MALFORMED",
+      detail: err.code,
+      owned: new Map(),
+      shared: [],
+    };
+  }
+}
+
+/**
+ * Pre-schedule verdict on a candidate's `{ ownedObjects, sharedObjects }` under the pool's rule (`strict`: real object
+ * ids only, as in every pool that holds real coins). `{ ok: true }` or `{ ok: false, reason, detail }`.
+ */
+export function checkCandidateObjectSets({ ownedObjects, sharedObjects } = {}, { strict = true } = {}) {
+  const parsed = parseCandidateObjectSets(ownedObjects, sharedObjects, strict === true);
+  return parsed.refused
+    ? Object.freeze({ ok: false, reason: parsed.refused, detail: parsed.detail })
+    : Object.freeze({ ok: true, reason: null, detail: null });
+}
+
 // -----------------------------------------------------------------------------
 // Concurrent PTB Throughput Calculator (Exact Integer Math)
 // -----------------------------------------------------------------------------
@@ -312,8 +357,13 @@ export class SuiGasCoinPoolN16 {
     }
     this.source = coins === null || coins === undefined ? "OFFLINE_FIXTURE" : "CONFIGURED_COINS";
     this.sender = sender ?? null;
-    // Fixture labels live only in an explicit offline-fixture pool (never one with a sender, never one from chain).
-    this._strictIds = !(offlineFixture === true && !sender);
+    // Fixture labels live only in an explicit offline-fixture pool (never one with a sender, never one from chain,
+    // never one holding a real coin: one real `0x` coin id makes the whole pool strict, `offlineFixture` or not).
+    const holdsRealCoin = Array.isArray(coins) && coins.some((c) => {
+      const id = c?.coinId ?? c?.coin_id;
+      return typeof id === "string" && /^0x[0-9a-fA-F]{1,64}$/.test(id.trim());
+    });
+    this._strictIds = !(offlineFixture === true && !sender) || holdsRealCoin;
 
     this._coins = new Map();
     if (coins !== null && coins !== undefined) {
@@ -410,7 +460,7 @@ export class SuiGasCoinPoolN16 {
     { owner = null, coinType = "0x2::sui::SUI", chunkSize = MAX_OBJECTS_PER_QUERY, maxFallbackPages = 64 } = {},
   ) {
     if (!Array.isArray(coinIds)) throw new SuiGasPoolError("INVALID_COIN_IDS", "coinIds must be an array");
-    const uniqueIds = [...new Set(coinIds.map((id, i) => canonicalCoinId(id, `coinIds[${i}]`)))];
+    const uniqueIds = [...new Set(coinIds.map((id, i) => canonicalCoinId(id, `coinIds[${i}]`, true)))];
     if (uniqueIds.length === 0) return [];
     const step = strictSafeInt(chunkSize, "chunkSize", 1, MAX_OBJECTS_PER_QUERY);
 
@@ -447,7 +497,7 @@ export class SuiGasCoinPoolN16 {
       const rows = Array.isArray(res?.data) ? res.data : null;
       if (!rows) throw new SuiGasPoolError("INVALID_COINS_PAGE", "suix_getCoins returned no data array");
       for (const row of rows) {
-        const coinId = canonicalCoinId(row?.coinObjectId, "coinObjectId");
+        const coinId = canonicalCoinId(row?.coinObjectId, "coinObjectId", true);
         if (!wanted.has(coinId) || found.has(coinId)) continue;
         const version = strictMist(typeof row?.version === "string" ? BigInt(row.version) : row?.version, `coin ${coinId} version`, 1n);
         const balanceMist = strictMist(typeof row?.balance === "string" ? BigInt(row.balance) : row?.balance, `coin ${coinId} balance`, 0n);
@@ -598,6 +648,11 @@ export class SuiGasCoinPoolN16 {
     return this._activeLeases.size;
   }
 
+  /** `reservePtb`'s verdict on a candidate's object lists, with no lease and no state change (pre-schedule check). */
+  checkCandidateObjects({ ownedObjects, sharedObjects } = {}) {
+    return checkCandidateObjectSets({ ownedObjects, sharedObjects }, { strict: this._strictIds });
+  }
+
   _peekGasCoin(requiredBudgetMist) {
     const needed = requiredBudgetMist > this.minCoinBalanceMist ? requiredBudgetMist : this.minCoinBalanceMist;
     const n = this._coinOrder.length;
@@ -657,17 +712,10 @@ export class SuiGasCoinPoolN16 {
     // The object lists come from a candidate. A refused id spelling or any other malformed entry (version 0, a
     // non-list, two versions of one object) is a rejected reservation with zero state change, not a throw into the
     // caller, which may already hold leases for earlier candidates or be one lane of a wave.
-    let parsedOwned = new Map();
-    let parsedShared = [];
-    let objectsRefused = null;
-    try {
-      parsedOwned = parseOwnedObjects(ownedObjects, this._strictIds);
-      parsedShared = parseSharedObjects(sharedObjects, this._strictIds);
-    } catch (err) {
-      if (!(err instanceof SuiGasPoolError)) throw err;
-      objectsRefused = err.code === "INVALID_OBJECT_ID" ? "SUI_OBJECT_ID_SPELLING_REFUSED" : "SUI_CANDIDATE_OBJECTS_MALFORMED";
-      parsedOwned = new Map();
-    }
+    const objectSets = parseCandidateObjectSets(ownedObjects, sharedObjects, this._strictIds);
+    const parsedOwned = objectSets.owned;
+    const parsedShared = objectSets.shared;
+    const objectsRefused = objectSets.refused;
 
     const reasons = [];
     if (objectsRefused) reasons.push(objectsRefused);
