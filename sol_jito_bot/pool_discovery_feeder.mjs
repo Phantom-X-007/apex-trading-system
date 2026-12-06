@@ -574,6 +574,11 @@ export function buildSanctumCatalog(solValues, tvls, solPriceUsdMicros) {
   const solPx = toStrictBigInt(solPriceUsdMicros, "solPriceUsdMicros", { min: 1n });
   for (const lst of Object.values(SUPPORTED_LSTS)) {
     const poolId = `sanctum_infinity:${lst.symbol}`;
+    // Hard Line 5: Drift's dSOL stays in the catalog metadata but never becomes a pool, a graph edge or a route.
+    if (isBlockedProtocol(lst.symbol) || isBlockedProtocol(lst.mint)) {
+      rejected.push({ poolId, reason: "BLOCKED_PROTOCOL_DRIFT" });
+      continue;
+    }
     let navLamports;
     let tvlLamports;
     try {
@@ -704,6 +709,7 @@ async function fetchSanctumSource(fetchImpl, { timeoutMs, solPriceUsdMicros }) {
   const out = { source: "sanctum_infinity", pages: 0, rows: [], rejected: [], truncated: false, error: null };
   try {
     const query = Object.values(SUPPORTED_LSTS)
+      .filter((l) => !isBlockedProtocol(l.symbol) && !isBlockedProtocol(l.mint)) // dSOL is not even asked about
       .map((l) => `lst=${encodeURIComponent(l.mint)}`)
       .join("&");
     const [sol, tvl] = await Promise.all([

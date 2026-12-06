@@ -1597,3 +1597,651 @@ test("crash-loop quarantine is restored across supervisor instances until releas
   fs.writeFileSync(path.join(second.cfg.paths.releaseDir, "alpha"), "");
   await waitFor(() => botState(second, "alpha").totalStarts > 0);
 });
+
+// ---------------------------------------------------------------------------------------------------------------
+// Armed gas first-reading grace (tunables.gasTelemetryGraceMs). PR #740 review: P1-1 one deadline per episode, P1-2
+// "no reading" means absent or stale only, P2-1 the event marks a real spawn, P2-2 a monotonic deadline. Default 0 pinned.
+// ---------------------------------------------------------------------------------------------------------------
+describe("armed gas first-reading grace", () => {
+  const OK_WEI = "600000000000000000"; // 0.6 ETH, over the 0.05 floor
+  const GAS_FAST = { ...FAST, heartbeatGraceMs: 600_000 };
+  const GAS_HALT = fleet.GAS_FLOOR_HALT_MARKER;
+  // a bot that publishes `fields` by temp + rename (a balance gets a stamp 20 ms old) and leaves on its HALT, like the real ones
+  const reporter = (fields) => `${PRELUDE}
+    const fields = ${JSON.stringify(fields)};
+    const put = () => { const now = Date.now(); try {
+      fs.writeFileSync(status + ".tmp", JSON.stringify(Object.assign({ heartbeat_ms: now }, fields, "gas_balance_base_units" in fields ? { gasObservedAtMs: now - 20 } : {})));
+      fs.renameSync(status + ".tmp", status); } catch {} };
+    put(); setInterval(() => { put(); haltWatch(); }, 30);`;
+  const HANG_ON_HALT = `${PRELUDE} setInterval(haltWatch, 20);`;
+
+  /** One armed fake bot ("alpha", gas asset ETH). graceMs null = the tunable is left out (the default). */
+  function graceSup(ctx, { graceMs = 60_000, script = SCRIPTS.hangForever, seed, halt = false, root = mkTmp("apex-gas-"), sim = null, base = GAS_FAST, tunables = {} } = {}) {
+    const cfg = fleet.resolveConfig({
+      root,
+      fleet: [fake("alpha", script, { gasAsset: "ETH" })],
+      tunables: { ...base, ...tunables, ...(graceMs === null ? {} : { gasTelemetryGraceMs: graceMs }) },
+      bots: { alpha: { allowLive: true } },
+    });
+    const dir = path.join(cfg.stateRoot, "alpha");
+    const statusFile = path.join(dir, "keeper_status.json");
+    const haltFile = path.join(dir, "HALT");
+    fs.mkdirSync(dir, { recursive: true });
+    if (seed !== undefined) fs.writeFileSync(statusFile, typeof seed === "string" ? seed : JSON.stringify(seed));
+    if (halt) fs.writeFileSync(haltFile, "manual owner halt\n");
+    const events = [];
+    const s = new fleet.FleetSupervisor({
+      cfg,
+      env: cleanEnv({ APEX_FLEET_LIVE_ARMED: "1", ALPHA_LIVE_ARMED: "1" }),
+      lock: false,
+      ...(sim ? { clock: sim.clock, monoClock: sim.monoClock } : {}),
+      echo: (line) => events.push(JSON.parse(line)),
+    });
+    supervisors.push(s);
+    ctx.after(async () => {
+      await s.shutdown("test_cleanup");
+      s.killAllNow();
+    });
+    const of = (type) => events.filter((e) => e.type === type);
+    const graceFile = path.join(cfg.stateRoot, "fleet_gas_grace", "alpha");
+    return { s, cfg, root, dir, statusFile, haltFile, graceFile, events, of, bot: s.bots.get("alpha") };
+  }
+  const haltHead = (t) => (fs.existsSync(t.haltFile) ? fs.readFileSync(t.haltFile, "utf8") : null);
+  const view = (t) => ({ state: t.bot.state, starts: t.bot.totalStarts, gas: t.bot.gasWatchdog.status, graced: t.of("GAS_TELEMETRY_GRACE").length });
+
+  /** Simulated time: a wall clock and a monotonic clock the test moves by hand, and a supervisor ticked by hand. */
+  function simTime() {
+    const c = { wall: 1_800_000_000_000, mono: 7_000_000 };
+    return { c, clock: () => c.wall, monoClock: () => c.mono, advance: (ms) => { c.wall += ms; c.mono += ms; } };
+  }
+  function startManual(t) {
+    t.s.start();
+    clearInterval(t.s.timer); // every later tick is the test's
+    t.s.timer = null;
+  }
+  const dead = (t) => waitFor(() => !t.bot.alive() && t.bot.child === null, { interval: 5, what: "the child to be reaped" });
+  async function crash(t) {
+    t.bot.child.kill("SIGKILL");
+    await dead(t);
+  }
+  /** Tick every `step` ms of simulated time for `ms`; a child the supervisor is stopping is reaped before time moves on. */
+  async function run(t, sim, ms, { step = t.cfg.tunables.tickMs, each = null } = {}) {
+    for (let done = 0; done < ms; done += step) {
+      sim.advance(step);
+      if (each) await each();
+      t.s.tick();
+      if (t.bot.state === "STOPPING") await dead(t);
+    }
+  }
+  const armedMs = (t) => t.of("BOT_EXITED").reduce((sum, e) => sum + e.runtime_ms, 0);
+
+  // ---- the purpose of the feature ---------------------------------------------------------------------------------
+  test("a healthy armed bot on a fresh host starts on the grace, publishes its first reading and keeps running past it", async (ctx) => {
+    const t = graceSup(ctx, { graceMs: 400, script: reporter({ gas_balance_base_units: OK_WEI }) });
+    t.s.start();
+    await waitFor(() => t.bot.state === "RUNNING" && t.bot.gasWatchdog.status === "OK", { what: "the first valid reading" });
+    assert.equal(fs.existsSync(t.graceFile), false, "a valid reading ends the episode and removes its file");
+    await sleep(700); // well past the 400 ms grace
+    assert.deepEqual(view(t), { state: "RUNNING", starts: 1, gas: "OK", graced: 1 });
+    assert.equal(haltHead(t), null);
+    assert.equal(t.of("GAS_TELEMETRY_GRACE_EXPIRED").length, 0);
+    assert.equal(t.of("GAS_FLOOR_RECOVERED").length, 1);
+  });
+
+  // ---- P1-1: one deadline per episode ------------------------------------------------------------------------------
+  for (const c of [
+    { graceMs: 90_000, everyMs: 76_000, starts: 2 }, // the reviewer's loop: under the crash limit for ever on 46690103
+    { graceMs: 60_000, everyMs: 55_000, starts: 2 }, // the README example: 275 s armed on 46690103
+    { graceMs: 60_000, everyMs: 20_000, starts: 3 },
+    { graceMs: 600_000, everyMs: 76_000, starts: 8 }, // the largest grace the config accepts
+  ]) {
+    test(`production defaults, grace ${c.graceMs / 1000} s, a crash every ${c.everyMs / 1000} s with a heartbeat and a null balance: armed for at most the grace + one tick, then halted for good`, async (ctx) => {
+      const sim = simTime();
+      const beat = () => fs.writeFileSync(t.statusFile, JSON.stringify({ heartbeat_ms: sim.c.wall, operatorBalanceWei: null, gasObservedAtMs: null }));
+      const t = graceSup(ctx, { graceMs: c.graceMs, base: {}, sim, seed: { heartbeat_ms: sim.c.wall, operatorBalanceWei: null, gasObservedAtMs: null } });
+      const tickMs = t.cfg.tunables.tickMs;
+      assert.equal(tickMs, 500);
+      startManual(t);
+      assert.equal(t.bot.state, "RUNNING");
+      const t0 = sim.c.wall;
+      await run(t, sim, c.graceMs + 40 * 60_000, {
+        each: async () => {
+          beat();
+          if (t.bot.state === "RUNNING" && sim.c.wall - t.bot.startedMs >= c.everyMs) await crash(t);
+        },
+      });
+      assert.deepEqual(view(t), { state: "BOT_HALTED", starts: c.starts, gas: "MISSING_TELEMETRY_FAIL_CLOSED", graced: 1 });
+      assert.ok(haltHead(t).startsWith(`${GAS_HALT} `), haltHead(t));
+      // THE BOUND: HALT and stop no later than grace + one tick after the episode's first start; no start after the deadline
+      const started = t.of("BOT_STARTED").map((e) => e.ts_ms - t0);
+      const haltAt = t.of("BOT_HALT_WRITTEN")[0].ts_ms - t0;
+      assert.equal(started[0], 0);
+      assert.ok(started.every((at) => at < c.graceMs), `a start after the deadline: ${started}`);
+      assert.ok(haltAt >= c.graceMs && haltAt <= c.graceMs + tickMs, `HALT at ${haltAt} ms`);
+      assert.ok(armedMs(t) <= c.graceMs + tickMs, `armed for ${armedMs(t)} ms without a gas reading`);
+      assert.equal(t.of("GAS_TELEMETRY_GRACE_EXPIRED").length, 1);
+      assert.equal(t.of("BOT_QUARANTINED").length, 0);
+    });
+  }
+
+  test("a real crash loop (a child that dies every 120 ms and never reports) is halted at the one deadline, not restarted for ever", async (ctx) => {
+    const root = mkTmp("apex-gas-");
+    const runs = path.join(root, "armed_runs.txt");
+    const t = graceSup(ctx, {
+      root,
+      graceMs: 300,
+      script: `require("fs").appendFileSync(${JSON.stringify(runs)}, process.env.ALPHA_LIVE_ARMED + "\\n"); setTimeout(() => process.exit(1), 120);`,
+      tunables: { crashWindowMs: 450, maxCrashesInWindow: 5, stableRunMs: 100, backoffBaseMs: 20, backoffMaxMs: 40 },
+    });
+    t.s.start();
+    await waitFor(() => t.bot.state === "BOT_HALTED", { what: "the halt at the deadline" });
+    await sleep(1300); // more than four graces later: nothing may start again
+    assert.equal(t.bot.state, "BOT_HALTED");
+    assert.ok(haltHead(t).startsWith(`${GAS_HALT} `));
+    const started = t.of("BOT_STARTED").map((e) => e.ts_ms);
+    assert.ok(started.length >= 2 && started.length <= 4, `starts: ${started.length}`);
+    assert.ok(started.at(-1) - started[0] < 300, "every start lies inside the one grace");
+    assert.equal(t.bot.totalStarts, started.length);
+    assert.equal(t.of("GAS_TELEMETRY_GRACE").length, 1);
+    assert.deepEqual(fs.readFileSync(runs, "utf8").trim().split("\n"), started.map(() => "1"), "each of those runs was armed");
+  });
+
+  test("a deadman restart runs against the same deadline", async (ctx) => {
+    const sim = simTime();
+    const t = graceSup(ctx, { graceMs: 30_000, sim, tunables: { tickMs: 500, heartbeatGraceMs: 1_000, heartbeatStaleMs: 2_000, backoffBaseMs: 500, backoffMaxMs: 500, maxDeadmanStopsInWindow: 1_000 } });
+    startManual(t);
+    const t0 = sim.c.wall;
+    await run(t, sim, 120_000);
+    assert.ok(t.bot.deadmanStopsTotal >= 3, `deadman stops: ${t.bot.deadmanStopsTotal}`);
+    assert.equal(t.bot.state, "BOT_HALTED");
+    assert.ok(t.of("BOT_STARTED").every((e) => e.ts_ms - t0 < 30_000));
+    assert.ok(armedMs(t) <= 30_500, `armed for ${armedMs(t)} ms`);
+    assert.equal(t.of("GAS_TELEMETRY_GRACE").length, 1);
+  });
+
+  test("a supervisor restart continues the episode from its file: the grace is not re-armed", async (ctx) => {
+    const sim = simTime();
+    const first = graceSup(ctx, { graceMs: 60_000, sim });
+    startManual(first);
+    const t0 = sim.c.wall;
+    const rec = JSON.parse(fs.readFileSync(first.graceFile, "utf8"));
+    assert.deepEqual({ schema: rec.schema, bot: rec.bot, mono_ms: rec.mono_ms, wall_ms: rec.wall_ms, expired: rec.expired, halted: rec.halted },
+      { schema: "apex.fleet_supervisor.gas_grace.v1", bot: "alpha", mono_ms: sim.c.mono, wall_ms: t0, expired: false, halted: false });
+    await run(first, sim, 40_000, { step: 500 });
+    await first.s.shutdown("restart");
+
+    const second = graceSup(ctx, { graceMs: 60_000, sim, root: first.root });
+    startManual(second);
+    assert.equal(second.bot.state, "RUNNING");
+    const [noted] = second.of("GAS_TELEMETRY_GRACE");
+    assert.deepEqual({ resumed: noted.resumed, remaining_ms: noted.remaining_ms, start_no: noted.start_no }, { resumed: true, remaining_ms: 20_000, start_no: 1 });
+    await run(second, sim, 19_500, { step: 500 });
+    assert.equal(second.bot.state, "RUNNING");
+    await run(second, sim, 500, { step: 500 });
+    assert.equal(second.bot.state, "BOT_HALTED", "60 s after the FIRST supervisor's first start");
+    assert.equal(second.of("BOT_HALT_WRITTEN")[0].ts_ms - t0, 60_000);
+    await second.s.shutdown("restart");
+
+    // a third supervisor finds the expired episode and its HALT: nothing starts
+    const third = graceSup(ctx, { graceMs: 60_000, sim, root: first.root });
+    startManual(third);
+    await run(third, sim, 5_000, { step: 500 });
+    assert.deepEqual(view(third), { state: "BOT_HALTED", starts: 0, gas: "MISSING_TELEMETRY_FAIL_CLOSED", graced: 0 });
+  });
+
+  test("an episode file from another boot, or one that cannot be read, is an expired episode: halted before any start", async (ctx) => {
+    for (const body of [
+      JSON.stringify({ schema: "apex.fleet_supervisor.gas_grace.v1", bot: "alpha", boot_id: "boot_ms:1000", mono_ms: 1, wall_ms: 1_800_000_000_000, expired: false, halted: false }),
+      "{\"schema\":",
+    ]) {
+      const sim = simTime();
+      const t = graceSup(ctx, { graceMs: 60_000, sim });
+      fs.mkdirSync(path.dirname(t.graceFile), { recursive: true });
+      fs.writeFileSync(t.graceFile, body);
+      startManual(t);
+      assert.deepEqual(view(t), { state: "BOT_HALTED", starts: 0, gas: "MISSING_TELEMETRY_FAIL_CLOSED", graced: 0 });
+      assert.ok(haltHead(t).startsWith(`${GAS_HALT} `));
+      assert.equal(t.of("GAS_TELEMETRY_GRACE_EXPIRED").length, 1);
+    }
+  });
+
+  test("no grace when the episode cannot be written to disk: the bot is halted as in strict mode", async (ctx) => {
+    const sim = simTime();
+    const t = graceSup(ctx, { graceMs: 60_000, sim });
+    fs.writeFileSync(path.dirname(t.graceFile), "a file where the directory belongs");
+    startManual(t);
+    assert.deepEqual(view(t), { state: "BOT_HALTED", starts: 0, gas: "MISSING_TELEMETRY_FAIL_CLOSED", graced: 0 });
+    assert.ok(haltHead(t).startsWith(`${GAS_HALT} `));
+    assert.equal(t.of("GAS_GRACE_WRITE_FAILED").length, 1);
+  });
+
+  test("only the owner's action begins a new episode: the HALT deleted, a quarantine released, a GLOBAL_HALT file deleted", async (ctx) => {
+    // (1) the HALT the expired episode ended in is deleted: a fresh grace, logged again at the new spawn
+    const sim = simTime();
+    const t = graceSup(ctx, { graceMs: 10_000, sim, script: HANG_ON_HALT, tunables: { tickMs: 500 } });
+    startManual(t);
+    await run(t, sim, 12_000);
+    assert.deepEqual(view(t), { state: "BOT_HALTED", starts: 1, gas: "MISSING_TELEMETRY_FAIL_CLOSED", graced: 1 });
+    await run(t, sim, 60_000);
+    assert.equal(t.bot.totalStarts, 1, "an expired episode stays halted");
+    assert.equal(JSON.parse(fs.readFileSync(t.graceFile, "utf8")).halted, true);
+    fs.unlinkSync(t.haltFile);
+    await run(t, sim, 1_000);
+    assert.deepEqual(view(t), { state: "RUNNING", starts: 2, gas: "MISSING_TELEMETRY_FAIL_CLOSED", graced: 2 });
+    assert.deepEqual(t.of("GAS_TELEMETRY_GRACE_RESET").map((e) => e.reason), ["HALT_CLEARED"]);
+    await run(t, sim, 8_000);
+    assert.equal(t.bot.state, "RUNNING");
+    await run(t, sim, 2_000);
+    assert.equal(t.bot.state, "BOT_HALTED", "the new episode has one deadline too");
+
+    // (2) the owner deletes that HALT while the supervisor is down: the next supervisor starts the bot on a fresh grace
+    await run(t, sim, 500); // the supervisor sees its HALT in place
+    await t.s.shutdown("restart");
+    fs.unlinkSync(t.haltFile);
+    const again = graceSup(ctx, { graceMs: 10_000, sim, root: t.root, script: HANG_ON_HALT, tunables: { tickMs: 500 } });
+    startManual(again);
+    assert.deepEqual(view(again), { state: "RUNNING", starts: 1, gas: "MISSING_TELEMETRY_FAIL_CLOSED", graced: 1 });
+    assert.equal(again.of("GAS_TELEMETRY_GRACE")[0].resumed, undefined);
+
+    // (3) a GLOBAL_HALT file that was there and is deleted
+    await run(again, sim, 6_000);
+    fs.writeFileSync(again.cfg.paths.globalHalt, "owner stop\n");
+    await run(again, sim, 1_000);
+    await dead(again);
+    assert.equal(again.s.state, "GLOBAL_HALTED");
+    await run(again, sim, 30_000); // the old deadline passes while everything is stopped
+    fs.unlinkSync(again.cfg.paths.globalHalt);
+    await run(again, sim, 1_000);
+    assert.deepEqual(view(again), { state: "RUNNING", starts: 2, gas: "MISSING_TELEMETRY_FAIL_CLOSED", graced: 2 });
+    assert.deepEqual(again.of("GAS_TELEMETRY_GRACE_RESET").map((e) => e.reason), ["HALT_CLEARED", "GLOBAL_HALT_CLEARED"]);
+
+    // (4) a quarantine release
+    const q = graceSup(ctx, { graceMs: 60_000, sim, tunables: { tickMs: 500, maxCrashesInWindow: 2, backoffBaseMs: 500, backoffMaxMs: 500 } });
+    startManual(q);
+    for (let i = 0; i < 2; i++) {
+      await crash(q);
+      await run(q, sim, 1_000);
+    }
+    assert.equal(q.bot.state, "QUARANTINED");
+    assert.equal(q.of("GAS_TELEMETRY_GRACE").length, 1);
+    await run(q, sim, 120_000);
+    fs.mkdirSync(q.cfg.paths.releaseDir, { recursive: true });
+    fs.writeFileSync(path.join(q.cfg.paths.releaseDir, "alpha"), "");
+    await run(q, sim, 1_000);
+    assert.equal(q.bot.state, "RUNNING");
+    assert.deepEqual(q.of("GAS_TELEMETRY_GRACE").map((e) => e.remaining_ms), [60_000, 60_000]);
+  });
+
+  test("a GLOBAL_HALT that was only a failed probe does not begin a new episode", async (ctx) => {
+    const sim = simTime();
+    let failing = false;
+    const t = graceSup(ctx, { graceMs: 10_000, sim, tunables: { tickMs: 500 } });
+    t.s.probe = (file) => {
+      if (failing && file === t.cfg.paths.globalHalt) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      return fleet.probeFile(file);
+    };
+    startManual(t);
+    const t0 = sim.c.wall;
+    await run(t, sim, 6_000);
+    failing = true;
+    await run(t, sim, 500);
+    await dead(t);
+    assert.equal(t.s.state, "GLOBAL_HALTED");
+    failing = false;
+    await run(t, sim, 6_000); // 12.5 s after the first start
+    assert.equal(t.s.state, "RUNNING");
+    // restarted once inside the same episode (7 s in), then halted at its one deadline: 10 s after the FIRST start
+    assert.deepEqual(view(t), { state: "BOT_HALTED", starts: 2, gas: "MISSING_TELEMETRY_FAIL_CLOSED", graced: 1 });
+    assert.equal(t.of("BOT_HALT_WRITTEN").at(-1).ts_ms - t0, 10_000);
+    assert.equal(t.of("GAS_TELEMETRY_GRACE_RESET").length, 0);
+  });
+
+  test("a running bot that had a reading and loses it has no grace: halted at once, however long the grace", async (ctx) => {
+    const sim = simTime();
+    const t = graceSup(ctx, { graceMs: 600_000, sim, tunables: { tickMs: 500 }, seed: { gas_balance_base_units: OK_WEI, gasObservedAtMs: sim.c.wall } });
+    startManual(t);
+    assert.deepEqual(view(t), { state: "RUNNING", starts: 1, gas: "OK", graced: 0 });
+    await run(t, sim, 180_000);
+    assert.equal(t.bot.state, "RUNNING");
+    await run(t, sim, 500); // the reading is now 180.5 s old; the bot started 180.5 s ago, inside the 600 s grace
+    assert.deepEqual(view(t), { state: "BOT_HALTED", starts: 1, gas: "STALE_TELEMETRY_FAIL_CLOSED", graced: 0 });
+  });
+
+  test("a bot restarted on its predecessor's fresh reading has the one deadline from ITS start to publish its own", async (ctx) => {
+    const blank = (t, sim) => fs.writeFileSync(t.statusFile, JSON.stringify({ heartbeat_ms: sim.c.wall, operatorBalanceWei: null, gasObservedAtMs: null }));
+    const seed = (sim) => ({ gas_balance_base_units: OK_WEI, gasObservedAtMs: sim.c.wall - 5_000 }); // the run before, 5 s ago
+    const opts = (sim) => ({ graceMs: 10_000, sim, tunables: { tickMs: 500 }, seed: seed(sim) });
+
+    // healthy: the new process blanks its status 1 s after its start and publishes 3 s later. Not halted; the episode closes.
+    const sim = simTime();
+    const t = graceSup(ctx, opts(sim));
+    startManual(t);
+    assert.deepEqual(view(t), { state: "RUNNING", starts: 1, gas: "OK", graced: 0 });
+    assert.equal(fs.existsSync(t.graceFile), false, "nothing to cover while the old reading is fresh");
+    await run(t, sim, 1_000);
+    blank(t, sim);
+    await run(t, sim, 500);
+    assert.deepEqual(view(t), { state: "RUNNING", starts: 1, gas: "MISSING_TELEMETRY_FAIL_CLOSED", graced: 1 });
+    assert.equal(t.of("GAS_TELEMETRY_GRACE")[0].remaining_ms, 8_500, "anchored at the start, 1.5 s ago");
+    await run(t, sim, 2_500);
+    fs.writeFileSync(t.statusFile, JSON.stringify({ gas_balance_base_units: OK_WEI, gasObservedAtMs: sim.c.wall }));
+    await run(t, sim, 30_000);
+    assert.deepEqual(view(t), { state: "RUNNING", starts: 1, gas: "OK", graced: 1 });
+    assert.equal(fs.existsSync(t.graceFile), false);
+    // ... and now that it has published its own reading, losing it halts at once
+    blank(t, sim);
+    await run(t, sim, 500);
+    assert.equal(t.bot.state, "BOT_HALTED");
+
+    // never publishes: blanked 8 s after its start, halted 10 s after its START, not 10 s after the blanking
+    const sim2 = simTime();
+    const n = graceSup(ctx, opts(sim2));
+    startManual(n);
+    const t0 = sim2.c.wall;
+    await run(n, sim2, 8_000);
+    blank(n, sim2);
+    await run(n, sim2, 1_500);
+    assert.equal(n.bot.state, "RUNNING");
+    await run(n, sim2, 500);
+    assert.deepEqual(view(n), { state: "BOT_HALTED", starts: 1, gas: "MISSING_TELEMETRY_FAIL_CLOSED", graced: 1 });
+    assert.equal(n.of("BOT_HALT_WRITTEN")[0].ts_ms - t0, 10_000);
+
+    // never publishes and leaves the old reading in place: halted the moment that one goes stale, 175 s after its start
+    const sim3 = simTime();
+    const o = graceSup(ctx, opts(sim3));
+    startManual(o);
+    await run(o, sim3, 175_000);
+    assert.equal(o.bot.state, "RUNNING");
+    await run(o, sim3, 500);
+    assert.deepEqual(view(o), { state: "BOT_HALTED", starts: 1, gas: "STALE_TELEMETRY_FAIL_CLOSED", graced: 0 });
+    assert.equal(o.of("GAS_TELEMETRY_GRACE_EXPIRED").length, 1);
+  });
+
+  test("a halt for a lost reading holds until the owner acts, even when the HALT file could not be written", async (ctx) => {
+    const sim = simTime();
+    const t = graceSup(ctx, { graceMs: 60_000, sim, tunables: { tickMs: 500 }, seed: { gas_balance_base_units: OK_WEI, gasObservedAtMs: sim.c.wall } });
+    const writeBotHalt = t.s.writeBotHalt.bind(t.s);
+    t.s.writeBotHalt = () => {}; // the bot's state directory is not writable
+    startManual(t);
+    await run(t, sim, 1_000);
+    fs.writeFileSync(t.statusFile, JSON.stringify({ heartbeat_ms: sim.c.wall, operatorBalanceWei: null, gasObservedAtMs: null }));
+    await run(t, sim, 30_000);
+    assert.deepEqual(view(t), { state: "BOT_HALTED", starts: 1, gas: "MISSING_TELEMETRY_FAIL_CLOSED", graced: 0 });
+    assert.equal(haltHead(t), null, "no HALT on disk, and still nothing is restarted");
+    assert.equal(JSON.parse(fs.readFileSync(t.graceFile, "utf8")).expired, true);
+    // the directory is writable again: the HALT lands, and the owner deleting it is what restarts the bot
+    t.s.writeBotHalt = writeBotHalt;
+    await run(t, sim, 1_000);
+    assert.ok(haltHead(t).startsWith(`${GAS_HALT} `));
+    assert.equal(t.bot.totalStarts, 1);
+    fs.unlinkSync(t.haltFile);
+    await run(t, sim, 1_000);
+    assert.deepEqual(view(t), { state: "RUNNING", starts: 2, gas: "MISSING_TELEMETRY_FAIL_CLOSED", graced: 1 });
+  });
+
+  // ---- P1-2: "no reading" is an absent or a stale one, nothing else ------------------------------------------------
+  test("under the grace a balance reported under the floor halts at once, stamped or not; a corrupt status file is INVALID", async (ctx) => {
+    const cases = [
+      ["zero, no timestamp", { gas_balance_base_units: "0" }, "GAS_FLOOR_BREACHED"],
+      ["under the floor, no timestamp", { operatorBalanceWei: "100" }, "GAS_FLOOR_BREACHED"],
+      ["under the floor, fresh timestamp", { gas_balance_base_units: "100", gasObservedAtMs: Date.now() - 1_000 }, "GAS_FLOOR_BREACHED"],
+      ["a decimal balance under the floor", { native_balance: "0" }, "GAS_FLOOR_BREACHED"],
+      ["cut-off JSON", "{\"gas_balance_base_units\":", "INVALID_TELEMETRY_FAIL_CLOSED"],
+      ["an empty file", "", "INVALID_TELEMETRY_FAIL_CLOSED"],
+      ["not an object", "[1,2]", "INVALID_TELEMETRY_FAIL_CLOSED"],
+      ["a malformed value", { gas_balance_base_units: "abc" }, "INVALID_TELEMETRY_FAIL_CLOSED"],
+    ];
+    for (const [name, seed, status] of cases) {
+      const t = graceSup(ctx, { graceMs: 60_000, seed });
+      t.s.start();
+      await sleep(150);
+      assert.deepEqual(view(t), { state: "BOT_HALTED", starts: 0, gas: status, graced: 0 }, name);
+      assert.ok(haltHead(t).startsWith(`${GAS_HALT} `), name);
+      assert.equal(fs.existsSync(t.graceFile), false, name);
+      await t.s.shutdown();
+    }
+    // a directory where the status file belongs is not "absent" either
+    const d = graceSup(ctx, { graceMs: 60_000 });
+    fs.mkdirSync(d.statusFile);
+    assert.equal(d.s.checkGasFloor(d.bot, Date.now()), false);
+    assert.equal(d.bot.gasWatchdog.status, "INVALID_TELEMETRY_FAIL_CLOSED");
+  });
+
+  test("what the grace still covers: no status, a status with no reading, a stamped stale reading (low or not), a healthy unstamped one", async (ctx) => {
+    for (const [name, seed, status] of [
+      ["no status file", undefined, "MISSING_TELEMETRY_FAIL_CLOSED"],
+      ["a heartbeat and a null balance", { heartbeat_ms: Date.now(), operatorBalanceWei: null, gasObservedAtMs: null }, "MISSING_TELEMETRY_FAIL_CLOSED"],
+      ["a stale healthy reading", { gas_balance_base_units: OK_WEI, gasObservedAtMs: Date.now() - 600_000 }, "STALE_TELEMETRY_FAIL_CLOSED"],
+      ["a stale low reading (the owner topped up and restarts)", { gas_balance_base_units: "100", gasObservedAtMs: Date.now() - 600_000 }, "STALE_TELEMETRY_FAIL_CLOSED"],
+      ["a healthy balance with no timestamp", { gas_balance_base_units: OK_WEI }, "MISSING_TELEMETRY_FAIL_CLOSED"],
+    ]) {
+      const t = graceSup(ctx, { graceMs: 60_000, seed });
+      t.s.start();
+      await sleep(120);
+      assert.deepEqual(view(t), { state: "RUNNING", starts: 1, gas: status, graced: 1 }, name);
+      await t.s.shutdown();
+    }
+  });
+
+  test("a transient bad read is told apart from a corrupt file: up to three looks, and an I/O error is never INVALID", async (ctx) => {
+    const good = JSON.stringify({ gas_balance_base_units: OK_WEI, gasObservedAtMs: Date.now() - 50 });
+    const real = { readFileSync: fs.readFileSync, statSync: fs.statSync };
+    const patched = async (patch, body) => {
+      Object.assign(fs, patch);
+      try {
+        return await body();
+      } finally {
+        Object.assign(fs, real);
+      }
+    };
+    const errno = (code) => Object.assign(new Error(code), { code });
+
+    // a half-written file on the first two looks, the full one on the third: a healthy bot is not halted
+    const t = graceSup(ctx, { graceMs: 60_000, seed: good });
+    let looks = 0;
+    const ok = await patched(
+      { readFileSync: (file, ...rest) => (file === t.statusFile && ++looks <= 2 ? good.slice(0, 20) : real.readFileSync(file, ...rest)) },
+      () => t.s.checkGasFloor(t.bot, Date.now()),
+    );
+    assert.deepEqual([ok, looks, t.bot.gasWatchdog.status, haltHead(t)], [true, 3, "OK", null]);
+
+    // EBUSY / EPERM against a rename on the first looks, then readable: not halted either
+    for (const code of ["EBUSY", "EPERM"]) {
+      const u = graceSup(ctx, { graceMs: 60_000, seed: good });
+      let stats = 0;
+      const fine = await patched(
+        { statSync: (file, ...rest) => { if (file === u.statusFile && ++stats <= 2) throw errno(code); return real.statSync(file, ...rest); } },
+        () => u.s.checkGasFloor(u.bot, Date.now()),
+      );
+      assert.deepEqual([fine, stats, u.bot.gasWatchdog.status, haltHead(u)], [true, 3, "OK", null], code);
+    }
+
+    // three looks all unparseable: INVALID, halted at once
+    const bad = graceSup(ctx, { graceMs: 60_000, seed: good.slice(0, 20) });
+    let badLooks = 0;
+    const halted = await patched(
+      { readFileSync: (file, ...rest) => { if (file === bad.statusFile) badLooks++; return real.readFileSync(file, ...rest); } },
+      () => bad.s.checkGasFloor(bad.bot, Date.now()),
+    );
+    assert.deepEqual([halted, badLooks, bad.bot.gasWatchdog.status, bad.bot.state], [false, 3, "INVALID_TELEMETRY_FAIL_CLOSED", "BOT_HALTED"]);
+
+    // unreadable on every look: nothing was read, so it is "no reading" (MISSING), bounded by the one deadline; never INVALID
+    const sim = simTime();
+    const busy = graceSup(ctx, { graceMs: 10_000, sim, seed: good, tunables: { tickMs: 500 } });
+    await patched(
+      { statSync: (file, ...rest) => { if (file === busy.statusFile) throw errno("EBUSY"); return real.statSync(file, ...rest); } },
+      async () => {
+        startManual(busy);
+        assert.deepEqual(view(busy), { state: "RUNNING", starts: 1, gas: "MISSING_TELEMETRY_FAIL_CLOSED", graced: 1 });
+        await run(busy, sim, 9_500);
+        assert.equal(busy.bot.state, "RUNNING");
+        await run(busy, sim, 500);
+        assert.deepEqual(view(busy), { state: "BOT_HALTED", starts: 1, gas: "MISSING_TELEMETRY_FAIL_CLOSED", graced: 1 });
+      },
+    );
+
+    // strict mode keeps its single look
+    const strict = graceSup(ctx, { graceMs: null, seed: good });
+    let strictLooks = 0;
+    await patched(
+      { readFileSync: (file, ...rest) => (file === strict.statusFile && ++strictLooks ? good.slice(0, 20) : real.readFileSync(file, ...rest)) },
+      () => strict.s.checkGasFloor(strict.bot, Date.now()),
+    );
+    assert.deepEqual([strictLooks, strict.bot.gasWatchdog.status], [1, "MISSING_TELEMETRY_FAIL_CLOSED"]);
+  });
+
+  test("evaluateGasFloor graceActive: MISSING and STALE mean no reading and nothing else", () => {
+    const now = 1_800_000_000_000;
+    const spec = { gasAsset: "ETH" };
+    const status = (telemetry, graceActive = true) => fleet.evaluateGasFloor(spec, telemetry, { liveArmed: true, now, graceActive }).status;
+    assert.equal(status(null), "MISSING_TELEMETRY_FAIL_CLOSED");
+    assert.equal(status({ heartbeat_ms: now }), "MISSING_TELEMETRY_FAIL_CLOSED");
+    assert.equal(status({ gas_balance_base_units: OK_WEI }), "MISSING_TELEMETRY_FAIL_CLOSED");
+    assert.equal(status({ gas_balance_base_units: "0" }), "GAS_FLOOR_BREACHED");
+    assert.equal(status({ gas_balance_base_units: "0", gasObservedAtMs: now - 200_000 }), "STALE_TELEMETRY_FAIL_CLOSED");
+    assert.equal(status({ gas_balance_base_units: "0", gasObservedAtMs: now + 1 }), "INVALID_TELEMETRY_FAIL_CLOSED");
+    assert.equal(status({ gas_balance: "0.01" }), "GAS_FLOOR_BREACHED");
+    assert.equal(status({ native_balance: 0 }), "GAS_FLOOR_BREACHED");
+    assert.equal(status({ gas_balance: "1.5" }), "MISSING_TELEMETRY_FAIL_CLOSED", "a healthy decimal is still no reading for an armed bot");
+    assert.equal(status({ ETH: { price: 3000 } }), "MISSING_TELEMETRY_FAIL_CLOSED", "an unrelated object is not a balance");
+    assert.equal(status(fleet.GAS_TELEMETRY_UNPARSEABLE), "INVALID_TELEMETRY_FAIL_CLOSED");
+    const zero = fleet.evaluateGasFloor(spec, { gas_balance_base_units: "0" }, { liveArmed: true, now, graceActive: true });
+    assert.deepEqual([zero.observed, zero.observed_base_units, zero.ok, zero.breached], ["0", "0", false, true]);
+    // a disarmed bot is judged as before, with or without it
+    for (const graceActive of [false, true]) {
+      assert.equal(fleet.evaluateGasFloor(spec, null, { now, graceActive }).status, "UNREPORTED_PAPER");
+      assert.equal(fleet.evaluateGasFloor(spec, fleet.GAS_TELEMETRY_UNPARSEABLE, { now, graceActive }).status, "UNREPORTED_PAPER");
+      assert.equal(fleet.evaluateGasFloor(spec, { gas_balance: "0.01" }, { now, graceActive }).status, "GAS_FLOOR_BREACHED");
+    }
+  });
+
+  // ---- P2-1: the event marks a real spawn under the grace, once per episode -----------------------------------------
+  test("GAS_TELEMETRY_GRACE is logged at the spawn, not while a HALT keeps the bot down", async (ctx) => {
+    const t = graceSup(ctx, { graceMs: 60_000, halt: true });
+    t.s.start();
+    await sleep(150);
+    assert.deepEqual(view(t), { state: "BOT_HALTED", starts: 0, gas: "MISSING_TELEMETRY_FAIL_CLOSED", graced: 0 });
+    assert.equal(fs.existsSync(t.graceFile), false, "no episode is open before a start");
+    fs.unlinkSync(t.haltFile);
+    await waitFor(() => t.bot.state === "RUNNING", { what: "the start after the HALT is deleted" });
+    const types = t.events.map((e) => e.type);
+    assert.deepEqual(types.slice(types.indexOf("BOT_HALT_CLEARED")), ["BOT_HALT_CLEARED", "BOT_STARTED", "GAS_TELEMETRY_GRACE"]);
+    const [noted] = t.of("GAS_TELEMETRY_GRACE");
+    assert.deepEqual({ bot: noted.bot, status: noted.status, grace_ms: noted.grace_ms, start_no: noted.start_no }, { bot: "alpha", status: "MISSING_TELEMETRY_FAIL_CLOSED", grace_ms: 60_000, start_no: 1 });
+    assert.ok(noted.remaining_ms > 59_000 && noted.remaining_ms <= 60_000);
+  });
+
+  test("a supervisor that starts on an existing gas-floor HALT logs no grace and starts nothing", async (ctx) => {
+    const first = graceSup(ctx, { graceMs: 0 });
+    first.s.start();
+    await sleep(100);
+    assert.equal(first.bot.state, "BOT_HALTED");
+    await first.s.shutdown();
+    const second = graceSup(ctx, { graceMs: 60_000, root: first.root });
+    second.s.start();
+    await sleep(150);
+    assert.deepEqual(view(second), { state: "BOT_HALTED", starts: 0, gas: "MISSING_TELEMETRY_FAIL_CLOSED", graced: 0 });
+  });
+
+  test("a bot that cannot be spawned logs no grace, and the deadline still runs from that first attempt", async (ctx) => {
+    const sim = simTime();
+    const t = graceSup(ctx, { graceMs: 5_000, sim, tunables: { tickMs: 500, backoffBaseMs: 500, backoffMaxMs: 500 } });
+    t.bot.spec = { ...t.bot.spec, command: path.join(t.root, "no_such_binary") };
+    startManual(t);
+    for (let i = 0; i < 14 && t.bot.state !== "BOT_HALTED"; i++) {
+      await sleep(60); // a failed spawn is reported asynchronously
+      await run(t, sim, 500);
+    }
+    assert.equal(t.bot.state, "BOT_HALTED");
+    assert.ok(t.bot.totalFailures >= 2, `spawn attempts that failed: ${t.bot.totalFailures}`);
+    assert.equal(t.of("GAS_TELEMETRY_GRACE").length, 0);
+    assert.equal(t.of("GAS_TELEMETRY_GRACE_EXPIRED").length, 1);
+  });
+
+  // ---- P2-2: the deadline is monotonic ------------------------------------------------------------------------------
+  test("a backward wall-clock step cannot extend the grace, and a forward step can only end it early", async (ctx) => {
+    // the reviewer's case: grace 10 s, the wall clock set back 60 s after the spawn; the monotonic clock keeps counting
+    const sim = simTime();
+    const t = graceSup(ctx, { graceMs: 10_000, sim, tunables: { tickMs: 500 } });
+    startManual(t);
+    sim.c.wall -= 60_000;
+    t.s.tick();
+    assert.equal(t.bot.state, "RUNNING", "no time has passed");
+    await run(t, sim, 9_500);
+    assert.equal(t.bot.state, "RUNNING");
+    await run(t, sim, 500);
+    assert.equal(t.bot.state, "BOT_HALTED", "10 s of real time, with the wall clock still 50 s behind the spawn");
+
+    // a supervisor given a simulated wall clock only (no monotonic one): the forward movement of that clock counts
+    const wall = simTime();
+    const w = graceSup(ctx, { graceMs: 10_000, tunables: { tickMs: 500 } });
+    w.s.clock = wall.clock;
+    startManual(w);
+    wall.c.wall -= 60_000;
+    assert.equal(w.s.checkGasFloor(w.bot, wall.c.wall), true);
+    wall.c.wall += 69_000;
+    assert.equal(w.s.checkGasFloor(w.bot, wall.c.wall), false, "69 s later, 9 s after the spawn by the stepped clock");
+
+    // forward: the wall clock jumps past the deadline while the monotonic clock has not moved
+    const f = graceSup(ctx, { graceMs: 10_000, sim: simTime(), tunables: { tickMs: 500 } });
+    startManual(f);
+    assert.equal(f.s.checkGasFloor(f.bot, 1_800_000_000_000 + 11_000), false);
+  });
+
+  // ---- the default is today's strict behaviour ----------------------------------------------------------------------
+  test("gasTelemetryGraceMs defaults to 0 and the strict behaviour is unchanged", async (ctx) => {
+    assert.equal(fleet.DEFAULTS.gasTelemetryGraceMs, 0);
+    const now = Date.now();
+    const strictCases = [
+      ["no status file", undefined, "MISSING_TELEMETRY_FAIL_CLOSED"],
+      ["cut-off JSON", "{\"gas_balance_base_units\":", "MISSING_TELEMETRY_FAIL_CLOSED"],
+      ["an empty file", "", "MISSING_TELEMETRY_FAIL_CLOSED"],
+      ["zero, no timestamp", { gas_balance_base_units: "0" }, "MISSING_TELEMETRY_FAIL_CLOSED"],
+      ["a decimal balance", { native_balance: "0" }, "MISSING_TELEMETRY_FAIL_CLOSED"],
+      ["a heartbeat and a null balance", { heartbeat_ms: now, operatorBalanceWei: null, gasObservedAtMs: null }, "MISSING_TELEMETRY_FAIL_CLOSED"],
+      ["a stale reading", { gas_balance_base_units: OK_WEI, gasObservedAtMs: now - 600_000 }, "STALE_TELEMETRY_FAIL_CLOSED"],
+      ["under the floor", { gas_balance_base_units: "100", gasObservedAtMs: now - 1_000 }, "GAS_FLOOR_BREACHED"],
+      ["a malformed value", { gas_balance_base_units: "abc" }, "INVALID_TELEMETRY_FAIL_CLOSED"],
+    ];
+    for (const graceMs of [null, 0]) {
+      for (const [name, seed, status] of strictCases) {
+        const t = graceSup(ctx, { graceMs, seed });
+        assert.equal(t.cfg.tunables.gasTelemetryGraceMs, 0);
+        t.s.start();
+        await sleep(100);
+        assert.deepEqual(view(t), { state: "BOT_HALTED", starts: 0, gas: status, graced: 0 }, name);
+        assert.deepEqual(t.events.map((e) => e.type), ["SUPERVISOR_START", "LIVE_ARMED_PASSTHROUGH", "GAS_FLOOR_BREACHED", "BOT_HALT_WRITTEN"], name);
+        const breach = t.of("GAS_FLOOR_BREACHED")[0];
+        assert.deepEqual(Object.keys(breach), ["schema", "ts_ms", "seq", "type", "bot", "asset", "floor", "observed", "status"], name);
+        assert.equal(breach.status, status, name);
+        assert.match(haltHead(t), new RegExp(`^${GAS_HALT} \\S+ pid=\\d+ reason=GAS_FLOOR_BREACHED:ETH:${status}\\n$`), name);
+        // the owner deleting the HALT changes nothing: it is written again before any start
+        fs.unlinkSync(t.haltFile);
+        await waitFor(() => fs.existsSync(t.haltFile), { what: "the HALT to be written again" });
+        assert.equal(t.bot.totalStarts, 0, name);
+        assert.equal(fs.existsSync(path.dirname(t.graceFile)), false, name);
+        assert.equal(t.events.some((e) => e.type.startsWith("GAS_TELEMETRY_GRACE") || e.type.startsWith("GAS_GRACE")), false, name);
+        await t.s.shutdown();
+      }
+    }
+    // a running armed bot with a healthy reading, then one unreadable look: strict mode halts on it, as before
+    const r = graceSup(ctx, { graceMs: null, seed: { gas_balance_base_units: OK_WEI, gasObservedAtMs: now } });
+    assert.equal(r.s.checkGasFloor(r.bot, Date.now()), true);
+    fs.writeFileSync(r.statusFile, "");
+    assert.equal(r.s.checkGasFloor(r.bot, Date.now()), false);
+    assert.deepEqual([r.bot.gasWatchdog.status, r.bot.state], ["MISSING_TELEMETRY_FAIL_CLOSED", "BOT_HALTED"]);
+    // the pure classifier, armed, exactly as before
+    const spec = { gasAsset: "ETH" };
+    const T = 1_800_000_000_000;
+    const base = { asset: "ETH", floor: "0.05", floor_base_units: "50000000000000000" };
+    const missing = { ...base, observed: null, observed_base_units: null, status: "MISSING_TELEMETRY_FAIL_CLOSED", ok: false, breached: true };
+    assert.deepEqual(fleet.evaluateGasFloor(spec, null, { liveArmed: true, now: T }), missing);
+    assert.deepEqual(fleet.evaluateGasFloor(spec, { gas_balance_base_units: "0" }, { liveArmed: true, now: T }), missing);
+    assert.deepEqual(fleet.evaluateGasFloor(spec, { gas_balance: "0" }, { liveArmed: true, now: T }), missing);
+    assert.deepEqual(fleet.evaluateGasFloor(spec, { native_balance: "0" }, { liveArmed: true, now: T }), missing);
+    assert.deepEqual(fleet.evaluateGasFloor(spec, { gas_balance_base_units: "0", gasObservedAtMs: T - 1 }, { liveArmed: true, now: T }),
+      { ...base, observed: "0", observed_base_units: "0", status: "GAS_FLOOR_BREACHED", ok: false, breached: true });
+    assert.deepEqual(fleet.evaluateGasFloor(spec, { gas_balance_base_units: OK_WEI, gasObservedAtMs: T - 180_001 }, { liveArmed: true, now: T }),
+      { ...base, observed: null, observed_base_units: null, status: "STALE_TELEMETRY_FAIL_CLOSED", ok: false, breached: true });
+  });
+});

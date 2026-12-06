@@ -24,7 +24,7 @@ import { FRAMEWORK_CALL_ALLOWLIST } from './ptb_signer_seam.mjs';
 import {
   normalizeSuiAddress, parseTypeTag, sameTypeTag, u128, u16, u256, u32, u8,
 } from './sui_bcs_ptb.mjs';
-import { MAX_OBJECTS_PER_QUERY } from './sui_rpc.mjs';
+import { MAX_OBJECTS_PER_QUERY, mapWithConcurrency } from './sui_rpc.mjs';
 
 export const SUI_ROUTE_REGISTRY_SCHEMA = 'apex.sui_mev_bot.route_registry.v1';
 export const SUI_CANDIDATE_PRODUCER_SCHEMA = 'apex.sui_mev_bot.live_candidate_producer.v1';
@@ -40,6 +40,7 @@ export const LST_TOKENS = Object.freeze({ haedal: 'haSUI', aftermath: 'afSUI', v
 const SUI_TYPE = '0x2::sui::SUI';
 const MAX_REGISTRY_BYTES = 1_048_576;
 const MAX_ROUTES = 64;
+const OBJECT_PAGE_CONCURRENCY = 8;
 const MAX_AMOUNTS = 8;
 const MAX_GATES = 8;
 const MAX_CALLS = 16;
@@ -460,9 +461,13 @@ export function createSuiLiveCandidateProducer({ registry, operator = null, maxC
     }
     const fetched = new Map();
     const ids = [...need].sort();
-    for (let i = 0; i < ids.length; i += MAX_OBJECTS_PER_QUERY) {
-      const chunk = ids.slice(i, i + MAX_OBJECTS_PER_QUERY);
-      const rows = await rpc.multiGetObjects(chunk);
+    const chunks = [];
+    for (let i = 0; i < ids.length; i += MAX_OBJECTS_PER_QUERY) chunks.push(ids.slice(i, i + MAX_OBJECTS_PER_QUERY));
+    // The pages are independent reads: fetch them concurrently (one round-trip time for the tick, not one per page).
+    const pages = await mapWithConcurrency(chunks, OBJECT_PAGE_CONCURRENCY, (chunk) => rpc.multiGetObjects(chunk));
+    for (let c = 0; c < chunks.length; c += 1) {
+      const chunk = chunks[c];
+      const rows = pages[c];
       if (!Array.isArray(rows) || rows.length !== chunk.length) throw new SuiRegistryError('RPC_OBJECTS_INVALID', 'multiGetObjects returned a mismatched page');
       chunk.forEach((objectId, j) => {
         const row = rows[j] ?? null;

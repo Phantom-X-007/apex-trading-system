@@ -80,6 +80,7 @@ export const KNOWN_L1_CHAIN_IDS = Object.freeze(new Set([
   17000,     // Ethereum Holesky
   560048,    // Ethereum Hoodi
   999,       // HyperEVM
+  43114,     // Avalanche C-Chain (its own L1 consensus: no L1 data fee)
 ]));
 
 /** Known major L2 rollup chain IDs (informational subset; enforcement uses `!KNOWN_L1_CHAIN_IDS.has(chainId)`). */
@@ -510,14 +511,16 @@ function compileVenue(rawVenue, idx) {
   }
 
   if (kind === "UNIV3" || kind === "UNIV4" || kind === "CLMM") {
-    const decimals0 = reqSafeInt(v.decimals0 ?? 6, `${id}.decimals0`, { min: 0, max: 36 });
-    const decimals1 = reqSafeInt(v.decimals1 ?? 6, `${id}.decimals1`, { min: 0, max: 36 });
     const zeroForOne = typeof v.zeroForOne === "boolean" ? v.zeroForOne : true;
-    const decimalsIn = zeroForOne ? decimals0 : decimals1;
-    const decimalsOut = zeroForOne ? decimals1 : decimals0;
     const feePips = optBigInt(v.feePips, `${id}.feePips`, 100n, { min: 0n, max: CLMM_FEE_DENOMINATOR - 1n });
 
     if (v.activeLiquidityWad !== undefined && v.activeLiquidityWad !== null) {
+      // WAD path: token decimals feed the price and the size scaling, so a missing value is refused (never an assumed
+      // 6). The raw Q64.96 path below works in raw token units and needs none.
+      const decimals0 = reqSafeInt(v.decimals0, `${id}.decimals0`, { min: 0, max: 36 });
+      const decimals1 = reqSafeInt(v.decimals1, `${id}.decimals1`, { min: 0, max: 36 });
+      const decimalsIn = zeroForOne ? decimals0 : decimals1;
+      const decimalsOut = zeroForOne ? decimals1 : decimals0;
       const activeLiquidityWad = reqBigInt(v.activeLiquidityWad, `${id}.activeLiquidityWad`, { min: 1n });
       const price0In1Wad = v.sqrtPriceX96 !== undefined && v.sqrtPriceX96 !== null
         ? clmmSpotPriceFromSqrtX96(reqBigInt(v.sqrtPriceX96, `${id}.sqrtPriceX96`, { min: 1n }), decimals0, decimals1)
