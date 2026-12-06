@@ -429,7 +429,49 @@ export function loadFelixConfig(env = process.env) {
     idsEveryMs: num("APEX_FELIX_IDS_EVERY_MS", 300_000, { min: 5_000, max: 86_400_000 }),
     multicallChunk: num("APEX_FELIX_MULTICALL_CHUNK", 200, { min: 3, max: 1000, integer: true }),
     logMaxBytes: num("APEX_FELIX_LOG_MAX_BYTES", 50 * 1024 * 1024, { min: 1024 }),
+    // kit v2.6 reward sweep (audit CEIL-8 / REPORT section 3): disarmed by default; the cold treasury and the USD
+    // threshold are the owner's own settings (never derived, no default threshold)
+    sweepArmed: env.APEX_FELIX_SWEEP_ARMED === "1",
+    sweepTreasury: addr("APEX_FELIX_SWEEP_TREASURY_ADDRESS"),
+    sweepMinUsd: String(env.APEX_FELIX_SWEEP_MIN_USD ?? "").trim() === "" ? null : num("APEX_FELIX_SWEEP_MIN_USD", 0, { min: 0.01, max: 1e12 }),
+    sweepMinIntervalS: num("APEX_FELIX_SWEEP_MIN_INTERVAL_S", 3600, { min: 300, max: 7 * 86_400, integer: true }),
   };
+}
+
+// ---- reward sweep (kit v2.6) -------------------------------------------------------------------------------------
+export const SWEEP_STATE_SCHEMA = "APEX_FELIX_SWEEP_STATE_V1";
+export const SWEEP_GAS_CAP = 150_000n;                      // an ERC-20 transfer; a token that needs more is not swept
+const SWEEP_ERC20 = new ethers.Interface(["function balanceOf(address) view returns (uint256)", "function transfer(address,uint256) returns (bool)"]);
+
+/**
+ * Why the reward sweep may not send (null = it may): armed, a configured cold treasury that is neither zero nor the hot
+ * key nor a payout token, and an owner-set USD threshold. The treasury is only ever the configured address.
+ */
+export function sweepConfigProblem(config, hotAddress, payoutTokens = []) {
+  if (!config.sweepArmed) return "SWEEP_DISARMED";
+  const t = String(config.sweepTreasury || "").toLowerCase();
+  if (!t) return "SWEEP_TREASURY_UNSET";
+  if (t === ethers.ZeroAddress) return "SWEEP_TREASURY_ZERO";
+  if (!hotAddress || t === String(hotAddress).toLowerCase()) return "SWEEP_TREASURY_IS_HOT_KEY";
+  if (payoutTokens.some((x) => String(x).toLowerCase() === t)) return "SWEEP_TREASURY_IS_TOKEN";
+  if (config.sweepMinUsd == null) return "SWEEP_MIN_USD_UNSET";
+  return null;
+}
+
+/**
+ * The one reward to sweep: among { token, decimals, raw, priceE18 } rows, the balance worth the most USD that is at or
+ * above minUsdE18 (exact BigInt; an unread balance or price is skipped). The whole balance moves: the liquidator needs
+ * no collateral token (gas is native HYPE, which is never swept). null = nothing to sweep.
+ */
+export function pickRewardSweep(rows, minUsdE18) {
+  if (minUsdE18 == null || minUsdE18 <= 0n) return null;
+  let best = null;
+  for (const r of rows) {
+    if (typeof r.raw !== "bigint" || r.raw <= 0n || r.priceE18 == null || BigInt(r.priceE18) <= 0n) continue;
+    const usdE18 = (r.raw * BigInt(r.priceE18)) / 10n ** BigInt(r.decimals);
+    if (usdE18 >= minUsdE18 && (!best || usdE18 > best.usdE18)) best = { ...r, usdE18 };
+  }
+  return best;
 }
 
 /** A positive finite USD price as an 18-decimal BigInt, else null (fail closed). */
@@ -1016,9 +1058,17 @@ export function createFelixKeeper({
     }
     await Promise.all(state.branches.map((b) => verifyBranch(b)));
     state.pendingCheck = await reconcilePending(bcast || rpc);
+    let sweep = null;
+    if (config.sweepArmed) {
+      // armed with a sweep that cannot be right (no treasury, the hot key itself, a token, no threshold): refuse to start
+      const problem = sweepConfigProblem(config, state.armed ? state.from : null, state.branches.map((b) => b.payoutToken).filter(Boolean));
+      if (problem && state.armed) throw ownError(`refusing to arm the reward sweep: ${problem}`);
+      sweep = { armed: state.armed && !problem, problem: state.armed ? problem : "SWEEP_NOT_LIVE_ARMED", treasury: config.sweepTreasury || null,
+        minUsd: config.sweepMinUsd, minIntervalS: config.sweepMinIntervalS };
+    }
     return {
       armed: state.armed, mode: state.armed ? FELIX_MODE_ARMED : FELIX_MODE_DRY_RUN, liquidator: state.from, bigBlocks: state.bigBlocks,
-      branches: state.branches.map((b) => ({ branch: b.branch, ok: b.ok, reason: b.reason })), pending: state.pendingCheck,
+      branches: state.branches.map((b) => ({ branch: b.branch, ok: b.ok, reason: b.reason })), pending: state.pendingCheck, sweep,
     };
   }
 
@@ -1314,6 +1364,143 @@ export function createFelixKeeper({
     }
   }
 
+  // ---- reward sweep (kit v2.6, armed + APEX_FELIX_SWEEP_ARMED=1 only) -------------------------------------------
+  const sweepStatePath = path.join(stateDir, "felix_sweep_state.json");
+  function readSweepState() {
+    let raw;
+    try {
+      raw = fs.readFileSync(sweepStatePath, "utf-8");
+    } catch (err) {
+      return err?.code === "ENOENT" ? { atMs: null } : { corrupt: `unreadable (${err?.code || "error"})` };
+    }
+    try {
+      const s = JSON.parse(raw);
+      return s?.schema === SWEEP_STATE_SCHEMA && Number.isSafeInteger(s.atMs) && s.atMs >= 0 ? s : { corrupt: "invalid record" };
+    } catch {
+      return { corrupt: "not valid JSON" };
+    }
+  }
+  function writeSweepState(s) {
+    try {
+      fs.mkdirSync(stateDir, { recursive: true });
+      const tmp = `${sweepStatePath}.tmp`;
+      fs.writeFileSync(tmp, jsonSafe({ schema: SWEEP_STATE_SCHEMA, ...s }) + "\n", "utf-8");
+      fs.renameSync(tmp, sweepStatePath);
+      return readSweepState().atMs === s.atMs;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Sweep the liquidation rewards (the branches' payout tokens) from the hot key to the owner's cold treasury: at most
+   * one ERC-20 transfer per APEX_FELIX_SWEEP_MIN_INTERVAL_S (the slot is spent BEFORE signing, so a crash loop never
+   * sweeps twice inside it), only for a balance worth >= APEX_FELIX_SWEEP_MIN_USD, through the same in-flight slot,
+   * breaker, HYPE floor, daily budget and durable pending record as a liquidation. Never moves native HYPE.
+   */
+  async function maybeSweep(hypeUsd) {
+    if (!config.sweepArmed) return null;
+    if (!state.armed) return { status: "SWEEP_NOT_LIVE_ARMED" };
+    const priced = state.branches.filter((b) => b.ok && b.payoutToken && b.priceE18 != null);
+    const problem = sweepConfigProblem(config, state.from, state.branches.map((b) => b.payoutToken).filter(Boolean));
+    if (problem) return { status: `SWEEP_REFUSED_${problem}` };
+    if (!bcast) return { status: "SWEEP_NO_BROADCAST_ENDPOINT" };
+    const last = readSweepState();
+    if (last.corrupt) return { status: "SWEEP_STATE_CORRUPT", reason: `felix_sweep_state.json is ${last.corrupt}; check it, then remove it` };
+    const nextAt = last.atMs == null ? 0 : last.atMs + config.sweepMinIntervalS * 1000;
+    if (now() < nextAt) return { status: "SWEEP_RATE_LIMITED", nextAtUtc: new Date(nextAt).toISOString() };
+    const gate = state.breaker.canBroadcast();
+    if (!gate.ok) return { status: "SWEEP_BREAKER_BLOCKED", reason: gateReason(gate.reason) };
+    if (state.txInFlight) return { status: "SKIP_TX_IN_FLIGHT" };
+    if (!readPending().none) return { status: "SKIP_PENDING_TX_UNRECONCILED" };
+    if (!priced.length) return { status: "SWEEP_NO_PRICED_TOKEN" };
+    state.txInFlight = true;
+    let hash = null;
+    try {
+      const me = state.from;
+      const tokens = [...new Map(priced.map((b) => [b.payoutToken.toLowerCase(), { branch: b.branch, token: b.payoutToken, decimals: b.payoutDecimals ?? b.collDecimals, priceE18: b.priceE18 }])).values()];
+      let bals, fresh, pendingNonce, latestNonce, balance;
+      try {
+        [bals, fresh, pendingNonce, latestNonce, balance] = await Promise.all([
+          Promise.all(tokens.map((t) => bcast.call("eth_call", [{ to: t.token, data: SWEEP_ERC20.encodeFunctionData("balanceOf", [me]) }, "latest"]))),
+          gasContext(bcast),
+          bcast.call("eth_getTransactionCount", [me, "pending"]),
+          bcast.call("eth_getTransactionCount", [me, "latest"]),
+          bcast.call("eth_getBalance", [me, "latest"]),
+        ]);
+      } catch (err) {
+        return { status: "SWEEP_PRESEND_READ_ERROR", reason: felixErr(err) };
+      }
+      const rows = tokens.map((t, i) => {
+        try {
+          return { ...t, raw: SWEEP_ERC20.decodeFunctionResult("balanceOf", bals[i])[0] };
+        } catch {
+          return { ...t, raw: null };
+        }
+      });
+      const pick = pickRewardSweep(rows, usdToE18(config.sweepMinUsd));
+      if (!pick) return { status: "SWEEP_BELOW_THRESHOLD" };
+      const latestN = Number(BigInt(latestNonce));
+      if (Number(BigInt(pendingNonce)) !== latestN) return { status: "SWEEP_SKIP_PENDING_NONCE" };
+      if (!fresh.fees.ok) return { status: "SWEEP_SKIP_GAS_CAP" };
+      const data = SWEEP_ERC20.encodeFunctionData("transfer", [config.sweepTreasury, pick.raw]);
+      const est = BigInt(await bcast.call("eth_estimateGas", [{ from: me, to: pick.token, data }, "latest"]));
+      const gasLimit = (est * 12n + 9n) / 10n;
+      if (gasLimit > SWEEP_GAS_CAP) return { status: "SWEEP_SKIP_GAS_ABOVE_CAP", estGas: est.toString() };
+      const { maxFeePerGas, maxPriorityFeePerGas } = fresh.fees;
+      const worstGasWei = gasLimit * maxFeePerGas;
+      if (BigInt(balance ?? 0) - worstGasWei < floorWei) return { status: "SWEEP_SKIP_OPERATOR_HYPE_LOW" };
+      const room = state.breaker.room({ gasWei: worstGasWei, priorityWei: gasLimit * maxPriorityFeePerGas });
+      if (!room.ok) return { status: "SWEEP_SKIP_DAILY_BUDGET", reason: room.reason };
+      if (!writeSweepState({ atMs: now(), token: pick.token, amountRaw: pick.raw.toString() })) return { status: "SWEEP_STATE_UNWRITABLE" };
+      const signed = await signer.signTransaction({ type: 2, chainId: CHAIN_ID, to: pick.token, data, value: 0n, nonce: latestN, gasLimit, maxFeePerGas, maxPriorityFeePerGas });
+      const signedHash = ethers.Transaction.from(signed).hash;
+      const gateSigned = state.breaker.canBroadcast();
+      if (!gateSigned.ok) return { status: "SWEEP_BREAKER_BLOCKED_AFTER_SIGN", reason: gateReason(gateSigned.reason) };
+      if (!readPending().none) return { status: "SKIP_PENDING_TX_UNRECONCILED" };
+      const record = {
+        hash: signedHash, nonce: latestN, from: me, kind: "REWARD_SWEEP", token: pick.token, amountRaw: pick.raw.toString(), treasury: config.sweepTreasury,
+        signedAtUtc: new Date(now()).toISOString(), hypeUsd, maxFeePerGas: maxFeePerGas.toString(), gasLimit: gasLimit.toString(),
+      };
+      if (!writePending(record)) return { status: "SKIP_PENDING_RECORD_UNWRITABLE" };
+      hash = signedHash;
+      state.pending = record;
+      try {
+        await bcast.call("eth_sendRawTransaction", [signed]);
+      } catch (err) {
+        let seen = null;
+        try {
+          seen = await bcast.call("eth_getTransactionByHash", [hash]);
+        } catch {
+          seen = null;
+        }
+        if (!seen) {
+          state.breaker.record({ status: "AMBIGUOUS_SEND", hypeUsd });
+          return { status: "AMBIGUOUS_SEND", txHash: hash, reason: `sweep broadcast failed (${felixErr(err)}); pending record kept` };
+        }
+      }
+      const rc = await waitReceipt(hash);
+      if (!rc) {
+        state.breaker.record({ status: "TX_TIMEOUT", hypeUsd });
+        return { status: "TX_TIMEOUT", txHash: hash, reason: "sweep: no receipt in time; pending record kept" };
+      }
+      const gasWei = BigInt(rc.gasUsed) * receiptGasPrice(rc, maxFeePerGas);
+      const ok = rc.status === "0x1";
+      const charged = chargeOnce(record, { status: ok ? "SWEEP_CONFIRMED" : "TX_REVERTED_ONCHAIN", gasWei });
+      if (!charged.ok) return { status: "CHARGE_NOT_PERSISTED", txHash: hash };
+      if (clearPending()) state.pending = null;
+      return { status: ok ? "SWEEP_CONFIRMED" : "SWEEP_REVERTED", txHash: hash, branch: pick.branch, token: pick.token, amountRaw: pick.raw.toString(), usd: e18ToUsd(pick.usdE18), gasWei: gasWei.toString() };
+    } catch (err) {
+      if (hash) {
+        state.breaker.record({ status: "AMBIGUOUS_SEND", hypeUsd });
+        return { status: "AMBIGUOUS_SEND", txHash: hash, reason: `${felixErr(err)}; pending record kept` };
+      }
+      return { status: "SWEEP_ERROR", reason: felixErr(err) };                 // nothing was sent
+    } finally {
+      state.txInFlight = false;
+    }
+  }
+
   // ---- one scan -----------------------------------------------------------------------------------------------
   async function refreshTroveIds(b, count) {
     const n = Math.min(Number(count), MAX_TROVES_PER_BRANCH);
@@ -1487,6 +1674,8 @@ export function createFelixKeeper({
       execution = { status: `SKIP_${LEGACY_FEED_BLOCK_REASON}`, reason: LEGACY_FEED_BLOCK_REASON, branch: blocked.plan.branch };
     }
     state.lastPlan = chosen ? planView(chosen.plan) : null;
+    // the reward sweep never competes with a liquidation: only on a scan that broadcast nothing
+    const sweep = execution?.txHash ? null : await maybeSweep(hypeUsd);
     const gate = state.breaker.canBroadcast();
     const event = {
       asOfUtc: new Date(now()).toISOString(),
@@ -1507,6 +1696,7 @@ export function createFelixKeeper({
       } : null,
       tried,
       executionResult: execution,
+      rewardSweep: sweep,
       pendingTx: state.pendingCheck?.pending ? state.pendingCheck : null,
       breaker: gate.ok ? "OK" : gateReason(gate.reason),
       breakerDetail: state.breaker.snapshot(),
@@ -1569,7 +1759,7 @@ export function createFelixKeeper({
   }
 
   return {
-    init, scanOnce, state, simulatePlan, simulateProceeds, simulateAndCost, maybeSend, gasContext, verifyBranch, checkSmallBlocks, refreshTroveIds,
+    init, scanOnce, state, simulatePlan, simulateProceeds, simulateAndCost, maybeSend, maybeSweep, gasContext, verifyBranch, checkSmallBlocks, refreshTroveIds,
     reconcilePending, readPending, say, floorWei,
   };
 }
@@ -1646,11 +1836,13 @@ async function main() {
   say(`[felix v2.4] ${info.mode} liquidator=${info.liquidator}${info.bigBlocks ? " | small blocks verified" : ""}`);
   for (const b of info.branches) say(`[felix v2.4] branch ${b.branch}: ${b.ok ? "verified" : b.reason}`);
   if (info.pending?.pending) say(`[felix v2.4] ${info.pending.reason}`);
+  if (info.sweep) say(`[felix v2.6] reward sweep: ${info.sweep.armed ? `ON -> ${info.sweep.treasury} at >= $${info.sweep.minUsd}, at most every ${info.sweep.minIntervalS} s` : `off (${info.sweep.problem})`}`);
   const report = (ev) => say(
     `[#${ev.blockNumber} ${ev.gasGwei} gwei ${ev.latencyMs}ms ${ev.mode}] ` +
       (ev.branches.map((b) => `${b.branch}:${b.troves}tr/${b.liquidatable}liq/${b.zombies}zmb`).join(" ") || "no verified branch") +
       (ev.opportunity ? ` plan=${ev.opportunity.branch} x${ev.opportunity.troveIds.length} net=$${ev.opportunity.netUsdAfterProbe}` : "") +
       (ev.executionResult ? ` exec=${ev.executionResult.status}` : "") +
+      (ev.rewardSweep ? ` sweep=${ev.rewardSweep.status}` : "") +
       (ev.pendingTx ? " PENDING_TX" : "") +
       (ev.breaker !== "OK" ? ` BREAKER=${ev.breaker}` : ""),
   );
