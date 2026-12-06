@@ -425,3 +425,54 @@ test("r7 P1-2b repro (keeper status): after a poisoned floor every honest cycle 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// =====================================================================================================================
+// r8 P1-1: a warm scan asks the other providers whenever ANY future check (Date, anchor, wall clock) doubts the head
+// =====================================================================================================================
+test("r8 P1-1 warm scan: the active endpoint glitches to a +30 s fork for one cycle (inside the anchor's 45 s lead) while a second provider is honest with a current Date -> the second provider is asked, the honest head is chosen and the floor never rises (reviewer: other provider never asked, fork attested, HEAD_REGRESSED until deadman)", async () => {
+  const A = "https://active.example.invalid/K";
+  const H = "https://honest.example.invalid/K";
+  let glitch = false;
+  let wall = T;
+  let mono = 0;
+  const asked = [];
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.method === "eth_getBlockByNumber") asked.push(url);
+    if (glitch && url === A) {
+      const fork = { number: 21_000_050, hash: hashOf("fork-30s"), timestamp: wall + 30 };
+      return nodeReply(body, fork, null);
+    }
+    return nodeReply(body, honestAt(wall), url === H ? httpDate(wall) : null);
+  };
+  const health = new Map();
+  const mk = () => makeFailoverEvmRpc([A, H], { expectedChainId: 1, fetchImpl, health, retries: 0, now: () => wall * 1_000, monotonicNow: () => mono });
+  resetFailoverHealth();
+  const s1 = await openScan(mk(), { expectedChainId: 1 });
+  assert.equal(s1.staleReason, null);
+  await touch(s1);
+  // warm control: a healthy warm cycle asks only the active endpoint (no extra request)
+  wall = T + 6;
+  mono = 6_000;
+  asked.length = 0;
+  const s1b = await openScan(mk(), { expectedChainId: 1 });
+  assert.equal(s1b.staleReason, null);
+  await touch(s1b);
+  assert.deepEqual([...new Set(asked)], [A], "healthy warm cycle: only the active endpoint is asked");
+  glitch = true;
+  wall = T + 12;
+  mono = 12_000;
+  asked.length = 0;
+  const s2 = await openScan(mk(), { expectedChainId: 1 });
+  assert.ok(asked.includes(H), "the second provider is asked when the wall clock puts the active head in the future");
+  assert.equal(s2.block.number, 21_000_001n, "the honest head is chosen");
+  assert.equal(s2.staleReason, null);
+  await touch(s2);
+  assert.equal(health.get(headEvidenceKey(1)).maxNumber, 21_000_001n, "the fork never raised the floor");
+  glitch = false;
+  wall = T + 30;
+  mono = 30_000;
+  const s3 = await openScan(mk(), { expectedChainId: 1 });
+  assert.deepEqual([s3.staleReason, s3.anchorBlocked], [null, null], "the next honest cycle is admitted");
+  resetFailoverHealth();
+});

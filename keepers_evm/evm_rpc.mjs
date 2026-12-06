@@ -1618,12 +1618,25 @@ export function makeFailoverEvmRpc(
     // Review r6 P1-2: the anchor ALONE never refuses a head that other evidence says is current. When the anchor calls a
     // verified head "future" and this open asked only some endpoints, the others are asked now (one round trip, only
     // on that path): a second host that agrees on the head is that evidence.
-    if (verified.length && multi && !askedAll && verified.some((v) => (leadOf(v) ?? -Infinity) > futureLead)) {
+    // Review r8 P1-1: the same applies when the head's own Date puts it in the future, or when this PC's wall clock AND
+    // the monotonic anchor both put it ahead (wall > FUTURE_SKEW_S and anchor lead > FUTURE_SKEW_S, still inside the
+    // anchor's own future bound): a warm scan that asked only the active endpoint asks the others before any future
+    // check can stand, so a lone glitching endpoint is never chosen nor attested over an honest one. A slow PC clock
+    // alone (the anchor agrees with the head) adds no request: healthy warm cycles still ask one endpoint.
+    const tsOf = (v) => Number(v.block.timestamp);
+    const dateFuture = (v) => v.httpDateS !== null && tsOf(v) - v.httpDateS > FUTURE_SKEW_S;
+    let wallS = Number(now()) / 1000;
+    const futureSuspect = (v) => {
+      const lead = leadOf(v) ?? -Infinity;
+      return dateFuture(v) || lead > futureLead || (lead > FUTURE_SKEW_S && Number.isFinite(wallS) && tsOf(v) - wallS > FUTURE_SKEW_S);
+    };
+    if (verified.length && multi && !askedAll && verified.some(futureSuspect)) {
       const asked = new Set([...verified.map((v) => v.idx), ...failures.keys()]);
       const rest = everyIdx.filter((idx) => !asked.has(idx));
       if (rest.length) {
         verified = [...verified, ...(await ask(fast, rest, want, failures))];
         monoS = readMonoS();
+        wallS = Number(now()) / 1000;
       }
       askedAll = true;
     }
@@ -1638,14 +1651,11 @@ export function makeFailoverEvmRpc(
 
     // fixed now: the anchor as of this open
     const anchor = anchorAt(chainEv, monoS);
-    const tsOf = (v) => Number(v.block.timestamp);
     // the head's own `Date` puts it in the future / says it is current (neither future nor older than maxAge by it).
     // A lone endpoint's `Date` is not independent of its head (a lying fork sends both), so it vouches for the head
     // only while this PC's wall clock does not contradict it either (`dateVouches`): an anchor wedge (VM pause,
     // stale cold-start anchor) has a correct wall clock; a fork that lies about its `Date` needs a wrong one too.
-    const dateFuture = (v) => v.httpDateS !== null && tsOf(v) - v.httpDateS > FUTURE_SKEW_S;
     const dateCurrent = (v) => v.httpDateS !== null && !dateFuture(v) && v.httpDateS - tsOf(v) <= maxAge;
-    const wallS = Number(now()) / 1000;
     const wallAgrees = (v) => Number.isFinite(wallS) && tsOf(v) - wallS <= FUTURE_SKEW_S && wallS - tsOf(v) <= maxAge;
     const dateVouches = (v) => dateCurrent(v) && wallAgrees(v);
     // another chain-verified host (distinct provider: one registrable domain is one witness) agrees on the head's
