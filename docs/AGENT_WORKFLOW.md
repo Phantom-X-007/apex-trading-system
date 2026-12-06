@@ -1,4 +1,6 @@
-# Astra workflow configuration
+# Astra workflow configuration (2026-11-12 trial — CLOSED 2026-12-06)
+
+> **Status (2026-12-06): Trial closed & superseded.** `configs/codex-astra.toml` and `.codex/config.toml` now target `gpt-6.2-astra` with `model_reasoning_effort = "high"` for coding and cross-vendor review. Active operating rules live in [`AGENTS.md`](../AGENTS.md). Kept below for historical provenance only.
 
 The owner requested all ten prompting improvements and continuity from Claude on 2026-11-12. `AGENTS.md` is the shared operating policy; `CLAUDE.md` points Claude to it. The project Codex configuration uses `configs/codex-astra.toml` as its reviewable source, installed as `.codex/config.toml`.
 
