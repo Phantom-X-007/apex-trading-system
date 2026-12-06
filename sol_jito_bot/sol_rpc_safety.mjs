@@ -851,7 +851,8 @@ export function createSolanaSafetyBreaker({
     return next;
   }
 
-  function check() {
+  /** `preloaded` is a `loadState()` result read in this same synchronous call (saves a second read + parse). */
+  function check(preloaded = null) {
     const nowMs = nowFn();
     if (fs.existsSync(haltPath)) {
       return {
@@ -864,7 +865,7 @@ export function createSolanaSafetyBreaker({
         totalRevertBurnLamports: "0",
       };
     }
-    const loaded = loadState();
+    const loaded = preloaded ?? loadState();
     if (!loaded.ok) {
       return {
         ok: false,
@@ -953,6 +954,11 @@ export function createSolanaSafetyBreaker({
     const loaded = loadState();
     if (!loaded.ok) return check();
     const state = loaded.state;
+    // Hot path (every healthy scan runs this before a candidate is priced): when the persisted state already says "no
+    // consecutive failure" and holds no event to prune, the fsync + rename would only move `updatedUtc`. Skip it; a failure,
+    // a reset or a prune still persists atomically, and the first success still creates the file.
+    const cutoff = nowMs - windowMs;
+    if (state.consecutiveFailures === 0 && state.events.every((e) => e.tsMs >= cutoff) && fs.existsSync(statePath)) return check(loaded);
     state.consecutiveFailures = 0;
     pruneAndPersist(state, nowMs);
     return check();
@@ -961,7 +967,7 @@ export function createSolanaSafetyBreaker({
   return {
     statePath,
     haltPath,
-    check,
+    check: () => check(), // callers always get a fresh read; `preloaded` stays internal
     recordFailure,
     recordSuccess,
   };

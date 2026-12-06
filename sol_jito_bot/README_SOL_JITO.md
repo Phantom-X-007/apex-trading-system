@@ -34,7 +34,8 @@ Zero-external-dependency Node 22 ESM scanner & atomic v0 bundle planner for Sola
 2. **Verified Venues & Explicit Drift Blocklist (Non-Negotiable)**
    - **BLOCKED FAIL-CLOSED:** **Drift** (`drift`, `drift_v2`, program `dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH`) is strictly excluded across lending, flash-loan, and DEX legs due to the `$285M` exploit.
    - **Lending Liquidations (`lending_liq_scanner.mjs`):** Kamino Lend (`klend`), MarginFi V2 (`marginfi`), and Save / ex-Solend (`save`) — atomic flash-borrow -> liquidate unhealthy obligation (`LTV >= liqThreshold`) -> swap seized collateral -> flash-repay inside a single v0 transaction + ALT.
-   - **Sanctum LST + CLMM Flash Arb (`lst_clmm_scanner.mjs`):** `JitoSOL`, `mSOL`, `bSOL`, `INF`, `dSOL` instant-unstake / mint rate via Sanctum Infinity vs Orca Whirlpool (`orca_whirlpool`), Raydium CLMM (`raydium_clmm`), Meteora DLMM (`meteora_dlmm`), and Phoenix (`phoenix`).
+   - **Sanctum LST + CLMM Flash Arb (`lst_clmm_scanner.mjs`):** `JitoSOL`, `mSOL`, `bSOL`, `INF` instant-unstake / mint rate via Sanctum Infinity vs Orca Whirlpool (`orca_whirlpool`), Raydium CLMM (`raydium_clmm`), Meteora DLMM (`meteora_dlmm`), and Phoenix (`phoenix`).
+   - **dSOL is refused (Hard Line 5).** Drift's staked SOL stays in the `SUPPORTED_LSTS` catalog so its mint is recognised, but the scanner rejects it as `BLOCKED_PROTOCOL_DRIFT` by symbol (trimmed, any case) and by mint (`Dso1bDeDjCQxTrWHqUUi63oBvV7Mdm6WaobLbQ7gnPQ`) in `lstSymbol` / `lstMint` / `mint` / `inputMint` / `outputMint`, the same predicate the snapshot writer and the producer use. A dSOL entry in `SOL_JITO_OPPORTUNITY_FILE` is never executable.
 
 3. **Real Kamino Flash Fees — Ceiling Rounded, `0 bp` Strictly MarginFi V2 (both scanners)**
    - A Kamino (`klend`) flash loan pays the reserve's own `flashLoanFeeSf`, a `u64` fixed-point fraction with 60 fractional bits (`fee_rate = flashLoanFeeSf / 2^60`). Decoding the reserve account is the caller's job; the scanners take the decoded `kaminoReserve: { flashLoanFeeSf, referralFeeBps, lendingMarket }`.
@@ -110,6 +111,37 @@ New-Item -ItemType File -Force state/paper/sol_jito_bot/HALT | Out-Null
 # Clear HALT kill-switch
 Remove-Item -Force state/paper/sol_jito_bot/HALT
 ```
+
+## Deploying this folder (operator checklist)
+
+- **Not self-contained yet.** The runner imports three files from the sibling `keepers_evm/` folder: `soak_metrics.mjs`, `bundle_order_guard.mjs` and (through it) `evm_live_signer.mjs`. Copy `sol_jito_bot/` **and** those three files at the same relative paths (or the whole repo, as `deploy/Dockerfile` does); the folder alone exits with `ERR_MODULE_NOT_FOUND`. `rust/apex-napi/` is optional (the exact BigInt twins decide without it).
+- **State lives outside the folder by default:** `../state/paper/sol_jito_bot/` (status, events, breaker, `live_journal/`, risk ledger, `HALT`), the signer lock in `../state/paper/`, and `GLOBAL_HALT` in `../state/paper/`. Set `SOL_JITO_STATE_DIR` (or `--state-dir`) to move the bot's own files; a `GLOBAL_HALT` next to that directory is honoured too.
+- **Dry run before arming:** `node sol_jito_runner.mjs --sample` (offline), then `node sol_jito_runner.mjs --once` with `SOL_JITO_LIVE_ARMED=0` and your RPC (read-only, 0 broadcasts). There is no armed preflight-only mode: `SOL_JITO_LIVE_ARMED=1 node sol_jito_runner.mjs --once` runs the preflight (exit 2 with every problem listed, nothing signed) and, when it passes, ONE real live cycle. Run it only once the owner has armed.
+- **Profit accrues as WSOL, costs are paid in SOL.** Every landed bundle pays its tip and fee from the operator's SOL and leaves the profit in the operator's WSOL token account; nothing unwraps it. Top up or unwrap by hand before the balance reaches `SOL_JITO_MIN_SOL_BALANCE_LAMPORTS`, or submissions stop with `GAS_BELOW_FLOOR`.
+- **Liquidations are scanner-only.** No KLend / MarginFi / Save liquidation encoder ships: an armed cycle skips those candidates with `EXECUTION_UNRESOLVED: NO_VERIFIED_ENCODER`. Only the LST round trip (Jupiter legs inside a KLend WSOL flash loan) or an upstream `execution` block executes.
+
+### Environment read by the code but not in `env.example`
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SOL_JITO_STATE_DIR` | `../state/paper/sol_jito_bot` | State directory (`--state-dir` wins). |
+| `SOL_RPC_URLS` | unset | Extra comma-separated RPC URLs after the primary and fallback. |
+| `SOL_JITO_BLOCK_ENGINE_URLS` | unset | Explicit https Block Engine URLs, in addition to the region names. |
+| `SOL_JITO_DAILY_LOSS_LAMPORTS` | `500000000` | Realized loss per UTC day that writes the durable `SOL_LIVE_LOSS_LATCH`. |
+| `SOL_JITO_ROLLING_LOSS_LAMPORTS` | `1000000000` | Realized loss over a rolling 24 h that writes the same latch. |
+| `SOL_JITO_MAX_CONSECUTIVE_LOSSES` | `5` | Consecutive losing or failed on-chain bundles before the latch. |
+| `SOL_JITO_MAX_TIP_LAMPORTS` | unset (hard ceiling 5 SOL) | Absolute Jito tip cap per bundle. Set it: the default ceiling is ten times the default SOL floor. |
+| `SOL_JITO_MAX_SIM_SLOT_LAG` | `2` | Slots the simulation may run past the pre-state read. |
+| `SOL_JITO_MAX_CANDIDATES_PER_CYCLE` | `5` | Ranked candidates one armed cycle may try (1 to 16). |
+| `SOL_JITO_LST_SLIPPAGE_BPS` | `8` | Per-leg slippage the scanner and producer price with (also the live legs unless `SOL_JITO_LIVE_SLIPPAGE_BPS` is set). |
+| `SOL_JITO_PRODUCER_MIN_BORROW_LAMPORTS` / `_MAX_` / `_BORROW_STEP_` | 1 SOL / 50 SOL / 0.01 SOL | Flash-borrow search range and grid of the producer. |
+| `SOL_JITO_SNAPSHOT_CONFIG` | unset | Config path for the `live_pool_snapshot_writer.mjs` CLI (`--config` wins). |
+| `SOL_JITO_SPEED_STACK`, `SOL_JITO_JITO_VALIDATORS` | on, empty | See the speed stack section below. |
+| `APEX_RUST_CORE=0`, `APEX_NAPI_DISABLE=1` | unset | Force the exact BigInt twins instead of the native kernels. |
+
+### Hot-path benchmark
+
+`node sol_jito_bot/test/bench/hot_path.bench.mjs [--root <other copy>]` runs offline against a fake network and prints the per-scan breaker cost, the blockhash refresh time, the journal bookkeeping per submit and the ordered request trace of one armed LST cycle.
 
 ## Speed stack (zero hot-path RTT, still disarmed)
 

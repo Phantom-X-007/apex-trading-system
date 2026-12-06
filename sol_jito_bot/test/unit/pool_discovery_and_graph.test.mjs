@@ -1240,8 +1240,8 @@ test("runScanOnce --live-catalog stays disarmed + read-only, reports pools/graph
     assert.equal("liveCatalog" in res.status, false);
     assert.equal(netCalls, 0);
     assert.equal(res.status.engines.lendingLiquidations.executableCount, 3);
-    assert.equal(res.status.engines.sanctumLstClmm.executableCount, 4);
-    assert.equal(res.status.dryRunGuardDecisionsCount, 7);
+    assert.equal(res.status.engines.sanctumLstClmm.executableCount, 3);
+    assert.equal(res.status.dryRunGuardDecisionsCount, 6);
     assert.equal(res.status.broadcastsAttempted, 0);
   } finally {
     fs.rmSync(sdir, { recursive: true, force: true });

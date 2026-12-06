@@ -739,8 +739,12 @@ test("SOLJITO-4 (P1-2): unread/pending/errored/malformed settlement blocks new e
   assert.equal(rt.statusFields().live.riskLedger.pendingSettlements, 1);
 
   // Risk reduction (reduceOnly: true) MUST proceed without waiting on the in-flight getTransaction!
+  // Deflake: cycle 1 drew its Jito tip account at random; when it drew `TIP` (1 in 8) this fixture was byte-identical to that
+  // transaction, signed to the same signature and was refused ALREADY_JOURNALED. A new blockhash keeps the two distinct.
+  net.state.blockhash = S.base58Encode(crypto.createHash("sha256").update("w67max-p12-bh-reduce").digest());
+  await rt.cache.refreshBlockhash();
   const reduceRes = await rt.executor.submit({ ...arbSub("p12-reduce-only-during-slow-gettx"), reduceOnly: true });
-  assert.equal(reduceRes.ok, true, "reduceOnly bypasses unread-settlement gate and runs outside settlement wait");
+  assert.equal(reduceRes.ok, true, `reduceOnly bypasses unread-settlement gate and runs outside settlement wait (${reduceRes.stage}: ${reduceRes.reason})`);
   assert.equal(typeof releaseGetTx, "function", "getTransaction was still pending while reduceOnly completed");
   // Expire the reduceOnly bundle cleanly so it doesn't add a 2nd unsettled LANDED entry
   net.state.finalizedBlockHeight = net.state.lastValidBlockHeight + 1n;

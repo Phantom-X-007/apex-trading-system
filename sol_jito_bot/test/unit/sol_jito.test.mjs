@@ -683,7 +683,7 @@ test("Kamino, MarginFi, and Save atomic flash-liquidations compute exact BigInt 
 // 6. Sanctum Infinity LST Instant-Unstake & CLMM Atomic Flash-Arb Scanner
 // =============================================================================
 
-test("Sanctum LST + CLMM scanner handles JitoSOL/mSOL/bSOL/INF/dSOL across Orca/Raydium/Meteora/Phoenix and blocks Drift", () => {
+test("Sanctum LST + CLMM scanner handles JitoSOL/mSOL/bSOL/INF across Orca/Raydium/Meteora/Phoenix and blocks Drift and its dSOL", () => {
   assert.deepEqual(Object.keys(SUPPORTED_LSTS).sort(), ["INF", "JitoSOL", "bSOL", "dSOL", "mSOL"]);
   assert.deepEqual(Object.keys(VERIFIED_CLMM_VENUES).sort(), [
     "meteora_dlmm",
@@ -701,7 +701,10 @@ test("Sanctum LST + CLMM scanner handles JitoSOL/mSOL/bSOL/INF/dSOL across Orca/
   });
 
   assert.equal(scan.scannedCount, 5);
-  assert.equal(scan.executableCount, 4);
+  // Hard Line 5: the dSOL sample (Drift's staked SOL) is refused, so 3 of the 5 samples are executable.
+  assert.equal(scan.executableCount, 3);
+  assert.equal(scan.blockedDriftCount, 1);
+  assert.equal(scan.results.find((r) => r.opportunityId === "dsol-orca-discount-005").reason, "BLOCKED_PROTOCOL_DRIFT");
   assert.ok(scan.best !== null);
   assert.equal(scan.best.lstSymbol, "JitoSOL");
   assert.equal(scan.best.direction, ARB_DIRECTIONS.DISCOUNT_UNSTAKE);
@@ -887,9 +890,9 @@ test("LST scanner: a decoded Kamino reserve fee is exact, ceiling-rounded, marke
   assert.equal(mfi.flashFeeLamports, 0n);
   assert.equal(mfi.flashFeeSource, "PROVIDER_BP_PARAM");
 
-  // The shipped sample set is unchanged by the guard.
+  // The shipped sample set is unchanged by the guard (3 executable: the dSOL sample is refused under Hard Line 5).
   const scan = scanLstClmmOpportunities(SAMPLE_LST_CLMM_OPPORTUNITIES, jito);
-  assert.equal(scan.executableCount, 4);
+  assert.equal(scan.executableCount, 3);
 });
 
 // =============================================================================
@@ -918,8 +921,8 @@ test("Unified runner executes --sample cleanly, writes atomic status/sample/even
     assert.equal(res.status.broadcastsAttempted, 0);
     assert.equal(res.status.engines.lendingLiquidations.executableCount, 3);
     assert.equal(res.status.engines.lendingLiquidations.blockedDriftCount, 1);
-    assert.equal(res.status.engines.sanctumLstClmm.executableCount, 4);
-    assert.equal(res.status.dryRunGuardDecisionsCount, 7);
+    assert.equal(res.status.engines.sanctumLstClmm.executableCount, 3);
+    assert.equal(res.status.dryRunGuardDecisionsCount, 6);
 
     // Atomic files exist and parse cleanly
     assert.equal(fs.existsSync(cfg.statusPath), true);

@@ -36,7 +36,7 @@ import { pathToFileURL } from "node:url";
 
 import { BPS, DRIFT_PROGRAM_ID, RATE_SCALE, errText, isBlockedProtocol, toStrictBigInt } from "./sol_rpc_safety.mjs";
 import { KAMINO_FLASH_LOANS_DISABLED_SF, KAMINO_FRACTION_ONE, KAMINO_MAIN_MARKET, KAMINO_U64_MAX } from "./lending_liq_scanner.mjs";
-import { SUPPORTED_LSTS, VERIFIED_CLMM_VENUES } from "./lst_clmm_scanner.mjs";
+import { DRIFT_DSOL_MINT, SUPPORTED_LSTS, VERIFIED_CLMM_VENUES, isDriftStakedSol as isDriftLst } from "./lst_clmm_scanner.mjs";
 
 export const POOL_SNAPSHOT_SCHEMA = "apex.sol_jito_bot.live_pool_snapshot.v1";
 export const SNAPSHOT_WRITER_SCHEMA = "apex.sol_jito_bot.live_pool_snapshot_writer.v1";
@@ -64,13 +64,9 @@ export const SYSVAR_CLOCK_ADDRESS = "SysvarC1ock11111111111111111111111111111111
 export const WSOL_MINT = "So11111111111111111111111111111111111111112";
 /**
  * Hard Line 5: Drift's staked SOL (dSOL) is a Drift product even though it is issued through a Sanctum SPL pool. It stays in
- * the shared scanner allowlist, but this writer refuses it by symbol and by mint.
+ * the shared LST catalog, but the scanner, this writer and the producer refuse it by symbol and by mint (one predicate).
  */
-export const DRIFT_DSOL_MINT = "Dso1bDeDjCQxTrWHqUUi63oBvV7Mdm6WaobLbQ7gnPQ";
-export function isDriftLst(symbolOrMint) {
-  const s = String(symbolOrMint ?? "").trim();
-  return s.toLowerCase() === "dsol" || s === DRIFT_DSOL_MINT;
-}
+export { DRIFT_DSOL_MINT, isDriftLst };
 
 export const VENUE_PROGRAM_IDS = Object.freeze({
   orca_whirlpool: ORCA_WHIRLPOOL_PROGRAM_ID,

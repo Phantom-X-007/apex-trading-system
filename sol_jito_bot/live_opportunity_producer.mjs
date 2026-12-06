@@ -331,8 +331,8 @@ export function normalizePoolSnapshot(doc) {
         continue;
       }
       poolKeys.add(`${venue}/${poolTag}`);
-      const kind = PRODUCIBLE_VENUE_KINDS[venue];
-      if (!kind || !VERIFIED_CLMM_VENUES[venue]) {
+      const kind = Object.hasOwn(PRODUCIBLE_VENUE_KINDS, venue) ? PRODUCIBLE_VENUE_KINDS[venue] : null;
+      if (!kind || !Object.hasOwn(VERIFIED_CLMM_VENUES, venue)) {
         rejections.push({ reason: "UNPRODUCIBLE_VENUE", where });
         continue;
       }
@@ -721,8 +721,8 @@ export function normalizeCrossPools(raw) {
       continue;
     }
     seen.add(address);
-    const kind = PRODUCIBLE_VENUE_KINDS[venue];
-    if (!kind || !VERIFIED_CLMM_VENUES[venue]) {
+    const kind = Object.hasOwn(PRODUCIBLE_VENUE_KINDS, venue) ? PRODUCIBLE_VENUE_KINDS[venue] : null;
+    if (!kind || !Object.hasOwn(VERIFIED_CLMM_VENUES, venue)) {
       rejections.push({ reason: "UNPRODUCIBLE_VENUE", where });
       continue;
     }

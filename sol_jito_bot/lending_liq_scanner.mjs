@@ -250,7 +250,8 @@ export function evaluateLendingLiquidation(obligation, jitoConfig = {}) {
   }
 
   // 2. Strict allowlist verification for lending protocol, flash provider, and unwind DEX
-  const protoMeta = VERIFIED_LENDING_PROTOCOLS[protocolKey];
+  // Own keys only: a prototype name ("constructor", "__proto__") must never pass as a verified lending protocol.
+  const protoMeta = Object.hasOwn(VERIFIED_LENDING_PROTOCOLS, protocolKey) ? VERIFIED_LENDING_PROTOCOLS[protocolKey] : null;
   if (!protoMeta) {
     return reject(
       "UNVERIFIED_LENDING_PROTOCOL",

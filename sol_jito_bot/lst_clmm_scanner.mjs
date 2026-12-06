@@ -2,7 +2,7 @@
  * APEX Wave 19-A — Sanctum Infinity / LST Instant-Unstake & CLMM Atomic Flash-Arb Evaluator.
  *
  * Supported LSTs ONLY:
- *   - JitoSOL, mSOL, bSOL, INF, dSOL
+ *   - JitoSOL, mSOL, bSOL, INF (dSOL is catalogued but refused: it is Drift's, Hard Line 5)
  *
  * Verified Spot / CLMM / DLMM / CLOB Venues ONLY:
  *   - Orca Whirlpool (`orca_whirlpool`)
@@ -86,6 +86,17 @@ export const SUPPORTED_LSTS = Object.freeze({
     decimals: 9,
   }),
 });
+
+/**
+ * Hard Line 5: Drift's staked SOL (dSOL) is a Drift product even though a Sanctum SPL pool issues it. Its metadata stays in
+ * `SUPPORTED_LSTS` so the read-only catalog can recognise the mint, but it is never tradable: `evaluateLstClmmArb` refuses it
+ * (`BLOCKED_PROTOCOL_DRIFT`) by canonical symbol (trimmed, case-insensitive) and by mint, in every identity field.
+ */
+export const DRIFT_DSOL_MINT = SUPPORTED_LSTS.dSOL.mint;
+export function isDriftStakedSol(symbolOrMint) {
+  const s = String(symbolOrMint ?? "").trim();
+  return s.toLowerCase() === "dsol" || s === DRIFT_DSOL_MINT;
+}
 
 export const VERIFIED_CLMM_VENUES = Object.freeze({
   orca_whirlpool: Object.freeze({
@@ -211,15 +222,26 @@ export function evaluateLstClmmArb(opportunity, jitoConfig = {}) {
     }
   }
 
+  // 1b. Hard Line 5: Drift's dSOL is refused by canonical symbol and by mint, whichever identity field names it.
+  for (const field of ["lstSymbol", "lstMint", "mint", "inputMint", "outputMint"]) {
+    if (isDriftStakedSol(opportunity?.[field])) {
+      return reject("BLOCKED_PROTOCOL_DRIFT", `Rejected fail-closed: Drift's dSOL (Hard Line 5) named in ${field}`, {
+        blocked: true,
+        blockedField: field,
+      });
+    }
+  }
+
   // 2. Strict allowlist verification for LST, CLMM venue, flash provider, and Sanctum venue
-  const lstMeta = SUPPORTED_LSTS[lstSymbol];
-  if (!lstMeta) {
+  const lstMeta = Object.hasOwn(SUPPORTED_LSTS, lstSymbol) ? SUPPORTED_LSTS[lstSymbol] : null;
+  if (!lstMeta || isDriftStakedSol(lstMeta.symbol) || isDriftStakedSol(lstMeta.mint)) {
     return reject(
       "UNSUPPORTED_LST",
-      `LST '${lstSymbol}' is not in verified allowlist (JitoSOL, mSOL, bSOL, INF, dSOL)`,
+      `LST '${lstSymbol}' is not in verified allowlist (JitoSOL, mSOL, bSOL, INF)`,
     );
   }
-  const dexMeta = VERIFIED_CLMM_VENUES[dexVenue];
+  // Own keys only: `VERIFIED_CLMM_VENUES["constructor"]` is truthy on a plain object lookup and would pass as a verified venue.
+  const dexMeta = Object.hasOwn(VERIFIED_CLMM_VENUES, dexVenue) ? VERIFIED_CLMM_VENUES[dexVenue] : null;
   if (!dexMeta) {
     return reject(
       "UNVERIFIED_CLMM_VENUE",

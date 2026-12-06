@@ -188,6 +188,7 @@ export function createBlockhashLeaderCache({
     lastError: null,
   };
   const inflight = { blockhash: null, fees: null, leaders: null };
+  let heightInline = false; // true once getLatestBlockhash itself carried `blockHeight`
   const handles = [];
   let running = false;
 
@@ -221,8 +222,14 @@ export function createBlockhashLeaderCache({
   async function refreshBlockhash() {
     return coalesce("blockhash", async () => {
       enforceDisarmedMode(env);
-      const latest = await rpc.getLatestBlockhash(commitment);
-      const rawHeight = latest?.blockHeight ?? (typeof rpc.getBlockHeight === "function" ? await rpc.getBlockHeight(commitment) : null);
+      // One round trip, not two: the block height is requested alongside the blockhash unless this client proved it returns
+      // the height inline. Both must succeed (a failed height read still fails the refresh; the cache keeps its last value).
+      const heightRead = !heightInline && typeof rpc.getBlockHeight === "function" ? rpc.getBlockHeight(commitment) : null;
+      const [latest, separateHeight] = await Promise.all([rpc.getLatestBlockhash(commitment), heightRead]);
+      heightInline = latest?.blockHeight !== undefined && latest?.blockHeight !== null;
+      let rawHeight = heightInline ? latest.blockHeight : separateHeight;
+      // The inline height just disappeared and no parallel read was started: read it now (the pre-W68 sequential path).
+      if (!heightInline && heightRead === null && typeof rpc.getBlockHeight === "function") rawHeight = await rpc.getBlockHeight(commitment);
       if (rawHeight !== null) {
         const height = toStrictBigInt(rawHeight, "currentBlockHeight", { min: 0n });
         if (state.currentBlockHeight === null || height > state.currentBlockHeight) state.currentBlockHeight = height;
