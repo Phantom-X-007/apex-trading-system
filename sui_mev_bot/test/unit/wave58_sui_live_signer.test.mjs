@@ -1,6 +1,6 @@
-// Wave 58 PR-B7 (lane-b) — Sui live Ed25519 PTB signer, exact BCS TransactionData, Shio auction route, exclusive signer
+// Wave 58 PR-B7 (lane-b) — Sui live Ed25519 PTB signer, exact BCS TransactionData, exclusive signer
 // lock, durable pre-send journal and the registry-driven live candidate producer.
-// Fully offline: every GraphQL / Shio interaction is a local mock and nothing is ever broadcast.
+// Fully offline: every RPC interaction is a local mock and nothing is ever broadcast.
 import assert from 'node:assert/strict';
 import { createHash, createPublicKey, randomBytes, verify as cryptoVerify } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
@@ -18,9 +18,9 @@ import {
   fromBase58, objectDigest, option, string, suiAddress, toBase58, u128, u16, u256, u32, u64, u8, uleb128, vector,
 } from '../../sui_bcs_ptb.mjs';
 import {
-  LIVE_BROADCAST_CAPABLE, MAX_BALANCE_CACHE_TTL_MS, SHIO_EXECUTE_AUCTION_METHOD, acquireSuiSignerLock, buildFrozenPtbExecutionRequest,
-  checkHaltFiles, createLiveSuiSigner, createPtbSubmissionSeam, createShioClient, createSuiGasTelemetry, durableAtomicWrite,
-  enforceLiveArmingPreflight, suiSignerLockPath, validateShioEndpoint, verifySignablePtb,
+  LIVE_BROADCAST_CAPABLE, MAX_BALANCE_CACHE_TTL_MS, acquireSuiSignerLock, buildFrozenPtbExecutionRequest,
+  checkHaltFiles, createLiveSuiSigner, createPtbSubmissionSeam, createSuiGasTelemetry, durableAtomicWrite,
+  enforceLiveArmingPreflight, suiSignerLockPath, verifySignablePtb,
 } from '../../ptb_signer_seam.mjs';
 import {
   MAINNET_GENESIS_DIGEST_BASE58, MAINNET_GENESIS_DIGEST_HEX, createSuiStreamingTransport, makeSuiGraphqlClient, makeSuiRpc,
@@ -404,14 +404,9 @@ test('disarmed by default: static posture false, preflight dry-runs "0"/unset an
   refused(armedEnv({ APEX_SUI_RPC_URL: 'https://user:s3cret@rpc.example.com/graphql' }), /RPC_URL_CREDENTIALS_IN_URL/);
   refused(armedEnv({ APEX_SUI_RPC_URL: 'https://private-fullnode.example.com' }), /GRAPHQL_EXECUTION_ENDPOINT_REQUIRED/);
   assert.equal(enforceLiveArmingPreflight(armedEnv({ APEX_SUI_RPC_URL: 'https://private-fullnode.example.com', APEX_SUI_ALLOW_LEGACY_JSONRPC: '1' })).armed, true);
-  refused(armedEnv({ APEX_SUI_SHIO_ENDPOINT: 'http://rpc.getshio.com' }), /SHIO_ENDPOINT_HTTP_NOT_LOOPBACK/);
-  refused(armedEnv({ APEX_SUI_SHIO_ENDPOINT: 'https://rpc.getshio.com/?key=s3cret' }), /SHIO_ENDPOINT_QUERY_NOT_ALLOWED/);
   refused(armedEnv({ SUI_MEV_REGISTRY_FILE: '' }), /CANDIDATE_SOURCE_REQUIRED/);
   refused(armedEnv({ SUI_MEV_REGISTRY_FILE: '', SUI_MEV_CANDIDATES_FILE: '/feed.json' }), /PACKAGE_ALLOWLIST_REQUIRED/);
   refused(armedEnv({ SUI_MEV_ALLOWED_PACKAGES: '0x2' }), /INVALID_PACKAGE_ALLOWLIST/);
-  assert.equal(validateShioEndpoint('https://rpc.getshio.com').ok, true);
-  assert.equal(validateShioEndpoint('https://u:p@rpc.getshio.com').reason, 'CREDENTIALS_IN_URL');
-  assert.equal(validateShioEndpoint('https://rpc.getshio.com/#frag').reason, 'HASH_NOT_ALLOWED');
 });
 
 const GAS = { computationCost: '1000', storageCost: '2000', storageRebate: '500', nonRefundableStorageFee: '0' };
@@ -473,7 +468,7 @@ function effectsFor(b64, { status = 'success' } = {}) {
 }
 
 function signerFixture(t, {
-  simulate = null, execute = null, lookup = null, gasBalance = 6_000_000_000n, gasAt = NOW, shio = null, probes = undefined, allowedPackages = [DEEPBOOK_PKG, CETUS_PKG, HAEDAL_PKG],
+  simulate = null, execute = null, lookup = null, gasBalance = 6_000_000_000n, gasAt = NOW, probes = undefined, allowedPackages = [DEEPBOOK_PKG, CETUS_PKG, HAEDAL_PKG],
 } = {}) {
   const dir = temp(t);
   const keypair = operatorKeypair();
@@ -499,7 +494,7 @@ function signerFixture(t, {
   };
   const haltFiles = [join(dir, 'GLOBAL_HALT'), join(dir, 'state', 'HALT')];
   const signer = createLiveSuiSigner({
-    config, rpc, keypair, gasTelemetry, haltFiles, signerLockDir: join(dir, 'locks'), allowedPackages, shio, env: {}, now: () => NOW, sleep: async () => {},
+    config, rpc, keypair, gasTelemetry, haltFiles, signerLockDir: join(dir, 'locks'), allowedPackages, env: {}, now: () => NOW,
     ...(probes ? { probes } : {}),
   });
   t.after(() => signer.close());
@@ -631,52 +626,6 @@ test('signAndExecute: never without prepare, re-checks HALT before signing, ambi
   const lookup = signerFixture(t, { lookup: () => null });
   assert.deepEqual(await lookup.signer.reconcilePending('f', { txDigest: p3.txDigest }), { status: 'not_found', digest: p3.txDigest });
   assert.equal((await lookup.signer.reconcilePending('f', {})).status, 'unknown');
-});
-
-test('Shio route: shio_executeAuction with the signed bytes, chain poll, then the identical bytes direct if not landed', async (t) => {
-  const request = frozenRequest();
-  const shioCalls = [];
-  let landed = null;
-  const shioOk = { origin: 'https://shio.test', executeAuction: async (tx, sig) => { shioCalls.push([tx, sig]); landed = effectsFor(tx); return { accepted: true, reason: null }; } };
-  let polls = 0;
-  const viaShio = signerFixture(t, { shio: shioOk, lookup: () => (++polls >= 2 ? landed : null) });
-  const prepared = await viaShio.signer.prepare(request);
-  const outcome = await viaShio.signer.signAndExecute(request, prepared);
-  assert.deepEqual([outcome.status, outcome.via, outcome.digest], ['success', 'shio_auction', prepared.txDigest]);
-  assert.equal(viaShio.calls.execute.length, 0, 'landed through the Shio soft bundle: no direct submission');
-  assert.equal(shioCalls[0][0], prepared.txBytesB64);
-  assert.equal(verifySuiTransactionSignature(shioCalls[0][0], shioCalls[0][1], { expectedAddress: OPERATOR }), true);
-
-  const fallback = signerFixture(t, { shio: { executeAuction: async () => ({ accepted: true, reason: null }) } });
-  const p2 = await fallback.signer.prepare(request);
-  const out2 = await fallback.signer.signAndExecute(request, p2);
-  assert.deepEqual([out2.status, out2.via], ['success', 'graphql_execute_after_shio_window']);
-  assert.equal(fallback.calls.lookup.length, 5, 'bounded poll window (500 ms / 100 ms)');
-  assert.equal(fallback.calls.execute[0].b64, p2.txBytesB64, 'identical signed bytes, same digest');
-
-  const shioDown = signerFixture(t, { shio: { executeAuction: async () => ({ accepted: false, reason: 'SHIO_HTTP_ERROR' }) } });
-  const p3 = await shioDown.signer.prepare(request);
-  assert.equal((await shioDown.signer.signAndExecute(request, p3)).via, 'graphql_execute_after_shio_error');
-  assert.equal(shioDown.calls.lookup.length, 0);
-});
-
-test('Shio JSON-RPC client posts shio_executeAuction([tx, sig]) and never echoes provider replies', async () => {
-  const seen = [];
-  const reply = { ok: true, json: async () => ({ jsonrpc: '2.0', id: 1, result: 'queued' }) };
-  const client = createShioClient({ endpoint: 'https://shio.test', fetch: async (url, init) => { seen.push({ url, body: JSON.parse(init.body), init }); return reply; } });
-  const tx = Buffer.from('00aa', 'hex').toString('base64');
-  const sig = Buffer.alloc(97, 1).toString('base64');
-  assert.deepEqual(await client.executeAuction(tx, sig), { accepted: true, reason: null });
-  assert.equal(seen[0].body.method, SHIO_EXECUTE_AUCTION_METHOD);
-  assert.deepEqual(seen[0].body.params, [tx, sig]);
-  assert.equal(seen[0].init.redirect, 'error');
-  const rpcError = createShioClient({ endpoint: 'https://shio.test', fetch: async () => ({ ok: true, json: async () => ({ error: { message: 'bid rejected token=abc' } }) }) });
-  assert.deepEqual(await rpcError.executeAuction(tx, sig), { accepted: false, reason: 'SHIO_RPC_ERROR' });
-  const http = createShioClient({ endpoint: 'https://shio.test', fetch: async () => ({ ok: false, status: 503 }) });
-  assert.deepEqual(await http.executeAuction(tx, sig), { accepted: false, reason: 'SHIO_HTTP_ERROR' });
-  const thrown = createShioClient({ endpoint: 'https://shio.test', fetch: async () => { throw new Error('https://shio.test/secret'); } });
-  assert.deepEqual(await thrown.executeAuction(tx, sig), { accepted: false, reason: 'SHIO_TRANSPORT_ERROR' });
-  assert.throws(() => createShioClient({ endpoint: 'https://user:s3cret@shio.test' }), (err) => !err.message.includes('s3cret') && /CREDENTIALS_IN_URL/.test(err.message));
 });
 
 test('live signer construction fails closed: disarmed config, key/operator mismatch, shared treasury, empty or framework allowlist, held lock', (t) => {
@@ -1049,7 +998,7 @@ test('producer reads live pool / LST / lending state, resolves shared versions f
 });
 
 // =================================================================================================================
-// 8. End to end: producer -> simulation -> durable pre-send journal -> sign -> Shio / GraphQL -> settle, via the CLI
+// 8. End to end: producer -> simulation -> durable pre-send journal -> sign -> GraphQL -> settle, via the CLI
 // =================================================================================================================
 
 function makeChainMock({ objects = chainObjects(), stateDir = null, executeFails = false, lookupLanded = true, balance = '6000000000' } = {}) {
@@ -1078,12 +1027,8 @@ function makeChainMock({ objects = chainObjects(), stateDir = null, executeFails
       objectChanges: { pageInfo: { hasNextPage: false }, nodes: [] },
     };
   };
-  const fetch = async (url, init) => {
+  const fetch = async (_url, init) => {
     const body = JSON.parse(init.body);
-    if (new URL(url).host === 'shio.test') {
-      calls.push({ kind: 'shio', body });
-      return { ok: true, json: async () => ({ jsonrpc: '2.0', id: body.id, result: 'accepted' }) };
-    }
     const op = /^(?:query|mutation)\s+(\w+)/.exec(body.query)?.[1];
     calls.push({ kind: 'gql', op, variables: body.variables });
     switch (op) {
@@ -1131,7 +1076,7 @@ function makeChainMock({ objects = chainObjects(), stateDir = null, executeFails
   return { fetch, calls, landed, pendingAtExecute, get lastExecuted() { return lastExecuted; }, ops: (name) => calls.filter((c) => c.op === name) };
 }
 
-function cliFixture(t, { shio = true, registry = registryDoc() } = {}) {
+function cliFixture(t, { registry = registryDoc() } = {}) {
   const dir = temp(t, 'sui-b7-cli-');
   const stateDir = join(dir, 'state', 'paper', 'sui_mev_bot');
   const registryFile = join(dir, 'routes.json');
@@ -1146,7 +1091,6 @@ function cliFixture(t, { shio = true, registry = registryDoc() } = {}) {
     SUI_MEV_SIGNER_LOCK_DIR: join(dir, 'locks'),
     SUI_MEV_REGISTRY_FILE: registryFile,
     SUI_MEV_MAX_GAS_BUDGET_MIST: '5000000',
-    ...(shio ? { APEX_SUI_SHIO_ENDPOINT: 'https://shio.test' } : {}),
   };
   return { dir, stateDir, env, haltFiles: [join(dir, 'state', 'paper', 'GLOBAL_HALT'), join(stateDir, 'HALT')] };
 }
@@ -1160,7 +1104,6 @@ async function runArmedOnce(fx, mock, extraDeps = {}) {
     fetch: mock.fetch,
     now: () => NOW,
     haltFiles: fx.haltFiles,
-    sleep: async () => {},
     stdout: (line) => out.push(line),
     stderr: (line) => err.push(line),
     ...extraDeps,
@@ -1168,7 +1111,7 @@ async function runArmedOnce(fx, mock, extraDeps = {}) {
   return { code, report: out.length ? JSON.parse(out.join('').trim()) : null, stderr: err.join('') };
 }
 
-test('E2E armed: producer builds the PTB from mocked GraphQL state, journals the pre-send digest, signs, Shio then GraphQL, settles', async (t) => {
+test('E2E armed: producer builds the PTB from mocked GraphQL state, journals the pre-send digest, signs, direct GraphQL, settles', async (t) => {
   const fx = cliFixture(t);
   const mock = makeChainMock({ stateDir: fx.stateDir, lookupLanded: false });
   const { code, report, stderr } = await runArmedOnce(fx, mock);
@@ -1183,21 +1126,17 @@ test('E2E armed: producer builds the PTB from mocked GraphQL state, journals the
   assert.equal(mock.ops('ApexMultiGetObjects').length, 1);
   assert.equal(mock.ops('ApexSimulateExactTransaction').length, 1, 'exact dry run of the bytes that get signed');
 
-  const shioCalls = mock.calls.filter((c) => c.kind === 'shio');
-  assert.equal(shioCalls.length, 1);
-  assert.equal(shioCalls[0].body.method, 'shio_executeAuction');
-  const [shioTx, shioSig] = shioCalls[0].body.params;
-  assert.equal(verifySuiTransactionSignature(shioTx, shioSig, { expectedAddress: OPERATOR }), true);
-  assert.equal(mock.ops('ApexTransactionEffects').length, 5, 'auction window polled, not landed');
+  assert.equal(mock.ops('ApexTransactionEffects').length, 0);
   const executes = mock.ops('ApexExecuteTransaction');
   assert.equal(executes.length, 1);
-  assert.equal(executes[0].variables.transactionDataBcs, shioTx, 'identical signed bytes after the auction window');
-  const txDigest = suiTransactionDigest(Buffer.from(shioTx, 'base64'));
+  const { transactionDataBcs, signatures } = executes[0].variables;
+  assert.equal(verifySuiTransactionSignature(transactionDataBcs, signatures[0], { expectedAddress: OPERATOR }), true);
+  const txDigest = suiTransactionDigest(Buffer.from(transactionDataBcs, 'base64'));
   assert.equal(mock.pendingAtExecute[0].txDigest, txDigest, 'durable pre-send journal existed BEFORE the broadcast');
   assert.equal(mock.pendingAtExecute[0].phase, 'PRESEND_SIGNING');
   assert.equal(report.lastSubmission.txDigest, txDigest);
-  assert.equal(report.lastSubmission.via, 'graphql_execute_after_shio_window');
-  const tx = decodeTransactionData(shioTx);
+  assert.equal(report.lastSubmission.via, 'graphql_execute');
+  const tx = decodeTransactionData(transactionDataBcs);
   assert.equal(tx.sender, OPERATOR);
   assert.deepEqual(tx.expiration, { epoch: '700' });
   assert.ok(tx.kind.commands.some((c) => c.kind === 'MoveCall' && c.target === `${DEEPBOOK_PKG}::pool::borrow_flashloan_base`));
@@ -1216,34 +1155,8 @@ test('E2E armed: producer builds the PTB from mocked GraphQL state, journals the
   }
 });
 
-test('E2E armed: a Shio soft bundle that lands inside the auction window is never re-submitted directly', async (t) => {
-  const fx = cliFixture(t);
-  const mock = makeChainMock({ stateDir: fx.stateDir });
-  const original = mock.fetch;
-  let submitted = null;
-  const fetch = async (url, init) => {
-    const body = JSON.parse(init.body);
-    if (new URL(url).host === 'shio.test') submitted = body.params[0];
-    if (body.query?.includes('ApexTransactionEffects') && submitted) {
-      const b64 = submitted;
-      const coin = decodeTransactionData(b64).gasData.payment[0];
-      return gqlReply({ transactionEffects: {
-        digest: suiTransactionDigest(Buffer.from(b64, 'base64')), status: 'SUCCESS', executionError: null, checkpoint: { sequenceNumber: 901 },
-        gasEffects: { gasObject: { address: coin.objectId, version: 9_000, digest: digestOf(12) }, gasSummary: { computationCost: 1000, storageCost: 2000, storageRebate: 500, nonRefundableStorageFee: 0 } },
-        objectChanges: { pageInfo: { hasNextPage: false }, nodes: [] },
-      } });
-    }
-    return original(url, init);
-  };
-  const { code, report } = await runArmedOnce(fx, { ...mock, fetch }, { rpc: createSuiStreamingTransport({ urls: ['https://sui-gql.test/graphql'], fetch, now: () => NOW, simulationGasBudgetMist: 5_000_000n }), fetch });
-  assert.equal(code, 0);
-  assert.equal(report.reason, 'SUBMISSION_CONFIRMED');
-  assert.equal(report.lastSubmission.via, 'shio_auction');
-  assert.equal(mock.ops('ApexExecuteTransaction').length, 0);
-});
-
 test('E2E: ambiguous broadcast keeps the journal; restart reconciles by the journaled digest with zero re-sends', async (t) => {
-  const fx = cliFixture(t, { shio: false });
+  const fx = cliFixture(t);
   const mock = makeChainMock({ stateDir: fx.stateDir, executeFails: true, lookupLanded: false });
   const first = await runArmedOnce(fx, mock);
   assert.equal(first.report.reason, 'SUBMISSION_RECONCILIATION_REQUIRED');
@@ -1313,7 +1226,6 @@ test('E2E disarmed: full producer scan + simulation + paper telemetry with zero 
   assert.equal(mock.ops('ApexSimulateTransaction').length, 3);
   assert.equal(mock.ops('ApexSimulateExactTransaction').length, 0);
   assert.equal(mock.ops('ApexExecuteTransaction').length, 0);
-  assert.equal(mock.calls.filter((c) => c.kind === 'shio').length, 0);
   assert.equal(existsSync(join(fx.dir, 'locks')), false, 'disarmed never takes the signer lock');
   assert.equal(existsSync(join(fx.stateDir, 'submission_pending')), false);
 });
@@ -1498,7 +1410,7 @@ test('reconciliation ticks refresh operator SUI balance to prevent armed fleet_s
 
 test('Wave-2 sim passes 1 real gas coin, empty-payment clamps phantom coin-smash storageRebate, and gross gas > budget is rejected', async (t) => {
   // (a) Wave-2 simulation passes 1 real gas coin ref in gasData.payment when pool is loaded.
-  const fx = cliFixture(t, { shio: false });
+  const fx = cliFixture(t);
   const mock = makeChainMock({ stateDir: fx.stateDir });
   const res = await runArmedOnce(fx, mock);
   assert.equal(res.code, 0);
