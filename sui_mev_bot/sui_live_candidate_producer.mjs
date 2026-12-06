@@ -21,6 +21,8 @@
 import { lstatSync, readFileSync } from 'node:fs';
 
 import { FRAMEWORK_CALL_ALLOWLIST } from './ptb_signer_seam.mjs';
+import { normalizeFlashloanSource, waterFillSuiFlashloan } from './sui_flashloan_optimizer.mjs';
+import { SUPPORTED_CLMM_VENUES, decodeClmmPoolSnapshot, decodeFlashloanLenderSnapshot } from './sui_pool_snapshot_decoder.mjs';
 import {
   normalizeSuiAddress, parseTypeTag, sameTypeTag, u128, u16, u256, u32, u8,
 } from './sui_bcs_ptb.mjs';
@@ -198,6 +200,107 @@ function normalizeOperand(raw, label, ctx) {
   return { num: normalizeField(operand, label, ctx), den: { value: '1' } };
 }
 
+// -----------------------------------------------------------------------------------------------------------------
+// W68 sizing model: the route's exact quote legs + its lender ladder, read from live object state every tick
+// -----------------------------------------------------------------------------------------------------------------
+
+const SIZING_LEG_KINDS = 'cpmm, linear or clmm';
+
+function normalizeLenderCall(raw, label, tokens, ctx) {
+  const step = plainObject(raw, label);
+  const target = moveTarget(step.target, `${label}.target`, ctx.packages);
+  const typeArgs = step.typeArgs ?? [];
+  if (!Array.isArray(typeArgs) || typeArgs.length > MAX_TYPE_ARGS) bad(`${label}.typeArgs is invalid`);
+  if (!Array.isArray(step.args) || step.args.length > MAX_ARGS) bad(`${label}.args is invalid`);
+  const seen = new Set();
+  const args = step.args.map((arg, i) => {
+    const where = `${label}.args[${i}]`;
+    if (typeof arg === 'string') {
+      if (!tokens.includes(arg) || seen.has(arg)) bad(`${where} is not one of ${tokens.join(', ')} (each once)`);
+      seen.add(arg);
+      return arg;
+    }
+    const spec = plainObject(arg, where);
+    if (Object.hasOwn(spec, 'object')) {
+      const objectId = address(spec.object, `${where}.object`);
+      if (spec.mutable !== undefined && typeof spec.mutable !== 'boolean') bad(`${where}.mutable must be a boolean`);
+      ctx.objectRefs.set(objectId, { mutable: (ctx.objectRefs.get(objectId)?.mutable ?? false) || spec.mutable !== false });
+      return { object: objectId };
+    }
+    if (Object.hasOwn(spec, 'pure')) return pureArg(spec, where);
+    return bad(`${where} must be a token, { object } or { pure }`);
+  });
+  if (seen.size !== tokens.length) bad(`${label}.args must use ${tokens.join(', ')} exactly once`);
+  return { target, typeArgs: typeArgs.map((t, i) => moveType(t, `${label}.typeArgs[${i}]`)), args };
+}
+
+/**
+ * `sizing`: { legs: 2..4 exact quote legs ({ kind: "cpmm", reserveIn, reserveOut, feeBps? } | { kind: "linear",
+ * rateNum, rateDen, feeBps? } with gate-style { object, path } / { value } fields, or { kind: "clmm", object, aToB,
+ * venue? } decoded from the pool object), flashState? (object holding the flash pool's vault, default the pool),
+ * lenders?: up to 7 more lenders { source, object, state?, ... } }. A DeepBook V3 lender declares packageId?,
+ * baseType, quoteType and side; any other source declares its allowlisted borrow { target, typeArgs, args with
+ * $lender, $amount } -> (Coin<T>, Receipt) and repay { ..., args with $lender, $repayCoin, $receipt } calls. A lender
+ * without those calls, or a Cetus flash swap (no Coin + receipt pair), is kept only to be refused with a reason.
+ */
+function normalizeSizing(raw, label, ctx, flash, assetType) {
+  const sizing = plainObject(raw, `${label}.sizing`);
+  if (!Array.isArray(sizing.legs) || sizing.legs.length < 2 || sizing.legs.length > 4) bad(`${label}.sizing.legs must hold 2..4 legs`);
+  const legs = sizing.legs.map((rawLeg, i) => {
+    const where = `${label}.sizing.legs[${i}]`;
+    const leg = plainObject(rawLeg, where);
+    const feeBps = leg.feeBps === undefined ? '0' : decimal(leg.feeBps, `${where}.feeBps`, 0n, 9_999n);
+    if (leg.kind === 'cpmm' || leg.kind === 'linear') {
+      const [a, b] = leg.kind === 'cpmm' ? ['reserveIn', 'reserveOut'] : ['rateNum', 'rateDen'];
+      return { kind: leg.kind, feeBps, [a]: normalizeField(leg[a], `${where}.${a}`, ctx), [b]: normalizeField(leg[b], `${where}.${b}`, ctx) };
+    }
+    if (leg.kind !== 'clmm') bad(`${where}.kind must be ${SIZING_LEG_KINDS}`);
+    if (typeof leg.aToB !== 'boolean') bad(`${where}.aToB must be a boolean`);
+    if (leg.venue !== undefined && !SUPPORTED_CLMM_VENUES.includes(leg.venue)) bad(`${where}.venue is not a decoded CLMM venue`);
+    const object = address(leg.object, `${where}.object`);
+    ctx.gateObjectIds.add(object);
+    return { kind: 'clmm', object, aToB: leg.aToB, venue: leg.venue ?? null };
+  });
+  const flashState = sizing.flashState === undefined ? flash.poolId : address(sizing.flashState, `${label}.sizing.flashState`);
+  ctx.gateObjectIds.add(flashState);
+  const lendersRaw = sizing.lenders ?? [];
+  if (!Array.isArray(lendersRaw) || lendersRaw.length > MAX_AMOUNTS - 1) bad(`${label}.sizing.lenders must hold at most ${MAX_AMOUNTS - 1} lenders`);
+  const lenders = lendersRaw.map((rawLender, i) => {
+    const where = `${label}.sizing.lenders[${i}]`;
+    const lender = plainObject(rawLender, where);
+    let source;
+    try {
+      source = normalizeFlashloanSource(lender.source);
+    } catch {
+      bad(`${where}.source is not a lender the decoders read`);
+    }
+    const object = address(lender.object, `${where}.object`);
+    const state = lender.state === undefined ? object : address(lender.state, `${where}.state`);
+    const encodable = source === 'DEEPBOOK_V3' || (source !== 'CETUS_FLASH_SWAP' && lender.borrow !== undefined && lender.repay !== undefined);
+    if (!encodable) return { source, object, state, encoding: null };
+    if (ctx.objectRefs.has(object)) bad(`${where}.object is already used by this route`);
+    ctx.objectRefs.set(object, { mutable: true });
+    ctx.gateObjectIds.add(state);
+    if (source !== 'DEEPBOOK_V3') {
+      return {
+        source, object, state, encoding: 'call',
+        borrow: normalizeLenderCall(lender.borrow, `${where}.borrow`, ['$lender', '$amount'], ctx),
+        repay: normalizeLenderCall(lender.repay, `${where}.repay`, ['$lender', '$repayCoin', '$receipt'], ctx),
+      };
+    }
+    if (lender.side !== 'base' && lender.side !== 'quote') bad(`${where}.side must be base or quote`);
+    const baseType = moveType(lender.baseType, `${where}.baseType`);
+    const quoteType = moveType(lender.quoteType, `${where}.quoteType`);
+    if (sameTypeTag(baseType, quoteType) || !sameTypeTag(lender.side === 'base' ? baseType : quoteType, assetType)) {
+      bad(`${where} must lend the route's profit asset`);
+    }
+    const packageId = lender.packageId === undefined ? flash.packageId : address(lender.packageId, `${where}.packageId`);
+    ctx.packages.add(packageId);
+    return { source, object, state, encoding: 'deepbook_v3', side: lender.side, baseType, quoteType, packageId };
+  });
+  return Object.freeze({ legs, flashState, lenders });
+}
+
 function normalizeRoute(raw, index, seen) {
   const label = `routes[${index}]`;
   const route = plainObject(raw, label);
@@ -223,6 +326,8 @@ function normalizeRoute(raw, index, seen) {
     quoteType: moveType(flashRaw.quoteType, `${label}.flash.quoteType`),
     side: flashRaw.side,
     amounts: [...new Set(flashRaw.amounts.map((a, i) => decimal(a, `${label}.flash.amounts[${i}]`, 1n)))],
+    // Owner cap on the total borrow of a sized route (all lenders together); never raised by the sizer.
+    maxBorrow: flashRaw.maxBorrow === undefined ? null : decimal(flashRaw.maxBorrow, `${label}.flash.maxBorrow`, 1n),
   };
   if (sameTypeTag(flash.baseType, flash.quoteType)) bad(`${label}.flash base and quote types must differ`);
   ctx.packages.add(flash.packageId);
@@ -265,6 +370,8 @@ function normalizeRoute(raw, index, seen) {
   }
   if (!sameTypeTag(profitType, SUI_TYPE) && !valuation) bad(`${label}.valuation is required when the profit asset is not SUI`);
 
+  const sizing = route.sizing === undefined ? null : normalizeSizing(route.sizing, label, ctx, flash, profitType);
+
   const objectTypes = new Map();
   if (route.objectTypes !== undefined) {
     for (const [id, type] of Object.entries(plainObject(route.objectTypes, `${label}.objectTypes`))) {
@@ -294,6 +401,7 @@ function normalizeRoute(raw, index, seen) {
     plan: Object.freeze(plan),
     minProfitUnits: decimal(route.minProfitUnits, `${label}.minProfitUnits`, 1n),
     valuation,
+    sizing,
     objectTypes,
     gates: Object.freeze(gates),
     objectRefs: ctx.objectRefs,
@@ -439,16 +547,101 @@ function materializeStage(stage, inputs) {
   };
 }
 
+// A dynamic-field object (`Field { name, value }`, e.g. a DeepBook PoolInner) is read through its value.
+const stateRow = (row) => (row?.json && typeof row.json.value === 'object' && row.json.value !== null &&
+  Object.hasOwn(row.json, 'name') ? { ...row, json: row.json.value } : row);
+
+/**
+ * Sizes one registry route against this tick's object state: exact quote legs, the lender ladder decoded from chain
+ * (the flash pool first, then `sizing.lenders`), water-filled by `waterFillSuiFlashloan` with the owner's listed
+ * amounts as grid hints and `flash.maxBorrow` as the cap. Returns the loans for ONE PTB, or a refusal reason.
+ */
+function sizeRoute(route, fetched, inputs, pool) {
+  const { sizing, flash } = route;
+  const rejected = [];
+  const legs = [];
+  try {
+    for (const leg of sizing.legs) {
+      if (leg.kind === 'clmm') {
+        legs.push(decodeClmmPoolSnapshot(fetched.get(leg.object), { venue: leg.venue, aToB: leg.aToB, expectedObjectId: leg.object }));
+        continue;
+      }
+      const [a, b] = leg.kind === 'cpmm' ? ['reserveIn', 'reserveOut'] : ['rateNum', 'rateDen'];
+      const va = fieldValue(leg[a], fetched);
+      const vb = fieldValue(leg[b], fetched);
+      if (!va || !vb) return { ok: false, reason: 'SIZING_STATE_UNREADABLE', rejected };
+      legs.push({ kind: leg.kind, [a]: va, [b]: vb, feeBps: leg.feeBps });
+    }
+  } catch {
+    return { ok: false, reason: 'SIZING_STATE_UNREADABLE', rejected };
+  }
+  const ladder = [{ source: 'DEEPBOOK_V3', state: sizing.flashState, encoding: 'deepbook_v3', primary: true, side: flash.side }, ...sizing.lenders];
+  const meta = new Map();
+  const decoded = [];
+  ladder.forEach((lender, i) => {
+    const id = `lender:${i}`;
+    if (!lender.encoding) {
+      rejected.push({ lender: i, source: lender.source, reason: 'LENDER_CALL_NOT_ENCODED' });
+      return;
+    }
+    try {
+      const snapshot = decodeFlashloanLenderSnapshot(stateRow(fetched.get(lender.state)), { source: lender.source, side: lender.side ?? 'base', id });
+      if (lender.encoding === 'deepbook_v3' && snapshot.feePpm !== 0n) throw Object.assign(new Error(), { code: 'DEEPBOOK_FEE_NOT_ENCODED' });
+      decoded.push(snapshot);
+      meta.set(id, lender);
+    } catch (err) {
+      rejected.push({ lender: i, source: lender.source, reason: typeof err?.code === 'string' ? err.code : 'LENDER_STATE_UNREADABLE' });
+    }
+  });
+  if (decoded.length === 0) return { ok: false, reason: 'SIZING_NO_USABLE_LENDER', rejected };
+  let result;
+  try {
+    result = waterFillSuiFlashloan({ lenders: decoded, legs, maxBorrow: flash.maxBorrow, borrowHints: flash.amounts });
+  } catch {
+    return { ok: false, reason: 'SIZING_FAILED', rejected };
+  }
+  for (const r of result.rejectedLenders) rejected.push({ lender: Number(r.lenderId.slice(7)), source: r.source, reason: r.reason });
+  if (!result.ok) return { ok: false, reason: `SIZING_${result.reason}`, rejected };
+  const best = result.best;
+  if (best.grossProfitUnits < BigInt(route.minProfitUnits)) return { ok: false, reason: 'SIZED_PROFIT_BELOW_FLOOR', rejected };
+  const loans = best.loans.map((loan) => {
+    const lender = meta.get(loan.lenderId);
+    const amount = loan.borrowAmount.toString();
+    if (lender.primary) {
+      return { kind: 'deepbook_v3', packageId: flash.packageId, pool: { objectId: pool.objectId, initialSharedVersion: pool.initialSharedVersion, mutable: true }, baseType: flash.baseType, quoteType: flash.quoteType, side: flash.side, amount };
+    }
+    const input = inputs.get(lender.object);
+    if (lender.encoding === 'deepbook_v3') {
+      return { kind: 'deepbook_v3', packageId: lender.packageId, pool: { objectId: input.objectId, initialSharedVersion: input.initialSharedVersion, mutable: true }, baseType: lender.baseType, quoteType: lender.quoteType, side: lender.side, amount };
+    }
+    const call = (step) => ({ target: step.target, typeArgs: [...step.typeArgs], args: step.args.map((arg) => (typeof arg === 'string' ? arg : Object.hasOwn(arg, 'object') ? { ...inputs.get(arg.object) } : { ...arg })) });
+    return { kind: 'call', coinType: flash.side === 'base' ? flash.baseType : flash.quoteType, lender: { ...input }, amount, fee: loan.flashFee.toString(), borrow: call(lender.borrow), repay: call(lender.repay) };
+  });
+  return {
+    ok: true,
+    rejected,
+    amount: best.borrowAmount.toString(),
+    // One primary DeepBook loan compiles to exactly the legacy single-loan PTB.
+    loans: loans.length === 1 && meta.get(best.loans[0].lenderId).primary ? null : loans,
+    sizing: {
+      borrowAmount: best.borrowAmount.toString(),
+      expectedProfitUnits: best.grossProfitUnits.toString(),
+      flashFeeUnits: best.flashFee.toString(),
+      lenders: best.loans.map((loan) => ({ source: loan.source, amount: loan.borrowAmount.toString(), fee: loan.flashFee.toString() })),
+    },
+  };
+}
+
 /**
  * Registry-driven live candidate producer. `produce({ rpc, checkpoint, checkpointMs })` returns keeper feed entries
  * (`{ kind, routeId, plan, checkpoint, oracleMs, valuation?, sharedObjects, ownedObjects }`), at most `maxCandidates`.
  */
-export function createSuiLiveCandidateProducer({ registry, operator = null, maxCandidates = 100 } = {}) {
+export function createSuiLiveCandidateProducer({ registry, operator = null, maxCandidates = 100, sizing = true } = {}) {
   if (!registry || !Array.isArray(registry.routes)) throw new SuiRegistryError('INVALID_REGISTRY', 'a validated route registry is required');
   if (!Number.isInteger(maxCandidates) || maxCandidates < 1 || maxCandidates > 100) throw new SuiRegistryError('INVALID_REGISTRY', 'maxCandidates must be 1..100');
   const owner = operator ? normalizeSuiAddress(operator) : null;
   const sharedCache = new Map(); // objectId -> { initialSharedVersion, type } (immutable once shared)
-  let last = { ticks: 0, routes: registry.routes.length, objectsFetched: 0, candidates: 0, skipped: [] };
+  let last = { ticks: 0, routes: registry.routes.length, objectsFetched: 0, candidates: 0, sized: 0, skipped: [], lenderRejections: [] };
 
   async function produce({ rpc, checkpoint, checkpointMs } = {}) {
     if (!rpc || typeof rpc.multiGetObjects !== 'function') throw new SuiRegistryError('RPC_OBJECTS_UNSUPPORTED', 'rpc.multiGetObjects is required');
@@ -480,6 +673,8 @@ export function createSuiLiveCandidateProducer({ registry, operator = null, maxC
     }
     const entries = [];
     const skipped = [];
+    const lenderRejections = [];
+    let sizedCount = 0;
     for (const route of routes) {
       const resolved = resolveRoute(route, fetched, sharedCache, owner);
       if (!resolved.ok) {
@@ -492,7 +687,20 @@ export function createSuiLiveCandidateProducer({ registry, operator = null, maxC
         continue;
       }
       const pool = resolved.inputs.get(route.flash.poolId);
-      for (const amount of route.flash.amounts) {
+      // W68: a route with a sizing model borrows the profit-maximising size from its lender ladder (one candidate);
+      // a route without one (or with SUI_MEV_REGISTRY_SIZING=0) keeps its listed fixed amounts.
+      let sizes = route.flash.amounts.map((amount) => ({ amount, loans: null, sizing: null }));
+      if (sizing && route.sizing) {
+        const sized = sizeRoute(route, fetched, resolved.inputs, pool);
+        for (const row of sized.rejected) lenderRejections.push({ routeId: route.id, ...row });
+        if (!sized.ok) {
+          skipped.push({ routeId: route.id, reason: sized.reason });
+          continue;
+        }
+        sizedCount += 1;
+        sizes = [sized];
+      }
+      for (const { amount, loans, sizing: sizedTelemetry } of sizes) {
         if (entries.length >= maxCandidates) break;
         const plan = {
           ...(route.kind === 'lst'
@@ -516,6 +724,7 @@ export function createSuiLiveCandidateProducer({ registry, operator = null, maxC
             quoteType: route.flash.quoteType,
             side: route.flash.side,
             amount,
+            ...(loans ? { loans } : {}),
           },
           minProfitUnits: route.minProfitUnits,
         };
@@ -526,12 +735,13 @@ export function createSuiLiveCandidateProducer({ registry, operator = null, maxC
           checkpoint: String(checkpoint),
           oracleMs: checkpointMs,
           ...(route.valuation ? { valuation: { ...route.valuation } } : {}),
+          ...(sizedTelemetry ? { sizing: sizedTelemetry } : {}),
           sharedObjects: resolved.shared.map((row) => [...row]),
           ownedObjects: resolved.owned.map((row) => [...row]),
         });
       }
     }
-    last = { ticks: last.ticks + 1, routes: routes.length, objectsFetched: fetched.size, candidates: entries.length, skipped };
+    last = { ticks: last.ticks + 1, routes: routes.length, objectsFetched: fetched.size, candidates: entries.length, sized: sizedCount, skipped, lenderRejections };
     return entries;
   }
 

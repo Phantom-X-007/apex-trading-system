@@ -1915,6 +1915,86 @@ export function optimizeSuiFlashloan({
   });
 }
 
+/**
+ * Multi-lender water-filling (W68): ONE total borrow X is filled from the cheapest lender first (fee ppm, then
+ * canonical source order, then list order), each up to its live liquidity, and every part is a loan in the same
+ * PTB. X maximises exact net profit = cycle out - X - every part's fee - gas - each used lender's overhead, so the
+ * next lender takes units only while the marginal unit still pays its fee. Disabled lenders and lenders whose
+ * liquidity is below their minimum borrow are skipped with a reason. `borrowHints` (e.g. the owner's listed sizes)
+ * and the cumulative liquidity breakpoints seed the coarse grid; `maxBorrow` bounds the total.
+ */
+export function waterFillSuiFlashloan({
+  lenders, legs, minBorrow = 1n, maxBorrow = null, gasCostMist = 0n, minNetProfitMist = 1n, valuation = null,
+  borrowHints = [], allowSplit = true, requireFullFill = true, coarseGridPoints = 32, maxSearchIters = 80,
+} = {}) {
+  if (!Array.isArray(lenders) || lenders.length === 0 || lenders.length > 8) {
+    throw new SuiFlashloanOptimizerError('NO_LENDERS', 'lenders must hold 1..8 lenders');
+  }
+  const minB = toExactBigInt(minBorrow, 'minBorrow', { min: 1n });
+  const maxB = maxBorrow !== null && maxBorrow !== undefined ? toExactBigInt(maxBorrow, 'maxBorrow', { min: 1n }) : null;
+  const baseGasMist = toExactBigInt(gasCostMist, 'gasCostMist', { min: 0n });
+  const minNet = toExactBigInt(minNetProfitMist, 'minNetProfitMist', { min: 1n });
+  const rejectedLenders = [];
+  const ladder = [];
+  lenders.forEach((raw, i) => {
+    const lender = normalizeFlashloanLender(raw, i);
+    const reason = !lender.enabled ? 'LENDER_DISABLED'
+      : lender.liquidity < lender.minBorrow ? 'INSUFFICIENT_LENDER_LIQUIDITY' : null;
+    if (reason) rejectedLenders.push(Object.freeze({ lenderId: lender.id, source: lender.source, reason }));
+    else ladder.push(lender);
+  });
+  ladder.sort((a, b) => (a.feePpm !== b.feePpm ? (a.feePpm < b.feePpm ? -1 : 1)
+    : a.sourceRank - b.sourceRank || a.sourceIndex - b.sourceIndex));
+  const result = (best, reason) => Object.freeze({
+    schema: SCHEMA, liveArmed: false, liveBroadcastCapable: LIVE_BROADCAST_CAPABLE, ok: reason === null,
+    reason: reason ?? 'OPTIMAL_WATER_FILL_FOUND', best, rejectedLenders: Object.freeze(rejectedLenders),
+  });
+  const liquidity = ladder.reduce((sum, lender) => sum + lender.liquidity, 0n);
+  const hi = maxB !== null && maxB < liquidity ? maxB : liquidity;
+  const lo = ladder.length ? maxBig(minB, ladder[0].minBorrow) : minB;
+  if (ladder.length === 0 || hi < lo) return result(null, 'NO_LENDER_LIQUIDITY');
+
+  const scoreAt = (borrow) => {
+    const loans = [];
+    let left = borrow;
+    let flashFee = 0n;
+    let gas = baseGasMist;
+    for (const lender of ladder) {
+      if (left === 0n) break;
+      const part = minBig(left, lender.liquidity);
+      // A remainder below the next lender's minimum cannot be placed: this total is not fillable.
+      if (part < lender.minBorrow) return { ok: false, borrowAmount: borrow, netProfitMist: -borrow - baseGasMist - 1n };
+      const fee = computeFlashloanFee(part, lender);
+      loans.push(Object.freeze({
+        lenderId: lender.id, source: lender.source, protocol: lender.protocol, poolId: lender.poolId,
+        feePpm: lender.feePpm, borrowAmount: part, flashFee: fee, repayment: part + fee,
+      }));
+      left -= part;
+      flashFee += fee;
+      gas += lender.gasOverheadMist;
+    }
+    const cycle = quoteMultiHopCycle(legs, borrow, { allowSplit, requireFullFill });
+    const repayment = borrow + flashFee;
+    const grossProfitUnits = (cycle.ok ? cycle.amountOut : 0n) - repayment;
+    const grossProfitMist = valueUnitsInMist(grossProfitUnits, valuation);
+    return {
+      ok: cycle.ok, borrowAmount: borrow, loans: Object.freeze(loans), amountOut: cycle.ok ? cycle.amountOut : 0n,
+      flashFee, repayment, grossProfitUnits, grossProfitMist, gasCostMist: gas, netProfitMist: grossProfitMist - gas, cycle,
+    };
+  };
+  const hints = [];
+  let cumulative = 0n;
+  for (const lender of ladder) {
+    cumulative += lender.liquidity;
+    hints.push(cumulative);
+  }
+  for (const raw of borrowHints) hints.push(toExactBigInt(raw, 'borrowHint', { min: 1n }));
+  const best = optimizeBorrowOnInterval(lo, hi, scoreAt, { extraHints: hints, coarseGridPoints, maxSearchIters });
+  if (!best.ok) return result(null, 'CYCLE_INFEASIBLE');
+  if (best.netProfitMist < minNet) return result(null, 'NET_PROFIT_BELOW_MINIMUM');
+  return result(Object.freeze({ ...best, lenderCount: best.loans.length }), null);
+}
+
 // -----------------------------------------------------------------------------
 // 6. Shared-Object Congestion-Aware Gas Bidding
 // -----------------------------------------------------------------------------
