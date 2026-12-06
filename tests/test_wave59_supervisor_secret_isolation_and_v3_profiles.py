@@ -997,6 +997,9 @@ def test_compose_documents_the_v3_profiles_with_the_master_switch_pinned() -> No
     assert all(env[k] == "${%s:-0}" % k for k in armed - {"APEX_FLEET_LIVE_ARMED", "APEX_UNIVERSAL_FLEET_MASTER_ARMED"})
     assert not [k for k in env if re.search(r"KEY|SECRET|TOKEN|PASSWORD|MNEMONIC|SEED", k, re.I)]
     assert env["APEX_ATOM_AUCTION_WS_URL"] == "${APEX_ATOM_AUCTION_WS_URL:-}" and env["APEX_ATOM_BID_URL"] == "${APEX_ATOM_BID_URL:-}"
+    # oracle_rebase reads its WS reference protocol and Pyth Hermes feeds from deploy/.env; without these an armed bot is refused under Compose
+    for k in ("ORACLE_REBASE_RPC_URLS", "ORACLE_LAG_WS_URL", "ORACLE_LAG_HL_INFO_URL", "ORACLE_LAG_WS_PROTOCOL", "ORACLE_LAG_WS_PRICE_SYMBOLS", "ORACLE_LAG_WS_PRICE_IDS_JSON"):
+        assert env[k] == "${%s:-}" % k, k
     lines = text.splitlines()
     i = next(n for n, line in enumerate(lines) if line.strip().startswith("APEX_FLEET_PROFILE:"))
     block = "\n".join(lines[i - 4:i + 1])
