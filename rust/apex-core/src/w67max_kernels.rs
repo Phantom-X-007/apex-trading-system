@@ -3342,6 +3342,27 @@ mod tests {
     }
 
     #[test]
+    fn gap_order_is_relative_and_exact_at_the_u128_extremes() {
+        let gap = |mag: u128, l: u128, amt_l: u128| {
+            let m = W::from_u128(mag);
+            Gap { bound: Bound { neg: false, mag }, l, r: l, q: 0, amt_l, sq: m.mul(&m).unwrap() }
+        };
+        // bound^2 / amt: 100^2 / 1,000 = 10 beats 1,000^2 / 1,000,000 = 1 although its raw bound is smaller.
+        assert!(gap(100, 5, 1_000) > gap(1_000, 9, 1_000_000));
+        // Equal keys (3^2 / 9 == 1^2 / 1): the smaller l pops first.
+        assert!(gap(1, 2, 1) > gap(3, 7, 9));
+        assert!(gap(3, 1, 9) > gap(1, 2, 1));
+        // u128::MAX^2 * u128::MAX < 2^384 fits W exactly; the comparison never panics or wraps.
+        let top = gap(u128::MAX, 1, u128::MAX);
+        let low = gap(u128::MAX - 1, 2, u128::MAX);
+        assert!(top > low);
+        assert!(gap(u128::MAX, 3, 1) > top);
+        let mut heap = BinaryHeap::from(vec![low, top, gap(u128::MAX, 3, 1), gap(1, 4, u128::MAX)]);
+        let order: Vec<u128> = std::iter::from_fn(|| heap.pop().map(|g| g.l)).collect();
+        assert_eq!(order, vec![3, 1, 2, 4]);
+    }
+
+    #[test]
     fn contract_text_is_stable() {
         let c = contract();
         assert!(c.starts_with("w67max_kernels/4;W67_A_PRECISION=100;W67_FEE_DENOMINATOR=10000000000;"));
