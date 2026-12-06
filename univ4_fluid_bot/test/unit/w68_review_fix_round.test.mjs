@@ -59,6 +59,9 @@ const univ4Opp = (key = poolKey(), extra = {}) => {
   const o = sample().univ4Opportunities[0];
   return { ...o, hops: o.hops.map(({ poolKeyFee, beforeSwapFeePpm, ...h }) => ({ ...h, baseLpFeePpm: 500n, poolKey: key })), ...extra };
 };
+// W68 dynamic bid: the bid never eats into a plan's floor, so a "gross above, net below the floor" case needs gas that
+// costs more than the margin: 3 gwei x 180,000 gas over the bundle window is about $2.30 at $3,000.
+const BITING_BASE_FEE = 3_000_000_000n;
 const feedOf = ({ univ4 = [], spreads = [], liqs = [] }) => ({ univ4Opportunities: univ4, fluidDexSpreads: spreads, fluidVaultLiquidations: liqs, oevAuctions: [] });
 
 const mockExecutor = (actual) => ({ to, data }) => {
@@ -382,9 +385,10 @@ describe("P1-3: the USD floors fail closed", () => {
     assert.deepEqual([liqThin.exec.broadcast, liqThin.relayed, liqThin.exec.results[0].outcome], [0, 0, "UNPROFITABLE"]);
     const arbThin = await armedCycle({ probed: 4_000_000n }, feedOf({ univ4: [arb()] }));
     assert.equal(arbThin.exec.broadcast, 1, JSON.stringify(arbThin.exec));
-    // $6.50 probed -> $5.85 guaranteed (above the $5 floor before costs) -> about $4.20 after gas and the capped bid:
-    // the signer's own net check, answering with the liquidation's floor, refuses it; $12 is a healthy liquidation
-    const liqNet = await armedCycle({ probed: 6_500_000n }, feedOf({ liqs: [liq()] }));
+    // $6.50 probed -> $5.85 guaranteed (above the $5 floor before costs) -> below it after gas at a 3 gwei base fee
+    // (W68 dynamic bid: the bid shrinks to keep the floor, so gas must bite): the signer's own net check, answering
+    // with the liquidation's floor, refuses it; $12 is a healthy liquidation
+    const liqNet = await armedCycle({ probed: 6_500_000n, baseFeeWei: BITING_BASE_FEE }, feedOf({ liqs: [liq()] }));
     assert.deepEqual([liqNet.exec.broadcast, liqNet.relayed], [0, 0]);
     assert.match(liqNet.exec.results[0].reason, /^NET_BELOW_MIN: [1-9]\d+$/);
     const liqOk = await armedCycle({ probed: 12_000_000n }, feedOf({ liqs: [liq()] }));
@@ -396,10 +400,10 @@ describe("P1-3: the USD floors fail closed", () => {
     const liq = (wei) => ({ ...sample().fluidVaultLiquidations[0], execution: ranked(fluidFlashRoute(), wei) });
     const arb = (wei, extra = {}) => univ4Opp(poolKey(), { execution: ranked(v4Route(extra), wei) });
     // liquidation first (higher rank): refused under $5; the arbitrage after it is signed under its own $1.50
-    const liqFirst = await armedCycle({ probed: 6_500_000n }, feedOf({ univ4: [arb("3000000000000000")], liqs: [liq("3000000000000001")] }));
+    const liqFirst = await armedCycle({ probed: 6_500_000n, baseFeeWei: BITING_BASE_FEE }, feedOf({ univ4: [arb("3000000000000000")], liqs: [liq("3000000000000001")] }));
     assert.deepEqual(liqFirst.exec.results.map((r) => [r.source, r.outcome]), [["fluid", "UNPROFITABLE"], ["univ4", "BROADCAST"]]);
     // arbitrage first, stopped by its own route floor after it named its $1.50: the liquidation is still held to $5
-    const arbFirst = await armedCycle({ probed: 6_500_000n }, feedOf({ univ4: [arb("3000000000000001", { minProfit: "20000000" })], liqs: [liq("3000000000000000")] }));
+    const arbFirst = await armedCycle({ probed: 6_500_000n, baseFeeWei: BITING_BASE_FEE }, feedOf({ univ4: [arb("3000000000000001", { minProfit: "20000000" })], liqs: [liq("3000000000000000")] }));
     assert.deepEqual(arbFirst.exec.results.map((r) => [r.source, r.outcome]), [["univ4", "UNPROFITABLE"], ["fluid", "UNPROFITABLE"]]);
     assert.match(arbFirst.exec.results[1].reason, /^NET_BELOW_MIN/);
     assert.deepEqual([arbFirst.exec.broadcast, arbFirst.relayed], [0, 0]);
