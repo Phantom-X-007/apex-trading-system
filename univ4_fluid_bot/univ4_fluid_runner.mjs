@@ -2610,7 +2610,10 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
       const chainId = args.scan.chainId;
       const nativePrice = nativeUsdFor(chainId);
       const floor = args.candidate.vault ? cfg.fluidLiqConfig.minNetProfitUsdMicros : cfg.fluidArbConfig.minNetProfitUsdMicros;
-      if (!nativePrice || args.sized.netProfitWei * nativePrice / WAD < floor) throw new Error("DISCOVERY_PROFIT_BELOW_FLOOR");
+      const postBidNetWei = args.sized.netProfitWei - (args.sized.priorityBidWei ?? 0n);
+      if (!nativePrice || postBidNetWei <= 0n || postBidNetWei * nativePrice / WAD < floor) {
+        throw new Error("DISCOVERY_PROFIT_BELOW_FLOOR");
+      }
       return bindDiscoveredFlashPlan({ ...args, route: routes.get(args.candidate.opportunityId),
         chain: armedConfig.chains.get(chainId), executor: executorByChain.get(chainId),
         nativeUsdMicro: nativePrice, rollingBudgetWei: remainingRevertWei(chainId) });

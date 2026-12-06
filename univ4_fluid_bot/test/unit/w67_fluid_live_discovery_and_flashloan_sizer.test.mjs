@@ -182,3 +182,30 @@ test("live plan uses the sized borrow, fee hint and owner-approved V3 lender wit
   assert.throws(() => bindDiscoveredFlashPlan({ ...args, route: { ...route, flash: { ...route.flash, provider: manager } } }),
     /DISCOVERY_SOURCE_ROUTE_MISMATCH/);
 });
+
+test("sizer evaluates every lender and picks highest net profit when a deep paid lender beats a small 0-bps lender (P1)", () => {
+  const E18 = 10n ** 18n;
+  const quote = (x) => x + (x / 100n) - (x * x) / (2000n * E18);
+  const baseCfg = {
+    quote, maxBorrow: 1000n * E18, gasUnits: 300_000n, baseFeePerGasWei: 1_000_000_000n, l1DataFeeWei: 0n,
+    weiNumerator: 1n, weiDenominator: 1n, maxPriorityCapWei: 10n ** 18n,
+    maxTxCostWei: 10n ** 18n, rollingBudgetWei: 10n ** 18n, bidShareBps: 5000n,
+  };
+  const shallowFree = { kind: "UNIV4", provider: manager, token: token0, capacity: 1n * E18, feeBps: 0n };
+  const deepPaid = { kind: "AAVE", provider: lender, token: token0, capacity: 1000n * E18, feeBps: 5n };
+  const freeOnly = sizeFlashloan({ ...baseCfg, sources: [shallowFree] });
+  const both = sizeFlashloan({ ...baseCfg, sources: [shallowFree, deepPaid] });
+  assert.equal(freeOnly.source.kind, "UNIV4");
+  assert.equal(both.source.kind, "AAVE", "deep 5-bps lender with ~4.9x higher net profit must beat small 0-bps lender");
+  assert.ok(both.netProfitWei > freeOnly.netProfitWei * 4n, `expected >4x net profit, got ${both.netProfitWei} vs ${freeOnly.netProfitWei}`);
+  // Equal net profit still breaks ties in favor of the cheaper/preferred source order (UNIV4 -> MORPHO -> BALANCER -> AAVE).
+  const tied = sizeFlashloan({
+    ...baseCfg,
+    maxBorrow: 1n * E18,
+    sources: [
+      { kind: "BALANCER", provider: lender, token: token0, capacity: 1n * E18, feeBps: 0n },
+      { kind: "UNIV4", provider: manager, token: token0, capacity: 1n * E18, feeBps: 0n },
+    ],
+  });
+  assert.equal(tied.source.kind, "UNIV4");
+});

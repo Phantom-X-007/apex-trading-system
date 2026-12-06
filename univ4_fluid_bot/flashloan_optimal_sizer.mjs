@@ -80,6 +80,7 @@ export function sizeFlashloan({
     }
     return quoted.get(amount);
   };
+  let winner = null;
   for (const source of loanSources) {
     let cap = min(source.capacity, limit);
     if (cap === 0n) continue;
@@ -136,16 +137,16 @@ export function sizeFlashloan({
       if (mid < right) intervals.push([mid + 1n, right]);
       if (left < mid) intervals.push([left, mid - 1n]);
     }
-    if (bestAmount > 0n) {
+    if (bestAmount > 0n && (!winner || bestNet > winner.netProfitWei)) {
       const priorityBidWei = computeProfitShareBidWei(bestNet, bidCap, bidShareBps);
-      return {
+      winner = {
         source, borrowAmount: bestAmount, lotSize: step, flashFee: repayment(bestAmount) - bestAmount,
         grossProfitWei: bestGross, gasCostWei, netProfitWei: bestNet, priorityBidWei,
         priorityFeePerGasWei: priorityBidWei / units,
       };
     }
   }
-  return null;
+  return winner;
 }
 
 function integerSqrt(n) {
