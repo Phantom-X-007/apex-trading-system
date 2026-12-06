@@ -54,8 +54,11 @@ import {
   verifyUnlockDeltaInvariant,
 } from "./univ4_scanner.mjs";
 import { FLUID_VAULT_SMART_BOTH, scanFluidOpportunities } from "./fluid_dex_scanner.mjs";
+import { discoverFluidOpportunities } from "./fluid_live_discovery.mjs";
+import { makeFluidSwapQuote, sizeFlashloan, v4TickPriceLimit } from "./flashloan_optimal_sizer.mjs";
+import { bindV3Route, NATIVE } from "../keepers_evm/executor_v3_encoder.mjs";
 import {
-  LiveSignerError, defaultHaltFiles, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
+  LiveSignerError, defaultHaltFiles, keccak256Hex, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
 import { buildUniv4FluidLivePlans, loadUniv4FluidRoutes, univ4FluidLiveSpec } from "./univ4_fluid_live_plans.mjs";
 import { scanOevAuctions } from "./oev_bid_engine.mjs";
@@ -598,7 +601,7 @@ function verifyEvmAddonContract(mod, { requireNativeLoaded = false } = {}) {
   return { ok: true, reason: "custom native addon injected", verifiedContract: false };
 }
 
-if (!process.env.UNIV4_FLUID_LIVE_ARMED || process.env.UNIV4_FLUID_LIVE_ARMED === "0") {
+async function loadDefaultQuoteAddon() {
   try {
     const napiUrl = new URL(NATIVE_ADDON_SPECIFIERS[0], import.meta.url);
     if (fs.existsSync(fileURLToPath(napiUrl))) {
@@ -620,6 +623,8 @@ if (!process.env.UNIV4_FLUID_LIVE_ARMED || process.env.UNIV4_FLUID_LIVE_ARMED ==
   }
 }
 
+if (!process.env.UNIV4_FLUID_LIVE_ARMED || process.env.UNIV4_FLUID_LIVE_ARMED === "0") await loadDefaultQuoteAddon();
+
 /**
  * Optional Rust N-API `mc_evm_v3_v4_quote` hook matching `rust/apex-core/src/multichain_amm.rs`.
  * Auto-discovers `../rust/apex-napi/index.mjs` (honoring `APEX_NAPI_DISABLE=1` and `APEX_RUST_CORE=0`,
@@ -631,6 +636,7 @@ export function createEvmV3V4QuoteHook({
   nativeAddon = null,
   addonPath = null,
   env = process.env,
+  requireVerifiedAddon = false,
 } = {}) {
   enforceDisarmedMode(env);
   const disabledByEnv = env?.[NATIVE_DISABLE_SWITCH] === "1" || env?.[RUST_CORE_SWITCH] === "0";
@@ -659,7 +665,7 @@ export function createEvmV3V4QuoteHook({
     try {
       const req = createRequire(import.meta.url);
       const loaded = req(path.resolve(String(resolvedPath)));
-      const check = verifyEvmAddonContract(loaded, { requireNativeLoaded: false });
+      const check = verifyEvmAddonContract(loaded, { requireNativeLoaded: requireVerifiedAddon });
       if (check.ok) {
         loadedAddon = loaded;
         loadReason = check.reason;
@@ -1381,6 +1387,9 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
     breakerWindowS: Number(env.UNIV4_FLUID_BREAKER_WINDOW_S || 3600),
     maxConsecutiveReverts: Number(env.UNIV4_FLUID_MAX_CONSECUTIVE_REVERTS || 3),
     rpcUrls: parseUrlList(env.UNIV4_FLUID_RPC_URLS || env.UNIV4_FLUID_RPC_URL),
+    // One chain per discovery config and RPC failover group. See fluid_live_discovery.mjs for deployment defaults.
+    discovery: parseJsonEnv(env.UNIV4_FLUID_DISCOVERY_JSON, null, "UNIV4_FLUID_DISCOVERY_JSON"),
+    discoveryRpcUrls: parseUrlList(env.UNIV4_RPC_URLS || env.UNIV4_FLUID_RPC_URLS || env.UNIV4_FLUID_RPC_URL),
     wsUrls: parseUrlList(env.UNIV4_FLUID_WS_URLS).map((u) => validateWsUrl(u).url),
     stateViewAddress:
       env.UNIV4_STATE_VIEW_ADDRESS && ADDRESS_HEX_RE.test(String(env.UNIV4_STATE_VIEW_ADDRESS).trim())
@@ -1417,7 +1426,7 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     const tok = argv[i];
     if (tok === "--once") {
       args.once = true;
-    } else if (tok === "--sample") {
+    } else if (tok === "--sample" || tok === "--offline-sample") {
       args.useSample = true;
     } else if (tok === "--poll-ms") {
       const next = argv[++i];
@@ -1545,6 +1554,101 @@ export function evaluateUniv4FluidWithHookOevGate(params = {}) {
 
 export { HARD_MAX_HOOK_SLIPPAGE_BP, evaluateRedstoneOevAuctionEv, verifyUniV4HookSafety, verifyUniv4FluidRevmPreGate };
 
+function quoteDiscoveredRoute(candidate, quoteHook) {
+  const quoteLegs = candidate.legs.map((leg) => {
+    if (leg.venue === "fluid") return makeFluidSwapQuote(leg);
+    const limit = v4TickPriceLimit(leg);
+    if (leg.zeroForOne ? limit >= leg.sqrtPriceX96 : limit <= leg.sqrtPriceX96) return () => null;
+    const pool = { ...leg, sqrtPriceLimitX96: limit };
+    return (amount) => {
+      const q = quoteHook.quotePool(amount, pool);
+      return !q.exhausted && q.amountInUsed === amount ? q.amountOut : null;
+    };
+  });
+  return (borrow) => {
+    const first = candidate.vault ? borrow * candidate.colAmt / candidate.debtAmt : borrow;
+    const amounts = [first];
+    for (const quote of quoteLegs) {
+      const next = quote(amounts.at(-1));
+      if (next === null) return null;
+      amounts.push(next);
+    }
+    return amounts;
+  };
+}
+
+function discoveredFlashCandidates(scan) {
+  const liquidationRoutes = scan.liquidations.filter((q) => !q.usesShares).flatMap((q) =>
+    scan.legs.filter((l) => l.tokenIn === q.collateralToken && l.tokenOut === q.debtToken
+      && q.colAmt * l.rateNum > q.debtAmt * l.rateDen)
+      .map((leg) => ({ ...q, opportunityId: `${q.opportunityId}:${leg.id}`, legs: [leg] })),
+  );
+  return [...liquidationRoutes, ...scan.spreads];
+}
+
+const compareSized = (a, b) => a.netProfitWei > b.netProfitWei ? -1 : a.netProfitWei < b.netProfitWei ? 1
+  : a.opportunityId < b.opportunityId ? -1 : a.opportunityId > b.opportunityId ? 1 : 0;
+
+// UNIV4_FLUID_DISCOVERY_JSON takes chainId, vaults, v4Pools (PoolKeys), fluidPools and flashSources.
+// To size, supply gasUnits, l1DataFeeWei on L2, and tokenWei[token] = { numerator, denominator } in wei/raw-unit.
+// Native settlement is 1:1. Other prices are operator inputs, and the armed signer still probes actual profit.
+async function rankDiscoveredFlashPlans({ rpc, config, env, live, now }) {
+  const scan = await discoverFluidOpportunities({ rpc, config, nowMs: now() });
+  const terms = live?.discoveryTerms?.(scan, config) ?? {};
+  const quoteHook = live?.discoveryQuoteHook ?? createEvmV3V4QuoteHook({ env });
+  const topK = Number(toStrictBigInt(config.topK ?? 4, "topK", { min: 1n, max: 16n }));
+  const failures = [...scan.failures];
+  const ranked = [];
+  function assertFresh() {
+    if (BigInt(now()) - scan.timestampMs > scan.maxHeadAgeMs) throw new Error("DISCOVERY_STALE_HEAD");
+  }
+  for (const candidate of discoveredFlashCandidates(scan)) {
+    assertFresh();
+    const id = candidate.opportunityId;
+    try {
+      const price = candidate.debtToken === ZERO_ADDRESS
+        ? { numerator: 1n, denominator: 1n } : config.tokenWei?.[candidate.debtToken];
+      const l1DataFeeWei = config.l1DataFeeWei ?? (scan.chainId === 1 ? 0n : null);
+      if (!price || config.gasUnits === undefined || l1DataFeeWei === null) continue;
+      let sources = scan.sources.filter((s) => s.token === candidate.debtToken && s.capacity > 0n);
+      if (live?.discoverySourceMatches) sources = sources.filter((s) => live.discoverySourceMatches(id, scan.chainId, s));
+      if (sources.length === 0) continue;
+      const quote = quoteDiscoveredRoute(candidate, quoteHook);
+      const limit = sources.reduce((cap, source) => source.capacity > cap ? source.capacity : cap, 0n);
+      const sized = sizeFlashloan({
+        sources, quote: (amount) => quote(amount)?.at(-1) ?? null,
+        maxBorrow: candidate.debtAmt && candidate.debtAmt < limit ? candidate.debtAmt : limit,
+        lotSize: config.lotSize, gasUnits: config.gasUnits, l1DataFeeWei,
+        baseFeePerGasWei: scan.baseFeePerGasWei, weiNumerator: price.numerator, weiDenominator: price.denominator,
+        bidShareBps: config.bidShareBps, ...terms,
+      });
+      if (sized) ranked.push({ ...sized, opportunityId: id, candidate, amounts: quote(sized.borrowAmount) });
+    } catch {
+      failures.push(id);
+    }
+  }
+  ranked.sort(compareSized);
+  const top = [];
+  const plans = [];
+  for (const row of ranked) {
+    if (top.length === topK) break;
+    const { candidate, amounts, ...sized } = row;
+    try {
+      const plan = live?.bindDiscoveryPlan?.({ scan, config, candidate, amounts, sized });
+      if (!await scan.verifyFluidLegs(candidate, sized.borrowAmount, amounts)) throw new Error("PINNED_QUOTE_MISMATCH");
+      if (plan) plans.push(plan);
+      top.push(sized);
+    } catch {
+      failures.push(row.opportunityId);
+    }
+  }
+  if (top.length) await scan.verifyHead();
+  assertFresh();
+  return { plans, status: { enabled: true, chainId: scan.chainId, blockNumber: scan.blockNumber, blockHash: scan.blockHash,
+    liquidationCount: scan.liquidations.length, spreadCount: scan.spreads.length, sourceCount: scan.sources.length,
+    nativeKernel: quoteHook.engine, failures, top } };
+}
+
 // -----------------------------------------------------------------------------
 // Single Scan Execution + Status / Event Persistence
 // -----------------------------------------------------------------------------
@@ -1581,9 +1685,7 @@ export async function runScanOnce({
 
   let rpcHead = wsHead && typeof wsHead.number === "bigint" ? wsHead : null;
   let rpcError = null;
-  const activeRpc =
-    rpc ||
-    (cfg.rpcUrls.length > 0 && !cfg.useSample ? makeFailoverReadOnlyRpc(cfg.rpcUrls, { now }) : null);
+  const activeRpc = cfg.useSample ? null : rpc || (cfg.rpcUrls.length ? makeFailoverReadOnlyRpc(cfg.rpcUrls, { now }) : null);
 
   if (activeRpc && breakerStatus.ok && !rpcHead) {
     try {
@@ -1613,8 +1715,21 @@ export async function runScanOnce({
     failedPools: 0,
     stateViewAddress: cfg.stateViewAddress ?? null,
   };
+  let discovery = { enabled: Boolean(cfg.discovery && !cfg.useSample), top: [] };
+  let discoveryPlans = [];
 
   if (breakerStatus.ok) {
+    if (discovery.enabled) {
+      try {
+        const discoveryRpc = rpc || (cfg.discoveryRpcUrls.length ? makeFailoverReadOnlyRpc(cfg.discoveryRpcUrls, { now }) : null);
+        if (!discoveryRpc) throw new Error("DISCOVERY_RPC_MISSING");
+        const scan = await rankDiscoveredFlashPlans({ rpc: discoveryRpc, config: cfg.discovery, env, live, now });
+        discovery = scan.status;
+        discoveryPlans = scan.plans;
+      } catch (err) {
+        discovery.error = errText(err, 180);
+      }
+    }
     const feed = inputs || (cfg.useSample ? buildSampleOpportunities(scanAtMs) : {
       univ4Opportunities: cfg.univ4Opportunities,
       fluidDexSpreads: cfg.fluidDexSpreads,
@@ -1734,7 +1849,15 @@ export async function runScanOnce({
       );
       const gateById = new Map(nextgenHookOevEvaluations.filter((e) => e.opportunityId).map((e) => [e.opportunityId, e]));
       try {
-        liveExecution = await live.execute({ candidates, feedById, gateById });
+        const knownIds = new Set();
+        const distinct = candidates.filter(({ opportunityId }) => {
+          if (!opportunityId) return true;
+          const id = String(opportunityId).toLowerCase();
+          if (knownIds.has(id) || (cfg.discovery && /^fluid-(?:liq|spread):/u.test(id))) return false;
+          knownIds.add(id);
+          return true;
+        });
+        liveExecution = await live.execute({ candidates: distinct, feedById, gateById, discoveryPlans });
       } catch (err) {
         liveExecution = { error: errText(err, 200), planned: 0, broadcast: 0, results: [] };
       }
@@ -1743,7 +1866,7 @@ export async function runScanOnce({
 
   soakMetrics.recordCycle({
     latencyMs: elapsedMs(soakStartNs),
-    opportunities: univ4Summary.executableCount + fluidSummary.executableCount + oevSummary.biddableCount,
+    opportunities: univ4Summary.executableCount + fluidSummary.executableCount + oevSummary.biddableCount + discovery.top.length,
     profit: [univ4Summary.best?.rawNetProfitUsd, fluidSummary.best?.rawNetProfitUsd, oevSummary.best?.netAfterBidUsd]
       .filter((usd) => usd !== undefined && usd !== null).map((usd) => ({ usd })),
     rpcOk: rpcError ? false : rpcHead ? true : null,
@@ -1761,6 +1884,7 @@ export async function runScanOnce({
     rpcHead,
     rpcError,
     multicallHydration,
+    discovery,
     breaker: breakerStatus,
     engines: {
       univ4: {
@@ -2332,16 +2456,93 @@ export function scanMultiHopUniV4FluidCycles({
  * Open the armed live session of univ4_fluid_bot (after resolveLiveArming passed). Routes are parsed before any key
  * is read; reverted live transactions charge this bot's safety breaker.
  */
+function discoverySourceMatches(route, chainId, source) {
+  const profitToken = source.token === ZERO_ADDRESS ? NATIVE : source.token;
+  if (!route || Number(route.chainId) !== chainId || String(route.profitToken).toLowerCase() !== profitToken) return false;
+  if (source.kind === "UNIV4") return route.path === "UNIV4_UNLOCK" && String(route.poolManager).toLowerCase() === source.provider;
+  const flash = route.flash;
+  return route.path === "FLASH_STEPS" && flash?.amount === "FROM_PLAN" && String(flash.loanToken).toLowerCase() === source.token
+    && (flash.kind === "FROM_SOURCE" || String(flash.kind).toUpperCase() === source.kind)
+    && (flash.provider === "FROM_SOURCE" || String(flash.provider).toLowerCase() === source.provider);
+}
+
+// Owner route steps may bind the current borrow, a leg's amount, and its pinned V4 price limit.
+// A raw Fluid liquidation step uses the existing V3 amountIn patch against liquidate's first argument.
+export function bindDiscoveredFlashPlan({
+  route, executor, chain, nativeUsdMicro, rollingBudgetWei, scan, config, candidate, amounts, sized,
+}) {
+  const { source, borrowAmount, grossProfitWei, priorityFeePerGasWei } = sized;
+  if (!discoverySourceMatches(route, scan.chainId, source)) throw new Error("DISCOVERY_SOURCE_ROUTE_MISMATCH");
+  const l1Fee = toStrictBigInt(config.l1DataFeeWei ?? 0n, "l1DataFeeWei", { min: 0n });
+  const gasUnits = toStrictBigInt(config.gasUnits, "gasUnits", { min: 21_000n, max: chain.maxGasLimit });
+  const costCap = rollingBudgetWei < chain.maxTxCostWei ? rollingBudgetWei : chain.maxTxCostWei;
+  const availablePerGas = (costCap - l1Fee) / gasUnits;
+  const feeCapWei = availablePerGas < chain.maxFeeWei ? availablePerGas : chain.maxFeeWei;
+  if (feeCapWei < scan.baseFeePerGasWei + (chain.minPriorityFeeWei ?? 0n) || grossProfitWei <= l1Fee) {
+    throw new Error("DISCOVERY_TX_BUDGET");
+  }
+  const reservedCostWei = gasUnits * feeCapWei + l1Fee;
+  const params = new Map([["FROM_BORROW", borrowAmount], ["FROM_PROFIT", amounts.at(-1) - borrowAmount - (sized.flashFee ?? 0n)]]);
+  candidate.legs.forEach((leg, i) => {
+    params.set(`FROM_LEG_${i}_IN`, amounts[i]);
+    params.set(`FROM_LEG_${i}_OUT`, amounts[i + 1]);
+    if (leg.venue === "univ4") params.set(`FROM_LEG_${i}_PRICE_LIMIT`, v4TickPriceLimit(leg));
+  });
+  let usesBorrow = false;
+  let v4Borrow = false;
+  const steps = route.steps.map((step) => {
+    const bound = { ...step };
+    for (const field of ["amount", "amountIn", "amountSpecified", "amountOutMin", "sqrtPriceLimitX96"]) {
+      const key = step[field];
+      if (!params.has(key)) continue;
+      if (key === "FROM_BORROW" && ["amount", "amountIn", "amountSpecified"].includes(field)) usesBorrow = true;
+      const amount = params.get(key);
+      bound[field] = field === "amountSpecified" ? -amount : amount;
+    }
+    if (step.kind === "v4Take" && step.amount === "FROM_BORROW" && step.to === "$EXECUTOR"
+      && String(step.currency).toLowerCase() === source.token && String(step.poolManager).toLowerCase() === source.provider) v4Borrow = true;
+    if (!candidate.vault && step.kind === "v4Swap" && step.amountSpecified === "FROM_BORROW"
+      && String(step.poolManager).toLowerCase() === source.provider
+      && String(step.zeroForOne ? step.currency0 : step.currency1).toLowerCase() === source.token) v4Borrow = true;
+    return bound;
+  });
+  if (!usesBorrow || (source.kind === "UNIV4" && !v4Borrow)) throw new Error("DISCOVERY_ROUTE_MUST_BIND_BORROW");
+  const flash = source.kind === "UNIV4" ? undefined
+    : { ...route.flash, kind: source.kind, provider: source.provider };
+  const { binding } = bindV3Route({ ...route, flash, steps },
+    { executor, nativeUsdMicro, overrides: { amount: borrowAmount } });
+  return {
+    id: `univ4_fluid:${keccak256Hex(Buffer.from(candidate.opportunityId))}`, source: candidate.vault ? "fluid" : "univ4_fluid_spread",
+    chainId: scan.chainId, kind: "V3", to: executor, data: binding.data, value: 0n, v3: binding,
+    expectedProfitWei: grossProfitWei - l1Fee, priorityFeeHintWei: priorityFeePerGasWei, gasLimitCap: gasUnits,
+    reservedCostWei, feeCapWei, l1Fee,
+  };
+}
+
 export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps = {} }) {
   const routes = loadUniv4FluidRoutes(env);
   const nativeUsdMicro = nativeUsdMicroFromEnv(env, "UNIV4_FLUID", null);
   const nativeUsdByChain = new Map([...armedConfig.chains.keys()].map((cid) => [cid, nativeUsdMicroForChain(env, "UNIV4_FLUID", cid, null)]));
   const nativeUsdFor = (cid) => (nativeUsdByChain.has(cid) ? nativeUsdByChain.get(cid) : nativeUsdMicro);
+  let projectedRevert = null;
+  function remainingRevertWei(chainId, state = breaker.check()) {
+    const price = nativeUsdFor(chainId);
+    const remaining = state.maxRollingGasUsdMicros - state.rollingGasUsdMicros;
+    return state.ok && price > 0n && remaining > 0n ? remaining * WAD / price : 0n;
+  }
   const bridge = {
-    check: () => breaker.check(),
+    check: () => {
+      const state = breaker.check();
+      if (state.ok && projectedRevert && projectedRevert.reservedCostWei > remainingRevertWei(projectedRevert.chainId, state)) {
+        return { ok: false, reason: "DISCOVERY_ROLLING_REVERT_BUDGET" };
+      }
+      return state;
+    },
     recordRevert: ({ chainId, gasCostWei }) => {
       const usdMicro = nativeUsdFor(chainId) ?? 5_000_000_000n;
-      breaker.recordRevert({ gasUsdMicros: weiToUsdUnits(gasCostWei, usdMicro, 6), reason: "LIVE_TX_REVERTED" });
+      const l1 = chainId !== 1 && chainId === Number(cfg.discovery?.chainId)
+        ? toStrictBigInt(cfg.discovery.l1DataFeeWei ?? 0n, "l1DataFeeWei", { min: 0n }) : 0n;
+      breaker.recordRevert({ gasUsdMicros: weiToUsdUnits(gasCostWei + l1, usdMicro, 6), reason: "LIVE_TX_REVERTED" });
     },
     recordSuccess: () => breaker.recordSuccess(),
   };
@@ -2351,8 +2552,19 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
       ...(cfg.haltPath ? [path.resolve(cfg.haltPath)] : []),
     ]),
   ];
+  // The shared signer reads these caps again at signing time. Narrow only the session copy
+  // on the discovery chain during a cycle with a reservation, including L2 data fees.
+  const sessionChains = new Map([...armedConfig.chains].map(([id, chain]) => [id, {
+    ...chain,
+    get maxFeeWei() {
+      return projectedRevert?.chainId === id ? projectedRevert.feeCapWei : chain.maxFeeWei;
+    },
+    get maxTxCostWei() {
+      return projectedRevert?.chainId === id ? projectedRevert.reservedCostWei - projectedRevert.l1Fee : chain.maxTxCostWei;
+    },
+  }]));
   const session = await openEvmLiveSession({
-    config: armedConfig,
+    config: { ...armedConfig, chains: sessionChains },
     env,
     stateDir: cfg.stateDir,
     deps: {
@@ -2370,14 +2582,51 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
     },
   });
   const executorByChain = new Map([...armedConfig.chains.values()].filter((c) => c.executorV3).map((c) => [c.chainId, c.executorV3]));
+  const quoteEnv = scanPlaneEnv(env, "UNIV4_FLUID_LIVE_ARMED");
+  if (cfg.discovery && quoteEnv.APEX_NAPI_DISABLE !== "1" && quoteEnv.APEX_RUST_CORE !== "0" && !cfg.rustNapiPath) {
+    await loadDefaultQuoteAddon();
+  }
+  const discoveryQuoteHook = cfg.discovery
+    ? createEvmV3V4QuoteHook({ env: quoteEnv, addonPath: cfg.rustNapiPath, requireVerifiedAddon: true })
+    : null;
   return {
     signerAddress: session.signerAddress,
     chains: session.chains,
     session,
-    async execute({ candidates, feedById, gateById }) {
+    discoveryQuoteHook,
+    discoveryTerms(scan, config) {
+      const chain = armedConfig.chains.get(scan.chainId);
+      if (!chain) return { rollingBudgetWei: 0n };
+      let baseFee = scan.baseFeePerGasWei;
+      const blocks = chain.submitMode === "relays" ? armedConfig.bundleBlocks : 1;
+      for (let i = 0; i < blocks; i++) baseFee = (baseFee * 1125n + 999n) / 1000n;
+      const units = toStrictBigInt(config.gasUnits ?? 0n, "gasUnits", { min: 0n, max: chain.maxGasLimit });
+      return { baseFeePerGasWei: baseFee, maxPriorityCapWei: chain.maxPriorityFeeWei * units,
+        maxTxCostWei: chain.maxTxCostWei, rollingBudgetWei: remainingRevertWei(scan.chainId),
+        bidShareBps: BigInt(armedConfig.priorityBidBps ?? 0) };
+    },
+    discoverySourceMatches: (id, chainId, source) => discoverySourceMatches(routes.get(id), chainId, source),
+    bindDiscoveryPlan(args) {
+      const chainId = args.scan.chainId;
+      const nativePrice = nativeUsdFor(chainId);
+      const floor = args.candidate.vault ? cfg.fluidLiqConfig.minNetProfitUsdMicros : cfg.fluidArbConfig.minNetProfitUsdMicros;
+      if (!nativePrice || args.sized.netProfitWei * nativePrice / WAD < floor) throw new Error("DISCOVERY_PROFIT_BELOW_FLOOR");
+      return bindDiscoveredFlashPlan({ ...args, route: routes.get(args.candidate.opportunityId),
+        chain: armedConfig.chains.get(chainId), executor: executorByChain.get(chainId),
+        nativeUsdMicro: nativePrice, rollingBudgetWei: remainingRevertWei(chainId) });
+    },
+    async execute({ candidates, feedById, gateById, discoveryPlans = [] }) {
       const built = buildUniv4FluidLivePlans({ candidates, feedById, routes, executorByChain, gateById, nativeUsdMicro: nativeUsdFor });
-      const res = await session.executePlans(built.plans);
-      return { ...res, planSkips: built.skipped };
+      // All discovery plans share one chain and the same worst-case gas reservation per cycle.
+      const affordable = discoveryPlans.filter((p) => p.reservedCostWei <= remainingRevertWei(p.chainId));
+      projectedRevert = affordable[0] ?? null;
+      try {
+        const res = await session.executePlans([...affordable, ...built.plans]);
+        return { ...res, planSkips: [...built.skipped, ...discoveryPlans.filter((p) => !affordable.includes(p))
+          .map(({ id }) => ({ id, reason: "DISCOVERY_ROLLING_REVERT_BUDGET" }))] };
+      } finally {
+        projectedRevert = null;
+      }
     },
     statusFields: () => session.statusFields(),
     close: () => session.close(),
