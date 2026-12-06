@@ -449,3 +449,22 @@ test("runner: --once never builds the feed (no timer, no fetch), even when SOL_J
   assert.equal(loopFeed.enabled, true);
   assert.equal(fetched, 0);
 });
+
+// Review of 335a10d3 (P1): an unhealthy obligation whose Jito calibration is not executable must be rejected with the
+// calibrator's own reason, never crash the scan (the reject path read `jito` before it was declared: a TDZ ReferenceError
+// that aborted the whole scan cycle, with the live tip floor OFF).
+test("review r2 P1: a non-executable liquidation calibration is rejected with its reason and never aborts the batch or the cycle", async (t) => {
+  const dust = { ...LIQ, obligationId: "liq-dust-below-min-profit", maxRepayUsdMicros: 100_000n }; // gross ~$0.0045: BELOW_MIN_PROFIT_BEFORE_TIP_FLOOR
+  const env = { SOL_JITO_LIVE_ARMED: "0" }; // feature flag OFF (the default)
+  const cfg = loadRunnerConfig(env, { stateDir: tmp(t), useSample: true });
+  const scan = scanLendingLiquidations([dust, LIQ], cfg.jitoConfig);
+  const d = scan.results.find((r) => r.obligationId === "liq-dust-below-min-profit");
+  assert.equal(d.executable, false);
+  assert.equal(d.reason, "BELOW_MIN_PROFIT_BEFORE_TIP_FLOOR");
+  assert.equal(d.jito?.executable, false, "the failed calibration is carried for the record");
+  assert.equal(scan.results.find((r) => r.obligationId === LIQ.obligationId).executable, true, "the healthy sibling still plans");
+  // the whole cycle completes and still reports the executable liquidation
+  const cycle = await runScanOnce({ env, config: cfg, obligations: [dust, LIQ], lstOpportunities: [] });
+  assert.equal(cycle.lendingSummary.results.length, 2);
+  assert.ok(cycle.lendingSummary.results.some((r) => r.obligationId === LIQ.obligationId && r.executable));
+});

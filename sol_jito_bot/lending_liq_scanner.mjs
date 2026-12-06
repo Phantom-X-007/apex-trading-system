@@ -514,7 +514,7 @@ export function evaluateLendingLiquidation(obligation, jitoConfig = {}) {
   });
 
   if (!calibrated.executable) {
-    return reject(jito.reason, jito.detail, {
+    return reject(calibrated.reason, calibrated.detail, {
       ltvBp,
       liqThresholdBp,
       healthFactorBp,
