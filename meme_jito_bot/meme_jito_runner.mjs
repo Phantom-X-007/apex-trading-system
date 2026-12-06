@@ -432,7 +432,9 @@ function tick(book, input, limits, halted) {
     throw new Error('Duplicate or regressing market watermark');
   }
   // Instant bitmask (native N-API when loaded) only when an upstream screener snapshot rides on the frame.
-  const bitmask = view.shieldSnapshot ? evalMemeShieldBitmask(memeShieldBitmaskInputs(report, view.shieldSnapshot)) : null;
+  // Only an ABSENT snapshot skips it: a present but empty one (null, false, 0, "") is a screener that had no answer and
+  // fails closed as FAIL_INVALID_INPUT, like any other missing field.
+  const bitmask = view.shieldSnapshot !== undefined ? evalMemeShieldBitmask(memeShieldBitmaskInputs(report, view.shieldSnapshot)) : null;
   const bitmaskBlocks = bitmask !== null && !bitmask.passed;
   const wash = view.wash ? washFromTape(book, row, key, view, now) : null;
   const evaluateOverhang = view.bundlerProjection || fast.bundlerWallets.size && view.events.some((item) => item.kind === 'holders');

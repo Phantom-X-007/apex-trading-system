@@ -180,6 +180,23 @@ test('P2: a feed-supplied maxAgeMs can tighten the H1/H2 freshness window but ne
   assert.deepEqual(await decide({ maxAgeMs: 'soon' }), [['entry_blocked', 'h1_h2_veto_long']], 'a malformed window still fails closed');
 });
 
+test('P2: a screener snapshot that is present but empty (null / false / 0 / "") fails closed instead of skipping the bitmask', async (t) => {
+  const SNAPSHOT = { top10Bps: 100, devHoldBps: 0, bundlerBps: 0, liquidityUsdCents: 10_000_000, taxBps: 0, honeypot: false, wash: false };
+  const decide = async (extra) => {
+    const dir = temp(t);
+    writeFileSync(join(dir, 'feed.jsonl'), JSON.stringify({ ...launchFrame(0, T0, { mint: 'mint-snap' }), ...extra }) + '\n');
+    await runOnce({ stateDir: dir, env: { MEME_JITO_LIVE_ARMED: '0' } });
+    const row = JSON.parse(readFileSync(join(dir, 'tape.jsonl'), 'utf8').trim());
+    return [row.actions[0].kind, row.shield.bitmask?.flags ?? null];
+  };
+  assert.deepEqual(await decide({}), ['entry_intent', null], 'no snapshot key: the bitmask is not part of this frame (documented)');
+  assert.deepEqual(await decide({ shieldSnapshot: SNAPSHOT }), ['entry_intent', []], 'a clean snapshot passes');
+  assert.deepEqual(await decide({ shieldSnapshot: { ...SNAPSHOT, honeypot: true } }), ['entry_blocked', ['HONEYPOT']]);
+  for (const empty of [null, false, 0, '']) {
+    assert.deepEqual(await decide({ shieldSnapshot: empty }), ['entry_blocked', ['INVALID_INPUT']], JSON.stringify(empty));
+  }
+});
+
 // ---------------------------------------------------------------------------------------------------------------
 // Latency: no optional network round trip on the buy path; one shield pass per frame
 // ---------------------------------------------------------------------------------------------------------------

@@ -63,4 +63,4 @@ re-delivered frames.
 The fast shield now treats an authority read that failed (`rpcError`, `checkFailed`, or an error / timeout status) as a
 risk that blocks entries, and the H1/H2 gate verifies authority when the caller passes one. With an upstream screener
 snapshot (`shieldSnapshot`) the instant Meme Shield bitmask runs too, natively when `rust/apex-napi` is built, otherwise as
-the exact JS twin. Armed bus mode executes each decided record at once (before its batch flush; the live journal keeps a re-decided frame from being sent twice) and ticks the live positions every 500 ms.
+the exact JS twin. Only a frame with no `shieldSnapshot` key skips the bitmask; a present but empty one (`null`, `false`, `0`, `""`) fails closed as `INVALID_INPUT`. Armed bus mode executes each decided record at once (before its batch flush; the live journal keeps a re-decided frame from being sent twice) and ticks the live positions every 500 ms.
