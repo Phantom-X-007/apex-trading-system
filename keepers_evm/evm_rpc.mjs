@@ -1226,7 +1226,10 @@ export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS 
   const anchorWallValid = Boolean(ev && !(Number.isFinite(ev.anchorWallSkewS) && ev.anchorWallSkewS > FUTURE_SKEW_S));
   const wallAndAnchorFuture =
     staleReason === "FUTURE_BLOCK_TIMESTAMP" &&
-    (anchorFutureRaw || (anchorLeadS !== null && (anchorLeadS > FUTURE_SKEW_S || (anchorWallValid && anchorLeadS > 0))));
+    (anchorFutureRaw || (anchorLeadS !== null && (anchorLeadS > FUTURE_SKEW_S || (anchorWallValid && anchorLeadS > 0))) ||
+      // review r9d: a wall clock already measured within FUTURE_SKEW_S of an attested head is not a slow clock, so it is a
+      // second clock against this head (a smaller-lead fork after a cold-start fork must not reach the slow-clock path)
+      (ev !== null && Number.isFinite(ev.anchorWallSkewS) && ev.anchorWallSkewS <= FUTURE_SKEW_S));
   if (httpDateFuture || anchorFuture || wallAndAnchorFuture || (staleReason !== null && staleReason !== "FUTURE_BLOCK_TIMESTAMP")) scan.withholdEvidence?.();
   // only the WALL clock says "future" (Date and anchor do not): this PC's clock may be slow, so the head may still
   // become evidence through one attestation-only batch
@@ -1707,7 +1710,14 @@ export function makeFailoverEvmRpc(
       Number.isFinite(wallS) &&
       tsOf(v) - wallS > FUTURE_SKEW_S &&
       verified.some((w) => w.idx !== v.idx && (dateVouches(w) || (hostOf[w.idx] !== hostOf[v.idx] && !dateFuture(w) && wallAgrees(w) && anchorCurrent(w))));
-    const futureDated = (v) => dateFuture(v) || anchorFutureOf(v) || wallFutureVouched(v);
+    // review r9d: cold start (no anchor, no floor) - a wall-future head is demoted when a distinct provider's head agrees
+    // with the wall clock and trails it by at most maxAge: either head is then at most maxAge old in real time whichever
+    // clock is wrong, so choosing the wall-agreeing one cannot admit a head older than a slow-clock world would; a gap
+    // above maxAge (a 1 h slow clock next to a 1 h stale host) keeps the no-demotion rule.
+    const coldWallWitness = (v) =>
+      anchor === null && chainEv.maxNumber === null && Number.isFinite(wallS) && tsOf(v) - wallS > FUTURE_SKEW_S &&
+      verified.some((w) => hostOf[w.idx] !== hostOf[v.idx] && !dateFuture(w) && wallAgrees(w) && tsOf(v) - tsOf(w) <= maxAge);
+    const futureDated = (v) => dateFuture(v) || anchorFutureOf(v) || wallFutureVouched(v) || coldWallWitness(v);
     const dated = verified.filter((v) => !futureDated(v));
     const eligible = dated.length ? dated : verified;
     let freshest = eligible[0].block.number;

@@ -274,3 +274,33 @@ test("r9c 2A/2B: an honest backup penalised by one transient 503 is still asked 
     assert.equal(r.refusedNext40HonestCycles, "0/40");
   }
 });
+
+// review r9d (independent reviewer): smaller-lead forks after a cold-start fork, and the cold-start rule
+async function coldThenGlitch(coldLead, glitchLead, cycles = 300) {
+  let lead = coldLead;
+  let big = false;
+  const w = makeWorld({ urls: [A, H], behaviour: (url, ww) => {
+    const h = ww.honest(0, 0);
+    if (url === A && lead !== null) return { head: { number: big ? 22_000_000 : h.number + Math.ceil(lead / 12), timestamp: Math.floor(ww.utc) + lead, tag: `f${lead}` }, dateS: null };
+    return { head: h, dateS: null };
+  } });
+  await w.cycle();
+  lead = null;
+  for (let i = 0; i < 40; i++) { w.advance(3); await w.cycle(); }
+  w.advance(11 - ((w.utc - T0) % 12));
+  lead = glitchLead; big = true;
+  await w.cycle();
+  lead = null; big = false;
+  let refused = 0;
+  const reasons = {};
+  for (let i = 0; i < cycles; i++) { w.advance(3); const r = await w.cycle(); if (r.stale) { refused++; reasons[r.stale] = (reasons[r.stale] ?? 0) + 1; } }
+  return { floor: Number(w.ev().maxNumber), refused, reasons };
+}
+
+test("r9d: cold-start fork then a +16 / +25 / +30 s one-cycle fork numbered 22,000,000 late in the slot never raises the floor; with a second provider answering at cold start no honest cycle is refused (reviewer: +16 / +25 poisoned the floor permanently)", async () => {
+  for (const [coldLead, glitchLead] of [[20, 16], [20, 30], [25, 25]]) {
+    const r = await coldThenGlitch(coldLead, glitchLead);
+    assert.ok(r.floor < 22_000_000, `${coldLead}/${glitchLead}: floor ${r.floor}`);
+    assert.equal(r.refused, 0, `${coldLead}/${glitchLead}: ${JSON.stringify(r.reasons)}`);
+  }
+});
