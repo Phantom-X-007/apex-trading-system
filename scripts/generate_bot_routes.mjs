@@ -34,7 +34,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { buildEvmCallPolicy, isValidAddress } from "../keepers_evm/evm_live_signer.mjs";
-import { buildUniv4FluidLivePlans, loadUniv4FluidRoutes, UNIV4_FLUID_LIVE_PATHS } from "../univ4_fluid_bot/univ4_fluid_live_plans.mjs";
+import { buildUniv4FluidLivePlans, loadUniv4FluidRoutes, routeV4PoolKeys, UNIV4_FLUID_LIVE_PATHS } from "../univ4_fluid_bot/univ4_fluid_live_plans.mjs";
 import { buildOracleRebaseLivePlans, loadOracleRebaseRoutes } from "../oracle_rebase_bot/oracle_rebase_live_plans.mjs";
 import { lintOracleRebaseV3Route } from "../oracle_rebase_bot/oracle_lag_evidence.mjs";
 import { CHAIN_IDS_BY_NAME } from "../oracle_rebase_bot/rpc_safety.mjs";
@@ -587,7 +587,12 @@ function validateDraft(d, plan, ctx) {
     if (d.bot === "univ4_fluid_bot") {
       const routes = loadUniv4FluidRoutes({ UNIV4_FLUID_EXECUTION_ROUTES_JSON: table });
       if (!UNIV4_FLUID_LIVE_PATHS.has(String(route.path))) return { ok: false, reason: `ROUTE_INVALID: path ${route.path} is not a univ4_fluid live path` };
-      const res = buildUniv4FluidLivePlans({ candidates: [{ opportunityId: d.opportunityId }], routes, executorByChain, gateById: new Map() });
+      // Since PR #733 the builder needs the hook / OEV gate's verdict, which only the runtime scan produces. Offline we
+      // stand in a passing gate over exactly the route's own V4 pools, so the route, hook-allowlist and pool-binding
+      // checks still run; the real gate still has to pass at run time before anything is signed.
+      const routeKeys = routeV4PoolKeys(routes.get(lc(d.key)) ?? route, { executor: VALIDATION_EXECUTOR });
+      const gate = { hookSafetyPassed: true, v4Pools: routeKeys.map((k) => ({ id: k.id, hook: k.hooks, fee: k.fee })) };
+      const res = buildUniv4FluidLivePlans({ candidates: [{ opportunityId: d.opportunityId }], routes, executorByChain, gateById: new Map([[d.opportunityId, gate]]) });
       return res.plans.length === 1 ? { ok: true } : { ok: false, reason: res.skipped[0]?.reason ?? "NOT_BUILT" };
     }
     if (d.bot === "oracle_rebase_bot") {

@@ -272,8 +272,13 @@ describe("univ4_fluid_bot", () => {
     assert.equal(k["fluid-with-execution"].status, "ready", k["fluid-with-execution"].reason);
     const text = canonicalJson(res.paste.UNIV4_FLUID_EXECUTION_ROUTES_JSON);
     const routes = loadUniv4FluidRoutes({ UNIV4_FLUID_EXECUTION_ROUTES_JSON: text });
-    const built = buildUniv4FluidLivePlans({ candidates: [{ opportunityId: "fluid-with-execution" }], routes, executorByChain: new Map([[1, EXECUTOR]]) });
+    // since PR #733 the builder needs the runtime hook gate; this route has no V4 pools, so a passing gate lists none
+    const gateById = new Map([["fluid-with-execution", { hookSafetyPassed: true, v4Pools: [] }]]);
+    const built = buildUniv4FluidLivePlans({ candidates: [{ opportunityId: "fluid-with-execution" }], routes, executorByChain: new Map([[1, EXECUTOR]]), gateById });
     assert.equal(built.plans.length, 1, JSON.stringify(built.skipped));
+    // and without a gate verdict the bot itself still refuses it (the generator never replaces the runtime gate)
+    const ungated = buildUniv4FluidLivePlans({ candidates: [{ opportunityId: "fluid-with-execution" }], routes, executorByChain: new Map([[1, EXECUTOR]]) });
+    assert.equal(ungated.skipped[0]?.reason, "HOOK_GATE_MISSING");
   });
 
   it("symbol-only feed rows -> needs_owner skeleton (steps, profit floor) and never written", () => {
