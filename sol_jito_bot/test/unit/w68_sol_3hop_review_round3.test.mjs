@@ -9,6 +9,7 @@
 //            the classic token program; a pool is used once per leg.
 
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -17,6 +18,7 @@ import test from "node:test";
 import * as P from "../../live_opportunity_producer.mjs";
 import * as S from "../../sol_live_tx_signer.mjs";
 import * as X from "../../sol_live_executor.mjs";
+import { createLiveSolanaRpcClient } from "../../jito_bundle_broadcaster.mjs";
 import { loadRunnerConfig } from "../../sol_jito_runner.mjs";
 import {
   FAKE_JUPITER_BASE,
@@ -244,11 +246,12 @@ function decodeSent(wireBase64) {
  * cycle's ATAs missing at the simulated slot is created (rent from the payer), payer pays tip + fee + that rent.
  * `mutate(post, ctx)` lets a test add what a hostile route does on top (returns extra lamports taken from the payer).
  */
-function makeNet({ jupiter, borrow, cycleMints, mutate = null }) {
+function makeNet({ jupiter, borrow, cycleMints, mutate = null, tipAccounts }) {
   const flashFee = (borrow + 9_999n) / 10_000n;
   const net = createFakeSolanaNetwork({
     slot: HEAD,
     jupiter,
+    tipAccounts,
     simulate: (ctx) => {
       const ixs = ctx.tx.message.compiledInstructions;
       const keys = ctx.tx.message.staticAccountKeys;
@@ -294,8 +297,8 @@ async function liveRuntime(t, net) {
 const JITO_CFG = { currentSlot: HEAD, maxSlotLag: 10n, minProfitLamports: MIN_PROFIT, microLamportsPerCu: 0n };
 
 /** One armed cycle of one candidate over a fresh runtime. */
-async function runOne(t, { cand, jupiter, borrow = cand.borrowLamports, cycleMints = [JITOSOL, MSOL], atas = {}, confirmed = {}, mutate = null, payerLamports = null }) {
-  const net = makeNet({ jupiter, borrow, cycleMints, mutate });
+async function runOne(t, { cand, jupiter, borrow = cand.borrowLamports, cycleMints = [JITOSOL, MSOL], atas = {}, confirmed = {}, mutate = null, payerLamports = null, tipAccounts }) {
+  const net = makeNet({ jupiter, borrow, cycleMints, mutate, tipAccounts });
   for (const [k, v] of Object.entries(atas)) if (v) net.setAccount(k, v);
   for (const [k, v] of Object.entries(confirmed)) net.setConfirmedAccount(k, v);
   if (payerLamports !== null) net.setAccount(PAYER, { lamports: payerLamports });
@@ -448,6 +451,19 @@ const planWith = (processedAtas, confirmedAtas = processedAtas) =>
     confirmedSnapshots: confirmedAtas,
     contextSlot: HEAD,
   });
+
+test("a warm payer ATA address is re-read and refuses when its token owner changes", async () => {
+  const net = makeNet({ borrow: SOL, cycleMints: [JITOSOL, MSOL] });
+  for (const [address, account] of Object.entries(allExist())) net.setAccount(address, account);
+  net.setConfirmedAccount(JITO_ATA, tokenAcct(JITOSOL, 0n));
+  const rpc = createLiveSolanaRpcClient({ rpcUrls: [FAKE_RPC_URL], fetchImpl: net.fetch });
+  const read = () => X.readTriangularPayerTokenState({ rpc, payer: PAYER, mintA: JITOSOL, mintB: MSOL, minContextSlot: HEAD });
+  assert.equal((await read()).accounts[1].address, JITO_ATA);
+
+  net.setAccount(JITO_ATA, tokenAcct(JITOSOL, 0n, { owner: ATTACKER }));
+  await assert.rejects(read, { code: "PAYER_TOKEN_ACCOUNT_UNEXPECTED", message: /processed: OWNER_MISMATCH/ });
+  assert.equal(net.calls.rpc.filter((call) => call.method === "getMultipleAccounts").length, 4);
+});
 
 test("round3 F2 (planner): an existing ATA with a close authority, a delegate, frozen state, Token-2022, a foreign owner or the wrong mint refuses", () => {
   for (const [label, bad] of [
@@ -614,11 +630,17 @@ test("round3 F3 (armed, offline): a setup instruction for a Token-2022 ATA or a 
 
 test("round3 healthy: a clean 3-hop prepares (confirmed + pinned processed reads), signs with the test key and submits exactly once", async (t) => {
   const borrow = 20n * SOL;
-  const { net, rt, row } = await runOne(t, { cand: tri("r3-healthy"), jupiter: makeJupiter({ borrow, edge: 50_000_000n }), atas: allExist() });
+  const { net, rt, row } = await runOne(t, {
+    cand: tri("r3-healthy"),
+    jupiter: makeJupiter({ borrow, edge: 50_000_000n }),
+    atas: allExist(),
+    tipAccounts: [S.JITO_TIP_ACCOUNTS[0]],
+  });
   assert.equal(row.status, "SENT", row.reason);
   assert.equal(net.calls.sentBundles.length, 1, "exactly one bundle");
   assert.equal(net.calls.sentBundles[0].txs.length, 1);
   const wire = net.calls.sentBundles[0].txs[0];
+  assert.equal(crypto.createHash("sha256").update(Buffer.from(wire, "base64")).digest("hex"), "8065381564881a4f7b7e6278028453b4633bd9c13db357a20ff89621c0345cef");
   const verified = S.verifySignedV0Transaction(wire);
   assert.equal(verified.ok, true, verified.reason);
   assert.equal(verified.payer, PAYER, "signed by the throwaway test key");

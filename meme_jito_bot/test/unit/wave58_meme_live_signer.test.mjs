@@ -196,7 +196,7 @@ async function runtimeFor(t, net, { stateDir, env = armedEnv(), haltPaths = [], 
 test('M2 preserved: decoded frame -> M2 entry_intent -> simulate(sigVerify) -> atomic v0 pump.fun swap + in-tx Jito tip -> one sendBundle', async (t) => {
   const dir = temp(t);
   writeFileSync(join(dir, 'feed.jsonl'), json(m2Frame()) + '\n');
-  const net = memeNetwork();
+  const net = memeNetwork({ tipAccounts: [S.JITO_TIP_ACCOUNTS[0]] });
   const live = await runtimeFor(t, net, { stateDir: dir, clock: { now: EPOCH + 10 } }); // decided at the frame's own time
   const scannerEnv = B.deriveScannerEnv(armedEnv());
   const result = await runOnce({ stateDir: dir, env: scannerEnv, live });
@@ -213,6 +213,7 @@ test('M2 preserved: decoded frame -> M2 entry_intent -> simulate(sigVerify) -> a
   assert.equal(sim.params[1].sigVerify, true);
   assert.equal(sim.params[1].replaceRecentBlockhash, false);
   const [b64] = net.calls.sentBundles[0].txs;
+  assert.equal(crypto.createHash('sha256').update(Buffer.from(b64, 'base64')).digest('hex'), '48971d27c0fe453df41bcbedff11f8d5da56d268a20897d09f867e22f2d1b9ba');
   const verified = S.verifySignedV0Transaction(b64);
   assert.equal(verified.ok, true);
   assert.equal(verified.payer, PAYER);

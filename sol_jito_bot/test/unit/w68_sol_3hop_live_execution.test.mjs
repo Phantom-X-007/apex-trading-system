@@ -18,6 +18,7 @@
 // review findings (rent, slot pin, mint allowlist, size cap, pool reuse, ranking) live in w68_sol_3hop_review_fixes.test.mjs.
 
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1166,6 +1167,7 @@ test("W68 3-hop direct DEX legBuilders path: builds verified 3-leg Orca exact-in
     expectedTip: built.expectedTip,
     labels: built.labels,
   });
+  assert.equal(crypto.createHash("sha256").update(Buffer.from(signed.base64, "base64")).digest("hex"), "86b79c301a2757f87413bac592ba2165688cb578153096897f47f7106b7e0fc0");
   assert.equal(S.verifySignedV0Transaction(signed.base64).ok, true);
   assert.ok(signed.serializedBytes <= S.SOLANA_MAX_TX_BYTES);
 });
