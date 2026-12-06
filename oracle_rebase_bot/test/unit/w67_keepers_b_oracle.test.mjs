@@ -7,12 +7,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { isAtomicOracleRebaseRoute } from "../../oracle_rebase_live_plans.mjs";
+import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
+import * as SIG from "../../../keepers_evm/evm_live_signer.mjs";
+import { armedEnv, createMockEvm, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { buildOracleRebaseLivePlans, isAtomicOracleRebaseRoute, isBindableAtomicOracleRebaseRoute, loadOracleRebaseRoutes, oracleRebaseLiveSpec } from "../../oracle_rebase_live_plans.mjs";
+import { pendleArbConfigFromEnv, scanPendleArb } from "../../pendle_arb_scanner.mjs";
 import {
+  breakerAlertHandler,
   buildConfig,
   evaluateOracleRebaseWithLatencyGate,
   isAtomicSignerSimulatedPlan,
   latencyGateInputsForPlan,
+  openOracleRebaseLive,
   runCycle,
   signerBreakerBridge,
   signerSimulatedGate,
@@ -103,6 +109,116 @@ describe("KEEPERS-B-8: L2 cost lane on the oracle_rebase revert breaker", () => 
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
       fs.rmSync(mainDir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// PR #692 review (Gemini cross-provider, CHANGES_REQUESTED): P1-2, P1-3, P1-4, P2-1, P2-2 on the oracle_rebase copy
+// ---------------------------------------------------------------------------------------------------------------
+const A = (n) => `0x${n.toString(16).padStart(40, "0")}`;
+const EXECUTOR = A(0xe7e7);
+const WETH = E.WRAPPED_NATIVE_BY_CHAIN[1];
+const flashRoute = (over = {}) => ({
+  chainId: 1, path: "FLASH_STEPS", profitToken: WETH, minProfit: "1000000000000000", flashUsdMicroToRaw: "1000000000000",
+  flash: { kind: "BALANCER", provider: A(0xba), loanToken: WETH, amount: "FROM_PLAN" },
+  steps: [{ kind: "erc4626Redeem", vault: A(0x31), asset: WETH, receiver: "$EXECUTOR", owner: "$EXECUTOR" }],
+  ...over,
+});
+
+describe("P1-3: the matured-PT atomic redeem binds a FLASH_STEPS FROM_PLAN route", () => {
+  it("buildOracleRebaseLivePlans sizes pendle-arb-pt-matured-redeem-04 from its optimalNotionalUsdMicro", async () => {
+    const scan = await scanPendleArb({ cfg: pendleArbConfigFromEnv({}), rpc: null, nowMs: NOW, sample: true });
+    const matured = scan.plans.find((p) => p.opportunityId === "pendle-arb-pt-matured-redeem-04");
+    assert.equal(matured.convergenceMode, "MATURED_PT_ATOMIC_REDEEM");
+    assert.equal(typeof matured.optimalNotionalUsdMicro, "bigint");
+    const routes = loadOracleRebaseRoutes({ ORACLE_REBASE_EXECUTION_ROUTES_JSON: JSON.stringify({ "pendle-arb-pt-matured-redeem-04": flashRoute() }) });
+    const { plans, skipped } = buildOracleRebaseLivePlans({
+      scans: [{ scanner: "pendle_arb", plans: [matured] }], acceptedIds: new Set([matured.opportunityId]), routes,
+      executorByChain: new Map([[1, EXECUTOR]]), nativeUsdMicro: 3_000_000_000n,
+    });
+    assert.deepEqual(skipped, []);
+    assert.equal(plans.length, 1);
+    const args = E.abiDecode(["uint8", "address", "address", "uint256", `${E.STEP_TUPLE}[]`, "address", "uint256"], `0x${plans[0].data.slice(10)}`);
+    assert.equal(args[3], matured.optimalNotionalUsdMicro * 1_000_000_000_000n, "flash amount = notional x route scale");
+  });
+  it("a pull-to-par plan is never sized from its notional", () => {
+    const routes = loadOracleRebaseRoutes({ ORACLE_REBASE_EXECUTION_ROUTES_JSON: JSON.stringify({ ptp: flashRoute() }) });
+    const plan = { opportunityId: "ptp", kind: "PENDLE_MATURITY_CONVERGENCE_PLAN", convergenceMode: "NEAR_MATURITY_PULL_TO_PAR", optimalNotionalUsdMicro: 5_000_000n };
+    const { plans, skipped } = buildOracleRebaseLivePlans({ scans: [{ scanner: "pendle_arb", plans: [plan] }], acceptedIds: new Set(["ptp"]), routes, executorByChain: new Map([[1, EXECUTOR]]) });
+    assert.equal(plans.length, 0);
+    assert.match(skipped[0].reason, /^ROUTE_INVALID/);
+  });
+});
+
+describe("P1-2 / P2-1 / P1-4 on the oracle_rebase breaker copy", () => {
+  const armedConfig = { chains: new Map([[1, { submitMode: "relays" }], [8453, { submitMode: "sequencer" }]]) };
+  it("2 mainnet reverts -> 1 Base fill -> 3rd mainnet revert trips and latches HALT", () => {
+    const dir = tmp();
+    try {
+      const bridge = signerBreakerBridge({ breaker: createCircuitBreaker({ stateDir: dir, now: () => NOW }), armedConfig, nativeUsdFor: () => 2_000n * USD_MICRO });
+      bridge.recordRevert({ chainId: 1, gasCostWei: 10n ** 13n });
+      bridge.recordRevert({ chainId: 1, gasCostWei: 10n ** 13n });
+      bridge.recordSuccess({ chainId: 8453 });
+      const r = bridge.recordRevert({ chainId: 1, gasCostWei: 10n ** 13n });
+      assert.deepEqual([r.tripped, r.latched, fs.existsSync(path.join(dir, "HALT"))], [true, true, true]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it("missing submit mode is strict; strict $24 + L2 $2 over the $25 cap latches HALT; pager keeps BREAKER_L2_ALERT", () => {
+    const dir = tmp();
+    const pager = tmp();
+    try {
+      assert.equal(revertLaneFor(8453, undefined), "strict");
+      const brk = createCircuitBreaker({ stateDir: dir, now: () => NOW });
+      brk.recordRevert({ gasUsdMicro: 24n * USD_MICRO, lane: "strict" });
+      assert.deepEqual([brk.recordRevert({ gasUsdMicro: 2n * USD_MICRO, lane: "l2" }).latched, fs.existsSync(path.join(dir, "HALT"))], [true, true]);
+      const p = createCircuitBreaker({ stateDir: pager, now: () => NOW, onAlert: breakerAlertHandler({ stateDir: pager, now: () => NOW }) });
+      p.recordRevert({ gasUsdMicro: 26n * USD_MICRO, lane: "l2" });
+      const ev = JSON.parse(fs.readFileSync(path.join(pager, "events.jsonl"), "utf8").trim());
+      assert.deepEqual([ev.type, ev.alertType, ev.page], ["BREAKER_L2_ALERT", "L2_REVERT_COOLDOWN", true]);
+      assert.equal(fs.existsSync(path.join(pager, "HALT")), false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(pager, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("P2-2: only routes that bind on an armed executor count as atomic", () => {
+  it("isBindableAtomicOracleRebaseRoute: armed chain, FROM_PLAN scale and a valid encoding are required", () => {
+    const executorByChain = new Map([[1, EXECUTOR]]);
+    assert.equal(isBindableAtomicOracleRebaseRoute(flashRoute(), { executorByChain }), true);
+    assert.equal(isBindableAtomicOracleRebaseRoute(flashRoute({ chainId: 8453 }), { executorByChain }), false);
+    assert.equal(isBindableAtomicOracleRebaseRoute(flashRoute({ flashUsdMicroToRaw: "0" }), { executorByChain }), false);
+    assert.equal(isBindableAtomicOracleRebaseRoute(flashRoute({ minProfit: "0" }), { executorByChain }), false);
+    assert.equal(isBindableAtomicOracleRebaseRoute(flashRoute({ path: "UNIV4_UNLOCK" }), { executorByChain }), false);
+    assert.equal(isBindableAtomicOracleRebaseRoute(flashRoute(), { executorByChain: new Map() }), false);
+  });
+});
+
+describe("P2-2: openOracleRebaseLive reports only bindable routes as atomic", () => {
+  it("an unbindable or other-chain route stays on the latency gate", async () => {
+    const dir = tempDir();
+    const mock = createMockEvm({ executor: EXECUTOR, onCall: () => null });
+    try {
+      const keyFile = writeKeyFile(dir);
+      const routes = { good: flashRoute(), "no-scale": flashRoute({ flashUsdMicroToRaw: undefined }), "other-chain": flashRoute({ chainId: 8453 }) };
+      const env = { ...armedEnv("ORACLE_REBASE", { keyFile, executor: EXECUTOR }), ORACLE_REBASE_EXECUTION_ROUTES_JSON: JSON.stringify(routes) };
+      const stateDir = path.join(dir, "state");
+      const cfg = buildConfig({ ...env, ORACLE_REBASE_LIVE_ARMED: "0" }, { stateDir });
+      const live = await openOracleRebaseLive({
+        env, cfg, armedConfig: SIG.resolveLiveArming(env, oracleRebaseLiveSpec(env)).config, breaker: createCircuitBreaker({ stateDir, now: () => NOW }),
+        deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } }, now: () => NOW,
+      });
+      try {
+        assert.deepEqual(["good", "no-scale", "other-chain", "missing"].map((id) => live.isAtomicRoute(id)), [true, false, false, false]);
+      } finally {
+        live.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

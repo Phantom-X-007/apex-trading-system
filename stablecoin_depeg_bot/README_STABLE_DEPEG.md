@@ -86,12 +86,15 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   (`STABLE_DEPEG_EXECUTION_ROUTES_JSON`), through `executeBatchSteps` (Sky LitePSM / Curve / Fluid direct legs) or
   `executeFlashSteps`. W67 (R-118 / KEEPERS-B-2): those V3 routes are atomic and end flat with an on-chain `minProfit`, so
   they hold no depeg inventory and are judged by the atomic-route gate (hard broken-peg breaker on the scanned depeg and on
-  a verified live-state row, forbidden algorithmic assets, the scanner's net hurdle). The redemption-solvency gate stays in
-  force for every plan that is not on an atomic route.
+  the verified live-state row of every leg, forbidden algorithmic assets on every leg, the scanner's net hurdle). A route
+  counts as atomic only if it binds on an armed V3 executor. The redemption-solvency gate stays in force for every other
+  plan.
 - **Revert breaker (W67, KEEPERS-B-8):** Ethereum mainnet relay routes and non-L2 chains keep the strict 3-revert latching
   `HALT`. Reverts on an L2 rollup in sequencer mode use a cost lane: the same rolling USD cap or
   `STABLE_DEPEG_L2_MAX_CONSECUTIVE_REVERTS` (10) trips a paged cooldown (`BREAKER_L2_ALERT` event, `PAGE` line) that clears
-  when the window rolls; the `STABLE_DEPEG_L2_MAX_COOLDOWNS_PER_DAY`-th (3) cooldown in 24 h latches `HALT`.
+  when the window rolls; the `STABLE_DEPEG_L2_MAX_COOLDOWNS_PER_DAY`-th (3) cooldown in 24 h, or strict-lane spend helping
+  exceed the USD cap, latches `HALT`. A fill clears only its own lane (an L2 fill never resets the mainnet count); an
+  unknown submit mode is strict.
 - **Before signing:** the halt files (`state/paper/GLOBAL_HALT`, `state/paper/mev_bot/HALT`, this bot's `HALT`; any stat error
   other than ENOENT counts as halted), the bot's circuit breaker, `eth_call` + `eth_estimateGas` of the exact calldata,
   the V3 profit probe (`minProfit = type(uint256).max` -> `InsufficientProfit(actual)`, then `minProfit` just under it),

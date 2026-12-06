@@ -54,7 +54,7 @@ import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const ORACLE_REBASE_SOAK_METRICS = new SoakMetrics();
-import { buildOracleRebaseLivePlans, isAtomicOracleRebaseRoute, loadOracleRebaseRoutes, oracleRebaseLiveSpec } from "./oracle_rebase_live_plans.mjs";
+import { buildOracleRebaseLivePlans, isBindableAtomicOracleRebaseRoute, loadOracleRebaseRoutes, oracleRebaseLiveSpec } from "./oracle_rebase_live_plans.mjs";
 import { MATURITY_MODE_ATOMIC_REDEEM, pendleArbConfigFromEnv, scanPendleArb } from "./pendle_arb_scanner.mjs";
 import {
   DEFAULT_PENDLE_LIVE_STATE_REL_PATH,
@@ -993,7 +993,16 @@ export function signerBreakerBridge({ breaker, armedConfig, nativeUsdFor }) {
       const lane = revertLaneFor(chainId, armedConfig?.chains?.get(chainId)?.submitMode);
       return breaker.recordRevert({ gasUsdMicro: weiToUsdUnits(gasCostWei, usdMicro, 6), lane });
     },
-    recordSuccess: () => breaker.recordSuccess(),
+    // P1-2: a fill clears only its own lane (an L2 fill never resets the mainnet strict 3-revert count).
+    recordSuccess: ({ chainId } = {}) => breaker.recordSuccess({ lane: revertLaneFor(chainId, armedConfig?.chains?.get(chainId)?.submitMode) }),
+  };
+}
+
+/** KEEPERS-B-8 / P1-4: the L2 cooldown pager; the event keeps type BREAKER_L2_ALERT and carries the breaker's alertType. */
+export function breakerAlertHandler({ stateDir, now = () => Date.now(), say = () => {} }) {
+  return (a) => {
+    appendEvent(path.join(stateDir, "events.jsonl"), { ts: now(), ...a, alertType: a.type, type: "BREAKER_L2_ALERT" });
+    say(`PAGE ${a.type} reasons=${a.reasons.join(",")} rolling_usd_micro=${a.rollingRevertGasUsdMicro} cooldowns_24h=${a.l2CooldownsToday}`);
   };
 }
 
@@ -1033,11 +1042,13 @@ export async function openOracleRebaseLive({ env, cfg, armedConfig, breaker, dep
     },
   });
   const executorByChain = new Map([...armedConfig.chains.values()].filter((c) => c.executorV3).map((c) => [c.chainId, c.executorV3]));
+  // P2-2: only routes that bind on an armed executor count as atomic (routes are fixed for the process lifetime).
+  const atomicRouteIds = new Set([...routes].filter(([, r]) => isBindableAtomicOracleRebaseRoute(r, { executorByChain, nativeUsdMicro: nativeUsdFor })).map(([k]) => k));
   return {
     signerAddress: session.signerAddress,
     chains: session.chains,
     session,
-    isAtomicRoute: (opportunityId) => isAtomicOracleRebaseRoute(routes.get(String(opportunityId ?? "").toLowerCase())),
+    isAtomicRoute: (opportunityId) => atomicRouteIds.has(String(opportunityId ?? "").toLowerCase()),
     async execute({ scans, acceptedIds }) {
       const built = buildOracleRebaseLivePlans({ scans, acceptedIds, routes, executorByChain, nativeUsdMicro: nativeUsdFor });
       const res = await session.executePlans(built.plans);
@@ -1072,10 +1083,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       ...cfg.breaker,
       now,
       // KEEPERS-B-8: an L2 cooldown pages loudly (events.jsonl + stdout) instead of latching a manual HALT.
-      onAlert: (a) => {
-        appendEvent(path.join(cfg.stateDir, "events.jsonl"), { ts: now(), type: "BREAKER_L2_ALERT", ...a });
-        say(`PAGE ${a.type} reasons=${a.reasons.join(",")} rolling_usd_micro=${a.rollingRevertGasUsdMicro} cooldowns_24h=${a.l2CooldownsToday}`);
-      },
+      onAlert: breakerAlertHandler({ stateDir: cfg.stateDir, now, say }),
     });
     let live = null;
     if (arming.armed) {

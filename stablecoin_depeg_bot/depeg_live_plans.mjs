@@ -48,6 +48,29 @@ export function loadDepegRoutes(env) {
 const resolveNativeUsd = (nativeUsdMicro, chainId) => (typeof nativeUsdMicro === "function" ? nativeUsdMicro(chainId) : nativeUsdMicro);
 
 /**
+ * P2-2: the route is atomic AND binds for real: its chain has an armed V3 executor, a FROM_PLAN flash has a positive
+ * `flashUsdMicroToRaw` scale, and bindV3Route encodes it (sentinel flash amount 1). A broken route stays on the full
+ * solvency gate instead of being reported as accepted and then skipped at bind time.
+ */
+export function isBindableAtomicDepegRoute(route, { executorByChain, nativeUsdMicro = null } = {}) {
+  if (!isAtomicDepegRoute(route)) return false;
+  try {
+    const chainId = Number(route.chainId);
+    const executor = executorByChain?.get(chainId);
+    if (!executor) return false;
+    let amount;
+    if (route.path === "FLASH_STEPS" && route.flash?.amount === "FROM_PLAN") {
+      if (!route.flashUsdMicroToRaw || BigInt(route.flashUsdMicroToRaw) <= 0n) return false;
+      amount = 1n;
+    }
+    bindV3Route(route, { executor, overrides: { amount }, nativeUsdMicro: resolveNativeUsd(nativeUsdMicro, chainId) });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * V3 plans for this cycle's actionable plans. `acceptedIds`: opportunityIds the redemption / par-arb gate accepted;
  * `nativeUsdMicro`: USD micro per native unit (BigInt or `(chainId) => BigInt | null`) for live profit-to-wei valuation.
  */

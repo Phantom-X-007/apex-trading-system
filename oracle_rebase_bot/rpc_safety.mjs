@@ -951,11 +951,12 @@ export function writeHalt(stateDir, reason) {
 
 /**
  * KEEPERS-B-8: rollups whose sequencer includes (and charges) a reverted transaction, so a lost race there is a priced
- * event, not a fault. Ethereum mainnet, every other chain and every relays-mode route stay on the strict lane.
+ * event, not a fault. Only an allowlisted rollup in "sequencer" / "public" mode is on the cost lane; Ethereum mainnet,
+ * every other chain, relays mode and a missing / unknown mode fail closed to the strict lane.
  */
 export const L2_COST_BREAKER_CHAIN_IDS = Object.freeze(new Set([10, 130, 480, 8453, 42161, 59144, 81457, 534352]));
 export function revertLaneFor(chainId, submitMode) {
-  return L2_COST_BREAKER_CHAIN_IDS.has(Number(chainId)) && submitMode !== "relays" ? "l2" : "strict";
+  return L2_COST_BREAKER_CHAIN_IDS.has(Number(chainId)) && (submitMode === "sequencer" || submitMode === "public") ? "l2" : "strict";
 }
 const BREAKER_DAY_MS = 86_400_000;
 
@@ -964,8 +965,10 @@ const BREAKER_DAY_MS = 86_400_000;
  *   - strict lane (default: Ethereum mainnet relay routes and every non-L2 chain): trips and LATCHES the HALT file when
  *     rolling revert gas in windowS > maxRollingRevertGasUsdMicro OR strict consecutive reverts >= maxConsecutiveReverts.
  *   - l2 lane (KEEPERS-B-8): trips on the same rolling USD cap OR >= l2MaxConsecutiveReverts L2 reverts in the window
- *     not yet cleared by a success, pages through onAlert and auto-clears as the window rolls (no HALT file); the
- *     l2MaxCooldownsPerDay-th L2 cooldown inside 24 h latches the HALT file.
+ *     not yet cleared by an L2 success, pages through onAlert and auto-clears as the window rolls (no HALT file). It
+ *     still latches the HALT file when strict-lane reverts helped exceed the rolling USD cap, when the strict
+ *     consecutive count is reached, or on the l2MaxCooldownsPerDay-th L2 cooldown inside 24 h.
+ *   - recordSuccess({ lane }): "strict" clears only the strict consecutive count, "l2" only the L2 streak, null both.
  */
 export function createCircuitBreaker({
   stateDir,
@@ -1088,9 +1091,12 @@ export function createCircuitBreaker({
       state.reverts.push({ ts, gasUsdMicro, lane, cleared: false });
       if (lane === "strict") state.consecutive += 1;
       state.l2Cooldowns = state.l2Cooldowns.filter((t) => t <= ts && ts - t < BREAKER_DAY_MS);
-      const { live: _live, ...ev } = evaluate(state, ts);
+      const { live, ...ev } = evaluate(state, ts);
       if (ev.tripped && lane === "l2" && !wasTripped) state.l2Cooldowns.push(ts);
-      const latched = ev.tripped && (lane === "strict" || state.l2Cooldowns.length >= l2MaxCooldownsPerDay);
+      const strictSpend = ev.reasons.includes("ROLLING_REVERT_GAS_EXCEEDED") && live.some((r) => r.lane === "strict");
+      const latched = ev.tripped && (
+        lane === "strict" || ev.reasons.includes("CONSECUTIVE_REVERTS") || strictSpend || state.l2Cooldowns.length >= l2MaxCooldownsPerDay
+      );
       save(state);
       if (latched) {
         writeHalt(stateDir, `circuit breaker tripped: ${ev.reasons.join(",")} lane=${lane} rolling_usd_micro=${ev.rollingRevertGasUsdMicro}`);
@@ -1109,12 +1115,14 @@ export function createCircuitBreaker({
     }
   }
 
-  function recordSuccess() {
+  function recordSuccess({ lane = null } = {}) {
     try {
+      if (lane !== null && lane !== "strict" && lane !== "l2") throw new SafetyError("INVALID_INPUT", "success lane must be strict, l2 or null");
       const ts = now();
       const state = load();
-      state.consecutive = 0;
-      state.reverts = state.reverts.filter(inWindow(ts)).map((r) => ({ ...r, cleared: true }));
+      if (lane !== "l2") state.consecutive = 0; // an L2 fill never clears the mainnet strict count
+      const clearL2 = lane !== "strict"; // a mainnet fill never clears the L2 streak
+      state.reverts = state.reverts.filter(inWindow(ts)).map((r) => (clearL2 && r.lane === "l2" ? { ...r, cleared: true } : r));
       save(state);
       const { live: _live, ...ev } = evaluate(state, ts);
       return ev;

@@ -61,7 +61,7 @@ import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const DEPEG_SOAK_METRICS = new SoakMetrics();
-import { buildDepegLivePlans, depegLiveSpec, isAtomicDepegRoute, loadDepegRoutes } from "./depeg_live_plans.mjs";
+import { buildDepegLivePlans, depegLiveSpec, isBindableAtomicDepegRoute, loadDepegRoutes } from "./depeg_live_plans.mjs";
 import {
   ACTIVE_REDEMPTION_RAILS,
   DEFAULT_DEPEG_LIVE_STATE_REL_PATH,
@@ -528,6 +528,12 @@ export function atomicPsmGateInputs(plan, inferred, { minNetMarginBps = 0n } = {
   };
 }
 
+/** P1-1: every token symbol a depeg plan touches (stable, borrow / reserve token, intermediate token, both pair legs). */
+export function depegPlanLegs(plan) {
+  const legs = [plan?.protocolStable, plan?.borrowToken, plan?.intermediateToken, ...String(plan?.pair ?? "").split("/")];
+  return [...new Set(legs.map((v) => (typeof v === "string" ? v.trim().toUpperCase() : "")).filter(Boolean))];
+}
+
 function inferRedemptionRailForPlan(item) {
   const stable = String(item?.protocolStable || item?.intermediateToken || item?.pair?.split("/")?.[0] || "")
     .trim()
@@ -623,6 +629,7 @@ export async function runCycle({
     const gated = atomicRoute
       ? evaluateAtomicDepegRouteGate({
           asset: inferred.asset,
+          legs: depegPlanLegs(plan),
           regime: plan.regime,
           depegBp: plan.depegBp,
           netProfitUsdMicro: plan.netProfitUsdMicro,
@@ -1163,7 +1170,16 @@ export function signerBreakerBridge({ breaker, armedConfig, nativeUsdFor }) {
       const lane = revertLaneFor(chainId, armedConfig?.chains?.get(chainId)?.submitMode);
       return breaker.recordRevert({ gasUsdMicro: weiToUsdUnits(gasCostWei, usdMicro, 6), lane });
     },
-    recordSuccess: () => breaker.recordSuccess(),
+    // P1-2: a fill clears only its own lane (an L2 fill never resets the mainnet strict 3-revert count).
+    recordSuccess: ({ chainId } = {}) => breaker.recordSuccess({ lane: revertLaneFor(chainId, armedConfig?.chains?.get(chainId)?.submitMode) }),
+  };
+}
+
+/** KEEPERS-B-8 / P1-4: the L2 cooldown pager; the event keeps type BREAKER_L2_ALERT and carries the breaker's alertType. */
+export function breakerAlertHandler({ stateDir, now = () => Date.now(), say = () => {} }) {
+  return (a) => {
+    appendEvent(path.join(stateDir, "events.jsonl"), { ts: now(), ...a, alertType: a.type, type: "BREAKER_L2_ALERT" });
+    say(`PAGE ${a.type} reasons=${a.reasons.join(",")} rolling_usd_micro=${a.rollingRevertGasUsdMicro} cooldowns_24h=${a.l2CooldownsToday}`);
   };
 }
 
@@ -1203,11 +1219,13 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
     },
   });
   const executorByChain = new Map([...armedConfig.chains.values()].filter((c) => c.executorV3).map((c) => [c.chainId, c.executorV3]));
+  // P2-2: only routes that bind on an armed executor count as atomic (routes are fixed for the process lifetime).
+  const atomicRouteIds = new Set([...routes].filter(([, r]) => isBindableAtomicDepegRoute(r, { executorByChain, nativeUsdMicro: nativeUsdFor })).map(([k]) => k));
   return {
     signerAddress: session.signerAddress,
     chains: session.chains,
     session,
-    isAtomicRoute: (opportunityId) => isAtomicDepegRoute(routes.get(String(opportunityId ?? "").toLowerCase())),
+    isAtomicRoute: (opportunityId) => atomicRouteIds.has(String(opportunityId ?? "").toLowerCase()),
     async execute({ plans, acceptedIds }) {
       const built = buildDepegLivePlans({ plans, acceptedIds, routes, executorByChain, nativeUsdMicro: nativeUsdFor });
       const res = await session.executePlans(built.plans);
@@ -1242,10 +1260,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       ...cfg.breaker,
       now,
       // KEEPERS-B-8: an L2 cooldown pages loudly (events.jsonl + stdout) instead of latching a manual HALT.
-      onAlert: (a) => {
-        appendEvent(path.join(cfg.stateDir, "events.jsonl"), { ts: now(), type: "BREAKER_L2_ALERT", ...a });
-        say(`PAGE ${a.type} reasons=${a.reasons.join(",")} rolling_usd_micro=${a.rollingRevertGasUsdMicro} cooldowns_24h=${a.l2CooldownsToday}`);
-      },
+      onAlert: breakerAlertHandler({ stateDir: cfg.stateDir, now, say }),
     });
     let live = null;
     if (arming.armed) {

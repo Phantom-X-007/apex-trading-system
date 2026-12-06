@@ -47,8 +47,36 @@ export function loadOracleRebaseRoutes(env) {
   return parseRouteTable(env.ORACLE_REBASE_EXECUTION_ROUTES_JSON, "ORACLE_REBASE_EXECUTION_ROUTES_JSON");
 }
 
-const planFlashUsdMicro = (p) => [p.optimalFlashLoanUsdMicro, p.optimalFlashUsdMicro, p.flashLoanUsdMicro].find((v) => typeof v === "bigint" && v > 0n) ?? null;
+// P1-3: a matured-PT atomic redeem flash-borrows exactly its optimalNotionalUsdMicro (buildPendlePlan); no other plan
+// kind may size a FROM_PLAN flash from a notional.
+const maturedRedeemNotional = (p) =>
+  p?.kind === "PENDLE_MATURITY_CONVERGENCE_PLAN" && p?.convergenceMode === "MATURED_PT_ATOMIC_REDEEM" ? p.optimalNotionalUsdMicro : null;
+const planFlashUsdMicro = (p) =>
+  [p.optimalFlashLoanUsdMicro, p.optimalFlashUsdMicro, p.flashLoanUsdMicro, maturedRedeemNotional(p)].find((v) => typeof v === "bigint" && v > 0n) ?? null;
 const resolveNativeUsd = (nativeUsdMicro, chainId) => (typeof nativeUsdMicro === "function" ? nativeUsdMicro(chainId) : nativeUsdMicro);
+
+/**
+ * P2-2: the route is atomic AND binds for real: its chain has an armed V3 executor, a FROM_PLAN flash has a positive
+ * `flashUsdMicroToRaw` scale, and bindV3Route encodes it (sentinel flash amount 1). A broken route stays on the strict
+ * latency gate instead of being reported as accepted and then skipped at bind time.
+ */
+export function isBindableAtomicOracleRebaseRoute(route, { executorByChain, nativeUsdMicro = null } = {}) {
+  if (!isAtomicOracleRebaseRoute(route)) return false;
+  try {
+    const chainId = Number(route.chainId);
+    const executor = executorByChain?.get(chainId);
+    if (!executor) return false;
+    let amount;
+    if (route.path === "FLASH_STEPS" && route.flash?.amount === "FROM_PLAN") {
+      if (!route.flashUsdMicroToRaw || BigInt(route.flashUsdMicroToRaw) <= 0n) return false;
+      amount = 1n;
+    }
+    bindV3Route(route, { executor, overrides: { amount }, nativeUsdMicro: resolveNativeUsd(nativeUsdMicro, chainId) });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * V3 plans for this cycle's scanner plans. `acceptedIds` is the set of opportunityIds the latency / spread gate

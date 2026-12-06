@@ -495,12 +495,14 @@ export function evaluateRedemptionParArbGate({
  * transaction; the executor enforces minProfit > 0 and no balance decrease, so it ends flat plus profit). Such a route
  * holds no inventory across time, so the redemption-solvency terms (rail, backing ratio, contract identity, capacity,
  * settlement, time value, haircut) protect nothing and blocked 100% of sends. Kept, fail closed: the hard broken-peg
- * breaker on the scanner's on-chain depeg and on a verified live-state row (a knife-catch block), the forbidden
- * algorithmic asset list, and the scanner's own exact net hurdle (net > 0, margin >= minNetMarginBps). Routes that
- * are not atomic keep evaluateRedemptionParArbGate in full.
+ * breaker on the scanner's on-chain depeg and on the verified live-state row of EVERY leg (a knife-catch block), the
+ * forbidden algorithmic asset list on EVERY leg (`asset` plus `legs`: the plan's stable, borrow / reserve token,
+ * intermediate token and both pair symbols), and the scanner's own exact net hurdle (net > 0, margin >=
+ * minNetMarginBps). Routes that are not atomic keep evaluateRedemptionParArbGate in full.
  */
 export function evaluateAtomicDepegRouteGate({
   asset,
+  legs = [],
   regime = null,
   depegBp = null,
   netProfitUsdMicro = null,
@@ -511,20 +513,26 @@ export function evaluateAtomicDepegRouteGate({
   env = process.env,
 } = {}) {
   assertDisarmed(env);
-  const sym = typeof asset === "string" && asset.trim().length > 0 ? asset.trim().toUpperCase() : "UNKNOWN";
+  const norm = (v) => (typeof v === "string" ? v.trim().toUpperCase() : "");
+  const syms = [...new Set([asset, ...(Array.isArray(legs) ? legs : [])].map(norm).filter(Boolean))];
+  const sym = syms[0] ?? "UNKNOWN";
   const breakerBp = reqBig("hardDepegCircuitBreakerBp", hardDepegCircuitBreakerBp, { min: 1n, max: BPS });
   const minNetBp = reqBig("minNetMarginBps", minNetMarginBps, { min: 0n, max: BPS });
   const absBp = (v) => (typeof v === "bigint" ? (v < 0n ? -v : v) : null);
   const dep = absBp(depegBp);
-  const row = depegLiveState?.verified === true ? depegLiveState.stablecoins?.find((r) => r.asset === sym) : null;
-  const liveDev = absBp(row?.pegDeviationBps);
+  const rows = depegLiveState?.verified === true && Array.isArray(depegLiveState.stablecoins) ? depegLiveState.stablecoins : [];
+  const liveBroken = rows.some((r) => syms.includes(r?.asset) && (absBp(r.pegDeviationBps) ?? 0n) > breakerBp);
   const reasons = [];
   let hardKnifeCatchBlocked = false;
-  if (regime === "BROKEN_PEG_BLOCKED" || dep === null || dep > breakerBp || (liveDev !== null && liveDev > breakerBp)) {
+  if (syms.length === 0) {
+    reasons.push("PLAN_LEGS_UNKNOWN");
+    hardKnifeCatchBlocked = true;
+  }
+  if (regime === "BROKEN_PEG_BLOCKED" || dep === null || dep > breakerBp || liveBroken) {
     reasons.push("BROKEN_PEG_CIRCUIT_BREAKER");
     hardKnifeCatchBlocked = true;
   }
-  if (FORBIDDEN_ALGO_ASSETS.has(sym)) {
+  if (syms.some((s) => FORBIDDEN_ALGO_ASSETS.has(s))) {
     reasons.push("ALGORITHMIC_OR_UNBACKED_STABLECOIN_HARD_REFUSED");
     hardKnifeCatchBlocked = true;
   }
@@ -538,6 +546,7 @@ export function evaluateAtomicDepegRouteGate({
     failClosed: !accepted,
     hardKnifeCatchBlocked,
     asset: sym,
+    legs: syms,
     redemptionRail: "ATOMIC_NO_INVENTORY",
     parDiscountBps: dep ?? 0n,
     netEdgeBps: typeof netMarginBps === "bigint" ? netMarginBps : 0n,
