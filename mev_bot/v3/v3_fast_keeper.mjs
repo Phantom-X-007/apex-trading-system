@@ -47,13 +47,13 @@ import { fileURLToPath } from "node:url";
 import { ethers } from "ethers";
 import { assertLaunchLockIntact } from "../verify_launch_lock.mjs";
 import {
-  CHAIN_ID, ROOT, KIT_DIR, TOKENS, POOLS, IFACE, ethCall, decodeResult, makeRpc, makeFailoverRpc, rpcUrlsFromEnv, loadArtifact, fetchHlMids, redactUrl, errText, sanitizeLogText,
+  CHAIN_ID, ROOT, KIT_DIR, TOKENS, POOLS, IFACE, HYPERLEND, ethCall, decodeResult, makeRpc, makeFailoverRpc, rpcUrlsFromEnv, loadArtifact, fetchHlMids, redactUrl, errText, sanitizeLogText,
   createCoalescedRunner, sleep,
 } from "../hyperevm_common.mjs";
 import {
   Breaker, parseBreakerState, createKeeper, loadConfig, makeIndexRpc, feePlan, smallBlockLimit, findSpreads, findCycles, findWoofiArbs,
   poolDepthUsd, v3ArbCall, woofiArbCall, poolStep, algebraDecayView, priorityBid, minProfitFloor, usdToRaw, usdToRawCeil, rawToUsd,
-  tokenMeta, CYCLE_HUBS, WOOFI_REVERIFY_MS, ALGEBRA_REGIMES,
+  tokenMeta, tokenUsd, CYCLE_HUBS, WOOFI_REVERIFY_MS, ALGEBRA_REGIMES, candidateBidShare, dailyGasCapWei,
 } from "../keeper_engine.mjs";
 import {
   V3_KIT_VERSION, armedUrlProblem, makeFastProvider, makeFastRpc, makeHeaderRpc, makeCountingRpc, makeMicroBatchRpc, createHeadTracker,
@@ -156,6 +156,16 @@ const PREWARM_DEBT_TOLERANCE = 0.005;                    // a debt change above 
 const PREWARM_LT_TOLERANCE = 0.001;                      // a weighted liquidation-threshold change (collateral mix) invalidates it
 const WAD = 10n ** 18n;
 const CLOSE_FACTOR_HF = 95n * 10n ** 16n;                // the sealed planLiquidation's 100% close-factor tier (HF < 0.95)
+const SLOT_WAIT_MAX_MS = 10_000;                         // a sealed send in flight without a claim is waited on at most this long
+// the sealed gate refusals a deadline barrier (+Infinity floor) produces mid-send; reported as the deadline refusal
+const DEADLINE_MASKED = new Set(["SKIP_BELOW_MIN_PROFIT", "SKIP_RESIM_PROFIT_VANISHED"]);
+// keeper_engine's AAVE interfaces (not exported): cold-start metadata and the oracle re-price of a pre-warmed template
+const AAVE_V3 = {
+  provider: new ethers.Interface(["function getPoolDataProvider() view returns (address)", "function getPriceOracle() view returns (address)"]),
+  pool: new ethers.Interface(["function getReservesList() view returns (address[])"]),
+  oracle: new ethers.Interface(["function getAssetPrice(address) view returns (uint256)"]),
+  erc20: new ethers.Interface(["function decimals() view returns (uint8)"]),
+};
 
 /**
  * The position fingerprint of a HyperLend health row: debt in base units and 1/LT (collateralBase / (HF x debtBase)),
@@ -799,12 +809,17 @@ const jsonSafe = (v, space) => JSON.stringify(v, (k, x) => (typeof x === "bigint
  * the sealed planBid's read (it reads maxPrioritySpendUsd, then minProfitUsd, synchronously: that pair gets the base, so
  * the floor can never cut a bid); planOff stops the sealed HyperLend stage after its health read.
  * minProfitUsd (APEX_V3_MIN_PROFIT_USD) replaces the base floor.
- * W68: a gate read is +Infinity (nothing passes it, no bid is touched) once another stage claimed the scan's slot
- * (scan.claimedBy, the fast lane) or the scan is past its small-block send deadline (scan.pastDeadline()). */
+ * W68: the scan has ONE send slot. A gate read is +Infinity (nothing passes it, no bid is touched) while another stage
+ * holds the slot (scan.claimedBy) or has broadcast (scan.broadcastBy), and once the scan is past its small-block send
+ * deadline (scan.pastDeadline()). A stage whose send is already in flight without an explicit claim (the sealed Morpho
+ * stage) claims the slot at its first gate read (scan.implicitClaim). bypassFloor (the fast lane, the arb's own send)
+ * ignores scan.floorUsd: the base floor gates it. */
 export function scopedConfig(base, scope, minProfitUsd = null) {
   const barred = (s) => {
     const sc = s?.scan;
     if (!sc) return false;
+    if (sc.claimedBy == null && !sc.broadcastBy && s.stage && typeof sc.implicitClaim === "function") sc.implicitClaim(s.stage);
+    if (sc.broadcastBy && sc.broadcastBy !== s.stage) return true;
     if (sc.claimedBy != null && sc.claimedBy !== s.stage) return true;
     return typeof sc.pastDeadline === "function" && sc.pastDeadline() === true;
   };
@@ -815,7 +830,7 @@ export function scopedConfig(base, scope, minProfitUsd = null) {
       if (s) s.lastKey = k;
       if (k === "minProfitUsd") {
         if (!bidRead && barred(s)) return Infinity;
-        return Math.max(minProfitUsd ?? t.minProfitUsd, bidRead ? -Infinity : s?.scan?.floorUsd ?? -Infinity);
+        return Math.max(minProfitUsd ?? t.minProfitUsd, bidRead || s?.bypassFloor ? -Infinity : s?.scan?.floorUsd ?? -Infinity);
       }
       if (k === "liqMaxBorrowers" && s?.planOff) return 0;
       return Reflect.get(t, k, r);
@@ -928,16 +943,27 @@ export function createFastKeeper({
   const v3state = { scans: 0, lastScan: null, pending: null, woofiBusy: false, reconcileBusy: false, bg: [], started: false, lock: null };
 
   // ---- costing: keeper_engine chooseBest's row, per verified size ----------------------------------------------
-  function planBid(profitUsd, gasLimit, baseAllowanceWei, hype) {
+  /** keeper_engine's gasCapWithBase (not exported): the day's gas cap with the base fees spent so far plus this one. */
+  function gasCapWithBase(hypeUsd, nextBaseWei = 0n) {
+    st.breaker.left();                                   // roll the UTC day before reading the counters
+    const spentBaseWei = st.breaker.dailyGasWei - st.breaker.dailyPriorityWei;
+    return dailyGasCapWei(config, hypeUsd, (spentBaseWei > 0n ? spentBaseWei : 0n) + nextBaseWei);
+  }
+
+  /** keeper_engine's planBid, field for field: the liquidation bid share, the APEX_MAX_GAS_GWEI headroom, the base-aware cap. */
+  function planBid(c, profitUsd, gasLimit, baseAllowanceWei, baseFeeWei, hype) {
     if (!hype) return { ok: false, reason: "NO_HYPE_PRICE" };
-    const left = st.breaker.left(usdToRaw(config.maxDailyPrioritySpendUsd, 18, hype.usd));
-    const gasLeftForBid = left.gasWei - gasLimit * baseAllowanceWei;
+    const baseWei = gasLimit * baseAllowanceWei;
+    const left = st.breaker.left(usdToRaw(config.maxDailyPrioritySpendUsd, 18, hype.usd), gasCapWithBase(hype.usd, baseWei));
+    const gasLeftForBid = left.gasWei - baseWei;
+    const capWei = gweiToWei(config.maxGasGwei) - baseFeeWei;
+    const priorityCapWei = gweiToWei(config.maxPriorityGwei);
     return priorityBid({
-      netProfitWei: usdToRaw(profitUsd, 18, hype.usd) - gasLimit * baseAllowanceWei,
+      netProfitWei: usdToRaw(profitUsd, 18, hype.usd) - baseWei,
       gasLimit,
-      bidShare: config.priorityBidShare,
+      bidShare: candidateBidShare(config, c.fn, profitUsd),
       floorWei: gweiToWei(config.priorityGwei),
-      maxPerGasWei: gweiToWei(config.maxPriorityGwei),
+      maxPerGasWei: capWei < priorityCapWei ? capWei : priorityCapWei,
       maxSpendWei: usdToRaw(config.maxPrioritySpendUsd, 18, hype.usd),
       budgetWei: left.priorityWei < gasLeftForBid ? left.priorityWei : gasLeftForBid,
       minProfitWei: usdToRawCeil(config.minProfitUsd, 18, hype.usd),
@@ -957,9 +983,11 @@ export function createFastKeeper({
     const cap = (smallBlockLimit(gctx.blockGasLimit) * 9n) / 10n;
     const gasUnits = est?.ok ? est.gas : 900_000n;
     const gasLimit = (gasUnits * 12n) / 10n;
-    const bid = planBid(profitUsd, gasLimit, baseAllowanceWei, hype);
+    const bid = planBid(c, profitUsd, gasLimit, baseAllowanceWei, gctx.baseFeeWei, hype);
     const priorityWei = bid.ok ? bid.perGasWei : floorWei;
-    const gasCostWei = gasLimit * (baseAllowanceWei + priorityWei);
+    const uncappedFee = baseAllowanceWei + priorityWei;
+    const capFeeWei = gweiToWei(config.maxGasGwei);
+    const gasCostWei = gasLimit * (uncappedFee < capFeeWei ? uncappedFee : capFeeWei);
     const gasCostUsd = hype ? (Number(gasCostWei) / 1e18) * hype.usd : null;
     const gasCostRaw = gasCostUsd != null ? usdToRawCeil(gasCostUsd, usd.decimals, usd.usd) : profitRaw;
     const minProfit = minProfitFloor({ simulatedProfitRaw: profitRaw, gasCostRaw, slack: config.profitSlack });
@@ -983,7 +1011,7 @@ export function createFastKeeper({
     return {
       ok: b.ok, reason: b.ok ? null : b.reason, limitedBy: b.limitedBy ?? null,
       priorityGwei: b.perGasWei != null ? +(Number(b.perGasWei) / 1e9).toFixed(4) : null,
-      spendUsd: row.prioritySpendUsd == null ? null : +row.prioritySpendUsd.toFixed(4), share: config.priorityBidShare,
+      spendUsd: row.prioritySpendUsd == null ? null : +row.prioritySpendUsd.toFixed(4), share: b.shareBp != null ? b.shareBp / 10_000 : candidateBidShare(config, row.fn, row.profitUsd),
     };
   }
 
@@ -1149,24 +1177,64 @@ export function createFastKeeper({
   /** The pool-set / reserve-set / flash-lender epoch a template was planned under (any change: every template misses). */
   const poolEpoch = () => `${(st.pools || []).map((p) => lc(p.address)).join(",")}|${(st.reserves || []).map(lc).join(",")}|${lc(config.morpho)}|${lc(st.exec?.address)}`;
 
-  /** A pre-warmed template's sealed plan calls for this target, or null (no entry, stale, or position/epoch changed). */
-  function prewarmLookup(t, epoch) {
+  /** True when the pricer would value this token from state.oraclePx (refreshed only by planLiquidation): such a token
+   * needs a fresh HyperLend oracle read before a pre-warmed template is costed. */
+  const needsOraclePrice = (asset, m) => !tokenUsd(lc(asset), m, null, config.tokens) && !tokenMeta(lc(asset), config.tokens)?.oracle;
+
+  /**
+   * A pre-warmed template for this target, or null (no entry, stale, position / epoch / close tier changed, or an
+   * oraclePx-priced debt token with no HyperLend oracle known: fail closed, the sealed planner runs). The calls' cover is
+   * scaled to the debt accrued since the template (x current/cached debt, +0.2%; Aave caps it at the debt owed), so a
+   * full close built from it never leaves Aave v3.3 dust. oracleAssets: the tokens to re-price in the verify batch.
+   */
+  function prewarmLookup(t, epoch, m) {
     if (!(v3.prewarmHf > 0)) return null;
     const key = lc(t?.user);
     const e = prewarm.cache.get(key);
     if (!e) return null;
+    const cur = positionFingerprint(t);
     const fresh = now() - e.at <= PREWARM_MAX_AGE_MS;
-    if (!fresh || e.epoch !== epoch || !fingerprintMatches(e.fp, positionFingerprint(t))) {
+    const oracleAssets = [...new Set(e.calls.map((c) => lc(c.profitToken)).filter((a) => needsOraclePrice(a, m)))];
+    if (!fresh || e.epoch !== epoch || !fingerprintMatches(e.fp, cur) || (oracleAssets.length && !st.oracle)) {
       prewarm.cache.delete(key);                         // fail closed: the template is gone, the sealed planner runs
       return null;
     }
-    return e.calls;
+    const grown = cur.debt > e.fp.debt ? cur.debt : e.fp.debt;
+    const scale = (x) => (BigInt(x) * grown * 1_002n + e.fp.debt * 1_000n - 1n) / (e.fp.debt * 1_000n);   // ceil
+    const calls = e.calls.map((c) => (c.fn === "executeAaveLiquidation" && c.args?.[0]?.debtToCover != null
+      ? { ...c, args: [{ ...c.args[0], debtToCover: scale(c.args[0].debtToCover) }] }
+      : c));
+    return { calls, oracleAssets };
+  }
+
+  /** keeper_engine's ensureAaveMeta (not exported), read through the scan rpc: data provider, oracle, reserves, decimals. */
+  async function ensureAaveMetaV3() {
+    if (st.reserves?.length && st.dataProvider && st.oracle) return true;
+    const [dp, or, rl] = await scanRpc.batch([
+      ethCall(HYPERLEND.addressesProvider, AAVE_V3.provider, "getPoolDataProvider"),
+      ethCall(HYPERLEND.addressesProvider, AAVE_V3.provider, "getPriceOracle"),
+      ethCall(HYPERLEND.pool, AAVE_V3.pool, "getReservesList"),
+    ]);
+    const dataProvider = decodeResult(AAVE_V3.provider, "getPoolDataProvider", dp)?.[0] || null;
+    const oracle = decodeResult(AAVE_V3.provider, "getPriceOracle", or)?.[0] || null;
+    const reserves = [...(decodeResult(AAVE_V3.pool, "getReservesList", rl)?.[0] || [])];
+    if (!dataProvider || !oracle || reserves.length === 0) return false;
+    const decs = await scanRpc.batch(reserves.map((r) => ethCall(r, AAVE_V3.erc20, "decimals")));
+    reserves.forEach((r, i) => {
+      const d = decodeResult(AAVE_V3.erc20, "decimals", decs[i])?.[0];
+      if (d != null) st.decimals.set(lc(r), Number(d));
+    });
+    st.dataProvider = dataProvider;
+    st.oracle = oracle;
+    st.reserves = reserves;
+    return true;
   }
 
   /**
    * Off the critical path (after a scan that broadcast no liquidation; single flight): plan the sealed HyperLend calls of
    * every borrower with 1.0 <= HF <= APEX_V3_PREWARM_HF (lowest HF first, at most APEX_V3_PREWARM_MAX) so the block it
    * crosses HF < 1 skips planLiquidation and goes straight to the one verification batch. Nothing here signs or sends.
+   * On a cold start (HyperLend verified, Aave metadata not read yet) it reads the metadata first.
    */
   function prewarmLiquidations() {
     if (!(v3.prewarmHf > 0) || prewarm.busy) return prewarm.busy || Promise.resolve(null);
@@ -1182,13 +1250,23 @@ export function createFastKeeper({
           prewarm.evicted += 1;
         }
       }
-      const epoch = poolEpoch();
       const todo = near.filter((r) => !prewarm.cache.has(lc(r.user)) && positionFingerprint(r));
+      if (todo.length && st.hyperlend?.ok === true && !(st.reserves?.length && st.dataProvider && st.oracle)) {
+        const ok = await ensureAaveMetaV3().catch((err) => {
+          prewarm.lastError = `AAVE_METADATA: ${errText(err, 100)}`;
+          return false;
+        });
+        if (!ok) prewarm.lastError ??= "AAVE_METADATA_UNAVAILABLE";
+      }
+      const epoch = poolEpoch();                          // after the metadata read: templates carry the reserve set they used
       await mapBounded(todo, v3.planConcurrency, async (r) => {
         try {
           const plan = await keeper.planLiquidation(r);
           const fp = positionFingerprint(r);
-          if (!plan?.calls?.length || !fp) return;
+          if (!plan?.calls?.length || !fp) {
+            if (plan?.reason) prewarm.lastError = String(plan.reason).slice(0, 120);
+            return;
+          }
           prewarm.cache.set(lc(r.user), { calls: plan.calls, fp, epoch, at: now(), hf: r.healthFactor,
             assets: [...new Set(plan.calls.flatMap((c) => [lc(c.args?.[0]?.debtAsset), lc(c.args?.[0]?.collateralAsset)]))] });
           prewarm.planned += 1;
@@ -1211,25 +1289,113 @@ export function createFastKeeper({
     return prewarm.busy;
   }
 
+  // ---- W68: the scan's ONE send slot and the small-block send deadline ----------------------------------------------
+  /**
+   * The per-scan send slot. Every stage that sends claims it first (liq / arb explicitly through sendExclusive, the sealed
+   * Morpho stage implicitly at its first gate read while its send is in flight); a stage that does not broadcast releases
+   * it (claimedBy back to null) and a waiting stage may then send; a broadcast is sticky (broadcastBy): every later stage
+   * is SKIP_OUTRANKED. pastDeadline() fails CLOSED on a header age that is negative (a clock stepped back) or not finite.
+   */
+  function newScanSlot({ headServed, headAgeAtGctx, pHead }) {
+    const ageOk = Number.isFinite(headAgeAtGctx) && headAgeAtGctx >= 0;
+    const scan = {
+      floorUsd: null, claimedBy: null, broadcastBy: null, headServed, headAgeAtGctxMs: ageOk ? headAgeAtGctx : null, headAgeInvalid: Boolean(headServed && !ageOk),
+      sendHeadElapsedMs: null, deadlineSkipped: 0, headReceivedAtMs: ageOk ? now() - headAgeAtGctx : null, held: null, releaseHeld: null,
+    };
+    scan.headElapsed = () => (headAgeAtGctx == null ? null : Number(headAgeAtGctx) + (performance.now() - pHead));
+    scan.pastDeadline = () => {
+      if (!(v3.maxSendElapsedMs > 0) || !scan.headServed) return false;
+      const e = scan.headElapsed();
+      return scan.headAgeInvalid || !(Number.isFinite(e) && e >= 0) || e > v3.maxSendElapsedMs;
+    };
+    scan.implicitClaim = (stage) => {
+      if (st.txInFlight && scan.claimedBy == null && !scan.broadcastBy) claimSlot(scan, stage);
+    };
+    return scan;
+  }
+
+  function claimSlot(scan, stage) {
+    scan.claimedBy = stage;
+    scan.held = new Promise((resolve) => {
+      scan.releaseHeld = resolve;
+    });
+  }
+
+  function releaseSlot(scan, stage, execution) {
+    if (!scan || scan.claimedBy !== stage) return;
+    if (execution?.txHash) scan.broadcastBy = stage;    // sticky: nobody else sends in this scan
+    else scan.claimedBy = null;
+    const done = scan.releaseHeld;
+    scan.held = null;
+    scan.releaseHeld = null;
+    done?.();
+  }
+
+  /** Wait for the slot (another stage's claim, or a sealed send in flight before it claimed); false once anyone broadcast. */
+  async function acquireSlot(scan, stage) {
+    const t0 = performance.now();
+    for (;;) {
+      if (scan.broadcastBy) return false;
+      if (scan.claimedBy == null && !st.txInFlight) {
+        claimSlot(scan, stage);                          // synchronous with the check: no other stage can interleave
+        return true;
+      }
+      if (scan.held) await scan.held;
+      else {
+        if (performance.now() - t0 > SLOT_WAIT_MAX_MS) return false;
+        await sleep(1);
+      }
+    }
+  }
+
   /** The small-block deadline refusal for a send now (null: allowed). Nothing is signed, sent or charged when it refuses. */
   function deadlineRefusal(scan) {
     if (!scan || typeof scan.headElapsed !== "function") return null;
     const e = scan.headElapsed();
-    scan.sendHeadElapsedMs = e == null ? null : +e.toFixed(3);
-    if (!(v3.maxSendElapsedMs > 0) || !scan.headServed || e == null || !(e > v3.maxSendElapsedMs)) return null;
+    scan.sendHeadElapsedMs = Number.isFinite(e) ? +e.toFixed(3) : null;
+    if (!scan.pastDeadline()) return null;
     scan.deadlineSkipped = (scan.deadlineSkipped || 0) + 1;
-    return { status: "SKIP_BLOCK_DEADLINE_EXCEEDED", elapsedMs: Math.round(e), maxSendElapsedMs: v3.maxSendElapsedMs };
+    return { status: "SKIP_BLOCK_DEADLINE_EXCEEDED", elapsedMs: Number.isFinite(e) ? Math.round(e) : null, maxSendElapsedMs: v3.maxSendElapsedMs, ...(scan.headAgeInvalid || !(e >= 0) ? { reason: "HEAD_AGE_INVALID" } : {}) };
   }
 
-  /** Plan (or take pre-warmed) every target's calls, then verify ALL of them (simulation + gas estimate) in ONE micro-batch. */
-  async function planLiqBatched(targets, gctx, px, lat) {
+  /** A refusal the barred gates produced because the deadline passed mid-send is reported as the deadline refusal it is. */
+  function normalizeExecution(scan, ex) {
+    if (!scan || !ex || ex.txHash || !DEADLINE_MASKED.has(ex.status) || !scan.pastDeadline()) return ex;
+    const e = scan.headElapsed();
+    scan.deadlineSkipped = (scan.deadlineSkipped || 0) + 1;
+    return { status: "SKIP_BLOCK_DEADLINE_EXCEEDED", elapsedMs: Number.isFinite(e) ? Math.round(e) : null, maxSendElapsedMs: v3.maxSendElapsedMs, sealedStatus: ex.status };
+  }
+
+  /** The Morpho stage's end: its implicit claim released (sticky if it broadcast), its execution normalized. */
+  function normalizeDeadline(scan, r, stage) {
+    const out = r?.execution ? { ...r, execution: normalizeExecution(scan, r.execution) } : r;
+    releaseSlot(scan, stage, out?.execution);
+    return out;
+  }
+
+  /** The one send path of every v3 stage: slot, deadline, the sealed maybeExecute in the stage's scope, release. */
+  async function sendExclusive(scan, stage, row, gctxArg, { bypassFloor = false } = {}) {
+    if (!scan) return keeper.maybeExecute(row, gctxArg);
+    if (!(await acquireSlot(scan, stage))) return scan.broadcastBy ? { status: "SKIP_OUTRANKED", by: scan.broadcastBy } : { status: "SKIP_TX_IN_FLIGHT" };
+    let execution = null;
+    try {
+      execution = deadlineRefusal(scan) ?? normalizeExecution(scan, await scope.run({ scan, stage, bypassFloor }, () => keeper.maybeExecute(row, gctxArg)));
+      return execution;
+    } finally {
+      releaseSlot(scan, stage, execution);
+    }
+  }
+
+  /** Plan (or take pre-warmed) every target's calls, then verify ALL of them (simulation + gas estimate, plus a fresh
+   * HyperLend oracle price of every oraclePx-priced debt token a pre-warmed template uses) in ONE micro-batch. */
+  async function planLiqBatched(targets, gctx, px, lat, m) {
     const epoch = poolEpoch();
     const plans = await mapBounded(targets, v3.planConcurrency, async (t) => {
       try {
-        const warm = prewarmLookup(t, epoch);
+        const warm = prewarmLookup(t, epoch, m);
         if (warm) {
           lat.prewarmHits += 1;
-          return { t, calls: [...warm, ...fullCloseCalls(warm, t)], prewarmed: true };
+          return { t, calls: [...warm.calls, ...fullCloseCalls(warm.calls, t)], prewarmed: true, oracleAssets: warm.oracleAssets };
         }
         if (v3.prewarmHf > 0) lat.prewarmMisses += 1;
         const plan = await keeper.planLiquidation(t);
@@ -1241,23 +1407,39 @@ export function createFastKeeper({
     });
     const flat = [];
     plans.forEach((p, pi) => (p.calls || []).forEach((c) => flat.push({ c, pi })));
+    const oracleAssets = [...new Set(plans.flatMap((p) => p.oracleAssets || []))];
     let sims = [];
     let ests = [];
+    const unpriced = new Set();
     if (flat.length) {
       const mb = makeMicroBatchRpc(scanRpc, { maxBatch: v3.verifyBatchMax });
-      [sims, ests] = await Promise.all([
+      const oracle = st.oracle;
+      // every request below is queued in this same tick: one flush, the same POST(s)
+      const reads = oracleAssets.map((a) => mb.call("eth_call", [{ to: oracle, data: AAVE_V3.oracle.encodeFunctionData("getAssetPrice", [a]) }, "latest"])
+        .then((hexv) => ({ a, p: AAVE_V3.oracle.decodeFunctionResult("getAssetPrice", hexv)[0] }), () => ({ a, p: null }))
+        .catch(() => ({ a, p: null })));
+      let prices;
+      [sims, ests, prices] = await Promise.all([
         Promise.all(flat.map(({ c }) => keeper.simulate(c.fn, withMinProfit(c, MAX), mb))),
         Promise.all(flat.map(({ c }) => estimateVia(mb, c))),
+        Promise.all(reads),
       ]);
+      for (const { a, p } of prices) {
+        const dec = st.decimals.get(a);
+        if (p != null && BigInt(p) > 0n && dec != null) st.oraclePx.set(a, { usd: Number(p) / 1e8, decimals: dec, sym: "oracle" });
+        else unpriced.add(a);                            // never costed at a stale price: that template prices nothing
+      }
       const s = mb.stats();
       lat.liqBatchCalls = s.requests;
       lat.liqBatchPosts = s.posts;
+      lat.liqOracleReads = oracleAssets.length;
     }
     const byNet = (a, b) => (b.netUsd ?? -Infinity) - (a.netUsd ?? -Infinity) || b.profitUsd - a.profitUsd;
     const per = plans.map(() => ({ rows: [], tried: [] }));
     flat.forEach(({ c, pi }, i) => {
       const s = sims[i];
       per[pi].tried.push({ label: c.label, ok: Boolean(s?.ok), profit: s?.ok ? s.profit.toString() : null, reason: s?.ok ? null : s?.reason ?? null });
+      if (plans[pi].prewarmed && unpriced.has(lc(c.profitToken))) return;
       const row = costRow(c, s, ests[i], gctx, px);
       if (row) per[pi].rows.push(row);
     });
@@ -1272,25 +1454,29 @@ export function createFastKeeper({
 
   /** The v3 HyperLend stage: sealed health read (planOff), then every liquidatable borrower planned in parallel (bounded) with its full-close
    * variants (pre-warmed templates skip planning) and verified in ONE micro-batched round trip; the best NET executable row of all of them
-   * is sent once this scan's arbitrage floor is known, or AT ONCE on the fast lane (APEX_V3_LIQ_FAST_LANE=1, net >= the bypass floor). */
+   * is sent once this scan's arbitrage floor is known, or AT ONCE on the fast lane (APEX_V3_LIQ_FAST_LANE=1, net >= the bypass floor and
+   * not below an arb net already known). Every send goes through the scan's one slot. */
   async function scanLiqV3(gctx, px, scan) {
     const l0 = performance.now();
+    const m = scan?.mids ?? midsNow();
     const out = await scope.run({ planOff: true }, () => keeper.scanLiquidations(gctx, px));   // planning runs at the base floor
-    const lat = { liqReadMs: +(performance.now() - l0).toFixed(3), liqPlanMs: null, liqBatched: false, liqBatchCalls: 0, liqBatchPosts: 0, liqFastLaneFired: false, prewarmHits: 0, prewarmMisses: 0 };
+    const lat = { liqReadMs: +(performance.now() - l0).toFixed(3), liqPlanMs: null, liqBatched: false, liqBatchCalls: 0, liqBatchPosts: 0, liqOracleReads: 0, liqFastLaneFired: false, prewarmHits: 0, prewarmMisses: 0 };
     const targets = (out.liquidatable || []).slice(0, config.liqMaxBorrowers).map((l) => st.borrowerHealth.get(l.borrower)).filter(Boolean);
     if (!targets.length) return { ...out, latency: lat };
     const l1 = performance.now();
     let plans;
     if (keeper.chooseBest === sealedChooseBest) {
       lat.liqBatched = true;
-      plans = await planLiqBatched(targets, gctx, px, lat);
+      plans = await planLiqBatched(targets, gctx, px, lat, m);
     } else {
       const epoch = poolEpoch();
       plans = await mapBounded(targets, v3.planConcurrency, (t) => Promise.resolve().then(() => {
-        const warm = prewarmLookup(t, epoch);
+        // an injected chooseBest prices with whatever oraclePx holds: a template that needs a fresh oracle price is not used
+        const found = prewarmLookup(t, epoch, m);
+        const warm = found && !found.oracleAssets.length ? found : null;
         if (warm) lat.prewarmHits += 1;
         else if (v3.prewarmHf > 0) lat.prewarmMisses += 1;
-        return warm ? { calls: warm, reason: null } : keeper.planLiquidation(t);
+        return warm ? { calls: warm.calls, reason: null } : keeper.planLiquidation(t);
       }).then(async (plan) => {
         const calls = [...plan.calls, ...fullCloseCalls(plan.calls, t)];
         return calls.length ? { t, ...(await keeper.chooseBest(calls, gctx, px)) } : { t, status: plan.reason };
@@ -1307,16 +1493,12 @@ export function createFastKeeper({
     if (win) {
       const row = win.bestExecutable;
       countOpportunity(row);
-      // the fast lane claims the scan's one slot synchronously (no await between the check and the claim)
-      const fast = Boolean(v3.liqFastLane && scan && scan.claimedBy == null && row.netUsd != null && row.netUsd >= v3.liqBypassFloorUsd);
-      if (fast) {
-        scan.claimedBy = "liq";
-        lat.liqFastLaneFired = true;
-      } else {
-        await scan?.arbSettled;                          // the cross-stage floor is set before the in-flight slot is claimed
-      }
-      const refused = deadlineRefusal(scan);
-      const execution = refused ?? await scope.run({ scan, stage: "liq" }, () => keeper.maybeExecute(row, null));   // the floor gates the send only
+      // the fast lane: at or above the bypass floor and not below an arb net that is already known (then the arb wins)
+      const fast = Boolean(v3.liqFastLane && scan && row.netUsd != null && row.netUsd >= v3.liqBypassFloorUsd && !(scan.floorUsd != null && row.netUsd < scan.floorUsd));
+      if (fast) lat.liqFastLaneFired = true;
+      else await scan?.arbSettled;                       // the cross-stage floor is set before the slot is claimed
+      // the fast lane sends at the base floor (an arb net arriving mid-send never kills it); otherwise the arb floor gates it
+      const execution = await sendExclusive(scan, "liq", row, null, { bypassFloor: fast });
       return { ...out, latency: lat, opportunity: view(win, row), execution };
     }
     const priced = top("bestPriced");
@@ -1351,16 +1533,10 @@ export function createFastKeeper({
     };
     // Cross-stage priority: the arb stage only PRICES; its best verified net is the floor the HyperLend / Morpho stages
     // must beat to send, and the arb is sent only if neither did (the slot is never first-come-first-served).
-    // W68: the fast lane claims the slot (scan.claimedBy) without waiting on the arb; past the send deadline every stage refuses.
-    const scan = {
-      floorUsd: null, claimedBy: null, headServed, headAgeAtGctxMs: headAgeAtGctx, sendHeadElapsedMs: null, deadlineSkipped: 0,
-      headReceivedAtMs: headAgeAtGctx == null ? null : now() - headAgeAtGctx,
-    };
-    scan.headElapsed = () => (headAgeAtGctx == null ? null : headAgeAtGctx + (performance.now() - pHead));
-    scan.pastDeadline = () => {
-      const e = scan.headElapsed();
-      return v3.maxSendElapsedMs > 0 && scan.headServed && e != null && e > v3.maxSendElapsedMs;
-    };
+    // W68: ONE send slot per scan (claimed by liq / morpho / arb, released unless that stage broadcast); the fast lane
+    // claims it without waiting on the arb; past the send deadline every stage refuses.
+    const scan = newScanSlot({ headServed, headAgeAtGctx, pHead });
+    scan.mids = m;
     const emptyArb = { pairSpreads: [], opportunity: null, execution: null };
     scan.arbSettled = v3.liqOnly
       ? Promise.resolve({ ...emptyArb, skipped: "LIQ_ONLY" })
@@ -1368,26 +1544,27 @@ export function createFastKeeper({
         if (a.deferredRow?.netUsd != null) scan.floorUsd = a.deferredRow.netUsd;
         return a;
       });
-    const scoped = (fn) => scope.run({ scan }, fn);
+    const scoped = (fn) => scope.run({ scan, stage: "morpho" }, fn);
     const liqDue = v3.liqOnly || st.scans % config.liqEveryN === 0;
     const morphoOn = Boolean(keeper.morpho) && (!v3.liqOnly || v3.liqOnlyMorpho);
     const [arb, liq, mo] = await Promise.all([
       scan.arbSettled,
       liqDue ? stage("liq", () => scanLiqV3(gctx, px, scan), emptyLiq) : emptyLiq,
       morphoOn && st.scans % config.morphoEveryN === 0
+        // the sealed Morpho stage sends through its own maybeExecute: it claims the slot at its first gate read (implicitClaim)
         ? scoped(() => stage("morpho", () => keeper.scanMorpho(gctx, px), { enabled: true, opportunity: null, execution: null }))
+          .then((r) => normalizeDeadline(scan, r, "morpho"), (err) => normalizeDeadline(scan, { enabled: true, opportunity: null, execution: null, error: errText(err, 160), stageError: "morpho" }, "morpho"))
         : { enabled: false, opportunity: null, execution: null },
     ]);
     if (arb.deferredRow) {
-      const won = liq.execution?.txHash ? "liq" : mo.execution?.txHash ? "morpho" : scan.claimedBy;
-      // the arb's own send runs at the base floor (no arb floor), but a deadline passed mid-send still bars its gates
-      const arbScope = { scan: { floorUsd: null, claimedBy: null, pastDeadline: scan.pastDeadline }, stage: "arb" };
-      arb.execution = won ? { status: "SKIP_OUTRANKED", by: won } : deadlineRefusal(scan) ?? await scope.run(arbScope, () => keeper.maybeExecute(arb.deferredRow, gctx));
+      // the arb's own send runs at the base floor (bypassFloor), after every other stage settled; a broadcast outranks it
+      arb.execution = await sendExclusive(scan, "arb", arb.deferredRow, gctx, { bypassFloor: true });
       delete arb.deferredRow;
     }
     const execution = [arb.execution, liq.execution, mo.execution].find((x) => x?.txHash) || arb.execution || liq.execution || mo.execution;
     const scanMs = +(performance.now() - p0).toFixed(3);
-    const headElapsedMs = scan.sendHeadElapsedMs ?? (scan.headElapsed() == null ? null : +scan.headElapsed().toFixed(3));
+    const endElapsed = scan.headElapsed();                // refreshed at the end: a slow pre-send never reads as in-block
+    const headElapsedMs = endElapsed == null ? null : Number.isFinite(endElapsed) ? +endElapsed.toFixed(3) : null;
     const gate = st.breaker.canBroadcast();
     const event = {
       asOfUtc: new Date(now()).toISOString(),
@@ -1405,9 +1582,9 @@ export function createFastKeeper({
         scanMs, headSource: gctx.source, headServed, headAgeMs: headTracker.ageMs(),
         rpcRequests: counted.count() - before, midsAgeMs: typeof mids?.get === "function" ? mids.get().ageMs : null, sizing: arb.sizing ?? null,
         liqOnly: v3.liqOnly, liqReadMs: liq.latency?.liqReadMs ?? null, liqPlanMs: liq.latency?.liqPlanMs ?? null, liqBatched: liq.latency?.liqBatched ?? false,
-        liqBatchCalls: liq.latency?.liqBatchCalls ?? 0, liqBatchPosts: liq.latency?.liqBatchPosts ?? 0, liqFastLaneFired: liq.latency?.liqFastLaneFired ?? false,
-        headReceivedAtMs: scan.headReceivedAtMs, headElapsedMs, maxSendElapsedMs: v3.maxSendElapsedMs,
-        withinSubSecondBlock: scanMs < 1_000 && (headElapsedMs == null || headElapsedMs < 1_000), deadlineSkipped: scan.deadlineSkipped > 0,
+        liqBatchCalls: liq.latency?.liqBatchCalls ?? 0, liqBatchPosts: liq.latency?.liqBatchPosts ?? 0, liqOracleReads: liq.latency?.liqOracleReads ?? 0, liqFastLaneFired: liq.latency?.liqFastLaneFired ?? false,
+        headReceivedAtMs: scan.headReceivedAtMs, headElapsedMs, sendHeadElapsedMs: scan.sendHeadElapsedMs, maxSendElapsedMs: v3.maxSendElapsedMs,
+        withinSubSecondBlock: scanMs < 1_000 && !scan.headAgeInvalid && (headElapsedMs == null || headElapsedMs < 1_000), deadlineSkipped: scan.deadlineSkipped > 0,
         prewarmHits: liq.latency?.prewarmHits ?? 0, prewarmMisses: liq.latency?.prewarmMisses ?? 0, prewarmCacheSize: prewarm.cache.size,
       },
       liquidationPrewarm: v3.prewarmHf > 0 ? {
@@ -1436,7 +1613,7 @@ export function createFastKeeper({
       algebraDecaying: (st.algebraFeesView || []).filter((r) => r.regime === ALGEBRA_REGIMES.DECAYING).map((r) => r.pool),
       pendingTx: journal?.blockReason?.() ?? null,
       transport: typeof provider?.stats === "function" ? provider.stats() : null,
-      priority: { arbFloorUsd: scan.floorUsd, claimedBy: scan.claimedBy },
+      priority: { arbFloorUsd: scan.floorUsd, claimedBy: scan.claimedBy, broadcastBy: scan.broadcastBy },
       stageExecutions: { arb: arb.execution ?? null, liq: liq.execution ?? null, morpho: mo.execution ?? null },
       warnings: st.warnings,
     };
@@ -1444,8 +1621,9 @@ export function createFastKeeper({
     appendEvent(event);
     writeStatus(event);
     // off the critical path: the event is written and every send of this scan is settled; never awaited by the scan
-    if (v3.prewarmHf > 0 && !liq.execution?.txHash) {
-      v3state.prewarm = new Promise((resolve) => setImmediate(resolve)).then(() => prewarmLiquidations()).catch(() => null);   // starts after this scan returns
+    if (v3.prewarmHf > 0 && !liq.execution?.txHash && !v3state.stopped) {
+      // starts after this scan returns; never after stopBackground() (--once exits without stray reads)
+      v3state.prewarm = new Promise((resolve) => setImmediate(resolve)).then(() => (v3state.stopped ? null : prewarmLiquidations())).catch(() => null);
     }
     return event;
   }
@@ -1574,6 +1752,7 @@ export function createFastKeeper({
   function startBackground() {
     if (v3state.started) return;
     v3state.started = true;
+    v3state.stopped = false;
     if (typeof mids?.start === "function") mids.start();
     every(v3.oracleRefreshMs, () => keeper.refreshTokenOracles(midsNow()));
     every(15_000, prefetchWoofi);
@@ -1582,6 +1761,7 @@ export function createFastKeeper({
   }
 
   function stopBackground() {
+    v3state.stopped = true;
     for (const t of v3state.bg) timers.clearInterval(t);
     v3state.bg = [];
     v3state.started = false;
