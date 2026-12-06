@@ -16,7 +16,11 @@ import { STAKE, entryRecord, launchFrame, liveEnv, mintData, runtime, temp, worl
 const T0 = 1_900_000_000_000;
 const refusals = (live) => JSON.stringify(live.statusFields().live.lastRefusals);
 const tipOf = (w, i) => S.verifySignedV0Transaction(w.net.calls.sentBundles[i].txs[0]).message.compiledInstructions.at(-1).data.readBigUInt64LE(4);
-const raced = async (promise, ms = 1_500) => {
+/** Polls until `ready()` is true (bounded): no fixed sleep that a loaded CI runner could outlast. */
+const until = async (ready, ms = 5_000) => {
+  for (const end = Date.now() + ms; !ready() && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 5));
+};
+const raced = async (promise, ms = 5_000) => {
   let timer;
   const out = await Promise.race([promise.then(() => 'done'), new Promise((resolve) => { timer = setTimeout(() => resolve('blocked'), ms); })]);
   clearTimeout(timer);
@@ -207,7 +211,7 @@ test('latency: with a tip floor known, a buy never waits on the tip-floor fetch 
   const clock = { now: T0 };
   const live = await runtime(t, w, { dir, clock });
   await live.tick({ force: true }); // starts the first floor fetch
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await until(() => live.statusFields().live.tipFloorLamports !== null);
   assert.equal(live.statusFields().live.tipFloorLamports, '100000');
   w.tune.tip.mode = 'hang'; // the endpoint stops answering
   t.after(() => w.releaseTip());
@@ -225,7 +229,7 @@ test('latency: start() primes the tip floor so the first buy after boot does not
   const live = await runtime(t, w, { dir: temp(t), clock });
   assert.equal(w.tune.tip.calls, 0);
   live.start();
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await until(() => live.statusFields().live.tipFloorLamports !== null);
   assert.equal(w.tune.tip.calls, 1);
   assert.equal(live.statusFields().live.tipFloorLamports, '100000');
 });
