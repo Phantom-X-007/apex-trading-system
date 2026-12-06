@@ -34,7 +34,9 @@ import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const HIDDEN_EDGES_SOAK_METRICS = new SoakMetrics();
-import { buildEulerEvcPlans, buildMorphoPreLiqPlans, hiddenEdgesLiveSpec, loadHiddenEdgesRoutes } from "./hidden_edges_live_plans.mjs";
+import {
+  applyL1DataFee, buildEulerEvcPlans, buildMorphoPreLiqPlans, hiddenEdgesLiveSpec, loadHiddenEdgesRoutes, loadL1DataFeeSources,
+} from "./hidden_edges_live_plans.mjs";
 import { createMorphoScanState, morphoConfigFromEnv, scanMorpho } from "./morpho_preliq_watcher.mjs";
 import {
   EVC_MIN_SUB_ACCOUNT_ID, EVC_MAX_SUB_ACCOUNT_ID, deriveEvcSubAccount, eulerConfigFromEnv, scanEuler,
@@ -705,6 +707,18 @@ export async function runCycle(ctx) {
     run("euler", scanEuler, cfg.euler),
   ]);
 
+  // Armed: plans go to the signer the moment the scans return. Alert files, the dry-run gate telemetry and the status
+  // document below are bookkeeping and never sit between a READY plan and its simulation.
+  let liveExecution = null;
+  if (live) {
+    try {
+      liveExecution = await live.execute({ morpho, euler, nowMs });
+    } catch (e) {
+      liveExecution = { error: errText(e), planned: 0, broadcast: 0, results: [] };
+      appendEvent(eventsFile, { ts: nowMs, type: "LIVE_EXECUTION_ERROR", cycle, error: errText(e) });
+    }
+  }
+
   let alerts = 0;
   const revmEvaluations = [];
   const evalNowMs = Math.max(1, Math.floor(nowMs));
@@ -825,15 +839,6 @@ export async function runCycle(ctx) {
           ]),
         )
       : null;
-  let liveExecution = null;
-  if (live) {
-    try {
-      liveExecution = await live.execute({ morpho, euler, nowMs });
-    } catch (e) {
-      liveExecution = { error: errText(e), planned: 0, broadcast: 0, results: [] };
-      appendEvent(eventsFile, { ts: nowMs, type: "LIVE_EXECUTION_ERROR", cycle, error: errText(e) });
-    }
-  }
   const scans = [firepit, morpho, euler];
   soakMetrics.recordCycle({
     latencyMs: elapsedMs(soakStartNs),
@@ -1731,6 +1736,8 @@ export function createHiddenEdgesAccelerator({
  */
 export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps = {}, now = () => Date.now() }) {
   const routes = loadHiddenEdgesRoutes(env);
+  // every armed chain must say how its L1 data fee is accounted (a rollup with no source refuses the start, exit 2)
+  const l1FeeSources = loadL1DataFeeSources(env, [...armedConfig.chains.keys()]);
   const nativeUsdMicro = nativeUsdMicroFromEnv(env, "HIDDEN_EDGES", null);
   const nativeUsdByChain = new Map([...armedConfig.chains.keys()].map((cid) => [cid, nativeUsdMicroForChain(env, "HIDDEN_EDGES", cid, null)]));
   const nativeUsdFor = (cid) => (nativeUsdByChain.has(cid) ? nativeUsdByChain.get(cid) : nativeUsdMicro);
@@ -1769,15 +1776,20 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
     chains: session.chains,
     session,
     async execute({ morpho, euler, nowMs }) {
-      const m = buildMorphoPreLiqPlans({ morphoPlans: morpho?.plans ?? [], routes: routes.morpho, executorByChain, nativeUsdMicro: nativeUsdFor });
+      const m = buildMorphoPreLiqPlans({
+        morphoPlans: morpho?.plans ?? [], routes: routes.morpho, executorByChain, nativeUsdMicro: nativeUsdFor, chainId: cfg.morpho?.chainId,
+      });
       const e = cfg.euler?.enabled
         ? await buildEulerEvcPlans({
           eulerPlans: euler?.plans ?? [], routes: routes.euler, evc: cfg.euler.evc, chainId: cfg.euler.chainId, signerAddress: session.signerAddress,
           liquidatorSubAccountId: cfg.euler.liquidatorSubAccountId, ethCall: session.ethCall, nowMs, nativeUsdMicro: nativeUsdFor,
         })
         : { plans: [], skipped: [] };
-      const res = await session.executePlans([...m.plans, ...e.plans]);
-      return { ...res, planSkips: [...m.skipped, ...e.skipped] };
+      const fee = await applyL1DataFee([...m.plans, ...e.plans], {
+        sources: l1FeeSources, ethCall: session.ethCall, maxTxCostWei: (cid) => armedConfig.chains.get(cid)?.maxTxCostWei ?? null,
+      });
+      const res = await session.executePlans(fee.plans);
+      return { ...res, planSkips: [...m.skipped, ...e.skipped, ...fee.skipped] };
     },
     statusFields: () => session.statusFields(),
     close: () => session.close(),

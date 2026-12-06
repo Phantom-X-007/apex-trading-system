@@ -27,7 +27,7 @@
 import {
   BPS, WAD, RAY, SafetyError, reqAddress, reqBig, reqBool, reqBps, reqBytes32, reqId, reqInt, reqPos, mulDivCeil, ceilDiv,
   freshnessSkip, getHead, getGasPriceWei, callMany, defineFn, eventTopic, parseDecimalToScaled, readJsonFile,
-  splitList, parseFlag01, rawToUsdMicro, toQuantity,
+  splitList, parseFlag01, rawToUsdMicro, toQuantity, mapLimit, quantityToBig,
 } from "./rpc_and_safety.mjs";
 import path from "node:path";
 import { borrowersForMarket, runBorrowerIndexer, DEFAULT_MAX_BORROWERS_PER_MARKET, DEFAULT_MAX_CHUNKS_PER_MARKET } from "./morpho_borrower_indexer.mjs";
@@ -78,6 +78,7 @@ export const ABI = Object.freeze({
   preLiquidate: defineFn("preLiquidate(address,uint256,uint256,bytes)", ["address", "uint256", "uint256", "bytes"], []),
 });
 export const BORROW_EVENT_SIG = "Borrow(bytes32,address,address,address,uint256,uint256)";
+const BORROW_TOPIC0 = eventTopic(BORROW_EVENT_SIG); // hashed once, not per market per cycle
 
 // ---------------------------------------------------------------------------------------------------------------
 // RAY fixed-point exp / ln (pure BigInt)
@@ -265,6 +266,7 @@ export function normalizeMorphoPosition(p) {
     collateralQuotedAssets: reqPos("collateralQuotedAssets", p.collateralQuotedAssets),
     borrowedAssets: reqPos("borrowedAssets", p.borrowedAssets),
     loanDecimals: reqInt("loanDecimals", p.loanDecimals, { min: 0, max: 36 }),
+    loanToken: p.loanToken == null ? null : reqAddress("loanToken", p.loanToken),
     loanPriceUsdWad: reqPos("loanPriceUsdWad", p.loanPriceUsdWad),
     oraclePrice: reqBig("oraclePrice", p.oraclePrice ?? 0n),
     lltvWad,
@@ -408,6 +410,8 @@ export function evaluatePreLiquidation(rawPos, rawCfg = MORPHO_DEFAULTS, nowMs =
     marketId: pos.marketId,
     borrower: pos.borrower,
     preLiquidation: pos.preLiquidation,
+    loanToken: pos.loanToken,
+    loanDecimals: pos.loanDecimals,
     zone,
     action,
     level,
@@ -466,6 +470,9 @@ export function planPreLiquidation(result, cfg = MORPHO_DEFAULTS) {
     marketId: result.marketId,
     borrower: result.borrower,
     target: result.preLiquidation,
+    // the market's loan token and its decimals as read on-chain: the live seam checks the owner's route against them
+    loanToken: result.loanToken ?? null,
+    loanDecimals: result.loanDecimals ?? null,
     zone: result.zone,
     routeTo: result.routeTo ?? null,
     standardLiquidationCandidate: result.standardLiquidationCandidate === true,
@@ -899,32 +906,65 @@ export function selectMorphoTargets({ targets, staticKeys, tierMemory = null, cy
   return { targets: kept.slice(0, limit).map((x) => x.t), tierDeferred, dropped: Math.max(0, kept.length - limit) };
 }
 
-/** Optional: borrowers that opened or grew a loan in the last N blocks, from Borrow logs (bounded inclusive window). */
-export async function discoverBorrowers({ rpc, morpho, marketId, fromBlock, toBlock }) {
+/** Borrow logs of one bounded inclusive window as borrower -> newest block it was seen in. */
+async function borrowSightings({ rpc, morpho, marketId, fromBlock, toBlock }) {
   if (toBlock < fromBlock || toBlock - fromBlock + 1n > BigInt(MORPHO_DISCOVERY_MAX_BLOCKS)) throw new SafetyError("INVALID_INPUT", "log window must be 1..10000 blocks");
-  const logs = await rpc.call("eth_getLogs", [{ address: morpho, fromBlock: toQuantity(fromBlock), toBlock: toQuantity(toBlock), topics: [eventTopic(BORROW_EVENT_SIG), marketId] }]);
+  const logs = await rpc.call("eth_getLogs", [{ address: morpho, fromBlock: toQuantity(fromBlock), toBlock: toQuantity(toBlock), topics: [BORROW_TOPIC0, marketId] }]);
   if (!Array.isArray(logs)) throw new SafetyError("RPC_MALFORMED", "eth_getLogs did not return an array");
-  const out = new Set();
+  const out = new Map();
   for (const l of logs) {
     const t = l?.topics;
     if (!Array.isArray(t) || t.length < 4 || !/^0x[0-9a-fA-F]{64}$/.test(t[2])) throw new SafetyError("RPC_MALFORMED", "Borrow log has no onBehalf topic");
-    out.add(`0x${t[2].slice(26)}`.toLowerCase());
+    const borrower = `0x${t[2].slice(26)}`.toLowerCase();
+    let at = toBlock; // a missing or out-of-window block number counts as the newest block: it is never aged out early
+    try {
+      const n = quantityToBig(l.blockNumber, "log.blockNumber");
+      if (n >= fromBlock && n <= toBlock) at = n;
+    } catch {
+      /* keep toBlock */
+    }
+    if (!(out.get(borrower) >= at)) out.set(borrower, at);
   }
-  return [...out];
+  return out;
+}
+
+/** Optional: borrowers that opened or grew a loan in the last N blocks, from Borrow logs (bounded inclusive window). */
+export async function discoverBorrowers(args) {
+  return [...(await borrowSightings(args)).keys()];
 }
 
 const LOG_RANGE_LIMIT_RE = /block range|max(?:imum)?\s*(?:block|range|results)|exceeds?\s*(?:max|limit|block)|too many|range\s*(?:is\s*)?too\s*(?:large|wide)|more than \d[\d,]* blocks|query returned more/i;
 const MORPHO_DISCOVERY_MIN_FALLBACK_BLOCKS = 500n;
 const MORPHO_DISCOVERY_MAX_HALVINGS = 4;
 
-async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumber, maxBlocks }) {
+const MORPHO_DISCOVERY_OVERLAP_BLOCKS = 64n;
+
+/**
+ * `seen` ({ to, at: Map(borrower -> newest block) }, kept per market across cycles) turns the per-cycle full-window
+ * rescan into a delta: only the blocks since the last scanned head are requested, plus a 64-block overlap that re-reads
+ * the recent tail (reorgs, an endpoint whose log index trails its head). A borrower whose newest sighting left the
+ * window is dropped, so the set equals a full rescan of the same window. A head a few blocks behind the last scan (a
+ * lagging endpoint) re-reads its own tail; one further behind, or more than a window ahead, runs the full bounded scan.
+ */
+async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumber, maxBlocks, seen = null }) {
+  const windowStart = headNumber >= BigInt(maxBlocks) ? headNumber - BigInt(maxBlocks) + 1n : 0n;
+  if (seen && seen.to >= windowStart && seen.to <= headNumber + MORPHO_DISCOVERY_OVERLAP_BLOCKS) {
+    const back = (seen.to < headNumber ? seen.to : headNumber) + 1n - MORPHO_DISCOVERY_OVERLAP_BLOCKS;
+    const fresh = await borrowSightings({ rpc, morpho, marketId, fromBlock: back > windowStart ? back : windowStart, toBlock: headNumber });
+    for (const [b, at] of fresh) if (!(seen.at.get(b) >= at)) seen.at.set(b, at);
+    for (const [b, at] of seen.at) if (at < windowStart) seen.at.delete(b);
+    if (headNumber > seen.to) seen.to = headNumber;
+    return [...seen.at.keys()];
+  }
   let win = BigInt(maxBlocks);
   let lastErr = null;
   for (let attempt = 0; attempt <= MORPHO_DISCOVERY_MAX_HALVINGS; attempt++) {
     const span = win > 0n ? win - 1n : 0n;
     const fromBlock = headNumber > span ? headNumber - span : 0n;
     try {
-      return await discoverBorrowers({ rpc, morpho, marketId, fromBlock, toBlock: headNumber });
+      const at = await borrowSightings({ rpc, morpho, marketId, fromBlock, toBlock: headNumber });
+      if (seen) Object.assign(seen, { to: headNumber, at });
+      return [...at.keys()];
     } catch (e) {
       lastErr = e;
       const msg = String(e?.message ?? e);
@@ -995,25 +1035,25 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
   if (cfg.discoveryBlocks > 0) {
     // Borrow-log discovery (on by default, bounded): borrowers of markets we already know a PreLiquidation contract for.
     // Isolated per market so an eth_getLogs failure or provider range cap never drops evaluation of known targets.
-    const byMarket = templates;
-    const extra = [];
-    for (const [marketId, tmpl] of byMarket) {
+    // Markets are read together (at most 8 eth_getLogs in flight); with a runner state each market after its first full
+    // window only asks for the blocks since its last scan, and keeps its already-discovered borrowers when a read fails.
+    const memo = morphoState ? (morphoState.discovery ??= new Map()) : null;
+    const found = await mapLimit([...templates], 8, async ([marketId, tmpl]) => {
+      const seen = memo ? memo.get(marketId) ?? memo.set(marketId, { to: -1n, at: new Map() }).get(marketId) : null;
       try {
-        const found = await discoverMarketBorrowersBounded({
-          rpc,
-          morpho: cfg.morpho,
-          marketId,
-          headNumber: head.number,
-          maxBlocks: cfg.discoveryBlocks,
-        });
-        for (const borrower of found) {
-          const k = keyOf(marketId, borrower);
-          if (known.has(k)) continue;
-          known.add(k);
-          extra.push(extraOf(marketId, borrower, tmpl));
-        }
+        return { marketId, tmpl, borrowers: await discoverMarketBorrowersBounded({ rpc, morpho: cfg.morpho, marketId, headNumber: head.number, maxBlocks: cfg.discoveryBlocks, seen }) };
       } catch (e) {
         discoveryErrors.push({ marketId, code: e?.code || "DISCOVERY_FAILED", detail: String(e?.message ?? e).slice(0, 120) });
+        return { marketId, tmpl, borrowers: seen ? [...seen.at.keys()] : [] };
+      }
+    });
+    const extra = [];
+    for (const { marketId, tmpl, borrowers } of found) {
+      for (const borrower of borrowers) {
+        const k = keyOf(marketId, borrower);
+        if (known.has(k)) continue;
+        known.add(k);
+        extra.push(extraOf(marketId, borrower, tmpl));
       }
     }
     targets = [...targets, ...extra];
@@ -1116,10 +1156,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
       params = r1[pIdx].value;
       if (staticCache) staticCache.set(pKey, params, nowMs);
     }
-    if (m.ok && params !== undefined) {
-      marketInfo.set(id, { market: m.value, params });
-      if (morphoState) (morphoState.marketOracles ??= new Map()).set(String(id).toLowerCase(), String(params[2]).toLowerCase());
-    }
+    if (m.ok && params !== undefined) marketInfo.set(id, { market: m.value, params });
   }
 
   const preLiqValues = new Map(cachedPreLiqParams);
@@ -1134,11 +1171,9 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
   const s2Index = new Map();
   const cachedLoanDec = new Map();
   for (const [id, info] of marketInfo) {
-    const [loanToken, , oracle, irm] = info.params;
+    const [loanToken, , , irm] = info.params;
     const rateIdx = s2.length;
     s2.push({ target: irm, fn: ABI.rateAtTarget, args: [id] });
-    const priceIdx = s2.length;
-    s2.push({ target: oracle, fn: ABI.oraclePrice, args: [] });
     const decKey = `morpho:${cfg.chainId}:decimals:${String(loanToken).toLowerCase()}`;
     const hitDec = staticCache ? staticCache.get(decKey, nowMs) : undefined;
     let decIdx = -1;
@@ -1150,15 +1185,43 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
       decIdx = s2.length;
       s2.push({ target: loanToken, fn: ABI.decimals, args: [] });
     }
-    s2Index.set(id, { rateIdx, priceIdx, decIdx, decKey });
+    s2Index.set(id, { rateIdx, decIdx, decKey });
+  }
+  // PreLiquidation.preLiquidate prices the collateral with its OWN preLiquidationOracle (params[5]); that oracle may
+  // differ from the market's, so it is the one read here (once per distinct oracle), never the market oracle.
+  const oracleOf = (pl) => {
+    const v = preLiqValues.get(pl);
+    return v ? String(v[5]).toLowerCase() : null;
+  };
+  const priceIdx = new Map();
+  for (const pl of uniquePreLiqs) {
+    const o = oracleOf(pl);
+    if (o === null || priceIdx.has(o)) continue;
+    priceIdx.set(o, s2.length);
+    s2.push({ target: o, fn: ABI.oraclePrice, args: [] });
   }
   const r2 = await callMany(rpc, s2, { blockTag });
+  const priceRow = (pl) => r2[priceIdx.get(oracleOf(pl))] ?? null;
   const recvMs = nowMs; // receipt clock
   if (morphoState) {
+    // The tier pre-read watches the oracle that prices a market's pre-liquidations. A market whose targets use more
+    // than one (or an unread one) has no single reference and is never deferred.
+    const oracles = (morphoState.marketOracles ??= new Map());
     const lastPx = (morphoState.lastOraclePrice ??= new Map());
-    for (const [id, k] of s2Index) {
-      const px = r2[k.priceIdx]?.ok ? r2[k.priceIdx].value[0] : null;
-      if (typeof px === "bigint" && px > 0n) lastPx.set(String(id).toLowerCase(), px); // a zero-price glitch never resets it
+    const perMarket = new Map();
+    for (const t of targets) perMarket.set(t.marketId, (perMarket.get(t.marketId) ?? new Set()).add(oracleOf(t.preLiquidation)));
+    for (const [id, set] of perMarket) {
+      const mid = String(id).toLowerCase();
+      const only = set.size === 1 ? [...set][0] : null;
+      if (oracles.get(mid) !== only) lastPx.delete(mid); // another oracle's price is no reference for this one
+      if (only === null) {
+        oracles.delete(mid);
+        continue;
+      }
+      oracles.set(mid, only);
+      const row = r2[priceIdx.get(only)];
+      const px = row?.ok ? row.value[0] : null;
+      if (typeof px === "bigint" && px > 0n) lastPx.set(mid, px); // a zero-price glitch never resets it
     }
   }
 
@@ -1171,7 +1234,8 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
     const preVal = preLiqValues.get(t.preLiquidation);
     const info = marketInfo.get(t.marketId);
     const k = s2Index.get(t.marketId);
-    if (!pos.ok || !auth.ok || !preVal || !info || !k || !r2[k.rateIdx].ok || !r2[k.priceIdx].ok) {
+    const px = preVal ? priceRow(t.preLiquidation) : null;
+    if (!pos.ok || !auth.ok || !preVal || !info || !k || !r2[k.rateIdx].ok || !px?.ok) {
       skipped.push({ marketId: t.marketId, borrower: t.borrower, reason: "READ_FAILED" });
       return;
     }
@@ -1190,7 +1254,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
     const [, borrowShares, collateral] = pos.value;
     const [preLltv, lcf1, lcf2, lif1, lif2] = preVal;
     const rate = r2[k.rateIdx].value[0];
-    const price = r2[k.priceIdx].value[0];
+    const price = px.value[0];
     if (totalSupplyAssets <= 0n || price <= 0n || rate <= 0n) {
       // market-level telemetry glitch (zero price / rate / supply): says nothing about this borrower's tier
       skipped.push({ marketId: t.marketId, borrower: t.borrower, reason: "MARKET_TELEMETRY_INVALID" });
@@ -1209,6 +1273,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
       collateralQuotedAssets: (collateral * price) / ORACLE_PRICE_SCALE,
       borrowedAssets: mulDivCeil(borrowShares, totalBorrowAssets + 1n, totalBorrowShares + 1_000_000n),
       loanDecimals: decimals,
+      loanToken: String(info.params[0]).toLowerCase(),
       loanPriceUsdWad: t.loanPriceUsdWad,
       oraclePrice: price,
       lltvWad: lltv,
@@ -1260,6 +1325,7 @@ export function sampleMorphoPositions(nowMs) {
     collateralQuotedAssets: collateral,
     borrowedAssets: (collateral * ltvWad) / WAD,
     loanDecimals: 6,
+    loanToken: `0x${"10".padStart(40, "0")}`,
     loanPriceUsdWad: WAD,
     oraclePrice: 10n ** 36n,
     lltvWad: 915n * 10n ** 15n,

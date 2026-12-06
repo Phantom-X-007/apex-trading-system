@@ -1,6 +1,7 @@
-# APEX EVM Hidden Edges Bot (Wave 17-G, Lane A)
+# APEX EVM Hidden Edges Bot (Lane B, ships disarmed)
 
-Standalone, **dry-run-only** watcher for three institutional zero-capital EVM mechanisms documented in
+Watcher for three institutional zero-capital EVM mechanisms, **dry-run by default**, with an armed signer path for two of
+them (see "Live signer" at the end). The mechanisms are documented in
 [`docs/HIDDEN_ZERO_CAPITAL_EDGES_2026.md`](../docs/HIDDEN_ZERO_CAPITAL_EDGES_2026.md) (edges #5, #7, #8). Its math mirrors the
 offline Python spec in [`apex/firepit_preliq_evc_engine.py`](../apex/firepit_preliq_evc_engine.py), redone in exact `BigInt`.
 
@@ -15,11 +16,16 @@ Multicall3 helpers, `redactUrl`, the HALT switch and the revert-gas circuit brea
 
 ## Safety posture (read this first)
 
-- **Dry run only.** `HIDDEN_EDGES_LIVE_ARMED=0` is the default and the only value this build runs with. `=1` (or any malformed
-  value) is **refused with exit 2**. There is no signer, no key handling, and the RPC client has a **read-only method allowlist**
-  (`eth_call`, `eth_getLogs`, `eth_getBlockByNumber`, ...); `eth_sendRawTransaction` and every other write method throw before any
-  network I/O. Going live is a separate Lane B PR with owner approval, never a flag flip here.
-- **Zero dependencies.** Node >= 20 built-ins only. No `npm install`, no `node_modules`.
+- **Dry run by default.** `HIDDEN_EDGES_LIVE_ARMED=0` is the shipped value. The scan plane never reads a key and its RPC client
+  has a **read-only method allowlist** (`eth_call`, `eth_getLogs`, `eth_getBlockByNumber`, ...): `eth_sendRawTransaction` and every
+  other write method throw before any network I/O. `=1` arms only with the complete live block of `env.example`; anything
+  missing, malformed, or any other value is **refused with exit 2** before any I/O. Arming is the owner's act.
+- **Zero dependencies, one sibling folder.** Node >= 20 built-ins only: no `npm install`, no `node_modules` (the optional
+  `HIDDEN_EDGES_WS_URLS` trigger needs Node 22's built-in WebSocket; without it the poll loop runs alone). The runner imports
+  the fleet's shared signer, so the deploy unit is **two folders side by side**: `evm_hidden_edges_bot/` and `keepers_evm/`
+  (`evm_live_signer.mjs`, `executor_v3_encoder.mjs`, `soak_metrics.mjs`). Copied alone, the bot stops at start with
+  `ERR_MODULE_NOT_FOUND ... keepers_evm/evm_live_signer.mjs`. State defaults to `../state/paper/` next to both folders
+  (signer lock, HALT files, this bot's own directory); `HIDDEN_EDGES_STATE_DIR` moves the bot's own directory.
 - **Fail closed.** Missing, stale (`maxTelemetryAgeMs`), future-dated, negative, `NaN`, overflowing or malformed data skips the
   opportunity; a corrupt breaker file or unreadable HALT counts as tripped / halted.
 - **No leaks.** Every log line, error and status/event file goes through `redactUrl()` (URLs shrink to `scheme://host`).
@@ -63,7 +69,8 @@ Scanners that are not configured report `UNCONFIGURED` (never a crash). Run one 
   `swapFeeBps`, `marginalGasUsd`; stale quotes fail the scan, a token without a quote is treated as illiquid, never guessed).
 - **Morpho:** `MORPHO_TARGETS_FILE` (`{targets:[{marketId, borrower, preLiquidation, loanPriceUsd}]}`, e.g. an indexer export;
   `MORPHO_DISCOVERY_BLOCKS` adds borrowers seen in recent `Borrow` logs: default one day of blocks at `MORPHO_BLOCK_TIME_MS`,
-  capped at 10,000 (7,200 at 12 s), `0` = off) plus `MORPHO_NATIVE_PRICE_USD` for gas in USD.
+  capped at 10,000 (7,200 at 12 s), `0` = off) plus `MORPHO_NATIVE_PRICE_USD` for gas in USD. A position is priced with the
+  `PreLiquidation` contract's own `preLiquidationOracle`, which can differ from the market's oracle.
 - **Euler:** `EULER_EVC`, `EULER_VAULTS`, and owners via `EULER_OWNERS` / `EULER_OWNERS_FILE`; `EULER_LIQUIDATOR_OWNER` is an
   address only (never a key).
 
@@ -94,6 +101,10 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   route per market), and Euler V2 liquidations through a direct-EOA `EVC.batch` (enableController, enableCollateral,
   liquidate with fresh `checkLiquidation` amounts, then the owner unwind, which must end in `verifyDebtMax(vault, liquidator, 0)`).
   The EVC is never allowlisted on V3. Firepit stays dry-run.
+- **Before a plan reaches the signer:** a Morpho route is refused unless its `chainId` is the scan chain and its `loanToken` /
+  `profitTokenDecimals` are the market's own, as read on-chain. On a rollup the L1 data fee is read for the plan's calldata
+  (`HIDDEN_EDGES_L1_DATA_FEE_WEI_<chainId>`, OP-Stack `GasPriceOracle.getL1Fee` x1.25 by default on OP Mainnet and Base) and
+  taken out of the profit the signer judges; a chain with no declared source refuses the start, an unreadable fee skips the plan.
 - **Before signing:** the halt files (`state/paper/GLOBAL_HALT`, `state/paper/mev_bot/HALT`, this bot's `HALT`; any stat error
   other than ENOENT counts as halted), the bot's circuit breaker, `eth_call` + `eth_estimateGas` of the exact calldata,
   the V3 profit probe (`minProfit = type(uint256).max` -> `InsufficientProfit(actual)`, then `minProfit` just under it),
