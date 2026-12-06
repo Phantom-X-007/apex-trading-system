@@ -99,7 +99,9 @@ test("receivers that are ours pass; the liquidator defaults to the signer's sub-
   const d = S.buildEvmCallPolicy({ config: cfg, env: { EULER_EVC: EVC, HIDDEN_EDGES_EULER_ROUTES_JSON: OURS.HIDDEN_EDGES_EULER_ROUTES_JSON }, signerAddress: signer });
   assert.deepEqual([...d.evcReceivers], [A(0x12345ff)], "signer XOR 255, no swapper configured");
   assert.match(check(d, UNWIND), /^EVC_ITEM_ACCOUNT_NOT_LIQUIDATOR: item 0/, "LIQ is not the signer's sub-account");
-  assert.match(check(d, UNWIND.slice(1)), /^EVC_ITEM_RECEIVER_NOT_OURS: item 1/, "redeem to an unlisted swapper");
+  assert.match(check(d, UNWIND.slice(1)), /^EVC_ITEM_ON_BEHALF_NOT_LIQUIDATOR: item 0/, "vault items on behalf of LIQ, not the signer's sub-account");
+  const own = S.buildEvmCallPolicy({ config: cfg, env: { EULER_EVC: EVC, HIDDEN_EDGES_EULER_ROUTES_JSON: OURS.HIDDEN_EDGES_EULER_ROUTES_JSON }, signerAddress: A(0x11d ^ 0xff) });
+  assert.match(check(own, UNWIND), /^EVC_ITEM_RECEIVER_NOT_OURS: item 2/, "redeem to an unlisted swapper");
   for (const bad of [{ EULER_LIQUIDATOR_OWNER: "0x12" }, { EULER_LIQUIDATOR_SUB_ID: "256" }, { HIDDEN_EDGES_EULER_SWAPPERS: `${SWAPPER},0xzz` }]) {
     assert.throws(() => S.buildEvmCallPolicy({ config: cfg, env: { ...OURS, ...bad } }), (e) => e.code === "CALL_POLICY_INVALID", JSON.stringify(bad));
   }
@@ -141,11 +143,13 @@ test("review probe: enableController(LIQ, ATTACKER) + ATTACKER.liquidate on beha
     const probe = [
       { targetContract: EVC, onBehalfOfAccount: S.ZERO_ADDRESS, data: E.encodeEvcEnableController({ account: LIQ, vault: ATTACKER }) },
       { targetContract: ATTACKER, onBehalfOfAccount: LIQ, data: E.encodeEvkLiquidate({ violator: STRANGER, collateral: COL, repayAssets: 1n, minYieldBalance: 0n }) },
+      UNWIND[5],
     ];
     const r = await s.executeOne(plan(probe));
     assert.equal(r.outcome, "POLICY_REFUSED", JSON.stringify(r));
     assert.match(r.reason, /^EVC_ITEM_VAULT_NOT_LISTED: item 0/);
-    assert.match(checkWith({}, [UNWIND[0], probe[1]]), /^EVC_ITEM_TARGET_NOT_LISTED: item 1/, "liquidate on an unlisted vault, controller listed");
+    assert.match(checkWith({}, [UNWIND[0], probe[1], UNWIND[5]]), /^EVC_ITEM_TARGET_NOT_LISTED: item 1/, "liquidate on an unlisted vault, controller listed");
+    assert.match(checkWith({}, probe.slice(0, 2)), /^EVC_FINAL_NOT_VERIFY_DEBT: item 1/, "without the final zero-debt check");
     assert.equal(mock.state.relayLog.length, 0, "nothing reached any relay");
   } finally {
     s.close();
@@ -175,7 +179,7 @@ test("liquidate / repayWithShares / disableController / verifyDebtMax must targe
   const seizeOther = UNWIND.map((it, j) => (j === 1 ? { ...it, data: E.encodeEvkLiquidate({ violator: STRANGER, collateral: ATTACKER, repayAssets: 10n, minYieldBalance: 1n }) } : it));
   assert.match(checkWith({}, seizeOther), /^EVC_ITEM_VAULT_NOT_LISTED: item 1/, "liquidate seizing an unlisted collateral");
   const other = A(0xa22);
-  assert.equal(checkWith({ HIDDEN_EDGES_EULER_ROUTES_JSON: JSON.stringify([{ key: other, items: [] }, { key: VAULT, collaterals: [COL], items: [{ kind: "verifyDebtMax", verifier: VERIFIER }] }]) }, UNWIND), null, "array route form");
+  assert.equal(checkWith({ HIDDEN_EDGES_EULER_ROUTES_JSON: JSON.stringify([{ key: other, collaterals: [], items: [] }, { key: VAULT, collaterals: [COL], items: [{ kind: "verifyDebtMax", verifier: VERIFIER }] }]) }, UNWIND), null, "array route form");
 });
 
 test("an unset / empty route table refuses every Euler item (fail closed); a malformed one refuses the session", () => {

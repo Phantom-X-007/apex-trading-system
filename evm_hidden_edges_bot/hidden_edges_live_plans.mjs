@@ -128,7 +128,7 @@ function resolvePlaceholder(v, ctx) {
 /** Owner unwind items -> EVC BatchItems. Kinds: raw, verifyDebtMax, disableController, repayWithShares. */
 export function buildEulerUnwindItems(items, ctx) {
   if (!Array.isArray(items) || items.length === 0) throw new LiveSignerError("ROUTES_INVALID", "the Euler route needs unwind items");
-  let verified = false;
+  let verifiedAt = -1;
   const out = items.map((raw, i) => {
     const it = Object.fromEntries(Object.entries(raw ?? {}).map(([k, v]) => [k, resolvePlaceholder(v, ctx)]));
     const kind = String(it.kind ?? "raw");
@@ -142,6 +142,8 @@ export function buildEulerUnwindItems(items, ctx) {
       if (!isValidAddress(onBehalf)) {
         throw new LiveSignerError("ROUTES_INVALID", `item ${i}: external raw target requires a non-zero onBehalfOfAccount (never ZERO_ADDRESS)`);
       }
+      // GPT review: the live signer admits external items only on behalf of the liquidator sub-account
+      if (lc(onBehalf) !== lc(ctx.liquidator)) throw new LiveSignerError("ROUTES_INVALID", `item ${i}: onBehalfOfAccount must be the liquidator sub-account`);
       return { targetContract: lc(it.targetContract), onBehalfOfAccount: lc(onBehalf), value: BigInt(it.value ?? 0), data: it.data };
     }
     if (kind === "verifyDebtMax") {
@@ -157,19 +159,24 @@ export function buildEulerUnwindItems(items, ctx) {
       if (!isValidAddress(onBehalf)) {
         throw new LiveSignerError("ROUTES_INVALID", `item ${i}: verifyDebtMax requires a non-zero onBehalfOfAccount (never ZERO_ADDRESS)`);
       }
-      verified = true;
+      if (lc(onBehalf) !== lc(ctx.liquidator)) throw new LiveSignerError("ROUTES_INVALID", `item ${i}: onBehalfOfAccount must be the liquidator sub-account`);
+      verifiedAt = i;
       const deadline = BigInt(Math.floor(ctx.nowMs / 1000) + Number(it.deadlineSecs ?? 120));
       return { targetContract: lc(it.verifier), onBehalfOfAccount: lc(onBehalf), value: 0n, data: encodeVerifyDebtMax({ vault: it.vault, account: it.account, amountMax: 0n, deadline }) };
     }
+    if ((kind === "disableController" || kind === "repayWithShares") && lc(it.vault ?? ctx.liabilityVault) !== lc(ctx.liabilityVault)) {
+      throw new LiveSignerError("ROUTES_INVALID", `item ${i}: ${kind} must target this route's liability vault`);
+    }
     if (kind === "disableController") {
-      return { targetContract: it.vault ?? ctx.liabilityVault, onBehalfOfAccount: ctx.liquidator, value: 0n, data: encodeEvkDisableController() };
+      return { targetContract: ctx.liabilityVault, onBehalfOfAccount: ctx.liquidator, value: 0n, data: encodeEvkDisableController() };
     }
     if (kind === "repayWithShares") {
-      return { targetContract: it.vault ?? ctx.liabilityVault, onBehalfOfAccount: ctx.liquidator, value: 0n, data: encodeEvkRepayWithShares({ amount: BigInt(it.amount), receiver: it.receiver ?? ctx.liquidator }) };
+      if (lc(it.receiver ?? ctx.liquidator) !== lc(ctx.liquidator)) throw new LiveSignerError("ROUTES_INVALID", `item ${i}: repayWithShares repays only the liquidator's own debt`);
+      return { targetContract: ctx.liabilityVault, onBehalfOfAccount: ctx.liquidator, value: 0n, data: encodeEvkRepayWithShares({ amount: BigInt(it.amount), receiver: ctx.liquidator }) };
     }
     throw new LiveSignerError("ROUTES_INVALID", `item ${i}: unknown unwind kind ${kind.slice(0, 24)}`);
   });
-  if (!verified) throw new LiveSignerError("ROUTES_INVALID", "the Euler unwind must include verifyDebtMax(liabilityVault, liquidator, 0, deadline)");
+  if (verifiedAt !== items.length - 1) throw new LiveSignerError("ROUTES_INVALID", "the Euler unwind must END with verifyDebtMax(liabilityVault, liquidator, 0, deadline)");
   return out;
 }
 
