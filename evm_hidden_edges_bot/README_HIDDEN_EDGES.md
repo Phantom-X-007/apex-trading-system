@@ -73,8 +73,13 @@ Scanners that are not configured report `UNCONFIGURED` (never a crash). Run one 
   `PreLiquidation` contract's own `preLiquidationOracle`, which can differ from the market's oracle. In the loop, discovery is
   incremental: after the first window a market is asked only for its new blocks plus a 64-block overlap that is re-read and
   replaced every cycle (a `Borrow` a short reorg moved or removed follows it). Every request is at most the span the provider
-  accepts (a range-limit answer halves the span and retries, so a lag larger than the provider's cap is walked in chunks), at
-  most 16 `eth_getLogs` per market per cycle. Window blocks not read yet are reported as `discoveryBacklogBlocks` and read by
+  accepts (a range-limit answer halves the span and retries, so a lag larger than the provider's cap is walked in chunks;
+  every accepted read doubles the span back toward the window, and a refused span is asked again only after 16 accepted
+  reads, so a burst of range-limit answers never leaves discovery permanently behind), at most 16 `eth_getLogs` per market
+  per cycle. No window above the cycle's head is ever asked: a lagging endpoint whose head is below the range already
+  scanned reads nothing and reports `DISCOVERY_HEAD_LAGGING` (never complete) until its head reaches that range (after 64
+  such cycles in a row the window of its own head is read afresh). A "beyond current head" answer is an error, never a
+  range limit. Window blocks not read yet are reported as `discoveryBacklogBlocks` and read by
   the next cycles; a failed read is reported in `discoveryErrors` and keeps the borrowers already known. Reorgs deeper than
   64 blocks are outside this guarantee. A single `--once` run on a provider that caps the range reads the newest accepted
   span only (the backlog is reported); the loop completes it.
@@ -109,8 +114,10 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   liquidate with fresh `checkLiquidation` amounts, then the owner unwind, which must end in `verifyDebtMax(vault, liquidator, 0)`).
   The EVC is never allowlisted on V3. Firepit stays dry-run.
 - **Where it sends (armed):** only on chains that bill no data fee outside execution gas: Ethereum `1`, HyperEVM `999`,
-  Avalanche C-Chain `43114`, and the Ethereum testnets `11155111`, `17000`, `560048` (`ARMED_EXECUTION_CHAIN_IDS` in
-  `hidden_edges_live_plans.mjs`). **Every other chain is scan-only when armed**: Arbitrum, Base, OP Mainnet, Unichain, World
+  Avalanche C-Chain `43114`, and the Sepolia testnet `11155111` (`ARMED_EXECUTION_CHAIN_IDS` in
+  `hidden_edges_live_plans.mjs`; each one is an L1 row of the shared signer's own fee table, which refuses every other id,
+  so Holesky `17000` and Hoodi `560048` are not on it). An Euler plan whose batch simulation reverts in the signer sits out
+  `min(2^n, 64)` cycles after its n-th revert in a row, so it cannot take a signer slot every cycle. **Every other chain is scan-only when armed**: Arbitrum, Base, OP Mainnet, Unichain, World
   Chain, Blast and any chain id not on that list. The shared signer judges a plan on its execution gas alone, so on a rollup
   the L1 data fee would be missing from its profit gate, its cost cap and its revert accounting. On such a chain the scan,
   the alerts and the dry-run output are unchanged; no plan is handed to the signer, each one is listed in
