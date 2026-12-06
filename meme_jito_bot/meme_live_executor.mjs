@@ -26,7 +26,8 @@
  * Positions (`<stateDir>/live_positions.json`, written temp -> fsync -> rename):
  *   PENDING_ENTRY --entry LANDED--> OPEN (held units read from the token account) --exit LANDED, balance 0--> CLOSED
  *   PENDING_ENTRY --entry EXPIRED / FAILED / REJECTED--> ENTRY_ABANDONED      (meme entries are never retried)
- *   OPEN --exit trigger--> PENDING_EXIT --exit EXPIRED--> OPEN (exit re-submitted with the next sequence number)
+ *   OPEN --exit trigger--> PENDING_EXIT --exit EXPIRED--> OPEN (exit re-submitted with the next sequence number; since
+ *     W69 round 10 also while it is in flight: see below)
  *   OPEN --FINALIZED token balance 0--> CLOSED (`closedBy: "onchain_balance_zero"`: sold or moved outside this process).
  *     Read after an exit found nothing to sell, and every BALANCE_RECONCILE_MS while latched reduce-only, so a phantom
  *     record neither retries a sale of nothing forever nor keeps a reduce-only wind-down from reaching flat (exit 3).
@@ -66,6 +67,29 @@
  *     advancing primary is never timed out. Two agreeing other endpoints seed the reference; slots and confirmed /
  *     finalized heights are anchored apart under a 350 ms / slot bound. One live position per mint. Due exits run
  *     before any bookkeeping in a tick.
+ *   W69 round 10: replacements never wait for a proven expiry (the round-9 assertion makes them safe). States:
+ *     OPEN / PENDING_EXIT --exit due--> an attempt is signed and sent; SENT / SEND_UNKNOWN -> PENDING_EXIT, a Block
+ *       Engine REJECTION keeps the status (only exitSeq moves: the next tick sends again).
+ *     PENDING_EXIT --due again--> the next exitSeq attempt when no attempt in flight serves the CURRENT request (a full
+ *       exit supersedes a half's attempt at once), when every one asserts more than the position holds, or when the
+ *       newest is unconfirmed after MEME_JITO_EXIT_REPLACE_MS (3 s); at most MEME_JITO_EXIT_MAX_IN_FLIGHT (6) in flight;
+ *       each signs the freshest usable blockhash across endpoints (one already tried by this request is never reused
+ *       while another exists) and tips x2 per earlier sent attempt of the request, at most x4 and the cap.
+ *     ANY sell of the position LANDED past lastLandedSlot --one corroborated read at or past every such landing-->
+ *       CLOSED (0), else PENDING_EXIT (attempts still in flight) / OPEN; the request ends when its own attempt landed.
+ *     PENDING_EXIT, nothing landed and nothing in flight (EXPIRED / FAILED / rejected / un-journaled) --> OPEN.
+ *     Invariants: of attempts sized from one balance at most one executes; a half request's attempts all carry its
+ *     first attempt's base / amount, that first one sized from a CORROBORATED balance; a request ends without a sale
+ *     only on a corroborated read below its base; bookkeeping moves only on corroborated reads.
+ *     Failure modes: a crash re-reads every journaled attempt (exitSeq passes them all); a disconnect or a frozen
+ *     primary costs replacements, never a double sale; a dropped attempt costs MEME_JITO_EXIT_REPLACE_MS. RPC trust: a
+ *     landed slot recorded in the journal / ledger seeds the slot bounds at start, so a primary frozen before a restart
+ *     is BEHIND at once (never preferred); its first answer never restarts PRIMARY_STALL_MS; with the primary stalled or
+ *     behind, the one other advancing endpoint stands in for a decision, never latched. A landing claim is judged by its
+ *     own slot; an uncontradicted one that does not decide holds the transaction pending (never EXPIRED) once the
+ *     finalized height served would expire it. Every RPC path (the shared client and the confirmed-tx reader included)
+ *     asks mainnet-verified endpoints only; a later non-mainnet verdict blocks the endpoint and raises
+ *     LIVE_RPC_NOT_MAINNET.
  * Exit triggers: the shadow book's `exit_fill` actions (half on take-profit, all otherwise), its `pendingExit`, and a
  * per-strategy maximum holding time so a live position never outlives its strategy when the feed goes quiet.
  *
@@ -162,6 +186,17 @@ export const EXIT_TIP_PROCEEDS_BPS = 500n;
  * an exit never tips a floor from a quieter market minutes ago. Only a SUCCESSFUL fetch sets the floor's age.
  */
 export const EXIT_TIP_FLOOR_MAX_AGE_MS = 60_000;
+/**
+ * W69 round 10 (A-R9-1): exits never wait for a dropped attempt to be PROVEN expired. Every sell asserts on chain the
+ * balance it was sized from (tokenBalanceAssertIx), so of attempts sized from one balance at most one can execute; an
+ * attempt not confirmed EXIT_REPLACE_AFTER_MS after it was signed is replaced (MEME_JITO_EXIT_REPLACE_MS), each with the
+ * freshest usable blockhash, and whichever lands settles the position.
+ */
+export const EXIT_REPLACE_AFTER_MS = 3_000;
+/** W69 round 10: at most this many attempts of one position's exit in flight at once (MEME_JITO_EXIT_MAX_IN_FLIGHT). */
+export const EXIT_MAX_IN_FLIGHT = 6;
+/** W69 round 10: a replacement's tip doubles per earlier sent attempt of the same request, to at most this multiple. */
+export const EXIT_TIP_ESCALATION_MAX = 4n;
 /** Minimum spacing of live tip-floor fetch attempts (successful or not). */
 export const TIP_FLOOR_REFRESH_MS = 10_000;
 /** Spacing of the latched reduce-only OPEN-balance reconcile (getMultipleAccounts over every OPEN position). */
@@ -215,6 +250,8 @@ const DELTA_STATES = new Set(["LANDED", "FAILED_ONCHAIN"]);
 
 const LEDGER_SCHEMA = "apex.meme_jito_bot.live_positions.v1";
 const OPEN_STATES = new Set(["PENDING_ENTRY", "OPEN", "PENDING_EXIT"]);
+/** W69 round 10: journal states of an attempt that may still land (a Block Engine rejection was never delivered). */
+const IN_FLIGHT = new Set(["SIGNED_PRE_SEND", "SENT", "SEND_UNKNOWN"]);
 
 function big(value, label, { min = 0n, max = null } = {}) {
   let out;
@@ -523,6 +560,11 @@ export const CHAIN_MS_PER_SLOT = 350;
 export const PRIMARY_STALL_MS = 20_000;
 /** W69 round 9: how long an exit read waits for a primary not known to be down once another endpoint has answered. */
 export const PRIMARY_GRACE_MS = 150;
+/**
+ * W69 round 10: the SLOWEST the chain is assumed to advance (one slot per second; mainnet runs ~400 ms), used only as a
+ * lower bound: a primary whose slot is below a trusted slot plus this advance since (less PLAUSIBLE_LEAD) is BEHIND.
+ */
+export const PRIMARY_BEHIND_MS_PER_SLOT = 1_000;
 
 const desc = (a, b) => (a > b ? -1 : a < b ? 1 : 0);
 /** A signature status's outcome: "ok" or its exact error. Two claims agree only on the same outcome AND slot. */
@@ -548,8 +590,29 @@ export function createPrimaryAnchors({ nowFn = () => Date.now() } = {}) {
   };
   let primaryRiseMs = now();
   const seen = new Map(); // kind -> Map(endpoint -> newest value)
+  const risenAt = new Map(); // kind -> Map(endpoint -> when its newest value was first seen)
   const refs = new Map(); // kind -> { value, sinceMs, source }
-  const primaryStalled = () => now() - primaryRiseMs >= PRIMARY_STALL_MS;
+  const seeds = new Map(); // kind -> { upper: { value, atMs }, lower: { value, atMs } } (W69 round 10: durable)
+  const since = (atMs, msPerSlot) => BigInt(Math.floor(Math.max(0, now() - atMs) / msPerSlot));
+  /**
+   * W69 round 10 (A-R9-1 1A/1B): the primary is BEHIND when its newest slot is below where the chain provably is: a
+   * trusted slot (the reference, or a durable landed slot seeded at start) plus the slowest the chain advances since
+   * (PRIMARY_BEHIND_MS_PER_SLOT), less PLAUSIBLE_LEAD. A primary frozen before a restart is behind at once.
+   */
+  function lowerBound(kind) {
+    const r = refs.get(kind);
+    const s = seeds.get(kind)?.lower;
+    const lines = [r && r.value + since(r.sinceMs, PRIMARY_BEHIND_MS_PER_SLOT), s && s.value + since(s.atMs, PRIMARY_BEHIND_MS_PER_SLOT)];
+    const best = maxSlot(...lines);
+    return best === null ? null : best - PLAUSIBLE_LEAD;
+  }
+  const primaryBehind = () => {
+    const p = seen.get("slot")?.get(0);
+    if (p === undefined) return false;
+    const lb = lowerBound("slot");
+    return lb !== null && p < lb;
+  };
+  const primaryStalled = () => now() - primaryRiseMs >= PRIMARY_STALL_MS || primaryBehind();
   function candidate(kind) {
     const m = seen.get(kind);
     if (!m) return null;
@@ -560,7 +623,7 @@ export function createPrimaryAnchors({ nowFn = () => Date.now() } = {}) {
       const value = maxSlot(primary, pair);
       return { value, source: value === primary ? "primary" : "pair" };
     }
-    return others.length && primaryStalled() ? { value: others[0], source: "lone" } : null;
+    return null; // W69 round 10: a lone value is never latched (transientLone)
   }
   function reference(kind) {
     const c = candidate(kind);
@@ -568,9 +631,28 @@ export function createPrimaryAnchors({ nowFn = () => Date.now() } = {}) {
     if (c && (!cur || c.value > cur.value)) refs.set(kind, { value: c.value, sinceMs: now(), source: c.source });
     return refs.get(kind) ?? null;
   }
+  /**
+   * W69 round 10 (A-R9-1 v): with the primary stalled or behind, the ONE other endpoint whose value rose within
+   * PRIMARY_STALL_MS stands in for it, for this answer only: never latched (no reference, floor or signing margin moves
+   * on it), so a lone wrong value is forgotten as soon as the primary advances or a second endpoint answers.
+   */
+  function transientLone(kind) {
+    if (!primaryStalled()) return null;
+    const m = seen.get(kind);
+    const at = risenAt.get(kind);
+    if (!m || !at) return null;
+    const active = [...m].filter(([e]) => e !== 0 && now() - (at.get(e) ?? -Infinity) < PRIMARY_STALL_MS);
+    return active.length === 1 ? { value: active[0][1], atMs: at.get(active[0][0]) } : null;
+  }
   const ceiling = (kind) => {
     const r = reference(kind);
-    return r ? r.value + PLAUSIBLE_LEAD + BigInt(Math.floor(Math.max(0, now() - r.sinceMs) / CHAIN_MS_PER_SLOT)) : null;
+    const s = seeds.get(kind)?.upper;
+    return maxSlot(r && r.value + PLAUSIBLE_LEAD + since(r.sinceMs, CHAIN_MS_PER_SLOT), s && s.value + PLAUSIBLE_LEAD + since(s.atMs, CHAIN_MS_PER_SLOT));
+  };
+  const plausible = (kind, value, endpoint) => {
+    if (endpoint === 0) return true;
+    const c = ceiling(kind);
+    return typeof value === "bigint" && c !== null && value <= c;
   };
   return {
     /** Endpoint `endpoint` reported `value` (its newest only rises); the reference is recomputed. */
@@ -578,18 +660,41 @@ export function createPrimaryAnchors({ nowFn = () => Date.now() } = {}) {
       if (typeof value !== "bigint" || !Number.isInteger(endpoint) || endpoint < 0) return;
       let m = seen.get(kind);
       if (!m) seen.set(kind, (m = new Map()));
+      let at = risenAt.get(kind);
+      if (!at) risenAt.set(kind, (at = new Map()));
       const prev = m.get(endpoint);
       if (prev === undefined || value > prev) {
         m.set(endpoint, value);
-        if (endpoint === 0) primaryRiseMs = now();
+        at.set(endpoint, now());
+        // W69 round 10 (A-R9-1 v): only a RISE counts. A primary's first answer (a restart onto a frozen primary, or one
+        // dead since start coming back frozen) never restarts PRIMARY_STALL_MS.
+        if (endpoint === 0 && prev !== undefined) primaryRiseMs = now();
       }
       reference(kind);
     },
+    /**
+     * W69 round 10: a durable trusted value (a slot this bot saw one of its own transactions land at, `atMs` when that
+     * was recorded) seeds the bounds at start: the ceiling (value + PLAUSIBLE_LEAD + the fastest advance since) and the
+     * lower bound that tells a frozen primary. Never a reference: it moves no floor.
+     */
+    seed(kind, value, atMs) {
+      const t = Number(atMs);
+      if (typeof value !== "bigint" || !Number.isFinite(t)) return;
+      const cur = seeds.get(kind) ?? { upper: null, lower: null };
+      // keep the highest line of each rate (value - atMs / rate is what orders two lines of one rate)
+      const higher = (a, rate) => !a || Number(value) - t / rate > Number(a.value) - a.atMs / rate;
+      if (higher(cur.upper, CHAIN_MS_PER_SLOT)) cur.upper = { value, atMs: t };
+      if (higher(cur.lower, PRIMARY_BEHIND_MS_PER_SLOT)) cur.lower = { value, atMs: t };
+      seeds.set(kind, cur);
+    },
     ceiling,
-    plausible(kind, value, endpoint) {
-      if (endpoint === 0) return true;
-      const c = ceiling(kind);
-      return typeof value === "bigint" && c !== null && value <= c;
+    /** Strict: the primary, or at or below the ceiling. Anything LATCHED (floors, the signing margin) needs this. */
+    plausible,
+    /** For one decision (never latched): plausible, or at or below the transient lone stand-in's line. */
+    plausibleNow(kind, value, endpoint) {
+      if (plausible(kind, value, endpoint)) return true;
+      const lone = transientLone(kind);
+      return typeof value === "bigint" && lone !== null && value <= lone.value + PLAUSIBLE_LEAD + since(lone.atMs, CHAIN_MS_PER_SLOT);
     },
     usable(kind, value, endpoint) {
       if (endpoint === 0) return true;
@@ -597,15 +702,17 @@ export function createPrimaryAnchors({ nowFn = () => Date.now() } = {}) {
       const c = ceiling(kind);
       return c === null || value <= c || primaryStalled();
     },
-    /** The primary has not advanced (any kind) for PRIMARY_STALL_MS, or never answered for that long since start. */
+    /** The primary has not advanced (any kind) for PRIMARY_STALL_MS (since start when it never rose), or it is behind. */
     primaryStalled,
+    primaryBehind,
     snapshot() {
       const out = {};
       for (const kind of ["slot", "height:confirmed", "height:finalized"]) {
         const r = reference(kind);
-        out[kind] = r ? { value: r.value.toString(), source: r.source, sinceMs: r.sinceMs, ceiling: ceiling(kind).toString() } : null;
+        const c = ceiling(kind);
+        out[kind] = r || c !== null ? { value: r ? r.value.toString() : null, source: r ? r.source : "seed", sinceMs: r ? r.sinceMs : null, ceiling: c === null ? null : c.toString() } : null;
       }
-      return { ...out, primaryStalled: primaryStalled() };
+      return { ...out, primaryStalled: primaryStalled(), primaryBehind: primaryBehind() };
     },
   };
 }
@@ -679,8 +786,10 @@ export function createSlotGatedReader({
     if (!out.ok) return row(reasonOf(out.err), out.err?.contextSlot ?? null);
     const contextSlot = exactSlot(out.result?.context?.slot);
     if (contextSlot === null) return row("NO_CONTEXT_SLOT");
-    const anchored = anchors.plausible("slot", contextSlot, i);
-    if (!anchored && (strict || !anchors.usable("slot", contextSlot, i))) return row("IMPLAUSIBLE", contextSlot);
+    const anchored = anchors.plausible("slot", contextSlot, i); // latchable (raises the blockhash floor)
+    // W69 round 10: a decision may also rest on the transient lone stand-in for a stalled / behind primary
+    const trusted = anchored || anchors.plausibleNow("slot", contextSlot, i);
+    if (!trusted && (strict || !anchors.usable("slot", contextSlot, i))) return row("IMPLAUSIBLE", contextSlot);
     if (minSlot !== null && minSlot !== undefined && contextSlot < minSlot) return row("BEHIND", contextSlot);
     if (typeof accept === "function" && !accept(out.result, i)) return row("MALFORMED", contextSlot);
     return { endpoint: i, ok: true, result: out.result, contextSlot, anchored };
@@ -853,10 +962,18 @@ const CONFIRMED_STATUSES = new Set(["confirmed", "finalized"]);
  *     wallet balance only picks the tip and the gas floor; the simulation is what refuses an unaffordable spend).
  *   simulateTransaction: with opts.minContextSlot, gated at that slot.
  */
-export function createExitSafeRpc({ baseRpc, gated, slowGated = gated, landedFloor = () => null }) {
+export function createExitSafeRpc({ baseRpc, gated, slowGated = gated, landedFloor = () => null, lastValidOf = () => null }) {
   const anchors = gated.anchors;
   let blockhashFloor = null;
   let heightSeen = null; // the highest PLAUSIBLE confirmed / processed block height any endpoint has reported
+  const deniedUpTo = new Map(); // signature -> the highest primary context slot that answered it unknown
+  let finalizedServed = null; // the highest finalized height this wrapper returned (what an expiry is judged against)
+  const expiryAtRisk = (sig) => {
+    if (finalizedServed === null) return false;
+    const lastValid = exactSlot(lastValidOf(sig));
+    return lastValid === null || finalizedServed > lastValid;
+  };
+  const stats = { claimsHeldPending: 0 };
   const raise = (slot) => {
     if (typeof slot === "bigint" && (blockhashFloor === null || slot > blockhashFloor)) blockhashFloor = slot;
   };
@@ -879,12 +996,13 @@ export function createExitSafeRpc({ baseRpc, gated, slowGated = gated, landedFlo
     const failures = [];
     heights.forEach((h, e) => {
       if (h === null) failures.push(`${gated.redactedUrls[e]}: ${answers[e].status === "fulfilled" ? "MALFORMED" : gated.reasonOf(answers[e].reason)}`);
-      else if (anchors.plausible(kind, h, e)) plausible.push({ e, h });
+      else if (anchors.plausibleNow(kind, h, e)) plausible.push({ e, h, latch: anchors.plausible(kind, h, e) });
       else if (anchors.usable(kind, h, e)) usable.push(h);
       else failures.push(`${gated.redactedUrls[e]}: IMPLAUSIBLE`);
     });
     if (commitment !== "finalized") {
-      for (const { h } of plausible) if (heightSeen === null || h > heightSeen) heightSeen = h;
+      // W69 round 10: only a strictly plausible height is latched; the transient lone stand-in decides, never latches
+      for (const { h, latch } of plausible) if (latch && (heightSeen === null || h > heightSeen)) heightSeen = h;
     }
     const others = plausible.filter((x) => x.e !== 0).map((x) => x.h).sort(desc);
     const corroborated = maxSlot(heights[0], others[1] ?? null, anchors.primaryStalled() && others.length === 1 ? others[0] : null);
@@ -903,10 +1021,81 @@ export function createExitSafeRpc({ baseRpc, gated, slowGated = gated, landedFlo
     }
     return heightInFlight.get(commitment);
   };
+  /**
+   * W69 round 10 (A-R9-1 iii): the blockhash an EXIT attempt signs with, judged as getLatestBlockhash judges an answer
+   * (valid, usable, DEFAULT_MIN_BLOCK_HEIGHT_MARGIN above the signing margin's height) and never latched. Hedged like
+   * every exit read: an advancing primary that is up answers alone (one request, one round trip); otherwise (or when its
+   * answer is unusable or was already tried) every endpoint is asked and the answer with the highest last valid height
+   * not in `exclude` (blockhashes earlier attempts of this exit used: a wrong "freshest" answer is never repeated), else
+   * the highest, wins, PRIMARY_GRACE_MS after the first usable one at most. Null = none (the caller signs from the cache).
+   */
+  function freshestBlockhash({ exclude = new Set(), commitment = "confirmed", graceMs = PRIMARY_GRACE_MS } = {}) {
+    const floor = maxSlot(landedFloor(), blockhashFloor); // as getLatestBlockhash: an endpoint behind the floor is skipped
+    const params = [{ commitment, ...(floor !== null ? { minContextSlot: Number(floor) } : {}) }];
+    const judgeOne = (a, e) => {
+      const ctx = exactSlot(a?.context?.slot);
+      if (ctx === null || (floor !== null && ctx < floor) || !anchors.usable("slot", ctx, e)) return null;
+      if (!validBlockhash(commitment)(a, e)) return null;
+      return { blockhash: a.value.blockhash, lastValidBlockHeight: exactSlot(a.value.lastValidBlockHeight), contextSlot: ctx, endpoint: e };
+    };
+    return new Promise((resolve) => {
+      const ok = [];
+      let pending = 0;
+      let done = false;
+      let othersAsked = false;
+      let timer = null;
+      const best = () => {
+        const sorted = [...ok].sort((x, y) => desc(x.lastValidBlockHeight, y.lastValidBlockHeight));
+        return sorted.find((x) => !exclude.has(x.blockhash)) ?? sorted[0] ?? null;
+      };
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        resolve(best());
+      };
+      const askOthers = () => {
+        if (othersAsked || done) return;
+        othersAsked = true;
+        if (timer) clearTimeout(timer);
+        timer = null;
+        for (let e = 1; e < gated.size; e++) ask(e);
+        if (pending === 0) finish();
+      };
+      function ask(e) {
+        pending += 1;
+        gated.ask(e, "getLatestBlockhash", params).then((a) => judgeOne(a, e), () => null).then((got) => {
+          pending -= 1;
+          if (done) return;
+          if (got) ok.push(got);
+          const primaryWins = e === 0 && got && !exclude.has(got.blockhash) && !anchors.primaryStalled();
+          if (primaryWins && !othersAsked) return finish();
+          if (e === 0 && !othersAsked) return askOthers();
+          if (pending === 0) return finish();
+          if (got && !timer) {
+            timer = setTimeout(finish, graceMs);
+            timer.unref?.();
+          }
+        });
+      }
+      ask(0);
+      // a primary known down (its last request failed), not verified or not advancing: everyone at once, no wait
+      if (gated.size > 1 && (anchors.primaryStalled() || !gated.eligible(0) || gated.health()[0]?.answering === false)) askOthers();
+      else if (gated.size > 1) {
+        timer = setTimeout(() => {
+          timer = null;
+          askOthers();
+        }, graceMs);
+        timer.unref?.();
+      }
+    });
+  }
   return {
     ...baseRpc,
     blockhashFloor: () => blockhashFloor,
     heightSeen: () => heightSeen,
+    freshestBlockhash,
+    exitStats: () => ({ ...stats }),
     anchors,
     async getLatestBlockhash(commitment = "confirmed") {
       try {
@@ -941,7 +1130,15 @@ export function createExitSafeRpc({ baseRpc, gated, slowGated = gated, landedFlo
         const st = primary?.value[i];
         return st && typeof st === "object" ? st : null;
       });
-      sigs.forEach((_s, i) => {
+      // W69 round 10: the primary answering "unknown" at context slot S denies any landing at or before S, and keeps
+      // denying it while the primary is down (restores round 8's contradiction when only the primary saw that slot)
+      if (primarySlot !== null) {
+        sigs.forEach((sig, i) => {
+          if (merged[i] === null && (deniedUpTo.get(sig) ?? -1n) < primarySlot) deniedUpTo.set(sig, primarySlot);
+        });
+        while (deniedUpTo.size > 4_096) deniedUpTo.delete(deniedUpTo.keys().next().value);
+      }
+      sigs.forEach((sig, i) => {
         const pst = merged[i];
         if (CONFIRMED_STATUSES.has(pst?.confirmationStatus)) return; // the primary decided it
         const claims = [];
@@ -952,25 +1149,41 @@ export function createExitSafeRpc({ baseRpc, gated, slowGated = gated, landedFlo
             if (merged[i] === null) merged[i] = st; // shown, never final
             return;
           }
+          // W69 round 10 (A-R9-1 iv): a landing claim is judged by ITS OWN slot (the endpoint's context slot runs on past
+          // it, and with a stale reference that alone made an honest claim implausible), against the transient stand-in
+          // too when the primary is stalled or behind
           const slot = exactSlot(st.slot);
-          if (slot === null || !anchors.plausible("slot", slot, e) || !anchors.plausible("slot", exactSlot(r.context?.slot) ?? slot, e)) return;
+          if (slot === null || !anchors.plausibleNow("slot", slot, e)) return;
           claims.push({ st, slot, key: `${slot}|${outcomeKey(st.err)}` });
         });
         // the primary at or past the claimed slot, without that outcome at that slot, contradicts the claim
-        const contradicted = (c) => primary !== null && primarySlot !== null && primarySlot >= c.slot
-          && !(pst && exactSlot(pst.slot) === c.slot && outcomeKey(pst.err) === outcomeKey(c.st.err));
+        const contradicted = (c) => (c.slot <= (deniedUpTo.get(sig) ?? -1n))
+          || (primary !== null && primarySlot !== null && primarySlot >= c.slot
+            && !(pst && exactSlot(pst.slot) === c.slot && outcomeKey(pst.err) === outcomeKey(c.st.err)));
         const standing = claims.filter((c) => !contradicted(c));
         const groups = new Map();
         for (const c of standing) groups.set(c.key, [...(groups.get(c.key) ?? []), c]);
         const pairs = [...groups.values()].filter((g) => g.length >= 2);
         if (pairs.length === 1) merged[i] = pairs[0][0].st;
         else if (!pairs.length && standing.length === 1 && claims.length === 1 && anchors.primaryStalled()) merged[i] = standing[0].st;
+        else if (standing.length && merged[i] === null && expiryAtRisk(sig)) {
+          // W69 round 10 (A-R9-1 iv): an uncontradicted landing claim that does not decide is never "unknown" when the
+          // finalized height already served would expire the transaction: shown as processed, so the journal keeps it
+          // pending and NEVER marks it EXPIRED (a landed buy marked expired is a position abandoned with its tokens).
+          // Otherwise it stays unknown (the Jito bundle status may still settle it). Exits never wait on it.
+          merged[i] = { ...standing[0].st, confirmationStatus: "processed", uncorroborated: true };
+          stats.claimsHeldPending += 1;
+        }
       });
       const context = primary ? (primary.context && typeof primary.context === "object" ? primary.context : {}) : answers.find(Boolean)?.context ?? (answers.some(Boolean) ? {} : null);
       if (context === null) throw new Error(`All ${gated.size} meme RPC endpoint(s) failed for getSignatureStatuses: ${failures.join(" | ")}`.slice(0, 600));
       return { context, value: merged };
     },
-    getBlockHeight: (commitment = "confirmed") => heightOnce(commitment),
+    getBlockHeight: async (commitment = "confirmed") => {
+      const h = await heightOnce(commitment);
+      if (commitment === "finalized" && (finalizedServed === null || h > finalizedServed)) finalizedServed = h;
+      return h;
+    },
     async getBalance(pubkey, commitment = "confirmed") {
       const floor = landedFloor();
       const accept = (r) => exactSlot(r?.value) !== null;
@@ -1319,20 +1532,35 @@ export async function createMemeLiveRuntime({
   if (!lock.ok) throw refusal([lock.reason]);
   try {
     const scannerEnv = deriveScannerEnv(env);
-    const baseRpc = createLiveSolanaRpcClient({ rpcUrls, fetchImpl, nowFn });
+    // W69 round 9: an endpoint is asked only once its genesis has been read as mainnet ("mainnet-verified"); one that could
+    // not be read is re-checked every tick, one that answered another genesis is never asked and refuses the start.
+    const verified = rpcUrls.map(() => (requireMainnetGenesis ? null : true));
+    /**
+     * W69 round 10 (A-R9-2): EVERY RPC path goes through this fetch: the shared client (`baseRpc`: unpinned account
+     * reads such as the mint policy, lookup tables and pre-state, unpinned simulation, the start's genesis check) and the
+     * confirmed-transaction reader (risk deltas, landed slots) included. A request to a configured endpoint whose genesis
+     * is not verified mainnet (unread or another chain) is refused before it leaves, so it fails over like a down endpoint.
+     */
+    const verifiedFetch = (url, init) => {
+      const i = rpcUrls.indexOf(String(url));
+      if (i >= 0 && verified[i] !== true) {
+        return Promise.reject(Object.assign(new Error(verified[i] === false ? "endpoint not mainnet" : "endpoint not verified"), { code: verified[i] === false ? "NOT_MAINNET" : "UNVERIFIED" }));
+      }
+      return fetchImpl(url, init);
+    };
+    const baseRpc = createLiveSolanaRpcClient({ rpcUrls, fetchImpl: verifiedFetch, nowFn });
     // W69 round 5: ONE slot-gated multi-RPC reader for every account read that decides anything. `slotFloor` is the
     // newest landed slot this process knows for any of its transactions: the executor's pre-state reads (the guard's
     // token and lamport balances) are refused below it and fail over to the next endpoint instead of trusting a
     // lagging one (the shared client stays on whichever endpoint last answered).
     // W69 round 8: one primary anchor shared by every multi-endpoint reader (createPrimaryAnchors: the trust rule)
     const anchors = createPrimaryAnchors({ nowFn });
-    // W69 round 9: an endpoint is asked only once its genesis has been read as mainnet ("mainnet-verified"); one that could
-    // not be read is re-checked every tick, one that answered another genesis is never asked and refuses the start.
-    const verified = rpcUrls.map(() => (requireMainnetGenesis ? null : true));
     const health = rpcUrls.map(() => null); // one view of which endpoints answer, shared by both readers
     const gated = createSlotGatedReader({ rpcUrls, redactedUrls: baseRpc.redactedUrls, fetchImpl, timeoutMs: 2_000, anchors, verified, health });
     const genesisProblems = [];
     let genesisCheckAtMs = -Infinity;
+    let started = false;
+    const rpcStats = { lateNotMainnet: 0 };
     async function verifyGenesis() {
       genesisCheckAtMs = nowFn();
       const todo = verified.map((v, i) => (v === null ? i : -1)).filter((i) => i >= 0);
@@ -1340,8 +1568,24 @@ export async function createMemeLiveRuntime({
       answers.forEach((g, k) => {
         if (g.status !== "fulfilled") return; // unreadable now: still unverified, never asked, re-checked later
         const i = todo[k];
+        if (verified[i] !== null) return; // decided by a concurrent check
         verified[i] = g.value === SOLANA_MAINNET_GENESIS_HASH;
-        if (!verified[i]) genesisProblems.push(`GENESIS_NOT_MAINNET: Solana RPC endpoint ${i + 1} (${gated.redactedUrls[i]}) is not mainnet-beta`);
+        if (verified[i]) return;
+        const problem = `GENESIS_NOT_MAINNET: Solana RPC endpoint ${i + 1} (${gated.redactedUrls[i]}) is not mainnet-beta`;
+        if (!started) {
+          genesisProblems.push(problem);
+          return;
+        }
+        // W69 round 10 (A-R9-2): a verdict after the start blocks the endpoint for good (verified[i] === false: every path
+        // refuses it) and raises an alert; it never reaches the start's (already decided) problem list
+        rpcStats.lateNotMainnet += 1;
+        if (typeof onEvent === "function") {
+          try {
+            onEvent("LIVE_RPC_NOT_MAINNET", { endpoint: gated.redactedUrls[i], index: i, detail: problem });
+          } catch {
+            // an observer never breaks the runtime
+          }
+        }
       });
     }
     if (requireMainnetGenesis) await verifyGenesis();
@@ -1356,6 +1600,7 @@ export async function createMemeLiveRuntime({
       gated,
       slowGated: createSlotGatedReader({ rpcUrls, redactedUrls: baseRpc.redactedUrls, fetchImpl, timeoutMs: 4_000, anchors, verified, health }),
       landedFloor: () => slotFloor,
+      lastValidOf: (sig) => journal?.get(sig)?.lastValidBlockHeight ?? null,
     });
     const rpc = {
       ...exitSafe,
@@ -1377,7 +1622,27 @@ export async function createMemeLiveRuntime({
     const ledger = createLivePositionLedger({ file: path.join(stateDir, "live_positions.json"), nowFn });
     for (const p of ledger.list()) raiseFloor(maxSlot(slotOf(p.lastLandedSlot), slotOf(p.entryLandedSlot)));
     const recoveredAtStart = recoverFromJournal(); // before the preflight: the start rule below reads the recovered ledger
-    const signingBlockhash = heightFlooredBlockhashSource(cache, exitSafe.heightSeen);
+    // W69 round 10 (A-R9-1 v): every slot this bot saw one of its own transactions land at (durable, in the journal) seeds
+    // the slot bounds before the first RPC answer: a primary frozen before a restart is BEHIND at once (never preferred,
+    // never the reference that makes honest endpoints implausible for minutes), and the ceiling allows the chain's advance
+    // since that landing. Only bookkeeping-grade slots (judged when the landing was recorded); sim / pre-state slots never.
+    for (const e of journal.list()) {
+      if (e.meta?.bot !== "meme_jito_bot" || !DELTA_STATES.has(e.state)) continue;
+      anchors.seed("slot", exactSlot((e.landed ?? e.failure)?.slot), e.updatedAtMs);
+    }
+    // the ledger's landed slots too, timed by its last write (never earlier than the landing was recorded: the lower bound
+    // can only be low, never high)
+    for (const p of ledger.list()) anchors.seed("slot", maxSlot(slotOf(p.lastLandedSlot), slotOf(p.entryLandedSlot)), Number(p.updatedAtMs));
+    /**
+     * W69 round 10 (A-R9-1 iii): an exit attempt signs with the freshest usable blockhash across endpoints
+     * (exitSafe.freshestBlockhash), set here for exactly one executor.submit call; everything else signs from the cache.
+     */
+    let exitBlockhash = null;
+    const exitOrCache = {
+      refreshBlockhash: (...args) => cache.refreshBlockhash(...args),
+      getBlockhash: (opts) => exitBlockhash ?? cache.getBlockhash(opts),
+    };
+    const signingBlockhash = heightFlooredBlockhashSource(exitOrCache, exitSafe.heightSeen);
     const pre = await runArmedNetworkPreflight({ rpc, blockEngine, gas, blockhashSource: signingBlockhash, haltPaths: halts, requireMainnetGenesis });
     if (genesisProblems.length) {
       pre.ok = false;
@@ -1393,6 +1658,7 @@ export async function createMemeLiveRuntime({
       || problem.startsWith("BLOCKHASH_NOT_FRESH (") || problem === "BLOCKHASH_EXPIRY_MARGIN" || problem.startsWith("GAS_TELEMETRY_UNREAD");
     const reduceOnlyStart = !pre.ok && pre.problems.every(exitable) && ledger.open().length > 0;
     if (!pre.ok && !reduceOnlyStart) throw refusal(pre.problems);
+    started = true; // from here a non-mainnet verdict blocks its endpoint and alerts (verifyGenesis)
     const executor = createLiveBundleExecutor({
       armed: true,
       signer,
@@ -1417,6 +1683,8 @@ export async function createMemeLiveRuntime({
       maxTipLamports: big(limits?.maxTipLamports ?? env.MEME_JITO_MAX_TIP_LAMPORTS ?? DEFAULT_MAX_TIP_LAMPORTS, "MEME_JITO_MAX_TIP_LAMPORTS", { min: 1_000n }),
       maxTransferFeeBps: big(env.MEME_JITO_MAX_TRANSFER_FEE_BPS ?? DEFAULT_MAX_TRANSFER_FEE_BPS, "MEME_JITO_MAX_TRANSFER_FEE_BPS", { max: 10_000n }),
       maxConcurrent: Math.max(1, Number(limits?.maxConcurrent ?? 3)),
+      exitReplaceMs: Number(big(env.MEME_JITO_EXIT_REPLACE_MS ?? EXIT_REPLACE_AFTER_MS, "MEME_JITO_EXIT_REPLACE_MS", { min: 500n, max: 60_000n })),
+      exitMaxInFlight: Number(big(env.MEME_JITO_EXIT_MAX_IN_FLIGHT ?? EXIT_MAX_IN_FLIGHT, "MEME_JITO_EXIT_MAX_IN_FLIGHT", { min: 1n, max: 16n })),
       reconcileMs: Math.max(250, Number.parseInt(env.MEME_JITO_LIVE_RECONCILE_MS ?? "1000", 10) || 1000),
       maxHoldCapMs: Math.max(1_000, Number.parseInt(env.MEME_JITO_LIVE_MAX_HOLD_MS ?? "1800000", 10) || 1_800_000),
       dailyLossCap: big(limits?.dailyLossCap ?? env.MEME_JITO_DAILY_LOSS_LAMPORTS ?? 1_000_000_000n, "MEME_JITO_DAILY_LOSS_LAMPORTS", { min: 1n }),
@@ -1431,7 +1699,7 @@ export async function createMemeLiveRuntime({
     /** Everything the entry guard lets one buy spend: reserved alike for a new buy and for each buy whose delta is unread. */
     const entryReserve = (budget, tip) => budget + tip + txFeeLamports + ENTRY_RENT_ALLOWANCE_LAMPORTS;
     const risk = createLiveRiskLedger({ file: path.join(stateDir, LIVE_RISK_LEDGER_FILE), latchFile: path.join(stateDir, LIVE_LOSS_LATCH_FILE), nowFn });
-    const readTx = createConfirmedTxReader({ rpcUrls, fetchImpl, timeoutMs: 2_000, anchors });
+    const readTx = createConfirmedTxReader({ rpcUrls, fetchImpl: verifiedFetch, timeoutMs: 2_000, anchors }); // A-R9-2: verified only
     const deltaRetryAt = new Map();
     const offPaths = entriesOffPaths ?? [path.join(stateDir, ENTRIES_OFF_FILE)];
     const entriesOff = () => cfg.entriesOffEnv || offPaths.some(present);
@@ -1704,12 +1972,13 @@ export async function createMemeLiveRuntime({
      * Pure on the quote: min(cap, max(static, outAmount x EXIT_TIP_PROCEEDS_BPS / 10,000)); the static tip whenever that
      * would leave minOut - tip - fee below zero, so an exit always goes and never tips the cap for dust.
      */
-    const exitProceedsTip = (quote) => {
+    const exitProceedsTip = (quote, escalation = 1n) => {
       const floorTip = staticTip();
       const out = typeof quote?.outAmount === "bigint" ? quote.outAmount : 0n;
       const minOut = typeof quote?.minOutAmount === "bigint" ? quote.minOutAmount : 0n;
-      let tip = minBig(cfg.maxTipLamports, (out * EXIT_TIP_PROCEEDS_BPS) / 10_000n);
+      let tip = (out * EXIT_TIP_PROCEEDS_BPS) / 10_000n;
       if (tip < floorTip) tip = floorTip;
+      tip = minBig(cfg.maxTipLamports, tip * escalation); // W69 round 10: a replacement escalates, never past the cap
       if (minOut - tip - txFeeLamports < 0n) tip = floorTip;
       return tip;
     };
@@ -1840,14 +2109,23 @@ export async function createMemeLiveRuntime({
     async function submitExit(position) {
       // A usable live floor fixes the tip now; otherwise the tip is set from the sell quote (proceeds-based) and the wallet
       // check reserves the cap. Never awaits a tip-floor fetch.
+      // W69 round 10: a replacement escalates the tip (x2 per earlier sent attempt of the request, at most
+      // EXIT_TIP_ESCALATION_MAX, never past the cap): a bundle dropped in the auction is re-sent to win it.
+      const rid = requestIdOf(position.exitRequested);
+      const sent = sellsOf(position.positionId).filter((e) => e.meta.requestId === rid && (e.bundleId || e.state === "SEND_UNKNOWN" || e.state === "LANDED" || e.state === "FAILED_ONCHAIN")).length;
+      let escalation = 1n;
+      for (let k = 0; k < sent && escalation < EXIT_TIP_ESCALATION_MAX; k++) escalation *= 2n;
       const floorTip = currentExitTip();
-      const policy = floorTip === null ? { mode: "proceeds", reserve: cfg.maxTipLamports } : { mode: "live_floor", tip: floorTip, reserve: floorTip };
+      const up = (tip) => minBig(cfg.maxTipLamports, tip * escalation);
+      const policy = floorTip === null
+        ? { mode: "proceeds", reserve: cfg.maxTipLamports, escalation }
+        : { mode: "live_floor", tip: up(floorTip), reserve: up(floorTip), escalation };
       let res = await submitExitWithTip(position, policy);
       // An exit whose tip reserve the wallet cannot afford is re-sent once at the static tip: the tip choice must never be
       // what blocks a risk reduction (nothing was signed or journaled for the refused attempt).
       const fallback = staticTip();
       if (res?.ok === false && res.reason === "GAS_BELOW_FLOOR" && fallback < policy.reserve) {
-        res = await submitExitWithTip(position, { mode: "static", tip: fallback, reserve: fallback });
+        res = await submitExitWithTip(ledger.get(position.positionId) ?? position, { mode: "static", tip: fallback, reserve: fallback, escalation: 1n });
       }
       if (res?.ok === false && res.reason === "EXIT_NOTHING_TO_SELL") state.nothingToSell.add(position.positionId);
       return res;
@@ -1915,6 +2193,8 @@ export async function createMemeLiveRuntime({
     let requestSeq = 0;
     const newRequest = (fraction, reason) => ({ id: `${nowFn()}-${(requestSeq += 1)}`, fraction, reason: String(reason ?? "exit").slice(0, 48), atMs: nowFn() });
     const units = (v) => (typeof v === "string" && /^\d{1,20}$/.test(v) ? BigInt(v) : null);
+    /** Every sell attempt this bot journaled for a position (any request, any state). */
+    const sellsOf = (positionId) => journal.list().filter((e) => e.meta?.bot === "meme_jito_bot" && e.meta?.side === "sell" && e.meta?.positionId === positionId);
 
     /**
      * W69 round 9: what a HALF request sells, fixed by its first signed attempt. Read from the journal (every sell signed
@@ -1953,96 +2233,141 @@ export async function createMemeLiveRuntime({
       return decimals;
     }
 
+    /**
+     * W69 round 10: the balance a sell of `position` is sized from, read BEFORE anything is signed (concurrently with the
+     * blockhash). { held, corroborated } or { wait: lagging } (nothing signed this time, retried next tick) or
+     * { consumed: held } (a half request already took effect: proven by a CORROBORATED read, A-R9-3).
+     *   "all": the exit read (any usable endpoint at once, never waiting on corroboration): selling what the account holds
+     *     never sells more than it holds, and the balance assertion keeps attempts exclusive.
+     *   half, first attempt: a corroborated read only (A-R9-3): its base and amount are locked into the journal for every
+     *     replacement, so a wrong balance here would mis-size (or, too high, doom) the whole request.
+     *   half, replacement (plan): the plan's base and amount, whatever any endpoint says (the assertion protects). Only a
+     *     corroborated read below the base ends the request; an uncorroborated one, or none, sends the plan again.
+     */
+    async function sizeExit(position, request, plan) {
+      const minSlot = await positionMinSlot(position);
+      if (plan) {
+        if (minSlot === null) return { plan };
+        const quick = await readHeldBalance(position, { minSlot, purpose: "exit" });
+        if (quick.ok && quick.held >= plan.baseUnits) return { plan };
+        const sure = await readHeldBalance(position, { minSlot });
+        if (sure.ok && sure.held < plan.baseUnits && landedReadMayJudge({ contextSlot: sure.contextSlot, landedSlot: minSlot })) return { consumed: sure.held };
+        if (quick.ok && !sure.ok) stats.exitPlanResentUncorroborated = (stats.exitPlanResentUncorroborated ?? 0) + 1;
+        return { plan };
+      }
+      if (minSlot === null) return { wait: [], minSlot };
+      const half = request?.fraction === "half";
+      const read = await readHeldBalance(position, { minSlot, purpose: half ? "bookkeeping" : "exit" });
+      if (!read.ok) return { wait: read.lagging ?? [], minSlot };
+      return { held: read.held };
+    }
+
     async function submitExitWithTip(position, policy) {
       const request = position.exitRequested;
       const requestId = requestIdOf(request);
-      const exitSeq = Number(position.exitSeq ?? 0) + 1;
+      const sells = sellsOf(position.positionId);
+      // exitSeq: past every attempt this position ever journaled (a crash between the journal and the ledger write, or a
+      // rejected send, never reuses an attempted intent key)
+      const exitSeq = Math.max(Number(position.exitSeq ?? 0), ...sells.map((e) => Number(e.meta.exitSeq) || 0)) + 1;
       const intentKey = makeIntentKey("meme_jito_bot", "exit", position.positionId, exitSeq);
-      let consumed = null;
-      const res = await executor.submit({
-        intentKey,
-        layout: "swap",
-        reduceOnly: true,
-        allowRetry: false,
-        requiredLamports: policy.reserve + BASE_SIGNATURE_FEE_LAMPORTS,
-        simAddresses: [position.tokenAta],
-        labels: [position.market?.venue, position.strategy],
-        meta: {
-          bot: "meme_jito_bot",
-          side: "sell",
-          positionId: position.positionId,
-          exitSeq,
-          strategy: position.strategy,
-          mint: position.mint,
-          reason: request?.reason ?? null,
-          requestId,
-          fraction: request?.fraction ?? null,
-          tipMode: policy.mode, // the journal records the tip actually signed (tipLamports) beside this
-        },
-        guard: memeExitGuard({ payer: signer.publicKey, tokenAta: position.tokenAta, mint: position.mint }),
-        buildInstructions: async ({ payer, tipAccount }) => {
-          // W69 round 5: the sell is sized ONLY from a balance read at or past the position's newest landing (entry or
-          // any partial exit). W69 round 9: from any usable endpoint, at once (never waiting on corroboration).
-          const minSlot = await positionMinSlot(position);
-          const read = minSlot === null ? { ok: false, minSlot: null, lagging: [] } : await readHeldBalance(position, { minSlot, purpose: "exit" });
-          if (!read.ok) {
-            noteSlotWait(position, { phase: "PRE_SIGN_READ", waitingForSlot: minSlot, lagging: read.lagging });
-            throw new LiveExecutionRefusal("EXIT_WAITING_FOR_SLOT", `no balance read at or past slot ${minSlot ?? "unknown"}`);
-          }
-          clearSlotWait(position.positionId);
-          if (payer !== signer.publicKey) throw new LiveExecutionRefusal("PAYER_MISMATCH");
-          const held = read.held;
-          // W69 round 9: SAFETY BY CONSTRUCTION. `base` is the balance this sell is sized from and the transaction asserts
-          // it on chain (tokenBalanceAssertIx): once any sell of this account has landed the balance is below `base`
-          // and no other attempt can execute, whatever any RPC answered. A half request reuses its first attempt's
-          // base and amount; seeing less than that base means an attempt already took effect (the request is done).
-          const plan = planOf(position, request);
-          let base;
-          let amount;
-          if (plan) {
-            if (held < plan.baseUnits) {
-              consumed = held;
-              throw new LiveExecutionRefusal("EXIT_REQUEST_CONSUMED", "the balance is below what this half request was sized from");
+      const tried = new Set(sells.filter((e) => e.meta.requestId === requestId).map((e) => e.recentBlockhash));
+      // a refusal here (EXIT_PLAN_UNREADABLE, a read that threw) is raised inside buildInstructions below, so it is
+      // recorded and retried like any build refusal and never escapes the tick
+      const [sized, freshest] = await Promise.all([
+        (async () => sizeExit(position, request, planOf(position, request)))().catch((err) => ({ refusal: err })),
+        exitSafe.freshestBlockhash({ exclude: tried }).catch(() => null),
+      ]);
+      let base = null;
+      let amount = null;
+      if (sized.plan) ({ baseUnits: base, amountUnits: amount } = sized.plan);
+      else if (sized.held !== undefined) {
+        base = sized.held;
+        amount = request?.fraction === "half" ? sized.held / 2n : sized.held;
+      }
+      if (freshest && base !== null) {
+        const heightNow = maxSlot(exitSafe.heightSeen(), freshest.lastValidBlockHeight > BLOCKHASH_VALIDITY_BLOCKS ? freshest.lastValidBlockHeight - BLOCKHASH_VALIDITY_BLOCKS : 0n);
+        exitBlockhash = Object.freeze({ ok: true, reason: "OK", ageMs: 0, blockhash: freshest.blockhash, lastValidBlockHeight: freshest.lastValidBlockHeight, contextSlot: freshest.contextSlot, fetchedAtMs: nowFn(), currentBlockHeight: heightNow });
+      }
+      let res;
+      try {
+        res = await executor.submit({
+          intentKey,
+          layout: "swap",
+          reduceOnly: true,
+          allowRetry: false,
+          requiredLamports: policy.reserve + BASE_SIGNATURE_FEE_LAMPORTS,
+          simAddresses: [position.tokenAta],
+          labels: [position.market?.venue, position.strategy],
+          meta: {
+            bot: "meme_jito_bot",
+            side: "sell",
+            positionId: position.positionId,
+            exitSeq,
+            strategy: position.strategy,
+            mint: position.mint,
+            reason: request?.reason ?? null,
+            requestId,
+            fraction: request?.fraction ?? null,
+            tipMode: policy.mode, // the journal records the tip actually signed (tipLamports) beside this
+            tipEscalation: String(policy.escalation ?? 1n),
+          },
+          guard: memeExitGuard({ payer: signer.publicKey, tokenAta: position.tokenAta, mint: position.mint }),
+          buildInstructions: async ({ payer, tipAccount }) => {
+            if (sized.refusal) throw sized.refusal;
+            if (sized.consumed !== undefined) throw new LiveExecutionRefusal("EXIT_REQUEST_CONSUMED", "a corroborated balance is below what this half request was sized from");
+            if (sized.wait) {
+              noteSlotWait(position, { phase: "PRE_SIGN_READ", waitingForSlot: sized.minSlot, lagging: sized.wait });
+              throw new LiveExecutionRefusal("EXIT_WAITING_FOR_SLOT", `no balance read at or past slot ${sized.minSlot ?? "unknown"}`);
             }
-            ({ baseUnits: base, amountUnits: amount } = plan);
-          } else {
-            base = held;
-            amount = request?.fraction === "half" ? held / 2n : held;
-          }
-          if (amount < 1n) throw new LiveExecutionRefusal("EXIT_NOTHING_TO_SELL");
-          const decimals = await decimalsFor(position);
-          const quote = await provider.quote({ inputMint: position.mint, outputMint: WSOL_MINT, amount, slippageBps: cfg.exitSlippageBps });
-          const tip = policy.mode === "proceeds" ? exitProceedsTip(quote) : policy.tip;
-          const ix = await provider.swapInstructions({ quote, userPublicKey: payer, wrapAndUnwrapSol: true });
-          const assertion = tokenBalanceAssertIx({ owner: payer, mint: position.mint, tokenProgram: position.tokenProgram ?? SPL_TOKEN_PROGRAM_ID, minUnits: base, decimals, account: position.tokenAta });
-          return {
-            instructions: composeSwapInstructions({
-              payer,
-              computeUnitLimit: cfg.computeUnitLimit,
-              computeUnitPriceMicroLamports: cfg.microLamportsPerCu,
-              setupInstructions: [assertion, ...(ix.setupInstructions ?? [])],
-              swapInstructions: [ix.swapInstruction],
-              cleanupInstructions: ix.cleanupInstructions,
-              tip: { account: tipAccount, lamports: tip },
-            }),
-            addressLookupTables: await fetchLookupTables(rpc, ix.addressLookupTableAddresses ?? []),
-            expectedTip: { account: tipAccount, lamports: tip },
-            labels: [position.market?.venue],
-            meta: { minOutAmount: quote.minOutAmount, amountUnits: amount, baseUnits: base },
-          };
-        },
-      });
-      if (consumed !== null) {
+            clearSlotWait(position.positionId);
+            if (payer !== signer.publicKey) throw new LiveExecutionRefusal("PAYER_MISMATCH");
+            if (amount < 1n) throw new LiveExecutionRefusal("EXIT_NOTHING_TO_SELL");
+            // W69 round 9: SAFETY BY CONSTRUCTION. `base` is the balance this sell is sized from and the transaction
+            // asserts it on chain (tokenBalanceAssertIx): once any sell of this account has landed the balance is below
+            // `base` and no other attempt can execute, whatever any RPC answered.
+            const decimals = await decimalsFor(position);
+            const quote = await provider.quote({ inputMint: position.mint, outputMint: WSOL_MINT, amount, slippageBps: cfg.exitSlippageBps });
+            let tip = policy.mode === "proceeds" ? exitProceedsTip(quote, policy.escalation ?? 1n) : policy.tip;
+            if (tip > cfg.maxTipLamports) tip = cfg.maxTipLamports;
+            const ix = await provider.swapInstructions({ quote, userPublicKey: payer, wrapAndUnwrapSol: true });
+            const assertion = tokenBalanceAssertIx({ owner: payer, mint: position.mint, tokenProgram: position.tokenProgram ?? SPL_TOKEN_PROGRAM_ID, minUnits: base, decimals, account: position.tokenAta });
+            return {
+              instructions: composeSwapInstructions({
+                payer,
+                computeUnitLimit: cfg.computeUnitLimit,
+                computeUnitPriceMicroLamports: cfg.microLamportsPerCu,
+                setupInstructions: [assertion, ...(ix.setupInstructions ?? [])],
+                swapInstructions: [ix.swapInstruction],
+                cleanupInstructions: ix.cleanupInstructions,
+                tip: { account: tipAccount, lamports: tip },
+              }),
+              addressLookupTables: await fetchLookupTables(rpc, ix.addressLookupTableAddresses ?? []),
+              expectedTip: { account: tipAccount, lamports: tip },
+              labels: [position.market?.venue],
+              meta: { minOutAmount: quote.minOutAmount, amountUnits: amount, baseUnits: base },
+            };
+          },
+        });
+      } finally {
+        exitBlockhash = null;
+      }
+      if (sized.consumed !== undefined) {
         const now = ledger.get(position.positionId);
         if (now && requestIdOf(now.exitRequested) === requestId) {
-          ledger.patch(position.positionId, { exitRequested: null, heldUnits: consumed.toString() });
+          ledger.patch(position.positionId, { exitRequested: null, heldUnits: sized.consumed.toString() });
           stats.exitRequestsConsumed = (stats.exitRequestsConsumed ?? 0) + 1;
-          if (typeof onEvent === "function") onEvent("LIVE_EXIT_REQUEST_CONSUMED", { positionId: position.positionId, requestId, heldUnits: consumed.toString() });
+          if (typeof onEvent === "function") onEvent("LIVE_EXIT_REQUEST_CONSUMED", { positionId: position.positionId, requestId, heldUnits: sized.consumed.toString() });
         }
       }
-      if (res.txSignature && (res.status === "SENT" || res.status === "SEND_UNKNOWN" || res.status === "SEND_REJECTED")) {
+      if (res.txSignature && (res.status === "SENT" || res.status === "SEND_UNKNOWN")) {
         stats.exitsSubmitted += 1;
+        if (sells.some((e) => IN_FLIGHT.has(e.state))) stats.exitReplacements = (stats.exitReplacements ?? 0) + 1;
         ledger.patch(position.positionId, { status: "PENDING_EXIT", exitSeq, exitTxSignature: res.txSignature });
+      } else if (res.txSignature && res.status === "SEND_REJECTED") {
+        // W69 round 10 (A-R9-1 i): the Block Engine refused the bundle (never delivered): the position stays where it was,
+        // so the next tick sends again at once; only exitSeq moves past the journaled attempt
+        stats.exitsRejected = (stats.exitsRejected ?? 0) + 1;
+        ledger.patch(position.positionId, { exitSeq });
       }
       return res;
     }
@@ -2144,30 +2469,8 @@ export async function createMemeLiveRuntime({
             clearSlotWait(p.positionId);
             ledger.patch(p.positionId, { status: "ENTRY_ABANDONED" });
           }
-        } else if (p.status === "PENDING_EXIT") {
-          const e = journal.get(p.exitTxSignature);
-          if (!e) {
-            // Self-heal any un-journaled PENDING_EXIT so an exit can never wedge a live position.
-            ledger.patch(p.positionId, { status: "OPEN", exitTxSignature: null });
-          } else if (e.state === "LANDED") {
-            // Judged at or past the EXIT's landed slot (and the position's newest earlier landing): a lagging read would
-            // show the pre-sale balance (re-selling sold tokens) or, behind the buy, a false zero.
-            const exitSlot = await landedSlotFor(e);
-            const before = exitSlot === null ? null : await positionMinSlot(p);
-            const minSlot = exitSlot === null ? null : maxSlot(exitSlot, before);
-            const held = await heldUnits(p, minSlot, "EXIT");
-            if (held === null) continue;
-            ledger.patch(p.positionId, {
-              status: held > 0n ? "OPEN" : "CLOSED",
-              heldUnits: held.toString(),
-              exitTxSignature: null,
-              exitRequested: held > 0n && p.exitRequested?.fraction === "all" ? p.exitRequested : null,
-              lastLandedSlot: minSlot.toString(),
-            });
-          } else if (["EXPIRED", "FAILED_ONCHAIN"].includes(e.state)) {
-            clearSlotWait(p.positionId);
-            ledger.patch(p.positionId, { status: "OPEN", exitTxSignature: null });
-          }
+        } else if (p.status === "PENDING_EXIT" || p.status === "OPEN") {
+          await settleExits(p, now, heldUnits);
         }
       }
       for (const id of state.slotWaits.keys()) {
@@ -2182,16 +2485,94 @@ export async function createMemeLiveRuntime({
       return state.lastTick;
     }
 
-    /** Max-hold requests, then one exit attempt per OPEN position with a request (skipping those in `done`). */
+    /**
+     * W69 round 10 (A-R9-1): one position's exit attempts against the chain. Whichever attempt lands settles it: every
+     * LANDED sell not yet applied (its slot past lastLandedSlot) is applied by ONE corroborated balance read at or past
+     * all of them (held 0 -> CLOSED). With nothing landed, the position is PENDING_EXIT while any attempt is in flight
+     * and OPEN otherwise (every attempt EXPIRED / FAILED / rejected, or an un-journaled one): never a wedge.
+     */
+    async function settleExits(p, now, heldUnits) {
+      const sells = sellsOf(p.positionId);
+      if (p.status === "PENDING_EXIT" && !journal.get(p.exitTxSignature) && !sells.length) {
+        // Self-heal any un-journaled PENDING_EXIT so an exit can never wedge a live position.
+        ledger.patch(p.positionId, { status: "OPEN", exitTxSignature: null });
+        return;
+      }
+      const applied = slotOf(p.lastLandedSlot) ?? slotOf(p.entryLandedSlot);
+      const landed = [];
+      for (const e of sells) {
+        if (e.state !== "LANDED") continue;
+        const slot = await landedSlotFor(e);
+        if (slot === null) {
+          // a landing is never judged without its slot: the position waits (an exit request keeps being served)
+          stats.landedReadDeferred = (stats.landedReadDeferred ?? 0) + 1;
+          noteSlotWait(p, { phase: "EXIT_SLOT_UNKNOWN" });
+          return;
+        }
+        if (applied === null || slot > applied) landed.push({ e, slot });
+      }
+      const flying = sells.filter((e) => IN_FLIGHT.has(e.state));
+      const newest = flying.reduce((m, e) => (m === null || e.createdAtMs > m.createdAtMs ? e : m), null);
+      if (landed.length) {
+        // Judged at or past every landing (and the position's newest earlier one): a lagging read would show the
+        // pre-sale balance (re-selling sold tokens) or, behind the buy, a false zero.
+        const minSlot = maxSlot(...landed.map((l) => l.slot), await positionMinSlot(p));
+        const held = await heldUnits(p, minSlot, "EXIT");
+        if (held === null) return;
+        const rid = requestIdOf(p.exitRequested);
+        const satisfied = landed.some((l) => l.e.meta.requestId === rid);
+        const keep = held > 0n && p.exitRequested && (p.exitRequested.fraction === "all" || !satisfied);
+        ledger.patch(p.positionId, {
+          status: held === 0n ? "CLOSED" : newest ? "PENDING_EXIT" : "OPEN",
+          heldUnits: held.toString(),
+          exitTxSignature: held > 0n && newest ? newest.txSignature : null,
+          exitRequested: keep ? p.exitRequested : null,
+          lastLandedSlot: minSlot.toString(),
+        });
+        return;
+      }
+      if (p.status === "PENDING_EXIT" && !newest) {
+        clearSlotWait(p.positionId);
+        ledger.patch(p.positionId, { status: "OPEN", exitTxSignature: null });
+      } else if (p.status === "OPEN" && newest) {
+        ledger.patch(p.positionId, { status: "PENDING_EXIT", exitTxSignature: newest.txSignature }); // a recovered attempt
+      }
+    }
+
+    /**
+     * W69 round 10 (A-R9-1 ii / iii): whether `p`'s exit request may send an attempt now. None in flight: yes. Otherwise
+     * a replacement goes when no attempt in flight serves the CURRENT request (a full exit supersedes a half's attempt at
+     * once), when every one of them asserts more than the position holds (it can never execute), or when the newest has
+     * not confirmed within cfg.exitReplaceMs; never past cfg.exitMaxInFlight attempts in flight. A half request one of
+     * whose attempts already LANDED is done (its bookkeeping is pending): never sent again.
+     */
+    function exitDue(p, now) {
+      const rid = requestIdOf(p.exitRequested);
+      const sells = sellsOf(p.positionId);
+      if (p.exitRequested.fraction !== "all" && sells.some((e) => e.state === "LANDED" && e.meta.requestId === rid)) return false;
+      const flying = sells.filter((e) => IN_FLIGHT.has(e.state));
+      if (!flying.length) return true;
+      if (flying.length >= cfg.exitMaxInFlight) {
+        stats.exitReplaceCapped = (stats.exitReplaceCapped ?? 0) + 1;
+        return false;
+      }
+      const mine = flying.filter((e) => e.meta.requestId === rid);
+      if (!mine.length) return true;
+      const held = units(p.heldUnits);
+      if (held !== null && mine.every((e) => (units(e.meta.guard?.baseUnits) ?? 0n) > held)) return true;
+      return now - Math.max(...mine.map((e) => e.createdAtMs)) >= cfg.exitReplaceMs;
+    }
+
+    /** Max-hold requests, then one exit attempt per OPEN / PENDING_EXIT position whose request is due (not in `done`). */
     async function runDueExits(now, done = new Set()) {
       for (const p of ledger.list()) {
-        if (p.status !== "OPEN" || done.has(p.positionId)) continue;
+        if ((p.status !== "OPEN" && p.status !== "PENDING_EXIT") || done.has(p.positionId)) continue;
         const maxHold = Math.min(LIVE_MAX_HOLD_MS[p.strategy] ?? cfg.maxHoldCapMs, cfg.maxHoldCapMs);
         if (!p.exitRequested && p.openedAtMs !== null && now - p.openedAtMs >= maxHold) {
           ledger.patch(p.positionId, { exitRequested: newRequest("all", "live_max_hold") });
         }
         const fresh = ledger.get(p.positionId);
-        if (!fresh.exitRequested) continue;
+        if (!fresh.exitRequested || !exitDue(fresh, now)) continue;
         done.add(p.positionId);
         await submitExit(fresh);
       }
@@ -2383,7 +2764,7 @@ export async function createMemeLiveRuntime({
             currentExitTipLamports: currentExitTip()?.toString() ?? null,
             exitTipMode: currentExitTip() === null ? "proceeds" : "live_floor",
             exitTipProceedsBps: EXIT_TIP_PROCEEDS_BPS.toString(),
-            stats: { ...ex.stats, ...stats, skipped: { ...stats.skipped }, recoveredAtStart },
+            stats: { ...ex.stats, ...stats, skipped: { ...stats.skipped }, recoveredAtStart, rpcLateNotMainnet: rpcStats.lateNotMainnet, claimsHeldPending: exitSafe.exitStats().claimsHeldPending },
             journal: ex.journal,
             positions: { open: by("OPEN"), pendingEntry: by("PENDING_ENTRY"), pendingExit: by("PENDING_EXIT"), closed: by("CLOSED"), abandoned: by("ENTRY_ABANDONED") },
             // W69 round 5: why a position cannot move yet (EXIT_WAITING_FOR_SLOT when an exit is wanted): the slot it

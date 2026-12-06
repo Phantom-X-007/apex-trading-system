@@ -148,6 +148,9 @@ test('R8 statuses (round 9 form): two other endpoints claiming the same outcome 
   const later = await status();
   assert.equal(later.AHEAD, 'confirmed', 'a primary not advancing for PRIMARY_STALL_MS: a lone, uncontradicted, unconflicted claim decides');
   assert.deepEqual([later.FAR, later.CONFLICT], [null, null], 'an implausible slot or a conflict never decides');
+  // W69 round 10 (restored round-8 coverage): rpc a answered "unknown" at slots 100 / 101 before it went down; that
+  // contradiction stands while it is down, so b's lone claims at 100 (AT) and 99 (BEHIND_A) still never decide
+  assert.deepEqual([later.AT, later.BEHIND_A], [null, null], 'round 9: AT / BEHIND_A became confirmed on the word of b once a was down');
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -202,7 +205,9 @@ test('R8 A-R7-2: a height past an in-flight half take-profit\'s last valid heigh
   }
   assert.ok(lastValid + 1n <= BigInt(live.statusFields().live.rpcTrust['height:finalized'].ceiling), 'the lie is within the plausible lead');
   assert.notEqual(live.journal.get(sell1).state, 'EXPIRED', 'a lone plausible height decides no expiry');
-  assert.deepEqual(swaps(w), ['BUY:200000000000', 'SELL:100000000000'], 'old code: a second SELL:100000000000 (50% became 100%)');
+  // W69 round 10: replacements no longer wait for a proven expiry; each reuses the half's 200B / 100B (balance
+  // assertion), so the chain executes one of them (old code: a second SELL:100000000000 sized from 100B executed)
+  assert.ok(swaps(w).slice(1).every((s) => s === 'SELL:100000000000'), swaps(w).join());
 
   lie = null;
   w.landAll();
@@ -260,12 +265,16 @@ test('R8 A-R7-3: rpc2 claims a dropped sell confirmed at a plausible slot ahead 
   clock.now += 6_000;
   await live.tick({ force: true });
   assert.equal(live.journal.get(target).state, 'EXPIRED');
+  // W69 round 10: attempts signed before the chain moved past their blockhash can never land (the fake chain does not
+  // enforce expiry, so they are dropped here); a replacement went out every few seconds meanwhile
+  for (const b of w.net.calls.sentBundles.slice(1)) if (S.verifySignedV0Transaction(b.txs[0]).message.recentBlockhash !== F.pubkeyFor('r8-fork-close-fresh')) w.drop(b.sigs[0]);
   w.landAll();
   clock.now += 1_000;
   await live.tick({ force: true });
-  assert.deepEqual(swaps(w), ['BUY:200000000000', 'SELL:200000000000', 'SELL:200000000000']);
+  assert.ok(swaps(w).slice(1).every((s) => s === 'SELL:200000000000'));
   assert.equal(live.ledger.get(pos.positionId).status, 'CLOSED');
   assert.equal(onChainUnits(w, mint), 0n);
+  assert.equal([...w.net.signatureStatuses.values()].filter((s) => s.err === null).length, 2, 'the buy and ONE sell executed');
 });
 
 test('R8 A-R7-3: a lone confirmation that rpc1 contradicts (null at the claimed slot) is never final: a dropped half take-profit stays requested', async (t) => {
@@ -312,6 +321,8 @@ test('R8 A-R7-3: a far-future status slot is never taken or persisted; a restart
   const e = live.journal.get(poison);
   assert.deepEqual([e.state, e.landed ?? null], ['SENT', null], 'old code: LANDED with landed.slot 999999999999 on disk');
   live.release();
+  // W69 round 10: the replacements sent meanwhile were signed on the blockhash the chain now passes: never land
+  for (const b of w.net.calls.sentBundles.slice(1)) w.drop(b.sigs[0]);
 
   const live2 = await liveRuntime(t, w, { fetchImpl: net.fetchImpl, env: liveEnv(), clock, dir });
   w.net.state.blockHeight = lastValid + 5n;

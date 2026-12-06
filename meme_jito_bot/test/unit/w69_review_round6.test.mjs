@@ -29,6 +29,8 @@ const swaps = (w) => w.net.calls.sentBundles.map((bundle) => {
 const json = (id, result) => new Response(JSON.stringify({ jsonrpc: '2.0', id, result }), { status: 200 });
 const rpcErr = (id, code, message) => new Response(JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } }), { status: 200 });
 const minSlotOf = (req) => req?.params?.[1]?.minContextSlot ?? req?.params?.[0]?.minContextSlot ?? null;
+const onChainUnits = (w, mint) => w.net.accounts.get(w.ataOf(mint)).data.readBigUInt64LE(64);
+const executed = (w) => [...w.net.signatureStatuses.values()].filter((s) => s.err === null).length;
 
 /**
  * Two endpoints: `rpc1` is served by `rpc1Handler(req)` when it returns a Response, else forwarded to the healthy fake
@@ -104,7 +106,9 @@ test('R6 A-R6-1: a lagging rpc1 (slot below the cache) is skipped for getLatestB
     clock.now += Live.PRIMARY_STALL_MS / 2;
     await live.flatten('runner_stopped');
   }
-  assert.deepEqual(swaps(w), ['BUY:200000000000', 'SELL:200000000000'], 'flatten sold once, from rpc2\'s blockhash');
+  // W69 round 10: an attempt not confirmed within MEME_JITO_EXIT_REPLACE_MS is replaced (safe by construction: each
+  // asserts the 200B it was sized from, so the chain executes one); every one signed rpc2's blockhash
+  assert.ok(swaps(w).length >= 2 && swaps(w).slice(1).every((s) => s === 'SELL:200000000000'), swaps(w).join());
   assert.equal(live.ledger.get(pos.positionId).status, 'PENDING_EXIT');
   assert.equal(live.cache.snapshot({ nowMs: clock.now }).stats.blockhashRegressionsIgnored, 0, 'the cache never saw a regression');
   assert.ok(rpc1Calls.includes('getLatestBlockhash'), 'rpc1 is still asked first');
@@ -116,13 +120,14 @@ test('R6 A-R6-1: a lagging rpc1 (slot below the cache) is skipped for getLatestB
   // W69 round 9: rpc1 has not advanced for PRIMARY_STALL_MS, so rpc2's lone confirmation and its lone balance at the
   // landed slot decide at once (round 8 restarted a 20 s wait per decision)
   assert.equal(live.ledger.get(pos.positionId).status, 'CLOSED');
+  assert.deepEqual([onChainUnits(w, mint), executed(w)], [0n, 2], 'the buy and ONE sell executed');
 });
 
 // ---------------------------------------------------------------------------------------------------------------
 // A-R6-2: a stalled first endpoint no longer hides a dropped exit's expiry; the replacement goes out once
 // ---------------------------------------------------------------------------------------------------------------
 
-test('R6 A-R6-2: stalled rpc1 + dropped SELL: expiry is seen via rpc2\'s finalized height and ONE replacement SELL is sent', async (t) => {
+test('R6 A-R6-2 (round 10 form): stalled rpc1 + dropped SELL: replacements go out without waiting for expiry, sign rpc2\'s fresh blockhash once rpc1 stalls, and ONE executes', async (t) => {
   const w = world();
   const clock = { now: T0 };
   const mint = w.addMint('r6-stall');
@@ -167,13 +172,15 @@ test('R6 A-R6-2: stalled rpc1 + dropped SELL: expiry is seen via rpc2\'s finaliz
     await live.flatten('runner_stopped');
   }
   assert.equal(live.journal.get(sell1).state, 'EXPIRED', 'the dropped sell expired on rpc2\'s finalized height');
-  assert.deepEqual(swaps(w), ['BUY:200000000000', 'SELL:200000000000', 'SELL:200000000000'], 'exactly one replacement sell');
+  const sells = swaps(w).slice(1);
+  assert.ok(sells.length >= 2 && sells.length <= 1 + 10 && sells.every((s) => s === 'SELL:200000000000'), sells.join());
   const p = live.ledger.get(pos.positionId);
   assert.equal(p.status, 'PENDING_EXIT');
-  assert.equal(p.exitSeq, 2);
   const sell2 = live.journal.get(p.exitTxSignature);
-  assert.equal(sell2.lastValidBlockHeight, '289500530', 'the replacement signs rpc2\'s fresh blockhash, never rpc1\'s expired one');
+  assert.equal(sell2.lastValidBlockHeight, '289500530', 'the newest replacement signs rpc2\'s fresh blockhash, never rpc1\'s expired one');
   assert.notEqual(S.verifySignedV0Transaction(w.net.calls.sentBundles.at(-1).txs[0]).message.recentBlockhash, oldBlockhash);
+  // attempts signed on rpc1's expired blockhash can never land (the fake chain does not enforce expiry: dropped here)
+  for (const b of w.net.calls.sentBundles.slice(1)) if (S.verifySignedV0Transaction(b.txs[0]).message.recentBlockhash === oldBlockhash) w.drop(b.sigs[0]);
   w.landAll();
   // rpc1 stays frozen: rpc2's lone landing, then its lone balance read, each count after PRIMARY_STALL_MS
   for (let i = 0; i < 3 && live.ledger.get(pos.positionId).status !== 'CLOSED'; i++) {
@@ -181,7 +188,7 @@ test('R6 A-R6-2: stalled rpc1 + dropped SELL: expiry is seen via rpc2\'s finaliz
     await live.tick({ force: true });
   }
   assert.equal(live.ledger.get(pos.positionId).status, 'CLOSED');
-  assert.equal(swaps(w).length, 3, 'still exactly one replacement sell');
+  assert.deepEqual([onChainUnits(w, mint), executed(w)], [0n, 2], 'the buy and ONE sell executed');
 });
 
 test('R6: a landed buy whose bundle id is unknown (send timed out) is found via rpc2\'s signature status while rpc1 answers null', async (t) => {
@@ -215,7 +222,7 @@ test('R6: a landed buy whose bundle id is unknown (send timed out) is found via 
   assert.equal(live.ledger.list()[0].status, 'OPEN');
 });
 
-test('R6 fail closed: with EVERY endpoint down for block height and statuses, a dropped exit stays PENDING_EXIT and nothing is resent', async (t) => {
+test('R6 fail closed (round 10 form): with EVERY endpoint down for block height and statuses, a dropped exit is still replaced within seconds; it stays PENDING_EXIT and ONE sell executes', async (t) => {
   const w = world();
   const clock = { now: T0 };
   const mint = w.addMint('r6-all-down');
@@ -242,8 +249,15 @@ test('R6 fail closed: with EVERY endpoint down for block height and statuses, a 
     clock.now += 1_000;
     await live.flatten('runner_stopped');
   }
-  assert.deepEqual(swaps(w), ['BUY:200000000000', 'SELL:200000000000'], 'no resend while no endpoint can prove expiry');
-  assert.equal(live.ledger.get(pos.positionId).status, 'PENDING_EXIT');
+  // W69 round 10: no proof of expiry is needed to replace a sell (old code: nothing resent until an endpoint proved it)
+  assert.deepEqual(swaps(w), ['BUY:200000000000', 'SELL:200000000000', 'SELL:200000000000'], 'one replacement after MEME_JITO_EXIT_REPLACE_MS');
+  assert.equal(live.ledger.get(pos.positionId).status, 'PENDING_EXIT', 'nothing settles without statuses');
+  w.landAll();
+  assert.deepEqual([onChainUnits(w, mint), executed(w)], [0n, 2]);
+  clock.now += 3_000;
+  await live.flatten('runner_stopped');
+  w.landAll();
+  assert.deepEqual([onChainUnits(w, mint), executed(w)], [0n, 2], 'a further replacement cannot execute: the balance it asserts is gone');
 });
 
 // ---------------------------------------------------------------------------------------------------------------

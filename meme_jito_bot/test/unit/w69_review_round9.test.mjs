@@ -367,7 +367,7 @@ test('R9 A-R8-2A: rpc0 sees the half take-profit "processed" (ok) and rpc1 claim
   assert.deepEqual([live.ledger.get(pos.positionId).status, onChainUnits(w, mint)], ['OPEN', 100_000_000_000n]);
 });
 
-test('R9 A-R8-2B: a rogue claim kept 5 slots ahead of an ADVANCING rpc0 for 21 s never times out the primary: one sell', async (t) => {
+test('R9 A-R8-2B: a rogue claim kept 5 slots ahead of an ADVANCING rpc0 for 21 s never times out the primary: 50% sold, once', async (t) => {
   const { w, ctl, clock, mint, live, pos } = await halfInFlight(t, 2, (req, w2, c) => claimAt(req, c, Number(w2.net.state.slot + 5n), ERR));
   ctl.on = true;
   for (let i = 0; i < 21; i++) {
@@ -379,7 +379,10 @@ test('R9 A-R8-2B: a rogue claim kept 5 slots ahead of an ADVANCING rpc0 for 21 s
   }
   assert.equal(live.rpc.anchors.primaryStalled(), false);
   assert.notEqual(live.journal.get(ctl.target).state, 'FAILED_ONCHAIN', 'old code: FAILED after 20 s');
-  assert.deepEqual(swaps(w), ['BUY:200000000000', 'SELL:100000000000']);
+  // W69 round 10: an unconfirmed attempt is replaced every MEME_JITO_EXIT_REPLACE_MS; every replacement of the half
+  // request reuses its first attempt's 200B / 100B, so at most one can execute (asserted on chain below)
+  const sells = swaps(w).slice(1);
+  assert.ok(sells.length >= 2 && sells.every((s) => s === 'SELL:100000000000'), sells.join());
   ctl.on = false;
   w.landAll();
   clock.now += 1_000;
