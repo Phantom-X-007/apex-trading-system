@@ -783,7 +783,7 @@ describe("PR #728 round 3 (design): rollup plans are shadow-only; nothing off th
         // the session's own gate is the last check: a rollup plan handed straight to live.execute is refused as well,
         // also when it is relabelled as fee-free (the chain is not on the list) or loses its cost cap
         for (const forged of [a.signerPlan, { ...a.signerPlan, l1DataFeeWei: 0n }, { ...a.signerPlan, l1DataFeeWei: 0n, maxTxCostCapWei: undefined }]) {
-          const direct = await live.execute({ keepers: {}, cascadePlans: [forged] });
+          const direct = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers: {}, cascadePlans: [forged] });
           assert.equal(direct.broadcast, 0);
           assert.deepEqual(direct.results.map((r) => [r.outcome, r.reason]), [["SKIPPED", "ROLLUP_SIGNER_L1_FEE_REQUIRED"]]);
         }
@@ -931,7 +931,7 @@ describe("PR #728 round 3 P1-2: the profit clamp is gone; the signer is handed t
     assert.deepEqual(cyc.liveExecution.results.map((r) => [r.id, r.outcome]), [[CASCADE_ID, "BROADCAST"]]);
     assert.equal(sent.length, 1);
     await withLiveSession(flashExecutor(a.signerPlan.v3.floor * 3n), async ({ live, mock }) => {
-      const direct = await live.execute({ keepers: {}, cascadePlans: [a.signerPlan] });
+      const direct = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers: {}, cascadePlans: [a.signerPlan] });
       assert.equal(direct.broadcast, 0);
       assert.equal(direct.planned, 1);
       assert.equal(direct.skipped, 1);

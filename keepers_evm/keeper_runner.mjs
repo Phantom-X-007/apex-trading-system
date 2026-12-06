@@ -28,6 +28,7 @@ import { fileURLToPath } from "node:url";
 import {
   GWEI,
   MULTICALL3_ADDRESS,
+  MULTICALL3_GET_BLOCK_NUMBER_SELECTOR,
   WAD,
   ZERO_ADDRESS,
   atomicWriteJson,
@@ -845,6 +846,7 @@ export async function runKeeperCycle({
   accelerator = null,
   pgaAdvisoryPath = null,
   now = () => Date.now(),
+  monotonicNow = null, // ms; the RPC clients' head-evidence clock (default performance.now())
   fsImpl = fs,
   live = null,
   soakMetrics = KEEPER_SOAK_METRICS,
@@ -930,6 +932,8 @@ export async function runKeeperCycle({
       (config.ethRpcUrls.length > 0
         ? makeFailoverEvmRpc(config.ethRpcUrls, {
             expectedChainId: ETH_L1_CHAIN_ID,
+            now, // the cycle's clock also governs the routing retry timers
+            ...(monotonicNow ? { monotonicNow } : {}),
             onSwitch: (sw) =>
               events.push({ ts: new Date(now()).toISOString(), level: "warn", event: "eth_rpc_failover", ...sw }),
           })
@@ -940,6 +944,8 @@ export async function runKeeperCycle({
       (config.baseRpcUrls.length > 0
         ? makeFailoverEvmRpc(config.baseRpcUrls, {
             expectedChainId: BASE_CHAIN_ID,
+            now,
+            ...(monotonicNow ? { monotonicNow } : {}),
             onSwitch: (sw) =>
               events.push({ ts: new Date(now()).toISOString(), level: "warn", event: "base_rpc_failover", ...sw }),
           })
@@ -1296,7 +1302,13 @@ export async function runKeeperCycle({
           });
           cascadePlans = overdriveRanking.plans;
         }
-        liveExecution = await live.execute({ keepers, ethPriceUsdWad: liveEthPriceUsdWad, ...(cascadePlans.length ? { cascadePlans } : {}) });
+        // the block each chain's plans were priced at: the cycle's one scan of that chain (null: none opened)
+        const [ethScanned, baseScanned] = await Promise.all([settledScan(ethScanP), settledScan(baseScanP)]);
+        const scanHeads = new Map([
+          [Number(ETH_L1_CHAIN_ID), typeof ethScanned?.block?.number === "bigint" ? ethScanned.block.number : null],
+          [Number(BASE_CHAIN_ID), typeof baseScanned?.block?.number === "bigint" ? baseScanned.block.number : null],
+        ]);
+        liveExecution = await live.execute({ keepers, ethPriceUsdWad: liveEthPriceUsdWad, scanHeads, ...(cascadePlans.length ? { cascadePlans } : {}) });
       } catch (err) {
         liveExecution = { error: errText(err, 200), planned: 0, broadcast: 0, results: [] };
         events.push({ ts: new Date(now()).toISOString(), level: "error", event: "live_execution_error", error: errText(err, 180) });
@@ -3116,6 +3128,53 @@ export async function resolvePegKeeperLpTokens({ pools = [], pegKeepers = [], et
   return cache;
 }
 
+/** The signer may be at most this many blocks past the scan block a cycle's plans were priced at. */
+export const SCAN_SIGNER_MAX_HEAD_DRIFT_BLOCKS = 3n;
+
+/**
+ * The signer-side head of `chainId`, read through the armed session's own read-only `ethCall` (Multicall3
+ * `getBlockNumber()` at "latest" on the signer's RPC). Throws when it cannot be read.
+ */
+async function readSignerHead(session, chainId) {
+  const ret = await session.ethCall(chainId, { to: MULTICALL3_ADDRESS, data: MULTICALL3_GET_BLOCK_NUMBER_SELECTOR });
+  if (typeof ret !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(ret)) throw new Error("MALFORMED_SIGNER_HEAD");
+  return decodeUint256At(ret, 0);
+}
+
+/**
+ * Armed boundary: may this cycle's plans reach the signer, which simulates and signs at ITS head? null = yes. Else the
+ * reason the WHOLE cycle is refused. Checked: every chain of a `scanPriced` plan (priced at this cycle's scan of its
+ * chain: the keeper scanners' plans) and every chain of an `other` plan (an overdrive source's) that this cycle scanned.
+ * Refusals: a scan-priced plan on a chain with no scan block (SCAN_SIGNER_HEAD_UNBOUND), a signer head that cannot be
+ * read (SCAN_SIGNER_HEAD_UNREADABLE: fail closed) or one more than `SCAN_SIGNER_MAX_HEAD_DRIFT_BLOCKS` past the scan
+ * block (SCAN_SIGNER_HEAD_DRIFT: the scan served a lagging head). An `other` plan on a chain this cycle did not scan was
+ * priced at no scan block: nothing to compare (the signer re-simulates it at its own head, as every plan).
+ * `scanHeads`: Map chain id (number) -> scan block number (bigint | null). `readHead(chainId)` -> bigint.
+ */
+export async function scanSignerHeadDriftRefusal({ scanPriced = [], other = [], scanHeads, readHead }) {
+  const scanBlockOf = (chainId) => (scanHeads instanceof Map ? scanHeads.get(chainId) : null);
+  const chains = [...new Set([
+    ...(Array.isArray(scanPriced) ? scanPriced : []).map((p) => Number(p?.chainId)),
+    ...(Array.isArray(other) ? other : []).map((p) => Number(p?.chainId)).filter((cid) => typeof scanBlockOf(cid) === "bigint"),
+  ])];
+  const heads = await Promise.all(chains.map(async (chainId) => {
+    const scanBlock = scanBlockOf(chainId);
+    if (typeof scanBlock !== "bigint") return { chainId, reason: "SCAN_SIGNER_HEAD_UNBOUND", detail: `chain ${chainId}: no scan block this cycle` };
+    let signerHead;
+    try {
+      signerHead = await readHead(chainId);
+    } catch (err) {
+      return { chainId, scanBlock, reason: "SCAN_SIGNER_HEAD_UNREADABLE", detail: `chain ${chainId}: ${errText(err, 100)}` };
+    }
+    if (typeof signerHead !== "bigint") return { chainId, scanBlock, reason: "SCAN_SIGNER_HEAD_UNREADABLE", detail: `chain ${chainId}: no head` };
+    if (signerHead - scanBlock > SCAN_SIGNER_MAX_HEAD_DRIFT_BLOCKS) {
+      return { chainId, scanBlock, signerHead, reason: "SCAN_SIGNER_HEAD_DRIFT", detail: `chain ${chainId}: signer head ${signerHead} is ${signerHead - scanBlock} blocks past scan block ${scanBlock}` };
+    }
+    return { chainId, scanBlock, signerHead, reason: null };
+  }));
+  return heads.find((h) => h.reason !== null) ?? null;
+}
+
 /**
  * Open the armed live session of keepers_evm (only after resolveLiveArming passed). The scanners then encode and
  * simulate with the live beneficiary; reverted live transactions are charged to this runner's own breaker.
@@ -3171,7 +3230,7 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
       signerAddress: session.signerAddress,
       chains: session.chains,
       session,
-      async execute({ keepers, ethPriceUsdWad, cascadePlans = [] }) {
+      async execute({ keepers, ethPriceUsdWad, cascadePlans = [], scanHeads = null }) {
         if (typeof ethPriceUsdWad === "bigint" && ethPriceUsdWad > 0n) state.ethUsdWad = ethPriceUsdWad;
         const built = buildKeeperLivePlans({ keepers, ethPriceUsdWad, beneficiary, takes });
         const pegKeepers = built.plans.filter((p) => p.source === "curve_pegkeeper_v2").map((p) => p.to);
@@ -3192,9 +3251,21 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
           if (!why) overdrive.push(p);
           else refused.push({ id: String(p?.id ?? "?").slice(0, 120), chainId: p?.chainId ?? null, kind: p?.kind ?? null, source: p?.source ?? null, outcome: "SKIPPED", reason: why });
         }
-        const res = await session.executePlans([...poked.plans, ...overdrive]);
+        const forward = [...poked.plans, ...overdrive];
+        // The signer simulates and signs at its own head: plans priced at a scan block it is far past are refused as a
+        // whole (one lagging scan priced all of them). The session still reconciles its chains (executePlans([])).
+        const drift = forward.length ? await scanSignerHeadDriftRefusal({ scanPriced: poked.plans, other: overdrive, scanHeads, readHead: (cid) => readSignerHead(session, cid) }) : null;
+        if (drift) {
+          for (const p of forward) {
+            refused.push({ id: String(p?.id ?? "?").slice(0, 120), chainId: p?.chainId ?? null, kind: p?.kind ?? null, source: p?.source ?? null, outcome: "SKIPPED", reason: drift.reason, detail: drift.detail });
+          }
+        }
+        const res = await session.executePlans(drift ? [] : forward);
         const gated = refused.length ? { planned: res.planned + refused.length, skipped: res.skipped + refused.length, results: [...res.results, ...refused] } : {};
-        return { ...res, ...gated, planSkips: [...built.skipped, ...poked.skipped] };
+        const headGate = drift
+          ? { headDriftRefusal: { reason: drift.reason, chainId: drift.chainId, scanBlock: drift.scanBlock?.toString() ?? null, signerHead: drift.signerHead?.toString() ?? null } }
+          : {};
+        return { ...res, ...gated, ...headGate, planSkips: [...built.skipped, ...poked.skipped] };
       },
       overdrivePlanRefusal,
       statusFields: () => session.statusFields(),

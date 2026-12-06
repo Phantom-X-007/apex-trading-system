@@ -929,15 +929,16 @@ function makeEndpoint(
       } catch {
         throw transportError(`RPC non-JSON response (${redacted}): status ${res.status}`, { network: res.status >= 500 });
       }
-      return parsed;
+      return { parsed, httpDateS: httpDateSOf(res) };
     }
     throw transportError(`RPC retries exhausted (${redacted})`, { network: true });
   }
 
-  async function call(method, params = []) {
+  /** `call`, plus the HTTP `Date` of the response that answered it (null when absent or unparseable). */
+  async function callMeta(method, params = []) {
     if (typeof method !== "string" || !method) throw new TypeError("RPC method required");
     const reqId = nextId++;
-    const out = await post({ jsonrpc: "2.0", id: reqId, method, params });
+    const { parsed: out, httpDateS } = await post({ jsonrpc: "2.0", id: reqId, method, params });
     if (!out || typeof out !== "object" || Array.isArray(out)) {
       throw transportError(`RPC malformed response envelope (${redacted})`, { network: false });
     }
@@ -955,10 +956,30 @@ function makeEndpoint(
     if (!Object.prototype.hasOwnProperty.call(out, "result")) {
       throw transportError(`RPC missing result field (${redacted})`, { network: false });
     }
-    return out.result;
+    return { result: out.result, httpDateS };
   }
 
-  return { call, redacted };
+  const call = async (method, params = []) => (await callMeta(method, params)).result;
+
+  return { call, callMeta, redacted };
+}
+
+/**
+ * The HTTP `Date` of one response, in whole seconds, or null (no header, or one `Date.parse` cannot read). It is the
+ * endpoint's own clock: `openScan` uses it only to REFUSE a head older than its age limit, never to admit one.
+ */
+function httpDateSOf(res) {
+  let raw = null;
+  try {
+    const h = res?.headers;
+    if (h && typeof h.get === "function") raw = h.get("date");
+    else if (h && typeof h === "object") raw = h.date ?? h.Date ?? null;
+  } catch {
+    raw = null;
+  }
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
 }
 
 /**
@@ -983,7 +1004,7 @@ function isEndpointFault(err) {
  * read is pinned to the head's hash; a caller may name no other block. `eth_chainId` / `eth_blockNumber` /
  * `eth_getBlockByNumber("latest")` are answered from the verified head; `eth_gasPrice` cannot be pinned and is refused.
  */
-function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError = null, onStaleHead = null, attest = false }) {
+function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError = null, onStaleHead = null, attest = false, headEvidence = null, onAttested = null }) {
   const blockTag = blockHashTag(block.hash);
   const pin = (tag, what) => {
     if (tag == null || tag === "latest" || tag === blockTag) return blockTag;
@@ -1020,6 +1041,7 @@ function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError =
       attestFailure ??= err;
       throw err;
     }
+    if (!attested) onAttested?.(); // the head is now evidence for later scans of this chain (floor + anchor)
     attested = true;
     return res.slice(head.length);
   };
@@ -1035,6 +1057,13 @@ function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError =
     get attested() {
       return attested;
     },
+    /** What this process already knew about the chain's head when this scan opened (see `makeFailoverEvmRpc`). */
+    headEvidence,
+    /**
+     * One Multicall3 batch carrying only the three attestation reads (attested scans only): lets a head the wall clock
+     * refused as FUTURE_BLOCK_TIMESTAMP still raise the chain's floor and anchor. Never makes the scan usable.
+     */
+    ...(attest ? { attestHead: () => read(() => attestedMulticall([], {}, blockTag)) } : {}),
     reportStaleHead: () => onStaleHead?.(),
     eth_chainId: async () => chainId,
     verifyChainId: async (expected) => {
@@ -1087,10 +1116,21 @@ function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError =
  * the returned scan is served by that one endpoint at that one block hash. `rpc` is a client of this module
  * (`beginScan`) or any single-endpoint object with `verifyChainId` + `eth_getBlockByNumber` + the read helpers.
  *
- * Head freshness is judged once, for every scanner alike: `staleReason` is STALE_BLOCK_TELEMETRY (older than
- * `maxHeadAgeS`), FUTURE_BLOCK_TIMESTAMP (more than 15 s ahead) or null. The clock is `nowS` when given, else the
- * client's own; a scanner must skip every item of a scan whose head is not fresh. A head without `baseFeePerGas` is
- * refused (the fee would have to come from `eth_gasPrice`, which cannot be pinned) unless `requireBaseFee` is false.
+ * Head freshness is judged once, for every scanner alike; a scanner must skip every item of a scan whose `staleReason`
+ * is not null. Every source below may only REFUSE a head; none can admit one another source refused:
+ *   - HEAD_REGRESSED: the head is more than `HEAD_REORG_TOLERANCE_BLOCKS` below the highest attested head this process
+ *     has seen on the chain (whichever endpoint served either).
+ *   - STALE_HEAD: older than `maxHeadAgeS` on the monotonic anchor (the freshest attested head's `timestamp − monotonic
+ *     now`, decayed by `MONOTONIC_DRIFT_PER_S`): catches a stale head while this PC's wall clock is wrong, once one fresh
+ *     head was attested.
+ *   - STALE_HEAD_HTTP_DATE: older than `maxHeadAgeS` against the `Date` header of the response that carried the head
+ *     (per response; absent -> nothing).
+ *   - STALE_BLOCK_TELEMETRY / FUTURE_BLOCK_TIMESTAMP: older than `maxHeadAgeS`, or more than 15 s ahead, on the wall
+ *     clock (`nowS` when given, else the client's own).
+ * With no evidence at all (a cold start on one endpoint without a `Date` header) the wall clock is the only judge.
+ * A head the wall clock alone refuses as FUTURE_BLOCK_TIMESTAMP still gets one attestation-only batch (this PC's clock
+ * may be slow), so it can serve later scans as evidence. A head without `baseFeePerGas` is refused (the fee would have to
+ * come from `eth_gasPrice`, which cannot be pinned) unless `requireBaseFee` is false.
  */
 export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS = 30, requireBaseFee = true } = {}) {
   if (!rpc) throw new TypeError("openScan requires an rpc client");
@@ -1101,24 +1141,39 @@ export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS 
     scan = await rpc.beginScan({ expectedChainId: want });
   } else {
     const [, head] = await allInOrder([rpc.verifyChainId(want), rpc.eth_getBlockByNumber("latest", false)]);
-    // a scan handed in as `rpc` keeps its own clock (and its reads keep its pin and attestation: they go through it)
-    scan = makeScan(rpc, { chainId: want, block: scanHead(head, rpc.redacted ?? "rpc"), endpoint: rpc.redacted ?? "rpc", nowS: rpc.nowS ?? null });
+    // a scan handed in as `rpc` keeps its own clock and head evidence (and its reads keep its pin and attestation: they
+    // go through it)
+    scan = makeScan(rpc, { chainId: want, block: scanHead(head, rpc.redacted ?? "rpc"), endpoint: rpc.redacted ?? "rpc", nowS: rpc.nowS ?? null, headEvidence: rpc.headEvidence ?? null });
   }
   if (requireBaseFee && typeof scan.block.baseFeePerGas !== "bigint") {
     throw new Error(`HEAD_BASE_FEE_MISSING: head block ${scan.block.number} from ${scan.endpoint} has no baseFeePerGas (eth_gasPrice is not read: it cannot be pinned to the scan block)`);
   }
   const clock = nowS != null ? nowS : scan.nowS;
   const clockS = clock == null ? null : Math.floor(Number(typeof clock === "function" ? clock() : clock));
+  const maxAge = Number(maxHeadAgeS);
+  const ts = Number(scan.block.timestamp);
   let headAgeS = null;
-  let staleReason = null;
+  let clockReason = null;
   if (clockS !== null) {
     if (!Number.isFinite(clockS)) throw new RangeError("openScan nowS must be a finite number of seconds");
-    headAgeS = clockS - Number(scan.block.timestamp);
-    if (headAgeS < -15) staleReason = "FUTURE_BLOCK_TIMESTAMP";
-    else if (headAgeS > Number(maxHeadAgeS)) staleReason = "STALE_BLOCK_TELEMETRY";
+    headAgeS = clockS - ts;
+    if (headAgeS < -15) clockReason = "FUTURE_BLOCK_TIMESTAMP";
+    else if (headAgeS > maxAge) clockReason = "STALE_BLOCK_TELEMETRY";
+  }
+  const ev = scan.headEvidence ?? null;
+  const anchorAgeS = ev && Number.isFinite(ev.anchorAgeS) ? ev.anchorAgeS : null;
+  const httpDateAgeS = ev && Number.isFinite(ev.httpDateS) ? ev.httpDateS - ts : null;
+  let staleReason = null;
+  if (ev?.regressed === true) staleReason = "HEAD_REGRESSED";
+  else if (anchorAgeS !== null && anchorAgeS > maxAge) staleReason = "STALE_HEAD";
+  else if (httpDateAgeS !== null && httpDateAgeS > maxAge) staleReason = "STALE_HEAD_HTTP_DATE";
+  else staleReason = clockReason;
+  if (staleReason === "FUTURE_BLOCK_TIMESTAMP" && typeof scan.attestHead === "function" && !scan.attested) {
+    // one batch, on a scan that is refused anyway: its failure only feeds routing (onReadError)
+    await scan.attestHead().catch(() => {});
   }
   if (staleReason) scan.reportStaleHead?.(); // routing only: the next scan asks every endpoint for its head
-  return Object.assign(scan, { clockS, headAgeS, staleReason });
+  return Object.assign(scan, { clockS, headAgeS, staleReason, anchorAgeS, httpDateAgeS });
 }
 
 /**
@@ -1149,17 +1204,66 @@ export function failoverHealthKey(expectedChainId, urls) {
 /** A verified endpoint this many blocks behind the freshest verified head is still preferred by configured order. */
 const PREFERRED_MAX_LAG_BLOCKS = 1n;
 
+/** A head this many blocks below the highest attested head of its chain is a reorg, not a regression. */
+export const HEAD_REORG_TOLERANCE_BLOCKS = 2n;
+
+/**
+ * How fast the monotonic anchor decays (seconds per second of monotonic time): this PC's monotonic clock may run at a
+ * slightly different rate than the chain's (crystal drift is tens of ppm; 1,000 ppm leaves a wide margin). After one
+ * day without a fresher attested head the anchor admits heads up to 86 s older than it otherwise would.
+ */
+export const MONOTONIC_DRIFT_PER_S = 0.001;
+
+/**
+ * Per-chain head evidence (in `FAILOVER_HEALTH` under `headEvidenceKey(chainId)`, shared by every client of that chain
+ * whatever its URL list): the highest attested block number and the monotonic anchor. Raised only by heads that passed
+ * an in-batch attestation; never lowered while the process lives.
+ */
+export function headEvidenceKey(chainId) {
+  return `head-evidence:chain:${BigInt(chainId).toString()}`;
+}
+
+function chainHeadEvidence(health, chainId) {
+  const key = headEvidenceKey(chainId);
+  const ev = health.get(key) ?? {};
+  if (typeof ev.maxNumber !== "bigint") ev.maxNumber = null;
+  if (!Number.isFinite(ev.anchorOffsetS) || !Number.isFinite(ev.anchorMonoS)) {
+    ev.anchorOffsetS = null;
+    ev.anchorMonoS = null;
+  }
+  health.set(key, ev);
+  return ev;
+}
+
+/** The anchor (freshest attested `timestamp − monotonic now`) as of monotonic time `monoS`, decayed; null if none. */
+function anchorAt(ev, monoS) {
+  if (ev.anchorOffsetS === null) return null;
+  return ev.anchorOffsetS - MONOTONIC_DRIFT_PER_S * Math.max(0, monoS - ev.anchorMonoS);
+}
+
+function recordAttestedHead(ev, block, monoS) {
+  if (ev.maxNumber === null || block.number > ev.maxNumber) ev.maxNumber = block.number;
+  const offset = Number(block.timestamp) - monoS;
+  const anchor = anchorAt(ev, monoS);
+  if (anchor === null || offset > anchor) {
+    ev.anchorOffsetS = offset;
+    ev.anchorMonoS = monoS;
+  }
+}
+
 /** Forget every remembered routing state (tests; an operator who swapped an endpoint restarts the process anyway). */
 export function resetFailoverHealth() {
   FAILOVER_HEALTH.clear();
 }
 
 function routingState(health, key, count) {
+  const coldStart = !health.has(key);
   const state = health.get(key) ?? {};
   state.active = Number.isInteger(state.active) && state.active >= 0 && state.active < count ? state.active : 0;
   // counts routing changes; a BigInt, so it stays exact however long the process lives
   state.epoch = typeof state.epoch === "bigint" ? state.epoch : Number.isFinite(state.epoch) ? BigInt(Math.trunc(state.epoch)) : 0n;
-  state.compare = state.compare === true;
+  // a cold start with more than one endpoint asks every endpoint for its head (one round trip, all in parallel)
+  state.compare = coldStart ? count > 1 : state.compare === true;
   if (!Array.isArray(state.notices)) state.notices = [];
   if (!Array.isArray(state.endpoints) || state.endpoints.length !== count) {
     state.endpoints = Array.from({ length: count }, () => ({ penaltyUntil: 0, probeAt: 0, probing: false, warnedAt: -Infinity }));
@@ -1186,7 +1290,15 @@ function routingState(health, key, count) {
  * `primaryRetryMs` while another endpoint verifies; an endpoint ahead of the active one in the list is re-checked in
  * the background with one `eth_chainId` every `primaryRetryMs`. When the serving endpoint's head was stale or its scan
  * failed, the NEXT scan asks every endpoint at once and takes the freshest verified head (configured order wins
- * within one block). Nothing remembered here is trust: whatever is chosen is verified again by the scan it serves.
+ * within one block); so does the first scan of a cold start with more than one URL (one round trip: 2 extra requests
+ * per extra URL, once; a warm cycle adds none). Nothing remembered here is trust: whatever is chosen is verified again
+ * by the scan it serves.
+ *
+ * Head evidence (per chain id, in `health` under `headEvidenceKey`, whatever the URL list): every head that passed an
+ * in-batch attestation raises the chain's floor (highest block number) and its monotonic anchor (`timestamp −
+ * monotonicNow()/1000`, sliding maximum decayed by `MONOTONIC_DRIFT_PER_S`). A scan carries, as `headEvidence`, what
+ * was known when it opened plus its head response's HTTP `Date`; `openScan` turns them into refusals only.
+ * `monotonicNow` (ms, default `performance.now()`) and `now` (wall ms, also the retry timers) are injectable.
  *
  * `onSwitch({ from, to, reason })` reports a routing change; an endpoint found on another chain is also reported at
  * most once per `primaryRetryMs` with `kind: "endpoint_refused"`, so a misconfigured URL stays visible.
@@ -1196,6 +1308,7 @@ export function makeFailoverEvmRpc(
   {
     onSwitch = () => {},
     now = () => Date.now(),
+    monotonicNow = () => performance.now(),
     primaryRetryMs = 60_000,
     clientFactory = makeEndpoint,
     health = FAILOVER_HEALTH,
@@ -1251,9 +1364,19 @@ export function makeFailoverEvmRpc(
         return Promise.reject(err);
       }
     };
+    // the head's own response carries the endpoint's HTTP `Date` (a client without `callMeta` reports none)
+    const sendHead = (idx) => {
+      const ep = pool[idx];
+      if (typeof ep.callMeta !== "function") return send(idx, "eth_getBlockByNumber", ["latest", false]).then((result) => ({ result, httpDateS: null }));
+      try {
+        return Promise.resolve(ep.callMeta("eth_getBlockByNumber", ["latest", false]));
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    };
     const reads = idxs.map((idx) => {
       const chain = send(idx, "eth_chainId", []);
-      const head = send(idx, "eth_getBlockByNumber", ["latest", false]);
+      const head = sendHead(idx);
       head.catch(() => {});
       return { chain, head };
     });
@@ -1262,7 +1385,8 @@ export function makeFailoverEvmRpc(
       try {
         const chain = hexToBigInt(await reads[k].chain, { maxBits: 64 });
         if (chain !== want) throw chainMismatch(want, chain, redactedOf(idx)); // its head is never looked at
-        verified.push({ idx, block: scanHead(parseBlock(await reads[k].head, redactedOf(idx)), redactedOf(idx)) });
+        const { result, httpDateS } = (await reads[k].head) ?? {};
+        verified.push({ idx, block: scanHead(parseBlock(result, redactedOf(idx)), redactedOf(idx)), httpDateS: Number.isFinite(httpDateS) ? httpDateS : null });
         failures.delete(idx);
       } catch (err) {
         failures.set(idx, err);
@@ -1351,11 +1475,25 @@ export function makeFailoverEvmRpc(
 
     const scanEpoch = state.epoch;
     const idx = chosen.idx;
+    // What the process already knows about this chain's head, fixed now (it may only refuse this scan: see openScan)
+    const monoS = Number(monotonicNow()) / 1000;
+    if (!Number.isFinite(monoS)) throw new RangeError("makeFailoverEvmRpc monotonicNow must return finite milliseconds");
+    const chainEv = chainHeadEvidence(health, want);
+    const anchor = anchorAt(chainEv, monoS);
+    const headEvidence = Object.freeze({
+      floorNumber: chainEv.maxNumber,
+      regressed: chainEv.maxNumber !== null && chosen.block.number + HEAD_REORG_TOLERANCE_BLOCKS < chainEv.maxNumber,
+      // the head's age on the anchor's clock (null before any head of this chain was attested)
+      anchorAgeS: anchor === null ? null : anchor - (Number(chosen.block.timestamp) - monoS),
+      httpDateS: chosen.httpDateS,
+    });
     return makeScan(readers[idx], {
       chainId: want,
       block: chosen.block,
       endpoint: redactedOf(idx),
       attest: true, // every Multicall3 batch of the scan attests its own chain id, block number and parent hash
+      headEvidence,
+      onAttested: () => recordAttestedHead(chainEv, chosen.block, monoS),
       nowS: () => Math.floor(now() / 1000),
       // a read of this scan failed or was refused: nothing moves now; the next scan starts on another endpoint.
       // (An answer that arrives after routing already changed says nothing about the current route.)

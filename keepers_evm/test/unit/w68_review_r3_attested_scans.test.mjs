@@ -160,22 +160,30 @@ test("F1: a lagging endpoint's consistent-but-old ETH/USD ($1,000, head 3,890 s 
     primaryCalls += 1;
     return primaryCalls > 4 ? { label: "503", status: 503, text: async () => "{}" } : lagging;
   });
+  // W68 r4: a cold start with two URLs compares heads, so the cycle's one scan is the fresh endpoint's (block 101,
+  // $3,000) and the lagging quote is never read; a lone lagging endpoint is refused on its head (below).
   const flipped = await runnerCycle(b1.fetchImpl, { KEEPER_ETH_RPC_URLS: `${PRIMARY},${BACKUP}` });
-  const peg = flipped.status.keepers.curve_pegkeeper_v2;
-  assert.equal(flipped.status.ethUsdOracle.ethereum.ok, false, "the $1,000 quote is refused");
-  assert.equal(flipped.status.ethUsdOracle.ethereum.reason, "ORACLE_HEAD_STALE_BLOCK_TELEMETRY");
-  assert.equal(flipped.status.ethUsdOracle.ethereum.priceUsdWad, null);
-  assert.deepEqual([peg.status, peg.ready], ["idle_fail_closed", 0]);
+  assert.deepEqual([flipped.status.ethUsdOracle.ethereum.ok, flipped.status.ethUsdOracle.ethereum.blockNumber, flipped.status.ethUsdOracle.ethereum.priceUsdWad], [true, "101", String(3_000n * WAD)], "the $1,000 quote is never read");
+  assert.equal(flipped.status.keepers.curve_pegkeeper_v2.opportunities[0].skipReason, "CALLER_SHARE_BELOW_GAS");
   assert.equal(flipped.status.totalReady, 0);
   assert.deepEqual(flipped.built.plans, [], "no plan reaches the signer");
 
   // B2: zero HTTP errors, both endpoints answer: the cycle's one scan is on whichever endpoint served it, and the price
-  // and every scanner use THAT scan (so a stale head refuses the price and every item alike).
+  // and every scanner use THAT scan (the fresh one: never the $1,000 quote).
   const b2 = net((url) => (url === BACKUP ? fresh : lagging));
   const quiet = await runnerCycle(b2.fetchImpl, { KEEPER_ETH_RPC_URLS: `${PRIMARY},${BACKUP}` });
-  assert.equal(quiet.status.ethUsdOracle.ethereum.ok, false);
+  assert.equal(quiet.status.ethUsdOracle.ethereum.priceUsdWad, String(3_000n * WAD));
   assert.equal(quiet.status.totalReady, 0);
   assert.deepEqual(quiet.built.plans, []);
+
+  // B3: the lagging endpoint alone (PC clock correct): its stale head refuses the price and every item alike
+  const alone = await runnerCycle(net(() => lagging).fetchImpl, { KEEPER_ETH_RPC_URLS: PRIMARY });
+  const peg = alone.status.keepers.curve_pegkeeper_v2;
+  assert.equal(alone.status.ethUsdOracle.ethereum.ok, false, "the $1,000 quote is refused");
+  assert.equal(alone.status.ethUsdOracle.ethereum.reason, "ORACLE_HEAD_STALE_BLOCK_TELEMETRY");
+  assert.equal(alone.status.ethUsdOracle.ethereum.priceUsdWad, null);
+  assert.deepEqual([peg.status, peg.ready], ["idle_fail_closed", 0]);
+  assert.deepEqual(alone.built.plans, [], "no plan reaches the signer");
 });
 
 test("F1: the price, the pool reads and the simulations of a cycle share ONE endpoint and ONE block hash", async () => {
@@ -366,7 +374,9 @@ test("F3: clients of two chains over the same URL list keep separate routing mem
     const leaked = [];
     const eth2 = makeFailoverEvmRpc([ETH, BASE], { expectedChainId: 1, fetchImpl, now: () => clock, retries: 0, onSwitch: (e) => leaked.push(e) });
     assert.equal(await eth2.eth_blockNumber(), 101n);
-    assert.deepEqual(leaked, [], "no cross-chain notice, no switch");
+    // W68 r4: eth2's own cold start compares heads and finds the Base URL on chain 8453 (its own, true notice); nothing
+    // the Base client learnt about the Ethereum URL surfaces here, and nothing switches
+    assert.deepEqual(leaked.map((e) => [e.kind, e.from, e.reason]), [["endpoint_refused", "https://base.example.invalid/***", "CHAIN_ID_MISMATCH: expected 1, got 8453 from https://base.example.invalid/***"]], "no cross-chain notice, no switch");
     assert.notEqual(failoverHealthKey(1, [ETH, BASE]), failoverHealthKey(8453, [ETH, BASE]));
   } finally {
     resetFailoverHealth();

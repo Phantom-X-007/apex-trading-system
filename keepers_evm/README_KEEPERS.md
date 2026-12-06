@@ -83,7 +83,8 @@ npm run watch:keepers
   client without one refuses every read, and no client of this module sends a transaction (any method that is not a
   read is refused before a request is made).
 - **What to configure:** list at least two URLs in `KEEPER_ETH_RPC_URLS` / `KEEPER_BASE_RPC_URLS`, all on that chain,
-  best first. A dead endpoint costs one failed round trip (two requests), once; it is re-checked in the background
+  best first. The first scan after start asks every URL for its head in one round trip (2 extra requests per extra URL,
+  once; a warm cycle adds none) and takes the highest. A dead endpoint costs one failed round trip (two requests), once; it is re-checked in the background
   with one `eth_chainId` every 60 s. When the serving endpoint's head is stale or its scan failed, the next scan asks
   every endpoint at once and takes the freshest head (the configured order wins within one block); while no endpoint
   is healthy a dead one is therefore asked once per cycle, and a hanging one costs its timeout each cycle. An endpoint
@@ -98,13 +99,26 @@ npm run watch:keepers
   next scan moves to another endpoint; if every endpoint rejects it, nothing is ever ready. `eth_gasPrice` is never
   read (it cannot be pinned): a head without `baseFeePerGas` fails the scan with `HEAD_BASE_FEE_MISSING`.
 - **Stale head:** a head older than 30 s (or more than 15 s ahead of the clock) makes every scanner skip every item
-  with `STALE_BLOCK_TELEMETRY` / `FUTURE_BLOCK_TIMESTAMP`, PegKeeper, Sky and Avantis alike.
+  with `STALE_BLOCK_TELEMETRY` / `FUTURE_BLOCK_TIMESTAMP`, PegKeeper, Sky and Avantis alike. This PC's wall clock can
+  refuse a head but never admit one on its own (review r4): a head more than 2 blocks below the highest attested head
+  of its chain is `HEAD_REGRESSED` (any endpoint); a head more than 30 s old on the monotonic anchor (the freshest
+  attested head's `timestamp - performance.now()`, decayed 1,000 ppm) is `STALE_HEAD`; a head more than 30 s older than
+  the `Date` header of the response that carried it is `STALE_HEAD_HTTP_DATE` (refuse-only, per response). A head the
+  clock calls future still gets one attestation-only batch so it counts as evidence. **Residual:** a process with no
+  evidence at all (fresh start, one URL, no `Date` header, a clock as slow as that URL lags) is judged by the wall clock
+  alone; the armed boundary below then still needs the signer's head within 3 blocks of the scan block.
+- **Armed boundary (scan vs signer head):** before a cycle's plans reach the signer, the signer-side head is read
+  (`Multicall3.getBlockNumber()` through the session's `ethCall`). More than 3 blocks past the scan block the plans were
+  priced at refuses the whole cycle (`SCAN_SIGNER_HEAD_DRIFT`); an unreadable head or a scan-priced plan with no scan
+  refuses it too (`SCAN_SIGNER_HEAD_UNREADABLE` / `SCAN_SIGNER_HEAD_UNBOUND`). The session still reconciles.
 - **PegKeeper cooldown:** a pool whose `last_change` or `action_delay` cannot be read is skipped
   (`LAST_CHANGE_UNREADABLE` / `ACTION_DELAY_UNREADABLE`); `actionDelayS` in the pool's JSON is used when the
   `action_delay` read fails.
 - **Scan round trips (sequential RPC waits per scan):** PegKeeper 2 idle / 3 with ready pools, Avantis 1 / 2, Sky 1 to 8
-  depending on what is configured (benchmark fixture with vaults, auctions and a Spotter: 6 idle, 7 ready). The ETH/USD
-  feed read and the Sky auction discovery are scans of their own: 2 round trips each (chain id + head, then the reads).
+  depending on what is configured (benchmark fixture with vaults, auctions and a Spotter: 6 idle, 7 ready). **One scan
+  per chain per cycle:** the runner opens one scan for Ethereum and one for Base (chain id + head, 1 round trip); the
+  ETH/USD feed read, the Sky auction discovery and every scanner of that chain read through that same scan (one
+  endpoint, one block hash, attested in-batch), so a stale or refused head refuses the price and every item alike.
 - **Settings read by the code but not listed in `env.example`:** `KEEPER_SKY_ILKS` (comma-separated ilks whose
   `Dog.ilks(ilk).clip` is checked by discovery), `KEEPER_SKY_MAX_DISCOVERED_AUCTIONS` (default 64, max 256),
   `KEEPER_GAS_BUFFER_BPS` (default 12000), `KEEPER_DROP_AFTER_MS` (default 120000),

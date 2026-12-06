@@ -348,7 +348,10 @@ export async function scanPegKeepersV2({
     let simGasRaw;
     try {
       const sim = await simulateCallAndGas(scan, tx);
-      simProfitRaw = sim.ret === "0x" ? estProfitRaw : decodeUint256At(sim.ret, 0);
+      // update() returns uint256: an empty return is no PegKeeper at that address (or a backend that ignored the pin),
+      // never the pre-evaluation's estimate
+      if (sim.ret === "0x") return { ...preEval, action: "SKIP", executable: false, skipReason: "SIMULATION_FAILED: EMPTY_RETURN", callData };
+      simProfitRaw = decodeUint256At(sim.ret, 0);
       simGasRaw = sim.gas;
     } catch (err) {
       const revertTxt = err?.data ? decodeRevertReason(err.data) : errText(err, 120);

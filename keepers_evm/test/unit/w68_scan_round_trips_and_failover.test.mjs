@@ -165,20 +165,30 @@ async function withoutSleeps(fn) {
 test("healthy: a single endpoint and a primary + fallback both find the ready pool in 3 round trips, all reads at the head's hash", async () => {
   for (const urls of [[PRIMARY], [PRIMARY, BACKUP]]) {
     const net = network((_host, body) => nodeReply(body));
-    const res = await scanOnePool(client(net, {}, urls));
+    const health = new Map();
+    const res = await scanOnePool(client(net, { health }, urls));
     assert.deepEqual([res.chainId, res.blockNumber, res.blockHash, res.ready], ["1", "101", ETH_HEAD, 1]);
     assert.equal(firstOpp(res).action, "SIMULATED_READY");
     // round trip 1: chain id + head; 2: state multicall; 3: eth_call + eth_estimateGas
-    assert.deepEqual(net.log.map((r) => r.method), ["eth_chainId", "eth_getBlockByNumber", "eth_call", "eth_call", "eth_estimateGas"]);
+    assert.deepEqual(net.log.filter((r) => r.host === "primary").map((r) => r.method), ["eth_chainId", "eth_getBlockByNumber", "eth_call", "eth_call", "eth_estimateGas"]);
     assert.deepEqual(net.reads("primary").map((r) => r.at), [ETH_HEAD, ETH_HEAD, ETH_HEAD]);
-    assert.equal(net.hits("backup"), 0, "a healthy primary means the fallback is not asked at all");
+    // W68 r4: a cold start with two URLs compares heads: the fallback gets the opening round trip (in parallel with the
+    // primary's, 2 requests) and nothing else
+    assert.equal(net.hits("backup"), urls.length > 1 ? 2 : 0, "cold start: the fallback's chain id + head only");
+    assert.deepEqual(net.reads("backup"), []);
+    // a warm scan: the healthy primary alone, the fallback is not asked at all
+    const before = net.log.length;
+    assert.equal((await scanOnePool(client(net, { health }, urls))).ready, 1);
+    assert.deepEqual(net.log.slice(before).map((r) => r.method), ["eth_chainId", "eth_getBlockByNumber", "eth_call", "eth_call", "eth_estimateGas"]);
+    assert.equal(net.log.slice(before).filter((r) => r.host === "backup").length, 0, "warm: a healthy primary means the fallback is not asked at all");
   }
   // the runner's other direct read (the ETH/USD feed) is a scan step too: verified, pinned, two round trips
   const net = network((_host, body) => nodeReply(body, { call: () => jsonReply(body, `0x${w(8)}`) }));
   const rpc = client(net);
   const [a, b] = await Promise.all([rpc.eth_call({ to: KEEPER, data: "0x313ce567" }, "latest"), rpc.eth_call({ to: KEEPER, data: "0x313ce567" })]);
   assert.deepEqual([BigInt(a), BigInt(b)], [8n, 8n]);
-  assert.deepEqual(net.log.map((r) => [r.method, r.at]), [["eth_chainId", null], ["eth_getBlockByNumber", null], ["eth_call", ETH_HEAD], ["eth_call", ETH_HEAD]]);
+  assert.deepEqual(net.log.filter((r) => r.host === "primary").map((r) => [r.method, r.at]), [["eth_chainId", null], ["eth_getBlockByNumber", null], ["eth_call", ETH_HEAD], ["eth_call", ETH_HEAD]]);
+  assert.deepEqual(net.reads("backup"), [], "cold start: the fallback's head was compared, nothing was read on it");
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -238,7 +248,7 @@ test("design: a backend that changes chain mid-scan cannot feed the scan, and th
   const res = await scanOnePool(mk());
   assert.equal(res.ready, 0);
   assert.deepEqual([firstOpp(res).action, firstOpp(res).skipReason], ["SKIP", "SIMULATION_FAILED: header not found"], "the Base node has no such block: fail closed");
-  assert.equal(net.hits("backup"), 0, "no failover inside a scan: the healthy fallback was not asked to finish it");
+  assert.deepEqual(net.reads("backup"), [], "no failover inside a scan: the healthy fallback (asked only for its head on the cold start) was not asked to finish it");
   assert.deepEqual(net.reads("primary").map((r) => r.at), [ETH_HEAD, ETH_HEAD, ETH_HEAD], "every read was pinned to the verified head");
 
   // the NEXT cycle asks every endpoint, finds the primary on another chain and runs wholly on the fallback
@@ -277,7 +287,7 @@ test("design: two forks at the same height are never combined into one decision 
   assert.equal(mixed.ready, 0);
   assert.match(firstOpp(mixed).skipReason, /^SIMULATION_FAILED: RPC HTTP 503/);
   assert.equal(mixed.blockHash, forkA.hash);
-  assert.equal(net.hits("backup"), 0, "fork B never saw a read of the scan that started on fork A");
+  assert.deepEqual(net.reads("backup"), [], "fork B (asked only for its head on the cold start) never saw a read of the scan that started on fork A");
   assert.deepEqual([...new Set(net.log.filter((r) => r.at !== null).map((r) => r.at))], [forkA.hash]);
 
   // next cycle: one endpoint again, whichever it is, and its own verdict
@@ -492,7 +502,7 @@ test("routing: when every endpoint fails its single attempt, the full retry poli
   await assert.rejects(() => a.eth_call({ to: KEEPER, data: "0xa2e62045" }), /reverted/);
   const state = [...health.values()][0];
   assert.deepEqual([state.active, state.compare, state.epoch], [0, false, 0n]);
-  assert.equal(reverting.hits("backup"), 0);
+  assert.deepEqual(reverting.reads("backup"), [], "the fallback got the cold start's head comparison only");
 
   // a single endpoint keeps its own retry policy for the opening round trip and for the scan's reads
   const seenOnce = new Set();

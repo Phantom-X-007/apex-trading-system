@@ -916,7 +916,7 @@ test("keepers live plans: Sky Dog.bark / Clipper.redo re-encoded with the live b
     const config = loadRunnerConfig({ ...env, KEEPER_LIVE_ARMED: "0" });
     const breaker = createKeeperBreaker({ statePath: config.breakerStatePath, haltPath: config.haltPath });
     const live = await openKeeperLive({ env, config, armedConfig: S.resolveLiveArming(env, keeperLiveSpec(env)).config, breaker, deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } } });
-    const out = await live.execute({ keepers, ethPriceUsdWad: 3_000n * WAD });
+    const out = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers, ethPriceUsdWad: 3_000n * WAD });
     assert.equal(out.broadcast, 1, "one in flight per chain");
     assert.equal(out.results[0].source, "sky_dog_bark", "highest expected profit first");
     assert.deepEqual(out.results.slice(1).map((r) => r.outcome), ["DEFERRED", "DEFERRED"]);
@@ -1022,7 +1022,7 @@ test("PegKeeperV2.update live return regression: 1 wei or sub-gas eth_call retur
     try {
       // 1 wei live return -> converts to 0 ETH wei -> refused BEFORE signing despite stale $50 scan estimate!
       liveReturnRaw = 1n;
-      const r1 = await live.execute({ keepers, ethPriceUsdWad: 3_000n * WAD });
+      const r1 = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers, ethPriceUsdWad: 3_000n * WAD });
       assert.equal(r1.broadcast, 0);
       assert.equal(r1.results[0].outcome, "UNPROFITABLE");
       assert.equal(r1.results[0].reason, "LIVE_RETURN_PROFIT_ZERO");
@@ -1030,7 +1030,7 @@ test("PegKeeperV2.update live return regression: 1 wei or sub-gas eth_call retur
 
       // Sub-gas $2 live return (0.000667 ETH < ~0.0038 ETH base gas) -> refused BEFORE signing!
       liveReturnRaw = 2n * WAD;
-      const r2 = await live.execute({ keepers, ethPriceUsdWad: 3_000n * WAD });
+      const r2 = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers, ethPriceUsdWad: 3_000n * WAD });
       assert.equal(r2.broadcast, 0);
       assert.equal(r2.results[0].outcome, "UNPROFITABLE");
       assert.match(r2.results[0].reason, /^NET_BELOW_MIN/);
@@ -1038,7 +1038,7 @@ test("PegKeeperV2.update live return regression: 1 wei or sub-gas eth_call retur
 
       // Dropped-but-profitable $13.50 live return (0.0045 ETH) -> signs with scaled-down priority bid (< 2 gwei cap)
       liveReturnRaw = (135n * WAD) / 10n;
-      const r3 = await live.execute({ keepers, ethPriceUsdWad: 3_000n * WAD });
+      const r3 = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers, ethPriceUsdWad: 3_000n * WAD });
       assert.equal(r3.broadcast, 1, JSON.stringify(r3.results));
       const sent = S.parseSignedEip1559(mock.bundleTxs()[0]);
       assert.ok(sent.tx.maxPriorityFeePerGas > 0n && sent.tx.maxPriorityFeePerGas < 1_500_000_000n, `expected scaled bid < 1.5 gwei, got ${sent.tx.maxPriorityFeePerGas}`);

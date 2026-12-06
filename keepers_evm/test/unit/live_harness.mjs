@@ -36,6 +36,9 @@ export const wordAddr = (a) => String(a).toLowerCase().replace(/^0x/, "").padSta
 
 /** The OP Stack GasPriceOracle predeploy (stated here, not imported: the harness must not depend on what it tests). */
 export const OP_GAS_PRICE_ORACLE = "0x420000000000000000000000000000000000000f";
+/** Multicall3 and its getBlockNumber() selector: the keeper runner reads the signer-side head with it before forwarding. */
+export const MULTICALL3 = "0xca11bde05977b3631167028862be2a173976ca11";
+export const GET_BLOCK_NUMBER = "0x42cbb15c";
 
 const SEL = {
   operator: functionSelector("operator()"),
@@ -52,6 +55,8 @@ const SEL = {
  * The OP Stack GasPriceOracle predeploy is answered before onCall: getL1FeeUpperBound -> state.l1FeeUpperBoundWei
  * (default 1 wei, so a rollup session that predates the L1 fee gate still has a fee source; set a bigint to price it,
  * null to make the oracle revert, or a string to return that raw result) and getOperatorFee -> state.operatorFeeWei.
+ * Multicall3 getBlockNumber() at "latest" -> state.headNumber (state.signerHeadNumber when set; a string is returned raw,
+ * null makes it revert).
  * Every oracle call is logged in state.l1FeeLog as { fn, arg }.
  */
 export function createMockEvm({
@@ -124,6 +129,11 @@ export function createMockEvm({
           const v = oracleFn === "operatorFee" ? state.operatorFeeWei : state.l1FeeUpperBoundWei;
           if (v === null) return { error: { code: 3, message: "execution reverted" } };
           return { result: typeof v === "bigint" ? `0x${word(v)}` : v };
+        }
+        if (to === MULTICALL3 && call.data === GET_BLOCK_NUMBER) {
+          const h = state.signerHeadNumber === undefined ? state.headNumber : state.signerHeadNumber;
+          if (h === null) return { error: { code: 3, message: "execution reverted" } };
+          return { result: typeof h === "bigint" ? `0x${word(h)}` : h };
         }
         if (state.executor && to === state.executor) {
           if (call.data === SEL.operator) return { result: `0x${wordAddr(state.signer.address)}` };
