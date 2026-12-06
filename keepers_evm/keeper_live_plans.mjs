@@ -4,10 +4,17 @@
  * live session simulates the exact signed calldata again before signing).
  *
  *   Curve PegKeeperV2.update(address _beneficiary)        selector 0x1c1b8772 (simulated return must be > 0)
- *   Sky Dog.bark(bytes32 ilk, address urn, address kpr)    selector 0xed998908
- *   Sky Clipper.redo(uint256 id, address kpr)              selector 0xd843416d
+ *   Sky Dog.bark(bytes32 ilk, address urn, address kpr)    selector 0xed998908 (returns the auction id: must be > 0)
+ *   Sky Clipper.redo(uint256 id, address kpr)              selector 0xd843416d (returns nothing: return must be empty)
  *   Sky Clipper.take(uint256 id, uint256 amt, uint256 max, address who, bytes data)  owner-configured exchange-callee
- *     takes only (KEEPER_SKY_TAKES_JSON); the callee's own on-chain minProfit makes a losing take revert
+ *     takes only (KEEPER_SKY_TAKES_JSON); the callee's own on-chain minProfit makes a losing take revert (returns
+ *     nothing: return must be empty)
+ *
+ * Every plan carries `checkReturn(ret)`: the live session refuses the plan when the simulated return of the exact signed
+ * calldata is not the shape the target function returns. A call to an address without code "succeeds" with an empty
+ * return, so bark (which returns a word) is refused there outright; for redo / take, which return nothing on success, the
+ * check refuses any return data (not a Clipper), and code at the Clipper is what the scanner decoded at the scan block
+ * (tip / chip / sales are non-empty words only a deployed Clipper returns).
  *
  * expectedProfitWei is the scanner's gross reward converted at the cycle's live Chainlink ETH/USD reading; the session
  * refuses any plan whose reward does not clear the worst-case gas cost (gasLimit x maxFeePerGas) by a positive margin.
@@ -46,6 +53,17 @@ const toBig = (v) => (typeof v === "bigint" ? v : BigInt(String(v)));
 function uint256Positive(ret) {
   if (typeof ret !== "string" || !/^0x[0-9a-fA-F]{64}/.test(ret)) return "NO_RETURN_VALUE";
   return BigInt(ret.slice(0, 66)) > 0n ? null : "ZERO_CALLER_PROFIT";
+}
+
+/** Dog.bark returns the new auction id: exactly one word, > 0 (an address without code returns nothing). */
+function barkAuctionId(ret) {
+  if (typeof ret !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(ret)) return "NO_AUCTION_ID";
+  return BigInt(ret) > 0n ? null : "ZERO_AUCTION_ID";
+}
+
+/** Clipper.redo / Clipper.take return nothing on success: any return data means the target is not a Clipper. */
+function emptyReturn(ret) {
+  return ret === "0x" ? null : "UNEXPECTED_RETURN_DATA";
 }
 
 /**
@@ -139,6 +157,7 @@ export function buildKeeperLivePlans({ keepers, ethPriceUsdWad, beneficiary, cha
       plans.push({
         id: `sky_dog_bark:${o.ilk}:${lc(o.urn)}`, source: "sky_dog_bark", chainId, kind: "EOA", to: lc(o.tx.to),
         data: encodeDogBark({ ilk: o.ilkBytes32, urn: o.urn, kpr: beneficiary }), value: 0n, expectedProfitWei: toWei(o.grossRewardUsdWad),
+        checkReturn: barkAuctionId,
       });
     } else if (o.keeper === "sky_clipper_redo") {
       if (!isValidAddress(o.clipperAddress)) {
@@ -148,6 +167,7 @@ export function buildKeeperLivePlans({ keepers, ethPriceUsdWad, beneficiary, cha
       plans.push({
         id: `sky_clipper_redo:${lc(o.clipperAddress)}:${o.auctionId}`, source: "sky_clipper_redo", chainId, kind: "EOA", to: lc(o.clipperAddress),
         data: encodeClipperRedo({ id: o.auctionId, kpr: beneficiary }), value: 0n, expectedProfitWei: toWei(o.grossRewardUsdWad),
+        checkReturn: emptyReturn,
       });
     }
   }
@@ -157,6 +177,7 @@ export function buildKeeperLivePlans({ keepers, ethPriceUsdWad, beneficiary, cha
       id: `sky_clipper_take:${t.clipper}:${t.auctionId}`, source: "sky_clipper_take", chainId, kind: "EOA", to: t.clipper,
       data: encodeClipperTake({ id: t.auctionId, amt: t.amt, max: t.max, who: t.who, data: t.data }), value: 0n,
       expectedProfitWei: toWei((t.minProfitDaiWad * daiUsd) / WAD),
+      checkReturn: emptyReturn,
     });
   }
   return { plans, skipped };

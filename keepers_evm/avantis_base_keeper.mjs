@@ -28,6 +28,7 @@ import {
   mulDivDown,
   mulDivUp,
   normalizeAddress,
+  assertPriceOnScanBlock,
   openScan,
   padAddress,
   padUint256,
@@ -398,6 +399,7 @@ export async function scanAvantisBase({
   trades = [],
   oracleQuotes = {}, // keyed by market or pairIndex -> { priceUsdWad, publishTimeS, priceUpdateData? }
   ethPriceUsdWad,
+  ethPriceBlockHash = null, // the block ethPriceUsdWad was read at: must be this scan's block (keeper_runner always passes it)
   expectedChainId = BASE_CHAIN_ID,
   maxBlockAgeS = 30,
   maxOracleAgeS = 15,
@@ -422,6 +424,7 @@ export async function scanAvantisBase({
   // Round trip 1 opens the scan: chain-id check + head block of ONE endpoint (a wrong chain still fails the scan).
   // The simulations and the L1 data fee read below go through `scan`: that endpoint only, at that head's hash.
   const scan = await openScan(rpc, { expectedChainId, nowS, maxHeadAgeS: maxBlockAgeS });
+  assertPriceOnScanBlock(scan, ethPriceBlockHash);
   const block = scan.block;
   const l2BaseFeeWei = block.baseFeePerGas;
   const clockS = scan.clockS;

@@ -22,6 +22,7 @@ import {
   errText,
   formatBigIntDecimal,
   isValidSelector,
+  assertPriceOnScanBlock,
   mapLimit,
   mulDivUp,
   normalizeAddress,
@@ -197,6 +198,7 @@ export async function scanPegKeepersV2({
   rpc,
   pools = [],
   ethPriceUsdWad,
+  ethPriceBlockHash = null, // the block ethPriceUsdWad was read at: must be this scan's block (keeper_runner always passes it)
   keeperAddress = ZERO_ADDRESS,
   expectedChainId = 1n,
   minProfitUsdWad = parseDecimalToBigInt("2.00", 18),
@@ -218,6 +220,7 @@ export async function scanPegKeepersV2({
   // is CHAIN_ID_MISMATCH whatever else is wrong: a malformed block, a bad pool config below). Every state read and
   // simulation below goes through `scan`: that endpoint only, pinned to that head's hash, never `latest`.
   const scan = await openScan(rpc, { expectedChainId, nowS, maxHeadAgeS: maxBlockAgeS });
+  assertPriceOnScanBlock(scan, ethPriceBlockHash);
   const block = scan.block;
   const baseFeeWei = block.baseFeePerGas;
   const clockS = scan.clockS;

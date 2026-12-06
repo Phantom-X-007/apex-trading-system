@@ -26,6 +26,7 @@ import {
   blockHashTag,
   createKeeperBreaker,
   encodeDynamicBytes,
+  failoverHealthKey,
   makeEvmRpc,
   makeFailoverEvmRpc,
   mapLimit,
@@ -41,6 +42,7 @@ import { SKY_SELECTORS, discoverSkyAuctions, scanSkyBarkRedo } from "../../sky_b
 import { AVANTIS_SELECTORS, BASE_GAS_PRICE_ORACLE, scanAvantisBase } from "../../avantis_base_keeper.mjs";
 import { loadRunnerConfig, runKeeperCycle } from "../../keeper_runner.mjs";
 import { buildKeeperLivePlans } from "../../keeper_live_plans.mjs";
+import { answerBatch, parentOf } from "./attested_multicall_fixture.mjs";
 
 const NOW_S = 1_800_000_000;
 const KEEPER = "0x9999999999999999999999999999999999999999";
@@ -85,13 +87,13 @@ function aggregate3Return(results) {
  * that is not a read throws: nothing in this file may send a transaction.
  */
 function nodeReply(body, {
-  chain = 1, number = 101, hash = ETH_HEAD, timestamp = NOW_S, baseFee = 10n * GWEI, profit = 50n * WAD, simProfit = profit,
-  gas = 200_000, lastChange = okWord(NOW_S - 5_000), actionDelay = okWord(900), call = null,
+  chain = 1, number = 101, hash = ETH_HEAD, parentHash = parentOf(hash), timestamp = NOW_S, baseFee = 10n * GWEI, profit = 50n * WAD, simProfit = profit,
+  gas = 200_000, lastChange = okWord(NOW_S - 5_000), actionDelay = okWord(900), call = null, feed = null,
 } = {}) {
   switch (body.method) {
     case "eth_chainId": return jsonReply(body, wire(chain));
     case "eth_getBlockByNumber":
-      return jsonReply(body, { number: wire(number), hash, timestamp: wire(timestamp), ...(baseFee === null ? {} : { baseFeePerGas: wire(baseFee) }) });
+      return jsonReply(body, { number: wire(number), hash, parentHash, timestamp: wire(timestamp), ...(baseFee === null ? {} : { baseFeePerGas: wire(baseFee) }) });
     case "eth_call":
     case "eth_estimateGas": {
       const tag = body.params[1];
@@ -100,8 +102,19 @@ function nodeReply(body, {
       const custom = call?.(body);
       if (custom) return custom;
       if (body.method === "eth_estimateGas") return jsonReply(body, wire(gas));
+      // a batch answers its attestation reads from THIS node's chain, block and parent (review r3)
       return jsonReply(body, body.params[0].to === MULTICALL3_ADDRESS.toLowerCase()
-        ? aggregate3Return([okWord(profit), lastChange, actionDelay, okWord(10n ** 24n)])
+        ? answerBatch(body.params[0].data, { chain, number, parentHash }, (calls) => calls.map((c) => {
+          if (feed && c.target === feed.address.toLowerCase()) {
+            if (feed.fail) return UNREADABLE;
+            const updatedAt = feed.updatedAt ?? timestamp - 1;
+            return c.callData === "0x313ce567" ? okWord(8) : { success: true, returnData: `0x${[1, BigInt(feed.usd) * 10n ** 8n, updatedAt, updatedAt, 1].map(w).join("")}` };
+          }
+          if (c.callData === PEG_KEEPER_SELECTORS.lastChange) return lastChange;
+          if (c.callData === PEG_KEEPER_SELECTORS.actionDelay) return actionDelay;
+          if (c.callData === PEG_KEEPER_SELECTORS.debt) return okWord(10n ** 24n);
+          return okWord(profit);
+        }))
         : `0x${w(simProfit)}`);
     }
     case "eth_getCode":
@@ -321,7 +334,7 @@ test("design: a late reply or a late failure from another scan's endpoint change
   assert.deepEqual(switches.filter((r) => r === "primary_recovered").length, 2);
 
   // the routing-change counter is exact however large it gets (it was a double: 2^53 + 1 === 2^53)
-  const big = new Map([[`${PRIMARY}\n${BACKUP}`, { active: 1, epoch: 2 ** 53 }]]);
+  const big = new Map([[failoverHealthKey(1, [PRIMARY, BACKUP]), { active: 1, epoch: 2 ** 53 }]]);
   const fo = client(network((host, body) => nodeReply(body)), { health: big, now: () => 0 });
   await fo.eth_blockNumber(); // starts the background check of the primary
   await tick();
@@ -538,7 +551,7 @@ test("review r2 liveness: a stale serving endpoint makes the NEXT scan ask every
   // prefer the freshest verified head: a primary that answers but is far behind does not take the scan back
   let lag = 500;
   const lagging = network((host, body) => nodeReply(body, host === "primary" ? { number: 1_000 - lag, hash: hashOf("eth-old") } : { number: 1_000 }));
-  const h3 = new Map([[`${PRIMARY}\n${BACKUP}`, { active: 1, compare: true }]]);
+  const h3 = new Map([[failoverHealthKey(1, [PRIMARY, BACKUP]), { active: 1, compare: true }]]);
   const viaBackup = await scanOnePool(client(lagging, { health: h3 }));
   assert.deepEqual([viaBackup.blockNumber, [...h3.values()][0].active], ["1000", 1]);
   lag = 1; // within one block the configured order decides
@@ -637,9 +650,6 @@ test("review r2 P1-A: the runner's ETH/USD read is bound to the configured chain
     KEEPER_AVANTIS_ORACLE_QUOTES_JSON: JSON.stringify({ "ETH/USD": { priceUsdWad: String(3_400n * WAD), publishTimeS: NOW_S - 3, priceUpdateData: ["0xabcd"] } }),
   };
   const takes = [{ clipper: SKY_CLIP, auctionId: 1n, amt: 1n, max: 1n, who: KEEPER, data: "0x", minProfitDaiWad: 3n * WAD }];
-  const chainlink = (body, usd) => (body.params[0].data === "0x313ce567"
-    ? jsonReply(body, `0x${w(8)}`)
-    : jsonReply(body, `0x${[1, usd * 10 ** 8, NOW_S - 1, NOW_S - 1, 1].map(w).join("")}`));
 
   /** One runner cycle on clients the runner builds itself (global fetch). The primary is a Base node quoting ETH at $1. */
   async function run(ethereumFallback) {
@@ -647,11 +657,11 @@ test("review r2 P1-A: the runner's ETH/USD read is bound to the configured chain
     const net = network((host, body) => {
       const to = body.params?.[0]?.to;
       if (host === "base") {
-        return nodeReply(body, { ...baseNode, call: () => (to === BASE_FEED ? jsonError(body, -32001, "Base oracle unavailable")
-          : to === BASE_GAS_PRICE_ORACLE ? jsonReply(body, `0x${w(10n ** 15n)}`) : to === TRADING && body.method === "eth_call" ? jsonReply(body, "0x") : null) });
+        return nodeReply(body, { ...baseNode, feed: { address: BASE_FEED, fail: true }, call: () => (to === BASE_GAS_PRICE_ORACLE ? jsonReply(body, `0x${w(10n ** 15n)}`)
+          : to === TRADING && body.method === "eth_call" ? jsonReply(body, "0x") : null) });
       }
       const wrongChain = host === "primary" || !ethereumFallback;
-      return nodeReply(body, { ...(wrongChain ? baseNode : {}), call: () => (to === FEED ? chainlink(body, wrongChain ? 1 : 3_000) : null) });
+      return nodeReply(body, { ...(wrongChain ? baseNode : {}), feed: { address: FEED, usd: wrongChain ? 1 : 3_000 } });
     });
     const config = loadRunnerConfig(env, { stateDir });
     config.o1LatencyDir = null;
@@ -681,14 +691,15 @@ test("review r2 P1-A: the runner's ETH/USD read is bound to the configured chain
   const good = await run(true);
   assert.equal(good.status.ethUsdOracle.ethereum.priceUsdWad, String(3_000n * WAD));
   assert.deepEqual([good.status.keepers.curve_pegkeeper_v2.status, good.status.keepers.curve_pegkeeper_v2.ready], ["ok", 1]);
-  assert.deepEqual([good.status.keepers.avantis_base.ready, good.status.keepers.avantis_base.opportunities[0].skipReason], [0, "GAS_AND_L1_FEE_EXCEED_PAYOUT"], "at $3,000 the L1 fee exceeds the payout (at $1 it would not)");
+  // review r3: the Base feed is unreadable and Avantis does NOT borrow the Ethereum reading (another chain's block)
+  assert.deepEqual([good.status.keepers.avantis_base.status, good.status.keepers.avantis_base.reason, good.status.keepers.avantis_base.ready], ["idle_fail_closed", "ETH_USD_ORACLE_READ_FAILED", 0]);
   assert.deepEqual(good.observed, [{ ethPriceUsdWad: 3_000n * WAD, take: WAD / 1_000n, noPlanReason: null }], "the Sky take is worth 0.001 ETH (3 DAI at $3,000), not 3 ETH");
   assert.deepEqual(good.net.reads("primary"), [], "the feed on the Base node was never called");
   assert.equal(good.events.filter((e) => e.event === "eth_rpc_failover" && /^CHAIN_ID_MISMATCH/.test(e.reason)).length, 1);
 
   // No Ethereum endpoint at all: no price, so every decision that needs one fails closed, armed boundary included.
   const none = await run(false);
-  assert.deepEqual(none.status.ethUsdOracle.ethereum, { ok: false, reason: "ORACLE_READ_FAILED", source: "CHAINLINK_L1", priceUsdWad: null, ageS: null });
+  assert.deepEqual(none.status.ethUsdOracle.ethereum, { ok: false, reason: "ORACLE_READ_FAILED", source: "CHAINLINK_L1", priceUsdWad: null, ageS: null, blockNumber: null, blockHash: null });
   assert.deepEqual([none.status.keepers.curve_pegkeeper_v2.status, none.status.keepers.curve_pegkeeper_v2.reason], ["idle_fail_closed", "ETH_USD_ORACLE_READ_FAILED"]);
   assert.deepEqual([none.status.keepers.avantis_base.status, none.status.keepers.avantis_base.ready], ["idle_fail_closed", 0]);
   assert.equal(none.status.totalReady, 0);
@@ -696,7 +707,7 @@ test("review r2 P1-A: the runner's ETH/USD read is bound to the configured chain
   assert.deepEqual(none.net.reads("primary").concat(none.net.reads("backup")), [], "no feed, pool or simulation was read on a wrong-chain endpoint");
 
   // an injected client built without its chain cannot read the feed either (the read is refused, not checked afterwards)
-  const net = network((_host, body) => nodeReply(body, { call: () => chainlink(body, 3_000) }));
+  const net = network((_host, body) => nodeReply(body, { feed: { address: FEED, usd: 3_000 } }));
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-w68-r2-runner-"));
   try {
     const config = loadRunnerConfig(env, { stateDir });

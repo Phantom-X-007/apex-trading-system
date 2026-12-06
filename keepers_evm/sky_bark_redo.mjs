@@ -36,6 +36,7 @@ import {
   mulDivDown,
   mulDivUp,
   normalizeAddress,
+  assertPriceOnScanBlock,
   openScan,
   padAddress,
   padBytes32,
@@ -597,6 +598,7 @@ export async function scanSkyBarkRedo({
   vaults = [],    // [{ ilk: "ETH-A" | bytes32, urn: address }]
   auctions = [],  // [{ ilk: "ETH-A", clipper: address, auctionId: bigint | number }]
   ethPriceUsdWad,
+  ethPriceBlockHash = null, // the block ethPriceUsdWad was read at: must be this scan's block (keeper_runner always passes it)
   stablePriceUsdWad = WAD,
   expectedChainId = 1n,
   nowS = null, // null: the rpc client's own clock decides whether the head is fresh
@@ -617,6 +619,7 @@ export async function scanSkyBarkRedo({
   // is CHAIN_ID_MISMATCH whatever else is wrong: a malformed block, a bad address below). Every multicall and
   // simulation below goes through `scan`: that endpoint only, pinned to that head's hash, never `latest`.
   const scan = await openScan(rpc, { expectedChainId, nowS, maxHeadAgeS: maxBlockAgeS });
+  assertPriceOnScanBlock(scan, ethPriceBlockHash);
   const block = scan.block;
   const baseFeeWei = block.baseFeePerGas;
   const mcOpts = multicallAddress ? { multicallAddress } : {};

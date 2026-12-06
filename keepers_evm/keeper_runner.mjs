@@ -33,10 +33,12 @@ import {
   atomicWriteJson,
   createKeeperBreaker,
   decodeAddressAt,
+  decodeAggregate3,
   decodeUint256At,
   errText,
   isValidAddress,
   makeFailoverEvmRpc,
+  openScan,
   parseDecimalToBigInt,
   redactUrl,
 } from "./evm_rpc.mjs";
@@ -142,34 +144,59 @@ export const DEFAULT_ETH_USD_MAX_AGE_S = 3_900; // 3,600 s heartbeat + 300 s gra
 const SEL_LATEST_ROUND_DATA = "0xfeaf968c";
 const SEL_DECIMALS = "0x313ce567";
 
+/** Head freshness (s, against the cycle clock) of the scan an ETH/USD read is pinned to: the scanners' own default. */
+export const DEFAULT_SCAN_MAX_HEAD_AGE_S = 30;
+
 /**
- * Read a Chainlink AggregatorV3 ETH/USD price (read-only eth_call) as 1e18 WAD. Fails closed (`ok: false`) on a
- * non-positive answer, an incomplete round (`answeredInRound < roundId`), a future or stale `updatedAt`, or any
- * RPC / decode failure. Never throws.
+ * Read a Chainlink AggregatorV3 ETH/USD price as 1e18 WAD INSIDE `scan` (an `openScan` scan): latestRoundData() and
+ * decimals() are one Multicall3 batch at the scan's block hash, so the price comes from the same endpoint and the same
+ * block as the state the scanners price with it; on a scan of this module's clients the batch also attests chain id,
+ * block number and parent hash in-batch. Freshness is measured against THAT BLOCK's timestamp (`ageS`), and the block
+ * itself must be fresh by the scan's clock (a lagging endpoint's consistent-but-old pair is refused).
+ *
+ * Fails closed (`ok: false`, never throws) on: no scan / no feed (ORACLE_UNCONFIGURED), a scan without a pinned head
+ * (ORACLE_UNPINNED), an invalid `maxAgeS` (ORACLE_MAX_AGE_INVALID), a head that is stale, in the future or unclocked
+ * (ORACLE_HEAD_<reason>), a failed or unattested read (ORACLE_READ_FAILED / ORACLE_UNATTESTED), a zero or negative
+ * answer (ORACLE_NON_POSITIVE_ANSWER), an incomplete round, a missing (zero) `updatedAt` (ORACLE_MISSING_TIMESTAMP), an
+ * `updatedAt` after the block (ORACLE_FUTURE_TIMESTAMP) or older than `maxAgeS` before it (ORACLE_STALE).
  */
-export async function readChainlinkEthUsd(rpc, { feed, nowS, maxAgeS = DEFAULT_ETH_USD_MAX_AGE_S, blockTag = "latest" } = {}) {
+export async function readChainlinkEthUsd(scan, { feed, maxAgeS = DEFAULT_ETH_USD_MAX_AGE_S, requireAttested = true } = {}) {
+  const fail = (reason, extra = {}) => ({ ok: false, reason, priceUsdWad: null, ...extra });
   try {
-    if (!rpc || typeof rpc.eth_call !== "function" || !feed) return { ok: false, reason: "ORACLE_UNCONFIGURED", priceUsdWad: null };
-    const [rd, dec] = await Promise.all([
-      rpc.eth_call({ to: feed, data: SEL_LATEST_ROUND_DATA }, blockTag),
-      rpc.eth_call({ to: feed, data: SEL_DECIMALS }, blockTag),
+    if (!scan || typeof scan.multicall3 !== "function" || !isValidAddress(feed)) return fail("ORACLE_UNCONFIGURED");
+    const block = scan.block;
+    if (!scan.blockTag || !block || typeof block.timestamp !== "bigint" || typeof block.number !== "bigint" || typeof block.hash !== "string") {
+      return fail("ORACLE_UNPINNED");
+    }
+    const maxAge = Number(maxAgeS);
+    if (!Number.isSafeInteger(maxAge) || maxAge <= 0) return fail("ORACLE_MAX_AGE_INVALID");
+    const pinned = { blockHash: block.hash, blockNumber: block.number.toString(), blockTimestamp: Number(block.timestamp), headAgeS: scan.headAgeS ?? null };
+    if (scan.staleReason) return fail(`ORACLE_HEAD_${scan.staleReason}`, pinned);
+    if (!Number.isFinite(scan.headAgeS)) return fail("ORACLE_HEAD_AGE_UNKNOWN", pinned);
+    if (requireAttested && scan.attests !== true) return fail("ORACLE_UNATTESTED", pinned);
+    const [rd, dec] = await scan.multicall3([
+      { target: feed, allowFailure: true, callData: SEL_LATEST_ROUND_DATA },
+      { target: feed, allowFailure: true, callData: SEL_DECIMALS },
     ]);
-    if (typeof rd !== "string" || rd.length < 2 + 64 * 5) return { ok: false, reason: "ORACLE_DECODE_FAILED", priceUsdWad: null };
-    const roundId = decodeUint256At(rd, 0);
-    const answerRaw = decodeUint256At(rd, 1);
-    const updatedAt = decodeUint256At(rd, 3);
-    const answeredInRound = decodeUint256At(rd, 4);
-    const decimals = decodeUint256At(dec, 0);
-    if (answerRaw === 0n || answerRaw >= 1n << 255n) return { ok: false, reason: "ORACLE_NON_POSITIVE_ANSWER", priceUsdWad: null };
-    if (decimals > 36n) return { ok: false, reason: "ORACLE_DECODE_FAILED", priceUsdWad: null };
-    if (answeredInRound < roundId) return { ok: false, reason: "ORACLE_INCOMPLETE_ROUND", priceUsdWad: null };
-    const now = BigInt(Math.floor(Number(nowS)));
-    if (updatedAt > now + 60n) return { ok: false, reason: "ORACLE_FUTURE_TIMESTAMP", priceUsdWad: null };
-    if (now - updatedAt > BigInt(maxAgeS)) return { ok: false, reason: "ORACLE_STALE", priceUsdWad: null, ageS: Number(now - updatedAt) };
+    if (!rd?.success || !dec?.success) return fail("ORACLE_READ_FAILED", pinned);
+    if (requireAttested && scan.attested !== true) return fail("ORACLE_UNATTESTED", pinned);
+    if (typeof rd.returnData !== "string" || rd.returnData.length < 2 + 64 * 5) return fail("ORACLE_DECODE_FAILED", pinned);
+    const roundId = decodeUint256At(rd.returnData, 0);
+    const answerRaw = decodeUint256At(rd.returnData, 1);
+    const updatedAt = decodeUint256At(rd.returnData, 3);
+    const answeredInRound = decodeUint256At(rd.returnData, 4);
+    const decimals = decodeUint256At(dec.returnData, 0);
+    if (answerRaw === 0n || answerRaw >= 1n << 255n) return fail("ORACLE_NON_POSITIVE_ANSWER", pinned);
+    if (decimals > 36n) return fail("ORACLE_DECODE_FAILED", pinned);
+    if (answeredInRound < roundId) return fail("ORACLE_INCOMPLETE_ROUND", pinned);
+    if (updatedAt === 0n) return fail("ORACLE_MISSING_TIMESTAMP", pinned);
+    if (updatedAt > block.timestamp) return fail("ORACLE_FUTURE_TIMESTAMP", pinned);
+    const ageS = block.timestamp - updatedAt;
+    if (ageS > BigInt(maxAge)) return fail("ORACLE_STALE", { ...pinned, ageS: Number(ageS) });
     const priceUsdWad = decimals <= 18n ? answerRaw * 10n ** (18n - decimals) : answerRaw / 10n ** (decimals - 18n);
-    return { ok: true, reason: null, priceUsdWad, updatedAt, ageS: Number(now - updatedAt), feed };
-  } catch (err) {
-    return { ok: false, reason: "ORACLE_READ_FAILED", priceUsdWad: null };
+    return { ok: true, reason: null, priceUsdWad, updatedAt, ageS: Number(ageS), feed, ...pinned };
+  } catch {
+    return fail("ORACLE_READ_FAILED");
   }
 }
 
@@ -771,6 +798,23 @@ async function skyCycleAuctions({ rpc, sky, events, now }) {
  * the configured Spotter drops the plan. The signer's call policy still decides: (Multicall3, aggregate3) must be an
  * owner KEEPER_ALLOWED_CALLS_JSON row, else the session refuses it (CALL_NOT_ALLOWLISTED). Other plans are unchanged.
  */
+/**
+ * Return check of a poke+bark plan (Multicall3.aggregate3 [poke, bark]): exactly two results, both succeeded, the poke
+ * returned nothing and the bark returned one word, a non-zero auction id (an address without code returns nothing).
+ */
+function pokeBarkReturn(ret) {
+  let res;
+  try {
+    res = decodeAggregate3(ret, { maxResults: 2 });
+  } catch {
+    return "NO_AGGREGATE3_RETURN";
+  }
+  if (res.length !== 2 || !res[0].success || !res[1].success) return "POKE_BARK_RESULT_SHAPE";
+  if (res[0].returnData !== "0x") return "UNEXPECTED_POKE_RETURN_DATA";
+  if (!/^0x[0-9a-fA-F]{64}$/.test(res[1].returnData)) return "NO_AUCTION_ID";
+  return BigInt(res[1].returnData) > 0n ? null : "ZERO_AUCTION_ID";
+}
+
 export function applySkyPokeBark({ plans = [], keepers, spotterAddress, multicallAddress = MULTICALL3_ADDRESS }) {
   const spotter = isValidAddress(spotterAddress) ? spotterAddress.toLowerCase() : null;
   const needs = new Map();
@@ -786,7 +830,7 @@ export function applySkyPokeBark({ plans = [], keepers, spotterAddress, multical
     } else if (!spotter || String(o.spotterAddress).toLowerCase() !== spotter) {
       skipped.push({ id: p.id, reason: "POKE_TARGET_NOT_CONFIGURED_SPOTTER" });
     } else {
-      out.push({ ...p, to: multicallAddress.toLowerCase(), data: encodeSkyPokeBark({ spotter, dog: p.to, ilk: o.ilkBytes32, barkData: p.data }), pokeSpotter: spotter, barkTarget: p.to });
+      out.push({ ...p, to: multicallAddress.toLowerCase(), data: encodeSkyPokeBark({ spotter, dog: p.to, ilk: o.ilkBytes32, barkData: p.data }), pokeSpotter: spotter, barkTarget: p.to, checkReturn: pokeBarkReturn });
     }
   }
   return { plans: out, skipped };
@@ -901,26 +945,59 @@ export async function runKeeperCycle({
           })
         : null);
 
-    // Wave 58: live ETH/USD per cycle (never a static $3,000). Ethereum keepers use the L1 feed; Avantis uses the
-    // Base feed (falling back to the L1 reading). Unreadable / stale -> those keepers fail closed this cycle.
+    // Wave 58: live ETH/USD per cycle (never a static $3,000). Review r3: ONE scan per chain per cycle (one endpoint,
+    // one block hash, its chain id verified in the same round trip as its head). The ETH/USD read is a batch OF that
+    // scan (attested in-batch), its age is measured against that block's timestamp, and the scanners of that chain
+    // read and simulate on that same scan: a price never comes from another endpoint, block or chain than the state it
+    // prices. Ethereum keepers use the L1 feed, Avantis the Base feed (no L1 fallback: another chain's block).
+    // Unreadable / stale -> those keepers fail closed this cycle.
     const nowS = Math.floor(now() / 1000);
-    let ethOracle = { ok: false, reason: "NO_ETH_RPC", priceUsdWad: null };
-    if (config.ethPriceUsdWad !== null && config.ethPriceUsdWad !== undefined && config.ethPriceUsdWad > 0n) {
+    const openCycleScan = (rpc, chainId) => {
+      if (!rpc) return null;
+      // an injected client of this module must be bound to this chain (one built without its chain is never used)
+      const p = "expectedChainId" in rpc && (rpc.expectedChainId === null || BigInt(rpc.expectedChainId) !== BigInt(chainId))
+        ? Promise.reject(new Error(`RPC_CHAIN_UNBOUND: the injected client is bound to chain ${rpc.expectedChainId ?? "none"}, this scan is for chain ${chainId}`))
+        : openScan(rpc, { expectedChainId: chainId, nowS, maxHeadAgeS: DEFAULT_SCAN_MAX_HEAD_AGE_S, requireBaseFee: false });
+      p.catch(() => {}); // awaited by the oracle read and by every scan task of the chain
+      return p;
+    };
+    const ethScanP = openCycleScan(resolvedEthRpc, ETH_L1_CHAIN_ID);
+    const baseScanP = openCycleScan(resolvedBaseRpc, BASE_CHAIN_ID);
+    const settledScan = async (p) => {
+      if (!p) return null;
+      try {
+        return await p;
+      } catch {
+        return null;
+      }
+    };
+    const staticPrice = config.ethPriceUsdWad !== null && config.ethPriceUsdWad !== undefined && config.ethPriceUsdWad > 0n;
+    const readCycleOracle = async (scanP, feed, source, noRpcReason) => {
+      if (!scanP) return { ok: false, reason: noRpcReason, priceUsdWad: null };
+      const scan = await settledScan(scanP);
+      if (!scan) return { ok: false, reason: "ORACLE_READ_FAILED", priceUsdWad: null, source };
+      return { ...(await readChainlinkEthUsd(scan, { feed, maxAgeS: config.ethUsdMaxAgeS })), source };
+    };
+    let ethOracle;
+    let baseOracle;
+    if (staticPrice) {
       ethOracle = { ok: true, reason: null, priceUsdWad: config.ethPriceUsdWad, source: "STATIC_OVERRIDE" };
-    } else if (resolvedEthRpc) {
-      ethOracle = { ...(await readChainlinkEthUsd(resolvedEthRpc, { feed: config.ethUsdFeed, nowS, maxAgeS: config.ethUsdMaxAgeS })), source: "CHAINLINK_L1" };
+      baseOracle = ethOracle;
+    } else {
+      [ethOracle, baseOracle] = await Promise.all([
+        readCycleOracle(ethScanP, config.ethUsdFeed, "CHAINLINK_L1", "NO_ETH_RPC"),
+        readCycleOracle(baseScanP, config.baseEthUsdFeed, "CHAINLINK_BASE", "NO_BASE_RPC"),
+      ]);
     }
-    let baseOracle = ethOracle;
-    if (resolvedBaseRpc && !(ethOracle.ok && ethOracle.source === "STATIC_OVERRIDE")) {
-      const b = await readChainlinkEthUsd(resolvedBaseRpc, { feed: config.baseEthUsdFeed, nowS, maxAgeS: config.ethUsdMaxAgeS });
-      baseOracle = b.ok ? { ...b, source: "CHAINLINK_BASE" } : ethOracle;
-    }
+    // the block a scanner must be on for the price to apply (null: an operator's static override, not a read)
+    const ethPriceBlockHash = ethOracle.ok && !staticPrice ? ethOracle.blockHash : null;
+    const basePriceBlockHash = baseOracle.ok && !staticPrice ? baseOracle.blockHash : null;
     const ethPriceUsdWad = ethOracle.ok ? ethOracle.priceUsdWad : null;
     liveEthPriceUsdWad = ethPriceUsdWad;
     const basePriceUsdWad = baseOracle.ok ? baseOracle.priceUsdWad : null;
     ethUsdOracleSummary = {
-      ethereum: { ok: ethOracle.ok, reason: ethOracle.reason ?? null, source: ethOracle.source ?? null, priceUsdWad: ethPriceUsdWad, ageS: ethOracle.ageS ?? null },
-      base: { ok: baseOracle.ok, reason: baseOracle.reason ?? null, source: baseOracle.source ?? null, priceUsdWad: basePriceUsdWad, ageS: baseOracle.ageS ?? null },
+      ethereum: { ok: ethOracle.ok, reason: ethOracle.reason ?? null, source: ethOracle.source ?? null, priceUsdWad: ethPriceUsdWad, ageS: ethOracle.ageS ?? null, blockNumber: ethOracle.blockNumber ?? null, blockHash: ethOracle.blockHash ?? null },
+      base: { ok: baseOracle.ok, reason: baseOracle.reason ?? null, source: baseOracle.source ?? null, priceUsdWad: basePriceUsdWad, ageS: baseOracle.ageS ?? null, blockNumber: baseOracle.blockNumber ?? null, blockHash: baseOracle.blockHash ?? null },
     };
     const oracleBlocked = (oracle) => ({
       status: "idle_fail_closed",
@@ -947,10 +1024,11 @@ export async function runKeeperCycle({
       scanTasks.push({
         key: "curve_pegkeeper_v2",
         errorEvent: "pegkeeper_scan_error",
-        promise: timedScan("curve_pegkeeper_v2", () => scanPegKeepersV2({
-          rpc: resolvedEthRpc,
+        promise: timedScan("curve_pegkeeper_v2", async () => scanPegKeepersV2({
+          rpc: await ethScanP,
           pools: config.pegKeeper.pools,
           ethPriceUsdWad,
+          ethPriceBlockHash,
           keeperAddress: config.keeperAddress,
           minProfitUsdWad: config.pegKeeper.minProfitUsdWad,
           maxBaseFeeWei: config.pegKeeper.maxBaseFeeWei,
@@ -974,9 +1052,12 @@ export async function runKeeperCycle({
         key: "sky_bark_redo",
         errorEvent: "sky_scan_error",
         promise: timedScan("sky_bark_redo", async () => {
-          const disc = await skyCycleAuctions({ rpc: resolvedEthRpc, sky: config.sky, events, now });
+          const ethScan = await ethScanP;
+          const disc = await skyCycleAuctions({ rpc: ethScan, sky: config.sky, events, now });
           const res = await scanSkyBarkRedo({
-            rpc: resolvedEthRpc,
+            rpc: ethScan,
+            nowS: () => Math.floor(now() / 1000),
+            ethPriceBlockHash,
             dogAddress: config.sky.dogAddress,
             vatAddress: config.sky.vatAddress,
             spotterAddress: config.sky.spotterAddress,
@@ -1006,8 +1087,9 @@ export async function runKeeperCycle({
       scanTasks.push({
         key: "avantis_base",
         errorEvent: "avantis_scan_error",
-        promise: timedScan("avantis_base", () => scanAvantisBase({
-          rpc: resolvedBaseRpc,
+        promise: timedScan("avantis_base", async () => scanAvantisBase({
+          rpc: await baseScanP,
+          ethPriceBlockHash: basePriceBlockHash,
           tradingContract: config.avantis.tradingContract,
           keeperAddress: config.keeperAddress,
           trades: config.avantis.trades,

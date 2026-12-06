@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import * as S from "../../evm_live_signer.mjs";
 import * as E from "../../executor_v3_encoder.mjs";
 import { buildKeeperLivePlans, keeperLiveSpec, parseSkyTakes, resolveKeeperBeneficiary } from "../../keeper_live_plans.mjs";
+import { attestingFetch } from "./attested_multicall_fixture.mjs";
 import { CHAINLINK_ETH_USD_MAINNET, LIVE_BROADCAST_CAPABLE, loadRunnerConfig, main as runKeeperMain, openKeeperLive, runKeeperCycle } from "../../keeper_runner.mjs";
 import { MULTICALL3_ADDRESS, createKeeperBreaker, encodeDynamicBytes, makeEvmRpc, padBool, padUint256 } from "../../evm_rpc.mjs";
 import { GWEI, RELAY_URL, RELAY2_URL, RPC_URL, SEQUENCER_URL, armedEnv, createMockEvm, tempDir, testKey, word, writeKeyFile } from "./live_harness.mjs";
@@ -795,7 +796,7 @@ function encodeAggregate3Output(results) {
 function pegKeeperScanRpc(blockTs) {
   return makeEvmRpc("https://eth.example.invalid/v2/SCAN_SECRET_TOKEN", {
     expectedChainId: 1, // as keeper_runner builds its clients
-    fetchImpl: async (_url, init) => {
+    fetchImpl: attestingFetch(async (_url, init) => {
       const body = JSON.parse(init.body);
       const ok = (result) => ({ status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result }) });
       if (body.method === "eth_chainId") return ok("0x1");
@@ -819,7 +820,7 @@ function pegKeeperScanRpc(blockTs) {
         return ok(`0x${padUint256(50n * WAD)}`);
       }
       throw new Error(`unexpected ${body.method}`);
-    },
+    }),
   });
 }
 

@@ -27,6 +27,23 @@ export const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 export const MULTICALL3_ADDRESS = "0xcA11bde05977b3631167028862bE2a173976CA11";
 // Keccak-256("aggregate3((address,bool,bytes)[])")[0..4]
 export const MULTICALL3_AGGREGATE3_SELECTOR = "0x82ad56cb";
+// Multicall3's own views, read INSIDE every scan batch to attest which chain and block served it (see `attestBatch`).
+export const MULTICALL3_GET_CHAIN_ID_SELECTOR = "0x3408e470"; // getChainId() -> block.chainid
+export const MULTICALL3_GET_BLOCK_NUMBER_SELECTOR = "0x42cbb15c"; // getBlockNumber() -> block.number
+export const MULTICALL3_GET_LAST_BLOCK_HASH_SELECTOR = "0x27e86d6e"; // getLastBlockHash() -> blockhash(block.number - 1)
+
+/**
+ * Chains where Multicall3's `block.number` is NOT the chain's own block number. Arbitrum Nitro (One, Nova, Sepolia; Orbit
+ * chains inherit it) returns the parent chain's block number there, AND its `blockhash()` is an ArbOS pseudo-random value,
+ * not the L2 parent hash: the parent-hash attestation cannot hold, so a scan batch on these chains is refused rather than
+ * guessed. An Orbit chain missing from this list is refused anyway (its block number never matches the scan head).
+ * Every chain not listed must attest chain id, block number and parent hash.
+ */
+export const MULTICALL3_ATTESTATION_EXCEPTIONS = Object.freeze(new Map([
+  [42161n, Object.freeze({ blockNumber: "PARENT_CHAIN", parentHash: "UNRELIABLE" })],
+  [42170n, Object.freeze({ blockNumber: "PARENT_CHAIN", parentHash: "UNRELIABLE" })],
+  [421614n, Object.freeze({ blockNumber: "PARENT_CHAIN", parentHash: "UNRELIABLE" })],
+]));
 
 // Standard Solidity revert selectors
 export const ERROR_STRING_SELECTOR = "0x08c379a0"; // Error(string)
@@ -620,6 +637,12 @@ export function decodeRevertReason(hex) {
 //   3. No unbound use. A client reads only for the chain id it was built with (or the one a scan names); without one
 //      it refuses. Nothing but the opening chain-id check and head read is ever sent to an endpoint that has not
 //      reported the expected chain in this scan, and these clients never send a transaction at all.
+//   4. (review r3 of 28d9b0b3) The chain-id check and the head read are separate HTTP requests, so a load balancer may
+//      answer them from different backends. Every Multicall3 batch of a scan therefore attests ITSELF: its first three
+//      calls are Multicall3.getChainId() / getBlockNumber() / getLastBlockHash(), answered by the backend that executed
+//      the batch, and must equal the expected chain id, the scan's block number and the head's parentHash. A batch that
+//      fails is refused whole and poisons the scan (zero extra round trips: same eth_call). Arbitrum-family chains are
+//      refused (`MULTICALL3_ATTESTATION_EXCEPTIONS`). Routing memory is keyed by chain id + URL list.
 
 function transportError(message, { cause = null, network = false } = {}) {
   const err = new Error(redactUrl(message));
@@ -697,7 +720,67 @@ function scanHead(block, from) {
   if (!block || typeof block !== "object" || typeof block.number !== "bigint" || typeof block.timestamp !== "bigint" || !isValidBytes32(block.hash)) {
     throw new Error(`MALFORMED_BLOCK_RESPONSE: head block without a number, timestamp or hash from ${from}`);
   }
-  return { ...block, hash: block.hash.toLowerCase() };
+  if (block.parentHash != null && !isValidBytes32(block.parentHash)) {
+    throw new Error(`MALFORMED_BLOCK_RESPONSE: head block parentHash is not 32 bytes from ${from}`);
+  }
+  return { ...block, hash: block.hash.toLowerCase(), ...(block.parentHash != null ? { parentHash: block.parentHash.toLowerCase() } : {}) };
+}
+
+function attestationError(detail, from) {
+  const err = new Error(`MULTICALL_ATTESTATION_FAILED: ${detail} (batch from ${from} refused as a whole)`);
+  err.attestationFailed = true;
+  return err;
+}
+
+/**
+ * The three attestation reads prepended to a scan batch (`multicall` is the contract the batch is sent to: the reads
+ * are its own views). Refuses, before anything is sent, a chain whose Multicall3 cannot attest the parent hash or a
+ * head without a parent hash: such a batch could not be told apart from one served by another chain or block.
+ */
+function attestationCalls(chainId, block, multicall) {
+  const semantics = MULTICALL3_ATTESTATION_EXCEPTIONS.get(chainId);
+  if (semantics?.parentHash === "UNRELIABLE") {
+    throw refusal("MULTICALL_ATTESTATION_UNSUPPORTED", `chain ${chainId}: Multicall3 blockhash() is not the chain's parent hash, so a scan batch cannot be attested`);
+  }
+  if (!isValidBytes32(block.parentHash)) {
+    throw refusal("MULTICALL_ATTESTATION_UNSUPPORTED", `scan head ${block.number} has no parentHash to attest against`);
+  }
+  return [
+    { target: multicall, allowFailure: false, callData: MULTICALL3_GET_CHAIN_ID_SELECTOR },
+    { target: multicall, allowFailure: false, callData: MULTICALL3_GET_BLOCK_NUMBER_SELECTOR },
+    { target: multicall, allowFailure: false, callData: MULTICALL3_GET_LAST_BLOCK_HASH_SELECTOR },
+  ];
+}
+
+/**
+ * Check the attestation results of one batch: the chain id, block number and parent hash the batch was EXECUTED at must
+ * be the scan's (chain id from configuration, block number and parent hash from the head the scan pinned). The block
+ * number is skipped only on an allowlisted chain (`MULTICALL3_ATTESTATION_EXCEPTIONS`). Throws on any mismatch.
+ */
+function attestBatch(results, { chainId, block, from }) {
+  const [rChain, rNumber, rParent] = results;
+  if (!rChain?.success || !rNumber?.success || !rParent?.success) throw attestationError("an attestation read failed", from);
+  let chain;
+  let number;
+  let parent;
+  try {
+    chain = decodeUint256At(rChain.returnData, 0);
+    number = decodeUint256At(rNumber.returnData, 0);
+    parent = decodeBytes32At(rParent.returnData, 0).toLowerCase();
+  } catch (err) {
+    throw attestationError(`malformed attestation (${errText(err, 80)})`, from);
+  }
+  if (chain !== chainId) {
+    const err = attestationError(`batch executed on chain ${chain}, scan expects chain ${chainId}`, from);
+    err.chainMismatch = true;
+    throw err;
+  }
+  if (MULTICALL3_ATTESTATION_EXCEPTIONS.get(chainId)?.blockNumber !== "PARENT_CHAIN" && number !== block.number) {
+    throw attestationError(`batch executed at block ${number}, scan head is block ${block.number}`, from);
+  }
+  if (parent !== block.parentHash) {
+    throw attestationError(`batch executed on parent ${parent}, scan head's parent is ${block.parentHash}`, from);
+  }
 }
 
 /** Typed eth_* helpers over one `call(method, params)` function (no routing, no verification). */
@@ -890,7 +973,7 @@ function isExecutionError(err) {
 
 function isEndpointFault(err) {
   if (!err || err.refused) return false;
-  if (err.transport) return true;
+  if (err.transport || err.attestationFailed) return true;
   if (err.rpcError) return !isExecutionError(err);
   return /^(MALFORMED_|MULTICALL3_LENGTH_MISMATCH)/.test(String(err.message));
 }
@@ -900,22 +983,45 @@ function isEndpointFault(err) {
  * read is pinned to the head's hash; a caller may name no other block. `eth_chainId` / `eth_blockNumber` /
  * `eth_getBlockByNumber("latest")` are answered from the verified head; `eth_gasPrice` cannot be pinned and is refused.
  */
-function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError = null, onStaleHead = null }) {
+function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError = null, onStaleHead = null, attest = false }) {
   const blockTag = blockHashTag(block.hash);
   const pin = (tag, what) => {
     if (tag == null || tag === "latest" || tag === blockTag) return blockTag;
     if (typeof tag === "object" && String(tag.blockHash).toLowerCase() === blockTag.blockHash) return blockTag;
     throw refusal("SCAN_PIN_VIOLATION", `${what} at a block other than this scan's head ${blockTag.blockHash}`);
   };
+  // A failed attestation poisons the scan: nothing more is read through it (the next scan starts on another endpoint).
+  let attestFailure = null;
+  let attested = false;
   const read = (fn) => {
     let p;
     try {
+      if (attestFailure) throw refusal("SCAN_ATTESTATION_FAILED", `an earlier batch of this scan failed its attestation: ${errText(attestFailure, 160)}`);
       p = Promise.resolve(fn());
     } catch (err) {
       p = Promise.reject(err);
     }
     if (onReadError) p.catch(onReadError);
     return p;
+  };
+  /**
+   * A Multicall3 batch of an attested scan carries its own attestation as its first three calls (`getChainId`,
+   * `getBlockNumber`, `getLastBlockHash`): the same eth_call, so the same backend and execution context answer them as
+   * the data, at zero extra round trips. A batch whose attestation fails is refused whole; the caller sees only its own
+   * results, in its own order.
+   */
+  const attestedMulticall = async (calls, opts, at) => {
+    const target = normalizeAddress(opts.multicallAddress ?? MULTICALL3_ADDRESS, "multicall3");
+    const head = attestationCalls(chainId, block, target);
+    const res = await reader.multicall3([...head, ...calls], { ...opts, blockTag: at });
+    try {
+      attestBatch(res.slice(0, head.length), { chainId, block, from: endpoint });
+    } catch (err) {
+      attestFailure ??= err;
+      throw err;
+    }
+    attested = true;
+    return res.slice(head.length);
   };
   return {
     chainId,
@@ -924,6 +1030,11 @@ function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError =
     endpoint,
     redacted: endpoint,
     nowS,
+    attests: attest,
+    /** true once a batch of this scan passed its in-batch attestation */
+    get attested() {
+      return attested;
+    },
     reportStaleHead: () => onStaleHead?.(),
     eth_chainId: async () => chainId,
     verifyChainId: async (expected) => {
@@ -952,6 +1063,7 @@ function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError =
     },
     multicall3: async (calls, opts = {}) => {
       const at = pin(opts.blockTag, "multicall3");
+      if (attest && Array.isArray(calls) && calls.length > 0) return read(() => attestedMulticall(calls, opts, at));
       return read(() => reader.multicall3(calls, { ...opts, blockTag: at }));
     },
     call: async (method, params = []) => {
@@ -989,7 +1101,8 @@ export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS 
     scan = await rpc.beginScan({ expectedChainId: want });
   } else {
     const [, head] = await allInOrder([rpc.verifyChainId(want), rpc.eth_getBlockByNumber("latest", false)]);
-    scan = makeScan(rpc, { chainId: want, block: scanHead(head, rpc.redacted ?? "rpc"), endpoint: rpc.redacted ?? "rpc" });
+    // a scan handed in as `rpc` keeps its own clock (and its reads keep its pin and attestation: they go through it)
+    scan = makeScan(rpc, { chainId: want, block: scanHead(head, rpc.redacted ?? "rpc"), endpoint: rpc.redacted ?? "rpc", nowS: rpc.nowS ?? null });
   }
   if (requireBaseFee && typeof scan.block.baseFeePerGas !== "bigint") {
     throw new Error(`HEAD_BASE_FEE_MISSING: head block ${scan.block.number} from ${scan.endpoint} has no baseFeePerGas (eth_gasPrice is not read: it cannot be pinned to the scan block)`);
@@ -1008,8 +1121,30 @@ export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS 
   return Object.assign(scan, { clockS, headAgeS, staleReason });
 }
 
-/** URL list -> routing memory (see `makeFailoverEvmRpc`), kept for the process lifetime. It holds no trust. */
+/**
+ * A price read on-chain (`priceBlockHash`: the block of the scan it was read in) applies only to state of the SAME block:
+ * a scanner handed a price from another scan refuses the whole scan. null = not an on-chain read (an operator's static
+ * override, or a direct caller that prices nothing on-chain), nothing to compare.
+ */
+export function assertPriceOnScanBlock(scan, priceBlockHash, label = "ETH/USD") {
+  if (priceBlockHash == null) return;
+  const want = isValidBytes32(priceBlockHash) ? priceBlockHash.toLowerCase() : null;
+  if (want === null || want !== String(scan?.block?.hash ?? "").toLowerCase()) {
+    throw refusal("PRICE_BLOCK_MISMATCH", `${label} was read at block ${redactUrl(String(priceBlockHash)).slice(0, 66)}, this scan is pinned to ${scan?.block?.hash}`);
+  }
+}
+
+/**
+ * (chain id, URL list) -> routing memory (see `makeFailoverEvmRpc`), kept for the process lifetime. It holds no trust.
+ * Keyed by the chain id too: clients of two chains over the same URL list never share which endpoint is active, dead or
+ * on the wrong chain (what is "wrong" depends on the chain asked for).
+ */
 const FAILOVER_HEALTH = new Map();
+
+/** The routing-memory key of a client: its chain id and its URL list. */
+export function failoverHealthKey(expectedChainId, urls) {
+  return `chain:${expectedChainId == null ? "unbound" : BigInt(expectedChainId).toString()}\n${urls.join("\n")}`;
+}
 
 /** A verified endpoint this many blocks behind the freshest verified head is still preferred by configured order. */
 const PREFERRED_MAX_LAG_BLOCKS = 1n;
@@ -1046,8 +1181,8 @@ function routingState(health, key, count) {
  * check + head), reads issued while that step still has a read in flight share it, and the next read after it went
  * idle opens a new step. So a direct read costs two round trips and is pinned like any other.
  *
- * Routing memory (`health`, shared by every client built over the same URL list; keeper_runner builds a fresh client
- * each cycle). An endpoint that fails, hangs, reports another chain or refuses a pinned read is not chosen for
+ * Routing memory (`health`, shared by every client built for the same chain id over the same URL list; keeper_runner
+ * builds a fresh client each cycle). An endpoint that fails, hangs, reports another chain or refuses a pinned read is not chosen for
  * `primaryRetryMs` while another endpoint verifies; an endpoint ahead of the active one in the list is re-checked in
  * the background with one `eth_chainId` every `primaryRetryMs`. When the serving endpoint's head was stale or its scan
  * failed, the NEXT scan asks every endpoint at once and takes the freshest verified head (configured order wins
@@ -1079,7 +1214,7 @@ export function makeFailoverEvmRpc(
   const redactedOf = (idx) => full[idx].redacted ?? redactUrl(list[idx]);
   const readers = full.map((ep, idx) => attachEvmHelpers({ call: (method, params) => ep.call(method, params), redacted: redactedOf(idx) }));
   const expected = expectedChainId == null ? null : BigInt(expectedChainId);
-  const state = routingState(health, list.join("\n"), list.length);
+  const state = routingState(health, failoverHealthKey(expected, list), list.length);
   const eps = state.endpoints;
   const everyIdx = eps.map((_, idx) => idx);
 
@@ -1220,6 +1355,7 @@ export function makeFailoverEvmRpc(
       chainId: want,
       block: chosen.block,
       endpoint: redactedOf(idx),
+      attest: true, // every Multicall3 batch of the scan attests its own chain id, block number and parent hash
       nowS: () => Math.floor(now() / 1000),
       // a read of this scan failed or was refused: nothing moves now; the next scan starts on another endpoint.
       // (An answer that arrives after routing already changed says nothing about the current route.)

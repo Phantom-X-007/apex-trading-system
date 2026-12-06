@@ -86,6 +86,7 @@ import {
   solveKeeperPgaNashTipWei,
   validateWsUrl,
 } from "../../keeper_runner.mjs";
+import { attestingFetch } from "./attested_multicall_fixture.mjs";
 
 // Helper to ABI-encode Multicall3 aggregate3 output `((bool,bytes)[])` in tests
 function encodeAggregate3Output(results) {
@@ -120,15 +121,16 @@ function chainlinkReply(tx, { updatedAtS, answer = 3_000_00000000n, decimals = 8
 
 const HEAD_HASH = `0x${"ab".repeat(32)}`; // every fixture head block: a scan is pinned to its hash
 
+// review r3: every fixture here is one honest node per URL; it answers a scan batch's in-batch attestation itself
 function makeJsonFetchMock(handler) {
-  return async (url, init) => {
+  return attestingFetch(async (url, init) => {
     const body = JSON.parse(init.body);
     const out = await handler(url, body);
     if (out instanceof Error) throw out;
     const status = out.status ?? 200;
     const text = typeof out.text === "string" ? out.text : JSON.stringify(out.json ?? { jsonrpc: "2.0", id: body.id, result: out.result });
     return { status, text: async () => text };
-  };
+  });
 }
 
 // =============================================================================
