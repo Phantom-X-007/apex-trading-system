@@ -135,8 +135,11 @@ export function createDepegProductionSizing({ routes, rpcByChain, nativeUsdFor, 
   const chainOk = new Map();
   const rpcChainOk = (chainName, chainId, rpc) => {
     if (Number.isSafeInteger(rpc.chainId)) return Promise.resolve(rpc.chainId === chainId);
+    // only a confirmed match is cached: a failed or mismatched answer refuses this cycle and is asked again next cycle
     if (!chainOk.has(chainName)) {
-      chainOk.set(chainName, Promise.resolve().then(() => rpc.call("eth_chainId", [])).then((h) => Number(quantityToBig(h, "eth_chainId")) === chainId, () => false));
+      const p = Promise.resolve().then(() => rpc.call("eth_chainId", [])).then((h) => Number(quantityToBig(h, "eth_chainId")) === chainId, () => false);
+      chainOk.set(chainName, p);
+      p.then((ok) => { if (!ok) chainOk.delete(chainName); });
     }
     return chainOk.get(chainName);
   };
