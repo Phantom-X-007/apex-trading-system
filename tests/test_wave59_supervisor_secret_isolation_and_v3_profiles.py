@@ -991,9 +991,10 @@ def test_compose_documents_the_v3_profiles_with_the_master_switch_pinned() -> No
     c = doc["services"]["fleet-supervisor"]
     env = c["environment"]
     assert env["APEX_FLEET_LIVE_ARMED"] == "0" and env["APEX_FLEET_PROFILE"] == "${APEX_FLEET_PROFILE:-}"
+    assert env["APEX_UNIVERSAL_FLEET_MASTER_ARMED"] == "0"
     armed = {k for k in env if "ARMED" in k}
-    assert len(armed) == 14 and "APEX_FELIX_LIVE_ARMED" not in armed                  # the Wave 49 / 58 contract: 11 bots + v3 + Atom + master
-    assert all(env[k] == "${%s:-0}" % k for k in armed - {"APEX_FLEET_LIVE_ARMED"})
+    assert len(armed) == 15 and "APEX_FELIX_LIVE_ARMED" not in armed
+    assert all(env[k] == "${%s:-0}" % k for k in armed - {"APEX_FLEET_LIVE_ARMED", "APEX_UNIVERSAL_FLEET_MASTER_ARMED"})
     assert not [k for k in env if re.search(r"KEY|SECRET|TOKEN|PASSWORD|MNEMONIC|SEED", k, re.I)]
     assert env["APEX_ATOM_AUCTION_WS_URL"] == "${APEX_ATOM_AUCTION_WS_URL:-}" and env["APEX_ATOM_BID_URL"] == "${APEX_ATOM_BID_URL:-}"
     lines = text.splitlines()
@@ -1027,8 +1028,8 @@ def test_this_change_set_is_pure_lane_b() -> None:
     res = LG.evaluate_paths(CHANGED, pr_labels=["lane-b"], require_lane_b_label=True)
     assert res["ok"] is True and res["verdict"] == "PASS_LANE_B" and res["lane_a_files"] == []
     assert LG.evaluate_paths(CHANGED, pr_labels=[], require_lane_b_label=True)["verdict"] == "FAIL_MISSING_LANE_B_LABEL"
-    mixed = LG.evaluate_paths([*CHANGED, "deploy/test/fleet_supervisor.test.mjs"], pr_labels=["lane-b"], require_lane_b_label=True)
-    assert mixed["verdict"] == "FAIL_MIXED_A+B"                                         # deploy/test/ is Lane A: never edited here
+    mixed = LG.evaluate_paths([*CHANGED, "deploy/test/soak_all_bots.test.mjs"], pr_labels=["lane-b"], require_lane_b_label=True)
+    assert mixed["verdict"] == "FAIL_MIXED_A+B"
     sealed = (ROOT / "mev_bot" / "verify_launch_lock.mjs").read_text(encoding="utf-8").split("export const SEALED_FILES = [", 1)[1].split("];", 1)[0]
     assert not set(CHANGED) & set(re.findall(r'"([^"]+)"', sealed))                    # none of the 18 sealed launch files
 

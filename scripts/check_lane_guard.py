@@ -73,6 +73,7 @@ LANE_B_EXACT: frozenset[str] = frozenset({
     "deploy/caddy_apex_terminal.Caddyfile",
     "APEX Mainnet.bat",
     "deploy/fleet_supervisor.mjs",     # armed gas-floor watchdog & GLOBAL_HALT supervisor for live MEV fleet
+    "deploy/test/fleet_supervisor.test.mjs",  # Fast Gate asserts the production systemd supervisor contract
     "deploy/multichain_route_cache_engine.mjs",  # top-level import of 5 Stage 1 live-signing runners
     "deploy/multiregion_vps_orchestrator.mjs",   # dynamic import() of deploy/fleet_supervisor.mjs
     # The lane guard, global pytest hooks, and the tests that ARE the gates cannot be weakened in a Lane A PR

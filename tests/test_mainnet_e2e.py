@@ -325,7 +325,7 @@ def test_h3_the_old_shared_host_name_or_none_may_not_arm_or_run(world, monkeypat
     spec = importlib.util.spec_from_file_location("mainnet_start_h3", Path(__file__).resolve().parents[1] / "deploy" / "mainnet_start.py")
     guard = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(guard)
-    assert "APEX_HOST_ID" in guard.step({}, "apex-server", pd.Timestamp("2026-11-18", tz="UTC"))
+    assert "APEX_HOST_ID" in guard.step({}, "apex-server", pd.Timestamp("2026-11-18", tz="UTC"))[0]
 
 
 def test_h3_stops_carry_the_machine_and_a_sync_or_cancel_touches_only_this_machines_and_legacy_ones(world):
@@ -690,7 +690,7 @@ def test_r4_an_unnamed_container_may_not_run(world, monkeypatch, tmp_path):
     spec = importlib.util.spec_from_file_location("mainnet_start_r4", Path(__file__).resolve().parents[1] / "deploy" / "mainnet_start.py")
     guard = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(guard)
-    assert "set APEX_HOST_ID" in guard.step({}, "a1b2c3d4e5f6", pd.Timestamp("2026-11-18", tz="UTC"))
+    assert "set APEX_HOST_ID" in guard.step({}, "a1b2c3d4e5f6", pd.Timestamp("2026-11-18", tz="UTC"))[0]
     out = M.one_pass(env={"HL_MAINNET_ADDRESS": ADDR}, post=lambda *a, **k: pytest.fail("read"))
     assert out["status"] == "off" and "set APEX_HOST_ID" in out["reason"]
 

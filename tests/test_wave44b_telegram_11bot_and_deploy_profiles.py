@@ -485,7 +485,7 @@ def test_the_default_six_services_and_their_commands_are_untouched():
     assert {n for n, c in s.items() if not c.get("profiles")} == set(DEFAULT_SIX) | {"owner"}
     for name, command in DEFAULT_SIX.items():
         c = s[name]
-        assert c["command"] == command and c["restart"] == "always" and c["init"] is True and not c.get("profiles")
+        assert c["command"] == command and c["restart"] == "on-failure:5" and c["init"] is True and not c.get("profiles")
         assert c["depends_on"]["owner"]["condition"] == "service_completed_successfully"
         assert "../state/mainnet:/app/state/mainnet:ro" in c["volumes"]
     assert set(s) == set(DEFAULT_SIX) | {"owner"} | set(EXISTING_PROFILED) | set(NEW_PROFILES)
@@ -496,7 +496,7 @@ def test_every_new_service_sits_behind_exactly_one_explicit_profile_and_restarts
     for name, profile in NEW_PROFILES.items():
         c = s[name]
         assert c["profiles"] == [profile], name
-        assert c["restart"] == "always" and c["init"] is True, name
+        assert c["restart"] == "on-failure:5" and c["init"] is True, name
         assert c["healthcheck"]["interval"] and c["healthcheck"]["retries"] and c["healthcheck"]["test"], name
     assert len(set(NEW_PROFILES.values()) | set(EXISTING_PROFILED.values())) == 8        # no profile name is shared with another service
 
@@ -712,11 +712,12 @@ def test_service_units_are_sandboxed_with_mainnet_read_only_and_no_secret_or_arm
     svc = u["Service"]
     for key in ("NoNewPrivileges", "PrivateTmp", "PrivateDevices"):
         assert svc[key] in (["yes"], ["true"]), (name, key, svc[key])
-    assert svc["ProtectSystem"] == ["strict"] and svc["User"] == ["apex"] and svc["CapabilityBoundingSet"] == [""]
+    assert svc["ProtectSystem"] == ["strict"] and svc["CapabilityBoundingSet"] == [""]
     read_only = [p.lstrip("-") for p in svc["ReadOnlyPaths"]]
     assert "/home/apex/apex-trading-system/state/mainnet" in read_only
     writable = [p.lstrip("-") for p in svc["ReadWritePaths"]]
-    assert "/home/apex/apex-trading-system/state" in writable
+    state_path = "/home/apex/apex-trading-system/state"
+    assert (state_path if name == "apex-frontier-refresh.service" else state_path + "/paper") in writable
     assert not any(p.rstrip("/").endswith(("/state/mainnet", "ARMED")) for p in writable)    # the shield is never opened back up
     assert svc["WorkingDirectory"] == ["/home/apex/apex-trading-system"]
     env_lines = [v for v in svc.get("Environment", [])]

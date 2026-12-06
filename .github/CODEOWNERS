@@ -49,6 +49,7 @@
 # Wave 58 Stage 1 live-signing bot folders (keypair/EOA/V3/Jito signers), the armed fleet supervisor and the
 # deploy/ modules those processes import; hypercore_evm_arb/ and pga_gas_optimizer/ stay Lane A (non-signing)
 /deploy/fleet_supervisor.mjs                    @Phantom-X-007
+/deploy/test/fleet_supervisor.test.mjs          @Phantom-X-007
 /deploy/multichain_route_cache_engine.mjs       @Phantom-X-007
 /deploy/multiregion_vps_orchestrator.mjs        @Phantom-X-007
 /sui_mev_bot/                                   @Phantom-X-007
