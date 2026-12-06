@@ -190,6 +190,31 @@ export function assertDepegRouteTokens(route, { executor, tokenAllowlist = null 
 }
 
 /**
+ * W69: a FLASH_STEPS route whose flash kind is UNIV4 borrows through Uniswap V4 PoolManager.unlock (0 bp, any token the
+ * PoolManager holds): executeUniV4Unlock with [take(loanToken, executor, amount), ...route steps, sync(loanToken),
+ * settle() paying exactly `amount`]. Its tokens are the route's own (the loan token is already allowlist-checked); the
+ * flash provider is the PoolManager. Every other route is returned unchanged.
+ */
+export function depegBindableRoute(route, planAmount) {
+  if (route?.path !== "FLASH_STEPS" || String(route.flash?.kind ?? "").toUpperCase() !== "UNIV4") return route;
+  const amount = route.flash.amount === "FROM_PLAN" ? planAmount : route.flash.amount;
+  const pm = route.flash.provider;
+  const cur = route.flash.loanToken;
+  const { flash: _flash, ...rest } = route;
+  return {
+    ...rest,
+    path: "UNIV4_UNLOCK",
+    poolManager: pm,
+    steps: [
+      { kind: "v4Take", poolManager: pm, currency: cur, to: "$EXECUTOR", amount },
+      ...route.steps,
+      { kind: "v4Sync", poolManager: pm, currency: cur },
+      { kind: "v4Settle", poolManager: pm, currency: cur, amountIn: amount },
+    ],
+  };
+}
+
+/**
  * P2-2: the route is atomic AND binds for real: its chain has an armed V3 executor, every token it touches is on the
  * allowlist (assertDepegRouteTokens), a FROM_PLAN flash has a positive `flashUsdMicroToRaw` scale, and bindV3Route
  * encodes it (sentinel flash amount 1). A broken route stays on the full solvency gate instead of being reported as
@@ -207,7 +232,7 @@ export function isBindableAtomicDepegRoute(route, { executorByChain, nativeUsdMi
       if (!route.flashUsdMicroToRaw || BigInt(route.flashUsdMicroToRaw) <= 0n) return false;
       amount = 1n;
     }
-    bindV3Route(route, { executor, overrides: { amount }, nativeUsdMicro: resolveNativeUsd(nativeUsdMicro, chainId) });
+    bindV3Route(depegBindableRoute(route, amount), { executor, overrides: { amount }, nativeUsdMicro: resolveNativeUsd(nativeUsdMicro, chainId) });
     return true;
   } catch {
     return false;
@@ -250,7 +275,7 @@ export function buildDepegLivePlans({ plans: scanPlans = [], acceptedIds = new S
         amount = usd * scale;
       }
       const chainNativeUsd = resolveNativeUsd(nativeUsdMicro, routeChainId);
-      const { chainId, binding, expectedProfitWei } = bindV3Route(route, { executor, overrides: { amount }, nativeUsdMicro: chainNativeUsd });
+      const { chainId, binding, expectedProfitWei } = bindV3Route(depegBindableRoute(route, amount), { executor, overrides: { amount }, nativeUsdMicro: chainNativeUsd });
       const scannerUsd = typeof p.grossProfitUsdMicro === "bigint"
         ? p.grossProfitUsdMicro
         : typeof p.netProfitUsdMicro === "bigint" ? p.netProfitUsdMicro : null;
