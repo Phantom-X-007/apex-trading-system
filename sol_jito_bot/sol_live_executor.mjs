@@ -31,22 +31,44 @@ import path from "node:path";
 import { createBlockhashLeaderCache } from "./blockhash_leader_cache.mjs";
 import { decodeAddressLookupTableAccount } from "./alt_shredstream_adapter.mjs";
 import { checkJupiterV6SwapInstruction } from "./quote_parity_and_canary.mjs";
-import { errText, isBlockedProtocol, redactUrl } from "./sol_rpc_safety.mjs";
+import {
+  DEFAULT_MAX_SLOT_LAG,
+  DRIFT_PROGRAM_ID,
+  LiveArmViolationError,
+  SOL_MAX_TX_COMPUTE_UNITS,
+  checkSlotFreshness,
+  errText,
+  isBlockedProtocol,
+  redactUrl,
+} from "./sol_rpc_safety.mjs";
+import { KAMINO_U64_MAX } from "./lending_liq_scanner.mjs";
+import { DRIFT_DSOL_MINT, isDriftLst } from "./live_pool_snapshot_writer.mjs";
+import { TRIANGULAR_KIND, TRIANGULAR_TOKEN_MINTS } from "./live_opportunity_producer.mjs";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   JITO_TIP_ACCOUNTS,
+  JUPITER_V6_PROGRAM_ID,
+  SIGNATURE_BYTES,
+  SOLANA_MAX_COMPUTE_UNITS,
+  SOLANA_MAX_TX_BYTES,
   SPL_TOKEN_PROGRAM_ID,
+  SWAP_PROGRAM_IDS,
   SYSTEM_PROGRAM_ID,
   TOKEN_PROGRAM_IDS,
   WSOL_MINT,
   assertFlashArbProfitFloor,
+  assertNoDrift,
   base58Encode,
+  compileV0Message,
   composeFlashArbInstructions,
   getAssociatedTokenAddress,
+  instructionToJson,
   isValidPubkey,
   klendFlashFeeSfToBpsCeil,
   loadSolanaKeypair,
   normalizeInstruction,
+  serializeV0Message,
+  validateAtomicLayout,
 } from "./sol_live_tx_signer.mjs";
 import {
   BROADCASTER_SCHEMA,
@@ -72,11 +94,16 @@ import {
 
 export const SOL_LIVE_SCHEMA = "apex.sol_jito_bot.live_runtime.v1";
 export const SOL_ARMED_KEY = "SOL_JITO_LIVE_ARMED";
+export const SOL_LIVE_TRIANGULAR_KEY = "SOL_JITO_LIVE_TRIANGULAR";
 export const BASE_SIGNATURE_FEE_LAMPORTS = 5_000n;
 export const DEFAULT_LIVE_COMPUTE_UNIT_LIMIT = 600_000n;
+export const DEFAULT_TRIANGULAR_COMPUTE_UNIT_LIMIT = 900_000n;
 export const DEFAULT_LIVE_SLIPPAGE_BPS = 30n;
 export const KAMINO_MAIN_MARKET = "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF";
 export const ALLOWED_KLEND_MARKETS = Object.freeze(new Set([KAMINO_MAIN_MARKET]));
+export const ALLOWED_TRIANGULAR_VENUES = Object.freeze(
+  new Set(["orca_whirlpool", "raydium_clmm", "meteora_dlmm", "sanctum_infinity", "sanctum_reserve"]),
+);
 
 // SOLJITO-4: confirmed realized PnL risk ledger + durable loss-halt latch defaults
 export const RISK_LEDGER_SCHEMA = "apex.sol_jito.live_risk_ledger.v1";
@@ -101,7 +128,33 @@ const JUPITER_VENUE_LABELS = Object.freeze({
   raydium_clmm: "Raydium CLMM",
   meteora_dlmm: "Meteora DLMM",
 });
+const TRIANGULAR_JUPITER_DEX_LABELS = Object.freeze({
+  orca_whirlpool: "Whirlpool",
+  raydium_clmm: "Raydium CLMM",
+  meteora_dlmm: "Meteora DLMM",
+  sanctum_infinity: "Sanctum Infinity",
+  sanctum_reserve: "Sanctum",
+});
 const MAX_RESPONSE_CHARS = 2_000_000;
+
+/** Hard Line 5: true when `value` identifies Drift or Drift's dSOL by program ID, mint, or label. */
+export function isDriftOrDsol(value) {
+  if (value === null || value === undefined) return false;
+  const s = String(value).trim();
+  if (!s) return false;
+  return s === DRIFT_PROGRAM_ID || s === DRIFT_DSOL_MINT || isDriftLst(s) || isBlockedProtocol(s);
+}
+
+/** Strict 0/1 feature flag reader for `SOL_JITO_LIVE_TRIANGULAR` (unset / "0" -> false; "1" -> true; anything else throws). */
+export function readLiveTriangularFlag(env = process.env) {
+  if (env == null || typeof env !== "object") {
+    throw new LiveArmViolationError(`Environment object missing; cannot read ${SOL_LIVE_TRIANGULAR_KEY}`);
+  }
+  const raw = env[SOL_LIVE_TRIANGULAR_KEY];
+  if (raw === undefined || raw === "0") return false;
+  if (raw === "1") return true;
+  throw new LiveArmViolationError(`${SOL_LIVE_TRIANGULAR_KEY} must be "0" (default) or "1"; refusing an ambiguous value`);
+}
 
 function big(value, label, { min = 0n } = {}) {
   let out;
@@ -163,9 +216,12 @@ export function createJupiterSwapClient({ baseUrl, apiKey = null, fetchImpl = gl
   }
 
   function assertNoDriftInQuote(q) {
+    if (isDriftOrDsol(q?.inputMint) || isDriftOrDsol(q?.outputMint)) {
+      throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL mint in a Jupiter quote");
+    }
     for (const leg of Array.isArray(q?.routePlan) ? q.routePlan : []) {
       for (const v of [leg?.swapInfo?.ammKey, leg?.swapInfo?.label, leg?.swapInfo?.inputMint, leg?.swapInfo?.outputMint]) {
-        if (isBlockedProtocol(v)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift in a Jupiter route leg");
+        if (isDriftOrDsol(v)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL in a Jupiter route leg");
       }
     }
   }
@@ -173,6 +229,9 @@ export function createJupiterSwapClient({ baseUrl, apiKey = null, fetchImpl = gl
   return {
     redactedBase: redactUrl(base),
     async quote({ inputMint, outputMint, amount, slippageBps, dexes = null, excludeDexes = null, maxAccounts = null }) {
+      if (isDriftOrDsol(inputMint) || isDriftOrDsol(outputMint)) {
+        throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL mint refused before Jupiter quote");
+      }
       if (!isValidPubkey(inputMint) || !isValidPubkey(outputMint)) throw new RangeError("quote mints must be base58 public keys");
       const amt = big(amount, "amount", { min: 1n });
       const slip = big(slippageBps, "slippageBps");
@@ -189,12 +248,13 @@ export function createJupiterSwapClient({ baseUrl, apiKey = null, fetchImpl = gl
       if (excludeDexes) params.set("excludeDexes", excludeDexes);
       if (maxAccounts) params.set("maxAccounts", String(maxAccounts));
       const q = await request("GET", `${base}/quote?${params}`);
-      if (!q || q.inputMint !== inputMint || q.outputMint !== outputMint || (q.swapMode && q.swapMode !== "ExactIn")) {
+      if (!q || typeof q !== "object") throw new LiveExecutionRefusal("QUOTE_MISMATCH", "Jupiter quote malformed");
+      assertNoDriftInQuote(q);
+      if (q.inputMint !== inputMint || q.outputMint !== outputMint || (q.swapMode && q.swapMode !== "ExactIn")) {
         throw new LiveExecutionRefusal("QUOTE_MISMATCH", "Jupiter quote does not echo the request");
       }
       if (!Array.isArray(q.routePlan) || q.routePlan.length === 0) throw new LiveExecutionRefusal("QUOTE_MALFORMED", "routePlan missing");
       if (q.platformFee && Number(q.platformFee.feeBps ?? 0) !== 0) throw new LiveExecutionRefusal("QUOTE_PLATFORM_FEE", "platform fee must be 0");
-      assertNoDriftInQuote(q);
       const inAmount = big(q.inAmount, "quote.inAmount", { min: 1n });
       if (inAmount !== amt) throw new LiveExecutionRefusal("QUOTE_MISMATCH", "quote inAmount differs from the request");
       return {
@@ -206,7 +266,9 @@ export function createJupiterSwapClient({ baseUrl, apiKey = null, fetchImpl = gl
       };
     },
     async swapInstructions({ quote, userPublicKey, wrapAndUnwrapSol, useSharedAccounts = null }) {
+      if (isDriftOrDsol(userPublicKey)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL userPublicKey");
       if (!isValidPubkey(userPublicKey)) throw new RangeError("userPublicKey must be a base58 public key");
+      assertNoDriftInQuote(quote?.quoteResponse);
       const r = await request("POST", `${base}/swap-instructions`, {
         quoteResponse: quote.quoteResponse,
         userPublicKey,
@@ -222,13 +284,20 @@ export function createJupiterSwapClient({ baseUrl, apiKey = null, fetchImpl = gl
       const check = checkJupiterV6SwapInstruction(r.swapInstruction, quote.quoteResponse, quote.slippageBps, { requireSingleLeg: false });
       if (!check.ok) throw new LiveExecutionRefusal(check.reason === "BLOCKED_PROTOCOL_DRIFT" ? "BLOCKED_PROTOCOL_DRIFT" : "SWAP_INSTRUCTION_REJECTED", check.code);
       const alts = Array.isArray(r.addressLookupTableAddresses) ? r.addressLookupTableAddresses : [];
-      if (!alts.every((a) => typeof a === "string" && isValidPubkey(a) && !isBlockedProtocol(a))) {
-        throw new LiveExecutionRefusal("SWAP_INSTRUCTIONS_ALT_INVALID", "lookup table addresses must be clean public keys");
+      for (const a of alts) {
+        if (isDriftOrDsol(a)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL in lookup table addresses");
+        if (typeof a !== "string" || !isValidPubkey(a)) {
+          throw new LiveExecutionRefusal("SWAP_INSTRUCTIONS_ALT_INVALID", "lookup table addresses must be clean public keys");
+        }
       }
+      const setupInstructions = (Array.isArray(r.setupInstructions) ? r.setupInstructions : []).map((ix, i) => normalizeInstruction(ix, `jupiter.setup[${i}]`));
+      const swapInstruction = normalizeInstruction(r.swapInstruction, "jupiter.swapInstruction");
+      const cleanupInstructions = r.cleanupInstruction ? [normalizeInstruction(r.cleanupInstruction, "jupiter.cleanup")] : [];
+      assertNoDrift({ instructions: [...setupInstructions, swapInstruction, ...cleanupInstructions] });
       return {
-        setupInstructions: (Array.isArray(r.setupInstructions) ? r.setupInstructions : []).map((ix, i) => normalizeInstruction(ix, `jupiter.setup[${i}]`)),
-        swapInstruction: normalizeInstruction(r.swapInstruction, "jupiter.swapInstruction"),
-        cleanupInstructions: r.cleanupInstruction ? [normalizeInstruction(r.cleanupInstruction, "jupiter.cleanup")] : [],
+        setupInstructions,
+        swapInstruction,
+        cleanupInstructions,
         addressLookupTableAddresses: alts,
         payloadGuard: check.payloadGuard,
       };
@@ -242,8 +311,8 @@ export async function fetchLookupTables(rpc, keys) {
   if (!unique.length) return [];
   if (unique.length > 32) throw new LiveExecutionRefusal("TOO_MANY_LOOKUP_TABLES");
   for (const k of unique) {
+    if (isDriftOrDsol(k)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL lookup table key");
     if (!isValidPubkey(k)) throw new LiveExecutionRefusal("ALT_KEY_INVALID");
-    if (isBlockedProtocol(k)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift lookup table key");
   }
   const res = await rpc.getMultipleAccounts(unique, { encoding: "base64", commitment: "confirmed" });
   const values = res?.value;
@@ -255,6 +324,9 @@ export async function fetchLookupTables(rpc, keys) {
     const decoded = decodeAddressLookupTableAccount(typeof raw === "string" ? raw : null, { owner: String(acct.owner ?? "") });
     if (!decoded.ok) throw new LiveExecutionRefusal(decoded.reason === "ALT_CONTAINS_DRIFT" ? "BLOCKED_PROTOCOL_DRIFT" : decoded.reason);
     if (!decoded.active) throw new LiveExecutionRefusal("ALT_DEACTIVATED", key.slice(0, 8));
+    if (decoded.addresses.some((a) => isDriftOrDsol(a))) {
+      throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL address in ALT ${key.slice(0, 8)}`);
+    }
     return { key, addresses: decoded.addresses };
   });
 }
@@ -323,8 +395,17 @@ function payerToken(snap, payer) {
 }
 
 /** Exact flash-arb net-balance guard over the simulated post-state (R-222, SOLJITO-3, SOLJITO-8). */
-export function flashArbNetBalanceGuard({ payer, wsolAta, minProfitLamports }) {
+export function flashArbNetBalanceGuard({
+  payer,
+  wsolAta,
+  minProfitLamports,
+  enforcePayerSolDrop = false,
+  maxBaseTxFeeLamports = null,
+}) {
   const floor = big(minProfitLamports, "minProfitLamports", { min: 1n });
+  const maxBaseFee = maxBaseTxFeeLamports !== null && maxBaseTxFeeLamports !== undefined
+    ? big(maxBaseTxFeeLamports, "maxBaseTxFeeLamports")
+    : null;
   return ({ addresses, pre, post, signed, plan, sim = null, preStateSlot = null, simSlot = null }) => {
     const effPreSlot = preStateSlot ?? sim?.preStateSlot ?? null;
     const effSimSlot = simSlot ?? sim?.simSlot ?? null;
@@ -339,6 +420,7 @@ export function flashArbNetBalanceGuard({ payer, wsolAta, minProfitLamports }) {
     const unwatched = writableAccountsOf(plan.instructions).find((k) => !addresses.includes(k));
     if (unwatched) return { ok: false, reason: `GUARD_WRITABLE_UNWATCHED (${unwatched.slice(0, 8)})` };
     const nonWsolResiduals = [];
+    let newPayerTokenRentLamports = 0n;
     for (let i = 0; i < addresses.length; i += 1) {
       const a = payerToken(pre[i], payer);
       const b = payerToken(post[i], payer);
@@ -360,6 +442,9 @@ export function flashArbNetBalanceGuard({ payer, wsolAta, minProfitLamports }) {
         if (b.readUInt32LE(72) !== 0 || b.readUInt32LE(129) !== 0) {
           return { ok: false, reason: `PAYER_TOKEN_AUTHORITY_CHANGED (${id})` };
         }
+        if (pre[i] === null && typeof post[i]?.lamports === "bigint") {
+          newPayerTokenRentLamports += post[i].lamports;
+        }
         const postAmt = b.readBigUInt64LE(64);
         if (addresses[i] !== wsolAta && postAmt > 0n) {
           nonWsolResiduals.push({ account: addresses[i], mint: base58Encode(b.subarray(0, 32)), residualUnits: postAmt.toString() });
@@ -373,6 +458,18 @@ export function flashArbNetBalanceGuard({ payer, wsolAta, minProfitLamports }) {
     const fee = BASE_SIGNATURE_FEE_LAMPORTS + signed.analysis.priorityFeeLamports;
     const net = lamportsDelta + wsolDelta;
     const summary = { lamportsDelta: lamportsDelta.toString(), wsolDelta: wsolDelta.toString(), feeLamports: fee.toString(), netLamports: net.toString() };
+    if (enforcePayerSolDrop || maxBaseFee !== null) {
+      const tip = signed?.analysis?.tipLamports;
+      if (typeof tip !== "bigint") return { ok: false, reason: "GUARD_TIP_MISSING", summary, nonWsolResiduals };
+      const payerSolDrop = pre[iPayer].lamports - post[iPayer].lamports;
+      const allowedDrop = tip + (maxBaseFee ?? fee) + newPayerTokenRentLamports;
+      if (payerSolDrop > allowedDrop) {
+        return { ok: false, reason: `PAYER_SOL_DROP_EXCEEDED (${payerSolDrop} > ${allowedDrop})`, summary, nonWsolResiduals };
+      }
+      if (wsolDelta < floor) {
+        return { ok: false, reason: `WSOL_BELOW_MIN_PROFIT (${wsolDelta} < ${floor})`, summary, nonWsolResiduals };
+      }
+    }
     if (net < floor) return { ok: false, reason: `NET_BELOW_MIN_PROFIT (${net} < ${floor})`, summary, nonWsolResiduals };
     return { ok: true, reason: "OK", summary, nonWsolResiduals };
   };
@@ -591,16 +688,861 @@ function candidateId(c) {
   return String(c?.obligationId ?? c?.opportunityId ?? c?.routeId ?? "").slice(0, 96);
 }
 
+function resolveTriangularMint(symbolOrMint, explicitMint = null) {
+  if (isDriftOrDsol(symbolOrMint) || isDriftOrDsol(explicitMint)) {
+    return { ok: false, code: "BLOCKED_PROTOCOL_DRIFT", detail: "Drift / dSOL blocked (Hard Line 5)" };
+  }
+  const hasExplicit = explicitMint !== undefined && explicitMint !== null && String(explicitMint).trim() !== "";
+  if (hasExplicit) {
+    const m = String(explicitMint).trim();
+    if (!isValidPubkey(m)) return { ok: false, code: "TRIANGULAR_MINT_INVALID", detail: "invalid explicit mint pubkey" };
+    if (symbolOrMint !== undefined && symbolOrMint !== null) {
+      const sym = String(symbolOrMint).trim();
+      if (Object.hasOwn(TRIANGULAR_TOKEN_MINTS, sym) && TRIANGULAR_TOKEN_MINTS[sym] !== m) {
+        return { ok: false, code: "TRIANGULAR_MINT_MISMATCH", detail: `token ${sym} does not match mint` };
+      }
+    }
+    return { ok: true, mint: m };
+  }
+  const s = String(symbolOrMint ?? "").trim();
+  if (Object.hasOwn(TRIANGULAR_TOKEN_MINTS, s)) return { ok: true, mint: TRIANGULAR_TOKEN_MINTS[s] };
+  if (isValidPubkey(s)) return { ok: true, mint: s };
+  return { ok: false, code: "TRIANGULAR_MINT_INVALID", detail: `unknown triangular token ${s.slice(0, 24)}` };
+}
+
+/**
+ * Pure fail-closed validator for a 3-hop triangular KLend flash-arb opportunity (`WSOL -> mintA -> mintB -> WSOL`).
+ * Runs BEFORE any RPC or Jupiter call: verifies exact 3-leg closed cycle, distinct pools, allowlisted venues,
+ * Hard Line 5 (zero Drift / dSOL), exact BigInt borrow bounds, CU <= 1,400,000, and slot freshness within `maxSlotLag`.
+ */
+export function validateTriangularOpportunity(opportunity, { currentSlot = null, maxSlotLag = DEFAULT_MAX_SLOT_LAG } = {}) {
+  const fail = (code, detail = "") => ({ ok: false, code, detail });
+  if (!opportunity || typeof opportunity !== "object") return fail("TRIANGULAR_OPPORTUNITY_INVALID", "opportunity must be an object");
+  for (const v of [
+    opportunity.protocol,
+    opportunity.dexVenue,
+    opportunity.swapVenue,
+    opportunity.flashProvider,
+    opportunity.programId,
+    opportunity.lstSymbol,
+    opportunity.lstMint,
+    opportunity.kaminoReserve?.lendingMarket,
+    opportunity.kaminoReserve?.address,
+  ]) {
+    if (isDriftOrDsol(v)) return fail("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL blocked in triangular opportunity");
+  }
+  if (opportunity.kind !== TRIANGULAR_KIND) {
+    return fail("TRIANGULAR_KIND_INVALID", `expected ${TRIANGULAR_KIND}`);
+  }
+  if (opportunity.flashProvider !== undefined && opportunity.flashProvider !== null && String(opportunity.flashProvider).toLowerCase() !== "klend") {
+    return fail("EXECUTION_FLASH_PROVIDER_UNVERIFIED", "3-hop flash arb requires klend");
+  }
+  let borrowLamports;
+  try {
+    borrowLamports = big(
+      opportunity.borrowLamports ?? opportunity.borrowSolLamports ?? opportunity.producer?.exact?.borrowLamports,
+      "borrowLamports",
+      { min: 1n },
+    );
+    if (borrowLamports > KAMINO_U64_MAX) return fail("TRIANGULAR_BORROW_INVALID", "borrowLamports exceeds KAMINO_U64_MAX");
+  } catch (err) {
+    return fail("TRIANGULAR_BORROW_INVALID", errText(err, 120));
+  }
+  const rawRoute = opportunity.route ?? opportunity.legs;
+  if (!Array.isArray(rawRoute) || rawRoute.length !== 3) {
+    return fail("TRIANGULAR_ROUTE_INVALID", "triangular route must have exactly 3 ordered legs");
+  }
+  if (opportunity.tokens !== undefined && opportunity.tokens !== null) {
+    if (!Array.isArray(opportunity.tokens) || opportunity.tokens.length !== 4) {
+      return fail("TRIANGULAR_TOKENS_INVALID", "triangular tokens must have 4 entries [WSOL, A, B, WSOL]");
+    }
+    for (const tok of opportunity.tokens) {
+      if (isDriftOrDsol(tok)) return fail("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL token blocked");
+    }
+  }
+  const legs = [];
+  const pools = new Set();
+  for (let i = 0; i < 3; i += 1) {
+    const leg = rawRoute[i];
+    if (!leg || typeof leg !== "object") return fail("TRIANGULAR_LEG_INVALID", `leg[${i}] must be an object`);
+    for (const v of [leg.tokenIn, leg.tokenOut, leg.inputMint, leg.outputMint, leg.venue, leg.pool, leg.programId, leg.edgeType]) {
+      if (isDriftOrDsol(v)) return fail("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL blocked in leg[${i}]`);
+    }
+    const inRes = resolveTriangularMint(leg.tokenIn, leg.inputMint);
+    if (!inRes.ok) return fail(inRes.code, `leg[${i}].in: ${inRes.detail}`);
+    const outRes = resolveTriangularMint(leg.tokenOut, leg.outputMint);
+    if (!outRes.ok) return fail(outRes.code, `leg[${i}].out: ${outRes.detail}`);
+    const venue = String(leg.venue ?? "").trim().toLowerCase();
+    if (!ALLOWED_TRIANGULAR_VENUES.has(venue)) {
+      return fail("TRIANGULAR_VENUE_UNVERIFIED", `leg[${i}] venue ${venue.slice(0, 32)} is not allowlisted`);
+    }
+    const pool = String(leg.pool ?? "").trim();
+    if (!pool) return fail("TRIANGULAR_POOL_INVALID", `leg[${i}] pool is required`);
+    const isSanctum = venue === "sanctum_infinity" || venue === "sanctum_reserve";
+    if (!isSanctum && !isValidPubkey(pool)) {
+      return fail("TRIANGULAR_POOL_INVALID", `leg[${i}] DEX pool must be a valid base58 pubkey`);
+    }
+    if (pools.has(pool)) return fail("SAME_POOL_SELF_LOOP", `leg[${i}] reuses pool ${pool.slice(0, 12)}`);
+    pools.add(pool);
+    if (leg.slot === undefined || leg.slot === null || leg.slot === "") {
+      return fail("TRIANGULAR_SLOT_MISSING", `leg[${i}].slot is required`);
+    }
+    let slot;
+    let legCu = null;
+    let minAmountOut = null;
+    let amountIn = null;
+    let amountOut = null;
+    try {
+      slot = big(leg.slot, `leg[${i}].slot`, { min: 1n });
+      if (leg.computeUnits !== undefined && leg.computeUnits !== null) {
+        legCu = big(leg.computeUnits, `leg[${i}].computeUnits`, { min: 1n });
+        if (legCu > SOL_MAX_TX_COMPUTE_UNITS) return fail("CU_LIMIT_EXCEEDED", `leg[${i}] CU ${legCu} > ${SOL_MAX_TX_COMPUTE_UNITS}`);
+      }
+      if (leg.minAmountOut !== undefined && leg.minAmountOut !== null) {
+        minAmountOut = big(leg.minAmountOut, `leg[${i}].minAmountOut`, { min: 1n });
+        if (minAmountOut > KAMINO_U64_MAX) return fail("TRIANGULAR_LEG_INVALID", `leg[${i}].minAmountOut exceeds u64`);
+      }
+      if (leg.amountIn !== undefined && leg.amountIn !== null) {
+        amountIn = big(leg.amountIn, `leg[${i}].amountIn`, { min: 1n });
+        if (amountIn > KAMINO_U64_MAX) return fail("TRIANGULAR_LEG_INVALID", `leg[${i}].amountIn exceeds u64`);
+      }
+      if (leg.amountOut !== undefined && leg.amountOut !== null) {
+        amountOut = big(leg.amountOut, `leg[${i}].amountOut`, { min: 1n });
+        if (amountOut > KAMINO_U64_MAX) return fail("TRIANGULAR_LEG_INVALID", `leg[${i}].amountOut exceeds u64`);
+      }
+    } catch (err) {
+      return fail("TRIANGULAR_LEG_INVALID", errText(err, 120));
+    }
+    legs.push({
+      hop: i + 1,
+      tokenIn: String(leg.tokenIn ?? inRes.mint),
+      tokenOut: String(leg.tokenOut ?? outRes.mint),
+      inputMint: inRes.mint,
+      outputMint: outRes.mint,
+      venue,
+      edgeType: String(leg.edgeType ?? (isSanctum ? (i === 0 ? "sanctum_mint" : "sanctum_unstake") : "dex")),
+      pool,
+      slot,
+      computeUnits: legCu,
+      amountIn,
+      amountOut,
+      minAmountOut,
+    });
+  }
+  const mintA = legs[0].outputMint;
+  const mintB = legs[1].outputMint;
+  if (
+    legs[0].inputMint !== WSOL_MINT ||
+    legs[1].inputMint !== mintA ||
+    legs[2].inputMint !== mintB ||
+    legs[2].outputMint !== WSOL_MINT ||
+    mintA === WSOL_MINT ||
+    mintB === WSOL_MINT ||
+    mintA === mintB
+  ) {
+    return fail("TRIANGULAR_CYCLE_NOT_CLOSED", "route must form a closed 3-hop cycle WSOL -> mintA -> mintB -> WSOL with distinct mints");
+  }
+  const expectedMints = [WSOL_MINT, mintA, mintB, WSOL_MINT];
+  if (Array.isArray(opportunity.tokens)) {
+    for (let i = 0; i < 4; i += 1) {
+      const tokRes = resolveTriangularMint(opportunity.tokens[i]);
+      if (!tokRes.ok || tokRes.mint !== expectedMints[i]) {
+        return fail("TRIANGULAR_TOKENS_MISMATCH", `tokens[${i}] does not match route mint`);
+      }
+    }
+  }
+  let oppCu = null;
+  try {
+    if (opportunity.computeUnits !== undefined && opportunity.computeUnits !== null) {
+      oppCu = big(opportunity.computeUnits, "opportunity.computeUnits", { min: 1n });
+    }
+  } catch (err) {
+    return fail("TRIANGULAR_CU_INVALID", errText(err, 120));
+  }
+  const sumLegCu = legs.every((l) => l.computeUnits !== null) ? legs.reduce((acc, l) => acc + l.computeUnits, 0n) : null;
+  if (oppCu !== null && oppCu > SOL_MAX_TX_COMPUTE_UNITS) {
+    return fail("CU_LIMIT_EXCEEDED", `computeUnits ${oppCu} > ${SOL_MAX_TX_COMPUTE_UNITS}`);
+  }
+  if (sumLegCu !== null && sumLegCu > SOL_MAX_TX_COMPUTE_UNITS) {
+    return fail("CU_LIMIT_EXCEEDED", `summed leg computeUnits ${sumLegCu} > ${SOL_MAX_TX_COMPUTE_UNITS}`);
+  }
+  const computeUnits = oppCu !== null && sumLegCu !== null ? maxBig(oppCu, sumLegCu) : (oppCu ?? sumLegCu ?? DEFAULT_TRIANGULAR_COMPUTE_UNIT_LIMIT);
+  if (computeUnits > SOL_MAX_TX_COMPUTE_UNITS) {
+    return fail("CU_LIMIT_EXCEEDED", `computeUnits ${computeUnits} > ${SOL_MAX_TX_COMPUTE_UNITS}`);
+  }
+  let head;
+  let lag;
+  try {
+    const rawHead = currentSlot !== null && currentSlot !== undefined ? currentSlot : opportunity.currentSlot;
+    if (rawHead === undefined || rawHead === null || rawHead === "") return fail("HEAD_SLOT_UNAVAILABLE", "currentSlot is required");
+    head = big(rawHead, "currentSlot", { min: 1n });
+    lag = big(maxSlotLag ?? DEFAULT_MAX_SLOT_LAG, "maxSlotLag", { min: 0n });
+  } catch (err) {
+    return fail("HEAD_SLOT_UNAVAILABLE", errText(err, 120));
+  }
+  if (opportunity.producer?.snapshotSlot !== undefined && opportunity.producer?.snapshotSlot !== null) {
+    let snapSlot;
+    try {
+      snapSlot = big(opportunity.producer.snapshotSlot, "snapshotSlot", { min: 1n });
+    } catch (err) {
+      return fail("TRIANGULAR_SLOT_INVALID", errText(err, 120));
+    }
+    const fSnap = checkSlotFreshness({ dataSlot: snapSlot, currentSlot: head, maxSlotLag: lag, label: "snapshotSlot" });
+    if (!fSnap.ok) return fail(fSnap.reason, fSnap.detail);
+  }
+  for (let i = 0; i < 3; i += 1) {
+    const fLeg = checkSlotFreshness({ dataSlot: legs[i].slot, currentSlot: head, maxSlotLag: lag, label: `leg[${i}].slot` });
+    if (!fLeg.ok) return fail(fLeg.reason, fLeg.detail);
+  }
+  return {
+    ok: true,
+    borrowLamports,
+    mintA,
+    mintB,
+    mints: expectedMints,
+    legs,
+    computeUnits,
+    currentSlot: head,
+    tokens: Array.isArray(opportunity.tokens) ? [...opportunity.tokens] : ["WSOL", legs[0].tokenOut, legs[1].tokenOut, "WSOL"],
+  };
+}
+
+function normalizeKlendWsolAccounts(klendWsol, payer) {
+  const accounts = klendWsol?.ok === true && klendWsol?.accounts ? klendWsol.accounts : klendWsol;
+  if (!accounts || typeof accounts !== "object") {
+    throw new LiveExecutionRefusal("EXECUTION_UNRESOLVED", klendWsol?.reason ?? "KLEND_WSOL_RESERVE_NOT_CONFIGURED");
+  }
+  const requiredFields = ["lendingMarket", "lendingMarketAuthority", "reserve", "reserveLiquiditySupply", "reserveLiquidityFeeReceiver"];
+  for (const field of requiredFields) {
+    const val = accounts[field];
+    if (isDriftOrDsol(val)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL in klend.${field}`);
+    if (typeof val !== "string" || !isValidPubkey(val)) {
+      throw new LiveExecutionRefusal("KLEND_WSOL_RESERVE_INVALID", `invalid klend.${field}`);
+    }
+  }
+  if (!ALLOWED_KLEND_MARKETS.has(accounts.lendingMarket)) {
+    throw new LiveExecutionRefusal("KLEND_MARKET_NOT_ALLOWLISTED", "klend lendingMarket is not allowlisted");
+  }
+  const reserveMint = accounts.reserveLiquidityMint ?? WSOL_MINT;
+  if (reserveMint !== WSOL_MINT) {
+    throw new LiveExecutionRefusal("PROFIT_FLOOR_UNCOMPUTABLE", "klend reserveLiquidityMint must be WSOL");
+  }
+  const wsolAta = getAssociatedTokenAddress({ owner: payer, mint: WSOL_MINT });
+  if (accounts.userLiquidity && accounts.userLiquidity !== wsolAta) {
+    throw new LiveExecutionRefusal("PROFIT_FLOOR_UNCOMPUTABLE", "klend userLiquidity must be payer's WSOL ATA");
+  }
+  return {
+    lendingMarket: accounts.lendingMarket,
+    lendingMarketAuthority: accounts.lendingMarketAuthority,
+    reserve: accounts.reserve,
+    reserveLiquidityMint: WSOL_MINT,
+    reserveLiquiditySupply: accounts.reserveLiquiditySupply,
+    reserveLiquidityFeeReceiver: accounts.reserveLiquidityFeeReceiver,
+    userLiquidity: wsolAta,
+    tokenProgram: accounts.tokenProgram ?? SPL_TOKEN_PROGRAM_ID,
+  };
+}
+
+function estimateTriangularGrossBeforeTip(opportunity, txFeeLamports) {
+  if (opportunity?.grossProfitBeforeTipLamports !== undefined && opportunity?.grossProfitBeforeTipLamports !== null) {
+    return signedBig(opportunity.grossProfitBeforeTipLamports, "grossProfitBeforeTipLamports");
+  }
+  const ex = opportunity?.producer?.exact;
+  if (ex && ex.surplusLamports !== undefined && ex.surplusLamports !== null) {
+    return signedBig(ex.surplusLamports, "producer.exact.surplusLamports") - txFeeLamports;
+  }
+  if (opportunity?.netProfitLamports !== undefined && opportunity?.netProfitLamports !== null) {
+    const net = signedBig(opportunity.netProfitLamports, "netProfitLamports");
+    const priorTip = ex?.tipLamports !== undefined && ex?.tipLamports !== null ? big(ex.tipLamports, "producer.exact.tipLamports") : 0n;
+    return net + priorTip;
+  }
+  return null;
+}
+
+/**
+ * Real atomic 3-hop triangular KLend flash-loan instruction builder (`WSOL -> mintA -> mintB -> WSOL`).
+ *
+ * Fail-closed BEFORE any RPC/Jupiter call: closed 3-hop cycle, distinct pools, zero Drift / dSOL, exact BigInt borrow,
+ * fresh slots within `maxSlotLag`, CU <= 1,400,000, and mandatory dynamic KLend flash-fee read via `klendFlashFeeReader`.
+ * Builds 3 chained ExactIn swap legs (via `jupiterClient` with `checkJupiterV6SwapInstruction` byte-exact verification,
+ * or verified injected `legBuilders`), calibrates the Jito tip with `calibrateFlashArbTipLamports`, floors leg 3 on chain
+ * (R-219), wraps inside `kaminoFlashBorrowIx` ... `kaminoFlashRepayIx(borrowInstructionIndex)` + `jitoTipIx`, verifies
+ * Hard Line 5, `validateAtomicLayout`, `assertFlashArbProfitFloor`, and Solana v0 MTU wire size (<= 1,232 bytes).
+ */
+export async function buildTriangularFlashArbInstructions({
+  opportunity,
+  payer,
+  tipAccount,
+  rpc = null,
+  jupiterClient = null,
+  jupiter = null,
+  legBuilders = null,
+  klendWsol = null,
+  klendFlashFeeReader = null,
+  cfg = {},
+  recentBlockhash = null,
+  addressLookupTables = null,
+} = {}) {
+  if (isDriftOrDsol(payer)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL payer");
+  if (!isValidPubkey(payer)) throw new LiveExecutionRefusal("PAYER_INVALID", "payer must be a valid base58 public key");
+  if (isDriftOrDsol(tipAccount)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL tipAccount");
+  if (!JITO_TIP_ACCOUNTS.includes(tipAccount)) {
+    throw new LiveExecutionRefusal("TIP_ACCOUNT_NOT_VERIFIED", "tipAccount is not a verified Jito tip account");
+  }
+  const klendAccounts = normalizeKlendWsolAccounts(klendWsol, payer);
+  const v = validateTriangularOpportunity(opportunity, {
+    currentSlot: cfg.currentSlot ?? opportunity?.currentSlot ?? null,
+    maxSlotLag: cfg.maxSlotLag ?? DEFAULT_MAX_SLOT_LAG,
+  });
+  if (!v.ok) throw new LiveExecutionRefusal(v.code, v.detail);
+
+  const jup = jupiterClient ?? jupiter;
+  const hasLegBuilders =
+    typeof legBuilders === "function" ||
+    (Array.isArray(legBuilders) && legBuilders.length === 3 && legBuilders.every((fn) => typeof fn === "function"));
+  const hasJupiter = Boolean(jup && typeof jup.quote === "function" && typeof jup.swapInstructions === "function");
+  if (!hasLegBuilders && !hasJupiter) {
+    throw new LiveExecutionRefusal("EXECUTION_UNRESOLVED", "SWAP_PROVIDER_NOT_CONFIGURED");
+  }
+  if (typeof klendFlashFeeReader !== "function") {
+    throw new LiveExecutionRefusal("KLEND_FEE_READER_REQUIRED", "snapshot-backed klendFlashFeeReader is required for 3-hop flash arb");
+  }
+
+  let cuLimit = v.computeUnits;
+  let cuPrice;
+  let slippageBps;
+  let minProfitLamports;
+  let maxTipLamports;
+  let maxTxBytes;
+  try {
+    if (cfg.computeUnitLimit !== undefined && cfg.computeUnitLimit !== null) {
+      const cfgCu = big(cfg.computeUnitLimit, "computeUnitLimit", { min: 1n });
+      if (cfgCu > SOLANA_MAX_COMPUTE_UNITS) {
+        throw new LiveExecutionRefusal("CU_LIMIT_EXCEEDED", `computeUnitLimit ${cfgCu} > ${SOLANA_MAX_COMPUTE_UNITS}`);
+      }
+      cuLimit = maxBig(cuLimit, cfgCu);
+    }
+    if (cuLimit > SOLANA_MAX_COMPUTE_UNITS) {
+      throw new LiveExecutionRefusal("CU_LIMIT_EXCEEDED", `computeUnitLimit ${cuLimit} > ${SOLANA_MAX_COMPUTE_UNITS}`);
+    }
+    cuPrice = big(cfg.microLamportsPerCu ?? 0n, "microLamportsPerCu");
+    slippageBps = big(cfg.slippageBps ?? opportunity.slippageBufferBp ?? DEFAULT_LIVE_SLIPPAGE_BPS, "slippageBps");
+    if (slippageBps > 5_000n) throw new RangeError("slippageBps above 5000 is refused");
+    minProfitLamports = big(cfg.minProfitLamports ?? 50_000n, "minProfitLamports", { min: 1n });
+    maxTipLamports = big(cfg.maxTipLamports ?? DEFAULT_FLASH_MAX_TIP_LAMPORTS, "maxTipLamports", {
+      min: DEFAULT_STATIC_MIN_TIP_LAMPORTS,
+    });
+    maxTxBytes = Number(big(cfg.maxTxBytes ?? SOLANA_MAX_TX_BYTES, "maxTxBytes", { min: 1n, max: BigInt(SOLANA_MAX_TX_BYTES) }));
+  } catch (err) {
+    if (err instanceof LiveExecutionRefusal) throw err;
+    throw new LiveExecutionRefusal("TRIANGULAR_CONFIG_INVALID", errText(err, 120));
+  }
+
+  // Static check on configured flashFeeBps BEFORE invoking the async reader or swap quotes.
+  const staticFeeCheck = verifyKlendFlashFeeBps({ flashFeeBps: cfg.flashFeeBps });
+  if (!staticFeeCheck.ok) throw new LiveExecutionRefusal("PROFIT_FLOOR_UNCOMPUTABLE", staticFeeCheck.reason);
+
+  // Dynamic snapshot-backed KLend flash fee read (fail closed on missing / stale / exceeded / disabled).
+  const liveFee = await klendFlashFeeReader({ rpc, reserve: klendAccounts.reserve });
+  const expectedFlashFeeBps = liveFee && typeof liveFee === "object" ? (liveFee.expectedFlashFeeBps ?? null) : null;
+  const onchainFlashLoanFeeSf =
+    liveFee && typeof liveFee === "object" ? (liveFee.flashLoanFeeSf ?? liveFee.onchainFlashLoanFeeSf ?? null) : null;
+  if (!liveFee || typeof liveFee !== "object" || onchainFlashLoanFeeSf === null) {
+    throw new LiveExecutionRefusal("KLEND_FEE_TELEMETRY_MISSING", "klendFlashFeeReader omitted flashLoanFeeSf");
+  }
+  const feeCheck = verifyKlendFlashFeeBps({
+    flashFeeBps: cfg.flashFeeBps,
+    expectedFlashFeeBps,
+    onchainFlashLoanFeeSf,
+  });
+  if (!feeCheck.ok) {
+    const code =
+      feeCheck.reason === "KLEND_FLASH_FEE_EXCEEDS_CONFIG" || feeCheck.reason === "KLEND_FLASH_LOAN_DISABLED"
+        ? feeCheck.reason
+        : "PROFIT_FLOOR_UNCOMPUTABLE";
+    throw new LiveExecutionRefusal(code, feeCheck.detail ?? feeCheck.reason);
+  }
+  const txFeeLamports = BASE_SIGNATURE_FEE_LAMPORTS + (cuLimit * cuPrice + 999_999n) / 1_000_000n;
+  const flashFeeLamports = (v.borrowLamports * feeCheck.configuredFlashFeeBps + 9_999n) / 10_000n;
+
+  const calibrateTip = (grossBeforeTip) => {
+    if (cfg.fixedTipLamports !== undefined && cfg.fixedTipLamports !== null) {
+      const fixed = big(cfg.fixedTipLamports, "fixedTipLamports", { min: DEFAULT_STATIC_MIN_TIP_LAMPORTS });
+      if (fixed > maxTipLamports) throw new LiveExecutionRefusal("TIP_ABOVE_MAX_TIP_LAMPORTS", `${fixed} > ${maxTipLamports}`);
+      if (grossBeforeTip - fixed < minProfitLamports) {
+        throw new LiveExecutionRefusal("PROFIT_FLOOR_UNREACHABLE", `gross ${grossBeforeTip} - tip ${fixed} < minProfit ${minProfitLamports}`);
+      }
+      return {
+        ok: true,
+        tier: "FIXED",
+        tipLamports: fixed,
+        netProfitAfterTipLamports: grossBeforeTip - fixed,
+        grossProfitBeforeTipLamports: grossBeforeTip,
+        minNetProfitLamports: minProfitLamports,
+      };
+    }
+    const cal = calibrateFlashArbTipLamports({
+      grossProfitBeforeTipLamports: grossBeforeTip,
+      minNetProfitLamports: minProfitLamports,
+      tipFloorP50Lamports: cfg.tipFloorP50Lamports ?? DEFAULT_FLASH_TIP_P50_LAMPORTS,
+      tipFloorP75Lamports: cfg.tipFloorP75Lamports ?? DEFAULT_FLASH_TIP_P75_LAMPORTS,
+      tipFloorP95Lamports: cfg.tipFloorP95Lamports ?? DEFAULT_FLASH_TIP_P95_LAMPORTS,
+      targetShareBps: cfg.targetShareBps ?? cfg.targetTipShareBp ?? DEFAULT_FLASH_TARGET_TIP_SHARE_BPS,
+      maxTipLamports,
+    });
+    if (!cal.ok) throw new LiveExecutionRefusal("PROFIT_FLOOR_UNREACHABLE", cal.reason);
+    if (cal.tipLamports < DEFAULT_STATIC_MIN_TIP_LAMPORTS || cal.tipLamports > maxTipLamports) {
+      throw new LiveExecutionRefusal("TIP_OUT_OF_BOUNDS", `calibrated tip ${cal.tipLamports} out of bounds`);
+    }
+    if (grossBeforeTip - cal.tipLamports < minProfitLamports) {
+      throw new LiveExecutionRefusal("PROFIT_FLOOR_UNREACHABLE", "calibrated tip breaches minProfitLamports");
+    }
+    return cal;
+  };
+
+  const computeRequiredOut = (tip) => {
+    const floorRes = flashArbRequiredOut({
+      borrowLamports: v.borrowLamports,
+      flashFeeBps: cfg.flashFeeBps,
+      expectedFlashFeeBps,
+      onchainFlashLoanFeeSf,
+      tipLamports: tip,
+      computeUnitLimit: cuLimit,
+      microLamportsPerCu: cuPrice,
+      minProfitLamports,
+    });
+    if (!floorRes.ok) {
+      const code =
+        floorRes.reason === "KLEND_FLASH_FEE_EXCEEDS_CONFIG" || floorRes.reason === "KLEND_FLASH_LOAN_DISABLED"
+          ? floorRes.reason
+          : "PROFIT_FLOOR_UNCOMPUTABLE";
+      throw new LiveExecutionRefusal(code, floorRes.detail ?? floorRes.reason);
+    }
+    return floorRes.lamports;
+  };
+
+  const assertCleanQuote = (q, expInMint, expOutMint, expInAmt, legIdx) => {
+    if (!q || typeof q !== "object" || !q.quoteResponse) {
+      throw new LiveExecutionRefusal("QUOTE_MALFORMED", `leg[${legIdx}] quote missing`);
+    }
+    const qr = q.quoteResponse;
+    if (isDriftOrDsol(qr.inputMint) || isDriftOrDsol(qr.outputMint)) {
+      throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL mint in leg[${legIdx}] quote`);
+    }
+    if (qr.inputMint !== expInMint || qr.outputMint !== expOutMint) {
+      throw new LiveExecutionRefusal("QUOTE_MISMATCH", `leg[${legIdx}] mints do not match requested hop`);
+    }
+    if (big(q.inAmount, `leg[${legIdx}].inAmount`, { min: 1n }) !== expInAmt) {
+      throw new LiveExecutionRefusal("QUOTE_MISMATCH", `leg[${legIdx}] inAmount differs from chained amount`);
+    }
+    for (const step of Array.isArray(qr.routePlan) ? qr.routePlan : []) {
+      for (const f of [step?.swapInfo?.ammKey, step?.swapInfo?.label, step?.swapInfo?.inputMint, step?.swapInfo?.outputMint]) {
+        if (isDriftOrDsol(f)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL in leg[${legIdx}] routePlan`);
+      }
+    }
+  };
+
+  const safeChainedMinOut = (q, legIdx) => {
+    const out = big(q.outAmount, `leg[${legIdx}].outAmount`, { min: 1n });
+    const slip = big(q.slippageBps ?? slippageBps, `leg[${legIdx}].slippageBps`);
+    const minFromSlip = (out * (10_000n - slip)) / 10_000n;
+    const minOut = q.minOutAmount !== undefined && q.minOutAmount !== null ? big(q.minOutAmount, `leg[${legIdx}].minOutAmount`, { min: 1n }) : minFromSlip;
+    const chained = minBig(minOut, minFromSlip);
+    if (chained < 1n) throw new LiveExecutionRefusal("TRIANGULAR_LEG_ZERO_OUTPUT", `leg[${legIdx}] chained minOut < 1`);
+    return chained;
+  };
+
+  let tipCalibration;
+  let tipLamports;
+  let requiredOutLamports;
+  const legSetupIxs = [];
+  const middleSwapIxs = [];
+  const collectedAltKeys = [];
+  const legDetails = [];
+
+  if (hasLegBuilders) {
+    const builders = typeof legBuilders === "function" ? [legBuilders, legBuilders, legBuilders] : legBuilders;
+    const estGross = estimateTriangularGrossBeforeTip(opportunity, txFeeLamports);
+    if (estGross === null) throw new LiveExecutionRefusal("PROFIT_FLOOR_UNCOMPUTABLE", "triangular opportunity missing profit estimate");
+    tipCalibration = calibrateTip(estGross);
+    tipLamports = tipCalibration.tipLamports;
+    requiredOutLamports = computeRequiredOut(tipLamports);
+    let chainedIn = v.borrowLamports;
+    for (let i = 0; i < 3; i += 1) {
+      const leg = v.legs[i];
+      const built = await builders[i]({
+        leg,
+        index: i,
+        inputMint: leg.inputMint,
+        outputMint: leg.outputMint,
+        amountIn: chainedIn,
+        slippageBps,
+        payer,
+        ...(i === 2 ? { requiredOutLamports } : {}),
+      });
+      if (!built || typeof built !== "object" || !built.swapInstruction) {
+        throw new LiveExecutionRefusal("SWAP_INSTRUCTION_REJECTED", `legBuilder[${i}] omitted swapInstruction`);
+      }
+      const cleanup = Array.isArray(built.cleanupInstructions) ? built.cleanupInstructions : built.cleanupInstruction ? [built.cleanupInstruction] : [];
+      if (cleanup.length > 0) throw new LiveExecutionRefusal("UNEXPECTED_CLEANUP_INSTRUCTION", `leg[${i}] returned unexpected cleanup instructions`);
+      const swapIx = normalizeInstruction(built.swapInstruction, `triangular.leg[${i}].swap`);
+      if (!SWAP_PROGRAM_IDS.has(swapIx.programId)) {
+        throw new LiveExecutionRefusal("SWAP_INSTRUCTION_REJECTED", `leg[${i}] programId not allowlisted`);
+      }
+      if (swapIx.programId === JUPITER_V6_PROGRAM_ID) {
+        if (!built.quoteResponse) throw new LiveExecutionRefusal("SWAP_INSTRUCTION_REJECTED", `leg[${i}] Jupiter swap requires quoteResponse`);
+        const check = checkJupiterV6SwapInstruction(instructionToJson(swapIx), built.quoteResponse, built.slippageBps ?? slippageBps, {
+          requireAllLegs: true,
+          requireSingleLeg: false,
+        });
+        if (!check.ok) {
+          throw new LiveExecutionRefusal(check.reason === "BLOCKED_PROTOCOL_DRIFT" ? "BLOCKED_PROTOCOL_DRIFT" : "SWAP_INSTRUCTION_REJECTED", check.code);
+        }
+        if (check.payloadGuard !== "BYTE_EXACT") {
+          throw new LiveExecutionRefusal("SWAP_INSTRUCTION_REJECTED", `leg[${i}] Jupiter swap must be byte-exact route`);
+        }
+      }
+      for (const sIx of Array.isArray(built.setupInstructions) ? built.setupInstructions : []) {
+        const normSetup = normalizeInstruction(sIx, `triangular.leg[${i}].setup`);
+        if (normSetup.programId !== ASSOCIATED_TOKEN_PROGRAM_ID) {
+          throw new LiveExecutionRefusal("UNEXPECTED_SETUP_INSTRUCTION", `leg[${i}] setup may only create payer ATAs`);
+        }
+        legSetupIxs.push(normSetup);
+      }
+      for (const altKey of Array.isArray(built.addressLookupTableAddresses) ? built.addressLookupTableAddresses : []) {
+        if (isDriftOrDsol(altKey)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL ALT in leg[${i}]`);
+        collectedAltKeys.push(altKey);
+      }
+      middleSwapIxs.push(swapIx);
+      const outAmt = built.outAmount !== undefined && built.outAmount !== null ? big(built.outAmount, `leg[${i}].outAmount`, { min: 1n }) : null;
+      const minOutAmt = built.minOutAmount !== undefined && built.minOutAmount !== null ? big(built.minOutAmount, `leg[${i}].minOutAmount`, { min: 1n }) : outAmt;
+      legDetails.push({
+        hop: i + 1,
+        inputMint: leg.inputMint,
+        outputMint: leg.outputMint,
+        venue: leg.venue,
+        pool: leg.pool,
+        amountIn: chainedIn,
+        outAmount: outAmt,
+        minOutAmount: minOutAmt,
+      });
+      if (i < 2) {
+        if (!minOutAmt || minOutAmt < 1n) throw new LiveExecutionRefusal("TRIANGULAR_LEG_ZERO_OUTPUT", `leg[${i}] minOutAmount missing`);
+        chainedIn = minOutAmt;
+      }
+    }
+  } else {
+    const dexOf = (leg) => {
+      const label = TRIANGULAR_JUPITER_DEX_LABELS[leg.venue];
+      return label ? { dexes: label } : {};
+    };
+    // 3 chained ExactIn Jupiter v6 legs: WSOL -> mintA -> mintB -> WSOL
+    const q1 = await jup.quote({
+      inputMint: WSOL_MINT,
+      outputMint: v.mintA,
+      amount: v.borrowLamports,
+      slippageBps,
+      ...dexOf(v.legs[0]),
+      maxAccounts: 20,
+    });
+    assertCleanQuote(q1, WSOL_MINT, v.mintA, v.borrowLamports, 0);
+    const leg1Chained = safeChainedMinOut(q1, 0);
+
+    const q2 = await jup.quote({
+      inputMint: v.mintA,
+      outputMint: v.mintB,
+      amount: leg1Chained,
+      slippageBps,
+      ...dexOf(v.legs[1]),
+      maxAccounts: 20,
+    });
+    assertCleanQuote(q2, v.mintA, v.mintB, leg1Chained, 1);
+    const leg2Chained = safeChainedMinOut(q2, 1);
+
+    const q3Raw = await jup.quote({
+      inputMint: v.mintB,
+      outputMint: WSOL_MINT,
+      amount: leg2Chained,
+      slippageBps,
+      ...dexOf(v.legs[2]),
+      maxAccounts: 20,
+    });
+    assertCleanQuote(q3Raw, v.mintB, WSOL_MINT, leg2Chained, 2);
+
+    const liveGrossBeforeTip = q3Raw.outAmount - v.borrowLamports - flashFeeLamports - txFeeLamports;
+    tipCalibration = calibrateTip(liveGrossBeforeTip);
+    tipLamports = tipCalibration.tipLamports;
+    requiredOutLamports = computeRequiredOut(tipLamports);
+    const q3 = flooredQuote(q3Raw, requiredOutLamports);
+
+    // Every leg uses `useSharedAccounts: false` so `checkJupiterV6SwapInstruction` proves byte-exact amounts on all 3 legs.
+    const legQuotes = [q1, q2, q3];
+    const builtLegs = [
+      await jup.swapInstructions({ quote: q1, userPublicKey: payer, wrapAndUnwrapSol: false, useSharedAccounts: false }),
+      await jup.swapInstructions({ quote: q2, userPublicKey: payer, wrapAndUnwrapSol: false, useSharedAccounts: false }),
+      await jup.swapInstructions({ quote: q3, userPublicKey: payer, wrapAndUnwrapSol: false, useSharedAccounts: false }),
+    ];
+    for (let i = 0; i < 3; i += 1) {
+      const ixObj = builtLegs[i];
+      const q = legQuotes[i];
+      if (!ixObj || typeof ixObj !== "object" || !ixObj.swapInstruction) {
+        throw new LiveExecutionRefusal("SWAP_INSTRUCTION_REJECTED", `leg[${i}] missing swapInstruction`);
+      }
+      const cleanup = Array.isArray(ixObj.cleanupInstructions)
+        ? ixObj.cleanupInstructions
+        : ixObj.cleanupInstruction
+          ? [ixObj.cleanupInstruction]
+          : [];
+      if (cleanup.length > 0) {
+        throw new LiveExecutionRefusal("UNEXPECTED_CLEANUP_INSTRUCTION", `leg[${i}] returned cleanup instruction with wrapAndUnwrapSol=false`);
+      }
+      const swapIx = normalizeInstruction(ixObj.swapInstruction, `triangular.jupiter.leg[${i}].swap`);
+      const check = checkJupiterV6SwapInstruction(instructionToJson(swapIx), q.quoteResponse, q.slippageBps, {
+        requireAllLegs: true,
+        requireSingleLeg: false,
+      });
+      if (!check.ok) {
+        throw new LiveExecutionRefusal(check.reason === "BLOCKED_PROTOCOL_DRIFT" ? "BLOCKED_PROTOCOL_DRIFT" : "SWAP_INSTRUCTION_REJECTED", check.code);
+      }
+      if (check.payloadGuard !== "BYTE_EXACT") {
+        throw new LiveExecutionRefusal("SWAP_INSTRUCTION_REJECTED", `leg[${i}] Jupiter swap must use byte-exact global:route`);
+      }
+      // Pin global:route authority, source ATA, destination ATA, optional dest, and destination mint to the exact hop.
+      const expSrcAta = getAssociatedTokenAddress({ owner: payer, mint: v.legs[i].inputMint });
+      const expDstAta = getAssociatedTokenAddress({ owner: payer, mint: v.legs[i].outputMint });
+      const sk = swapIx.keys;
+      if (
+        sk.length < 9 ||
+        sk[1].pubkey !== payer ||
+        sk[2].pubkey !== expSrcAta ||
+        sk[3].pubkey !== expDstAta ||
+        (sk[4].pubkey !== JUPITER_V6_PROGRAM_ID && sk[4].pubkey !== expDstAta) ||
+        sk[5].pubkey !== v.legs[i].outputMint
+      ) {
+        throw new LiveExecutionRefusal("SWAP_INSTRUCTION_REJECTED", `leg[${i}] Jupiter route accounts do not match expected hop ATAs/mint`);
+      }
+      for (const sIx of Array.isArray(ixObj.setupInstructions) ? ixObj.setupInstructions : []) {
+        const normSetup = normalizeInstruction(sIx, `triangular.jupiter.leg[${i}].setup`);
+        if (normSetup.programId !== ASSOCIATED_TOKEN_PROGRAM_ID) {
+          throw new LiveExecutionRefusal("UNEXPECTED_SETUP_INSTRUCTION", `leg[${i}] setup may only create payer ATAs`);
+        }
+        legSetupIxs.push(normSetup);
+      }
+      for (const altKey of Array.isArray(ixObj.addressLookupTableAddresses) ? ixObj.addressLookupTableAddresses : []) {
+        if (isDriftOrDsol(altKey)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL ALT in leg[${i}]`);
+        collectedAltKeys.push(altKey);
+      }
+      middleSwapIxs.push(swapIx);
+      legDetails.push({
+        hop: i + 1,
+        inputMint: v.legs[i].inputMint,
+        outputMint: v.legs[i].outputMint,
+        venue: v.legs[i].venue,
+        pool: v.legs[i].pool,
+        amountIn: q.inAmount,
+        outAmount: q.outAmount,
+        minOutAmount: q.minOutAmount,
+        slippageBps: q.slippageBps,
+      });
+    }
+  }
+
+  const setup = dedupeInstructions([
+    createAtaIdempotentIx({ payer, mint: WSOL_MINT }),
+    createAtaIdempotentIx({ payer, mint: v.mintA }),
+    createAtaIdempotentIx({ payer, mint: v.mintB }),
+    ...legSetupIxs,
+  ]);
+  const instructions = composeFlashArbInstructions({
+    payer,
+    computeUnitLimit: cuLimit,
+    computeUnitPriceMicroLamports: cuPrice,
+    flashProvider: "klend",
+    borrowLamports: v.borrowLamports,
+    klend: klendAccounts,
+    setupInstructions: setup,
+    middleInstructions: middleSwapIxs,
+    tip: { account: tipAccount, lamports: tipLamports },
+  });
+
+  // Resolve and validate Address Lookup Tables (Drift & dSOL refused on ALT key AND every address entry).
+  let resolvedAlts;
+  if (Array.isArray(addressLookupTables)) {
+    resolvedAlts = addressLookupTables.map((t, i) => {
+      if (!t || typeof t.key !== "string" || !Array.isArray(t.addresses)) {
+        throw new LiveExecutionRefusal("ALT_KEY_INVALID", `addressLookupTables[${i}] malformed`);
+      }
+      if (isDriftOrDsol(t.key) || t.addresses.some((a) => isDriftOrDsol(a))) {
+        throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL in addressLookupTables[${i}]`);
+      }
+      if (!isValidPubkey(t.key) || !t.addresses.every((a) => typeof a === "string" && isValidPubkey(a))) {
+        throw new LiveExecutionRefusal("ALT_KEY_INVALID", `invalid pubkey in addressLookupTables[${i}]`);
+      }
+      return { key: t.key, addresses: [...t.addresses] };
+    });
+  } else if (collectedAltKeys.length > 0) {
+    if (!rpc || typeof rpc.getMultipleAccounts !== "function") {
+      throw new LiveExecutionRefusal("ALT_FETCH_MALFORMED", "rpc.getMultipleAccounts required to fetch lookup tables");
+    }
+    resolvedAlts = await fetchLookupTables(rpc, collectedAltKeys);
+  } else {
+    resolvedAlts = [];
+  }
+
+  const labels = [opportunity.kind, "klend", ...v.legs.map((l) => l.venue), ...v.tokens].filter(Boolean);
+  assertNoDrift({ instructions, addressLookupTables: resolvedAlts, labels });
+  const layoutAnalysis = validateAtomicLayout(instructions, {
+    payer,
+    kind: "flash_arb",
+    expectedTip: { account: tipAccount, lamports: tipLamports },
+    ...(cfg.maxPriorityFeeLamports !== undefined ? { maxPriorityFeeLamports: cfg.maxPriorityFeeLamports } : {}),
+  });
+  if (layoutAnalysis.flashProvider !== "klend" || layoutAnalysis.borrowLamports !== v.borrowLamports) {
+    throw new LiveExecutionRefusal("FLASH_SEQUENCE_INVALID", "KLend flash layout verification mismatch");
+  }
+  if (layoutAnalysis.swapIndexes.length < 3) {
+    throw new LiveExecutionRefusal("TRIANGULAR_ROUTE_INVALID", `expected >= 3 swap instructions, got ${layoutAnalysis.swapIndexes.length}`);
+  }
+  const profitFloor = assertFlashArbProfitFloor(instructions, {
+    payer,
+    requiredOutLamports,
+    flashFeeBps: cfg.flashFeeBps,
+    expectedFlashFeeBps,
+    onchainFlashLoanFeeSf,
+  });
+
+  // Enforce Solana v0 wire size budget (<= 1,232 bytes with ALTs) BEFORE returning.
+  const measureBlockhash = recentBlockhash && isValidPubkey(recentBlockhash) ? recentBlockhash : WSOL_MINT;
+  const compiled = compileV0Message({ payer, instructions, recentBlockhash: measureBlockhash, addressLookupTables: resolvedAlts });
+  const msgBytes = serializeV0Message(compiled);
+  const serializedBytes = 1 + SIGNATURE_BYTES + msgBytes.length;
+  if (serializedBytes > maxTxBytes) {
+    throw new LiveExecutionRefusal("TX_TOO_LARGE", `3-hop v0 transaction is ${serializedBytes} bytes (> ${maxTxBytes})`);
+  }
+
+  const borrowInstructionIndex = 2 + setup.length;
+  const repayInstructionIndex = instructions.length - 2;
+  return {
+    instructions,
+    addressLookupTables: resolvedAlts,
+    expectedTip: { account: tipAccount, lamports: tipLamports },
+    labels,
+    borrowLamports: v.borrowLamports,
+    requiredOutLamports,
+    tipLamports,
+    tipCalibration,
+    computeUnitLimit: cuLimit,
+    serializedBytes,
+    borrowInstructionIndex,
+    repayInstructionIndex,
+    mints: v.mints,
+    profitFloor,
+    legs: legDetails,
+  };
+}
+
 /**
  * Turns one executable candidate into `{ ok, build(ctx) -> { instructions, addressLookupTables, expectedTip } }` or
- * `{ ok: false, reason }`. Sources, in order: an upstream `candidate.execution` block, then the Jupiter LST route.
+ * `{ ok: false, reason }`. Sources, in order: 3-hop triangular KLend flash arb (when `SOL_JITO_LIVE_TRIANGULAR=1`),
+ * an upstream `candidate.execution` block, then the Jupiter LST route.
  */
 export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol = null, cfg = {} } = {}) {
   const id = candidateId(candidate);
   if (!id) return { ok: false, reason: "CANDIDATE_ID_MISSING" };
-  for (const v of [candidate?.protocol, candidate?.dexVenue, candidate?.swapVenue, candidate?.flashProvider, candidate?.programId]) {
-    if (isBlockedProtocol(v)) return { ok: false, reason: "BLOCKED_PROTOCOL_DRIFT" };
+  for (const v of [
+    candidate?.protocol,
+    candidate?.dexVenue,
+    candidate?.swapVenue,
+    candidate?.flashProvider,
+    candidate?.programId,
+    candidate?.lstSymbol,
+    candidate?.lstMint,
+  ]) {
+    if (isDriftOrDsol(v)) return { ok: false, reason: "BLOCKED_PROTOCOL_DRIFT" };
   }
+
+  // W68: Real atomic 3-hop triangular KLend flash-loan execution (strictly gated by SOL_JITO_LIVE_TRIANGULAR=1).
+  if (candidate?.kind === TRIANGULAR_KIND) {
+    if (cfg.liveTriangularEnabled !== true) return { ok: false, reason: "TRIANGULAR_LIVE_DISABLED" };
+    const v = validateTriangularOpportunity(candidate, {
+      currentSlot: cfg.currentSlot ?? candidate?.currentSlot ?? null,
+      maxSlotLag: cfg.maxSlotLag ?? DEFAULT_MAX_SLOT_LAG,
+    });
+    if (!v.ok) return { ok: false, reason: v.code, ...(v.detail ? { detail: v.detail } : {}) };
+    const hasLegBuilders =
+      typeof cfg.triangularLegBuilders === "function" ||
+      (Array.isArray(cfg.triangularLegBuilders) &&
+        cfg.triangularLegBuilders.length === 3 &&
+        cfg.triangularLegBuilders.every((fn) => typeof fn === "function"));
+    if (!jupiter && !hasLegBuilders) return { ok: false, reason: "EXECUTION_UNRESOLVED: SWAP_PROVIDER_NOT_CONFIGURED" };
+    if (!klendWsol?.ok) return { ok: false, reason: `EXECUTION_UNRESOLVED: ${klendWsol?.reason ?? "KLEND_WSOL_RESERVE_NOT_CONFIGURED"}` };
+    if (typeof cfg.klendFlashFeeReader !== "function") {
+      return { ok: false, reason: "KLEND_FEE_READER_REQUIRED" };
+    }
+    const cuLimit = v.computeUnits;
+    const cuPrice = big(cfg.microLamportsPerCu ?? 0n, "microLamportsPerCu");
+    const txFeeLamports = BASE_SIGNATURE_FEE_LAMPORTS + (cuLimit * cuPrice + 999_999n) / 1_000_000n;
+    const maxTipCap = big(cfg.maxTipLamports ?? DEFAULT_FLASH_MAX_TIP_LAMPORTS, "maxTipLamports", {
+      min: DEFAULT_STATIC_MIN_TIP_LAMPORTS,
+    });
+    let estGross;
+    try {
+      estGross = estimateTriangularGrossBeforeTip(candidate, txFeeLamports);
+    } catch (err) {
+      return { ok: false, reason: `PROFIT_FLOOR_UNCOMPUTABLE: ${errText(err, 80)}` };
+    }
+    if (estGross === null) return { ok: false, reason: "TIP_NOT_CALIBRATED" };
+    const tipCalibration = calibrateFlashArbTipLamports({
+      grossProfitBeforeTipLamports: estGross,
+      minNetProfitLamports: cfg.minProfitLamports ?? 50_000n,
+      tipFloorP50Lamports: cfg.tipFloorP50Lamports ?? DEFAULT_FLASH_TIP_P50_LAMPORTS,
+      tipFloorP75Lamports: cfg.tipFloorP75Lamports ?? DEFAULT_FLASH_TIP_P75_LAMPORTS,
+      tipFloorP95Lamports: cfg.tipFloorP95Lamports ?? DEFAULT_FLASH_TIP_P95_LAMPORTS,
+      targetShareBps: cfg.targetShareBps ?? cfg.targetTipShareBp ?? DEFAULT_FLASH_TARGET_TIP_SHARE_BPS,
+      maxTipLamports: maxTipCap,
+    });
+    if (!tipCalibration.ok) return { ok: false, reason: tipCalibration.reason };
+    const tipLamports = tipCalibration.tipLamports;
+    const probe = flashArbRequiredOut({
+      borrowLamports: v.borrowLamports,
+      flashFeeBps: cfg.flashFeeBps,
+      expectedFlashFeeBps: candidate?.expectedFlashFeeBps ?? cfg.expectedFlashFeeBps ?? null,
+      onchainFlashLoanFeeSf: candidate?.kaminoReserve?.flashLoanFeeSf ?? cfg.onchainFlashLoanFeeSf ?? null,
+      tipLamports,
+      computeUnitLimit: cuLimit,
+      microLamportsPerCu: cuPrice,
+      minProfitLamports: cfg.minProfitLamports ?? 50_000n,
+    });
+    if (!probe.ok) return { ok: false, reason: probe.reason };
+    return {
+      ok: true,
+      source: hasLegBuilders ? "direct_triangular_flash_arb" : "jupiter_triangular_flash_arb",
+      intentKey: makeIntentKey("sol_jito_bot", candidate.kind, id),
+      tipLamports,
+      txFeeLamports,
+      tipCalibration,
+      async build({ payer, tipAccount, recentBlockhash }) {
+        return buildTriangularFlashArbInstructions({
+          opportunity: candidate,
+          payer,
+          tipAccount,
+          recentBlockhash,
+          rpc,
+          jupiterClient: jupiter,
+          legBuilders: cfg.triangularLegBuilders ?? null,
+          klendWsol,
+          klendFlashFeeReader: cfg.klendFlashFeeReader,
+          cfg: {
+            ...cfg,
+            computeUnitLimit: cuLimit,
+            // Never exceed the tip budget already verified against the operator gas floor in executor.submit().
+            maxTipLamports: minBig(maxTipCap, tipLamports),
+          },
+        });
+      },
+    };
+  }
+
   const cuLimit = big(candidate?.execution?.computeUnitLimit ?? cfg.computeUnitLimit ?? DEFAULT_LIVE_COMPUTE_UNIT_LIMIT, "computeUnitLimit", { min: 1n });
   const cuPrice = big(cfg.microLamportsPerCu ?? 0n, "microLamportsPerCu");
   const txFeeLamports = BASE_SIGNATURE_FEE_LAMPORTS + (cuLimit * cuPrice + 999_999n) / 1_000_000n;
@@ -1461,9 +2403,17 @@ export async function createSolLiveRuntime({
   requireContextSlot = true,
   settlementReader = null,
   klendFlashFeeReader = null,
+  triangularLegBuilders = null,
   fsImpl = fs,
 } = {}) {
   const problems = [];
+  let liveTriangularFlag = false;
+  try {
+    liveTriangularFlag = readLiveTriangularFlag(env);
+  } catch (err) {
+    problems.push(`SOL_LIVE_TRIANGULAR_INVALID (${errText(err, 120)})`);
+  }
+  const liveTriangularEnabled = env?.[SOL_ARMED_KEY] === "1" && liveTriangularFlag;
   let rpcUrls = [];
   let beUrls = [];
   try {
@@ -1669,6 +2619,7 @@ export async function createSolLiveRuntime({
 
     return {
       schema: SOL_LIVE_SCHEMA,
+      liveTriangularEnabled,
       signer,
       lock,
       rpc,
@@ -1686,16 +2637,40 @@ export async function createSolLiveRuntime({
         return this;
       },
       /** One live cycle: lookup-first reconcile of pending entries, then submit best executable candidates, then reconcile. */
-      async runCycle({ candidates = [], jitoConfig = {} } = {}) {
+      async runCycle({ candidates = [], triangularCandidates = [], jitoConfig = {} } = {}) {
         scheduleUnsettledJournalEntries();
         if (journal.pending().length) await executor.reconcile();
         const results = [];
-        const ranked = [...candidates]
-          .filter((c) => c?.executable === true)
-          .sort((a, b) => (b.netProfitLamports > a.netProfitLamports ? 1 : b.netProfitLamports < a.netProfitLamports ? -1 : 0));
+        const combined = [...(Array.isArray(candidates) ? candidates : [])];
+        if (liveTriangularEnabled && Array.isArray(triangularCandidates) && triangularCandidates.length) {
+          const seenIds = new Set(combined.map((c) => candidateId(c)).filter(Boolean));
+          for (const tri of triangularCandidates) {
+            const tid = candidateId(tri);
+            if (!tid || seenIds.has(tid)) continue;
+            seenIds.add(tid);
+            combined.push(tri);
+          }
+        }
+        const ranked = combined
+          .filter((c) => {
+            if (c?.kind === TRIANGULAR_KIND) {
+              if (!liveTriangularEnabled) return c?.executable === true; // falls through to resolveSolExecution -> TRIANGULAR_LIVE_DISABLED
+              return typeof c?.netProfitLamports === "bigint" && c.netProfitLamports > 0n;
+            }
+            return c?.executable === true;
+          })
+          .sort((a, b) => {
+            if (a.netProfitLamports !== b.netProfitLamports) {
+              return b.netProfitLamports > a.netProfitLamports ? 1 : -1;
+            }
+            const ia = candidateId(a);
+            const ib = candidateId(b);
+            return ia < ib ? -1 : ia > ib ? 1 : 0;
+          });
         let submitted = 0;
         for (const cand of ranked) {
           if (submitted >= maxPerCycle) break;
+          const isTriangular = cand?.kind === TRIANGULAR_KIND;
           const plan = resolveSolExecution(cand, {
             rpc,
             jupiter,
@@ -1712,10 +2687,14 @@ export async function createSolLiveRuntime({
               maxTipLamports: jitoConfig.maxTipLamports ?? maxTipLamports,
               recalibrateTip: jitoConfig.recalibrateTip === true,
               klendFlashFeeReader,
+              liveTriangularEnabled,
+              currentSlot: jitoConfig.currentSlot ?? cand?.currentSlot ?? null,
+              maxSlotLag: jitoConfig.maxSlotLag ?? DEFAULT_MAX_SLOT_LAG,
+              triangularLegBuilders,
             },
           });
           if (!plan.ok) {
-            results.push({ id: candidateId(cand), status: "SKIPPED", reason: plan.reason });
+            results.push({ id: candidateId(cand), kind: cand?.kind ?? null, status: "SKIPPED", reason: plan.reason });
             continue;
           }
           submitted += 1;
@@ -1728,17 +2707,37 @@ export async function createSolLiveRuntime({
             for (const k of writableAccountsOf(built.instructions)) if (k !== signer.publicKey && !watch.includes(k)) watch.push(k);
             return built;
           };
+          const candLabels = [
+            cand.protocol,
+            cand.dexVenue,
+            cand.swapVenue,
+            cand.flashProvider,
+            ...(isTriangular && Array.isArray(cand.tokens) ? cand.tokens : []),
+            ...(isTriangular && Array.isArray(cand.route) ? cand.route.map((l) => l?.venue) : []),
+          ].filter(Boolean);
           const res = await executor.submit({
             intentKey: plan.intentKey,
             layout: "flash_arb",
             buildInstructions: build,
             simAddresses: watch,
-            guard: flashArbNetBalanceGuard({ payer: signer.publicKey, wsolAta, minProfitLamports: jitoConfig.minProfitLamports ?? 50_000n }),
-            requiredLamports: plan.tipLamports + BASE_SIGNATURE_FEE_LAMPORTS,
-            labels: [cand.protocol, cand.dexVenue, cand.swapVenue, cand.flashProvider].filter(Boolean),
+            guard: flashArbNetBalanceGuard({
+              payer: signer.publicKey,
+              wsolAta,
+              minProfitLamports: jitoConfig.minProfitLamports ?? 50_000n,
+              ...(isTriangular ? { enforcePayerSolDrop: true } : {}),
+            }),
+            requiredLamports: plan.tipLamports + (plan.txFeeLamports ?? BASE_SIGNATURE_FEE_LAMPORTS),
+            labels: candLabels,
             meta: { bot: "sol_jito_bot", kind: cand.kind, id: candidateId(cand), source: plan.source },
           });
-          results.push({ id: candidateId(cand), status: res.ok ? res.status : "REFUSED", stage: res.stage, reason: res.reason, txSignature: res.txSignature ?? null });
+          results.push({
+            id: candidateId(cand),
+            kind: cand?.kind ?? null,
+            status: res.ok ? res.status : "REFUSED",
+            stage: res.stage,
+            reason: res.reason,
+            txSignature: res.txSignature ?? null,
+          });
         }
         const reconciled = await executor.reconcile();
         await gas.refresh();
@@ -1757,6 +2756,7 @@ export async function createSolLiveRuntime({
           live: {
             schema: SOL_LIVE_SCHEMA,
             broadcasterSchema: BROADCASTER_SCHEMA,
+            liveTriangularEnabled,
             payer: signer.publicKey,
             signerLock: ex.signerLock,
             rpcEndpoints: rpc.redactedUrls,
