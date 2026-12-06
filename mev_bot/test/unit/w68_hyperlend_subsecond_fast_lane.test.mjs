@@ -961,7 +961,9 @@ describe("W68 review P2: deadline telemetry and shutdown", () => {
     assert.equal(ev.stageExecutions.liq.sealedStatus, "SKIP_BELOW_MIN_PROFIT");
     assert.equal(broadcastsOf(ev), 0);
     assert.equal(ev.latency.deadlineSkipped, true);
-    assert.ok(ev.latency.headElapsedMs >= 1_100, `refreshed at the end of the scan (${ev.latency.headElapsedMs})`);
+    // 900 ms head age + a 200 ms setTimeout send; libuv timers may fire a hair early against performance.now() (CI saw 1099.949),
+    // so the bound is 1_090: still far past the 950 ms deadline and the 900 ms age the scan started with.
+    assert.ok(ev.latency.headElapsedMs >= 1_090, `refreshed at the end of the scan (${ev.latency.headElapsedMs})`);
     assert.equal(ev.latency.withinSubSecondBlock, false);
   });
 
