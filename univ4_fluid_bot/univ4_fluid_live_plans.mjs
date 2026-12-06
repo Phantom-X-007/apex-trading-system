@@ -16,7 +16,9 @@
  *   3. the pools the route touches are exactly the pools the gates evaluated: same PoolId, hook and fee.
  */
 
-import { bindV3Route, buildStepsFromTemplate, parseRouteTable, usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
+import {
+  STEP_TUPLE, V3_SELECTORS, abiDecode, bindV3Route, buildStepsFromTemplate, parseRouteTable, usdMicroToWei,
+} from "../keepers_evm/executor_v3_encoder.mjs";
 import { functionSelector, keccak256Hex, parseUrlList } from "../keepers_evm/evm_live_signer.mjs";
 
 const lc = (s) => String(s ?? "").toLowerCase();
@@ -137,11 +139,80 @@ export function hopV4Pool(hop) {
   return { hook, id: key?.id ?? statedId, fee: key?.fee ?? fees[0] ?? null };
 }
 
-/** The V4 hops a feed row touches: its `univ4` hops, and a Fluid spread's V4 neighbour pool (`neighborPoolKey`). */
+const LP_FEE_OVERRIDE_REMOVED = 0xbfffffn; // LPFeeLibrary.REMOVE_OVERRIDE_MASK (strips OVERRIDE_FEE_FLAG 0x400000)
+
+/**
+ * The hook swap fee a hop declares, in ppm, or null when it declares none. Every location is read (the hop, its
+ * PoolKey, a Fluid spread's neighbour fields) and the highest wins. Read the way LPFeeLibrary reads a beforeSwap
+ * return value: the override flag is stripped, what is left must be a fee below 100%. Throws otherwise.
+ */
+export function hopHookFeePpm(hop) {
+  const stated = [];
+  for (const v of [hop?.beforeSwapFeePpm, hop?.poolKey?.beforeSwapFeePpm, hop?.neighborBeforeSwapFeePpm]) {
+    if (v !== undefined && v !== null) stated.push(BigInt(v));
+  }
+  for (const v of [hop?.beforeSwapFeeBps, hop?.poolKey?.beforeSwapFeeBps, hop?.neighborBeforeSwapFeeBps]) {
+    if (v !== undefined && v !== null) stated.push(BigInt(v) * 100n);
+  }
+  if (stated.length === 0) return null;
+  const fees = stated.map((raw) => (raw < 0n || raw > 0xffffffn ? MAX_LP_FEE : raw & LP_FEE_OVERRIDE_REMOVED));
+  const fee = fees.reduce((a, b) => (a > b ? a : b));
+  if (fee >= MAX_LP_FEE) throw Object.assign(new RangeError("hop hook fee is malformed or 100% (paused pool)"), { code: "HOOK_FEE_INVALID_OR_POOL_PAUSED" });
+  return fee;
+}
+
+/**
+ * The fee one V4 hop is held to under the hook fee cap, in ppm, from the pool the gate tied the hop to (`pool` from
+ * hopV4Pool). Fail closed:
+ *   - the pool's PoolKey fee must be known (a whole PoolKey, or a bytes32 id plus `poolKeyFee`; the route check later
+ *     proves it, because the PoolId hashes the fee): null / unknown is refused (V4_POOL_FEE_UNKNOWN);
+ *   - a dynamic-fee pool (PoolKey.fee == 0x800000) must state the fee it charges (beforeSwapFeePpm / Bps, or the
+ *     neighbour's neighborFeePpm): a dynamic flag that resolves to no number is refused (DYNAMIC_FEE_UNRESOLVED);
+ *   - the result is the highest fee stated anywhere for the hop: hook fee and the neighbour fee the scanner priced.
+ * A static pool's own LP fee is the pool's price, not a hook fee, and is not held to the cap.
+ */
+export function hopCapFeePpm(hop, pool) {
+  const stated = [];
+  const hookFee = hopHookFeePpm(hop); // a malformed or 100% fee is reported first: it is the more specific problem
+  if (hookFee !== null) stated.push(hookFee);
+  if (typeof pool?.fee !== "bigint") throw fail("V4_POOL_FEE_UNKNOWN", "V4 hop does not carry a known PoolKey fee");
+  if (hop?.neighborFeePpm !== undefined && hop?.neighborFeePpm !== null) {
+    let n;
+    try {
+      n = BigInt(hop.neighborFeePpm);
+    } catch {
+      n = -1n;
+    }
+    if (n < 0n || n >= MAX_LP_FEE) throw fail("HOOK_FEE_INVALID_OR_POOL_PAUSED", "neighbour fee is malformed or 100%");
+    stated.push(n);
+  }
+  if (pool.fee === DYNAMIC_FEE_FLAG && stated.length === 0) {
+    throw fail("DYNAMIC_FEE_UNRESOLVED", "dynamic-fee V4 pool states no fee it charges");
+  }
+  return stated.reduce((a, b) => (a > b ? a : b), 0n);
+}
+
+/**
+ * The V4 hops a feed row touches: its `univ4` hops, and a Fluid spread's V4 neighbour pool (`neighborPoolKey`). The
+ * neighbour carries every fee field the row states for it (the fee the scanner priced, `neighborFeePpm`, and any hook
+ * fee on the row or on the key), so the gate's fee cap judges the same numbers the scanner used.
+ */
 export function candidateV4Hops(row) {
   const hops = (Array.isArray(row?.hops) ? row.hops : []).filter((h) => lc(h?.venue || "univ4").trim() === "univ4");
   const fluidSpread = row?.fluidPoolId !== undefined || row?.neighborVenue !== undefined || row?.neighborPriceWad !== undefined;
-  if (fluidSpread && lc(row.neighborVenue || "univ4").trim() === "univ4") hops.push({ poolKey: row.neighborPoolKey });
+  if (fluidSpread && lc(row.neighborVenue || "univ4").trim() === "univ4") {
+    hops.push({
+      poolKey: row.neighborPoolKey,
+      poolKeyFee: row.neighborPoolKeyFee,
+      onChainPoolId: row.neighborPoolId,
+      hookAddress: row.neighborHookAddress,
+      neighborFeePpm: row.neighborFeePpm,
+      beforeSwapFeePpm: row.beforeSwapFeePpm,
+      beforeSwapFeeBps: row.beforeSwapFeeBps,
+      neighborBeforeSwapFeePpm: row.neighborBeforeSwapFeePpm,
+      neighborBeforeSwapFeeBps: row.neighborBeforeSwapFeeBps,
+    });
+  }
   return hops;
 }
 
@@ -165,15 +236,48 @@ export const POOL_MANAGER_KEYLESS_FUNCTIONS = Object.freeze([
   "mint(address,uint256,uint256)", "burn(address,uint256,uint256)",
 ]);
 // Entry points of Uniswap's V4-capable routers (universal-router IUniversalRouter / UniversalRouter, v4-periphery
-// IPositionManager) and PoolManager.unlock: their payload is a command stream this bot does not decode.
+// IPositionManager) and PoolManager.unlock: their payload is a command stream this bot does not decode. Also refused:
+// v4-periphery Multicall_v4.multicall(bytes[]) (0xac9650d8, wraps any PositionManager call, modifyLiquidities
+// included), PoolInitializer_v4.initializePool(PoolKey,uint160) (0xf7020405, creates a pool with any hook) and the
+// 4-argument signed-execution form executeSigned(bytes commands, bytes[] inputs, bytes signature, uint256 deadline)
+// next to the 8-argument UniversalRouter one. Refused wherever they are sent, at the route lint and on the bound plan.
 export const V4_ROUTER_ENTRY_FUNCTIONS = Object.freeze([
   "execute(bytes,bytes[],uint256)", "execute(bytes,bytes[])",
-  "executeSigned(bytes,bytes[],bytes32,bytes32,bool,bytes32,bytes,uint256)",
+  "executeSigned(bytes,bytes[],bytes32,bytes32,bool,bytes32,bytes,uint256)", "executeSigned(bytes,bytes[],bytes,uint256)",
   "modifyLiquidities(bytes,uint256)", "modifyLiquiditiesWithoutUnlock(bytes,bytes[])", "unlock(bytes)",
+  "multicall(bytes[])", `initializePool(${KEY},uint160)`,
 ]);
 const KEY_SELECTORS = new Set(POOL_MANAGER_KEY_FUNCTIONS.map(functionSelector));
 const KEYLESS_SELECTORS = new Set(POOL_MANAGER_KEYLESS_FUNCTIONS.map(functionSelector));
 const ROUTER_SELECTORS = new Set(V4_ROUTER_ENTRY_FUNCTIONS.map(functionSelector));
+
+const V3_ENTRY = Object.freeze({
+  [V3_SELECTORS.executeUniV4Unlock]: (args) => abiDecode([`${STEP_TUPLE}[]`], abiDecode(["address", "bytes", "address", "uint256"], args)[1])[0],
+  [V3_SELECTORS.executeFlashSteps]: (args) => abiDecode(["uint8", "address", "address", "uint256", `${STEP_TUPLE}[]`, "address", "uint256"], args)[4],
+  [V3_SELECTORS.executeBatchSteps]: (args) => abiDecode([`${STEP_TUPLE}[]`, "address", "uint256"], args)[0],
+});
+
+/**
+ * Binder check on the exact calldata a plan will send (after binding, before the signer): decode the executor entry
+ * point and every step, and refuse any step whose call is a refused router / PositionManager entry point. Throws
+ * PLAN_CALL_UNDECODABLE when the calldata is not one of this bot's three V3 entry points.
+ */
+export function assertBoundPlanCalls(plan) {
+  const data = typeof plan?.data === "string" ? plan.data.toLowerCase() : "";
+  const decode = /^0x[0-9a-f]{8}/.test(data) ? V3_ENTRY[data.slice(0, 10)] : undefined;
+  if (typeof decode !== "function") throw fail("PLAN_CALL_UNDECODABLE", "plan calldata is not a V3 executor entry point this bot sends");
+  let steps;
+  try {
+    steps = decode(`0x${data.slice(10)}`);
+  } catch {
+    throw fail("PLAN_CALL_UNDECODABLE", "plan calldata does not decode as V3 steps");
+  }
+  for (const step of steps) {
+    const callData = lc(step?.[6]);
+    if (ROUTER_SELECTORS.has(callData.slice(0, 10))) throw fail("V4_CALL_REFUSED", "bound plan calls a refused V4 router / PositionManager entry point");
+  }
+  return steps.length;
+}
 
 /**
  * PoolKeys of every step of `route` that can reach a V4 pool, read from the built steps (the exact calldata the
@@ -219,9 +323,12 @@ export function assertRouteV4Pools(route, { executor, hookAllowlist = new Set(),
   if (!Array.isArray(gatePools) || gatePools.some((p) => !p?.id)) throw fail("V4_POOL_UNBOUND", "a V4 hop of the candidate cannot be tied to one pool (it needs a PoolKey or a bytes32 pool id)");
   const gated = new Map(gatePools.map((p) => [p.id, p]));
   const routed = new Set(keys.map((k) => k.id));
+  // Every gated pool carries the PoolKey fee the gate judged; it must be the fee in the routed key (whose PoolId
+  // hashes that fee), so a hop identified by its id alone cannot hide which fee tier or dynamic flag it uses.
+  if (gatePools.some((p) => typeof p.fee !== "bigint")) throw fail("V4_POOL_FEE_UNKNOWN", "a V4 hop of the candidate does not carry a known PoolKey fee");
   const same = routed.size === gated.size && keys.every((k) => {
     const g = gated.get(k.id);
-    return g && g.hook === k.hooks && (g.fee === null || g.fee === undefined || g.fee === k.fee);
+    return g && g.hook === k.hooks && g.fee === k.fee;
   });
   if (!same) throw fail("ROUTE_POOL_MISMATCH", "the V4 pools in the route are not the pools the gates evaluated");
   return keys;
@@ -281,6 +388,7 @@ export function buildUniv4FluidLivePlans({
       assertRouteV4Pools(route, { executor, hookAllowlist: hookAllowlists.get(routeChainId), gatePools: gate.v4Pools, v4Contracts: v4Contracts.get(routeChainId) });
       const chainNativeUsd = resolveNativeUsd(nativeUsdMicro, routeChainId);
       const { chainId, binding, expectedProfitWei } = bindV3Route({ ...route, chainId: routeChainId }, { executor, nativeUsdMicro: chainNativeUsd });
+      assertBoundPlanCalls(binding);
       const scannerUsd = typeof cand.grossProfitUsdMicros === "bigint"
         ? cand.grossProfitUsdMicros
         : typeof cand.rawNetProfitUsdMicros === "bigint" ? cand.rawNetProfitUsdMicros : null;

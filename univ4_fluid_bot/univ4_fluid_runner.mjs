@@ -64,8 +64,9 @@ import {
   LiveSignerError, defaultHaltFiles, keccak256Hex, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
 import {
-  assertRouteV4Pools, buildUniv4FluidLivePlans, candidateV4Hops, executionChainProblem, hopHookAddress, hopV4Pool,
-  loadUniv4FluidRoutes, parseChainAddressLists, strictChainId, univ4FluidLiveSpec,
+  NO_L1_DATA_FEE_CHAIN_IDS, assertBoundPlanCalls, assertRouteV4Pools, buildUniv4FluidLivePlans, candidateV4Hops,
+  executionChainProblem, hopCapFeePpm, hopHookAddress, hopHookFeePpm, hopV4Pool, loadUniv4FluidRoutes, parseChainAddressLists,
+  strictChainId, univ4FluidLiveSpec,
 } from "./univ4_fluid_live_plans.mjs";
 import { scanOevAuctions } from "./oev_bid_engine.mjs";
 import {
@@ -200,23 +201,10 @@ function sqrtPriceX96ToSpotPriceWad(sqrtPriceX96, { token0Decimals = 18, token1D
   return zeroForOne ? price1Per0Wad : (WAD * WAD) / price1Per0Wad;
 }
 
-const LP_FEE_OVERRIDE_REMOVED = 0xbfffffn; // LPFeeLibrary.REMOVE_OVERRIDE_MASK (strips OVERRIDE_FEE_FLAG 0x400000)
 const LP_FEE_MAX_PPM = 1_000_000n; // LPFeeLibrary.MAX_LP_FEE: a 100% fee is how a hook pauses a pool
 
-/**
- * The hook swap fee a hop declares, in ppm, or null when it declares none. Read the way LPFeeLibrary reads a
- * beforeSwap return value: the override flag is stripped, what is left must be a fee below 100%. Throws otherwise.
- */
-export function hopHookFeePpm(hop) {
-  const stated = [];
-  if (hop?.beforeSwapFeePpm !== undefined) stated.push(BigInt(hop.beforeSwapFeePpm));
-  if (hop?.beforeSwapFeeBps !== undefined) stated.push(BigInt(hop.beforeSwapFeeBps) * 100n);
-  if (stated.length === 0) return null;
-  const fees = stated.map((raw) => (raw < 0n || raw > 0xffffffn ? LP_FEE_MAX_PPM : raw & LP_FEE_OVERRIDE_REMOVED));
-  const fee = fees.reduce((a, b) => (a > b ? a : b));
-  if (fee >= LP_FEE_MAX_PPM) throw Object.assign(new RangeError("hop hook fee is malformed or 100% (paused pool)"), { code: "HOOK_FEE_INVALID_OR_POOL_PAUSED" });
-  return fee;
-}
+// The hook swap fee a hop declares (ppm, or null): one reader for the gate, the hydration and the plans.
+export { hopHookFeePpm };
 
 // Hook flags of a hop for pricing telemetry. The hook rule itself (silence, conflicts) is enforced by the gate.
 function hopHookFlags(hop) {
@@ -1431,6 +1419,14 @@ function usdFloorMicros(env, name, fallback) {
   return micros;
 }
 
+function scanChainIdFromEnv(env) {
+  const raw = env.UNIV4_FLUID_SCAN_CHAIN_ID;
+  if (raw === undefined || raw === null || String(raw).trim() === "") return 1;
+  const id = strictChainId(String(raw).trim());
+  if (id === null) throw new RangeError("UNIV4_FLUID_SCAN_CHAIN_ID must be a positive decimal chain id");
+  return id;
+}
+
 export function loadRunnerConfig(env = process.env, overrides = {}) {
   // Fail-closed disarmed validation
   const posture = enforceDisarmedMode(env);
@@ -1462,6 +1458,8 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
     breakerWindowS: Number(env.UNIV4_FLUID_BREAKER_WINDOW_S || 3600),
     maxConsecutiveReverts: Number(env.UNIV4_FLUID_MAX_CONSECUTIVE_REVERTS || 3),
     rpcUrls: parseUrlList(env.UNIV4_FLUID_RPC_URLS || env.UNIV4_FLUID_RPC_URL),
+    // The chain the scan RPC list serves: every endpoint in it must itself report this chain id or it is dead.
+    scanChainId: scanChainIdFromEnv(env),
     // One chain per discovery config and RPC failover group. See fluid_live_discovery.mjs for deployment defaults.
     discovery: parseJsonEnv(env.UNIV4_FLUID_DISCOVERY_JSON, null, "UNIV4_FLUID_DISCOVERY_JSON"),
     discoveryRpcUrls: parseUrlList(env.UNIV4_RPC_URLS || env.UNIV4_FLUID_RPC_URLS || env.UNIV4_FLUID_RPC_URL),
@@ -1541,8 +1539,9 @@ export function buildHookOevGateInputs(cand, { evalNowMs, headBlockNum = null, h
     // always read from the hop's own hook statement: a `hookFlags` object in the feed is the candidate describing
     // itself. A hop the hook rule refuses (silent, conflicting, malformed) counts as an invalid hooked hop.
     let flags;
+    let pool = null;
     try {
-      const pool = hopV4Pool(hop);
+      pool = hopV4Pool(hop);
       v4Pools.push(pool);
       flags = decodeUniV4HookAddressFlags(pool.hook);
     } catch (err) {
@@ -1554,9 +1553,11 @@ export function buildHookOevGateInputs(cand, { evalNowMs, headBlockNum = null, h
       hookAddress = flags.hookAddress ?? hookAddress;
       if (!hookAllowlist?.has(flags.hookAddress)) everyHookAllowed = false;
     }
+    // The cap judges the fee of the pool the hop is tied to: an unknown PoolKey fee, or a dynamic flag that states no
+    // number, fails the cap (hopCapFeePpm); a hop the hook rule refused already failed above.
     let dynBp;
     try {
-      dynBp = ((hopHookFeePpm(hop) ?? 0n) + 99n) / 100n;
+      dynBp = ((pool ? hopCapFeePpm(hop, pool) : hopHookFeePpm(hop) ?? 0n) + 99n) / 100n;
     } catch (err) {
       hookProblem ??= err?.code ?? "HOOK_FEE_INVALID_OR_POOL_PAUSED";
       dynBp = 10_000n; // a malformed or 100% fee fails the 50 bp cap
@@ -1743,6 +1744,17 @@ const compareSized = (a, b) => a.netProfitWei > b.netProfitWei ? -1 : a.netProfi
 // l1DataFeeWei is a sizing estimate for dry-run ranking only: it never reaches a live plan (W68: armed execution is
 // refused off the chains with no separate L1 data fee, see NO_L1_DATA_FEE_CHAIN_IDS).
 // Native settlement is 1:1. Other prices are operator inputs, and the armed signer still probes actual profit.
+
+/**
+ * The L1 data fee discovery sizes with: exactly 0 on a chain with no separate L1 data fee (Ethereum and the other
+ * NO_L1_DATA_FEE_CHAIN_IDS), whatever the config says, so a stray `l1DataFeeWei` can never shift sizing or ranking
+ * there; on a rollup the operator's estimate (dry-run ranking only), or null (unsized) when none is given.
+ */
+export function discoveryL1DataFeeWei(chainId, config = {}) {
+  if (NO_L1_DATA_FEE_CHAIN_IDS.has(chainId)) return 0n;
+  return config?.l1DataFeeWei ?? null;
+}
+
 async function rankDiscoveredFlashPlans({ rpc, config, env, live, now }) {
   const scan = await discoverFluidOpportunities({ rpc, config, nowMs: now() });
   const terms = live?.discoveryTerms?.(scan, config) ?? {};
@@ -1759,7 +1771,7 @@ async function rankDiscoveredFlashPlans({ rpc, config, env, live, now }) {
     try {
       const price = candidate.debtToken === ZERO_ADDRESS
         ? { numerator: 1n, denominator: 1n } : config.tokenWei?.[candidate.debtToken];
-      const l1DataFeeWei = config.l1DataFeeWei ?? (scan.chainId === 1 ? 0n : null);
+      const l1DataFeeWei = discoveryL1DataFeeWei(scan.chainId, config);
       if (!price || config.gasUnits === undefined || l1DataFeeWei === null) continue;
       let sources = scan.sources.filter((s) => s.token === candidate.debtToken && s.capacity > 0n);
       if (live?.discoverySourceMatches) sources = sources.filter((s) => live.discoverySourceMatches(id, scan.chainId, s));
@@ -1916,7 +1928,9 @@ export async function runScanOnce({
 
   let rpcHead = wsHead && typeof wsHead.number === "bigint" ? wsHead : null;
   let rpcError = null;
-  const activeRpc = cfg.useSample ? null : rpc || (cfg.rpcUrls.length ? sharedFailoverRpc(cfg, cfg.rpcUrls, now) : null);
+  // Every client is bound to the chain it serves: the scan list to UNIV4_FLUID_SCAN_CHAIN_ID (default 1), so an
+  // endpoint reporting another chain is dead and its head is never adopted.
+  const activeRpc = cfg.useSample ? null : rpc || (cfg.rpcUrls.length ? sharedFailoverRpc(cfg, cfg.rpcUrls, now, cfg.scanChainId) : null);
 
   // Discovery reads its own pinned head, so it runs alongside the head fetch and the feed hydration below.
   const discoveryEnabled = Boolean(cfg.discovery && !cfg.useSample);
@@ -2888,6 +2902,7 @@ export function bindDiscoveredFlashPlan({
   });
   const { binding } = bindV3Route({ ...route, chainId: scan.chainId, flash, steps },
     { executor, nativeUsdMicro, overrides: { amount: borrowAmount } });
+  assertBoundPlanCalls(binding);
   return {
     id: `univ4_fluid:${keccak256Hex(Buffer.from(candidate.opportunityId))}`, source: candidate.vault ? "fluid" : "univ4_fluid_spread",
     chainId: scan.chainId, kind: "V3", to: executor, data: binding.data, value: 0n, v3: binding,
@@ -2957,15 +2972,19 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
       ...(cfg.haltPath ? [path.resolve(cfg.haltPath)] : []),
     ]),
   ];
-  // The shared signer reads these caps again at signing time. Narrow only the session copy
-  // on the discovery chain during a cycle with a reservation.
+  // The shared signer reads these caps again at signing time. During a cycle with a discovery reservation the session
+  // copy narrows only the per-gas fee cap on that chain: with the plan's gasLimitCap (gasUnits) and the signer's
+  // inclusive fee cap, the gas part of the worst case stays within gasUnits x feeCapWei = the reservation. The
+  // per-transaction cost cap is NOT narrowed to that product: the shared signer adds the rollup / L1 data fee on top of
+  // gas, and a cap that excludes it would make the signer refuse every such plan. (A chain whose fee cap bounds only
+  // the base-fee part, maxFeeCapsBaseOnly, keeps the old narrowing: there the fee cap alone does not bound gas spend.)
   const sessionChains = new Map([...armedConfig.chains].map(([id, chain]) => [id, {
     ...chain,
     get maxFeeWei() {
       return projectedRevert?.chainId === id ? projectedRevert.feeCapWei : chain.maxFeeWei;
     },
     get maxTxCostWei() {
-      return projectedRevert?.chainId === id ? projectedRevert.reservedCostWei : chain.maxTxCostWei;
+      return projectedRevert?.chainId === id && chain.maxFeeCapsBaseOnly === true ? projectedRevert.reservedCostWei : chain.maxTxCostWei;
     },
     get minNetProfitWei() {
       const floorWei = usdMicroToWei(activeFloorMicros, nativeUsdFor(id));
@@ -2998,6 +3017,48 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
   const discoveryQuoteHook = cfg.discovery
     ? createEvmV3V4QuoteHook({ env: quoteEnv, addonPath: cfg.rustNapiPath, requireVerifiedAddon: true })
     : null;
+  let executeQueue = Promise.resolve();
+  const executeStats = { started: 0, finished: 0, maxInFlight: 0, inFlight: 0 };
+  async function executeOnce({ candidates, feedById, gateById, discoveryPlans = [], floorUsdMicrosOf }) {
+    executeStats.started++;
+    executeStats.inFlight++;
+    if (executeStats.inFlight > executeStats.maxInFlight) executeStats.maxInFlight = executeStats.inFlight;
+    try {
+      const built = buildUniv4FluidLivePlans({
+        candidates, feedById, routes, executorByChain, gateById, nativeUsdMicro: nativeUsdFor, hookAllowlists, v4Contracts, floorUsdMicrosOf,
+      });
+      // Last point this bot controls: whatever a route, a discovery config or the environment says, no plan is
+      // forwarded on a chain that charges a separate L1 data fee (bots are scan-only on rollups), and no plan whose
+      // bound calldata reaches a refused V4 router / PositionManager entry point (assertBoundPlanCalls).
+      const refusedOf = (p) => {
+        const chain = executionChainProblem(p.chainId);
+        if (chain) return chain;
+        try {
+          assertBoundPlanCalls(p);
+          return null;
+        } catch (err) {
+          return `${err?.code || "PLAN_CALL_UNDECODABLE"}: ${String(err?.message ?? "").slice(0, 120)}`;
+        }
+      };
+      const refused = new Map([...discoveryPlans, ...built.plans].map((p) => [p, refusedOf(p)]).filter(([, r]) => r));
+      // All discovery plans share one chain and the same worst-case gas reservation per cycle.
+      const eligible = discoveryPlans.filter((p) => !refused.has(p));
+      const affordable = eligible.filter((p) => p.reservedCostWei <= remainingRevertWei(p.chainId));
+      projectedRevert = affordable[0] ?? null;
+      try {
+        const res = await session.executePlans([...affordable, ...built.plans.filter((p) => !refused.has(p))].map(withOwnFloor));
+        return { ...res, planSkips: [...built.skipped,
+          ...[...refused].map(([{ id }, reason]) => ({ id, reason })),
+          ...eligible.filter((p) => !affordable.includes(p)).map(({ id }) => ({ id, reason: "DISCOVERY_ROLLING_REVERT_BUDGET" }))] };
+      } finally {
+        projectedRevert = null;
+        activeFloorMicros = highestFloorMicros;
+      }
+    } finally {
+      executeStats.inFlight--;
+      executeStats.finished++;
+    }
+  }
   return {
     signerAddress: session.signerAddress,
     chains: session.chains,
@@ -3029,27 +3090,15 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
         nativeUsdMicro: nativePrice, rollingBudgetWei: remainingRevertWei(chainId) });
       return { ...plan, floorUsdMicros: floor };
     },
-    async execute({ candidates, feedById, gateById, discoveryPlans = [], floorUsdMicrosOf }) {
-      const built = buildUniv4FluidLivePlans({
-        candidates, feedById, routes, executorByChain, gateById, nativeUsdMicro: nativeUsdFor, hookAllowlists, v4Contracts, floorUsdMicrosOf,
-      });
-      // Last point this bot controls: whatever a route, a discovery config or the environment says, no plan is
-      // forwarded on a chain that charges a separate L1 data fee (the signer cannot price it before PR #742).
-      const offChain = [...discoveryPlans, ...built.plans].filter((p) => executionChainProblem(p.chainId));
-      // All discovery plans share one chain and the same worst-case gas reservation per cycle.
-      const eligible = discoveryPlans.filter((p) => !offChain.includes(p));
-      const affordable = eligible.filter((p) => p.reservedCostWei <= remainingRevertWei(p.chainId));
-      projectedRevert = affordable[0] ?? null;
-      try {
-        const res = await session.executePlans([...affordable, ...built.plans.filter((p) => !offChain.includes(p))].map(withOwnFloor));
-        return { ...res, planSkips: [...built.skipped,
-          ...offChain.map(({ id, chainId }) => ({ id, reason: executionChainProblem(chainId) })),
-          ...eligible.filter((p) => !affordable.includes(p)).map(({ id }) => ({ id, reason: "DISCOVERY_ROLLING_REVERT_BUDGET" }))] };
-      } finally {
-        projectedRevert = null;
-        activeFloorMicros = highestFloorMicros;
-      }
+    // One execute at a time per engine session: the floor of the plan in hand (activeFloorMicros) and the discovery
+    // reservation (projectedRevert) are session state the signer reads mid-plan, so a second concurrent execute
+    // would overwrite them. Calls queue behind each other; a failed call never blocks the next one.
+    execute(args) {
+      const run = executeQueue.then(() => executeOnce(args));
+      executeQueue = run.catch(() => {});
+      return run;
     },
+    executeStats: () => ({ ...executeStats }),
     statusFields: () => session.statusFields(),
     close: () => session.close(),
   };

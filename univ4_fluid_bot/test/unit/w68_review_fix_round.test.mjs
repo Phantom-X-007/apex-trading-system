@@ -189,7 +189,9 @@ describe("P0-1: an unlisted V4 hook never reaches the signer", () => {
       const passed = R.evaluateUniv4FluidWithHookOevGate({ hook: inputs.hook, revm: null, env: DISARMED }).hookSafetyPassed;
       assert.equal(passed, want === ZERO || want === LISTED, label);
     };
-    const base = { hopId: "h", venue: "univ4" };
+    // every hop carries a known static PoolKey fee (W68 round 3: an unknown fee fails the cap on its own); the matrix
+    // judges the hook rule alone
+    const base = { hopId: "h", venue: "univ4", poolKeyFee: 500n };
     for (const [i, a] of locations.entries()) {
       for (const [na, va] of Object.entries(forms)) {
         check(a(base, va), [na]);
@@ -316,7 +318,9 @@ describe("P1-4: the allow-list is per chain, and the gates' pools are the route'
     const id = P.v4PoolKey(poolKey()).id;
     assert.throws(() => P.assertRouteV4Pools(v4Route(), { executor: EXECUTOR, gatePools: [{ id, hook: ZERO, fee: 3000n }] }), { code: "ROUTE_POOL_MISMATCH" });
     assert.throws(() => P.assertRouteV4Pools(v4Route(), { executor: EXECUTOR, gatePools: [{ id, hook: DELTA_HOOK, fee: 500n }] }), { code: "ROUTE_POOL_MISMATCH" });
-    assert.doesNotThrow(() => P.assertRouteV4Pools(v4Route(), { executor: EXECUTOR, gatePools: [{ id, hook: ZERO, fee: null }] }));
+    // W68 round 3 (P1): a gated pool with no known fee is no longer waved through; the exact fee binds it
+    assert.throws(() => P.assertRouteV4Pools(v4Route(), { executor: EXECUTOR, gatePools: [{ id, hook: ZERO, fee: null }] }), { code: "V4_POOL_FEE_UNKNOWN" });
+    assert.doesNotThrow(() => P.assertRouteV4Pools(v4Route(), { executor: EXECUTOR, gatePools: [{ id, hook: ZERO, fee: 500n }] }));
   });
 
   it("hydration: the declared PoolKey fee must agree with the pool id and with slot0 on a static pool", async () => {

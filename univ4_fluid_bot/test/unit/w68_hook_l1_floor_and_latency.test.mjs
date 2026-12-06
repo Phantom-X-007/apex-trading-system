@@ -210,8 +210,9 @@ describe("latency: fewer sequential round trips, same answers", () => {
         deadHits += 1;
         throw new Error("connect ECONNREFUSED");
       }
-      const { id } = JSON.parse(init.body);
-      const result = { number: "0x10", timestamp: "0x6b49d200", baseFeePerGas: "0x1", gasLimit: "0x1" };
+      const { id, method } = JSON.parse(init.body);
+      // W68 round 3: the scan client is bound to its chain (default 1), so the healthy endpoint reports chain 1
+      const result = method === "eth_chainId" ? "0x1" : { number: "0x10", timestamp: "0x6b49d200", baseFeePerGas: "0x1", gasLimit: "0x1" };
       return { status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id, result }) };
     };
     try {

@@ -72,26 +72,40 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   same check; and (3) the pools the route touches are exactly the pools the gates evaluated (same `PoolId`, hook and
   fee). A Fluid spread with a `univ4` neighbour states that pool as `neighborPoolKey`. The feed's `hookVerified` and
   `hookFlags` are ignored. Dynamic-fee pools are priced and gated with the live `slot0.lpFee`.
+- **Fee cap (50 bp, fail closed):** every V4 hop must carry a known `PoolKey` fee (a whole `poolKey`, or a bytes32 pool
+  id plus `poolKeyFee`); the route binding then proves it, because the `PoolId` hashes the fee. An unknown fee is refused
+  (`V4_POOL_FEE_UNKNOWN`), and a dynamic-fee pool (`0x800000`) must state the fee it charges (`beforeSwapFeePpm` / `Bps`
+  on the hop or its key, or a spread's `neighborFeePpm`) or it is refused (`DYNAMIC_FEE_UNRESOLVED`). The cap judges the
+  highest fee stated anywhere for the hop, a Fluid spread's neighbour fee fields included.
 - **What the route layer decodes:** the built steps (the exact calldata the executor runs), not the template shapes.
   `PoolKey` is read from every `IPoolManager` function that takes one: `initialize`, `modifyLiquidity`, `swap`, `donate`,
   `updateDynamicLPFee` and `setProtocolFee`, wherever the call is sent. A PoolManager the route names accepts only those
   and the keyless accounting calls (`sync`, `take`, `settle`, `settleFor`, `clear`, `mint`, `burn`). Uniswap's router
-  entry points (`execute`, `executeSigned`, `modifyLiquidities`, `modifyLiquiditiesWithoutUnlock`, `unlock`) and any
-  call to a contract listed in `UNIV4_FLUID_V4_CONTRACTS_<chainId>` are refused as undecodable. A raw step to any other
-  target is not a V4 call and is left alone; the executor's on-chain `allowedTargets` list still bounds it.
+  entry points (`execute`, both `executeSigned` forms, `modifyLiquidities`, `modifyLiquiditiesWithoutUnlock`, `unlock`),
+  the PositionManager's `multicall(bytes[])` (`0xac9650d8`) and `initializePool(PoolKey,uint160)` (`0xf7020405`), and any
+  call to a contract listed in `UNIV4_FLUID_V4_CONTRACTS_<chainId>` are refused as undecodable. The same refused set is
+  checked again on the bound calldata of every plan, feed and discovery alike, just before the signer
+  (`V4_CALL_REFUSED`). A raw step to any other target is not a V4 call and is left alone; the executor's on-chain
+  `allowedTargets` list still bounds it.
 - **Hydration consistency:** a hop's `PoolKey` fee must be one a pool can have, must hash (with the rest of the key) to
   the hop's pool id, and on a static pool must equal `slot0.lpFee`; a pool at a 100% LP fee is paused. Each failure
   skips that candidate with a reason code. All reads of one hydration come from one block: the head block when it is
   known, otherwise a single `aggregate3` call.
 - **Floors:** each plan is held to its own engine's USD floor (`UNIV4_MIN_PROFIT_USD`, `FLUID_ARB_MIN_PROFIT_USD`,
   `FLUID_LIQ_MIN_PROFIT_USD`) on the probed on-chain profit, net of gas and bid. A non-positive floor is refused at
-  configuration; an armed start that cannot convert the floors to wei on every armed chain exits 2.
+  configuration; an armed start that cannot convert the floors to wei on every armed chain exits 2. `live.execute` runs
+  one call at a time per session (a promise queue), so the floor of the plan in hand can never be another call's.
 - **Chains:** while armed, a plan is forwarded only on chains with no separate L1 data fee: 1 (Ethereum), 999 (HyperEVM),
   43114 (Avalanche C-Chain) and 11155111 (Sepolia). On every other chain the plan is dropped with
   `L2_L1_DATA_FEE_UNACCOUNTED` in `liveExecution.planSkips`; disarmed scanning and dry-run output there are unchanged.
-  The bot models no L1 data fee of its own: the shared signer will read and charge it (PR #742), and rollup execution
-  unlocks in a follow-up once that merges. That follow-up must also widen the discovery cost reservation, which today
-  narrows the session cost cap to exactly `gasUnits x feeCapWei` and would leave no room for a signer-charged fee.
+  The bot models no L1 data fee of its own: the shared signer reads and charges it (PR #742); the bot stays scan-only
+  on rollups. Discovery sizes with exactly zero L1 data fee on the chains above, whatever `l1DataFeeWei` its config
+  carries. The discovery cost reservation narrows only the per-gas fee cap (with `gasLimitCap = gasUnits` that bounds
+  the gas part to `gasUnits x feeCapWei`); the per-transaction cost cap is left at the chain's, so a signer-charged
+  data fee on top of gas is not refused.
+- **RPC chain binding:** every read-only client is bound to the chain it serves. The scan list (`UNIV4_FLUID_RPC_URLS`)
+  serves `UNIV4_FLUID_SCAN_CHAIN_ID` (default 1); an endpoint that reports another chain id is dead for that client and
+  its head is never adopted. Discovery's list is bound to the discovery `chainId`.
 - **One bad row never stops a cycle:** a malformed or paused candidate is skipped with a reason code
   (`rejectedCandidates` in `keeper_status.json`); the other candidates of every engine are still scanned.
 - **Before signing:** the halt files (`state/paper/GLOBAL_HALT`, `state/paper/mev_bot/HALT`, this bot's `HALT`; any stat error
