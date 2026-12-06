@@ -39,6 +39,7 @@ import {
   LAMPORTS_PER_SOL,
   RATE_SCALE,
   SOL_BASE_SIGNATURE_FEE_LAMPORTS,
+  SOL_MAX_TX_COMPUTE_UNITS,
   checkSlotFreshness,
   enforceDisarmedMode,
   errText,
@@ -96,6 +97,8 @@ export const MAX_TRIANGULAR_CYCLES_CEILING = 256;
 export const MAX_CROSS_POOLS = 64;
 /** Conservative compute budget charged for one Sanctum Infinity / reserve hop inside a 3-hop cycle. */
 export const SANCTUM_HOP_COMPUTE_UNITS = 150_000n;
+/** Solana's hard per-transaction compute ceiling: a 3-hop cycle whose summed hops exceed it can never land. */
+export { SOL_MAX_TX_COMPUTE_UNITS };
 export const TRIANGULAR_KIND = "sol_triangular_flash_arb";
 export const TRIANGULAR_EXECUTION_STATUS = "SHADOW_NO_3HOP_ROUTE_BUILDER";
 export const TIP_MODEL_FLAT = "FLAT_SHARE";
@@ -277,7 +280,8 @@ export function normalizePoolSnapshot(doc) {
   const lsts = [];
   for (const [i, entry] of doc.lsts.slice(0, MAX_LSTS).entries()) {
     const symbol = String(entry?.lstSymbol ?? "");
-    if (blockedIn(symbol, entry?.sanctum?.venue, entry?.programId)) {
+    // Hard Line 5: Drift's dSOL is refused by symbol and mint here too (file / static / live sources alike).
+    if (blockedIn(symbol, entry?.sanctum?.venue, entry?.programId) || isDriftLst(symbol) || isDriftLst(entry?.lstMint)) {
       rejections.push({ reason: "BLOCKED_PROTOCOL_DRIFT", where: `lsts[${i}]` });
       continue;
     }
@@ -894,6 +898,9 @@ export function evaluateTriangularCycle({ cycle, reserve, snapshotSlot, headSlot
   const best = search.best;
   const surplus = best.value;
   const computeUnits = cycle.hops.reduce((acc, h) => acc + h.computeUnits, 0n);
+  if (computeUnits > SOL_MAX_TX_COMPUTE_UNITS) {
+    return { ...refuse("CU_LIMIT_EXCEEDED", `3-hop compute ${computeUnits} > ${SOL_MAX_TX_COMPUTE_UNITS}`), evaluations: search.evaluations };
+  }
   const baseFee = SOL_BASE_SIGNATURE_FEE_LAMPORTS;
   const priorityFee = mulDivUp(computeUnits, microLamportsPerCu, 1_000_000n);
   const preTip = surplus - baseFee - priorityFee;
@@ -1108,7 +1115,15 @@ export function produceFromSnapshot({ doc, headSlot, config, jitoConfig = {}, ti
         else reject(res.reason, res.opportunityId, res.detail);
       }
       triangular.sort((a, b) =>
-        a.netProfitLamports !== b.netProfitLamports ? (a.netProfitLamports > b.netProfitLamports ? -1 : 1) : a.opportunityId < b.opportunityId ? -1 : 1,
+        a.netProfitLamports !== b.netProfitLamports
+          ? a.netProfitLamports > b.netProfitLamports
+            ? -1
+            : 1
+          : a.opportunityId < b.opportunityId
+            ? -1
+            : a.opportunityId > b.opportunityId
+              ? 1
+              : 0,
       );
     }
   }
@@ -1160,8 +1175,13 @@ export function createLiveOpportunityProducer({ source, config = loadProducerCon
   }
   // SOL_JITO_PRODUCER_DYNAMIC_TIP=1: the runner's P50 / P75 / P95 tip floors become the producer's dynamic auction telemetry
   // (an explicit jitoTipFloorP* in jitoConfig always wins).
+  const unset = (v) => v === undefined || v === null;
+  // Maps only when ALL THREE are unset: a partial explicit set is passed through untouched and refused by the policy.
   const withTipTelemetry = (jitoConfig) =>
-    config?.dynamicTip === true && (jitoConfig.jitoTipFloorP50Lamports === undefined || jitoConfig.jitoTipFloorP50Lamports === null)
+    config?.dynamicTip === true &&
+    unset(jitoConfig.jitoTipFloorP50Lamports) &&
+    unset(jitoConfig.jitoTipFloorP75Lamports) &&
+    unset(jitoConfig.jitoTipFloorP95Lamports)
       ? {
           ...jitoConfig,
           jitoTipFloorP50Lamports: jitoConfig.tipFloorP50Lamports,
@@ -1183,36 +1203,65 @@ export function createLiveOpportunityProducer({ source, config = loadProducerCon
       } catch (err) {
         read = { ok: false, reason: "POOL_SNAPSHOT_READ_FAILED", detail: errText(err, 120) };
       }
+      const unavailable = (reason, detail = "") => ({
+        schema: LIVE_PRODUCER_SCHEMA,
+        ok: false,
+        reason: String(reason).slice(0, 64),
+        detail,
+        headSlot: headSlot ?? null,
+        snapshotSlot: null,
+        lstOpportunities: [],
+        triangularOpportunities: [],
+        evaluatedPairs: 0,
+        evaluatedTriangularCycles: 0,
+        producedCount: 0,
+        triangularProducedCount: 0,
+        quoteEvaluations: 0,
+        rejections: { counts: {}, samples: [] },
+      });
       if (!read?.ok) {
-        last = {
-          schema: LIVE_PRODUCER_SCHEMA,
-          ok: false,
-          reason: String(read?.reason ?? "POOL_SNAPSHOT_UNAVAILABLE").slice(0, 64),
-          detail: read?.detail ?? "",
-          headSlot: headSlot ?? null,
-          snapshotSlot: null,
-          lstOpportunities: [],
-          triangularOpportunities: [],
-          evaluatedPairs: 0,
-          evaluatedTriangularCycles: 0,
-          producedCount: 0,
-          triangularProducedCount: 0,
-          quoteEvaluations: 0,
-          rejections: { counts: {}, samples: [] },
-        };
+        last = unavailable(read?.reason ?? "POOL_SNAPSHOT_UNAVAILABLE", read?.detail ?? "");
         lastDoc = null;
         return last;
       }
-      lastDoc = read.doc;
-      last = produceFromSnapshot({ doc: read.doc, headSlot, config, jitoConfig: withTipTelemetry(jitoConfig), tipCalibrator });
+      // P1-1: a document is only ever exposed (to the SOLJITO-8 fee reader) after it priced cleanly; cleared first, so a
+      // throw, a slot-stale / future / malformed snapshot leaves nothing behind.
+      lastDoc = null;
+      // P1-2: a live source that verified its own head (`getSlot`, after the accounts) reports it; the cycle prices against the
+      // newer of the two heads, so a +1 slot tick during the fetch is not a FUTURE_SLOT_SKEW. Bounded by maxSlotLag.
+      let effectiveHead = headSlot;
+      if (read.headSlot !== undefined && read.headSlot !== null) {
+        let rpcHead;
+        let snapHead;
+        let lag;
+        try {
+          rpcHead = toStrictBigInt(headSlot, "headSlot", { min: 1n });
+          snapHead = toStrictBigInt(read.headSlot, "snapshot headSlot", { min: 1n });
+          lag = toStrictBigInt(jitoConfig.maxSlotLag ?? DEFAULT_MAX_SLOT_LAG, "maxSlotLag", { min: 0n });
+        } catch (err) {
+          last = { ...unavailable("HEAD_SLOT_UNAVAILABLE", errText(err, 120)) };
+          return last;
+        }
+        if (snapHead > rpcHead + lag) {
+          last = unavailable("FUTURE_SLOT_SKEW", `snapshot head ${snapHead} ahead of scan head ${rpcHead} by more than ${lag}`);
+          return last;
+        }
+        if (snapHead > rpcHead) effectiveHead = snapHead;
+      }
+      last = produceFromSnapshot({ doc: read.doc, headSlot: effectiveHead, config, jitoConfig: withTipTelemetry(jitoConfig), tipCalibrator });
+      lastDoc = last.ok ? read.doc : null;
       return last;
+    },
+    /** W68: the head slot the last successful cycle priced against (null otherwise). */
+    latestHeadSlot() {
+      return last?.ok && lastDoc ? last.headSlot : null;
     },
     /**
      * W68: the snapshot document the last cycle priced (null after a failed read), for the snapshot-backed SOLJITO-8 KLend fee
      * reader. Read-only view; the caller re-checks age and reserve identity.
      */
     latestSnapshot() {
-      return lastDoc;
+      return last?.ok ? lastDoc : null;
     },
     /** Viewer-safe summary of the last cycle (counts and slots only; no paths, URLs or keys). */
     statusSummary() {

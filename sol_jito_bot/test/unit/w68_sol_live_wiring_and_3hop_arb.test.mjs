@@ -12,15 +12,17 @@ import test from "node:test";
 import { LiveArmViolationError } from "../../sol_rpc_safety.mjs";
 import { deriveScannerEnv } from "../../jito_bundle_broadcaster.mjs";
 import { KAMINO_U64_MAX, computeKaminoFlashFee, kaminoFlashFeeSfFromBp } from "../../lending_liq_scanner.mjs";
-import { ARB_DIRECTIONS } from "../../lst_clmm_scanner.mjs";
+import { ARB_DIRECTIONS, scanLstClmmOpportunities } from "../../lst_clmm_scanner.mjs";
 import * as P from "../../live_opportunity_producer.mjs";
 import * as W from "../../live_pool_snapshot_writer.mjs";
-import { calibrateFlashArbTipLamports, flashArbRequiredOut } from "../../sol_live_executor.mjs";
+import { DEFAULT_FLASH_MAX_TIP_LAMPORTS, calibrateFlashArbTipLamports, flashArbRequiredOut } from "../../sol_live_executor.mjs";
 import {
   createLiveSnapshotRefreshSource,
   createRunnerOpportunityProducer,
   createSnapshotKlendFlashFeeReader,
+  dynamicTipScanConfig,
   liveSnapshotNamesDrift,
+  loadRunnerConfig,
   main as solMain,
 } from "../../sol_jito_runner.mjs";
 
@@ -730,4 +732,291 @@ test("runner armed --once: keyless live refresh feeds the producer, the runtime 
   });
   assert.equal(args3.klendFlashFeeReader, null);
   process.exitCode = 0;
+});
+
+// =============================================================================
+// 6. Review fixes (Gemini adversarial review of 9c9aa9a3): P1-1 .. P1-3, P2-1 .. P2-3
+// =============================================================================
+
+const REVIEW_SRC = (docs) => {
+  let i = 0;
+  return { kind: "scripted", async readSnapshot() { const d = docs[Math.min(i, docs.length - 1)]; i += 1; return d; } };
+};
+
+test("P1-1: a slot-stale / future / malformed snapshot is never exposed to the fee reader; the reader checks schema and slots", async () => {
+  const good = whaleDoc({ asOfMs: 1_000 });
+  const stale = whaleDoc({ asOfMs: 1_000 });
+  stale.slot = (HEAD - 500n).toString();
+  const future = whaleDoc({ asOfMs: 1_000 });
+  future.kaminoWsolReserve.slot = (HEAD + 5n).toString();
+  const malformed = { ...whaleDoc({ asOfMs: 1_000 }), schema: "something.else" };
+  const producer = P.createLiveOpportunityProducer({
+    source: REVIEW_SRC([good, stale, good, future, good, malformed].map((doc) => ({ ok: true, reason: "OK", doc }))),
+    config: bigConfig(),
+    env: ENV0,
+  });
+  const seen = [];
+  for (let k = 0; k < 6; k += 1) {
+    const r = await producer.produce({ headSlot: HEAD, nowMs: 1_000, jitoConfig: JITO });
+    seen.push([r.ok ? "OK" : r.reason, producer.latestSnapshot() === null ? null : "doc", producer.latestHeadSlot()]);
+  }
+  assert.deepEqual(seen, [
+    ["OK", "doc", HEAD],
+    ["STALE_SLOT", null, null],
+    ["OK", "doc", HEAD],
+    ["FUTURE_SLOT_SKEW", null, null],
+    ["OK", "doc", HEAD],
+    ["POOL_SNAPSHOT_INVALID", null, null],
+  ]);
+
+  // The reader re-checks schema, both slots and (with a head) their lag, independently of the producer.
+  let doc = whaleDoc({ asOfMs: 5_000 });
+  let head = HEAD;
+  const reader = createSnapshotKlendFlashFeeReader({ latestSnapshot: () => doc, latestHeadSlot: () => head, maxSlotLag: 10n, maxAgeMs: 2_000, nowFn: () => 5_000 });
+  assert.ok((await reader({ reserve: ADDR.reserve })).flashLoanFeeSf > 0n);
+  const code = (p) => p.then(() => "OK", (e) => e.code);
+  doc = { ...whaleDoc({ asOfMs: 5_000 }), schema: "apex.other.v1" };
+  assert.equal(await code(reader({ reserve: ADDR.reserve })), "KLEND_FEE_TELEMETRY_MISSING");
+  for (const [field, value] of [["slot", "0"], ["slot", "-5"], ["slot", "abc"]]) {
+    doc = whaleDoc({ asOfMs: 5_000 });
+    doc[field] = value;
+    assert.equal(await code(reader({ reserve: ADDR.reserve })), "KLEND_FEE_TELEMETRY_MISSING", `${field}=${value}`);
+  }
+  doc = whaleDoc({ asOfMs: 5_000 });
+  delete doc.kaminoWsolReserve.slot;
+  assert.equal(await code(reader({ reserve: ADDR.reserve })), "KLEND_FEE_TELEMETRY_MISSING");
+  doc = whaleDoc({ asOfMs: 5_000 });
+  doc.kaminoWsolReserve.slot = (HEAD - 50n).toString();
+  assert.equal(await code(reader({ reserve: ADDR.reserve })), "SNAPSHOT_STALE", "reserve slot lag beyond maxSlotLag");
+  doc = whaleDoc({ asOfMs: 5_000 });
+  head = HEAD - 20n;
+  assert.equal(await code(reader({ reserve: ADDR.reserve })), "SNAPSHOT_STALE", "snapshot slot ahead of the head");
+});
+
+test("P1-2: a +1 slot tick during the live fetch still produces; a snapshot ahead of its own head or far ahead of the scan is refused", async () => {
+  const tick = whaleDoc({ asOfMs: 9_000 });
+  tick.slot = (HEAD + 1n).toString();
+  tick.headSlot = (HEAD + 1n).toString();
+  const mk = (doc) =>
+    createRunnerOpportunityProducer({
+      env: { ...ENV0, SOL_JITO_PRODUCER_MAX_BORROW_LAMPORTS: (20_000n * SOL).toString(), SOL_JITO_PRODUCER_BORROW_STEP_LAMPORTS: (SOL / 10n).toString() },
+      writerConfig: writerConfig(),
+      snapshotFetcher: async () => doc,
+    });
+  const ok = await mk(tick).produce({ headSlot: HEAD, nowMs: 9_000, jitoConfig: JITO });
+  assert.equal(ok.ok, true, ok.reason);
+  assert.equal(ok.headSlot, HEAD + 1n, "priced against the snapshot's verified head");
+  assert.equal(ok.triangularProducedCount, 3);
+  // The race the fix closes: the same document without its head is a FUTURE_SLOT_SKEW against the pre-fetch head.
+  const raced = { ...tick };
+  delete raced.headSlot;
+  assert.equal((await mk(raced).produce({ headSlot: HEAD, nowMs: 9_000, jitoConfig: JITO })).reason, "FUTURE_SLOT_SKEW");
+  // Strict: snapshot slot above its own head is refused by the source.
+  const ahead = { ...tick, slot: (HEAD + 3n).toString(), headSlot: (HEAD + 2n).toString() };
+  const r1 = await mk(ahead).produce({ headSlot: HEAD, nowMs: 9_000, jitoConfig: JITO });
+  assert.equal(r1.reason, "SNAPSHOT_SLOT_SKEW");
+  // A snapshot head more than maxSlotLag past the scan head is never trusted.
+  const lying = { ...tick, headSlot: (HEAD + 50n).toString() };
+  const r2 = await mk(lying).produce({ headSlot: HEAD, nowMs: 9_000, jitoConfig: { ...JITO, maxSlotLag: 10n } });
+  assert.equal(r2.reason, "FUTURE_SLOT_SKEW");
+});
+
+/** Armed --once harness: fake runtime that records every runCycle jitoConfig and candidate. */
+function recordingLive() {
+  const live = fakeLive();
+  live.configs = [];
+  live.cands = [];
+  const run = live.runCycle;
+  live.runCycle = async (args) => {
+    live.configs.push(args.jitoConfig);
+    live.cands.push(...(args.candidates ?? []));
+    return run.call(live, args);
+  };
+  return live;
+}
+
+async function armedOnce(t, { env = {}, doc, nowFn = undefined }) {
+  const dir = tmp(t);
+  const cfgFile = path.join(dir, "writer_config.json");
+  fs.writeFileSync(cfgFile, JSON.stringify(writerConfig()));
+  const live = recordingLive();
+  const fetched = [];
+  const res = await solMain(["--once", "--state-dir", dir], {
+    SOL_JITO_LIVE_ARMED: "1",
+    APEX_SOL_PRIVATE_KEY: "never-read",
+    SOL_RPC_PRIMARY_URL: "https://rpc.fake-solana.test/",
+    SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE: cfgFile,
+    ...env,
+  }, {
+    createRuntime: async () => live,
+    snapshotFetcher: async ({ nowMs }) => {
+      fetched.push(nowMs);
+      return { ...doc, asOfMs: nowMs };
+    },
+    loadKernels: async () => ({}),
+    fetchImpl: fakeHeadFetch().fetch,
+    ...(nowFn ? { nowFn } : {}),
+    stdout: () => {},
+    stderr: () => {},
+  });
+  process.exitCode = 0;
+  return { res, live, fetched };
+}
+
+/** 2-hop DISCOUNT doc with a live-writer head one slot past the scan head (the P1-2 race). */
+function tickDiscountDoc(dexPx, { liquidity = 10_000_000_000_000n } = {}) {
+  const doc = discountDoc(dexPx);
+  doc.lsts[0].pools[0].buy = clmmView((SOL * SOL) / dexPx, liquidity);
+  doc.slot = (HEAD + 1n).toString();
+  doc.headSlot = (HEAD + 1n).toString();
+  return doc;
+}
+
+test("P1-2 end to end: the +1 tick candidate reaches the live runtime; P2-3: deps.nowFn drives the scan clock", async (t) => {
+  const fixed = Date.now();
+  const { res, live, fetched } = await armedOnce(t, { doc: tickDiscountDoc(1_157_800_000n), nowFn: () => fixed });
+  assert.equal(res.ok, true);
+  assert.equal(res.status.liveProducer.ok, true, res.status.liveProducer.reason);
+  assert.equal(res.status.liveProducer.headSlot, String(HEAD + 1n));
+  assert.equal(live.cands.length, 1, "the producer's candidate passed the scanner at the reconciled head");
+  assert.deepEqual(fetched, [fixed], "scanArgs carries deps.nowFn");
+  assert.equal(live.configs[0].currentSlot, HEAD + 1n);
+});
+
+test("P1-3: SOL_JITO_PRODUCER_DYNAMIC_TIP=1 -> thin arb accepted, executor re-bids (recalibrateTip), fat arb tip capped at 5 SOL", async (t) => {
+  // Thin: the legacy P75 urgency floor refuses it; under the dynamic auction it reaches the runtime with recalibrateTip.
+  const thinLegacy = await armedOnce(t, { doc: tickDiscountDoc(1_159_800_000n) });
+  assert.equal(thinLegacy.live.cands.length, 0, "legacy scanner bid refuses the thin arb");
+  assert.ok(thinLegacy.live.configs.every((c) => c.recalibrateTip !== true), "default path unchanged");
+  const thin = await armedOnce(t, { doc: tickDiscountDoc(1_159_800_000n), env: { SOL_JITO_PRODUCER_DYNAMIC_TIP: "1" } });
+  assert.equal(thin.live.cands.length, 1, "dynamic: the thin arb is executable");
+  const cfg0 = thin.live.configs[0];
+  assert.equal(cfg0.recalibrateTip, true);
+  assert.deepEqual([cfg0.tipFloorP50Lamports, cfg0.tipFloorP75Lamports, cfg0.tipFloorP95Lamports], [15_000n, 60_000n, 250_000n], "live percentiles reach the executor");
+  // The executor's re-bid for that candidate (same function, same inputs) keeps net >= minProfit.
+  const cand = thin.live.cands[0];
+  const bid = calibrateFlashArbTipLamports({
+    grossProfitBeforeTipLamports: cand.grossProfitLamports - 5_000n - (400_000n * cfg0.microLamportsPerCu + 999_999n) / 1_000_000n,
+    minNetProfitLamports: cfg0.minProfitLamports,
+    tipFloorP50Lamports: cfg0.tipFloorP50Lamports,
+    tipFloorP75Lamports: cfg0.tipFloorP75Lamports,
+    tipFloorP95Lamports: cfg0.tipFloorP95Lamports,
+    targetShareBps: cfg0.targetTipShareBp,
+  });
+  assert.equal(bid.ok, true, bid.reason);
+
+  // Fat: the scanner's own share bid is capped at 5 SOL (or SOL_JITO_MAX_TIP_LAMPORTS when lower) under the dynamic auction.
+  const config = P.loadProducerConfig({ SOL_JITO_PRODUCER_MAX_BORROW_LAMPORTS: (2_000n * SOL).toString(), SOL_JITO_PRODUCER_BORROW_STEP_LAMPORTS: SOL.toString() });
+  const fatDoc = discountDoc(1_100_000_000n);
+  fatDoc.lsts[0].pools[0].buy = clmmView((SOL * SOL) / 1_100_000_000n, 400_000_000_000_000n);
+  const produced = P.produceFromSnapshot({ doc: fatDoc, headSlot: HEAD, config, jitoConfig: JITO });
+  assert.equal(produced.producedCount, 1);
+  const runnerJito = { ...loadRunnerConfig(ENV0).jitoConfig, currentSlot: HEAD };
+  const legacy = scanLstClmmOpportunities(produced.lstOpportunities, runnerJito).best;
+  const dyn = scanLstClmmOpportunities(produced.lstOpportunities, dynamicTipScanConfig(runnerJito)).best;
+  assert.ok(legacy.jito.optimalTipLamports > DEFAULT_FLASH_MAX_TIP_LAMPORTS, `legacy over-tips: ${legacy.jito.optimalTipLamports}`);
+  assert.equal(dyn.jito.optimalTipLamports, DEFAULT_FLASH_MAX_TIP_LAMPORTS);
+  assert.ok(dyn.netProfitLamports > legacy.netProfitLamports);
+  const lower = scanLstClmmOpportunities(produced.lstOpportunities, dynamicTipScanConfig({ ...runnerJito, maxTipLamports: 2_000_000_000n })).best;
+  assert.equal(lower.jito.optimalTipLamports, 2_000_000_000n, "a lower SOL_JITO_MAX_TIP_LAMPORTS still wins");
+  const executorBid = calibrateFlashArbTipLamports({ grossProfitBeforeTipLamports: dyn.grossProfitLamports, minNetProfitLamports: 50_000n });
+  assert.equal(executorBid.tipLamports, DEFAULT_FLASH_MAX_TIP_LAMPORTS, "the executor re-bid is capped at 5 SOL too");
+});
+
+test("P2-1: an unsafe snapshot write target fails the cycle closed; a symlinked writer config is refused", async (t) => {
+  const unsafe = createLiveSnapshotRefreshSource({
+    env: ENV0,
+    writerConfig: writerConfig(),
+    snapshotFetcher: async ({ nowMs }) => whaleDoc({ asOfMs: nowMs }),
+    writeFile: "ignored-by-the-fake-writer.json",
+    writeAtomic: () => {
+      throw new W.SnapshotRefusal("SNAPSHOT_PATH_UNSAFE");
+    },
+  });
+  const r = await unsafe.readSnapshot({ nowMs: 4_000 });
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, "SNAPSHOT_PATH_UNSAFE");
+  assert.equal(unsafe.statusSummary().writeErrors, 1);
+  // Any other write error is telemetry only: the validated document still prices in memory.
+  const flaky = createLiveSnapshotRefreshSource({
+    env: ENV0,
+    writerConfig: writerConfig(),
+    snapshotFetcher: async ({ nowMs }) => whaleDoc({ asOfMs: nowMs }),
+    writeFile: "x.json",
+    writeAtomic: () => {
+      throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+    },
+  });
+  assert.equal((await flaky.readSnapshot({ nowMs: 4_000 })).ok, true);
+
+  // Real atomic writer against a symlinked target (skipped where the OS refuses unprivileged symlinks).
+  const dir = tmp(t);
+  const real = path.join(dir, "real.json");
+  const link = path.join(dir, "link.json");
+  fs.writeFileSync(real, "{}");
+  let linked = true;
+  try {
+    fs.symlinkSync(real, link, "file");
+  } catch {
+    linked = false;
+  }
+  if (linked) {
+    const viaLink = createLiveSnapshotRefreshSource({ env: ENV0, writerConfig: writerConfig(), snapshotFetcher: async ({ nowMs }) => whaleDoc({ asOfMs: nowMs }), writeFile: link });
+    assert.equal((await viaLink.readSnapshot({ nowMs: 4_000 })).reason, "SNAPSHOT_PATH_UNSAFE");
+    fs.writeFileSync(real, JSON.stringify(writerConfig()));
+    assert.throws(() => createRunnerOpportunityProducer({ env: { ...ENV0, SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE: link } }), /symlinks refused/);
+  }
+  // Same refusal through an injected fs (always runs).
+  const fakeFs = {
+    lstatSync: () => ({ isSymbolicLink: () => true, isFile: () => false, size: 10 }),
+    readFileSync: () => {
+      throw new Error("must not be read");
+    },
+  };
+  assert.throws(() => createRunnerOpportunityProducer({ env: { ...ENV0, SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE: "cfg.json" }, fsImpl: fakeFs }), /symlinks refused/);
+  const dirFs = { ...fakeFs, lstatSync: () => ({ isSymbolicLink: () => false, isFile: () => false, size: 10 }) };
+  assert.throws(() => createRunnerOpportunityProducer({ env: { ...ENV0, SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE: "cfg.json" }, fsImpl: dirFs }), RangeError);
+});
+
+test("P2-2: a 3-hop cycle above Solana's 1,400,000 CU transaction limit is refused (CU_LIMIT_EXCEEDED)", () => {
+  const doc = whaleDoc();
+  doc.crossPools[0].computeUnits = "1000000";
+  const r = P.produceFromSnapshot({ doc, headSlot: HEAD, config: bigConfig(), jitoConfig: JITO });
+  assert.equal(r.triangularProducedCount, 0);
+  assert.equal(r.rejections.counts.CU_LIMIT_EXCEEDED, 3);
+  const fits = whaleDoc();
+  fits.crossPools[0].computeUnits = "500000";
+  const ok = P.produceFromSnapshot({ doc: fits, headSlot: HEAD, config: bigConfig(), jitoConfig: JITO });
+  assert.ok(ok.triangularProducedCount >= 1);
+  for (const o of ok.triangularOpportunities) assert.ok(o.computeUnits <= P.SOL_MAX_TX_COMPUTE_UNITS);
+});
+
+test("P2-3: partial explicit tip percentiles are never overwritten; dSOL refused in 2-hop snapshots; equal ids dedupe deterministically", async () => {
+  const doc = discountDoc(1_157_800_000n);
+  const producer = createRunnerOpportunityProducer({ env: { ...ENV0, SOL_JITO_PRODUCER_DYNAMIC_TIP: "1" }, source: P.createStaticPoolSnapshotSource(doc) });
+  const runnerJito = { ...JITO, tipFloorP50Lamports: 15_000n, tipFloorP75Lamports: 60_000n, tipFloorP95Lamports: 250_000n };
+  const partial = await producer.produce({ headSlot: HEAD, jitoConfig: { ...runnerJito, jitoTipFloorP75Lamports: 70_000n } });
+  assert.equal(partial.producedCount, 0);
+  assert.ok(partial.rejections.counts.INVALID_PRODUCER_CONFIG >= 1, "partial P75 refused, not silently replaced");
+  const full = await producer.produce({ headSlot: HEAD, jitoConfig: runnerJito });
+  assert.equal(full.producedCount, 1);
+
+  // dSOL in a file / static 2-hop snapshot, by symbol or by mint.
+  for (const lst of [{ lstSymbol: "dSOL" }, { lstSymbol: "JitoSOL", lstMint: DSOL_MINT }]) {
+    const d = discountDoc(1_157_800_000n);
+    d.lsts[0] = { ...d.lsts[0], ...lst };
+    const r = P.produceFromSnapshot({ doc: d, headSlot: HEAD, config: P.loadProducerConfig({}), jitoConfig: JITO });
+    assert.equal(r.producedCount, 0, JSON.stringify(lst));
+    assert.equal(r.rejections.counts.BLOCKED_PROTOCOL_DRIFT, 1, JSON.stringify(lst));
+  }
+
+  // Two cross pools whose ids collide (same 8-char tag, identical views): one survives, the duplicate is counted.
+  const dup = whaleDoc();
+  dup.crossPools.push({ ...dup.crossPools[0], address: `${ADDR.cross.slice(0, 8)}ZZZZ${ADDR.cross.slice(12)}` });
+  const r = P.produceFromSnapshot({ doc: dup, headSlot: HEAD, config: bigConfig(), jitoConfig: JITO });
+  const ids = r.triangularOpportunities.map((o) => o.opportunityId);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.ok(r.rejections.counts.DUPLICATE_OPPORTUNITY_ID >= 1);
+  const again = P.produceFromSnapshot({ doc: dup, headSlot: HEAD, config: bigConfig(), jitoConfig: JITO });
+  assert.deepEqual(again.triangularOpportunities, r.triangularOpportunities);
 });

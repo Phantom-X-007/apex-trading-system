@@ -54,6 +54,7 @@ import {
   appendRotatedEvent,
   atomicWriteFile,
   atomicWriteJson,
+  checkSlotFreshness,
   createCoalescedLoop,
   createSolanaReadOnlyRpcClient,
   createSolanaSafetyBreaker,
@@ -137,7 +138,13 @@ import {
   solanaDlmmQuote,
 } from "./native_speed_kernels.mjs";
 import { LiveExecutionRefusal, deriveScannerEnv, readLiveArmFlag } from "./jito_bundle_broadcaster.mjs";
-import { SOL_ARMED_KEY, calibrateFlashArbTipLamports, createSolLiveRuntime, readOpportunitySnapshot } from "./sol_live_executor.mjs";
+import {
+  DEFAULT_FLASH_MAX_TIP_LAMPORTS,
+  SOL_ARMED_KEY,
+  calibrateFlashArbTipLamports,
+  createSolLiveRuntime,
+  readOpportunitySnapshot,
+} from "./sol_live_executor.mjs";
 import {
   DRIFT_DSOL_MINT,
   POOL_SNAPSHOT_SCHEMA as LIVE_POOL_SNAPSHOT_SCHEMA,
@@ -1360,6 +1367,18 @@ export function createLiveSnapshotRefreshSource({
       if (liveSnapshotNamesDrift(doc)) return fail("BLOCKED_PROTOCOL_DRIFT", "snapshot names Drift / dSOL (Hard Line 5)");
       if (doc.asOfMs > nowMs + 1_000) return fail("SNAPSHOT_FUTURE_DATED");
       if (nowMs - doc.asOfMs > maxAgeMs) return fail("SNAPSHOT_STALE", `age ${nowMs - doc.asOfMs} ms > ${maxAgeMs} ms`);
+      // P1-2: the writer's own verified head (`getSlot` after the accounts). A snapshot ahead of it is refused; the head is
+      // reported so the producer prices against max(scan head, snapshot head) instead of a pre-fetch head.
+      let snapHead = null;
+      if (doc.headSlot !== undefined && doc.headSlot !== null) {
+        try {
+          snapHead = toStrictBigInt(doc.headSlot, "headSlot", { min: 1n });
+          const docSlot = toStrictBigInt(doc.slot, "slot", { min: 1n });
+          if (docSlot > snapHead) return fail("SNAPSHOT_SLOT_SKEW", `snapshot slot ${docSlot} ahead of its head ${snapHead}`);
+        } catch (err) {
+          return fail("SNAPSHOT_SLOT_SKEW", err);
+        }
+      }
       if (doc.slotSpread !== undefined && doc.slotSpread !== null) {
         let spread;
         try {
@@ -1373,14 +1392,16 @@ export function createLiveSnapshotRefreshSource({
         try {
           writeAtomic(writeFile, doc);
           stats.writes += 1;
-        } catch {
+        } catch (err) {
           stats.writeErrors += 1;
+          // A symlinked / non-regular target is an attack on the file other readers trust: refuse the cycle.
+          if (err?.code === "SNAPSHOT_PATH_UNSAFE") return fail("SNAPSHOT_PATH_UNSAFE", err);
         }
       }
       stats.ok += 1;
       stats.lastReason = "OK";
       stats.lastSlot = String(doc.slot ?? "");
-      return { ok: true, reason: "OK", doc };
+      return { ok: true, reason: "OK", doc, ...(snapHead !== null ? { headSlot: snapHead } : {}) };
     },
     /** Viewer-safe counters only (no RPC URL, no file path). */
     statusSummary() {
@@ -1402,8 +1423,11 @@ export function createLiveSnapshotRefreshSource({
 }
 
 function readWriterConfigFile(file, fsImpl = fs) {
-  const st = fsImpl.statSync(file);
-  if (!st.isFile() || st.size > MAX_WRITER_CONFIG_BYTES) throw new RangeError("SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE is not a small regular file");
+  // lstat: a symlinked config (pointing the writer at attacker-chosen accounts) is refused, not followed.
+  const st = fsImpl.lstatSync(file);
+  if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_WRITER_CONFIG_BYTES) {
+    throw new RangeError("SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE must be a small regular file (symlinks refused)");
+  }
   return JSON.parse(fsImpl.readFileSync(file, "utf8"));
 }
 
@@ -1454,9 +1478,16 @@ export function createRunnerOpportunityProducer({
  * `LiveExecutionRefusal` when there is no snapshot or it lacks the fee (`KLEND_FEE_TELEMETRY_MISSING`), when it is older than
  * `maxAgeMs` (`SNAPSHOT_STALE`), or when its reserve / market is not the one being borrowed from.
  */
-export function createSnapshotKlendFlashFeeReader({ latestSnapshot, maxAgeMs, nowFn = () => Date.now() } = {}) {
+export function createSnapshotKlendFlashFeeReader({
+  latestSnapshot,
+  maxAgeMs,
+  nowFn = () => Date.now(),
+  latestHeadSlot = null,
+  maxSlotLag = DEFAULT_MAX_SLOT_LAG,
+} = {}) {
   if (typeof latestSnapshot !== "function") throw new TypeError("latestSnapshot() is required");
   if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs < 100) throw new RangeError("maxAgeMs must be an integer >= 100");
+  const lagBound = toStrictBigInt(maxSlotLag, "maxSlotLag", { min: 0n });
   const missing = (detail) => new LiveExecutionRefusal("KLEND_FEE_TELEMETRY_MISSING", detail);
   return async function klendFlashFeeReader({ reserve = null } = {}) {
     const doc = latestSnapshot();
@@ -1465,9 +1496,25 @@ export function createSnapshotKlendFlashFeeReader({ latestSnapshot, maxAgeMs, no
     if (!Number.isSafeInteger(doc.asOfMs) || now - doc.asOfMs > maxAgeMs || doc.asOfMs > now + 1_000) {
       throw new LiveExecutionRefusal("SNAPSHOT_STALE", `klend fee telemetry older than ${maxAgeMs} ms`);
     }
+    if (doc.schema !== LIVE_POOL_SNAPSHOT_SCHEMA) throw missing("snapshot schema mismatch");
     const kr = doc.kaminoWsolReserve;
     if (!kr || typeof kr !== "object" || kr.flashLoanFeeSf === undefined || kr.flashLoanFeeSf === null || kr.flashLoanFeeSf === "") {
       throw missing("snapshot kaminoWsolReserve.flashLoanFeeSf missing");
+    }
+    let docSlot;
+    let reserveSlot;
+    try {
+      docSlot = toStrictBigInt(doc.slot, "slot", { min: 1n });
+      reserveSlot = toStrictBigInt(kr.slot, "kaminoWsolReserve.slot", { min: 1n });
+    } catch (err) {
+      throw missing(`snapshot slots invalid: ${errText(err, 80)}`);
+    }
+    const head = typeof latestHeadSlot === "function" ? latestHeadSlot() : null;
+    if (head !== null && head !== undefined) {
+      for (const [label, dataSlot] of [["snapshotSlot", docSlot], ["kaminoReserveSlot", reserveSlot]]) {
+        const fresh = checkSlotFreshness({ dataSlot, currentSlot: head, maxSlotLag: lagBound, label });
+        if (!fresh.ok) throw new LiveExecutionRefusal("SNAPSHOT_STALE", `${fresh.reason}: ${fresh.detail}`);
+      }
     }
     if (String(kr.lendingMarket ?? "") !== KAMINO_MAIN_MARKET) throw missing("snapshot reserve is not on the Kamino Main Market");
     if (!reserve || !kr.address || String(kr.address) !== String(reserve)) throw missing("snapshot reserve does not match the borrowed reserve");
@@ -1532,6 +1579,25 @@ export async function startRunnerSpeedStack({
     log(`[sol_jito_runner] speed stack disabled: ${errText(err, 200)}\n`);
     return { speedStack: null, rpcClient, reason: "SPEED_STACK_FAILED" };
   }
+}
+
+/**
+ * P1-3: scanner config under `SOL_JITO_PRODUCER_DYNAMIC_TIP=1`. The scanner stays the executable / EV gate, but its legacy
+ * urgency-anchored floor (P75 for `competitive`) would refuse thin arbs the dynamic auction prices, and its share bid had no
+ * absolute cap. Floors drop to Jito's static minimum (the calibrator's own acceptance bound, `gross - minNet >= minTip`) and
+ * the bid is capped at SOL_JITO_MAX_TIP_LAMPORTS or the executor's 5 SOL ceiling. The live executor then re-bids exactly.
+ */
+export function dynamicTipScanConfig(jitoConfig) {
+  return {
+    ...jitoConfig,
+    tipFloorP50Lamports: 0n,
+    tipFloorP75Lamports: 0n,
+    tipFloorP95Lamports: 0n,
+    maxTipLamports:
+      jitoConfig.maxTipLamports !== null && jitoConfig.maxTipLamports !== undefined && jitoConfig.maxTipLamports < DEFAULT_FLASH_MAX_TIP_LAMPORTS
+        ? jitoConfig.maxTipLamports
+        : DEFAULT_FLASH_MAX_TIP_LAMPORTS,
+  };
 }
 
 /**
@@ -1675,11 +1741,16 @@ export async function runScanOnce({
     else {
       try {
         producerCycle = await opportunityProducer.produce({ headSlot: rpcHead.slot, nowMs: scanAtMs, jitoConfig: effectiveJitoConfig });
+        // P1-2: the live snapshot verified a newer head during its fetch; the scanner re-checks against the same head.
+        if (producerCycle?.ok && typeof producerCycle.headSlot === "bigint" && producerCycle.headSlot > rpcHead.slot) {
+          effectiveJitoConfig.currentSlot = producerCycle.headSlot;
+        }
       } catch (err) {
         producerCycle = { ok: false, reason: "PRODUCER_ERROR", detail: errText(err, 160), lstOpportunities: [] };
       }
     }
   }
+  const dynamicTip = opportunityProducer?.config?.dynamicTip === true;
   const lstInputs = mergeLstInputs(
     baseLstInputs,
     Array.isArray(producerCycle?.lstOpportunities) ? producerCycle.lstOpportunities : [],
@@ -1707,7 +1778,7 @@ export async function runScanOnce({
 
   if (breakerStatus.ok && !rpcError) {
     lendingSummary = scanLendingLiquidations(lendingInputs, effectiveJitoConfig);
-    lstSummary = scanLstClmmOpportunities(lstInputs, effectiveJitoConfig);
+    lstSummary = scanLstClmmOpportunities(lstInputs, dynamicTip ? dynamicTipScanConfig(effectiveJitoConfig) : effectiveJitoConfig);
 
     const candidates = [
       ...lendingSummary.results.filter((r) => r.executable),
@@ -1773,7 +1844,9 @@ export async function runScanOnce({
       liveCycle = await runLiveCycleTopK({
         live,
         candidates: liveCandidates,
-        jitoConfig: effectiveJitoConfig,
+        // P1-3: under the dynamic auction the executor re-bids every candidate with calibrateFlashArbTipLamports (live
+        // P50 / P75 / P95, SOL_JITO_MAX_TIP_LAMPORTS or the 5 SOL cap) instead of the scanner's legacy bid.
+        jitoConfig: dynamicTip ? { ...effectiveJitoConfig, recalibrateTip: true } : effectiveJitoConfig,
         maxCandidates: cfg.maxCandidatesPerCycle ?? DEFAULT_MAX_CANDIDATES_PER_CYCLE,
         maxSends: cfg.maxSendsPerCycle ?? 1,
       });
@@ -2012,6 +2085,8 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
     if (feeFlag === "1" && opportunityProducer && typeof opportunityProducer.latestSnapshot === "function") {
       klendFlashFeeReader = createSnapshotKlendFlashFeeReader({
         latestSnapshot: () => opportunityProducer.latestSnapshot(),
+        latestHeadSlot: typeof opportunityProducer.latestHeadSlot === "function" ? () => opportunityProducer.latestHeadSlot() : null,
+        maxSlotLag: cfg.jitoConfig.maxSlotLag,
         maxAgeMs: opportunityProducer.config?.snapshotMaxAgeMs ?? 2_000,
         nowFn: deps.nowFn ?? (() => Date.now()),
       });
@@ -2093,6 +2168,7 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
     env: scannerEnv,
     config: cfg,
     breaker,
+    ...(deps.nowFn ? { nowFn: deps.nowFn } : {}),
     fetchImpl,
     rpcClient: scanRpc,
     live: runtime,
@@ -2264,7 +2340,16 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       return fatal(err, "speed stack");
     }
   }
-  const scanArgs = { env, config: cfg, breaker, rpcClient: sharedRpc, catalogFeeder: sharedFeeder, speedStack, opportunityProducer };
+  const scanArgs = {
+    env,
+    config: cfg,
+    breaker,
+    rpcClient: sharedRpc,
+    catalogFeeder: sharedFeeder,
+    speedStack,
+    opportunityProducer,
+    ...(deps.nowFn ? { nowFn: deps.nowFn } : {}),
+  };
 
   if (cli.once) {
     const res = await runScanOnce(scanArgs);
