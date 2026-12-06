@@ -40,6 +40,7 @@
  */
 
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -76,6 +77,8 @@ import {
   URGENCY_TIERS,
 } from "./jito_tip_engine.mjs";
 import {
+  KAMINO_MAIN_MARKET,
+  KAMINO_U64_MAX,
   SAMPLE_LENDING_OBLIGATIONS,
   VERIFIED_LENDING_PROTOCOLS,
   scanLendingLiquidations,
@@ -133,8 +136,19 @@ import {
   solanaCpmmQuote,
   solanaDlmmQuote,
 } from "./native_speed_kernels.mjs";
-import { deriveScannerEnv, readLiveArmFlag } from "./jito_bundle_broadcaster.mjs";
-import { SOL_ARMED_KEY, createSolLiveRuntime, readOpportunitySnapshot } from "./sol_live_executor.mjs";
+import { LiveExecutionRefusal, deriveScannerEnv, readLiveArmFlag } from "./jito_bundle_broadcaster.mjs";
+import { SOL_ARMED_KEY, calibrateFlashArbTipLamports, createSolLiveRuntime, readOpportunitySnapshot } from "./sol_live_executor.mjs";
+import {
+  DRIFT_DSOL_MINT,
+  POOL_SNAPSHOT_SCHEMA as LIVE_POOL_SNAPSHOT_SCHEMA,
+  SNAPSHOT_READ_ONLY_RPC_METHODS,
+  createSnapshotRpcClient,
+  fetchLivePoolSnapshot,
+  isDriftLst,
+  normalizeWriterConfig,
+  serializeSnapshot,
+  writeLivePoolSnapshotAtomic,
+} from "./live_pool_snapshot_writer.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 
@@ -1260,19 +1274,211 @@ function mergeLstInputs(base, produced) {
   return [...base, ...produced.filter((o) => !ids.has(String(o?.opportunityId ?? "")))];
 }
 
+export const LIVE_SNAPSHOT_SOURCE_SCHEMA = "apex.sol_jito_bot.live_snapshot_refresh.v1";
+const SNAPSHOT_REASON_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+const MAX_WRITER_CONFIG_BYTES = 256 * 1024;
+
+function namesDrift(...values) {
+  return values.some((v) => v !== undefined && v !== null && (isBlockedProtocol(v) || isDriftLst(v) || String(v) === DRIFT_DSOL_MINT));
+}
+
+/** Hard Line 5 re-check of a fetched snapshot's identity fields (LST symbols / mints, pool accounts / programs, cross tokens). */
+export function liveSnapshotNamesDrift(doc) {
+  const kr = doc?.kaminoWsolReserve ?? {};
+  if (namesDrift(kr.address, kr.lendingMarket, kr.liquidityMint, kr.programId)) return true;
+  for (const l of Array.isArray(doc?.lsts) ? doc.lsts : []) {
+    if (namesDrift(l?.lstSymbol, l?.lstMint, l?.programId, l?.sanctum?.venue)) return true;
+    for (const p of Array.isArray(l?.pools) ? l.pools : []) if (namesDrift(p?.dexVenue, p?.address, p?.programId, p?.kind)) return true;
+  }
+  for (const p of Array.isArray(doc?.crossPools) ? doc.crossPools : []) {
+    if (namesDrift(p?.dexVenue, p?.address, p?.programId, p?.kind, p?.tokenA, p?.tokenB)) return true;
+  }
+  return false;
+}
+
+function snapshotRpcUrlsFrom(env) {
+  const raw = [env.SOL_JITO_SNAPSHOT_RPC_URLS].filter(Boolean).join(",") ||
+    [env.SOL_RPC_PRIMARY_URL, env.SOL_RPC_FALLBACK_URL, env.SOL_RPC_URLS].filter(Boolean).join(",");
+  const urls = String(raw).split(/[,\s]+/).map((u) => u.trim()).filter(Boolean);
+  return urls.length ? urls : [DEFAULT_PUBLIC_SOL_RPC_URL];
+}
+
 /**
- * Builds the read-only live opportunity producer (SOLJITO-1) from `SOL_JITO_POOL_SNAPSHOT_FILE`, or wraps an injected source.
- * Returns null when no source is configured or `SOL_JITO_PRODUCER=0`. Throws on an invalid producer config (fail closed).
+ * W68: live snapshot refresh source. Each `readSnapshot({ headSlot, nowMs })` fetches one single-slot-consistent snapshot with
+ * PR #705's writer (`fetchLivePoolSnapshot`) over the strictly read-only 3-method allowlist (`getMultipleAccounts`, `getSlot`,
+ * `getEpochInfo`), using ONLY the keyless, disarmed scanner env. The fresh, validated document is handed to the producer in
+ * memory (the same JSON round trip the file path takes) and, when `writeFile` is set, also written atomically with
+ * `writeLivePoolSnapshotAtomic` for any other reader. Fails closed (no candidates, structured `reason`, never throws) on
+ * `SNAPSHOT_SLOT_SKEW`, `SNAPSHOT_STALE`, `BLOCKED_PROTOCOL_DRIFT` or any fetch / decode refusal. A failed atomic write is
+ * counted in telemetry; it never blocks the in-memory hand-off.
  */
-export function createRunnerOpportunityProducer({ env, source = null } = {}) {
+export function createLiveSnapshotRefreshSource({
+  env,
+  writerConfig,
+  snapshotFetcher = null,
+  rpc = null,
+  fetchImpl = globalThis.fetch,
+  writeFile = null,
+  maxAgeMs = 2_000,
+  timeoutMs = 4_000,
+  writeAtomic = writeLivePoolSnapshotAtomic,
+} = {}) {
+  assertKeylessEnv(env, "the live snapshot refresh");
+  enforceDisarmedMode(env);
+  if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs < 100) throw new RangeError("live snapshot maxAgeMs must be an integer >= 100");
+  // Validates (and refuses Drift / dSOL in) the writer config before any network I/O.
+  const cfg = normalizeWriterConfig(writerConfig);
+  let fetcher = snapshotFetcher;
+  if (fetcher === null) {
+    const client = rpc ?? createSnapshotRpcClient({ rpcUrls: snapshotRpcUrlsFrom(env), fetchImpl, timeoutMs });
+    fetcher = ({ nowMs }) => fetchLivePoolSnapshot({ config: cfg, rpc: client, nowMs: () => nowMs });
+  }
+  if (typeof fetcher !== "function") throw new TypeError("snapshotFetcher must be a function");
+  const stats = { refreshes: 0, ok: 0, failures: 0, writes: 0, writeErrors: 0, reasonCounts: {}, lastReason: null, lastSlot: null };
+  const fail = (reason, detail = "") => {
+    const code = SNAPSHOT_REASON_RE.test(String(reason)) ? String(reason) : "LIVE_SNAPSHOT_FETCH_FAILED";
+    stats.failures += 1;
+    stats.lastReason = code;
+    stats.reasonCounts[code] = (stats.reasonCounts[code] ?? 0) + 1;
+    return { ok: false, reason: code, detail: redactUrl(errText(detail, 160)) };
+  };
+  return Object.freeze({
+    kind: "live_rpc",
+    schema: LIVE_SNAPSHOT_SOURCE_SCHEMA,
+    readOnlyRpcMethods: [...SNAPSHOT_READ_ONLY_RPC_METHODS],
+    async readSnapshot({ nowMs = Date.now() } = {}) {
+      enforceDisarmedMode(env);
+      stats.refreshes += 1;
+      let doc;
+      try {
+        const raw = await fetcher({ nowMs, config: cfg });
+        doc = JSON.parse(serializeSnapshot(raw)); // identical shape to what the file source hands over
+      } catch (err) {
+        return fail(err?.code ?? "LIVE_SNAPSHOT_FETCH_FAILED", err);
+      }
+      if (!doc || doc.schema !== LIVE_POOL_SNAPSHOT_SCHEMA) return fail("SNAPSHOT_SCHEMA_MISMATCH");
+      if (liveSnapshotNamesDrift(doc)) return fail("BLOCKED_PROTOCOL_DRIFT", "snapshot names Drift / dSOL (Hard Line 5)");
+      if (doc.asOfMs > nowMs + 1_000) return fail("SNAPSHOT_FUTURE_DATED");
+      if (nowMs - doc.asOfMs > maxAgeMs) return fail("SNAPSHOT_STALE", `age ${nowMs - doc.asOfMs} ms > ${maxAgeMs} ms`);
+      if (doc.slotSpread !== undefined && doc.slotSpread !== null) {
+        let spread;
+        try {
+          spread = toStrictBigInt(doc.slotSpread, "slotSpread", { min: 0n });
+        } catch (err) {
+          return fail("SNAPSHOT_SLOT_SKEW", err);
+        }
+        if (spread > cfg.maxSlotSpread) return fail("SNAPSHOT_SLOT_SKEW", `slot spread ${spread} > ${cfg.maxSlotSpread}`);
+      }
+      if (writeFile) {
+        try {
+          writeAtomic(writeFile, doc);
+          stats.writes += 1;
+        } catch {
+          stats.writeErrors += 1;
+        }
+      }
+      stats.ok += 1;
+      stats.lastReason = "OK";
+      stats.lastSlot = String(doc.slot ?? "");
+      return { ok: true, reason: "OK", doc };
+    },
+    /** Viewer-safe counters only (no RPC URL, no file path). */
+    statusSummary() {
+      return {
+        schema: LIVE_SNAPSHOT_SOURCE_SCHEMA,
+        kind: "live_rpc",
+        refreshes: stats.refreshes,
+        ok: stats.ok,
+        failures: stats.failures,
+        writes: stats.writes,
+        writeErrors: stats.writeErrors,
+        writesToFile: Boolean(writeFile),
+        lastReason: stats.lastReason,
+        lastSlot: stats.lastSlot,
+        reasonCounts: { ...stats.reasonCounts },
+      };
+    },
+  });
+}
+
+function readWriterConfigFile(file, fsImpl = fs) {
+  const st = fsImpl.statSync(file);
+  if (!st.isFile() || st.size > MAX_WRITER_CONFIG_BYTES) throw new RangeError("SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE is not a small regular file");
+  return JSON.parse(fsImpl.readFileSync(file, "utf8"));
+}
+
+/**
+ * Builds the read-only live opportunity producer (SOLJITO-1) from, in order: an injected source; W68's live snapshot refresh
+ * (`SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE`, a PR #705 writer config, optionally also writing `SOL_JITO_POOL_SNAPSHOT_FILE`);
+ * or the `SOL_JITO_POOL_SNAPSHOT_FILE` reader. Returns null when no source is configured or `SOL_JITO_PRODUCER=0`. Throws on an
+ * invalid producer / writer config, Drift / dSOL in it, or a key-bearing env (fail closed). The producer always gets the
+ * PR #707 `calibrateFlashArbTipLamports` calibrator; it is used only under `SOL_JITO_PRODUCER_DYNAMIC_TIP=1`.
+ */
+export function createRunnerOpportunityProducer({
+  env,
+  source = null,
+  snapshotFetcher = null,
+  snapshotRpc = null,
+  fetchImpl = globalThis.fetch,
+  writerConfig = null,
+  fsImpl = fs,
+} = {}) {
   assertKeylessEnv(env, "the live opportunity producer");
   const config = loadProducerConfig(env);
   if (!config.enabled) return null;
-  const resolved = source ?? (config.snapshotFile
-    ? createPoolSnapshotFileSource({ file: path.resolve(config.snapshotFile), maxAgeMs: config.snapshotMaxAgeMs })
-    : null);
+  const liveConfigFile = env.SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE ? String(env.SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE).trim() : "";
+  let resolved = source;
+  if (!resolved && (liveConfigFile || writerConfig)) {
+    resolved = createLiveSnapshotRefreshSource({
+      env,
+      writerConfig: writerConfig ?? readWriterConfigFile(path.resolve(liveConfigFile), fsImpl),
+      snapshotFetcher,
+      rpc: snapshotRpc,
+      fetchImpl,
+      writeFile: config.snapshotFile ? path.resolve(config.snapshotFile) : null,
+      maxAgeMs: config.snapshotMaxAgeMs,
+      timeoutMs: parseOptionalPositiveIntEnv(env, "SOL_JITO_RPC_TIMEOUT_MS", 4_000, 500),
+    });
+  }
+  if (!resolved && config.snapshotFile) {
+    resolved = createPoolSnapshotFileSource({ file: path.resolve(config.snapshotFile), maxAgeMs: config.snapshotMaxAgeMs });
+  }
   if (!resolved) return null;
-  return createLiveOpportunityProducer({ source: resolved, config, env });
+  return createLiveOpportunityProducer({ source: resolved, config, env, tipCalibrator: calibrateFlashArbTipLamports });
+}
+
+/**
+ * W68 (closes PR #707 P2-1): snapshot-backed SOLJITO-8 `klendFlashFeeReader` for `createSolLiveRuntime`. Answers from the
+ * snapshot the producer last priced, so the live floor checks the same on-chain `flashLoanFeeSf` (2^60-scaled) the candidate was
+ * sized with; the executor then refuses `KLEND_FLASH_FEE_EXCEEDS_CONFIG` / `KLEND_FLASH_LOAN_DISABLED`. Fails closed with a
+ * `LiveExecutionRefusal` when there is no snapshot or it lacks the fee (`KLEND_FEE_TELEMETRY_MISSING`), when it is older than
+ * `maxAgeMs` (`SNAPSHOT_STALE`), or when its reserve / market is not the one being borrowed from.
+ */
+export function createSnapshotKlendFlashFeeReader({ latestSnapshot, maxAgeMs, nowFn = () => Date.now() } = {}) {
+  if (typeof latestSnapshot !== "function") throw new TypeError("latestSnapshot() is required");
+  if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs < 100) throw new RangeError("maxAgeMs must be an integer >= 100");
+  const missing = (detail) => new LiveExecutionRefusal("KLEND_FEE_TELEMETRY_MISSING", detail);
+  return async function klendFlashFeeReader({ reserve = null } = {}) {
+    const doc = latestSnapshot();
+    if (!doc || typeof doc !== "object") throw missing("no live pool snapshot this cycle");
+    const now = nowFn();
+    if (!Number.isSafeInteger(doc.asOfMs) || now - doc.asOfMs > maxAgeMs || doc.asOfMs > now + 1_000) {
+      throw new LiveExecutionRefusal("SNAPSHOT_STALE", `klend fee telemetry older than ${maxAgeMs} ms`);
+    }
+    const kr = doc.kaminoWsolReserve;
+    if (!kr || typeof kr !== "object" || kr.flashLoanFeeSf === undefined || kr.flashLoanFeeSf === null || kr.flashLoanFeeSf === "") {
+      throw missing("snapshot kaminoWsolReserve.flashLoanFeeSf missing");
+    }
+    if (String(kr.lendingMarket ?? "") !== KAMINO_MAIN_MARKET) throw missing("snapshot reserve is not on the Kamino Main Market");
+    if (!reserve || !kr.address || String(kr.address) !== String(reserve)) throw missing("snapshot reserve does not match the borrowed reserve");
+    let flashLoanFeeSf;
+    try {
+      flashLoanFeeSf = toStrictBigInt(kr.flashLoanFeeSf, "flashLoanFeeSf", { min: 0n, max: KAMINO_U64_MAX });
+    } catch (err) {
+      throw missing(errText(err, 80));
+    }
+    return { flashLoanFeeSf, source: "live_pool_snapshot", snapshotSlot: String(doc.slot ?? "") };
+  };
 }
 
 /** Refuses (LiveArmViolationError) an env that still carries a key-named variable: it must come from `deriveScannerEnv`. */
@@ -1662,6 +1868,8 @@ export async function runScanOnce({
             ...(producerSkipped ? { skipped: producerSkipped } : {}),
             ...(producerCycle?.reason === "PRODUCER_ERROR" ? { ok: false, reason: "PRODUCER_ERROR" } : {}),
             producedThisCycle: Array.isArray(producerCycle?.lstOpportunities) ? producerCycle.lstOpportunities.length : 0,
+            // W68: 3-hop cycles are shadow telemetry (no 3-hop route builder in the live executor yet); never sent.
+            triangularThisCycle: Array.isArray(producerCycle?.triangularOpportunities) ? producerCycle.triangularOpportunities.length : 0,
           },
         }
       : {}),
@@ -1778,7 +1986,13 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
       opportunityProducer =
         deps.opportunityProducer !== undefined
           ? deps.opportunityProducer
-          : createRunnerOpportunityProducer({ env: scannerEnv, source: deps.poolSnapshotSource ?? null });
+          : createRunnerOpportunityProducer({
+              env: scannerEnv,
+              source: deps.poolSnapshotSource ?? null,
+              snapshotFetcher: deps.snapshotFetcher ?? null,
+              snapshotRpc: deps.snapshotRpc ?? null,
+              fetchImpl: deps.fetchImpl ?? globalThis.fetch,
+            });
     } catch (err) {
       log(`[sol_jito_runner] ARMED PREFLIGHT REFUSED (${SOL_ARMED_KEY}=1): producer config: ${errText(err, 200)}\n`);
       process.exitCode = 2;
@@ -1789,6 +2003,25 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
   // SOL_JITO_LIVE_SLIPPAGE_BPS explicitly (the leg-2 on-chain profit floor of R-219 is unchanged either way).
   const liveSlippageExplicit = env.SOL_JITO_LIVE_SLIPPAGE_BPS !== undefined && String(env.SOL_JITO_LIVE_SLIPPAGE_BPS).trim() !== "";
   const runtimeEnv = liveSlippageExplicit ? env : { ...env, SOL_JITO_LIVE_SLIPPAGE_BPS: String(cfg.jitoConfig.lstSlippageBufferBp) };
+  // W68 (PR #707 P2-1): with a snapshot-backed producer the live floor re-checks the KLend fee against that snapshot
+  // (SOLJITO-8 enforced instead of null). SOL_JITO_KLEND_FEE_FROM_SNAPSHOT=0 opts out; anything but 0 / 1 refuses.
+  let klendFlashFeeReader = null;
+  try {
+    const feeFlag = String(env.SOL_JITO_KLEND_FEE_FROM_SNAPSHOT ?? "1").trim() || "1";
+    if (feeFlag !== "0" && feeFlag !== "1") throw new RangeError("SOL_JITO_KLEND_FEE_FROM_SNAPSHOT must be 0 or 1");
+    if (feeFlag === "1" && opportunityProducer && typeof opportunityProducer.latestSnapshot === "function") {
+      klendFlashFeeReader = createSnapshotKlendFlashFeeReader({
+        latestSnapshot: () => opportunityProducer.latestSnapshot(),
+        maxAgeMs: opportunityProducer.config?.snapshotMaxAgeMs ?? 2_000,
+        nowFn: deps.nowFn ?? (() => Date.now()),
+      });
+    }
+  } catch (err) {
+    log(`[sol_jito_runner] ARMED PREFLIGHT REFUSED (${SOL_ARMED_KEY}=1): ${errText(err, 200)}
+`);
+    process.exitCode = 2;
+    return { ok: false, exitCode: 2, armed: true, problems: [`KLEND_FEE_READER_CONFIG_INVALID (${errText(err, 160)})`] };
+  }
   let runtime;
   try {
     runtime = await (deps.createRuntime ?? createSolLiveRuntime)({
@@ -1800,6 +2033,7 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
       haltPaths: deps.haltPaths ?? null,
       breaker,
       requireMainnetGenesis: deps.requireMainnetGenesis ?? true,
+      klendFlashFeeReader,
       onEvent: (type, payload) => {
         try {
           appendRotatedEvent(cfg.eventsPath, { ts: new Date().toISOString(), event: type, ...payload }, { maxBytes: cfg.maxLogBytes, maxFiles: cfg.maxLogFiles });
@@ -2009,6 +2243,9 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       opportunityProducer = (deps.createProducer ?? createRunnerOpportunityProducer)({
         env: keylessScanEnv,
         source: deps.poolSnapshotSource ?? null,
+        snapshotFetcher: deps.snapshotFetcher ?? null,
+        snapshotRpc: deps.snapshotRpc ?? null,
+        fetchImpl: deps.fetchImpl ?? globalThis.fetch,
       });
     } catch (err) {
       return fatal(err, "producer config");

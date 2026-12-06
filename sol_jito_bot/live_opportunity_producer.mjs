@@ -19,6 +19,15 @@
  *      in, rounded against us) with `dexFeeBp = priceImpactBp = 0` and the slippage buffer kept, so the scanner's linear re-check
  *      can only be more conservative than the exact quote. The scanner stays the executable gate; the live path re-quotes, floors
  *      leg 2 on chain (R-219), simulates and guards every bundle.
+ * W68 additions (both opt-in, so an unchanged snapshot / env produces byte-identical `lstOpportunities`):
+ *   5. Dynamic multi-tier Jito tip: when P50 / P75 / P95 tip-floor telemetry (`jitoConfig.jitoTipFloorP50Lamports` / `P75` / `P95`,
+ *      or `SOL_JITO_PRODUCER_DYNAMIC_TIP=1` mapping the runner's `tipFloorP*Lamports`) AND an injected `tipCalibrator`
+ *      (`sol_live_executor.calibrateFlashArbTipLamports`) are present, the flat share tip is replaced by the calibrated auction bid.
+ *      Every tip is re-checked here: preTip - tip >= minProfit >= 1, JITO_MIN_TIP <= tip <= SOL_JITO_MAX_TIP_LAMPORTS.
+ *   6. 3-hop triangular KLend cycles WSOL -> A -> B -> WSOL over the optional `crossPools` graph (plus the `lsts[].pools` and
+ *      Sanctum mint / unstake edges): distinct pool accounts per hop, exact BigInt kernels, slippage floored at EVERY hop, the
+ *      exact 2^60 KLend fee, Drift / dSOL refused. They are emitted separately as `triangularOpportunities` (shadow, typed
+ *      fields, `executable: false`): the live executor has no 3-hop route builder yet, so they never reach the scanner.
  * No key, no signing, no network of its own; the disarmed env is enforced (an armed runner passes its keyless scanner env).
  */
 
@@ -47,6 +56,7 @@ import {
 import { KAMINO_MAIN_MARKET, KAMINO_U64_MAX, computeKaminoFlashFee } from "./lending_liq_scanner.mjs";
 import { ARB_DIRECTIONS, DEFAULT_LST_SLIPPAGE_BUFFER_BP, SUPPORTED_LSTS, VERIFIED_CLMM_VENUES } from "./lst_clmm_scanner.mjs";
 import { SpeedKernelRefusal, solanaClmmQuote, solanaDlmmQuote } from "./native_speed_kernels.mjs";
+import { DRIFT_DSOL_MINT, isDriftLst } from "./live_pool_snapshot_writer.mjs";
 
 export const LIVE_PRODUCER_SCHEMA = "apex.sol_jito_bot.live_opportunity_producer.v1";
 export const POOL_SNAPSHOT_SCHEMA = "apex.sol_jito_bot.live_pool_snapshot.v1";
@@ -79,6 +89,27 @@ export const PRODUCIBLE_VENUE_KINDS = Object.freeze({
   meteora_dlmm: "dlmm",
 });
 const KERNELS = Object.freeze({ clmm: solanaClmmQuote, dlmm: solanaDlmmQuote });
+
+/** W68: 3-hop triangular discovery bounds (each cycle runs one bounded borrow search). */
+export const DEFAULT_MAX_TRIANGULAR_CYCLES = 48;
+export const MAX_TRIANGULAR_CYCLES_CEILING = 256;
+export const MAX_CROSS_POOLS = 64;
+/** Conservative compute budget charged for one Sanctum Infinity / reserve hop inside a 3-hop cycle. */
+export const SANCTUM_HOP_COMPUTE_UNITS = 150_000n;
+export const TRIANGULAR_KIND = "sol_triangular_flash_arb";
+export const TRIANGULAR_EXECUTION_STATUS = "SHADOW_NO_3HOP_ROUTE_BUILDER";
+export const TIP_MODEL_FLAT = "FLAT_SHARE";
+export const TIP_MODEL_DYNAMIC = "DYNAMIC_P50_P75_P95";
+const WSOL = "WSOL";
+const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const WSOL_MINT = "So11111111111111111111111111111111111111112";
+/** Tokens a triangular cycle may route through (decimal-agnostic: kernels work in raw units). dSOL is never one (Hard Line 5). */
+export const TRIANGULAR_TOKEN_MINTS = Object.freeze({
+  WSOL: WSOL_MINT,
+  USDC: USDC_MINT,
+  ...Object.fromEntries(Object.entries(SUPPORTED_LSTS).filter(([sym, m]) => !isDriftLst(sym) && !isDriftLst(m.mint)).map(([sym, m]) => [sym, m.mint])),
+});
+const VENUE_SHORT = Object.freeze({ orca_whirlpool: "orca", raydium_clmm: "ray", meteora_dlmm: "dlmm", sanctum_infinity: "inf", sanctum_reserve: "res" });
 
 // -----------------------------------------------------------------------------
 // Configuration
@@ -119,6 +150,12 @@ export function loadProducerConfig(env = process.env) {
     }
   }
   const file = env?.SOL_JITO_POOL_SNAPSHOT_FILE ? String(env.SOL_JITO_POOL_SNAPSHOT_FILE).trim() : "";
+  const maxTriangularCycles = Number(
+    envBig(env, "SOL_JITO_PRODUCER_MAX_TRIANGULAR_CYCLES", BigInt(DEFAULT_MAX_TRIANGULAR_CYCLES), {
+      min: 1n,
+      max: BigInt(MAX_TRIANGULAR_CYCLES_CEILING),
+    }),
+  );
   return Object.freeze({
     enabled: env?.SOL_JITO_PRODUCER !== "0",
     snapshotFile: file || null,
@@ -126,7 +163,20 @@ export function loadProducerConfig(env = process.env) {
     minBorrowLamports,
     maxBorrowLamports,
     borrowStepLamports,
+    // W68: strict 0 / 1 switches (anything else refuses the config: fail closed).
+    dynamicTip: envFlag(env, "SOL_JITO_PRODUCER_DYNAMIC_TIP", false),
+    triangular: envFlag(env, "SOL_JITO_PRODUCER_TRIANGULAR", true),
+    maxTriangularCycles,
   });
+}
+
+function envFlag(env, key, fallback) {
+  const raw = env?.[key];
+  if (raw === undefined || String(raw).trim() === "") return fallback;
+  const v = String(raw).trim();
+  if (v === "1") return true;
+  if (v === "0") return false;
+  throw new RangeError(`${key} must be 0 or 1`);
 }
 
 // -----------------------------------------------------------------------------
@@ -410,6 +460,48 @@ export function competitiveTipLamports({
   return tip;
 }
 
+/**
+ * W68 tip policy: DYNAMIC (multi-tier P50 / P75 / P95 auction via the injected calibrator) when all three tip-floor percentiles
+ * are supplied in `jitoConfig.jitoTipFloorP50Lamports` / `P75` / `P95` and a calibrator is given; FLAT_SHARE otherwise (the
+ * pre-W68 behaviour, unchanged). Throws RangeError on a malformed percentile (the caller refuses the config).
+ */
+export function resolveProducerTipPolicy(jitoConfig = {}, tipCalibrator = null) {
+  const raw = [jitoConfig.jitoTipFloorP50Lamports, jitoConfig.jitoTipFloorP75Lamports, jitoConfig.jitoTipFloorP95Lamports];
+  if (raw.every((v) => v === undefined || v === null)) return Object.freeze({ model: TIP_MODEL_FLAT });
+  if (raw.some((v) => v === undefined || v === null)) throw new RangeError("jitoTipFloorP50/P75/P95Lamports must be supplied together");
+  const [p50, p75, p95] = raw.map((v, i) => toStrictBigInt(v, `jitoTipFloorP${[50, 75, 95][i]}Lamports`, { min: 0n, max: KAMINO_U64_MAX }));
+  if (p50 > p75 || p75 > p95) throw new RangeError("jitoTipFloor percentiles must be non-decreasing (P50 <= P75 <= P95)");
+  if (typeof tipCalibrator !== "function") return Object.freeze({ model: TIP_MODEL_FLAT, dynamicUnavailable: "TIP_CALIBRATOR_NOT_WIRED" });
+  return Object.freeze({ model: TIP_MODEL_DYNAMIC, p50, p75, p95 });
+}
+
+/**
+ * One tip for one candidate under the resolved policy. Returns `{ ok: true, tip, model, tier? }` or `{ ok: false, reason }`.
+ * The dynamic bid is independently re-checked here (defense in depth): JITO_MIN_TIP <= tip, tip <= maxTipLamports when set,
+ * and preTip - tip >= minProfit (>= 1).
+ */
+export function producerTipLamports({ preTipLamports, minProfitLamports, tipShareBps, maxTipShareBps, maxTipLamports = null, policy, tipCalibrator = null }) {
+  if (!policy || policy.model !== TIP_MODEL_DYNAMIC) {
+    return { ok: true, model: TIP_MODEL_FLAT, tip: competitiveTipLamports({ preTipLamports, tipShareBps, maxTipShareBps, maxTipLamports }) };
+  }
+  const share = tipShareBps < maxTipShareBps ? tipShareBps : maxTipShareBps;
+  const r = tipCalibrator({
+    grossProfitBeforeTipLamports: preTipLamports,
+    minNetProfitLamports: minProfitLamports,
+    tipFloorP50Lamports: policy.p50,
+    tipFloorP75Lamports: policy.p75,
+    tipFloorP95Lamports: policy.p95,
+    targetShareBps: share,
+    ...(maxTipLamports !== null && maxTipLamports !== undefined ? { maxTipLamports } : {}),
+  });
+  if (!r || r.ok !== true || typeof r.tipLamports !== "bigint") return { ok: false, reason: String(r?.reason ?? "TIP_CALIBRATION_REFUSED").slice(0, 64) };
+  const tip = r.tipLamports;
+  if (tip < JITO_MIN_TIP_LAMPORTS) return { ok: false, reason: "TIP_BELOW_JITO_MIN" };
+  if (maxTipLamports !== null && maxTipLamports !== undefined && tip > maxTipLamports) return { ok: false, reason: "TIP_ABOVE_MAX_TIP_LAMPORTS" };
+  if (preTipLamports - tip < minProfitLamports || minProfitLamports < 1n) return { ok: false, reason: "TIP_BREACHES_MIN_NET_PROFIT" };
+  return { ok: true, model: TIP_MODEL_DYNAMIC, tip, tier: r.tier };
+}
+
 function kernelOut(kind, amount, view) {
   if (amount <= 0n) return null;
   try {
@@ -451,7 +543,7 @@ const DIRECTION_TAG = Object.freeze({
 });
 
 /** Evaluates one (LST, pool, direction): optimal borrow, exact economics, and the typed scanner entry (or a refusal). */
-export function evaluateLstFlashPair({ lst, pool, direction, reserve, snapshotSlot, headSlot, config, jitoConfig = {} }) {
+export function evaluateLstFlashPair({ lst, pool, direction, reserve, snapshotSlot, headSlot, config, jitoConfig = {}, tipCalibrator = null }) {
   const tag = DIRECTION_TAG[direction];
   const opportunityId = `live-${lst.lstSymbol}-${pool.dexVenue}-${pool.poolTag ?? "p0"}-${tag}-${snapshotSlot}`;
   const refuse = (reason, detail = "") => ({ ok: false, opportunityId, reason, detail });
@@ -465,6 +557,7 @@ export function evaluateLstFlashPair({ lst, pool, direction, reserve, snapshotSl
   let tipShareBps;
   let maxTipShareBps;
   let maxTipLamports;
+  let tipPolicy;
   try {
     slippageBp = toStrictBigInt(jitoConfig.lstSlippageBufferBp ?? DEFAULT_LST_SLIPPAGE_BUFFER_BP, "lstSlippageBufferBp", { min: 0n, max: 500n });
     minProfit = toStrictBigInt(jitoConfig.minProfitLamports ?? DEFAULT_MIN_PROFIT_LAMPORTS, "minProfitLamports", { min: 1n });
@@ -476,6 +569,7 @@ export function evaluateLstFlashPair({ lst, pool, direction, reserve, snapshotSl
       jitoConfig.maxTipLamports === null || jitoConfig.maxTipLamports === undefined
         ? null
         : toStrictBigInt(jitoConfig.maxTipLamports, "maxTipLamports", { min: JITO_MIN_TIP_LAMPORTS });
+    tipPolicy = resolveProducerTipPolicy(jitoConfig, tipCalibrator);
   } catch (err) {
     return refuse("INVALID_PRODUCER_CONFIG", errText(err, 100));
   }
@@ -505,7 +599,9 @@ export function evaluateLstFlashPair({ lst, pool, direction, reserve, snapshotSl
   const baseFee = SOL_BASE_SIGNATURE_FEE_LAMPORTS;
   const priorityFee = mulDivUp(pool.computeUnits, microLamportsPerCu, 1_000_000n);
   const preTip = surplus - baseFee - priorityFee;
-  const tip = competitiveTipLamports({ preTipLamports: preTip, tipShareBps, maxTipShareBps, maxTipLamports });
+  const tipped = producerTipLamports({ preTipLamports: preTip, minProfitLamports: minProfit, tipShareBps, maxTipShareBps, maxTipLamports, policy: tipPolicy, tipCalibrator });
+  if (!tipped.ok) return { ...refuse("NET_BELOW_MIN_PROFIT", `${tipped.reason} at borrow ${borrow}`), evaluations: search.evaluations };
+  const tip = tipped.tip;
   const net = preTip - tip;
   const exact = {
     borrowLamports: borrow,
@@ -519,6 +615,8 @@ export function evaluateLstFlashPair({ lst, pool, direction, reserve, snapshotSl
     lstOut: best.lstOut,
     lstIn: best.lstIn,
     lstMin: best.lstMin,
+    // W68: only present under the dynamic auction, so FLAT_SHARE output stays byte-identical to the pre-W68 producer.
+    ...(tipped.model === TIP_MODEL_DYNAMIC ? { tipModel: tipped.model, tipTier: tipped.tier } : {}),
   };
   if (net < minProfit) {
     return { ...refuse("NET_BELOW_MIN_PROFIT", `net ${net} < ${minProfit} at borrow ${borrow}`), evaluations: search.evaluations, exact };
@@ -574,12 +672,303 @@ export function evaluateLstFlashPair({ lst, pool, direction, reserve, snapshotSl
   return { ok: true, opportunityId, reason: "OK", opportunity, netProfitLamports: net, evaluations: search.evaluations };
 }
 
+// -----------------------------------------------------------------------------
+// W68: 3-hop triangular KLend flash cycles WSOL -> A -> B -> WSOL
+// -----------------------------------------------------------------------------
+
+function triToken(value) {
+  const sym = String(value ?? "").trim();
+  if (isDriftLst(sym) || isBlockedProtocol(sym)) return { blocked: true };
+  return Object.hasOwn(TRIANGULAR_TOKEN_MINTS, sym) ? { symbol: sym } : { unsupported: true };
+}
+
+/**
+ * Validates the optional `crossPools` array of an `apex.sol_jito_bot.live_pool_snapshot.v1` document (absent = no cross edges):
+ *   crossPools: [{ address, dexVenue, kind, slot, computeUnits?, tokenA, tokenB, aToB?, bToA?, programId? }]
+ * `tokenA` / `tokenB` are symbols from `TRIANGULAR_TOKEN_MINTS`; `aToB` is the venue's exact-input tokenA -> tokenB kernel view,
+ * `bToA` the reverse. Every entry needs its own pool account (the distinct-pool rule keys on it). Drift / dSOL anywhere refuses.
+ */
+export function normalizeCrossPools(raw) {
+  const rejections = [];
+  const pools = [];
+  if (raw === undefined || raw === null) return { pools, rejections };
+  if (!Array.isArray(raw)) throw new RangeError("crossPools must be an array");
+  const seen = new Set();
+  for (const [i, p] of raw.slice(0, MAX_CROSS_POOLS).entries()) {
+    const where = `crossPools[${i}]`;
+    const venue = String(p?.dexVenue ?? "").trim().toLowerCase();
+    const a = triToken(p?.tokenA);
+    const b = triToken(p?.tokenB);
+    if (a.blocked || b.blocked || blockedIn(venue, p?.programId, p?.address, p?.kind) || isDriftLst(p?.address) || p?.address === DRIFT_DSOL_MINT) {
+      rejections.push({ reason: "BLOCKED_PROTOCOL_DRIFT", where });
+      continue;
+    }
+    if (a.unsupported || b.unsupported || a.symbol === b.symbol) {
+      rejections.push({ reason: "UNSUPPORTED_CROSS_TOKEN", where });
+      continue;
+    }
+    if (!PUBKEY_RE.test(String(p?.address ?? ""))) {
+      rejections.push({ reason: "INVALID_POOL_ADDRESS", where });
+      continue;
+    }
+    const address = String(p.address);
+    if (seen.has(address)) {
+      rejections.push({ reason: "DUPLICATE_POOL", where });
+      continue;
+    }
+    seen.add(address);
+    const kind = PRODUCIBLE_VENUE_KINDS[venue];
+    if (!kind || !VERIFIED_CLMM_VENUES[venue]) {
+      rejections.push({ reason: "UNPRODUCIBLE_VENUE", where });
+      continue;
+    }
+    if (String(p.kind ?? "") !== kind) {
+      rejections.push({ reason: "POOL_KIND_MISMATCH", where });
+      continue;
+    }
+    try {
+      pools.push(
+        Object.freeze({
+          address,
+          dexVenue: venue,
+          kind,
+          tokenA: a.symbol,
+          tokenB: b.symbol,
+          slot: toStrictBigInt(p.slot, "crossPool.slot", { min: 1n }),
+          computeUnits:
+            p.computeUnits === undefined || p.computeUnits === null
+              ? VERIFIED_CLMM_VENUES[venue].defaultCu
+              : toStrictBigInt(p.computeUnits, "crossPool.computeUnits", { min: 1n, max: 1_400_000n }),
+          aToB: p.aToB && typeof p.aToB === "object" ? decodeKernelInts(p.aToB) : null,
+          bToA: p.bToA && typeof p.bToA === "object" ? decodeKernelInts(p.bToA) : null,
+        }),
+      );
+    } catch (err) {
+      rejections.push({ reason: "INVALID_POOL_STATE", where, detail: errText(err, 100) });
+    }
+  }
+  return { pools, rejections };
+}
+
+function poolShortTag(venue, key) {
+  const short = VENUE_SHORT[venue] ?? "pool";
+  return key.startsWith("sanctum:") ? short : `${short}:${key.split("/").pop().slice(0, 8)}`;
+}
+
+/**
+ * Directed exact edges of the token graph: `lsts[].pools` (WSOL <-> LST, the DEX views), Sanctum mint (WSOL -> LST) and unstake
+ * (LST -> WSOL), and every `crossPools` direction. `poolKey` is the pool ACCOUNT (or the Sanctum venue, one program-wide pool;
+ * an address-less LST pool gets a per-LST synthetic key), so the distinct-pool rule also forbids reusing Sanctum twice.
+ */
+export function buildTriangularEdges(snap, crossPools) {
+  const edges = [];
+  for (const lst of snap.lsts) {
+    if (isDriftLst(lst.lstSymbol) || !Object.hasOwn(TRIANGULAR_TOKEN_MINTS, lst.lstSymbol)) continue;
+    const s = lst.sanctum;
+    const skey = `sanctum:${s.venue}`;
+    edges.push({ from: WSOL, to: lst.lstSymbol, type: "sanctum_mint", venue: s.venue, poolKey: skey, slot: s.slot, computeUnits: SANCTUM_HOP_COMPUTE_UNITS, sanctum: s });
+    edges.push({ from: lst.lstSymbol, to: WSOL, type: "sanctum_unstake", venue: s.venue, poolKey: skey, slot: s.slot, computeUnits: SANCTUM_HOP_COMPUTE_UNITS, sanctum: s });
+    for (const pool of lst.pools) {
+      const key = PUBKEY_RE.test(pool.poolTag) ? pool.poolTag : `${lst.lstSymbol}/${pool.dexVenue}/${pool.poolTag}`;
+      const base = { type: "dex", venue: pool.dexVenue, kind: pool.kind, poolKey: key, slot: pool.slot, computeUnits: pool.computeUnits };
+      if (pool.buy) edges.push({ ...base, from: WSOL, to: lst.lstSymbol, view: pool.buy });
+      if (pool.sell) edges.push({ ...base, from: lst.lstSymbol, to: WSOL, view: pool.sell });
+    }
+  }
+  for (const p of crossPools) {
+    const base = { type: "dex", venue: p.dexVenue, kind: p.kind, poolKey: p.address, slot: p.slot, computeUnits: p.computeUnits };
+    if (p.aToB) edges.push({ ...base, from: p.tokenA, to: p.tokenB, view: p.aToB });
+    if (p.bToA) edges.push({ ...base, from: p.tokenB, to: p.tokenA, view: p.bToA });
+  }
+  return edges.map((e) => Object.freeze({ ...e, tag: poolShortTag(e.venue, e.poolKey) }));
+}
+
+/** Exact output of one hop (null = not fillable). Floors on every amount received; the Sanctum reserve bounds an unstake. */
+export function triangularHopOut(edge, amount) {
+  if (amount <= 0n) return null;
+  if (edge.type === "dex") return kernelOut(edge.kind, amount, edge.view);
+  const s = edge.sanctum;
+  if (edge.type === "sanctum_mint") {
+    const out = mulDivDown(mulDivDown(amount, BPS - s.mintFeeBp, BPS), RATE_SCALE, s.navSolPerLst);
+    return out > 0n ? out : null;
+  }
+  if (edge.type === "sanctum_unstake") {
+    const out = mulDivDown(mulDivDown(amount, s.navSolPerLst, RATE_SCALE), BPS - s.unstakeFeeBp, BPS);
+    if (s.reserveSolLamports !== null && out > s.reserveSolLamports) return null;
+    return out > 0n ? out : null;
+  }
+  return null;
+}
+
+/**
+ * Exact worst case of one cycle for one borrow: every hop's on-chain minimum (`out * (1 - slip)`, floored) is what the next hop
+ * sells, and the final WSOL is floored the same way, so `solOut` can only under-state what the chain returns.
+ */
+export function triangularCycleOut({ hops, slippageBp, borrowLamports }) {
+  let amount = borrowLamports;
+  const outs = [];
+  const mins = [];
+  for (const edge of hops) {
+    const out = triangularHopOut(edge, amount);
+    if (out === null) return null;
+    const min = mulDivDown(out, BPS - slippageBp, BPS);
+    if (min <= 0n) return null;
+    outs.push(out);
+    mins.push(min);
+    amount = min;
+  }
+  return { solOut: amount, hopOuts: outs, hopMins: mins };
+}
+
+/** Enumerates distinct-pool WSOL -> A -> B -> WSOL cycles (A, B distinct non-WSOL tokens), sorted by id, deterministic. */
+export function enumerateTriangularCycles(edges, snapshotSlot) {
+  const from = new Map();
+  for (const e of edges) {
+    if (!from.has(e.from)) from.set(e.from, []);
+    from.get(e.from).push(e);
+  }
+  const cycles = [];
+  for (const e1 of from.get(WSOL) ?? []) {
+    const a = e1.to;
+    for (const e2 of from.get(a) ?? []) {
+      const b = e2.to;
+      if (b === WSOL || b === a) continue;
+      for (const e3 of from.get(b) ?? []) {
+        if (e3.to !== WSOL) continue;
+        const keys = new Set([e1.poolKey, e2.poolKey, e3.poolKey]);
+        if (keys.size !== 3) continue; // zero same-pool self-loop: three distinct pool accounts
+        const id = `tri-${a}-${b}-${e1.tag}-${e2.tag}-${e3.tag}-${snapshotSlot}`;
+        cycles.push({ id, tokens: [WSOL, a, b, WSOL], hops: [e1, e2, e3] });
+      }
+    }
+  }
+  cycles.sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+  return cycles;
+}
+
+/** Evaluates one triangular cycle: optimal borrow, exact economics after the KLend fee and the (flat or dynamic) Jito tip. */
+export function evaluateTriangularCycle({ cycle, reserve, snapshotSlot, headSlot, config, jitoConfig = {}, tipCalibrator = null }) {
+  const opportunityId = cycle.id;
+  const refuse = (reason, detail = "") => ({ ok: false, opportunityId, reason, detail });
+  if (opportunityId.length > MAX_OPPORTUNITY_ID_CHARS) return refuse("OPPORTUNITY_ID_TOO_LONG");
+  if (new Set(cycle.hops.map((h) => h.poolKey)).size !== cycle.hops.length) return refuse("SAME_POOL_SELF_LOOP");
+  for (const h of cycle.hops) if (blockedIn(h.venue, h.poolKey, h.from, h.to) || isDriftLst(h.from) || isDriftLst(h.to)) return refuse("BLOCKED_PROTOCOL_DRIFT");
+  let slippageBp;
+  let minProfit;
+  let microLamportsPerCu;
+  let tipShareBps;
+  let maxTipShareBps;
+  let maxTipLamports;
+  let tipPolicy;
+  try {
+    slippageBp = toStrictBigInt(jitoConfig.lstSlippageBufferBp ?? DEFAULT_LST_SLIPPAGE_BUFFER_BP, "lstSlippageBufferBp", { min: 0n, max: 500n });
+    minProfit = toStrictBigInt(jitoConfig.minProfitLamports ?? DEFAULT_MIN_PROFIT_LAMPORTS, "minProfitLamports", { min: 1n });
+    microLamportsPerCu = toStrictBigInt(jitoConfig.microLamportsPerCu ?? 0n, "microLamportsPerCu", { min: 0n });
+    tipShareBps = toStrictBigInt(jitoConfig.targetTipShareBp ?? DEFAULT_TARGET_TIP_SHARE_BP, "targetTipShareBp", { min: 0n, max: BPS });
+    maxTipShareBps = toStrictBigInt(jitoConfig.maxTipShareBp ?? DEFAULT_MAX_TIP_SHARE_BP, "maxTipShareBp", { min: 1n, max: 9_500n });
+    maxTipLamports =
+      jitoConfig.maxTipLamports === null || jitoConfig.maxTipLamports === undefined
+        ? null
+        : toStrictBigInt(jitoConfig.maxTipLamports, "maxTipLamports", { min: JITO_MIN_TIP_LAMPORTS });
+    tipPolicy = resolveProducerTipPolicy(jitoConfig, tipCalibrator);
+  } catch (err) {
+    return refuse("INVALID_PRODUCER_CONFIG", errText(err, 100));
+  }
+  const maxBorrow = config.maxBorrowLamports < reserve.availableLiquidityLamports ? config.maxBorrowLamports : reserve.availableLiquidityLamports;
+  if (maxBorrow < config.minBorrowLamports) return refuse("KLEND_LIQUIDITY_BELOW_MIN_BORROW", `available ${reserve.availableLiquidityLamports}`);
+  const flashAt = (amount) => computeKaminoFlashFee({ amount, flashLoanFeeSf: reserve.flashLoanFeeSf, referralFeeBps: reserve.referralFeeBps });
+  const probe = flashAt(config.minBorrowLamports);
+  if (!probe.ok) return refuse(probe.reason, probe.detail ?? "");
+  if (!probe.withinFeeCeiling) return refuse("KAMINO_FLASH_FEE_EXCEEDS_1BP_CEILING");
+
+  const evaluate = (borrowLamports) => {
+    const trip = triangularCycleOut({ hops: cycle.hops, slippageBp, borrowLamports });
+    if (trip === null) return null;
+    const flash = flashAt(borrowLamports);
+    if (!flash.ok) return null;
+    return { value: trip.solOut - borrowLamports - flash.totalFee, flashFeeLamports: flash.totalFee, ...trip };
+  };
+  const search = searchOptimalBorrow({ evaluate, minBorrow: config.minBorrowLamports, maxBorrow, step: config.borrowStepLamports });
+  if (!search.ok) return { ...refuse(search.reason, search.detail ?? ""), evaluations: search.evaluations };
+  const borrow = search.borrow;
+  const best = search.best;
+  const surplus = best.value;
+  const computeUnits = cycle.hops.reduce((acc, h) => acc + h.computeUnits, 0n);
+  const baseFee = SOL_BASE_SIGNATURE_FEE_LAMPORTS;
+  const priorityFee = mulDivUp(computeUnits, microLamportsPerCu, 1_000_000n);
+  const preTip = surplus - baseFee - priorityFee;
+  const tipped = producerTipLamports({ preTipLamports: preTip, minProfitLamports: minProfit, tipShareBps, maxTipShareBps, maxTipLamports, policy: tipPolicy, tipCalibrator });
+  if (!tipped.ok) return { ...refuse("NET_BELOW_MIN_PROFIT", `${tipped.reason} at borrow ${borrow}`), evaluations: search.evaluations };
+  const tip = tipped.tip;
+  const net = preTip - tip;
+  const exact = {
+    borrowLamports: borrow,
+    solOutLamports: best.solOut,
+    flashFeeLamports: best.flashFeeLamports,
+    surplusLamports: surplus,
+    baseFeeLamports: baseFee,
+    priorityFeeLamports: priorityFee,
+    tipLamports: tip,
+    tipModel: tipped.model,
+    ...(tipped.tier ? { tipTier: tipped.tier } : {}),
+    netProfitLamports: net,
+  };
+  if (net < minProfit || net < 1n) {
+    return { ...refuse("NET_BELOW_MIN_PROFIT", `net ${net} < ${minProfit} at borrow ${borrow}`), evaluations: search.evaluations, exact };
+  }
+  let amountIn = borrow;
+  const route = cycle.hops.map((h, i) => {
+    const leg = {
+      hop: i + 1,
+      tokenIn: h.from,
+      tokenOut: h.to,
+      venue: h.venue,
+      edgeType: h.type,
+      pool: h.poolKey.startsWith("sanctum:") ? h.venue : h.poolKey,
+      slot: h.slot,
+      computeUnits: h.computeUnits,
+      amountIn,
+      amountOut: best.hopOuts[i],
+      minAmountOut: best.hopMins[i],
+    };
+    amountIn = best.hopMins[i];
+    return leg;
+  });
+  const opportunity = {
+    opportunityId,
+    kind: TRIANGULAR_KIND,
+    source: PRODUCER_SOURCE,
+    pricingModel: PRICING_MODEL,
+    executable: false,
+    executionStatus: TRIANGULAR_EXECUTION_STATUS,
+    flashProvider: "klend",
+    tokens: [...cycle.tokens],
+    route,
+    borrowSolLamports: borrow,
+    slippageBufferBp: slippageBp,
+    kaminoReserve: { lendingMarket: reserve.lendingMarket, flashLoanFeeSf: reserve.flashLoanFeeSf, referralFeeBps: reserve.referralFeeBps },
+    computeUnits,
+    currentSlot: headSlot,
+    netProfitLamports: net,
+    producer: {
+      schema: LIVE_PRODUCER_SCHEMA,
+      hops: 3,
+      snapshotSlot,
+      evaluations: search.evaluations,
+      feasibleMaxBorrowLamports: search.feasibleMaxBorrow,
+      borrowRange: { min: config.minBorrowLamports, max: maxBorrow, step: config.borrowStepLamports },
+      exact,
+    },
+  };
+  return { ok: true, opportunityId, reason: "OK", opportunity, netProfitLamports: net, evaluations: search.evaluations };
+}
+
 /**
  * Pure, deterministic producer step over one snapshot document: same document + head slot + config => same entries, same order
  * (net profit descending, then id). Refuses the whole snapshot when it is malformed or any shared component (reserve, snapshot
  * slot) is stale against `headSlot`; a stale LST or pool only skips that entry.
  */
-export function produceFromSnapshot({ doc, headSlot, config, jitoConfig = {} }) {
+export function produceFromSnapshot({ doc, headSlot, config, jitoConfig = {}, tipCalibrator = null }) {
   const counts = {};
   const samples = [];
   const reject = (reason, where, detail = "") => {
@@ -594,8 +983,11 @@ export function produceFromSnapshot({ doc, headSlot, config, jitoConfig = {} }) 
     headSlot: headSlot ?? null,
     snapshotSlot: null,
     lstOpportunities: [],
+    triangularOpportunities: [],
     evaluatedPairs: 0,
+    evaluatedTriangularCycles: 0,
     producedCount: 0,
+    triangularProducedCount: 0,
     quoteEvaluations: 0,
     rejections: { counts, samples },
   });
@@ -648,6 +1040,7 @@ export function produceFromSnapshot({ doc, headSlot, config, jitoConfig = {} }) 
             headSlot: head,
             config,
             jitoConfig,
+            tipCalibrator,
           });
         } catch (err) {
           // One pool's unexpected error never takes down the others (it produces nothing).
@@ -681,6 +1074,60 @@ export function produceFromSnapshot({ doc, headSlot, config, jitoConfig = {} }) 
     return true;
   });
   const lstOpportunities = unique.slice(0, MAX_PRODUCED_PER_CYCLE).map((r) => r.opportunity);
+
+  // W68: 3-hop triangular cycles, only when the snapshot carries the optional `crossPools` graph (absent = pre-W68 output).
+  const triangular = [];
+  let evaluatedTriangularCycles = 0;
+  if (config?.triangular !== false && doc.crossPools !== undefined && doc.crossPools !== null) {
+    let cross = null;
+    try {
+      cross = normalizeCrossPools(doc.crossPools);
+    } catch (err) {
+      reject("INVALID_CROSS_POOLS", "crossPools", errText(err, 100));
+    }
+    if (cross) {
+      for (const r of cross.rejections) reject(r.reason, r.where, r.detail);
+      const fresh = buildTriangularEdges(snap, cross.pools).filter((e) => {
+        const f = checkSlotFreshness({ dataSlot: e.slot, currentSlot: head, maxSlotLag, label: "hopSlot" });
+        if (!f.ok) reject(f.reason, `${e.from}->${e.to}/${e.tag}`, f.detail);
+        return f.ok;
+      });
+      const cycles = enumerateTriangularCycles(fresh, snap.slot);
+      const cap = Number.isSafeInteger(config?.maxTriangularCycles) ? config.maxTriangularCycles : DEFAULT_MAX_TRIANGULAR_CYCLES;
+      if (cycles.length > cap) reject("TRIANGULAR_CYCLE_CAP", "crossPools", `${cycles.length} cycles > ${cap}`);
+      for (const cycle of cycles.slice(0, cap)) {
+        evaluatedTriangularCycles += 1;
+        let res;
+        try {
+          res = evaluateTriangularCycle({ cycle, reserve: snap.reserve, snapshotSlot: snap.slot, headSlot: head, config, jitoConfig, tipCalibrator });
+        } catch (err) {
+          res = { ok: false, opportunityId: cycle.id, reason: "CYCLE_EVALUATION_ERROR", detail: errText(err, 100) };
+        }
+        quoteEvaluations += res.evaluations ?? 0;
+        if (res.ok) triangular.push(res);
+        else reject(res.reason, res.opportunityId, res.detail);
+      }
+      triangular.sort((a, b) =>
+        a.netProfitLamports !== b.netProfitLamports ? (a.netProfitLamports > b.netProfitLamports ? -1 : 1) : a.opportunityId < b.opportunityId ? -1 : 1,
+      );
+    }
+  }
+  const triSeen = new Set();
+  const triUnique = triangular.filter((r) => {
+    if (triSeen.has(r.opportunityId) || seenIds.has(r.opportunityId)) {
+      reject("DUPLICATE_OPPORTUNITY_ID", r.opportunityId);
+      return false;
+    }
+    triSeen.add(r.opportunityId);
+    return true;
+  });
+  const triangularOpportunities = triUnique.slice(0, MAX_PRODUCED_PER_CYCLE).map((r) => r.opportunity);
+  let tipModel = TIP_MODEL_FLAT;
+  try {
+    tipModel = resolveProducerTipPolicy(jitoConfig, tipCalibrator).model;
+  } catch {
+    tipModel = "INVALID";
+  }
   return {
     schema: LIVE_PRODUCER_SCHEMA,
     ok: true,
@@ -688,9 +1135,14 @@ export function produceFromSnapshot({ doc, headSlot, config, jitoConfig = {} }) 
     headSlot: head,
     snapshotSlot: snap.slot,
     lstOpportunities,
+    triangularOpportunities,
     evaluatedPairs,
+    evaluatedTriangularCycles,
     producedCount: lstOpportunities.length,
+    triangularProducedCount: triangularOpportunities.length,
     bestNetProfitLamports: unique[0]?.netProfitLamports ?? 0n,
+    bestTriangularNetProfitLamports: triUnique[0]?.netProfitLamports ?? 0n,
+    tipModel,
     quoteEvaluations,
     rejections: { counts, samples },
   };
@@ -700,10 +1152,25 @@ export function produceFromSnapshot({ doc, headSlot, config, jitoConfig = {} }) 
  * The runner-facing producer: `produce({ headSlot, nowMs, jitoConfig })` reads one snapshot from `source` and returns
  * `produceFromSnapshot`'s result (`lstOpportunities` feed `runScanOnce`). Read-only; never throws for a source failure.
  */
-export function createLiveOpportunityProducer({ source, config = loadProducerConfig({}), env = process.env } = {}) {
+export function createLiveOpportunityProducer({ source, config = loadProducerConfig({}), env = process.env, tipCalibrator = null } = {}) {
   enforceDisarmedMode(env);
   if (!source || typeof source.readSnapshot !== "function") throw new TypeError("a pool snapshot source with readSnapshot() is required");
+  if (config?.dynamicTip === true && typeof tipCalibrator !== "function") {
+    throw new RangeError("SOL_JITO_PRODUCER_DYNAMIC_TIP=1 needs the calibrateFlashArbTipLamports tip calibrator wired");
+  }
+  // SOL_JITO_PRODUCER_DYNAMIC_TIP=1: the runner's P50 / P75 / P95 tip floors become the producer's dynamic auction telemetry
+  // (an explicit jitoTipFloorP* in jitoConfig always wins).
+  const withTipTelemetry = (jitoConfig) =>
+    config?.dynamicTip === true && (jitoConfig.jitoTipFloorP50Lamports === undefined || jitoConfig.jitoTipFloorP50Lamports === null)
+      ? {
+          ...jitoConfig,
+          jitoTipFloorP50Lamports: jitoConfig.tipFloorP50Lamports,
+          jitoTipFloorP75Lamports: jitoConfig.tipFloorP75Lamports,
+          jitoTipFloorP95Lamports: jitoConfig.tipFloorP95Lamports,
+        }
+      : jitoConfig;
   let last = null;
+  let lastDoc = null;
   return Object.freeze({
     schema: LIVE_PRODUCER_SCHEMA,
     config,
@@ -725,15 +1192,27 @@ export function createLiveOpportunityProducer({ source, config = loadProducerCon
           headSlot: headSlot ?? null,
           snapshotSlot: null,
           lstOpportunities: [],
+          triangularOpportunities: [],
           evaluatedPairs: 0,
+          evaluatedTriangularCycles: 0,
           producedCount: 0,
+          triangularProducedCount: 0,
           quoteEvaluations: 0,
           rejections: { counts: {}, samples: [] },
         };
+        lastDoc = null;
         return last;
       }
-      last = produceFromSnapshot({ doc: read.doc, headSlot, config, jitoConfig });
+      lastDoc = read.doc;
+      last = produceFromSnapshot({ doc: read.doc, headSlot, config, jitoConfig: withTipTelemetry(jitoConfig), tipCalibrator });
       return last;
+    },
+    /**
+     * W68: the snapshot document the last cycle priced (null after a failed read), for the snapshot-backed SOLJITO-8 KLend fee
+     * reader. Read-only view; the caller re-checks age and reserve identity.
+     */
+    latestSnapshot() {
+      return lastDoc;
     },
     /** Viewer-safe summary of the last cycle (counts and slots only; no paths, URLs or keys). */
     statusSummary() {
@@ -749,8 +1228,13 @@ export function createLiveOpportunityProducer({ source, config = loadProducerCon
         evaluatedPairs: last.evaluatedPairs,
         producedCount: last.producedCount,
         bestNetProfitLamports: String(last.bestNetProfitLamports ?? 0n),
+        evaluatedTriangularCycles: last.evaluatedTriangularCycles ?? 0,
+        triangularProducedCount: last.triangularProducedCount ?? 0,
+        bestTriangularNetProfitLamports: String(last.bestTriangularNetProfitLamports ?? 0n),
+        tipModel: last.tipModel ?? TIP_MODEL_FLAT,
         quoteEvaluations: last.quoteEvaluations,
         rejectionCounts: { ...last.rejections.counts },
+        ...(typeof source.statusSummary === "function" ? { snapshotSource: source.statusSummary() } : {}),
       };
     },
   });
