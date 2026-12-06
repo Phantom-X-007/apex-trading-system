@@ -8,7 +8,12 @@ const I128_MAX = (1n << 127n) - 1n;
 const Q96_SHIFT = 96n;
 const Q96_MASK = (1n << Q96_SHIFT) - 1n;
 const SCAN_WIDTH = 8n; // golden-section stops at <= 8 lattice points, then scans them exactly
-const SEARCH_BUDGET = 2048; // branch-and-bound splits (one quote each) per flash source
+// Branch-and-bound splits (one quote each) per flash source.
+export const SEARCH_BUDGET = 2048;
+// Epsilon-optimal stop: a gap is searched only if it can beat the incumbent by 0.01% (or one wei).
+export const EPS_BPS = 1n;
+// Stop after this many splits without an eps-improvement once the open gaps exceed the budget.
+export const STALL_SPLITS = 128;
 const NO_QUOTE = -(1n << 256n); // below any real profit: a size the route cannot fill
 const GOLDEN_NUM = 618_033_988_749n;
 const GOLDEN_DEN = 1_000_000_000_000n;
@@ -74,45 +79,46 @@ export function computeProfitShareBidWei(netProfitWei, maxPriorityCapWei, bidSha
 }
 
 // Max-heap of disjoint lattice gaps ordered by (bound desc, l asc); gaps are disjoint, so the
-// order is total and the pop sequence is deterministic.
+// order is total and the pop sequence is deterministic (any correct priority queue agrees).
 function makeGapQueue() {
   const heap = [];
   const before = (x, y) => x.bound > y.bound || (x.bound === y.bound && x.l < y.l);
   return {
     size: () => heap.length,
     peek: () => heap[0],
-    clear: () => { heap.length = 0; },
     push(item) {
+      let i = heap.length;
       heap.push(item);
-      let i = heap.length - 1;
       while (i > 0) {
         const p = (i - 1) >> 1;
-        if (!before(heap[i], heap[p])) break;
-        [heap[i], heap[p]] = [heap[p], heap[i]];
+        if (!before(item, heap[p])) break;
+        heap[i] = heap[p];
         i = p;
       }
+      heap[i] = item;
     },
     pop() {
       const top = heap[0];
       const tail = heap.pop();
-      if (heap.length > 0) {
-        heap[0] = tail;
+      const n = heap.length;
+      if (n > 0) {
         let i = 0;
         for (;;) {
           const l = 2 * i + 1;
-          const r = l + 1;
-          let m = i;
-          if (l < heap.length && before(heap[l], heap[m])) m = l;
-          if (r < heap.length && before(heap[r], heap[m])) m = r;
-          if (m === i) break;
-          [heap[i], heap[m]] = [heap[m], heap[i]];
+          if (l >= n) break;
+          const m = l + 1 < n && before(heap[l + 1], heap[l]) ? l + 1 : l;
+          if (!before(heap[m], tail)) break;
+          heap[i] = heap[m];
           i = m;
         }
+        heap[i] = tail;
       }
       return top;
     },
   };
 }
+
+const cmpBig = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
 /**
  * Maximize rounded net profit over the borrow lattice (multiples of lotSize, default one
@@ -120,18 +126,31 @@ function makeGapQueue() {
  * quote(amount) must be nondecreasing, return raw repayment-token units, and return null
  * above the route's full-fill limit; the search is capped at the last quotable size.
  *
- * Search (per source): probe geometric seeds 1, 2, 4, ..., last and golden-section refine
- * between the best seed's neighbours, then run best-first branch-and-bound over the gaps
- * between the seeds. A monotone quote bounds every lattice index i in [l, r] by
- * profit(i) <= quote(r) - repayment(l), so a gap is split (one quote at its midpoint) only
- * while that bound can still beat the incumbent (or tie it at a smaller amount) and reach
- * the smallest raw profit that nets > 0 wei after gas. An empty queue certifies the exact
- * optimum over the whole lattice, for non-concave and multi-peak routes too. The search
- * stops after SEARCH_BUDGET splits; a smooth peak never closes under a monotone-only bound,
- * so there the result is the golden-section refine around the best point (exact when the
- * profit is unimodal between its probed neighbours). Quotes per source, any capacity up to
- * 2^128 - 1: <= 128 capacity probes + <= 129 seeds + 2 refines of <= 192 + SEARCH_BUDGET
- * splits = 2,689 at most.
+ * Search (per source): probe geometric seeds 1, 2, 4, ..., last plus every amount already
+ * quoted (capacity search, earlier sources), golden-section refine between the best point's
+ * nearest probed neighbours, then run best-first branch-and-bound over the gaps between all
+ * probed points. A monotone quote bounds every lattice index i in [l, r] by
+ * profit(i) <= quote(r) - repayment(l). With incumbent T (the best raw profit of this source or
+ * the current winner) a gap is split (one quote at its midpoint) only while its bound reaches
+ * the smallest raw profit that nets > 0 wei after gas and beats T by at least
+ * eps = max(ceil(weiDenominator / weiNumerator), T * EPS_BPS / 10,000); with eps = 1 a gap tying
+ * T at a smaller amount is split too, so the smallest amount wins ties. A split that finds a new
+ * winning region (a gain >= eps) golden-section refines it at once. An empty queue certifies the
+ * result eps-optimal over the whole lattice, for non-concave and multi-peak routes too.
+ *
+ * A smooth peak never closes under a monotone-only bound (near the peak a gap's bound exceeds T
+ * by about its width, so 0.01% needs ~1e5 quotes). The search therefore also stops after
+ * STALL_SPLITS splits without an eps gain once the open gaps hold more lattice points than the
+ * remaining budget could split, and after SEARCH_BUDGET probes in this phase (splits plus their
+ * refines; a refine started inside the budget finishes). The result reports optimalityGapRaw:
+ * the largest bound of any gap left unsearched, over every searched source, minus the winner's
+ * raw profit (0 when exact, < eps when the queue closed).
+ *
+ * Cross-source sharing: quotes are memoized by amount and the full-fill frontier is shared; a
+ * lender is skipped when an earlier one repays no more at every amount over a lattice containing
+ * its own (it can never net strictly more); later lenders only open gaps that can beat the winner.
+ * Quotes per source, any capacity up to 2^128 - 1: <= 128 capacity probes + <= 129 seeds +
+ * <= 192 refine + <= SEARCH_BUDGET + 192 branch-and-bound probes = 2,689 at most.
  */
 export function sizeFlashloan({
   sources, quote, maxBorrow, lotSize = null, gasUnits, baseFeePerGasWei, l1DataFeeWei,
@@ -154,37 +173,64 @@ export function sizeFlashloan({
     SOURCE_ORDER.indexOf(a.kind) - SOURCE_ORDER.indexOf(b.kind) ||
     (String(a.provider) < String(b.provider) ? -1 : String(a.provider) > String(b.provider) ? 1 : 0));
 
+  const toWei = (profit) => profit >= 0n
+    ? profit * numerator / denominator
+    : -ceilDiv(-profit * numerator, denominator);
+  // Smallest raw profit whose rounded wei value clears gas (net > 0); nothing below it can win.
+  const minWinProfit = ceilDiv((gasCostWei + 1n) * denominator, numerator);
+  // Smallest raw profit step that moves the rounded wei value by >= 1 wei.
+  const minUnitRaw = ceilDiv(denominator, numerator);
+  const epsOf = (t) => {
+    const rel = t > 0n ? t * EPS_BPS / BPS : 0n;
+    return rel > minUnitRaw ? rel : minUnitRaw;
+  };
   const quoted = new Map();
   const receive = (amount) => {
-    if (!quoted.has(amount)) {
-      const out = quote(amount);
-      quoted.set(amount, out === null ? null : uint(out, "quote output"));
+    let out = quoted.get(amount);
+    if (out === undefined) {
+      const raw = quote(amount);
+      out = raw === null ? null : uint(raw, "quote output");
+      quoted.set(amount, out);
     }
-    return quoted.get(amount);
+    return out;
   };
+  let knownGood = 0n; // largest amount quoted non-null by a capacity search
+  let knownBad = null; // smallest amount quoted null by a capacity search
+  let step = null;
   let winner = null;
+  let winnerProfit = NO_QUOTE;
+  let upper = NO_QUOTE; // certified upper bound on the raw profit of every searched lattice point
+  const searched = [];
   for (const source of loanSources) {
     let cap = min(source.capacity, limit);
     if (cap === 0n) continue;
-    if (receive(cap) === null) {
-      let lo = 0n;
-      let hi = cap;
+    // A cap at or past an amount already quoted null skips its own quote: the frontier lies below.
+    if ((knownBad !== null && cap >= knownBad) || receive(cap) === null) {
+      let lo = knownGood < cap ? knownGood : 0n;
+      let hi = knownBad !== null && knownBad > lo && knownBad < cap ? knownBad : cap;
       while (lo + 1n < hi) {
         const mid = (lo + hi) / 2n;
         if (receive(mid) === null) hi = mid;
         else lo = mid;
       }
+      if (knownBad === null || hi < knownBad) knownBad = hi;
       cap = lo;
     }
     if (cap === 0n) continue;
-    const step = lotSize === null ? 1n : uint(lotSize, "lotSize", 1n);
+    if (cap > knownGood) knownGood = cap;
+    if (step === null) step = lotSize === null ? 1n : uint(lotSize, "lotSize", 1n);
+    const fee = source.feeBps;
+    const aave = source.kind === "AAVE";
+    // Dominated: an earlier lender repays no more at every amount (fee 0, or no larger fee with
+    // rounding no coarser) over a lattice that contains this one, so this one never nets strictly more.
+    if (searched.some((s) => s.cap >= cap && (step === 1n || s.cap === cap || cap % step === 0n)
+      && s.fee <= fee && (s.fee === 0n || s.aave || !aave))) continue;
+    searched.push({ cap, fee, aave });
     const last = ceilDiv(cap, step);
-    const amountAt = (i) => min(i * step, cap);
-    const repayment = (amount) => amount + (source.kind === "AAVE"
-      ? (amount * source.feeBps + BPS / 2n) / BPS : ceilDiv(amount * source.feeBps, BPS));
-    const toWei = (profit) => profit >= 0n
-      ? profit * numerator / denominator
-      : -ceilDiv(-profit * numerator, denominator);
+    const amountAt = step === 1n ? (i) => i : (i) => i === last ? cap : i * step;
+    const repayment = fee === 0n ? (amount) => amount
+      : aave ? (amount) => amount + (amount * fee + BPS / 2n) / BPS
+        : (amount) => amount + ceilDiv(amount * fee, BPS);
     // Gas is one constant per source, so the raw repayment-token profit orders lattice points
     // exactly as net wei does (toWei is monotone) at full token-unit resolution.
     let bestIndex = 0n;
@@ -239,56 +285,87 @@ export function sizeFlashloan({
       }
       refine(lo, hi);
     }
-    // Smallest raw profit whose rounded wei value clears gas (net > 0); nothing below it can win.
-    const minWinProfit = ceilDiv((gasCostWei + 1n) * denominator, numerator);
-    // A gap [l, r] with quote(r) <= q may still hold the winner iff this holds for its bound.
-    const open = (l, bound) => bound >= minWinProfit
-      && (bound > bestProfit || (bound === bestProfit && amountAt(l) < bestAmount));
+    // A gap [l, r] bounded by quote(r) <= q is split iff its bound can beat the incumbent by eps.
+    const open = (l, bound) => {
+      if (bound < minWinProfit) return false;
+      const t = bestProfit > winnerProfit ? bestProfit : winnerProfit;
+      const eps = epsOf(t);
+      return bound - t >= eps
+        || (eps === 1n && bound === t && t === bestProfit && t > winnerProfit && amountAt(l) < bestAmount);
+    };
+    const incumbent = () => bestProfit > winnerProfit ? bestProfit : winnerProfit;
+    let dropped = NO_QUOTE; // largest bound of a pruned gap
+    let openWidth = 0n; // lattice points inside queued gaps
     const queue = makeGapQueue();
     const pushGap = (l, r, q) => {
       if (l > r) return;
       const bound = q - repayment(amountAt(l));
-      if (open(l, bound)) queue.push({ l, r, q, bound });
+      if (open(l, bound)) {
+        queue.push({ l, r, q, bound });
+        openWidth += r - l + 1n;
+      } else if (bound > dropped) dropped = bound;
     };
-    const seeds = [];
-    for (let i = 1n; i < last; i <<= 1n) seeds.push(i);
-    seeds.push(last);
-    const seedOut = seeds.map((i) => { probe(i); return receive(amountAt(i)); });
-    refineAroundBest();
-    const polishedIndex = bestIndex;
-    // amountAt(last) === cap is quotable, so every gap gets the nearest quotable seed to its right.
-    let rightQuote = seedOut[seeds.length - 1];
-    for (let k = seeds.length - 1; k >= 1; k--) {
-      if (seedOut[k] !== null) rightQuote = seedOut[k];
-      pushGap(seeds[k - 1] + 1n, seeds[k] - 1n, rightQuote);
+    for (let i = 1n; i < last; i <<= 1n) probe(i);
+    probe(last);
+    // Amounts already quoted (capacity search, earlier sources) are free probes on this lattice.
+    for (const amount of quoted.keys()) {
+      if (amount >= 1n && amount < cap && amount % step === 0n) probe(amount / step);
     }
+    refineAroundBest();
+    const points = [...new Set(probed)].sort(cmpBig);
+    // amountAt(last) === cap is quotable, so every gap gets the nearest quotable point to its right.
+    let rightQuote = quoted.get(cap);
+    for (let k = points.length - 1; k >= 1; k--) {
+      const out = quoted.get(amountAt(points[k]));
+      if (out !== null) rightQuote = out;
+      pushGap(points[k - 1] + 1n, points[k] - 1n, rightQuote);
+    }
+    // Budget: every probe of the branch-and-bound phase (one per split, plus the refines it runs);
+    // a refine started inside the budget finishes, so the phase spends <= SEARCH_BUDGET + 192 probes.
+    const start = probed.length;
     let splits = 0;
+    let lastGain = 0; // split count at the last eps-improvement, or while nothing nets above gas
     while (queue.size() > 0) {
       const gap = queue.peek();
       // The queue is ordered by (bound desc, l asc): once its head cannot win, nothing can.
-      if (!open(gap.l, gap.bound)) { queue.clear(); break; }
-      if (splits === SEARCH_BUDGET) break;
+      if (!open(gap.l, gap.bound)) break;
+      const work = probed.length - start;
+      if (work >= SEARCH_BUDGET) break;
+      // Stall: STALL_SPLITS splits without an eps-improvement while the open gaps hold more lattice
+      // points than the remaining budget can split (so the budget could not certify them anyway).
+      if (splits - lastGain >= STALL_SPLITS && openWidth > BigInt(SEARCH_BUDGET - work)) break;
       splits += 1;
       queue.pop();
+      openWidth -= gap.r - gap.l + 1n;
+      const before = incumbent();
+      const prevBest = bestProfit;
       const mid = gap.l + (gap.r - gap.l) / 2n;
       probe(mid);
-      const midOut = receive(amountAt(mid));
+      // A new winning region: golden-section to its local peak before the bound order resumes.
+      if (bestProfit > before && bestProfit >= minWinProfit && bestProfit - prevBest >= epsOf(prevBest)) {
+        refineAroundBest();
+      }
+      const after = incumbent();
+      if (after < minWinProfit || after - before >= epsOf(before)) lastGain = splits;
+      const midOut = quoted.get(amountAt(mid));
       pushGap(gap.l, mid - 1n, midOut === null ? gap.q : midOut);
       pushGap(mid + 1n, gap.r, gap.q);
     }
-    // Budget spent before the bound closed: refine again if the search moved the best point.
-    if (queue.size() > 0 && bestIndex !== polishedIndex) refineAroundBest();
+    const head = queue.size() > 0 ? queue.peek().bound : NO_QUOTE;
+    upper = max(upper, max(bestProfit, max(dropped, head)));
     const bestGross = bestProfit === NO_QUOTE ? 0n : toWei(bestProfit);
     const bestNet = bestGross - gasCostWei;
     if (bestAmount > 0n && bestNet > 0n && (!winner || bestNet > winner.netProfitWei)) {
       const priorityBidWei = computeProfitShareBidWei(bestNet, bidCap, bidShareBps, minNetProfitWei);
+      winnerProfit = bestProfit;
       winner = {
         source, borrowAmount: bestAmount, lotSize: step, flashFee: repayment(bestAmount) - bestAmount,
         grossProfitWei: bestGross, gasCostWei, netProfitWei: bestNet, priorityBidWei,
-        priorityFeePerGasWei: priorityBidWei / units,
+        priorityFeePerGasWei: priorityBidWei / units, optimalityGapRaw: 0n,
       };
     }
   }
+  if (winner) winner.optimalityGapRaw = upper > winnerProfit ? upper - winnerProfit : 0n;
   return winner;
 }
 
