@@ -72,6 +72,7 @@ function mockChain({ head = HEAD, events = [], positions = POS, failLogsFor = ne
     head,
     events,
     failLogsFor,
+    price: PRICE,
     methods: [],
     async call(method, params = []) {
       chain.methods.push(method);
@@ -105,7 +106,7 @@ function mockChain({ head = HEAD, events = [], positions = POS, failLogsFor = ne
             }
             case "isAuthorized": return out([true]);
             case "rateAtTarget": return out([(40n * 10n ** 15n) / W.SECONDS_PER_YEAR]);
-            case "oraclePrice": return target === ORACLE ? out([PRICE]) : [false, "0x"];
+            case "oraclePrice": return target === ORACLE ? out([chain.price]) : [false, "0x"];
             case "decimals": return out([6n]);
             default: return [false, "0x"];
           }
@@ -149,7 +150,7 @@ describe("W67-MAX config defaults stay backwards compatible", () => {
   it("the durable index is off unless HIDDEN_EDGES_MORPHO_INDEX_PATH is set; sizing and tiers have safe defaults", () => {
     const cfg = cfgFor();
     assert.equal(cfg.index, null);
-    assert.deepEqual(cfg.sizing.flashSources.map((s) => s.name), ["MORPHO", "BALANCER", "UNIV4"]);
+    assert.deepEqual(cfg.sizing.flashSources.map((s) => s.name), ["morpho_blue", "balancer_v2", "uniswap_v4"]);
     assert.equal(cfg.sizing.minNetProfitWei, 1n);
     assert.equal(cfg.sizing.rankBy, W.RANK_BY_NET);
     assert.deepEqual(cfg.tiering, { hotBps: 200n, warmBps: 800n, cadence: { HOT: 1, WARM: 2, COLD: 8 } });
@@ -473,5 +474,278 @@ describe("W67-MAX runner wiring stays disarmed and read-only", () => {
     const imports = [...src.matchAll(/^import[^;]*?from\s+"([^"]+)"/gm)].map((m) => m[1]);
     assert.deepEqual(imports.filter((s) => !s.startsWith("node:")).sort(), ["./flashloan_optimal_sizer.mjs", "./morpho_borrower_indexer.mjs", "./rpc_and_safety.mjs"]);
     assert.ok(!/eth_sendRawTransaction|signTransaction|privateKey/i.test(src));
+  });
+});
+
+// =================================================================================================================
+// Review regressions (PR #712 adversarial review: P1-1..P1-4, P2-1..P2-3)
+// =================================================================================================================
+const SCALE = 10n ** 36n;
+const VS = 1_000_000n;
+const up = (x, y, d) => (x * y + d - 1n) / d;
+const PRE = { preLltvWad: PRE_LLTV, lltvWad: LLTV, preLcf1Wad: 500n * 10n ** 15n, preLcf2Wad: WAD, preLif1Wad: 1_010n * 10n ** 15n, preLif2Wad: 1_050n * 10n ** 15n };
+const OPT = { minNetProfitUsdMicro: 1n, maxTelemetryAgeMs: 15_000, alertHorizonBlocks: 7_200 };
+
+/** Independent re-statement of PreLiquidation.preLiquidate(borrower, seizedAssets, 0, data) (no accrual: lastUpdate = now). */
+function contractPreLiquidate(pos, seized) {
+  const collQ = (pos.collateralAssets * pos.oraclePrice) / SCALE;
+  const borrowed = up(pos.borrowShares, pos.totalBorrowAssets + 1n, pos.totalBorrowShares + VS);
+  const ltv = up(borrowed, WAD, collQ);
+  if (!(ltv > PRE.preLltvWad && ltv <= PRE.lltvWad)) return { ok: false, why: "LTV_OUTSIDE_WINDOW" };
+  const quotient = ((ltv - PRE.preLltvWad) * WAD) / (PRE.lltvWad - PRE.preLltvWad);
+  const preLif = (quotient * (PRE.preLif2Wad - PRE.preLif1Wad)) / WAD + PRE.preLif1Wad;
+  const preLcf = (quotient * (PRE.preLcf2Wad - PRE.preLcf1Wad)) / WAD + PRE.preLcf1Wad;
+  const repaidShares = up(up(up(seized, pos.oraclePrice, SCALE), WAD, preLif), pos.totalBorrowShares + VS, pos.totalBorrowAssets + 1n);
+  if (repaidShares > (pos.borrowShares * preLcf) / WAD) return { ok: false, why: "PRELIQ_CLOSE_FACTOR" };
+  if (seized > pos.collateralAssets) return { ok: false, why: "INSUFFICIENT_COLLATERAL" };
+  return { ok: true, repaidShares, repaidAssets: up(repaidShares, pos.totalBorrowAssets + 1n, pos.totalBorrowShares + VS) };
+}
+
+let fz = 0x712_2026_1206n;
+const rand = (n) => {
+  fz = (fz * 6_364_136_223_846_793_005n + 1_442_695_040_888_963_407n) & ((1n << 64n) - 1n);
+  return (fz >> 11n) % n;
+};
+
+/** An 18-decimal loan (DAI) / WETH position built exactly as collectMorpho builds it. */
+function pos18({ collateral, price, tba, tbs, ltvWad, exitCpmm }) {
+  const collQ = (collateral * price) / SCALE;
+  // share-level noise: real debt is never an exact multiple of collQ * ltv / WAD
+  const borrowShares = (((collQ * ltvWad) / WAD) * (tbs + VS)) / (tba + 1n) + rand(10n ** 15n);
+  const headTs = BigInt(NOW / 1000);
+  return {
+    opportunityId: "fuzz", chain: "ethereum", marketId: MKT_A, borrower: B.hot, preLiquidation: PL[MKT_A],
+    collateralQuotedAssets: collQ, borrowedAssets: up(borrowShares, tba + 1n, tbs + VS), loanDecimals: 18, loanPriceUsdWad: WAD,
+    oraclePrice: price, ...PRE, utilizationWad: 900n * 10n ** 15n, rateAtTargetPerSecWad: (40n * 10n ** 15n) / W.SECONDS_PER_YEAR,
+    lastUpdateS: headTs, headTimestampS: headTs, headBlock: HEAD, blockTimeMs: 12_000n, dexSwapFeeBps: 5n, dexSlippageBps: 10n,
+    flashLoanFeeBps: 0n, gasCostUsdMicro: 1_000_000n, optedIn: true, timestampMs: NOW,
+    collateralAssets: collateral, borrowShares, totalBorrowAssets: tba, totalBorrowShares: tbs, exitCpmm,
+  };
+}
+const SZ_CTX = { nativePriceUsdWad: 3_000n * WAD, baseFeePerGasWei: 1_000_000_000n, gasUnits: 600_000n };
+
+describe("W67-MAX review P1-2: sized preLiquidate calldata respects Morpho PreLiquidation's own rounding", () => {
+  it("100-trial 18-decimal DAI/WETH deep-pool fuzz: 0 close-factor reverts on every executable sized plan", () => {
+    const sizing = cfgFor({ HIDDEN_EDGES_MORPHO_FLASH_SOURCES: "MORPHO,BALANCER,UNIV4,AAVE_V3" }).sizing;
+    let executable = 0;
+    let reverts = 0;
+    let oldWouldRevert = 0;
+    let clamped = 0;
+    for (let i = 0; i < 100; i++) {
+      const price = (2_000n + rand(2_000n)) * SCALE + rand(SCALE);
+      const collateral = (1n + rand(500n)) * WAD + rand(WAD);
+      const tba = (10n ** 24n) + rand(10n ** 27n);
+      const tbs = tba * VS + rand(tba * VS / 5n); // shares a little cheaper than 1e6 per asset
+      const ltvWad = PRE_LLTV + 5n * 10n ** 15n + rand(50n * 10n ** 15n);
+      const deep = { model: "cpmm", reserveIn: 10n ** 30n, reserveOut: (10n ** 30n * price) / SCALE, feeBps: 1n };
+      const pos = pos18({ collateral, price, tba, tbs, ltvWad, exitCpmm: deep });
+      const r = W.evaluatePreLiquidation(pos, OPT, NOW);
+      assert.equal(r.executable, true, `trial ${i}: ${r.skipReason}`);
+      // the pre-fix sizing (LTV-inflated debt x preLCF) would hand the contract this seize at the full close factor
+      const oldSeize = (((r.economics.repayAssets * r.economics.lifWad) / WAD) * SCALE) / price;
+      if (!contractPreLiquidate(pos, oldSeize).ok) oldWouldRevert++;
+      const s = W.sizeMorphoCandidate(pos, r, sizing, SZ_CTX);
+      assert.equal(s.status, "SIZED", s.detail);
+      if (!s.executable) continue;
+      executable++;
+      if (s.seizeClampedBy > 0n) clamped++;
+      const sim = contractPreLiquidate(pos, s.seizedAssets);
+      if (!sim.ok) reverts++;
+      else {
+        assert.equal(sim.repaidShares, s.repaidShares, `trial ${i}: repaidShares parity`);
+        assert.equal(sim.repaidAssets, s.repayAssets, `trial ${i}: repaid assets parity`);
+        assert.ok(s.expectedNetProfitWei > 0n && s.expectedNetProfitWei - s.priorityBidWei >= sizing.minNetProfitWei);
+      }
+    }
+    assert.equal(reverts, 0, "0/100 close-factor reverts");
+    assert.ok(executable >= 90, `executable ${executable}`);
+    assert.ok(oldWouldRevert >= 50, `the fuzz exercises the pre-fix inflated-debt failure (${oldWouldRevert}/100)`);
+    assert.ok(clamped >= 0);
+  });
+
+  it("standard liquidation sizes against the borrowed assets, never an LTV-inflated debt", () => {
+    const pos = pos18({ collateral: 10n * WAD, price: 3_000n * SCALE, tba: 10n ** 25n, tbs: 10n ** 31n, ltvWad: 900n * 10n ** 15n, exitCpmm: { model: "cpmm", reserveIn: 10n ** 30n, reserveOut: 3n * 10n ** 33n, feeBps: 1n } });
+    const r = W.evaluatePreLiquidation(pos, OPT, NOW);
+    assert.equal(r.action, W.ACTION_STANDARD_LIQUIDATION);
+    const s = W.sizeMorphoCandidate(pos, r, cfgFor().sizing, SZ_CTX);
+    assert.equal(s.status, "SIZED");
+    assert.ok(s.repayAssets <= pos.borrowedAssets);
+  });
+});
+
+describe("W67-MAX review P1-1: a configured exit route never falls back to unsized calldata", () => {
+  it("bad HIDDEN_EDGES_MORPHO_FLASH_SOURCES fail at config time", () => {
+    for (const bad of ["MORPHO,morpho_blue", "MORPHO,,BALANCER", "MORPHO:0:1:2", "FOO", ",", "A1:1,A2:1,A3:1,A4:1,A5:1,A6:1,A7:1,A8:1,A9:1"]) {
+      assert.throws(() => cfgFor({ HIDDEN_EDGES_MORPHO_FLASH_SOURCES: bad }), /INVALID_INPUT/, bad);
+    }
+    assert.deepEqual(cfgFor({ HIDDEN_EDGES_MORPHO_FLASH_SOURCES: "FOO:7:1000" }).sizing.flashSources, [{ name: "FOO", feeBps: 7n, maxAssets: 1000n }]);
+  });
+
+  it("SIZING_ERROR on a READY plan with exitCpmm vetoes it (no unsized full-repay calldata)", async () => {
+    const cfg = cfgFor();
+    const broken = { ...cfg, sizing: { ...cfg.sizing, flashSources: [{ name: "MORPHO" }, { name: "morpho_blue" }] } };
+    const out = await scan(broken, mockChain(), [target(MKT_A, B.hot)]);
+    const plan = out.plans.find((p) => p.borrower === B.hot);
+    assert.equal(out.results[0].executable, true);
+    assert.equal(plan.flashSizing.status, "SIZING_ERROR");
+    assert.equal(plan.wouldExecute, false);
+    assert.equal(plan.calldata, null);
+    assert.equal(plan.sizingVeto, "INVALID_INPUT");
+    // without an exit route the legacy USD-model plan is unchanged
+    const legacy = await scan(cfg, mockChain(), [target(MKT_A, B.hot, null)]);
+    assert.equal(legacy.plans[0].flashSizing.status, "NO_EXIT_ROUTE");
+    assert.equal(legacy.plans[0].wouldExecute, true);
+    assert.notEqual(legacy.plans[0].calldata, null);
+  });
+});
+
+describe("W67-MAX review P1-3: sized net drives expectedNetUsdMicro and live-plan ranking", () => {
+  it("a thin partial-repay plan reports its sized net, and buildMorphoPreLiqPlans ranks the deep plan first", async () => {
+    const { buildMorphoPreLiqPlans } = await import("../../hidden_edges_live_plans.mjs");
+    const MID = { reserveIn: (20n * WAD).toString(), reserveOut: (60_000n * E6).toString(), feeBps: "30" };
+    const out = await scan(cfgFor(), mockChain(), [target(MKT_A, B.hot, MID), target(MKT_A, B.big)]);
+    const thin = out.plans.find((p) => p.borrower === B.hot);
+    const deep = out.plans.find((p) => p.borrower === B.big);
+    for (const p of [thin, deep]) {
+      assert.equal(p.flashSizing.executable, true, p.flashSizing.reason);
+      assert.equal(p.expectedNetUsdMicro, (p.expectedNetProfitWei * 3_000n * WAD) / 10n ** 30n);
+    }
+    const linear = out.results.find((r) => r.borrower === B.hot).executableNetProfitUsdMicro;
+    assert.ok(thin.expectedNetUsdMicro < linear, "the linear full-repay estimate is no longer reported");
+    const route = {
+      chainId: 1, loanToken: LOAN, profitTokenDecimals: 6, profitTokenPriceUsd: "1", minProfit: "1000",
+      unwind: [{ kind: "uniV3ExactInputSingle", router: addr(0x20), tokenIn: COLL, tokenOut: LOAN, fee: 500, recipient: "$EXECUTOR" }],
+    };
+    const { plans } = buildMorphoPreLiqPlans({ morphoPlans: out.plans, routes: new Map([[MKT_A, route]]), executorByChain: new Map([[1, addr(0xe5e5)]]), nativeUsdMicro: 3_000_000_000n });
+    assert.equal(plans.length, 2);
+    // live plans carry the exact sized wei (in watcher order: deep first), never the linear USD estimate
+    assert.deepEqual(plans.map((lp) => lp.expectedProfitWei), out.plans.filter((p) => p.wouldExecute).map((p) => p.expectedNetProfitWei));
+    const best = [...plans].sort((a, b) => (a.expectedProfitWei > b.expectedProfitWei ? -1 : 1))[0];
+    assert.equal(best.expectedProfitWei, deep.expectedNetProfitWei);
+    assert.ok(deep.expectedNetProfitWei > thin.expectedNetProfitWei);
+  });
+});
+
+describe("W67-MAX review P1-4: tier memory invalidation", () => {
+  const setup = async () => {
+    const file = path.join(tmpDir(), "morpho_index.json");
+    const cfg = cfgFor({}, file);
+    const chain = mockChain({ events: events() });
+    const state = W.createMorphoScanState();
+    const statics = [target(MKT_A, B.hot)];
+    await scan(cfg, chain, statics, { cycle: 1, morphoState: state });
+    return { cfg, chain, state, statics };
+  };
+  const key = (b) => `${MKT_A}:${b}`;
+
+  it("a zero-price market glitch never demotes HOT to COLD", async () => {
+    const { cfg, chain, state, statics } = await setup();
+    assert.equal(state.tierMemory.get(key(B.big)), "HOT");
+    chain.price = 0n;
+    const out = await scan(cfg, chain, statics, { cycle: 2, morphoState: state });
+    assert.equal(out.results.length, 0);
+    assert.equal(state.tierMemory.get(key(B.big)), "HOT");
+    assert.equal(state.tierMemory.get(key(B.hot)), "HOT");
+    assert.equal(state.tierMemory.get(key(B.zero)), "COLD", "a real zero position is still COLD");
+    assert.equal(state.lastOraclePrice.get(MKT_A), PRICE, "the glitch never resets the reference price");
+  });
+
+  it("an oracle price drop cancels WARM / COLD deferral on the very same cycle", async () => {
+    const { cfg, chain, state, statics } = await setup();
+    const same = await scan(cfg, chain, statics, { cycle: 3, morphoState: state });
+    assert.equal(same.summary.tierDeferred, 3, "unchanged price: warm, cold and zero deferred");
+    assert.equal(same.summary.oracleInvalidated, 0);
+    chain.price = PRICE - 1n;
+    const crash = await scan(cfg, chain, statics, { cycle: 5, morphoState: state });
+    assert.equal(crash.summary.tierDeferred, 0);
+    assert.equal(crash.summary.oracleInvalidated, 1);
+    assert.ok(byBorrower(crash).has(B.warm));
+  });
+
+  it("a new Borrow by a COLD / WARM borrower re-evaluates it on that cycle", async () => {
+    const { cfg, chain, state, statics } = await setup();
+    assert.equal(state.tierMemory.get(key(B.warm)), "WARM");
+    chain.head = HEAD + 2n;
+    chain.events.push({ marketId: MKT_A, borrower: B.warm, block: HEAD + 1n });
+    const out = await scan(cfg, chain, statics, { cycle: 3, morphoState: state });
+    assert.equal(out.summary.morphoIndex.tierInvalidatedByBorrow, 1);
+    assert.ok(byBorrower(out).has(B.warm), "evaluated despite its WARM cadence");
+    assert.equal(out.summary.tierDeferred, 2, "only the COLD and zero-share borrowers wait");
+  });
+});
+
+describe("W67-MAX review P2-1: priority order before the 2,000 cap", () => {
+  it("2,005 borrowers on a COLD tick: the high-address HOT borrower is never starved", () => {
+    const mk = (i) => ({ marketId: MKT_A, borrower: addr(0x10000 + i) });
+    const targets = [{ marketId: MKT_A, borrower: addr(1) }, ...Array.from({ length: 2_003 }, (_, i) => mk(i)), { marketId: MKT_A, borrower: addr(0xffffff) }];
+    const mem = new Map(targets.slice(1, -1).map((t) => [`${MKT_A}:${t.borrower}`, "COLD"]));
+    mem.set(`${MKT_A}:${addr(0xffffff)}`, "HOT");
+    const sel = W.selectMorphoTargets({ targets, staticKeys: new Set([`${MKT_A}:${addr(1)}`]), tierMemory: mem, cycle: 8, cadence: { HOT: 1, WARM: 2, COLD: 8 } });
+    assert.equal(sel.targets.length, 2_000);
+    assert.equal(sel.targets[0].borrower, addr(1), "static first");
+    assert.equal(sel.targets[1].borrower, addr(0xffffff), "HOT next");
+    assert.equal(sel.dropped, 5);
+    const order = W.selectMorphoTargets({
+      targets: [mk(1), mk(2), mk(3), mk(4)], staticKeys: new Set(), cycle: 8, cadence: { HOT: 1, WARM: 2, COLD: 8 },
+      tierMemory: new Map([[`${MKT_A}:${mk(1).borrower}`, "COLD"], [`${MKT_A}:${mk(3).borrower}`, "WARM"], [`${MKT_A}:${mk(4).borrower}`, "HOT"]]),
+    });
+    assert.deepEqual(order.targets.map((t) => t.borrower), [mk(4), mk(3), mk(2), mk(1)].map((t) => t.borrower), "HOT, WARM, unseen, COLD");
+  });
+});
+
+describe("W67-MAX review P2-2: global selection edge cases", () => {
+  it("QUOTE_NOT_MONOTONE seen by any source fails the whole plan closed", () => {
+    const quote = (x) => {
+      const v = (x * PRICE) / SCALE;
+      return x > 20n * WAD ? v / 2n : v; // collapses past 20 WETH
+    };
+    const r = Z.planFlashloanLiquidationGlobal(sizerInput({ amm: { model: "quote", quote }, flashSources: [{ name: "MORPHO", maxAssets: 5_000n * E6 }, "AAVE_V3"] }));
+    const shallow = r.sourcesEvaluated.find((s) => s.flashSource === "morpho_blue");
+    assert.ok(shallow.netProfitWei > 0n, "the shallow source alone looked profitable");
+    assert.equal(r.sourcesEvaluated.find((s) => s.flashSource === "aave_v3").reason, "QUOTE_NOT_MONOTONE");
+    assert.equal(r.executable, false);
+    assert.equal(r.reason, "QUOTE_NOT_MONOTONE");
+    assert.ok(r.sourcesEvaluated.every((s) => s.executable === false));
+  });
+
+  it("a source with no feasible repay (null net) ranks after any real net, without a sentinel", () => {
+    const r = Z.planFlashloanLiquidationGlobal(sizerInput({
+      minRepayAssets: 2n, seize: { model: "oracle_lif", incentiveFactorWad: WAD, collateralPrice: PRICE },
+      flashSources: [{ name: "MORPHO", maxAssets: 1n }, "BALANCER"],
+    }));
+    assert.equal(r.sourcesEvaluated[0].netProfitWei, null);
+    assert.equal(r.sourcesEvaluated[0].reason, "NO_FEASIBLE_REPAY");
+    assert.equal(r.flashSource, "balancer_v2");
+    assert.equal(typeof r.netProfitWei, "bigint");
+    assert.equal(r.executable, false);
+  });
+
+  it("BELOW_MIN_NET_AFTER_BID marks the source and the plan non-executable alike", () => {
+    const r = Z.planFlashloanLiquidationGlobal(sizerInput({ bidShareBps: 10_000n, maxPriorityCapWei: 10n ** 30n }));
+    assert.equal(r.executable, false);
+    assert.equal(r.reason, "BELOW_MIN_NET_AFTER_BID");
+    assert.equal(r.priorityFeeWei, 0n);
+    for (const s of r.sourcesEvaluated) {
+      assert.equal(s.executable, false);
+      assert.equal(s.reason, "BELOW_MIN_NET_AFTER_BID");
+    }
+  });
+});
+
+describe("W67-MAX review P2-3: numeric and id hygiene", () => {
+  it("decimal fields refuse JS numbers (precision already lost above 2^53)", () => {
+    const row = (exitCpmm) => ({ targets: [{ marketId: MKT_A, borrower: B.hot, preLiquidation: PL[MKT_A], loanPriceUsd: "1", exitCpmm }] });
+    assert.throws(() => W.parseTargets(row({ reserveIn: 9007199254740993, reserveOut: "1", feeBps: "30" })), /INVALID_INPUT/);
+    assert.throws(() => W.parseTargets(row({ reserveIn: "1", reserveOut: "1", feeBps: 30 })), /INVALID_INPUT/);
+    assert.equal(W.parseTargets(row({ reserveIn: "9007199254740993", reserveOut: "1", feeBps: "30" }))[0].exitCpmm.reserveIn, 9_007_199_254_740_993n);
+  });
+
+  it("advanceMorphoBorrowerIndex lower-cases market ids", async () => {
+    const file = path.join(tmpDir(), "morpho_index.json");
+    const { byMarket, report } = await W.advanceMorphoBorrowerIndex({
+      cfg: cfgFor({}, file), rpc: mockChain({ events: events() }), headNumber: HEAD, marketIds: [MKT_A.toUpperCase().replace("0X", "0x")],
+    });
+    assert.deepEqual(Object.keys(report.markets), [MKT_A]);
+    assert.equal(byMarket.get(MKT_A).length, 5);
   });
 });

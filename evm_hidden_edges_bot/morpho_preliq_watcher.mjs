@@ -31,7 +31,9 @@ import {
 } from "./rpc_and_safety.mjs";
 import path from "node:path";
 import { borrowersForMarket, runBorrowerIndexer, DEFAULT_MAX_BORROWERS_PER_MARKET, DEFAULT_MAX_CHUNKS_PER_MARKET } from "./morpho_borrower_indexer.mjs";
-import { morphoBlueLiquidationIncentiveFactorWad, planFlashloanLiquidationGlobal } from "./flashloan_optimal_sizer.mjs";
+import {
+  loanRawToWei, morphoBlueLiquidationIncentiveFactorWad, normalizeFlashSources, planFlashloanLiquidationGlobal, profitSharePriorityFee,
+} from "./flashloan_optimal_sizer.mjs";
 
 export const VERTICAL = "morpho_preliq_irm";
 export const ACTION_EXECUTE = "EXECUTE";
@@ -494,7 +496,9 @@ export function parseTargets(json) {
 
 const DEC_INT_RE = /^(0|[1-9][0-9]{0,77})$/;
 function decBig(name, v) {
-  const s = typeof v === "bigint" ? v.toString() : String(v ?? "").trim();
+  // A JS number is refused outright: above 2^53 it has already lost precision before it reaches us.
+  if (typeof v !== "bigint" && typeof v !== "string") throw new SafetyError("INVALID_INPUT", `${name} must be a decimal string or BigInt`);
+  const s = typeof v === "bigint" ? v.toString() : v.trim();
   if (!DEC_INT_RE.test(s)) throw new SafetyError("INVALID_INPUT", `${name} must be a non-negative decimal integer`);
   return BigInt(s);
 }
@@ -594,9 +598,12 @@ export function morphoIndexConfigFromEnv(env = process.env) {
 
 /** "MORPHO,BALANCER,UNIV4,AAVE_V3:5:1000000" -> [{ name, feeBps?, maxAssets? }] (aliases resolved by the sizer). */
 export function parseFlashSources(raw) {
-  const items = splitList(raw);
-  return items.map((item, i) => {
-    const [name, fee, cap] = item.split(":").map((s) => s.trim());
+  const items = String(raw ?? "").split(",").map((s) => s.trim());
+  if (items.some((s) => s === "")) throw new SafetyError("INVALID_INPUT", "flash source list has an empty item");
+  const parsed = items.map((item, i) => {
+    const parts = item.split(":").map((s) => s.trim());
+    if (parts.length > 3) throw new SafetyError("INVALID_INPUT", `flash source ${i} is NAME[:feeBps[:maxAssets]]`);
+    const [name, fee, cap] = parts;
     if (!/^[A-Za-z0-9_]{1,32}$/.test(name ?? "")) throw new SafetyError("INVALID_INPUT", `flash source ${i} needs a name`);
     return {
       name,
@@ -604,6 +611,8 @@ export function parseFlashSources(raw) {
       ...(cap ? { maxAssets: reqPos(`flash source ${name} maxAssets`, decBig(`flash source ${name} maxAssets`, cap)) } : {}),
     };
   });
+  // eager: 1..8 sources, no canonical duplicate (MORPHO = morpho_blue), feeBps stated for unknown lenders
+  return normalizeFlashSources(parsed);
 }
 
 export const RANK_BY_NET = "netProfitWei";
@@ -688,23 +697,79 @@ export function compareMorphoPriority(a, b, rankBy = RANK_BY_NET) {
   return ia < ib ? -1 : ia > ib ? 1 : 0;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Morpho PreLiquidation contract rounding, mirrored exactly (SharesMathLib: VIRTUAL_SHARES 1e6, VIRTUAL_ASSETS 1)
+// ---------------------------------------------------------------------------------------------------------------
+const VIRTUAL_SHARES = 1_000_000n;
+const mulDivDown = (x, y, d) => (x * y) / d;
+export const toAssetsUp = (shares, tba, tbs) => mulDivCeil(shares, tba + 1n, tbs + VIRTUAL_SHARES);
+export const toAssetsDown = (shares, tba, tbs) => mulDivDown(shares, tba + 1n, tbs + VIRTUAL_SHARES);
+export const toSharesUp = (assets, tba, tbs) => mulDivCeil(assets, tbs + VIRTUAL_SHARES, tba + 1n);
+
 /**
- * Exact-BigInt multi-lender flash sizing of one READY pre-liquidation (kind morpho_preliq, incentive = preLIF at the
- * current LTV, repay cap = the preLCF close factor) or one standard-liquidation candidate (kind morpho_blue, Morpho's
- * LIF, repay cap = the accrued debt). Needs the target's exitCpmm and a native price; otherwise a status says why.
+ * PreLiquidation.preLiquidate's own numbers at our snapshot. The quotient uses the UNACCRUED LTV (clamped at preLltv):
+ * accrual only raises LTV (so preLIF / preLCF) and totalBorrowAssets (so fewer shares per asset), so every bound here
+ * is at or inside what the contract will allow when it accrues first.
+ *   collateralQuoted = collateral * price / SCALE (down);  borrowed = toAssetsUp(borrowShares);  ltv = wDivUp
+ *   quotient = wDivDown(ltv - preLltv, lltv - preLltv);   preLIF / preLCF = wMulDown(quotient, span) + base
+ *   repayableShares  = wMulDown(borrowShares, preLCF)
+ *   repaidShares(s)  = toSharesUp(wDivUp(mulDivUp(s, price, SCALE), preLIF))          (must be <= repayableShares)
+ */
+export function morphoPreLiqContractTerms(pos) {
+  const need = ["borrowShares", "totalBorrowAssets", "totalBorrowShares", "collateralAssets", "oraclePrice"];
+  for (const k of need) if (typeof pos[k] !== "bigint") throw new SafetyError("NO_SHARE_DATA", `position lacks ${k}`);
+  if (!(pos.oraclePrice > 0n) || !(pos.borrowShares > 0n)) throw new SafetyError("NO_SHARE_DATA", "zero price or borrow shares");
+  const { borrowShares: bs, totalBorrowAssets: tba, totalBorrowShares: tbs, collateralAssets: coll, oraclePrice: price } = pos;
+  const collQ = (coll * price) / ORACLE_PRICE_SCALE;
+  if (collQ <= 0n) throw new SafetyError("NO_SHARE_DATA", "zero quoted collateral");
+  const borrowed = toAssetsUp(bs, tba, tbs);
+  const ltv = mulDivCeil(borrowed, WAD, collQ);
+  const quotient = ltv > pos.preLltvWad ? ((ltv - pos.preLltvWad) * WAD) / (pos.lltvWad - pos.preLltvWad) : 0n;
+  const preLif = (quotient * (pos.preLif2Wad - pos.preLif1Wad)) / WAD + pos.preLif1Wad;
+  const preLcf = (quotient * (pos.preLcf2Wad - pos.preLcf1Wad)) / WAD + pos.preLcf1Wad;
+  const repayableShares = (bs * preLcf) / WAD;
+  const repaidSharesFor = (seized) => toSharesUp(mulDivCeil(mulDivCeil(seized, price, ORACLE_PRICE_SCALE), WAD, preLif), tba, tbs);
+  return { ltvWad: ltv, quotientWad: quotient, preLifWad: preLif, preLcfWad: preLcf, repayableShares, repaidSharesFor, borrowedAssets: borrowed };
+}
+
+/** Largest seized in [0, upper] whose contract repaidShares fits the close factor (repaidShares is non-decreasing). */
+export function maxSeizeWithinCloseFactor(terms, upper) {
+  if (upper <= 0n) return 0n;
+  if (terms.repaidSharesFor(upper) <= terms.repayableShares) return upper;
+  let lo = 0n;
+  let hi = upper; // fits(lo), !fits(hi)
+  while (hi - lo > 1n) {
+    const mid = (lo + hi) / 2n;
+    if (terms.repaidSharesFor(mid) <= terms.repayableShares) lo = mid;
+    else hi = mid;
+  }
+  return lo;
+}
+
+const cpmmOut = (amm, x) => (x === 0n ? 0n : (x * (BPS - amm.feeBps) * amm.reserveOut) / (amm.reserveIn * BPS + x * (BPS - amm.feeBps)));
+const weiToUsdMicroFloor = (wei, nativePriceUsdWad) => (wei > 0n ? (wei * nativePriceUsdWad) / 10n ** 30n : 0n);
+
+/**
+ * Exact-BigInt multi-lender flash sizing of one READY pre-liquidation (kind morpho_preliq) or one standard-liquidation
+ * candidate (kind morpho_blue, Morpho's LIF, repay cap = the borrowed assets, never an LTV-inflated debt).
+ * Pre-liquidation: incentive = the contract's preLIF, repay cap = toAssetsDown(repayableShares); the chosen seizedAssets
+ * is then clamped so the contract's own rounding keeps repaidShares <= repayableShares, and the net is recomputed from
+ * the contract's repaid assets (toAssetsUp(repaidShares)) and the clamped seize before the profit guards re-run.
+ * Needs the target's exitCpmm and a native price; otherwise a status says why (the caller fails a READY plan closed).
  */
 export function sizeMorphoCandidate(pos, result, sizing, { nativePriceUsdWad, baseFeePerGasWei, gasUnits }) {
   const standard = result.action === ACTION_STANDARD_LIQUIDATION;
   if (!standard && !result.executable) return null;
-  if (!pos.exitCpmm) return { status: "NO_EXIT_ROUTE", executable: false };
-  if (!nativePriceUsdWad || baseFeePerGasWei == null) return { status: "NO_NATIVE_PRICE", executable: false };
-  if (!(pos.oraclePrice > 0n)) return { status: "NO_ORACLE_PRICE", executable: false };
+  if (!pos.exitCpmm) return { status: "NO_EXIT_ROUTE", executable: false, reason: "NO_EXIT_ROUTE" };
+  if (!nativePriceUsdWad || baseFeePerGasWei == null) return { status: "NO_NATIVE_PRICE", executable: false, reason: "NO_NATIVE_PRICE" };
+  if (!(pos.oraclePrice > 0n)) return { status: "NO_ORACLE_PRICE", executable: false, reason: "NO_ORACLE_PRICE" };
   const priceNativeWad = (pos.loanPriceUsdWad * WAD) / nativePriceUsdWad;
-  if (priceNativeWad <= 0n) return { status: "NO_NATIVE_PRICE", executable: false };
+  if (priceNativeWad <= 0n) return { status: "NO_NATIVE_PRICE", executable: false, reason: "NO_NATIVE_PRICE" };
   try {
-    const incentiveFactorWad = standard ? morphoBlueLiquidationIncentiveFactorWad(result.lltvWad) : result.economics.lifWad;
-    const maxRepayAssets = standard ? mulDivCeil(pos.collateralQuotedAssets, result.ltvNowWad, WAD) : result.economics.repayAssets;
-    if (maxRepayAssets <= 0n) return { status: "ZERO_REPAY", executable: false };
+    const terms = standard ? null : morphoPreLiqContractTerms(pos);
+    const incentiveFactorWad = standard ? morphoBlueLiquidationIncentiveFactorWad(result.lltvWad) : terms.preLifWad;
+    const maxRepayAssets = standard ? pos.borrowedAssets : toAssetsDown(terms.repayableShares, pos.totalBorrowAssets, pos.totalBorrowShares);
+    if (!(maxRepayAssets > 0n)) return { status: "ZERO_REPAY", executable: false, reason: "ZERO_REPAY" };
     const p = planFlashloanLiquidationGlobal({
       kind: standard ? "morpho_blue" : "morpho_preliq",
       seize: { model: "oracle_lif", incentiveFactorWad, collateralPrice: pos.oraclePrice },
@@ -720,7 +785,7 @@ export function sizeMorphoCandidate(pos, result, sizing, { nativePriceUsdWad, ba
       minNetProfitWei: sizing.minNetProfitWei,
       nativePriceUsdWad,
     });
-    return {
+    const out = {
       status: "SIZED",
       kind: p.kind,
       executable: p.executable,
@@ -730,12 +795,32 @@ export function sizeMorphoCandidate(pos, result, sizing, { nativePriceUsdWad, ba
       repayAssets: p.optimalRepayAssets,
       seizedAssets: p.seizedCollateralAssets ?? 0n,
       expectedNetProfitWei: p.netProfitWei ?? 0n,
+      expectedNetUsdMicro: weiToUsdMicroFloor(p.netProfitWei ?? 0n, nativePriceUsdWad),
       priorityBidWei: p.priorityFeeWei,
       naiveFullRepayNetWei: p.naive?.netProfitWei ?? null,
       improvementWei: p.improvementWei ?? null,
       gasUnits,
       sourcesEvaluated: p.sourcesEvaluated,
     };
+    if (standard || !out.executable) return out;
+
+    // Pre-liquidation: re-derive the exact on-chain amounts for the calldata that will be sent.
+    const seized = maxSeizeWithinCloseFactor(terms, out.seizedAssets);
+    if (seized <= 0n) return { ...out, executable: false, reason: "CLOSE_FACTOR_ROUNDING", priorityBidWei: 0n };
+    const repaidShares = terms.repaidSharesFor(seized);
+    const repaid = toAssetsUp(repaidShares, pos.totalBorrowAssets, pos.totalBorrowShares);
+    const fee = mulDivCeil(repaid, out.flashFeeBps, BPS);
+    const gross = cpmmOut(pos.exitCpmm, seized) - repaid - fee;
+    const net = loanRawToWei(gross, pos.loanDecimals, priceNativeWad) - gasUnits * baseFeePerGasWei;
+    const bid = profitSharePriorityFee({ netProfitWei: net, bidShareBps: sizing.bidShareBps, maxPriorityCapWei: sizing.maxPriorityCapWei, gasUnits });
+    const fin = {
+      ...out, seizedAssets: seized, repayAssets: repaid, repaidShares, repayableShares: terms.repayableShares,
+      expectedNetProfitWei: net, expectedNetUsdMicro: weiToUsdMicroFloor(net, nativePriceUsdWad), priorityBidWei: bid.priorityFeeWei,
+      seizeClampedBy: out.seizedAssets - seized,
+    };
+    if (!(net > 0n)) return { ...fin, executable: false, reason: "NOT_PROFITABLE_AFTER_CONTRACT_ROUNDING", priorityBidWei: 0n };
+    if (net - bid.priorityFeeWei < sizing.minNetProfitWei) return { ...fin, executable: false, reason: "BELOW_MIN_NET_AFTER_BID", priorityBidWei: 0n };
+    return fin;
   } catch (e) {
     return { status: "SIZING_ERROR", executable: false, reason: e?.code || "SIZING_FAILED", detail: String(e?.message ?? e).slice(0, 120) };
   }
@@ -749,16 +834,17 @@ export function sizeMorphoCandidate(pos, result, sizing, { nativePriceUsdWad, ba
 export async function advanceMorphoBorrowerIndex({ cfg, rpc, headNumber, marketIds, cycle = 1 }) {
   const ic = cfg.index;
   const byMarket = new Map();
+  const lastSeen = new Map(); // marketId -> Map(borrower -> lastSeenBlock), for new-Borrow tier invalidation
   const report = { enabled: true, status: "OK", error: null, headBlock: headNumber, pruneRan: false, markets: {} };
   const markets = [];
-  for (const id of marketIds) {
+  for (const id of [...new Set(marketIds.map((m) => reqBytes32("marketId", m)))]) {
     const startBlock = ic.marketStartBlocks.get(id) ?? ic.startBlock;
     if (startBlock === null || startBlock === undefined) report.markets[id] = { status: "NO_START_BLOCK" };
     else markets.push({ marketId: id, startBlock });
   }
   if (markets.length === 0) {
     report.status = "NO_MARKETS";
-    return { byMarket, report };
+    return { byMarket, lastSeen, report };
   }
   report.pruneRan = ic.pruneEveryCycles > 0 && cycle % ic.pruneEveryCycles === 0;
   try {
@@ -773,6 +859,8 @@ export async function advanceMorphoBorrowerIndex({ cfg, rpc, headNumber, marketI
         newBorrowers: r.newBorrowers, pruned: r.pruned, pruneError: r.pruneError,
       };
       byMarket.set(marketId, borrowersForMarket(run.index, marketId));
+      const m = run.index.markets.get(marketId);
+      lastSeen.set(marketId, new Map(m ? [...m.borrowers].map(([a, rec]) => [a, rec.lastSeenBlock]) : []));
     }
     if (Object.values(report.markets).some((m) => m.status !== "OK" && m.status !== "NO_START_BLOCK")) report.status = "DEGRADED";
   } catch (e) {
@@ -780,8 +868,35 @@ export async function advanceMorphoBorrowerIndex({ cfg, rpc, headNumber, marketI
     report.status = /^INDEX_|^RPC_WRONG_CHAIN$/.test(code) ? "REFUSED" : "ERROR";
     report.error = `${code}: ${String(e?.message ?? e).slice(0, 120)}`;
     byMarket.clear();
+    lastSeen.clear();
   }
-  return { byMarket, report };
+  return { byMarket, lastSeen, report };
+}
+
+const TARGET_RANK = Object.freeze({ HOT: 1, WARM: 2, COLD: 4 });
+/**
+ * Pick this cycle's targets: operator-listed always; a market flagged in invalidatedMarkets (oracle price fell, or the
+ * pre-read failed) scans every borrower; otherwise a WARM / COLD borrower waits for its cadence. The survivors are
+ * ordered static -> HOT -> WARM -> never-seen -> COLD (stable) BEFORE the cap, so a COLD tick can never push a HOT
+ * borrower past the limit.
+ */
+export function selectMorphoTargets({ targets, staticKeys, tierMemory = null, cycle = 1, cadence = null, invalidatedMarkets = new Set(), limit = 2000 }) {
+  const keyOf = (t) => `${String(t.marketId).toLowerCase()}:${String(t.borrower).toLowerCase()}`;
+  let tierDeferred = 0;
+  const kept = [];
+  targets.forEach((t, i) => {
+    const k = keyOf(t);
+    const isStatic = staticKeys.has(k);
+    const tier = tierMemory ? tierMemory.get(k) : undefined;
+    const due = isStatic || !tierMemory || !cadence || invalidatedMarkets.has(String(t.marketId).toLowerCase()) || tierDue(tier, cycle, cadence);
+    if (!due) {
+      tierDeferred++;
+      return;
+    }
+    kept.push({ t, i, rank: isStatic ? 0 : TARGET_RANK[tier] ?? 3 });
+  });
+  kept.sort((a, b) => a.rank - b.rank || a.i - b.i);
+  return { targets: kept.slice(0, limit).map((x) => x.t), tierDeferred, dropped: Math.max(0, kept.length - limit) };
 }
 
 /** Optional: borrowers that opened or grew a loan in the last N blocks, from Borrow logs (bounded inclusive window). */
@@ -847,8 +962,23 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
   // W67-MAX durable borrower index (optional): advance to the canonical head, then merge its borrowers.
   let morphoIndex = null;
   if (cfg.index) {
-    const { byMarket: indexed, report } = await advanceMorphoBorrowerIndex({ cfg, rpc, headNumber: head.number, marketIds: [...templates.keys()], cycle });
+    const { byMarket: indexed, lastSeen, report } = await advanceMorphoBorrowerIndex({ cfg, rpc, headNumber: head.number, marketIds: [...templates.keys()], cycle });
     morphoIndex = report;
+    // A borrower whose newest Borrow sighting advanced since the last cycle drops its tier: it is re-evaluated now.
+    if (morphoState?.tierMemory) {
+      const prevSeen = (morphoState.lastSeen ??= new Map());
+      let invalidated = 0;
+      for (const [marketId, seen] of lastSeen) {
+        for (const [borrower, block] of seen) {
+          const k = keyOf(marketId, borrower);
+          const prev = prevSeen.get(k);
+          if (prev !== undefined && block > prev && morphoState.tierMemory.delete(k)) invalidated++;
+          prevSeen.set(k, block);
+        }
+      }
+      if (prevSeen.size > 400_000) prevSeen.clear();
+      report.tierInvalidatedByBorrow = invalidated;
+    }
     const extra = [];
     for (const [marketId, borrowers] of indexed) {
       for (const borrower of borrowers) {
@@ -890,18 +1020,43 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
   }
 
   // W67-MAX tier cadence: a non-static borrower whose last tier was WARM / COLD is re-checked every Nth cycle only;
-  // HOT, never-seen and operator-listed borrowers are checked every tick.
-  let tierDeferred = 0;
+  // HOT, never-seen and operator-listed borrowers are checked every tick. Before deferring anything the market's oracle
+  // is read at this block: a lower price than last cycle (or a failed / unknown read) cancels deferral for that market.
   const tierMemory = morphoState?.tierMemory ?? null;
+  const invalidatedMarkets = new Set();
+  let oracleInvalidated = 0;
   if (tierMemory && cfg.tiering) {
-    targets = targets.filter((t) => {
+    const oracles = (morphoState.marketOracles ??= new Map());
+    const lastPx = (morphoState.lastOraclePrice ??= new Map());
+    const deferrable = new Set();
+    for (const t of targets) {
       const k = keyOf(t.marketId, t.borrower);
-      if (staticKeys.has(k) || tierDue(tierMemory.get(k), cycle, cfg.tiering.cadence)) return true;
-      tierDeferred++;
-      return false;
-    });
+      if (!staticKeys.has(k) && !tierDue(tierMemory.get(k), cycle, cfg.tiering.cadence)) deferrable.add(String(t.marketId).toLowerCase());
+    }
+    const readable = [...deferrable].filter((id) => oracles.has(id) && lastPx.has(id));
+    for (const id of deferrable) if (!readable.includes(id)) invalidatedMarkets.add(id);
+    if (readable.length) {
+      let rows = null;
+      try {
+        rows = await callMany(rpc, readable.map((id) => ({ target: oracles.get(id), fn: ABI.oraclePrice, args: [] })), { blockTag });
+      } catch {
+        rows = null; // a failed pre-read never defers anything
+      }
+      readable.forEach((id, i) => {
+        const r = rows?.[i];
+        const px = r?.ok ? r.value[0] : null;
+        if (typeof px !== "bigint" || px <= 0n || px < lastPx.get(id)) {
+          invalidatedMarkets.add(id);
+          oracleInvalidated++;
+        }
+      });
+    }
   }
-  targets = targets.slice(0, 2000);
+  const sel = selectMorphoTargets({
+    targets, staticKeys, tierMemory: cfg.tiering ? tierMemory : null, cycle, cadence: cfg.tiering?.cadence ?? null, invalidatedMarkets, limit: 2000,
+  });
+  targets = sel.targets;
+  const tierDeferred = sel.tierDeferred;
 
   let staticCacheHits = 0;
   let staticCacheMisses = 0;
@@ -961,7 +1116,10 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
       params = r1[pIdx].value;
       if (staticCache) staticCache.set(pKey, params, nowMs);
     }
-    if (m.ok && params !== undefined) marketInfo.set(id, { market: m.value, params });
+    if (m.ok && params !== undefined) {
+      marketInfo.set(id, { market: m.value, params });
+      if (morphoState) (morphoState.marketOracles ??= new Map()).set(String(id).toLowerCase(), String(params[2]).toLowerCase());
+    }
   }
 
   const preLiqValues = new Map(cachedPreLiqParams);
@@ -996,6 +1154,13 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
   }
   const r2 = await callMany(rpc, s2, { blockTag });
   const recvMs = nowMs; // receipt clock
+  if (morphoState) {
+    const lastPx = (morphoState.lastOraclePrice ??= new Map());
+    for (const [id, k] of s2Index) {
+      const px = r2[k.priceIdx]?.ok ? r2[k.priceIdx].value[0] : null;
+      if (typeof px === "bigint" && px > 0n) lastPx.set(String(id).toLowerCase(), px); // a zero-price glitch never resets it
+    }
+  }
 
   const positions = [];
   const skipped = [];
@@ -1026,7 +1191,12 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
     const [preLltv, lcf1, lcf2, lif1, lif2] = preVal;
     const rate = r2[k.rateIdx].value[0];
     const price = r2[k.priceIdx].value[0];
-    if (totalSupplyAssets <= 0n || borrowShares <= 0n || collateral <= 0n || price <= 0n || rate <= 0n) {
+    if (totalSupplyAssets <= 0n || price <= 0n || rate <= 0n) {
+      // market-level telemetry glitch (zero price / rate / supply): says nothing about this borrower's tier
+      skipped.push({ marketId: t.marketId, borrower: t.borrower, reason: "MARKET_TELEMETRY_INVALID" });
+      return;
+    }
+    if (borrowShares <= 0n || collateral <= 0n) {
       skipped.push({ marketId: t.marketId, borrower: t.borrower, reason: "NO_ACTIVE_POSITION" });
       return;
     }
@@ -1060,6 +1230,9 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
       optedIn: auth.value[0],
       timestampMs: recvMs,
       collateralAssets: collateral,
+      borrowShares,
+      totalBorrowAssets,
+      totalBorrowShares,
       ...(t.exitCpmm ? { exitCpmm: t.exitCpmm } : {}),
     });
   });
@@ -1069,7 +1242,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
     gasPriceWei,
     meta: {
       block: head.number, markets: markets.length, skipped: skipped.length, staticCacheHits, staticCacheMisses, discoveryErrors,
-      ...(morphoIndex ? { morphoIndex } : {}), ...(tierMemory ? { tierDeferred } : {}),
+      ...(morphoIndex ? { morphoIndex } : {}), ...(tierMemory ? { tierDeferred, oracleInvalidated } : {}),
     },
   };
 }
@@ -1147,7 +1320,7 @@ function enrichMorphoScan({ cfg, positions, results, skippedRows = [], gasPriceW
     for (const s of skippedRows) {
       if (!s.marketId) continue;
       if (s.reason === "NO_ACTIVE_POSITION") mem.set(keyOf(s.marketId, s.borrower), TIER_COLD);
-      else mem.delete(keyOf(s.marketId, s.borrower));
+      else if (s.reason !== "MARKET_TELEMETRY_INVALID") mem.delete(keyOf(s.marketId, s.borrower)); // a market glitch keeps the tier
     }
     if (mem.size > 200_000) mem.clear(); // bounded: an unknown tier simply scans every tick
   }
@@ -1156,15 +1329,21 @@ function enrichMorphoScan({ cfg, positions, results, skippedRows = [], gasPriceW
     if (r.preLltvDelta) plan.preLltvDelta = r.preLltvDelta;
     if (r.flashSizing) {
       plan.flashSizing = r.flashSizing;
-      if (r.executable && r.flashSizing.status === "SIZED") {
-        if (r.flashSizing.executable && r.flashSizing.seizedAssets > 0n) {
-          plan.calldata = ABI.preLiquidate.data([r.borrower, r.flashSizing.seizedAssets, 0n, "0x"]);
-          plan.expectedNetProfitWei = r.flashSizing.expectedNetProfitWei;
-          plan.priorityBidWei = r.flashSizing.priorityBidWei;
+      // An exit route is configured (anything but NO_EXIT_ROUTE): only an executable SIZED result may send, with the
+      // sized calldata and the sized net; every other status (SIZING_ERROR, NO_NATIVE_PRICE, ZERO_REPAY, ...) fails
+      // the READY plan closed instead of falling back to the unsized full-repay calldata.
+      if (r.executable && r.flashSizing.status !== "NO_EXIT_ROUTE") {
+        const f = r.flashSizing;
+        if (f.status === "SIZED" && f.executable === true && f.seizedAssets > 0n) {
+          plan.calldata = ABI.preLiquidate.data([r.borrower, f.seizedAssets, 0n, "0x"]);
+          plan.expectedNetProfitWei = f.expectedNetProfitWei;
+          plan.expectedNetUsdMicro = f.expectedNetUsdMicro; // the sized net, never the linear full-repay estimate
+          plan.priorityBidWei = f.priorityBidWei;
         } else {
           plan.wouldExecute = false;
           plan.calldata = null;
-          plan.sizingVeto = r.flashSizing.reason ?? "NOT_EXECUTABLE";
+          plan.expectedNetUsdMicro = 0n;
+          plan.sizingVeto = f.reason ?? f.status ?? "NOT_EXECUTABLE";
         }
       }
     }

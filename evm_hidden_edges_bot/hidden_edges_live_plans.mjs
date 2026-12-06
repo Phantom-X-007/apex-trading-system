@@ -102,9 +102,12 @@ export function buildMorphoPreLiqPlans({ morphoPlans = [], routes, executorByCha
         nativeUsdMicro: chainNativeUsd,
       });
       const usdWei = typeof p.expectedNetUsdMicro === "bigint" ? usdMicroToWei(p.expectedNetUsdMicro, chainNativeUsd) : null;
+      // W67-MAX: an exact flash-sized net (wei) outranks every estimate, so a thin-pool partial repay never outranks a
+      // deeper opportunity on its linear full-repay figure.
+      const sizedWei = typeof p.expectedNetProfitWei === "bigint" && p.expectedNetProfitWei > 0n ? p.expectedNetProfitWei : null;
       plans.push({
         id, source: "morpho_preliq", chainId, kind: "V3", to: executor, data: binding.data, value: 0n, v3: binding,
-        expectedProfitWei: expectedProfitWei ?? usdWei,
+        expectedProfitWei: sizedWei ?? expectedProfitWei ?? usdWei,
       });
     } catch (err) {
       skipped.push({ id, reason: `${err?.code || "PLAN_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });
