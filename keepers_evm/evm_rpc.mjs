@@ -1222,7 +1222,8 @@ export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS 
   // override, e.g. corroborating hosts, cleared only the anchor's verdict) is two clocks against it: never evidence,
   // never attested, never an anchor reset (a one-cycle glitch of two endpoints to a forked head would otherwise poison
   // the chain's floor and anchor for the life of the process).
-  const anchorWallValid = ev && Number.isFinite(ev.anchorWallSkewS) && ev.anchorWallSkewS <= FUTURE_SKEW_S;
+  // relaxed only by a CORROBORATED skew above FUTURE_SKEW_S (a null skew is not a licence: review r9c P1)
+  const anchorWallValid = Boolean(ev && !(Number.isFinite(ev.anchorWallSkewS) && ev.anchorWallSkewS > FUTURE_SKEW_S));
   const wallAndAnchorFuture =
     staleReason === "FUTURE_BLOCK_TIMESTAMP" &&
     (anchorFutureRaw || (anchorLeadS !== null && (anchorLeadS > FUTURE_SKEW_S || (anchorWallValid && anchorLeadS > 0))));
@@ -1389,13 +1390,17 @@ function recordAttestedHead(ev, block, monoS, { reset = false, wallS = null, ske
   const offset = Number(block.timestamp) - monoS;
   const anchor = anchorAt(ev, monoS);
   // reset: other evidence overrode the anchor's verdict on this head (see makeFailoverEvmRpc); the anchor restarts here
+  const skew = Number.isFinite(wallS) ? Number(block.timestamp) - wallS : null;
+  const recordableSkew = skew !== null && (skew <= FUTURE_SKEW_S || skewCorroborated);
   if (reset || anchor === null || offset > anchor) {
     ev.anchorOffsetS = offset;
     ev.anchorMonoS = monoS;
     // a skew that RELAXES the wall-clock fork checks (> FUTURE_SKEW_S) is recorded only when a distinct provider agreed
     // on this head's time; a lone wall-future head (e.g. a cold-start fork) leaves the previous skew in place
-    const skew = Number.isFinite(wallS) ? Number(block.timestamp) - wallS : null;
-    ev.anchorWallSkewS = skew === null || skew <= FUTURE_SKEW_S || skewCorroborated ? skew : (ev.anchorWallSkewS ?? null);
+    ev.anchorWallSkewS = skew === null ? null : recordableSkew ? skew : (ev.anchorWallSkewS ?? null);
+  } else if (ev.anchorWallSkewS === null && recordableSkew) {
+    // review r9c P1: a skew still unknown (lone cold-start head) is learned from the next recordable attested head
+    ev.anchorWallSkewS = skew;
   }
 }
 
@@ -1637,21 +1642,29 @@ export function makeFailoverEvmRpc(
     const dateFuture = (v) => v.httpDateS !== null && tsOf(v) - v.httpDateS > FUTURE_SKEW_S;
     let wallS = Number(now()) / 1000;
     const wallSkewBase = chainEv.anchorWallSkewS !== null && chainEv.anchorWallSkewS > FUTURE_SKEW_S ? chainEv.anchorWallSkewS : 0;
-    const futureSuspect = (v) => {
+    const anchorWallKnownValid = chainEv.anchorWallSkewS !== null && chainEv.anchorWallSkewS <= FUTURE_SKEW_S;
+    // the active head itself jumped ahead (its Date, the anchor, or the wall clock against a wall-valid anchor)
+    const activeJumpedFuture = (v) => {
       const lead = leadOf(v) ?? -Infinity;
       const wallAhead = Number.isFinite(wallS) && tsOf(v) - wallS > FUTURE_SKEW_S;
-      return dateFuture(v) || lead > futureLead || (wallAhead && (lead > FUTURE_SKEW_S || (chainEv.anchorOffsetS !== null && tsOf(v) - wallS - wallSkewBase > FUTURE_SKEW_S)));
+      return dateFuture(v) || lead > futureLead || (wallAhead && (lead > FUTURE_SKEW_S || (anchorWallKnownValid && lead > 0)));
     };
+    const futureSuspect = (v) =>
+      activeJumpedFuture(v) ||
+      (Number.isFinite(wallS) && chainEv.anchorOffsetS !== null && tsOf(v) - wallS > FUTURE_SKEW_S && tsOf(v) - wallS - wallSkewBase > FUTURE_SKEW_S);
     if (verified.length && multi && !askedAll && verified.some(futureSuspect)) {
       const asked = new Set([...verified.map((v) => v.idx), ...failures.keys()]);
       const tAsk = now();
-      const rest = everyIdx.filter((idx) => !asked.has(idx) && tAsk >= eps[idx].penaltyUntil); // a dead endpoint costs one round trip per penalty
+      // a penalised endpoint is skipped only for the steady slow-clock check; a head that itself jumped ahead asks every
+      // endpoint (review r9c P2: a briefly-failed honest backup must not be hidden for the whole penalty window)
+      const ignorePenalty = verified.some(activeJumpedFuture);
+      const rest = everyIdx.filter((idx) => !asked.has(idx) && (ignorePenalty || tAsk >= eps[idx].penaltyUntil));
       if (rest.length) {
         verified = [...verified, ...(await ask(fast, rest, want, failures))];
         monoS = readMonoS();
         wallS = Number(now()) / 1000;
       }
-      askedAll = true;
+      askedAll = rest.length === everyIdx.length - asked.size;
     }
     for (const idx of failures.keys()) penalise(idx);
     if (!verified.length) {
