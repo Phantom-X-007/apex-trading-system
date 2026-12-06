@@ -234,18 +234,19 @@ const benchEnv = (extra = {}) => ({ APEX_MORPHO_SCAN: "0", APEX_WOOFI_SCAN: "0",
 
 // ---------------------------------------------------------------------------------------------------------------
 describe("the sealed v2.5 kit stays sealed and self-contained", () => {
-  test("lock 18/18 verifies, the kit root holds only sealed modules, and no sealed module imports v3", async () => {
+  test("lock 28/28 verifies (v3 sealed too, Wave 67 D3), the kit holds only sealed modules, and no v2.5 module imports v3", async () => {
     const { SEALED_FILES, verifyLaunchLock } = await import("../../verify_launch_lock.mjs");
     const r = verifyLaunchLock({});
     assert.equal(r.ok, true, r.errors.join("; "));
-    assert.equal(r.checkedFiles, 18);
+    assert.equal(r.checkedFiles, 28);
     const kit = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..", "..");
     const rootModules = fs.readdirSync(kit).filter((x) => x.endsWith(".mjs"));
     assert.deepEqual(rootModules.filter((f) => !SEALED_FILES.includes(`mev_bot/${f}`)), [], "v3 lives in mev_bot/v3/, never at the sealed root");
     assert.deepEqual(fs.readdirSync(path.join(kit, "v3")).sort(), ["atom_oev_solver.mjs", "deploy_v3_and_atom.mjs", "v3_fast_keeper.mjs", "v3_fast_rpc.mjs", "v3_felix_ws_keeper.mjs", "v3_local_sizer.mjs", "verify_v3_seal.mjs"]);
-    for (const f of SEALED_FILES.filter((x) => x.endsWith(".mjs"))) {
+    for (const f of SEALED_FILES.filter((x) => x.endsWith(".mjs") && !x.startsWith("mev_bot/v3/"))) {   // the v2.5 modules
       const src = fs.readFileSync(path.join(kit, "..", f), "utf-8");
-      assert.doesNotMatch(src, /v3\/v3_|v3_fast_|v3_felix_|v3_local_sizer/, `${f} must not depend on v3`);
+      // an import (static or dynamic) of a v3 module; the verifier names the v3 files as sealed data, which is not a dependency
+      assert.doesNotMatch(src, /(?:\bfrom\s*|\bimport\s*\(?\s*)["'`][^"'`]*(?:v3\/|v3_fast_|v3_felix_|v3_local_sizer|atom_oev_solver)/, `${f} must not depend on v3`);
     }
   });
 });

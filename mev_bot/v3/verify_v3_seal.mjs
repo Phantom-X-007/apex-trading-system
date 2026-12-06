@@ -17,7 +17,7 @@
  *      bytecodeSha256, and were compiled from the CURRENT contract source (sourceSha256)
  *   5. a v3 manifest (default mev_bot/v3/v3_seal.json when present, or --manifest) must match every covered file hash and,
  *      when artifacts are present, their bytecode hashes; --require-manifest fails when there is none
- *   6. the sealed v2 launch lock still verifies (18/18) when checking the real repository root
+ *   6. the sealed v2 launch lock still verifies (28/28, v3 included) when checking the real repository root
  */
 
 import crypto from "node:crypto";

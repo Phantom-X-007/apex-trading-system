@@ -1,8 +1,8 @@
 {
   "schema": "APEX_MEV_LAUNCH_LOCK_V2",
   "owner": "Phantom-X-007",
-  "sealedAtUtc": "2026-12-03T01:25:16.442Z",
-  "lockedFileCount": 18,
+  "sealedAtUtc": "2026-12-06T00:31:51.298Z",
+  "lockedFileCount": 28,
   "expectedBytecodeSha256": "776128b76448c32277cc9bb3704d949f493cef7c18bbe875264e0c2ee2875642",
   "files": {
     "contracts/ApexAtomicFlashExecutor.sol": "83718c4da2b6530e0a7f1d04522e84f5c161d619242812c637e98c3f99fb2e79",
@@ -17,11 +17,21 @@
     "mev_bot/multichain_evm_keeper.mjs": "416ca08195cf9a82243d4c330dd4a1f5f2656ebadae127e87dd338a2c363c76a",
     "mev_bot/hyperevm_ws_keeper.mjs": "ddefb3322498551a9bd9ef67f092a872bdcfe9d9ccc755ac8745318f22697c68",
     "mev_bot/solana_jito_fast_watcher.mjs": "b0fc6bc659bf79a1ffa1f80b359c893175c492fdf6ee1a8dc9aea90c1afa0e2f",
-    "mev_bot/verify_launch_lock.mjs": "9c632753a0d69daae1816045045bc30332e0c8b73ebf92f46e97054e5b125a7b",
+    "mev_bot/verify_launch_lock.mjs": "06d2a1abf18a07f24548fb0ee5ef2a700dea3e35a428000141a803f022851d74",
     "mev_bot/export_frozen_bundle.mjs": "94ec23b6865f3332caa8646dc03ba6aefb7f5ff91ec200458954aa8d5832a663",
     "mev_bot/package.json": "243922f15afaf4433ef1f902256e9b60f7f358695d319458f4e3cb74c337e769",
     "mev_bot/package-lock.json": "f546e76a5486818e4f1e98762a56606bd9706633a2cd3db0b547e2f8c747a92e",
     "mev_bot/env.example": "dad4d9feb05a5b0807229d3c4da4285219a0b1f3344ccd5671e812da0187fefa",
-    "mev_bot/setup_tokyo_vps.sh": "bf1e7058b02cc7079593495d6497ed78a72ec89b0315790e289625acec581418"
+    "mev_bot/setup_tokyo_vps.sh": "bf1e7058b02cc7079593495d6497ed78a72ec89b0315790e289625acec581418",
+    "mev_bot/hardhat.config.cjs": "c902afc3b3de2ce8b8b0303bdaec10b6d160d57c3cd776edb1fad74cbbbf5cb9",
+    "contracts/ApexAtomicFlashExecutorV3.sol": "a523f4d19a3b75e72cfe85e3eb7b1befc31cb6f4994129fdd6f9d30f1ed4b698",
+    "contracts/ApexRedStoneAtomAdapter.sol": "8cc87ca65c74ede963c27c048e38af20b19de75e143d2f074a4440197bcb4536",
+    "mev_bot/v3/atom_oev_solver.mjs": "c42737b963581adfbe7a1ffb7b0fb98646e54de78b7206f603556046d99c400f",
+    "mev_bot/v3/deploy_v3_and_atom.mjs": "3c133ff26027535d22b7ebed58f1ed9378cdd89feae2835877d6f51aec8d14f5",
+    "mev_bot/v3/v3_fast_keeper.mjs": "b8349aa88a7ac5d421395cb90e6d0d6bb882b63daf7e72ee895ad3f4d3e44cde",
+    "mev_bot/v3/v3_fast_rpc.mjs": "77c03d583d7526323b01bbed9a7c7ecb76e7b215e13baae7af9358732e91cd30",
+    "mev_bot/v3/v3_felix_ws_keeper.mjs": "f677fde1baa8bb2ed05b34e8769bcea4f2ed797fad2a0df2c7050765a7cd602f",
+    "mev_bot/v3/v3_local_sizer.mjs": "f7b44941fa0c480e5abd178913342acc1a33c9bb8ab75f24416e931c66857740",
+    "mev_bot/v3/verify_v3_seal.mjs": "09f684fcf4d5ea49f5c9f72e3589d86f7066821877486638154c5ca97e5a4ec6"
   }
 }

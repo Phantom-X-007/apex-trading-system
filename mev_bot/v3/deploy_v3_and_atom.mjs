@@ -18,7 +18,7 @@
  *   3. the chain id is an allowlisted MAINNET (999 HyperEVM, 1, 42161, 8453, 10; Atom: 999 only); testnets are refused
  *   4. the RPC URL is https on port 443 with a public DNS hostname (no userinfo, IP literal, loopback, *.local, testnet host)
  *      and its eth_chainId equals the configured chain id
- *   5. the sealed v2 launch lock (18/18) and the v3 seal (verify_v3_seal.mjs --require-artifact) both pass, every artifact's
+ *   5. the sealed launch lock (28/28, v3 included since Wave 67) and the v3 seal (verify_v3_seal.mjs --require-artifact) both pass, every artifact's
  *      bytecode SHA-256 matches its record and its sourceSha256 matches the current contract source
  *   6. no GLOBAL_HALT / mev_bot HALT file, no earlier receipt for the target (single shot), no concurrent run (lock file)
  * On HyperEVM (chain 999) big blocks are switched ON for the deployer before the first deployment and switched back OFF

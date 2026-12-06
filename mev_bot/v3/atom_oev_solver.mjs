@@ -15,6 +15,16 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { ethers } from "ethers";
 import { ROOT, CHAIN_ID } from "../hyperevm_common.mjs";
 import { armedUrlProblem } from "./v3_fast_rpc.mjs";
+import { assertLaunchLockIntact, sealedKitPath } from "../verify_launch_lock.mjs";
+
+/**
+ * Wave 67 D3 (audit MEVBOT-5): the armed planner supplies executorCalldata and tokenRawPerHype, so it must be a file the
+ * launch lock seals (hashed, verified at start); a path outside the seal, or none, is refused. null = acceptable.
+ */
+export function atomPlannerProblem(plannerModule, sealedPath = sealedKitPath) {
+  if (!plannerModule || !String(plannerModule).trim()) return "ATOM_PLANNER_UNSET";
+  return sealedPath(String(plannerModule)) ? null : "ATOM_PLANNER_NOT_SEALED: APEX_ATOM_PLANNER_MODULE must be a file mev_bot/launch_lock.json seals";
+}
 
 export const ATOM_STATE_DIR = path.join(ROOT, "state", "paper", "mev_bot_atom");
 export const GLOBAL_HALT_FILE = path.join(ROOT, "state", "paper", "GLOBAL_HALT");   // fleet-wide kill switch (kill_status.py)
@@ -278,6 +288,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     console.log(JSON.stringify({ mode: "DISARMED", stateDir: ATOM_STATE_DIR }));
   } else {
     if (!env.APEX_ATOM_SOLVER_KEY || !env.APEX_ATOM_PLANNER_MODULE || !ethers.isAddress(env.APEX_ATOM_BOND_CONTRACT || "")) throw new Error("armed: APEX_ATOM_SOLVER_KEY, APEX_ATOM_PLANNER_MODULE and APEX_ATOM_BOND_CONTRACT are required");
+    assertLaunchLockIntact({ requireArtifact: false });                // MEVBOT-5: the armed path checks the seal (v3 + Atom covered)
+    const plannerProblem = atomPlannerProblem(env.APEX_ATOM_PLANNER_MODULE);
+    if (plannerProblem) throw new Error(`armed: ${plannerProblem}`);
     const provider = new ethers.JsonRpcProvider(cfg.rpcUrl, CHAIN_ID, { staticNetwork: true });
     const wallet = new ethers.Wallet(env.APEX_ATOM_SOLVER_KEY, provider);
     const bondView = env.APEX_ATOM_BOND_VIEW || "deposits";   // UNVERIFIED Atom deposit getter; a failing read fails closed

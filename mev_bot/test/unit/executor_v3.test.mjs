@@ -157,12 +157,13 @@ describe("build gate", () => {
     assert.equal((src.match(/\bassembly\b/g) || []).length, 1, "only the memory-safe patch mstore");
   });
 
-  test("the sealed launch lock still matches every sealed file (v3 is additive)", () => {
+  test("the sealed launch lock matches every sealed file, the V3 sources included (Wave 67 D3), never the V3 test mocks", () => {
     const lock = JSON.parse(fs.readFileSync(path.join(KIT_DIR, "launch_lock.json"), "utf-8"));
     const sha = (rel) => crypto.createHash("sha256").update(fs.readFileSync(path.resolve(KIT_DIR, "..", rel), "utf-8").replace(/\r\n/g, "\n")).digest("hex");
-    assert.equal(SEALED_FILES.length, 18);
+    assert.equal(SEALED_FILES.length, 28);
     assert.deepEqual(Object.fromEntries(SEALED_FILES.map((f) => [f, sha(f)])), lock.files);
-    assert.ok(!Object.keys(lock.files).some((f) => /V3|ApexV3Mocks|executor_v3/.test(f)));
+    assert.ok(Object.keys(lock.files).includes("contracts/ApexAtomicFlashExecutorV3.sol"));
+    assert.ok(!Object.keys(lock.files).some((f) => /ApexV3Mocks|executor_v3/.test(f)));
   });
 });
 

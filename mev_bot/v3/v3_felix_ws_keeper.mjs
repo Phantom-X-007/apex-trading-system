@@ -1,7 +1,7 @@
 /**
  * APEX MEV kit v3.0 — Felix CDP (feUSD, Liquity V2 fork) liquidation keeper on WS newHeads. ADDITIVE: it wraps the
  * sealed felix_cdp_keeper.mjs (createFelixKeeper, every gate, the proceeds probe, felix_pending_tx.json) without
- * editing it; the launch lock stays 18/18.
+ * editing it; the launch lock seals this file too since Wave 67 (28/28).
  *
  * v2.5 Felix polled over HTTP (one scan per --poll-ms) and paid an eth_getBlockByNumber round trip per scan. v3:
  *   - scans are triggered by WS eth_subscribe("newHeads") (coalesced: a head during a scan queues exactly one rescan),

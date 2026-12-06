@@ -354,7 +354,8 @@ def test_launch_lock_fails_closed_on_a_missing_manifest(ops, tmp_path):
 
 
 def drop_to_fourteen(edited):
-    for path in sorted(edited["files"])[-4:]:
+    # Wave 67 D3: the lock seals 28 files; keep the first 14 (the executor source sorts first), one below the 15 minimum
+    for path in sorted(edited["files"])[14:]:
         del edited["files"][path]
     edited["lockedFileCount"] = len(edited["files"])
 

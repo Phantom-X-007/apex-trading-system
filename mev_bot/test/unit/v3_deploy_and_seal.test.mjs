@@ -409,14 +409,14 @@ describe("executeLiveDeploy (injected fakes)", () => {
 
 // ================================================================================================= v3 seal verifier
 describe("verify_v3_seal", () => {
-  test("covers the V3 / Atom kit and passes on the repository (v2 lock read-only, 18/18)", async () => {
+  test("covers the V3 / Atom kit and passes on the repository (v2 lock read-only, 28/28)", async () => {
     for (const f of ["contracts/ApexAtomicFlashExecutorV3.sol", "contracts/ApexRedStoneAtomAdapter.sol", "mev_bot/v3/v3_fast_keeper.mjs",
       "mev_bot/v3/v3_felix_ws_keeper.mjs", "mev_bot/v3/atom_oev_solver.mjs", "mev_bot/v3/v3_fast_rpc.mjs", "mev_bot/v3/v3_local_sizer.mjs",
       "mev_bot/v3/deploy_v3_and_atom.mjs"]) assert.ok(COVERED_FILES.includes(f), f);
     const lockBefore = fs.readFileSync(path.join(KIT, "launch_lock.json"), "utf-8");
     const r = verifyV3Seal({ v2Verify: await loadV2Verifier() });
     assert.equal(r.ok, true, r.errors.join("; "));
-    assert.equal(r.v2LaunchLock.checkedFiles, 18);
+    assert.equal(r.v2LaunchLock.checkedFiles, 28);
     assert.equal(fs.readFileSync(path.join(KIT, "launch_lock.json"), "utf-8"), lockBefore);
     const withArt = verifyV3Seal({ requireArtifact: true, artifactsDir: ART_DIR });
     assert.equal(withArt.ok, true, withArt.errors.join("; "));
