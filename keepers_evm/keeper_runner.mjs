@@ -71,10 +71,12 @@ import { o1LatencyPath, startMonotonicTimer, updateO1LatencyFile } from "./o1_me
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const KEEPER_SOAK_METRICS = new SoakMetrics();
 import {
+  KEEPER_DYNAMIC_PRIORITY_CEILING_GWEI,
   LiveSignerError,
   POLICY_SELECTORS,
   buildEvmCallPolicy,
   defaultHaltFiles,
+  functionSelector,
   maskAddress,
   nativeUsdMicroFromEnv,
   openEvmLiveSession,
@@ -1825,17 +1827,90 @@ export function createEvmKeeperAccelerator({
 // -----------------------------------------------------------------------------
 
 /**
+ * W67 KEEPERS-A: the keepers_evm live spec with the dynamic profit-share priority ceiling. keeperLiveSpec defaults the
+ * Ethereum / Base tip cap to 2 / 0.05 gwei, which loses every contested auction; when the owner has NOT set
+ * KEEPER_ETH_MAX_PRIORITY_GWEI / KEEPER_BASE_MAX_PRIORITY_GWEI the ceiling becomes KEEPER_DYNAMIC_PRIORITY_CEILING_GWEI
+ * (500 / 50 gwei). An explicit value (e.g. KEEPER_ETH_MAX_PRIORITY_GWEI=2) or KEEPER_MAX_PRIORITY_GWEI_<id> still wins.
+ * The bid itself is KEEPER_PRIORITY_BID_BPS of the simulated net; the per-transaction cost cap stays the bound.
+ */
+export function keeperDynamicBidSpec(env = {}) {
+  const base = keeperLiveSpec(env);
+  const explicit = { 1: env.KEEPER_ETH_MAX_PRIORITY_GWEI, 8453: env.KEEPER_BASE_MAX_PRIORITY_GWEI };
+  return {
+    ...base,
+    capDefaults: (cid, e) => {
+      const caps = { ...(base.capDefaults ? base.capDefaults(cid, e) ?? {} : {}) };
+      const ceiling = KEEPER_DYNAMIC_PRIORITY_CEILING_GWEI[cid];
+      if (ceiling && !String(explicit[cid] ?? "").trim()) caps.maxPriorityGwei = ceiling;
+      return caps;
+    },
+  };
+}
+
+const SEL_BALANCE_OF = functionSelector("balanceOf(address)");
+const SEL_VAT_DAI = functionSelector("dai(address)");
+const addrWord = (a) => String(a).toLowerCase().replace(/^0x/, "").padStart(64, "0");
+const posBig = (v) => {
+  try {
+    const b = typeof v === "bigint" ? v : BigInt(String(v));
+    return b > 0n ? b : null;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * W67 KEEPERS-A-2: attach a realised-reward probe to each keeper plan so the signer can charge a mined transaction that
+ * succeeded but delivered less than its gas. Sky Dog.bark / Clipper.redo pay the keeper through vat.suck into
+ * vat.dai(kpr) (rad, 1e45 = 1 DAI; valued at $1 like the plan): wei = rad x 1e18 / (1e27 x ethUsdWad), probed only
+ * when KEEPER_SKY_VAT_ADDRESS is configured. PegKeeperV2.update(beneficiary) pays LP tokens of the pool:
+ * pool.balanceOf(beneficiary) scaled exactly as the plan's profit (explicit reward price, else the scan's ratio).
+ * A plan without a usable probe is left as it was (the signer then accounts it as before).
+ */
+export function attachKeeperRealizedProbes({ plans = [], keepers = null, beneficiary, ethPriceUsdWad, vatAddress = null }) {
+  if (!isValidAddress(beneficiary) || typeof ethPriceUsdWad !== "bigint" || ethPriceUsdWad <= 0n) return plans;
+  const vat = isValidAddress(vatAddress) ? String(vatAddress).toLowerCase() : null;
+  const pegById = new Map((keepers?.curve_pegkeeper_v2?.opportunities ?? []).map((o) => [`curve_pegkeeper_v2:${o?.poolId}`, o]));
+  return plans.map((p) => {
+    if ((p.source === "sky_dog_bark" || p.source === "sky_clipper_redo") && vat) {
+      return { ...p, realizedProbe: { to: vat, data: `${SEL_VAT_DAI}${addrWord(beneficiary)}`, scaleNum: WAD, scaleDen: 10n ** 27n * ethPriceUsdWad } };
+    }
+    if (p.source === "curve_pegkeeper_v2") {
+      const o = pegById.get(p.id);
+      if (!o || !isValidAddress(p.to)) return p;
+      const dec = o.rewardDecimals !== undefined && o.rewardDecimals !== null ? Number(o.rewardDecimals) : null;
+      const price = posBig(o.rewardTokenPriceUsdWad);
+      let scale = null;
+      if (dec !== null && Number.isSafeInteger(dec) && dec >= 0 && dec <= 36 && price) {
+        scale = { scaleNum: price * WAD, scaleDen: 10n ** BigInt(dec) * ethPriceUsdWad };
+      } else {
+        const raw = posBig(o.simReturnedProfitRaw ?? o.estimatedCallerProfitRaw);
+        const usd = posBig(o.grossRewardUsdWad);
+        if (raw && usd) scale = { scaleNum: usd * WAD, scaleDen: raw * ethPriceUsdWad };
+      }
+      return scale ? { ...p, realizedProbe: { to: String(p.to).toLowerCase(), data: `${SEL_BALANCE_OF}${addrWord(beneficiary)}`, ...scale } } : p;
+    }
+    return p;
+  });
+}
+
+/**
  * Open the armed live session of keepers_evm (only after resolveLiveArming passed). The scanners then encode and
  * simulate with the live beneficiary; reverted live transactions are charged to this runner's own breaker.
  */
 export async function openKeeperLive({ env, config, armedConfig, breaker, deps = {} }) {
   const fallbackNativeUsdMicro = nativeUsdMicroFromEnv(env, "KEEPER", 5_000_000_000n);
   const state = { ethUsdWad: null };
+  // W67 KEEPERS-A-2/-3: the signer charges reverted gas (REVERTED), the net loss of a mined success whose measured
+  // reward was below its gas (SUCCESS_NET_LOSS) and the worst case of a consumed nonce with no receipt on any endpoint
+  // (UNKNOWN_OUTCOME); each counts toward the rolling USD budget and the consecutive streak. Measured winners only
+  // reset the streak.
+  const BREAKER_REASONS = { REVERTED: "LIVE_TX_REVERTED", SUCCESS_NET_LOSS: "LIVE_TX_SUCCESS_NET_LOSS", UNKNOWN_OUTCOME: "LIVE_TX_UNKNOWN_OUTCOME" };
   const bridge = {
     check: () => breaker.check(),
-    recordRevert: ({ gasCostWei }) => {
+    recordRevert: ({ gasCostWei, outcome = "REVERTED" } = {}) => {
       const usdMicro = state.ethUsdWad ? state.ethUsdWad / 1_000_000_000_000n : fallbackNativeUsdMicro;
-      breaker.recordRevert({ gasUsdWad: weiToUsdUnits(gasCostWei, usdMicro, 18), reason: "LIVE_TX_REVERTED" });
+      breaker.recordRevert({ gasUsdWad: weiToUsdUnits(gasCostWei, usdMicro, 18), reason: BREAKER_REASONS[outcome] ?? "LIVE_TX_REVERTED" });
     },
     recordSuccess: () => breaker.recordSuccess(),
   };
@@ -1874,7 +1949,8 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
       async execute({ keepers, ethPriceUsdWad }) {
         if (typeof ethPriceUsdWad === "bigint" && ethPriceUsdWad > 0n) state.ethUsdWad = ethPriceUsdWad;
         const built = buildKeeperLivePlans({ keepers, ethPriceUsdWad, beneficiary, takes });
-        const poked = applySkyPokeBark({ plans: built.plans, keepers, spotterAddress: config.sky.spotterAddress });
+        const probed = attachKeeperRealizedProbes({ plans: built.plans, keepers, beneficiary, ethPriceUsdWad, vatAddress: config.sky.vatAddress });
+        const poked = applySkyPokeBark({ plans: probed, keepers, spotterAddress: config.sky.spotterAddress });
         const res = await session.executePlans(poked.plans);
         return { ...res, planSkips: [...built.skipped, ...poked.skipped] };
       },
@@ -1896,7 +1972,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   try {
     // KEEPER_LIVE_ARMED=1 arms only with a complete live preflight (else LIVE_ARMED_REFUSED, exit 2, before any I/O);
     // "0" / unset run the dry-run scan plane; any other value is refused by assertKeeperDisarmed exactly as before.
-    arming = resolveLiveArming(env, keeperLiveSpec(env));
+    arming = resolveLiveArming(env, keeperDynamicBidSpec(env));
     if (!arming.armed) assertKeeperDisarmed(env);
     cli = parseCliArgs(argv);
     if (cli.help) {
