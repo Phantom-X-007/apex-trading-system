@@ -128,6 +128,9 @@ export function createLiveRefPriceStreamAdapter({
   maxConfidenceBp = 50n,
   WebSocketImpl = globalThis.WebSocket,
   nowMs = () => Date.now(),
+  // Monotonic clock (never steps). Every hold age, freshness and witness `heldMs` is measured on it; the wall clock
+  // (nowMs) is used only for the refuse-only publish_time window. Injectable so tests move the two clocks apart.
+  monoMs = () => performance.now(),
   onPriceUpdate = null,
   onError = null,
   reconnectDelayMs = 1_500,
@@ -178,12 +181,13 @@ export function createLiveRefPriceStreamAdapter({
     });
   }
 
-  const cache = new Map(); // SYMBOL -> { priceWad, timestampMs, providerPublishTimeS, conn }
+  const cache = new Map(); // SYMBOL -> { priceWad, recvMonoMs, providerPublishTimeS, conn }
   let closed = false;
   let socket = null;
-  // One record per socket. `seen`: symbols whose first frame on this connection has arrived; `baselineS`: the largest
-  // publish_time among those first frames (the snapshot Hermes replays on subscribe). Only a frame strictly newer than
-  // the baseline, on the current connection, is a liveness witness.
+  // One record per socket. `seen`: PRICE-FEED IDS whose first ACCEPTED frame on this connection has arrived;
+  // `baselineS`: the largest publish_time among those first accepted frames (the snapshot Hermes replays on subscribe).
+  // A rejected frame (malformed, stale, ahead of the PC clock, out of order) touches neither. Only an accepted frame
+  // strictly newer than the baseline, on the current connection, is a liveness witness.
   let conn = null;
   let reconnectTimer = null;
   let retries = 0;
@@ -193,11 +197,11 @@ export function createLiveRefPriceStreamAdapter({
   let rejectedPublishTime = 0;
   let errorCount = 0;
 
-  function applyMid(symbol, priceWad, recvMsBig, providerPublishTimeS = null, frameConn = null) {
+  function applyMid(symbol, priceWad, recvMonoBig, providerPublishTimeS = null, frameConn = null) {
     if (!symbol || typeof priceWad !== "bigint" || priceWad <= 0n) return false;
     cache.set(symbol.toUpperCase(), {
       priceWad,
-      timestampMs: recvMsBig,
+      recvMonoMs: recvMonoBig,
       providerPublishTimeS,
       conn: frameConn,
     });
@@ -205,7 +209,7 @@ export function createLiveRefPriceStreamAdapter({
     return true;
   }
 
-  function parsePythFeedObject(feed, recvMsBig, frameConn) {
+  function parsePythFeedObject(feed, recvMsBig, recvMonoBig, frameConn) {
     if (!feed || typeof feed !== "object") return false;
     const idKey = normalizePriceIdKey(feed.id);
     const sym = idToSym.get(idKey);
@@ -229,11 +233,6 @@ export function createLiveRefPriceStreamAdapter({
     const pubS = pObj.publish_time;
     if (typeof pubS !== "number" || !Number.isSafeInteger(pubS) || pubS < MIN_PUBLISH_TIME_S || pubS > MAX_PUBLISH_TIME_S) return false;
     const pub = BigInt(pubS);
-    // the connect snapshot: the first frame of each symbol on this connection sets the baseline, accepted or not
-    if (frameConn && !frameConn.seen.has(sym)) {
-      frameConn.seen.add(sym);
-      if (frameConn.baselineS === null || pub > frameConn.baselineS) frameConn.baselineS = pub;
-    }
     // Publisher time against this PC at receipt, refuse-only: too old (a replay) or ahead of the allowed bound (a bad
     // or spoofed frame) is rejected HERE, so it never replaces the cached quote and never reaches trustedTimes().
     const pubMs = pub * 1_000n;
@@ -247,12 +246,24 @@ export function createLiveRefPriceStreamAdapter({
       rejectedPublishTime++;
       return false;
     }
-    return applyMid(sym, priceWad, recvMsBig, pub, frameConn);
+    // Every rejection is above: a rejected frame changes nothing but its counter. The connect snapshot: the first
+    // ACCEPTED frame of each price-feed id on this connection raises the baseline (keyed by id, so two ids mapped to one
+    // symbol are two snapshots, never a snapshot and a witness).
+    if (frameConn && !frameConn.seen.has(idKey)) {
+      frameConn.seen.add(idKey);
+      if (frameConn.baselineS === null || pub > frameConn.baselineS) frameConn.baselineS = pub;
+    }
+    return applyMid(sym, priceWad, recvMonoBig, pub, frameConn);
   }
 
   function processFrame(rawData, frameConn = null) {
     framesReceived++;
     let msg;
+    // size bound BEFORE decoding: an oversized binary frame is never turned into a string
+    if (Buffer.isBuffer(rawData) && rawData.byteLength > 524_288) {
+      rejectedFrames++;
+      return;
+    }
     try {
       const text = typeof rawData === "string" ? rawData : Buffer.isBuffer(rawData) ? rawData.toString("utf8") : String(rawData ?? "");
       if (!text || text.length > 524_288) {
@@ -269,7 +280,8 @@ export function createLiveRefPriceStreamAdapter({
       return;
     }
 
-    const recvMsBig = BigInt(Math.floor(nowMs()));
+    const recvMsBig = BigInt(Math.floor(nowMs())); // wall clock: the refuse-only publish_time window only
+    const recvMonoBig = BigInt(Math.floor(monoMs())); // monotonic: hold age, freshness, witness heldMs
     let changed = 0;
 
     if (proto === "hyperliquid_allmids") {
@@ -284,18 +296,18 @@ export function createLiveRefPriceStreamAdapter({
         if (typeof px !== "string" || !DECIMAL_POS_RE.test(px)) continue;
         try {
           const wad = parseDecimalToScaled(`ws.allMids.${sym}`, px, 18);
-          if (applyMid(sym, wad, recvMsBig)) changed++;
+          if (applyMid(sym, wad, recvMonoBig)) changed++;
         } catch {
           /* ignore exotic malformed quote */
         }
       }
     } else if (proto === "pyth_hermes") {
       if (msg.type === "price_update" && msg.price_feed) {
-        if (parsePythFeedObject(msg.price_feed, recvMsBig, frameConn)) changed++;
+        if (parsePythFeedObject(msg.price_feed, recvMsBig, recvMonoBig, frameConn)) changed++;
         else rejectedFrames++;
       } else if (Array.isArray(msg.parsed)) {
         for (const item of msg.parsed) {
-          if (parsePythFeedObject(item, recvMsBig, frameConn)) changed++;
+          if (parsePythFeedObject(item, recvMsBig, recvMonoBig, frameConn)) changed++;
           else rejectedFrames++;
         }
       }
@@ -327,7 +339,7 @@ export function createLiveRefPriceStreamAdapter({
       }
       if (midWad !== null) {
         for (const sym of aliases) {
-          if (applyMid(sym, midWad, recvMsBig)) changed++;
+          if (applyMid(sym, midWad, recvMonoBig)) changed++;
         }
       }
     }
@@ -417,23 +429,40 @@ export function createLiveRefPriceStreamAdapter({
 
   connect();
 
-  /** The freshness checks every served quote passes (receipt age, and PC clock against publisher time). */
-  function entryFresh(entry, nowBig, maxAgeBig) {
-    if (entry.timestampMs > nowBig || nowBig - entry.timestampMs > maxAgeBig) return false;
+  const monoNow = () => BigInt(Math.floor(monoMs()));
+
+  /** How long we have held `entry`, on the monotonic clock; null when it is not usable (the clock went backward). */
+  function holdAgeMs(entry, monoNowBig) {
+    const age = monoNowBig - entry.recvMonoMs;
+    return age < 0n ? null : age;
+  }
+
+  /**
+   * The freshness checks every served quote passes: held (monotonic clock) at most maxAgeMs, and, refuse-only, the PC
+   * wall clock against publisher time. A wall-clock step can make a quote look stale; it can never make one look fresh.
+   */
+  function entryFresh(entry, nowBig, heldMs, maxAgeBig) {
+    if (heldMs === null || heldMs > maxAgeBig) return false;
     const pubS = entry.providerPublishTimeS;
     // PC clock against publisher time, refuse-only (the scan repeats both bounds against BLOCK time, which decides).
     // publish_time has 1 s resolution: one second on top of maxAgeMs, then the price is stale whatever its receipt.
     return pubS === null || !(nowBig - pubS * 1_000n > maxAgeBig + 1_000n || pubS * 1_000n - nowBig > PUBLISH_MAX_AHEAD_MS);
   }
 
+  /**
+   * Fresh quotes. `timestampMs` is the receipt time expressed on the caller's clock (`nowMs` minus the monotonic hold
+   * age), so a caller's own freshness check against the same `nowMs` sees the true hold age whatever the wall clock did.
+   */
   function getFreshMids({ nowMs: evalNowMs = nowMs(), maxAgeMs = 15_000n } = {}) {
     const nowBig = BigInt(Math.floor(evalNowMs));
     const maxAgeBig = typeof maxAgeMs === "bigint" ? maxAgeMs : BigInt(maxAgeMs);
+    const m = monoNow();
     const mids = {};
     for (const [sym, entry] of cache.entries()) {
-      if (!entryFresh(entry, nowBig, maxAgeBig)) continue;
+      const heldMs = holdAgeMs(entry, m);
+      if (!entryFresh(entry, nowBig, heldMs, maxAgeBig)) continue;
       const pubS = entry.providerPublishTimeS;
-      mids[sym] = { priceWad: entry.priceWad, timestampMs: entry.timestampMs, ...(pubS !== null ? { publishTimeS: pubS } : {}) };
+      mids[sym] = { priceWad: entry.priceWad, timestampMs: nowBig - heldMs, ...(pubS !== null ? { publishTimeS: pubS } : {}) };
     }
     return { source: `ws_${proto}`, mids };
   }
@@ -442,8 +471,9 @@ export function createLiveRefPriceStreamAdapter({
    * Head-liveness WITNESSES: [{ timeS, heldMs }], the publisher's own publish_time of quotes that (1) pass every check
    * getFreshMids applies (received within maxAgeMs; publish_time neither stale nor ahead of this PC), (2) arrived on
    * the CURRENT connection, and (3) are strictly newer than every publish_time of that connection's first frames (the
-   * snapshot replayed on subscribe), so a replay on connect is never a witness. heldMs is how long we have held it
-   * (two readings of one clock, an interval); whether a head agrees with it is decided by the head-liveness check.
+   * snapshot replayed on subscribe), so a replay on connect is never a witness. heldMs is how long we have held it:
+   * two readings of the MONOTONIC clock (the interval createHeadLiveness expects; a wall-clock step cannot change it);
+   * whether a head agrees with it is decided by the head-liveness check.
    */
   function trustedTimes({ nowMs: evalNowMs = nowMs(), maxAgeMs = 15_000n } = {}) {
     const nowBig = BigInt(Math.floor(evalNowMs));
@@ -451,10 +481,12 @@ export function createLiveRefPriceStreamAdapter({
     const out = [];
     const current = conn;
     if (!current || current.baselineS === null) return out;
+    const m = monoNow();
     for (const entry of cache.values()) {
       if (entry.providerPublishTimeS === null || entry.conn !== current || entry.providerPublishTimeS <= current.baselineS) continue;
-      if (!entryFresh(entry, nowBig, maxAgeBig)) continue;
-      out.push({ timeS: entry.providerPublishTimeS, heldMs: nowBig - entry.timestampMs });
+      const heldMs = holdAgeMs(entry, m);
+      if (!entryFresh(entry, nowBig, heldMs, maxAgeBig)) continue;
+      out.push({ timeS: entry.providerPublishTimeS, heldMs });
     }
     return out;
   }
@@ -911,10 +943,20 @@ export function oracleLagConfigFromEnv(env = process.env) {
     throw new SafetyError("BAD_CONFIG", `ORACLE_LAG_WS_PROTOCOL must be one of ${[...SUPPORTED_WS_REF_PROTOCOLS].join(", ")}`);
   }
   const wsPriceIds = parseOptionalJsonObject("ORACLE_LAG_WS_PRICE_IDS_JSON", env.ORACLE_LAG_WS_PRICE_IDS_JSON);
+  const seenIds = new Set();
+  const seenSyms = new Set();
   for (const [id, sym] of Object.entries(wsPriceIds)) {
     if (!PYTH_PRICE_ID_RE.test(id.trim()) || typeof sym !== "string" || !/^[A-Za-z0-9._-]{1,24}$/.test(sym.trim())) {
       throw new SafetyError("BAD_CONFIG", "ORACLE_LAG_WS_PRICE_IDS_JSON entries must be \"0x<64 hex price id>\": \"SYMBOL\"");
     }
+    // One feed per symbol and one symbol per feed: two feeds behind one symbol would share one cached quote, and two
+    // spellings of one id (with and without 0x, any case) are one feed.
+    const idKey = normalizePriceIdKey(id);
+    const symKey = sym.trim().toUpperCase();
+    if (seenIds.has(idKey)) throw new SafetyError("BAD_CONFIG", `ORACLE_LAG_WS_PRICE_IDS_JSON lists price id 0x${idKey.slice(0, 8)}... more than once`);
+    if (seenSyms.has(symKey)) throw new SafetyError("BAD_CONFIG", `ORACLE_LAG_WS_PRICE_IDS_JSON maps more than one price id to symbol ${symKey}`);
+    seenIds.add(idKey);
+    seenSyms.add(symKey);
   }
   // Pyth Hermes is refused unless complete: no silent downgrade to the HTTP / file fallback, no stream that subscribes to nothing.
   if (wsProtocol === "pyth_hermes" && enabled) {

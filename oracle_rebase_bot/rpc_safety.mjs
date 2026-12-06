@@ -1055,12 +1055,13 @@ export function createHeadLiveness({ monoMs = () => performance.now() } = {}) {
         throw new SafetyError("HEAD_REGRESSED", `block ${head.number} is dated before block ${last.number} already seen on this client`);
       }
       const headOffset = headMs - m;
-      while (seen.length > 1 && m - seen[0].m > HEAD_ANCHOR_WINDOW_MS) seen.shift();
       if (!last || head.number > last.number) {
         last = { number: head.number, timestampS: head.timestampS };
         while (seen.length > 0 && seen[seen.length - 1].offset <= headOffset) seen.pop();
         seen.push({ m, offset: headOffset });
       }
+      // evict AFTER the push: an expired sole entry is dropped on the read that brings its successor, not one read later
+      while (seen.length > 1 && m - seen[0].m > HEAD_ANCHOR_WINDOW_MS) seen.shift();
       const anchorMs = seen[0].offset;
       let anchorNow = anchorMs;
       let witnessed = false;

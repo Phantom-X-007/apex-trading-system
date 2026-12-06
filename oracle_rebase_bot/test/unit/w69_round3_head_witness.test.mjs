@@ -320,8 +320,11 @@ describe("round 3 P1: a Hermes frame outside the publish-time bounds is rejected
     ws.emit(TRUE_S - 1n);
     ws.emit(TRUE_S - 95n);
     assert.equal(mid(stream).publishTimeS, TRUE_S - 1n);
-    // the 95 s replay set the connect baseline (it was the first frame): the live frame after it is a witness
-    assert.deepEqual(witnesses(stream), [TRUE_S - 1n]);
+    // round 4: a REJECTED first frame sets no baseline; the first ACCEPTED frame (T-1) is the connect snapshot, so it is
+    // not a witness (6904e642: the 95 s replay set the baseline and T-1 became a witness); only a newer frame is
+    assert.deepEqual(witnesses(stream), []);
+    ws.emit(TRUE_S);
+    assert.deepEqual(witnesses(stream), [TRUE_S]);
     // the staleness bound follows maxPublishAgeMs (the runner passes ORACLE_LAG_MAX_REF_AGE_MS)
     const tight = open(() => TRUE_MS, { maxPublishAgeMs: 5_000n });
     tight.ws.emit(TRUE_S - 7n);
@@ -333,8 +336,8 @@ describe("round 3 P1: a Hermes frame outside the publish-time bounds is rejected
   });
 
   it("the connect snapshot is never a witness; only a strictly newer frame on the same connection is; an older frame never replaces the quote", () => {
-    let now = TRUE_MS;
-    const { stream, ws } = open(() => now);
+    let mono = 0;
+    const { stream, ws } = open(() => TRUE_MS, { monoMs: () => mono });
     ws.emit(TRUE_S - 1n);
     assert.deepEqual([mid(stream).publishTimeS, witnesses(stream)], [TRUE_S - 1n, []], "a fresh-looking replay on connect proves nothing");
     ws.emit(TRUE_S - 1n);
@@ -343,8 +346,11 @@ describe("round 3 P1: a Hermes frame outside the publish-time bounds is rejected
     assert.deepEqual(witnesses(stream), [TRUE_S]);
     ws.emit(TRUE_S - 3n);
     assert.deepEqual([mid(stream).publishTimeS, stream.stats().rejectedPublishTime], [TRUE_S, 1], "an out-of-order older frame never replaces the quote");
-    // received more than maxRefAgeMs ago: no longer a witness (and no longer a price)
-    assert.deepEqual(witnesses(stream, TRUE_MS + 15_001), []);
+    // received more than maxRefAgeMs ago (MONOTONIC clock, round 4): no longer a witness (and no longer a price)
+    mono += 15_000;
+    assert.deepEqual(witnesses(stream), [TRUE_S], "held exactly maxRefAgeMs");
+    mono += 1;
+    assert.deepEqual([witnesses(stream), mid(stream)], [[], null]);
     stream.close();
   });
 
@@ -390,4 +396,260 @@ describe("round 3 P1: a Hermes frame outside the publish-time bounds is rejected
     assert.deepEqual(await cycle(TRUE_S - 72n, TRUE_MS), Array(3).fill(["ERROR", "STALE_HEAD", 0]));
     stream.close();
   }));
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// W69 review round 4: the cross-vendor reviewer's round-3 findings on 6904e642. Every case marked "6904e642:" failed there.
+//   P1  a REJECTED first frame on a connection set the snapshot baseline: a +1 h first frame on any feed blocked every
+//       witness for the life of the connection; a stale first frame let the real snapshot pass as a witness.
+//   P1  hold age / witness heldMs came from the wall clock while head liveness treats heldMs as a monotonic interval:
+//       a backward wall-clock step kept a 2-minute-old witness fresh; a -5 ms step dropped every witness and mid.
+//   P2  the snapshot baseline was keyed by symbol: two price ids mapped to one symbol made one frozen snapshot a witness.
+// ---------------------------------------------------------------------------------------------------------------------
+const ID_BTC = "ee".repeat(32);
+const ID_ALT = "dd".repeat(32);
+const frameFor = (id, publishTimeS, price = "323200000000") => ({
+  data: JSON.stringify({ type: "price_update", price_feed: { id, price: { price, conf: "100000000", expo: -8, publish_time: Number(publishTimeS) } } }),
+});
+
+describe("round 4 P1: a rejected Hermes frame changes nothing but its counter; the first ACCEPTED frame per feed is the snapshot", () => {
+  const open = (ids, { nowMs = () => TRUE_MS, monoMs = () => 0 } = {}) => {
+    FakeWs.onCreate = null;
+    const stream = createLiveRefPriceStreamAdapter({ url: "wss://hermes.example.invalid/ws", protocol: "pyth_hermes", priceIdToSymbol: ids, WebSocketImpl: FakeWs, nowMs, monoMs, env: {} });
+    const ws = FakeWs.all[FakeWs.all.length - 1];
+    ws.open();
+    return { stream, send: (id, t, px) => ws.h.message(frameFor(id, t, px)) };
+  };
+  const witnesses = (stream) => stream.trustedTimes({ nowMs: TRUE_MS, maxAgeMs: 15_000n }).map((w) => w.timeS);
+
+  it("reviewer case firstFrameFuturePoison: a +1 h (or 99_999_999_999) first frame on another feed does not poison the baseline", () => {
+    for (const future of [TRUE_S + 3_600n, 99_999_999_999n]) {
+      const { stream, send } = open({ [PRICE_ID]: "ETH", [ID_BTC]: "BTC" });
+      send(PRICE_ID, TRUE_S - 2n); // ETH snapshot
+      send(PRICE_ID, TRUE_S - 1n); // ETH live
+      send(ID_BTC, future, "9500000000000"); // BTC first frame, ahead of the clock: rejected
+      assert.equal(stream.stats().rejectedPublishTime, 1);
+      send(PRICE_ID, TRUE_S);
+      assert.deepEqual(witnesses(stream), [TRUE_S], `6904e642: [] for the life of the connection (${future})`);
+      assert.equal(stream.getFreshMids({ nowMs: TRUE_MS }).mids.BTC, undefined, "the rejected frame is not a price");
+      send(ID_BTC, TRUE_S - 1n, "9500000000000"); // BTC's first ACCEPTED frame is its snapshot: baseline T-1, not a witness
+      assert.deepEqual(witnesses(stream), [TRUE_S]);
+      stream.close();
+    }
+  });
+
+  it("reviewer case staleFirstWitnesses: a rejected stale (T-95) or ahead first frame on the same feed does not make the snapshot a witness", () => {
+    for (const bad of [TRUE_S - 95n, TRUE_S + 3_600n]) {
+      const { stream, send } = open({ [PRICE_ID]: "ETH" });
+      send(PRICE_ID, bad);
+      send(PRICE_ID, TRUE_S - 1n); // the connect snapshot
+      assert.deepEqual(witnesses(stream), [], `6904e642: [${TRUE_S - 1n}] (bad first frame ${bad})`);
+      send(PRICE_ID, TRUE_S);
+      assert.deepEqual(witnesses(stream), [TRUE_S], `6904e642: [] after a +1 h first frame (${bad})`);
+      stream.close();
+    }
+    // malformed and wide-confidence first frames set nothing either
+    const { stream, send } = open({ [PRICE_ID]: "ETH" });
+    FakeWs.all[FakeWs.all.length - 1].h.message({ data: JSON.stringify({ type: "price_update", price_feed: { id: PRICE_ID, price: { price: "323200000000", conf: "100000000", expo: -8, publish_time: "soon" } } }) });
+    FakeWs.all[FakeWs.all.length - 1].h.message({ data: JSON.stringify({ type: "price_update", price_feed: { id: PRICE_ID, price: { price: "323200000000", conf: "99999999999", expo: -8, publish_time: Number(TRUE_S - 3n) } } }) });
+    send(PRICE_ID, TRUE_S - 1n);
+    assert.deepEqual([witnesses(stream), stream.stats().rejectedFrames], [[], 2]);
+    send(PRICE_ID, TRUE_S);
+    assert.deepEqual(witnesses(stream), [TRUE_S]);
+    stream.close();
+  });
+
+  it("through main() --once: a +1 h first frame on BTC next to a live ETH stream still plans on a healthy 2 s head (all three scanners)", () => withTmp(async ({ dir, file }) => {
+    const fx = fixtures(file);
+    const stateDir = path.join(dir, "state");
+    FakeWs.all = [];
+    FakeWs.onCreate = (ws) => {
+      ws.open();
+      ws.h.message(frameFor(PRICE_ID, TRUE_S - 2n));
+      ws.h.message(frameFor(PRICE_ID, TRUE_S - 1n));
+      ws.h.message(frameFor(ID_BTC, TRUE_S + 3_600n, "9500000000000"));
+      ws.h.message(frameFor(PRICE_ID, TRUE_S));
+    };
+    try {
+      const code = await R.main(["--once", "--state-dir", stateDir], {
+        env: {
+          ORACLE_REBASE_LIVE_ARMED: "0", ORACLE_REBASE_RPC_URLS: "https://eth.example.invalid", ORACLE_LAG_HL_INFO_URL: "https://hl-info.example.invalid/info",
+          ORACLE_LAG_FEEDS_FILE: fx.ORACLE_LAG_FEEDS_FILE, REBASE_ARB_VAULTS_FILE: fx.REBASE_ARB_VAULTS_FILE, PENDLE_ARB_MARKETS_FILE: fx.PENDLE_ARB_MARKETS_FILE,
+          ...HERMES_ENV, ORACLE_LAG_WS_PRICE_IDS_JSON: JSON.stringify({ [`0x${PRICE_ID}`]: "ETH", [`0x${ID_BTC}`]: "BTC" }),
+        },
+        loadDotenv: false, now: () => TRUE_MS, stdout: { write: () => {} }, WebSocketImpl: FakeWs, onceWitnessTimeoutMs: 150, onceWitnessPollMs: 5,
+        fetchImpl: fetchStub({ head: () => ({ number: 100n, tsS: TRUE_S - 2n }) }),
+      });
+      const st = JSON.parse(fs.readFileSync(path.join(stateDir, "keeper_status.json"), "utf8"));
+      assert.deepEqual([code, Object.values(st.scanners).map((v) => [v.status, v.error ?? null, v.plans])], [0, Array(3).fill(["OK", null, 1])], "6904e642: exit 1, HEAD_LIVENESS_UNPROVEN x3");
+    } finally {
+      FakeWs.onCreate = null;
+    }
+  }));
+});
+
+describe("round 4 P1: hold age and witness heldMs are measured on the monotonic clock; the wall clock only refuses", () => {
+  const open = (clock) => {
+    FakeWs.onCreate = null;
+    const stream = createLiveRefPriceStreamAdapter({ url: "wss://hermes.example.invalid/ws", protocol: "pyth_hermes", priceIdToSymbol: { [PRICE_ID]: "ETH" }, WebSocketImpl: FakeWs, nowMs: () => clock.wall, monoMs: () => clock.mono, env: {} });
+    const ws = FakeWs.all[FakeWs.all.length - 1];
+    ws.open();
+    return { stream, ws };
+  };
+  const tt = (stream, clock) => stream.trustedTimes({ nowMs: clock.wall, maxAgeMs: 15_000n });
+  const mids = (stream, clock) => stream.getFreshMids({ nowMs: clock.wall, maxAgeMs: 15_000n }).mids;
+
+  it("reviewer case wallClockStepBack10msDrop: a -5 ms wall step keeps the witness and the mid (heldMs 0)", () => {
+    const clock = { wall: TRUE_MS, mono: 1_000 };
+    const { stream, ws } = open(clock);
+    ws.emit(TRUE_S - 2n);
+    ws.emit(TRUE_S - 1n);
+    clock.wall -= 5;
+    assert.deepEqual(tt(stream, clock), [{ timeS: TRUE_S - 1n, heldMs: 0n }], "6904e642: [] after a -5 ms NTP step");
+    assert.equal(mids(stream, clock).ETH?.timestampMs, BigInt(clock.wall), "6904e642: the ETH mid vanished");
+    // heldMs is the monotonic interval even when the wall clock moved by a different amount
+    clock.mono += 3_000;
+    clock.wall -= 2_000;
+    assert.deepEqual(tt(stream, clock), [{ timeS: TRUE_S - 1n, heldMs: 3_000n }]);
+    assert.equal(mids(stream, clock).ETH.timestampMs, BigInt(clock.wall) - 3_000n, "receipt time on the caller's clock: now - monotonic hold age");
+    stream.close();
+  });
+
+  it("reviewer case wallClockStepBack134sHead: Hermes stalls 120 s (monotonic) while the wall clock steps back; the witness and mid expire and a 134 s head is refused", () => {
+    const clock = { wall: TRUE_MS + 1_000, mono: 0 };
+    const { stream, ws } = open(clock);
+    ws.emit(TRUE_S - 1n); // snapshot
+    ws.emit(TRUE_S); // live, then Hermes stalls
+    const hl = RS.createHeadLiveness({ monoMs: () => clock.mono });
+    const admit = (headTsS) => {
+      try {
+        return hl.admit({ number: 100n + BigInt(clock.mono), timestampS: headTsS }, { pcNowMs: clock.wall, maxAgeMs: 30_000n, witnesses: tt(stream, clock) }).evidence;
+      } catch (e) {
+        return e.code;
+      }
+    };
+    assert.equal(admit(TRUE_S - 134n), "STALE_HEAD");
+    clock.mono += 120_000; // 120 s of true time, no new frame
+    clock.wall = TRUE_MS + 16_000; // the wall clock stepped back: it reads only +15 s since receipt
+    assert.deepEqual([tt(stream, clock), mids(stream, clock).ETH ?? null], [[], null], "6904e642: the 2-minute-old witness was still fresh");
+    assert.equal(admit(TRUE_S + 120n - 134n), "HEAD_LIVENESS_UNPROVEN", "6904e642: admitted (INDEPENDENT_WITNESS)");
+    // control: a healthy head with a frame that is fresh on the monotonic clock is admitted
+    ws.emit(TRUE_S + 16n);
+    assert.equal(admit(TRUE_S + 14n), "INDEPENDENT_WITNESS");
+    stream.close();
+  });
+
+  it("through main() daemon: performance.now() +120 s with the wall clock stepped back refuses the 134 s head on every cycle", () => withTmp(async ({ dir, file }) => {
+    const fx = fixtures(file);
+    const stateDir = path.join(dir, "state");
+    let tick = 0;
+    const realPerf = performance.now;
+    let perfOff = 0;
+    performance.now = () => realPerf.call(performance) + perfOff;
+    FakeWs.all = [];
+    FakeWs.onCreate = (ws) => { ws.open(); ws.emit(TRUE_S - 1n); ws.emit(TRUE_S); };
+    const cycles = [];
+    const readStatus = () => JSON.parse(fs.readFileSync(path.join(stateDir, "keeper_status.json"), "utf8")).scanners;
+    try {
+      await R.main(["--poll-ms", "3000", "--state-dir", stateDir], {
+        env: {
+          ORACLE_REBASE_LIVE_ARMED: "0", ORACLE_REBASE_RPC_URLS: "https://eth.example.invalid", ORACLE_LAG_HL_INFO_URL: "https://hl-info.example.invalid/info",
+          ORACLE_LAG_FEEDS_FILE: fx.ORACLE_LAG_FEEDS_FILE, REBASE_ARB_VAULTS_FILE: fx.REBASE_ARB_VAULTS_FILE, PENDLE_ARB_MARKETS_FILE: fx.PENDLE_ARB_MARKETS_FILE, ...HERMES_ENV,
+        },
+        loadDotenv: false, maxCycles: 2, stdout: { write: () => {} }, WebSocketImpl: FakeWs,
+        now: () => (tick === 0 ? TRUE_MS + 1_000 : TRUE_MS + 16_000),
+        sleep: async () => {
+          await new Promise((r) => setImmediate(r));
+          cycles.push(readStatus());
+          tick = 1;
+          perfOff += 120_000; // the injected monotonic clock advances 120 s; no new Hermes frame
+        },
+        fetchImpl: fetchStub({ head: () => (tick === 0 ? { number: 90n, tsS: TRUE_S - 134n } : { number: 100n, tsS: TRUE_S + 120n - 134n }) }),
+      });
+    } finally {
+      performance.now = realPerf;
+      FakeWs.onCreate = null;
+    }
+    cycles.push(readStatus());
+    assert.equal(cycles.length, 2);
+    for (const [i, sc] of cycles.entries()) {
+      assert.deepEqual(Object.values(sc).map((v) => v.plans), [0, 0, 0], `cycle ${i + 1}: 6904e642 planned 3 on cycle 2 (${JSON.stringify(sc)})`);
+      for (const v of Object.values(sc)) assert.equal(v.status, "ERROR");
+    }
+  }));
+});
+
+describe("round 4 P2: the snapshot baseline is per price-feed id; one symbol per feed at configuration", () => {
+  it("reviewer case duplicateSymbolMapping: two frozen snapshots of two ids mapped to one symbol are never a witness", () => {
+    FakeWs.onCreate = null;
+    const pcSlowMs = TRUE_MS - 60_000;
+    const stream = createLiveRefPriceStreamAdapter({ url: "wss://hermes.example.invalid/ws", protocol: "pyth_hermes", priceIdToSymbol: { [PRICE_ID]: "ETH", [ID_ALT]: "ETH" }, WebSocketImpl: FakeWs, nowMs: () => pcSlowMs, monoMs: () => 0, env: {} });
+    const ws = FakeWs.all[FakeWs.all.length - 1];
+    ws.open();
+    ws.h.message(frameFor(PRICE_ID, TRUE_S - 62n));
+    ws.h.message(frameFor(ID_ALT, TRUE_S - 61n));
+    assert.deepEqual(stream.trustedTimes({ nowMs: pcSlowMs, maxAgeMs: 15_000n }), [], "6904e642: [TRUE_S - 61] admitted a 90 s head at -60 s skew");
+    stream.close();
+  });
+
+  it("oracleLagConfigFromEnv refuses two ids for one symbol (any case) and two spellings of one id with BAD_CONFIG", () => {
+    const env = (ids) => ({ ORACLE_LAG_WS_PROTOCOL: "pyth_hermes", ORACLE_LAG_WS_URL: "wss://hermes.example.invalid/ws", ORACLE_LAG_WS_PRICE_IDS_JSON: JSON.stringify(ids) });
+    assert.throws(() => R.buildConfig(env({ [`0x${PRICE_ID}`]: "ETH", [`0x${ID_ALT}`]: "ETH" }), {}), /BAD_CONFIG.*more than one price id to symbol ETH/, "6904e642: accepted");
+    assert.throws(() => R.buildConfig(env({ [`0x${PRICE_ID}`]: "ETH", [`0x${ID_ALT}`]: " eth " }), {}), /BAD_CONFIG.*symbol ETH/);
+    assert.throws(() => R.buildConfig(env({ [`0x${PRICE_ID}`]: "ETH", [PRICE_ID.toUpperCase()]: "WETH" }), {}), /BAD_CONFIG.*price id 0xffffffff\.\.\. more than once/);
+    assert.equal(Object.keys(R.buildConfig(env({ [`0x${PRICE_ID}`]: "ETH", [`0x${ID_ALT}`]: "BTC" }), {}).oracleLag.wsPriceIds).length, 2, "control: distinct ids and symbols");
+  });
+
+  it("through main(): a duplicate-symbol mapping refuses to start (exit 2, BAD_CONFIG) before any stream or RPC", () => withTmp(async ({ dir, file }) => {
+    const fx = fixtures(file);
+    FakeWs.all = [];
+    let fetched = 0;
+    const logs = [];
+    const code = await R.main(["--once", "--state-dir", path.join(dir, "state")], {
+      env: {
+        ORACLE_REBASE_LIVE_ARMED: "0", ORACLE_REBASE_RPC_URLS: "https://eth.example.invalid", ORACLE_LAG_FEEDS_FILE: fx.ORACLE_LAG_FEEDS_FILE,
+        ...HERMES_ENV, ORACLE_LAG_WS_PRICE_IDS_JSON: JSON.stringify({ [`0x${PRICE_ID}`]: "ETH", [`0x${ID_ALT}`]: "ETH" }),
+      },
+      loadDotenv: false, now: () => TRUE_MS - 60_000, stdout: { write: (s) => logs.push(String(s)) }, WebSocketImpl: FakeWs, onceWitnessTimeoutMs: 50,
+      fetchImpl: async (...a) => { fetched++; return fetchStub({ head: () => ({ number: 100n, tsS: TRUE_S - 90n }) })(...a); },
+    });
+    assert.deepEqual([code, FakeWs.all.length, fetched], [2, 0, 0], "6904e642: exit 0, three plans on a 90 s head");
+    assert.ok(logs.some((l) => /refused: BAD_CONFIG/.test(l)), logs.join("\n"));
+  }));
+});
+
+describe("round 4 follow-ups", () => {
+  it("an oversized binary Hermes frame is refused before it is decoded", () => {
+    FakeWs.onCreate = null;
+    const stream = createLiveRefPriceStreamAdapter({ url: "wss://hermes.example.invalid/ws", protocol: "pyth_hermes", priceIdToSymbol: { [PRICE_ID]: "ETH" }, WebSocketImpl: FakeWs, nowMs: () => TRUE_MS, monoMs: () => 0, env: {} });
+    const ws = FakeWs.all[FakeWs.all.length - 1];
+    ws.open();
+    const big = Buffer.alloc(524_289, 0x20);
+    let decoded = 0;
+    big.toString = function toString(...a) { decoded++; return Buffer.prototype.toString.apply(this, a); };
+    ws.h.message({ data: big });
+    assert.deepEqual([decoded, stream.stats().rejectedFrames], [0, 1], "6904e642: the 512 KiB+ buffer was decoded first");
+    const ok = Buffer.from(frameFor(PRICE_ID, TRUE_S - 1n).data);
+    ws.h.message({ data: ok });
+    assert.equal(stream.getFreshMids({ nowMs: TRUE_MS }).mids.ETH.publishTimeS, TRUE_S - 1n, "control: a normal binary frame is decoded");
+    stream.close();
+  });
+
+  it("head liveness: an anchor older than the 10 min window is evicted on the read that brings the next block, not one read later", () => {
+    let m = 1_000;
+    const hl = RS.createHeadLiveness({ monoMs: () => m });
+    const admit = (number, timestampS, pcNowMs) => {
+      try {
+        return hl.admit({ number, timestampS }, { pcNowMs, maxAgeMs: 30_000n, witnesses: [{ timeS: timestampS + 1n, heldMs: 0n }] }).evidence;
+      } catch (e) {
+        return e.code;
+      }
+    };
+    assert.equal(admit(100n, TRUE_S - 2n, TRUE_MS), "INDEPENDENT_WITNESS");
+    m += 935_000; // 15 min idle; the monotonic clock ran 35 s fast against true time (+900 s)
+    assert.equal(admit(175n, TRUE_S + 898n, TRUE_MS + 900_000), "INDEPENDENT_WITNESS", "6904e642: STALE_HEAD on this read, admitted only on the next");
+    // inside the window the anchor still refuses a head that fell behind it
+    m += 40_000;
+    assert.equal(admit(176n, TRUE_S + 899n, TRUE_MS + 900_000), "STALE_HEAD", "the PC clock alone would admit it");
+  });
 });
