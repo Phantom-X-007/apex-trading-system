@@ -15,9 +15,11 @@
  * highest-margin set under the count / gas caps (branch and bound over the density order with the fractional-knapsack
  * bound), keeping every position strictly profitable on its own and the batch above gas + priority bid + minProfit.
  *
- * Identity: a borrower id and a feed id are compared by canonicalId() (trimmed, lower-cased), so "0xAbC…" and "0xabc…"
- * are ONE borrower / ONE feed everywhere (tracking, the NOT_NEWER rule, crossings, the batch). Outputs keep the caller's
- * spelling.
+ * Identity: a borrower id and a feed id are compared by canonicalId() (v3_split_swap_router.mjs: a 20-byte address or a
+ * 32-byte feed id is ONE id under any case, with or without 0x; any other id is compared byte for byte; a padded or
+ * non-string id is refused). That holds everywhere: tracking, the NOT_NEWER rule, crossings, the batch and the order of
+ * ties. A caller's price Map is re-keyed once on entry, and one id spelled twice in one input (seed prices, a price Map,
+ * borrowers, crossings, candidates) is refused, never resolved by position. Outputs keep the caller's spelling.
  */
 import { optimizeFlashloan, repriceBaseMarket } from "./v3_flashloan_optimizer.mjs";
 import { canonicalId, splitSwap } from "./v3_split_swap_router.mjs";
@@ -39,29 +41,60 @@ export function classifyTier(hfWad, { hotHfWad = HOT_HF_WAD, warmHfWad = WARM_HF
   return hfWad < hotHfWad ? "hot" : hfWad < warmHfWad ? "warm" : "cold";
 }
 
-/** A feed's entry in a price Map: under its canonical key (the scheduler's book), else under the raw spelling. */
-const priceOf = (prices, feedId) => prices.get(canonicalId(feedId)) ?? prices.get(feedId);
+const cmpId = (a, b) => {
+  const [x, y] = [canonicalId(a), canonicalId(b)];
+  return x < y ? -1 : x > y ? 1 : 0;
+};
 
-function value(position, prices) {
-  const price = priceOf(prices, position.feedId)?.priceWad;
+/**
+ * A caller's price Map re-keyed by canonicalId, so every lookup below uses ONE key per feed. Throws when it is not a
+ * Map, a key is not an id, or one feed is spelled twice (which of the two prices applies would depend on the order).
+ */
+function canonicalPrices(prices) {
+  if (!(prices instanceof Map)) throw new TypeError("prices must be a Map");
+  const book = new Map();
+  for (const [feed, entry] of prices) {
+    const key = canonicalId(feed);
+    if (!key || book.has(key)) throw new RangeError("invalid or duplicate price feed id");
+    book.set(key, entry);
+  }
+  return book;
+}
+
+/** `book` is keyed by canonicalId (the scheduler's own book, or canonicalPrices of a caller's Map). */
+function value(position, book) {
+  const price = book.get(canonicalId(position.feedId))?.priceWad;
   if (!nonnegative(position.amount) || !positive(position.unit) || UNIT_SCALE % position.unit !== 0n || !positive(price)) throw new RangeError("invalid position");
   return position.amount * price * (UNIT_SCALE / position.unit);
 }
 
-/** Exact HF (WAD) at `prices` (Map feedId -> { priceWad }); null when a price or field is missing. */
-export function healthFactorWad(borrower, prices) {
+function healthAt(borrower, book) {
   try {
     if (!Array.isArray(borrower?.collateral) || !Array.isArray(borrower.debt) || !borrower.debt.length) return null;
-    const debt = borrower.debt.reduce((sum, d) => sum + value(d, prices), 0n);
+    const debt = borrower.debt.reduce((sum, d) => sum + value(d, book), 0n);
     if (debt === 0n) return null;
     const adjusted = borrower.collateral.reduce((sum, c) => {
       if (!nonnegative(c.thresholdWad) || c.thresholdWad > WAD) throw new RangeError("invalid threshold");
-      return sum + value(c, prices) * c.thresholdWad;
+      return sum + value(c, book) * c.thresholdWad;
     }, 0n);
     return adjusted / debt;
   } catch {
     return null;
   }
+}
+
+/**
+ * Exact HF (WAD) at `prices` (Map feedId -> { priceWad }, any spelling of each feed id); null when a price or field is
+ * missing, or when `prices` spells one feed twice.
+ */
+export function healthFactorWad(borrower, prices) {
+  let book;
+  try {
+    book = canonicalPrices(prices);
+  } catch {
+    return null;
+  }
+  return healthAt(borrower, book);
 }
 
 const feedsOf = (b) => new Set([...b.collateral, ...b.debt].map((p) => canonicalId(p.feedId)));
@@ -84,7 +117,10 @@ export function createCascadeScheduler({
     const key = canonicalId(feed);
     // two spellings of one feed in the seed book: ambiguous which price is on chain, so refuse rather than pick one
     if (!key || book.has(key)) throw new RangeError("invalid or duplicate price feed id");
-    book.set(key, { priceWad: p.priceWad, publishTime: p.publishTime ?? 0 });
+    // a NaN / non-integer publishTime would make every later `publishTime <= prev.publishTime` false (NOT_NEWER bypassed)
+    const publishTime = p?.publishTime ?? 0;
+    if (!Number.isSafeInteger(publishTime) || publishTime < 0) throw new RangeError("invalid seed publishTime");
+    book.set(key, { priceWad: p.priceWad, publishTime });
   }
   const tracked = new Map();
   const tierOf = (hf) => (hf === null ? "hot" : classifyTier(hf, { hotHfWad, warmHfWad }));   // unpriceable: check every block
@@ -92,14 +128,14 @@ export function createCascadeScheduler({
   function upsert(borrower) {
     const key = canonicalId(borrower?.id);
     if (!key) throw new RangeError("borrower id");
-    const hfWad = healthFactorWad(borrower, book);
+    const hfWad = healthAt(borrower, book);
     const prev = tracked.get(key);
-    const entry = { borrower, feeds: feedsOf(borrower), hfWad, tier: tierOf(hfWad), lastCheckedBlock: prev?.lastCheckedBlock ?? null };
+    const entry = { key, borrower, feeds: feedsOf(borrower), hfWad, tier: tierOf(hfWad), lastCheckedBlock: prev?.lastCheckedBlock ?? null };
     tracked.set(key, entry);
     return { id: borrower.id, hfWad, tier: entry.tier };
   }
 
-  const order = (a, b) => TIER_RANK[a.tier] - TIER_RANK[b.tier] || cmpBig(a.hfWad ?? -1n, b.hfWad ?? -1n) || (a.borrower.id < b.borrower.id ? -1 : 1);
+  const order = (a, b) => TIER_RANK[a.tier] - TIER_RANK[b.tier] || cmpBig(a.hfWad ?? -1n, b.hfWad ?? -1n) || (a.key < b.key ? -1 : 1);
 
   /** Borrowers due at `blockNumber` (hot first, lowest HF first); marks them checked unless peek. */
   function due(blockNumber, { peek = false } = {}) {
@@ -144,14 +180,14 @@ export function createCascadeScheduler({
     for (const e of [...tracked.values()].sort(order)) {
       if (!e.feeds.has(feedKey)) continue;
       const before = e.hfWad;
-      e.hfWad = healthFactorWad(e.borrower, book);
+      e.hfWad = healthAt(e.borrower, book);
       const tier = tierOf(e.hfWad);
       if (tier !== e.tier) retiered.push({ id: e.borrower.id, from: e.tier, to: tier });
       e.tier = tier;
       if (tier === "hot" && (deltaBps === null || deltaBps >= minDeltaBps)) triggered.push(e.borrower.id);
       if (e.hfWad !== null && e.hfWad < WAD) crossings.push({ id: e.borrower.id, hfWadBefore: before, hfWadAfter: e.hfWad });
     }
-    crossings.sort((a, b) => cmpBig(a.hfWadAfter, b.hfWadAfter) || (a.id < b.id ? -1 : 1));
+    crossings.sort((a, b) => cmpBig(a.hfWadAfter, b.hfWadAfter) || cmpId(a.id, b.id));
     return { accepted: true, feedId, priceWad: newPrice, previousPriceWad: prev?.priceWad ?? null, deltaBps, triggered, crossings, retiered };
   }
 
@@ -202,10 +238,19 @@ export function sizeWithSplitRouter(borrower, context = null) {
  * The opportunity's market as of a crossing: the pending-price HF, and for the moved feed the collateral-per-debt ratio
  * (HyperLend), the oracle price (Morpho) and the V3.2 base prices / total debt. Feeds: opportunity.collateralFeedId /
  * debtFeedId, else the borrower's first collateral / debt position. null (fail closed) when the moved feed prices this
- * market but there is no previous price to scale from.
+ * market but there is no previous price to scale from, when `prices` (a Map, any spelling of each feed id) spells one
+ * feed twice, or when it has no price for a debt position whose total it must re-price.
  */
 export function crossingMarket(borrower, market, { hfWad, feedId, priceWad, previousPriceWad, prices } = {}) {
   if (!market || !nonnegative(hfWad)) return null;
+  let book = null;
+  if (prices instanceof Map) {
+    try {
+      book = canonicalPrices(prices);
+    } catch {
+      return null;
+    }
+  }
   const opp = borrower.opportunity ?? {};
   const collateralFeed = canonicalId(opp.collateralFeedId ?? borrower.collateral?.[0]?.feedId);
   const debtFeed = canonicalId(opp.debtFeedId ?? borrower.debt?.[0]?.feedId);
@@ -233,36 +278,50 @@ export function crossingMarket(borrower, market, { hfWad, feedId, priceWad, prev
     next = { ...next, oraclePrice };
   }
   let totalDebt = null;
-  if (positive(next.totalDebtBase) && prices instanceof Map && onDebt) {
-    const before = new Map(prices);
-    before.delete(feedId);
-    before.set(movedFeed, { priceWad: previousPriceWad });
-    const sum = (book) => borrower.debt.reduce((acc, d) => acc + value(d, book), 0n);
-    totalDebt = [sum(prices), sum(before)];
+  if (positive(next.totalDebtBase) && book && onDebt) {
+    const before = new Map(book).set(movedFeed, { priceWad: previousPriceWad });
+    try {
+      const sum = (at) => borrower.debt.reduce((acc, d) => acc + value(d, at), 0n);
+      totalDebt = [sum(book), sum(before)];
+    } catch {
+      return null;
+    }
   }
   return repriceBaseMarket(next, { collateral: onCollateral ? pair : null, debt: onDebt ? pair : null, totalDebt });
 }
 
-/** Knapsack density order: netProfitWei / gasUnits descending (exact cross-multiplication), then profit, then id. */
+/** Knapsack density order: netProfitWei / gasUnits descending (exact cross-multiplication), then profit, then canonical id. */
 export function byDensity(a, b) {
-  return cmpBig(b.netProfitWei * a.gasUnits, a.netProfitWei * b.gasUnits) || cmpBig(b.netProfitWei, a.netProfitWei) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  return cmpBig(b.netProfitWei * a.gasUnits, a.netProfitWei * b.gasUnits) || cmpBig(b.netProfitWei, a.netProfitWei) || cmpId(a.id, b.id);
 }
 
 /**
  * Size every crossing borrower and rank by density. size(borrower, context) defaults to sizeWithSplitRouter; context
  * carries the crossing's pending-price HF (hfWadAfter) and, from an oracle tick, { feedId, priceWad, previousPriceWad,
  * prices } so a borrower that was healthy on chain is sized at the price that makes it liquidatable.
+ * Throws RangeError (nothing is sized) when `borrowers` or `crossings` lists one canonical id twice: the two entries
+ * may differ, and which one would be sized must not depend on their order. An entry whose id is not an id is skipped.
  */
 export function precomputeCascade({ crossings, borrowers, size = sizeWithSplitRouter, tick = null }) {
-  const byId = new Map((borrowers instanceof Map ? [...borrowers] : (borrowers ?? []).map((b) => [b?.id, b])).map(([id, b]) => [canonicalId(id), b]));
-  const out = [];
-  const sized = new Set();
+  const byId = new Map();
+  for (const [id, borrower] of borrowers instanceof Map ? borrowers : (borrowers ?? []).map((b) => [b?.id, b])) {
+    const key = canonicalId(id);
+    if (!key) continue;
+    if (byId.has(key)) throw new RangeError("duplicate borrower id");
+    byId.set(key, borrower);
+  }
+  const seen = new Set();
   for (const crossing of crossings ?? []) {
-    const { id } = crossing;
+    const key = canonicalId(crossing?.id);
+    if (key && seen.has(key)) throw new RangeError("duplicate crossing id");
+    seen.add(key);
+  }
+  const out = [];
+  for (const crossing of crossings ?? []) {
+    const { id } = crossing ?? {};
     const key = canonicalId(id);
     const borrower = key ? byId.get(key) : null;
-    if (!borrower || sized.has(key)) continue;        // one position is sized (and can be packed) once
-    sized.add(key);
+    if (!borrower) continue;
     let quote = null;
     try {
       quote = size(borrower, { ...(tick ?? {}), hfWad: crossing.hfWadAfter });
@@ -280,6 +339,8 @@ export function precomputeCascade({ crossings, borrowers, size = sizeWithSplitRo
  * maxBatchCount, overheadGas + sum(gas) <= min(maxBatchGas, blockGasLimit), every member has netProfitWei > 0 and
  * gasUnits x priorityFeeWei < netProfitWei, and marginWei = sum(net) - overheadGas x (baseFee + priority) - sum(gas) x
  * priority > minProfitWei. Returns the exact maximum-margin batch (exact: false only when nodeLimit ran out) or null.
+ * null too (no batch at all) when two candidates share one canonical id: they are one position, liquidated once, and
+ * which of the two quotes is right is not this function's to pick. A candidate whose id is not an id is skipped.
  */
 export function packCascade(candidates, {
   maxBatchCount = 8, maxBatchGas, blockGasLimit, overheadGas = 0n, baseFeeWei = 0n, priorityFeeWei = 0n, minProfitWei = 0n, nodeLimit = 250_000,
@@ -292,14 +353,16 @@ export function packCascade(candidates, {
   const seen = new Set();
   const items = [];
   for (const c of candidates) {
-    const key = canonicalId(c?.id);                     // one borrower under two spellings is ONE position (liquidated once)
-    if (!key || seen.has(key) || !positive(c.netProfitWei) || !positive(c.gasUnits) || c.gasUnits > room) continue;
+    const key = canonicalId(c?.id);
+    if (!key) continue;
+    if (seen.has(key)) return null;                     // one borrower listed twice (any spelling): refuse, never pick one
+    seen.add(key);
+    if (!positive(c.netProfitWei) || !positive(c.gasUnits) || c.gasUnits > room) continue;
     const v = c.netProfitWei - c.gasUnits * priorityFeeWei;
     if (v <= 0n) continue;
-    seen.add(key);
-    items.push({ c, v, g: c.gasUnits });
+    items.push({ c, v, g: c.gasUnits, key });
   }
-  items.sort((a, b) => cmpBig(b.v * a.g, a.v * b.g) || cmpBig(b.v, a.v) || (a.c.id < b.c.id ? -1 : 1));
+  items.sort((a, b) => cmpBig(b.v * a.g, a.v * b.g) || cmpBig(b.v, a.v) || (a.key < b.key ? -1 : 1));
   let best = { v: 0n, pick: [] };
   let nodes = 0;
   const bound = (i, left, acc) => {

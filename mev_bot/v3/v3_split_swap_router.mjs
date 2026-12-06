@@ -25,11 +25,22 @@ const nonnegative = (n) => typeof n === "bigint" && n >= 0n;
 const mulDivUp = (a, b, d) => (a * b + d - 1n) / d;
 
 /**
- * The comparison key of a pool / bridge / borrower / feed id: trimmed and lower-cased ("" for anything that is not a
- * string). Ids are addresses or hex feed ids, so "0xAbC…", "0xabc…" and " 0xabc… " name the SAME object: every duplicate
- * check compares this key, never the raw spelling (the raw id is kept for output).
+ * The comparison key of a pool / bridge / borrower / feed id, "" when the value is not an id. The one rule every v3
+ * planner applies (duplicate checks and lookups compare this key, never the raw spelling; outputs keep the caller's):
+ *   1. REJECTED (""): anything that is not a string, the empty string, and a string with leading or trailing
+ *      whitespace. A padded id is never trimmed: the plan would emit the padded spelling, which is no address on chain.
+ *   2. FOLDED: exactly 40 hex digits (a 20-byte address) or exactly 64 hex digits (a 32-byte feed / market id), with
+ *      or without a "0x" / "0X" prefix, becomes "0x" + the digits lower-cased. So the EIP-55, lower-case, upper-case
+ *      and prefix-less (Pyth Hermes) spellings of one address or one feed are ONE id.
+ *   3. KEPT BYTE FOR BYTE: every other string ("WHYPE", a base58 id, a short "0xabc", a composite "a:0xAb…"). It is
+ *      NOT case-folded, because such ids are case-sensitive: "Abc" and "abc" are two ids.
  */
-export const canonicalId = (id) => (typeof id === "string" ? id.trim().toLowerCase() : "");
+const HEX_ID = /^(?:0[xX])?([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/;
+export function canonicalId(id) {
+  if (typeof id !== "string" || id === "" || id !== id.trim()) return "";
+  const hex = HEX_ID.exec(id);
+  return hex ? `0x${hex[1].toLowerCase()}` : id;
+}
 
 function validV2(p) {
   return positive(p.reserveIn) && positive(p.reserveOut) && nonnegative(p.feeBps) && p.feeBps < BPS;

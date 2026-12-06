@@ -131,7 +131,9 @@ recovery.
 `mev_bot/v3/` wraps the sealed v2.5 engine (same gates, same breaker, same executor) with a WS `newHeads` trigger, local
 sizing, one batched verification round trip, an in-memory nonce and a parallel multi-endpoint broadcast. It edits none of
 the 18 sealed files. `env.example` is sealed and does not list its settings, so they are listed here; add the ones you
-need to `mev_bot/.env` (the v3 keepers read the same file).
+need to `mev_bot/.env`. The two v3 keepers (`v3_fast_keeper.mjs`, `v3_felix_ws_keeper.mjs`) read that file;
+`v3/deploy_v3_and_atom.mjs` and `v3/atom_oev_solver.mjs` do not: they read only the shell environment, so export their
+settings in the shell that runs them.
 
 - **It is not in the frozen bundle.** `npm run export-bundle` packs the sealed v2.5 kit only (no `v3/`). v3 runs from a
   repository checkout: `npm ci --omit=dev`, `npm run compile`, then `node v3/verify_v3_seal.mjs` (9 v3 files clean and the
@@ -150,8 +152,9 @@ need to `mev_bot/.env` (the v3 keepers read the same file).
   be neither the operator key nor the executor), and its key (`APEX_OPERATOR_KEY`, else the v1 name
   `APEX_SEARCHER_KEY`, else `APEX_DEPLOYER_KEY`) must be the executor's on-chain operator.
 - **Run v2.5 or v3 on a key, never both.** An armed v3 refuses every send while `state/paper/mev_bot/keeper_status.json`
-  shows an armed v2.5 keeper written in the last 5 minutes. The sealed v2.5 keeper does not know v3 exists and performs no
-  such check, so stop v3 (`pm2 stop`) before you start an armed v2.5 on the same key.
+  (the v3 Felix keeper: `felix_keeper_status.json` beside it) shows an armed v2.5 keeper written in the last 5 minutes.
+  The sealed v2.5 keeper does not know v3 exists and performs no such check, so stop v3 (`pm2 stop`) before you start an
+  armed v2.5 on the same key.
 - **Stop at any time.** `touch state/paper/mev_bot_v3/HALT` stops v3 (arbitrage and Felix v3 share this file);
   `state/paper/mev_bot/HALT` and `state/paper/GLOBAL_HALT` stop it too. A send whose outcome is unknown leaves
   `state/paper/mev_bot_v3/v3_pending_tx.json` (Felix v3: `felix_pending_tx.json` beside it): every send stays refused
@@ -161,7 +164,9 @@ need to `mev_bot/.env` (the v3 keepers read the same file).
   `v3_cascade_scheduler.mjs` return plans and never sign (`LIVE_ORDER_CAPABLE = false`). No keeper command calls them:
   they are library hooks (`createFastKeeper(...).overdrive`) for a caller that passes
   `overdriveEnv: { APEX_V3_OVERDRIVE_PLANNING: "1" }`; setting that name, or `APEX_V3_ORACLE_PUSH_ARMED`, in `.env`
-  changes nothing.
+  changes nothing. They compare borrower, feed and pool ids by one key: an address or a 32-byte feed id is the same id
+  in any letter case, with or without `0x`; any other id is compared exactly; an id with spaces around it is refused,
+  and so is an input that lists one id twice.
 - **RedStone Atom OEV solver (`v3/atom_oev_solver.mjs`): do not arm yet.** Its auction wire format is unverified until
   RedStone solver onboarding, and both bid caps default to 0 (no bid). It would sign only with
   `APEX_ATOM_OEV_LIVE_ARMED=1` AND `APEX_MEV_V3_LIVE_ARMED=1` plus `APEX_ATOM_ADAPTER_ADDRESS`, `APEX_ATOM_SOLVER_KEY`
@@ -178,8 +183,10 @@ APEX_V3_MIN_PROFIT_USD=            # replaces APEX_MIN_PROFIT_USD for v3 when se
 APEX_V3_GAS_FLOOR_WEI=             # operator HYPE floor reported to the fleet supervisor (default 0.5 HYPE in wei)
 APEX_ATOM_PER_TX_BID_CAP_WEI=0     # Atom: 0 = never bid
 APEX_ATOM_DAILY_BID_CAP_WEI=0
-# --- v3 deploy (deploy_v3_and_atom.mjs; default: APEX_HYPEREVM_RPC_URL on chain 999)
-APEX_V3_DEPLOY_RPC_URL=
+# --- v3 deploy (deploy_v3_and_atom.mjs reads the SHELL environment, not this file). Keep the line commented out to
+#     deploy through APEX_HYPEREVM_RPC_URL (chain 999; the public RPC when that is unset too). Set to an EMPTY value
+#     it is not a default: it overrides the fallback and --broadcast fails with RPC_URL_MISSING.
+# APEX_V3_DEPLOY_RPC_URL=https://...
 # --- v3 extra venues: JSON arrays of owner-verified entries, EIP-55 addresses, decimals checked on chain at start
 APEX_V3_EXTRA_TOKENS=              # [{"sym":"feUSD","address":"0x...","decimals":18,"usdPeg":1}]
 APEX_V3_EXTRA_POOLS=               # [{"label":"hyperswap_feusd_usdc","dex":"hyperswap","address":"0x..."}]
@@ -194,12 +201,17 @@ so nothing is sent), `APEX_V3_ORACLE_REFRESH_MS`, `APEX_V3_WOOFI_PREFETCH_MS`, `
 `APEX_V3_HEARTBEAT_MS`, `APEX_V3_WS_SILENT_TIMEOUT_MS`, `APEX_V3_GAS_REFRESH_MS` / `APEX_V3_GAS_MAX_AGE_MS`. Atom bid
 rule: `APEX_ATOM_BID_SHARE_FLOOR_BPS` / `APEX_ATOM_BID_SHARE_CEIL_BPS` (7800 / 8600), `APEX_ATOM_EXPECTED_SOLVERS`,
 `APEX_ATOM_MIN_NET_WEI`, `APEX_ATOM_MIN_BOND_WEI`, `APEX_ATOM_MIN_GAS_WEI`, `APEX_ATOM_MAX_QUOTE_AGE_MS`,
-`APEX_ATOM_MAX_BALANCE_AGE_MS`, `APEX_ATOM_BOND_VIEW`. The optional Rust kernels are switched off with
-`APEX_NAPI_DISABLE=1` or `APEX_RUST_CORE=0` (the exact JavaScript twins then decide).
+`APEX_ATOM_MAX_BALANCE_AGE_MS`, `APEX_ATOM_BOND_VIEW`.
+
+Optional Rust kernels (the exact JavaScript twins decide whenever a kernel is off or fails its parity check):
+`APEX_NAPI_DISABLE=1` switches off every one of them: the local sizer of `v3_fast_keeper.mjs`, the Felix stage kernel of
+`v3_felix_ws_keeper.mjs` and the Atom bid kernel. `APEX_RUST_CORE=0` switches off only the last two: the local sizer
+does not read it, so `v3_fast_keeper.mjs` still loads its kernel. To run without any native code set
+`APEX_NAPI_DISABLE=1`.
 
 Two v2.5 switches `env.example` does not list: `APEX_ALLOW_HOT_OWNER=1` lets `npm run deploy:live` accept an owner or
-treasury that equals the hot deployer key (leave it unset: those are cold wallets), and `APEX_JITO_LIVE_ARMED` is read by
-the Solana watcher only to report it, since that watcher has no signing code.
+treasury that equals the hot deployer key or the hot operator (leave it unset: those are cold wallets), and
+`APEX_JITO_LIVE_ARMED` is read by the Solana watcher only to report it, since that watcher has no signing code.
 
 ## Felix CDP keeper (kit v2.4, `felix_cdp_keeper.mjs`)
 
