@@ -17,11 +17,21 @@
  * Net-balance guard (flash arb): net = delta(payer lamports) + delta(payer WSOL token amount) over the simulated
  * post-state, which already carries the transaction fee, the tip, the flash fee and any rent (each charged once);
  * requires net >= minProfitLamports. Every writable account of the plan is watched, and any payer-owned token account
- * that ends lower, closes, changes owner / delegate / close authority is refused (R-222).
+ * that ends lower, closes, changes owner / delegate / close authority is refused (R-222). With `enforcePayerSolDrop`
+ * the payer's native SOL may fall by at most tip + fee + the rent it really pays into token accounts created in this
+ * transaction: per account min(rent-exempt minimum - lamports already there, lamports added that are not a native WSOL
+ * token balance). A WSOL balance is never rent, and dust sent to a not-yet-created account only lowers the allowance.
  *
  * On-chain profit floor (R-219): before signing, the final swap of the flash window must encode a minimum WSOL out >=
  * borrow + flash fee + tip + fee + minProfitLamports (exact integers; `assertFlashArbProfitFloor`), so a bundle that
  * would lose reverts on chain. The Jupiter route tightens leg 2's slippage to meet it; an uncomputable floor refuses.
+ * The 3-hop route also adds the rent payable for the payer's WSOL / mintA / mintB token accounts (read from chain before
+ * the plan is priced). Rent is a COST in the floor: it stays locked in the bot's own accounts, which are not closed in
+ * the transaction (they keep rounding dust, and a close of a non-empty account reverts the whole bundle).
+ *
+ * Plan slot pin (3-hop): the plan carries `minContextSlot` = max(snapshot slot, the three leg slots). The token-account
+ * read, the pre-state read and the simulation all ask the RPC for at least that slot, and an answer from an older slot
+ * refuses (`PLAN_SLOT_NOT_REACHED`, `PRESTATE_SLOT_BEHIND_PLAN`, or a failed simulation call; the guard re-checks it).
  */
 
 import crypto from "node:crypto";
@@ -82,6 +92,7 @@ import {
   createLiveSolanaRpcClient,
   createPreSendJournal,
   createSolGasTelemetry,
+  decodeAccountSnapshot,
   defaultHaltPaths,
   deriveScannerEnv,
   makeIntentKey,
@@ -99,6 +110,9 @@ export const BASE_SIGNATURE_FEE_LAMPORTS = 5_000n;
 export const DEFAULT_LIVE_COMPUTE_UNIT_LIMIT = 600_000n;
 export const DEFAULT_TRIANGULAR_COMPUTE_UNIT_LIMIT = 900_000n;
 export const DEFAULT_LIVE_SLIPPAGE_BPS = 30n;
+/** Classic SPL token account size, and its rent-exempt minimum: (128 + 165) bytes * 3,480 lamports/byte-year * 2 years. */
+export const TOKEN_ACCOUNT_BYTES = 165;
+export const TOKEN_ACCOUNT_RENT_EXEMPT_LAMPORTS = 2_039_280n;
 export const KAMINO_MAIN_MARKET = "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF";
 export const ALLOWED_KLEND_MARKETS = Object.freeze(new Set([KAMINO_MAIN_MARKET]));
 export const ALLOWED_TRIANGULAR_VENUES = Object.freeze(
@@ -156,13 +170,14 @@ export function readLiveTriangularFlag(env = process.env) {
   throw new LiveArmViolationError(`${SOL_LIVE_TRIANGULAR_KEY} must be "0" (default) or "1"; refusing an ambiguous value`);
 }
 
-function big(value, label, { min = 0n } = {}) {
+function big(value, label, { min = 0n, max = null } = {}) {
   let out;
   if (typeof value === "bigint") out = value;
   else if (typeof value === "number" && Number.isSafeInteger(value)) out = BigInt(value);
   else if (typeof value === "string" && /^\d{1,30}$/.test(value.trim())) out = BigInt(value.trim());
   else throw new RangeError(`${label} must be an exact integer`);
   if (out < min) throw new RangeError(`${label} must be >= ${min}`);
+  if (max !== null && max !== undefined && out > max) throw new RangeError(`${label} must be <= ${max}`);
   return out;
 }
 
@@ -376,7 +391,7 @@ export function readKlendWsolReserveConfig(env) {
   if (provided.length === 0) return { ok: false, reason: "KLEND_WSOL_RESERVE_NOT_CONFIGURED" };
   if (provided.length !== 4) return { ok: false, reason: "KLEND_WSOL_RESERVE_INCOMPLETE" };
   for (const [k, v] of Object.entries(keys)) {
-    if (!isValidPubkey(String(v)) || isBlockedProtocol(v)) return { ok: false, reason: `KLEND_WSOL_RESERVE_INVALID_${k}` };
+    if (!isValidPubkey(String(v)) || isDriftOrDsol(v)) return { ok: false, reason: `KLEND_WSOL_RESERVE_INVALID_${k}` };
   }
   if (!ALLOWED_KLEND_MARKETS.has(keys.lendingMarket)) return { ok: false, reason: "KLEND_MARKET_NOT_ALLOWLISTED" };
   return { ok: true, accounts: { ...keys, reserveLiquidityMint: WSOL_MINT, tokenProgram: SPL_TOKEN_PROGRAM_ID } };
@@ -390,27 +405,59 @@ export function writableAccountsOf(instructions) {
 
 /** Token-account snapshot owned by `payer` (SPL Token / Token-2022, >= 165 bytes), else null. */
 function payerToken(snap, payer) {
-  if (!snap || !TOKEN_PROGRAM_IDS.has(snap.owner) || snap.data.length < 165) return null;
+  if (!snap || !TOKEN_PROGRAM_IDS.has(snap.owner) || snap.data.length < TOKEN_ACCOUNT_BYTES) return null;
   return base58Encode(snap.data.subarray(32, 64)) === payer ? snap.data : null;
 }
 
-/** Exact flash-arb net-balance guard over the simulated post-state (R-222, SOLJITO-3, SOLJITO-8). */
+/** True for an address no program has initialized: missing, or system-owned with no data (dust lamports allowed). */
+function isUninitializedAccount(snap) {
+  return snap === null || snap === undefined || (snap.owner === SYSTEM_PROGRAM_ID && snap.data.length === 0);
+}
+
+/** Lamports the payer must add to make a not-yet-initialized token account rent exempt (0 once it already holds enough). */
+export function tokenAccountRentShortfall(preLamports) {
+  const have = big(preLamports ?? 0n, "preLamports");
+  return have >= TOKEN_ACCOUNT_RENT_EXEMPT_LAMPORTS ? 0n : TOKEN_ACCOUNT_RENT_EXEMPT_LAMPORTS - have;
+}
+
+/**
+ * Exact flash-arb net-balance guard over the simulated post-state (R-222, SOLJITO-3, SOLJITO-8).
+ *
+ * `enforcePayerSolDrop`: the payer's native SOL may fall by at most tip + fee + rent paid into payer token accounts
+ * created in this transaction. `gasFloorLamports`: the simulated payer balance must stay at or above it. When the plan
+ * carries `minContextSlot` the pre-state and simulation slots must both have reached it, and when it carries
+ * `payerTokenRentLamports` the simulated rent may not exceed that plan budget.
+ */
 export function flashArbNetBalanceGuard({
   payer,
   wsolAta,
   minProfitLamports,
   enforcePayerSolDrop = false,
   maxBaseTxFeeLamports = null,
+  gasFloorLamports = null,
 }) {
   const floor = big(minProfitLamports, "minProfitLamports", { min: 1n });
   const maxBaseFee = maxBaseTxFeeLamports !== null && maxBaseTxFeeLamports !== undefined
     ? big(maxBaseTxFeeLamports, "maxBaseTxFeeLamports")
     : null;
+  const gasFloor = gasFloorLamports !== null && gasFloorLamports !== undefined ? big(gasFloorLamports, "gasFloorLamports") : null;
   return ({ addresses, pre, post, signed, plan, sim = null, preStateSlot = null, simSlot = null }) => {
     const effPreSlot = preStateSlot ?? sim?.preStateSlot ?? null;
     const effSimSlot = simSlot ?? sim?.simSlot ?? null;
     if (effPreSlot !== null && effSimSlot !== null && BigInt(effSimSlot) < BigInt(effPreSlot)) {
       return { ok: false, reason: "SIM_SLOT_REGRESSION" };
+    }
+    // P1-3: a plan built on slot N may only be judged by state read at slot >= N (a lagging node is refused).
+    if (plan?.minContextSlot !== undefined && plan?.minContextSlot !== null) {
+      let planSlot;
+      try {
+        planSlot = big(plan.minContextSlot, "plan.minContextSlot", { min: 1n });
+      } catch {
+        return { ok: false, reason: "PLAN_SLOT_INVALID" };
+      }
+      if (effPreSlot === null || effSimSlot === null) return { ok: false, reason: "PLAN_SLOT_UNVERIFIABLE" };
+      // simSlot >= preStateSlot was checked just above, so a pre-state at the plan slot puts the simulation there too.
+      if (BigInt(effPreSlot) < planSlot) return { ok: false, reason: `PRESTATE_SLOT_BEHIND_PLAN (${effPreSlot} < ${planSlot})` };
     }
     const iPayer = addresses.indexOf(payer);
     const iWsol = addresses.indexOf(wsolAta);
@@ -442,23 +489,52 @@ export function flashArbNetBalanceGuard({
         if (b.readUInt32LE(72) !== 0 || b.readUInt32LE(129) !== 0) {
           return { ok: false, reason: `PAYER_TOKEN_AUTHORITY_CHANGED (${id})` };
         }
-        if (pre[i] === null && typeof post[i]?.lamports === "bigint") {
-          newPayerTokenRentLamports += post[i].lamports;
-        }
         const postAmt = b.readBigUInt64LE(64);
+        // P1-1: rent the payer really contributes to this account. "Not initialized before" covers a missing address
+        // and a system-owned one holding dust; lamports already there reduce the allowance; a native WSOL account
+        // holds rent + token amount in lamports, and the token amount is never rent.
+        if (isUninitializedAccount(pre[i]) && typeof post[i]?.lamports === "bigint") {
+          const preLamports = pre[i] ? pre[i].lamports : 0n;
+          const isNativeWsol = base58Encode(b.subarray(0, 32)) === WSOL_MINT;
+          const nonTokenLamports = isNativeWsol ? post[i].lamports - postAmt : post[i].lamports;
+          const added = nonTokenLamports > preLamports ? nonTokenLamports - preLamports : 0n;
+          newPayerTokenRentLamports += minBig(tokenAccountRentShortfall(preLamports), added);
+        }
         if (addresses[i] !== wsolAta && postAmt > 0n) {
           nonWsolResiduals.push({ account: addresses[i], mint: base58Encode(b.subarray(0, 32)), residualUnits: postAmt.toString() });
         }
       }
     }
     const lamportsDelta = post[iPayer].lamports - pre[iPayer].lamports;
-    const wsolDelta = tokenAmountOf(post[iWsol], { mint: WSOL_MINT, owner: payer }) - tokenAmountOf(pre[iWsol], { mint: WSOL_MINT, owner: payer });
+    // A not-yet-initialized WSOL account (missing, or dusted by a third party) holds zero WSOL.
+    const preWsol = isUninitializedAccount(pre[iWsol]) ? 0n : tokenAmountOf(pre[iWsol], { mint: WSOL_MINT, owner: payer });
+    const wsolDelta = tokenAmountOf(post[iWsol], { mint: WSOL_MINT, owner: payer }) - preWsol;
     // The simulated payer post-state is already debited the fee (Agave `validate_fee_payer`): charge it once, not twice.
     // Non-WSOL residual dust is NEVER valued toward `net`: the floor is 100% hard realized SOL+WSOL profit.
     const fee = BASE_SIGNATURE_FEE_LAMPORTS + signed.analysis.priorityFeeLamports;
     const net = lamportsDelta + wsolDelta;
-    const summary = { lamportsDelta: lamportsDelta.toString(), wsolDelta: wsolDelta.toString(), feeLamports: fee.toString(), netLamports: net.toString() };
-    if (enforcePayerSolDrop || maxBaseFee !== null) {
+    const enforceDrop = enforcePayerSolDrop || maxBaseFee !== null;
+    const summary = {
+      lamportsDelta: lamportsDelta.toString(),
+      wsolDelta: wsolDelta.toString(),
+      feeLamports: fee.toString(),
+      netLamports: net.toString(),
+      // Reported only where the rent allowance is enforced, so the 2-hop journal summary keeps its shape.
+      ...(enforceDrop && newPayerTokenRentLamports > 0n ? { payerTokenRentLamports: newPayerTokenRentLamports.toString() } : {}),
+    };
+    if (plan?.payerTokenRentLamports !== undefined && plan?.payerTokenRentLamports !== null) {
+      let planRent;
+      try {
+        planRent = big(plan.payerTokenRentLamports, "plan.payerTokenRentLamports");
+      } catch {
+        return { ok: false, reason: "PLAN_RENT_INVALID", summary, nonWsolResiduals };
+      }
+      // The on-chain floor was priced with `planRent`; more rent than that would land below the profit floor.
+      if (newPayerTokenRentLamports > planRent) {
+        return { ok: false, reason: `PAYER_TOKEN_RENT_ABOVE_PLAN (${newPayerTokenRentLamports} > ${planRent})`, summary, nonWsolResiduals };
+      }
+    }
+    if (enforceDrop) {
       const tip = signed?.analysis?.tipLamports;
       if (typeof tip !== "bigint") return { ok: false, reason: "GUARD_TIP_MISSING", summary, nonWsolResiduals };
       const payerSolDrop = pre[iPayer].lamports - post[iPayer].lamports;
@@ -469,6 +545,9 @@ export function flashArbNetBalanceGuard({
       if (wsolDelta < floor) {
         return { ok: false, reason: `WSOL_BELOW_MIN_PROFIT (${wsolDelta} < ${floor})`, summary, nonWsolResiduals };
       }
+    }
+    if (gasFloor !== null && post[iPayer].lamports < gasFloor) {
+      return { ok: false, reason: `PAYER_BELOW_GAS_FLOOR (${post[iPayer].lamports} < ${gasFloor})`, summary, nonWsolResiduals };
     }
     if (net < floor) return { ok: false, reason: `NET_BELOW_MIN_PROFIT (${net} < ${floor})`, summary, nonWsolResiduals };
     return { ok: true, reason: "OK", summary, nonWsolResiduals };
@@ -650,8 +729,10 @@ export function calibrateFlashArbTipLamports({
 
 /**
  * Minimum WSOL the final swap must return: borrow + ceil(borrow * flashFeeBps / 10,000) + tip + 5,000 + ceil(cu *
- * price / 1e6) + minProfit, exact integers. `{ ok: false, reason }` when an input is missing or when optional
- * on-chain KLend fee telemetry exceeds configured `SOL_JITO_KLEND_FLASH_FEE_BPS` (`KLEND_FLASH_FEE_EXCEEDS_CONFIG`).
+ * price / 1e6) + payerRentLamports + minProfit, exact integers. `payerRentLamports` is the rent the payer's native SOL
+ * pays into token accounts this transaction creates (0 when they all exist): it is charged against the trade so a
+ * landed bundle never realises less than `minProfitLamports`. `{ ok: false, reason }` when an input is missing or when
+ * optional on-chain KLend fee telemetry exceeds configured `SOL_JITO_KLEND_FLASH_FEE_BPS` (`KLEND_FLASH_FEE_EXCEEDS_CONFIG`).
  */
 export function flashArbRequiredOut({
   borrowLamports,
@@ -662,6 +743,7 @@ export function flashArbRequiredOut({
   computeUnitLimit,
   microLamportsPerCu,
   minProfitLamports,
+  payerRentLamports = 0n,
 }) {
   const feeCheck = verifyKlendFlashFeeBps({ flashFeeBps, expectedFlashFeeBps, onchainFlashLoanFeeSf });
   if (!feeCheck.ok) return feeCheck;
@@ -670,7 +752,8 @@ export function flashArbRequiredOut({
     const borrow = big(borrowLamports, "borrowLamports", { min: 1n });
     const fee = BASE_SIGNATURE_FEE_LAMPORTS + (big(computeUnitLimit, "computeUnitLimit") * big(microLamportsPerCu, "microLamportsPerCu") + 999_999n) / 1_000_000n;
     const flashFee = (borrow * bps + 9_999n) / 10_000n;
-    return { ok: true, lamports: borrow + flashFee + big(tipLamports, "tipLamports") + fee + big(minProfitLamports, "minProfitLamports", { min: 1n }) };
+    const rent = big(payerRentLamports ?? 0n, "payerRentLamports");
+    return { ok: true, lamports: borrow + flashFee + big(tipLamports, "tipLamports") + fee + rent + big(minProfitLamports, "minProfitLamports", { min: 1n }) };
   } catch (err) {
     return { ok: false, reason: `PROFIT_FLOOR_UNCOMPUTABLE: ${errText(err, 80)}` };
   }
@@ -688,10 +771,18 @@ function candidateId(c) {
   return String(c?.obligationId ?? c?.opportunityId ?? c?.routeId ?? "").slice(0, 96);
 }
 
+/** Mints a live 3-hop cycle may touch: exactly the producer's `TRIANGULAR_TOKEN_MINTS` (single source of truth). */
+const TRIANGULAR_ALLOWED_MINTS = Object.freeze(new Set(Object.values(TRIANGULAR_TOKEN_MINTS)));
+
 function resolveTriangularMint(symbolOrMint, explicitMint = null) {
   if (isDriftOrDsol(symbolOrMint) || isDriftOrDsol(explicitMint)) {
     return { ok: false, code: "BLOCKED_PROTOCOL_DRIFT", detail: "Drift / dSOL blocked (Hard Line 5)" };
   }
+  const notAllowlisted = (m) => ({
+    ok: false,
+    code: "TRIANGULAR_MINT_NOT_ALLOWLISTED",
+    detail: `mint ${String(m).slice(0, 12)} is not in TRIANGULAR_TOKEN_MINTS`,
+  });
   const hasExplicit = explicitMint !== undefined && explicitMint !== null && String(explicitMint).trim() !== "";
   if (hasExplicit) {
     const m = String(explicitMint).trim();
@@ -702,11 +793,11 @@ function resolveTriangularMint(symbolOrMint, explicitMint = null) {
         return { ok: false, code: "TRIANGULAR_MINT_MISMATCH", detail: `token ${sym} does not match mint` };
       }
     }
-    return { ok: true, mint: m };
+    return TRIANGULAR_ALLOWED_MINTS.has(m) ? { ok: true, mint: m } : notAllowlisted(m);
   }
   const s = String(symbolOrMint ?? "").trim();
   if (Object.hasOwn(TRIANGULAR_TOKEN_MINTS, s)) return { ok: true, mint: TRIANGULAR_TOKEN_MINTS[s] };
-  if (isValidPubkey(s)) return { ok: true, mint: s };
+  if (isValidPubkey(s)) return TRIANGULAR_ALLOWED_MINTS.has(s) ? { ok: true, mint: s } : notAllowlisted(s);
   return { ok: false, code: "TRIANGULAR_MINT_INVALID", detail: `unknown triangular token ${s.slice(0, 24)}` };
 }
 
@@ -880,6 +971,8 @@ export function validateTriangularOpportunity(opportunity, { currentSlot = null,
   } catch (err) {
     return fail("HEAD_SLOT_UNAVAILABLE", errText(err, 120));
   }
+  // The newest slot any input of this plan was observed at: every later read / simulation must have reached it.
+  let minContextSlot = legs.reduce((acc, l) => maxBig(acc, l.slot), 0n);
   if (opportunity.producer?.snapshotSlot !== undefined && opportunity.producer?.snapshotSlot !== null) {
     let snapSlot;
     try {
@@ -889,6 +982,7 @@ export function validateTriangularOpportunity(opportunity, { currentSlot = null,
     }
     const fSnap = checkSlotFreshness({ dataSlot: snapSlot, currentSlot: head, maxSlotLag: lag, label: "snapshotSlot" });
     if (!fSnap.ok) return fail(fSnap.reason, fSnap.detail);
+    minContextSlot = maxBig(minContextSlot, snapSlot);
   }
   for (let i = 0; i < 3; i += 1) {
     const fLeg = checkSlotFreshness({ dataSlot: legs[i].slot, currentSlot: head, maxSlotLag: lag, label: `leg[${i}].slot` });
@@ -903,6 +997,7 @@ export function validateTriangularOpportunity(opportunity, { currentSlot = null,
     legs,
     computeUnits,
     currentSlot: head,
+    minContextSlot,
     tokens: Array.isArray(opportunity.tokens) ? [...opportunity.tokens] : ["WSOL", legs[0].tokenOut, legs[1].tokenOut, "WSOL"],
   };
 }
@@ -943,6 +1038,165 @@ function normalizeKlendWsolAccounts(klendWsol, payer) {
   };
 }
 
+const SPL_MINT_BYTES = 82;
+const MAX_TRIANGULAR_PAYER_RENT_LAMPORTS = 3n * TOKEN_ACCOUNT_RENT_EXEMPT_LAMPORTS;
+
+/**
+ * Pure pre-trade plan of the payer's WSOL / mintA / mintB token accounts for a 3-hop cycle (P1-2, P2-1).
+ * `snapshots` = [wsolAta, ataA, ataB, mintAAccount, mintBAccount] from ONE `getMultipleAccounts` call (null = missing).
+ *   - each intermediate mint must exist, be owned by the classic SPL Token program and be initialized (a Token-2022
+ *     mint, e.g. one charging a transfer fee, is refused: the route credits full minimum-outs and creates classic ATAs);
+ *   - each token account is either an initialized classic account of that mint owned by the payer (rent 0), or not
+ *     initialized yet (missing, or system-owned with dust), in which case the idempotent create debits the payer
+ *     `rent-exempt minimum - lamports already there`. Any other state refuses.
+ * Returns `{ payer, mintA, mintB, contextSlot, accounts, rentPayableLamports }`.
+ */
+export function planTriangularPayerTokenAccounts({ payer, mintA, mintB, snapshots, contextSlot = null } = {}) {
+  if (!isValidPubkey(payer) || !isValidPubkey(mintA) || !isValidPubkey(mintB)) {
+    throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_INVALID", "payer / mints must be base58 public keys");
+  }
+  if (!Array.isArray(snapshots) || snapshots.length !== 5) {
+    throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_INVALID", "expected 5 account snapshots [wsolAta, ataA, ataB, mintA, mintB]");
+  }
+  const mints = [WSOL_MINT, mintA, mintB];
+  for (const [i, mint] of [mintA, mintB].entries()) {
+    const m = snapshots[3 + i];
+    if (!m) throw new LiveExecutionRefusal("TRIANGULAR_MINT_ACCOUNT_MISSING", `mint ${mint.slice(0, 12)} not found on chain`);
+    if (m.owner !== SPL_TOKEN_PROGRAM_ID) {
+      throw new LiveExecutionRefusal("TRIANGULAR_MINT_NOT_CLASSIC_SPL", `mint ${mint.slice(0, 12)} is owned by ${String(m.owner).slice(0, 12)}, not SPL Token`);
+    }
+    if (m.data.length !== SPL_MINT_BYTES || m.data[45] !== 1) {
+      throw new LiveExecutionRefusal("TRIANGULAR_MINT_INVALID", `mint ${mint.slice(0, 12)} is not an initialized classic SPL mint`);
+    }
+  }
+  let rentPayableLamports = 0n;
+  const accounts = mints.map((mint, i) => {
+    const address = getAssociatedTokenAddress({ owner: payer, mint });
+    const snap = snapshots[i];
+    if (isUninitializedAccount(snap)) {
+      const preLamports = snap ? snap.lamports : 0n;
+      const rent = tokenAccountRentShortfall(preLamports);
+      rentPayableLamports += rent;
+      return { mint, address, exists: false, preLamports, rentPayableLamports: rent };
+    }
+    const ok =
+      snap.owner === SPL_TOKEN_PROGRAM_ID &&
+      snap.data.length === TOKEN_ACCOUNT_BYTES &&
+      base58Encode(snap.data.subarray(0, 32)) === mint &&
+      base58Encode(snap.data.subarray(32, 64)) === payer &&
+      snap.data[108] === 1;
+    if (!ok) {
+      throw new LiveExecutionRefusal("PAYER_TOKEN_ACCOUNT_UNEXPECTED", `token account ${address.slice(0, 12)} is not the payer's initialized classic SPL account`);
+    }
+    return { mint, address, exists: true, preLamports: snap.lamports, rentPayableLamports: 0n };
+  });
+  return {
+    payer,
+    mintA,
+    mintB,
+    contextSlot: contextSlot === null || contextSlot === undefined ? null : big(contextSlot, "contextSlot"),
+    accounts,
+    rentPayableLamports,
+  };
+}
+
+/**
+ * Reads the payer's three token accounts and the two intermediate mints in ONE `getMultipleAccounts` call at
+ * `processed`, pinned to `minContextSlot` (the plan slot): the request carries it and an answer from an older slot, or
+ * with no context slot, refuses (P1-3). Returns `planTriangularPayerTokenAccounts(...)`.
+ */
+export async function readTriangularPayerTokenState({ rpc, payer, mintA, mintB, minContextSlot = null } = {}) {
+  if (!rpc || typeof rpc.getMultipleAccounts !== "function") {
+    throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_UNAVAILABLE", "rpc.getMultipleAccounts is required to read the payer token accounts");
+  }
+  const pin = minContextSlot === null || minContextSlot === undefined ? null : big(minContextSlot, "minContextSlot", { min: 1n, max: BigInt(Number.MAX_SAFE_INTEGER) });
+  const keys = [
+    getAssociatedTokenAddress({ owner: payer, mint: WSOL_MINT }),
+    getAssociatedTokenAddress({ owner: payer, mint: mintA }),
+    getAssociatedTokenAddress({ owner: payer, mint: mintB }),
+    mintA,
+    mintB,
+  ];
+  let res;
+  try {
+    res = await rpc.getMultipleAccounts(keys, { encoding: "base64", commitment: "processed", ...(pin !== null ? { minContextSlot: Number(pin) } : {}) });
+  } catch (err) {
+    throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_READ_FAILED", errText(err, 160));
+  }
+  const values = res?.value;
+  if (!Array.isArray(values) || values.length !== keys.length) {
+    throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_READ_FAILED", "getMultipleAccounts returned a malformed value array");
+  }
+  let contextSlot = null;
+  if (res?.context?.slot !== undefined && res?.context?.slot !== null) {
+    try {
+      contextSlot = big(res.context.slot, "context.slot");
+    } catch {
+      throw new LiveExecutionRefusal("PLAN_SLOT_UNVERIFIABLE", "getMultipleAccounts returned an invalid context.slot");
+    }
+  }
+  if (pin !== null) {
+    if (contextSlot === null) throw new LiveExecutionRefusal("PLAN_SLOT_UNVERIFIABLE", "getMultipleAccounts omitted context.slot");
+    if (contextSlot < pin) throw new LiveExecutionRefusal("PLAN_SLOT_NOT_REACHED", `token-account read at slot ${contextSlot} < plan slot ${pin}`);
+  }
+  let snapshots;
+  try {
+    snapshots = values.map((v, i) => decodeAccountSnapshot(v, `payerTokenState[${i}]`));
+  } catch (err) {
+    throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_READ_FAILED", errText(err, 160));
+  }
+  return planTriangularPayerTokenAccounts({ payer, mintA, mintB, snapshots, contextSlot });
+}
+
+/**
+ * RPC view for the live executor that pins the pre-state read and the simulation to a plan's minimum context slot
+ * (P1-3). While a pin is set, `getMultipleAccounts` and `simulateTransaction` carry `minContextSlot >= pin` and an
+ * answer from an older slot (or with no context slot) throws a `LiveExecutionRefusal`. `pinMinContextSlot(slot)`
+ * returns a release function that clears only its own pin. Every other method is the wrapped client's.
+ */
+export function createSlotPinnedRpc(rpc) {
+  let active = null; // { slot }
+  const withPin = (opts, pin) => {
+    const prior = opts?.minContextSlot;
+    const floor = typeof prior === "number" && Number.isSafeInteger(prior) && BigInt(prior) > pin ? BigInt(prior) : pin;
+    return { ...(opts ?? {}), minContextSlot: Number(floor) };
+  };
+  const check = (res, pin, code, what) => {
+    const raw = res?.context?.slot;
+    let slot = null;
+    try {
+      if (raw !== undefined && raw !== null) slot = big(raw, "context.slot");
+    } catch {
+      slot = null;
+    }
+    if (slot === null) throw new LiveExecutionRefusal("PLAN_SLOT_UNVERIFIABLE", `${what} returned no usable context.slot`);
+    if (slot < pin) throw new LiveExecutionRefusal(code, `${what} at slot ${slot} < plan slot ${pin}`);
+    return res;
+  };
+  return {
+    ...rpc,
+    pinMinContextSlot(slot) {
+      const token = { slot: big(slot, "minContextSlot", { min: 1n, max: BigInt(Number.MAX_SAFE_INTEGER) }) };
+      active = token;
+      return () => {
+        if (active === token) active = null;
+      };
+    },
+    pinnedMinContextSlot: () => (active ? active.slot : null),
+    async getMultipleAccounts(pubkeys, opts) {
+      const pin = active?.slot ?? null;
+      if (pin === null) return opts === undefined ? rpc.getMultipleAccounts(pubkeys) : rpc.getMultipleAccounts(pubkeys, opts);
+      const base = opts ?? { encoding: "base64", commitment: "processed" };
+      return check(await rpc.getMultipleAccounts(pubkeys, withPin(base, pin)), pin, "PRESTATE_SLOT_BEHIND_PLAN", "pre-state read");
+    },
+    async simulateTransaction(base64, opts) {
+      const pin = active?.slot ?? null;
+      if (pin === null) return rpc.simulateTransaction(base64, opts);
+      return check(await rpc.simulateTransaction(base64, withPin(opts, pin)), pin, "SIM_SLOT_BEHIND_PLAN", "simulation");
+    },
+  };
+}
+
 function estimateTriangularGrossBeforeTip(opportunity, txFeeLamports) {
   if (opportunity?.grossProfitBeforeTipLamports !== undefined && opportunity?.grossProfitBeforeTipLamports !== null) {
     return signedBig(opportunity.grossProfitBeforeTipLamports, "grossProfitBeforeTipLamports");
@@ -968,6 +1222,12 @@ function estimateTriangularGrossBeforeTip(opportunity, txFeeLamports) {
  * or verified injected `legBuilders`), calibrates the Jito tip with `calibrateFlashArbTipLamports`, floors leg 3 on chain
  * (R-219), wraps inside `kaminoFlashBorrowIx` ... `kaminoFlashRepayIx(borrowInstructionIndex)` + `jitoTipIx`, verifies
  * Hard Line 5, `validateAtomicLayout`, `assertFlashArbProfitFloor`, and Solana v0 MTU wire size (<= 1,232 bytes).
+ *
+ * Mints come only from `TRIANGULAR_TOKEN_MINTS` and must be classic SPL mints on chain. `payerTokenState` (from
+ * `readTriangularPayerTokenState`, else read here through `rpc` pinned to the plan slot) says which of the payer's three
+ * token accounts exist: the rent the idempotent creates will debit is charged in the tip calibration and in the
+ * on-chain minimum-out. Jupiter legs may not reuse a pool across legs. The result carries `minContextSlot` and
+ * `payerTokenRentLamports` for the simulation guard.
  */
 export async function buildTriangularFlashArbInstructions({
   opportunity,
@@ -982,6 +1242,7 @@ export async function buildTriangularFlashArbInstructions({
   cfg = {},
   recentBlockhash = null,
   addressLookupTables = null,
+  payerTokenState = null,
 } = {}) {
   if (isDriftOrDsol(payer)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL payer");
   if (!isValidPubkey(payer)) throw new LiveExecutionRefusal("PAYER_INVALID", "payer must be a valid base58 public key");
@@ -1065,6 +1326,30 @@ export async function buildTriangularFlashArbInstructions({
   const txFeeLamports = BASE_SIGNATURE_FEE_LAMPORTS + (cuLimit * cuPrice + 999_999n) / 1_000_000n;
   const flashFeeLamports = (v.borrowLamports * feeCheck.configuredFlashFeeBps + 9_999n) / 10_000n;
 
+  // P1-2 / P2-1: which payer token accounts exist, and are both intermediate mints classic SPL? The rent the three
+  // idempotent creates will debit from the payer is a cost of this trade (never guessed: no state, no plan).
+  const tokenState =
+    payerTokenState ?? (await readTriangularPayerTokenState({ rpc, payer, mintA: v.mintA, mintB: v.mintB, minContextSlot: v.minContextSlot }));
+  if (
+    !tokenState ||
+    typeof tokenState !== "object" ||
+    tokenState.payer !== payer ||
+    tokenState.mintA !== v.mintA ||
+    tokenState.mintB !== v.mintB ||
+    typeof tokenState.rentPayableLamports !== "bigint" ||
+    tokenState.rentPayableLamports < 0n ||
+    tokenState.rentPayableLamports > MAX_TRIANGULAR_PAYER_RENT_LAMPORTS
+  ) {
+    throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_INVALID", "payer token-account state does not match this plan");
+  }
+  if (typeof tokenState.contextSlot !== "bigint") {
+    throw new LiveExecutionRefusal("PLAN_SLOT_UNVERIFIABLE", "payer token-account state carries no context slot");
+  }
+  if (tokenState.contextSlot < v.minContextSlot) {
+    throw new LiveExecutionRefusal("PLAN_SLOT_NOT_REACHED", `token-account state at slot ${tokenState.contextSlot} < plan slot ${v.minContextSlot}`);
+  }
+  const payerRentLamports = tokenState.rentPayableLamports;
+
   const calibrateTip = (grossBeforeTip) => {
     if (cfg.fixedTipLamports !== undefined && cfg.fixedTipLamports !== null) {
       const fixed = big(cfg.fixedTipLamports, "fixedTipLamports", { min: DEFAULT_STATIC_MIN_TIP_LAMPORTS });
@@ -1110,6 +1395,7 @@ export async function buildTriangularFlashArbInstructions({
       computeUnitLimit: cuLimit,
       microLamportsPerCu: cuPrice,
       minProfitLamports,
+      payerRentLamports,
     });
     if (!floorRes.ok) {
       const code =
@@ -1119,6 +1405,23 @@ export async function buildTriangularFlashArbInstructions({
       throw new LiveExecutionRefusal(code, floorRes.detail ?? floorRes.reason);
     }
     return floorRes.lamports;
+  };
+
+  // P2-2: the validator's SAME_POOL_SELF_LOOP invariant, applied to the pools Jupiter actually routes through.
+  const quotedPoolLeg = new Map();
+  const assertDistinctQuotedPools = (q, legIdx) => {
+    const own = new Set();
+    for (const step of q.quoteResponse.routePlan) {
+      const key = step?.swapInfo?.ammKey;
+      if (typeof key !== "string" || !key) throw new LiveExecutionRefusal("QUOTE_MALFORMED", `leg[${legIdx}] routePlan step has no ammKey`);
+      own.add(key);
+    }
+    for (const key of own) {
+      if (quotedPoolLeg.has(key)) {
+        throw new LiveExecutionRefusal("SAME_POOL_SELF_LOOP", `leg[${legIdx}] reuses pool ${key.slice(0, 12)} of leg[${quotedPoolLeg.get(key)}]`);
+      }
+    }
+    for (const key of own) quotedPoolLeg.set(key, legIdx);
   };
 
   const assertCleanQuote = (q, expInMint, expOutMint, expInAmt, legIdx) => {
@@ -1135,11 +1438,15 @@ export async function buildTriangularFlashArbInstructions({
     if (big(q.inAmount, `leg[${legIdx}].inAmount`, { min: 1n }) !== expInAmt) {
       throw new LiveExecutionRefusal("QUOTE_MISMATCH", `leg[${legIdx}] inAmount differs from chained amount`);
     }
-    for (const step of Array.isArray(qr.routePlan) ? qr.routePlan : []) {
+    if (!Array.isArray(qr.routePlan) || qr.routePlan.length === 0) {
+      throw new LiveExecutionRefusal("QUOTE_MALFORMED", `leg[${legIdx}] routePlan missing`);
+    }
+    for (const step of qr.routePlan) {
       for (const f of [step?.swapInfo?.ammKey, step?.swapInfo?.label, step?.swapInfo?.inputMint, step?.swapInfo?.outputMint]) {
         if (isDriftOrDsol(f)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL in leg[${legIdx}] routePlan`);
       }
     }
+    assertDistinctQuotedPools(q, legIdx);
   };
 
   const safeChainedMinOut = (q, legIdx) => {
@@ -1164,7 +1471,7 @@ export async function buildTriangularFlashArbInstructions({
     const builders = typeof legBuilders === "function" ? [legBuilders, legBuilders, legBuilders] : legBuilders;
     const estGross = estimateTriangularGrossBeforeTip(opportunity, txFeeLamports);
     if (estGross === null) throw new LiveExecutionRefusal("PROFIT_FLOOR_UNCOMPUTABLE", "triangular opportunity missing profit estimate");
-    tipCalibration = calibrateTip(estGross);
+    tipCalibration = calibrateTip(estGross - payerRentLamports);
     tipLamports = tipCalibration.tipLamports;
     requiredOutLamports = computeRequiredOut(tipLamports);
     let chainedIn = v.borrowLamports;
@@ -1269,7 +1576,7 @@ export async function buildTriangularFlashArbInstructions({
     });
     assertCleanQuote(q3Raw, v.mintB, WSOL_MINT, leg2Chained, 2);
 
-    const liveGrossBeforeTip = q3Raw.outAmount - v.borrowLamports - flashFeeLamports - txFeeLamports;
+    const liveGrossBeforeTip = q3Raw.outAmount - v.borrowLamports - flashFeeLamports - txFeeLamports - payerRentLamports;
     tipCalibration = calibrateTip(liveGrossBeforeTip);
     tipLamports = tipCalibration.tipLamports;
     requiredOutLamports = computeRequiredOut(tipLamports);
@@ -1277,11 +1584,11 @@ export async function buildTriangularFlashArbInstructions({
 
     // Every leg uses `useSharedAccounts: false` so `checkJupiterV6SwapInstruction` proves byte-exact amounts on all 3 legs.
     const legQuotes = [q1, q2, q3];
-    const builtLegs = [
-      await jup.swapInstructions({ quote: q1, userPublicKey: payer, wrapAndUnwrapSol: false, useSharedAccounts: false }),
-      await jup.swapInstructions({ quote: q2, userPublicKey: payer, wrapAndUnwrapSol: false, useSharedAccounts: false }),
-      await jup.swapInstructions({ quote: q3, userPublicKey: payer, wrapAndUnwrapSol: false, useSharedAccounts: false }),
-    ];
+    // The three quotes are final here, so the three /swap-instructions calls go out together (one round trip of
+    // latency instead of three). Each response is still verified leg by leg below; any failure refuses the plan.
+    const builtLegs = await Promise.all(
+      legQuotes.map((quote) => jup.swapInstructions({ quote, userPublicKey: payer, wrapAndUnwrapSol: false, useSharedAccounts: false })),
+    );
     for (let i = 0; i < 3; i += 1) {
       const ixObj = builtLegs[i];
       const q = legQuotes[i];
@@ -1435,6 +1742,9 @@ export async function buildTriangularFlashArbInstructions({
     serializedBytes,
     borrowInstructionIndex,
     repayInstructionIndex,
+    minContextSlot: v.minContextSlot,
+    payerTokenRentLamports: payerRentLamports,
+    payerTokenAccounts: tokenState.accounts,
     mints: v.mints,
     profitFloor,
     legs: legDetails,
@@ -1521,12 +1831,18 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
       tipLamports,
       txFeeLamports,
       tipCalibration,
-      async build({ payer, tipAccount, recentBlockhash }) {
+      minContextSlot: v.minContextSlot,
+      /** Reads which payer token accounts exist (pinned to the plan slot) so the gas check and the floor carry the rent. */
+      async prepare({ payer }) {
+        return readTriangularPayerTokenState({ rpc, payer, mintA: v.mintA, mintB: v.mintB, minContextSlot: v.minContextSlot });
+      },
+      async build({ payer, tipAccount, recentBlockhash, payerTokenState = null }) {
         return buildTriangularFlashArbInstructions({
           opportunity: candidate,
           payer,
           tipAccount,
           recentBlockhash,
+          payerTokenState,
           rpc,
           jupiterClient: jupiter,
           legBuilders: cfg.triangularLegBuilders ?? null,
@@ -2384,6 +2700,25 @@ export function armedBlockEngineUrls(env) {
   });
 }
 
+/** `plan.prepare()` refusals that mean the RPC itself is failing or lagging (they stop the cycle, not just one candidate). */
+const PLAN_PREPARE_RPC_CODES = Object.freeze(
+  new Set(["PAYER_TOKEN_STATE_READ_FAILED", "PAYER_TOKEN_STATE_UNAVAILABLE", "PLAN_SLOT_NOT_REACHED", "PLAN_SLOT_UNVERIFIABLE"]),
+);
+
+/**
+ * Total order for live candidates: exact bigint `netProfitLamports` descending, then id ascending. A candidate without a
+ * valid bigint net profit sorts after every candidate that has one (it can never outrank a priced opportunity).
+ */
+export function compareLiveCandidates(a, b) {
+  const na = typeof a?.netProfitLamports === "bigint" ? a.netProfitLamports : null;
+  const nb = typeof b?.netProfitLamports === "bigint" ? b.netProfitLamports : null;
+  if ((na === null) !== (nb === null)) return na === null ? 1 : -1;
+  if (na !== null && na !== nb) return nb > na ? 1 : -1;
+  const ia = candidateId(a);
+  const ib = candidateId(b);
+  return ia < ib ? -1 : ia > ib ? 1 : 0;
+}
+
 /**
  * Builds the armed runtime or throws `LiveExecutionRefusal("ARMED_PREFLIGHT_REFUSED")` with `.problems`. Order: URLs ->
  * key -> signer lock -> clients -> journal -> network preflight. Every failure after the lock releases it.
@@ -2566,11 +2901,13 @@ export async function createSolLiveRuntime({
       }
     }
 
+    // P1-3: the executor reads pre-state and simulates through a view that can be pinned to a plan's slot.
+    const executorRpc = createSlotPinnedRpc(rpc);
     const executor = createLiveBundleExecutor({
       armed: true,
       signer,
       signerLock: lock,
-      rpc,
+      rpc: executorRpc,
       blockEngine,
       journal,
       haltPaths: halts,
@@ -2659,14 +2996,7 @@ export async function createSolLiveRuntime({
             }
             return c?.executable === true;
           })
-          .sort((a, b) => {
-            if (a.netProfitLamports !== b.netProfitLamports) {
-              return b.netProfitLamports > a.netProfitLamports ? 1 : -1;
-            }
-            const ia = candidateId(a);
-            const ib = candidateId(b);
-            return ia < ib ? -1 : ia > ib ? 1 : 0;
-          });
+          .sort(compareLiveCandidates);
         let submitted = 0;
         for (const cand of ranked) {
           if (submitted >= maxPerCycle) break;
@@ -2697,14 +3027,41 @@ export async function createSolLiveRuntime({
             results.push({ id: candidateId(cand), kind: cand?.kind ?? null, status: "SKIPPED", reason: plan.reason });
             continue;
           }
+          // P1-2: read which payer token accounts exist BEFORE the gas check, so `requiredLamports` and the on-chain
+          // floor both carry the rent this transaction will really pay. The same state is handed to build().
+          let payerTokenState = null;
+          if (typeof plan.prepare === "function") {
+            try {
+              payerTokenState = await plan.prepare({ payer: signer.publicKey });
+            } catch (err) {
+              const code = err instanceof LiveExecutionRefusal ? err.code : "PAYER_TOKEN_STATE_READ_FAILED";
+              // A failed / lagging RPC is global ("prestate" stops the top-K walk); a bad mint or account is this candidate's.
+              const rpcWide = PLAN_PREPARE_RPC_CODES.has(code);
+              results.push({
+                id: candidateId(cand),
+                kind: cand?.kind ?? null,
+                status: "REFUSED",
+                stage: rpcWide ? "prestate" : "build",
+                reason: (err instanceof LiveExecutionRefusal ? errText(err?.message ?? code, 200) : `${code}: ${errText(err, 120)}`).slice(0, 200),
+                txSignature: null,
+              });
+              if (rpcWide) break;
+              continue;
+            }
+          }
           submitted += 1;
           const wsolAta = payerWsolAta;
           // The executor reads simAddresses after build(): every writable account of the plan is watched (the guard
           // refuses with GUARD_WRITABLE_UNWATCHED if one is ever missing, so this fails closed).
           const watch = [wsolAta];
+          let releasePin = null;
           const build = async (ctx) => {
-            const built = await plan.build(ctx);
+            const built = await plan.build(payerTokenState ? { ...ctx, payerTokenState } : ctx);
             for (const k of writableAccountsOf(built.instructions)) if (k !== signer.publicKey && !watch.includes(k)) watch.push(k);
+            // P1-3: from here the executor's pre-state read and simulation must have reached the plan's slot.
+            if (built.minContextSlot !== undefined && built.minContextSlot !== null) {
+              releasePin = executorRpc.pinMinContextSlot(built.minContextSlot);
+            }
             return built;
           };
           const candLabels = [
@@ -2715,21 +3072,28 @@ export async function createSolLiveRuntime({
             ...(isTriangular && Array.isArray(cand.tokens) ? cand.tokens : []),
             ...(isTriangular && Array.isArray(cand.route) ? cand.route.map((l) => l?.venue) : []),
           ].filter(Boolean);
-          const res = await executor.submit({
-            intentKey: plan.intentKey,
-            layout: "flash_arb",
-            buildInstructions: build,
-            simAddresses: watch,
-            guard: flashArbNetBalanceGuard({
-              payer: signer.publicKey,
-              wsolAta,
-              minProfitLamports: jitoConfig.minProfitLamports ?? 50_000n,
-              ...(isTriangular ? { enforcePayerSolDrop: true } : {}),
-            }),
-            requiredLamports: plan.tipLamports + (plan.txFeeLamports ?? BASE_SIGNATURE_FEE_LAMPORTS),
-            labels: candLabels,
-            meta: { bot: "sol_jito_bot", kind: cand.kind, id: candidateId(cand), source: plan.source },
-          });
+          let res;
+          try {
+            res = await executor.submit({
+              intentKey: plan.intentKey,
+              layout: "flash_arb",
+              buildInstructions: build,
+              simAddresses: watch,
+              guard: flashArbNetBalanceGuard({
+                payer: signer.publicKey,
+                wsolAta,
+                minProfitLamports: jitoConfig.minProfitLamports ?? 50_000n,
+                ...(isTriangular ? { enforcePayerSolDrop: true, gasFloorLamports: gas.floorLamports } : {}),
+              }),
+              // Native SOL this bundle takes from the payer: tip + fee + token-account rent (0 when the accounts exist).
+              requiredLamports:
+                plan.tipLamports + (plan.txFeeLamports ?? BASE_SIGNATURE_FEE_LAMPORTS) + (payerTokenState?.rentPayableLamports ?? 0n),
+              labels: candLabels,
+              meta: { bot: "sol_jito_bot", kind: cand.kind, id: candidateId(cand), source: plan.source },
+            });
+          } finally {
+            if (releasePin) releasePin();
+          }
           results.push({
             id: candidateId(cand),
             kind: cand?.kind ?? null,

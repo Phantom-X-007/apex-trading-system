@@ -14,6 +14,8 @@
 //      intermediate token balance drain; v0 wire size > 1232 bytes; CU > 1,400,000; ambiguous SOL_JITO_LIVE_TRIANGULAR=yes
 //      exiting 2 before any I/O; direct DEX legBuilders path.
 //   5. Real wall-clock latency check: local 3-hop build + sign + verify completes in < 50 ms.
+// Fixtures are chain-accurate (a WSOL account holds rent + amount in lamports; both mints exist on chain). The PR #729
+// review findings (rent, slot pin, mint allowlist, size cap, pool reuse, ranking) live in w68_sol_3hop_review_fixes.test.mjs.
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -215,12 +217,30 @@ function whaleSnapshot({
   };
 }
 
+const RENT = X.TOKEN_ACCOUNT_RENT_EXEMPT_LAMPORTS;
+// A native WSOL token account holds its rent-exempt reserve PLUS its token amount in lamports; other mints hold rent only.
 const tokenAcct = (mint, amount, owner = PAYER) => ({
-  lamports: 2_039_280n,
+  lamports: mint === S.WSOL_MINT ? RENT + BigInt(amount) : RENT,
   owner: S.SPL_TOKEN_PROGRAM_ID,
   data: tokenAccountData({ mint, owner, amount }),
 });
-const amountOf = (acct) => (acct ? acct.data.readBigUInt64LE(64) : 0n);
+const isTokenAcct = (acct) => Boolean(acct && acct.owner === S.SPL_TOKEN_PROGRAM_ID && acct.data.length === 165);
+const amountOf = (acct) => (isTokenAcct(acct) ? acct.data.readBigUInt64LE(64) : 0n);
+/** Initialized classic SPL mint account (82 bytes, is_initialized at offset 45). */
+const mintAcct = (owner = S.SPL_TOKEN_PROGRAM_ID) => {
+  const data = Buffer.alloc(82);
+  data[44] = 9;
+  data[45] = 1;
+  return { lamports: 1_461_600n, owner, data };
+};
+/** Payer token-account plan for direct builder calls: all three accounts exist (no rent payable), read at HEAD. */
+const TOKEN_STATE_EXISTING = X.planTriangularPayerTokenAccounts({
+  payer: PAYER,
+  mintA: JITOSOL_MINT,
+  mintB: MSOL_MINT,
+  snapshots: [tokenAcct(S.WSOL_MINT, 0n), tokenAcct(JITOSOL_MINT, 100_000n), tokenAcct(MSOL_MINT, 100_000n), mintAcct(), mintAcct()],
+  contextSlot: HEAD,
+});
 
 function klendConfig() {
   return {
@@ -393,6 +413,7 @@ function makeMainnet({
   simJitoDrain = 0n,
   onSendBundle = null,
   altAddresses = ALT_ADDRESSES,
+  existingAtas = true,
 } = {}) {
   const net = createFakeSolanaNetwork({
     slot: HEAD,
@@ -416,8 +437,14 @@ function makeMainnet({
       const finalQuote = legQuotes.at(-1);
       const wsolGain = simWsolProfitOverride !== null ? simWsolProfitOverride : BigInt(finalQuote.outAmount) - borrow - flashFee;
 
+      // The idempotent creates debit the payer the rent shortfall of every watched token account not initialized yet.
+      let rentPaid = 0n;
+      for (const ata of [WSOL_ATA, JITO_ATA, MSOL_ATA]) {
+        if (!ctx.pre.has(ata) || isTokenAcct(ctx.pre.get(ata))) continue;
+        rentPaid += RENT - (ctx.pre.get(ata)?.lamports ?? 0n);
+      }
       const post = new Map(ctx.pre);
-      post.set(PAYER, { ...ctx.pre.get(PAYER), lamports: ctx.pre.get(PAYER).lamports - tipPaid - txFee - simExtraPayerDrop });
+      post.set(PAYER, { ...ctx.pre.get(PAYER), lamports: ctx.pre.get(PAYER).lamports - tipPaid - txFee - rentPaid - simExtraPayerDrop });
       post.set(WSOL_ATA, tokenAcct(S.WSOL_MINT, amountOf(ctx.pre.get(WSOL_ATA)) + wsolGain));
       if (ctx.pre.has(JITO_ATA) && legQuotes.length >= 2) {
         const preJito = amountOf(ctx.pre.get(JITO_ATA));
@@ -433,9 +460,13 @@ function makeMainnet({
     },
   });
   net.setAccount(PAYER, { lamports: payerLamports });
-  net.setAccount(WSOL_ATA, tokenAcct(S.WSOL_MINT, 0n)); // ZERO principal!
-  net.setAccount(JITO_ATA, tokenAcct(JITOSOL_MINT, 100_000n));
-  net.setAccount(MSOL_ATA, tokenAcct(MSOL_MINT, 100_000n));
+  if (existingAtas) {
+    net.setAccount(WSOL_ATA, tokenAcct(S.WSOL_MINT, 0n)); // ZERO principal!
+    net.setAccount(JITO_ATA, tokenAcct(JITOSOL_MINT, 100_000n));
+    net.setAccount(MSOL_ATA, tokenAcct(MSOL_MINT, 100_000n));
+  }
+  net.setAccount(JITOSOL_MINT, mintAcct());
+  net.setAccount(MSOL_MINT, mintAcct());
   net.setAccount(ADDR.altKey, { lamports: 1n, owner: ALT_PROGRAM, data: lookupTableData(altAddresses) });
   return net;
 }
@@ -756,6 +787,7 @@ test("W68 3-hop fail-closed: Drift / dSOL in leg 2, Jupiter quote, ALT, or pre-s
     klendFlashFeeReader: feeReader,
     cfg: { currentSlot: HEAD, maxSlotLag: 10n, flashFeeBps: "1", minProfitLamports: 50_000n },
     addressLookupTables: [{ key: ADDR.altKey, addresses: [...ALT_ADDRESSES] }],
+    payerTokenState: TOKEN_STATE_EXISTING,
   };
 
   // 4a. dSOL in leg 2 (intake): refused BEFORE any Jupiter/RPC call!
@@ -987,6 +1019,7 @@ test("W68 3-hop fail-closed: stale/missing/exceeded KLend fee reader, borrowInst
     klendFlashFeeReader: goodFeeReader,
     cfg: { currentSlot: HEAD, flashFeeBps: "1", minProfitLamports: 50_000n },
     addressLookupTables: cleanAlts,
+    payerTokenState: TOKEN_STATE_EXISTING,
   });
   const tamperedIxs = built.instructions.map((ix, i) => {
     if (i !== built.repayInstructionIndex) return ix;
@@ -1021,6 +1054,7 @@ test("W68 3-hop fail-closed: stale/missing/exceeded KLend fee reader, borrowInst
         klendWsol: klendConfig(),
         klendFlashFeeReader: goodFeeReader,
         cfg: { currentSlot: HEAD, flashFeeBps: "1", minProfitLamports: 50_000n },
+        payerTokenState: TOKEN_STATE_EXISTING,
       }),
     { code: "TX_TOO_LARGE" },
   );
@@ -1118,6 +1152,7 @@ test("W68 3-hop direct DEX legBuilders path: builds verified 3-leg Orca exact-in
     klendFlashFeeReader: feeReader,
     cfg: { currentSlot: HEAD, maxSlotLag: 10n, flashFeeBps: "1", minProfitLamports: 50_000n },
     addressLookupTables: [{ key: ADDR.altKey, addresses: [...ALT_ADDRESSES] }],
+    payerTokenState: TOKEN_STATE_EXISTING,
   });
   assert.ok(built.serializedBytes <= S.SOLANA_MAX_TX_BYTES);
   assert.equal(built.legs.length, 3);
@@ -1157,6 +1192,7 @@ test("W68 3-hop latency: local 3-hop build + Ed25519 sign + verify pipeline comp
     cfg: { currentSlot: HEAD, maxSlotLag: 10n, flashFeeBps: "1", minProfitLamports: 50_000n },
     recentBlockhash: net.state.blockhash,
     addressLookupTables: alts,
+    payerTokenState: TOKEN_STATE_EXISTING,
   });
 
   const t0 = process.hrtime.bigint();
@@ -1170,6 +1206,7 @@ test("W68 3-hop latency: local 3-hop build + Ed25519 sign + verify pipeline comp
     cfg: { currentSlot: HEAD, maxSlotLag: 10n, flashFeeBps: "1", minProfitLamports: 50_000n },
     recentBlockhash: net.state.blockhash,
     addressLookupTables: alts,
+    payerTokenState: TOKEN_STATE_EXISTING,
   });
   const signed = S.buildSignedV0Transaction({
     signer: SIGNER,
