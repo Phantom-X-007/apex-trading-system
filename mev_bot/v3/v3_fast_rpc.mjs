@@ -1,6 +1,6 @@
 /**
  * APEX MEV kit v3.0 — ultra-low-latency transport layer (ADDITIVE: the sealed v2.5 kit and mev_bot/launch_lock.json
- * are untouched and still verify 18/18; v3 imports the sealed modules read-only and never edits them).
+ * are untouched and still verify (the lock seals v3 too since Wave 67); v3 imports the sealed modules read-only and never edits them).
  *
  * What this module fixes from the 2026-12-01 latency audit (each item is unit-tested in test/unit/v3_*.test.mjs):
  *   1. ethers v6 batch stall: every ethers.JsonRpcProvider v3 builds uses FAST_PROVIDER_OPTIONS

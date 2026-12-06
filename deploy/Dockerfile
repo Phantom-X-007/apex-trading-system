@@ -45,7 +45,7 @@ ENV PATH=/opt/node/bin:$PATH
 
 # Stage 3: fleet build. mev_bot's exact lockfile production dependencies (no dev tools; install scripts off, none of its production
 # packages has one), then the pinned-solc compile of ApexAtomicFlashExecutor (the sealed artifact the keeper loads),
-# ApexAtomicFlashExecutorV3 and ApexRedStoneAtomAdapter. The build stops unless mev_bot/launch_lock.json verifies 18/18 sealed files
+# ApexAtomicFlashExecutorV3 and ApexRedStoneAtomAdapter. The build stops unless mev_bot/launch_lock.json verifies 28/28 sealed files
 # plus the compiled bytecode; the lock is only read, never resealed.
 FROM node-runtime AS fleet-build
 
@@ -104,7 +104,7 @@ RUN useradd --uid 1000 --create-home --shell /usr/sbin/nologin apex \
     && chmod -R a+rX /app /usr/local/bin/node
 
 USER apex
-# Build gates run as `apex`, the runtime user, in this very image: the 18 sealed launch files and the compiled bytecode verify (an armed
+# Build gates run as `apex`, the runtime user, in this very image: the 28 sealed launch files and the compiled bytecode verify (an armed
 # keeper re-checks them at start), the native addon loads (no silent fallback to the JS twins), the supervisor finds all eleven entry
 # points, none armed, and (Wave 59) the opt-in tokyo-v3 preset resolves its three v3 entry points in place of the sealed mev_bot, none armed.
 RUN node mev_bot/verify_launch_lock.mjs --require-artifact \

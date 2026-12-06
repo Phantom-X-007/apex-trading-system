@@ -595,7 +595,7 @@ test("preflight reports all seven chains with the CLI default disarmed", () => {
   assert.ok(rows.every((row) => row.mode === "DRY_RUN_MULTICHAIN" && row.verifiedRpcCount === 0));
 });
 
-test("all 18 files are sealed against the unchanged creation bytecode", async () => {
+test("all 28 files are sealed against the unchanged creation bytecode", async () => {
   const { SEALED_BYTECODE_SHA256 } = await chains();
   const { SEALED_FILES, verifyLaunchLock, buildLockManifest } = await import("../../verify_launch_lock.mjs");
   const { executorArtifact } = await import("../helpers.mjs");
@@ -603,9 +603,9 @@ test("all 18 files are sealed against the unchanged creation bytecode", async ()
   assert.equal(compiled.bytecodeSha256, SEALED_BYTECODE_SHA256);
   const lock = buildLockManifest();
   assert.equal(lock.expectedBytecodeSha256, "776128b76448c32277cc9bb3704d949f493cef7c18bbe875264e0c2ee2875642");
-  assert.equal(SEALED_FILES.length, 18);
+  assert.equal(SEALED_FILES.length, 28);
   for (const module of ["chains", "multichain_evm_keeper"]) assert.ok(SEALED_FILES.includes(`mev_bot/${module}.mjs`));
   const checked = verifyLaunchLock({ requireArtifact: true });
   assert.equal(checked.ok, true, checked.errors.join("; "));
-  assert.equal(checked.checkedFiles, 18);
+  assert.equal(checked.checkedFiles, 28);
 });

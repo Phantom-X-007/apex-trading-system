@@ -54,7 +54,7 @@ def _fleet() -> list[dict[str, str]]:
 def _sealed_files() -> list[str]:
     src = (ROOT / "mev_bot" / "verify_launch_lock.mjs").read_text(encoding="utf-8")
     files = re.findall(r'"([^"]+)"', src.split("export const SEALED_FILES = [", 1)[1].split("];", 1)[0])
-    assert len(files) == 18 and "mev_bot/setup_tokyo_vps.sh" in files
+    assert len(files) == 28 and "mev_bot/setup_tokyo_vps.sh" in files
     return files
 
 
@@ -713,13 +713,13 @@ def test_fleet_and_killswitch_units_run_the_supervisor_and_document_multi_host_h
 def test_the_sealed_launch_kit_is_untouched() -> None:
     lock = json.loads((ROOT / "mev_bot" / "launch_lock.json").read_text(encoding="utf-8"))
     sealed = _sealed_files()
-    assert lock["lockedFileCount"] == 18 and sorted(lock["files"]) == sorted(sealed)
+    assert lock["lockedFileCount"] == 28 and sorted(lock["files"]) == sorted(sealed)
     for rel in sealed:                                                              # verify_launch_lock.mjs's own hash: sha256 of the LF-normalised text
         text = (ROOT / rel).read_text(encoding="utf-8").replace("\r\n", "\n")
         assert hashlib.sha256(text.encode("utf-8")).hexdigest() == lock["files"][rel], rel
     if NODE:
         r = subprocess.run([NODE, str(ROOT / "mev_bot" / "verify_launch_lock.mjs")], capture_output=True, text=True, timeout=60)
-        assert r.returncode == 0 and "18/18" in r.stdout, r.stdout + r.stderr
+        assert r.returncode == 0 and "28/28" in r.stdout, r.stdout + r.stderr
 
 
 CHANGED = (

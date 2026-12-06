@@ -42,7 +42,50 @@ export const SEALED_FILES = [
   "mev_bot/package-lock.json",
   "mev_bot/env.example",
   "mev_bot/setup_tokyo_vps.sh",
+  // Wave 67 D3 (audit R-009 / PATH-3 / MEVBOT-4 / MEVBOT-5): every code file of the kit, v3 and Atom included, and the
+  // v3 contract sources the v3 deployer compiles and signs. The rule has no exceptions (UNSEALED_KIT_FILE below).
+  "mev_bot/hardhat.config.cjs",
+  "contracts/ApexAtomicFlashExecutorV3.sol",
+  "contracts/ApexRedStoneAtomAdapter.sol",
+  "mev_bot/v3/atom_oev_solver.mjs",
+  "mev_bot/v3/deploy_v3_and_atom.mjs",
+  "mev_bot/v3/v3_fast_keeper.mjs",
+  "mev_bot/v3/v3_fast_rpc.mjs",
+  "mev_bot/v3/v3_felix_ws_keeper.mjs",
+  "mev_bot/v3/v3_local_sizer.mjs",
+  "mev_bot/v3/verify_v3_seal.mjs",
 ];
+
+/**
+ * Coverage can never silently shrink: a lock (and this list) must seal at least MIN_SEALED_FILES files, and every code
+ * file found in the kit directories must be sealed. Dropping a file from the seal therefore needs this pinned number
+ * changed in the same reviewed diff, and a new unsealed signer module in mev_bot/ fails verification on every host.
+ */
+export const MIN_SEALED_FILES = 28;
+export const KIT_DIRS = Object.freeze(["mev_bot", "mev_bot/v3", "contracts"]);
+const KIT_CODE_EXT = /\.(?:mjs|js|cjs|sol|sh)$/;
+
+/** Kit code files (KIT_DIRS, not recursive: node_modules/, artifacts/ and test/ are outside) that SEALED_FILES omits. */
+export function unsealedKitFiles(root = ROOT, sealed = SEALED_FILES) {
+  const out = [];
+  for (const dir of KIT_DIRS) {
+    let names = [];
+    try {
+      names = fs.readdirSync(path.join(root, dir), { withFileTypes: true }).filter((d) => d.isFile() && KIT_CODE_EXT.test(d.name)).map((d) => d.name);
+    } catch {
+      continue;
+    }
+    for (const n of names) if (!sealed.includes(`${dir}/${n}`)) out.push(`${dir}/${n}`);
+  }
+  return out.sort();
+}
+
+/** The repository-relative path of `p` when it is a file this lock seals (the Atom planner must be one), else null. */
+export function sealedKitPath(p, root = ROOT) {
+  if (typeof p !== "string" || !p.trim()) return null;
+  const rel = path.relative(root, path.resolve(p)).split(path.sep).join("/");
+  return SEALED_FILES.includes(rel) ? rel : null;
+}
 
 /** Every dependency must be an exact version (no ^ ~ * ranges): the lockfile and the sealed bytecode depend on it. */
 export function unpinnedDependencies(pkgPath = path.join(__dirname, "package.json")) {
@@ -112,6 +155,11 @@ export function verifyLaunchLock({ lockPath = LOCK_PATH, requireArtifact = false
   const sealed = new Set(Object.keys(expectedFiles));
   for (const rel of SEALED_FILES) if (!sealed.has(rel)) errors.push(`NOT_SEALED: ${rel}`);
   for (const rel of sealed) if (!SEALED_FILES.includes(rel)) errors.push(`UNKNOWN_SEALED_FILE: ${rel}`);
+  if (manifest.lockedFileCount !== entries.length) errors.push(`LOCKED_FILE_COUNT_MISMATCH: lockedFileCount ${manifest.lockedFileCount} != ${entries.length} files`);
+  if (entries.length < MIN_SEALED_FILES || SEALED_FILES.length < MIN_SEALED_FILES) {
+    errors.push(`COVERAGE_SHRANK: ${Math.min(entries.length, SEALED_FILES.length)} sealed files < the pinned minimum ${MIN_SEALED_FILES}`);
+  }
+  for (const rel of unsealedKitFiles()) errors.push(`UNSEALED_KIT_FILE: ${rel}`);
   if (!manifest.expectedBytecodeSha256) errors.push("NO_BYTECODE_HASH in the manifest");
 
   for (const [rel, expectedHash] of entries) {

@@ -1,6 +1,6 @@
 # MEV kit v3.0: low-latency keeper and multi-RPC broadcaster
 
-v3 is **additive**. It adds four modules next to the sealed v2.5 kit and edits none of the 18 files in `mev_bot/launch_lock.json`. It also leaves `contracts/ApexAtomicFlashExecutor.sol` alone. `node mev_bot/verify_launch_lock.mjs --require-artifact` still reports 18/18, so the v2.5 Day-1 soak runs unchanged.
+v3 is **additive**. It adds four modules next to the sealed v2.5 kit and edits none of the v2.5 modules. Since Wave 67 (held PR, owner approval) `mev_bot/launch_lock.json` seals the v3 modules and the v3 contract sources too (28 files). It also leaves `contracts/ApexAtomicFlashExecutor.sol` alone. `node mev_bot/verify_launch_lock.mjs --require-artifact` reports 28/28, so the v2.5 Day-1 soak runs unchanged.
 
 v3 imports the sealed modules read-only. Every send still goes through the sealed gates: `keeper_engine.maybeExecute` and `felix_cdp_keeper.maybeSend`, plus the sealed `Breaker`.
 
@@ -74,4 +74,4 @@ node mev_bot/v3/v3_felix_ws_keeper.mjs --once
 APEX_HYPEREVM_WS_URL=wss://... node mev_bot/v3/v3_fast_keeper.mjs
 ```
 
-Arming v3, setting the cap, and any reseal that would bring the v3 files under the launch lock all need the owner's explicit approval. Until a reseal, the lock does not cover the v3 files.
+Arming v3, setting the cap, and any reseal that would bring the v3 files under the launch lock all need the owner's explicit approval. The Wave 67 reseal brings the v3 files under the launch lock; the armed Atom solver also refuses a planner module the lock does not seal.

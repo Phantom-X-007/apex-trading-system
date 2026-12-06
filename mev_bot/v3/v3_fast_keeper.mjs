@@ -1,7 +1,7 @@
 /**
  * APEX MEV kit v3.0 — ultra-low-latency HyperEVM (chain 999) keeper. ADDITIVE: it wraps the sealed v2.5 engine
- * (keeper_engine.mjs createKeeper, its Breaker, gates and send path) without editing any of the 18 sealed files, so
- * `node mev_bot/verify_launch_lock.mjs --require-artifact` stays 18/18 and the v2.5 soak runs unchanged beside it.
+ * (keeper_engine.mjs createKeeper, its Breaker, gates and send path) without editing the v2.5 modules, so
+ * `node mev_bot/verify_launch_lock.mjs --require-artifact` still verifies (28/28 since Wave 67: the lock now seals v3 too) and the v2.5 soak runs unchanged beside it.
  *
  * Ships DISARMED. It signs only when APEX_MEV_V3_LIVE_ARMED=1 AND APEX_MEV_LIVE_ARMED=1 (either alone: DRY_RUN), the
  * launch lock is intact, every RPC URL is https:// (or loopback http://) and the WS URL wss:// (or loopback ws://),
