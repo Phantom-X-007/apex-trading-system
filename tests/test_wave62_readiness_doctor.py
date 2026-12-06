@@ -246,8 +246,8 @@ W62_MUTATIONS = [
      "_RECOVERABLE = frozenset({VENUE_UNREADABLE, PENDING_UNRESOLVED, FOREIGN_ORDER})"),
     ("w62_carry_pending_isolation", "apex/carry_exec/engine.py", " or max(p.spot, -p.perp) <= 0 or c in frozen:",
      " or max(p.spot, -p.perp) <= 0:"),
-    ("w62_telegram_mainnet_kill", "apex/ops/telegram_kill_bridge.py", '"HL mainnet loop": "state/mainnet/HALT"',
-     '"HL mainnet loop": "state/paper/HALT"'),
+    ("w62_telegram_mainnet_kill", "apex/live/mainnet.py", "return _flag_present(HALT) or _flag_present(GLOBAL_HALT)",
+     "return _flag_present(HALT)"),
     ("w62_netfix_no_override", "apex/netfix.py", 'FILTERED = ("binance.com",',
      'OVERRIDE = os.environ.get("APEX_NETFIX_UNBLOCK")\nFILTERED = ("binance.com",'),
     ("w62_o4_gate_seal", "apex/live/order_gate.py", "    _verify_alert_seal(alert)\n", "\n"),
@@ -262,6 +262,45 @@ def test_w62_safety_check_fails_on_regression(repo: Path, check_id: str, rel: st
     chk = _checks(rep)[check_id]
     assert chk["status"] == DOC.STATUS_FAIL, chk["detail"]
     assert chk["hard"] is True and rep["overall_verdict"] == DOC.VERDICT_BLOCKED
+
+
+# W66: the phone kill check follows the module the deploy files start (the bot, not the undeployed bridge)
+PHONE_KILL_MUTATIONS = [
+    ("mainnet_global_path", "apex/live/mainnet.py", 'GLOBAL_HALT = Path("state/paper/GLOBAL_HALT")',
+     'GLOBAL_HALT = Path("state/paper/GLOBAL_HALT_OFF")', "GLOBAL_HALT_not_state/paper/GLOBAL_HALT"),
+    ("bot_global_path", "apex/telegram_killswitch_bot.py", '_safe_paper_path(config.root, "GLOBAL_HALT")',
+     '_safe_paper_path(config.root, "GLOBAL_HALT_OFF")', "global_halt_path_not_state/paper/GLOBAL_HALT"),
+    ("bot_halt_all_write", "apex/telegram_killswitch_bot.py", "_write_flag_json(self._global_halt_path, global_payload)",
+     "_atomic_write_json(self._global_halt_path, global_payload)", "halt_all_does_not_write_GLOBAL_HALT"),
+    ("bot_disk_full", "apex/telegram_killswitch_bot.py", "        if not _create_empty_flag(path):\n            raise\n\n\ndef _is_fleet",
+     "        raise\n\n\ndef _is_fleet", "GLOBAL_HALT_lacks_disk_full_fallback"),
+    ("bot_armed_path", "apex/telegram_killswitch_bot.py", '"FORBIDDEN_ARMED_PATH", "Kill-switch bot NEVER touches ARMED files"',
+     '"FORBIDDEN_PATH", "Kill-switch bot NEVER touches ARMED files"', "paper_path_does_not_refuse_ARMED"),
+    ("deploy_not_bot", "deploy/*", "python -m apex.telegram_killswitch_bot --run", "python -m apex.not_a_bot --run",
+     "no_phone_kill_path_deployed"),
+]
+PHONE_KILL_DEPLOY = ("deploy/compose.yml", "deploy/systemd/apex-telegram-killswitch.service")
+
+
+@pytest.mark.parametrize("case,rel,old,new,marker", PHONE_KILL_MUTATIONS, ids=[m[0] for m in PHONE_KILL_MUTATIONS])
+def test_w66_phone_kill_check_follows_the_deployed_bot(repo: Path, case: str, rel: str, old: str, new: str, marker: str):
+    ok = _checks(_run(repo))["w62_telegram_mainnet_kill"]
+    assert ok["status"] == DOC.STATUS_PASS and ok["details"]["deployed"] == ["apex.telegram_killswitch_bot"]
+    assert ok["details"]["bridge_checked"] is False and "GLOBAL_HALT" in ok["detail"]
+    for one in (PHONE_KILL_DEPLOY if rel == "deploy/*" else (rel,)):      # both deploy files start the bot
+        _mutate(repo, one, old, new)
+    chk = _checks(_run(repo))["w62_telegram_mainnet_kill"]
+    assert chk["status"] == DOC.STATUS_FAIL and chk["hard"] is True and marker in chk["detail"], chk["detail"]
+
+
+def test_w66_undeployed_bridge_regression_does_not_block_and_a_deployed_one_does(repo: Path):
+    _mutate(repo, "apex/ops/telegram_kill_bridge.py", '"HL mainnet loop": "state/mainnet/HALT"', '"HL mainnet loop": "state/paper/HALT"')
+    assert _checks(_run(repo))["w62_telegram_mainnet_kill"]["status"] == DOC.STATUS_PASS      # not started by any deploy file
+    for rel in PHONE_KILL_DEPLOY:
+        _mutate(repo, rel, "python -m apex.telegram_killswitch_bot --run", "python -m apex.ops.telegram_kill_bridge --run")
+    chk = _checks(_run(repo))["w62_telegram_mainnet_kill"]
+    assert chk["details"]["deployed"] == ["apex.ops.telegram_kill_bridge"] and chk["details"]["bridge_checked"] is True
+    assert chk["status"] == DOC.STATUS_FAIL and "LIVE_HALT_FLAGS_lacks_state/mainnet/HALT" in chk["detail"]
 
 
 def test_w62_pooled_http_deadline_constant_and_missing_file_fail(repo: Path):

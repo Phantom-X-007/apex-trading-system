@@ -1486,9 +1486,15 @@ def mainnet() -> dict:
     """The mainnet copy as the owner needs to see it: config, the last readiness check and dry run, arming, approvals, the live book."""
     from apex.live import dynamic, mainnet as mn
     cfg = mn.config()
+    # W66 (after #665): the loop holds on its own HALT or on the fleet's state/paper/GLOBAL_HALT (the phone / fleet kill), so "halt" is
+    # what the loop reads (halt_in_place, fail-closed), and "global_halt" / "halt_by" say which file holds it. Lift HALT clears only
+    # state/mainnet/HALT ("halt_own"); GLOBAL_HALT is lifted on the host, because lifting it un-halts the whole Stage 1 fleet too.
+    own, fleet = mn._flag_present(mn.HALT), mn._flag_present(mn.GLOBAL_HALT)
     out = {"config": {k: cfg[k] for k in ("address", "agent_address", "cap_usd", "max_dd", "max_day", "runner", "hedge")},
            "hard_cap": mn.HARD_CAP_USD, "arm_phrase": mn.arm_phrase(cfg), "armed": mn.armed(),
-           "halt": mn.HALT.exists(), "flatten": mn.FLATTEN.exists(), "launcher": mn.key_in_place(cfg)[0],      # the PC's launcher file, or a server's checked env-file key
+           "halt": own or fleet or mn.halt_in_place(), "halt_own": own, "global_halt": fleet,
+           "halt_by": [f for f, on in (("state/mainnet/HALT", own), ("state/paper/GLOBAL_HALT", fleet)) if on],
+           "flatten": mn.FLATTEN.exists(), "launcher": mn.key_in_place(cfg)[0],      # the PC's launcher file, or a server's checked env-file key
            "host": mn.host_id(), "armed_elsewhere": mn.armed_elsewhere(),
            "readiness": ready_filled(jload(mn.READY), cfg), "dry_run": jload(mn.DRY)}
     try:
@@ -11062,7 +11068,7 @@ def doc(name: str) -> dict:
 # the UI never hands this payload to the APEX TERMINAL edition, and nothing here carries a path, address, URL or secret.
 FRONTIER_ENGINES_V22_1_SCHEMA = "apex.frontier_engines_v22_1.v1"
 # The roll-up keeps its v22.1 key and schema (backward compatible); "version" is the Control Center release that built it.
-FRONTIER_ENGINES_V22_1_VERSION = "26.8.0"
+FRONTIER_ENGINES_V22_1_VERSION = "26.9.0"
 # (key, file, schema, wave, label, evidence class) in refresh-stage order (27..39).
 _FRONTIER_ENGINE_SNAPSHOTS: Tuple[Tuple[str, str, str, str, str, str], ...] = (
     ("atomic_flash_loan_engine", "atomic_flash_loan_engine.json", "apex.atomic_flash_loan_engine.v1", "36-A",

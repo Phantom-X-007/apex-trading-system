@@ -718,8 +718,19 @@ def _strict_bool(v: Any) -> bool:
     return v
 
 
+GLOBAL_HALT_LIFT_REFUSED = ("state/paper/GLOBAL_HALT (the fleet-wide phone / fleet kill) is in place and holds the mainnet loop and the "
+                            "whole Stage 1 fleet, so Lift HALT is refused here and state/mainnet/HALT is kept. GLOBAL_HALT is lifted only "
+                            "on the host: delete state/paper/GLOBAL_HALT there (that un-halts every fleet loop), then lift HALT here.")
+
+
 def a_mainnet_halt(p: dict) -> dict:
-    return _flag(_mn_path(_mn().HALT), _strict_bool(p.get("value")), "mainnet HALT from the Control Center")
+    on = _strict_bool(p.get("value"))
+    # W66 (after #665): the loop also holds on the fleet's GLOBAL_HALT. Lifting only state/mainnet/HALT then would report a lift that does
+    # not happen, and this panel never removes GLOBAL_HALT (that un-halts the whole Stage 1 fleet). Fail closed: a GLOBAL_HALT path that
+    # cannot be looked at counts as present. Setting HALT is never refused.
+    if not on and _mn()._flag_present(_mn_path(_mn().GLOBAL_HALT)):
+        raise Refusal(GLOBAL_HALT_LIFT_REFUSED)
+    return _flag(_mn_path(_mn().HALT), on, "mainnet HALT from the Control Center")
 
 
 def a_mainnet_flatten(p: dict) -> dict:

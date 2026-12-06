@@ -115,6 +115,8 @@ def _make_clean_repo(root: Path) -> None:
         encoding="utf-8",
     )
     (root / "apex/app/static/v2/app.js").write_text("const OK = 1;\n", encoding="utf-8")
+    # W66: an empty strategy_purity scan now fails, so the clean fixture carries one pure strategy module.
+    (root / "apex/strategies/clean.py").write_text("def score(x):\n    return x\n", encoding="utf-8")
 
 
 # --------------------------------------------------------------------------- 1. SOURCE_DIRS & real repo baseline

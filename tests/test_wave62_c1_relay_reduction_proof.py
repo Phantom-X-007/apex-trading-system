@@ -447,10 +447,10 @@ def test_stage7_unproven_shapes_and_openings_are_refused_under_the_same_conditio
     supply = S.tx(nonce=12)                                                # supply(...): an opening shape
     for i, txs in enumerate(((S.approve(10 ** 6, nonce=10), stranger_repay), (supply,))):
         r = ex.execute_reduction(_repay_req(S, key=f"rep-{i}"), txs, S.WINDOW)
-        assert r.status == "RELAY_SIMULATION_FAILED" and r.transport_result["broadcast"] is False, r
-        assert r.transport_result["code"] in ("HALTED", "NOT_ARMED")
+        # W66 R-209: the executor binds the bytes to REPAY before signing (the relay would refuse them too: HALTED / NOT_ARMED)
+        assert r.status == "REFUSED" and r.reasons[0].startswith("TX_NOT_A_REDUCTION:"), r
     assert ex.execute_open(S.supply_req(), [supply], S.WINDOW).status == "REFUSED"
-    assert poster.calls == []
+    assert poster.calls == [] and signer.signed == []
 
 
 def test_stage7_probe_s5_approve_and_withdraw_to_a_stranger_is_refused_disarmed_and_halted(tmp_path):
@@ -461,7 +461,8 @@ def test_stage7_probe_s5_approve_and_withdraw_to_a_stranger_is_refused_disarmed_
     approve_stranger = S.tx(to=S.TOKEN, data=S.X.SEL_APPROVE + S._word(STRANGER) + S._word(10 ** 30), nonce=10)
     withdraw_stranger = S.tx(data=S.withdraw_data(amount=10 ** 30, to=STRANGER), nonce=11)
     r = ex.check_and_deleverage(_tele(S), S.deleverage_plan(action="WITHDRAW", txs=(approve_stranger, withdraw_stranger)))
-    assert r.status == "RELAY_SIMULATION_FAILED" and r.transport_result["code"] == "HALTED" and poster.calls == []
+    assert r.status == "DELEVERAGE_PLAN_INVALID" and r.reasons[0].startswith("TX_NOT_A_REDUCTION:"), r   # W66 R-209: never signed
+    assert poster.calls == [] and signer.signed == []
     with pytest.raises(T.TransportBlocked) as e:
         S.make_relay(S.FakeRelay(), reduction_allowlist=S.REDUCTION_ALLOWLIST)
     assert e.value.code == "REDUCTION_ALLOWLIST_INVALID"
@@ -485,7 +486,7 @@ def test_stage7_every_deleverage_retry_is_proven_again(tmp_path):
     later = S.X.BundleWindow(S.WINDOW.target_block + 2, S.WINDOW.min_timestamp, S.WINDOW.max_timestamp)
     bad = (S.approve(2500 * 10 ** 6, nonce=10), S.tx(data=S.repay_data(on_behalf=STRANGER), nonce=11))
     r2 = ex.check_and_deleverage(_tele(S), S.deleverage_plan(txs=bad, window=later))
-    assert r2.status == "RELAY_SIMULATION_FAILED" and r2.transport_result["code"] == "HALTED", r2
+    assert r2.status == "DELEVERAGE_PLAN_INVALID" and r2.reasons[0].startswith("TX_NOT_A_REDUCTION:"), r2   # W66 R-209
     calls = list(poster.calls)
     latest = S.X.BundleWindow(S.WINDOW.target_block + 4, S.WINDOW.min_timestamp, S.WINDOW.max_timestamp)
     r3 = ex.check_and_deleverage(_tele(S), S.deleverage_plan(window=latest))

@@ -67,8 +67,15 @@ HALT_SCOPE_DISCLAIMER: str = (
     "NOT halted: HL mainnet loop, hl_core_exec runners, bn_hl_pair carry executor. "
     "Use Control Center HALT/FLATTEN or state/mainnet/HALT."
 )
+# W66 (after #665): /halt all writes state/paper/GLOBAL_HALT, and the funded HL mainnet loop on this host reads that file as its own
+# HALT (apex.live.mainnet.halt_in_place). Only the per-target /halt leaves mainnet untouched, so it keeps HALT_SCOPE_DISCLAIMER.
+GLOBAL_HALT_SCOPE_NOTE: str = (
+    "HL mainnet loop on this host: HELD by GLOBAL_HALT (opens nothing; FLATTEN, limits and stops still act). "
+    "NOT halted: hl_core_exec testnet runners, bn_hl_pair carry executor. "
+    "Lift: delete state/paper/GLOBAL_HALT on this host (Control Center Lift HALT clears only state/mainnet/HALT)."
+)
 
-LIVE_SCOPE_NOTE: str = "Live loops halted here. NOT halted: testnet hl_core_exec runners. Lift only at the Control Center."
+LIVE_SCOPE_NOTE: str = ("Live loops halted here. NOT halted: testnet hl_core_exec runners. Lift only on this host: the Control Center for each loop's own HALT, then delete state/paper/GLOBAL_HALT (it holds the HL mainnet loop too).")
 
 # W62 E1: the ONLY files outside state/paper this bridge may touch, relative to the checkout root exactly as the loops read them.
 # Each is created only when absent (an existing flag and its reason are kept), only when its loop's folder already exists on this
@@ -954,7 +961,7 @@ class TelegramKillBridge:
                 f"- Zero-cap bots halted: {len(ZERO_CAP_BOTS)}/{len(ZERO_CAP_BOTS)} (incl. mev_bot v2.5/v3/Felix/Atom)\n"
                 + "".join(line + "\n" for line in live_lines)
                 + f"- Newly written: {wrote}, existing preserved: {preserved}\n"
-                f"- {LIVE_SCOPE_NOTE if all_live else HALT_SCOPE_DISCLAIMER}"
+                f"- {LIVE_SCOPE_NOTE if all_live else GLOBAL_HALT_SCOPE_NOTE}"
             )
             return BridgeResult(
                 ok=not failed,

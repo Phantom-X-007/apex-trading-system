@@ -8,8 +8,9 @@ Why
 What
   Read-only, pure, fail-closed snapshot of:
   - Mainnet loop liveness (`state/mainnet/alive.json`, stale past MAINNET_ALIVE_STALE_S = 600 s).
-  - Mainnet HALT and FLATTEN flag-to-effect status: compares each flag file's mtime against the latest valid pass in
-    `state/mainnet/book/journal.jsonl` (half-line tolerant), flagging `unacknowledged_alarm` past UNACK_ALARM_S (600 s) or `incomplete`
+  - Mainnet HALT (its own `state/mainnet/HALT` or the fleet's `state/paper/GLOBAL_HALT`, which the loop also obeys since #665;
+    `halt.held_by` names which, and a GLOBAL_HALT that cannot be checked fails closed as halted) and FLATTEN flag-to-effect status:
+    compares each flag file's mtime against the latest valid pass in `state/mainnet/book/journal.jsonl` (half-line tolerant), flagging `unacknowledged_alarm` past UNACK_ALARM_S (600 s) or `incomplete`
     when `flatten_incomplete` leaves open positions.
   - Testnet active runner liveness (`state/testnet/runner.txt`, `testnet_status.json`, `fast_watch.json`) and its HALT/FLATTEN flags.
   - Carry executor (`carry_exec`) production + testnet kill switches (`state/bn_hl_pair/<env>/HALT`, `FLATTEN`, `ARMED`, `status.json`,
@@ -259,6 +260,26 @@ def _flag_mtime(path: Path) -> Optional[pd.Timestamp]:
         return None
 
 
+def _probe_global_halt(path: Path) -> Tuple[str, Optional[pd.Timestamp], Optional[str]]:
+    """('absent'|'active'|'unknown', mtime, error) of the fleet's GLOBAL_HALT as the mainnet loop reads it (mainnet._flag_present).
+
+    Only "no such file" or "not a folder" is absent. Any other error, or a symlink (whether the loop holds depends on its target), is
+    'unknown', which the mainnet block shows as halted (fail closed). Any other entry, a folder included, holds the loop: 'active'.
+    """
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent", None, None
+    except OSError:
+        return "unknown", None, "GLOBAL_HALT_PROBE_ERROR"
+    if stat.S_ISLNK(st.st_mode):
+        return "unknown", None, "SYMLINK_FORBIDDEN"
+    try:
+        return "active", pd.Timestamp(st.st_mtime, unit="s"), None
+    except (OverflowError, ValueError):
+        return "unknown", None, "GLOBAL_HALT_BAD_MTIME"
+
+
 def _latest_journal_pass(path: Path) -> dict:
     """Read the last valid JSON record from a journal.jsonl, tolerating a torn tail line."""
     try:
@@ -338,7 +359,13 @@ def _mainnet_block(root: Path, now: pd.Timestamp) -> dict:
     loop_alive = loop_age_s is not None and loop_age_s <= MAINNET_ALIVE_STALE_S
 
     last_pass = _latest_journal_pass(mn / "book" / "journal.jsonl")
-    halt_at = _flag_mtime(mn / "HALT")
+    own_at = _flag_mtime(mn / "HALT")
+    # W67: since #665 the loop holds on the fleet's GLOBAL_HALT as on its own HALT (apex.live.mainnet.halt_in_place). The block shows the
+    # loop halted while either is there; a GLOBAL_HALT path that cannot be looked at fails closed (halt shown, state "unknown").
+    gh_state, gh_at, gh_err = _probe_global_halt(root / "state" / "paper" / "GLOBAL_HALT")
+    held_by: List[str] = (["mainnet HALT"] if own_at is not None else []) + (["fleet GLOBAL_HALT"] if gh_state != "absent" else [])
+    present = [t for t in (own_at, gh_at) if t is not None]
+    halt_at = min(present) if present else None
     halt = _eval_flag(halt_at, last_pass, now, kind="halt")
     # A pass under HALT with nothing to close journals nothing (stack_exec.run returns "watched" first), so the journal alone left every
     # HALT "not picked up" after 10 minutes: a false ALARM while the loop was obeying it, after every restart under HALT (audit Y13). The
@@ -348,6 +375,13 @@ def _mainnet_block(root: Path, now: pd.Timestamp) -> dict:
             and started >= halt_at - pd.Timedelta(seconds=2):
         halt.update(acknowledged=True, ack_pass_at=started.isoformat(timespec="seconds"), ack_status=str(alive.get("status") or ""),
                     stale_unack_s=0.0, status="acknowledged")
+    gh_unknown = gh_state == "unknown"
+    if gh_unknown:
+        held_by[-1] = "fleet GLOBAL_HALT (cannot be checked: fail closed)"
+        if not halt["active"]:
+            halt.update(active=True, status="unknown")
+    halt["held_by"] = list(held_by)
+    by = " + ".join(held_by)
     flatten = _eval_flag(_flag_mtime(mn / "book" / "FLATTEN"), last_pass, now, kind="flatten")
 
     reasons: List[str] = []
@@ -360,12 +394,14 @@ def _mainnet_block(root: Path, now: pd.Timestamp) -> dict:
         reasons.append(f"ALARM: FLATTEN incomplete at {flatten['ack_pass_at']}; still open: {', '.join(flatten['unclosed'])}")
     elif halt["status"] == "unacknowledged_alarm":
         severity = "critical"
-        reasons.append(f"ALARM: HALT written {halt['set_at']} not picked up for {halt['stale_unack_s']:.0f}s")
+        reasons.append(f"ALARM: HALT ({by}) written {halt['set_at']} not picked up for {halt['stale_unack_s']:.0f}s")
     if armed and not loop_alive:
         severity = "critical"
         age_txt = "never seen" if loop_age_s is None else f"{loop_age_s / 60:.1f} min old"
         reasons.append(f"ALARM: mainnet is ARMED but loop heartbeat is dead/stale ({age_txt})")
 
+    if gh_unknown and severity == "ok":
+        severity = "warn"
     if reasons:
         summary = " | ".join(reasons)
     elif flatten["status"] == "flattened":
@@ -374,10 +410,13 @@ def _mainnet_block(root: Path, now: pd.Timestamp) -> dict:
         severity = "warn"
         summary = f"FLATTEN written {flatten['set_at']} · waiting for next 5-min mainnet pass ({flatten['stale_unack_s']:.0f}s)"
     elif halt["status"] == "acknowledged":
-        summary = f"HALT written {halt['set_at']} · acknowledged by pass {halt['ack_pass_at']} ({halt['ack_status']})"
+        summary = f"HALT ({by}) written {halt['set_at']} · acknowledged by pass {halt['ack_pass_at']} ({halt['ack_status']})"
     elif halt["status"] == "pending":
         severity = "warn"
-        summary = f"HALT written {halt['set_at']} · waiting for next 5-min mainnet pass ({halt['stale_unack_s']:.0f}s)"
+        summary = f"HALT ({by}) written {halt['set_at']} · waiting for next 5-min mainnet pass ({halt['stale_unack_s']:.0f}s)"
+    elif halt["status"] == "unknown":
+        severity = "warn"
+        summary = f"HALT UNKNOWN, shown as halted: the fleet GLOBAL_HALT cannot be checked ({gh_err}); the loop treats it as in place"
     elif armed:
         summary = f"Mainnet ARMED on {armed_rec.get('host', '?')} · loop alive ({loop_age_s:.0f}s ago)"
     else:
@@ -392,6 +431,9 @@ def _mainnet_block(root: Path, now: pd.Timestamp) -> dict:
         "loop_pid": alive.get("pid"),
         "loop_host": alive.get("host"),
         "halt": halt,
+        "halt_held_by": list(held_by),
+        "global_halt": {"state": gh_state, "set_at": _iso_utc(gh_at), "error": gh_err},
+        "fail_closed_unknown": gh_unknown,
         "flatten": flatten,
         "last_pass": {
             "ran": last_pass.get("ran"),
@@ -1299,6 +1341,8 @@ def stage1_runtime(root: Path, now: Optional[Any] = None) -> Dict[str, Any]:
 
 def _unified_summary(now: pd.Timestamp, mn: dict, tn: dict, ce: dict, zc: dict, s1: Optional[dict] = None) -> dict:
     unknown_targets: List[str] = []
+    if mn.get("fail_closed_unknown"):
+        unknown_targets.append("mainnet:GLOBAL_HALT")
     if ce.get("fail_closed_unknown"):
         if ce["production"]["fail_closed_unknown"]:
             unknown_targets.append("carry_exec:production")

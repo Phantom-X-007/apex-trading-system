@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+import decimal
 from decimal import Decimal as D
 from pathlib import Path
 
@@ -205,6 +206,13 @@ def test_memo_filter_recall_table_is_reproduced_exactly():
 
 
 def test_memo_capital_and_daily_dollar_tables():
+    # The memo's whole-dollar figures round half to even (-$86.5 prints as -$86). Format under a fresh default context: ccxt's
+    # precision helpers leave the thread's context at ROUND_HALF_UP, which made this test order-dependent in one process.
+    with decimal.localcontext(decimal.Context()):
+        _memo_capital_and_daily_dollar_tables()
+
+
+def _memo_capital_and_daily_dollar_tables():
     memo = _text(MEMO)
     cap = D("250000")
     for inventory, equity in ((D("2500"), "$50,000"), (D("5000"), "$100,000"), (D("10000"), "$200,000")):
@@ -482,6 +490,18 @@ def test_soak_evaluation_pins_468_37_28(gate):
     grown = json.loads(json.dumps(good))
     grown["summary"].update(tests_total=500, tests_pass=500)
     assert gate.evaluate_soak(grown)[0] is True  # minimums, not exact counts, so new tests never break the gate
+    # An optional bot cross-check that `node --test` skips (ethers not installed, symlinks need privileges) is not a failure,
+    # but only in the bots that carry one; a skip elsewhere, a cancelled test or a todo still fails the soak.
+    skipped = json.loads(json.dumps(good))
+    skipped["summary"].update(tests_total=470)
+    skipped["bots"] = [{"id": "keepers_evm", "tests": {"skipped": 2, "cancelled": 0, "todo": 0}}]
+    ok, detail = gate.evaluate_soak(skipped)
+    assert ok and detail["node_tests_skipped"] == 2
+    for bot in ({"id": "meme_jito_bot", "tests": {"skipped": 2}}, {"id": "keepers_evm", "tests": {"skipped": 2, "cancelled": 1}},
+                {"id": "keepers_evm", "tests": {"skipped": 2, "todo": 1}}, {"id": "keepers_evm", "tests": {"skipped": 1}}):
+        broken = json.loads(json.dumps(skipped))
+        broken["bots"] = [bot]
+        assert gate.evaluate_soak(broken)[0] is False, bot
     for mutate in (
         lambda d: d["summary"].update(tests_pass=467, tests_fail=1),
         lambda d: d["summary"].update(tests_total=467, tests_pass=467),

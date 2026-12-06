@@ -105,8 +105,12 @@ def test_02_scope_disclaimer_present_in_bridge_and_bot_halt_replies(tmp_path: Pa
     bot = tg.TelegramKillSwitchBot(tg.KillSwitchConfig(root=tmp_path / "bot", owner_chat_id=OWNER_CHAT))
     r_all = bot.handle_update(_upd(1, "/halt all"), now_s=T0_S)
     r_one = bot.handle_update(_upd(2, "/halt mev_bot"), now_s=T0_S)
-    assert r_all.ok is True and DISCLAIMER in (r_all.reply_text or "")
-    assert r_one.ok is True and DISCLAIMER in (r_one.reply_text or "")
+    # W66 (after #665): /halt all writes GLOBAL_HALT, which holds the HL mainnet loop, so its reply no longer says it is NOT halted
+    assert r_all.ok is True and tg.GLOBAL_HALT_SCOPE_NOTE in (r_all.reply_text or "")
+    assert "NOT halted: HL mainnet loop" not in (r_all.reply_text or "")
+    assert "HL mainnet loop on this host: HELD by GLOBAL_HALT" in (r_all.reply_text or "")
+    assert "delete state/paper/GLOBAL_HALT" in (r_all.reply_text or "")
+    assert r_one.ok is True and DISCLAIMER in (r_one.reply_text or "")      # a single desk's /halt leaves mainnet alone
 
     # Bridge /halt all and /halt <target>
     b_root = tmp_path / "bridge"
@@ -116,7 +120,8 @@ def test_02_scope_disclaimer_present_in_bridge_and_bot_halt_replies(tmp_path: Pa
     )
     br_all = b.handle_update(_upd(1, "/halt all"), now_s=T0_S)
     br_one = b.handle_update(_upd(2, "/halt mev_bot"), now_s=T0_S)
-    assert br_all.ok is True and DISCLAIMER in (br_all.reply_text or "")
+    assert br_all.ok is True and bridge.GLOBAL_HALT_SCOPE_NOTE in (br_all.reply_text or "")   # no live loop folder here
+    assert "NOT halted: HL mainnet loop" not in (br_all.reply_text or "")
     assert br_one.ok is True and DISCLAIMER in (br_one.reply_text or "")
 
 

@@ -100,7 +100,9 @@ class VenueTransport:
                     "order": {"oid": 1, "origSz": "1", "sz": "0.6"}}}
         else:
             body = {
-                "clearinghouseState": {},
+                # The builder-dex account: empty, but a whole answer. R-247 (#660) raises on a partial one (no marginSummary or
+                # assetPositions) instead of reading it as flat, so `{}` here would hold every pass before the drill under test.
+                "clearinghouseState": {"marginSummary": {"accountValue": "0", "totalMarginUsed": "0"}, "assetPositions": []},
                 "userAbstraction": "default",
                 "spotClearinghouseState": {"balances": []},
                 "extraAgents": [],

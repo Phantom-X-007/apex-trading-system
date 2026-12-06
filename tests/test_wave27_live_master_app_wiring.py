@@ -107,7 +107,9 @@ def offline_refresh_bundle(tmp_path_factory: pytest.TempPathFactory) -> dict[str
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=120,
+        # The full offline refresh takes ~110 s on the owner's PC and longer on the 2-vCPU CI runner, where a 120 s cap timed the
+        # module fixture out (every test in the file then errored, 2026-12-05 nightly). Still bounded, never a hang.
+        timeout=600,
         check=True,
     )
     report = json.loads(proc.stdout)
@@ -578,7 +580,7 @@ console.log(JSON.stringify({
     )
     out = json.loads(proc.stdout)
 
-    assert out["version"] == "26.8.0"
+    assert out["version"] == "26.9.0"
     assert out["tabs"][:4] == ["all", "couplings", "fleet", "venues"]
     assert out["couplingCatalogLen"] == 15
     assert out["botCatalogLen"] == 11
@@ -641,11 +643,11 @@ console.log(JSON.stringify({
 
 # ------------------------------------------------------------------ 6. Version, SW, CSP 'self', node --check & Security Audit
 def test_version_sw_csp_self_js_syntax_and_security_audit():
-    assert V.VERSION == "26.8.0"
-    assert V.SHELL == "apex-shell-v26-8"
+    assert V.VERSION == "26.9.0"
+    assert V.SHELL == "apex-shell-v26-9"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "26.8.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
-    assert 'version: "26.8.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "26.9.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'version: "26.9.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
 
     # Strict CSP 'self' audit on modified static assets
     for path in (V2 / "intel_workbench.js", V2 / "app.css", V2 / "index.html", SW_JS):

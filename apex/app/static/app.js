@@ -1046,6 +1046,16 @@ pages.forward = async () => {
 
 /* ---- research and registry */
 /* ---- go live: the real-money account (HL_EDGE section 78) */
+// W66 (after #665): "halt" is what the funded loop reads (its own HALT or the fleet's state/paper/GLOBAL_HALT). Only the owner is told which
+// file holds it and how to lift it; Lift halt clears only state/mainnet/HALT, so it is not offered while GLOBAL_HALT holds the loop.
+const MN_GLOBAL_HALT_NOTE = "Held by the fleet's GLOBAL_HALT (phone / fleet kill) — delete state/paper/GLOBAL_HALT on this host to lift";
+const mnOwnHalt = (m) => !!(m && (Object.prototype.hasOwnProperty.call(m, "halt_own") ? m.halt_own : m.halt));
+const mnGlobalHaltNote = (m) => (m && m.global_halt && !VIEWER ? ` <b class="warnc" data-global-halt="1">${esc(MN_GLOBAL_HALT_NOTE)}.</b>` : "");
+function mnHaltAct(m) {
+  const own = mnOwnHalt(m);
+  if (m && m.global_halt) return own ? "" : act("mainnet.halt", { value: true }, "Also halt this loop", "ghost");
+  return act("mainnet.halt", { value: !own }, own ? "Lift halt" : "Halt", "ghost");
+}
 pages.golive = async () => {
   const m = await api("/api/mainnet");
   const c = m.config, rd = m.readiness || {}, d = m.dry_run || {}, al = m.allocation || {};
@@ -1067,8 +1077,8 @@ pages.golive = async () => {
       <section class="panel"><div class="panel-head"><h2>Readiness</h2><span class="hint">${items.length ? `${green} of ${items.length} green · checked ${when(rd.ran)}` : ""}</span></div>${check}
         <div class="control-row" style="margin-top:12px"><div class="what"><b>${m.armed ? "Armed" : "Arm"}</b><span>${m.armed ? `since ${when(m.armed.at)} at $${num(m.armed.cap_usd, 0)}` : `Type <code>${esc(m.arm_phrase)}</code> once every other check is green.`}</span></div>
           ${m.armed ? act("mainnet.disarm", {}, "Disarm", "ghost") : act("mainnet.arm", { _phrase: m.arm_phrase, _cap: c.cap_usd }, "Arm", "danger", rd.ready === false && items.some((i) => !i.ok && i.key !== "armed") ? "disabled" : "")}</div>
-        <div class="control-row"><div class="what"><b>Emergency</b><span>Halt stops all orders. Flatten closes everything with real orders and holds it flat.</span></div>
-          ${act("mainnet.halt", { value: !m.halt }, m.halt ? "Lift halt" : "Halt", "ghost")} ${act("mainnet.flatten", { value: !m.flatten }, m.flatten ? "Lift flatten" : "Flatten", m.flatten ? "ghost" : "danger")}</div></section>
+        <div class="control-row"><div class="what"><b>Emergency</b><span>Halt stops all orders. Flatten closes everything with real orders and holds it flat.${mnGlobalHaltNote(m)}</span></div>
+          ${mnHaltAct(m)} ${act("mainnet.flatten", { value: !m.flatten }, m.flatten ? "Lift flatten" : "Flatten", m.flatten ? "ghost" : "danger")}</div></section>
       <section class="panel"><h2>Account</h2>
         <div class="control-row"><div class="what"><b>Mainnet account address</b><span>Your Hyperliquid account (public).</span></div><input id="mn-addr" value="${esc(c.address)}" placeholder="0x…" style="width:330px"></div>
         <div class="control-row"><div class="what"><b>API wallet address</b><span>Create it on app.hyperliquid.xyz → API, approve it, and put its key only in the launcher.</span></div><input id="mn-agent" value="${esc(c.agent_address)}" placeholder="0x…" style="width:330px"></div>
