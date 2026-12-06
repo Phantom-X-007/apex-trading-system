@@ -396,14 +396,15 @@ services:
       # armed only when both of its flags are "1".
       APEX_FLEET_PROFILE: ${APEX_FLEET_PROFILE:-}
       APEX_FLEET_ONLY: ${APEX_FLEET_ONLY:-}   # which bots this host runs (Tokyo 9, Solana 2; a v3 id opts into the v3 table); empty means the profile's, or all eleven
-      # Risk caps and cold addresses from deploy/.env.example / env_templates/stage1_7_*.env.example (non-secret). Empty = the bot's code
-      # default, which for the HyperEVM keeper is far looser than the template (12.5 HYPE/day gas, $75 rolling revert gas); set them in
-      # deploy/.env. mev_bot / mev_bot_v3 (keeper_engine num()/addr()) and keepers_evm/evm_live_signer.mjs read "" as unset.
-      APEX_MAX_DAILY_GAS_HYPE: ${APEX_MAX_DAILY_GAS_HYPE:-}
-      APEX_MAX_ROLLING_REVERT_GAS_USD: ${APEX_MAX_ROLLING_REVERT_GAS_USD:-}
-      APEX_MAX_CONSECUTIVE_REVERTS: ${APEX_MAX_CONSECUTIVE_REVERTS:-}
-      APEX_MIN_OPERATOR_HYPE: ${APEX_MIN_OPERATOR_HYPE:-}
-      APEX_MAX_DAILY_PRIORITY_SPEND_USD: ${APEX_MAX_DAILY_PRIORITY_SPEND_USD:-}
+      # Risk caps and cold addresses from deploy/.env.example / env_templates/stage1_7_*.env.example (non-secret). Compose environment:
+      # overrides env_file: even when empty, and the keeper's code defaults are far looser (12.5 HYPE/day gas, $75 rolling revert gas),
+      # so each cap defaults to the tight Day-1 template value: a missing value is never looser than deploy/.env.example. The minimum
+      # operator balance defaults to 0.5 HYPE (keeper_engine clamps it to >= 0.5). The cold addresses have no static default; "" is unset.
+      APEX_MAX_DAILY_GAS_HYPE: ${APEX_MAX_DAILY_GAS_HYPE:-0.5}
+      APEX_MAX_ROLLING_REVERT_GAS_USD: ${APEX_MAX_ROLLING_REVERT_GAS_USD:-5.00}
+      APEX_MAX_CONSECUTIVE_REVERTS: ${APEX_MAX_CONSECUTIVE_REVERTS:-3}
+      APEX_MIN_OPERATOR_HYPE: ${APEX_MIN_OPERATOR_HYPE:-0.5}
+      APEX_MAX_DAILY_PRIORITY_SPEND_USD: ${APEX_MAX_DAILY_PRIORITY_SPEND_USD:-250}
       APEX_TREASURY_ADDRESS: ${APEX_TREASURY_ADDRESS:-}   # when set, the executor's treasury() must equal it (mev_bot v2.5, v3, the EVM V3 signers)
       APEX_EXECUTOR_ADDRESS: ${APEX_EXECUTOR_ADDRESS:-}
       # Strict parsers that read "" as a value and refuse it (v3_flashloan_optimizer.mjs priorityBid returns no bid; meme_jito exact() and
