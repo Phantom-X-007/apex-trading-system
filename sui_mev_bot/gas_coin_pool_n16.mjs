@@ -263,6 +263,7 @@ export class SuiGasCoinPoolN16 {
       this._committedOwnedVersions.set(cid, state.version);
     }
     this._quarantinedObjects = new Set(); // owned objects whose version is unknown until resynced from chain
+    this._submissionQuarantines = new Set();
     this._sharedMutableLocks = new Map(); // objectId -> Set<ptbId>
     this._sharedReadonlyLocks = new Map(); // objectId -> Set<ptbId>
     this._equivocationBlocksPrevented = 0;
@@ -317,15 +318,22 @@ export class SuiGasCoinPoolN16 {
     return pool;
   }
 
-  /** Re-sync coin refs from chain (clears `needsResync` quarantine on matching coins). */
-  resyncCoins(coins = []) {
+  /** Re-sync chain refs, excluding coins locked by the durable submission journal. */
+  resyncCoins(coins = [], submissionQuarantines = this._submissionQuarantines) {
     if (!Array.isArray(coins)) throw new SuiGasPoolError("INVALID_COIN_SPEC", "coins must be an array");
+    this._submissionQuarantines = submissionQuarantines;
+    for (const id of submissionQuarantines) {
+      const coin = this._coins.get(id);
+      if (coin) coin.needsResync = true;
+    }
     let resynced = 0;
     for (const c of coins) {
       const coinId = strictStr(c?.coinId ?? c?.coinObjectId, "coinId");
       const coin = this._coins.get(coinId);
-      if (!coin || coin.leasedByPtb !== null) continue;
-      coin.version = strictMist(typeof c.version === "string" ? BigInt(c.version) : c.version, `coin ${coinId} version`, 1n);
+      if (!coin || coin.leasedByPtb !== null || submissionQuarantines.has(coinId)) continue;
+      const version = strictMist(typeof c.version === "string" ? BigInt(c.version) : c.version, `coin ${coinId} version`, 1n);
+      if (version < coin.version) continue;
+      coin.version = version;
       coin.digest = typeof c.digest === "string" && c.digest ? c.digest : null;
       const bal = c.balanceMist ?? c.balance;
       if (bal !== undefined) coin.balanceMist = strictMist(typeof bal === "string" ? BigInt(bal) : bal, `coin ${coinId} balance`, 0n);
