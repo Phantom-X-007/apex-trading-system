@@ -125,7 +125,11 @@ export function buildOracleRebaseLivePlans({ accepted = [], routes = new Map(), 
       const executor = executorByChain.get(entry.chainId);
       if (!executor) throw new LiveSignerError("ROUTE_INVALID", `no V3 executor on chain ${entry.chainId}`);
       let amount;
-      if (route.path === "FLASH_STEPS" && route.flash?.amount === "FROM_PLAN") {
+      if (route.path === "FLASH_STEPS" && route.flash?.amount === "FROM_PLAN" && p.sizing === "live_onchain" && typeof p.optimalFlashLoanRaw === "bigint" && p.optimalFlashLoanRaw > 0n) {
+        // live-depth sized: the exact raw borrow the scanner quoted, only in the very token it read the depth of
+        if (!p.flashAssetAddress || lc(route.flash.loanToken) !== lc(p.flashAssetAddress)) throw new LiveSignerError("ROUTE_INVALID", "route flash token is not the token the plan was sized in");
+        amount = p.optimalFlashLoanRaw;
+      } else if (route.path === "FLASH_STEPS" && route.flash?.amount === "FROM_PLAN") {
         const usd = planFlashUsdMicro(p);
         const scale = route.flashUsdMicroToRaw ? BigInt(route.flashUsdMicroToRaw) : null;
         if (usd === null || scale === null || scale <= 0n) throw new LiveSignerError("ROUTE_INVALID", "FROM_PLAN needs the plan's flash size and route.flashUsdMicroToRaw");

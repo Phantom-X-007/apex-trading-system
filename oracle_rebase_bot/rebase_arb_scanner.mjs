@@ -45,7 +45,12 @@ import {
   readJsonFile,
   splitList,
   errText,
+  maxBig,
 } from "./rpc_safety.mjs";
+import {
+  DEFAULT_TICK_SCAN_COUNT, FN_BALANCE_OF, FN_MAX_DEPOSIT, FN_POOL_FEE, FN_POOL_LIQUIDITY, FN_POOL_TICK_SPACING, MAX_TICK_SCAN_COUNT,
+  SIZING_LIVE, SIZING_STATIC_FALLBACK, quoteV2ExactIn, quoteV3ExactIn, readV3TicksAtBlock, sizeRebaseRouteExact, sqrtPriceAtTick, v3Boundaries,
+} from "./rebase_live_depth.mjs";
 
 export const SCANNER_NAME = "rebase_arb";
 export const ACTION_EXECUTE = "EXECUTE";
@@ -206,8 +211,13 @@ export function evaluateRebaseArb(input, cfg = {}) {
   const netLinearEdgeWad = grossSpreadWad - totalFeeWad;
   const netLinearEdgeBp = (netLinearEdgeWad * BPS) / WAD;
 
-  const dexPoolLiquidityUsdMicro = reqBig("dexPoolLiquidityUsdMicro", input.dexPoolLiquidityUsdMicro ?? 0n);
-  const vaultInstantCapacityUsdMicro = reqBig("vaultInstantCapacityUsdMicro", input.vaultInstantCapacityUsdMicro ?? 0n);
+  // Live depth (rebase_live_depth.mjs): the scanner read the pool / vault capacity / lender liquidity at the witnessed
+  // head and sizes against the exact quote; without it the static config is used and the result says so.
+  const live = input.liveDepth ?? null;
+  const assetScale = live ? 10n ** BigInt(reqInt("assetDecimals", live.assetDecimals, { min: 0, max: 36 })) : 1n;
+  const rawToUsd = (raw) => mulDivFloor(raw, live.assetPriceUsdMicro, assetScale);
+  const dexPoolLiquidityUsdMicro = live ? 1n : reqBig("dexPoolLiquidityUsdMicro", input.dexPoolLiquidityUsdMicro ?? 0n);
+  const vaultInstantCapacityUsdMicro = live ? rawToUsd(live.vaultCapRaw) : reqBig("vaultInstantCapacityUsdMicro", input.vaultInstantCapacityUsdMicro ?? 0n);
   const maxFlashLoanUsdMicro = reqBig("maxFlashLoanUsdMicro", input.maxFlashLoanUsdMicro ?? 0n);
   const gasCostUsdMicro = reqBig("gasCostUsdMicro", input.gasCostUsdMicro ?? 0n);
   const impactCoeffWad = reqPos("impactCoeffWad", input.impactCoeffWad ?? WAD);
@@ -229,6 +239,7 @@ export function evaluateRebaseArb(input, cfg = {}) {
   if (!skipReason && blocksSinceRebase > effectiveWindowBlocks) skipReason = "REPRICING_WINDOW_EXPIRED";
   if (!skipReason && requireRebaseJump && !rebaseJumpDetected) skipReason = "BELOW_MIN_REBASE_JUMP";
   if (!skipReason && direction === DIR_NO_DISLOCATION) skipReason = "NO_RATE_DISLOCATION";
+  if (!skipReason && live && live.direction !== direction) skipReason = "LIVE_DEPTH_DIRECTION_MISMATCH";
   if (!skipReason && netLinearEdgeWad <= 0n) skipReason = "INSIDE_NO_ARB_FEE_BAND";
   if (!skipReason && dexPoolLiquidityUsdMicro <= 0n) skipReason = "ZERO_DEX_LIQUIDITY";
   if (!skipReason && vaultInstantCapacityUsdMicro <= 0n) skipReason = "ZERO_VAULT_CAPACITY";
@@ -247,8 +258,35 @@ export function evaluateRebaseArb(input, cfg = {}) {
   let totalCostUsdMicro = 0n;
   let netProfitUsdMicro = 0n;
   let netMarginBps = 0n;
+  let sizingBinding = null;
+  let optimalFlashLoanRaw = null;
 
-  if (!skipReason) {
+  if (!skipReason && live) {
+    const sized = sizeRebaseRouteExact({
+      buyDexRedeem: direction === DIR_BUY_DEX_REDEEM_VAULT, newRateWad, vaultFeeBps, flashFeeBps: flashLoanFeeBps, quote: live.quote,
+      vaultCapRaw: live.vaultCapRaw, lenderRaw: live.lenderRaw, maxFlashRaw: mulDivFloor(maxFlashLoanUsdMicro, assetScale, live.assetPriceUsdMicro),
+    });
+    sizingBinding = sized.binding;
+    optimalFlashLoanRaw = sized.amountRaw;
+    optimalFlashLoanUsdMicro = rawToUsd(sized.amountRaw);
+    if (optimalFlashLoanUsdMicro <= 0n) {
+      skipReason = "ZERO_OPTIMAL_SIZE";
+    } else {
+      bufferConsumedUsdMicro = mulDivCeil(sized.drawRaw, live.assetPriceUsdMicro, assetScale);
+      bufferCapped = sized.binding === "vault_capacity";
+      grossProfitUsdMicro = mulDivFloor(optimalFlashLoanUsdMicro, grossSpreadWad, WAD);
+      flashLoanFeeUsdMicro = mulDivCeil(optimalFlashLoanUsdMicro, flashLoanFeeBps, BPS);
+      dexFeeUsdMicro = mulDivCeil(optimalFlashLoanUsdMicro, dexSwapFeeBps, BPS);
+      vaultFeeUsdMicro = mulDivCeil(optimalFlashLoanUsdMicro, vaultFeeBps, BPS);
+      netProfitUsdMicro = rawToUsd(sized.profitRaw) - gasCostUsdMicro; // exact route profit, floored, minus gas
+      totalCostUsdMicro = grossProfitUsdMicro - netProfitUsdMicro;
+      priceImpactUsdMicro = maxBig(0n, totalCostUsdMicro - flashLoanFeeUsdMicro - dexFeeUsdMicro - vaultFeeUsdMicro - gasCostUsdMicro);
+      netMarginBps = (netProfitUsdMicro * BPS) / optimalFlashLoanUsdMicro;
+      if (netProfitUsdMicro <= 0n) skipReason = "NON_POSITIVE_NET_PROFIT";
+      else if (netProfitUsdMicro < minNetProfitUsdMicro) skipReason = "BELOW_MIN_NET_PROFIT_HURDLE";
+      else if (netMarginBps < minNetMarginBps) skipReason = "BELOW_MIN_NET_MARGIN_HURDLE";
+    }
+  } else if (!skipReason) {
     // Concave optimum: Pi(Q) = e*Q - (k / D) * Q^2 - gas  =>  Q* = (e * D) / (2 * k)
     unconstrainedOptimalUsdMicro = mulDivFloor(netLinearEdgeWad, dexPoolLiquidityUsdMicro, 2n * impactCoeffWad);
 
@@ -333,6 +371,12 @@ export function evaluateRebaseArb(input, cfg = {}) {
     totalCostUsdMicro,
     netProfitUsdMicro,
     netMarginBps,
+    sizing: live ? SIZING_LIVE : SIZING_STATIC_FALLBACK,
+    sizingFallbackReason: live ? null : (input.sizingFallbackReason ?? "NO_ONCHAIN_DEPTH"),
+    sizingBinding: executable ? sizingBinding : null,
+    optimalFlashLoanRaw: executable ? optimalFlashLoanRaw : null,
+    flashAssetAddress: live?.assetAddress ?? null,
+    liveDepthEvidence: live?.evidence ?? null,
   };
 }
 
@@ -354,6 +398,12 @@ export function buildRebaseArbPlan(result) {
     netProfitUsdMicro: result.netProfitUsdMicro,
     netMarginBps: result.netMarginBps,
     zeroExcessRevertGuaranteed: result.zeroExcessRevertGuaranteed,
+    sizing: result.sizing,
+    sizingFallbackReason: result.sizingFallbackReason,
+    sizingBinding: result.sizingBinding,
+    optimalFlashLoanRaw: result.optimalFlashLoanRaw,
+    flashAssetAddress: result.flashAssetAddress,
+    liveDepthEvidence: result.liveDepthEvidence,
     level: result.rebaseJumpDetected ? "REBASE_BLOCK_JUMP" : "RATE_DISLOCATION",
     dryRun: true,
     broadcast: BROADCAST_CAPABLE,
@@ -500,6 +550,64 @@ export function sampleRebaseArbInputs(nowMs) {
   ];
 }
 
+const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+const liveDepthConfigured = (v) => Boolean(v.assetAddress && v.assetPriceUsd && v.flashLiquidityHolder);
+
+/**
+ * { liveDepth, reason } for one vault row: liveDepth carries the exact quote and the capacities read at `head`; null with
+ * a static-fallback reason when the row is not configured for it or a read is unavailable (the scan never fails on it).
+ */
+async function liveDepthFor(rpc, head, v, pv, shape) {
+  if (!liveDepthConfigured(v)) return { liveDepth: null, reason: "LIVE_DEPTH_UNCONFIGURED" };
+  if (!shape || pv.rateWad === null) return { liveDepth: null, reason: "LIVE_DEPTH_READ_FAILED" };
+  try {
+    const v2 = String(v.poolKind || "v3_slot0").toLowerCase() === "v2_reserves";
+    let down = pv.poolRateWad;
+    let up = pv.poolRateUpWad;
+    if (!v2) {
+      if (pv.sqrtPriceX96 === null) return { liveDepth: null, reason: "LIVE_DEPTH_READ_FAILED" };
+      down = poolRateWadFromSqrtPriceX96(pv.sqrtPriceX96, shape);
+      up = poolRateWadFromSqrtPriceX96(pv.sqrtPriceX96, { ...shape, roundUp: true });
+    }
+    if (down === null || up === null) return { liveDepth: null, reason: "LIVE_DEPTH_READ_FAILED" };
+    const direction = pv.rateWad > up ? DIR_BUY_DEX_REDEEM_VAULT : pv.rateWad < down ? DIR_DEPOSIT_VAULT_SELL_DEX : null;
+    if (!direction) return { liveDepth: null, reason: "NO_DISLOCATION" };
+    const buy = direction === DIR_BUY_DEX_REDEEM_VAULT;
+    const L = pv.live;
+    const vaultCapRaw = buy ? L.redeemBufRaw : L.maxDepositRaw;
+    if (L.lenderRaw == null || vaultCapRaw == null) return { liveDepth: null, reason: "LIVE_DEPTH_READ_FAILED" };
+    const assetPriceUsdMicro = reqPos("assetPriceUsdMicro", parseDecimalToScaled("assetPriceUsd", v.assetPriceUsd, 6));
+    const assetDecimals = shape.vaultIsToken0 ? shape.token1Decimals : shape.token0Decimals;
+    const base = { direction, vaultCapRaw, lenderRaw: L.lenderRaw, assetDecimals, assetPriceUsdMicro, assetAddress: v.assetAddress.toLowerCase() };
+    const evidence = { blockNumber: head.number, capacitySource: buy ? "redeem_buffer_balance" : "max_deposit", vaultCapRaw, lenderRaw: L.lenderRaw };
+    const safe = (q) => (x) => { try { return q(x); } catch { return null; } }; // an invariant failure is an infeasible size
+    if (v2) {
+      if (!pv.reserves) return { liveDepth: null, reason: "LIVE_DEPTH_READ_FAILED" };
+      const [rv, ra] = shape.vaultIsToken0 ? pv.reserves : [pv.reserves[1], pv.reserves[0]];
+      const feeBps = BigInt(v.dexSwapFeeBps ?? 30);
+      const [rIn, rOut] = buy ? [ra, rv] : [rv, ra];
+      return { reason: null, liveDepth: { ...base, dexSwapFeeBps: feeBps, quote: safe((x) => quoteV2ExactIn(x, rIn, rOut, feeBps)), evidence: { ...evidence, poolKind: "v2_reserves", reserves: pv.reserves } } };
+    }
+    if (L.liquidity == null || L.feePpm == null || L.tickSpacing == null || pv.tick == null) return { liveDepth: null, reason: "LIVE_DEPTH_READ_FAILED" };
+    const zeroForOne = buy ? !shape.vaultIsToken0 : shape.vaultIsToken0;
+    const count = reqInt("tickScanCount", Number(v.tickScanCount ?? DEFAULT_TICK_SCAN_COUNT), { min: 1, max: MAX_TICK_SCAN_COUNT });
+    const boundaries = v3Boundaries(pv.tick, L.tickSpacing, zeroForOne, count);
+    const ticks = await readV3TicksAtBlock(rpc, head.number, { pool: v.poolAddress.toLowerCase(), boundaries, sqrtPriceX96: pv.sqrtPriceX96, liquidity: L.liquidity });
+    const pool = { sqrtPriceX96: pv.sqrtPriceX96, liquidity: L.liquidity, zeroForOne, feePpm: L.feePpm, ticks, limitX96: sqrtPriceAtTick(boundaries[count]) };
+    return {
+      reason: null,
+      liveDepth: {
+        ...base, dexSwapFeeBps: (L.feePpm + 99n) / 100n, quote: safe((x) => quoteV3ExactIn(x, pool)),
+        evidence: { ...evidence, poolKind: "v3_slot0", sqrtPriceX96: pv.sqrtPriceX96, liquidity: L.liquidity, feePpm: L.feePpm, tickSpacing: L.tickSpacing, ticksRead: count },
+      },
+    };
+  } catch (e) {
+    // the pool moved between the head read and the pinned tick read: the snapshot is not one block, refuse the row
+    if (e?.code === "LIVE_DEPTH_STATE_MISMATCH") return { liveDepth: null, reason: null, refuse: e.code };
+    return { liveDepth: null, reason: "LIVE_DEPTH_READ_FAILED" };
+  }
+}
+
 function rateFnForMethod(method) {
   const m = String(method || "convertToAssets");
   if (m === "getPooledEthByShares") return { fn: FN_GET_POOLED_ETH_BY_SHARES, args: [WAD] };
@@ -556,6 +664,25 @@ export async function scanRebaseArb({ cfg, rpc, nowMs = Date.now(), sample = fal
         calls.push({ target: poolAddr, fn: FN_SLOT0, args: [] });
         callMeta.push({ idx, role: "slot0" });
       }
+      // Live depth, read in this same head-pinned multicall: pool liquidity / fee / spacing, the lender's and the
+      // redeem buffer's asset balances, and the vault's maxDeposit. A row without these addresses keeps static sizing.
+      if (liveDepthConfigured(v)) {
+        const asset = reqAddress(`vaults[${idx}].assetAddress`, v.assetAddress);
+        const live = [
+          { target: asset, fn: FN_BALANCE_OF, args: [reqAddress(`vaults[${idx}].flashLiquidityHolder`, v.flashLiquidityHolder)], role: "lenderRaw" },
+          { target: asset, fn: FN_BALANCE_OF, args: [reqAddress(`vaults[${idx}].redeemBufferAddress`, v.redeemBufferAddress ?? vaultAddr)], role: "redeemBufRaw" },
+          { target: vaultAddr, fn: FN_MAX_DEPOSIT, args: [reqAddress(`vaults[${idx}].receiverAddress`, v.receiverAddress ?? ZERO_ADDRESS)], role: "maxDepositRaw" },
+          ...(poolKind === "v2_reserves" ? [] : [
+            { target: poolAddr, fn: FN_POOL_LIQUIDITY, args: [], role: "liquidity" },
+            { target: poolAddr, fn: FN_POOL_FEE, args: [], role: "feePpm" },
+            { target: poolAddr, fn: FN_POOL_TICK_SPACING, args: [], role: "tickSpacing" },
+          ]),
+        ];
+        for (const { role, ...c } of live) {
+          calls.push(c);
+          callMeta.push({ idx, role, live: true });
+        }
+      }
     }
 
     // Vault rate and pool price come from one block on the VERIFIED chain; a head that is not provably live is our
@@ -564,7 +691,7 @@ export async function scanRebaseArb({ cfg, rpc, nowMs = Date.now(), sample = fal
       chainId: cfg.chainId, nowMs, maxHeadAgeMs: cfg.maxTelemetryAgeMs ?? 30_000n, trustedTimes, headLiveness,
     });
     const chainName = chainNameForId(chainId);
-    const perVault = vaults.map(() => ({ rateWad: null, sqrtPriceX96: null, poolRateWad: null, poolRateUpWad: null, error: null }));
+    const perVault = vaults.map(() => ({ rateWad: null, sqrtPriceX96: null, poolRateWad: null, poolRateUpWad: null, error: null, live: {}, liveError: null }));
     // Token decimals and the pool orientation come from the row and never default: a row without them is refused.
     const poolShape = vaults.map((v) => (
       Number.isSafeInteger(v.token0Decimals) && Number.isSafeInteger(v.token1Decimals) && typeof v.vaultIsToken0 === "boolean"
@@ -573,8 +700,12 @@ export async function scanRebaseArb({ cfg, rpc, nowMs = Date.now(), sample = fal
     ));
 
     for (let i = 0; i < replies.length; i++) {
-      const { idx, role } = callMeta[i];
+      const { idx, role, live } = callMeta[i];
       const rep = replies[i];
+      if (live) {
+        perVault[idx].live[role] = rep.ok ? rep.value[0] : null; // a failed live read degrades this row's sizing only
+        continue;
+      }
       if (!rep.ok) {
         perVault[idx].error = rep.error;
         continue;
@@ -583,8 +714,10 @@ export async function scanRebaseArb({ cfg, rpc, nowMs = Date.now(), sample = fal
         perVault[idx].rateWad = rep.value[0];
       } else if (role === "slot0") {
         perVault[idx].sqrtPriceX96 = rep.value[0];
+        perVault[idx].tick = rep.value[1];
       } else if (role === "v2Reserves" && poolShape[idx]) {
         const [r0, r1] = rep.value;
+        perVault[idx].reserves = [r0, r1];
         const { token0Decimals, token1Decimals, vaultIsToken0 } = poolShape[idx];
         const args = [
           vaultIsToken0 ? r0 : r1,
@@ -600,16 +733,20 @@ export async function scanRebaseArb({ cfg, rpc, nowMs = Date.now(), sample = fal
       }
     }
 
+    // Round 2 (V3 rows with a dislocation): the tick boundaries the swap would cross, pinned to the witnessed head block.
+    const liveDepths = await Promise.all(vaults.map((v, idx) => (rowChainSkip(v, chainId) ? { liveDepth: null, reason: null } : liveDepthFor(rpc, head, v, perVault[idx], poolShape[idx]))));
+
     const nowBig = BigInt(nowMs);
     const ids = vaults.map((v, idx) => v.opportunityId || `rebase-${chainName}-${String(v.vaultSymbol || idx).toLowerCase()}`);
     assertUniqueOpportunityIds(ids, "vaults file");
     const results = vaults.map((v, idx) => {
       const pv = perVault[idx];
       const id = ids[idx];
-      const chainSkip = rowChainSkip(v, chainId) ?? (poolShape[idx] ? null : "POOL_DECIMALS_REQUIRED");
+      const chainSkip = rowChainSkip(v, chainId) ?? (poolShape[idx] ? null : "POOL_DECIMALS_REQUIRED") ?? liveDepths[idx].refuse ?? null;
       if (chainSkip) {
         return { scanner: SCANNER_NAME, opportunityId: reqId("opportunityId", id), chain: chainName, chainId, action: ACTION_SKIP, executable: false, skipReason: chainSkip, dryRun: true, broadcast: BROADCAST_CAPABLE };
       }
+      const ld = liveDepths[idx];
       const prevEntry = rateHistory.get(id);
       let prevRateWad = prevEntry?.rateWad ?? pv.rateWad;
       let blocksSinceRebase = 0n;
@@ -648,8 +785,10 @@ export async function scanRebaseArb({ cfg, rpc, nowMs = Date.now(), sample = fal
           maxFlashLoanUsdMicro: parseDecimalToScaled("maxFlashLoanUsd", v.maxFlashLoanUsd ?? "500000", 6),
           gasCostUsdMicro: parseDecimalToScaled("gasCostUsd", v.gasCostUsd ?? "1", 6),
           flashLoanFeeBps: BigInt(v.flashLoanFeeBps ?? 0),
-          dexSwapFeeBps: BigInt(v.dexSwapFeeBps ?? 1),
+          dexSwapFeeBps: ld.liveDepth?.dexSwapFeeBps ?? BigInt(v.dexSwapFeeBps ?? 1),
           vaultFeeBps: BigInt(v.vaultFeeBps ?? 0),
+          liveDepth: ld.liveDepth,
+          sizingFallbackReason: ld.reason,
           blocksSinceRebase,
           timestampMs: nowBig,
           nowMs: nowBig,
