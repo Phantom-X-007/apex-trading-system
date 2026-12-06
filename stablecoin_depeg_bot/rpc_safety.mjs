@@ -863,15 +863,16 @@ export async function getGasPriceWei(rpc) {
 }
 
 export async function getEip1559FeeWei(rpc, head = null) {
+  // The tip read does not depend on the head: both start together (one round trip, not two). A failed or malformed tip
+  // (some L2 / alt-EVM RPCs omit eth_maxPriorityFeePerGas) resolves to null, so it can never reject unhandled when the
+  // head read throws first.
+  const tipRead = Promise.resolve()
+    .then(() => rpc.call("eth_maxPriorityFeePerGas", []))
+    .then((tipHex) => quantityToBig(tipHex, "maxPriorityFeePerGas"))
+    .catch(() => null);
   const blk = head ?? (await getHead(rpc));
   if (blk.baseFeePerGas != null && blk.baseFeePerGas > 0n) {
-    let priorityFeeWei = 100_000_000n; // 0.1 gwei conservative fallback tip
-    try {
-      const tipHex = await rpc.call("eth_maxPriorityFeePerGas", []);
-      priorityFeeWei = quantityToBig(tipHex, "maxPriorityFeePerGas");
-    } catch {
-      /* some L2/alt-EVM RPCs omit eth_maxPriorityFeePerGas */
-    }
+    const priorityFeeWei = (await tipRead) ?? 100_000_000n; // 0.1 gwei conservative fallback tip
     return { baseFeeWei: blk.baseFeePerGas, priorityFeeWei, blockNumber: blk.number, blockTimestampS: blk.timestampS };
   }
   const gasPriceWei = await getGasPriceWei(rpc);

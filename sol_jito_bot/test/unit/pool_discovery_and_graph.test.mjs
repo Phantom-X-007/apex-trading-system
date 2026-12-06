@@ -340,6 +340,12 @@ test("3-hop and 4-hop cycles, per-pair top-4 TVL cap and Drift exclusion", () =>
   assert.deepEqual([...blocked.poolsById.keys()].sort(), ["ok1", "ok2"]);
   assert.throws(() => new RouteGraph([], { baseMint: "drift_v2" }), RangeError);
   assert.equal(normalizeGraphPool({ ...gp("x", A, B), programId: "drift" }).reason, "BLOCKED_PROTOCOL_DRIFT");
+  // Hard Line 5 covers Drift's staked SOL through the same central rule: by mint (either side), by pool name, as the base.
+  assert.equal(normalizeGraphPool(gp("x", A, SUPPORTED_LSTS.dSOL.mint)).reason, "BLOCKED_PROTOCOL_DRIFT");
+  assert.equal(normalizeGraphPool(gp("x", SUPPORTED_LSTS.dSOL.mint, B)).reason, "BLOCKED_PROTOCOL_DRIFT");
+  assert.equal(normalizeGraphPool({ ...gp("x", A, B), name: "dSOL-SOL" }).reason, "BLOCKED_PROTOCOL_DRIFT");
+  assert.equal(normalizeGraphPool(gp("x", A, SUPPORTED_LSTS.JitoSOL.mint)).ok, true, "JitoSOL pools still enter the graph");
+  assert.throws(() => new RouteGraph([], { baseMint: SUPPORTED_LSTS.dSOL.mint }), RangeError);
   assert.equal(normalizeGraphPool(gp("x", A, A)).reason, "IDENTICAL_MINTS");
   assert.equal(normalizeGraphPool({ ...gp("x", A, B), feeRatePpm: PPM }).ok, false);
 });
@@ -921,14 +927,15 @@ test("Catalog HTTP is GET-only, https, host-allowlisted, redirect-free, size-cap
   await assert.rejects(() => fetchJsonGet(notOk, "https://api.orca.so/v2"), /HTTP 503/);
 });
 
-test("Sanctum Infinity catalog covers JitoSOL/mSOL/bSOL/INF/dSOL and labels its TVL basis honestly", () => {
+test("Sanctum Infinity catalog covers JitoSOL/mSOL/bSOL/INF, refuses dSOL (Hard Line 5) and labels its TVL basis honestly", () => {
   const solValues = Object.fromEntries(Object.values(SUPPORTED_LSTS).map((l) => [l.mint, "1275866054"]));
   const tvls = Object.fromEntries(Object.values(SUPPORTED_LSTS).map((l) => [l.mint, "10416036201379766"]));
-  delete tvls[SUPPORTED_LSTS.dSOL.mint];
+  // dSOL has a complete, valid row here: it is refused for what it is, not for a missing number.
   const built = buildSanctumCatalog(solValues, tvls, 150_000_000n);
   assert.equal(built.pools.length, 4);
-  assert.equal(built.rejected.length, 1);
-  assert.equal(built.rejected[0].poolId, "sanctum_infinity:dSOL");
+  assert.deepEqual(built.rejected, [{ poolId: "sanctum_infinity:dSOL", reason: "BLOCKED_PROTOCOL_DRIFT" }]);
+  const partial = buildSanctumCatalog(solValues, { ...tvls, [SUPPORTED_LSTS.bSOL.mint]: undefined }, 150_000_000n);
+  assert.deepEqual(partial.rejected.map((r) => r.reason).sort(), ["BLOCKED_PROTOCOL_DRIFT", "INVALID_CATALOG_ROW"], "a missing number still rejects its own row");
   const jito = built.pools.find((p) => p.pool.poolId === "sanctum_infinity:JitoSOL").pool;
   assert.equal(jito.mintB, WSOL_MINT);
   assert.equal(jito.expectsPoolAccount, false);
@@ -992,11 +999,13 @@ test("Feeder end-to-end: paginates 4 sources, dedupes, blocks Drift, refreshes c
   assert.equal(res.readOnly, true);
   assert.equal(res.sources.orca_whirlpool.pages, 2);
   assert.equal(res.sources.orca_whirlpool.rows, 3, "boundary duplicate row is returned by the API");
-  assert.equal(res.sources.sanctum_infinity.rows, 5);
+  assert.equal(res.sources.sanctum_infinity.rows, 4, "JitoSOL, mSOL, bSOL, INF: Drift's dSOL is not a catalog row (Hard Line 5)");
   const byVenue = {};
   for (const p of res.pools) byVenue[p.venue] = (byVenue[p.venue] ?? 0) + 1;
-  assert.deepEqual(byVenue, { orca_whirlpool: 2, raydium_clmm: 1, meteora_dlmm: 1, sanctum_infinity: 5 });
-  assert.equal(res.rejections.counts.BLOCKED_PROTOCOL_DRIFT, 1, "Raydium Drift-tagged row blocked");
+  assert.deepEqual(byVenue, { orca_whirlpool: 2, raydium_clmm: 1, meteora_dlmm: 1, sanctum_infinity: 4 });
+  assert.equal(res.rejections.counts.BLOCKED_PROTOCOL_DRIFT, 2, "Raydium Drift-tagged row and the Sanctum dSOL entry blocked");
+  assert.ok(res.pools.every((p) => p.mintA !== SUPPORTED_LSTS.dSOL.mint && p.mintB !== SUPPORTED_LSTS.dSOL.mint), "no verified pool trades dSOL");
+  assert.ok(w.http.every((h) => !h.url.includes(SUPPORTED_LSTS.dSOL.mint)), "the dSOL mint is not even sent to a catalog API");
   assert.ok(w.http.every((h) => h.method === "GET" && h.redirect === "error"));
   assert.ok(w.http.every((h) => CATALOG_HOST_ALLOWLIST.has(new URL(h.url).hostname)));
   assert.ok(w.http.every((h) => new URL(h.url).protocol === "https:"));
@@ -1201,10 +1210,10 @@ test("runScanOnce --live-catalog stays disarmed + read-only, reports pools/graph
     assert.equal(lc.ok, true);
     assert.equal(lc.readOnly, true);
     assert.equal(lc.wallClockTtlUsed, false);
-    assert.equal(lc.verifiedPoolCount, 9);
-    assert.deepEqual(lc.verifiedPoolsByVenue, { orca_whirlpool: 2, raydium_clmm: 1, meteora_dlmm: 1, sanctum_infinity: 5 });
+    assert.equal(lc.verifiedPoolCount, 8);
+    assert.deepEqual(lc.verifiedPoolsByVenue, { orca_whirlpool: 2, raydium_clmm: 1, meteora_dlmm: 1, sanctum_infinity: 4 });
     assert.equal(lc.pricedPoolCount, 4, "Sanctum LST entries are verified but unpriced");
-    assert.deepEqual(lc.unpricedPoolsByVenue, { sanctum_infinity: 5 });
+    assert.deepEqual(lc.unpricedPoolsByVenue, { sanctum_infinity: 4 });
     assert.ok(lc.graphs[WSOL_MINT].structuralRoutes > 0);
     assert.ok(lc.graphs[WSOL_MINT].quotableRoutes >= 1);
     assert.equal(lc.graphs[WSOL_MINT].acceptedPools, 4, "unpriced pools never enter route enumeration");
@@ -1222,10 +1231,10 @@ test("runScanOnce --live-catalog stays disarmed + read-only, reports pools/graph
 
     // Persisted status contains the block; BigInt values serialised as strings.
     const written = JSON.parse(fs.readFileSync(cfg.statusPath, "utf8"));
-    assert.equal(written.liveCatalog.verifiedPoolCount, 9);
+    assert.equal(written.liveCatalog.verifiedPoolCount, 8);
     assert.equal(written.broadcastsAttempted, 0);
     const events = fs.readFileSync(cfg.eventsPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    assert.equal(events.at(-1).liveCatalogVerifiedPools, 9);
+    assert.equal(events.at(-1).liveCatalogVerifiedPools, 8);
     assert.equal(events.at(-1).broadcastsAttempted, 0);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1240,8 +1249,8 @@ test("runScanOnce --live-catalog stays disarmed + read-only, reports pools/graph
     assert.equal("liveCatalog" in res.status, false);
     assert.equal(netCalls, 0);
     assert.equal(res.status.engines.lendingLiquidations.executableCount, 3);
-    assert.equal(res.status.engines.sanctumLstClmm.executableCount, 4);
-    assert.equal(res.status.dryRunGuardDecisionsCount, 7);
+    assert.equal(res.status.engines.sanctumLstClmm.executableCount, 3);
+    assert.equal(res.status.dryRunGuardDecisionsCount, 6);
     assert.equal(res.status.broadcastsAttempted, 0);
   } finally {
     fs.rmSync(sdir, { recursive: true, force: true });
@@ -1334,5 +1343,5 @@ test("runLiveCatalogStage builds graphs for WSOL and USDC bases from verified po
   assert.deepEqual(Object.keys(stage.graphs).sort(), [USDC_MINT, WSOL_MINT].sort());
   assert.equal(stage.graphs[WSOL_MINT].baseMint, WSOL_MINT);
   assert.ok(stage.graphs[USDC_MINT].structuralRoutes > 0);
-  assert.equal(stage.rejections.counts.BLOCKED_PROTOCOL_DRIFT, 1);
+  assert.equal(stage.rejections.counts.BLOCKED_PROTOCOL_DRIFT, 2, "the Drift-tagged Raydium row and the Sanctum dSOL entry");
 });

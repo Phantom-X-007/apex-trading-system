@@ -2,7 +2,7 @@
  * APEX Wave 19-A — Sanctum Infinity / LST Instant-Unstake & CLMM Atomic Flash-Arb Evaluator.
  *
  * Supported LSTs ONLY:
- *   - JitoSOL, mSOL, bSOL, INF, dSOL
+ *   - JitoSOL, mSOL, bSOL, INF (dSOL is catalogued but refused: it is Drift's, Hard Line 5)
  *
  * Verified Spot / CLMM / DLMM / CLOB Venues ONLY:
  *   - Orca Whirlpool (`orca_whirlpool`)
@@ -36,7 +36,10 @@ import {
   errText,
   formatLamportsAsSol,
   formatUsdMicros,
+  DRIFT_DSOL_MINT,
+  findBlockedProtocolPath,
   isBlockedProtocol,
+  isDriftStakedSol,
   maxBigInt,
   mulDivDown,
   mulDivUp,
@@ -82,10 +85,18 @@ export const SUPPORTED_LSTS = Object.freeze({
   }),
   dSOL: Object.freeze({
     symbol: "dSOL",
-    mint: "Dso1bDeDjCQxTrWHqUUi63oBvV7Mdm6WaobLbQ7gnPQ",
+    mint: DRIFT_DSOL_MINT,
     decimals: 9,
   }),
 });
+
+/**
+ * Hard Line 5: Drift's staked SOL (dSOL) is a Drift product even though a Sanctum SPL pool issues it. Its metadata stays in
+ * `SUPPORTED_LSTS` so the read-only catalog can recognise the mint, but it is never tradable. The rule itself lives in
+ * `sol_rpc_safety.mjs` (`isBlockedProtocol`, `isDriftStakedSol`, `findBlockedProtocolPath`) so the signer, the executor and
+ * every scanner share one copy; `evaluateLstClmmArb` walks the whole candidate with it, the `execution` block included.
+ */
+export { DRIFT_DSOL_MINT, isDriftStakedSol };
 
 export const VERIFIED_CLMM_VENUES = Object.freeze({
   orca_whirlpool: Object.freeze({
@@ -211,15 +222,28 @@ export function evaluateLstClmmArb(opportunity, jitoConfig = {}) {
     }
   }
 
+  // 1b. Hard Line 5: Drift and Drift's dSOL are refused wherever the candidate names them: any field (symbol, mint as
+  //     text or raw bytes), and anywhere inside a supplied `execution` block (program ids, accounts, lookup tables,
+  //     instruction data). A candidate labelled JitoSOL whose instructions swap dSOL is a dSOL candidate.
+  const namedField = ["lstSymbol", "lstMint", "mint", "inputMint", "outputMint"].find((f) => isBlockedProtocol(opportunity?.[f]));
+  const blockedPath = namedField ?? findBlockedProtocolPath(opportunity);
+  if (blockedPath != null) {
+    return reject("BLOCKED_PROTOCOL_DRIFT", `Rejected fail-closed: Drift / Drift's dSOL (Hard Line 5) found in ${blockedPath}`, {
+      blocked: true,
+      blockedField: blockedPath,
+    });
+  }
+
   // 2. Strict allowlist verification for LST, CLMM venue, flash provider, and Sanctum venue
-  const lstMeta = SUPPORTED_LSTS[lstSymbol];
-  if (!lstMeta) {
+  const lstMeta = Object.hasOwn(SUPPORTED_LSTS, lstSymbol) ? SUPPORTED_LSTS[lstSymbol] : null;
+  if (!lstMeta || isDriftStakedSol(lstMeta.symbol) || isDriftStakedSol(lstMeta.mint)) {
     return reject(
       "UNSUPPORTED_LST",
-      `LST '${lstSymbol}' is not in verified allowlist (JitoSOL, mSOL, bSOL, INF, dSOL)`,
+      `LST '${lstSymbol}' is not in verified allowlist (JitoSOL, mSOL, bSOL, INF)`,
     );
   }
-  const dexMeta = VERIFIED_CLMM_VENUES[dexVenue];
+  // Own keys only: `VERIFIED_CLMM_VENUES["constructor"]` is truthy on a plain object lookup and would pass as a verified venue.
+  const dexMeta = Object.hasOwn(VERIFIED_CLMM_VENUES, dexVenue) ? VERIFIED_CLMM_VENUES[dexVenue] : null;
   if (!dexMeta) {
     return reject(
       "UNVERIFIED_CLMM_VENUE",
