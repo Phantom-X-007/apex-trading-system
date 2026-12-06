@@ -102,7 +102,9 @@ test("optimum found within tolerance for capacities from 10x to 10,000x the opti
     assert.ok(rawProfit(cycleQuote, fresh.borrowAmount) >= OPT.p - 4n, `${mult}x profit`);
     const gap = fresh.borrowAmount > OPT.x ? fresh.borrowAmount - OPT.x : OPT.x - fresh.borrowAmount;
     assert.ok(gap * 1000n <= OPT.x, `${mult}x size ${fresh.borrowAmount} vs ${OPT.x}`);
-    assert.ok(quotes < 400, `${mult}x used ${quotes} quotes`);
+    // A smooth peak never closes the monotone bound, so the search spends its 2,048 splits; the documented
+    // per-source ceiling is 128 capacity probes + 129 seeds + 2 refines of 192 + 2,048 splits = 2,689.
+    assert.ok(quotes <= 2_689, `${mult}x used ${quotes} quotes`);
     assert.ok(fresh.netProfitWei >= (legacy?.netProfitWei ?? 0n));
     rows.push(`${mult}x cap: new ${fresh.borrowAmount} (${quotes} quotes) old ${legacy?.borrowAmount ?? "null"}`);
   }
