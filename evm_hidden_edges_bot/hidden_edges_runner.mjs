@@ -31,7 +31,7 @@ import {
   LiveSignerError, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
-import { createEvmPushSet, takeAdmittedHeads, WS_CHAIN_ID_REQUEST, parseExpectedChainId, wsChainIdVerdict } from "../keepers_evm/push_trigger.mjs";
+import { createEvmPushSet, createPollDeadline, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "../keepers_evm/push_trigger.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const HIDDEN_EDGES_SOAK_METRICS = new SoakMetrics();
@@ -197,6 +197,7 @@ export function createWsNewHeadsTrigger({
   WebSocketImpl = globalThis.WebSocket,
   reconnectDelayMs = 1_500,
   maxReconnectDelayMs = 30_000,
+  chainIdTimeoutMs = WS_CHAIN_ID_TIMEOUT_MS,
   env = process.env,
 } = {}) {
   assertDryRunOnly(env);
@@ -210,10 +211,9 @@ export function createWsNewHeadsTrigger({
   }
 
   let closed = false;
-  // W68 round 3: the trigger filters nothing but an exact repeat of the head the gate last accepted (multi-endpoint
-  // fan-in). Duplicates, regressions, gaps and catch-up rollbacks are the gate's job, and the gate commits its watermark
-  // only when a head is ADMITTED, so a refused / failed head (wrong-chain, fabricated, fork) can never mask honest heads.
-  // `lastAcceptedBlock` is observation only.
+  // W68 round 4: a pushed head is a wake-up only (every cycle reads its own head over HTTP). The trigger filters nothing
+  // but an exact repeat (same number + hash) of the last head it passed on (multi-endpoint fan-in); it never refuses a
+  // different head. `lastAcceptedBlock` is observation only.
   const wantChainId = parseExpectedChainId(expectedChainId);
   const refusedEndpoints = new Set(); // wrong-chain sockets: closed and never reconnected
   let lastAcceptedBlock = null;
@@ -253,6 +253,23 @@ export function createWsNewHeadsTrigger({
     }
     sockets.set(idx, ws);
     let chainOk = wantChainId === null; // per connection: a reconnect proves its chain again
+    // W68 round 4: an unproven socket must answer eth_chainId within chainIdTimeoutMs (from construction, so a socket that
+    // never opens is covered too); silence closes it and the normal backoff reconnects it.
+    let chainTimer = null;
+    const clearChainTimer = () => {
+      if (chainTimer) clearTimeout(chainTimer);
+      chainTimer = null;
+    };
+    if (!chainOk) {
+      chainTimer = setTimeout(() => {
+        chainTimer = null;
+        if (closed || chainOk) return;
+        errorCount++;
+        onError({ endpoint: ep.redacted, error: "CHAIN_ID_TIMEOUT: no eth_chainId reply, reconnecting" });
+        try { ws.close(); } catch { /* ignore */ }
+      }, chainIdTimeoutMs);
+      if (typeof chainTimer.unref === "function") chainTimer.unref();
+    }
 
     const handleOpen = () => {
       if (closed) {
@@ -282,6 +299,7 @@ export function createWsNewHeadsTrigger({
       if (!chainOk) {
         const verdict = wsChainIdVerdict(msg, wantChainId);
         if (verdict === null) return; // nothing is read from a socket before its chain is proven
+        clearChainTimer();
         if (verdict !== "OK") {
           errorCount++;
           if (verdict === "WRONG_CHAIN") refusedEndpoints.add(idx);
@@ -309,10 +327,9 @@ export function createWsNewHeadsTrigger({
       const hash = typeof h.hash === "string" && /^0x[0-9a-fA-F]{64}$/.test(h.hash) ? h.hash.toLowerCase() : null;
       if (lastAcceptedBlock !== null && number === lastAcceptedBlock && hash === lastAcceptedHash) return; // fan-in repeat
       triggersEmitted++;
-      if (onHead({ endpoint: ep.redacted, number, timestampS, baseFeePerGas, hash, rawHead: h }) !== false) {
-        lastAcceptedBlock = number;
-        lastAcceptedHash = hash;
-      }
+      lastAcceptedBlock = number; // fan-in filter + observation (never a refusal of a different head)
+      lastAcceptedHash = hash;
+      onHead({ endpoint: ep.redacted, number, timestampS, baseFeePerGas, hash, rawHead: h });
     };
 
     const handleError = (ev) => {
@@ -321,6 +338,7 @@ export function createWsNewHeadsTrigger({
     };
 
     const handleClose = () => {
+      clearChainTimer();
       if (sockets.get(idx) === ws) sockets.delete(idx);
       if (!closed) {
         try { onClose({ endpoint: ep.redacted, openSockets: sockets.size }); } catch { /* observer never breaks reconnects */ }
@@ -1906,8 +1924,8 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     let last = null;
     let failed = false;
 
-    // W68 push-by-default: the newHeads stream (primary scanner chain) triggers cycles; the poll timer runs a cycle only
-    // while some enabled scanner chain has no healthy stream (no WS, another chain, stale, or a failed gap catch-up).
+    // W68 push-by-default: the newHeads stream (primary scanner chain) wakes cycles (each cycle reads its own head over
+    // HTTP); the poll runs on its own deadline and starts a cycle while some enabled scanner chain has no healthy stream.
     const primaryChainId = cfg.firepit?.chainId || cfg.morpho?.chainId || cfg.euler?.chainId || 1;
     const scannerCfgs = [cfg.firepit, cfg.morpho, cfg.euler].filter((s) => s && s.enabled);
     const primaryRpcUrls = scannerCfgs.find((s) => Number(s.chainId) === Number(primaryChainId) && s.rpcUrls?.length)?.rpcUrls ?? [];
@@ -1922,18 +1940,17 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
           ],
       pollMs: args.pollMs,
       now,
-      fetchImpl: deps.pushFetchImpl ?? deps.fetchImpl ?? globalThis.fetch,
-      ...(deps.pushCatchUpFactory ? { catchUpFactory: deps.pushCatchUpFactory } : {}),
+      ...(deps.pushMinWakeSpacingMs !== undefined ? { minWakeSpacingMs: deps.pushMinWakeSpacingMs } : {}),
     });
     HIDDEN_EDGES_SOAK_METRICS.attachPushTrigger(() => push.set.health());
     let pollDue = true; // the first cycle always runs
 
     const runner = createCoalescedRunner(async () => {
-      const admitted = await takeAdmittedHeads(push.gates);
+      const woken = await push.set.takeWakes();
       const polled = pollDue;
       pollDue = false;
-      const wsHead = admitted.primary ?? null;
-      if (!polled && !wsHead) return; // push wake with nothing admissible: no cycle
+      const wsHead = woken.primary ?? null;
+      if (!polled && !wsHead) return; // a queued run whose wake an earlier cycle consumed
       // The cycle head always comes from the HTTP RPC (getHead -> STALE_HEAD rule intact); the WS head only woke us.
       if (wsHead) contextCache.invalidateBlockState();
       else contextCache.invalidateHead();
@@ -2011,7 +2028,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         onHead: (h) => {
           const ts = h.timestampS !== null && h.timestampS !== undefined ? h.timestampS * 1000n : null;
           const gate = push.gates.primary;
-          if (gate && !gate.offer({ ...h, seq: h.number, timestampMs: ts, hash: h.hash ?? null })) return false; // refused: keep the trigger watermark
+          if (gate && !gate.offer({ ...h, seq: h.number, timestampMs: ts, hash: h.hash ?? null })) return false; // exact repeat (fan-in): no extra wake
           push.set.notePush();
           if (!stop) triggerWake();
           return true;
@@ -2026,14 +2043,16 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       }
     }
 
+    // W68 round 4: the fallback poll has its own deadline; a wake neither resets nor postpones it (Gemini P1-2).
+    const pollClock = createPollDeadline({ pollMs: args.pollMs, ...(deps.monoNow ? { monoNow: deps.monoNow } : {}) });
     try {
       while (!stop) {
         await runner.trigger();
         if (deps.maxCycles && cycle >= deps.maxCycles) break;
         if (stop) break;
-        if (push.gates.primary?.hasPending()) continue;
-        const woke = await waitPollOrWake(args.pollMs);
-        if (woke !== "wake" && push.set.onPollTick()) pollDue = true;
+        let elapsed = false;
+        if (!push.set.hasPending()) elapsed = (await waitPollOrWake(pollClock.remainingMs())) !== "wake";
+        if (pollClock.consumeIfDue(elapsed) && push.set.onPollTick()) pollDue = true;
       }
     } finally {
       if (wsTrigger) wsTrigger.close();

@@ -1499,7 +1499,7 @@ export function createSuiStreamingTransport({
   const dryRunDemoted = new Map();
   let latestPushed = null;
   let latestReadEpoch = null; // epoch of the last checkpoint READ from a verified endpoint (never from a pushed header)
-  const pushRejected = { future: 0, stale: 0, regressed: 0, invalid: 0, watermarkResets: 0 };
+  const pushRejected = { future: 0, stale: 0, invalid: 0 };
   const pushMaxAge = Math.floor(Number(pushMaxAgeMs));
   if (!Number.isSafeInteger(pushMaxAge) || pushMaxAge <= 0) throw error('pushMaxAgeMs must be a positive integer');
   let streamAbort = null;
@@ -1550,10 +1550,11 @@ export function createSuiStreamingTransport({
   });
 
   /**
-   * W68 round 3: a pushed checkpoint is a WAKE-UP only. It is validated (shape, not in the future, not older than
-   * pushMaxAgeMs, not below the last accepted pushed sequence) BEFORE it touches any state; a refused header returns
-   * null and changes nothing but a counter. An accepted header only moves `latestPushed` (telemetry / regression filter)
-   * and wakes the listeners: it never seeds the gas price cache and never becomes a tick's checkpoint.
+   * W68: a pushed checkpoint is a WAKE-UP only. It is validated (shape, not in the future, not older than pushMaxAgeMs)
+   * BEFORE it touches any state; a refused header returns null and changes nothing but a counter. Round 4: there is no
+   * sequence watermark (a bogus high header can never hold back a later one). An accepted header only becomes
+   * `latestPushed` (telemetry / explicit offline benches) and wakes the listeners: it never seeds the gas price cache
+   * and never becomes a tick's checkpoint.
    */
   function pushCheckpoint(rawHeader) {
     const nowMs = now();
@@ -1573,10 +1574,6 @@ export function createSuiStreamingTransport({
       pushRejected.stale += 1;
       return null;
     }
-    if (latestPushed !== null && header.seq < latestPushed.seq) {
-      pushRejected.regressed += 1;
-      return null;
-    }
     latestPushed = header;
     streamCheckpointsReceived += 1;
     for (const listener of listeners) {
@@ -1587,23 +1584,6 @@ export function createSuiStreamingTransport({
       }
     }
     return header;
-  }
-
-  /**
-   * The keeper's pinned read refused a pushed checkpoint at/below `seq` (no such checkpoint, digest mismatch, stale):
-   * forget the pushed watermark so a bogus high header cannot hold back the honest ones behind it. Wake-up state only.
-   */
-  function resetPushedWatermark(seq) {
-    let s;
-    try {
-      s = parseExactUint(seq, 'checkpoint sequence', 0n);
-    } catch {
-      return false;
-    }
-    if (latestPushed === null || latestPushed.seq < s) return false;
-    latestPushed = null;
-    pushRejected.watermarkResets += 1;
-    return true;
   }
 
   function getLatestPushedCheckpoint(maxAgeMs = 5_000) {
@@ -1863,9 +1843,8 @@ export function createSuiStreamingTransport({
       while (!signal.aborted) {
         try {
           const head = await getLatestCheckpointHeader();
-          if (!latestPushed || BigInt(head.sequenceNumber) >= latestPushed.seq) {
-            pushCheckpoint({ ...head, source: preferred?.transportKind === 'graphql' ? 'graphql_poll' : 'jsonrpc_poll' });
-          }
+          // Every read is offered; the keeper's wake gate skips an exact repeat (same sequence + digest).
+          pushCheckpoint({ ...head, source: preferred?.transportKind === 'graphql' ? 'graphql_poll' : 'jsonrpc_poll' });
         } catch {
           streamErrors += 1;
         }
@@ -1956,7 +1935,6 @@ export function createSuiStreamingTransport({
       multiGetObjects,
       simulateBatch,
       pushCheckpoint,
-      resetPushedWatermark,
       getLatestPushedCheckpoint,
       onCheckpoint,
       startStream,

@@ -1,10 +1,11 @@
-// W68 PR #769 fix round 3 (Gemini P1-1): a pushed Sui checkpoint is a WAKE-UP only.
-//   - the transport validates a pushed header (future / stale / regression) BEFORE it touches any state; a refused
-//     header returns null and changes nothing, and no pushed header ever seeds the reference gas price
+// W68 PR #769 fix round 3 (Gemini P1-1), revised in round 4: a pushed Sui checkpoint is a WAKE-UP only.
+//   - the transport validates a pushed header (shape, future / stale) BEFORE it touches any state; a refused header
+//     returns null and changes nothing, no pushed header ever seeds the reference gas price, and (round 4) there is no
+//     sequence watermark: a bogus high header can never hold back a later honest one
 //   - the tick snapshot and the pre-sign head never consume a pushed checkpoint (a 1-hour-stale HTTP RPC still fails
 //     STALE_CHECKPOINT, and the keeper's own checkpoint watermark is never poisoned)
-//   - the stream gate reads the first and every gapped checkpoint back BY SEQUENCE; a refused one resets the pushed
-//     watermark, so a bogus high header cannot hold the honest stream back
+//   - round 4: the stream gate reads nothing back (no by-sequence verification, no watermark reset); a bogus 999,999
+//     checkpoint only wakes a tick, which reads its own checkpoint; the honest stream keeps waking ticks
 // Offline: injected GraphQL fetch + injected stream factory, no network.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -13,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { createSuiKeeper, createSuiCheckpointGate, loadSuiConfig } from '../../sui_keeper.mjs';
+import { createPushTriggerSet } from '../../../keepers_evm/push_trigger.mjs';
 import { MAINNET_CHAIN_IDENTIFIER, createSuiStreamingTransport } from '../../sui_rpc.mjs';
 
 const OPERATOR = `0x${'1'.repeat(64)}`;
@@ -82,7 +84,10 @@ test('transport: a pushed header 1 h in the future (seq 999,999, gas price 1) is
   // The honest next checkpoint is not a "regression" of the refused one.
   assert.ok(transport.pushCheckpoint({ sequenceNumber: '101', timestampMs: String(NOW - 10), epoch: '600', referenceGasPrice: '1' }));
   assert.equal(transport.gasPriceCache.peek(), null, 'not even an accepted pushed header seeds the gas price');
-  assert.deepEqual(seen, ['100', '101']);
+  // Round 4: an accepted bogus high header (fresh timestamp) holds nothing back: the honest lower one still wakes.
+  assert.ok(transport.pushCheckpoint({ sequenceNumber: '28000000', timestampMs: String(NOW - 5) }));
+  assert.ok(transport.pushCheckpoint({ sequenceNumber: '102', timestampMs: String(NOW - 5) }));
+  assert.deepEqual(seen, ['100', '101', '28000000', '102']);
   await transport.stopStream();
 });
 
@@ -102,32 +107,38 @@ test('keeper: a fresh pushed 999,999 never masks a 1-hour-stale HTTP RPC (STALE_
   assert.ok(tick2.rttMetrics.checkpointRtts >= 1, 'the tick read its own checkpoint');
 });
 
-test('stream gate: the first checkpoint is read back by sequence; a current-timestamp 999,999 is refused and the honest stream resumes', async (t) => {
+test('stream gate (round 4): no by-sequence read; a fresh bogus 999,999 only wakes a tick, and the honest stream keeps waking ticks', async (t) => {
   const { fx, transport, keeper, config, emit, clock } = setup(t, { tipSeq: 100, tipTsMs: NOW - 50 });
-  const gate = createSuiCheckpointGate({ keeper, maxHeadAgeMs: config.maxAgeMs, now: clock.now });
+  const gate = createSuiCheckpointGate({ maxHeadAgeMs: config.maxAgeMs, now: clock.now });
+  const set = createPushTriggerSet({ gates: [gate], pollMs: 1_000, now: clock.now, minWakeSpacingMs: 0 });
   const reports = [];
-  await keeper.startStream({ onReport: (r) => reports.push(r.reason), gate });
+  await keeper.startStream({ onReport: (r) => reports.push(r.reason), gate, set });
   const settle = async (n) => {
     for (let i = 0; i < 100 && reports.length < n; i += 1) await new Promise((r) => setTimeout(r, 10));
     await new Promise((r) => setTimeout(r, 30));
   };
   emit({ sequenceNumber: '100', timestampMs: String(NOW - 50), digest: 'D100' });
   await settle(1);
-  assert.deepEqual(fx.bySeqReads, [100], 'the first checkpoint is verified by sequence');
+  assert.deepEqual(fx.bySeqReads, [], 'nothing is read back by sequence');
   assert.equal(reports.length, 1);
+  emit({ sequenceNumber: '100', timestampMs: String(NOW - 50), digest: 'D100' }); // exact repeat (fan-in / fast poll)
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(reports.length, 1, 'an exact repeat (same sequence + digest) wakes nothing');
   assert.equal(emit({ sequenceNumber: '999998', timestampMs: String(NOW + 3_600_000) }), null, 'future header refused at ingestion');
   emit({ sequenceNumber: '999999', timestampMs: String(NOW - 5), digest: 'Dbogus', referenceGasPrice: '1' });
-  for (let i = 0; i < 100 && gate.health().catchUpFailures < 1; i += 1) await new Promise((r) => setTimeout(r, 10));
-  assert.equal(gate.health().catchUpFailures, 1, 'the bogus checkpoint does not exist on the verified endpoint');
-  assert.equal(reports.length, 1, 'a refused checkpoint starts no tick');
-  assert.equal(transport.getTelemetry().latestPushedCheckpointSeq, null, 'the refused pushed watermark was reset');
-  fx.tipSeq = 101;
-  emit({ sequenceNumber: '101', timestampMs: String(NOW - 5), digest: 'D101' });
   await settle(2);
-  assert.equal(reports.length, 2, 'the honest next checkpoint wakes a tick again');
+  assert.equal(reports.length, 2, 'the bogus checkpoint only woke a tick');
+  assert.equal(reports[1], 'NO_CANDIDATES', 'which read and judged its own checkpoint (seq 100)');
+  for (const seq of ['101', '102']) {
+    fx.tipSeq = Number(seq);
+    emit({ sequenceNumber: seq, timestampMs: String(NOW - 5), digest: `D${seq}` });
+    await settle(reports.length + 1);
+  }
+  assert.equal(reports.length, 4, 'every honest checkpoint after the bogus one wakes a tick again');
   const s = gate.health();
-  assert.equal(s.lastAdmittedSeq, '101');
   assert.equal(s.healthy, true);
+  assert.equal(s.duplicates, 1);
+  assert.equal('lastAdmittedSeq' in s, false);
   assert.equal(transport.gasPriceCache.peek({ epoch: '600' }) === '1', false);
   await keeper.stopStream();
 });

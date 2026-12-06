@@ -1,6 +1,8 @@
-// W68 stablecoin_depeg_bot push trigger wired end to end (offline: fake WS, injected catch-up): newHeads drive cycles; a stream gap
-// is admitted only after its pinned catch-up read succeeds (a failed catch-up starts no cycle and is retried at the
-// next head); the push-trigger health lands in keeper_status.json (soakMetrics.pushTrigger).
+// W68 PR #769 round 4 (Gemini P1-2 repro, stablecoin_depeg_bot): WS heads arriving faster than pollMs used to wake the runner's
+// wait and reset its poll timer, so with an unhealthy stream (round 3: gapped heads whose catch-up failed) the HTTP poll
+// fallback never ran (pollTicksRun 0 forever). Now the poll has its own deadline: under a spam of heads the deadline is
+// still evaluated on schedule, an unhealthy stream (1-hour-stale heads) gets its polled cycles, wake-driven cycles stay
+// bounded by the min wake spacing, and the push-trigger health lands in keeper_status.json. Offline: fake WS, no RPC.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -8,6 +10,8 @@ import os from "node:os";
 import path from "node:path";
 
 import { main } from "../../depeg_runner.mjs";
+
+const POLL_MS = 300;
 
 class FakeWs {
   static sockets = [];
@@ -22,49 +26,70 @@ class FakeWs {
     if (!this.listeners.has(type)) this.listeners.set(type, []);
     this.listeners.get(type).push(fn);
   }
-  // W68 round 3: the runner proves the socket's chain (eth_chainId) before it subscribes.
   send(s) { const m = JSON.parse(s); if (m.method === "eth_chainId") queueMicrotask(() => this.emit("message", { data: JSON.stringify({ jsonrpc: "2.0", id: m.id, result: "0x1" }) })); }
   emit(type, ev) { for (const fn of this.listeners.get(type) ?? []) fn(ev); }
   close() { this.closed = true; }
 }
-// W68 round 2: an undated head is refused once a freshness bound is set, so every fixture head carries a fresh timestamp.
-const head = (n) => ({ data: JSON.stringify({ jsonrpc: "2.0", method: "eth_subscription", params: { result: { number: `0x${n.toString(16)}`, hash: `0x${n.toString(16).padStart(64, "0")}`, timestamp: `0x${Math.floor(Date.now() / 1000).toString(16)}` } } }) });
+const headMsg = (n, ageS) => ({ data: JSON.stringify({ jsonrpc: "2.0", method: "eth_subscription", params: { result: { number: `0x${n.toString(16)}`, hash: `0x${n.toString(16).padStart(64, "0")}`, timestamp: `0x${(Math.floor(Date.now() / 1000) - ageS).toString(16)}` } } }) });
 
-test("stablecoin_depeg_bot main(): a gapped head waits for its pinned catch-up; a failed catch-up admits nothing and is retried at the next head", async () => {
+/** Runs main() while a socket pushes a new head every ~40 ms (far faster than POLL_MS) until maxCycles ends the run. */
+async function runUnderSpam({ ageS, step, extraDeps = {} }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "w68-stablecoin_depeg_bot-"));
-  const catchUps = [];
-  let ok = false;
+  let spamming = true;
   try {
-    const run = main(["--poll-ms", "60000", "--state-dir", dir], {
+    FakeWs.sockets.length = 0;
+    const t0 = Date.now();
+    const run = main(["--poll-ms", String(POLL_MS), "--state-dir", dir], {
       env: { STABLE_DEPEG_LIVE_ARMED: "0", STABLE_DEPEG_WS_URLS: "wss://eth-ws.example.invalid/v2/WS_SECRET" },
       loadDotenv: false,
       stdout: { write: () => true },
       WebSocketImpl: FakeWs,
-      maxCycles: 3,
-      pushCatchUpFactory: () => async ({ head: h }) => {
-        catchUps.push(h.seq);
-        return ok ? { ok: true } : { ok: false, reason: "BLOCK_NOT_FOUND" };
-      },
+      maxCycles: 20,
+      ...extraDeps,
     });
     for (let i = 0; i < 100 && FakeWs.sockets.length < 1; i += 1) await new Promise((r) => setTimeout(r, 10));
     const ws = FakeWs.sockets.at(-1);
-    await new Promise((r) => setTimeout(r, 60));
-    ws.emit("message", head(0x10)); // cycle 2
-    await new Promise((r) => setTimeout(r, 60));
-    ws.emit("message", head(0x13)); // gap: catch-up fails -> no cycle (maxCycles 3 would otherwise end the run here)
-    await new Promise((r) => setTimeout(r, 60));
-    assert.deepEqual(catchUps, [0x13n]);
-    ok = true;
-    ws.emit("message", head(0x14)); // owed catch-up succeeds -> cycle 3 -> exit
+    let n = 0x1000;
+    const spam = (async () => {
+      while (spamming) {
+        ws.emit("message", headMsg(n, ageS));
+        n += step;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+    })();
     assert.equal(await run, 0);
-    assert.deepEqual(catchUps, [0x13n, 0x14n]);
-    const st = JSON.parse(fs.readFileSync(path.join(dir, "keeper_status.json"), "utf8")).soakMetrics.pushTrigger;
-    assert.equal(st.schema, "apex.push_trigger.v1");
-    assert.equal(st.streams[0].gapsTotal, 1);
-    assert.equal(st.streams[0].catchUpFailures, 1);
-    assert.equal(st.streams[0].catchUpsOk, 1);
-    assert.equal(st.streams[0].lastAdmittedSeq, "20");
+    spamming = false;
+    await spam;
+    const elapsed = Date.now() - t0;
+    return { elapsed, st: JSON.parse(fs.readFileSync(path.join(dir, "keeper_status.json"), "utf8")).soakMetrics.pushTrigger };
   } finally {
+    spamming = false;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+}
+
+test("stablecoin_depeg_bot main(): Gemini P1-2 pattern (gapped heads faster than pollMs, round-3 catch-up failing): the poll deadline still fires on schedule", async () => {
+  // `pushCatchUpFactory` is the round-3 hook that made every gapped head fail its catch-up; round 4 has no catch-up and
+  // ignores it. Before the fix every head reset the wait, so the deadline was never evaluated (run + skipped = 0).
+  const { elapsed, st } = await runUnderSpam({
+    ageS: 0,
+    step: 3,
+    extraDeps: { pushCatchUpFactory: () => async () => ({ ok: false, reason: "BLOCK_NOT_FOUND" }) },
+  });
+  const evaluated = st.pollTicksRun + st.pollTicksSkipped;
+  assert.ok(evaluated >= 2, `poll deadline evaluated ${evaluated} times in ${elapsed} ms`);
+  assert.ok(evaluated >= Math.floor(elapsed / POLL_MS) - 2, `deadline ticks ${evaluated} keep pace with ${elapsed} ms / ${POLL_MS} ms`);
+  assert.equal(st.healthy, true, "fresh heads keep the stream healthy (no catch-up can hold it unhealthy)");
+  assert.ok(st.wakeCycles >= 1);
+});
+
+test("stablecoin_depeg_bot main(): an unhealthy stream (1-hour-stale heads faster than pollMs) still gets its polled cycles; wakes stay bounded", async () => {
+  const { elapsed, st } = await runUnderSpam({ ageS: 3_600, step: 1 });
+  assert.equal(st.schema, "apex.push_trigger.v2");
+  assert.equal(st.healthy, false, "1-hour-stale heads never prove the stream healthy");
+  assert.ok(st.streams[0].insaneTimestamps > 0);
+  assert.ok(st.pollTicksRun >= 2, `the poll ran under the spam (pollTicksRun ${st.pollTicksRun}, ${elapsed} ms)`);
+  assert.ok(st.pollTicksRun >= Math.floor(elapsed / POLL_MS) - 2, `poll ticks ${st.pollTicksRun} keep pace with ${elapsed} ms / ${POLL_MS} ms`);
+  assert.ok(st.wakeCycles >= 1, "the heads still woke cycles");
+  assert.ok(st.wakeCycles <= Math.ceil(elapsed / 100) + 2, `wake cycles ${st.wakeCycles} bounded by the 100 ms spacing`);
 });

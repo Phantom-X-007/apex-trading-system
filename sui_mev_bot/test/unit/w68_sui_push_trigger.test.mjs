@@ -1,6 +1,7 @@
 // W68 Sui push trigger: stream mode is the default when a stream endpoint is configured, checkpoint bursts coalesce
-// latest-wins (one follow-up tick, never a backlog), stale checkpoints are never admitted, a silent stream falls back to
-// the --poll-ms tick loop and keeper_status reports it. Offline: fake transport, no network.
+// latest-wins (one follow-up tick, never a backlog), a stale checkpoint still only wakes a tick (round 4: the tick reads
+// its own checkpoint) but never proves the stream healthy, a silent stream falls back to the --poll-ms tick loop and
+// keeper_status reports it. Offline: fake transport, no network.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -22,7 +23,7 @@ test('suiStreamDefault: on with APEX_SUI_GRPC_URL, SUI_MEV_STREAM=0/1 override, 
   assert.throws(() => suiStreamDefault({ SUI_MEV_STREAM: 'yes' }), /SUI_MEV_STREAM/);
 });
 
-test('startStream with a gate: a 4-checkpoint burst runs 2 ticks (first + one latest-wins follow-up); a stale checkpoint starts none', async () => {
+test('startStream with a gate: a 4-checkpoint burst runs 2 ticks (first + one latest-wins follow-up); a stale checkpoint wakes but is not health', async () => {
   const stateDir = mkdtempSync(join(tmpdir(), 'w68-sui-'));
   try {
     const config = loadSuiConfig({ SUI_MEV_OPERATOR: OPERATOR, SUI_MEV_TREASURY: TREASURY, SUI_MEV_STATE_DIR: stateDir });
@@ -45,12 +46,16 @@ test('startStream with a gate: a 4-checkpoint burst runs 2 ticks (first + one la
     for (let i = 0; i < 50 && reports.length < 2; i += 1) await new Promise((r) => setTimeout(r, 10));
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(reports.length, 2);
-    assert.equal(gate.health().coalescedDropped, 2);
-    assert.equal(gate.health().lastAdmittedSeq, '4');
+    assert.equal(gate.health().wakesCoalesced, 2);
+    assert.equal(gate.health().lastSeq, '4');
+    assert.equal(gate.healthy(), true);
+    emit(4n); // an exact repeat (no digest here, so not deduplicated): one more wake, never a backlog
+    for (let i = 0; i < 50 && reports.length < 3; i += 1) await new Promise((r) => setTimeout(r, 10));
     emit(5n, NOW - config.maxAgeMs - 1);
+    for (let i = 0; i < 50 && reports.length < 4; i += 1) await new Promise((r) => setTimeout(r, 10));
     await new Promise((r) => setTimeout(r, 60));
-    assert.equal(reports.length, 2, 'stale checkpoint never ticks');
-    assert.equal(gate.health().staleHeadsRejected, 1);
+    assert.equal(reports.length, 4, 'a stale checkpoint is still a wake (the tick reads and judges its own checkpoint)');
+    assert.equal(gate.health().insaneTimestamps, 1, 'but it never proves the stream healthy');
     await keeper.stopStream();
     assert.equal(listeners.size, 0);
     assert.ok(headReads >= 2);
@@ -79,7 +84,7 @@ test('runCli: APEX_SUI_GRPC_URL makes stream mode the default; a silent stream f
     stderr: () => {},
   });
   for (let i = 0; i < 50 && ticks < 2; i += 1) await new Promise((r) => setTimeout(r, 20));
-  assert.ok(started && started.gate, 'stream mode with a push gate, no --stream flag');
+  assert.ok(started && started.gate && started.set, 'stream mode with a push gate + trigger set (min wake spacing), no --stream flag');
   assert.ok(ticks >= 2, 'no checkpoint ever arrived: the poll fallback ticks');
   const h = healthFn();
   assert.equal(h.healthy, false);

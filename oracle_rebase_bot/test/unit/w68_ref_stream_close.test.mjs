@@ -25,7 +25,7 @@ class FakeWs {
 test("ref stream close -> onClose -> gate.markDown(): the poll fallback is due on the next tick, clock unmoved", () => {
   FakeWs.all.length = 0;
   const t = 1_800_000_000_000;
-  const gate = createPushHeadGate({ label: "ref_stream:pyth_hermes", unit: "update", expectedIntervalMs: 1_000, staleAfterMs: 5_000, gapDetection: false, now: () => t });
+  const gate = createPushHeadGate({ label: "ref_stream:pyth_hermes", unit: "update", expectedIntervalMs: 1_000, staleAfterMs: 5_000, requireSeq: false, now: () => t });
   const push = createPushTriggerSet({ gates: [gate], coversAllChains: true, pollMs: 1_000, now: () => t });
   let closes = 0;
   const stream = createLiveRefPriceStreamAdapter({

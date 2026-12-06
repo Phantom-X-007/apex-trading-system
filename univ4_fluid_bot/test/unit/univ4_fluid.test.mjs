@@ -1494,7 +1494,8 @@ describe("PR #8: UniV4 Multicall3 hydration, Hooks.sol flags, Rust N-API quote h
         assert.equal(JSON.parse(sockets[0].sent[0]).method, "eth_chainId", "W68 round 3: the socket proves its chain first");
         assert.deepEqual(JSON.parse(sockets[0].sent[1]).params, ["newHeads"]);
 
-        // W68: a head older than the 15 s head bound never starts (or pins) a cycle.
+        // W68 round 4: a head older than the 15 s head bound still only WAKES a scan (the scan reads its own head over
+        // HTTP and never pins to the WS head); it just never proves the stream healthy.
         const runsStale = handle.loop.stats().runs;
         sockets[0].emit("message", {
           data: JSON.stringify({
@@ -1504,7 +1505,8 @@ describe("PR #8: UniV4 Multicall3 hydration, Hooks.sol flags, Rust N-API quote h
           }),
         });
         await new Promise((r) => setTimeout(r, 40));
-        assert.equal(handle.loop.stats().runs, runsStale, "a stale WS head must not trigger a scan");
+        assert.ok(handle.loop.stats().runs > runsStale, "a stale WS head is still a wake-up");
+        await new Promise((r) => setTimeout(r, 120)); // past the 100 ms min wake spacing
 
         const runsBefore = handle.loop.stats().runs;
         sockets[0].emit("message", {

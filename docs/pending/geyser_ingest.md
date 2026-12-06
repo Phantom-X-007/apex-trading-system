@@ -14,8 +14,9 @@ Status: proposal only. Nothing here is built. It arms nothing and changes no ven
   `SOL_JITO_EVENT_BUS_SOCKET` is set:
   - a changed `sol_delta` starts a cycle;
   - a `heartbeat` only proves the bus is live;
-  - a `seq` jump, or a reconnect, forces one full snapshot cycle, which is the catch-up read;
-  - if the bus is silent for 2 s, the 1,000 ms poll takes over and
+  - every cycle takes its own single-slot RPC snapshot (the bus event is a wake-up only, so the
+    trigger keeps no `seq` bookkeeping that a relay restart could wedge);
+  - if the bus is silent for 2 s, or its socket closes, the 1,000 ms poll takes over and
     `keeper_status.json.soakMetrics.pushTrigger.healthy` reads `false`.
 - What remains is two hops: Geyser → relay → loopback → bot. The cycle also re-reads over RPC the
   accounts the stream already delivered.

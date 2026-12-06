@@ -54,7 +54,7 @@ import {
   LiveSignerError, isValidAddress, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
-import { createPushHeadGate, createPushTriggerSet } from "../keepers_evm/push_trigger.mjs";
+import { createPollDeadline, createPushHeadGate, createPushTriggerSet } from "../keepers_evm/push_trigger.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const ORACLE_REBASE_SOAK_METRICS = new SoakMetrics();
@@ -1595,15 +1595,21 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       // only while the stream is missing or silent for 5 s. Frames carry no sequence (no gap rule) and publish-time
       // freshness is already enforced when a frame is parsed, so this gate tracks liveness and latest-wins only.
       const streamGate = !args.offlineSample && !args.once && !refStream && cfg.oracleLag.wsUrl
-        ? createPushHeadGate({ label: `ref_stream:${cfg.oracleLag.wsProtocol}`, unit: "update", expectedIntervalMs: 1_000, staleAfterMs: 5_000, gapDetection: false, now })
+        ? createPushHeadGate({ label: `ref_stream:${cfg.oracleLag.wsProtocol}`, unit: "update", expectedIntervalMs: 1_000, staleAfterMs: 5_000, requireSeq: false, now })
         : null;
-      const push = createPushTriggerSet({ gates: [streamGate], coversAllChains: true, pollMs: args.pollMs, now });
+      const push = createPushTriggerSet({
+        gates: [streamGate],
+        coversAllChains: true,
+        pollMs: args.pollMs,
+        now,
+        ...(deps.pushMinWakeSpacingMs !== undefined ? { minWakeSpacingMs: deps.pushMinWakeSpacingMs } : {}),
+      });
       ORACLE_REBASE_SOAK_METRICS.attachPushTrigger(() => push.health());
       let pollDue = true; // the first cycle always runs
 
       const runner = createCoalescedRunner(
         async () => {
-          if (streamGate) await streamGate.take();
+          await push.takeWakes(); // min wake spacing; the frame itself carries nothing the cycle uses
           const polled = pollDue;
           pollDue = false;
           if (!polled && !pendingWsUpdate) return; // wake with nothing new: no cycle
@@ -1718,14 +1724,16 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       process.once("SIGINT", onStop);
       process.once("SIGTERM", onStop);
 
+      // W68 round 4: the fallback poll has its own deadline; a wake neither resets nor postpones it.
+      const pollClock = createPollDeadline({ pollMs: args.pollMs, ...(deps.monoNow ? { monoNow: deps.monoNow } : {}) });
       try {
         while (!stop) {
           await runner.trigger();
           if (deps.maxCycles && cycle >= deps.maxCycles) break;
           if (stop) break;
-          if (pendingWsUpdate) continue;
-          const woke = await waitPollOrWake(args.pollMs);
-          if (woke !== "wake" && push.onPollTick()) pollDue = true;
+          let elapsed = false;
+          if (!pendingWsUpdate) elapsed = (await waitPollOrWake(pollClock.remainingMs())) !== "wake";
+          if (pollClock.consumeIfDue(elapsed) && push.onPollTick()) pollDue = true;
         }
       } finally {
         process.removeListener("SIGINT", onStop);

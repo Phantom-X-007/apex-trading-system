@@ -2327,29 +2327,28 @@ export function solPushBusConfig(env = process.env) {
 }
 
 /**
- * Push trigger over the relay bus. A changed account delta (`sol_delta`) starts a cycle; every other topic (slot
- * heartbeats, meme frames, logs) only proves the stream live. The relay numbers ALL topics with ONE contiguous sequence
- * per session, so every topic's seq is offered to the gate (filtering topics first would read as false gaps): a real
- * jump (dropped frames) forces one cycle, whose single-slot RPC snapshot IS the catch-up read; a reconnect resets the
- * sequence and forces the same. A socket close marks the stream down at once and no event for 2 s marks it stale:
- * either way the poll timer runs cycles again and keeper_status.json reports soakMetrics.pushTrigger.healthy=false.
- * Every candidate still passes the snapshot slot-freshness and SOL_JITO_OPPORTUNITY_MAX_AGE_MS gates.
+ * Push trigger over the relay bus. A changed account delta (`sol_delta`) wakes a cycle (wake-up only: every cycle takes
+ * its own single-slot RPC snapshot); every other topic (slot heartbeats, meme frames, logs) only proves the stream live.
+ * W68 round 4: no sequence bookkeeping (a relay reconnect restarting its seq can never wedge the trigger). A socket close
+ * marks the stream down at once and no event for 2 s marks it stale: either way the poll timer (its own setInterval)
+ * runs cycles again and keeper_status.json reports soakMetrics.pushTrigger.healthy=false. Wake-driven cycles are spaced
+ * at least `minWakeSpacingMs` apart. Every candidate still passes the snapshot slot-freshness and
+ * SOL_JITO_OPPORTUNITY_MAX_AGE_MS gates.
  */
-export function createSolPushTrigger({ busConfig = null, pollMs = null, onTrigger = () => {}, log = () => {}, now = Date.now, connectImpl = undefined } = {}) {
-  const gate = busConfig ? createPushHeadGate({ label: "relay_event_bus", unit: "bus_seq", expectedIntervalMs: 400, staleAfterMs: 2_000, now }) : null;
-  const set = createPushTriggerSet({ gates: [gate], coversAllChains: true, pollMs, now });
+export function createSolPushTrigger({ busConfig = null, pollMs = null, onTrigger = () => {}, log = () => {}, now = Date.now, connectImpl = undefined, minWakeSpacingMs = undefined } = {}) {
+  const gate = busConfig ? createPushHeadGate({ label: "relay_event_bus", unit: "bus_event", expectedIntervalMs: 400, staleAfterMs: 2_000, requireSeq: false, now }) : null;
+  const set = createPushTriggerSet({ gates: [gate], coversAllChains: true, pollMs, now, ...(minWakeSpacingMs !== undefined ? { minWakeSpacingMs } : {}) });
   SOL_JITO_SOAK_METRICS.attachPushTrigger(() => set.health());
   let pollDue = true; // the first cycle always runs
   const bus = gate
     ? createLoopbackBusTrigger({
         ...busConfig,
-        topics: null, // one bus seq across all topics: the gate must see every one of them
+        topics: null, // every topic proves the stream live; only a changed sol_delta wakes a cycle
         ...(connectImpl ? { connectImpl } : {}),
-        onConnect: () => gate.resetSequence(),
         onClose: () => gate.markDown(),
-        onEvent: ({ seq, topic, payload }) => {
+        onEvent: ({ topic, payload }) => {
           const trigger = topic === "sol_delta" && payload?.contentChanged !== false;
-          if (gate.offer({ seq, topic }, { trigger })) {
+          if (gate.offer({ topic }, { trigger })) {
             set.notePush();
             onTrigger();
           }
@@ -2360,12 +2359,12 @@ export function createSolPushTrigger({ busConfig = null, pollMs = null, onTrigge
   return {
     set,
     gate,
-    /** Cycle start: consumes the pending bus event; false => a push wake with nothing admissible (skip the cycle). */
+    /** Cycle start: consumes the pending wake; false => a queued run whose wake an earlier cycle consumed (skip). */
     async beginCycle() {
-      const head = gate ? await gate.take() : null;
+      const woken = await set.takeWakes();
       const polled = pollDue;
       pollDue = false;
-      return polled || Boolean(head);
+      return polled || Object.keys(woken).length > 0;
     },
     /** Poll-timer tick: true => run a polled cycle now (no bus, or the bus is stale). */
     pollTick() {

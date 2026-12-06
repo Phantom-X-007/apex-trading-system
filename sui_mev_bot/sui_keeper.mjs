@@ -2779,68 +2779,15 @@ export function createSuiKeeper({
     return inFlight;
   }
 
-  /**
-   * W68 round 3: the push gate's catch-up for a Sui checkpoint stream. A pushed checkpoint that owes verification (the
-   * first one, a sequence gap) is read back BY SEQUENCE from a verified endpoint (sui_getCheckpoint): it must exist,
-   * match the pushed digest when both carry one, and its own timestamp must be fresh. A refused checkpoint also resets
-   * the transport's pushed watermark so a bogus high header cannot hold back the honest stream. Never throws.
-   */
-  async function verifyPushedCheckpoint({ head, maxHeadAgeMs = null } = {}) {
-    if (typeof rpc.sui_getCheckpoint !== 'function') return { ok: false, reason: 'NO_PINNED_READ' };
-    const refuse = (reason) => {
-      try { rpc.resetPushedWatermark?.(head?.seq); } catch { /* wake-up state only */ }
-      return { ok: false, reason };
-    };
-    let seq;
-    try {
-      seq = amount(head?.seq, 'checkpoint sequence', 0n);
-    } catch {
-      return refuse('BAD_CHECKPOINT_SEQ');
-    }
-    const maxAge = maxHeadAgeMs ?? config.maxAgeMs;
-    let reason = 'RPC_ERROR';
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (attempt > 0) await new Promise((r) => { const t = setTimeout(r, 150); t.unref?.(); });
-      let cp;
-      try {
-        cp = await rpc.sui_getCheckpoint(seq.toString());
-      } catch {
-        reason = 'RPC_ERROR'; // includes "not yet on this endpoint": retried once
-        continue;
-      }
-      if (!cp) {
-        reason = 'CHECKPOINT_NOT_FOUND';
-        continue;
-      }
-      let got;
-      try {
-        got = amount(cp.sequenceNumber, 'checkpoint sequence', 0n);
-      } catch {
-        return refuse('BAD_RESPONSE');
-      }
-      if (got !== seq) return refuse('BAD_RESPONSE');
-      const pushedDigest = typeof head.digest === 'string' && head.digest ? head.digest : null;
-      const readDigest = typeof cp.digest === 'string' && cp.digest ? cp.digest : null;
-      if (pushedDigest !== null && readDigest !== null && pushedDigest !== readDigest) return refuse('DIGEST_MISMATCH');
-      let ts;
-      try {
-        ts = parseSuiTimestampMs(cp.timestampMs);
-      } catch {
-        return refuse('NO_TIMESTAMP');
-      }
-      const age = epochMs(now()) - ts;
-      if (age < -3_000) return refuse('FUTURE_CHECKPOINT');
-      if (maxAge !== null && age > maxAge) return refuse('STALE_CHECKPOINT');
-      return { ok: true, reason: 'OK', seq };
-    }
-    return refuse(reason);
-  }
-
-  async function startStream({ onReport = null, gate = null } = {}) {
+  async function startStream({ onReport = null, gate = null, set = null } = {}) {
     if (typeof rpc.onCheckpoint === 'function' && !unsubscribeStream) {
-      // W68: with a push gate, each checkpoint is offered (duplicates, regressions, heads older than maxAgeMs dropped)
-      // and ticks are coalesced latest-wins: a checkpoint landing mid-tick queues exactly one follow-up tick instead of
-      // being lost behind the in-flight one. Without a gate the original one-tick-per-checkpoint path is unchanged.
+      // W68: with a push gate, each checkpoint is a WAKE-UP only (round 4: no verification, no watermark; the tick reads
+      // its own checkpoint). Wakes are coalesced latest-wins: a checkpoint landing mid-tick queues exactly one follow-up
+      // tick, and with a trigger set the wake-driven ticks are spaced at least its minWakeSpacingMs apart. An exact
+      // repeat (same sequence + digest) is skipped. Without a gate the original one-tick-per-checkpoint path is unchanged.
+      const takeWake = set
+        ? async () => Object.keys(await set.takeWakes()).length > 0
+        : async () => gate.take() !== null;
       let streamRun = null;
       let streamQueued = false;
       const report = (rep) => {
@@ -2856,14 +2803,14 @@ export function createSuiKeeper({
           do {
             streamQueued = false;
             try {
-              if (await gate.take()) report(await tick());
+              if (await takeWake()) report(await tick());
             } catch { /* tick() records its own failures */ }
           } while (streamQueued);
         })().finally(() => { streamRun = null; });
       };
       unsubscribeStream = rpc.onCheckpoint((header) => {
         if (gate) {
-          if (gate.offer({ seq: header?.seq, timestampMs: header?.timestampNum ?? null, digest: header?.digest ?? null })) kick();
+          if (gate.offer({ seq: header?.seq, timestampMs: header?.timestampNum ?? null, hash: header?.digest ?? null })) kick();
           return;
         }
         const run = tick();
@@ -2899,7 +2846,6 @@ export function createSuiKeeper({
     reconcilePending: reconcile,
     startStream,
     stopStream,
-    verifyPushedCheckpoint,
     close,
     /** W68: embed the stream's push-trigger health in keeper_status.json (soakMetrics.pushTrigger). */
     attachPushTrigger: (fn) => soakMetrics.attachPushTrigger?.(fn),
@@ -3461,16 +3407,12 @@ export function suiStreamDefault(env = process.env) {
 }
 
 /**
- * W68 round 3: the push gate for a Sui checkpoint stream. The first checkpoint and every gapped one are read back by
- * sequence (keeper.verifyPushedCheckpoint) before they are admitted; a refused one changes no watermark (see
- * push_trigger.mjs). An admitted checkpoint only wakes a tick: the tick reads its own checkpoint.
+ * W68 round 4: the wake / health gate for a Sui checkpoint stream (see push_trigger.mjs). A streamed checkpoint only
+ * wakes a tick (the tick reads its own checkpoint); its timestamp only decides whether the stream counts as healthy
+ * (|now - ts| <= maxHeadAgeMs). Nothing about it is verified or remembered beyond an exact-repeat dedup.
  */
-export function createSuiCheckpointGate({ keeper, maxHeadAgeMs = 5_000, now = Date.now } = {}) {
-  return createPushHeadGate({
-    label: 'sui_checkpoints', unit: 'checkpoint', expectedIntervalMs: 250, maxHeadAgeMs, now,
-    verifyFirstHead: true,
-    catchUp: typeof keeper?.verifyPushedCheckpoint === 'function' ? (args) => keeper.verifyPushedCheckpoint(args) : null,
-  });
+export function createSuiCheckpointGate({ maxHeadAgeMs = 5_000, now = Date.now } = {}) {
+  return createPushHeadGate({ label: 'sui_checkpoints', unit: 'checkpoint', expectedIntervalMs: 250, maxHeadAgeMs, now });
 }
 
 async function runKeeperLoop({ keeper, once, streamMode, pollMs, stdout, maxHeadAgeMs = 5_000, now = Date.now }) {
@@ -3486,14 +3428,14 @@ async function runKeeperLoop({ keeper, once, streamMode, pollMs, stdout, maxHead
   process.once('SIGTERM', onStop);
   try {
     if (streamMode) {
-      // W68 push gate: checkpoints (~250 ms) drive ticks; a sequence jump is counted and the tick itself re-reads a fresh
-      // pinned checkpoint (getFreshHead) before any candidate; no admissible checkpoint within 1 s => the pollMs loop
-      // below runs ticks (poll fallback) and keeper_status.json reports soakMetrics.pushTrigger.healthy=false.
-      const gate = createSuiCheckpointGate({ keeper, maxHeadAgeMs, now });
+      // W68 push gate: checkpoints (~250 ms) wake ticks; each tick reads its own checkpoint before any candidate. No sane
+      // checkpoint within 1 s => the pollMs loop below (its own timer) runs ticks (poll fallback) and keeper_status.json
+      // reports soakMetrics.pushTrigger.healthy=false.
+      const gate = createSuiCheckpointGate({ maxHeadAgeMs, now });
       const push = createPushTriggerSet({ gates: [gate], coversAllChains: true, pollMs, now });
       keeper.attachPushTrigger?.(() => push.health());
       const write = (report) => stdout(`${redactUrl(stringify(report))}\n`);
-      await keeper.startStream({ onReport: write, gate });
+      await keeper.startStream({ onReport: write, gate, set: push });
       while (!stopping) {
         await new Promise((done) => {
           const timer = setTimeout(done, pollMs);

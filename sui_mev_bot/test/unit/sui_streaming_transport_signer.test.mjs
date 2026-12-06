@@ -331,11 +331,14 @@ test('createSuiStreamingTransport prefers GraphQL, falls back to private JSON-RP
   assert.equal(pushedEvents.length, 1);
   assert.equal(transport.gasPriceCache.peek({ epoch: '516' }), null, 'a streamed header never seeds the gas price');
 
-  // A regressed checkpoint is refused and changes nothing (no throw into the stream, no listener call)
-  assert.equal(transport.pushCheckpoint({ sequenceNumber: '500', timestampMs: String(NOW - 2) }), null);
-  assert.equal(pushedEvents.length, 1);
+  // W68 round 4: a lower checkpoint is no error and is not refused either (no sequence watermark that could wedge the
+  // stream): it is only a wake-up. The next higher one flows as usual.
+  assert.ok(transport.pushCheckpoint({ sequenceNumber: '500', timestampMs: String(NOW - 2) }));
+  assert.equal(pushedEvents.length, 2);
+  assert.equal(transport.getTelemetry().pushedCheckpointsRejected.regressed, undefined);
+  assert.ok(transport.pushCheckpoint({ sequenceNumber: '501', timestampMs: String(NOW - 1), epoch: '516' }));
+  assert.equal(pushedEvents.length, 3);
   assert.equal(transport.getTelemetry().latestPushedCheckpointSeq, '501');
-  assert.equal(transport.getTelemetry().pushedCheckpointsRejected.regressed, 1);
 
   // The tick snapshot reads its own checkpoint: a pushed one is never consumed by default
   const snapDefault = await transport.fetchTickSnapshot({ owner: null });

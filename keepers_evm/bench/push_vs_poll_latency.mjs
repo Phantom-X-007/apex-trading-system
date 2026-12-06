@@ -4,7 +4,8 @@
  *
  * A loopback-only mock WebSocket server (node:http upgrade + hand-written RFC 6455 text frames; no dependency, no
  * network) publishes `eth_subscription` heads at random times. Three observers watch the SAME head sequence:
- *   push      the real keepers_evm createWsNewHeadsTrigger (Node's built-in WebSocket client) -> push gate (offer/take)
+ *   push      the real keepers_evm createWsNewHeadsTrigger (Node's built-in WebSocket client) -> wake gate (offer) ->
+ *             trigger set (takeWakes: min wake spacing)
  *             -> createCoalescedLoop: cycle start = the loop task's first line
  *   poll_1000 / poll_3000  a setInterval(pollMs) poller whose cycle "sees" every head published before its tick
  * Latency = cycle start - the instant the server wrote the head frame (same PC clock, performance.now()).
@@ -23,7 +24,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { createCoalescedLoop, createWsNewHeadsTrigger } from "../keeper_runner.mjs";
-import { createPushHeadGate } from "../push_trigger.mjs";
+import { createPushHeadGate, createPushTriggerSet } from "../push_trigger.mjs";
 
 function arg(name, dflt) {
   const i = process.argv.indexOf(`--${name}`);
@@ -113,9 +114,10 @@ export async function runBenchmark({ heads = 40, minGapMs = 300, maxGapMs = 1_50
 
   // push observer: real trigger -> gate -> coalesced loop
   const gate = createPushHeadGate({ label: "bench", expectedIntervalMs: 1_000, maxHeadAgeMs: 15_000 });
+  const set = createPushTriggerSet({ gates: [gate], pollMs: 3_000 });
   const loop = createCoalescedLoop(async () => {
     const start = performance.now();
-    const h = await gate.take();
+    const h = (await set.takeWakes()).bench ?? null;
     if (h && published.has(h.seq)) {
       pushLat.push(start - published.get(h.seq));
       // round 2: the cycle head always comes from the HTTP RPC (the WS head only woke the cycle)
@@ -183,7 +185,8 @@ export async function runBenchmark({ heads = 40, minGapMs = 300, maxGapMs = 1_50
     rpc_head_read: stats(headRtt),
     poll_1000ms: stats(pollLat[1000]),
     poll_3000ms: stats(pollLat[3000]),
-    pushGate: (({ admitted, coalescedDropped, gapsTotal, duplicates }) => ({ admitted, coalescedDropped, gapsTotal, duplicates }))(gate.health()),
+    pushGate: (({ wakesRequested, wakesCoalesced, duplicates }) => ({ wakesRequested, wakesCoalesced, duplicates }))(gate.health()),
+    wakeCycles: set.health().wakeCycles,
   };
 }
 

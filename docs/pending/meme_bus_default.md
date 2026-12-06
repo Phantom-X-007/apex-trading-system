@@ -44,7 +44,9 @@ reconnect forever. Review (Gemini, c588cc9f) found:
 
 ### 4. Health that cannot report healthy while exits are blind
 
-- Feed every topic's `{ epoch, seq }` to a push gate (heartbeats included, `trigger: false`) so gaps are real gaps.
+- Feed every topic's `{ epoch, seq }` to the meme runner's own sequence tracker (heartbeats included) so gaps are real
+  gaps. Note (W68 #769 round 4): the shared `keepers_evm/push_trigger.mjs` gate is wake / health only and keeps no
+  sequence state, so exit-critical gap accounting must live in the meme runner, not in that gate.
 - `pushTrigger.healthy` is false while: the socket is down, no event for `MEME_BUS_STALE_MS`, or any `meme_frame`
   was dropped as a duplicate in the last 5 s (the P0 signature). Each case is a distinct `state`.
 - An open position with a bus that is not healthy for > `MEME_BUS_STALE_MS` raises the existing exit-watch alarm.
