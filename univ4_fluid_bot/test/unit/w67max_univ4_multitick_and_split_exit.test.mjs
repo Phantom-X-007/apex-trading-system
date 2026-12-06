@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { abiEncode } from "../../../keepers_evm/executor_v3_encoder.mjs";
 import { functionSelector, keccak256Hex } from "../../../keepers_evm/evm_live_signer.mjs";
+import { v4PoolKey } from "../../univ4_fluid_live_plans.mjs";
 import {
   aggregateFluidBranchCascade,
   decodeAaveV3ReserveConfig,
@@ -1041,7 +1042,11 @@ test("runner end-to-end captures multi-tick + split-exit profit, preserves disar
         splitExit: true,
         legs: [
           { venue: "fluid" },
-          { venue: "univ4", tick: 20, spacing: 60n, zeroForOne: false, sqrtPriceX96: tickToSqrtPriceX96(20n), sqrtPriceLimitX96: multiLimit },
+          {
+            venue: "univ4", tick: 20, spacing: 60n, zeroForOne: false, sqrtPriceX96: tickToSqrtPriceX96(20n), sqrtPriceLimitX96: multiLimit,
+            // a discovery leg carries its pool's id and fee: the bound route must swap exactly that pool
+            fee: 500n, id: v4PoolKey({ currency0: tokenDebt, currency1: tokenCol, fee: 500, tickSpacing: 60, hooks: ZERO_ADDRESS }).id,
+          },
         ],
       },
       amounts: splitAmounts,

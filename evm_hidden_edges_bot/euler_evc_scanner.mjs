@@ -107,6 +107,15 @@ function normalizeCollateral(c, i) {
   };
 }
 
+/**
+ * A scanned Euler opportunity's id: the chain, 80 bits of the liability vault and the FULL violator address. The 256 EVC
+ * sub-accounts of one owner share their first 19 bytes, so an id built from an address prefix collides across them and
+ * one reverting sub-account would cool down its healthy siblings (PR #738 review). Always within reqId's 96 characters.
+ */
+export function eulerOpportunityId(chain, vault, account) {
+  return `euler:${String(chain).toLowerCase().slice(0, 24)}:${String(vault).slice(2, 22).toLowerCase()}:${String(account).slice(2).toLowerCase()}`;
+}
+
 export function normalizeEulerOpportunity(o) {
   if (!o || typeof o !== "object") throw new SafetyError("INVALID_INPUT", "opportunity must be an object");
   if (!Array.isArray(o.collaterals) || o.collaterals.length > MAX_COLLATERALS) throw new SafetyError("INVALID_INPUT", `collaterals must be an array of at most ${MAX_COLLATERALS}`);
@@ -446,7 +455,7 @@ export async function collectEuler({ cfg, rpc, nowMs, owners, staticCache = null
       collaterals.push({ vault: col.toLowerCase(), rawValueUsdMicro: toUsd(rawUoa), liquidationLtvWad: ltvWad, dexSwapFeeBps: cfg.dexSwapFeeBps, dexSlippageBps: cfg.dexSlippageBps, unwindGasUsdMicro: cfg.unwindGasUsdMicro });
     });
     opportunities.push({
-      opportunityId: `euler:${cfg.chain}:${a.vault.slice(2, 8)}:${a.account.slice(2, 10)}`,
+      opportunityId: eulerOpportunityId(cfg.chain, a.vault, a.account),
       chain: cfg.chain,
       vault: a.vault,
       owner: a.owner,

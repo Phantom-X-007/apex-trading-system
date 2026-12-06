@@ -233,7 +233,7 @@ test("restart between the expiry and the late revert: the new process charges fr
   } finally {
     session.close();
   }
-  // ...and a second restart does not charge it again (the healed mark says lastHashCharged until the next sign replaces it)
+  // ...and a second restart does not charge it again (the healed mark names no hash, so the late-revert path cannot find it again)
   const b3 = recordingBreaker();
   session = await open(dir, mock, { breaker: b3 });
   try {
