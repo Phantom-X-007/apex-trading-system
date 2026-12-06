@@ -8,6 +8,7 @@
     "watch:sui": "node sui_keeper.mjs --poll-ms 250",
     "watch:sui:stream": "node sui_keeper.mjs --stream --poll-ms 250",
     "watch:sui:once": "node sui_keeper.mjs --once",
+    "sample": "node sui_keeper.mjs --sample --once",
     "test": "node --test \"test/unit/*.test.mjs\""
   }
 }
