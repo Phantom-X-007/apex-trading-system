@@ -47,10 +47,14 @@ import {
 } from "./sol_rpc_safety.mjs";
 import {
   DEFAULT_SOL_PRICE_USD_MICROS,
+  TIP_FLOOR_SOURCES,
   URGENCY_TIERS,
+  applyAbsoluteTipCap,
   calibrateJitoBundleBid,
   verifyBundleEv,
 } from "./jito_tip_engine.mjs";
+// The absolute tip cap moved to jito_tip_engine.mjs (W68 PR #748) so every scanner applies the same one; re-exported here.
+export { applyAbsoluteTipCap };
 import {
   KAMINO_ASSUMED_FLASH_FEE_BP,
   KAMINO_MAIN_MARKET,
@@ -132,43 +136,6 @@ export const ARB_DIRECTIONS = Object.freeze({
 
 /** Deep LST/SOL pools: 8 bp per leg is a realistic worst case (30 bp kills the 10-60 bp arbitrage this book exists for). */
 export const DEFAULT_LST_SLIPPAGE_BUFFER_BP = 8n;
-
-/**
- * Applies an absolute tip ceiling to a calibrated (executable) bid: the tip only goes down, so net profit only goes up and the
- * share only shrinks. Refuses when the ceiling sits below the tip floor the bid was anchored to (it would never land).
- */
-export function applyAbsoluteTipCap(jito, maxTipLamports, solPriceUsdMicros = DEFAULT_SOL_PRICE_USD_MICROS) {
-  if (maxTipLamports === null || maxTipLamports === undefined) return { ok: true, jito, capped: false };
-  let cap;
-  try {
-    cap = toStrictBigInt(maxTipLamports, "maxTipLamports", { min: 1_000n });
-  } catch (err) {
-    return { ok: false, reason: "INVALID_TIP_CAP", detail: errText(err, 120) };
-  }
-  if (jito.optimalTipLamports <= cap) return { ok: true, jito, capped: false };
-  const floor = jito.requiredTipFloorLamports ?? 1_000n;
-  if (cap < floor) {
-    return { ok: false, reason: "TIP_CAP_BELOW_TIP_FLOOR", detail: `maxTipLamports (${cap}) < tip floor (${floor})` };
-  }
-  const net = jito.preTipSurplusLamports - cap;
-  const netUsdMicros = mulDivDown(net, solPriceUsdMicros, LAMPORTS_PER_SOL);
-  return {
-    ok: true,
-    capped: true,
-    jito: {
-      ...jito,
-      optimalTipLamports: cap,
-      optimalTipSol: formatLamportsAsSol(cap),
-      totalCostLamports: jito.totalTxFeeLamports + cap,
-      netProfitLamports: net,
-      netProfitSol: formatLamportsAsSol(net),
-      netProfitUsdMicros: netUsdMicros,
-      netProfitUsd: formatUsdMicros(netUsdMicros),
-      effectiveTipShareBp: mulDivUp(cap, BPS, jito.preTipSurplusLamports),
-      tipCappedFromLamports: jito.optimalTipLamports,
-    },
-  };
-}
 
 /**
  * Evaluates a single Sanctum LST / CLMM atomic flash-arb candidate using exact BigInt lamport math.
@@ -514,6 +481,7 @@ export function evaluateLstClmmArb(opportunity, jitoConfig = {}) {
     currentSlot: sanctumSlotCheck.currentSlot,
     maxSlotLag: sanctumSlotCheck.maxSlotLag,
     tipAccountSeed: sanctumSlotCheck.currentSlot + BigInt(lstSymbol.length),
+    tipFloorSource: jitoConfig.tipFloorSource ?? TIP_FLOOR_SOURCES.FIXED,
   });
 
   if (!calibrated.executable) {
