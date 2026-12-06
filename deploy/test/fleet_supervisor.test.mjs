@@ -19,7 +19,6 @@ import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import * as fleet from "../fleet_supervisor.mjs";
-import { FEED_DURABILITY, MEME_FEED_MAX_FRAME_BYTES, MemeFeedEmitter, buildSampleRelayFrames } from "../solana_laserstream_relay.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SUPERVISOR = path.resolve(HERE, "..", "fleet_supervisor.mjs");
@@ -2632,27 +2631,3 @@ describe("reduce-only restart: a held armed bot with an open position is spawned
   });
 });
 
-// ---------------------------------------------------------------------------------------------------------------
-// Review round 3 (W69) B-3, defence in depth: the relay's meme feed emitter drops a > 1 MiB frame and counts it
-// ---------------------------------------------------------------------------------------------------------------
-describe("MemeFeedEmitter frame cap (review R3 B-3)", () => {
-  it("drops and counts a frame line over 1 MiB without writing it or moving any watermark", (t) => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "apex-meme-cap-"));
-    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-    const feed = path.join(tmp, "feed.jsonl");
-    const emitter = new MemeFeedEmitter({ feedPath: feed, durability: FEED_DURABILITY.SYNC_FSYNC });
-    const base = buildSampleRelayFrames()[2].payload;
-    assert.equal(emitter.emit(base).ok, true);
-    const later = { slot: base.decision.slot + 1, ms: base.decision.ms + 100, index: 0 };
-    const balances = Array.from({ length: 30_000 }, (_, i) => [`holder_wallet_pubkey_pad_${String(i).padStart(12, "0")}`, "1"]);
-    const huge = { ...base, decision: later, events: [...base.events, { kind: "holders", ref: "huge", at: base.events[0].at, balances }] };
-    const res = emitter.emit(huge);
-    assert.deepEqual([res.ok, res.reason], [false, "MEME_FRAME_TOO_LARGE"]);
-    assert.equal(MEME_FEED_MAX_FRAME_BYTES, 1_048_576);
-    const stats = emitter.getStats();
-    assert.deepEqual([stats.oversizedDroppedCount, stats.rejectedCount, stats.emittedCount], [1, 1, 1]);
-    assert.equal(fs.readFileSync(feed, "utf8").trim().split(/\r?\n/).length, 1, "nothing of the oversized frame reached the tape");
-    // Its decision stamp was never recorded: a normal frame at the same stamp is still accepted.
-    assert.equal(emitter.emit({ ...base, decision: later }).ok, true);
-  });
-});

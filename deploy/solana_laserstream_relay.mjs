@@ -1469,13 +1469,6 @@ export class AsyncBatchedTapeWriter {
   }
 }
 
-/**
- * W69 round 3 (defence in depth): the longest meme frame line the emitter accepts, newline included. meme_jito_runner
- * drops a longer frame on its file feed and its bus anyway; the emitter drops it first (counted, no watermark moved), so
- * one oversized frame never reaches the tape or the loopback bus.
- */
-export const MEME_FEED_MAX_FRAME_BYTES = 1_048_576;
-
 export class MemeFeedEmitter {
   constructor({
     feedPath = null,
@@ -1501,7 +1494,6 @@ export class MemeFeedEmitter {
     this._emittedCount = 0;
     this._rejectedCount = 0;
     this._driftRejectedCount = 0;
-    this._oversizedDroppedCount = 0;
     this._bytesAppended = 0;
   }
 
@@ -1536,12 +1528,6 @@ export class MemeFeedEmitter {
     }
 
     const { frame, line, marketKey, decision } = validated;
-    const lineBytes = Buffer.byteLength(line, "utf8") + 1;
-    if (lineBytes > MEME_FEED_MAX_FRAME_BYTES) {
-      this._rejectedCount++;
-      this._oversizedDroppedCount++;
-      return { ok: false, blocked: false, reason: "MEME_FRAME_TOO_LARGE", detail: `frame line ${lineBytes} bytes > ${MEME_FEED_MAX_FRAME_BYTES}` };
-    }
 
     // Enforce meme_jito_runner nondecreasing global decision.ms & strictly increasing per-market watermark
     if (decision.ms < this._lastDecisionMs) {
@@ -1604,7 +1590,6 @@ export class MemeFeedEmitter {
       emittedCount: this._emittedCount,
       rejectedCount: this._rejectedCount,
       driftRejectedCount: this._driftRejectedCount,
-      oversizedDroppedCount: this._oversizedDroppedCount,
       trackedMarkets: this._marketWatermarks.size,
       lastDecisionMs: this._lastDecisionMs >= 0 ? this._lastDecisionMs : null,
       // Bytes durably on disk (async mode: flushed + fsynced batches only).
