@@ -1,0 +1,579 @@
+/**
+ * APEX W67 — durable incremental Morpho Blue borrower indexer (READ-ONLY: it never signs and never sends).
+ *
+ * Why: the watcher's Borrow-log discovery looks back one bounded window per poll, so a borrower whose loan is older
+ * than that window stays invisible unless an operator lists it. This module keeps a cached borrower index per market
+ * reaching back to the market's deployment block, advanced a bounded number of log chunks per run.
+ *
+ * State file (written atomically: temp file -> fsync -> rename, mode 0600, a symlinked index file is refused):
+ *   { schema: "apex.morpho_borrower_index.v1", chainId, morpho,
+ *     markets: { [marketId]: { startBlock, lastIndexedBlock,
+ *                              borrowers: [{ address, firstSeenBlock, lastSeenBlock, borrowShares }] } } }
+ *   Block numbers and share amounts are decimal strings (exact BigInt round trip); borrowShares is null until a
+ *   position read has seen it. Markets sort by id and borrowers by address, so equal state gives equal bytes.
+ *
+ * State transitions, per market and run:
+ *   resume = lastIndexedBlock === null ? startBlock : max(startBlock, lastIndexedBlock + 1 - reorgLookbackBlocks)
+ *   [resume, head] is read in chunks of at most maxChunkBlocks inclusive blocks (<= 10 000). An RPC range-limit answer
+ *   halves the chunk down to minChunkBlocks (default 500); a range-limit answer at that floor, a transport failure or a
+ *   malformed log stops the market with the cursor at the last completed chunk (nothing is half-applied).
+ *   Every completed chunk merges its borrowers, sets lastIndexedBlock to the chunk end and saves the file, so a crash
+ *   resumes from the last completed chunk.
+ *   Reorgs: the first chunk re-reads [resume, previous lastIndexedBlock] (reorgLookbackBlocks <= minChunkBlocks, so it
+ *   always fits one chunk). A borrower whose every recorded sighting lay inside that window and who is not seen again
+ *   is dropped (orphaned by a reorg); a borrower with an older sighting keeps it.
+ *   Optional prune: position(id, borrower).borrowShares == 0 at the head block drops the borrower (a later Borrow log
+ *   adds it back). A position that cannot be read keeps the borrower: an unread position is never a zero.
+ *   Cap: at most maxBorrowersPerMarket borrowers, most recent lastSeenBlock first, address ascending on ties.
+ *   A configured startBlock that differs from the stored one rebuilds that market from the new start.
+ *
+ * Invariants: only READ_ONLY_METHODS reach the RPC (assertReadOnlyMethod runs before every call, whatever client is
+ * passed in); every log is checked (emitting contract, Borrow topic, market topic, clean onBehalf word, block inside the
+ * requested range); a loaded file must match the configured chainId and Morpho address, and a corrupt, mismatched or
+ * symlinked file is refused and left untouched.
+ * Failure modes: crash mid-run -> the file holds the last completed chunk; RPC down -> status RPC_ERROR, cursor kept;
+ * RPC head behind the index -> HEAD_BEHIND_INDEX, nothing read; a reorg deeper than the lookback -> an orphaned
+ * borrower can survive until a prune reads its zero borrow shares.
+ */
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { Buffer } from "node:buffer";
+
+import {
+  BROADCAST_CAPABLE, RpcAnswerError, SafetyError, assertReadOnlyMethod, callMany, defineFn, errText, eventTopic,
+  quantityToBig, reqAddress, reqBytes32, reqInt, toQuantity,
+} from "./rpc_and_safety.mjs";
+
+export const INDEX_SCHEMA = "apex.morpho_borrower_index.v1";
+export const RUN_SCHEMA = "apex.morpho_borrower_indexer_run.v1";
+export const LIVE_BROADCAST_CAPABLE = BROADCAST_CAPABLE; // strictly false: nothing here can sign or send
+export const BORROW_EVENT_SIG = "Borrow(bytes32,address,address,address,uint256,uint256)";
+export const BORROW_TOPIC0 = eventTopic(BORROW_EVENT_SIG);
+export const POSITION_FN = defineFn("position(bytes32,address)", ["bytes32", "address"], ["uint256", "uint128", "uint128"]);
+
+export const MAX_CHUNK_BLOCKS = 10_000n;
+export const MIN_CHUNK_BLOCKS = 500n;
+export const DEFAULT_REORG_LOOKBACK_BLOCKS = 12n;
+export const DEFAULT_MAX_CHUNKS_PER_MARKET = 32;
+export const DEFAULT_MAX_BORROWERS_PER_MARKET = 5_000;
+export const MAX_BORROWERS_PER_MARKET_LIMIT = 100_000;
+export const MAX_MARKETS = 256;
+export const INDEX_FILE_MAX_BYTES = 64 * 1024 * 1024;
+
+const DEC_RE = /^(0|[1-9][0-9]{0,77})$/;
+const ADDR_LC_RE = /^0x[0-9a-f]{40}$/;
+const ID_LC_RE = /^0x[0-9a-f]{64}$/;
+const ONBEHALF_WORD_RE = /^0x0{24}[0-9a-fA-F]{40}$/;
+const RANGE_LIMIT_RE = new RegExp(
+  [
+    "block range", "range (?:is )?too (?:large|wide|big)", "too (?:large|wide) (?:a )?(?:block )?range",
+    "too many (?:blocks|results|logs)", "more than \\d[\\d,]* (?:results|logs|blocks)", "response size",
+    "(?:limit|limited) (?:to|exceeded)", "exceed(?:s|ed)? (?:the )?(?:max|maximum|limit)", "max(?:imum)? (?:block )?range",
+    "query timeout", "logs? limit",
+  ].join("|"),
+  "i",
+);
+
+const max = (a, b) => (a > b ? a : b);
+const min = (a, b) => (a < b ? a : b);
+const malformed = (msg) => new SafetyError("RPC_MALFORMED", msg);
+
+function blockBig(name, v) {
+  if (typeof v === "bigint" && v >= 0n) return v;
+  if (typeof v === "number" && Number.isSafeInteger(v) && v >= 0) return BigInt(v);
+  throw new SafetyError("INVALID_INPUT", `${name} must be a non-negative BigInt or safe integer block number`);
+}
+
+/**
+ * The only client this module talks to: every method is checked against the read-only allowlist BEFORE the wrapped
+ * client sees it, whatever client the caller passed in. Counts calls per method for the run report.
+ */
+export function readOnlyRpc(rpc) {
+  if (!rpc || typeof rpc.call !== "function") throw new SafetyError("INVALID_INPUT", "rpc needs a call(method, params) function");
+  const calls = {};
+  return {
+    calls,
+    call(method, params = []) {
+      assertReadOnlyMethod(method);
+      calls[method] = (calls[method] ?? 0) + 1;
+      return rpc.call(method, params);
+    },
+  };
+}
+
+/**
+ * True when an RPC answer says the eth_getLogs range (or its result) is too large. A JSON-RPC answer with
+ * EIP-1474 code -32005 ("limit exceeded") or a known range-limit message counts; so does an HTTP 413 reply.
+ * Any other transport failure is an outage, not a range limit.
+ */
+export function isRangeLimitError(err) {
+  if (!err || typeof err !== "object") return false;
+  const msg = String(err.message || "");
+  const answered = err instanceof RpcAnswerError || (typeof err.code === "number" && !err.transport);
+  if (answered) return err.code === -32005 || RANGE_LIMIT_RE.test(msg);
+  if (err.transport || err.code === "RPC_ALL_ENDPOINTS_FAILED") return /\bHTTP 413\b/.test(msg);
+  return false;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Index document: in memory BigInt + Map, on disk decimal strings
+// ---------------------------------------------------------------------------------------------------------------
+export function emptyIndex({ chainId, morpho }) {
+  return { schema: INDEX_SCHEMA, chainId: reqInt("chainId", chainId, { min: 1 }), morpho: reqAddress("morpho", morpho), markets: new Map() };
+}
+
+function decField(where, v) {
+  if (typeof v !== "string" || !DEC_RE.test(v)) throw new SafetyError("INDEX_CORRUPT", `${where} must be a decimal string`);
+  return BigInt(v);
+}
+
+/** Strict parse of a stored index; any shape problem is INDEX_CORRUPT, a foreign chain or Morpho is refused. */
+export function parseIndexDoc(j, { chainId, morpho }) {
+  const cid = reqInt("chainId", chainId, { min: 1 });
+  const mo = reqAddress("morpho", morpho);
+  if (!j || typeof j !== "object" || Array.isArray(j)) throw new SafetyError("INDEX_CORRUPT", "index is not an object");
+  if (j.schema !== INDEX_SCHEMA) throw new SafetyError("INDEX_CORRUPT", "schema mismatch");
+  if (j.chainId !== cid) throw new SafetyError("INDEX_CHAIN_MISMATCH", `index is for chain ${String(j.chainId).slice(0, 12)}, config is ${cid}`);
+  if (typeof j.morpho !== "string" || j.morpho !== mo) throw new SafetyError("INDEX_MORPHO_MISMATCH", "index was built for another Morpho address");
+  if (!j.markets || typeof j.markets !== "object" || Array.isArray(j.markets)) throw new SafetyError("INDEX_CORRUPT", "markets must be an object");
+  const ids = Object.keys(j.markets);
+  if (ids.length > MAX_MARKETS) throw new SafetyError("INDEX_CORRUPT", `more than ${MAX_MARKETS} markets`);
+  const markets = new Map();
+  for (const id of ids) {
+    if (!ID_LC_RE.test(id)) throw new SafetyError("INDEX_CORRUPT", "market id must be lower-case 0x + 64 hex");
+    const m = j.markets[id];
+    if (!m || typeof m !== "object" || Array.isArray(m)) throw new SafetyError("INDEX_CORRUPT", "market entry is not an object");
+    const startBlock = decField("startBlock", m.startBlock);
+    const lastIndexedBlock = m.lastIndexedBlock === null ? null : decField("lastIndexedBlock", m.lastIndexedBlock);
+    if (lastIndexedBlock !== null && lastIndexedBlock < startBlock) throw new SafetyError("INDEX_CORRUPT", "lastIndexedBlock is before startBlock");
+    if (!Array.isArray(m.borrowers) || m.borrowers.length > MAX_BORROWERS_PER_MARKET_LIMIT) {
+      throw new SafetyError("INDEX_CORRUPT", "borrowers must be an array within the limit");
+    }
+    const borrowers = new Map();
+    for (const b of m.borrowers) {
+      if (!b || typeof b !== "object" || typeof b.address !== "string" || !ADDR_LC_RE.test(b.address)) {
+        throw new SafetyError("INDEX_CORRUPT", "borrower address must be lower-case 0x + 40 hex");
+      }
+      if (borrowers.has(b.address)) throw new SafetyError("INDEX_CORRUPT", "duplicate borrower");
+      const firstSeenBlock = decField("firstSeenBlock", b.firstSeenBlock);
+      const lastSeenBlock = decField("lastSeenBlock", b.lastSeenBlock);
+      if (firstSeenBlock > lastSeenBlock) throw new SafetyError("INDEX_CORRUPT", "firstSeenBlock after lastSeenBlock");
+      if (lastIndexedBlock === null || lastSeenBlock > lastIndexedBlock) throw new SafetyError("INDEX_CORRUPT", "borrower seen past lastIndexedBlock");
+      const borrowShares = b.borrowShares === null || b.borrowShares === undefined ? null : decField("borrowShares", b.borrowShares);
+      borrowers.set(b.address, { firstSeenBlock, lastSeenBlock, borrowShares });
+    }
+    markets.set(id, { startBlock, lastIndexedBlock, borrowers });
+  }
+  return { schema: INDEX_SCHEMA, chainId: cid, morpho: mo, markets };
+}
+
+/** Deterministic JSON text: markets by id, borrowers by address, every number a decimal string. */
+export function serializeIndex(index) {
+  const markets = {};
+  for (const id of [...index.markets.keys()].sort()) {
+    const m = index.markets.get(id);
+    markets[id] = {
+      startBlock: m.startBlock.toString(),
+      lastIndexedBlock: m.lastIndexedBlock === null ? null : m.lastIndexedBlock.toString(),
+      borrowers: [...m.borrowers.keys()].sort().map((address) => {
+        const r = m.borrowers.get(address);
+        return {
+          address,
+          firstSeenBlock: r.firstSeenBlock.toString(),
+          lastSeenBlock: r.lastSeenBlock.toString(),
+          borrowShares: r.borrowShares === null ? null : r.borrowShares.toString(),
+        };
+      }),
+    };
+  }
+  return `${JSON.stringify({ schema: INDEX_SCHEMA, chainId: index.chainId, morpho: index.morpho, markets })}\n`;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Durable file I/O: 0600, exclusive temp file, fsync, rename, symlinks refused
+// ---------------------------------------------------------------------------------------------------------------
+const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0; // POSIX only; Windows relies on the lstat checks
+
+function refuseSymlinkTarget(file) {
+  let st;
+  try {
+    st = fs.lstatSync(file);
+  } catch (e) {
+    if (e.code === "ENOENT") return false;
+    throw new SafetyError("INDEX_UNREADABLE", e.code || "lstat failed");
+  }
+  if (st.isSymbolicLink()) throw new SafetyError("INDEX_SYMLINK_REFUSED", `${path.basename(file)} is a symlink`);
+  if (!st.isFile()) throw new SafetyError("INDEX_NOT_A_FILE", `${path.basename(file)} is not a regular file`);
+  return true;
+}
+
+function fsyncDir(dir) {
+  let fd;
+  try {
+    fd = fs.openSync(dir, "r");
+    fs.fsyncSync(fd);
+  } catch {
+    /* Windows cannot fsync a directory handle; the rename itself is still atomic */
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* best effort */
+      }
+    }
+  }
+}
+
+/** temp file (O_EXCL, 0600, no-follow) -> write all -> fsync -> rename over the target -> fsync the directory. */
+export function writeFileAtomic0600(file, text) {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  refuseSymlinkTarget(file);
+  const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`);
+  const buf = Buffer.from(text, "utf8");
+  const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | O_NOFOLLOW, 0o600);
+  let renamed = false;
+  try {
+    try {
+      let off = 0;
+      while (off < buf.length) off += fs.writeSync(fd, buf, off, buf.length - off);
+      try {
+        fs.fchmodSync(fd, 0o600);
+      } catch {
+        /* Windows: mode bits are advisory */
+      }
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    refuseSymlinkTarget(file); // re-check right before the swap
+    fs.renameSync(tmp, file);
+    renamed = true;
+    fsyncDir(dir);
+  } finally {
+    if (!renamed) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        /* best effort */
+      }
+    }
+  }
+}
+
+/** Missing file -> empty index. Symlink, non-file, oversize, corrupt or foreign index -> SafetyError (file untouched). */
+export function loadBorrowerIndex(file, { chainId, morpho }) {
+  const fresh = emptyIndex({ chainId, morpho });
+  if (!refuseSymlinkTarget(file)) return fresh;
+  let fd;
+  let text;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | O_NOFOLLOW);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > INDEX_FILE_MAX_BYTES) throw new SafetyError("INDEX_CORRUPT", "not a regular file under the size cap");
+    text = fs.readFileSync(fd, "utf8");
+  } catch (e) {
+    if (e instanceof SafetyError) throw e;
+    if (e.code === "ELOOP") throw new SafetyError("INDEX_SYMLINK_REFUSED", `${path.basename(file)} is a symlink`);
+    throw new SafetyError("INDEX_UNREADABLE", e.code || "read failed");
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+  let j;
+  try {
+    j = JSON.parse(text);
+  } catch {
+    throw new SafetyError("INDEX_CORRUPT", "not JSON");
+  }
+  return parseIndexDoc(j, { chainId: fresh.chainId, morpho: fresh.morpho });
+}
+
+export function saveBorrowerIndex(file, index) {
+  writeFileAtomic0600(file, serializeIndex(index));
+}
+
+/** Borrower addresses of one market, sorted (the watcher's target list input). */
+export function borrowersForMarket(index, marketId) {
+  const m = index.markets.get(reqBytes32("marketId", marketId));
+  return m ? [...m.borrowers.keys()].sort() : [];
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Pure state transitions (exported for tests)
+// ---------------------------------------------------------------------------------------------------------------
+/** Validate one Borrow log against the request it answers. Returns null for a removed log. */
+export function parseBorrowLog(log, { morpho, marketId, fromBlock, toBlock }) {
+  if (!log || typeof log !== "object" || Array.isArray(log)) throw malformed("log is not an object");
+  if (log.removed === true) return null;
+  if (typeof log.address !== "string" || log.address.toLowerCase() !== morpho) throw malformed("log was emitted by another contract");
+  const t = log.topics;
+  if (!Array.isArray(t) || t.length !== 4) throw malformed("Borrow log needs 4 topics");
+  if (String(t[0]).toLowerCase() !== BORROW_TOPIC0) throw malformed("topic0 is not Borrow");
+  if (String(t[1]).toLowerCase() !== marketId) throw malformed("log is for another market");
+  if (typeof t[2] !== "string" || !ONBEHALF_WORD_RE.test(t[2])) throw malformed("onBehalf topic is not a clean address word");
+  const blockNumber = quantityToBig(log.blockNumber, "log.blockNumber");
+  if (blockNumber < fromBlock || blockNumber > toBlock) throw malformed("log block is outside the requested range");
+  return { borrower: `0x${t[2].slice(26)}`.toLowerCase(), blockNumber };
+}
+
+/** Merge one canonical sighting. Returns true when the borrower is new to the index. */
+export function mergeSighting(market, borrower, blockNumber) {
+  const rec = market.borrowers.get(borrower);
+  if (!rec) {
+    market.borrowers.set(borrower, { firstSeenBlock: blockNumber, lastSeenBlock: blockNumber, borrowShares: null });
+    return true;
+  }
+  if (blockNumber < rec.firstSeenBlock) rec.firstSeenBlock = blockNumber;
+  if (blockNumber > rec.lastSeenBlock) rec.lastSeenBlock = blockNumber;
+  return false;
+}
+
+/**
+ * Reconcile the re-read reorg window [winFrom, winTo] (winTo = the previous lastIndexedBlock) with what the canonical
+ * chain shows now. winObs: borrower -> { min, max } block of its sightings inside the window.
+ */
+export function reconcileReorgWindow(market, winObs, winFrom) {
+  let dropped = 0;
+  let added = 0;
+  for (const [addr, rec] of [...market.borrowers.entries()]) {
+    const w = winObs.get(addr);
+    if (rec.firstSeenBlock >= winFrom) {
+      if (!w) {
+        market.borrowers.delete(addr); // every sighting was inside the window and none survived the reorg
+        dropped++;
+      } else {
+        rec.firstSeenBlock = w.min;
+        rec.lastSeenBlock = w.max;
+      }
+    } else if (w) {
+      rec.lastSeenBlock = w.max;
+    } else if (rec.lastSeenBlock >= winFrom) {
+      rec.lastSeenBlock = rec.firstSeenBlock; // its latest sighting was orphaned: keep the canonical lower bound
+    }
+  }
+  for (const [addr, w] of winObs) {
+    if (!market.borrowers.has(addr)) {
+      market.borrowers.set(addr, { firstSeenBlock: w.min, lastSeenBlock: w.max, borrowShares: null });
+      added++;
+    }
+  }
+  return { dropped, added };
+}
+
+/** Keep at most cap borrowers: most recent lastSeenBlock first, address ascending on ties. Returns the evicted count. */
+export function applyBorrowerCap(market, cap) {
+  if (market.borrowers.size <= cap) return 0;
+  const ranked = [...market.borrowers.entries()].sort(([a, ra], [b, rb]) => {
+    if (ra.lastSeenBlock !== rb.lastSeenBlock) return ra.lastSeenBlock > rb.lastSeenBlock ? -1 : 1;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+  for (const [addr] of ranked.slice(cap)) market.borrowers.delete(addr);
+  return ranked.length - cap;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Run
+// ---------------------------------------------------------------------------------------------------------------
+function normalizeRunConfig(o) {
+  const maxChunkBlocks = blockBig("maxChunkBlocks", o.maxChunkBlocks ?? MAX_CHUNK_BLOCKS);
+  const minChunkBlocks = blockBig("minChunkBlocks", o.minChunkBlocks ?? MIN_CHUNK_BLOCKS);
+  const reorgLookbackBlocks = blockBig("reorgLookbackBlocks", o.reorgLookbackBlocks ?? DEFAULT_REORG_LOOKBACK_BLOCKS);
+  if (maxChunkBlocks < 1n || maxChunkBlocks > MAX_CHUNK_BLOCKS) throw new SafetyError("INVALID_INPUT", `maxChunkBlocks must be in [1, ${MAX_CHUNK_BLOCKS}]`);
+  if (minChunkBlocks < 1n || minChunkBlocks > maxChunkBlocks) throw new SafetyError("INVALID_INPUT", "minChunkBlocks must be in [1, maxChunkBlocks]");
+  if (reorgLookbackBlocks > minChunkBlocks) throw new SafetyError("INVALID_INPUT", "reorgLookbackBlocks must not exceed minChunkBlocks (the re-read window fits one chunk)");
+  if (!Array.isArray(o.markets) || o.markets.length === 0 || o.markets.length > MAX_MARKETS) {
+    throw new SafetyError("INVALID_INPUT", `markets must be a non-empty array of at most ${MAX_MARKETS}`);
+  }
+  const seen = new Set();
+  const markets = o.markets.map((m, i) => {
+    const marketId = reqBytes32(`markets[${i}].marketId`, m?.marketId);
+    if (seen.has(marketId)) throw new SafetyError("INVALID_INPUT", "duplicate marketId");
+    seen.add(marketId);
+    return { marketId, startBlock: blockBig(`markets[${i}].startBlock`, m?.startBlock) };
+  });
+  if (typeof o.file !== "string" || o.file.length === 0) throw new SafetyError("INVALID_INPUT", "file path required");
+  return {
+    file: o.file,
+    chainId: reqInt("chainId", o.chainId, { min: 1 }),
+    morpho: reqAddress("morpho", o.morpho),
+    markets,
+    maxChunkBlocks,
+    minChunkBlocks,
+    reorgLookbackBlocks,
+    maxChunksPerMarket: reqInt("maxChunksPerMarket", o.maxChunksPerMarket ?? DEFAULT_MAX_CHUNKS_PER_MARKET, { min: 1, max: 100_000 }),
+    maxBorrowersPerMarket: reqInt("maxBorrowersPerMarket", o.maxBorrowersPerMarket ?? DEFAULT_MAX_BORROWERS_PER_MARKET, { min: 1, max: MAX_BORROWERS_PER_MARKET_LIMIT }),
+    pruneZeroBorrowShares: o.pruneZeroBorrowShares === true,
+    positionBatchSize: reqInt("positionBatchSize", o.positionBatchSize ?? 150, { min: 1, max: 500 }),
+    multicallAddress: o.multicallAddress == null ? null : reqAddress("multicallAddress", o.multicallAddress),
+    verifyChainId: o.verifyChainId !== false,
+    headBlock: o.headBlock == null ? null : blockBig("headBlock", o.headBlock),
+  };
+}
+
+async function pruneZeroShareBorrowers(ro, market, { morpho, marketId, head, batch, multicallAddress }) {
+  const addrs = [...market.borrowers.keys()].sort();
+  let pruned = 0;
+  let unreadable = 0;
+  for (let i = 0; i < addrs.length; i += batch) {
+    const slice = addrs.slice(i, i + batch);
+    const rows = await callMany(
+      ro,
+      slice.map((a) => ({ target: morpho, fn: POSITION_FN, args: [marketId, a] })),
+      { blockTag: toQuantity(head), chunkSize: batch, ...(multicallAddress ? { address: multicallAddress } : {}) },
+    );
+    if (rows.length !== slice.length) throw malformed("position batch length mismatch");
+    rows.forEach((r, j) => {
+      const rec = market.borrowers.get(slice[j]);
+      if (!r.ok || !Array.isArray(r.value) || typeof r.value[1] !== "bigint") {
+        unreadable++;
+        return;
+      }
+      if (r.value[1] === 0n) {
+        market.borrowers.delete(slice[j]);
+        pruned++;
+      } else {
+        rec.borrowShares = r.value[1];
+      }
+    });
+  }
+  return { pruned, unreadable };
+}
+
+async function indexMarket(ro, index, cfg, m, head) {
+  let st = index.markets.get(m.marketId);
+  let startBlockChanged = false;
+  if (!st) {
+    st = { startBlock: m.startBlock, lastIndexedBlock: null, borrowers: new Map() };
+    index.markets.set(m.marketId, st);
+  } else if (st.startBlock !== m.startBlock) {
+    // A different deployment block: this market is rebuilt from the new start (a stale cursor never mixes in).
+    st = { startBlock: m.startBlock, lastIndexedBlock: null, borrowers: new Map() };
+    index.markets.set(m.marketId, st);
+    startBlockChanged = true;
+  }
+  const res = {
+    marketId: m.marketId, status: "OK", error: null, startBlockChanged, fromBlock: null, toBlock: null,
+    lastIndexedBlock: st.lastIndexedBlock, headBlock: head, complete: false, chunks: 0, rangeHalvings: 0,
+    chunkBlocks: cfg.maxChunkBlocks, logs: 0, newBorrowers: 0, orphansDropped: 0, evicted: 0, pruned: 0,
+    pruneUnreadable: 0, pruneError: null, borrowers: st.borrowers.size,
+  };
+  const prevLast = st.lastIndexedBlock;
+  if (head < st.startBlock) {
+    res.status = "HEAD_BEFORE_START";
+    return res;
+  }
+  if (prevLast !== null && head < prevLast) {
+    res.status = "HEAD_BEHIND_INDEX";
+    return res;
+  }
+  let from = prevLast === null ? st.startBlock : max(st.startBlock, prevLast + 1n - cfg.reorgLookbackBlocks);
+  const winFrom = from;
+  const winTo = prevLast === null ? from - 1n : prevLast; // empty window on a first run
+  let windowDone = winTo < winFrom;
+  let chunk = cfg.maxChunkBlocks;
+  let dirty = startBlockChanged;
+  res.fromBlock = from;
+
+  while (from <= head && res.chunks < cfg.maxChunksPerMarket) {
+    const to = min(head, from + chunk - 1n);
+    let logs;
+    try {
+      logs = await ro.call("eth_getLogs", [{ address: cfg.morpho, fromBlock: toQuantity(from), toBlock: toQuantity(to), topics: [BORROW_TOPIC0, m.marketId] }]);
+    } catch (e) {
+      if (isRangeLimitError(e)) {
+        if (chunk > cfg.minChunkBlocks) {
+          chunk = max(cfg.minChunkBlocks, chunk / 2n);
+          res.rangeHalvings += 1;
+          res.chunkBlocks = chunk;
+          continue;
+        }
+        res.status = "RANGE_LIMIT_AT_FLOOR";
+      } else {
+        res.status = "RPC_ERROR";
+      }
+      res.error = errText(e, 160);
+      break;
+    }
+    let parsed;
+    try {
+      if (!Array.isArray(logs)) throw malformed("eth_getLogs did not return an array");
+      parsed = logs.map((l) => parseBorrowLog(l, { morpho: cfg.morpho, marketId: m.marketId, fromBlock: from, toBlock: to })).filter(Boolean);
+    } catch (e) {
+      res.status = "RPC_MALFORMED";
+      res.error = errText(e, 160);
+      break;
+    }
+    parsed.sort((a, b) => (a.blockNumber !== b.blockNumber ? (a.blockNumber < b.blockNumber ? -1 : 1) : a.borrower < b.borrower ? -1 : a.borrower > b.borrower ? 1 : 0));
+    if (!windowDone) {
+      // reorgLookbackBlocks <= minChunkBlocks <= chunk, so this first chunk always reaches winTo.
+      const winObs = new Map();
+      for (const p of parsed) {
+        if (p.blockNumber > winTo) continue;
+        const w = winObs.get(p.borrower);
+        if (!w) winObs.set(p.borrower, { min: p.blockNumber, max: p.blockNumber });
+        else w.max = p.blockNumber; // sorted ascending
+      }
+      const r = reconcileReorgWindow(st, winObs, winFrom);
+      res.orphansDropped += r.dropped;
+      res.newBorrowers += r.added;
+      windowDone = true;
+    }
+    for (const p of parsed) {
+      if (p.blockNumber > winTo && mergeSighting(st, p.borrower, p.blockNumber)) res.newBorrowers += 1;
+    }
+    st.lastIndexedBlock = max(to, prevLast ?? to);
+    res.evicted += applyBorrowerCap(st, cfg.maxBorrowersPerMarket);
+    res.chunks += 1;
+    res.logs += parsed.length;
+    res.toBlock = to;
+    saveBorrowerIndex(cfg.file, index); // durable after every completed chunk
+    dirty = false;
+    from = to + 1n;
+  }
+
+  if (cfg.pruneZeroBorrowShares && st.borrowers.size > 0) {
+    try {
+      const p = await pruneZeroShareBorrowers(ro, st, { morpho: cfg.morpho, marketId: m.marketId, head, batch: cfg.positionBatchSize, multicallAddress: cfg.multicallAddress });
+      res.pruned = p.pruned;
+      res.pruneUnreadable = p.unreadable;
+      if (p.pruned > 0) dirty = true;
+    } catch (e) {
+      res.pruneError = errText(e, 160); // pruning is an optimization: a failed read prunes nothing
+    }
+  }
+  if (dirty) saveBorrowerIndex(cfg.file, index);
+  res.lastIndexedBlock = st.lastIndexedBlock;
+  res.complete = st.lastIndexedBlock !== null && st.lastIndexedBlock >= head;
+  res.borrowers = st.borrowers.size;
+  return res;
+}
+
+/**
+ * One incremental pass over every configured market. Throws (writing nothing) on bad config, a wrong-chain RPC or an
+ * unusable index file; per-market RPC trouble is reported in that market's status and never corrupts the file.
+ */
+export async function runBorrowerIndexer(opts = {}) {
+  const cfg = normalizeRunConfig(opts);
+  const ro = readOnlyRpc(opts.rpc);
+  if (cfg.verifyChainId) {
+    const got = quantityToBig(await ro.call("eth_chainId", []), "chainId");
+    if (got !== BigInt(cfg.chainId)) throw new SafetyError("RPC_WRONG_CHAIN", `RPC answers chain ${got}, expected ${cfg.chainId}`);
+  }
+  const head = cfg.headBlock ?? quantityToBig(await ro.call("eth_blockNumber", []), "blockNumber");
+  const index = loadBorrowerIndex(cfg.file, { chainId: cfg.chainId, morpho: cfg.morpho });
+  const markets = {};
+  for (const m of cfg.markets) markets[m.marketId] = await indexMarket(ro, index, cfg, m, head);
+  return {
+    schema: RUN_SCHEMA,
+    chainId: cfg.chainId,
+    morpho: cfg.morpho,
+    headBlock: head,
+    readOnly: true,
+    liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+    rpcCalls: { ...ro.calls },
+    markets,
+    index,
+  };
+}

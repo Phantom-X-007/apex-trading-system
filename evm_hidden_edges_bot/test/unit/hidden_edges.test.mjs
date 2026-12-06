@@ -1508,9 +1508,10 @@ describe("Wave 49 S2-A: evm_hidden_edges_bot native_pga_kernel (mc_pga_nash_tip_
     assert.equal(natGate.recommendedTipWei, jsGate.recommendedTipWei);
     assert.equal(R.nativePgaKernelStatus().stats.parityMismatches, 0);
 
-    // Float refusal & armed refusal
+    // Float refusal & malformed armed flag refusal (W67 SPEED-8: an armed "1" now keeps the verified native kernel,
+    // covered in w67_morpho_indexer_and_flashloan_sizer.test.mjs)
     assert.throws(() => R.solveHiddenEdgePgaTipWei(1.5, 0n, 1n, 10_000n, 5_000n), TypeError);
-    await assert.rejects(() => R.loadNativePgaKernel({ env: { HIDDEN_EDGES_LIVE_ARMED: "1" }, force: true }), /LIVE_ARMED_REFUSED/);
+    await assert.rejects(() => R.loadNativePgaKernel({ env: { HIDDEN_EDGES_LIVE_ARMED: "yes" }, force: true }), /FLAG_MALFORMED/);
 
     // Restore default loader state
     await R.loadNativePgaKernel({ env: { HIDDEN_EDGES_LIVE_ARMED: "0" }, force: true });

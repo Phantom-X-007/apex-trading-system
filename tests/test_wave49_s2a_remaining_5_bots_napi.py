@@ -452,6 +452,7 @@ const bots = [
     mockGood: () => ({{ nativeLoaded: true, fleet_kernels_contract: () => EXPECTED, mc_pga_nash_tip_wei: (...a) => hidden.mcPgaNashTipWeiTwin(...a) }}),
     mockBadParity: () => ({{ nativeLoaded: true, fleet_kernels_contract: () => EXPECTED, mc_pga_nash_tip_wei: (...a) => ({{ ...hidden.mcPgaNashTipWeiTwin(...a), tip_wei: 2n }}) }}),
     mockUnloaded: () => ({{ nativeLoaded: false, loadReason: "binary missing", fleet_kernels_contract: () => null, mc_pga_nash_tip_wei: () => {{}} }}),
+    armedKeepsNative: true,  // W67 SPEED-8
   }},
   {{
     name: "pga_gas_optimizer",
@@ -542,14 +543,29 @@ for (const b of bots) {{
   assert.equal(natVal.parityChecked, true);
   assert.equal(b.status().stats.parityMismatches, 0);
 
-  // 8. Armed mode refused
-  let armedRefused = false;
-  try {{
-    await b.load({{ env: {{ [b.armedKey]: "1" }}, force: true }});
-  }} catch {{
-    armedRefused = true;
+  // 8. Armed mode: refused, except where W67 SPEED-8 keeps the verified native kernel for an armed bot
+  if (b.armedKeepsNative) {{
+    const sArmed = await b.load({{ env: {{ [b.armedKey]: "1" }}, importFn: async () => b.mockGood(), force: true }});
+    assert.equal(sArmed.nativeLoaded, true, `${{b.name}} armed must keep the verified native kernel`);
+    assert.equal(sArmed.activeEngine, "rust_napi");
+    assert.equal(sArmed.armed, true);
+    assert.equal(sArmed.liveBroadcastCapable, false);
+    let malformedRefused = false;
+    try {{
+      await b.load({{ env: {{ [b.armedKey]: "yes" }}, force: true }});
+    }} catch {{
+      malformedRefused = true;
+    }}
+    assert.equal(malformedRefused, true, `${{b.name}} must refuse a malformed ${{b.armedKey}}`);
+  }} else {{
+    let armedRefused = false;
+    try {{
+      await b.load({{ env: {{ [b.armedKey]: "1" }}, force: true }});
+    }} catch {{
+      armedRefused = true;
+    }}
+    assert.equal(armedRefused, true, `${{b.name}} must refuse ${{b.armedKey}}=1`);
   }}
-  assert.equal(armedRefused, true, `${{b.name}} must refuse ${{b.armedKey}}=1`);
 }}
 console.log("ALL_5_BOTS_REASON_MATRIX_OK");
 """
