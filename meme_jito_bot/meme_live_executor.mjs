@@ -32,6 +32,14 @@
  *
  * Halts: GLOBAL_HALT / HALT block every entry; exits are reduce-only and keep running (risk reductions are never
  * blocked). Only Solana markets are executed live; Base / BSC signals stay shadow-only (`LIVE_CHAIN_UNSUPPORTED`).
+ *
+ * Live risk (W67, R-145 / R-147 / R-246 / N-012), entries only, exits never: every landed or failed meme bundle's
+ * CONFIRMED payer delta (getTransaction meta: SOL + WSOL, and the mint's units) goes to `<stateDir>/live_risk_ledger.jsonl`
+ * (append-only, fsynced, read back on restart); a finished position appends its realized lamports. The UTC-day and
+ * trailing-24 h caps (MEME_JITO_DAILY_LOSS_LAMPORTS / _ROLLING_) and five consecutive live losses latch
+ * `<stateDir>/LIVE_LOSS_LATCH` until the owner deletes it. An unread delta or an unreadable ledger refuses openings
+ * (fail closed). A decision older than LIVE_MAX_DECISION_AGE_MS is refused, and ENTRIES_OFF / MEME_JITO_ENTRIES_OFF stops
+ * openings while exits run. The shadow book's own paper breaker still gates entry_intents as before.
  */
 
 import path from "node:path";
@@ -63,6 +71,7 @@ import {
   deriveScannerEnv,
   makeIntentKey,
   parseHttpsEndpoints,
+  parseJsonExact,
   readAccountSnapshots,
   resolveBlockEngineUrls,
   runArmedNetworkPreflight,
@@ -113,6 +122,23 @@ export const TIP_FLOOR_REFRESH_MS = 10_000;
 export const DEFAULT_MAX_TRANSFER_FEE_BPS = 0n;
 /** Longest a live position may be held per strategy (mirrors the exit ladder: M2 leaves within slots, M4 30 min). */
 export const LIVE_MAX_HOLD_MS = Object.freeze({ M1: 600_000, M2: 2_000, M3: 600_000, M4: 1_800_000, M7: 600_000, M8: 600_000, M9: 600_000 });
+
+/**
+ * R-147: longest a decided record may wait before its live BUY, per strategy (exits are never age-limited). Both clocks
+ * are UTC epoch ms on one clock-synchronized VPS: the relay's decision stamp and this host's nowFn.
+ * MEME_JITO_LIVE_MAX_DECISION_AGE_MS overrides every strategy at once; an unknown strategy gets the strictest value.
+ */
+export const LIVE_MAX_DECISION_AGE_MS = Object.freeze({ M1: 1_000, M2: 1_000, M3: 5_000, M4: 5_000, M7: 1_000, M8: 5_000, M9: 5_000 });
+/** R-145: five consecutive CONFIRMED live losses latch entries (the shadow book's rule, now on real money). */
+export const LIVE_MAX_CONSECUTIVE_LOSSES = 5;
+/** R-246: a supervisor-set file (or MEME_JITO_ENTRIES_OFF=1) stops openings; exits keep running. */
+export const ENTRIES_OFF_FILE = "ENTRIES_OFF";
+/** R-145: the durable breaker latch; only the owner clears it, by deleting the file. */
+export const LIVE_LOSS_LATCH_FILE = "LIVE_LOSS_LATCH";
+export const LIVE_RISK_LEDGER_FILE = "live_risk_ledger.jsonl";
+const RISK_SCHEMA = "apex.meme_jito_bot.live_risk.v1";
+const DAY_MS = 86_400_000;
+const DELTA_STATES = new Set(["LANDED", "FAILED_ONCHAIN"]);
 
 const LEDGER_SCHEMA = "apex.meme_jito_bot.live_positions.v1";
 const OPEN_STATES = new Set(["PENDING_ENTRY", "OPEN", "PENDING_EXIT"]);
@@ -185,6 +211,200 @@ export function createLivePositionLedger({ file, nowFn = () => Date.now() }) {
       save();
       return doc.positions[id];
     },
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Live risk ledger (R-145 / N-012): the daily, rolling and five-loss breakers read CONFIRMED wallet deltas, never paper
+// -----------------------------------------------------------------------------
+
+/**
+ * Pure: the payer's confirmed balance change in one landed transaction (`getTransaction`, json encoding): SOL lamports
+ * (fee payer = account 0) plus its WSOL token units, its units of `mint`, and (when `tokenAta` is present in the
+ * transaction's account keys) the lamport rent delta locked into or reclaimed from `tokenAta`. Null for anything
+ * unusable; never throws.
+ */
+export function confirmedWalletDelta(tx, { payer, mint, tokenAta = null }) {
+  try {
+    const meta = tx?.meta;
+    const staticKeys = tx?.transaction?.message?.accountKeys;
+    if (!meta || !Array.isArray(staticKeys) || staticKeys[0] !== payer || tx.slot === undefined || tx.slot === null) return null;
+    const loaded = meta.loadedAddresses ?? {};
+    const keys = [...staticKeys, ...(loaded.writable ?? []), ...(loaded.readonly ?? [])];
+    const units = (list, m) => list.filter((b) => b?.owner === payer && b?.mint === m).reduce((s, b) => s + BigInt(String(b.uiTokenAmount.amount)), 0n);
+    const pre = meta.preTokenBalances ?? [];
+    const post = meta.postTokenBalances ?? [];
+    const sol = BigInt(String(meta.postBalances[0])) - BigInt(String(meta.preBalances[0])) + units(post, WSOL_MINT) - units(pre, WSOL_MINT);
+    let ataRentDelta = 0n;
+    if (tokenAta && Array.isArray(meta.preBalances) && Array.isArray(meta.postBalances)) {
+      const iAta = keys.indexOf(tokenAta);
+      if (iAta > 0 && iAta < meta.preBalances.length && iAta < meta.postBalances.length) {
+        ataRentDelta = BigInt(String(meta.postBalances[iAta])) - BigInt(String(meta.preBalances[iAta]));
+      }
+    }
+    return {
+      slot: String(tx.slot),
+      solDeltaLamports: sol.toString(),
+      tokenDeltaUnits: (units(post, mint) - units(pre, mint)).toString(),
+      ...(ataRentDelta !== 0n ? { ataRentDeltaLamports: ataRentDelta.toString() } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+const present = (file) => {
+  try {
+    fs.lstatSync(file);
+    return true;
+  } catch (err) {
+    return err?.code !== "ENOENT"; // unreadable = present (fail closed)
+  }
+};
+const SIGNED_INT = /^-?\d{1,30}$/;
+
+/**
+ * Append-only, fsynced JSONL of confirmed deltas, per-position closes, latches and owner clears, read back on restart.
+ * A torn or invalid row makes the ledger unreadable (entries refused; exits unaffected). The latch is a durable file
+ * the owner deletes to clear; the next check then appends a `clear` row, which restarts the loss streak.
+ */
+export function createLiveRiskLedger({ file, latchFile, nowFn = () => Date.now() }) {
+  const rows = [];
+  const sigs = new Set();
+  const closed = new Set();
+  let unreadable = null;
+  const keep = (row) => {
+    rows.push(row);
+    if (row.kind === "delta") sigs.add(row.txSignature);
+    if (row.kind === "close") closed.add(row.positionId);
+  };
+  try {
+    const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+    if (text && !text.endsWith("\n")) throw new Error("torn");
+    for (const line of text.split("\n").filter(Boolean)) {
+      const row = JSON.parse(line);
+      const ok = row?.schema === RISK_SCHEMA && Number.isSafeInteger(row.atMs) &&
+        (row.kind === "delta" ? SIGNED_INT.test(row.solDeltaLamports) && typeof row.txSignature === "string"
+          : row.kind === "close" ? SIGNED_INT.test(row.pnlLamports) : row.kind === "latch" || row.kind === "clear");
+      if (!ok) throw new Error("invalid");
+      keep(row);
+    }
+  } catch {
+    unreadable = "LIVE_RISK_LEDGER_UNREADABLE";
+  }
+  const append = (fields) => {
+    const row = { schema: RISK_SCHEMA, ...fields, atMs: nowFn() };
+    let fd = null;
+    try {
+      fd = fs.openSync(file, "a", 0o600);
+      fs.writeSync(fd, `${JSON.stringify(row)}\n`);
+      fs.fsyncSync(fd);
+      keep(row);
+    } catch {
+      unreadable = "LIVE_RISK_LEDGER_WRITE_FAILED";
+    } finally {
+      if (fd !== null) fs.closeSync(fd);
+    }
+  };
+  const deltas = (positionId) => rows.filter((r) => r.kind === "delta" && r.positionId === positionId);
+  const pnlOf = (positionId) => deltas(positionId).reduce((s, r) => s + BigInt(r.solDeltaLamports), 0n);
+  const ataRentOf = (positionId) => {
+    const net = deltas(positionId).reduce((s, r) => s + (r.ataRentDeltaLamports && SIGNED_INT.test(r.ataRentDeltaLamports) ? BigInt(r.ataRentDeltaLamports) : 0n), 0n);
+    if (net <= 0n) return 0n;
+    return net > ENTRY_RENT_ALLOWANCE_LAMPORTS ? ENTRY_RENT_ALLOWANCE_LAMPORTS : net;
+  };
+  function totals(now = nowFn()) {
+    let daily = 0n;
+    let rolling = 0n;
+    let streak = 0;
+    let latchOpen = false;
+    for (const r of rows) {
+      if (r.kind === "close") {
+        const pnl = BigInt(r.pnlLamports);
+        const streakPnl = r.streakPnlLamports !== undefined && SIGNED_INT.test(r.streakPnlLamports) ? BigInt(r.streakPnlLamports) : pnl;
+        if (Math.floor(r.atMs / DAY_MS) === Math.floor(now / DAY_MS)) daily += pnl;
+        if (r.atMs > now - DAY_MS) rolling += pnl;
+        if (r.streak !== false) streak = streakPnl < 0n ? streak + 1 : 0;
+      }
+      if (r.kind === "latch") latchOpen = true;
+      if (r.kind === "clear") [latchOpen, streak] = [false, 0];
+    }
+    return { daily, rolling, streak, latchOpen };
+  }
+  return {
+    file,
+    latchFile,
+    get unreadable() {
+      return unreadable;
+    },
+    hasDelta: (sig) => sigs.has(sig),
+    hasDeltas: (positionId) => deltas(positionId).length > 0,
+    isClosed: (positionId) => closed.has(positionId),
+    pnlOf,
+    totals,
+    latched: () => present(latchFile),
+    recordDelta(fields) {
+      if (!sigs.has(fields.txSignature)) append({ kind: "delta", ...fields });
+    },
+    recordClose(positionId, { streak = true } = {}) {
+      if (!closed.has(positionId)) {
+        const pnl = pnlOf(positionId);
+        const ataRent = ataRentOf(positionId);
+        append({
+          kind: "close",
+          positionId,
+          pnlLamports: pnl.toString(),
+          ...(ataRent > 0n ? { ataRentLamports: ataRent.toString(), streakPnlLamports: (pnl + ataRent).toString() } : {}),
+          streak,
+        });
+      }
+    },
+    /** Latch file first, then the row: a crash in between still reads latched (fail closed); a failed stat/write never appends a latch row that restart could misread as an owner clear. */
+    latch(reason) {
+      try {
+        let exists = false;
+        try {
+          fs.lstatSync(latchFile);
+          exists = true;
+        } catch (err) {
+          if (err?.code !== "ENOENT") throw err;
+        }
+        if (!exists) writeDurableJson(latchFile, { schema: RISK_SCHEMA, reason, atMs: nowFn() });
+      } catch {
+        unreadable = "LIVE_LOSS_LATCH_WRITE_FAILED";
+        return;
+      }
+      if (!totals().latchOpen) append({ kind: "latch", reason });
+    },
+    /** The owner deleted the latch file: record the clear once (the streak restarts from it). */
+    syncClear() {
+      if (!present(latchFile) && totals().latchOpen) append({ kind: "clear" });
+    },
+  };
+}
+
+/**
+ * Read-only confirmed `getTransaction` over the meme RPC endpoints in order (null = not confirmed yet). It never sends;
+ * errors never carry an endpoint. Kept here so the shared broadcaster's RPC allowlist is unchanged.
+ */
+function createConfirmedTxReader({ rpcUrls, fetchImpl, timeoutMs = 4_000 }) {
+  let id = 0;
+  return async (signature) => {
+    for (const url of rpcUrls) {
+      try {
+        const res = await fetchImpl(url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          signal: AbortSignal.timeout(timeoutMs),
+          body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "getTransaction", params: [signature, { commitment: "confirmed", encoding: "json", maxSupportedTransactionVersion: 0 }] }),
+        });
+        const body = res.ok ? parseJsonExact(await res.text()) : null;
+        if (body && body.error === undefined) return body.result ?? null;
+      } catch {
+        // next endpoint
+      }
+    }
+    throw new Error("CONFIRMED_TX_UNREADABLE");
   };
 }
 
@@ -401,6 +621,7 @@ export async function createMemeLiveRuntime({
   nowFn = () => Date.now(),
   signerLockDir,
   haltPaths = null,
+  entriesOffPaths = null,
   keyLoader = loadMemeKeypair,
   swapProvider = null,
   onEvent = null,
@@ -478,7 +699,71 @@ export async function createMemeLiveRuntime({
       maxConcurrent: Math.max(1, Number(limits?.maxConcurrent ?? 3)),
       reconcileMs: Math.max(250, Number.parseInt(env.MEME_JITO_LIVE_RECONCILE_MS ?? "1000", 10) || 1000),
       maxHoldCapMs: Math.max(1_000, Number.parseInt(env.MEME_JITO_LIVE_MAX_HOLD_MS ?? "1800000", 10) || 1_800_000),
+      dailyLossCap: big(limits?.dailyLossCap ?? env.MEME_JITO_DAILY_LOSS_LAMPORTS ?? 1_000_000_000n, "MEME_JITO_DAILY_LOSS_LAMPORTS", { min: 1n }),
+      maxDecisionAgeMs: env.MEME_JITO_LIVE_MAX_DECISION_AGE_MS === undefined ? null
+        : Number(big(env.MEME_JITO_LIVE_MAX_DECISION_AGE_MS, "MEME_JITO_LIVE_MAX_DECISION_AGE_MS", { min: 1n, max: 600_000n })),
+      // any value but unset / "" / "0" turns entries off (fail closed)
+      entriesOffEnv: !["", "0"].includes(String(env.MEME_JITO_ENTRIES_OFF ?? "").trim()),
     };
+    cfg.rollingLossCap = big(limits?.rollingLossCap ?? env.MEME_JITO_ROLLING_LOSS_LAMPORTS ?? cfg.dailyLossCap, "MEME_JITO_ROLLING_LOSS_LAMPORTS", { min: 1n });
+    const risk = createLiveRiskLedger({ file: path.join(stateDir, LIVE_RISK_LEDGER_FILE), latchFile: path.join(stateDir, LIVE_LOSS_LATCH_FILE), nowFn });
+    const readTx = createConfirmedTxReader({ rpcUrls, fetchImpl, timeoutMs: 2_000 });
+    const deltaRetryAt = new Map();
+    const offPaths = entriesOffPaths ?? [path.join(stateDir, ENTRIES_OFF_FILE)];
+    const entriesOff = () => cfg.entriesOffEnv || offPaths.some(present);
+    /** Landed / failed meme bundles whose confirmed wallet delta is not in the risk ledger yet. */
+    const unreadDeltas = () => journal.list().filter((e) => e.meta?.bot === "meme_jito_bot" && DELTA_STATES.has(e.state) && !risk.hasDelta(e.txSignature));
+
+    /**
+     * Why a new live opening is refused on risk grounds (null = allowed). Latches on a realized breach; refuses while any
+     * landed delta is unread; reserves the unrecovered spend of open positions plus `budget` against both caps.
+     */
+    function liveRiskBlock(budget = 0n) {
+      if (risk.unreadable) return risk.unreadable;
+      if (unreadDeltas().length) return "LIVE_DELTA_UNREAD";
+      risk.syncClear();
+      const t = risk.totals();
+      const breach = t.streak >= LIVE_MAX_CONSECUTIVE_LOSSES ? "consecutive_losses"
+        : t.daily <= -cfg.dailyLossCap ? "daily_loss_cap" : t.rolling <= -cfg.rollingLossCap ? "rolling_loss_cap" : null;
+      if (breach) risk.latch(breach);
+      if (risk.latched()) return "LIVE_LOSS_LATCHED";
+      if (risk.unreadable) return risk.unreadable;
+      let reserved = 0n;
+      for (const p of ledger.open()) {
+        const n = risk.hasDeltas(p.positionId) ? -risk.pnlOf(p.positionId) : BigInt(p.budgetLamports) + BigInt(p.tipLamports);
+        if (n > 0n) reserved += n;
+      }
+      if (budget > 0n && reserved + budget - minBig(0n, t.daily) > cfg.dailyLossCap) return "LIVE_DAILY_RESERVE_CAP";
+      if (budget > 0n && reserved + budget - minBig(0n, t.rolling) > cfg.rollingLossCap) return "LIVE_ROLLING_RESERVE_CAP";
+      return null;
+    }
+
+    /** Confirmed deltas for landed bundles, then a close row per finished position (all of its deltas read). */
+    async function settleRisk() {
+      // Runs OUTSIDE runSerialized so a hung getTransaction NEVER delays an exit in enqueue/onRecords or a max-hold tick.
+      const due = unreadDeltas().filter((e) => !(nowFn() < (deltaRetryAt.get(e.txSignature) ?? 0))).slice(0, 16);
+      await Promise.all(due.map(async (e) => {
+        let d = null;
+        try {
+          const pos = ledger.get(e.meta.positionId);
+          d = confirmedWalletDelta(await readTx(e.txSignature), { payer: signer.publicKey, mint: e.meta.mint, tokenAta: pos?.tokenAta ?? null });
+        } catch {
+          d = null; // stays unread: openings refused until it reads
+        }
+        if (state.released) return;
+        if (d) risk.recordDelta({ txSignature: e.txSignature, positionId: e.meta.positionId, side: e.meta.side, ...d });
+        else deltaRetryAt.set(e.txSignature, nowFn() + 1_000);
+      }));
+      if (state.released) return;
+      const unread = new Set(unreadDeltas().map((e) => e.meta.positionId));
+      for (const p of ledger.list()) {
+        if (risk.isClosed(p.positionId) || unread.has(p.positionId)) continue;
+        if (p.status === "CLOSED" || (p.status === "ENTRY_ABANDONED" && risk.hasDeltas(p.positionId))) {
+          risk.recordClose(p.positionId, { streak: p.status === "CLOSED" });
+        }
+      }
+      liveRiskBlock(0n); // latch promptly on a breach
+    }
     const state = {
       tipFloorLamports: null,
       /** When the current floor was fetched SUCCESSFULLY (its age); a failed fetch never touches it. */
@@ -486,6 +771,8 @@ export async function createMemeLiveRuntime({
       /** When the last fetch was STARTED (success or failure): rate-limits attempts to one per TIP_FLOOR_REFRESH_MS. */
       tipFloorAttemptAtMs: null,
       tipFloorInFlight: null,
+      riskSettleInFlight: null,
+      lastDecisionAgeMs: null,
       lastReconcileMs: 0,
       lastTick: null,
       queue: [],
@@ -494,6 +781,20 @@ export async function createMemeLiveRuntime({
       tickInFlight: null,
       released: false,
     };
+    /** Single-flight background risk settlement off the serialized execution queue (never delays exits). */
+    function kickSettleRisk() {
+      if (state.released) return Promise.resolve();
+      if (state.riskSettleInFlight) return state.riskSettleInFlight;
+      const p = settleRisk()
+        .catch((err) => {
+          if (typeof onEvent === "function") onEvent("LIVE_RISK_ERROR", { detail: scrubSecrets(err?.message ?? "error").slice(0, 160) });
+        })
+        .finally(() => {
+          if (state.riskSettleInFlight === p) state.riskSettleInFlight = null;
+        });
+      state.riskSettleInFlight = p;
+      return p;
+    }
     const stats = { entriesSubmitted: 0, exitsSubmitted: 0, entriesSkipped: 0, skipped: {} };
     const skip = (reason) => {
       stats.entriesSkipped += 1;
@@ -568,6 +869,14 @@ export async function createMemeLiveRuntime({
       if (ledger.get(positionId)) return skip("ENTRY_ALREADY_RECORDED");
       if (ledger.open().length >= cfg.maxConcurrent) return skip("LIVE_MAX_CONCURRENT");
       const budget = big(action.budgetLamports, "budgetLamports", { min: 1n, max: MAX_LIVE_ENTRY_LAMPORTS });
+      if (entriesOff()) return skip("LIVE_ENTRIES_OFF");
+      const maxAge = cfg.maxDecisionAgeMs ?? LIVE_MAX_DECISION_AGE_MS[action.strategy] ?? Math.min(...Object.values(LIVE_MAX_DECISION_AGE_MS));
+      const decisionMs = record.decision?.ms;
+      if (Number.isSafeInteger(decisionMs)) state.lastDecisionAgeMs = nowFn() - decisionMs;
+      if (!Number.isSafeInteger(decisionMs) || nowFn() - decisionMs > maxAge) return skip("LIVE_DECISION_STALE");
+      if (decisionMs - nowFn() > maxAge) return skip("LIVE_DECISION_CLOCK_SKEW"); // relay clock ahead: age unknowable
+      const riskBlocked = liveRiskBlock(budget);
+      if (riskBlocked) return skip(riskBlocked);
       await refreshTipFloor();
       const tip = currentTip();
       let tokenProgram;
@@ -809,6 +1118,7 @@ export async function createMemeLiveRuntime({
         const fresh = ledger.get(p.positionId);
         if (fresh.exitRequested) await submitExit(fresh);
       }
+      // Risk settlement is kicked off OUTSIDE runSerialized in tick()/onRecords() so a slow getTransaction NEVER delays exits.
       await gas.refresh();
       state.lastTick = { atMs: now, reconciled };
       return state.lastTick;
@@ -816,12 +1126,19 @@ export async function createMemeLiveRuntime({
 
     function tick({ force = false } = {}) {
       if (!force && state.tickInFlight) return state.tickInFlight;
-      const p = runSerialized(() => runTick({ force }));
-      state.tickInFlight = p;
-      p.finally(() => {
+      const core = runSerialized(() => runTick({ force }));
+      const p = core.finally(() => {
         if (state.tickInFlight === p) state.tickInFlight = null;
       });
-      return p;
+      state.tickInFlight = p;
+      if (!force) {
+        core.then(() => { kickSettleRisk(); }, () => {});
+        return p;
+      }
+      return core.then(async (res) => {
+        await kickSettleRisk();
+        return res;
+      });
     }
 
     /**
@@ -909,6 +1226,7 @@ export async function createMemeLiveRuntime({
           await drain();
           await runTick({ force: true });
         });
+        kickSettleRisk();
       },
       /** Non-blocking variant for the bus session's synchronous observer. */
       enqueue(records) {
@@ -928,7 +1246,21 @@ export async function createMemeLiveRuntime({
         const ex = executor.status();
         const positions = ledger.list();
         const by = (s) => positions.filter((p) => p.status === s).length;
+        const t = risk.totals(nowMs);
+        const unread = unreadDeltas().length;
+        const liveRisk = {
+          blocked: entriesOff() ? "LIVE_ENTRIES_OFF" : risk.unreadable ?? (unread ? "LIVE_DELTA_UNREAD" : risk.latched() ? "LIVE_LOSS_LATCHED" : null),
+          entriesOff: entriesOff(),
+          latched: risk.latched(),
+          consecutiveLosses: t.streak,
+          dailyPnlLamports: t.daily.toString(),
+          rollingPnlLamports: t.rolling.toString(),
+          dailyLossCapLamports: cfg.dailyLossCap.toString(),
+          unreadDeltas: unread,
+          lastDecisionAgeMs: state.lastDecisionAgeMs,
+        };
         return {
+          liveRisk,
           liveArmed: true,
           liveOrderCapable: true,
           liveBroadcastCapable: LIVE_EXECUTOR_BROADCAST_CAPABLE,
