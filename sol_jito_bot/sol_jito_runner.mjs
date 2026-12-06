@@ -32,8 +32,11 @@
  *       (`SOL_JITO_LST_SLIPPAGE_BPS`, default 8 bp) prices scanner, producer and, unless `SOL_JITO_LIVE_SLIPPAGE_BPS` is set,
  *       the live Jupiter legs.
  *     SOLJITO-9 / R-225: armed cycles walk the top `SOL_JITO_MAX_CANDIDATES_PER_CYCLE` (default 5, 1..16) candidates by net
- *       profit (then id) until one bundle is sent, so a refused #1 no longer starves #2..#K; only sent bundles count against
- *       `SOL_JITO_MAX_SUBMISSIONS_PER_CYCLE`, and any global refusal (halt, gas, blockhash, pending cap, latch) stops the walk.
+ *       profit (then id) until one bundle is sent, so a refused #1 no longer starves #2..#K; only confirmed sends count against
+ *       `SOL_JITO_MAX_SUBMISSIONS_PER_CYCLE`, and any global refusal (halt, gas, blockhash, pending cap, latch) or a send of
+ *       unconfirmed outcome stops the walk.
+ *     Producer, speed stack and native kernels only ever receive the keyless scanner env (`deriveScannerEnv`), armed or not;
+ *       a key-bearing env reaching them raises `LiveArmViolationError` and the process exits 2.
  */
 
 import crypto from "node:crypto";
@@ -120,6 +123,7 @@ import { createBlockhashLeaderCache, createLeaderScheduleReader } from "./blockh
 import {
   SpeedKernelRefusal,
   evalJitoEvLamports,
+  keylessEnv,
   loadNativeSpeedKernels,
   nativeSpeedStatus,
   normalizeCpmmPool,
@@ -1168,15 +1172,17 @@ const CANDIDATE_LOCAL_STAGES = Object.freeze(new Set(["build", "guard", "bundle_
 const CANDIDATE_LOCAL_JOURNAL_RE = /^(?:INTENT_IN_FLIGHT|INTENT_ALREADY_LANDED|INTENT_NOT_RETRYABLE|ALREADY_JOURNALED)\b/;
 
 /**
- * One executor result row -> "sent" (a broadcast was attempted, whatever its answer), "next" (refused for this candidate only:
- * unresolved plan, build, simulation error, profit guard, own journal intent) or "stop" (global: halt, gas, blockhash, pre-state
- * or simulation RPC failure, pending cap, on-chain latch, unknown). Unknown shapes stop the walk (fail closed).
+ * One executor result row -> "sent" (the Block Engine confirmed `SENT`), "next" (refused for this candidate only: unresolved
+ * plan, build, simulation error, profit guard, own journal intent) or "stop" (global: halt, gas, blockhash, pre-state or
+ * simulation RPC failure, pending cap, on-chain latch, unknown). A send whose outcome is not a confirmed `SENT` (`SEND_UNKNOWN`
+ * / rejected, both mapped to `REFUSED` at stage "send") may still land, so it stops the walk whatever `maxSends` allows: no
+ * second bundle ever goes out on top of it. Unknown shapes stop the walk (fail closed).
  */
 export function classifyLiveResult(row) {
   if (!row || typeof row !== "object") return "stop";
   if (row.status === "SKIPPED") return "next";
   const reason = String(row.reason ?? "");
-  if (row.stage === "send") return "sent";
+  if (row.stage === "send") return row.status === "SENT" ? "sent" : "stop";
   if (CANDIDATE_LOCAL_STAGES.has(row.stage)) return "next";
   if (row.stage === "simulate") return reason.startsWith("SIM_RPC_FAILED") ? "stop" : "next";
   if (row.stage === "journal") return CANDIDATE_LOCAL_JOURNAL_RE.test(reason) ? "next" : "stop";
@@ -1201,11 +1207,12 @@ export async function runLiveCycleTopK({
   const top = ranked.slice(0, k);
   if (!top.length) {
     const empty = await live.runCycle({ candidates: [], jitoConfig });
-    return { ...empty, candidates: ranked.length, attempted: 0, sends: 0, maxCandidatesPerCycle: k, stopReason: "NO_CANDIDATES" };
+    return { ...empty, candidates: ranked.length, attempted: 0, sends: 0, broadcastAttempts: 0, maxCandidatesPerCycle: k, stopReason: "NO_CANDIDATES" };
   }
   const results = [];
   let submitted = 0;
   let sends = 0;
+  let broadcastAttempts = 0;
   let attempted = 0;
   let reconciled = null;
   let stopReason = "CANDIDATES_EXHAUSTED";
@@ -1218,6 +1225,13 @@ export async function runLiveCycleTopK({
     results.push(...rows);
     const verdicts = rows.map(classifyLiveResult);
     sends += verdicts.filter((v) => v === "sent").length;
+    broadcastAttempts += rows.filter((r) => r?.stage === "send").length;
+    const unconfirmed = rows.find((r) => r?.stage === "send" && r.status !== "SENT");
+    if (unconfirmed) {
+      // Counted as a broadcast attempt above; it may still land, so nothing else goes out this cycle.
+      stopReason = `SEND_UNCONFIRMED: ${String(unconfirmed.reason ?? unconfirmed.status ?? "UNKNOWN").slice(0, 80)}`;
+      break;
+    }
     if (verdicts.includes("stop") || !rows.length) {
       stopReason = `GLOBAL_REFUSAL: ${String(rows.find((r) => classifyLiveResult(r) === "stop")?.reason ?? "NO_RESULT").slice(0, 80)}`;
       break;
@@ -1232,6 +1246,7 @@ export async function runLiveCycleTopK({
     attempted,
     submitted,
     sends,
+    broadcastAttempts,
     maxCandidatesPerCycle: k,
     stopReason,
     results: results.slice(0, 16),
@@ -1250,6 +1265,7 @@ function mergeLstInputs(base, produced) {
  * Returns null when no source is configured or `SOL_JITO_PRODUCER=0`. Throws on an invalid producer config (fail closed).
  */
 export function createRunnerOpportunityProducer({ env, source = null } = {}) {
+  assertKeylessEnv(env, "the live opportunity producer");
   const config = loadProducerConfig(env);
   if (!config.enabled) return null;
   const resolved = source ?? (config.snapshotFile
@@ -1259,11 +1275,19 @@ export function createRunnerOpportunityProducer({ env, source = null } = {}) {
   return createLiveOpportunityProducer({ source: resolved, config, env });
 }
 
+/** Refuses (LiveArmViolationError) an env that still carries a key-named variable: it must come from `deriveScannerEnv`. */
+function assertKeylessEnv(env, what) {
+  if (!env || typeof env !== "object" || Object.keys(keylessEnv(env)).length !== Object.keys(env).length) {
+    throw new LiveArmViolationError(`${what} takes the keyless scanner env (deriveScannerEnv); a key-named variable is present`);
+  }
+}
+
 /**
- * SPEED-2 / R-230: one speed-stack builder for the disarmed soak and the armed loop. `env` must be disarmed (an armed process
- * passes its keyless scanner env): native kernels load with the contract gate plus the startup parity self-test, then the
- * read-only blockhash / fee / leader cache starts. `SOL_JITO_SPEED_STACK=0` disables it; any failure degrades to no speed stack
- * (each scan then reads its head over RPC), never to an unverified one.
+ * SPEED-2 / R-230: one speed-stack builder for the disarmed soak and the armed loop. `env` must be the keyless, disarmed scanner
+ * env (`deriveScannerEnv`): a key-bearing or armed env throws `LiveArmViolationError`, which is never swallowed. Native kernels
+ * load with the contract gate plus the startup parity self-test, then the read-only blockhash / fee / leader cache starts.
+ * `SOL_JITO_SPEED_STACK=0` disables it; any other failure degrades to no speed stack (each scan then reads its head over RPC),
+ * never to an unverified one.
  */
 export async function startRunnerSpeedStack({
   env,
@@ -1274,11 +1298,13 @@ export async function startRunnerSpeedStack({
   createStack = createSolJitoSpeedStack,
   loadKernels = loadNativeSpeedKernels,
 } = {}) {
+  assertKeylessEnv(env, "the speed stack");
   enforceDisarmedMode(env);
   if (env.SOL_JITO_SPEED_STACK === "0") return { speedStack: null, rpcClient, reason: "SPEED_STACK_DISABLED" };
   try {
-    await loadKernels({ env, selfTest: true });
+    await loadKernels({ scannerEnv: env, selfTest: true });
   } catch (err) {
+    if (err instanceof LiveArmViolationError) throw err;
     log(`[sol_jito_runner] native kernels unavailable (exact JS twins decide): ${errText(err, 160)}\n`);
   }
   try {
@@ -1296,6 +1322,7 @@ export async function startRunnerSpeedStack({
     speedStack.start();
     return { speedStack, rpcClient: rpc, reason: "OK" };
   } catch (err) {
+    if (err instanceof LiveArmViolationError) throw err;
     log(`[sol_jito_runner] speed stack disabled: ${errText(err, 200)}\n`);
     return { speedStack: null, rpcClient, reason: "SPEED_STACK_FAILED" };
   }
@@ -1802,20 +1829,29 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
     return { ok: false, exitCode: 2, armed: true, problems: [errText(err, 200)] };
   }
   // SPEED-2 / R-230: the armed loop runs the same speed stack as the disarmed soak, from the keyless scanner env and the same
-  // read-only client. `--once` has no background cache to warm, so it only loads the verified kernels.
+  // read-only client. `--once` has no background cache to warm, so it only loads the verified kernels. A LiveArmViolationError
+  // (key-bearing or armed env reaching a read-only module) is never swallowed: the runtime and lock are released and it is
+  // rethrown, so `main()` exits 2.
+  const refuseArmViolation = (err) => {
+    runtime.release();
+    process.removeListener("exit", releaseOnExit);
+    throw err;
+  };
   let speedStack = null;
   if (!cli.once) {
     try {
       const built = await (deps.startSpeedStack ?? startRunnerSpeedStack)({ env: scannerEnv, cfg, rpcClient: scanRpc, fetchImpl, log });
       speedStack = built?.speedStack ?? null;
     } catch (err) {
+      if (err instanceof LiveArmViolationError) refuseArmViolation(err);
       log(`[sol_jito_runner] speed stack disabled: ${errText(err, 200)}\n`);
       speedStack = null;
     }
   } else {
     try {
-      await (deps.loadKernels ?? loadNativeSpeedKernels)({ env: scannerEnv, selfTest: true });
+      await (deps.loadKernels ?? loadNativeSpeedKernels)({ scannerEnv, selfTest: true });
     } catch (err) {
+      if (err instanceof LiveArmViolationError) refuseArmViolation(err);
       log(`[sol_jito_runner] native kernels unavailable (exact JS twins decide): ${errText(err, 160)}\n`);
     }
   }
@@ -1957,15 +1993,25 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       return { ok: false, exitCode: 1, error: errText(err, 240) };
     }
   }
+  // A disarmed host may still carry a signing key in its env (e.g. one shared with another bot): the producer, the speed stack
+  // and the native kernels only ever see the keyless copy, exactly as in the armed path.
+  const keylessScanEnv = deriveScannerEnv(env);
+  const fatal = (err, what) => {
+    const code = err instanceof LiveArmViolationError ? 2 : 1;
+    process.stderr.write(`[sol_jito_runner] FATAL: ${what}: ${errText(err, 240)}\n`);
+    process.exitCode = code;
+    return { ok: false, exitCode: code, error: errText(err, 240) };
+  };
   // SOLJITO-1: the same read-only producer the armed loop uses (shadow here; never in --sample).
   let opportunityProducer = null;
   if (!cfg.useSample) {
     try {
-      opportunityProducer = createRunnerOpportunityProducer({ env, source: deps.poolSnapshotSource ?? null });
+      opportunityProducer = (deps.createProducer ?? createRunnerOpportunityProducer)({
+        env: keylessScanEnv,
+        source: deps.poolSnapshotSource ?? null,
+      });
     } catch (err) {
-      process.stderr.write(`[sol_jito_runner] FATAL: producer config: ${errText(err, 240)}\n`);
-      process.exitCode = 1;
-      return { ok: false, exitCode: 1, error: errText(err, 240) };
+      return fatal(err, "producer config");
     }
   }
   // Speed stack (loop mode only; SOL_JITO_SPEED_STACK=0 disables): background processed-blockhash / fee / leader-schedule
@@ -1973,9 +2019,13 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   // armed loop builds it with the same `startRunnerSpeedStack`, so the soak measures the path that trades (SPEED-2).
   let speedStack = null;
   if (!cli.once && !cfg.useSample) {
-    const built = await startRunnerSpeedStack({ env, cfg, rpcClient: sharedRpc });
-    speedStack = built.speedStack;
-    sharedRpc = built.rpcClient;
+    try {
+      const built = await (deps.startSpeedStack ?? startRunnerSpeedStack)({ env: keylessScanEnv, cfg, rpcClient: sharedRpc });
+      speedStack = built?.speedStack ?? null;
+      sharedRpc = built?.rpcClient ?? sharedRpc;
+    } catch (err) {
+      return fatal(err, "speed stack");
+    }
   }
   const scanArgs = { env, config: cfg, breaker, rpcClient: sharedRpc, catalogFeeder: sharedFeeder, speedStack, opportunityProducer };
 

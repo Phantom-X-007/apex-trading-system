@@ -38,7 +38,12 @@ import {
   mulDivUp,
   toStrictBigInt,
 } from "./sol_rpc_safety.mjs";
-import { DEFAULT_MIN_PROFIT_LAMPORTS, DEFAULT_TARGET_TIP_SHARE_BP, JITO_MIN_TIP_LAMPORTS } from "./jito_tip_engine.mjs";
+import {
+  DEFAULT_MAX_TIP_SHARE_BP,
+  DEFAULT_MIN_PROFIT_LAMPORTS,
+  DEFAULT_TARGET_TIP_SHARE_BP,
+  JITO_MIN_TIP_LAMPORTS,
+} from "./jito_tip_engine.mjs";
 import { KAMINO_MAIN_MARKET, KAMINO_U64_MAX, computeKaminoFlashFee } from "./lending_liq_scanner.mjs";
 import { ARB_DIRECTIONS, DEFAULT_LST_SLIPPAGE_BUFFER_BP, SUPPORTED_LSTS, VERIFIED_CLMM_VENUES } from "./lst_clmm_scanner.mjs";
 import { SpeedKernelRefusal, solanaClmmQuote, solanaDlmmQuote } from "./native_speed_kernels.mjs";
@@ -63,6 +68,9 @@ const MAX_POOLS_PER_LST = 16;
 const MAX_GRID_POINTS = 10_000_000n;
 const MAX_REJECTION_SAMPLES = 12;
 const DIGITS_RE = /^-?\d{1,40}$/;
+const PUBKEY_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+/** The live executor keys intents on the first 96 characters of a candidate id: longer ids are refused, never truncated. */
+export const MAX_OPPORTUNITY_ID_CHARS = 96;
 
 /** Exact-kernel venues only: Phoenix is a CLOB with no exact kernel here, so it is never produced. */
 export const PRODUCIBLE_VENUE_KINDS = Object.freeze({
@@ -249,6 +257,7 @@ export function normalizePoolSnapshot(doc) {
       continue;
     }
     const pools = [];
+    const poolKeys = new Set();
     for (const [j, p] of (Array.isArray(entry.pools) ? entry.pools : []).slice(0, MAX_POOLS_PER_LST).entries()) {
       const where = `lsts[${i}].pools[${j}]`;
       const venue = String(p?.dexVenue ?? "").trim().toLowerCase();
@@ -256,6 +265,18 @@ export function normalizePoolSnapshot(doc) {
         rejections.push({ reason: "BLOCKED_PROTOCOL_DRIFT", where });
         continue;
       }
+      // Pool identity for ids / intent keys: the pool account when given (order-independent), else its index in this list.
+      // Two pools of one (LST, venue) therefore never share an opportunity id; a repeated pool account is refused.
+      if (p?.address !== undefined && p?.address !== null && !PUBKEY_RE.test(String(p.address))) {
+        rejections.push({ reason: "INVALID_POOL_ADDRESS", where });
+        continue;
+      }
+      const poolTag = p?.address ? String(p.address) : `p${j}`;
+      if (poolKeys.has(`${venue}/${poolTag}`)) {
+        rejections.push({ reason: "DUPLICATE_POOL", where });
+        continue;
+      }
+      poolKeys.add(`${venue}/${poolTag}`);
       const kind = PRODUCIBLE_VENUE_KINDS[venue];
       if (!kind || !VERIFIED_CLMM_VENUES[venue]) {
         rejections.push({ reason: "UNPRODUCIBLE_VENUE", where });
@@ -270,6 +291,7 @@ export function normalizePoolSnapshot(doc) {
           Object.freeze({
             dexVenue: venue,
             kind,
+            poolTag,
             slot: toStrictBigInt(p.slot, "pool.slot", { min: 1n }),
             computeUnits:
               p.computeUnits === undefined || p.computeUnits === null
@@ -303,6 +325,8 @@ const UNFILLABLE = -(1n << 200n);
  */
 export function searchOptimalBorrow({ evaluate, minBorrow, maxBorrow, step, bruteWindow = SEARCH_BRUTE_WINDOW, maxEvaluations = MAX_SEARCH_EVALUATIONS }) {
   if (typeof evaluate !== "function") throw new TypeError("evaluate is required");
+  // A window below 2 cannot shrink [lo, lo + 2] (third === 0): refuse instead of looping forever.
+  const windowWidth = toStrictBigInt(bruteWindow, "bruteWindow", { min: 2n, max: 1_024n });
   const s = toStrictBigInt(step, "step", { min: 1n });
   const kLo = (toStrictBigInt(minBorrow, "minBorrow", { min: 1n }) + s - 1n) / s;
   const kHi = toStrictBigInt(maxBorrow, "maxBorrow", { min: 1n }) / s;
@@ -336,7 +360,7 @@ export function searchOptimalBorrow({ evaluate, minBorrow, maxBorrow, step, brut
     const val = (k) => f(k)?.value ?? UNFILLABLE;
     let lo = kLo;
     let hi = feasibleHi;
-    while (hi - lo > bruteWindow) {
+    while (hi - lo > windowWidth) {
       const third = (hi - lo) / 3n;
       const m1 = lo + third;
       const m2 = hi - third;
@@ -362,9 +386,20 @@ export function searchOptimalBorrow({ evaluate, minBorrow, maxBorrow, step, brut
   }
 }
 
-/** Competitive tip: max(minTip, preTip * tipShareBps / 10,000), then at most `maxTipLamports` when set (never a flat low cap). */
-export function competitiveTipLamports({ preTipLamports, tipShareBps = DEFAULT_TARGET_TIP_SHARE_BP, maxTipLamports = null, minTipLamports = JITO_MIN_TIP_LAMPORTS }) {
-  const share = toStrictBigInt(tipShareBps, "tipShareBps", { min: 0n, max: 9_500n });
+/**
+ * Competitive tip: max(minTip, preTip * min(tipShareBps, maxTipShareBps) / 10,000), then at most `maxTipLamports` when set
+ * (never a flat low cap). Share bounds mirror `jito_tip_engine.calibrateJitoBundleBid`: target <= 10,000 bp, max share <= 9,500.
+ */
+export function competitiveTipLamports({
+  preTipLamports,
+  tipShareBps = DEFAULT_TARGET_TIP_SHARE_BP,
+  maxTipShareBps = DEFAULT_MAX_TIP_SHARE_BP,
+  maxTipLamports = null,
+  minTipLamports = JITO_MIN_TIP_LAMPORTS,
+}) {
+  const target = toStrictBigInt(tipShareBps, "tipShareBps", { min: 0n, max: BPS });
+  const maxShare = toStrictBigInt(maxTipShareBps, "maxTipShareBps", { min: 1n, max: 9_500n });
+  const share = target < maxShare ? target : maxShare;
   const minTip = toStrictBigInt(minTipLamports, "minTipLamports", { min: JITO_MIN_TIP_LAMPORTS });
   const byShare = preTipLamports > 0n ? mulDivDown(preTipLamports, share, BPS) : 0n;
   let tip = byShare > minTip ? byShare : minTip;
@@ -418,8 +453,9 @@ const DIRECTION_TAG = Object.freeze({
 /** Evaluates one (LST, pool, direction): optimal borrow, exact economics, and the typed scanner entry (or a refusal). */
 export function evaluateLstFlashPair({ lst, pool, direction, reserve, snapshotSlot, headSlot, config, jitoConfig = {} }) {
   const tag = DIRECTION_TAG[direction];
-  const opportunityId = `live-${lst.lstSymbol}-${pool.dexVenue}-${tag}-${snapshotSlot}`;
+  const opportunityId = `live-${lst.lstSymbol}-${pool.dexVenue}-${pool.poolTag ?? "p0"}-${tag}-${snapshotSlot}`;
   const refuse = (reason, detail = "") => ({ ok: false, opportunityId, reason, detail });
+  if (opportunityId.length > MAX_OPPORTUNITY_ID_CHARS) return refuse("OPPORTUNITY_ID_TOO_LONG");
   const view = direction === ARB_DIRECTIONS.DISCOUNT_UNSTAKE ? pool.buy : pool.sell;
   if (!view) return refuse("POOL_VIEW_MISSING");
 
@@ -427,12 +463,15 @@ export function evaluateLstFlashPair({ lst, pool, direction, reserve, snapshotSl
   let minProfit;
   let microLamportsPerCu;
   let tipShareBps;
+  let maxTipShareBps;
   let maxTipLamports;
   try {
     slippageBp = toStrictBigInt(jitoConfig.lstSlippageBufferBp ?? DEFAULT_LST_SLIPPAGE_BUFFER_BP, "lstSlippageBufferBp", { min: 0n, max: 500n });
     minProfit = toStrictBigInt(jitoConfig.minProfitLamports ?? DEFAULT_MIN_PROFIT_LAMPORTS, "minProfitLamports", { min: 1n });
     microLamportsPerCu = toStrictBigInt(jitoConfig.microLamportsPerCu ?? 0n, "microLamportsPerCu", { min: 0n });
-    tipShareBps = toStrictBigInt(jitoConfig.targetTipShareBp ?? DEFAULT_TARGET_TIP_SHARE_BP, "targetTipShareBp", { min: 0n, max: 9_500n });
+    // Same bounds as loadRunnerConfig / jito_tip_engine: target <= 10,000 bp, clamped by the max share (<= 9,500 bp).
+    tipShareBps = toStrictBigInt(jitoConfig.targetTipShareBp ?? DEFAULT_TARGET_TIP_SHARE_BP, "targetTipShareBp", { min: 0n, max: BPS });
+    maxTipShareBps = toStrictBigInt(jitoConfig.maxTipShareBp ?? DEFAULT_MAX_TIP_SHARE_BP, "maxTipShareBp", { min: 1n, max: 9_500n });
     maxTipLamports =
       jitoConfig.maxTipLamports === null || jitoConfig.maxTipLamports === undefined
         ? null
@@ -466,7 +505,7 @@ export function evaluateLstFlashPair({ lst, pool, direction, reserve, snapshotSl
   const baseFee = SOL_BASE_SIGNATURE_FEE_LAMPORTS;
   const priorityFee = mulDivUp(pool.computeUnits, microLamportsPerCu, 1_000_000n);
   const preTip = surplus - baseFee - priorityFee;
-  const tip = competitiveTipLamports({ preTipLamports: preTip, tipShareBps, maxTipLamports });
+  const tip = competitiveTipLamports({ preTipLamports: preTip, tipShareBps, maxTipShareBps, maxTipLamports });
   const net = preTip - tip;
   const exact = {
     borrowLamports: borrow,
@@ -631,7 +670,17 @@ export function produceFromSnapshot({ doc, headSlot, config, jitoConfig = {} }) 
           ? 1
           : 0,
   );
-  const lstOpportunities = produced.slice(0, MAX_PRODUCED_PER_CYCLE).map((r) => r.opportunity);
+  // Defense in depth: one entry per opportunity id (the best, since `produced` is sorted by net first).
+  const seenIds = new Set();
+  const unique = produced.filter((r) => {
+    if (seenIds.has(r.opportunityId)) {
+      reject("DUPLICATE_OPPORTUNITY_ID", r.opportunityId);
+      return false;
+    }
+    seenIds.add(r.opportunityId);
+    return true;
+  });
+  const lstOpportunities = unique.slice(0, MAX_PRODUCED_PER_CYCLE).map((r) => r.opportunity);
   return {
     schema: LIVE_PRODUCER_SCHEMA,
     ok: true,
@@ -641,7 +690,7 @@ export function produceFromSnapshot({ doc, headSlot, config, jitoConfig = {} }) 
     lstOpportunities,
     evaluatedPairs,
     producedCount: lstOpportunities.length,
-    bestNetProfitLamports: produced[0]?.netProfitLamports ?? 0n,
+    bestNetProfitLamports: unique[0]?.netProfitLamports ?? 0n,
     quoteEvaluations,
     rejections: { counts, samples },
   };

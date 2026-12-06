@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 
 import { LiveArmViolationError } from "../../sol_rpc_safety.mjs";
 import { deriveScannerEnv } from "../../jito_bundle_broadcaster.mjs";
@@ -143,6 +144,12 @@ function snapshotDoc({
   };
 }
 
+const ADDR = Object.freeze({
+  orca: "WhirpooLJitoSoLAAA111111111111111111111111",
+  orca2: "WhirpooLJitoSoLBBB111111111111111111111111",
+  dlmm: "DLMMJitoSoLCCC1111111111111111111111111111",
+  ray: "RaydiumMSoLDDD11111111111111111111111111111",
+});
 const orcaDiscountPool = (extra = {}) => ({ dexVenue: "orca_whirlpool", kind: "clmm", slot: (HEAD - 1n).toString(), buy: buyView(1_157_800_000n), ...extra });
 const JITO = Object.freeze({ minProfitLamports: 50_000n, microLamportsPerCu: 25_000n });
 
@@ -378,7 +385,7 @@ test("SPEED-2: startRunnerSpeedStack loads self-tested kernels and starts the st
   assert.equal(started, 1);
   assert.equal(loads.length, 1);
   assert.equal(loads[0].selfTest, true);
-  assert.equal(loads[0].env, scannerEnv);
+  assert.equal(loads[0].scannerEnv, scannerEnv, "kernels gate on the keyless scanner env");
   const off = await startRunnerSpeedStack({ env: { ...scannerEnv, SOL_JITO_SPEED_STACK: "0" }, cfg, log: () => {} });
   assert.equal(off.speedStack, null);
   assert.equal(off.reason, "SPEED_STACK_DISABLED");
@@ -551,11 +558,15 @@ test("SOLJITO-1: stale, foreign, Drift, unsupported and mis-typed snapshot entri
 
 test("SOLJITO-1: production is deterministic and independent of snapshot ordering", () => {
   const config = P.loadProducerConfig({});
-  const pools = [orcaDiscountPool(), { dexVenue: "meteora_dlmm", kind: "dlmm", slot: (HEAD - 1n).toString(), sell: dlmmSellView({ dexPx: 1_166_200_000n }) }];
+  // Pool accounts make ids order-independent (without one, a pool is tagged by its list index).
+  const pools = [
+    orcaDiscountPool({ address: ADDR.orca }),
+    { dexVenue: "meteora_dlmm", kind: "dlmm", address: ADDR.dlmm, slot: (HEAD - 1n).toString(), sell: dlmmSellView({ dexPx: 1_166_200_000n }) },
+  ];
   const msol = {
     lstSymbol: "mSOL",
     sanctum: { venue: "sanctum_infinity", navSolPerLst: "1230000000", unstakeFeeBp: "4", mintFeeBp: "4", reserveSolLamports: "4000000000000", slot: (HEAD - 1n).toString() },
-    pools: [{ dexVenue: "raydium_clmm", kind: "clmm", slot: (HEAD - 1n).toString(), buy: buyView(1_225_000_000n) }],
+    pools: [{ dexVenue: "raydium_clmm", kind: "clmm", address: ADDR.ray, slot: (HEAD - 1n).toString(), buy: buyView(1_225_000_000n) }],
   };
   const a = snapshotDoc({ pools, extraLsts: [msol] });
   const b = { ...a, lsts: [msol, { ...a.lsts[0], pools: [...pools].reverse() }] };
@@ -641,7 +652,7 @@ test("runner: the producer feeds runScanOnce, supplements explicit inputs (expli
   assert.equal(res.status.liveProducer.producedThisCycle, 1);
   assert.equal(res.lstSummary.executableCount, 1);
   const producedId = res.lstSummary.best.opportunityId;
-  assert.match(producedId, /^live-JitoSOL-orca_whirlpool-discount-310000101$/);
+  assert.match(producedId, /^live-JitoSOL-orca_whirlpool-p0-discount-310000101$/);
   assert.equal(res.status.broadcastsAttempted, 0, "disarmed: nothing is sent");
   assert.equal(res.status.jitoEconomics.lstSlippageBufferBp, "8");
 
@@ -741,9 +752,9 @@ test("armed --once: the producer is the live candidate source; runtime gets the 
   assert.equal(runtimeEnv.SOL_JITO_LIVE_SLIPPAGE_BPS, "8", "live Jupiter legs price the same deep-pool slippage");
   assert.equal(kernelLoads.length, 1);
   assert.equal(kernelLoads[0].selfTest, true);
-  assert.equal(kernelLoads[0].env.SOL_JITO_LIVE_ARMED, "0");
-  assert.ok(!("APEX_SOL_PRIVATE_KEY" in kernelLoads[0].env), "kernels never see the key");
-  assert.deepEqual(live.calls, [["live-JitoSOL-orca_whirlpool-discount-310000101"]], "the produced candidate reached the live runtime");
+  assert.equal(kernelLoads[0].scannerEnv.SOL_JITO_LIVE_ARMED, "0");
+  assert.ok(!("APEX_SOL_PRIVATE_KEY" in kernelLoads[0].scannerEnv), "kernels never see the key");
+  assert.deepEqual(live.calls, [["live-JitoSOL-orca_whirlpool-p0-discount-310000101"]], "the produced candidate reached the live runtime");
   assert.equal(res.liveCycle.sends, 1);
   assert.equal(res.status.liveProducer.producedThisCycle, 1);
   assert.equal(live.released, 1, "--once releases the runtime");
@@ -856,7 +867,7 @@ test("SOLJITO-9: ranking is deterministic (net desc, id asc) and only executable
   assert.equal(classifyLiveResult({ status: "REFUSED", stage: "journal", reason: "ONCHAIN_FAILURE_LATCHED" }), "stop");
   for (const stage of ["halt", "gas", "blockhash", "prestate", "input", "mystery"]) assert.equal(classifyLiveResult({ status: "REFUSED", stage }), "stop");
   assert.equal(classifyLiveResult({ status: "SENT", stage: "send", reason: "OK" }), "sent");
-  assert.equal(classifyLiveResult({ status: "REFUSED", stage: "send", reason: "UNKNOWN" }), "sent", "a possibly-arrived send counts as sent");
+  assert.equal(classifyLiveResult({ status: "REFUSED", stage: "send", reason: "UNKNOWN" }), "stop", "an unconfirmed send stops the walk");
   assert.equal(classifyLiveResult(null), "stop");
 });
 
@@ -895,6 +906,9 @@ test("SOLJITO-9: global refusals stop the walk; K is capped (default 5, max 16);
   const unknownSend = fakeLive(() => ({ status: "REFUSED", stage: "send", reason: "UNKNOWN" }));
   const r5 = await runLiveCycleTopK({ live: unknownSend, candidates: many });
   assert.equal(r5.attempted, 1, "a send of unknown outcome ends the cycle: never a second bundle on top");
+  assert.match(r5.stopReason, /^SEND_UNCONFIRMED: UNKNOWN/);
+  assert.equal(r5.broadcastAttempts, 1);
+  assert.equal(r5.sends, 0);
 
   const empty = fakeLive();
   const r6 = await runLiveCycleTopK({ live: empty, candidates: [] });
@@ -926,4 +940,235 @@ test("SOLJITO-9: runScanOnce walks the ranked scanner candidates through the arm
   const last = events.at(-1);
   assert.equal(last.liveAttempted, 2);
   assert.equal(last.liveStopReason, "SEND_CAP_REACHED");
+});
+
+// =============================================================================
+// 6. Review fixes (Gemini cross-provider review of #700)
+// =============================================================================
+
+test("review P0: an unconfirmed send (SEND_UNKNOWN -> REFUSED at stage send) stops the walk even when maxSends >= 2", async () => {
+  const unknownFirst = fakeLive((c) =>
+    c.opportunityId === "c1" ? { status: "REFUSED", stage: "send", reason: "timeout", txSignature: "sig1" } : { status: "SENT", stage: "send", reason: "OK" },
+  );
+  const res = await runLiveCycleTopK({ live: unknownFirst, candidates: [cand("c1", 3n), cand("c2", 2n), cand("c3", 1n)], maxSends: 2 });
+  assert.equal(res.attempted, 1);
+  assert.deepEqual(unknownFirst.calls.flat(), ["c1"], "c2 and c3 never touched");
+  assert.equal(res.sends, 0);
+  assert.equal(res.broadcastAttempts, 1, "the attempted broadcast is still counted");
+  assert.match(res.stopReason, /^SEND_UNCONFIRMED: timeout/);
+  assert.notEqual(res.stopReason, "SEND_CAP_REACHED");
+
+  // A confirmed send then an unconfirmed one: stop right there, whatever cap remains.
+  const second = fakeLive((c) => (c.opportunityId === "c2" ? { status: "REFUSED", stage: "send", reason: "rejected" } : { status: "SENT", stage: "send", reason: "OK" }));
+  const res2 = await runLiveCycleTopK({ live: second, candidates: [cand("c1", 3n), cand("c2", 2n), cand("c3", 1n)], maxSends: 4 });
+  assert.equal(res2.attempted, 2);
+  assert.equal(res2.sends, 1);
+  assert.equal(res2.broadcastAttempts, 2);
+  assert.deepEqual(second.calls.flat(), ["c1", "c2"]);
+  assert.match(res2.stopReason, /^SEND_UNCONFIRMED/);
+
+  // Confirmed sends still run up to the cap.
+  const ok = fakeLive();
+  const res3 = await runLiveCycleTopK({ live: ok, candidates: [cand("c1", 3n), cand("c2", 2n), cand("c3", 1n)], maxSends: 2 });
+  assert.equal(res3.sends, 2);
+  assert.equal(res3.stopReason, "SEND_CAP_REACHED");
+});
+
+test("review P1: the native loader refuses any key-bearing env on every path; module init strips keys before auto-loading", async () => {
+  try {
+    await assert.rejects(
+      () => K.loadNativeSpeedKernels({ env: { SOL_JITO_LIVE_ARMED: "0", APEX_SOL_PRIVATE_KEY: "[1,2,3,4]" }, importFn: async () => fakeDlmmAddon(), force: true }),
+      LiveArmViolationError,
+    );
+    for (const k of ["APEX_SOL_KEYPAIR_FILE", "SOL_JITO_AUTH_UUID", "MY_MNEMONIC", "X_SECRET_KEY"]) {
+      await assert.rejects(() => K.loadNativeSpeedKernels({ env: { ...ENV0, [k]: "x" }, force: true }), LiveArmViolationError, k);
+    }
+    // An already-loaded registry is no shortcut around the check.
+    await K.loadNativeSpeedKernels({ env: ENV0, importFn: async () => fakeDlmmAddon(), force: true });
+    await assert.rejects(() => K.loadNativeSpeedKernels({ env: { ...ENV0, APEX_SOL_PRIVATE_KEY: "x" } }), LiveArmViolationError);
+    assert.deepEqual(Object.keys(K.keylessEnv({ A: "1", APEX_SOL_PRIVATE_KEY: "x", SOL_JITO_AUTH_UUID: "u", APEX_SOL_KEYPAIR_FILE: "f" })), ["A"]);
+  } finally {
+    K.resetNativeSpeedKernels();
+  }
+  // Module init in a fresh, disarmed process whose env carries a key: the auto-load still runs (on the stripped env).
+  const { spawnSync } = await import("node:child_process");
+  const modUrl = new URL("../../native_speed_kernels.mjs", import.meta.url).href;
+  const child = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", `const m = await import(${JSON.stringify(modUrl)}); process.stdout.write(JSON.stringify(m.nativeSpeedStatus().loaded));`],
+    { env: { ...process.env, SOL_JITO_LIVE_ARMED: "0", APEX_SOL_PRIVATE_KEY: "[1,2,3]", APEX_NAPI_DISABLE: "1" }, encoding: "utf8", timeout: 60_000 },
+  );
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stdout.trim(), "true", "auto-load ran instead of throwing on the key-bearing process env");
+});
+
+test("review P1: startRunnerSpeedStack and the producer factory rethrow LiveArmViolationError on a key-bearing env (never swallowed)", async () => {
+  const cfg = loadRunnerConfig(ENV0);
+  let stackBuilt = 0;
+  await assert.rejects(
+    () =>
+      startRunnerSpeedStack({
+        env: { ...ENV0, APEX_SOL_PRIVATE_KEY: "[1,2,3,4]" },
+        cfg,
+        loadKernels: async () => K.nativeSpeedStatus(),
+        createStack: () => {
+          stackBuilt += 1;
+          return { start() { return this; } };
+        },
+        log: () => {},
+      }),
+    LiveArmViolationError,
+  );
+  assert.equal(stackBuilt, 0);
+  // A violation raised inside the kernel load is rethrown too, not logged and skipped.
+  await assert.rejects(
+    () =>
+      startRunnerSpeedStack({
+        env: ENV0,
+        cfg,
+        loadKernels: async () => {
+          throw new LiveArmViolationError("planted");
+        },
+        createStack: () => ({ start() { return this; } }),
+        log: () => {},
+      }),
+    LiveArmViolationError,
+  );
+  assert.throws(() => createRunnerOpportunityProducer({ env: { ...ENV0, SOL_JITO_AUTH_UUID: "u" } }), LiveArmViolationError);
+});
+
+test("review P1: disarmed main() hands only the keyless env to the producer and the speed stack", async (t) => {
+  const dir = tmp(t);
+  const seen = {};
+  const head = { slot: HEAD, blockHeight: 1n, blockhash: "CachedBlockhash111111111111111111111111111111", lastValidBlockHeight: 2n, recentFeeSamples: 1, p50MicroLamportsPerCu: 0n, p75MicroLamportsPerCu: 0n, cached: true };
+  let stopped = 0;
+  const stack = { cache: { getChainHead: () => head }, snapshot: () => ({ schema: "fake" }), stop: () => { stopped += 1; } };
+  const env = {
+    SOL_JITO_LIVE_ARMED: "0",
+    APEX_SOL_PRIVATE_KEY: "[1,2,3,4]",
+    APEX_SOL_KEYPAIR_FILE: "/secret/key.json",
+    SOL_JITO_AUTH_UUID: "auth-uuid",
+    SOL_RPC_PRIMARY_URL: "https://rpc.fake-solana.test/",
+  };
+  const res = await solMain(["--state-dir", dir, "--poll-ms", "60000"], env, {
+    createProducer: ({ env: e }) => {
+      seen.producer = Object.keys(e);
+      return null;
+    },
+    startSpeedStack: async ({ env: e }) => {
+      seen.stack = Object.keys(e);
+      return { speedStack: stack, rpcClient: null };
+    },
+  });
+  t.after(() => {
+    process.removeListener("SIGINT", res.stop);
+    process.removeListener("SIGTERM", res.stop);
+  });
+  try {
+    assert.equal(res.ok, true);
+    for (const keys of [seen.producer, seen.stack]) {
+      assert.ok(Array.isArray(keys) && keys.includes("SOL_RPC_PRIMARY_URL"));
+      for (const k of ["APEX_SOL_PRIVATE_KEY", "APEX_SOL_KEYPAIR_FILE", "SOL_JITO_AUTH_UUID"]) assert.ok(!keys.includes(k), k);
+    }
+    const status = JSON.parse(fs.readFileSync(path.join(dir, "keeper_status.json"), "utf8"));
+    assert.equal(status.mode, "DISARMED_DRY_RUN_ONLY");
+    assert.equal(status.speedStack.chainHeadSource, "background_cache");
+    assert.ok(!JSON.stringify(status).includes("auth-uuid") && !JSON.stringify(status).includes("[1,2,3,4]"));
+  } finally {
+    res.stop();
+  }
+  assert.equal(stopped, 1);
+  process.exitCode = 0;
+});
+
+test("review P1: armed main() exits 2 and releases the runtime when the speed stack raises LiveArmViolationError", async (t) => {
+  const dir = tmp(t);
+  const live = fakeLive();
+  const errs = [];
+  const res = await solMain(["--state-dir", dir, "--poll-ms", "60000"], ARMED_ENV, {
+    createRuntime: async () => live,
+    startSpeedStack: async () => {
+      throw new LiveArmViolationError("key-bearing env reached the speed stack");
+    },
+    fetchImpl: fakeFetch().fetch,
+    stderr: (s) => errs.push(s),
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.exitCode, 2);
+  assert.equal(live.released, 1, "lock released");
+  assert.equal(live.started, 0, "never started");
+  assert.equal(live.calls.length, 0, "no cycle ran");
+  process.exitCode = 0;
+});
+
+test("review P2-1: two pools of one (LST, venue) get distinct ids; repeated or malformed pool accounts are refused", () => {
+  const config = P.loadProducerConfig({});
+  const twoNoAddr = snapshotDoc({ pools: [orcaDiscountPool(), orcaDiscountPool({ buy: buyView(1_157_000_000n, 20_000_000_000_000n) })] });
+  const a = P.produceFromSnapshot({ doc: twoNoAddr, headSlot: HEAD, config, jitoConfig: JITO });
+  assert.equal(a.producedCount, 2);
+  const ids = a.lstOpportunities.map((o) => o.opportunityId);
+  assert.equal(new Set(ids).size, 2, ids.join());
+  assert.deepEqual([...ids].sort(), ["live-JitoSOL-orca_whirlpool-p0-discount-310000101", "live-JitoSOL-orca_whirlpool-p1-discount-310000101"]);
+
+  const twoAddr = snapshotDoc({ pools: [orcaDiscountPool({ address: ADDR.orca }), orcaDiscountPool({ address: ADDR.orca2, buy: buyView(1_157_000_000n, 20_000_000_000_000n) })] });
+  const b = P.produceFromSnapshot({ doc: twoAddr, headSlot: HEAD, config, jitoConfig: JITO });
+  assert.deepEqual(new Set(b.lstOpportunities.map((o) => o.opportunityId)), new Set([`live-JitoSOL-orca_whirlpool-${ADDR.orca}-discount-310000101`, `live-JitoSOL-orca_whirlpool-${ADDR.orca2}-discount-310000101`]));
+  for (const o of b.lstOpportunities) assert.ok(o.opportunityId.length <= P.MAX_OPPORTUNITY_ID_CHARS);
+
+  const dup = P.produceFromSnapshot({ doc: snapshotDoc({ pools: [orcaDiscountPool({ address: ADDR.orca }), orcaDiscountPool({ address: ADDR.orca })] }), headSlot: HEAD, config, jitoConfig: JITO });
+  assert.equal(dup.producedCount, 1);
+  assert.equal(dup.rejections.counts.DUPLICATE_POOL, 1);
+  const bad = P.produceFromSnapshot({ doc: snapshotDoc({ pools: [orcaDiscountPool({ address: "not a pubkey 0OIl" })] }), headSlot: HEAD, config, jitoConfig: JITO });
+  assert.equal(bad.producedCount, 0);
+  assert.equal(bad.rejections.counts.INVALID_POOL_ADDRESS, 1);
+});
+
+test("review P2-2: SOL_JITO_TARGET_TIP_SHARE_BP=10000 is accepted and clamped by the max tip share, as in the tip engine", () => {
+  const jito = loadRunnerConfig({ ...ENV0, SOL_JITO_TARGET_TIP_SHARE_BP: "10000" }).jitoConfig;
+  assert.equal(jito.targetTipShareBp, 10_000n);
+  const out = P.produceFromSnapshot({ doc: snapshotDoc({ pools: [orcaDiscountPool()] }), headSlot: HEAD, config: P.loadProducerConfig({}), jitoConfig: { ...jito, currentSlot: HEAD } });
+  assert.equal(out.producedCount, 1, JSON.stringify(out.rejections));
+  const e = out.lstOpportunities[0].producer.exact;
+  const preTip = e.surplusLamports - e.baseFeeLamports - e.priorityFeeLamports;
+  assert.equal(e.tipLamports, (preTip * 7_500n) / 10_000n, "clamped to the default 75 % max share");
+  assert.equal(P.competitiveTipLamports({ preTipLamports: 2n * SOL, tipShareBps: 10_000n }), 1_500_000_000n);
+  assert.equal(P.competitiveTipLamports({ preTipLamports: 2n * SOL, tipShareBps: 10_000n, maxTipShareBps: 9_500n }), 1_900_000_000n);
+  assert.throws(() => P.competitiveTipLamports({ preTipLamports: SOL, tipShareBps: 10_001n }), RangeError);
+  // The scanner agrees: it calibrates the same candidate executable.
+  const scanned = evaluateLstClmmArb(out.lstOpportunities[0], { ...jito, currentSlot: HEAD });
+  assert.equal(scanned.executable, true, scanned.reason);
+});
+
+test("review P2-3: only the repository bridge counts as fee-power capable without the probe; self-test failure clears families; bruteWindow < 2 throws", async (t) => {
+  const dir = tmp(t);
+  // A real (non-injected) module at another path that claims nativeLoaded but has no `solana_dlmm_fee_power_max` probe.
+  const modPath = path.join(dir, "impostor_bridge.mjs");
+  fs.writeFileSync(
+    modPath,
+    [
+      "export const nativeLoaded = true;",
+      `export const speed_stack_contract = () => ${JSON.stringify(K.speedStackContract())};`,
+      `export const solana_amm_contract = () => ${JSON.stringify(K.solanaAmmContract())};`,
+      "export const solana_dlmm_quote = () => { throw new Error('never asked for power > 0'); };",
+      "",
+    ].join("\n"),
+  );
+  try {
+    const st = await K.loadNativeSpeedKernels({ env: ENV0, specifiers: [pathToFileURL(modPath).href], force: true });
+    assert.equal(st.kernels.solana_dlmm_quote, "native");
+    assert.equal(st.dlmmFeePowerNative, false, "a non-bridge module needs the probe");
+    assert.equal(K.solanaDlmmQuote(1_000_000n, { ...POWER_POOL, baseFeePowerFactor: 2n }).impl, "js");
+
+    const bad = await K.loadNativeSpeedKernels({ env: ENV0, importFn: async () => fakeDlmmAddon({ legacy: true }), force: true, selfTest: true });
+    assert.equal(bad.selfTest.passed, false);
+    assert.deepEqual(bad.families, { speed_stack: false, solana_amm: false }, "status reflects the JS fallback");
+    assert.equal(bad.nativeLoaded, false);
+  } finally {
+    K.resetNativeSpeedKernels();
+  }
+  for (const w of [0n, 1n, -3n]) {
+    assert.throws(() => P.searchOptimalBorrow({ evaluate: () => ({ value: 1n }), minBorrow: 1n, maxBorrow: 100n, step: 1n, bruteWindow: w }), RangeError, String(w));
+  }
+  const ok = P.searchOptimalBorrow({ evaluate: (b) => ({ value: -((b - 40n) ** 2n) }), minBorrow: 1n, maxBorrow: 100n, step: 1n, bruteWindow: 2n });
+  assert.equal(ok.borrow, 40n);
 });

@@ -653,6 +653,13 @@ const registry = {
 // A key-bearing env must never reach the read-only math loader (same key-name rule as `deriveScannerEnv`).
 const SECRET_ENV_KEY_RE = /(?:PRIVATE_KEY|KEYPAIR|MNEMONIC|SEED_PHRASE|SECRET_KEY|JITO_AUTH)/i;
 
+/** Copy of `env` without any key-named variable (`deriveScannerEnv`'s rule); used for the module-init auto-load. */
+export function keylessEnv(env) {
+  const out = {};
+  for (const [k, v] of Object.entries(env ?? {})) if (!SECRET_ENV_KEY_RE.test(k)) out[k] = v;
+  return out;
+}
+
 /** True when the module reports exactly the DLMM fee power range this twin implements (0..9). */
 function dlmmFeePowerCapable(mod, viaBridge) {
   if (typeof mod?.solana_dlmm_fee_power_max === "function") {
@@ -695,8 +702,9 @@ export function resetNativeSpeedKernels() {
  * Honors `APEX_NAPI_DISABLE=1` and `APEX_RUST_CORE=0`.
  * `importFn(urlHref)` is injectable for hermetic tests; `crossCheck` runs native and twin side by side.
  *
- * Armed processes (SPEED-2): pass the runner's keyless, disarmed `scannerEnv` (`deriveScannerEnv`). It must be disarmed and
- * carry no key-named variable, so this read-only math loader never sees signing material; the raw armed env still throws.
+ * Armed processes (SPEED-2): pass the runner's keyless, disarmed `scannerEnv` (`deriveScannerEnv`). Whichever env gates the
+ * load (`scannerEnv` when given, else `env`) must be disarmed AND carry no key-named variable, so this read-only math loader
+ * never sees signing material: a raw armed or key-bearing env throws `LiveArmViolationError`, on every call path.
  * `selfTest: true` runs `runNativeParitySelfTest()` once per load (also on an already-loaded registry) and routes every
  * kernel back to the twins on any mismatch.
  */
@@ -710,13 +718,10 @@ export async function loadNativeSpeedKernels({
   force = false,
   selfTest = false,
 } = {}) {
-  let gateEnv = env;
-  if (scannerEnv !== null) {
-    if (!scannerEnv || typeof scannerEnv !== "object") throw new LiveArmViolationError("scannerEnv must be an env object");
-    if (Object.keys(scannerEnv).some((k) => SECRET_ENV_KEY_RE.test(k))) {
-      throw new LiveArmViolationError("native speed kernels take a keyless scanner env (a key-named variable is present)");
-    }
-    gateEnv = scannerEnv;
+  const gateEnv = scannerEnv !== null ? scannerEnv : env;
+  if (!gateEnv || typeof gateEnv !== "object") throw new LiveArmViolationError("native speed kernels need an env object");
+  if (Object.keys(gateEnv).some((k) => SECRET_ENV_KEY_RE.test(k))) {
+    throw new LiveArmViolationError("native speed kernels take a keyless env (a key-named variable is present)");
   }
   enforceDisarmedMode(gateEnv);
   if (registry.loaded && !force) {
@@ -779,7 +784,9 @@ async function loadAddon({ env, importFn, specifiers, baseUrl }) {
     for (const [name, family] of Object.entries(SPEED_KERNELS)) {
       if (registry.families[family] && typeof mod[name] === "function") registry.fns.set(name, mod[name]);
     }
-    registry.dlmmFeePower = registry.families.solana_amm && dlmmFeePowerCapable(mod, typeof importFn !== "function");
+    // Only the auto-discovered repository bridge (which refuses builds without the 0..9 fee power) counts without the probe.
+    registry.dlmmFeePower =
+      registry.families.solana_amm && dlmmFeePowerCapable(mod, typeof importFn !== "function" && spec === NATIVE_ADDON_SPECIFIERS[0]);
     registry.module = mod;
     registry.addon = spec;
     registry.reason = registry.fns.size
@@ -1326,6 +1333,7 @@ export function runNativeParitySelfTest() {
   registry.selfTest = result;
   if (!result.passed) {
     registry.fns = new Map();
+    registry.families = { speed_stack: false, solana_amm: false };
     registry.dlmmFeePower = false;
     registry.reason = `native startup parity self-test failed (${result.mismatches[0].slice(0, 120)}): exact JS twins decide`;
   }
@@ -1337,7 +1345,8 @@ export function runNativeParitySelfTest() {
 // kernels itself with its keyless scanner env and `selfTest: true` (SPEED-2).
 if (!process.env.SOL_JITO_LIVE_ARMED || process.env.SOL_JITO_LIVE_ARMED === "0") {
   try {
-    await loadNativeSpeedKernels({ env: process.env });
+    // Key-named variables are stripped first: the loader refuses any env that carries one.
+    await loadNativeSpeedKernels({ env: keylessEnv(process.env) });
   } catch {
     resetNativeSpeedKernels();
   }
