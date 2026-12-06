@@ -17,11 +17,21 @@
  * Net-balance guard (flash arb): net = delta(payer lamports) + delta(payer WSOL token amount) over the simulated
  * post-state, which already carries the transaction fee, the tip, the flash fee and any rent (each charged once);
  * requires net >= minProfitLamports. Every writable account of the plan is watched, and any payer-owned token account
- * that ends lower, closes, changes owner / delegate / close authority is refused (R-222).
+ * that ends lower, closes, changes owner / delegate / close authority is refused (R-222). With `enforcePayerSolDrop`
+ * the payer's native SOL may fall by at most tip + fee + the rent it really pays into token accounts created in this
+ * transaction: per account min(rent-exempt minimum - lamports already there, lamports added that are not a native WSOL
+ * token balance). A WSOL balance is never rent, and dust sent to a not-yet-created account only lowers the allowance.
  *
  * On-chain profit floor (R-219): before signing, the final swap of the flash window must encode a minimum WSOL out >=
  * borrow + flash fee + tip + fee + minProfitLamports (exact integers; `assertFlashArbProfitFloor`), so a bundle that
  * would lose reverts on chain. The Jupiter route tightens leg 2's slippage to meet it; an uncomputable floor refuses.
+ * The 3-hop route also adds the rent payable for the payer's WSOL / mintA / mintB token accounts (read from chain before
+ * the plan is priced). Rent is a COST in the floor: it stays locked in the bot's own accounts, which are not closed in
+ * the transaction (they keep rounding dust, and a close of a non-empty account reverts the whole bundle).
+ *
+ * Plan slot pin (3-hop): the plan carries `minContextSlot` = max(snapshot slot, the three leg slots). The token-account
+ * read, the pre-state read and the simulation all ask the RPC for at least that slot, and an answer from an older slot
+ * refuses (`PLAN_SLOT_NOT_REACHED`, `PRESTATE_SLOT_BEHIND_PLAN`, or a failed simulation call; the guard re-checks it).
  */
 
 import crypto from "node:crypto";
@@ -31,22 +41,45 @@ import path from "node:path";
 import { createBlockhashLeaderCache } from "./blockhash_leader_cache.mjs";
 import { decodeAddressLookupTableAccount } from "./alt_shredstream_adapter.mjs";
 import { checkJupiterV6SwapInstruction } from "./quote_parity_and_canary.mjs";
-import { errText, isBlockedProtocol, redactUrl } from "./sol_rpc_safety.mjs";
+import {
+  DEFAULT_MAX_SLOT_LAG,
+  DRIFT_PROGRAM_ID,
+  LiveArmViolationError,
+  SOL_MAX_TX_COMPUTE_UNITS,
+  checkSlotFreshness,
+  errText,
+  isBlockedProtocol,
+  isBlockedUnreferencedTableEntry,
+  redactUrl,
+} from "./sol_rpc_safety.mjs";
+import { KAMINO_U64_MAX } from "./lending_liq_scanner.mjs";
+import { DRIFT_DSOL_MINT, isDriftLst } from "./live_pool_snapshot_writer.mjs";
+import { TRIANGULAR_KIND, TRIANGULAR_TOKEN_MINTS } from "./live_opportunity_producer.mjs";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   JITO_TIP_ACCOUNTS,
+  JUPITER_V6_PROGRAM_ID,
+  SIGNATURE_BYTES,
+  SOLANA_MAX_COMPUTE_UNITS,
+  SOLANA_MAX_TX_BYTES,
   SPL_TOKEN_PROGRAM_ID,
+  SWAP_PROGRAM_IDS,
   SYSTEM_PROGRAM_ID,
   TOKEN_PROGRAM_IDS,
   WSOL_MINT,
   assertFlashArbProfitFloor,
+  assertNoDrift,
   base58Encode,
+  compileV0Message,
   composeFlashArbInstructions,
   getAssociatedTokenAddress,
+  instructionToJson,
   isValidPubkey,
   klendFlashFeeSfToBpsCeil,
   loadSolanaKeypair,
   normalizeInstruction,
+  serializeV0Message,
+  validateAtomicLayout,
 } from "./sol_live_tx_signer.mjs";
 import {
   BROADCASTER_SCHEMA,
@@ -60,6 +93,7 @@ import {
   createLiveSolanaRpcClient,
   createPreSendJournal,
   createSolGasTelemetry,
+  decodeAccountSnapshot,
   defaultHaltPaths,
   deriveScannerEnv,
   makeIntentKey,
@@ -72,11 +106,19 @@ import {
 
 export const SOL_LIVE_SCHEMA = "apex.sol_jito_bot.live_runtime.v1";
 export const SOL_ARMED_KEY = "SOL_JITO_LIVE_ARMED";
+export const SOL_LIVE_TRIANGULAR_KEY = "SOL_JITO_LIVE_TRIANGULAR";
 export const BASE_SIGNATURE_FEE_LAMPORTS = 5_000n;
 export const DEFAULT_LIVE_COMPUTE_UNIT_LIMIT = 600_000n;
+export const DEFAULT_TRIANGULAR_COMPUTE_UNIT_LIMIT = 900_000n;
 export const DEFAULT_LIVE_SLIPPAGE_BPS = 30n;
+/** Classic SPL token account size, and its rent-exempt minimum: (128 + 165) bytes * 3,480 lamports/byte-year * 2 years. */
+export const TOKEN_ACCOUNT_BYTES = 165;
+export const TOKEN_ACCOUNT_RENT_EXEMPT_LAMPORTS = 2_039_280n;
 export const KAMINO_MAIN_MARKET = "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF";
 export const ALLOWED_KLEND_MARKETS = Object.freeze(new Set([KAMINO_MAIN_MARKET]));
+export const ALLOWED_TRIANGULAR_VENUES = Object.freeze(
+  new Set(["orca_whirlpool", "raydium_clmm", "meteora_dlmm", "sanctum_infinity", "sanctum_reserve"]),
+);
 
 // SOLJITO-4: confirmed realized PnL risk ledger + durable loss-halt latch defaults
 export const RISK_LEDGER_SCHEMA = "apex.sol_jito.live_risk_ledger.v1";
@@ -101,15 +143,42 @@ const JUPITER_VENUE_LABELS = Object.freeze({
   raydium_clmm: "Raydium CLMM",
   meteora_dlmm: "Meteora DLMM",
 });
+const TRIANGULAR_JUPITER_DEX_LABELS = Object.freeze({
+  orca_whirlpool: "Whirlpool",
+  raydium_clmm: "Raydium CLMM",
+  meteora_dlmm: "Meteora DLMM",
+  sanctum_infinity: "Sanctum Infinity",
+  sanctum_reserve: "Sanctum",
+});
 const MAX_RESPONSE_CHARS = 2_000_000;
 
-function big(value, label, { min = 0n } = {}) {
+/** Hard Line 5: true when `value` identifies Drift or Drift's dSOL by program ID, mint, or label. */
+export function isDriftOrDsol(value) {
+  if (value === null || value === undefined) return false;
+  const s = String(value).trim();
+  if (!s) return false;
+  return s === DRIFT_PROGRAM_ID || s === DRIFT_DSOL_MINT || isDriftLst(s) || isBlockedProtocol(s);
+}
+
+/** Strict 0/1 feature flag reader for `SOL_JITO_LIVE_TRIANGULAR` (unset / "0" -> false; "1" -> true; anything else throws). */
+export function readLiveTriangularFlag(env = process.env) {
+  if (env == null || typeof env !== "object") {
+    throw new LiveArmViolationError(`Environment object missing; cannot read ${SOL_LIVE_TRIANGULAR_KEY}`);
+  }
+  const raw = env[SOL_LIVE_TRIANGULAR_KEY];
+  if (raw === undefined || raw === "0") return false;
+  if (raw === "1") return true;
+  throw new LiveArmViolationError(`${SOL_LIVE_TRIANGULAR_KEY} must be "0" (default) or "1"; refusing an ambiguous value`);
+}
+
+function big(value, label, { min = 0n, max = null } = {}) {
   let out;
   if (typeof value === "bigint") out = value;
   else if (typeof value === "number" && Number.isSafeInteger(value)) out = BigInt(value);
   else if (typeof value === "string" && /^\d{1,30}$/.test(value.trim())) out = BigInt(value.trim());
   else throw new RangeError(`${label} must be an exact integer`);
   if (out < min) throw new RangeError(`${label} must be >= ${min}`);
+  if (max !== null && max !== undefined && out > max) throw new RangeError(`${label} must be <= ${max}`);
   return out;
 }
 
@@ -163,9 +232,12 @@ export function createJupiterSwapClient({ baseUrl, apiKey = null, fetchImpl = gl
   }
 
   function assertNoDriftInQuote(q) {
+    if (isDriftOrDsol(q?.inputMint) || isDriftOrDsol(q?.outputMint)) {
+      throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL mint in a Jupiter quote");
+    }
     for (const leg of Array.isArray(q?.routePlan) ? q.routePlan : []) {
       for (const v of [leg?.swapInfo?.ammKey, leg?.swapInfo?.label, leg?.swapInfo?.inputMint, leg?.swapInfo?.outputMint]) {
-        if (isBlockedProtocol(v)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift in a Jupiter route leg");
+        if (isDriftOrDsol(v)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL in a Jupiter route leg");
       }
     }
   }
@@ -173,6 +245,9 @@ export function createJupiterSwapClient({ baseUrl, apiKey = null, fetchImpl = gl
   return {
     redactedBase: redactUrl(base),
     async quote({ inputMint, outputMint, amount, slippageBps, dexes = null, excludeDexes = null, maxAccounts = null }) {
+      if (isDriftOrDsol(inputMint) || isDriftOrDsol(outputMint)) {
+        throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL mint refused before Jupiter quote");
+      }
       if (!isValidPubkey(inputMint) || !isValidPubkey(outputMint)) throw new RangeError("quote mints must be base58 public keys");
       const amt = big(amount, "amount", { min: 1n });
       const slip = big(slippageBps, "slippageBps");
@@ -189,12 +264,13 @@ export function createJupiterSwapClient({ baseUrl, apiKey = null, fetchImpl = gl
       if (excludeDexes) params.set("excludeDexes", excludeDexes);
       if (maxAccounts) params.set("maxAccounts", String(maxAccounts));
       const q = await request("GET", `${base}/quote?${params}`);
-      if (!q || q.inputMint !== inputMint || q.outputMint !== outputMint || (q.swapMode && q.swapMode !== "ExactIn")) {
+      if (!q || typeof q !== "object") throw new LiveExecutionRefusal("QUOTE_MISMATCH", "Jupiter quote malformed");
+      assertNoDriftInQuote(q);
+      if (q.inputMint !== inputMint || q.outputMint !== outputMint || (q.swapMode && q.swapMode !== "ExactIn")) {
         throw new LiveExecutionRefusal("QUOTE_MISMATCH", "Jupiter quote does not echo the request");
       }
       if (!Array.isArray(q.routePlan) || q.routePlan.length === 0) throw new LiveExecutionRefusal("QUOTE_MALFORMED", "routePlan missing");
       if (q.platformFee && Number(q.platformFee.feeBps ?? 0) !== 0) throw new LiveExecutionRefusal("QUOTE_PLATFORM_FEE", "platform fee must be 0");
-      assertNoDriftInQuote(q);
       const inAmount = big(q.inAmount, "quote.inAmount", { min: 1n });
       if (inAmount !== amt) throw new LiveExecutionRefusal("QUOTE_MISMATCH", "quote inAmount differs from the request");
       return {
@@ -206,7 +282,9 @@ export function createJupiterSwapClient({ baseUrl, apiKey = null, fetchImpl = gl
       };
     },
     async swapInstructions({ quote, userPublicKey, wrapAndUnwrapSol, useSharedAccounts = null }) {
+      if (isDriftOrDsol(userPublicKey)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL userPublicKey");
       if (!isValidPubkey(userPublicKey)) throw new RangeError("userPublicKey must be a base58 public key");
+      assertNoDriftInQuote(quote?.quoteResponse);
       const r = await request("POST", `${base}/swap-instructions`, {
         quoteResponse: quote.quoteResponse,
         userPublicKey,
@@ -222,13 +300,20 @@ export function createJupiterSwapClient({ baseUrl, apiKey = null, fetchImpl = gl
       const check = checkJupiterV6SwapInstruction(r.swapInstruction, quote.quoteResponse, quote.slippageBps, { requireSingleLeg: false });
       if (!check.ok) throw new LiveExecutionRefusal(check.reason === "BLOCKED_PROTOCOL_DRIFT" ? "BLOCKED_PROTOCOL_DRIFT" : "SWAP_INSTRUCTION_REJECTED", check.code);
       const alts = Array.isArray(r.addressLookupTableAddresses) ? r.addressLookupTableAddresses : [];
-      if (!alts.every((a) => typeof a === "string" && isValidPubkey(a) && !isBlockedProtocol(a))) {
-        throw new LiveExecutionRefusal("SWAP_INSTRUCTIONS_ALT_INVALID", "lookup table addresses must be clean public keys");
+      for (const a of alts) {
+        if (isDriftOrDsol(a)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL in lookup table addresses");
+        if (typeof a !== "string" || !isValidPubkey(a)) {
+          throw new LiveExecutionRefusal("SWAP_INSTRUCTIONS_ALT_INVALID", "lookup table addresses must be clean public keys");
+        }
       }
+      const setupInstructions = (Array.isArray(r.setupInstructions) ? r.setupInstructions : []).map((ix, i) => normalizeInstruction(ix, `jupiter.setup[${i}]`));
+      const swapInstruction = normalizeInstruction(r.swapInstruction, "jupiter.swapInstruction");
+      const cleanupInstructions = r.cleanupInstruction ? [normalizeInstruction(r.cleanupInstruction, "jupiter.cleanup")] : [];
+      assertNoDrift({ instructions: [...setupInstructions, swapInstruction, ...cleanupInstructions] });
       return {
-        setupInstructions: (Array.isArray(r.setupInstructions) ? r.setupInstructions : []).map((ix, i) => normalizeInstruction(ix, `jupiter.setup[${i}]`)),
-        swapInstruction: normalizeInstruction(r.swapInstruction, "jupiter.swapInstruction"),
-        cleanupInstructions: r.cleanupInstruction ? [normalizeInstruction(r.cleanupInstruction, "jupiter.cleanup")] : [],
+        setupInstructions,
+        swapInstruction,
+        cleanupInstructions,
         addressLookupTableAddresses: alts,
         payloadGuard: check.payloadGuard,
       };
@@ -236,14 +321,19 @@ export function createJupiterSwapClient({ baseUrl, apiKey = null, fetchImpl = gl
   };
 }
 
-/** Fetches and decodes active, Drift-free Address Lookup Tables (fail closed on anything missing or deactivated). */
-export async function fetchLookupTables(rpc, keys) {
+/**
+ * Fetches and decodes active Address Lookup Tables (fail closed on anything missing or deactivated). Shared-table rule
+ * (#735): a table key that is Drift / dSOL, or an entry that is the Drift program (any form), is refused; an
+ * unreferenced entry that is exactly the dSOL mint string is served, because the plan gate refuses it the moment an
+ * instruction references it. `strictDsol: true` (the 3-hop path) refuses any Drift / dSOL entry, referenced or not.
+ */
+export async function fetchLookupTables(rpc, keys, { strictDsol = false } = {}) {
   const unique = [...new Set(keys)];
   if (!unique.length) return [];
   if (unique.length > 32) throw new LiveExecutionRefusal("TOO_MANY_LOOKUP_TABLES");
   for (const k of unique) {
+    if (isDriftOrDsol(k)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL lookup table key");
     if (!isValidPubkey(k)) throw new LiveExecutionRefusal("ALT_KEY_INVALID");
-    if (isBlockedProtocol(k)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift lookup table key");
   }
   const res = await rpc.getMultipleAccounts(unique, { encoding: "base64", commitment: "confirmed" });
   const values = res?.value;
@@ -255,15 +345,23 @@ export async function fetchLookupTables(rpc, keys) {
     const decoded = decodeAddressLookupTableAccount(typeof raw === "string" ? raw : null, { owner: String(acct.owner ?? "") });
     if (!decoded.ok) throw new LiveExecutionRefusal(decoded.reason === "ALT_CONTAINS_DRIFT" ? "BLOCKED_PROTOCOL_DRIFT" : decoded.reason);
     if (!decoded.active) throw new LiveExecutionRefusal("ALT_DEACTIVATED", key.slice(0, 8));
+    if (decoded.addresses.some((a) => (strictDsol ? isDriftOrDsol(a) : isBlockedUnreferencedTableEntry(a)))) {
+      throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL address in ALT ${key.slice(0, 8)}`);
+    }
     return { key, addresses: decoded.addresses };
   });
+}
+
+/** Byte-exact identity of a normalized instruction (program, ordered account metas, data). */
+function instructionIdentity(ix) {
+  return `${ix.programId}|${ix.keys.map((k) => `${k.pubkey}:${k.isSigner ? 1 : 0}${k.isWritable ? 1 : 0}`).join(",")}|${Buffer.from(ix.data).toString("hex")}`;
 }
 
 /** Removes byte-identical duplicate instructions (e.g. two idempotent ATA creations for the same account). */
 function dedupeInstructions(list) {
   const seen = new Set();
   return list.filter((ix) => {
-    const id = `${ix.programId}|${ix.keys.map((k) => `${k.pubkey}:${k.isSigner ? 1 : 0}${k.isWritable ? 1 : 0}`).join(",")}|${Buffer.from(ix.data).toString("hex")}`;
+    const id = instructionIdentity(ix);
     if (seen.has(id)) return false;
     seen.add(id);
     return true;
@@ -304,7 +402,7 @@ export function readKlendWsolReserveConfig(env) {
   if (provided.length === 0) return { ok: false, reason: "KLEND_WSOL_RESERVE_NOT_CONFIGURED" };
   if (provided.length !== 4) return { ok: false, reason: "KLEND_WSOL_RESERVE_INCOMPLETE" };
   for (const [k, v] of Object.entries(keys)) {
-    if (!isValidPubkey(String(v)) || isBlockedProtocol(v)) return { ok: false, reason: `KLEND_WSOL_RESERVE_INVALID_${k}` };
+    if (!isValidPubkey(String(v)) || isDriftOrDsol(v)) return { ok: false, reason: `KLEND_WSOL_RESERVE_INVALID_${k}` };
   }
   if (!ALLOWED_KLEND_MARKETS.has(keys.lendingMarket)) return { ok: false, reason: "KLEND_MARKET_NOT_ALLOWLISTED" };
   return { ok: true, accounts: { ...keys, reserveLiquidityMint: WSOL_MINT, tokenProgram: SPL_TOKEN_PROGRAM_ID } };
@@ -318,18 +416,126 @@ export function writableAccountsOf(instructions) {
 
 /** Token-account snapshot owned by `payer` (SPL Token / Token-2022, >= 165 bytes), else null. */
 function payerToken(snap, payer) {
-  if (!snap || !TOKEN_PROGRAM_IDS.has(snap.owner) || snap.data.length < 165) return null;
+  if (!snap || !TOKEN_PROGRAM_IDS.has(snap.owner) || snap.data.length < TOKEN_ACCOUNT_BYTES) return null;
   return base58Encode(snap.data.subarray(32, 64)) === payer ? snap.data : null;
 }
 
-/** Exact flash-arb net-balance guard over the simulated post-state (R-222, SOLJITO-3, SOLJITO-8). */
-export function flashArbNetBalanceGuard({ payer, wsolAta, minProfitLamports }) {
+/** True for an address no program has initialized: missing, or system-owned with no data (dust lamports allowed). */
+function isUninitializedAccount(snap) {
+  return snap === null || snap === undefined || (snap.owner === SYSTEM_PROGRAM_ID && snap.data.length === 0);
+}
+
+/** Lamports the payer must add to make a not-yet-initialized token account rent exempt (0 once it already holds enough). */
+export function tokenAccountRentShortfall(preLamports) {
+  const have = big(preLamports ?? 0n, "preLamports");
+  return have >= TOKEN_ACCOUNT_RENT_EXEMPT_LAMPORTS ? 0n : TOKEN_ACCOUNT_RENT_EXEMPT_LAMPORTS - have;
+}
+
+/** Byte offsets of an SPL token account (165 bytes): delegate COption tag, state, close-authority COption tag. */
+const TOKEN_DELEGATE_TAG_OFFSET = 72;
+const TOKEN_STATE_OFFSET = 108;
+const TOKEN_CLOSE_AUTHORITY_TAG_OFFSET = 129;
+const TOKEN_STATE_INITIALIZED = 1;
+const TOKEN_STATE_FROZEN = 2;
+
+/**
+ * Why `snap` is not the payer's healthy classic SPL token account of `mint`, or null when it is: owned by the classic
+ * SPL Token program (never Token-2022), exactly 165 bytes, the expected mint and token owner, state Initialized (never
+ * Frozen), no delegate and no close authority. Used for a plan's declared token accounts, before and after simulation.
+ */
+export function payerTokenAccountDefect(snap, { payer, mint }) {
+  if (!snap || isUninitializedAccount(snap)) return "MISSING";
+  if (snap.owner !== SPL_TOKEN_PROGRAM_ID) return "TOKEN_PROGRAM_UNEXPECTED";
+  if (!snap.data || snap.data.length !== TOKEN_ACCOUNT_BYTES) return "NOT_A_TOKEN_ACCOUNT";
+  if (base58Encode(snap.data.subarray(0, 32)) !== mint) return "MINT_MISMATCH";
+  if (base58Encode(snap.data.subarray(32, 64)) !== payer) return "OWNER_MISMATCH";
+  if (snap.data[TOKEN_STATE_OFFSET] === TOKEN_STATE_FROZEN) return "FROZEN";
+  if (snap.data[TOKEN_STATE_OFFSET] !== TOKEN_STATE_INITIALIZED) return "NOT_INITIALIZED";
+  if (snap.data.readUInt32LE(TOKEN_DELEGATE_TAG_OFFSET) !== 0) return "DELEGATE_SET";
+  if (snap.data.readUInt32LE(TOKEN_CLOSE_AUTHORITY_TAG_OFFSET) !== 0) return "CLOSE_AUTHORITY_SET";
+  return null;
+}
+
+/** Lamports of a token account that are not its token amount (a native WSOL account holds rent + amount). */
+function nonTokenLamports(snap, mint) {
+  if (!snap) return 0n;
+  if (mint === WSOL_MINT && !isUninitializedAccount(snap) && snap.data?.length >= TOKEN_ACCOUNT_BYTES) {
+    const amt = snap.data.readBigUInt64LE(64);
+    return snap.lamports > amt ? snap.lamports - amt : 0n;
+  }
+  return snap.lamports;
+}
+
+/**
+ * Validates a plan's declared payer token accounts (`plan.payerTokenAccounts`): each one is the payer's classic ATA of
+ * its mint, with `create` (the plan emits its idempotent create) and a per-account rent budget (0 unless created).
+ * Returns `{ ok: true, byAddress }` or `{ ok: false, reason }`.
+ */
+function parseDeclaredTokenAccounts(raw, { payer, wsolAta }) {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 3) return { ok: false, reason: "PAYER_TOKEN_ACCOUNTS_INVALID" };
+  const byAddress = new Map();
+  for (const e of raw) {
+    if (!e || typeof e.address !== "string" || typeof e.mint !== "string" || !isValidPubkey(e.mint)) {
+      return { ok: false, reason: "PAYER_TOKEN_ACCOUNTS_INVALID" };
+    }
+    if (e.address !== getAssociatedTokenAddress({ owner: payer, mint: e.mint }) || byAddress.has(e.address)) {
+      return { ok: false, reason: `PAYER_TOKEN_ACCOUNTS_INVALID (${e.address.slice(0, 8)})` };
+    }
+    const create = typeof e.create === "boolean" ? e.create : e.exists === false;
+    let budget;
+    try {
+      budget = big(e.rentPayableLamports ?? 0n, "rentPayableLamports", { max: TOKEN_ACCOUNT_RENT_EXEMPT_LAMPORTS });
+    } catch {
+      return { ok: false, reason: "PAYER_TOKEN_ACCOUNTS_INVALID" };
+    }
+    if (!create && budget !== 0n) return { ok: false, reason: "PAYER_TOKEN_ACCOUNTS_INVALID" };
+    byAddress.set(e.address, { mint: e.mint, create, budget });
+  }
+  if (!byAddress.has(wsolAta)) return { ok: false, reason: "PAYER_TOKEN_ACCOUNTS_INVALID (WSOL account not declared)" };
+  return { ok: true, byAddress };
+}
+
+/**
+ * Exact flash-arb net-balance guard over the simulated post-state (R-222, SOLJITO-3, SOLJITO-8).
+ *
+ * `enforcePayerSolDrop`: the payer's native SOL may fall by at most tip + fee + rent paid into payer token accounts
+ * created in this transaction. `gasFloorLamports`: the simulated payer balance must stay at or above it. When the plan
+ * carries `minContextSlot` the pre-state and simulation slots must both have reached it, and when it carries
+ * `payerTokenRentLamports` the simulated rent may not exceed that plan budget.
+ */
+export function flashArbNetBalanceGuard({
+  payer,
+  wsolAta,
+  minProfitLamports,
+  enforcePayerSolDrop = false,
+  maxBaseTxFeeLamports = null,
+  gasFloorLamports = null,
+  requireDeclaredTokenAccounts = null,
+}) {
   const floor = big(minProfitLamports, "minProfitLamports", { min: 1n });
+  // The 3-hop path (enforcePayerSolDrop) must declare every payer token account it may create or write.
+  const mustDeclare = requireDeclaredTokenAccounts ?? enforcePayerSolDrop === true;
+  const maxBaseFee = maxBaseTxFeeLamports !== null && maxBaseTxFeeLamports !== undefined
+    ? big(maxBaseTxFeeLamports, "maxBaseTxFeeLamports")
+    : null;
+  const gasFloor = gasFloorLamports !== null && gasFloorLamports !== undefined ? big(gasFloorLamports, "gasFloorLamports") : null;
   return ({ addresses, pre, post, signed, plan, sim = null, preStateSlot = null, simSlot = null }) => {
     const effPreSlot = preStateSlot ?? sim?.preStateSlot ?? null;
     const effSimSlot = simSlot ?? sim?.simSlot ?? null;
     if (effPreSlot !== null && effSimSlot !== null && BigInt(effSimSlot) < BigInt(effPreSlot)) {
       return { ok: false, reason: "SIM_SLOT_REGRESSION" };
+    }
+    // P1-3: a plan built on slot N may only be judged by state read at slot >= N (a lagging node is refused).
+    if (plan?.minContextSlot !== undefined && plan?.minContextSlot !== null) {
+      let planSlot;
+      try {
+        planSlot = big(plan.minContextSlot, "plan.minContextSlot", { min: 1n });
+      } catch {
+        return { ok: false, reason: "PLAN_SLOT_INVALID" };
+      }
+      if (effPreSlot === null || effSimSlot === null) return { ok: false, reason: "PLAN_SLOT_UNVERIFIABLE" };
+      // simSlot >= preStateSlot was checked just above, so a pre-state at the plan slot puts the simulation there too.
+      if (BigInt(effPreSlot) < planSlot) return { ok: false, reason: `PRESTATE_SLOT_BEHIND_PLAN (${effPreSlot} < ${planSlot})` };
     }
     const iPayer = addresses.indexOf(payer);
     const iWsol = addresses.indexOf(wsolAta);
@@ -338,11 +544,58 @@ export function flashArbNetBalanceGuard({ payer, wsolAta, minProfitLamports }) {
     if (!Array.isArray(plan?.instructions)) return { ok: false, reason: "GUARD_PLAN_MISSING" };
     const unwatched = writableAccountsOf(plan.instructions).find((k) => !addresses.includes(k));
     if (unwatched) return { ok: false, reason: `GUARD_WRITABLE_UNWATCHED (${unwatched.slice(0, 8)})` };
+    // Finding 1 (PR #729 round 3): the declared payer token accounts are the ONLY accounts this transaction may create
+    // or fund. Each one is checked before and after (classic SPL program, mint, owner, not frozen, no delegate / close
+    // authority, rent within its own budget, token balance never down); any other created account, or any other payer
+    // token account that gains lamports, refuses.
+    let declared = null;
+    if (plan.payerTokenAccounts !== undefined && plan.payerTokenAccounts !== null) {
+      const parsed = parseDeclaredTokenAccounts(plan.payerTokenAccounts, { payer, wsolAta });
+      if (!parsed.ok) return { ok: false, reason: parsed.reason };
+      declared = parsed.byAddress;
+      for (const addr of declared.keys()) {
+        if (!addresses.includes(addr)) return { ok: false, reason: `DECLARED_TOKEN_ACCOUNT_UNWATCHED (${addr.slice(0, 8)})` };
+      }
+    } else if (mustDeclare) {
+      return { ok: false, reason: "PAYER_TOKEN_ACCOUNTS_UNDECLARED" };
+    }
     const nonWsolResiduals = [];
+    let newPayerTokenRentLamports = 0n;
     for (let i = 0; i < addresses.length; i += 1) {
+      const id = addresses[i].slice(0, 8);
+      if (declared !== null && addresses[i] !== payer) {
+        const d = declared.get(addresses[i]);
+        if (d) {
+          const wasThere = !isUninitializedAccount(pre[i]);
+          if (!d.create && !wasThere) return { ok: false, reason: `DECLARED_TOKEN_ACCOUNT_MISSING (${id})` };
+          if (wasThere) {
+            const preDefect = payerTokenAccountDefect(pre[i], { payer, mint: d.mint });
+            if (preDefect) return { ok: false, reason: `DECLARED_TOKEN_ACCOUNT_${preDefect} (${id})` };
+          }
+          const postDefect = payerTokenAccountDefect(post[i], { payer, mint: d.mint });
+          if (postDefect) return { ok: false, reason: `DECLARED_TOKEN_ACCOUNT_${postDefect === "MISSING" ? "CLOSED" : postDefect} (${id})` };
+          const before = wasThere ? nonTokenLamports(pre[i], d.mint) : pre[i] ? pre[i].lamports : 0n;
+          const after = nonTokenLamports(post[i], d.mint);
+          if (wasThere) {
+            if (after > before) return { ok: false, reason: `DECLARED_TOKEN_ACCOUNT_FUNDED (${id})` };
+          } else {
+            const rentPaid = minBig(tokenAccountRentShortfall(before), after > before ? after - before : 0n);
+            if (rentPaid > d.budget) return { ok: false, reason: `DECLARED_TOKEN_RENT_ABOVE_PLAN (${id}: ${rentPaid} > ${d.budget})` };
+          }
+        } else {
+          // Not declared: never created here, and (when it is the payer's token account) never funded here.
+          if (isUninitializedAccount(pre[i]) && !isUninitializedAccount(post[i])) {
+            return { ok: false, reason: `UNDECLARED_ACCOUNT_CREATED (${id})` };
+          }
+          const pa = payerToken(pre[i], payer);
+          const pb = payerToken(post[i], payer);
+          if ((pa || pb) && post[i] && pre[i] && post[i].lamports > pre[i].lamports) {
+            return { ok: false, reason: `UNDECLARED_PAYER_TOKEN_ACCOUNT_FUNDED (${id})` };
+          }
+        }
+      }
       const a = payerToken(pre[i], payer);
       const b = payerToken(post[i], payer);
-      const id = addresses[i].slice(0, 8);
       if (a) {
         if (!b || !b.subarray(0, 32).equals(a.subarray(0, 32))) return { ok: false, reason: `PAYER_TOKEN_ACCOUNT_LOST (${id})` };
         const preAmt = a.readBigUInt64LE(64);
@@ -361,18 +614,65 @@ export function flashArbNetBalanceGuard({ payer, wsolAta, minProfitLamports }) {
           return { ok: false, reason: `PAYER_TOKEN_AUTHORITY_CHANGED (${id})` };
         }
         const postAmt = b.readBigUInt64LE(64);
+        // P1-1: rent the payer really contributes to this account. "Not initialized before" covers a missing address
+        // and a system-owned one holding dust; lamports already there reduce the allowance; a native WSOL account
+        // holds rent + token amount in lamports, and the token amount is never rent.
+        if (isUninitializedAccount(pre[i]) && typeof post[i]?.lamports === "bigint" && (declared === null || declared.has(addresses[i]))) {
+          const preLamports = pre[i] ? pre[i].lamports : 0n;
+          const isNativeWsol = base58Encode(b.subarray(0, 32)) === WSOL_MINT;
+          const nonTokenLamports = isNativeWsol ? post[i].lamports - postAmt : post[i].lamports;
+          const added = nonTokenLamports > preLamports ? nonTokenLamports - preLamports : 0n;
+          newPayerTokenRentLamports += minBig(tokenAccountRentShortfall(preLamports), added);
+        }
         if (addresses[i] !== wsolAta && postAmt > 0n) {
           nonWsolResiduals.push({ account: addresses[i], mint: base58Encode(b.subarray(0, 32)), residualUnits: postAmt.toString() });
         }
       }
     }
     const lamportsDelta = post[iPayer].lamports - pre[iPayer].lamports;
-    const wsolDelta = tokenAmountOf(post[iWsol], { mint: WSOL_MINT, owner: payer }) - tokenAmountOf(pre[iWsol], { mint: WSOL_MINT, owner: payer });
+    // A not-yet-initialized WSOL account (missing, or dusted by a third party) holds zero WSOL.
+    const preWsol = isUninitializedAccount(pre[iWsol]) ? 0n : tokenAmountOf(pre[iWsol], { mint: WSOL_MINT, owner: payer });
+    const wsolDelta = tokenAmountOf(post[iWsol], { mint: WSOL_MINT, owner: payer }) - preWsol;
     // The simulated payer post-state is already debited the fee (Agave `validate_fee_payer`): charge it once, not twice.
     // Non-WSOL residual dust is NEVER valued toward `net`: the floor is 100% hard realized SOL+WSOL profit.
     const fee = BASE_SIGNATURE_FEE_LAMPORTS + signed.analysis.priorityFeeLamports;
     const net = lamportsDelta + wsolDelta;
-    const summary = { lamportsDelta: lamportsDelta.toString(), wsolDelta: wsolDelta.toString(), feeLamports: fee.toString(), netLamports: net.toString() };
+    const enforceDrop = enforcePayerSolDrop || maxBaseFee !== null;
+    const summary = {
+      lamportsDelta: lamportsDelta.toString(),
+      wsolDelta: wsolDelta.toString(),
+      feeLamports: fee.toString(),
+      netLamports: net.toString(),
+      // Reported only where the rent allowance is enforced, so the 2-hop journal summary keeps its shape.
+      ...(enforceDrop && newPayerTokenRentLamports > 0n ? { payerTokenRentLamports: newPayerTokenRentLamports.toString() } : {}),
+    };
+    if (plan?.payerTokenRentLamports !== undefined && plan?.payerTokenRentLamports !== null) {
+      let planRent;
+      try {
+        planRent = big(plan.payerTokenRentLamports, "plan.payerTokenRentLamports");
+      } catch {
+        return { ok: false, reason: "PLAN_RENT_INVALID", summary, nonWsolResiduals };
+      }
+      // The on-chain floor was priced with `planRent`; more rent than that would land below the profit floor.
+      if (newPayerTokenRentLamports > planRent) {
+        return { ok: false, reason: `PAYER_TOKEN_RENT_ABOVE_PLAN (${newPayerTokenRentLamports} > ${planRent})`, summary, nonWsolResiduals };
+      }
+    }
+    if (enforceDrop) {
+      const tip = signed?.analysis?.tipLamports;
+      if (typeof tip !== "bigint") return { ok: false, reason: "GUARD_TIP_MISSING", summary, nonWsolResiduals };
+      const payerSolDrop = pre[iPayer].lamports - post[iPayer].lamports;
+      const allowedDrop = tip + (maxBaseFee ?? fee) + newPayerTokenRentLamports;
+      if (payerSolDrop > allowedDrop) {
+        return { ok: false, reason: `PAYER_SOL_DROP_EXCEEDED (${payerSolDrop} > ${allowedDrop})`, summary, nonWsolResiduals };
+      }
+      if (wsolDelta < floor) {
+        return { ok: false, reason: `WSOL_BELOW_MIN_PROFIT (${wsolDelta} < ${floor})`, summary, nonWsolResiduals };
+      }
+    }
+    if (gasFloor !== null && post[iPayer].lamports < gasFloor) {
+      return { ok: false, reason: `PAYER_BELOW_GAS_FLOOR (${post[iPayer].lamports} < ${gasFloor})`, summary, nonWsolResiduals };
+    }
     if (net < floor) return { ok: false, reason: `NET_BELOW_MIN_PROFIT (${net} < ${floor})`, summary, nonWsolResiduals };
     return { ok: true, reason: "OK", summary, nonWsolResiduals };
   };
@@ -553,8 +853,10 @@ export function calibrateFlashArbTipLamports({
 
 /**
  * Minimum WSOL the final swap must return: borrow + ceil(borrow * flashFeeBps / 10,000) + tip + 5,000 + ceil(cu *
- * price / 1e6) + minProfit, exact integers. `{ ok: false, reason }` when an input is missing or when optional
- * on-chain KLend fee telemetry exceeds configured `SOL_JITO_KLEND_FLASH_FEE_BPS` (`KLEND_FLASH_FEE_EXCEEDS_CONFIG`).
+ * price / 1e6) + payerRentLamports + minProfit, exact integers. `payerRentLamports` is the rent the payer's native SOL
+ * pays into token accounts this transaction creates (0 when they all exist): it is charged against the trade so a
+ * landed bundle never realises less than `minProfitLamports`. `{ ok: false, reason }` when an input is missing or when
+ * optional on-chain KLend fee telemetry exceeds configured `SOL_JITO_KLEND_FLASH_FEE_BPS` (`KLEND_FLASH_FEE_EXCEEDS_CONFIG`).
  */
 export function flashArbRequiredOut({
   borrowLamports,
@@ -565,6 +867,7 @@ export function flashArbRequiredOut({
   computeUnitLimit,
   microLamportsPerCu,
   minProfitLamports,
+  payerRentLamports = 0n,
 }) {
   const feeCheck = verifyKlendFlashFeeBps({ flashFeeBps, expectedFlashFeeBps, onchainFlashLoanFeeSf });
   if (!feeCheck.ok) return feeCheck;
@@ -573,7 +876,8 @@ export function flashArbRequiredOut({
     const borrow = big(borrowLamports, "borrowLamports", { min: 1n });
     const fee = BASE_SIGNATURE_FEE_LAMPORTS + (big(computeUnitLimit, "computeUnitLimit") * big(microLamportsPerCu, "microLamportsPerCu") + 999_999n) / 1_000_000n;
     const flashFee = (borrow * bps + 9_999n) / 10_000n;
-    return { ok: true, lamports: borrow + flashFee + big(tipLamports, "tipLamports") + fee + big(minProfitLamports, "minProfitLamports", { min: 1n }) };
+    const rent = big(payerRentLamports ?? 0n, "payerRentLamports");
+    return { ok: true, lamports: borrow + flashFee + big(tipLamports, "tipLamports") + fee + rent + big(minProfitLamports, "minProfitLamports", { min: 1n }) };
   } catch (err) {
     return { ok: false, reason: `PROFIT_FLOOR_UNCOMPUTABLE: ${errText(err, 80)}` };
   }
@@ -591,16 +895,1175 @@ function candidateId(c) {
   return String(c?.obligationId ?? c?.opportunityId ?? c?.routeId ?? "").slice(0, 96);
 }
 
+/** Mints a live 3-hop cycle may touch: exactly the producer's `TRIANGULAR_TOKEN_MINTS` (single source of truth). */
+const TRIANGULAR_ALLOWED_MINTS = Object.freeze(new Set(Object.values(TRIANGULAR_TOKEN_MINTS)));
+
+function resolveTriangularMint(symbolOrMint, explicitMint = null) {
+  if (isDriftOrDsol(symbolOrMint) || isDriftOrDsol(explicitMint)) {
+    return { ok: false, code: "BLOCKED_PROTOCOL_DRIFT", detail: "Drift / dSOL blocked (Hard Line 5)" };
+  }
+  const notAllowlisted = (m) => ({
+    ok: false,
+    code: "TRIANGULAR_MINT_NOT_ALLOWLISTED",
+    detail: `mint ${String(m).slice(0, 12)} is not in TRIANGULAR_TOKEN_MINTS`,
+  });
+  const hasExplicit = explicitMint !== undefined && explicitMint !== null && String(explicitMint).trim() !== "";
+  if (hasExplicit) {
+    const m = String(explicitMint).trim();
+    if (!isValidPubkey(m)) return { ok: false, code: "TRIANGULAR_MINT_INVALID", detail: "invalid explicit mint pubkey" };
+    if (symbolOrMint !== undefined && symbolOrMint !== null) {
+      const sym = String(symbolOrMint).trim();
+      if (Object.hasOwn(TRIANGULAR_TOKEN_MINTS, sym) && TRIANGULAR_TOKEN_MINTS[sym] !== m) {
+        return { ok: false, code: "TRIANGULAR_MINT_MISMATCH", detail: `token ${sym} does not match mint` };
+      }
+    }
+    return TRIANGULAR_ALLOWED_MINTS.has(m) ? { ok: true, mint: m } : notAllowlisted(m);
+  }
+  const s = String(symbolOrMint ?? "").trim();
+  if (Object.hasOwn(TRIANGULAR_TOKEN_MINTS, s)) return { ok: true, mint: TRIANGULAR_TOKEN_MINTS[s] };
+  if (isValidPubkey(s)) return TRIANGULAR_ALLOWED_MINTS.has(s) ? { ok: true, mint: s } : notAllowlisted(s);
+  return { ok: false, code: "TRIANGULAR_MINT_INVALID", detail: `unknown triangular token ${s.slice(0, 24)}` };
+}
+
+/**
+ * Pure fail-closed validator for a 3-hop triangular KLend flash-arb opportunity (`WSOL -> mintA -> mintB -> WSOL`).
+ * Runs BEFORE any RPC or Jupiter call: verifies exact 3-leg closed cycle, distinct pools, allowlisted venues,
+ * Hard Line 5 (zero Drift / dSOL), exact BigInt borrow bounds, CU <= 1,400,000, and slot freshness within `maxSlotLag`.
+ */
+export function validateTriangularOpportunity(opportunity, { currentSlot = null, maxSlotLag = DEFAULT_MAX_SLOT_LAG } = {}) {
+  const fail = (code, detail = "") => ({ ok: false, code, detail });
+  if (!opportunity || typeof opportunity !== "object") return fail("TRIANGULAR_OPPORTUNITY_INVALID", "opportunity must be an object");
+  for (const v of [
+    opportunity.protocol,
+    opportunity.dexVenue,
+    opportunity.swapVenue,
+    opportunity.flashProvider,
+    opportunity.programId,
+    opportunity.lstSymbol,
+    opportunity.lstMint,
+    opportunity.kaminoReserve?.lendingMarket,
+    opportunity.kaminoReserve?.address,
+  ]) {
+    if (isDriftOrDsol(v)) return fail("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL blocked in triangular opportunity");
+  }
+  if (opportunity.kind !== TRIANGULAR_KIND) {
+    return fail("TRIANGULAR_KIND_INVALID", `expected ${TRIANGULAR_KIND}`);
+  }
+  if (opportunity.flashProvider !== undefined && opportunity.flashProvider !== null && String(opportunity.flashProvider).toLowerCase() !== "klend") {
+    return fail("EXECUTION_FLASH_PROVIDER_UNVERIFIED", "3-hop flash arb requires klend");
+  }
+  let borrowLamports;
+  try {
+    borrowLamports = big(
+      opportunity.borrowLamports ?? opportunity.borrowSolLamports ?? opportunity.producer?.exact?.borrowLamports,
+      "borrowLamports",
+      { min: 1n },
+    );
+    if (borrowLamports > KAMINO_U64_MAX) return fail("TRIANGULAR_BORROW_INVALID", "borrowLamports exceeds KAMINO_U64_MAX");
+  } catch (err) {
+    return fail("TRIANGULAR_BORROW_INVALID", errText(err, 120));
+  }
+  const rawRoute = opportunity.route ?? opportunity.legs;
+  if (!Array.isArray(rawRoute) || rawRoute.length !== 3) {
+    return fail("TRIANGULAR_ROUTE_INVALID", "triangular route must have exactly 3 ordered legs");
+  }
+  if (opportunity.tokens !== undefined && opportunity.tokens !== null) {
+    if (!Array.isArray(opportunity.tokens) || opportunity.tokens.length !== 4) {
+      return fail("TRIANGULAR_TOKENS_INVALID", "triangular tokens must have 4 entries [WSOL, A, B, WSOL]");
+    }
+    for (const tok of opportunity.tokens) {
+      if (isDriftOrDsol(tok)) return fail("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL token blocked");
+    }
+  }
+  const legs = [];
+  const pools = new Set();
+  for (let i = 0; i < 3; i += 1) {
+    const leg = rawRoute[i];
+    if (!leg || typeof leg !== "object") return fail("TRIANGULAR_LEG_INVALID", `leg[${i}] must be an object`);
+    for (const v of [leg.tokenIn, leg.tokenOut, leg.inputMint, leg.outputMint, leg.venue, leg.pool, leg.programId, leg.edgeType]) {
+      if (isDriftOrDsol(v)) return fail("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL blocked in leg[${i}]`);
+    }
+    const inRes = resolveTriangularMint(leg.tokenIn, leg.inputMint);
+    if (!inRes.ok) return fail(inRes.code, `leg[${i}].in: ${inRes.detail}`);
+    const outRes = resolveTriangularMint(leg.tokenOut, leg.outputMint);
+    if (!outRes.ok) return fail(outRes.code, `leg[${i}].out: ${outRes.detail}`);
+    const venue = String(leg.venue ?? "").trim().toLowerCase();
+    if (!ALLOWED_TRIANGULAR_VENUES.has(venue)) {
+      return fail("TRIANGULAR_VENUE_UNVERIFIED", `leg[${i}] venue ${venue.slice(0, 32)} is not allowlisted`);
+    }
+    const pool = String(leg.pool ?? "").trim();
+    if (!pool) return fail("TRIANGULAR_POOL_INVALID", `leg[${i}] pool is required`);
+    const isSanctum = venue === "sanctum_infinity" || venue === "sanctum_reserve";
+    if (!isSanctum && !isValidPubkey(pool)) {
+      return fail("TRIANGULAR_POOL_INVALID", `leg[${i}] DEX pool must be a valid base58 pubkey`);
+    }
+    if (pools.has(pool)) return fail("SAME_POOL_SELF_LOOP", `leg[${i}] reuses pool ${pool.slice(0, 12)}`);
+    pools.add(pool);
+    if (leg.slot === undefined || leg.slot === null || leg.slot === "") {
+      return fail("TRIANGULAR_SLOT_MISSING", `leg[${i}].slot is required`);
+    }
+    let slot;
+    let legCu = null;
+    let minAmountOut = null;
+    let amountIn = null;
+    let amountOut = null;
+    try {
+      slot = big(leg.slot, `leg[${i}].slot`, { min: 1n });
+      if (leg.computeUnits !== undefined && leg.computeUnits !== null) {
+        legCu = big(leg.computeUnits, `leg[${i}].computeUnits`, { min: 1n });
+        if (legCu > SOL_MAX_TX_COMPUTE_UNITS) return fail("CU_LIMIT_EXCEEDED", `leg[${i}] CU ${legCu} > ${SOL_MAX_TX_COMPUTE_UNITS}`);
+      }
+      if (leg.minAmountOut !== undefined && leg.minAmountOut !== null) {
+        minAmountOut = big(leg.minAmountOut, `leg[${i}].minAmountOut`, { min: 1n });
+        if (minAmountOut > KAMINO_U64_MAX) return fail("TRIANGULAR_LEG_INVALID", `leg[${i}].minAmountOut exceeds u64`);
+      }
+      if (leg.amountIn !== undefined && leg.amountIn !== null) {
+        amountIn = big(leg.amountIn, `leg[${i}].amountIn`, { min: 1n });
+        if (amountIn > KAMINO_U64_MAX) return fail("TRIANGULAR_LEG_INVALID", `leg[${i}].amountIn exceeds u64`);
+      }
+      if (leg.amountOut !== undefined && leg.amountOut !== null) {
+        amountOut = big(leg.amountOut, `leg[${i}].amountOut`, { min: 1n });
+        if (amountOut > KAMINO_U64_MAX) return fail("TRIANGULAR_LEG_INVALID", `leg[${i}].amountOut exceeds u64`);
+      }
+    } catch (err) {
+      return fail("TRIANGULAR_LEG_INVALID", errText(err, 120));
+    }
+    legs.push({
+      hop: i + 1,
+      tokenIn: String(leg.tokenIn ?? inRes.mint),
+      tokenOut: String(leg.tokenOut ?? outRes.mint),
+      inputMint: inRes.mint,
+      outputMint: outRes.mint,
+      venue,
+      edgeType: String(leg.edgeType ?? (isSanctum ? (i === 0 ? "sanctum_mint" : "sanctum_unstake") : "dex")),
+      pool,
+      slot,
+      computeUnits: legCu,
+      amountIn,
+      amountOut,
+      minAmountOut,
+    });
+  }
+  const mintA = legs[0].outputMint;
+  const mintB = legs[1].outputMint;
+  if (
+    legs[0].inputMint !== WSOL_MINT ||
+    legs[1].inputMint !== mintA ||
+    legs[2].inputMint !== mintB ||
+    legs[2].outputMint !== WSOL_MINT ||
+    mintA === WSOL_MINT ||
+    mintB === WSOL_MINT ||
+    mintA === mintB
+  ) {
+    return fail("TRIANGULAR_CYCLE_NOT_CLOSED", "route must form a closed 3-hop cycle WSOL -> mintA -> mintB -> WSOL with distinct mints");
+  }
+  const expectedMints = [WSOL_MINT, mintA, mintB, WSOL_MINT];
+  if (Array.isArray(opportunity.tokens)) {
+    for (let i = 0; i < 4; i += 1) {
+      const tokRes = resolveTriangularMint(opportunity.tokens[i]);
+      if (!tokRes.ok || tokRes.mint !== expectedMints[i]) {
+        return fail("TRIANGULAR_TOKENS_MISMATCH", `tokens[${i}] does not match route mint`);
+      }
+    }
+  }
+  let oppCu = null;
+  try {
+    if (opportunity.computeUnits !== undefined && opportunity.computeUnits !== null) {
+      oppCu = big(opportunity.computeUnits, "opportunity.computeUnits", { min: 1n });
+    }
+  } catch (err) {
+    return fail("TRIANGULAR_CU_INVALID", errText(err, 120));
+  }
+  const sumLegCu = legs.every((l) => l.computeUnits !== null) ? legs.reduce((acc, l) => acc + l.computeUnits, 0n) : null;
+  if (oppCu !== null && oppCu > SOL_MAX_TX_COMPUTE_UNITS) {
+    return fail("CU_LIMIT_EXCEEDED", `computeUnits ${oppCu} > ${SOL_MAX_TX_COMPUTE_UNITS}`);
+  }
+  if (sumLegCu !== null && sumLegCu > SOL_MAX_TX_COMPUTE_UNITS) {
+    return fail("CU_LIMIT_EXCEEDED", `summed leg computeUnits ${sumLegCu} > ${SOL_MAX_TX_COMPUTE_UNITS}`);
+  }
+  const computeUnits = oppCu !== null && sumLegCu !== null ? maxBig(oppCu, sumLegCu) : (oppCu ?? sumLegCu ?? DEFAULT_TRIANGULAR_COMPUTE_UNIT_LIMIT);
+  if (computeUnits > SOL_MAX_TX_COMPUTE_UNITS) {
+    return fail("CU_LIMIT_EXCEEDED", `computeUnits ${computeUnits} > ${SOL_MAX_TX_COMPUTE_UNITS}`);
+  }
+  let head;
+  let lag;
+  try {
+    const rawHead = currentSlot !== null && currentSlot !== undefined ? currentSlot : opportunity.currentSlot;
+    if (rawHead === undefined || rawHead === null || rawHead === "") return fail("HEAD_SLOT_UNAVAILABLE", "currentSlot is required");
+    head = big(rawHead, "currentSlot", { min: 1n });
+    lag = big(maxSlotLag ?? DEFAULT_MAX_SLOT_LAG, "maxSlotLag", { min: 0n });
+  } catch (err) {
+    return fail("HEAD_SLOT_UNAVAILABLE", errText(err, 120));
+  }
+  // The newest slot any input of this plan was observed at: every later read / simulation must have reached it.
+  let minContextSlot = legs.reduce((acc, l) => maxBig(acc, l.slot), 0n);
+  if (opportunity.producer?.snapshotSlot !== undefined && opportunity.producer?.snapshotSlot !== null) {
+    let snapSlot;
+    try {
+      snapSlot = big(opportunity.producer.snapshotSlot, "snapshotSlot", { min: 1n });
+    } catch (err) {
+      return fail("TRIANGULAR_SLOT_INVALID", errText(err, 120));
+    }
+    const fSnap = checkSlotFreshness({ dataSlot: snapSlot, currentSlot: head, maxSlotLag: lag, label: "snapshotSlot" });
+    if (!fSnap.ok) return fail(fSnap.reason, fSnap.detail);
+    minContextSlot = maxBig(minContextSlot, snapSlot);
+  }
+  for (let i = 0; i < 3; i += 1) {
+    const fLeg = checkSlotFreshness({ dataSlot: legs[i].slot, currentSlot: head, maxSlotLag: lag, label: `leg[${i}].slot` });
+    if (!fLeg.ok) return fail(fLeg.reason, fLeg.detail);
+  }
+  return {
+    ok: true,
+    borrowLamports,
+    mintA,
+    mintB,
+    mints: expectedMints,
+    legs,
+    computeUnits,
+    currentSlot: head,
+    minContextSlot,
+    tokens: Array.isArray(opportunity.tokens) ? [...opportunity.tokens] : ["WSOL", legs[0].tokenOut, legs[1].tokenOut, "WSOL"],
+  };
+}
+
+function normalizeKlendWsolAccounts(klendWsol, payer) {
+  const accounts = klendWsol?.ok === true && klendWsol?.accounts ? klendWsol.accounts : klendWsol;
+  if (!accounts || typeof accounts !== "object") {
+    throw new LiveExecutionRefusal("EXECUTION_UNRESOLVED", klendWsol?.reason ?? "KLEND_WSOL_RESERVE_NOT_CONFIGURED");
+  }
+  const requiredFields = ["lendingMarket", "lendingMarketAuthority", "reserve", "reserveLiquiditySupply", "reserveLiquidityFeeReceiver"];
+  for (const field of requiredFields) {
+    const val = accounts[field];
+    if (isDriftOrDsol(val)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL in klend.${field}`);
+    if (typeof val !== "string" || !isValidPubkey(val)) {
+      throw new LiveExecutionRefusal("KLEND_WSOL_RESERVE_INVALID", `invalid klend.${field}`);
+    }
+  }
+  if (!ALLOWED_KLEND_MARKETS.has(accounts.lendingMarket)) {
+    throw new LiveExecutionRefusal("KLEND_MARKET_NOT_ALLOWLISTED", "klend lendingMarket is not allowlisted");
+  }
+  const reserveMint = accounts.reserveLiquidityMint ?? WSOL_MINT;
+  if (reserveMint !== WSOL_MINT) {
+    throw new LiveExecutionRefusal("PROFIT_FLOOR_UNCOMPUTABLE", "klend reserveLiquidityMint must be WSOL");
+  }
+  const wsolAta = getAssociatedTokenAddress({ owner: payer, mint: WSOL_MINT });
+  if (accounts.userLiquidity && accounts.userLiquidity !== wsolAta) {
+    throw new LiveExecutionRefusal("PROFIT_FLOOR_UNCOMPUTABLE", "klend userLiquidity must be payer's WSOL ATA");
+  }
+  return {
+    lendingMarket: accounts.lendingMarket,
+    lendingMarketAuthority: accounts.lendingMarketAuthority,
+    reserve: accounts.reserve,
+    reserveLiquidityMint: WSOL_MINT,
+    reserveLiquiditySupply: accounts.reserveLiquiditySupply,
+    reserveLiquidityFeeReceiver: accounts.reserveLiquidityFeeReceiver,
+    userLiquidity: wsolAta,
+    tokenProgram: accounts.tokenProgram ?? SPL_TOKEN_PROGRAM_ID,
+  };
+}
+
+const SPL_MINT_BYTES = 82;
+const MAX_TRIANGULAR_PAYER_RENT_LAMPORTS = 3n * TOKEN_ACCOUNT_RENT_EXEMPT_LAMPORTS;
+
+/**
+ * Pure pre-trade plan of the payer's WSOL / mintA / mintB token accounts for a 3-hop cycle (P1-2, P2-1, #729 round 3).
+ * `snapshots` = [wsolAta, ataA, ataB, mintAAccount, mintBAccount] read at `processed` pinned to the plan slot, and
+ * `confirmedSnapshots` = [wsolAta, ataA, ataB] read at `confirmed` (null = missing). Both are required.
+ *   - each intermediate mint must exist, be owned by the classic SPL Token program and be initialized (a Token-2022
+ *     mint, e.g. one charging a transfer fee, is refused: the route credits full minimum-outs and creates classic ATAs);
+ *   - a token account counts as existing (no create, rent 0) only when it is the payer's healthy classic account of
+ *     that mint at `confirmed` AND at `processed`: classic SPL program, right mint and owner, Initialized (never Frozen),
+ *     no delegate, no close authority. Confirmed state does not roll back, and with no close authority and no delegate
+ *     only the payer could close it, so the account exists on whichever fork the bundle lands;
+ *   - an account not initialized at `confirmed` is created by this plan (`create: true`) and its rent is charged:
+ *     `rent-exempt minimum - lamports already there` (the lower of the two reads), even when `processed` already shows
+ *     it (an unconfirmed fork may be dropped). A `processed` account it would reuse must still be healthy;
+ *   - any other state (a foreign / frozen / delegated / closable account, or one present at confirmed and gone at
+ *     processed) refuses.
+ * Returns `{ payer, mintA, mintB, contextSlot, confirmedContextSlot, accounts, rentPayableLamports }`; each account is
+ * `{ mint, address, exists, create, preLamports, rentPayableLamports }`.
+ */
+export function planTriangularPayerTokenAccounts({ payer, mintA, mintB, snapshots, confirmedSnapshots, contextSlot = null, confirmedContextSlot = null } = {}) {
+  if (!isValidPubkey(payer) || !isValidPubkey(mintA) || !isValidPubkey(mintB)) {
+    throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_INVALID", "payer / mints must be base58 public keys");
+  }
+  if (!Array.isArray(snapshots) || snapshots.length !== 5) {
+    throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_INVALID", "expected 5 account snapshots [wsolAta, ataA, ataB, mintA, mintB]");
+  }
+  if (!Array.isArray(confirmedSnapshots) || confirmedSnapshots.length !== 3) {
+    throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_INVALID", "expected 3 confirmed token-account snapshots [wsolAta, ataA, ataB]");
+  }
+  const mints = [WSOL_MINT, mintA, mintB];
+  for (const [i, mint] of [mintA, mintB].entries()) {
+    const m = snapshots[3 + i];
+    if (!m) throw new LiveExecutionRefusal("TRIANGULAR_MINT_ACCOUNT_MISSING", `mint ${mint.slice(0, 12)} not found on chain`);
+    if (m.owner !== SPL_TOKEN_PROGRAM_ID) {
+      throw new LiveExecutionRefusal("TRIANGULAR_MINT_NOT_CLASSIC_SPL", `mint ${mint.slice(0, 12)} is owned by ${String(m.owner).slice(0, 12)}, not SPL Token`);
+    }
+    if (m.data.length !== SPL_MINT_BYTES || m.data[45] !== 1) {
+      throw new LiveExecutionRefusal("TRIANGULAR_MINT_INVALID", `mint ${mint.slice(0, 12)} is not an initialized classic SPL mint`);
+    }
+  }
+  let rentPayableLamports = 0n;
+  const accounts = mints.map((mint, i) => {
+    const address = getAssociatedTokenAddress({ owner: payer, mint });
+    const processed = snapshots[i];
+    const confirmed = confirmedSnapshots[i];
+    const unexpected = (snap, at) => {
+      const defect = payerTokenAccountDefect(snap, { payer, mint });
+      if (defect) {
+        throw new LiveExecutionRefusal("PAYER_TOKEN_ACCOUNT_UNEXPECTED", `token account ${address.slice(0, 12)} at ${at}: ${defect} (not the payer's healthy classic SPL account)`);
+      }
+    };
+    if (!isUninitializedAccount(confirmed)) {
+      unexpected(confirmed, "confirmed");
+      if (isUninitializedAccount(processed)) {
+        throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_INCONSISTENT", `token account ${address.slice(0, 12)} exists at confirmed but not at processed`);
+      }
+      unexpected(processed, "processed");
+      return { mint, address, exists: true, create: false, preLamports: processed.lamports, rentPayableLamports: 0n };
+    }
+    if (!isUninitializedAccount(processed)) unexpected(processed, "processed");
+    const confirmedLamports = confirmed ? confirmed.lamports : 0n;
+    const preLamports = isUninitializedAccount(processed) && processed ? minBig(processed.lamports, confirmedLamports) : confirmedLamports;
+    const rent = tokenAccountRentShortfall(preLamports);
+    rentPayableLamports += rent;
+    return { mint, address, exists: false, create: true, preLamports, rentPayableLamports: rent };
+  });
+  const slotOrNull = (v, name) => (v === null || v === undefined ? null : big(v, name));
+  return {
+    payer,
+    mintA,
+    mintB,
+    contextSlot: slotOrNull(contextSlot, "contextSlot"),
+    confirmedContextSlot: slotOrNull(confirmedContextSlot, "confirmedContextSlot"),
+    accounts,
+    rentPayableLamports,
+  };
+}
+
+/**
+ * Reads the payer's three token accounts and the two intermediate mints at `processed`, pinned to `minContextSlot`
+ * (the plan slot: an answer from an older slot, or with no context slot, refuses — P1-3), and, in the same round trip,
+ * the three token accounts at `confirmed` (existence proof: a create is skipped only for an account that exists there).
+ * Returns `planTriangularPayerTokenAccounts(...)`.
+ */
+export async function readTriangularPayerTokenState({ rpc, payer, mintA, mintB, minContextSlot = null } = {}) {
+  if (!rpc || typeof rpc.getMultipleAccounts !== "function") {
+    throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_UNAVAILABLE", "rpc.getMultipleAccounts is required to read the payer token accounts");
+  }
+  const pin = minContextSlot === null || minContextSlot === undefined ? null : big(minContextSlot, "minContextSlot", { min: 1n, max: BigInt(Number.MAX_SAFE_INTEGER) });
+  const atas = [
+    getAssociatedTokenAddress({ owner: payer, mint: WSOL_MINT }),
+    getAssociatedTokenAddress({ owner: payer, mint: mintA }),
+    getAssociatedTokenAddress({ owner: payer, mint: mintB }),
+  ];
+  const keys = [...atas, mintA, mintB];
+  let res;
+  let resConfirmed;
+  try {
+    [res, resConfirmed] = await Promise.all([
+      rpc.getMultipleAccounts(keys, { encoding: "base64", commitment: "processed", ...(pin !== null ? { minContextSlot: Number(pin) } : {}) }),
+      rpc.getMultipleAccounts(atas, { encoding: "base64", commitment: "confirmed" }),
+    ]);
+  } catch (err) {
+    throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_READ_FAILED", errText(err, 160));
+  }
+  const values = res?.value;
+  if (!Array.isArray(values) || values.length !== keys.length) {
+    throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_READ_FAILED", "getMultipleAccounts returned a malformed value array");
+  }
+  const confirmedValues = resConfirmed?.value;
+  if (!Array.isArray(confirmedValues) || confirmedValues.length !== atas.length) {
+    throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_READ_FAILED", "confirmed getMultipleAccounts returned a malformed value array");
+  }
+  let contextSlot = null;
+  if (res?.context?.slot !== undefined && res?.context?.slot !== null) {
+    try {
+      contextSlot = big(res.context.slot, "context.slot");
+    } catch {
+      throw new LiveExecutionRefusal("PLAN_SLOT_UNVERIFIABLE", "getMultipleAccounts returned an invalid context.slot");
+    }
+  }
+  if (pin !== null) {
+    if (contextSlot === null) throw new LiveExecutionRefusal("PLAN_SLOT_UNVERIFIABLE", "getMultipleAccounts omitted context.slot");
+    if (contextSlot < pin) throw new LiveExecutionRefusal("PLAN_SLOT_NOT_REACHED", `token-account read at slot ${contextSlot} < plan slot ${pin}`);
+  }
+  let confirmedContextSlot = null;
+  try {
+    if (resConfirmed?.context?.slot !== undefined && resConfirmed?.context?.slot !== null) confirmedContextSlot = big(resConfirmed.context.slot, "context.slot");
+  } catch {
+    confirmedContextSlot = null;
+  }
+  let snapshots;
+  let confirmedSnapshots;
+  try {
+    snapshots = values.map((v, i) => decodeAccountSnapshot(v, `payerTokenState[${i}]`));
+    confirmedSnapshots = confirmedValues.map((v, i) => decodeAccountSnapshot(v, `payerTokenState.confirmed[${i}]`));
+  } catch (err) {
+    throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_READ_FAILED", errText(err, 160));
+  }
+  return planTriangularPayerTokenAccounts({ payer, mintA, mintB, snapshots, confirmedSnapshots, contextSlot, confirmedContextSlot });
+}
+
+/**
+ * RPC view for the live executor that pins the pre-state read and the simulation to a plan's minimum context slot
+ * (P1-3). While a pin is set, `getMultipleAccounts` and `simulateTransaction` carry `minContextSlot >= pin` and an
+ * answer from an older slot (or with no context slot) throws a `LiveExecutionRefusal`. `pinMinContextSlot(slot)`
+ * returns a release function that clears only its own pin. Every other method is the wrapped client's.
+ */
+export function createSlotPinnedRpc(rpc) {
+  let active = null; // { slot }
+  const withPin = (opts, pin) => {
+    const prior = opts?.minContextSlot;
+    const floor = typeof prior === "number" && Number.isSafeInteger(prior) && BigInt(prior) > pin ? BigInt(prior) : pin;
+    return { ...(opts ?? {}), minContextSlot: Number(floor) };
+  };
+  const check = (res, pin, code, what) => {
+    const raw = res?.context?.slot;
+    let slot = null;
+    try {
+      if (raw !== undefined && raw !== null) slot = big(raw, "context.slot");
+    } catch {
+      slot = null;
+    }
+    if (slot === null) throw new LiveExecutionRefusal("PLAN_SLOT_UNVERIFIABLE", `${what} returned no usable context.slot`);
+    if (slot < pin) throw new LiveExecutionRefusal(code, `${what} at slot ${slot} < plan slot ${pin}`);
+    return res;
+  };
+  return {
+    ...rpc,
+    pinMinContextSlot(slot) {
+      const token = { slot: big(slot, "minContextSlot", { min: 1n, max: BigInt(Number.MAX_SAFE_INTEGER) }) };
+      active = token;
+      return () => {
+        if (active === token) active = null;
+      };
+    },
+    pinnedMinContextSlot: () => (active ? active.slot : null),
+    async getMultipleAccounts(pubkeys, opts) {
+      const pin = active?.slot ?? null;
+      if (pin === null) return opts === undefined ? rpc.getMultipleAccounts(pubkeys) : rpc.getMultipleAccounts(pubkeys, opts);
+      const base = opts ?? { encoding: "base64", commitment: "processed" };
+      return check(await rpc.getMultipleAccounts(pubkeys, withPin(base, pin)), pin, "PRESTATE_SLOT_BEHIND_PLAN", "pre-state read");
+    },
+    async simulateTransaction(base64, opts) {
+      const pin = active?.slot ?? null;
+      if (pin === null) return rpc.simulateTransaction(base64, opts);
+      return check(await rpc.simulateTransaction(base64, withPin(opts, pin)), pin, "SIM_SLOT_BEHIND_PLAN", "simulation");
+    },
+  };
+}
+
+function estimateTriangularGrossBeforeTip(opportunity, txFeeLamports) {
+  if (opportunity?.grossProfitBeforeTipLamports !== undefined && opportunity?.grossProfitBeforeTipLamports !== null) {
+    return signedBig(opportunity.grossProfitBeforeTipLamports, "grossProfitBeforeTipLamports");
+  }
+  const ex = opportunity?.producer?.exact;
+  if (ex && ex.surplusLamports !== undefined && ex.surplusLamports !== null) {
+    return signedBig(ex.surplusLamports, "producer.exact.surplusLamports") - txFeeLamports;
+  }
+  if (opportunity?.netProfitLamports !== undefined && opportunity?.netProfitLamports !== null) {
+    const net = signedBig(opportunity.netProfitLamports, "netProfitLamports");
+    const priorTip = ex?.tipLamports !== undefined && ex?.tipLamports !== null ? big(ex.tipLamports, "producer.exact.tipLamports") : 0n;
+    return net + priorTip;
+  }
+  return null;
+}
+
+/**
+ * Real atomic 3-hop triangular KLend flash-loan instruction builder (`WSOL -> mintA -> mintB -> WSOL`).
+ *
+ * Fail-closed BEFORE any RPC/Jupiter call: closed 3-hop cycle, distinct pools, zero Drift / dSOL, exact BigInt borrow,
+ * fresh slots within `maxSlotLag`, CU <= 1,400,000, and mandatory dynamic KLend flash-fee read via `klendFlashFeeReader`.
+ * Builds 3 chained ExactIn swap legs (via `jupiterClient` with `checkJupiterV6SwapInstruction` byte-exact verification,
+ * or verified injected `legBuilders`), calibrates the Jito tip with `calibrateFlashArbTipLamports`, floors leg 3 on chain
+ * (R-219), wraps inside `kaminoFlashBorrowIx` ... `kaminoFlashRepayIx(borrowInstructionIndex)` + `jitoTipIx`, verifies
+ * Hard Line 5, `validateAtomicLayout`, `assertFlashArbProfitFloor`, and Solana v0 MTU wire size (<= 1,232 bytes).
+ *
+ * Mints come only from `TRIANGULAR_TOKEN_MINTS` and must be classic SPL mints on chain. `payerTokenState` (from
+ * `readTriangularPayerTokenState`, else read here through `rpc` pinned to the plan slot) says which of the payer's three
+ * token accounts exist: the rent the idempotent creates will debit is charged in the tip calibration and in the
+ * on-chain minimum-out. Jupiter legs may not reuse a pool across legs. The result carries `minContextSlot` and
+ * `payerTokenRentLamports` for the simulation guard.
+ */
+export async function buildTriangularFlashArbInstructions({
+  opportunity,
+  payer,
+  tipAccount,
+  rpc = null,
+  jupiterClient = null,
+  jupiter = null,
+  legBuilders = null,
+  klendWsol = null,
+  klendFlashFeeReader = null,
+  cfg = {},
+  recentBlockhash = null,
+  addressLookupTables = null,
+  payerTokenState = null,
+} = {}) {
+  if (isDriftOrDsol(payer)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL payer");
+  if (!isValidPubkey(payer)) throw new LiveExecutionRefusal("PAYER_INVALID", "payer must be a valid base58 public key");
+  if (isDriftOrDsol(tipAccount)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", "Drift / dSOL tipAccount");
+  if (!JITO_TIP_ACCOUNTS.includes(tipAccount)) {
+    throw new LiveExecutionRefusal("TIP_ACCOUNT_NOT_VERIFIED", "tipAccount is not a verified Jito tip account");
+  }
+  const klendAccounts = normalizeKlendWsolAccounts(klendWsol, payer);
+  const v = validateTriangularOpportunity(opportunity, {
+    currentSlot: cfg.currentSlot ?? opportunity?.currentSlot ?? null,
+    maxSlotLag: cfg.maxSlotLag ?? DEFAULT_MAX_SLOT_LAG,
+  });
+  if (!v.ok) throw new LiveExecutionRefusal(v.code, v.detail);
+
+  const jup = jupiterClient ?? jupiter;
+  const hasLegBuilders =
+    typeof legBuilders === "function" ||
+    (Array.isArray(legBuilders) && legBuilders.length === 3 && legBuilders.every((fn) => typeof fn === "function"));
+  const hasJupiter = Boolean(jup && typeof jup.quote === "function" && typeof jup.swapInstructions === "function");
+  if (!hasLegBuilders && !hasJupiter) {
+    throw new LiveExecutionRefusal("EXECUTION_UNRESOLVED", "SWAP_PROVIDER_NOT_CONFIGURED");
+  }
+  if (typeof klendFlashFeeReader !== "function") {
+    throw new LiveExecutionRefusal("KLEND_FEE_READER_REQUIRED", "snapshot-backed klendFlashFeeReader is required for 3-hop flash arb");
+  }
+
+  let cuLimit = v.computeUnits;
+  let cuPrice;
+  let slippageBps;
+  let minProfitLamports;
+  let maxTipLamports;
+  let maxTxBytes;
+  try {
+    if (cfg.computeUnitLimit !== undefined && cfg.computeUnitLimit !== null) {
+      const cfgCu = big(cfg.computeUnitLimit, "computeUnitLimit", { min: 1n });
+      if (cfgCu > SOLANA_MAX_COMPUTE_UNITS) {
+        throw new LiveExecutionRefusal("CU_LIMIT_EXCEEDED", `computeUnitLimit ${cfgCu} > ${SOLANA_MAX_COMPUTE_UNITS}`);
+      }
+      cuLimit = maxBig(cuLimit, cfgCu);
+    }
+    if (cuLimit > SOLANA_MAX_COMPUTE_UNITS) {
+      throw new LiveExecutionRefusal("CU_LIMIT_EXCEEDED", `computeUnitLimit ${cuLimit} > ${SOLANA_MAX_COMPUTE_UNITS}`);
+    }
+    cuPrice = big(cfg.microLamportsPerCu ?? 0n, "microLamportsPerCu");
+    slippageBps = big(cfg.slippageBps ?? opportunity.slippageBufferBp ?? DEFAULT_LIVE_SLIPPAGE_BPS, "slippageBps");
+    if (slippageBps > 5_000n) throw new RangeError("slippageBps above 5000 is refused");
+    minProfitLamports = big(cfg.minProfitLamports ?? 50_000n, "minProfitLamports", { min: 1n });
+    maxTipLamports = big(cfg.maxTipLamports ?? DEFAULT_FLASH_MAX_TIP_LAMPORTS, "maxTipLamports", {
+      min: DEFAULT_STATIC_MIN_TIP_LAMPORTS,
+    });
+    maxTxBytes = Number(big(cfg.maxTxBytes ?? SOLANA_MAX_TX_BYTES, "maxTxBytes", { min: 1n, max: BigInt(SOLANA_MAX_TX_BYTES) }));
+  } catch (err) {
+    if (err instanceof LiveExecutionRefusal) throw err;
+    throw new LiveExecutionRefusal("TRIANGULAR_CONFIG_INVALID", errText(err, 120));
+  }
+
+  // Static check on configured flashFeeBps BEFORE invoking the async reader or swap quotes.
+  const staticFeeCheck = verifyKlendFlashFeeBps({ flashFeeBps: cfg.flashFeeBps });
+  if (!staticFeeCheck.ok) throw new LiveExecutionRefusal("PROFIT_FLOOR_UNCOMPUTABLE", staticFeeCheck.reason);
+
+  // Dynamic snapshot-backed KLend flash fee read (fail closed on missing / stale / exceeded / disabled).
+  const liveFee = await klendFlashFeeReader({ rpc, reserve: klendAccounts.reserve });
+  const expectedFlashFeeBps = liveFee && typeof liveFee === "object" ? (liveFee.expectedFlashFeeBps ?? null) : null;
+  const onchainFlashLoanFeeSf =
+    liveFee && typeof liveFee === "object" ? (liveFee.flashLoanFeeSf ?? liveFee.onchainFlashLoanFeeSf ?? null) : null;
+  if (!liveFee || typeof liveFee !== "object" || onchainFlashLoanFeeSf === null) {
+    throw new LiveExecutionRefusal("KLEND_FEE_TELEMETRY_MISSING", "klendFlashFeeReader omitted flashLoanFeeSf");
+  }
+  const feeCheck = verifyKlendFlashFeeBps({
+    flashFeeBps: cfg.flashFeeBps,
+    expectedFlashFeeBps,
+    onchainFlashLoanFeeSf,
+  });
+  if (!feeCheck.ok) {
+    const code =
+      feeCheck.reason === "KLEND_FLASH_FEE_EXCEEDS_CONFIG" || feeCheck.reason === "KLEND_FLASH_LOAN_DISABLED"
+        ? feeCheck.reason
+        : "PROFIT_FLOOR_UNCOMPUTABLE";
+    throw new LiveExecutionRefusal(code, feeCheck.detail ?? feeCheck.reason);
+  }
+  const txFeeLamports = BASE_SIGNATURE_FEE_LAMPORTS + (cuLimit * cuPrice + 999_999n) / 1_000_000n;
+  const flashFeeLamports = (v.borrowLamports * feeCheck.configuredFlashFeeBps + 9_999n) / 10_000n;
+
+  // P1-2 / P2-1: which payer token accounts exist, and are both intermediate mints classic SPL? The rent the three
+  // idempotent creates will debit from the payer is a cost of this trade (never guessed: no state, no plan).
+  const tokenState =
+    payerTokenState ?? (await readTriangularPayerTokenState({ rpc, payer, mintA: v.mintA, mintB: v.mintB, minContextSlot: v.minContextSlot }));
+  if (
+    !tokenState ||
+    typeof tokenState !== "object" ||
+    tokenState.payer !== payer ||
+    tokenState.mintA !== v.mintA ||
+    tokenState.mintB !== v.mintB ||
+    typeof tokenState.rentPayableLamports !== "bigint" ||
+    tokenState.rentPayableLamports < 0n ||
+    tokenState.rentPayableLamports > MAX_TRIANGULAR_PAYER_RENT_LAMPORTS
+  ) {
+    throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_INVALID", "payer token-account state does not match this plan");
+  }
+  // #729 round 3: exactly the cycle's three classic ATAs, each with an explicit create decision and rent budget.
+  const expectedAtaMints = [WSOL_MINT, v.mintA, v.mintB];
+  if (
+    !Array.isArray(tokenState.accounts) ||
+    tokenState.accounts.length !== 3 ||
+    tokenState.accounts.some(
+      (a, i) =>
+        !a ||
+        a.mint !== expectedAtaMints[i] ||
+        a.address !== getAssociatedTokenAddress({ owner: payer, mint: expectedAtaMints[i] }) ||
+        typeof a.create !== "boolean" ||
+        typeof a.rentPayableLamports !== "bigint" ||
+        a.rentPayableLamports < 0n ||
+        (!a.create && a.rentPayableLamports !== 0n),
+    ) ||
+    tokenState.accounts.reduce((acc, a) => acc + a.rentPayableLamports, 0n) !== tokenState.rentPayableLamports
+  ) {
+    throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_INVALID", "payer token-account state must declare the cycle's three ATAs with create decisions");
+  }
+  if (typeof tokenState.contextSlot !== "bigint") {
+    throw new LiveExecutionRefusal("PLAN_SLOT_UNVERIFIABLE", "payer token-account state carries no context slot");
+  }
+  if (tokenState.contextSlot < v.minContextSlot) {
+    throw new LiveExecutionRefusal("PLAN_SLOT_NOT_REACHED", `token-account state at slot ${tokenState.contextSlot} < plan slot ${v.minContextSlot}`);
+  }
+  const payerRentLamports = tokenState.rentPayableLamports;
+
+  const calibrateTip = (grossBeforeTip) => {
+    if (cfg.fixedTipLamports !== undefined && cfg.fixedTipLamports !== null) {
+      const fixed = big(cfg.fixedTipLamports, "fixedTipLamports", { min: DEFAULT_STATIC_MIN_TIP_LAMPORTS });
+      if (fixed > maxTipLamports) throw new LiveExecutionRefusal("TIP_ABOVE_MAX_TIP_LAMPORTS", `${fixed} > ${maxTipLamports}`);
+      if (grossBeforeTip - fixed < minProfitLamports) {
+        throw new LiveExecutionRefusal("PROFIT_FLOOR_UNREACHABLE", `gross ${grossBeforeTip} - tip ${fixed} < minProfit ${minProfitLamports}`);
+      }
+      return {
+        ok: true,
+        tier: "FIXED",
+        tipLamports: fixed,
+        netProfitAfterTipLamports: grossBeforeTip - fixed,
+        grossProfitBeforeTipLamports: grossBeforeTip,
+        minNetProfitLamports: minProfitLamports,
+      };
+    }
+    const cal = calibrateFlashArbTipLamports({
+      grossProfitBeforeTipLamports: grossBeforeTip,
+      minNetProfitLamports: minProfitLamports,
+      tipFloorP50Lamports: cfg.tipFloorP50Lamports ?? DEFAULT_FLASH_TIP_P50_LAMPORTS,
+      tipFloorP75Lamports: cfg.tipFloorP75Lamports ?? DEFAULT_FLASH_TIP_P75_LAMPORTS,
+      tipFloorP95Lamports: cfg.tipFloorP95Lamports ?? DEFAULT_FLASH_TIP_P95_LAMPORTS,
+      targetShareBps: cfg.targetShareBps ?? cfg.targetTipShareBp ?? DEFAULT_FLASH_TARGET_TIP_SHARE_BPS,
+      maxTipLamports,
+    });
+    if (!cal.ok) throw new LiveExecutionRefusal("PROFIT_FLOOR_UNREACHABLE", cal.reason);
+    if (cal.tipLamports < DEFAULT_STATIC_MIN_TIP_LAMPORTS || cal.tipLamports > maxTipLamports) {
+      throw new LiveExecutionRefusal("TIP_OUT_OF_BOUNDS", `calibrated tip ${cal.tipLamports} out of bounds`);
+    }
+    if (grossBeforeTip - cal.tipLamports < minProfitLamports) {
+      throw new LiveExecutionRefusal("PROFIT_FLOOR_UNREACHABLE", "calibrated tip breaches minProfitLamports");
+    }
+    return cal;
+  };
+
+  const computeRequiredOut = (tip) => {
+    const floorRes = flashArbRequiredOut({
+      borrowLamports: v.borrowLamports,
+      flashFeeBps: cfg.flashFeeBps,
+      expectedFlashFeeBps,
+      onchainFlashLoanFeeSf,
+      tipLamports: tip,
+      computeUnitLimit: cuLimit,
+      microLamportsPerCu: cuPrice,
+      minProfitLamports,
+      payerRentLamports,
+    });
+    if (!floorRes.ok) {
+      const code =
+        floorRes.reason === "KLEND_FLASH_FEE_EXCEEDS_CONFIG" || floorRes.reason === "KLEND_FLASH_LOAN_DISABLED"
+          ? floorRes.reason
+          : "PROFIT_FLOOR_UNCOMPUTABLE";
+      throw new LiveExecutionRefusal(code, floorRes.detail ?? floorRes.reason);
+    }
+    return floorRes.lamports;
+  };
+
+  // P2-2: the validator's SAME_POOL_SELF_LOOP invariant, applied to the pools Jupiter actually routes through.
+  const quotedPoolLeg = new Map();
+  const cycleMints = new Set([WSOL_MINT, v.mintA, v.mintB]);
+  // #729 round 3: every routePlan step (not only the leg's ends) stays inside the cycle's allow-listed mints, and a pool
+  // is used once per leg as well as once per route.
+  const assertRoutePlanSteps = (routePlan, legIdx) => {
+    if (!Array.isArray(routePlan) || routePlan.length === 0) throw new LiveExecutionRefusal("QUOTE_MALFORMED", `leg[${legIdx}] routePlan missing`);
+    const own = new Set();
+    for (const [j, step] of routePlan.entries()) {
+      const info = step?.swapInfo;
+      for (const f of [info?.ammKey, info?.label, info?.inputMint, info?.outputMint]) {
+        if (isDriftOrDsol(f)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL in leg[${legIdx}] routePlan`);
+      }
+      for (const m of [info?.inputMint, info?.outputMint]) {
+        if (typeof m !== "string" || !m) throw new LiveExecutionRefusal("QUOTE_MALFORMED", `leg[${legIdx}] routePlan step ${j} has no mint`);
+        if (!TRIANGULAR_ALLOWED_MINTS.has(m) || !cycleMints.has(m)) {
+          throw new LiveExecutionRefusal("TRIANGULAR_MINT_NOT_ALLOWLISTED", `leg[${legIdx}] routePlan step ${j} touches mint ${m.slice(0, 12)} outside the cycle allowlist`);
+        }
+      }
+      const key = info?.ammKey;
+      if (typeof key !== "string" || !key) throw new LiveExecutionRefusal("QUOTE_MALFORMED", `leg[${legIdx}] routePlan step has no ammKey`);
+      if (own.has(key)) throw new LiveExecutionRefusal("SAME_POOL_SELF_LOOP", `leg[${legIdx}] reuses pool ${key.slice(0, 12)} within the leg`);
+      own.add(key);
+    }
+    return own;
+  };
+  const assertDistinctQuotedPools = (q, legIdx) => {
+    const own = assertRoutePlanSteps(q.quoteResponse.routePlan, legIdx);
+    for (const key of own) {
+      if (quotedPoolLeg.has(key)) {
+        throw new LiveExecutionRefusal("SAME_POOL_SELF_LOOP", `leg[${legIdx}] reuses pool ${key.slice(0, 12)} of leg[${quotedPoolLeg.get(key)}]`);
+      }
+    }
+    for (const key of own) quotedPoolLeg.set(key, legIdx);
+  };
+
+  const assertCleanQuote = (q, expInMint, expOutMint, expInAmt, legIdx) => {
+    if (!q || typeof q !== "object" || !q.quoteResponse) {
+      throw new LiveExecutionRefusal("QUOTE_MALFORMED", `leg[${legIdx}] quote missing`);
+    }
+    const qr = q.quoteResponse;
+    if (isDriftOrDsol(qr.inputMint) || isDriftOrDsol(qr.outputMint)) {
+      throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL mint in leg[${legIdx}] quote`);
+    }
+    if (qr.inputMint !== expInMint || qr.outputMint !== expOutMint) {
+      throw new LiveExecutionRefusal("QUOTE_MISMATCH", `leg[${legIdx}] mints do not match requested hop`);
+    }
+    if (big(q.inAmount, `leg[${legIdx}].inAmount`, { min: 1n }) !== expInAmt) {
+      throw new LiveExecutionRefusal("QUOTE_MISMATCH", `leg[${legIdx}] inAmount differs from chained amount`);
+    }
+    if (!Array.isArray(qr.routePlan) || qr.routePlan.length === 0) {
+      throw new LiveExecutionRefusal("QUOTE_MALFORMED", `leg[${legIdx}] routePlan missing`);
+    }
+    assertDistinctQuotedPools(q, legIdx);
+  };
+
+  const safeChainedMinOut = (q, legIdx) => {
+    const out = big(q.outAmount, `leg[${legIdx}].outAmount`, { min: 1n });
+    const slip = big(q.slippageBps ?? slippageBps, `leg[${legIdx}].slippageBps`);
+    const minFromSlip = (out * (10_000n - slip)) / 10_000n;
+    const minOut = q.minOutAmount !== undefined && q.minOutAmount !== null ? big(q.minOutAmount, `leg[${legIdx}].minOutAmount`, { min: 1n }) : minFromSlip;
+    const chained = minBig(minOut, minFromSlip);
+    if (chained < 1n) throw new LiveExecutionRefusal("TRIANGULAR_LEG_ZERO_OUTPUT", `leg[${legIdx}] chained minOut < 1`);
+    return chained;
+  };
+
+  // #729 round 3: a swap provider's setup may only be the payer's idempotent classic-ATA create for one of the cycle's
+  // three mints (its token accounts pass the same allowlist). It is checked, then dropped: the plan's own creates —
+  // emitted only for accounts not proven to exist — are the only ones signed, so no unbudgeted rent is ever paid.
+  const ownAtaCreates = new Map(
+    [WSOL_MINT, v.mintA, v.mintB].map((mint) => {
+      const ix = createAtaIdempotentIx({ payer, mint });
+      return [instructionIdentity(ix), mint];
+    }),
+  );
+  const assertSetupInstruction = (ix, legIdx) => {
+    if (ix.programId !== ASSOCIATED_TOKEN_PROGRAM_ID) {
+      throw new LiveExecutionRefusal("UNEXPECTED_SETUP_INSTRUCTION", `leg[${legIdx}] setup may only create payer ATAs`);
+    }
+    if (ownAtaCreates.has(instructionIdentity(ix))) return;
+    const mint = ix.keys[3]?.pubkey;
+    const tokenProgram = ix.keys[5]?.pubkey;
+    if (isDriftOrDsol(mint)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL mint in leg[${legIdx}] setup`);
+    if (typeof mint === "string" && (!TRIANGULAR_ALLOWED_MINTS.has(mint) || !cycleMints.has(mint))) {
+      throw new LiveExecutionRefusal("TRIANGULAR_MINT_NOT_ALLOWLISTED", `leg[${legIdx}] setup creates an account for mint ${mint.slice(0, 12)} outside the cycle allowlist`);
+    }
+    if (tokenProgram !== undefined && tokenProgram !== SPL_TOKEN_PROGRAM_ID) {
+      throw new LiveExecutionRefusal("TOKEN_PROGRAM_UNEXPECTED", `leg[${legIdx}] setup uses token program ${String(tokenProgram).slice(0, 12)}`);
+    }
+    throw new LiveExecutionRefusal("UNEXPECTED_SETUP_INSTRUCTION", `leg[${legIdx}] setup is not the payer's idempotent ATA create for a cycle mint`);
+  };
+
+  let tipCalibration;
+  let tipLamports;
+  let requiredOutLamports;
+  const middleSwapIxs = [];
+  const collectedAltKeys = [];
+  const legDetails = [];
+
+  if (hasLegBuilders) {
+    const builders = typeof legBuilders === "function" ? [legBuilders, legBuilders, legBuilders] : legBuilders;
+    const estGross = estimateTriangularGrossBeforeTip(opportunity, txFeeLamports);
+    if (estGross === null) throw new LiveExecutionRefusal("PROFIT_FLOOR_UNCOMPUTABLE", "triangular opportunity missing profit estimate");
+    tipCalibration = calibrateTip(estGross - payerRentLamports);
+    tipLamports = tipCalibration.tipLamports;
+    requiredOutLamports = computeRequiredOut(tipLamports);
+    let chainedIn = v.borrowLamports;
+    for (let i = 0; i < 3; i += 1) {
+      const leg = v.legs[i];
+      const built = await builders[i]({
+        leg,
+        index: i,
+        inputMint: leg.inputMint,
+        outputMint: leg.outputMint,
+        amountIn: chainedIn,
+        slippageBps,
+        payer,
+        ...(i === 2 ? { requiredOutLamports } : {}),
+      });
+      if (!built || typeof built !== "object" || !built.swapInstruction) {
+        throw new LiveExecutionRefusal("SWAP_INSTRUCTION_REJECTED", `legBuilder[${i}] omitted swapInstruction`);
+      }
+      const cleanup = Array.isArray(built.cleanupInstructions) ? built.cleanupInstructions : built.cleanupInstruction ? [built.cleanupInstruction] : [];
+      if (cleanup.length > 0) throw new LiveExecutionRefusal("UNEXPECTED_CLEANUP_INSTRUCTION", `leg[${i}] returned unexpected cleanup instructions`);
+      const swapIx = normalizeInstruction(built.swapInstruction, `triangular.leg[${i}].swap`);
+      if (!SWAP_PROGRAM_IDS.has(swapIx.programId)) {
+        throw new LiveExecutionRefusal("SWAP_INSTRUCTION_REJECTED", `leg[${i}] programId not allowlisted`);
+      }
+      if (swapIx.programId === JUPITER_V6_PROGRAM_ID) {
+        if (!built.quoteResponse) throw new LiveExecutionRefusal("SWAP_INSTRUCTION_REJECTED", `leg[${i}] Jupiter swap requires quoteResponse`);
+        const check = checkJupiterV6SwapInstruction(instructionToJson(swapIx), built.quoteResponse, built.slippageBps ?? slippageBps, {
+          requireAllLegs: true,
+          requireSingleLeg: false,
+        });
+        if (!check.ok) {
+          throw new LiveExecutionRefusal(check.reason === "BLOCKED_PROTOCOL_DRIFT" ? "BLOCKED_PROTOCOL_DRIFT" : "SWAP_INSTRUCTION_REJECTED", check.code);
+        }
+        if (check.payloadGuard !== "BYTE_EXACT") {
+          throw new LiveExecutionRefusal("SWAP_INSTRUCTION_REJECTED", `leg[${i}] Jupiter swap must be byte-exact route`);
+        }
+      }
+      for (const sIx of Array.isArray(built.setupInstructions) ? built.setupInstructions : []) {
+        assertSetupInstruction(normalizeInstruction(sIx, `triangular.leg[${i}].setup`), i);
+      }
+      if (swapIx.programId === JUPITER_V6_PROGRAM_ID) assertRoutePlanSteps(built.quoteResponse?.routePlan, i);
+      for (const altKey of Array.isArray(built.addressLookupTableAddresses) ? built.addressLookupTableAddresses : []) {
+        if (isDriftOrDsol(altKey)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL ALT in leg[${i}]`);
+        collectedAltKeys.push(altKey);
+      }
+      middleSwapIxs.push(swapIx);
+      const outAmt = built.outAmount !== undefined && built.outAmount !== null ? big(built.outAmount, `leg[${i}].outAmount`, { min: 1n }) : null;
+      const minOutAmt = built.minOutAmount !== undefined && built.minOutAmount !== null ? big(built.minOutAmount, `leg[${i}].minOutAmount`, { min: 1n }) : outAmt;
+      legDetails.push({
+        hop: i + 1,
+        inputMint: leg.inputMint,
+        outputMint: leg.outputMint,
+        venue: leg.venue,
+        pool: leg.pool,
+        amountIn: chainedIn,
+        outAmount: outAmt,
+        minOutAmount: minOutAmt,
+      });
+      if (i < 2) {
+        if (!minOutAmt || minOutAmt < 1n) throw new LiveExecutionRefusal("TRIANGULAR_LEG_ZERO_OUTPUT", `leg[${i}] minOutAmount missing`);
+        chainedIn = minOutAmt;
+      }
+    }
+  } else {
+    const dexOf = (leg) => {
+      const label = TRIANGULAR_JUPITER_DEX_LABELS[leg.venue];
+      return label ? { dexes: label } : {};
+    };
+    // 3 chained ExactIn Jupiter v6 legs: WSOL -> mintA -> mintB -> WSOL
+    const q1 = await jup.quote({
+      inputMint: WSOL_MINT,
+      outputMint: v.mintA,
+      amount: v.borrowLamports,
+      slippageBps,
+      ...dexOf(v.legs[0]),
+      maxAccounts: 20,
+    });
+    assertCleanQuote(q1, WSOL_MINT, v.mintA, v.borrowLamports, 0);
+    const leg1Chained = safeChainedMinOut(q1, 0);
+
+    const q2 = await jup.quote({
+      inputMint: v.mintA,
+      outputMint: v.mintB,
+      amount: leg1Chained,
+      slippageBps,
+      ...dexOf(v.legs[1]),
+      maxAccounts: 20,
+    });
+    assertCleanQuote(q2, v.mintA, v.mintB, leg1Chained, 1);
+    const leg2Chained = safeChainedMinOut(q2, 1);
+
+    const q3Raw = await jup.quote({
+      inputMint: v.mintB,
+      outputMint: WSOL_MINT,
+      amount: leg2Chained,
+      slippageBps,
+      ...dexOf(v.legs[2]),
+      maxAccounts: 20,
+    });
+    assertCleanQuote(q3Raw, v.mintB, WSOL_MINT, leg2Chained, 2);
+
+    const liveGrossBeforeTip = q3Raw.outAmount - v.borrowLamports - flashFeeLamports - txFeeLamports - payerRentLamports;
+    tipCalibration = calibrateTip(liveGrossBeforeTip);
+    tipLamports = tipCalibration.tipLamports;
+    requiredOutLamports = computeRequiredOut(tipLamports);
+    const q3 = flooredQuote(q3Raw, requiredOutLamports);
+
+    // Every leg uses `useSharedAccounts: false` so `checkJupiterV6SwapInstruction` proves byte-exact amounts on all 3 legs.
+    const legQuotes = [q1, q2, q3];
+    // The three quotes are final here, so the three /swap-instructions calls go out together (one round trip of
+    // latency instead of three). Each response is still verified leg by leg below; any failure refuses the plan.
+    const builtLegs = await Promise.all(
+      legQuotes.map((quote) => jup.swapInstructions({ quote, userPublicKey: payer, wrapAndUnwrapSol: false, useSharedAccounts: false })),
+    );
+    for (let i = 0; i < 3; i += 1) {
+      const ixObj = builtLegs[i];
+      const q = legQuotes[i];
+      if (!ixObj || typeof ixObj !== "object" || !ixObj.swapInstruction) {
+        throw new LiveExecutionRefusal("SWAP_INSTRUCTION_REJECTED", `leg[${i}] missing swapInstruction`);
+      }
+      const cleanup = Array.isArray(ixObj.cleanupInstructions)
+        ? ixObj.cleanupInstructions
+        : ixObj.cleanupInstruction
+          ? [ixObj.cleanupInstruction]
+          : [];
+      if (cleanup.length > 0) {
+        throw new LiveExecutionRefusal("UNEXPECTED_CLEANUP_INSTRUCTION", `leg[${i}] returned cleanup instruction with wrapAndUnwrapSol=false`);
+      }
+      const swapIx = normalizeInstruction(ixObj.swapInstruction, `triangular.jupiter.leg[${i}].swap`);
+      const check = checkJupiterV6SwapInstruction(instructionToJson(swapIx), q.quoteResponse, q.slippageBps, {
+        requireAllLegs: true,
+        requireSingleLeg: false,
+      });
+      if (!check.ok) {
+        throw new LiveExecutionRefusal(check.reason === "BLOCKED_PROTOCOL_DRIFT" ? "BLOCKED_PROTOCOL_DRIFT" : "SWAP_INSTRUCTION_REJECTED", check.code);
+      }
+      if (check.payloadGuard !== "BYTE_EXACT") {
+        throw new LiveExecutionRefusal("SWAP_INSTRUCTION_REJECTED", `leg[${i}] Jupiter swap must use byte-exact global:route`);
+      }
+      // Pin global:route authority, source ATA, destination ATA, optional dest, and destination mint to the exact hop.
+      const expSrcAta = getAssociatedTokenAddress({ owner: payer, mint: v.legs[i].inputMint });
+      const expDstAta = getAssociatedTokenAddress({ owner: payer, mint: v.legs[i].outputMint });
+      const sk = swapIx.keys;
+      if (
+        sk.length < 9 ||
+        sk[1].pubkey !== payer ||
+        sk[2].pubkey !== expSrcAta ||
+        sk[3].pubkey !== expDstAta ||
+        (sk[4].pubkey !== JUPITER_V6_PROGRAM_ID && sk[4].pubkey !== expDstAta) ||
+        sk[5].pubkey !== v.legs[i].outputMint
+      ) {
+        throw new LiveExecutionRefusal("SWAP_INSTRUCTION_REJECTED", `leg[${i}] Jupiter route accounts do not match expected hop ATAs/mint`);
+      }
+      for (const sIx of Array.isArray(ixObj.setupInstructions) ? ixObj.setupInstructions : []) {
+        assertSetupInstruction(normalizeInstruction(sIx, `triangular.jupiter.leg[${i}].setup`), i);
+      }
+      for (const altKey of Array.isArray(ixObj.addressLookupTableAddresses) ? ixObj.addressLookupTableAddresses : []) {
+        if (isDriftOrDsol(altKey)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL ALT in leg[${i}]`);
+        collectedAltKeys.push(altKey);
+      }
+      middleSwapIxs.push(swapIx);
+      legDetails.push({
+        hop: i + 1,
+        inputMint: v.legs[i].inputMint,
+        outputMint: v.legs[i].outputMint,
+        venue: v.legs[i].venue,
+        pool: v.legs[i].pool,
+        amountIn: q.inAmount,
+        outAmount: q.outAmount,
+        minOutAmount: q.minOutAmount,
+        slippageBps: q.slippageBps,
+      });
+    }
+  }
+
+  // #729 round 3: create only the accounts not proven to exist at `confirmed`; each one's rent is already in the floor.
+  const setup = tokenState.accounts.filter((a) => a.create).map((a) => createAtaIdempotentIx({ payer, mint: a.mint }));
+  const instructions = composeFlashArbInstructions({
+    payer,
+    computeUnitLimit: cuLimit,
+    computeUnitPriceMicroLamports: cuPrice,
+    flashProvider: "klend",
+    borrowLamports: v.borrowLamports,
+    klend: klendAccounts,
+    setupInstructions: setup,
+    middleInstructions: middleSwapIxs,
+    tip: { account: tipAccount, lamports: tipLamports },
+  });
+
+  // Resolve and validate Address Lookup Tables (Drift & dSOL refused on ALT key AND every address entry).
+  let resolvedAlts;
+  if (Array.isArray(addressLookupTables)) {
+    resolvedAlts = addressLookupTables.map((t, i) => {
+      if (!t || typeof t.key !== "string" || !Array.isArray(t.addresses)) {
+        throw new LiveExecutionRefusal("ALT_KEY_INVALID", `addressLookupTables[${i}] malformed`);
+      }
+      if (isDriftOrDsol(t.key) || t.addresses.some((a) => isDriftOrDsol(a))) {
+        throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL in addressLookupTables[${i}]`);
+      }
+      if (!isValidPubkey(t.key) || !t.addresses.every((a) => typeof a === "string" && isValidPubkey(a))) {
+        throw new LiveExecutionRefusal("ALT_KEY_INVALID", `invalid pubkey in addressLookupTables[${i}]`);
+      }
+      return { key: t.key, addresses: [...t.addresses] };
+    });
+  } else if (collectedAltKeys.length > 0) {
+    if (!rpc || typeof rpc.getMultipleAccounts !== "function") {
+      throw new LiveExecutionRefusal("ALT_FETCH_MALFORMED", "rpc.getMultipleAccounts required to fetch lookup tables");
+    }
+    resolvedAlts = await fetchLookupTables(rpc, collectedAltKeys, { strictDsol: true });
+  } else {
+    resolvedAlts = [];
+  }
+
+  const labels = [opportunity.kind, "klend", ...v.legs.map((l) => l.venue), ...v.tokens].filter(Boolean);
+  assertNoDrift({ instructions, addressLookupTables: resolvedAlts, labels });
+  const layoutAnalysis = validateAtomicLayout(instructions, {
+    payer,
+    kind: "flash_arb",
+    expectedTip: { account: tipAccount, lamports: tipLamports },
+    ...(cfg.maxPriorityFeeLamports !== undefined ? { maxPriorityFeeLamports: cfg.maxPriorityFeeLamports } : {}),
+  });
+  if (layoutAnalysis.flashProvider !== "klend" || layoutAnalysis.borrowLamports !== v.borrowLamports) {
+    throw new LiveExecutionRefusal("FLASH_SEQUENCE_INVALID", "KLend flash layout verification mismatch");
+  }
+  if (layoutAnalysis.swapIndexes.length < 3) {
+    throw new LiveExecutionRefusal("TRIANGULAR_ROUTE_INVALID", `expected >= 3 swap instructions, got ${layoutAnalysis.swapIndexes.length}`);
+  }
+  const profitFloor = assertFlashArbProfitFloor(instructions, {
+    payer,
+    requiredOutLamports,
+    flashFeeBps: cfg.flashFeeBps,
+    expectedFlashFeeBps,
+    onchainFlashLoanFeeSf,
+  });
+
+  // Enforce Solana v0 wire size budget (<= 1,232 bytes with ALTs) BEFORE returning.
+  const measureBlockhash = recentBlockhash && isValidPubkey(recentBlockhash) ? recentBlockhash : WSOL_MINT;
+  const compiled = compileV0Message({ payer, instructions, recentBlockhash: measureBlockhash, addressLookupTables: resolvedAlts });
+  const msgBytes = serializeV0Message(compiled);
+  const serializedBytes = 1 + SIGNATURE_BYTES + msgBytes.length;
+  if (serializedBytes > maxTxBytes) {
+    throw new LiveExecutionRefusal("TX_TOO_LARGE", `3-hop v0 transaction is ${serializedBytes} bytes (> ${maxTxBytes})`);
+  }
+
+  const borrowInstructionIndex = 2 + setup.length;
+  const repayInstructionIndex = instructions.length - 2;
+  return {
+    instructions,
+    addressLookupTables: resolvedAlts,
+    expectedTip: { account: tipAccount, lamports: tipLamports },
+    labels,
+    borrowLamports: v.borrowLamports,
+    requiredOutLamports,
+    tipLamports,
+    tipCalibration,
+    computeUnitLimit: cuLimit,
+    serializedBytes,
+    borrowInstructionIndex,
+    repayInstructionIndex,
+    minContextSlot: v.minContextSlot,
+    payerTokenRentLamports: payerRentLamports,
+    payerTokenAccounts: tokenState.accounts,
+    mints: v.mints,
+    profitFloor,
+    legs: legDetails,
+  };
+}
+
 /**
  * Turns one executable candidate into `{ ok, build(ctx) -> { instructions, addressLookupTables, expectedTip } }` or
- * `{ ok: false, reason }`. Sources, in order: an upstream `candidate.execution` block, then the Jupiter LST route.
+ * `{ ok: false, reason }`. Sources, in order: 3-hop triangular KLend flash arb (when `SOL_JITO_LIVE_TRIANGULAR=1`),
+ * an upstream `candidate.execution` block, then the Jupiter LST route.
  */
 export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol = null, cfg = {} } = {}) {
   const id = candidateId(candidate);
   if (!id) return { ok: false, reason: "CANDIDATE_ID_MISSING" };
-  for (const v of [candidate?.protocol, candidate?.dexVenue, candidate?.swapVenue, candidate?.flashProvider, candidate?.programId]) {
-    if (isBlockedProtocol(v)) return { ok: false, reason: "BLOCKED_PROTOCOL_DRIFT" };
+  for (const v of [
+    candidate?.protocol,
+    candidate?.dexVenue,
+    candidate?.swapVenue,
+    candidate?.flashProvider,
+    candidate?.programId,
+    candidate?.lstSymbol,
+    candidate?.lstMint,
+  ]) {
+    if (isDriftOrDsol(v)) return { ok: false, reason: "BLOCKED_PROTOCOL_DRIFT" };
   }
+
+  // W68: Real atomic 3-hop triangular KLend flash-loan execution (strictly gated by SOL_JITO_LIVE_TRIANGULAR=1).
+  if (candidate?.kind === TRIANGULAR_KIND) {
+    if (cfg.liveTriangularEnabled !== true) return { ok: false, reason: "TRIANGULAR_LIVE_DISABLED" };
+    const v = validateTriangularOpportunity(candidate, {
+      currentSlot: cfg.currentSlot ?? candidate?.currentSlot ?? null,
+      maxSlotLag: cfg.maxSlotLag ?? DEFAULT_MAX_SLOT_LAG,
+    });
+    if (!v.ok) return { ok: false, reason: v.code, ...(v.detail ? { detail: v.detail } : {}) };
+    const hasLegBuilders =
+      typeof cfg.triangularLegBuilders === "function" ||
+      (Array.isArray(cfg.triangularLegBuilders) &&
+        cfg.triangularLegBuilders.length === 3 &&
+        cfg.triangularLegBuilders.every((fn) => typeof fn === "function"));
+    if (!jupiter && !hasLegBuilders) return { ok: false, reason: "EXECUTION_UNRESOLVED: SWAP_PROVIDER_NOT_CONFIGURED" };
+    if (!klendWsol?.ok) return { ok: false, reason: `EXECUTION_UNRESOLVED: ${klendWsol?.reason ?? "KLEND_WSOL_RESERVE_NOT_CONFIGURED"}` };
+    if (typeof cfg.klendFlashFeeReader !== "function") {
+      return { ok: false, reason: "KLEND_FEE_READER_REQUIRED" };
+    }
+    const cuLimit = v.computeUnits;
+    const cuPrice = big(cfg.microLamportsPerCu ?? 0n, "microLamportsPerCu");
+    const txFeeLamports = BASE_SIGNATURE_FEE_LAMPORTS + (cuLimit * cuPrice + 999_999n) / 1_000_000n;
+    const maxTipCap = big(cfg.maxTipLamports ?? DEFAULT_FLASH_MAX_TIP_LAMPORTS, "maxTipLamports", {
+      min: DEFAULT_STATIC_MIN_TIP_LAMPORTS,
+    });
+    let estGross;
+    try {
+      estGross = estimateTriangularGrossBeforeTip(candidate, txFeeLamports);
+    } catch (err) {
+      return { ok: false, reason: `PROFIT_FLOOR_UNCOMPUTABLE: ${errText(err, 80)}` };
+    }
+    if (estGross === null) return { ok: false, reason: "TIP_NOT_CALIBRATED" };
+    const tipCalibration = calibrateFlashArbTipLamports({
+      grossProfitBeforeTipLamports: estGross,
+      minNetProfitLamports: cfg.minProfitLamports ?? 50_000n,
+      tipFloorP50Lamports: cfg.tipFloorP50Lamports ?? DEFAULT_FLASH_TIP_P50_LAMPORTS,
+      tipFloorP75Lamports: cfg.tipFloorP75Lamports ?? DEFAULT_FLASH_TIP_P75_LAMPORTS,
+      tipFloorP95Lamports: cfg.tipFloorP95Lamports ?? DEFAULT_FLASH_TIP_P95_LAMPORTS,
+      targetShareBps: cfg.targetShareBps ?? cfg.targetTipShareBp ?? DEFAULT_FLASH_TARGET_TIP_SHARE_BPS,
+      maxTipLamports: maxTipCap,
+    });
+    if (!tipCalibration.ok) return { ok: false, reason: tipCalibration.reason };
+    const tipLamports = tipCalibration.tipLamports;
+    const probe = flashArbRequiredOut({
+      borrowLamports: v.borrowLamports,
+      flashFeeBps: cfg.flashFeeBps,
+      expectedFlashFeeBps: candidate?.expectedFlashFeeBps ?? cfg.expectedFlashFeeBps ?? null,
+      onchainFlashLoanFeeSf: candidate?.kaminoReserve?.flashLoanFeeSf ?? cfg.onchainFlashLoanFeeSf ?? null,
+      tipLamports,
+      computeUnitLimit: cuLimit,
+      microLamportsPerCu: cuPrice,
+      minProfitLamports: cfg.minProfitLamports ?? 50_000n,
+    });
+    if (!probe.ok) return { ok: false, reason: probe.reason };
+    return {
+      ok: true,
+      source: hasLegBuilders ? "direct_triangular_flash_arb" : "jupiter_triangular_flash_arb",
+      intentKey: makeIntentKey("sol_jito_bot", candidate.kind, id),
+      tipLamports,
+      txFeeLamports,
+      tipCalibration,
+      minContextSlot: v.minContextSlot,
+      /** Reads which payer token accounts exist (pinned to the plan slot) so the gas check and the floor carry the rent. */
+      async prepare({ payer }) {
+        return readTriangularPayerTokenState({ rpc, payer, mintA: v.mintA, mintB: v.mintB, minContextSlot: v.minContextSlot });
+      },
+      async build({ payer, tipAccount, recentBlockhash, payerTokenState = null }) {
+        return buildTriangularFlashArbInstructions({
+          opportunity: candidate,
+          payer,
+          tipAccount,
+          recentBlockhash,
+          payerTokenState,
+          rpc,
+          jupiterClient: jupiter,
+          legBuilders: cfg.triangularLegBuilders ?? null,
+          klendWsol,
+          klendFlashFeeReader: cfg.klendFlashFeeReader,
+          cfg: {
+            ...cfg,
+            computeUnitLimit: cuLimit,
+            // Never exceed the tip budget already verified against the operator gas floor in executor.submit().
+            maxTipLamports: minBig(maxTipCap, tipLamports),
+          },
+        });
+      },
+    };
+  }
+
   const cuLimit = big(candidate?.execution?.computeUnitLimit ?? cfg.computeUnitLimit ?? DEFAULT_LIVE_COMPUTE_UNIT_LIMIT, "computeUnitLimit", { min: 1n });
   const cuPrice = big(cfg.microLamportsPerCu ?? 0n, "microLamportsPerCu");
   const txFeeLamports = BASE_SIGNATURE_FEE_LAMPORTS + (cuLimit * cuPrice + 999_999n) / 1_000_000n;
@@ -1442,6 +2905,25 @@ export function armedBlockEngineUrls(env) {
   });
 }
 
+/** `plan.prepare()` refusals that mean the RPC itself is failing or lagging (they stop the cycle, not just one candidate). */
+const PLAN_PREPARE_RPC_CODES = Object.freeze(
+  new Set(["PAYER_TOKEN_STATE_READ_FAILED", "PAYER_TOKEN_STATE_UNAVAILABLE", "PLAN_SLOT_NOT_REACHED", "PLAN_SLOT_UNVERIFIABLE"]),
+);
+
+/**
+ * Total order for live candidates: exact bigint `netProfitLamports` descending, then id ascending. A candidate without a
+ * valid bigint net profit sorts after every candidate that has one (it can never outrank a priced opportunity).
+ */
+export function compareLiveCandidates(a, b) {
+  const na = typeof a?.netProfitLamports === "bigint" ? a.netProfitLamports : null;
+  const nb = typeof b?.netProfitLamports === "bigint" ? b.netProfitLamports : null;
+  if ((na === null) !== (nb === null)) return na === null ? 1 : -1;
+  if (na !== null && na !== nb) return nb > na ? 1 : -1;
+  const ia = candidateId(a);
+  const ib = candidateId(b);
+  return ia < ib ? -1 : ia > ib ? 1 : 0;
+}
+
 /**
  * Builds the armed runtime or throws `LiveExecutionRefusal("ARMED_PREFLIGHT_REFUSED")` with `.problems`. Order: URLs ->
  * key -> signer lock -> clients -> journal -> network preflight. Every failure after the lock releases it.
@@ -1461,9 +2943,17 @@ export async function createSolLiveRuntime({
   requireContextSlot = true,
   settlementReader = null,
   klendFlashFeeReader = null,
+  triangularLegBuilders = null,
   fsImpl = fs,
 } = {}) {
   const problems = [];
+  let liveTriangularFlag = false;
+  try {
+    liveTriangularFlag = readLiveTriangularFlag(env);
+  } catch (err) {
+    problems.push(`SOL_LIVE_TRIANGULAR_INVALID (${errText(err, 120)})`);
+  }
+  const liveTriangularEnabled = env?.[SOL_ARMED_KEY] === "1" && liveTriangularFlag;
   let rpcUrls = [];
   let beUrls = [];
   try {
@@ -1616,11 +3106,13 @@ export async function createSolLiveRuntime({
       }
     }
 
+    // P1-3: the executor reads pre-state and simulates through a view that can be pinned to a plan's slot.
+    const executorRpc = createSlotPinnedRpc(rpc);
     const executor = createLiveBundleExecutor({
       armed: true,
       signer,
       signerLock: lock,
-      rpc,
+      rpc: executorRpc,
       blockEngine,
       journal,
       haltPaths: halts,
@@ -1669,6 +3161,7 @@ export async function createSolLiveRuntime({
 
     return {
       schema: SOL_LIVE_SCHEMA,
+      liveTriangularEnabled,
       signer,
       lock,
       rpc,
@@ -1686,16 +3179,33 @@ export async function createSolLiveRuntime({
         return this;
       },
       /** One live cycle: lookup-first reconcile of pending entries, then submit best executable candidates, then reconcile. */
-      async runCycle({ candidates = [], jitoConfig = {} } = {}) {
+      async runCycle({ candidates = [], triangularCandidates = [], jitoConfig = {} } = {}) {
         scheduleUnsettledJournalEntries();
         if (journal.pending().length) await executor.reconcile();
         const results = [];
-        const ranked = [...candidates]
-          .filter((c) => c?.executable === true)
-          .sort((a, b) => (b.netProfitLamports > a.netProfitLamports ? 1 : b.netProfitLamports < a.netProfitLamports ? -1 : 0));
+        const combined = [...(Array.isArray(candidates) ? candidates : [])];
+        if (liveTriangularEnabled && Array.isArray(triangularCandidates) && triangularCandidates.length) {
+          const seenIds = new Set(combined.map((c) => candidateId(c)).filter(Boolean));
+          for (const tri of triangularCandidates) {
+            const tid = candidateId(tri);
+            if (!tid || seenIds.has(tid)) continue;
+            seenIds.add(tid);
+            combined.push(tri);
+          }
+        }
+        const ranked = combined
+          .filter((c) => {
+            if (c?.kind === TRIANGULAR_KIND) {
+              if (!liveTriangularEnabled) return c?.executable === true; // falls through to resolveSolExecution -> TRIANGULAR_LIVE_DISABLED
+              return typeof c?.netProfitLamports === "bigint" && c.netProfitLamports > 0n;
+            }
+            return c?.executable === true;
+          })
+          .sort(compareLiveCandidates);
         let submitted = 0;
         for (const cand of ranked) {
           if (submitted >= maxPerCycle) break;
+          const isTriangular = cand?.kind === TRIANGULAR_KIND;
           const plan = resolveSolExecution(cand, {
             rpc,
             jupiter,
@@ -1712,33 +3222,97 @@ export async function createSolLiveRuntime({
               maxTipLamports: jitoConfig.maxTipLamports ?? maxTipLamports,
               recalibrateTip: jitoConfig.recalibrateTip === true,
               klendFlashFeeReader,
+              liveTriangularEnabled,
+              currentSlot: jitoConfig.currentSlot ?? cand?.currentSlot ?? null,
+              maxSlotLag: jitoConfig.maxSlotLag ?? DEFAULT_MAX_SLOT_LAG,
+              triangularLegBuilders,
             },
           });
           if (!plan.ok) {
-            results.push({ id: candidateId(cand), status: "SKIPPED", reason: plan.reason });
+            // Hard Line 5: a Drift / dSOL candidate is a refusal, never a quiet skip (#735 reports it as REFUSED).
+            const status = plan.reason === "BLOCKED_PROTOCOL_DRIFT" ? "REFUSED" : "SKIPPED";
+            results.push({ id: candidateId(cand), kind: cand?.kind ?? null, status, reason: plan.reason, ...(status === "REFUSED" ? { stage: "plan", txSignature: null } : {}) });
             continue;
+          }
+          // P1-2: read which payer token accounts exist BEFORE the gas check, so `requiredLamports` and the on-chain
+          // floor both carry the rent this transaction will really pay. The same state is handed to build().
+          let payerTokenState = null;
+          if (typeof plan.prepare === "function") {
+            try {
+              payerTokenState = await plan.prepare({ payer: signer.publicKey });
+            } catch (err) {
+              const code = err instanceof LiveExecutionRefusal ? err.code : "PAYER_TOKEN_STATE_READ_FAILED";
+              // A failed / lagging RPC is global ("prestate" stops the top-K walk); a bad mint or account is this candidate's.
+              const rpcWide = PLAN_PREPARE_RPC_CODES.has(code);
+              results.push({
+                id: candidateId(cand),
+                kind: cand?.kind ?? null,
+                status: "REFUSED",
+                stage: rpcWide ? "prestate" : "build",
+                reason: (err instanceof LiveExecutionRefusal ? errText(err?.message ?? code, 200) : `${code}: ${errText(err, 120)}`).slice(0, 200),
+                txSignature: null,
+              });
+              if (rpcWide) break;
+              continue;
+            }
           }
           submitted += 1;
           const wsolAta = payerWsolAta;
           // The executor reads simAddresses after build(): every writable account of the plan is watched (the guard
           // refuses with GUARD_WRITABLE_UNWATCHED if one is ever missing, so this fails closed).
           const watch = [wsolAta];
+          let releasePin = null;
           const build = async (ctx) => {
-            const built = await plan.build(ctx);
+            const built = await plan.build(payerTokenState ? { ...ctx, payerTokenState } : ctx);
             for (const k of writableAccountsOf(built.instructions)) if (k !== signer.publicKey && !watch.includes(k)) watch.push(k);
+            // #729 round 3: the guard checks every declared payer token account before / after, so each one is watched.
+            for (const a of Array.isArray(built.payerTokenAccounts) ? built.payerTokenAccounts : []) {
+              if (typeof a?.address === "string" && a.address !== signer.publicKey && !watch.includes(a.address)) watch.push(a.address);
+            }
+            // P1-3: from here the executor's pre-state read and simulation must have reached the plan's slot.
+            if (built.minContextSlot !== undefined && built.minContextSlot !== null) {
+              releasePin = executorRpc.pinMinContextSlot(built.minContextSlot);
+            }
             return built;
           };
-          const res = await executor.submit({
-            intentKey: plan.intentKey,
-            layout: "flash_arb",
-            buildInstructions: build,
-            simAddresses: watch,
-            guard: flashArbNetBalanceGuard({ payer: signer.publicKey, wsolAta, minProfitLamports: jitoConfig.minProfitLamports ?? 50_000n }),
-            requiredLamports: plan.tipLamports + BASE_SIGNATURE_FEE_LAMPORTS,
-            labels: [cand.protocol, cand.dexVenue, cand.swapVenue, cand.flashProvider].filter(Boolean),
-            meta: { bot: "sol_jito_bot", kind: cand.kind, id: candidateId(cand), source: plan.source },
+          const candLabels = [
+            cand.protocol,
+            cand.dexVenue,
+            cand.swapVenue,
+            cand.flashProvider,
+            ...(isTriangular && Array.isArray(cand.tokens) ? cand.tokens : []),
+            ...(isTriangular && Array.isArray(cand.route) ? cand.route.map((l) => l?.venue) : []),
+          ].filter(Boolean);
+          let res;
+          try {
+            res = await executor.submit({
+              intentKey: plan.intentKey,
+              layout: "flash_arb",
+              buildInstructions: build,
+              simAddresses: watch,
+              guard: flashArbNetBalanceGuard({
+                payer: signer.publicKey,
+                wsolAta,
+                minProfitLamports: jitoConfig.minProfitLamports ?? 50_000n,
+                ...(isTriangular ? { enforcePayerSolDrop: true, gasFloorLamports: gas.floorLamports } : {}),
+              }),
+              // Native SOL this bundle takes from the payer: tip + fee + token-account rent (0 when the accounts exist).
+              requiredLamports:
+                plan.tipLamports + (plan.txFeeLamports ?? BASE_SIGNATURE_FEE_LAMPORTS) + (payerTokenState?.rentPayableLamports ?? 0n),
+              labels: candLabels,
+              meta: { bot: "sol_jito_bot", kind: cand.kind, id: candidateId(cand), source: plan.source },
+            });
+          } finally {
+            if (releasePin) releasePin();
+          }
+          results.push({
+            id: candidateId(cand),
+            kind: cand?.kind ?? null,
+            status: res.ok ? res.status : "REFUSED",
+            stage: res.stage,
+            reason: res.reason,
+            txSignature: res.txSignature ?? null,
           });
-          results.push({ id: candidateId(cand), status: res.ok ? res.status : "REFUSED", stage: res.stage, reason: res.reason, txSignature: res.txSignature ?? null });
         }
         const reconciled = await executor.reconcile();
         await gas.refresh();
@@ -1757,6 +3331,7 @@ export async function createSolLiveRuntime({
           live: {
             schema: SOL_LIVE_SCHEMA,
             broadcasterSchema: BROADCASTER_SCHEMA,
+            liveTriangularEnabled,
             payer: signer.publicKey,
             signerLock: ex.signerLock,
             rpcEndpoints: rpc.redactedUrls,
