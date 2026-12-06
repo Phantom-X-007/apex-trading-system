@@ -532,9 +532,9 @@ export function morphoConfigFromEnv(env = process.env) {
   };
 }
 
-/** Optional: borrowers that opened or grew a loan in the last N blocks, from Borrow logs (bounded window). */
+/** Optional: borrowers that opened or grew a loan in the last N blocks, from Borrow logs (bounded inclusive window). */
 export async function discoverBorrowers({ rpc, morpho, marketId, fromBlock, toBlock }) {
-  if (toBlock < fromBlock || toBlock - fromBlock > BigInt(MORPHO_DISCOVERY_MAX_BLOCKS)) throw new SafetyError("INVALID_INPUT", "log window must be 0..10000 blocks");
+  if (toBlock < fromBlock || toBlock - fromBlock + 1n > BigInt(MORPHO_DISCOVERY_MAX_BLOCKS)) throw new SafetyError("INVALID_INPUT", "log window must be 1..10000 blocks");
   const logs = await rpc.call("eth_getLogs", [{ address: morpho, fromBlock: toQuantity(fromBlock), toBlock: toQuantity(toBlock), topics: [eventTopic(BORROW_EVENT_SIG), marketId] }]);
   if (!Array.isArray(logs)) throw new SafetyError("RPC_MALFORMED", "eth_getLogs did not return an array");
   const out = new Set();
@@ -544,6 +544,32 @@ export async function discoverBorrowers({ rpc, morpho, marketId, fromBlock, toBl
     out.add(`0x${t[2].slice(26)}`.toLowerCase());
   }
   return [...out];
+}
+
+const LOG_RANGE_LIMIT_RE = /block range|max(?:imum)?\s*(?:block|range|results)|exceeds?\s*(?:max|limit|block)|too many|range\s*(?:is\s*)?too\s*(?:large|wide)|more than \d[\d,]* blocks|query returned more/i;
+const MORPHO_DISCOVERY_MIN_FALLBACK_BLOCKS = 500n;
+const MORPHO_DISCOVERY_MAX_HALVINGS = 4;
+
+async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumber, maxBlocks }) {
+  let win = BigInt(maxBlocks);
+  let lastErr = null;
+  for (let attempt = 0; attempt <= MORPHO_DISCOVERY_MAX_HALVINGS; attempt++) {
+    const span = win > 0n ? win - 1n : 0n;
+    const fromBlock = headNumber > span ? headNumber - span : 0n;
+    try {
+      return await discoverBorrowers({ rpc, morpho, marketId, fromBlock, toBlock: headNumber });
+    } catch (e) {
+      lastErr = e;
+      const msg = String(e?.message ?? e);
+      if (attempt < MORPHO_DISCOVERY_MAX_HALVINGS && win > MORPHO_DISCOVERY_MIN_FALLBACK_BLOCKS && LOG_RANGE_LIMIT_RE.test(msg)) {
+        const nextWin = win / 2n;
+        win = nextWin < MORPHO_DISCOVERY_MIN_FALLBACK_BLOCKS ? MORPHO_DISCOVERY_MIN_FALLBACK_BLOCKS : nextWin;
+        continue;
+      }
+      throw lastErr;
+    }
+  }
+  throw lastErr;
 }
 
 /** Read market, position, opt-in and PreLiquidation params for every target in two pinned-block multicalls. */
@@ -556,16 +582,28 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
   const blockTag = toQuantity(head.number);
   const gasCostUsdMicro = (cfg.gasUnits * gasPriceWei * cfg.nativePriceUsdWad) / (WAD * 10n ** 12n);
 
+  const discoveryErrors = [];
   if (cfg.discoveryBlocks > 0) {
     // Borrow-log discovery (on by default, bounded): borrowers of markets we already know a PreLiquidation contract for.
+    // Isolated per market so an eth_getLogs failure or provider range cap never drops evaluation of known targets.
     const known = new Set(targets.map((t) => `${t.marketId}:${t.borrower}`));
     const byMarket = new Map();
     for (const t of targets) if (!byMarket.has(t.marketId)) byMarket.set(t.marketId, t);
     const extra = [];
     for (const [marketId, tmpl] of byMarket) {
-      const found = await discoverBorrowers({ rpc, morpho: cfg.morpho, marketId, fromBlock: head.number > BigInt(cfg.discoveryBlocks) ? head.number - BigInt(cfg.discoveryBlocks) : 0n, toBlock: head.number });
-      for (const borrower of found) {
-        if (!known.has(`${marketId}:${borrower}`)) extra.push({ marketId, borrower, preLiquidation: tmpl.preLiquidation, loanPriceUsdWad: tmpl.loanPriceUsdWad });
+      try {
+        const found = await discoverMarketBorrowersBounded({
+          rpc,
+          morpho: cfg.morpho,
+          marketId,
+          headNumber: head.number,
+          maxBlocks: cfg.discoveryBlocks,
+        });
+        for (const borrower of found) {
+          if (!known.has(`${marketId}:${borrower}`)) extra.push({ marketId, borrower, preLiquidation: tmpl.preLiquidation, loanPriceUsdWad: tmpl.loanPriceUsdWad });
+        }
+      } catch (e) {
+        discoveryErrors.push({ marketId, code: e?.code || "DISCOVERY_FAILED", detail: String(e?.message ?? e).slice(0, 120) });
       }
     }
     targets = [...targets, ...extra].slice(0, 2000);
@@ -729,7 +767,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
       timestampMs: recvMs,
     });
   });
-  return { positions, meta: { block: head.number, markets: markets.length, skipped: skipped.length, staticCacheHits, staticCacheMisses } };
+  return { positions, meta: { block: head.number, markets: markets.length, skipped: skipped.length, staticCacheHits, staticCacheMisses, discoveryErrors } };
 }
 
 /** Deterministic offline fixtures covering READY, WATCH (IRM-accelerated), hard-breach and not-opted-in. */
