@@ -141,9 +141,10 @@ export const SCAN_SIM_CONCURRENCY = 8;
 
 /**
  * eth_call + eth_estimateGas of one candidate in the SAME round trip. Both must succeed; when both fail the eth_call
- * error wins (it carries the revert data), so the reported reason is the one the sequential code reported.
+ * error wins (it carries the revert data), so the reported reason is the one the sequential code reported. On a scan
+ * (`openScan`) both run at the scan's block hash.
  */
-export async function simulateCallAndGas(rpc, tx, blockTag = "latest") {
+export async function simulateCallAndGas(rpc, tx, blockTag = rpc.blockTag ?? "latest") {
   const [ret, gas] = await Promise.allSettled([rpc.eth_call(tx, blockTag), rpc.eth_estimateGas(tx, blockTag)]);
   if (ret.status === "rejected") throw ret.reason;
   if (gas.status === "rejected") throw gas.reason;
@@ -606,8 +607,19 @@ export function decodeRevertReason(hex) {
 }
 
 // -----------------------------------------------------------------------------
-// EVM JSON-RPC Client + Multi-Endpoint Failover
+// EVM JSON-RPC: endpoint transport, scans (one endpoint, one block), chain-bound clients
 // -----------------------------------------------------------------------------
+//
+// The rules everything below enforces (review of 713d3dc2):
+//   1. Routing memory is across cycles, verification is per scan. Which endpoint is dead or behind is remembered, so
+//      it is not retried every cycle. Trust is not: every scan starts by reading the chain id of the endpoint that
+//      will serve it, in the same round trip as its head block.
+//   2. One scan, one endpoint, one block. Every read and simulation of a scan goes to the endpoint verified at its
+//      start and is pinned to the head block's HASH (EIP-1898, requireCanonical). There is no failover inside a
+//      scan: a failed or refused read fails that item or scan, and the NEXT scan starts on another endpoint.
+//   3. No unbound use. A client reads only for the chain id it was built with (or the one a scan names); without one
+//      it refuses. Nothing but the opening chain-id check and head read is ever sent to an endpoint that has not
+//      reported the expected chain in this scan, and these clients never send a transaction at all.
 
 function transportError(message, { cause = null, network = false } = {}) {
   const err = new Error(redactUrl(message));
@@ -617,19 +629,82 @@ function transportError(message, { cause = null, network = false } = {}) {
   return err;
 }
 
+/** A request this module will not make; nothing was sent. `err.refused` names the rule. */
+function refusal(code, detail) {
+  const err = new Error(`${code}: ${detail}`);
+  err.refused = code;
+  return err;
+}
+
+function chainMismatch(expected, actual, from) {
+  const err = new Error(`CHAIN_ID_MISMATCH: expected ${expected}, got ${actual} from ${from}`);
+  err.chainMismatch = true;
+  return err;
+}
+
+/**
+ * The only JSON-RPC methods a scan sends, with the index of the method's block parameter (pinned to the scan's block
+ * hash) or null for a method addressed by hash. Every other method is refused before any request is made, whatever
+ * it is called (eth_send*, personal_*, wallet_*, eth_gasPrice, ...): this module never sends a transaction.
+ */
+const RPC_READ_METHODS = new Map([
+  ["eth_call", 1],
+  ["eth_estimateGas", 1],
+  ["eth_getCode", 1],
+  ["eth_getBalance", 1],
+  ["eth_getTransactionCount", 1],
+  ["eth_getStorageAt", 2],
+  ["eth_getBlockByHash", null],
+  ["eth_getTransactionByHash", null],
+  ["eth_getTransactionReceipt", null],
+]);
+/** Answered from the scan's own verified head, without a request. */
+const RPC_HEAD_METHODS = new Set(["eth_chainId", "eth_blockNumber"]);
+
+function assertReadMethod(method) {
+  if (typeof method !== "string" || !method) throw new TypeError("RPC method required");
+  if (!RPC_READ_METHODS.has(method) && !RPC_HEAD_METHODS.has(method)) {
+    throw refusal("RPC_METHOD_REFUSED", `${redactUrl(method).slice(0, 48)} is not a read this client sends (it never sends a transaction)`);
+  }
+}
+
+/** EIP-1898 block parameter: the state of exactly this block, and only while that block is canonical. */
+export function blockHashTag(blockHash) {
+  return Object.freeze({ blockHash: normalizeBytes32(blockHash, "block hash"), requireCanonical: true });
+}
+
+function wireBlockTag(tag) {
+  if (typeof tag === "bigint" || typeof tag === "number") return toHexQuantity(tag);
+  if (tag && typeof tag === "object") return { ...blockHashTag(tag.blockHash) };
+  return String(tag);
+}
+
+function parseBlock(blk, from) {
+  if (!blk || typeof blk !== "object" || typeof blk.number !== "string" || typeof blk.timestamp !== "string") {
+    throw new Error(`MALFORMED_BLOCK_RESPONSE from ${from}`);
+  }
+  return {
+    ...blk,
+    number: hexToBigInt(blk.number, { maxBits: 64 }),
+    timestamp: hexToBigInt(blk.timestamp, { maxBits: 64 }),
+    baseFeePerGas: blk.baseFeePerGas != null ? hexToBigInt(blk.baseFeePerGas, { maxBits: 256 }) : null,
+    gasLimit: blk.gasLimit != null ? hexToBigInt(blk.gasLimit, { maxBits: 64 }) : null,
+  };
+}
+
+/** The head a scan is pinned to must be a mined block with a hash (a node always returns one for `latest`). */
+function scanHead(block, from) {
+  if (!block || typeof block !== "object" || typeof block.number !== "bigint" || typeof block.timestamp !== "bigint" || !isValidBytes32(block.hash)) {
+    throw new Error(`MALFORMED_BLOCK_RESPONSE: head block without a number, timestamp or hash from ${from}`);
+  }
+  return { ...block, hash: block.hash.toLowerCase() };
+}
+
+/** Typed eth_* helpers over one `call(method, params)` function (no routing, no verification). */
 function attachEvmHelpers(baseRpc) {
   async function eth_chainId() {
     const raw = await baseRpc.call("eth_chainId", []);
     return hexToBigInt(raw, { maxBits: 64 });
-  }
-
-  async function verifyChainId(expectedChainId) {
-    const expected = BigInt(expectedChainId);
-    const actual = await eth_chainId();
-    if (actual !== expected) {
-      throw new Error(`CHAIN_ID_MISMATCH: expected ${expected}, got ${actual} from ${baseRpc.redacted}`);
-    }
-    return actual;
   }
 
   async function eth_blockNumber() {
@@ -638,23 +713,7 @@ function attachEvmHelpers(baseRpc) {
   }
 
   async function eth_getBlockByNumber(blockTag = "latest", fullTx = false) {
-    const tag = typeof blockTag === "bigint" || typeof blockTag === "number" ? toHexQuantity(blockTag) : String(blockTag);
-    const blk = await baseRpc.call("eth_getBlockByNumber", [tag, Boolean(fullTx)]);
-    if (!blk || typeof blk !== "object" || typeof blk.number !== "string" || typeof blk.timestamp !== "string") {
-      throw new Error(`MALFORMED_BLOCK_RESPONSE from ${baseRpc.redacted}`);
-    }
-    return {
-      ...blk,
-      number: hexToBigInt(blk.number, { maxBits: 64 }),
-      timestamp: hexToBigInt(blk.timestamp, { maxBits: 64 }),
-      baseFeePerGas: blk.baseFeePerGas != null ? hexToBigInt(blk.baseFeePerGas, { maxBits: 256 }) : null,
-      gasLimit: blk.gasLimit != null ? hexToBigInt(blk.gasLimit, { maxBits: 64 }) : null,
-    };
-  }
-
-  async function eth_gasPrice() {
-    const raw = await baseRpc.call("eth_gasPrice", []);
-    return hexToBigInt(raw, { maxBits: 256 });
+    return parseBlock(await baseRpc.call("eth_getBlockByNumber", [wireBlockTag(blockTag), Boolean(fullTx)]), baseRpc.redacted);
   }
 
   async function eth_call(tx, blockTag = "latest") {
@@ -665,8 +724,7 @@ function attachEvmHelpers(baseRpc) {
     if (tx.from != null) cleanTx.from = normalizeAddress(tx.from, "tx.from");
     if (tx.gas != null) cleanTx.gas = typeof tx.gas === "string" ? tx.gas : toHexQuantity(tx.gas);
     if (tx.value != null) cleanTx.value = typeof tx.value === "string" ? tx.value : toHexQuantity(tx.value);
-    const tag = typeof blockTag === "bigint" || typeof blockTag === "number" ? toHexQuantity(blockTag) : String(blockTag);
-    const raw = await baseRpc.call("eth_call", [cleanTx, tag]);
+    const raw = await baseRpc.call("eth_call", [cleanTx, wireBlockTag(blockTag)]);
     if (typeof raw !== "string" || !HEX_RE.test(raw) || (raw.length - 2) % 2 !== 0) {
       throw new Error(`MALFORMED_ETH_CALL_RESPONSE from ${baseRpc.redacted}`);
     }
@@ -680,8 +738,7 @@ function attachEvmHelpers(baseRpc) {
     const cleanTx = { to: normalizeAddress(tx.to), data: `0x${normalizeHexBytes(tx.data || "0x", "tx.data")}` };
     if (tx.from != null) cleanTx.from = normalizeAddress(tx.from, "tx.from");
     if (tx.value != null) cleanTx.value = typeof tx.value === "string" ? tx.value : toHexQuantity(tx.value);
-    const params = blockTag ? [cleanTx, typeof blockTag === "bigint" || typeof blockTag === "number" ? toHexQuantity(blockTag) : String(blockTag)] : [cleanTx];
-    const raw = await baseRpc.call("eth_estimateGas", params);
+    const raw = await baseRpc.call("eth_estimateGas", blockTag ? [cleanTx, wireBlockTag(blockTag)] : [cleanTx]);
     const gas = hexToBigInt(raw, { maxBits: 64 });
     if (gas === 0n) throw new Error("MALFORMED_ESTIMATE_GAS_ZERO");
     return gas;
@@ -689,8 +746,7 @@ function attachEvmHelpers(baseRpc) {
 
   async function eth_getCode(address, blockTag = "latest") {
     const addr = normalizeAddress(address);
-    const tag = typeof blockTag === "bigint" || typeof blockTag === "number" ? toHexQuantity(blockTag) : String(blockTag);
-    const raw = await baseRpc.call("eth_getCode", [addr, tag]);
+    const raw = await baseRpc.call("eth_getCode", [addr, wireBlockTag(blockTag)]);
     if (typeof raw !== "string" || !HEX_RE.test(raw)) {
       throw new Error(`MALFORMED_GET_CODE_RESPONSE from ${baseRpc.redacted}`);
     }
@@ -711,24 +767,14 @@ function attachEvmHelpers(baseRpc) {
     return decoded;
   }
 
-  return Object.assign(baseRpc, {
-    eth_chainId,
-    verifyChainId,
-    eth_blockNumber,
-    eth_getBlockByNumber,
-    eth_gasPrice,
-    eth_call,
-    eth_estimateGas,
-    eth_getCode,
-    multicall3,
-  });
+  return Object.assign(baseRpc, { eth_chainId, eth_blockNumber, eth_getBlockByNumber, eth_call, eth_estimateGas, eth_getCode, multicall3 });
 }
 
 /**
- * Pure Node 22 JSON-RPC 2.0 client over global `fetch`.
- * Retries transient network errors and 429 / -32005 rate limits; redacts URLs in every error.
+ * One endpoint: JSON-RPC 2.0 over `fetch`, nothing else (internal; `makeEvmRpc` / `makeFailoverEvmRpc` decide what may
+ * be sent to it). Retries transient network errors and 429 / -32005 rate limits; redacts the URL in every error.
  */
-export function makeEvmRpc(
+function makeEndpoint(
   url,
   {
     timeoutMs = 8000,
@@ -829,41 +875,186 @@ export function makeEvmRpc(
     return out.result;
   }
 
-  return attachEvmHelpers({ call, redacted });
+  return { call, redacted };
 }
 
 /**
- * URL list -> { active, lastPrimaryProbeAt, probing, epoch }: which endpoint answered last, kept for the process
- * lifetime. `epoch` counts routing changes: a request only moves `active` when no change happened since it started.
+ * A deterministic answer about the transaction (a revert, out of gas, ...), as opposed to the endpoint failing or
+ * refusing the pinned block. Only the latter sends the next scan to another endpoint.
  */
+function isExecutionError(err) {
+  if (!err?.rpcError) return false;
+  if (err.code === 3 || (typeof err.data === "string" && err.data.length > 2)) return true;
+  return /revert|out of gas|gas required exceeds|exceeds (block )?gas limit|insufficient funds|invalid opcode|invalid jump|stack (under|over)flow/i.test(String(err.message));
+}
+
+function isEndpointFault(err) {
+  if (!err || err.refused) return false;
+  if (err.transport) return true;
+  if (err.rpcError) return !isExecutionError(err);
+  return /^(MALFORMED_|MULTICALL3_LENGTH_MISMATCH)/.test(String(err.message));
+}
+
+/**
+ * One scan: a verified chain id, one head block and one endpoint (`reader`: the typed helpers of that endpoint). Every
+ * read is pinned to the head's hash; a caller may name no other block. `eth_chainId` / `eth_blockNumber` /
+ * `eth_getBlockByNumber("latest")` are answered from the verified head; `eth_gasPrice` cannot be pinned and is refused.
+ */
+function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError = null, onStaleHead = null }) {
+  const blockTag = blockHashTag(block.hash);
+  const pin = (tag, what) => {
+    if (tag == null || tag === "latest" || tag === blockTag) return blockTag;
+    if (typeof tag === "object" && String(tag.blockHash).toLowerCase() === blockTag.blockHash) return blockTag;
+    throw refusal("SCAN_PIN_VIOLATION", `${what} at a block other than this scan's head ${blockTag.blockHash}`);
+  };
+  const read = (fn) => {
+    let p;
+    try {
+      p = Promise.resolve(fn());
+    } catch (err) {
+      p = Promise.reject(err);
+    }
+    if (onReadError) p.catch(onReadError);
+    return p;
+  };
+  return {
+    chainId,
+    block,
+    blockTag,
+    endpoint,
+    redacted: endpoint,
+    nowS,
+    reportStaleHead: () => onStaleHead?.(),
+    eth_chainId: async () => chainId,
+    verifyChainId: async (expected) => {
+      if (BigInt(expected) !== chainId) throw chainMismatch(BigInt(expected), chainId, endpoint);
+      return chainId;
+    },
+    eth_blockNumber: async () => block.number,
+    eth_getBlockByNumber: async (tag = "latest") => {
+      pin(tag, "eth_getBlockByNumber");
+      return { ...block };
+    },
+    eth_gasPrice: async () => {
+      throw refusal("UNPINNED_READ_REFUSED", "eth_gasPrice cannot be pinned to the scan block");
+    },
+    eth_call: async (tx, tag) => {
+      const at = pin(tag, "eth_call");
+      return read(() => reader.eth_call(tx, at));
+    },
+    eth_estimateGas: async (tx, tag) => {
+      const at = pin(tag, "eth_estimateGas");
+      return read(() => reader.eth_estimateGas(tx, at));
+    },
+    eth_getCode: async (address, tag) => {
+      const at = pin(tag, "eth_getCode");
+      return read(() => reader.eth_getCode(address, at));
+    },
+    multicall3: async (calls, opts = {}) => {
+      const at = pin(opts.blockTag, "multicall3");
+      return read(() => reader.multicall3(calls, { ...opts, blockTag: at }));
+    },
+    call: async (method, params = []) => {
+      assertReadMethod(method);
+      if (method === "eth_chainId") return toHexQuantity(chainId);
+      if (method === "eth_blockNumber") return toHexQuantity(block.number);
+      if (typeof reader.call !== "function") throw refusal("RPC_METHOD_REFUSED", `${method} has no raw transport on this client`);
+      const at = RPC_READ_METHODS.get(method);
+      const wire = Array.isArray(params) ? [...params] : [];
+      if (at !== null) {
+        if (wire.length < at) throw new RangeError(`${method} needs ${at} parameter(s) before its block`);
+        wire[at] = { ...pin(wire[at], method) };
+      }
+      return read(() => reader.call(method, wire));
+    },
+  };
+}
+
+/**
+ * Open a scan on `rpc` for `expectedChainId`: chain-id check and head block in one round trip, then every read through
+ * the returned scan is served by that one endpoint at that one block hash. `rpc` is a client of this module
+ * (`beginScan`) or any single-endpoint object with `verifyChainId` + `eth_getBlockByNumber` + the read helpers.
+ *
+ * Head freshness is judged once, for every scanner alike: `staleReason` is STALE_BLOCK_TELEMETRY (older than
+ * `maxHeadAgeS`), FUTURE_BLOCK_TIMESTAMP (more than 15 s ahead) or null. The clock is `nowS` when given, else the
+ * client's own; a scanner must skip every item of a scan whose head is not fresh. A head without `baseFeePerGas` is
+ * refused (the fee would have to come from `eth_gasPrice`, which cannot be pinned) unless `requireBaseFee` is false.
+ */
+export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS = 30, requireBaseFee = true } = {}) {
+  if (!rpc) throw new TypeError("openScan requires an rpc client");
+  if (expectedChainId == null) throw refusal("RPC_CHAIN_UNBOUND", "a scan needs the chain id it expects");
+  const want = BigInt(expectedChainId);
+  let scan;
+  if (typeof rpc.beginScan === "function") {
+    scan = await rpc.beginScan({ expectedChainId: want });
+  } else {
+    const [, head] = await allInOrder([rpc.verifyChainId(want), rpc.eth_getBlockByNumber("latest", false)]);
+    scan = makeScan(rpc, { chainId: want, block: scanHead(head, rpc.redacted ?? "rpc"), endpoint: rpc.redacted ?? "rpc" });
+  }
+  if (requireBaseFee && typeof scan.block.baseFeePerGas !== "bigint") {
+    throw new Error(`HEAD_BASE_FEE_MISSING: head block ${scan.block.number} from ${scan.endpoint} has no baseFeePerGas (eth_gasPrice is not read: it cannot be pinned to the scan block)`);
+  }
+  const clock = nowS != null ? nowS : scan.nowS;
+  const clockS = clock == null ? null : Math.floor(Number(typeof clock === "function" ? clock() : clock));
+  let headAgeS = null;
+  let staleReason = null;
+  if (clockS !== null) {
+    if (!Number.isFinite(clockS)) throw new RangeError("openScan nowS must be a finite number of seconds");
+    headAgeS = clockS - Number(scan.block.timestamp);
+    if (headAgeS < -15) staleReason = "FUTURE_BLOCK_TIMESTAMP";
+    else if (headAgeS > Number(maxHeadAgeS)) staleReason = "STALE_BLOCK_TELEMETRY";
+  }
+  if (staleReason) scan.reportStaleHead?.(); // routing only: the next scan asks every endpoint for its head
+  return Object.assign(scan, { clockS, headAgeS, staleReason });
+}
+
+/** URL list -> routing memory (see `makeFailoverEvmRpc`), kept for the process lifetime. It holds no trust. */
 const FAILOVER_HEALTH = new Map();
 
-/** JSON-RPC methods that are never sent to an endpoint before its own chain id has been checked. */
-const RPC_WRITE_METHOD_RE = /^eth_send/;
+/** A verified endpoint this many blocks behind the freshest verified head is still preferred by configured order. */
+const PREFERRED_MAX_LAG_BLOCKS = 1n;
 
-/** Forget every remembered failover state (tests; an operator who swapped an endpoint restarts the process anyway). */
+/** Forget every remembered routing state (tests; an operator who swapped an endpoint restarts the process anyway). */
 export function resetFailoverHealth() {
   FAILOVER_HEALTH.clear();
 }
 
+function routingState(health, key, count) {
+  const state = health.get(key) ?? {};
+  state.active = Number.isInteger(state.active) && state.active >= 0 && state.active < count ? state.active : 0;
+  // counts routing changes; a BigInt, so it stays exact however long the process lives
+  state.epoch = typeof state.epoch === "bigint" ? state.epoch : Number.isFinite(state.epoch) ? BigInt(Math.trunc(state.epoch)) : 0n;
+  state.compare = state.compare === true;
+  if (!Array.isArray(state.notices)) state.notices = [];
+  if (!Array.isArray(state.endpoints) || state.endpoints.length !== count) {
+    state.endpoints = Array.from({ length: count }, () => ({ penaltyUntil: 0, probeAt: 0, probing: false, warnedAt: -Infinity }));
+  }
+  health.set(key, state);
+  return state;
+}
+
 /**
- * Multi-endpoint failover wrapper around `makeEvmRpc`.
- * Fails over ONLY on transport errors; deterministic EVM reverts / JSON-RPC errors propagate immediately.
+ * Chain-bound read client over one or more endpoints of ONE chain (`expectedChainId`, from configuration).
  *
- * With more than one endpoint the next endpoint IS the retry: a call first gives every endpoint one attempt (no
- * in-place retries or backoff sleeps on a dead one) and only when all of them fail falls back to the full per-endpoint
- * retry policy. Which endpoint is healthy is remembered in `health` (shared by every client built over the same URL
- * list: keeper_runner builds a fresh client each cycle), and a demoted primary is re-probed off the hot path with one
- * `eth_chainId` every `primaryRetryMs`, never by routing a live read to it.
+ * Scans. `beginScan()` opens a scan (see `openScan`): the endpoint routing points at gets its chain-id check and head
+ * read in one round trip, and that endpoint alone then serves the scan, pinned to the head's hash. Only while a scan
+ * is being opened may another endpoint be tried (nothing has been read yet): one attempt each, the full per-endpoint
+ * retry policy only when all of them fail. A scan's own reads keep the endpoint's retry policy but never move to
+ * another endpoint.
  *
- * Chain binding. Once the expected chain is known (`expectedChainId` here, or the first `verifyChainId(n)` call), an
- * endpoint serves a request only after ITS OWN `eth_chainId` returned that chain (asked once per endpoint per client,
- * and again by every `verifyChainId`). An endpoint on another chain is skipped like a dead one and never promoted;
- * when no endpoint on the expected chain answers, the call fails with CHAIN_ID_MISMATCH, never with another chain's
- * data. Scanners issue `verifyChainId` first and their other reads in the same turn, so those reads are bound too.
+ * Direct reads (`rpc.eth_call(...)`, `rpc.eth_blockNumber()`, ...) are a scan too: the first one opens a step (chain
+ * check + head), reads issued while that step still has a read in flight share it, and the next read after it went
+ * idle opens a new step. So a direct read costs two round trips and is pinned like any other.
  *
- * Routing epoch. A request records `state.epoch` when it starts and may only move `active` while the epoch is still
- * the same, so a slow answer to a request issued before a promotion (or a demotion) cannot undo it.
+ * Routing memory (`health`, shared by every client built over the same URL list; keeper_runner builds a fresh client
+ * each cycle). An endpoint that fails, hangs, reports another chain or refuses a pinned read is not chosen for
+ * `primaryRetryMs` while another endpoint verifies; an endpoint ahead of the active one in the list is re-checked in
+ * the background with one `eth_chainId` every `primaryRetryMs`. When the serving endpoint's head was stale or its scan
+ * failed, the NEXT scan asks every endpoint at once and takes the freshest verified head (configured order wins
+ * within one block). Nothing remembered here is trust: whatever is chosen is verified again by the scan it serves.
+ *
+ * `onSwitch({ from, to, reason })` reports a routing change; an endpoint found on another chain is also reported at
+ * most once per `primaryRetryMs` with `kind: "endpoint_refused"`, so a misconfigured URL stays visible.
  */
 export function makeFailoverEvmRpc(
   urls,
@@ -871,7 +1062,7 @@ export function makeFailoverEvmRpc(
     onSwitch = () => {},
     now = () => Date.now(),
     primaryRetryMs = 60_000,
-    clientFactory = makeEvmRpc,
+    clientFactory = makeEndpoint,
     health = FAILOVER_HEALTH,
     expectedChainId = null,
     ...opts
@@ -881,170 +1072,227 @@ export function makeFailoverEvmRpc(
   if (!list.length) {
     throw new RangeError("makeFailoverEvmRpc requires at least one RPC URL");
   }
-  const clients = list.map((u) => clientFactory(u, opts));
+  const full = list.map((u) => clientFactory(u, opts));
   const multi = list.length > 1;
-  // one attempt per endpoint for the first pass (a single endpoint keeps its own retry policy)
-  const fast = multi ? list.map((u) => clientFactory(u, { ...opts, retries: 0 })) : clients;
-  const key = list.join("\n");
-  const state = health.get(key) ?? { active: 0, lastPrimaryProbeAt: 0, probing: false, epoch: 0 };
-  state.epoch ??= 0;
-  health.set(key, state);
+  // opening a scan gives each endpoint one attempt (a single endpoint keeps its own retry policy)
+  const fast = multi ? list.map((u) => clientFactory(u, { ...opts, retries: 0 })) : full;
+  const redactedOf = (idx) => full[idx].redacted ?? redactUrl(list[idx]);
+  const readers = full.map((ep, idx) => attachEvmHelpers({ call: (method, params) => ep.call(method, params), redacted: redactedOf(idx) }));
+  const expected = expectedChainId == null ? null : BigInt(expectedChainId);
+  const state = routingState(health, list.join("\n"), list.length);
+  const eps = state.endpoints;
+  const everyIdx = eps.map((_, idx) => idx);
 
-  const order = () => clients.map((_, i) => (state.active + i) % clients.length);
-  const redactedOf = (idx) => clients[idx].redacted ?? redactUrl(list[idx]);
-
-  // Chain binding (see the doc comment): the chain this client must read, and what each endpoint itself reported.
-  let expected = expectedChainId == null ? null : BigInt(expectedChainId);
-  const chains = new Map(); // endpoint index -> { chain: bigint | undefined, promise }
-  const servedUnbound = new Set(); // endpoints that answered this client before it knew its chain
-
-  /** Ask endpoint `idx` for its chain id now (replaces what this client knew about it); a failed read is forgotten. */
-  function readChain(pool, idx) {
-    const entry = { chain: undefined, promise: null };
-    entry.promise = pool[idx].call("eth_chainId", []).then((raw) => {
-      entry.chain = hexToBigInt(raw, { maxBits: 64 });
-      return entry.chain;
-    });
-    entry.promise.catch(() => {
-      if (chains.get(idx) === entry) chains.delete(idx);
-    });
-    chains.set(idx, entry);
-    return entry;
-  }
-
-  function assertChain(idx, chain, want) {
-    if (chain === want) return;
-    const err = new Error(`CHAIN_ID_MISMATCH: expected ${want}, got ${chain} from ${redactedOf(idx)}`);
-    err.chainMismatch = true;
-    throw err;
-  }
-
-  /** One request to endpoint `idx`; with a known chain its answer is used only if that endpoint is on that chain. */
-  async function attempt(pool, idx, method, params, want) {
-    if (want === null) return pool[idx].call(method, params);
-    const entry = chains.get(idx) ?? readChain(pool, idx);
-    if (entry.chain !== undefined) {
-      assertChain(idx, entry.chain, want);
-      return pool[idx].call(method, params);
-    }
-    // The check is still in flight: a read leaves with it (same round trip) and is discarded unless the check passes.
-    const data = RPC_WRITE_METHOD_RE.test(method) ? null : pool[idx].call(method, params);
-    data?.catch(() => {});
-    assertChain(idx, await entry.promise, want);
-    return data ?? pool[idx].call(method, params);
-  }
-
-  /**
-   * Off the hot path: ask the demoted primary for its chain id; it is promoted for the NEXT call only when it answers
-   * with the chain this client reads (the expected chain, else the chain the serving endpoint reports right now).
-   */
-  function probePrimary() {
-    if (state.active === 0 || state.probing || now() - state.lastPrimaryProbeAt < primaryRetryMs) return;
-    state.lastPrimaryProbeAt = now();
-    state.probing = true;
-    const epoch = state.epoch;
-    const want = expected;
-    const serving = state.active;
-    const chainOf = (idx) => fast[idx].call("eth_chainId", []).then((raw) => hexToBigInt(raw, { maxBits: 64 }));
-    Promise.resolve()
-      .then(() => Promise.all([chainOf(0), want ?? chainOf(serving)]))
-      .then(([primaryChain, reference]) => {
-        if (primaryChain === reference) settle(0, null, epoch);
-      })
-      .catch(() => {})
-      .finally(() => {
-        state.probing = false;
-      });
-  }
-
-  function settle(idx, err, epoch) {
-    // `epoch` is the routing epoch the request started in: an answer from before a later switch changes nothing
-    if (idx === state.active || epoch !== state.epoch) return;
-    const prev = state.active;
-    state.active = idx;
-    state.epoch += 1;
-    if (idx !== 0) state.lastPrimaryProbeAt = now();
+  const emit = (event) => {
     try {
-      onSwitch({
-        from: clients[prev].redacted ?? redactUrl(list[prev]),
-        to: clients[idx].redacted ?? redactUrl(list[idx]),
-        reason: err ? errText(err, 120) : "primary_recovered",
-      });
+      onSwitch(event);
     } catch {
       // telemetry callback errors never disrupt RPC execution
     }
+  };
+
+  /** `to` of a refusal notice: the endpoint that serves instead (null when the refused one is all routing has). */
+  const servingInstead = (idx) => (state.active === idx ? null : redactedOf(state.active));
+
+  /** An endpoint on another chain: reported now (`deliver`) or by the next scan that opens, at most once per interval. */
+  function noteWrongChain(idx, err, deliver) {
+    if (now() - eps[idx].warnedAt < primaryRetryMs) return;
+    eps[idx].warnedAt = now();
+    const notice = { idx, from: redactedOf(idx), reason: errText(err, 120) };
+    if (deliver) emit({ from: notice.from, to: servingInstead(idx), reason: notice.reason, kind: "endpoint_refused" });
+    else state.notices.push(notice);
   }
 
-  /**
-   * Run `run(pool, idx)` on the endpoints in order; a transport failure or a wrong chain moves on to the next one.
-   * `unbound` marks a request made before the chain is known: the endpoint that answers it is remembered, so a later
-   * `verifyChainId` can refuse a client that already returned another chain's data.
-   */
-  async function route(run, unbound = false) {
-    probePrimary();
+  function penalise(idx) {
+    eps[idx].penaltyUntil = eps[idx].probeAt = now() + primaryRetryMs;
+  }
+
+  /** One round trip: each endpoint in `idxs` gets its chain-id check and its head read together. */
+  async function ask(pool, idxs, want, failures) {
+    const send = (idx, method, params) => {
+      try {
+        return Promise.resolve(pool[idx].call(method, params));
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    };
+    const reads = idxs.map((idx) => {
+      const chain = send(idx, "eth_chainId", []);
+      const head = send(idx, "eth_getBlockByNumber", ["latest", false]);
+      head.catch(() => {});
+      return { chain, head };
+    });
+    const verified = [];
+    await Promise.all(idxs.map(async (idx, k) => {
+      try {
+        const chain = hexToBigInt(await reads[k].chain, { maxBits: 64 });
+        if (chain !== want) throw chainMismatch(want, chain, redactedOf(idx)); // its head is never looked at
+        verified.push({ idx, block: scanHead(parseBlock(await reads[k].head, redactedOf(idx)), redactedOf(idx)) });
+        failures.delete(idx);
+      } catch (err) {
+        failures.set(idx, err);
+      }
+    }));
+    return verified;
+  }
+
+  /** Off the hot path: one `eth_chainId` to an endpoint ahead of the active one. Its answer only changes routing. */
+  function probe(want) {
+    const t = now();
+    const idx = eps.findIndex((ep, i) => i < state.active && !ep.probing && t >= ep.probeAt);
+    if (idx < 0) return;
+    const ep = eps[idx];
+    ep.probing = true;
+    ep.probeAt = t + primaryRetryMs;
+    Promise.resolve()
+      .then(() => fast[idx].call("eth_chainId", []))
+      .then((raw) => {
+        const chain = hexToBigInt(raw, { maxBits: 64 });
+        if (chain !== want) throw chainMismatch(want, chain, redactedOf(idx));
+        ep.penaltyUntil = 0;
+        state.compare = true; // the next scan asks it for real, together with the others
+      })
+      .catch((err) => {
+        ep.penaltyUntil = now() + primaryRetryMs;
+        if (err?.chainMismatch) noteWrongChain(idx, err, false);
+      })
+      .finally(() => {
+        ep.probing = false;
+      });
+  }
+
+  /** Open one scan for chain `want`: choose the endpoint, verify it, pin its head. */
+  async function open(want) {
+    for (const notice of state.notices.splice(0)) emit({ from: notice.from, to: servingInstead(notice.idx), reason: notice.reason, kind: "endpoint_refused" });
+    if (multi) probe(want);
     const epoch = state.epoch;
-    let lastErr = null;
-    let mismatch = null;
-    // pass 1: one attempt per endpoint, healthy one first; pass 2 (all failed): the full per-endpoint retry policy
-    for (const pool of multi && (opts.retries ?? 3) > 0 ? [fast, clients] : [fast]) {
-      for (const idx of order()) {
-        try {
-          const res = await run(pool, idx);
-          if (unbound) servedUnbound.add(idx);
-          settle(idx, lastErr, epoch);
-          return res;
-        } catch (err) {
-          if (err?.chainMismatch) {
-            mismatch ??= err;
-          } else if (!err?.transport) {
-            if (unbound) servedUnbound.add(idx);
-            settle(idx, lastErr, epoch);
-            throw err;
-          }
-          lastErr = err;
+    const startActive = state.active;
+    const failures = new Map();
+    const comparing = multi && state.compare;
+    let verified = comparing ? [] : await ask(fast, [startActive], want, failures);
+    let askedAll = !multi;
+    if (!verified.length && multi) {
+      verified = await ask(fast, everyIdx.filter((idx) => !failures.has(idx)), want, failures);
+      askedAll = true;
+      if (!verified.length && (opts.retries ?? 3) > 0) {
+        for (const idx of [startActive, ...everyIdx.filter((i) => i !== startActive)]) {
+          if (failures.get(idx)?.chainMismatch) continue; // it answered: it is another chain
+          verified = await ask(full, [idx], want, failures);
+          if (verified.length) break;
         }
       }
     }
-    // no endpoint on the expected chain answered: the chain verdict outranks any transport error
-    throw mismatch ?? lastErr;
+    for (const idx of failures.keys()) penalise(idx);
+    if (!verified.length) {
+      state.compare = multi;
+      for (const [idx, err] of failures) if (err.chainMismatch) noteWrongChain(idx, err, true);
+      const errors = everyIdx.filter((idx) => failures.has(idx)).map((idx) => failures.get(idx));
+      // no endpoint on the expected chain answered: the chain verdict outranks any transport error
+      throw errors.find((err) => err.chainMismatch) ?? errors.at(-1);
+    }
+
+    let freshest = verified[0].block.number;
+    for (const v of verified) if (v.block.number > freshest) freshest = v.block.number;
+    const t = now();
+    const chosen = verified
+      .filter((v) => v.block.number + PREFERRED_MAX_LAG_BLOCKS >= freshest)
+      .sort((a, b) => Number(t < eps[a.idx].penaltyUntil) - Number(t < eps[b.idx].penaltyUntil) || a.idx - b.idx)[0];
+    eps[chosen.idx].penaltyUntil = 0;
+    if (askedAll) state.compare = false;
+    const activeErr = failures.get(startActive);
+    if (chosen.idx !== state.active && state.epoch === epoch) {
+      state.active = chosen.idx;
+      state.epoch += 1n;
+      if (activeErr?.chainMismatch) eps[startActive].warnedAt = now(); // the switch event below reports it
+      const activeHead = verified.find((v) => v.idx === startActive)?.block.number;
+      const why = activeErr
+        ? errText(activeErr, 120)
+        : chosen.idx < startActive
+          ? "primary_recovered"
+          : activeHead !== undefined && activeHead + PREFERRED_MAX_LAG_BLOCKS >= freshest ? "previous_scan_failed" : "fresher_head";
+      emit({ from: redactedOf(startActive), to: redactedOf(chosen.idx), reason: why });
+    }
+    for (const [idx, err] of failures) if (err.chainMismatch) noteWrongChain(idx, err, true);
+
+    const scanEpoch = state.epoch;
+    const idx = chosen.idx;
+    return makeScan(readers[idx], {
+      chainId: want,
+      block: chosen.block,
+      endpoint: redactedOf(idx),
+      nowS: () => Math.floor(now() / 1000),
+      // a read of this scan failed or was refused: nothing moves now; the next scan starts on another endpoint.
+      // (An answer that arrives after routing already changed says nothing about the current route.)
+      onReadError: (err) => {
+        if (!isEndpointFault(err) || state.epoch !== scanEpoch) return;
+        penalise(idx);
+        state.compare = multi;
+      },
+      onStaleHead: () => {
+        if (state.epoch === scanEpoch) state.compare = multi;
+      },
+    });
   }
 
-  function call(method, params = []) {
-    const want = expected;
-    return route((pool, idx) => attempt(pool, idx, method, params, want), want === null);
+  const unbound = () => refusal("RPC_CHAIN_UNBOUND", "this client was built without expectedChainId; nothing is read through it");
+
+  /** The chain a scan or check runs for: the client's own, or the one named when the client has none. */
+  function bind(chain) {
+    if (chain == null) {
+      if (expected === null) throw unbound();
+      return expected;
+    }
+    const want = BigInt(chain);
+    if (expected !== null && want !== expected) {
+      throw refusal("CHAIN_ID_MISMATCH", `this client is bound to chain ${expected}; chain ${want} was asked of it`);
+    }
+    return want;
   }
 
-  const rpc = attachEvmHelpers({
-    call,
-    redactedUrls: clients.map((_, i) => redactedOf(i)),
+  // The step serving direct reads: opened by the first read, shared while one of its reads is in flight, then dropped.
+  let step = null;
+  function viaStep(use) {
+    if (expected === null) return Promise.reject(unbound());
+    const s = step ?? (step = { scan: open(expected), users: 0 });
+    s.users += 1;
+    return s.scan.then(use).finally(() => {
+      s.users -= 1;
+      if (s.users === 0 && step === s) step = null;
+    });
+  }
+
+  return {
+    expectedChainId: expected,
+    redactedUrls: everyIdx.map(redactedOf),
     get redacted() {
       return redactedOf(state.active);
     },
     activeIndex: () => state.active,
-  });
-
-  /**
-   * Binds this client to `expectedChainId` (synchronously, so reads issued in the same turn are bound too) and resolves
-   * once an endpoint has freshly reported that chain. Rejects with CHAIN_ID_MISMATCH when none on that chain answers,
-   * and also when an endpoint that answered this client BEFORE it was bound is not on that chain (what it returned
-   * then may already be part of this cycle's decision); such an endpoint that cannot be asked fails the call too.
-   */
-  rpc.verifyChainId = async (expectedChainId) => {
-    const want = BigInt(expectedChainId);
-    expected = want; // no await above: reads issued right after this call are already bound
-    const chain = await route(async (pool, idx) => {
-      const reported = await readChain(pool, idx).promise;
-      assertChain(idx, reported, want);
-      return reported;
-    });
-    for (const idx of [...servedUnbound]) {
-      const entry = chains.get(idx) ?? readChain(fast, idx);
-      assertChain(idx, entry.chain ?? (await entry.promise), want);
-      servedUnbound.delete(idx);
-    }
-    return chain;
+    beginScan: async ({ expectedChainId: scanChain = null } = {}) => open(bind(scanChain)),
+    /** A fresh check of the endpoint that would serve now (one round trip); nothing is kept from it. */
+    verifyChainId: async (chain) => (await open(bind(chain))).chainId,
+    call: async (method, params = []) => {
+      assertReadMethod(method);
+      return viaStep((scan) => scan.call(method, params));
+    },
+    eth_chainId: () => viaStep((scan) => scan.eth_chainId()),
+    eth_blockNumber: () => viaStep((scan) => scan.eth_blockNumber()),
+    eth_getBlockByNumber: (tag = "latest") => viaStep((scan) => scan.eth_getBlockByNumber(tag)),
+    eth_gasPrice: () => viaStep((scan) => scan.eth_gasPrice()),
+    eth_call: (tx, tag) => viaStep((scan) => scan.eth_call(tx, tag)),
+    eth_estimateGas: (tx, tag) => viaStep((scan) => scan.eth_estimateGas(tx, tag)),
+    eth_getCode: (address, tag) => viaStep((scan) => scan.eth_getCode(address, tag)),
+    multicall3: (calls, mcOpts) => viaStep((scan) => scan.multicall3(calls, mcOpts)),
   };
-  return rpc;
+}
+
+/** The chain-bound read client over a single endpoint (same rules as `makeFailoverEvmRpc`, its own retry policy). */
+export function makeEvmRpc(url, opts = {}) {
+  const cleanUrl = String(url || "").trim();
+  if (!/^https?:\/\/\S+$/i.test(cleanUrl)) {
+    throw new RangeError(`makeEvmRpc requires a valid http(s) URL, got ${redactUrl(cleanUrl)}`);
+  }
+  return makeFailoverEvmRpc([cleanUrl], { health: new Map(), ...opts });
 }
 
 // -----------------------------------------------------------------------------

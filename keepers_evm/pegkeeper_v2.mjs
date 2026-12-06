@@ -13,7 +13,6 @@
  */
 
 import {
-  allInOrder,
   BPS,
   WAD,
   ZERO_ADDRESS,
@@ -26,6 +25,7 @@ import {
   mapLimit,
   mulDivUp,
   normalizeAddress,
+  openScan,
   padAddress,
   parseDecimalToBigInt,
   SCAN_SIM_CONCURRENCY,
@@ -199,7 +199,6 @@ export async function scanPegKeepersV2({
   ethPriceUsdWad,
   keeperAddress = ZERO_ADDRESS,
   expectedChainId = 1n,
-  skipChainIdCheck = false,
   minProfitUsdWad = parseDecimalToBigInt("2.00", 18),
   priorityFeeWei = 100_000_000n, // 0.1 gwei default
   maxBaseFeeWei = null,
@@ -215,16 +214,13 @@ export async function scanPegKeepersV2({
   if (ethPx <= 0n) throw new RangeError("scanPegKeepersV2 requires ethPriceUsdWad > 0");
   const fromAddr = normalizeAddress(keeperAddress, "keeperAddress");
 
-  // Round trip 1: the chain-id check and the head block leave together and are awaited in order, so a wrong chain is
-  // CHAIN_ID_MISMATCH whatever else is wrong (a malformed block, a bad pool config below). The head block read here
-  // is THE block of this scan: every state read and simulation below is pinned to its number, never to `latest`.
-  const [, block] = await allInOrder([
-    skipChainIdCheck ? null : rpc.verifyChainId(expectedChainId),
-    rpc.eth_getBlockByNumber("latest", false),
-  ]);
-  const baseFeeWei = block.baseFeePerGas ?? (await rpc.eth_gasPrice());
-  const clockS = typeof nowS === "function" ? nowS() : Number(nowS);
-  const scanBlock = block.number;
+  // Round trip 1 opens the scan: the chain-id check and the head block of ONE endpoint leave together (a wrong chain
+  // is CHAIN_ID_MISMATCH whatever else is wrong: a malformed block, a bad pool config below). Every state read and
+  // simulation below goes through `scan`: that endpoint only, pinned to that head's hash, never `latest`.
+  const scan = await openScan(rpc, { expectedChainId, nowS, maxHeadAgeS: maxBlockAgeS });
+  const block = scan.block;
+  const baseFeeWei = block.baseFeePerGas;
+  const clockS = scan.clockS;
 
   // Validate pool configs and assemble a single Multicall3 batch (4 reads per pool).
   const validatedPools = (Array.isArray(pools) ? pools : []).map((p, idx) => {
@@ -239,7 +235,7 @@ export async function scanPegKeepersV2({
       decimals: p.decimals ?? 18,
       rewardTokenPriceUsdWad: p.rewardTokenPriceUsdWad != null ? BigInt(p.rewardTokenPriceUsdWad) : parseDecimalToBigInt(p.rewardTokenPriceUsd ?? "1", 18),
       beneficiary: p.beneficiary ? normalizeAddress(p.beneficiary, "beneficiary") : null,
-      fallbackActionDelayS: p.actionDelayS != null ? BigInt(p.actionDelayS) : 0n,
+      fallbackActionDelayS: p.actionDelayS != null ? BigInt(p.actionDelayS) : null,
       profitSelector,
     };
   });
@@ -255,9 +251,7 @@ export async function scanPegKeepersV2({
   }
 
   // Round trip 2: all pool state at the scan block.
-  const mcRes = mcCalls.length > 0
-    ? await rpc.multicall3(mcCalls, { ...(multicallAddress ? { multicallAddress } : {}), blockTag: scanBlock })
-    : [];
+  const mcRes = mcCalls.length > 0 ? await scan.multicall3(mcCalls, multicallAddress ? { multicallAddress } : {}) : [];
 
   // Candidates simulate concurrently (bounded); results keep the configured pool order.
   const opportunities = await mapLimit(validatedPools, SCAN_SIM_CONCURRENCY, async (pool, i) => {
@@ -279,15 +273,20 @@ export async function scanPegKeepersV2({
       };
     }
 
-    // An unreadable last_change is not "never changed": without it the action-delay cooldown cannot be checked.
-    if (!rLast?.success || rLast.returnData === "0x") {
+    // An unreadable last_change is not "never changed", and an unreadable action_delay is not "no delay" (unless the
+    // owner configured `actionDelayS` for this pool): without both the cooldown cannot be checked.
+    const delayReadable = Boolean(rDelay?.success) && rDelay.returnData !== "0x";
+    const cooldownUnreadable = !rLast?.success || rLast.returnData === "0x"
+      ? "LAST_CHANGE_UNREADABLE"
+      : !delayReadable && pool.fallbackActionDelayS === null ? "ACTION_DELAY_UNREADABLE" : null;
+    if (cooldownUnreadable) {
       return {
         keeper: "curve_pegkeeper_v2",
         poolId: pool.id,
         poolAddress: pool.address,
         action: "SKIP",
         executable: false,
-        skipReason: "LAST_CHANGE_UNREADABLE",
+        skipReason: cooldownUnreadable,
         zeroCollateralRequired: true,
         zeroFlashLoanRequired: true,
       };
@@ -300,7 +299,7 @@ export async function scanPegKeepersV2({
     try {
       estProfitRaw = decodeUint256At(rProfit.returnData, 0);
       lastChangeS = decodeUint256At(rLast.returnData, 0);
-      if (rDelay?.success && rDelay.returnData !== "0x") actionDelayS = decodeUint256At(rDelay.returnData, 0);
+      if (delayReadable) actionDelayS = decodeUint256At(rDelay.returnData, 0);
       if (rDebt?.success && rDebt.returnData !== "0x") debtRaw = decodeUint256At(rDebt.returnData, 0);
     } catch (err) {
       return {
@@ -345,7 +344,7 @@ export async function scanPegKeepersV2({
     let simProfitRaw;
     let simGasRaw;
     try {
-      const sim = await simulateCallAndGas(rpc, tx, scanBlock);
+      const sim = await simulateCallAndGas(scan, tx);
       simProfitRaw = sim.ret === "0x" ? estProfitRaw : decodeUint256At(sim.ret, 0);
       simGasRaw = sim.gas;
     } catch (err) {
@@ -394,8 +393,9 @@ export async function scanPegKeepersV2({
 
   return {
     keeper: "curve_pegkeeper_v2",
-    chainId: expectedChainId.toString(),
+    chainId: scan.chainId.toString(),
     blockNumber: block.number.toString(),
+    blockHash: block.hash,
     blockTimestampS: block.timestamp.toString(),
     baseFeeWei: baseFeeWei.toString(),
     scanned: validatedPools.length,

@@ -794,11 +794,12 @@ function encodeAggregate3Output(results) {
 
 function pegKeeperScanRpc(blockTs) {
   return makeEvmRpc("https://eth.example.invalid/v2/SCAN_SECRET_TOKEN", {
+    expectedChainId: 1, // as keeper_runner builds its clients
     fetchImpl: async (_url, init) => {
       const body = JSON.parse(init.body);
       const ok = (result) => ({ status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result }) });
       if (body.method === "eth_chainId") return ok("0x1");
-      if (body.method === "eth_getBlockByNumber") return ok({ number: "0x1400100", timestamp: `0x${blockTs.toString(16)}`, baseFeePerGas: `0x${(8n * GWEI).toString(16)}`, gasLimit: "0x1c9c380" });
+      if (body.method === "eth_getBlockByNumber") return ok({ number: "0x1400100", hash: `0x${"ab".repeat(32)}`, timestamp: `0x${blockTs.toString(16)}`, baseFeePerGas: `0x${(8n * GWEI).toString(16)}`, gasLimit: "0x1c9c380" });
       if (body.method === "eth_estimateGas") return ok(`0x${(200_000n).toString(16)}`);
       if (body.method === "eth_call") {
         const tx = body.params[0];

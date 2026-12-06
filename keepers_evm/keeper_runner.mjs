@@ -862,6 +862,7 @@ export async function runKeeperCycle({
       ethRpc ||
       (config.ethRpcUrls.length > 0
         ? makeFailoverEvmRpc(config.ethRpcUrls, {
+            expectedChainId: ETH_L1_CHAIN_ID,
             onSwitch: (sw) =>
               events.push({ ts: new Date(now()).toISOString(), level: "warn", event: "eth_rpc_failover", ...sw }),
           })
@@ -871,6 +872,7 @@ export async function runKeeperCycle({
       baseRpc ||
       (config.baseRpcUrls.length > 0
         ? makeFailoverEvmRpc(config.baseRpcUrls, {
+            expectedChainId: BASE_CHAIN_ID,
             onSwitch: (sw) =>
               events.push({ ts: new Date(now()).toISOString(), level: "warn", event: "base_rpc_failover", ...sw }),
           })
