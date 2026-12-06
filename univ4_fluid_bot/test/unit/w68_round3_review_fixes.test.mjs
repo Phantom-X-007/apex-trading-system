@@ -340,7 +340,13 @@ describe("P2-c: chain 1 sizes with exactly zero L1 data fee; every scan RPC clie
       multicall3: async (calls) => calls.map((c) => {
         const s = c.callData.slice(0, 10);
         const ok = (returnData) => ({ success: true, returnData });
-        if (s === sel("getVaultLiquidation(address,uint256)")) return ok(E.abiEncode(["address", "address", "address", "address", "address", "uint256", "uint256"], [vault, USDC, WETH, ZERO, ZERO, 1_000_000_000n, 340_000_000_000_000_000n]));
+        if (s === sel("getVaultLiquidation(address,uint256)")) {
+          // Like the resolver: a partial request liquidates exactly that debt for its pro-rata collateral (0 = all).
+          const req = BigInt(`0x${c.callData.slice(74, 138)}`);
+          const debt = req === 0n || req > 1_000_000_000n ? 1_000_000_000n : req;
+          return ok(E.abiEncode(["address", "address", "address", "address", "address", "uint256", "uint256"],
+            [vault, USDC, WETH, ZERO, ZERO, debt, 340_000_000_000_000_000n * debt / 1_000_000_000n]));
+        }
         if (s === sel("getVaultState(address)")) return ok(E.abiEncode(Array(13).fill("uint256"), [10n, 100n, 1n, 1n, 1_000_000_000n, 1_000_000_000n, 1n, 90n, 1n, 1n, 1n, 0n, 0n]));
         if (s === sel("getVaultVariables2Raw(address)")) return ok(`0x${RS.padUint256(300n << 72n)}`);
         if (s === sel("getPoolReservesAdjusted(address)")) {

@@ -8,6 +8,7 @@ const I128_MAX = (1n << 127n) - 1n;
 const Q96_SHIFT = 96n;
 const Q96_MASK = (1n << Q96_SHIFT) - 1n;
 const SCAN_WIDTH = 8n; // golden-section stops at <= 8 lattice points, then scans them exactly
+const SEARCH_BUDGET = 2048; // branch-and-bound splits (one quote each) per flash source
 const NO_QUOTE = -(1n << 256n); // below any real profit: a size the route cannot fill
 const GOLDEN_NUM = 618_033_988_749n;
 const GOLDEN_DEN = 1_000_000_000_000n;
@@ -72,13 +73,65 @@ export function computeProfitShareBidWei(netProfitWei, maxPriorityCapWei, bidSha
   return min(min(cap, net * share / BPS), net - keep);
 }
 
+// Max-heap of disjoint lattice gaps ordered by (bound desc, l asc); gaps are disjoint, so the
+// order is total and the pop sequence is deterministic.
+function makeGapQueue() {
+  const heap = [];
+  const before = (x, y) => x.bound > y.bound || (x.bound === y.bound && x.l < y.l);
+  return {
+    size: () => heap.length,
+    peek: () => heap[0],
+    clear: () => { heap.length = 0; },
+    push(item) {
+      heap.push(item);
+      let i = heap.length - 1;
+      while (i > 0) {
+        const p = (i - 1) >> 1;
+        if (!before(heap[i], heap[p])) break;
+        [heap[i], heap[p]] = [heap[p], heap[i]];
+        i = p;
+      }
+    },
+    pop() {
+      const top = heap[0];
+      const tail = heap.pop();
+      if (heap.length > 0) {
+        heap[0] = tail;
+        let i = 0;
+        for (;;) {
+          const l = 2 * i + 1;
+          const r = l + 1;
+          let m = i;
+          if (l < heap.length && before(heap[l], heap[m])) m = l;
+          if (r < heap.length && before(heap[r], heap[m])) m = r;
+          if (m === i) break;
+          [heap[i], heap[m]] = [heap[m], heap[i]];
+          i = m;
+        }
+      }
+      return top;
+    },
+  };
+}
+
 /**
  * Maximize rounded net profit over the borrow lattice (multiples of lotSize, default one
  * token unit, plus the capacity endpoint), independent of how large the source's capacity is.
  * quote(amount) must be nondecreasing, return raw repayment-token units, and return null
  * above the route's full-fill limit; the search is capped at the last quotable size.
- * Geometric seeds (powers of two) bracket the peak, golden-section refines it on the exact
- * quote down to SCAN_WIDTH lattice points, which are then scanned exactly.
+ *
+ * Search (per source): probe geometric seeds 1, 2, 4, ..., last and golden-section refine
+ * between the best seed's neighbours, then run best-first branch-and-bound over the gaps
+ * between the seeds. A monotone quote bounds every lattice index i in [l, r] by
+ * profit(i) <= quote(r) - repayment(l), so a gap is split (one quote at its midpoint) only
+ * while that bound can still beat the incumbent (or tie it at a smaller amount) and reach
+ * the smallest raw profit that nets > 0 wei after gas. An empty queue certifies the exact
+ * optimum over the whole lattice, for non-concave and multi-peak routes too. The search
+ * stops after SEARCH_BUDGET splits; a smooth peak never closes under a monotone-only bound,
+ * so there the result is the golden-section refine around the best point (exact when the
+ * profit is unimodal between its probed neighbours). Quotes per source, any capacity up to
+ * 2^128 - 1: <= 128 capacity probes + <= 129 seeds + 2 refines of <= 192 + SEARCH_BUDGET
+ * splits = 2,689 at most.
  */
 export function sizeFlashloan({
   sources, quote, maxBorrow, lotSize = null, gasUnits, baseFeePerGasWei, l1DataFeeWei,
@@ -134,14 +187,18 @@ export function sizeFlashloan({
       : -ceilDiv(-profit * numerator, denominator);
     // Gas is one constant per source, so the raw repayment-token profit orders lattice points
     // exactly as net wei does (toWei is monotone) at full token-unit resolution.
+    let bestIndex = 0n;
     let bestAmount = 0n;
     let bestProfit = NO_QUOTE;
+    const probed = [];
     function probe(i) {
       const amount = amountAt(i);
       const out = receive(amount);
+      probed.push(i);
       if (out === null) return NO_QUOTE;
       const profit = out - repayment(amount);
       if (profit > bestProfit || (profit === bestProfit && amount < bestAmount)) {
+        bestIndex = i;
         bestAmount = amount;
         bestProfit = profit;
       }
@@ -171,20 +228,56 @@ export function sizeFlashloan({
       }
       for (let i = a; i <= b; i++) probe(i);
     }
-    // Geometric seeds 1, 2, 4, ... plus the capacity endpoint bracket the peak at any
-    // capacity: for a concave profit the optimum lies between the best seed's neighbours.
+    // Golden-section between the best point's nearest probed neighbours (exact when the profit
+    // is unimodal there); before the search it makes the incumbent strong so the bound prunes early.
+    function refineAroundBest() {
+      let lo = bestIndex;
+      let hi = bestIndex;
+      for (const i of probed) {
+        if (i < bestIndex && (lo === bestIndex || i > lo)) lo = i;
+        if (i > bestIndex && (hi === bestIndex || i < hi)) hi = i;
+      }
+      refine(lo, hi);
+    }
+    // Smallest raw profit whose rounded wei value clears gas (net > 0); nothing below it can win.
+    const minWinProfit = ceilDiv((gasCostWei + 1n) * denominator, numerator);
+    // A gap [l, r] with quote(r) <= q may still hold the winner iff this holds for its bound.
+    const open = (l, bound) => bound >= minWinProfit
+      && (bound > bestProfit || (bound === bestProfit && amountAt(l) < bestAmount));
+    const queue = makeGapQueue();
+    const pushGap = (l, r, q) => {
+      if (l > r) return;
+      const bound = q - repayment(amountAt(l));
+      if (open(l, bound)) queue.push({ l, r, q, bound });
+    };
     const seeds = [];
     for (let i = 1n; i < last; i <<= 1n) seeds.push(i);
     seeds.push(last);
-    const vals = seeds.map(probe);
-    const peaks = seeds.map((_, k) => k).filter((k) => vals[k] > NO_QUOTE
-      && (k === 0 || vals[k] >= vals[k - 1]) && (k + 1 === seeds.length || vals[k] >= vals[k + 1]))
-      .sort((x, y) => vals[y] > vals[x] ? 1 : vals[y] < vals[x] ? -1 : x - y);
-    // Refine the best local peak, and a runner-up within 5% (non-concave multi-tick curves).
-    for (const k of peaks.slice(0, 2)) {
-      if (k !== peaks[0] && vals[k] * 20n < vals[peaks[0]] * 19n) continue;
-      refine(seeds[k > 0 ? k - 1 : 0], seeds[k + 1 < seeds.length ? k + 1 : k]);
+    const seedOut = seeds.map((i) => { probe(i); return receive(amountAt(i)); });
+    refineAroundBest();
+    const polishedIndex = bestIndex;
+    // amountAt(last) === cap is quotable, so every gap gets the nearest quotable seed to its right.
+    let rightQuote = seedOut[seeds.length - 1];
+    for (let k = seeds.length - 1; k >= 1; k--) {
+      if (seedOut[k] !== null) rightQuote = seedOut[k];
+      pushGap(seeds[k - 1] + 1n, seeds[k] - 1n, rightQuote);
     }
+    let splits = 0;
+    while (queue.size() > 0) {
+      const gap = queue.peek();
+      // The queue is ordered by (bound desc, l asc): once its head cannot win, nothing can.
+      if (!open(gap.l, gap.bound)) { queue.clear(); break; }
+      if (splits === SEARCH_BUDGET) break;
+      splits += 1;
+      queue.pop();
+      const mid = gap.l + (gap.r - gap.l) / 2n;
+      probe(mid);
+      const midOut = receive(amountAt(mid));
+      pushGap(gap.l, mid - 1n, midOut === null ? gap.q : midOut);
+      pushGap(mid + 1n, gap.r, gap.q);
+    }
+    // Budget spent before the bound closed: refine again if the search moved the best point.
+    if (queue.size() > 0 && bestIndex !== polishedIndex) refineAroundBest();
     const bestGross = bestProfit === NO_QUOTE ? 0n : toWei(bestProfit);
     const bestNet = bestGross - gasCostWei;
     if (bestAmount > 0n && bestNet > 0n && (!winner || bestNet > winner.netProfitWei)) {
