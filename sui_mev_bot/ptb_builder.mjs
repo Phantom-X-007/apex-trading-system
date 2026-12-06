@@ -1,4 +1,5 @@
 import { redactUrl } from './sui_rpc.mjs';
+import { formatTypeTag } from './sui_bcs_ptb.mjs';
 
 const BPS = 10_000n;
 const U64_MAX = (1n << 64n) - 1n;
@@ -493,8 +494,11 @@ export function buildOptimizedFlashloanPtb({
   compileCheck(allowed.size > 0, 'PACKAGE_ALLOWLIST_REQUIRED');
   const minimum = strictBigInt(minProfitMist, 'MIN_PROFIT_REQUIRED', 1n);
 
-  const coinType = routeDescriptors.coinType;
-  compileGuard('COIN_TYPE_INVALID', () => typeTag(coinType));
+  // Canonical form only (no whitespace / short-address aliases) in assetType and the coin::value read-back.
+  const coinType = compileGuard('COIN_TYPE_INVALID', () => {
+    typeTag(routeDescriptors.coinType);
+    return formatTypeTag(routeDescriptors.coinType);
+  });
 
   function moveTarget(target, code) {
     const [pkg, mod, fun] = compileGuard(code, () => abi(target));
@@ -589,13 +593,45 @@ export function buildOptimizedFlashloanPtb({
       const object = d.object ?? { kind: 'shared', objectId: poolKey, initialSharedVersion: d.initialSharedVersion,
         mutable: true };
       compileCheck(object.kind === 'shared' && objectKey(object.objectId) === poolKey, 'POOL_OBJECT_INVALID');
+      // A swap pool's reserves change: it must be a mutable shared input (never silently read-only).
+      compileCheck(object.mutable === true, 'POOL_OBJECT_NOT_MUTABLE');
       compileCheck(!usedLenderObjects.has(poolKey), 'FLASH_POOL_REUSED_IN_ROUTE');
+      const args = d.args ?? ['$object', '$coin'];
+      compileCheck(Array.isArray(args), 'SWAP_ARGS_INVALID');
+      for (const arg of args) {
+        if (arg && typeof arg === 'object' && arg.kind === 'shared') {
+          compileCheck(!usedLenderObjects.has(objectKey(arg.objectId)), 'FLASH_POOL_REUSED_IN_ROUTE');
+        }
+      }
       const outputIndex = d.outputIndex ?? 0;
-      compileCheck(Number.isInteger(outputIndex) && outputIndex >= 0 && outputIndex < 16, 'SWAP_OUTPUT_INVALID');
+      const returnCount = d.returnCount ?? 1;
+      compileCheck(Number.isInteger(returnCount) && returnCount >= 1 && returnCount <= 16, 'SWAP_OUTPUT_INVALID');
+      compileCheck(Number.isInteger(outputIndex) && outputIndex >= 0 && outputIndex < returnCount,
+        'SWAP_OUTPUT_INVALID');
+      // Move linearity: every sibling return value (Coin<T> has no `drop`) must be explicitly disposed of.
+      const extraOutputs = d.extraOutputs ?? [];
+      compileCheck(Array.isArray(extraOutputs) && extraOutputs.length === returnCount - 1, 'SWAP_OUTPUT_UNDISPOSED');
+      const disposals = extraOutputs.map((extra) => {
+        compileCheck(extra && Number.isInteger(extra.index) && extra.index >= 0 && extra.index < returnCount &&
+          extra.index !== outputIndex, 'SWAP_OUTPUT_UNDISPOSED');
+        compileCheck(['destroy_zero', 'sweep_treasury', 'merge_to_treasury'].includes(extra.action),
+          'SWAP_OUTPUT_DISPOSAL_INVALID');
+        const extraType = compileGuard('SWAP_OUTPUT_DISPOSAL_INVALID', () => {
+          typeTag(extra.coinType);
+          return formatTypeTag(extra.coinType);
+        });
+        return { index: extra.index, action: extra.action, coinType: extraType };
+      });
+      compileCheck(new Set(disposals.map((x) => x.index)).size === disposals.length, 'SWAP_OUTPUT_UNDISPOSED');
+      const zeroCoinType = d.zeroCoinType === undefined ? null
+        : compileGuard('SWAP_ARGS_INVALID', () => {
+          typeTag(d.zeroCoinType);
+          return formatTypeTag(d.zeroCoinType);
+        });
       return {
         poolId: poolKey, amountIn, amountOut, minOut: amountOut * (BPS - slippageBps) / BPS,
         target: swap.target, typeArgs: typeArgList(d.typeArgs, 'POOL_TYPE_ARGS_INVALID'),
-        args: d.args ?? ['$object', '$coin'], object, outCoinType: d.outCoinType, outputIndex,
+        args, object, outCoinType: d.outCoinType, outputIndex, returnCount, disposals, zeroCoinType,
       };
     });
     const outType = legs[0].outCoinType;
@@ -607,9 +643,9 @@ export function buildOptimizedFlashloanPtb({
       // Exact principal conservation: every borrowed base unit is routed, zero dust dropped or invented.
       compileCheck(allocated === totalBorrow, 'SPLIT_ALLOCATION_SUM_MISMATCH');
     } else {
-      compileCheck(allocated === strictBigInt(hop.amountIn, 'SPLIT_ALLOCATIONS_INVALID', 1n),
-        'SPLIT_ALLOCATION_SUM_MISMATCH');
-      compileCheck(allocated <= quotedOut, 'SPLIT_ALLOCATION_SUM_MISMATCH');
+      // Exact conservation between hops: the next hop routes precisely what the previous hop quoted out.
+      compileCheck(allocated === strictBigInt(hop.amountIn, 'SPLIT_ALLOCATIONS_INVALID', 1n) &&
+        allocated === quotedOut, 'SPLIT_ALLOCATION_SUM_MISMATCH');
     }
     quotedOut = legs.reduce((sum, leg) => sum + leg.amountOut, 0n);
     hopInType = outType;
@@ -630,7 +666,15 @@ export function buildOptimizedFlashloanPtb({
       clean.objectId = id;
       const existing = objects.get(id);
       if (existing) {
-        compileCheck(bytes.equals(existing.bytes), 'CONFLICTING_OBJECT_INPUTS');
+        if (!bytes.equals(existing.bytes)) {
+          // Same shared object requested read-only by one call and mutably by another: one mutable CallArg.
+          const prior = ptb.inputs[existing.reference.input];
+          compileCheck(clean.kind === 'shared' && prior.kind === 'shared' &&
+            exactUint(clean.initialSharedVersion, 'shared object version', 1n) ===
+            exactUint(prior.initialSharedVersion, 'shared object version', 1n), 'CONFLICTING_OBJECT_INPUTS');
+          prior.mutable = true;
+          existing.bytes = inputBytes(prior);
+        }
         return existing.reference;
       }
       objects.set(id, { bytes, reference: { input: ptb.inputs.length } });
@@ -664,7 +708,7 @@ export function buildOptimizedFlashloanPtb({
     const args = expandArgs(loan.borrowArgs, {
       $object: () => input(loan.object),
       $amount: () => pure('u64', loan.borrowAmount),
-    }, ['$amount'], 'BORROW_ARGS_INVALID');
+    }, ['$object', '$amount'], 'BORROW_ARGS_INVALID');
     const at = add({ kind: 'MoveCall', target: loan.borrowTarget, typeArgs: [...loan.typeArgs], args });
     return { coin: { result: at, index: 0 }, receipt: { result: at, index: 1 } };
   });
@@ -688,8 +732,20 @@ export function buildOptimizedFlashloanPtb({
         $coin: () => parts[index],
         $amountIn: () => pure('u64', leg.amountIn),
         $minOut: () => pure('u64', leg.minOut),
-      }, ['$coin'], 'SWAP_ARGS_INVALID');
+        $zeroCoin: () => {
+          compileCheck(leg.zeroCoinType !== null, 'SWAP_ARGS_INVALID');
+          return { result: add({ kind: 'MoveCall', target: '0x2::coin::zero', typeArgs: [leg.zeroCoinType], args: [] }) };
+        },
+      }, ['$object', '$coin'], 'SWAP_ARGS_INVALID');
       const at = add({ kind: 'MoveCall', target: leg.target, typeArgs: [...leg.typeArgs], args });
+      for (const extra of leg.disposals) {
+        const sibling = { result: at, index: extra.index };
+        if (extra.action === 'destroy_zero') {
+          add({ kind: 'MoveCall', target: '0x2::coin::destroy_zero', typeArgs: [extra.coinType], args: [sibling] });
+        } else {
+          add({ kind: 'TransferObjects', objects: [sibling], address: pure('address', treasuryNorm) });
+        }
+      }
       return { result: at, index: leg.outputIndex };
     });
     if (outputs.length > 1) add({ kind: 'MergeCoins', destination: outputs[0], sources: outputs.slice(1) });
@@ -703,7 +759,7 @@ export function buildOptimizedFlashloanPtb({
       $object: () => input(loan.object),
       $repayCoin: () => part,
       $receipt: () => receipts[index].receipt,
-    }, ['$repayCoin', '$receipt'], 'REPAY_ARGS_INVALID');
+    }, ['$object', '$repayCoin', '$receipt'], 'REPAY_ARGS_INVALID');
     add({ kind: 'MoveCall', target: loan.repayTarget, typeArgs: [...loan.typeArgs], args });
   });
 
