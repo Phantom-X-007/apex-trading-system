@@ -102,7 +102,7 @@ async function scan(rows, rpcOpts = {}) {
     // the rate history is seeded just below the read rate, so the scan sees a (positive) rebase this block
     const prev = (rpcOpts.rate ?? NEW) < PREV ? (rpcOpts.rate ?? NEW) - 10n ** 15n : PREV;
     const rateHistory = new Map(rows.map((r) => [r.opportunityId, { rateWad: prev, lastJumpBlock: 99n, lastJumpPrevRateWad: prev }]));
-    const out = await scanRebaseArb({ cfg: rebaseArbConfigFromEnv({ REBASE_ARB_VAULTS_FILE: file }), rpc, nowMs: NOW_MS, rateHistory, headLiveness: warm() });
+    const out = await scanRebaseArb({ cfg: rebaseArbConfigFromEnv({ REBASE_ARB_VAULTS_FILE: file }), rpc, nowMs: NOW_MS, rateHistory, headLiveness: warm(), tickCache: new Map() });
     return { out, rpc };
   }
   finally { fs.rmSync(dir, { recursive: true, force: true }); }
@@ -202,8 +202,9 @@ describe("W68 live-depth sizing (rebase arb)", () => {
 
   it("sizeRebaseRouteExact: zero capacity sizes zero with the binding named", () => {
     const quote = (x) => x;
-    assert.deepEqual(sizeRebaseRouteExact({ buyDexRedeem: true, newRateWad: NEW, vaultFeeBps: 0n, flashFeeBps: 0n, quote, vaultCapRaw: 0n, lenderRaw: E18, maxFlashRaw: E18 }), { amountRaw: 0n, profitRaw: 0n, drawRaw: 0n, binding: "vault_capacity" });
-    assert.equal(sizeRebaseRouteExact({ buyDexRedeem: true, newRateWad: NEW, vaultFeeBps: 0n, flashFeeBps: 0n, quote, vaultCapRaw: E18, lenderRaw: 0n, maxFlashRaw: E18 }).binding, "lender_liquidity");
+    const sc = { vaultScale: E18, assetScale: E18 };
+    assert.deepEqual(sizeRebaseRouteExact({ buyDexRedeem: true, newRateWad: NEW, ...sc, vaultFeeBps: 0n, flashFeeBps: 0n, quote, vaultCapRaw: 0n, lenderRaw: E18, maxFlashRaw: E18 }), { amountRaw: 0n, profitRaw: 0n, drawRaw: 0n, binding: "vault_capacity" });
+    assert.equal(sizeRebaseRouteExact({ buyDexRedeem: true, newRateWad: NEW, ...sc, vaultFeeBps: 0n, flashFeeBps: 0n, quote, vaultCapRaw: E18, lenderRaw: 0n, maxFlashRaw: E18 }).binding, "lender_liquidity");
   });
 
   it("healthy offline fixtures are unchanged and say they are statically sized; Pendle says why", async () => {
