@@ -1568,8 +1568,16 @@ export function loadEvmLiveConfig(env, spec) {
       if (!/^\d{1,30}$/.test(raw) || BigInt(raw) <= 0n) throw new LiveSignerError("CONFIG_INVALID", `${P}_MIN_NET_PROFIT_WEI_${cid} must be a positive integer`);
       return BigInt(raw);
     });
-    // (W67 KEEPERS-A: the max fee caps the base-fee part only, so a priority ceiling above it is valid; the tip is
-    // bounded by the profit share and the per-transaction cost cap)
+    // W67 KEEPERS-A: a spec that opts in (keepers_evm) reads <P>_MAX_FEE_GWEI as the cap on the BASE-FEE part only, so a
+    // priority ceiling above it is valid (the tip is bounded by the profit share, min net profit and the per-transaction
+    // cost cap). Every other bot keeps the inclusive cap maxFeePerGas <= maxFeeWei exactly as before.
+    c.maxFeeCapsBaseOnly = spec.maxFeeCapsBaseOnly === true;
+    if (!c.maxFeeCapsBaseOnly && c.maxFeeWei !== undefined && c.maxPriorityFeeWei !== undefined && c.maxPriorityFeeWei > c.maxFeeWei) {
+      problems.push(`chain ${cid}: max priority fee exceeds max fee`);
+    }
+    if (!c.maxFeeCapsBaseOnly && c.maxFeeWei !== undefined && c.minPriorityFeeWei !== undefined && c.minPriorityFeeWei > c.maxFeeWei) {
+      problems.push(`chain ${cid}: min priority fee exceeds max fee`);
+    }
     if (c.minPriorityFeeWei !== undefined && c.maxPriorityFeeWei !== undefined && c.minPriorityFeeWei > c.maxPriorityFeeWei) {
       problems.push(`chain ${cid}: min priority fee exceeds max priority fee`);
     }
@@ -1647,6 +1655,13 @@ export function computePriorityBid({
     }
   }
   if (bid > maxPriorityWei) bid = maxPriorityWei;
+  // the profit budget binds a hint too: net - gasLimit x bid >= minNetProfitWei (never below the floor; when even the
+  // floor breaks it, the caller's NET_BELOW_MIN gate refuses the plan)
+  if (typeof minNetProfitWei === "bigint" && minNetProfitWei > 0n && typeof expectedProfitWei === "bigint" && typeof gasLimit === "bigint" && gasLimit > 0n) {
+    const budget = expectedProfitWei - gasLimit * baseFeeWei - minNetProfitWei;
+    const perGas = budget > 0n ? budget / gasLimit : 0n;
+    if (bid > perGas) bid = perGas > minPriorityWei ? perGas : minPriorityWei;
+  }
   if (typeof maxTxCostWei === "bigint" && maxTxCostWei > 0n && typeof gasLimit === "bigint" && gasLimit > 0n) {
     const basePart = typeof maxFeeBaseWei === "bigint" ? maxFeeBaseWei : baseFeeWei;
     const room = maxTxCostWei / gasLimit - basePart;
@@ -2105,9 +2120,10 @@ function createNonceMark(file, fsImpl) {
         return { corrupt: true };
       }
     },
-    write(next, lastHash = null) {
+    write(next, lastHash = null, { lastHashCharged = false } = {}) {
       try {
-        fsyncWrite(fsImpl, file, `${JSON.stringify({ schema: "APEX_EVM_LIVE_NONCE_MARK_V1", next, lastHash })}\n`);
+        const doc = { schema: "APEX_EVM_LIVE_NONCE_MARK_V1", next, lastHash, ...(lastHashCharged ? { lastHashCharged: true } : {}) };
+        fsyncWrite(fsImpl, file, `${JSON.stringify(doc)}\n`);
         return true;
       } catch {
         return false;
@@ -2225,7 +2241,22 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
    * After a settle: a mined record moves the mark past its nonce; any other outcome leaves it at the record's nonce and
    * remembers the hash (only that hash, found mined later, can explain a +1 nonce without a foreign transaction).
    */
-  const markSettled = (ch, rec, mined) => ch.mark.write(mined ? rec.nonce + 1 : rec.nonce, mined ? null : lc(rec.hash));
+  const markSettled = (ch, rec, mined, charged = false) => ch.mark.write(mined ? rec.nonce + 1 : rec.nonce, mined ? null : lc(rec.hash), { lastHashCharged: charged });
+
+  /**
+   * W67 P2 #7: hashes already charged to the breaker. In memory for this session, plus a best-effort `breakerCharged`
+   * flag on the journal record, so a transient SETTLE_FAILED retry (even after a restart) never charges twice.
+   */
+  const chargedHashes = new Set();
+  const alreadyCharged = (rec) => chargedHashes.has(lc(rec.hash)) || rec.breakerCharged === true;
+  const noteCharged = (ch, rec) => {
+    chargedHashes.add(lc(rec.hash));
+    try {
+      ch.journal.update({ breakerCharged: true });
+    } catch {
+      // the in-memory set still holds for this session
+    }
+  };
 
   /** null when the chain's latest nonce is the one this journal accounts for; else refuse (and record) FOREIGN_NONCE. */
   async function foreignNonceProblem(ch, latest) {
@@ -2238,9 +2269,20 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       return null;
     }
     if (BigInt(m.next) === latest) return null;
-    if (latest === BigInt(m.next) + 1n && m.lastHash && await receiptFromAnyEndpoint(ch, m.lastHash)) {
-      // our own last transaction did land after all (a lagging read node): account for it, nothing foreign happened
-      if (!ch.mark.write(Number(latest), m.lastHash)) return "NONCE_MARK_UNWRITABLE (nothing was signed)";
+    const found = latest === BigInt(m.next) + 1n && m.lastHash ? await receiptFromAnyEndpoint(ch, m.lastHash) : null;
+    if (found) {
+      // our own last transaction did land after all (a lagging read node / a late landing): account for it, nothing
+      // foreign happened. W67 KEEPERS-A-3: a REVERT found here was settled uncharged (expired / dropped) unless the mark
+      // says it was already charged (UNKNOWN_OUTCOME worst case): charge gasUsed x effectiveGasPrice exactly once.
+      const rc = found.rc;
+      if (rc.status === "0x0" && m.lastHashCharged !== true && !chargedHashes.has(lc(m.lastHash))) {
+        const gasCostWei = parseQuantity(rc.gasUsed ?? "0x0", "gasUsed") * (rc.effectiveGasPrice ? parseQuantity(rc.effectiveGasPrice, "effectiveGasPrice") : 0n);
+        chargedHashes.add(lc(m.lastHash));
+        stats.reverted += 1;
+        breaker.recordRevert({ chainId: ch.cfg.chainId, gasCostWei, outcome: "REVERTED", hash: m.lastHash });
+        emit("LIVE_TX_REVERTED", { chainId: ch.cfg.chainId, hash: m.lastHash, nonce: Number(m.next), gasCostWei: gasCostWei.toString(), late: true });
+      }
+      if (!ch.mark.write(Number(latest), m.lastHash, { lastHashCharged: true })) return "NONCE_MARK_UNWRITABLE (nothing was signed)";
       emit("LIVE_NONCE_MARK_HEALED", { chainId: ch.cfg.chainId, hash: m.lastHash, nonce: Number(latest) });
       return null;
     }
@@ -2248,11 +2290,17 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     return `FOREIGN_NONCE: chain nonce ${latest} != journal ${m.next}; a transaction this journal does not know used this key. Check the wallet, then remove ${path.basename(ch.mark.file)}`;
   }
 
-  /** W67 KEEPERS-A-3: the first valid receipt for `hash` from the failover client or ANY single read endpoint, else null. */
+  /**
+   * W67 KEEPERS-A-3: the first valid receipt for `hash` from the failover client or ANY single read endpoint, with the
+   * client that served it ({ rc, rpc }), else null.
+   */
   async function receiptFromAnyEndpoint(ch, hash) {
     const clients = [ch.rpc, ...(ch.receiptRpcs ?? [])];
     const answers = await Promise.allSettled(clients.map((r) => r.call("eth_getTransactionReceipt", [hash])));
-    for (const a of answers) if (a.status === "fulfilled" && isValidMinedReceipt(a.value, hash)) return a.value;
+    for (let i = 0; i < answers.length; i++) {
+      const a = answers[i];
+      if (a.status === "fulfilled" && isValidMinedReceipt(a.value, hash)) return { rc: a.value, rpc: clients[i] };
+    }
     return null;
   }
 
@@ -2261,23 +2309,44 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
    * view such as balanceOf(beneficiary) read at the receipt's block and the block before; native wei = delta x num /
    * den). { probed: false } without a probe; { probed: true, wei: null } when the probe could not be read.
    */
-  async function realizedProfitOf(ch, rec, rc) {
+  async function realizedProfitOf(ch, rec, rc, servedBy = null) {
     const p = rec.realizedProbe;
     if (!p) return { probed: false, wei: null };
+    let bn;
     try {
-      const bn = parseQuantity(rc.blockNumber, "block number");
-      if (bn <= 0n) return { probed: true, wei: null };
-      const at = (n) => ch.rpc.call("eth_call", [{ to: p.to, data: p.data }, toQuantity(n)]);
-      const [after, before] = await Promise.all([at(bn), at(bn - 1n)]);
-      const delta = word(after) - word(before);
-      return { probed: true, wei: delta > 0n ? (delta * BigInt(p.scaleNum)) / BigInt(p.scaleDen) : 0n };
+      bn = parseQuantity(rc.blockNumber, "block number");
     } catch {
       return { probed: true, wei: null };
     }
+    if (bn <= 0n) return { probed: true, wei: null };
+    const blockHash = typeof rc.blockHash === "string" && HASH_RE.test(lc(rc.blockHash)) ? lc(rc.blockHash) : null;
+    // the endpoint that served the receipt first (a lagging primary may not have the block yet), then every other one
+    const clients = [...new Set([servedBy, ...(ch.receiptRpcs ?? []), ch.rpc].filter(Boolean))];
+    for (const rpc of clients) {
+      try {
+        let afterTag = toQuantity(bn);
+        let beforeTag = toQuantity(bn - 1n);
+        if (blockHash) {
+          // pin the read to the receipt's block: this endpoint's block bn must BE that block (no reorg / other fork),
+          // then read by EIP-1898 block hash at it and at its parent
+          const blk = await rpc.call("eth_getBlockByNumber", [toQuantity(bn), false]);
+          if (!blk || lc(blk.hash) !== blockHash || !HASH_RE.test(lc(blk.parentHash ?? ""))) continue;
+          afterTag = { blockHash };
+          beforeTag = { blockHash: lc(blk.parentHash) };
+        }
+        const at = (tag) => rpc.call("eth_call", [{ to: p.to, data: p.data }, tag]);
+        const [after, before] = await Promise.all([at(afterTag), at(beforeTag)]);
+        const delta = word(after) - word(before);
+        return { probed: true, wei: delta > 0n ? (delta * BigInt(p.scaleNum)) / BigInt(p.scaleDen) : 0n };
+      } catch {
+        // try the next endpoint
+      }
+    }
+    return { probed: true, wei: null };
   }
 
   /** Account one mined receipt for the journalled record exactly once, then settle it. */
-  async function settleMined(ch, rec, rc) {
+  async function settleMined(ch, rec, rc, servedBy = null) {
     const chainId = ch.cfg.chainId;
     const gasUsed = parseQuantity(rc.gasUsed ?? "0x0", "gasUsed");
     const price = rc.effectiveGasPrice ? parseQuantity(rc.effectiveGasPrice, "effectiveGasPrice") : BigInt(rec.maxFeePerGas ?? 0);
@@ -2286,9 +2355,12 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     const expectedProfitWei = /^\d{1,78}$/.test(String(rec.expectedProfitWei ?? "")) ? BigInt(rec.expectedProfitWei) : null;
     let realized = { probed: false, wei: null };
     let netLossWei = 0n;
-    if (ok) {
+    const charged = alreadyCharged(rec);
+    if (charged) {
+      // a SETTLE_FAILED retry: the breaker already saw this hash; only the settle is retried
+    } else if (ok) {
       stats.succeeded += 1;
-      realized = await realizedProfitOf(ch, rec, rc);
+      realized = await realizedProfitOf(ch, rec, rc, servedBy);
       if (realized.probed && realized.wei === null) {
         // the reward could not be measured: never reset the revert streak on an unproven win (and never charge a winner)
         emit("LIVE_TX_REALIZED_UNKNOWN", { chainId, hash: rec.hash, nonce: rec.nonce, gasCostWei: gasCostWei.toString() });
@@ -2300,9 +2372,11 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       } else {
         breaker.recordSuccess({ chainId, gasCostWei, expectedProfitWei, realizedProfitWei: realized.wei, hash: rec.hash });
       }
+      noteCharged(ch, rec);
     } else {
       stats.reverted += 1;
       breaker.recordRevert({ chainId, gasCostWei, outcome: "REVERTED", hash: rec.hash });
+      noteCharged(ch, rec);
     }
     if (!ch.journal.settle(rec.hash)) return (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash });
     markSettled(ch, rec, true);
@@ -2325,7 +2399,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     if (!rec) return (ch.lastReconcile = { state: "CLEAR" });
     try {
       const rc = await ch.rpc.call("eth_getTransactionReceipt", [rec.hash]);
-      if (isValidMinedReceipt(rc, rec.hash)) return await settleMined(ch, rec, rc);
+      if (isValidMinedReceipt(rc, rec.hash)) return await settleMined(ch, rec, rc, ch.rpc);
       const [latestHex, head] = await Promise.all([
         ch.rpc.call("eth_getTransactionCount", [rec.from, "latest"]),
         ch.rpc.call("eth_getBlockByNumber", ["latest", false]),
@@ -2337,7 +2411,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         // can come from different (lagging / load-balanced) backends, so ask EVERY configured read endpoint first; a
         // receipt found anywhere is accounted exactly (a revert charges gasUsed x effectiveGasPrice to the breaker).
         const again = await receiptFromAnyEndpoint(ch, rec.hash);
-        if (again) return await settleMined(ch, rec, again);
+        if (again) return await settleMined(ch, rec, again.rc, again.rpc);
         // Still unseen: another transaction used the nonce, or every endpoint lags. Fail closed: unless the bytes never
         // left this process, charge the worst case (gasLimit x maxFeePerGas) to the breaker as an UNKNOWN_OUTCOME (it
         // counts toward the revert streak, so repeated consumed-by-other trips it), then settle (the nonce can never
@@ -2345,11 +2419,16 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         let chargedWei = 0n;
         if (rec.state !== "SIGNED_NOT_SENT") {
           chargedWei = worstCaseGasWei(rec);
-          stats.unknownOutcome = (stats.unknownOutcome ?? 0) + 1;
-          breaker.recordRevert({ chainId, gasCostWei: chargedWei, outcome: "UNKNOWN_OUTCOME", hash: rec.hash });
+          if (!alreadyCharged(rec)) {
+            stats.unknownOutcome = (stats.unknownOutcome ?? 0) + 1;
+            breaker.recordRevert({ chainId, gasCostWei: chargedWei, outcome: "UNKNOWN_OUTCOME", hash: rec.hash });
+            noteCharged(ch, rec);
+          }
         }
         if (!ch.journal.settle(rec.hash)) return (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash });
-        markSettled(ch, rec, false); // the mark stays at rec.nonce: the next send sees FOREIGN_NONCE until our hash is found
+        // the mark stays at rec.nonce: the next send sees FOREIGN_NONCE until our hash is found (and, if found reverted,
+        // is not charged again: lastHashCharged)
+        markSettled(ch, rec, false, chargedWei > 0n);
         stats.reconciled += 1;
         emit("LIVE_NONCE_CONSUMED_BY_OTHER", { chainId, hash: rec.hash, nonce: rec.nonce, chargedWei: chargedWei.toString() });
         return (ch.lastReconcile = { state: "NONCE_CONSUMED_BY_OTHER", hash: rec.hash, chargedWei: chargedWei.toString() });
@@ -2364,6 +2443,9 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       if (rec.mode === "relays" && rec.expiring === true) {
         const maxBlock = BigInt(rec.maxBlockNumber ?? "0");
         if (headNum > maxBlock + 1n) {
+          // W67 KEEPERS-A-3: a lagging primary can show a stale nonce AND no receipt; ask every endpoint before expiring
+          const late = await receiptFromAnyEndpoint(ch, rec.hash);
+          if (late) return await settleMined(ch, rec, late.rc, late.rpc);
           if (!ch.journal.settle(rec.hash)) return (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash });
           markSettled(ch, rec, false);
           stats.reconciled += 1;
@@ -2376,6 +2458,8 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       const known = await ch.rpc.call("eth_getTransactionByHash", [rec.hash]);
       if (known && typeof known === "object" && lc(known.hash) === lc(rec.hash)) return (ch.lastReconcile = { state: "PENDING_KNOWN", hash: rec.hash });
       if (known === null && now() - Number(rec.signedAtMs ?? now()) > config.dropAfterMs) {
+        const late = await receiptFromAnyEndpoint(ch, rec.hash);
+        if (late) return await settleMined(ch, rec, late.rc, late.rpc);
         if (!ch.journal.settle(rec.hash)) return (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash });
         markSettled(ch, rec, false);
         stats.reconciled += 1;
@@ -2525,24 +2609,39 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       const windowBlocks = c.submitMode === "relays" ? BigInt(ch.submitter.bundleBlocks ?? config.bundleBlocks ?? 3) : 1n;
       let windowBaseFee = baseFee;
       for (let i = 0n; i < windowBlocks; i++) windowBaseFee = (windowBaseFee * 1_125n + 999n) / 1_000n;
-      if (windowBaseFee + c.minPriorityFeeWei > c.maxFeeWei) return skip("GAS_CAP", `WINDOW_BASE_FEE_ABOVE_CAP: ${windowBaseFee} > ${c.maxFeeWei}`);
+      if (c.maxFeeCapsBaseOnly ? windowBaseFee > c.maxFeeWei : windowBaseFee + c.minPriorityFeeWei > c.maxFeeWei) {
+        return skip("GAS_CAP", `WINDOW_BASE_FEE_ABOVE_CAP: ${windowBaseFee} > ${c.maxFeeWei}`);
+      }
       if (typeof effectiveProfitWei !== "bigint") {
         return skip("PLAN_INVALID", plan.kind === "V3" ? "PROFIT_WEI_UNKNOWN: V3 profit in native wei is required" : "EOA plans need expectedProfitWei (simulation-verified profit)");
       }
       if (effectiveProfitWei <= 0n) {
         return skip("UNPROFITABLE", `NET_BELOW_MIN: ${effectiveProfitWei}`);
       }
-      // W67 KEEPERS-A: maxFeeWei caps the base-fee part (2x base-fee inclusion headroom, at least the window bound);
-      // the profit-share tip rides on top, bounded by the priority ceiling, the per-transaction cost cap and the
-      // minimum net profit (computePriorityBid), so the 0.05 ETH / 0.01 native worst case stays the absolute bound.
       const baseHeadroom = baseFee * 2n > windowBaseFee ? baseFee * 2n : windowBaseFee;
-      const maxFeeBase = baseHeadroom > c.maxFeeWei ? c.maxFeeWei : baseHeadroom;
-      const priority = computePriorityBid({
-        expectedProfitWei: effectiveProfitWei, gasLimit, baseFeeWei: windowBaseFee, minPriorityWei: c.minPriorityFeeWei,
-        maxPriorityWei: c.maxPriorityFeeWei, bidBps: config.priorityBidBps ?? 0, hintWei: plan.priorityFeeHintWei ?? null,
-        maxTxCostWei: c.maxTxCostWei, maxFeeBaseWei: maxFeeBase, minNetProfitWei: c.minNetProfitWei,
-      });
-      const maxFee = maxFeeBase + priority;
+      let priority;
+      let maxFee;
+      if (c.maxFeeCapsBaseOnly) {
+        // W67 KEEPERS-A (opt-in): maxFeeWei caps the base-fee part (2x base-fee inclusion headroom, at least the window
+        // bound); the profit-share tip rides on top, bounded by the priority ceiling, the per-transaction cost cap and
+        // the minimum net profit (computePriorityBid), so the 0.05 ETH worst case stays the absolute bound.
+        const maxFeeBase = baseHeadroom > c.maxFeeWei ? c.maxFeeWei : baseHeadroom;
+        priority = computePriorityBid({
+          expectedProfitWei: effectiveProfitWei, gasLimit, baseFeeWei: windowBaseFee, minPriorityWei: c.minPriorityFeeWei,
+          maxPriorityWei: c.maxPriorityFeeWei, bidBps: config.priorityBidBps ?? 0, hintWei: plan.priorityFeeHintWei ?? null,
+          maxTxCostWei: c.maxTxCostWei, maxFeeBaseWei: maxFeeBase, minNetProfitWei: c.minNetProfitWei,
+        });
+        maxFee = maxFeeBase + priority;
+      } else {
+        // inclusive cap (every other bot, unchanged): maxFeePerGas <= maxFeeWei, a cap-pinned bid shrinks to the headroom
+        priority = computePriorityBid({
+          expectedProfitWei: effectiveProfitWei, gasLimit, baseFeeWei: windowBaseFee, minPriorityWei: c.minPriorityFeeWei,
+          maxPriorityWei: c.maxPriorityFeeWei, bidBps: config.priorityBidBps ?? 0, hintWei: plan.priorityFeeHintWei ?? null,
+        });
+        if (windowBaseFee + priority > c.maxFeeWei) priority = c.maxFeeWei - windowBaseFee;
+        maxFee = baseHeadroom + priority;
+        if (maxFee > c.maxFeeWei) maxFee = c.maxFeeWei;
+      }
       const worstCost = gasLimit * maxFee;
       if (worstCost > c.maxTxCostWei) return skip("GAS_CAP", `TX_COST_ABOVE_CAP: ${worstCost}`);
       const expectedCost = gasLimit * (windowBaseFee + priority);
