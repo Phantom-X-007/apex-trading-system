@@ -1546,7 +1546,14 @@ export function createSnapshotKlendFlashFeeReader({
     } catch (err) {
       throw missing(errText(err, 80));
     }
-    return { flashLoanFeeSf, source: "live_pool_snapshot", snapshotSlot: String(doc.slot ?? "") };
+    // W68: the same snapshot's KLend WSOL liquidity bounds an execution-time re-size (absent / malformed = no live bound).
+    let availableLiquidityLamports = null;
+    try {
+      availableLiquidityLamports = toStrictBigInt(kr.availableLiquidityLamports, "availableLiquidityLamports", { min: 0n, max: KAMINO_U64_MAX });
+    } catch {
+      availableLiquidityLamports = null;
+    }
+    return { flashLoanFeeSf, availableLiquidityLamports, source: "live_pool_snapshot", snapshotSlot: String(doc.slot ?? "") };
   };
 }
 

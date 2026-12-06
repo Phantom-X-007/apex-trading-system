@@ -54,7 +54,7 @@ import {
 } from "./sol_rpc_safety.mjs";
 import { KAMINO_U64_MAX } from "./lending_liq_scanner.mjs";
 import { DRIFT_DSOL_MINT, isDriftLst } from "./live_pool_snapshot_writer.mjs";
-import { TRIANGULAR_KIND, TRIANGULAR_TOKEN_MINTS } from "./live_opportunity_producer.mjs";
+import { DEFAULT_PRODUCER_MAX_BORROW_LAMPORTS, TRIANGULAR_KIND, TRIANGULAR_TOKEN_MINTS } from "./live_opportunity_producer.mjs";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   JITO_TIP_ACCOUNTS,
@@ -910,6 +910,67 @@ export function flooredQuote(q, required) {
   const slip = [q.slippageBps, ((q.outAmount - required) * 10_000n) / q.outAmount].reduce((a, b) => (a < b ? a : b));
   const min = (q.outAmount * (10_000n - slip)) / 10_000n;
   return { ...q, slippageBps: slip, minOutAmount: min, quoteResponse: { ...q.quoteResponse, slippageBps: Number(slip), otherAmountThreshold: min.toString() } };
+}
+
+/** W68: execution-time flash re-size. 8 round trips = 16 Jupiter quote calls (3 run in parallel, then 5 one at a time). */
+export const DEFAULT_RESIZE_MAX_EVALUATIONS = 8;
+export const DEFAULT_RESIZE_BUDGET_MS = 750;
+/** The owner's "arm small" borrow cap (same figure as the producer's default); a re-size never borrows above it. */
+export const RESIZE_MAX_BORROW_LAMPORTS = DEFAULT_PRODUCER_MAX_BORROW_LAMPORTS;
+const GOLDEN_NUM = 618_034n;
+const GOLDEN_DEN = 1_000_000n;
+
+/**
+ * Golden-section search for the borrow with the best score on the `step` grid in [lo, hi]. `evaluate(borrow)` resolves to
+ * `{ score }` (or null / throws = infeasible); the best evaluated point wins and the producer's size wins ties. Round one
+ * evaluates the producer's size and both interior points in parallel; at most `maxEvaluations` points in all. When the
+ * injected clock passes `budgetMs`, or nothing better than the producer's size is feasible, the producer's size is kept.
+ */
+export async function resizeFlashBorrow({ producerBorrow, lo, hi, step, evaluate, maxEvaluations = DEFAULT_RESIZE_MAX_EVALUATIONS, budgetMs = DEFAULT_RESIZE_BUDGET_MS, nowFn = Date.now }) {
+  const cache = new Map();
+  const startMs = nowFn();
+  const at = (b) => {
+    if (!cache.has(b)) cache.set(b, Promise.resolve().then(() => evaluate(b)).catch(() => null));
+    return cache.get(b);
+  };
+  const keep = (reason) => ({ borrowLamports: producerBorrow, resized: false, reason, evaluations: cache.size, result: null });
+  if (!(step > 0n && lo >= 1n && hi >= lo)) return keep("RESIZE_RANGE_EMPTY");
+  const snap = (b) => (b <= lo ? lo : b >= hi ? hi : lo + ((b - lo) / step) * step);
+  const val = async (b) => (await at(b))?.score ?? null;
+  const better = (x, y) => x !== null && (y === null || x > y);
+  let a = lo;
+  let d = hi;
+  let x1 = snap(d - ((d - a) * GOLDEN_NUM) / GOLDEN_DEN);
+  let x2 = snap(a + ((d - a) * GOLDEN_NUM) / GOLDEN_DEN);
+  await Promise.all([at(producerBorrow), at(x1), at(x2)]);
+  while (cache.size < maxEvaluations && x2 - x1 >= step && nowFn() - startMs <= budgetMs) {
+    if (better(await val(x2), await val(x1))) {
+      a = x1;
+      x1 = x2;
+      x2 = snap(a + ((d - a) * GOLDEN_NUM) / GOLDEN_DEN);
+      if (x2 <= x1) x2 = x1 + step <= d ? x1 + step : x1;
+      if (x2 === x1 || cache.has(x2)) break;
+      await at(x2);
+    } else {
+      d = x2;
+      x2 = x1;
+      x1 = snap(d - ((d - a) * GOLDEN_NUM) / GOLDEN_DEN);
+      if (x1 >= x2) x1 = x2 - step >= a ? x2 - step : x2;
+      if (x1 === x2 || cache.has(x1)) break;
+      await at(x1);
+    }
+  }
+  if (nowFn() - startMs > budgetMs) return { ...keep("RESIZE_BUDGET_EXCEEDED"), result: await at(producerBorrow) };
+  // A producer size above today's bound (cap / live KLend liquidity) never wins; it stays only as the no-feasible fallback.
+  let best = producerBorrow;
+  let bestScore = producerBorrow >= lo && producerBorrow <= hi ? await val(producerBorrow) : null;
+  for (const b of cache.keys()) {
+    if (b < lo || b > hi) continue;
+    const s = await val(b);
+    if (better(s, bestScore)) [best, bestScore] = [b, s];
+  }
+  if (bestScore === null) return keep("RESIZE_NO_FEASIBLE_SIZE");
+  return { borrowLamports: best, resized: best !== producerBorrow, reason: best !== producerBorrow ? "RESIZED" : "PRODUCER_SIZE_BEST", evaluations: cache.size, result: await at(best) };
 }
 
 function candidateId(c) {
@@ -2155,6 +2216,8 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
     return {
       expectedFlashFeeBps,
       onchainFlashLoanFeeSf,
+      // Live KLend WSOL liquidity from the same snapshot (bounds an execution-time re-size; never the producer's size).
+      availableLiquidityLamports: typeof liveFee.availableLiquidityLamports === "bigint" ? liveFee.availableLiquidityLamports : null,
     };
   };
   const floorOf = (borrowLamports, feeOverrides = {}) => {
@@ -2170,12 +2233,64 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
   };
   const probe = requiredOut(ex?.borrowLamports ?? candidate?.borrowSolLamports ?? 1n);
   if (!probe.ok) return { ok: false, reason: probe.reason };
+  /**
+   * W68 execution-time re-size of a live-producer candidate (it carries `producer.borrowRange`): search
+   * [range.min, min(range.max, 50 SOL cap, cfg.maxBorrowLamports, live KLend liquidity)] with fresh round-trip quotes. Each
+   * size scores `out - floorOf(size)` (= net after flash fee, tip, tx fee, minus min profit) and is feasible only when the
+   * floor holds and the plan's tip (already clamped and gas-checked) stays <= maxTipShareBps x surplus at that size (#748).
+   * Anything else (no range, re-size off, budget passed, nothing feasible) keeps the producer's size.
+   */
+  const resizeProducerBorrow = async (producerBorrow, feeOverrides, quoteRoundTrip) => {
+    const range = candidate?.producer?.borrowRange;
+    const keep = (reason) => ({ borrowLamports: producerBorrow, resized: false, reason, evaluations: 0, result: null });
+    if (cfg.resizeBorrow === false || !range || typeof range !== "object") return keep("RESIZE_NOT_APPLICABLE");
+    let lo;
+    let hi;
+    let step;
+    let minProfit;
+    let maxShareBps;
+    let maxEvaluations;
+    let budgetMs;
+    try {
+      lo = big(range.min, "borrowRange.min", { min: 1n });
+      step = big(range.step, "borrowRange.step", { min: 1n });
+      hi = minBig(big(range.max, "borrowRange.max", { min: 1n }), RESIZE_MAX_BORROW_LAMPORTS);
+      if (cfg.maxBorrowLamports !== undefined && cfg.maxBorrowLamports !== null) hi = minBig(hi, big(cfg.maxBorrowLamports, "maxBorrowLamports"));
+      if (typeof feeOverrides.availableLiquidityLamports === "bigint") hi = minBig(hi, feeOverrides.availableLiquidityLamports);
+      minProfit = big(cfg.minProfitLamports, "minProfitLamports", { min: 1n });
+      maxShareBps = big(cfg.maxTipShareBps ?? cfg.maxTipShareBp ?? DEFAULT_FLASH_MAX_TIP_SHARE_BPS, "maxTipShareBps", { min: 1n, max: 10_000n });
+      maxEvaluations = Number(big(cfg.resizeMaxEvaluations ?? DEFAULT_RESIZE_MAX_EVALUATIONS, "resizeMaxEvaluations", { min: 3n, max: 32n }));
+      budgetMs = Number(big(cfg.resizeBudgetMs ?? DEFAULT_RESIZE_BUDGET_MS, "resizeBudgetMs", { min: 1n, max: 5_000n }));
+    } catch (err) {
+      return keep(`RESIZE_RANGE_INVALID: ${errText(err, 60)}`);
+    }
+    if (hi < lo) return keep("RESIZE_RANGE_EMPTY");
+    return resizeFlashBorrow({
+      producerBorrow,
+      lo,
+      hi,
+      step,
+      maxEvaluations,
+      budgetMs,
+      nowFn: typeof cfg.resizeNowFn === "function" ? cfg.resizeNowFn : Date.now,
+      evaluate: async (borrow) => {
+        const legs = await quoteRoundTrip(borrow);
+        const required = floorOf(borrow, feeOverrides);
+        const out = legs.leg2.outAmount;
+        if (typeof out !== "bigint" || out < required) return null;
+        const surplus = out - required + tipLamports + minProfit; // out - borrow - flash fee - tx fee
+        if (tipLamports * 10_000n > surplus * maxShareBps) return null;
+        return { score: out - required, legs };
+      },
+    });
+  };
 
   if (ex && typeof ex === "object") {
     const provider = String(ex.flashProvider ?? candidate.flashProvider ?? "").toLowerCase();
     if (provider !== "klend" && provider !== "marginfi") return { ok: false, reason: "EXECUTION_FLASH_PROVIDER_UNVERIFIED" };
-    // MarginFi's repaid asset and source account are not typed fields, so its floor cannot be computed in lamports.
-    if (provider !== "klend") return { ok: false, reason: "PROFIT_FLOOR_UNCOMPUTABLE: marginfi repay asset unverified" };
+    // MarginFi stays refused: no verified Bank layout (liquidity / fee / flash-enabled offsets) and no IDL-pinned account
+    // order for lending_account_borrow / repay in the repo, so its repay cannot be checked against the floor in lamports.
+    if (provider !== "klend") return { ok: false, reason: "PROFIT_FLOOR_UNCOMPUTABLE: marginfi bank layout and borrow/repay accounts unverified" };
     return {
       ok: true,
       source: "upstream_execution",
@@ -2237,25 +2352,33 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
       ...(tipCalibration ? { tipCalibration } : {}),
       ...(tipClampedFromLamports !== null ? { tipClampedFromLamports } : {}),
       async build({ payer, tipAccount }) {
-        const borrowLamports = big(candidate.borrowSolLamports, "borrowSolLamports", { min: 1n });
+        const producerBorrow = big(candidate.borrowSolLamports, "borrowSolLamports", { min: 1n });
         const feeOverrides = await resolveFeeOverrides(klendWsol.accounts.reserve);
+        const quoteRoundTrip = async (borrow) => {
+          const q1 = await jupiter.quote({
+            inputMint: WSOL_MINT,
+            outputMint: candidate.lstMint,
+            amount: borrow,
+            slippageBps,
+            ...(label ? (buyOnDex ? { dexes: label } : { excludeDexes: label }) : {}),
+            maxAccounts: 24,
+          });
+          const q2 = await jupiter.quote({
+            inputMint: candidate.lstMint,
+            outputMint: WSOL_MINT,
+            amount: q1.minOutAmount,
+            slippageBps,
+            ...(label ? (buyOnDex ? { excludeDexes: label } : { dexes: label }) : {}),
+            maxAccounts: 24,
+          });
+          return { leg1: q1, leg2: q2 };
+        };
+        const sizing = await resizeProducerBorrow(producerBorrow, feeOverrides, quoteRoundTrip);
+        const borrowLamports = sizing.borrowLamports;
         const required = floorOf(borrowLamports, feeOverrides);
-        const leg1 = await jupiter.quote({
-          inputMint: WSOL_MINT,
-          outputMint: candidate.lstMint,
-          amount: borrowLamports,
-          slippageBps,
-          ...(label ? (buyOnDex ? { dexes: label } : { excludeDexes: label }) : {}),
-          maxAccounts: 24,
-        });
-        const leg2 = flooredQuote(await jupiter.quote({
-          inputMint: candidate.lstMint,
-          outputMint: WSOL_MINT,
-          amount: leg1.minOutAmount,
-          slippageBps,
-          ...(label ? (buyOnDex ? { excludeDexes: label } : { dexes: label }) : {}),
-          maxAccounts: 24,
-        }), required);
+        const legs = sizing.result?.legs ?? (await quoteRoundTrip(borrowLamports));
+        const leg1 = legs.leg1;
+        const leg2 = flooredQuote(legs.leg2, required);
         const [ix1, ix2] = [
           await jupiter.swapInstructions({ quote: leg1, userPublicKey: payer, wrapAndUnwrapSol: false }),
           // The final leg must be the byte-exact `route` entrypoint so its floored minimum-out is decodable.
@@ -2289,6 +2412,7 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
           addressLookupTables: await fetchLookupTables(rpc, [...ix1.addressLookupTableAddresses, ...ix2.addressLookupTableAddresses]),
           expectedTip: { account: tipAccount, lamports: tipLamports },
           labels: [candidate.dexVenue, candidate.sanctumVenue, candidate.lstSymbol].filter(Boolean),
+          sizing: { producerBorrowLamports: producerBorrow, borrowLamports, reason: sizing.reason, evaluations: sizing.evaluations },
         };
       },
     };
@@ -3264,6 +3388,9 @@ export async function createSolLiveRuntime({
               currentSlot: jitoConfig.currentSlot ?? cand?.currentSlot ?? null,
               maxSlotLag: jitoConfig.maxSlotLag ?? DEFAULT_MAX_SLOT_LAG,
               triangularLegBuilders,
+              ...(jitoConfig.resizeBorrow === false ? { resizeBorrow: false } : {}),
+              ...(jitoConfig.resizeMaxEvaluations !== undefined ? { resizeMaxEvaluations: jitoConfig.resizeMaxEvaluations } : {}),
+              ...(jitoConfig.resizeBudgetMs !== undefined ? { resizeBudgetMs: jitoConfig.resizeBudgetMs } : {}),
             },
           });
           if (!plan.ok) {

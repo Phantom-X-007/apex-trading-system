@@ -558,7 +558,8 @@ export function evaluateLstClmmArb(opportunity, jitoConfig = {}) {
     slotLag: worstSlotLag,
     jito,
     atomicV0Plan,
-    // Provenance of a live-producer candidate (exact sizing evidence); informational, never read by the live path.
+    // Provenance of a live-producer candidate (exact sizing evidence). The live path reads only `producer.borrowRange`, to
+    // bound its execution-time re-size (W68); the size it borrows is always floor-checked again at build time.
     ...(opportunity?.producer && typeof opportunity.producer === "object" ? { producer: opportunity.producer } : {}),
   };
 
