@@ -40,6 +40,7 @@ function multicallReply(data, positions) {
   const rows = calls.map(([, , cd]) => {
     const [, who] = S.abiDecode(["bytes32", "address"], `0x${cd.slice(10)}`);
     const p = positions.get(who);
+    if (p === "throw") throw new S.RpcTransportError("position batch failed", { network: true });
     if (p === "revert") return [false, "0x"];
     return [true, S.abiEncode(["uint256", "uint128", "uint128"], [0n, p ?? 0n, 0n])];
   });
@@ -47,7 +48,7 @@ function multicallReply(data, positions) {
 }
 
 /** In-memory chain: events [{ marketId, borrower, block }]; optional provider range limit and failure injection. */
-function mockChain({ chainId = 1n, head, events = [], rangeLimit = null, failOn = null, positions = new Map() }) {
+function mockChain({ chainId = 1n, head, events = [], rangeLimit = null, failOn = null, positions = new Map(), limitCode = -32602 }) {
   const chain = {
     head,
     events,
@@ -62,7 +63,9 @@ function mockChain({ chainId = 1n, head, events = [], rangeLimit = null, failOn 
         const f = params[0];
         const from = BigInt(f.fromBlock);
         const to = BigInt(f.toBlock);
-        if (chain.rangeLimit !== null && to - from + 1n > chain.rangeLimit) throw new S.RpcAnswerError("block range is too wide", -32602);
+        if (chain.rangeLimit !== null && to - from + 1n > chain.rangeLimit) {
+          throw new S.RpcAnswerError(limitCode === -32005 ? "limit exceeded" : "block range is too wide", limitCode);
+        }
         if (chain.failOn && chain.failOn(from, to)) throw new S.RpcTransportError("socket hang up", { network: true });
         return chain.events
           .filter((e) => e.marketId === f.topics[1] && e.block >= from && e.block <= to)
@@ -164,12 +167,14 @@ describe("W67 Morpho Blue borrower indexer", () => {
     const res = await I.runBorrowerIndexer(baseRun(file, chain, { markets: [{ marketId: MKT_A, startBlock: s }] }));
     const a = res.markets[MKT_A];
     assert.equal(a.status, "OK");
-    assert.equal(a.rangeHalvings, 3); // 10 000 -> 5 000 -> 2 500 -> 1 250
-    assert.equal(a.chunkBlocks, 1_250n);
+    assert.equal(a.rangeHalvings, 2); // the requested 7 500-block span -> 3 750 -> 1 875
+    assert.equal(a.chunkBlocks, 1_875n);
     assert.equal(a.complete, true);
     assert.equal(a.borrowers, 1);
+    const spans = logRanges(chain, MKT_A).map(([f, t]) => t - f + 1n);
+    assert.deepEqual(spans, [7_500n, 3_750n, 1_875n, 1_875n, 1_875n, 1_875n]);
     const ok = logRanges(chain, MKT_A).filter(([f, t]) => t - f + 1n <= 2_000n);
-    assert.equal(ok.length, 6);
+    assert.equal(ok.length, 4);
     assert.equal(ok[0][0], s);
     assert.equal(ok.at(-1)[1], s + 7_499n);
 
@@ -180,6 +185,36 @@ describe("W67 Morpho Blue borrower indexer", () => {
     assert.equal(res2.markets[MKT_A].chunkBlocks, 500n);
     assert.equal(res2.markets[MKT_A].lastIndexedBlock, null);
     assert.equal(fs.existsSync(file2), false, "nothing completed, nothing written");
+  });
+
+  it("review P1-1: halves the requested span, so a small poll under -32005 is one call and no span repeats", async () => {
+    const H = 30_000_000n;
+    const s = H - 2_000n;
+    const chain = mockChain({ head: H, events: [{ marketId: MKT_A, borrower: addr(1), block: H - 100n }] });
+    const file = tmpFile();
+    await I.runBorrowerIndexer(baseRun(file, chain, { markets: [{ marketId: MKT_A, startBlock: s }] }));
+    // steady-state poll: the 12-block re-read window answers -32005 (a rate limit can look exactly like this)
+    const poll = mockChain({ head: H, rangeLimit: 0n, limitCode: -32005 });
+    const res = await I.runBorrowerIndexer(baseRun(file, poll, { markets: [{ marketId: MKT_A, startBlock: s }] }));
+    assert.equal(logRanges(poll, MKT_A).length, 1, "one eth_getLogs, never 6 identical retries");
+    assert.deepEqual(logRanges(poll, MKT_A)[0], [H - 11n, H]);
+    assert.equal(res.markets[MKT_A].rangeHalvings, 0);
+    assert.equal(res.markets[MKT_A].status, "RANGE_LIMIT_AT_FLOOR");
+    assert.equal(res.markets[MKT_A].lastIndexedBlock, H, "cursor unchanged");
+
+    const s2 = 40_000_000n;
+    const tight = mockChain({ head: s2 + 1_499n, rangeLimit: 400n, limitCode: -32005 });
+    const r2 = await I.runBorrowerIndexer(baseRun(tmpFile(), tight, { markets: [{ marketId: MKT_A, startBlock: s2 }] }));
+    assert.deepEqual(logRanges(tight, MKT_A).map(([f, t]) => t - f + 1n), [1_500n, 750n, 500n]);
+    assert.equal(r2.markets[MKT_A].rangeHalvings, 2);
+    assert.equal(r2.markets[MKT_A].status, "RANGE_LIMIT_AT_FLOOR");
+
+    const roomy = mockChain({ head: s2 + 1_499n, rangeLimit: 800n, limitCode: -32005 });
+    const r3 = await I.runBorrowerIndexer(baseRun(tmpFile(), roomy, { markets: [{ marketId: MKT_A, startBlock: s2 }] }));
+    const ranges = logRanges(roomy, MKT_A);
+    assert.deepEqual(ranges, [[s2, s2 + 1_499n], [s2, s2 + 749n], [s2 + 750n, s2 + 1_499n]]);
+    assert.equal(new Set(ranges.map(([f, t]) => `${f}-${t}`)).size, ranges.length, "no identical span is ever re-sent");
+    assert.equal(r3.markets[MKT_A].complete, true);
   });
 
   it("classifies range-limit answers apart from outages", () => {
@@ -301,6 +336,7 @@ describe("W67 Morpho Blue borrower indexer", () => {
     const res = await I.runBorrowerIndexer(baseRun(file, chain, { markets: [{ marketId: MKT_A, startBlock: s }], pruneZeroBorrowShares: true }));
     const a = res.markets[MKT_A];
     assert.equal(a.pruned, 1);
+    assert.equal(a.sharesUpdated, 1);
     assert.equal(a.pruneUnreadable, 1);
     assert.equal(a.pruneError, null);
     const calls = chain.calls.filter((c) => c.method === "eth_call");
@@ -315,6 +351,93 @@ describe("W67 Morpho Blue borrower indexer", () => {
     assert.equal(res2.markets[MKT_A].pruned, 0);
     assert.match(res2.markets[MKT_A].pruneError, /down/);
     assert.equal(res2.markets[MKT_A].borrowers, 3);
+  });
+
+  it("review P1-2a: a failed later position batch applies nothing, in memory or on disk", async () => {
+    const s = 9_500_000n;
+    // batch size 1: batch 1 reads addr(1) = 0 shares (would be pruned), batch 2 (addr(2)) fails
+    const positions = new Map([[addr(1), 0n], [addr(2), "throw"], [addr(9), 7n]]);
+    const chain = mockChain({
+      head: s + 20n,
+      positions,
+      events: [
+        { marketId: MKT_A, borrower: addr(1), block: s + 1n },
+        { marketId: MKT_A, borrower: addr(2), block: s + 2n },
+        { marketId: MKT_B, borrower: addr(9), block: s + 3n },
+      ],
+    });
+    const file = tmpFile();
+    // market B is indexed after A, so its saves would carry any half-applied prune of A to disk
+    const res = await I.runBorrowerIndexer(baseRun(file, chain, {
+      markets: [{ marketId: MKT_A, startBlock: s }, { marketId: MKT_B, startBlock: s }], pruneZeroBorrowShares: true, positionBatchSize: 1,
+    }));
+    const a = res.markets[MKT_A];
+    assert.match(a.pruneError, /position batch failed/);
+    assert.equal(a.pruned, 0);
+    assert.equal(a.sharesUpdated, 0);
+    assert.equal(a.borrowers, 2);
+    assert.deepEqual(I.borrowersForMarket(res.index, MKT_A), [addr(1), addr(2)]);
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.deepEqual(raw.markets[MKT_A].borrowers.map((b) => [b.address, b.borrowShares]), [[addr(1), null], [addr(2), null]]);
+    assert.deepEqual(raw.markets[MKT_B].borrowers.map((b) => [b.address, b.borrowShares]), [[addr(9), "7"]]);
+  });
+
+  it("review P1-2b: share updates with nothing pruned are still saved", async () => {
+    const s = 9_600_000n;
+    const positions = new Map([[addr(1), 5n], [addr(2), 11n]]);
+    const chain = mockChain({ head: s + 20n, positions, events: [1, 2].map((i) => ({ marketId: MKT_A, borrower: addr(i), block: s + BigInt(i) })) });
+    const file = tmpFile();
+    const res = await I.runBorrowerIndexer(baseRun(file, chain, { markets: [{ marketId: MKT_A, startBlock: s }], pruneZeroBorrowShares: true }));
+    assert.equal(res.markets[MKT_A].pruned, 0);
+    assert.equal(res.markets[MKT_A].sharesUpdated, 2);
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.deepEqual(raw.markets[MKT_A].borrowers.map((b) => [b.address, b.borrowShares]), [[addr(1), "5"], [addr(2), "11"]]);
+    positions.set(addr(2), 12n);
+    const again = await I.runBorrowerIndexer(baseRun(file, chain, { markets: [{ marketId: MKT_A, startBlock: s }], pruneZeroBorrowShares: true }));
+    assert.equal(again.markets[MKT_A].sharesUpdated, 1);
+    assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).markets[MKT_A].borrowers[1].borrowShares, "12");
+  });
+
+  it("review P2-1: a changed startBlock whose first chunk fails keeps the persisted borrowers", async () => {
+    const s = 6_000_000n;
+    let failing = false;
+    const chain = mockChain({
+      head: s + 50n,
+      failOn: () => failing,
+      events: [
+        { marketId: MKT_A, borrower: addr(1), block: s + 1n },
+        { marketId: MKT_A, borrower: addr(2), block: s + 9n },
+        { marketId: MKT_B, borrower: addr(7), block: s + 2n },
+      ],
+    });
+    const file = tmpFile();
+    await I.runBorrowerIndexer(baseRun(file, chain, { markets: [{ marketId: MKT_A, startBlock: s }] }));
+    const before = fs.readFileSync(file, "utf8");
+
+    failing = true;
+    const failed = await I.runBorrowerIndexer(baseRun(file, chain, { markets: [{ marketId: MKT_A, startBlock: s + 5n }] }));
+    assert.equal(failed.markets[MKT_A].status, "RPC_ERROR");
+    assert.equal(failed.markets[MKT_A].startBlockChanged, true);
+    assert.equal(failed.markets[MKT_A].chunks, 0);
+    assert.equal(failed.markets[MKT_A].complete, false);
+    assert.equal(failed.markets[MKT_A].borrowers, 2);
+    assert.deepEqual(I.borrowersForMarket(failed.index, MKT_A), [addr(1), addr(2)]);
+    assert.equal(fs.readFileSync(file, "utf8"), before, "the stored market is untouched");
+
+    // a new start past the head, with another market saving the whole index afterwards
+    failing = false;
+    const ahead = await I.runBorrowerIndexer(baseRun(file, chain, { markets: [{ marketId: MKT_A, startBlock: s + 1_000n }, { marketId: MKT_B, startBlock: s }] }));
+    assert.equal(ahead.markets[MKT_A].status, "HEAD_BEFORE_START");
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.equal(raw.markets[MKT_A].startBlock, s.toString());
+    assert.deepEqual(raw.markets[MKT_A].borrowers.map((b) => b.address), [addr(1), addr(2)]);
+    assert.deepEqual(raw.markets[MKT_B].borrowers.map((b) => b.address), [addr(7)]);
+
+    // once a chunk completes, the rebuild replaces the stored market
+    const moved = await I.runBorrowerIndexer(baseRun(file, chain, { markets: [{ marketId: MKT_A, startBlock: s + 5n }] }));
+    assert.equal(moved.markets[MKT_A].status, "OK");
+    assert.deepEqual(I.borrowersForMarket(moved.index, MKT_A), [addr(2)]);
+    assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).markets[MKT_A].startBlock, (s + 5n).toString());
   });
 
   it("refuses symlinked, corrupt and foreign index files and leaves them untouched", async () => {
@@ -608,6 +731,68 @@ describe("W67 exact-BigInt flash-loan liquidation sizer", () => {
     assert.equal(Z.isqrt(0n), 0n);
     assert.equal(Z.isqrt(10n ** 36n), 10n ** 18n);
     assert.equal(Z.isqrt(10n ** 36n - 1n), 10n ** 18n - 1n);
+  });
+
+  it("review P1-3: no collateral or nothing seized never plans a liquidation, even on a quote that pays for 0", () => {
+    const asked = [];
+    const freeLunch = (x) => {
+      asked.push(x);
+      return 5_000_000n + x; // a broken route that quotes a positive amount for selling nothing
+    };
+    const none = Z.planFlashloanLiquidation(preliqPlan({ collateralAssets: 0n, amm: { model: "quote", quote: freeLunch } }));
+    assert.equal(none.executable, false);
+    assert.equal(none.bounds.collateralCapRepayAssets, 0n);
+    assert.equal(none.reason, "NO_FEASIBLE_REPAY");
+    // collateral exists, but every feasible repay seizes 0 (1 wei of WETH debt buys < 1 raw unit of USDC collateral)
+    const tiny = Z.planFlashloanLiquidation({
+      ...preliqPlan(),
+      kind: "morpho_blue",
+      seize: { model: "oracle_lif", incentiveFactorWad: 1_050_000_000_000_000_000n, collateralPrice: 10n ** 42n },
+      amm: { model: "quote", quote: freeLunch },
+      maxRepayAssets: 1_000n,
+      collateralAssets: 10n ** 12n,
+      loanToken: { decimals: 18, priceNativeWad: WAD },
+    });
+    assert.equal(tiny.seizedCollateralAssets, 0n);
+    assert.equal(tiny.swapOutAssets, 0n);
+    assert.equal(tiny.executable, false);
+    assert.equal(tiny.reason, "ZERO_SEIZE");
+    assert.equal(tiny.priorityFeeWei, 0n);
+    assert.ok(!asked.includes(0n), "the route is never quoted for 0");
+  });
+
+  it("review P2-2: an Euler V2 plan never repays more than checkLiquidation's maxRepay", () => {
+    const deep = { model: "cpmm", reserveIn: 50_000n * WAD, reserveOut: 150_000_000n * 10n ** 6n, feeBps: 5n };
+    const e = Z.planFlashloanLiquidation({
+      ...preliqPlan({ amm: deep }),
+      kind: "euler_v2",
+      seize: { model: "linear_yield", maxRepay: 5_000n * 10n ** 6n, maxYield: 1_750_000_000_000_000_000n },
+      maxRepayAssets: 10_000n * 10n ** 6n, // the caller's bound is looser than the protocol's
+    });
+    assert.equal(e.executable, true, e.reason);
+    assert.equal(e.bounds.protocolMaxRepayAssets, 5_000n * 10n ** 6n);
+    assert.equal(e.bounds.effectiveMaxRepayAssets, 5_000n * 10n ** 6n);
+    assert.equal(e.bounds.maxSeizableRepayAssets, 5_000n * 10n ** 6n);
+    assert.equal(e.naive.repayAssets, 5_000n * 10n ** 6n);
+    assert.ok(e.optimalRepayAssets <= 5_000n * 10n ** 6n);
+    assert.ok(e.seizedCollateralAssets <= 1_750_000_000_000_000_000n);
+    const m = Z.planFlashloanLiquidation(preliqPlan());
+    assert.equal(m.bounds.protocolMaxRepayAssets, null);
+    assert.equal(m.bounds.effectiveMaxRepayAssets, m.bounds.maxRepayAssets);
+  });
+
+  it("review P2-3: an extreme naive loss bids 0 instead of throwing", () => {
+    const r = Z.planFlashloanLiquidation(preliqPlan({
+      maxRepayAssets: 10n ** 59n,
+      collateralAssets: 10n ** 60n,
+      loanToken: { decimals: 6, priceNativeWad: WAD },
+    }));
+    assert.ok(r.naive.netProfitWei < -S.MAX_SANE, "the naive full repay loses more than any validator range");
+    assert.equal(r.naive.netAfterTipWei, r.naive.netProfitWei);
+    assert.equal(r.executable, true, r.reason);
+    assert.ok(r.netProfitWei > 0n);
+    assert.ok(r.improvementWei > 0n);
+    assert.ok(r.search.iterations <= Z.MAX_TERNARY_ITERATIONS);
   });
 
   it("refuses floats and mismatched models; equal inputs give equal outputs", () => {

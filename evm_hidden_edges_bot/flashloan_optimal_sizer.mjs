@@ -14,8 +14,10 @@
  *   gross(r)  out(seize(r)) - r - fee(r)                                  loan raw units, may be negative
  *   net(r)    toWei(gross(r)) - gasUnits * baseFeePerGasWei               floor for a gain, ceil for a loss
  *
- * Feasible repay: [minRepayAssets, maxSeizableRepay] with maxSeizableRepay = min(close-factor maximum, the largest r
- * whose seize(r) fits the borrower's collateral, the flash source's liquidity).
+ * Feasible repay: [minRepayAssets, maxSeizableRepay] with maxSeizableRepay = min(close-factor maximum (for Euler V2
+ * also checkLiquidation's maxRepay), the largest r whose seize(r) fits the borrower's collateral (0 when there is
+ * none), the flash source's liquidity). Selling zero collateral returns zero (a quote route is never asked about 0),
+ * and a plan whose best repay seizes nothing fails closed (ZERO_SEIZE).
  *
  * Search. For cpmm, gross(r) without floors is G(r) = a r / (c + g r) - m r, strictly concave, so an integer ternary
  * search comparing exact fractions (cross-multiplied BigInt, no float) returns its exact integer argmax r_t; the
@@ -32,7 +34,7 @@
  *   priorityFeeWei = min(maxPriorityCapWei, floor(netProfitWei * bidShareBps / 10 000))     0 when netProfitWei <= 0
  *   maxPriorityFeePerGasWei = floor(priorityFeeWei / gasUnits);  tipPaidWei = that * gasUnits (<= priorityFeeWei)
  * net - priorityFeeWei is non-decreasing in net (bidShareBps <= 10 000), so the surplus-maximizing repay is also the one
- * that keeps the most after the bid.
+ * that keeps the most after the bid. A loss of any size bids exactly 0 (the naive comparison never throws on it).
  *
  * Every amount is a BigInt; a JS number on the money path is refused (INVALID_INPUT).
  */
@@ -76,17 +78,23 @@ export function isqrt(n) {
   }
 }
 
+/** The bid on already-validated inputs. A loss (net <= 0) bids exactly 0, whatever its size. */
+function bidOf(netProfitWei, bidShareBps, maxPriorityCapWei, gasUnits) {
+  if (netProfitWei <= 0n) return { priorityFeeWei: 0n, maxPriorityFeePerGasWei: 0n, tipPaidWei: 0n, netAfterTipWei: netProfitWei, capped: false };
+  const share = (netProfitWei * bidShareBps) / BPS;
+  const priorityFeeWei = share < maxPriorityCapWei ? share : maxPriorityCapWei;
+  const maxPriorityFeePerGasWei = priorityFeeWei / gasUnits;
+  const tipPaidWei = maxPriorityFeePerGasWei * gasUnits;
+  return { priorityFeeWei, maxPriorityFeePerGasWei, tipPaidWei, netAfterTipWei: netProfitWei - tipPaidWei, capped: share > maxPriorityCapWei };
+}
+
 /** Profit-share bid bounded by an absolute per-transaction cap. */
 export function profitSharePriorityFee({ netProfitWei, bidShareBps, maxPriorityCapWei, gasUnits }) {
   reqBig("netProfitWei", netProfitWei, { min: -MAX_AMOUNT, max: MAX_AMOUNT });
   reqBps("bidShareBps", bidShareBps, { max: BPS });
   reqBig("maxPriorityCapWei", maxPriorityCapWei);
   reqPos("gasUnits", gasUnits, MAX_GAS_UNITS);
-  const share = netProfitWei > 0n ? (netProfitWei * bidShareBps) / BPS : 0n;
-  const priorityFeeWei = share < maxPriorityCapWei ? share : maxPriorityCapWei;
-  const maxPriorityFeePerGasWei = priorityFeeWei / gasUnits;
-  const tipPaidWei = maxPriorityFeePerGasWei * gasUnits;
-  return { priorityFeeWei, maxPriorityFeePerGasWei, tipPaidWei, netAfterTipWei: netProfitWei - tipPaidWei, capped: share > maxPriorityCapWei };
+  return bidOf(netProfitWei, bidShareBps, maxPriorityCapWei, gasUnits);
 }
 
 /** Loan raw units -> wei: floor for a gain, ceil of the magnitude for a loss (never flatters a loss). */
@@ -114,7 +122,8 @@ function buildSeize(kind, seize) {
   }
   const mr = reqPos("seize.maxRepay", seize.maxRepay, MAX_AMOUNT);
   const my = reqPos("seize.maxYield", seize.maxYield, MAX_AMOUNT);
-  return { model, at: (r) => (r * my) / mr, kNum: my, kDen: mr };
+  // checkLiquidation's maxRepay is also a hard ceiling on the repay itself (protocolMaxRepay)
+  return { model, at: (r) => (r * my) / mr, kNum: my, kDen: mr, protocolMaxRepay: mr };
 }
 
 function buildAmm(amm, stats) {
@@ -128,6 +137,7 @@ function buildAmm(amm, stats) {
     if (typeof amm.quote !== "function") throw new SafetyError("INVALID_INPUT", "amm.quote must be a function(amountIn: bigint): bigint");
     const memo = new Map();
     const out = (x) => {
+      if (x === 0n) return 0n; // selling nothing returns nothing, whatever the route quotes
       const hit = memo.get(x);
       if (hit !== undefined) return hit;
       if (memo.size >= MAX_QUOTE_CALLS) throw new SafetyError("SEARCH_BUDGET_EXCEEDED", `more than ${MAX_QUOTE_CALLS} quotes`);
@@ -164,8 +174,9 @@ function buildSources(list) {
   });
 }
 
-/** Largest r in [0, maxRepay] with seize(r) <= collateral (seize is non-decreasing). */
+/** Largest r in [0, maxRepay] with seize(r) <= collateral (seize is non-decreasing); 0 when there is no collateral. */
 function collateralCapRepay(seize, maxRepay, collateral) {
+  if (collateral === 0n) return 0n;
   if (seize.at(maxRepay) <= collateral) return maxRepay;
   let lo = 0n;
   let hi = maxRepay; // seize(lo) <= collateral < seize(hi)
@@ -218,7 +229,7 @@ export function cpmmContinuousOptimumRepay(amm, seize, flashFeeBps) {
 
 function evaluate(r, ctx, src) {
   const seized = ctx.seize.at(r);
-  const out = ctx.amm.out(seized);
+  const out = seized === 0n ? 0n : ctx.amm.out(seized);
   const fee = mulDivCeil(r, src.feeBps, BPS);
   const gross = out - r - fee;
   const grossWei = loanRawToWei(gross, ctx.decimals, ctx.priceNativeWad);
@@ -305,12 +316,18 @@ export function planFlashloanLiquidation(p = {}) {
   const nativePriceUsdWad = p.nativePriceUsdWad == null ? null : reqPos("nativePriceUsdWad", p.nativePriceUsdWad, MAX_AMOUNT);
   const ctx = { seize, amm, decimals, priceNativeWad, baseGasCostWei: gasUnits * baseFeePerGasWei, stats };
 
-  const collCap = collateralCapRepay(seize, maxRepay, collateral);
+  // Euler V2: checkLiquidation's maxRepay caps the repay itself, whatever maxRepayAssets the caller passed.
+  const protocolMax = seize.protocolMaxRepay ?? null;
+  const effMax = protocolMax !== null && protocolMax < maxRepay ? protocolMax : maxRepay;
+  const collCap = collateralCapRepay(seize, effMax, collateral);
   const base = {
     schema: SIZER_SCHEMA,
     kind,
     liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
-    bounds: { minRepayAssets: minRepay, maxRepayAssets: maxRepay, collateralCapRepayAssets: collCap },
+    bounds: {
+      minRepayAssets: minRepay, maxRepayAssets: maxRepay, protocolMaxRepayAssets: protocolMax, effectiveMaxRepayAssets: effMax,
+      collateralCapRepayAssets: collCap,
+    },
     baseGasCostWei: ctx.baseGasCostWei,
     search: { method: amm.model === "cpmm" ? "rational_ternary" : "integer_ternary", ...stats },
   };
@@ -319,7 +336,7 @@ export function planFlashloanLiquidation(p = {}) {
   let chosen = null;
   try {
     for (const src of sources) {
-      let hi = collCap < maxRepay ? collCap : maxRepay;
+      let hi = collCap < effMax ? collCap : effMax;
       if (src.maxAssets !== null && src.maxAssets < hi) hi = src.maxAssets;
       if (hi < minRepay) continue;
       const r = searchSource(ctx, src, minRepay, hi);
@@ -336,10 +353,12 @@ export function planFlashloanLiquidation(p = {}) {
   if (chosen === null) return refuse("NO_FEASIBLE_REPAY");
 
   const { best, naive, src } = chosen;
-  const bid = profitSharePriorityFee({ netProfitWei: best.netProfitWei, bidShareBps, maxPriorityCapWei, gasUnits });
-  const naiveBid = profitSharePriorityFee({ netProfitWei: naive.netProfitWei, bidShareBps, maxPriorityCapWei, gasUnits });
+  // Inputs were validated above; bidOf never range-checks the net, so an extreme naive loss simply bids 0.
+  const bid = bidOf(best.netProfitWei, bidShareBps, maxPriorityCapWei, gasUnits);
+  const naiveBid = bidOf(naive.netProfitWei, bidShareBps, maxPriorityCapWei, gasUnits);
   let reason = null;
-  if (best.netProfitWei <= 0n) reason = "NOT_PROFITABLE";
+  if (best.seizedCollateralAssets === 0n) reason = "ZERO_SEIZE"; // nothing seized: never a liquidation worth sending
+  else if (best.netProfitWei <= 0n) reason = "NOT_PROFITABLE";
   else if (bid.netAfterTipWei < minNetProfitWei) reason = "BELOW_MIN_NET_PROFIT";
   const executable = reason === null;
   return {

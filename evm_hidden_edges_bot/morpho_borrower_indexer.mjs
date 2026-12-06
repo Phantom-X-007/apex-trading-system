@@ -15,17 +15,21 @@
  * State transitions, per market and run:
  *   resume = lastIndexedBlock === null ? startBlock : max(startBlock, lastIndexedBlock + 1 - reorgLookbackBlocks)
  *   [resume, head] is read in chunks of at most maxChunkBlocks inclusive blocks (<= 10 000). An RPC range-limit answer
- *   halves the chunk down to minChunkBlocks (default 500); a range-limit answer at that floor, a transport failure or a
- *   malformed log stops the market with the cursor at the last completed chunk (nothing is half-applied).
+ *   halves the span actually requested, never below minChunkBlocks (default 500), so each retry is strictly narrower;
+ *   a range-limit answer for a span at or under that floor, a transport failure or a malformed log stops the market
+ *   with the cursor at the last completed chunk (nothing is half-applied).
  *   Every completed chunk merges its borrowers, sets lastIndexedBlock to the chunk end and saves the file, so a crash
  *   resumes from the last completed chunk.
  *   Reorgs: the first chunk re-reads [resume, previous lastIndexedBlock] (reorgLookbackBlocks <= minChunkBlocks, so it
  *   always fits one chunk). A borrower whose every recorded sighting lay inside that window and who is not seen again
  *   is dropped (orphaned by a reorg); a borrower with an older sighting keeps it.
  *   Optional prune: position(id, borrower).borrowShares == 0 at the head block drops the borrower (a later Borrow log
- *   adds it back). A position that cannot be read keeps the borrower: an unread position is never a zero.
+ *   adds it back) and a non-zero value is stored as borrowShares. Every batch is read first and the result applied
+ *   all at once, then saved; a failed batch applies nothing. A position that cannot be read keeps the borrower: an
+ *   unread position is never a zero.
  *   Cap: at most maxBorrowersPerMarket borrowers, most recent lastSeenBlock first, address ascending on ties.
- *   A configured startBlock that differs from the stored one rebuilds that market from the new start.
+ *   A configured startBlock that differs from the stored one rebuilds that market from the new start in a staged
+ *   entry, which replaces the stored market only once its first chunk completes.
  *
  * Invariants: only READ_ONLY_METHODS reach the RPC (assertReadOnlyMethod runs before every call, whatever client is
  * passed in); every log is checked (emitting contract, Borrow topic, market topic, clean onBehalf word, block inside the
@@ -412,9 +416,14 @@ function normalizeRunConfig(o) {
   };
 }
 
+/**
+ * Read every borrower's position at the head block, then apply the result all at once: zero borrow shares -> dropped,
+ * changed borrow shares -> stored. Any failed batch throws before anything is applied (no half-pruned market).
+ */
 async function pruneZeroShareBorrowers(ro, market, { morpho, marketId, head, batch, multicallAddress }) {
   const addrs = [...market.borrowers.keys()].sort();
-  let pruned = 0;
+  const toDelete = [];
+  const shareUpdates = [];
   let unreadable = 0;
   for (let i = 0; i < addrs.length; i += batch) {
     const slice = addrs.slice(i, i + batch);
@@ -425,39 +434,40 @@ async function pruneZeroShareBorrowers(ro, market, { morpho, marketId, head, bat
     );
     if (rows.length !== slice.length) throw malformed("position batch length mismatch");
     rows.forEach((r, j) => {
-      const rec = market.borrowers.get(slice[j]);
       if (!r.ok || !Array.isArray(r.value) || typeof r.value[1] !== "bigint") {
         unreadable++;
         return;
       }
-      if (r.value[1] === 0n) {
-        market.borrowers.delete(slice[j]);
-        pruned++;
-      } else {
-        rec.borrowShares = r.value[1];
-      }
+      if (r.value[1] === 0n) toDelete.push(slice[j]);
+      else shareUpdates.push([slice[j], r.value[1]]);
     });
   }
-  return { pruned, unreadable };
+  for (const a of toDelete) market.borrowers.delete(a);
+  let updated = 0;
+  for (const [a, shares] of shareUpdates) {
+    const rec = market.borrowers.get(a);
+    if (rec && rec.borrowShares !== shares) {
+      rec.borrowShares = shares;
+      updated++;
+    }
+  }
+  return { pruned: toDelete.length, updated, unreadable };
 }
 
 async function indexMarket(ro, index, cfg, m, head) {
-  let st = index.markets.get(m.marketId);
-  let startBlockChanged = false;
-  if (!st) {
-    st = { startBlock: m.startBlock, lastIndexedBlock: null, borrowers: new Map() };
-    index.markets.set(m.marketId, st);
-  } else if (st.startBlock !== m.startBlock) {
-    // A different deployment block: this market is rebuilt from the new start (a stale cursor never mixes in).
-    st = { startBlock: m.startBlock, lastIndexedBlock: null, borrowers: new Map() };
-    index.markets.set(m.marketId, st);
-    startBlockChanged = true;
-  }
+  const stored = index.markets.get(m.marketId);
+  const startBlockChanged = stored !== undefined && stored.startBlock !== m.startBlock;
+  // A new market, or one whose deployment block changed, is rebuilt in a staged entry that replaces the stored one only
+  // once a chunk completes: a failed first chunk (or a head before the new start) never destroys persisted borrowers.
+  const staged = stored === undefined || startBlockChanged;
+  const st = staged ? { startBlock: m.startBlock, lastIndexedBlock: null, borrowers: new Map() } : stored;
+  let committed = !staged;
+  const persisted = stored ?? st;
   const res = {
     marketId: m.marketId, status: "OK", error: null, startBlockChanged, fromBlock: null, toBlock: null,
-    lastIndexedBlock: st.lastIndexedBlock, headBlock: head, complete: false, chunks: 0, rangeHalvings: 0,
+    lastIndexedBlock: persisted.lastIndexedBlock, headBlock: head, complete: false, chunks: 0, rangeHalvings: 0,
     chunkBlocks: cfg.maxChunkBlocks, logs: 0, newBorrowers: 0, orphansDropped: 0, evicted: 0, pruned: 0,
-    pruneUnreadable: 0, pruneError: null, borrowers: st.borrowers.size,
+    sharesUpdated: 0, pruneUnreadable: 0, pruneError: null, borrowers: persisted.borrowers.size,
   };
   const prevLast = st.lastIndexedBlock;
   if (head < st.startBlock) {
@@ -473,7 +483,7 @@ async function indexMarket(ro, index, cfg, m, head) {
   const winTo = prevLast === null ? from - 1n : prevLast; // empty window on a first run
   let windowDone = winTo < winFrom;
   let chunk = cfg.maxChunkBlocks;
-  let dirty = startBlockChanged;
+  let dirty = false;
   res.fromBlock = from;
 
   while (from <= head && res.chunks < cfg.maxChunksPerMarket) {
@@ -483,8 +493,11 @@ async function indexMarket(ro, index, cfg, m, head) {
       logs = await ro.call("eth_getLogs", [{ address: cfg.morpho, fromBlock: toQuantity(from), toBlock: toQuantity(to), topics: [BORROW_TOPIC0, m.marketId] }]);
     } catch (e) {
       if (isRangeLimitError(e)) {
-        if (chunk > cfg.minChunkBlocks) {
-          chunk = max(cfg.minChunkBlocks, chunk / 2n);
+        // Halve the span actually requested (it can be far below chunk near the head), so every retry is a strictly
+        // narrower query and a span already at or under the floor fails closed at once.
+        const span = to - from + 1n;
+        if (span > cfg.minChunkBlocks) {
+          chunk = max(cfg.minChunkBlocks, span / 2n);
           res.rangeHalvings += 1;
           res.chunkBlocks = chunk;
           continue;
@@ -528,25 +541,31 @@ async function indexMarket(ro, index, cfg, m, head) {
     res.chunks += 1;
     res.logs += parsed.length;
     res.toBlock = to;
+    if (!committed) {
+      index.markets.set(m.marketId, st); // the staged rebuild replaces the stored market only now
+      committed = true;
+    }
     saveBorrowerIndex(cfg.file, index); // durable after every completed chunk
     dirty = false;
     from = to + 1n;
   }
 
-  if (cfg.pruneZeroBorrowShares && st.borrowers.size > 0) {
+  if (committed && cfg.pruneZeroBorrowShares && st.borrowers.size > 0) {
     try {
       const p = await pruneZeroShareBorrowers(ro, st, { morpho: cfg.morpho, marketId: m.marketId, head, batch: cfg.positionBatchSize, multicallAddress: cfg.multicallAddress });
       res.pruned = p.pruned;
+      res.sharesUpdated = p.updated;
       res.pruneUnreadable = p.unreadable;
-      if (p.pruned > 0) dirty = true;
+      if (p.pruned > 0 || p.updated > 0) dirty = true;
     } catch (e) {
-      res.pruneError = errText(e, 160); // pruning is an optimization: a failed read prunes nothing
+      res.pruneError = errText(e, 160); // pruning is an optimization: a failed read prunes and updates nothing
     }
   }
   if (dirty) saveBorrowerIndex(cfg.file, index);
-  res.lastIndexedBlock = st.lastIndexedBlock;
-  res.complete = st.lastIndexedBlock !== null && st.lastIndexedBlock >= head;
-  res.borrowers = st.borrowers.size;
+  const live = committed ? st : persisted;
+  res.lastIndexedBlock = live.lastIndexedBlock;
+  res.complete = committed && st.lastIndexedBlock !== null && st.lastIndexedBlock >= head;
+  res.borrowers = live.borrowers.size;
   return res;
 }
 
