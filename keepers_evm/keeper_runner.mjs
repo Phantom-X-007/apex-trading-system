@@ -27,6 +27,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   GWEI,
+  MULTICALL3_ADDRESS,
   WAD,
   ZERO_ADDRESS,
   atomicWriteJson,
@@ -34,12 +35,13 @@ import {
   decodeAddressAt,
   decodeUint256At,
   errText,
+  isValidAddress,
   makeFailoverEvmRpc,
   parseDecimalToBigInt,
   redactUrl,
 } from "./evm_rpc.mjs";
 import { scanPegKeepersV2 } from "./pegkeeper_v2.mjs";
-import { scanSkyBarkRedo } from "./sky_bark_redo.mjs";
+import { SKY_DISCOVERY_MAX_AUCTIONS, discoverSkyAuctions, encodeSkyPokeBark, scanSkyBarkRedo } from "./sky_bark_redo.mjs";
 import { BASE_CHAIN_ID, scanAvantisBase } from "./avantis_base_keeper.mjs";
 import {
   ARBITRUM_CHAIN_ID,
@@ -70,6 +72,8 @@ import { o1LatencyPath, startMonotonicTimer, updateO1LatencyFile } from "./o1_me
 const KEEPER_SOAK_METRICS = new SoakMetrics();
 import {
   LiveSignerError,
+  POLICY_SELECTORS,
+  buildEvmCallPolicy,
   defaultHaltFiles,
   maskAddress,
   nativeUsdMicroFromEnv,
@@ -554,6 +558,31 @@ function parseJsonEnv(raw, fallback, name) {
   }
 }
 
+/**
+ * R-027 / #632 parity: the clippers Sky discovery may list are exactly the clippers this bot's signer call policy allows
+ * Clipper.redo on for chain 1 (KEEPER_SKY_AUCTIONS_JSON clippers + KEEPER_ALLOWED_CALLS_JSON redo rows), labelled with
+ * the configured ilk where known. Discovery reads this set and never adds to it.
+ */
+export function skyConfiguredClippers(env = {}) {
+  const cfg = { prefix: "KEEPER", chains: new Map([[1, { chainId: 1 }]]) };
+  let policy;
+  try {
+    policy = buildEvmCallPolicy({ config: cfg, env });
+  } catch {
+    policy = buildEvmCallPolicy({ config: cfg, env: { ...env, KEEPER_ALLOWED_CALLS_JSON: "" } }); // the session refuses to open anyway
+  }
+  const out = new Map();
+  for (const key of policy.rules.keys()) {
+    const [cid, to, sel] = key.split("|");
+    if (cid === "1" && sel === POLICY_SELECTORS.clipperRedo) out.set(to, null);
+  }
+  for (const a of parseJsonEnv(env.KEEPER_SKY_AUCTIONS_JSON, [], "KEEPER_SKY_AUCTIONS_JSON")) {
+    const c = String(a?.clipper ?? "").toLowerCase();
+    if (out.get(c) === null && a?.ilk) out.set(c, String(a.ilk));
+  }
+  return out;
+}
+
 export function loadRunnerConfig(env = process.env, overrides = {}) {
   assertKeeperDisarmed(env);
   const stateDir = path.resolve(overrides.stateDir || env.KEEPER_STATE_DIR || DEFAULT_STATE_DIR);
@@ -621,6 +650,10 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
       spotterAddress: String(env.KEEPER_SKY_SPOTTER_ADDRESS || "").trim() || null,
       vaults: parseJsonEnv(env.KEEPER_SKY_VAULTS_JSON, [], "KEEPER_SKY_VAULTS_JSON"),
       auctions: parseJsonEnv(env.KEEPER_SKY_AUCTIONS_JSON, [], "KEEPER_SKY_AUCTIONS_JSON"),
+      // R-027: per-cycle Clipper.list() discovery on the configured clippers; Dog.ilks(ilk).clip is checked for these ilks.
+      clippers: env.KEEPER_ENABLE_SKY !== "0" ? skyConfiguredClippers(env) : new Map(),
+      discoveryIlks: String(env.KEEPER_SKY_ILKS || "").split(",").map((x) => x.trim()).filter(Boolean),
+      maxDiscoveredAuctions: Math.min(Math.max(Math.floor(Number(env.KEEPER_SKY_MAX_DISCOVERED_AUCTIONS || 64)) || 64, 1), SKY_DISCOVERY_MAX_AUCTIONS),
     },
     avantis: {
       enabled: env.KEEPER_ENABLE_AVANTIS !== "0",
@@ -665,6 +698,68 @@ function jsonSafe(val) {
   return JSON.parse(
     redactUrl(JSON.stringify(val, (_k, v) => (typeof v === "bigint" ? v.toString() : v))),
   );
+}
+
+/**
+ * R-027 Sky part: configured auctions plus this cycle's read-only discovery on the configured clippers (deduped, bounded).
+ * Never throws: a discovery failure is logged and the cycle scans the configured auctions only.
+ */
+async function skyCycleAuctions({ rpc, sky, events, now }) {
+  const configured = Array.isArray(sky.auctions) ? sky.auctions : [];
+  if (!(sky.clippers?.size > 0)) return { auctions: configured, summary: null };
+  const ts = () => new Date(now()).toISOString();
+  let d;
+  try {
+    const ilks = [...sky.discoveryIlks, ...sky.vaults.map((v) => v?.ilk), ...configured.map((a) => a?.ilk)].filter((x) => typeof x === "string" && x);
+    d = await discoverSkyAuctions(rpc, { dogAddress: sky.dogAddress, ilks, configuredClippers: sky.clippers, maxAuctions: sky.maxDiscoveredAuctions });
+  } catch (err) {
+    events.push({ ts: ts(), level: "warn", event: "sky_discovery_error", error: errText(err, 180) });
+    return { auctions: configured, summary: { ok: false, discovered: 0 } };
+  }
+  for (const s of d.skipped) events.push({ ts: ts(), level: "warn", event: "sky_clipper_not_configured", ilk: s.ilk, clipper: s.clipper });
+  for (const e of d.errors) events.push({ ts: ts(), level: "warn", event: "sky_discovery_error", clipper: e.clipper, error: e.error });
+  const seen = new Set();
+  const auctions = [];
+  for (const a of [...configured, ...d.auctions]) {
+    let key;
+    try {
+      key = `${String(a.clipper).toLowerCase()}|${BigInt(a.auctionId)}`;
+    } catch {
+      key = `bad|${auctions.length}`; // left for the scanner to reject exactly as before
+    }
+    if (seen.has(key)) continue;
+    seen.add(key);
+    auctions.push(a);
+  }
+  const summary = { ok: true, clippersListed: d.clippersListed, discovered: d.auctions.length, truncated: d.truncated, notConfigured: d.skipped.length, errors: d.errors.length };
+  return { auctions, summary };
+}
+
+/**
+ * EARN-2 / R-072 fix 3: a SIMULATED_READY bark the scanner found unsafe only after Spotter.poke(ilk) becomes one
+ * Multicall3.aggregate3 tx [poke(configured Spotter), bark(plan's own calldata)] -- poke first. A poke target that is not
+ * the configured Spotter drops the plan. The signer's call policy still decides: (Multicall3, aggregate3) must be an
+ * owner KEEPER_ALLOWED_CALLS_JSON row, else the session refuses it (CALL_NOT_ALLOWLISTED). Other plans are unchanged.
+ */
+export function applySkyPokeBark({ plans = [], keepers, spotterAddress, multicallAddress = MULTICALL3_ADDRESS }) {
+  const spotter = isValidAddress(spotterAddress) ? spotterAddress.toLowerCase() : null;
+  const needs = new Map();
+  for (const o of keepers?.sky_bark_redo?.opportunities ?? []) {
+    if (o?.keeper === "sky_dog_bark" && o.pokeRequired === true) needs.set(`sky_dog_bark:${o.ilk}:${String(o.urn).toLowerCase()}`, o);
+  }
+  const out = [];
+  const skipped = [];
+  for (const p of plans) {
+    const o = p?.source === "sky_dog_bark" ? needs.get(p.id) : undefined;
+    if (!o) {
+      out.push(p);
+    } else if (!spotter || String(o.spotterAddress).toLowerCase() !== spotter) {
+      skipped.push({ id: p.id, reason: "POKE_TARGET_NOT_CONFIGURED_SPOTTER" });
+    } else {
+      out.push({ ...p, to: multicallAddress.toLowerCase(), data: encodeSkyPokeBark({ spotter, dog: p.to, ilk: o.ilkBytes32, barkData: p.data }), pokeSpotter: spotter, barkTarget: p.to });
+    }
+  }
+  return { plans: out, skipped };
 }
 
 export async function runKeeperCycle({
@@ -797,7 +892,7 @@ export async function runKeeperCycle({
     });
 
     // Run Curve PegKeeperV2, Sky Dog.bark()/Clipper.redo(), and Avantis Base concurrently via Promise.allSettled!
-    const hasSkyTargets = config.sky.vaults.length > 0 || config.sky.auctions.length > 0;
+    const hasSkyTargets = config.sky.vaults.length > 0 || config.sky.auctions.length > 0 || (config.sky.clippers?.size ?? 0) > 0;
     const scanTasks = [];
     const scanMs = {}; // W62 B16: monotonic wall time of each fulfilled scan (whole scan, idle or not)
     const timedScan = (key, fn) => {
@@ -840,19 +935,23 @@ export async function runKeeperCycle({
       scanTasks.push({
         key: "sky_bark_redo",
         errorEvent: "sky_scan_error",
-        promise: timedScan("sky_bark_redo", () => scanSkyBarkRedo({
-          rpc: resolvedEthRpc,
-          dogAddress: config.sky.dogAddress,
-          vatAddress: config.sky.vatAddress,
-          spotterAddress: config.sky.spotterAddress,
-          keeperAddress: config.keeperAddress,
-          vaults: config.sky.vaults,
-          auctions: config.sky.auctions,
-          ethPriceUsdWad,
-          minProfitUsdWad: config.sky.minProfitUsdWad,
-          maxBaseFeeWei: config.sky.maxBaseFeeWei,
-          priorityFeeWei: skyPriorityFeeWei,
-        })),
+        promise: timedScan("sky_bark_redo", async () => {
+          const disc = await skyCycleAuctions({ rpc: resolvedEthRpc, sky: config.sky, events, now });
+          const res = await scanSkyBarkRedo({
+            rpc: resolvedEthRpc,
+            dogAddress: config.sky.dogAddress,
+            vatAddress: config.sky.vatAddress,
+            spotterAddress: config.sky.spotterAddress,
+            keeperAddress: config.keeperAddress,
+            vaults: config.sky.vaults,
+            auctions: disc.auctions,
+            ethPriceUsdWad,
+            minProfitUsdWad: config.sky.minProfitUsdWad,
+            maxBaseFeeWei: config.sky.maxBaseFeeWei,
+            priorityFeeWei: skyPriorityFeeWei,
+          });
+          return { ...res, discovery: disc.summary };
+        }),
       });
     } else if (config.sky.enabled) {
       keepers.sky_bark_redo = {
@@ -1775,8 +1874,9 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
       async execute({ keepers, ethPriceUsdWad }) {
         if (typeof ethPriceUsdWad === "bigint" && ethPriceUsdWad > 0n) state.ethUsdWad = ethPriceUsdWad;
         const built = buildKeeperLivePlans({ keepers, ethPriceUsdWad, beneficiary, takes });
-        const res = await session.executePlans(built.plans);
-        return { ...res, planSkips: built.skipped };
+        const poked = applySkyPokeBark({ plans: built.plans, keepers, spotterAddress: config.sky.spotterAddress });
+        const res = await session.executePlans(poked.plans);
+        return { ...res, planSkips: [...built.skipped, ...poked.skipped] };
       },
       statusFields: () => session.statusFields(),
       close: () => session.close(),
