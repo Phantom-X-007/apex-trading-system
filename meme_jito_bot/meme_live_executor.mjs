@@ -34,8 +34,11 @@
  *     confirmed by ~32 slots, so a finalized zero closes the record ONLY when the read carries its context slot, the
  *     entry's landed slot is known, and context slot >= landed slot; any other zero changes nothing (the record stays
  *     OPEN, its exit request stands, no loss is booked, and reduce-only does not report flat).
- *   A post-landing ZERO read of a landed BUY (PENDING_ENTRY -> CLOSED) whose context slot is below the buy's landed slot
- *     (a lagging RPC) is ignored and re-read next tick.
+ *   W69 round 4: a post-landing CONFIRMED read moves PENDING_ENTRY / PENDING_EXIT only when it carries its context slot
+ *     and that slot is at or past the landed slot of the transaction it judges (the entry's for PENDING_ENTRY, the
+ *     exit's for PENDING_EXIT), zero or non-zero alike. A lagging RPC shows either side of a landing (a false zero
+ *     behind the buy, the pre-sale balance behind a sale), so any other read (no context slot, unknown landed slot,
+ *     earlier slot) is ignored: no state change, no loss booked, no re-sell; it is re-read next tick.
  * Exit triggers: the shadow book's `exit_fill` actions (half on take-profit, all otherwise), its `pendingExit`, and a
  * per-strategy maximum holding time so a live position never outlives its strategy when the feed goes quiet.
  *
@@ -151,6 +154,14 @@ export const landedSlotOf = (entry) => slotOf(entry?.landed?.slot);
  */
 export function finalizedZeroMayClose({ contextSlot, entryLandedSlot }) {
   return typeof contextSlot === "bigint" && typeof entryLandedSlot === "bigint" && contextSlot >= entryLandedSlot;
+}
+/**
+ * W69 round 4: may a CONFIRMED post-landing balance read move a position (PENDING_ENTRY -> OPEN / CLOSED,
+ * PENDING_EXIT -> OPEN / CLOSED)? Only when the read carries its context slot, the landed slot of the transaction whose
+ * effect it judges is known, and context slot >= that landed slot. Zero or non-zero alike: fail closed.
+ */
+export function landedReadMayJudge({ contextSlot, landedSlot }) {
+  return typeof contextSlot === "bigint" && typeof landedSlot === "bigint" && contextSlot >= landedSlot;
 }
 /** W62 C4: default cap on a Token-2022 TransferFeeConfig (0 = any non-zero transfer fee is refused). */
 export const DEFAULT_MAX_TRANSFER_FEE_BPS = 0n;
@@ -1191,15 +1202,23 @@ export async function createMemeLiveRuntime({
       // Keep the live floor fresh for exits without ever waiting on it: started here, not awaited (it never throws).
       void refreshTipFloor();
       const reconciled = await executor.reconcile();
-      // Read post-landing holdings at confirmed commitment so orphaned "processed" slots never falsely close a position;
-      // a balance that cannot be read leaves the position where it is (never "closed" by a failed read), and so does a
-      // ZERO read whose context slot is below the bundle's landed slot (a lagging RPC has not seen the landing yet).
+      // Read post-landing holdings at confirmed commitment so orphaned "processed" slots never falsely close a position.
+      // W69 round 4: a lagging RPC can show EITHER side of a landing (a false zero before a buy, or the pre-sale balance
+      // after a sale), so every read that moves a position must carry its context slot and be at or past the landed slot
+      // of the transaction it judges. A missing / unknown landed slot, a read without a context slot, a read behind the
+      // landed slot, or an unreadable balance returns null: the position stays where it is and is re-read next tick.
       const heldUnits = async (p, landedSlot) => {
+        if (landedSlot === null) {
+          stats.landedReadDeferred = (stats.landedReadDeferred ?? 0) + 1;
+          return null;
+        }
         try {
-          const { snapshots, contextSlot } = await readAccountSnapshotsWithContext(rpc, [p.tokenAta], { commitment: "confirmed" });
-          const held = tokenAmountOf(snapshots[0], { mint: p.mint, owner: signer.publicKey });
-          if (held === 0n && contextSlot !== null && landedSlot !== null && contextSlot < landedSlot) return null;
-          return held;
+          const { snapshots, contextSlot } = await readAccountSnapshotsWithContext(rpc, [p.tokenAta], { commitment: "confirmed", requireContextSlot: true });
+          if (!landedReadMayJudge({ contextSlot, landedSlot })) {
+            stats.landedReadDeferred = (stats.landedReadDeferred ?? 0) + 1;
+            return null;
+          }
+          return tokenAmountOf(snapshots[0], { mint: p.mint, owner: signer.publicKey });
         } catch {
           return null;
         }
@@ -1226,8 +1245,9 @@ export async function createMemeLiveRuntime({
             // Self-heal any un-journaled PENDING_EXIT so an exit can never wedge a live position.
             ledger.patch(p.positionId, { status: "OPEN", exitTxSignature: null });
           } else if (e.state === "LANDED") {
-            // A lagging read here shows the pre-sale balance (non-zero), never a false zero: no slot gate needed.
-            const held = await heldUnits(p, null);
+            // Judged against the EXIT's landed slot: a lagging read would show the pre-sale balance (re-selling sold
+            // tokens) or, behind the buy, a false zero (stranding a half take-profit's remainder).
+            const held = await heldUnits(p, landedSlotOf(e));
             if (held === null) continue;
             ledger.patch(p.positionId, {
               status: held > 0n ? "OPEN" : "CLOSED",
