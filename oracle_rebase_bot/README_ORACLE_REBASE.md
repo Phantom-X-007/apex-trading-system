@@ -146,7 +146,8 @@ closed: inside one file the scan errors (`INPUT_FILE_INVALID`), across scanners 
 (`DUPLICATE_OPPORTUNITY_ID`).
 
 **Refusals an operator will meet.**
-- `ORACLE_LAG_WS_PROTOCOL=pyth_hermes` without `ORACLE_LAG_WS_URL`, with empty `ORACLE_LAG_WS_PRICE_IDS_JSON`, or with a
+- `ORACLE_LAG_WS_PROTOCOL=pyth_hermes` without `ORACLE_LAG_WS_URL`, with no feed (empty `ORACLE_LAG_WS_PRICE_IDS_JSON`
+  and `ORACLE_LAG_WS_PRICE_SYMBOLS`), a symbol with no built-in id, or with a
   price id that is not 32 bytes of hex, or that maps two price ids to one symbol (or lists one id twice): exit 2
   (`BAD_CONFIG`). A Hermes `publish_time` must be a JSON integer of seconds;
   a string, an array, a fraction or a millisecond value rejects the frame. A keyed Hermes endpoint carries its key in
@@ -177,9 +178,11 @@ closed: inside one file the scan errors (`INPUT_FILE_INVALID`), across scanners 
   the only thing that can prove the RPC head is current (see "Is our own read live?" above). Hermes prices are also the
   oracle-lag scanner's reference mids for the symbols in `ORACLE_LAG_WS_PRICE_IDS_JSON`.
 - **Shipped default.** `env.example` ships `ORACLE_LAG_WS_PROTOCOL=pyth_hermes`, `ORACLE_LAG_WS_URL=wss://hermes.pyth.network/ws`
-  (public, no key) and the Pyth mainnet ids for ETH, BTC and HYPE (copied from `apex/live_public_feeds.py`; a test checks
-  they match). A feed row whose `asset` is not in that map has no Hermes mid: add its id from Pyth's published price-feed
-  id list before arming. The code's own default when the variable is unset is still `hyperliquid_allmids` (no witness).
+  (public, no key) and `ORACLE_LAG_WS_PRICE_SYMBOLS=ETH,BTC,HYPE`, resolved to Pyth mainnet ids by the built-in
+  `PYTH_MAINNET_FEED_IDS` table (copied from `apex/live_public_feeds.py`; a test checks they match). A feed row whose
+  `asset` is not subscribed has no Hermes mid: add its id to `ORACLE_LAG_WS_PRICE_IDS_JSON` from Pyth's published
+  price-feed id list before arming. The code's own default when the variable is unset is still `hyperliquid_allmids`
+  (no witness), so copy `env.example`.
 - **Choosing an endpoint.** The public endpoint is rate-limited and best-effort: fine for the read-only plane, a
   soak, or a small armed run. For a sustained armed run use a paid / private Hermes provider: same protocol, its
   `wss://` URL with the key in the path (never `user:pass@`; it is redacted in every log line). One stream serves all

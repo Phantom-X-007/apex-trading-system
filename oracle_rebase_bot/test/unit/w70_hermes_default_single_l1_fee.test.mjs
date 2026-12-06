@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
 import { SEQUENCER_URL, armedEnv, createMockEvm, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
-import { oracleLagConfigFromEnv, sampleOracleLagInputs } from "../../oracle_lag_watcher.mjs";
+import { PYTH_MAINNET_FEED_IDS, oracleLagConfigFromEnv, sampleOracleLagInputs } from "../../oracle_lag_watcher.mjs";
 import { oracleRebaseLiveSpec } from "../../oracle_rebase_live_plans.mjs";
 import * as R from "../../oracle_rebase_runner.mjs";
 import { buildConfig, openOracleRebaseLive, runCycle } from "../../oracle_rebase_runner.mjs";
@@ -48,17 +48,19 @@ function repoPythFeedIds() {
 }
 
 describe("A: env.example ships a Hermes head witness (still DISARMED)", () => {
-  it("pyth_hermes on the public endpoint, feed ids equal to the repo's verified Pyth ids, every sample asset covered", () => {
+  it("pyth_hermes on the public endpoint, built-in feed ids equal to the repo's verified Pyth ids, every sample asset covered", () => {
     assert.equal(ENV_EXAMPLE.ORACLE_REBASE_LIVE_ARMED, "0", "ships disarmed");
     assert.equal(ENV_EXAMPLE.ORACLE_LAG_WS_PROTOCOL, "pyth_hermes");
     assert.equal(ENV_EXAMPLE.ORACLE_LAG_WS_URL, "wss://hermes.pyth.network/ws");
-    const ids = JSON.parse(ENV_EXAMPLE.ORACLE_LAG_WS_PRICE_IDS_JSON);
+    assert.equal(ENV_EXAMPLE.ORACLE_LAG_WS_PRICE_SYMBOLS, "ETH,BTC,HYPE");
+    assert.equal(ENV_EXAMPLE.ORACLE_LAG_WS_PRICE_IDS_JSON, "{}");
+    assert.doesNotMatch(fs.readFileSync(path.join(BOT, "env.example"), "utf8"), /[0-9a-fA-F]{64}/, "no key-shaped hex in an env file");
     const verified = repoPythFeedIds();
-    assert.ok(Object.keys(ids).length > 0);
-    for (const [id, sym] of Object.entries(ids)) {
-      assert.equal(id, verified[sym], `${sym}: the shipped id must be the repo's recorded Pyth id, never a guess`);
+    assert.ok(Object.keys(PYTH_MAINNET_FEED_IDS).length > 0);
+    for (const [sym, id] of Object.entries(PYTH_MAINNET_FEED_IDS)) {
+      assert.equal(id, verified[sym], `${sym}: the built-in id must be the repo's recorded Pyth id, never a guess`);
     }
-    const shipped = new Set(Object.values(ids));
+    const shipped = new Set(Object.values(oracleLagConfigFromEnv(ENV_EXAMPLE).wsPriceIds));
     for (const input of sampleOracleLagInputs(NOW_MS)) assert.ok(shipped.has(input.asset), `oracle-lag asset ${input.asset} needs a Hermes feed`);
   });
 
@@ -66,20 +68,28 @@ describe("A: env.example ships a Hermes head witness (still DISARMED)", () => {
     const cfg = oracleLagConfigFromEnv(ENV_EXAMPLE);
     assert.equal(cfg.wsProtocol, "pyth_hermes");
     assert.equal(cfg.wsUrl, "wss://hermes.pyth.network/ws");
-    assert.equal(Object.keys(cfg.wsPriceIds).length, Object.keys(JSON.parse(ENV_EXAMPLE.ORACLE_LAG_WS_PRICE_IDS_JSON)).length);
+    assert.deepEqual(cfg.wsPriceIds, { [PYTH_MAINNET_FEED_IDS.ETH]: "ETH", [PYTH_MAINNET_FEED_IDS.BTC]: "BTC", [PYTH_MAINNET_FEED_IDS.HYPE]: "HYPE" });
     const dir = tempDir();
     try {
       assert.equal(buildConfig({ ...ENV_EXAMPLE }, { stateDir: path.join(dir, "s") }).oracleLag.wsProtocol, "pyth_hermes");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
-    const [[id1, sym1], [id2]] = Object.entries(JSON.parse(ENV_EXAMPLE.ORACLE_LAG_WS_PRICE_IDS_JSON));
+    const { ETH: id1, BTC: id2 } = PYTH_MAINNET_FEED_IDS;
     const bad = (over) => () => oracleLagConfigFromEnv({ ...ENV_EXAMPLE, ...over });
-    assert.throws(bad({ ORACLE_LAG_WS_PRICE_IDS_JSON: JSON.stringify({ [id1]: sym1, [id2]: sym1.toLowerCase() }) }), /BAD_CONFIG.*more than one price id to symbol/);
-    assert.throws(bad({ ORACLE_LAG_WS_PRICE_IDS_JSON: JSON.stringify({ [id1]: sym1, [`0x${id1.toUpperCase()}`]: "OTHER" }) }), /BAD_CONFIG.*more than once/);
+    const jsonOnly = (ids) => bad({ ORACLE_LAG_WS_PRICE_SYMBOLS: "", ORACLE_LAG_WS_PRICE_IDS_JSON: JSON.stringify(ids) });
+    assert.throws(jsonOnly({ [id1]: "ETH", [id2]: "eth" }), /BAD_CONFIG.*more than one price id to symbol/);
+    assert.throws(jsonOnly({ [id1]: "ETH", [`0x${id1.toUpperCase()}`]: "OTHER" }), /BAD_CONFIG.*more than once/);
+    assert.throws(jsonOnly({ [id1.slice(2)]: "ETH" }), /BAD_CONFIG/);
+    // the symbol list goes through the same checks: duplicate symbols, ids already given, symbols with no built-in id
+    assert.throws(bad({ ORACLE_LAG_WS_PRICE_SYMBOLS: "ETH,eth" }), /BAD_CONFIG.*more than once/);
+    assert.throws(bad({ ORACLE_LAG_WS_PRICE_IDS_JSON: JSON.stringify({ [id2]: "XBT" }) }), /BAD_CONFIG.*more than once/);
+    assert.throws(bad({ ORACLE_LAG_WS_PRICE_IDS_JSON: JSON.stringify({ [`0x${"a".repeat(64)}`]: "ETH" }) }), /BAD_CONFIG.*more than one price id to symbol ETH/);
+    assert.throws(bad({ ORACLE_LAG_WS_PRICE_SYMBOLS: "ETH,DOGE" }), /BAD_CONFIG.*no built-in Pyth id for DOGE/);
+    assert.throws(bad({ ORACLE_LAG_WS_PRICE_SYMBOLS: "constructor" }), /BAD_CONFIG.*no built-in Pyth id/);
     assert.throws(bad({ ORACLE_LAG_WS_URL: "" }), /BAD_CONFIG.*needs ORACLE_LAG_WS_URL/);
-    assert.throws(bad({ ORACLE_LAG_WS_PRICE_IDS_JSON: "{}" }), /BAD_CONFIG.*needs ORACLE_LAG_WS_PRICE_IDS_JSON/);
-    assert.throws(bad({ ORACLE_LAG_WS_PRICE_IDS_JSON: JSON.stringify({ [id1.slice(2)]: sym1 }) }), /BAD_CONFIG/);
+    assert.throws(bad({ ORACLE_LAG_WS_PRICE_SYMBOLS: "" }), /BAD_CONFIG.*needs ORACLE_LAG_WS_PRICE_IDS_JSON/);
+    assert.deepEqual(Object.values(oracleLagConfigFromEnv({ ...ENV_EXAMPLE, ORACLE_LAG_WS_PRICE_IDS_JSON: JSON.stringify({ [`0x${"a".repeat(64)}`]: "SOLX" }) }).wsPriceIds).sort(), ["BTC", "ETH", "HYPE", "SOLX"], "both lists merge");
     assert.throws(bad({ ORACLE_LAG_WS_URL: "ws://hermes.pyth.network/ws" }), /BAD_CONFIG/, "plain ws:// off loopback stays refused");
   });
 });

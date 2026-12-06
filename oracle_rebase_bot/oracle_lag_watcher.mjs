@@ -73,6 +73,17 @@ const MIN_PUBLISH_TIME_S = 1_000_000_000; // 2001-09-09
 const MAX_PUBLISH_TIME_S = 99_999_999_999; // year 5138; every millisecond epoch since 1973 is larger
 const PUBLISH_MAX_AHEAD_MS = 5_000n; // PC-clock bound, refuse-only: a frame "from the future" of this PC is dropped
 const PYTH_PRICE_ID_RE = /^(0x)?[0-9a-fA-F]{64}$/;
+/**
+ * Pyth mainnet price-feed ids (Crypto.<ASSET>/USD) that ORACLE_LAG_WS_PRICE_SYMBOLS may name, copied from the repo's
+ * record of the public ids (apex/live_public_feeds.py PYTH_FEED_IDS; w70 test pins them equal). They live here, not in
+ * env.example, because the fleet soak treats any 64-hex string in an env file as key material. Add a symbol only with
+ * its id from Pyth's published price-feed id list.
+ */
+export const PYTH_MAINNET_FEED_IDS = Object.freeze({
+  ETH: "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace",
+  BTC: "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43",
+  HYPE: "4279e31cc369bbcc2faf022b382b080e32a8e689ff20fbc530d2a603eb6cd98b",
+});
 const PRICE_USD_SCALE = 10n ** 30n; // (qtyWad [1e18] * priceWad [1e18]) / 1e30 -> USD micro [1e6]
 
 /** Strictly validates a read-only WS URL (`wss://` or loopback `ws://` only; zero credentials). */
@@ -943,6 +954,13 @@ export function oracleLagConfigFromEnv(env = process.env) {
     throw new SafetyError("BAD_CONFIG", `ORACLE_LAG_WS_PROTOCOL must be one of ${[...SUPPORTED_WS_REF_PROTOCOLS].join(", ")}`);
   }
   const wsPriceIds = parseOptionalJsonObject("ORACLE_LAG_WS_PRICE_IDS_JSON", env.ORACLE_LAG_WS_PRICE_IDS_JSON);
+  // W70: symbols resolved through PYTH_MAINNET_FEED_IDS join the explicit map and pass the same checks below
+  for (const sym of splitList(env.ORACLE_LAG_WS_PRICE_SYMBOLS)) {
+    const id = Object.hasOwn(PYTH_MAINNET_FEED_IDS, sym.toUpperCase()) ? PYTH_MAINNET_FEED_IDS[sym.toUpperCase()] : null;
+    if (!id) throw new SafetyError("BAD_CONFIG", `ORACLE_LAG_WS_PRICE_SYMBOLS: no built-in Pyth id for ${sym.slice(0, 24)}; give it in ORACLE_LAG_WS_PRICE_IDS_JSON`);
+    if (Object.keys(wsPriceIds).some((k) => normalizePriceIdKey(k) === id)) throw new SafetyError("BAD_CONFIG", `ORACLE_LAG_WS_PRICE_IDS_JSON lists price id 0x${id.slice(0, 8)}... more than once`);
+    wsPriceIds[id] = sym.toUpperCase();
+  }
   const seenIds = new Set();
   const seenSyms = new Set();
   for (const [id, sym] of Object.entries(wsPriceIds)) {
@@ -961,7 +979,7 @@ export function oracleLagConfigFromEnv(env = process.env) {
   // Pyth Hermes is refused unless complete: no silent downgrade to the HTTP / file fallback, no stream that subscribes to nothing.
   if (wsProtocol === "pyth_hermes" && enabled) {
     if (!wsUrl) throw new SafetyError("BAD_CONFIG", "ORACLE_LAG_WS_PROTOCOL=pyth_hermes needs ORACLE_LAG_WS_URL (the Hermes wss:// endpoint, with its key in the path if the provider issues one)");
-    if (Object.keys(wsPriceIds).length === 0) throw new SafetyError("BAD_CONFIG", "ORACLE_LAG_WS_PROTOCOL=pyth_hermes needs ORACLE_LAG_WS_PRICE_IDS_JSON ({\"0x<price id>\": \"SYMBOL\"})");
+    if (Object.keys(wsPriceIds).length === 0) throw new SafetyError("BAD_CONFIG", "ORACLE_LAG_WS_PROTOCOL=pyth_hermes needs ORACLE_LAG_WS_PRICE_IDS_JSON ({\"0x<price id>\": \"SYMBOL\"}) or ORACLE_LAG_WS_PRICE_SYMBOLS");
   }
   return {
     enabled,
