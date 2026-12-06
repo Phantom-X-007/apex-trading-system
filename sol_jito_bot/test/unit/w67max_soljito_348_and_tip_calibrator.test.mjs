@@ -568,19 +568,127 @@ test("SOLJITO-4: POSIX ENOTDIR / EACCES / write errors fail closed via lstatSync
   assert.equal(ledger.checkGate().ok, false);
 });
 
-test("SOLJITO-4: async settlement runs OUTSIDE critical submit lock so slow getTransaction never blocks the next active slot", async (t) => {
-  const stateDir = tmp(t, "w67max-async-");
-  const lockDir = tmp(t, "w67max-async-lock-");
+test("SOLJITO-4 (P1-1): a single FAILED_ONCHAIN tx still triggers ONCHAIN_FAILURE_LATCHED even when checkRiskGate is active; LANDED net-losing txs independently trip SOLJITO-4 caps", async (t) => {
+  // Part A: Single FAILED_ONCHAIN tx immediately blocks the next non-reduce-only entry with ONCHAIN_FAILURE_LATCHED
+  // (checkRiskGate is strictly additive to journal.recentFailedOnchain(), never replacing it!).
+  const stateDir = tmp(t, "w67max-p11-fail-");
+  const lockDir = tmp(t, "w67max-p11-lock-");
   const net = makeFakeMainnet();
+  const txMap = new Map();
+  const fetchImpl = wrapFetchWithRpcOverrides(net, {
+    onGetTransaction: async (params) => txMap.get(params[0]) ?? null,
+  });
+  const cfg = loadRunnerConfig({ SOL_JITO_LIVE_ARMED: "0" }, { stateDir });
+  const rt = await X.createSolLiveRuntime({
+    env: armedEnv({ SOL_JITO_DAILY_LOSS_LAMPORTS: String(5n * SOL), SOL_JITO_MAX_CONSECUTIVE_LOSSES: "5" }),
+    cfg,
+    fetchImpl,
+    signerLockDir: lockDir,
+    haltPaths: [],
+  });
+  t.after(() => rt.release());
+
+  const makeCand = (id) => ({
+    kind: "SOL_LST_CLMM_ARB",
+    opportunityId: id,
+    executable: true,
+    netProfitLamports: 1_000_000n,
+    borrowSolLamports: BORROW,
+    jito: { optimalTipLamports: 25_000n },
+    execution: {
+      flashProvider: "klend",
+      borrowLamports: BORROW.toString(),
+      klend: klendAccounts({ userLiquidity: undefined }),
+      middleInstructions: [
+        orcaExactInIx({ amount: BORROW, minOut: BORROW, aToB: 1, src: WSOL_ATA, out: LST_ATA }),
+        orcaExactInIx({ amount: BORROW, minOut: BORROW + 25_000n + FEE + MIN_PROFIT, aToB: 0, src: LST_ATA, out: WSOL_ATA }),
+      ],
+      addressLookupTableAddresses: [],
+    },
+  });
+
+  const c1 = await rt.runCycle({ candidates: [makeCand("p11-fail-1")], jitoConfig: { minProfitLamports: MIN_PROFIT } });
+  assert.equal(c1.results[0].status, "SENT");
+  const sig1 = c1.results[0].txSignature;
+  // Tiny 5,000-lamport on-chain revert (well below 5 SOL daily cap & 5-loss streak) MUST still trip ONCHAIN_FAILURE_LATCHED!
+  txMap.set(sig1, makeConfirmedTxResponse({ preSol: 5n * SOL, postSol: 5n * SOL - 5_000n, preWsol: 2n * SOL, postWsol: 2n * SOL, fee: 5_000n, err: { InstructionError: [2, "Custom"] } }));
+  net.land(sig1, { err: { InstructionError: [2, "Custom"] }, confirmationStatus: "confirmed" });
+  await rt.executor.reconcile();
+  await rt.flushSettlements();
+
+  const bundlesBefore = net.calls.sentBundles.length;
+  const c2 = await rt.runCycle({ candidates: [makeCand("p11-fail-2")], jitoConfig: { minProfitLamports: MIN_PROFIT } });
+  assert.equal(c2.results[0].status, "REFUSED");
+  assert.equal(c2.results[0].stage, "journal");
+  assert.equal(c2.results[0].reason, "ONCHAIN_FAILURE_LATCHED");
+  assert.equal(net.calls.sentBundles.length, bundlesBefore, "no second entry sent after 1 on-chain failure");
+  rt.release();
+
+  // Part B: Confirmed LANDED (status=ok, net-negative SOL+WSOL delta) txs are independently caught by SOLJITO-4
+  // daily cap / rolling 24h cap / 5-consecutive-loss durable latch across restarts!
+  const stateDirLanded = tmp(t, "w67max-p11-landed-");
+  const lockDirLanded = tmp(t, "w67max-p11-landed-lock-");
+  const net2 = makeFakeMainnet();
+  const txMap2 = new Map();
+  const fetch2 = wrapFetchWithRpcOverrides(net2, {
+    onGetTransaction: async (params) => txMap2.get(params[0]) ?? null,
+  });
+  const cfg2 = loadRunnerConfig({ SOL_JITO_LIVE_ARMED: "0" }, { stateDir: stateDirLanded });
+  const rt2 = await X.createSolLiveRuntime({
+    env: armedEnv({ SOL_JITO_DAILY_LOSS_LAMPORTS: "500000000", SOL_JITO_ROLLING_LOSS_LAMPORTS: "1000000000", SOL_JITO_MAX_CONSECUTIVE_LOSSES: "3" }),
+    cfg: cfg2,
+    fetchImpl: fetch2,
+    signerLockDir: lockDirLanded,
+    haltPaths: [],
+  });
+  t.after(() => rt2.release());
+
+  for (let i = 1; i <= 3; i += 1) {
+    net2.state.blockhash = S.base58Encode(crypto.createHash("sha256").update(`w67max-p11-bh-${i}`).digest());
+    await rt2.cache.refreshBlockhash();
+    const c = await rt2.runCycle({ candidates: [makeCand(`p11-landed-loss-${i}`)], jitoConfig: { minProfitLamports: MIN_PROFIT } });
+    assert.equal(c.results[0].status, "SENT", `losing landed tx #${i} sent before 3-streak cap: ${c.results[0].reason}`);
+    const sig = c.results[0].txSignature;
+    // Landed with err=null, yet realized SOL+WSOL delta is -20,000 lamports (slipped / negative net)
+    txMap2.set(sig, makeConfirmedTxResponse({ preSol: 5n * SOL, postSol: 5n * SOL - 30_000n, preWsol: 2n * SOL, postWsol: 2n * SOL + 10_000n, fee: 5_000n, err: null, slot: 310_000_200n + BigInt(i) }));
+    net2.land(sig, { err: null, confirmationStatus: "confirmed" });
+    await rt2.executor.reconcile();
+    await rt2.flushSettlements();
+  }
+  assert.equal(fs.existsSync(rt2.riskLedger.latchPath), true, "3 consecutive losing LANDED txs wrote durable SOL_LIVE_LOSS_LATCH");
+  const cBlocked = await rt2.runCycle({ candidates: [makeCand("p11-landed-loss-4")], jitoConfig: { minProfitLamports: MIN_PROFIT } });
+  assert.equal(cBlocked.results[0].status, "REFUSED");
+  assert.equal(cBlocked.results[0].stage, "risk_latch");
+  assert.equal(cBlocked.results[0].reason, "CONSECUTIVE_ONCHAIN_LOSSES_EXCEEDED");
+  rt2.release();
+
+  // Restarting a fresh armed runtime against the latched stateDir fails closed at preflight!
+  await assert.rejects(
+    () => X.createSolLiveRuntime({ env: armedEnv(), cfg: cfg2, fetchImpl: fetch2, signerLockDir: lockDirLanded, haltPaths: [] }),
+    (err) => err instanceof B.LiveExecutionRefusal && err.code === "ARMED_PREFLIGHT_REFUSED" && /CONSECUTIVE_ONCHAIN_LOSSES_EXCEEDED/.test(err.message),
+  );
+});
+
+test("SOLJITO-4 (P1-2): unread/pending/errored/malformed settlement blocks new entries (RISK_LEDGER_UNREAD_SETTLEMENT), never blocks reduceOnly or serialize(), and resumes cleanly after confirmed profit", async (t) => {
+  const stateDir = tmp(t, "w67max-p12-");
+  const lockDir = tmp(t, "w67max-p12-lock-");
+  const net = makeFakeMainnet();
+  let mode = "DEFER";
   let releaseGetTx = null;
   let getTxCalls = 0;
   let txPayload = null;
   const fetchImpl = wrapFetchWithRpcOverrides(net, {
     onGetTransaction: async () => {
       getTxCalls += 1;
-      await new Promise((resolve) => {
-        releaseGetTx = resolve;
-      });
+      if (mode === "DEFER") {
+        await new Promise((resolve) => {
+          releaseGetTx = resolve;
+        });
+        return txPayload;
+      }
+      if (mode === "NOT_FOUND") return null;
+      if (mode === "RPC_ERROR") throw new Error("simulated archival rpc timeout");
+      if (mode === "MALFORMED") return { slot: 310_000_110, transaction: { message: { accountKeys: [PAYER] } }, meta: { err: null } }; // TX_BALANCES_MISSING
       return txPayload;
     },
   });
@@ -613,42 +721,146 @@ test("SOLJITO-4: async settlement runs OUTSIDE critical submit lock so slow getT
     },
   });
 
-  // Cycle 1: submits tx1, then tx1 fails on-chain and reconcile kicks off SLOW getTransaction in background.
-  const c1 = await rt.runCycle({ candidates: [makeCand("slot-1")], jitoConfig: { minProfitLamports: MIN_PROFIT } });
+  // 1. Cycle 1 sends tx1; tx1 lands on-chain, reconcile kicks off SLOW getTransaction outside serialize().
+  const c1 = await rt.runCycle({ candidates: [makeCand("p12-slot-1")], jitoConfig: { minProfitLamports: MIN_PROFIT } });
   assert.equal(c1.results[0].status, "SENT");
   const sig1 = c1.results[0].txSignature;
-  txPayload = makeConfirmedTxResponse({ preSol: 5n * SOL, postSol: 5n * SOL - 15_000n, preWsol: 2n * SOL, postWsol: 2n * SOL, fee: 15_000n, err: { InstructionError: [2, "Custom"] } });
-  net.land(sig1, { err: { InstructionError: [2, "Custom"] }, confirmationStatus: "confirmed" });
+  net.land(sig1, { err: null, confirmationStatus: "confirmed" });
 
-  // Cycle 2 runs reconcile (which fires background getTransaction for sig1) AND immediately submits slot-2
-  // WITHOUT blocking on the unresolved getTransaction promise!
-  const c2 = await rt.runCycle({ candidates: [makeCand("slot-2")], jitoConfig: { minProfitLamports: MIN_PROFIT } });
-  assert.equal(getTxCalls, 1, "background getTransaction started for sig1");
-  assert.equal(typeof releaseGetTx, "function", "getTransaction is STILL pending while slot-2 completed!");
-  assert.equal(c2.results[0].status, "SENT", "slow getTransaction did NOT delay or block active slot-2 submission!");
+  // 2. While getTransaction is still in-flight (DEFER), new entry slot-2 is refused immediately (0ms wait!)
+  //    with RISK_LEDGER_UNREAD_SETTLEMENT, and reduceOnly is NOT blocked by slow getTransaction!
+  const c2 = await rt.runCycle({ candidates: [makeCand("p12-slot-2")], jitoConfig: { minProfitLamports: MIN_PROFIT } });
+  assert.equal(getTxCalls, 1);
+  assert.equal(typeof releaseGetTx, "function", "getTransaction is STILL pending when cycle 2 returned (async outside serialize())");
+  assert.equal(c2.results[0].status, "REFUSED");
+  assert.equal(c2.results[0].stage, "risk_latch");
+  assert.equal(c2.results[0].reason, "RISK_LEDGER_UNREAD_SETTLEMENT");
+  assert.equal(rt.statusFields().live.riskLedger.unreadSettlements, 1);
   assert.equal(rt.statusFields().live.riskLedger.pendingSettlements, 1);
 
-  // Now let the slow getTransaction resolve -> realized loss (-15,000 >= 10,000 daily cap) trips durable latch!
+  // Risk reduction (reduceOnly: true) MUST proceed without waiting on the in-flight getTransaction!
+  const reduceRes = await rt.executor.submit({ ...arbSub("p12-reduce-only-during-slow-gettx"), reduceOnly: true });
+  assert.equal(reduceRes.ok, true, "reduceOnly bypasses unread-settlement gate and runs outside settlement wait");
+  assert.equal(typeof releaseGetTx, "function", "getTransaction was still pending while reduceOnly completed");
+  // Expire the reduceOnly bundle cleanly so it doesn't add a 2nd unsettled LANDED entry
+  net.state.finalizedBlockHeight = net.state.lastValidBlockHeight + 1n;
+  await rt.executor.reconcile();
+  net.state.blockHeight = net.state.lastValidBlockHeight + 40n;
+  net.state.lastValidBlockHeight = net.state.blockHeight + 200n;
+  net.state.blockhash = S.base58Encode(crypto.createHash("sha256").update("w67max-p12-bh2").digest());
+  await rt.cache.refreshBlockhash();
+
+  // Resolve deferred getTransaction with NOT_FOUND (null) -> entry STILL unsettled -> STILL refused!
+  txPayload = null;
   releaseGetTx();
   await rt.flushSettlements();
-  assert.equal(fs.existsSync(rt.riskLedger.latchPath), true, "durable SOL_LIVE_LOSS_LATCH written after async settlement");
-  assert.equal(rt.riskLedger.checkGate().ok, false);
-  assert.equal(rt.riskLedger.checkGate().reason, "DAILY_REALIZED_LOSS_CAP_EXCEEDED");
+  mode = "NOT_FOUND";
+  const cNotFound = await rt.runCycle({ candidates: [makeCand("p12-slot-nf")], jitoConfig: { minProfitLamports: MIN_PROFIT } });
+  await rt.flushSettlements();
+  assert.equal(cNotFound.results[0].status, "REFUSED");
+  assert.equal(cNotFound.results[0].reason, "RISK_LEDGER_UNREAD_SETTLEMENT");
 
-  // Cycle 3 MUST be refused at risk_latch (zero new bundles sent)!
-  const bundlesBefore = net.calls.sentBundles.length;
-  const c3 = await rt.runCycle({ candidates: [makeCand("slot-3")], jitoConfig: { minProfitLamports: MIN_PROFIT } });
-  assert.equal(c3.results[0].status, "REFUSED");
-  assert.equal(c3.results[0].stage, "risk_latch");
-  assert.equal(c3.results[0].reason, "DAILY_REALIZED_LOSS_CAP_EXCEEDED");
-  assert.equal(net.calls.sentBundles.length, bundlesBefore);
+  // 3. RPC_ERROR -> STILL refused!
+  mode = "RPC_ERROR";
+  const cRpcErr = await rt.runCycle({ candidates: [makeCand("p12-slot-err")], jitoConfig: { minProfitLamports: MIN_PROFIT } });
+  await rt.flushSettlements();
+  assert.equal(cRpcErr.results[0].status, "REFUSED");
+  assert.equal(cRpcErr.results[0].reason, "RISK_LEDGER_UNREAD_SETTLEMENT");
 
-  // Restarting a fresh armed runtime against the latched stateDir fails closed at preflight!
+  // 4. MALFORMED (TX_BALANCES_MISSING) -> STILL refused!
+  mode = "MALFORMED";
+  const cMalformed = await rt.runCycle({ candidates: [makeCand("p12-slot-mal")], jitoConfig: { minProfitLamports: MIN_PROFIT } });
+  await rt.flushSettlements();
+  assert.equal(cMalformed.results[0].status, "REFUSED");
+  assert.equal(cMalformed.results[0].reason, "RISK_LEDGER_UNREAD_SETTLEMENT");
+  assert.equal(fs.existsSync(rt.riskLedger.latchPath), false, "transient unread settlement does not permanently trip loss latch");
+
+  // 5. Now getTransaction returns a confirmed PROFITABLE delta -> ledger settles -> new entry RESUMES cleanly!
+  mode = "FOUND";
+  txPayload = makeConfirmedTxResponse({ preSol: 5n * SOL, postSol: 5n * SOL - 30_000n, preWsol: 2n * SOL, postWsol: 2n * SOL + 530_000n, fee: 5_000n, err: null, slot: 310_000_110n });
+  await rt.runCycle({ candidates: [], jitoConfig: { minProfitLamports: MIN_PROFIT } });
+  await rt.flushSettlements();
+  assert.equal(rt.riskLedger.hasSettled(sig1), true);
+  assert.equal(rt.statusFields().live.riskLedger.unreadSettlements, 0);
+
+  const cResumed = await rt.runCycle({ candidates: [makeCand("p12-slot-resumed")], jitoConfig: { minProfitLamports: MIN_PROFIT } });
+  assert.equal(cResumed.results[0].status, "SENT", "trading resumes cleanly after confirmed winning settlement");
+  const sig2 = cResumed.results[0].txSignature;
+
+  // 6. Now sig2 lands with a confirmed net LOSS (-15,000 >= 10,000 daily cap) -> durable latch engages & persists across restarts!
+  txPayload = makeConfirmedTxResponse({ preSol: 5n * SOL, postSol: 5n * SOL - 30_000n, preWsol: 2n * SOL, postWsol: 2n * SOL + 15_000n, fee: 5_000n, err: null, slot: 310_000_111n });
+  net.land(sig2, { err: null, confirmationStatus: "confirmed" });
+  await rt.executor.reconcile();
+  await rt.flushSettlements();
+  assert.equal(fs.existsSync(rt.riskLedger.latchPath), true, "durable SOL_LIVE_LOSS_LATCH written after confirmed loss");
+  const cLatched = await rt.runCycle({ candidates: [makeCand("p12-slot-after-latch")], jitoConfig: { minProfitLamports: MIN_PROFIT } });
+  assert.equal(cLatched.results[0].status, "REFUSED");
+  assert.equal(cLatched.results[0].stage, "risk_latch");
+  assert.equal(cLatched.results[0].reason, "DAILY_REALIZED_LOSS_CAP_EXCEEDED");
+
   rt.release();
   await assert.rejects(
     () => X.createSolLiveRuntime({ env: armedEnv(), cfg, fetchImpl, signerLockDir: lockDir, haltPaths: [] }),
     (err) => err instanceof B.LiveExecutionRefusal && err.code === "ARMED_PREFLIGHT_REFUSED" && /DAILY_REALIZED_LOSS_CAP_EXCEEDED/.test(err.message),
   );
+});
+
+test("SOLJITO-4 (P2-2): corrupt slot in risk ledger fails closed cleanly as RISK_LEDGER_CORRUPT and sort order is strictly transitive across mixed slotted/slotless rows", (t) => {
+  // 1. Corrupt slot values on disk must mark RISK_LEDGER_CORRUPT and NEVER throw inside checkGate()
+  for (const badSlot of ["not-a-number", "-5", "01", "1.5", true, {}]) {
+    const dir = tmp(t, "w67max-badslot-");
+    const row = {
+      schema: X.RISK_LEDGER_SCHEMA,
+      txSignature: S.base58Encode(crypto.randomBytes(64)),
+      intentKey: "bad-slot",
+      outcome: "LANDED",
+      slot: badSlot,
+      tsMs: Date.UTC(2026, 11, 6, 10, 0, 0),
+      recordedAtMs: Date.UTC(2026, 11, 6, 10, 0, 0),
+      feeLamports: "5000",
+      solDeltaLamports: "-5000",
+      wsolDeltaLamports: "100000",
+      realizedPnlLamports: "95000",
+      lossLamports: "0",
+    };
+    fs.writeFileSync(path.join(dir, X.RISK_LEDGER_FILENAME), `${JSON.stringify(row)}\n`, "utf8");
+    const ledger = X.createSolLiveRiskLedger({ stateDir: dir });
+    const gate = ledger.checkGate();
+    assert.equal(gate.ok, false, `badSlot=${JSON.stringify(badSlot)} must fail closed`);
+    assert.equal(gate.latched, true);
+    assert.equal(gate.reason, "RISK_LEDGER_CORRUPT");
+  }
+
+  // 2. Mixed slotted + slotless rows: verify deterministic total order regardless of insertion permutation
+  //    (eliminates the non-transitive A(slot=100,ts=2000) < C(slot=200,ts=1000) < B(slot=null,ts=1500) < A cycle!).
+  const t0 = Date.UTC(2026, 11, 6, 12, 0, 0);
+  const items = [
+    { label: "A", slot: 100n, blockTimeMs: t0 + 2_000, pnl: -10_000n },
+    { label: "B", slot: null, blockTimeMs: t0 + 1_500, pnl: 50_000n },
+    { label: "C", slot: 200n, blockTimeMs: t0 + 1_000, pnl: -10_000n },
+  ];
+  const permutations = [
+    [0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0],
+  ];
+  const streaks = new Set();
+  for (const perm of permutations) {
+    const dir = tmp(t, "w67max-perm-");
+    const ledger = X.createSolLiveRiskLedger({ stateDir: dir, nowFn: () => t0 + 5_000 });
+    for (const idx of perm) {
+      const it = items[idx];
+      ledger.recordSettlement({
+        txSignature: S.base58Encode(crypto.randomBytes(64)),
+        outcome: "LANDED",
+        solDeltaLamports: it.pnl,
+        wsolDeltaLamports: 0n,
+        slot: it.slot,
+        blockTimeMs: it.blockTimeMs,
+      });
+    }
+    // Total lexicographic order (hasSlot, slot, tsMs, seq): B(hasSlot=0) < A(slot=100) < C(slot=200) -> trailing 2 losses in ALL 6 permutations!
+    streaks.add(ledger.checkGate().metrics.consecutiveLosses);
+  }
+  assert.deepEqual([...streaks], [2], "strict total order yields identical streak across all 6 insertion permutations");
 });
 
 // =============================================================================
@@ -791,7 +1003,7 @@ test("SOLJITO-8: on-chain KLend expectedFlashFeeBps / flashLoanFeeSf > SOL_JITO_
     fetchImpl: net.fetch,
     signerLockDir: tmp(t),
     haltPaths: [],
-    klendFlashFeeReader: async () => ({ expectedFlashFeeBps: 2n }),
+    klendFlashFeeReader: async () => ({ expectedFlashFeeBps: 2n, flashLoanFeeSf: twoBpSf }),
   });
   t.after(() => rt.release());
   const candLive = { ...candStaticFeeExceed, opportunityId: "klend-fee-exceed-live", expectedFlashFeeBps: undefined };
@@ -801,6 +1013,27 @@ test("SOLJITO-8: on-chain KLend expectedFlashFeeBps / flashLoanFeeSf > SOL_JITO_
   assert.equal(cycle.results[0].reason, "KLEND_FLASH_FEE_EXCEEDS_CONFIG");
   assert.equal(cycle.results[0].txSignature, null);
   assert.equal(net.calls.sentBundles.length, 0);
+
+  // P2-1: Configured klendFlashFeeReader returning {} / null / omitting flashLoanFeeSf (with no verified candidate sf)
+  // MUST fail closed with KLEND_FEE_TELEMETRY_MISSING instead of silently skipping verification!
+  for (const emptyReply of [{}, null, { expectedFlashFeeBps: 1n }]) {
+    const netEmpty = makeFakeMainnet();
+    const rtEmpty = await X.createSolLiveRuntime({
+      env: armedEnv({ SOL_JITO_KLEND_FLASH_FEE_BPS: "1" }),
+      cfg: loadRunnerConfig({ SOL_JITO_LIVE_ARMED: "0" }, { stateDir: tmp(t) }),
+      fetchImpl: netEmpty.fetch,
+      signerLockDir: tmp(t),
+      haltPaths: [],
+      klendFlashFeeReader: async () => emptyReply,
+    });
+    t.after(() => rtEmpty.release());
+    const cycleEmpty = await rtEmpty.runCycle({ candidates: [candLive], jitoConfig: { minProfitLamports: MIN_PROFIT } });
+    assert.equal(cycleEmpty.results[0].status, "REFUSED", `empty/missing flashLoanFeeSf reply must fail closed: ${cycleEmpty.results[0].reason}`);
+    assert.equal(cycleEmpty.results[0].stage, "build");
+    assert.equal(cycleEmpty.results[0].reason, "KLEND_FEE_TELEMETRY_MISSING");
+    assert.equal(cycleEmpty.results[0].txSignature, null);
+    assert.equal(netEmpty.calls.sentBundles.length, 0);
+  }
 });
 
 // =============================================================================
@@ -825,17 +1058,27 @@ test("Dynamic Jito tip calibrator: thin/medium/fat/whale tiers, hard profit floo
     assert.equal(r.reason, "PROFIT_BELOW_MIN_NET_AND_TIP");
   }
 
-  // 2. Micro-thin edge (gross = 51_000n -> surplus = 1_000n): bids exact staticMinTip = 1_000n, keeps minNet = 50_000n
+  // 2. Micro-thin edge (gross = 51_000n -> surplus = 1_000n): only when forced by staticMinTip = 1_000n does tip take 100% of surplus
   const micro = X.calibrateFlashArbTipLamports({ ...baseCfg, grossProfitBeforeTipLamports: 51_000n });
   assert.equal(micro.ok, true);
   assert.equal(micro.tipLamports, 1_000n);
   assert.equal(micro.netProfitAfterTipLamports, 50_000n);
 
-  // 3. Thin edge (surplus = 17_250n -> gross = 67_250n): bids exact P50 * 1.15 = 17_250n
-  const thin = X.calibrateFlashArbTipLamports({ ...baseCfg, grossProfitBeforeTipLamports: 67_250n });
+  // 3. P2-4 Thin edge below 2*P50*1.15 (surplus = 17_250n -> gross = 67_250n): capped at targetShareBps (50% = 8_625n),
+  //    retaining net surplus share (58_625n) instead of handing 100% of thin surplus to Jito!
+  const thinCapped = X.calibrateFlashArbTipLamports({ ...baseCfg, grossProfitBeforeTipLamports: 67_250n });
+  assert.equal(thinCapped.ok, true);
+  assert.equal(thinCapped.tier, "THIN_SHARE_CAPPED");
+  assert.equal(thinCapped.tipLamports, 8_625n);
+  assert.equal(thinCapped.netProfitAfterTipLamports, 58_625n);
+  assert.ok(thinCapped.effectiveShareBps <= baseCfg.targetShareBps);
+
+  // 3b. Thin edge clearing P50 * 1.15 within targetShareBps (surplus = 34_500n -> gross = 84_500n): bids exact P50 * 1.15 = 17_250n
+  const thin = X.calibrateFlashArbTipLamports({ ...baseCfg, grossProfitBeforeTipLamports: 84_500n });
   assert.equal(thin.ok, true);
+  assert.equal(thin.tier, "THIN_P50");
   assert.equal(thin.tipLamports, 17_250n);
-  assert.equal(thin.netProfitAfterTipLamports, 50_000n);
+  assert.equal(thin.netProfitAfterTipLamports, 67_250n);
 
   // 4. Medium edge (surplus = 2 * P75 = 120_000n -> gross = 170_000n): steps smoothly up to P75 = 60_000n
   const medium = X.calibrateFlashArbTipLamports({ ...baseCfg, grossProfitBeforeTipLamports: 170_000n });
@@ -890,6 +1133,10 @@ test("Dynamic Jito tip calibrator: thin/medium/fat/whale tiers, hard profit floo
     assert.equal(r.ok, true, `gross=${gross}`);
     assert.ok(r.tipLamports >= prevTip, `tip must be monotonically non-decreasing at gross=${gross} (${r.tipLamports} < ${prevTip})`);
     assert.ok(r.tipLamports >= 1_000n && r.tipLamports <= baseCfg.maxTipLamports);
+    const surplus = gross - baseCfg.minNetProfitLamports;
+    const shareLimit = (surplus * baseCfg.targetShareBps) / 10_000n;
+    const maxAllowedByShare = shareLimit > 1_000n ? shareLimit : 1_000n;
+    assert.ok(r.tipLamports <= maxAllowedByShare, `P2-4: tip ${r.tipLamports} must not exceed max(minTip, targetShare) ${maxAllowedByShare}`);
     assert.equal(r.netProfitAfterTipLamports, gross - r.tipLamports);
     assert.ok(r.netProfitAfterTipLamports >= baseCfg.minNetProfitLamports && r.netProfitAfterTipLamports > 0n);
     prevTip = r.tipLamports;
@@ -1014,7 +1261,7 @@ test("E2E SOLJITO-3 + SOLJITO-8 + dynamic tip: 2-hop Jupiter WSOL->JitoSOL->WSOL
     fetchImpl: net.fetch,
     signerLockDir: tmp(t),
     haltPaths: [],
-    klendFlashFeeReader: async () => ({ expectedFlashFeeBps: 1n }),
+    klendFlashFeeReader: async () => ({ expectedFlashFeeBps: 1n, flashLoanFeeSf: S.KLEND_FRACTION_ONE / 10_000n }),
   });
   t.after(() => rt.release());
 

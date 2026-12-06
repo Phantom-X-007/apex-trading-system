@@ -505,28 +505,33 @@ export function calibrateFlashArbTipLamports({
   const p75Bid = maxBig(p50Bid, p75);
   const p95Bid = maxBig(p75Bid, p95);
   const shareBid = (surplus * shareBps) / 10_000n;
+  // P2-4: never hand away > targetShareBps of surplus on thin edges unless forced by Jito's protocol staticMinTip.
+  const shareCap = maxBig(minTip, minBig(surplus, shareBid));
   const hardCeiling = minBig(surplus, maxTip);
+  const effectiveCap = minBig(hardCeiling, shareCap);
   let desired;
-  let tier;
   if (surplus < p50Bid) {
-    desired = surplus;
-    tier = "THIN_SURPLUS_CAPPED";
+    desired = p50Bid;
   } else if (surplus < 2n * p75Bid) {
     const span = 2n * p75Bid - p50Bid;
     const interp = span > 0n ? p50Bid + ((p75Bid - p50Bid) * (surplus - p50Bid)) / span : p75Bid;
     desired = maxBig(interp, shareBid);
-    tier = desired > p50Bid ? "THIN_TO_P75" : "THIN_P50";
   } else if (surplus < 2n * p95Bid) {
     const span = 2n * p95Bid - 2n * p75Bid;
     const interp = span > 0n ? p75Bid + ((p95Bid - p75Bid) * (surplus - 2n * p75Bid)) / span : p95Bid;
     desired = maxBig(interp, shareBid);
-    tier = "MEDIUM_P75_TO_P95";
   } else {
     desired = maxBig(p95Bid, shareBid);
-    tier = shareBid > p95Bid ? "WHALE_SHARE" : "HIGH_P95";
   }
-  const tipLamports = minBig(maxBig(desired, minTip), hardCeiling);
-  if (desired > maxTip && maxTip <= surplus) tier = "MAX_TIP_CAPPED";
+  const tipLamports = minBig(maxBig(desired, minTip), effectiveCap);
+  let tier;
+  if (desired > maxTip && maxTip <= surplus && maxTip <= shareCap) tier = "MAX_TIP_CAPPED";
+  else if (tipLamports < p50Bid) tier = "THIN_SHARE_CAPPED";
+  else if (tipLamports === p50Bid) tier = "THIN_P50";
+  else if (tipLamports < p75Bid) tier = "THIN_TO_P75";
+  else if (tipLamports < p95Bid) tier = "MEDIUM_P75_TO_P95";
+  else if (tipLamports === p95Bid) tier = "HIGH_P95";
+  else tier = "WHALE_SHARE";
   const netProfitAfterTipLamports = gross - tipLamports;
   const effectiveShareBps = surplus > 0n ? (tipLamports * 10_000n) / surplus : 0n;
   return {
@@ -640,9 +645,18 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
   const resolveFeeOverrides = async (reservePubkey) => {
     if (typeof cfg.klendFlashFeeReader !== "function") return {};
     const liveFee = await cfg.klendFlashFeeReader({ rpc, reserve: reservePubkey });
+    const expectedFlashFeeBps = liveFee && typeof liveFee === "object" ? (liveFee.expectedFlashFeeBps ?? null) : null;
+    const onchainFlashLoanFeeSf =
+      liveFee && typeof liveFee === "object" ? (liveFee.flashLoanFeeSf ?? liveFee.onchainFlashLoanFeeSf ?? null) : null;
+    if (!liveFee || typeof liveFee !== "object" || (onchainFlashLoanFeeSf === null && baseOnchainFlashLoanFeeSf === null)) {
+      throw new LiveExecutionRefusal(
+        "KLEND_FEE_TELEMETRY_MISSING",
+        "klendFlashFeeReader omitted flashLoanFeeSf and candidate carries no verified flashLoanFeeSf",
+      );
+    }
     return {
-      expectedFlashFeeBps: liveFee?.expectedFlashFeeBps ?? null,
-      onchainFlashLoanFeeSf: liveFee?.flashLoanFeeSf ?? liveFee?.onchainFlashLoanFeeSf ?? null,
+      expectedFlashFeeBps,
+      onchainFlashLoanFeeSf,
     };
   };
   const floorOf = (borrowLamports, feeOverrides = {}) => {
@@ -1065,6 +1079,23 @@ export function createConfirmedTxSettlementReader({ rpcUrls, fetchImpl = globalT
   };
 }
 
+function parseOptionalSlot(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "bigint") {
+    if (raw < 0n) throw new RangeError("slot must be >= 0");
+    return raw;
+  }
+  if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw) || raw < 0) throw new RangeError("slot must be a non-negative safe integer");
+    return BigInt(raw);
+  }
+  if (typeof raw === "string") {
+    if (!/^(?:0|[1-9]\d{0,29})$/.test(raw)) throw new RangeError("slot must be a canonical non-negative integer string");
+    return BigInt(raw);
+  }
+  throw new RangeError("slot has an unsupported type");
+}
+
 function utcDayKey(ms) {
   return new Date(ms).toISOString().slice(0, 10);
 }
@@ -1131,6 +1162,7 @@ export function createSolLiveRiskLedger({
         parsed.schema !== RISK_LEDGER_SCHEMA ||
         typeof parsed.txSignature !== "string" ||
         !parsed.txSignature ||
+        (parsed.outcome !== "LANDED" && parsed.outcome !== "FAILED_ONCHAIN") ||
         !Number.isSafeInteger(parsed.tsMs)
       ) {
         ioFaultReason = "RISK_LEDGER_CORRUPT";
@@ -1140,11 +1172,13 @@ export function createSolLiveRiskLedger({
       let wsolDelta;
       let realizedPnl;
       let loss;
+      let slotBigInt;
       try {
         solDelta = signedBig(parsed.solDeltaLamports, "solDeltaLamports");
         wsolDelta = signedBig(parsed.wsolDeltaLamports, "wsolDeltaLamports");
         realizedPnl = signedBig(parsed.realizedPnlLamports, "realizedPnlLamports");
         loss = big(parsed.lossLamports, "lossLamports");
+        slotBigInt = parseOptionalSlot(parsed.slot);
       } catch {
         ioFaultReason = "RISK_LEDGER_CORRUPT";
         return;
@@ -1153,6 +1187,8 @@ export function createSolLiveRiskLedger({
       settledSignatures.add(parsed.txSignature);
       records.push({
         ...parsed,
+        slot: slotBigInt !== null ? slotBigInt.toString() : null,
+        slotBigInt,
         solDeltaLamports: solDelta,
         wsolDeltaLamports: wsolDelta,
         realizedPnlLamports: realizedPnl,
@@ -1177,13 +1213,15 @@ export function createSolLiveRiskLedger({
         rolling24hNetPnlLamports += r.realizedPnlLamports;
       }
     }
+    // Strict total lexicographic order on (hasSlot, slotBigInt, tsMs, seq): irreflexive, antisymmetric, transitive.
     const ordered = records
       .map((r, seq) => ({ r, seq }))
       .sort((a, b) => {
-        if (a.r.slot !== null && b.r.slot !== null) {
-          const sa = BigInt(a.r.slot);
-          const sb = BigInt(b.r.slot);
-          if (sa !== sb) return sa < sb ? -1 : 1;
+        const ha = a.r.slotBigInt !== null ? 1 : 0;
+        const hb = b.r.slotBigInt !== null ? 1 : 0;
+        if (ha !== hb) return ha - hb;
+        if (ha === 1 && a.r.slotBigInt !== b.r.slotBigInt) {
+          return a.r.slotBigInt < b.r.slotBigInt ? -1 : 1;
         }
         if (a.r.tsMs !== b.r.tsMs) return a.r.tsMs - b.r.tsMs;
         return a.seq - b.seq;
@@ -1253,7 +1291,7 @@ export function createSolLiveRiskLedger({
     maxConsecutiveLosses: maxStreak,
     hasSettled: (txSignature) => settledSignatures.has(String(txSignature ?? "")),
     records: () => records.map((r) => ({ ...r })),
-    checkGate({ nowMs = nowFn() } = {}) {
+    checkGate({ nowMs = nowFn(), unreadSettlementCount = 0 } = {}) {
       const metrics = computeMetrics(nowMs);
       if (ioFaultReason) return { ok: false, latched: true, reason: ioFaultReason, metrics };
       const disk = probeLossLatch(latchPath, { fsImpl });
@@ -1262,6 +1300,9 @@ export function createSolLiveRiskLedger({
       if (breach) {
         const tripped = tripDurableLatch(breach, metrics);
         return { ok: false, latched: true, reason: tripped.reason, metrics };
+      }
+      if (Number.isInteger(unreadSettlementCount) && unreadSettlementCount > 0) {
+        return { ok: false, latched: false, reason: "RISK_LEDGER_UNREAD_SETTLEMENT", unreadSettlementCount, metrics };
       }
       return { ok: true, latched: false, reason: "OK", metrics };
     },
@@ -1286,6 +1327,7 @@ export function createSolLiveRiskLedger({
       const wsolDelta = signedBig(wsolDeltaLamports, "wsolDeltaLamports");
       const realizedPnl = realizedPnlLamports !== null && realizedPnlLamports !== undefined ? signedBig(realizedPnlLamports, "realizedPnlLamports") : solDelta + wsolDelta;
       const lossLamports = realizedPnl < 0n ? -realizedPnl : 0n;
+      const slotBigInt = parseOptionalSlot(slot);
       const recordedAtMs = nowFn();
       const tsMs = typeof blockTimeMs === "number" && Number.isSafeInteger(blockTimeMs) && blockTimeMs > 0 ? blockTimeMs : recordedAtMs;
       const normalizedOutcome = outcome === "FAILED_ONCHAIN" ? "FAILED_ONCHAIN" : "LANDED";
@@ -1294,7 +1336,7 @@ export function createSolLiveRiskLedger({
         txSignature: sig,
         intentKey: intentKey ? String(intentKey) : null,
         outcome: normalizedOutcome,
-        slot: slot !== null && slot !== undefined ? String(slot) : null,
+        slot: slotBigInt !== null ? slotBigInt.toString() : null,
         tsMs,
         recordedAtMs,
         feeLamports: feeLamports !== null && feeLamports !== undefined ? big(feeLamports, "feeLamports").toString() : null,
@@ -1314,6 +1356,7 @@ export function createSolLiveRiskLedger({
       settledSignatures.add(sig);
       records.push({
         ...record,
+        slotBigInt,
         solDeltaLamports: solDelta,
         wsolDeltaLamports: wsolDelta,
         realizedPnlLamports: realizedPnl,
@@ -1555,6 +1598,16 @@ export async function createSolLiveRuntime({
       pendingSettlements.set(sig, task);
     }
 
+    function unreadFinalizedCount() {
+      let count = 0;
+      for (const entry of journal.list()) {
+        if ((entry.state === "LANDED" || entry.state === "FAILED_ONCHAIN") && !riskLedger.hasSettled(entry.txSignature)) {
+          count += 1;
+        }
+      }
+      return Math.max(count, pendingSettlements.size);
+    }
+
     function scheduleUnsettledJournalEntries() {
       for (const entry of journal.list()) {
         if ((entry.state === "LANDED" || entry.state === "FAILED_ONCHAIN") && !riskLedger.hasSettled(entry.txSignature)) {
@@ -1578,7 +1631,7 @@ export async function createSolLiveRuntime({
       maxPendingBundles: Number(env.SOL_JITO_MAX_PENDING_BUNDLES ?? 2) || 2,
       requireContextSlot,
       maxSimSlotLag,
-      checkRiskGate: () => riskLedger.checkGate(),
+      checkRiskGate: () => riskLedger.checkGate({ unreadSettlementCount: unreadFinalizedCount() }),
       onEvent,
       onLanded: (entry) => {
         scheduleSettlement(entry);
@@ -1712,7 +1765,11 @@ export async function createSolLiveRuntime({
             klendWsolReserve: klendWsol.ok ? "CONFIGURED" : klendWsol.reason,
             stats: ex.stats,
             journal: ex.journal,
-            riskLedger: { ...riskLedger.summary({ nowMs }), pendingSettlements: pendingSettlements.size },
+            riskLedger: {
+              ...riskLedger.summary({ nowMs }),
+              unreadSettlements: unreadFinalizedCount(),
+              pendingSettlements: pendingSettlements.size,
+            },
             lastRefusals: ex.lastRefusals,
             lastCycle,
           },

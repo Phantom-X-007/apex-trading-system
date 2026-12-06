@@ -1107,11 +1107,12 @@ export function createLiveBundleExecutor({
     if (intent.possiblyLandable) return refuse("journal", "INTENT_IN_FLIGHT");
     if (intent.attempts > 0 && !allowRetry) return refuse("journal", "INTENT_NOT_RETRYABLE");
     if (!reduceOnly && journal.pending().length >= maxPendingBundles) return refuse("journal", "MAX_PENDING_BUNDLES");
+    if (!reduceOnly && journal.recentFailedOnchain().length > 0) {
+      return refuse("journal", "ONCHAIN_FAILURE_LATCHED");
+    }
     if (!reduceOnly && typeof checkRiskGate === "function") {
       const gate = checkRiskGate();
       if (!gate?.ok) return refuse("risk_latch", gate?.reason ?? "SOL_LIVE_LOSS_LATCHED");
-    } else if (!reduceOnly && journal.recentFailedOnchain().length > 0) {
-      return refuse("journal", "ONCHAIN_FAILURE_LATCHED");
     }
 
     let balance = gas.lamports();
@@ -1184,11 +1185,12 @@ export function createLiveBundleExecutor({
     if (intentAgain.possiblyLandable) return refuse("journal", "INTENT_IN_FLIGHT");
     if (intentAgain.attempts > 0 && !allowRetry) return refuse("journal", "INTENT_NOT_RETRYABLE");
     if (!reduceOnly && journal.pending().length >= maxPendingBundles) return refuse("journal", "MAX_PENDING_BUNDLES");
+    if (!reduceOnly && journal.recentFailedOnchain().length > 0) {
+      return refuse("journal", "ONCHAIN_FAILURE_LATCHED");
+    }
     if (!reduceOnly && typeof checkRiskGate === "function") {
       const gateAgain = checkRiskGate();
       if (!gateAgain?.ok) return refuse("risk_latch", gateAgain?.reason ?? "SOL_LIVE_LOSS_LATCHED");
-    } else if (!reduceOnly && journal.recentFailedOnchain().length > 0) {
-      return refuse("journal", "ONCHAIN_FAILURE_LATCHED");
     }
     if (journal.get(signed.txSignature)) return refuse("journal", "ALREADY_JOURNALED");
     try {
