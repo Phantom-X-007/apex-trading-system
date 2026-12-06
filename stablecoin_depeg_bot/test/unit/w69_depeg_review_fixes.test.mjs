@@ -20,7 +20,7 @@ import {
   assertDepegRouteTokens, buildDepegLivePlans, depegLiveSpec, depegRouteTokenAddresses, isBindableAtomicDepegRoute, loadDepegTokenAllowlist,
 } from "../../depeg_live_plans.mjs";
 import {
-  OP_STACK_GAS_PRICE_ORACLE, accountDepegL1DataFees, applyDepegFlashloanSizing, buildConfig, depegPlanLegs, main, openDepegLive, runCycle,
+  applyDepegFlashloanSizing, buildConfig, gateDepegSignerFeeModels, depegPlanLegs, main, openDepegLive, runCycle,
 } from "../../depeg_runner.mjs";
 import { quoteSplitSwap } from "../../depeg_flashloan_optimizer.mjs";
 import { evaluateCurveClmmArb, evaluatePsmDexArb, fetchClmmPoolOnChain, fetchCurvePoolOnChain, fetchPsmOnChain, scanStableDepegs } from "../../psm_depeg_scanner.mjs";
@@ -273,9 +273,9 @@ describe("P1-1 allowlist: STABLE_DEPEG_TOKEN_ALLOWLIST_JSON, when configured, is
 // ---------------------------------------------------------------------------------------------------------------
 // Armed harness (mock EVM): one cycle through openDepegLive, as depeg_runner main() runs it
 // ---------------------------------------------------------------------------------------------------------------
-function executorCalls({ actual, l1Fee = null }) {
+// the OP-Stack GasPriceOracle is answered by the mock EVM (l1FeeUpperBoundWei) and read by the signer only
+function executorCalls({ actual }) {
   return ({ to, data }) => {
-    if (to === OP_STACK_GAS_PRICE_ORACLE) return l1Fee === null ? { revert: "0x" } : { result: E.abiEncode(["uint256"], [l1Fee]) };
     if (to !== EXECUTOR) return null;
     const minProfit = E.abiDecode(["uint8", "address", "address", "uint256", `${E.STEP_TUPLE}[]`, "address", "uint256"], `0x${data.slice(10)}`)[6];
     return minProfit > actual ? { revert: E.encodeV3Error("InsufficientProfit(uint256,uint256)", [actual, minProfit]) } : { result: "0x" };
@@ -306,7 +306,7 @@ async function openLive({ dir, env, mock, cfg = null }) {
 
 async function runLive({ chainId = 1, actual, l1Fee = null, route, extra = {}, nativeUsd = "3000" }) {
   const dir = tempDir();
-  const mock = createMockEvm({ chainId, executor: EXECUTOR, baseFeeWei: GWEI / 100n, estimateGas: 250_000n, onCall: executorCalls({ actual, l1Fee }) });
+  const mock = createMockEvm({ chainId, executor: EXECUTOR, baseFeeWei: GWEI / 100n, estimateGas: 250_000n, l1FeeUpperBoundWei: l1Fee ?? 1n, onCall: executorCalls({ actual }) });
   try {
     const env = armed({ dir, chainId, route, extra, nativeUsd });
     const { live, armedConfig } = await openLive({ dir, env, mock });
@@ -416,38 +416,35 @@ describe("P1-2: a zero or unconvertible STABLE_DEPEG_MIN_NET_PROFIT_USD refuses 
 // ---------------------------------------------------------------------------------------------------------------
 // P2-1: a malformed chain id is never an L1
 // ---------------------------------------------------------------------------------------------------------------
-describe("P2-1: accountDepegL1DataFees refuses a plan whose chain id is not a validated number", () => {
-  const chains = new Map([[8453, { maxTxCostWei: 10n ** 16n, maxFeeWei: 2n * GWEI }], [1, { maxTxCostWei: 10n ** 16n, maxFeeWei: 2n * GWEI }]]);
-
-  it("\"8453\", 8453n, undefined, null, 0, -1, NaN and 1.5 are skipped CHAIN_ID_INVALID (were: passed through unpriced)", async () => {
+describe("P2-1: gateDepegSignerFeeModels refuses a plan whose chain id is not a validated number", () => {
+  it("\"8453\", 8453n, undefined, null, 0, -1, NaN and 1.5 are skipped CHAIN_ID_INVALID (were: passed through unpriced)", () => {
     const badIds = ["8453", 8453n, undefined, null, 0, -1, NaN, 1.5, "1", 1n];
     const plans = badIds.map((chainId, i) => ({ id: `stable_depeg:bad-${i}`, chainId, expectedProfitWei: 1000n }));
-    let reads = 0;
-    const out = await accountDepegL1DataFees(plans, { chains, readL1Fee: async () => { reads += 1; return 5n; } });
+    const out = gateDepegSignerFeeModels(plans);
     assert.deepEqual(out.plans, []);
     assert.equal(out.skipped.length, badIds.length);
     for (const s of out.skipped) assert.match(s.reason, /^CHAIN_ID_INVALID/);
-    assert.equal(reads, 0);
   });
 
-  it("only validated no-data-fee chains pass unpriced; a rollup is priced or skipped", async () => {
-    const l1s = [1, 999, 43114].map((chainId) => ({ id: `stable_depeg:l1-${chainId}`, chainId, expectedProfitWei: 9n }));
-    const base = { id: "stable_depeg:base", chainId: 8453, expectedProfitWei: 900n };
-    const out = await accountDepegL1DataFees([...l1s, base, { ...base, id: "stable_depeg:arb", chainId: 42161 }], { chains, readL1Fee: async (bp) => (bp.chainId === 8453 ? 300n : null) });
-    assert.deepEqual(out.plans.slice(0, 3), l1s);
-    assert.equal(out.plans[3].expectedProfitWei, 600n);
-    assert.equal(out.plans.length, 4);
+  it("chains the signer has a fee model for pass unchanged (never priced here); the rest are skipped", () => {
+    const ok = [1, 999, 43114, 8453, 42161].map((chainId) => ({ id: `stable_depeg:c-${chainId}`, chainId, expectedProfitWei: 900n }));
+    const out = gateDepegSignerFeeModels([...ok, { id: "stable_depeg:xlayer", chainId: 196, expectedProfitWei: 900n }]);
+    assert.equal(out.plans.length, ok.length);
+    out.plans.forEach((p, i) => assert.equal(p, ok[i], "the same object: no bot-level deduction"));
+    assert.deepEqual(out.skipped.map((s) => s.id), ["stable_depeg:xlayer"]);
     assert.match(out.skipped[0].reason, /^L2_L1_DATA_FEE_UNACCOUNTED/);
   });
 
-  it("applyDepegFlashloanSizing: an unsized plan on chain id 0 / -1 is vetoed (was: accepted as an L1)", () => {
-    for (const chainId of [0, -1, 8453]) {
+  it("applyDepegFlashloanSizing: an unsized plan on chain id 0 / -1 / an unpriced chain is vetoed (was: accepted as an L1)", () => {
+    for (const chainId of [0, -1, 196]) {
       const out = applyDepegFlashloanSizing({ plans: [{ opportunityId: "x", chainId }], acceptedIds: new Set(["x"]), sizing: {} });
       assert.equal(out.acceptedIds.has("x"), false, String(chainId));
       assert.equal(out.evaluations[0].status, "VETOED");
     }
-    const eth = applyDepegFlashloanSizing({ plans: [{ opportunityId: "x", chainId: 1 }], acceptedIds: new Set(["x"]), sizing: {} });
-    assert.equal(eth.acceptedIds.has("x"), true);
+    for (const chainId of [1, 8453, 42161]) {
+      const ok = applyDepegFlashloanSizing({ plans: [{ opportunityId: "x", chainId }], acceptedIds: new Set(["x"]), sizing: {} });
+      assert.equal(ok.acceptedIds.has("x"), true, String(chainId));
+    }
   });
 });
 
@@ -511,7 +508,8 @@ describe("P2-3: static PSM_DEX_ARB config maps decimals0 / decimals1 by stableIs
 // ---------------------------------------------------------------------------------------------------------------
 describe("a failed fee / capacity read refuses the pool instead of defaulting", () => {
   /** Multicall3 mock: `fail` holds "<target>:<selector>" keys whose call reverts. */
-  const rpcWith = (fail = new Set()) => ({
+  const rpcWith = (fail = new Set(), chainId = 1) => ({
+    chainId, // chain-pinned, as makeFailoverRpc: a pool is hydrated only from an RPC on its own chain
     async call(method, params) {
       if (method === "eth_getBlockByNumber") return { number: "0x1", timestamp: `0x${BigInt(NOW / 1000).toString(16)}`, baseFeePerGas: "0x3b9aca00" };
       if (method === "eth_maxPriorityFeePerGas") return "0x5f5e100";
@@ -580,7 +578,7 @@ describe("a failed fee / capacity read refuses the pool instead of defaulting", 
   async function runCycleArmed({ chainName, chainId, l1Fee, extra = {} }) {
     const dir = tempDir();
     const id = `${chainName}-usds-usdc`;
-    const mock = createMockEvm({ chainId, executor: EXECUTOR, baseFeeWei: 10_000_000n, estimateGas: 250_000n, onCall: executorCalls({ actual: 25_000_000n, l1Fee }) });
+    const mock = createMockEvm({ chainId, executor: EXECUTOR, baseFeeWei: 10_000_000n, estimateGas: 250_000n, l1FeeUpperBoundWei: l1Fee ?? 1n, onCall: executorCalls({ actual: 25_000_000n }) });
     try {
       const env = armed({ dir, chainId, route: flashRoute({ chainId }), routeKey: id, extra });
       const cfg = buildConfig({ ...env, STABLE_DEPEG_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "s") });
@@ -590,7 +588,7 @@ describe("a failed fee / capacity read refuses the pool instead of defaulting", 
       }];
       const { live, breaker } = await openLive({ dir, env, mock, cfg });
       try {
-        const doc = await runCycle({ cfg, now: () => NOW, cycle: 1, breaker, rpcByChain: new Map([[chainName, rpcWith()]]), live });
+        const doc = await runCycle({ cfg, now: () => NOW, cycle: 1, breaker, rpcByChain: new Map([[chainName, rpcWith(new Set(), chainId)]]), live });
         return { doc, sent: mock.state.relayLog.length + mock.state.sequencerLog.length };
       } finally {
         live.close();

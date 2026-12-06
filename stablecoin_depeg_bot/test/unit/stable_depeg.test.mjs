@@ -516,7 +516,8 @@ describe("Protocol PSM, 1bp CLMM Scanner & Depeg Stress Classifier (psm_depeg_sc
     assert.ok(scan.byRegime[DEPEG_REGIMES.DEPEG_PANIC_ALERT] >= 2);
     assert.equal(scan.byRegime[DEPEG_REGIMES.BROKEN_PEG_BLOCKED], 1);
     assert.ok(scan.summary.totalNetProfitUsdMicro > 1_000n * USD_MICRO);
-    assert.ok(Object.keys(SUPPORTED_CHAINS).length === 6);
+    assert.ok(Object.keys(SUPPORTED_CHAINS).length === 7);
+    assert.equal(SUPPORTED_CHAINS.arbitrum.chainId, 42161);
   });
 
   it("computePsmOutWad rounds fee UP (ceilDiv) so protocol fee is never underestimated", () => {

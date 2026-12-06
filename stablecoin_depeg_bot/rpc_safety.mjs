@@ -836,6 +836,8 @@ export function makeFailoverRpc(
 
   return {
     call,
+    // the chain every endpoint is verified against (eth_chainId) before its first read; undefined when unpinned
+    chainId: expectChainId === undefined ? undefined : Number(expectChainId),
     endpoints: clients.map((c) => c.redacted),
     get activeEndpoint() {
       return clients[active].redacted;

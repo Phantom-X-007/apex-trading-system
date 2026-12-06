@@ -1,13 +1,14 @@
 /**
  * Multi-Chain Protocol PSM & 1bp CLMM / Curve StableSwap-NG Depeg Arb Scanner (Wave 19-B, Pure Lane A).
  *
- * Scans stablecoin venues across 6 chains:
+ * Scans stablecoin venues across 7 chains:
  *   - Ethereum  (chainId 1):     USDC, USDT, USDS, DAI, crvUSD, USDe, GHO, BOLD
  *   - HyperEVM  (chainId 999):   USDC, USDT0, feUSD, USDH
  *   - Avalanche (chainId 43114): USDC, USDt, AUSD
  *   - X Layer   (chainId 196):   USDC, USDT
  *   - Base      (chainId 8453):  USDC, USDbC, crvUSD
  *   - Plasma    (chainId 9745):  USDT0, USDe
+ *   - Arbitrum  (chainId 42161): USDC, USDT0, crvUSD
  *
  * Evaluates 3 zero-capital (0bp flash loan via Morpho / UniV4 / Balancer / V3 flash-swap) components:
  *   1. Curve StableSwap-NG <-> UniV3/V4 1bp CLMM Pool Arb (`CURVE_CLMM_ARB`):
@@ -62,6 +63,7 @@ import {
   maxBig,
   minBig,
   parseDecimalToScaled,
+  quantityToBig,
   reqAddress,
   reqBig,
   reqBool,
@@ -693,6 +695,20 @@ export const SUPPORTED_CHAINS = Object.freeze({
     defaultBaseFeeWei: 100_000_000n,
     defaultPriorityFeeWei: 20_000_000n,
     defaultNativeUsdMicro: 2n * USD_MICRO,
+  }),
+  // Arbitrum One: the signer's IN_GAS model (the parent-chain data fee is bought as L2 gas, so eth_estimateGas and the
+  // gas units carry it; no separate L1 fee). Static-spec defaults only: an onChain pool uses the live head's base fee.
+  // 1.2M gas units leaves room for the L1 poster component; 0.02 gwei is twice the 0.01 gwei ArbOS minimum base fee.
+  arbitrum: Object.freeze({
+    chainId: 42161,
+    chainName: "arbitrum",
+    nativeSymbol: "ETH",
+    stablecoins: Object.freeze(["USDC", "USDT0", "crvUSD"]),
+    flashLoanSource: "MORPHO_BLUE_0BP",
+    defaultGasUnits: 1_200_000n,
+    defaultBaseFeeWei: 20_000_000n, // 0.02 gwei
+    defaultPriorityFeeWei: 0n, // Arbitrum ignores the priority fee
+    defaultNativeUsdMicro: 3_200n * USD_MICRO,
   }),
 });
 
@@ -2149,12 +2165,33 @@ export async function scanStableDepegs({
       }
       return feePromiseByChain.get(chainName);
     };
+    // POOL_CHAIN_MISMATCH: an onChain pool is hydrated only from an RPC on its own chain. A failover RPC states the chain
+    // every endpoint is verified against before its first read (`chainId`); any other client is asked eth_chainId once.
+    const rpcChainPromiseByChain = new Map();
+    const getRpcChainId = (chainName, rpc) => {
+      if (!rpcChainPromiseByChain.has(chainName)) {
+        const pinned = Number.isSafeInteger(rpc.chainId) && rpc.chainId > 0 ? rpc.chainId : null;
+        rpcChainPromiseByChain.set(
+          chainName,
+          pinned !== null
+            ? Promise.resolve(pinned)
+            : Promise.resolve()
+              .then(() => rpc.call("eth_chainId", []))
+              .then((hex) => Number(quantityToBig(hex, "eth_chainId"))),
+        );
+      }
+      return rpcChainPromiseByChain.get(chainName);
+    };
 
     // Bounded concurrent on-chain hydration + evaluation via Promise.all worker pool (preserves input ordering)
     const results = await mapWithConcurrency(sourceList, hydrationConcurrency, async (raw) => {
       try {
         let item = raw;
         if (!sample && raw.onChain) {
+          const meta = Object.hasOwn(SUPPORTED_CHAINS, String(raw.chainName)) ? SUPPORTED_CHAINS[raw.chainName] : null;
+          if (meta && raw.chainId !== meta.chainId) {
+            throw new SafetyError("POOL_CHAIN_MISMATCH", `pool chainId ${raw.chainId} is not ${raw.chainName} (${meta.chainId})`);
+          }
           const rpc = rpcByChain.get(raw.chainName);
           if (!rpc) {
             return {
@@ -2171,9 +2208,16 @@ export async function scanStableDepegs({
               plan: null,
             };
           }
-          item = await hydrateOnChainOpportunity(raw, rpc, nowMs, {
-            feePromise: getChainFeePromise(raw.chainName, rpc),
-          });
+          // the chain check runs beside the (read-only) pool reads, so it adds no round trip; a mismatch refuses the pool
+          // before it is evaluated
+          const [rpcChainId, hydrated] = await Promise.all([
+            getRpcChainId(raw.chainName, rpc),
+            hydrateOnChainOpportunity(raw, rpc, nowMs, { feePromise: getChainFeePromise(raw.chainName, rpc) }),
+          ]);
+          if (rpcChainId !== raw.chainId) {
+            throw new SafetyError("POOL_CHAIN_MISMATCH", `pool chainId ${raw.chainId} but the ${raw.chainName} RPC is chain ${rpcChainId}`);
+          }
+          item = hydrated;
         }
         return evaluateOpportunity(item, evalCfg, nowMs);
       } catch (e) {

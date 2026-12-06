@@ -16,7 +16,6 @@ import {
   applyDepegSizedBorrow,
   applyDepegSizingHints,
   buildConfig,
-  deductL1FeeFromV3,
   openDepegLive,
   reconcileDepegRouteChains,
   reconcileDepegSizingWithRoutes,
@@ -93,13 +92,14 @@ describe("W68 applyDepegFlashloanSizing", () => {
     assert.equal(by["eth-unsized"].status, "NOT_SIZED");
     // an owner cannot switch the L1-fee requirement off: missing L1 data fee on an L2 rollup vetoes
     assert.equal(by["base-no-l1fee"].reason, "L2_L1_DATA_FEE_REQUIRED");
-    assert.equal(by["base-unsized"].reason, "L2_L1_DATA_FEE_UNACCOUNTED");
+    // the signer prices Base's L1 data fee itself at signing: an unsized Base plan keeps its gate decision
+    assert.equal(by["base-unsized"].status, "NOT_SIZED");
     assert.equal(by["base-good"].status, "SIZED");
     assert.equal(by["base-good"].isL2Rollup, true);
     assert.equal(by["base-good"].l1DataFeeWei, 20_000_000_000_000n);
     assert.equal(by["eth-mismatch"].reason, "SIZING_CHAIN_MISMATCH");
     assert.equal(by["eth-not-gate-accepted"], undefined, "the redemption gate still decides first");
-    assert.deepEqual([...out.acceptedIds].sort(), ["base-good", "eth-good", "eth-unsized"]);
+    assert.deepEqual([...out.acceptedIds].sort(), ["base-good", "base-unsized", "eth-good", "eth-unsized"]);
     assert.equal(isL2RollupChain(8453), true);
 
     const h = out.hints.get("eth-good");
@@ -108,7 +108,8 @@ describe("W68 applyDepegFlashloanSizing", () => {
     assert.equal(h.priorityFeeHintWei, direct.priorityFeePerGasWei);
     assert.equal(h.maxExpectedProfitWei, direct.grossProfitWei);
     const hb = out.hints.get("base-good");
-    assert.equal(hb.maxExpectedProfitWei, by["base-good"].grossProfitWei - 20_000_000_000_000n, "L1 data fee is taken out");
+    assert.equal(hb.maxExpectedProfitWei, by["base-good"].grossProfitWei, "the sizing L1 fee estimate is never deducted (the signer charges it once)");
+    assert.equal("l1DataFeeWei" in hb, false);
   });
 
   it("an L1 data fee too large for the edge vetoes the L2 candidate", () => {
@@ -123,7 +124,7 @@ describe("W68 applyDepegFlashloanSizing", () => {
 
   it("inherited keys never act as sizing inputs", () => {
     const out = applyDepegFlashloanSizing({
-      plans: [{ opportunityId: "constructor", chainId: 1 }, { opportunityId: "toString", chainId: 8453 }],
+      plans: [{ opportunityId: "constructor", chainId: 1 }, { opportunityId: "toString", chainId: 196 }],
       acceptedIds: new Set(["constructor", "toString"]),
       sizing: { byOpportunity: {} },
     });
@@ -201,7 +202,8 @@ describe("W68 runCycle flashloan sizing wiring", () => {
       assert.ok(sink.args.flashSizing.get(good).priorityFeeHintWei > 0n);
       for (const id of baseline) {
         const plan = probe.args.plans.find((p) => p.opportunityId === id);
-        if (isL2RollupChain(plan.chainId)) assert.equal(sink.args.acceptedIds.has(id), false, `${id}: L2 without L1 fee accounting vetoed`);
+        // an unsized plan passes only on a chain the signer can price (it charges the L1 data fee itself, once)
+        if (isL2RollupChain(plan.chainId)) assert.equal(sink.args.acceptedIds.has(id), S.l1FeeModelOf(plan.chainId) !== null, `${id}: chain ${plan.chainId}`);
       }
       assert.equal(doc.flashloanSizing.schema, DEPEG_SIZING_WIRING_SCHEMA);
       assert.ok(doc.flashloanSizing.sizedCount >= 1 && doc.flashloanSizing.vetoedCount >= 1);
@@ -261,7 +263,8 @@ const flashExecutor = (actual) => ({ to, data }) => {
 
 async function runBaseLive({ actual, route = baseFlashRoute(), sizing = baseSizing() }) {
   const dir = tempDir();
-  const mock = createMockEvm({ chainId: 8453, executor: EXECUTOR, baseFeeWei: GWEI / 100n, onCall: flashExecutor(actual) });
+  // the signer reads the OP-Stack oracle itself: it answers the 0.002 ETH L1 data fee
+  const mock = createMockEvm({ chainId: 8453, executor: EXECUTOR, baseFeeWei: GWEI / 100n, l1FeeUpperBoundWei: L1_FEE, onCall: flashExecutor(actual) });
   try {
     const keyFile = writeKeyFile(dir);
     const env = {
@@ -300,14 +303,8 @@ describe("P0-1: a live V3 probe at or below the L1 data fee never broadcasts on 
     const { out, mock } = await runBaseLive({ actual: 50_000_000_000_000_000n });
     assert.equal(out.broadcast, 1, JSON.stringify(out.results, (_, v) => (typeof v === "bigint" ? String(v) : v)));
     assert.equal(mock.state.sequencerLog.length, 1);
-  });
-  it("deductL1FeeFromV3 converts net of the L1 fee and keeps unknown conversions unknown", () => {
-    const v3 = deductL1FeeFromV3({ profitToWei: (r) => (r === 7n ? null : r) }, 100n);
-    assert.equal(v3.profitToWei(150n), 50n);
-    assert.equal(v3.profitToWei(100n), 0n);
-    assert.equal(v3.profitToWei(7n), null);
-    const same = { profitToWei: (r) => r };
-    assert.equal(deductL1FeeFromV3(same, 0n), same);
+    // the probed profit reaches the signer gross: the sizing hint's L1 fee estimate is not taken out a second time
+    assert.equal(BigInt(out.results[0].probe.minProfitWei), 45_000_000_000_000_000n);
   });
 });
 
