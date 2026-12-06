@@ -583,11 +583,35 @@ export function isProviderAnswerError(error) {
   return /rate.?limit|too many requests|limit exceeded|timeout|timed out|header not found|busy|overloaded|unavailable|internal error|upstream|capacity|try again|temporar/i.test(String(error.message ?? ""));
 }
 
+// W68 round 6: where each state read takes its block parameter (eth_getLogs takes a filter and is never "pinned")
+const BLOCK_PARAM_INDEX = Object.freeze({
+  eth_call: 1, eth_estimateGas: 1, eth_getBalance: 1, eth_getCode: 1, eth_getTransactionCount: 1, eth_getStorageAt: 2, eth_getBlockByNumber: 0,
+});
+const BLOCK_NUMBER_RE = /^0x[0-9a-fA-F]{1,16}$/;
+const BLOCK_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
+/**
+ * W68 round 6: true when a read names one exact block (a hex block number, or an EIP-1898 { blockHash } /
+ * { blockNumber } object), so every endpoint that answers it answers for the same state. "latest" / "pending" /
+ * "safe" / "finalized", a missing tag and every eth_getLogs are not pinned.
+ */
+export function isPinnedRead(method, params) {
+  const at = BLOCK_PARAM_INDEX[method];
+  if (at === undefined || !Array.isArray(params)) return false;
+  const tag = params[at];
+  if (typeof tag === "string") return BLOCK_NUMBER_RE.test(tag);
+  if (!tag || typeof tag !== "object") return false;
+  return (typeof tag.blockHash === "string" && BLOCK_HASH_RE.test(tag.blockHash)) || (typeof tag.blockNumber === "string" && BLOCK_NUMBER_RE.test(tag.blockNumber));
+}
+
 /**
  * Several endpoints behind one read-only interface. Transport failures move to the next endpoint (the primary is
- * retried first again after primaryRetryMs); a JSON-RPC error is an answer and is thrown as is, unless it is the
- * provider's own (isProviderAnswerError), which moves to the next endpoint like a transport failure. With expectChainId
- * every endpoint must answer that chain id once or it is never used (fail closed on a mispointed RPC).
+ * retried first again after primaryRetryMs). A JSON-RPC error is an answer and is thrown as is, from the FIRST endpoint
+ * that gave it (W68 round 6): no error shape is read to decide a failover, so a caller's signal (eth_getLogs -32005
+ * range limit, response-size limit) can never be replaced by a lagging secondary's "beyond head" / "header not found".
+ * The one exception is a read pinned to one block (isPinnedRead: a hex number or an EIP-1898 hash): there a provider
+ * error (isProviderAnswerError) asks the next endpoint, which can only answer for that same block or fail. eth_getLogs
+ * is never pinned. With expectChainId every endpoint must answer that chain id once or it is never used (fail closed on
+ * a mispointed RPC).
  */
 export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now = () => Date.now(), primaryRetryMs = 60_000, clientFactory = makeRpc, ...opts } = {}) {
   const list = [...new Set((urls || []).map((u) => String(u || "").trim()).filter(Boolean))];
@@ -613,7 +637,8 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
     assertReadOnlyMethod(method);
     if (active !== 0 && now() - lastSwitchAt >= primaryRetryMs && !banned[0]) active = 0;
     let lastErr;
-    let providerAnswer = null; // the last provider error answered in an HTTP 200 (rethrown as is if no endpoint answers)
+    const pinned = isPinnedRead(method, params);
+    let providerAnswer = null; // a pinned read's first provider error in an HTTP 200 (rethrown as is if no endpoint answers)
     for (let step = 0; step < list.length; step++) {
       const i = (active + step) % list.length;
       if (banned[i]) continue;
@@ -628,11 +653,12 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
         return out;
       } catch (e) {
         if (e instanceof RpcAnswerError) {
-          // a revert / invalid param is an answer, not an outage; a provider error in an HTTP 200 (-32005 rate or
-          // range limit, -32603 internal, -32002 unavailable / timeout) is the endpoint's, so the next one is asked
-          if (!isProviderAnswerError(e)) throw e;
+          // an answer, not an outage: thrown as is (every eth_getLogs, every unpinned read, any revert). Only a pinned
+          // read's provider error (-32005 rate limit, -32603 internal, -32002 unavailable) asks the next endpoint for
+          // the same block
+          if (!pinned || !isProviderAnswerError(e)) throw e;
           failures[i]++;
-          providerAnswer = e;
+          providerAnswer ??= e;
           lastErr = e;
           continue;
         }
@@ -645,8 +671,7 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
         lastErr = e;
       }
     }
-    // every endpoint failed: when one answered with a provider error, that answer is thrown as is, so a caller that
-    // reads it (Morpho discovery shrinks its getLogs span on a -32005 range limit) sees what it saw before failover
+    // every endpoint failed: when one answered a pinned read with a provider error, the first such answer is thrown as is
     if (providerAnswer) throw providerAnswer;
     throw new SafetyError("RPC_ALL_ENDPOINTS_FAILED", `${list.length} endpoint(s) failed: ${errText(lastErr, 140)}`);
   }

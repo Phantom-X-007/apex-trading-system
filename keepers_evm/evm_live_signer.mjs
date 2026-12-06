@@ -948,6 +948,8 @@ export async function postJson(url, body, { fetchImpl = globalThis.fetch, timeou
  * internal error (-32603), a resource that is unavailable or a request that timed out (-32002), or the same said in
  * words. Another endpoint (or the same one a moment later) can answer it. A contract revert (code 3, revert data, or
  * "execution reverted") is never one: every endpoint would give the same answer.
+ * W68 round 6: read ONLY for unpinned, non-gating reads (session open, fee reads, receipts, nonces), where a misread
+ * cannot lead to a broadcast. The simulation / profit-gate calls are `pinned` and never consult it (createLiveReadRpc).
  */
 const CALL_ERROR_WORDING_RE = /revert|invalid opcode|out of gas|gas required exceeds|insufficient funds|nonce/i;
 export function isProviderRpcError(error) {
@@ -966,6 +968,38 @@ export function isProviderRpcError(error) {
   return /rate.?limit|too many requests|limit exceeded|timeout|timed out|header not found|busy|overloaded|unavailable|internal error|upstream|capacity|try again|temporar/i.test(msg);
 }
 
+/**
+ * W68 round 6: an answer that says the endpoint does not have the requested block (yet): a lagging endpoint asked for a
+ * block it has not imported. Only a call pinned to one block (EIP-1898 { blockHash } or a block number) reads it; such
+ * a call may then fail over, because every endpoint that answers at all answers for that same block (a node without
+ * the state of that block, "missing trie node" / "state not available", is the same case). A revert-shaped
+ * answer is never one. Misreading some other answer as this one is still safe: the next endpoint is asked for the
+ * same pinned block, so it can only give the same answer or an error.
+ */
+const UNKNOWN_BLOCK_RE = /unknown block|header not found|block not found|missing block|could not be found|resource not found|block (?:is )?not (?:yet )?available|requested block|beyond (?:the )?(?:current )?head|state (?:is )?not available|missing trie node/i;
+export function isUnknownBlockRpcError(error) {
+  if (!error || typeof error !== "object") return false;
+  if (revertDataOf(error) !== null) return false;
+  for (const e of [error, error.data, error.data?.originalError, error.error]) {
+    if (typeof e === "string" && CALL_ERROR_WORDING_RE.test(e)) return false;
+    if (!e || typeof e !== "object") continue;
+    if (Number(e.code) === 3 || CALL_ERROR_WORDING_RE.test(String(e.message ?? ""))) return false;
+  }
+  return Number(error.code) === -32001 || UNKNOWN_BLOCK_RE.test(String(error.message ?? ""));
+}
+
+/**
+ * call(method, params, { pinned }):
+ *   default   a transport failure or a provider error (isProviderRpcError) moves to the next endpoint; any other JSON-RPC
+ *             error is the call's answer and is thrown. For reads whose misreading cannot lead to a broadcast (session
+ *             open balanceOf, rollup fee reads, receipts, nonces).
+ *   pinned    W68 round 6, for the simulation / profit-gate calls of executeOne, whose params name the exact block the
+ *             plan is signed against. Only a transport failure (network, HTTP, timeout, malformed answer) or an answer
+ *             that the block is unknown (isUnknownBlockRpcError) moves to the next endpoint. ANY other JSON-RPC error, of
+ *             whatever shape (-32603 with string / nested / JSON data, code 3, -32000, ...), is final for this call:
+ *             thrown with `pinnedFinal`, never failed over, never retried. No error-shape classification sits between a
+ *             revert and a broadcast.
+ */
 export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutMs = 4_000, allow = LIVE_READ_METHODS, retryDelayMs = 150 } = {}) {
   const list = (Array.isArray(urls) ? urls : [urls]).map((u) => String(u ?? "").trim()).filter(Boolean);
   if (!list.length) throw new LiveSignerError("NO_RPC", "no read RPC endpoint");
@@ -975,7 +1009,7 @@ export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutM
   }
   let id = 1;
   let active = 0;
-  async function call(method, params = []) {
+  async function call(method, params = [], { pinned = false } = {}) {
     if (!allow.has(method)) throw new LiveSignerError("METHOD_NOT_ALLOWED", `${String(method).slice(0, 40)} is not a live read method`);
     let lastErr = null;
     // a provider error fails over to the next endpoint; with a single endpoint it is asked once more after a short pause
@@ -1002,6 +1036,17 @@ export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutM
         const e = new LiveSignerError("RPC_ERROR", sanitizeText(out.error.message ?? "rpc error"));
         e.rpcCode = out.error.code;
         e.data = out.error.data;
+        if (pinned) {
+          if (isUnknownBlockRpcError(out.error)) {
+            // a lagging endpoint: it does not have the pinned block yet, so another one is asked for that same block
+            e.unknownBlock = true;
+            e.provider = true; // a single URL is asked once more after a short pause
+            lastErr = e;
+            continue;
+          }
+          e.pinnedFinal = true; // the answer for this block, whatever its shape: final, no failover
+          throw e;
+        }
         if (isProviderRpcError(out.error)) {
           // the provider's error, in an HTTP 200: try the next endpoint instead of failing the call
           e.provider = true;
@@ -2712,17 +2757,26 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       const headNum = parseQuantity(head?.number, "block number");
       if (baseFee > c.maxFeeWei) return skip("GAS_CAP", `BASE_FEE_ABOVE_CAP: ${baseFee} > ${c.maxFeeWei}`);
       // ---- simulation (eth_call) -----------------------------------------------------------------------------
+      // W68 round 6: every simulation / profit-gate call is pinned to the head block read above (EIP-1898 blockHash,
+      // or its number when the head carries no hash; eth_estimateGas by number, the form every client takes) and sent
+      // `pinned`: a lagging endpoint can only answer for this block or say it does not have it, so a failover can never
+      // simulate older state, and any other error answer is final (SIMULATION_FAILED, nothing signed). Same calls,
+      // same count: no added round trip.
+      const headHash = typeof head?.hash === "string" && HASH_RE.test(head.hash) ? lc(head.hash) : null;
+      const simTag = headHash ? { blockHash: headHash } : toQuantity(headNum);
+      const estTag = toQuantity(headNum);
+      const lagged = (err) => err?.transport === true || err?.unknownBlock === true;
       if (plan.kind === "V3") {
         const probeData = plan.v3.encode(MAX_UINT256);
         let actual = null;
         try {
-          await ch.rpc.call("eth_call", [{ from, to: plan.to, data: probeData, value: toQuantity(value) }, "latest"]);
+          await ch.rpc.call("eth_call", [{ from, to: plan.to, data: probeData, value: toQuantity(value) }, simTag], { pinned: true });
           return skip("SIMULATION_FAILED", "PROBE_DID_NOT_REVERT");
         } catch (err) {
           const rd = revertDataOf(err);
           const dec = rd && typeof plan.v3.decodeRevert === "function" ? plan.v3.decodeRevert(rd) : null;
           if (!dec || dec.name !== "InsufficientProfit") {
-            return skip("SIMULATION_FAILED", dec ? `${dec.name}${dec.args?.length ? `(${dec.args.map(String).join(",")})` : ""}` : `PROBE_REVERT_UNDECODED${err?.transport || err?.provider ? "_TRANSPORT" : ""}`);
+            return skip("SIMULATION_FAILED", dec ? `${dec.name}${dec.args?.length ? `(${dec.args.map(String).join(",")})` : ""}` : `PROBE_REVERT_UNDECODED${lagged(err) ? "_TRANSPORT" : ""}`);
           }
           actual = BigInt(dec.args[0]);
         }
@@ -2753,11 +2807,11 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       }
       let ret;
       try {
-        ret = await ch.rpc.call("eth_call", [{ from, to: plan.to, data, value: toQuantity(value) }, "latest"]);
+        ret = await ch.rpc.call("eth_call", [{ from, to: plan.to, data, value: toQuantity(value) }, simTag], { pinned: true });
       } catch (err) {
         const rd = revertDataOf(err);
         const dec = rd && typeof plan.v3?.decodeRevert === "function" ? plan.v3.decodeRevert(rd) : null;
-        return skip("SIMULATION_FAILED", dec ? dec.name : `REVERTED${err?.transport || err?.provider ? "_TRANSPORT" : ""}`);
+        return skip("SIMULATION_FAILED", dec ? dec.name : `REVERTED${lagged(err) ? "_TRANSPORT" : ""}`);
       }
       if (typeof plan.checkReturn === "function") {
         const why = plan.checkReturn(ret);
@@ -2778,7 +2832,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       const planCap = typeof plan.gasLimitCap === "bigint" && plan.gasLimitCap > 0n ? plan.gasLimitCap : c.maxGasLimit;
       // the rollup fee read is in flight while eth_estimateGas runs: no sequential round trip, and none at all off OP
       const feeRead = feeModel === "OP" ? readOpStackFee(ch, { to: plan.to, value, data, gasCap: planCap < c.maxGasLimit ? planCap : c.maxGasLimit }) : null;
-      const est = parseQuantity(await ch.rpc.call("eth_estimateGas", [{ from, to: plan.to, data, value: toQuantity(value) }, "latest"]), "gas estimate");
+      const est = parseQuantity(await ch.rpc.call("eth_estimateGas", [{ from, to: plan.to, data, value: toQuantity(value) }, estTag], { pinned: true }), "gas estimate");
       const gasLimit = (est * BigInt(config.gasBufferBps ?? 12_000) + 9_999n) / 10_000n;
       if (gasLimit > c.maxGasLimit || gasLimit > planCap) return skip("GAS_CAP", `GAS_LIMIT_ABOVE_CAP: ${gasLimit}`);
       // ---- fees & profit -------------------------------------------------------------------------------------

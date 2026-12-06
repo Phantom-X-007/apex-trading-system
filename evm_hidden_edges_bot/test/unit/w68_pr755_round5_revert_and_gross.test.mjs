@@ -123,13 +123,32 @@ describe("P1: a -32603-wrapped revert on rpc1 never fails over to a lagging rpc2
     );
   });
 
-  it("a provider error on every endpoint is REVERTED_TRANSPORT and takes no cool-down strike (before: REVERTED + SIM_REVERT_COOLDOWN)", async () => {
-    const fetchFor = (mock) => async (url, init) => {
+  // W68 round 6: this test encoded round 5's shape-based failover of the simulation (a -32005 on every endpoint was
+  // REVERTED_TRANSPORT). The simulation is now pinned to the head block and ANY JSON-RPC error answer is final from the
+  // first endpoint (REVERTED, a cool-down strike, rpc2 never asked); only a transport failure is REVERTED_TRANSPORT.
+  it("round 6: a -32005 answer to the pinned simulation is final (REVERTED, rpc2 never asked); a transport outage on every endpoint is REVERTED_TRANSPORT with no cool-down strike", async () => {
+    const asked = [];
+    const rateLimited = (mock) => async (url, init) => {
       const body = JSON.parse(init.body);
-      if (body.method === "eth_call" && toOf(body) === EVC) return rpcError(body, { code: -32005, message: "rate limit exceeded" });
+      if (body.method === "eth_call" && toOf(body) === EVC) {
+        asked.push(new URL(url).host);
+        return rpcError(body, { code: -32005, message: "rate limit exceeded" });
+      }
       return mock.fetchImpl(LH.RPC_URL, init);
     };
-    await withEulerSession({ extraEnv: TWO_URLS, fetchFor }, async (live, mock) => {
+    await withEulerSession({ extraEnv: TWO_URLS, fetchFor: rateLimited }, async (live, mock) => {
+      const r1 = await live.execute({ morpho: { plans: [] }, euler: { plans: [eulerPlan(mock.signer.address, "rate-limited")] }, nowMs: NOW });
+      assert.equal(r1.results[0].outcome, "SIMULATION_FAILED");
+      assert.equal(r1.results[0].reason, "REVERTED");
+      assert.deepEqual(asked, ["rpc1.live.invalid"]);
+      assert.equal(mock.state.relayLog.length, 0);
+    });
+    const down = (mock) => async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === "eth_call" && toOf(body) === EVC) return { status: 503, ok: false, text: async () => "upstream down" };
+      return mock.fetchImpl(LH.RPC_URL, init);
+    };
+    await withEulerSession({ extraEnv: TWO_URLS, fetchFor: down }, async (live, mock) => {
       const plan = eulerPlan(mock.signer.address, "healthy-plan");
       const r1 = await live.execute({ morpho: { plans: [] }, euler: { plans: [plan] }, nowMs: NOW });
       assert.equal(r1.results[0].outcome, "SIMULATION_FAILED");
@@ -223,11 +242,18 @@ describe("follow-up: the scan plane's makeFailoverRpc asks the secondary on an H
     return S.makeFailoverRpc(["https://p.live.invalid", "https://s.live.invalid"], { clientFactory: () => factories[k++]() });
   };
 
-  it("-32005 rate limit on the primary: the secondary answers (before: the -32005 was thrown)", async () => {
+  // W68 round 6: provider-error failover now applies only to a read pinned to one block; this test asked it of the
+  // unpinned eth_blockNumber. An unpinned read passes the primary's answer through.
+  it("round 6: -32005 on the primary for a read pinned to a block number: the secondary answers; unpinned, the -32005 is thrown as is", async () => {
     const asked = [];
     const rpc = make([new S.RpcAnswerError("rate limit exceeded", -32005)], ["0x2a"], asked);
-    assert.equal(await rpc.call("eth_blockNumber", []), "0x2a");
+    assert.equal(await rpc.call("eth_call", [{ to: USDC, data: "0x" }, "0x1312d00"]), "0x2a");
     assert.deepEqual(asked, ["primary", "secondary"]);
+    const asked2 = [];
+    const limited = new S.RpcAnswerError("rate limit exceeded", -32005);
+    const rpc2 = make([limited], ["0x2a"], asked2);
+    await assert.rejects(rpc2.call("eth_blockNumber", []), (e) => e === limited);
+    assert.deepEqual(asked2, ["primary"]);
   });
 
   it("a revert (nested or bare 0x) is still the call's answer: thrown at once, the secondary never asked", async () => {
@@ -243,12 +269,15 @@ describe("follow-up: the scan plane's makeFailoverRpc asks the secondary on an H
     }
   });
 
-  it("every endpoint a provider error: the last provider answer is thrown as is (Morpho discovery still sees the range limit)", async () => {
-    const asked = [];
-    const rangeLimit = new S.RpcAnswerError("block range limit exceeded", -32005);
-    const rpc = make([new S.RpcAnswerError("rate limit", -32005)], [rangeLimit], asked);
-    await assert.rejects(rpc.call("eth_getLogs", [{}]), (e) => e === rangeLimit);
-    assert.deepEqual(asked, ["primary", "secondary"]);
+  // W68 round 6: round 5 failed eth_getLogs over and threw the LAST endpoint's answer, so a lagging secondary's
+  // "beyond head" replaced the primary's range limit. The FIRST endpoint's answer is now passed through unchanged.
+  it("round 6: eth_getLogs never fails over on an answer: the primary's own error is thrown as is, the secondary never asked", async () => {
+    for (const first of [new S.RpcAnswerError("block range limit exceeded", -32005), new S.RpcAnswerError("rate limit", -32005), new S.RpcAnswerError("query returned more than 10000 results", -32005)]) {
+      const asked = [];
+      const rpc = make([first], [new S.RpcAnswerError("block range extends beyond current head block", -32000)], asked);
+      await assert.rejects(rpc.call("eth_getLogs", [{}]), (e) => e === first);
+      assert.deepEqual(asked, ["primary"]);
+    }
   });
 
   it("isProviderAnswerError matches the live signer's isProviderRpcError on every shape", () => {

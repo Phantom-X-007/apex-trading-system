@@ -177,7 +177,13 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
 - **Before signing:** the halt files (`state/paper/GLOBAL_HALT`, `state/paper/mev_bot/HALT`, this bot's `HALT`; any stat error
   other than ENOENT counts as halted), the bot's circuit breaker, `eth_call` + `eth_estimateGas` of the exact calldata,
   the V3 profit probe (`minProfit = type(uint256).max` -> `InsufficientProfit(actual)`, then `minProfit` just under it),
-  the fee / gas-limit / per-transaction cost caps, and the net profit after gas.
+  the fee / gas-limit / per-transaction cost caps, and the net profit after gas. **RPC failover (W68 round 6):** the
+  probe, the final `eth_call` and `eth_estimateGas` are pinned to the head block the plan is signed against (EIP-1898
+  `{ blockHash }`, `eth_estimateGas` by number), so a lagging endpoint can only answer for that block or say it does not
+  have it. They fail over only on a transport failure or an unknown-block answer; any other JSON-RPC error, whatever its
+  shape, is final (`SIMULATION_FAILED`, nothing signed). In the scan plane (`makeFailoverRpc`) an `eth_getLogs` error
+  answer is never failed over (the first endpoint's range / size limit reaches Morpho discovery unchanged), and only a
+  read pinned to a block number or hash fails over on a provider error; every other read fails over on transport only.
 - **Signing and sending:** a pure-JS secp256k1 EIP-1559 signature (RFC 6979, low-s), a durable journal record keyed by the
   transaction hash and written with fsync BEFORE the broadcast, and private submission with `X-Flashbots-Signature`.
   On start and every tick the journal is reconciled by receipt, nonce and lookup. A transaction is never blindly resent.
