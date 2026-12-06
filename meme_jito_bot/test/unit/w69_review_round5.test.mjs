@@ -186,7 +186,7 @@ test('R5 A-R5-2A: a stalled first RPC is skipped: the second is read, the positi
   assert.ok(ctl.rpc2Reads > rpc2Before, 'old code: the healthy second RPC was never asked');
   // W69 round 8: a lone non-primary balance decides nothing until the primary has been unable to for PRIMARY_STALL_MS
   assert.equal(live.ledger.list()[0].status, 'PENDING_ENTRY');
-  assert.equal(live.statusFields().live.slotWaits[0].laggingEndpoints[0].reason, 'UNCORROBORATED');
+  assert.ok(live.statusFields().live.slotWaits[0].laggingEndpoints.some((l) => l.reason === 'UNCORROBORATED'));
   clock.now += PRIMARY_STALL_MS;
   await live.tick({ force: true });
   const [p] = live.ledger.list();
@@ -201,10 +201,8 @@ test('R5 A-R5-2A: a stalled first RPC is skipped: the second is read, the positi
   w.landAll();
   clock.now += 1_000;
   await live.tick({ force: true });
-  // W69 round 8: the read at the sell's landed slot is a new decision rpc1 cannot make: rpc2's lone answer after the wait
-  assert.equal(live.ledger.list()[0].status, 'PENDING_EXIT');
-  clock.now += PRIMARY_STALL_MS;
-  await live.tick({ force: true });
+  // W69 round 9: rpc1 has not advanced for PRIMARY_STALL_MS (the fake chain only moves on landings), so rpc2's lone
+  // answer at the sell's landed slot decides at once (round 8 restarted a 20 s wait per decision)
   assert.deepEqual(live.ledger.list().map((q) => [q.status, q.heldUnits]), [['CLOSED', '0']]);
 });
 

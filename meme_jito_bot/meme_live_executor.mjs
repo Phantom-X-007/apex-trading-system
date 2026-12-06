@@ -57,6 +57,15 @@
  *     EXPIRED, a balance that moves a position) taken on its answer needs the primary or a second endpoint, or a primary
  *     unable to decide for PRIMARY_STALL_MS. At most MAX_MEME_RPC_URLS endpoints; each must be mainnet. A blockhash not
  *     fresh at start no longer refuses the reduce-only start of a ledger with open positions.
+ *   W69 round 9: SAFETY BY CONSTRUCTION, not by agreement between RPC answers. Every sell asserts on chain the balance B
+ *     it was sized from (tokenBalanceAssertIx: a self TransferChecked of B, refused by the token program when the account
+ *     holds less, a no-op otherwise), and a half request's replacement reuses its first attempt's B and amount (from the
+ *     journal). Once any sell of a position has landed no other attempt can execute, whatever an endpoint says. So exits
+ *     size and sign from any usable endpoint at once (hedged reads: primary first, the others at once when it is down,
+ *     not advancing or slow); only bookkeeping needs corroboration, outcome-aware (same outcome AND slot), and an
+ *     advancing primary is never timed out. Two agreeing other endpoints seed the reference; slots and confirmed /
+ *     finalized heights are anchored apart under a 350 ms / slot bound. One live position per mint. Due exits run
+ *     before any bookkeeping in a tick.
  * Exit triggers: the shadow book's `exit_fill` actions (half on take-profit, all otherwise), its `pendingExit`, and a
  * per-strategy maximum holding time so a live position never outlives its strategy when the feed goes quiet.
  *
@@ -89,6 +98,7 @@ import {
   getAssociatedTokenAddress,
   isValidPubkey,
   loadSolanaKeypair,
+  tokenBalanceAssertIx,
 } from "../sol_jito_bot/sol_live_tx_signer.mjs";
 import {
   BROADCASTER_SCHEMA,
@@ -495,54 +505,85 @@ export function exactSlot(value) {
 }
 const maxSlot = (...slots) => slots.reduce((m, s) => (typeof s === "bigint" && (m === null || s > m) ? s : m), null);
 
-/** W69 round 8: the most MEME_JITO_RPC_URLS endpoints (each exit-deciding read may ask every one of them). */
+/** W69 round 8: the most MEME_JITO_RPC_URLS endpoints (each exit-deciding read asks every one of them). */
 export const MAX_MEME_RPC_URLS = 4;
-/** Slots / blocks a non-primary endpoint may lead the primary's newest report by (~13 s of honest skew). */
+/** Slots / blocks an endpoint's answer may lead the trusted reference by (~13 s of honest skew). */
 export const PLAUSIBLE_LEAD = 32n;
-/** The fastest the chain advances: one slot (and at most one block) per 400 ms. */
-export const CHAIN_MS_PER_SLOT = 400;
 /**
- * How long a decision waits for the primary before a lone other endpoint may decide it. Longer than PLAUSIBLE_LEAD
- * slots take (32 x ~400-450 ms), so an advancing primary always reaches, and so confirms or contradicts, any plausible
- * claim first; only a primary that is down or frozen for this long yields.
+ * W69 round 9 (A-R8-3): the fastest the chain can advance, used only as an upper bound: one slot (and at most one block)
+ * per 350 ms. Mainnet runs ~380-420 ms per slot, so an honest endpoint never outruns the bound however long the reference
+ * has been quiet (round 8's 400 ms made honest secondaries IMPLAUSIBLE after ~6 min of primary outage).
+ */
+export const CHAIN_MS_PER_SLOT = 350;
+/**
+ * W69 round 9: a primary whose slot and heights have not risen for this long (counted from start when it never answered)
+ * is NOT ADVANCING. Only then may a lone other endpoint decide a bookkeeping question, or seed the reference when no
+ * other source exists. An advancing primary is never timed out (A-R8-2B). Risk reduction never waits on it.
  */
 export const PRIMARY_STALL_MS = 20_000;
-const MAX_UNDECIDED_KEYS = 1_024;
+/** W69 round 9: how long an exit read waits for a primary not known to be down once another endpoint has answered. */
+export const PRIMARY_GRACE_MS = 150;
+
+const desc = (a, b) => (a > b ? -1 : a < b ? 1 : 0);
+/** A signature status's outcome: "ok" or its exact error. Two claims agree only on the same outcome AND slot. */
+const outcomeKey = (err) => (err === null || err === undefined ? "ok" : JSON.stringify(err));
 
 /**
- * W69 round 8: the ONE trust rule for a multi-endpoint read. Rounds 5-7 took the max / merge of every endpoint's answer,
- * assuming each is trustworthy; one wrong far-future height or slot then expired a live sell early (a double sell),
- * closed a position that still held tokens, or wedged exits for the life of the process. The first configured endpoint
- * (the primary) is the reference:
- *   plausible: a slot or block height from any OTHER endpoint counts only up to
- *     primary's newest value + PLAUSIBLE_LEAD + (ms since that value rose) / CHAIN_MS_PER_SLOT
- *     i.e. it may lead by honest skew plus whatever the chain could have produced since the primary stopped advancing.
- *     Anything above is dropped: never returned, latched (height seen, blockhash floor), persisted or used as a floor.
- *     Before the primary has answered at all nothing from another endpoint is plausible.
- *   corroborated: a decision that is final or closes (a signature LANDED / FAILED, an exit EXPIRED, a balance that moves a
- *     position) taken on a non-primary answer also needs the primary's agreement or a second endpoint's. A primary at or
- *     past the claimed slot that disagrees contradicts it (nothing is decided). A primary that cannot decide (down,
- *     behind the claim, frozen) is waited for PRIMARY_STALL_MS, then the lone plausible answer decides: a dead or frozen
- *     primary never blocks a risk reduction for longer than that.
- * The primary itself is always trusted. With one endpoint nothing changes.
+ * W69 round 9: the trust rule over every multi-endpoint answer. Rounds 5-8 shared one assumption: exit SAFETY had to come
+ * from agreement between RPC answers, so every round traded a safety hole for a liveness hole. Safety now comes from the
+ * transaction itself (every sell asserts on chain the balance it was sized from: tokenBalanceAssertIx), so this rule only
+ * has to keep floors and bookkeeping sane. Per kind ("slot", "height:confirmed", "height:finalized"):
+ *   reference: the primary's newest value, or the value two other endpoints have both reached (the second highest of
+ *     their newest values: one wrong endpoint can never raise it), whichever is higher; with neither, and a primary not
+ *     advancing for PRIMARY_STALL_MS, the lone other endpoint's value. Never falls.
+ *   ceiling: reference + PLAUSIBLE_LEAD + (ms since the reference rose) / CHAIN_MS_PER_SLOT.
+ *   plausible (strict, for anything LATCHED or a bookkeeping decision): the primary, or at or below the ceiling.
+ *   usable (for SENDING an exit only): plausible, or nothing trusted exists yet, or the primary is not advancing.
+ *     Never latched, never persisted: a sell is safe whatever it was sized or signed from (tokenBalanceAssertIx).
  */
 export function createPrimaryAnchors({ nowFn = () => Date.now() } = {}) {
-  const anchors = { slot: null, height: null };
-  const undecided = new Map(); // decision key -> when the primary first could not decide it
   const now = () => {
     const n = Number(nowFn());
     return Number.isFinite(n) ? n : 0;
   };
+  let primaryRiseMs = now();
+  const seen = new Map(); // kind -> Map(endpoint -> newest value)
+  const refs = new Map(); // kind -> { value, sinceMs, source }
+  const primaryStalled = () => now() - primaryRiseMs >= PRIMARY_STALL_MS;
+  function candidate(kind) {
+    const m = seen.get(kind);
+    if (!m) return null;
+    const primary = m.get(0) ?? null;
+    const others = [...m].filter(([e]) => e !== 0).map(([, v]) => v).sort(desc);
+    const pair = others.length >= 2 ? others[1] : null;
+    if (primary !== null || pair !== null) {
+      const value = maxSlot(primary, pair);
+      return { value, source: value === primary ? "primary" : "pair" };
+    }
+    return others.length && primaryStalled() ? { value: others[0], source: "lone" } : null;
+  }
+  function reference(kind) {
+    const c = candidate(kind);
+    const cur = refs.get(kind);
+    if (c && (!cur || c.value > cur.value)) refs.set(kind, { value: c.value, sinceMs: now(), source: c.source });
+    return refs.get(kind) ?? null;
+  }
   const ceiling = (kind) => {
-    const a = anchors[kind];
-    if (!a) return null;
-    return a.value + PLAUSIBLE_LEAD + BigInt(Math.floor(Math.max(0, now() - a.sinceMs) / CHAIN_MS_PER_SLOT));
+    const r = reference(kind);
+    return r ? r.value + PLAUSIBLE_LEAD + BigInt(Math.floor(Math.max(0, now() - r.sinceMs) / CHAIN_MS_PER_SLOT)) : null;
   };
   return {
-    /** The primary (endpoint 0) reported `value`: the anchor rises, never falls. */
+    /** Endpoint `endpoint` reported `value` (its newest only rises); the reference is recomputed. */
     observe(kind, value, endpoint = 0) {
-      const a = anchors[kind];
-      if (endpoint === 0 && typeof value === "bigint" && (!a || value > a.value)) anchors[kind] = { value, sinceMs: now() };
+      if (typeof value !== "bigint" || !Number.isInteger(endpoint) || endpoint < 0) return;
+      let m = seen.get(kind);
+      if (!m) seen.set(kind, (m = new Map()));
+      const prev = m.get(endpoint);
+      if (prev === undefined || value > prev) {
+        m.set(endpoint, value);
+        if (endpoint === 0) primaryRiseMs = now();
+      }
+      reference(kind);
     },
     ceiling,
     plausible(kind, value, endpoint) {
@@ -550,153 +591,309 @@ export function createPrimaryAnchors({ nowFn = () => Date.now() } = {}) {
       const c = ceiling(kind);
       return typeof value === "bigint" && c !== null && value <= c;
     },
-    /** The primary's newest `kind` value has not risen for PRIMARY_STALL_MS. */
-    primaryStalled(kind) {
-      const a = anchors[kind];
-      return Boolean(a) && now() - a.sinceMs >= PRIMARY_STALL_MS;
+    usable(kind, value, endpoint) {
+      if (endpoint === 0) return true;
+      if (typeof value !== "bigint") return false;
+      const c = ceiling(kind);
+      return c === null || value <= c || primaryStalled();
     },
-    /** The primary could not decide `key` now: true once it has not been able to for PRIMARY_STALL_MS. */
-    waitedOut(key) {
-      if (!undecided.has(key)) {
-        if (undecided.size >= MAX_UNDECIDED_KEYS) undecided.delete(undecided.keys().next().value);
-        undecided.set(key, now());
-      }
-      return now() - undecided.get(key) >= PRIMARY_STALL_MS;
-    },
-    /** `key` was decided (or contradicted) by the primary: its wait starts over. */
-    settle(key) {
-      undecided.delete(key);
-    },
+    /** The primary has not advanced (any kind) for PRIMARY_STALL_MS, or never answered for that long since start. */
+    primaryStalled,
     snapshot() {
-      const row = (kind) => (anchors[kind] ? { value: anchors[kind].value.toString(), sinceMs: anchors[kind].sinceMs, ceiling: ceiling(kind).toString() } : null);
-      return { slot: row("slot"), height: row("height") };
+      const out = {};
+      for (const kind of ["slot", "height:confirmed", "height:finalized"]) {
+        const r = reference(kind);
+        out[kind] = r ? { value: r.value.toString(), source: r.source, sinceMs: r.sinceMs, ceiling: ceiling(kind).toString() } : null;
+      }
+      return { ...out, primaryStalled: primaryStalled() };
     },
   };
 }
 
 /**
- * W69 round 5: the slot-gated multi-RPC reader. `call(method, params, { minSlot, accept })` asks the configured endpoints
- * IN ORDER and returns the first answer that carries `context.slot` at or past `minSlot` ({ result, contextSlot, endpoint });
- * an endpoint that errors, omits the slot, answers below `minSlot` or fails `accept(result)` is skipped, never trusted.
- * When none can, it throws a SLOT_NOT_REACHED refusal whose `.lagging` lists each endpoint (redacted) and what it
- * answered. W69 round 6: `ask(i, method, params)` is the same single-endpoint request (result or a coded error) for the
- * merged reads (signature statuses, block height) that have no single qualifying answer. Read-only; never sends.
+ * W69 round 5 / round 9: the multi-endpoint reader. Every request goes to EVERY configured endpoint at once (at most 4),
+ * so a down, hung or lagging endpoint never costs a sequential timeout. An endpoint whose genesis is not verified mainnet
+ * (`verified[i] !== true`, when a `verified` array is given) is never asked. A -32016 answer ("minimum context slot not
+ * reached") carries the endpoint's current slot, which feeds the reference (A-R8-1B).
+ *   call(method, params, { minSlot, accept, key }): an answer that EXITS may act on. It qualifies with a context slot, at
+ *     or past `minSlot`, usable (createPrimaryAnchors) and `accept(result)`. The primary's qualifying answer wins; once the
+ *     primary has failed, answered unusably, is known down, or PRIMARY_GRACE_MS passed after another endpoint qualified,
+ *     the first answer two other endpoints agree on (`key`) wins, else (all settled) the first qualifying one. None =
+ *     SLOT_NOT_REACHED with `.lagging`. Returns { result, contextSlot, endpoint, anchored }.
+ *   corroborate(method, params, { minSlot, accept, key }): an answer BOOKKEEPING may close or move a position on. Same
+ *     qualification but strictly plausible; decided by the primary, or by two other endpoints agreeing on `key`, or (all
+ *     settled, primary not advancing for PRIMARY_STALL_MS) by the only qualifying answer. Else { ok: false, lagging }.
+ *   ask(i, method, params): one endpoint, result or a coded error.
+ * Read-only; never sends.
  */
-export function createSlotGatedReader({ rpcUrls, redactedUrls = null, fetchImpl, timeoutMs = 2_000, anchors = createPrimaryAnchors() }) {
+export function createSlotGatedReader({
+  rpcUrls,
+  redactedUrls = null,
+  fetchImpl,
+  timeoutMs = 2_000,
+  anchors = createPrimaryAnchors(),
+  verified = null,
+  primaryGraceMs = PRIMARY_GRACE_MS,
+  health = rpcUrls.map(() => null),
+}) {
   const safe = rpcUrls.map((u, i) => redactedUrls?.[i] ?? redactUrlSafe(u));
+  const n = rpcUrls.length;
+  // health[i]: true = its last request was answered; false = it failed in transport / envelope, or (the primary) missed
+  // PRIMARY_GRACE_MS, until its next answer. Shared by every reader over the same endpoints.
+  const eligible = (i) => !verified || verified[i] === true;
+  const coded = (code, extra = {}) => Object.assign(new Error(code), { code, ...extra });
   let id = 0;
-  async function ask(i, method, params) {
+  async function ask(i, method, params, { unverified = false } = {}) {
+    if (!unverified && !eligible(i)) throw coded(verified?.[i] === false ? "NOT_MAINNET" : "UNVERIFIED");
     const reqId = ++id;
-    const res = await fetchImpl(rpcUrls[i], {
-      method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json" },
-      redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
-      body: JSON.stringify({ jsonrpc: "2.0", id: reqId, method, params }),
-    });
-    if (!res?.ok) throw Object.assign(new Error("http"), { code: `HTTP_${res?.status ?? "ERR"}` });
-    const text = await res.text();
-    if (typeof text !== "string" || text.length > 2_000_000) throw Object.assign(new Error("size"), { code: "OVERSIZED" });
-    const body = parseJsonExact(text);
-    if (!body || body.jsonrpc !== "2.0" || String(body.id) !== String(reqId)) throw Object.assign(new Error("envelope"), { code: "MALFORMED" });
-    if (body.error) throw Object.assign(new Error("rpc"), { code: `RPC_${exactSlot(Math.abs(Number(body.error.code))) ?? "ERROR"}` });
-    anchors.observe("slot", exactSlot(body.result?.context?.slot), i); // W69 round 8: the primary's slot is the reference
+    let body;
+    try {
+      const res = await fetchImpl(rpcUrls[i], {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        redirect: "error",
+        signal: AbortSignal.timeout(timeoutMs),
+        body: JSON.stringify({ jsonrpc: "2.0", id: reqId, method, params }),
+      });
+      if (!res?.ok) throw coded(`HTTP_${res?.status ?? "ERR"}`);
+      const text = await res.text();
+      if (typeof text !== "string" || text.length > 2_000_000) throw coded("OVERSIZED");
+      body = parseJsonExact(text);
+      if (!body || body.jsonrpc !== "2.0" || String(body.id) !== String(reqId)) throw coded("MALFORMED");
+    } catch (err) {
+      health[i] = false;
+      throw typeof err?.code === "string" && /^[A-Z0-9_]{2,24}$/.test(err.code) ? err : coded("UNREACHABLE");
+    }
+    health[i] = true;
+    if (body.error) {
+      const contextSlot = exactSlot(body.error?.data?.contextSlot);
+      anchors.observe("slot", contextSlot, i); // -32016 still tells us where the endpoint is (A-R8-1B)
+      throw coded(`RPC_${exactSlot(Math.abs(Number(body.error.code))) ?? "ERROR"}`, { contextSlot });
+    }
+    anchors.observe("slot", exactSlot(body.result?.context?.slot), i);
     return body.result;
   }
   const reasonOf = (err) => (typeof err?.code === "string" ? err.code.slice(0, 24) : "UNREACHABLE");
-  async function call(method, params, { minSlot = null, accept = null, from = 0 } = {}) {
-    const lagging = [];
-    for (let i = from; i < rpcUrls.length; i++) {
-      let result;
-      try {
-        result = await ask(i, method, params);
-      } catch (err) {
-        lagging.push({ endpoint: safe[i], slot: null, reason: reasonOf(err) });
-        continue;
+  function judge(i, out, { minSlot, accept, strict }) {
+    const row = (reason, slot = null) => ({ endpoint: i, ok: false, reason, slot: slot === null ? null : slot.toString() });
+    if (!out.ok) return row(reasonOf(out.err), out.err?.contextSlot ?? null);
+    const contextSlot = exactSlot(out.result?.context?.slot);
+    if (contextSlot === null) return row("NO_CONTEXT_SLOT");
+    const anchored = anchors.plausible("slot", contextSlot, i);
+    if (!anchored && (strict || !anchors.usable("slot", contextSlot, i))) return row("IMPLAUSIBLE", contextSlot);
+    if (minSlot !== null && minSlot !== undefined && contextSlot < minSlot) return row("BEHIND", contextSlot);
+    if (typeof accept === "function" && !accept(out.result, i)) return row("MALFORMED", contextSlot);
+    return { endpoint: i, ok: true, result: out.result, contextSlot, anchored };
+  }
+  /**
+   * Hedged fan-out. The primary is asked first; every other endpoint is asked at once when the primary is known down,
+   * not advancing or not verified, as soon as it has answered without the call being decided, or PRIMARY_GRACE_MS after
+   * it was asked. So a healthy primary costs one request, and a down one costs no wait. `decide(outs, ctx)` runs after
+   * each answer (undefined = keep waiting); `fail` once everything asked has answered undecided.
+   */
+  function fanout(method, params, opts, decide, fail) {
+    return new Promise((resolve, reject) => {
+      const outs = new Array(n).fill(undefined);
+      const arrival = [];
+      let done = false;
+      let timer = null;
+      let othersAsked = n === 1;
+      const ctx = { arrival, hedged: false, othersAsked: () => othersAsked };
+      const end = (fn) => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        fn();
+      };
+      const askOthers = () => {
+        if (othersAsked || done) return;
+        othersAsked = true;
+        if (timer) clearTimeout(timer);
+        timer = null;
+        for (let i = 1; i < n; i++) start(i);
+      };
+      const step = () => {
+        if (done) return;
+        let d;
+        try {
+          d = decide(outs, ctx);
+        } catch (err) {
+          end(() => reject(err));
+          return;
+        }
+        if (d !== undefined) end(() => resolve(d));
+        else if (!othersAsked && outs[0] !== undefined) askOthers();
+        else if (othersAsked && outs.every((o) => o !== undefined)) end(() => fail(outs, resolve, reject));
+      };
+      function start(i) {
+        ask(i, method, params)
+          .then((result) => ({ ok: true, result }), (err) => ({ ok: false, err }))
+          .then((out) => {
+            try {
+              outs[i] = judge(i, out, opts);
+            } catch {
+              outs[i] = { endpoint: i, ok: false, reason: "MALFORMED", slot: null }; // a throwing accept() is not an answer
+            }
+            arrival.push(i);
+            step();
+          });
       }
-      const contextSlot = exactSlot(result?.context?.slot);
-      if (contextSlot === null) {
-        lagging.push({ endpoint: safe[i], slot: null, reason: "NO_CONTEXT_SLOT" });
-        continue;
+      start(0);
+      if (!othersAsked) {
+        if (health[0] === false || !eligible(0) || anchors.primaryStalled()) askOthers();
+        else {
+          timer = setTimeout(() => {
+            timer = null;
+            ctx.hedged = true;
+            if (outs[0] === undefined) health[0] = false; // slow: the next calls ask everyone at once until it answers
+            askOthers();
+            step();
+          }, primaryGraceMs);
+          timer.unref?.();
+        }
       }
-      if (!anchors.plausible("slot", contextSlot, i)) {
-        lagging.push({ endpoint: safe[i], slot: contextSlot.toString(), reason: "IMPLAUSIBLE" });
-        continue;
-      }
-      if (minSlot !== null && contextSlot < minSlot) {
-        lagging.push({ endpoint: safe[i], slot: contextSlot.toString(), reason: "BEHIND" });
-        continue;
-      }
-      if (typeof accept === "function" && !accept(result, i)) {
-        lagging.push({ endpoint: safe[i], slot: contextSlot.toString(), reason: "MALFORMED" });
-        continue;
-      }
-      return { result, contextSlot, endpoint: i };
-    }
-    throw Object.assign(new LiveExecutionRefusal("SLOT_NOT_REACHED", `no RPC answered at or past slot ${minSlot ?? "?"}`), {
-      minSlot: minSlot === null ? null : minSlot.toString(),
-      lagging,
     });
   }
-  return { call, ask, reasonOf, anchors, size: rpcUrls.length, redactedUrls: safe };
+  /** The first answer, among other endpoints' qualifying ones (arrival order), that a second endpoint agrees with. */
+  function agreed(outs, ctx, key) {
+    if (typeof key !== "function") return null;
+    const groups = new Map();
+    for (const i of ctx.arrival) {
+      const o = outs[i];
+      if (i === 0 || !o?.ok) continue;
+      let k;
+      try {
+        k = key(o.result);
+      } catch {
+        k = null;
+      }
+      if (k === null || k === undefined) continue;
+      const g = groups.get(k) ?? [];
+      g.push(o);
+      groups.set(k, g);
+      if (g.length >= 2) return g;
+    }
+    return null;
+  }
+  const notReached = (minSlot, outs) => Object.assign(new LiveExecutionRefusal("SLOT_NOT_REACHED", `no RPC answered at or past slot ${minSlot ?? "?"}`), {
+    minSlot: minSlot === null || minSlot === undefined ? null : minSlot.toString(),
+    lagging: outs.filter((o) => o && !o.ok).map((o) => ({ endpoint: safe[o.endpoint], slot: o.slot, reason: o.reason })),
+  });
+  function call(method, params, { minSlot = null, accept = null, key = null } = {}) {
+    return fanout(method, params, { minSlot, accept, strict: false }, (outs, ctx) => {
+      const p = outs[0];
+      // a primary that is not advancing loses its preference (its answers are stale): it is the fallback only
+      const preferPrimary = !anchors.primaryStalled();
+      if (p?.ok && preferPrimary) return p;
+      // a primary not known to be down gets PRIMARY_GRACE_MS before another endpoint's answer is taken over it
+      if (preferPrimary && p === undefined && health[0] !== false && !ctx.hedged) return undefined;
+      const firstOther = ctx.arrival.find((i) => i !== 0 && outs[i]?.ok);
+      const pair = agreed(outs, ctx, key);
+      if (pair) return pair[0];
+      const othersSettled = ctx.othersAsked() && outs.every((o, i) => i === 0 || o !== undefined);
+      if (firstOther !== undefined && (othersSettled || typeof key !== "function")) return outs[firstOther];
+      if (othersSettled && p?.ok) return p;
+      return undefined;
+    }, (outs, resolve, reject) => {
+      const firstOther = outs.find((o, i) => i !== 0 && o?.ok) ?? (outs[0]?.ok ? outs[0] : null);
+      if (firstOther) resolve(firstOther);
+      else reject(notReached(minSlot, outs));
+    });
+  }
+  function corroborate(method, params, { minSlot = null, accept = null, key = null } = {}) {
+    return fanout(method, params, { minSlot, accept, strict: true }, (outs, ctx) => {
+      const p = outs[0];
+      if (p?.ok) return { ...p, corroboration: "primary" };
+      // bookkeeping waits PRIMARY_GRACE_MS for a primary that may answer; after that two agreeing endpoints decide
+      if (p === undefined && health[0] !== false && !ctx.hedged) return undefined;
+      const pair = agreed(outs, ctx, key);
+      if (pair) return { ...pair[0], contextSlot: pair.reduce((m, o) => (o.contextSlot < m ? o.contextSlot : m), pair[0].contextSlot), corroboration: "pair" };
+      return undefined;
+    }, (outs, resolve) => {
+      const quals = outs.filter((o, i) => i !== 0 && o?.ok);
+      if (quals.length === 1 && anchors.primaryStalled()) {
+        resolve({ ...quals[0], corroboration: "lone_primary_stalled" });
+        return;
+      }
+      const lagging = outs.filter((o) => o && !o.ok).map((o) => ({ endpoint: safe[o.endpoint], slot: o.slot, reason: o.reason }));
+      for (const o of quals) lagging.push({ endpoint: safe[o.endpoint], slot: o.contextSlot.toString(), reason: "UNCORROBORATED" });
+      resolve({ ok: false, minSlot: minSlot === null ? null : minSlot.toString(), lagging });
+    });
+  }
+  return {
+    call,
+    corroborate,
+    ask,
+    reasonOf,
+    anchors,
+    size: n,
+    redactedUrls: safe,
+    eligible,
+    health: () => health.map((h, i) => ({ endpoint: safe[i], verified: verified ? verified[i] : true, answering: h })),
+  };
 }
 
 const CONFIRMED_STATUSES = new Set(["confirmed", "finalized"]);
 
 /**
- * W69 round 6: every RPC call that decides whether an exit can proceed, served across ALL configured endpoints (the
- * shared client stays pinned to whichever endpoint last answered with HTTP 200, so a lagging or stalled first endpoint
- * would otherwise block exits while the next one is healthy). Same return shapes as the shared client's methods.
- *   getLatestBlockhash: gated, endpoints in order, minContextSlot = max(newest landed slot, newest blockhash context
- *     slot) once one exists; an error, a missing context slot, an answer below the floor or a malformed value moves on.
- *     The floor only rises, so the blockhash cache never sees a regression it would drop. An answer whose blockhash has
- *     fewer than DEFAULT_MIN_BLOCK_HEIGHT_MARGIN blocks left above the highest PLAUSIBLE block height any endpoint has
- *     reported is skipped too: a stalled endpoint keeps answering its old blockhash at its old slot, which no exit could
- *     use. W69 round 8: the height is resolved BEFORE the blockhash is judged (one single-flight read shared with the
- *     cache's concurrent getBlockHeight), and a non-primary answer needs a plausible context slot and last valid height.
- *   getSignatureStatuses: the primary first, then (only for what it left unconfirmed) every other endpoint at once. A
- *     `confirmed` / `finalized` status from another endpoint is taken only at a plausible slot and when corroborated: the
- *     primary already knows the signature, the primary's answer is from before that slot, a second endpoint confirms it
- *     too, or the primary has stalled. Otherwise a lagging primary's null never hides a confirmation; a primary at or
- *     past the slot that has never seen the signature contradicts it, and nothing is final. None answering = refused.
- *   getBlockHeight: every endpoint at once. heightSeen (the signing margin) latches the highest PLAUSIBLE height; the
- *     value returned (the cache's height, and the finalized height an expiry is judged on) is the CORROBORATED one: the
- *     primary's, the second highest plausible answer, or (primary stalled) the highest plausible. None = refused.
- *   getBalance: gated at the newest landed slot once one exists (the wallet check of every exit reads it).
- *   simulateTransaction: with opts.minContextSlot, gated at that slot (an HTTP 200 answer below it moves on).
- * Trust rule (plausible / corroborated): createPrimaryAnchors.
+ * W69 round 6 / round 9: every RPC call that decides whether an exit can proceed, served across ALL configured endpoints
+ * (the shared client stays pinned to whichever endpoint last answered). Same return shapes as the shared client.
+ *   getLatestBlockhash (signing; use): the floor is max(newest landed slot, newest ANCHORED blockhash context slot); the
+ *     answer must leave DEFAULT_MIN_BLOCK_HEIGHT_MARGIN blocks above the highest plausible height and, from another
+ *     endpoint, a usable last valid height. Only an anchored answer raises the floor.
+ *   getSignatureStatuses (bookkeeping): every endpoint at once. The primary's confirmed / finalized status is taken.
+ *     Another endpoint's is taken only at a plausible slot and when it is not contradicted (the primary at or past that
+ *     slot without that same outcome at that same slot) and either a second endpoint claims the SAME outcome at the SAME
+ *     slot, or it is the only claim and the primary is not advancing. Conflicting claims decide nothing (A-R8-2A/2B/2C).
+ *   getBlockHeight(commitment): every endpoint at once, anchored per commitment (confirmed and finalized never mix).
+ *     heightSeen (the signing margin) latches the highest plausible confirmed height. The value returned is the primary's,
+ *     the pair value, or (primary not advancing) the lone plausible one; for signing only (not finalized), with none of
+ *     those, the lowest usable answer (never latched).
+ *   getBalance: gated at the newest landed slot; when no endpoint reached it, the newest answer of any endpoint (the
+ *     wallet balance only picks the tip and the gas floor; the simulation is what refuses an unaffordable spend).
+ *   simulateTransaction: with opts.minContextSlot, gated at that slot.
  */
 export function createExitSafeRpc({ baseRpc, gated, slowGated = gated, landedFloor = () => null }) {
   const anchors = gated.anchors;
   let blockhashFloor = null;
-  let heightSeen = null; // the highest PLAUSIBLE block height any endpoint has reported (any commitment)
+  let heightSeen = null; // the highest PLAUSIBLE confirmed / processed block height any endpoint has reported
   const raise = (slot) => {
     if (typeof slot === "bigint" && (blockhashFloor === null || slot > blockhashFloor)) blockhashFloor = slot;
   };
-  const validBlockhash = (r, endpoint) => {
+  const validBlockhash = (commitment) => (r, endpoint) => {
     const v = r?.value;
     const lastValid = exactSlot(v?.lastValidBlockHeight);
     if (!v || typeof v.blockhash !== "string" || !isValidPubkey(v.blockhash) || lastValid === null) return false;
-    // a non-primary blockhash can be at most one validity window past the plausible height (else it would never expire)
-    if (endpoint !== 0 && !anchors.plausible("height", lastValid > BLOCKHASH_VALIDITY_BLOCKS ? lastValid - BLOCKHASH_VALIDITY_BLOCKS : 0n, endpoint)) return false;
+    // another endpoint's blockhash can be at most one validity window past the usable height (else it would never expire)
+    const born = lastValid > BLOCKHASH_VALIDITY_BLOCKS ? lastValid - BLOCKHASH_VALIDITY_BLOCKS : 0n;
+    if (endpoint !== 0 && !anchors.usable(`height:${commitment}`, born, endpoint)) return false;
     return heightSeen === null || lastValid >= heightSeen + DEFAULT_MIN_BLOCK_HEIGHT_MARGIN;
   };
   async function readHeight(commitment) {
+    const kind = `height:${commitment}`;
     const answers = await Promise.allSettled(Array.from({ length: gated.size }, (_x, e) => gated.ask(e, "getBlockHeight", [{ commitment }])));
     const heights = answers.map((a) => (a.status === "fulfilled" ? exactSlot(a.value) : null));
-    anchors.observe("height", heights[0], 0); // before the others are judged against it
+    heights.forEach((h, e) => anchors.observe(kind, h, e));
     const plausible = [];
+    const usable = [];
     const failures = [];
     heights.forEach((h, e) => {
       if (h === null) failures.push(`${gated.redactedUrls[e]}: ${answers[e].status === "fulfilled" ? "MALFORMED" : gated.reasonOf(answers[e].reason)}`);
-      else if (!anchors.plausible("height", h, e)) failures.push(`${gated.redactedUrls[e]}: IMPLAUSIBLE`);
-      else plausible.push(h);
+      else if (anchors.plausible(kind, h, e)) plausible.push({ e, h });
+      else if (anchors.usable(kind, h, e)) usable.push(h);
+      else failures.push(`${gated.redactedUrls[e]}: IMPLAUSIBLE`);
     });
-    plausible.sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
-    if (plausible.length && (heightSeen === null || plausible[0] > heightSeen)) heightSeen = plausible[0];
-    const corroborated = maxSlot(heights[0], plausible[1] ?? null, anchors.primaryStalled("height") ? plausible[0] ?? null : null);
-    if (corroborated === null) throw new Error(`All ${gated.size} meme RPC endpoint(s) failed for getBlockHeight (no corroborated height): ${failures.join(" | ")}`.slice(0, 600));
-    return corroborated;
+    if (commitment !== "finalized") {
+      for (const { h } of plausible) if (heightSeen === null || h > heightSeen) heightSeen = h;
+    }
+    const others = plausible.filter((x) => x.e !== 0).map((x) => x.h).sort(desc);
+    const corroborated = maxSlot(heights[0], others[1] ?? null, anchors.primaryStalled() && others.length === 1 ? others[0] : null);
+    if (corroborated !== null) return corroborated;
+    if (commitment !== "finalized") {
+      const lowest = [...others, ...usable].sort(desc).at(-1) ?? null; // signing only: the low side costs liveness, never safety
+      if (lowest !== null) return lowest;
+    }
+    throw new Error(`All ${gated.size} meme RPC endpoint(s) failed for getBlockHeight (no corroborated height): ${failures.join(" | ")}`.slice(0, 600));
   }
   const heightInFlight = new Map(); // commitment -> the one height read in flight (the blockhash refresh and the cache share it)
   const heightOnce = (commitment) => {
@@ -712,93 +909,90 @@ export function createExitSafeRpc({ baseRpc, gated, slowGated = gated, landedFlo
     heightSeen: () => heightSeen,
     anchors,
     async getLatestBlockhash(commitment = "confirmed") {
-      const height = heightOnce(commitment);
       try {
-        await height; // W69 round 8: judge the blockhash against the current height, never against none
+        await heightOnce(commitment); // W69 round 8: judge the blockhash against the current height, never against none
       } catch {
         // no height this time: judged against the last plausible one (the cache keeps refusing an expired pair)
       }
       const floor = maxSlot(landedFloor(), blockhashFloor);
       const params = [{ commitment, ...(floor !== null ? { minContextSlot: Number(floor) } : {}) }];
-      const { result, contextSlot } = await gated.call("getLatestBlockhash", params, { minSlot: floor, accept: validBlockhash });
-      raise(contextSlot);
-      return { blockhash: result.value.blockhash, lastValidBlockHeight: exactSlot(result.value.lastValidBlockHeight), contextSlot };
+      const got = await gated.call("getLatestBlockhash", params, { minSlot: floor, accept: validBlockhash(commitment), key: (r) => r?.value?.blockhash ?? null });
+      if (got.anchored) raise(got.contextSlot);
+      return { blockhash: got.result.value.blockhash, lastValidBlockHeight: exactSlot(got.result.value.lastValidBlockHeight), contextSlot: got.contextSlot };
     },
     async getSignatureStatuses(signatures, { searchTransactionHistory = true } = {}) {
       if (!Array.isArray(signatures) || signatures.length > 256) throw new RangeError("getSignatureStatuses takes at most 256 signatures");
       const sigs = signatures.map(String);
       if (!sigs.length) return { context: {}, value: [] };
-      const merged = sigs.map(() => null);
       const failures = [];
-      const askStatuses = async (e, idx) => {
+      const answers = await Promise.all(Array.from({ length: gated.size }, async (_x, e) => {
         try {
-          const result = await gated.ask(e, "getSignatureStatuses", [idx.map((i) => sigs[i]), { searchTransactionHistory }]);
-          if (!Array.isArray(result?.value) || result.value.length !== idx.length) throw Object.assign(new Error("shape"), { code: "MALFORMED" });
+          const result = await gated.ask(e, "getSignatureStatuses", [sigs, { searchTransactionHistory }]);
+          if (!Array.isArray(result?.value) || result.value.length !== sigs.length) throw Object.assign(new Error("shape"), { code: "MALFORMED" });
           return result;
         } catch (err) {
           failures.push(`${gated.redactedUrls[e]}: ${gated.reasonOf(err)}`);
           return null;
         }
-      };
-      const all = sigs.map((_s, i) => i);
-      const primary = await askStatuses(0, all);
-      const primaryKnows = sigs.map(() => false);
+      }));
+      const primary = answers[0];
       const primarySlot = primary ? exactSlot(primary.context?.slot) : null;
-      let context = primary ? (primary.context && typeof primary.context === "object" ? primary.context : {}) : null;
-      primary?.value.forEach((st, i) => {
-        if (!st || typeof st !== "object") return;
-        merged[i] = st;
-        primaryKnows[i] = true;
+      const merged = sigs.map((_s, i) => {
+        const st = primary?.value[i];
+        return st && typeof st === "object" ? st : null;
       });
-      all.forEach((i) => {
-        if (CONFIRMED_STATUSES.has(merged[i]?.confirmationStatus)) anchors.settle(`sig:${sigs[i]}`);
-      });
-      const open = all.filter((i) => !CONFIRMED_STATUSES.has(merged[i]?.confirmationStatus));
-      if (open.length && gated.size > 1) {
-        // A-R7-4: the other endpoints at once (one timeout, not one per endpoint)
-        const others = await Promise.all(Array.from({ length: gated.size - 1 }, (_x, k) => askStatuses(k + 1, open)));
-        open.forEach((i, k) => {
-          const claims = [];
-          others.forEach((r, j) => {
-            const e = j + 1;
-            const st = r?.value[k];
-            if (!st || typeof st !== "object") return;
-            if (!CONFIRMED_STATUSES.has(st.confirmationStatus)) {
-              if (merged[i] === null) merged[i] = st;
-              return;
-            }
-            const slot = exactSlot(st.slot);
-            if (slot === null || !anchors.plausible("slot", slot, e) || !anchors.plausible("slot", exactSlot(r.context?.slot) ?? slot, e)) return;
-            claims.push({ st, slot });
-          });
-          if (!claims.length) return;
-          const key = `sig:${sigs[i]}`;
-          if (claims.length >= 2 || primaryKnows[i]) {
-            anchors.settle(key);
-            merged[i] = claims[0].st; // a second endpoint, or the primary itself, has seen it
-          } else if (primary && primarySlot !== null && primarySlot >= claims[0].slot) {
-            anchors.settle(key); // the primary is at or past that slot and has never seen it: contradicted
-          } else if (anchors.waitedOut(key)) {
-            merged[i] = claims[0].st; // the primary could not decide it (down / behind) for PRIMARY_STALL_MS
+      sigs.forEach((_s, i) => {
+        const pst = merged[i];
+        if (CONFIRMED_STATUSES.has(pst?.confirmationStatus)) return; // the primary decided it
+        const claims = [];
+        answers.forEach((r, e) => {
+          const st = e === 0 ? null : r?.value[i];
+          if (!st || typeof st !== "object") return;
+          if (!CONFIRMED_STATUSES.has(st.confirmationStatus)) {
+            if (merged[i] === null) merged[i] = st; // shown, never final
+            return;
           }
+          const slot = exactSlot(st.slot);
+          if (slot === null || !anchors.plausible("slot", slot, e) || !anchors.plausible("slot", exactSlot(r.context?.slot) ?? slot, e)) return;
+          claims.push({ st, slot, key: `${slot}|${outcomeKey(st.err)}` });
         });
-        context ??= others.find(Boolean)?.context ?? (others.some(Boolean) ? {} : null);
-      }
+        // the primary at or past the claimed slot, without that outcome at that slot, contradicts the claim
+        const contradicted = (c) => primary !== null && primarySlot !== null && primarySlot >= c.slot
+          && !(pst && exactSlot(pst.slot) === c.slot && outcomeKey(pst.err) === outcomeKey(c.st.err));
+        const standing = claims.filter((c) => !contradicted(c));
+        const groups = new Map();
+        for (const c of standing) groups.set(c.key, [...(groups.get(c.key) ?? []), c]);
+        const pairs = [...groups.values()].filter((g) => g.length >= 2);
+        if (pairs.length === 1) merged[i] = pairs[0][0].st;
+        else if (!pairs.length && standing.length === 1 && claims.length === 1 && anchors.primaryStalled()) merged[i] = standing[0].st;
+      });
+      const context = primary ? (primary.context && typeof primary.context === "object" ? primary.context : {}) : answers.find(Boolean)?.context ?? (answers.some(Boolean) ? {} : null);
       if (context === null) throw new Error(`All ${gated.size} meme RPC endpoint(s) failed for getSignatureStatuses: ${failures.join(" | ")}`.slice(0, 600));
       return { context, value: merged };
     },
     getBlockHeight: (commitment = "confirmed") => heightOnce(commitment),
     async getBalance(pubkey, commitment = "confirmed") {
       const floor = landedFloor();
-      if (floor === null) return baseRpc.getBalance(pubkey, commitment);
-      const params = [String(pubkey), { commitment, minContextSlot: Number(floor) }];
-      const { result, contextSlot } = await gated.call("getBalance", params, { minSlot: floor, accept: (r) => exactSlot(r?.value) !== null });
-      return { lamports: exactSlot(result.value), contextSlot };
+      const accept = (r) => exactSlot(r?.value) !== null;
+      const key = (r) => String(r?.value);
+      const params = (min) => [String(pubkey), { commitment, ...(min !== null ? { minContextSlot: Number(min) } : {}) }];
+      let got;
+      try {
+        got = await gated.call("getBalance", params(floor), { minSlot: floor, accept, key });
+      } catch (err) {
+        if (floor === null) throw err;
+        got = await gated.call("getBalance", params(null), { accept, key }); // A-R8-1A / 1B: never wedged on the floor
+      }
+      return { lamports: exactSlot(got.result.value), contextSlot: got.contextSlot };
     },
     async simulateTransaction(base64, opts) {
       const floor = exactSlot(opts?.minContextSlot);
       if (floor === null) return baseRpc.simulateTransaction(base64, opts);
-      const { result } = await slowGated.call("simulateTransaction", [String(base64), opts], { minSlot: floor, accept: (r) => Boolean(r?.value && typeof r.value === "object") });
+      const { result } = await slowGated.call("simulateTransaction", [String(base64), opts], {
+        minSlot: floor,
+        accept: (r) => Boolean(r?.value && typeof r.value === "object"),
+        key: (r) => JSON.stringify([r?.value?.err ?? null, r?.value?.accounts ?? null]),
+      });
       return result;
     },
   };
@@ -866,6 +1060,10 @@ export function memeEntryGuard({ payer, tokenAta, mint, budgetLamports, tipLampo
  * Sell: token units sold <= the planned amount, and net lamports received >= minimum out - tip - fee. The tip is the one
  * the plan built into the transaction (`plan.expectedTip.lamports`, which the signer checks against the tip instruction),
  * so a proceeds-based exit tip chosen from the quote is guarded exactly.
+ * W69 round 9: the signed transaction must carry exactly ONE balance assertion (tokenBalanceAssertIx), on this
+ * position's token account and mint, for exactly the base the sell was sized from (`plan.meta.baseUnits`), and the sell
+ * may not exceed that base. The summary records the base and the planned units: the journal then holds, for every sell
+ * attempt ever signed, what its request sells, and a replacement reuses it.
  */
 export function memeExitGuard({ payer, tokenAta, mint }) {
   return ({ addresses, pre, post, signed, plan }) => {
@@ -874,11 +1072,23 @@ export function memeExitGuard({ payer, tokenAta, mint }) {
     if (iPayer < 0 || iAta < 0 || !pre[iPayer] || !post[iPayer]) return { ok: false, reason: "GUARD_ACCOUNTS_MISSING" };
     const tipLamports = plan?.expectedTip?.lamports;
     if (typeof tipLamports !== "bigint" || tipLamports < 0n) return { ok: false, reason: "GUARD_TIP_MISSING" };
+    const base = plan?.meta?.baseUnits;
+    const asserts = signed?.analysis?.balanceAsserts ?? [];
+    if (typeof base !== "bigint" || asserts.length !== 1 || asserts[0].account !== tokenAta || asserts[0].mint !== mint
+      || asserts[0].minUnits !== base || typeof plan.meta.amountUnits !== "bigint" || plan.meta.amountUnits > base) {
+      return { ok: false, reason: "EXIT_BALANCE_ASSERT_MISSING" };
+    }
     const fee = BASE_SIGNATURE_FEE_LAMPORTS + signed.analysis.priorityFeeLamports;
     const sold = tokenAmountOf(pre[iAta], { mint, owner: payer }) - tokenAmountOf(post[iAta], { mint, owner: payer });
     const net = post[iPayer].lamports - pre[iPayer].lamports;
     const floor = plan.meta.minOutAmount - tipLamports - fee;
-    const summary = { soldUnits: sold.toString(), netLamports: net.toString(), floorLamports: floor.toString() };
+    const summary = {
+      soldUnits: sold.toString(),
+      netLamports: net.toString(),
+      floorLamports: floor.toString(),
+      baseUnits: base.toString(),
+      plannedUnits: plan.meta.amountUnits.toString(),
+    };
     if (sold > plan.meta.amountUnits) return { ok: false, reason: "EXIT_SOLD_ABOVE_PLAN", summary };
     if (net < floor) return { ok: false, reason: "EXIT_PROCEEDS_BELOW_MIN_OUT", summary };
     return { ok: true, reason: "OK", summary };
@@ -1045,7 +1255,14 @@ async function mintTokenProgram(rpc, mint, { maxTransferFeeBps = DEFAULT_MAX_TRA
   }
   const policy = memeMintBuyPolicy(snap?.data, { tokenProgram: owner, maxTransferFeeBps });
   if (!policy.ok) throw new LiveExecutionRefusal(policy.reason);
-  return owner;
+  return { tokenProgram: owner, decimals: mintDecimalsOf(snap.data) };
+}
+
+/** Base mint byte 44 (decimals, u8; identical under SPL Token and Token-2022), or null for anything shorter. */
+const MINT_DECIMALS_OFFSET = 44;
+export function mintDecimalsOf(data) {
+  const buf = mintBytes(data);
+  return buf !== null && buf.length >= MINT_BASE_LEN ? buf[MINT_DECIMALS_OFFSET] : null;
 }
 
 /**
@@ -1109,7 +1326,25 @@ export async function createMemeLiveRuntime({
     // lagging one (the shared client stays on whichever endpoint last answered).
     // W69 round 8: one primary anchor shared by every multi-endpoint reader (createPrimaryAnchors: the trust rule)
     const anchors = createPrimaryAnchors({ nowFn });
-    const gated = createSlotGatedReader({ rpcUrls, redactedUrls: baseRpc.redactedUrls, fetchImpl, timeoutMs: 2_000, anchors });
+    // W69 round 9: an endpoint is asked only once its genesis has been read as mainnet ("mainnet-verified"); one that could
+    // not be read is re-checked every tick, one that answered another genesis is never asked and refuses the start.
+    const verified = rpcUrls.map(() => (requireMainnetGenesis ? null : true));
+    const health = rpcUrls.map(() => null); // one view of which endpoints answer, shared by both readers
+    const gated = createSlotGatedReader({ rpcUrls, redactedUrls: baseRpc.redactedUrls, fetchImpl, timeoutMs: 2_000, anchors, verified, health });
+    const genesisProblems = [];
+    let genesisCheckAtMs = -Infinity;
+    async function verifyGenesis() {
+      genesisCheckAtMs = nowFn();
+      const todo = verified.map((v, i) => (v === null ? i : -1)).filter((i) => i >= 0);
+      const answers = await Promise.allSettled(todo.map((i) => gated.ask(i, "getGenesisHash", [], { unverified: true })));
+      answers.forEach((g, k) => {
+        if (g.status !== "fulfilled") return; // unreadable now: still unverified, never asked, re-checked later
+        const i = todo[k];
+        verified[i] = g.value === SOLANA_MAINNET_GENESIS_HASH;
+        if (!verified[i]) genesisProblems.push(`GENESIS_NOT_MAINNET: Solana RPC endpoint ${i + 1} (${gated.redactedUrls[i]}) is not mainnet-beta`);
+      });
+    }
+    if (requireMainnetGenesis) await verifyGenesis();
     let slotFloor = null;
     const raiseFloor = (slot) => {
       if (typeof slot === "bigint" && (slotFloor === null || slot > slotFloor)) slotFloor = slot;
@@ -1119,7 +1354,7 @@ export async function createMemeLiveRuntime({
     const exitSafe = createExitSafeRpc({
       baseRpc,
       gated,
-      slowGated: createSlotGatedReader({ rpcUrls, redactedUrls: baseRpc.redactedUrls, fetchImpl, timeoutMs: 4_000, anchors }),
+      slowGated: createSlotGatedReader({ rpcUrls, redactedUrls: baseRpc.redactedUrls, fetchImpl, timeoutMs: 4_000, anchors, verified, health }),
       landedFloor: () => slotFloor,
     });
     const rpc = {
@@ -1128,7 +1363,8 @@ export async function createMemeLiveRuntime({
         const floor = maxSlot(slotFloor, exactSlot(opts?.minContextSlot));
         if (floor === null) return baseRpc.getMultipleAccounts(pubkeys, opts);
         if (!Array.isArray(pubkeys) || pubkeys.length > MAX_ACCOUNTS_PER_READ) throw new RangeError("getMultipleAccounts takes at most 100 keys");
-        const { result } = await gated.call("getMultipleAccounts", [pubkeys.map(String), { ...opts, minContextSlot: Number(floor) }], { minSlot: floor });
+        // W69 round 9 (A-R8-1D): with the primary out, the accounts two other endpoints agree on win over a lone answer
+        const { result } = await gated.call("getMultipleAccounts", [pubkeys.map(String), { ...opts, minContextSlot: Number(floor) }], { minSlot: floor, key: (r) => JSON.stringify(r?.value ?? null) });
         return result;
       },
     };
@@ -1143,24 +1379,18 @@ export async function createMemeLiveRuntime({
     const recoveredAtStart = recoverFromJournal(); // before the preflight: the start rule below reads the recovered ledger
     const signingBlockhash = heightFlooredBlockhashSource(cache, exitSafe.heightSeen);
     const pre = await runArmedNetworkPreflight({ rpc, blockEngine, gas, blockhashSource: signingBlockhash, haltPaths: halts, requireMainnetGenesis });
-    if (requireMainnetGenesis && rpcUrls.length > 1) {
-      // W69 round 8: every configured endpoint, not only the one the shared client reached, must be mainnet; one that
-      // cannot be read now is not a refusal (its answers are still bounded by the trust rule), a wrong one is.
-      const genesis = await Promise.allSettled(rpcUrls.map((_u, i) => gated.ask(i, "getGenesisHash", [])));
-      genesis.forEach((g, i) => {
-        if (g.status === "fulfilled" && g.value !== SOLANA_MAINNET_GENESIS_HASH) {
-          pre.ok = false;
-          pre.problems.push(`GENESIS_NOT_MAINNET: Solana RPC endpoint ${i + 1} (${gated.redactedUrls[i]}) is not mainnet-beta`);
-        }
-      });
+    if (genesisProblems.length) {
+      pre.ok = false;
+      pre.problems.push(...genesisProblems);
     }
     // REDUCE-ONLY START: with open or pending positions in the durable ledger, a start refused ONLY for a halt, the gas
-    // floor and / or (W69 round 8, A-R7-1) a blockhash not fresh right now still comes up, latched reduce-only for the
-    // life of the process, so the positions can be exited: the executor refreshes the blockhash (failing over across the
-    // endpoints) before every exit and never signs without a fresh one. Every other refusal stands, and so does a
-    // halted, under-funded or blockhash-less start with a flat ledger.
+    // floor, (W69 round 8, A-R7-1) a blockhash not fresh right now and / or (W69 round 9, A-R8-1A) a wallet balance no
+    // endpoint could read still comes up, latched reduce-only for the life of the process, so the positions can be
+    // exited: the executor refreshes the blockhash and the balance (across every endpoint) before every exit and never
+    // signs without them. Every other refusal stands (a non-mainnet endpoint among them), and so does a halted,
+    // under-funded, blockhash-less or balance-less start with a flat ledger.
     const exitable = (problem) => problem.startsWith("HALTED (") || problem.startsWith("GAS_BELOW_FLOOR: ")
-      || problem.startsWith("BLOCKHASH_NOT_FRESH (") || problem === "BLOCKHASH_EXPIRY_MARGIN";
+      || problem.startsWith("BLOCKHASH_NOT_FRESH (") || problem === "BLOCKHASH_EXPIRY_MARGIN" || problem.startsWith("GAS_TELEMETRY_UNREAD");
     const reduceOnlyStart = !pre.ok && pre.problems.every(exitable) && ledger.open().length > 0;
     if (!pre.ok && !reduceOnlyStart) throw refusal(pre.problems);
     const executor = createLiveBundleExecutor({
@@ -1353,19 +1583,23 @@ export async function createMemeLiveRuntime({
     }
 
     /**
-     * readHeldBalance for a batch: the payer's units of each position's mint in its token account, from ONE
-     * getMultipleAccounts answered at or past `minSlot` by the first endpoint that can (configured order; minContextSlot
-     * passed, context.slot required). { ok: true, contextSlot, held: [bigint | null] } or, when no endpoint reached
-     * `minSlot` this tick, { ok: false, minSlot, lagging }: unknown, so nothing moves and nothing is signed.
-     * W69 round 8 (A-R7-3): every one of these reads can move or close a position, so an answer from a non-primary
-     * endpoint is used only when corroborated (createPrimaryAnchors): a later endpoint answers the same balances at or
-     * past `minSlot`, or the primary has stalled. Else it is unknown (UNCORROBORATED in the lagging list).
+     * The payer's units of each position's mint in its token account, from ONE getMultipleAccounts at or past `minSlot`
+     * (minContextSlot passed, context.slot required), asked of every endpoint at once. { ok: true, contextSlot, held:
+     * [bigint | null] } or { ok: false, minSlot, lagging }: unknown, so nothing moves and nothing is signed.
+     * W69 round 9: two uses, two rules.
+     *   BOOKKEEPING (`purpose: "bookkeeping"`, the default: PENDING moves and the phantom close) can close or move a
+     *     position, so it needs the primary's answer, two other endpoints answering the same balances (A-R8-1D: every
+     *     endpoint is asked, not one more), or the only answer while the primary is not advancing (gated.corroborate).
+     *   SIZING (`purpose: "exit"`, the pre-sign read of a sell) never waits on corroboration: the primary's answer, or two
+     *     other endpoints agreeing, or the first usable one (gated.call). It cannot over-sell whatever it says: the sell
+     *     asserts on chain the balance it was sized from (tokenBalanceAssertIx), and a half request's replacement reuses
+     *     the first attempt's size.
      */
-    async function readHeldBalances(positions, { minSlot, commitment = "confirmed" }) {
+    async function readHeldBalances(positions, { minSlot, commitment = "confirmed", purpose = "bookkeeping" }) {
       if (typeof minSlot !== "bigint") return { ok: false, minSlot: null, lagging: [] };
       const params = [positions.map((p) => p.tokenAta), { encoding: "base64", commitment, minContextSlot: Number(minSlot) }];
-      const heldOf = (answer) => {
-        const values = answer.result?.value;
+      const heldOf = (result) => {
+        const values = result?.value;
         if (!Array.isArray(values) || values.length !== positions.length) return null;
         return positions.map((p, i) => {
           try {
@@ -1375,33 +1609,22 @@ export async function createMemeLiveRuntime({
           }
         });
       };
-      let answer;
-      try {
-        answer = await gated.call("getMultipleAccounts", params, { minSlot });
-      } catch (err) {
-        return { ok: false, minSlot, lagging: Array.isArray(err?.lagging) ? err.lagging : [] };
+      const opts = { minSlot, accept: (r) => heldOf(r) !== null, key: (r) => heldOf(r).map(String).join(",") };
+      if (purpose === "exit") {
+        try {
+          const got = await gated.call("getMultipleAccounts", params, opts);
+          return { ok: true, contextSlot: got.contextSlot, held: heldOf(got.result), endpoint: got.endpoint };
+        } catch (err) {
+          return { ok: false, minSlot, lagging: Array.isArray(err?.lagging) ? err.lagging : [] };
+        }
       }
-      const held = heldOf(answer);
-      if (held === null) return { ok: false, minSlot, lagging: [] };
-      // one wait per slot: a primary still answering reads at an older slot never restarts the wait for a newer one
-      const waitKey = `balance:${minSlot}`;
-      if (answer.endpoint === 0) {
-        anchors.settle(waitKey);
-        return { ok: true, contextSlot: answer.contextSlot, held };
-      }
-      let second = null;
-      try {
-        second = heldOf(await gated.call("getMultipleAccounts", params, { minSlot, from: answer.endpoint + 1 }));
-      } catch {
-        // no other endpoint at the slot
-      }
-      if (second !== null && second.every((h, i) => h === held[i])) return { ok: true, contextSlot: answer.contextSlot, held };
-      if (second === null && anchors.waitedOut(waitKey)) return { ok: true, contextSlot: answer.contextSlot, held };
-      return { ok: false, minSlot, lagging: [{ endpoint: gated.redactedUrls[answer.endpoint], slot: answer.contextSlot.toString(), reason: "UNCORROBORATED" }] };
+      const got = await gated.corroborate("getMultipleAccounts", params, opts);
+      if (got.ok === false) return { ok: false, minSlot, lagging: got.lagging };
+      return { ok: true, contextSlot: got.contextSlot, held: heldOf(got.result), endpoint: got.endpoint };
     }
-    /** The one held-balance reader (every path: PENDING moves, the pre-sign exit read, the phantom reconcile). */
-    async function readHeldBalance(position, { minSlot, commitment = "confirmed" }) {
-      const r = await readHeldBalances([position], { minSlot, commitment });
+    /** One position through readHeldBalances (every path: PENDING moves, the pre-sign exit read, the phantom reconcile). */
+    async function readHeldBalance(position, { minSlot, commitment = "confirmed", purpose = "bookkeeping" }) {
+      const r = await readHeldBalances([position], { minSlot, commitment, purpose });
       if (!r.ok) return r;
       if (r.held[0] === null) return { ok: false, minSlot, lagging: [] };
       return { ok: true, contextSlot: r.contextSlot, held: r.held[0] };
@@ -1500,6 +1723,9 @@ export async function createMemeLiveRuntime({
       for (const v of [mint, market.venue, action.strategy]) if (isBlockedProtocol(v)) return skip("BLOCKED_PROTOCOL_DRIFT");
       const positionId = makeIntentKey("meme_jito_bot", "entry", action.strategy, action.triggerRef, market.chain, market.venue, mint);
       if (ledger.get(positionId)) return skip("ENTRY_ALREADY_RECORDED");
+      // W69 round 9: one live position per mint. Positions of one mint share one token account, so a second one would let
+      // an exit of either sell both, and a buy landing between two sells could refill the balance a sell asserts.
+      if (ledger.open().some((p) => p.mint === mint)) return skip("LIVE_MINT_ALREADY_HELD");
       if (ledger.open().length >= cfg.maxConcurrent) return skip("LIVE_MAX_CONCURRENT");
       const budget = big(action.budgetLamports, "budgetLamports", { min: 1n, max: MAX_LIVE_ENTRY_LAMPORTS });
       if (entriesOff()) return skip("LIVE_ENTRIES_OFF");
@@ -1517,8 +1743,9 @@ export async function createMemeLiveRuntime({
       const riskBlocked = liveRiskBlock(entryReserve(budget, tip));
       if (riskBlocked) return skip(riskBlocked);
       let tokenProgram;
+      let mintDecimals;
       try {
-        tokenProgram = await mintTokenProgram(rpc, mint, { maxTransferFeeBps: cfg.maxTransferFeeBps });
+        ({ tokenProgram, decimals: mintDecimals } = await mintTokenProgram(rpc, mint, { maxTransferFeeBps: cfg.maxTransferFeeBps }));
       } catch (err) {
         return skip(err?.code ?? "MINT_UNREADABLE");
       }
@@ -1542,6 +1769,7 @@ export async function createMemeLiveRuntime({
           venue: market.venue,
           mint,
           tokenProgram,
+          mintDecimals,
           tokenAta,
           budgetLamports: budget.toString(),
           tipLamports: tip.toString(),
@@ -1592,6 +1820,7 @@ export async function createMemeLiveRuntime({
           market: { chain: market.chain, venue: market.venue, asset: mint },
           mint,
           tokenProgram,
+          mintDecimals,
           tokenAta,
           budgetLamports: budget.toString(),
           tipLamports: tip.toString(),
@@ -1681,10 +1910,55 @@ export async function createMemeLiveRuntime({
       return closed;
     }
 
+    /** A request's identity: its id, or (a request written before round 9 / by hand) one derived from its fields. */
+    const requestIdOf = (request) => (request ? String(request.id ?? `legacy:${request.atMs ?? ""}:${request.fraction ?? ""}:${request.reason ?? ""}`) : null);
+    let requestSeq = 0;
+    const newRequest = (fraction, reason) => ({ id: `${nowFn()}-${(requestSeq += 1)}`, fraction, reason: String(reason ?? "exit").slice(0, 48), atMs: nowFn() });
+    const units = (v) => (typeof v === "string" && /^\d{1,20}$/.test(v) ? BigInt(v) : null);
+
+    /**
+     * W69 round 9: what a HALF request sells, fixed by its first signed attempt. Read from the journal (every sell signed
+     * for the request records `requestId` and its guard's `baseUnits` / `plannedUnits` before it is sent), so neither a
+     * crash nor a wrong FAILED / EXPIRED can make a replacement re-size from a balance a landed attempt already reduced.
+     * Null = no attempt was ever signed for it (free to size). An "all" request is sized fresh every attempt: selling
+     * what the account holds can never sell more than it holds, and the balance assertion keeps attempts exclusive.
+     */
+    function planOf(position, request) {
+      if (request?.fraction !== "half") return null;
+      const rid = requestIdOf(request);
+      for (const e of journal.list()) {
+        const m = e.meta ?? {};
+        if (m.bot !== "meme_jito_bot" || m.side !== "sell" || m.positionId !== position.positionId || m.requestId !== rid) continue;
+        const baseUnits = units(m.guard?.baseUnits);
+        const amountUnits = units(m.guard?.plannedUnits);
+        if (baseUnits === null || amountUnits === null) throw new LiveExecutionRefusal("EXIT_PLAN_UNREADABLE");
+        return { baseUnits, amountUnits };
+      }
+      return null;
+    }
+
+    /** The mint's decimals (the balance assertion is a TransferChecked): recorded at entry, else read once and kept. */
+    async function decimalsFor(position) {
+      const known = ledger.get(position.positionId)?.mintDecimals ?? position.mintDecimals;
+      if (Number.isInteger(known) && known >= 0 && known <= 255) return known;
+      let decimals = null;
+      try {
+        const res = await rpc.getMultipleAccounts([position.mint], { encoding: "base64", commitment: "confirmed" });
+        decimals = mintDecimalsOf(decodeAccountSnapshot(res?.value?.[0], "mint")?.data);
+      } catch {
+        decimals = null;
+      }
+      if (decimals === null) throw new LiveExecutionRefusal("EXIT_MINT_UNREADABLE");
+      ledger.patch(position.positionId, { mintDecimals: decimals });
+      return decimals;
+    }
+
     async function submitExitWithTip(position, policy) {
       const request = position.exitRequested;
+      const requestId = requestIdOf(request);
       const exitSeq = Number(position.exitSeq ?? 0) + 1;
       const intentKey = makeIntentKey("meme_jito_bot", "exit", position.positionId, exitSeq);
+      let consumed = null;
       const res = await executor.submit({
         intentKey,
         layout: "swap",
@@ -1701,14 +1975,16 @@ export async function createMemeLiveRuntime({
           strategy: position.strategy,
           mint: position.mint,
           reason: request?.reason ?? null,
+          requestId,
+          fraction: request?.fraction ?? null,
           tipMode: policy.mode, // the journal records the tip actually signed (tipLamports) beside this
         },
         guard: memeExitGuard({ payer: signer.publicKey, tokenAta: position.tokenAta, mint: position.mint }),
         buildInstructions: async ({ payer, tipAccount }) => {
           // W69 round 5: the sell is sized ONLY from a balance read at or past the position's newest landing (entry or
-          // any partial exit); an older read would size a doomed sell of tokens already sold. Unknown -> nothing signed.
+          // any partial exit). W69 round 9: from any usable endpoint, at once (never waiting on corroboration).
           const minSlot = await positionMinSlot(position);
-          const read = minSlot === null ? { ok: false, minSlot: null, lagging: [] } : await readHeldBalance(position, { minSlot });
+          const read = minSlot === null ? { ok: false, minSlot: null, lagging: [] } : await readHeldBalance(position, { minSlot, purpose: "exit" });
           if (!read.ok) {
             noteSlotWait(position, { phase: "PRE_SIGN_READ", waitingForSlot: minSlot, lagging: read.lagging });
             throw new LiveExecutionRefusal("EXIT_WAITING_FOR_SLOT", `no balance read at or past slot ${minSlot ?? "unknown"}`);
@@ -1716,17 +1992,35 @@ export async function createMemeLiveRuntime({
           clearSlotWait(position.positionId);
           if (payer !== signer.publicKey) throw new LiveExecutionRefusal("PAYER_MISMATCH");
           const held = read.held;
-          const amount = request?.fraction === "half" ? held / 2n : held;
+          // W69 round 9: SAFETY BY CONSTRUCTION. `base` is the balance this sell is sized from and the transaction asserts
+          // it on chain (tokenBalanceAssertIx): once any sell of this account has landed the balance is below `base`
+          // and no other attempt can execute, whatever any RPC answered. A half request reuses its first attempt's
+          // base and amount; seeing less than that base means an attempt already took effect (the request is done).
+          const plan = planOf(position, request);
+          let base;
+          let amount;
+          if (plan) {
+            if (held < plan.baseUnits) {
+              consumed = held;
+              throw new LiveExecutionRefusal("EXIT_REQUEST_CONSUMED", "the balance is below what this half request was sized from");
+            }
+            ({ baseUnits: base, amountUnits: amount } = plan);
+          } else {
+            base = held;
+            amount = request?.fraction === "half" ? held / 2n : held;
+          }
           if (amount < 1n) throw new LiveExecutionRefusal("EXIT_NOTHING_TO_SELL");
+          const decimals = await decimalsFor(position);
           const quote = await provider.quote({ inputMint: position.mint, outputMint: WSOL_MINT, amount, slippageBps: cfg.exitSlippageBps });
           const tip = policy.mode === "proceeds" ? exitProceedsTip(quote) : policy.tip;
           const ix = await provider.swapInstructions({ quote, userPublicKey: payer, wrapAndUnwrapSol: true });
+          const assertion = tokenBalanceAssertIx({ owner: payer, mint: position.mint, tokenProgram: position.tokenProgram ?? SPL_TOKEN_PROGRAM_ID, minUnits: base, decimals, account: position.tokenAta });
           return {
             instructions: composeSwapInstructions({
               payer,
               computeUnitLimit: cfg.computeUnitLimit,
               computeUnitPriceMicroLamports: cfg.microLamportsPerCu,
-              setupInstructions: ix.setupInstructions,
+              setupInstructions: [assertion, ...(ix.setupInstructions ?? [])],
               swapInstructions: [ix.swapInstruction],
               cleanupInstructions: ix.cleanupInstructions,
               tip: { account: tipAccount, lamports: tip },
@@ -1734,10 +2028,18 @@ export async function createMemeLiveRuntime({
             addressLookupTables: await fetchLookupTables(rpc, ix.addressLookupTableAddresses ?? []),
             expectedTip: { account: tipAccount, lamports: tip },
             labels: [position.market?.venue],
-            meta: { minOutAmount: quote.minOutAmount, amountUnits: amount },
+            meta: { minOutAmount: quote.minOutAmount, amountUnits: amount, baseUnits: base },
           };
         },
       });
+      if (consumed !== null) {
+        const now = ledger.get(position.positionId);
+        if (now && requestIdOf(now.exitRequested) === requestId) {
+          ledger.patch(position.positionId, { exitRequested: null, heldUnits: consumed.toString() });
+          stats.exitRequestsConsumed = (stats.exitRequestsConsumed ?? 0) + 1;
+          if (typeof onEvent === "function") onEvent("LIVE_EXIT_REQUEST_CONSUMED", { positionId: position.positionId, requestId, heldUnits: consumed.toString() });
+        }
+      }
       if (res.txSignature && (res.status === "SENT" || res.status === "SEND_UNKNOWN" || res.status === "SEND_REJECTED")) {
         stats.exitsSubmitted += 1;
         ledger.patch(position.positionId, { status: "PENDING_EXIT", exitSeq, exitTxSignature: res.txSignature });
@@ -1763,7 +2065,10 @@ export async function createMemeLiveRuntime({
         if (strategy && p.strategy !== strategy) continue;
         const current = p.exitRequested;
         if (current?.fraction === "all") continue;
-        ledger.patch(p.positionId, { exitRequested: { fraction, reason: String(reason ?? "exit").slice(0, 48), atMs: nowFn() } });
+        // W69 round 9: a standing request is replaced only by a full exit. Another half would re-size (and so could sell
+        // again) what the standing half's first attempt already sells.
+        if (current && fraction !== "all") continue;
+        ledger.patch(p.positionId, { exitRequested: newRequest(fraction, reason) });
       }
     }
 
@@ -1789,6 +2094,12 @@ export async function createMemeLiveRuntime({
       state.lastReconcileMs = now;
       // Keep the live floor fresh for exits without ever waiting on it: started here, not awaited (it never throws).
       void refreshTipFloor();
+      // W69 round 9: an endpoint whose genesis could not be read yet is re-checked (never awaited, at most every 5 s)
+      if (verified.some((v) => v === null) && now - genesisCheckAtMs >= 5_000) void verifyGenesis().catch(() => {});
+      // W69 round 9 (latency): exits that are due go FIRST. An OPEN position has no attempt in flight, so nothing below
+      // (journal reconcile, PENDING bookkeeping, the phantom check) can change what its exit does; a stop-loss never waits
+      // on another position's bookkeeping round trips.
+      const exited = await runDueExits(now);
       const reconciled = await executor.reconcile();
       // Read post-landing holdings at confirmed commitment so orphaned "processed" slots never falsely close a position.
       // W69 round 4: a lagging RPC can show EITHER side of a landing (a false zero before a buy, or the pre-sale balance
@@ -1864,19 +2175,27 @@ export async function createMemeLiveRuntime({
         if (!p || !OPEN_STATES.has(p.status)) state.slotWaits.delete(id);
       }
       await reconcileOpenBalances(now);
-      for (const p of ledger.list()) {
-        if (p.status !== "OPEN") continue;
-        const maxHold = Math.min(LIVE_MAX_HOLD_MS[p.strategy] ?? cfg.maxHoldCapMs, cfg.maxHoldCapMs);
-        if (!p.exitRequested && p.openedAtMs !== null && now - p.openedAtMs >= maxHold) {
-          ledger.patch(p.positionId, { exitRequested: { fraction: "all", reason: "live_max_hold", atMs: now } });
-        }
-        const fresh = ledger.get(p.positionId);
-        if (fresh.exitRequested) await submitExit(fresh);
-      }
+      await runDueExits(now, exited); // positions this tick moved back to OPEN (or opened) with an exit due
       // Risk settlement is kicked off OUTSIDE runSerialized in tick()/onRecords() so a slow getTransaction NEVER delays exits.
       await gas.refresh();
       state.lastTick = { atMs: now, reconciled };
       return state.lastTick;
+    }
+
+    /** Max-hold requests, then one exit attempt per OPEN position with a request (skipping those in `done`). */
+    async function runDueExits(now, done = new Set()) {
+      for (const p of ledger.list()) {
+        if (p.status !== "OPEN" || done.has(p.positionId)) continue;
+        const maxHold = Math.min(LIVE_MAX_HOLD_MS[p.strategy] ?? cfg.maxHoldCapMs, cfg.maxHoldCapMs);
+        if (!p.exitRequested && p.openedAtMs !== null && now - p.openedAtMs >= maxHold) {
+          ledger.patch(p.positionId, { exitRequested: newRequest("all", "live_max_hold") });
+        }
+        const fresh = ledger.get(p.positionId);
+        if (!fresh.exitRequested) continue;
+        done.add(p.positionId);
+        await submitExit(fresh);
+      }
+      return done;
     }
 
     function tick({ force = false } = {}) {
@@ -1914,6 +2233,7 @@ export async function createMemeLiveRuntime({
             market: { chain: m.chain, venue: m.venue, asset: m.mint },
             mint: m.mint,
             tokenProgram: m.tokenProgram,
+            ...(Number.isInteger(m.mintDecimals) ? { mintDecimals: m.mintDecimals } : {}),
             tokenAta: m.tokenAta,
             budgetLamports: m.budgetLamports,
             tipLamports: m.tipLamports,
@@ -2005,7 +2325,7 @@ export async function createMemeLiveRuntime({
         state.reduceOnly ??= String(reason ?? "flatten").slice(0, 48);
         return runSerialized(async () => {
           for (const p of ledger.open()) {
-            if (p.exitRequested?.fraction !== "all") ledger.patch(p.positionId, { exitRequested: { fraction: "all", reason: String(reason ?? "flatten").slice(0, 48), atMs: nowFn() } });
+            if (p.exitRequested?.fraction !== "all") ledger.patch(p.positionId, { exitRequested: newRequest("all", reason ?? "flatten") });
           }
           await runTick({ force: true });
           return ledger.open().length;
@@ -2071,8 +2391,9 @@ export async function createMemeLiveRuntime({
             slotWaits: [...state.slotWaits.values()].map((w) => ({ ...w, laggingEndpoints: w.laggingEndpoints.map((l) => ({ ...l })) })),
             exitWaitingForSlot: [...state.slotWaits.values()].filter((w) => w.status === "EXIT_WAITING_FOR_SLOT").map((w) => w.positionId),
             slotFloor: slotFloor === null ? null : slotFloor.toString(),
-            // W69 round 8: the primary's newest slot / height and the ceiling another endpoint's answer must stay under
-            rpcTrust: anchors.snapshot(),
+            // W69 round 9: the reference per kind (slot, confirmed / finalized height), where it came from (primary, pair,
+            // lone) and the ceiling another endpoint's answer must stay under; each endpoint's mainnet check and health
+            rpcTrust: { ...anchors.snapshot(), endpoints: gated.health() },
             lastRefusals: ex.lastRefusals,
           },
         };

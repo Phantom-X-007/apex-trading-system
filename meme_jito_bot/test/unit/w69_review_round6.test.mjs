@@ -113,13 +113,8 @@ test('R6 A-R6-1: a lagging rpc1 (slot below the cache) is skipped for getLatestB
   w.landAll();
   clock.now += 1_000;
   await live.tick({ force: true });
-  // W69 round 8: rpc1's null is from before the landing slot, so rpc2's lone confirmation counts after PRIMARY_STALL_MS,
-  // then its lone balance at the landed slot (a new decision) after another
-  assert.equal(live.ledger.get(pos.positionId).status, 'PENDING_EXIT');
-  for (let i = 0; i < 2; i++) {
-    clock.now += Live.PRIMARY_STALL_MS;
-    await live.tick({ force: true });
-  }
+  // W69 round 9: rpc1 has not advanced for PRIMARY_STALL_MS, so rpc2's lone confirmation and its lone balance at the
+  // landed slot decide at once (round 8 restarted a 20 s wait per decision)
   assert.equal(live.ledger.get(pos.positionId).status, 'CLOSED');
 });
 
@@ -277,25 +272,24 @@ const wrap = ({ urls, fetchImpl }, landed = null) => {
 };
 const BH = F.pubkeyFor('r6-unit-blockhash');
 
-test('R6 wrapper: getSignatureStatuses merges per signature; null / processed never hides a confirmation; stops once all are confirmed', async () => {
+test('R6 wrapper: getSignatureStatuses merges per signature; null / processed never hides a corroborated confirmation', async () => {
+  // W69 round 9: a primary's "processed" no longer vouches for another endpoint's confirmed claim (A-R8-2A): two other
+  // endpoints must claim the same outcome at the same slot (or the primary must not be advancing).
   const st = (slot, confirmationStatus, err = null) => ({ slot, confirmations: null, err, confirmationStatus });
   const net = scripted({
-    a: (req) => json(req.id, { context: { slot: 10 }, value: req.params[0].map((s) => (s === 'S1' ? st(9, 'confirmed') : s === 'S2' ? st(9, 'processed') : null)) }),
-    b: (req) => json(req.id, { context: { slot: 11 }, value: req.params[0].map((s) => (s === 'S2' ? st(10, 'finalized') : s === 'S3' ? st(10, 'processed') : null)) }),
-    c: (req) => json(req.id, { context: { slot: 12 }, value: req.params[0].map(() => null) }),
+    a: (req) => json(req.id, { context: { slot: 10 }, value: req.params[0].map((s) => (s === 'S1' ? st(9, 'confirmed') : s === 'S2' || s === 'S5' ? st(9, 'processed') : null)) }),
+    b: (req) => json(req.id, { context: { slot: 11 }, value: req.params[0].map((s) => (s === 'S2' || s === 'S5' ? st(9, 'finalized') : s === 'S3' ? st(10, 'processed') : null)) }),
+    c: (req) => json(req.id, { context: { slot: 12 }, value: req.params[0].map((s) => (s === 'S2' ? st(9, 'finalized') : null)) }),
   });
   const rpc = wrap(net);
-  const res = await rpc.getSignatureStatuses(['S1', 'S2', 'S3', 'S4'], { searchTransactionHistory: true });
-  assert.equal(res.value[0].confirmationStatus, 'confirmed');
-  assert.equal(res.value[1].confirmationStatus, 'finalized', 'rpc a\'s processed never hides rpc b\'s finalized');
+  const res = await rpc.getSignatureStatuses(['S1', 'S2', 'S3', 'S4', 'S5'], { searchTransactionHistory: true });
+  assert.equal(res.value[0].confirmationStatus, 'confirmed', 'the primary decides its own');
+  assert.equal(res.value[1].confirmationStatus, 'finalized', 'rpc a\'s processed never hides b + c\'s agreeing finalized');
   assert.equal(res.value[2].confirmationStatus, 'processed', 'a processed status is kept over a later null');
   assert.equal(res.value[3], null);
-  // W69 round 8 (A-R7-4): what the primary left unconfirmed is asked of every other endpoint at once
-  assert.deepEqual(net.calls.map((c) => [c.host, c.params[0]]), [['a', ['S1', 'S2', 'S3', 'S4']], ['b', ['S2', 'S3', 'S4']], ['c', ['S2', 'S3', 'S4']]], 'only unresolved signatures are asked again');
-
-  net.calls.length = 0;
-  await rpc.getSignatureStatuses(['S1']);
-  assert.deepEqual(net.calls.map((c) => c.host), ['a'], 'bounded: a confirmed answer stops the fan-out');
+  assert.equal(res.value[4].confirmationStatus, 'processed', 'b alone (a advancing) decides nothing');
+  // W69 round 9: every endpoint is asked once, at once, for every signature
+  assert.deepEqual(net.calls.map((c) => [c.host, c.params[0].length]).sort(), [['a', 5], ['b', 5], ['c', 5]]);
 });
 
 test('R6 wrapper: getSignatureStatuses / getBlockHeight / getLatestBlockhash fail closed when no endpoint answers', async () => {
@@ -320,8 +314,10 @@ test('R6 wrapper: getBlockHeight asks every endpoint; heightSeen is the MAX plau
   });
   const rpc = wrap(net);
   assert.equal(await rpc.getBlockHeight('finalized'), 289_500_044n, 'b alone does not decide an expiry');
-  assert.equal(rpc.heightSeen(), 289_500_060n, 'b shortens the signing margin');
+  assert.equal(rpc.heightSeen(), null, 'W69 round 9: a finalized height never moves the confirmed signing margin');
   assert.deepEqual(net.calls.map((c) => c.params[0].commitment), ['finalized', 'finalized', 'finalized', 'finalized']);
+  assert.equal(await rpc.getBlockHeight('confirmed'), 289_500_044n);
+  assert.equal(rpc.heightSeen(), 289_500_060n, 'b shortens the signing margin');
 });
 
 test('R6 wrapper: getLatestBlockhash is gated (floor, context slot, validity, expiry) and its floor only rises', async () => {
@@ -359,9 +355,13 @@ test('R6 wrapper: getLatestBlockhash is gated (floor, context slot, validity, ex
   aLastValid = 1_045; // inside the 20-block signing margin above 1,030: skipped too
   assert.equal((await rpc.getLatestBlockhash('confirmed')).lastValidBlockHeight, 1_180n);
 
-  // no primary reference at all: nothing another endpoint says is plausible
+  // W69 round 9: no reference at all (rpc a answers without a slot): rpc b's VALID blockhash may sign an exit (a sell is safe
+  // whatever it was signed from) but is never latched; a malformed one is refused
   const noSlot = scripted({ a: (req) => json(req.id, { value: { blockhash: BH, lastValidBlockHeight: 5 } }), b: (req) => json(req.id, { context: { slot: 3 }, value: { blockhash: 'bad', lastValidBlockHeight: 5 } }) });
-  await assert.rejects(wrap(noSlot).getLatestBlockhash(), (err) => err.code === 'SLOT_NOT_REACHED' && err.lagging.map((l) => l.reason).join() === 'NO_CONTEXT_SLOT,IMPLAUSIBLE');
+  await assert.rejects(wrap(noSlot).getLatestBlockhash(), (err) => err.code === 'SLOT_NOT_REACHED' && err.lagging.map((l) => l.reason).sort().join() === 'MALFORMED,NO_CONTEXT_SLOT');
+  const unanchored = wrap(scripted({ a: () => new Response('x', { status: 502 }), b: (req) => (req.method === 'getBlockHeight' ? json(req.id, 1_000) : json(req.id, { context: { slot: 3 }, value: { blockhash: BH, lastValidBlockHeight: 1_150 } })) }));
+  assert.equal((await unanchored.getLatestBlockhash()).contextSlot, 3n);
+  assert.equal(unanchored.blockhashFloor(), null, 'an unanchored answer never raises the floor');
 });
 
 test('R6 wrapper: getBalance and pinned simulateTransaction fail over past an HTTP 200 answer below the slot; unpinned calls use the shared client', async () => {
@@ -369,15 +369,19 @@ test('R6 wrapper: getBalance and pinned simulateTransaction fail over past an HT
     a: (req) => json(req.id, { context: { slot: 90 }, value: req.method === 'getBalance' ? 7 : { err: null, logs: [], unitsConsumed: 1 } }),
     b: (req) => json(req.id, { context: { slot: 101 }, value: req.method === 'getBalance' ? 9 : { err: null, logs: ['b'], unitsConsumed: 2 } }),
   });
-  assert.deepEqual(await wrap(net).getBalance('P'), { lamports: 1n, contextSlot: null, base: true }, 'no landed floor yet: the shared client');
+  // W69 round 9: always across every endpoint (no shared-client pin); with no landed floor the primary's answer wins
+  assert.deepEqual(await wrap(net).getBalance('P'), { lamports: 7n, contextSlot: 90n });
+  net.calls.length = 0;
   const rpc = wrap(net, 100n);
   assert.deepEqual(await rpc.getBalance('P', 'confirmed'), { lamports: 9n, contextSlot: 101n });
   assert.equal(net.calls[0].params[1].minContextSlot, 100);
+  // A-R8-1A / 1B: no endpoint at the floor never wedges the wallet balance (it only picks tips and the gas floor)
+  assert.deepEqual(await wrap(net, 500n).getBalance('P'), { lamports: 7n, contextSlot: 90n });
   assert.deepEqual(await rpc.simulateTransaction('AAAA', { encoding: 'base64' }), { base: true });
   net.calls.length = 0;
   const sim = await rpc.simulateTransaction('AAAA', { encoding: 'base64', minContextSlot: 100 });
   assert.deepEqual(sim.value.logs, ['b']);
-  assert.deepEqual(net.calls.map((c) => c.host), ['a', 'b']);
+  assert.deepEqual(net.calls.map((c) => c.host).sort(), ['a', 'b']);
 });
 
 test('R6 heightFlooredBlockhashSource: the signing height never trails the highest reported height; an expired pair forces a refresh', () => {

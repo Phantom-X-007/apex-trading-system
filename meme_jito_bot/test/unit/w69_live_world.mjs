@@ -41,7 +41,26 @@ export function mintData({ mintAuthority = false } = {}) {
  * `lagSlots` (default 0) makes a `finalized` getMultipleAccounts answer as of `slot - lagSlots` (account values replayed
  * back through every landing past that slot), `omitContextSlot` drops `context` from finalized reads, and
  * `confirmedLag` (default 0) does the same for the next N `confirmed` reads only (a lagging failover RPC).
+ *
+ * W69 round 9: the chain honours the sell's balance assertion (tokenBalanceAssertIx, a self TransferChecked) as SPL Token
+ * does: a simulation, or a landing, where the account holds fewer units than asserted fails with InsufficientFunds
+ * (custom error 1) and changes nothing. `landAll()` lands such a bundle as FAILED (err set), so a test sees exactly
+ * which attempt the chain refused.
  */
+/** The balance assertion a transaction carries ({ index, account, minUnits }), or null. */
+export function balanceAssertOf(tx) {
+  const keys = tx.message.staticAccountKeys;
+  for (const [index, ix] of tx.message.compiledInstructions.entries()) {
+    const program = keys[ix.programIdIndex];
+    if ((program === S.SPL_TOKEN_PROGRAM_ID || program === S.SPL_TOKEN_2022_PROGRAM_ID) && ix.data.length === 10 && ix.data[0] === 12
+      && ix.accountKeyIndexes[0] === ix.accountKeyIndexes[2]) {
+      return { index, account: keys[ix.accountKeyIndexes[0]], minUnits: ix.data.readBigUInt64LE(1) };
+    }
+  }
+  return null;
+}
+const INSUFFICIENT_FUNDS = (index) => ({ InstructionError: [index, { Custom: 1 }] });
+
 export function world(tune = {}) {
   const sims = new Map();
   const confirmed = new Map();
@@ -63,9 +82,13 @@ export function world(tune = {}) {
       const units = held(pre.get(ataOf(mint)));
       const fee = 25_000n;
       tune.onSimulate?.({ buy, mint });
+      const assertion = balanceAssertOf(tx);
+      if (assertion && held(pre.get(assertion.account) ?? net.accounts.get(assertion.account)) < assertion.minUnits) {
+        return { err: INSUFFICIENT_FUNDS(assertion.index), unitsConsumed: 5_000 };
+      }
       post.set(PAYER, { ...payer, lamports: buy ? payer.lamports - b - tip - fee - 2_039_280n : payer.lamports + b - tip - fee });
       post.set(ataOf(mint), { lamports: 2_039_280n, owner: S.SPL_TOKEN_PROGRAM_ID, data: F.tokenAccountData({ mint, owner: PAYER, amount: buy ? units + a : units - a }) });
-      sims.set(verified.txSignature, { post, mint });
+      sims.set(verified.txSignature, { post, mint, assertion });
       return { post, unitsConsumed: 180_000 };
     },
   });
@@ -109,9 +132,15 @@ export function world(tune = {}) {
   const landAll = () => {
     for (const bundle of net.calls.sentBundles) for (const sig of bundle.sigs) {
       if (net.signatureStatuses.has(sig) || !sims.has(sig)) continue;
-      const { post, mint } = sims.get(sig);
+      const { post, mint, assertion } = sims.get(sig);
       const pre = net.accounts.get(PAYER).lamports;
       const preUnits = held(net.accounts.get(ataOf(mint)));
+      if (assertion && held(net.accounts.get(assertion.account)) < assertion.minUnits) {
+        net.land(sig, { err: INSUFFICIENT_FUNDS(assertion.index) }); // the chain refuses it: nothing changes
+        net.state.slot = BigInt(net.signatureStatuses.get(sig).slot);
+        confirmed.set(sig, { slot: Number(net.state.slot), pre, post: pre, preTokenBalances: tokenBalance(mint, preUnits), postTokenBalances: tokenBalance(mint, preUnits) });
+        continue;
+      }
       net.land(sig);
       const slot = BigInt(net.signatureStatuses.get(sig).slot);
       net.state.slot = slot; // the chain tip has reached the landing

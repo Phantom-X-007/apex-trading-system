@@ -90,58 +90,64 @@ async function opened(t, w, net, label) {
 // The rule itself
 // ---------------------------------------------------------------------------------------------------------------
 
-test('R8 rule: a non-primary value is plausible up to primary + 32 + the chain\'s max advance since the primary rose; waits yield after PRIMARY_STALL_MS', () => {
+test('R8 rule (round 9 form): another endpoint is plausible up to the reference + 32 + the chain\'s max advance (350 ms / slot); the primary is always trusted', () => {
   const clock = { now: T0 };
   const a = Live.createPrimaryAnchors({ nowFn: () => clock.now });
-  assert.equal(a.plausible('height', 5n, 1), false, 'no primary reference yet: nothing from another endpoint counts');
-  assert.equal(a.plausible('height', 999_999_999n, 0), true, 'the primary is always trusted');
-  a.observe('height', 1_000n, 0);
-  a.observe('height', 5_000n, 1); // only the primary moves the anchor
-  assert.equal(a.ceiling('height'), 1_032n);
-  assert.deepEqual([a.plausible('height', 1_032n, 1), a.plausible('height', 1_033n, 2)], [true, false]);
-  clock.now += 4_000; // ten slots of chain time
-  assert.equal(a.ceiling('height'), 1_042n);
-  a.observe('height', 999n, 0); // a lower primary report never lowers the anchor
-  assert.equal(a.ceiling('height'), 1_042n);
-  assert.equal(a.primaryStalled('height'), false);
+  assert.equal(a.plausible('height:confirmed', 5n, 1), false, 'no reference yet: nothing from another endpoint is plausible');
+  assert.equal(a.usable('height:confirmed', 5n, 1), true, 'but an exit may still use it (never latched)');
+  assert.equal(a.plausible('height:confirmed', 999_999_999n, 0), true, 'the primary is always trusted');
+  a.observe('height:confirmed', 1_000n, 0);
+  a.observe('height:confirmed', 5_000n, 1); // one other endpoint alone never moves the reference
+  assert.equal(a.ceiling('height:confirmed'), 1_032n);
+  assert.deepEqual([a.plausible('height:confirmed', 1_032n, 1), a.plausible('height:confirmed', 1_033n, 2)], [true, false]);
+  assert.equal(a.usable('height:confirmed', 1_033n, 2), false, 'with a reference, usable is plausible (until the primary stalls)');
+  clock.now += 3_500; // ten slots of chain time at the 350 ms bound
+  assert.equal(a.ceiling('height:confirmed'), 1_042n);
+  a.observe('height:confirmed', 999n, 0); // a lower primary report never lowers the reference
+  assert.equal(a.ceiling('height:confirmed'), 1_042n);
+  assert.equal(a.ceiling('height:finalized'), null, 'W69 round 9: confirmed and finalized never share a reference');
+  assert.equal(a.primaryStalled(), false);
   clock.now += Live.PRIMARY_STALL_MS;
-  assert.equal(a.primaryStalled('height'), true);
-  a.observe('height', 1_100n, 0);
-  assert.deepEqual([a.primaryStalled('height'), a.ceiling('height')], [false, 1_132n], 'a rising primary resets both');
-
-  assert.equal(a.waitedOut('k'), false);
-  clock.now += Live.PRIMARY_STALL_MS - 1;
-  assert.equal(a.waitedOut('k'), false);
-  clock.now += 1;
-  assert.equal(a.waitedOut('k'), true);
-  a.settle('k');
-  assert.equal(a.waitedOut('k'), false, 'a decision by the primary restarts the wait');
+  assert.equal(a.primaryStalled(), true);
+  assert.equal(a.usable('height:confirmed', 9_999n, 1), true, 'a primary not advancing: any answer may size / sign an exit');
+  assert.equal(a.plausible('height:confirmed', 9_999n, 1), false, 'but is never latched');
+  a.observe('height:confirmed', 1_100n, 0);
+  assert.deepEqual([a.primaryStalled(), a.ceiling('height:confirmed')], [false, 1_132n], 'a rising primary resets both');
+  assert.equal(Live.CHAIN_MS_PER_SLOT, 350);
 });
 
-test('R8 statuses: a second endpoint or a primary that already knows the signature corroborates; a primary at or past the slot contradicts; a lone claim waits PRIMARY_STALL_MS', async () => {
+test('R8 statuses (round 9 form): two other endpoints claiming the same outcome at the same slot corroborate; a contradiction, a conflict or a lone claim decides nothing while the primary advances', async () => {
   const clock = { now: T0 };
-  const st = (slot, confirmationStatus = 'confirmed') => ({ slot, confirmations: null, err: null, confirmationStatus });
+  const st = (slot, confirmationStatus = 'confirmed', err = null) => ({ slot, confirmations: null, err, confirmationStatus });
+  const ERR = { InstructionError: [2, { Custom: 1 }] };
   const answers = {
     a: (sigs) => ({ context: { slot: 100 }, value: sigs.map((s) => (s === 'KNOWN' ? st(99, 'processed') : null)) }),
-    b: (sigs) => ({ context: { slot: 105 }, value: sigs.map((s) => (s === 'FAR' ? st(9_999) : ['TWO', 'KNOWN', 'AHEAD', 'AT', 'BEHIND_A'].includes(s) ? st(s === 'AT' ? 100 : s === 'BEHIND_A' ? 99 : 104) : null)) }),
-    c: (sigs) => ({ context: { slot: 104 }, value: sigs.map((s) => (s === 'TWO' ? st(104) : null)) }),
+    b: (sigs) => ({ context: { slot: 105 }, value: sigs.map((s) => (s === 'FAR' ? st(9_999) : s === 'CONFLICT' ? st(104, 'confirmed', ERR) : ['TWO', 'KNOWN', 'AHEAD', 'AT', 'BEHIND_A'].includes(s) ? st(s === 'AT' ? 100 : s === 'BEHIND_A' || s === 'KNOWN' ? 99 : 104) : null)) }),
+    c: (sigs) => ({ context: { slot: 104 }, value: sigs.map((s) => (s === 'TWO' || s === 'CONFLICT' ? st(104) : null)) }),
   };
   const urls = Object.keys(answers).map((h) => `https://${h}.example.test/`);
+  let primaryUp = true;
   const fetchImpl = async (url, init) => {
     const req = JSON.parse(init.body);
-    return json(req.id, answers[new URL(String(url)).hostname.split('.')[0]](req.params[0]));
+    const host = new URL(String(url)).hostname.split('.')[0];
+    if (host === 'a' && !primaryUp) return new Response('down', { status: 502 });
+    return json(req.id, answers[host](req.params[0]));
   };
   const anchors = Live.createPrimaryAnchors({ nowFn: () => clock.now });
   const gated = Live.createSlotGatedReader({ rpcUrls: urls, fetchImpl, anchors });
   const rpc = Live.createExitSafeRpc({ baseRpc: {}, gated });
-  const sigs = ['TWO', 'KNOWN', 'AHEAD', 'AT', 'BEHIND_A', 'FAR'];
+  const sigs = ['TWO', 'KNOWN', 'AHEAD', 'AT', 'BEHIND_A', 'FAR', 'CONFLICT'];
   const status = async () => Object.fromEntries((await rpc.getSignatureStatuses(sigs)).value.map((v, i) => [sigs[i], v?.confirmationStatus ?? null]));
-  assert.deepEqual(await status(), { TWO: 'confirmed', KNOWN: 'confirmed', AHEAD: null, AT: null, BEHIND_A: null, FAR: null },
-    'TWO: b and c agree; KNOWN: a has it (processed); AHEAD: a is behind slot 104, waits; AT / BEHIND_A: a at 100 contradicts; FAR: implausible');
+  assert.deepEqual(await status(), { TWO: 'confirmed', KNOWN: 'processed', AHEAD: null, AT: null, BEHIND_A: null, FAR: null, CONFLICT: null },
+    'TWO: b and c agree; KNOWN: the processed status of a at the same slot does NOT corroborate b (A-R8-2A); AHEAD: lone, a advancing; AT / BEHIND_A: a at 100 contradicts; FAR: implausible; CONFLICT: b err vs c ok (A-R8-2C)');
+  clock.now += Live.PRIMARY_STALL_MS;
+  answers.a = (s) => ({ context: { slot: 101 }, value: s.map(() => null) }); // a advances: never timed out (A-R8-2B)
+  assert.equal((await status()).AHEAD, null, 'an advancing primary is never timed out');
+  primaryUp = false;
   clock.now += Live.PRIMARY_STALL_MS;
   const later = await status();
-  assert.equal(later.AHEAD, 'confirmed', 'a primary behind the claim for PRIMARY_STALL_MS yields');
-  assert.deepEqual([later.AT, later.BEHIND_A, later.FAR], [null, null, null], 'a contradiction or an implausible slot never yields');
+  assert.equal(later.AHEAD, 'confirmed', 'a primary not advancing for PRIMARY_STALL_MS: a lone, uncontradicted, unconflicted claim decides');
+  assert.deepEqual([later.FAR, later.CONFLICT], [null, null], 'an implausible slot or a conflict never decides');
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -194,7 +200,7 @@ test('R8 A-R7-2: a height past an in-flight half take-profit\'s last valid heigh
     clock.now += 1_000;
     await live.tick({ force: true });
   }
-  assert.ok(lastValid + 1n <= BigInt(live.statusFields().live.rpcTrust.height.ceiling), 'the lie is within the plausible lead');
+  assert.ok(lastValid + 1n <= BigInt(live.statusFields().live.rpcTrust['height:finalized'].ceiling), 'the lie is within the plausible lead');
   assert.notEqual(live.journal.get(sell1).state, 'EXPIRED', 'a lone plausible height decides no expiry');
   assert.deepEqual(swaps(w), ['BUY:200000000000', 'SELL:100000000000'], 'old code: a second SELL:100000000000 (50% became 100%)');
 
