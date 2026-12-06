@@ -359,8 +359,9 @@ services:
     entrypoint: *stop-on-refusal
     command: ["node", "deploy/fleet_supervisor.mjs", "--run"]
     # This host's bot secrets (e.g. the mev_bot operator hot key) come only from this root-owned chmod 600 file outside the repository, read
-    # by compose at start and never baked into the image. Optional: a disarmed fleet needs none. `environment:` below wins over it, so arming
-    # flags and RPC URLs there would be ignored: they belong in deploy/.env. The supervisor forces every *_ARMED to "0" and (Wave 59) hands
+    # by compose at start and never baked into the image. Optional: a disarmed fleet needs none. `environment:` below wins over it, even with
+    # an empty value, so arming flags, RPC URLs and the risk caps / cold-treasury addresses listed below set there are ignored: they belong
+    # in deploy/.env (the image has no bot .env files, so a cap missing from deploy/.env runs at the bot's code default). The supervisor forces every *_ARMED to "0" and (Wave 59) hands
     # each bot only the secret names its own policy admits (fleet_supervisor.mjs CHILD_SECRET_POLICIES: the Solana keypair to the two
     # Solana bots only, the Sui key to sui_mev_bot only, no secret at all to pga_gas_optimizer / hypercore_evm_arb, no Telegram variable
     # to any bot), and a credentialed RPC URL only to the bot whose namespace it sits in; still keep only this host's own bots' secrets here.
@@ -395,6 +396,22 @@ services:
       # armed only when both of its flags are "1".
       APEX_FLEET_PROFILE: ${APEX_FLEET_PROFILE:-}
       APEX_FLEET_ONLY: ${APEX_FLEET_ONLY:-}   # which bots this host runs (Tokyo 9, Solana 2; a v3 id opts into the v3 table); empty means the profile's, or all eleven
+      # Risk caps and cold addresses from deploy/.env.example / env_templates/stage1_7_*.env.example (non-secret). Empty = the bot's code
+      # default, which for the HyperEVM keeper is far looser than the template (12.5 HYPE/day gas, $75 rolling revert gas); set them in
+      # deploy/.env. mev_bot / mev_bot_v3 (keeper_engine num()/addr()) and keepers_evm/evm_live_signer.mjs read "" as unset.
+      APEX_MAX_DAILY_GAS_HYPE: ${APEX_MAX_DAILY_GAS_HYPE:-}
+      APEX_MAX_ROLLING_REVERT_GAS_USD: ${APEX_MAX_ROLLING_REVERT_GAS_USD:-}
+      APEX_MAX_CONSECUTIVE_REVERTS: ${APEX_MAX_CONSECUTIVE_REVERTS:-}
+      APEX_MIN_OPERATOR_HYPE: ${APEX_MIN_OPERATOR_HYPE:-}
+      APEX_MAX_DAILY_PRIORITY_SPEND_USD: ${APEX_MAX_DAILY_PRIORITY_SPEND_USD:-}
+      APEX_TREASURY_ADDRESS: ${APEX_TREASURY_ADDRESS:-}   # when set, the executor's treasury() must equal it (mev_bot v2.5, v3, the EVM V3 signers)
+      APEX_EXECUTOR_ADDRESS: ${APEX_EXECUTOR_ADDRESS:-}
+      # Strict parsers that read "" as a value and refuse it (v3_flashloan_optimizer.mjs priorityBid returns no bid; meme_jito exact() and
+      # sui_keeper exactUint() throw), so each defaults to its code default instead of empty
+      APEX_MAX_PRIORITY_SPEND_USD: ${APEX_MAX_PRIORITY_SPEND_USD:-250}
+      MEME_JITO_DAILY_LOSS_LAMPORTS: ${MEME_JITO_DAILY_LOSS_LAMPORTS:-1000000000}
+      MEME_JITO_STAKE_LAMPORTS: ${MEME_JITO_STAKE_LAMPORTS:-200000000}
+      SUI_MEV_MIN_OPERATOR_MIST: ${SUI_MEV_MIN_OPERATOR_MIST:-1000000000}
       # Approved read-only / RPC env vars from deploy/.env.example (zero keys/secrets)
       APEX_HYPEREVM_RPC_URL: ${APEX_HYPEREVM_RPC_URL:-}
       APEX_HYPEREVM_RPC_URLS: ${APEX_HYPEREVM_RPC_URLS:-}

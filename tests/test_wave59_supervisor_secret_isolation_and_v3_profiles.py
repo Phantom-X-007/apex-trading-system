@@ -1000,6 +1000,21 @@ def test_compose_documents_the_v3_profiles_with_the_master_switch_pinned() -> No
     # oracle_rebase reads its WS reference protocol and Pyth Hermes feeds from deploy/.env; without these an armed bot is refused under Compose
     for k in ("ORACLE_REBASE_RPC_URLS", "ORACLE_LAG_WS_URL", "ORACLE_LAG_HL_INFO_URL", "ORACLE_LAG_WS_PROTOCOL", "ORACLE_LAG_WS_PRICE_SYMBOLS", "ORACLE_LAG_WS_PRICE_IDS_JSON"):
         assert env[k] == "${%s:-}" % k, k
+    # The fleet image has no bot .env, so a risk cap or cold address missing here runs at the bot's (looser) code default under Compose.
+    # Readers that take "" as unset (keeper_engine num()/addr(), evm_live_signer) forward empty; the strict parsers that refuse ""
+    # (v3_flashloan_optimizer priorityBid, meme_jito exact(), sui_keeper exactUint()) default to their code defaults.
+    for k in ("APEX_MAX_DAILY_GAS_HYPE", "APEX_MAX_ROLLING_REVERT_GAS_USD", "APEX_MAX_CONSECUTIVE_REVERTS", "APEX_MIN_OPERATOR_HYPE",
+              "APEX_MAX_DAILY_PRIORITY_SPEND_USD", "APEX_TREASURY_ADDRESS", "APEX_EXECUTOR_ADDRESS"):
+        assert env[k] == "${%s:-}" % k, k
+    strict = {"APEX_MAX_PRIORITY_SPEND_USD": "250", "MEME_JITO_DAILY_LOSS_LAMPORTS": "1000000000",
+              "MEME_JITO_STAKE_LAMPORTS": "200000000", "SUI_MEV_MIN_OPERATOR_MIST": "1000000000"}
+    for k, default in strict.items():
+        assert env[k] == "${%s:-%s}" % (k, default), k
+    # each documented cap a fleet bot reads is forwarded (deploy/.env.example and the Stage 1-7 templates)
+    documented = set()
+    for f in ("deploy/.env.example", "deploy/env_templates/stage1_7_tokyo.env.example", "deploy/env_templates/stage1_7_eu.env.example"):
+        documented |= set(re.findall(r"^(APEX_MAX_\w+|APEX_MIN_OPERATOR_HYPE|MEME_JITO_\w+_LAMPORTS|SUI_MEV_MIN_\w+)=", (ROOT / f).read_text(encoding="utf-8"), re.M))
+    assert documented and documented <= set(env), sorted(documented - set(env))
     lines = text.splitlines()
     i = next(n for n, line in enumerate(lines) if line.strip().startswith("APEX_FLEET_PROFILE:"))
     block = "\n".join(lines[i - 4:i + 1])
