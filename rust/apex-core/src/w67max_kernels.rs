@@ -1757,7 +1757,7 @@ pub enum CycleOutcome {
     /// `sizeFlashloan` returned `null` (no positive net at any lattice point, or gas above the cost cap).
     NoProfit,
     Sized(Sized),
-    /// The cycle could not be priced (overflow, too many lots, unpriceable hop); skipped fail-closed.
+    /// The cycle could not be priced (overflow, unpriceable hop); skipped fail-closed.
     Refused(String),
 }
 
@@ -1974,10 +1974,10 @@ pub fn size_cycle(cycle: &Cycle, lenders: &[Lender], gas: &GasCfg) -> R<Option<S
             golden_refine(a, b, &mut probe)?;
         }
         let (best_amount, best_profit) = best;
-        let best_gross = match best_profit {
-            Some(p) => to_wei(p, num, den).ok_or_else(ovf)?,
-            None => 0,
-        };
+        // A non-positive raw profit can never net positive (num, den, gas >= 1), so skip this
+        // lender before to_wei: a huge loss must not overflow and refuse the whole cycle.
+        let Some(p) = best_profit.filter(|&p| p > 0) else { continue; };
+        let best_gross = to_wei(p, num, den).ok_or_else(ovf)?;
         let best_net = best_gross.checked_sub(gas_i).ok_or_else(ovf)?;
         if best_amount > 0 && best_net > 0 && winner.as_ref().map_or(true, |w| best_net > w.net_profit_wei) {
             let bid = bid_cap.min(mul_div_floor(best_net as u128, gas.bid_share_bps, W67_BPS).ok_or_else(ovf)?);
@@ -2842,6 +2842,20 @@ mod tests {
         assert_eq!(x % (1_000 * E6), 0);
         assert_eq!(get(s, "lotSize"), (1_000 * E6).to_string());
         assert!(x > 230_000 * E6 && x < 245_000 * E6);
+    }
+
+    #[test]
+    fn sizer_skips_a_losing_lender_whose_loss_overflows_to_wei() {
+        // review r1 (#760): lender 0 loses on a coarse lattice (|loss| * weiNumerator > i128::MAX); it must be
+        // skipped like JS does, so lender 1 still sizes instead of the whole cycle being refused.
+        let mut c = cpmm_cycle(1);
+        c["weiNumerator"] = json!("333333333");
+        c["lotSize"] = json!((600_000_000_000_000_000_000_000_000_000u128).to_string());
+        c["lenders"] = json!([{"kind":"UNIV4","provider":"0x01","capacity":"1000000000000000000000000000000"},
+                              {"kind":"MORPHO","provider":"0x02","capacity":(238_000 * E6).to_string()}]);
+        let s = &sized_of(vec![c])[0];
+        assert_eq!(get(s, "lenderKind"), "MORPHO");
+        assert_eq!(get(s, "borrowAmount"), (238_000 * E6).to_string());
     }
 
     #[test]
