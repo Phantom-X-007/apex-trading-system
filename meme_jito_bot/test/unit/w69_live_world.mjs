@@ -35,6 +35,12 @@ export function mintData({ mintAuthority = false } = {}) {
  * encoded buy really delivers, `out(amount)` the units a buy quote promises, `onQuote()` runs inside every quote and
  * `onSimulate()` inside every simulation (e.g. to advance a fake clock), and `tip` drives the Jito tip-floor endpoint:
  * `{ mode: 'ok' | 'hang', delayMs, calls }`. `drop(sig)` makes `landAll()` skip a bundle that never landed.
+ *
+ * Slots and commitment (W69 round 3): `landAll()` lands each bundle at the next slot and advances the chain to it, so a
+ * confirmed read carries a context slot >= the landed slot, as a healthy RPC does. `finality` is mutable:
+ * `lagSlots` (default 0) makes a `finalized` getMultipleAccounts answer as of `slot - lagSlots` (account values replayed
+ * back through every landing past that slot), `omitContextSlot` drops `context` from finalized reads, and
+ * `confirmedLag` (default 0) does the same for the next N `confirmed` reads only (a lagging failover RPC).
  */
 export function world(tune = {}) {
   const sims = new Map();
@@ -98,6 +104,8 @@ export function world(tune = {}) {
     },
   };
   const tokenBalance = (mint, amount) => [{ accountIndex: 1, mint, owner: PAYER, programId: S.SPL_TOKEN_PROGRAM_ID, uiTokenAmount: { amount: String(amount), decimals: 6 } }];
+  const history = []; // { slot, key, prev } per account write at landing, oldest first
+  const finality = { lagSlots: 0, omitContextSlot: false, confirmedLag: 0, confirmedLagSlots: 1 };
   const landAll = () => {
     for (const bundle of net.calls.sentBundles) for (const sig of bundle.sigs) {
       if (net.signatureStatuses.has(sig) || !sims.has(sig)) continue;
@@ -105,11 +113,43 @@ export function world(tune = {}) {
       const pre = net.accounts.get(PAYER).lamports;
       const preUnits = held(net.accounts.get(ataOf(mint)));
       net.land(sig);
-      for (const [k, v] of post) if (v) net.accounts.set(k, v);
+      const slot = BigInt(net.signatureStatuses.get(sig).slot);
+      net.state.slot = slot; // the chain tip has reached the landing
+      for (const [k, v] of post) if (v) {
+        history.push({ slot, key: k, prev: net.accounts.get(k) ?? null });
+        net.accounts.set(k, v);
+      }
       confirmed.set(sig, { pre, post: net.accounts.get(PAYER).lamports, preTokenBalances: tokenBalance(mint, preUnits), postTokenBalances: tokenBalance(mint, held(net.accounts.get(ataOf(mint)))) });
     }
   };
-  const rpcFetch = withConfirmedTx(net.fetch, PAYER, (sig) => confirmed.get(sig) ?? null);
+  /** The account as of `slot`: the current value replayed back through every landing write after that slot. */
+  const accountAt = (key, slot) => {
+    let value = net.accounts.get(key) ?? null;
+    for (let i = history.length - 1; i >= 0; i--) if (history[i].key === key && history[i].slot > slot) value = history[i].prev;
+    return value;
+  };
+  const accountJson = (a) => (a ? { lamports: Number(a.lamports), owner: a.owner, data: [Buffer.from(a.data ?? Buffer.alloc(0)).toString('base64'), 'base64'], executable: false, rentEpoch: 0 } : null);
+  const laggedRead = (req, slot, withContext) => new Response(JSON.stringify({
+    jsonrpc: '2.0', id: req.id,
+    result: { ...(withContext ? { context: { slot: Number(slot) } } : {}), value: req.params[0].map((k) => accountJson(accountAt(k, slot))) },
+  }), { status: 200, headers: { 'content-type': 'application/json' } });
+  const commitmentFetch = async (url, init) => {
+    if (String(url) === F.FAKE_RPC_URL && typeof init?.body === 'string') {
+      const req = JSON.parse(init.body);
+      const commitment = req.method === 'getMultipleAccounts' ? req.params?.[1]?.commitment : null;
+      if (commitment === 'finalized' && (finality.lagSlots > 0 || finality.omitContextSlot)) {
+        net.calls.rpc.push({ method: req.method, params: req.params });
+        return laggedRead(req, net.state.slot - BigInt(finality.lagSlots), !finality.omitContextSlot);
+      }
+      if (commitment === 'confirmed' && finality.confirmedLag > 0) {
+        finality.confirmedLag -= 1;
+        net.calls.rpc.push({ method: req.method, params: req.params });
+        return laggedRead(req, net.state.slot - BigInt(finality.confirmedLagSlots), true);
+      }
+    }
+    return net.fetch(url, init);
+  };
+  const rpcFetch = withConfirmedTx(commitmentFetch, PAYER, (sig) => confirmed.get(sig) ?? null);
   const hung = [];
   const fetch = async (url, init) => {
     if (String(url) !== F.TIP_FLOOR_URL) return rpcFetch(url, init);
@@ -123,7 +163,7 @@ export function world(tune = {}) {
     net.setAccount(mint, { lamports: 1_461_600n, owner: S.SPL_TOKEN_PROGRAM_ID, data: mintData(options) });
     return mint;
   };
-  return { net, provider, value, landAll, fetch, ataOf, addMint, tune, drop: (sig) => sims.delete(sig), releaseTip: () => hung.splice(0).forEach((resolve) => resolve()) };
+  return { net, provider, value, landAll, fetch, ataOf, addMint, tune, finality, drop: (sig) => sims.delete(sig), releaseTip: () => hung.splice(0).forEach((resolve) => resolve()) };
 }
 
 export const liveEnv = (extra = {}) => ({

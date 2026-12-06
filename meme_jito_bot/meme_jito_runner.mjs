@@ -194,11 +194,25 @@ function readFeed(path, book) {
   }
 }
 
-// No-op token moves (self-funding edges, self-transfers, zero-quantity transfers) cost anyone about $0.001 for any token
-// and carry no evidence: they are dropped here, before every shield check, so they can never latch a market as anomalous.
+// No-op token moves (self-funding edges, self-transfers, zero-quantity transfers) and zero-notional wash trades (a
+// 1-base-unit sell with min out 0) cost anyone about $0.001 for any token and carry no evidence: they are dropped here,
+// before every shield check, so they can never latch a market as anomalous. Raw values are compared as given: a
+// malformed trade or move is not a no-op and is still validated.
+export function isZeroNotionalTrade(trade) {
+  if (!trade || typeof trade !== 'object') return false;
+  try {
+    return exact(trade.notionalLamports, 'wash notional', 0n) === 0n;
+  } catch {
+    return false;
+  }
+}
+
 function withoutNoopMoves(window) {
-  return window && typeof window === 'object' && Array.isArray(window.transfers)
-    ? { ...window, transfers: window.transfers.filter((move) => !isNoopTokenMove(move)) } : window;
+  if (!window || typeof window !== 'object') return window;
+  const out = { ...window };
+  if (Array.isArray(window.transfers)) out.transfers = window.transfers.filter((move) => !isNoopTokenMove(move));
+  if (Array.isArray(window.trades)) out.trades = window.trades.filter((trade) => !isZeroNotionalTrade(trade));
+  return out;
 }
 
 function normalizeTick({ provider = 'relay', launch, decision, events, quote, ...rest }) {
@@ -466,8 +480,37 @@ function restore(book, undo) {
  * keeps its real exit triggers (stop, take-profit, rug evidence on the next decidable frame; the live max hold). No other
  * market is touched and nothing is thrown. A frame without a usable decision stamp or market is consumed and recorded
  * with no latch. No-op moves never get here: normalizeTick drops them first.
+ *
+ * W69 round 3: an anomaly must never BLIND an exit either. When the quarantined market holds a position, the frame's
+ * causal core (launch, decision stamp, the quote validated exactly as normalizeTick does, `liquidityDrained`) still runs
+ * through settleExit with a NEUTRAL shield report, so the price stops (trailing / take-profit), the liquidity-drain exit
+ * and the slot / time exits fire as on a decidable frame; the frame's events, wash window and holders (what made it
+ * undecidable) are never read, so nothing in them can force a sale. A quote that is itself malformed is dropped and the
+ * slot / time exits still run.
  */
-function quarantine(book, input, error, start) {
+const NEUTRAL_SHIELD_REPORT = Object.freeze({ ready: true, risks: Object.freeze([]) });
+
+function quarantinedExit(book, row, key, input, limits) {
+  const core = { provider: input.provider, launch: input.launch, decision: input.decision, events: [] };
+  let normalized = null;
+  try {
+    normalized = normalizeTick({ ...core, quote: input.quote });
+  } catch {
+    try { normalized = normalizeTick(core); } catch { return null; }
+  }
+  const { view, quote } = normalized;
+  const forceExit = input.liquidityDrained === true ? 'liquidity_drained' : book.washBlacklist.includes(key) ? 'wash_blacklist' : null;
+  const saved = { position: structuredClone(row.position), breaker: book.breaker };
+  try {
+    return settleExit(book, row, view, quote, NEUTRAL_SHIELD_REPORT, forceExit, limits);
+  } catch {
+    row.position = saved.position; // leave the position exactly as it was; the next decidable frame or max hold exits it
+    book.breaker = saved.breaker;
+    return null;
+  }
+}
+
+function quarantine(book, input, error, start, limits) {
   const reason = scrubSecrets(String(error?.message ?? 'undecidable frame')).slice(0, 96);
   let now = null;
   let market = null;
@@ -489,10 +532,13 @@ function quarantine(book, input, error, start) {
     book.lastMs = now.ms;
   }
   if (row) {
-    book.markets[marketKey(market)] = row;
+    const key = marketKey(market);
+    book.markets[key] = row;
     Object.assign(row, { last: now, lastHash: canonicalHash(input), anomaly: row.anomaly ?? reason });
     if (row.pending) actions.push({ kind: 'entry_miss', strategy: row.pending.strategy, reason: 'risk' });
     row.pending = null;
+    const exit = row.position ? quarantinedExit(book, row, key, input, limits) : null;
+    if (exit) actions.push(exit);
   }
   return {
     market, decision: now, launchRef: null, decisionMs: performance.now() - start, createToDecisionFeedMs: null,
@@ -510,7 +556,7 @@ function tick(book, input, limits, halted) {
   } catch (error) {
     if (error instanceof RunnerStateError) throw error;
     if (txn.undo) restore(book, txn.undo);
-    return quarantine(book, input, error, start);
+    return quarantine(book, input, error, start, limits);
   }
 }
 

@@ -30,7 +30,12 @@
  *   OPEN --FINALIZED token balance 0--> CLOSED (`closedBy: "onchain_balance_zero"`: sold or moved outside this process).
  *     Read after an exit found nothing to sell, and every BALANCE_RECONCILE_MS while latched reduce-only, so a phantom
  *     record neither retries a sale of nothing forever nor keeps a reduce-only wind-down from reaching flat (exit 3).
- *     A balance that cannot be read, or reads above zero, leaves the position where it is.
+ *     A balance that cannot be read, or reads above zero, leaves the position where it is. W69 round 3: finalized trails
+ *     confirmed by ~32 slots, so a finalized zero closes the record ONLY when the read carries its context slot, the
+ *     entry's landed slot is known, and context slot >= landed slot; any other zero changes nothing (the record stays
+ *     OPEN, its exit request stands, no loss is booked, and reduce-only does not report flat).
+ *   A post-landing ZERO read of a landed BUY (PENDING_ENTRY -> CLOSED) whose context slot is below the buy's landed slot
+ *     (a lagging RPC) is ignored and re-read next tick.
  * Exit triggers: the shadow book's `exit_fill` actions (half on take-profit, all otherwise), its `pendingExit`, and a
  * per-strategy maximum holding time so a live position never outlives its strategy when the feed goes quiet.
  *
@@ -82,6 +87,7 @@ import {
   parseHttpsEndpoints,
   parseJsonExact,
   readAccountSnapshots,
+  readAccountSnapshotsWithContext,
   resolveBlockEngineUrls,
   runArmedNetworkPreflight,
   tokenAmountOf,
@@ -127,8 +133,25 @@ export const EXIT_TIP_PROCEEDS_BPS = 500n;
 export const EXIT_TIP_FLOOR_MAX_AGE_MS = 60_000;
 /** Minimum spacing of live tip-floor fetch attempts (successful or not). */
 export const TIP_FLOOR_REFRESH_MS = 10_000;
-/** Spacing of the latched reduce-only OPEN-balance reconcile (one getMultipleAccounts for every OPEN position). */
+/** Spacing of the latched reduce-only OPEN-balance reconcile (getMultipleAccounts over every OPEN position). */
 export const BALANCE_RECONCILE_MS = 5_000;
+/** getMultipleAccounts accepts at most 100 addresses per call. */
+export const MAX_ACCOUNTS_PER_READ = 100;
+
+/** A decimal slot string as a BigInt, or null when unknown (missing, empty or not a decimal integer). */
+export function slotOf(slot) {
+  return typeof slot === "string" && /^\d{1,20}$/.test(slot) ? BigInt(slot) : null;
+}
+/** A journal entry's landed slot (`landed.slot`, recorded from the confirmed signature / bundle status), or null. */
+export const landedSlotOf = (entry) => slotOf(entry?.landed?.slot);
+
+/**
+ * W69 round 3: may a finalized ZERO balance close an OPEN record? Only when the read carries its context slot, the
+ * entry's landed slot is known, and the read is at or past that slot. Anything else is "not yet observable": fail closed.
+ */
+export function finalizedZeroMayClose({ contextSlot, entryLandedSlot }) {
+  return typeof contextSlot === "bigint" && typeof entryLandedSlot === "bigint" && contextSlot >= entryLandedSlot;
+}
 /** W62 C4: default cap on a Token-2022 TransferFeeConfig (0 = any non-zero transfer fee is refused). */
 export const DEFAULT_MAX_TRANSFER_FEE_BPS = 0n;
 /** Longest a live position may be held per strategy (mirrors the exit ladder: M2 leaves within slots, M4 30 min). */
@@ -1031,28 +1054,40 @@ export async function createMemeLiveRuntime({
       const due = Boolean(state.reduceOnly) && now - state.balanceReconcileAtMs >= BALANCE_RECONCILE_MS;
       const open = ledger.list().filter((p) => p.status === "OPEN" && (due || state.nothingToSell.has(p.positionId)));
       if (due) state.balanceReconcileAtMs = now;
-      if (!open.length) return 0;
-      let snaps;
-      try {
-        snaps = await readAccountSnapshots(rpc, open.map((p) => p.tokenAta), { commitment: "finalized" });
-      } catch {
-        return 0; // unreadable: never closes anything, retried next time
-      }
       let closed = 0;
-      open.forEach((p, i) => {
-        state.nothingToSell.delete(p.positionId);
-        let held;
+      for (let i = 0; i < open.length; i += MAX_ACCOUNTS_PER_READ) {
+        const batch = open.slice(i, i + MAX_ACCOUNTS_PER_READ);
+        let read;
         try {
-          held = tokenAmountOf(snaps[i], { mint: p.mint, owner: signer.publicKey });
+          read = await readAccountSnapshotsWithContext(rpc, batch.map((p) => p.tokenAta), { commitment: "finalized", requireContextSlot: true });
         } catch {
-          return;
+          continue; // unreadable or no context slot: never closes anything, retried next time
         }
-        if (held !== 0n) return;
-        ledger.patch(p.positionId, { status: "CLOSED", heldUnits: "0", exitRequested: null, closedBy: "onchain_balance_zero", closedAtMs: now });
-        stats.phantomClosed += 1;
-        closed += 1;
-        if (typeof onEvent === "function") onEvent("LIVE_POSITION_RECONCILED", { positionId: p.positionId, closedBy: "onchain_balance_zero" });
-      });
+        batch.forEach((p, j) => {
+          let held;
+          try {
+            held = tokenAmountOf(read.snapshots[j], { mint: p.mint, owner: signer.publicKey });
+          } catch {
+            return;
+          }
+          if (held !== 0n) {
+            state.nothingToSell.delete(p.positionId);
+            return;
+          }
+          const entryLandedSlot = slotOf(p.entryLandedSlot) ?? landedSlotOf(journal.get(p.entryTxSignature));
+          if (!finalizedZeroMayClose({ contextSlot: read.contextSlot, entryLandedSlot })) {
+            // Finality has not reached the buy yet (or either slot is unknown): the zero proves nothing. Keep the record
+            // OPEN with its exit request; it is re-read next tick.
+            stats.phantomDeferred = (stats.phantomDeferred ?? 0) + 1;
+            return;
+          }
+          state.nothingToSell.delete(p.positionId);
+          ledger.patch(p.positionId, { status: "CLOSED", heldUnits: "0", exitRequested: null, closedBy: "onchain_balance_zero", closedAtMs: now });
+          stats.phantomClosed += 1;
+          closed += 1;
+          if (typeof onEvent === "function") onEvent("LIVE_POSITION_RECONCILED", { positionId: p.positionId, closedBy: "onchain_balance_zero" });
+        });
+      }
       return closed;
     }
 
@@ -1157,11 +1192,14 @@ export async function createMemeLiveRuntime({
       void refreshTipFloor();
       const reconciled = await executor.reconcile();
       // Read post-landing holdings at confirmed commitment so orphaned "processed" slots never falsely close a position;
-      // a balance that cannot be read leaves the position where it is (never "closed" by a failed read).
-      const heldUnits = async (p) => {
+      // a balance that cannot be read leaves the position where it is (never "closed" by a failed read), and so does a
+      // ZERO read whose context slot is below the bundle's landed slot (a lagging RPC has not seen the landing yet).
+      const heldUnits = async (p, landedSlot) => {
         try {
-          const [snap] = await readAccountSnapshots(rpc, [p.tokenAta], { commitment: "confirmed" });
-          return tokenAmountOf(snap, { mint: p.mint, owner: signer.publicKey });
+          const { snapshots, contextSlot } = await readAccountSnapshotsWithContext(rpc, [p.tokenAta], { commitment: "confirmed" });
+          const held = tokenAmountOf(snapshots[0], { mint: p.mint, owner: signer.publicKey });
+          if (held === 0n && contextSlot !== null && landedSlot !== null && contextSlot < landedSlot) return null;
+          return held;
         } catch {
           return null;
         }
@@ -1170,9 +1208,15 @@ export async function createMemeLiveRuntime({
         if (p.status === "PENDING_ENTRY") {
           const e = journal.get(p.entryTxSignature);
           if (e?.state === "LANDED") {
-            const held = await heldUnits(p);
+            const entryLandedSlot = landedSlotOf(e);
+            const held = await heldUnits(p, entryLandedSlot);
             if (held === null) continue;
-            ledger.patch(p.positionId, { status: held > 0n ? "OPEN" : "CLOSED", heldUnits: held.toString(), openedAtMs: now });
+            ledger.patch(p.positionId, {
+              status: held > 0n ? "OPEN" : "CLOSED",
+              heldUnits: held.toString(),
+              openedAtMs: now,
+              entryLandedSlot: entryLandedSlot === null ? null : entryLandedSlot.toString(),
+            });
           } else if (e && ["EXPIRED", "FAILED_ONCHAIN"].includes(e.state)) {
             ledger.patch(p.positionId, { status: "ENTRY_ABANDONED" });
           }
@@ -1182,7 +1226,8 @@ export async function createMemeLiveRuntime({
             // Self-heal any un-journaled PENDING_EXIT so an exit can never wedge a live position.
             ledger.patch(p.positionId, { status: "OPEN", exitTxSignature: null });
           } else if (e.state === "LANDED") {
-            const held = await heldUnits(p);
+            // A lagging read here shows the pre-sale balance (non-zero), never a false zero: no slot gate needed.
+            const held = await heldUnits(p, null);
             if (held === null) continue;
             ledger.patch(p.positionId, {
               status: held > 0n ? "OPEN" : "CLOSED",
