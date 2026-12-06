@@ -102,7 +102,7 @@ describe("Euler V2 -> direct-EOA EVC.batch (EVC never allowlisted on V3)", () =>
     kind: "EULER_EVC_BATCH_PLAN", wouldExecute: true, opportunityId: "e1", vault: A(0xee), violator: A(0x77), liquidatorSubAccount: liquidator,
     expectedNetUsdMicro: 60_000_000n, steps: [{ op: "Vault.liquidate", collateral: A(0xa1) }, { op: "Vault.liquidate", collateral: A(0xa2) }], ...extra,
   });
-  const route = { chainId: 1, minYieldBps: 9_950, collaterals: [A(0xa1), A(0xa2)], items: [
+  const route = { chainId: 1, minYieldBps: 9_950, collaterals: [A(0xa1), A(0xa2)], profitToken: "0x0000000000000000000000000000000000000010", profitTokenDecimals: 6, profitTokenPriceUsd: "1", items: [
     { kind: "raw", targetContract: A(0x5a5), onBehalfOfAccount: "$LIQUIDATOR", value: "0", data: "0x12345678" },
     { kind: "verifyDebtMax", verifier: A(0x5f), vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR", amountMax: "0", deadlineSecs: 60 },
   ] };
@@ -206,19 +206,20 @@ describe("runCycle armed end to end (sample scanners -> live session -> private 
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
-  it("Morpho V3 refuses PROFIT_WEI_UNKNOWN when HIDDEN_EDGES_NATIVE_USD is unset, and refuses negative net-after-gas live probes", async () => {
+  it("with HIDDEN_EDGES_NATIVE_USD unset the armed start is refused (the USD floor has no price), and a negative net-after-gas live probe is refused", async () => {
     const dir = tempDir();
     try {
       const keyFile = writeKeyFile(dir);
-      // (a) unset HIDDEN_EDGES_NATIVE_USD on non-native USDC loanToken
+      // (a) unset HIDDEN_EDGES_NATIVE_USD: before W68 round 5 the session opened and the USDC plan was refused
+      // PROFIT_WEI_UNKNOWN; the per-chain USD floor (MORPHO_MIN_NET_PROFIT_USD) cannot be converted without a price, so
+      // the armed start itself is now refused, before any plan or send
       const mockA = createMockEvm({ executor: EXECUTOR, onCall: v3Executor({ actual: 50_000_000n }) });
       const envA = { ...armedEnv("HIDDEN_EDGES", { keyFile, executor: EXECUTOR }), HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [MARKET]: morphoRoute() }), EULER_EVC: EVC };
       const cfgA = buildConfig({ ...envA, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "sA") });
-      const liveA = await openHiddenEdgesLive({ env: envA, cfg: cfgA, armedConfig: S.resolveLiveArming(envA, hiddenEdgesLiveSpec(envA)).config, breaker: createCircuitBreaker({ stateDir: cfgA.stateDir, ...cfgA.breaker, now: () => NOW }), deps: { live: { fetchImpl: mockA.fetchImpl, lockDir: path.join(dir, "lA"), haltFiles: [] } }, now: () => NOW });
-      const docA = await runCycle({ cfg: cfgA, now: () => NOW, cycle: 1, sample: true, breaker: createCircuitBreaker({ stateDir: cfgA.stateDir, ...cfgA.breaker, now: () => NOW }), rpcFor: () => null, lastAlerts: new Map(), say: () => {}, live: liveA });
-      liveA.close();
-      assert.equal(docA.liveExecution.broadcast, 0);
-      assert.match(docA.liveExecution.results[0].reason, /^PROFIT_WEI_UNKNOWN/);
+      await assert.rejects(
+        openHiddenEdgesLive({ env: envA, cfg: cfgA, armedConfig: S.resolveLiveArming(envA, hiddenEdgesLiveSpec(envA)).config, breaker: createCircuitBreaker({ stateDir: cfgA.stateDir, ...cfgA.breaker, now: () => NOW }), deps: { live: { fetchImpl: mockA.fetchImpl, lockDir: path.join(dir, "lA"), haltFiles: [] } }, now: () => NOW }),
+        (err) => err.code === "CONFIG_INVALID" && /USD profit floor cannot be converted/.test(err.message),
+      );
       assert.equal(mockA.state.relayLog.length, 0);
 
       // (b) live probe $0.05 (50000 raw USDC) is negative net-after-gas even with HIDDEN_EDGES_NATIVE_USD=3000

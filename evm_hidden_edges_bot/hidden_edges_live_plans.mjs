@@ -15,6 +15,11 @@
  *   Armed execution runs on every chain the shared signer has an L1 fee model for (l1FeeModelOf: L1, Arbitrum IN_GAS,
  *   OP Stack). The signer charges a rollup's L1 data fee itself; this bot never deducts it. Any other chain is
  *   scan-only when armed (L2_L1_DATA_FEE_UNACCOUNTED).
+ *   W68 review round 5: Morpho V3 plans (an on-chain minProfit) run on every such chain. Euler EOA plans have no
+ *   on-chain profit floor (verifyDebtMax only proves the debt is repaid) and their expected profit is the scanner's
+ *   static estimate, so they run ONLY where l1FeeModelOf is "L1" (no L1 data fee): on a rollup they are refused
+ *   (EULER_ROLLUP_NO_PROFIT_FLOOR). Every Euler plan carries a realizedProbe on its route's profit token, so a landing
+ *   that delivered less than its gas is charged to the breaker (SUCCESS_NET_LOSS).
  */
 
 import {
@@ -33,9 +38,9 @@ import {
   usdMicroToWei,
 } from "../keepers_evm/executor_v3_encoder.mjs";
 import {
-  LiveSignerError, ZERO_ADDRESS, isValidAddress, l1FeeModelOf, nativeUsdMicroForChain, nativeUsdMicroFromEnv, parseUrlList,
+  LiveSignerError, ZERO_ADDRESS, functionSelector, isValidAddress, l1FeeModelOf, nativeUsdMicroForChain, nativeUsdMicroFromEnv, parseUrlList,
 } from "../keepers_evm/evm_live_signer.mjs";
-import { mapLimit } from "./rpc_and_safety.mjs";
+import { mapLimit, parseDecimalToScaled } from "./rpc_and_safety.mjs";
 
 const lc = (s) => String(s ?? "").toLowerCase();
 const CHECK_LIQUIDATION_SIG = "checkLiquidation(address,address,address)";
@@ -66,18 +71,50 @@ export function armedChainRefusal(chainId) {
 }
 
 /**
- * Native USD (micro) per chain for an armed session on `armedChainIds`. One global HIDDEN_EDGES_NATIVE_USD prices one
- * native token, so it is used only when exactly one chain is armed. With several (ETH on a rollup, HYPE on 999, AVAX
- * on 43114) every chain needs its own HIDDEN_EDGES_NATIVE_USD_<chainId>; a chain without one has no price, and a plan
- * that needs one is refused (Euler NO_NATIVE_PRICE, Morpho PROFIT_WEI_UNKNOWN unless the loan token is wrapped native).
+ * Native USD (micro) per chain. `chainIds` is every chain this session touches: the armed chains AND the enabled scan
+ * chains (MORPHO_CHAIN_ID / EULER_CHAIN_ID / FIREPIT_CHAIN_ID of each enabled engine). A chain's price is its own
+ * HIDDEN_EDGES_NATIVE_USD_<chainId>. The un-suffixed HIDDEN_EDGES_NATIVE_USD prices one native token, so it is used
+ * only when that whole set is ONE chain, and only for that chain. Any other chain without its own price has none
+ * (null): a plan that needs it is refused, the armed start refuses to convert a USD floor with it, and no chain is
+ * ever priced with another chain's value (HYPE on Base, ETH on 999). Prices of the listed chains are parsed eagerly
+ * (a malformed value refuses the start); any other chain's is read on demand and a malformed one is null.
  */
-export function nativeUsdResolver(env, armedChainIds) {
-  const ids = [...armedChainIds];
-  const priceEnv = ids.length === 1 ? env : { ...env, HIDDEN_EDGES_NATIVE_USD: "" };
-  const fallback = nativeUsdMicroFromEnv(priceEnv, "HIDDEN_EDGES", null);
-  const byChain = new Map(ids.map((cid) => [cid, nativeUsdMicroForChain(priceEnv, "HIDDEN_EDGES", cid, null)]));
-  return (cid) => (byChain.has(cid) ? byChain.get(cid) : fallback);
+export function nativeUsdResolver(env, chainIds) {
+  const ids = [...new Set([...chainIds].filter((cid) => strictInt(cid, 1, Number.MAX_SAFE_INTEGER)))];
+  const perChainEnv = { ...env, HIDDEN_EDGES_NATIVE_USD: "" };
+  const single = ids.length === 1 ? ids[0] : null;
+  const global = single === null ? null : nativeUsdMicroFromEnv(env, "HIDDEN_EDGES", null);
+  const byChain = new Map(ids.map((cid) => [cid, nativeUsdMicroForChain(perChainEnv, "HIDDEN_EDGES", cid, null) ?? (cid === single ? global : null)]));
+  return (cid) => {
+    if (byChain.has(cid)) return byChain.get(cid);
+    if (!strictInt(cid, 1, Number.MAX_SAFE_INTEGER)) return null;
+    try {
+      return nativeUsdMicroForChain(perChainEnv, "HIDDEN_EDGES", cid, null);
+    } catch {
+      return null;
+    }
+  };
 }
+
+/**
+ * null when an Euler EOA plan on `chainId` may go to the signer, else the reason. On top of armedChainRefusal: only
+ * chains whose L1 fee model is "L1" (no L1 data fee). An EVC.batch has no on-chain profit floor and its expected
+ * profit is the scanner's static estimate, not bounded by the live checkLiquidation yield, so on a rollup a dust
+ * liquidation can land under its L1 data fee and still be MINED_SUCCESS.
+ */
+export const EULER_ROLLUP_REASON = "EULER_ROLLUP_NO_PROFIT_FLOOR";
+export function eulerChainRefusal(chainId) {
+  const r = armedChainRefusal(chainId);
+  if (r) return r;
+  if (l1FeeModelOf(chainId) !== "L1") {
+    return `${EULER_ROLLUP_REASON}: chain ${chainId} has an L1 data fee (${l1FeeModelOf(chainId)}) and an EVC.batch has no on-chain profit floor; Euler is armed only on L1-fee-free chains`;
+  }
+  return null;
+}
+
+/** The native gas token of a chain, for the fleet's gas telemetry. */
+export const GAS_ASSET_BY_CHAIN = Object.freeze({ 999: "HYPE", 43114: "AVAX" });
+export const gasAssetOf = (chainId) => GAS_ASSET_BY_CHAIN[chainId] ?? "ETH";
 
 /** The live-config spec of evm_hidden_edges_bot: Morpho / Euler chains; V3 is required where Morpho routes exist. */
 export function hiddenEdgesLiveSpec(env = {}) {
@@ -95,7 +132,7 @@ export function hiddenEdgesLiveSpec(env = {}) {
       return parseUrlList(env.HIDDEN_EDGES_RPC_URLS);
     },
     requiresV3: (cid) => morphoRoutes && cid === morphoChain,
-    gasAsset: () => "ETH",
+    gasAsset: (cid) => gasAssetOf(cid),
   };
 }
 
@@ -309,6 +346,31 @@ export function createSimRevertCooldown({ maxCycles = SIM_REVERT_COOLDOWN_MAX_CY
   };
 }
 
+const SEL_BALANCE_OF = functionSelector("balanceOf(address)");
+
+/**
+ * The realised-reward probe of an Euler plan (W67 KEEPERS-A-2 form, read by the signer at the receipt block and the
+ * block before): balanceOf(liquidator sub-account) of the route's `profitToken`, the token the unwind leaves the
+ * surplus in, valued in native wei. The chain's wrapped native token counts 1:1; any other token needs
+ * `profitTokenDecimals` (an integer in [0, 36]) and `profitTokenPriceUsd` (a decimal string) and the chain's native
+ * price: wei = delta x priceMicro x 1e18 / (10^decimals x nativeUsdMicro). Required: a route without one is refused
+ * (NO_REALIZED_PROBE), so every mined Euler batch that delivered less than its gas is charged to the breaker as
+ * SUCCESS_NET_LOSS. A probe that names the wrong token reads 0 and charges the whole gas: it fails toward the breaker.
+ */
+export function eulerRealizedProbe(route, { chainId, liquidator, nativeUsdMicro }) {
+  const token = route?.profitToken;
+  if (absent(token)) throw new LiveSignerError("NO_REALIZED_PROBE", "the Euler route needs profitToken (the token its unwind leaves the surplus in)");
+  if (!isValidAddress(token)) throw new LiveSignerError("ROUTES_INVALID", "route profitToken must be a valid non-zero address");
+  const data = `${SEL_BALANCE_OF}${lc(liquidator).replace(/^0x/, "").padStart(64, "0")}`;
+  if (isWrappedNativeToken(chainId, token)) return { to: lc(token), data, scaleNum: 1n, scaleDen: 1n };
+  if (!strictInt(route.profitTokenDecimals, 0, 36)) throw new LiveSignerError("ROUTES_INVALID", "route profitTokenDecimals must be an integer in [0, 36]");
+  if (typeof route.profitTokenPriceUsd !== "string") throw new LiveSignerError("ROUTES_INVALID", "route profitTokenPriceUsd must be a decimal string");
+  const priceMicro = parseDecimalToScaled("profitTokenPriceUsd", route.profitTokenPriceUsd, 6);
+  if (typeof priceMicro !== "bigint" || priceMicro <= 0n) throw new LiveSignerError("ROUTES_INVALID", "route profitTokenPriceUsd must be > 0");
+  if (typeof nativeUsdMicro !== "bigint" || nativeUsdMicro <= 0n) throw new LiveSignerError("NO_NATIVE_PRICE", "the realized probe needs this chain's native USD price");
+  return { to: lc(token), data, scaleNum: priceMicro * 10n ** 18n, scaleDen: 10n ** BigInt(route.profitTokenDecimals) * nativeUsdMicro };
+}
+
 const collateralVaultsOf = (plan) => [...new Set((plan.steps ?? []).filter((s) => s?.op === "Vault.liquidate").map((s) => lc(s.collateral)))];
 
 export const EULER_READS_IN_FLIGHT = 8;
@@ -335,7 +397,7 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
   const plans = [];
   const skipped = [];
   const fail = (id, err) => skipped.push({ id, reason: `${err?.code || "PLAN_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });
-  const chainRefusal = armedChainRefusal(chainId);
+  const chainRefusal = eulerChainRefusal(chainId);
   const netOf = (p) => (typeof p.expectedNetUsdMicro === "bigint" ? p.expectedNetUsdMicro : 0n);
   // 1. everything that needs no RPC, best expected net first (a stable sort: equal nets keep the scanner's order)
   const ready = [];
@@ -371,7 +433,8 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
       const listed = new Set((Array.isArray(route.collaterals) ? route.collaterals : []).map(lc));
       if (collaterals.some((c) => !listed.has(c))) throw new LiveSignerError("COLLATERAL_NOT_LISTED", "a collateral leg is not in this route's collaterals");
       if (!absent(route.minYieldBps) && !strictInt(route.minYieldBps, 1, 10_000)) throw new LiveSignerError("ROUTES_INVALID", "minYieldBps must be an integer in (0, 10000]");
-      ready.push({ p, id, coolKey, route, liquidator, collaterals, expectedProfitWei, minYieldBps: BigInt(route.minYieldBps ?? 9_950) });
+      const realizedProbe = eulerRealizedProbe(route, { chainId, liquidator, nativeUsdMicro: chainNativeUsd });
+      ready.push({ p, id, coolKey, route, liquidator, collaterals, expectedProfitWei, realizedProbe, minYieldBps: BigInt(route.minYieldBps ?? 9_950) });
     } catch (err) {
       fail(id, err);
     }
@@ -405,7 +468,10 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
           ...mine.map(({ leg: l }) => ({ targetContract: p.vault, onBehalfOfAccount: liquidator, value: 0n, data: encodeEvkLiquidate({ violator: p.violator, collateral: l.collateral, repayAssets: l.maxRepay, minYieldBalance: l.minYield }) })),
           ...buildEulerUnwindItems(r.route.items, ctx),
         ];
-        plans.push({ id: r.id, source: "euler_evc", chainId, kind: "EOA", to: lc(evc), data: encodeEvcBatch(items, { evcAddress: evc }), value: 0n, expectedProfitWei: r.expectedProfitWei });
+        plans.push({
+          id: r.id, source: "euler_evc", chainId, kind: "EOA", to: lc(evc), data: encodeEvcBatch(items, { evcAddress: evc }), value: 0n,
+          expectedProfitWei: r.expectedProfitWei, realizedProbe: r.realizedProbe,
+        });
         cooldownKeys.set(r.id, r.coolKey);
       } catch (err) {
         fail(r.id, err);

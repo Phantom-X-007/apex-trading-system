@@ -163,7 +163,7 @@ const NO_FEE_MODEL = [81457, 59144, 777_777]; // Blast, Linea, an unknown id: th
 const unwindTo = (token) => [{ kind: "uniV3ExactInputSingle", router: addr(0x20), tokenIn: addr(0x30), tokenOut: token, fee: 500, recipient: "$EXECUTOR" }];
 const morphoRoute = (chainId, over = {}) => ({ chainId, loanToken: USDC, profitTokenDecimals: 6, profitTokenPriceUsd: "1", minProfit: "1000", unwind: unwindTo(USDC), ...over });
 const eulerRoute = (chainId, over = {}) => ({
-  chainId, minYieldBps: 9_950, collaterals: [COLL],
+  chainId, minYieldBps: 9_950, collaterals: [COLL], profitToken: "0x0000000000000000000000000000000000000010", profitTokenDecimals: 6, profitTokenPriceUsd: "1",
   items: [{ kind: "verifyDebtMax", verifier: addr(0x5f), vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR", amountMax: "0" }], ...over,
 });
 const readyMorpho = (over = {}) => ({
@@ -211,7 +211,7 @@ async function withArmed({ chainId = 1, morpho = null, euler = null, env: extra 
     const seq = chainId === 1 ? {} : { [`HIDDEN_EDGES_SUBMIT_MODE_${chainId}`]: "sequencer", [`HIDDEN_EDGES_SEQUENCER_URLS_${chainId}`]: SEQUENCER_URL };
     const env = {
       ...armedEnv("HIDDEN_EDGES", { keyFile, chainId, executor: EXECUTOR, extra: seq }),
-      HIDDEN_EDGES_NATIVE_USD: "3000", MORPHO_CHAIN_ID: String(chainId), EULER_CHAIN_ID: String(chainId), EULER_ENABLED: euler ? "1" : "0",
+      HIDDEN_EDGES_NATIVE_USD: "3000", [`HIDDEN_EDGES_NATIVE_USD_${chainId}`]: "3000", MORPHO_CHAIN_ID: String(chainId), EULER_CHAIN_ID: String(chainId), EULER_ENABLED: euler ? "1" : "0",
       ...(LP.TWELVE_SECOND_CHAIN_IDS.includes(chainId) ? {} : { MORPHO_BLOCK_TIME_MS: "2000" }),
       ...(morpho ? { HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [SAMPLE_MARKET]: morpho }) } : {}),
       ...(euler ? { HIDDEN_EDGES_EULER_ROUTES_JSON: JSON.stringify({ [VAULT]: euler }), EULER_EVC: EVC, EULER_LIQUIDATOR_OWNER: mock.signer.address } : {}),
@@ -605,7 +605,7 @@ describe("W68 latency: bounded-parallel reads, delta discovery, sign before book
     const liquidator = LP.evcSubAccount(signer.address, 255);
     const vault = addr(0xee);
     const cols = [addr(0xa1), addr(0xa2)];
-    const route = { chainId: 1, minYieldBps: 9_950, collaterals: cols, items: [{ kind: "verifyDebtMax", verifier: addr(0x5f), vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR", amountMax: "0" }] };
+    const route = { chainId: 1, minYieldBps: 9_950, collaterals: cols, profitToken: "0x0000000000000000000000000000000000000010", profitTokenDecimals: 6, profitTokenPriceUsd: "1", items: [{ kind: "verifyDebtMax", verifier: addr(0x5f), vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR", amountMax: "0" }] };
     const eulerPlans = [1, 2, 3].map((i) => ({
       kind: "EULER_EVC_BATCH_PLAN", wouldExecute: true, opportunityId: `e${i}`, vault, violator: addr(0x70 + i), liquidatorSubAccount: liquidator,
       expectedNetUsdMicro: 60_000_000n, steps: cols.map((collateral) => ({ op: "Vault.liquidate", collateral })),

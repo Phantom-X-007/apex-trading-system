@@ -124,12 +124,23 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   `liveExecution.planSkips` with `L2_L1_DATA_FEE_UNACCOUNTED`, and `liveExecution.scanOnlyChains`, the start line and a
   `LIVE_CHAIN_SCAN_ONLY` event name the chain. No env var, route or plan field adds a chain. An Euler plan whose batch
   simulation reverts in the signer sits out `min(2^n, 64)` cycles after its n-th revert in a row.
+- **Morpho everywhere, Euler on L1-fee-free chains only (W68 round 5):** Morpho V3 plans carry an on-chain `minProfit` and
+  run on every chain above. An Euler `EVC.batch` has no on-chain profit floor (`verifyDebtMax` only proves the debt is
+  repaid) and its expected profit is the scanner's static estimate, so Euler plans are armed only where `l1FeeModelOf` is
+  `L1` (`1`, `999`, `43114`, `11155111`) and refused on every rollup with `EULER_ROLLUP_NO_PROFIT_FLOOR`. Every Euler route
+  must name its `profitToken` (the token the unwind leaves the surplus in): the plan carries a realized-reward probe
+  (`balanceOf(liquidator sub-account)` at the mined block and the block before), so a batch that lands but delivers less
+  than its gas is charged to the breaker as `SUCCESS_NET_LOSS`.
+- **Minimum net profit per chain:** the signer's `minNetProfitWei` (default 1 wei) is lifted on every armed execution chain
+  to the highest of `MORPHO_MIN_NET_PROFIT_USD` / `EULER_MIN_NET_PROFIT_USD` of the engines on that chain, at that chain's
+  own native price; a higher `HIDDEN_EDGES_MIN_NET_PROFIT_WEI_<id>` still wins. A chain with no price refuses the armed start.
 - **What the owner configures per armed chain** (no address is defaulted or invented): `HIDDEN_EDGES_LIVE_CHAIN_IDS`,
   `HIDDEN_EDGES_LIVE_RPC_URLS_<id>`, a private sequencer endpoint `HIDDEN_EDGES_SEQUENCER_URLS_<id>` (every chain but 1),
   `MORPHO_BLUE` / `EULER_EVC` / `EULER_VAULTS` of that chain, this bot's V3 executor `HIDDEN_EDGES_EXECUTOR_V3_ADDRESS_<id>`,
   route tables whose `chainId` is that chain, and `MORPHO_BLOCK_TIME_MS` (required to arm Morpho on any chain but 1 /
-  11155111: the discovery window, its reorg overlap and the alert horizon are counted in blocks). With more than one armed
-  chain the global `HIDDEN_EDGES_NATIVE_USD` is ignored and each chain needs `HIDDEN_EDGES_NATIVE_USD_<id>`.
+  11155111: the discovery window, its reorg overlap and the alert horizon are counted in blocks). Each chain's native price
+  is `HIDDEN_EDGES_NATIVE_USD_<id>`; the un-suffixed `HIDDEN_EDGES_NATIVE_USD` prices only a session whose armed chains and
+  enabled scan chains (`MORPHO_CHAIN_ID`, `EULER_CHAIN_ID`, `FIREPIT_CHAIN_ID`) are one chain, and never any other chain.
   `profitTokenIsNative` holds only for the chain's own wrapped native token (`WRAPPED_NATIVE_BY_CHAIN`; Base / OP
   `0x4200…0006`, Arbitrum WETH; the testnets are not listed, so the flag is refused there). Gas caps on rollups are the
   signer's defaults (2 gwei base-fee cap, 0.5 gwei priority, 8 M gas, 0.01 ETH per transaction including the L1 fee):
@@ -137,7 +148,10 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
 - **Discovery on fast chains:** the reorg overlap keeps Ethereum's 12.8 min as time (64 blocks at 12 s, 384 at 2 s, 3,072
   at 250 ms) and the alert horizon defaults to one day of blocks. The discovery window stays capped at 10,000 blocks per
   eth_getLogs (about 5.6 h on Base / OP, about 42 min at Arbitrum's 250 ms), so on a rollup use the durable borrower index
-  (`HIDDEN_EDGES_MORPHO_INDEX_*`) for full coverage.
+  (`HIDDEN_EDGES_MORPHO_INDEX_*`) for full coverage. The per-cycle eth_getLogs budget scales with the overlap at the
+  provider's accepted span (`ceil(overlap / span) + 8`, at least 16, at most 128), and the new blocks at the tip are read
+  every cycle even when the overlap re-read cannot finish (that cycle reports `DISCOVERY_BEHIND`, never complete). The
+  borrower index's reorg re-read keeps its 144 s as time (12 blocks at 12 s, 72 at 2 s, 500 at 250 ms).
 - **Before a plan reaches the signer:** a Morpho route is refused unless its `chainId` is the scan chain's integer id and its
   `loanToken` is the market's own. The loan token and its decimals come from the scanner's on-chain read and are what is
   bound: a route's `profitTokenDecimals` may only agree with them, and `profitTokenIsNative` is honoured only when that loan

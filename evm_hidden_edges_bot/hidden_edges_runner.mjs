@@ -35,9 +35,10 @@ import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const HIDDEN_EDGES_SOAK_METRICS = new SoakMetrics();
 import {
-  SCAN_ONLY_REASON, TWELVE_SECOND_CHAIN_IDS, armedChainRefusal, buildEulerEvcPlans, createSimRevertCooldown, buildMorphoPreLiqPlans, hiddenEdgesLiveSpec,
-  isArmedExecutionChain, loadHiddenEdgesRoutes, nativeUsdResolver,
+  SCAN_ONLY_REASON, TWELVE_SECOND_CHAIN_IDS, armedChainRefusal, buildEulerEvcPlans, createSimRevertCooldown, buildMorphoPreLiqPlans, eulerChainRefusal,
+  hiddenEdgesLiveSpec, isArmedExecutionChain, loadHiddenEdgesRoutes, nativeUsdResolver,
 } from "./hidden_edges_live_plans.mjs";
+import { usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
 import { createMorphoScanState, morphoConfigFromEnv, scanMorpho } from "./morpho_preliq_watcher.mjs";
 import {
   EVC_MIN_SUB_ACCOUNT_ID, EVC_MAX_SUB_ACCOUNT_ID, deriveEvcSubAccount, eulerConfigFromEnv, scanEuler,
@@ -1744,7 +1745,31 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
   if (armedChainIds.includes(morphoChain) && isArmedExecutionChain(morphoChain) && !TWELVE_SECOND_CHAIN_IDS.includes(morphoChain) && String(env.MORPHO_BLOCK_TIME_MS ?? "").trim() === "") {
     throw new LiveSignerError("CONFIG_INVALID", `MORPHO_BLOCK_TIME_MS must be set for Morpho chain ${morphoChain} (the 12000 default is Ethereum's)`);
   }
-  const nativeUsdFor = nativeUsdResolver(env, armedChainIds);
+  // W68 review round 5 (P1-1): prices are resolved over every chain this session touches, armed AND scanned, so the
+  // un-suffixed HIDDEN_EDGES_NATIVE_USD can price only a session that is one chain end to end.
+  const scanChainIds = [cfg.morpho, cfg.euler, cfg.firepit].filter((c) => c?.enabled).map((c) => c.chainId);
+  const nativeUsdFor = nativeUsdResolver(env, [...armedChainIds, ...scanChainIds]);
+  // W68 review round 5 (P1-2b): the scan hurdles (MORPHO_ / EULER_MIN_NET_PROFIT_USD) judge scanner estimates; the
+  // signer judges the live probed profit after gas, L1 data fee and bid against minNetProfitWei (default 1 wei). Lift
+  // it on every armed chain to the highest USD floor of the engines that plan on that chain (both engines' floors
+  // where none does), at that chain's own native price. A higher <P>_MIN_NET_PROFIT_WEI_<id> still wins; it is never
+  // lowered. A floor that is not positive, or an execution chain with no native price to convert it, refuses the armed
+  // start (a scan-only chain sends nothing and needs no floor).
+  const floorOf = (c) => c?.optimizer?.minNetProfitUsdMicro;
+  const engineFloors = [cfg.morpho, cfg.euler].filter((c) => c?.enabled).map((c) => [c.chainId, floorOf(c)]);
+  const allFloors = [floorOf(cfg.morpho), floorOf(cfg.euler)];
+  for (const c of armedConfig.chains.values()) {
+    if (armedChainRefusal(c.chainId) !== null) continue; // scan-only: nothing on it ever reaches the signer
+    const own = engineFloors.filter(([cid]) => cid === c.chainId).map(([, f]) => f);
+    const floors = own.length ? own : allFloors;
+    if (floors.some((f) => typeof f !== "bigint" || f <= 0n)) throw new LiveSignerError("CONFIG_INVALID", "MORPHO_MIN_NET_PROFIT_USD and EULER_MIN_NET_PROFIT_USD must be greater than 0");
+    const usdFloor = floors.reduce((a, b) => (a > b ? a : b));
+    const floorWei = usdMicroToWei(usdFloor, nativeUsdFor(c.chainId));
+    if (typeof floorWei !== "bigint" || floorWei <= 0n) {
+      throw new LiveSignerError("CONFIG_INVALID", `chain ${c.chainId}: the USD profit floor cannot be converted to wei; set HIDDEN_EDGES_NATIVE_USD_${c.chainId} (HIDDEN_EDGES_NATIVE_USD only prices a session whose armed and scanned chains are one chain)`);
+    }
+    if (typeof c.minNetProfitWei !== "bigint" || floorWei > c.minNetProfitWei) c.minNetProfitWei = floorWei;
+  }
   const bridge = {
     check: () => {
       const b = breaker.status();
@@ -1815,7 +1840,7 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
       const forward = [];
       const refused = [];
       for (const plan of [...m.plans, ...e.plans]) {
-        const reason = armedChainRefusal(plan.chainId);
+        const reason = plan.source === "euler_evc" ? eulerChainRefusal(plan.chainId) : armedChainRefusal(plan.chainId);
         if (reason) refused.push({ id: plan.id, reason });
         else forward.push(plan);
       }

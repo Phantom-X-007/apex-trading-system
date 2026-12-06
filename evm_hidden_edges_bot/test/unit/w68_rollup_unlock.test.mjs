@@ -34,7 +34,7 @@ const ARBITRUM = 42161;
 const unwindTo = (token) => [{ kind: "uniV3ExactInputSingle", router: addr(0x20), tokenIn: addr(0x30), tokenOut: token, fee: 500, recipient: "$EXECUTOR" }];
 const morphoRoute = (chainId, over = {}) => ({ chainId, loanToken: USDC, profitTokenDecimals: 6, profitTokenPriceUsd: "1", minProfit: "1000", unwind: unwindTo(USDC), ...over });
 const eulerRoute = (chainId) => ({
-  chainId, minYieldBps: 9_950, collaterals: [COLL],
+  chainId, minYieldBps: 9_950, collaterals: [COLL], profitToken: "0x0000000000000000000000000000000000000010", profitTokenDecimals: 6, profitTokenPriceUsd: "1",
   items: [{ kind: "verifyDebtMax", verifier: addr(0x5f), vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR", amountMax: "0" }],
 });
 const readyMorpho = (over = {}) => ({
@@ -63,7 +63,7 @@ async function withArmed({ chainId, morpho = null, euler = null, env: extra = {}
     const keyFile = writeKeyFile(dir);
     const env = {
       ...armedEnv("HIDDEN_EDGES", { keyFile, chainId, executor: EXECUTOR, extra: { [`HIDDEN_EDGES_SUBMIT_MODE_${chainId}`]: "sequencer", [`HIDDEN_EDGES_SEQUENCER_URLS_${chainId}`]: SEQUENCER_URL } }),
-      HIDDEN_EDGES_NATIVE_USD: "3000", MORPHO_CHAIN_ID: String(chainId), EULER_CHAIN_ID: String(chainId), EULER_ENABLED: euler ? "1" : "0", MORPHO_BLOCK_TIME_MS: "2000",
+      HIDDEN_EDGES_NATIVE_USD: "3000", [`HIDDEN_EDGES_NATIVE_USD_${chainId}`]: "3000", MORPHO_CHAIN_ID: String(chainId), EULER_CHAIN_ID: String(chainId), EULER_ENABLED: euler ? "1" : "0", MORPHO_BLOCK_TIME_MS: "2000",
       ...(morpho ? { HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [MARKET]: morpho }) } : {}),
       ...(euler ? { HIDDEN_EDGES_EULER_ROUTES_JSON: JSON.stringify({ [VAULT]: euler }), EULER_EVC: EVC, EULER_LIQUIDATOR_OWNER: mock.signer.address } : {}),
       ...extra,
@@ -157,20 +157,14 @@ describe("W68 rollup unlock: healthy rollup plans reach the signer once and broa
     });
   });
 
-  it("Arbitrum (42161) Euler: one EVC batch to the signer, no oracle read (fee inside gas), one sequencer send", async () => {
+  it("Arbitrum (42161) Euler: refused before any read (W68 round 5: an EVC.batch has no on-chain profit floor; Euler is L1-fee-free chains only)", async () => {
     await withArmed({ chainId: ARBITRUM, euler: eulerRoute(ARBITRUM), onCall: checkLiquidationOk }, async ({ live, mock, calls, liquidator }) => {
       assert.deepEqual(live.scanOnlyChains, []);
       const res = await live.execute({ morpho: { plans: [] }, euler: { plans: [readyEuler(liquidator)] }, nowMs: NOW });
-      assert.equal(res.planned, 1);
-      assert.equal(res.results.length, 1);
-      assert.equal(res.broadcast, 1, JSON.stringify(res.results));
-      assert.deepEqual(res.planSkips, []);
-      assert.ok(calls.includes(VAULT), "checkLiquidation was read");
-      assert.deepEqual(mock.state.l1FeeLog, [], "Arbitrum's parent-chain fee is inside gas: no GasPriceOracle read");
-      assert.equal("l1FeeWei" in res.results[0], false);
-      assert.equal(mock.state.sequencerLog.length, 1);
-      assert.equal(String(mock.state.sequencerLog[0].tx.to).toLowerCase(), EVC);
-      assert.equal(mock.state.sequencerLog[0].tx.chainId, BigInt(ARBITRUM));
+      assert.equal(res.planned, 0);
+      assert.deepEqual(codes(res.planSkips), [LP.EULER_ROLLUP_REASON]);
+      assert.equal(calls.length, 0, "no checkLiquidation read");
+      assert.equal(mock.state.sequencerLog.length, 0);
     });
   });
 
@@ -219,8 +213,8 @@ describe("W68 rollup unlock: chain-specific pricing and block-time assumptions",
     const signer = SG.createSigner(`0x${"5a".repeat(32)}`);
     let reads = 0;
     const e = await LP.buildEulerEvcPlans({
-      eulerPlans: [readyEuler(LP.evcSubAccount(signer.address, 255))], routes: new Map([[VAULT, eulerRoute(ARBITRUM)]]), evc: EVC, chainId: ARBITRUM,
-      signerAddress: signer.address, liquidatorSubAccountId: 255, nowMs: NOW, nativeUsdMicro: LP.nativeUsdResolver({ HIDDEN_EDGES_NATIVE_USD: "3000" }, [BASE, ARBITRUM]),
+      eulerPlans: [readyEuler(LP.evcSubAccount(signer.address, 255))], routes: new Map([[VAULT, eulerRoute(999)]]), evc: EVC, chainId: 999,
+      signerAddress: signer.address, liquidatorSubAccountId: 255, nowMs: NOW, nativeUsdMicro: LP.nativeUsdResolver({ HIDDEN_EDGES_NATIVE_USD: "3000" }, [BASE, 999]),
       ethCall: async () => (reads += 1, `0x${w64(1_000n)}${w64(10_000n)}`),
     });
     assert.deepEqual(codes(e.skipped), ["NO_NATIVE_PRICE"]);

@@ -30,7 +30,7 @@ import {
   splitList, parseFlag01, rawToUsdMicro, toQuantity, mapLimit, quantityToBig,
 } from "./rpc_and_safety.mjs";
 import path from "node:path";
-import { borrowersForMarket, isRangeLimitError, runBorrowerIndexer, DEFAULT_MAX_BORROWERS_PER_MARKET, DEFAULT_MAX_CHUNKS_PER_MARKET } from "./morpho_borrower_indexer.mjs";
+import { borrowersForMarket, isRangeLimitError, reorgLookbackBlocksFor, runBorrowerIndexer, DEFAULT_MAX_BORROWERS_PER_MARKET, DEFAULT_MAX_CHUNKS_PER_MARKET } from "./morpho_borrower_indexer.mjs";
 import {
   loanRawToWei, morphoBlueLiquidationIncentiveFactorWad, normalizeFlashSources, planFlashloanLiquidationGlobal, profitSharePriorityFee,
 } from "./flashloan_optimal_sizer.mjs";
@@ -859,6 +859,7 @@ export async function advanceMorphoBorrowerIndex({ cfg, rpc, headNumber, marketI
     const run = await runBorrowerIndexer({
       rpc, file: ic.path, chainId: cfg.chainId, morpho: cfg.morpho, markets, headBlock: headNumber, verifyChainId: true,
       pruneZeroBorrowShares: report.pruneRan, maxChunksPerMarket: ic.maxChunksPerMarket, maxBorrowersPerMarket: ic.maxBorrowersPerMarket,
+      reorgLookbackBlocks: reorgLookbackBlocksFor(cfg.blockTimeMs ?? 12_000n),
     });
     for (const { marketId } of markets) {
       const r = run.markets[marketId];
@@ -964,8 +965,27 @@ export function morphoDiscoveryOverlapBlocks(blockTimeMs = 12_000n) {
   const n = (MORPHO_DISCOVERY_OVERLAP_BLOCKS * 12_000n + bt - 1n) / bt;
   return n < MORPHO_DISCOVERY_OVERLAP_BLOCKS ? MORPHO_DISCOVERY_OVERLAP_BLOCKS : n > BigInt(MORPHO_DISCOVERY_MAX_BLOCKS) ? BigInt(MORPHO_DISCOVERY_MAX_BLOCKS) : n;
 }
-/** eth_getLogs per market per cycle, refused range probes included. */
+/** eth_getLogs per market per cycle, refused range probes included (the floor of the scaled budget below). */
 export const MORPHO_DISCOVERY_MAX_REQUESTS = 16;
+/** The absolute bound of the scaled per-market, per-cycle eth_getLogs budget (morphoDiscoveryRequestBudget). */
+export const MORPHO_DISCOVERY_MAX_REQUESTS_BOUND = 128;
+/**
+ * W68 review round 5 (P1-3): the per-market, per-cycle eth_getLogs budget at the provider's demonstrated span `chunk`.
+ * The reorg overlap is re-read every cycle, so the budget covers ceil(overlap / chunk) reads plus half the base budget
+ * of headroom for the new blocks, the backfill and the occasional refused probe; never below MORPHO_DISCOVERY_MAX_REQUESTS
+ * (12 s and 2 s chains at any span of at least 8 / 48 blocks keep exactly 16) and never above
+ * MORPHO_DISCOVERY_MAX_REQUESTS_BOUND. 250 ms (overlap 3,072) behind a 100-block provider cap (span 78): 48.
+ */
+export function morphoDiscoveryRequestBudget(overlapBlocks, chunk) {
+  const o = BigInt(overlapBlocks);
+  const c = BigInt(chunk);
+  if (o < 1n || c < 1n) throw new SafetyError("INVALID_INPUT", "overlapBlocks and chunk must be >= 1");
+  const need = (o + c - 1n) / c + BigInt(MORPHO_DISCOVERY_MAX_REQUESTS / 2);
+  const bound = BigInt(MORPHO_DISCOVERY_MAX_REQUESTS_BOUND);
+  return Number(need < BigInt(MORPHO_DISCOVERY_MAX_REQUESTS) ? BigInt(MORPHO_DISCOVERY_MAX_REQUESTS) : need > bound ? bound : need);
+}
+/** Requests the overlap re-read leaves for the new blocks at the tip (at most this many; see the tail below). */
+export const MORPHO_DISCOVERY_TIP_RESERVE = 2;
 /** Accepted reads after which a remembered refused span is forgotten and the chunk may probe above it again. */
 export const MORPHO_DISCOVERY_CEILING_FORGET_READS = 16;
 /** Consecutive DISCOVERY_HEAD_LAGGING cycles after which the stored range is dropped and the window read afresh. */
@@ -993,7 +1013,14 @@ export const MORPHO_DISCOVERY_LAG_RESET_CYCLES = 64;
  *             block (a lagging endpoint, after the window moved past what this head can see) reads nothing, keeps
  *             the stored range as it is and reports DISCOVERY_HEAD_LAGGING: the scan resumes when the head reaches it
  *             (after MORPHO_DISCOVERY_LAG_RESET_CYCLES such cycles in a row it starts over at the head it is given).
- *   bounds    at most MORPHO_DISCOVERY_MAX_REQUESTS requests per cycle; blocks below the window are dropped.
+ *   bounds    at most morphoDiscoveryRequestBudget(overlapBlocks, chunk) requests per cycle (16 unless the overlap
+ *             needs more reads at this span; never above MORPHO_DISCOVERY_MAX_REQUESTS_BOUND); blocks below the window
+ *             are dropped.
+ *   tip       the re-read of the stored tail [fin, previous hi] never starves the new blocks: when the next re-read
+ *             would leave fewer requests than the new blocks need (at most MORPHO_DISCOVERY_TIP_RESERVE), the re-read
+ *             stops there and the new blocks up to the head are read, so the tip is scanned every cycle. `fin` then
+ *             stays where the re-read stopped and the cycle reports DISCOVERY_BEHIND (never complete); the next cycle
+ *             resumes the re-read at `fin`.
  *
  * Invariant: when a cycle returns no error and no backlog, [lo, hi] is the whole window and the borrowers are exactly
  * those of a stateless scan of that window at this head, as long as no reorg replaces a block more than `overlapBlocks` below the
@@ -1031,13 +1058,16 @@ async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumbe
   let requests = 0;
   let halved = false;
   let error = null;
+  const chunk0 = st.chunk; // a cycle "had to halve" only when it ends below the span it started with
+  const budget = morphoDiscoveryRequestBudget(overlapBlocks, chunk0);
+  let rereadCut = false;
   /** Read one accepted chunk at the low (or, fromTop, the high) end of [from, to] and store it; returns its bounds. */
   const readChunk = async (from, to, fromTop) => {
     if (to > head) throw new SafetyError("DISCOVERY_HEAD_LAGGING", "a log window above this cycle's head is never asked");
     for (;;) {
       const span = to - from + 1n < st.chunk ? to - from + 1n : st.chunk;
       const [a, b] = fromTop ? [to - span + 1n, to] : [from, from + span - 1n];
-      if (requests >= MORPHO_DISCOVERY_MAX_REQUESTS) throw new SafetyError("DISCOVERY_BEHIND", "eth_getLogs request budget of this cycle is spent; the scan resumes next cycle");
+      if (requests >= budget) throw new SafetyError("DISCOVERY_BEHIND", "eth_getLogs request budget of this cycle is spent; the scan resumes next cycle");
       requests += 1;
       try {
         const fresh = await borrowSightings({ rpc, morpho, marketId, fromBlock: a, toBlock: b, strictBlocks: seen !== null });
@@ -1055,18 +1085,35 @@ async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumbe
         st.chunk = span / 2n;
         st.ceil = st.ceil !== null && st.ceil < span ? st.ceil : span;
         st.okRun = 0;
-        halved = true;
+        // a refused re-probe of a forgotten ceiling (the span grew this cycle, then fell back to where it began) is
+        // not a new limit: it never stops the backfill
+        if (st.chunk < chunk0) halved = true;
       }
     }
   };
   try {
+    const hiBefore = st.hi;
     for (let from = st.fin > start ? st.fin : start; from <= head;) {
+      if (!rereadCut && from <= hiBefore && head > hiBefore) {
+        // the tip first: stop the re-read where it would leave the new blocks without their requests
+        const tipNeed = (head - hiBefore + st.chunk - 1n) / st.chunk;
+        const reserve = tipNeed > BigInt(MORPHO_DISCOVERY_TIP_RESERVE) ? MORPHO_DISCOVERY_TIP_RESERVE : Number(tipNeed);
+        if (requests + 1 + reserve > budget) {
+          rereadCut = true;
+          from = hiBefore + 1n;
+          continue;
+        }
+      }
       const [, b] = await readChunk(from, head, false);
       if (b > st.hi) st.hi = b;
-      const settled = b + 1n < deep ? b + 1n : deep;
-      if (settled > st.fin) st.fin = settled;
+      if (!rereadCut) {
+        // `fin` moves only over a contiguous re-read: never past a stored block this cycle skipped
+        const settled = b + 1n < deep ? b + 1n : deep;
+        if (settled > st.fin) st.fin = settled;
+      }
       from = b + 1n;
     }
+    if (rereadCut) throw new SafetyError("DISCOVERY_BEHIND", `the reorg-overlap re-read stopped at block ${st.fin} to scan the tip; it resumes next cycle`);
     if (st.hi > head) {
       // this head is behind the last scan (a lagging endpoint): the answer is this head's window, nothing above it
       for (const blk of st.byBlock.keys()) if (blk > head) st.byBlock.delete(blk);

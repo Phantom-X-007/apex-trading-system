@@ -282,7 +282,7 @@ const VAULT = addr(0xee);
 const COLL = addr(0xa1);
 const ETH_USD = 3_000_000_000n;
 const eulerRoute = (chainId) => ({
-  chainId, minYieldBps: 9_950, collaterals: [COLL],
+  chainId, minYieldBps: 9_950, collaterals: [COLL], profitToken: "0x0000000000000000000000000000000000000010", profitTokenDecimals: 6, profitTokenPriceUsd: "1",
   items: [{ kind: "verifyDebtMax", verifier: addr(0x5f), vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR", amountMax: "0" }],
 });
 const readyEuler = (liquidator, over = {}) => ({
