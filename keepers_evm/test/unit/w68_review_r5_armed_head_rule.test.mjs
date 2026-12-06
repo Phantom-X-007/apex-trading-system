@@ -507,7 +507,7 @@ test("r5 P2-4 repro attack_r5 #3: cold start [HONEST, FORK(+24 h, Date says now)
   assert.deepEqual([s2.block.number, s2.staleReason, s2.headEvidence.regressed], [21_000_000n, null, false]);
 });
 
-test("r5 P2-4: FUTURE_HEAD_ANCHOR - after an honest head is attested, a same-chain fork whose own Date agrees with its +24 h head is refused and withheld; the honest endpoint is never idled", async () => {
+test("r5 P2-4 (r6 rule): FUTURE_HEAD_ANCHOR - after an honest head is attested, a same-chain fork whose own Date agrees with its +24 h head (the PC clock correct) is refused and withheld; the honest endpoint is never idled", async () => {
   const net = forkNet({ forkDate: new Date((T + 86_400) * 1_000).toUTCString() });
   const health = new Map();
   let mono = 0;
@@ -517,7 +517,9 @@ test("r5 P2-4: FUTURE_HEAD_ANCHOR - after an honest head is attested, a same-cha
   await h.multicall3([{ target: POOL.address, allowFailure: true, callData: "0x12345678" }]);
   assert.equal(health.get(headEvidenceKey(1)).maxNumber, 21_000_000n, "the honest head is evidence");
   mono = 12_000;
-  wall = T + 86_400; // even a PC clock that agrees with the fork does not admit it
+  // review r6: a lone endpoint's own Date vouches for its head only while this PC's wall clock agrees (a PC clock as
+  // far off as the fork is a stated residual: w68_review_r6_anchor_and_head_ahead.test.mjs)
+  wall = T + 12;
   const f = await openScan(mk([FORK]), { expectedChainId: 1 });
   assert.equal(f.staleReason, "FUTURE_HEAD_ANCHOR");
   assert.ok(f.anchorLeadS > anchorFutureLeadS(30));

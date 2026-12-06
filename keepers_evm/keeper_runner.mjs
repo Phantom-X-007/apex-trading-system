@@ -886,6 +886,8 @@ export async function runKeeperCycle({
   let pgaAdvisorySummary = null;
   let ethUsdOracleSummary = null;
   let o1Latency = null;
+  // review r6 P1-2: chains whose cycle scan the monotonic anchor ALONE refused (chain id -> { reason, sinceMs, ... })
+  const anchorBlocked = {};
   let cascadeOverdrive = null;
   let cascadeRevertBudgetWei = null;
   let backrunOverdrive = null;
@@ -999,6 +1001,22 @@ export async function runKeeperCycle({
         readCycleOracle(ethScanP, config.ethUsdFeed, "CHAINLINK_L1", "NO_ETH_RPC"),
         readCycleOracle(baseScanP, config.baseEthUsdFeed, "CHAINLINK_BASE", "NO_BASE_RPC"),
       ]);
+    }
+    // review r6 P1-2: an anchor-only refusal is never silent (status headEvidence.anchorBlocked, unhealthy, frozen
+    // heartbeat_ms: see the status document below)
+    // (after the oracle reads: both scans have settled by now, nothing on the hot path waits for this)
+    for (const [cid, p] of [[ETH_L1_CHAIN_ID, ethScanP], [BASE_CHAIN_ID, baseScanP]]) {
+      const blocked = (await settledScan(p))?.anchorBlocked;
+      if (blocked && typeof blocked === "object") {
+        const sinceMs = Number.isFinite(blocked.sinceMs) ? blocked.sinceMs : Math.floor(now());
+        anchorBlocked[String(cid)] = {
+          reason: String(blocked.reason ?? "ANCHOR").slice(0, 48),
+          sinceMs,
+          sinceUtc: new Date(sinceMs).toISOString(),
+          leadS: Number.isFinite(blocked.leadS) ? Math.round(blocked.leadS * 1_000) / 1_000 : null,
+          ageS: Number.isFinite(blocked.ageS) ? Math.round(blocked.ageS * 1_000) / 1_000 : null,
+        };
+      }
     }
     // the block a scanner must be on for the price to apply (null: an operator's static override, not a read)
     const ethPriceBlockHash = ethOracle.ok && !staticPrice ? ethOracle.blockHash : null;
@@ -1354,9 +1372,19 @@ export async function runKeeperCycle({
       stats: typeof accelerator.stats === "function" ? accelerator.stats() : null,
     };
   }
+  // Review r6 P1-2: while the monotonic anchor ALONE refuses a chain's head, the keeper is not healthy and says so:
+  // headEvidence.anchorBlocked names the chain(s) and since when, `healthy` is false, and `heartbeat_ms` (the stamp
+  // deploy/fleet_supervisor's deadman reads first) stays at the moment the block began. Past the supervisor's
+  // heartbeatStaleMs the deadman stops and restarts the keeper; the anchor is process memory, so the restart clears
+  // it. A short block (under heartbeatStaleMs) restarts nothing.
+  const anchorBlockedChains = Object.keys(anchorBlocked);
+  const anchorBlockedSinceMs = anchorBlockedChains.length ? Math.min(...anchorBlockedChains.map((c) => anchorBlocked[c].sinceMs)) : null;
   const statusDoc = jsonSafe({
     schema: SCHEMA,
     mode: live ? "LIVE_ARMED_EOA_SIGNER" : "DRY_RUN_SIMULATION_ONLY",
+    healthy: anchorBlockedChains.length === 0,
+    ...(anchorBlockedChains.length ? { unhealthyReasons: ["HEAD_ANCHOR_BLOCKED"], heartbeat_ms: anchorBlockedSinceMs } : {}),
+    headEvidence: { anchorBlocked: anchorBlockedChains.length ? anchorBlocked : null },
     liveBroadcastCapable: live ? true : LIVE_BROADCAST_CAPABLE,
     liveArmedFlag: live ? true : config.liveArmed,
     zeroCollateralInvariant: true,
@@ -2160,7 +2188,9 @@ function sizeCascadeCandidate(source, c) {
  *   candidates = { aaveV3: [{ id, input, conflictKey?, livePlan?, pricedAtBlock? }], compoundV3: [...], skyClipper: [{ ..., gasUnits, clipper? }] }
  *   baseFeeWei (BigInt, required), revertBudgetRemainingWei? (BigInt), baseNonce? (relative offset; the signer owns
  *   real nonces), pricedAtBlock? (BigInt: the block of the source snapshot every candidate was priced at; a candidate's
- *   own pricedAtBlock wins), settings (keeperCascadeSettings).
+ *   own pricedAtBlock wins), settings (keeperCascadeSettings). A Sky Clipper candidate is priced at its own
+ *   `input.currentBlock` (review r6): every stated pricedAtBlock (candidate, livePlan, batch) must equal it, else the
+ *   candidate is rejected PRICED_AT_BLOCK_MISMATCH.
  *
  * Every signer plan carries the chain id (its livePlan's) and the block it was priced at (`pricedAtBlock`); a plan
  * without one is still planned but the armed boundary refuses it (SCAN_SIGNER_HEAD_UNBOUND, see signerHeadGate).
@@ -2228,8 +2258,22 @@ export function planKeeperCascadeOverdrive({
         rejected.push({ id, source, reason: "GAS_UNITS_OUT_OF_RANGE" });
         continue;
       }
+      // PR #731 review r6 P2-1: a Sky Clipper snipe is priced at its own `input.currentBlock` (a BigInt the planner
+      // requires): that IS the block of the plan, whatever the batch says. A stated pricedAtBlock (candidate, livePlan
+      // or batch) that disagrees with it is refused: never stamp a stale auction snapshot with a fresher batch block.
+      let ownPricedAt;
+      if (source === "skyClipper") {
+        ownPricedAt = c.input.currentBlock;
+        const stated = [["candidate", c.pricedAtBlock], ["livePlan", c.livePlan?.pricedAtBlock], ["batch", pricedAtBlock]]
+          .filter(([, b]) => b !== undefined && b !== null);
+        const off = stated.find(([, b]) => b !== ownPricedAt);
+        if (off) {
+          rejected.push({ id, source, reason: "PRICED_AT_BLOCK_MISMATCH", detail: `${off[0]} pricedAtBlock ${String(off[1]).slice(0, 24)} != input.currentBlock ${ownPricedAt}` });
+          continue;
+        }
+      }
       const conflictKey = typeof c.conflictKey === "string" && c.conflictKey ? c.conflictKey : sized.defaultConflictKey ?? id;
-      byId.set(id, { source, candidate: c, sized });
+      byId.set(id, { source, candidate: c, sized, ownPricedAt });
       packable.push({ id, netProfitWei: sized.netProfitWei, gasUnits: sized.gasUnits, conflictKey: conflictKey.slice(0, 128) });
     }
   }
@@ -2246,7 +2290,7 @@ export function planKeeperCascadeOverdrive({
   const entries = [];
   const signerPlans = [];
   for (const e of batch.entries) {
-    const { source, candidate, sized } = byId.get(e.id);
+    const { source, candidate, sized, ownPricedAt } = byId.get(e.id);
     const bid = computeKeeperPriorityBid({
       netProfitWei: e.netProfitWei,
       gasUnits: e.gasUnits,
@@ -2279,8 +2323,9 @@ export function planKeeperCascadeOverdrive({
     const lp = candidate.livePlan;
     const prior = typeof lp.expectedProfitWei === "bigint" ? lp.expectedProfitWei : null;
     // the block whose state priced this candidate: its own (candidate or livePlan), else the source snapshot's (never
-    // the runner's scan: a cascade source does not read the cycle's scan); absent -> the armed boundary refuses it
-    const priced = [candidate.pricedAtBlock, lp.pricedAtBlock, pricedAtBlock].find(isBlockNumber);
+    // the runner's scan: a cascade source does not read the cycle's scan); absent -> the armed boundary refuses it.
+    // A Sky Clipper snipe's is always its input.currentBlock (checked against every stated one above).
+    const priced = isBlockNumber(ownPricedAt) ? ownPricedAt : [candidate.pricedAtBlock, lp.pricedAtBlock, pricedAtBlock].find(isBlockNumber);
     const { pricedAtBlock: _lpPriced, ...lpRest } = lp;
     signerPlans.push({
       ...lpRest,
@@ -3164,6 +3209,8 @@ export async function resolvePegKeeperLpTokens({ pools = [], pegKeepers = [], et
 
 /** A plan may reach the signer only while the signer's head is at most this many blocks past the block it was priced at. */
 export const SCAN_SIGNER_MAX_HEAD_DRIFT_BLOCKS = 3n;
+/** A plan may be priced at most this many blocks past the signer's head (the propagation race: its source saw the next block first). */
+export const SCAN_SIGNER_MAX_HEAD_LEAD_BLOCKS = 1n;
 
 /**
  * The cycle scan of one chain as the armed boundary reads it (see runKeeperCycle): undefined = no scan configured;
@@ -3227,7 +3274,7 @@ export async function readMaxSignerHead(probes, chainId) {
 
 /**
  * The ONE rule of the armed boundary (PR #731 review r5). A plan reaches the signer only if it carries its chain id and
- * the block it was priced at (`pricedAtBlock`, a BigInt) and `signerHead − pricedAtBlock ≤ SCAN_SIGNER_MAX_HEAD_DRIFT_BLOCKS`,
+ * the block it was priced at (`pricedAtBlock`, a BigInt) and `−1 ≤ signerHead − pricedAtBlock ≤ SCAN_SIGNER_MAX_HEAD_DRIFT_BLOCKS`,
  * where signerHead is the highest chain-verified head of the armed chain's read URLs (readHead). No plan kind is exempt
  * (keeper, cascade, backrun, multi-hop). In order, per plan:
  *   - SCAN_FAILED: this cycle's scan of the plan's chain failed or its head was refused (`scanHeads` entry { failed }
@@ -3236,6 +3283,8 @@ export async function readMaxSignerHead(probes, chainId) {
  *   - SCAN_SIGNER_TARGET_BLOCK_STALE: a stated `targetBlock` not after `pricedAtBlock`;
  *   - SCAN_SIGNER_HEAD_UNREADABLE: the signer head of a chain with a plan to forward could not be read: the WHOLE cycle
  *     is refused (fail closed);
+ *   - SCAN_SIGNER_HEAD_AHEAD: pricedAtBlock > signerHead + 1 (review r6: priced on a head no signer read URL has
+ *     reached: a forked / foreign scan URL, or lagging signer hosts on a non-expiring submit mode);
  *   - SCAN_SIGNER_HEAD_DRIFT: signerHead − pricedAtBlock > 3;
  *   - SCAN_SIGNER_TARGET_BLOCK_AHEAD / SCAN_SIGNER_TARGET_BLOCK_STALE: a stated `targetBlock` above signerHead + 1, or
  *     more than 3 blocks below it (bound like the source block).
@@ -3289,7 +3338,12 @@ export async function signerHeadGate({ plans = [], scanHeads = null, readHead })
     for (const p of pending) {
       const signerHead = heads.get(p.chainId);
       const max = SCAN_SIGNER_MAX_HEAD_DRIFT_BLOCKS;
-      if (signerHead - p.pricedAtBlock > max) {
+      if (p.pricedAtBlock > signerHead + SCAN_SIGNER_MAX_HEAD_LEAD_BLOCKS) {
+        // review r6 P1-1: priced AHEAD of every signer read URL (a forked / foreign scan URL, or signer hosts that lag
+        // the plan's source): the signer would simulate and sign against state older than the plan's. Only the
+        // one-block propagation race (the plan's source saw the next block first) is admitted.
+        refuse(p, "SCAN_SIGNER_HEAD_AHEAD", `chain ${p.chainId}: pricedAtBlock ${p.pricedAtBlock} is past signer head ${signerHead} + ${SCAN_SIGNER_MAX_HEAD_LEAD_BLOCKS}`, { signerHead });
+      } else if (signerHead - p.pricedAtBlock > max) {
         refuse(p, "SCAN_SIGNER_HEAD_DRIFT", `chain ${p.chainId}: signer head ${signerHead} is ${signerHead - p.pricedAtBlock} blocks past pricedAtBlock ${p.pricedAtBlock}`, { signerHead });
       } else if (typeof p.targetBlock === "bigint" && p.targetBlock > signerHead + 1n) {
         refuse(p, "SCAN_SIGNER_TARGET_BLOCK_AHEAD", `chain ${p.chainId}: targetBlock ${p.targetBlock} is past signer head ${signerHead} + 1`, { signerHead });
@@ -3311,19 +3365,47 @@ export async function signerHeadGate({ plans = [], scanHeads = null, readHead })
  * head is never one provider's word (a non-expiring submit mode such as a sequencer or a raw relay can land a
  * stale-priced transaction on the live tip). Returns the problems (empty: none).
  */
+function distinctRpcHosts(urls) {
+  const hosts = new Set();
+  for (const u of Array.isArray(urls) ? urls : []) {
+    try {
+      hosts.add(new URL(String(u)).hostname.toLowerCase());
+    } catch {
+      // an unparseable URL counts for no host (the signer's own preflight and the scan client refuse it anyway)
+    }
+  }
+  return hosts;
+}
+
 export function armedChainRpcHostProblems(armedConfig) {
   const problems = [];
   const chains = armedConfig?.chains instanceof Map ? [...armedConfig.chains.values()] : [];
   for (const c of chains) {
-    const hosts = new Set();
-    for (const u of Array.isArray(c?.readRpcUrls) ? c.readRpcUrls : []) {
-      try {
-        hosts.add(new URL(String(u)).hostname.toLowerCase());
-      } catch {
-        // an unparseable URL counts for no host (the signer's own preflight refuses it anyway)
-      }
-    }
+    const hosts = distinctRpcHosts(c?.readRpcUrls);
     if (hosts.size < 2) problems.push(`ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS: chain ${c?.chainId}: ${hosts.size} distinct read RPC host(s); set <PREFIX>_LIVE_RPC_URLS_${c?.chainId} to at least two providers`);
+  }
+  return problems;
+}
+
+/**
+ * Armed preflight (PR #731 review r6 P1-2c): every armed chain this runner SCANS (chain 1: KEEPER_ETH_RPC_URLS, chain
+ * 8453: KEEPER_BASE_RPC_URLS; `config` from loadRunnerConfig) needs scan URLs on at least two DISTINCT hosts, so a
+ * head the monotonic anchor doubts can be corroborated by a second provider (and one forked or lagging provider is
+ * never the only view). An armed chain without a scan list has no scan plane (its plans carry their own pricedAtBlock
+ * to the armed boundary). Returns the problems (empty: none).
+ */
+export function armedChainScanHostProblems(armedConfig, config) {
+  const problems = [];
+  const scanLists = new Map([
+    [Number(ETH_L1_CHAIN_ID), { urls: config?.ethRpcUrls, env: "KEEPER_ETH_RPC_URLS" }],
+    [Number(BASE_CHAIN_ID), { urls: config?.baseRpcUrls, env: "KEEPER_BASE_RPC_URLS" }],
+  ]);
+  const chains = armedConfig?.chains instanceof Map ? [...armedConfig.chains.values()] : [];
+  for (const c of chains) {
+    const scan = scanLists.get(Number(c?.chainId));
+    if (!scan || !Array.isArray(scan.urls) || scan.urls.length === 0) continue;
+    const hosts = distinctRpcHosts(scan.urls);
+    if (hosts.size < 2) problems.push(`ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS: chain ${c.chainId}: ${hosts.size} distinct scan RPC host(s); set ${scan.env} to at least two providers`);
   }
   return problems;
 }
@@ -3499,6 +3581,11 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       ...(cli.pollMs != null ? { pollMs: cli.pollMs } : {}),
       ...(cli.stateDir != null ? { stateDir: cli.stateDir } : {}),
     });
+    if (arming.armed) {
+      // every armed chain this runner scans reads its scan head from at least two providers too (before any I/O)
+      const scanProblems = armedChainScanHostProblems(arming.config, config);
+      if (scanProblems.length) throw new LiveSignerError("LIVE_ARMED_REFUSED", `armed preflight failed: ${scanProblems.join("; ")}`);
+    }
   } catch (err) {
     stderr.write(`${redactUrl(`[keeper_runner] refused: ${errText(err, 240)}`)}\n`);
     return 2;

@@ -846,7 +846,8 @@ test("keepers_evm main() armed end to end: PegKeeperV2.update(beneficiary) SIMUL
   const dir = tempDir();
   const blockTs = 1_700_050_000n;
   const pool = "0x9999999999999999999999999999999999999991";
-  const mock = createMockEvm({ onCall: ({ to }) => (to === pool ? { result: `0x${word(50n * WAD)}` } : null) });
+  // review r6 P1-1: the signer's head is the scan's (0x1400100): a plan priced past signer head + 1 is refused
+  const mock = createMockEvm({ headNumber: 0x1400100n, onCall: ({ to }) => (to === pool ? { result: `0x${word(50n * WAD)}` } : null) });
   const stateDir = path.join(dir, "state", "keepers_evm");
   const keyFile = writeKeyFile(dir);
   // review r5: an armed chain reads its signer head from two providers on distinct hosts (main()'s preflight)

@@ -113,23 +113,41 @@ npm run watch:keepers
   anchor puts in the future is never chosen over one neither does. **Residuals:** a process with no evidence at all
   (fresh start, one answering URL, no `Date` header) is judged by the wall clock alone: a clock as slow as that URL lags
   admits it, and a fork 24 h ahead is attested once as a slow-clock head (round 4 behaviour). If a stale head was ever
-  admitted that way, a later honest head leads the anchor and is refused (`FUTURE_HEAD_ANCHOR`) until restart. The
+  admitted that way, a later honest head leads the anchor (see review r6 below for how that no longer wedges). The
   armed boundary below still holds the signer to the plan's block.
+- **The anchor never refuses alone (review r6):** the anchor's own history is not trusted over fresh evidence. A head
+  the anchor calls future is admitted when a second chain-verified host (distinct hostname: two keys on one provider
+  are one witness) agrees on its time within 30 s, neither future by its own `Date`, or when its own response `Date`
+  says it is current AND this PC's wall clock agrees; a head the anchor calls stale is admitted when its own `Date`
+  says it is current and the wall clock agrees. Either way the anchor is RESET to that head once it is attested. On a
+  warm scan the other hosts are asked only when the anchor objects (one extra round trip, that path only). A lone host
+  with no such evidence stays refused. A refusal by the anchor alone is never silent: the status file gets
+  `healthy: false`, `unhealthyReasons: ["HEAD_ANCHOR_BLOCKED"]`, `headEvidence.anchorBlocked` (chain -> reason,
+  `sinceMs`, lead / age) and `heartbeat_ms` frozen at the moment the block began, so `deploy/fleet_supervisor`'s
+  deadman restarts the keeper after `heartbeatStaleMs` (the anchor is process memory; the restart clears it).
+  **Residual:** a lone fork whose own `Date` and this PC's wall clock are both as far off as its head is admitted at
+  the scan (on one host it is indistinguishable from a VM pause of that length); its plans still meet the armed
+  boundary (`SCAN_SIGNER_HEAD_AHEAD` when its block number is past the signer head + 1).
 - **Armed boundary: ONE rule for every plan (review r5):** every plan forwarded to the signer (keeper, cascade, backrun,
   multi-hop) carries its chain id and the block it was priced at (`pricedAtBlock`, a BigInt: the keeper scan's head,
   or the cascade / backrun source snapshot's own block, `src.pricedAtBlock` / a candidate's `pricedAtBlock`), and is
-  forwarded only if `signerHead - pricedAtBlock <= 3`. `signerHead` is read each cycle that forwards a plan with
+  forwarded only if `-1 <= signerHead - pricedAtBlock <= 3`. `signerHead` is read each cycle that forwards a plan with
   `Multicall3.aggregate3([getChainId(), getBlockNumber(), ...])` on EVERY read URL of the armed chain in parallel; a URL
   on another chain id is refused and the highest chain-verified block wins. Refusals (per plan): `SCAN_FAILED` (this
   cycle's scan of the plan's chain threw or its head was refused: never read as "not scanned"),
-  `SCAN_SIGNER_HEAD_UNBOUND` (no chain id or no `pricedAtBlock`: no exemptions), `SCAN_SIGNER_HEAD_DRIFT`,
+  `SCAN_SIGNER_HEAD_UNBOUND` (no chain id or no `pricedAtBlock`: no exemptions), `SCAN_SIGNER_HEAD_AHEAD` (review r6:
+  priced past `signerHead + 1`, e.g. a forked scan URL or signer hosts lagging the plan's source; only the one-block
+  propagation race is admitted), `SCAN_SIGNER_HEAD_DRIFT`,
   `SCAN_SIGNER_TARGET_BLOCK_STALE` / `SCAN_SIGNER_TARGET_BLOCK_AHEAD` (a backrun's `auctionContext.targetBlock` must be
   after `pricedAtBlock`, at most `signerHead + 1` and at most 3 below it); no URL answering refuses the whole cycle
   (`SCAN_SIGNER_HEAD_UNREADABLE`). The session still reconciles.
 - **Two read providers per armed chain (review r5):** `main()` refuses an armed start (exit 2, before any I/O) unless
   every armed chain's `KEEPER_LIVE_RPC_URLS_<id>` (or the scan list it falls back to) names at least two DISTINCT hosts
   (`ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS`): non-expiring submit modes (sequencer, raw relay) can land a stale-priced
-  transaction on the live tip, so the signer head is never one provider's word. **Residual:** one load-balanced URL per
+  transaction on the live tip, so the signer head is never one provider's word. Review r6: every armed chain this
+  runner scans needs its SCAN list (`KEEPER_ETH_RPC_URLS` for chain 1, `KEEPER_BASE_RPC_URLS` for 8453) on two
+  distinct hosts as well (`ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS`), so a head the anchor doubts can be corroborated;
+  an armed chain with no scan list has no scan plane. **Residual:** one load-balanced URL per
   provider can still answer the head read from one replica and the signer's simulation from another; the highest head
   across providers bounds it.
 - **PegKeeper cooldown:** a pool whose `last_change` or `action_delay` cannot be read is skipped

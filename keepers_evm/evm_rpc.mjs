@@ -1004,7 +1004,7 @@ function isEndpointFault(err) {
  * read is pinned to the head's hash; a caller may name no other block. `eth_chainId` / `eth_blockNumber` /
  * `eth_getBlockByNumber("latest")` are answered from the verified head; `eth_gasPrice` cannot be pinned and is refused.
  */
-function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError = null, onStaleHead = null, attest = false, headEvidence = null, onAttested = null, onWithholdEvidence = null }) {
+function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError = null, onStaleHead = null, attest = false, headEvidence = null, onAttested = null, onWithholdEvidence = null, onAnchorVerdict = null }) {
   // set by openScan when the endpoint's `Date` or the monotonic anchor puts this head in the future: its attested
   // batches then never raise the chain's floor or anchor (a lying or forked endpoint cannot idle an honest one)
   let evidenceWithheld = false;
@@ -1068,6 +1068,12 @@ function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError =
      */
     ...(attest ? { attestHead: () => read(() => attestedMulticall([], {}, blockTag)) } : {}),
     reportStaleHead: () => onStaleHead?.(),
+    /**
+     * openScan's verdict: was this head refused by the monotonic anchor ALONE (`blocked`: { reason, leadS, ageS }) or
+     * not (null)? Returns the chain's record ({ ..., sinceMs, lastMs }: since when, by this client's wall clock), or
+     * null; undefined when no client keeps one.
+     */
+    reportAnchorVerdict: (blocked) => (onAnchorVerdict ? onAnchorVerdict(blocked) : undefined),
     /** This head never raises the chain's floor or anchor (see openScan); one-way. */
     withholdEvidence: () => {
       evidenceWithheld = true;
@@ -1135,6 +1141,12 @@ function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError =
  *     now`, decayed by `MONOTONIC_DRIFT_PER_S`): catches a stale head while this PC's wall clock is wrong, once one fresh
  *     head was attested.
  *   - FUTURE_HEAD_ANCHOR: the head leads the anchor (drifted toward newer heads) by more than `anchorFutureLeadS`.
+ *   Review r6: the anchor never refuses ALONE against contrary evidence. A head a second chain-verified host
+ *   corroborates, or whose own response `Date` says it is current with this PC's wall clock agreeing, is not
+ *   FUTURE_HEAD_ANCHOR; one its own current `Date` (wall clock agreeing) vouches for is not STALE_HEAD; the client
+ *   resets the anchor to that head once attested (`headEvidence.anchorFutureOverride` / `anchorStaleOverride`). A
+ *   head refused by the anchor alone is reported (`anchorBlocked`: reason, lead / age, `sinceMs`) so the caller can
+ *   surface it.
  *   - STALE_HEAD_HTTP_DATE / FUTURE_HEAD_HTTP_DATE: older than `maxHeadAgeS`, or more than `FUTURE_SKEW_S` ahead,
  *     against the `Date` header of the response that carried the head (per response; absent -> nothing).
  *   - STALE_BLOCK_TELEMETRY / FUTURE_BLOCK_TIMESTAMP: older than `maxHeadAgeS`, or more than `FUTURE_SKEW_S` ahead, on
@@ -1151,7 +1163,7 @@ export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS 
   const want = BigInt(expectedChainId);
   let scan;
   if (typeof rpc.beginScan === "function") {
-    scan = await rpc.beginScan({ expectedChainId: want });
+    scan = await rpc.beginScan({ expectedChainId: want, maxHeadAgeS });
   } else {
     const [, head] = await allInOrder([rpc.verifyChainId(want), rpc.eth_getBlockByNumber("latest", false)]);
     // a scan handed in as `rpc` keeps its own clock and head evidence (and its reads keep its pin and attestation: they
@@ -1162,6 +1174,8 @@ export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS 
       // and a head refused as future here never becomes evidence through the wrapped scan's attested batches
       onStaleHead: () => rpc.reportStaleHead?.(),
       onWithholdEvidence: () => rpc.withholdEvidence?.(),
+      // the anchor-blocked record belongs to the scan that opened the head (its own age limit): a wrapping scanner with
+      // another age limit never overwrites it
     });
   }
   if (requireBaseFee && typeof scan.block.baseFeePerGas !== "bigint") {
@@ -1185,11 +1199,17 @@ export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS 
   const httpDateAgeS = ev && Number.isFinite(ev.httpDateS) ? ev.httpDateS - ts : null;
   // The clocks independent of this PC's wall clock: the endpoint's own `Date` and the monotonic anchor. A head either
   // of them puts in the future never becomes evidence (never raises the chain's floor or anchor), whatever is reported.
+  // Review r6 P1-2: the anchor's own verdict stands only when nothing contradicts it: a head its own current `Date` or
+  // a second host corroborates is not "future" by the anchor (`anchorFutureOverride`), and a head its own current
+  // `Date` vouches for is not "stale" by it (`anchorStaleOverride`); the client then resets the anchor to that head.
   const httpDateFuture = httpDateAgeS !== null && httpDateAgeS < -FUTURE_SKEW_S;
-  const anchorFuture = anchorLeadS !== null && anchorLeadS > anchorFutureLeadS(maxAge);
+  const anchorFutureRaw = anchorLeadS !== null && anchorLeadS > anchorFutureLeadS(maxAge);
+  const anchorStaleRaw = anchorAgeS !== null && anchorAgeS > maxAge;
+  const anchorFuture = anchorFutureRaw && !ev?.anchorFutureOverride;
+  const anchorStale = anchorStaleRaw && !ev?.anchorStaleOverride;
   let staleReason = null;
   if (ev?.regressed === true) staleReason = "HEAD_REGRESSED";
-  else if (anchorAgeS !== null && anchorAgeS > maxAge) staleReason = "STALE_HEAD";
+  else if (anchorStale) staleReason = "STALE_HEAD";
   else if (anchorFuture) staleReason = "FUTURE_HEAD_ANCHOR";
   else if (httpDateAgeS !== null && httpDateAgeS > maxAge) staleReason = "STALE_HEAD_HTTP_DATE";
   else if (httpDateFuture) staleReason = "FUTURE_HEAD_HTTP_DATE";
@@ -1206,7 +1226,15 @@ export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS 
     await scan.attestHead().catch(() => {});
   }
   if (staleReason) scan.reportStaleHead?.(); // routing only: the next scan asks every endpoint for its head
-  return Object.assign(scan, { clockS, headAgeS, staleReason, anchorAgeS, anchorLeadS, httpDateAgeS });
+  // Refused by the anchor ALONE (neither the endpoint's `Date` nor the wall clock refuses this head): kept per chain,
+  // with since when, so a caller can surface it (keeper_runner: headEvidence.anchorBlocked, unhealthy status) and an
+  // anchor wedge is never silent.
+  const httpDateReason = httpDateAgeS !== null && (httpDateAgeS > maxAge || httpDateFuture);
+  const anchorOnly = (staleReason === "STALE_HEAD" || staleReason === "FUTURE_HEAD_ANCHOR") && !httpDateReason && clockReason === null;
+  const verdict = anchorOnly ? { reason: staleReason, leadS: anchorLeadS, ageS: anchorAgeS } : null;
+  const kept = typeof scan.reportAnchorVerdict === "function" ? scan.reportAnchorVerdict(verdict) : undefined;
+  const anchorBlocked = verdict ? (kept && typeof kept === "object" ? kept : { ...verdict, sinceMs: null, lastMs: null }) : null;
+  return Object.assign(scan, { clockS, headAgeS, staleReason, anchorAgeS, anchorLeadS, httpDateAgeS, anchorBlocked });
 }
 
 /** A head more than this many seconds ahead of a clock (wall clock, endpoint `Date`) is in the future. */
@@ -1293,14 +1321,30 @@ function anchorUpAt(ev, monoS) {
   return ev.anchorOffsetS + MONOTONIC_DRIFT_PER_S * Math.max(0, monoS - ev.anchorMonoS);
 }
 
-function recordAttestedHead(ev, block, monoS) {
+function recordAttestedHead(ev, block, monoS, { reset = false } = {}) {
   if (ev.maxNumber === null || block.number > ev.maxNumber) ev.maxNumber = block.number;
   const offset = Number(block.timestamp) - monoS;
   const anchor = anchorAt(ev, monoS);
-  if (anchor === null || offset > anchor) {
+  // reset: other evidence overrode the anchor's verdict on this head (see makeFailoverEvmRpc); the anchor restarts here
+  if (reset || anchor === null || offset > anchor) {
     ev.anchorOffsetS = offset;
     ev.anchorMonoS = monoS;
   }
+}
+
+/**
+ * Keep (per chain) whether the latest scan was refused by the monotonic anchor ALONE: `blocked` = { reason, leadS,
+ * ageS } or null. The first such scan sets `sinceMs` (this client's wall clock), later ones keep it; a scan the anchor
+ * alone does not refuse clears it. Returns the record (a copy), or null.
+ */
+function noteAnchorBlocked(ev, blocked, nowMs) {
+  if (!blocked) {
+    ev.anchorBlocked = null;
+    return null;
+  }
+  const sinceMs = ev.anchorBlocked && Number.isFinite(ev.anchorBlocked.sinceMs) ? ev.anchorBlocked.sinceMs : Math.floor(Number(nowMs));
+  ev.anchorBlocked = { ...blocked, sinceMs, lastMs: Math.floor(Number(nowMs)) };
+  return { ...ev.anchorBlocked };
 }
 
 /** Forget every remembered routing state (tests; an operator who swapped an endpoint restarts the process anyway). */
@@ -1374,6 +1418,14 @@ export function makeFailoverEvmRpc(
   }
   const full = list.map((u) => clientFactory(u, opts));
   const multi = list.length > 1;
+  // one witness per provider host (lower-cased hostname; an unparseable URL is its own witness)
+  const hostOf = list.map((u) => {
+    try {
+      return new URL(u).hostname.toLowerCase();
+    } catch {
+      return u.toLowerCase();
+    }
+  });
   // opening a scan gives each endpoint one attempt (a single endpoint keeps its own retry policy)
   const fast = multi ? list.map((u) => clientFactory(u, { ...opts, retries: 0 })) : full;
   const redactedOf = (idx) => full[idx].redacted ?? redactUrl(list[idx]);
@@ -1472,8 +1524,13 @@ export function makeFailoverEvmRpc(
       });
   }
 
-  /** Open one scan for chain `want`: choose the endpoint, verify it, pin its head. */
-  async function open(want) {
+  /**
+   * Open one scan for chain `want`: choose the endpoint, verify it, pin its head. `maxHeadAgeS`: the age limit of the
+   * scan being opened (its anchor "future" bound, see anchorFutureLeadS; default 30 s for direct reads).
+   */
+  async function open(want, { maxHeadAgeS = 30 } = {}) {
+    const maxAge = Number.isFinite(Number(maxHeadAgeS)) && Number(maxHeadAgeS) > 0 ? Number(maxHeadAgeS) : 30;
+    const futureLead = anchorFutureLeadS(maxAge);
     for (const notice of state.notices.splice(0)) emit({ from: notice.from, to: servingInstead(notice.idx), reason: notice.reason, kind: "endpoint_refused" });
     if (multi) probe(want);
     const epoch = state.epoch;
@@ -1493,6 +1550,32 @@ export function makeFailoverEvmRpc(
         }
       }
     }
+    // What the process already knows about this chain's head (it may only refuse this scan: see openScan)
+    const chainEv = chainHeadEvidence(health, want);
+    const readMonoS = () => {
+      const m = Number(monotonicNow()) / 1000;
+      if (!Number.isFinite(m)) throw new RangeError("makeFailoverEvmRpc monotonicNow must return finite milliseconds");
+      return m;
+    };
+    let monoS = verified.length ? readMonoS() : 0;
+    // How far a head leads the anchor, drifted toward admitting newer heads (a future verdict needs the anchor to be
+    // sure too); null before any head of this chain was attested.
+    const leadOf = (v) => {
+      const up = anchorUpAt(chainEv, monoS);
+      return up === null ? null : Number(v.block.timestamp) - monoS - up;
+    };
+    // Review r6 P1-2: the anchor ALONE never refuses a head that other evidence says is current. When the anchor calls a
+    // verified head "future" and this open asked only some endpoints, the others are asked now (one round trip, only
+    // on that path): a second host that agrees on the head is that evidence.
+    if (verified.length && multi && !askedAll && verified.some((v) => (leadOf(v) ?? -Infinity) > futureLead)) {
+      const asked = new Set([...verified.map((v) => v.idx), ...failures.keys()]);
+      const rest = everyIdx.filter((idx) => !asked.has(idx));
+      if (rest.length) {
+        verified = [...verified, ...(await ask(fast, rest, want, failures))];
+        monoS = readMonoS();
+      }
+      askedAll = true;
+    }
     for (const idx of failures.keys()) penalise(idx);
     if (!verified.length) {
       state.compare = multi;
@@ -1502,19 +1585,29 @@ export function makeFailoverEvmRpc(
       throw errors.find((err) => err.chainMismatch) ?? errors.at(-1);
     }
 
-    // What the process already knows about this chain's head, fixed now (it may only refuse this scan: see openScan)
-    const monoS = Number(monotonicNow()) / 1000;
-    if (!Number.isFinite(monoS)) throw new RangeError("makeFailoverEvmRpc monotonicNow must return finite milliseconds");
-    const chainEv = chainHeadEvidence(health, want);
+    // fixed now: the anchor as of this open
     const anchor = anchorAt(chainEv, monoS);
-    const anchorUp = anchorUpAt(chainEv, monoS);
-    // A head its own `Date` or the monotonic anchor puts in the future (a fork or a lying endpoint) is never preferred
-    // over a verified head neither puts there. This PC's wall clock does not demote a head: a slow PC clock makes every
-    // fresh head look "future" and a stale one look valid, which a wall-clock preference would invert.
-    const futureDated = (v) => {
-      const ts = Number(v.block.timestamp);
-      return (v.httpDateS !== null && ts - v.httpDateS > FUTURE_SKEW_S) || (anchorUp !== null && ts - monoS - anchorUp > anchorFutureLeadS());
-    };
+    const tsOf = (v) => Number(v.block.timestamp);
+    // the head's own `Date` puts it in the future / says it is current (neither future nor older than maxAge by it).
+    // A lone endpoint's `Date` is not independent of its head (a lying fork sends both), so it vouches for the head
+    // only while this PC's wall clock does not contradict it either (`dateVouches`): an anchor wedge (VM pause,
+    // stale cold-start anchor) has a correct wall clock; a fork that lies about its `Date` needs a wrong one too.
+    const dateFuture = (v) => v.httpDateS !== null && tsOf(v) - v.httpDateS > FUTURE_SKEW_S;
+    const dateCurrent = (v) => v.httpDateS !== null && !dateFuture(v) && v.httpDateS - tsOf(v) <= maxAge;
+    const wallS = Number(now()) / 1000;
+    const wallAgrees = (v) => Number.isFinite(wallS) && tsOf(v) - wallS <= FUTURE_SKEW_S && wallS - tsOf(v) <= maxAge;
+    const dateVouches = (v) => dateCurrent(v) && wallAgrees(v);
+    // another chain-verified host (distinct hostname: one provider is one witness) agrees on the head's time, and
+    // neither head is future by its own Date
+    const corroborated = (v) => !dateFuture(v) && verified.some((w) => hostOf[w.idx] !== hostOf[v.idx] && !dateFuture(w) && Math.abs(tsOf(w) - tsOf(v)) <= maxAge);
+    /** Why the anchor's "future" verdict on `v` does not stand ("HTTP_DATE" | "HOSTS"), else null. */
+    const futureOverride = (v) => (dateVouches(v) ? "HTTP_DATE" : corroborated(v) ? "HOSTS" : null);
+    const anchorFutureOf = (v) => (leadOf(v) ?? -Infinity) > futureLead && futureOverride(v) === null;
+    // A head its own `Date` or the monotonic anchor (unless other evidence overrides it, above) puts in the future (a
+    // fork or a lying endpoint) is never preferred over a verified head neither puts there. This PC's wall clock does
+    // not demote a head: a slow PC clock makes every fresh head look "future" and a stale one look valid, which a
+    // wall-clock preference would invert.
+    const futureDated = (v) => dateFuture(v) || anchorFutureOf(v);
     const dated = verified.filter((v) => !futureDated(v));
     const eligible = dated.length ? dated : verified;
     let freshest = eligible[0].block.number;
@@ -1542,15 +1635,27 @@ export function makeFailoverEvmRpc(
 
     const scanEpoch = state.epoch;
     const idx = chosen.idx;
+    const anchorAgeS = anchor === null ? null : anchor - (tsOf(chosen) - monoS);
+    const anchorLeadS = leadOf(chosen);
+    // the anchor's verdicts on the chosen head that other evidence overrides (openScan then does not refuse on them):
+    // "future" by its own current Date (wall clock agreeing) or a second host; "stale" by its own current Date (wall
+    // clock agreeing) only: two hosts can lag alike
+    const anchorFutureOverride = anchorLeadS !== null && anchorLeadS > futureLead ? futureOverride(chosen) : null;
+    const anchorStaleOverride = anchorAgeS !== null && anchorAgeS > maxAge && dateVouches(chosen) ? "HTTP_DATE" : null;
+    // an overridden anchor is RESET to this head once it is attested (not merely raised or decayed): its own history
+    // is not trusted over the evidence that contradicted it
+    const resetAnchor = anchorFutureOverride !== null || anchorStaleOverride !== null;
     const headEvidence = Object.freeze({
       floorNumber: chainEv.maxNumber,
       regressed: chainEv.maxNumber !== null && chosen.block.number + HEAD_REORG_TOLERANCE_BLOCKS < chainEv.maxNumber,
       // the head's age on the anchor's clock (null before any head of this chain was attested), decayed toward
       // admitting older heads (a stale verdict needs the anchor to be sure)
-      anchorAgeS: anchor === null ? null : anchor - (Number(chosen.block.timestamp) - monoS),
+      anchorAgeS,
       // how far the head leads the anchor, the anchor drifted toward admitting newer heads (a future verdict needs the
       // anchor to be sure too); see anchorFutureLeadS
-      anchorLeadS: anchorUp === null ? null : Number(chosen.block.timestamp) - monoS - anchorUp,
+      anchorLeadS,
+      anchorFutureOverride,
+      anchorStaleOverride,
       httpDateS: chosen.httpDateS,
     });
     return makeScan(readers[idx], {
@@ -1559,7 +1664,10 @@ export function makeFailoverEvmRpc(
       endpoint: redactedOf(idx),
       attest: true, // every Multicall3 batch of the scan attests its own chain id, block number and parent hash
       headEvidence,
-      onAttested: () => recordAttestedHead(chainEv, chosen.block, monoS),
+      onAttested: () => recordAttestedHead(chainEv, chosen.block, monoS, { reset: resetAnchor }),
+      // openScan's verdict on whether the anchor ALONE refused this head: kept per chain (since when) until a scan of
+      // the chain is no longer refused by the anchor alone; returned so the caller can surface it (never silent)
+      onAnchorVerdict: (blocked) => noteAnchorBlocked(chainEv, blocked, now()),
       nowS: () => Math.floor(now() / 1000),
       // a read of this scan failed or was refused: nothing moves now; the next scan starts on another endpoint.
       // (An answer that arrives after routing already changed says nothing about the current route.)
@@ -1608,7 +1716,7 @@ export function makeFailoverEvmRpc(
       return redactedOf(state.active);
     },
     activeIndex: () => state.active,
-    beginScan: async ({ expectedChainId: scanChain = null } = {}) => open(bind(scanChain)),
+    beginScan: async ({ expectedChainId: scanChain = null, maxHeadAgeS = 30 } = {}) => open(bind(scanChain), { maxHeadAgeS }),
     /** A fresh check of the endpoint that would serve now (one round trip); nothing is kept from it. */
     verifyChainId: async (chain) => (await open(bind(chain))).chainId,
     call: async (method, params = []) => {

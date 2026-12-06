@@ -32,6 +32,7 @@ import {
 import { PEG_KEEPER_SELECTORS, scanPegKeepersV2 } from "../../pegkeeper_v2.mjs";
 import {
   SCAN_SIGNER_MAX_HEAD_DRIFT_BLOCKS,
+  SCAN_SIGNER_MAX_HEAD_LEAD_BLOCKS,
   keeperDynamicBidSpec,
   loadRunnerConfig,
   openKeeperLive,
@@ -230,13 +231,13 @@ test("armed boundary: plans priced at block 70 while the signer's head is 101 ->
   });
 });
 
-test("RESIDUAL (stated, not hidden; main() now refuses this configuration: ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS): one URL, no Date header, PC clock as slow as the endpoint lags, signer on the SAME lagging URL -> admitted and forwarded when openKeeperLive is driven directly; its bundles target blocks 71-73", async () => {
+test("RESIDUAL (stated, not hidden; main() now refuses this configuration: ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS): one URL, no Date header, PC clock as slow as the endpoint lags, signer on the SAME lagging URL -> admitted and forwarded when openKeeperLive is driven directly; its bundle targets block 71 (one-block window since #752)", async () => {
   const fetchImpl = async (_url, _init, body) => nodeReply(body, LAGGING_NODE);
   await withArmedKeeper({ ethUrls: [PRIMARY], fetchImpl, pcNowMs: T_OLD_S * 1_000 }, async ({ cycle, bundles }) => {
     const c = await cycle();
     assert.deepEqual([c.ethUsdOracle.ethereum.ok, c.ethUsdOracle.ethereum.blockNumber], [true, "70"]);
     assert.equal(c.liveExecution.headDriftRefusal, undefined, "the signer agrees with the scan: no evidence anywhere in this process");
-    assert.deepEqual(bundles.map((b) => BigInt(b)), [71n, 72n, 73n]);
+    assert.deepEqual(bundles.map((b) => BigInt(b)), [71n], "#752: the default private-relay bundle window is one block");
   });
 });
 
@@ -248,7 +249,12 @@ test("signerHeadGate: 3 blocks back forwards, 4 refuses; unreadable refuses the 
   assert.equal(SCAN_SIGNER_MAX_HEAD_DRIFT_BLOCKS, 3n);
   assert.equal((await gate([plan()], async () => 103n)).forward.length, 1, "3 blocks back forwards");
   assert.deepEqual(reasons(await gate([plan()], async () => 104n)), ["SCAN_SIGNER_HEAD_DRIFT"], "4 blocks back refuses");
-  assert.equal((await gate([plan()], async () => 95n)).forward.length, 1, "a signer behind the plan is not drift");
+  // review r6 P1-1: a plan priced past the signer head + 1 is refused (forked / foreign scan URL, or lagging signer
+  // hosts); only the one-block propagation race is admitted
+  assert.equal(SCAN_SIGNER_MAX_HEAD_LEAD_BLOCKS, 1n);
+  assert.equal((await gate([plan()], async () => 99n)).forward.length, 1, "priced at signer head + 1 forwards");
+  assert.deepEqual(reasons(await gate([plan()], async () => 98n)), ["SCAN_SIGNER_HEAD_AHEAD"], "signer head + 2 refuses");
+  assert.deepEqual(reasons(await gate([plan()], async () => 95n)), ["SCAN_SIGNER_HEAD_AHEAD"], "a signer behind the plan is refused");
   assert.deepEqual(reasons(await gate([plan()], async () => { throw new Error("ECONNREFUSED"); })), ["SCAN_SIGNER_HEAD_UNREADABLE"]);
   assert.deepEqual(reasons(await gate([plan()], async () => null)), ["SCAN_SIGNER_HEAD_UNREADABLE"]);
   // a chain whose cycle scan FAILED refuses every plan of it, whoever priced it (never "not scanned")
