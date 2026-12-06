@@ -74,11 +74,11 @@ describe("evm_hidden_edges_bot armed refusals (before any I/O)", () => {
 describe("Morpho PreLiquidation -> ApexAtomicFlashExecutorV3.executeMorphoPreLiq", () => {
   it("binds READY plans with an owner unwind route to the exact V3 calldata; skips WATCH, unrouted and mismatched plans", () => {
     const routes = new Map([[MARKET, morphoRoute()]]);
-    const ready = { kind: "MORPHO_PRELIQ_ALERT", level: "READY", wouldExecute: true, opportunityId: "m1", marketId: MARKET, borrower: A(0x1), target: A(0xcc), calldata: preLiqCalldata(A(0x1), 777n), expectedNetUsdMicro: 30_000_000n };
+    const ready = { kind: "MORPHO_PRELIQ_ALERT", level: "READY", wouldExecute: true, opportunityId: "m1", marketId: MARKET, borrower: A(0x1), target: A(0xcc), calldata: preLiqCalldata(A(0x1), 777n), expectedNetUsdMicro: 30_000_000n, loanToken: A(0x10), loanDecimals: 6 };
     const watch = { ...ready, opportunityId: "m2", level: "WATCH", wouldExecute: false, calldata: null };
     const unrouted = { ...ready, opportunityId: "m3", marketId: `0x${"cd".repeat(32)}` };
     const lying = { ...ready, opportunityId: "m4", calldata: preLiqCalldata(A(0x9), 777n) };
-    const { plans, skipped } = buildMorphoPreLiqPlans({ morphoPlans: [ready, watch, unrouted, lying], routes, executorByChain: new Map([[1, EXECUTOR]]), nativeUsdMicro: 3_000_000_000n });
+    const { plans, skipped } = buildMorphoPreLiqPlans({ morphoPlans: [ready, watch, unrouted, lying], routes, executorByChain: new Map([[1, EXECUTOR]]), nativeUsdMicro: 3_000_000_000n, chainId: 1 });
     assert.equal(plans.length, 1);
     assert.deepEqual(skipped.map((s) => s.reason.split(":")[0]), ["NO_UNWIND_ROUTE", "PLAN_INVALID"]);
     const p = plans[0];

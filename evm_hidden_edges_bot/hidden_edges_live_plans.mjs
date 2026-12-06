@@ -12,6 +12,8 @@
  *     liquidator, 0, deadline): a liquidation that cannot repay its whole debt reverts. The EVC is called directly by
  *     the EOA and never allowlisted on the V3 executor.
  *   Firepit TokenJar alerts stay dry-run (no live path).
+ *   Armed execution is limited to ARMED_EXECUTION_CHAIN_IDS (chains with no data fee billed outside execution gas).
+ *   Every other chain is scan-only when armed (L2_L1_DATA_FEE_UNACCOUNTED) until the shared signer charges that fee.
  */
 
 import {
@@ -25,14 +27,35 @@ import {
   encodeEvkRepayWithShares,
   encodeFunctionCall,
   encodeVerifyDebtMax,
+  isWrappedNativeToken,
   parseRouteTable,
   usdMicroToWei,
 } from "../keepers_evm/executor_v3_encoder.mjs";
 import { LiveSignerError, ZERO_ADDRESS, isValidAddress, parseUrlList } from "../keepers_evm/evm_live_signer.mjs";
+import { mapLimit } from "./rpc_and_safety.mjs";
 
 const lc = (s) => String(s ?? "").toLowerCase();
 const CHECK_LIQUIDATION_SIG = "checkLiquidation(address,address,address)";
 export const PRELIQUIDATE_TYPES = ["address", "uint256", "uint256", "bytes"];
+
+/**
+ * The only chains this bot forwards a plan on when armed: no data fee is billed outside execution gas there (Ethereum,
+ * Sepolia, HyperEVM, Avalanche C-Chain), and the shared signer (keepers_evm/evm_live_signer.mjs, l1FeeModelOf) has a
+ * verified fee source for each of them ("L1"). The signer refuses any chain missing from its own table, so a chain
+ * listed here that it cannot sign on would only fail later (Holesky 17000 and Hoodi 560048 were removed for that). On
+ * any other chain (every rollup, every unknown id) this bot stays scan-only. No env var, route or plan field adds a
+ * chain: the array is frozen and the check takes the chain the scan ran on.
+ */
+export const ARMED_EXECUTION_CHAIN_IDS = Object.freeze([1, 999, 43114, 11155111]);
+export const SCAN_ONLY_REASON = "L2_L1_DATA_FEE_UNACCOUNTED";
+const strictInt = (v, min, max) => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max;
+
+/** null when a plan on `chainId` may go to the signer, else the skip reason. Only a safe integer chain id can pass. */
+export function armedChainRefusal(chainId) {
+  if (!strictInt(chainId, 1, Number.MAX_SAFE_INTEGER)) return `${SCAN_ONLY_REASON}: the chain id is not a validated integer`;
+  if (!ARMED_EXECUTION_CHAIN_IDS.includes(chainId)) return `${SCAN_ONLY_REASON}: chain ${chainId} is scan-only when armed (no signer-level L1 data fee yet)`;
+  return null;
+}
 
 /** The live-config spec of evm_hidden_edges_bot: Morpho / Euler chains; V3 is required where Morpho routes exist. */
 export function hiddenEdgesLiveSpec(env = {}) {
@@ -77,26 +100,58 @@ export function decodePreLiquidateCalldata(calldata) {
 
 const resolveNativeUsd = (nativeUsdMicro, chainId) => (typeof nativeUsdMicro === "function" ? nativeUsdMicro(chainId) : nativeUsdMicro);
 
-/** V3 executeMorphoPreLiq plans for READY Morpho plans that have an owner-verified unwind route for their market. */
-export function buildMorphoPreLiqPlans({ morphoPlans = [], routes, executorByChain, nativeUsdMicro = null }) {
+const isUintScalar = (v) => typeof v === "bigint" ? v >= 0n : typeof v === "string" ? /^\d{1,78}$/.test(v) : strictInt(v, 0, Number.MAX_SAFE_INTEGER);
+const absent = (v) => v === undefined || v === null;
+
+/**
+ * V3 executeMorphoPreLiq plans for READY Morpho plans that have an owner-verified unwind route for their market.
+ * `chainId` is the chain the Morpho scan ran on (its RPC answered that chain id). The loan token and its decimals come
+ * from the scanner's on-chain read and are what is bound; the route may only agree with them. Every route field is
+ * taken as written: no array, string or boolean is coerced into a number.
+ */
+export function buildMorphoPreLiqPlans({ morphoPlans = [], routes, executorByChain, nativeUsdMicro = null, chainId: scanChainId = null }) {
   const plans = [];
   const skipped = [];
+  const chainRefusal = armedChainRefusal(scanChainId);
   for (const p of morphoPlans) {
     if (!p || p.kind !== "MORPHO_PRELIQ_ALERT" || p.level !== "READY" || p.wouldExecute !== true) continue;
     const id = `morpho_preliq:${p.opportunityId}`;
+    if (chainRefusal) {
+      skipped.push({ id, reason: chainRefusal });
+      continue;
+    }
     const route = routes?.get(lc(p.marketId));
     if (!route) {
       skipped.push({ id, reason: "NO_UNWIND_ROUTE" });
       continue;
     }
     try {
-      const routeChainId = Number(route.chainId);
-      const executor = executorByChain.get(routeChainId);
-      if (!executor) throw new LiveSignerError("PLAN_INVALID", `no V3 executor on chain ${route.chainId}`);
+      // The plan's facts (PreLiquidation contract, borrower, seize) were read on the Morpho scan chain, and the scanner
+      // read the market's loan token and decimals on-chain: an owner route that names another chain, another loan token
+      // or other decimals (a 10^12x profit misvaluation between 6 and 18) is refused, never sent in that form.
+      if (route.chainId !== scanChainId) throw new LiveSignerError("ROUTE_CHAIN_MISMATCH", "route chainId is not the integer id of the Morpho scan chain");
+      if (!isValidAddress(p.loanToken) || typeof route.loanToken !== "string" || lc(route.loanToken) !== lc(p.loanToken)) throw new LiveSignerError("LOAN_TOKEN_MISMATCH", "route loanToken is not the market's on-chain loan token");
+      if (!strictInt(p.loanDecimals, 0, 36)) throw new LiveSignerError("LOAN_DECIMALS_MISMATCH", "the plan carries no on-chain loan token decimals");
+      if (!absent(route.profitTokenDecimals) && route.profitTokenDecimals !== p.loanDecimals) {
+        throw new LiveSignerError("LOAN_DECIMALS_MISMATCH", `route profitTokenDecimals is not the loan token's on-chain decimals (${p.loanDecimals})`);
+      }
+      // profitTokenIsNative makes the signer count raw loan-token units 1:1 as native wei, skipping decimals and price.
+      // It is honoured only when the on-chain loan token IS the chain's wrapped native token; the route cannot assert it.
+      const native = isWrappedNativeToken(scanChainId, p.loanToken);
+      if (!absent(route.profitTokenIsNative) && typeof route.profitTokenIsNative !== "boolean") throw new LiveSignerError("ROUTES_INVALID", "route profitTokenIsNative must be true or false");
+      if (route.profitTokenIsNative === true && !native) throw new LiveSignerError("PROFIT_TOKEN_NOT_NATIVE", "route says profitTokenIsNative but the loan token is not this chain's wrapped native token");
+      if (!absent(route.profitTokenPriceUsd) && typeof route.profitTokenPriceUsd !== "string") throw new LiveSignerError("ROUTES_INVALID", "route profitTokenPriceUsd must be a decimal string");
+      for (const k of ["minProfit", "profitTokenPriceUsdMicro", "expectedProfitWei"]) {
+        if (!absent(route[k]) && !isUintScalar(route[k])) throw new LiveSignerError("ROUTES_INVALID", `route ${k} must be an unsigned integer (digits, never a list or a fraction)`);
+      }
+      const executor = executorByChain.get(scanChainId);
+      if (!executor) throw new LiveSignerError("PLAN_INVALID", `no V3 executor on chain ${scanChainId}`);
       const { borrower, seizedAssets } = decodePreLiquidateCalldata(p.calldata);
       if (lc(borrower) !== lc(p.borrower)) throw new LiveSignerError("PLAN_INVALID", "calldata borrower differs from the plan");
-      const chainNativeUsd = resolveNativeUsd(nativeUsdMicro, routeChainId);
-      const { chainId, binding, expectedProfitWei } = bindV3Route({ ...route, path: "MORPHO_PRELIQ" }, {
+      const chainNativeUsd = resolveNativeUsd(nativeUsdMicro, scanChainId);
+      const { chainId, binding, expectedProfitWei } = bindV3Route({
+        ...route, path: "MORPHO_PRELIQ", chainId: scanChainId, loanToken: lc(p.loanToken), profitTokenDecimals: p.loanDecimals, profitTokenIsNative: native,
+      }, {
         executor,
         overrides: { preLiquidation: p.target, borrower, seizedAssets, repaidShares: 0n },
         nativeUsdMicro: chainNativeUsd,
@@ -183,25 +238,108 @@ export function buildEulerUnwindItems(items, ctx) {
   return out;
 }
 
+/**
+ * Bounded, deterministic cool-down of Euler plans whose whole-batch simulation reverted in the signer
+ * (outcome SIMULATION_FAILED). A reverting plan keeps its top rank every cycle (the scanner still sees the same
+ * opportunity), so without this it would take a signer slot every cycle and starve the healthy plans ranked below it.
+ * After its n-th consecutive revert a plan sits out min(2^n, maxCycles) cycles before it is read again; a broadcast
+ * clears it. At most `maxEntries` plans are remembered: when full, the entry that cools down first is dropped (ties by
+ * id), so memory is bounded and the order never depends on time or insertion.
+ */
+export const SIM_REVERT_COOLDOWN_MAX_CYCLES = 64;
+export const SIM_REVERT_COOLDOWN_MAX_ENTRIES = 1_024;
+export function createSimRevertCooldown({ maxCycles = SIM_REVERT_COOLDOWN_MAX_CYCLES, maxEntries = SIM_REVERT_COOLDOWN_MAX_ENTRIES } = {}) {
+  const entries = new Map(); // id -> { strikes, until }
+  return {
+    /** null when the plan may be read this cycle, else the reason it sits out. */
+    reasonFor(id, cycle) {
+      const e = entries.get(id);
+      return e && cycle < e.until ? `the batch simulation reverted ${e.strikes} time(s) in a row; next read at cycle ${e.until}` : null;
+    },
+    /**
+     * Record one cycle's signer results (only euler_evc plans count). `keys` (optional, from buildEulerEvcPlans'
+     * cooldownKeys) maps a plan id to its cool-down key (the plan id plus its collateral set), so a plan whose
+     * collateral legs changed is a new plan and is read again. A transport outage (REVERTED_TRANSPORT: no endpoint
+     * answered the simulation) says nothing about the plan and does not count.
+     */
+    record(results, cycle, keys = null) {
+      for (const r of Array.isArray(results) ? results : []) {
+        if (!r || r.source !== "euler_evc" || typeof r.id !== "string") continue;
+        const key = (keys instanceof Map ? keys.get(r.id) : null) ?? r.id;
+        if (r.outcome === "BROADCAST") {
+          entries.delete(key);
+          continue;
+        }
+        if (r.outcome !== "SIMULATION_FAILED" || r.reason === "REVERTED_TRANSPORT") continue;
+        const strikes = Math.min((entries.get(key)?.strikes ?? 0) + 1, 30);
+        entries.delete(key);
+        if (entries.size >= maxEntries) {
+          let drop = null;
+          for (const [k, v] of entries) if (drop === null || v.until < drop[1].until || (v.until === drop[1].until && k < drop[0])) drop = [k, v];
+          entries.delete(drop[0]);
+        }
+        entries.set(key, { strikes, until: cycle + 1 + Math.min(2 ** strikes, maxCycles) });
+      }
+    },
+    get size() {
+      return entries.size;
+    },
+  };
+}
+
 const collateralVaultsOf = (plan) => [...new Set((plan.steps ?? []).filter((s) => s?.op === "Vault.liquidate").map((s) => lc(s.collateral)))];
+
+export const EULER_READS_IN_FLIGHT = 8;
 
 /**
  * Direct-EOA EVC.batch plans for executable Euler batch plans. `ethCall(chainId, { to, data })` reads the vault's
- * checkLiquidation (fresh maxRepay / maxYield); minYield = maxYield x minYieldBps / 10000.
+ * checkLiquidation (fresh maxRepay / maxYield); minYield = maxYield x minYieldBps / 10000. `chainId` is the chain the
+ * Euler scan ran on.
+ *
+ * Plans are taken best expected net first and their reads are bounded: at most EULER_READS_IN_FLIGHT eth_calls at a
+ * time, and with `maxPlans` (the signer's per-cycle cut) reading stops once that many plans are built, so a burst of
+ * small plans can neither rate-limit the read of the best one nor spend reads on plans the signer would defer.
+ *
+ * `cooldown(id)` (optional) returns a reason when a plan sits out this cycle (createSimRevertCooldown): such a plan is
+ * skipped before any read, so it takes no slot of the cut and the next best plan is read in its place.
+ *
+ * Block consistency: the session's ethCall reads at "latest" and takes no block tag, so the legs of one batch are NOT
+ * pinned to one block and can straddle a new head. That is a liveness cost, not a safety one: the signer simulates the
+ * whole batch (eth_call + eth_estimateGas of the exact calldata) against one state before it signs, EVK's liquidate
+ * reverts when repayAssets exceeds the current maxRepay or the yield is under minYieldBalance, and the route must end
+ * in verifyDebtMax. Follow-up: a block tag on the session's ethCall (keepers_evm) to pin every leg to one block.
  */
-export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId, signerAddress, liquidatorSubAccountId, ethCall, nowMs, nativeUsdMicro }) {
+export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId, signerAddress, liquidatorSubAccountId, ethCall, nowMs, nativeUsdMicro, maxPlans = null, cooldown = null }) {
   const plans = [];
   const skipped = [];
-  for (const p of eulerPlans) {
-    if (!p || p.kind !== "EULER_EVC_BATCH_PLAN" || p.wouldExecute !== true) continue;
+  const fail = (id, err) => skipped.push({ id, reason: `${err?.code || "PLAN_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });
+  const chainRefusal = armedChainRefusal(chainId);
+  const netOf = (p) => (typeof p.expectedNetUsdMicro === "bigint" ? p.expectedNetUsdMicro : 0n);
+  // 1. everything that needs no RPC, best expected net first (a stable sort: equal nets keep the scanner's order)
+  const ready = [];
+  const candidates = eulerPlans.filter((p) => p && p.kind === "EULER_EVC_BATCH_PLAN" && p.wouldExecute === true)
+    .sort((a, b) => (netOf(b) > netOf(a) ? 1 : netOf(b) < netOf(a) ? -1 : 0));
+  const cooldownKeys = new Map();
+  for (const p of candidates) {
     const id = `euler_evc:${p.opportunityId}`;
+    if (chainRefusal) {
+      skipped.push({ id, reason: chainRefusal });
+      continue;
+    }
+    // cool-down identity: the plan (liability vault + violator sub-account, via the id) and its exact collateral set
+    const coolKey = `${id}|${[...collateralVaultsOf(p)].sort().join(",")}`;
+    const cooling = typeof cooldown === "function" ? cooldown(coolKey) : null;
+    if (cooling) {
+      skipped.push({ id, reason: `SIM_REVERT_COOLDOWN: ${String(cooling).slice(0, 120)}` });
+      continue;
+    }
     try {
       if (!isValidAddress(evc)) throw new LiveSignerError("PLAN_INVALID", "EULER_EVC is not configured");
       const liquidator = evcSubAccount(signerAddress, liquidatorSubAccountId);
       if (lc(p.liquidatorSubAccount) !== lc(liquidator)) throw new LiveSignerError("LIQUIDATOR_OWNER_NOT_SIGNER", "EULER_LIQUIDATOR_OWNER must be the live signer");
       const route = routes?.get(lc(p.vault));
       if (!route) throw new LiveSignerError("NO_UNWIND_ROUTE", "no HIDDEN_EDGES_EULER_ROUTES_JSON entry for this liability vault");
-      if (Number(route.chainId ?? chainId) !== chainId) throw new LiveSignerError("PLAN_INVALID", "route chain differs from the Euler chain");
+      if (!absent(route.chainId) && route.chainId !== chainId) throw new LiveSignerError("PLAN_INVALID", "route chainId is not the integer id of the Euler chain");
       const chainNativeUsd = resolveNativeUsd(nativeUsdMicro, chainId);
       const expectedProfitWei = typeof p.expectedNetUsdMicro === "bigint" ? usdMicroToWei(p.expectedNetUsdMicro, chainNativeUsd) : null;
       if (expectedProfitWei === null) throw new LiveSignerError("NO_NATIVE_PRICE", "EOA Euler plans need HIDDEN_EDGES_NATIVE_USD to price the expected profit");
@@ -210,26 +348,48 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
       // W67 review: the signer only enables / seizes collaterals the route lists, so never build a plan it would refuse
       const listed = new Set((Array.isArray(route.collaterals) ? route.collaterals : []).map(lc));
       if (collaterals.some((c) => !listed.has(c))) throw new LiveSignerError("COLLATERAL_NOT_LISTED", "a collateral leg is not in this route's collaterals");
-      const minYieldBps = BigInt(route.minYieldBps ?? 9_950);
-      if (minYieldBps <= 0n || minYieldBps > 10_000n) throw new LiveSignerError("ROUTES_INVALID", "minYieldBps must be in (0, 10000]");
-      const legs = [];
-      for (const c of collaterals) {
-        const ret = await ethCall(chainId, { to: p.vault, data: encodeFunctionCall(CHECK_LIQUIDATION_SIG, [liquidator, p.violator, c]) });
-        const [maxRepay, maxYield] = abiDecode(["uint256", "uint256"], ret);
-        if (maxRepay === 0n || maxYield === 0n) throw new LiveSignerError("NOT_LIQUIDATABLE", "checkLiquidation reports nothing to repay");
-        legs.push({ collateral: c, maxRepay, minYield: (maxYield * minYieldBps) / 10_000n });
-      }
-      const ctx = { liquidator, owner: lc(signerAddress), liabilityVault: lc(p.vault), evc: lc(evc), collaterals, nowMs };
-      const items = [
-        { targetContract: evc, onBehalfOfAccount: ZERO_ADDRESS, value: 0n, data: encodeEvcEnableController({ account: liquidator, vault: p.vault }) },
-        ...collaterals.map((c) => ({ targetContract: evc, onBehalfOfAccount: ZERO_ADDRESS, value: 0n, data: encodeEvcEnableCollateral({ account: liquidator, vault: c }) })),
-        ...legs.map((l) => ({ targetContract: p.vault, onBehalfOfAccount: liquidator, value: 0n, data: encodeEvkLiquidate({ violator: p.violator, collateral: l.collateral, repayAssets: l.maxRepay, minYieldBalance: l.minYield }) })),
-        ...buildEulerUnwindItems(route.items, ctx),
-      ];
-      plans.push({ id, source: "euler_evc", chainId, kind: "EOA", to: lc(evc), data: encodeEvcBatch(items, { evcAddress: evc }), value: 0n, expectedProfitWei });
+      if (!absent(route.minYieldBps) && !strictInt(route.minYieldBps, 1, 10_000)) throw new LiveSignerError("ROUTES_INVALID", "minYieldBps must be an integer in (0, 10000]");
+      ready.push({ p, id, coolKey, route, liquidator, collaterals, expectedProfitWei, minYieldBps: BigInt(route.minYieldBps ?? 9_950) });
     } catch (err) {
-      skipped.push({ id, reason: `${err?.code || "PLAN_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });
+      fail(id, err);
     }
   }
-  return { plans, skipped };
+  // 2. checkLiquidation per leg, in rank order, a bounded wave at a time, until `maxPlans` plans are built
+  const want = strictInt(maxPlans, 1, 1_000) ? maxPlans : ready.length;
+  let next = 0;
+  while (plans.length < want && next < ready.length) {
+    const wave = ready.slice(next, next + (want - plans.length));
+    next += wave.length;
+    const legs = await mapLimit(wave.flatMap((r, i) => r.collaterals.map((c) => ({ r, i, c }))), EULER_READS_IN_FLIGHT, async ({ r, i, c }) => {
+      try {
+        const ret = await ethCall(chainId, { to: r.p.vault, data: encodeFunctionCall(CHECK_LIQUIDATION_SIG, [r.liquidator, r.p.violator, c]) });
+        const [maxRepay, maxYield] = abiDecode(["uint256", "uint256"], ret);
+        if (maxRepay === 0n || maxYield === 0n) throw new LiveSignerError("NOT_LIQUIDATABLE", "checkLiquidation reports nothing to repay");
+        return { i, leg: { collateral: c, maxRepay, minYield: (maxYield * r.minYieldBps) / 10_000n } };
+      } catch (err) {
+        return { i, err };
+      }
+    });
+    wave.forEach((r, i) => {
+      const mine = legs.filter((l) => l.i === i);
+      try {
+        const bad = mine.find((l) => l.err);
+        if (bad) throw bad.err;
+        const { p, liquidator, collaterals } = r;
+        const ctx = { liquidator, owner: lc(signerAddress), liabilityVault: lc(p.vault), evc: lc(evc), collaterals, nowMs };
+        const items = [
+          { targetContract: evc, onBehalfOfAccount: ZERO_ADDRESS, value: 0n, data: encodeEvcEnableController({ account: liquidator, vault: p.vault }) },
+          ...collaterals.map((c) => ({ targetContract: evc, onBehalfOfAccount: ZERO_ADDRESS, value: 0n, data: encodeEvcEnableCollateral({ account: liquidator, vault: c }) })),
+          ...mine.map(({ leg: l }) => ({ targetContract: p.vault, onBehalfOfAccount: liquidator, value: 0n, data: encodeEvkLiquidate({ violator: p.violator, collateral: l.collateral, repayAssets: l.maxRepay, minYieldBalance: l.minYield }) })),
+          ...buildEulerUnwindItems(r.route.items, ctx),
+        ];
+        plans.push({ id: r.id, source: "euler_evc", chainId, kind: "EOA", to: lc(evc), data: encodeEvcBatch(items, { evcAddress: evc }), value: 0n, expectedProfitWei: r.expectedProfitWei });
+        cooldownKeys.set(r.id, r.coolKey);
+      } catch (err) {
+        fail(r.id, err);
+      }
+    });
+  }
+  for (const r of ready.slice(next)) skipped.push({ id: r.id, reason: "MAX_PLANS_PER_CYCLE: not read this cycle, better plans fill the signer's per-cycle cut" });
+  return { plans, skipped, cooldownKeys };
 }
