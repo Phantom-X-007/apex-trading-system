@@ -145,12 +145,18 @@ export function ceilDiv(a, b) {
   return a === 0n ? 0n : (a + b - 1n) / b;
 }
 
+const ISQRT_FLOAT_LIMIT = 1n << 1000n;
+
 export function isqrt(n) {
   if (typeof n !== 'bigint' || n < 0n) {
     throw new SuiFlashloanOptimizerError('INVALID_SQRT', 'isqrt requires non-negative BigInt');
   }
   if (n < 2n) return n;
-  let x = 1n << (BigInt(n.toString(2).length + 1) >> 1n);
+  // Newton from a seed at or above the root. Below 2^1000 the seed is a float estimate nudged up past its rounding
+  // error (2 or 3 exact iterations instead of ~8 from a power of two); the result is the same exact floor.
+  let x = n < ISQRT_FLOAT_LIMIT
+    ? BigInt(Math.ceil(Math.sqrt(Number(n)) * 1.000000001)) + 1n
+    : 1n << (BigInt(n.toString(2).length + 1) >> 1n);
   while (true) {
     const y = (x + n / x) >> 1n;
     if (y >= x) return x;

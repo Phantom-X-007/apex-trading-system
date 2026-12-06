@@ -647,7 +647,13 @@ function keeperSafetyFixture(t, { coinCount = 2, dustCount = 0, config: override
     simulateTransactionData: async (bytes) => {
       const tx = decodeTransactionData(bytes);
       const gas = chain.exactGasUsed ?? { ...GAS_USED, computationCost: (BigInt(tx.gasData.price) * 1_000n).toString() };
-      return { ...simulation(tx.kind, gas), executed: effects(bytes, gas) };
+      // What a real dry run reports: the operator pays net gas, the treasury receives the profit.
+      const netGas = BigInt(gas.computationCost) + BigInt(gas.storageCost) - BigInt(gas.storageRebate);
+      const balanceChanges = [
+        { owner: { AddressOwner: KEY.address }, coinType: SUI, amount: (-netGas).toString() },
+        { owner: { AddressOwner: TREASURY }, coinType: SUI, amount: chain.profit.toString() },
+      ];
+      return { ...simulation(tx.kind, gas), executed: effects(bytes, gas), balanceChanges };
     },
     executeTransaction: async (bytes) => {
       submitted.push(bytes);

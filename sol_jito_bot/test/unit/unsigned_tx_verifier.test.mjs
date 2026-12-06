@@ -6,6 +6,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  DRIFT_DSOL_MINT,
   DRIFT_PROGRAM_ID,
   LiveArmViolationError,
   SOL_MAX_TX_COMPUTE_UNITS,
@@ -619,6 +620,35 @@ test("Drift hidden inside an Address Lookup Table entry is rejected (referenced 
   const extraTable = fixture();
   extraTable.lookupTables.push({ key: K("other-alt"), addresses: [K("x"), DRIFT_PROGRAM_ID] });
   assertRejectedPreSim(verifyPreSimInvariants({ plan: extraTable.plan, unsignedTx: { message: extraTable.message }, lookupTables: extraTable.lookupTables }), "BLOCKED_PROTOCOL_DRIFT");
+});
+
+test("the dSOL mint in a lookup table is rejected when the message loads it, not when a shared table merely lists it", async () => {
+  const verify = (f) => verifyPreSimInvariants({ plan: f.plan, unsignedTx: { message: f.message }, lookupTables: f.lookupTables });
+  const control = verify(fixture());
+  assert.equal(control.ok, true, `control: ${control.reason} (${control.detail})`);
+
+  // unreferenced: a shared table lists the dSOL mint at an index the message never loads (PR #735 re-review, P2)
+  const unreferenced = fixture();
+  unreferenced.lookupTables = [{ key: ALT_KEY, addresses: [...ALT_ADDRS, K("pad"), DRIFT_DSOL_MINT] }];
+  const res = verify(unreferenced);
+  assert.equal(res.ok, true, `${res.reason} (${res.detail})`);
+  assert.deepEqual(res.violations, control.violations);
+  const extraTable = fixture();
+  extraTable.lookupTables.push({ key: K("other-alt"), addresses: [K("x"), DRIFT_DSOL_MINT] });
+  assert.equal(verify(extraTable).ok, true, "an extra supplied table that lists the mint");
+
+  // referenced: a loaded entry resolves to the dSOL mint
+  const referenced = fixture();
+  referenced.lookupTables = [{ key: ALT_KEY, addresses: [ALT_ADDRS[0], DRIFT_DSOL_MINT, ...ALT_ADDRS.slice(2)] }];
+  const { result, rpc } = await run(referenced);
+  assertRejectedPreSim(result, "BLOCKED_PROTOCOL_DRIFT");
+  assert.match(result.violations.find((v) => v.code === "BLOCKED_PROTOCOL_DRIFT").detail, /Drift account key at resolved index \d+/);
+  assertNoRpc(rpc);
+
+  // the dSOL mint as a table KEY stays refused
+  const asKey = fixture();
+  asKey.lookupTables.push({ key: DRIFT_DSOL_MINT, addresses: [K("x")] });
+  assertRejectedPreSim(verify(asKey), "BLOCKED_PROTOCOL_DRIFT");
 });
 
 test("Drift tags in the plan are rejected in every venue/protocol field", () => {

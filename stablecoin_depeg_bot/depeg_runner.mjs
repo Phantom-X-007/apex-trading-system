@@ -27,8 +27,10 @@ import {
   appendEvent,
   assertDisarmed,
   atomicWriteFileSync,
+  ceilDiv,
   checkHalt,
   createCircuitBreaker,
+  defineFn,
   errText,
   loadEnvFile,
   makeFailoverRpc,
@@ -55,13 +57,22 @@ import {
 } from "./psm_depeg_scanner.mjs";
 import { computeD, getDyDetailed, getSpotPriceWad } from "./stableswap_math.mjs";
 import {
-  LiveSignerError, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
+  LiveSignerError, bigintToBytes, bytesToHex, concatBytes, hexToBytes, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv,
+  openEvmLiveSession, resolveLiveArming, rlpEncode, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
+import { usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const DEPEG_SOAK_METRICS = new SoakMetrics();
-import { buildDepegLivePlans, depegLiveSpec, isBindableAtomicDepegRoute, loadDepegRoutes } from "./depeg_live_plans.mjs";
+import { buildDepegLivePlans, depegLiveSpec, hasDepegTokenAllowlistFor, isBindableAtomicDepegRoute, loadDepegRoutes, loadDepegTokenAllowlist } from "./depeg_live_plans.mjs";
+import {
+  SCHEMA as DEPEG_OPTIMIZER_SCHEMA,
+  computeDepegGasAccounting,
+  isKnownL1Chain,
+  isL2RollupChain,
+  sizeDepegFlashloan,
+} from "./depeg_flashloan_optimizer.mjs";
 import {
   ACTIVE_REDEMPTION_RAILS,
   DEFAULT_DEPEG_LIVE_STATE_REL_PATH,
@@ -323,6 +334,18 @@ function parseBigEnv(name, val, def, { min = 0n, max = 10_000n } = {}) {
   return b;
 }
 
+/**
+ * STABLE_DEPEG_MIN_NET_PROFIT_USD in USD micro: unset / empty -> $2. "0" / "0.00" is refused (BAD_CONFIG), like
+ * STABLE_DEPEG_MIN_NET_PROFIT_WEI_<id> refuses <= 0: a zero USD floor converted to no wei floor at all, which left the
+ * live signer at its 1 wei default.
+ */
+function parseMinNetProfitUsdMicro(raw) {
+  if (raw === undefined || raw === null || raw === "") return 2n * USD_MICRO;
+  const v = parseDecimalToScaled("STABLE_DEPEG_MIN_NET_PROFIT_USD", raw, 6);
+  if (v <= 0n) throw new SafetyError("BAD_CONFIG", "STABLE_DEPEG_MIN_NET_PROFIT_USD must be greater than 0");
+  return v;
+}
+
 export function buildConfig(env = process.env, args = {}) {
   const stateDir = args.stateDir
     ? path.resolve(args.stateDir)
@@ -393,9 +416,7 @@ export function buildConfig(env = process.env, args = {}) {
     poolsFile,
     opportunities,
     scanner: {
-      minNetProfitUsdMicro: env.STABLE_DEPEG_MIN_NET_PROFIT_USD
-        ? parseDecimalToScaled("STABLE_DEPEG_MIN_NET_PROFIT_USD", env.STABLE_DEPEG_MIN_NET_PROFIT_USD, 6)
-        : 2n * USD_MICRO,
+      minNetProfitUsdMicro: parseMinNetProfitUsdMicro(env.STABLE_DEPEG_MIN_NET_PROFIT_USD),
       minNetMarginBps: parseBigEnv("STABLE_DEPEG_MIN_NET_MARGIN_BPS", env.STABLE_DEPEG_MIN_NET_MARGIN_BPS, 0n, {
         min: 0n,
         max: 10_000n,
@@ -564,6 +585,7 @@ export async function runCycle({
   curveQuoteHook = null,
   live = null,
   soakMetrics = DEPEG_SOAK_METRICS,
+  flashloanSizing = null,
 } = {}) {
   const nowMs = now();
   const soakStartNs = process.hrtime.bigint();
@@ -718,11 +740,32 @@ export async function runCycle({
     });
   }
 
+  // W68: exact multi-lender split-route flashloan sizing + KEEPERS-B-11 L2 L1-data-fee accounting (only when sizing
+  // inputs are supplied; absent, the cycle is unchanged). Any veto removes the opportunity before the signer.
+  const gateAcceptedIds = new Set(redemptionEvaluations.filter((e) => e.accepted && !e.hardKnifeCatchBlocked && e.opportunityId).map((e) => e.opportunityId));
+  let flashSizing = null;
+  if (flashloanSizing) {
+    try {
+      const src = typeof flashloanSizing === "function" ? await flashloanSizing({ plans: scan.plans, nowMs }) : flashloanSizing;
+      if (!src || typeof src !== "object") {
+        // a configured sizing source that returns nothing vetoes every candidate (never falls back to unsized)
+        flashSizing = { schema: DEPEG_SIZING_WIRING_SCHEMA, error: "FLASHLOAN_SIZING_SOURCE_EMPTY", acceptedIds: new Set(), hints: new Map(), evaluations: [] };
+        appendEvent(eventsFile, { ts: nowMs, type: "FLASHLOAN_SIZING_ERROR", cycle, error: "FLASHLOAN_SIZING_SOURCE_EMPTY" });
+      } else {
+        flashSizing = applyDepegFlashloanSizing({ plans: scan.plans, acceptedIds: gateAcceptedIds, sizing: src });
+      }
+    } catch (e) {
+      // fail closed: a broken sizing source vetoes every candidate this cycle
+      flashSizing = { schema: DEPEG_SIZING_WIRING_SCHEMA, error: errText(e), acceptedIds: new Set(), hints: new Map(), evaluations: [] };
+      appendEvent(eventsFile, { ts: nowMs, type: "FLASHLOAN_SIZING_ERROR", cycle, error: errText(e) });
+    }
+  }
+
   let liveExecution = null;
   if (live) {
     try {
-      const acceptedIds = new Set(redemptionEvaluations.filter((e) => e.accepted && !e.hardKnifeCatchBlocked && e.opportunityId).map((e) => e.opportunityId));
-      liveExecution = await live.execute({ plans: scan.plans, acceptedIds });
+      const acceptedIds = flashSizing ? flashSizing.acceptedIds : gateAcceptedIds;
+      liveExecution = await live.execute({ plans: scan.plans, acceptedIds, ...(flashSizing ? { flashSizing: flashSizing.hints } : {}) });
     } catch (e) {
       liveExecution = { error: errText(e), planned: 0, broadcast: 0, results: [] };
       appendEvent(eventsFile, { ts: nowMs, type: "LIVE_EXECUTION_ERROR", cycle, error: errText(e) });
@@ -768,6 +811,7 @@ export async function runCycle({
       plans: scan.plans,
     },
     nextgenRedemptionParArb,
+    ...(flashSizing ? { flashloanSizing: summarizeDepegFlashloanSizing(flashSizing) } : {}),
     alerts,
     ...(live ? { liveExecution, ...live.statusFields() } : {}),
     soakMetrics: soakMetrics.snapshot(),
@@ -777,6 +821,359 @@ export async function runCycle({
     `cycle ${cycle} status=${scan.status} evaluated=${scan.results.length} actionable=${scan.plans.length} blocked=${scan.summary?.blocked ?? 0} alerts=${alerts}`,
   );
   return doc;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// W68: PR #709 depeg_flashloan_optimizer wiring (global multi-lender split-route sizing + KEEPERS-B-11 L1 data fee)
+// ---------------------------------------------------------------------------------------------------------------
+
+export const DEPEG_SIZING_WIRING_SCHEMA = "apex.stablecoin_depeg_bot.flashloan_sizing_wiring.v1";
+
+function ownEntry(table, key) {
+  if (!table || typeof table !== "object" || typeof key !== "string") return undefined;
+  if (table instanceof Map) return table.get(key);
+  return Object.hasOwn(table, key) ? table[key] : undefined;
+}
+
+/**
+ * Size each scan plan that carries sizing inputs (`sizing.byOpportunity[opportunityId]` = sizeDepegFlashloan input:
+ * lenders + entryVenues/exitVenues (Curve, CLMM, PSM, UniV2) or quote, maxBorrow, gasUnits, baseFeePerGasWei,
+ * l1DataFeeWei, tokenDecimals/nativeUsdMicro, ...). requireL1FeeOnL2 is always forced on.
+ *
+ * Vetoes (removed from the accepted set, never reach the signer):
+ *   - sizing returns no profitable lender (FLASHLOAN_UNPROFITABLE) or throws (its typed code, e.g.
+ *     L2_L1_DATA_FEE_REQUIRED for an L2 rollup without a positive L1 data fee);
+ *   - the exact KEEPERS-B-11 total tx cost (base gas + bid + L1 data fee) is not covered by the gross profit;
+ *   - the sizing chain differs from the scan plan's chain;
+ *   - an L2-rollup plan with no sizing inputs at all (its L1 data fee is unaccounted).
+ * L1 plans without sizing inputs keep their earlier gate decision (backwards compatible).
+ */
+export function applyDepegFlashloanSizing({ plans = [], acceptedIds = new Set(), sizing = {} } = {}) {
+  const byOpportunity = sizing?.byOpportunity ?? {};
+  const accepted = new Set();
+  const hints = new Map();
+  const evaluations = [];
+  for (const plan of Array.isArray(plans) ? plans : []) {
+    const id = typeof plan?.opportunityId === "string" ? plan.opportunityId : null;
+    if (!id || !acceptedIds.has(id)) continue;
+    const planChainId = Number.isSafeInteger(plan.chainId) ? plan.chainId : null;
+    const input = ownEntry(byOpportunity, id);
+    if (input === undefined || input === null) {
+      if (planChainId === null) {
+        evaluations.push({ opportunityId: id, chainId: null, status: "VETOED", reason: "PLAN_CHAIN_UNKNOWN" });
+        continue;
+      }
+      if (!isKnownL1Chain(planChainId)) {
+        evaluations.push({ opportunityId: id, chainId: planChainId, status: "VETOED", reason: "L2_L1_DATA_FEE_UNACCOUNTED" });
+        continue;
+      }
+      evaluations.push({ opportunityId: id, chainId: planChainId, status: "NOT_SIZED" });
+      accepted.add(id);
+      continue;
+    }
+    if (input.chainId !== undefined && (typeof input.chainId !== "number" || !Number.isSafeInteger(input.chainId) || input.chainId <= 0)) {
+      evaluations.push({ opportunityId: id, chainId: planChainId, status: "VETOED", reason: "SIZING_CHAIN_INVALID" });
+      continue;
+    }
+    const chainId = input.chainId ?? planChainId;
+    if (chainId === null || chainId === undefined) {
+      evaluations.push({ opportunityId: id, chainId: null, status: "VETOED", reason: "PLAN_CHAIN_UNKNOWN" });
+      continue;
+    }
+    if (planChainId !== null && chainId !== planChainId) {
+      evaluations.push({ opportunityId: id, chainId: planChainId, status: "VETOED", reason: "SIZING_CHAIN_MISMATCH" });
+      continue;
+    }
+    let sized;
+    let acct;
+    try {
+      sized = sizeDepegFlashloan({ ...input, chainId, requireL1FeeOnL2: true });
+      if (sized) {
+        acct = computeDepegGasAccounting({
+          chainId: sized.chainId,
+          gasUnits: sized.gasUnits,
+          baseFeePerGasWei: sized.baseFeePerGasWei,
+          l1DataFeeWei: sized.l1DataFeeWei,
+          priorityBidWei: sized.priorityBidWei,
+          requireL1FeeOnL2: true,
+        });
+      }
+    } catch (err) {
+      evaluations.push({ opportunityId: id, chainId, status: "VETOED", reason: String(err?.code || "SIZING_ERROR"), detail: errText(err).slice(0, 160) });
+      continue;
+    }
+    if (!sized) {
+      evaluations.push({ opportunityId: id, chainId, status: "VETOED", reason: "FLASHLOAN_UNPROFITABLE" });
+      continue;
+    }
+    const netAfterAllWei = sized.grossProfitWei - acct.totalTxCostWei;
+    if (netAfterAllWei <= 0n || sized.netProfitAfterBidWei <= 0n) {
+      evaluations.push({ opportunityId: id, chainId, status: "VETOED", reason: "NET_AFTER_TOTAL_TX_COST_NON_POSITIVE", netAfterAllWei });
+      continue;
+    }
+    accepted.add(id);
+    hints.set(id, {
+      chainId: acct.chainId,
+      l1DataFeeWei: acct.l1DataFeeWei,
+      lenderId: sized.lenderId,
+      borrowAmount: sized.borrowAmount,
+      priorityFeeHintWei: sized.priorityFeePerGasWei,
+      // the signer subtracts L2 execution gas only: the L1 data fee is taken out of the profit it judges
+      maxExpectedProfitWei: sized.grossProfitWei - acct.l1DataFeeWei,
+    });
+    evaluations.push({
+      opportunityId: id,
+      chainId: acct.chainId,
+      status: "SIZED",
+      lenderId: sized.lenderId,
+      borrowAmount: sized.borrowAmount,
+      grossProfitWei: sized.grossProfitWei,
+      isL2Rollup: acct.isL2Rollup,
+      l1DataFeeWei: acct.l1DataFeeWei,
+      totalTxCostWei: acct.totalTxCostWei,
+      priorityBidWei: sized.priorityBidWei,
+      netProfitAfterBidWei: sized.netProfitAfterBidWei,
+      usedEntryVenues: sized.splitRoute?.entry?.usedVenueCount ?? null,
+    });
+  }
+  return { schema: DEPEG_SIZING_WIRING_SCHEMA, optimizerSchema: DEPEG_OPTIMIZER_SCHEMA, acceptedIds: accepted, hints, evaluations };
+}
+
+/** Status view of a sizing pass (Sets/Maps flattened). */
+export function summarizeDepegFlashloanSizing(fs_) {
+  if (!fs_) return null;
+  const evaluations = Array.isArray(fs_.evaluations) ? fs_.evaluations : [];
+  return {
+    schema: fs_.schema,
+    ...(fs_.optimizerSchema ? { optimizerSchema: fs_.optimizerSchema } : {}),
+    ...(fs_.error ? { error: fs_.error } : {}),
+    acceptedIds: [...(fs_.acceptedIds ?? [])],
+    sizedCount: evaluations.filter((e) => e.status === "SIZED").length,
+    vetoedCount: evaluations.filter((e) => e.status === "VETOED").length,
+    evaluations,
+  };
+}
+
+/**
+ * Armed: a FLASH_STEPS route whose amount is FROM_PLAN borrows the exact sized amount (raw units / flashUsdMicroToRaw,
+ * floor: never borrows more than sized). Plans without a usable scale keep the scanner amount.
+ */
+export function applyDepegSizedBorrow(plans, hints, routes) {
+  return (Array.isArray(plans) ? plans : []).map((p) => {
+    const h = hints?.get?.(p?.opportunityId);
+    const route = routes?.get?.(String(p?.opportunityId ?? "").toLowerCase());
+    if (!h || !route || route.path !== "FLASH_STEPS" || route.flash?.amount !== "FROM_PLAN" || !route.flashUsdMicroToRaw) return p;
+    let scale;
+    try {
+      scale = BigInt(route.flashUsdMicroToRaw);
+    } catch {
+      return p;
+    }
+    if (scale <= 0n) return p;
+    return { ...p, optimalFlashUsdMicro: h.borrowAmount / scale };
+  });
+}
+
+/** Armed: attach the optimizer's per-gas bid as the signer hint and cap the profit it judges (never overstated). */
+export function applyDepegSizingHints(builtPlans, hints) {
+  return (Array.isArray(builtPlans) ? builtPlans : []).map((bp) => {
+    const oid = String(bp?.id ?? "").startsWith("stable_depeg:") ? String(bp.id).slice("stable_depeg:".length) : null;
+    const h = oid !== null ? hints?.get?.(oid) : undefined;
+    if (!h) return bp;
+    const prior = typeof bp.expectedProfitWei === "bigint" ? bp.expectedProfitWei : null;
+    return {
+      ...bp,
+      priorityFeeHintWei: h.priorityFeeHintWei,
+      expectedProfitWei: prior !== null && prior < h.maxExpectedProfitWei ? prior : h.maxExpectedProfitWei,
+      ...(bp.v3 ? { v3: deductL1FeeFromV3(bp.v3, h.l1DataFeeWei) } : {}),
+    };
+  });
+}
+
+/**
+ * P0-1: the signer converts the live probed V3 minProfit with v3.profitToWei and judges it against L2 execution gas
+ * only. On an L2 the L1 data fee is a real cost too, so the converter deducts it: a probe at or below the L1 data fee
+ * becomes 0 wei (the signer refuses UNPROFITABLE: NET_BELOW_MIN) and every larger probe is judged net of it.
+ */
+export function deductL1FeeFromV3(v3, l1DataFeeWei) {
+  if (!v3 || typeof l1DataFeeWei !== "bigint" || l1DataFeeWei <= 0n || typeof v3.profitToWei !== "function") return v3;
+  const orig = v3.profitToWei;
+  return {
+    ...v3,
+    profitToWei: (raw) => {
+      const w = orig(raw);
+      return typeof w === "bigint" ? (w > l1DataFeeWei ? w - l1DataFeeWei : 0n) : null;
+    },
+  };
+}
+
+/** OP-Stack GasPriceOracle predeploy, and the chains this bot reads it on (Optimism, Unichain, World Chain, Base, testnets). */
+export const OP_STACK_GAS_PRICE_ORACLE = "0x420000000000000000000000000000000000000f";
+export const OP_STACK_L1_FEE_CHAIN_IDS = Object.freeze(new Set([10, 130, 480, 8453, 84532, 11155420]));
+/** The L1 base / blob fee can move between the read and inclusion: the oracle figure is padded by 25 %. */
+export const L1_DATA_FEE_HEADROOM_BPS = 12_500n;
+const FN_OP_GET_L1_FEE = defineFn("getL1Fee(bytes)", ["bytes"], ["uint256"]);
+
+/**
+ * Live L1 data fee (wei, padded) of one built plan from the OP-Stack oracle; null when this chain has no reader here or
+ * the oracle answers 0. The oracle prices an unsigned type-2 envelope holding the plan's calldata with the chain's cap
+ * values in the nonce / fee / gas fields, so the transaction that is signed is never larger than what was priced.
+ */
+export async function readOpStackL1DataFeeWei(bp, chainCfg, ethCall) {
+  if (!OP_STACK_L1_FEE_CHAIN_IDS.has(bp?.chainId)) return null;
+  const unsigned = bytesToHex(concatBytes(Uint8Array.of(0x02), rlpEncode([
+    bigintToBytes(BigInt(bp.chainId)), bigintToBytes(0xffff_ffffn), bigintToBytes(chainCfg.maxPriorityFeeWei), bigintToBytes(chainCfg.maxFeeWei),
+    bigintToBytes(chainCfg.maxGasLimit), hexToBytes(bp.to), new Uint8Array(0), hexToBytes(bp.data), [],
+  ])));
+  const [fee] = FN_OP_GET_L1_FEE.decode(await ethCall(bp.chainId, { to: OP_STACK_GAS_PRICE_ORACLE, data: FN_OP_GET_L1_FEE.data([unsigned]) }));
+  return fee > 0n ? ceilDiv(fee * L1_DATA_FEE_HEADROOM_BPS, BPS) : null;
+}
+
+/**
+ * KEEPERS-B-11 on the armed path. The signer judges L2 execution gas only, so every built plan that is not on a
+ * validated KNOWN_L1_CHAIN_IDS chain gets its L1 data fee here, with or without a sizing source (a plan whose chain id
+ * is not a positive safe integer is skipped CHAIN_ID_INVALID):
+ *   - fee: the sizing hint's (applyDepegSizingHints already deducted it), else `readL1Fee` (the live oracle). No fee, a
+ *     failed read or a chain that is not armed skips the plan (L2_L1_DATA_FEE_UNACCOUNTED): never sent unpriced;
+ *   - net profit: the probed profit is judged net of the fee (deductL1FeeFromV3; expectedProfitWei reduced alike);
+ *   - cost cap: gasLimitCap keeps fee + gasLimit x maxFee inside the chain's per-transaction cap (no room -> skipped).
+ */
+export async function accountDepegL1DataFees(builtPlans, { chains, hints = null, readL1Fee }) {
+  const plans = [];
+  const skipped = [];
+  for (const bp of Array.isArray(builtPlans) ? builtPlans : []) {
+    // P2-1: only a validated chain id on the no-data-fee list passes unpriced. "8453", 8453n, undefined, 0 and -1 are
+    // not L1 chains: a malformed id is refused, never treated as an L1.
+    if (isKnownL1Chain(bp?.chainId)) {
+      plans.push(bp);
+      continue;
+    }
+    if (!isL2RollupChain(bp?.chainId)) {
+      skipped.push({ id: bp?.id ?? null, reason: "CHAIN_ID_INVALID: plan chain id is not a positive safe integer" });
+      continue;
+    }
+    const cfg = chains?.get?.(bp.chainId);
+    const hinted = hints?.get?.(String(bp.id).slice("stable_depeg:".length))?.l1DataFeeWei;
+    const fromHint = typeof hinted === "bigint" && hinted > 0n;
+    let fee = fromHint ? hinted : null;
+    let why = "no L1 data fee source for this chain";
+    if (fee === null && cfg) {
+      try {
+        fee = await readL1Fee(bp, cfg);
+      } catch (e) {
+        why = `L1 data fee read failed (${errText(e, 80)})`;
+      }
+    }
+    if (typeof fee !== "bigint" || fee <= 0n || !cfg || !(cfg.maxFeeWei > 0n)) {
+      skipped.push({ id: bp.id, reason: `L2_L1_DATA_FEE_UNACCOUNTED: ${why}` });
+      continue;
+    }
+    const gasLimitCap = fee < cfg.maxTxCostWei ? (cfg.maxTxCostWei - fee) / cfg.maxFeeWei : 0n;
+    if (gasLimitCap < 21_000n) {
+      skipped.push({ id: bp.id, reason: `TX_COST_ABOVE_CAP: L1 data fee ${fee} leaves no room under the per-transaction cap` });
+      continue;
+    }
+    const prior = typeof bp.expectedProfitWei === "bigint" ? bp.expectedProfitWei : null;
+    plans.push(fromHint ? { ...bp, gasLimitCap } : {
+      ...bp,
+      gasLimitCap,
+      expectedProfitWei: prior === null ? null : prior > fee ? prior - fee : 0n,
+      ...(bp.v3 ? { v3: deductL1FeeFromV3(bp.v3, fee) } : {}),
+    });
+  }
+  return { plans, skipped };
+}
+
+/** Canonical V3 flash kind of each depeg optimizer lender (UNIV4 / SKY_FLASH have no executor flash path). */
+const DEPEG_LENDER_FLASH_KIND = Object.freeze({ BALANCER: "BALANCER", MORPHO: "MORPHO", AAVE_V3: "AAVE" });
+const FLASH_KIND_NAME_BY_ID = Object.freeze({ 0: "MORPHO", 1: "BALANCER", 2: "AAVE", 3: "EULER" });
+
+function routeFlashKindName(kind) {
+  if (typeof kind === "number" && Number.isSafeInteger(kind)) return Object.hasOwn(FLASH_KIND_NAME_BY_ID, kind) ? FLASH_KIND_NAME_BY_ID[kind] : null;
+  if (typeof kind !== "string") return null;
+  if (/^\d$/.test(kind)) return Object.hasOwn(FLASH_KIND_NAME_BY_ID, kind) ? FLASH_KIND_NAME_BY_ID[kind] : null;
+  const k = kind.toUpperCase();
+  return Object.values(FLASH_KIND_NAME_BY_ID).includes(k) ? k : null;
+}
+
+/** P2-3: a route whose chain differs from its scan plan's chain never binds. */
+export function reconcileDepegRouteChains(plans, acceptedIds, routes) {
+  const out = new Set(acceptedIds ?? []);
+  const skipped = [];
+  for (const p of Array.isArray(plans) ? plans : []) {
+    const id = p?.opportunityId;
+    if (!id || !out.has(id)) continue;
+    const route = routes?.get?.(String(id).toLowerCase());
+    if (!route || !Number.isSafeInteger(p.chainId)) continue;
+    if (Number(route.chainId) !== p.chainId) {
+      out.delete(id);
+      skipped.push({ id: `stable_depeg:${id}`, reason: `ROUTE_CHAIN_MISMATCH: route ${String(route.chainId).slice(0, 12)} != plan ${p.chainId}` });
+    }
+  }
+  return { acceptedIds: out, skipped };
+}
+
+/**
+ * P1-5: a sized opportunity binds only to a route that executes what was sized: same chain, a FLASH_STEPS route (a
+ * BATCH_STEPS route cannot carry the sized flash loan), the same lender (BALANCER / MORPHO / AAVE_V3 -> AAVE), and
+ * either a FROM_PLAN amount or a fixed amount equal to the sized borrow. Anything else is vetoed.
+ */
+export function reconcileDepegSizingWithRoutes(plans, acceptedIds, hints, routes) {
+  const out = new Set(acceptedIds ?? []);
+  const skipped = [];
+  const veto = (id, reason) => {
+    out.delete(id);
+    skipped.push({ id: `stable_depeg:${id}`, reason });
+  };
+  for (const p of Array.isArray(plans) ? plans : []) {
+    const id = p?.opportunityId;
+    if (!id || !out.has(id)) continue;
+    const h = hints?.get?.(id);
+    const route = routes?.get?.(String(id).toLowerCase());
+    if (!h || !route) continue;
+    if (Number(route.chainId) !== h.chainId) {
+      veto(id, "SIZING_ROUTE_CHAIN_MISMATCH");
+      continue;
+    }
+    if (route.path !== "FLASH_STEPS") {
+      veto(id, "SIZING_ROUTE_NOT_FLASH");
+      continue;
+    }
+    const want = Object.hasOwn(DEPEG_LENDER_FLASH_KIND, h.lenderId) ? DEPEG_LENDER_FLASH_KIND[h.lenderId] : null;
+    if (want === null) {
+      veto(id, `SIZING_LENDER_NOT_EXECUTABLE: ${String(h.lenderId).slice(0, 24)}`);
+      continue;
+    }
+    if (routeFlashKindName(route.flash?.kind) !== want) {
+      veto(id, `SIZING_LENDER_MISMATCH: sized ${h.lenderId}, route ${String(route.flash?.kind).slice(0, 24)}`);
+      continue;
+    }
+    const amt = route.flash?.amount;
+    if (amt !== "FROM_PLAN") {
+      let fixed = null;
+      try {
+        fixed = typeof amt === "bigint" ? amt : /^\d{1,78}$/.test(String(amt ?? "")) ? BigInt(String(amt)) : null;
+      } catch {
+        fixed = null;
+      }
+      if (fixed !== h.borrowAmount) {
+        veto(id, "SIZING_AMOUNT_MISMATCH");
+        continue;
+      }
+    } else {
+      let scale = null;
+      try {
+        scale = BigInt(route.flashUsdMicroToRaw);
+      } catch {
+        scale = null;
+      }
+      if (scale === null || scale <= 0n || h.borrowAmount / scale <= 0n) {
+        veto(id, "SIZING_FROM_PLAN_UNSCALABLE");
+        continue;
+      }
+    }
+  }
+  return { acceptedIds: out, skipped };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1199,6 +1596,29 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
   const nativeUsdMicro = nativeUsdMicroFromEnv(env, "STABLE_DEPEG", null);
   const nativeUsdByChain = new Map([...armedConfig.chains.keys()].map((cid) => [cid, nativeUsdMicroForChain(env, "STABLE_DEPEG", cid, null)]));
   const nativeUsdFor = (cid) => (nativeUsdByChain.has(cid) ? nativeUsdByChain.get(cid) : nativeUsdMicro);
+  const tokenAllowlist = loadDepegTokenAllowlist(env);
+  // The scan hurdle STABLE_DEPEG_MIN_NET_PROFIT_USD is judged on scanner estimates. The signer judges the live probed
+  // profit after gas against minNetProfitWei, which defaults to 1 wei: lift it to the same USD floor on every armed chain
+  // (a higher STABLE_DEPEG_MIN_NET_PROFIT_WEI_<chainId> still wins; it is never lowered). P1-2: a floor that is not
+  // positive, or a chain with no native USD price to convert it with, refuses the armed start instead of leaving that
+  // chain at 1 wei.
+  const usdFloorMicro = cfg.scanner?.minNetProfitUsdMicro;
+  if (typeof usdFloorMicro !== "bigint" || usdFloorMicro <= 0n) throw new SafetyError("BAD_CONFIG", "STABLE_DEPEG_MIN_NET_PROFIT_USD must be greater than 0");
+  for (const c of armedConfig.chains.values()) {
+    const usdFloorWei = usdMicroToWei(usdFloorMicro, nativeUsdFor(c.chainId));
+    if (typeof usdFloorWei !== "bigint" || usdFloorWei <= 0n) {
+      throw new SafetyError("BAD_CONFIG", `chain ${c.chainId}: STABLE_DEPEG_MIN_NET_PROFIT_USD cannot be converted to wei; set STABLE_DEPEG_NATIVE_USD or STABLE_DEPEG_NATIVE_USD_${c.chainId}`);
+    }
+    if (typeof c.minNetProfitWei !== "bigint" || usdFloorWei > c.minNetProfitWei) c.minNetProfitWei = usdFloorWei;
+  }
+  // W69 review round 2: the token allowlist is mandatory to arm. The forbidden-address set has no entries at all for
+  // Base, HyperEVM, X Layer or Plasma, and a blocklist is never complete on any chain, so an armed chain without its
+  // own non-empty allowlist entry refuses the start (before any key is read) instead of trading on symbols alone.
+  for (const c of armedConfig.chains.values()) {
+    if (!hasDepegTokenAllowlistFor(tokenAllowlist, c.chainId)) {
+      throw new SafetyError("BAD_CONFIG", `chain ${c.chainId}: STABLE_DEPEG_TOKEN_ALLOWLIST_JSON has no token allowlist for this chain; it is required to arm`);
+    }
+  }
   const bridge = signerBreakerBridge({ breaker, armedConfig, nativeUsdFor });
   const eventsFile = path.join(cfg.stateDir, "events.jsonl");
   const session = await openEvmLiveSession({
@@ -1220,16 +1640,27 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
   });
   const executorByChain = new Map([...armedConfig.chains.values()].filter((c) => c.executorV3).map((c) => [c.chainId, c.executorV3]));
   // P2-2: only routes that bind on an armed executor count as atomic (routes are fixed for the process lifetime).
-  const atomicRouteIds = new Set([...routes].filter(([, r]) => isBindableAtomicDepegRoute(r, { executorByChain, nativeUsdMicro: nativeUsdFor })).map(([k]) => k));
+  const atomicRouteIds = new Set([...routes].filter(([, r]) => isBindableAtomicDepegRoute(r, { executorByChain, nativeUsdMicro: nativeUsdFor, tokenAllowlist })).map(([k]) => k));
   return {
     signerAddress: session.signerAddress,
     chains: session.chains,
     session,
     isAtomicRoute: (opportunityId) => atomicRouteIds.has(String(opportunityId ?? "").toLowerCase()),
-    async execute({ plans, acceptedIds }) {
-      const built = buildDepegLivePlans({ plans, acceptedIds, routes, executorByChain, nativeUsdMicro: nativeUsdFor });
-      const res = await session.executePlans(built.plans);
-      return { ...res, planSkips: built.skipped };
+    async execute({ plans, acceptedIds, flashSizing = null }) {
+      // route chain must be the plan's chain; with sizing, the route must execute exactly what was sized
+      const chainChecked = reconcileDepegRouteChains(plans, acceptedIds, routes);
+      const rec = flashSizing
+        ? reconcileDepegSizingWithRoutes(plans, chainChecked.acceptedIds, flashSizing, routes)
+        : { acceptedIds: chainChecked.acceptedIds, skipped: [] };
+      const sizedPlans = flashSizing ? applyDepegSizedBorrow(plans, flashSizing, routes) : plans;
+      const built = buildDepegLivePlans({ plans: sizedPlans, acceptedIds: rec.acceptedIds, routes, executorByChain, nativeUsdMicro: nativeUsdFor, tokenAllowlist });
+      const priced = await accountDepegL1DataFees(flashSizing ? applyDepegSizingHints(built.plans, flashSizing) : built.plans, {
+        chains: armedConfig.chains,
+        hints: flashSizing,
+        readL1Fee: (bp, chainCfg) => readOpStackL1DataFeeWei(bp, chainCfg, session.ethCall),
+      });
+      const res = await session.executePlans(priced.plans);
+      return { ...res, planSkips: [...chainChecked.skipped, ...rec.skipped, ...built.skipped, ...priced.skipped] };
     },
     statusFields: () => session.statusFields(),
     close: () => session.close(),
@@ -1323,6 +1754,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
           say,
           curveQuoteHook,
           live,
+          flashloanSizing: deps.flashloanSizing ?? null,
         });
       },
       {

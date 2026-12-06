@@ -465,6 +465,17 @@ export function encodeExecuteBatchSteps({ steps, profitToken, minProfit }) {
   return encodeFunctionCall(V3_SIGNATURES.executeBatchSteps, [v.map(stepTuple), reqAddr(profitToken, "profitToken"), reqMinProfit(minProfit)]);
 }
 
+/**
+ * Own-property dispatch lookup: every dispatch table in this module is read through here, so an inherited
+ * Object.prototype key ("constructor", "toString", "__proto__", "valueOf", ...) can never resolve to an implicit
+ * builder/encoder. Returns undefined for any key the table does not own.
+ */
+export function ownDispatch(table, key) {
+  if (typeof key !== "string" && typeof key !== "number") return undefined;
+  const k = String(key);
+  return Object.hasOwn(table, k) ? table[k] : undefined;
+}
+
 export const V3_PATHS = Object.freeze({
   UNIV4_UNLOCK: encodeExecuteUniV4Unlock,
   FLASH_STEPS: encodeExecuteFlashSteps,
@@ -479,8 +490,8 @@ export const V3_PATHS = Object.freeze({
  * here, so a bad plan throws before any simulation.
  */
 export function bindV3Call(path, args) {
-  const enc = V3_PATHS[path];
-  if (!enc) throw new LiveSignerError("V3_INVALID", `unknown V3 path ${String(path).slice(0, 24)}`);
+  const enc = ownDispatch(V3_PATHS, path);
+  if (typeof enc !== "function") throw new LiveSignerError("V3_INVALID", `unknown V3 path ${String(path).slice(0, 24)}`);
   const floor = reqMinProfit(args.minProfit);
   const profitToken = path === "MORPHO_PRELIQ" ? reqAddr(args.loanToken, "loanToken") : reqAddr(args.profitToken, "profitToken");
   const data = enc({ ...args, minProfit: floor });
@@ -595,9 +606,9 @@ export const STEP_BUILDERS = Object.freeze({
 export function buildStepsFromTemplate(templates, ctx = {}) {
   if (!Array.isArray(templates) || templates.length === 0) throw new LiveSignerError("V3_INVALID", "route template needs steps");
   return templates.map((tpl, i) => {
-    const kind = String(tpl?.kind ?? "");
-    const b = STEP_BUILDERS[kind];
-    if (!b) throw new LiveSignerError("V3_INVALID", `step ${i}: unknown step kind ${kind.slice(0, 32)}`);
+    const kind = typeof tpl?.kind === "string" ? tpl.kind : "";
+    const b = ownDispatch(STEP_BUILDERS, kind);
+    if (typeof b !== "function") throw new LiveSignerError("V3_INVALID", `UNKNOWN_STEP_KIND: step ${i}: unknown step kind ${kind.slice(0, 32)}`);
     const fill = (v) => (v === "$EXECUTOR" ? ctx.executor : v);
     const t = Object.fromEntries(Object.entries(tpl).map(([k, v]) => [k, fill(v)]));
     try {
@@ -724,10 +735,20 @@ export function parseRouteTable(raw, what = "routes") {
   return out;
 }
 
+const FLASH_KIND_IDS = new Set(Object.values(FLASH_KIND));
 const flashKindOf = (k) => {
-  if (typeof k === "number" || /^\d$/.test(String(k))) return Number(k);
-  const v = FLASH_KIND[String(k ?? "").toUpperCase()];
-  if (v === undefined) throw new LiveSignerError("V3_INVALID", "flash.kind must be MORPHO, BALANCER, AAVE or EULER");
+  // strict: only a safe-integer id or a string (never an array / boolean / object coerced through String())
+  if (typeof k === "number") {
+    if (Number.isSafeInteger(k) && FLASH_KIND_IDS.has(k)) return k;
+    throw new LiveSignerError("V3_INVALID", "flash.kind must be MORPHO, BALANCER, AAVE or EULER");
+  }
+  if (typeof k !== "string") throw new LiveSignerError("V3_INVALID", "flash.kind must be MORPHO, BALANCER, AAVE or EULER");
+  if (/^\d$/.test(k)) {
+    if (FLASH_KIND_IDS.has(Number(k))) return Number(k);
+    throw new LiveSignerError("V3_INVALID", "flash.kind must be MORPHO, BALANCER, AAVE or EULER");
+  }
+  const v = ownDispatch(FLASH_KIND, k.toUpperCase());
+  if (typeof v !== "number") throw new LiveSignerError("V3_INVALID", "flash.kind must be MORPHO, BALANCER, AAVE or EULER");
   return v;
 };
 
@@ -750,7 +771,10 @@ export const WRAPPED_NATIVE_BY_CHAIN = Object.freeze({
 export function isWrappedNativeToken(chainId, token) {
   const t = lc(token);
   if (t === NATIVE) return true;
-  const w = WRAPPED_NATIVE_BY_CHAIN[Number(chainId)];
+  // strict chain id: a safe integer or a canonical decimal string (never true, [1], "0x1" or " 1")
+  const cid = typeof chainId === "number" ? chainId : typeof chainId === "string" && /^[1-9]\d{0,15}$/.test(chainId) ? Number(chainId) : NaN;
+  if (!Number.isSafeInteger(cid) || cid <= 0) return false;
+  const w = ownDispatch(WRAPPED_NATIVE_BY_CHAIN, cid);
   return Boolean(w && t === w);
 }
 

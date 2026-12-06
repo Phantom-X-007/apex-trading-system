@@ -204,7 +204,13 @@ describe("P2-2: openOracleRebaseLive reports only bindable routes as atomic", ()
     const mock = createMockEvm({ executor: EXECUTOR, onCall: () => null });
     try {
       const keyFile = writeKeyFile(dir);
-      const routes = { good: flashRoute(), "no-scale": flashRoute({ flashUsdMicroToRaw: undefined }), "other-chain": flashRoute({ chainId: 8453 }) };
+      // W68: atomic also requires the KEEPERS-B-7 lint, so "good" is token-flat (WETH -> vault shares -> WETH);
+      // the single-step fixture redeems shares it never bought (STEP_INPUT_LOAN_TOKEN_MISMATCH) and stays gated.
+      const flat = flashRoute({ steps: [
+        { kind: "uniV3ExactInputSingle", router: A(0x33), tokenIn: WETH, tokenOut: A(0x31), fee: 100, recipient: "$EXECUTOR" },
+        { kind: "erc4626Redeem", vault: A(0x31), asset: WETH, receiver: "$EXECUTOR", owner: "$EXECUTOR" },
+      ] });
+      const routes = { good: flat, "no-scale": { ...flat, flashUsdMicroToRaw: undefined }, "other-chain": { ...flat, chainId: 8453 }, "non-flat": flashRoute() };
       const env = { ...armedEnv("ORACLE_REBASE", { keyFile, executor: EXECUTOR }), ORACLE_REBASE_EXECUTION_ROUTES_JSON: JSON.stringify(routes) };
       const stateDir = path.join(dir, "state");
       const cfg = buildConfig({ ...env, ORACLE_REBASE_LIVE_ARMED: "0" }, { stateDir });
@@ -213,7 +219,7 @@ describe("P2-2: openOracleRebaseLive reports only bindable routes as atomic", ()
         deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } }, now: () => NOW,
       });
       try {
-        assert.deepEqual(["good", "no-scale", "other-chain", "missing"].map((id) => live.isAtomicRoute(id)), [true, false, false, false]);
+        assert.deepEqual(["good", "no-scale", "other-chain", "non-flat", "missing"].map((id) => live.isAtomicRoute(id)), [true, false, false, false, false]);
       } finally {
         live.close();
       }
