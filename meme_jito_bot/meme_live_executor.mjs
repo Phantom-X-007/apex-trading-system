@@ -220,18 +220,34 @@ export function createLivePositionLedger({ file, nowFn = () => Date.now() }) {
 
 /**
  * Pure: the payer's confirmed balance change in one landed transaction (`getTransaction`, json encoding): SOL lamports
- * (fee payer = account 0) plus its WSOL token units, and its units of `mint`. Null for anything unusable; never throws.
+ * (fee payer = account 0) plus its WSOL token units, its units of `mint`, and (when `tokenAta` is present in the
+ * transaction's account keys) the lamport rent delta locked into or reclaimed from `tokenAta`. Null for anything
+ * unusable; never throws.
  */
-export function confirmedWalletDelta(tx, { payer, mint }) {
+export function confirmedWalletDelta(tx, { payer, mint, tokenAta = null }) {
   try {
     const meta = tx?.meta;
-    const keys = tx?.transaction?.message?.accountKeys;
-    if (!meta || !Array.isArray(keys) || keys[0] !== payer || tx.slot === undefined || tx.slot === null) return null;
+    const staticKeys = tx?.transaction?.message?.accountKeys;
+    if (!meta || !Array.isArray(staticKeys) || staticKeys[0] !== payer || tx.slot === undefined || tx.slot === null) return null;
+    const loaded = meta.loadedAddresses ?? {};
+    const keys = [...staticKeys, ...(loaded.writable ?? []), ...(loaded.readonly ?? [])];
     const units = (list, m) => list.filter((b) => b?.owner === payer && b?.mint === m).reduce((s, b) => s + BigInt(String(b.uiTokenAmount.amount)), 0n);
     const pre = meta.preTokenBalances ?? [];
     const post = meta.postTokenBalances ?? [];
     const sol = BigInt(String(meta.postBalances[0])) - BigInt(String(meta.preBalances[0])) + units(post, WSOL_MINT) - units(pre, WSOL_MINT);
-    return { slot: String(tx.slot), solDeltaLamports: sol.toString(), tokenDeltaUnits: (units(post, mint) - units(pre, mint)).toString() };
+    let ataRentDelta = 0n;
+    if (tokenAta && Array.isArray(meta.preBalances) && Array.isArray(meta.postBalances)) {
+      const iAta = keys.indexOf(tokenAta);
+      if (iAta > 0 && iAta < meta.preBalances.length && iAta < meta.postBalances.length) {
+        ataRentDelta = BigInt(String(meta.postBalances[iAta])) - BigInt(String(meta.preBalances[iAta]));
+      }
+    }
+    return {
+      slot: String(tx.slot),
+      solDeltaLamports: sol.toString(),
+      tokenDeltaUnits: (units(post, mint) - units(pre, mint)).toString(),
+      ...(ataRentDelta !== 0n ? { ataRentDeltaLamports: ataRentDelta.toString() } : {}),
+    };
   } catch {
     return null;
   }
@@ -292,6 +308,11 @@ export function createLiveRiskLedger({ file, latchFile, nowFn = () => Date.now()
   };
   const deltas = (positionId) => rows.filter((r) => r.kind === "delta" && r.positionId === positionId);
   const pnlOf = (positionId) => deltas(positionId).reduce((s, r) => s + BigInt(r.solDeltaLamports), 0n);
+  const ataRentOf = (positionId) => {
+    const net = deltas(positionId).reduce((s, r) => s + (r.ataRentDeltaLamports && SIGNED_INT.test(r.ataRentDeltaLamports) ? BigInt(r.ataRentDeltaLamports) : 0n), 0n);
+    if (net <= 0n) return 0n;
+    return net > ENTRY_RENT_ALLOWANCE_LAMPORTS ? ENTRY_RENT_ALLOWANCE_LAMPORTS : net;
+  };
   function totals(now = nowFn()) {
     let daily = 0n;
     let rolling = 0n;
@@ -300,9 +321,10 @@ export function createLiveRiskLedger({ file, latchFile, nowFn = () => Date.now()
     for (const r of rows) {
       if (r.kind === "close") {
         const pnl = BigInt(r.pnlLamports);
+        const streakPnl = r.streakPnlLamports !== undefined && SIGNED_INT.test(r.streakPnlLamports) ? BigInt(r.streakPnlLamports) : pnl;
         if (Math.floor(r.atMs / DAY_MS) === Math.floor(now / DAY_MS)) daily += pnl;
         if (r.atMs > now - DAY_MS) rolling += pnl;
-        if (r.streak !== false) streak = pnl < 0n ? streak + 1 : 0;
+        if (r.streak !== false) streak = streakPnl < 0n ? streak + 1 : 0;
       }
       if (r.kind === "latch") latchOpen = true;
       if (r.kind === "clear") [latchOpen, streak] = [false, 0];
@@ -325,14 +347,25 @@ export function createLiveRiskLedger({ file, latchFile, nowFn = () => Date.now()
       if (!sigs.has(fields.txSignature)) append({ kind: "delta", ...fields });
     },
     recordClose(positionId, { streak = true } = {}) {
-      if (!closed.has(positionId)) append({ kind: "close", positionId, pnlLamports: pnlOf(positionId).toString(), streak });
+      if (!closed.has(positionId)) {
+        const pnl = pnlOf(positionId);
+        const ataRent = ataRentOf(positionId);
+        append({
+          kind: "close",
+          positionId,
+          pnlLamports: pnl.toString(),
+          ...(ataRent > 0n ? { ataRentLamports: ataRent.toString(), streakPnlLamports: (pnl + ataRent).toString() } : {}),
+          streak,
+        });
+      }
     },
-    /** Latch file first, then the row: a crash in between still reads latched (fail closed). */
+    /** Latch file first, then the row: a crash in between still reads latched (fail closed); a failed write never appends a latch row that restart could misread as an owner clear. */
     latch(reason) {
       try {
         if (!present(latchFile)) writeDurableJson(latchFile, { schema: RISK_SCHEMA, reason, atMs: nowFn() });
       } catch {
         unreadable = "LIVE_LOSS_LATCH_WRITE_FAILED";
+        return;
       }
       if (!totals().latchOpen) append({ kind: "latch", reason });
     },
@@ -700,18 +733,21 @@ export async function createMemeLiveRuntime({
 
     /** Confirmed deltas for landed bundles, then a close row per finished position (all of its deltas read). */
     async function settleRisk() {
-      // Parallel, at most 16 per tick, a failed signature retried after 1 s: a hung RPC costs one 2 s timeout per tick.
+      // Runs OUTSIDE runSerialized so a hung getTransaction NEVER delays an exit in enqueue/onRecords or a max-hold tick.
       const due = unreadDeltas().filter((e) => !(nowFn() < (deltaRetryAt.get(e.txSignature) ?? 0))).slice(0, 16);
       await Promise.all(due.map(async (e) => {
         let d = null;
         try {
-          d = confirmedWalletDelta(await readTx(e.txSignature), { payer: signer.publicKey, mint: e.meta.mint });
+          const pos = ledger.get(e.meta.positionId);
+          d = confirmedWalletDelta(await readTx(e.txSignature), { payer: signer.publicKey, mint: e.meta.mint, tokenAta: pos?.tokenAta ?? null });
         } catch {
           d = null; // stays unread: openings refused until it reads
         }
+        if (state.released) return;
         if (d) risk.recordDelta({ txSignature: e.txSignature, positionId: e.meta.positionId, side: e.meta.side, ...d });
         else deltaRetryAt.set(e.txSignature, nowFn() + 1_000);
       }));
+      if (state.released) return;
       const unread = new Set(unreadDeltas().map((e) => e.meta.positionId));
       for (const p of ledger.list()) {
         if (risk.isClosed(p.positionId) || unread.has(p.positionId)) continue;
@@ -728,6 +764,8 @@ export async function createMemeLiveRuntime({
       /** When the last fetch was STARTED (success or failure): rate-limits attempts to one per TIP_FLOOR_REFRESH_MS. */
       tipFloorAttemptAtMs: null,
       tipFloorInFlight: null,
+      riskSettleInFlight: null,
+      lastDecisionAgeMs: null,
       lastReconcileMs: 0,
       lastTick: null,
       queue: [],
@@ -736,6 +774,20 @@ export async function createMemeLiveRuntime({
       tickInFlight: null,
       released: false,
     };
+    /** Single-flight background risk settlement off the serialized execution queue (never delays exits). */
+    function kickSettleRisk() {
+      if (state.released) return Promise.resolve();
+      if (state.riskSettleInFlight) return state.riskSettleInFlight;
+      const p = settleRisk()
+        .catch((err) => {
+          if (typeof onEvent === "function") onEvent("LIVE_RISK_ERROR", { detail: scrubSecrets(err?.message ?? "error").slice(0, 160) });
+        })
+        .finally(() => {
+          if (state.riskSettleInFlight === p) state.riskSettleInFlight = null;
+        });
+      state.riskSettleInFlight = p;
+      return p;
+    }
     const stats = { entriesSubmitted: 0, exitsSubmitted: 0, entriesSkipped: 0, skipped: {} };
     const skip = (reason) => {
       stats.entriesSkipped += 1;
@@ -813,6 +865,7 @@ export async function createMemeLiveRuntime({
       if (entriesOff()) return skip("LIVE_ENTRIES_OFF");
       const maxAge = cfg.maxDecisionAgeMs ?? LIVE_MAX_DECISION_AGE_MS[action.strategy] ?? Math.min(...Object.values(LIVE_MAX_DECISION_AGE_MS));
       const decisionMs = record.decision?.ms;
+      if (Number.isSafeInteger(decisionMs)) state.lastDecisionAgeMs = nowFn() - decisionMs;
       if (!Number.isSafeInteger(decisionMs) || nowFn() - decisionMs > maxAge) return skip("LIVE_DECISION_STALE");
       if (decisionMs - nowFn() > maxAge) return skip("LIVE_DECISION_CLOCK_SKEW"); // relay clock ahead: age unknowable
       const riskBlocked = liveRiskBlock(budget);
@@ -1058,10 +1111,7 @@ export async function createMemeLiveRuntime({
         const fresh = ledger.get(p.positionId);
         if (fresh.exitRequested) await submitExit(fresh);
       }
-      // After exits: a slow or failing delta read never delays a reduction (it only keeps openings refused).
-      await settleRisk().catch((err) => {
-        if (typeof onEvent === "function") onEvent("LIVE_RISK_ERROR", { detail: scrubSecrets(err?.message ?? "error").slice(0, 160) });
-      });
+      // Risk settlement is kicked off OUTSIDE runSerialized in tick()/onRecords() so a slow getTransaction NEVER delays exits.
       await gas.refresh();
       state.lastTick = { atMs: now, reconciled };
       return state.lastTick;
@@ -1069,12 +1119,19 @@ export async function createMemeLiveRuntime({
 
     function tick({ force = false } = {}) {
       if (!force && state.tickInFlight) return state.tickInFlight;
-      const p = runSerialized(() => runTick({ force }));
-      state.tickInFlight = p;
-      p.finally(() => {
+      const core = runSerialized(() => runTick({ force }));
+      const p = core.finally(() => {
         if (state.tickInFlight === p) state.tickInFlight = null;
       });
-      return p;
+      state.tickInFlight = p;
+      if (!force) {
+        core.then(() => { kickSettleRisk(); }, () => {});
+        return p;
+      }
+      return core.then(async (res) => {
+        await kickSettleRisk();
+        return res;
+      });
     }
 
     /**
@@ -1162,6 +1219,7 @@ export async function createMemeLiveRuntime({
           await drain();
           await runTick({ force: true });
         });
+        kickSettleRisk();
       },
       /** Non-blocking variant for the bus session's synchronous observer. */
       enqueue(records) {
@@ -1192,6 +1250,7 @@ export async function createMemeLiveRuntime({
           rollingPnlLamports: t.rolling.toString(),
           dailyLossCapLamports: cfg.dailyLossCap.toString(),
           unreadDeltas: unread,
+          lastDecisionAgeMs: state.lastDecisionAgeMs,
         };
         return {
           liveRisk,

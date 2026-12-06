@@ -320,3 +320,108 @@ test('confirmedWalletDelta: payer SOL + WSOL lamports and the mint units; refuse
   assert.equal(confirmedWalletDelta(null, { payer: PAYER, mint }), null);
   assert.ok(!existsSync(join(tmpdir(), LIVE_LOSS_LATCH_FILE)));
 });
+
+test('review P1: a hung getTransaction never delays an arriving exit_fill while still blocking entries fail-closed', async (t) => {
+  const dir = temp(t);
+  const w = world();
+  const clock = { now: 1_900_000_000_000 };
+  let releaseGetTx = null;
+  let getTxStarted = false;
+  const slowFetch = async (url, init) => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+    if (body?.method === 'getTransaction') {
+      getTxStarted = true;
+      await new Promise((resolve) => { releaseGetTx = resolve; });
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: null }), { status: 200 });
+    }
+    return w.ctl.fetch(url, init);
+  };
+  const live = await createMemeLiveRuntime({
+    env: liveEnv(), stateDir: dir, limits: { maxConcurrent: 3, maxTipLamports: 20_000_000n }, fetchImpl: slowFetch,
+    signerLockDir: join(dir, 'locks'), haltPaths: [join(dir, 'GLOBAL_HALT'), join(dir, 'HALT')], swapProvider: w.provider, nowFn: () => clock.now,
+  });
+  t.after(() => { releaseGetTx?.(); live.release(); });
+  const mint = F.pubkeyFor('w67-slow-tx-mint');
+  const other = F.pubkeyFor('w67-slow-tx-other');
+  const mintAcct = () => { const b = Buffer.alloc(82); b[45] = 1; return { lamports: 1_461_600n, owner: S.SPL_TOKEN_PROGRAM_ID, data: b }; };
+  w.net.setAccount(mint, mintAcct());
+  w.net.setAccount(other, mintAcct());
+  const rec = (asset, ref) => ({ decision: { slot: 1, ms: clock.now, index: 0 }, market: { chain: 'solana', venue: 'pump.fun', asset }, actions: [{ kind: 'entry_intent', strategy: 'M1', budgetLamports: STAKE, triggerRef: ref }] });
+
+  await live.onRecords([rec(mint, 'open-1')]);
+  assert.equal(w.net.calls.sentBundles.length, 1);
+  w.landAll();
+  clock.now += 1_500; // past reconcileMs so non-force tick reconciles LANDED -> OPEN and kicks settleRisk
+  await live.tick();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(getTxStarted, true, 'background settleRisk must be actively waiting on getTransaction');
+  assert.equal(live.ledger.list()[0].status, 'OPEN');
+
+  // While getTransaction is STILL hung, a new entry MUST be refused (LIVE_DELTA_UNREAD)...
+  await live.onRecords([rec(other, 'blocked-while-hung')]);
+  assert.equal(w.net.calls.sentBundles.length, 1);
+  assert.equal(live.statusFields().liveRisk.blocked, 'LIVE_DELTA_UNREAD');
+
+  // ...and an arriving exit_fill MUST send IMMEDIATELY without waiting for getTransaction!
+  const t0 = Date.now();
+  await live.onRecords([{ decision: { slot: 2, ms: clock.now, index: 0 }, market: { chain: 'solana', venue: 'pump.fun', asset: mint }, actions: [{ kind: 'exit_fill', strategy: 'M1', closed: true, reason: 'dev_or_top5_sell' }] }]);
+  const elapsedMs = Date.now() - t0;
+  assert.equal(w.net.calls.sentBundles.length, 2, 'exit bundle went out while getTransaction was still hung');
+  assert.ok(elapsedMs < 500, `exit must not block on hung getTransaction (took ${elapsedMs}ms)`);
+  releaseGetTx?.();
+});
+
+test('review P2-1: a failed LIVE_LOSS_LATCH file write never appends a latch row that restart could misread as an owner clear', async (t) => {
+  const dir = temp(t);
+  const clock = { now: 1_900_000_000_000 };
+  const closeRows = Array.from({ length: 5 }, (_, i) =>
+    JSON.stringify({ schema: 'apex.meme_jito_bot.live_risk.v1', kind: 'close', positionId: `p${i}`, pnlLamports: '-100000000', streak: true, atMs: clock.now - 1000 + i })
+  ).join('\n') + '\n';
+  writeFileSync(join(dir, LIVE_RISK_LEDGER_FILE), closeRows);
+  // Make the latch file parent unwritable by pointing latchFile at a path inside a regular file.
+  const blocker = join(dir, 'not_a_dir');
+  writeFileSync(blocker, 'x');
+  const { createLiveRiskLedger } = await import('../../meme_live_executor.mjs');
+  const led = createLiveRiskLedger({ file: join(dir, LIVE_RISK_LEDGER_FILE), latchFile: join(blocker, LIVE_LOSS_LATCH_FILE), nowFn: () => clock.now });
+  led.latch('consecutive_losses');
+  assert.equal(led.unreadable, 'LIVE_LOSS_LATCH_WRITE_FAILED');
+  assert.ok(!readFileSync(join(dir, LIVE_RISK_LEDGER_FILE), 'utf8').includes('"kind":"latch"'), 'no latch row appended when latch file write failed');
+  // Restart with a normal latch path: streak is STILL 5 (syncClear did NOT reset it).
+  const restarted = createLiveRiskLedger({ file: join(dir, LIVE_RISK_LEDGER_FILE), latchFile: join(dir, LIVE_LOSS_LATCH_FILE), nowFn: () => clock.now });
+  restarted.syncClear();
+  assert.equal(restarted.totals().streak, 5, 'five-loss streak survives restart when earlier latch file write failed');
+});
+
+test('review P2-3: unclosed ATA rent is excluded from the 5-loss streak while daily/rolling caps keep exact wallet delta', async (t) => {
+  const dir = temp(t);
+  const clock = { now: 1_900_000_000_000 };
+  const mint = F.pubkeyFor('w67-ata-rent-mint');
+  const ata = S.getAssociatedTokenAddress({ owner: PAYER, mint, tokenProgram: S.SPL_TOKEN_PROGRAM_ID });
+  const rent = 2_039_280n;
+  const tb = (amount) => [{ accountIndex: 1, mint, owner: PAYER, uiTokenAmount: { amount: String(amount), decimals: 6 } }];
+  // Buy spends 100M stake + 2,039,280 ATA rent (created 0 -> rent).
+  const buyTx = {
+    slot: 10,
+    transaction: { message: { accountKeys: [PAYER, ata] } },
+    meta: { preBalances: [10_000_000_000, 0], postBalances: [9_897_960_720, Number(rent)], preTokenBalances: [], postTokenBalances: tb(1000) },
+  };
+  // Sell recovers 101M (+1M trading profit), ATA stays open with rent intact.
+  const sellTx = {
+    slot: 11,
+    transaction: { message: { accountKeys: [PAYER, ata] } },
+    meta: { preBalances: [9_897_960_720, Number(rent)], postBalances: [9_998_960_720, Number(rent)], preTokenBalances: tb(1000), postTokenBalances: tb(0) },
+  };
+  const dBuy = confirmedWalletDelta(buyTx, { payer: PAYER, mint, tokenAta: ata });
+  const dSell = confirmedWalletDelta(sellTx, { payer: PAYER, mint, tokenAta: ata });
+  assert.equal(dBuy.ataRentDeltaLamports, rent.toString());
+  assert.equal(dSell.ataRentDeltaLamports, undefined);
+
+  const { createLiveRiskLedger } = await import('../../meme_live_executor.mjs');
+  const led = createLiveRiskLedger({ file: join(dir, LIVE_RISK_LEDGER_FILE), latchFile: join(dir, LIVE_LOSS_LATCH_FILE), nowFn: () => clock.now });
+  led.recordDelta({ txSignature: 'sig-buy-1', positionId: 'pos-small-win', side: 'buy', ...dBuy });
+  led.recordDelta({ txSignature: 'sig-sell-1', positionId: 'pos-small-win', side: 'sell', ...dSell });
+  led.recordClose('pos-small-win', { streak: true });
+  const tot = led.totals();
+  assert.equal(tot.daily, -1_039_280n, 'daily wallet PnL keeps exact confirmed wallet SOL delta');
+  assert.equal(tot.streak, 0, 'small +1M lamport winner is NOT counted as a loss because -2.039M is reclaimable ATA rent');
+});
