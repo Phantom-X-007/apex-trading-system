@@ -4,7 +4,7 @@
 // exact BigInt throughout (zero Number precision loss above 2^53).
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -38,10 +38,12 @@ import {
 import { quoteDeepBookV3Clob } from '../../deepbook_v3_prescreen.mjs';
 import { SUI_MIN_POOL_GAS_RESERVE_MIST, SuiGasCoinPoolN16 } from '../../gas_coin_pool_n16.mjs';
 import { toBase58 } from '../../sui_bcs_ptb.mjs';
-import { buildDeepBookLstArbPtb } from '../../ptb_builder.mjs';
+import { buildDeepBookLstArbPtb, encodePtb } from '../../ptb_builder.mjs';
 import {
+  BREAKER_STATE_FILE,
   COIN_QUARANTINES_FILE,
   LIVE_BROADCAST_CAPABLE,
+  MAX_CONSECUTIVE_UNRESOLVED,
   createSuiBreaker,
   createSuiKeeper,
   loadSuiConfig,
@@ -350,6 +352,19 @@ test('decodes Cetus/Turbos/Bluefin/Momentum mainnet CLMM objects with negative i
   assert.equal(decodeSuiI32({ bits: '4294967295' }), -1n);
   assert.equal(decodeSuiI32({ bits: '2147483648' }), -2_147_483_648n);
   assert.equal(decodeSuiI128({ fields: { bits: encodeI128Bits(-9_007_199_254_740_997n) } }), -9_007_199_254_740_997n);
+
+  // P2-4: Direct signed decodeSuiI128 enforces strict signed 128-bit range [-(2^127), 2^127 - 1]
+  const I128_MIN = -(1n << 127n);
+  const I128_MAX = (1n << 127n) - 1n;
+  assert.equal(decodeSuiI128(I128_MIN), I128_MIN);
+  assert.equal(decodeSuiI128(I128_MAX), I128_MAX);
+  assert.equal(decodeSuiI128(I128_MAX.toString()), I128_MAX);
+  for (const oob of [1n << 127n, (1n << 128n) - 1n, -(1n << 127n) - 1n, (1n << 127n).toString()]) {
+    assert.throws(
+      () => decodeSuiI128(oob),
+      (err) => err instanceof SuiPoolSnapshotDecoderError && err.code === 'OUT_OF_RANGE',
+    );
+  }
 
   const bigLiquidity = 90_000_000_000_000_000_003n; // > 2^56, odd trailing digit preserved
   const cetusRaw = makeCetusPoolJsonRpc({
@@ -677,6 +692,18 @@ test('enforces strict read-only RPC/GraphQL allowlist, refuses write/dry-run RPC
     );
   }
 
+  // P2-5: Refuse ambiguous RPC requests carrying BOTH `method` and `query` fields!
+  for (const ambiguous of [
+    { method: 'sui_getObject', query: 'mutation { executeTransaction(transactionDataBcs: "AA==") { digest } }' },
+    { method: 'sui_getObject', query: 'query { objects { nodes { address } } }' },
+    { method: 'sui_multiGetObjects', query: '' },
+  ]) {
+    assert.throws(
+      () => assertReadOnlyRpcRequest(ambiguous),
+      (err) => err instanceof SuiPoolSnapshotDecoderError && err.code === 'AMBIGUOUS_RPC_REQUEST',
+    );
+  }
+
   // GraphQL read-only `objects` / `multiGetObjects` pass; `mutation`, `executeTransaction`, `simulateTransaction` refused!
   assert.equal(
     assertReadOnlyGraphqlQuery('query ReadPools { objects(first: 10, filter: { type: "0x2::sui::SUI" }) { nodes { address } } }').ok,
@@ -999,12 +1026,12 @@ test('E2E disarmed keeper: live snapshot -> deep multi-lender split-route beats 
 // 6. Armed Parallel Wave-0 Dispatch + `SUI_MEV_MAX_PARALLEL_LANES` Enforcement
 // =============================================================================
 
-test('E2E armed keeper with injected ptbSubmissionSeam dispatches 4 non-conflicting Wave-1 opps in parallel across distinct gas coins while deferring #5 to Wave 2, and respects SUI_MEV_MAX_PARALLEL_LANES', async (t) => {
+test('E2E armed keeper with injected ptbSubmissionSeam caps parallel Wave-0 dispatch to 3-unresolved breaker budget (3 lanes) while deferring remaining & #5 to later waves, and respects SUI_MEV_MAX_PARALLEL_LANES', async (t) => {
   const stateDir = makeTempDir(t, 'w68-armed-parallel-');
   const now = () => INITIAL_MS;
   const { entries } = buildFiveWaveOpportunities({ nowMs: now() });
 
-  // Part A: SUI_MEV_MAX_PARALLEL_LANES=16 -> all 4 non-conflicting Wave-1 opps dispatch truly in parallel!
+  // Part A: SUI_MEV_MAX_PARALLEL_LANES=16 + armed 3-unresolved breaker cap -> dispatches min(16, 3 - 0) = 3 lanes in parallel!
   let currentInFlight = 0;
   let maxConcurrent = 0;
   const dispatched = [];
@@ -1053,16 +1080,21 @@ test('E2E armed keeper with injected ptbSubmissionSeam dispatches 4 non-conflict
   const report = await keeper.tick();
   assert.equal(report.reason, 'SUBMISSION_CONFIRMED');
   assert.equal(report.liveBroadcastCapable, true);
-  assert.equal(report.submitted, 4);
-  assert.equal(dispatched.length, 4, 'dispatches exactly 4 non-conflicting Wave-1 opportunities');
-  assert.equal(maxConcurrent, 4, 'all 4 non-conflicting Wave-1 opportunities execute concurrently in parallel');
-  assert.equal(new Set(dispatched.map((d) => d.gasCoinId)).size, 4, '4 distinct owned gas coins used');
+  assert.equal(report.optimizerSummary.armedWaveLaneCap, MAX_CONSECUTIVE_UNRESOLVED);
+  assert.equal(report.submitted, 3);
+  assert.equal(dispatched.length, 3, 'armed wave-0 is strictly capped by 3-unresolved breaker budget');
+  assert.equal(maxConcurrent, 3, 'all 3 armed Wave-1 opportunities execute concurrently in parallel');
+  assert.equal(new Set(dispatched.map((d) => d.gasCoinId)).size, 3, '3 distinct owned gas coins used');
   assert.equal(dispatched.some((d) => d.opportunityId === 'opp_5_conflicts_opp1_pool'), false, 'conflicting #5 NOT dispatched in Wave 1');
-  assert.equal(report.optimizerWaves[1].lanes[0].id, 'opp_5_conflicts_opp1_pool', 'conflicting #5 deferred cleanly to Wave 2');
+  assert.equal(
+    report.optimizerWaves.slice(1).some((w) => w.lanes.some((l) => l.id === 'opp_5_conflicts_opp1_pool')),
+    true,
+    'conflicting #5 deferred cleanly to a later wave',
+  );
   assert.equal(report.scheduledBatches[0].dispatched, true);
   assert.equal(report.scheduledBatches[1].dispatched, false);
 
-  // Verify zero mutable shared-object overlap across all 4 dispatched Wave-1 opportunities
+  // Verify zero mutable shared-object overlap across all 3 dispatched Wave-1 opportunities
   const seenShared = new Set();
   for (const d of dispatched) {
     for (const [sid, _ver, mut] of d.sharedObjects) {
@@ -1174,7 +1206,7 @@ test('congestion-floor bidding raises affordable gas bid and fails closed with C
 
   const okReport = await okKeeper.tick();
   assert.equal(okReport.reason, 'SUBMISSION_CONFIRMED');
-  assert.equal(okPrices.length, 4);
+  assert.equal(okPrices.length, 3);
   for (const p of okPrices) assert.ok(p >= 400n && p <= 1000n, `gas price ${p} clears 400 floor within 10x RGP cap`);
 });
 
@@ -1284,8 +1316,8 @@ test('durable coin_quarantines.json excludes quarantined coins from 1.00 SUI spe
 
   const okReport = await okKeeper.tick();
   assert.equal(okReport.reason, 'SUBMISSION_CONFIRMED');
-  assert.equal(usedCoins.length, 4);
-  assert.equal(new Set(usedCoins).size, 4);
+  assert.equal(usedCoins.length, 3);
+  assert.equal(new Set(usedCoins).size, 3);
   assert.equal(usedCoins.includes(QUARANTINED_COIN), false, 'quarantined coin is NEVER leased or dispatched');
 });
 
@@ -1356,7 +1388,7 @@ test('createSuiBreaker 3-unresolved HALT and GLOBAL_HALT stop ALL optimizer wave
 
   const resumedReport = await keeper.tick();
   assert.equal(resumedReport.reason, 'SUBMISSION_CONFIRMED');
-  assert.equal(dispatched.length, 4);
+  assert.equal(dispatched.length, 3);
   const quarantinedSet = new Set(coins.slice(0, 3).map((c) => c.coinId));
   for (const cid of dispatched) {
     assert.equal(quarantinedSet.has(cid), false, 'post-reset dispatch NEVER reuses any of the 3 quarantined coins');
@@ -1505,4 +1537,730 @@ test('P2-B end-to-end decoded Cetus flash-swap disjointness & built-in armed sea
   assert.equal(rep.reason, 'PTB_BYTES_REQUIRED');
   assert.equal(signerCalls, 0, 'built-in armed seam never signs without compiled & simulated PTB bytes');
   assert.equal(rep.submitted, 0);
+});
+
+// =============================================================================
+// Shared Helper for Real-Seam Compiled LST + Optimizer Candidates (P0-1, P1-2, P1-3, P2-6, P2-7, P2-9)
+// =============================================================================
+
+function makeRealSeamCompiledEntry({
+  id,
+  nowMs,
+  checkpoint = '42',
+  flashPool,
+  swapPool,
+  redeemPool,
+  minProfitUnits = '55000000', // >= minNetProfitMist (1) + maxGasBudgetMist (50_000_000)
+  edgeNum = 104n,
+} = {}) {
+  const shared = (objectId) => ({ kind: 'shared', objectId, initialSharedVersion: '1', mutable: true });
+  return {
+    kind: 'lst',
+    id,
+    checkpoint,
+    oracleMs: nowMs,
+    plan: {
+      minProfitUnits,
+      protocol: 'haedal',
+      dex: 'cetus',
+      direction: 'discount',
+      flash: { packageId: '0xa1', pool: shared(flashPool), baseType: SUI, quoteType: USDC, side: 'base', amount: '1000000000' },
+      swap: { inputType: SUI, outputType: LST, calls: [{ target: '0xa2::pool::swap', args: ['$coin', shared(swapPool)] }] },
+      conversion: { inputType: LST, outputType: SUI, calls: [{ target: '0xa3::stake::redeem', args: ['$coin', shared(redeemPool)] }] },
+    },
+    optimizer: {
+      lenders: [
+        { rawObject: makeDeepBookV3JsonRpc({ poolId: flashPool, baseVaultMist: 50n * SUI_UNIT }), source: 'DEEPBOOK_V3', side: 'base' },
+      ],
+      legs: [
+        [{ rawObject: makeCetusPoolJsonRpc({ poolId: swapPool, sqrtPrice: scaledSqrtX64(edgeNum, 100n), liquidity: 400n * SUI_UNIT }), venue: 'cetus', aToB: true }],
+        [{ kind: 'linear', venue: 'haedal', poolId: redeemPool, rateNum: 100n, rateDen: 100n, feePpm: 0n }],
+      ],
+    },
+  };
+}
+
+// =============================================================================
+// 12. P2-9: Real `createPtbSubmissionSeam` N=3 Concurrent Wave-0 Dispatch
+// =============================================================================
+
+test('P2-9 real createPtbSubmissionSeam executes N=3 Wave-0 lanes concurrently with 3 simultaneous gas-coin leases and clean release', async (t) => {
+  const stateDir = makeTempDir(t, 'w68-real-seam-n3-');
+  const now = () => INITIAL_MS;
+  const gasPool = new SuiGasCoinPoolN16({ coins: makeGasCoins(6, 2_000_000_000n, 0x50), env: { SUI_MEV_LIVE_ARMED: '0' } });
+
+  const entries = [
+    makeRealSeamCompiledEntry({ id: 'real_lane_0', nowMs: now(), flashPool: oid('61'), swapPool: oid('62'), redeemPool: oid('63'), edgeNum: 105n }),
+    makeRealSeamCompiledEntry({ id: 'real_lane_1', nowMs: now(), flashPool: oid('64'), swapPool: oid('65'), redeemPool: oid('66'), edgeNum: 104n }),
+    makeRealSeamCompiledEntry({ id: 'real_lane_2', nowMs: now(), flashPool: oid('67'), swapPool: oid('68'), redeemPool: oid('69'), edgeNum: 103n }),
+  ];
+
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  let maxSimultaneousLeases = 0;
+  const signedByCoin = new Map();
+
+  const keeper = createSuiKeeper({
+    config: loadSuiConfig({
+      SUI_MEV_LIVE_ARMED: '1',
+      SUI_MEV_OPTIMIZER_ENABLED: '1',
+      SUI_MEV_MAX_PARALLEL_LANES: '16',
+      SUI_MEV_OPERATOR: OPERATOR,
+      SUI_MEV_TREASURY: TREASURY,
+      SUI_MEV_STATE_DIR: stateDir,
+      SUI_MEV_MAX_GAS_BUDGET_MIST: '50000000',
+      SUI_MEV_MIN_NET_PROFIT_MIST: '1',
+    }),
+    rpc: makeMockRpc({ now, simProfit: 60_000_000n }),
+    candidates: async () => entries,
+    gasPool,
+    verifyTreasury: async () => true,
+    signer: async (request) => {
+      inFlight += 1;
+      if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+      const leasesNow = gasPool.activeLeaseCount();
+      if (leasesNow > maxSimultaneousLeases) maxSimultaneousLeases = leasesNow;
+      assert.ok(request.gasPayment?.coinId, 'real seam passes leased gasPayment coin');
+      signedByCoin.set(request.gasPayment.coinId, request);
+      await new Promise((r) => setTimeout(r, 25));
+      inFlight -= 1;
+      return {
+        status: 'success',
+        digest: toBase58(Buffer.alloc(32, 0x30 + signedByCoin.size)),
+        gasUsed: { computationCost: '100000', storageCost: '20000', storageRebate: '10000' },
+      };
+    },
+    haltFiles: [join(stateDir, 'HALT')],
+    now,
+  });
+
+  const report = await keeper.tick();
+  assert.equal(report.reason, 'SUBMISSION_CONFIRMED');
+  assert.equal(report.submitted, 3);
+  assert.equal(report.profitable, 3);
+  assert.equal(maxConcurrent, 3, 'all 3 real createPtbSubmissionSeam lanes overlapped concurrently');
+  assert.equal(maxSimultaneousLeases, 3, '3 distinct gas coins were actively leased simultaneously');
+  assert.equal(signedByCoin.size, 3, 'signer received 3 distinct leased gas coins');
+  assert.equal(gasPool.activeLeaseCount(), 0, 'all 3 gas-coin leases released cleanly');
+
+  // Every reported dispatch & batch lane matches an actually signed gas coin!
+  const reportedCoins = report.waveDispatches.map((d) => d.gasCoinId);
+  assert.equal(new Set(reportedCoins).size, 3);
+  for (const cid of reportedCoins) {
+    assert.equal(signedByCoin.has(cid), true, `reported gasCoinId ${cid} matches actual leased coin`);
+  }
+  assert.equal(existsSync(join(stateDir, 'submission_pending')), false);
+  assert.equal(existsSync(join(stateDir, 'submission_pending.lane_1')), false);
+  assert.equal(existsSync(join(stateDir, 'submission_pending.lane_2')), false);
+});
+
+// =============================================================================
+// 13. P0-1: Crash on `submission_pending.lane_2` + Restart with `SUI_MEV_OPTIMIZER_ENABLED=0`
+// =============================================================================
+
+test('P0-1 crash leaving submission_pending.lane_2 is reconciled and quarantined after restart with SUI_MEV_OPTIMIZER_ENABLED=0 (zero gas-coin equivocation)', async (t) => {
+  const stateDir = makeTempDir(t, 'w68-p0-crash-toggle-');
+  let clockMs = INITIAL_MS;
+  const now = () => clockMs;
+  const coins = makeGasCoins(5, 2_000_000_000n, 0x70);
+
+  const entries = [
+    makeRealSeamCompiledEntry({ id: 'crash_l0', nowMs: now(), flashPool: oid('81'), swapPool: oid('82'), redeemPool: oid('83'), edgeNum: 105n }),
+    makeRealSeamCompiledEntry({ id: 'crash_l1', nowMs: now(), flashPool: oid('84'), swapPool: oid('85'), redeemPool: oid('86'), edgeNum: 104n }),
+    makeRealSeamCompiledEntry({ id: 'crash_l2', nowMs: now(), flashPool: oid('87'), swapPool: oid('88'), redeemPool: oid('89'), edgeNum: 103n }),
+  ];
+
+  // Process 1 (SUI_MEV_OPTIMIZER_ENABLED=1): lanes 0 & 1 settle cleanly, lane 2 crashes mid-broadcast!
+  let callIndex = 0;
+  const keeper1 = createSuiKeeper({
+    config: loadSuiConfig({
+      SUI_MEV_LIVE_ARMED: '1',
+      SUI_MEV_OPTIMIZER_ENABLED: '1',
+      SUI_MEV_OPERATOR: OPERATOR,
+      SUI_MEV_TREASURY: TREASURY,
+      SUI_MEV_STATE_DIR: stateDir,
+      SUI_MEV_MAX_GAS_BUDGET_MIST: '50000000',
+      SUI_MEV_MIN_NET_PROFIT_MIST: '1',
+    }),
+    rpc: makeMockRpc({ now, simProfit: 60_000_000n }),
+    candidates: async () => entries,
+    gasPool: new SuiGasCoinPoolN16({ coins, env: { SUI_MEV_LIVE_ARMED: '0' } }),
+    verifyTreasury: async () => true,
+    signer: async (request) => {
+      const idx = callIndex;
+      callIndex += 1;
+      if (idx === 2) {
+        throw new Error('simulated transport drop on lane 2');
+      }
+      return {
+        status: 'success',
+        digest: toBase58(Buffer.alloc(32, 0x40 + idx)),
+        gasUsed: { computationCost: '100000', storageCost: '20000', storageRebate: '10000' },
+      };
+    },
+    haltFiles: [join(stateDir, 'HALT')],
+    now,
+  });
+
+  const crashReport = await keeper1.tick();
+  assert.equal(crashReport.reason, 'SUBMISSION_RECONCILIATION_REQUIRED');
+  assert.equal(existsSync(join(stateDir, 'submission_pending')), false, 'lane 0 settled and unlinked');
+  assert.equal(existsSync(join(stateDir, 'submission_pending.lane_1')), false, 'lane 1 settled and unlinked');
+  assert.equal(existsSync(join(stateDir, 'submission_pending.lane_2')), true, 'lane 2 pending journal persisted on crash');
+
+  const lane2Pending = JSON.parse(readFileSync(join(stateDir, 'submission_pending.lane_2'), 'utf8'));
+  const crashedCoinId = lane2Pending.gasCoinId;
+  assert.ok(crashedCoinId, 'lane 2 pending journal captured leased gasCoinId');
+
+  // Process 2 restarts on the SAME stateDir with SUI_MEV_OPTIMIZER_ENABLED=0 and a fresh gas pool containing crashedCoinId!
+  const restartSignedCoins = [];
+  const keeper2 = createSuiKeeper({
+    config: loadSuiConfig({
+      SUI_MEV_LIVE_ARMED: '1',
+      SUI_MEV_OPTIMIZER_ENABLED: '0',
+      SUI_MEV_OPERATOR: OPERATOR,
+      SUI_MEV_TREASURY: TREASURY,
+      SUI_MEV_STATE_DIR: stateDir,
+      SUI_MEV_MAX_GAS_BUDGET_MIST: '50000000',
+      SUI_MEV_MIN_NET_PROFIT_MIST: '1',
+    }),
+    rpc: makeMockRpc({ now, simProfit: 60_000_000n }),
+    candidates: async () => [
+      makeRealSeamCompiledEntry({ id: 'classic_after_restart', nowMs: now(), flashPool: oid('91'), swapPool: oid('92'), redeemPool: oid('93') }),
+    ],
+    gasPool: new SuiGasCoinPoolN16({ coins, env: { SUI_MEV_LIVE_ARMED: '0' } }),
+    verifyTreasury: async () => true,
+    signer: {
+      ready: true,
+      reconcilePending: async () => ({ status: 'unknown' }),
+      signAndExecute: async (request) => {
+        restartSignedCoins.push(request.gasPayment.coinId);
+        return {
+          status: 'success',
+          digest: toBase58(Buffer.alloc(32, 0x55)),
+          gasUsed: { computationCost: '100000', storageCost: '20000', storageRebate: '10000' },
+        };
+      },
+    },
+    haltFiles: [join(stateDir, 'HALT')],
+    now,
+  });
+
+  // Step A: Inside reconciliation grace window -> MUST refuse ALL submissions even with SUI_MEV_OPTIMIZER_ENABLED=0!
+  clockMs += 10_000;
+  const blockedTick = await keeper2.tick();
+  assert.equal(blockedTick.reason, 'SUBMISSION_RECONCILIATION_REQUIRED');
+  assert.equal(blockedTick.pendingReconciliation?.action, 'KEEP');
+  assert.equal(restartSignedCoins.length, 0, 'zero broadcasts while lane_2 journal awaits grace');
+  assert.equal(existsSync(join(stateDir, 'submission_pending.lane_2')), true);
+
+  // Step B: Past grace window -> reconciles lane_2, durably quarantines crashedCoinId, and NEVER reuses it!
+  clockMs += 130_000;
+  const recoveredTick = await keeper2.tick();
+  assert.equal(recoveredTick.pendingReconciliation?.action, 'CLEARED');
+  assert.equal(recoveredTick.pendingReconciliation?.reason, 'RECONCILED_EXPIRED_QUARANTINED');
+  assert.equal(existsSync(join(stateDir, 'submission_pending.lane_2')), false, 'lane_2 journal cleared after quarantine');
+
+  const qLedger = JSON.parse(readFileSync(join(stateDir, COIN_QUARANTINES_FILE), 'utf8'));
+  assert.equal(
+    qLedger.quarantined.some((q) => q.coinId === crashedCoinId),
+    true,
+    'crashed lane_2 gas coin durably written to coin_quarantines.json',
+  );
+  assert.equal(recoveredTick.reason, 'SUBMISSION_CONFIRMED');
+  assert.equal(restartSignedCoins.length, 1);
+  assert.notEqual(restartSignedCoins[0], crashedCoinId, 'post-restart dispatch NEVER equivocates crashed lane_2 gas coin');
+});
+
+// =============================================================================
+// 14. P1-2: Armed 3-Unresolved Concurrency Cap + Numeric Lane Order + Confirmed Never Erases Unresolved
+// =============================================================================
+
+test('P1-2 enforces dynamic armed breaker cap, numeric lane_1..lane_10 reconciliation order, and confirmed sibling never erasing unresolved outcomes', async (t) => {
+  // Part A: Dynamic armed concurrency cap shrinks strictly with breaker.unresolved (0->3, 1->2, 2->1)
+  const capDir = makeTempDir(t, 'w68-p1-2-cap-');
+  let capClock = INITIAL_MS;
+  const capNow = () => capClock;
+  const breaker = createSuiBreaker({ stateDir: capDir });
+  const coins = makeGasCoins(10, 2_000_000_000n, 0x80);
+  const fourCompiled = [
+    makeRealSeamCompiledEntry({ id: 'cap_0', nowMs: capNow(), flashPool: oid('11'), swapPool: oid('12'), redeemPool: oid('13'), edgeNum: 105n }),
+    makeRealSeamCompiledEntry({ id: 'cap_1', nowMs: capNow(), flashPool: oid('14'), swapPool: oid('15'), redeemPool: oid('16'), edgeNum: 104n }),
+    makeRealSeamCompiledEntry({ id: 'cap_2', nowMs: capNow(), flashPool: oid('17'), swapPool: oid('18'), redeemPool: oid('19'), edgeNum: 103n }),
+    makeRealSeamCompiledEntry({ id: 'cap_3', nowMs: capNow(), flashPool: oid('1a'), swapPool: oid('1b'), redeemPool: oid('1c'), edgeNum: 102n }),
+  ];
+
+  const capKeeper = createSuiKeeper({
+    config: loadSuiConfig({
+      SUI_MEV_LIVE_ARMED: '1',
+      SUI_MEV_OPTIMIZER_ENABLED: '1',
+      SUI_MEV_MAX_PARALLEL_LANES: '16',
+      SUI_MEV_OPERATOR: OPERATOR,
+      SUI_MEV_TREASURY: TREASURY,
+      SUI_MEV_STATE_DIR: capDir,
+      SUI_MEV_MAX_GAS_BUDGET_MIST: '50000000',
+      SUI_MEV_MIN_NET_PROFIT_MIST: '1',
+    }),
+    rpc: makeMockRpc({ now: capNow, simProfit: 60_000_000n }),
+    candidates: async () => fourCompiled.map((e) => ({ ...e, oracleMs: capNow() })),
+    breaker,
+    gasPool: new SuiGasCoinPoolN16({ coins, env: { SUI_MEV_LIVE_ARMED: '0' } }),
+    verifyTreasury: async () => true,
+    signer: async () => ({
+      status: 'success',
+      digest: toBase58(Buffer.alloc(32, 0x61)),
+      gasUsed: { computationCost: '100000', storageCost: '20000', storageRebate: '10000' },
+    }),
+    haltFiles: [join(capDir, 'HALT')],
+    now: capNow,
+  });
+
+  // unresolved=0 -> cap=3
+  const r0 = await capKeeper.tick();
+  assert.equal(r0.optimizerSummary.armedWaveLaneCap, 3);
+  assert.equal(r0.submitted, 3);
+
+  // Record 1 unresolved -> cap=2 (and clean 2-lane confirmation resets unresolved back to 0!)
+  breaker.recordSubmission(
+    { fingerprint: '1'.repeat(64), txDigest: toBase58(Buffer.alloc(32, 1)), ptbId: 'u1', gasCoinId: coins[9].coinId, gasCoinVersion: '709', gasBudgetMist: '50000000', epoch: '9', timestampMs: capClock },
+    'unresolved',
+    0n,
+    50_000_000n,
+    capClock,
+  );
+  assert.equal(breaker.status(capNow()).unresolved, 1);
+  const r1 = await capKeeper.tick();
+  assert.equal(r1.optimizerSummary.armedWaveLaneCap, 2);
+  assert.equal(r1.submitted, 2);
+  assert.equal(breaker.status(capNow()).unresolved, 0, 'clean multi-lane wave resets unresolved to 0');
+
+  // Record 2 unresolved -> cap=1
+  capClock += 5;
+  breaker.recordSubmission(
+    { fingerprint: '2'.repeat(64), txDigest: toBase58(Buffer.alloc(32, 2)), ptbId: 'u2', gasCoinId: coins[8].coinId, gasCoinVersion: '708', gasBudgetMist: '50000000', epoch: '9', timestampMs: capClock - 2 },
+    'unresolved',
+    0n,
+    50_000_000n,
+    capClock - 2,
+  );
+  breaker.recordSubmission(
+    { fingerprint: '3'.repeat(64), txDigest: toBase58(Buffer.alloc(32, 3)), ptbId: 'u3', gasCoinId: coins[7].coinId, gasCoinVersion: '707', gasBudgetMist: '50000000', epoch: '9', timestampMs: capClock - 1 },
+    'unresolved',
+    0n,
+    50_000_000n,
+    capClock - 1,
+  );
+  assert.equal(breaker.status(capNow()).unresolved, 2);
+  const r2 = await capKeeper.tick();
+  assert.equal(r2.optimizerSummary.armedWaveLaneCap, 1);
+  assert.equal(r2.submitted, 1);
+  assert.equal(breaker.status(capNow()).unresolved, 0, 'clean single-lane confirmation resets unresolved to 0');
+
+  // Part B: Numeric lane reconciliation order (`submission_pending`, `lane_1`, `lane_2`, `lane_10` — NOT lexicographical!)
+  const orderDir = makeTempDir(t, 'w68-p1-2-order-');
+  const orderNow = () => INITIAL_MS + 200_000;
+  const plantPending = (dir, filename, ptbId, coinId, fpChar, tsMs = INITIAL_MS) => {
+    writeFileSync(join(dir, filename), JSON.stringify({
+      schema: 'apex.sui_mev_bot.presend_journal.v1',
+      phase: 'EXTERNAL_HANDOFF',
+      fingerprint: fpChar.repeat(64),
+      txDigest: toBase58(Buffer.alloc(32, fpChar.charCodeAt(0))),
+      ptbId,
+      gasCoinId: coinId,
+      gasCoinVersion: '700',
+      gasBudgetMist: '50000000',
+      timestampMs: tsMs,
+      expiresAtMs: tsMs + 1_000,
+      epoch: '9',
+    }) + '\n');
+  };
+
+  plantPending(orderDir, 'submission_pending', 'lane_0', oid('a0'), 'a');
+  plantPending(orderDir, 'submission_pending.lane_10', 'lane_10', oid('aa'), 'b');
+  plantPending(orderDir, 'submission_pending.lane_2', 'lane_2', oid('a2'), 'c');
+  plantPending(orderDir, 'submission_pending.lane_1', 'lane_1', oid('a1'), 'd');
+
+  const reconciledOrder = [];
+  const orderKeeper = createSuiKeeper({
+    config: loadSuiConfig({
+      SUI_MEV_LIVE_ARMED: '0',
+      SUI_MEV_OPTIMIZER_ENABLED: '0', // Also proves P0-1 numeric scan with optimizer OFF!
+      SUI_MEV_OPERATOR: OPERATOR,
+      SUI_MEV_TREASURY: TREASURY,
+      SUI_MEV_STATE_DIR: orderDir,
+    }),
+    rpc: makeMockRpc({ now: orderNow }),
+    candidates: async () => [],
+    signer: {
+      ready: false,
+      reconcilePending: async (_fp, p) => {
+        reconciledOrder.push(p.ptbId);
+        return { status: 'success', gasUsed: { computationCost: '100000', storageCost: '0', storageRebate: '0' } };
+      },
+    },
+    now: orderNow,
+  });
+  await orderKeeper.tick();
+  assert.deepEqual(reconciledOrder, ['lane_0', 'lane_1', 'lane_2', 'lane_10'], 'strict numeric lane order');
+
+  // Part C: Prior unresolved=1 + crashed wave (lane 0 confirms, lane 1 & lane 2 expire unresolved) -> trips HALT at 3!
+  const haltDir = makeTempDir(t, 'w68-p1-2-preserve-');
+  const haltNow = () => INITIAL_MS + 200_000;
+  const haltBreaker = createSuiBreaker({ stateDir: haltDir });
+  haltBreaker.recordSubmission(
+    { fingerprint: 'e'.repeat(64), txDigest: toBase58(Buffer.alloc(32, 0xe0)), ptbId: 'prior_u', gasCoinId: oid('e0'), gasCoinVersion: '700', gasBudgetMist: '50000000', epoch: '9', timestampMs: INITIAL_MS - 1_000 },
+    'unresolved',
+    0n,
+    50_000_000n,
+    INITIAL_MS - 1_000,
+  );
+  assert.equal(haltBreaker.status(haltNow()).unresolved, 1);
+
+  plantPending(haltDir, 'submission_pending', 'wave_l0', oid('e1'), '1');
+  plantPending(haltDir, 'submission_pending.lane_1', 'wave_l1', oid('e2'), '2');
+  plantPending(haltDir, 'submission_pending.lane_2', 'wave_l2', oid('e3'), '3');
+
+  let haltSignerCalls = 0;
+  const haltKeeper = createSuiKeeper({
+    config: loadSuiConfig({
+      SUI_MEV_LIVE_ARMED: '1',
+      SUI_MEV_OPTIMIZER_ENABLED: '1',
+      SUI_MEV_OPERATOR: OPERATOR,
+      SUI_MEV_TREASURY: TREASURY,
+      SUI_MEV_STATE_DIR: haltDir,
+      SUI_MEV_MAX_GAS_BUDGET_MIST: '50000000',
+    }),
+    rpc: makeMockRpc({ now: haltNow, simProfit: 60_000_000n }),
+    candidates: async () => [makeRealSeamCompiledEntry({ id: 'after_halt', nowMs: haltNow(), flashPool: oid('91'), swapPool: oid('92'), redeemPool: oid('93') })],
+    breaker: haltBreaker,
+    gasPool: new SuiGasCoinPoolN16({ coins: makeGasCoins(4, 2_000_000_000n, 0xb0), env: { SUI_MEV_LIVE_ARMED: '0' } }),
+    verifyTreasury: async () => true,
+    signer: {
+      ready: true,
+      reconcilePending: async (_fp, p) => {
+        if (p.ptbId === 'wave_l0') {
+          return { status: 'success', gasUsed: { computationCost: '100000', storageCost: '0', storageRebate: '0' } };
+        }
+        return { status: 'unknown' };
+      },
+      signAndExecute: async () => { haltSignerCalls += 1; return { status: 'success' }; },
+    },
+    haltFiles: [join(haltDir, 'HALT')],
+    now: haltNow,
+  });
+
+  const haltReport = await haltKeeper.tick();
+  const persistedBreaker = JSON.parse(readFileSync(join(haltDir, BREAKER_STATE_FILE), 'utf8'));
+  assert.equal(persistedBreaker.unresolved, 3, 'lane 0 confirmation MUST NOT erase priorUnresolved before lanes 1 & 2 expire');
+  assert.equal(persistedBreaker.tripped, true, 'breaker durably tripped at 3 unresolved');
+  assert.equal(persistedBreaker.haltReason, 'three consecutive unresolved submissions');
+  assert.equal(haltBreaker.status(haltNow()).blocked, true);
+  assert.equal(haltBreaker.status(haltNow()).reason, 'HALT');
+  assert.equal(existsSync(join(haltDir, 'HALT')), true, 'HALT file durably written at 3 unresolved');
+  assert.equal(haltReport.reason, 'HALT');
+  assert.equal(haltSignerCalls, 0);
+  const qAfterHalt = JSON.parse(readFileSync(join(haltDir, COIN_QUARANTINES_FILE), 'utf8')).quarantined.map((q) => q.coinId);
+  assert.equal(qAfterHalt.includes(oid('e2')), true, 'lane 1 unresolved coin quarantined');
+  assert.equal(qAfterHalt.includes(oid('e3')), true, 'lane 2 unresolved coin quarantined');
+
+  // Part D: Staggered cross-tick expiry (lane 0 expires on tick 1 while lane 1 is still KEEP; lane 1 confirms on tick 2 -> unresolved stays 1!)
+  const stagDir = makeTempDir(t, 'w68-p1-2-stagger-');
+  let stagClock = INITIAL_MS + 121_050;
+  const stagNow = () => stagClock;
+  const stagBreaker = createSuiBreaker({ stateDir: stagDir });
+  plantPending(stagDir, 'submission_pending', 'stag_l0', oid('d1'), '4', INITIAL_MS);
+  plantPending(stagDir, 'submission_pending.lane_1', 'stag_l1', oid('d2'), '5', INITIAL_MS + 5_000);
+
+  let lane1Confirmed = false;
+  const stagKeeper = createSuiKeeper({
+    config: loadSuiConfig({
+      SUI_MEV_LIVE_ARMED: '0',
+      SUI_MEV_OPTIMIZER_ENABLED: '1',
+      SUI_MEV_OPERATOR: OPERATOR,
+      SUI_MEV_TREASURY: TREASURY,
+      SUI_MEV_STATE_DIR: stagDir,
+    }),
+    rpc: makeMockRpc({ now: stagNow }),
+    candidates: async () => [],
+    breaker: stagBreaker,
+    signer: {
+      ready: false,
+      reconcilePending: async (_fp, p) => {
+        if (p.ptbId === 'stag_l1' && lane1Confirmed) {
+          return { status: 'success', gasUsed: { computationCost: '100000', storageCost: '0', storageRebate: '0' } };
+        }
+        return { status: 'unknown' };
+      },
+    },
+    now: stagNow,
+  });
+
+  // Tick 1: stag_l0 expires (unresolved -> 1), stag_l1 is still KEEP (only 116s old)
+  const stag1 = await stagKeeper.tick();
+  assert.equal(stag1.pendingReconciliation?.action, 'KEEP');
+  assert.equal(stagBreaker.status(stagNow()).unresolved, 1);
+  assert.equal(existsSync(join(stagDir, 'submission_pending')), false);
+  assert.equal(existsSync(join(stagDir, 'submission_pending.lane_1')), true);
+
+  // Tick 2: stag_l1 confirms -> MUST NOT erase stag_l0's unresolved outcome from the same wave!
+  stagClock += 1_000;
+  lane1Confirmed = true;
+  const stag2 = await stagKeeper.tick();
+  assert.equal(stag2.pendingReconciliation?.action, 'CLEARED');
+  assert.equal(stagBreaker.status(stagNow()).unresolved, 1, 'late sibling confirmation never wipes unresolved from same wave');
+});
+
+// =============================================================================
+// 15. P1-3: Untrusted Prebuilt `entry.bytes` Tampering & Spoofed `entry.ptb` Refusal
+// =============================================================================
+
+test('P1-3 refuses tampered prebuilt entry.bytes, spoofed minProfitUnits, and mismatched treasury fail-closed', async (t) => {
+  const now = () => INITIAL_MS;
+  const validEntrySpec = makeRealSeamCompiledEntry({
+    id: 'prebuilt_valid',
+    nowMs: now(),
+    flashPool: oid('41'),
+    swapPool: oid('42'),
+    redeemPool: oid('43'),
+  });
+  const validPtb = buildDeepBookLstArbPtb({ ...validEntrySpec.plan, treasury: TREASURY });
+  const validBytes = encodePtb(validPtb);
+
+  // Build attacker PTB draining to attacker treasury (valid BCS bytes, different from validPtb!)
+  const attackerPtb = buildDeepBookLstArbPtb({ ...validEntrySpec.plan, treasury: oid('99') });
+  const attackerBytes = encodePtb(attackerPtb);
+  assert.notEqual(attackerBytes, validBytes);
+
+  // Build PTB whose `minProfitUnits` metadata is spoofed higher than on-chain SplitCoins floor!
+  const spoofedFloorPtb = structuredClone(validPtb);
+  spoofedFloorPtb.minProfitUnits = 999_999_999n;
+  const spoofedFloorBytes = encodePtb(spoofedFloorPtb);
+
+  const runSingle = async (candidateEntry) => {
+    const dir = makeTempDir(t, 'w68-p1-3-');
+    let signerCalls = 0;
+    const keeper = createSuiKeeper({
+      config: loadSuiConfig({
+        SUI_MEV_LIVE_ARMED: '1',
+        SUI_MEV_OPTIMIZER_ENABLED: '1',
+        SUI_MEV_OPERATOR: OPERATOR,
+        SUI_MEV_TREASURY: TREASURY,
+        SUI_MEV_STATE_DIR: dir,
+        SUI_MEV_MAX_GAS_BUDGET_MIST: '50000000',
+        SUI_MEV_MIN_NET_PROFIT_MIST: '1',
+      }),
+      rpc: makeMockRpc({ now, simProfit: 60_000_000n }),
+      candidates: async () => [candidateEntry],
+      gasPool: new SuiGasCoinPoolN16({ coins: makeGasCoins(4), env: { SUI_MEV_LIVE_ARMED: '0' } }),
+      verifyTreasury: async () => true,
+      signer: async () => {
+        signerCalls += 1;
+        return {
+          status: 'success',
+          digest: toBase58(Buffer.alloc(32, 0x77)),
+          gasUsed: { computationCost: '100000', storageCost: '20000', storageRebate: '10000' },
+        };
+      },
+      haltFiles: [join(dir, 'HALT')],
+      now,
+    });
+    const report = await keeper.tick();
+    return { report, signerCalls };
+  };
+
+  // Case 1: Tampered `entry.bytes` != `encodePtb(entry.ptb)` -> refused with PTB_BYTES_MISMATCH!
+  const tamperedRes = await runSingle({
+    kind: 'optimizer',
+    id: 'tampered_bytes',
+    checkpoint: '42',
+    oracleMs: now(),
+    optimizer: validEntrySpec.optimizer,
+    ptb: validPtb,
+    bytes: attackerBytes,
+  });
+  assert.equal(tamperedRes.signerCalls, 0);
+  assert.equal(tamperedRes.report.submitted, 0);
+  assert.equal(tamperedRes.report.optimizerSummary.rejections[0]?.reason, 'PTB_BYTES_MISMATCH');
+
+  // Case 2: Spoofed `ptb.minProfitUnits` != on-chain SplitCoins floor -> refused with PTB_PROFIT_FLOOR_MISMATCH!
+  const spoofedFloorRes = await runSingle({
+    kind: 'optimizer',
+    id: 'spoofed_floor',
+    checkpoint: '42',
+    oracleMs: now(),
+    optimizer: validEntrySpec.optimizer,
+    ptb: spoofedFloorPtb,
+    bytes: spoofedFloorBytes,
+  });
+  assert.equal(spoofedFloorRes.signerCalls, 0);
+  assert.equal(spoofedFloorRes.report.submitted, 0);
+  assert.equal(spoofedFloorRes.report.optimizerSummary.rejections[0]?.reason, 'PTB_PROFIT_FLOOR_MISMATCH');
+
+  // Case 3: Spoofed treasury -> refused with PTB_TREASURY_MISMATCH!
+  const wrongTreasuryRes = await runSingle({
+    kind: 'optimizer',
+    id: 'wrong_treasury',
+    checkpoint: '42',
+    oracleMs: now(),
+    optimizer: validEntrySpec.optimizer,
+    ptb: attackerPtb,
+    bytes: attackerBytes,
+  });
+  assert.equal(wrongTreasuryRes.signerCalls, 0);
+  assert.equal(wrongTreasuryRes.report.submitted, 0);
+  assert.equal(wrongTreasuryRes.report.optimizerSummary.rejections[0]?.reason, 'PTB_TREASURY_MISMATCH');
+
+  // Case 4: Valid deterministic prebuilt PTB + exact canonical bytes -> passes parity and confirms!
+  const validRes = await runSingle({
+    kind: 'optimizer',
+    id: 'valid_prebuilt',
+    checkpoint: '42',
+    oracleMs: now(),
+    optimizer: validEntrySpec.optimizer,
+    ptb: validPtb,
+    bytes: validBytes,
+  });
+  assert.equal(validRes.signerCalls, 1);
+  assert.equal(validRes.report.reason, 'SUBMISSION_CONFIRMED');
+  assert.equal(validRes.report.submitted, 1);
+
+  // Case 5: `entry.buildPtb` returning tampered bytes mismatched from its returned `ptb` -> refused fail-closed!
+  const badBuilderRes = await runSingle({
+    kind: 'optimizer',
+    id: 'bad_builder_bytes',
+    checkpoint: '42',
+    oracleMs: now(),
+    optimizer: validEntrySpec.optimizer,
+    buildPtb: () => ({ ptb: validPtb, bytes: attackerBytes }),
+  });
+  assert.equal(badBuilderRes.signerCalls, 0);
+  assert.equal(badBuilderRes.report.submitted, 0);
+  assert.equal(badBuilderRes.report.optimizerSummary.rejections[0]?.reason, 'PTB_BYTES_MISMATCH');
+
+  // Case 6: `SUI_MEV_ALLOWED_PACKAGES` enforced via `verifySignablePtb` on prebuilt PTBs!
+  const pkgDir = makeTempDir(t, 'w68-p1-3-pkg-');
+  let pkgSignerCalls = 0;
+  const pkgKeeper = createSuiKeeper({
+    config: loadSuiConfig({
+      SUI_MEV_LIVE_ARMED: '1',
+      SUI_MEV_OPTIMIZER_ENABLED: '1',
+      SUI_MEV_OPERATOR: OPERATOR,
+      SUI_MEV_TREASURY: TREASURY,
+      SUI_MEV_STATE_DIR: pkgDir,
+      SUI_MEV_MAX_GAS_BUDGET_MIST: '50000000',
+      SUI_MEV_MIN_NET_PROFIT_MIST: '1',
+      SUI_MEV_ALLOWED_PACKAGES: oid('f9'), // does NOT include 0xa1/0xa2/0xa3!
+    }),
+    rpc: makeMockRpc({ now, simProfit: 60_000_000n }),
+    candidates: async () => [{
+      kind: 'optimizer',
+      id: 'disallowed_pkg_prebuilt',
+      checkpoint: '42',
+      oracleMs: now(),
+      optimizer: validEntrySpec.optimizer,
+      ptb: validPtb,
+      bytes: validBytes,
+    }],
+    gasPool: new SuiGasCoinPoolN16({ coins: makeGasCoins(4), env: { SUI_MEV_LIVE_ARMED: '0' } }),
+    verifyTreasury: async () => true,
+    signer: async () => { pkgSignerCalls += 1; return { status: 'success' }; },
+    haltFiles: [join(pkgDir, 'HALT')],
+    now,
+  });
+  const pkgReport = await pkgKeeper.tick();
+  assert.equal(pkgSignerCalls, 0);
+  assert.equal(pkgReport.submitted, 0);
+  assert.match(pkgReport.optimizerSummary.rejections[0]?.reason ?? '', /^PTB_SAFETY_REJECTED:/);
+});
+
+// =============================================================================
+// 16. P2-6 & P2-7: Actual Leased `gasCoinId` Parity + Armed Unexecutable Exclusion
+// =============================================================================
+
+test('P2-6 reports actual leased gasCoinId even when pool cursor differs from scheduler hint, and P2-7 excludes uncompiled armed routes before scheduling or profitable count', async (t) => {
+  const now = () => INITIAL_MS;
+  const stateDir = makeTempDir(t, 'w68-p2-6-7-');
+
+  // Advance gasPool's round-robin cursor by 2 coins so reservePtb leases coin[2]/coin[3] while scheduler preview hints coin[0]/coin[1]!
+  const coins = makeGasCoins(6, 2_000_000_000n, 0x30);
+  const gasPool = new SuiGasCoinPoolN16({ coins, env: { SUI_MEV_LIVE_ARMED: '0' } });
+  for (let k = 0; k < 2; k += 1) {
+    const preLease = gasPool.reservePtb({
+      ptbId: `advance_cursor_${k}`,
+      requiredGasBudgetMist: 50_000_000n,
+      nowMs: now(),
+      checkpointTsMs: now(),
+      maxCheckpointAgeMs: 5_000,
+      env: { SUI_MEV_LIVE_ARMED: '0' },
+    });
+    assert.equal(preLease.reserved, true);
+    gasPool.releasePtb({ ptbId: `advance_cursor_${k}`, gasSpentMist: 0n, settled: false, env: { SUI_MEV_LIVE_ARMED: '0' } });
+  }
+
+  // Mix 1 HUGE-profit optimizer-only uncompiled entry + 2 compiled executable entries!
+  const { entries: uncompiledEntries } = buildFiveWaveOpportunities({ nowMs: now() });
+  const hugeUncompiled = { ...uncompiledEntries[0], id: 'uncompiled_huge_route' };
+  const exec1 = makeRealSeamCompiledEntry({ id: 'exec_compiled_1', nowMs: now(), flashPool: oid('a1'), swapPool: oid('a2'), redeemPool: oid('a3'), edgeNum: 104n });
+  const exec2 = makeRealSeamCompiledEntry({ id: 'exec_compiled_2', nowMs: now(), flashPool: oid('a4'), swapPool: oid('a5'), redeemPool: oid('a6'), edgeNum: 103n });
+
+  const signedCoins = [];
+  const keeper = createSuiKeeper({
+    config: loadSuiConfig({
+      SUI_MEV_LIVE_ARMED: '1',
+      SUI_MEV_OPTIMIZER_ENABLED: '1',
+      SUI_MEV_OPERATOR: OPERATOR,
+      SUI_MEV_TREASURY: TREASURY,
+      SUI_MEV_STATE_DIR: stateDir,
+      SUI_MEV_MAX_GAS_BUDGET_MIST: '50000000',
+      SUI_MEV_MIN_NET_PROFIT_MIST: '1',
+    }),
+    rpc: makeMockRpc({ now, simProfit: 60_000_000n }),
+    candidates: async () => [hugeUncompiled, exec1, exec2],
+    gasPool,
+    verifyTreasury: async () => true,
+    signer: async (request) => {
+      signedCoins.push(request.gasPayment.coinId);
+      return {
+        status: 'success',
+        digest: toBase58(Buffer.alloc(32, 0x80 + signedCoins.length)),
+        gasUsed: { computationCost: '100000', storageCost: '20000', storageRebate: '10000' },
+      };
+    },
+    haltFiles: [join(stateDir, 'HALT')],
+    now,
+  });
+
+  const report = await keeper.tick();
+  assert.equal(report.reason, 'SUBMISSION_CONFIRMED');
+
+  // P2-7: uncompiled optimizer-only route was excluded BEFORE scheduling, gas leasing, and `report.profitable`!
+  assert.equal(report.optimizerSummary.ptbBytesRejectedCount, 1);
+  assert.equal(report.optimizerWaves[0].scheduledCount, 2, 'zero Wave-0 lanes wasted on uncompiled route');
+  assert.equal(report.profitable, 2, 'report.profitable counts ONLY executable dispatched lanes');
+  assert.equal(report.submitted, 2);
+  assert.equal(report.waveDispatches.length, 2);
+  assert.equal(report.waveDispatches.some((d) => d.id === 'uncompiled_huge_route'), false);
+
+  // P2-6: Reported `gasCoinId` in waveDispatches, scheduledBatches, and optimizerWaves MUST match ACTUAL signed coins (`coins[2]`, `coins[3]`), NOT stale scheduler hints (`coins[0]`, `coins[1]`)!
+  assert.deepEqual(signedCoins, [coins[2].coinId, coins[3].coinId], 'pool round-robin cursor leased coins[2] and coins[3]');
+  assert.deepEqual(
+    report.waveDispatches.map((d) => d.gasCoinId),
+    signedCoins,
+    'waveDispatches[].gasCoinId matches ACTUAL leased coins from createPtbSubmissionSeam',
+  );
+  assert.deepEqual(
+    report.scheduledBatches[0].lanes.map((l) => l.gasCoinId),
+    signedCoins,
+    'scheduledBatches[0].lanes[].gasCoinId matches ACTUAL leased coins',
+  );
+  assert.deepEqual(
+    report.optimizerWaves[0].lanes.map((l) => l.gasCoinId),
+    signedCoins,
+    'optimizerWaves[0].lanes[].gasCoinId matches ACTUAL leased coins',
+  );
+  assert.notEqual(
+    report.waveDispatches[0].gasCoinId,
+    report.waveDispatches[0].scheduledGasCoinId,
+    'proves actual leased coin diverged from scheduler preview hint and report tracked the actual coin',
+  );
 });

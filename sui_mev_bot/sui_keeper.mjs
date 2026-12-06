@@ -30,6 +30,7 @@ import {
   LANE_B_PROMOTION_REQUIRED,
   LIVE_BROADCAST_CAPABLE,
   MAX_BALANCE_CACHE_TTL_MS,
+  SUI_SIGNER_SEAM_SCHEMA,
   SuiLiveArmViolationError,
   acquireSuiSignerLock,
   checkHaltFiles,
@@ -43,6 +44,7 @@ import {
   enforceLiveArmingPreflight,
   parseAllowedPackages,
   resolveSignerSeam,
+  verifySignablePtb,
 } from './ptb_signer_seam.mjs';
 import { digestBytes } from './sui_bcs_ptb.mjs';
 import { loadSuiKeypairFromEnv } from './sui_ed25519_signer.mjs';
@@ -103,6 +105,7 @@ const DEFAULT_POLL_MS = 250;
 export const BREAKER_STATE_FILE = 'breaker_state.json';
 export const COIN_QUARANTINES_FILE = 'coin_quarantines.json';
 export const MAX_ACCOUNTED_QUARANTINES = 2_048;
+export const MAX_CONSECUTIVE_UNRESOLVED = 3;
 const STATE_DIR = fileURLToPath(new URL('../state/paper/sui_mev_bot/', import.meta.url));
 const stringify = (value) => JSON.stringify(value, (_, entry) => typeof entry === 'bigint' ? entry.toString() : entry);
 
@@ -466,7 +469,12 @@ export function createSuiBreaker({
       }
 
       opened = true;
-      const fields = { spentMist, quarantined: qLedger.quarantined };
+      const fields = {
+        spentMist,
+        quarantined: qLedger.quarantined,
+        unresolved: state.unresolved,
+        maxUnresolved: MAX_CONSECUTIVE_UNRESOLVED,
+      };
       if (halted) return { blocked: true, reason: 'HALT', ...fields };
       if (!tripped) return { blocked: false, reason: 'READY', ...fields };
       try {
@@ -488,16 +496,24 @@ export function createSuiBreaker({
       state.reverts.push({ at, mist: amount(mist, 'revert gas') });
       return { breakerDirty: true, quarantineDirty: false };
     }),
-    recordSubmission(pending, status, mist, fallbackBudget, nowMs) {
+    recordSubmission(pending, status, mist, fallbackBudget, nowMs, { preserveUnresolved = false } = {}) {
       return assessment(nowMs, (state, qLedger, at) => {
         const id = stringify([pending.fingerprint, pending.txDigest, pending.ptbId, pending.timestampMs]);
         // This state is committed before unlinking the pre-send journal. A crash can replay the transition.
         if (state.lastSubmission === id) return false;
-        if (status !== 'unresolved' && state.unresolved === 0 && (status !== 'failure' || mist <= 0n)) return false;
+        if (status !== 'unresolved') {
+          if (preserveUnresolved) {
+            if (status !== 'failure' || mist <= 0n) return false;
+            state.lastSubmission = id;
+            state.reverts.push({ at, mist });
+            return { breakerDirty: true, quarantineDirty: false };
+          }
+          if (state.unresolved === 0 && (status !== 'failure' || mist <= 0n)) return false;
+        }
         state.lastSubmission = id;
         let quarantineDirty = false;
         if (status === 'unresolved') {
-          state.unresolved = Math.min(3, state.unresolved + 1);
+          state.unresolved = Math.min(MAX_CONSECUTIVE_UNRESOLVED, state.unresolved + 1);
           if (pending.gasCoinId) {
             const added = mergeQuarantineEntries(qLedger.quarantined, [{
               coinId: pending.gasCoinId,
@@ -516,6 +532,13 @@ export function createSuiBreaker({
         }
         // Crash-safe order: persist coin_quarantines.json FIRST, then breaker_state.json, before unlinking submission_pending.
         return { breakerDirty: true, quarantineDirty, writeOrder: 'quarantine_first' };
+      });
+    },
+    clearUnresolvedOnCleanWave(nowMs = Date.now()) {
+      return assessment(nowMs, (state) => {
+        if (state.tripped || state.unresolved === 0) return false;
+        state.unresolved = 0;
+        return { breakerDirty: true, quarantineDirty: false };
       });
     },
     quarantines(nowMs) {
@@ -730,6 +753,109 @@ function isOptimizerCandidateEntry(entry) {
   return false;
 }
 
+function samePtbArgRef(a, b) {
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Object.hasOwn(a, 'input') || Object.hasOwn(b, 'input')) {
+    return Object.hasOwn(a, 'input') && Object.hasOwn(b, 'input') && a.input === b.input;
+  }
+  return Object.hasOwn(a, 'result') && Object.hasOwn(b, 'result') &&
+    a.result === b.result && a.index === b.index;
+}
+
+/**
+ * Deterministically verifies prebuilt / builder-supplied PTB parity (P1-3):
+ *   1. Re-encodes `ptb` via `encodePtb(ptb)` (also validating hot-potato receipt balance).
+ *   2. If `suppliedBytes` is present, requires exact base64 byte identity (`suppliedBytes === canonicalBytes`).
+ *   3. Verifies `ptb.treasury` and every `TransferObjects` destination equal `expectedTreasury`.
+ *   4. Verifies `ptb.profitResult` points to `0x2::coin::value<ptb.assetType>` on the exact coin
+ *      enforced by the preceding `SplitCoins`/`MergeCoins` profit-floor guard matching `ptb.minProfitUnits`
+ *      and transferred to `expectedTreasury` (closing metadata & coin-substitution spoofing).
+ *   5. When `allowedPackages` is non-empty, additionally runs `verifySignablePtb`.
+ */
+function verifyPrebuiltPtbParity(ptb, suppliedBytes, expectedTreasury, allowedPackages = []) {
+  if (!ptb || typeof ptb !== 'object') throw error('PTB_INVALID');
+  const canonicalBytes = encodePtb(ptb);
+  if (suppliedBytes !== undefined && suppliedBytes !== null) {
+    if (typeof suppliedBytes !== 'string' || suppliedBytes !== canonicalBytes) {
+      throw error('PTB_BYTES_MISMATCH');
+    }
+  }
+  const treasuryNorm = normalizeAddress(expectedTreasury);
+  if (!ptb.treasury || normalizeAddress(ptb.treasury) !== treasuryNorm) {
+    throw error('PTB_TREASURY_MISMATCH');
+  }
+  if (typeof ptb.assetType !== 'string' || !ptb.assetType.trim()) {
+    throw error('PTB_ASSET_TYPE_MISSING');
+  }
+  const minProfitUnits = exactUint(ptb.minProfitUnits, 'minimum profit', 1n);
+  if (!Number.isInteger(ptb.profitResult) || ptb.profitResult < 2 || ptb.profitResult >= ptb.commands.length) {
+    throw error('PTB_PROFIT_RESULT_INVALID');
+  }
+  const valueCmd = ptb.commands[ptb.profitResult];
+  if (valueCmd?.kind !== 'MoveCall' || typeof valueCmd.target !== 'string') {
+    throw error('PTB_PROFIT_RESULT_INVALID');
+  }
+  const targetParts = valueCmd.target.split('::');
+  if (targetParts.length !== 3 || normalizeAddress(targetParts[0]) !== normalizeAddress('0x2') ||
+      targetParts[1] !== 'coin' || targetParts[2] !== 'value') {
+    throw error('PTB_PROFIT_RESULT_INVALID');
+  }
+  if (!Array.isArray(valueCmd.typeArgs) || valueCmd.typeArgs.length !== 1 ||
+      valueCmd.typeArgs[0].trim() !== ptb.assetType.trim() ||
+      !Array.isArray(valueCmd.args) || valueCmd.args.length !== 1) {
+    throw error('PTB_PROFIT_RESULT_INVALID');
+  }
+  const profitCoinArg = valueCmd.args[0];
+
+  // Verify on-chain SplitCoins + MergeCoins profit floor operates on the same coin & matches `ptb.minProfitUnits`.
+  const floorSplitIdx = ptb.profitResult - 2;
+  const floorMergeIdx = ptb.profitResult - 1;
+  const splitCmd = ptb.commands[floorSplitIdx];
+  const mergeCmd = ptb.commands[floorMergeIdx];
+  const splitAmtInputIdx = splitCmd?.kind === 'SplitCoins' && splitCmd.amounts?.length === 1
+    ? splitCmd.amounts[0]?.input
+    : null;
+  const splitAmtInput = Number.isInteger(splitAmtInputIdx) ? ptb.inputs[splitAmtInputIdx] : null;
+  if (splitAmtInput?.kind !== 'pure' || splitAmtInput.type !== 'u64' ||
+      exactUint(splitAmtInput.value, 'on-chain profit floor', 1n) !== minProfitUnits ||
+      !samePtbArgRef(splitCmd.coin, profitCoinArg)) {
+    throw error('PTB_PROFIT_FLOOR_MISMATCH');
+  }
+  if (mergeCmd?.kind !== 'MergeCoins' || !Array.isArray(mergeCmd.sources) || mergeCmd.sources.length !== 1 ||
+      mergeCmd.sources[0]?.result !== floorSplitIdx || mergeCmd.sources[0]?.index !== 0 ||
+      !samePtbArgRef(mergeCmd.destination, profitCoinArg)) {
+    throw error('PTB_PROFIT_FLOOR_MISMATCH');
+  }
+
+  // Verify every TransferObjects destination is a pure address matching expectedTreasury and transfers profitCoinArg.
+  let transferCount = 0;
+  let transfersProfitCoin = false;
+  for (const cmd of ptb.commands) {
+    if (cmd?.kind !== 'TransferObjects') continue;
+    transferCount += 1;
+    const addrIdx = cmd.address?.input;
+    const addrInput = Number.isInteger(addrIdx) ? ptb.inputs[addrIdx] : null;
+    if (addrInput?.kind !== 'pure' || addrInput.type !== 'address' ||
+        normalizeAddress(addrInput.value) !== treasuryNorm) {
+      throw error('PTB_TREASURY_MISMATCH');
+    }
+    if (Array.isArray(cmd.objects) && cmd.objects.some((obj) => samePtbArgRef(obj, profitCoinArg))) {
+      transfersProfitCoin = true;
+    }
+  }
+  if (transferCount === 0 || !transfersProfitCoin) throw error('PTB_TREASURY_TRANSFER_REQUIRED');
+
+  if (Array.isArray(allowedPackages) && allowedPackages.length > 0) {
+    const check = verifySignablePtb(canonicalBytes, {
+      treasury: treasuryNorm,
+      allowedPackages: new Set(allowedPackages),
+    });
+    if (!check.ok) throw error(`PTB_SAFETY_REJECTED:${check.problems.join(',')}`);
+  }
+
+  return { ptb, bytes: canonicalBytes };
+}
+
 /**
  * Pure exact-BigInt evaluation of a single candidate against `sui_pool_snapshot_decoder.mjs`
  * and `sui_flashloan_optimizer.mjs` (`optimizeSuiFlashloan` + multi-hop split-route solver).
@@ -879,6 +1005,9 @@ export function createSuiKeeper({
 } = {}) {
   const pending = join(config.stateDir, 'submission_pending');
   const usingInjectedSeam = Boolean(ptbSubmissionSeam && typeof ptbSubmissionSeam === 'object');
+  const seamRequiresCompiledPtb = !usingInjectedSeam ||
+    ptbSubmissionSeam.schema === SUI_SIGNER_SEAM_SCHEMA ||
+    ptbSubmissionSeam.requiresCompiledPtb === true;
   const liveSignerWired = Boolean(signer && typeof signer === 'object' && signer.liveSigner === true);
   const armedHaltFiles = haltFiles ?? defaultSuiHaltFiles(config.stateDir);
   // Wave 58: a configured operator NEVER gets invented `sui_gas_coin_NN` ids. Real coin refs are loaded lazily
@@ -957,6 +1086,7 @@ export function createSuiKeeper({
   let telemetryFault = false;
   let unsubscribeStream = null;
   let tickSeq = 0;
+  let pendingWaveHadUnresolved = false;
 
   const fresh = (timestamp) => {
     const age = epochMs(now()) - epochMs(timestamp);
@@ -1038,21 +1168,27 @@ export function createSuiKeeper({
     return refreshed.head;
   }
 
+  /**
+   * ALWAYS lists `submission_pending` AND every `submission_pending.lane_<N>` file in strict numeric
+   * lane order (`submission_pending`, `lane_0`, `lane_1`, `lane_2`, ..., `lane_10`), regardless of
+   * `config.optimizerEnabled` (P0-1: prevents gas-coin equivocation if restarted with optimizer off!).
+   */
   function listPendingFiles() {
     const files = [];
     if (stat(pending)) files.push(pending);
-    if (config.optimizerEnabled) {
-      try {
-        for (const name of readdirSync(config.stateDir).sort()) {
-          if (/^submission_pending\.lane_\d+$/.test(name)) {
-            const full = join(config.stateDir, name);
-            if (stat(full)) files.push(full);
-          }
-        }
-      } catch (err) {
-        if (err?.code !== 'ENOENT') throw error('Cannot inspect Sui pending lane directory');
+    const laneEntries = [];
+    try {
+      for (const name of readdirSync(config.stateDir)) {
+        const match = /^submission_pending\.lane_(\d+)$/.exec(name);
+        if (!match) continue;
+        const full = join(config.stateDir, name);
+        if (stat(full)) laneEntries.push({ laneNum: Number(match[1]), full });
       }
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw error('Cannot inspect Sui pending lane directory');
     }
+    laneEntries.sort((a, b) => a.laneNum - b.laneNum);
+    for (const item of laneEntries) files.push(item.full);
     return files;
   }
 
@@ -1151,13 +1287,49 @@ export function createSuiKeeper({
     }
   }
 
-  function buildDefaultSubmissionSeam(pendingFile = pending, laneGate = gate) {
+  /** Wave-safe breaker wrapper: preserves `state.unresolved` during concurrent multi-lane dispatch/reconciliation (P1-2). */
+  function createWavePreservingBreaker(baseBreaker) {
+    return Object.freeze({
+      status: (atMs) => baseBreaker.status(atMs),
+      recordRevert: (mist, atMs) => baseBreaker.recordRevert(mist, atMs),
+      recordSubmission: (pendingReq, outcomeStatus, mist, fallbackBudget, atMs) =>
+        baseBreaker.recordSubmission(pendingReq, outcomeStatus, mist, fallbackBudget, atMs, { preserveUnresolved: true }),
+      quarantines: (atMs) => baseBreaker.quarantines(atMs),
+      observeQuarantinedCoin: (entry, obs, atMs) => baseBreaker.observeQuarantinedCoin(entry, obs, atMs),
+    });
+  }
+
+  /** Read-through gasPool observer proxy capturing the exact `leasedGasCoinId` reserved by `createPtbSubmissionSeam` (P2-6). */
+  function createLeaseObserverGasPool(onReserved) {
+    return () => {
+      if (!activeGasPool) return null;
+      return new Proxy(activeGasPool, {
+        get(target, prop) {
+          if (prop === 'reservePtb') {
+            return (opts) => {
+              const res = target.reservePtb(opts);
+              if (res?.reserved) onReserved(res);
+              return res;
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    };
+  }
+
+  function buildDefaultSubmissionSeam(
+    pendingFile = pending,
+    laneGate = gate,
+    { laneBreaker = breaker, laneGasPool = null, laneSigner = signer } = {},
+  ) {
     return createPtbSubmissionSeam({
       config,
-      gasPool: () => activeGasPool,
-      breaker,
+      gasPool: laneGasPool ?? (() => activeGasPool),
+      breaker: laneBreaker,
       pendingPath: pendingFile,
-      signer,
+      signer: laneSigner,
       verifyTreasury,
       now,
       gate: laneGate,
@@ -1411,9 +1583,11 @@ export function createSuiKeeper({
     const optimizerDirectCandidates = [];
     const optimizerRejections = [];
     let optimizerEvaluatedCount = 0;
+    let ptbBytesRejectedCount = 0;
 
     for (let idx = 0; idx < entries.length; idx += 1) {
       const entry = entries[idx];
+      const entryId = entry?.id ?? entry?.routeId ?? `sui_opt_${head.seq.toString()}_${idx + 1}`;
       try {
         const seq = amount(entry?.checkpoint, 'candidate checkpoint', 0n);
         const oracleMs = epochMs(entry.oracleMs);
@@ -1435,7 +1609,7 @@ export function createSuiKeeper({
             report.rejected += 1;
             optimizerRejections.push({
               index: idx,
-              id: entry.id ?? entry.routeId ?? `sui_opt_${head.seq.toString()}_${idx + 1}`,
+              id: entryId,
               reason: optEval.reason ?? 'OPTIMIZER_NO_PROFITABLE_LENDER',
               decoderRejections: optEval.decoderRejections ?? [],
             });
@@ -1452,12 +1626,18 @@ export function createSuiKeeper({
           let ptb;
           let bytes;
           if (hasPrebuiltPtb) {
-            ptb = entry.ptb;
-            bytes = entry.bytes;
+            // P1-3: NEVER trust untrusted `entry.bytes` from a candidate feed without deterministic
+            // byte-for-byte parity against `encodePtb(entry.ptb)` + treasury & profit-floor checks!
+            const verified = verifyPrebuiltPtbParity(entry.ptb, entry.bytes, config.treasury, config.allowedPackages);
+            ptb = verified.ptb;
+            bytes = verified.bytes;
           } else if (hasPlanBuilder) {
             const built = entry.buildPtb(optimization, { treasury: config.treasury, head, gasPrice });
-            ptb = built?.ptb ?? built;
-            bytes = typeof built?.bytes === 'string' ? built.bytes : encodePtb(ptb);
+            const rawPtb = built?.ptb ?? built;
+            const rawBytes = typeof built?.bytes === 'string' ? built.bytes : null;
+            const verified = verifyPrebuiltPtbParity(rawPtb, rawBytes, config.treasury, config.allowedPackages);
+            ptb = verified.ptb;
+            bytes = verified.bytes;
           } else {
             const build = entry.kind === 'lst' ? buildDeepBookLstArbPtb : buildLendingLiquidationPtb;
             const plan = optimization && entry.syncOptimizedBorrow === true && entry.plan?.flash
@@ -1484,12 +1664,24 @@ export function createSuiKeeper({
         }
 
         if (config.optimizerEnabled && optimization) {
+          // P2-7: When armed with a compiled-PTB seam, exclude optimizer-only candidates that lack an
+          // executable PTB BEFORE Wave-0 lane scheduling, gas leasing, or counting in `report.profitable`!
+          if (config.liveArmed && seamRequiresCompiledPtb) {
+            ptbBytesRejectedCount += 1;
+            report.rejected += 1;
+            optimizerRejections.push({
+              index: idx,
+              id: entryId,
+              reason: 'PTB_BYTES_REQUIRED',
+            });
+            continue;
+          }
           const grossEdgeMist = optimization.grossProfitMist;
           if (grossEdgeMist <= 0n || optimization.netProfitMist < config.minNetProfitMist) {
             report.rejected += 1;
             optimizerRejections.push({
               index: idx,
-              id: entry.id ?? entry.routeId ?? `sui_opt_${head.seq.toString()}_${idx + 1}`,
+              id: entryId,
               reason: 'NET_PROFIT_BELOW_MINIMUM',
             });
             continue;
@@ -1523,8 +1715,15 @@ export function createSuiKeeper({
         }
 
         throw error('Invalid Sui candidate kind');
-      } catch {
+      } catch (err) {
         report.rejected += 1;
+        if (config.optimizerEnabled) {
+          optimizerRejections.push({
+            index: idx,
+            id: entryId,
+            reason: redactUrl(err?.message ?? 'CANDIDATE_REJECTED'),
+          });
+        }
       }
     }
 
@@ -1539,6 +1738,7 @@ export function createSuiKeeper({
           profitableCount: 0,
           rejectedCount: report.rejected,
           congestionRejectedCount: 0,
+          ptbBytesRejectedCount,
           waveCount: 0,
           wave0ScheduledCount: 0,
           deferredCount: 0,
@@ -1546,6 +1746,10 @@ export function createSuiKeeper({
           disjointMutableSharedVerified: true,
           rejections: optimizerRejections,
         };
+        if (config.liveArmed && ptbBytesRejectedCount > 0 &&
+            optimizerRejections.every((r) => r.reason === 'PTB_BYTES_REQUIRED')) {
+          return finalizeMetrics('PTB_BYTES_REQUIRED');
+        }
       }
       return finalizeMetrics(report.reason);
     }
@@ -1773,6 +1977,22 @@ export function createSuiKeeper({
       const activeQuarantinedIds = new Set(breaker.quarantines(epochMs(now())).map((entry) => entry.coinId));
       activeGasPool.resyncCoins([], activeQuarantinedIds);
 
+      // P1-2: When armed, strictly cap parallel Wave-0 broadcast concurrency to the remaining
+      // 3-unresolved breaker budget (`min(maxParallelLanes, max(0, 3 - unresolved))`) so a single
+      // wave can NEVER exceed the 3-unresolved HALT cap! Disarmed planning keeps full N=16 telemetry.
+      let effectiveMaxLanes = config.maxParallelLanes;
+      if (config.liveArmed) {
+        const preWaveBreaker = breaker.status(now());
+        if (preWaveBreaker.blocked) return finalizeMetrics(preWaveBreaker.reason);
+        const currentUnresolved = Number.isInteger(preWaveBreaker.unresolved) ? preWaveBreaker.unresolved : 0;
+        const maxAllowedUnresolved = Number.isInteger(preWaveBreaker.maxUnresolved)
+          ? preWaveBreaker.maxUnresolved
+          : MAX_CONSECUTIVE_UNRESOLVED;
+        const remainingBreakerBudget = Math.max(0, maxAllowedUnresolved - currentUnresolved);
+        effectiveMaxLanes = Math.min(config.maxParallelLanes, remainingBreakerBudget);
+        if (effectiveMaxLanes <= 0) return finalizeMetrics('BREAKER_TRIPPED');
+      }
+
       const schedule = scheduleParallelGasCoinLanes({
         opportunities: bidQualified,
         gasPool: activeGasPool,
@@ -1780,7 +2000,7 @@ export function createSuiKeeper({
         minNetProfitMist: config.minNetProfitMist,
         minPoolReserveMist: SUI_MIN_POOL_GAS_RESERVE_MIST,
         defaultGasBudgetMist: config.maxGasBudgetMist,
-        maxLanes: config.maxParallelLanes,
+        maxLanes: effectiveMaxLanes,
       });
 
       if (!schedule.disjointMutableSharedVerified) {
@@ -1834,6 +2054,8 @@ export function createSuiKeeper({
         rejectedCount: report.rejected,
         congestionRejectedCount,
         budgetRejectedCount,
+        ptbBytesRejectedCount,
+        armedWaveLaneCap: config.liveArmed ? effectiveMaxLanes : null,
         waveCount: schedule.waves.length,
         wave0ScheduledCount: schedule.scheduledCount,
         deferredCount: schedule.deferredCount,
@@ -1862,7 +2084,7 @@ export function createSuiKeeper({
         const leasedPtbIds = [];
         const leasesSummary = [];
         const currentTick = ++tickSeq;
-        const wave0 = schedule.scheduled.slice(0, config.maxParallelLanes);
+        const wave0 = schedule.scheduled.slice(0, effectiveMaxLanes);
 
         for (let i = 0; i < wave0.length; i += 1) {
           const lane = wave0[i];
@@ -1892,6 +2114,16 @@ export function createSuiKeeper({
             leasedGasCoinVersion: lease.leasedGasCoinVersion,
           };
           leasesSummary.push(gasPoolLease);
+          if (report.optimizerWaves[0]?.lanes[i]) {
+            report.optimizerWaves[0].lanes[i].scheduledGasCoinId = report.optimizerWaves[0].lanes[i].gasCoinId;
+            report.optimizerWaves[0].lanes[i].gasCoinId = lease.leasedGasCoinId;
+            report.optimizerWaves[0].lanes[i].gasCoinVersion = lease.leasedGasCoinVersion;
+          }
+          if (report.scheduledBatches[0]?.lanes[i]) {
+            report.scheduledBatches[0].lanes[i].scheduledGasCoinId = report.scheduledBatches[0].lanes[i].gasCoinId;
+            report.scheduledBatches[0].lanes[i].gasCoinId = lease.leasedGasCoinId;
+            report.scheduledBatches[0].lanes[i].gasCoinVersion = lease.leasedGasCoinVersion;
+          }
           report.profitable += 1;
           report.latestQuote = {
             grossEdgeMist: opp.cand.grossEdgeMist,
@@ -1932,8 +2164,11 @@ export function createSuiKeeper({
       if (preDispatchBlocked) return finalizeMetrics(preDispatchBlocked);
 
       const currentTick = ++tickSeq;
-      const wave0 = schedule.scheduled.slice(0, config.maxParallelLanes);
-      const waveConcurrency = Math.min(config.maxParallelLanes, wave0.length);
+      const wave0 = schedule.scheduled.slice(0, effectiveMaxLanes);
+      const waveConcurrency = Math.min(effectiveMaxLanes, wave0.length);
+      const waveBreaker = !usingInjectedSeam && wave0.length > 1
+        ? createWavePreservingBreaker(breaker)
+        : breaker;
 
       const waveDispatches = await mapWithConcurrency(wave0, waveConcurrency, async (lane) => {
         const opp = lane.opportunity;
@@ -1946,7 +2181,8 @@ export function createSuiKeeper({
             laneIndex: lane.laneIndex,
             id: lane.id,
             ptbId: null,
-            gasCoinId: lane.gasCoinId,
+            gasCoinId: null,
+            scheduledGasCoinId: lane.gasCoinId,
             gasPrice: opp.bidInfo.gasPrice.toString(),
             dispatched: false,
             reason: laneBlocked,
@@ -1962,12 +2198,13 @@ export function createSuiKeeper({
           };
         }
 
-        if (!usingInjectedSeam && (!opp.cand.item.ptb || typeof opp.cand.item.bytes !== 'string')) {
+        if (seamRequiresCompiledPtb && (!opp.cand.item.ptb || typeof opp.cand.item.bytes !== 'string')) {
           return {
             laneIndex: lane.laneIndex,
             id: lane.id,
             ptbId: null,
-            gasCoinId: lane.gasCoinId,
+            gasCoinId: null,
+            scheduledGasCoinId: lane.gasCoinId,
             gasPrice: opp.bidInfo.gasPrice.toString(),
             dispatched: false,
             reason: 'PTB_BYTES_REQUIRED',
@@ -1991,11 +2228,19 @@ export function createSuiKeeper({
           gasPoolStatus: null,
           gasPoolRejected: null,
         };
+        // P2-6: Capture the ACTUAL gas coin leased by `createPtbSubmissionSeam` via `activeGasPool.reservePtb`.
+        let actualLeasedGasCoinId = null;
+        let actualLeasedGasCoinVersion = null;
+        const laneGasPool = createLeaseObserverGasPool((leaseRes) => {
+          actualLeasedGasCoinId = leaseRes.leasedGasCoinId;
+          actualLeasedGasCoinVersion = leaseRes.leasedGasCoinVersion;
+        });
         const laneSeam = usingInjectedSeam
           ? submissionSeam
-          : (wave0.length === 1
-            ? submissionSeam
-            : buildDefaultSubmissionSeam(lanePending, () => gateForLane(lanePending)));
+          : buildDefaultSubmissionSeam(lanePending, () => gateForLane(lanePending), {
+            laneBreaker: waveBreaker,
+            laneGasPool,
+          });
 
         const rawOutcome = await laneSeam.submit({
           row: {
@@ -2032,11 +2277,18 @@ export function createSuiKeeper({
         if (usingInjectedSeam && submitted === 0 && (reason === 'SUBMISSION_CONFIRMED' || reason === 'SUBMISSION_REVERTED')) {
           submitted = 1;
         }
+        const reportedGasCoinId = !usingInjectedSeam
+          ? actualLeasedGasCoinId
+          : (typeof rawOutcome?.gasCoinId === 'string'
+            ? rawOutcome.gasCoinId
+            : (typeof laneReport.leasedGasCoinId === 'string' ? laneReport.leasedGasCoinId : lane.gasCoinId));
         return {
           laneIndex: lane.laneIndex,
           id: lane.id,
           ptbId,
-          gasCoinId: lane.gasCoinId,
+          gasCoinId: reportedGasCoinId,
+          gasCoinVersion: !usingInjectedSeam ? actualLeasedGasCoinVersion : lane.gasCoinVersion,
+          scheduledGasCoinId: lane.gasCoinId,
           gasPrice: opp.bidInfo.gasPrice.toString(),
           dispatched: true,
           reason,
@@ -2052,10 +2304,41 @@ export function createSuiKeeper({
         };
       });
 
+      // P1-2: Only clear `state.unresolved` after a multi-lane wave when ZERO lanes remained ambiguous/pending
+      // and at least one lane definitively settled on chain.
+      if (!usingInjectedSeam && wave0.length > 1) {
+        const waveHasAmbiguous = waveDispatches.some((d) => d.reason === 'SUBMISSION_RECONCILIATION_REQUIRED') ||
+          listPendingFiles().length > 0;
+        const waveSettledAny = waveDispatches.some(
+          (d) => d.reason === 'SUBMISSION_CONFIRMED' || d.reason === 'SUBMISSION_REVERTED',
+        );
+        if (!waveHasAmbiguous && waveSettledAny && typeof breaker.clearUnresolvedOnCleanWave === 'function') {
+          breaker.clearUnresolvedOnCleanWave(now());
+        }
+      }
+
       report.waveDispatches = waveDispatches;
+      if (report.optimizerWaves.length > 0) {
+        for (const d of waveDispatches) {
+          const optLane = report.optimizerWaves[0].lanes.find((l) => l.laneIndex === d.laneIndex);
+          if (optLane && d.dispatched && d.gasCoinId) {
+            optLane.scheduledGasCoinId = optLane.gasCoinId;
+            optLane.gasCoinId = d.gasCoinId;
+            if (d.gasCoinVersion != null) optLane.gasCoinVersion = d.gasCoinVersion;
+          }
+        }
+      }
       if (report.scheduledBatches.length > 0) {
         report.scheduledBatches[0].dispatched = waveDispatches.some((d) => d.dispatched);
         report.scheduledBatches[0].dispatches = waveDispatches;
+        for (const d of waveDispatches) {
+          const batchLane = report.scheduledBatches[0].lanes.find((l) => l.laneIndex === d.laneIndex);
+          if (batchLane && d.dispatched && d.gasCoinId) {
+            batchLane.scheduledGasCoinId = batchLane.gasCoinId;
+            batchLane.gasCoinId = d.gasCoinId;
+            if (d.gasCoinVersion != null) batchLane.gasCoinVersion = d.gasCoinVersion;
+          }
+        }
       }
 
       for (const d of waveDispatches) {
@@ -2066,26 +2349,29 @@ export function createSuiKeeper({
         if (d.gasPoolRejected) report.gasPoolRejected = d.gasPoolRejected;
       }
 
+      const dispatchedLanes = waveDispatches.filter((d) => d.dispatched);
       const lead = wave0[0];
-      report.profitable += wave0.length;
-      report.latestQuote = {
-        grossEdgeMist: lead.opportunity.cand.grossEdgeMist,
-        gasMist: lead.opportunity.bidInfo.projectedGrossGasMist,
-        directNetMist: lead.opportunity.bidInfo.projectedNetProfitMist,
-        referenceGasPrice: gasPrice,
-        bidGasPrice: lead.opportunity.bidInfo.gasPrice.toString(),
-        ...(lead.opportunity.bidInfo.congestionFloorMist > 0n
-          ? { congestionFloorMist: lead.opportunity.bidInfo.congestionFloorMist.toString() }
-          : {}),
-        ...(lead.opportunity.optimization
-          ? {
-            lenderSource: lead.opportunity.optimization.source,
-            borrowAmount: lead.opportunity.optimization.borrowAmount.toString(),
-            flashFee: lead.opportunity.optimization.flashFee.toString(),
-            splitExecutionUsed: lead.opportunity.optimization.splitExecutionUsed,
-          }
-          : {}),
-      };
+      report.profitable += dispatchedLanes.length;
+      if (dispatchedLanes.length > 0) {
+        report.latestQuote = {
+          grossEdgeMist: lead.opportunity.cand.grossEdgeMist,
+          gasMist: lead.opportunity.bidInfo.projectedGrossGasMist,
+          directNetMist: lead.opportunity.bidInfo.projectedNetProfitMist,
+          referenceGasPrice: gasPrice,
+          bidGasPrice: lead.opportunity.bidInfo.gasPrice.toString(),
+          ...(lead.opportunity.bidInfo.congestionFloorMist > 0n
+            ? { congestionFloorMist: lead.opportunity.bidInfo.congestionFloorMist.toString() }
+            : {}),
+          ...(lead.opportunity.optimization
+            ? {
+              lenderSource: lead.opportunity.optimization.source,
+              borrowAmount: lead.opportunity.optimization.borrowAmount.toString(),
+              flashFee: lead.opportunity.optimization.flashFee.toString(),
+              splitExecutionUsed: lead.opportunity.optimization.splitExecutionUsed,
+            }
+            : {}),
+        };
+      }
       if (!report.gasPoolStatus && activeGasPool) report.gasPoolStatus = activeGasPool.poolStatus();
 
       const faultOutcome = waveDispatches.find((d) => d.reason === 'BREAKER_STATE_ERROR' || d.reason === 'HALT_WRITE_FAILED');
@@ -2217,22 +2503,82 @@ export function createSuiKeeper({
     return finalizeMetrics(outcomeReason);
   }
 
+  /**
+   * ALWAYS reconciles `submission_pending` AND ALL `submission_pending.lane_*` files in strict
+   * numeric lane order regardless of `config.optimizerEnabled` (P0-1 + P1-2). Preserves
+   * `state.unresolved` across concurrent wave lanes so a single confirmed sibling lane can NEVER
+   * erase unresolved outcomes from the same wave!
+   */
   async function reconcile() {
     try {
-      const primary = typeof submissionSeam.reconcilePending === 'function'
-        ? await submissionSeam.reconcilePending()
-        : Object.freeze({ action: 'NONE', reason: 'NO_PENDING_SUBMISSION' });
-      if (!config.optimizerEnabled) return primary;
-      const extraPending = listPendingFiles().filter((file) => file !== pending);
-      if (extraPending.length === 0) return primary;
-      let combined = primary;
-      for (const laneFile of extraPending) {
-        const laneSeam = buildDefaultSubmissionSeam(laneFile, () => gateForLane(laneFile));
-        const res = await laneSeam.reconcilePending();
-        if (res.action === 'KEEP') return res;
-        if (res.action !== 'NONE' && combined.action === 'NONE') combined = res;
+      const pendingFiles = listPendingFiles();
+      if (pendingFiles.length === 0) {
+        pendingWaveHadUnresolved = false;
+        if (usingInjectedSeam && typeof submissionSeam.reconcilePending === 'function') {
+          return await submissionSeam.reconcilePending();
+        }
+        return Object.freeze({ action: 'NONE', reason: 'NO_PENDING_SUBMISSION' });
       }
-      return combined;
+      if (pendingFiles.length === 1 && pendingFiles[0] === pending && !pendingWaveHadUnresolved) {
+        const singleRes = typeof submissionSeam.reconcilePending === 'function'
+          ? await submissionSeam.reconcilePending()
+          : Object.freeze({ action: 'NONE', reason: 'NO_PENDING_SUBMISSION' });
+        if (singleRes?.reason === 'RECONCILED_EXPIRED_QUARANTINED') {
+          activeGasPool?.resyncCoins([], new Set(breaker.quarantines(epochMs(now())).map((e) => e.coinId)));
+        }
+        return singleRes;
+      }
+
+      const reconcileSigner = signer ?? (
+        usingInjectedSeam && typeof ptbSubmissionSeam.reconcilePending === 'function'
+          ? { reconcilePending: (fp, p) => ptbSubmissionSeam.reconcilePending(fp, p) }
+          : undefined
+      );
+      const preserveWaveUnresolved = pendingFiles.length > 1 || pendingWaveHadUnresolved;
+      const laneBreaker = preserveWaveUnresolved ? createWavePreservingBreaker(breaker) : breaker;
+
+      let firstKeep = null;
+      let firstUnresolved = null;
+      let firstCleared = null;
+      let anyKeep = false;
+      let anyUnresolved = false;
+      let anyCleared = false;
+
+      for (const laneFile of pendingFiles) {
+        const laneSeam = buildDefaultSubmissionSeam(laneFile, () => gateForLane(laneFile), {
+          laneBreaker,
+          laneSigner: reconcileSigner,
+        });
+        const res = await laneSeam.reconcilePending();
+        if (res.action === 'KEEP') {
+          anyKeep = true;
+          firstKeep ??= res;
+        } else if (res.action === 'CLEARED') {
+          anyCleared = true;
+          firstCleared ??= res;
+          if (res.reason === 'RECONCILED_EXPIRED_QUARANTINED') {
+            anyUnresolved = true;
+            firstUnresolved ??= res;
+          }
+        }
+      }
+
+      if (anyUnresolved) {
+        activeGasPool?.resyncCoins([], new Set(breaker.quarantines(epochMs(now())).map((e) => e.coinId)));
+      }
+      if (anyKeep && anyUnresolved) {
+        pendingWaveHadUnresolved = true;
+      } else if (!anyKeep) {
+        if (preserveWaveUnresolved && !anyUnresolved && !pendingWaveHadUnresolved && anyCleared &&
+            typeof breaker.clearUnresolvedOnCleanWave === 'function') {
+          breaker.clearUnresolvedOnCleanWave(now());
+        }
+        pendingWaveHadUnresolved = false;
+      }
+
+      if (anyKeep) return firstKeep;
+      if (anyUnresolved) return firstUnresolved;
+      return firstCleared ?? Object.freeze({ action: 'NONE', reason: 'NO_PENDING_SUBMISSION' });
     } catch {
       return Object.freeze({ action: 'KEEP', reason: 'RECONCILE_FAILED_CLOSED' });
     }

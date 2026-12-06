@@ -102,6 +102,8 @@ const I32_MIN = -2_147_483_648n;
 const I32_MAX = 2_147_483_647n;
 const I128_SIGN_BIT = 1n << 127n;
 const I128_MODULUS = 1n << 128n;
+const I128_MIN = -(1n << 127n);
+const I128_MAX = (1n << 127n) - 1n;
 const MAX_GRAPHQL_QUERY_CHARS = 65_536;
 const MAX_TICKS = 1_024;
 
@@ -238,6 +240,14 @@ export function assertReadOnlyRpcRequest(request) {
   }
   if (!request || typeof request !== 'object' || Array.isArray(request)) {
     throw new SuiPoolSnapshotDecoderError('INVALID_RPC_REQUEST', 'RPC request must be a method string or object');
+  }
+  const hasMethod = request.method !== undefined && request.method !== null;
+  const hasQuery = request.query !== undefined && request.query !== null;
+  if (hasMethod && hasQuery) {
+    throw new SuiPoolSnapshotDecoderError(
+      'AMBIGUOUS_RPC_REQUEST',
+      'RPC request cannot carry both method and query fields',
+    );
   }
   if (typeof request.method === 'string') {
     const method = assertReadOnlyRpcMethod(request.method);
@@ -465,7 +475,7 @@ export function decodeSuiI32(raw, label = 'i32') {
 
 /**
  * Decodes Sui Move `integer_mate::i128::I128` (`{ bits: u128 }` two's-complement wrapping)
- * or direct signed integer in `[-U128_MAX, U128_MAX]` as exact `BigInt`.
+ * or direct signed integer in `[-2^127, 2^127 - 1]` as exact `BigInt`.
  */
 export function decodeSuiI128(raw, label = 'i128') {
   if (raw === null || raw === undefined) {
@@ -479,7 +489,7 @@ export function decodeSuiI128(raw, label = 'i128') {
     const bits = strictUint(inner.bits, `${label}.bits`, 0n, U128_MAX);
     return bits >= I128_SIGN_BIT ? bits - I128_MODULUS : bits;
   }
-  return strictSigned(raw, label, -U128_MAX, U128_MAX);
+  return strictSigned(raw, label, I128_MIN, I128_MAX);
 }
 
 function decodeMoveBalance(raw, label) {
