@@ -952,7 +952,8 @@ describe("startup checks", () => {
         return reqs.map(([, p]) => (lc(p[0].to) === lc(HYPERLEND.addressesProvider) && pool ? { ok: true, result: PROVIDER_IFACE.encodeFunctionResult("getPool", [pool]) } : { ok: false, error: {} }));
       },
     };
-    const config = loadConfig({ APEX_EXECUTOR_ADDRESS: X, APEX_MEV_LIVE_ARMED: "1", APEX_MORPHO_ADDRESS: "none", APEX_TREASURY_ADDRESS: treasury, ...env });
+    // Wave 67 D4: arming needs an explicit cap; this fixture's value is a test number, not a recommendation
+    const config = loadConfig({ APEX_EXECUTOR_ADDRESS: X, APEX_MEV_LIVE_ARMED: "1", APEX_MORPHO_ADDRESS: "none", APEX_TREASURY_ADDRESS: treasury, APEX_MAX_GAS_GWEI: "7", ...env });
     const dir = tmp("init");
     return createKeeper({ rpc, config, artifact: art, signer: operator, mids: async () => ({}), stateDir: dir, borrowerCachePath: path.join(dir, "b.json"), poolsList: [] });
   }
@@ -967,6 +968,18 @@ describe("startup checks", () => {
     await assert.rejects(initKeeper({ bigBlocks: Object.assign(new Error("Method not found"), { code: -32601 }) }).init(), /refusing to arm/);
     await assert.rejects(initKeeper({ bigBlocks: Object.assign(new Error("ECONNRESET https://n.example/KEY123"), { transport: true }) }).init(), (e) => /refusing to arm/.test(e.message) && !e.message.includes("KEY123"));
     await assert.rejects(initKeeper({ bigBlocks: "0x1" }).init(), /refusing to arm/);
+  });
+
+  test("Wave 67 D4 (R-073): an UNSET APEX_MAX_GAS_GWEI refuses to arm (no silent 500); set, the cap that runs is reported", async () => {
+    await assert.rejects(initKeeper({ env: { APEX_MAX_GAS_GWEI: "" } }).init(), (e) => /refusing to arm: GAS_CAP_UNSET/.test(e.message));
+    assert.throws(() => initKeeper({ env: { APEX_MAX_GAS_GWEI: "   " } }), /APEX_MAX_GAS_GWEI/, "whitespace is not a cap (fails at config)");
+    const dry = await initKeeper({ env: { APEX_MAX_GAS_GWEI: "", APEX_MEV_LIVE_ARMED: "0" } }).init();
+    assert.equal(dry.armed, false, "a dry run still starts");
+    assert.deepEqual([dry.gasCap.gwei, dry.gasCap.set], [500, false]);
+    assert.match(dry.gasCap.line, /UNSET: dry-run pricing at 500 gwei; arming is refused/);
+    const ok = await initKeeper({ env: { APEX_MAX_GAS_GWEI: "3.5" } }).init();
+    assert.equal(ok.armed, true);
+    assert.deepEqual([ok.gasCap.gwei, ok.gasCap.set, ok.gasCap.line], [3.5, true, "gas cap APEX_MAX_GAS_GWEI=3.5 gwei (set by the owner)"]);
   });
 
   test("the executor's treasury must equal APEX_TREASURY_ADDRESS (armed or not); HyperLend's pool must match its provider", async () => {
