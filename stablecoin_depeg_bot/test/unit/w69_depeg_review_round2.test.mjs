@@ -26,7 +26,7 @@ import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
 import { SEQUENCER_URL, armedEnv, createMockEvm, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import * as P from "../../depeg_live_plans.mjs";
-import { OP_STACK_GAS_PRICE_ORACLE, buildConfig, main, openDepegLive } from "../../depeg_runner.mjs";
+import { buildConfig, main, openDepegLive } from "../../depeg_runner.mjs";
 import { fetchClmmPoolOnChain, fetchCurvePoolOnChain } from "../../psm_depeg_scanner.mjs";
 import { FORBIDDEN_TOKEN_ADDRESSES_BY_CHAIN, evaluateAtomicDepegRouteGate, isForbiddenAlgoSymbol } from "../../redemption_par_arb_gate.mjs";
 import {
@@ -81,9 +81,9 @@ const bindable = (route, { chainId = 1, tokenAllowlist = allowMap({ [chainId]: S
 // ---------------------------------------------------------------------------------------------------------------
 // Armed harness (mock EVM): the route goes through openDepegLive().execute() exactly as depeg_runner main() runs it
 // ---------------------------------------------------------------------------------------------------------------
-function executorCalls({ actual, l1Fee }) {
+// the OP-Stack GasPriceOracle is answered by the mock EVM (l1FeeUpperBoundWei) and read by the signer only
+function executorCalls({ actual }) {
   return ({ to, data }) => {
-    if (to === OP_STACK_GAS_PRICE_ORACLE) return l1Fee === null ? { revert: "0x" } : { result: E.abiEncode(["uint256"], [l1Fee]) };
     if (to !== EXECUTOR) return null;
     const minProfit = data.slice(0, 10) === E.V3_SELECTORS.executeFlashSteps
       ? E.abiDecode(["uint8", "address", "address", "uint256", `${E.STEP_TUPLE}[]`, "address", "uint256"], `0x${data.slice(10)}`)[6]
@@ -110,7 +110,7 @@ function armedEnvFor({ dir, chainId, route, allowlist }) {
 async function runArmed(route, { chainId = 1, allowlist, actual = 50_000_000n } = {}) {
   const dir = tempDir();
   const l1Fee = chainId === 1 ? null : 50_000_000_000_000n;
-  const mock = createMockEvm({ chainId, executor: EXECUTOR, baseFeeWei: GWEI / 100n, estimateGas: 250_000n, onCall: executorCalls({ actual, l1Fee }) });
+  const mock = createMockEvm({ chainId, executor: EXECUTOR, baseFeeWei: GWEI / 100n, estimateGas: 250_000n, l1FeeUpperBoundWei: l1Fee ?? 1n, onCall: executorCalls({ actual }) });
   const sent = () => mock.state.relayLog.length + mock.state.sequencerLog.length;
   try {
     const env = armedEnvFor({ dir, chainId, route, allowlist });
@@ -383,7 +383,7 @@ describe("rule 1: STABLE_DEPEG_TOKEN_ALLOWLIST_JSON is required to arm; nothing 
   it("main(): an armed start without the allowlist exits 2 (LIVE_ARMED_REFUSED: BAD_CONFIG) and sends nothing", async () => {
     for (const chainId of [1, 8453]) {
       const dir = tempDir();
-      const mock = createMockEvm({ chainId, executor: EXECUTOR, onCall: executorCalls({ actual: 50_000_000n, l1Fee: 1_000n }) });
+      const mock = createMockEvm({ chainId, executor: EXECUTOR, l1FeeUpperBoundWei: 1_000n, onCall: executorCalls({ actual: 50_000_000n }) });
       try {
         const env = { ...armedEnvFor({ dir, chainId, route: healthy(chainId) }), STABLE_DEPEG_STATE_DIR: path.join(dir, "s") };
         let text = "";

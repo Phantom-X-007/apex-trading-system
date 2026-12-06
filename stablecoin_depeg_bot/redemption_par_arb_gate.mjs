@@ -175,7 +175,7 @@ export function isForbiddenAlgoSymbol(symbol) {
  *   [X] Axelar asset config  axelar-mainnet.s3.us-east-2.amazonaws.com/mainnet-asset-config.json ("uusd")
  *   [A] Ampleforth           github.com/ampleforth/ampleforth-contracts README (ERC-20 Token, WAMPL)
  *   [G] CoinGecko token list tokens.coingecko.com/{ethereum,polygon-pos}/all.json (2026-12-05 snapshot)
- * A blocklist is never complete (Base, HyperEVM, X Layer and Plasma have no entries at all), which is why
+ * A blocklist is never complete (Base, Arbitrum, HyperEVM, X Layer and Plasma have no entries at all), which is why
  * STABLE_DEPEG_TOKEN_ALLOWLIST_JSON (depeg_live_plans.mjs) is required to arm.
  */
 export const FORBIDDEN_TOKEN_ADDRESSES_BY_CHAIN = Object.freeze({

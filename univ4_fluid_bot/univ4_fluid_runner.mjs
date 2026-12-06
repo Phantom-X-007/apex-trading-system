@@ -1821,6 +1821,8 @@ async function rankDiscoveredFlashPlans({ rpc, config, env, live, now }) {
         lotSize: config.lotSize, gasUnits: config.gasUnits, l1DataFeeWei,
         baseFeePerGasWei: scan.baseFeePerGasWei, weiNumerator: price.numerator, weiDenominator: price.denominator,
         bidShareBps: config.bidShareBps, ...terms,
+        // the armed session's floor for THIS candidate's engine: the share bid keeps net - bid >= that floor
+        minNetProfitWei: terms.minNetProfitWeiFor?.(scan.chainId, candidate) ?? 0n,
       });
       if (sized) {
         const amounts = quote(sized.borrowAmount);
@@ -2817,17 +2819,40 @@ function discoverySourceMatches(route, chainId, source) {
 // A raw Fluid liquidation step uses the existing V3 amountIn patch against liquidate's first argument.
 export function bindDiscoveredFlashPlan({
   route, executor, chain, nativeUsdMicro, rollingBudgetWei, scan, config, candidate, amounts, sized, hookAllowlist = new Set(),
-  v4Contracts = new Set(),
+  v4Contracts = new Set(), windowBaseFeePerGasWei = scan.baseFeePerGasWei,
 }) {
   const { source, borrowAmount, grossProfitWei, priorityFeePerGasWei } = sized;
   if (!discoverySourceMatches(route, scan.chainId, source)) throw new Error("DISCOVERY_SOURCE_ROUTE_MISMATCH");
+  // W68 dynamic bid: the configured base-fee cap binds a discovery plan exactly as it binds a feed plan (the signer's
+  // BASE_FEE_ABOVE_CAP): neither the scanned base fee nor its bound over the submission window may exceed it.
+  if (scan.baseFeePerGasWei > chain.maxFeeWei || windowBaseFeePerGasWei > chain.maxFeeWei) {
+    const seen = scan.baseFeePerGasWei > chain.maxFeeWei ? `${scan.baseFeePerGasWei}` : `window ${windowBaseFeePerGasWei}`;
+    throw Object.assign(new Error(`BASE_FEE_ABOVE_CAP: ${seen} > ${chain.maxFeeWei}`), { code: "BASE_FEE_ABOVE_CAP" });
+  }
   // No L1 data fee is modelled here: the shared signer will price it (PR #742), and until then execute() refuses
   // every plan on a chain that charges one. A bot-level copy would charge the fee twice.
   const gasUnits = toStrictBigInt(config.gasUnits, "gasUnits", { min: 21_000n, max: chain.maxGasLimit });
   const costCap = rollingBudgetWei < chain.maxTxCostWei ? rollingBudgetWei : chain.maxTxCostWei;
   const availablePerGas = costCap / gasUnits;
-  const feeCapWei = availablePerGas < chain.maxFeeWei ? availablePerGas : chain.maxFeeWei;
-  if (feeCapWei < scan.baseFeePerGasWei + (chain.minPriorityFeeWei ?? 0n) || grossProfitWei <= 0n) {
+  // W68 dynamic bid: on a base-fee-only chain maxFeeWei caps the base part and the tip rides on top, so the per-gas
+  // ceiling is base cap + priority ceiling; the reservation gasUnits x feeCapWei stays within the cost cap either way.
+  // feeCapWei is never a base-fee cap (review fix): the plan carries its own base-fee cap baseFeeCapWei <= maxFeeWei,
+  // and the session signs it base-fee-only with that cap and a priority ceiling of feeCapWei - baseFeeCapWei
+  // (openUniv4FluidLive, per plan), so maxFeePerGas = base part + tip <= feeCapWei and the signer's floor-keeping,
+  // cost-capped bid still applies. baseFeeCapWei is the signer's own inclusion headroom at the scanned base fee
+  // (2x base fee, at least the window bound), within the configured cap, leaving at least the minimum tip.
+  const perGasCap = chain.maxFeeCapsBaseOnly === true ? chain.maxFeeWei + chain.maxPriorityFeeWei : chain.maxFeeWei;
+  const feeCapWei = availablePerGas < perGasCap ? availablePerGas : perGasCap;
+  const minTipWei = chain.minPriorityFeeWei ?? 0n;
+  const minOf = (...xs) => xs.reduce((a, b) => (b < a ? b : a));
+  let baseFeeCapWei;
+  if (chain.maxFeeCapsBaseOnly === true) {
+    const twice = scan.baseFeePerGasWei * 2n;
+    baseFeeCapWei = minOf(chain.maxFeeWei, twice > windowBaseFeePerGasWei ? twice : windowBaseFeePerGasWei, feeCapWei - minTipWei);
+  } else {
+    baseFeeCapWei = minOf(chain.maxFeeWei, feeCapWei);
+  }
+  if (feeCapWei < scan.baseFeePerGasWei + minTipWei || baseFeeCapWei < windowBaseFeePerGasWei || grossProfitWei <= 0n) {
     throw new Error("DISCOVERY_TX_BUDGET");
   }
   const reservedCostWei = gasUnits * feeCapWei;
@@ -2944,7 +2969,7 @@ export function bindDiscoveredFlashPlan({
     id: `univ4_fluid:${keccak256Hex(Buffer.from(candidate.opportunityId))}`, source: candidate.vault ? "fluid" : "univ4_fluid_spread",
     chainId: scan.chainId, kind: "V3", to: executor, data: binding.data, value: 0n, v3: binding,
     expectedProfitWei: grossProfitWei, priorityFeeHintWei: priorityFeePerGasWei, gasLimitCap: gasUnits,
-    reservedCostWei, feeCapWei,
+    reservedCostWei, feeCapWei, baseFeeCapWei,
   };
 }
 
@@ -2953,7 +2978,6 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
   const nativeUsdMicro = nativeUsdMicroFromEnv(env, "UNIV4_FLUID", null);
   const nativeUsdByChain = new Map([...armedConfig.chains.keys()].map((cid) => [cid, nativeUsdMicroForChain(env, "UNIV4_FLUID", cid, null)]));
   const nativeUsdFor = (cid) => (nativeUsdByChain.has(cid) ? nativeUsdByChain.get(cid) : nativeUsdMicro);
-  let projectedRevert = null;
   const hookAllowlists = cfg.hookAllowlists ?? parseChainAddressLists(env, "UNIV4_FLUID_HOOK_ALLOWLIST");
   const v4Contracts = cfg.v4Contracts ?? parseChainAddressLists(env, "UNIV4_FLUID_V4_CONTRACTS");
   // The bot's own USD floors, not the route's minProfit, bound what the signer may send. Each plan is held to ITS
@@ -2968,32 +2992,58 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
       throw Object.assign(new Error(`the USD profit floors cannot be converted on chain ${cid}: set UNIV4_FLUID_NATIVE_USD_${cid} or UNIV4_FLUID_NATIVE_USD`), { code: "USD_FLOOR_UNCONVERTIBLE" });
     }
   }
-  let activeFloorMicros = highestFloorMicros;
-  const withOwnFloor = (plan) => {
+  // W68 per-plan scope (review fix): the plan in hand carries its OWN floor and, for a discovery plan, its OWN
+  // reservation (chain, feeCapWei, reservedCostWei). The session's chain view and the breaker bridge answer from that
+  // scope only, so one plan's reservation never widens or narrows another plan's caps (another chain's, or a larger
+  // plan on the same chain). The scope is entered when the signer takes the plan up (executeOne reads plan.id first)
+  // and again by encode / profitToWei, which the signer calls before it reads any fee, cost or profit cap; it is
+  // replaced by the next plan and cleared after every execute. With no plan in hand: the highest floor, no reservation.
+  let planScope = null;
+  // discovery reservations already signed and handed to an endpoint during this execute (id -> USD micros): the
+  // rolling revert budget left for the next discovery plan is net of them
+  const committedUsd = new Map();
+  const activeFloorMicros = () => planScope?.floorMicros ?? highestFloorMicros;
+  const reservationOn = (cid) => (planScope?.reservation?.chainId === cid ? planScope.reservation : null);
+  const ceilUsdOf = (wei, price) => (wei * price + WAD - 1n) / WAD;
+  const withOwnScope = (plan, { discovery = false } = {}) => {
     const floor = typeof plan.floorUsdMicros === "bigint" && plan.floorUsdMicros > 0n ? plan.floorUsdMicros : highestFloorMicros;
     const floorWei = usdMicroToWei(floor, nativeUsdFor(plan.chainId));
-    return { ...plan, v3: { ...plan.v3,
+    const scope = Object.freeze({
+      floorMicros: floor,
+      reservation: discovery ? Object.freeze({
+        chainId: plan.chainId, feeCapWei: plan.feeCapWei, baseFeeCapWei: plan.baseFeeCapWei, reservedCostWei: plan.reservedCostWei,
+        idText: String(plan.id ?? "?").slice(0, 120),
+      }) : null,
+    });
+    const enter = () => { planScope = scope; };
+    const wrapped = { ...plan, v3: { ...plan.v3,
       encode: (minProfit) => {
-        activeFloorMicros = floor;
+        enter();
         return plan.v3.encode(minProfit);
       },
       profitToWei: (raw) => {
-        activeFloorMicros = floor;
+        enter();
         const wei = plan.v3.profitToWei(raw);
         if (typeof wei !== "bigint" || floorWei === null) return null;
         // backstop that needs no call order: guaranteed profit under this plan's own floor, before gas, is refused
         return wei < floorWei ? 0n : wei;
       } } };
+    Object.defineProperty(wrapped, "id", { enumerable: true, configurable: true, get() { enter(); return plan.id; } });
+    return wrapped;
   };
-  function remainingRevertWei(chainId, state = breaker.check()) {
+  function remainingRevertWei(chainId, state = breaker.check(), spentUsdMicros = 0n) {
     const price = nativeUsdFor(chainId);
-    const remaining = state.maxRollingGasUsdMicros - state.rollingGasUsdMicros;
+    const remaining = state.maxRollingGasUsdMicros - state.rollingGasUsdMicros - spentUsdMicros;
     return state.ok && price > 0n && remaining > 0n ? remaining * WAD / price : 0n;
   }
+  const committedExcept = (idText) => [...committedUsd].reduce((sum, [id, usd]) => (id === idText ? sum : sum + usd), 0n);
   const bridge = {
     check: () => {
       const state = breaker.check();
-      if (state.ok && projectedRevert && projectedRevert.reservedCostWei > remainingRevertWei(projectedRevert.chainId, state)) {
+      const r = planScope?.reservation;
+      // re-checked for every discovery plan (on entry and immediately before signing), net of the reservations this
+      // execute already sent on any chain
+      if (state.ok && r && r.reservedCostWei > remainingRevertWei(r.chainId, state, committedExcept(r.idText))) {
         return { ok: false, reason: "DISCOVERY_ROLLING_REVERT_BUDGET" };
       }
       return state;
@@ -3009,22 +3059,29 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
       ...(cfg.haltPath ? [path.resolve(cfg.haltPath)] : []),
     ]),
   ];
-  // The shared signer reads these caps again at signing time. During a cycle with a discovery reservation the session
-  // copy narrows only the per-gas fee cap on that chain: with the plan's gasLimitCap (gasUnits) and the signer's
-  // inclusive fee cap, the gas part of the worst case stays within gasUnits x feeCapWei = the reservation. The
-  // per-transaction cost cap is NOT narrowed to that product: the shared signer adds the rollup / L1 data fee on top of
-  // gas, and a cap that excludes it would make the signer refuse every such plan. (A chain whose fee cap bounds only
-  // the base-fee part, maxFeeCapsBaseOnly, keeps the old narrowing: there the fee cap alone does not bound gas spend.)
+  // The shared signer reads these caps again at signing time, per plan, from the plan in hand (planScope). The fee
+  // mode (base-fee-only or inclusive) is never changed. A discovery plan in hand narrows, on its own chain only:
+  //   maxFeeWei         -> its baseFeeCapWei (<= the configured maxFeeWei): a base fee above it is refused
+  //                        BASE_FEE_ABOVE_CAP exactly as for a feed plan, and the base part never exceeds it;
+  //   maxPriorityFeeWei -> min(the ceiling, feeCapWei - baseFeeCapWei) on a base-fee-only chain: the tip rides on top
+  //                        inside the priority ceiling and the reservation, maxFeePerGas <= feeCapWei, and with
+  //                        gasLimit <= gasLimitCap the gas part of the worst case stays within reservedCostWei.
+  // The per-transaction cost cap is NOT narrowed (the signer adds any rollup / L1 data fee on top of gas; round 3), and
+  // the signer's base-fee-only bid still keeps the plan's own floor. A feed plan keeps the chain's own caps.
   const sessionChains = new Map([...armedConfig.chains].map(([id, chain]) => [id, {
     ...chain,
     get maxFeeWei() {
-      return projectedRevert?.chainId === id ? projectedRevert.feeCapWei : chain.maxFeeWei;
+      const r = reservationOn(id);
+      return r && r.baseFeeCapWei < chain.maxFeeWei ? r.baseFeeCapWei : chain.maxFeeWei;
     },
-    get maxTxCostWei() {
-      return projectedRevert?.chainId === id && chain.maxFeeCapsBaseOnly === true ? projectedRevert.reservedCostWei : chain.maxTxCostWei;
+    get maxPriorityFeeWei() {
+      const r = reservationOn(id);
+      if (!r || chain.maxFeeCapsBaseOnly !== true) return chain.maxPriorityFeeWei;
+      const room = r.feeCapWei - r.baseFeeCapWei;
+      return room < chain.maxPriorityFeeWei ? room : chain.maxPriorityFeeWei;
     },
     get minNetProfitWei() {
-      const floorWei = usdMicroToWei(activeFloorMicros, nativeUsdFor(id));
+      const floorWei = usdMicroToWei(activeFloorMicros(), nativeUsdFor(id));
       return floorWei > chain.minNetProfitWei ? floorWei : chain.minNetProfitWei;
     },
   }]));
@@ -3038,6 +3095,12 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
       now: deps.now,
       breaker: bridge,
       onEvent: (ev) => {
+        // a discovery plan signed and handed to an endpoint (accepted or not, it may land) spends its reservation
+        const r = planScope?.reservation;
+        if (r && (ev?.type === "LIVE_TX_BROADCAST" || ev?.type === "LIVE_TX_SUBMIT_REJECTED")
+          && ev.chainId === r.chainId && ev.opportunityId === r.idText) {
+          committedUsd.set(r.idText, ceilUsdOf(r.reservedCostWei, nativeUsdFor(r.chainId)));
+        }
         try {
           appendRotatedEvent(cfg.eventsPath, ev, { maxBytes: cfg.maxLogBytes, maxFiles: cfg.maxLogFiles });
         } catch {
@@ -3054,6 +3117,24 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
   const discoveryQuoteHook = cfg.discovery
     ? createEvmV3V4QuoteHook({ env: quoteEnv, addonPath: cfg.rustNapiPath, requireVerifiedAddon: true })
     : null;
+  // the signer's bound on the base fee over the submission window (EIP-1559: at most +12.5% per block, rounded up)
+  const windowBaseFeeOf = (chain, baseFee) => {
+    const blocks = chain.submitMode === "relays" ? armedConfig.bundleBlocks : 1;
+    let fee = baseFee;
+    for (let i = 0; i < blocks; i++) fee = (fee * 1125n + 999n) / 1000n;
+    return fee;
+  };
+  const discoveryFloorUsdMicros = (candidate) => (candidate?.vault ? cfg.fluidLiqConfig.minNetProfitUsdMicros : cfg.fluidArbConfig.minNetProfitUsdMicros);
+  // the net a discovery plan must keep after its bid, in wei: its engine's USD floor (rounded UP, so the USD value of
+  // what is kept never rounds under the floor) and never under the chain's minimum net profit
+  const discoveryFloorWei = (chainId, candidate) => {
+    const chain = armedConfig.chains.get(chainId);
+    const price = nativeUsdFor(chainId);
+    const usd = discoveryFloorUsdMicros(candidate);
+    if (!chain || typeof price !== "bigint" || price <= 0n || typeof usd !== "bigint" || usd <= 0n) return null;
+    const wei = (usd * WAD + price - 1n) / price;
+    return wei > chain.minNetProfitWei ? wei : chain.minNetProfitWei;
+  };
   let executeQueue = Promise.resolve();
   const executeStats = { started: 0, finished: 0, maxInFlight: 0, inFlight: 0 };
   async function executeOnce({ candidates, feedById, gateById, discoveryPlans = [], floorUsdMicrosOf }) {
@@ -3077,19 +3158,34 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
           return `${err?.code || "PLAN_CALL_UNDECODABLE"}: ${String(err?.message ?? "").slice(0, 120)}`;
         }
       };
-      const refused = new Map([...discoveryPlans, ...built.plans].map((p) => [p, refusedOf(p)]).filter(([, r]) => r));
-      // All discovery plans share one chain and the same worst-case gas reservation per cycle.
+      // a discovery plan is signed only under its own reservation: one that does not carry a whole one is refused
+      const reservationProblem = (p) => {
+        const ok = (v) => typeof v === "bigint" && v > 0n;
+        return ok(p.feeCapWei) && ok(p.baseFeeCapWei) && ok(p.reservedCostWei) && ok(p.gasLimitCap)
+          && p.baseFeeCapWei <= p.feeCapWei && p.gasLimitCap * p.feeCapWei <= p.reservedCostWei
+          ? null : "DISCOVERY_RESERVATION_INVALID";
+      };
+      const refused = new Map([
+        ...discoveryPlans.map((p) => [p, refusedOf(p) ?? reservationProblem(p)]),
+        ...built.plans.map((p) => [p, refusedOf(p)]),
+      ].filter(([, r]) => r));
+      // Each discovery plan carries its own reservation; one that alone exceeds the rolling revert budget left is not
+      // forwarded, and the bridge re-checks the rest per plan, net of what this execute already sent.
       const eligible = discoveryPlans.filter((p) => !refused.has(p));
       const affordable = eligible.filter((p) => p.reservedCostWei <= remainingRevertWei(p.chainId));
-      projectedRevert = affordable[0] ?? null;
+      committedUsd.clear();
+      planScope = null;
       try {
-        const res = await session.executePlans([...affordable, ...built.plans.filter((p) => !refused.has(p))].map(withOwnFloor));
+        const res = await session.executePlans([
+          ...affordable.map((p) => withOwnScope(p, { discovery: true })),
+          ...built.plans.filter((p) => !refused.has(p)).map((p) => withOwnScope(p)),
+        ]);
         return { ...res, planSkips: [...built.skipped,
           ...[...refused].map(([{ id }, reason]) => ({ id, reason })),
           ...eligible.filter((p) => !affordable.includes(p)).map(({ id }) => ({ id, reason: "DISCOVERY_ROLLING_REVERT_BUDGET" }))] };
       } finally {
-        projectedRevert = null;
-        activeFloorMicros = highestFloorMicros;
+        planScope = null;
+        committedUsd.clear();
       }
     } finally {
       executeStats.inFlight--;
@@ -3104,31 +3200,39 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
     discoveryTerms(scan, config) {
       const chain = armedConfig.chains.get(scan.chainId);
       if (!chain) return { rollingBudgetWei: 0n };
-      let baseFee = scan.baseFeePerGasWei;
-      const blocks = chain.submitMode === "relays" ? armedConfig.bundleBlocks : 1;
-      for (let i = 0; i < blocks; i++) baseFee = (baseFee * 1125n + 999n) / 1000n;
       const units = toStrictBigInt(config.gasUnits ?? 0n, "gasUnits", { min: 0n, max: chain.maxGasLimit });
-      return { baseFeePerGasWei: baseFee, maxPriorityCapWei: chain.maxPriorityFeeWei * units,
+      return { baseFeePerGasWei: windowBaseFeeOf(chain, scan.baseFeePerGasWei), maxPriorityCapWei: chain.maxPriorityFeeWei * units,
         maxTxCostWei: chain.maxTxCostWei, rollingBudgetWei: remainingRevertWei(scan.chainId),
-        bidShareBps: BigInt(armedConfig.priorityBidBps ?? 0) };
+        bidShareBps: BigInt(armedConfig.priorityBidBps ?? 0),
+        minNetProfitWeiFor: (chainId, candidate) => discoveryFloorWei(chainId, candidate) ?? 0n };
     },
     discoverySourceMatches: (id, chainId, source) => discoverySourceMatches(routes.get(id), chainId, source),
     bindDiscoveryPlan(args) {
       const chainId = args.scan.chainId;
+      const chain = armedConfig.chains.get(chainId);
       const nativePrice = nativeUsdFor(chainId);
-      const floor = args.candidate.vault ? cfg.fluidLiqConfig.minNetProfitUsdMicros : cfg.fluidArbConfig.minNetProfitUsdMicros;
-      const postBidNetWei = args.sized.netProfitWei - (args.sized.priorityBidWei ?? 0n);
-      if (!nativePrice || postBidNetWei <= 0n || postBidNetWei * nativePrice / WAD < floor) {
+      const floor = discoveryFloorUsdMicros(args.candidate);
+      // W68 dynamic bid (review fix): the bid shrinks to keep net - bid >= the engine's floor (and the chain's minimum
+      // net profit), the signer's own rule; only a net under that floor is refused.
+      const requiredWei = chain ? discoveryFloorWei(chainId, args.candidate) : null;
+      const netWei = args.sized.netProfitWei;
+      if (!nativePrice || requiredWei === null || typeof netWei !== "bigint" || netWei <= 0n || netWei < requiredWei) {
         throw new Error("DISCOVERY_PROFIT_BELOW_FLOOR");
       }
-      const plan = bindDiscoveredFlashPlan({ ...args, route: routes.get(args.candidate.opportunityId),
+      let bidWei = args.sized.priorityBidWei ?? 0n;
+      if (bidWei > netWei - requiredWei) bidWei = netWei - requiredWei;
+      if (bidWei < 0n) bidWei = 0n;
+      const units = toStrictBigInt(args.config.gasUnits, "gasUnits", { min: 21_000n, max: chain.maxGasLimit });
+      const perGas = args.sized.priorityFeePerGasWei ?? 0n;
+      const sized = { ...args.sized, priorityBidWei: bidWei, priorityFeePerGasWei: perGas < bidWei / units ? perGas : bidWei / units };
+      const plan = bindDiscoveredFlashPlan({ ...args, sized, route: routes.get(args.candidate.opportunityId),
         hookAllowlist: hookAllowlists.get(chainId), v4Contracts: v4Contracts.get(chainId),
-        chain: armedConfig.chains.get(chainId), executor: executorByChain.get(chainId),
+        chain, executor: executorByChain.get(chainId), windowBaseFeePerGasWei: windowBaseFeeOf(chain, args.scan.baseFeePerGasWei),
         nativeUsdMicro: nativePrice, rollingBudgetWei: remainingRevertWei(chainId) });
       return { ...plan, floorUsdMicros: floor };
     },
-    // One execute at a time per engine session: the floor of the plan in hand (activeFloorMicros) and the discovery
-    // reservation (projectedRevert) are session state the signer reads mid-plan, so a second concurrent execute
+    // One execute at a time per engine session: the plan in hand (planScope: its floor and its discovery reservation)
+    // and the reservations already sent (committedUsd) are session state the signer reads mid-plan, so a second concurrent execute
     // would overwrite them. Calls queue behind each other; a failed call never blocks the next one.
     execute(args) {
       const run = executeQueue.then(() => executeOnce(args));
