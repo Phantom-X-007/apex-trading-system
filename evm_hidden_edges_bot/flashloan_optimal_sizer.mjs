@@ -393,3 +393,124 @@ export function planFlashloanLiquidation(p = {}) {
     search: { ...base.search, ternaryArgmaxRepay: chosen.argmax, continuousOptimumRepay: chosen.continuous },
   };
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// W67-MAX: global multi-lender selection
+// ---------------------------------------------------------------------------------------------------------------
+/**
+ * Operator aliases -> canonical source names, in canonical tie-break order. AAVE_V3 charges its flash premium
+ * (5 bps unless the caller states feeBps); the other three are zero-fee.
+ */
+export const FLASH_SOURCE_ALIASES = Object.freeze({
+  MORPHO: "morpho_blue", BALANCER: "balancer_v2", UNIV4: "uniswap_v4", AAVE_V3: "aave_v3",
+});
+export const CANONICAL_FLASH_SOURCE_ORDER = Object.freeze(["morpho_blue", "balancer_v2", "uniswap_v4", "aave_v3"]);
+export const DEFAULT_AAVE_V3_FLASH_FEE_BPS = 5n;
+const QUOTE_FAILURES = new Set(["QUOTE_NOT_MONOTONE", "QUOTE_FAILED", "SEARCH_BUDGET_EXCEEDED"]);
+
+/** Resolve an alias (MORPHO, BALANCER, UNIV4, AAVE_V3) or a canonical name; aave_v3 gets its default premium. */
+export function resolveFlashSource(s) {
+  const raw = typeof s === "string" ? { name: s } : { ...s };
+  const name = FLASH_SOURCE_ALIASES[String(raw.name ?? "").toUpperCase()] ?? raw.name;
+  const feeBps = raw.feeBps ?? (name === "aave_v3" ? DEFAULT_AAVE_V3_FLASH_FEE_BPS : undefined);
+  return { ...raw, name, ...(feeBps === undefined ? {} : { feeBps }) };
+}
+
+/**
+ * Validate and canonicalize a flash-source list up front (config time and plan time): 1..MAX_FLASH_SOURCES entries,
+ * no duplicate after alias resolution (MORPHO and morpho_blue are the same lender), a valid id, a BigInt feeBps
+ * stated for any source that is not a known zero-fee lender, and a positive BigInt maxAssets when given.
+ */
+export function normalizeFlashSources(list) {
+  if (!Array.isArray(list) || list.length === 0 || list.length > MAX_FLASH_SOURCES) {
+    throw new SafetyError("INVALID_INPUT", `flashSources must hold 1..${MAX_FLASH_SOURCES} sources`);
+  }
+  const seen = new Set();
+  return list.map((s, i) => {
+    const r = resolveFlashSource(s);
+    const name = reqId(`flashSources[${i}].name`, r.name);
+    if (seen.has(name)) throw new SafetyError("INVALID_INPUT", `duplicate flash source ${name}`);
+    seen.add(name);
+    const known = Object.prototype.hasOwnProperty.call(ZERO_FEE_FLASH_SOURCES, name) ? ZERO_FEE_FLASH_SOURCES[name] : undefined;
+    if (r.feeBps === undefined && known === undefined) throw new SafetyError("INVALID_INPUT", `flash source ${name} is not a known zero-fee source: state its feeBps`);
+    return {
+      name,
+      feeBps: reqBps(`flashSources[${i}].feeBps`, r.feeBps ?? known),
+      ...(r.maxAssets == null ? {} : { maxAssets: reqPos(`flashSources[${i}].maxAssets`, r.maxAssets, MAX_AMOUNT) }),
+    };
+  });
+}
+
+function canonicalRank(name, i) {
+  const k = CANONICAL_FLASH_SOURCE_ORDER.indexOf(name);
+  return k >= 0 ? k : CANONICAL_FLASH_SOURCE_ORDER.length + i;
+}
+
+/**
+ * -1 when a is the better plan: executable first, then a known net before an unknown (null) one, then higher net,
+ * lower feeBps, canonical source order. null never collides with a real (however large) loss.
+ */
+function comparePlans(a, b) {
+  if (a.executable !== b.executable) return a.executable ? -1 : 1;
+  const an = a.netProfitWei === null;
+  const bn = b.netProfitWei === null;
+  if (an !== bn) return an ? 1 : -1;
+  if (!an && a.netProfitWei !== b.netProfitWei) return a.netProfitWei > b.netProfitWei ? -1 : 1;
+  if (a.flashFeeBps !== b.flashFeeBps) return a.flashFeeBps < b.flashFeeBps ? -1 : 1;
+  return a.sourceRank - b.sourceRank;
+}
+
+/** The hard guarantees, checked on every executable per-source plan (null = passes). */
+function guardOf(r, minNetProfitWei) {
+  if (!r.executable) return null;
+  if (!(r.netProfitWei > 0n)) return "NOT_PROFITABLE";
+  if (r.netProfitWei - r.priorityFeeWei < minNetProfitWei) return "BELOW_MIN_NET_AFTER_BID";
+  if (r.naive && r.netProfitWei < r.naive.netProfitWei) return "OPTIMAL_BELOW_NAIVE";
+  return null;
+}
+
+/**
+ * Size the liquidation once per enabled flash source (every source is evaluated, none is skipped because an earlier
+ * one already looked fine) and pick the global best: executable first, highest exact netProfitWei, then lower feeBps,
+ * then canonical source order (MORPHO, BALANCER, UNIV4, AAVE_V3, then the caller's order).
+ * Hard guarantees, applied to every source before selection (a failing source is executable:false with its reason):
+ *   netProfitWei > 0n, minNetProfitWei >= 1n, netProfitWei - priorityFeeWei >= minNetProfitWei, net >= naive full repay.
+ * A quote route that fails or is non-monotone for ANY source fails the whole plan closed: the route is shared.
+ */
+export function planFlashloanLiquidationGlobal(p = {}) {
+  const sources = normalizeFlashSources(p.flashSources);
+  const minNetProfitWei = reqBig("minNetProfitWei", p.minNetProfitWei ?? 1n, { min: 1n });
+  const perSource = sources.map((src, i) => {
+    const r = planFlashloanLiquidation({ ...p, minNetProfitWei, flashSources: [src] });
+    const out = {
+      ...r,
+      flashSource: r.flashSource ?? src.name,
+      flashFeeBps: r.flashFeeBps ?? src.feeBps,
+      netProfitWei: typeof r.netProfitWei === "bigint" ? r.netProfitWei : null,
+      sourceRank: canonicalRank(src.name, i),
+    };
+    const guard = guardOf(out, minNetProfitWei);
+    if (guard !== null) Object.assign(out, { executable: false, reason: guard });
+    if (!out.executable) Object.assign(out, { priorityFeeWei: 0n, maxPriorityFeePerGasWei: 0n, tipPaidWei: 0n });
+    return out;
+  });
+  const quoteFailure = perSource.find((r) => QUOTE_FAILURES.has(r.reason));
+  const ranked = [...perSource].sort(comparePlans);
+  const best = { ...ranked[0] };
+  delete best.sourceRank;
+  const executable = best.executable === true && !quoteFailure;
+  return {
+    ...best,
+    executable,
+    reason: quoteFailure && !executable ? quoteFailure.reason : executable ? null : best.reason,
+    priorityFeeWei: executable ? best.priorityFeeWei : 0n,
+    maxPriorityFeePerGasWei: executable ? best.maxPriorityFeePerGasWei : 0n,
+    tipPaidWei: executable ? best.tipPaidWei : 0n,
+    minNetProfitWei,
+    selection: "GLOBAL_ALL_SOURCES",
+    sourcesEvaluated: perSource.map((r) => ({
+      flashSource: r.flashSource, flashFeeBps: r.flashFeeBps, executable: r.executable && !quoteFailure, reason: r.reason ?? null,
+      netProfitWei: r.netProfitWei, optimalRepayAssets: r.optimalRepayAssets ?? 0n,
+    })),
+  };
+}
