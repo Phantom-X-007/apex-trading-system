@@ -623,6 +623,11 @@ export function eip1559SigningHash(tx) {
   return keccak256(concatBytes(Uint8Array.of(0x02), rlpEncode(eip1559FieldList(t))));
 }
 
+/** Byte length of the unsigned type-2 payload (0x02 || rlp(fields)): the transaction size OP Stack fee oracles take. */
+export function unsignedEip1559Length(tx) {
+  return 1 + rlpEncode(eip1559FieldList(normalizeEip1559Tx(tx))).length;
+}
+
 export function serializeSignedEip1559(tx, sig) {
   const t = normalizeEip1559Tx(tx);
   const fields = [...eip1559FieldList(t), bigintToBytes(BigInt(sig.yParity)), bigintToBytes(sig.r), bigintToBytes(sig.s)];
@@ -1458,7 +1463,7 @@ function weiFromGwei(env, name, defGwei) {
  * Default per-chain caps (overridable per bot and per chain; the bot spec may supply its own defaults).
  * W67 KEEPERS-A: maxFeeGwei caps the BASE-FEE part of maxFeePerGas; the priority tip rides on top, bounded by the
  * profit share (PRIORITY_BID_BPS), maxPriorityGwei, the minimum net profit and the per-transaction cost cap
- * maxTxCostEth (gasLimit x maxFeePerGas, unchanged: the absolute bound). These shared defaults keep the other bots'
+ * maxTxCostEth (gasLimit x maxFeePerGas plus, on a rollup, the fee charged outside gas: the absolute bound). These shared defaults keep the other bots'
  * signed bytes unchanged; keepers_evm raises its own ceiling to KEEPER_DYNAMIC_PRIORITY_CEILING_GWEI.
  */
 export function defaultChainCaps(chainId) {
@@ -1670,10 +1675,57 @@ export function computePriorityBid({
   return bid;
 }
 
-/** Worst-case gas a journalled transaction could have paid: gasLimit x maxFeePerGas (0 when the record lacks them). */
+const decWei = (v) => (/^\d{1,78}$/.test(String(v ?? "")) ? BigInt(v) : 0n);
+
+/**
+ * Worst case a journalled transaction could have paid: gasLimit x maxFeePerGas plus the rollup fee it was signed
+ * against (0 when the record lacks the gas fields; the rollup fee is absent on every L1 record).
+ */
 export function worstCaseGasWei(rec) {
   const ok = (v) => /^\d{1,78}$/.test(String(v ?? ""));
-  return ok(rec?.gasLimit) && ok(rec?.maxFeePerGas) ? BigInt(rec.gasLimit) * BigInt(rec.maxFeePerGas) : 0n;
+  return ok(rec?.gasLimit) && ok(rec?.maxFeePerGas) ? BigInt(rec.gasLimit) * BigInt(rec.maxFeePerGas) + decWei(rec.l1FeeWei) : 0n;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Rollup fees outside gas (W68 P0). gasLimit x maxFeePerGas does not bound what a rollup debits: an OP Stack chain
+// charges totalFee = gasUsed x gasPrice + l1Fee + operatorFee, and no EIP-1559 field caps the last two. The signer
+// reads them itself for the transaction it is about to sign and carries them through every money check.
+// Fail closed: a chain id missing from this table has no verified fee source, so nothing is signed on it. No env
+// variable and no plan field can add a row or change one.
+//   L1      settles its own blocks: no data fee to another chain, nothing extra to charge, no extra read.
+//   IN_GAS  Arbitrum Nitro: the parent-chain data fee is bought as gas units that eth_estimateGas already includes
+//           (fee = gas price x gas limit), so gasLimit x maxFeePerGas bounds the whole fee. No extra read.
+//   OP      OP Stack / Base: GasPriceOracle predeploy, read once per plan beside eth_estimateGas (readOpStackFee).
+// Sources for every row are cited in the PR that added it; add a chain only with its own published source.
+// ---------------------------------------------------------------------------------------------------------------
+const L1_FEE_MODELS = Object.freeze({
+  1: "L1", 11155111: "L1", 999: "L1", 43114: "L1", 42161: "IN_GAS", 10: "OP", 8453: "OP", 130: "OP", 480: "OP", 84532: "OP", 11155420: "OP",
+});
+/** "L1" | "IN_GAS" | "OP" for a chain the signer has a verified fee source for, else null (the signer refuses). */
+export const l1FeeModelOf = (chainId) => (Number.isSafeInteger(chainId) && Object.hasOwn(L1_FEE_MODELS, chainId) ? L1_FEE_MODELS[chainId] : null);
+export const OP_GAS_PRICE_ORACLE = "0x420000000000000000000000000000000000000f";
+const SEL_L1_FEE_UPPER_BOUND = functionSelector("getL1FeeUpperBound(uint256)");
+const SEL_OPERATOR_FEE = functionSelector("getOperatorFee(uint256)");
+const WORD_RE = /^0x[0-9a-fA-F]{64}$/;
+
+/**
+ * The size to hand getL1FeeUpperBound(uint256) so its answer bounds the L1 fee of EVERY signed transaction of at
+ * most `unsignedLen` unsigned bytes. The chain charges on FastLZ(signed bytes); the signed form is at most 68 bytes
+ * longer and FastLZ grows n bytes to at most n + ceil(n / 32) (one control byte per 32 literals). The oracle assumes
+ * only n + n / 255 + 16 for n = size + 68, so the difference is added to the size: costs round up.
+ */
+export const opFeeSizeArg = (unsignedLen) => unsignedLen + (unsignedLen + 68n + 31n) / 32n;
+
+/**
+ * What a mined transaction paid on top of gas. 0 for a record signed without a rollup fee (every L1 record). Else the
+ * receipt's own positive `l1Fee` plus the journalled operator-fee bound, or, when the receipt carries no usable
+ * `l1Fee`, the whole fee the transaction was signed against (fail closed: never less than the worst case).
+ */
+export function landedRollupFeeWei(rec, rc) {
+  const bound = decWei(rec?.l1FeeWei);
+  if (bound === 0n) return 0n;
+  const paid = typeof rc?.l1Fee === "string" && HEX_QTY_RE.test(rc.l1Fee) ? BigInt(rc.l1Fee) : 0n;
+  return paid > 0n ? paid + decWei(rec.operatorFeeWei) : bound;
 }
 
 /**
@@ -2276,7 +2328,8 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       // says it was already charged (UNKNOWN_OUTCOME worst case): charge gasUsed x effectiveGasPrice exactly once.
       const rc = found.rc;
       if (rc.status === "0x0" && m.lastHashCharged !== true && !chargedHashes.has(lc(m.lastHash))) {
-        const gasCostWei = parseQuantity(rc.gasUsed ?? "0x0", "gasUsed") * (rc.effectiveGasPrice ? parseQuantity(rc.effectiveGasPrice, "effectiveGasPrice") : 0n);
+        const gasCostWei = parseQuantity(rc.gasUsed ?? "0x0", "gasUsed") * (rc.effectiveGasPrice ? parseQuantity(rc.effectiveGasPrice, "effectiveGasPrice") : 0n)
+          + (l1FeeModelOf(ch.cfg.chainId) === "OP" && typeof rc.l1Fee === "string" && HEX_QTY_RE.test(rc.l1Fee) ? BigInt(rc.l1Fee) : 0n);
         chargedHashes.add(lc(m.lastHash));
         stats.reverted += 1;
         breaker.recordRevert({ chainId: ch.cfg.chainId, gasCostWei, outcome: "REVERTED", hash: m.lastHash });
@@ -2350,7 +2403,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     const chainId = ch.cfg.chainId;
     const gasUsed = parseQuantity(rc.gasUsed ?? "0x0", "gasUsed");
     const price = rc.effectiveGasPrice ? parseQuantity(rc.effectiveGasPrice, "effectiveGasPrice") : BigInt(rec.maxFeePerGas ?? 0);
-    const gasCostWei = gasUsed * price;
+    const gasCostWei = gasUsed * price + landedRollupFeeWei(rec, rc);
     const ok = rc.status === "0x1";
     const expectedProfitWei = /^\d{1,78}$/.test(String(rec.expectedProfitWei ?? "")) ? BigInt(rec.expectedProfitWei) : null;
     let realized = { probed: false, wei: null };
@@ -2491,6 +2544,29 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
 
   const halt = () => probeHalt(haltFiles, { fsImpl });
 
+  /**
+   * OP Stack: an upper bound, at the head block's L1 prices, on what the chain debits on top of gas for ANY type-2
+   * transaction to (to, value, data) that this chain's caps allow: getL1FeeUpperBound(size bound) and
+   * getOperatorFee(gas cap), both monotonic, so the bound holds whatever nonce, fees and gas limit are signed.
+   * Never throws: { l1Wei, operatorWei, sizeBound } or { problem } (missing, malformed or zero -> the caller refuses).
+   */
+  async function readOpStackFee(ch, { to, value, data, gasCap }) {
+    try {
+      const c = ch.cfg;
+      const sizeBound = BigInt(unsignedEip1559Length({
+        chainId: c.chainId, nonce: 2n ** 64n - 2n, maxPriorityFeePerGas: c.maxPriorityFeeWei, maxFeePerGas: c.maxFeeWei + c.maxPriorityFeeWei,
+        gasLimit: c.maxGasLimit, to, value, data,
+      }));
+      const view = (sel, arg) => ch.rpc.call("eth_call", [{ to: OP_GAS_PRICE_ORACLE, data: `${sel}${arg.toString(16).padStart(64, "0")}` }, "latest"]);
+      const [l1Hex, opHex] = await Promise.all([view(SEL_L1_FEE_UPPER_BOUND, opFeeSizeArg(sizeBound)), view(SEL_OPERATOR_FEE, gasCap)]);
+      if (typeof l1Hex !== "string" || typeof opHex !== "string" || !WORD_RE.test(l1Hex) || !WORD_RE.test(opHex)) return { problem: "L1_FEE_MALFORMED" };
+      if (BigInt(l1Hex) === 0n) return { problem: "L1_FEE_ZERO: the oracle priced a rollup transaction at 0" };
+      return { l1Wei: BigInt(l1Hex), operatorWei: BigInt(opHex), sizeBound };
+    } catch (err) {
+      return { problem: `L1_FEE_READ_FAILED: ${String(err?.code || "ERROR").slice(0, 40)}` };
+    }
+  }
+
   /** One plan through every gate. Never throws; returns { id, chainId, outcome, reason, ... }. */
   async function executeOne(plan) {
     const base = { id: String(plan?.id ?? "?").slice(0, 120), chainId: plan?.chainId ?? null, kind: plan?.kind ?? null, source: plan?.source ?? null };
@@ -2524,6 +2600,11 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     } catch (err) {
       return skip("PLAN_INVALID", `REALIZED_PROBE_INVALID: ${sanitizeText(err?.message ?? "", 120)}`);
     }
+    // rollup fee model: from the signer's own table for the session's chain id, never from the plan or the env
+    const feeModel = l1FeeModelOf(c.chainId);
+    if (!feeModel) return skip("L1_FEE_UNAVAILABLE", `NO_L1_FEE_SOURCE: chain ${c.chainId} has no verified L1 data fee source (nothing was signed)`);
+    const planL1FeeWei = plan.l1DataFeeWei ?? 0n;
+    if (typeof planL1FeeWei !== "bigint" || planL1FeeWei < 0n) return skip("PLAN_INVALID", "L1_FEE_INVALID: plan.l1DataFeeWei must be a non-negative BigInt");
     const from = lc(signer.address);
     const value = typeof plan.value === "bigint" ? plan.value : 0n;
     let data = plan.data;
@@ -2598,9 +2679,11 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
           ? effectiveProfitWei
           : liveRetWei;
       }
+      const planCap = typeof plan.gasLimitCap === "bigint" && plan.gasLimitCap > 0n ? plan.gasLimitCap : c.maxGasLimit;
+      // the rollup fee read is in flight while eth_estimateGas runs: no sequential round trip, and none at all off OP
+      const feeRead = feeModel === "OP" ? readOpStackFee(ch, { to: plan.to, value, data, gasCap: planCap < c.maxGasLimit ? planCap : c.maxGasLimit }) : null;
       const est = parseQuantity(await ch.rpc.call("eth_estimateGas", [{ from, to: plan.to, data, value: toQuantity(value) }, "latest"]), "gas estimate");
       const gasLimit = (est * BigInt(config.gasBufferBps ?? 12_000) + 9_999n) / 10_000n;
-      const planCap = typeof plan.gasLimitCap === "bigint" && plan.gasLimitCap > 0n ? plan.gasLimitCap : c.maxGasLimit;
       if (gasLimit > c.maxGasLimit || gasLimit > planCap) return skip("GAS_CAP", `GAS_LIMIT_ABOVE_CAP: ${gasLimit}`);
       // ---- fees & profit -------------------------------------------------------------------------------------
       // The base fee can rise at most 12.5% per block (EIP-1559): over the submission window (bundle target blocks, or
@@ -2618,6 +2701,20 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       if (effectiveProfitWei <= 0n) {
         return skip("UNPROFITABLE", `NET_BELOW_MIN: ${effectiveProfitWei}`);
       }
+      // ---- rollup fee outside gas ----------------------------------------------------------------------------
+      // The chain prices the L1 part at inclusion, from L1 fees no field of this transaction caps. The L1 origin moves
+      // at most one L1 block per L2 block and each L1 block raises the base fee and the blob base fee by at most 12.5%,
+      // so the reading is carried over the same window as the base fee, rounded up. A plan may raise the fee the
+      // signer charges, never lower it. 0 on L1 / IN_GAS chains unless the plan states one.
+      const fee = feeRead ? await feeRead : null;
+      if (fee?.problem) return skip("L1_FEE_UNAVAILABLE", `${fee.problem} (nothing was signed)`);
+      let l1Wei = fee ? fee.l1Wei : 0n;
+      for (let i = 0n; fee && i < windowBlocks; i++) l1Wei = (l1Wei * 1_125n + 999n) / 1_000n;
+      const operatorFeeWei = fee ? fee.operatorWei : 0n;
+      const rollupFeeWei = planL1FeeWei > l1Wei + operatorFeeWei ? planL1FeeWei : l1Wei + operatorFeeWei;
+      if (rollupFeeWei > 0n && rollupFeeWei >= c.maxTxCostWei) return skip("GAS_CAP", `TX_COST_ABOVE_CAP: rollup fee ${rollupFeeWei}`);
+      // the bid is sized from what is left after the rollup fee, inside what is left of the cost cap
+      const profitAfterFeeWei = effectiveProfitWei - rollupFeeWei;
       const baseHeadroom = baseFee * 2n > windowBaseFee ? baseFee * 2n : windowBaseFee;
       let priority;
       let maxFee;
@@ -2627,24 +2724,24 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         // the minimum net profit (computePriorityBid), so the 0.05 ETH worst case stays the absolute bound.
         const maxFeeBase = baseHeadroom > c.maxFeeWei ? c.maxFeeWei : baseHeadroom;
         priority = computePriorityBid({
-          expectedProfitWei: effectiveProfitWei, gasLimit, baseFeeWei: windowBaseFee, minPriorityWei: c.minPriorityFeeWei,
+          expectedProfitWei: profitAfterFeeWei, gasLimit, baseFeeWei: windowBaseFee, minPriorityWei: c.minPriorityFeeWei,
           maxPriorityWei: c.maxPriorityFeeWei, bidBps: config.priorityBidBps ?? 0, hintWei: plan.priorityFeeHintWei ?? null,
-          maxTxCostWei: c.maxTxCostWei, maxFeeBaseWei: maxFeeBase, minNetProfitWei: c.minNetProfitWei,
+          maxTxCostWei: c.maxTxCostWei - rollupFeeWei, maxFeeBaseWei: maxFeeBase, minNetProfitWei: c.minNetProfitWei,
         });
         maxFee = maxFeeBase + priority;
       } else {
         // inclusive cap (every other bot, unchanged): maxFeePerGas <= maxFeeWei, a cap-pinned bid shrinks to the headroom
         priority = computePriorityBid({
-          expectedProfitWei: effectiveProfitWei, gasLimit, baseFeeWei: windowBaseFee, minPriorityWei: c.minPriorityFeeWei,
+          expectedProfitWei: profitAfterFeeWei, gasLimit, baseFeeWei: windowBaseFee, minPriorityWei: c.minPriorityFeeWei,
           maxPriorityWei: c.maxPriorityFeeWei, bidBps: config.priorityBidBps ?? 0, hintWei: plan.priorityFeeHintWei ?? null,
         });
         if (windowBaseFee + priority > c.maxFeeWei) priority = c.maxFeeWei - windowBaseFee;
         maxFee = baseHeadroom + priority;
         if (maxFee > c.maxFeeWei) maxFee = c.maxFeeWei;
       }
-      const worstCost = gasLimit * maxFee;
+      const worstCost = gasLimit * maxFee + rollupFeeWei;
       if (worstCost > c.maxTxCostWei) return skip("GAS_CAP", `TX_COST_ABOVE_CAP: ${worstCost}`);
-      const expectedCost = gasLimit * (windowBaseFee + priority);
+      const expectedCost = gasLimit * (windowBaseFee + priority) + rollupFeeWei;
       if (effectiveProfitWei - expectedCost < c.minNetProfitWei) return skip("UNPROFITABLE", `NET_BELOW_MIN: ${effectiveProfitWei - expectedCost}`);
       // ---- call policy (W65): the exact (to, data, value) about to be signed ----------------------------------
       const refused = callPolicyProblem(callPolicy, { chainId: c.chainId, to: plan.to, data, value });
@@ -2666,9 +2763,9 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       // ---- sign (HALT re-checked immediately before) -----------------------------------------------------------
       const h1 = halt();
       if (h1.halted) return skip("HALTED", h1.reason);
-      const signed = signer.signEip1559({
-        chainId: c.chainId, nonce, maxPriorityFeePerGas: priority, maxFeePerGas: maxFee, gasLimit, to: plan.to, value, data,
-      });
+      const txFields = { chainId: c.chainId, nonce, maxPriorityFeePerGas: priority, maxFeePerGas: maxFee, gasLimit, to: plan.to, value, data };
+      if (fee && BigInt(unsignedEip1559Length(txFields)) > fee.sizeBound) return skip("L1_FEE_UNAVAILABLE", "L1_FEE_SIZE_BOUND_EXCEEDED (nothing was signed)");
+      const signed = signer.signEip1559(txFields);
       const journalRec = {
         chainId: c.chainId, hash: signed.txHash, nonce: Number(nonce), from, to: lc(plan.to), kind: plan.kind, source: plan.source ?? null,
         opportunityId: base.id, mode: c.submitMode, gasLimit: gasLimit.toString(), maxFeePerGas: maxFee.toString(),
@@ -2677,6 +2774,8 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         expiring: ch.submitter.expiring === true, signedAtMs: now(), state: "SIGNED",
         // W67 KEEPERS-A-2: the gated profit and (when the plan names one) how to measure the reward actually realised
         expectedProfitWei: effectiveProfitWei.toString(), realizedProbe: realizedProbe ?? null,
+        // the rollup fee this transaction was signed against (absent on L1): worst-case exposure and settlement use it
+        ...(rollupFeeWei > 0n ? { l1FeeWei: rollupFeeWei.toString(), operatorFeeWei: operatorFeeWei.toString() } : {}),
       };
       // the nonce mark names this signed hash BEFORE the journal and the send: a later settle whose mark write is lost (full
       // disk, crash) then heals on the next pass (our hash found mined) instead of blocking the chain as FOREIGN_NONCE forever
@@ -2698,6 +2797,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         nonce: Number(nonce), gasLimit: gasLimit.toString(), maxFeePerGas: maxFee.toString(), maxPriorityFeePerGas: priority.toString(),
         mode: sub.mode, accepted: sub.accepted, targets: sub.results.length, targetBlocks: sub.targetBlocks,
         rejections: sub.results.filter((r) => !r.ok).map((r) => `${r.name}:${r.code}`).slice(0, 16),
+        ...(rollupFeeWei > 0n ? { l1FeeWei: rollupFeeWei.toString() } : {}),
         ...(probe ? { probe } : {}),
       };
       emit(sub.ok ? "LIVE_TX_BROADCAST" : "LIVE_TX_SUBMIT_REJECTED", {
