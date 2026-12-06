@@ -4,9 +4,10 @@
  *   trades -> executeFlashSteps (0 bp Morpho / Balancer / Euler, or Aave) or executeBatchSteps.
  * The scanners detect and size the edge (oracle-lag execution stays exactly as the scanners rank it); the on-chain route
  * is an owner-verified template keyed by opportunityId in ORACLE_REBASE_EXECUTION_ROUTES_JSON ("amount": "FROM_PLAN"
- * takes the scanner's optimal flash size through a per-route `flashUsdMicroToRaw` scale). Only plans whose
- * Pyth / Chainlink latency + Pendle spread gate ACCEPTED them reach the signer; the executor enforces minProfit > 0
- * atomically and the session signs with minProfit just under the probed profit.
+ * takes the scanner's optimal flash size through a per-route `flashUsdMicroToRaw` scale). Only gate-ACCEPTED plans
+ * reach the signer: atomic rebase / Pendle parity / matured-PT plans on an atomic route through the signer-simulation
+ * gate, oracle-lag and pull-to-par plans through the Pyth / Chainlink latency + Pendle spread gate; the executor
+ * enforces minProfit > 0 atomically and the session signs with minProfit just under the probed profit.
  */
 
 import { bindV3Route, parseRouteTable, usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
@@ -34,12 +35,48 @@ export function oracleRebaseLiveSpec(env = {}) {
   };
 }
 
+/**
+ * KEEPERS-B-1: an owner V3 executeFlashSteps / executeBatchSteps route is one atomic transaction; the signer eth_calls
+ * and profit-probes that exact calldata and signs an on-chain minProfit (> 0, enforced by bindV3Route).
+ */
+export function isAtomicOracleRebaseRoute(route) {
+  return Boolean(route) && ORACLE_REBASE_LIVE_PATHS.has(String(route.path));
+}
+
 export function loadOracleRebaseRoutes(env) {
   return parseRouteTable(env.ORACLE_REBASE_EXECUTION_ROUTES_JSON, "ORACLE_REBASE_EXECUTION_ROUTES_JSON");
 }
 
-const planFlashUsdMicro = (p) => [p.optimalFlashLoanUsdMicro, p.optimalFlashUsdMicro, p.flashLoanUsdMicro].find((v) => typeof v === "bigint" && v > 0n) ?? null;
+// P1-3: a matured-PT atomic redeem flash-borrows exactly its optimalNotionalUsdMicro (buildPendlePlan); no other plan
+// kind may size a FROM_PLAN flash from a notional.
+const maturedRedeemNotional = (p) =>
+  p?.kind === "PENDLE_MATURITY_CONVERGENCE_PLAN" && p?.convergenceMode === "MATURED_PT_ATOMIC_REDEEM" ? p.optimalNotionalUsdMicro : null;
+const planFlashUsdMicro = (p) =>
+  [p.optimalFlashLoanUsdMicro, p.optimalFlashUsdMicro, p.flashLoanUsdMicro, maturedRedeemNotional(p)].find((v) => typeof v === "bigint" && v > 0n) ?? null;
 const resolveNativeUsd = (nativeUsdMicro, chainId) => (typeof nativeUsdMicro === "function" ? nativeUsdMicro(chainId) : nativeUsdMicro);
+
+/**
+ * P2-2: the route is atomic AND binds for real: its chain has an armed V3 executor, a FROM_PLAN flash has a positive
+ * `flashUsdMicroToRaw` scale, and bindV3Route encodes it (sentinel flash amount 1). A broken route stays on the strict
+ * latency gate instead of being reported as accepted and then skipped at bind time.
+ */
+export function isBindableAtomicOracleRebaseRoute(route, { executorByChain, nativeUsdMicro = null } = {}) {
+  if (!isAtomicOracleRebaseRoute(route)) return false;
+  try {
+    const chainId = Number(route.chainId);
+    const executor = executorByChain?.get(chainId);
+    if (!executor) return false;
+    let amount;
+    if (route.path === "FLASH_STEPS" && route.flash?.amount === "FROM_PLAN") {
+      if (!route.flashUsdMicroToRaw || BigInt(route.flashUsdMicroToRaw) <= 0n) return false;
+      amount = 1n;
+    }
+    bindV3Route(route, { executor, overrides: { amount }, nativeUsdMicro: resolveNativeUsd(nativeUsdMicro, chainId) });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * V3 plans for this cycle's scanner plans. `acceptedIds` is the set of opportunityIds the latency / spread gate

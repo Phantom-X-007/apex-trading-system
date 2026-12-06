@@ -82,6 +82,11 @@ import {
 export const CLMM_FEE_DENOMINATOR = 1_000_000n; // UniV3/V4 fee pips (100n = 1 bp)
 const WAD_TO_USD_MICRO = 10n ** 12n; // 1e18 / 1e6
 const MAX_U128 = (1n << 128n) - 1n;
+// R-234 / SPEED-6: the Rust kernel works in U256 / U512 intermediates and the Python twin checks the same bounds; the JS
+// twin refuses at exactly those points with the same text instead of answering in unbounded BigInt.
+const MAX_U256 = (1n << 256n) - 1n;
+const MAX_U512 = (1n << 512n) - 1n;
+const curveOverflow = () => new SafetyError("STABLESWAP_MATH_ERROR", "overflow: a value does not fit its integer type");
 export const DEFAULT_HYDRATION_CONCURRENCY = 6;
 export const MAX_HYDRATION_CONCURRENCY = 32;
 
@@ -139,7 +144,7 @@ function curveTwinGetD(xp, aPrecise, maxIterations) {
   let s = 0n;
   for (const x of xp) {
     s += x;
-    if (s > MAX_U128) throw new SafetyError("STABLESWAP_MATH_ERROR", "curve_get_d sum overflow");
+    if (s > MAX_U128) throw curveOverflow();
   }
   let d = s;
   const annSDiv = (ann * s) / MC_CURVE_A_PRECISION;
@@ -148,15 +153,22 @@ function curveTwinGetD(xp, aPrecise, maxIterations) {
     let dP = d;
     for (const x of xp) {
       dP = (dP * d) / x;
+      if (dP > MAX_U256) throw curveOverflow();
     }
     dP = dP / nPowN;
     const dPrev = d;
-    const num = (annSDiv + dP * n) * d;
-    const den = (d * annMinusAp) / MC_CURVE_A_PRECISION + dP * (n + 1n);
+    const nDp = dP * n;
+    const numLeft = annSDiv + nDp;
+    const t1Mul = d * annMinusAp;
+    const t2 = dP * (n + 1n);
+    if (nDp > MAX_U256 || numLeft > MAX_U256 || t1Mul > MAX_U256 || t2 > MAX_U256) throw curveOverflow();
+    const den = t1Mul / MC_CURVE_A_PRECISION + t2;
+    if (den > MAX_U256) throw curveOverflow();
     if (den <= 0n) throw new SafetyError("STABLESWAP_MATH_ERROR", "curve_get_d denominator non-positive");
-    d = num / den;
+    d = (numLeft * d) / den;
+    if (d > MAX_U256) throw curveOverflow();
     if (absBig(d - dPrev) <= 1n) {
-      if (d > MAX_U128) throw new SafetyError("STABLESWAP_MATH_ERROR", "curve_get_d overflow");
+      if (d > MAX_U128) throw curveOverflow();
       return { d, iterationsD: iter };
     }
   }
@@ -172,18 +184,26 @@ function curveTwinGetY(i, j, xNew, xp, aPrecise, d, maxIterations) {
     if (k === j) continue;
     const xk = k === i ? xNew : xp[k];
     sPrime += xk;
+    if (sPrime > MAX_U256) throw curveOverflow();
     c = ceilDiv(c * d, xk * n);
+    if (c > MAX_U256) throw curveOverflow();
   }
   c = ceilDiv(c * d * MC_CURVE_A_PRECISION, ann * n);
+  if (c > MAX_U256) throw curveOverflow();
   const b = sPrime + (d * MC_CURVE_A_PRECISION) / ann;
+  if (b > MAX_U256) throw curveOverflow();
   let y = d;
   for (let iter = 1; iter <= maxIterations; iter += 1) {
     const yPrev = y;
-    const den = 2n * y + b - d;
+    const num = y * y + c;
+    const twoYB = 2n * y + b;
+    if (num > MAX_U512 || twoYB > MAX_U256) throw curveOverflow();
+    const den = twoYB - d;
     if (den <= 0n) throw new SafetyError("STABLESWAP_NO_CONVERGENCE", "curve_get_y denominator non-positive");
-    y = (y * y + c) / den;
+    y = num / den;
+    if (y > MAX_U256) throw curveOverflow();
     if (absBig(y - yPrev) <= 1n) {
-      if (y > MAX_U128) throw new SafetyError("STABLESWAP_MATH_ERROR", "curve_get_y overflow");
+      if (y > MAX_U128) throw curveOverflow();
       return { y, iterationsY: iter };
     }
   }
@@ -194,6 +214,7 @@ function curveTwinDynamicFeePpm(xpi, xpj, baseFeePpm, offpegMultPpm) {
   if (offpegMultPpm <= MC_FEE_PPM_DENOM || baseFeePpm === 0n) return baseFeePpm;
   const sum = xpi + xpj;
   if (sum === 0n) return baseFeePpm;
+  if (sum > MAX_U256) throw curveOverflow();
   const xps2 = sum * sum;
   const term = (xpi * xpj * 4n * (offpegMultPpm - MC_FEE_PPM_DENOM)) / xps2;
   const denom = term + MC_FEE_PPM_DENOM;
@@ -253,7 +274,7 @@ export function quoteCurveStableswapExactTwin(amountIn, pool) {
 
   const xp = balances.map((b, k) => {
     const scaled = b * mults[k];
-    if (scaled > MAX_U128) throw new SafetyError("STABLESWAP_MATH_ERROR", "scaled balance overflow");
+    if (scaled > MAX_U128) throw curveOverflow();
     return scaled;
   });
 
@@ -271,7 +292,7 @@ export function quoteCurveStableswapExactTwin(amountIn, pool) {
   }
   const dxScaled = amt * mults[coinIn];
   const xNew = xp[coinIn] + dxScaled;
-  if (dxScaled > MAX_U128 || xNew > MAX_U128) throw new SafetyError("STABLESWAP_MATH_ERROR", "dx_scaled overflow");
+  if (dxScaled > MAX_U128 || xNew > MAX_U128) throw curveOverflow();
   const { y, iterationsY } = curveTwinGetY(coinIn, coinOut, xNew, xp, aPrecise, d, maxIterations);
   const dyScaled = xp[coinOut] > y + 1n ? xp[coinOut] - y - 1n : 0n;
   const xpi = xp[coinIn] + dxScaled / 2n;
@@ -279,7 +300,7 @@ export function quoteCurveStableswapExactTwin(amountIn, pool) {
   const effFee = curveTwinDynamicFeePpm(xpi, xpj, feePpm, offpegMultPpm);
   const dyGrossNative = dyScaled / mults[coinOut];
   const fee = ceilDiv(dyGrossNative * effFee, MC_FEE_PPM_DENOM);
-  if (fee > MAX_U128) throw new SafetyError("STABLESWAP_MATH_ERROR", "fee overflow");
+  if (fee > MAX_U128) throw curveOverflow();
   const amountOut = dyGrossNative > fee ? dyGrossNative - fee : 0n;
   return {
     amount_out: amountOut,

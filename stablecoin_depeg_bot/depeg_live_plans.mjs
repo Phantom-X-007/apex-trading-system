@@ -4,8 +4,9 @@
  *   Fluid calls) or executeFlashSteps (0 bp Morpho / Balancer / Euler flash, or Aave).
  * The scanner finds and sizes the dislocation; the on-chain route is an owner-verified template keyed by opportunityId
  * in STABLE_DEPEG_EXECUTION_ROUTES_JSON ("amount": "FROM_PLAN" takes the scanner's optimal flash size through a
- * per-route `flashUsdMicroToRaw` scale). Only plans the redemption / par-arb gate ACCEPTED (never a hard knife-catch
- * on a broken peg) reach the signer; the executor enforces minProfit > 0 atomically.
+ * per-route `flashUsdMicroToRaw` scale). Only plans the gate ACCEPTED (never a hard knife-catch on a broken peg) reach
+ * the signer: the atomic-route gate for FLASH_STEPS / BATCH_STEPS routes, the redemption / par-arb gate otherwise; the
+ * executor enforces minProfit > 0 atomically.
  */
 
 import { bindV3Route, parseRouteTable, usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
@@ -31,11 +32,43 @@ export function depegLiveSpec(env = {}) {
   };
 }
 
+/**
+ * R-118 / KEEPERS-B-2: classify by the bound route, not the scanner kind. A V3 executeFlashSteps / executeBatchSteps
+ * route is one atomic transaction whose minProfit (> 0, enforced by bindV3Route) and no-balance-decrease checks run on
+ * chain, so it ends flat plus profit and never holds depeg inventory.
+ */
+export function isAtomicDepegRoute(route) {
+  return Boolean(route) && DEPEG_LIVE_PATHS.has(String(route.path));
+}
+
 export function loadDepegRoutes(env) {
   return parseRouteTable(env.STABLE_DEPEG_EXECUTION_ROUTES_JSON, "STABLE_DEPEG_EXECUTION_ROUTES_JSON");
 }
 
 const resolveNativeUsd = (nativeUsdMicro, chainId) => (typeof nativeUsdMicro === "function" ? nativeUsdMicro(chainId) : nativeUsdMicro);
+
+/**
+ * P2-2: the route is atomic AND binds for real: its chain has an armed V3 executor, a FROM_PLAN flash has a positive
+ * `flashUsdMicroToRaw` scale, and bindV3Route encodes it (sentinel flash amount 1). A broken route stays on the full
+ * solvency gate instead of being reported as accepted and then skipped at bind time.
+ */
+export function isBindableAtomicDepegRoute(route, { executorByChain, nativeUsdMicro = null } = {}) {
+  if (!isAtomicDepegRoute(route)) return false;
+  try {
+    const chainId = Number(route.chainId);
+    const executor = executorByChain?.get(chainId);
+    if (!executor) return false;
+    let amount;
+    if (route.path === "FLASH_STEPS" && route.flash?.amount === "FROM_PLAN") {
+      if (!route.flashUsdMicroToRaw || BigInt(route.flashUsdMicroToRaw) <= 0n) return false;
+      amount = 1n;
+    }
+    bindV3Route(route, { executor, overrides: { amount }, nativeUsdMicro: resolveNativeUsd(nativeUsdMicro, chainId) });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * V3 plans for this cycle's actionable plans. `acceptedIds`: opportunityIds the redemption / par-arb gate accepted;

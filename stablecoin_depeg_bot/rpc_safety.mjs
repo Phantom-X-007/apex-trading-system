@@ -994,29 +994,52 @@ export function writeHalt(stateDir, reason) {
 }
 
 /**
- * Atomic persisted rolling revert-gas circuit breaker.
- * Trips -> writes HALT file when rolling revert gas in windowS > maxRollingRevertGasUsdMicro
- * OR consecutive reverts >= maxConsecutiveReverts. Corrupt or unreadable state fails closed (tripped).
+ * KEEPERS-B-8: rollups whose sequencer includes (and charges) a reverted transaction, so a lost race there is a priced
+ * event, not a fault. Only an allowlisted rollup in "sequencer" / "public" mode is on the cost lane; Ethereum mainnet,
+ * every other chain, relays mode and a missing / unknown mode fail closed to the strict lane.
+ */
+export const L2_COST_BREAKER_CHAIN_IDS = Object.freeze(new Set([10, 130, 480, 8453, 42161, 59144, 81457, 534352]));
+export function revertLaneFor(chainId, submitMode) {
+  return L2_COST_BREAKER_CHAIN_IDS.has(Number(chainId)) && (submitMode === "sequencer" || submitMode === "public") ? "l2" : "strict";
+}
+const BREAKER_DAY_MS = 86_400_000;
+
+/**
+ * Atomic persisted rolling revert-gas circuit breaker. Corrupt or unreadable state fails closed (tripped + HALT).
+ *   - strict lane (default: Ethereum mainnet relay routes and every non-L2 chain): trips and LATCHES the HALT file when
+ *     rolling revert gas in windowS > maxRollingRevertGasUsdMicro OR strict consecutive reverts >= maxConsecutiveReverts.
+ *   - l2 lane (KEEPERS-B-8): trips on the same rolling USD cap OR >= l2MaxConsecutiveReverts L2 reverts in the window
+ *     not yet cleared by an L2 success, pages through onAlert and auto-clears as the window rolls (no HALT file). It
+ *     still latches the HALT file when strict-lane reverts helped exceed the rolling USD cap, when the strict
+ *     consecutive count is reached, or on the l2MaxCooldownsPerDay-th L2 cooldown inside 24 h.
+ *   - recordSuccess({ lane }): "strict" clears only the strict consecutive count, "l2" only the L2 streak, null both.
  */
 export function createCircuitBreaker({
   stateDir,
   maxRollingRevertGasUsdMicro = 25n * USD_MICRO,
   windowS = 3600,
   maxConsecutiveReverts = 3,
+  l2MaxConsecutiveReverts = 10,
+  l2MaxCooldownsPerDay = 3,
+  onAlert = null,
   now = () => Date.now(),
 } = {}) {
   if (!stateDir) throw new SafetyError("INVALID_INPUT", "stateDir required");
   reqBig("maxRollingRevertGasUsdMicro", maxRollingRevertGasUsdMicro);
   reqInt("windowS", windowS, { min: 1 });
   reqInt("maxConsecutiveReverts", maxConsecutiveReverts, { min: 1 });
+  reqInt("l2MaxConsecutiveReverts", l2MaxConsecutiveReverts, { min: 1 });
+  reqInt("l2MaxCooldownsPerDay", l2MaxCooldownsPerDay, { min: 1 });
   const file = path.join(stateDir, "breaker_state.json");
+  const isTs = (t) => Number.isSafeInteger(t) && t >= 0;
+  const inWindow = (ts) => (r) => ts - r.ts <= windowS * 1000 && r.ts <= ts;
 
   function load() {
     let raw;
     try {
       raw = fs.readFileSync(file, "utf8");
     } catch (e) {
-      if (e.code === "ENOENT") return { reverts: [], consecutive: 0 };
+      if (e.code === "ENOENT") return { reverts: [], consecutive: 0, l2Cooldowns: [] };
       throw new SafetyError("BREAKER_STATE_UNREADABLE", e.code || "read failed");
     }
     let j;
@@ -1030,23 +1053,25 @@ export function createCircuitBreaker({
       j.schema !== SCHEMA_VERSION ||
       !Array.isArray(j.reverts) ||
       !Number.isSafeInteger(j.consecutive) ||
-      j.consecutive < 0
+      j.consecutive < 0 ||
+      (j.l2Cooldowns !== undefined && !(Array.isArray(j.l2Cooldowns) && j.l2Cooldowns.every(isTs)))
     ) {
       throw new SafetyError("BREAKER_STATE_CORRUPT", "bad shape");
     }
     const reverts = j.reverts.map((r) => {
       if (
         !r ||
-        !Number.isSafeInteger(r.ts) ||
-        r.ts < 0 ||
+        !isTs(r.ts) ||
         typeof r.gasUsdMicro !== "string" ||
-        !/^\d{1,40}$/.test(r.gasUsdMicro)
+        !/^\d{1,40}$/.test(r.gasUsdMicro) ||
+        (r.lane !== undefined && r.lane !== "strict" && r.lane !== "l2") ||
+        (r.cleared !== undefined && typeof r.cleared !== "boolean")
       ) {
         throw new SafetyError("BREAKER_STATE_CORRUPT", "bad revert entry");
       }
-      return { ts: r.ts, gasUsdMicro: BigInt(r.gasUsdMicro) };
+      return { ts: r.ts, gasUsdMicro: BigInt(r.gasUsdMicro), lane: r.lane ?? "strict", cleared: r.cleared === true };
     });
-    return { reverts, consecutive: j.consecutive };
+    return { reverts, consecutive: j.consecutive, l2Cooldowns: j.l2Cooldowns ?? [] };
   }
 
   function save(state) {
@@ -1054,23 +1079,27 @@ export function createCircuitBreaker({
       file,
       safeJson({
         schema: SCHEMA_VERSION,
-        reverts: state.reverts.map((r) => ({ ts: r.ts, gasUsdMicro: r.gasUsdMicro })),
+        reverts: state.reverts.map((r) => ({ ts: r.ts, gasUsdMicro: r.gasUsdMicro, lane: r.lane, cleared: r.cleared })),
         consecutive: state.consecutive,
+        l2Cooldowns: state.l2Cooldowns,
       }),
     );
   }
 
   function evaluate(state, ts) {
-    const live = state.reverts.filter((r) => ts - r.ts <= windowS * 1000 && r.ts <= ts);
+    const live = state.reverts.filter(inWindow(ts));
     const rolling = live.reduce((s, r) => s + r.gasUsdMicro, 0n);
+    const l2Streak = live.filter((r) => r.lane === "l2" && !r.cleared).length;
     const reasons = [];
     if (rolling > maxRollingRevertGasUsdMicro) reasons.push("ROLLING_REVERT_GAS_EXCEEDED");
     if (state.consecutive >= maxConsecutiveReverts) reasons.push("CONSECUTIVE_REVERTS");
+    if (l2Streak >= l2MaxConsecutiveReverts) reasons.push("L2_CONSECUTIVE_REVERTS");
     return {
       tripped: reasons.length > 0,
       reasons,
       rollingRevertGasUsdMicro: rolling,
       consecutiveReverts: state.consecutive,
+      l2ConsecutiveReverts: l2Streak,
       revertsInWindow: live.length,
       live,
     };
@@ -1095,31 +1124,49 @@ export function createCircuitBreaker({
     }
   }
 
-  function recordRevert({ gasUsdMicro }) {
+  function recordRevert({ gasUsdMicro, lane = "strict" }) {
     try {
       reqBig("gasUsdMicro", gasUsdMicro);
+      if (lane !== "strict" && lane !== "l2") throw new SafetyError("INVALID_INPUT", "revert lane must be strict or l2");
       const ts = now();
       const state = load();
-      state.reverts = state.reverts.filter((r) => ts - r.ts <= windowS * 1000 && r.ts <= ts);
-      state.reverts.push({ ts, gasUsdMicro });
-      state.consecutive += 1;
+      const wasTripped = evaluate(state, ts).tripped;
+      state.reverts = state.reverts.filter(inWindow(ts));
+      state.reverts.push({ ts, gasUsdMicro, lane, cleared: false });
+      if (lane === "strict") state.consecutive += 1;
+      state.l2Cooldowns = state.l2Cooldowns.filter((t) => t <= ts && ts - t < BREAKER_DAY_MS);
+      const { live, ...ev } = evaluate(state, ts);
+      if (ev.tripped && lane === "l2" && !wasTripped) state.l2Cooldowns.push(ts);
+      const strictSpend = ev.reasons.includes("ROLLING_REVERT_GAS_EXCEEDED") && live.some((r) => r.lane === "strict");
+      const latched = ev.tripped && (
+        lane === "strict" || ev.reasons.includes("CONSECUTIVE_REVERTS") || strictSpend || state.l2Cooldowns.length >= l2MaxCooldownsPerDay
+      );
       save(state);
-      const { live: _live, ...ev } = evaluate(state, ts);
-      if (ev.tripped) {
-        writeHalt(stateDir, `circuit breaker tripped: ${ev.reasons.join(",")} rolling_usd_micro=${ev.rollingRevertGasUsdMicro}`);
+      if (latched) {
+        writeHalt(stateDir, `circuit breaker tripped: ${ev.reasons.join(",")} lane=${lane} rolling_usd_micro=${ev.rollingRevertGasUsdMicro}`);
       }
-      return ev;
+      const out = { ...ev, lane, latched, l2CooldownsToday: state.l2Cooldowns.length, clearsByMs: ev.tripped && !latched ? ts + windowS * 1000 : null };
+      if (ev.tripped && lane === "l2" && typeof onAlert === "function") {
+        try {
+          onAlert({ type: latched ? "L2_REVERT_COOLDOWN_CAP_LATCHED" : "L2_REVERT_COOLDOWN", page: true, ...out });
+        } catch {
+          /* paging never blocks the breaker */
+        }
+      }
+      return out;
     } catch (e) {
       return failClosed(e);
     }
   }
 
-  function recordSuccess() {
+  function recordSuccess({ lane = null } = {}) {
     try {
+      if (lane !== null && lane !== "strict" && lane !== "l2") throw new SafetyError("INVALID_INPUT", "success lane must be strict, l2 or null");
       const ts = now();
       const state = load();
-      state.consecutive = 0;
-      state.reverts = state.reverts.filter((r) => ts - r.ts <= windowS * 1000 && r.ts <= ts);
+      if (lane !== "l2") state.consecutive = 0; // an L2 fill never clears the mainnet strict count
+      const clearL2 = lane !== "strict"; // a mainnet fill never clears the L2 streak
+      state.reverts = state.reverts.filter(inWindow(ts)).map((r) => (clearL2 && r.lane === "l2" ? { ...r, cleared: true } : r));
       save(state);
       const { live: _live, ...ev } = evaluate(state, ts);
       return ev;

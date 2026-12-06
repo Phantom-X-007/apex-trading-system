@@ -36,6 +36,7 @@ import {
   readJsonFile,
   redactUrl,
   reqInt,
+  revertLaneFor,
   safeJson,
   sleep,
   splitList,
@@ -60,13 +61,14 @@ import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const DEPEG_SOAK_METRICS = new SoakMetrics();
-import { buildDepegLivePlans, depegLiveSpec, loadDepegRoutes } from "./depeg_live_plans.mjs";
+import { buildDepegLivePlans, depegLiveSpec, isBindableAtomicDepegRoute, loadDepegRoutes } from "./depeg_live_plans.mjs";
 import {
   ACTIVE_REDEMPTION_RAILS,
   DEFAULT_DEPEG_LIVE_STATE_REL_PATH,
   REPO_ROOT as DEPEG_REPO_ROOT,
   SCHEMA as NEXTGEN_REDEMPTION_GATE_SCHEMA,
   VERIFIED_REDEMPTION_RAIL_IDS,
+  evaluateAtomicDepegRouteGate,
   evaluateRedemptionParArbGate,
   loadVerifiedDepegLiveState,
 } from "./redemption_par_arb_gate.mjs";
@@ -417,6 +419,8 @@ export function buildConfig(env = process.env, args = {}) {
       maxConsecutiveReverts: parseIntEnv("STABLE_DEPEG_MAX_CONSECUTIVE_REVERTS", env.STABLE_DEPEG_MAX_CONSECUTIVE_REVERTS, 3, {
         min: 1,
       }),
+      l2MaxConsecutiveReverts: parseIntEnv("STABLE_DEPEG_L2_MAX_CONSECUTIVE_REVERTS", env.STABLE_DEPEG_L2_MAX_CONSECUTIVE_REVERTS, 10, { min: 1 }),
+      l2MaxCooldownsPerDay: parseIntEnv("STABLE_DEPEG_L2_MAX_COOLDOWNS_PER_DAY", env.STABLE_DEPEG_L2_MAX_COOLDOWNS_PER_DAY, 3, { min: 1 }),
     },
   };
 }
@@ -524,6 +528,12 @@ export function atomicPsmGateInputs(plan, inferred, { minNetMarginBps = 0n } = {
   };
 }
 
+/** P1-1: every token symbol a depeg plan touches (stable, borrow / reserve token, intermediate token, both pair legs). */
+export function depegPlanLegs(plan) {
+  const legs = [plan?.protocolStable, plan?.borrowToken, plan?.intermediateToken, ...String(plan?.pair ?? "").split("/")];
+  return [...new Set(legs.map((v) => (typeof v === "string" ? v.trim().toUpperCase() : "")).filter(Boolean))];
+}
+
 function inferRedemptionRailForPlan(item) {
   const stable = String(item?.protocolStable || item?.intermediateToken || item?.pair?.split("/")?.[0] || "")
     .trim()
@@ -613,15 +623,32 @@ export async function runCycle({
   let alerts = 0;
   for (const plan of scan.plans) {
     const inferred = inferRedemptionRailForPlan(plan);
-    const gated = evaluateDepegWithRedemptionGate({
-      ...atomicPsmGateInputs(plan, inferred, { minNetMarginBps: cfg.scanner?.minNetMarginBps ?? 0n }),
-      observedMs: evalNowMs,
-      nowMs: evalNowMs,
-      depegLiveState: liveDepegState,
-      env: { STABLE_DEPEG_LIVE_ARMED: "0" },
-    });
+    // R-118 / KEEPERS-B-2: a plan bound to an owner atomic V3 route (ends flat, on-chain minProfit) is judged by the
+    // atomic gate (hard broken-peg breaker + scanner hurdle); anything else keeps the full redemption-solvency gate.
+    const atomicRoute = typeof live?.isAtomicRoute === "function" && live.isAtomicRoute(plan.opportunityId) === true;
+    const gated = atomicRoute
+      ? evaluateAtomicDepegRouteGate({
+          asset: inferred.asset,
+          legs: depegPlanLegs(plan),
+          regime: plan.regime,
+          depegBp: plan.depegBp,
+          netProfitUsdMicro: plan.netProfitUsdMicro,
+          netMarginBps: plan.netMarginBps,
+          minNetMarginBps: cfg.scanner?.minNetMarginBps ?? 0n,
+          hardDepegCircuitBreakerBp: cfg.scanner?.stressThresholds?.hardDepegCircuitBreakerBp ?? DEFAULT_STRESS_THRESHOLDS.hardDepegCircuitBreakerBp,
+          depegLiveState: liveDepegState,
+          env: { STABLE_DEPEG_LIVE_ARMED: "0" },
+        })
+      : evaluateDepegWithRedemptionGate({
+          ...atomicPsmGateInputs(plan, inferred, { minNetMarginBps: cfg.scanner?.minNetMarginBps ?? 0n }),
+          observedMs: evalNowMs,
+          nowMs: evalNowMs,
+          depegLiveState: liveDepegState,
+          env: { STABLE_DEPEG_LIVE_ARMED: "0" },
+        });
     redemptionEvaluations.push({
       opportunityId: plan.opportunityId ?? null,
+      gate: atomicRoute ? "ATOMIC_V3_ROUTE" : "REDEMPTION_SOLVENCY",
       asset: gated.asset,
       redemptionRail: gated.redemptionRail,
       accepted: gated.accepted,
@@ -1128,6 +1155,35 @@ export function searchMultiHopStableDepegRoutes({
 }
 
 /**
+ * The signer's breaker bridge. KEEPERS-B-8: a revert on an L2 rollup in sequencer / public mode is charged to the
+ * breaker's cost lane (rolling USD cap + higher count, auto-clearing, paged); Ethereum mainnet relay routes and every
+ * other chain keep the strict 3-revert latching HALT.
+ */
+export function signerBreakerBridge({ breaker, armedConfig, nativeUsdFor }) {
+  return {
+    check: () => {
+      const b = breaker.status();
+      return { ok: !b.tripped, reason: b.tripped ? `BREAKER: ${(b.reasons ?? []).join(",")}` : null };
+    },
+    recordRevert: ({ chainId, gasCostWei }) => {
+      const usdMicro = nativeUsdFor(chainId) ?? 5_000_000_000n;
+      const lane = revertLaneFor(chainId, armedConfig?.chains?.get(chainId)?.submitMode);
+      return breaker.recordRevert({ gasUsdMicro: weiToUsdUnits(gasCostWei, usdMicro, 6), lane });
+    },
+    // P1-2: a fill clears only its own lane (an L2 fill never resets the mainnet strict 3-revert count).
+    recordSuccess: ({ chainId } = {}) => breaker.recordSuccess({ lane: revertLaneFor(chainId, armedConfig?.chains?.get(chainId)?.submitMode) }),
+  };
+}
+
+/** KEEPERS-B-8 / P1-4: the L2 cooldown pager; the event keeps type BREAKER_L2_ALERT and carries the breaker's alertType. */
+export function breakerAlertHandler({ stateDir, now = () => Date.now(), say = () => {} }) {
+  return (a) => {
+    appendEvent(path.join(stateDir, "events.jsonl"), { ts: now(), ...a, alertType: a.type, type: "BREAKER_L2_ALERT" });
+    say(`PAGE ${a.type} reasons=${a.reasons.join(",")} rolling_usd_micro=${a.rollingRevertGasUsdMicro} cooldowns_24h=${a.l2CooldownsToday}`);
+  };
+}
+
+/**
  * CLI entry point. Exit codes:
  *   0 = OK
  *   1 = internal runtime error
@@ -1143,17 +1199,7 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
   const nativeUsdMicro = nativeUsdMicroFromEnv(env, "STABLE_DEPEG", null);
   const nativeUsdByChain = new Map([...armedConfig.chains.keys()].map((cid) => [cid, nativeUsdMicroForChain(env, "STABLE_DEPEG", cid, null)]));
   const nativeUsdFor = (cid) => (nativeUsdByChain.has(cid) ? nativeUsdByChain.get(cid) : nativeUsdMicro);
-  const bridge = {
-    check: () => {
-      const b = breaker.status();
-      return { ok: !b.tripped, reason: b.tripped ? `BREAKER: ${(b.reasons ?? []).join(",")}` : null };
-    },
-    recordRevert: ({ chainId, gasCostWei }) => {
-      const usdMicro = nativeUsdFor(chainId) ?? 5_000_000_000n;
-      breaker.recordRevert({ gasUsdMicro: weiToUsdUnits(gasCostWei, usdMicro, 6) });
-    },
-    recordSuccess: () => breaker.recordSuccess(),
-  };
+  const bridge = signerBreakerBridge({ breaker, armedConfig, nativeUsdFor });
   const eventsFile = path.join(cfg.stateDir, "events.jsonl");
   const session = await openEvmLiveSession({
     config: armedConfig,
@@ -1173,10 +1219,13 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
     },
   });
   const executorByChain = new Map([...armedConfig.chains.values()].filter((c) => c.executorV3).map((c) => [c.chainId, c.executorV3]));
+  // P2-2: only routes that bind on an armed executor count as atomic (routes are fixed for the process lifetime).
+  const atomicRouteIds = new Set([...routes].filter(([, r]) => isBindableAtomicDepegRoute(r, { executorByChain, nativeUsdMicro: nativeUsdFor })).map(([k]) => k));
   return {
     signerAddress: session.signerAddress,
     chains: session.chains,
     session,
+    isAtomicRoute: (opportunityId) => atomicRouteIds.has(String(opportunityId ?? "").toLowerCase()),
     async execute({ plans, acceptedIds }) {
       const built = buildDepegLivePlans({ plans, acceptedIds, routes, executorByChain, nativeUsdMicro: nativeUsdFor });
       const res = await session.executePlans(built.plans);
@@ -1206,7 +1255,13 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       return 0;
     }
     const cfg = buildConfig(scanEnv, args);
-    const breaker = createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now });
+    const breaker = createCircuitBreaker({
+      stateDir: cfg.stateDir,
+      ...cfg.breaker,
+      now,
+      // KEEPERS-B-8: an L2 cooldown pages loudly (events.jsonl + stdout) instead of latching a manual HALT.
+      onAlert: breakerAlertHandler({ stateDir: cfg.stateDir, now, say }),
+    });
     let live = null;
     if (arming.armed) {
       try {

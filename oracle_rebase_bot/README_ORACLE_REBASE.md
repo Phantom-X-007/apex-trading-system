@@ -96,8 +96,18 @@ read-only scan plane, which never reads a key, signs or sends. `ORACLE_REBASE_LI
 RPCs without user:pass@, private relays on chain 1 / an explicit sequencer on L2s, gas caps, the V3 executor). Anything
 missing exits 2 before any I/O, and the offline sample mode is never armed.
 
-- **What it sends:** plans the Pyth / Chainlink latency and Pendle spread gate accepted, with an owner route
-  (`ORACLE_REBASE_EXECUTION_ROUTES_JSON`), through `executeFlashSteps` / `executeBatchSteps`. The oracle-lag ranking is unchanged.
+- **What it sends:** gate-accepted plans with an owner route (`ORACLE_REBASE_EXECUTION_ROUTES_JSON`), through
+  `executeFlashSteps` / `executeBatchSteps`. The oracle-lag ranking is unchanged. W67 (KEEPERS-B-1): rebase, Pendle parity
+  and matured-PT redeem plans on those atomic routes are judged by the signer's own simulation of the exact calldata
+  (no separate `revm` record, no Pyth + Chainlink pair; positive net profit required; the route must bind on an armed V3
+  executor). Oracle-lag and pull-to-par plans keep the full Pyth / Chainlink latency, Pendle spread and simulation-evidence
+  gate. A matured-PT redeem sizes a `FROM_PLAN` flash from its `optimalNotionalUsdMicro`.
+- **Revert breaker (W67, KEEPERS-B-8):** Ethereum mainnet relay routes and non-L2 chains keep the strict 3-revert latching
+  `HALT`. Reverts on an L2 rollup in sequencer mode use a cost lane: the same rolling USD cap or
+  `ORACLE_REBASE_L2_MAX_CONSECUTIVE_REVERTS` (10) trips a paged cooldown (`BREAKER_L2_ALERT` event, `PAGE` line) that clears
+  when the window rolls; the `ORACLE_REBASE_L2_MAX_COOLDOWNS_PER_DAY`-th (3) cooldown in 24 h, or strict-lane spend helping
+  exceed the USD cap, latches `HALT`. A fill clears only its own lane (an L2 fill never resets the mainnet count); an
+  unknown submit mode is strict.
 - **Before signing:** the halt files (`state/paper/GLOBAL_HALT`, `state/paper/mev_bot/HALT`, this bot's `HALT`; any stat error
   other than ENOENT counts as halted), the bot's circuit breaker, `eth_call` + `eth_estimateGas` of the exact calldata,
   the V3 profit probe (`minProfit = type(uint256).max` -> `InsufficientProfit(actual)`, then `minProfit` just under it),

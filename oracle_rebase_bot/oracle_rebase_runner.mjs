@@ -34,6 +34,7 @@ import {
   parseDecimalToScaled,
   redactUrl,
   reqInt,
+  revertLaneFor,
   safeJson,
   sleep,
 } from "./rpc_safety.mjs";
@@ -53,8 +54,8 @@ import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const ORACLE_REBASE_SOAK_METRICS = new SoakMetrics();
-import { buildOracleRebaseLivePlans, loadOracleRebaseRoutes, oracleRebaseLiveSpec } from "./oracle_rebase_live_plans.mjs";
-import { pendleArbConfigFromEnv, scanPendleArb } from "./pendle_arb_scanner.mjs";
+import { buildOracleRebaseLivePlans, isBindableAtomicOracleRebaseRoute, loadOracleRebaseRoutes, oracleRebaseLiveSpec } from "./oracle_rebase_live_plans.mjs";
+import { MATURITY_MODE_ATOMIC_REDEEM, pendleArbConfigFromEnv, scanPendleArb } from "./pendle_arb_scanner.mjs";
 import {
   DEFAULT_PENDLE_LIVE_STATE_REL_PATH,
   GWEI as NEXTGEN_GWEI,
@@ -174,6 +175,8 @@ export function buildConfig(env, args) {
         Number(env.ORACLE_REBASE_MAX_CONSECUTIVE_REVERTS || 3),
         { min: 1 },
       ),
+      l2MaxConsecutiveReverts: reqInt("ORACLE_REBASE_L2_MAX_CONSECUTIVE_REVERTS", Number(env.ORACLE_REBASE_L2_MAX_CONSECUTIVE_REVERTS || 10), { min: 1 }),
+      l2MaxCooldownsPerDay: reqInt("ORACLE_REBASE_L2_MAX_COOLDOWNS_PER_DAY", Number(env.ORACLE_REBASE_L2_MAX_COOLDOWNS_PER_DAY || 3), { min: 1 }),
     },
   };
 }
@@ -298,6 +301,32 @@ export function latencyGateInputsForPlan(plan, { sample = false, evalNowMs, cycl
 }
 
 /**
+ * KEEPERS-B-1: plan kinds that are one atomic flash / batch transaction ending flat and read no oracle (LST / ERC-4626
+ * rebase-block arb, Pendle SY <-> PT + YT parity, matured-PT atomic redeem). Oracle-lag pre-stage and near-maturity
+ * pull-to-par plans are not in this set and keep the full latency / spread / simulation gate.
+ */
+export function isAtomicSignerSimulatedPlan(plan) {
+  const kind = plan?.kind;
+  return kind === "LST_REBASE_ARB_PLAN" || kind === "PENDLE_PARITY_ARB_PLAN" ||
+    (kind === "PENDLE_MATURITY_CONVERGENCE_PLAN" && plan?.convergenceMode === MATURITY_MODE_ATOMIC_REDEEM);
+}
+
+/**
+ * KEEPERS-B-1: gate for an atomic plan bound to an owner V3 FLASH_STEPS / BATCH_STEPS route. The Pyth + Chainlink pair
+ * says nothing about a rebase or Pendle parity edge, and the separate "revm" record is weaker than what the signer runs
+ * on the exact calldata before every send (eth_call, eth_estimateGas, V3 profit probe, on-chain minProfit), so neither
+ * is required. Kept, fail closed: the atomic route, the plan kind, a positive scanner net profit; the runner's HALT /
+ * breaker checks, the scanners' own stale-telemetry refusals and the signer's call policy and caps all still apply.
+ */
+export function signerSimulatedGate(plan, { atomicRoute = false } = {}) {
+  const reasons = [];
+  if (!isAtomicSignerSimulatedPlan(plan)) reasons.push("NOT_AN_ATOMIC_PLAN_KIND");
+  if (atomicRoute !== true) reasons.push("NO_ATOMIC_V3_ROUTE");
+  if (typeof plan?.netProfitUsdMicro !== "bigint" || plan.netProfitUsdMicro <= 0n) reasons.push("NON_POSITIVE_NET_PROFIT");
+  return { accepted: reasons.length === 0, evidenceSource: "SIGNER_SIMULATION", reasons };
+}
+
+/**
  * Wave 49 S2-A: Runner-wired `fleet_kernels/1` (`mc_erc4626_pendle_quote`) evaluator
  * with fail-closed Rust N-API auto-load and bit-exact BigInt twin fallback.
  */
@@ -415,22 +444,38 @@ export async function runCycle(ctx) {
   for (const scan of [oracleLag, rebaseArb, pendleArb]) {
     for (const plan of scan.plans) {
       const isPendle = scan.scanner === "pendle_arb";
-      // Wave 58: live scans never receive the $3,200 Pyth / $3,200.5 Chainlink / fixed Pendle APY / fabricated sim
-      // fixtures; only `--sample` mode uses them (labelled SAMPLE_FIXTURE). Live gate inputs come from the plan's
-      // own evidence, and missing evidence fails the gate closed.
-      const gateInputs = latencyGateInputsForPlan(plan, { sample, evalNowMs, cycle, isPendle, livePendleState });
-      const { missingEvidence = [], evidenceSource, ...gateArgs } = gateInputs;
-      const gated = evaluateOracleRebaseWithLatencyGate({ ...gateArgs, env: { ORACLE_REBASE_LIVE_ARMED: "0" } });
-      latencyEvaluations.push({
-        scanner: scan.scanner,
-        opportunityId: plan.opportunityId ?? null,
-        accepted: gated.accepted && missingEvidence.length === 0,
-        oraclePassed: gated.oraclePassed,
-        pendleSpreadPassed: gated.pendleSpreadPassed,
-        revmGateVerified: gated.revmGateVerified,
-        evidenceSource,
-        reasons: [...new Set([...missingEvidence, ...gated.reasons])],
-      });
+      // KEEPERS-B-1: an atomic rebase / Pendle plan on an owner atomic V3 route is judged by the signer-simulation gate.
+      const atomicRoute = typeof live?.isAtomicRoute === "function" && live.isAtomicRoute(plan.opportunityId) === true;
+      if (atomicRoute && isAtomicSignerSimulatedPlan(plan)) {
+        const g = signerSimulatedGate(plan, { atomicRoute });
+        latencyEvaluations.push({
+          scanner: scan.scanner,
+          opportunityId: plan.opportunityId ?? null,
+          accepted: g.accepted,
+          oraclePassed: null,
+          pendleSpreadPassed: null,
+          revmGateVerified: null,
+          evidenceSource: g.evidenceSource,
+          reasons: g.reasons,
+        });
+      } else {
+        // Wave 58: live scans never receive the $3,200 Pyth / $3,200.5 Chainlink / fixed Pendle APY / fabricated sim
+        // fixtures; only `--sample` mode uses them (labelled SAMPLE_FIXTURE). Live gate inputs come from the plan's
+        // own evidence, and missing evidence fails the gate closed.
+        const gateInputs = latencyGateInputsForPlan(plan, { sample, evalNowMs, cycle, isPendle, livePendleState });
+        const { missingEvidence = [], evidenceSource, ...gateArgs } = gateInputs;
+        const gated = evaluateOracleRebaseWithLatencyGate({ ...gateArgs, env: { ORACLE_REBASE_LIVE_ARMED: "0" } });
+        latencyEvaluations.push({
+          scanner: scan.scanner,
+          opportunityId: plan.opportunityId ?? null,
+          accepted: gated.accepted && missingEvidence.length === 0,
+          oraclePassed: gated.oraclePassed,
+          pendleSpreadPassed: gated.pendleSpreadPassed,
+          revmGateVerified: gated.revmGateVerified,
+          evidenceSource,
+          reasons: [...new Set([...missingEvidence, ...gated.reasons])],
+        });
+      }
 
       const key = alertKey(plan);
       const last = lastAlerts.get(key);
@@ -933,6 +978,35 @@ export function createOracleRebaseAccelerator({
 }
 
 /**
+ * The signer's breaker bridge. KEEPERS-B-8: a revert on an L2 rollup in sequencer / public mode is charged to the
+ * breaker's cost lane (rolling USD cap + higher count, auto-clearing, paged); Ethereum mainnet relay routes and every
+ * other chain keep the strict 3-revert latching HALT.
+ */
+export function signerBreakerBridge({ breaker, armedConfig, nativeUsdFor }) {
+  return {
+    check: () => {
+      const b = breaker.status();
+      return { ok: !b.tripped, reason: b.tripped ? `BREAKER: ${(b.reasons ?? []).join(",")}` : null };
+    },
+    recordRevert: ({ chainId, gasCostWei }) => {
+      const usdMicro = nativeUsdFor(chainId) ?? 5_000_000_000n;
+      const lane = revertLaneFor(chainId, armedConfig?.chains?.get(chainId)?.submitMode);
+      return breaker.recordRevert({ gasUsdMicro: weiToUsdUnits(gasCostWei, usdMicro, 6), lane });
+    },
+    // P1-2: a fill clears only its own lane (an L2 fill never resets the mainnet strict 3-revert count).
+    recordSuccess: ({ chainId } = {}) => breaker.recordSuccess({ lane: revertLaneFor(chainId, armedConfig?.chains?.get(chainId)?.submitMode) }),
+  };
+}
+
+/** KEEPERS-B-8 / P1-4: the L2 cooldown pager; the event keeps type BREAKER_L2_ALERT and carries the breaker's alertType. */
+export function breakerAlertHandler({ stateDir, now = () => Date.now(), say = () => {} }) {
+  return (a) => {
+    appendEvent(path.join(stateDir, "events.jsonl"), { ts: now(), ...a, alertType: a.type, type: "BREAKER_L2_ALERT" });
+    say(`PAGE ${a.type} reasons=${a.reasons.join(",")} rolling_usd_micro=${a.rollingRevertGasUsdMicro} cooldowns_24h=${a.l2CooldownsToday}`);
+  };
+}
+
+/**
  * CLI entry point. Exit codes:
  *   0 = OK
  *   1 = internal runtime error
@@ -948,17 +1022,7 @@ export async function openOracleRebaseLive({ env, cfg, armedConfig, breaker, dep
   const nativeUsdMicro = nativeUsdMicroFromEnv(env, "ORACLE_REBASE", null);
   const nativeUsdByChain = new Map([...armedConfig.chains.keys()].map((cid) => [cid, nativeUsdMicroForChain(env, "ORACLE_REBASE", cid, null)]));
   const nativeUsdFor = (cid) => (nativeUsdByChain.has(cid) ? nativeUsdByChain.get(cid) : nativeUsdMicro);
-  const bridge = {
-    check: () => {
-      const b = breaker.status();
-      return { ok: !b.tripped, reason: b.tripped ? `BREAKER: ${(b.reasons ?? []).join(",")}` : null };
-    },
-    recordRevert: ({ chainId, gasCostWei }) => {
-      const usdMicro = nativeUsdFor(chainId) ?? 5_000_000_000n;
-      breaker.recordRevert({ gasUsdMicro: weiToUsdUnits(gasCostWei, usdMicro, 6) });
-    },
-    recordSuccess: () => breaker.recordSuccess(),
-  };
+  const bridge = signerBreakerBridge({ breaker, armedConfig, nativeUsdFor });
   const eventsFile = path.join(cfg.stateDir, "events.jsonl");
   const session = await openEvmLiveSession({
     config: armedConfig,
@@ -978,10 +1042,13 @@ export async function openOracleRebaseLive({ env, cfg, armedConfig, breaker, dep
     },
   });
   const executorByChain = new Map([...armedConfig.chains.values()].filter((c) => c.executorV3).map((c) => [c.chainId, c.executorV3]));
+  // P2-2: only routes that bind on an armed executor count as atomic (routes are fixed for the process lifetime).
+  const atomicRouteIds = new Set([...routes].filter(([, r]) => isBindableAtomicOracleRebaseRoute(r, { executorByChain, nativeUsdMicro: nativeUsdFor })).map(([k]) => k));
   return {
     signerAddress: session.signerAddress,
     chains: session.chains,
     session,
+    isAtomicRoute: (opportunityId) => atomicRouteIds.has(String(opportunityId ?? "").toLowerCase()),
     async execute({ scans, acceptedIds }) {
       const built = buildOracleRebaseLivePlans({ scans, acceptedIds, routes, executorByChain, nativeUsdMicro: nativeUsdFor });
       const res = await session.executePlans(built.plans);
@@ -1011,7 +1078,13 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       return 0;
     }
     const cfg = buildConfig(scanEnv, args);
-    const breaker = createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now });
+    const breaker = createCircuitBreaker({
+      stateDir: cfg.stateDir,
+      ...cfg.breaker,
+      now,
+      // KEEPERS-B-8: an L2 cooldown pages loudly (events.jsonl + stdout) instead of latching a manual HALT.
+      onAlert: breakerAlertHandler({ stateDir: cfg.stateDir, now, say }),
+    });
     let live = null;
     if (arming.armed) {
       try {
