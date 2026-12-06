@@ -132,9 +132,15 @@ export function createLiveRefPriceStreamAdapter({
   onError = null,
   reconnectDelayMs = 1_500,
   maxReconnectDelayMs = 30_000,
+  // Publisher-time staleness bound applied AT PARSE (pyth_hermes): a frame whose publish_time is older than this (+1 s
+  // for the 1 s resolution) or more than PUBLISH_MAX_AHEAD_MS ahead of this PC at receipt is rejected and counted; it
+  // never replaces the cached quote and is never a liveness witness. The runner passes ORACLE_LAG_MAX_REF_AGE_MS.
+  maxPublishAgeMs = 15_000n,
   env = process.env,
 } = {}) {
   assertDisarmed(env);
+  const maxPublishAge = BigInt(maxPublishAgeMs);
+  if (maxPublishAge <= 0n) throw new SafetyError("BAD_CONFIG", "maxPublishAgeMs must be positive");
   const proto = String(protocol || "hyperliquid_allmids").toLowerCase();
   if (!SUPPORTED_WS_REF_PROTOCOLS.has(proto)) {
     throw new SafetyError("BAD_CONFIG", `unsupported WS reference price protocol: ${proto}`);
@@ -165,34 +171,41 @@ export function createLiveRefPriceStreamAdapter({
         framesReceived: 0,
         updatesApplied: 0,
         rejectedFrames: 0,
+        rejectedPublishTime: 0,
         errors: 0,
         trackedSymbols: 0,
       }),
     });
   }
 
-  const cache = new Map(); // SYMBOL -> { priceWad, timestampMs, providerPublishTimeS }
+  const cache = new Map(); // SYMBOL -> { priceWad, timestampMs, providerPublishTimeS, conn }
   let closed = false;
   let socket = null;
+  // One record per socket. `seen`: symbols whose first frame on this connection has arrived; `baselineS`: the largest
+  // publish_time among those first frames (the snapshot Hermes replays on subscribe). Only a frame strictly newer than
+  // the baseline, on the current connection, is a liveness witness.
+  let conn = null;
   let reconnectTimer = null;
   let retries = 0;
   let framesReceived = 0;
   let updatesApplied = 0;
   let rejectedFrames = 0;
+  let rejectedPublishTime = 0;
   let errorCount = 0;
 
-  function applyMid(symbol, priceWad, recvMsBig, providerPublishTimeS = null) {
+  function applyMid(symbol, priceWad, recvMsBig, providerPublishTimeS = null, frameConn = null) {
     if (!symbol || typeof priceWad !== "bigint" || priceWad <= 0n) return false;
     cache.set(symbol.toUpperCase(), {
       priceWad,
       timestampMs: recvMsBig,
       providerPublishTimeS,
+      conn: frameConn,
     });
     updatesApplied++;
     return true;
   }
 
-  function parsePythFeedObject(feed, recvMsBig) {
+  function parsePythFeedObject(feed, recvMsBig, frameConn) {
     if (!feed || typeof feed !== "object") return false;
     const idKey = normalizePriceIdKey(feed.id);
     const sym = idToSym.get(idKey);
@@ -215,10 +228,29 @@ export function createLiveRefPriceStreamAdapter({
     // must be a JSON number of whole seconds: a string, an array, a fraction or a millisecond value is never coerced.
     const pubS = pObj.publish_time;
     if (typeof pubS !== "number" || !Number.isSafeInteger(pubS) || pubS < MIN_PUBLISH_TIME_S || pubS > MAX_PUBLISH_TIME_S) return false;
-    return applyMid(sym, priceWad, recvMsBig, BigInt(pubS));
+    const pub = BigInt(pubS);
+    // the connect snapshot: the first frame of each symbol on this connection sets the baseline, accepted or not
+    if (frameConn && !frameConn.seen.has(sym)) {
+      frameConn.seen.add(sym);
+      if (frameConn.baselineS === null || pub > frameConn.baselineS) frameConn.baselineS = pub;
+    }
+    // Publisher time against this PC at receipt, refuse-only: too old (a replay) or ahead of the allowed bound (a bad
+    // or spoofed frame) is rejected HERE, so it never replaces the cached quote and never reaches trustedTimes().
+    const pubMs = pub * 1_000n;
+    if (recvMsBig - pubMs > maxPublishAge + 1_000n || pubMs - recvMsBig > PUBLISH_MAX_AHEAD_MS) {
+      rejectedPublishTime++;
+      return false;
+    }
+    // out of order: an older publish_time than the quote already held for this symbol never replaces it
+    const held = cache.get(sym);
+    if (held && held.providerPublishTimeS !== null && pub < held.providerPublishTimeS) {
+      rejectedPublishTime++;
+      return false;
+    }
+    return applyMid(sym, priceWad, recvMsBig, pub, frameConn);
   }
 
-  function processFrame(rawData) {
+  function processFrame(rawData, frameConn = null) {
     framesReceived++;
     let msg;
     try {
@@ -259,11 +291,11 @@ export function createLiveRefPriceStreamAdapter({
       }
     } else if (proto === "pyth_hermes") {
       if (msg.type === "price_update" && msg.price_feed) {
-        if (parsePythFeedObject(msg.price_feed, recvMsBig)) changed++;
+        if (parsePythFeedObject(msg.price_feed, recvMsBig, frameConn)) changed++;
         else rejectedFrames++;
       } else if (Array.isArray(msg.parsed)) {
         for (const item of msg.parsed) {
-          if (parsePythFeedObject(item, recvMsBig)) changed++;
+          if (parsePythFeedObject(item, recvMsBig, frameConn)) changed++;
           else rejectedFrames++;
         }
       }
@@ -329,6 +361,8 @@ export function createLiveRefPriceStreamAdapter({
       return;
     }
     socket = ws;
+    const wsConn = { seen: new Set(), baselineS: null };
+    conn = wsConn;
 
     const handleOpen = () => {
       if (closed) {
@@ -351,9 +385,9 @@ export function createLiveRefPriceStreamAdapter({
     };
 
     const handleMessage = (ev) => {
-      if (closed) return;
+      if (closed || socket !== ws) return; // a superseded socket's late frames are not this connection's
       const raw = ev && typeof ev === "object" && "data" in ev ? ev.data : ev;
-      processFrame(raw);
+      processFrame(raw, wsConn);
     };
 
     const handleError = (ev) => {
@@ -383,31 +417,43 @@ export function createLiveRefPriceStreamAdapter({
 
   connect();
 
+  /** The freshness checks every served quote passes (receipt age, and PC clock against publisher time). */
+  function entryFresh(entry, nowBig, maxAgeBig) {
+    if (entry.timestampMs > nowBig || nowBig - entry.timestampMs > maxAgeBig) return false;
+    const pubS = entry.providerPublishTimeS;
+    // PC clock against publisher time, refuse-only (the scan repeats both bounds against BLOCK time, which decides).
+    // publish_time has 1 s resolution: one second on top of maxAgeMs, then the price is stale whatever its receipt.
+    return pubS === null || !(nowBig - pubS * 1_000n > maxAgeBig + 1_000n || pubS * 1_000n - nowBig > PUBLISH_MAX_AHEAD_MS);
+  }
+
   function getFreshMids({ nowMs: evalNowMs = nowMs(), maxAgeMs = 15_000n } = {}) {
     const nowBig = BigInt(Math.floor(evalNowMs));
     const maxAgeBig = typeof maxAgeMs === "bigint" ? maxAgeMs : BigInt(maxAgeMs);
     const mids = {};
     for (const [sym, entry] of cache.entries()) {
-      if (entry.timestampMs > nowBig || nowBig - entry.timestampMs > maxAgeBig) continue;
+      if (!entryFresh(entry, nowBig, maxAgeBig)) continue;
       const pubS = entry.providerPublishTimeS;
-      // PC clock against publisher time, refuse-only (the scan repeats both bounds against BLOCK time, which decides).
-      // publish_time has 1 s resolution: one second on top of maxAgeMs, then the price is stale whatever its receipt.
-      if (pubS !== null && (nowBig - pubS * 1_000n > maxAgeBig + 1_000n || pubS * 1_000n - nowBig > PUBLISH_MAX_AHEAD_MS)) continue;
       mids[sym] = { priceWad: entry.priceWad, timestampMs: entry.timestampMs, ...(pubS !== null ? { publishTimeS: pubS } : {}) };
     }
     return { source: `ws_${proto}`, mids };
   }
 
   /**
-   * Publisher times in hand for the head-liveness check: [{ timeS, heldMs }]. Only "how long have we held it" is
-   * measured here (two readings of one clock, an interval), so a skewed PC clock does not hide them; whether a head
-   * agrees with them is decided against block time by the caller.
+   * Head-liveness WITNESSES: [{ timeS, heldMs }], the publisher's own publish_time of quotes that (1) pass every check
+   * getFreshMids applies (received within maxAgeMs; publish_time neither stale nor ahead of this PC), (2) arrived on
+   * the CURRENT connection, and (3) are strictly newer than every publish_time of that connection's first frames (the
+   * snapshot replayed on subscribe), so a replay on connect is never a witness. heldMs is how long we have held it
+   * (two readings of one clock, an interval); whether a head agrees with it is decided by the head-liveness check.
    */
   function trustedTimes({ nowMs: evalNowMs = nowMs(), maxAgeMs = 15_000n } = {}) {
     const nowBig = BigInt(Math.floor(evalNowMs));
+    const maxAgeBig = typeof maxAgeMs === "bigint" ? maxAgeMs : BigInt(maxAgeMs);
     const out = [];
+    const current = conn;
+    if (!current || current.baselineS === null) return out;
     for (const entry of cache.values()) {
-      if (entry.providerPublishTimeS === null || entry.timestampMs > nowBig || nowBig - entry.timestampMs > BigInt(maxAgeMs)) continue;
+      if (entry.providerPublishTimeS === null || entry.conn !== current || entry.providerPublishTimeS <= current.baselineS) continue;
+      if (!entryFresh(entry, nowBig, maxAgeBig)) continue;
       out.push({ timeS: entry.providerPublishTimeS, heldMs: nowBig - entry.timestampMs });
     }
     return out;
@@ -439,6 +485,7 @@ export function createLiveRefPriceStreamAdapter({
       framesReceived,
       updatesApplied,
       rejectedFrames,
+      rejectedPublishTime,
       errors: errorCount,
       trackedSymbols: cache.size,
     }),
@@ -844,8 +891,9 @@ function parseOptionalJsonObject(name, raw) {
 }
 
 /**
- * Trusted publisher times a reference stream holds, for the head-liveness check: the stream's own `trustedTimes()`
- * (the Hermes adapter), else none. A stream without publisher times (allMids, CEX tickers) contributes nothing.
+ * Head-liveness witnesses a reference stream holds: the stream's own `trustedTimes()` (the Hermes adapter: fresh,
+ * post-connect-snapshot publish times only), else none. A stream without publisher times (allMids, CEX tickers)
+ * contributes nothing, and then no scanner can prove its head live (HEAD_LIVENESS_UNPROVEN).
  */
 export function trustedTimesOf(refStream, { nowMs, maxAgeMs = 15_000n } = {}) {
   if (!refStream || typeof refStream.trustedTimes !== "function") return [];

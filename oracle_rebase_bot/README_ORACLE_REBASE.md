@@ -97,32 +97,36 @@ or `--state-dir`):
 `node oracle_rebase_bot/oracle_rebase_runner.mjs --once --offline-sample`, then `--once` with the read-only env filled in.
 
 **Clocks.** Three clocks exist and they are never mixed: block time (the timestamp of the block a value was read at),
-publisher time (a Pyth Hermes `publish_time`, an RPC endpoint's HTTP `Date` header) and this PC's clock.
+publisher time (a Pyth Hermes `publish_time`; an RPC endpoint's HTTP `Date` header is that endpoint's own clock and is
+used refuse-only) and this PC's clock.
 - **Oracle and reference ages are block time only.** Oracle age is the oracle's own update time against the block it was
   read at. A Hermes reference is judged against that same block time: more than 30 s past it
   (`REF_PUBLISH_AHEAD_OF_BLOCK`), more than `ORACLE_LAG_MAX_REF_AGE_MS` (+1 s) behind it (`REF_STALE_VS_BLOCK`), or at or
   before the oracle's own update (`REF_OLDER_THAN_ORACLE`; the SAME second refuses, because two 1 s stamps cannot prove
   the reference came second). The evidence record (`buildOracleLagEvidence`) takes `nowS` = block time and refuses a PC
   clock (`WALL_CLOCK_REFUSED`); the runner feeds it the oracle-lag scan's own head time.
-- **Is our own read live? (head liveness, `createHeadLiveness` in `rpc_safety.mjs`).** A head is used only when all of
-  these hold; otherwise the scanner reports `ERROR` with no plans:
-  1. A newer block number never carries an older block time than the newest block seen on the RPC client
-     (`HEAD_REGRESSED`). An older block than the newest seen is allowed (load-balanced endpoints answer a block
-     apart); rule 2 bounds how old it may be.
-  2. Monotonic age bound, no wall clock: we keep the largest `blockTime - monotonicClock` over blocks first seen on the
-     client in the last 10 minutes, always including the newest block seen (and, for this read,
-     `publisherTime - monotonicClock` of each trusted time in hand). Each of those events had already
-     happened when we learned of it, so a head is at least `anchor + monotonicNow - blockTime` old. Above
-     `ORACLE_LAG_MAX_HEAD_AGE_MS` / `*_MAX_TELEMETRY_AGE_MS` (30 s): `STALE_HEAD`. This catches a frozen head, a failover
-     to a lagging endpoint and a head older than a trusted time, whatever the PC clock says.
-  3. PC clock, refuse-only: block time more than 30 s behind or 15 s ahead of the PC clock is `STALE_HEAD` /
-     `HEAD_AHEAD_OF_CLOCK`. A wrong PC clock can only add refusals.
-  4. Positive proof, at least one, else `HEAD_LIVENESS_UNPROVEN`: (a) a strictly newer block arrived on the client and
-     its block time moved in step with the monotonic clock since the previous one; (b) a trusted time in hand is within
-     the bound of the block time: a fresh Hermes `publish_time`, or the RPC endpoint's own HTTP `Date` header.
-  So the first read of an RPC that sends no `Date` header, with no Hermes stream, never yields a plan (that includes
-  `--once`). Not covered, by construction: an RPC that lags by a constant offset from its first read, a PC clock wrong
-  by the same offset, and no trusted time at all.
+- **Is our own read live? (head liveness, `createHeadLiveness` in `rpc_safety.mjs`).** Nothing the RPC under test
+  says about itself, and nothing this PC's clock says, can prove a head is current; they can only show it is not. So:
+  - **Refuse-only signals** (each can veto a head, none can admit one): `HEAD_REGRESSED` (a newer block number dated
+    before the newest block seen on the client); the monotonic age floor (the largest `eventTime - monotonicClock` over
+    blocks first seen on the client in the last 10 minutes and the times handed in with this read, so a head is at
+    least `anchor + monotonicNow - blockTime` old; above `ORACLE_LAG_MAX_HEAD_AGE_MS` / `*_MAX_TELEMETRY_AGE_MS` (30 s)
+    it is `STALE_HEAD`: a frozen head, a failover to a lagging endpoint, a head older than the publisher's clock); the
+    RPC endpoint's HTTP `Date` header, captured per response (an answer without one leaves none), which can only raise
+    that anchor; and the PC-clock window (more than 30 s behind or 15 s ahead of this PC: `STALE_HEAD` /
+    `HEAD_AHEAD_OF_CLOCK`). A newer block arriving proves nothing either: a steadily lagging RPC keeps producing them.
+  - **Positive proof, required:** a fresh `publish_time` from Pyth Hermes, a publisher independent of the RPC, within
+    30 s of the head (publish time plus how long we have held it). The Hermes stream hands over only frames that were
+    received within `ORACLE_LAG_MAX_REF_AGE_MS`, are strictly newer than every `publish_time` in the first frames after
+    connecting (the snapshot Hermes replays on subscribe is never proof), and pass the PC-clock bounds: a frame more
+    than 5 s ahead of this PC or older than `ORACLE_LAG_MAX_REF_AGE_MS` (+1 s) is rejected when it arrives, counted
+    (`rejectedPublishTime`), and never replaces the cached quote, so one bad frame does not stop the scanners.
+  - **The bot does not plan without Hermes.** With no `pyth_hermes` stream, or no fresh frame after its connect
+    snapshot, every scanner reports `ERROR HEAD_LIVENESS_UNPROVEN` and emits nothing; that is the accepted cost.
+    `--once` opens the Hermes stream, waits up to 15 s for such a frame, runs its one cycle and closes the stream; with
+    none in time it logs `refused: HEAD_LIVENESS_UNPROVEN`, every scanner refuses, and it exits 1.
+  - **Bound:** an admitted head is at most 30 s behind the publisher's clock at its last frame; against true time that
+    is 30 s plus Hermes delivery latency (sub-second to ~2 s), and a correct PC clock caps it at 30 s.
 - **One block, one or two round trips.** On Ethereum and the OP Stack chains listed in
   `MULTICALL_HEAD_FAST_PATH_CHAIN_IDS` (each with its source in the code) the head rides in the same Multicall3 call as
   the data. Every other chain, including every Arbitrum-family chain, Base and any unknown id, reads the head with

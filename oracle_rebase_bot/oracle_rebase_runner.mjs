@@ -104,7 +104,8 @@ const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REALERT_EVERY_CYCLES = 30;
 
 export const HELP = `usage: node oracle_rebase_runner.mjs [--once] [--poll-ms N] [--offline-sample] [--state-dir DIR] [--help]
-  --once             run one cycle and exit (exit 3 if HALT or the circuit breaker is tripped)
+  --once             run one cycle and exit (exit 3 if HALT or the circuit breaker is tripped); with pyth_hermes it
+                     first waits up to 15 s for a head-liveness witness (exit 1 if none: no plan without Hermes)
   --poll-ms N        coalesced loop interval in ms (500..600000, default 3000)
   --offline-sample   run all 3 scanners on built-in fixtures with zero network access
   --state-dir DIR    state directory (default state/paper/oracle_rebase_bot; ORACLE_REBASE_STATE_DIR overrides)
@@ -426,7 +427,7 @@ export async function runCycle(ctx) {
     return doc;
   }
 
-  // A fresh Hermes publish_time already in hand is trusted time for every scanner's head-liveness check.
+  // Fresh post-connect Hermes publish times in hand are the ONLY head-liveness witnesses, for every scanner.
   const trustedTimes = sample ? [] : trustedTimesOf(refStream, { nowMs, maxAgeMs: cfg.oracleLag.maxRefAgeMs ?? 15_000n });
   const tracker = (name) => (typeof headLivenessFor === "function" ? headLivenessFor(name) : null);
   const [oracleLag, rebaseArb, pendleArb] = await Promise.all([
@@ -1473,6 +1474,35 @@ export async function openOracleRebaseLive({ env, cfg, armedConfig, breaker, dep
   };
 }
 
+/** --once: how long to wait for a head-liveness witness (a fresh post-connect Hermes publish time) before the cycle. */
+export const ONCE_WITNESS_TIMEOUT_MS = 15_000;
+
+/**
+ * Wait, bounded by `timeoutMs` on the monotonic clock, until `stream.trustedTimes()` holds at least one witness (the
+ * stream decides what qualifies). Resolves true when one is in hand, false on timeout.
+ */
+export async function waitForHeadWitness(stream, { now = () => Date.now(), maxAgeMs = 15_000n, timeoutMs = ONCE_WITNESS_TIMEOUT_MS, pollMs = 50 } = {}) {
+  const deadline = performance.now() + Math.max(0, Number(timeoutMs) || 0);
+  for (;;) {
+    if (trustedTimesOf(stream, { nowMs: now(), maxAgeMs }).length > 0) return true;
+    const left = deadline - performance.now();
+    if (left <= 0) return false;
+    await new Promise((resolve) => setTimeout(resolve, Math.max(1, Math.min(pollMs, left))));
+  }
+}
+
+/** The same stream with its head-liveness witnesses withheld (prices and close() pass through). */
+export function withoutHeadWitnesses(stream) {
+  return Object.freeze({
+    active: stream.active,
+    protocol: stream.protocol,
+    getFreshMids: (...a) => stream.getFreshMids(...a),
+    trustedTimes: () => [],
+    close: () => stream.close(),
+    stats: () => (typeof stream.stats === "function" ? stream.stats() : {}),
+  });
+}
+
 export async function main(argv = process.argv.slice(2), deps = {}) {
   const env = deps.env ?? process.env;
   const now = deps.now ?? (() => Date.now());
@@ -1573,16 +1603,6 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       },
     );
 
-    if (args.once) {
-      try {
-        await runner.trigger();
-      } finally {
-        live?.close();
-      }
-      if (failed || last === null) return 1;
-      return last.halted ? 3 : 0;
-    }
-
     let stop = false;
     let wakeWait = null;
     const triggerWake = () => {
@@ -1608,21 +1628,18 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       });
     };
 
-    const onStop = () => {
-      stop = true;
-      triggerWake();
-    };
-    process.once("SIGINT", onStop);
-    process.once("SIGTERM", onStop);
-
+    // The reference stream. A Pyth Hermes stream is also the ONLY head-liveness witness (rpc_safety
+    // createHeadLiveness): it is opened in --once too, so a single cycle can prove its heads live.
     let ownedStream = false;
-    if (!args.offlineSample && !refStream && cfg.oracleLag.wsUrl) {
+    const hermes = cfg.oracleLag.wsProtocol === "pyth_hermes";
+    if (!args.offlineSample && !refStream && cfg.oracleLag.wsUrl && (!args.once || hermes)) {
       refStream = createLiveRefPriceStreamAdapter({
         url: cfg.oracleLag.wsUrl,
         protocol: cfg.oracleLag.wsProtocol,
         priceIdToSymbol: cfg.oracleLag.wsPriceIds,
         WebSocketImpl: deps.WebSocketImpl ?? globalThis.WebSocket,
         nowMs: now,
+        maxPublishAgeMs: cfg.oracleLag.maxRefAgeMs ?? 15_000n,
         env: scanEnv,
         onPriceUpdate: () => {
           pendingWsUpdate = true;
@@ -1632,9 +1649,43 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       });
       ownedStream = true;
       if (refStream.active) {
-        say(`ws ref stream active (${cfg.oracleLag.wsProtocol}); poll fallback=${args.pollMs}ms`);
+        say(`ws ref stream active (${cfg.oracleLag.wsProtocol}); ${args.once ? "once" : `poll fallback=${args.pollMs}ms`}`);
       }
     }
+
+    if (args.once) {
+      let witnessed = true;
+      try {
+        // --once with a witness stream: wait (bounded) for a fresh post-connect publish time before the single cycle.
+        // None in time -> HEAD_LIVENESS_UNPROVEN: the cycle runs with the witnesses withheld (every scanner refuses and
+        // says so in keeper_status.json) and the exit code is the failure code.
+        if (!args.offlineSample && refStream && typeof refStream.trustedTimes === "function") {
+          witnessed = await waitForHeadWitness(refStream, {
+            now,
+            maxAgeMs: cfg.oracleLag.maxRefAgeMs ?? 15_000n,
+            timeoutMs: deps.onceWitnessTimeoutMs ?? ONCE_WITNESS_TIMEOUT_MS,
+            pollMs: deps.onceWitnessPollMs ?? 50,
+          });
+          if (!witnessed) {
+            say("refused: HEAD_LIVENESS_UNPROVEN: no fresh Hermes publish_time after the connect snapshot arrived in time; no head can be proven live, no plan this run");
+            refStream = withoutHeadWitnesses(refStream);
+          }
+        }
+        await runner.trigger();
+      } finally {
+        if (ownedStream && refStream) refStream.close();
+        live?.close();
+      }
+      if (!witnessed || failed || last === null) return 1;
+      return last.halted ? 3 : 0;
+    }
+
+    const onStop = () => {
+      stop = true;
+      triggerWake();
+    };
+    process.once("SIGINT", onStop);
+    process.once("SIGTERM", onStop);
 
     try {
       while (!stop) {

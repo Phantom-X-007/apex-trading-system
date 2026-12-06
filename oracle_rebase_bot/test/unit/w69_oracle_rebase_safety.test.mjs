@@ -14,6 +14,9 @@
 //   P1  future / millisecond / string / array Hermes publish_time qualified as fresh
 //   P2  null decimals, missing pool decimals, a failed expiry() read and a malformed price id still produced plans;
 //       V2 reserve ratio rounded in our favour; the two-step path serialized the reference request and the head read
+// Review round 3 (cross-vendor review of 9c036427): head liveness is admitted only by an independent publisher (Hermes);
+//   HEAD_ADVANCED and the RPC Date header became refuse-only (tracker cases below; the full matrix through main() is in
+//   w69_round3_head_witness.test.mjs). Tests that are not about liveness use `warm()`, a real tracker fed a live witness.
 // Offline: mock RPC / mock EVM only. No key, no network, nothing signed for a real chain.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -80,17 +83,18 @@ function mockRpc({ headTsS = NOW_S, headNumber = 100n, mcHead = true, chainId = 
 }
 
 /**
- * A head-liveness tracker on its own fake monotonic clock that has already seen block `number - 1` one block interval
- * earlier: the head a test serves next is an in-step ADVANCE (rule 4a). `tick(ms)` moves the monotonic clock.
+ * A REAL head-liveness tracker (own fake monotonic clock) fed, on every read, with one independent-publisher witness:
+ * a Hermes publish time `witnessS` (default: true now, NOW_S) received `heldMs` ago, as a live Hermes stream would hand
+ * it over. Tests that are not about head liveness use it so a healthy head is admitted the only way one can be (round
+ * 3: an independent witness). `tick(ms)` moves the monotonic clock.
  */
-function warm({ number = 100n, timestampS = NOW_S, stepS = 12n } = {}) {
+function warm({ witnessS = NOW_S, heldMs = 0n } = {}) {
   let mono = 1_000;
   const tracker = createHeadLiveness({ monoMs: () => mono });
-  try {
-    tracker.admit({ number: number - 1n, timestampS: timestampS - stepS }, { pcNowMs: Number((timestampS - stepS) * 1_000n), maxAgeMs: 30_000n });
-  } catch { /* the first sight of a client is never admitted; it is only recorded */ }
-  mono += Number(stepS) * 1_000;
-  return Object.assign(tracker, { tick: (ms) => { mono += ms; } });
+  return {
+    admit: (head, o) => tracker.admit(head, { ...o, witnesses: [...(o.witnesses ?? []), { timeS: witnessS, heldMs }] }),
+    tick: (ms) => { mono += ms; },
+  };
 }
 
 function withTmp(fn) {
@@ -322,7 +326,7 @@ describe("round 2 P0: the verified scan chain and the plan object carry every de
 });
 
 describe("P1: a lagging RPC head is our stale read, never an edge", () => {
-  const scanAll = ({ file }, headTsS, nowMs = NOW_MS, tracker = () => warm({ timestampS: headTsS })) => Promise.all([
+  const scanAll = ({ file }, headTsS, nowMs = NOW_MS, tracker = () => warm()) => Promise.all([
     scanOracleLag({
       cfg: oracleLagConfigFromEnv({ ORACLE_LAG_FEEDS_FILE: file("feeds.json", [feedRow()]), ORACLE_LAG_REF_QUOTES_FILE: file("refs.json", { generatedAtMs: nowMs - 200, mids: { ETH: "3232" } }) }),
       rpc: mockRpc({ headTsS, handlers: lagHandlers(headTsS) }), nowMs, headLiveness: tracker(),
@@ -333,7 +337,7 @@ describe("P1: a lagging RPC head is our stale read, never an edge", () => {
 
   it("control: a live head yields one plan per scanner (healthy Ethereum oracle-lag, rebase and Pendle)", () => withTmp(async (t) => {
     for (const scan of await scanAll(t, NOW_S - 12n)) {
-      assert.deepEqual([scan.status, scan.plans.length, scan.chainId, scan.summary.headEvidence], ["OK", 1, 1, "HEAD_ADVANCED"], scan.scanner);
+      assert.deepEqual([scan.status, scan.plans.length, scan.chainId, scan.summary.headEvidence], ["OK", 1, 1, "INDEPENDENT_WITNESS"], scan.scanner);
       assert.deepEqual([scan.plans[0].chain, scan.plans[0].chainId], ["ethereum", 1]);
     }
   }));
@@ -389,7 +393,7 @@ describe("P1: a lagging RPC head is our stale read, never an edge", () => {
   });
 });
 
-describe("round 2 P1: the PC clock can refuse a head, it can never be what admits one", () => {
+describe("round 3 P1: only an independent publisher (Hermes) admits a head; the RPC, its Date header and the PC clock only refuse", () => {
   // True time is TRUE_S; the PC clock reads true time + skew. The tracker's monotonic clock advances with true time.
   const TRUE_S = NOW_S;
   const code = (fn) => {
@@ -399,95 +403,92 @@ describe("round 2 P1: the PC clock can refuse a head, it can never be what admit
       return e.code;
     }
   };
-  /** One client: `polls` are [secondsBeforeTrueNow, blockNumber, blockAgeSecondsAtThatPoll]; returns the last verdict. */
-  function verdict(polls, { skewS = 0, trustedAtLast = [] } = {}) {
+  /**
+   * One client: `polls` are [secondsBeforeTrueNow, blockNumber, blockAgeSecondsAtThatPoll]; returns the last verdict.
+   * `witness(trueNowS)` / `date(trueNowS)` give the witnesses / refuse-only times handed in with each poll.
+   */
+  function verdict(polls, { skewS = 0, witness = () => [], date = () => [] } = {}) {
     let mono = 50_000;
     const tracker = createHeadLiveness({ monoMs: () => mono });
     let out = null;
     const first = polls[0][0];
-    polls.forEach(([before, number, ageS], i) => {
+    for (const [before, number, ageS] of polls) {
       mono = 50_000 + (first - before) * 1_000;
       const trueNowS = TRUE_S - BigInt(before);
       out = code(() => tracker.admit({ number: BigInt(number), timestampS: trueNowS - BigInt(ageS) }, {
-        pcNowMs: Number((trueNowS + BigInt(skewS)) * 1_000n), maxAgeMs: 30_000n, trusted: i === polls.length - 1 ? trustedAtLast : [],
+        pcNowMs: Number((trueNowS + BigInt(skewS)) * 1_000n), maxAgeMs: 30_000n, witnesses: witness(trueNowS), refuseOnly: date(trueNowS),
       }));
-    });
+    }
     return out;
   }
   const FRESH = [[12, 99, 12], [0, 100, 12]]; // block 100 is 12 s old, and it followed block 99 in step
   const FROZEN_72 = [[60, 100, 12], [0, 100, 72]]; // the RPC stopped: the same block, now 72 s old
   const FIRST_SIGHT_72 = [[0, 100, 72]]; // a 72 s old head on a client we have never read before
-  const LAGGING_72 = [[12, 99, 72], [0, 100, 72]]; // an RPC that is steadily 72 s behind (blocks keep arriving)
-  const hermes = (ageS, heldMs = 200n) => [{ timeS: TRUE_S - BigInt(ageS), heldMs }];
+  const LAGGING_72 = [[12, 99, 72], [0, 100, 72]]; // an RPC steadily 72 s behind (blocks keep arriving in step)
+  const hermes = (ageS = 1, heldMs = 200n) => (trueNowS) => [{ timeS: trueNowS - BigInt(ageS), heldMs }];
+  const dateHdr = (offsetS) => (trueNowS) => [{ timeS: trueNowS + BigInt(offsetS), heldMs: 0n }];
 
-  it("+/-60 s host skew, fresh head: only the correct clock yields a verdict of live", () => {
-    assert.equal(verdict(FRESH), "HEAD_ADVANCED");
-    assert.equal(verdict(FRESH, { skewS: 60 }), "STALE_HEAD", "PC 60 s fast: the head looks 72 s old; refuse");
-    assert.equal(verdict(FRESH, { skewS: -60 }), "HEAD_AHEAD_OF_CLOCK", "PC 60 s slow: the head looks 48 s in the future; refuse");
+  it("round 3 (reviewer leads b, c): a newer block on the same client (HEAD_ADVANCED) admits nothing, at any skew", () => {
+    assert.equal(verdict(FRESH), "HEAD_LIVENESS_UNPROVEN", "9c036427: HEAD_ADVANCED");
+    assert.equal(verdict(LAGGING_72, { skewS: -60 }), "HEAD_LIVENESS_UNPROVEN", "9c036427: HEAD_ADVANCED on a 72 s old head (daemon cycle 2, no Date)");
+    assert.equal(verdict([[1, 99, 72], [0, 100, 72]], { skewS: -60 }), "HEAD_LIVENESS_UNPROVEN", "shared RPC, one block advance mid-tick (--once)");
+    assert.equal(verdict(LAGGING_72), "STALE_HEAD", "the PC window still refuses it with a correct clock");
   });
 
-  it("+/-60 s host skew, 72 s old head: refused at every skew (reviewer case: -60 s made it look 12 s old and it passed)", () => {
+  it("round 3 (reviewer lead a): the RPC's own Date header is refuse-only; matching, accurate or absent, it never admits", () => {
+    assert.equal(verdict(FIRST_SIGHT_72, { skewS: -60, date: dateHdr(-72) }), "HEAD_LIVENESS_UNPROVEN", "9c036427: TRUSTED_TIME (the endpoint vouched for its own stale head)");
+    assert.equal(verdict(FIRST_SIGHT_72, { skewS: -60, date: dateHdr(0) }), "STALE_HEAD", "an accurate Date header still exposes the lag");
+    assert.equal(verdict(FIRST_SIGHT_72, { skewS: -60 }), "HEAD_LIVENESS_UNPROVEN");
+    assert.equal(verdict([[0, 100, 2]], { date: dateHdr(0) }), "HEAD_LIVENESS_UNPROVEN", "a healthy head with an accurate Date header: still no proof");
+    assert.equal(verdict([[0, 100, 2]], { date: dateHdr(0), witness: hermes(1) }), "INDEPENDENT_WITNESS");
+    assert.equal(verdict([[0, 100, 2]], { date: dateHdr(40), witness: hermes(1) }), "STALE_HEAD", "a Date header 40 s ahead can only add a refusal");
+  });
+
+  it("an independent witness admits a live head; it never overrides a refusal", () => {
+    assert.equal(verdict([[0, 100, 2]], { witness: hermes(1) }), "INDEPENDENT_WITNESS", "first read of a client");
+    assert.equal(verdict(FRESH, { witness: hermes(1) }), "INDEPENDENT_WITNESS");
+    assert.equal(verdict(FRESH, { skewS: 60, witness: hermes(1) }), "STALE_HEAD", "PC 60 s fast: the head looks 72 s old");
+    assert.equal(verdict(FRESH, { skewS: -60, witness: hermes(1) }), "HEAD_AHEAD_OF_CLOCK", "PC 60 s slow: the head looks 48 s in the future");
     for (const skewS of [0, 60, -60]) {
-      assert.equal(verdict(FROZEN_72, { skewS }), "STALE_HEAD", `frozen head, skew ${skewS}`);
-      assert.notEqual(verdict(FIRST_SIGHT_72, { skewS }), "HEAD_ADVANCED", `first sight, skew ${skewS}`);
+      assert.equal(verdict(LAGGING_72, { skewS, witness: hermes(1) }), "STALE_HEAD", `lagging, skew ${skewS}`);
+      assert.equal(verdict(FIRST_SIGHT_72, { skewS, witness: hermes(1) }), "STALE_HEAD", `first sight, skew ${skewS}`);
+      assert.equal(verdict(FROZEN_72, { skewS, witness: hermes(1) }), "STALE_HEAD", `frozen, skew ${skewS}`);
     }
-    assert.equal(verdict(FIRST_SIGHT_72, { skewS: -60 }), "HEAD_LIVENESS_UNPROVEN", "the PC clock says 12 s old; the PC clock alone admits nothing");
-    assert.equal(verdict(FIRST_SIGHT_72), "STALE_HEAD");
-    // the frozen head is refused by the monotonic bound alone: its message does not come from the PC window
-    let mono = 0;
-    const tracker = createHeadLiveness({ monoMs: () => mono });
-    const head = { number: 100n, timestampS: TRUE_S - 72n };
-    assert.throws(() => tracker.admit(head, { pcNowMs: Number((TRUE_S - 120n) * 1_000n), maxAgeMs: 30_000n }), /HEAD_AHEAD_OF_CLOCK/, "60 s earlier the slow PC clock saw this (then fresh) head as 48 s in the future");
-    mono = 60_000;
-    assert.throws(() => tracker.admit(head, { pcNowMs: Number((TRUE_S - 60n) * 1_000n), maxAgeMs: 30_000n }), /STALE_HEAD: block 100 is at least 60000 ms old by the monotonic clock/);
+    assert.equal(verdict([[0, 100, 12]], { witness: hermes(120) }), "HEAD_LIVENESS_UNPROVEN", "a publish time 108 s behind the block is not evidence for it");
+    assert.equal(verdict([[0, 100, 2]], { witness: hermes(1, 31_000n) }), "HEAD_LIVENESS_UNPROVEN", "a witness held longer than the head bound is ignored");
+    for (const junk of [[{ timeS: 1_800_000_000, heldMs: 0n }], [{ timeS: TRUE_S, heldMs: -1n }], [{}], [null]]) {
+      assert.equal(verdict([[0, 100, 12]], { witness: () => junk }), "HEAD_LIVENESS_UNPROVEN");
+    }
+    // the boundary is the publisher's clock: 30 s behind it is live, 31 s is not (a 4 s slow PC passes both)
+    assert.equal(verdict([[0, 100, 30]], { skewS: -4, witness: hermes(0, 0n) }), "INDEPENDENT_WITNESS");
+    assert.equal(verdict([[0, 100, 31]], { skewS: -4, witness: hermes(0, 0n) }), "STALE_HEAD");
   });
 
-  it("a trusted publisher time (Hermes publish_time) exposes a lagging head the skewed PC clock hides, and admits a fresh one at first sight", () => {
-    assert.equal(verdict(LAGGING_72, { skewS: -60, trustedAtLast: hermes(1) }), "STALE_HEAD");
-    assert.equal(verdict(FIRST_SIGHT_72, { skewS: -60, trustedAtLast: hermes(1) }), "STALE_HEAD");
-    assert.equal(verdict([[0, 100, 12]], { trustedAtLast: hermes(1) }), "TRUSTED_TIME");
-    assert.equal(verdict([[0, 100, 12]], { skewS: 60, trustedAtLast: hermes(1) }), "STALE_HEAD", "trusted time never overrides a PC-clock refusal");
-    assert.equal(verdict([[0, 100, 12]], { trustedAtLast: hermes(120) }), "HEAD_LIVENESS_UNPROVEN", "a publish time 108 s behind the block is not evidence for it");
-    for (const junk of [[{ timeS: 1_800_000_000, heldMs: 0n }], [{ timeS: TRUE_S, heldMs: -1n }], [{}], [null]]) assert.equal(verdict([[0, 100, 12]], { trustedAtLast: junk }), "HEAD_LIVENESS_UNPROVEN");
-  });
-
-  it("known limit, stated in the rule: a steadily lagging RPC, an equally slow PC clock and no trusted time are indistinguishable from health", () => {
-    assert.equal(verdict(LAGGING_72, { skewS: -60 }), "HEAD_ADVANCED");
-    assert.equal(verdict(LAGGING_72), "STALE_HEAD", "with a correct PC clock the same lag is refused");
-  });
-
-  it("regression, catch-up and stall on one client", () => {
-    // a block older than the newest seen (scanners share a client; load-balanced endpoints answer a block apart) is
-    // not an error while it is inside the bound; far behind, it is stale; a NEWER number dated EARLIER is another fork
-    assert.equal(verdict([[4, 100, 2], [2, 101, 2], [0, 100, 6]]), "HEAD_ADVANCED");
-    assert.equal(verdict([[62, 100, 2], [60, 101, 2], [0, 100, 64]]), "STALE_HEAD");
-    assert.equal(verdict([[12, 100, 12], [0, 101, 40]]), "HEAD_REGRESSED");
-    // block time jumps 300 s past the monotonic clock (node catching up): not proof of liveness until the next in-step block
-    assert.equal(verdict([[24, 99, 312], [12, 100, 12]]), "HEAD_LIVENESS_UNPROVEN");
-    assert.equal(verdict([[24, 99, 312], [12, 100, 12], [0, 101, 12]]), "HEAD_ADVANCED");
-    assert.equal(verdict([[40, 99, 12], [28, 100, 12], [0, 100, 40]]), "STALE_HEAD", "a head that stops advancing ages on the monotonic clock");
-    assert.equal(verdict([[30, 99, 12], [18, 100, 12], [0, 100, 30]]), "HEAD_ADVANCED", "same head re-read inside the bound stays live");
+  it("regression, catch-up and stall on one client (with a live witness in hand)", () => {
+    const w = { witness: hermes(1) };
+    assert.equal(verdict([[4, 100, 2], [2, 101, 2], [0, 100, 6]], w), "INDEPENDENT_WITNESS", "an older block than the newest seen, inside the bound");
+    assert.equal(verdict([[62, 100, 2], [60, 101, 2], [0, 100, 64]], w), "STALE_HEAD");
+    assert.equal(verdict([[12, 100, 12], [0, 101, 40]], w), "HEAD_REGRESSED");
+    assert.equal(verdict([[40, 99, 12], [28, 100, 12], [0, 100, 40]], w), "STALE_HEAD", "a head that stops advancing ages on the monotonic clock");
     assert.throws(() => createHeadLiveness().admit({ number: 1, timestampS: NOW_S }, { pcNowMs: NOW_MS, maxAgeMs: 30_000n }), /INVALID_HEAD/);
   });
 
-  it("the monotonic bound looks back 10 minutes: clock drift never adds up to a refusal, a frozen head stays refused for as long as it is frozen", () => {
+  it("the monotonic floor (refuse-only) looks back 10 minutes: drift never adds up to a refusal, a frozen head stays refused", () => {
     // a healthy chain (12 s blocks, each seen when 2 s old) on a host whose monotonic clock runs 200 ppm fast: after
     // 20,000 blocks the drift is 48 s of accumulated error, more than the 30 s bound
     let mono = 0;
     let trueS = NOW_S;
     const tracker = createHeadLiveness({ monoMs: () => mono });
-    const admit = (number, blockS) => tracker.admit({ number, timestampS: blockS }, { pcNowMs: Number(trueS * 1_000n), maxAgeMs: 30_000n });
-    assert.throws(() => admit(1n, trueS - 2n), /HEAD_LIVENESS_UNPROVEN/);
+    const admit = (number, blockS) => tracker.admit({ number, timestampS: blockS }, { pcNowMs: Number(trueS * 1_000n), maxAgeMs: 30_000n, witnesses: [{ timeS: trueS - 1n, heldMs: 100n }] });
     let worst = 0n;
-    for (let n = 2n; n <= 20_000n; n++) {
+    for (let n = 1n; n <= 20_000n; n++) {
       trueS += 12n;
       mono += 12_000 * 1.0002;
       const v = admit(n, trueS - 2n);
       if (v.ageFloorMs > worst) worst = v.ageFloorMs;
     }
-    assert.ok(worst < 1_000n, `the age floor of a live head stays near zero (worst ${worst} ms)`);
+    assert.ok(worst < 2_000n, `the age floor of a live head stays near zero (worst ${worst} ms)`);
     assert.equal(RS.HEAD_ANCHOR_WINDOW_MS, 600_000n);
-    // now the RPC freezes on its last block: refused 40 s later, and still refused an hour later (window long gone)
     const frozenAt = trueS - 2n;
     for (const laterS of [40n, 3_600n]) {
       trueS += laterS;
@@ -496,94 +497,45 @@ describe("round 2 P1: the PC clock can refuse a head, it can never be what admit
     }
   });
 
-  it("all three scanners, two cycles each: +/-60 s skew with a fresh and with a 72 s old head", () => withTmp(async ({ file }) => {
-    /** cycle 1 at true time T-60 (head h1), cycle 2 at T (head h2); the PC clock is off by skewS in both. */
-    async function twoCycles(label, [n1, age1], [n2, age2], skewS) {
-      const pc = (trueS) => Number((trueS + BigInt(skewS)) * 1_000n);
-      const out = [];
-      for (const kind of ["oracle_lag", "rebase_arb", "pendle_arb"]) {
-        let mono = 0;
-        const headLiveness = createHeadLiveness({ monoMs: () => mono });
-        const t1 = TRUE_S - 60n;
-        const handlers = (headTsS) => (kind === "oracle_lag" ? lagHandlers(headTsS) : kind === "rebase_arb" ? rebaseHandlers : pendleHandlers(headTsS));
-        const rpc = mockRpc({ headNumber: BigInt(n1), headTsS: t1 - BigInt(age1), handlers: (t, sel) => handlers(rpc.head.tsS)(t, sel) });
-        const run = (nowMs) => (kind === "oracle_lag"
-          ? scanOracleLag({ cfg: oracleLagConfigFromEnv({ ORACLE_LAG_FEEDS_FILE: file(`f-${label}.json`, [feedRow()]), ORACLE_LAG_REF_QUOTES_FILE: file(`r-${label}.json`, { generatedAtMs: nowMs - 200, mids: { ETH: "3232" } }) }), rpc, nowMs, headLiveness })
-          : kind === "rebase_arb"
-            ? scanRebaseArb({ cfg: rebaseArbConfigFromEnv({ REBASE_ARB_VAULTS_FILE: file(`v-${label}.json`, [vaultRow()]) }), rpc, nowMs, rateHistory: new Map(), headLiveness })
-            : scanPendleArb({ cfg: pendleArbConfigFromEnv({ PENDLE_ARB_MARKETS_FILE: file(`m-${label}.json`, [marketRow()]) }), rpc, nowMs, headLiveness }));
-        const first = await run(pc(t1));
-        assert.equal(first.plans.length, 0, `${label} ${kind}: the first read of a client never yields a plan`);
-        mono = 60_000;
-        rpc.head = { number: BigInt(n2), tsS: TRUE_S - BigInt(age2) };
-        const second = await run(pc(TRUE_S));
-        out.push([second.status, second.error ?? null, second.plans.length]);
-      }
-      return out;
+  it("scanners: with no witness every scanner refuses HEAD_LIVENESS_UNPROVEN, first read or later, whatever the skew", () => withTmp(async ({ file }) => {
+    for (const [headAgeS, skewS] of [[2, 0], [72, -60], [72, 0]]) {
+      const headTsS = NOW_S - BigInt(headAgeS);
+      const nowMs = NOW_MS + skewS * 1_000;
+      let mono = 0;
+      const tracker = () => createHeadLiveness({ monoMs: () => mono });
+      const rpc = (handlers) => mockRpc({ headTsS, handlers });
+      const lagT = tracker(), rebT = tracker(), penT = tracker();
+      const lag = rpc(lagHandlers(headTsS)), reb = rpc(rebaseHandlers), pen = rpc(pendleHandlers(headTsS));
+      const once = () => Promise.all([
+        scanOracleLag({ cfg: oracleLagConfigFromEnv({ ORACLE_LAG_FEEDS_FILE: file("feeds.json", [feedRow()]), ORACLE_LAG_REF_QUOTES_FILE: file("refs.json", { generatedAtMs: nowMs - 200, mids: { ETH: "3232" } }) }), rpc: lag, nowMs, headLiveness: lagT }),
+        scanRebaseArb({ cfg: rebaseArbConfigFromEnv({ REBASE_ARB_VAULTS_FILE: file("vaults.json", [vaultRow()]) }), rpc: reb, nowMs, rateHistory: new Map(), headLiveness: rebT }),
+        scanPendleArb({ cfg: pendleArbConfigFromEnv({ PENDLE_ARB_MARKETS_FILE: file("markets.json", [marketRow()]) }), rpc: pen, nowMs, headLiveness: penT }),
+      ]);
+      await once();
+      mono += 12_000;
+      for (const r of [lag, reb, pen]) r.head = { number: 101n, tsS: headTsS + 12n };
+      const expect = headAgeS === 72 && skewS === 0 ? "STALE_HEAD" : "HEAD_LIVENESS_UNPROVEN";
+      for (const scan of await once()) assert.deepEqual([scan.status, scan.error, scan.plans.length], ["ERROR", expect, 0], `${scan.scanner} age ${headAgeS} skew ${skewS}`);
     }
-    const all = (row) => [row, row, row];
-    // fresh: block 105 (12 s old) follows block 100 (12 s old) exactly 60 s later
-    assert.deepEqual(await twoCycles("fresh", [100, 12], [105, 12], 0), all(["OK", null, 1]));
-    assert.deepEqual(await twoCycles("fresh+60", [100, 12], [105, 12], 60), all(["ERROR", "STALE_HEAD", 0]));
-    assert.deepEqual(await twoCycles("fresh-60", [100, 12], [105, 12], -60), all(["ERROR", "HEAD_AHEAD_OF_CLOCK", 0]));
-    // 72 s old: the RPC froze on block 100
-    assert.deepEqual(await twoCycles("old", [100, 12], [100, 72], 0), all(["ERROR", "STALE_HEAD", 0]));
-    assert.deepEqual(await twoCycles("old+60", [100, 12], [100, 72], 60), all(["ERROR", "STALE_HEAD", 0]));
-    assert.deepEqual(await twoCycles("old-60", [100, 12], [100, 72], -60), all(["ERROR", "STALE_HEAD", 0]), "ff6e9643: OK with one plan per scanner");
   }));
 
-  it("reviewer case, single scan: a 72 s old head with the host 60 s slow yields no plan in any scanner", () => withTmp(async ({ file }) => {
-    const headTsS = NOW_S - 72n;
-    const nowMs = NOW_MS - 60_000;
-    const scans = await Promise.all([
-      scanOracleLag({ cfg: oracleLagConfigFromEnv({ ORACLE_LAG_FEEDS_FILE: file("feeds.json", [feedRow()]), ORACLE_LAG_REF_QUOTES_FILE: file("refs.json", { generatedAtMs: nowMs - 200, mids: { ETH: "3232" } }) }), rpc: mockRpc({ headTsS, handlers: lagHandlers(headTsS) }), nowMs }),
-      scanRebaseArb({ cfg: rebaseArbConfigFromEnv({ REBASE_ARB_VAULTS_FILE: file("vaults.json", [vaultRow()]) }), rpc: mockRpc({ headTsS, handlers: rebaseHandlers }), nowMs, rateHistory: new Map() }),
-      scanPendleArb({ cfg: pendleArbConfigFromEnv({ PENDLE_ARB_MARKETS_FILE: file("markets.json", [marketRow()]) }), rpc: mockRpc({ headTsS, handlers: pendleHandlers(headTsS) }), nowMs }),
-    ]);
-    for (const scan of scans) assert.deepEqual([scan.status, scan.error, scan.plans.length], ["ERROR", "HEAD_LIVENESS_UNPROVEN", 0], scan.scanner);
-  }));
+  it("round 3: makeRpc's Date header is per response; a later answer without one clears it, junk is null", async () => {
+    let date = new Date(Number(NOW_S) * 1_000).toUTCString();
+    const rpc = RS.makeRpc("https://rpc.example.invalid", {
+      retries: 0,
+      fetchImpl: async (_u, init) => ({ ok: true, status: 200, headers: { get: (k) => (k.toLowerCase() === "date" ? date : null) }, text: async () => JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(init.body).id, result: "0x1" }) }),
+    });
+    await rpc.call("eth_chainId", []);
+    assert.equal(rpc.serverTime().timeS, NOW_S);
+    date = null;
+    await rpc.call("eth_chainId", []);
+    assert.equal(rpc.serverTime(), null, "9c036427: the earlier header was carried forward");
+    date = "not a date";
+    await rpc.call("eth_chainId", []);
+    assert.equal(rpc.serverTime(), null);
+  });
 
-  it("a fresh Hermes frame in hand is trusted time for every scanner: it exposes a lagging head under a slow PC clock and admits a live head at first sight", () => withTmp(async ({ file }) => {
-    class Ws {
-      constructor() { Ws.last = this; this.h = {}; }
-      addEventListener(type, fn) { this.h[type] = fn; }
-      send() {}
-      close() {}
-    }
-    const id = "ff".repeat(32);
-    const hermes = (pcNowMs, publishTimeS) => {
-      const stream = createLiveRefPriceStreamAdapter({ url: "wss://hermes.example.invalid/ws", protocol: "pyth_hermes", priceIdToSymbol: { [id]: "ETH" }, WebSocketImpl: Ws, nowMs: () => pcNowMs, env: {} });
-      Ws.last.h.open();
-      Ws.last.h.message({ data: JSON.stringify({ type: "price_update", price_feed: { id, price: { price: "323200000000", conf: "100000000", expo: -8, publish_time: Number(publishTimeS) } } }) });
-      return stream;
-    };
-    // host 60 s slow, RPC steadily 72 s behind (blocks keep arriving): the PC clock says 12 s, the publisher says 71 s
-    const slowPc = NOW_MS - 60_000;
-    const lagTs = NOW_S - 72n;
-    const stream = hermes(slowPc, NOW_S - 1n);
-    assert.deepEqual(stream.trustedTimes({ nowMs: slowPc }), [{ timeS: NOW_S - 1n, heldMs: 0n }], "held-time is an interval on one clock: the skew does not hide the frame");
-    assert.deepEqual(Object.keys(stream.getFreshMids({ nowMs: slowPc }).mids), [], "as a PRICE the frame is refused on this PC (it looks 59 s in the future)");
-    const rebase = (trustedTimes) => scanRebaseArb({ cfg: rebaseArbConfigFromEnv({ REBASE_ARB_VAULTS_FILE: file("vaults.json", [vaultRow()]) }), rpc: mockRpc({ headTsS: lagTs, handlers: rebaseHandlers }), nowMs: slowPc, rateHistory: new Map(), headLiveness: warm({ timestampS: lagTs }), trustedTimes });
-    const pendle = (trustedTimes) => scanPendleArb({ cfg: pendleArbConfigFromEnv({ PENDLE_ARB_MARKETS_FILE: file("markets.json", [marketRow()]) }), rpc: mockRpc({ headTsS: lagTs, handlers: pendleHandlers(lagTs) }), nowMs: slowPc, headLiveness: warm({ timestampS: lagTs }), trustedTimes });
-    for (const scan of [await rebase(stream.trustedTimes({ nowMs: slowPc })), await pendle(stream.trustedTimes({ nowMs: slowPc }))]) {
-      assert.deepEqual([scan.status, scan.error, scan.plans.length], ["ERROR", "STALE_HEAD", 0], scan.scanner);
-      assert.match(scan.summary.detail, /at least 71000 ms old against a trusted time in hand/);
-    }
-    assert.equal((await rebase([])).plans.length, 1, "without trusted time this is the stated limit of rule 4a");
-    stream.close();
-    // correct PC clock, first read of a client: the frame both prices the feed and proves the head live
-    const live = hermes(NOW_MS, NOW_S - 1n);
-    const cfg = oracleLagConfigFromEnv({ ORACLE_LAG_FEEDS_FILE: file("feeds.json", [feedRow()]) });
-    const first = await scanOracleLag({ cfg, rpc: mockRpc({ headTsS: NOW_S - 12n, handlers: lagHandlers(NOW_S - 12n) }), refStream: live, nowMs: NOW_MS });
-    assert.deepEqual([first.status, first.plans.length, first.summary.headEvidence], ["OK", 1, "TRUSTED_TIME"]);
-    // the same frame against a head 40 s behind it: refused by the publisher's clock although no block was seen before
-    const behind = await scanOracleLag({ cfg, rpc: mockRpc({ headTsS: NOW_S - 41n, handlers: lagHandlers(NOW_S - 41n) }), refStream: live, nowMs: NOW_MS });
-    assert.deepEqual([behind.status, behind.error, behind.plans.length], ["ERROR", "STALE_HEAD", 0]);
-    live.close();
-  }));
-
-  it("the RPC endpoint's own HTTP Date header is trusted time: a steadily lagging node behind it is refused under a slow PC clock, a live one is admitted at first read", () => withTmp(async ({ file }) => {
-    /** A real makeFailoverRpc client over a fetch stub that serves `node` (a mockRpc) with a `Date` header of `trueNowS`. */
+  it("round 3: readAtLiveHead hands the Date header in as refuse-only: it exposes a lagging node, it never admits a live one", () => withTmp(async ({ file }) => {
     const httpRpc = (node, trueNowS) => RS.makeFailoverRpc(["https://rpc.example.invalid"], {
       expectChainId: 1, retries: 0,
       fetchImpl: async (_url, init) => {
@@ -592,32 +544,28 @@ describe("round 2 P1: the PC clock can refuse a head, it can never be what admit
         return {
           ok: true, status: 200,
           headers: { get: (k) => (trueNowS !== null && k.toLowerCase() === "date" ? new Date(Number(trueNowS) * 1_000).toUTCString() : null) },
-          text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result }, (_, v) => (typeof v === "bigint" ? `0x${v.toString(16)}` : v)),
+          text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result }),
         };
       },
     });
     const cfg = rebaseArbConfigFromEnv({ REBASE_ARB_VAULTS_FILE: file("vaults.json", [vaultRow()]) });
-    const scan = (rpc, nowMs, headLiveness) => scanRebaseArb({ cfg, rpc, nowMs, rateHistory: new Map(), ...(headLiveness ? { headLiveness } : {}) });
+    const scan = (rpc, nowMs, extra = {}) => scanRebaseArb({ cfg, rpc, nowMs, rateHistory: new Map(), ...extra });
     const view = (s) => [s.status, s.error ?? null, s.plans.length];
-    const lagTs = NOW_S - 72n; // the node is 72 s behind; blocks keep arriving in step (warm), the PC clock is 60 s slow
+    const lagging = () => mockRpc({ probe: true, headTsS: NOW_S - 72n, handlers: rebaseHandlers });
+    const fresh = () => mockRpc({ probe: true, headTsS: NOW_S - 2n, handlers: rebaseHandlers });
     const slowPc = NOW_MS - 60_000;
-    const lagging = () => mockRpc({ probe: true, headTsS: lagTs, handlers: rebaseHandlers });
-    const withDate = await scan(httpRpc(lagging(), NOW_S), slowPc, warm({ timestampS: lagTs }));
-    assert.deepEqual(view(withDate), ["ERROR", "STALE_HEAD", 0]);
-    assert.match(withDate.summary.detail, /at least 72\d\d\d ms old against a trusted time in hand/);
-    assert.deepEqual(view(await scan(httpRpc(lagging(), null), slowPc, warm({ timestampS: lagTs }))), ["OK", null, 1], "no Date header and no other trusted time: the stated limit");
-    // a live node, correct PC clock, the very first read of this client: the Date header is the proof of liveness
-    const fresh = () => mockRpc({ probe: true, headTsS: NOW_S - 12n, handlers: rebaseHandlers });
-    const first = await scan(httpRpc(fresh(), NOW_S), NOW_MS);
-    assert.deepEqual([...view(first), first.summary.headEvidence], ["OK", null, 1, "TRUSTED_TIME"]);
-    assert.deepEqual(view(await scan(httpRpc(fresh(), null), NOW_MS)), ["ERROR", "HEAD_LIVENESS_UNPROVEN", 0], "without it the first read admits nothing");
-    assert.deepEqual(view(await scan(httpRpc(fresh(), NOW_S), NOW_MS + 60_000)), ["ERROR", "STALE_HEAD", 0], "a Date header never overrides a PC-clock refusal");
-    // junk Date headers are ignored, never trusted
-    const junk = RS.makeRpc("https://rpc.example.invalid", { retries: 0, fetchImpl: async (_u, init) => ({ ok: true, status: 200, headers: { get: () => "not a date" }, text: async () => JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(init.body).id, result: "0x1" }) }) });
-    await junk.call("eth_chainId", []);
-    assert.equal(junk.serverTime(), null);
+    const exposed = await scan(httpRpc(lagging(), NOW_S), slowPc);
+    assert.deepEqual(view(exposed), ["ERROR", "STALE_HEAD", 0]);
+    assert.match(exposed.summary.detail, /against a publisher or endpoint time in hand/);
+    assert.deepEqual(view(await scan(httpRpc(lagging(), NOW_S - 72n), slowPc)), ["ERROR", "HEAD_LIVENESS_UNPROVEN", 0], "9c036427: OK, 1 plan (TRUSTED_TIME)");
+    assert.deepEqual(view(await scan(httpRpc(fresh(), NOW_S), NOW_MS)), ["ERROR", "HEAD_LIVENESS_UNPROVEN", 0], "9c036427: OK, 1 plan (TRUSTED_TIME)");
+    const witnessed = await scan(httpRpc(fresh(), NOW_S), NOW_MS, { trustedTimes: [{ timeS: NOW_S - 1n, heldMs: 100n }] });
+    assert.deepEqual([...view(witnessed), witnessed.summary.headEvidence], ["OK", null, 1, "INDEPENDENT_WITNESS"]);
   }));
 
+});
+
+describe("round 2 P1: the evidence path ages oracles against block time, never the PC clock", () => {
   it("oracle ages in the evidence path are block time only: a +/-60 s PC clock changes nothing, and a wall clock is refused", () => {
     const cl = (updatedAt) => ({ answer: 320_000_000_000n, decimals: 8, roundId: 100n, answeredInRound: 100n, updatedAt });
     const py = (publishTime) => ({ price: 317_440_000_000n, conf: 150_000_000n, expo: -8, publishTime });
@@ -830,7 +778,7 @@ describe("P1: Hermes freshness is the publisher's publish_time, not our receipt 
       const stream = open();
       FakeWs.last.h.message(frame({ publish_time: publishTimeS }));
       const cached = Boolean(fresh(stream).ETH);
-      const scan = await scanOracleLag({ cfg, rpc: mockRpc({ headTsS, handlers: lagHandlers(headTsS) }), refStream: stream, nowMs: NOW_MS, clockMs: () => NOW_MS, headLiveness: warm({ timestampS: headTsS }) });
+      const scan = await scanOracleLag({ cfg, rpc: mockRpc({ headTsS, handlers: lagHandlers(headTsS) }), refStream: stream, nowMs: NOW_MS, clockMs: () => NOW_MS, headLiveness: warm() });
       stream.close();
       return [cached, scan.status, scan.plans.length];
     };
@@ -844,8 +792,10 @@ describe("P1: Hermes freshness is the publisher's publish_time, not our receipt 
     const stream = open();
     FakeWs.last.h.message(frame({ publish_time: Number(NOW_S) - 16 }));
     assert.equal(fresh(stream).ETH.publishTimeS, NOW_S - 16n, "16 s: inside maxAgeMs plus the 1 s publish_time resolution");
+    // round 3: a 17 s old frame is rejected AT PARSE (counted, never cached); the 16 s quote stays until it ages out
     FakeWs.last.h.message(frame({ publish_time: Number(NOW_S) - 17 }));
-    assert.deepEqual(Object.keys(fresh(stream)), []);
+    assert.deepEqual([fresh(stream).ETH.publishTimeS, stream.stats().rejectedPublishTime], [NOW_S - 16n, 1]);
+    assert.deepEqual(Object.keys(stream.getFreshMids({ nowMs: NOW_MS + 1_000, maxAgeMs: 15_000n }).mids), [], "one second later the held quote is 17 s old");
     stream.close();
   });
 

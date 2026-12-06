@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { warmedHeadLiveness } from "./head_liveness_harness.mjs";
+import { witnessedHeadLiveness } from "./head_liveness_harness.mjs";
 import {
   SCHEMA_VERSION,
   BROADCAST_CAPABLE,
@@ -830,7 +830,7 @@ test("live read-only scanners execute Multicall3 aggregate3 over mock RPC and tr
       text: async () => JSON.stringify({ ETH: "3175.00" }),
     });
     // the previous block was seen one interval earlier: block 100 is an in-step advance (head liveness proven)
-    const headLiveness = warmedHeadLiveness({ number: 100n, timestampS: FIXED_NOW_S, pcNowMs: FIXED_NOW_MS });
+    const headLiveness = witnessedHeadLiveness();
     const olScan = await scanOracleLag({
       headLiveness,
       cfg: {
@@ -1185,7 +1185,7 @@ test("PR #8: scanOracleLag merges WS stream with allMids fallback, runs concurre
       maxStaleGraceS: 60n,
     };
 
-    const headLiveness = warmedHeadLiveness({ number: 100n, timestampS: FIXED_NOW_S, pcNowMs: FIXED_NOW_MS });
+    const headLiveness = witnessedHeadLiveness();
     const s1 = await scanOracleLag({ cfg, rpc: mockRpc, refStream: fakeWsStream, decimalsCache, fetchImpl: mockFetch, nowMs: FIXED_NOW_MS, clockMs: () => FIXED_NOW_MS + 7, headLiveness });
     assert.equal(s1.status, "OK");
     // W62 B16 (B6): the same on-chain reads come back as sealed O3-field rows (chain-clock age, no CEX/mid fill leg).
@@ -1272,7 +1272,7 @@ test("PR #8: continuous runner wakes immediately on live WS allMids price push a
       },
     };
 
-    const runnerLiveness = warmedHeadLiveness({ number: 0x65n, timestampS: FIXED_NOW_S, pcNowMs: FIXED_NOW_MS });
+    const runnerLiveness = witnessedHeadLiveness();
     const t0 = Date.now();
     const runPromise = main(["--poll-ms", "60000", "--state-dir", dir], {
       env: {

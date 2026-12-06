@@ -1,15 +1,17 @@
-// Test-only helper (not a test file): a head-liveness tracker that has already seen the previous block one block
-// interval earlier on its own fake monotonic clock, so the head a test serves next is an in-step ADVANCE.
+// Test-only helper (not a test file): a REAL head-liveness tracker fed, on every read, with one independent-publisher
+// witness, as a live Pyth Hermes stream hands it over: a publish time equal to the PC time of that read (the tests that
+// use this run on a correct PC clock), received just now. Since round 3 that witness is the only way a head is admitted;
+// tests that are not about head liveness use this so a healthy head passes. `advanceMono(ms)` moves the monotonic clock.
 import { createHeadLiveness } from "../../rpc_safety.mjs";
 
-export function warmedHeadLiveness({ number, timestampS, pcNowMs, stepS = 12n }) {
+export function witnessedHeadLiveness() {
   let mono = 1_000;
   const tracker = createHeadLiveness({ monoMs: () => mono });
-  try {
-    tracker.admit({ number: number - 1n, timestampS: timestampS - stepS }, { pcNowMs: pcNowMs - Number(stepS) * 1_000, maxAgeMs: 30_000n });
-  } catch (e) {
-    if (e.code !== "HEAD_LIVENESS_UNPROVEN") throw e;
-  }
-  mono += Number(stepS) * 1_000;
-  return Object.assign(tracker, { advanceMono: (ms) => { mono += ms; } });
+  return {
+    admit: (head, o) => tracker.admit(head, {
+      ...o,
+      witnesses: [...(o.witnesses ?? []), { timeS: BigInt(Math.floor(Number(o.pcNowMs) / 1_000)), heldMs: 0n }],
+    }),
+    advanceMono: (ms) => { mono += ms; },
+  };
 }

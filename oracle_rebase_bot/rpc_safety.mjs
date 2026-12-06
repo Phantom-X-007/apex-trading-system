@@ -672,18 +672,21 @@ export function makeRpc(url, { fetchImpl = globalThis.fetch, timeoutMs = 8000, r
   if (typeof fetchImpl !== "function") throw new SafetyError("RPC_NO_FETCH", "no fetch implementation");
   const redacted = redactUrl(url);
   let nextId = 1;
-  // The endpoint's own HTTP `Date` header of its latest answer: a clock that is neither this PC's nor the node's
-  // chain state. Head liveness uses it as trusted time (createHeadLiveness rule 4b). Absent or unparseable -> null.
+  // The endpoint's own HTTP `Date` header, captured PER RESPONSE: the latest answer's header, or null when that answer
+  // carried none (an earlier header is never carried forward). The endpoint vouches for itself here, so head liveness
+  // uses it REFUSE-ONLY: it may raise the "now" anchor (exposing a head older than the endpoint's own clock), it can
+  // never admit a head (createHeadLiveness).
   let serverTime = null;
   const noteServerTime = (res) => {
     const ms = Date.parse(String(res?.headers?.get?.("date") ?? ""));
-    if (Number.isFinite(ms) && ms > 1_000_000_000_000) serverTime = { timeS: BigInt(Math.floor(ms / 1_000)), monoMs: performance.now() };
+    serverTime = Number.isFinite(ms) && ms > 1_000_000_000_000 ? { timeS: BigInt(Math.floor(ms / 1_000)), monoMs: performance.now() } : null;
   };
 
   async function post(body) {
     let last;
     for (let attempt = 0; attempt <= retries; attempt++) {
       try {
+        serverTime = null; // a failed attempt leaves no header behind
         const res = await fetchImpl(url, {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -992,45 +995,56 @@ export function assertHeadLive(head, nowMs, maxAgeMs) {
 }
 
 /**
- * Head liveness for one RPC client. THE RULE (a head is admitted only when every line holds):
- *   1. Sanity: a NEWER block number never carries an OLDER block time than the newest block seen on this client
- *      (HEAD_REGRESSED: a different fork or chain). An older block than the newest seen is not an error (scanners
- *      share a client, and load-balanced endpoints answer a block apart); rule 2 bounds how old it may be.
- *   2. Monotonic age bound (no wall clock): we keep the largest `blockTimeMs - monotonicMs` over the blocks first
- *      seen on this client in the last HEAD_ANCHOR_WINDOW_MS (10 min; the newest block seen is always kept), and take
- *      the larger of that and `publishTimeMs - monotonicMs` for each trusted publisher time handed in with THIS read
- *      (not remembered, so one bad frame cannot poison later reads). Each such event had already happened when we
- *      learned of it, so true-now is at least that anchor plus the monotonic clock, and a head is AT LEAST
- *      `anchor + monotonicNow - blockTime` old. Above maxAgeMs -> STALE_HEAD. This catches a frozen head (for as long
- *      as it stays frozen), a failover to a lagging endpoint, and a head older than a Hermes publish_time, whatever
- *      the PC clock says. The window keeps monotonic-clock drift against chain time (tens of ppm on an undisciplined
- *      counter) from ever adding up to a false refusal.
- *   3. PC clock, refuse-only (assertHeadLive): block time more than maxAgeMs behind or HEAD_MAX_AHEAD_MS ahead of the
- *      PC clock -> STALE_HEAD / HEAD_AHEAD_OF_CLOCK. A skewed PC clock can only add refusals here.
- *   4. Positive evidence, at least one, else HEAD_LIVENESS_UNPROVEN (so the first read of a client never yields a plan
- *      on the PC clock alone):
- *        a. ADVANCE: a strictly newer block arrived on this client and its block time moved in step with the
- *           monotonic clock (within maxAgeMs) since the previous head. A jump of block time far past the monotonic
- *           clock (a node catching up, a resumed process) clears this evidence until the next in-step block.
- *        b. TRUSTED TIME: a time from a clock that is neither the PC's nor the chain's, already in hand and within
- *           maxAgeMs of the block time: a fresh Pyth Hermes publish_time, or the RPC endpoint's own HTTP `Date`
- *           header on the answer that carried the read (readAtLiveHead adds it when the client exposes it).
- * Not covered, by construction: an RPC that lags by a constant offset from the first read on, a PC clock wrong by that
- * same offset, and NO trusted time in hand (no Hermes stream and an endpoint that sends no Date header). Block times
- * and the monotonic clock cannot see a constant offset.
+ * Head liveness for one RPC client. Design (round 3): nothing the RPC under test says about itself, and nothing this
+ * PC's clock says, can PROVE a head is current; they can only show it is not. So the signals are split in two:
+ *
+ * REFUSE-ONLY (each may veto a head; none can admit one):
+ *   1. HEAD_REGRESSED: a NEWER block number never carries an OLDER block time than the newest block seen on this
+ *      client (a different fork or chain). An older block than the newest seen is not an error (scanners share a
+ *      client, load-balanced endpoints answer a block apart); line 2 bounds how old it may be.
+ *   2. Monotonic age floor (no wall clock): the largest `eventTimeMs - monotonicMs` over the blocks first seen on this
+ *      client in the last HEAD_ANCHOR_WINDOW_MS (10 min; the newest block seen is always kept), over every witness
+ *      handed in with THIS read, and over `refuseOnly` times (the RPC's own HTTP Date header of the answer that carried
+ *      the read). Each such event had already happened when we learned of it, so true-now is at least that anchor plus
+ *      the monotonic clock, and a head is AT LEAST `anchor + monotonicNow - blockTime` old. Above maxAgeMs ->
+ *      STALE_HEAD. Catches a frozen head (for as long as it stays frozen), a failover to a lagging endpoint, and a head
+ *      older than a publisher's or the endpoint's own clock, whatever the PC clock says. Times handed in are never
+ *      remembered, so one bad value cannot poison later reads.
+ *   3. PC-clock window (assertHeadLive): block time more than maxAgeMs behind or HEAD_MAX_AHEAD_MS ahead of the PC
+ *      clock -> STALE_HEAD / HEAD_AHEAD_OF_CLOCK.
+ *
+ * POSITIVE PROOF, required to admit (else HEAD_LIVENESS_UNPROVEN): at least one `witnesses` entry, a time from a
+ * publisher INDEPENDENT of the RPC (a live Pyth Hermes publish_time), with the head within maxAgeMs of the publisher's
+ * time plus how long we have held it. The stream that supplies witnesses (createLiveRefPriceStreamAdapter
+ * .trustedTimes) hands over only frames that were received within maxRefAgeMs, are strictly newer than every
+ * publish_time of the snapshot replayed on connect, and pass the same PC-clock checks as the prices it serves; this
+ * function additionally ignores a witness held longer than maxAgeMs. A newer block arriving (HEAD_ADVANCED) and the
+ * RPC Date header admit nothing. The accepted cost: with no Hermes stream the bot plans nothing.
+ *
+ * Bound: an admitted head is at most maxAgeMs older than the publisher's clock at its last frame; against true time
+ * that is maxAgeMs plus the publisher-to-us delivery latency (sub-second to ~2 s for live Hermes), and line 3 caps it
+ * at maxAgeMs minus the PC skew.
  */
 export const HEAD_ANCHOR_WINDOW_MS = 600_000n;
+
+/** A `{ timeS, heldMs }` time handed in with one read, or null when it is not usable. */
+function heldTime(t) {
+  if (typeof t?.timeS !== "bigint" || typeof t?.heldMs !== "bigint" || t.timeS <= 0n || t.heldMs < 0n) return null;
+  return { timeMs: t.timeS * 1_000n, heldMs: t.heldMs };
+}
 
 export function createHeadLiveness({ monoMs = () => performance.now() } = {}) {
   // Sliding-window maximum of (block time - monotonic time) over blocks first seen: a deque with strictly decreasing
   // offsets, front = the maximum inside the window. The newest block's entry is the back and is never dropped.
   const seen = [];
   let last = null; // { number, timestampS }
-  let advanced = false;
   const monoNow = () => BigInt(Math.floor(monoMs()));
   return {
-    /** `trusted`: [{ timeS: BigInt publisher seconds, heldMs: BigInt ms since we received it (one clock, an interval) }]. */
-    admit(head, { pcNowMs, maxAgeMs, trusted = [] }) {
+    /**
+     * `witnesses`: independent publisher times [{ timeS: BigInt seconds, heldMs: BigInt ms since we received it }]
+     * (may admit, and raise the anchor). `refuseOnly`: the same shape (the RPC Date header); raises the anchor only.
+     */
+    admit(head, { pcNowMs, maxAgeMs, witnesses = [], refuseOnly = [] }) {
       const maxAge = BigInt(maxAgeMs);
       if (typeof head?.number !== "bigint" || typeof head?.timestampS !== "bigint" || head.timestampS <= 0n) {
         throw new SafetyError("INVALID_HEAD", "head number or timestamp is not usable");
@@ -1043,31 +1057,38 @@ export function createHeadLiveness({ monoMs = () => performance.now() } = {}) {
       const headOffset = headMs - m;
       while (seen.length > 1 && m - seen[0].m > HEAD_ANCHOR_WINDOW_MS) seen.shift();
       if (!last || head.number > last.number) {
-        if (last) advanced = headOffset - seen[0].offset <= maxAge;
         last = { number: head.number, timestampS: head.timestampS };
         while (seen.length > 0 && seen[seen.length - 1].offset <= headOffset) seen.pop();
         seen.push({ m, offset: headOffset });
       }
       const anchorMs = seen[0].offset;
       let anchorNow = anchorMs;
-      let trustedAdmits = false;
-      for (const t of Array.isArray(trusted) ? trusted : []) {
-        if (typeof t?.timeS !== "bigint" || typeof t?.heldMs !== "bigint" || t.timeS <= 0n || t.heldMs < 0n) continue;
-        const offset = t.timeS * 1_000n - (m - t.heldMs);
+      let witnessed = false;
+      const raise = (t) => {
+        const offset = t.timeMs - (m - t.heldMs);
         if (offset > anchorNow) anchorNow = offset;
-        const gap = headMs - (t.timeS * 1_000n + t.heldMs);
-        if (gap <= maxAge && -gap <= maxAge) trustedAdmits = true;
+      };
+      for (const raw of Array.isArray(refuseOnly) ? refuseOnly : []) {
+        const t = heldTime(raw);
+        if (t) raise(t);
+      }
+      for (const raw of Array.isArray(witnesses) ? witnesses : []) {
+        const t = heldTime(raw);
+        if (!t || t.heldMs > maxAge) continue;
+        raise(t);
+        const gap = headMs - (t.timeMs + t.heldMs);
+        if (gap <= maxAge && -gap <= maxAge) witnessed = true;
       }
       const ageFloorMs = anchorNow - headOffset;
       if (ageFloorMs > maxAge) {
-        const by = anchorNow > anchorMs ? "against a trusted time in hand" : "by the monotonic clock";
+        const by = anchorNow > anchorMs ? "against a publisher or endpoint time in hand" : "by the monotonic clock";
         throw new SafetyError("STALE_HEAD", `block ${head.number} is at least ${ageFloorMs} ms old ${by} (max ${maxAge}); RPC lagging or sequencer down`);
       }
       assertHeadLive(head, pcNowMs, maxAge);
-      if (!advanced && !trustedAdmits) {
-        throw new SafetyError("HEAD_LIVENESS_UNPROVEN", `block ${head.number}: no newer block seen yet on this client and no trusted time in hand`);
+      if (!witnessed) {
+        throw new SafetyError("HEAD_LIVENESS_UNPROVEN", `block ${head.number}: no fresh publish time from an independent publisher (Pyth Hermes) within ${maxAge} ms of it; the RPC and the PC clock cannot prove a head current`);
       }
-      return { ageFloorMs, evidence: trustedAdmits ? "TRUSTED_TIME" : "HEAD_ADVANCED" };
+      return { ageFloorMs, evidence: "INDEPENDENT_WITNESS" };
     },
   };
 }
@@ -1082,20 +1103,22 @@ export function headLivenessFor(rpc) {
 
 /**
  * One scanner read: the VERIFIED chain, the head, the replies read at that head, and the head-liveness verdict (throws
- * when the chain is wrong or the head is not admitted). `read` overrides how head + replies are fetched (chunked scans).
+ * when the chain is wrong or the head is not admitted). `trustedTimes` are the independent-publisher witnesses (a
+ * Hermes stream's trustedTimes()); the endpoint's own Date header of the answer is added REFUSE-ONLY. `read` overrides
+ * how head + replies are fetched (chunked scans).
  */
 export async function readAtLiveHead(rpc, items, { chainId, nowMs, maxHeadAgeMs, trustedTimes = [], headLiveness = null, read = null }) {
   const [verified, { head, replies }] = await Promise.all([
     verifiedChainIdOf(rpc, chainId),
     read ? read() : callManyWithHead(rpc, items, { chainId }),
   ]);
-  // trusted time in hand: what the caller holds (a Hermes publish_time) plus this endpoint's own HTTP Date header
-  const trusted = [...(Array.isArray(trustedTimes) ? trustedTimes : [])];
+  const refuseOnly = [];
   const st = typeof rpc?.serverTime === "function" ? rpc.serverTime() : null;
   if (st && typeof st.timeS === "bigint" && Number.isFinite(st.monoMs)) {
-    trusted.push({ timeS: st.timeS, heldMs: BigInt(Math.max(0, Math.floor(performance.now() - st.monoMs))) });
+    refuseOnly.push({ timeS: st.timeS, heldMs: BigInt(Math.max(0, Math.floor(performance.now() - st.monoMs))) });
   }
-  const liveness = (headLiveness ?? headLivenessFor(rpc)).admit(head, { pcNowMs: nowMs, maxAgeMs: maxHeadAgeMs, trusted });
+  const witnesses = Array.isArray(trustedTimes) ? trustedTimes : [];
+  const liveness = (headLiveness ?? headLivenessFor(rpc)).admit(head, { pcNowMs: nowMs, maxAgeMs: maxHeadAgeMs, witnesses, refuseOnly });
   return { chainId: verified, head, replies, liveness };
 }
 
