@@ -27,8 +27,10 @@ import {
   appendEvent,
   assertDisarmed,
   atomicWriteFileSync,
+  ceilDiv,
   checkHalt,
   createCircuitBreaker,
+  defineFn,
   errText,
   loadEnvFile,
   makeFailoverRpc,
@@ -55,8 +57,10 @@ import {
 } from "./psm_depeg_scanner.mjs";
 import { computeD, getDyDetailed, getSpotPriceWad } from "./stableswap_math.mjs";
 import {
-  LiveSignerError, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
+  LiveSignerError, bigintToBytes, bytesToHex, concatBytes, hexToBytes, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv,
+  openEvmLiveSession, resolveLiveArming, rlpEncode, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
+import { usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
@@ -992,6 +996,76 @@ export function deductL1FeeFromV3(v3, l1DataFeeWei) {
   };
 }
 
+/** OP-Stack GasPriceOracle predeploy, and the chains this bot reads it on (Optimism, Unichain, World Chain, Base, testnets). */
+export const OP_STACK_GAS_PRICE_ORACLE = "0x420000000000000000000000000000000000000f";
+export const OP_STACK_L1_FEE_CHAIN_IDS = Object.freeze(new Set([10, 130, 480, 8453, 84532, 11155420]));
+/** The L1 base / blob fee can move between the read and inclusion: the oracle figure is padded by 25 %. */
+export const L1_DATA_FEE_HEADROOM_BPS = 12_500n;
+const FN_OP_GET_L1_FEE = defineFn("getL1Fee(bytes)", ["bytes"], ["uint256"]);
+
+/**
+ * Live L1 data fee (wei, padded) of one built plan from the OP-Stack oracle; null when this chain has no reader here or
+ * the oracle answers 0. The oracle prices an unsigned type-2 envelope holding the plan's calldata with the chain's cap
+ * values in the nonce / fee / gas fields, so the transaction that is signed is never larger than what was priced.
+ */
+export async function readOpStackL1DataFeeWei(bp, chainCfg, ethCall) {
+  if (!OP_STACK_L1_FEE_CHAIN_IDS.has(bp?.chainId)) return null;
+  const unsigned = bytesToHex(concatBytes(Uint8Array.of(0x02), rlpEncode([
+    bigintToBytes(BigInt(bp.chainId)), bigintToBytes(0xffff_ffffn), bigintToBytes(chainCfg.maxPriorityFeeWei), bigintToBytes(chainCfg.maxFeeWei),
+    bigintToBytes(chainCfg.maxGasLimit), hexToBytes(bp.to), new Uint8Array(0), hexToBytes(bp.data), [],
+  ])));
+  const [fee] = FN_OP_GET_L1_FEE.decode(await ethCall(bp.chainId, { to: OP_STACK_GAS_PRICE_ORACLE, data: FN_OP_GET_L1_FEE.data([unsigned]) }));
+  return fee > 0n ? ceilDiv(fee * L1_DATA_FEE_HEADROOM_BPS, BPS) : null;
+}
+
+/**
+ * KEEPERS-B-11 on the armed path. The signer judges L2 execution gas only, so every built plan on an L2 rollup
+ * (isL2RollupChain: any chain outside KNOWN_L1_CHAIN_IDS) gets its L1 data fee here, with or without a sizing source:
+ *   - fee: the sizing hint's (applyDepegSizingHints already deducted it), else `readL1Fee` (the live oracle). No fee, a
+ *     failed read or a chain that is not armed skips the plan (L2_L1_DATA_FEE_UNACCOUNTED): never sent unpriced;
+ *   - net profit: the probed profit is judged net of the fee (deductL1FeeFromV3; expectedProfitWei reduced alike);
+ *   - cost cap: gasLimitCap keeps fee + gasLimit x maxFee inside the chain's per-transaction cap (no room -> skipped).
+ */
+export async function accountDepegL1DataFees(builtPlans, { chains, hints = null, readL1Fee }) {
+  const plans = [];
+  const skipped = [];
+  for (const bp of Array.isArray(builtPlans) ? builtPlans : []) {
+    if (!isL2RollupChain(bp?.chainId)) {
+      plans.push(bp);
+      continue;
+    }
+    const cfg = chains?.get?.(bp.chainId);
+    const hinted = hints?.get?.(String(bp.id).slice("stable_depeg:".length))?.l1DataFeeWei;
+    const fromHint = typeof hinted === "bigint" && hinted > 0n;
+    let fee = fromHint ? hinted : null;
+    let why = "no L1 data fee source for this chain";
+    if (fee === null && cfg) {
+      try {
+        fee = await readL1Fee(bp, cfg);
+      } catch (e) {
+        why = `L1 data fee read failed (${errText(e, 80)})`;
+      }
+    }
+    if (typeof fee !== "bigint" || fee <= 0n || !cfg || !(cfg.maxFeeWei > 0n)) {
+      skipped.push({ id: bp.id, reason: `L2_L1_DATA_FEE_UNACCOUNTED: ${why}` });
+      continue;
+    }
+    const gasLimitCap = fee < cfg.maxTxCostWei ? (cfg.maxTxCostWei - fee) / cfg.maxFeeWei : 0n;
+    if (gasLimitCap < 21_000n) {
+      skipped.push({ id: bp.id, reason: `TX_COST_ABOVE_CAP: L1 data fee ${fee} leaves no room under the per-transaction cap` });
+      continue;
+    }
+    const prior = typeof bp.expectedProfitWei === "bigint" ? bp.expectedProfitWei : null;
+    plans.push(fromHint ? { ...bp, gasLimitCap } : {
+      ...bp,
+      gasLimitCap,
+      expectedProfitWei: prior === null ? null : prior > fee ? prior - fee : 0n,
+      ...(bp.v3 ? { v3: deductL1FeeFromV3(bp.v3, fee) } : {}),
+    });
+  }
+  return { plans, skipped };
+}
+
 /** Canonical V3 flash kind of each depeg optimizer lender (UNIV4 / SKY_FLASH have no executor flash path). */
 const DEPEG_LENDER_FLASH_KIND = Object.freeze({ BALANCER: "BALANCER", MORPHO: "MORPHO", AAVE_V3: "AAVE" });
 const FLASH_KIND_NAME_BY_ID = Object.freeze({ 0: "MORPHO", 1: "BALANCER", 2: "AAVE", 3: "EULER" });
@@ -1504,6 +1578,13 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
   const nativeUsdMicro = nativeUsdMicroFromEnv(env, "STABLE_DEPEG", null);
   const nativeUsdByChain = new Map([...armedConfig.chains.keys()].map((cid) => [cid, nativeUsdMicroForChain(env, "STABLE_DEPEG", cid, null)]));
   const nativeUsdFor = (cid) => (nativeUsdByChain.has(cid) ? nativeUsdByChain.get(cid) : nativeUsdMicro);
+  // The scan hurdle STABLE_DEPEG_MIN_NET_PROFIT_USD is judged on scanner estimates. The signer judges the live probed
+  // profit after gas against minNetProfitWei, which defaults to 1 wei: lift it to the same USD floor on every chain with
+  // a native USD price (a higher STABLE_DEPEG_MIN_NET_PROFIT_WEI_<chainId> still wins; it is never lowered).
+  for (const c of armedConfig.chains.values()) {
+    const usdFloorWei = usdMicroToWei(cfg.scanner?.minNetProfitUsdMicro, nativeUsdFor(c.chainId));
+    if (usdFloorWei !== null && (typeof c.minNetProfitWei !== "bigint" || usdFloorWei > c.minNetProfitWei)) c.minNetProfitWei = usdFloorWei;
+  }
   const bridge = signerBreakerBridge({ breaker, armedConfig, nativeUsdFor });
   const eventsFile = path.join(cfg.stateDir, "events.jsonl");
   const session = await openEvmLiveSession({
@@ -1539,8 +1620,13 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
         : { acceptedIds: chainChecked.acceptedIds, skipped: [] };
       const sizedPlans = flashSizing ? applyDepegSizedBorrow(plans, flashSizing, routes) : plans;
       const built = buildDepegLivePlans({ plans: sizedPlans, acceptedIds: rec.acceptedIds, routes, executorByChain, nativeUsdMicro: nativeUsdFor });
-      const res = await session.executePlans(flashSizing ? applyDepegSizingHints(built.plans, flashSizing) : built.plans);
-      return { ...res, planSkips: [...chainChecked.skipped, ...rec.skipped, ...built.skipped] };
+      const priced = await accountDepegL1DataFees(flashSizing ? applyDepegSizingHints(built.plans, flashSizing) : built.plans, {
+        chains: armedConfig.chains,
+        hints: flashSizing,
+        readL1Fee: (bp, chainCfg) => readOpStackL1DataFeeWei(bp, chainCfg, session.ethCall),
+      });
+      const res = await session.executePlans(priced.plans);
+      return { ...res, planSkips: [...chainChecked.skipped, ...rec.skipped, ...built.skipped, ...priced.skipped] };
     },
     statusFields: () => session.statusFields(),
     close: () => session.close(),

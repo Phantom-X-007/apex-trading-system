@@ -80,6 +80,7 @@ export const KNOWN_L1_CHAIN_IDS = Object.freeze(new Set([
   17000,     // Ethereum Holesky
   560048,    // Ethereum Hoodi
   999,       // HyperEVM
+  43114,     // Avalanche C-Chain (its own L1 consensus: no L1 data fee)
 ]));
 
 /** Known major L2 rollup chain IDs (informational subset; enforcement uses `!KNOWN_L1_CHAIN_IDS.has(chainId)`). */

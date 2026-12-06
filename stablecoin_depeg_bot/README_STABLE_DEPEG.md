@@ -1,8 +1,10 @@
 # APEX Stablecoin Depeg, Curve StableSwap-NG & Protocol PSM Scanner (Wave 19-B, Pure Lane A)
 
-Standalone, zero-dependency **Node 22 ESM** read-only multi-chain stablecoin arbitrage and depeg-event scanner.
+Zero-npm-dependency **Node 22 ESM** multi-chain stablecoin arbitrage and depeg-event scanner with an optional live signer (Lane B, see the last section).
 
-> **STRICTLY DISARMED & READ-ONLY:** `BROADCAST_CAPABLE === false`, `STABLE_DEPEG_LIVE_ARMED=0` is strictly enforced before any network I/O (any non-`"0"` value exits `2`), and the EVM JSON-RPC client uses a strict read-only method allowlist (any `eth_send*` / signing / admin method throws before `fetch`).
+> **SHIPS DISARMED:** `STABLE_DEPEG_LIVE_ARMED=0` runs the read-only scan plane only (`BROADCAST_CAPABLE === false`; the scan RPC client has a read-only method allowlist, so any `eth_send*` / signing / admin method throws before `fetch`). `1` arms only with the complete live block of `env.example`; any other value exits `2` before network I/O.
+
+**Deploy layout:** the runner imports the shared signer and route cache, so it runs from a repo checkout, not from this folder alone: it needs `keepers_evm/` (`evm_live_signer.mjs`, `executor_v3_encoder.mjs`, `soak_metrics.mjs`) and `deploy/multichain_route_cache_engine.mjs` beside it (`rust/apex-napi/` is optional: without a built native addon the bit-exact JS twin quotes). Copying only `stablecoin_depeg_bot/` fails at start with `ERR_MODULE_NOT_FOUND`.
 
 ---
 
@@ -59,6 +61,28 @@ node stablecoin_depeg_bot/depeg_runner.mjs --poll-ms 3000
 node --test stablecoin_depeg_bot/test/unit/stable_depeg.test.mjs
 ```
 
+### Pools file (`STABLE_DEPEG_POOLS_FILE`)
+
+A JSON array of opportunity specs. With `"onChain": true` every pool, PSM and fee field is read from the chain each cycle (one round trip per cycle on the critical path); without it the static numbers in the file are evaluated as given and need a fresh `timestampMs`. Integers may be JSON strings.
+
+```json
+[
+  { "opportunityId": "eth-usdc-usdt-curve-univ3", "routeKind": "CURVE_CLMM_ARB", "chainName": "ethereum", "chainId": 1,
+    "pair": "USDC/USDT", "tokenA": "USDC", "tokenB": "USDT", "onChain": true,
+    "curve": { "poolAddress": "0x<curve pool>", "idxA": 0, "idxB": 1, "decimals": [6, 6] },
+    "clmm": { "poolAddress": "0x<uniV3 pool>", "decimals0": 6, "decimals1": 6 } },
+  { "opportunityId": "eth-usds-usdc-sky-litepsm", "routeKind": "PSM_DEX_ARB", "chainName": "ethereum", "chainId": 1,
+    "pair": "USDS/USDC", "protocolStable": "USDS", "reserveGem": "USDC", "onChain": true,
+    "psm": { "address": "0x<LitePSM>", "gemAddress": "0x<USDC>", "pocketAddress": "0x<pocket>", "gemDecimals": 6, "mintCapRemainingUsdMicro": "0" },
+    "dex": { "kind": "curve_stableswap_ng", "poolAddress": "0x<curve pool>", "idxStable": 0, "idxGem": 1, "decimals": [18, 6] } }
+]
+```
+
+- `chainName`: `ethereum`, `hyperevm`, `avalanche`, `xlayer`, `base` or `plasma`. Optional per spec: `minFlashUsdMicro`, `maxFlashUsdMicro`, `flashLoanFeeBps`, `gasUnits`, `l1DataFeeUsdMicro` (scan estimate only).
+- `curve.decimals` / `dex.decimals` are required for a pool without `stored_rates()` (pre-NG): decimals are never assumed, an unreadable rate with no configured decimals fails the read (`RPC_POOL_READ_FAILED`). CLMM `decimals0` / `decimals1` are read once from the chain when omitted.
+- CLMM token order: for `PSM_DEX_ARB` set `dex.stableIsToken0: false` when the protocol stable is the pool's `token1` (USDS or crvUSD against USDC on Ethereum; `token0` is the lower address). For `CURVE_CLMM_ARB`, `tokenA` must be the CLMM pool's `token0` and `curve.idxA` its Curve index: there is no flag for the other order yet.
+- `psm.psmType: "gho_gsm"` needs explicit `tinBps` / `toutBps`. A LitePSM mint cap is not read on chain: `mintCapRemainingUsdMicro` defaults to `0`, which keeps the mint direction off.
+
 ### Exit Codes (`--once` / `--sample`)
 
 - `0`: Cycle completed cleanly (dry-run only)
@@ -102,6 +126,13 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
 - **Signing and sending:** a pure-JS secp256k1 EIP-1559 signature (RFC 6979, low-s), a durable journal record keyed by the
   transaction hash and written with fsync BEFORE the broadcast, and private submission with `X-Flashbots-Signature`.
   On start and every tick the journal is reconciled by receipt, nonce and lookup. A transaction is never blindly resent.
+- **Live profit floor and L1 data fee:** the signer judges the probed on-chain profit after gas against
+  `STABLE_DEPEG_MIN_NET_PROFIT_USD` on every chain with a native USD price (`STABLE_DEPEG_NATIVE_USD[_<chainId>]`; without
+  one the floor is `STABLE_DEPEG_MIN_NET_PROFIT_WEI_<chainId>`, default 1 wei). On an L2 rollup the L1 data fee is read
+  from the OP-Stack `GasPriceOracle` (Optimism, Unichain, World Chain, Base), padded 25 %, taken out of the judged profit
+  and counted inside `STABLE_DEPEG_MAX_TX_COST_ETH_<chainId>`. Any other chain outside the L1 list (Ethereum, HyperEVM,
+  Avalanche) has no fee reader here, so its plans are skipped with `L2_L1_DATA_FEE_UNACCOUNTED`: today that includes
+  X Layer, Plasma and Arbitrum.
 - **One signer per key:** `state/paper/.signer_lock_<chainId>_<address>.lock`, the same lock mev_bot/v3 uses.
 - **Supervisor telemetry:** `keeper_status.json` carries `gas_balance_base_units` (exact wei) and `gasObservedAtMs` only while
   the operator balance reading is under 30 s old. A missing or stale reading omits both, so the fleet supervisor fails closed.

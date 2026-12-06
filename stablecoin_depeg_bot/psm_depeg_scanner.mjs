@@ -1196,13 +1196,18 @@ export function evaluatePsmDexArb(opp, cfg = {}, nowMs = null) {
     dexStableToGem = (stableInWad) => curveDy(idxStable, idxGem, stableInWad);
   } else if (dex.kind === "clmm_1bp") {
     // priceStableInGemWad = price of 1 protocolStable in reserveGem (e.g. 0.995e18 when stable trades at 50bp discount)
-    dexStablePriceInGemWad = dex.sqrtPriceX96 != null
-      ? clmmSpotPriceFromSqrtX96(
-          toBigField("dex.sqrtPriceX96", dex.sqrtPriceX96),
-          dex.decimalsStable ?? 18,
-          dex.decimalsGem ?? 6,
-        )
-      : reqPos("dex.priceStableInGemWad", toBigField("dex.priceStableInGemWad", dex.priceStableInGemWad));
+    if (dex.sqrtPriceX96 != null) {
+      // sqrtPriceX96 prices token0 in token1. When the stable is token1 (stableIsToken0 === false: USDS / crvUSD against
+      // USDC on Ethereum) the pool price is gem-in-stable and is inverted; the single-band swap math below is symmetric
+      // under that relabeling. Passing swapped decimals instead read a 38 bp discount as a 1e42 price (false broken peg).
+      const stableIsToken0 = dex.stableIsToken0 !== false;
+      const decStable = dex.decimalsStable ?? 18;
+      const decGem = dex.decimalsGem ?? 6;
+      const price0In1Wad = clmmSpotPriceFromSqrtX96(toBigField("dex.sqrtPriceX96", dex.sqrtPriceX96), stableIsToken0 ? decStable : decGem, stableIsToken0 ? decGem : decStable);
+      dexStablePriceInGemWad = stableIsToken0 ? price0In1Wad : (WAD * WAD) / reqPos("dex.price0In1Wad", price0In1Wad);
+    } else {
+      dexStablePriceInGemWad = reqPos("dex.priceStableInGemWad", toBigField("dex.priceStableInGemWad", dex.priceStableInGemWad));
+    }
     const activeLiquidityWad = reqPos("dex.activeLiquidityWad", toBigField("dex.activeLiquidityWad", dex.activeLiquidityWad));
     const feePips = reqBig("dex.feePips", toBigField("dex.feePips", dex.feePips, 100n), {
       min: 0n,
@@ -1512,10 +1517,15 @@ export async function fetchCurvePoolOnChain(rpc, poolCfg) {
   const offpegFeeMultiplier = res[2].ok ? res[2].value[0] : 0n;
   const rawBalances = res[3].value[0];
   const storedRates = res[4].ok ? res[4].value[0] : null;
-  const decimals = poolCfg.decimals ?? rawBalances.map(() => 18);
   const xp = rawBalances.map((b, k) => {
     if (storedRates && storedRates[k] > 0n) return (b * storedRates[k]) / WAD;
-    return scaleTokenAmount(b, decimals[k], 18);
+    // No stored rate (pre-NG pool or a zero rate): the coin's decimals must be configured. Never assume 18: a 6-decimal
+    // USDC / USDT balance read as 18 is 10^12 too small and shows up as a false broken peg.
+    const dec = Array.isArray(poolCfg.decimals) ? poolCfg.decimals[k] : undefined;
+    if (!Number.isSafeInteger(dec)) {
+      throw new SafetyError("RPC_POOL_READ_FAILED", `Curve stored_rates() unreadable for ${addr} and decimals[${k}] is not configured (fail closed)`);
+    }
+    return scaleTokenAmount(b, dec, 18);
   });
   return { xp, amp, fee1e10, offpegFeeMultiplier };
 }
@@ -1524,6 +1534,7 @@ export async function fetchCurvePoolOnChain(rpc, poolCfg) {
 export const LITE_PSM_HALTED = 2n ** 256n - 1n;
 const FN_POOL_TOKEN0 = defineFn("token0()", [], ["address"]);
 const FN_POOL_TOKEN1 = defineFn("token1()", [], ["address"]);
+const CLMM_DECIMALS_CACHE = new WeakMap(); // rpc client -> Map(pool address -> [decimals0, decimals1])
 
 /**
  * Convert an on-chain PSM fee WAD (`tin` / `tout`) to bps, fail closed:
@@ -1561,12 +1572,21 @@ export async function fetchClmmPoolOnChain(rpc, poolCfg) {
   let dec0 = poolCfg.decimals0 ?? null;
   let dec1 = poolCfg.decimals1 ?? null;
   if (dec0 === null || dec1 === null) {
-    const toks = await callMany(rpc, [{ target: addr, fn: FN_POOL_TOKEN0 }, { target: addr, fn: FN_POOL_TOKEN1 }]);
-    if (!toks[0]?.ok || !toks[1]?.ok) throw new SafetyError("RPC_POOL_READ_FAILED", `CLMM token read failed for ${addr}`);
-    const decs = await callMany(rpc, [{ target: toks[0].value[0], fn: FN_DECIMALS }, { target: toks[1].value[0], fn: FN_DECIMALS }]);
-    if (!decs[0]?.ok || !decs[1]?.ok) throw new SafetyError("RPC_POOL_READ_FAILED", `CLMM token decimals read failed for ${addr}`);
-    dec0 = dec0 ?? Number(decs[0].value[0]);
-    dec1 = dec1 ?? Number(decs[1].value[0]);
+    // A pool's token0 / token1 and their decimals never change: read once per RPC client and pool (2 round trips), then
+    // reuse, so every later cycle hydrates this pool in a single round trip. Failed reads are never cached.
+    let perRpc = CLMM_DECIMALS_CACHE.get(rpc);
+    if (!perRpc) CLMM_DECIMALS_CACHE.set(rpc, (perRpc = new Map()));
+    let onChain = perRpc.get(addr);
+    if (!onChain) {
+      const toks = await callMany(rpc, [{ target: addr, fn: FN_POOL_TOKEN0 }, { target: addr, fn: FN_POOL_TOKEN1 }]);
+      if (!toks[0]?.ok || !toks[1]?.ok) throw new SafetyError("RPC_POOL_READ_FAILED", `CLMM token read failed for ${addr}`);
+      const decs = await callMany(rpc, [{ target: toks[0].value[0], fn: FN_DECIMALS }, { target: toks[1].value[0], fn: FN_DECIMALS }]);
+      if (!decs[0]?.ok || !decs[1]?.ok) throw new SafetyError("RPC_POOL_READ_FAILED", `CLMM token decimals read failed for ${addr}`);
+      onChain = [0, 1].map((k) => reqInt(`clmm.decimals${k}`, Number(decs[k].value[0]), { min: 0, max: 36 }));
+      perRpc.set(addr, onChain);
+    }
+    dec0 = dec0 ?? onChain[0];
+    dec1 = dec1 ?? onChain[1];
   }
   dec0 = reqInt("clmm.decimals0", Number(dec0), { min: 0, max: 36 });
   dec1 = reqInt("clmm.decimals1", Number(dec1), { min: 0, max: 36 });
@@ -2014,7 +2034,18 @@ export function buildSampleScenarios(nowMs = Date.now()) {
 // 6. Multi-Chain Orchestrated Scanner Entry Point
 // ---------------------------------------------------------------------------------------------------------------
 async function hydrateOnChainOpportunity(rawOpp, rpc, nowMs, { feePromise = null } = {}) {
-  const feeData = await (feePromise ?? getEip1559FeeWei(rpc));
+  // The pool reads do not depend on the fee read: all start together, so a cycle costs one round trip on its critical
+  // path instead of three (head -> tip -> pools). Promise.all owns every promise, so a failure rejects once, handled.
+  const kind = rawOpp.routeKind;
+  const reads = kind === "CURVE_CLMM_ARB"
+    ? [fetchCurvePoolOnChain(rpc, rawOpp.curve), fetchClmmPoolOnChain(rpc, rawOpp.clmm)]
+    : kind === "PSM_DEX_ARB"
+      ? [
+          fetchPsmOnChain(rpc, rawOpp.psm),
+          rawOpp.dex?.kind === "curve_stableswap_ng" ? fetchCurvePoolOnChain(rpc, rawOpp.dex) : fetchClmmPoolOnChain(rpc, rawOpp.dex),
+        ]
+      : [];
+  const [feeData, first, second] = await Promise.all([feePromise ?? getEip1559FeeWei(rpc), ...reads]);
   const blockTimestampMs = Number(feeData.blockTimestampS) * 1000;
   const hydrated = {
     ...rawOpp,
@@ -2022,22 +2053,12 @@ async function hydrateOnChainOpportunity(rawOpp, rpc, nowMs, { feePromise = null
     baseFeeWei: feeData.baseFeeWei,
     priorityFeeWei: feeData.priorityFeeWei,
   };
-  if (rawOpp.routeKind === "CURVE_CLMM_ARB") {
-    const [curveState, clmmState] = await Promise.all([
-      fetchCurvePoolOnChain(rpc, rawOpp.curve),
-      fetchClmmPoolOnChain(rpc, rawOpp.clmm),
-    ]);
-    hydrated.curve = { ...rawOpp.curve, ...curveState };
-    hydrated.clmm = { ...rawOpp.clmm, ...clmmState };
-  } else if (rawOpp.routeKind === "PSM_DEX_ARB") {
-    const [psmState, dexState] = await Promise.all([
-      fetchPsmOnChain(rpc, rawOpp.psm),
-      rawOpp.dex.kind === "curve_stableswap_ng"
-        ? fetchCurvePoolOnChain(rpc, rawOpp.dex)
-        : fetchClmmPoolOnChain(rpc, rawOpp.dex),
-    ]);
-    hydrated.psm = { ...rawOpp.psm, ...psmState };
-    hydrated.dex = { ...rawOpp.dex, ...dexState };
+  if (kind === "CURVE_CLMM_ARB") {
+    hydrated.curve = { ...rawOpp.curve, ...first };
+    hydrated.clmm = { ...rawOpp.clmm, ...second };
+  } else if (kind === "PSM_DEX_ARB") {
+    hydrated.psm = { ...rawOpp.psm, ...first };
+    hydrated.dex = { ...rawOpp.dex, ...second };
   }
   return hydrated;
 }
