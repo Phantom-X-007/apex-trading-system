@@ -40,6 +40,12 @@ def test_build_context_excludes_noncanonical_bot_credentials():
     assert not _ignored("mev_bot/env.example", rules)
 
 
+@pytest.mark.parametrize("name", ["mainnet", "quiet-alert", "app"])
+def test_compose_reboot_recovery_preserves_mainnet_deadman_and_control_plane(name):
+    spec = services()[name]
+    assert spec["restart"] == "unless-stopped"
+
+
 @pytest.mark.parametrize("name", ["fleet-supervisor", "telegram-killswitch", "caddy-terminal"])
 def test_compose_retries_crashes_but_not_policy_refusals(name):
     spec = services()[name]

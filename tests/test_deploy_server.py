@@ -71,7 +71,7 @@ def test_no_profile_starts_exactly_todays_services_and_every_new_one_is_behind_i
             assert c["profiles"] == ["app", "commercial-terminal"] and c["command"] == command
         else:
             assert c["profiles"] == [name] and c["command"] == command
-        assert c["restart"] == ("unless-stopped" if name == "mainnet" else "on-failure:5") and c["init"] is True
+        assert c["restart"] == ("unless-stopped" if name in ("mainnet", "app") else "on-failure:5") and c["init"] is True
         assert c["depends_on"]["owner"]["condition"] == "service_completed_successfully"
     assert not any("mainnet" in str(c.get("command")) for n, c in s.items() if n != "mainnet")
 
@@ -168,7 +168,7 @@ def test_the_host_id_has_no_shared_default_and_is_given_to_every_service_that_co
 def test_the_quiet_loop_watcher_runs_without_a_profile_and_without_a_key():
     c = services()["quiet-alert"]
     assert c["command"] == "python -m apex.live.quiet_alert --loop" and not c.get("profiles")
-    assert c["restart"] == "on-failure:5" and c["depends_on"]["owner"]["condition"] == "service_completed_successfully"
+    assert c["restart"] == "unless-stopped" and c["depends_on"]["owner"]["condition"] == "service_completed_successfully"
     assert not any(str(k).startswith("HL_") for k in c["environment"]) and "env_file" not in c
     assert set(SHARED).issubset(c["volumes"])
     assert "../state/mainnet:/app/state/mainnet:ro" in c["volumes"]

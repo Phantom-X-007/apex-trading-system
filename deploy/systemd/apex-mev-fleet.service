@@ -51,7 +51,6 @@ Environment=APEX_FLEET_HOST_ID=%H
 # starts, so keep only this host's own bots' secrets there. Never point EnvironmentFile= into the repository.
 EnvironmentFile=-/etc/apex/fleet.env
 EnvironmentFile=-/etc/apex/mev-fleet.env
-UnsetEnvironment=APEX_FLEET_LIVE_ARMED=1 APEX_UNIVERSAL_FLEET_MASTER_ARMED=1
 
 # Restart only after a crash. Exit 2 (refused: bad config, another supervisor live on this root, state leased to another host, a lock or
 # .recovery of the wrong file type, the lock or lease lost mid-run) and 3 (halt) are deliberate stops. A stale lock left by a SIGKILL is

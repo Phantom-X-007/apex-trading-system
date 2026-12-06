@@ -187,6 +187,7 @@ services:
 
   quiet-alert:              # the dead-man on an armed real-money loop: tells the owner when it has gone quiet for 12 minutes. It reads state files and
     <<: *apex               # sends alerts; no key, no orders. On the PC the keepalive task starts it; here it was missing until 2026-11-18, so only the
+    restart: unless-stopped # restore dead-man monitoring after a host reboot or daemon restart alongside mainnet
     depends_on:             # hourly tick's backstop would have noticed a dead mainnet service, up to an hour late (deploy/README.md)
       owner:
         condition: service_completed_successfully
@@ -228,6 +229,7 @@ services:
 
   app:                      # the Control Center on the server's state: where the owner arms, disarms, halts and flattens the server's loop. No key
     <<: *apex
+    restart: unless-stopped # keep the owner's HALT/FLATTEN control plane available after a host reboot or daemon restart
     profiles: ["app", "commercial-terminal"]
     depends_on:
       owner:
