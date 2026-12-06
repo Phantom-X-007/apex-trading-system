@@ -92,7 +92,7 @@ import {
   toStrictBigInt,
 } from "../deploy/multichain_route_cache_engine.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
-import { createEvmPushSet, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "../keepers_evm/push_trigger.mjs";
+import { createEvmPushSet, drainInFlight, SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE, SHUTDOWN_DRAIN_TIMEOUT_MS, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "../keepers_evm/push_trigger.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const UNIV4_SOAK_METRICS = new SoakMetrics();
@@ -1251,8 +1251,14 @@ export function createCoalescedLoop(task, { onError = () => {} } = {}) {
     return active;
   }
 
+  /** Resolves once no cycle is running (immediately when idle). Never rejects (task errors go to onError). */
+  async function idle() {
+    while (active) await active;
+  }
+
   return {
     trigger,
+    idle,
     isRunning: () => Boolean(active),
     stats: () => ({ ...stats }),
   };
@@ -3430,15 +3436,33 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     pollDue = true;
     void loop.trigger();
   }, cfg.pollMs);
+  // W68 round 6 (Gemini P1, finding 2): drain BEFORE release. Synchronously stop (queued runs become no-ops), clear the
+  // poll timer, close the stream and drop the signal handlers; then await the ONE in-flight cycle and only then close the
+  // live session (signer lock). Bounded by SHUTDOWN_DRAIN_TIMEOUT_MS: on timeout the lock is NOT released here and a
+  // direct run exits the process (see push_trigger.mjs SHUTDOWN_DRAIN_TIMEOUT_MS for the trade-off). Returns a promise
+  // resolving { drained } once the session is closed (or the drain gave up).
+  let stopping = null;
   const shutdown = () => {
-    if (stopped) return;
+    if (stopping) return stopping;
     stopped = true;
     clearInterval(timer);
     if (wsTrigger) wsTrigger.close();
-    live?.close();
     process.removeListener("SIGINT", shutdown);
     process.removeListener("SIGTERM", shutdown);
-    process.exitCode = 0;
+    stopping = (async () => {
+      const { drained } = await drainInFlight(() => loop.idle(), { timeoutMs: deps.shutdownDrainTimeoutMs ?? SHUTDOWN_DRAIN_TIMEOUT_MS });
+      if (!drained) {
+        process.stderr.write("[univ4_fluid_runner] SHUTDOWN_DRAIN_TIMEOUT: the in-flight cycle did not finish; exiting with the signer lock held\n");
+        process.exitCode = SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE;
+        const exit = deps.exitOnDrainTimeout ?? (isDirectRun ? (c) => process.exit(c) : null);
+        if (typeof exit === "function") exit(SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE);
+        return { drained: false };
+      }
+      live?.close();
+      process.exitCode = 0;
+      return { drained: true };
+    })();
+    return stopping;
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);

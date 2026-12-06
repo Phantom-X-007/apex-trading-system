@@ -124,7 +124,7 @@ import {
   validateBuilderEndpoint,
 } from "./backrun_multihop_auction_engine.mjs";
 import { FLASH_KIND, bindV3Call, buildStepsFromTemplate, isWrappedNativeToken, ownDispatch } from "./executor_v3_encoder.mjs";
-import { createEvmPushSet, evmHeadToGateHead, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "./push_trigger.mjs";
+import { createEvmPushSet, drainInFlight, evmHeadToGateHead, SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE, SHUTDOWN_DRAIN_TIMEOUT_MS, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "./push_trigger.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -548,8 +548,14 @@ export function createCoalescedLoop(task, { onError = () => {} } = {}) {
     return active;
   }
 
+  /** Resolves once no cycle is running (immediately when idle). Never rejects (task errors go to onError). */
+  async function idle() {
+    while (active) await active;
+  }
+
   return {
     trigger,
+    idle,
     isRunning: () => Boolean(active),
     stats: () => ({ ...stats }),
   };
@@ -3361,16 +3367,33 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     resolveDone = resolve;
   });
   let timer = null;
+  // W68 round 6 (Gemini P1, finding 2): drain BEFORE release. Synchronously: stop (queued runs become no-ops), clear the
+  // poll timer, close the newHeads sockets, drop the signal handlers. Then await the ONE in-flight cycle and only then
+  // close the live session (which releases the signer lock): a replacement process can never take the lock while this
+  // one is still between sign and broadcast, and an in-flight reduce-only / FLATTEN finishes with the lock held. The
+  // drain is bounded (SHUTDOWN_DRAIN_TIMEOUT_MS): on timeout the lock is NOT released here; main() resolves
+  // SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE and the direct run exits the process (the session's exit hook then removes the lock
+  // when no JS can sign any more; otherwise a dead holder's lock is reaped by the stale-lock takeover).
+  let finishing = null;
   const finish = (code) => {
-    if (stopped) return;
+    if (finishing) return finishing;
     stopped = true;
     clearInterval(timer);
     onCycleDone = null;
     for (const t of wsTriggers) t.close();
-    live?.close();
     process.removeListener("SIGINT", shutdown);
     process.removeListener("SIGTERM", shutdown);
-    resolveDone(code);
+    finishing = (async () => {
+      const { drained } = await drainInFlight(() => loop.idle(), { timeoutMs: deps.shutdownDrainTimeoutMs ?? SHUTDOWN_DRAIN_TIMEOUT_MS });
+      if (!drained) {
+        stderr.write("[keeper_runner] SHUTDOWN_DRAIN_TIMEOUT: the in-flight cycle did not finish; exiting with the signer lock held\n");
+        resolveDone(SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE);
+        return;
+      }
+      live?.close();
+      resolveDone(code);
+    })();
+    return finishing;
   };
   const shutdown = () => {
     stdout.write("[keeper_runner] shutting down cleanly\n");
@@ -3406,6 +3429,8 @@ const isDirectRun =
 if (isDirectRun) {
   main().then(
     (code) => {
+      // a timed-out shutdown drain leaves a hung cycle holding the event loop: exit now (the lock is never released early)
+      if (code === SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE) process.exit(code);
       process.exitCode = code;
     },
     (err) => {

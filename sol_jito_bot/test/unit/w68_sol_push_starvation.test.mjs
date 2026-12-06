@@ -152,7 +152,8 @@ async function runStarvationCase({ armed }) {
     assert.ok(calls.n >= 2, "cycles really awaited the slow RPC / runtime");
     process.emit("SIGTERM");
     assert.equal(signalListeners(), baseSignals, "SIGTERM ran the shutdown and removed the handlers");
-    if (armed) assert.equal(live.released, 1, "the armed runtime is released on SIGTERM");
+    // W68 round 6: the release waits for the in-flight cycle (drain before release), so it lands shortly after SIGTERM
+    if (armed) assert.ok(await waitFor(() => live.released === 1, { timeoutMs: 1_000 }), "the armed runtime is released after SIGTERM's drain");
     assert.ok(await waitFor(() => !handle.loop.isRunning(), { timeoutMs: 1_000 }), "the loop goes idle after SIGTERM");
     assert.ok(await waitFor(() => bus.socks.size === 0, { timeoutMs: 1_000 }), "the bus socket is closed");
     const n = calls.n;

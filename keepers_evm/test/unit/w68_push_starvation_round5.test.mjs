@@ -124,3 +124,22 @@ test("ratchet: no runner awaits a coalesced loop's drain on its startup path, an
     assert.equal(all.length, awaited.length, `${rel}: every runner.trigger() is the awaited control-loop / --once call`);
   }
 });
+
+// W68 round 6 (Gemini P1, findings 1 + 2): the same structural scan, extended. Interval runners release the signer lock
+// only after a bounded drain of the in-flight cycle; sui_keeper (a while-loop runner with a coalesced stream kick) keeps
+// its pollMs wait ref'd (an unref'd wait let a stream-mode process exit after one tick), stops the stream in a finally
+// that drains it, and its checkpoint callback is a sync wake (never awaits a tick).
+test("ratchet (round 6): drain before release in every interval runner; sui_keeper's wait is ref'd and its stream drains on stop", () => {
+  for (const rel of INTERVAL_RUNNERS) {
+    assert.match(code(rel), /drainInFlight\(\(\) => loop\.idle\(\)/, `${rel}: shutdown drains the in-flight cycle before releasing the lock`);
+  }
+  const sui = code("sui_mev_bot/sui_keeper.mjs");
+  const start = sui.indexOf("async function runKeeperLoop(");
+  const end = sui.indexOf("async function runArmedCli(");
+  assert.ok(start > 0 && end > start, "sui_keeper runKeeperLoop found");
+  const loopFn = sui.slice(start, end);
+  assert.doesNotMatch(loopFn, /\.unref\b/, "sui_keeper: the pollMs wait keeps the process alive (never unref'd)");
+  assert.match(loopFn, /finally\s*\{\s*await\s+keeper\.stopStream\(\);?\s*\}/, "sui_keeper: stopStream() (which drains the in-flight tick) runs in a finally");
+  assert.doesNotMatch(sui, /rpc\.onCheckpoint\(\s*async\b/, "sui_keeper: the checkpoint callback is a sync wake");
+  assert.match(sui, /while \(streamRun \|\| inFlight\)/, "sui_keeper: stopStream() awaits the in-flight wake run and tick");
+});

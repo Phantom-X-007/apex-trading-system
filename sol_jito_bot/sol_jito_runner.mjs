@@ -70,7 +70,7 @@ import {
   toStrictBigInt,
 } from "./sol_rpc_safety.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
-import { createPushHeadGate, createPushTriggerSet } from "../keepers_evm/push_trigger.mjs";
+import { createPushHeadGate, createPushTriggerSet, drainInFlight, SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE, SHUTDOWN_DRAIN_TIMEOUT_MS } from "../keepers_evm/push_trigger.mjs";
 import { createLoopbackBusTrigger } from "../keepers_evm/loopback_bus_trigger.mjs";
 import {
   DEFAULT_MAX_TIP_SHARE_BP,
@@ -2317,15 +2317,34 @@ async function startSolPushLoop({ cfg, deps, log, label, runCycle, onStop }) {
   const timer = setInterval(() => {
     if (!stopped && solPush?.pollTick()) void loop.trigger();
   }, cfg.pollMs);
+  // W68 round 6 (Gemini P1, finding 2): drain BEFORE release. Synchronously stop (queued runs become no-ops), clear the
+  // poll timer, close the relay bus and drop the signal handlers; then await the ONE in-flight cycle and only then run
+  // onStop (which releases the armed runtime's signer lock): a replacement can never take the lock while a bundle of
+  // this process is between sign and send, and an in-flight reduce-only bundle finishes with the lock held. Bounded by
+  // SHUTDOWN_DRAIN_TIMEOUT_MS: on timeout onStop is NOT run (the lock stays held) and a direct run exits the process
+  // (see push_trigger.mjs for the trade-off). Returns a promise resolving { drained }.
+  let stopping = null;
   const stop = () => {
-    if (stopped) return;
+    if (stopping) return stopping;
     stopped = true;
     clearInterval(timer);
     solPush?.close();
     process.removeListener("SIGINT", stop);
     process.removeListener("SIGTERM", stop);
-    onStop();
-    process.exitCode = 0;
+    stopping = (async () => {
+      const { drained } = await drainInFlight(() => loop.idle(), { timeoutMs: deps.shutdownDrainTimeoutMs ?? SHUTDOWN_DRAIN_TIMEOUT_MS });
+      if (!drained) {
+        log("[sol_jito_runner] SHUTDOWN_DRAIN_TIMEOUT: the in-flight cycle did not finish; exiting with the signer lock held\n");
+        process.exitCode = SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE;
+        const exit = deps.exitOnDrainTimeout ?? (isDirectRun ? (c) => process.exit(c) : null);
+        if (typeof exit === "function") exit(SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE);
+        return { drained: false };
+      }
+      onStop();
+      process.exitCode = 0;
+      return { drained: true };
+    })();
+    return stopping;
   };
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);

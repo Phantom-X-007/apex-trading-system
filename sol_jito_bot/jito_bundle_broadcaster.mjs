@@ -573,7 +573,7 @@ function reapStaleLock(file, holder, pid, isAlive) {
  * hard link. A live or unreadable holder refuses; a dead holder's lock is reaped under `<lock>.reap`.
  */
 export function acquireSolSignerLock({ pubkey, dir = DEFAULT_SIGNER_LOCK_DIR, pid = process.pid, isAlive = pidAlive, nowFn = () => Date.now() } = {}) {
-  if (!isValidPubkey(pubkey)) return { ok: false, file: null, reason: "SIGNER_LOCK_INVALID_PUBKEY", release: () => false };
+  if (!isValidPubkey(pubkey)) return { ok: false, file: null, reason: "SIGNER_LOCK_INVALID_PUBKEY", release: () => false, held: () => false };
   const file = signerLockPath(pubkey, dir);
   let held = false;
   const release = () => {
@@ -586,7 +586,11 @@ export function acquireSolSignerLock({ pubkey, dir = DEFAULT_SIGNER_LOCK_DIR, pi
       return false;
     }
   };
-  const refuse = (reason) => ({ ok: false, file, reason, release: () => false });
+  // W68 round 6 (Gemini P1, finding 2): still held = not released by this handle AND the lock file still names this pid
+  // (a reaped or replaced lock, or an unreadable file, is not held: fail closed). The executor re-checks it right before
+  // the durable SIGNED_PRE_SEND write, so a handle released mid-submit can never send.
+  const isHeld = () => held && readLockPid(file) === pid;
+  const refuse = (reason) => ({ ok: false, file, reason, release: () => false, held: () => false });
   try {
     fs.mkdirSync(dir, { recursive: true });
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -603,7 +607,7 @@ export function acquireSolSignerLock({ pubkey, dir = DEFAULT_SIGNER_LOCK_DIR, pi
       const holder = code === "EEXIST" ? readLockPid(file) : null;
       if (!code || holder === pid) {
         held = true;
-        return { ok: true, file, reason: "OK", release };
+        return { ok: true, file, reason: "OK", release, held: isHeld };
       }
       if (code !== "EEXIST") return refuse(`SIGNER_LOCK_UNAVAILABLE (${code})`);
       if (holder == null) return refuse("SIGNER_LOCK_CORRUPT: delete it once no process signs with this key");
@@ -1328,6 +1332,10 @@ export function createLiveBundleExecutor({
       if (!gateAgain?.ok) return refuse("risk_latch", gateAgain?.reason ?? "SOL_LIVE_LOSS_LATCHED");
     }
     if (journal.get(signed.txSignature)) return refuse("journal", "ALREADY_JOURNALED");
+    // W68 round 6 (Gemini P1, finding 2): the signer lock may have been released while this submit awaited its pre-state /
+    // simulation (shutdown); a replacement process may already sign with this key. Re-check it synchronously right
+    // before the durable SIGNED_PRE_SEND write (zero awaits from here to sendBundle's request): not held => never sent.
+    if (typeof signerLock.held === "function" && !signerLock.held()) return refuse("lock", "SIGNER_LOCK_NOT_HELD", { txSignature: signed.txSignature });
     try {
       assertJitoBackrunBundle([signed.base64], { ourFeePayer: signer.publicKey });
     } catch (err) {

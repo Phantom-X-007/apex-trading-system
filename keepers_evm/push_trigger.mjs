@@ -325,6 +325,42 @@ export function createPollDeadline({ pollMs, monoNow = () => performance.now() }
   });
 }
 
+/**
+ * W68 round 6 (Gemini P1, finding 2): the bound on a shutdown drain. A runner stops in this order: (1) synchronously stop
+ * new work (stopped flag, poll timer cleared, push stream closed), (2) await the ONE in-flight cycle (`stopped` makes any
+ * queued run a no-op, so that is at most one cycle), (3) only then release the signer lock / close the live session. An
+ * in-flight reduce-only / FLATTEN action therefore always finishes with the lock held. A hung RPC must not make the
+ * process unkillable, so the drain gives up after this long; the runner then exits WITHOUT releasing the lock while JS
+ * can still run (the process `exit` hook removes it once nothing can sign any more, and a dead holder's lock is reaped by
+ * the existing stale-lock takeover). A second SIGINT / SIGTERM during the drain hits the default handler (the runner's
+ * handlers are removed in step 1) and kills the process at once: the same crash path.
+ */
+export const SHUTDOWN_DRAIN_TIMEOUT_MS = 30_000;
+/** Exit code when the drain timed out (the in-flight cycle never finished; the lock was NOT released by the runner). */
+export const SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE = 4;
+
+/**
+ * Awaits `waitIdle()` (the coalesced loop's in-flight cycle) for at most `timeoutMs`. Resolves `{ drained: true }` once
+ * it settled (a rejection counts: the cycle is over) or `{ drained: false }` on timeout. The timer is cleared either way.
+ */
+export async function drainInFlight(waitIdle, { timeoutMs = SHUTDOWN_DRAIN_TIMEOUT_MS } = {}) {
+  let timer = null;
+  const timedOut = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({ drained: false }), timeoutMs);
+  });
+  try {
+    const idle = Promise.resolve()
+      .then(() => (typeof waitIdle === "function" ? waitIdle() : waitIdle))
+      .then(
+        () => ({ drained: true }),
+        () => ({ drained: true }),
+      );
+    return await Promise.race([idle, timedOut]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Adapts a bot's newHeads `onHead` payload ({ blockNumber | number, timestampS, hash }) to a gate head. */
 export function evmHeadToGateHead(h = {}) {
   const ts = typeof h.timestampS === "bigint" ? h.timestampS * 1000n : typeof h.timestampS === "number" ? h.timestampS * 1000 : null;

@@ -1167,6 +1167,9 @@ export function createSuiKeeper({
   let cachedBalance = null; // { balance, fetchedAtMs }
   let telemetryFault = false;
   let unsubscribeStream = null;
+  // W68 round 6: set by stopStream(); a checkpoint or a queued wake after it never starts a tick.
+  let streamStopped = false;
+  let streamRun = null;
   let tickSeq = 0;
   let pendingWaveHadUnresolved = false;
 
@@ -2780,6 +2783,7 @@ export function createSuiKeeper({
   }
 
   async function startStream({ onReport = null, gate = null, set = null } = {}) {
+    streamStopped = false;
     if (typeof rpc.onCheckpoint === 'function' && !unsubscribeStream) {
       // W68: with a push gate, each checkpoint is a WAKE-UP only (round 4: no verification, no watermark; the tick reads
       // its own checkpoint). Wakes are coalesced latest-wins: a checkpoint landing mid-tick queues exactly one follow-up
@@ -2788,29 +2792,36 @@ export function createSuiKeeper({
       const takeWake = set
         ? async () => Object.keys(await set.takeWakes()).length > 0
         : async () => gate.take() !== null;
-      let streamRun = null;
       let streamQueued = false;
       const report = (rep) => {
         if (typeof onReport !== 'function' || !rep) return;
         try { onReport(rep); } catch { /* isolate callback errors */ }
       };
       const kick = () => {
+        if (streamStopped) return;
         if (streamRun) {
           streamQueued = true;
           return;
         }
-        streamRun = (async () => {
+        const run = (async () => {
           do {
             streamQueued = false;
             try {
-              if (await takeWake()) report(await tick());
+              if (streamStopped) break;
+              if (!(await takeWake()) || streamStopped) continue; // stopped during the wake spacing: no tick
+              report(await tick());
             } catch { /* tick() records its own failures */ }
-          } while (streamQueued);
-        })().finally(() => { streamRun = null; });
+          } while (streamQueued && !streamStopped);
+        })().finally(() => { if (streamRun === run) streamRun = null; });
+        streamRun = run;
       };
       unsubscribeStream = rpc.onCheckpoint((header) => {
+        if (streamStopped) return;
         if (gate) {
-          if (gate.offer({ seq: header?.seq, timestampMs: header?.timestampNum ?? null, hash: header?.digest ?? null })) kick();
+          if (gate.offer({ seq: header?.seq, timestampMs: header?.timestampNum ?? null, hash: header?.digest ?? null })) {
+            set?.notePush?.();
+            kick();
+          }
           return;
         }
         const run = tick();
@@ -2826,13 +2837,21 @@ export function createSuiKeeper({
     }
   }
 
+  /**
+   * W68 round 6 (Gemini P1, finding 1): stop new wakes synchronously, stop the transport stream, then await the in-flight
+   * wake run and tick, so the armed caller releases the signer lock only after the active tick is done.
+   */
   async function stopStream() {
+    streamStopped = true;
     if (unsubscribeStream) {
       unsubscribeStream();
       unsubscribeStream = null;
     }
     if (typeof rpc.stopStream === 'function') {
       await rpc.stopStream();
+    }
+    while (streamRun || inFlight) {
+      try { await (streamRun ?? inFlight); } catch { /* tick() records its own failures */ }
     }
   }
 
@@ -3415,17 +3434,37 @@ export function createSuiCheckpointGate({ maxHeadAgeMs = 5_000, now = Date.now }
   return createPushHeadGate({ label: 'sui_checkpoints', unit: 'checkpoint', expectedIntervalMs: 250, maxHeadAgeMs, now });
 }
 
-async function runKeeperLoop({ keeper, once, streamMode, pollMs, stdout, maxHeadAgeMs = 5_000, now = Date.now }) {
+async function runKeeperLoop({ keeper, once, streamMode, pollMs, stdout, maxHeadAgeMs = 5_000, now = Date.now, stopSignal = null }) {
   if (once) {
     const report = await keeper.tick();
     stdout(`${redactUrl(stringify(report))}\n`);
     return ONCE_SUCCESS_REASONS.has(report.reason) ? 0 : 1;
   }
 
+  // W68 round 6 (Gemini P1, finding 1): the pollMs wait is REF'd (it is what keeps a stream-mode process alive: the
+  // fallback checkpoint poller and idle sockets are unref'd) and interruptible: onStop clears it and resolves it at once,
+  // so SIGINT / SIGTERM never waits out pollMs. A tick in flight is awaited, never abandoned: stopStream() drains the
+  // stream's tick before the armed caller's finally closes the signer and releases the lock. `stopSignal` (an
+  // AbortSignal) calls the same onStop: the CLI wires it to a test-only stdin "stop" line (SUI_MEV_TEST_STDIN_STOP=1),
+  // because a subprocess test cannot deliver SIGTERM portably on Windows.
   let stopping = false;
-  const onStop = () => { stopping = true; };
+  let wakeSleep = null;
+  const onStop = () => {
+    stopping = true;
+    wakeSleep?.();
+  };
+  const sleep = (ms) => new Promise((done) => {
+    if (stopping) {
+      done();
+      return;
+    }
+    const timer = setTimeout(() => { wakeSleep = null; done(); }, ms);
+    wakeSleep = () => { clearTimeout(timer); wakeSleep = null; done(); };
+  });
   process.once('SIGINT', onStop);
   process.once('SIGTERM', onStop);
+  if (stopSignal?.aborted) onStop();
+  else stopSignal?.addEventListener?.('abort', onStop, { once: true });
   try {
     if (streamMode) {
       // W68 push gate: checkpoints (~250 ms) wake ticks; each tick reads its own checkpoint before any candidate. No sane
@@ -3435,15 +3474,15 @@ async function runKeeperLoop({ keeper, once, streamMode, pollMs, stdout, maxHead
       const push = createPushTriggerSet({ gates: [gate], coversAllChains: true, pollMs, now });
       keeper.attachPushTrigger?.(() => push.health());
       const write = (report) => stdout(`${redactUrl(stringify(report))}\n`);
-      await keeper.startStream({ onReport: write, gate, set: push });
-      while (!stopping) {
-        await new Promise((done) => {
-          const timer = setTimeout(done, pollMs);
-          timer.unref?.();
-        });
-        if (!stopping && push.onPollTick()) write(await keeper.tick());
+      try {
+        await keeper.startStream({ onReport: write, gate, set: push });
+        while (!stopping) {
+          await sleep(pollMs);
+          if (!stopping && push.onPollTick()) write(await keeper.tick());
+        }
+      } finally {
+        await keeper.stopStream();
       }
-      await keeper.stopStream();
       return 0;
     }
 
@@ -3451,12 +3490,14 @@ async function runKeeperLoop({ keeper, once, streamMode, pollMs, stdout, maxHead
       const report = await keeper.tick();
       stdout(`${redactUrl(stringify(report))}\n`);
       if (stopping) break;
-      await new Promise((done) => setTimeout(done, pollMs));
+      await sleep(pollMs);
     } while (!stopping);
     return 0;
   } finally {
+    wakeSleep?.();
     process.removeListener('SIGINT', onStop);
     process.removeListener('SIGTERM', onStop);
+    stopSignal?.removeEventListener?.('abort', onStop);
   }
 }
 
@@ -3535,7 +3576,7 @@ async function runArmedCli({ once, streamMode, pollMs, effectiveEnv, deps, stdou
   };
   process.once('exit', releaseAll);
   try {
-    return await runKeeperLoop({ keeper, once, streamMode, pollMs, stdout, maxHeadAgeMs: streamMaxHeadAgeMs, now: deps.now ?? Date.now });
+    return await runKeeperLoop({ keeper, once, streamMode, pollMs, stdout, maxHeadAgeMs: streamMaxHeadAgeMs, now: deps.now ?? Date.now, stopSignal: deps.stopSignal ?? null });
   } finally {
     releaseAll();
     process.removeListener('exit', releaseAll);
@@ -3661,11 +3702,37 @@ export async function runCli(args = process.argv.slice(2), deps = {}) {
     ...(deps.now ? { now: deps.now } : {}),
   });
 
-  return runKeeperLoop({ keeper, once, streamMode, pollMs, stdout, maxHeadAgeMs: config.maxAgeMs, now: deps.now ?? Date.now });
+  return runKeeperLoop({ keeper, once, streamMode, pollMs, stdout, maxHeadAgeMs: config.maxAgeMs, now: deps.now ?? Date.now, stopSignal: deps.stopSignal ?? null });
+}
+
+/**
+ * W68 round 6: test-only stop channel (SUI_MEV_TEST_STDIN_STOP=1). A "stop" line on stdin calls the same onStop as
+ * SIGINT / SIGTERM; on Windows a child cannot receive a catchable SIGTERM, so the subprocess shutdown test uses this.
+ * stdin is unref'd: the channel never keeps the process alive by itself. It only stops; it reads nothing else.
+ */
+function testStdinStopSignal(env = process.env) {
+  if (env.SUI_MEV_TEST_STDIN_STOP !== '1') return { signal: null, close: () => {} };
+  const ac = new AbortController();
+  let buf = '';
+  const onData = (chunk) => {
+    buf = `${buf}${chunk}`.slice(-64);
+    if (/(^|\n)stop\r?\n/.test(buf)) ac.abort();
+  };
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', onData);
+  process.stdin.unref?.();
+  return {
+    signal: ac.signal,
+    close: () => {
+      process.stdin.off('data', onData);
+      process.stdin.pause();
+    },
+  };
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  runCli(process.argv.slice(2)).then(
+  const stdinStop = testStdinStopSignal();
+  runCli(process.argv.slice(2), stdinStop.signal ? { stopSignal: stdinStop.signal } : {}).finally(() => stdinStop.close()).then(
     (code) => { process.exitCode = code; },
     (err) => {
       const code = err instanceof SuiLiveArmViolationError ? DISARMED_EXIT_CODE : 1;
