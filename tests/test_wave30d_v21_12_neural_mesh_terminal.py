@@ -134,7 +134,9 @@ def w30d_offline_bundle(tmp_path_factory: pytest.TempPathFactory) -> dict[str, A
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=120,
+        # The full offline refresh takes ~110 s on the owner's PC and longer on the 2-vCPU CI runner, where a 120 s cap timed the
+        # module fixture out (every test in the file then errored, 2026-12-05 nightly). Still bounded, never a hang.
+        timeout=600,
         check=True,
     )
     report = json.loads(proc.stdout)
