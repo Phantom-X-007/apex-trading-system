@@ -182,7 +182,10 @@ closed: inside one file the scan errors (`INPUT_FILE_INVALID`), across scanners 
   `PYTH_MAINNET_FEED_IDS` table (copied from `apex/live_public_feeds.py`; a test checks they match). A feed row whose
   `asset` is not subscribed has no Hermes mid: add its id to `ORACLE_LAG_WS_PRICE_IDS_JSON` from Pyth's published
   price-feed id list before arming. The code's own default when the variable is unset is still `hyperliquid_allmids`
-  (no witness), so copy `env.example`.
+  (no witness), so copy `env.example`. An armed run (`ORACLE_REBASE_LIVE_ARMED=1`) without the witness (protocol not
+  `pyth_hermes`, no URL, or no price id) is refused with `LIVE_ARMED_REFUSED`, exit `2`, before the key is read, the
+  signer lock taken or any RPC opened, whatever `ORACLE_LAG_ENABLED` says (rebase and pendle need the witness too).
+  Under the fleet supervisor the forwarded `deploy/.env` values win over this bot's own `.env`.
 - **Choosing an endpoint.** The public endpoint is rate-limited and best-effort: fine for the read-only plane, a
   soak, or a small armed run. For a sustained armed run use a paid / private Hermes provider: same protocol, its
   `wss://` URL with the key in the path (never `user:pass@`; it is redacted in every log line). One stream serves all
