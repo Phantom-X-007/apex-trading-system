@@ -1384,7 +1384,7 @@ function anchorUpAt(ev, monoS) {
   return ev.anchorOffsetS + MONOTONIC_DRIFT_PER_S * Math.max(0, monoS - ev.anchorMonoS);
 }
 
-function recordAttestedHead(ev, block, monoS, { reset = false, wallS = null } = {}) {
+function recordAttestedHead(ev, block, monoS, { reset = false, wallS = null, skewCorroborated = false } = {}) {
   if (ev.maxNumber === null || block.number > ev.maxNumber) ev.maxNumber = block.number;
   const offset = Number(block.timestamp) - monoS;
   const anchor = anchorAt(ev, monoS);
@@ -1392,7 +1392,10 @@ function recordAttestedHead(ev, block, monoS, { reset = false, wallS = null } = 
   if (reset || anchor === null || offset > anchor) {
     ev.anchorOffsetS = offset;
     ev.anchorMonoS = monoS;
-    ev.anchorWallSkewS = Number.isFinite(wallS) ? Number(block.timestamp) - wallS : null;
+    // a skew that RELAXES the wall-clock fork checks (> FUTURE_SKEW_S) is recorded only when a distinct provider agreed
+    // on this head's time; a lone wall-future head (e.g. a cold-start fork) leaves the previous skew in place
+    const skew = Number.isFinite(wallS) ? Number(block.timestamp) - wallS : null;
+    ev.anchorWallSkewS = skew === null || skew <= FUTURE_SKEW_S || skewCorroborated ? skew : (ev.anchorWallSkewS ?? null);
   }
 }
 
@@ -1641,7 +1644,8 @@ export function makeFailoverEvmRpc(
     };
     if (verified.length && multi && !askedAll && verified.some(futureSuspect)) {
       const asked = new Set([...verified.map((v) => v.idx), ...failures.keys()]);
-      const rest = everyIdx.filter((idx) => !asked.has(idx));
+      const tAsk = now();
+      const rest = everyIdx.filter((idx) => !asked.has(idx) && tAsk >= eps[idx].penaltyUntil); // a dead endpoint costs one round trip per penalty
       if (rest.length) {
         verified = [...verified, ...(await ask(fast, rest, want, failures))];
         monoS = readMonoS();
@@ -1728,6 +1732,7 @@ export function makeFailoverEvmRpc(
     // an overridden anchor is RESET to this head once it is attested (not merely raised or decayed): its own history
     // is not trusted over the evidence that contradicted it
     const resetAnchor = anchorFutureOverride !== null || anchorStaleOverride !== null;
+    const skewCorroborated = verified.some((w) => hostOf[w.idx] !== hostOf[chosen.idx] && Math.abs(tsOf(w) - tsOf(chosen)) <= FUTURE_SKEW_S);
     const headEvidence = Object.freeze({
       floorNumber: chainEv.maxNumber,
       regressed: chainEv.maxNumber !== null && chosen.block.number + HEAD_REORG_TOLERANCE_BLOCKS < chainEv.maxNumber,
@@ -1748,7 +1753,7 @@ export function makeFailoverEvmRpc(
       endpoint: redactedOf(idx),
       attest: true, // every Multicall3 batch of the scan attests its own chain id, block number and parent hash
       headEvidence,
-      onAttested: () => recordAttestedHead(chainEv, chosen.block, monoS, { reset: resetAnchor, wallS }),
+      onAttested: () => recordAttestedHead(chainEv, chosen.block, monoS, { reset: resetAnchor, wallS, skewCorroborated }),
       // openScan's verdict on whether the anchor ALONE refused this head: kept per chain (since when) until a scan of
       // the chain is no longer refused by the anchor alone; returned so the caller can surface it (never silent)
       onAnchorVerdict: (blocked) => noteAnchorBlocked(chainEv, blocked, now()),

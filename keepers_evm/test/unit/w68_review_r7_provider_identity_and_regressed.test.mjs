@@ -521,3 +521,33 @@ test("r9 P1-2: PC clock 8 s slow (healthy), a fork wall-future but anchor-curren
     assert.deepEqual([r.s3Stale, r.s3Blocked], [null, null], `Date=${honestDate}`);
   }
 });
+
+test("r9b: a cold-start fork 20 s ahead (no Date anywhere) cannot record a wall skew that later switches off the fork check; a +30 s one-cycle fork afterwards is not attested and honest cycles stay admitted (independent review: anchorWallSkewS poisoned, 1,499 honest cycles refused over ~2.5 h)", async () => {
+  const A = "https://rpc.ankr.com/eth/K1";
+  const H = "https://mainnet.infura.io/v3/K2";
+  let forkLead = 20;
+  let utc = T;
+  let mono = 0;
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    const h = honestAt(Math.floor(utc));
+    if (forkLead !== null && url === A) return nodeReply(body, { number: h.number + Math.ceil(forkLead / 12), hash: hashOf(`fork-${utc}-${forkLead}`), timestamp: Math.floor(utc) + forkLead }, null);
+    return nodeReply(body, h, null);
+  };
+  const health = new Map();
+  const mk = () => makeFailoverEvmRpc([A, H], { expectedChainId: 1, fetchImpl, health, retries: 0, now: () => utc * 1_000, monotonicNow: () => mono });
+  resetFailoverHealth();
+  const cycle = async () => { const s = await openScan(mk(), { expectedChainId: 1 }); await touch(s); return s; };
+  const step = async (dt) => { utc += dt; mono += dt * 1_000; return cycle(); };
+  await cycle(); // cold start: the active endpoint serves a +20 s fork
+  forkLead = null;
+  for (let i = 0; i < 40; i++) await step(3);
+  utc += 3; mono += 3_000;
+  forkLead = 30; // ONE cycle
+  await cycle();
+  forkLead = null;
+  let refused = 0;
+  for (let i = 0; i < 40; i++) if ((await step(3)).staleReason !== null) refused += 1;
+  resetFailoverHealth();
+  assert.equal(refused, 0, `${refused}/40 honest cycles refused after the glitch`);
+});
