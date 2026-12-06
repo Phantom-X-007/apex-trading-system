@@ -344,12 +344,12 @@ describe("W68 round 3 P2-a: an Euler plan whose batch simulation reverts cannot 
         ...BAD.map((v, i) => readyEuler(liquidator, { opportunityId: `bad-${i}`, violator: v, expectedNetUsdMicro: 1_000_000_000n })),
         readyEuler(liquidator, { opportunityId: "good", violator: GOOD, expectedNetUsdMicro: 80_000_000n }),
       ];
-      const c1 = await live.execute({ morpho: { plans: [] }, euler: { plans }, nowMs: NOW });
+      const c1 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans }, nowMs: NOW });
       assert.deepEqual(c1.results.map((r) => [r.id, r.outcome]), BAD.map((_, i) => [`euler_evc:bad-${i}`, "SIMULATION_FAILED"]));
       assert.deepEqual(c1.planSkips.map((s) => [s.id, s.reason.split(":")[0]]), [["euler_evc:good", "MAX_PLANS_PER_CYCLE"]]);
       assert.equal(sentCount(mock), 0);
       // cycle 2: the reverting plans sit out, the healthy one takes a slot and is signed
-      const c2 = await live.execute({ morpho: { plans: [] }, euler: { plans }, nowMs: NOW });
+      const c2 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans }, nowMs: NOW });
       assert.deepEqual(c2.results.map((r) => [r.id, r.outcome]), [["euler_evc:good", "BROADCAST"]], JSON.stringify(c2.results));
       assert.deepEqual(c2.planSkips.map((s) => [s.id, s.reason.split(":")[0]]), BAD.map((_, i) => [`euler_evc:bad-${i}`, "SIM_REVERT_COOLDOWN"]));
       assert.equal(c2.broadcast, 1);
@@ -391,7 +391,7 @@ describe("W68 round 3 P2-a: an Euler plan whose batch simulation reverts cannot 
     const liquidator = LP.evcSubAccount(signer.address, 255);
     const reads = [];
     const { plans, skipped } = await LP.buildEulerEvcPlans({
-      eulerPlans: [readyEuler(liquidator, { opportunityId: "hot", violator: addr(0x111), expectedNetUsdMicro: 9_000_000_000n }), readyEuler(liquidator, { opportunityId: "ok", violator: addr(0x222) })],
+      scanBlock: 20_000_000n, eulerPlans: [readyEuler(liquidator, { opportunityId: "hot", violator: addr(0x111), expectedNetUsdMicro: 9_000_000_000n }), readyEuler(liquidator, { opportunityId: "ok", violator: addr(0x222) })],
       routes: new Map([[VAULT, eulerRoute(1)]]), evc: EVC, chainId: 1, signerAddress: signer.address, liquidatorSubAccountId: 255, nowMs: NOW, nativeUsdMicro: ETH_USD,
       maxPlans: 1, cooldown: (key) => (key.startsWith("euler_evc:hot|") ? "reverted" : null),
       ethCall: async (_cid, { data }) => {
@@ -427,9 +427,9 @@ describe("W68 round 3 P2-a: an Euler plan whose batch simulation reverts cannot 
     await withArmed({ euler: eulerRoute(1), onCall }, async ({ live, mock, liquidator }) => {
       const p0 = readyEuler(liquidator, { opportunityId: EUL.eulerOpportunityId("ethereum", VAULT, sub0), violator: sub0, expectedNetUsdMicro: 1_000_000_000n });
       const p1 = readyEuler(liquidator, { opportunityId: EUL.eulerOpportunityId("ethereum", VAULT, sub1), violator: sub1, expectedNetUsdMicro: 80_000_000n });
-      const c1 = await live.execute({ morpho: { plans: [] }, euler: { plans: [p0] }, nowMs: NOW });
+      const c1 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [p0] }, nowMs: NOW });
       assert.deepEqual(c1.results.map((r) => r.outcome), ["SIMULATION_FAILED"]);
-      const c2 = await live.execute({ morpho: { plans: [] }, euler: { plans: [p0, p1] }, nowMs: NOW });
+      const c2 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [p0, p1] }, nowMs: NOW });
       assert.deepEqual(c2.results.map((r) => [r.id, r.outcome]), [[`euler_evc:${p1.opportunityId}`, "BROADCAST"]], JSON.stringify(c2));
       assert.deepEqual(c2.planSkips.map((s) => [s.id, s.reason.split(":")[0]]), [[`euler_evc:${p0.opportunityId}`, "SIM_REVERT_COOLDOWN"]]);
       assert.equal(sentCount(mock) > 0, true);
@@ -442,7 +442,7 @@ describe("W68 round 3 P2-a: an Euler plan whose batch simulation reverts cannot 
     const keys = [];
     const opp = readyEuler(liquidator, { opportunityId: "same", violator: addr(0x111) });
     const { cooldownKeys } = await LP.buildEulerEvcPlans({
-      eulerPlans: [opp], routes: new Map([[VAULT, eulerRoute(1)]]), evc: EVC, chainId: 1, signerAddress: signer.address, liquidatorSubAccountId: 255,
+      scanBlock: 20_000_000n, eulerPlans: [opp], routes: new Map([[VAULT, eulerRoute(1)]]), evc: EVC, chainId: 1, signerAddress: signer.address, liquidatorSubAccountId: 255,
       nowMs: NOW, nativeUsdMicro: ETH_USD, maxPlans: 1, cooldown: (k) => { keys.push(k); return null; },
       ethCall: async () => `0x${w64(1_000n)}${w64(10_000n)}`,
     });

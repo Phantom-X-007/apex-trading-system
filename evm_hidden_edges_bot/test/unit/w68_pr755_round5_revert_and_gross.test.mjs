@@ -101,7 +101,7 @@ describe("P1: a -32603-wrapped revert on rpc1 never fails over to a lagging rpc2
         return mock.fetchImpl(LH.RPC_URL, init);
       };
       await withEulerSession({ extraEnv: TWO_URLS, fetchFor }, async (live, mock) => {
-        const res = await live.execute({ morpho: { plans: [] }, euler: { plans: [eulerPlan(mock.signer.address)] }, nowMs: NOW });
+        const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [eulerPlan(mock.signer.address)] }, nowMs: NOW });
         assert.equal(res.results[0].outcome, "SIMULATION_FAILED");
         assert.equal(res.results[0].reason, "REVERTED");
         assert.equal(mock.state.relayLog.length, 0);
@@ -137,7 +137,7 @@ describe("P1: a -32603-wrapped revert on rpc1 never fails over to a lagging rpc2
       return mock.fetchImpl(LH.RPC_URL, init);
     };
     await withEulerSession({ extraEnv: TWO_URLS, fetchFor: rateLimited }, async (live, mock) => {
-      const r1 = await live.execute({ morpho: { plans: [] }, euler: { plans: [eulerPlan(mock.signer.address, "rate-limited")] }, nowMs: NOW });
+      const r1 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [eulerPlan(mock.signer.address, "rate-limited")] }, nowMs: NOW });
       assert.equal(r1.results[0].outcome, "SIMULATION_FAILED");
       assert.equal(r1.results[0].reason, "REVERTED");
       assert.deepEqual(asked, ["rpc1.live.invalid"]);
@@ -150,11 +150,11 @@ describe("P1: a -32603-wrapped revert on rpc1 never fails over to a lagging rpc2
     };
     await withEulerSession({ extraEnv: TWO_URLS, fetchFor: down }, async (live, mock) => {
       const plan = eulerPlan(mock.signer.address, "healthy-plan");
-      const r1 = await live.execute({ morpho: { plans: [] }, euler: { plans: [plan] }, nowMs: NOW });
+      const r1 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [plan] }, nowMs: NOW });
       assert.equal(r1.results[0].outcome, "SIMULATION_FAILED");
       assert.equal(r1.results[0].reason, "REVERTED_TRANSPORT");
       assert.equal(live.eulerCooldown.size, 0);
-      const r2 = await live.execute({ morpho: { plans: [] }, euler: { plans: [plan] }, nowMs: NOW });
+      const r2 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [plan] }, nowMs: NOW });
       assert.ok(!r2.planSkips.some((s) => /SIM_REVERT_COOLDOWN/.test(s.reason)), JSON.stringify(r2.planSkips));
       assert.equal(mock.state.relayLog.length, 0);
     });
@@ -191,13 +191,13 @@ describe("P2: Euler EOA plans gate on the profit before gas; the after-gas net o
       routes: new Map([[VAULT, ROUTE]]), evc: EVC, chainId: 1, signerAddress: signer, liquidatorSubAccountId: 255, nowMs: NOW,
       nativeUsdMicro: 3_000_000_000n, ethCall: async (_c, { to }) => (to === VAULT ? `0x${LH.word(1_000n)}${LH.word(1_100n)}` : `0x${LH.word(0n)}`),
     };
-    const withGross = await LP.buildEulerEvcPlans({ ...args, eulerPlans: [{ ...base, expectedGrossUsdMicro: 21_000_000n }] });
+    const withGross = await LP.buildEulerEvcPlans({ scanBlock: 20_000_000n, ...args, eulerPlans: [{ ...base, expectedGrossUsdMicro: 21_000_000n }] });
     assert.equal(withGross.plans[0].expectedProfitWei, E.usdMicroToWei(21_000_000n, 3_000_000_000n));
     assert.equal(withGross.plans[0].rankProfitWei, E.usdMicroToWei(10_000_000n, 3_000_000_000n));
-    const netOnly = await LP.buildEulerEvcPlans({ ...args, eulerPlans: [base] });
+    const netOnly = await LP.buildEulerEvcPlans({ scanBlock: 20_000_000n, ...args, eulerPlans: [base] });
     assert.equal(netOnly.plans[0].expectedProfitWei, E.usdMicroToWei(10_000_000n, 3_000_000_000n));
     // a before-gas figure under the net (malformed) never raises the gate above the net
-    const low = await LP.buildEulerEvcPlans({ ...args, eulerPlans: [{ ...base, expectedGrossUsdMicro: 1_000_000n }] });
+    const low = await LP.buildEulerEvcPlans({ scanBlock: 20_000_000n, ...args, eulerPlans: [{ ...base, expectedGrossUsdMicro: 1_000_000n }] });
     assert.equal(low.plans[0].expectedProfitWei, E.usdMicroToWei(10_000_000n, 3_000_000_000n));
   });
 
@@ -218,7 +218,7 @@ describe("P2: Euler EOA plans gate on the profit before gas; the after-gas net o
       const r = evaluate(mock.signer.address);
       assert.equal(r.grossProfitUsdMicro - r.dexSwapCostUsdMicro - r.evcBatchFlashFeeUsdMicro, 21_483_376n); // $21.48 before gas
       const plan = HE.simulateEulerBatch(r, cfg.euler.optimizer);
-      const res = await live.execute({ morpho: { plans: [] }, euler: { plans: [plan] }, nowMs: NOW });
+      const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [plan] }, nowMs: NOW });
       assert.equal(res.results[0].outcome, "BROADCAST", JSON.stringify(res.results[0], (_k, v) => (typeof v === "bigint" ? v.toString() : v)));
       assert.ok(mock.state.relayLog.length > 0);
     });

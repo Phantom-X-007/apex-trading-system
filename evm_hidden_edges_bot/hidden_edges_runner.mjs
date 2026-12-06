@@ -1857,6 +1857,8 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
           eulerPlans: euler?.plans ?? [], routes: routes.euler, evc: cfg.euler.evc, chainId: cfg.euler.chainId, signerAddress: session.signerAddress,
           liquidatorSubAccountId: cfg.euler.liquidatorSubAccountId, ethCall: session.ethCall, nowMs, nativeUsdMicro: nativeUsdFor,
           maxPlans: armedConfig.maxPlansPerCycle ?? 4, cooldown: (id) => eulerCooldown.reasonFor(id, cycle),
+          // W68 round 7: checkLiquidation is pinned to the block the Euler scan read (its head), never "latest"
+          scanBlock: euler?.summary?.block ?? null,
         })
         : { plans: [], skipped: [] };
       // Last gate before the signer, on the built plan itself: whatever produced it, a plan whose chain id is not a

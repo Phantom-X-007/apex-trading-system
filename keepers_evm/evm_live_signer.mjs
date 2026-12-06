@@ -42,6 +42,8 @@ export const EVM_LIVE_SIGNER_SCHEMA = "APEX_EVM_LIVE_SIGNER_V1";
 export const PENDING_TX_SCHEMA = "APEX_EVM_LIVE_PENDING_TX_V1";
 export const DEFAULT_SIGNER_LOCK_DIR = path.join(REPO_ROOT, "state", "paper");
 export const DEFAULT_TELEMETRY_MAX_AGE_MS = 30_000;
+/** W68 round 7: default bound on the age of the head block executeOne signs against (STALE_HEAD beyond it). */
+export const DEFAULT_MAX_HEAD_AGE_MS = 30_000;
 export const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 export const MAX_UINT256 = (1n << 256n) - 1n;
 export const GWEI = 1_000_000_000n;
@@ -948,8 +950,10 @@ export async function postJson(url, body, { fetchImpl = globalThis.fetch, timeou
  * internal error (-32603), a resource that is unavailable or a request that timed out (-32002), or the same said in
  * words. Another endpoint (or the same one a moment later) can answer it. A contract revert (code 3, revert data, or
  * "execution reverted") is never one: every endpoint would give the same answer.
- * W68 round 6: read ONLY for unpinned, non-gating reads (session open, fee reads, receipts, nonces), where a misread
- * cannot lead to a broadcast. The simulation / profit-gate calls are `pinned` and never consult it (createLiveReadRpc).
+ * W68 round 6: read ONLY for unpinned, non-gating reads (session open, telemetry balances, receipts, nonces), where a
+ * misread cannot lead to a broadcast. The simulation / profit-gate calls (eth_call, eth_estimateGas and, W68 round 7,
+ * the OP Stack L1 / operator fee reads) are `pinned` and never consult it; executeOne's head read is transport-only and
+ * never consults it either (createLiveReadRpc).
  */
 const CALL_ERROR_WORDING_RE = /revert|invalid opcode|out of gas|gas required exceeds|insufficient funds|nonce/i;
 export function isProviderRpcError(error) {
@@ -992,15 +996,22 @@ export function isUnknownBlockRpcError(error) {
  * call(method, params, { pinned }):
  *   default   a transport failure or a provider error (isProviderRpcError) moves to the next endpoint; any other JSON-RPC
  *             error is the call's answer and is thrown. For reads whose misreading cannot lead to a broadcast (session
- *             open balanceOf, rollup fee reads, receipts, nonces).
+ *             open balanceOf, telemetry, receipts, nonces). Rollup fee reads are pinned since W68 round 7.
  *   pinned    W68 round 6, for the simulation / profit-gate calls of executeOne, whose params name the exact block the
  *             plan is signed against. Only a transport failure (network, HTTP, timeout, malformed answer) or an answer
  *             that the block is unknown (isUnknownBlockRpcError) moves to the next endpoint. ANY other JSON-RPC error, of
  *             whatever shape (-32603 with string / nested / JSON data, code 3, -32000, ...), is final for this call:
  *             thrown with `pinnedFinal`, never failed over, never retried. No error-shape classification sits between a
  *             revert and a broadcast.
+ *   transportOnly  W68 round 7, for executeOne's head read: only a transport failure moves to the next endpoint; ANY
+ *             JSON-RPC error is thrown as is and never moves `active`.
+ *   start     the endpoint index to ask first (executeOne asks the endpoint whose head it accepted); default `active`.
+ * W68 round 7: `active` (the endpoint asked first) returns to the primary (index 0) once primaryRetryMs has passed since
+ * it moved off it, like the scan plane's makeFailoverRpc: one transient blip never pins every later read to a backup.
+ * callWithIndex(...) is call(...) that also says which endpoint answered ({ result, idx }); callAt(idx, method, params)
+ * asks exactly one endpoint once (no failover, `active` untouched).
  */
-export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutMs = 4_000, allow = LIVE_READ_METHODS, retryDelayMs = 150 } = {}) {
+export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutMs = 4_000, allow = LIVE_READ_METHODS, retryDelayMs = 150, primaryRetryMs = 30_000, now = () => Date.now() } = {}) {
   const list = (Array.isArray(urls) ? urls : [urls]).map((u) => String(u ?? "").trim()).filter(Boolean);
   if (!list.length) throw new LiveSignerError("NO_RPC", "no read RPC endpoint");
   for (const u of list) {
@@ -1009,12 +1020,20 @@ export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutM
   }
   let id = 1;
   let active = 0;
-  async function call(method, params = [], { pinned = false } = {}) {
+  let movedAt = 0; // when `active` last moved off the primary
+  const setActive = (idx) => {
+    if (idx !== active) movedAt = now();
+    active = idx;
+  };
+  async function callWithIndex(method, params = [], { pinned = false, transportOnly = false, start = null } = {}) {
     if (!allow.has(method)) throw new LiveSignerError("METHOD_NOT_ALLOWED", `${String(method).slice(0, 40)} is not a live read method`);
+    // W68 round 7: back to the primary once primaryRetryMs has passed since `active` moved off it
+    if (active !== 0 && now() - movedAt >= primaryRetryMs) active = 0;
     let lastErr = null;
     // a provider error fails over to the next endpoint; with a single endpoint it is asked once more after a short pause
     const attempts = list.length === 1 ? 2 : list.length;
-    const first = active; // every endpoint is tried once from the one that last answered, whatever `active` becomes
+    // every endpoint is tried once from the one that last answered (or the one the caller names), whatever `active` becomes
+    const first = Number.isSafeInteger(start) && start >= 0 && start < list.length ? start : active;
     for (let attempt = 0; attempt < attempts; attempt++) {
       if (attempt >= list.length) {
         if (!lastErr?.provider) break;
@@ -1047,25 +1066,47 @@ export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutM
           e.pinnedFinal = true; // the answer for this block, whatever its shape: final, no failover
           throw e;
         }
+        if (transportOnly) throw e; // W68 round 7 (head read): an error answer is final and never moves `active`
         if (isProviderRpcError(out.error)) {
           // the provider's error, in an HTTP 200: try the next endpoint instead of failing the call
           e.provider = true;
           lastErr = e;
           continue;
         }
-        active = idx; // the call's own answer (a revert): this endpoint is healthy
+        setActive(idx); // the call's own answer (a revert): this endpoint is healthy
         throw e;
       }
       if (!("result" in out)) {
         lastErr = transportError("JSON-RPC answer has no result");
         continue;
       }
-      active = idx; // only an endpoint that gave a usable answer becomes the one asked first next time
-      return out.result;
+      setActive(idx); // only an endpoint that gave a usable answer becomes the one asked first next time
+      return { result: out.result, idx };
     }
     throw lastErr ?? transportError("no endpoint answered");
   }
-  return { call, endpoints: list.map(redactUrl), size: list.length };
+  const call = async (method, params = [], opts = {}) => (await callWithIndex(method, params, opts)).result;
+  /** One endpoint, one attempt: no failover, no retry, `active` untouched. Any error (transport or JSON-RPC) is thrown. */
+  async function callAt(idx, method, params = []) {
+    if (!allow.has(method)) throw new LiveSignerError("METHOD_NOT_ALLOWED", `${String(method).slice(0, 40)} is not a live read method`);
+    if (!Number.isSafeInteger(idx) || idx < 0 || idx >= list.length) throw new LiveSignerError("NO_RPC", "no such read endpoint");
+    const out = await postJson(list[idx], { jsonrpc: "2.0", id: id++, method, params }, { fetchImpl, timeoutMs });
+    if (!out || typeof out !== "object" || Array.isArray(out)) throw transportError("malformed JSON-RPC answer");
+    if (out.error) {
+      const e = new LiveSignerError("RPC_ERROR", sanitizeText(out.error.message ?? "rpc error"));
+      e.rpcCode = out.error.code;
+      e.data = out.error.data;
+      throw e;
+    }
+    if (!("result" in out)) throw transportError("JSON-RPC answer has no result");
+    return out.result;
+  }
+  return {
+    call, callWithIndex, callAt, endpoints: list.map(redactUrl), size: list.length,
+    get activeIndex() {
+      return active;
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1610,6 +1651,9 @@ export function loadEvmLiveConfig(env, spec) {
   config.bundleBlocks = guard(() => intEnv(env, `${P}_BUNDLE_BLOCKS`, DEFAULT_BUNDLE_BLOCKS, { min: 1, max: 25 })) ?? DEFAULT_BUNDLE_BLOCKS;
   config.maxPlansPerCycle = guard(() => intEnv(env, `${P}_MAX_PLANS_PER_CYCLE`, 4, { min: 1, max: 32 })) ?? 4;
   config.telemetryRefreshMs = guard(() => intEnv(env, `${P}_GAS_REFRESH_MS`, 10_000, { min: 1_000, max: 25_000 })) ?? 10_000;
+  // W68 round 7: the oldest signer head (PC clock - head.timestamp) executeOne simulates against; capped at the scan
+  // plane's own STALE_HEAD default (90 s), so the signer never acts on a head the scanners would refuse
+  config.maxHeadAgeMs = guard(() => intEnv(env, `${P}_MAX_HEAD_AGE_MS`, DEFAULT_MAX_HEAD_AGE_MS, { min: 2_000, max: 90_000 })) ?? DEFAULT_MAX_HEAD_AGE_MS;
   config.dropAfterMs = guard(() => intEnv(env, `${P}_DROP_AFTER_MS`, 120_000, { min: 10_000, max: 3_600_000 })) ?? 120_000;
   config.gasFloorWei = guard(() => (env?.[`${P}_GAS_FLOOR_ETH`] ? parseDecimalUnits(env[`${P}_GAS_FLOOR_ETH`], 18, `${P}_GAS_FLOOR_ETH`) : 0n)) ?? 0n;
   const treasury = String(env?.APEX_TREASURY_ADDRESS ?? "").trim();
@@ -2364,7 +2408,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       locks.push(lock);
     }
     for (const c of config.chains.values()) {
-      const rpc = deps.readRpcFactory ? deps.readRpcFactory(c) : createLiveReadRpc(c.readRpcUrls, { fetchImpl: deps.fetchImpl });
+      const rpc = deps.readRpcFactory ? deps.readRpcFactory(c) : createLiveReadRpc(c.readRpcUrls, { fetchImpl: deps.fetchImpl, now });
       // every endpoint that answers must be on this chain (a silent one is tolerated: failover skips it); none -> refuse
       const probes = deps.readRpcFactory ? [rpc] : c.readRpcUrls.map((u) => createLiveReadRpc([u], { fetchImpl: deps.fetchImpl }));
       const ids = await Promise.allSettled(probes.map((p) => p.call("eth_chainId", [])));
@@ -2397,7 +2441,8 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       const mark = createNonceMark(nonceMarkPath(stateDir, c.chainId, signer.address), fsImpl);
       // W67 KEEPERS-A-3: one client per read endpoint, so a receipt one lagging backend hides is still found
       const receiptRpcs = deps.receiptRpcsFactory ? deps.receiptRpcsFactory(c) : probes.length > 1 ? probes : [];
-      chains.set(c.chainId, { cfg: c, rpc, receiptRpcs, submitter, journal, mark, telemetry, last: null, lastReconcile: null });
+      // maxHeadBlock: the highest head executeOne accepted on this chain (W68 round 7: a later head below it is refused)
+      chains.set(c.chainId, { cfg: c, rpc, receiptRpcs, submitter, journal, mark, telemetry, last: null, lastReconcile: null, maxHeadBlock: 0n });
     }
   } catch (err) {
     releaseAll();
@@ -2686,16 +2731,21 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
    * OP Stack: an upper bound, at the head block's L1 prices, on what the chain debits on top of gas for ANY type-2
    * transaction to (to, value, data) that this chain's caps allow: getL1FeeUpperBound(size bound) and
    * getOperatorFee(gas cap), both monotonic, so the bound holds whatever nonce, fees and gas limit are signed.
+   * W68 round 7 (P1-2): this IS a profit / cost gate, so both reads are pinned to the simulation block (`blockTag`, the
+   * head executeOne accepted) and sent `pinned`: a lagging endpoint can only say it lacks that block (failover to a
+   * caught-up one), and any other error answer (a rate limit included) is final -> L1_FEE_UNAVAILABLE, nothing signed.
+   * An older block's L1 price can never stand in for the head's.
    * Never throws: { l1Wei, operatorWei, sizeBound } or { problem } (missing, malformed or zero -> the caller refuses).
    */
-  async function readOpStackFee(ch, { to, value, data, gasCap }) {
+  async function readOpStackFee(ch, { to, value, data, gasCap, blockTag, start = null }) {
     try {
       const c = ch.cfg;
       const sizeBound = BigInt(unsignedEip1559Length({
         chainId: c.chainId, nonce: 2n ** 64n - 2n, maxPriorityFeePerGas: c.maxPriorityFeeWei, maxFeePerGas: c.maxFeeWei + c.maxPriorityFeeWei,
         gasLimit: c.maxGasLimit, to, value, data,
       }));
-      const view = (sel, arg) => ch.rpc.call("eth_call", [{ to: OP_GAS_PRICE_ORACLE, data: `${sel}${arg.toString(16).padStart(64, "0")}` }, "latest"]);
+      if (blockTag === undefined || blockTag === null || blockTag === "latest") return { problem: "L1_FEE_UNPINNED: no simulation block to read the fee at" };
+      const view = (sel, arg) => ch.rpc.call("eth_call", [{ to: OP_GAS_PRICE_ORACLE, data: `${sel}${arg.toString(16).padStart(64, "0")}` }, blockTag], { pinned: true, start });
       const [l1Hex, opHex] = await Promise.all([view(SEL_L1_FEE_UPPER_BOUND, opFeeSizeArg(sizeBound)), view(SEL_OPERATOR_FEE, gasCap)]);
       if (typeof l1Hex !== "string" || typeof opHex !== "string" || !WORD_RE.test(l1Hex) || !WORD_RE.test(opHex)) return { problem: "L1_FEE_MALFORMED" };
       if (BigInt(l1Hex) === 0n) return { problem: "L1_FEE_ZERO: the oracle priced a rollup transaction at 0" };
@@ -2703,6 +2753,67 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     } catch (err) {
       return { problem: `L1_FEE_READ_FAILED: ${String(err?.code || "ERROR").slice(0, 40)}` };
     }
+  }
+
+  /**
+   * W68 round 7 (P1-1): the head block executeOne simulates and signs against. Read with transport-only failover (an
+   * error answer never moves the shared `active`), then judged: it must carry a timestamp no older than maxHeadAgeMs
+   * (PC clock - head.timestamp; a head ahead of the PC clock is not refused here), and its number must be at least
+   * `required` = max(the highest head this chain accepted before, the plan's scan / build block). A head that fails is
+   * not refused yet: every other read endpoint is asked once, in parallel, and the highest head that passes is used
+   * (its endpoint is asked first by every pinned call). Only when none passes is the plan refused (STALE_HEAD).
+   * Healthy path: one eth_getBlockByNumber, exactly as before.
+   * Returns { head, number, idx } or { problem }.
+   */
+  async function readSignerHead(ch, minBlockNumber) {
+    const rpc = ch.rpc;
+    const maxAgeMs = BigInt(Number.isSafeInteger(config.maxHeadAgeMs) && config.maxHeadAgeMs > 0 ? config.maxHeadAgeMs : DEFAULT_MAX_HEAD_AGE_MS);
+    const required = typeof minBlockNumber === "bigint" && minBlockNumber > ch.maxHeadBlock ? minBlockNumber : ch.maxHeadBlock;
+    const judge = (head) => {
+      if (!head || typeof head !== "object") return { problem: "HEAD_MISSING: no latest block" };
+      let number;
+      let ts;
+      try {
+        number = parseQuantity(head.number, "block number");
+      } catch {
+        return { problem: "HEAD_MALFORMED: block number" };
+      }
+      if (head.timestamp === undefined || head.timestamp === null) return { problem: "HEAD_TIMESTAMP_MISSING", number };
+      try {
+        ts = parseQuantity(head.timestamp, "block timestamp");
+      } catch {
+        return { problem: "HEAD_TIMESTAMP_MALFORMED", number };
+      }
+      const ageMs = BigInt(Math.floor(now())) - ts * 1_000n;
+      if (ageMs > maxAgeMs) return { problem: `HEAD_TOO_OLD: block ${number} is ${ageMs / 1_000n}s old (max ${maxAgeMs / 1_000n}s)`, number };
+      if (number < required) {
+        const why = typeof minBlockNumber === "bigint" && minBlockNumber === required ? "HEAD_BEHIND_PLAN" : "HEAD_REGRESSED";
+        return { problem: `${why}: block ${number} < ${required}`, number };
+      }
+      return { head, number };
+    };
+    let first;
+    if (typeof rpc.callWithIndex === "function") {
+      first = await rpc.callWithIndex("eth_getBlockByNumber", ["latest", false], { transportOnly: true });
+    } else {
+      first = { result: await rpc.call("eth_getBlockByNumber", ["latest", false], { transportOnly: true }), idx: null };
+    }
+    const v = judge(first.result);
+    if (!v.problem) return { ...v, idx: first.idx };
+    // before refusing: every other endpoint, once, in parallel (no failover, `active` untouched)
+    if (Number.isSafeInteger(first.idx) && typeof rpc.callAt === "function" && rpc.size > 1) {
+      const others = [];
+      for (let k = 1; k < rpc.size; k++) others.push((first.idx + k) % rpc.size);
+      const got = await Promise.allSettled(others.map((idx) => rpc.callAt(idx, "eth_getBlockByNumber", ["latest", false])));
+      let best = null;
+      got.forEach((g, k) => {
+        if (g.status !== "fulfilled") return;
+        const w = judge(g.value);
+        if (!w.problem && (best === null || w.number > best.number)) best = { ...w, idx: others[k] };
+      });
+      if (best) return best;
+    }
+    return v;
   }
 
   /** One plan through every gate. Never throws; returns { id, chainId, outcome, reason, ... }. */
@@ -2746,15 +2857,24 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     if (!feeModel) return skip("L1_FEE_UNAVAILABLE", `NO_L1_FEE_SOURCE: chain ${c.chainId} has no verified L1 data fee source (nothing was signed)`);
     const planL1FeeWei = plan.l1DataFeeWei ?? 0n;
     if (typeof planL1FeeWei !== "bigint" || planL1FeeWei < 0n) return skip("PLAN_INVALID", "L1_FEE_INVALID: plan.l1DataFeeWei must be a non-negative BigInt");
+    // W68 round 7: the block the plan was scanned / built at (optional); the signer never simulates below it
+    const minBlockNumber = plan.minBlockNumber ?? null;
+    if (minBlockNumber !== null && (typeof minBlockNumber !== "bigint" || minBlockNumber <= 0n)) {
+      return skip("PLAN_INVALID", "MIN_BLOCK_INVALID: plan.minBlockNumber must be a positive BigInt");
+    }
     const from = lc(signer.address);
     const value = typeof plan.value === "bigint" ? plan.value : 0n;
     let data = plan.data;
     let probe = null;
     let effectiveProfitWei = typeof plan.expectedProfitWei === "bigint" ? plan.expectedProfitWei : null;
     try {
-      const head = await ch.rpc.call("eth_getBlockByNumber", ["latest", false]);
+      // W68 round 7 (P1-1): a fresh head, never below one this chain already accepted or the plan's own scan block
+      const got = await readSignerHead(ch, minBlockNumber);
+      if (got.problem) return skip("STALE_HEAD", `${got.problem} (nothing was signed)`);
+      const { head, idx: headIdx } = got;
       const baseFee = parseQuantity(head?.baseFeePerGas ?? "0x0", "baseFeePerGas");
-      const headNum = parseQuantity(head?.number, "block number");
+      const headNum = got.number;
+      if (headNum > ch.maxHeadBlock) ch.maxHeadBlock = headNum;
       if (baseFee > c.maxFeeWei) return skip("GAS_CAP", `BASE_FEE_ABOVE_CAP: ${baseFee} > ${c.maxFeeWei}`);
       // ---- simulation (eth_call) -----------------------------------------------------------------------------
       // W68 round 6: every simulation / profit-gate call is pinned to the head block read above (EIP-1898 blockHash,
@@ -2770,7 +2890,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         const probeData = plan.v3.encode(MAX_UINT256);
         let actual = null;
         try {
-          await ch.rpc.call("eth_call", [{ from, to: plan.to, data: probeData, value: toQuantity(value) }, simTag], { pinned: true });
+          await ch.rpc.call("eth_call", [{ from, to: plan.to, data: probeData, value: toQuantity(value) }, simTag], { pinned: true, start: headIdx });
           return skip("SIMULATION_FAILED", "PROBE_DID_NOT_REVERT");
         } catch (err) {
           const rd = revertDataOf(err);
@@ -2807,7 +2927,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       }
       let ret;
       try {
-        ret = await ch.rpc.call("eth_call", [{ from, to: plan.to, data, value: toQuantity(value) }, simTag], { pinned: true });
+        ret = await ch.rpc.call("eth_call", [{ from, to: plan.to, data, value: toQuantity(value) }, simTag], { pinned: true, start: headIdx });
       } catch (err) {
         const rd = revertDataOf(err);
         const dec = rd && typeof plan.v3?.decodeRevert === "function" ? plan.v3.decodeRevert(rd) : null;
@@ -2831,8 +2951,10 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       }
       const planCap = typeof plan.gasLimitCap === "bigint" && plan.gasLimitCap > 0n ? plan.gasLimitCap : c.maxGasLimit;
       // the rollup fee read is in flight while eth_estimateGas runs: no sequential round trip, and none at all off OP
-      const feeRead = feeModel === "OP" ? readOpStackFee(ch, { to: plan.to, value, data, gasCap: planCap < c.maxGasLimit ? planCap : c.maxGasLimit }) : null;
-      const est = parseQuantity(await ch.rpc.call("eth_estimateGas", [{ from, to: plan.to, data, value: toQuantity(value) }, estTag], { pinned: true }), "gas estimate");
+      // W68 round 7 (P1-2): pinned to the simulation block like every other gate. Arbitrum (IN_GAS) has no separate fee
+      // read: the parent-chain data fee is inside this eth_estimateGas, which is pinned to the head block number.
+      const feeRead = feeModel === "OP" ? readOpStackFee(ch, { to: plan.to, value, data, gasCap: planCap < c.maxGasLimit ? planCap : c.maxGasLimit, blockTag: simTag, start: headIdx }) : null;
+      const est = parseQuantity(await ch.rpc.call("eth_estimateGas", [{ from, to: plan.to, data, value: toQuantity(value) }, estTag], { pinned: true, start: headIdx }), "gas estimate");
       const gasLimit = (est * BigInt(config.gasBufferBps ?? 12_000) + 9_999n) / 10_000n;
       if (gasLimit > c.maxGasLimit || gasLimit > planCap) return skip("GAS_CAP", `GAS_LIMIT_ABOVE_CAP: ${gasLimit}`);
       // ---- fees & profit -------------------------------------------------------------------------------------
@@ -3049,11 +3171,24 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     halt,
     refreshTelemetry: () => Promise.all([...chains.values()].map((ch) => ch.telemetry.refresh())),
     journal: (cid) => chains.get(cid)?.journal ?? null,
-    /** A read-only eth_call on one armed chain (from = the signer), for plan builders that need fresh on-chain facts. */
-    ethCall: async (chainId, call) => {
+    /**
+     * A read-only eth_call on one armed chain (from = the signer), for plan builders that need fresh on-chain facts.
+     * W68 round 7: { blockTag, pinned: true } reads at that one block (a positive BigInt or a hex quantity) as a pinned
+     * call: only a transport failure or "unknown block" moves to another endpoint, any other error answer is final and
+     * never moves the endpoint later reads (and executeOne's head read) start from. Default: "latest", unpinned.
+     */
+    ethCall: async (chainId, call, { blockTag = "latest", pinned = false } = {}) => {
       const ch = chains.get(chainId);
       if (!ch) throw new LiveSignerError("CHAIN_NOT_ARMED", `chain ${chainId} is not armed`);
-      return ch.rpc.call("eth_call", [{ from: lc(signer.address), to: normalizeAddress(call?.to, "call.to"), data: call?.data ?? "0x" }, "latest"]);
+      let tag = "latest";
+      if (pinned) {
+        if (typeof blockTag === "bigint" && blockTag > 0n) tag = toQuantity(blockTag);
+        else if (typeof blockTag === "string" && /^0x[0-9a-f]{1,16}$/i.test(blockTag) && BigInt(blockTag) > 0n) tag = lc(blockTag);
+        else throw new LiveSignerError("PLAN_INVALID", "a pinned ethCall needs a block number");
+      } else if (blockTag !== "latest") {
+        throw new LiveSignerError("PLAN_INVALID", "a block tag other than latest needs pinned: true");
+      }
+      return ch.rpc.call("eth_call", [{ from: lc(signer.address), to: normalizeAddress(call?.to, "call.to"), data: call?.data ?? "0x" }, tag], { pinned });
     },
     close,
     get closed() {

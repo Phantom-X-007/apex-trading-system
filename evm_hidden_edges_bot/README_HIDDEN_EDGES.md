@@ -184,6 +184,13 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   shape, is final (`SIMULATION_FAILED`, nothing signed). In the scan plane (`makeFailoverRpc`) an `eth_getLogs` error
   answer is never failed over (the first endpoint's range / size limit reaches Morpho discovery unchanged), and only a
   read pinned to a block number or hash fails over on a provider error; every other read fails over on transport only.
+  **Signer head (W68 round 7):** the head the plan is signed against must carry a timestamp no older than
+  `HIDDEN_EDGES_MAX_HEAD_AGE_MS` (default 30 s) and a number no lower than the highest head this chain already accepted
+  and the plan's scan block (`minBlockNumber`: Morpho's forecast head, Euler's scan head); a head that fails is checked
+  against every other read endpoint once before the plan is refused (`STALE_HEAD`). The head read fails over on transport
+  only, the read client returns to the primary endpoint 30 s after a failover, Euler `checkLiquidation` is pinned to the
+  scan block (an error answer drops the plan; no scan block, `NO_SCAN_BLOCK`), and the OP Stack L1 / operator fee is read
+  pinned to the simulation block (any error answer: `L1_FEE_UNAVAILABLE`, nothing signed).
 - **Signing and sending:** a pure-JS secp256k1 EIP-1559 signature (RFC 6979, low-s), a durable journal record keyed by the
   transaction hash and written with fsync BEFORE the broadcast, and private submission with `X-Flashbots-Signature`.
   On start and every tick the journal is reconciled by receipt, nonce and lookup. A transaction is never blindly resent.

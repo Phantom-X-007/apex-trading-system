@@ -189,7 +189,7 @@ describe("W68 round 5 P1-2a: Euler EOA batches only where there is no L1 data fe
       };
       // EULER_LIQUIDATOR_OWNER must be the session's signer (the harness's operator key)
       await withArmed({ chainId, env: { ...env, EULER_LIQUIDATOR_OWNER: createMockEvm({ chainId }).signer.address }, mock: { onCall: dustCheckLiquidation, l1FeeUpperBoundWei: l1 } }, async ({ live, mock, reads, liquidator, breaker }) => {
-        const res = await live.execute({ morpho: { plans: [] }, euler: { plans: [readyEuler(liquidator)] }, nowMs: NOW });
+        const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [readyEuler(liquidator)] }, nowMs: NOW });
         assert.equal(res.planned, 0);
         assert.equal(res.broadcast, 0);
         assert.deepEqual(codes(res.planSkips), [LP.EULER_ROLLUP_REASON]);
@@ -204,7 +204,7 @@ describe("W68 round 5 P1-2a: Euler EOA batches only where there is no L1 data fe
     const signer = SG.createSigner(`0x${"5a".repeat(32)}`);
     const liquidator = LP.evcSubAccount(signer.address, 255);
     const build = (route, chainId = 1) => LP.buildEulerEvcPlans({
-      eulerPlans: [readyEuler(liquidator)], routes: new Map([[VAULT, route]]), evc: EVC, chainId, signerAddress: signer.address, liquidatorSubAccountId: 255,
+      scanBlock: 20_000_000n, eulerPlans: [readyEuler(liquidator)], routes: new Map([[VAULT, route]]), evc: EVC, chainId, signerAddress: signer.address, liquidatorSubAccountId: 255,
       nowMs: NOW, nativeUsdMicro: ETH_USD, ethCall: async () => `0x${w64(1_000n)}${w64(10_000n)}`,
     });
     const ok = await build(eulerRoute(1));
@@ -238,7 +238,7 @@ describe("W68 round 5 P1-2a: Euler EOA batches only where there is no L1 data fe
     // the profit token's balanceOf reads the same at the mined block and the block before: the batch delivered nothing
     const onCall = (c) => dustCheckLiquidation(c) ?? (c.to === USDC ? { result: `0x${w64(5n)}` } : null);
     await withArmed({ chainId: 1, env, mock: { onCall, baseFeeWei: 1_000_000_000n } }, async ({ live, mock, breaker }) => {
-      const res = await live.execute({ morpho: { plans: [] }, euler: { plans: [readyEuler(LP.evcSubAccount(owner, 255))] }, nowMs: NOW });
+      const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [readyEuler(LP.evcSubAccount(owner, 255))] }, nowMs: NOW });
       assert.equal(res.broadcast, 1, JSON.stringify(res.results));
       mock.mine(res.results[0].txHash, 1, 300_000n, 2_000_000_000n);
       await live.session.reconcile(1);

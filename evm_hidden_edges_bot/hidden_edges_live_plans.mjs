@@ -238,10 +238,13 @@ export function buildMorphoPreLiqPlans({ morphoPlans = [], routes, executorByCha
       const sizedGrossWei = sizedNetWei === null ? null : pos(p.expectedGrossProfitWei);
       const grossWei = sizedGrossWei ?? (sizedNetWei === null ? expectedProfitWei ?? toWei(p.expectedGrossUsdMicro) : null);
       const netWei = sizedNetWei ?? toWei(p.expectedNetUsdMicro);
+      // W68 round 7: the head block the scan forecast this plan from; the signer never simulates it against an older one
+      const scanHead = p.forecast?.headBlock;
       plans.push({
         id, source: "morpho_preliq", chainId, kind: "V3", to: executor, data: binding.data, value: 0n, v3: binding,
         expectedProfitWei: grossWei ?? netWei ?? expectedProfitWei,
         ...(netWei !== null ? { rankProfitWei: netWei } : {}),
+        ...(typeof scanHead === "bigint" && scanHead > 0n ? { minBlockNumber: scanHead } : {}),
       });
     } catch (err) {
       skipped.push({ id, reason: `${err?.code || "PLAN_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });
@@ -464,17 +467,18 @@ export const EULER_READS_IN_FLIGHT = 8;
  * `cooldown(id)` (optional) returns a reason when a plan sits out this cycle (createSimRevertCooldown): such a plan is
  * skipped before any read, so it takes no slot of the cut and the next best plan is read in its place.
  *
- * Block consistency: the session's ethCall reads at "latest" and takes no block tag, so the legs of one batch are NOT
- * pinned to one block and can straddle a new head. That is a liveness cost, not a safety one: the signer simulates the
- * whole batch (eth_call + eth_estimateGas of the exact calldata) against one state before it signs, EVK's liquidate
- * reverts when repayAssets exceeds the current maxRepay or the yield is under minYieldBalance, and the route must end
- * in verifyDebtMax. Follow-up: a block tag on the session's ethCall (keepers_evm) to pin every leg to one block.
+ * Block consistency (W68 round 7): every checkLiquidation read is pinned to `scanBlock`, the head block the Euler scan
+ * ran at (ethCall(chainId, call, { blockTag: scanBlock, pinned: true })): all legs read one block, and any error answer
+ * is final for that plan (no shape-based failover, so a revert can never move the signer's read endpoint to a lagging
+ * one). Each plan carries minBlockNumber = scanBlock: the signer never simulates or signs it against an older head.
+ * Without a positive BigInt scanBlock every plan is refused (NO_SCAN_BLOCK) before any read.
  */
-export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId, signerAddress, liquidatorSubAccountId, ethCall, nowMs, nativeUsdMicro, maxPlans = null, cooldown = null }) {
+export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId, signerAddress, liquidatorSubAccountId, ethCall, nowMs, nativeUsdMicro, maxPlans = null, cooldown = null, scanBlock = null }) {
   const plans = [];
   const skipped = [];
   const fail = (id, err) => skipped.push({ id, reason: `${err?.code || "PLAN_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });
   const chainRefusal = eulerChainRefusal(chainId);
+  const scanBlockOk = typeof scanBlock === "bigint" && scanBlock > 0n;
   const netOf = (p) => (typeof p.expectedNetUsdMicro === "bigint" ? p.expectedNetUsdMicro : 0n);
   // 1. everything that needs no RPC, best expected net first (a stable sort: equal nets keep the scanner's order)
   const ready = [];
@@ -516,6 +520,8 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
       if (collaterals.some((c) => !listed.has(c))) throw new LiveSignerError("COLLATERAL_NOT_LISTED", "a collateral leg is not in this route's collaterals");
       if (!absent(route.minYieldBps) && !strictInt(route.minYieldBps, 1, 10_000)) throw new LiveSignerError("ROUTES_INVALID", "minYieldBps must be an integer in (0, 10000]");
       const realizedProbe = eulerRealizedProbe(route, { chainId, liquidator, owner: signerAddress, liabilityVault: p.vault, nativeUsdMicro: chainNativeUsd });
+      // W68 round 7: the last step-1 check, still before any read (checkLiquidation is pinned to this block)
+      if (!scanBlockOk) throw new LiveSignerError("NO_SCAN_BLOCK", "the Euler scan head block is required to pin checkLiquidation (nothing was read)");
       ready.push({ p, id, coolKey, route, liquidator, collaterals, expectedProfitWei, rankProfitWei: netWei, realizedProbe, minYieldBps: BigInt(route.minYieldBps ?? 9_950) });
     } catch (err) {
       fail(id, err);
@@ -529,7 +535,7 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
     next += wave.length;
     const legs = await mapLimit(wave.flatMap((r, i) => r.collaterals.map((c) => ({ r, i, c }))), EULER_READS_IN_FLIGHT, async ({ r, i, c }) => {
       try {
-        const ret = await ethCall(chainId, { to: r.p.vault, data: encodeFunctionCall(CHECK_LIQUIDATION_SIG, [r.liquidator, r.p.violator, c]) });
+        const ret = await ethCall(chainId, { to: r.p.vault, data: encodeFunctionCall(CHECK_LIQUIDATION_SIG, [r.liquidator, r.p.violator, c]) }, { blockTag: scanBlock, pinned: true });
         const [maxRepay, maxYield] = abiDecode(["uint256", "uint256"], ret);
         if (maxRepay === 0n || maxYield === 0n) throw new LiveSignerError("NOT_LIQUIDATABLE", "checkLiquidation reports nothing to repay");
         return { i, leg: { collateral: c, maxRepay, minYield: (maxYield * r.minYieldBps) / 10_000n } };
@@ -552,7 +558,7 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
         ];
         plans.push({
           id: r.id, source: "euler_evc", chainId, kind: "EOA", to: lc(evc), data: encodeEvcBatch(items, { evcAddress: evc }), value: 0n,
-          expectedProfitWei: r.expectedProfitWei, rankProfitWei: r.rankProfitWei, realizedProbe: r.realizedProbe,
+          expectedProfitWei: r.expectedProfitWei, rankProfitWei: r.rankProfitWei, realizedProbe: r.realizedProbe, minBlockNumber: scanBlock,
         });
         cooldownKeys.set(r.id, r.coolKey);
       } catch (err) {

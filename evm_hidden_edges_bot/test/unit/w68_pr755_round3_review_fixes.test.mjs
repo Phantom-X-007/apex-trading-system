@@ -171,7 +171,7 @@ describe("P1-1: the Euler realised-reward probe reads the account the surplus re
       const live = await open();
       try {
         for (let i = 1; i <= 3; i++) {
-          const res = await live.execute({ morpho: { plans: [] }, euler: { plans: [readyEuler(liquidator, { opportunityId: `win-${i}`, violator: addr(0x70 + i) })] }, nowMs: NOW });
+          const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [readyEuler(liquidator, { opportunityId: `win-${i}`, violator: addr(0x70 + i) })] }, nowMs: NOW });
           assert.equal(res.broadcast, 1, JSON.stringify(res.results));
           credits.push(mock.state.headNumber + 1n);
           mock.mine(res.results[0].txHash, 1, 300_000n, 2n * GWEI);
@@ -193,7 +193,7 @@ describe("P1-1: the Euler realised-reward probe reads the account the surplus re
     await withArmed({ env: eulerEnv(eulerRoute()), onCall: checkLiquidationOk, usdc: usdcAt(() => 0n), histFail: true }, async ({ open, mock, breaker, liquidator }) => {
       const live = await open();
       try {
-        const res = await live.execute({ morpho: { plans: [] }, euler: { plans: [readyEuler(liquidator)] }, nowMs: NOW });
+        const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [readyEuler(liquidator)] }, nowMs: NOW });
         assert.equal(res.broadcast, 1, JSON.stringify(res.results));
         mock.mine(res.results[0].txHash, 1, 300_000n, 2n * GWEI);
         const rec = await live.session.reconcile(1);

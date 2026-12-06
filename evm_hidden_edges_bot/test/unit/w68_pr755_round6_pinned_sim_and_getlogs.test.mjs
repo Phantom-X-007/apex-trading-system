@@ -126,7 +126,7 @@ const eulerPlan = (signer, id = "already-liquidated") => ({
   steps: [{ op: "Vault.liquidate", vault: VAULT, violator: addr(0x777), collateral: COLL }],
   expectedNetUsdMicro: 50_000_000n,
 });
-const run = (live, mock, id) => live.execute({ morpho: { plans: [] }, euler: { plans: [eulerPlan(mock.signer.address, id)] }, nowMs: NOW });
+const run = (live, mock, id) => live.execute({ morpho: { plans: [] }, euler: { summary: { block: mock.state.headNumber }, plans: [eulerPlan(mock.signer.address, id)] }, nowMs: NOW });
 
 // the shapes of rounds 5 and 6: at block N the violator was already liquidated (cool-off); at N - 1 it was not
 const SHAPES = [

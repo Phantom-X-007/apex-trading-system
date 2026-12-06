@@ -160,7 +160,7 @@ describe("W68 rollup unlock: healthy rollup plans reach the signer once and broa
   it("Arbitrum (42161) Euler: refused before any read (W68 round 5: an EVC.batch has no on-chain profit floor; Euler is L1-fee-free chains only)", async () => {
     await withArmed({ chainId: ARBITRUM, euler: eulerRoute(ARBITRUM), onCall: checkLiquidationOk }, async ({ live, mock, calls, liquidator }) => {
       assert.deepEqual(live.scanOnlyChains, []);
-      const res = await live.execute({ morpho: { plans: [] }, euler: { plans: [readyEuler(liquidator)] }, nowMs: NOW });
+      const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [readyEuler(liquidator)] }, nowMs: NOW });
       assert.equal(res.planned, 0);
       assert.deepEqual(codes(res.planSkips), [LP.EULER_ROLLUP_REASON]);
       assert.equal(calls.length, 0, "no checkLiquidation read");
@@ -171,7 +171,7 @@ describe("W68 rollup unlock: healthy rollup plans reach the signer once and broa
   it("a chain the signer has no fee model for (Blast 81457) is refused before the signer, with the existing reason", async () => {
     await withArmed({ chainId: 81457, morpho: morphoRoute(81457), euler: eulerRoute(81457), onCall: v3Probe(80_000_000n) }, async ({ live, mock, calls, liquidator }) => {
       assert.deepEqual(live.scanOnlyChains, [{ chainId: 81457, reason: "L2_L1_DATA_FEE_UNACCOUNTED" }]);
-      const res = await live.execute({ morpho: { plans: [readyMorpho()] }, euler: { plans: [readyEuler(liquidator)] }, nowMs: NOW });
+      const res = await live.execute({ morpho: { plans: [readyMorpho()] }, euler: { summary: { block: 20_000_000n }, plans: [readyEuler(liquidator)] }, nowMs: NOW });
       assert.equal(res.planned, 0);
       assert.deepEqual(codes(res.planSkips), ["L2_L1_DATA_FEE_UNACCOUNTED", "L2_L1_DATA_FEE_UNACCOUNTED"]);
       assert.equal(calls.length, 0);
@@ -213,7 +213,7 @@ describe("W68 rollup unlock: chain-specific pricing and block-time assumptions",
     const signer = SG.createSigner(`0x${"5a".repeat(32)}`);
     let reads = 0;
     const e = await LP.buildEulerEvcPlans({
-      eulerPlans: [readyEuler(LP.evcSubAccount(signer.address, 255))], routes: new Map([[VAULT, eulerRoute(999)]]), evc: EVC, chainId: 999,
+      scanBlock: 20_000_000n, eulerPlans: [readyEuler(LP.evcSubAccount(signer.address, 255))], routes: new Map([[VAULT, eulerRoute(999)]]), evc: EVC, chainId: 999,
       signerAddress: signer.address, liquidatorSubAccountId: 255, nowMs: NOW, nativeUsdMicro: LP.nativeUsdResolver({ HIDDEN_EDGES_NATIVE_USD: "3000" }, [BASE, 999]),
       ethCall: async () => (reads += 1, `0x${w64(1_000n)}${w64(10_000n)}`),
     });

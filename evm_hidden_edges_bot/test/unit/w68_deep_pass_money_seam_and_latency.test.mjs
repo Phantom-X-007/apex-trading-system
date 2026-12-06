@@ -385,7 +385,7 @@ describe("W68 review P1-2 / P1-4 / P1-5: armed, a plan is forwarded only where t
       let reads = 0;
       const signer = SG.createSigner(`0x${"5a".repeat(32)}`);
       const e = await LP.buildEulerEvcPlans({
-        eulerPlans: [readyEuler(LP.evcSubAccount(signer.address, 255), { ...claims, chainId: 1 })], routes: new Map([[VAULT, eulerRoute(cid, claims)]]), evc: EVC, chainId: cid,
+        scanBlock: 20_000_000n, eulerPlans: [readyEuler(LP.evcSubAccount(signer.address, 255), { ...claims, chainId: 1 })], routes: new Map([[VAULT, eulerRoute(cid, claims)]]), evc: EVC, chainId: cid,
         signerAddress: signer.address, liquidatorSubAccountId: 255, nowMs: NOW, nativeUsdMicro: ETH_USD,
         ethCall: async () => {
           reads += 1;
@@ -406,7 +406,7 @@ describe("W68 review P1-2 / P1-4 / P1-5: armed, a plan is forwarded only where t
         for (const claims of [{}, { profitTokenIsNative: true, l1DataFee: "included" }]) {
           await withArmed({ chainId: cid, morpho: morphoRoute(cid, claims), euler: eulerRoute(cid, claims), env: extra, onCall: firstOf(checkLiquidationOk, v3Probe(50_000_000n)) }, async ({ live, cfg, breaker, mock, calls, liquidator }) => {
             assert.deepEqual(live.scanOnlyChains, [{ chainId: cid, reason: "L2_L1_DATA_FEE_UNACCOUNTED" }]);
-            const res = await live.execute({ morpho: { plans: [readyMorpho()] }, euler: { plans: [readyEuler(liquidator)] }, nowMs: NOW });
+            const res = await live.execute({ morpho: { plans: [readyMorpho()] }, euler: { summary: { block: 20_000_000n }, plans: [readyEuler(liquidator)] }, nowMs: NOW });
             assert.equal(res.broadcast, 0);
             assert.equal(res.planned, 0, "nothing was handed to the signer");
             assert.deepEqual(res.results, []);
@@ -458,7 +458,7 @@ describe("W68 review P1-2 / P1-4 / P1-5: armed, a plan is forwarded only where t
       assert.equal(String(signed.tx.to).toLowerCase(), EXECUTOR);
     });
     await withArmed({ euler: eulerRoute(1), onCall: checkLiquidationOk }, async ({ live, mock, calls, liquidator }) => {
-      const res = await live.execute({ morpho: { plans: [] }, euler: { plans: [readyEuler(liquidator)] }, nowMs: NOW });
+      const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [readyEuler(liquidator)] }, nowMs: NOW });
       assert.equal(res.broadcast, 1, JSON.stringify(res.results));
       assert.deepEqual(res.planSkips, []);
       assert.ok(calls.includes(VAULT), "checkLiquidation was read");
@@ -507,7 +507,7 @@ describe("W68 review P1-4 / P2-1: Euler plans are read best first, in bounded wa
     return st;
   };
   const build = (rpc, over = {}) => LP.buildEulerEvcPlans({
-    eulerPlans: crowd(), routes: new Map([[VAULT, eulerRoute(1)]]), evc: EVC, chainId: 1, signerAddress: signer.address, liquidatorSubAccountId: 255,
+    scanBlock: 20_000_000n, eulerPlans: crowd(), routes: new Map([[VAULT, eulerRoute(1)]]), evc: EVC, chainId: 1, signerAddress: signer.address, liquidatorSubAccountId: 255,
     ethCall: rpc.ethCall, nowMs: NOW, nativeUsdMicro: ETH_USD, ...over,
   });
 
@@ -559,7 +559,7 @@ describe("W68 review P1-4 / P2-1: Euler plans are read best first, in bounded wa
     };
     await withArmed({ euler: eulerRoute(1), onCall: checkLiquidationOk, wrapFetch }, async ({ live, mock, liquidator: sub }) => {
       const plans = crowd().map((p) => ({ ...p, liquidatorSubAccount: sub }));
-      const res = await live.execute({ morpho: { plans: [] }, euler: { plans }, nowMs: NOW });
+      const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans }, nowMs: NOW });
       assert.ok(st.max <= LP.EULER_READS_IN_FLIGHT, `${st.max} reads in flight`);
       assert.equal(res.results[0].id, "euler_evc:whale");
       assert.equal(res.results[0].outcome, "BROADCAST", JSON.stringify(res.results[0]));
@@ -569,13 +569,13 @@ describe("W68 review P1-4 / P2-1: Euler plans are read best first, in bounded wa
     });
   });
 
-  it("P2-1: legs are read at 'latest' (not one pinned block); a batch built on a stale leg dies in the signer's whole-batch simulation", async () => {
-    // The session's ethCall takes no block tag, so two legs can straddle a head. Here the batch no longer simulates
-    // (EVK refuses a repay above the current maxRepay): nothing is signed.
+  it("P2-1: legs are read at the scan block (W68 round 7: pinned, one block for every leg); a batch that no longer simulates is never signed", async () => {
+    // Every checkLiquidation leg is pinned to the Euler scan head; the batch is then simulated whole at the signer's
+    // head. Here the batch no longer simulates (EVK refuses a repay above the current maxRepay): nothing is signed.
     const stale = ({ to }) => (to === EVC ? { revert: "0x" } : null);
     await withArmed({ euler: eulerRoute(1, { collaterals: [COLL, addr(0xa2)] }), onCall: firstOf(checkLiquidationOk, stale) }, async ({ live, mock, calls, liquidator: sub }) => {
       const plan = readyEuler(sub, { steps: [COLL, addr(0xa2)].map((collateral) => ({ op: "Vault.liquidate", collateral })) });
-      const res = await live.execute({ morpho: { plans: [] }, euler: { plans: [plan] }, nowMs: NOW });
+      const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [plan] }, nowMs: NOW });
       assert.equal(calls.filter((to) => to === VAULT).length, 2, "one checkLiquidation per leg");
       assert.equal(res.planned, 1);
       assert.ok(calls.includes(EVC), "the signer simulated the whole batch");
@@ -623,7 +623,7 @@ describe("W68 latency: bounded-parallel reads, delta discovery, sign before book
       const [, violator] = E.abiDecode(["address", "address", "address"], `0x${data.slice(10)}`);
       return violator === addr(0x72) ? `0x${w64(0n)}${w64(0n)}` : `0x${w64(1_000n)}${w64(10_000n)}`; // plan e2: nothing to liquidate
     };
-    const { plans, skipped } = await LP.buildEulerEvcPlans({ eulerPlans, routes: new Map([[vault, route]]), evc: addr(0xec0), chainId: 1, signerAddress: signer.address, liquidatorSubAccountId: 255, ethCall, nowMs: NOW, nativeUsdMicro: 3_000_000_000n });
+    const { plans, skipped } = await LP.buildEulerEvcPlans({ scanBlock: 20_000_000n, eulerPlans, routes: new Map([[vault, route]]), evc: addr(0xec0), chainId: 1, signerAddress: signer.address, liquidatorSubAccountId: 255, ethCall, nowMs: NOW, nativeUsdMicro: 3_000_000_000n });
     assert.equal(maxInflight, 6, "3 plans x 2 collaterals in one round trip (before: 6 sequential round trips)");
     assert.deepEqual(plans.map((p) => p.id), ["euler_evc:e1", "euler_evc:e3"]);
     assert.deepEqual(skipped.map((s) => [s.id, s.reason.split(":")[0]]), [["euler_evc:e2", "NOT_LIQUIDATABLE"]]);
