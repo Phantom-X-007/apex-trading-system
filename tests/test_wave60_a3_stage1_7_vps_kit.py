@@ -294,6 +294,10 @@ def test_preflight_flags_tampered_template(tmp_path):
     text = TEMPLATES["tokyo"].read_text(encoding="utf-8")
     text = text.replace("APEX_MEV_LIVE_ARMED=0", "APEX_MEV_LIVE_ARMED=1")
     text = text.replace("APEX_MAINNET_MODE=PAPER_SHADOW", "APEX_MAINNET_MODE=LIVE_MAINNET_FULL")
+    text = text.replace(
+        "ORACLE_LAG_WS_URL=wss://hermes.pyth.network/ws",
+        "ORACLE_LAG_WS_URL=wss://hermes.pyth.network/keyed-fixture/ws",
+    )
     text += f"\nAPEX_OPERATOR_KEY={fake_key}\nSOL_JITO_LIVE_ARMED=0\n"
     (tmp_path / "deploy" / "env_templates" / TEMPLATES["tokyo"].name).write_text(text, encoding="utf-8")
     r = _run_preflight("--host", "tokyo", "--json", root=tmp_path)
@@ -305,6 +309,7 @@ def test_preflight_flags_tampered_template(tmp_path):
     assert "APEX_MEV_LIVE_ARMED: arming key is not 0" in joined
     assert "APEX_MAINNET_MODE: mode is not PAPER_SHADOW" in joined
     assert "APEX_OPERATOR_KEY" in joined
+    assert "ORACLE_LAG_WS_URL: non-placeholder private host" in joined
     [region] = _checks_by(report, "template_region_rules")
     assert region["status"] == "FAIL" and any("SOLANA_JITO_FROM_TOKYO" in f for f in region["findings"])
     assert fake_key not in r.stdout  # findings name keys and lines, never values
