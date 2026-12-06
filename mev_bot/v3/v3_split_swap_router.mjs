@@ -24,6 +24,24 @@ const positive = (n) => typeof n === "bigint" && n > 0n;
 const nonnegative = (n) => typeof n === "bigint" && n >= 0n;
 const mulDivUp = (a, b, d) => (a * b + d - 1n) / d;
 
+/**
+ * The comparison key of a pool / bridge / borrower / feed id, "" when the value is not an id. The one rule every v3
+ * planner applies (duplicate checks and lookups compare this key, never the raw spelling; outputs keep the caller's):
+ *   1. REJECTED (""): anything that is not a string, the empty string, and a string with leading or trailing
+ *      whitespace. A padded id is never trimmed: the plan would emit the padded spelling, which is no address on chain.
+ *   2. FOLDED: exactly 40 hex digits (a 20-byte address) or exactly 64 hex digits (a 32-byte feed / market id), with
+ *      or without a "0x" / "0X" prefix, becomes "0x" + the digits lower-cased. So the EIP-55, lower-case, upper-case
+ *      and prefix-less (Pyth Hermes) spellings of one address or one feed are ONE id.
+ *   3. KEPT BYTE FOR BYTE: every other string ("WHYPE", a base58 id, a short "0xabc", a composite "a:0xAb…"). It is
+ *      NOT case-folded, because such ids are case-sensitive: "Abc" and "abc" are two ids.
+ */
+const HEX_ID = /^(?:0[xX])?([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/;
+export function canonicalId(id) {
+  if (typeof id !== "string" || id === "" || id !== id.trim()) return "";
+  const hex = HEX_ID.exec(id);
+  return hex ? `0x${hex[1].toLowerCase()}` : id;
+}
+
 function validV2(p) {
   return positive(p.reserveIn) && positive(p.reserveOut) && nonnegative(p.feeBps) && p.feeBps < BPS;
 }
@@ -44,7 +62,7 @@ function validV3(p) {
 
 /** Validates a pool; null when it is unusable (fail closed). */
 export function normalizePool(pool) {
-  if (!pool || typeof pool.id !== "string" || !pool.id) return null;
+  if (!pool || !canonicalId(pool.id)) return null;
   if (pool.kind === "v2") return validV2(pool) ? pool : null;
   if (pool.kind === "v3") return validV3(pool) ? pool : null;
   return null;
@@ -224,8 +242,9 @@ export function splitSwap({ amountIn, pools = [], bridges = [], chunks = 64, inn
   const ids = new Set();
   const claim = (pool) => {
     const ok = normalizePool(pool);
-    if (!ok || ids.has(ok.id)) throw new RangeError("invalid or duplicate pool");
-    ids.add(ok.id);
+    // one pool under two spellings would be quoted as two independent pools (its depth counted twice)
+    if (!ok || ids.has(canonicalId(ok.id))) throw new RangeError("invalid or duplicate pool");
+    ids.add(canonicalId(ok.id));
     return ok;
   };
   let direct;
@@ -234,13 +253,14 @@ export function splitSwap({ amountIn, pools = [], bridges = [], chunks = 64, inn
     direct = pools.map(claim);
     const bridgeIds = new Set();
     bridged = bridges.map((bridge) => {
-      if (typeof bridge?.id !== "string" || !bridge.id || bridgeIds.has(bridge.id) || !Array.isArray(bridge.hops) ||
+      const key = canonicalId(bridge?.id);
+      if (!key || bridgeIds.has(key) || !Array.isArray(bridge.hops) ||
           bridge.hops.length !== 2 || bridge.hops.some((hop) => !Array.isArray(hop) || !hop.length)) throw new RangeError("invalid bridge");
-      bridgeIds.add(bridge.id);
+      bridgeIds.add(key);
       return { id: bridge.id, via: bridge.via ?? null, hops: bridge.hops.map((hop) => hop.map(claim)) };
     });
     // A leg is named by its venue id: a bridge id may not shadow any pool id.
-    if (bridged.some((bridge) => ids.has(bridge.id))) throw new RangeError("bridge id collides with a pool id");
+    if (bridged.some((bridge) => ids.has(canonicalId(bridge.id)))) throw new RangeError("bridge id collides with a pool id");
   } catch {
     return null;
   }

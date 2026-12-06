@@ -331,8 +331,8 @@ export function normalizePoolSnapshot(doc) {
         continue;
       }
       poolKeys.add(`${venue}/${poolTag}`);
-      const kind = PRODUCIBLE_VENUE_KINDS[venue];
-      if (!kind || !VERIFIED_CLMM_VENUES[venue]) {
+      const kind = Object.hasOwn(PRODUCIBLE_VENUE_KINDS, venue) ? PRODUCIBLE_VENUE_KINDS[venue] : null;
+      if (!kind || !Object.hasOwn(VERIFIED_CLMM_VENUES, venue)) {
         rejections.push({ reason: "UNPRODUCIBLE_VENUE", where });
         continue;
       }
@@ -509,6 +509,7 @@ export function producerTipLamports({ preTipLamports, minProfitLamports, tipShar
 function kernelOut(kind, amount, view) {
   if (amount <= 0n) return null;
   try {
+    if (!Object.hasOwn(KERNELS, kind)) return null;
     const q = KERNELS[kind](amount, view);
     if (q.exhausted || q.amountOutNet <= 0n) return null;
     return q.amountOutNet;
@@ -548,9 +549,11 @@ const DIRECTION_TAG = Object.freeze({
 
 /** Evaluates one (LST, pool, direction): optimal borrow, exact economics, and the typed scanner entry (or a refusal). */
 export function evaluateLstFlashPair({ lst, pool, direction, reserve, snapshotSlot, headSlot, config, jitoConfig = {}, tipCalibrator = null }) {
-  const tag = DIRECTION_TAG[direction];
-  const opportunityId = `live-${lst.lstSymbol}-${pool.dexVenue}-${pool.poolTag ?? "p0"}-${tag}-${snapshotSlot}`;
+  // Own keys only: an unknown direction (or a prototype name such as "constructor") is refused, never tagged or priced.
+  const tag = Object.hasOwn(DIRECTION_TAG, direction) ? DIRECTION_TAG[direction] : null;
+  const opportunityId = `live-${lst.lstSymbol}-${pool.dexVenue}-${pool.poolTag ?? "p0"}-${tag ?? "unknown"}-${snapshotSlot}`;
   const refuse = (reason, detail = "") => ({ ok: false, opportunityId, reason, detail });
+  if (tag === null) return refuse("UNSUPPORTED_DIRECTION");
   if (opportunityId.length > MAX_OPPORTUNITY_ID_CHARS) return refuse("OPPORTUNITY_ID_TOO_LONG");
   const view = direction === ARB_DIRECTIONS.DISCOUNT_UNSTAKE ? pool.buy : pool.sell;
   if (!view) return refuse("POOL_VIEW_MISSING");
@@ -721,8 +724,8 @@ export function normalizeCrossPools(raw) {
       continue;
     }
     seen.add(address);
-    const kind = PRODUCIBLE_VENUE_KINDS[venue];
-    if (!kind || !VERIFIED_CLMM_VENUES[venue]) {
+    const kind = Object.hasOwn(PRODUCIBLE_VENUE_KINDS, venue) ? PRODUCIBLE_VENUE_KINDS[venue] : null;
+    if (!kind || !Object.hasOwn(VERIFIED_CLMM_VENUES, venue)) {
       rejections.push({ reason: "UNPRODUCIBLE_VENUE", where });
       continue;
     }
@@ -755,7 +758,7 @@ export function normalizeCrossPools(raw) {
 }
 
 function poolShortTag(venue, key) {
-  const short = VENUE_SHORT[venue] ?? "pool";
+  const short = Object.hasOwn(VENUE_SHORT, venue) ? VENUE_SHORT[venue] : "pool";
   return key.startsWith("sanctum:") ? short : `${short}:${key.split("/").pop().slice(0, 8)}`;
 }
 
