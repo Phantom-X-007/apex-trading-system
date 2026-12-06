@@ -82,6 +82,11 @@ export const EVENT_SCHEMA = "apex.fleet_supervisor.event.v1";
 export const FLEET_ARM_ENV = "APEX_FLEET_LIVE_ARMED";
 export const HALT_MARKER = "APEX_FLEET_GLOBAL_HALT";
 export const GAS_FLOOR_HALT_MARKER = "APEX_FLEET_GAS_FLOOR_HALT";
+export const ENTRIES_OFF_MARKER = "APEX_FLEET_ENTRIES_OFF";
+export const GAS_FLOOR_ENTRIES_OFF_MARKER = "APEX_FLEET_GAS_FLOOR_ENTRIES_OFF";
+export const DEFAULT_DRAIN_DEADLINE_MS = 660_000;
+export const DRAIN_SAFETY_MARGIN_MS = 60_000;
+export const DEFAULT_DISK_FREE_MIN_BYTES = 1_073_741_824;
 export const EXIT = Object.freeze({ OK: 0, FAILED: 1, USAGE: 2, GLOBAL_HALT: 3 });
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -417,10 +422,12 @@ class JsonlLog {
 //
 // meme_jito_bot has NO deadman (`statusFile: null`) on purpose: its runner only rewrites keeper_status.json when the
 // status content changes (it carries no wall-clock stamp), so on an idle feed the file's mtime legitimately stays old and
-// the mtime-based deadman would kill and eventually quarantine a healthy bot. It is still stopped by GLOBAL_HALT and by
-// its own HALT file, and it refuses any non-"0" MEME_JITO_LIVE_ARMED itself (exit 2). Its gas watchdog reads the same
-// file through `gasStatusFile` (Wave 59): armed, the live executor writes `gas_balance_base_units` (exact lamports) and
-// `gasObservedAtMs` there, so the SOL 0.5 floor is enforced without an mtime deadman; disarmed, it carries no reading.
+// the mtime-based deadman would kill and eventually quarantine a healthy bot. Disarmed, it is stopped immediately by
+// GLOBAL_HALT or its own HALT file; when armed with open live inventory, GLOBAL_HALT or a gas-floor HALT writes
+// <memeStateDir>/ENTRIES_OFF (blocking new entries while allowing reduce-only exits) and drains until flat or a bounded
+// exit deadline before SIGTERM (R-246 / GPTBLIND-2). Its gas watchdog reads the same file through `gasStatusFile`
+// (Wave 59): armed, the live executor writes `gas_balance_base_units` (exact lamports) and `gasObservedAtMs` there, so
+// the SOL 0.5 floor is enforced without an mtime deadman; disarmed, it carries no reading.
 //
 // V3_EXTENDED_FLEET (Wave 59) holds the opt-in Wave 58 HyperEVM v3 bots. They join the table only when the profile
 // (`tokyo-v3`, `tokyo-atom`) or --only names one of them, so `all` and every older profile stay exactly the eleven.
@@ -852,7 +859,7 @@ export const FLEET = Object.freeze([
   botSpec({ id: "sol_jito_bot", label: "Solana Jito flash-liq and LST scanner", entry: "sol_jito_bot/sol_jito_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "SOL_JITO_LIVE_ARMED", hostProfile: "solana", gasAsset: "SOL" }),
   botSpec({ id: "stablecoin_depeg_bot", label: "Stablecoin depeg, StableSwap-NG and PSM scanner", entry: "stablecoin_depeg_bot/depeg_runner.mjs", runArgs: ["--poll-ms", "3000"], liveArmedKey: "STABLE_DEPEG_LIVE_ARMED", gasAsset: "ETH" }),
   botSpec({ id: "hypercore_evm_arb", label: "HyperEVM <-> HyperCore precompile and cross-pool lag arb radar", entry: "hypercore_evm_arb/hypercore_arb_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "HYPERCORE_ARB_LIVE_ARMED", gasAsset: "HYPE" }),
-  botSpec({ id: "meme_jito_bot", label: "Solana meme-launch Jito shadow bot (shadow only)", entry: "meme_jito_bot/meme_jito_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "MEME_JITO_LIVE_ARMED", hostProfile: "solana", statusFile: null, gasStatusFile: "keeper_status.json", gasAsset: "SOL" }),
+  botSpec({ id: "meme_jito_bot", label: "Solana meme-launch Jito shadow bot (shadow only)", entry: "meme_jito_bot/meme_jito_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "MEME_JITO_LIVE_ARMED", hostProfile: "solana", statusFile: null, gasStatusFile: "keeper_status.json", gasAsset: "SOL", inventoryDrainOnHalt: true }),
 ]);
 
 /**
@@ -998,11 +1005,17 @@ export const DEFAULTS = Object.freeze({
   gracefulStopMs: 10_000,
   crashWindowMs: 300_000,
   maxCrashesInWindow: 5,
+  deadmanWindowMs: 3_600_000,
+  maxDeadmanStopsInWindow: 10,
+  deadmanRecoveryMs: 900_000,
   backoffBaseMs: 1_000,
   backoffMaxMs: 60_000,
   stableRunMs: 60_000,
   heartbeatStaleMs: 120_000,
   heartbeatGraceMs: 60_000,
+  drainDeadlineMs: DEFAULT_DRAIN_DEADLINE_MS,
+  diskMinFreeBytes: DEFAULT_DISK_FREE_MIN_BYTES,
+  diskCheckIntervalMs: 60_000,
   statusIntervalMs: 5_000,
   eventsMaxBytes: 5 * 1024 * 1024,
   eventsKeep: 3,
@@ -1014,11 +1027,17 @@ const LIMITS = Object.freeze({
   gracefulStopMs: [50, 120_000],
   crashWindowMs: [100, 3_600_000],
   maxCrashesInWindow: [2, 100],
+  deadmanWindowMs: [100, 86_400_000],
+  maxDeadmanStopsInWindow: [2, 1_000],
+  deadmanRecoveryMs: [0, 86_400_000],
   backoffBaseMs: [10, 600_000],
   backoffMaxMs: [10, 3_600_000],
   stableRunMs: [100, 3_600_000],
   heartbeatStaleMs: [100, 3_600_000],
   heartbeatGraceMs: [0, 3_600_000],
+  drainDeadlineMs: [50, 1_860_000],
+  diskMinFreeBytes: [0, 1_099_511_627_776],
+  diskCheckIntervalMs: [10, 3_600_000],
   statusIntervalMs: [10, 300_000],
   eventsMaxBytes: [512, 256 * 1024 * 1024],
   eventsKeep: [1, 20],
@@ -1027,7 +1046,7 @@ const LIMITS = Object.freeze({
 
 const BOT_ID_RE = /^[a-z0-9_]{1,48}$/;
 const ARG_RE = /^[A-Za-z0-9_.,:=@%+/\\-]{1,200}$/;
-const BOT_OVERRIDE_KEYS = ["enabled", "allowLive", "runArgs", "onceArgs", "heartbeatStaleMs"];
+const BOT_OVERRIDE_KEYS = ["enabled", "allowLive", "runArgs", "onceArgs", "heartbeatStaleMs", "drainDeadlineMs"];
 const MAX_CONFIG_BYTES = 64 * 1024;
 
 function intInRange(name, value, [lo, hi]) {
@@ -1198,6 +1217,8 @@ function resolveBot(spec, override, { root, stateRoot, relocated, only, tunables
     }
   }
   const heartbeatStaleMs = intInRange(`${spec.id}.heartbeatStaleMs`, ov.heartbeatStaleMs ?? spec.heartbeatStaleMs ?? tunables.heartbeatStaleMs, LIMITS.heartbeatStaleMs);
+  const drainDeadlineMs = intInRange(`${spec.id}.drainDeadlineMs`, ov.drainDeadlineMs ?? spec.drainDeadlineMs ?? tunables.drainDeadlineMs, LIMITS.drainDeadlineMs);
+  const inventoryDrainOnHalt = typeof spec.inventoryDrainOnHalt === "boolean" ? spec.inventoryDrainOnHalt : spec.id === "meme_jito_bot";
   return Object.freeze({
     id: spec.id,
     label: String(spec.label ?? spec.id),
@@ -1216,6 +1237,11 @@ function resolveBot(spec, override, { root, stateRoot, relocated, only, tunables
     stateRelocatable,
     stateDirEnv: STATE_DIR_ENV[spec.id],
     haltFile: path.join(stateDir, "HALT"),
+    entriesOffFile: path.join(stateDir, "ENTRIES_OFF"),
+    flattenFile: path.join(stateDir, "FLATTEN"),
+    hardKillFile: path.join(stateDir, "HARD_KILL"),
+    inventoryDrainOnHalt,
+    drainDeadlineMs,
     statusPath: spec.statusFile ? path.join(stateDir, spec.statusFile) : null,
     gasStatusPath: gasStatusFile ? path.join(stateDir, gasStatusFile) : null,
     liveArmedKey: spec.liveArmedKey ? String(spec.liveArmedKey).toUpperCase() : null,
@@ -1550,6 +1576,10 @@ export function resolveConfig(input = {}) {
     // READ-ONLY: the checkout's real emergency stop. Probed in addition to globalHalt (either present or unreadable halts);
     // the supervisor only ever writes globalHalt.
     globalHaltDefault: path.join(defaultStateRoot, "GLOBAL_HALT"),
+    globalFlatten: path.join(stateRoot, "FLATTEN"),
+    globalFlattenDefault: path.join(defaultStateRoot, "FLATTEN"),
+    globalHardKill: path.join(stateRoot, "HARD_KILL"),
+    globalHardKillDefault: path.join(defaultStateRoot, "HARD_KILL"),
     releaseDir: path.join(stateRoot, "fleet_release"),
     quarantineDir: path.join(stateRoot, "fleet_quarantine"),
     lock: path.join(stateRoot, "fleet_supervisor.lock"),
@@ -1616,10 +1646,14 @@ function stampFromJson(obj) {
 
 /**
  * FLEET-6: a heartbeat stamped up to this far AHEAD of the supervisor clock is clock skew (chrony stepping, a bot stamping
- * from another clock), read as age 0; beyond it the stamp is FUTURE_DATED and fails closed (a deadman stop). Kept well under
- * heartbeatGraceMs / heartbeatStaleMs: a frozen stamp at most this far ahead delays the deadman by at most this long.
+ * from another clock), read as age 0 with a clock-skew warning instead of a deadman crash; beyond it the stamp is
+ * FUTURE_DATED and fails closed (a deadman stop). Kept well under heartbeatGraceMs / heartbeatStaleMs: a frozen stamp at
+ * most this far ahead delays the deadman by at most this long.
  */
 export const HEARTBEAT_FUTURE_TOLERANCE_MS = 15_000;
+/** Future skew at or above this threshold (up to futureToleranceMs) surfaces a clock-skew warning without counting as a crash. */
+export const HEARTBEAT_SKEW_WARN_MS = 1_000;
+const CLOCK_SKEW_WARN_REPEAT_MS = 60_000;
 
 /**
  * One bot's skew allowance: min(stale limit, 15 s, max(min(15 s, half its stale limit), 2 x tickMs)). The cap keeps a short stale limit from being
@@ -1635,14 +1669,14 @@ export function heartbeatFutureToleranceMs(heartbeatStaleMs, tickMs = 0) {
   return Math.min(Number(heartbeatStaleMs), HEARTBEAT_FUTURE_TOLERANCE_MS, Math.max(Math.min(HEARTBEAT_FUTURE_TOLERANCE_MS, half), floor));
 }
 
-export function readHeartbeat(file, now, { futureToleranceMs = HEARTBEAT_FUTURE_TOLERANCE_MS } = {}) {
+export function readHeartbeat(file, now, { futureToleranceMs = HEARTBEAT_FUTURE_TOLERANCE_MS, skewWarnMs = HEARTBEAT_SKEW_WARN_MS } = {}) {
   let st;
   try {
     st = fs.statSync(file);
   } catch (e) {
-    return { ok: false, reason: e && e.code === "ENOENT" ? "MISSING" : `UNREADABLE_${(e && e.code) || "EIO"}`, ts_ms: null, age_ms: null, source: null };
+    return { ok: false, reason: e && e.code === "ENOENT" ? "MISSING" : `UNREADABLE_${(e && e.code) || "EIO"}`, ts_ms: null, age_ms: null, skew_ms: null, clock_skew_warning: false, source: null };
   }
-  if (!st.isFile()) return { ok: false, reason: "NOT_A_FILE", ts_ms: null, age_ms: null, source: null };
+  if (!st.isFile()) return { ok: false, reason: "NOT_A_FILE", ts_ms: null, age_ms: null, skew_ms: null, clock_skew_warning: false, source: null };
   let stamp = null;
   if (st.size <= MAX_STATUS_BYTES) {
     try {
@@ -1654,14 +1688,310 @@ export function readHeartbeat(file, now, { futureToleranceMs = HEARTBEAT_FUTURE_
   const ts = stamp ? stamp.ts : Math.floor(st.mtimeMs);
   const source = stamp ? stamp.source : "mtime";
   const age = now - ts;
-  if (age < -futureToleranceMs) return { ok: false, reason: "FUTURE_DATED", ts_ms: ts, age_ms: age, source };
-  return { ok: true, reason: null, ts_ms: ts, age_ms: Math.max(0, age), source };
+  const skewMs = age < 0 ? -age : 0;
+  if (age < -futureToleranceMs) {
+    return { ok: false, reason: "FUTURE_DATED", ts_ms: ts, age_ms: age, skew_ms: skewMs, clock_skew_warning: true, source };
+  }
+  const clockSkewWarning = Number.isFinite(skewWarnMs) && skewWarnMs >= 0 ? skewMs >= skewWarnMs : skewMs > 0;
+  return { ok: true, reason: null, ts_ms: ts, age_ms: Math.max(0, age), skew_ms: skewMs, clock_skew_warning: clockSkewWarning, source };
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// R-246 / GPTBLIND-2: live inventory flat check for armed inventory-holding bots (meme_jito_bot) during ENTRIES_OFF
+// drain. Fail closed on unreadable/corrupt status or ledger so open inventory is never stranded by a premature SIGTERM.
+// ------------------------------------------------------------------------------------------------------------------
+const MEME_LIVE_LEDGER_SCHEMA = "apex.meme_jito_bot.live_positions.v1";
+const MEME_CLOSED_POSITION_STATES = new Set(["CLOSED", "ENTRY_ABANDONED"]);
+
+function parseNonNegCount(value) {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  if (typeof value === "bigint") return value >= 0n && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : null;
+  if (typeof value === "string" && /^\d{1,15}$/.test(value.trim())) return Number(value.trim());
+  return null;
+}
+
+function parsePositiveExposure(value) {
+  if (typeof value === "bigint") return value < 0n ? null : value > 0n;
+  if (typeof value === "number") return !Number.isFinite(value) || value < 0 ? null : value > 0;
+  if (typeof value === "string") {
+    const s = value.trim();
+    if (!/^\d+(?:\.\d+)?$/.test(s)) return null;
+    return /[1-9]/.test(s);
+  }
+  return null;
+}
+
+/**
+ * Inspect a bot's durable live ledger (`live_positions.json`, if present) and status JSON (`keeper_status.json`) to
+ * decide whether it is flat (`flat: true`) or still holds / may hold open inventory (`flat: false`). Never throws.
+ */
+export function readBotInventoryStatus(botSpec) {
+  const stateDir = botSpec && typeof botSpec.stateDir === "string" ? botSpec.stateDir : null;
+  const statusFile = (botSpec && (botSpec.gasStatusPath ?? botSpec.statusPath)) || (stateDir ? path.join(stateDir, "keeper_status.json") : null);
+  let ledgerKnownFlat = false;
+
+  if (stateDir) {
+    const ledgerFile = path.join(stateDir, "live_positions.json");
+    let st = null;
+    try {
+      st = fs.lstatSync(ledgerFile);
+    } catch (e) {
+      if (!e || e.code !== "ENOENT") {
+        return { known: false, flat: false, open_positions: null, source: "live_positions.json", reason: "LIVE_LEDGER_UNREADABLE" };
+      }
+    }
+    if (st) {
+      if (!st.isFile() || st.size > MAX_STATUS_BYTES) {
+        return { known: false, flat: false, open_positions: null, source: "live_positions.json", reason: "LIVE_LEDGER_UNREADABLE" };
+      }
+      let doc;
+      try {
+        doc = JSON.parse(fs.readFileSync(ledgerFile, "utf8"));
+      } catch {
+        return { known: false, flat: false, open_positions: null, source: "live_positions.json", reason: "LIVE_LEDGER_CORRUPT" };
+      }
+      if (!doc || doc.schema !== MEME_LIVE_LEDGER_SCHEMA || !doc.positions || typeof doc.positions !== "object" || Array.isArray(doc.positions)) {
+        return { known: false, flat: false, open_positions: null, source: "live_positions.json", reason: "LIVE_LEDGER_CORRUPT" };
+      }
+      let ledgerOpen = 0;
+      for (const p of Object.values(doc.positions)) {
+        const ps = p && typeof p === "object" ? p.status : null;
+        if (typeof ps !== "string" || !MEME_CLOSED_POSITION_STATES.has(ps)) ledgerOpen++;
+      }
+      if (ledgerOpen > 0) {
+        return { known: true, flat: false, open_positions: ledgerOpen, source: "live_positions.json", reason: "OPEN_POSITIONS" };
+      }
+      ledgerKnownFlat = true;
+    }
+  }
+
+  if (!statusFile) {
+    return ledgerKnownFlat
+      ? { known: true, flat: true, open_positions: 0, source: "live_positions.json", reason: "FLAT" }
+      : { known: false, flat: false, open_positions: null, source: null, reason: "STATUS_MISSING" };
+  }
+
+  let st;
+  try {
+    st = fs.statSync(statusFile);
+  } catch (e) {
+    if (e && e.code === "ENOENT" && ledgerKnownFlat) {
+      return { known: true, flat: true, open_positions: 0, source: "live_positions.json", reason: "FLAT" };
+    }
+    return { known: false, flat: false, open_positions: null, source: "status", reason: e && e.code === "ENOENT" ? "STATUS_MISSING" : "STATUS_UNREADABLE" };
+  }
+  if (!st.isFile() || st.size > MAX_STATUS_BYTES) {
+    return { known: false, flat: false, open_positions: null, source: "status", reason: "STATUS_UNREADABLE" };
+  }
+  let doc;
+  try {
+    doc = JSON.parse(fs.readFileSync(statusFile, "utf8"));
+  } catch {
+    return { known: false, flat: false, open_positions: null, source: "status", reason: "STATUS_CORRUPT" };
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    return { known: false, flat: false, open_positions: null, source: "status", reason: "STATUS_CORRUPT" };
+  }
+
+  let sawLiveField = false;
+  let openTotal = 0;
+  let explicitFlat = null;
+  let invalidReason = null;
+  const sources = [];
+
+  // 1. Real meme_live_executor.mjs status shape: doc.live.positions + doc.live.journal.pending
+  if (Object.hasOwn(doc, "live") && doc.live !== null && doc.live !== undefined) {
+    if (typeof doc.live !== "object" || Array.isArray(doc.live)) {
+      invalidReason = "INVALID_LIVE_BLOCK";
+    } else {
+      if (Object.hasOwn(doc.live, "positions") && doc.live.positions !== undefined) {
+        sawLiveField = true;
+        sources.push("live.positions");
+        const pos = doc.live.positions;
+        if (!pos || typeof pos !== "object" || Array.isArray(pos)) {
+          invalidReason = "INVALID_LIVE_POSITIONS";
+        } else {
+          let sum = 0;
+          for (const k of ["open", "pendingEntry", "pendingExit", "pending_entry", "pending_exit"]) {
+            if (!Object.hasOwn(pos, k) || pos[k] === undefined) continue;
+            const n = parseNonNegCount(pos[k]);
+            if (n === null) { invalidReason = "INVALID_LIVE_POSITIONS"; break; }
+            sum += n;
+          }
+          if (!invalidReason) openTotal = Math.max(openTotal, sum);
+        }
+      }
+      if (!invalidReason && doc.live.journal && typeof doc.live.journal === "object" && Object.hasOwn(doc.live.journal, "pending") && doc.live.journal.pending !== undefined) {
+        sawLiveField = true;
+        sources.push("live.journal");
+        const p = parseNonNegCount(doc.live.journal.pending);
+        if (p === null) invalidReason = "INVALID_LIVE_JOURNAL";
+        else if (p > 0) openTotal = Math.max(openTotal, p);
+      }
+    }
+  }
+
+  // 2. openPositions / open_positions (number, array, or summary object/map)
+  for (const key of ["openPositions", "open_positions"]) {
+    if (invalidReason || !Object.hasOwn(doc, key) || doc[key] === undefined) continue;
+    sawLiveField = true;
+    sources.push(key);
+    const v = doc[key];
+    if (Array.isArray(v)) {
+      openTotal = Math.max(openTotal, v.length);
+    } else if (v && typeof v === "object") {
+      const countKeys = ["open", "pendingEntry", "pendingExit", "pending_entry", "pending_exit", "count", "total"].filter((k) => Object.hasOwn(v, k) && v[k] !== undefined);
+      if (countKeys.length > 0) {
+        let sum = 0;
+        for (const k of countKeys) {
+          const n = parseNonNegCount(v[k]);
+          if (n === null) { invalidReason = "INVALID_OPEN_POSITIONS"; break; }
+          sum += n;
+        }
+        if (!invalidReason) openTotal = Math.max(openTotal, sum);
+      } else {
+        openTotal = Math.max(openTotal, Object.keys(v).length);
+      }
+    } else {
+      const n = parseNonNegCount(v);
+      if (n === null) invalidReason = "INVALID_OPEN_POSITIONS";
+      else openTotal = Math.max(openTotal, n);
+    }
+  }
+
+  // 3. liveRisk / live_risk
+  for (const key of ["liveRisk", "live_risk"]) {
+    if (invalidReason || !Object.hasOwn(doc, key) || doc[key] === undefined) continue;
+    sawLiveField = true;
+    sources.push(key);
+    const r = doc[key];
+    if (!r || typeof r !== "object" || Array.isArray(r)) {
+      invalidReason = "INVALID_LIVE_RISK";
+      break;
+    }
+    for (const fk of ["flat", "isFlat", "is_flat"]) {
+      if (!Object.hasOwn(r, fk) || r[fk] === undefined) continue;
+      if (typeof r[fk] !== "boolean") { invalidReason = "INVALID_LIVE_RISK"; break; }
+      if (r[fk] === false) explicitFlat = false;
+      else if (explicitFlat !== false) explicitFlat = true;
+    }
+    if (invalidReason) break;
+    for (const ck of ["openPositions", "open_positions", "openCount", "open_count", "activePositions", "active_positions", "pendingEntry", "pending_entry", "pendingExit", "pending_exit"]) {
+      if (!Object.hasOwn(r, ck) || r[ck] === undefined) continue;
+      const cv = r[ck];
+      if (Array.isArray(cv)) {
+        openTotal = Math.max(openTotal, cv.length);
+      } else {
+        const n = parseNonNegCount(cv);
+        if (n === null) { invalidReason = "INVALID_LIVE_RISK"; break; }
+        openTotal = Math.max(openTotal, n);
+      }
+    }
+    if (invalidReason) break;
+    for (const ek of ["exposureLamports", "openExposureLamports", "exposure_lamports", "open_exposure_lamports", "openNotionalUsd", "open_notional_usd", "notionalUsd"]) {
+      if (!Object.hasOwn(r, ek) || r[ek] === undefined) continue;
+      const pos = parsePositiveExposure(r[ek]);
+      if (pos === null) { invalidReason = "INVALID_LIVE_RISK_EXPOSURE"; break; }
+      if (pos) {
+        explicitFlat = false;
+        openTotal = Math.max(openTotal, 1);
+      }
+    }
+  }
+
+  // 4. Top-level flat / isFlat / is_flat
+  for (const fk of ["flat", "isFlat", "is_flat"]) {
+    if (invalidReason || !Object.hasOwn(doc, fk) || doc[fk] === undefined) continue;
+    sawLiveField = true;
+    sources.push(fk);
+    if (typeof doc[fk] !== "boolean") { invalidReason = "INVALID_FLAT_FLAG"; break; }
+    if (doc[fk] === false) explicitFlat = false;
+    else if (explicitFlat !== false) explicitFlat = true;
+  }
+
+  // 5. Fallback to shadow openCount / pendingCount only when no live inventory field is present
+  if (!invalidReason && !sawLiveField && (Object.hasOwn(doc, "openCount") || Object.hasOwn(doc, "pendingCount"))) {
+    sawLiveField = true;
+    sources.push("openCount");
+    let sum = 0;
+    for (const ck of ["openCount", "pendingCount"]) {
+      if (!Object.hasOwn(doc, ck) || doc[ck] === undefined) continue;
+      const n = parseNonNegCount(doc[ck]);
+      if (n === null) { invalidReason = "INVALID_OPEN_COUNT"; break; }
+      sum += n;
+    }
+    if (!invalidReason) openTotal = Math.max(openTotal, sum);
+  }
+
+  const source = sources.length ? sources.join(",") : ledgerKnownFlat ? "live_positions.json" : "status";
+  if (invalidReason) return { known: false, flat: false, open_positions: null, source, reason: invalidReason };
+  if (openTotal > 0 || explicitFlat === false) {
+    return { known: true, flat: false, open_positions: openTotal > 0 ? openTotal : 1, source, reason: "OPEN_POSITIONS" };
+  }
+  if (sawLiveField || ledgerKnownFlat) {
+    return { known: true, flat: true, open_positions: 0, source, reason: "FLAT" };
+  }
+  return { known: true, flat: true, open_positions: 0, source: "status", reason: "NO_OPEN_INVENTORY_REPORTED" };
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// R-069 / DAY2-10: runtime free-disk check on the state root using fs.statfsSync when available. Never throws.
+// ------------------------------------------------------------------------------------------------------------------
+function existingAncestor(dir) {
+  let cur = path.resolve(dir);
+  for (;;) {
+    try {
+      fs.statSync(cur);
+      return cur;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return cur;
+      cur = parent;
+    }
+  }
+}
+
+export function readDiskSpace(
+  dir,
+  { minFreeBytes = DEFAULT_DISK_FREE_MIN_BYTES, statfsImpl = typeof fs.statfsSync === "function" ? fs.statfsSync : null } = {},
+) {
+  const threshold = Number.isFinite(minFreeBytes) && minFreeBytes >= 0 ? Math.floor(minFreeBytes) : DEFAULT_DISK_FREE_MIN_BYTES;
+  if (typeof statfsImpl !== "function") {
+    return { available: false, diskFreeBytes: null, diskTotalBytes: null, minFreeBytes: threshold, diskLow: false, error: "STATFS_UNAVAILABLE" };
+  }
+  try {
+    const target = existingAncestor(dir);
+    const st = statfsImpl(target);
+    if (!st || typeof st !== "object") {
+      return { available: false, diskFreeBytes: null, diskTotalBytes: null, minFreeBytes: threshold, diskLow: false, error: "STATFS_INVALID" };
+    }
+    const bsize = typeof st.bsize === "bigint" ? Number(st.bsize) : Number(st.bsize);
+    const rawAvail = st.bavail !== undefined ? st.bavail : st.bfree;
+    const availBlocks = typeof rawAvail === "bigint" ? Number(rawAvail) : Number(rawAvail);
+    const totalBlocks = typeof st.blocks === "bigint" ? Number(st.blocks) : Number(st.blocks);
+    if (!Number.isFinite(bsize) || bsize <= 0 || !Number.isFinite(availBlocks) || availBlocks < 0) {
+      return { available: false, diskFreeBytes: null, diskTotalBytes: null, minFreeBytes: threshold, diskLow: false, error: "STATFS_INVALID" };
+    }
+    const diskFreeBytes = Math.floor(bsize * availBlocks);
+    const diskTotalBytes = Number.isFinite(totalBlocks) && totalBlocks >= 0 ? Math.floor(bsize * totalBlocks) : null;
+    const diskLow = threshold > 0 && diskFreeBytes < threshold;
+    return { available: true, diskFreeBytes, diskTotalBytes, minFreeBytes: threshold, diskLow, error: null };
+  } catch (e) {
+    return {
+      available: false,
+      diskFreeBytes: null,
+      diskTotalBytes: null,
+      minFreeBytes: threshold,
+      diskLow: false,
+      error: scrubSecrets(String((e && (e.code || e.name)) || "STATFS_ERROR")).slice(0, 40),
+    };
+  }
 }
 
 // ------------------------------------------------------------------------------------------------------------------
 // Supervisor
 // ------------------------------------------------------------------------------------------------------------------
-const LIVE_STATES = new Set(["PENDING", "STARTING", "RUNNING", "BACKOFF", "STOPPING", "REFUSED_SIGNER_COLLISION"]);
+const LIVE_STATES = new Set(["PENDING", "STARTING", "RUNNING", "BACKOFF", "DRAINING", "STOPPING", "REFUSED_SIGNER_COLLISION"]);
 const ONCE_TERMINAL = new Set(["DISABLED", "NOT_DEPLOYED", "COMPLETED", "FAILED", "BOT_HALTED", "GLOBAL_HALTED", "QUARANTINED", "STOPPED"]);
 
 class BotRuntime {
@@ -1676,6 +2006,8 @@ class BotRuntime {
     this.nextStartMs = 0;
     this.backoffMs = 0;
     this.crashTimes = [];
+    this.deadmanStopTimes = [];
+    this.lastDeadmanStopMs = null;
     this.consecutiveFailures = 0;
     this.totalStarts = 0;
     this.totalFailures = 0;
@@ -1685,6 +2017,7 @@ class BotRuntime {
     this.completedUptimeMs = 0;
     this.deadmanStopsTotal = 0;
     this.quarantinedSinceMs = null;
+    this.quarantineReason = null;
     this.signerRefusal = null;
     this.stopReason = null;
     this.stopRequestedMs = null;
@@ -1694,6 +2027,13 @@ class BotRuntime {
     this.tail = [];
     this.heartbeat = null;
     this.lastHbCheckMs = 0;
+    this.clockSkewWarned = false;
+    this.clockSkewMs = 0;
+    this.lastClockSkewWarnMs = -Infinity;
+    this.drainReason = null;
+    this.drainStartedMs = null;
+    this.drainDeadlineMs = null;
+    this.drainInventory = null;
     this.liveEffective = "0";
     this.gasWatchdog = evaluateGasFloor(spec, null, { liveArmed: false });
   }
@@ -1900,6 +2240,7 @@ export class FleetSupervisor {
     gasFloorHaltOnBreach = false,
     metricsFile = null,
     fetchImpl = globalThis.fetch,
+    statfsImpl = typeof fs.statfsSync === "function" ? fs.statfsSync : null,
   } = {}) {
     assertExclusiveBots(cfg.bots); // resolveConfig refuses the pair already; a hand-built cfg must not slip past it
     this.cfg = cfg;
@@ -1927,6 +2268,18 @@ export class FleetSupervisor {
     this.globalHaltWriteFailed = false;
     this.pendingGlobalHalt = null;
     this.emptyHaltIds = new Map(); // per-bot HALT files this process created EMPTY (disk full): released like HALT_MARKER files
+    this.emptyEntriesOffIds = new Map(); // per-bot ENTRIES_OFF files this process created EMPTY (disk full)
+    this.statfsImpl = typeof statfsImpl === "function" ? statfsImpl : null;
+    this.diskCheckedMs = -Infinity;
+    this.diskHealth = {
+      available: false,
+      diskFreeBytes: null,
+      diskTotalBytes: null,
+      minFreeBytes: this.t.diskMinFreeBytes,
+      diskLow: false,
+      checkedAtMs: null,
+      error: null,
+    };
     this.alertCfg = fleetAlertConfig(env);
     this.alertState = { told: new Set(), closedAt: new Map(), emptySinceMs: null, wasOpen: false, lastAttemptMs: -Infinity, lastSentMs: -Infinity, inFlight: false, hbInFlight: false,
       hbLastMs: -Infinity, clockCheckedMs: -Infinity, clock: null, recent: new Map() };
@@ -2006,9 +2359,25 @@ export class FleetSupervisor {
     const bots = {};
     const breachedBots = [];
     const missingTelemetryBots = [];
+    const skewWarningBots = [];
+    const drainingBots = [];
+    const deadmanRecoveryBots = [];
     for (const [id, b] of this.bots) {
       counts[b.state] = (counts[b.state] ?? 0) + 1;
       const crashes = b.crashTimes.filter((ts) => now - ts <= this.t.crashWindowMs).length;
+      const deadmanStopsInWindow = b.deadmanStopTimes.filter((ts) => now - ts <= this.t.deadmanWindowMs).length;
+      const inDeadmanRecovery =
+        b.spec.enabled &&
+        b.spec.deployed &&
+        b.state !== "QUARANTINED" &&
+        ((b.lastDeadmanStopMs !== null && this.t.deadmanRecoveryMs > 0 && now - b.lastDeadmanStopMs <= this.t.deadmanRecoveryMs) ||
+          (b.state === "STOPPING" && b.stopReason === "DEADMAN_STALE") ||
+          (b.state === "BACKOFF" && b.lastExit?.reason === "DEADMAN_STALE"));
+      if (b.spec.enabled && b.spec.deployed) {
+        if (b.clockSkewWarned) skewWarningBots.push(id);
+        if (b.state === "DRAINING") drainingBots.push(id);
+        if (inDeadmanRecovery) deadmanRecoveryBots.push(id);
+      }
       if (b.gasWatchdog) {
         if (b.gasWatchdog.status === "MISSING_TELEMETRY_FAIL_CLOSED") missingTelemetryBots.push(id);
         if (b.gasWatchdog.breached) breachedBots.push(id);
@@ -2029,6 +2398,9 @@ export class FleetSupervisor {
         restarts_total: Math.max(0, b.totalStarts - 1),
         last_exit_code: b.lastExit ? b.lastExit.code : null,
         deadman_stops_total: b.deadmanStopsTotal,
+        deadman_stops_in_window: deadmanStopsInWindow,
+        last_deadman_stop_ms: b.lastDeadmanStopMs,
+        deadman_recovery: inDeadmanRecovery,
         total_starts: b.totalStarts,
         total_failures: b.totalFailures,
         consecutive_failures: b.consecutiveFailures,
@@ -2036,13 +2408,22 @@ export class FleetSupervisor {
         backoff_ms: b.backoffMs,
         next_start_ms: b.state === "BACKOFF" ? b.nextStartMs : null,
         quarantined_since_ms: b.quarantinedSinceMs,
+        quarantine_reason: b.quarantineReason,
+        draining: b.state === "DRAINING",
+        drain_reason: b.drainReason,
+        drain_started_ms: b.drainStartedMs,
+        drain_deadline_ms: b.drainDeadlineMs,
+        drain_inventory: b.drainInventory,
         signer_refusal: b.signerRefusal,
         last_exit: b.lastExit,
         heartbeat: b.heartbeat,
+        clock_skew_warning: Boolean(b.clockSkewWarned),
+        clock_skew_ms: b.clockSkewMs,
         live_armed_key: b.spec.liveArmedKey,
         live_armed_keys_required: b.spec.requiredArmedKeys ?? [b.spec.liveArmedKey],
         live_armed_effective: b.liveEffective,
         halt_file: this.rel(b.spec.haltFile),
+        entries_off_file: b.spec.entriesOffFile ? this.rel(b.spec.entriesOffFile) : null,
         status_file: b.spec.statusPath ? this.rel(b.spec.statusPath) : null,
         gas_status_file: b.spec.gasStatusPath ? this.rel(b.spec.gasStatusPath) : null,
         output_tail: b.tail.slice(-3),
@@ -2054,6 +2435,7 @@ export class FleetSupervisor {
       floors[asset] = { min_balance: f.minBalance, min_base_units: f.minBaseUnits.toString(), decimals: f.decimals };
     }
     const telemetryPresent = this.hasGasTelemetrySource();
+    const clockState = this.alertState.clock;
     return scrubDeep({
       schema: STATUS_SCHEMA,
       version: SUPERVISOR_VERSION,
@@ -2087,6 +2469,25 @@ export class FleetSupervisor {
         missing_telemetry_bots: missingTelemetryBots.sort(),
         floors,
       },
+      diskFreeBytes: this.diskHealth.diskFreeBytes,
+      diskLow: Boolean(this.diskHealth.diskLow),
+      disk: {
+        available: Boolean(this.diskHealth.available),
+        diskFreeBytes: this.diskHealth.diskFreeBytes,
+        diskTotalBytes: this.diskHealth.diskTotalBytes,
+        minFreeBytes: this.diskHealth.minFreeBytes,
+        diskLow: Boolean(this.diskHealth.diskLow),
+        checked_at_ms: this.diskHealth.checkedAtMs,
+        error: this.diskHealth.error,
+      },
+      clock_health: {
+        drift_state: clockState ? clockState.state : "ABSENT",
+        drift_alarm: Boolean(clockState && clockState.alarm),
+        offset_s: clockState ? clockState.offset_s : null,
+        skew_warning_bots: skewWarningBots.sort(),
+      },
+      draining_bots: drainingBots.sort(),
+      deadman_recovery_bots: deadmanRecoveryBots.sort(),
       summary: counts,
       bots,
       recent_events: this.recent,
@@ -2572,8 +2973,8 @@ export class FleetSupervisor {
       if (halt.present) {
         if (this.state !== "GLOBAL_HALTED") this.enterGlobalHalt(now, halt);
         else this.enforceGlobalHalt(now);
-      } else if (this.state === "GLOBAL_HALTED" && this.anyChildAlive()) {
-        this.enforceGlobalHalt(now); // GLOBAL_HALT was removed but a child is still dying: finish the stop first
+      } else if (this.state === "GLOBAL_HALTED" && this.anyChildStopping()) {
+        this.enforceGlobalHalt(now); // GLOBAL_HALT was removed but a SIGTERM'd child is still dying: finish the stop first
       } else {
         if (this.state === "GLOBAL_HALTED") this.leaveGlobalHalt(now);
         for (const bot of this.bots.values()) {
@@ -2588,6 +2989,12 @@ export class FleetSupervisor {
     } catch (e) {
       this.emit("TICK_ERROR", { error: scrubSecrets(e && e.message) });
     }
+    try {
+      this.checkDiskHealth(now);
+      this.checkClockHealth(now);
+    } catch (e) {
+      this.emit("HEALTH_CHECK_ERROR", { error: scrubSecrets(e && e.message) });
+    }
     this.maintainStatus(now);
     try {
       this.alertTick(now); // after every halt action of this pass; never awaited
@@ -2596,18 +3003,68 @@ export class FleetSupervisor {
     }
   }
 
-  // ---- outbound alerts (R-062 DAY2-1, N-003) ---------------------------------------------------------------------
-  /** Open problems now, keyed: GLOBAL_HALT, quarantine, bot HALT, gas floor, recent deadman kills / failed writes, clock. */
+  /** R-069 / DAY2-10: periodic free-disk check on the state root (never crashes if statfsSync is absent). */
+  checkDiskHealth(now) {
+    if (now - this.diskCheckedMs < this.t.diskCheckIntervalMs) return;
+    this.diskCheckedMs = now;
+    const prev = this.diskHealth;
+    const res = readDiskSpace(this.cfg.stateRoot, { minFreeBytes: this.t.diskMinFreeBytes, statfsImpl: this.statfsImpl });
+    const next = { ...res, checkedAtMs: now };
+    this.diskHealth = next;
+    if (next.diskLow && !prev.diskLow) {
+      this.emit("DISK_LOW", {
+        diskFreeBytes: next.diskFreeBytes,
+        minFreeBytes: next.minFreeBytes,
+        state_root: this.rel(this.cfg.stateRoot),
+      });
+    } else if (!next.diskLow && prev.diskLow && next.available) {
+      this.emit("DISK_RECOVERED", {
+        diskFreeBytes: next.diskFreeBytes,
+        minFreeBytes: next.minFreeBytes,
+      });
+    }
+    if (next.error && next.error !== "STATFS_UNAVAILABLE" && next.error !== prev.error) {
+      this.emit("DISK_CHECK_ERROR", { error: next.error });
+    }
+    if (prev.diskLow !== next.diskLow || prev.available !== next.available || prev.error !== next.error) {
+      this.dirty = true;
+    }
+  }
+
+  /** N-003 / DAY2-10: periodic clock_drift.json check surfaced in both status/health and alerts. */
+  checkClockHealth(now) {
+    if (this.mode !== "run" || this.finished) return;
+    const a = this.alertState;
+    if (now - a.clockCheckedMs < CLOCK_CHECK_MS) return;
+    a.clockCheckedMs = now;
+    const c = readClockDrift(this.alertCfg.clockFile, now);
+    if ((c?.state ?? null) !== (a.clock?.state ?? null)) {
+      this.emit("CLOCK_DRIFT", { state: c ? c.state : "ABSENT", offset_s: c?.offset_s ?? null });
+      this.dirty = true;
+    }
+    a.clock = c;
+  }
+
+  // ---- outbound alerts (R-062 DAY2-1, N-003, R-069 DAY2-10) ------------------------------------------------------
+  /** Open problems now, keyed: GLOBAL_HALT, disk low, quarantine, draining, bot HALT, gas floor, deadman/writes, clock. */
   alertConditions(now) {
     const open = new Map();
     if (this.state === "GLOBAL_HALTED") open.set("GLOBAL_HALT", `GLOBAL_HALT engaged${this.haltError ? ` (${this.haltError})` : ""}`);
     if (this.globalHaltWriteFailed) open.set("GLOBAL_HALT_NOT_ON_DISK", "GLOBAL_HALT held in memory only: the disk write failed");
+    if (this.diskHealth?.diskLow) {
+      open.set("DISK_LOW", `disk low on state root: ${this.diskHealth.diskFreeBytes} bytes free (min ${this.diskHealth.minFreeBytes})`);
+    }
     for (const bot of this.bots.values()) {
       const id = bot.spec.id;
-      if (bot.state === "QUARANTINED") open.set(`QUARANTINED:${id}`, `${id} QUARANTINED (crash loop; owner release needed)`);
+      if (bot.state === "QUARANTINED") {
+        const why = bot.quarantineReason === "DEADMAN_LOOP" ? "deadman loop" : "crash loop";
+        open.set(`QUARANTINED:${id}`, `${id} QUARANTINED (${why}; owner release needed)`);
+      }
+      if (bot.state === "DRAINING") open.set(`DRAINING:${id}`, `${id} DRAINING (${bot.drainReason ?? "HALT"}; ENTRIES_OFF active)`);
       if (bot.state === "BOT_HALTED") open.set(`HALTED:${id}`, `${id} HALTED (its HALT file is present)`);
       if (bot.state === "REFUSED_SIGNER_COLLISION") open.set(`SIGNER_COLLISION:${id}`, `${id} REFUSED_SIGNER_COLLISION (armed respawn refused: shared key or executor)`);
       if (bot.gasWatchdog?.breached) open.set(`GAS_FLOOR:${id}`, `${id} GAS_FLOOR ${bot.gasWatchdog.status ?? "BREACHED"}`);
+      if (bot.clockSkewWarned) open.set(`CLOCK_SKEW:${id}`, `${id} heartbeat clock skew warning (+${bot.clockSkewMs}ms)`);
     }
     for (const [key, at] of this.alertState.recent) {
       if (now - at > ALERT_RECENT_MS) this.alertState.recent.delete(key);
@@ -2641,12 +3098,7 @@ export class FleetSupervisor {
     if (this.mode !== "run" || this.finished) return;
     const a = this.alertState;
     const cfg = this.alertCfg;
-    if (now - a.clockCheckedMs >= CLOCK_CHECK_MS) {
-      a.clockCheckedMs = now;
-      const c = readClockDrift(cfg.clockFile, now);
-      if ((c?.state ?? null) !== (a.clock?.state ?? null)) this.emit("CLOCK_DRIFT", { state: c ? c.state : "ABSENT", offset_s: c?.offset_s ?? null });
-      a.clock = c;
-    }
+    this.checkClockHealth(now);
     if (cfg.heartbeatUrl && !a.hbInFlight && now - a.hbLastMs >= cfg.heartbeatMs) {
       a.hbLastMs = now;
       this.alertSend("HEARTBEAT", cfg.heartbeatUrl, { method: "GET" }, () => {});
@@ -2689,6 +3141,12 @@ export class FleetSupervisor {
 
   anyChildAlive() {
     for (const b of this.bots.values()) if (b.alive()) return true;
+    return false;
+  }
+
+  /** True when any child is alive and NOT in a graceful DRAINING state (e.g. mid-SIGTERM). */
+  anyChildStopping() {
+    for (const b of this.bots.values()) if (b.alive() && b.state !== "DRAINING") return true;
     return false;
   }
 
@@ -2817,9 +3275,9 @@ export class FleetSupervisor {
     this.emit(r === "WROTE" ? "BOT_HALT_WRITTEN" : "BOT_HALT_PRESERVED", { bot: bot.spec.id, marker });
   }
 
-  /** True when `file` is still the empty HALT this process created (same inode, still empty): ours to release. */
-  ownEmptyHalt(file) {
-    const id = this.emptyHaltIds.get(file);
+  /** True when `file` is still the empty marker this process created (same inode, still empty): ours to release. */
+  ownEmptyFile(map, file) {
+    const id = map.get(file);
     try {
       return Boolean(id) && fileIdentity(file) === id && fs.lstatSync(file).size === 0;
     } catch {
@@ -2827,24 +3285,227 @@ export class FleetSupervisor {
     }
   }
 
-  enterGlobalHalt(now, halt) {
-    if (this.state === "GLOBAL_HALTED") return;
+  /** True when `file` is still the empty HALT this process created (same inode, still empty): ours to release. */
+  ownEmptyHalt(file) {
+    return this.ownEmptyFile(this.emptyHaltIds, file);
+  }
+
+  /**
+   * R-246 / GPTBLIND-2: atomically write `<botStateDir>/ENTRIES_OFF` (never overwriting an existing file), with the same
+   * O_CREAT|O_EXCL empty-file fallback on ENOSPC / full disk as HALT flags. Returns true if the flag is on disk.
+   */
+  writeBotEntriesOff(bot, now, reason, marker = ENTRIES_OFF_MARKER) {
+    if (!bot.spec.entriesOffFile) return false;
+    let r;
+    try {
+      r = writeFileExclusiveSync(bot.spec.entriesOffFile, this.haltText(now, reason, marker));
+    } catch (e) {
+      try {
+        const made = createEmptyFileExclusiveSync(bot.spec.entriesOffFile);
+        if (made.result === "WROTE" && marker === ENTRIES_OFF_MARKER) {
+          this.emptyEntriesOffIds.set(bot.spec.entriesOffFile, made.id);
+        }
+        this.emit(made.result === "WROTE" ? "BOT_ENTRIES_OFF_WRITTEN" : "BOT_ENTRIES_OFF_PRESERVED", {
+          bot: bot.spec.id,
+          marker,
+          empty: true,
+          error: scrubSecrets((e && e.code) || "EIO"),
+        });
+        return true;
+      } catch {
+        this.emit("BOT_ENTRIES_OFF_WRITE_FAILED", {
+          bot: bot.spec.id,
+          error: scrubSecrets((e && e.code) || "EIO"),
+        });
+        return false;
+      }
+    }
+    this.emit(r === "WROTE" ? "BOT_ENTRIES_OFF_WRITTEN" : "BOT_ENTRIES_OFF_PRESERVED", { bot: bot.spec.id, marker });
+    return true;
+  }
+
+  /** Release a gas-floor ENTRIES_OFF file written by this supervisor when the bot's HALT is cleared by the owner. */
+  releaseBotGasFloorEntriesOff(bot) {
+    if (!bot.spec.entriesOffFile) return;
+    if (!readHead(bot.spec.entriesOffFile, 64).startsWith(GAS_FLOOR_ENTRIES_OFF_MARKER)) return;
+    try {
+      fs.unlinkSync(bot.spec.entriesOffFile);
+      this.emit("ENTRIES_OFF_MARKER_RELEASED", { bot: bot.spec.id });
+    } catch (e) {
+      this.emit("ENTRIES_OFF_MARKER_RELEASE_FAILED", { bot: bot.spec.id, error: scrubSecrets((e && e.code) || "EIO") });
+    }
+  }
+
+  /**
+   * Explicit immediate-kill escape hatch (FLATTEN or HARD_KILL file, per-bot or state-root). Never waits for drain.
+   * Only checks files that actually exist or fail to probe; returns { present, reason, file, error }.
+   */
+  checkImmediateKill(bot) {
+    const candidates = [
+      [bot.spec.flattenFile, "BOT_FLATTEN"],
+      [bot.spec.hardKillFile, "BOT_HARD_KILL"],
+      [this.paths.globalFlatten, "GLOBAL_FLATTEN"],
+      [this.paths.globalHardKill, "GLOBAL_HARD_KILL"],
+    ];
+    if (this.paths.globalFlattenDefault && !samePath(this.paths.globalFlattenDefault, this.paths.globalFlatten)) {
+      candidates.push([this.paths.globalFlattenDefault, "DEFAULT_GLOBAL_FLATTEN"]);
+    }
+    if (this.paths.globalHardKillDefault && !samePath(this.paths.globalHardKillDefault, this.paths.globalHardKill)) {
+      candidates.push([this.paths.globalHardKillDefault, "DEFAULT_GLOBAL_HARD_KILL"]);
+    }
+    for (const [file, reason] of candidates) {
+      if (!file) continue;
+      const r = this.safeProbe(file);
+      if (r.present) return { present: true, reason, file, error: r.error };
+    }
+    return { present: false, reason: null, file: null, error: null };
+  }
+
+  /** True when a running bot should drain open inventory via ENTRIES_OFF instead of immediate SIGTERM. */
+  shouldDrainOnHalt(bot, { hardKill = false } = {}) {
+    if (hardKill || this.mode !== "run") return false;
+    if (!bot.spec.inventoryDrainOnHalt || bot.liveEffective !== "1" || !bot.alive()) return false;
+    if (this.checkImmediateKill(bot).present) return false;
+    return true;
+  }
+
+  /**
+   * Begin or continue a graceful ENTRIES_OFF drain for an armed inventory-holding bot (meme_jito_bot).
+   * Writes ENTRIES_OFF atomically (with full-disk empty fallback), monitors status until flat or bounded deadline,
+   * and falls back to immediate SIGTERM if already flat, if FLATTEN/hard-kill is present, or if both flags failed to land.
+   */
+  beginOrContinueDrain(bot, reason, now) {
+    const marker = reason === "GAS_FLOOR_BREACHED" ? GAS_FLOOR_ENTRIES_OFF_MARKER : ENTRIES_OFF_MARKER;
+    const entriesOffOk = this.safeProbe(bot.spec.entriesOffFile).present || this.writeBotEntriesOff(bot, now, reason, marker);
+    const haltPresent = this.safeProbe(bot.spec.haltFile).present;
+    if (!entriesOffOk && !haltPresent) {
+      this.emit("BOT_DRAIN_FAILED_CLOSED", { bot: bot.spec.id, reason: "ENTRIES_OFF_AND_HALT_UNWRITABLE" });
+      this.requestStop(bot, reason, now);
+      return;
+    }
+    if (bot.state === "DRAINING") {
+      if (reason === "GLOBAL_HALT" && bot.drainReason !== "GAS_FLOOR_BREACHED") bot.drainReason = "GLOBAL_HALT";
+      this.monitorDrain(bot, now);
+      return;
+    }
+    const inv = readBotInventoryStatus(bot.spec);
+    bot.drainInventory = inv;
+    if (inv.flat) {
+      this.emit("BOT_DRAIN_COMPLETE", {
+        bot: bot.spec.id,
+        drain_reason: reason,
+        reason: inv.reason ?? "ALREADY_FLAT",
+        elapsed_ms: 0,
+        open_positions: 0,
+        source: inv.source,
+      });
+      this.requestStop(bot, reason, now);
+      return;
+    }
+    bot.state = "DRAINING";
+    bot.drainReason = reason;
+    bot.drainStartedMs = now;
+    bot.drainDeadlineMs = now + bot.spec.drainDeadlineMs;
+    this.dirty = true;
+    this.emit("BOT_DRAIN_STARTED", {
+      bot: bot.spec.id,
+      pid: bot.pid,
+      drain_reason: reason,
+      deadline_ms: bot.spec.drainDeadlineMs,
+      drain_deadline_at_ms: bot.drainDeadlineMs,
+      open_positions: inv.open_positions,
+      inventory_reason: inv.reason,
+      source: inv.source,
+      entries_off_file: this.rel(bot.spec.entriesOffFile),
+    });
+  }
+
+  monitorDrain(bot, now) {
+    if (!bot.alive() || bot.state !== "DRAINING") return;
+    const kill = this.checkImmediateKill(bot);
+    if (kill.present) {
+      const stopReason = bot.drainReason === "GAS_FLOOR_BREACHED" ? "GAS_FLOOR_HARD_KILL" : "GLOBAL_HALT_HARD_KILL";
+      this.emit("BOT_DRAIN_ABORTED", { bot: bot.spec.id, reason: kill.reason, elapsed_ms: now - (bot.drainStartedMs ?? now) });
+      this.requestStop(bot, stopReason, now);
+      return;
+    }
+    const marker = bot.drainReason === "GAS_FLOOR_BREACHED" ? GAS_FLOOR_ENTRIES_OFF_MARKER : ENTRIES_OFF_MARKER;
+    if (!this.safeProbe(bot.spec.entriesOffFile).present) {
+      this.writeBotEntriesOff(bot, now, `${bot.drainReason ?? "HALT"} re-asserted`, marker);
+    }
+    const inv = readBotInventoryStatus(bot.spec);
+    bot.drainInventory = inv;
+    if (inv.flat) {
+      this.emit("BOT_DRAIN_COMPLETE", {
+        bot: bot.spec.id,
+        drain_reason: bot.drainReason,
+        reason: "FLAT",
+        elapsed_ms: now - (bot.drainStartedMs ?? now),
+        open_positions: 0,
+        source: inv.source,
+      });
+      this.requestStop(bot, bot.drainReason ?? "GLOBAL_HALT", now);
+      return;
+    }
+    if (bot.drainDeadlineMs !== null && now >= bot.drainDeadlineMs) {
+      this.emit("BOT_DRAIN_TIMEOUT", {
+        bot: bot.spec.id,
+        drain_reason: bot.drainReason,
+        elapsed_ms: now - (bot.drainStartedMs ?? now),
+        deadline_ms: bot.spec.drainDeadlineMs,
+        open_positions: inv.open_positions,
+        inventory_reason: inv.reason,
+      });
+      this.requestStop(bot, bot.drainReason ?? "GLOBAL_HALT", now);
+    }
+  }
+
+  /** Programmatic immediate-kill escape hatch: aborts any drain and sends SIGTERM immediately. */
+  hardKillBot(botOrId, reason = "HARD_KILL") {
+    const bot = typeof botOrId === "string" ? this.bots.get(botOrId) : botOrId;
+    if (!bot || !bot.alive()) return false;
+    const now = this.clock();
+    const safeReason = scrubSecrets(String(reason || "HARD_KILL")).slice(0, 80);
+    if (bot.state === "DRAINING") {
+      this.emit("BOT_DRAIN_ABORTED", { bot: bot.spec.id, reason: safeReason, elapsed_ms: now - (bot.drainStartedMs ?? now) });
+    }
+    this.emit("BOT_HARD_KILL", { bot: bot.spec.id, pid: bot.pid, reason: safeReason });
+    return this.requestStop(bot, this.state === "GLOBAL_HALTED" ? "GLOBAL_HALT_HARD_KILL" : "HARD_KILL", now);
+  }
+
+  enterGlobalHalt(now, halt, { hardKill = false } = {}) {
+    if (this.state === "GLOBAL_HALTED") {
+      if (hardKill) {
+        for (const bot of this.managedBots()) this.haltBot(bot, now, { hardKill: true });
+      }
+      return;
+    }
     this.state = "GLOBAL_HALTED";
     this.haltSinceMs = now;
     this.haltError = halt.error;
     this.haltNote = halt.error ? null : scrubSecrets(readHead(halt.file ?? this.paths.globalHalt, 200)).trim().slice(0, 200) || null;
-    this.emit("GLOBAL_HALT_ENGAGED", { error: halt.error, note: this.haltNote });
+    this.emit("GLOBAL_HALT_ENGAGED", { error: halt.error, note: this.haltNote, hard_kill: hardKill });
     const reason = halt.error ? halt.error : "GLOBAL_HALT file present";
-    for (const bot of this.managedBots()) this.writeBotHalt(bot, now, reason);
-    for (const bot of this.managedBots()) this.haltBot(bot, now);
+    for (const bot of this.managedBots()) {
+      if (this.shouldDrainOnHalt(bot, { hardKill })) this.writeBotEntriesOff(bot, now, reason, ENTRIES_OFF_MARKER);
+      this.writeBotHalt(bot, now, reason);
+    }
+    for (const bot of this.managedBots()) this.haltBot(bot, now, { hardKill });
   }
 
-  haltBot(bot, now) {
+  haltBot(bot, now, { hardKill = false } = {}) {
     if (bot.alive()) {
-      this.requestStop(bot, "GLOBAL_HALT", now);
+      if (!hardKill && this.shouldDrainOnHalt(bot, { hardKill })) {
+        this.beginOrContinueDrain(bot, "GLOBAL_HALT", now);
+        return;
+      }
+      if (bot.state === "DRAINING") {
+        this.emit("BOT_DRAIN_ABORTED", { bot: bot.spec.id, reason: hardKill ? "HARD_KILL" : "FLATTEN", elapsed_ms: now - (bot.drainStartedMs ?? now) });
+      }
+      this.requestStop(bot, hardKill ? "GLOBAL_HALT_HARD_KILL" : "GLOBAL_HALT", now);
       return;
     }
-    if (["PENDING", "STARTING", "RUNNING", "BACKOFF", "STOPPING", "IDLE_DISARMED", "REFUSED_SIGNER_COLLISION"].includes(bot.state)) {
+    if (["PENDING", "STARTING", "RUNNING", "BACKOFF", "DRAINING", "STOPPING", "IDLE_DISARMED", "REFUSED_SIGNER_COLLISION"].includes(bot.state)) {
       bot.state = "GLOBAL_HALTED"; // an idle bot halts too, and restarts fresh when GLOBAL_HALT is lifted
       bot.nextStartMs = 0;
     }
@@ -2853,7 +3514,11 @@ export class FleetSupervisor {
   enforceGlobalHalt(now) {
     for (const bot of this.managedBots()) {
       if (!this.safeProbe(bot.spec.haltFile).present) this.writeBotHalt(bot, now, "GLOBAL_HALT re-asserted");
-      if (bot.alive() && bot.state !== "STOPPING") this.requestStop(bot, "GLOBAL_HALT", now);
+      if (bot.alive() && bot.state === "DRAINING") {
+        this.monitorDrain(bot, now);
+        continue;
+      }
+      if (bot.alive() && bot.state !== "STOPPING") this.haltBot(bot, now);
     }
   }
 
@@ -2865,10 +3530,20 @@ export class FleetSupervisor {
     this.haltError = null;
     this.releaseOwnHaltMarkers();
     for (const bot of this.bots.values()) {
-      if (bot.state === "GLOBAL_HALTED") {
+      if (bot.state === "DRAINING" && bot.alive() && bot.drainReason === "GLOBAL_HALT") {
+        bot.state = "RUNNING";
+        bot.drainReason = null;
+        bot.drainStartedMs = null;
+        bot.drainDeadlineMs = null;
+        bot.drainInventory = null;
+        this.emit("BOT_DRAIN_CANCELLED", { bot: bot.spec.id, reason: "GLOBAL_HALT_CLEARED" });
+      } else if (bot.state === "GLOBAL_HALTED") {
         bot.state = "PENDING";
         bot.consecutiveFailures = 0;
         bot.crashTimes = [];
+        bot.deadmanStopTimes = [];
+        bot.lastDeadmanStopMs = null;
+        bot.quarantineReason = null;
         bot.backoffMs = 0;
         bot.nextStartMs = now;
       }
@@ -2876,29 +3551,42 @@ export class FleetSupervisor {
     this.emit("GLOBAL_HALT_CLEARED", {});
   }
 
-  /** Remove only the HALT files this supervisor wrote (they start with HALT_MARKER). */
+  /** Remove only the HALT and ENTRIES_OFF files this supervisor wrote (carrying our markers or tracked empty inodes). */
   releaseOwnHaltMarkers() {
     if (this.checkGlobalHalt().present) return;
     for (const bot of this.managedBots()) {
       const ownEmpty = this.ownEmptyHalt(bot.spec.haltFile);
       this.emptyHaltIds.delete(bot.spec.haltFile);
-      if (!ownEmpty && !readHead(bot.spec.haltFile, 64).startsWith(HALT_MARKER)) continue;
-      try {
-        fs.unlinkSync(bot.spec.haltFile);
-        this.emit("HALT_MARKER_RELEASED", { bot: bot.spec.id });
-      } catch (e) {
-        this.emit("HALT_MARKER_RELEASE_FAILED", { bot: bot.spec.id, error: scrubSecrets((e && e.code) || "EIO") });
+      if (ownEmpty || readHead(bot.spec.haltFile, 64).startsWith(HALT_MARKER)) {
+        try {
+          fs.unlinkSync(bot.spec.haltFile);
+          this.emit("HALT_MARKER_RELEASED", { bot: bot.spec.id });
+        } catch (e) {
+          this.emit("HALT_MARKER_RELEASE_FAILED", { bot: bot.spec.id, error: scrubSecrets((e && e.code) || "EIO") });
+        }
+      }
+      if (bot.spec.entriesOffFile) {
+        const ownEmptyEo = this.ownEmptyFile(this.emptyEntriesOffIds, bot.spec.entriesOffFile);
+        this.emptyEntriesOffIds.delete(bot.spec.entriesOffFile);
+        if (ownEmptyEo || readHead(bot.spec.entriesOffFile, 64).startsWith(ENTRIES_OFF_MARKER)) {
+          try {
+            fs.unlinkSync(bot.spec.entriesOffFile);
+            this.emit("ENTRIES_OFF_MARKER_RELEASED", { bot: bot.spec.id });
+          } catch (e) {
+            this.emit("ENTRIES_OFF_MARKER_RELEASE_FAILED", { bot: bot.spec.id, error: scrubSecrets((e && e.code) || "EIO") });
+          }
+        }
       }
     }
   }
 
-  /** Trigger a unified kill switch across all managed bots (writes GLOBAL_HALT + per-bot HALT markers + SIGTERM). */
-  triggerGlobalHalt(reason = "SIGNAL_KILLSWITCH") {
+  /** Trigger a unified kill switch across all managed bots (writes GLOBAL_HALT + per-bot HALT/ENTRIES_OFF + drain or SIGTERM). */
+  triggerGlobalHalt(reason = "SIGNAL_KILLSWITCH", { hardKill = false } = {}) {
     const now = this.clock();
     const safeReason = scrubSecrets(String(reason || "SIGNAL_KILLSWITCH")).slice(0, 160);
     this.pendingGlobalHalt = this.haltText(now, safeReason);
     this.persistGlobalHalt();
-    this.enterGlobalHalt(now, { present: true, error: this.globalHaltWriteFailed ? "GLOBAL_HALT_WRITE_FAILED" : null });
+    this.enterGlobalHalt(now, { present: true, error: this.globalHaltWriteFailed ? "GLOBAL_HALT_WRITE_FAILED" : null }, { hardKill });
     this.writeStatus(now);
   }
 
@@ -3023,11 +3711,19 @@ export class FleetSupervisor {
     }
     const shouldHalt = nowBreached && (this.gasFloorHaltOnBreach || bot.liveEffective === "1");
     if (shouldHalt) {
+      const drainable = this.shouldDrainOnHalt(bot);
+      if (drainable && !this.safeProbe(bot.spec.entriesOffFile).present) {
+        this.writeBotEntriesOff(bot, now, `GAS_FLOOR_BREACHED:${result.asset}:${result.status}`, GAS_FLOOR_ENTRIES_OFF_MARKER);
+      }
       if (!this.safeProbe(bot.spec.haltFile).present) {
         this.writeBotHalt(bot, now, `GAS_FLOOR_BREACHED:${result.asset}:${result.status}`, GAS_FLOOR_HALT_MARKER);
       }
-      if (bot.alive()) this.requestStop(bot, "GAS_FLOOR_BREACHED", now);
-      else if (["PENDING", "BACKOFF", "REFUSED_SIGNER_COLLISION"].includes(bot.state)) bot.state = "BOT_HALTED";
+      if (bot.alive()) {
+        if (drainable) this.beginOrContinueDrain(bot, "GAS_FLOOR_BREACHED", now);
+        else this.requestStop(bot, "GAS_FLOOR_BREACHED", now);
+      } else if (["PENDING", "BACKOFF", "REFUSED_SIGNER_COLLISION"].includes(bot.state)) {
+        bot.state = "BOT_HALTED";
+      }
       return false;
     }
     return true;
@@ -3061,14 +3757,21 @@ export class FleetSupervisor {
         return;
       case "BOT_HALTED":
         if (bot.gasWatchdog?.breached && !this.checkGasFloor(bot, now)) return;
-        if (this.mode === "run" && !this.safeProbe(bot.spec.haltFile).present) {
+        if (this.mode === "run" && !this.safeProbe(bot.spec.haltFile).present && !this.checkImmediateKill(bot).present) {
+          this.releaseBotGasFloorEntriesOff(bot);
           bot.state = "PENDING";
           bot.consecutiveFailures = 0;
           bot.crashTimes = [];
+          bot.deadmanStopTimes = [];
+          bot.lastDeadmanStopMs = null;
+          bot.quarantineReason = null;
           bot.backoffMs = 0;
           bot.nextStartMs = now;
           this.emit("BOT_HALT_CLEARED", { bot: bot.spec.id });
         }
+        return;
+      case "DRAINING":
+        this.monitorDrain(bot, now);
         return;
       case "STOPPING":
         return;
@@ -3110,8 +3813,11 @@ export class FleetSupervisor {
     }
     bot.state = "PENDING";
     bot.quarantinedSinceMs = null;
+    bot.quarantineReason = null;
     bot.consecutiveFailures = 0;
     bot.crashTimes = [];
+    bot.deadmanStopTimes = [];
+    bot.lastDeadmanStopMs = null;
     bot.backoffMs = 0;
     bot.nextStartMs = now;
     this.emit("QUARANTINE_RELEASED", { bot: bot.spec.id });
@@ -3125,17 +3831,54 @@ export class FleetSupervisor {
       }
       return;
     }
+    const kill = this.checkImmediateKill(bot);
+    if (kill.present) {
+      this.emit("BOT_HARD_KILL", { bot: bot.spec.id, pid: bot.pid, reason: kill.reason, error: kill.error });
+      this.requestStop(bot, "FLATTEN_HARD_KILL", now);
+      return;
+    }
     if (!this.checkGasFloor(bot, now)) return;
     if (!bot.spec.statusPath) return;
     const interval = Math.max(this.t.tickMs, Math.min(5_000, Math.floor(bot.spec.heartbeatStaleMs / 4)));
     if (now - bot.startedMs < this.t.heartbeatGraceMs || now - bot.lastHbCheckMs < interval) return;
     bot.lastHbCheckMs = now;
-    const hb = readHeartbeat(bot.spec.statusPath, now, { futureToleranceMs: heartbeatFutureToleranceMs(bot.spec.heartbeatStaleMs, this.t.tickMs) });
+    const toleranceMs = heartbeatFutureToleranceMs(bot.spec.heartbeatStaleMs, this.t.tickMs);
+    const hb = readHeartbeat(bot.spec.statusPath, now, { futureToleranceMs: toleranceMs });
     bot.heartbeat = hb;
+    if (hb.ok && hb.clock_skew_warning) {
+      // FLEET-6: small NTP skew (<= futureToleranceMs) logs/surfaces a warning without triggering a deadman crash
+      bot.clockSkewMs = hb.skew_ms ?? 0;
+      if (!bot.clockSkewWarned || now - bot.lastClockSkewWarnMs >= CLOCK_SKEW_WARN_REPEAT_MS) {
+        bot.clockSkewWarned = true;
+        bot.lastClockSkewWarnMs = now;
+        this.emit("HEARTBEAT_CLOCK_SKEW_WARNING", {
+          bot: bot.spec.id,
+          skew_ms: bot.clockSkewMs,
+          tolerance_ms: toleranceMs,
+          source: hb.source,
+          ts_ms: hb.ts_ms,
+        });
+      }
+    } else if (hb.ok && bot.clockSkewWarned) {
+      bot.clockSkewWarned = false;
+      bot.clockSkewMs = 0;
+      this.emit("HEARTBEAT_CLOCK_SKEW_CLEARED", { bot: bot.spec.id });
+    }
     if (!hb.ok || hb.age_ms > bot.spec.heartbeatStaleMs) {
-      this.emit("DEADMAN_STALE", { bot: bot.spec.id, reason: hb.reason ?? "STALE", age_ms: hb.age_ms, limit_ms: bot.spec.heartbeatStaleMs });
+      this.emit("DEADMAN_STALE", {
+        bot: bot.spec.id,
+        reason: hb.reason ?? "STALE",
+        age_ms: hb.age_ms,
+        ...(hb.reason === "FUTURE_DATED" ? { skew_ms: hb.skew_ms } : {}),
+        limit_ms: bot.spec.heartbeatStaleMs,
+      });
       const wasStopping = bot.state === "STOPPING";
-      if (this.requestStop(bot, "DEADMAN_STALE", now) && !wasStopping) bot.deadmanStopsTotal++;
+      if (this.requestStop(bot, "DEADMAN_STALE", now) && !wasStopping) {
+        bot.deadmanStopsTotal++;
+        bot.lastDeadmanStopMs = now;
+        bot.deadmanStopTimes.push(now);
+        bot.deadmanStopTimes = bot.deadmanStopTimes.filter((ts) => now - ts <= this.t.deadmanWindowMs);
+      }
     }
   }
 
@@ -3147,7 +3890,17 @@ export class FleetSupervisor {
     }
     const env = buildChildEnv(this.env, bot.spec, { fleetLiveArmed: this.fleetLiveArmed });
     bot.liveEffective = env[bot.spec.liveArmedKey] ?? "0";
-    if (this.mode !== "once" && !this.checkGasFloor(bot, now)) return;
+    if (this.mode !== "once") {
+      const kill = this.checkImmediateKill(bot);
+      if (kill.present) {
+        if (bot.state !== "BOT_HALTED") {
+          bot.state = "BOT_HALTED";
+          this.emit("BOT_HARD_KILL_PRESENT", { bot: bot.spec.id, reason: kill.reason, error: kill.error });
+        }
+        return;
+      }
+      if (!this.checkGasFloor(bot, now)) return;
+    }
     const ownHalt = this.safeProbe(bot.spec.haltFile);
     if (ownHalt.present) {
       if (bot.state !== "BOT_HALTED") {
@@ -3190,6 +3943,13 @@ export class FleetSupervisor {
     bot.forceKilled = false;
     bot.lastHbCheckMs = now;
     bot.heartbeat = null;
+    bot.clockSkewWarned = false;
+    bot.clockSkewMs = 0;
+    bot.lastClockSkewWarnMs = -Infinity;
+    bot.drainReason = null;
+    bot.drainStartedMs = null;
+    bot.drainDeadlineMs = null;
+    bot.drainInventory = null;
     bot.tail = [];
     bot.state = "RUNNING";
     bot.totalStarts++;
@@ -3263,6 +4023,8 @@ export class FleetSupervisor {
     const runtimeMs = bot.startedMs === null ? 0 : now - bot.startedMs;
     bot.completedUptimeMs += Math.max(0, runtimeMs);
     const stopReason = bot.stopReason;
+    const drainReason = bot.drainReason;
+    const wasDraining = bot.state === "DRAINING";
     const forced = bot.forceKilled;
     const dying = bot.child;
     if (dying) {
@@ -3283,12 +4045,18 @@ export class FleetSupervisor {
     bot.startedMs = null;
     bot.stopReason = null;
     bot.stopRequestedMs = null;
+    bot.drainReason = null;
+    bot.drainStartedMs = null;
+    bot.drainDeadlineMs = null;
+    bot.drainInventory = null;
+    bot.clockSkewWarned = false;
+    bot.clockSkewMs = 0;
     bot.lastExit = {
       code: code ?? null,
       signal: signal ?? null,
       ts_ms: now,
       runtime_ms: runtimeMs,
-      reason: stopReason ?? (error ? "SPAWN_ERROR" : "EXITED"),
+      reason: stopReason ?? (wasDraining ? `DRAIN_${drainReason ?? "EXIT"}` : error ? "SPAWN_ERROR" : "EXITED"),
       force_killed: forced,
       error: error ? scrubSecrets(error.code || error.message) : null,
     };
@@ -3304,11 +4072,15 @@ export class FleetSupervisor {
       bot.state = "STOPPED";
       return;
     }
-    if (stopReason === "GAS_FLOOR_BREACHED") {
+    if (stopReason === "GAS_FLOOR_BREACHED" || stopReason === "GAS_FLOOR_HARD_KILL" || drainReason === "GAS_FLOOR_BREACHED") {
       bot.state = "BOT_HALTED";
       return;
     }
-    if (stopReason === "GLOBAL_HALT") {
+    if (stopReason === "FLATTEN_HARD_KILL" || stopReason === "HARD_KILL") {
+      bot.state = "BOT_HALTED";
+      return;
+    }
+    if (stopReason === "GLOBAL_HALT" || stopReason === "GLOBAL_HALT_HARD_KILL" || drainReason === "GLOBAL_HALT") {
       bot.state = "PENDING"; // the halt was lifted while this child was dying: restart it fresh
       bot.nextStartMs = now;
       return;
@@ -3327,24 +4099,32 @@ export class FleetSupervisor {
       this.emit("BOT_SELF_HALTED", { bot: bot.spec.id });
       return;
     }
-    this.recordFailure(bot, now, runtimeMs);
+    this.recordFailure(bot, now, runtimeMs, { deadman: stopReason === "DEADMAN_STALE" });
   }
 
-  recordFailure(bot, now, runtimeMs) {
+  recordFailure(bot, now, runtimeMs, { deadman = false } = {}) {
     if (runtimeMs >= this.t.stableRunMs) bot.consecutiveFailures = 0;
     bot.consecutiveFailures++;
     bot.totalFailures++;
     bot.crashTimes.push(now);
     bot.crashTimes = bot.crashTimes.filter((ts) => now - ts <= this.t.crashWindowMs);
-    if (bot.crashTimes.length >= this.t.maxCrashesInWindow) {
+    bot.deadmanStopTimes = bot.deadmanStopTimes.filter((ts) => now - ts <= this.t.deadmanWindowMs);
+    const crashQuarantine = bot.crashTimes.length >= this.t.maxCrashesInWindow;
+    const deadmanQuarantine = bot.deadmanStopTimes.length >= this.t.maxDeadmanStopsInWindow;
+    if (crashQuarantine || deadmanQuarantine) {
       bot.state = "QUARANTINED";
       bot.quarantinedSinceMs = now;
+      bot.quarantineReason = deadmanQuarantine && !crashQuarantine ? "DEADMAN_LOOP" : "CRASH_LOOP";
       this.persistQuarantine(bot);
       bot.nextStartMs = 0;
       this.emit("BOT_QUARANTINED", {
         bot: bot.spec.id,
+        reason: bot.quarantineReason,
         crashes_in_window: bot.crashTimes.length,
         window_ms: this.t.crashWindowMs,
+        deadman_stops_in_window: bot.deadmanStopTimes.length,
+        deadman_window_ms: this.t.deadmanWindowMs,
+        deadman_triggered: Boolean(deadman && deadmanQuarantine),
         last_exit: bot.lastExit,
       });
       return;
@@ -3357,6 +4137,7 @@ export class FleetSupervisor {
       backoff_ms: bot.backoffMs,
       consecutive_failures: bot.consecutiveFailures,
       crashes_in_window: bot.crashTimes.length,
+      deadman_stops_in_window: bot.deadmanStopTimes.length,
     });
   }
 }
@@ -3466,6 +4247,14 @@ export function formatPrometheusMetrics(snapshot) {
   const bots = snap.bots && typeof snap.bots === "object" ? snap.bots : {};
   const summary = snap.summary && typeof snap.summary === "object" ? snap.summary : {};
 
+  const diskFree = typeof snap.diskFreeBytes === "number" && Number.isFinite(snap.diskFreeBytes)
+    ? snap.diskFreeBytes
+    : typeof snap.disk?.diskFreeBytes === "number" && Number.isFinite(snap.disk.diskFreeBytes)
+      ? snap.disk.diskFreeBytes
+      : -1;
+  const diskLow = snap.diskLow === true || snap.disk?.diskLow === true;
+  const clockAlarm = snap.clock_health?.drift_alarm === true;
+
   const lines = [
     "# HELP apex_fleet_supervisor_up 1 when the fleet supervisor is running, 0 when stopped or globally halted.",
     "# TYPE apex_fleet_supervisor_up gauge",
@@ -3480,6 +4269,15 @@ export function formatPrometheusMetrics(snapshot) {
     "# TYPE apex_fleet_supervisor_write_errors_total counter",
     `apex_fleet_supervisor_write_errors_total{stream="events"} ${promNum(snap.event_write_errors)}`,
     `apex_fleet_supervisor_write_errors_total{stream="status"} ${promNum(snap.status_write_errors)}`,
+    "# HELP apex_fleet_disk_free_bytes Free bytes available on the supervisor state root (-1 when unavailable).",
+    "# TYPE apex_fleet_disk_free_bytes gauge",
+    `apex_fleet_disk_free_bytes ${diskFree}`,
+    "# HELP apex_fleet_disk_low 1 when free disk space on the state root is below the configured threshold.",
+    "# TYPE apex_fleet_disk_low gauge",
+    `apex_fleet_disk_low ${diskLow ? 1 : 0}`,
+    "# HELP apex_fleet_clock_drift_alarm 1 when clock_drift.json reports a clock alarm.",
+    "# TYPE apex_fleet_clock_drift_alarm gauge",
+    `apex_fleet_clock_drift_alarm ${clockAlarm ? 1 : 0}`,
     "# HELP apex_fleet_gas_watchdog_breached_bots Number of bots currently breaching their native gas floor.",
     "# TYPE apex_fleet_gas_watchdog_breached_bots gauge",
     `apex_fleet_gas_watchdog_breached_bots ${Array.isArray(gw.breached_bots) ? gw.breached_bots.length : 0}`,
@@ -3495,7 +4293,15 @@ export function formatPrometheusMetrics(snapshot) {
   lines.push("# TYPE apex_fleet_bot_starts_total counter");
   lines.push("# HELP apex_fleet_bot_failures_total Cumulative failures for each bot.");
   lines.push("# TYPE apex_fleet_bot_failures_total counter");
-  lines.push("# HELP apex_fleet_bot_quarantined 1 when the bot is quarantined by the crash-loop breaker.");
+  lines.push("# HELP apex_fleet_bot_deadman_stops_total Cumulative deadman watchdog stops for each bot.");
+  lines.push("# TYPE apex_fleet_bot_deadman_stops_total counter");
+  lines.push("# HELP apex_fleet_bot_deadman_recovery 1 when the bot is recovering from a recent deadman stop.");
+  lines.push("# TYPE apex_fleet_bot_deadman_recovery gauge");
+  lines.push("# HELP apex_fleet_bot_draining 1 when the bot is draining open inventory under ENTRIES_OFF.");
+  lines.push("# TYPE apex_fleet_bot_draining gauge");
+  lines.push("# HELP apex_fleet_bot_clock_skew_warning 1 when the bot heartbeat is slightly future-dated (clock skew warning).");
+  lines.push("# TYPE apex_fleet_bot_clock_skew_warning gauge");
+  lines.push("# HELP apex_fleet_bot_quarantined 1 when the bot is quarantined by the crash-loop or deadman breaker.");
   lines.push("# TYPE apex_fleet_bot_quarantined gauge");
   lines.push("# HELP apex_fleet_bot_live_armed 1 when live execution env passthrough is active for the bot.");
   lines.push("# TYPE apex_fleet_bot_live_armed gauge");
@@ -3512,6 +4318,10 @@ export function formatPrometheusMetrics(snapshot) {
     lines.push(`apex_fleet_bot_up{${labels}} ${b.state === "RUNNING" ? 1 : 0}`);
     lines.push(`apex_fleet_bot_starts_total{${labels}} ${promNum(b.total_starts)}`);
     lines.push(`apex_fleet_bot_failures_total{${labels}} ${promNum(b.total_failures)}`);
+    lines.push(`apex_fleet_bot_deadman_stops_total{${labels}} ${promNum(b.deadman_stops_total)}`);
+    lines.push(`apex_fleet_bot_deadman_recovery{${labels}} ${b.deadman_recovery === true ? 1 : 0}`);
+    lines.push(`apex_fleet_bot_draining{${labels}} ${b.state === "DRAINING" || b.draining === true ? 1 : 0}`);
+    lines.push(`apex_fleet_bot_clock_skew_warning{${labels}} ${b.clock_skew_warning === true ? 1 : 0}`);
     lines.push(`apex_fleet_bot_quarantined{${labels}} ${b.state === "QUARANTINED" ? 1 : 0}`);
     lines.push(`apex_fleet_bot_live_armed{${labels}} ${b.live_armed_effective === "1" ? 1 : 0}`);
     lines.push(`apex_fleet_bot_gas_floor_ok{${labels}} ${gasOk}`);
@@ -3529,22 +4339,26 @@ export function buildHealthSnapshot(snapshot) {
   const bots = snap.bots && typeof snap.bots === "object" ? snap.bots : {};
   const summary = snap.summary && typeof snap.summary === "object" ? snap.summary : {};
   const breached = Array.isArray(gw.breached_bots) ? gw.breached_bots : [];
-  const quarantined = promNum(summary.QUARANTINED);
   const running = promNum(summary.RUNNING);
   const botHalted = promNum(summary.BOT_HALTED);
-  const ok = sup.state === "RUNNING" && !gh.present && quarantined === 0 && breached.length === 0;
-  const status = gh.present
-    ? "GLOBAL_HALTED"
-    : !ok
-      ? breached.length > 0
-        ? "GAS_FLOOR_BREACHED"
-        : quarantined > 0
-          ? "DEGRADED_QUARANTINED"
-          : String(sup.state ?? "DEGRADED")
-      : "HEALTHY";
+
+  const quarantinedBots = [];
+  const drainingBots = [];
+  const deadmanRecoveryBots = [];
+  const clockSkewBots = [];
   const botSummary = {};
   for (const id of Object.keys(bots).sort()) {
     const b = bots[id] ?? {};
+    const isEnabled = b.enabled !== false && b.state !== "DISABLED" && b.state !== "NOT_DEPLOYED";
+    const isDraining = b.state === "DRAINING" || b.draining === true;
+    const isDeadmanRecovery = b.deadman_recovery === true || (b.state === "BACKOFF" && b.last_exit?.reason === "DEADMAN_STALE");
+    const hasClockSkew = b.clock_skew_warning === true || b.heartbeat?.clock_skew_warning === true;
+    if (isEnabled) {
+      if (b.state === "QUARANTINED") quarantinedBots.push(id);
+      if (isDraining) drainingBots.push(id);
+      if (isDeadmanRecovery) deadmanRecoveryBots.push(id);
+      if (hasClockSkew) clockSkewBots.push(id);
+    }
     botSummary[id] = {
       state: b.state ?? "UNKNOWN",
       host_profile: b.host_profile ?? "tokyo",
@@ -3554,13 +4368,50 @@ export function buildHealthSnapshot(snapshot) {
       live_armed_effective: b.live_armed_effective ?? "0",
       total_starts: promNum(b.total_starts),
       total_failures: promNum(b.total_failures),
+      deadman_stops_total: promNum(b.deadman_stops_total),
+      deadman_recovery: Boolean(isDeadmanRecovery),
+      draining: Boolean(isDraining),
+      clock_skew_warning: Boolean(hasClockSkew),
     };
   }
+  const quarantined = Math.max(promNum(summary.QUARANTINED), quarantinedBots.length);
+  const draining = Math.max(promNum(summary.DRAINING), drainingBots.length);
+  const diskLow = snap.diskLow === true || snap.disk?.diskLow === true;
+  const diskFreeBytes = typeof snap.diskFreeBytes === "number" && Number.isFinite(snap.diskFreeBytes)
+    ? snap.diskFreeBytes
+    : typeof snap.disk?.diskFreeBytes === "number" && Number.isFinite(snap.disk.diskFreeBytes)
+      ? snap.disk.diskFreeBytes
+      : null;
+  const clockAlarm = snap.clock_health?.drift_alarm === true;
+  const clockDriftState = typeof snap.clock_health?.drift_state === "string" ? snap.clock_health.drift_state : "ABSENT";
+  const skewBots = Array.isArray(snap.clock_health?.skew_warning_bots)
+    ? [...new Set([...snap.clock_health.skew_warning_bots, ...clockSkewBots])].sort()
+    : clockSkewBots;
+
+  const degradedReasons = [];
+  if (quarantined > 0) degradedReasons.push("QUARANTINED");
+  if (draining > 0) degradedReasons.push("DRAINING");
+  if (deadmanRecoveryBots.length > 0) degradedReasons.push("DEADMAN_RECOVERY");
+  if (diskLow) degradedReasons.push("DISK_LOW");
+  if (clockAlarm) degradedReasons.push("CLOCK_DRIFT_ALARM");
+
+  const ok = sup.state === "RUNNING" && !gh.present && breached.length === 0 && degradedReasons.length === 0;
+  const status = gh.present
+    ? "GLOBAL_HALTED"
+    : breached.length > 0
+      ? "GAS_FLOOR_BREACHED"
+      : degradedReasons.length > 0
+        ? "DEGRADED"
+        : sup.state !== "RUNNING"
+          ? String(sup.state ?? "DEGRADED")
+          : "HEALTHY";
+
   return scrubDeep({
     schema: "apex.fleet_supervisor.health.v1",
     version: SUPERVISOR_VERSION,
     ok,
     status,
+    degraded_reasons: degradedReasons,
     supervisor_state: sup.state ?? "UNKNOWN",
     profile: sup.profile ?? null,
     heartbeat_ms: sup.heartbeat_ms ?? null,
@@ -3569,7 +4420,16 @@ export function buildHealthSnapshot(snapshot) {
     bots_total: Object.keys(bots).length,
     running,
     quarantined,
+    draining,
+    draining_bots: drainingBots,
+    deadman_recovery_bots: deadmanRecoveryBots,
     bot_halted: botHalted,
+    diskFreeBytes,
+    diskLow,
+    disk: snap.disk ?? null,
+    clock_drift_state: clockDriftState,
+    clock_drift_alarm: clockAlarm,
+    clock_skew_warning_bots: skewBots,
     gas_floor_breached: breached,
     gas_watchdog_advisory: Boolean(gw.advisory),
     gas_telemetry_missing: Array.isArray(gw.missing_telemetry_bots) ? gw.missing_telemetry_bots : [],
@@ -3838,9 +4698,18 @@ function buildConfig(args, env, deps) {
   if (stateRootRaw !== undefined && stateRootRaw !== null && !String(stateRootRaw).trim()) {
     throw new ConfigError("--state-root / APEX_FLEET_STATE_ROOT must name a directory");
   }
+  const envTunables = {};
+  if (env.APEX_FLEET_DRAIN_DEADLINE_MS !== undefined && String(env.APEX_FLEET_DRAIN_DEADLINE_MS).trim() !== "") {
+    const raw = String(env.APEX_FLEET_DRAIN_DEADLINE_MS).trim();
+    envTunables.drainDeadlineMs = /^\d+$/.test(raw) ? Number(raw) : raw;
+  }
+  if (env.APEX_FLEET_DISK_MIN_FREE_BYTES !== undefined && String(env.APEX_FLEET_DISK_MIN_FREE_BYTES).trim() !== "") {
+    const raw = String(env.APEX_FLEET_DISK_MIN_FREE_BYTES).trim();
+    envTunables.diskMinFreeBytes = /^\d+$/.test(raw) ? Number(raw) : raw;
+  }
   return resolveConfig({
     root,
-    tunables: { ...(file.tunables ?? {}), ...(deps.tunables ?? {}) },
+    tunables: { ...envTunables, ...(file.tunables ?? {}), ...(deps.tunables ?? {}) },
     bots: file.bots,
     only,
     profile,
