@@ -49,6 +49,7 @@ import {
   checkSlotFreshness,
   errText,
   isBlockedProtocol,
+  isBlockedUnreferencedTableEntry,
   redactUrl,
 } from "./sol_rpc_safety.mjs";
 import { KAMINO_U64_MAX } from "./lending_liq_scanner.mjs";
@@ -320,8 +321,13 @@ export function createJupiterSwapClient({ baseUrl, apiKey = null, fetchImpl = gl
   };
 }
 
-/** Fetches and decodes active, Drift-free Address Lookup Tables (fail closed on anything missing or deactivated). */
-export async function fetchLookupTables(rpc, keys) {
+/**
+ * Fetches and decodes active Address Lookup Tables (fail closed on anything missing or deactivated). Shared-table rule
+ * (#735): a table key that is Drift / dSOL, or an entry that is the Drift program (any form), is refused; an
+ * unreferenced entry that is exactly the dSOL mint string is served, because the plan gate refuses it the moment an
+ * instruction references it. `strictDsol: true` (the 3-hop path) refuses any Drift / dSOL entry, referenced or not.
+ */
+export async function fetchLookupTables(rpc, keys, { strictDsol = false } = {}) {
   const unique = [...new Set(keys)];
   if (!unique.length) return [];
   if (unique.length > 32) throw new LiveExecutionRefusal("TOO_MANY_LOOKUP_TABLES");
@@ -339,7 +345,7 @@ export async function fetchLookupTables(rpc, keys) {
     const decoded = decodeAddressLookupTableAccount(typeof raw === "string" ? raw : null, { owner: String(acct.owner ?? "") });
     if (!decoded.ok) throw new LiveExecutionRefusal(decoded.reason === "ALT_CONTAINS_DRIFT" ? "BLOCKED_PROTOCOL_DRIFT" : decoded.reason);
     if (!decoded.active) throw new LiveExecutionRefusal("ALT_DEACTIVATED", key.slice(0, 8));
-    if (decoded.addresses.some((a) => isDriftOrDsol(a))) {
+    if (decoded.addresses.some((a) => (strictDsol ? isDriftOrDsol(a) : isBlockedUnreferencedTableEntry(a)))) {
       throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL address in ALT ${key.slice(0, 8)}`);
     }
     return { key, addresses: decoded.addresses };
@@ -1691,7 +1697,7 @@ export async function buildTriangularFlashArbInstructions({
     if (!rpc || typeof rpc.getMultipleAccounts !== "function") {
       throw new LiveExecutionRefusal("ALT_FETCH_MALFORMED", "rpc.getMultipleAccounts required to fetch lookup tables");
     }
-    resolvedAlts = await fetchLookupTables(rpc, collectedAltKeys);
+    resolvedAlts = await fetchLookupTables(rpc, collectedAltKeys, { strictDsol: true });
   } else {
     resolvedAlts = [];
   }
@@ -3024,7 +3030,9 @@ export async function createSolLiveRuntime({
             },
           });
           if (!plan.ok) {
-            results.push({ id: candidateId(cand), kind: cand?.kind ?? null, status: "SKIPPED", reason: plan.reason });
+            // Hard Line 5: a Drift / dSOL candidate is a refusal, never a quiet skip (#735 reports it as REFUSED).
+            const status = plan.reason === "BLOCKED_PROTOCOL_DRIFT" ? "REFUSED" : "SKIPPED";
+            results.push({ id: candidateId(cand), kind: cand?.kind ?? null, status, reason: plan.reason, ...(status === "REFUSED" ? { stage: "plan", txSignature: null } : {}) });
             continue;
           }
           // P1-2: read which payer token accounts exist BEFORE the gas check, so `requiredLamports` and the on-chain
