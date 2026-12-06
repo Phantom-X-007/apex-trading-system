@@ -12,6 +12,8 @@
  *     liquidator, 0, deadline): a liquidation that cannot repay its whole debt reverts. The EVC is called directly by
  *     the EOA and never allowlisted on the V3 executor.
  *   Firepit TokenJar alerts stay dry-run (no live path).
+ *   Armed execution is limited to ARMED_EXECUTION_CHAIN_IDS (chains with no data fee billed outside execution gas).
+ *   Every other chain is scan-only when armed (L2_L1_DATA_FEE_UNACCOUNTED) until the shared signer charges that fee.
  */
 
 import {
@@ -25,15 +27,34 @@ import {
   encodeEvkRepayWithShares,
   encodeFunctionCall,
   encodeVerifyDebtMax,
+  isWrappedNativeToken,
   parseRouteTable,
   usdMicroToWei,
 } from "../keepers_evm/executor_v3_encoder.mjs";
 import { LiveSignerError, ZERO_ADDRESS, isValidAddress, parseUrlList } from "../keepers_evm/evm_live_signer.mjs";
-import crypto from "node:crypto";
+import { mapLimit } from "./rpc_and_safety.mjs";
 
 const lc = (s) => String(s ?? "").toLowerCase();
 const CHECK_LIQUIDATION_SIG = "checkLiquidation(address,address,address)";
 export const PRELIQUIDATE_TYPES = ["address", "uint256", "uint256", "bytes"];
+
+/**
+ * The only chains this bot forwards a plan on when armed: no data fee is billed outside execution gas there (Ethereum
+ * and its testnets, HyperEVM, Avalanche C-Chain). The shared signer judges a plan on its execution gas only, so on any
+ * other chain (every rollup, every unknown id) the L1 data fee would be missing from its profit gate, its cost cap and
+ * its revert accounting. Rollup execution unlocks only with the signer-level fee (PR #742). No env var, route or plan
+ * field adds a chain: the array is frozen and the check takes the chain the scan ran on.
+ */
+export const ARMED_EXECUTION_CHAIN_IDS = Object.freeze([1, 999, 43114, 11155111, 17000, 560048]);
+export const SCAN_ONLY_REASON = "L2_L1_DATA_FEE_UNACCOUNTED";
+const strictInt = (v, min, max) => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max;
+
+/** null when a plan on `chainId` may go to the signer, else the skip reason. Only a safe integer chain id can pass. */
+export function armedChainRefusal(chainId) {
+  if (!strictInt(chainId, 1, Number.MAX_SAFE_INTEGER)) return `${SCAN_ONLY_REASON}: the chain id is not a validated integer`;
+  if (!ARMED_EXECUTION_CHAIN_IDS.includes(chainId)) return `${SCAN_ONLY_REASON}: chain ${chainId} is scan-only when armed (no signer-level L1 data fee yet)`;
+  return null;
+}
 
 /** The live-config spec of evm_hidden_edges_bot: Morpho / Euler chains; V3 is required where Morpho routes exist. */
 export function hiddenEdgesLiveSpec(env = {}) {
@@ -78,35 +99,58 @@ export function decodePreLiquidateCalldata(calldata) {
 
 const resolveNativeUsd = (nativeUsdMicro, chainId) => (typeof nativeUsdMicro === "function" ? nativeUsdMicro(chainId) : nativeUsdMicro);
 
-/** V3 executeMorphoPreLiq plans for READY Morpho plans that have an owner-verified unwind route for their market. */
+const isUintScalar = (v) => typeof v === "bigint" ? v >= 0n : typeof v === "string" ? /^\d{1,78}$/.test(v) : strictInt(v, 0, Number.MAX_SAFE_INTEGER);
+const absent = (v) => v === undefined || v === null;
+
+/**
+ * V3 executeMorphoPreLiq plans for READY Morpho plans that have an owner-verified unwind route for their market.
+ * `chainId` is the chain the Morpho scan ran on (its RPC answered that chain id). The loan token and its decimals come
+ * from the scanner's on-chain read and are what is bound; the route may only agree with them. Every route field is
+ * taken as written: no array, string or boolean is coerced into a number.
+ */
 export function buildMorphoPreLiqPlans({ morphoPlans = [], routes, executorByChain, nativeUsdMicro = null, chainId: scanChainId = null }) {
   const plans = [];
   const skipped = [];
+  const chainRefusal = armedChainRefusal(scanChainId);
   for (const p of morphoPlans) {
     if (!p || p.kind !== "MORPHO_PRELIQ_ALERT" || p.level !== "READY" || p.wouldExecute !== true) continue;
     const id = `morpho_preliq:${p.opportunityId}`;
+    if (chainRefusal) {
+      skipped.push({ id, reason: chainRefusal });
+      continue;
+    }
     const route = routes?.get(lc(p.marketId));
     if (!route) {
       skipped.push({ id, reason: "NO_UNWIND_ROUTE" });
       continue;
     }
     try {
-      const routeChainId = Number(route.chainId);
       // The plan's facts (PreLiquidation contract, borrower, seize) were read on the Morpho scan chain, and the scanner
       // read the market's loan token and decimals on-chain: an owner route that names another chain, another loan token
       // or other decimals (a 10^12x profit misvaluation between 6 and 18) is refused, never sent in that form.
-      if (!Number.isSafeInteger(scanChainId) || routeChainId !== scanChainId) throw new LiveSignerError("ROUTE_CHAIN_MISMATCH", "route chain differs from the Morpho scan chain");
-      if (!isValidAddress(p.loanToken) || lc(route.loanToken) !== lc(p.loanToken)) throw new LiveSignerError("LOAN_TOKEN_MISMATCH", "route loanToken is not the market's on-chain loan token");
-      const declared = route.profitTokenDecimals;
-      if (declared !== undefined && declared !== null && declared !== "" && Number(declared) !== p.loanDecimals) {
-        throw new LiveSignerError("LOAN_DECIMALS_MISMATCH", `route profitTokenDecimals differs from the loan token's on-chain decimals (${String(p.loanDecimals).slice(0, 4)})`);
+      if (route.chainId !== scanChainId) throw new LiveSignerError("ROUTE_CHAIN_MISMATCH", "route chainId is not the integer id of the Morpho scan chain");
+      if (!isValidAddress(p.loanToken) || typeof route.loanToken !== "string" || lc(route.loanToken) !== lc(p.loanToken)) throw new LiveSignerError("LOAN_TOKEN_MISMATCH", "route loanToken is not the market's on-chain loan token");
+      if (!strictInt(p.loanDecimals, 0, 36)) throw new LiveSignerError("LOAN_DECIMALS_MISMATCH", "the plan carries no on-chain loan token decimals");
+      if (!absent(route.profitTokenDecimals) && route.profitTokenDecimals !== p.loanDecimals) {
+        throw new LiveSignerError("LOAN_DECIMALS_MISMATCH", `route profitTokenDecimals is not the loan token's on-chain decimals (${p.loanDecimals})`);
       }
-      const executor = executorByChain.get(routeChainId);
-      if (!executor) throw new LiveSignerError("PLAN_INVALID", `no V3 executor on chain ${route.chainId}`);
+      // profitTokenIsNative makes the signer count raw loan-token units 1:1 as native wei, skipping decimals and price.
+      // It is honoured only when the on-chain loan token IS the chain's wrapped native token; the route cannot assert it.
+      const native = isWrappedNativeToken(scanChainId, p.loanToken);
+      if (!absent(route.profitTokenIsNative) && typeof route.profitTokenIsNative !== "boolean") throw new LiveSignerError("ROUTES_INVALID", "route profitTokenIsNative must be true or false");
+      if (route.profitTokenIsNative === true && !native) throw new LiveSignerError("PROFIT_TOKEN_NOT_NATIVE", "route says profitTokenIsNative but the loan token is not this chain's wrapped native token");
+      if (!absent(route.profitTokenPriceUsd) && typeof route.profitTokenPriceUsd !== "string") throw new LiveSignerError("ROUTES_INVALID", "route profitTokenPriceUsd must be a decimal string");
+      for (const k of ["minProfit", "profitTokenPriceUsdMicro", "expectedProfitWei"]) {
+        if (!absent(route[k]) && !isUintScalar(route[k])) throw new LiveSignerError("ROUTES_INVALID", `route ${k} must be an unsigned integer (digits, never a list or a fraction)`);
+      }
+      const executor = executorByChain.get(scanChainId);
+      if (!executor) throw new LiveSignerError("PLAN_INVALID", `no V3 executor on chain ${scanChainId}`);
       const { borrower, seizedAssets } = decodePreLiquidateCalldata(p.calldata);
       if (lc(borrower) !== lc(p.borrower)) throw new LiveSignerError("PLAN_INVALID", "calldata borrower differs from the plan");
-      const chainNativeUsd = resolveNativeUsd(nativeUsdMicro, routeChainId);
-      const { chainId, binding, expectedProfitWei } = bindV3Route({ ...route, path: "MORPHO_PRELIQ" }, {
+      const chainNativeUsd = resolveNativeUsd(nativeUsdMicro, scanChainId);
+      const { chainId, binding, expectedProfitWei } = bindV3Route({
+        ...route, path: "MORPHO_PRELIQ", chainId: scanChainId, loanToken: lc(p.loanToken), profitTokenDecimals: p.loanDecimals, profitTokenIsNative: native,
+      }, {
         executor,
         overrides: { preLiquidation: p.target, borrower, seizedAssets, repaidShares: 0n },
         nativeUsdMicro: chainNativeUsd,
@@ -195,25 +239,46 @@ export function buildEulerUnwindItems(items, ctx) {
 
 const collateralVaultsOf = (plan) => [...new Set((plan.steps ?? []).filter((s) => s?.op === "Vault.liquidate").map((s) => lc(s.collateral)))];
 
+export const EULER_READS_IN_FLIGHT = 8;
+
 /**
  * Direct-EOA EVC.batch plans for executable Euler batch plans. `ethCall(chainId, { to, data })` reads the vault's
- * checkLiquidation (fresh maxRepay / maxYield); minYield = maxYield x minYieldBps / 10000.
+ * checkLiquidation (fresh maxRepay / maxYield); minYield = maxYield x minYieldBps / 10000. `chainId` is the chain the
+ * Euler scan ran on.
+ *
+ * Plans are taken best expected net first and their reads are bounded: at most EULER_READS_IN_FLIGHT eth_calls at a
+ * time, and with `maxPlans` (the signer's per-cycle cut) reading stops once that many plans are built, so a burst of
+ * small plans can neither rate-limit the read of the best one nor spend reads on plans the signer would defer.
+ *
+ * Block consistency: the session's ethCall reads at "latest" and takes no block tag, so the legs of one batch are NOT
+ * pinned to one block and can straddle a new head. That is a liveness cost, not a safety one: the signer simulates the
+ * whole batch (eth_call + eth_estimateGas of the exact calldata) against one state before it signs, EVK's liquidate
+ * reverts when repayAssets exceeds the current maxRepay or the yield is under minYieldBalance, and the route must end
+ * in verifyDebtMax. Follow-up: a block tag on the session's ethCall (keepers_evm) to pin every leg to one block.
  */
-export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId, signerAddress, liquidatorSubAccountId, ethCall, nowMs, nativeUsdMicro }) {
+export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId, signerAddress, liquidatorSubAccountId, ethCall, nowMs, nativeUsdMicro, maxPlans = null }) {
   const plans = [];
   const skipped = [];
-  // Plans are independent and every collateral's checkLiquidation is a read of the same state: all of them are in flight
-  // together (one round trip for the whole cycle, not one per leg per plan). Order of the result is unchanged.
-  const built = await Promise.all(eulerPlans.map(async (p) => {
-    if (!p || p.kind !== "EULER_EVC_BATCH_PLAN" || p.wouldExecute !== true) return null;
+  const fail = (id, err) => skipped.push({ id, reason: `${err?.code || "PLAN_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });
+  const chainRefusal = armedChainRefusal(chainId);
+  const netOf = (p) => (typeof p.expectedNetUsdMicro === "bigint" ? p.expectedNetUsdMicro : 0n);
+  // 1. everything that needs no RPC, best expected net first (a stable sort: equal nets keep the scanner's order)
+  const ready = [];
+  const candidates = eulerPlans.filter((p) => p && p.kind === "EULER_EVC_BATCH_PLAN" && p.wouldExecute === true)
+    .sort((a, b) => (netOf(b) > netOf(a) ? 1 : netOf(b) < netOf(a) ? -1 : 0));
+  for (const p of candidates) {
     const id = `euler_evc:${p.opportunityId}`;
+    if (chainRefusal) {
+      skipped.push({ id, reason: chainRefusal });
+      continue;
+    }
     try {
       if (!isValidAddress(evc)) throw new LiveSignerError("PLAN_INVALID", "EULER_EVC is not configured");
       const liquidator = evcSubAccount(signerAddress, liquidatorSubAccountId);
       if (lc(p.liquidatorSubAccount) !== lc(liquidator)) throw new LiveSignerError("LIQUIDATOR_OWNER_NOT_SIGNER", "EULER_LIQUIDATOR_OWNER must be the live signer");
       const route = routes?.get(lc(p.vault));
       if (!route) throw new LiveSignerError("NO_UNWIND_ROUTE", "no HIDDEN_EDGES_EULER_ROUTES_JSON entry for this liability vault");
-      if (Number(route.chainId ?? chainId) !== chainId) throw new LiveSignerError("PLAN_INVALID", "route chain differs from the Euler chain");
+      if (!absent(route.chainId) && route.chainId !== chainId) throw new LiveSignerError("PLAN_INVALID", "route chainId is not the integer id of the Euler chain");
       const chainNativeUsd = resolveNativeUsd(nativeUsdMicro, chainId);
       const expectedProfitWei = typeof p.expectedNetUsdMicro === "bigint" ? usdMicroToWei(p.expectedNetUsdMicro, chainNativeUsd) : null;
       if (expectedProfitWei === null) throw new LiveSignerError("NO_NATIVE_PRICE", "EOA Euler plans need HIDDEN_EDGES_NATIVE_USD to price the expected profit");
@@ -222,114 +287,47 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
       // W67 review: the signer only enables / seizes collaterals the route lists, so never build a plan it would refuse
       const listed = new Set((Array.isArray(route.collaterals) ? route.collaterals : []).map(lc));
       if (collaterals.some((c) => !listed.has(c))) throw new LiveSignerError("COLLATERAL_NOT_LISTED", "a collateral leg is not in this route's collaterals");
-      const minYieldBps = BigInt(route.minYieldBps ?? 9_950);
-      if (minYieldBps <= 0n || minYieldBps > 10_000n) throw new LiveSignerError("ROUTES_INVALID", "minYieldBps must be in (0, 10000]");
-      const legs = await Promise.all(collaterals.map(async (c) => {
-        const ret = await ethCall(chainId, { to: p.vault, data: encodeFunctionCall(CHECK_LIQUIDATION_SIG, [liquidator, p.violator, c]) });
+      if (!absent(route.minYieldBps) && !strictInt(route.minYieldBps, 1, 10_000)) throw new LiveSignerError("ROUTES_INVALID", "minYieldBps must be an integer in (0, 10000]");
+      ready.push({ p, id, route, liquidator, collaterals, expectedProfitWei, minYieldBps: BigInt(route.minYieldBps ?? 9_950) });
+    } catch (err) {
+      fail(id, err);
+    }
+  }
+  // 2. checkLiquidation per leg, in rank order, a bounded wave at a time, until `maxPlans` plans are built
+  const want = strictInt(maxPlans, 1, 1_000) ? maxPlans : ready.length;
+  let next = 0;
+  while (plans.length < want && next < ready.length) {
+    const wave = ready.slice(next, next + (want - plans.length));
+    next += wave.length;
+    const legs = await mapLimit(wave.flatMap((r, i) => r.collaterals.map((c) => ({ r, i, c }))), EULER_READS_IN_FLIGHT, async ({ r, i, c }) => {
+      try {
+        const ret = await ethCall(chainId, { to: r.p.vault, data: encodeFunctionCall(CHECK_LIQUIDATION_SIG, [r.liquidator, r.p.violator, c]) });
         const [maxRepay, maxYield] = abiDecode(["uint256", "uint256"], ret);
         if (maxRepay === 0n || maxYield === 0n) throw new LiveSignerError("NOT_LIQUIDATABLE", "checkLiquidation reports nothing to repay");
-        return { collateral: c, maxRepay, minYield: (maxYield * minYieldBps) / 10_000n };
-      }));
-      const ctx = { liquidator, owner: lc(signerAddress), liabilityVault: lc(p.vault), evc: lc(evc), collaterals, nowMs };
-      const items = [
-        { targetContract: evc, onBehalfOfAccount: ZERO_ADDRESS, value: 0n, data: encodeEvcEnableController({ account: liquidator, vault: p.vault }) },
-        ...collaterals.map((c) => ({ targetContract: evc, onBehalfOfAccount: ZERO_ADDRESS, value: 0n, data: encodeEvcEnableCollateral({ account: liquidator, vault: c }) })),
-        ...legs.map((l) => ({ targetContract: p.vault, onBehalfOfAccount: liquidator, value: 0n, data: encodeEvkLiquidate({ violator: p.violator, collateral: l.collateral, repayAssets: l.maxRepay, minYieldBalance: l.minYield }) })),
-        ...buildEulerUnwindItems(route.items, ctx),
-      ];
-      return { plan: { id, source: "euler_evc", chainId, kind: "EOA", to: lc(evc), data: encodeEvcBatch(items, { evcAddress: evc }), value: 0n, expectedProfitWei } };
-    } catch (err) {
-      return { skip: { id, reason: `${err?.code || "PLAN_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` } };
-    }
-  }));
-  for (const b of built) {
-    if (b?.plan) plans.push(b.plan);
-    else if (b?.skip) skipped.push(b.skip);
+        return { i, leg: { collateral: c, maxRepay, minYield: (maxYield * r.minYieldBps) / 10_000n } };
+      } catch (err) {
+        return { i, err };
+      }
+    });
+    wave.forEach((r, i) => {
+      const mine = legs.filter((l) => l.i === i);
+      try {
+        const bad = mine.find((l) => l.err);
+        if (bad) throw bad.err;
+        const { p, liquidator, collaterals } = r;
+        const ctx = { liquidator, owner: lc(signerAddress), liabilityVault: lc(p.vault), evc: lc(evc), collaterals, nowMs };
+        const items = [
+          { targetContract: evc, onBehalfOfAccount: ZERO_ADDRESS, value: 0n, data: encodeEvcEnableController({ account: liquidator, vault: p.vault }) },
+          ...collaterals.map((c) => ({ targetContract: evc, onBehalfOfAccount: ZERO_ADDRESS, value: 0n, data: encodeEvcEnableCollateral({ account: liquidator, vault: c }) })),
+          ...mine.map(({ leg: l }) => ({ targetContract: p.vault, onBehalfOfAccount: liquidator, value: 0n, data: encodeEvkLiquidate({ violator: p.violator, collateral: l.collateral, repayAssets: l.maxRepay, minYieldBalance: l.minYield }) })),
+          ...buildEulerUnwindItems(r.route.items, ctx),
+        ];
+        plans.push({ id: r.id, source: "euler_evc", chainId, kind: "EOA", to: lc(evc), data: encodeEvcBatch(items, { evcAddress: evc }), value: 0n, expectedProfitWei: r.expectedProfitWei });
+      } catch (err) {
+        fail(r.id, err);
+      }
+    });
   }
+  for (const r of ready.slice(next)) skipped.push({ id: r.id, reason: "MAX_PLANS_PER_CYCLE: not read this cycle, better plans fill the signer's per-cycle cut" });
   return { plans, skipped };
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// L1 data fee (rollups). The shared signer judges a plan against its L2 execution gas only. On a rollup the L1 data
-// fee is a second cost charged on top, so it is taken out of the profit the signer judges before a plan reaches it.
-// ---------------------------------------------------------------------------------------------------------------
-/** Chains that charge no L1 data fee (the fleet's KEEPERS-B-11 list). Every other armed chain must declare a source. */
-export const KNOWN_L1_CHAIN_IDS = Object.freeze(new Set([1, 11155111, 17000, 560048, 999]));
-/** OP-Stack chains whose GasPriceOracle predeploy is read live by default (OP Mainnet, Base). */
-export const OP_STACK_CHAIN_IDS = Object.freeze(new Set([10, 8453]));
-export const OP_STACK_GAS_PRICE_ORACLE = "0x420000000000000000000000000000000000000f";
-export const L1_DATA_FEE_MARGIN_BPS = 12_500n;
-// Stands in for the signed envelope around the calldata (nonce, fees, gas, to, signature): 128 incompressible bytes,
-// so the estimate errs high.
-const TX_ENVELOPE_FILLER = ["a", "b"].map((s) => crypto.createHash("sha512").update(`apex.hidden_edges.tx_envelope.${s}`).digest("hex")).join("");
-
-/**
- * HIDDEN_EDGES_L1_DATA_FEE_WEI_<chainId> per armed chain: "opstack" (read GasPriceOracle.getL1Fee for the plan's own
- * calldata, x1.25), "included" (the operator states the chain bills no L1 data fee outside the estimated gas: a
- * non-rollup L1, or Arbitrum Nitro), or a positive wei bound per transaction. Unset: nothing on KNOWN_L1_CHAIN_IDS,
- * "opstack" on OP_STACK_CHAIN_IDS, and a refused start on any other chain. On an OP-Stack chain the live read always
- * runs (a wei bound there is a floor and "included" is refused); "0" is refused everywhere: a fee is never zeroed.
- */
-export function loadL1DataFeeSources(env, chainIds) {
-  const out = new Map();
-  for (const cid of chainIds) {
-    const name = `HIDDEN_EDGES_L1_DATA_FEE_WEI_${cid}`;
-    const raw = String(env?.[name] ?? "").trim();
-    const op = OP_STACK_CHAIN_IDS.has(cid);
-    if (raw === "") {
-      if (!op && !KNOWN_L1_CHAIN_IDS.has(cid)) throw new LiveSignerError("L1_DATA_FEE_UNACCOUNTED", `chain ${cid} is not a known L1: set ${name} to opstack, included or a wei bound`);
-      out.set(cid, { mode: op ? "opstack" : "none" });
-    } else if (raw === "opstack" || (raw === "included" && !op)) out.set(cid, { mode: raw });
-    else if (/^[1-9][0-9]{0,29}$/.test(raw)) out.set(cid, { mode: op ? "opstack" : "static", wei: BigInt(raw) });
-    else throw new LiveSignerError("L1_DATA_FEE_CONFIG_INVALID", `${name} must be opstack, ${op ? "" : "included "}or a positive integer of wei`);
-  }
-  return out;
-}
-
-async function readL1DataFeeWei(src, plan, ethCall) {
-  if (src.mode === "static") return src.wei;
-  const ret = await ethCall(plan.chainId, { to: OP_STACK_GAS_PRICE_ORACLE, data: encodeFunctionCall("getL1Fee(bytes)", [`${plan.data}${TX_ENVELOPE_FILLER}`]) });
-  const [fee] = abiDecode(["uint256"], ret);
-  if (!(fee > 0n)) throw new LiveSignerError("L1_DATA_FEE_ZERO", "GasPriceOracle.getL1Fee returned 0");
-  const padded = (fee * L1_DATA_FEE_MARGIN_BPS + 9_999n) / 10_000n;
-  return typeof src.wei === "bigint" && src.wei > padded ? src.wei : padded;
-}
-
-/**
- * Take each plan's L1 data fee out of the profit the signer judges: expectedProfitWei and, for a V3 plan, the wei value
- * of the probed on-chain profit (v3.profitToWei), so its net-after-gas gate and its bid both see L2 gas + L1 data fee.
- * A plan on a chain with no declared source, with an unreadable or zero fee, with a fee above the chain's per-transaction
- * cost cap, or whose expected profit the fee consumes is skipped: it never reaches the signer.
- */
-export async function applyL1DataFee(plans, { sources, ethCall, maxTxCostWei = () => null }) {
-  const skipped = [];
-  const out = await Promise.all(plans.map(async (plan) => {
-    const skip = (reason) => {
-      skipped.push({ id: plan.id, reason });
-      return null;
-    };
-    const src = sources?.get(plan.chainId);
-    if (!src) return skip("L2_L1_DATA_FEE_UNACCOUNTED: no L1 data fee source for this chain");
-    if (src.mode === "none" || src.mode === "included") return plan;
-    let fee;
-    try {
-      fee = await readL1DataFeeWei(src, plan, ethCall);
-    } catch (err) {
-      return skip(`L1_DATA_FEE_UNREADABLE: ${String(err?.code || err?.message || "").slice(0, 100)}`);
-    }
-    const cap = maxTxCostWei(plan.chainId);
-    if (typeof cap === "bigint" && fee > cap) return skip(`L1_DATA_FEE_ABOVE_TX_COST_CAP: ${fee} > ${cap}`);
-    const net = typeof plan.expectedProfitWei === "bigint" ? plan.expectedProfitWei - fee : null;
-    if (net !== null && net <= 0n) return skip(`L1_DATA_FEE_UNPROFITABLE: fee ${fee} >= expected profit ${plan.expectedProfitWei}`);
-    const toWei = plan.v3?.profitToWei;
-    const v3 = typeof toWei !== "function" ? plan.v3 : {
-      ...plan.v3,
-      profitToWei: (raw) => {
-        const w = toWei(raw);
-        return typeof w === "bigint" ? (w > fee ? w - fee : 0n) : null;
-      },
-    };
-    return { ...plan, ...(v3 ? { v3 } : {}), expectedProfitWei: net, l1DataFeeWei: fee };
-  }));
-  return { plans: out.filter(Boolean), skipped };
 }

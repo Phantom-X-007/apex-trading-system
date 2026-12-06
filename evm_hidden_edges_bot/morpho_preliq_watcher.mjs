@@ -30,7 +30,7 @@ import {
   splitList, parseFlag01, rawToUsdMicro, toQuantity, mapLimit, quantityToBig,
 } from "./rpc_and_safety.mjs";
 import path from "node:path";
-import { borrowersForMarket, runBorrowerIndexer, DEFAULT_MAX_BORROWERS_PER_MARKET, DEFAULT_MAX_CHUNKS_PER_MARKET } from "./morpho_borrower_indexer.mjs";
+import { borrowersForMarket, isRangeLimitError, runBorrowerIndexer, DEFAULT_MAX_BORROWERS_PER_MARKET, DEFAULT_MAX_CHUNKS_PER_MARKET } from "./morpho_borrower_indexer.mjs";
 import {
   loanRawToWei, morphoBlueLiquidationIncentiveFactorWad, normalizeFlashSources, planFlashloanLiquidationGlobal, profitSharePriorityFee,
 } from "./flashloan_optimal_sizer.mjs";
@@ -906,8 +906,11 @@ export function selectMorphoTargets({ targets, staticKeys, tierMemory = null, cy
   return { targets: kept.slice(0, limit).map((x) => x.t), tierDeferred, dropped: Math.max(0, kept.length - limit) };
 }
 
-/** Borrow logs of one bounded inclusive window as borrower -> newest block it was seen in. */
-async function borrowSightings({ rpc, morpho, marketId, fromBlock, toBlock }) {
+/**
+ * Borrow logs of one bounded inclusive window as block -> Set(borrower). A log without an in-window block number is
+ * filed under toBlock, or refused (RPC_MALFORMED) with `strictBlocks`: the incremental scan needs every log's block.
+ */
+async function borrowSightings({ rpc, morpho, marketId, fromBlock, toBlock, strictBlocks = false }) {
   if (toBlock < fromBlock || toBlock - fromBlock + 1n > BigInt(MORPHO_DISCOVERY_MAX_BLOCKS)) throw new SafetyError("INVALID_INPUT", "log window must be 1..10000 blocks");
   const logs = await rpc.call("eth_getLogs", [{ address: morpho, fromBlock: toQuantity(fromBlock), toBlock: toQuantity(toBlock), topics: [BORROW_TOPIC0, marketId] }]);
   if (!Array.isArray(logs)) throw new SafetyError("RPC_MALFORMED", "eth_getLogs did not return an array");
@@ -915,68 +918,109 @@ async function borrowSightings({ rpc, morpho, marketId, fromBlock, toBlock }) {
   for (const l of logs) {
     const t = l?.topics;
     if (!Array.isArray(t) || t.length < 4 || !/^0x[0-9a-fA-F]{64}$/.test(t[2])) throw new SafetyError("RPC_MALFORMED", "Borrow log has no onBehalf topic");
-    const borrower = `0x${t[2].slice(26)}`.toLowerCase();
-    let at = toBlock; // a missing or out-of-window block number counts as the newest block: it is never aged out early
+    let at = null;
     try {
       const n = quantityToBig(l.blockNumber, "log.blockNumber");
       if (n >= fromBlock && n <= toBlock) at = n;
     } catch {
-      /* keep toBlock */
+      /* no usable block number */
     }
-    if (!(out.get(borrower) >= at)) out.set(borrower, at);
+    if (at === null && strictBlocks) throw new SafetyError("RPC_MALFORMED", "Borrow log has no block number inside the requested window");
+    at ??= toBlock;
+    (out.get(at) ?? out.set(at, new Set()).get(at)).add(`0x${t[2].slice(26)}`.toLowerCase());
   }
   return out;
 }
 
 /** Optional: borrowers that opened or grew a loan in the last N blocks, from Borrow logs (bounded inclusive window). */
 export async function discoverBorrowers(args) {
-  return [...(await borrowSightings(args)).keys()];
+  return [...new Set([...(await borrowSightings(args)).values()].flatMap((set) => [...set]))];
 }
 
 const LOG_RANGE_LIMIT_RE = /block range|max(?:imum)?\s*(?:block|range|results)|exceeds?\s*(?:max|limit|block)|too many|range\s*(?:is\s*)?too\s*(?:large|wide)|more than \d[\d,]* blocks|query returned more/i;
-const MORPHO_DISCOVERY_MIN_FALLBACK_BLOCKS = 500n;
-const MORPHO_DISCOVERY_MAX_HALVINGS = 4;
-
-const MORPHO_DISCOVERY_OVERLAP_BLOCKS = 64n;
+export const MORPHO_DISCOVERY_OVERLAP_BLOCKS = 64n;
+/** eth_getLogs per market per cycle, refused range probes included. */
+export const MORPHO_DISCOVERY_MAX_REQUESTS = 16;
 
 /**
- * `seen` ({ to, at: Map(borrower -> newest block) }, kept per market across cycles) turns the per-cycle full-window
- * rescan into a delta: only the blocks since the last scanned head are requested, plus a 64-block overlap that re-reads
- * the recent tail (reorgs, an endpoint whose log index trails its head). A borrower whose newest sighting left the
- * window is dropped, so the set equals a full rescan of the same window. A head a few blocks behind the last scan (a
- * lagging endpoint) re-reads its own tail; one further behind, or more than a window ahead, runs the full bounded scan.
+ * Borrow-log discovery of one market over the window [head - maxBlocks + 1, head], incremental when `seen` (one object
+ * per market, kept across cycles) is given. `seen` holds exactly what was read: byBlock (block -> borrowers) for the
+ * contiguous scanned range [lo, hi], `fin` (every scanned block below it was read at least 64 blocks deep and is never
+ * read again) and `chunk` (the widest span the provider is known to accept).
+ *
+ *   tail      [max(windowStart, fin), head] is read again every cycle, oldest block first, and REPLACES what was stored
+ *             for those blocks: new blocks, plus everything first read shallower than the 64-block overlap. A Borrow
+ *             that a reorg moved or removed moves or disappears here too.
+ *   backfill  [windowStart, lo - 1], newest block first: the part of the window an earlier cycle could not read.
+ *   chunks    every read is at most `chunk` blocks. A range-limit answer halves the span just asked (down to 1 block)
+ *             and retries the same position, so a lag larger than the provider's cap is walked, never retried whole.
+ *             A cycle that had to halve stops at its first accepted backfill chunk; later cycles finish the backfill.
+ *   bounds    at most MORPHO_DISCOVERY_MAX_REQUESTS requests per cycle; blocks below the window are dropped.
+ *
+ * Invariant: when a cycle returns no error and no backlog, [lo, hi] is the whole window and the borrowers are exactly
+ * those of a stateless scan of that window at this head, as long as no reorg replaces a block more than 64 below the
+ * highest head already scanned (a head further back than `fin`, or a gap wider than the window, starts over). Any
+ * other cycle returns the borrowers already known, the error, and the count of window blocks still unread. With no
+ * `seen` the same code is one stateless scan. Never throws.
  */
-async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumber, maxBlocks, seen = null }) {
-  const windowStart = headNumber >= BigInt(maxBlocks) ? headNumber - BigInt(maxBlocks) + 1n : 0n;
-  if (seen && seen.to >= windowStart && seen.to <= headNumber + MORPHO_DISCOVERY_OVERLAP_BLOCKS) {
-    const back = (seen.to < headNumber ? seen.to : headNumber) + 1n - MORPHO_DISCOVERY_OVERLAP_BLOCKS;
-    const fresh = await borrowSightings({ rpc, morpho, marketId, fromBlock: back > windowStart ? back : windowStart, toBlock: headNumber });
-    for (const [b, at] of fresh) if (!(seen.at.get(b) >= at)) seen.at.set(b, at);
-    for (const [b, at] of seen.at) if (at < windowStart) seen.at.delete(b);
-    if (headNumber > seen.to) seen.to = headNumber;
-    return [...seen.at.keys()];
-  }
-  let win = BigInt(maxBlocks);
-  let lastErr = null;
-  for (let attempt = 0; attempt <= MORPHO_DISCOVERY_MAX_HALVINGS; attempt++) {
-    const span = win > 0n ? win - 1n : 0n;
-    const fromBlock = headNumber > span ? headNumber - span : 0n;
-    try {
-      const at = await borrowSightings({ rpc, morpho, marketId, fromBlock, toBlock: headNumber });
-      if (seen) Object.assign(seen, { to: headNumber, at });
-      return [...at.keys()];
-    } catch (e) {
-      lastErr = e;
-      const msg = String(e?.message ?? e);
-      if (attempt < MORPHO_DISCOVERY_MAX_HALVINGS && win > MORPHO_DISCOVERY_MIN_FALLBACK_BLOCKS && LOG_RANGE_LIMIT_RE.test(msg)) {
-        const nextWin = win / 2n;
-        win = nextWin < MORPHO_DISCOVERY_MIN_FALLBACK_BLOCKS ? MORPHO_DISCOVERY_MIN_FALLBACK_BLOCKS : nextWin;
-        continue;
+async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumber: head, maxBlocks, seen = null }) {
+  const win = BigInt(maxBlocks);
+  const start = head >= win ? head - win + 1n : 0n;
+  const deep = head >= MORPHO_DISCOVERY_OVERLAP_BLOCKS ? head + 1n - MORPHO_DISCOVERY_OVERLAP_BLOCKS : 0n;
+  const st = seen ?? {};
+  if (!(st.byBlock instanceof Map) || st.hi < start || head < st.fin) Object.assign(st, { lo: head + 1n, hi: head, fin: head + 1n, byBlock: new Map() });
+  if (!(st.chunk >= 1n && st.chunk <= win)) st.chunk = win;
+  for (const blk of st.byBlock.keys()) if (blk < start) st.byBlock.delete(blk);
+  if (st.lo < start) st.lo = start;
+  let requests = 0;
+  let halved = false;
+  let error = null;
+  /** Read one accepted chunk at the low (or, fromTop, the high) end of [from, to] and store it; returns its bounds. */
+  const readChunk = async (from, to, fromTop) => {
+    for (;;) {
+      const span = to - from + 1n < st.chunk ? to - from + 1n : st.chunk;
+      const [a, b] = fromTop ? [to - span + 1n, to] : [from, from + span - 1n];
+      if (requests >= MORPHO_DISCOVERY_MAX_REQUESTS) throw new SafetyError("DISCOVERY_BEHIND", "eth_getLogs request budget of this cycle is spent; the scan resumes next cycle");
+      requests += 1;
+      try {
+        const fresh = await borrowSightings({ rpc, morpho, marketId, fromBlock: a, toBlock: b, strictBlocks: seen !== null });
+        for (const blk of st.byBlock.keys()) if (blk >= a && blk <= b) st.byBlock.delete(blk);
+        for (const [blk, set] of fresh) st.byBlock.set(blk, set);
+        return [a, b];
+      } catch (e) {
+        if (span <= 1n || !(isRangeLimitError(e) || LOG_RANGE_LIMIT_RE.test(String(e?.message ?? e)))) throw e;
+        st.chunk = span / 2n;
+        halved = true;
       }
-      throw lastErr;
     }
+  };
+  try {
+    for (let from = st.fin > start ? st.fin : start; from <= head;) {
+      const [, b] = await readChunk(from, head, false);
+      if (b > st.hi) st.hi = b;
+      const settled = b + 1n < deep ? b + 1n : deep;
+      if (settled > st.fin) st.fin = settled;
+      from = b + 1n;
+    }
+    if (st.hi > head) {
+      // this head is behind the last scan (a lagging endpoint): the answer is this head's window, nothing above it
+      for (const blk of st.byBlock.keys()) if (blk > head) st.byBlock.delete(blk);
+      st.hi = head;
+    }
+    while (st.lo > start) {
+      const [a, b] = await readChunk(start, st.lo - 1n, true);
+      st.lo = a;
+      const shallow = a > deep ? a : deep; // blocks of this chunk at or above `deep` were read shallow: the tail re-reads them
+      if (b >= deep && shallow < st.fin) st.fin = shallow;
+      if (halved) break;
+    }
+    // a complete cycle that met no range limit lets the span grow back (a cap can be transient); a backfill keeps it
+    if (!halved && st.lo <= start && st.chunk < win) st.chunk = st.chunk * 2n < win ? st.chunk * 2n : win;
+  } catch (e) {
+    error = { code: e?.code || "DISCOVERY_FAILED", detail: String(e?.message ?? e).slice(0, 120) };
   }
-  throw lastErr;
+  const backlog = (st.lo > start ? st.lo - start : 0n) + (head > st.hi ? head - st.hi : 0n);
+  return { borrowers: [...new Set([...st.byBlock.values()].flatMap((set) => [...set]))], error, backlog };
 }
 
 /** Read market, position, opt-in and PreLiquidation params for every target in two pinned-block multicalls. */
@@ -1032,20 +1076,19 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
   }
 
   const discoveryErrors = [];
+  let discoveryBacklogBlocks = 0n; // window blocks no cycle has read yet (a capped provider's backfill in progress)
   if (cfg.discoveryBlocks > 0) {
     // Borrow-log discovery (on by default, bounded): borrowers of markets we already know a PreLiquidation contract for.
     // Isolated per market so an eth_getLogs failure or provider range cap never drops evaluation of known targets.
-    // Markets are read together (at most 8 eth_getLogs in flight); with a runner state each market after its first full
-    // window only asks for the blocks since its last scan, and keeps its already-discovered borrowers when a read fails.
+    // Markets are read together (at most 8 in flight); with a runner state each market after its first window only asks
+    // for the blocks since its last scan plus the reorg overlap, and keeps its known borrowers when a read fails.
     const memo = morphoState ? (morphoState.discovery ??= new Map()) : null;
     const found = await mapLimit([...templates], 8, async ([marketId, tmpl]) => {
-      const seen = memo ? memo.get(marketId) ?? memo.set(marketId, { to: -1n, at: new Map() }).get(marketId) : null;
-      try {
-        return { marketId, tmpl, borrowers: await discoverMarketBorrowersBounded({ rpc, morpho: cfg.morpho, marketId, headNumber: head.number, maxBlocks: cfg.discoveryBlocks, seen }) };
-      } catch (e) {
-        discoveryErrors.push({ marketId, code: e?.code || "DISCOVERY_FAILED", detail: String(e?.message ?? e).slice(0, 120) });
-        return { marketId, tmpl, borrowers: seen ? [...seen.at.keys()] : [] };
-      }
+      const seen = memo ? memo.get(marketId) ?? memo.set(marketId, {}).get(marketId) : null;
+      const d = await discoverMarketBorrowersBounded({ rpc, morpho: cfg.morpho, marketId, headNumber: head.number, maxBlocks: cfg.discoveryBlocks, seen });
+      if (d.error) discoveryErrors.push({ marketId, ...d.error });
+      discoveryBacklogBlocks += d.backlog;
+      return { marketId, tmpl, borrowers: d.borrowers };
     });
     const extra = [];
     for (const { marketId, tmpl, borrowers } of found) {
@@ -1306,7 +1349,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
     skippedRows: skipped,
     gasPriceWei,
     meta: {
-      block: head.number, markets: markets.length, skipped: skipped.length, staticCacheHits, staticCacheMisses, discoveryErrors,
+      block: head.number, markets: markets.length, skipped: skipped.length, staticCacheHits, staticCacheMisses, discoveryErrors, discoveryBacklogBlocks,
       ...(morphoIndex ? { morphoIndex } : {}), ...(tierMemory ? { tierDeferred, oracleInvalidated } : {}),
     },
   };

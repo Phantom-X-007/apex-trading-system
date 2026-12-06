@@ -70,7 +70,14 @@ Scanners that are not configured report `UNCONFIGURED` (never a crash). Run one 
 - **Morpho:** `MORPHO_TARGETS_FILE` (`{targets:[{marketId, borrower, preLiquidation, loanPriceUsd}]}`, e.g. an indexer export;
   `MORPHO_DISCOVERY_BLOCKS` adds borrowers seen in recent `Borrow` logs: default one day of blocks at `MORPHO_BLOCK_TIME_MS`,
   capped at 10,000 (7,200 at 12 s), `0` = off) plus `MORPHO_NATIVE_PRICE_USD` for gas in USD. A position is priced with the
-  `PreLiquidation` contract's own `preLiquidationOracle`, which can differ from the market's oracle.
+  `PreLiquidation` contract's own `preLiquidationOracle`, which can differ from the market's oracle. In the loop, discovery is
+  incremental: after the first window a market is asked only for its new blocks plus a 64-block overlap that is re-read and
+  replaced every cycle (a `Borrow` a short reorg moved or removed follows it). Every request is at most the span the provider
+  accepts (a range-limit answer halves the span and retries, so a lag larger than the provider's cap is walked in chunks), at
+  most 16 `eth_getLogs` per market per cycle. Window blocks not read yet are reported as `discoveryBacklogBlocks` and read by
+  the next cycles; a failed read is reported in `discoveryErrors` and keeps the borrowers already known. Reorgs deeper than
+  64 blocks are outside this guarantee. A single `--once` run on a provider that caps the range reads the newest accepted
+  span only (the backlog is reported); the loop completes it.
 - **Euler:** `EULER_EVC`, `EULER_VAULTS`, and owners via `EULER_OWNERS` / `EULER_OWNERS_FILE`; `EULER_LIQUIDATOR_OWNER` is an
   address only (never a key).
 
@@ -101,10 +108,22 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   route per market), and Euler V2 liquidations through a direct-EOA `EVC.batch` (enableController, enableCollateral,
   liquidate with fresh `checkLiquidation` amounts, then the owner unwind, which must end in `verifyDebtMax(vault, liquidator, 0)`).
   The EVC is never allowlisted on V3. Firepit stays dry-run.
-- **Before a plan reaches the signer:** a Morpho route is refused unless its `chainId` is the scan chain and its `loanToken` /
-  `profitTokenDecimals` are the market's own, as read on-chain. On a rollup the L1 data fee is read for the plan's calldata
-  (`HIDDEN_EDGES_L1_DATA_FEE_WEI_<chainId>`, OP-Stack `GasPriceOracle.getL1Fee` x1.25 by default on OP Mainnet and Base) and
-  taken out of the profit the signer judges; a chain with no declared source refuses the start, an unreadable fee skips the plan.
+- **Where it sends (armed):** only on chains that bill no data fee outside execution gas: Ethereum `1`, HyperEVM `999`,
+  Avalanche C-Chain `43114`, and the Ethereum testnets `11155111`, `17000`, `560048` (`ARMED_EXECUTION_CHAIN_IDS` in
+  `hidden_edges_live_plans.mjs`). **Every other chain is scan-only when armed**: Arbitrum, Base, OP Mainnet, Unichain, World
+  Chain, Blast and any chain id not on that list. The shared signer judges a plan on its execution gas alone, so on a rollup
+  the L1 data fee would be missing from its profit gate, its cost cap and its revert accounting. On such a chain the scan,
+  the alerts and the dry-run output are unchanged; no plan is handed to the signer, each one is listed in
+  `liveExecution.planSkips` with `L2_L1_DATA_FEE_UNACCOUNTED`, and `liveExecution.scanOnlyChains`, the start line and a
+  `LIVE_CHAIN_SCAN_ONLY` event name the chain. No env var, route or plan field changes this. **Rollup execution for this bot
+  unlocks in a follow-up, once the signer-level L1 data fee (PR #742) has merged.**
+- **Before a plan reaches the signer:** a Morpho route is refused unless its `chainId` is the scan chain's integer id and its
+  `loanToken` is the market's own. The loan token and its decimals come from the scanner's on-chain read and are what is
+  bound: a route's `profitTokenDecimals` may only agree with them, and `profitTokenIsNative` is honoured only when that loan
+  token is the chain's wrapped native token. Route numbers are taken as written (a list or a quoted number is refused, never
+  converted). Euler plans are read best expected net first, at most 8 `checkLiquidation` calls in flight, and only until
+  `HIDDEN_EDGES_MAX_PLANS_PER_CYCLE` plans are built; those reads are at `latest` (the legs of one batch are not pinned to
+  one block), which the signer's simulation of the whole batch covers.
 - **Before signing:** the halt files (`state/paper/GLOBAL_HALT`, `state/paper/mev_bot/HALT`, this bot's `HALT`; any stat error
   other than ENOENT counts as halted), the bot's circuit breaker, `eth_call` + `eth_estimateGas` of the exact calldata,
   the V3 profit probe (`minProfit = type(uint256).max` -> `InsufficientProfit(actual)`, then `minProfit` just under it),

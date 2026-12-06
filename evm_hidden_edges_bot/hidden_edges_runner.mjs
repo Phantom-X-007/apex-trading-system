@@ -35,7 +35,7 @@ import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const HIDDEN_EDGES_SOAK_METRICS = new SoakMetrics();
 import {
-  applyL1DataFee, buildEulerEvcPlans, buildMorphoPreLiqPlans, hiddenEdgesLiveSpec, loadHiddenEdgesRoutes, loadL1DataFeeSources,
+  SCAN_ONLY_REASON, armedChainRefusal, buildEulerEvcPlans, buildMorphoPreLiqPlans, hiddenEdgesLiveSpec, loadHiddenEdgesRoutes,
 } from "./hidden_edges_live_plans.mjs";
 import { createMorphoScanState, morphoConfigFromEnv, scanMorpho } from "./morpho_preliq_watcher.mjs";
 import {
@@ -1736,8 +1736,6 @@ export function createHiddenEdgesAccelerator({
  */
 export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps = {}, now = () => Date.now() }) {
   const routes = loadHiddenEdgesRoutes(env);
-  // every armed chain must say how its L1 data fee is accounted (a rollup with no source refuses the start, exit 2)
-  const l1FeeSources = loadL1DataFeeSources(env, [...armedConfig.chains.keys()]);
   const nativeUsdMicro = nativeUsdMicroFromEnv(env, "HIDDEN_EDGES", null);
   const nativeUsdByChain = new Map([...armedConfig.chains.keys()].map((cid) => [cid, nativeUsdMicroForChain(env, "HIDDEN_EDGES", cid, null)]));
   const nativeUsdFor = (cid) => (nativeUsdByChain.has(cid) ? nativeUsdByChain.get(cid) : nativeUsdMicro);
@@ -1771,11 +1769,24 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
     },
   });
   const executorByChain = new Map([...armedConfig.chains.values()].filter((c) => c.executorV3).map((c) => [c.chainId, c.executorV3]));
+  // Armed chains this bot only scans: the shared signer does not charge a rollup's L1 data fee yet (see
+  // ARMED_EXECUTION_CHAIN_IDS). The scan plane, alerts and dry-run output on them are unchanged.
+  const scanOnlyChains = [...armedConfig.chains.keys()].filter((cid) => armedChainRefusal(cid) !== null).map((chainId) => ({ chainId, reason: SCAN_ONLY_REASON }));
+  for (const c of scanOnlyChains) {
+    try {
+      appendEvent(eventsFile, { ts: now(), type: "LIVE_CHAIN_SCAN_ONLY", ...c });
+    } catch {
+      // the event log never blocks the session
+    }
+  }
   return {
     signerAddress: session.signerAddress,
     chains: session.chains,
+    scanOnlyChains,
     session,
     async execute({ morpho, euler, nowMs }) {
+      // Each builder is given the chain its scan ran on (the scan RPC must answer that chain id before any read) and
+      // refuses every plan when that chain is scan-only, before any route is bound or any RPC is read.
       const m = buildMorphoPreLiqPlans({
         morphoPlans: morpho?.plans ?? [], routes: routes.morpho, executorByChain, nativeUsdMicro: nativeUsdFor, chainId: cfg.morpho?.chainId,
       });
@@ -1783,13 +1794,20 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
         ? await buildEulerEvcPlans({
           eulerPlans: euler?.plans ?? [], routes: routes.euler, evc: cfg.euler.evc, chainId: cfg.euler.chainId, signerAddress: session.signerAddress,
           liquidatorSubAccountId: cfg.euler.liquidatorSubAccountId, ethCall: session.ethCall, nowMs, nativeUsdMicro: nativeUsdFor,
+          maxPlans: armedConfig.maxPlansPerCycle ?? 4,
         })
         : { plans: [], skipped: [] };
-      const fee = await applyL1DataFee([...m.plans, ...e.plans], {
-        sources: l1FeeSources, ethCall: session.ethCall, maxTxCostWei: (cid) => armedConfig.chains.get(cid)?.maxTxCostWei ?? null,
-      });
-      const res = await session.executePlans(fee.plans);
-      return { ...res, planSkips: [...m.skipped, ...e.skipped, ...fee.skipped] };
+      // Last gate before the signer, on the built plan itself: whatever produced it, a plan whose chain id is not a
+      // plain integer on the allowlist never leaves this function.
+      const forward = [];
+      const refused = [];
+      for (const plan of [...m.plans, ...e.plans]) {
+        const reason = armedChainRefusal(plan.chainId);
+        if (reason) refused.push({ id: plan.id, reason });
+        else forward.push(plan);
+      }
+      const res = await session.executePlans(forward);
+      return { ...res, scanOnlyChains, planSkips: [...m.skipped, ...e.skipped, ...refused] };
     },
     statusFields: () => session.statusFields(),
     close: () => session.close(),
@@ -1833,7 +1851,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       return rpcCache.get(k);
     };
     say(live
-      ? `LIVE ARMED, signer=${maskAddress(live.signerAddress)}, chains=${live.chains.join(",")}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}`
+      ? `LIVE ARMED, signer=${maskAddress(live.signerAddress)}, chains=${live.chains.join(",")}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}${live.scanOnlyChains?.length ? `, scan-only=${live.scanOnlyChains.map((c) => c.chainId).join(",")} (${SCAN_ONLY_REASON})` : ""}`
       : `DRY RUN ONLY, armed=0, broadcast_capable=${BROADCAST_CAPABLE}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}${args.offlineSample ? ", offline sample" : ""}`);
 
     const lastAlerts = new Map();
