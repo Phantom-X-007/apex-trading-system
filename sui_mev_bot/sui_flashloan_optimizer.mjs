@@ -1933,7 +1933,8 @@ export function optimizeSuiFlashloan({
  * and the cumulative liquidity breakpoints seed the coarse grid; `maxBorrow` bounds the total.
  *
  * u64 bounds (Sui `Coin` values are u64): the total is capped at U64_MAX - minProfitUnits, and a total whose
- * repayment (principal + every fee) + minProfitUnits, or whose cycle output, exceeds U64_MAX is infeasible. A lender
+ * repayment (principal + every fee) + minProfitUnits, cycle output, or any intermediate hop output exceeds U64_MAX is
+ * infeasible. A lender
  * whose minimum borrow exceeds what is left of the total is skipped for that total (the next lender fills it).
  * Worst case over a u64 range: <= 66 log + 32 linear + 16 hint coarse points, then 2 brackets x (2 x <= 89 golden
  * + <= 9 final) points, i.e. < 510 cycle quotes (measured <= ~430, including u128 decoded liquidity).
@@ -1971,7 +1972,8 @@ export function waterFillSuiFlashloan({
   const hi = minBig(maxB !== null && maxB < liquidity ? maxB : liquidity, u64Room);
   const lo = ladder.length ? maxBig(minB, ladder.reduce((m, lender) => minBig(m, lender.minBorrow), ladder[0].minBorrow)) : minB;
   if (ladder.length === 0 || hi < lo) return result(null, 'NO_LENDER_LIQUIDITY');
-  const infeasible = (borrow) => ({ ok: false, borrowAmount: borrow, netProfitMist: -borrow - baseGasMist - 1n });
+  // Valued like a real loss (units -> MIST), so an infeasible point always ranks below every feasible one.
+  const infeasible = (borrow) => ({ ok: false, borrowAmount: borrow, netProfitMist: valueUnitsInMist(-borrow, valuation) - baseGasMist - 1n });
 
   const scoreAt = (borrow) => {
     const loans = [];
@@ -1995,7 +1997,8 @@ export function waterFillSuiFlashloan({
     // Unplaceable remainder, or a repayment that cannot fit a u64 coin with the floor on top: not fillable.
     if (left !== 0n || borrow + flashFee > u64Room) return infeasible(borrow);
     const cycle = quoteMultiHopCycle(legs, borrow, { allowSplit, requireFullFill });
-    if (cycle.ok && cycle.amountOut > U64_MAX) return infeasible(borrow);
+    // Every Coin<T> of the route is a u64: the final output AND each intermediate hop's output (W68 round 3).
+    if (cycle.ok && (cycle.amountOut > U64_MAX || (cycle.hopQuotes ?? []).some((hop) => hop.amountOut > U64_MAX))) return infeasible(borrow);
     const repayment = borrow + flashFee;
     const grossProfitUnits = (cycle.ok ? cycle.amountOut : 0n) - repayment;
     const grossProfitMist = valueUnitsInMist(grossProfitUnits, valuation);

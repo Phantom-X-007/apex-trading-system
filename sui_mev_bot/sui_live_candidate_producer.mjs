@@ -53,6 +53,7 @@ const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const DECIMAL_RE = /^(?:0|[1-9][0-9]{0,77})$/;
 const PATH_RE = /^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+){0,15}$/;
 const BCS_HEX_RE = /^(?:[a-f0-9]{2}){1,8192}$/i;
+const FLASH_CALL_RE = /^(borrow|return)_flashloan_(base|quote)$/; // DeepBook V3 pool flash-loan calls (composer-only)
 const BPS = 10_000n;
 const FRAMEWORK_PACKAGE_IDS = Object.freeze(['0x1', '0x2', '0x3'].map(normalizeSuiAddress));
 
@@ -252,6 +253,13 @@ function addLenderCall(ctx, target, role, label) {
   ctx.lenderCalls.set(target, role);
 }
 
+// One declared lender's [borrow, repay] pair: the live signer only lets a borrow's receipt reach a repay it was paired with.
+function addLenderPair(ctx, borrowTarget, repayTarget, label) {
+  addLenderCall(ctx, borrowTarget, 'borrow', `${label} borrow`);
+  addLenderCall(ctx, repayTarget, 'repay', `${label} repay`);
+  ctx.lenderPairs.set(`${borrowTarget}|${repayTarget}`, Object.freeze([borrowTarget, repayTarget]));
+}
+
 /**
  * `sizing`: { legs: 2..4 exact quote legs ({ kind: "cpmm", reserveIn, reserveOut, feeBps? } | { kind: "linear",
  * rateNum, rateDen, feeBps? } with gate-style { object, path } / { value } fields, or { kind: "clmm", object, aToB,
@@ -311,8 +319,7 @@ function normalizeSizing(raw, label, ctx, flash, assetType) {
       const borrow = normalizeLenderCall(lender.borrow, `${where}.borrow`, ['$lender', '$amount'], refs);
       const repay = normalizeLenderCall(lender.repay, `${where}.repay`, ['$lender', '$repayCoin', '$receipt'], refs);
       if (borrow.target === repay.target) bad(`${where}.borrow and repay must be different calls`);
-      addLenderCall(ctx, borrow.target, 'borrow', `${where}.borrow.target`);
-      addLenderCall(ctx, repay.target, 'repay', `${where}.repay.target`);
+      addLenderPair(ctx, borrow.target, repay.target, `${where}`);
       return { source, object, state, encoding: 'call', borrow, repay, refs };
     }
     if (lender.side !== 'base' && lender.side !== 'quote') bad(`${where}.side must be base or quote`);
@@ -325,29 +332,21 @@ function normalizeSizing(raw, label, ctx, flash, assetType) {
     if (FRAMEWORK_PACKAGE_IDS.includes(packageId)) bad(`${where}.packageId may not be a framework package`);
     if (packageId !== flash.packageId) {
       // A DeepBook package that only this lender introduces is allowlisted by its two flash-loan targets alone.
-      addLenderCall(ctx, `${packageId}::pool::borrow_flashloan_${lender.side}`, 'borrow', `${where}.packageId`);
-      addLenderCall(ctx, `${packageId}::pool::return_flashloan_${lender.side}`, 'repay', `${where}.packageId`);
+      addLenderPair(ctx, `${packageId}::pool::borrow_flashloan_${lender.side}`, `${packageId}::pool::return_flashloan_${lender.side}`, `${where}.packageId`);
     }
     return { source, object, state, encoding: 'deepbook_v3', side: lender.side, baseType, quoteType, packageId, refs };
   });
-  // Extra lender-call objects: never a lender / pool object; one mutability per object across stages and lenders (the
-  // builder refuses two different inputs for one object).
-  const mutability = new Map();
+  // Extra lender-call objects: never a lender / pool object. Each lender keeps its OWN declared mutability (W68 round
+  // 3): a stage object (e.g. the 0x6 Clock, read-only) is never upgraded here; only a PTB that actually borrows from a
+  // lender asking for it mutably takes it mutably (the builder merges the input, the producer the lock).
   for (const lender of lenders) {
     for (const [objectId, ref] of lender.refs) {
       if (objectId !== lender.object && mains.has(objectId)) bad(`${ref.where} is a flash-loan lender object`);
-      mutability.set(objectId, (mutability.get(objectId) ?? false) || ref.mutable);
     }
-  }
-  for (const [objectId, mutable] of mutability) {
-    const stage = ctx.objectRefs.get(objectId);
-    const merged = mutable || (stage?.mutable ?? false);
-    if (stage) ctx.objectRefs.set(objectId, { mutable: merged });
-    mutability.set(objectId, merged);
   }
   const frozen = lenders.map((lender) => Object.freeze({
     ...lender,
-    refs: new Map([...lender.refs.keys()].map((objectId) => [objectId, { mutable: mutability.get(objectId) }])),
+    refs: new Map([...lender.refs].map(([objectId, ref]) => [objectId, { mutable: ref.mutable }])),
   }));
   return Object.freeze({ legs, flashState, lenders: Object.freeze(frozen) });
 }
@@ -364,7 +363,7 @@ function normalizeRoute(raw, index, seen) {
   const ctx = {
     packages: new Set(), objectRefs: new Map(), gateObjectIds: new Set(),
     // W68 sizing: stage call targets, registry lender calls (exact target -> borrow | repay) and sizing-only reads.
-    stageTargets: new Set(), lenderCalls: new Map(), sizingObjectIds: new Set(),
+    stageTargets: new Set(), lenderCalls: new Map(), lenderPairs: new Map(), sizingObjectIds: new Set(),
   };
 
   const flashRaw = plainObject(route.flash, `${label}.flash`);
@@ -465,6 +464,7 @@ function normalizeRoute(raw, index, seen) {
     packages: ctx.packages,
     stageTargets: ctx.stageTargets,
     lenderCalls: ctx.lenderCalls,
+    lenderPairs: ctx.lenderPairs,
   });
 }
 
@@ -480,16 +480,30 @@ export function validateSuiRouteRegistry(raw) {
   // Lender calls are registry-wide: no stage of ANY route may call one (a sibling's borrow / repay included), and one
   // target is never both a borrow and a repay. The live signer allowlists them by exact target, only as pairs.
   const lenderCalls = new Map();
+  const lenderPairs = new Map();
+  // Every DeepBook package a route borrows from (its flash pool's, or a DeepBook lender's): its pool flash-loan calls
+  // belong to the composer only, never to a stage.
+  const flashPackages = new Set();
   routes.forEach((route, i) => {
+    flashPackages.add(route.flash.packageId);
+    for (const lender of route.sizing?.lenders ?? []) if (lender.encoding === 'deepbook_v3') flashPackages.add(lender.packageId);
     for (const [target, role] of route.lenderCalls) {
       if (lenderCalls.has(target) && lenderCalls.get(target) !== role) bad(`routes[${i}].sizing.lenders: a call is both a borrow and a repay`);
       lenderCalls.set(target, role);
     }
+    for (const [key, pair] of route.lenderPairs) lenderPairs.set(key, pair);
   });
   routes.forEach((route, i) => {
-    for (const target of route.stageTargets) if (lenderCalls.has(target)) bad(`routes[${i}].stages call a registry flash-loan lender call`);
+    for (const target of route.stageTargets) {
+      if (lenderCalls.has(target)) bad(`routes[${i}].stages call a registry flash-loan lender call`);
+      const [pkg, mod, fn] = target.split('::');
+      if (flashPackages.has(pkg) && mod === 'pool' && FLASH_CALL_RE.test(fn)) bad(`routes[${i}].stages call a DeepBook flash-loan call`);
+    }
   });
-  return Object.freeze({ schema: SUI_ROUTE_REGISTRY_SCHEMA, routes: Object.freeze(routes), packages, lenderCalls });
+  return Object.freeze({
+    schema: SUI_ROUTE_REGISTRY_SCHEMA, routes: Object.freeze(routes), packages, lenderCalls,
+    lenderPairs: Object.freeze([...lenderPairs.values()]),
+  });
 }
 
 /** Load the registry from `SUI_MEV_REGISTRY_FILE` (a regular JSON file <= 1 MiB) or an inline JSON string. */
@@ -639,8 +653,13 @@ function resolveLender(lender, routeInputs, fetched, sharedCache, operator) {
   const owned = [];
   for (const [objectId, { mutable }] of lender.refs) {
     const known = routeInputs.get(objectId);
-    if (known) { // also a stage object: same input (one mutability, merged at validation), already locked
-      inputs.set(objectId, known);
+    if (known) { // also a stage object, already locked: a lender that needs it mutably upgrades this PTB's lock only
+      if (known.kind === 'shared' && mutable && !known.mutable) {
+        inputs.set(objectId, { ...known, mutable: true });
+        shared.push([objectId, known.initialSharedVersion, true]);
+      } else {
+        inputs.set(objectId, known);
+      }
       continue;
     }
     const resolved = resolveObject(objectId, mutable, fetched, sharedCache, operator);
@@ -655,6 +674,16 @@ function resolveLender(lender, routeInputs, fetched, sharedCache, operator) {
     if (!isDeepBookPoolType(type, lender.baseType, lender.quoteType)) return { ok: false, reason: 'LENDER_POOL_TYPE_MISMATCH' };
   }
   return { ok: true, inputs, shared, owned };
+}
+
+/** One row per shared object, mutable if any row (stage or used lender) takes it mutably. */
+function mergeSharedRows(rows) {
+  const byId = new Map();
+  for (const [objectId, version, mutable] of rows) {
+    const prev = byId.get(objectId);
+    byId.set(objectId, prev ? [objectId, prev[1], prev[2] || mutable] : [objectId, version, mutable]);
+  }
+  return [...byId.values()];
 }
 
 /**
@@ -744,7 +773,7 @@ function sizeRoute(route, fetched, routeInputs, pool, sharedCache, operator) {
     amount: best.borrowAmount.toString(),
     // One primary DeepBook loan compiles to exactly the legacy single-loan PTB.
     loans: loans.length === 1 && meta.get(best.loans[0].lenderId).lender.primary ? null : loans,
-    shared: dedupe(shared),
+    shared: mergeSharedRows(shared),
     owned: dedupe(owned),
     sizing: {
       borrowAmount: best.borrowAmount.toString(),
@@ -865,7 +894,7 @@ export function createSuiLiveCandidateProducer({ registry, operator = null, maxC
           ...(route.valuation ? { valuation: { ...route.valuation } } : {}),
           ...(sizedTelemetry ? { sizing: sizedTelemetry } : {}),
           // Only the lenders this PTB borrows from are resolved and locked (none for fixed sizes).
-          sharedObjects: [...resolved.shared, ...lenderShared].map((row) => [...row]),
+          sharedObjects: (lenderShared.length ? mergeSharedRows([...resolved.shared, ...lenderShared]) : resolved.shared).map((row) => [...row]),
           ownedObjects: [...resolved.owned, ...lenderOwned].map((row) => [...row]),
         });
       }
@@ -878,6 +907,7 @@ export function createSuiLiveCandidateProducer({ registry, operator = null, maxC
     schema: SUI_CANDIDATE_PRODUCER_SCHEMA,
     packages: registry.packages,
     lenderCalls: registry.lenderCalls ?? new Map(),
+    lenderPairs: registry.lenderPairs ?? [],
     produce,
     describe: () => Object.freeze({ schema: SUI_CANDIDATE_PRODUCER_SCHEMA, ...last, sharedObjectsCached: sharedCache.size }),
   });

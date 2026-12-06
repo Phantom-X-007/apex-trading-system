@@ -162,7 +162,7 @@ test('an optimum above the DeepBook pool fills from the next-cheapest lender in 
   assert.deepEqual(kind.commands[6].args[2], { result: 0, index: 1 });
   assert.equal(u64(kind.commands[7].amounts[0]), scallopPart + BigInt(flash.loans[1].fee), 'Scallop repaid principal + fee');
   assert.deepEqual(kind.commands[8].args.at(-1), { result: 1, index: 1 });
-  assert.equal(verifySignablePtb(encodePtb(ptb), { treasury: TREASURY, allowedPackages: reg.packages, lenderCalls: reg.lenderCalls }).ok, true);
+  assert.equal(verifySignablePtb(encodePtb(ptb), { treasury: TREASURY, allowedPackages: reg.packages, lenderPairs: reg.lenderPairs }).ok, true);
   assert.ok(!reg.packages.has(SCALLOP_PKG), 'a lender-only package is never allowlisted whole');
 
   // A short repay, a dropped or reused receipt, or a stage calling the lender is refused before any byte is encoded.

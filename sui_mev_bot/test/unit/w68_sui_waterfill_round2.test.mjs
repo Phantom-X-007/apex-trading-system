@@ -103,7 +103,7 @@ test('P1-1: lender calls never join the stage package allowlist; the signer allo
     [`${SCALLOP_PKG}::flash_loan::borrow_flash_loan`, 'borrow'], [`${SCALLOP_PKG}::flash_loan::repay_flash_loan`, 'repay'],
   ]);
   const { entries } = await produce(reg, chain({ deepbook: 5_000n * S, scallop: 50_000n * S }));
-  const policy = { treasury: TREASURY, allowedPackages: reg.packages, lenderCalls: reg.lenderCalls };
+  const policy = { treasury: TREASURY, allowedPackages: reg.packages, lenderPairs: reg.lenderPairs };
   assert.equal(verifySignablePtb(encodePtb(build(entries[0])), policy).ok, true);
 
   // A stage calling any other function of the lender package: built, but the signer refuses it.

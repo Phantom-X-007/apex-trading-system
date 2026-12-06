@@ -303,7 +303,16 @@ function buildFlashPtb({ flash, treasury, minProfitUnits }, legs) {
       const id = normalizeAddress(clean.objectId);
       const existing = objects.get(id);
       if (existing) {
-        requireValue(bytes.equals(existing.bytes), 'Conflicting PTB object inputs');
+        if (!bytes.equals(existing.bytes)) {
+          // W68: one shared object taken read-only by a stage and mutably by a lender this PTB borrows from (or the
+          // reverse) is one mutable CallArg, exactly as buildOptimizedFlashloanPtb merges it. Anything else conflicts.
+          const prior = ptb.inputs[existing.reference.input];
+          requireValue(clean.kind === 'shared' && prior.kind === 'shared' &&
+            exactUint(clean.initialSharedVersion, 'shared object version', 1n) ===
+            exactUint(prior.initialSharedVersion, 'shared object version', 1n), 'Conflicting PTB object inputs');
+          prior.mutable = true;
+          existing.bytes = inputBytes(prior);
+        }
         return existing.reference;
       }
       objects.set(id, { bytes, reference: { input: ptb.inputs.length } });

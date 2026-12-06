@@ -3450,8 +3450,8 @@ async function runArmedCli({ once, streamMode, pollMs, effectiveEnv, deps, stdou
       lock,
       env: effectiveEnv,
       allowedPackages,
-      // W68: registry flash-loan lender calls, allowlisted by exact target and only as borrow -> repay pairs.
-      lenderCalls: registry?.lenderCalls ?? null,
+      // W68: registry flash-loan lender pairs, allowlisted by exact target and only as a bijective borrow -> repay pair.
+      lenderPairs: registry?.lenderPairs ?? null,
       allowLegacyJsonRpc: config.allowLegacyJsonRpc,
       now,
       ...(deps.haltFiles ? { haltFiles: deps.haltFiles } : {}),
