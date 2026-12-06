@@ -1342,6 +1342,38 @@ export function createSuiKeeper({
     });
   }
 
+  // Dry-run (disarmed) leases of the scan in progress. `tickOnce` releases them in a `finally`, so no exit path of a
+  // scan (a reservation that throws, a malformed candidate, a failed read) leaves a gas coin or an object lock held.
+  const dryRunLeaseIds = [];
+  /** One dry-run lease. A reservation that is refused or throws is one skipped candidate with a reason code. */
+  function reserveDryRun(report, opts) {
+    let lease;
+    try {
+      lease = activeGasPool.reservePtb({ ...opts, env: { SUI_MEV_LIVE_ARMED: '0' } });
+    } catch {
+      lease = { reserved: false, reasons: ['GAS_POOL_RESERVE_FAILED'] };
+    }
+    if (lease.reserved) {
+      dryRunLeaseIds.push(opts.ptbId);
+    } else {
+      report.rejected += 1;
+      report.gasPoolRejected = lease.reasons;
+      report.gasPoolStatus = activeGasPool.poolStatus();
+    }
+    return lease;
+  }
+  function releaseDryRunLeases(report) {
+    if (dryRunLeaseIds.length === 0) return;
+    for (const ptbId of dryRunLeaseIds.splice(0)) {
+      try {
+        activeGasPool.releasePtb({ ptbId, gasSpentMist: 0n, settled: false, env: { SUI_MEV_LIVE_ARMED: '0' } });
+      } catch {
+        // One lease that cannot be released must not keep the others held.
+      }
+    }
+    try { report.gasPoolStatus = activeGasPool.poolStatus(); } catch { /* telemetry only; the leases are released */ }
+  }
+
   /** Read-through gasPool observer proxy capturing the exact `leasedGasCoinId` reserved by `createPtbSubmissionSeam` (P2-6). */
   function createLeaseObserverGasPool(onReserved) {
     return () => {
@@ -2155,7 +2187,6 @@ export function createSuiKeeper({
       // Disarmed (`SUI_MEV_LIVE_ARMED=0`): deterministic multi-wave telemetry + dry-run gas coin
       // reservation/release verification, strictly ZERO signing and ZERO broadcasting!
       if (!config.liveArmed) {
-        const leasedPtbIds = [];
         const leasesSummary = [];
         const currentTick = ++tickSeq;
         const wave0 = schedule.scheduled.slice(0, effectiveMaxLanes);
@@ -2164,7 +2195,7 @@ export function createSuiKeeper({
           const lane = wave0[i];
           const opp = lane.opportunity;
           const dryPtbId = `sui_opt_dryrun_${head.seq.toString()}_${currentTick}_w0_l${lane.laneIndex}`;
-          const lease = activeGasPool.reservePtb({
+          const lease = reserveDryRun(report, {
             ptbId: dryPtbId,
             requiredGasBudgetMist: lane.requiredGasBudgetMist,
             ownedObjects: opp.ownedObjects,
@@ -2172,15 +2203,8 @@ export function createSuiKeeper({
             nowMs: epochMs(now()),
             checkpointTsMs: head.timestamp,
             maxCheckpointAgeMs: config.maxAgeMs,
-            env: { SUI_MEV_LIVE_ARMED: '0' },
           });
-          if (!lease.reserved) {
-            report.rejected += 1;
-            report.gasPoolRejected = lease.reasons;
-            report.gasPoolStatus = activeGasPool.poolStatus();
-            continue;
-          }
-          leasedPtbIds.push(dryPtbId);
+          if (!lease.reserved) continue;
           const gasPoolLease = {
             ptbId: dryPtbId,
             laneIndex: lane.laneIndex,
@@ -2218,17 +2242,9 @@ export function createSuiKeeper({
           };
         }
 
-        if (leasedPtbIds.length > 0) {
+        if (leasesSummary.length > 0) {
           report.gasPoolLeases = leasesSummary;
-          for (const pid of leasedPtbIds) {
-            activeGasPool.releasePtb({
-              ptbId: pid,
-              gasSpentMist: 0n,
-              settled: false,
-              env: { SUI_MEV_LIVE_ARMED: '0' },
-            });
-          }
-          report.gasPoolStatus = activeGasPool.poolStatus();
+          releaseDryRunLeases(report);
         }
         return finalizeMetrics(report.reason);
       }
@@ -2465,7 +2481,6 @@ export function createSuiKeeper({
     //   - Releases all dry-run leases cleanly at end of tick (activeLeases === 0)
     // -------------------------------------------------------------------------
     if (!config.liveArmed) {
-      const leasedPtbIds = [];
       const leasesSummary = [];
       const currentTick = ++tickSeq;
 
@@ -2475,7 +2490,7 @@ export function createSuiKeeper({
         let gasPoolLease = null;
         if (activeGasPool) {
           const leaseBudget = quote.gasMist > 0n ? quote.gasMist : config.maxGasBudgetMist;
-          const lease = activeGasPool.reservePtb({
+          const lease = reserveDryRun(report, {
             ptbId: dryPtbId,
             requiredGasBudgetMist: leaseBudget,
             ownedObjects: Array.isArray(item.entry.ownedObjects) ? item.entry.ownedObjects : [],
@@ -2483,15 +2498,8 @@ export function createSuiKeeper({
             nowMs: epochMs(now()),
             checkpointTsMs: head.timestamp,
             maxCheckpointAgeMs: config.maxAgeMs,
-            env: { SUI_MEV_LIVE_ARMED: '0' },
           });
-          if (!lease.reserved) {
-            report.rejected += 1;
-            report.gasPoolRejected = lease.reasons;
-            report.gasPoolStatus = activeGasPool.poolStatus();
-            continue;
-          }
-          leasedPtbIds.push(dryPtbId);
+          if (!lease.reserved) continue;
           gasPoolLease = {
             ptbId: dryPtbId,
             leasedGasCoinId: lease.leasedGasCoinId,
@@ -2508,17 +2516,9 @@ export function createSuiKeeper({
         };
       }
 
-      if (leasedPtbIds.length > 0 && activeGasPool) {
+      if (leasesSummary.length > 0) {
         report.gasPoolLeases = leasesSummary;
-        for (const pid of leasedPtbIds) {
-          activeGasPool.releasePtb({
-            ptbId: pid,
-            gasSpentMist: 0n,
-            settled: false,
-            env: { SUI_MEV_LIVE_ARMED: '0' },
-          });
-        }
-        report.gasPoolStatus = activeGasPool.poolStatus();
+        releaseDryRunLeases(report);
       }
       return finalizeMetrics(report.reason);
     }
@@ -2664,7 +2664,7 @@ export function createSuiKeeper({
     // Reconcile any ambiguous `submission_pending` lock on every tick (never blindly resend).
     const rec = await reconcile();
     if (rec.action !== 'NONE') report.pendingReconciliation = rec;
-    try { report.reason = await scan(report); } catch { report.reason = 'SCAN_FAILED_CLOSED'; }
+    try { report.reason = await scan(report); } catch { report.reason = 'SCAN_FAILED_CLOSED'; } finally { releaseDryRunLeases(report); }
     Object.assign(report, gasTelemetry.fields());
     if (liveSignerWired) {
       try { report.liveSigner = signer.describe(); } catch { report.liveSigner = { error: 'LIVE_SIGNER_DESCRIBE_FAILED' }; }
