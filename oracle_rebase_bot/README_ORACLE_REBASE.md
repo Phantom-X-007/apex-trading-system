@@ -82,11 +82,88 @@ or `--state-dir`):
 ## Operator JSON Config Schemas (Read-Only Live Mode)
 
 - `ORACLE_LAG_FEEDS_FILE`: JSON array of `{ opportunityId, asset, chain?, oracleKind ("chainlink"|"redstone"|"pyth"), feedAddress, priceId? (pyth bytes32), decimals?, deviationThresholdBp, heartbeatS, preStageLeadS, pmmOpportunity? }`.
-- `REBASE_ARB_VAULTS_FILE`: JSON array of `{ opportunityId, vaultProtocol, vaultSymbol, assetSymbol, vaultAddress, rateMethod ("convertToAssets"|"getPooledEthByShares"|"getRate"), poolAddress, poolKind ("v3_slot0"|"v2_reserves"), token0Decimals?, token1Decimals?, vaultIsToken0?, dexPoolLiquidityUsd, vaultInstantCapacityUsd, maxFlashLoanUsd, gasCostUsd, flashLoanFeeBps?, dexSwapFeeBps?, vaultFeeBps? }`.
-- `PENDLE_ARB_MARKETS_FILE`: JSON array of `{ opportunityId, marketSymbol, sySymbol, marketAddress, oracleAddress?, twapDurationS?, ptPriceInSy?, ytPriceInSy?, syPriceUsd, ptAmmLiquidityUsd, ytAmmLiquidityUsd, maxFlashLoanUsd, gasCostUsd, mintRedeemFeeBps?, swapFeeBps?, swapSlippageBps?, benchmarkApyBps? }`.
+- `REBASE_ARB_VAULTS_FILE`: JSON array of `{ opportunityId, vaultProtocol, vaultSymbol, assetSymbol, vaultAddress, rateMethod ("convertToAssets"|"getPooledEthByShares"|"getRate"), poolAddress, poolKind ("v3_slot0"|"v2_reserves"), token0Decimals, token1Decimals, vaultIsToken0 (all three required, no default), dexPoolLiquidityUsd, vaultInstantCapacityUsd, maxFlashLoanUsd, gasCostUsd, flashLoanFeeBps?, dexSwapFeeBps?, vaultFeeBps? }`.
+- `PENDLE_ARB_MARKETS_FILE`: JSON array of `{ opportunityId, marketSymbol, sySymbol, marketAddress, oracleAddress?, twapDurationS?, ptPriceInSy?, ytPriceInSy?, syPriceUsd, ptAmmLiquidityUsd, ytAmmLiquidityUsd, maxFlashLoanUsd, gasCostUsd, mintRedeemFeeBps?, swapFeeBps?, swapSlippageBps?, benchmarkApyBps?, borrowCostApyBps? (both required for a pull-to-par evaluation), maturityS? (cross-check only: maturity is the market's own `expiry()`) }`.
 
 > Unconfigured scanners report `UNCONFIGURED` cleanly without crashing other scanners. Any future live-execution adapter
 > belongs in a separate small **Lane B** PR with explicit owner sign-off, never by flipping flags in this Lane A package.
+
+## Deploy unit, clocks and refusals (W69)
+
+**Files to copy.** This folder does not run alone: it imports four files from its siblings. A host needs
+`oracle_rebase_bot/` plus `keepers_evm/evm_live_signer.mjs`, `keepers_evm/executor_v3_encoder.mjs`,
+`keepers_evm/soak_metrics.mjs` and `deploy/multichain_route_cache_engine.mjs`, at the same relative paths. No `npm install`.
+`rust/apex-napi` is optional (the BigInt twin answers without it). Dry run first:
+`node oracle_rebase_bot/oracle_rebase_runner.mjs --once --offline-sample`, then `--once` with the read-only env filled in.
+
+**Clocks.** Three clocks exist and they are never mixed: block time (the timestamp of the block a value was read at),
+publisher time (a Pyth Hermes `publish_time`; an RPC endpoint's HTTP `Date` header is that endpoint's own clock and is
+used refuse-only) and this PC's clock.
+- **Oracle and reference ages are block time only.** Oracle age is the oracle's own update time against the block it was
+  read at. A Hermes reference is judged against that same block time: more than 30 s past it
+  (`REF_PUBLISH_AHEAD_OF_BLOCK`), more than `ORACLE_LAG_MAX_REF_AGE_MS` (+1 s) behind it (`REF_STALE_VS_BLOCK`), or at or
+  before the oracle's own update (`REF_OLDER_THAN_ORACLE`; the SAME second refuses, because two 1 s stamps cannot prove
+  the reference came second). The evidence record (`buildOracleLagEvidence`) takes `nowS` = block time and refuses a PC
+  clock (`WALL_CLOCK_REFUSED`); the runner feeds it the oracle-lag scan's own head time.
+- **Is our own read live? (head liveness, `createHeadLiveness` in `rpc_safety.mjs`).** Nothing the RPC under test
+  says about itself, and nothing this PC's clock says, can prove a head is current; they can only show it is not. So:
+  - **Refuse-only signals** (each can veto a head, none can admit one): `HEAD_REGRESSED` (a newer block number dated
+    before the newest block seen on the client); the monotonic age floor (the largest `eventTime - monotonicClock` over
+    blocks first seen on the client in the last 10 minutes and the times handed in with this read, so a head is at
+    least `anchor + monotonicNow - blockTime` old; above `ORACLE_LAG_MAX_HEAD_AGE_MS` / `*_MAX_TELEMETRY_AGE_MS` (30 s)
+    it is `STALE_HEAD`: a frozen head, a failover to a lagging endpoint, a head older than the publisher's clock); the
+    RPC endpoint's HTTP `Date` header, captured per response (an answer without one leaves none), which can only raise
+    that anchor; and the PC-clock window (more than 30 s behind or 15 s ahead of this PC: `STALE_HEAD` /
+    `HEAD_AHEAD_OF_CLOCK`). A newer block arriving proves nothing either: a steadily lagging RPC keeps producing them.
+  - **Positive proof, required:** a fresh `publish_time` from Pyth Hermes, a publisher independent of the RPC, within
+    30 s of the head (publish time plus how long we have held it, measured on the monotonic clock, so a wall-clock step
+    cannot stretch or drop it). The Hermes stream hands over only frames that were held at most
+    `ORACLE_LAG_MAX_REF_AGE_MS`, are strictly newer than every `publish_time` in the first accepted frame of each price
+    id after connecting (the snapshot Hermes replays on subscribe is never proof), and pass the PC-clock bounds: a frame
+    more than 5 s ahead of this PC or older than `ORACLE_LAG_MAX_REF_AGE_MS` (+1 s) is rejected when it arrives, counted
+    (`rejectedPublishTime`), and changes nothing else (not the cached quote, not the connect snapshot), so one bad frame
+    does not stop the scanners.
+  - **The bot does not plan without Hermes.** With no `pyth_hermes` stream, or no fresh frame after its connect
+    snapshot, every scanner reports `ERROR HEAD_LIVENESS_UNPROVEN` and emits nothing; that is the accepted cost.
+    `--once` opens the Hermes stream, waits up to 15 s for such a frame, runs its one cycle and closes the stream; with
+    none in time it logs `refused: HEAD_LIVENESS_UNPROVEN`, every scanner refuses, and it exits 1.
+  - **Bound:** an admitted head is at most 30 s behind the publisher's clock at its last frame; against true time that
+    is 30 s plus Hermes delivery latency (sub-second to ~2 s), and a correct PC clock caps it at 30 s.
+- **One block, one or two round trips.** On Ethereum and the OP Stack chains listed in
+  `MULTICALL_HEAD_FAST_PATH_CHAIN_IDS` (each with its source in the code) the head rides in the same Multicall3 call as
+  the data. Every other chain, including every Arbitrum-family chain, Base and any unknown id, reads the head with
+  `eth_getBlockByNumber` and pins the data to it. The oracle-lag reference request runs concurrently with the chain read.
+- **Reference hold time:** a stream price is also dropped when we have held it longer than `ORACLE_LAG_MAX_REF_AGE_MS`
+  (two readings of the PC clock, an interval), and a Hermes frame that this PC sees as more than 5 s in the future is not
+  served (refuse-only).
+
+**The chain of a plan.** A plan executes on the chain its scanner's RPC was verified to be (`eth_chainId`; the failover
+client checks every endpoint against `*_CHAIN_ID`), never on a chain named by a row, a plan, a route or `*_CHAIN_NAME`.
+A row that states another chain is refused (`ROW_CHAIN_MISMATCH` / `ROW_CHAIN_UNKNOWN`); a route on another chain is
+refused (`ROUTE_CHAIN_MISMATCH`). Gate decisions travel with the plan object: the signer path is handed
+`[{ scanner, chainId, plan, profitCap }]` and nothing is looked up by opportunity id. A duplicate opportunity id fails
+closed: inside one file the scan errors (`INPUT_FILE_INVALID`), across scanners every plan carrying it is vetoed
+(`DUPLICATE_OPPORTUNITY_ID`).
+
+**Refusals an operator will meet.**
+- `ORACLE_LAG_WS_PROTOCOL=pyth_hermes` without `ORACLE_LAG_WS_URL`, with empty `ORACLE_LAG_WS_PRICE_IDS_JSON`, or with a
+  price id that is not 32 bytes of hex, or that maps two price ids to one symbol (or lists one id twice): exit 2
+  (`BAD_CONFIG`). A Hermes `publish_time` must be a JSON integer of seconds;
+  a string, an array, a fraction or a millisecond value rejects the frame. A keyed Hermes endpoint carries its key in
+  the URL path; it is redacted in every log line.
+- `*_CHAIN_NAME` naming a different chain than `*_CHAIN_ID`: exit 2 (`BAD_CONFIG`). Leave it blank.
+- Armed, plan on a rollup (anything except Ethereum, its testnets and HyperEVM): vetoed `L2_L1_DATA_FEE_UNACCOUNTED`. The
+  shared signer does not price the L1 data fee and this CLI wires no fee source yet, so rollup plans are scanned and
+  logged but never sent.
+- Oracle-lag and pull-to-par plans need verified Pyth + Chainlink evidence and a simulation record that this CLI does not
+  yet produce: they stay `ORACLE_EVIDENCE_MISSING` and are never sent. Rebase, Pendle parity and matured-PT plans on an
+  owner route are the plans an armed run can send.
+- Nothing defaults: a failed `decimals()` read, or a stated `decimals` that is not a plain integer, skips the feed
+  (`INVALID_ORACLE_DECIMALS`); a vault row without `token0Decimals`, `token1Decimals` and `vaultIsToken0` is skipped
+  (`POOL_DECIMALS_REQUIRED`); a failed Pendle PT oracle read skips the market (`INVALID_PT_PRICE`); a failed `expiry()`
+  read skips it (`INVALID_MATURITY`) and a typed `maturityS` that disagrees with `expiry()` skips it
+  (`MATURITY_CONFIG_MISMATCH`); a pull-to-par row without both yields is skipped (`PULL_TO_PAR_RATES_REQUIRED`). Pool
+  rates are rounded against us (up on the buy side, down on the sell side).
 
 ## Wave 58 PR-B8 — live signer (Lane B)
 
