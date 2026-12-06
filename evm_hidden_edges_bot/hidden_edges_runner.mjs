@@ -35,7 +35,7 @@ import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const HIDDEN_EDGES_SOAK_METRICS = new SoakMetrics();
 import { buildEulerEvcPlans, buildMorphoPreLiqPlans, hiddenEdgesLiveSpec, loadHiddenEdgesRoutes } from "./hidden_edges_live_plans.mjs";
-import { morphoConfigFromEnv, scanMorpho } from "./morpho_preliq_watcher.mjs";
+import { createMorphoScanState, morphoConfigFromEnv, scanMorpho } from "./morpho_preliq_watcher.mjs";
 import {
   EVC_MIN_SUB_ACCOUNT_ID, EVC_MAX_SUB_ACCOUNT_ID, deriveEvcSubAccount, eulerConfigFromEnv, scanEuler,
 } from "./euler_evc_scanner.mjs";
@@ -638,6 +638,7 @@ export async function runCycle(ctx) {
     fsImpl = fs,
     live = null,
     soakMetrics = HIDDEN_EDGES_SOAK_METRICS,
+    morphoState = null,
   } = ctx;
   const nowMs = now();
   const soakStartNs = process.hrtime.bigint();
@@ -696,7 +697,7 @@ export async function runCycle(ctx) {
         pgaFeeWei: feeWeiForChain(scfg.chainId),
       });
     }
-    return fn({ cfg: scfg, rpc, nowMs, sample, staticCache: contextCache?.staticMeta ?? null });
+    return fn({ cfg: scfg, rpc, nowMs, sample, staticCache: contextCache?.staticMeta ?? null, cycle, morphoState });
   };
   const [firepit, morpho, euler] = await Promise.all([
     run("firepit", scanFirepit, cfg.firepit),
@@ -1825,6 +1826,8 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
 
     const lastAlerts = new Map();
     const contextCache = deps.contextCache ?? createHiddenEdgesContextCache({ staticMetaTtlMs: cfg.staticMetaTtlMs });
+    // W67-MAX: Morpho tier memory (HOT every tick, WARM / COLD on their cadence) lives for the runner's lifetime.
+    const morphoState = deps.morphoState ?? createMorphoScanState();
     let cycle = 0;
     let last = null;
     let failed = false;
@@ -1848,6 +1851,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         pgaAdvisoryPath: deps.pgaAdvisoryPath ?? cfg.pgaAdvisoryPath,
         fsImpl: deps.fsImpl ?? fs,
         live,
+        morphoState,
       });
     }, { onError: (e) => {
       failed = true;

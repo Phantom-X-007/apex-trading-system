@@ -393,3 +393,88 @@ export function planFlashloanLiquidation(p = {}) {
     search: { ...base.search, ternaryArgmaxRepay: chosen.argmax, continuousOptimumRepay: chosen.continuous },
   };
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// W67-MAX: global multi-lender selection
+// ---------------------------------------------------------------------------------------------------------------
+/**
+ * Operator aliases -> canonical source names, in canonical tie-break order. AAVE_V3 charges its flash premium
+ * (5 bps unless the caller states feeBps); the other three are zero-fee.
+ */
+export const FLASH_SOURCE_ALIASES = Object.freeze({
+  MORPHO: "morpho_blue", BALANCER: "balancer_v2", UNIV4: "uniswap_v4", AAVE_V3: "aave_v3",
+});
+export const CANONICAL_FLASH_SOURCE_ORDER = Object.freeze(["morpho_blue", "balancer_v2", "uniswap_v4", "aave_v3"]);
+export const DEFAULT_AAVE_V3_FLASH_FEE_BPS = 5n;
+
+/** Resolve an alias (MORPHO, BALANCER, UNIV4, AAVE_V3) or a canonical name; aave_v3 gets its default premium. */
+export function resolveFlashSource(s) {
+  const raw = typeof s === "string" ? { name: s } : { ...s };
+  const name = FLASH_SOURCE_ALIASES[String(raw.name ?? "").toUpperCase()] ?? raw.name;
+  const feeBps = raw.feeBps ?? (name === "aave_v3" ? DEFAULT_AAVE_V3_FLASH_FEE_BPS : undefined);
+  return { ...raw, name, ...(feeBps === undefined ? {} : { feeBps }) };
+}
+
+function canonicalRank(name, i) {
+  const k = CANONICAL_FLASH_SOURCE_ORDER.indexOf(name);
+  return k >= 0 ? k : CANONICAL_FLASH_SOURCE_ORDER.length + i;
+}
+
+/** -1 when a is the better plan: executable first, then higher net, lower feeBps, canonical source order. */
+function comparePlans(a, b) {
+  if (a.executable !== b.executable) return a.executable ? -1 : 1;
+  if (a.netProfitWei !== b.netProfitWei) return a.netProfitWei > b.netProfitWei ? -1 : 1;
+  if (a.flashFeeBps !== b.flashFeeBps) return a.flashFeeBps < b.flashFeeBps ? -1 : 1;
+  return a.sourceRank - b.sourceRank;
+}
+
+/**
+ * Size the liquidation once per enabled flash source (every source is evaluated, none is skipped because an earlier
+ * one already looked fine) and pick the global best: executable first, highest exact netProfitWei, then lower feeBps,
+ * then canonical source order (MORPHO, BALANCER, UNIV4, AAVE_V3, then the caller's order).
+ * Hard guarantees on the selected plan, else executable:false (fail closed):
+ *   netProfitWei > 0n, minNetProfitWei >= 1n, netProfitWei - priorityFeeWei >= minNetProfitWei, net >= naive full repay.
+ */
+export function planFlashloanLiquidationGlobal(p = {}) {
+  if (!Array.isArray(p.flashSources) || p.flashSources.length === 0 || p.flashSources.length > MAX_FLASH_SOURCES) {
+    throw new SafetyError("INVALID_INPUT", `flashSources must hold 1..${MAX_FLASH_SOURCES} sources`);
+  }
+  const sources = p.flashSources.map(resolveFlashSource);
+  const names = new Set();
+  for (const s of sources) {
+    if (names.has(s.name)) throw new SafetyError("INVALID_INPUT", `duplicate flash source ${String(s.name).slice(0, 32)}`);
+    names.add(s.name);
+  }
+  const minNetProfitWei = reqBig("minNetProfitWei", p.minNetProfitWei ?? 1n, { min: 1n });
+  const perSource = sources.map((src, i) => {
+    const r = planFlashloanLiquidation({ ...p, minNetProfitWei, flashSources: [src] });
+    return { ...r, flashSource: r.flashSource ?? src.name, flashFeeBps: r.flashFeeBps ?? reqBps("feeBps", src.feeBps ?? 0n), netProfitWei: r.netProfitWei ?? null, sourceRank: canonicalRank(src.name, i) };
+  });
+  const ranked = perSource
+    .map((r) => ({ ...r, netProfitWei: r.netProfitWei ?? -MAX_AMOUNT - 1n }))
+    .sort(comparePlans);
+  const best = { ...ranked[0] };
+  if (best.netProfitWei < -MAX_AMOUNT) best.netProfitWei = null;
+  let guard = null;
+  if (best.executable) {
+    if (!(best.netProfitWei > 0n)) guard = "NOT_PROFITABLE";
+    else if (best.netProfitWei - best.priorityFeeWei < minNetProfitWei) guard = "BELOW_MIN_NET_AFTER_BID";
+    else if (best.netProfitWei < best.naive.netProfitWei) guard = "OPTIMAL_BELOW_NAIVE";
+  }
+  const executable = best.executable && guard === null;
+  delete best.sourceRank;
+  return {
+    ...best,
+    executable,
+    reason: executable ? null : guard ?? best.reason,
+    priorityFeeWei: executable ? best.priorityFeeWei : 0n,
+    maxPriorityFeePerGasWei: executable ? best.maxPriorityFeePerGasWei : 0n,
+    tipPaidWei: executable ? best.tipPaidWei : 0n,
+    minNetProfitWei,
+    selection: "GLOBAL_ALL_SOURCES",
+    sourcesEvaluated: perSource.map((r) => ({
+      flashSource: r.flashSource, flashFeeBps: r.flashFeeBps, executable: r.executable, reason: r.reason ?? null,
+      netProfitWei: r.netProfitWei, optimalRepayAssets: r.optimalRepayAssets ?? 0n,
+    })),
+  };
+}

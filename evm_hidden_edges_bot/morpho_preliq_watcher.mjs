@@ -29,6 +29,9 @@ import {
   freshnessSkip, getHead, getGasPriceWei, callMany, defineFn, eventTopic, parseDecimalToScaled, readJsonFile,
   splitList, parseFlag01, rawToUsdMicro, toQuantity,
 } from "./rpc_and_safety.mjs";
+import path from "node:path";
+import { borrowersForMarket, runBorrowerIndexer, DEFAULT_MAX_BORROWERS_PER_MARKET, DEFAULT_MAX_CHUNKS_PER_MARKET } from "./morpho_borrower_indexer.mjs";
+import { morphoBlueLiquidationIncentiveFactorWad, planFlashloanLiquidationGlobal } from "./flashloan_optimal_sizer.mjs";
 
 export const VERTICAL = "morpho_preliq_irm";
 export const ACTION_EXECUTE = "EXECUTE";
@@ -484,7 +487,25 @@ export function parseTargets(json) {
     borrower: reqAddress(`targets[${i}].borrower`, t.borrower),
     preLiquidation: reqAddress(`targets[${i}].preLiquidation`, t.preLiquidation),
     loanPriceUsdWad: reqPos(`targets[${i}].loanPriceUsd`, parseDecimalToScaled(`targets[${i}].loanPriceUsd`, t.loanPriceUsd, 18)),
+    // W67-MAX optional exit route for the flash-loan sizer: collateral -> loan CPMM reserves (raw decimal strings).
+    ...(t.exitCpmm == null ? {} : { exitCpmm: parseExitCpmm(`targets[${i}].exitCpmm`, t.exitCpmm) }),
   }));
+}
+
+const DEC_INT_RE = /^(0|[1-9][0-9]{0,77})$/;
+function decBig(name, v) {
+  const s = typeof v === "bigint" ? v.toString() : String(v ?? "").trim();
+  if (!DEC_INT_RE.test(s)) throw new SafetyError("INVALID_INPUT", `${name} must be a non-negative decimal integer`);
+  return BigInt(s);
+}
+function parseExitCpmm(name, x) {
+  if (!x || typeof x !== "object") throw new SafetyError("INVALID_INPUT", `${name} must be an object`);
+  return {
+    model: "cpmm",
+    reserveIn: reqPos(`${name}.reserveIn`, decBig(`${name}.reserveIn`, x.reserveIn)),
+    reserveOut: reqPos(`${name}.reserveOut`, decBig(`${name}.reserveOut`, x.reserveOut)),
+    feeBps: reqBps(`${name}.feeBps`, decBig(`${name}.feeBps`, x.feeBps ?? "30")),
+  };
 }
 
 /**
@@ -529,7 +550,238 @@ export function morphoConfigFromEnv(env = process.env) {
       maxTelemetryAgeMs: reqInt("MORPHO_MAX_TELEMETRY_AGE_MS", Number(env.MORPHO_MAX_TELEMETRY_AGE_MS || 15_000), { min: 1 }),
       alertHorizonBlocks: reqInt("MORPHO_ALERT_HORIZON_BLOCKS", Number(env.MORPHO_ALERT_HORIZON_BLOCKS || 7_200), { min: 1 }),
     },
+    index: morphoIndexConfigFromEnv(env),
+    sizing: morphoSizingConfigFromEnv(env),
+    tiering: morphoTieringConfigFromEnv(env),
   };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// W67-MAX: durable borrower index, multi-lender flash sizing and preLltv tiering config (all optional)
+// ---------------------------------------------------------------------------------------------------------------
+const envStr = (v) => String(v ?? "").trim();
+function envBig(name, v, def, { min = 0n, max = 10n ** 60n } = {}) {
+  const s = envStr(v);
+  if (s === "") return def;
+  return reqBig(name, decBig(name, s), { min, max });
+}
+
+/**
+ * Durable borrower index: off (null) unless HIDDEN_EDGES_MORPHO_INDEX_PATH is set. Start blocks come from
+ * HIDDEN_EDGES_MORPHO_INDEX_MARKET_START_BLOCKS ("0xid:block,...") or the HIDDEN_EDGES_MORPHO_INDEX_START_BLOCK default;
+ * a market with neither is not indexed. HIDDEN_EDGES_MORPHO_INDEX_PRUNE_EVERY=N prunes zero-share borrowers every
+ * Nth cycle (0 = never).
+ */
+export function morphoIndexConfigFromEnv(env = process.env) {
+  const file = envStr(env.HIDDEN_EDGES_MORPHO_INDEX_PATH);
+  if (file === "") return null;
+  const marketStartBlocks = new Map();
+  for (const item of splitList(env.HIDDEN_EDGES_MORPHO_INDEX_MARKET_START_BLOCKS)) {
+    const k = item.lastIndexOf(":");
+    if (k <= 0) throw new SafetyError("INVALID_INPUT", "HIDDEN_EDGES_MORPHO_INDEX_MARKET_START_BLOCKS entries are 0xid:block");
+    const id = reqBytes32("HIDDEN_EDGES_MORPHO_INDEX_MARKET_START_BLOCKS id", item.slice(0, k).trim());
+    marketStartBlocks.set(id, decBig("HIDDEN_EDGES_MORPHO_INDEX_MARKET_START_BLOCKS block", item.slice(k + 1)));
+  }
+  return {
+    path: path.resolve(file),
+    startBlock: envBig("HIDDEN_EDGES_MORPHO_INDEX_START_BLOCK", env.HIDDEN_EDGES_MORPHO_INDEX_START_BLOCK, null),
+    marketStartBlocks,
+    pruneEveryCycles: reqInt("HIDDEN_EDGES_MORPHO_INDEX_PRUNE_EVERY", Number(envStr(env.HIDDEN_EDGES_MORPHO_INDEX_PRUNE_EVERY) || 0), { min: 0, max: 1_000_000 }),
+    maxChunksPerMarket: reqInt("HIDDEN_EDGES_MORPHO_INDEX_MAX_CHUNKS", Number(envStr(env.HIDDEN_EDGES_MORPHO_INDEX_MAX_CHUNKS) || DEFAULT_MAX_CHUNKS_PER_MARKET), { min: 1, max: 100_000 }),
+    maxBorrowersPerMarket: reqInt("HIDDEN_EDGES_MORPHO_INDEX_MAX_BORROWERS", Number(envStr(env.HIDDEN_EDGES_MORPHO_INDEX_MAX_BORROWERS) || DEFAULT_MAX_BORROWERS_PER_MARKET), { min: 1, max: 100_000 }),
+  };
+}
+
+/** "MORPHO,BALANCER,UNIV4,AAVE_V3:5:1000000" -> [{ name, feeBps?, maxAssets? }] (aliases resolved by the sizer). */
+export function parseFlashSources(raw) {
+  const items = splitList(raw);
+  return items.map((item, i) => {
+    const [name, fee, cap] = item.split(":").map((s) => s.trim());
+    if (!/^[A-Za-z0-9_]{1,32}$/.test(name ?? "")) throw new SafetyError("INVALID_INPUT", `flash source ${i} needs a name`);
+    return {
+      name,
+      ...(fee ? { feeBps: reqBps(`flash source ${name} feeBps`, decBig(`flash source ${name} feeBps`, fee)) } : {}),
+      ...(cap ? { maxAssets: reqPos(`flash source ${name} maxAssets`, decBig(`flash source ${name} maxAssets`, cap)) } : {}),
+    };
+  });
+}
+
+export const RANK_BY_NET = "netProfitWei";
+export const RANK_BY_NET_PER_GAS = "netProfitPerGas";
+export function morphoSizingConfigFromEnv(env = process.env) {
+  const rankBy = envStr(env.HIDDEN_EDGES_MORPHO_RANK_BY) || RANK_BY_NET;
+  if (rankBy !== RANK_BY_NET && rankBy !== RANK_BY_NET_PER_GAS) throw new SafetyError("INVALID_INPUT", `HIDDEN_EDGES_MORPHO_RANK_BY must be ${RANK_BY_NET} or ${RANK_BY_NET_PER_GAS}`);
+  return {
+    flashSources: parseFlashSources(envStr(env.HIDDEN_EDGES_MORPHO_FLASH_SOURCES) || "MORPHO,BALANCER,UNIV4"),
+    bidShareBps: envBig("HIDDEN_EDGES_MORPHO_BID_SHARE_BPS", env.HIDDEN_EDGES_MORPHO_BID_SHARE_BPS, 5_000n, { max: BPS }),
+    maxPriorityCapWei: envBig("HIDDEN_EDGES_MORPHO_MAX_PRIORITY_WEI", env.HIDDEN_EDGES_MORPHO_MAX_PRIORITY_WEI, 10n ** 16n),
+    minNetProfitWei: envBig("HIDDEN_EDGES_MORPHO_MIN_NET_PROFIT_WEI", env.HIDDEN_EDGES_MORPHO_MIN_NET_PROFIT_WEI, 1n, { min: 1n }),
+    rankBy,
+  };
+}
+
+export const TIER_HOT = "HOT";
+export const TIER_WARM = "WARM";
+export const TIER_COLD = "COLD";
+const TIER_ORDER = Object.freeze({ HOT: 0, WARM: 1, COLD: 2 });
+export function morphoTieringConfigFromEnv(env = process.env) {
+  const hotBps = envBig("HIDDEN_EDGES_MORPHO_TIER_HOT_BPS", env.HIDDEN_EDGES_MORPHO_TIER_HOT_BPS, 200n, { max: BPS });
+  const warmBps = envBig("HIDDEN_EDGES_MORPHO_TIER_WARM_BPS", env.HIDDEN_EDGES_MORPHO_TIER_WARM_BPS, 800n, { max: BPS });
+  if (warmBps < hotBps) throw new SafetyError("INVALID_INPUT", "HIDDEN_EDGES_MORPHO_TIER_WARM_BPS must be >= the HOT threshold");
+  const cad = splitList(envStr(env.HIDDEN_EDGES_MORPHO_TIER_CADENCE) || "1,2,8").map((s, i) => reqInt(`HIDDEN_EDGES_MORPHO_TIER_CADENCE[${i}]`, Number(s), { min: 1, max: 10_000 }));
+  if (cad.length !== 3 || cad[0] !== 1) throw new SafetyError("INVALID_INPUT", "HIDDEN_EDGES_MORPHO_TIER_CADENCE is HOT,WARM,COLD and HOT must be 1 (every tick)");
+  return { hotBps, warmBps, cadence: { HOT: cad[0], WARM: cad[1], COLD: cad[2] } };
+}
+
+/**
+ * Distance to the preLltv trigger and the hard lltv, as the oracle price drop that reaches each (LTV scales with
+ * 1 / price): drop(T) = (T - ltv) / T, 0 once ltv >= T. Floors make a position look closer, never farther.
+ * Tier on the preLltv drop: HOT <= hotBps, WARM <= warmBps, else COLD.
+ */
+export function preLltvDelta({ ltvNowWad, preLltvWad, lltvWad }, tiering = morphoTieringConfigFromEnv({})) {
+  reqBig("ltvNowWad", ltvNowWad);
+  reqPos("preLltvWad", preLltvWad);
+  reqPos("lltvWad", lltvWad);
+  const drop = (t, scale) => (ltvNowWad >= t ? 0n : ((t - ltvNowWad) * scale) / t);
+  const dropToPreLltvBps = drop(preLltvWad, BPS);
+  const tier = dropToPreLltvBps <= tiering.hotBps ? TIER_HOT : dropToPreLltvBps <= tiering.warmBps ? TIER_WARM : TIER_COLD;
+  return {
+    tier,
+    ltvBufferToPreLltvWad: ltvNowWad >= preLltvWad ? 0n : preLltvWad - ltvNowWad,
+    ltvBufferToLltvWad: ltvNowWad >= lltvWad ? 0n : lltvWad - ltvNowWad,
+    oracleDropToPreLltvWad: drop(preLltvWad, WAD),
+    oracleDropToPreLltvBps: dropToPreLltvBps,
+    oracleDropToLltvWad: drop(lltvWad, WAD),
+    oracleDropToLltvBps: drop(lltvWad, BPS),
+  };
+}
+
+/** Whether a known-tier, non-static borrower is due this cycle (HOT every tick; an unknown tier is always due). */
+export function tierDue(tier, cycle, cadence) {
+  if (!tier || !cadence[tier]) return true;
+  return cycle % cadence[tier] === 0;
+}
+
+const cmpBig = (a, b) => (a > b ? -1 : a < b ? 1 : 0); // descending
+/**
+ * Order: executable flash-sized plans first by exact descending netProfitWei (or net per gas unit, compared by
+ * cross-multiplication), then tier HOT < WARM < COLD, then smaller preLltv oracle drop, then opportunityId.
+ */
+export function compareMorphoPriority(a, b, rankBy = RANK_BY_NET) {
+  const ea = a.flashSizing?.executable === true;
+  const eb = b.flashSizing?.executable === true;
+  if (ea !== eb) return ea ? -1 : 1;
+  if (ea) {
+    const na = a.flashSizing.expectedNetProfitWei;
+    const nb = b.flashSizing.expectedNetProfitWei;
+    const c = rankBy === RANK_BY_NET_PER_GAS ? cmpBig(na * b.flashSizing.gasUnits, nb * a.flashSizing.gasUnits) : cmpBig(na, nb);
+    if (c !== 0) return c;
+  }
+  const ta = TIER_ORDER[a.preLltvDelta?.tier] ?? 3;
+  const tb = TIER_ORDER[b.preLltvDelta?.tier] ?? 3;
+  if (ta !== tb) return ta - tb;
+  const da = a.preLltvDelta?.oracleDropToPreLltvWad ?? WAD;
+  const db = b.preLltvDelta?.oracleDropToPreLltvWad ?? WAD;
+  if (da !== db) return da < db ? -1 : 1;
+  const ia = String(a.opportunityId ?? "");
+  const ib = String(b.opportunityId ?? "");
+  return ia < ib ? -1 : ia > ib ? 1 : 0;
+}
+
+/**
+ * Exact-BigInt multi-lender flash sizing of one READY pre-liquidation (kind morpho_preliq, incentive = preLIF at the
+ * current LTV, repay cap = the preLCF close factor) or one standard-liquidation candidate (kind morpho_blue, Morpho's
+ * LIF, repay cap = the accrued debt). Needs the target's exitCpmm and a native price; otherwise a status says why.
+ */
+export function sizeMorphoCandidate(pos, result, sizing, { nativePriceUsdWad, baseFeePerGasWei, gasUnits }) {
+  const standard = result.action === ACTION_STANDARD_LIQUIDATION;
+  if (!standard && !result.executable) return null;
+  if (!pos.exitCpmm) return { status: "NO_EXIT_ROUTE", executable: false };
+  if (!nativePriceUsdWad || baseFeePerGasWei == null) return { status: "NO_NATIVE_PRICE", executable: false };
+  if (!(pos.oraclePrice > 0n)) return { status: "NO_ORACLE_PRICE", executable: false };
+  const priceNativeWad = (pos.loanPriceUsdWad * WAD) / nativePriceUsdWad;
+  if (priceNativeWad <= 0n) return { status: "NO_NATIVE_PRICE", executable: false };
+  try {
+    const incentiveFactorWad = standard ? morphoBlueLiquidationIncentiveFactorWad(result.lltvWad) : result.economics.lifWad;
+    const maxRepayAssets = standard ? mulDivCeil(pos.collateralQuotedAssets, result.ltvNowWad, WAD) : result.economics.repayAssets;
+    if (maxRepayAssets <= 0n) return { status: "ZERO_REPAY", executable: false };
+    const p = planFlashloanLiquidationGlobal({
+      kind: standard ? "morpho_blue" : "morpho_preliq",
+      seize: { model: "oracle_lif", incentiveFactorWad, collateralPrice: pos.oraclePrice },
+      amm: pos.exitCpmm,
+      flashSources: sizing.flashSources,
+      maxRepayAssets,
+      collateralAssets: pos.collateralAssets ?? (pos.collateralQuotedAssets * ORACLE_PRICE_SCALE) / pos.oraclePrice,
+      loanToken: { decimals: pos.loanDecimals, priceNativeWad },
+      gasUnits,
+      baseFeePerGasWei,
+      bidShareBps: sizing.bidShareBps,
+      maxPriorityCapWei: sizing.maxPriorityCapWei,
+      minNetProfitWei: sizing.minNetProfitWei,
+      nativePriceUsdWad,
+    });
+    return {
+      status: "SIZED",
+      kind: p.kind,
+      executable: p.executable,
+      reason: p.reason,
+      lender: p.flashSource ?? null,
+      flashFeeBps: p.flashFeeBps ?? null,
+      repayAssets: p.optimalRepayAssets,
+      seizedAssets: p.seizedCollateralAssets ?? 0n,
+      expectedNetProfitWei: p.netProfitWei ?? 0n,
+      priorityBidWei: p.priorityFeeWei,
+      naiveFullRepayNetWei: p.naive?.netProfitWei ?? null,
+      improvementWei: p.improvementWei ?? null,
+      gasUnits,
+      sourcesEvaluated: p.sourcesEvaluated,
+    };
+  } catch (e) {
+    return { status: "SIZING_ERROR", executable: false, reason: e?.code || "SIZING_FAILED", detail: String(e?.message ?? e).slice(0, 120) };
+  }
+}
+
+/**
+ * Advance the durable borrower index to the canonical head for the given markets and return each market's indexed
+ * borrowers. A corrupt, symlinked or wrong-chain index file (or a wrong-chain RPC) is refused untouched and yields no
+ * indexed borrowers; a market whose chunk read failed keeps its persisted borrowers and does not affect the others.
+ */
+export async function advanceMorphoBorrowerIndex({ cfg, rpc, headNumber, marketIds, cycle = 1 }) {
+  const ic = cfg.index;
+  const byMarket = new Map();
+  const report = { enabled: true, status: "OK", error: null, headBlock: headNumber, pruneRan: false, markets: {} };
+  const markets = [];
+  for (const id of marketIds) {
+    const startBlock = ic.marketStartBlocks.get(id) ?? ic.startBlock;
+    if (startBlock === null || startBlock === undefined) report.markets[id] = { status: "NO_START_BLOCK" };
+    else markets.push({ marketId: id, startBlock });
+  }
+  if (markets.length === 0) {
+    report.status = "NO_MARKETS";
+    return { byMarket, report };
+  }
+  report.pruneRan = ic.pruneEveryCycles > 0 && cycle % ic.pruneEveryCycles === 0;
+  try {
+    const run = await runBorrowerIndexer({
+      rpc, file: ic.path, chainId: cfg.chainId, morpho: cfg.morpho, markets, headBlock: headNumber, verifyChainId: true,
+      pruneZeroBorrowShares: report.pruneRan, maxChunksPerMarket: ic.maxChunksPerMarket, maxBorrowersPerMarket: ic.maxBorrowersPerMarket,
+    });
+    for (const { marketId } of markets) {
+      const r = run.markets[marketId];
+      report.markets[marketId] = {
+        status: r.status, error: r.error, lastIndexedBlock: r.lastIndexedBlock, complete: r.complete, borrowers: r.borrowers,
+        newBorrowers: r.newBorrowers, pruned: r.pruned, pruneError: r.pruneError,
+      };
+      byMarket.set(marketId, borrowersForMarket(run.index, marketId));
+    }
+    if (Object.values(report.markets).some((m) => m.status !== "OK" && m.status !== "NO_START_BLOCK")) report.status = "DEGRADED";
+  } catch (e) {
+    const code = e?.code || "INDEX_FAILED";
+    report.status = /^INDEX_|^RPC_WRONG_CHAIN$/.test(code) ? "REFUSED" : "ERROR";
+    report.error = `${code}: ${String(e?.message ?? e).slice(0, 120)}`;
+    byMarket.clear();
+  }
+  return { byMarket, report };
 }
 
 /** Optional: borrowers that opened or grew a loan in the last N blocks, from Borrow logs (bounded inclusive window). */
@@ -573,7 +825,7 @@ async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumbe
 }
 
 /** Read market, position, opt-in and PreLiquidation params for every target in two pinned-block multicalls. */
-export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, staticCache = null }) {
+export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, staticCache = null, cycle = 1, morphoState = null }) {
   let targets = inputTargets;
   const [head, gasPriceWei] = await Promise.all([getHead(rpc), getGasPriceWei(rpc)]);
   const lag = BigInt(Math.floor(nowMs / 1000)) - head.timestampS;
@@ -582,13 +834,38 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
   const blockTag = toQuantity(head.number);
   const gasCostUsdMicro = (cfg.gasUnits * gasPriceWei * cfg.nativePriceUsdWad) / (WAD * 10n ** 12n);
 
+  // Canonical (lower-case) market:borrower keys; operator-listed targets are always scanned and always first.
+  const keyOf = (marketId, borrower) => `${String(marketId).toLowerCase()}:${String(borrower).toLowerCase()}`;
+  const staticKeys = new Set(targets.map((t) => keyOf(t.marketId, t.borrower)));
+  const known = new Set(staticKeys);
+  const templates = new Map();
+  for (const t of targets) if (!templates.has(t.marketId)) templates.set(t.marketId, t);
+  const extraOf = (marketId, borrower, tmpl) => ({
+    marketId, borrower, preLiquidation: tmpl.preLiquidation, loanPriceUsdWad: tmpl.loanPriceUsdWad, ...(tmpl.exitCpmm ? { exitCpmm: tmpl.exitCpmm } : {}),
+  });
+
+  // W67-MAX durable borrower index (optional): advance to the canonical head, then merge its borrowers.
+  let morphoIndex = null;
+  if (cfg.index) {
+    const { byMarket: indexed, report } = await advanceMorphoBorrowerIndex({ cfg, rpc, headNumber: head.number, marketIds: [...templates.keys()], cycle });
+    morphoIndex = report;
+    const extra = [];
+    for (const [marketId, borrowers] of indexed) {
+      for (const borrower of borrowers) {
+        const k = keyOf(marketId, borrower);
+        if (known.has(k)) continue;
+        known.add(k);
+        extra.push(extraOf(marketId, borrower.toLowerCase(), templates.get(marketId)));
+      }
+    }
+    targets = [...targets, ...extra];
+  }
+
   const discoveryErrors = [];
   if (cfg.discoveryBlocks > 0) {
     // Borrow-log discovery (on by default, bounded): borrowers of markets we already know a PreLiquidation contract for.
     // Isolated per market so an eth_getLogs failure or provider range cap never drops evaluation of known targets.
-    const known = new Set(targets.map((t) => `${t.marketId}:${t.borrower}`));
-    const byMarket = new Map();
-    for (const t of targets) if (!byMarket.has(t.marketId)) byMarket.set(t.marketId, t);
+    const byMarket = templates;
     const extra = [];
     for (const [marketId, tmpl] of byMarket) {
       try {
@@ -600,14 +877,31 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
           maxBlocks: cfg.discoveryBlocks,
         });
         for (const borrower of found) {
-          if (!known.has(`${marketId}:${borrower}`)) extra.push({ marketId, borrower, preLiquidation: tmpl.preLiquidation, loanPriceUsdWad: tmpl.loanPriceUsdWad });
+          const k = keyOf(marketId, borrower);
+          if (known.has(k)) continue;
+          known.add(k);
+          extra.push(extraOf(marketId, borrower, tmpl));
         }
       } catch (e) {
         discoveryErrors.push({ marketId, code: e?.code || "DISCOVERY_FAILED", detail: String(e?.message ?? e).slice(0, 120) });
       }
     }
-    targets = [...targets, ...extra].slice(0, 2000);
+    targets = [...targets, ...extra];
   }
+
+  // W67-MAX tier cadence: a non-static borrower whose last tier was WARM / COLD is re-checked every Nth cycle only;
+  // HOT, never-seen and operator-listed borrowers are checked every tick.
+  let tierDeferred = 0;
+  const tierMemory = morphoState?.tierMemory ?? null;
+  if (tierMemory && cfg.tiering) {
+    targets = targets.filter((t) => {
+      const k = keyOf(t.marketId, t.borrower);
+      if (staticKeys.has(k) || tierDue(tierMemory.get(k), cycle, cfg.tiering.cadence)) return true;
+      tierDeferred++;
+      return false;
+    });
+  }
+  targets = targets.slice(0, 2000);
 
   let staticCacheHits = 0;
   let staticCacheMisses = 0;
@@ -713,13 +1007,13 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
     const info = marketInfo.get(t.marketId);
     const k = s2Index.get(t.marketId);
     if (!pos.ok || !auth.ok || !preVal || !info || !k || !r2[k.rateIdx].ok || !r2[k.priceIdx].ok) {
-      skipped.push({ borrower: t.borrower, reason: "READ_FAILED" });
+      skipped.push({ marketId: t.marketId, borrower: t.borrower, reason: "READ_FAILED" });
       return;
     }
     let decimals = cachedLoanDec.get(t.marketId);
     if (decimals === undefined) {
       if (k.decIdx < 0 || !r2[k.decIdx].ok) {
-        skipped.push({ borrower: t.borrower, reason: "READ_FAILED" });
+        skipped.push({ marketId: t.marketId, borrower: t.borrower, reason: "READ_FAILED" });
         return;
       }
       decimals = Number(r2[k.decIdx].value[0]);
@@ -733,7 +1027,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
     const rate = r2[k.rateIdx].value[0];
     const price = r2[k.priceIdx].value[0];
     if (totalSupplyAssets <= 0n || borrowShares <= 0n || collateral <= 0n || price <= 0n || rate <= 0n) {
-      skipped.push({ borrower: t.borrower, reason: "NO_ACTIVE_POSITION" });
+      skipped.push({ marketId: t.marketId, borrower: t.borrower, reason: "NO_ACTIVE_POSITION" });
       return;
     }
     positions.push({
@@ -765,9 +1059,19 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
       gasCostUsdMicro,
       optedIn: auth.value[0],
       timestampMs: recvMs,
+      collateralAssets: collateral,
+      ...(t.exitCpmm ? { exitCpmm: t.exitCpmm } : {}),
     });
   });
-  return { positions, meta: { block: head.number, markets: markets.length, skipped: skipped.length, staticCacheHits, staticCacheMisses, discoveryErrors } };
+  return {
+    positions,
+    skippedRows: skipped,
+    gasPriceWei,
+    meta: {
+      block: head.number, markets: markets.length, skipped: skipped.length, staticCacheHits, staticCacheMisses, discoveryErrors,
+      ...(morphoIndex ? { morphoIndex } : {}), ...(tierMemory ? { tierDeferred } : {}),
+    },
+  };
 }
 
 /** Deterministic offline fixtures covering READY, WATCH (IRM-accelerated), hard-breach and not-opted-in. */
@@ -813,12 +1117,79 @@ export function sampleMorphoPositions(nowMs) {
   ];
 }
 
-export async function scanMorpho({ cfg, rpc = null, nowMs, sample = false, readFile = readJsonFile, staticCache = null }) {
+/** Per-runner Morpho state kept across cycles (tier memory for the WARM / COLD cadence). */
+export function createMorphoScanState() {
+  return { tierMemory: new Map() };
+}
+
+/**
+ * W67-MAX post-evaluation: preLltv delta + tier on every evaluated result, multi-lender flash sizing on READY and
+ * standard-liquidation candidates, sizing applied to the plan (a sized-unprofitable READY plan is vetoed; an
+ * executable one carries the sized seizedAssets), and executable sized plans ordered by descending exact net.
+ */
+function enrichMorphoScan({ cfg, positions, results, skippedRows = [], gasPriceWei = null, morphoState = null }) {
+  const tiering = cfg.tiering ?? morphoTieringConfigFromEnv({});
+  const mem = morphoState?.tierMemory ?? null;
+  const keyOf = (m, b) => `${String(m).toLowerCase()}:${String(b).toLowerCase()}`;
+  const tiers = { HOT: 0, WARM: 0, COLD: 0 };
+  results.forEach((r, i) => {
+    const p = positions[i];
+    if (typeof r.ltvNowWad !== "bigint") return;
+    r.preLltvDelta = preLltvDelta(r, tiering);
+    tiers[r.preLltvDelta.tier] += 1;
+    if (mem) mem.set(keyOf(r.marketId, r.borrower), r.preLltvDelta.tier);
+    if (cfg.sizing) {
+      const s = sizeMorphoCandidate(p, r, cfg.sizing, { nativePriceUsdWad: cfg.nativePriceUsdWad, baseFeePerGasWei: gasPriceWei, gasUnits: cfg.gasUnits });
+      if (s) r.flashSizing = s;
+    }
+  });
+  if (mem) {
+    for (const s of skippedRows) {
+      if (!s.marketId) continue;
+      if (s.reason === "NO_ACTIVE_POSITION") mem.set(keyOf(s.marketId, s.borrower), TIER_COLD);
+      else mem.delete(keyOf(s.marketId, s.borrower));
+    }
+    if (mem.size > 200_000) mem.clear(); // bounded: an unknown tier simply scans every tick
+  }
+  const plans = results.filter((r) => r.level !== null).map((r) => {
+    const plan = planPreLiquidation(r, cfg.optimizer);
+    if (r.preLltvDelta) plan.preLltvDelta = r.preLltvDelta;
+    if (r.flashSizing) {
+      plan.flashSizing = r.flashSizing;
+      if (r.executable && r.flashSizing.status === "SIZED") {
+        if (r.flashSizing.executable && r.flashSizing.seizedAssets > 0n) {
+          plan.calldata = ABI.preLiquidate.data([r.borrower, r.flashSizing.seizedAssets, 0n, "0x"]);
+          plan.expectedNetProfitWei = r.flashSizing.expectedNetProfitWei;
+          plan.priorityBidWei = r.flashSizing.priorityBidWei;
+        } else {
+          plan.wouldExecute = false;
+          plan.calldata = null;
+          plan.sizingVeto = r.flashSizing.reason ?? "NOT_EXECUTABLE";
+        }
+      }
+    }
+    return plan;
+  });
+  const rankBy = cfg.sizing?.rankBy ?? RANK_BY_NET;
+  const sized = plans.filter((p) => p.flashSizing?.executable === true).sort((a, b) => compareMorphoPriority(a, b, rankBy));
+  const ordered = [...sized, ...plans.filter((p) => p.flashSizing?.executable !== true)];
+  const ranking = results
+    .filter((r) => r.preLltvDelta)
+    .sort((a, b) => compareMorphoPriority(a, b, rankBy))
+    .map((r) => ({
+      opportunityId: r.opportunityId, tier: r.preLltvDelta.tier, oracleDropToPreLltvBps: r.preLltvDelta.oracleDropToPreLltvBps,
+      action: r.action, expectedNetProfitWei: r.flashSizing?.executable ? r.flashSizing.expectedNetProfitWei : null,
+    }));
+  return { plans: ordered, ranking, tiers, sizedExecutable: sized.length };
+}
+
+export async function scanMorpho({ cfg, rpc = null, nowMs, sample = false, readFile = readJsonFile, staticCache = null, cycle = 1, morphoState = null }) {
   const base = { scanner: "morpho", results: [], plans: [], summary: {} };
   if (!cfg.enabled) return { ...base, status: "DISABLED" };
   try {
     let positions;
     let meta = {};
+    let collected = {};
     if (sample) {
       positions = sampleMorphoPositions(nowMs);
       meta = { sample: true };
@@ -830,7 +1201,8 @@ export async function scanMorpho({ cfg, rpc = null, nowMs, sample = false, readF
       if (!cfg.nativePriceUsdWad) missing.push("nativePriceUsd");
       if (missing.length || !rpc) return { ...base, status: "UNCONFIGURED", summary: { missing } };
       const targets = parseTargets(readFile("MORPHO_TARGETS_FILE", cfg.targetsFile));
-      ({ positions, meta } = await collectMorpho({ cfg, rpc, nowMs, targets, staticCache }));
+      collected = await collectMorpho({ cfg, rpc, nowMs, targets, staticCache, cycle, morphoState });
+      ({ positions, meta } = collected);
     }
     const results = positions.map((p) => {
       try {
@@ -840,11 +1212,16 @@ export async function scanMorpho({ cfg, rpc = null, nowMs, sample = false, readF
         return { vertical: VERTICAL, opportunityId: String(p?.opportunityId ?? "unknown"), action: ACTION_SKIP, level: null, executable: false, skipReason: `INVALID_POSITION:${e?.code || "ERROR"}` };
       }
     });
-    const plans = results.filter((r) => r.level !== null).map((r) => planPreLiquidation(r, cfg.optimizer));
+    const { plans, ranking, tiers, sizedExecutable } = enrichMorphoScan({
+      cfg, positions, results, skippedRows: collected.skippedRows, gasPriceWei: collected.gasPriceWei ?? null, morphoState,
+    });
     const ready = results.filter((r) => r.executable).length;
     const watch = results.filter((r) => r.action === ACTION_WATCH).length;
     const standardLiquidation = results.filter((r) => r.action === ACTION_STANDARD_LIQUIDATION).length;
-    return { ...base, status: "OK", results, plans, summary: { ...meta, evaluated: results.length, ready, watch, standardLiquidation } };
+    return {
+      ...base, status: "OK", results, plans, ranking,
+      summary: { ...meta, evaluated: results.length, ready, watch, standardLiquidation, tiers, sizedExecutable },
+    };
   } catch (e) {
     return { ...base, status: "ERROR", error: e?.code || "SCAN_FAILED", summary: { detail: String(e?.message ?? e).slice(0, 200) } };
   }
