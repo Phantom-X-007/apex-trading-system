@@ -520,7 +520,14 @@ const fs = require("fs"), path = require("path");
 const d = process.env.APEX_FLEET_STATE_DIR;
 fs.mkdirSync(d, { recursive: true });
 const st = path.join(d, "keeper_status.json");
-const beat = () => fs.writeFileSync(st, JSON.stringify(Object.assign({ heartbeat_ms: Date.now() }, ${JSON.stringify(payload)})));
+// Atomic (temp + rename), as every production bot writes its status. A plain writeFileSync truncates first, and the supervisor's
+// 25 ms tick then read an empty file now and then: "no reading", so disarmed_garbage flapped back to HEALTHY (CI, 2026-12-06).
+const beat = () => {
+  try {
+    fs.writeFileSync(st + ".tmp", JSON.stringify(Object.assign({ heartbeat_ms: Date.now() }, ${JSON.stringify(payload)})));
+    fs.renameSync(st + ".tmp", st);
+  } catch {}                                          // Windows: a rename over a file the supervisor is reading; the next beat lands
+};
 beat();
 setInterval(() => { beat(); if (fs.existsSync(path.join(d, "HALT"))) process.exit(3); }, 30);
 `;

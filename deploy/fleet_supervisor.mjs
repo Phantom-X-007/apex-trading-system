@@ -1013,6 +1013,9 @@ export const DEFAULTS = Object.freeze({
   stableRunMs: 60_000,
   heartbeatStaleMs: 120_000,
   heartbeatGraceMs: 60_000,
+  // 0 = strict (the default): an ARMED bot with no fresh gas reading is halted at once, before its first spawn too.
+  // An owner sets it in --config (with allowLive) so an armed bot may start and publish its first reading: awaitingFirstGasReading().
+  gasTelemetryGraceMs: 0,
   drainDeadlineMs: DEFAULT_DRAIN_DEADLINE_MS,
   diskMinFreeBytes: DEFAULT_DISK_FREE_MIN_BYTES,
   diskCheckIntervalMs: 60_000,
@@ -1035,6 +1038,7 @@ const LIMITS = Object.freeze({
   stableRunMs: [100, 3_600_000],
   heartbeatStaleMs: [100, 3_600_000],
   heartbeatGraceMs: [0, 3_600_000],
+  gasTelemetryGraceMs: [0, 600_000],
   drainDeadlineMs: [50, 1_860_000],
   diskMinFreeBytes: [0, 1_099_511_627_776],
   diskCheckIntervalMs: [10, 3_600_000],
@@ -2002,6 +2006,7 @@ class BotRuntime {
     this.pid = null;
     this.gen = 0;
     this.handledGen = 0;
+    this.gasGraceGen = 0; // the spawn generation whose first-gas-reading grace was already logged
     this.startedMs = null;
     this.nextStartMs = 0;
     this.backoffMs = 0;
@@ -3682,14 +3687,37 @@ export class FleetSupervisor {
     return null;
   }
 
+  /**
+   * Opt-in first-reading grace (tunables.gasTelemetryGraceMs > 0; the default 0 keeps the strict behaviour). An armed bot's
+   * own status file is the only producer of its gas reading, so on a first arm, or a restart more than
+   * GAS_OBSERVATION_MAX_AGE_MS after its last reading, strict mode writes its HALT before it has ever run, and again each time
+   * the owner deletes that HALT. With the grace, "no fresh reading" (MISSING / STALE only; never an invalid value or a balance
+   * under the floor) does not halt a bot that is not running, nor one inside its first gasTelemetryGraceMs after a spawn. Past
+   * that it fails closed exactly as before. The breach stays visible in status and /health for as long as there is no reading.
+   */
+  awaitingFirstGasReading(bot, result, now) {
+    const graceMs = this.t.gasTelemetryGraceMs ?? 0;
+    if (!(graceMs > 0) || bot.liveEffective !== "1") return false;
+    if (result.status !== "MISSING_TELEMETRY_FAIL_CLOSED" && result.status !== "STALE_TELEMETRY_FAIL_CLOSED") return false;
+    if (!bot.alive()) return true;
+    if (bot.state !== "RUNNING" || now - bot.startedMs >= graceMs) return false;
+    if (bot.gasGraceGen !== bot.gen) {
+      bot.gasGraceGen = bot.gen;
+      this.emit("GAS_TELEMETRY_GRACE", { bot: bot.spec.id, status: result.status, grace_ms: graceMs });
+    }
+    return true;
+  }
+
   /** Evaluate native gas floor for one bot; emit alerts and fail closed on real breach when armed or halt-on-breach is enabled. */
   checkGasFloor(bot, now) {
     const prevBreached = bot.gasWatchdog?.breached === true;
     const telemetry = this.readGasTelemetry(bot);
+    // `now` was sampled when this tick began; a reading the bot stamped after that and wrote before the read just above is not
+    // "from the future" (that judged a healthy armed bot INVALID_TELEMETRY and halted it): judge its stamp by a clock read after it.
     const result = evaluateGasFloor(bot.spec, telemetry, {
       liveArmed: bot.liveEffective === "1",
       floors: this.gasFloors,
-      now,
+      now: Math.max(now, this.clock()),
     });
     bot.gasWatchdog = result;
     const nowBreached = result.breached;
@@ -3710,6 +3738,7 @@ export class FleetSupervisor {
       });
     }
     const shouldHalt = nowBreached && (this.gasFloorHaltOnBreach || bot.liveEffective === "1");
+    if (shouldHalt && this.awaitingFirstGasReading(bot, result, now)) return true;
     if (shouldHalt) {
       const drainable = this.shouldDrainOnHalt(bot);
       if (drainable && !this.safeProbe(bot.spec.entriesOffFile).present) {
@@ -3962,7 +3991,8 @@ export class FleetSupervisor {
     child.once("close", () => {
       // stdio fully drained: the scrubbed last lines of a failed run go to the event log
       if (bot.gen === gen && bot.tail.length > 0 && bot.lastExit && (bot.lastExit.code !== 0 || bot.lastExit.signal)) {
-        this.emit("BOT_OUTPUT_TAIL", { bot: bot.spec.id, lines: bot.tail.slice(-3) });
+        // every kept line: the last three of a Node crash are "url: ...", "}" and the version banner, never the cause
+        this.emit("BOT_OUTPUT_TAIL", { bot: bot.spec.id, lines: bot.tail.slice() });
       }
     });
     for (const stream of [child.stdout, child.stderr]) {
@@ -3982,7 +4012,7 @@ export class FleetSupervisor {
 
   pushTail(bot, line) {
     bot.tail.push(scrubSecrets(line).slice(0, 200));
-    if (bot.tail.length > 10) bot.tail.shift();
+    if (bot.tail.length > 24) bot.tail.shift(); // an uncaught Node error prints its cause about 14 lines before the end
     this.dirty = true;
   }
 

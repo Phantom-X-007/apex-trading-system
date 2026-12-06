@@ -33,3 +33,20 @@ Environment=APEX_SOL_KEYPAIR_FILE=/run/credentials/apex-mev-fleet.service/solana
 ```
 
 Keep the source root-owned at mode `0600`. Systemd supplies the file to the fleet service. The fleet's children still share the fleet UID, so this isolates credentials between services. Telegram continues to read its two environment variables from its own mode-`0600` file.
+
+# An armed bot's first gas reading
+
+The supervisor halts an armed bot that has no fresh gas reading (`MISSING_TELEMETRY_FAIL_CLOSED`, or `STALE_TELEMETRY_FAIL_CLOSED` once the reading is over 180 s old). The reading comes from the bot's own status file, so with the default settings an armed bot is halted before its first start. The same happens on any restart more than 180 s after its last reading, and each time its `HALT` is deleted while no reading exists.
+
+To let an armed bot start, the owner sets a grace period in the `--config` file that already carries `allowLive`:
+
+```json
+{"tunables": {"gasTelemetryGraceMs": 60000}, "bots": {"keepers_evm": {"allowLive": true}}}
+```
+
+- `0` is the default and keeps the strict behaviour. The maximum is `600000`.
+- The grace covers only a missing or stale reading. A malformed value or a balance under the floor halts the bot at once, grace or not.
+- A bot that publishes no reading within the grace after a start is halted and stopped. It is not restarted until the owner deletes its `HALT`.
+- Until the first reading arrives the status file and `/health` report the gas floor as breached, and the journal carries one `GAS_TELEMETRY_GRACE` event per start.
+
+The config file must be readable by the fleet account. `/etc/apex` at mode `0700` hides it from `apex-mev`, and the supervisor then exits 2.
