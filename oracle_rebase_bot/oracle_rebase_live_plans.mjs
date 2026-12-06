@@ -85,7 +85,7 @@ export function isBindableAtomicOracleRebaseRoute(route, { executorByChain, nati
 
 /**
  * V3 plans for the evidence gate's accepted entries: [{ scanner, chainId, plan, profitCap }]. Each entry is the plan
- * object the gates decided on, the chain its scan's RPC was VERIFIED to be, and its own L1-fee cap; nothing here is
+ * object the gates decided on, the chain its scan's RPC was VERIFIED to be, and its own profit cap; nothing here is
  * looked up by opportunity id except the owner's route template. Fail closed:
  *   - an entry without a verified chain, or whose id is carried by another entry, is skipped;
  *   - the route must be on the entry's verified chain (never the other way round): ROUTE_CHAIN_MISMATCH;

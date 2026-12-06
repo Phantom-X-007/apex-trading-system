@@ -1053,6 +1053,14 @@ export function parseUrlList(raw) {
 }
 
 /**
+ * Default private-relay bundle window, in blocks (<PREFIX>_BUNDLE_BLOCKS, 1..25). One block: an unlanded bundle keeps
+ * the chain's single in-flight slot until head > maxBlockNumber + 1 (free again 3 heads after the send, not 5), and
+ * the base-fee / L1-fee bounds are carried over one block (x1.125, not x1.42), leaving more room for the bid.
+ * Every window-derived value (targets, maxBlockNumber, journal record, fee bounds, expiry) reads this one number.
+ */
+export const DEFAULT_BUNDLE_BLOCKS = 1;
+
+/**
  * The submission plane of one chain. mode "relays": the signed transaction goes ONLY to private builders
  * (eth_sendBundle per target block head+1..head+bundleBlocks, eth_sendPrivateTransaction with maxBlockNumber,
  * eth_sendPrivateRawTransaction, or a builder's private eth_sendRawTransaction), each request carrying
@@ -1061,7 +1069,7 @@ export function parseUrlList(raw) {
  */
 export function createSubmitter({
   chainId, mode, relays = [], sequencerUrls = [], publicUrls = [], authSigner = null, fetchImpl = globalThis.fetch,
-  timeoutMs = 2_500, bundleBlocks = 3,
+  timeoutMs = 2_500, bundleBlocks = DEFAULT_BUNDLE_BLOCKS,
 }) {
   if (!["relays", "sequencer", "public"].includes(mode)) throw new LiveSignerError("SUBMIT_MODE_INVALID", String(mode).slice(0, 20));
   const seq = (mode === "sequencer" ? sequencerUrls : mode === "public" ? publicUrls : []).map((u) => String(u).trim()).filter(Boolean);
@@ -1072,7 +1080,7 @@ export function createSubmitter({
   if (mode === "relays" && !relays.length) throw new LiveSignerError("NO_PRIVATE_RELAY", `chain ${chainId} has no private relay`);
   if (mode !== "relays" && !seq.length) throw new LiveSignerError("NO_SUBMIT_ENDPOINT", `chain ${chainId} ${mode} mode has no endpoint`);
   if (mode === "relays" && !authSigner) throw new LiveSignerError("NO_RELAY_AUTH", "relays need an X-Flashbots-Signature signer");
-  const blocks = Math.max(1, Math.min(25, Math.floor(Number(bundleBlocks) || 1)));
+  const blocks = Math.max(1, Math.min(25, Math.floor(Number(bundleBlocks) || DEFAULT_BUNDLE_BLOCKS)));
   let id = 1;
 
   async function rpcPost(url, method, params, { sign }) {
@@ -1517,7 +1525,7 @@ export function loadEvmLiveConfig(env, spec) {
   config.priorityBidBps = guard(() => intEnv(env, `${P}_PRIORITY_BID_BPS`, 5_000, { min: 0, max: 9_500 })) ?? 0;
   config.gasBufferBps = guard(() => intEnv(env, `${P}_GAS_BUFFER_BPS`, 12_000, { min: 10_000, max: 20_000 })) ?? 12_000;
   config.profitToleranceBps = guard(() => intEnv(env, `${P}_PROFIT_TOLERANCE_BPS`, 1_000, { min: 0, max: 5_000 })) ?? 1_000;
-  config.bundleBlocks = guard(() => intEnv(env, `${P}_BUNDLE_BLOCKS`, 3, { min: 1, max: 25 })) ?? 3;
+  config.bundleBlocks = guard(() => intEnv(env, `${P}_BUNDLE_BLOCKS`, DEFAULT_BUNDLE_BLOCKS, { min: 1, max: 25 })) ?? DEFAULT_BUNDLE_BLOCKS;
   config.maxPlansPerCycle = guard(() => intEnv(env, `${P}_MAX_PLANS_PER_CYCLE`, 4, { min: 1, max: 32 })) ?? 4;
   config.telemetryRefreshMs = guard(() => intEnv(env, `${P}_GAS_REFRESH_MS`, 10_000, { min: 1_000, max: 25_000 })) ?? 10_000;
   config.dropAfterMs = guard(() => intEnv(env, `${P}_DROP_AFTER_MS`, 120_000, { min: 10_000, max: 3_600_000 })) ?? 120_000;
@@ -2727,7 +2735,8 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       // The base fee can rise at most 12.5% per block (EIP-1559): over the submission window (bundle target blocks, or
       // the next block for a sequencer) it is bounded by windowBaseFee. Profit is judged against that bound plus the
       // bid; maxFeePerGas keeps 2x base-fee inclusion headroom; the per-transaction cost cap uses the worst case.
-      const windowBlocks = c.submitMode === "relays" ? BigInt(ch.submitter.bundleBlocks ?? config.bundleBlocks ?? 3) : 1n;
+      // one window for every bound below AND the journal's maxBlockNumber (the expiry reconcile reads that record)
+      const windowBlocks = c.submitMode === "relays" ? BigInt(ch.submitter.bundleBlocks ?? config.bundleBlocks ?? DEFAULT_BUNDLE_BLOCKS) : 1n;
       let windowBaseFee = baseFee;
       for (let i = 0n; i < windowBlocks; i++) windowBaseFee = (windowBaseFee * 1_125n + 999n) / 1_000n;
       if (c.maxFeeCapsBaseOnly ? windowBaseFee > c.maxFeeWei : windowBaseFee + c.minPriorityFeeWei > c.maxFeeWei) {
@@ -2812,7 +2821,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         chainId: c.chainId, hash: signed.txHash, nonce: Number(nonce), from, to: lc(plan.to), kind: plan.kind, source: plan.source ?? null,
         opportunityId: base.id, mode: c.submitMode, gasLimit: gasLimit.toString(), maxFeePerGas: maxFee.toString(),
         maxPriorityFeePerGas: priority.toString(), headBlock: headNum.toString(),
-        maxBlockNumber: c.submitMode === "relays" ? (headNum + BigInt(ch.submitter.bundleBlocks ?? config.bundleBlocks ?? 3)).toString() : null,
+        maxBlockNumber: c.submitMode === "relays" ? (headNum + windowBlocks).toString() : null,
         expiring: ch.submitter.expiring === true, signedAtMs: now(), state: "SIGNED",
         // W67 KEEPERS-A-2: the gated profit and (when the plan names one) how to measure the reward actually realised
         expectedProfitWei: effectiveProfitWei.toString(), realizedProbe: realizedProbe ?? null,

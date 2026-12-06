@@ -64,7 +64,6 @@ import {
   applyL2DataFeeToOracleRebasePlan,
   attachVerifiedOracleLagEvidence,
   buildOracleLagEvidence,
-  isL2RollupChain,
   lintOracleRebaseV3Route,
 } from "./oracle_lag_evidence.mjs";
 import {
@@ -564,13 +563,13 @@ export async function runCycle(ctx) {
     }
   }
 
-  // W68: Chainlink-vs-Pyth oracle-lag evidence + KEEPERS-B-11 L2 L1-data-fee accounting (only when evidence inputs
-  // are supplied; absent, the cycle is unchanged). Any failed verification removes the opportunity before the signer.
+  // W68: Chainlink-vs-Pyth oracle-lag evidence + L2 execution-gas accounting (only when evidence inputs are supplied;
+  // absent, the cycle is unchanged). Any failed verification removes the opportunity before the signer.
   let evidenceGate = null;
   const gateRefused = (error) => ({ schema: ORACLE_EVIDENCE_WIRING_SCHEMA, error, accepted: [], acceptedIds: new Set(), profitCapsWei: new Map(), evaluations: [] });
   // An armed session ALWAYS runs this gate. With no evidence source (the CLI wires none) it runs on empty evidence, so a
-  // plan on a rollup or an unknown chain is vetoed (L2_L1_DATA_FEE_UNACCOUNTED / PLAN_CHAIN_UNKNOWN) instead of reaching
-  // the signer with the L1 data fee missing from its net-profit check.
+  // plan on an unverified or unknown chain is vetoed (PLAN_CHAIN_UNVERIFIED / PLAN_CHAIN_UNKNOWN) before the signer. The
+  // rollup L1 data fee is NOT charged here: the signer reads it for the exact transaction and charges it once (W70).
   if (oracleEvidence || live) {
     if (evidenceError) {
       evidenceGate = gateRefused(evidenceError);
@@ -588,7 +587,7 @@ export async function runCycle(ctx) {
   if (live) {
     try {
       // Only the evidence gate's own accepted entries ({ scanner, chainId, plan, profitCap }) reach the signer session:
-      // each carries the plan object it was decided on, its verified chain and its L1-fee cap.
+      // each carries the plan object it was decided on, its verified chain and its profit cap.
       liveExecution = await live.execute({ accepted: evidenceGate ? evidenceGate.accepted : [] });
     } catch (e) {
       liveExecution = { error: errText(e), planned: 0, broadcast: 0, results: [] };
@@ -794,8 +793,10 @@ export function conservativeL2AccountingPlan(plan) {
  *     `l2.chainId` that is not a strict positive integer (L2_CHAIN_INVALID) or differs (L2_CHAIN_MISMATCH) vetoes.
  *   - `oracle`: every ORACLE_LAG_PRESTAGE_PLAN must have verified Chainlink-vs-Pyth evidence (`planVerdicts` from
  *     attachOracleEvidenceToScans, keyed by plan object) or it is vetoed.
- *   - `l2`: applyL2DataFeeToOracleRebasePlan (requireL1FeeOnL2 forced on) over conservative costs. A plan on any chain
- *     outside KNOWN_L1_CHAIN_IDS without it is vetoed (L2_L1_DATA_FEE_UNACCOUNTED).
+ *   - `l2`: applyL2DataFeeToOracleRebasePlan over conservative costs and L2 execution gas only. The rollup L1 data fee
+ *     is never charged here (an `l2.l1DataFeeWei` is ignored) and a rollup plan without `l2` is not vetoed for it: the
+ *     signer reads the fee for the exact transaction it signs and charges it in every money check (keepers_evm/
+ *     evm_live_signer.mjs l1FeeModelOf / readOpStackFee; a chain off its table is refused NO_L1_FEE_SOURCE). W70.
  * `acceptedIds` / `profitCapsWei` in the result are status views of `accepted`; nothing on the signer path reads them.
  */
 export function applyOracleRebaseEvidenceGates({ candidates = [], scans = [], evidence = {}, planVerdicts = null } = {}) {
@@ -860,28 +861,25 @@ export function applyOracleRebaseEvidenceGates({ candidates = [], scans = [], ev
       }
       let acct;
       try {
-        acct = applyL2DataFeeToOracleRebasePlan(costed, { ...entry.l2, chainId, requireL1FeeOnL2: true });
+        acct = applyL2DataFeeToOracleRebasePlan(costed, { ...entry.l2, chainId, l1DataFeeWei: 0n, requireL1FeeOnL2: false });
       } catch (err) {
         veto(String(err?.code || "L2_ACCOUNTING_ERROR"), { chainId, detail: errText(err).slice(0, 160) });
         continue;
       }
       l2Summary = {
-        chainId: acct.chainId, isL2Rollup: acct.isL2Rollup, l1DataFeeWei: acct.l1DataFeeWei,
+        chainId: acct.chainId, isL2Rollup: acct.isL2Rollup, l1DataFeeChargedBy: "SIGNER",
         totalGasCostWei: acct.totalGasCostWei, netProfitUsdMicro: acct.netProfitUsdMicro,
       };
       if (!acct.accepted) {
         veto(acct.reason, { chainId, l2: l2Summary });
         continue;
       }
-      const capWei = ((acct.grossProfitUsdMicro - acct.nonGasCostsUsdMicro) * 10n ** 18n) / entry.l2.nativeUsdMicro - acct.l1DataFeeWei;
+      const capWei = ((acct.grossProfitUsdMicro - acct.nonGasCostsUsdMicro) * 10n ** 18n) / entry.l2.nativeUsdMicro;
       if (capWei <= 0n) {
-        veto("L1_DATA_FEE_UNPROFITABLE", { chainId, l2: l2Summary });
+        veto("PROFIT_CAP_NOT_POSITIVE", { chainId, l2: l2Summary });
         continue;
       }
-      profitCap = { capWei, l1DataFeeWei: acct.l1DataFeeWei, chainId };
-    } else if (isL2RollupChain(chainId)) {
-      veto("L2_L1_DATA_FEE_UNACCOUNTED", { chainId });
-      continue;
+      profitCap = { capWei, chainId };
     }
     accepted.push({ scanner: cand.scanner ?? null, chainId, plan, profitCap });
     evaluations.push({ ...ev, chainId, status: "PASSED", ...(oracleSummary ? { oracle: oracleSummary } : {}), ...(l2Summary ? { l2: l2Summary } : {}) });
@@ -965,26 +963,17 @@ export function lintAcceptedOracleRebaseRoutes({ accepted = [], routes = new Map
 }
 
 /**
- * Cap each built plan's judged profit at its OWN L1-fee-aware figure (`bp.profitCap`, carried from the evidence gate
- * entry the plan was built from; never overstated) and (P0-1) make the signer's live V3 profit conversion net of the
- * L1 data fee: a probe at or below the fee converts to 0 wei and the signer refuses (UNPROFITABLE: NET_BELOW_MIN).
+ * Cap each built plan's judged profit at its OWN figure (`bp.profitCap`, carried from the evidence gate entry the plan
+ * was built from; never raised). Gross of the rollup L1 data fee on purpose (W70): the signer subtracts the fee it
+ * reads for the exact transaction from this figure and from the live V3 probe, so subtracting it here too charged it
+ * twice and refused plans that were profitable after one charge.
  */
 export function applyOracleRebaseProfitCaps(builtPlans) {
   return (Array.isArray(builtPlans) ? builtPlans : []).map((bp) => {
-    const entry = bp?.profitCap;
-    const cap = entry?.capWei;
+    const cap = bp?.profitCap?.capWei;
     if (typeof cap !== "bigint") return bp;
-    const l1Fee = typeof entry.l1DataFeeWei === "bigint" ? entry.l1DataFeeWei : 0n;
     const prior = typeof bp.expectedProfitWei === "bigint" ? bp.expectedProfitWei : null;
-    const out = { ...bp, expectedProfitWei: prior !== null && prior < cap ? prior : cap };
-    if (bp.v3 && l1Fee > 0n && typeof bp.v3.profitToWei === "function") {
-      const orig = bp.v3.profitToWei;
-      out.v3 = { ...bp.v3, profitToWei: (raw) => {
-        const w = orig(raw);
-        return typeof w === "bigint" ? (w > l1Fee ? w - l1Fee : 0n) : null;
-      } };
-    }
-    return out;
+    return { ...bp, expectedProfitWei: prior !== null && prior < cap ? prior : cap };
   });
 }
 
@@ -1503,6 +1492,21 @@ export function withoutHeadWitnesses(stream) {
   });
 }
 
+/**
+ * Why an armed run has no head-liveness witness, or null when it has one: the Pyth Hermes stream needs
+ * ORACLE_LAG_WS_PROTOCOL=pyth_hermes, ORACLE_LAG_WS_URL and at least one price id.
+ */
+export function armedHeadWitnessGap(oracleLag = {}) {
+  if (oracleLag.wsProtocol !== "pyth_hermes") {
+    return `armed run needs the Pyth Hermes head witness: ORACLE_LAG_WS_PROTOCOL=pyth_hermes (got ${String(oracleLag.wsProtocol || "unset").slice(0, 32)})`;
+  }
+  if (!oracleLag.wsUrl) return "armed run needs the Pyth Hermes head witness: ORACLE_LAG_WS_URL is empty";
+  if (Object.keys(oracleLag.wsPriceIds ?? {}).length === 0) {
+    return "armed run needs the Pyth Hermes head witness: no price id (set ORACLE_LAG_WS_PRICE_SYMBOLS or ORACLE_LAG_WS_PRICE_IDS_JSON)";
+  }
+  return null;
+}
+
 export async function main(argv = process.argv.slice(2), deps = {}) {
   const env = deps.env ?? process.env;
   const now = deps.now ?? (() => Date.now());
@@ -1522,6 +1526,16 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       return 0;
     }
     const cfg = buildConfig(scanEnv, args);
+    // An armed run must be able to prove its heads live: without an injected witness, the Pyth Hermes stream is the
+    // only one (createHeadLiveness), whatever ORACLE_LAG_ENABLED says (rebase and pendle need it too). Refused here,
+    // before the key is read, the signer lock taken or any RPC opened.
+    if (arming.armed && !deps.refStream && typeof deps.headLivenessFor !== "function") {
+      const witnessGap = armedHeadWitnessGap(cfg.oracleLag);
+      if (witnessGap) {
+        say(`refused: LIVE_ARMED_REFUSED: ${witnessGap}`);
+        return 2;
+      }
+    }
     const breaker = createCircuitBreaker({
       stateDir: cfg.stateDir,
       ...cfg.breaker,
@@ -1538,124 +1552,126 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         return 2;
       }
     }
-    const rpcCache = new Map();
-    const rpcFor = (name, scfg) => {
-      if (deps.rpcFactory) return deps.rpcFactory(name, scfg);
-      if (!scfg.enabled || !scfg.rpcUrls?.length) return null;
-      const key = `${scfg.chainId}|${scfg.rpcUrls.join(",")}`;
-      if (!rpcCache.has(key)) {
-        rpcCache.set(
-          key,
-          makeFailoverRpc(scfg.rpcUrls, {
-            expectChainId: scfg.chainId,
-            fetchImpl: deps.fetchImpl ?? globalThis.fetch,
-            onSwitch: (a, b) => say(`rpc failover ${a} -> ${b}`),
-          }),
-        );
-      }
-      return rpcCache.get(key);
-    };
-
-    say(
-      live
-        ? `LIVE ARMED, signer=${maskAddress(live.signerAddress)}, chains=${live.chains.join(",")}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}`
-        : `DRY RUN ONLY, ORACLE_REBASE_LIVE_ARMED=0, broadcast_capable=${BROADCAST_CAPABLE}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}${args.offlineSample ? ", offline sample" : ""}`,
-    );
-
-    const lastAlerts = new Map();
-    const rateHistory = new Map();
-    const decimalsCache = deps.decimalsCache ?? new Map();
-    let cycle = 0;
-    let last = null;
-    let failed = false;
-    let pendingWsUpdate = false;
+    // Everything after the live session opened runs under this try: a throw anywhere below (a BAD_CONFIG stream, a
+    // cycle setup error) still closes the stream and the live session (signer lock, telemetry timer).
     let refStream = deps.refStream ?? null;
-
-    const runner = createCoalescedRunner(
-      async () => {
-        cycle++;
-        const triggeredByWs = pendingWsUpdate;
-        pendingWsUpdate = false;
-        last = await runCycle({
-          cfg,
-          now,
-          cycle,
-          sample: args.offlineSample,
-          breaker,
-          rpcFor,
-          fetchImpl: deps.fetchImpl ?? globalThis.fetch,
-          lastAlerts,
-          rateHistory,
-          say,
-          refStream,
-          decimalsCache,
-          triggerSource: triggeredByWs ? "ws_ref_stream" : "http_poll",
-          live,
-          oracleEvidence: deps.oracleEvidence ?? null,
-          headLivenessFor: deps.headLivenessFor ?? null,
-        });
-      },
-      {
-        onError: (e) => {
-          failed = true;
-          say(`cycle error: ${errText(e)}`);
-        },
-      },
-    );
-
-    let stop = false;
-    let wakeWait = null;
-    const triggerWake = () => {
-      if (wakeWait) {
-        const fn = wakeWait;
-        wakeWait = null;
-        fn();
-      }
-    };
-    const waitPollOrWake = (ms) => {
-      if (deps.sleep) return deps.sleep(ms);
-      return new Promise((resolve) => {
-        let done = false;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          if (wakeWait === finish) wakeWait = null;
-          resolve();
-        };
-        const timer = setTimeout(finish, ms);
-        wakeWait = finish;
-      });
-    };
-
-    // The reference stream. A Pyth Hermes stream is also the ONLY head-liveness witness (rpc_safety
-    // createHeadLiveness): it is opened in --once too, so a single cycle can prove its heads live.
     let ownedStream = false;
-    const hermes = cfg.oracleLag.wsProtocol === "pyth_hermes";
-    if (!args.offlineSample && !refStream && cfg.oracleLag.wsUrl && (!args.once || hermes)) {
-      refStream = createLiveRefPriceStreamAdapter({
-        url: cfg.oracleLag.wsUrl,
-        protocol: cfg.oracleLag.wsProtocol,
-        priceIdToSymbol: cfg.oracleLag.wsPriceIds,
-        WebSocketImpl: deps.WebSocketImpl ?? globalThis.WebSocket,
-        nowMs: now,
-        maxPublishAgeMs: cfg.oracleLag.maxRefAgeMs ?? 15_000n,
-        env: scanEnv,
-        onPriceUpdate: () => {
-          pendingWsUpdate = true;
-          if (!stop) triggerWake();
-        },
-        onError: ({ endpoint, error }) => say(`ws ref stream warning (${endpoint}): ${error}`),
-      });
-      ownedStream = true;
-      if (refStream.active) {
-        say(`ws ref stream active (${cfg.oracleLag.wsProtocol}); ${args.once ? "once" : `poll fallback=${args.pollMs}ms`}`);
-      }
-    }
+    try {
+      const rpcCache = new Map();
+      const rpcFor = (name, scfg) => {
+        if (deps.rpcFactory) return deps.rpcFactory(name, scfg);
+        if (!scfg.enabled || !scfg.rpcUrls?.length) return null;
+        const key = `${scfg.chainId}|${scfg.rpcUrls.join(",")}`;
+        if (!rpcCache.has(key)) {
+          rpcCache.set(
+            key,
+            makeFailoverRpc(scfg.rpcUrls, {
+              expectChainId: scfg.chainId,
+              fetchImpl: deps.fetchImpl ?? globalThis.fetch,
+              onSwitch: (a, b) => say(`rpc failover ${a} -> ${b}`),
+            }),
+          );
+        }
+        return rpcCache.get(key);
+      };
 
-    if (args.once) {
-      let witnessed = true;
-      try {
+      say(
+        live
+          ? `LIVE ARMED, signer=${maskAddress(live.signerAddress)}, chains=${live.chains.join(",")}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}`
+          : `DRY RUN ONLY, ORACLE_REBASE_LIVE_ARMED=0, broadcast_capable=${BROADCAST_CAPABLE}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}${args.offlineSample ? ", offline sample" : ""}`,
+      );
+
+      const lastAlerts = new Map();
+      const rateHistory = new Map();
+      const decimalsCache = deps.decimalsCache ?? new Map();
+      let cycle = 0;
+      let last = null;
+      let failed = false;
+      let pendingWsUpdate = false;
+
+      const runner = createCoalescedRunner(
+        async () => {
+          cycle++;
+          const triggeredByWs = pendingWsUpdate;
+          pendingWsUpdate = false;
+          last = await runCycle({
+            cfg,
+            now,
+            cycle,
+            sample: args.offlineSample,
+            breaker,
+            rpcFor,
+            fetchImpl: deps.fetchImpl ?? globalThis.fetch,
+            lastAlerts,
+            rateHistory,
+            say,
+            refStream,
+            decimalsCache,
+            triggerSource: triggeredByWs ? "ws_ref_stream" : "http_poll",
+            live,
+            oracleEvidence: deps.oracleEvidence ?? null,
+            headLivenessFor: deps.headLivenessFor ?? null,
+          });
+        },
+        {
+          onError: (e) => {
+            failed = true;
+            say(`cycle error: ${errText(e)}`);
+          },
+        },
+      );
+
+      let stop = false;
+      let wakeWait = null;
+      const triggerWake = () => {
+        if (wakeWait) {
+          const fn = wakeWait;
+          wakeWait = null;
+          fn();
+        }
+      };
+      const waitPollOrWake = (ms) => {
+        if (deps.sleep) return deps.sleep(ms);
+        return new Promise((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            if (wakeWait === finish) wakeWait = null;
+            resolve();
+          };
+          const timer = setTimeout(finish, ms);
+          wakeWait = finish;
+        });
+      };
+
+      // The reference stream. A Pyth Hermes stream is also the ONLY head-liveness witness (rpc_safety
+      // createHeadLiveness): it is opened in --once too, so a single cycle can prove its heads live.
+      const hermes = cfg.oracleLag.wsProtocol === "pyth_hermes";
+      if (!args.offlineSample && !refStream && cfg.oracleLag.wsUrl && (!args.once || hermes)) {
+        refStream = createLiveRefPriceStreamAdapter({
+          url: cfg.oracleLag.wsUrl,
+          protocol: cfg.oracleLag.wsProtocol,
+          priceIdToSymbol: cfg.oracleLag.wsPriceIds,
+          WebSocketImpl: deps.WebSocketImpl ?? globalThis.WebSocket,
+          nowMs: now,
+          maxPublishAgeMs: cfg.oracleLag.maxRefAgeMs ?? 15_000n,
+          env: scanEnv,
+          onPriceUpdate: () => {
+            pendingWsUpdate = true;
+            if (!stop) triggerWake();
+          },
+          onError: ({ endpoint, error }) => say(`ws ref stream warning (${endpoint}): ${error}`),
+        });
+        ownedStream = true;
+        if (refStream.active) {
+          say(`ws ref stream active (${cfg.oracleLag.wsProtocol}); ${args.once ? "once" : `poll fallback=${args.pollMs}ms`}`);
+        }
+      }
+
+      if (args.once) {
+        let witnessed = true;
         // --once with a witness stream: wait (bounded) for a fresh post-connect publish time before the single cycle.
         // None in time -> HEAD_LIVENESS_UNPROVEN: the cycle runs with the witnesses withheld (every scanner refuses and
         // says so in keeper_status.json) and the exit code is the failure code.
@@ -1672,36 +1688,34 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
           }
         }
         await runner.trigger();
+        if (!witnessed || failed || last === null) return 1;
+        return last.halted ? 3 : 0;
+      }
+
+      const onStop = () => {
+        stop = true;
+        triggerWake();
+      };
+      process.once("SIGINT", onStop);
+      process.once("SIGTERM", onStop);
+
+      try {
+        while (!stop) {
+          await runner.trigger();
+          if (deps.maxCycles && cycle >= deps.maxCycles) break;
+          if (stop) break;
+          if (pendingWsUpdate) continue;
+          await waitPollOrWake(args.pollMs);
+        }
       } finally {
-        if (ownedStream && refStream) refStream.close();
-        live?.close();
+        process.removeListener("SIGINT", onStop);
+        process.removeListener("SIGTERM", onStop);
       }
-      if (!witnessed || failed || last === null) return 1;
-      return last.halted ? 3 : 0;
-    }
-
-    const onStop = () => {
-      stop = true;
-      triggerWake();
-    };
-    process.once("SIGINT", onStop);
-    process.once("SIGTERM", onStop);
-
-    try {
-      while (!stop) {
-        await runner.trigger();
-        if (deps.maxCycles && cycle >= deps.maxCycles) break;
-        if (stop) break;
-        if (pendingWsUpdate) continue;
-        await waitPollOrWake(args.pollMs);
-      }
+      return 0;
     } finally {
       if (ownedStream && refStream) refStream.close();
       live?.close();
-      process.removeListener("SIGINT", onStop);
-      process.removeListener("SIGTERM", onStop);
     }
-    return 0;
   } catch (e) {
     say(`refused: ${errText(e)}`);
     return e instanceof SafetyError || (e instanceof LiveSignerError && e.code === "LIVE_ARMED_REFUSED") ? 2 : 1;
