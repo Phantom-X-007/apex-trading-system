@@ -197,6 +197,9 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
       if (expectedProfitWei === null) throw new LiveSignerError("NO_NATIVE_PRICE", "EOA Euler plans need HIDDEN_EDGES_NATIVE_USD to price the expected profit");
       const collaterals = collateralVaultsOf(p);
       if (!collaterals.length) throw new LiveSignerError("PLAN_INVALID", "no collateral legs");
+      // W67 review: the signer only enables / seizes collaterals the route lists, so never build a plan it would refuse
+      const listed = new Set((Array.isArray(route.collaterals) ? route.collaterals : []).map(lc));
+      if (collaterals.some((c) => !listed.has(c))) throw new LiveSignerError("COLLATERAL_NOT_LISTED", "a collateral leg is not in this route's collaterals");
       const minYieldBps = BigInt(route.minYieldBps ?? 9_950);
       if (minYieldBps <= 0n || minYieldBps > 10_000n) throw new LiveSignerError("ROUTES_INVALID", "minYieldBps must be in (0, 10000]");
       const legs = [];
