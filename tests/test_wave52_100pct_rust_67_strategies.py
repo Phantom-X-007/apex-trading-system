@@ -86,7 +86,12 @@ class _DriftedBridge:
         return core_bridge._f8(x)
 
     def pairwise_sum(self, buf: bytes) -> float:
-        base = float(core_bridge._core.pairwise_sum(buf)) if core_bridge._core is not None else 0.0
+        # Without a built apex_core (the CI runner compiles no Rust), use the bit-exact Python twin: a 0.0 stand-in made every
+        # drifted bridge fail the pairwise_sum canary first, so the kernel a test meant to break was never reached.
+        if core_bridge._core is not None:
+            base = float(core_bridge._core.pairwise_sum(buf))
+        else:
+            base = SPA._spa_py_pairwise_sum(np.frombuffer(buf, dtype="<f8").tolist())
         return base + (1.0 if self._break_kernel == "pairwise_sum" else 0.0)
 
     def _speed_route(self, name: str):

@@ -128,6 +128,11 @@ SOAK_SCRIPT = "deploy/soak_all_bots.mjs"
 SOAK_MIN_TESTS = 468        # per-bot `node --test` cases (all must pass)
 SOAK_MIN_NEXTGEN = 37       # Wave 41-C hot-path module checks
 SOAK_MIN_RUNNER_WIRING = 28  # Wave 42-C runner wiring checks
+# Bots whose own suites carry optional, environment-dependent cross-checks that `node --test` reports as skipped, never
+# failed: keepers_evm's ethers cross-checks (W58/W65, skipped when ethers is not installed) and the W62 key-file symlink
+# rules of keepers_evm, sol_jito_bot and sui_mev_bot (skipped where creating a symlink needs privileges). A skip in any
+# other bot, a cancelled test or a todo still fails the soak.
+SOAK_OPTIONAL_SKIP_BOTS = frozenset({"keepers_evm", "sol_jito_bot", "sui_mev_bot"})
 
 AUDIT_EXPECTED_PASS = 7
 
@@ -518,6 +523,23 @@ def step_lane(opt: Options) -> StepResult:
     return StepResult(STEP_LANE, title, PASS if ok else FAIL, time.monotonic() - started, detail)
 
 
+def soak_skips(doc: Mapping[str, Any]) -> Tuple[int, bool]:
+    """(skipped node tests, whether every skip is an allowed optional one) from the soak harness's per-bot `tests` blocks.
+
+    The harness summary counts passes and the total but not skips, so a legitimate optional skip made pass < total. A skip is
+    allowed only in SOAK_OPTIONAL_SKIP_BOTS, and a cancelled or todo test is never allowed."""
+    skipped, allowed = 0, True
+    for bot in doc.get("bots") or []:
+        t = bot.get("tests") if isinstance(bot, Mapping) else None
+        if not isinstance(t, Mapping):
+            continue
+        n = int(t.get("skipped", 0) or 0)
+        skipped += n
+        if (n and bot.get("id") not in SOAK_OPTIONAL_SKIP_BOTS) or int(t.get("cancelled", 0) or 0) or int(t.get("todo", 0) or 0):
+            allowed = False
+    return skipped, allowed
+
+
 def evaluate_soak(doc: Mapping[str, Any]) -> Tuple[bool, Dict[str, Any]]:
     """Pure check of the soak harness JSON against the pinned minimums (exposed for tests)."""
     summary = doc.get("summary") or {}
@@ -526,19 +548,21 @@ def evaluate_soak(doc: Mapping[str, Any]) -> Tuple[bool, Dict[str, Any]]:
     tests_total = int(summary.get("tests_total", 0) or 0)
     tests_pass = int(summary.get("tests_pass", 0) or 0)
     tests_fail = int(summary.get("tests_fail", 0) or 0)
+    tests_skipped, skips_allowed = soak_skips(doc)
     ng_total = int(nextgen.get("checks_total", 0) or 0)
     ng_pass = int(nextgen.get("checks_pass", 0) or 0)
     rw_total = int(runners.get("checks_total", 0) or 0)
     rw_pass = int(runners.get("checks_pass", 0) or 0)
     ok = (
         doc.get("verdict") == "PASS"
-        and tests_fail == 0 and tests_pass == tests_total and tests_total >= SOAK_MIN_TESTS
+        and tests_fail == 0 and tests_pass + tests_skipped == tests_total and skips_allowed and tests_total >= SOAK_MIN_TESTS
         and ng_pass == ng_total and ng_total >= SOAK_MIN_NEXTGEN and bool(nextgen.get("ok"))
         and rw_pass == rw_total and rw_total >= SOAK_MIN_RUNNER_WIRING and bool(runners.get("ok"))
     )
     detail = {
         "verdict": doc.get("verdict"),
         "node_tests": f"{tests_pass}/{tests_total}",
+        "node_tests_skipped": tests_skipped,
         "nextgen_hotpath_checks": f"{ng_pass}/{ng_total}",
         "runner_wiring_checks": f"{rw_pass}/{rw_total}",
         "expected_minimums": f"{SOAK_MIN_TESTS}/{SOAK_MIN_TESTS} + {SOAK_MIN_NEXTGEN}/{SOAK_MIN_NEXTGEN} + "

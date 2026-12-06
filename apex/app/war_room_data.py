@@ -31,6 +31,9 @@ Wave 59 (additive):
     ``minProfitPerHype`` floor and bid-share band), the 14 sleeves (catalog + ``apex.app.kill_status.stage1_runtime``
     halt / arm / gas / signer-lock / pre-send journal state, fail-closed when the runtime cannot load) and a summary.
   * The audit fingerprint also covers the 8 bot folders promoted to live signing in Wave 58 (``STAGE1_LIVE_SIGNING_DIRS``).
+
+W67: the audit fingerprint stats the audit's own file list (``apex.security_audit._repo_file_list`` minus ``is_excluded_path``,
+cached between calls), so an edit anywhere the audit reads (apex/data/, docs/, configs/, rust/, root files) re-runs the audit.
 """
 from __future__ import annotations
 
@@ -43,8 +46,9 @@ import os
 import re
 import sys
 import threading
+import time
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 SCHEMA_VERSION = 1
@@ -796,18 +800,29 @@ def _finalize_go_live_report(raw: Mapping[str, Any], *, source: str) -> Dict[str
 # Profiling (2026-11-30, real repo root) showed 6.5 s of a 7.8 s cold war-room build and ~12 s of a 16.5 s DDQ build are
 # ``apex.security_audit.run_audit`` — a pure function of the repository source text — re-run on the request thread on
 # EVERY TTL expiry (and twice per DDQ build). The result below is memoized per (kind, root) and invalidated by a cheap
-# stat-only fingerprint of exactly the source tree the audit scans, so an unchanged tree never re-pays the AST scan,
+# stat-only fingerprint of exactly the files the audit scans, so an unchanged tree never re-pays the AST scan,
 # while any edit/add/delete/replace of a scanned file forces a fresh audit. Nothing is persisted to disk.
 # Wave 59: the 8 bot folders promoted to live signing in Wave 58 (Lane B since then). Edits there must invalidate the memo.
+# W67: the fingerprint no longer walks its own folder list. It stats the file set the audit itself reads: the audit's
+# ``_repo_file_list`` (``git ls-files``, tracked plus untracked-not-ignored, or its no-git walk; PR #662) minus its
+# ``is_excluded_path``, so edits to apex/data/, docs/, configs/, rust/, research/ or root files invalidate the memo too. An
+# audit module without that listing (before #662) gets the repo-wide walk below, which is a superset of what it scans.
 STAGE1_LIVE_SIGNING_DIRS: Tuple[str, ...] = (
     "sui_mev_bot", "keepers_evm", "evm_hidden_edges_bot", "univ4_fluid_bot",
     "oracle_rebase_bot", "stablecoin_depeg_bot", "sol_jito_bot", "meme_jito_bot",
 )
 _AUDIT_SOURCE_DIRS_DEFAULT: Tuple[str, ...] = ("apex", "scripts", "deploy", "mev_bot", "contracts") + STAGE1_LIVE_SIGNING_DIRS
-_AUDIT_EXCLUDED_DIRS_DEFAULT = frozenset({
-    ".git", ".hg", ".svn", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-    "node_modules", "state", "data", "logs", "reports", "dist", "build", "tests",
+# Fallback walk only (an audit module without its own file list). Generated folders are pruned by name at any depth; the rest by
+# their path from the repo root, never by a bare name met deeper down (apex/data/ is code and is fingerprinted; root data/ is not).
+_AUDIT_GENERATED_DIR_NAMES = frozenset({
+    ".git", ".hg", ".svn", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", "target",
 })
+_AUDIT_ROOT_EXCLUDED: Tuple[str, ...] = ("tests/", "state/", "data/", "logs/", "reports/", "dist/", "build/")
+_AUDIT_LISTER_NAMES: Tuple[str, ...] = ("_repo_file_list", "_list_repo_files")
+# The file list is cached between calls. It is listed again when any folder holding a listed file (or any of their parents) changes
+# mtime (a file or folder was added, removed or renamed in it), when a listed .gitignore changes, when the audit module's listing
+# function changes, or after LISTING_MAX_AGE_S (a backstop for a change no folder mtime shows).
+LISTING_MAX_AGE_S = 60.0
 COLD_BUDGET_ENV = "APEX_APP_COLD_BUDGET_S"
 ALWAYS_BLOCK = -1.0  # explicit ``cold_budget_s`` meaning "wait for the audit, ignore the env var" (authoritative documents)
 _GATE_FN_NAMES: Tuple[str, ...] = (
@@ -834,63 +849,181 @@ class _MemoEntry:
         self.value = value
 
 
+class _Listing:
+    """One cached audit file list: names per folder, the folders' mtime signature, where the list came from and when."""
+    __slots__ = ("ident", "by_dir", "dirs", "gitignores", "source", "sig", "at")
+
+    def __init__(self, ident: Any, files: Sequence[str], source: str) -> None:
+        self.ident = ident
+        self.source = source
+        by_dir: Dict[str, set] = {}
+        dirs = {""}
+        for rel in files:
+            head, _sep, name = rel.rpartition("/")
+            by_dir.setdefault(head, set()).add(name)
+            while head:
+                dirs.add(head)
+                head = head.rpartition("/")[0]
+        self.by_dir: Dict[str, frozenset] = {d: frozenset(n) for d, n in by_dir.items()}
+        self.dirs: Tuple[str, ...] = tuple(sorted(dirs))
+        self.gitignores: Tuple[str, ...] = tuple(sorted({r for r in files if r.rpartition("/")[2] == ".gitignore"} | {".gitignore"}))
+        self.sig: Tuple[Any, ...] = ()
+        self.at = 0.0
+
+
 _MEMO_LOCK = threading.Lock()
 _MEMO: Dict[Tuple[str, str], _MemoEntry] = {}
 _KEY_LOCKS: Dict[Tuple[str, str], threading.Lock] = {}
 _BG_THREADS: Dict[Tuple[str, str], threading.Thread] = {}
+_LISTINGS: Dict[str, _Listing] = {}
 
 
 def clear_audit_memo() -> None:
-    """Drop every memoized audit / go-live gate (tests and explicit operator refresh)."""
+    """Drop every memoized audit / go-live gate and every cached audit file list (tests and explicit operator refresh)."""
     with _MEMO_LOCK:
         _MEMO.clear()
+        _LISTINGS.clear()
+
+
+def _audit_module() -> Any:
+    """``apex.security_audit`` as the app runs it (an injected module in ``sys.modules`` wins); None when it cannot load."""
+    sec = sys.modules.get("apex.security_audit")
+    if sec is None:
+        try:
+            sec = importlib.import_module("apex.security_audit")
+        except Exception:
+            return None
+    return sec
 
 
 def _audit_scan_config() -> Tuple[Tuple[str, ...], frozenset]:
-    """Source dirs / excluded dir names as ``apex.security_audit`` scans them, plus every default dir it does not (yet) list.
+    """Source dirs the static audit names (plus every default dir it does not list) and the generated folder names it never reads.
 
-    The fingerprint is a memo key, so over-inclusion is always safe (a spare re-audit) while under-inclusion would serve a stale
-    audit. The union keeps all 8 Wave 58 live-signing bot folders in scope whether or not the static audit lists them.
+    Reporting only since W67 (``_stage1_audit_coverage``): the fingerprint itself stats the audit's own file list.
     """
     sec = sys.modules.get("apex.security_audit")
     dirs = getattr(sec, "SOURCE_DIRS", None)
-    excl = getattr(sec, "EXCLUDED_DIR_NAMES", None)
+    gen = getattr(sec, "GENERATED_DIR_NAMES", None)
     src = tuple(str(d) for d in dirs) if isinstance(dirs, (tuple, list)) and dirs else ()
     src = src + tuple(d for d in _AUDIT_SOURCE_DIRS_DEFAULT if d not in src)
-    ex = frozenset(str(d).lower() for d in excl) if isinstance(excl, (frozenset, set, tuple, list)) and excl else _AUDIT_EXCLUDED_DIRS_DEFAULT
+    ex = frozenset(str(d).lower() for d in gen) if isinstance(gen, (frozenset, set, tuple, list)) and gen else _AUDIT_GENERATED_DIR_NAMES
     return src, ex
 
 
-def source_tree_fingerprint(root: Union[Path, str]) -> str:
-    """Stat-only (never opens a file) digest of every file the static audit can read: path, size, mtime_ns, ctime_ns."""
-    src_dirs, excluded = _audit_scan_config()
-    base = os.fspath(root)
-    entries: List[Tuple[str, int, int, int]] = []
-    stack: List[str] = [os.path.join(base, d) for d in src_dirs]
-    while stack:
-        cur = stack.pop()
+def _fallback_file_list(root: Path) -> Tuple[List[str], str]:
+    """Repo-wide walk for an audit module that has no file list of its own: a superset of what any such audit scans."""
+    files: List[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/")
+        rel_dir = "" if rel_dir == "." else rel_dir + "/"
+        dirnames[:] = [
+            d for d in dirnames
+            if not d.startswith(".") and d.lower() not in _AUDIT_GENERATED_DIR_NAMES
+            and not (rel_dir + d + "/").lower().startswith(_AUDIT_ROOT_EXCLUDED)
+            and not os.path.lexists(os.path.join(dirpath, d, ".git"))       # a nested checkout is another repo
+        ]
+        files.extend(rel_dir + f for f in filenames)
+    return sorted(files), "directory walk (audit module has no file list)"
+
+
+def _audit_lister() -> Tuple[Any, Callable[[Path], Tuple[List[str], str]]]:
+    """(identity, lister): the audit's own ``_repo_file_list`` minus its ``is_excluded_path``, else the repo-wide fallback walk."""
+    sec = _audit_module()
+    lister = next((f for f in (getattr(sec, n, None) for n in _AUDIT_LISTER_NAMES) if callable(f)), None)
+    excluded = getattr(sec, "is_excluded_path", None)
+    if lister is None or not callable(excluded):
+        return (_fallback_file_list,), _fallback_file_list
+
+    def _list(root: Path) -> Tuple[List[str], str]:
         try:
-            it = os.scandir(cur)
+            files, source = lister(root)
+            files = [str(rel) for rel in files]
+        except Exception:
+            return _fallback_file_list(root)    # never raise on a request thread; the walk is a superset of the audit's list
+        kept: List[str] = []
+        for rel in files:
+            try:
+                if excluded(PurePosixPath(rel)):
+                    continue
+            except Exception:
+                pass  # over-inclusion only costs a spare re-audit
+            kept.append(str(rel))
+        return kept, str(source)
+
+    return (lister, excluded), _list
+
+
+def _listing_signature(base: str, listing: _Listing) -> Tuple[Any, ...]:
+    """mtime of every folder that holds a listed file (and of their parents), plus each listed .gitignore's size and mtime."""
+    sig: List[Any] = []
+    for rel in listing.dirs:
+        try:
+            sig.append(os.stat(os.path.join(base, rel)).st_mtime_ns)
+        except OSError:
+            sig.append(None)
+    for rel in listing.gitignores:
+        try:
+            st = os.stat(os.path.join(base, rel))
+            sig.append((st.st_size, st.st_mtime_ns))
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
+
+
+def _audit_listing(base: str) -> _Listing:
+    """The cached audit file list for ``base``, listed again only when something says it may have changed."""
+    ident, lister = _audit_lister()
+    key = _memo_key("listing", base)[1]
+    with _MEMO_LOCK:
+        cur = _LISTINGS.get(key)
+    if (
+        cur is not None and cur.ident == ident and 0.0 <= time.monotonic() - cur.at <= LISTING_MAX_AGE_S
+        and _listing_signature(base, cur) == cur.sig
+    ):
+        return cur
+    files, source = lister(Path(base))
+    fresh = _Listing(ident, files, source)
+    fresh.sig = _listing_signature(base, fresh)
+    fresh.at = time.monotonic()
+    with _MEMO_LOCK:
+        _LISTINGS[key] = fresh
+    return fresh
+
+
+def source_tree_fingerprint(root: Union[Path, str]) -> str:
+    """Stat-only (never opens a file) digest of every file the static audit reads: path, size, mtime_ns, ctime_ns.
+
+    The file set is the audit's own (``_audit_listing``), cached between calls; each call re-stats it (one ``scandir`` per folder).
+    """
+    base = os.fspath(root)
+    listing = _audit_listing(base)
+    entries: List[Tuple[str, int, int, int]] = []
+    for rel_dir in sorted(listing.by_dir):
+        names = listing.by_dir[rel_dir]
+        try:
+            it = os.scandir(os.path.join(base, rel_dir) if rel_dir else base)
         except OSError:
             continue
         with it:
             for ent in it:
+                if ent.name not in names:
+                    continue
                 try:
                     if ent.is_dir(follow_symlinks=False):
-                        if ent.name.lower() not in excluded:
-                            stack.append(ent.path)
-                    else:
-                        st = ent.stat(follow_symlinks=False)
-                        entries.append((ent.path, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+                        continue
+                    st = ent.stat(follow_symlinks=False)
                 except OSError:
                     continue
+                rel = f"{rel_dir}/{ent.name}" if rel_dir else ent.name
+                entries.append((rel, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
     try:  # gate 1's no-audit fallback also reads the root .gitignore secret guards
         gi = os.stat(os.path.join(base, ".gitignore"))
-        entries.append((".gitignore", gi.st_size, gi.st_mtime_ns, gi.st_ctime_ns))
+        entries.append(("\0.gitignore", gi.st_size, gi.st_mtime_ns, gi.st_ctime_ns))
     except OSError:
         pass
     entries.sort()
     h = hashlib.blake2b(digest_size=20)
+    h.update(f"source={listing.source}\n".encode("utf-8", "surrogatepass"))
     for path, size, mtime_ns, ctime_ns in entries:
         h.update(f"{path}\0{size}\0{mtime_ns}\0{ctime_ns}\n".encode("utf-8", "surrogatepass"))
     h.update(f"n={len(entries)}".encode("ascii"))

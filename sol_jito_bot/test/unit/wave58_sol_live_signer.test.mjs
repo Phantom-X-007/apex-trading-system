@@ -639,7 +639,7 @@ function arbSubmission({ intentKey = "intent-arb-1", minProfit = 50_000n } = {})
   return {
     intentKey,
     layout: "flash_arb",
-    simAddresses: [WSOL_ATA],
+    simAddresses: X.writableAccountsOf(flashArbInstructions()),
     requiredLamports: 30_000n,
     guard: X.flashArbNetBalanceGuard({ payer: PAYER, wsolAta: WSOL_ATA, minProfitLamports: minProfit }),
     buildInstructions: async ({ payer, tipAccount }) => ({
@@ -674,7 +674,7 @@ test("pipeline: fresh blockhash -> sign -> simulate(sigVerify) -> net guard -> d
   assert.ok(methods.indexOf("simulateTransaction") < methods.length, "simulated");
   assert.equal(S.verifySignedV0Transaction(net.calls.sentBundles[0].txs[0]).txSignature, res.txSignature);
   assert.equal(ex.journal.get(res.txSignature).state, "SENT");
-  assert.deepEqual(res.guard, { lamportsDelta: "-45000", wsolDelta: "1025000", feeLamports: "20000", netLamports: "960000" });
+  assert.deepEqual(res.guard, { lamportsDelta: "-45000", wsolDelta: "1025000", feeLamports: "20000", netLamports: "980000" });
   net.land(res.txSignature);
   const rec = await ex.executor.reconcile();
   assert.equal(rec.landed, 1);
@@ -949,8 +949,16 @@ function armedEnv(extra = {}) {
     APEX_SOL_PRIVATE_KEY: JSON.stringify([...seed, ...SIGNER.publicKeyBytes]),
     SOL_RPC_PRIMARY_URL: FAKE_RPC_URL,
     SOL_JITO_BLOCK_ENGINE_REGIONS: "frankfurt",
+    SOL_JITO_KLEND_FLASH_FEE_BPS: "0",
     ...extra,
   };
+}
+
+function orcaExactInData(minOut) {
+  const args = Buffer.alloc(34);
+  args.writeBigUInt64LE(minOut, 8);
+  args[32] = 1;
+  return Buffer.concat([S.anchorDiscriminator("swap"), args]).toString("base64");
 }
 
 function lstWithExecution() {
@@ -961,7 +969,8 @@ function lstWithExecution() {
       flashProvider: "klend",
       borrowLamports: String(sample.borrowSolLamports),
       klend: klendAccounts({ userLiquidity: undefined }),
-      middleInstructions: [orcaSwapIx()],
+      // R-219: the final swap is exact-in (b -> a = WSOL) with an on-chain minimum-out above the profit floor.
+      middleInstructions: [{ ...orcaSwapIx(), data: orcaExactInData(BigInt(sample.borrowSolLamports) + 1_000_000_000n) }],
       addressLookupTableAddresses: [ALT_KEY],
     },
   };

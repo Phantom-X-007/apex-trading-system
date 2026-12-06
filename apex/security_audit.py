@@ -6,9 +6,23 @@ touching live state, key material, environment files, or external networks.
 What "7/7 PASS" covers, and nothing more (W63 E3: the scope is stated here so the
 figure is not read as wider than it is):
 
-1. hardcoded_secrets - every text source under SOURCE_DIRS (apex/, scripts/, deploy/,
-   mev_bot/, contracts/ and the Stage 1 bot folders), minus EXCLUDED_* paths (tests/,
-   state/, data/, keys, .env files): regex rules for key material.
+File set (W66, R-030): `git ls-files` (tracked plus untracked-not-ignored) when --root is a
+git work tree's top level, else a directory walk (which skips nested checkouts, dot-folders and
+package/build folders); the report's file_source says which. The list is read once per run.
+SCAN_EXCLUDED_PATHS lists, by path from the repo root and each with a reason, what is never
+scanned (tests/, state/, the root data/, bot test/build folders); a folder's bare name never
+excludes it elsewhere, so apex/data/ is scanned. Every check with a required file set FAILS
+(<check>.empty_scan) when that set scans 0 files.
+
+1. hardcoded_secrets - every text file of that set, docs and configs included, minus keys and
+   real .env files (checked-in *.example/*.sample/*.template files ARE scanned): format rules
+   (PEM private-key headers, sk-/ghp_/AKIA, bot tokens, values assigned to key variables,
+   privateKey/private_key/secret_key in any case) everywhere; shape-only rules (0x 64-hex,
+   64-byte base58 and byte arrays) under SOURCE_DIRS, in any file that loads or uses a private
+   key (SIGNER_FILE_RE) and in any file that names a key (KEY_NAME_RE, or a file name with
+   key/secret/wallet/mnemonic/seed in it); raw 64-hex and quoted 12/24-word mnemonics only in
+   signer files, with reviewed hash pins counted in REVIEWED_SIGNER_FILE_HEX64. Every snippet
+   has each matched value replaced by <redacted>.
 2. static_v2_external_urls - apex/app/static/v2/ web assets only: no host outside
    ALLOWED_V2_HOSTS.
 3. static_v2_xss - every .html/.htm/.js/.mjs under apex/app/static/ (the unified v2
@@ -16,7 +30,8 @@ figure is not read as wider than it is):
    inline event handlers, javascript: URIs, eval/new Function/document.write, and a
    line-level heuristic for HTML sinks (innerHTML/outerHTML/insertAdjacentHTML) that
    interpolate a raw property read (``${d.x}``, ``+ d.x +`` or ``= d.x``) without
-   esc(). Reviewed-safe sinks are listed in REVIEWED_HTML_SINKS, each with a reason
+   esc(), including a one-line body (`{ el.innerHTML = d.x; }`); a line is a comment only after
+   `//` or inside a `/* */` block. Reviewed-safe sinks are listed in REVIEWED_HTML_SINKS, each with a reason
    and the exact number of sink lines it covers in that file (more or fewer fails).
    It is a heuristic: a sink fed by a local variable or a helper's return value is
    not traced; those helpers are expected to escape their own inputs.
@@ -43,35 +58,40 @@ from __future__ import annotations
 
 import argparse
 import ast
+import bisect
+import contextvars
+import functools
+import itertools
 import json
+import os
 import re
+import subprocess
 import sys
 from dataclasses import asdict, dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 # --------------------------------------------------------------------------- safety exclusions
 # Never inspect runtime state, private keys, environment files, or binary artifacts.
-EXCLUDED_DIR_NAMES = frozenset({
-    ".git",
-    ".hg",
-    ".svn",
-    ".venv",
-    "venv",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    "node_modules",
-    "state",
-    "data",
-    "logs",
-    "reports",
-    "dist",
-    "build",
-    "tests",
+# W66 (R-030): the file set is `git ls-files` (tracked plus untracked-not-ignored), or a directory walk only when git is
+# unavailable (the report says which). Paths are excluded by their position from the repo root, never by a bare folder name
+# met at any depth: apex/data/fees.py is code and is scanned; the root-level data/ folder is not.
+GENERATED_DIR_NAMES = frozenset({
+    # Tool caches and package installs. Used only by the no-git directory walk, where they exist untracked; under git they are
+    # ignored, and a file committed inside one is scanned like any other. The walk also skips every dot-folder and every folder
+    # holding a .git entry (a nested checkout or worktree, e.g. .claude/worktrees/*), which is a different repo.
+    ".git", ".hg", ".svn", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", "target",
 })
+_ROOT_EXCLUDED: Tuple[Tuple[str, str], ...] = (
+    ("tests/", "pytest suites and fixtures plant fake keys on purpose; they are run, not scanned"),
+    ("state/", "runtime state, ledgers and key material: never read"),
+    ("data/", "downloaded market data at the repo root (apex/data/ is code and is scanned)"),
+    ("logs/", "runtime logs"),
+    ("reports/", "generated reports"),
+    ("dist/", "build output"),
+    ("build/", "build output"),
+)
 
 # Standalone Stage 1 bot folders (8 Lane B live-signing + 2 read-only/advisory).
 STAGE1_BOT_DIRS: Tuple[str, ...] = (
@@ -91,6 +111,11 @@ STAGE1_BOT_DIRS: Tuple[str, ...] = (
 # bot folders (never under apex/, scripts/, or deploy/).
 MEV_EXCLUDED_DIR_NAMES = frozenset({"test", "artifacts", "cache", "out"})
 MEV_AND_BOT_ROOT_DIRS = frozenset({"mev_bot", "contracts", *STAGE1_BOT_DIRS})
+# The reviewed allowlist of repo-root-relative path prefixes that are never scanned (each with its reason).
+SCAN_EXCLUDED_PATHS: Tuple[Tuple[str, str], ...] = _ROOT_EXCLUDED + tuple(
+    (f"{bot}/{sub}/", "bot unit tests, fixtures and compiler output (fake keys by design)")
+    for bot in sorted(MEV_AND_BOT_ROOT_DIRS) for sub in sorted(MEV_EXCLUDED_DIR_NAMES)
+)
 
 EXCLUDED_FILE_NAMES = frozenset({
     "viewers.json",
@@ -100,6 +125,8 @@ EXCLUDED_FILE_NAMES = frozenset({
     "testnet.env",
     "package-lock.json",
 })
+
+ENV_TEMPLATE_SUFFIXES: Tuple[str, ...] = (".example", ".sample", ".template")
 
 EXCLUDED_SUFFIXES = frozenset({
     ".lock",
@@ -175,8 +202,13 @@ TEXT_SOURCE_SUFFIXES = frozenset({
     ".txt",
     ".template",
     ".example",
+    ".sample",
     ".webmanifest",
     "",  # e.g. Dockerfile
+})
+# Check 1 reads every text file of the repo-wide set, docs and configs included (W66, R-030).
+SECRET_SCAN_SUFFIXES = TEXT_SOURCE_SUFFIXES | frozenset({
+    ".md", ".rs", ".mq5", ".mqh", ".set", ".service", ".timer", ".caddyfile", ".patch", ".csv", ".jsonl",
 })
 
 V2_WEB_ASSET_SUFFIXES = frozenset({
@@ -195,7 +227,9 @@ ALLOWED_V2_HOSTS = frozenset({"tailscale.com", "hc-ping.com"})
 
 # --------------------------------------------------------------------------- detection rules
 _KEY_VAR_NAMES = (
-    r"(?:[A-Za-z0-9_]+_)?(?:PRIVATE_KEY|SECRET_KEY|RELAY_AUTH_KEY)|"
+    # W66 review: privateKey / private_key / secret-key in any case and any prefix (JSON, YAML, TOML, INI, JS, Python).
+    r"[A-Za-z0-9_]*(?ai:private[_-]?key|secret[_-]?key)|"
+    r"(?:[A-Za-z0-9_]+_)?RELAY_AUTH_KEY|"
     r"APEX_SOL_PRIVATE_KEY|APEX_SUI_PRIVATE_KEY|APEX_EVM_OPERATOR_PRIVATE_KEY|"
     r"APEX_ATOM_SOLVER_KEY|APEX_TELEGRAM_BOT_TOKEN|"
     r"(?:SOL_JITO|MEME_JITO)_(?:JUPITER_API_KEY|SWAP_API_KEY|AUTH_UUID)|"
@@ -241,7 +275,7 @@ SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str], str], ...] = (
     ),
     (
         "sui_private_key",
-        re.compile(r"(?<![A-Za-z0-9])suiprivkey1[0-9a-z]{50,}(?![A-Za-z0-9])", re.IGNORECASE),
+        re.compile(r"(?<![A-Za-z0-9])suiprivkey1[0-9a-z]{50,}(?![A-Za-z0-9])", re.IGNORECASE | re.ASCII),
         "Hardcoded Sui Bech32 private key",
     ),
     (
@@ -310,6 +344,101 @@ SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str], str], ...] = (
 )
 
 _PLACEHOLDER_MARKERS = ("YOUR_", "YOUR-", "REPLACE_ME", "CHANGE_ME", "CHANGEME", "PLACEHOLDER", "EXAMPLE", "DUMMY", "REDACTED", "XXXX")
+
+# W66 (R-030, as corrected by the checker): raw 64-hex is every hash in the repo, so it is a key only in a file that loads or
+# uses a private key. Outside SOURCE_DIRS the shape-only rules run in those files only; the new raw-hex and mnemonic rules run in
+# those files everywhere. Format-specific rules (PEM private-key headers, sk-/ghp_/AKIA, bot tokens, key-variable assignments)
+# run in every scanned file.
+SIGNER_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:Account\.from_key|from_key|privateKeyToAccount|mnemonicToAccount|ethers\.Wallet|new\s+Wallet|"
+    r"Wallet\.fromPhrase|fromMnemonic|from_mnemonic|mnemonicToSeed(?:Sync)?|Keypair\.from_bytes|Keypair\.from_base58_string|"
+    r"fromSecretKey|Ed25519Keypair|Secp256k1Keypair|decodeSuiPrivateKey|SigningKey|eth_account|LocalAccount|nacl\.sign|"
+    r"signTransaction|sign_transaction|signMessage|sign_message|signTypedData|sign_typed_data)(?![A-Za-z0-9_])"
+)
+# W66 review: a file that NAMES a key (its text, or its file name such as keys.py / wallet.yaml) also gets the shape-only rules
+# (0x 64-hex, 64-byte base58, byte arrays), wherever it lives. Each term was measured to add 0 findings on the real tree. The raw-hex
+# and mnemonic rules stay signer-only: key words in SIGNER_FILE_RE would add dozens of hash false positives.
+KEY_NAME_RE = re.compile(r"(?ai)private[_ -]?key|secret[_ -]?key|mnemonic|seed[_ -]?phrase|\bsecret\b|\bpk\b")
+KEY_FILE_NAME_RE = re.compile(r"(?i)key|secret|wallet|mnemonic|seed")
+_KEY_NAME_RE_NEEDLES = (b"private", b"secret", b"mnemonic", b"seed", b"pk")   # each KEY_NAME_RE match holds one (lower-cased)
+_SIGNER_GATED_RULES = frozenset({"hex64_key", "sol_base58_private_key"})
+SIGNER_FILE_PATTERNS: Tuple[Tuple[str, re.Pattern[str], str], ...] = (
+    ("signer_file_hex64", re.compile(r"(?<![0-9A-Za-z_])[0-9a-fA-F]{64}(?![0-9A-Za-z_])"),
+     "Raw 64-hex literal in a file that loads or uses a private key"),
+    ("mnemonic_phrase", re.compile(r"""(["'`])(?:[a-z]{3,8} ){11}[a-z]{3,8}(?:(?: [a-z]{3,8}){12})?\1"""),
+     "Quoted 12/24-word mnemonic-shaped phrase in a file that loads or uses a private key"),
+)
+# Speed only (results identical): the check reads ~60 MB in ~1M lines, too many to visit one by one, so a file's lines are visited
+# only where some active rule could match, and every active rule runs on each visited line exactly as before. Where a rule can match:
+# - _RULE_NEEDLES: every match contains one of these ASCII substrings, compared ASCII-lower-cased (case-insensitive parts of the
+#   rules are ASCII-only, so that is exact; every _KEY_VAR_NAMES alternative contains key, token or auth_uuid). They are searched
+#   in text.encode("ascii", "replace").lower(), one byte per character, so its offsets are the text's offsets;
+# - _RULE_SUBSTRING_RE: every match contains a match of this regex on the same line;
+# - otherwise the rule's MULTILINE twin over the "\n"-joined lines: a line match is also a twin match there (^/$ meet every
+#   line, and each lookaround treats "\n" like a string edge), so it lies inside the span of some twin match.
+# A rule with no hit in a file is not run there; a line no hit touches cannot match any active rule.
+_KEY_NAME_NEEDLES = (b"key", b"token", b"auth_uuid")
+_RULE_NEEDLES: Dict[str, Tuple[bytes, ...]] = {
+    "hex64_key": (b"0x",), "sui_private_key": (b"suiprivkey1",), "bearer_token": (b"bearer",),
+    "pem_private_key": (b"private key-----",), "api_sk_token": (b"sk-",),
+    "github_pat": (b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_"), "aws_access_key": (b"akia",),
+    "env_secret_literal": _KEY_NAME_NEEDLES, "env_secret_unquoted": _KEY_NAME_NEEDLES, "bare_hex64_key": _KEY_NAME_NEEDLES,
+    "bare_base58_key": _KEY_NAME_NEEDLES, "private_rpc_url": (b"://",),
+}
+_RULE_SUBSTRING_RE: Dict[str, re.Pattern[str]] = {"telegram_bot_token": re.compile(r"\d{6}:")}   # the token's last 6 digits + ":"
+_FILE_PREFILTER: Dict[str, re.Pattern[str]] = {
+    rule_id: re.compile(pat.pattern, pat.flags | re.MULTILINE) for rule_id, pat, _ in SECRET_PATTERNS + SIGNER_FILE_PATTERNS
+    if rule_id not in _RULE_NEEDLES and rule_id not in _RULE_SUBSTRING_RE
+}
+_SOL_KEYPAIR_PREFILTER = re.compile(r"\[\s*\d")      # both _SOL_KEYPAIR_TEXT_RE forms hold "[", optional space, then a byte
+
+
+@functools.lru_cache(maxsize=64)
+def _needle_re(needles: frozenset) -> "re.Pattern[bytes]":
+    return re.compile(b"|".join(re.escape(n) for n in sorted(needles)))
+
+
+def _candidate_lines(lines: List[str], spans: List[Tuple[int, int]]) -> List[int]:
+    """Indexes of the lines that any (start, end) offset span in the "\\n"-joined lines touches."""
+    starts = list(itertools.accumulate((len(s) + 1 for s in lines), initial=0))
+    hit = set()
+    for s, e in spans:
+        hit.update(range(bisect.bisect_right(starts, s) - 1, bisect.bisect_right(starts, max(s, e - 1))))
+    return sorted(hit)
+
+
+_VALUE_GROUP_RULES = frozenset({"env_secret_literal", "env_secret_unquoted", "bare_hex64_key", "bare_base58_key", "private_rpc_url"})
+
+
+def _redact_match(m: "re.Match[str]", groups: bool) -> str:
+    """The match with its value capture group(s) replaced by <redacted> (the key name stays readable), or all of it."""
+    spans = [m.span(i) for i in range(1, (m.re.groups if groups else 0) + 1) if m.group(i)]
+    if not spans:
+        return "<redacted>"
+    out, pos = [], m.start()
+    for a, b in spans:
+        out.append(m.string[pos:a] + "<redacted>")
+        pos = b
+    return "".join(out) + m.string[pos:m.end()]
+
+
+def _redact_secrets(text: str) -> str:
+    """W66 review (P2-1): every value any secret rule matches is replaced by <redacted> before it reaches a snippet (--json, app)."""
+    for rule_id, pat, _ in SECRET_PATTERNS + SIGNER_FILE_PATTERNS:
+        grp = rule_id in _VALUE_GROUP_RULES
+        text = pat.sub(lambda m, g=grp: _redact_match(m, g), text)
+    return _SOL_KEYPAIR_TEXT_RE.sub("<redacted>", text)
+
+
+# Reviewed raw 64-hex lines in signer files: path -> (exact line count, reason). More or fewer lines is a finding.
+REVIEWED_SIGNER_FILE_HEX64: Dict[str, Tuple[int, str]] = {
+    "apex/live/deribit_mt5_pred_transports.py": (
+        4, "KNOWN_FIXTURE_COUNSEL_PINS: sha256 pins of the checked-in counsel fixtures, kept so they are refused as live records."),
+    "docs/pending/WAVE40H_MEME_M7_M10_PROPOSAL.md": (
+        5, "snapshot_sha256 and the M7-M10 prefix_sha256 proof table of a research proposal."),
+    "mev_bot/multichain_evm_keeper.mjs": (
+        1, "SEALED_RUNTIME_KECCAK: keccak256 of the sealed executor's deployed runtime bytecode (public on chain)."),
+}
 
 HTTP_URL_RE = re.compile(r"https?://[^\s'\"`<>)]+")
 PROTO_REL_LOAD_RE = re.compile(
@@ -435,18 +564,17 @@ class Finding:
 
 # --------------------------------------------------------------------------- path helpers
 def is_excluded_path(rel_path: Path) -> bool:
-    """Return True if rel_path points to any secret, runtime state, or non-source asset."""
-    parts = [p.lower() for p in rel_path.parts]
-    if any(part in EXCLUDED_DIR_NAMES for part in parts[:-1]):
-        return True
-    if parts and parts[0] in MEV_AND_BOT_ROOT_DIRS and any(part in MEV_EXCLUDED_DIR_NAMES for part in parts[1:-1]):
+    """Return True if rel_path (relative to the repo root) is in SCAN_EXCLUDED_PATHS, or names a secret or non-source file."""
+    rel = PurePosixPath(*rel_path.parts).as_posix().lower()
+    if any(rel.startswith(prefix) for prefix, _ in SCAN_EXCLUDED_PATHS):
         return True
     name = rel_path.name.lower()
     if name in EXCLUDED_FILE_NAMES:
         return True
-    if name.startswith(".env") or name.startswith("token"):
-        return True
-    if name.endswith(".env") or ".env." in name:
+    # W66 review: a checked-in template (deploy/.env.example, env_templates/*.env.example) holds placeholders and is scanned, so a
+    # real key pasted into one is caught; real .env files (.env, .env.local, mainnet.env, x.env.bak) are never read.
+    template = name.endswith(ENV_TEMPLATE_SUFFIXES)
+    if name.startswith("token") or (not template and (name.startswith(".env") or name.endswith(".env") or ".env." in name)):
         return True
     if rel_path.suffix.lower() in EXCLUDED_SUFFIXES:
         return True
@@ -460,23 +588,83 @@ def _rel_posix(path: Path, root: Path) -> str:
         return path.as_posix()
 
 
+def _walk_dir_kept(dirpath: str, rel_dir: str, d: str) -> bool:
+    """No-git walk: keep a sub-folder unless it is generated, a dot-folder, excluded by path, or a nested checkout (.git entry)."""
+    if d.startswith(".") or d.lower() in GENERATED_DIR_NAMES or is_excluded_path(Path(rel_dir + d + "/x")):
+        return False
+    return not os.path.lexists(os.path.join(dirpath, d, ".git"))
+
+
+# P3: run_audit() lists the repo once and every check of that run reads the same list (per thread / async context).
+_FILE_LIST_CACHE: contextvars.ContextVar[Optional[Dict[str, Tuple[Tuple[str, ...], str]]]] = contextvars.ContextVar(
+    "security_audit_file_list", default=None)
+
+
+def _repo_file_list(root: Path) -> Tuple[List[str], str]:
+    """Sorted repo-relative posix paths and where they came from (cached for the duration of one run_audit())."""
+    cache = _FILE_LIST_CACHE.get()
+    key = str(Path(root).resolve())
+    if cache is not None and key in cache:
+        files, source = cache[key]
+        return list(files), source
+    files_l, source = _list_repo_files(root)
+    if cache is not None:
+        cache[key] = (tuple(files_l), source)
+    return files_l, source
+
+
+def _list_repo_files(root: Path) -> Tuple[List[str], str]:
+    """Sorted repo-relative posix paths and where they came from: `git ls-files` (tracked plus untracked-not-ignored) when root
+    is a git work tree's top level, else a directory walk that prunes GENERATED_DIR_NAMES, dot-folders, nested checkouts and
+    SCAN_EXCLUDED_PATHS."""
+    reason = "git unavailable"
+    try:
+        top = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"], capture_output=True, timeout=60)
+        if top.returncode != 0:
+            reason = "not a git work tree, or git refused it"
+        elif Path(top.stdout.decode("utf-8", "replace").strip()).resolve() == root.resolve():
+            out = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                                 capture_output=True, timeout=120)
+            if out.returncode == 0:
+                return sorted({p for p in out.stdout.decode("utf-8", "replace").split("\0") if p}), "git ls-files"
+            reason = "git ls-files failed"
+        else:
+            reason = "root is below the git work tree top level"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    files: List[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = Path(dirpath).relative_to(root).as_posix()
+        rel_dir = "" if rel_dir == "." else rel_dir + "/"
+        dirnames[:] = sorted(d for d in dirnames if _walk_dir_kept(dirpath, rel_dir, d))
+        files.extend(rel_dir + f for f in filenames)
+    return sorted(files), f"directory walk ({reason})"
+
+
+def _scan_files(root: Path, prefixes: Sequence[str], suffixes: Iterable[str]) -> List[Path]:
+    """Files of the repo file set under any of prefixes (all when empty) with a listed suffix, minus is_excluded_path()."""
+    sfx, pre = frozenset(suffixes), tuple(p.rstrip("/") + "/" for p in prefixes)
+    out: List[Path] = []
+    for rel in _repo_file_list(root)[0]:
+        if (pre and not rel.startswith(pre)) or PurePosixPath(rel).suffix.lower() not in sfx:
+            continue
+        if is_excluded_path(PurePosixPath(rel)):
+            continue
+        p = root / rel
+        if not p.is_symlink() and p.is_file():  # a listed file that is gone (deleted, mid-scan) is skipped
+            out.append(p)
+    return out
+
+
+def _empty_scan(check: str, what: str) -> Finding:
+    """W66: a check whose required file set scans 0 files is broken, not passing."""
+    return Finding(f"{check}.empty_scan", "CRITICAL", what, 1, f"{check} scanned 0 files under {what}: a required file set "
+                   "that is empty means the check is broken or the tree is wrong, so it fails")
+
+
 def _iter_source_files(root: Path, subdirs: Sequence[str] = SOURCE_DIRS) -> List[Path]:
     """Deterministically collect non-secret text source files under selected directories."""
-    files: List[Path] = []
-    for sub in subdirs:
-        base = root / sub
-        if not base.exists() or not base.is_dir():
-            continue
-        for p in sorted(base.rglob("*")):
-            if not p.is_file() or p.is_symlink():
-                continue
-            rel = p.relative_to(root)
-            if is_excluded_path(rel):
-                continue
-            if p.suffix.lower() not in TEXT_SOURCE_SUFFIXES:
-                continue
-            files.append(p)
-    return files
+    return _scan_files(root, subdirs, TEXT_SOURCE_SUFFIXES)
 
 
 def _read_text_safe(path: Path) -> str:
@@ -514,18 +702,62 @@ _PLACEHOLDER_FILTERED_RULES = frozenset({
 
 
 # --------------------------------------------------------------------------- check 1: hardcoded secrets
+def _reviewed_hex_pin(rel: str) -> int:
+    """The reviewed raw-hex line count of a signer file, or 0 (not reviewed: missing, malformed count, or blank reason)."""
+    entry = REVIEWED_SIGNER_FILE_HEX64.get(rel)
+    if not (isinstance(entry, tuple) and len(entry) == 2):
+        return 0
+    count, reason = entry
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        return 0
+    return count if isinstance(reason, str) and reason.strip() else 0
+
+
 def check_hardcoded_secrets(root: Path) -> Tuple[List[Finding], int]:
     findings: List[Finding] = []
-    files = _iter_source_files(root, SOURCE_DIRS)
+    files = _scan_files(root, (), SECRET_SCAN_SUFFIXES)
+    if not files:
+        return [_empty_scan("hardcoded_secrets", "the repo file set")], 0
     for path in files:
         rel = _rel_posix(path, root)
         text = _read_listed(path)
         if text is None:
             continue
-        for lineno, line in enumerate(text.splitlines(), 1):
-            for rule_id, pat, msg in SECRET_PATTERNS:
+        lines = text.splitlines()
+        joined = "\n".join(lines)
+        lowb = joined.encode("ascii", "replace").lower()   # one byte per character: offsets match joined's
+        signer = bool(SIGNER_FILE_RE.search(text))
+        shape_rules = (signer or rel.split("/", 1)[0] in SOURCE_DIRS or bool(KEY_FILE_NAME_RE.search(PurePosixPath(rel).name))
+                       or (any(n in lowb for n in _KEY_NAME_RE_NEEDLES) and bool(KEY_NAME_RE.search(text))))
+        raw_hex_lines: List[int] = []
+        rules, needles_on, spans = [], set(), []
+        for rule_id, pat, msg in SECRET_PATTERNS + (SIGNER_FILE_PATTERNS if signer else ()):
+            if not shape_rules and rule_id in _SIGNER_GATED_RULES:
+                continue
+            needles = _RULE_NEEDLES.get(rule_id)
+            if needles is not None:
+                if any(n in lowb for n in needles):
+                    rules.append((rule_id, pat, msg))
+                    needles_on.update(needles)
+                continue
+            found = [m.span() for m in (_RULE_SUBSTRING_RE.get(rule_id) or _FILE_PREFILTER[rule_id]).finditer(joined)]
+            if found:
+                rules.append((rule_id, pat, msg))
+                spans.extend(found)
+        if needles_on:
+            spans.extend(m.span() for m in _needle_re(frozenset(needles_on)).finditer(lowb))
+        for idx in _candidate_lines(lines, spans) if rules else ():
+            lineno, line = idx + 1, lines[idx]
+            flagged = False
+            for rule_id, pat, msg in rules:
                 for m in pat.finditer(line):
-                    if rule_id == "hex64_key":
+                    if rule_id == "signer_file_hex64":
+                        if flagged or "0x" + m.group(0).lower() in _KNOWN_PUBLIC_HEX64:
+                            continue
+                        if _reviewed_hex_pin(rel):
+                            raw_hex_lines.append(lineno)
+                            break
+                    elif rule_id == "hex64_key":
                         if m.group(0).rstrip("n").lower() in _KNOWN_PUBLIC_HEX64 and not _KEY_VAR_RE.search(line):
                             continue
                     elif rule_id in _PLACEHOLDER_FILTERED_RULES:
@@ -539,11 +771,20 @@ def check_hardcoded_secrets(root: Path) -> Tuple[List[Finding], int]:
                             file=rel,
                             line=lineno,
                             message=msg,
-                            snippet=line.strip()[:120],
+                            snippet=_redact_secrets(line.strip())[:120],
                         )
                     )
+                    flagged = True
                     break
-        for m in _SOL_KEYPAIR_TEXT_RE.finditer(text):
+        pin = _reviewed_hex_pin(rel)
+        if pin and len(raw_hex_lines) != pin:
+            findings.append(Finding(
+                "hardcoded_secrets.signer_file_hex64_count", "CRITICAL", rel, (raw_hex_lines or [1])[-1],
+                f"{rel}: REVIEWED_SIGNER_FILE_HEX64 reviewed {pin} raw 64-hex lines but {len(raw_hex_lines)} remain (lines "
+                + ", ".join(map(str, raw_hex_lines)) + "): review the change and set the count to match"))
+        for m in (_SOL_KEYPAIR_TEXT_RE.finditer(text) if _SOL_KEYPAIR_PREFILTER.search(text) else ()):
+            if not shape_rules and not _KEY_VAR_RE.search(m.group(0)):
+                continue
             findings.append(
                 Finding(
                     check_id="hardcoded_secrets.sol_keypair_array",
@@ -551,7 +792,7 @@ def check_hardcoded_secrets(root: Path) -> Tuple[List[Finding], int]:
                     file=rel,
                     line=_line_number_for_offset(text, m.start()),
                     message="Hardcoded Solana byte-array private key",
-                    snippet=" ".join(m.group(0).split())[:120],
+                    snippet=_redact_secrets(" ".join(m.group(0).split()))[:120],
                 )
             )
     return findings, len(files)
@@ -560,18 +801,9 @@ def check_hardcoded_secrets(root: Path) -> Tuple[List[Finding], int]:
 # --------------------------------------------------------------------------- check 2: static/v2 zero-CDN & URLs
 def check_static_v2_external_urls(root: Path) -> Tuple[List[Finding], int]:
     findings: List[Finding] = []
-    v2_dir = root / "apex" / "app" / "static" / "v2"
-    if not v2_dir.is_dir():
-        return findings, 0
-
-    files = [
-        p
-        for p in sorted(v2_dir.rglob("*"))
-        if p.is_file()
-        and not p.is_symlink()
-        and not is_excluded_path(p.relative_to(root))
-        and p.suffix.lower() in V2_WEB_ASSET_SUFFIXES
-    ]
+    files = _scan_files(root, ("apex/app/static/v2",), V2_WEB_ASSET_SUFFIXES)
+    if not files:
+        return [_empty_scan("static_v2_external_urls", "apex/app/static/v2/")], 0
 
     for path in files:
         rel = _rel_posix(path, root)
@@ -637,6 +869,36 @@ def _template_interpolations(text: str) -> List[str]:
         i = k + 1
 
 
+# Trailing statement end: `;`, closing braces/parens of a one-line body or callback. Stripping it never makes a call or an
+# escaped read match RAW_PROPERTY_READ_RE (`esc(d.x)` becomes `esc(d.x`, still not a bare property read).
+_STMT_END_RE = re.compile(r"[\s;)}]+$")
+
+
+def _js_code_lines(text: str) -> List[Tuple[int, str]]:
+    """(line number, code) for each line that is not wholly a comment. A line is a comment when it starts with `//`, or lies inside
+    a `/* ... */` block that opened at the start of a line; a `*`-leading line outside such a block is code (W66, #630 review)."""
+    out: List[Tuple[int, str]] = []
+    in_block = False
+    for lineno, line in enumerate(text.splitlines(), 1):
+        code = line
+        if in_block:
+            end = code.find("*/")
+            if end < 0:
+                continue
+            code, in_block = code[end + 2:], False
+        stripped = code.lstrip()
+        while stripped.startswith("/*"):
+            end = stripped.find("*/", 2)
+            if end < 0:
+                in_block = True
+                break
+            stripped = stripped[end + 2:].lstrip()
+        if in_block or not stripped or stripped.startswith("//"):
+            continue
+        out.append((lineno, stripped))
+    return out
+
+
 def _raw_html_sink_reads(line: str) -> List[str]:
     """Raw property reads written into an HTML sink on this line (see the module docstring, check 3)."""
     m = HTML_SINK_RE.search(line)
@@ -644,11 +906,11 @@ def _raw_html_sink_reads(line: str) -> List[str]:
         return []
     rhs = line[m.end():]
     found: List[str] = [e for e in _template_interpolations(rhs) if RAW_PROPERTY_READ_RE.match(e)]
-    whole = rhs.strip().rstrip(";").strip()
+    whole = _STMT_END_RE.sub("", rhs).strip()       # W66: `{ el.innerHTML = d.evil; }` and `...; });` end the statement
     if RAW_PROPERTY_READ_RE.match(whole):
         found.append(whole)
     for part in re.split(r"\s\+\s", rhs):
-        part = part.strip().rstrip(";").strip()
+        part = _STMT_END_RE.sub("", part).strip()
         if part != whole and RAW_PROPERTY_READ_RE.match(part):
             found.append(part)
     return list(dict.fromkeys(found))
@@ -668,18 +930,9 @@ def _reviewed_sink_pin(rel: str, expr: str) -> int:
 def check_static_v2_xss(root: Path) -> Tuple[List[Finding], int]:
     """Check 3 over all of apex/app/static/ (W63 E3: the classic page at /?classic=1 is served too, so it is held to the same rules)."""
     findings: List[Finding] = []
-    static_dir = root / "apex" / "app" / "static"
-    if not static_dir.is_dir():
-        return findings, 0
-
-    files = [
-        p
-        for p in sorted(static_dir.rglob("*"))
-        if p.is_file()
-        and not p.is_symlink()
-        and not is_excluded_path(p.relative_to(root))
-        and p.suffix.lower() in {".html", ".htm", ".js", ".mjs"}
-    ]
+    files = _scan_files(root, ("apex/app/static",), {".html", ".htm", ".js", ".mjs"})
+    if not files:
+        return [_empty_scan("static_v2_xss", "apex/app/static/")], 0
 
     for path in files:
         rel = _rel_posix(path, root)
@@ -728,10 +981,7 @@ def check_static_v2_xss(root: Path) -> Tuple[List[Finding], int]:
                     )
         else:
             reviewed_lines: Dict[str, List[int]] = {}
-            for lineno, line in enumerate(text.splitlines(), 1):
-                stripped = line.lstrip()
-                if stripped.startswith("//") or stripped.startswith("*"):
-                    continue
+            for lineno, line in _js_code_lines(text):
                 if JS_UNSAFE_EXEC_RE.search(line):
                     findings.append(
                         Finding(
@@ -813,14 +1063,9 @@ def _yaml_has_safe_loader(node: ast.Call) -> bool:
 
 def check_unsafe_python_calls(root: Path) -> Tuple[List[Finding], int]:
     findings: List[Finding] = []
-    targets: List[Path] = []
-    for rel_dir in UNSAFE_CALL_DIRS:
-        base = root / rel_dir
-        if not base.is_dir():
-            continue
-        for p in sorted(base.rglob("*.py")):
-            if p.is_file() and not p.is_symlink() and not is_excluded_path(p.relative_to(root)):
-                targets.append(p)
+    targets = _scan_files(root, UNSAFE_CALL_DIRS, {".py"})
+    if not targets:
+        return [_empty_scan("unsafe_python_calls", ", ".join(UNSAFE_CALL_DIRS))], 0
 
     for path in targets:
         rel = _rel_posix(path, root)
@@ -1430,15 +1675,9 @@ def check_viewer_isolation(root: Path) -> Tuple[List[Finding], int]:
 # --------------------------------------------------------------------------- check 7: pure strategy modules
 def check_strategy_purity(root: Path) -> Tuple[List[Finding], int]:
     findings: List[Finding] = []
-    strat_dir = root / "apex" / "strategies"
-    if not strat_dir.is_dir():
-        return findings, 0
-
-    files = [
-        p
-        for p in sorted(strat_dir.rglob("*.py"))
-        if p.is_file() and not p.is_symlink() and not is_excluded_path(p.relative_to(root))
-    ]
+    files = _scan_files(root, ("apex/strategies",), {".py"})
+    if not files:
+        return [_empty_scan("strategy_purity", "apex/strategies/")], 0
 
     for path in files:
         rel = _rel_posix(path, root)
@@ -1526,14 +1765,19 @@ def run_audit(root: Path = Path(".")) -> Dict[str, object]:
 
     all_findings: List[Finding] = []
     checks_summary: Dict[str, Dict[str, object]] = {}
-    for name, fn in suite:
-        found, scanned = fn(root_path)
-        all_findings.extend(found)
-        checks_summary[name] = {
-            "passed": len(found) == 0,
-            "files_scanned": scanned,
-            "violations": len(found),
-        }
+    token = _FILE_LIST_CACHE.set({})
+    try:
+        for name, fn in suite:
+            found, scanned = fn(root_path)
+            all_findings.extend(found)
+            checks_summary[name] = {
+                "passed": len(found) == 0,
+                "files_scanned": scanned,
+                "violations": len(found),
+            }
+        file_source = _repo_file_list(root_path)[1]
+    finally:
+        _FILE_LIST_CACHE.reset(token)
 
     counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
     for f in all_findings:
@@ -1543,6 +1787,7 @@ def run_audit(root: Path = Path(".")) -> Dict[str, object]:
     return {
         "ok": len(critical) == 0,
         "root": root_path.as_posix(),
+        "file_source": file_source,
         "counts": counts,
         "checks": checks_summary,
         "critical_violations": critical,
@@ -1565,6 +1810,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         status = "PASS" if report["ok"] else "FAIL"
         print(f"APEX Static Security Audit: {status} (root={report['root']})")
+        print(f"  file set: {report['file_source']}")
         for name, info in report["checks"].items():
             mark = "PASS" if info["passed"] else "FAIL"
             print(f"  [{mark}] {name}: scanned={info['files_scanned']} violations={info['violations']}")

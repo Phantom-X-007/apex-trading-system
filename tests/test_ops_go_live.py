@@ -57,6 +57,8 @@ def _seed_minimal_passing_repo(
             "def risk_tripped(): return ''\n"
         ),
         "apex/risk/governor.py": "class RiskConfig: pass\nclass RiskGovernor: pass\n",
+        # security_audit (W66) fails a strategy_purity scan of 0 files, so the minimal repo carries one pure strategy module
+        "apex/strategies/pure_signal.py": "def signal(closes):\n    return closes[-1] - closes[0]\n",
         "apex/adl.py": 'ADL_FORMULA_VERIFIED = "2026-11-22"\ndef adl_priority(*a, **k): return 0.0\n',
         "apex/app/kill_status.py": "def snapshot(root): return {}\n",
         "apex/live/exch_stops.py": (

@@ -830,4 +830,8 @@ def test_the_overview_separates_live_alerts_from_stale_feeds_and_fixtures(server
         assert not [x for x in tri["actionable_live"] if x["source"] == "screener"], "no simulated stress row is a live alert"
         assert tri["simulated_fixture_count"] > 0 and tri["simulated_fixtures"] and tri["stale_feeds"] == []
         assert ov["intel_workbench"]["alert_triage"]["schema"] == "apex.alert_triage.v1"
-        assert ADDR not in txt and FAKE_PRIV not in txt and str(root) not in txt         # viewer isolation and zero secrets
+        assert ADDR not in txt and FAKE_PRIV not in txt                                  # zero secrets, owner and viewer alike
+        if tok == vtok:                     # viewer isolation: machine.root (the PC's folder) is owner-only, dropped for viewers by server.py.
+            # Checked raw and JSON-escaped: on Windows the body carries the path with doubled backslashes, so a raw-only check passed there
+            # whatever the response held, while on Linux the owner's own machine.root failed it (the 2026-12-05 nightly).
+            assert str(root) not in txt and json.dumps(str(root))[1:-1] not in txt

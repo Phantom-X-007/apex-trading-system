@@ -90,6 +90,24 @@ INVARIANTS
      bytes alone; a WITHDRAW / withdrawCollateral step (and any owner-allowlisted extra) goes out only when the relay's own-RPC
      health_reader reads NO debt on that position. With debt open it is refused (BLOCKED HALTED / NOT_ARMED,
      reduction_health_unproven): REPAY first, withdraw after the debt is gone.
+  I8 R-207 canary: unless APEX_MAINNET_MODE is exactly LIVE_MAINNET_FULL (LIVE_MAINNET_CANARY, unset, a typo, an unreadable
+     environment: full size is only ever an explicit owner setting), no opening is BUILT whose worst-case USD exceeds
+     mainnet_fleet_wiring.HARD_MAX_CANARY_ORDER_USD: Stage 5 the option's premium + fee (BUY) or structure loss (SELL) AND the
+     hedge's qty x the dearest of price / bid / ask; Stage 6 each leg's cost + fee; Stage 7 amount_usd x (1 + slippage), and any
+     native value is refused (it has no USD price here). A worst case that cannot be computed is refused too
+     (CANARY_NOTIONAL_UNKNOWN). Refused, never clamped; reductions are never capped.
+  I9 R-210 Stage 5 owns its Hyperliquid account: a hedge router that is neither an HLRouterDeltaHedge nor declared non-HL
+     (hedge_venue in NON_HL_HEDGE_VENUES) is refused at construction (a lambda wrapping an HL router cannot be checked), and so is
+     an HL router whose account or API wallet is Stage 2's (state/mainnet/config.json address / agent_address, or
+     HL_MAINNET_ADDRESS), or whose account / signer cannot be read, and a hedge position reader that does not expose the account
+     it reads or reads another one. A take-back is then sized from Stage 5's own net. _fail_hedge cancels the hedge's exchange
+     stop (child_cloid "sl") once the hedge is known flat, never while some of it may still be open.
+  I9b with an HL hedge router every opening needs APEX_STAGE5_HL_ACCOUNT (owner-set) equal to the router transport's user_address,
+     lower-case (STAGE5_HL_ACCOUNT_UNSET / _MISMATCH). It works where the I9 Stage 2 check cannot (an empty Stage 2 config.json).
+  I10 canary session: in the canary each executor also holds the fleet canary's per-rail session limits (mainnet_fleet_wiring
+     DEFAULT_CANARY_ORDERS_PER_RAIL openings, DEFAULT_CANARY_SESSION_USD of worst-case USD; imported). Every opening that passed
+     its gates is counted before its first send and never freed (Stage 6 uses the larger of that sum and total_notional()), in
+     FULL mode too. Reductions never count and are never refused by it. In memory: a restart is a new session.
 
 FAILURE MODES
   crash mid-workflow   every leg's id is deterministic (rail cloid from cycle + tag; Stage 7 cloid from intent_key): the next pass rebuilds
@@ -109,6 +127,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import json
 import os
 import re
 import threading
@@ -117,6 +136,7 @@ from dataclasses import dataclass, field
 from decimal import (ROUND_FLOOR, ROUND_HALF_EVEN, Context, Decimal, DecimalException, DivisionByZero, Inexact, InvalidOperation,
                      Overflow, Rounded)
 from fractions import Fraction
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
@@ -127,11 +147,14 @@ from . import host_stamp
 from . import prediction_markets_exec as pmx
 from .deribit_mt5_pred_transports import (DERIBIT_PRODUCTION_HOST, KALSHI_FEE_RATE, KALSHI_PRODUCTION_HOST,
                                           POLYMARKET_PRODUCTION_HOST, kalshi_fee_cents)
-from .hl_universal_router import EXIT_SLIPPAGE, FLATTEN, OPEN, REDUCE, VENUE_HL, HLUniversalOrderIntent
+from .hl_universal_router import EXIT_SLIPPAGE, FLATTEN, OPEN, REDUCE, VENUE_HL, HLUniversalOrderIntent, child_cloid
+from .hl_universal_router import _TERMINAL as HL_TERMINAL
 from .hl_universal_router import _answer as hl_answer
+from .mainnet_fleet_wiring import (DEFAULT_CANARY_ORDERS_PER_RAIL, DEFAULT_CANARY_SESSION_USD, HARD_MAX_CANARY_ORDER_USD,
+                                   MAINNET_MODE_ENV, MODE_LIVE_MAINNET_FULL)
 from .onchain_relay_transports import (EVM_CHAINS, SEL_AAVE_REPAY, SEL_AAVE_WITHDRAW, SEL_MORPHO_REPAY, SEL_MORPHO_WITHDRAW_COLLATERAL,
                                        STATE_SEND_FAILED, STATE_SEND_UNCONFIRMED, STATE_SENDING, STATE_SENT, STATE_SIMULATED_OK,
-                                       validate_evm_raw_tx)
+                                       evm_reduction_health_reads, validate_evm_raw_tx)
 from .onchain_relay_transports import TransportBlocked as RelayBlocked
 
 LIVE_ORDER_CAPABLE = False            # no live entry point imports this module; flipping it is the owner's Lane B promotion
@@ -157,6 +180,16 @@ EVM_CLMM_PROTOCOLS: frozenset = frozenset({"hyperswap_v3"})
 EVM_REDUCTION_FAMILY: Mapping[str, str] = {"aave_v3": "aave", "hyperlend": "aave", "morpho_blue": "morpho"}
 EVM_PROTOCOLS: frozenset = defi.ALLOWED_PROTOCOLS - defi.SOLANA_PROTOCOLS
 DELEVERAGE_ACTIONS: frozenset = frozenset({"REPAY", "WITHDRAW", "DELEVERAGE"})
+# I10 (R-209): the selectors each reduction action may sign; the relay's call policy then binds targets and arguments.
+COLLATERAL_WITHDRAW_SELECTORS: frozenset = frozenset({SEL_AAVE_WITHDRAW, SEL_MORPHO_WITHDRAW_COLLATERAL})
+_REPAY_CALLS = frozenset({SEL_APPROVE, SEL_AAVE_REPAY, SEL_MORPHO_REPAY})
+_EXIT_CALLS = COLLATERAL_WITHDRAW_SELECTORS | {SEL_DECREASE_LIQUIDITY, SEL_COLLECT}
+REDUCTION_CALL_POLICY: Mapping[str, frozenset] = {"REPAY": _REPAY_CALLS, "WITHDRAW": _EXIT_CALLS,
+                                                   "DELEVERAGE": _REPAY_CALLS | _EXIT_CALLS}
+# never a reduction, even as an owner allowlist extra: Aave borrow / supply, Morpho borrow / supply / supplyCollateral, NPM mint /
+# increaseLiquidity
+NEVER_A_REDUCTION: frozenset = frozenset({"0xa415bcad", "0x617ba037", "0x50d8cd4b", "0xa99aad89", "0x238d6579", SEL_MINT,
+                                          SEL_INCREASE_LIQUIDITY})
 DEFAULT_EMERGENCY_HF_FLOOR = Decimal("1.35")
 DEFAULT_MAX_FEE_PER_GAS_WEI = 500 * 10 ** 9          # 500 gwei: a local ceiling, not a venue rule
 MIN_GAS_LIMIT, MAX_GAS_LIMIT = 21_000, 30_000_000
@@ -314,6 +347,99 @@ def arm_flag(env: Optional[Mapping[str, str]], name: str) -> bool:
         return src.get(name, "0") == "1"
     except Exception:
         return False
+
+
+def canary_mode(env: Optional[Mapping[str, str]]) -> bool:
+    """I8: True unless APEX_MAINNET_MODE is exactly LIVE_MAINNET_FULL. Unset, a typo or an unreadable environment is the canary:
+    full size is an explicit owner setting, never a default (these executors have no runtime mode of their own to compare with)."""
+    src = os.environ if env is None else env
+    try:
+        mode = src.get(MAINNET_MODE_ENV)
+    except Exception:
+        return True
+    return mode != MODE_LIVE_MAINNET_FULL
+
+
+# I10: the fleet canary's per-rail session limits (MicroCanaryPolicy defaults), imported, never copied
+CANARY_SESSION_USD: Decimal = DEFAULT_CANARY_SESSION_USD
+CANARY_SESSION_OPENINGS: int = DEFAULT_CANARY_ORDERS_PER_RAIL
+
+
+class CanarySession:
+    """I10: one executor's canary session, mirroring the fleet canary per rail: at most CANARY_SESSION_OPENINGS openings and
+    CANARY_SESSION_USD of worst-case USD. An opening is counted (under the executor's lock) before its first send and never freed;
+    it is counted in FULL mode too, so a later switch to the canary cannot forget it. Reductions never count and never ask."""
+
+    def __init__(self) -> None:
+        self.openings = 0
+        self.notional = _ZERO
+        self.unknown = False                                  # an opening of unknown worst case was counted (FULL mode only)
+
+    def refusals(self, env: Optional[Mapping[str, str]], worst_usd: Optional[Decimal], open_usd: Decimal = _ZERO) -> List[str]:
+        """Why the canary session refuses one more opening of this worst-case USD ([] outside the canary). open_usd: the executor's
+        live open notional where it has one (Stage 6); the larger of it and the counted sum is used."""
+        if not canary_mode(env):
+            return []
+        if self.unknown or not isinstance(worst_usd, Decimal) or not worst_usd.is_finite():
+            return ["CANARY_NOTIONAL_UNKNOWN"]
+        out = []
+        if self.openings + 1 > CANARY_SESSION_OPENINGS:
+            out.append("CANARY_ORDER_COUNT_EXCEEDED")
+        if add(max(self.notional, open_usd), worst_usd) > CANARY_SESSION_USD:
+            out.append("CANARY_SESSION_CAP_EXCEEDED")
+        return out
+
+    def count(self, worst_usd: Optional[Decimal]) -> None:
+        self.openings += 1
+        if isinstance(worst_usd, Decimal) and worst_usd.is_finite():
+            self.notional = add(self.notional, worst_usd)
+        else:
+            self.unknown = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"openings": self.openings, "notional_usd": str(self.notional), "unknown": self.unknown,
+                "max_openings": CANARY_SESSION_OPENINGS, "max_notional_usd": str(CANARY_SESSION_USD)}
+
+
+def _sum_or_none(*xs: Optional[Decimal]) -> Optional[Decimal]:
+    if any(not isinstance(x, Decimal) or not x.is_finite() for x in xs):
+        return None
+    return add(*xs)
+
+
+def canary_reasons(env: Optional[Mapping[str, str]], *worst_usd: Optional[Decimal]) -> List[str]:
+    """I8: why a canary run refuses to build an opening of these worst-case USD amounts ([] outside the canary)."""
+    if not canary_mode(env):
+        return []
+    if any(not isinstance(w, Decimal) or not w.is_finite() for w in worst_usd):
+        return ["CANARY_NOTIONAL_UNKNOWN"]
+    return ["CANARY_ORDER_ABOVE_CAP"] if any(w > HARD_MAX_CANARY_ORDER_USD for w in worst_usd) else []
+
+
+STAGE2_HL_CONFIG = Path("state") / "mainnet" / "config.json"    # Stage 2's HL account (address) and API wallet (agent_address)
+STAGE2_HL_ADDRESS_ENV = "HL_MAINNET_ADDRESS"
+STAGE5_HL_ACCOUNT_ENV = "APEX_STAGE5_HL_ACCOUNT"     # I9b: the owner names Stage 5's own HL (sub-)account; unset refuses openings
+NON_HL_HEDGE_VENUES = frozenset({"deribit"})          # I9: a hedge router that is not HLRouterDeltaHedge must declare one of these
+
+
+def stage2_hl_identities(config_path: Any, env: Optional[Mapping[str, str]]) -> frozenset:
+    """I9: Stage 2's Hyperliquid account and API wallet, lower-case: config.json address / agent_address (addresses only, never a
+    key) and HL_MAINNET_ADDRESS. A missing file adds nothing; an unreadable or malformed one raises ExecutorConfigError."""
+    out = set()
+    try:
+        vals = [(os.environ if env is None else env).get(STAGE2_HL_ADDRESS_ENV)]
+        p = Path(config_path) if config_path is not None else None
+        if p is not None and p.exists():
+            cfg = json.loads(p.read_text(encoding="utf-8"))
+            vals += [cfg.get("address"), cfg.get("agent_address")]
+    except Exception as e:
+        raise ExecutorConfigError(f"STAGE2_HL_ACCOUNT_UNREADABLE: {type(e).__name__}") from None
+    for v in vals:
+        if v not in (None, ""):
+            if not (isinstance(v, str) and _ADDR_RE.fullmatch(v.strip())):
+                raise ExecutorConfigError("STAGE2_HL_ACCOUNT_UNREADABLE: not an address")
+            out.add(v.strip().lower())
+    return frozenset(out)
 
 
 def derived_tag(prefix: str, base: str) -> str:
@@ -545,6 +671,35 @@ class HLRouterDeltaHedge:
         status, filled = hl_answer(rec)
         return {"status": status, "filled_qty": filled, "cloid": cloid}
 
+    def hl_identity(self) -> Tuple[Optional[str], Optional[str], bool]:
+        """I9: (traded account, API wallet that signs, whether it signs at all), lower-case; None where it cannot be read (a wrapper
+        such as a lambda hides the signer)."""
+        t = getattr(self.router, "transport", None)
+        user = getattr(t, "user_address", None)
+        sign = getattr(t, "_sign", None)
+        agent = getattr(getattr(sign, "__self__", sign), "address", None) if sign is not None else None
+        low = lambda a: a.lower() if isinstance(a, str) and _ADDR_RE.fullmatch(a) else None   # noqa: E731
+        return low(user), low(agent), sign is not None
+
+    def cancel_stop(self, order: HedgeOrder, answer: Mapping[str, Any]) -> bool:
+        """I9: cancel the reduce-only stop the router rested for this opening hedge (child_cloid(VENUE_HL, cloid, "sl")), then read
+        it back. True only when the venue no longer shows it resting (no record, or a terminal status)."""
+        cloid = answer.get("cloid") if isinstance(answer, Mapping) else None
+        cloid = cloid if isinstance(cloid, str) and cloid else self._cloids.get(order.nonce)
+        t = getattr(self.router, "transport", None)
+        if not cloid or t is None:
+            return False
+        stop = child_cloid(VENUE_HL, cloid, "sl")
+        try:
+            t.cancel_by_cloid(VENUE_HL, order.symbol, stop)
+        except Exception:
+            pass                                                  # already gone or not reachable: the read-back decides
+        try:
+            rec = t.lookup_order_by_cloid(VENUE_HL, order.symbol, stop)
+        except Exception:
+            return False
+        return rec is None or (isinstance(rec, Mapping) and str(rec.get("status", "")).strip().lower() in HL_TERMINAL)
+
     def __call__(self, order: HedgeOrder) -> Mapping[str, Any]:
         s = order.spec
         price, bid, ask = num(s.price, "hedge_price"), num(s.bid, "hedge_bid"), num(s.ask, "hedge_ask")
@@ -613,7 +768,8 @@ class DeribitVolLiveExecutor:
                  max_unhedged_delta: Any = Decimal("0"), max_hedge_qty: Any = Decimal("50"), hedge_timeout_ms: int = 5_000,
                  hedge_lookup: Optional[Callable[[HedgeOrder, Mapping[str, Any]], Any]] = None,
                  hedge_position_reader: Optional[Callable[[str], Any]] = None,
-                 option_position_reader: Optional[Callable[[str], Any]] = None, status_path: Any = None) -> None:
+                 option_position_reader: Optional[Callable[[str], Any]] = None, status_path: Any = None,
+                 stage2_config: Any = STAGE2_HL_CONFIG) -> None:
         if not isinstance(rail, drb.DeribitOptionsRail):
             raise ExecutorConfigError("rail must be a DeribitOptionsRail")
         require_mainnet_transport(transport, DERIBIT_PRODUCTION_HOST, "deribit transport")
@@ -648,11 +804,56 @@ class DeribitVolLiveExecutor:
         self.hedge_lookup = hedge_lookup
         self.hedge_position_reader = hedge_position_reader
         self.option_position_reader = option_position_reader
+        self._own_hl_account(hedge_router, hedge_position_reader, stage2_config)
+        self.canary_session = CanarySession()
         self._lock = threading.RLock()
         self._halted = False
         self._options: Dict[Tuple[str, str], drb.OptionPosition] = {}
         self._hedges: Dict[Tuple[str, str], HedgePosition] = {}
         _attach_status(self, "DERIBIT_OPTIONS_VOL_SURFACE", status_path)
+
+    def _own_hl_account(self, hedge_router: Any, reader: Any, stage2_config: Any) -> None:
+        """I9 (R-210): a reduce-only take-back or flatten on a netted account Stage 2 also trades would close Stage 2's position, so
+        an HL hedge router must trade an account of Stage 5's own, signed by an API wallet that is not Stage 2's, and the hedge
+        position reader must expose and read that same account. Refused at construction otherwise. A router that is not an
+        HLRouterDeltaHedge must declare its venue (hedge_venue in NON_HL_HEDGE_VENUES): a lambda or partial wrapping one is refused,
+        never skipped, because its HL account cannot be checked."""
+        self._hl_user: Optional[str] = None
+        if hedge_router is None:
+            return                                                # every opening is refused NO_HEDGE_ROUTER
+        if not isinstance(hedge_router, HLRouterDeltaHedge):
+            venue = getattr(hedge_router, "hedge_venue", None)
+            if isinstance(venue, str) and venue in NON_HL_HEDGE_VENUES:
+                return                                            # declared non-HL (a Deribit perp hedge): no HL account to share
+            raise ExecutorConfigError("HEDGE_ROUTER_UNDECLARED: use HLRouterDeltaHedge, or declare hedge_venue in "
+                                      f"{sorted(NON_HL_HEDGE_VENUES)}")
+        user, agent, signs = hedge_router.hl_identity()
+        if user is None or (signs and agent is None):
+            raise ExecutorConfigError("STAGE5_HL_ACCOUNT_UNVERIFIABLE: the hedge's HL account or API wallet cannot be read")
+        stage2 = stage2_hl_identities(stage2_config, self._env)
+        if user in stage2 or agent in stage2:
+            raise ExecutorConfigError("STAGE5_ON_STAGE2_HL_ACCOUNT: Stage 5 needs its own HL sub-account and API wallet")
+        if reader is not None:
+            named = getattr(reader, "user", None)
+            named = named if named is not None else getattr(reader, "user_address", None)
+            if not (isinstance(named, str) and _ADDR_RE.fullmatch(named)):
+                raise ExecutorConfigError("HEDGE_POSITION_READER_ACCOUNT_UNKNOWN: the reader must expose the account it reads")
+            if named.lower() != user:
+                raise ExecutorConfigError("HEDGE_POSITION_READER_NOT_STAGE5_ACCOUNT: the take-back would be sized from another book")
+        self._hl_user = user
+
+    def declared_account_reasons(self) -> List[str]:
+        """I9b: with an HL hedge router, an opening needs APEX_STAGE5_HL_ACCOUNT (set by the owner) equal to the router transport's
+        user_address, compared lower-case. Reductions never ask."""
+        if self._hl_user is None:
+            return []
+        try:
+            declared = (os.environ if self._env is None else self._env).get(STAGE5_HL_ACCOUNT_ENV)
+        except Exception:
+            declared = None
+        if not isinstance(declared, str) or not declared.strip():
+            return ["STAGE5_HL_ACCOUNT_UNSET"]
+        return [] if declared.strip().lower() == self._hl_user else ["STAGE5_HL_ACCOUNT_MISMATCH"]
 
     # -- state
     def armed(self) -> bool:
@@ -731,8 +932,29 @@ class DeribitVolLiveExecutor:
                     reasons.append("HEDGE_QTY_ABOVE_CAP")
         except ExecutorInputError as e:
             reasons.append(e.code)
+        reasons += self.declared_account_reasons()
+        if canary_mode(self._env):
+            worst = self._canary_worst_usd(order, delta, hedge)
+            reasons += canary_reasons(self._env, *worst)
+            reasons += self.canary_session.refusals(self._env, _sum_or_none(*worst))
         reasons += self.margin_reasons(margin)
         return reasons, delta
+
+    def _canary_worst_usd(self, order: drb.OptionOrder, delta: Optional[Decimal], hedge: Any) -> Tuple[Optional[Decimal], ...]:
+        """I8: (the option leg's worst USD loss, the hedge's worst USD notional) at the order's own limit and the dearest hedge quote;
+        (None,) when either cannot be computed. The rail floors the amount and rounds a BUY limit down, so these are upper bounds."""
+        try:
+            amount, und = num(order.amount, "amount"), num(order.underlying_price_usd, "underlying_price_usd")
+            if order.side == "BUY":
+                limit = num(order.limit_price, "limit_price")
+                option_usd = mul(add(mul(limit, amount), drb.leg_fee_coin(limit, amount)), und)
+            else:                                                 # strike width x amount + both legs' fees (the rail's bound)
+                width = abs(sub(num(order.leg.strike, "strike"), num(order.wing.strike, "strike")))
+                option_usd = add(mul(width, amount), mul(Decimal(2), drb.FEE_RATE_UNDERLYING, amount, und))
+            px = max(num(hedge.price, "hedge_price"), num(hedge.bid, "hedge_bid"), num(hedge.ask, "hedge_ask"))
+            return option_usd, mul(abs(mul(delta, amount, self.contract_multiplier)), px)
+        except Exception:                                         # a missing quote, wing or delta: not provably inside the canary
+            return (None,)
 
     # -- the workflow
     @_published
@@ -753,6 +975,7 @@ class DeribitVolLiveExecutor:
                            {"option_delta": delta, "hedge_symbol": hedge.symbol, "multiplier": self.contract_multiplier}, opening=True)
             if why:
                 return VolExecReceipt("REFUSED", (why,))
+            self.canary_session.count(_sum_or_none(*self._canary_worst_usd(order, delta, hedge)))   # I10: before the first send
             res = self.rail.submit(order)
             if res.status in (drb.REJECTED, drb.NOT_ACCEPTED):
                 return VolExecReceipt("OPTION_NOT_PLACED", res.reasons, res)
@@ -858,12 +1081,23 @@ class DeribitVolLiveExecutor:
             why += ["HEDGE_TAKEBACK_CAPPED_BY_POSITION" if exposure is not None else "HEDGE_POSITION_UNREADABLE",
                     "RECONCILE_REQUIRED"]
             confirmed = False                                     # a fill nobody confirmed may still land: never "unwound"
+        back_ok = True
         if exposure and exposure > 0:
             back = self._send_hedge(HedgeOrder(hedge.symbol, "SELL" if side == "BUY" else "BUY", exposure, f"{res.cloid}|hedge-unwind",
                                                True, "HALT", hedge))
             unwinds.append(back)
-            confirmed = confirmed and back.known and back.filled_qty is not None and back.filled_qty >= exposure \
-                and back.status == "FILLED"
+            back_ok = back.known and back.filled_qty is not None and back.filled_qty >= exposure and back.status == "FILLED"
+            confirmed = confirmed and back_ok
+        cancel_stop = getattr(self.hedge_router, "cancel_stop", None)
+        if exposure is not None and back_ok and callable(cancel_stop):
+            # I9: this hedge is known flat, so its exchange stop must not outlive it (a stop left resting cuts whatever the account
+            # holds next). With a fill nobody can account for, the stop stays: it only ever reduces Stage 5's own account.
+            try:
+                gone = cancel_stop(HedgeOrder(hedge.symbol, side, size, f"{res.cloid}|hedge", False, None, hedge), dict(fill.raw))
+            except Exception:
+                gone = False
+            why.append("HEDGE_STOP_CANCELLED" if gone is True else "HEDGE_STOP_CANCEL_UNCONFIRMED")
+            confirmed = confirmed and gone is True
         status = "HEDGE_FAILED_UNWOUND" if confirmed else "HEDGE_FAILED_UNWIND_INCOMPLETE"
         _journal(self.rail, "EXEC5_HEDGE_FAILED", res.cloid, self._now_ms(),
                  {"filled": filled, "hedge_status": fill.status, "hedge_filled": fill.filled_qty,
@@ -1120,6 +1354,7 @@ class PredictionArbLiveExecutor:
         if not (_ZERO <= self.min_edge_buffer < _ONE and self.polymarket_fee_bps >= 0 and _ZERO <= self.kalshi_fee_rate <= _ONE
                 and self.max_market_notional_usd > 0 and self.max_total_notional_usd > 0):
             raise ExecutorConfigError("edge buffer, fee schedule or notional caps out of range")
+        self.canary_session = CanarySession()
         self._lock = threading.RLock()
         self._halted = False
         self._positions: List[ArbPosition] = []
@@ -1210,6 +1445,8 @@ class PredictionArbLiveExecutor:
                 reasons.append("MARKET_NOTIONAL_CAP")
             if add(self.total_notional(), cost) > self.max_total_notional_usd:
                 reasons.append("TOTAL_NOTIONAL_CAP")
+            reasons += canary_reasons(self._env, cost_a, cost_b)  # I8: each leg is one order (a BUY limit: price x size + fee)
+            reasons += self.canary_session.refusals(self._env, cost, self.total_notional())   # I10: the session, both legs
             (first, f_first, p_first), (second, f_second, p_second) = sorted(
                 ((leg_a, fee_a, px[0]), (leg_b, fee_b, px[1])),
                 key=lambda t: (num(t[0].depth_shares, "depth_shares"), t[0].venue, t[0].market_id))
@@ -1263,6 +1500,7 @@ class PredictionArbLiveExecutor:
                             "first": plan.first.venue, "second": plan.second.venue}, opening=True)
             if why:
                 return ArbReceipt("REFUSED", (why,), plan)
+            self.canary_session.count(plan.cost_usd)              # I10: counted before the first leg is sent
             return self._run_pair(plan, cycle, event_key, strategy_id)
 
     def _order(self, leg: ArbLeg, shares: Decimal, cycle: str, tag: str, strategy_id: str, implied: Decimal) -> pmx.BinaryOrder:
@@ -1580,6 +1818,18 @@ class DefiClmmYieldLiveExecutor:
     eth_call_simulator: callable(request) -> {"ok": True, "bundle_id": <the bundle's id>, "tx_hashes": [...], "error": None}.
     signer_address: the account the signer signs for (default tx_signer.address, else the relay's sender_address); CLMM collect /
     mint recipients must be exactly this address.
+    debt_reader: optional callable(kind "aave" | "morpho", pool, Morpho market id hex ("" for Aave), signer address) -> the open
+    debt as an int (Aave getUserAccountData totalDebtBase, Morpho position borrowShares), read through OUR OWN RPC (the same host as
+    the relay's health_reader); without it a reduction that withdraws lending collateral is never signed (I10).
+
+    I10 (R-209) a reduction is bound to its ACTION before anything is signed (the path arming and HALT never hold must never carry
+    new risk): every selector is in REDUCTION_CALL_POLICY[action] (REPAY: approve + repay; WITHDRAW, after repay: withdraw /
+    withdrawCollateral / LP exit; DELEVERAGE: all of these; WITHDRAW / DELEVERAGE may also use the relay's owner (to, selector)
+    reduction_allowlist), never a borrow / supply / mint (NEVER_A_REDUCTION); the bundle passes the relay's own call policy
+    (relay.reduction_problem: targets, onBehalfOf / recipient == signer, approval < 2**128 to a pool the bundle then calls); and a
+    lending collateral withdrawal needs debt_reader to read exactly 0 debt on every position it withdraws from. Else
+    TX_NOT_A_REDUCTION, never signed: a REPAY that borrows, a full withdrawal with debt open, an unprovable withdrawal. A signer
+    exposing a call_policy must not allow_any_call and must list its allowed_calls (refused at construction).
     chain_probe: optional callable({"chain_id", "address", "tx_hashes"}) -> {"chain_id": echoed, "address": echoed,
     "head_block": int, "read_block": int (the block nonce and receipts were read at; must equal head_block), "head_timestamp": int,
     "nonce": the signer's on-chain nonce at read_block (int), "receipts": {tx_hash: bool}}; read-only chain state the deleverage
@@ -1590,7 +1840,8 @@ class DefiClmmYieldLiveExecutor:
                  clock_ms: Optional[Callable[[], int]] = None, emergency_hf_floor: Any = DEFAULT_EMERGENCY_HF_FLOOR,
                  max_hf_telemetry_age_ms: int = 30_000, max_fee_per_gas_wei: int = DEFAULT_MAX_FEE_PER_GAS_WEI,
                  max_slippage_bp: Any = defi.MAX_SLIPPAGE_BP, signer_address: Optional[str] = None,
-                 status_path: Any = None, chain_probe: Optional[Callable[[Mapping[str, Any]], Any]] = None) -> None:
+                 status_path: Any = None, chain_probe: Optional[Callable[[Mapping[str, Any]], Any]] = None,
+                 debt_reader: Optional[Callable[[str, str, str, str], Any]] = None) -> None:
         if not isinstance(rail, defi.DefiYieldClmmRail):
             raise ExecutorConfigError("rail must be a DefiYieldClmmRail")
         chain_id = getattr(relay, "chain_id", None)
@@ -1603,7 +1854,13 @@ class DefiClmmYieldLiveExecutor:
             raise ExecutorConfigError("tx_signer and eth_call_simulator must be callable")
         if chain_probe is not None and not callable(chain_probe):
             raise ExecutorConfigError("chain_probe must be callable or None")
+        if debt_reader is not None and not callable(debt_reader):
+            raise ExecutorConfigError("debt_reader must be callable or None")
+        policy = getattr(tx_signer, "call_policy", None)
+        if policy is not None and (getattr(policy, "allow_any_call", True) is not False or not getattr(policy, "allowed_calls", None)):
+            raise ExecutorConfigError("tx_signer call_policy must not allow_any_call and must list allowed_calls (I10)")
         self._chain_probe = chain_probe
+        self._debt_reader = debt_reader
         self._bridge = _RelayBridge(self)
         if not isinstance(rail.transport, defi.DisarmedNoopTransport):
             raise ExecutorConfigError("the rail already sends through another transport")
@@ -1632,6 +1889,7 @@ class DefiClmmYieldLiveExecutor:
                                               and int(owner, 16) != 0 else None)
         self._reduction_self_check(rail, relay)
         rail.transport = self._bridge                             # bound only once every boot check passed
+        self.canary_session = CanarySession()
         self._lock = threading.RLock()
         self._jobs: Dict[str, Tuple[Tuple[EvmTx, ...], BundleWindow, str]] = {}
         self._halted = False
@@ -1759,6 +2017,43 @@ class DefiClmmYieldLiveExecutor:
             out.append("DUPLICATE_NONCE")
         return list(dict.fromkeys(out))
 
+    def reduction_call_reasons(self, action: str, txs: Sequence[EvmTx]) -> List[str]:
+        """I10 (R-209), for well-formed txs: [] when the bundle IS the named reduction, else [TX_NOT_A_REDUCTION:<why>]."""
+        allowed = REDUCTION_CALL_POLICY.get(action, frozenset())
+        extras = frozenset(getattr(self.relay, "reduction_allowlist", None) or ()) if action != "REPAY" else frozenset()
+        calls = [(t.to.lower(), t.value_wei, t.data.lower()) for t in txs]
+        for i, (to, _, data) in enumerate(calls):
+            if data[:10] in NEVER_A_REDUCTION or (data[:10] not in allowed and (to, data[:10]) not in extras):
+                return [f"TX_NOT_A_REDUCTION:{action}:{i}:{data[:10]}"]
+        try:
+            why = self.relay.reduction_problem(calls)             # the relay's own call policy: targets, recipients, approvals
+        except Exception as e:
+            why = f"RAISED:{type(e).__name__}"
+        if why is None and any(d[:10] in COLLATERAL_WITHDRAW_SELECTORS for _, _, d in calls):
+            why = self._debt_open(calls)
+        return [] if why is None else [f"TX_NOT_A_REDUCTION:{str(why)[:80]}"]
+
+    def _debt_open(self, calls: Sequence[Tuple[str, int, str]]) -> Optional[str]:
+        """None only when debt_reader reads exactly int 0 debt on every position the bundle withdraws collateral from (the relay's
+        own N-006 reads); a withdrawal is never proven safe by the caller's word, the relay's reply or a missing reader."""
+        if self._debt_reader is None:
+            return "WITHDRAW_DEBT_UNPROVEN:NO_DEBT_READER"
+        me = self.signer_address
+        reads = evm_reduction_health_reads([(to, v, bytes.fromhex(d[2:])) for to, v, d in calls], str(me),
+                                           getattr(self.relay, "reduction_targets", None) or {})
+        if not reads:
+            return "WITHDRAW_DEBT_UNPROVEN:NO_POSITION_READ"
+        for kind, contract, market in reads:
+            try:
+                debt = self._debt_reader(kind, contract, market, me)
+            except Exception:
+                return "WITHDRAW_DEBT_UNPROVEN:READ_FAILED"
+            if type(debt) is not int or debt < 0:
+                return "WITHDRAW_DEBT_UNPROVEN:READ_MALFORMED"
+            if debt:
+                return "WITHDRAW_WITH_DEBT_OPEN"                  # REPAY first, withdraw after the debt is gone
+        return None
+
     def _window_ok(self, window: Any) -> bool:
         return isinstance(window, BundleWindow) and all(type(v) is int for v in (window.target_block, window.min_timestamp,
                                                                                   window.max_timestamp))
@@ -1784,9 +2079,26 @@ class DefiClmmYieldLiveExecutor:
             if not self._window_ok(window):
                 reasons.append("BUNDLE_WINDOW_INVALID")
             reasons += self.tx_problems(txs, opening=True)
+            worst = self._canary_worst_usd(req, txs) if isinstance(req, Mapping) and isinstance(txs, (list, tuple)) else None
+            if canary_mode(self._env):
+                if isinstance(txs, (list, tuple)) and any(getattr(t, "value_wei", 0) != 0 for t in txs):
+                    reasons.append("CANARY_NATIVE_VALUE_UNPRICED")   # native value has no USD price here
+                reasons += canary_reasons(self._env, worst)
+                reasons += self.canary_session.refusals(self._env, worst)          # I10
             if reasons:
-                return DefiReceipt("REFUSED", tuple(reasons))
-            return self._run(dict(req), tuple(txs), window, opening=True)
+                return DefiReceipt("REFUSED", tuple(dict.fromkeys(reasons)))
+            return self._run(dict(req), tuple(txs), window, opening=True, canary_usd=worst)
+
+    def _canary_worst_usd(self, req: Mapping[str, Any], txs: Sequence[Any]) -> Optional[Decimal]:
+        """I8: amount_usd x (1 + max_slippage_bp, else this executor's ceiling); None when it cannot be computed or any native value
+        rides along (it has no USD price here)."""
+        if any(getattr(t, "value_wei", 0) != 0 for t in txs):
+            return None
+        try:
+            slip = num(req.get("max_slippage_bp", self.max_slippage_bp), "max_slippage_bp")
+            return mul(num(req.get("amount_usd"), "amount_usd"), add(_ONE, div(slip, Decimal(10_000))))
+        except ExecutorInputError:
+            return None
 
     @_published
     def execute_reduction(self, req: Mapping[str, Any], txs: Sequence[EvmTx], window: BundleWindow) -> DefiReceipt:
@@ -1799,16 +2111,20 @@ class DefiClmmYieldLiveExecutor:
             if not self._window_ok(window):
                 reasons.append("BUNDLE_WINDOW_INVALID")
             reasons += self.tx_problems(txs, opening=False)
+            if not reasons:
+                reasons += self.reduction_call_reasons(action, txs)
             if reasons:
                 return DefiReceipt("REFUSED", tuple(reasons))
             return self._run(dict(req), tuple(txs), window, opening=False)
 
     def _run(self, req: Dict[str, Any], txs: Tuple[EvmTx, ...], window: BundleWindow, *, opening: bool,
-             triggered_by: Tuple[str, ...] = ()) -> DefiReceipt:
+             triggered_by: Tuple[str, ...] = (), canary_usd: Optional[Decimal] = None) -> DefiReceipt:
         d = self.rail.evaluate(req)
         if not d.allowed:
             d = self.rail.execute(req)                            # journals the refusal
             return DefiReceipt("REFUSED", d.reasons, d.warnings, d, triggered_by=triggered_by)
+        if opening:
+            self.canary_session.count(canary_usd)                 # I10: counted before the bundle is signed or sent
         cloid = d.cloid                                           # deterministic: the caller's intent_key (checked above)
         self._jobs[cloid] = (txs, window, "OPEN" if opening else "REDUCE")
         try:
@@ -1966,6 +2282,9 @@ class DefiClmmYieldLiveExecutor:
                 # mutually exclusive on chain
                 return DefiReceipt("DELEVERAGE_RETRY_NONCE_MISMATCH",
                                    (f"EXPIRED_ATTEMPT_NONCES:{','.join(str(s[0]) for s in pinned)}",), triggered_by=tuple(why))
+            bound = self.reduction_call_reasons(plan.action, plan.txs)     # I10: never signed unless the bytes ARE plan.action
+            if bound:
+                return DefiReceipt("DELEVERAGE_PLAN_INVALID", tuple(bound), triggered_by=tuple(why))
             req["intent_key"] = key
             return self._run(req, tuple(plan.txs), plan.window, opening=False, triggered_by=tuple(why))
 

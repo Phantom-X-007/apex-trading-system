@@ -259,6 +259,10 @@ def test_master_fund_ab_v2_tamper_rejection_and_protected_paths(
 # ---------------------------------------------------------------------------
 def test_all_desks_dryrun_cli_end_to_end_offline_and_tamper_guards(tmp_path: Path) -> None:
     out_file = tmp_path / "all_desks_dryrun_scorecard.json"
+    # An empty data folder, so the run is the same on every machine: without --data-dir the lake suite falls back to the main
+    # checkout's untracked data/ (the owner's PC has one, the CI runner has none), and stage 1 passed or failed with it.
+    empty_data = tmp_path / "data"
+    empty_data.mkdir()
 
     # Run as a real subprocess in offline deterministic mode (--allow-network defaults to False)
     proc = subprocess.run(
@@ -268,6 +272,8 @@ def test_all_desks_dryrun_cli_end_to_end_offline_and_tamper_guards(tmp_path: Pat
             "specialize=0",
             str(REPO_ROOT / "scripts" / "run_all_desks_dryrun.py"),
             "--synthetic",
+            "--data-dir",
+            str(empty_data),
             "--output",
             str(out_file),
         ],
@@ -277,11 +283,13 @@ def test_all_desks_dryrun_cli_end_to_end_offline_and_tamper_guards(tmp_path: Pat
         check=False,
         timeout=180,
     )
-    # Wave 57 A3 (#481): a forward record counts only when it comes from the real state folder (ORIGIN_REAL_STATE). This offline
-    # run has none, so stage 3 honestly FAILs (86 books without a real forward record) and the CLI exits 1; the other 6 stages pass.
+    # Wave 57 A3 (#481): a forward record counts only when it comes from the real state folder (ORIGIN_REAL_STATE), and a Wave-50
+    # lake domain only when real data is on disk. This offline run has neither, so stage 1 (0/13 Wave-50 consumers) and stage 3
+    # (86 books without a real forward record) honestly FAIL and the CLI exits 1; the other 5 stages pass.
     assert proc.returncode == 1, f"CLI rc={proc.returncode}:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "APEX FULL-POWER ALL-DESKS END-TO-END DRY-RUN SCORECARD" in proc.stdout
-    assert "OVERALL DRY-RUN VERDICT: FAIL (6/7 stages PASS)" in proc.stdout
+    assert "OVERALL DRY-RUN VERDICT: FAIL (5/7 stages PASS)" in proc.stdout
+    assert "(0/13 Wave-50 consumers + 7 baseline)" in proc.stdout
     assert "86 missing real forward record" in proc.stdout and " 0 missing" not in proc.stdout
     assert out_file.is_file()
 
@@ -312,13 +320,14 @@ def test_all_desks_dryrun_cli_end_to_end_offline_and_tamper_guards(tmp_path: Pat
     assert inv["bubloo_ladders_admitted"] == 2 and inv["bubloo_rugs_blocked"] == 3
 
     assert scorecard["summary"]["all_stages_passed"] is False
-    assert scorecard["summary"]["stages_passed"] == 6
+    assert scorecard["summary"]["stages_passed"] == 5
     assert len(scorecard["stages"]) == 7
     assert all(st["live_order_capable"] is False for st in scorecard["stages"])
     failed = [st for st in scorecard["stages"] if st["passed"] is not True]
-    assert [st["stage_id"] for st in failed] == ["3_forward_books_universal_scorer_86"]
-    assert failed[0]["seal_verified"] is True
-    assert failed[0]["metrics"]["books_missing_forward_record"] == failed[0]["metrics"]["active_books_total"] >= 86
+    assert [st["stage_id"] for st in failed] == ["1_lake_full_utilization_20_domains", "3_forward_books_universal_scorer_86"]
+    assert all(st["seal_verified"] is True for st in failed)
+    assert failed[0]["metrics"]["wave50_targeted_domains_covered"] == 0 and failed[0]["metrics"]["all_causal_proofs_passed"] is True
+    assert failed[1]["metrics"]["books_missing_forward_record"] == failed[1]["metrics"]["active_books_total"] >= 86
 
     # Tamper rejection on scorecard
     tampered = copy.deepcopy(scorecard)

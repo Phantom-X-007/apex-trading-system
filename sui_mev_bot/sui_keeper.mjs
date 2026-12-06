@@ -25,7 +25,6 @@ import {
   quoteDeepBookV3Clob,
 } from './deepbook_v3_prescreen.mjs';
 import {
-  DEFAULT_SHIO_MAX_DELAY_MS,
   DEFAULT_SIGNER_LOCK_DIR,
   DISARMED_EXIT_CODE,
   LANE_B_PROMOTION_REQUIRED,
@@ -44,7 +43,6 @@ import {
   enforceLiveArmingPreflight,
   parseAllowedPackages,
   resolveSignerSeam,
-  validateShioEndpoint,
 } from './ptb_signer_seam.mjs';
 import { digestBytes } from './sui_bcs_ptb.mjs';
 import { loadSuiKeypairFromEnv } from './sui_ed25519_signer.mjs';
@@ -98,8 +96,6 @@ export function loadSuiConfig(env = process.env) {
   const gasPriceTtlMs = Number(exactUint(env.SUI_MEV_GAS_PRICE_TTL_MS ?? '300000', 'gas price TTL', 1_000n, 86_400_000n));
   const rawLead = Number(exactUint(env.SUI_MEV_GAS_PRICE_REFRESH_LEAD_MS ?? '30000', 'gas price refresh lead', 0n, 3_600_000n));
   const gasPriceRefreshLeadMs = Math.min(rawLead, gasPriceTtlMs);
-  const shioEndpoint = env.APEX_SUI_SHIO_ENDPOINT?.trim() || null;
-  if (shioEndpoint && !validateShioEndpoint(shioEndpoint).ok) throw error('Invalid APEX_SUI_SHIO_ENDPOINT (HTTPS only, no credentials or query)');
   let allowedPackages;
   try {
     allowedPackages = parseAllowedPackages(env.SUI_MEV_ALLOWED_PACKAGES);
@@ -124,18 +120,17 @@ export function loadSuiConfig(env = process.env) {
     minNetProfitMist: amount(env.SUI_MEV_MIN_NET_PROFIT_MIST ?? '1', 'minimum net profit'),
     maxAgeMs: epochMs(env.SUI_MEV_MAX_AGE_MS ?? '5000'),
     maxCheckpointLag: amount(env.SUI_MEV_MAX_CHECKPOINT_LAG ?? '3', 'max checkpoint lag', 0n),
-    shioBidBps: exactUint(env.SUI_MEV_SHIO_BID_BPS ?? '0', 'Shio bid bps', 0n, 10_000n),
     devInspectConcurrency: Number(exactUint(env.SUI_MEV_DEVINSPECT_CONCURRENCY ?? '8', 'devInspect concurrency', 1n, 32n)),
     gasPriceTtlMs,
     gasPriceRefreshLeadMs,
+    gasBidBps: exactUint(env.SUI_MEV_GAS_BID_BPS ?? '2000', 'gas bid share', 0n, 10_000n),
+    gasPriceMaxMultiple: exactUint(env.SUI_MEV_GAS_PRICE_MAX_MULTIPLE ?? '10', 'gas price multiple', 1n, 20n),
     balanceCacheTtlMs: Number(exactUint(env.SUI_MEV_BALANCE_CACHE_TTL_MS ?? '0', 'balance cache TTL', 0n, BigInt(MAX_BALANCE_CACHE_TTL_MS))),
     handoffCheckpointRecheckMs: Number(exactUint(env.SUI_MEV_HANDOFF_RECHECK_MS ?? '500', 'handoff checkpoint recheck ms', 0n, 5_000n)),
     streamPollMs: Number(exactUint(env.SUI_MEV_STREAM_POLL_MS ?? '250', 'stream poll ms', 50n, 10_000n)),
     // Wave 58 PR-B7 live signer / producer settings (none of them arms anything; SUI_MEV_LIVE_ARMED=1 + the CLI preflight do).
     registryFile: env.SUI_MEV_REGISTRY_FILE ? resolve(env.SUI_MEV_REGISTRY_FILE) : null,
     allowedPackages: Object.freeze([...allowedPackages]),
-    shioEndpoint,
-    shioMaxDelayMs: Number(exactUint(env.APEX_SUI_SHIO_MAX_DELAY_MS ?? String(DEFAULT_SHIO_MAX_DELAY_MS), 'Shio max delay', 50n, 10_000n)),
     allowLegacyJsonRpc: env.APEX_SUI_ALLOW_LEGACY_JSONRPC === '1',
     signerLockDir: env.SUI_MEV_SIGNER_LOCK_DIR ? resolve(env.SUI_MEV_SIGNER_LOCK_DIR) : DEFAULT_SIGNER_LOCK_DIR,
   });
@@ -191,44 +186,60 @@ export function createSuiBreaker({
   let opened = false;
   let fault;
 
-  function assessment(nowMs, revertMist) {
+  function assessment(nowMs, update) {
     if (fault) return { blocked: true, reason: fault };
     try {
       const now = epochMs(nowMs);
       const halted = Boolean(stat(haltPath));
-      if (halted && revertMist === undefined) return { blocked: true, reason: 'HALT' };
+      if (halted && !update) return { blocked: true, reason: 'HALT' };
       mkdirSync(stateDir, { recursive: true });
       const info = stat(statePath);
       if (!info && opened) throw error('Sui breaker state is missing');
       const state = info ? readJson(statePath, info) : { version: 1, tripped: false, reverts: [] };
-      if (!info) writeAtomic(statePath, stringify(state) + '\n', true);
+      if (!info) durableAtomicWrite(statePath, stringify(state) + '\n', { exclusive: true });
       if (state?.version !== 1 || typeof state.tripped !== 'boolean' || !Array.isArray(state.reverts)) {
         throw error('Invalid Sui breaker state');
       }
-      if (state.tripped) return { blocked: true, reason: 'BREAKER_TRIPPED' };
-      const reverts = state.reverts.map((entry) => {
+      state.unresolved ??= 0;
+      state.quarantined ??= [];
+      if (!Number.isInteger(state.unresolved) || state.unresolved < 0 || state.unresolved > 3 ||
+          !Array.isArray(state.quarantined)) throw error('Invalid Sui submission breaker state');
+      for (const entry of state.quarantined) {
+        if (typeof entry.coinId !== 'string' || !entry.coinId || typeof entry.accounted !== 'boolean') {
+          throw error('Invalid Sui gas coin quarantine');
+        }
+        if (entry.version !== null) amount(entry.version, 'quarantined coin version');
+        amount(entry.budgetMist, 'quarantined gas budget');
+        if (entry.expirationEpoch !== null) amount(entry.expirationEpoch, 'expiration epoch', 0n);
+      }
+      state.reverts = state.reverts.map((entry) => {
         const at = epochMs(entry.at);
         if (at > now) throw error('Invalid Sui breaker timestamp');
         return { at, mist: amount(entry.mist, 'recorded revert gas') };
       }).filter(({ at }) => now - at < window);
-      if (revertMist !== undefined) reverts.push({ at: now, mist: amount(revertMist, 'revert gas') });
-      const spentMist = reverts.reduce((sum, entry) => sum + entry.mist, 0n);
-      const tripped = spentMist >= limit;
-      if (revertMist !== undefined || tripped) {
-        const body = stringify({ version: 1, tripped, reverts });
+      const dirty = update?.(state, now);
+      const spentMist = state.reverts.reduce((sum, entry) => sum + entry.mist, 0n);
+      const haltReason = state.haltReason ?? (state.unresolved === 3
+        ? 'three consecutive unresolved submissions' : 'rolling revert gas limit reached');
+      const tripped = state.tripped || spentMist >= limit || state.unresolved === 3;
+      if (dirty || (tripped && !state.tripped)) {
+        state.tripped = tripped;
+        if (tripped) state.haltReason = haltReason;
+        const body = stringify(state);
         if (Buffer.byteLength(body) > MAX_FILE_BYTES) throw error('Sui breaker state exceeds size limit');
-        writeAtomic(statePath, body + '\n');
+        durableAtomicWrite(statePath, body + '\n');
       }
       opened = true;
-      if (halted) return { blocked: true, reason: 'HALT', spentMist };
-      if (!tripped) return { blocked: false, reason: 'READY', spentMist };
+      const fields = { spentMist, quarantined: state.quarantined };
+      if (halted) return { blocked: true, reason: 'HALT', ...fields };
+      if (!tripped) return { blocked: false, reason: 'READY', ...fields };
       try {
-        writeHalt(haltPath, redactUrl('HALT: rolling revert gas limit reached') + '\n');
+        writeHalt(haltPath, `HALT: ${haltReason}\n`);
         if (!stat(haltPath)) throw error('Sui HALT latch is missing');
       } catch {
         fault = 'HALT_WRITE_FAILED';
       }
-      return { blocked: true, reason: fault ?? 'BREAKER_TRIPPED', spentMist };
+      return { blocked: true, reason: fault ?? 'BREAKER_TRIPPED', ...fields };
     } catch {
       fault = 'BREAKER_STATE_ERROR';
       return { blocked: true, reason: fault };
@@ -237,7 +248,54 @@ export function createSuiBreaker({
 
   return Object.freeze({
     status: (nowMs = Date.now()) => assessment(nowMs),
-    recordRevert: (mist, nowMs = Date.now()) => assessment(nowMs, mist),
+    recordRevert: (mist, nowMs = Date.now()) => assessment(nowMs, (state, at) => {
+      state.reverts.push({ at, mist: amount(mist, 'revert gas') });
+      return true;
+    }),
+    recordSubmission(pending, status, mist, fallbackBudget, nowMs) {
+      return assessment(nowMs, (state, at) => {
+        const id = stringify([pending.fingerprint, pending.txDigest, pending.ptbId, pending.timestampMs]);
+        // This state is committed before unlinking the pre-send journal. A crash can replay the transition.
+        if (state.lastSubmission === id) return false;
+        if (status !== 'unresolved' && state.unresolved === 0 && (status !== 'failure' || mist <= 0n)) return false;
+        state.lastSubmission = id;
+        if (status === 'unresolved') {
+          state.unresolved = Math.min(3, state.unresolved + 1);
+          if (pending.gasCoinId) {
+            state.quarantined.push({
+              coinId: pending.gasCoinId,
+              version: pending.gasCoinVersion == null ? null : amount(pending.gasCoinVersion, 'journaled coin version').toString(),
+              expirationEpoch: pending.epoch == null ? null : amount(pending.epoch, 'expiration epoch', 0n).toString(),
+              budgetMist: amount(pending.gasBudgetMist ?? fallbackBudget, 'journaled gas budget').toString(),
+              txDigest: pending.txDigest ?? null,
+              fingerprint: pending.fingerprint,
+              accounted: false,
+            });
+          }
+        } else {
+          state.unresolved = 0;
+          if (status === 'failure' && mist > 0n) state.reverts.push({ at, mist });
+        }
+        return true;
+      });
+    },
+    quarantines(nowMs) {
+      const state = assessment(nowMs, () => false);
+      if (!state.quarantined) throw error(state.reason);
+      return state.quarantined;
+    },
+    observeQuarantinedCoin(entry, { advanced, expired, confirmedSuccess }, nowMs) {
+      return assessment(nowMs, (state, at) => {
+        const current = state.quarantined.find((item) => item.coinId === entry.coinId && item.txDigest === entry.txDigest);
+        if (!current) return false;
+        if (advanced && !current.accounted) {
+          if (!confirmedSuccess) state.reverts.push({ at, mist: amount(current.budgetMist, 'quarantined gas budget') });
+          current.accounted = true;
+        }
+        if (expired) state.quarantined.splice(state.quarantined.indexOf(current), 1);
+        return true;
+      });
+    },
   });
 }
 
@@ -254,6 +312,20 @@ function writeStatus(stateDir, report) {
 function valueInMist(units, assetType, valuation) {
   if (/^0x0*2::sui::SUI$/.test(assetType.trim())) return units;
   return units * amount(valuation?.numerator, 'price numerator') / amount(valuation?.denominator, 'price denominator');
+}
+
+function competitiveGasPrice(referencePrice, winner, config) {
+  const reference = amount(referencePrice, 'reference gas price');
+  const { computationCost } = winner;
+  const extraBudget = config.maxGasBudgetMist - winner.grossGasMist;
+  const edge = winner.grossEdgeMist - winner.grossGasMist - config.minNetProfitMist;
+  if (edge <= 0n) return reference;
+  // Only computation fees scale with price. Storage rebates never finance the premium.
+  const share = winner.quote.directNetMist * (config.gasBidBps ?? 2000n) / 10_000n;
+  const extra = [share, edge, extraBudget].reduce((a, b) => a < b ? a : b);
+  const bid = reference + extra * reference / computationCost;
+  const cap = reference * (config.gasPriceMaxMultiple ?? 10n);
+  return [bid, cap, (1n << 64n) - 1n].reduce((a, b) => a < b ? a : b);
 }
 
 function observedProfit(inspection, ptb) {
@@ -316,29 +388,42 @@ export function createSuiKeeper({
   let gasPoolLoadAttemptMs = null;
   let gasPoolResyncAttemptMs = null;
   const GAS_POOL_RELOAD_BACKOFF_MS = 30_000; // a failed coin load is retried at most every 30 s (no per-tick RTT)
-  /** Re-read quarantined (`needsResync`) chain coins so a settled / expired submission never shrinks the pool forever. */
-  async function resyncQuarantinedCoins() {
-    if (!config.operator || activeGasPool?.source !== 'CHAIN' || activeGasPool.needsResyncCount() === 0) return;
+  /** Re-read quarantined chain coins. The durable lock survives pool reload and process restart. */
+  async function resyncQuarantinedCoins(head) {
+    if (!config.operator) return;
     const nowMs = epochMs(now());
+    const locked = new Set(breaker.quarantines(nowMs).map((entry) => entry.coinId));
+    activeGasPool?.resyncCoins([], locked);
+    if (!locked.size && (activeGasPool?.source !== 'CHAIN' || activeGasPool.needsResyncCount() === 0)) return;
     if (gasPoolResyncAttemptMs !== null && nowMs - gasPoolResyncAttemptMs < GAS_POOL_RELOAD_BACKOFF_MS) return;
     gasPoolResyncAttemptMs = nowMs;
     try {
+      if (!head) {
+        if (cachedChainId === null) {
+          const chain = await rpc.sui_getChainIdentifier();
+          if (chain !== config.chainIdentifier) return;
+          cachedChainId = chain;
+        }
+        head = (await checkpointLegacy()).head;
+      }
+      if (!fresh(head.timestamp)) return;
       const coins = await SuiGasCoinPoolN16.loadCoinsFromChain(rpc, { owner: config.operator });
-      activeGasPool.resyncCoins(coins);
+      const retained = locked.size ? await submissionSeam.resyncQuarantinedCoins(coins, head.epoch) : locked;
+      activeGasPool?.resyncCoins(coins, retained);
+      return locked.size > 0;
     } catch {
       // Still quarantined; retried after the backoff. A quarantined coin is never leased.
     }
   }
   async function ensureGasPool() {
-    if (activeGasPool) {
-      await resyncQuarantinedCoins();
-      return activeGasPool;
-    }
+    if (activeGasPool) return activeGasPool;
     const nowMs = epochMs(now());
     if (gasPoolLoadAttemptMs !== null && nowMs - gasPoolLoadAttemptMs < GAS_POOL_RELOAD_BACKOFF_MS) return null;
     gasPoolLoadAttemptMs = nowMs;
     try {
-      activeGasPool = await SuiGasCoinPoolN16.fromChain(rpc, { owner: config.operator, env: { SUI_MEV_LIVE_ARMED: '0' } });
+      const pool = await SuiGasCoinPoolN16.fromChain(rpc, { owner: config.operator, env: { SUI_MEV_LIVE_ARMED: '0' } });
+      pool.resyncCoins([], new Set(breaker.quarantines(epochMs(now())).map((entry) => entry.coinId)));
+      activeGasPool = pool;
       gasPoolLoadError = null;
     } catch (err) {
       gasPoolLoadError = String(err?.code ?? 'GAS_COINS_LOAD_FAILED');
@@ -609,6 +694,7 @@ export function createSuiKeeper({
       if (blocked === 'SUBMISSION_RECONCILIATION_REQUIRED') {
         await refreshOperatorGasDuringReconciliation(report, rttMetrics);
       }
+      if (config.liveArmed && (blocked === 'HALT' || blocked === 'BREAKER_TRIPPED')) await resyncQuarantinedCoins();
       return finalizeMetrics(blocked);
     }
 
@@ -728,6 +814,10 @@ export function createSuiKeeper({
     }
 
     if (!fresh(head.timestamp)) return finalizeMetrics('STALE_CHECKPOINT');
+    if (await resyncQuarantinedCoins(head)) {
+      const blocked = gate();
+      if (blocked) return finalizeMetrics(blocked);
+    }
 
     const entries = await candidates({ rpc, checkpoint: head.seq, checkpointMs: head.timestamp });
     if (!Array.isArray(entries) || entries.length > MAX_CANDIDATES) {
@@ -862,14 +952,12 @@ export function createSuiKeeper({
       try {
         const profit = observedProfit(inspection, item.ptb);
         const grossEdgeMist = valueInMist(profit, item.ptb.assetType, item.entry.valuation);
-        const grossGasMist =
-          exactUint(inspection.effects.gasUsed?.computationCost, 'computation cost', 1n) +
-          exactUint(inspection.effects.gasUsed?.storageCost, 'storage cost', 0n);
+        const computationCost = exactUint(inspection.effects.gasUsed?.computationCost, 'computation cost', 1n);
+        const grossGasMist = computationCost + exactUint(inspection.effects.gasUsed?.storageCost, 'storage cost', 0n);
         const quote = evaluatePtbProfitability({
           grossEdgeMist,
           gasUsed: inspection.effects.gasUsed,
           minNetProfitMist: config.minNetProfitMist,
-          shioBidBps: config.shioBidBps,
           nowMs: now(),
           checkpointMs: head.timestamp,
           oracleMs: item.oracleMs,
@@ -879,7 +967,7 @@ export function createSuiKeeper({
           report.rejected += 1;
           continue;
         }
-        profitableCandidates.push({ item, profit, grossEdgeMist, quote, grossGasMist });
+        profitableCandidates.push({ item, profit, grossEdgeMist, quote, grossGasMist, computationCost });
       } catch {
         report.rejected += 1;
       }
@@ -938,8 +1026,6 @@ export function createSuiKeeper({
           grossEdgeMist,
           gasMist: quote.gasMist,
           directNetMist: quote.directNetMist,
-          shioBidMist: quote.shio.bidMist,
-          shioNetMist: quote.shioNetMist,
           ...(gasPoolLease ? { gasPoolLease } : {}),
         };
       }
@@ -976,8 +1062,6 @@ export function createSuiKeeper({
       grossEdgeMist: winner.grossEdgeMist,
       gasMist: winner.quote.gasMist,
       directNetMist: winner.quote.directNetMist,
-      shioBidMist: winner.quote.shio.bidMist,
-      shioNetMist: winner.quote.shioNetMist,
     };
 
     // Sui VM checks gross charged gas (computationCost + storageCost) against gasBudget BEFORE storageRebate is refunded.
@@ -985,6 +1069,9 @@ export function createSuiKeeper({
       return finalizeMetrics('SIMULATED_GAS_ABOVE_BUDGET');
     }
 
+    const bid = competitiveGasPrice(gasPrice, winner, config);
+    report.latestQuote.referenceGasPrice = gasPrice;
+    report.latestQuote.bidGasPrice = bid.toString();
     const ptbId = `sui_seam_${head.seq.toString()}_${++tickSeq}`;
     const outcomeReason = await submissionSeam.submit({
       row: {
@@ -996,7 +1083,7 @@ export function createSuiKeeper({
         sharedObjects: winner.item.entry.sharedObjects,
       },
       bytes: winner.item.bytes,
-      gasPrice,
+      gasPrice: bid,
       head,
       headFetchedAtMs,
       report,
@@ -1699,12 +1786,8 @@ async function runArmedCli({ once, streamMode, pollMs, effectiveEnv, deps, stdou
       env: effectiveEnv,
       allowedPackages,
       allowLegacyJsonRpc: config.allowLegacyJsonRpc,
-      shioMaxDelayMs: config.shioMaxDelayMs,
       now,
-      ...(deps.fetch ? { fetch: deps.fetch } : {}),
-      ...(deps.shio !== undefined ? { shio: deps.shio } : {}),
       ...(deps.haltFiles ? { haltFiles: deps.haltFiles } : {}),
-      ...(deps.sleep ? { sleep: deps.sleep } : {}),
     });
     keeper = createSuiKeeper({
       config,

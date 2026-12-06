@@ -89,6 +89,8 @@ def _make_clean_fixture(root: Path, server_src: str = _DEFAULT_SERVER_PY) -> Non
         encoding="utf-8",
     )
     (root / "apex/app/static/v2/app.js").write_text("const OK = 1;\n", encoding="utf-8")
+    # W66: an empty strategy_purity scan now fails, so the clean fixture carries one pure strategy module.
+    (root / "apex/strategies/clean.py").write_text("def score(x):\n    return x\n", encoding="utf-8")
     (root / "contracts/Clean.sol").write_text("// SPDX-License-Identifier: MIT\npragma solidity ^0.8.24;\n", encoding="utf-8")
     (root / "mev_bot/clean.mjs").write_text("export const RPC = 'https://rpc.hyperliquid.xyz/evm';\n", encoding="utf-8")
 

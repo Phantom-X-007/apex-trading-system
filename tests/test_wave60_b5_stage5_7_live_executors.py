@@ -100,6 +100,8 @@ class FakeDeribit:
 
 
 class FakeHedgeRouter:
+    hedge_venue = "deribit"                    # a declared non-HL hedge (I9): no HL account to check
+
     def __init__(self, answers=None, clock=None, advance_ms=0):
         self.answers = list(answers or [])
         self.orders: list = []
@@ -115,6 +117,10 @@ class FakeHedgeRouter:
         if callable(ans):
             return ans(order)
         return ans
+
+
+# these suites test full-size behaviour: an unset APEX_MAINNET_MODE is the canary (I8), so FULL is explicit
+FULL_MODE = {"APEX_MAINNET_MODE": "LIVE_MAINNET_FULL"}
 
 
 def option_order(side="BUY", amount="1", option_type="P", strike=90000, **kw):
@@ -142,7 +148,7 @@ def stage5(tmp_path, *, venue=None, router=None, armed=True, clock=None, **kw):
     venue = venue if venue is not None else FakeDeribit()
     rail = drb.DeribitOptionsRail(tmp_path / "drb.json", proof_gate_passed=True, env={"APEX_DERIBIT_LIVE_ARMED": "1"}, now_ms=clock)
     router = router if router is not None else FakeHedgeRouter()
-    ex = X.DeribitVolLiveExecutor(rail, venue, router, env={X.STAGE5_ARM_ENV: "1"} if armed else {}, now_ms=clock, **kw)
+    ex = X.DeribitVolLiveExecutor(rail, venue, router, env={X.STAGE5_ARM_ENV: "1", **FULL_MODE} if armed else {}, now_ms=clock, **kw)
     return ex, rail, venue, router, clock
 
 
@@ -206,6 +212,7 @@ def test_stage5_partial_fill_cancels_remainder_then_hedges_only_what_filled(tmp_
         seen_at_hedge.append([c[0] for c in venue.calls])
         return {"status": "FILLED", "filled_qty": order.qty}
 
+    hedge.hedge_venue = "deribit"
     ex, rail, venue, router, _ = stage5(tmp_path, venue=venue, router=hedge)
     r = ex.execute_option_with_hedge(option_order(), option_delta=D("-0.4"), hedge=hedge_spec(), margin=margin())
     assert r.status == "HEDGED" and r.filled_contracts == D("0.5") and r.hedge_qty == D("0.200")
@@ -525,7 +532,7 @@ def stage6(tmp_path, *, poly=None, kalshi=None, armed=True, **kw):
     kalshi = kalshi or FakeBinaryVenue("kalshi")
     rail = pmx.PredictionMarketsRail(tmp_path / "pm.json", proof_gate_passed=True, env={"APEX_PREDICTION_LIVE_ARMED": "1"},
                                      now_ms=clock, min_edge_bp=D("100"), max_market_loss_usd=D("500"))
-    ex = X.PredictionArbLiveExecutor(rail, poly, kalshi, env={X.STAGE6_ARM_ENV: "1"} if armed else {}, now_ms=clock, **kw)
+    ex = X.PredictionArbLiveExecutor(rail, poly, kalshi, env={X.STAGE6_ARM_ENV: "1", **FULL_MODE} if armed else {}, now_ms=clock, **kw)
     return ex, rail, poly, kalshi
 
 
@@ -866,7 +873,7 @@ def stage7(tmp_path, *, armed=True, rail_armed=True, relay_armed=True, sim="ok",
     relay = make_relay(poster, armed=relay_armed, allow_network=allow_network)
     signer, simulator = Signer(), Simulator(sim)
     ex = X.DefiClmmYieldLiveExecutor(rail, relay, tx_signer=signer, eth_call_simulator=simulator,
-                                     env={X.STAGE7_ARM_ENV: "1"} if armed else {}, clock_ms=clock, chain_probe=chain)
+                                     env={X.STAGE7_ARM_ENV: "1", **FULL_MODE} if armed else {}, clock_ms=clock, chain_probe=chain)
     return ex, rail, relay, poster, signer, simulator, clock
 
 
@@ -1000,7 +1007,8 @@ def test_stage7_reduction_eth_call_failure_is_a_warning_not_a_block(tmp_path):
     assert r.status == relay_mod.STATE_SENT and any(w.startswith("ETH_CALL_SIMULATION_NOT_OK") for w in r.warnings)
     r = ex.execute_reduction({"action": "WITHDRAW", "protocol": "aave_v3", "contract": POOL, "intent_key": "wd-2",
                               "amount_usd": "100"}, [tx(data=withdraw_data(), nonce=31)], WINDOW)
-    assert r.status == "BLOCKED" and r.transport_result["code"] == "NOT_ARMED", r   # W65 N-006: no HF reading, disarmed
+    assert r.status == "REFUSED" and r.reasons == ("TX_NOT_A_REDUCTION:WITHDRAW_DEBT_UNPROVEN:NO_DEBT_READER",), r   # W66 R-209
+    assert len(signer.signed) == 1                                           # only the repay was ever signed
     r = ex.execute_reduction({"action": "WITHDRAW", "protocol": "aave_v3", "contract": POOL, "amount_usd": "100"},
                              [tx(nonce=30)], WINDOW)
     assert r.status == "REFUSED" and "INTENT_KEY_INVALID" in r.reasons

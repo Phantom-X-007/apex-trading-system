@@ -372,12 +372,17 @@ def test_f02_microstructure_l2_queue_fill_and_duckdb_fixture(tmp_path: Path) -> 
     df_d.to_parquet(tmp_path / "depth" / "BTCUSDT.parquet")
 
     mined = data_catalog.mine_depth_and_m1_duckdb(tmp_path, "BTC", m1_start_utc="2025-01-01 00:00:00")
-    assert mined["available"] is True
-    assert mined["has_m1"] is True
-    assert mined["has_depth"] is True
-    assert len(mined["m1_bars"]) == 600
-    assert mined["depth_summary"]["row_count"] == 30
-    assert len(mined["m5_bars"]) >= 100
+    import importlib.util
+
+    if importlib.util.find_spec("duckdb") is not None:
+        assert mined["available"] is True
+        assert mined["has_m1"] is True
+        assert mined["has_depth"] is True
+        assert len(mined["m1_bars"]) == 600
+        assert mined["depth_summary"]["row_count"] == 30
+        assert len(mined["m5_bars"]) >= 100
+    else:  # DuckDB is optional (not in requirements.lock, so absent on the CI runner): the miner must degrade honestly, never fabricate
+        assert mined["available"] is False
 
     # Offline CI fallback
     missing = data_catalog.mine_depth_and_m1_duckdb(NO_DATA_DIR, "BTC")

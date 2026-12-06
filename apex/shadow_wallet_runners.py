@@ -32,7 +32,7 @@ import re
 import sys
 import tempfile
 import time
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
@@ -77,7 +77,9 @@ def _dec(value: Any, places: int = 6) -> Optional[str]:
         return None
     if not number.is_finite():
         return None
-    return format(number.quantize(Decimal(1).scaleb(-places)), "f")
+    # Explicit rounding: ccxt's precision helpers leave the calling thread's Decimal context at ROUND_HALF_UP, so a quantize that
+    # read the ambient context printed 1.005 as "1.01" or "1.00" depending on what else had run in the process.
+    return format(number.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_EVEN), "f")
 
 
 def _int(value: Any) -> Optional[int]:

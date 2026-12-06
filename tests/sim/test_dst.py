@@ -176,8 +176,9 @@ def test_the_clock_drives_sleep_now_and_the_defaults_bound_at_import(monkeypatch
     t = time.time()
     time.sleep(3600)
     assert time.time() - t == pytest.approx(3600) and str(pd.Timestamp.now(tz="UTC")) == "2026-11-24 01:00:30+00:00"
-    assert hx.confirmed_halt.__defaults__[0] == c.sleep                         # the 20-second confirmation is simulated time
-    assert se.state_lock.__wrapped__.__defaults__[-1] == c.sleep
+    import inspect                         # by name, not position: #633 added degrade_token after state_lock's pause
+    assert inspect.signature(hx.confirmed_halt).parameters["pause"].default == c.sleep   # the 20-second confirmation is simulated time
+    assert inspect.signature(se.state_lock.__wrapped__).parameters["pause"].default == c.sleep
 
 
 # ---------------------------------------------------------------------------------------------------- the harness's own checks
