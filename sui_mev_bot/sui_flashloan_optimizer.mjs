@@ -81,7 +81,9 @@ export const SUI_FLASHLOAN_LENDERS = Object.freeze({
   CETUS_FLASH_SWAP: Object.freeze({
     source: 'CETUS_FLASH_SWAP',
     order: 1,
-    defaultFeeBps: 0n,
+    defaultFeeBps: null, // Cetus flash_swap pays pool swap fee; caller must supply explicit positive feeBps/feePpm
+    requiresExplicitPositiveFee: true,
+    requiresPoolDisjointFromRoute: true,
     protocol: 'cetus',
     zeroContract: true,
     receiptPattern: 'flash_swap/repay_flash_swap',
@@ -1096,22 +1098,77 @@ export function optimizeSplitExecution(pools, totalIn, { requireFullFill = false
   if (!Array.isArray(pools) || pools.length === 0) {
     throw new SuiFlashloanOptimizerError('EMPTY_POOL_LIST', 'pools must be a non-empty array');
   }
-  // Pre-normalize CLMM pools once so hot water-filling and refinement loops never re-validate ticks.
-  const normPools = pools.map((p) => (detectPoolKind(p) === 'clmm' && p._normalizedClmm !== true ? normalizeClmmPool(p) : p));
+  // Pre-normalize usable pools once; an at-limit or unusable pool (e.g. CLMM_INVALID_LIMIT) is skipped
+  // instead of sinking the entire leg (only fails when all pools in the leg are unusable).
+  const normPools = [];
+  const origIndices = [];
+  const skippedPools = [];
+  for (let i = 0; i < pools.length; i += 1) {
+    const raw = pools[i];
+    try {
+      const kind = detectPoolKind(raw);
+      const normalized = kind === 'clmm' && raw._normalizedClmm !== true ? normalizeClmmPool(raw) : raw;
+      // Validate non-CLMM pool specs upfront (e.g. malformed CLOB book / zero CPMM reserves) so broken pools skip cleanly.
+      if (kind !== 'clmm' && kind !== 'custom') {
+        quoteSuiPoolSwap(normalized, 0n, { failSoft: true });
+      }
+      normPools.push(normalized);
+      origIndices.push(i);
+    } catch (err) {
+      if (err instanceof SuiFlashloanOptimizerError || err instanceof DeepBookV3Error) {
+        skippedPools.push(Object.freeze({
+          poolIndex: i,
+          poolId: raw?.poolId ?? raw?.objectId ?? raw?.id ?? null,
+          venue: typeof raw?.venue === 'string' ? raw.venue.toLowerCase() : null,
+          reason: err.code,
+        }));
+        continue;
+      }
+      throw err;
+    }
+  }
 
-  // 1. Evaluate every single pool at full `input` to establish the provable single-pool floor.
+  if (normPools.length === 0) {
+    return Object.freeze({
+      ok: false,
+      totalIn: input,
+      amountInUsed: 0n,
+      amountOut: 0n,
+      splitUsed: false,
+      allocations: Object.freeze([]),
+      bestSinglePoolOut: 0n,
+      bestSinglePoolIndex: -1,
+      splitGainOverSingle: 0n,
+      exhausted: true,
+      skippedPools: Object.freeze(skippedPools),
+    });
+  }
+
+  const remapAllocations = (allocs) => allocs.map((a) => Object.freeze({
+    ...a,
+    poolIndex: origIndices[a.poolIndex],
+  }));
+
+  // 1. Evaluate every usable single pool at full `input` to establish the provable single-pool floor.
   let bestSingle = null;
-  let bestSingleIdx = -1;
+  let bestSingleNormIdx = -1;
   for (let i = 0; i < normPools.length; i += 1) {
-    const q = quoteSuiPoolSwap(normPools[i], input, { failSoft: true });
+    let q;
+    try {
+      q = quoteSuiPoolSwap(normPools[i], input, { failSoft: true });
+    } catch (err) {
+      if (err instanceof SuiFlashloanOptimizerError || err instanceof DeepBookV3Error) continue;
+      throw err;
+    }
     if (!q.ok) continue;
     if (requireFullFill && q.exhausted) continue;
     if (bestSingle === null || q.amountOut > bestSingle.amountOut) {
       bestSingle = q;
-      bestSingleIdx = i;
+      bestSingleNormIdx = i;
     }
   }
 
+  const bestSingleOrigIdx = bestSingleNormIdx >= 0 ? origIndices[bestSingleNormIdx] : -1;
   const singleCandidate = bestSingle
     ? {
       ok: true,
@@ -1119,7 +1176,7 @@ export function optimizeSplitExecution(pools, totalIn, { requireFullFill = false
       amountInUsed: bestSingle.amountInUsed,
       exhausted: bestSingle.exhausted,
       allocations: [Object.freeze({
-        poolIndex: bestSingleIdx,
+        poolIndex: bestSingleNormIdx,
         poolId: bestSingle.poolId,
         venue: bestSingle.venue,
         kind: bestSingle.kind,
@@ -1147,6 +1204,7 @@ export function optimizeSplitExecution(pools, totalIn, { requireFullFill = false
         bestSinglePoolIndex: -1,
         splitGainOverSingle: 0n,
         exhausted: true,
+        skippedPools: Object.freeze(skippedPools),
       });
     }
     return Object.freeze({
@@ -1155,15 +1213,16 @@ export function optimizeSplitExecution(pools, totalIn, { requireFullFill = false
       amountInUsed: singleCandidate.amountInUsed,
       amountOut: singleCandidate.amountOut,
       splitUsed: false,
-      allocations: Object.freeze(singleCandidate.allocations),
+      allocations: Object.freeze(remapAllocations(singleCandidate.allocations)),
       bestSinglePoolOut: singleCandidate.amountOut,
-      bestSinglePoolIndex: bestSingleIdx,
+      bestSinglePoolIndex: bestSingleOrigIdx,
       splitGainOverSingle: 0n,
       exhausted: singleCandidate.exhausted,
+      skippedPools: Object.freeze(skippedPools),
     });
   }
 
-  // 2. Run water-filling across all pools, plus CLOB minSize-seeded variants if any CLOB pool was skipped.
+  // 2. Run water-filling across all usable pools, plus CLOB minSize-seeded variants if any CLOB pool was skipped.
   const candidates = [];
   if (singleCandidate) candidates.push(singleCandidate);
 
@@ -1216,9 +1275,10 @@ export function optimizeSplitExecution(pools, totalIn, { requireFullFill = false
       splitUsed: false,
       allocations: Object.freeze([]),
       bestSinglePoolOut: bestSingleOut,
-      bestSinglePoolIndex: bestSingleIdx,
+      bestSinglePoolIndex: bestSingleOrigIdx,
       splitGainOverSingle: 0n,
       exhausted: true,
+      skippedPools: Object.freeze(skippedPools),
     });
   }
 
@@ -1228,11 +1288,12 @@ export function optimizeSplitExecution(pools, totalIn, { requireFullFill = false
     amountInUsed: winner.amountInUsed,
     amountOut: winner.amountOut,
     splitUsed: winner.activeCount >= 2,
-    allocations: Object.freeze(winner.allocations),
+    allocations: Object.freeze(remapAllocations(winner.allocations)),
     bestSinglePoolOut: bestSingleOut,
-    bestSinglePoolIndex: bestSingleIdx,
+    bestSinglePoolIndex: bestSingleOrigIdx,
     splitGainOverSingle: winner.amountOut - bestSingleOut,
     exhausted: winner.exhausted,
+    skippedPools: Object.freeze(skippedPools),
   });
 }
 
@@ -1273,7 +1334,13 @@ export function quoteMultiHopCycle(legs, borrowAmount, { allowSplit = true, requ
       let best = null;
       let bestIdx = -1;
       for (let p = 0; p < legPools.length; p += 1) {
-        const q = quoteSuiPoolSwap(legPools[p], current, { failSoft: true });
+        let q;
+        try {
+          q = quoteSuiPoolSwap(legPools[p], current, { failSoft: true });
+        } catch (err) {
+          if (err instanceof SuiFlashloanOptimizerError || err instanceof DeepBookV3Error) continue;
+          throw err;
+        }
         if (!q.ok || (requireFullFill && q.exhausted)) continue;
         if (best === null || q.amountOut > best.amountOut) {
           best = q;
@@ -1386,15 +1453,46 @@ export function normalizeFlashloanLender(raw, index = 0) {
     `lenders[${index}].minBorrow`,
     { min: 1n },
   );
-  const feePpm = resolveFeePpm(raw, spec.defaultFeeBps * 100n);
-  const feeBps = raw.feeBps !== undefined && raw.feeBps !== null
-    ? toExactBigInt(raw.feeBps, `lenders[${index}].feeBps`, { min: 0n, max: BPS - 1n })
+  const hasExplicitFee =
+    raw.feePpm !== undefined && raw.feePpm !== null ||
+    raw.fee_ppm !== undefined && raw.fee_ppm !== null ||
+    raw.feeBps !== undefined && raw.feeBps !== null ||
+    raw.fee_bps !== undefined && raw.fee_bps !== null ||
+    raw.poolFeePpm !== undefined && raw.poolFeePpm !== null ||
+    raw.poolFeeBps !== undefined && raw.poolFeeBps !== null;
+  if (spec.requiresExplicitPositiveFee && !hasExplicitFee) {
+    throw new SuiFlashloanOptimizerError(
+      'CETUS_FLASH_SWAP_FEE_REQUIRED',
+      `lenders[${index}] (${source}) requires an explicit positive pool swap fee (feeBps/feePpm > 0)`,
+    );
+  }
+  const feeSource = {
+    feePpm: raw.feePpm ?? raw.poolFeePpm,
+    fee_ppm: raw.fee_ppm,
+    feeBps: raw.feeBps ?? raw.poolFeeBps,
+    fee_bps: raw.fee_bps,
+  };
+  const defaultFeePpm = spec.defaultFeeBps !== null ? spec.defaultFeeBps * 100n : 0n;
+  const feePpm = resolveFeePpm(feeSource, defaultFeePpm);
+  if (spec.requiresExplicitPositiveFee && feePpm <= 0n) {
+    throw new SuiFlashloanOptimizerError(
+      'CETUS_FLASH_SWAP_FEE_REQUIRED',
+      `lenders[${index}] (${source}) swap fee must be > 0 (Cetus flash_swap charges the pool swap fee)`,
+    );
+  }
+  const rawFeeBps = raw.feeBps ?? raw.poolFeeBps ?? raw.fee_bps;
+  const feeBps = rawFeeBps !== undefined && rawFeeBps !== null
+    ? toExactBigInt(rawFeeBps, `lenders[${index}].feeBps`, { min: 0n, max: BPS - 1n })
     : (feePpm / 100n);
   const gasOverheadMist = toExactBigInt(
     raw.gasOverheadMist ?? 0n,
     `lenders[${index}].gasOverheadMist`,
     { min: 0n },
   );
+  const rawPoolId = raw.poolId ?? raw.objectId ?? null;
+  const poolId = rawPoolId !== null && rawPoolId !== undefined && String(rawPoolId).trim() !== ''
+    ? normalizeObjectId(String(rawPoolId), `lenders[${index}].poolId`)
+    : null;
   return Object.freeze({
     id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `${source}#${index}`,
     source,
@@ -1402,7 +1500,8 @@ export function normalizeFlashloanLender(raw, index = 0) {
     sourceIndex: index,
     protocol: spec.protocol,
     zeroContract: true,
-    poolId: raw.poolId ?? raw.objectId ?? null,
+    requiresPoolDisjointFromRoute: spec.requiresPoolDisjointFromRoute === true,
+    poolId,
     enabled,
     liquidity,
     minBorrow,
@@ -1590,24 +1689,79 @@ export function optimizeSuiFlashloan({
 
   // Collect DeepBook minSize hints from leg 0 so coarse search never misses a CLOB minSize jump.
   const extraHints = [];
+  let routeHasCetusPool = false;
   if (Array.isArray(legs) && legs.length >= 2) {
-    const leg0Pools = normalizeLegPools(legs[0], 0);
-    for (const p of leg0Pools) {
-      if (detectPoolKind(p) === 'clob') {
-        const minReq = clobMinInputForMinSize(p);
-        if (minReq !== null && minReq > 0n) extraHints.push(minReq);
+    for (let li = 0; li < legs.length; li += 1) {
+      const legPools = normalizeLegPools(legs[li], li);
+      for (const p of legPools) {
+        let kind = null;
+        try {
+          kind = detectPoolKind(p);
+        } catch {
+          // Handled per leg during full evaluation.
+        }
+        const rawVenue = p?.venue !== undefined && p?.venue !== null ? String(p.venue).trim().toLowerCase() : '';
+        if (rawVenue === 'cetus' || (!rawVenue && kind === 'clmm')) routeHasCetusPool = true;
+        if (li === 0 && kind === 'clob') {
+          try {
+            const minReq = clobMinInputForMinSize(p);
+            if (minReq !== null && minReq > 0n) extraHints.push(minReq);
+          } catch {
+            // Skip unusable pool while collecting hints; full evaluation handles it per leg.
+          }
+        }
       }
     }
   }
 
-  // Memoize cycle evaluations across lenders: identical borrow amounts share exact cycle output!
+  function resolveLegsForLender(lender) {
+    if (!Array.isArray(legs)) {
+      return { ok: true, lenderLegs: null, cacheScope: '' };
+    }
+    if (!lender.requiresPoolDisjointFromRoute) {
+      return { ok: true, lenderLegs: legs, cacheScope: '' };
+    }
+    if (!lender.poolId) {
+      if (routeHasCetusPool) {
+        return { ok: false, reason: 'CETUS_FLASH_SWAP_POOL_ID_REQUIRED' };
+      }
+      return { ok: true, lenderLegs: legs, cacheScope: '' };
+    }
+    let excludedAny = false;
+    const filteredLegs = [];
+    for (let li = 0; li < legs.length; li += 1) {
+      const legPools = normalizeLegPools(legs[li], li);
+      const remaining = legPools.filter((p) => {
+        const rawId = p?.poolId ?? p?.objectId ?? p?.id;
+        if (rawId === undefined || rawId === null || String(rawId).trim() === '') return true;
+        const normId = normalizeObjectId(String(rawId), `legs[${li}].poolId`);
+        if (normId === lender.poolId) {
+          excludedAny = true;
+          return false;
+        }
+        return true;
+      });
+      if (remaining.length === 0) {
+        return { ok: false, reason: 'FLASH_SWAP_POOL_REUSED_IN_ROUTE' };
+      }
+      filteredLegs.push(remaining);
+    }
+    return {
+      ok: true,
+      lenderLegs: excludedAny ? filteredLegs : legs,
+      cacheScope: excludedAny ? `exclude:${lender.poolId}` : '',
+    };
+  }
+
+  // Memoize cycle evaluations scoped by route exclusion key so a flash-swap lender never shares
+  // cached cycle output with a route reusing its own borrowed pool!
   const cycleMemo = new Map();
-  const runCycle = (borrow) => {
-    const key = borrow.toString();
+  const runCycle = (borrow, lenderLegs, cacheScope, lender) => {
+    const key = `${cacheScope}|${borrow.toString()}`;
     if (cycleMemo.has(key)) return cycleMemo.get(key);
     let res;
     if (typeof evaluateCycle === 'function') {
-      const out = evaluateCycle(borrow);
+      const out = evaluateCycle(borrow, lender);
       if (typeof out === 'bigint') {
         res = { ok: out > 0n, amountIn: borrow, amountOut: out, splitLegsUsed: 0, hopQuotes: [] };
       } else if (out && typeof out === 'object') {
@@ -1622,7 +1776,7 @@ export function optimizeSuiFlashloan({
         res = { ok: false, amountIn: borrow, amountOut: 0n, splitLegsUsed: 0, hopQuotes: [] };
       }
     } else {
-      res = quoteMultiHopCycle(legs, borrow, { allowSplit, requireFullFill });
+      res = quoteMultiHopCycle(lenderLegs, borrow, { allowSplit, requireFullFill });
     }
     cycleMemo.set(key, res);
     return res;
@@ -1644,10 +1798,23 @@ export function optimizeSuiFlashloan({
       rejectedLenders.push(Object.freeze({ lenderId: lender.id, source: lender.source, reason: 'INSUFFICIENT_LENDER_LIQUIDITY' }));
       continue;
     }
+    const legResolution = resolveLegsForLender(lender);
+    if (!legResolution.ok) {
+      rejectedLenders.push(Object.freeze({
+        lenderId: lender.id,
+        source: lender.source,
+        poolId: lender.poolId,
+        reason: legResolution.reason,
+      }));
+      continue;
+    }
+    const cacheScope = typeof evaluateCycle === 'function' && evaluateCycle.length >= 2
+      ? `lender:${lender.id}`
+      : legResolution.cacheScope;
 
     const totalGasMist = baseGasMist + lender.gasOverheadMist;
     const scoreAt = (borrow) => {
-      const cycle = runCycle(borrow);
+      const cycle = runCycle(borrow, legResolution.lenderLegs, cacheScope, lender);
       const flashFee = computeFlashloanFee(borrow, lender);
       const repayment = borrow + flashFee;
       if (!cycle.ok) {
@@ -1919,6 +2086,7 @@ function normalizeAvailableGasCoins(gasCoins, quarantinedCoinIds) {
   }
   const list = [];
   let totalPoolBalanceMist = 0n;
+  let spendablePoolBalanceMist = 0n;
   const seen = new Set();
 
   for (let i = 0; i < gasCoins.length; i += 1) {
@@ -1934,6 +2102,7 @@ function normalizeAvailableGasCoins(gasCoins, quarantinedCoinIds) {
     const balanceMist = toExactBigInt(c.balanceMist ?? c.balance_mist ?? c.balance ?? 0n, `gasCoins[${i}].balanceMist`, { min: 0n });
     totalPoolBalanceMist += balanceMist;
     const isLocked = c.leasedByPtb != null || c.needsResync === true || c.quarantined === true || quarantined.has(coinId);
+    if (!isLocked) spendablePoolBalanceMist += balanceMist;
     list.push({
       coinId,
       version: c.version != null ? toExactBigInt(c.version, `gasCoins[${i}].version`, { min: 1n }) : null,
@@ -1945,7 +2114,7 @@ function normalizeAvailableGasCoins(gasCoins, quarantinedCoinIds) {
 
   // Deterministic ordering by coinId ascending for stable round-robin lane assignment.
   list.sort((a, b) => (a.coinId < b.coinId ? -1 : a.coinId > b.coinId ? 1 : 0));
-  return { coins: list, coinIdSet: seen, totalPoolBalanceMist };
+  return { coins: list, coinIdSet: seen, totalPoolBalanceMist, spendablePoolBalanceMist };
 }
 
 /**
@@ -1974,7 +2143,8 @@ export function scheduleParallelGasCoinLanes({
   }
   const minNet = toExactBigInt(minNetProfitMist, 'minNetProfitMist', { min: 1n });
   const minCoinBal = toExactBigInt(minCoinBalanceMist, 'minCoinBalanceMist', { min: 1n });
-  const minPoolRes = toExactBigInt(minPoolReserveMist, 'minPoolReserveMist', { min: 0n });
+  // Hard 1.00 SUI reserve floor (matching gas_coin_pool_n16.mjs): callers can NEVER lower below SUI_MIN_POOL_GAS_RESERVE_MIST.
+  const minPoolRes = toExactBigInt(minPoolReserveMist, 'minPoolReserveMist', { min: SUI_MIN_POOL_GAS_RESERVE_MIST });
   const defBudget = toExactBigInt(defaultGasBudgetMist, 'defaultGasBudgetMist', { min: 1n });
 
   let rawCoins = gasCoins;
@@ -1990,13 +2160,21 @@ export function scheduleParallelGasCoinLanes({
       needsResync: c.needsResync,
     }));
     effectiveMinCoinBal = gasPool.minCoinBalanceMist ?? minCoinBal;
-    effectiveMinPoolRes = gasPool.minPoolReserveMist ?? minPoolRes;
+    if (gasPool.minPoolReserveMist !== undefined && gasPool.minPoolReserveMist !== null) {
+      const poolReserve = toExactBigInt(gasPool.minPoolReserveMist, 'gasPool.minPoolReserveMist', {
+        min: SUI_MIN_POOL_GAS_RESERVE_MIST,
+      });
+      effectiveMinPoolRes = maxBig(poolReserve, minPoolRes);
+    }
   }
   if (!Array.isArray(rawCoins)) {
     throw new SuiFlashloanOptimizerError('GAS_COINS_REQUIRED', 'gasCoins array or gasPool is required');
   }
 
-  const { coins, coinIdSet, totalPoolBalanceMist } = normalizeAvailableGasCoins(rawCoins, quarantinedCoinIds);
+  const { coins, coinIdSet, totalPoolBalanceMist, spendablePoolBalanceMist } = normalizeAvailableGasCoins(
+    rawCoins,
+    quarantinedCoinIds,
+  );
 
   const normalizedOpps = [];
   const rejected = [];
@@ -2083,13 +2261,13 @@ export function scheduleParallelGasCoinLanes({
         }
       }
 
-      // 3. Lane cap, 1.00 SUI pool gas reserve floor, and disjoint owned gas coin assignment
+      // 3. Lane cap, 1.00 SUI spendable pool gas reserve floor (excluding quarantined/locked coins), and disjoint gas coin
       let chosenCoin = null;
       if (!reason) {
         if (waveScheduled.length >= maxLanes) {
           reason = 'MAX_LANES_REACHED';
-        } else if (totalPoolBalanceMist < effectiveMinPoolRes ||
-            totalPoolBalanceMist - committedBudgetMist - item.requiredGasBudgetMist < effectiveMinPoolRes) {
+        } else if (spendablePoolBalanceMist < effectiveMinPoolRes ||
+            spendablePoolBalanceMist - committedBudgetMist - item.requiredGasBudgetMist < effectiveMinPoolRes) {
           reason = 'SUI_POOL_GAS_RESERVE_BELOW_1_SUI_FLOOR';
         } else {
           const needed = maxBig(item.requiredGasBudgetMist, effectiveMinCoinBal);
@@ -2197,6 +2375,9 @@ export function scheduleParallelGasCoinLanes({
     deferredCount: deferred.length,
     rejectedCount: rejected.length,
     distinctGasCoinsUsed: seenCoins.size,
+    totalPoolBalanceMist,
+    spendablePoolBalanceMist,
+    minPoolReserveMist: effectiveMinPoolRes,
     totalScheduledNetProfitMist: scheduled.reduce((acc, s) => acc + s.netProfitMist, 0n),
     disjointMutableSharedVerified: disjointVerified && seenCoins.size === scheduled.length,
   });

@@ -89,6 +89,7 @@ const MAX_CANDIDATES = 100;
 const DEFAULT_POLL_MS = 250;
 export const BREAKER_STATE_FILE = 'breaker_state.json';
 export const COIN_QUARANTINES_FILE = 'coin_quarantines.json';
+export const MAX_ACCOUNTED_QUARANTINES = 2_048;
 const STATE_DIR = fileURLToPath(new URL('../state/paper/sui_mev_bot/', import.meta.url));
 const stringify = (value) => JSON.stringify(value, (_, entry) => typeof entry === 'bigint' ? entry.toString() : entry);
 
@@ -247,6 +248,32 @@ function writeCheckedLedger(path, payload, exclusive = false) {
 }
 
 /**
+ * Bound `state.accountedQuarantines` to at most `maxEntries` (default 2,048) while ALWAYS preserving every
+ * key belonging to an active entry in `coin_quarantines.json` (plus an optional in-flight `keepKey`).
+ */
+function boundAccountedQuarantines(list, activeQuarantines = [], keepKey = null, maxEntries = MAX_ACCOUNTED_QUARANTINES) {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  const activeKeys = new Set(activeQuarantines.map(quarantineEntryKey));
+  if (keepKey) activeKeys.add(keepKey);
+  const deduped = [];
+  const seen = new Set();
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const k = list[i];
+    if (typeof k !== 'string' || seen.has(k)) continue;
+    seen.add(k);
+    deduped.push(k);
+  }
+  deduped.reverse();
+  if (deduped.length <= maxEntries) return deduped;
+  const active = deduped.filter((k) => activeKeys.has(k));
+  const historicalBudget = Math.max(0, maxEntries - active.length);
+  const historical = historicalBudget > 0
+    ? deduped.filter((k) => !activeKeys.has(k)).slice(-historicalBudget)
+    : [];
+  return [...historical, ...active];
+}
+
+/**
  * Safely resets breaker trip/HALT counters in `breaker_state.json` (and removes the local `HALT` latch when
  * `clearHalt` is true) WITHOUT ever touching active epoch gas-coin quarantines in `coin_quarantines.json`
  * (PR #686 P2-2). Any legacy quarantines still present in `breaker_state.json` are durably migrated into
@@ -281,7 +308,10 @@ export function resetBreakerTripState({ stateDir = STATE_DIR, clearHalt = true, 
     if (!clearReverts) existingReverts = prev.reverts;
     if (typeof prev.lastSubmission === 'string') lastSubmission = prev.lastSubmission;
     if (Array.isArray(prev.accountedQuarantines)) {
-      accountedQuarantines = prev.accountedQuarantines.filter((k) => typeof k === 'string');
+      accountedQuarantines = boundAccountedQuarantines(
+        prev.accountedQuarantines.filter((k) => typeof k === 'string'),
+        qLedger.quarantined,
+      );
     }
   }
   if (!qInfo || migrated) {
@@ -385,12 +415,22 @@ export function createSuiBreaker({
       const breakerDirty = typeof updateRes === 'object' && updateRes !== null ? Boolean(updateRes.breakerDirty) : Boolean(updateRes);
       const quarantineDirty = typeof updateRes === 'object' && updateRes !== null && Boolean(updateRes.quarantineDirty);
       const writeOrder = typeof updateRes === 'object' && updateRes !== null ? updateRes.writeOrder : 'breaker_first';
+      const keepAccountedKey = typeof updateRes === 'object' && updateRes !== null ? (updateRes.keepAccountedKey ?? null) : null;
+      let accountedTrimmed = false;
+      if (Array.isArray(state.accountedQuarantines) && state.accountedQuarantines.length > MAX_ACCOUNTED_QUARANTINES) {
+        state.accountedQuarantines = boundAccountedQuarantines(
+          state.accountedQuarantines,
+          qLedger.quarantined,
+          keepAccountedKey,
+        );
+        accountedTrimmed = true;
+      }
 
       const spentMist = state.reverts.reduce((sum, entry) => sum + entry.mist, 0n);
       const haltReason = state.haltReason ?? (state.unresolved === 3
         ? 'three consecutive unresolved submissions' : 'rolling revert gas limit reached');
       const tripped = state.tripped || spentMist >= limit || state.unresolved === 3;
-      const needBreakerWrite = breakerDirty || (tripped && !state.tripped);
+      const needBreakerWrite = breakerDirty || accountedTrimmed || (tripped && !state.tripped);
 
       if (needBreakerWrite) {
         state.tripped = tripped;
@@ -469,12 +509,14 @@ export function createSuiBreaker({
         let breakerDirty = false;
         let quarantineDirty = false;
         const qKey = quarantineEntryKey(current);
+        let keepAccountedKey = null;
         if (advanced && !current.accounted) {
           if (!confirmedSuccess) {
             state.accountedQuarantines ??= [];
             if (!state.accountedQuarantines.includes(qKey)) {
               state.reverts.push({ at, mist: amount(current.budgetMist, 'quarantined gas budget') });
               state.accountedQuarantines.push(qKey);
+              keepAccountedKey = qKey;
               breakerDirty = true;
             }
           }
@@ -485,8 +527,15 @@ export function createSuiBreaker({
           qLedger.quarantined.splice(qLedger.quarantined.indexOf(current), 1);
           quarantineDirty = true;
         }
+        if (Array.isArray(state.accountedQuarantines) && state.accountedQuarantines.length > 0) {
+          const bounded = boundAccountedQuarantines(state.accountedQuarantines, qLedger.quarantined, keepAccountedKey);
+          if (bounded.length !== state.accountedQuarantines.length) {
+            state.accountedQuarantines = bounded;
+            breakerDirty = true;
+          }
+        }
         // Crash-safe order: persist breaker_state.json (with accountedQuarantines idempotency key) BEFORE coin_quarantines.json.
-        return { breakerDirty, quarantineDirty, writeOrder: 'breaker_first' };
+        return { breakerDirty, quarantineDirty, writeOrder: 'breaker_first', keepAccountedKey };
       });
     },
     resetBreakerTripState(options = {}) {

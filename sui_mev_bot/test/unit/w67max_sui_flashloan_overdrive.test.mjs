@@ -16,13 +16,14 @@ import {
   SUI_FLASHLOAN_LENDERS,
   computeCongestionAwareGasBid,
   computeFlashloanFee,
+  normalizeFlashloanLender,
   optimizeSplitExecution,
   optimizeSuiFlashloan,
   quoteMultiHopCycle,
   quoteSuiClmmSwap,
   scheduleParallelGasCoinLanes,
 } from '../../sui_flashloan_optimizer.mjs';
-import { SuiGasCoinPoolN16 } from '../../gas_coin_pool_n16.mjs';
+import { SUI_MIN_POOL_GAS_RESERVE_MIST, SuiGasCoinPoolN16 } from '../../gas_coin_pool_n16.mjs';
 import { decodeTransactionData, decodeTransactionKind, toBase58, u64 } from '../../sui_bcs_ptb.mjs';
 import { createSuiEd25519Keypair, suiTransactionDigest } from '../../sui_ed25519_signer.mjs';
 import {
@@ -35,6 +36,7 @@ import { buildDeepBookLstArbPtb, encodePtb } from '../../ptb_builder.mjs';
 import {
   BREAKER_STATE_FILE,
   COIN_QUARANTINES_FILE,
+  MAX_ACCOUNTED_QUARANTINES,
   competitiveGasPrice,
   createSuiBreaker,
   createSuiKeeper,
@@ -93,7 +95,7 @@ test('deep paid lender (Bucket/NAVI/Scallop) beats shallow 0-bps lender when net
 
   // Two-hop arb: buy underpriced LST on Cetus CLMM (Q64.64, deep liquidity, 2% discount)
   // and redeem 1:1.02 SUI on LST instant-redeem pool.
-  // DeepBook V3 (0 bps) only has 5 SUI liquidity; Cetus flash swap (0 bps) has 8 SUI;
+  // DeepBook V3 (0 bps) only has 5 SUI liquidity; Cetus flash swap (distinct pool, 1 bps) has 8 SUI;
   // Bucket (5 bps) has 400 SUI; NAVI (6 bps) has 600 SUI; Scallop (9 bps) has 1,000 SUI.
   const SUI_UNIT = 1_000_000_000n;
   const legBuy = {
@@ -115,7 +117,7 @@ test('deep paid lender (Bucket/NAVI/Scallop) beats shallow 0-bps lender when net
 
   const lenders = [
     { source: 'DEEPBOOK_V3', liquidity: 5n * SUI_UNIT, feeBps: 0n },
-    { source: 'CETUS_FLASH_SWAP', liquidity: 8n * SUI_UNIT, feeBps: 0n },
+    { source: 'CETUS_FLASH_SWAP', poolId: '0x' + '99'.repeat(32), liquidity: 8n * SUI_UNIT, feeBps: 1n },
     { source: 'BUCKET', liquidity: 400n * SUI_UNIT, feeBps: 5n },
     { source: 'NAVI', liquidity: 600n * SUI_UNIT, feeBps: 6n },
     { source: 'SCALLOP', liquidity: 1_000n * SUI_UNIT, feeBps: 9n },
@@ -130,13 +132,13 @@ test('deep paid lender (Bucket/NAVI/Scallop) beats shallow 0-bps lender when net
 
   assert.equal(res.ok, true);
   assert.equal(res.lendersEvaluated, 5, 'must evaluate ALL 5 lenders, never stopping at first 0-bps lender');
-  // Unconstrained peak is around ~38 SUI -> Bucket (5 bps, 400 SUI) beats capped 5/8 SUI 0-bps lenders AND beats higher-fee NAVI/Scallop!
+  // Unconstrained peak is around ~38 SUI -> Bucket (5 bps, 400 SUI) beats capped 5/8 SUI lenders AND beats higher-fee NAVI/Scallop!
   assert.equal(res.best.source, 'BUCKET');
   const dbEval = res.evaluatedLenders.find((l) => l.source === 'DEEPBOOK_V3');
   const cetusEval = res.evaluatedLenders.find((l) => l.source === 'CETUS_FLASH_SWAP');
   const naviEval = res.evaluatedLenders.find((l) => l.source === 'NAVI');
   assert.ok(res.best.netProfitMist > dbEval.netProfitMist, 'Bucket net profit strictly exceeds shallow 0-bps DeepBook');
-  assert.ok(res.best.netProfitMist > cetusEval.netProfitMist, 'Bucket net profit strictly exceeds shallow 0-bps Cetus');
+  assert.ok(res.best.netProfitMist > cetusEval.netProfitMist, 'Bucket net profit strictly exceeds shallow 1-bps Cetus');
   assert.ok(res.best.netProfitMist > naviEval.netProfitMist, 'Bucket (5 bps) beats NAVI (6 bps) at unconstrained optimum');
   assert.equal(dbEval.borrowAmount, 5n * SUI_UNIT, 'shallow DeepBook optimizes right up to its liquidity cap');
 
@@ -162,8 +164,8 @@ test('equal net profit prefers 0-bps DeepBook V3 over Cetus Flash Swap over Buck
   const BIG_LIQ = 100_000_000_000_000_000_003n; // > 2^56, odd trailing digit preserved!
   const BIG_CAP = 50_000_000_000_000_000_001n;
 
-  // 1. Exact tie between 0-bps DeepBook V3, 0-bps Cetus Flash Swap, and 0-bps Bucket (shuffled input order):
-  //    Canonical source order MUST select DEEPBOOK_V3 first, then CETUS_FLASH_SWAP, then BUCKET.
+  // 1. Exact tie between 0-bps DeepBook V3 and 0-bps Bucket (shuffled input order) alongside paid Cetus/NAVI:
+  //    Fee-ascending then canonical source order MUST select DEEPBOOK_V3 first.
   const fixedCycle = (borrow) => {
     const cap = borrow > BIG_CAP ? BIG_CAP : borrow;
     return cap + (cap / 100n); // 1% exact profit up to BIG_CAP
@@ -171,7 +173,7 @@ test('equal net profit prefers 0-bps DeepBook V3 over Cetus Flash Swap over Buck
   const tieRes = optimizeSuiFlashloan({
     lenders: [
       { source: 'BUCKET', liquidity: BIG_LIQ, feeBps: 0n },
-      { source: 'CETUS_FLASH_SWAP', liquidity: BIG_LIQ, feeBps: 0n },
+      { source: 'CETUS_FLASH_SWAP', poolId: '0x' + '99'.repeat(32), liquidity: BIG_LIQ, feeBps: 1n },
       { source: 'DEEPBOOK_V3', liquidity: BIG_LIQ, feeBps: 0n },
       { source: 'NAVI', liquidity: BIG_LIQ, feeBps: 5n },
     ],
@@ -184,17 +186,17 @@ test('equal net profit prefers 0-bps DeepBook V3 over Cetus Flash Swap over Buck
   assert.equal(tieRes.best.borrowAmount, BIG_CAP, 'exact BigInt above 2^53 preserved without rounding');
   assert.equal(tieRes.best.flashFee, 0n);
 
-  // Without DeepBook V3, Cetus Flash Swap beats 0-bps Bucket by canonical source order:
-  const tieNoDb = optimizeSuiFlashloan({
+  // At identical positive fee (5 bps), Cetus Flash Swap beats Bucket by canonical source order:
+  const tieSameFee = optimizeSuiFlashloan({
     lenders: [
-      { source: 'BUCKET', liquidity: BIG_LIQ, feeBps: 0n },
-      { source: 'CETUS_FLASH_SWAP', liquidity: BIG_LIQ, feeBps: 0n },
+      { source: 'BUCKET', liquidity: BIG_LIQ, feeBps: 5n },
+      { source: 'CETUS_FLASH_SWAP', poolId: '0x' + '99'.repeat(32), liquidity: BIG_LIQ, feeBps: 5n },
     ],
     evaluateCycle: fixedCycle,
     maxBorrow: BIG_CAP,
     gasCostMist: 1_000_000n,
   });
-  assert.equal(tieNoDb.best.source, 'CETUS_FLASH_SWAP');
+  assert.equal(tieSameFee.best.source, 'CETUS_FLASH_SWAP');
 
   // 2. Exact equal net profit between 0-bps lender and paid lender (paid lender has lower gasOverhead so net ties):
   //    Fee-ascending tie-breaker MUST prefer 0-bps DEEPBOOK_V3 over paid BUCKET!
@@ -1060,4 +1062,266 @@ test('armed keeper congestion floor integration & live signer simulatedGrossGasM
   } finally {
     signer.close();
   }
+});
+
+// =============================================================================
+// 6. PR #706 Adversarial Review Regression Suite (P2-A, P2-B, P3 #3-#5)
+// =============================================================================
+
+test('P2-A: scheduleParallelGasCoinLanes refuses minPoolReserveMist < 1.00 SUI on both explicit option and gasPool paths', () => {
+  const smallCoins = [
+    { coinId: '0x' + 'a1'.repeat(32), version: 1n, balanceMist: 200_000_000n },
+    { coinId: '0x' + 'a2'.repeat(32), version: 1n, balanceMist: 200_000_000n }, // 0.40 SUI total < 1.00 SUI!
+  ];
+  const opp = [{ id: 'opp_underfloor', netProfitMist: 5_000_000n, gasBudgetMist: 50_000_000n, sharedObjects: [['0x' + '11'.repeat(32), 1n, true]] }];
+
+  // 1. Explicit minPoolReserveMist: 0n or below 1.00 SUI MUST be refused fail-closed!
+  assert.throws(
+    () => scheduleParallelGasCoinLanes({ opportunities: opp, gasCoins: smallCoins, minPoolReserveMist: 0n }),
+    /OUT_OF_RANGE|minPoolReserveMist/,
+  );
+  assert.throws(
+    () => scheduleParallelGasCoinLanes({
+      opportunities: opp,
+      gasCoins: smallCoins,
+      minPoolReserveMist: SUI_MIN_POOL_GAS_RESERVE_MIST - 1n,
+    }),
+    /OUT_OF_RANGE|minPoolReserveMist/,
+  );
+
+  // 2. Tampered / mocked gasPool.minPoolReserveMist < 1.00 SUI MUST also be refused fail-closed!
+  const tamperedPool = {
+    minCoinBalanceMist: 100_000_000n,
+    minPoolReserveMist: 0n,
+    _coins: new Map(smallCoins.map((c) => [c.coinId, { ...c, digest: null, leasedByPtb: null, needsResync: false }])),
+  };
+  assert.throws(
+    () => scheduleParallelGasCoinLanes({ opportunities: opp, gasPool: tamperedPool }),
+    /OUT_OF_RANGE|minPoolReserveMist/,
+  );
+
+  // 3. With default 1.00 SUI floor, 0.40 SUI pool schedules 0 opps with SUI_POOL_GAS_RESERVE_BELOW_1_SUI_FLOOR:
+  const blocked = scheduleParallelGasCoinLanes({ opportunities: opp, gasCoins: smallCoins });
+  assert.equal(blocked.scheduledCount, 0);
+  assert.equal(blocked.deferred[0].reason, 'SUI_POOL_GAS_RESERVE_BELOW_1_SUI_FLOOR');
+});
+
+test('P2-B: CETUS_FLASH_SWAP requires explicit positive fee and excludes/isolates any route reusing its own poolId', () => {
+  const SUI_UNIT = 1_000_000_000n;
+  const CETUS_POOL_ID = '0x' + '00'.repeat(31) + '11';
+
+  // 1. Omitted fee or 0-bps fee for CETUS_FLASH_SWAP MUST be refused fail-closed (never defaults to 0 bps)!
+  assert.equal(SUI_FLASHLOAN_LENDERS.CETUS_FLASH_SWAP.defaultFeeBps, null);
+  assert.throws(
+    () => normalizeFlashloanLender({ source: 'CETUS_FLASH_SWAP', liquidity: 500n * SUI_UNIT, poolId: CETUS_POOL_ID }),
+    /CETUS_FLASH_SWAP_FEE_REQUIRED/,
+  );
+  assert.throws(
+    () => normalizeFlashloanLender({ source: 'CETUS_FLASH_SWAP', liquidity: 500n * SUI_UNIT, poolId: CETUS_POOL_ID, feeBps: 0n }),
+    /CETUS_FLASH_SWAP_FEE_REQUIRED/,
+  );
+  assert.throws(
+    () => normalizeFlashloanLender({ source: 'CETUS_FLASH_SWAP', liquidity: 500n * SUI_UNIT, poolId: CETUS_POOL_ID, feePpm: 0n }),
+    /CETUS_FLASH_SWAP_FEE_REQUIRED/,
+  );
+
+  // 2. Single-pool leg reusing the Cetus flash-swap poolId (canonical match '0x11' === '0x00...11'):
+  //    CETUS_FLASH_SWAP MUST be rejected with FLASH_SWAP_POOL_REUSED_IN_ROUTE so BUCKET wins cleanly!
+  const cetusLegPool = {
+    kind: 'cpmm',
+    venue: 'cetus',
+    poolId: CETUS_POOL_ID,
+    reserveIn: 2_000n * SUI_UNIT,
+    reserveOut: 2_100n * SUI_UNIT, // +5% edge
+    feeBps: 5n,
+  };
+  const redeemLeg = {
+    kind: 'linear',
+    venue: 'haedal',
+    poolId: '0x' + '22'.repeat(32),
+    rateNum: 100n,
+    rateDen: 100n,
+    feeBps: 0n,
+  };
+  const reuseRes = optimizeSuiFlashloan({
+    lenders: [
+      { source: 'CETUS_FLASH_SWAP', poolId: '0x11', liquidity: 500n * SUI_UNIT, feeBps: 1n },
+      { source: 'BUCKET', liquidity: 500n * SUI_UNIT, feeBps: 5n },
+    ],
+    legs: [cetusLegPool, redeemLeg],
+    gasCostMist: 1_000_000n,
+  });
+  assert.equal(reuseRes.ok, true);
+  assert.equal(reuseRes.best.source, 'BUCKET', 'paid lender wins when Cetus flash-swap would reuse its own borrowed pool');
+  const cetusRejected = reuseRes.rejectedLenders.find((r) => r.source === 'CETUS_FLASH_SWAP');
+  assert.equal(cetusRejected?.reason, 'FLASH_SWAP_POOL_REUSED_IN_ROUTE');
+
+  // 3. CETUS_FLASH_SWAP with missing poolId on a route containing a Cetus pool fails closed:
+  const missingPoolIdRes = optimizeSuiFlashloan({
+    lenders: [
+      { source: 'CETUS_FLASH_SWAP', liquidity: 500n * SUI_UNIT, feeBps: 1n },
+      { source: 'BUCKET', liquidity: 500n * SUI_UNIT, feeBps: 5n },
+    ],
+    legs: [cetusLegPool, redeemLeg],
+    gasCostMist: 1_000_000n,
+  });
+  assert.equal(missingPoolIdRes.best.source, 'BUCKET');
+  assert.equal(
+    missingPoolIdRes.rejectedLenders.find((r) => r.source === 'CETUS_FLASH_SWAP')?.reason,
+    'CETUS_FLASH_SWAP_POOL_ID_REQUIRED',
+  );
+
+  // 4. Split leg [cetusLegPool (superior price), turbosLegPool (worse price)]:
+  //    CETUS_FLASH_SWAP borrowing from cetusLegPool MUST exclude cetusLegPool and NOT share Bucket's cached cycle!
+  const turbosLegPool = {
+    kind: 'cpmm',
+    venue: 'turbos',
+    poolId: '0x' + '33'.repeat(32),
+    reserveIn: 1_000n * SUI_UNIT,
+    reserveOut: 1_020n * SUI_UNIT, // only +2% edge (much worse than cetusLegPool's +5%)
+    feeBps: 5n,
+  };
+  const splitIsolRes = optimizeSuiFlashloan({
+    lenders: [
+      { source: 'BUCKET', liquidity: 300n * SUI_UNIT, feeBps: 5n },
+      { source: 'CETUS_FLASH_SWAP', poolId: '0x11', liquidity: 300n * SUI_UNIT, feeBps: 1n },
+    ],
+    legs: [[cetusLegPool, turbosLegPool], redeemLeg],
+    gasCostMist: 1_000_000n,
+  });
+  assert.equal(splitIsolRes.ok, true);
+  const bucketSplit = splitIsolRes.evaluatedLenders.find((l) => l.source === 'BUCKET');
+  const cetusSplit = splitIsolRes.evaluatedLenders.find((l) => l.source === 'CETUS_FLASH_SWAP');
+  assert.ok(bucketSplit && cetusSplit);
+  assert.equal(splitIsolRes.best.source, 'BUCKET', 'Bucket using full [Cetus+Turbos] split beats Cetus excluded from its own pool');
+  assert.ok(bucketSplit.netProfitMist > cetusSplit.netProfitMist, 'Cetus did NOT share cached output from route containing its own pool');
+  // Verify cetusSplit's leg 0 allocations NEVER reference CETUS_POOL_ID:
+  const cetusLeg0Ids = cetusSplit.cycle.hopQuotes[0].allocations.map((a) => a.poolId);
+  assert.equal(cetusLeg0Ids.includes(CETUS_POOL_ID), false, 'borrowed Cetus pool is strictly excluded from Cetus flash-swap leg');
+});
+
+test('P3 #3: one at-limit CLMM pool in a multi-pool leg is skipped cleanly instead of sinking the route', () => {
+  const atLimitPool = {
+    kind: 'clmm',
+    venue: 'cetus',
+    poolId: '0x' + 'aa'.repeat(32),
+    aToB: true,
+    sqrtPriceX64: Q64_ONE,
+    sqrtPriceLimitX64: Q64_ONE, // already at limit -> CLMM_INVALID_LIMIT!
+    liquidity: 1_000_000_000_000n,
+    feePpm: 500n,
+  };
+  const healthyPool = {
+    kind: 'clmm',
+    venue: 'turbos',
+    poolId: '0x' + 'bb'.repeat(32),
+    aToB: true,
+    sqrtPriceX64: scaledSqrtX64(103n, 100n),
+    liquidity: 2_000_000_000_000n,
+    feePpm: 500n,
+  };
+
+  // Leg with [atLimitPool, healthyPool] MUST succeed using healthyPool (index 1) and report atLimitPool in skippedPools:
+  const split = optimizeSplitExecution([atLimitPool, healthyPool], 10_000_000_000n, { requireFullFill: true });
+  assert.equal(split.ok, true);
+  assert.equal(split.splitUsed, false);
+  assert.equal(split.allocations.length, 1);
+  assert.equal(split.allocations[0].poolIndex, 1, 'preserves original caller poolIndex');
+  assert.equal(split.allocations[0].venue, 'turbos');
+  assert.equal(split.skippedPools.length, 1);
+  assert.equal(split.skippedPools[0].poolIndex, 0);
+  assert.equal(split.skippedPools[0].reason, 'CLMM_INVALID_LIMIT');
+
+  // Same in quoteMultiHopCycle with both allowSplit: true and allowSplit: false:
+  const redeem = { kind: 'linear', venue: 'haedal', rateNum: 100n, rateDen: 100n, feePpm: 0n };
+  assert.equal(quoteMultiHopCycle([[atLimitPool, healthyPool], redeem], 10_000_000_000n, { allowSplit: true }).ok, true);
+  assert.equal(quoteMultiHopCycle([[atLimitPool, healthyPool], redeem], 10_000_000_000n, { allowSplit: false }).ok, true);
+
+  // If ALL pools in the leg are at-limit/unusable, return { ok: false, exhausted: true } cleanly without crashing:
+  const allBad = optimizeSplitExecution([atLimitPool], 10_000_000_000n);
+  assert.equal(allBad.ok, false);
+  assert.equal(allBad.exhausted, true);
+  assert.equal(allBad.skippedPools.length, 1);
+});
+
+test('P3 #4: scheduleParallelGasCoinLanes computes the 1.00 SUI reserve floor over spendable coins only (excluding quarantined coins)', () => {
+  const QUARANTINED_ID = '0x' + 'f1'.repeat(32);
+  const SPENDABLE_ID = '0x' + 'f2'.repeat(32);
+  const opp = [{ id: 'opp_spendable_floor', netProfitMist: 5_000_000n, gasBudgetMist: 50_000_000n, sharedObjects: [['0x' + '11'.repeat(32), 1n, true]] }];
+
+  // Quarantined coin holds 5.00 SUI, spendable coin holds 0.80 SUI (< 1.00 SUI floor):
+  // Total pool balance is 5.80 SUI, but spendable balance is ONLY 0.80 SUI -> MUST refuse!
+  const blocked = scheduleParallelGasCoinLanes({
+    opportunities: opp,
+    gasCoins: [
+      { coinId: QUARANTINED_ID, version: 1n, balanceMist: 5_000_000_000n },
+      { coinId: SPENDABLE_ID, version: 1n, balanceMist: 800_000_000n },
+    ],
+    quarantinedCoinIds: [QUARANTINED_ID],
+  });
+  assert.equal(blocked.scheduledCount, 0, 'quarantined 5 SUI coin MUST NOT satisfy the 1.00 SUI spendable reserve floor');
+  assert.equal(blocked.spendablePoolBalanceMist, 800_000_000n);
+  assert.equal(blocked.totalPoolBalanceMist, 5_800_000_000n);
+  assert.equal(blocked.deferred[0].reason, 'SUI_POOL_GAS_RESERVE_BELOW_1_SUI_FLOOR');
+
+  // Once spendable coins reach 1.20 SUI (leaving 1.15 SUI >= 1.00 SUI after 0.05 SUI budget), scheduling succeeds!
+  const ok = scheduleParallelGasCoinLanes({
+    opportunities: opp,
+    gasCoins: [
+      { coinId: QUARANTINED_ID, version: 1n, balanceMist: 5_000_000_000n, needsResync: true },
+      { coinId: SPENDABLE_ID, version: 1n, balanceMist: 1_200_000_000n },
+    ],
+  });
+  assert.equal(ok.scheduledCount, 1);
+  assert.equal(ok.scheduled[0].gasCoinId, SPENDABLE_ID);
+  assert.equal(ok.spendablePoolBalanceMist, 1_200_000_000n);
+});
+
+test('P3 #5: state.accountedQuarantines is bounded to MAX_ACCOUNTED_QUARANTINES while always preserving active quarantine keys', (t) => {
+  const dir = makeTempDir(t, 'w67max-bounded-aq-');
+  const activeCoin = '0x' + 'ee'.repeat(32);
+  const activeDigest = toBase58(Buffer.alloc(32, 0x2a));
+  const activeFingerprint = 'f'.repeat(64);
+  const activeKey = JSON.stringify([activeCoin, activeDigest, activeFingerprint]);
+
+  // Seed breaker_state.json with 2,500 historical accountedQuarantines PLUS the active key at position 0 (oldest!):
+  const oversized = [activeKey];
+  for (let i = 0; i < MAX_ACCOUNTED_QUARANTINES + 500; i += 1) {
+    oversized.push(JSON.stringify([`0x${String(i).padStart(64, '0')}`, null, `fp_${i}`]));
+  }
+  writeFileSync(join(dir, BREAKER_STATE_FILE), JSON.stringify({
+    version: 1,
+    tripped: false,
+    unresolved: 0,
+    reverts: [],
+    accountedQuarantines: oversized,
+  }) + '\n');
+  writeFileSync(join(dir, COIN_QUARANTINES_FILE), JSON.stringify({
+    version: 1,
+    quarantined: [{
+      coinId: activeCoin,
+      version: '700',
+      expirationEpoch: '9',
+      budgetMist: BUDGET.toString(),
+      txDigest: activeDigest,
+      fingerprint: activeFingerprint,
+      accounted: false,
+    }],
+  }) + '\n');
+
+  const breaker = createSuiBreaker({ stateDir: dir });
+  const st = breaker.status(INITIAL_MS);
+  assert.equal(st.blocked, false);
+
+  const persisted = JSON.parse(readFileSync(join(dir, BREAKER_STATE_FILE), 'utf8'));
+  assert.equal(persisted.accountedQuarantines.length, MAX_ACCOUNTED_QUARANTINES, 'trimmed to exact MAX_ACCOUNTED_QUARANTINES cap');
+  assert.equal(persisted.accountedQuarantines.includes(activeKey), true, 'active quarantine key is NEVER evicted even if oldest');
+
+  // Crash-replay idempotency still holds: observing the active coin does NOT double-charge revert gas!
+  const obs = breaker.observeQuarantinedCoin(
+    { coinId: activeCoin, txDigest: activeDigest },
+    { advanced: true, expired: false, confirmedSuccess: false },
+    INITIAL_MS,
+  );
+  assert.equal(obs.spentMist, 0n, 'active key preserved in bounded accountedQuarantines prevented duplicate revert charge');
 });
