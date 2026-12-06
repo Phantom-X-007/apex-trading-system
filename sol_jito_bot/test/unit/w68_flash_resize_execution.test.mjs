@@ -44,7 +44,7 @@ function fakeJupiter({ edgeBp = 100n, impactK = null } = {}) {
     quote(q) {
       const a = BigInt(q.amount);
       const out = q.inputMint === S.WSOL_MINT ? a : (a * (10_000n + edgeBp)) / 10_000n - (impactK === null ? 0n : (a * a) / impactK);
-      return { inputMint: q.inputMint, outputMint: q.outputMint, inAmount: String(a), outAmount: String(out), swapMode: "ExactIn", platformFee: null,
+      return { inputMint: q.inputMint, outputMint: q.outputMint, inAmount: String(a), outAmount: String(out), swapMode: "ExactIn", platformFee: null, contextSlot: 310_000_100,
         otherAmountThreshold: String((out * (10_000n - BigInt(q.slippageBps))) / 10_000n), slippageBps: Number(q.slippageBps),
         routePlan: [{ swapInfo: { ammKey: POOL, label: "Whirlpool", inputMint: q.inputMint, outputMint: q.outputMint }, percent: 100 }] };
     },
@@ -80,13 +80,16 @@ function economics(ixs) {
     mfi: ixs.some((ix) => ix.programId === S.MARGINFI_PROGRAM_ID) };
 }
 
+/** Live KLend fee + liquidity read (a re-size needs the live liquidity bound; without it the producer's size is kept). */
+const liquidityReader = (lamports = 100n * SOL) => async () => ({ flashLoanFeeSf: 0n, availableLiquidityLamports: lamports });
+
 /** resolveSolExecution(...).build() on the fake Jupiter (no signing, no network beyond the in-memory fake). */
 async function buildPlan({ cand = candidate(), jup = fakeJupiter({ impactK: 7_000_000_000_000n }), cfg = {} } = {}) {
   const net = createFakeSolanaNetwork({ jupiter: jup });
   const jupiter = X.createJupiterSwapClient({ baseUrl: FAKE_JUPITER_BASE, fetchImpl: net.fetch });
   const plan = X.resolveSolExecution(cand, {
     rpc: null, jupiter, klendWsol: X.readKlendWsolReserveConfig(ENV),
-    cfg: { minProfitLamports: MIN_PROFIT, flashFeeBps: "0", slippageBps: 30n, microLamportsPerCu: 0n, ...cfg },
+    cfg: { minProfitLamports: MIN_PROFIT, flashFeeBps: "0", slippageBps: 30n, microLamportsPerCu: 0n, klendFlashFeeReader: liquidityReader(), ...cfg },
   });
   assert.equal(plan.ok, true, String(plan.reason));
   const built = await plan.build({ payer: PAYER, tipAccount: S.JITO_TIP_ACCOUNTS[0] });
@@ -99,7 +102,7 @@ const gainAt = (borrow, { edgeBp = 100n, impactK = 7_000_000_000_000n } = {}) =>
   return (lst * (10_000n + edgeBp)) / 10_000n - (impactK === null ? 0n : (lst * lst) / impactK) - borrow;
 };
 
-test("resizeFlashBorrow: golden-section finds the moved optimum within maxEvaluations; infeasible sizes never win", async () => {
+test("resizeFlashBorrow: two parallel waves find the moved optimum within maxEvaluations; infeasible sizes never win", async () => {
   const seen = [];
   const evaluate = async (b) => {
     seen.push(b);
@@ -111,10 +114,11 @@ test("resizeFlashBorrow: golden-section finds the moved optimum within maxEvalua
   assert.ok(r.borrowLamports > 20n * SOL && r.borrowLamports < 30n * SOL, `chose ${r.borrowLamports}`);
   assert.equal(r.borrowLamports % RANGE.step, 0n, "on the 0.01 SOL grid");
   assert.ok(gainAt(r.borrowLamports) > gainAt(PRODUCER_BORROW), "better than the producer's size");
-  // Every other size infeasible (null / throws): the producer's size is kept.
+  assert.ok(r.waves <= 2, `${r.waves} waves`);
+  // Every size infeasible (null / a size-local "no route" 4xx): nothing is chosen and no legs come back.
   const none = await X.resizeFlashBorrow({ producerBorrow: PRODUCER_BORROW, lo: RANGE.min, hi: RANGE.max, step: RANGE.step, nowFn: () => 0,
-    evaluate: async (b) => { if (b === PRODUCER_BORROW) return null; throw new Error("quote failed"); } });
-  assert.deepEqual([none.borrowLamports, none.reason, none.resized], [PRODUCER_BORROW, "RESIZE_NO_FEASIBLE_SIZE", false]);
+    evaluate: async (b) => { if (b === PRODUCER_BORROW) return null; throw Object.assign(new Error("no route"), { code: "JUPITER_HTTP_400" }); } });
+  assert.deepEqual([none.borrowLamports, none.reason, none.resized, none.result], [PRODUCER_BORROW, "RESIZE_NO_FEASIBLE_SIZE", false, null]);
   // A feasible producer size wins ties.
   const flat = await X.resizeFlashBorrow({ producerBorrow: PRODUCER_BORROW, lo: RANGE.min, hi: RANGE.max, step: RANGE.step, nowFn: () => 0, evaluate: async () => ({ score: 7n }) });
   assert.deepEqual([flat.borrowLamports, flat.reason], [PRODUCER_BORROW, "PRODUCER_SIZE_BEST"]);
@@ -137,12 +141,13 @@ test("re-size at build: the execution-time quote moves the optimum, the borrow f
   assert.throws(() => S.assertFlashArbProfitFloor(built.instructions, { payer: PAYER, requiredOutLamports: eco.minOut + 1n, flashFeeBps: "0" }));
 });
 
-test("budget exceeded -> the producer's size is borrowed (never skipped); re-size off / no producer range -> unchanged", async () => {
+test("budget spent after wave 1 -> no second wave and no re-quote; re-size off / no producer range -> unchanged", async () => {
   let clock = 0;
   const slow = await buildPlan({ cfg: { resizeNowFn: () => (clock += 400) } });
-  assert.equal(slow.built.sizing.reason, "RESIZE_BUDGET_EXCEEDED");
-  assert.equal(slow.eco.borrow, PRODUCER_BORROW);
-  assert.ok(slow.eco.minOut >= PRODUCER_BORROW + TIP + FEE + MIN_PROFIT, "the producer-size floor still holds");
+  assert.equal(slow.built.sizing.waves, 1, "wave 2 skipped once the budget is spent");
+  assert.ok(slow.quotes <= 8, `${slow.quotes} quotes (one wave of round trips)`);
+  assert.ok(gainAt(slow.eco.borrow) >= gainAt(PRODUCER_BORROW), "wave 1's best is never worse than the producer's size");
+  assert.ok(slow.eco.minOut >= slow.eco.borrow + TIP + FEE + MIN_PROFIT, "the floor holds at the size built");
   for (const [cand, cfg] of [[candidate({ producer: undefined }), {}], [candidate(), { resizeBorrow: false }]]) {
     const { built, quotes, eco } = await buildPlan({ cand, cfg });
     assert.equal(built.sizing.reason, "RESIZE_NOT_APPLICABLE");
@@ -164,7 +169,7 @@ test("the 50 SOL cap and live KLend liquidity bound the re-size; a tip above max
   assert.ok(lowerCfg.eco.borrow <= 30n * SOL);
   const shortLiquidity = await buildPlan({
     jup: linear,
-    cfg: { klendFlashFeeReader: async () => ({ flashLoanFeeSf: 0n, availableLiquidityLamports: 20n * SOL }) },
+    cfg: { klendFlashFeeReader: liquidityReader(20n * SOL) },
   });
   assert.ok(shortLiquidity.eco.borrow <= 20n * SOL && shortLiquidity.eco.borrow > 15n * SOL, `borrow ${shortLiquidity.eco.borrow}`);
   // Tip share (#748): a 0.5 SOL tip needs surplus >= 0.5 / 0.75 SOL; at 100 bp edge only sizes above ~95 SOL get there,
@@ -172,7 +177,7 @@ test("the 50 SOL cap and live KLend liquidity bound the re-size; a tip above max
   const greedy = candidate({ jito: { optimalTipLamports: 500_000_000n } });
   const net = createFakeSolanaNetwork({ jupiter: linear });
   const plan = X.resolveSolExecution(greedy, { rpc: null, jupiter: X.createJupiterSwapClient({ baseUrl: FAKE_JUPITER_BASE, fetchImpl: net.fetch }),
-    klendWsol: X.readKlendWsolReserveConfig(ENV), cfg: { minProfitLamports: MIN_PROFIT, flashFeeBps: "0", slippageBps: 30n } });
+    klendWsol: X.readKlendWsolReserveConfig(ENV), cfg: { minProfitLamports: MIN_PROFIT, flashFeeBps: "0", slippageBps: 30n, klendFlashFeeReader: liquidityReader() } });
   await assert.rejects(plan.build({ payer: PAYER, tipAccount: S.JITO_TIP_ACCOUNTS[0] }), { code: "PROFIT_FLOOR_UNREACHABLE" });
 });
 
@@ -182,8 +187,11 @@ test("snapshot fee reader reports live KLend liquidity; MarginFi stays refused a
     kaminoWsolReserve: { address: reserve, lendingMarket: X.KAMINO_MAIN_MARKET, flashLoanFeeSf: "0", slot: 100, availableLiquidityLamports: "12000000000" } };
   const reader = createSnapshotKlendFlashFeeReader({ latestSnapshot: () => doc, maxAgeMs: 2_000, nowFn: () => 1_000 });
   assert.equal((await reader({ reserve })).availableLiquidityLamports, 12n * SOL);
+  // #766 P1-1c: present but malformed liquidity refuses (fail closed); absent = no live bound (and no re-size).
   doc.kaminoWsolReserve.availableLiquidityLamports = "-1";
-  assert.equal((await reader({ reserve })).availableLiquidityLamports, null, "malformed liquidity = no live bound, never a guess");
+  await assert.rejects(reader({ reserve }), { code: "KLEND_LIQUIDITY_TELEMETRY_INVALID" });
+  delete doc.kaminoWsolReserve.availableLiquidityLamports;
+  assert.equal((await reader({ reserve })).availableLiquidityLamports, null);
   const mfi = X.resolveSolExecution({ kind: "LIQ", obligationId: "o1", jito: { optimalTipLamports: 25_000n }, execution: { flashProvider: "marginfi" } },
     { cfg: { minProfitLamports: MIN_PROFIT, flashFeeBps: "0" } });
   assert.equal(mfi.ok, false);
@@ -213,7 +221,8 @@ test("armed cycle on the fake network: the re-sized bundle simulates, passes the
     SOL_JITO_LIVE_ARMED: "1", APEX_SOL_PRIVATE_KEY: JSON.stringify([...SEED, ...SIGNER.publicKeyBytes]), SOL_RPC_PRIMARY_URL: FAKE_RPC_URL,
     SOL_JITO_BLOCK_ENGINE_REGIONS: "frankfurt", SOL_JITO_JUPITER_API_URL: FAKE_JUPITER_BASE, SOL_JITO_KLEND_FLASH_FEE_BPS: "0", SOL_JITO_LIVE_SLIPPAGE_BPS: "30", ...ENV,
   };
-  const rt = await X.createSolLiveRuntime({ env, cfg: loadRunnerConfig({ SOL_JITO_LIVE_ARMED: "0" }, { stateDir: dir }), fetchImpl: net.fetch, signerLockDir: dir, haltPaths: [] });
+  const rt = await X.createSolLiveRuntime({ env, cfg: loadRunnerConfig({ SOL_JITO_LIVE_ARMED: "0" }, { stateDir: dir }), fetchImpl: net.fetch, signerLockDir: dir, haltPaths: [],
+    klendFlashFeeReader: liquidityReader() });
   t.after(() => rt.release());
   const res = await rt.runCycle({ candidates: [candidate()], jitoConfig: { minProfitLamports: MIN_PROFIT, microLamportsPerCu: 0n } });
   assert.equal(res.results[0].status, "SENT", JSON.stringify(res.results[0]));

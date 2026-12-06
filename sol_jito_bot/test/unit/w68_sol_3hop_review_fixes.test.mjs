@@ -263,6 +263,7 @@ function makeJupiter({ dislocationBp = 150n, quotes = [], reuse = null, extraAcc
         outAmount: String(out),
         swapMode: "ExactIn",
         platformFee: null,
+        contextSlot: 310_000_100, // Jupiter's priced-at slot (W68 #766: required on 2-hop legs)
         otherAmountThreshold: String((out * (10_000n - slip)) / 10_000n),
         slippageBps: Number(slip),
         routePlan: [{ swapInfo: { ammKey, label: "Whirlpool", inputMint: q.inputMint, outputMint: q.outputMint }, percent: 100 }],
@@ -1025,7 +1026,7 @@ test("3-hop /swap-instructions calls go out together (three sequential round tri
   await assert.rejects(() => X.buildTriangularFlashArbInstructions(builderArgs(badNet)), { code: "SWAP_INSTRUCTION_REJECTED" });
 });
 
-test("the 2-hop path is unchanged: no token-account read, no slot pin, no rent in its floor, and it still sends", async (t) => {
+test("the 2-hop path: no token-account read, its own quote-slot pin (not the 3-hop's), no rent in its floor, and it still sends", async (t) => {
   const quotes = [];
   const net = makeNet({ jupiter: makeJupiter({ quotes }), quotes });
   const rt = await liveRuntime(t, net, { env: { SOL_JITO_MAX_PENDING_BUNDLES: "2" } });
@@ -1058,5 +1059,8 @@ test("the 2-hop path is unchanged: no token-account read, no slot pin, no rent i
   assert.ok(e.onchainMinOut >= required);
   const reads = rpcCalls(net, "getMultipleAccounts");
   assert.equal(reads.filter((c) => c.params[0].length === 5 && c.params[0][0] === WSOL_ATA).length, 0, "no token-account plan read");
-  assert.deepEqual(reads.find((c) => c.params[0][0] === PAYER).params[1], { encoding: "base64", commitment: "processed" }, "pre-state read is not pinned");
+  // W68 #766 P1-2: the 2-hop pre-state read is pinned to the slot its two Jupiter legs were priced at (the fake prices at
+  // 310_000_100), never left at the 3-hop's earlier pin.
+  const firstPin = reads.find((c) => c.params[0][0] === PAYER).params[1];
+  assert.deepEqual(firstPin, { encoding: "base64", commitment: "processed", minContextSlot: 310_000_100 }, "pre-state read pinned to the 2-hop quote slot");
 });

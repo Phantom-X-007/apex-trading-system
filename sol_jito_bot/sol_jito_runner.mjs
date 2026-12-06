@@ -1212,6 +1212,8 @@ export function rankLiveCandidates(candidates = []) {
 }
 
 const CANDIDATE_LOCAL_STAGES = Object.freeze(new Set(["build", "guard", "bundle_order"]));
+/** W68 #766 P1-3: a Jupiter rate limit or transport failure at build is global (every candidate quotes the same API). */
+const GLOBAL_BUILD_REASON_RE = /^(?:JUPITER_RATE_LIMITED|JUPITER_TRANSPORT_ERROR)\b/;
 const CANDIDATE_LOCAL_JOURNAL_RE = /^(?:INTENT_IN_FLIGHT|INTENT_ALREADY_LANDED|INTENT_NOT_RETRYABLE|ALREADY_JOURNALED)\b/;
 
 /**
@@ -1226,6 +1228,7 @@ export function classifyLiveResult(row) {
   if (row.status === "SKIPPED") return "next";
   const reason = String(row.reason ?? "");
   if (row.stage === "send") return row.status === "SENT" ? "sent" : "stop";
+  if (row.stage === "build" && GLOBAL_BUILD_REASON_RE.test(reason)) return "stop";
   if (CANDIDATE_LOCAL_STAGES.has(row.stage)) return "next";
   if (row.stage === "simulate") return reason.startsWith("SIM_RPC_FAILED") ? "stop" : "next";
   if (row.stage === "journal") return CANDIDATE_LOCAL_JOURNAL_RE.test(reason) ? "next" : "stop";
@@ -1546,12 +1549,15 @@ export function createSnapshotKlendFlashFeeReader({
     } catch (err) {
       throw missing(errText(err, 80));
     }
-    // W68: the same snapshot's KLend WSOL liquidity bounds an execution-time re-size (absent / malformed = no live bound).
+    // W68: the same snapshot's KLend WSOL liquidity bounds the final borrow. Absent = no live bound (and no re-size); present
+    // but malformed ("-1", "NaN", ...) refuses (#766 P1-1c: never fails open by dropping the bound).
     let availableLiquidityLamports = null;
-    try {
-      availableLiquidityLamports = toStrictBigInt(kr.availableLiquidityLamports, "availableLiquidityLamports", { min: 0n, max: KAMINO_U64_MAX });
-    } catch {
-      availableLiquidityLamports = null;
+    if (kr.availableLiquidityLamports !== undefined && kr.availableLiquidityLamports !== null) {
+      try {
+        availableLiquidityLamports = toStrictBigInt(kr.availableLiquidityLamports, "availableLiquidityLamports", { min: 0n, max: KAMINO_U64_MAX });
+      } catch (err) {
+        throw new LiveExecutionRefusal("KLEND_LIQUIDITY_TELEMETRY_INVALID", errText(err, 80));
+      }
     }
     return { flashLoanFeeSf, availableLiquidityLamports, source: "live_pool_snapshot", snapshotSlot: String(doc.slot ?? "") };
   };

@@ -66,6 +66,13 @@ import {
 
 export const SANCTUM_INFINITY_PROGRAM_ID = "5ocnV1qiCgaQR8Jb8xWnVbApfaygJ8tNoZfgPwsgx9kx";
 
+/**
+ * W68 #766: the owner's "arm small" 50 SOL borrow cap for live-producer candidates (equal to the producer's
+ * DEFAULT_PRODUCER_MAX_BORROW_LAMPORTS and the executor's RESIZE_MAX_BORROW_LAMPORTS; kept here because the producer imports
+ * this module; parity is tested).
+ */
+export const LIVE_PRODUCER_BORROW_CAP_LAMPORTS = 50n * LAMPORTS_PER_SOL;
+
 export const SUPPORTED_LSTS = Object.freeze({
   JitoSOL: Object.freeze({
     symbol: "JitoSOL",
@@ -357,6 +364,39 @@ export function evaluateLstClmmArb(opportunity, jitoConfig = {}) {
     );
   }
 
+  // W68 #766 P1-1: the borrow cap applies here too. `jitoConfig.maxBorrowLamports` bounds every candidate; a live-producer
+  // candidate (it carries `producer`) is also held to the 50 SOL "arm small" cap, and its `borrowRange` is validated and
+  // clamped to the same bounds before it is forwarded (never forwarded verbatim).
+  let producerOut = null;
+  try {
+    let cap = null;
+    if (jitoConfig.maxBorrowLamports !== undefined && jitoConfig.maxBorrowLamports !== null) {
+      cap = toStrictBigInt(jitoConfig.maxBorrowLamports, "maxBorrowLamports", { min: 1n });
+    }
+    const p = opportunity?.producer;
+    if (p && typeof p === "object") {
+      // Same rule as the executor: the 50 SOL cap holds while execution-time re-sizing is on (the default).
+      if (jitoConfig.resizeBorrow !== false) cap = cap === null || cap > LIVE_PRODUCER_BORROW_CAP_LAMPORTS ? LIVE_PRODUCER_BORROW_CAP_LAMPORTS : cap;
+      if (p.borrowRange !== undefined && p.borrowRange !== null) {
+        const r = p.borrowRange;
+        if (typeof r !== "object") throw new RangeError("producer.borrowRange must be an object");
+        const min = toStrictBigInt(r.min, "borrowRange.min", { min: 1n });
+        const step = toStrictBigInt(r.step, "borrowRange.step", { min: 1n });
+        const rawMax = toStrictBigInt(r.max, "borrowRange.max", { min: 1n });
+        const max = cap !== null && rawMax > cap ? cap : rawMax;
+        if (max < min) throw new RangeError(`borrowRange [${min}, ${rawMax}] is empty under the cap ${String(cap)}`);
+        producerOut = { ...p, borrowRange: { min, max, step } };
+      } else {
+        producerOut = { ...p };
+      }
+    }
+    if (cap !== null && borrowSolLamports > cap) {
+      return reject("BORROW_EXCEEDS_CAP", `borrowSolLamports (${borrowSolLamports}) exceeds the borrow cap (${cap})`, { borrowSolLamports });
+    }
+  } catch (err) {
+    return reject("INVALID_LST_ARB_INPUT", errText(err, 180));
+  }
+
   if (poolDepthSolLamports !== null && borrowSolLamports > poolDepthSolLamports) {
     return reject(
       "EXCEEDS_DEX_POOL_DEPTH",
@@ -559,8 +599,9 @@ export function evaluateLstClmmArb(opportunity, jitoConfig = {}) {
     jito,
     atomicV0Plan,
     // Provenance of a live-producer candidate (exact sizing evidence). The live path reads only `producer.borrowRange`, to
-    // bound its execution-time re-size (W68); the size it borrows is always floor-checked again at build time.
-    ...(opportunity?.producer && typeof opportunity.producer === "object" ? { producer: opportunity.producer } : {}),
+    // bound its execution-time re-size (W68); it is validated and clamped to the borrow cap above, and the size the live path
+    // borrows is bounded and floor-checked again at build time.
+    ...(producerOut ? { producer: producerOut } : {}),
   };
 
   const evCheck = verifyBundleEv(result, { maxTipShareBp: jitoConfig.maxTipShareBp ?? 7_500n });

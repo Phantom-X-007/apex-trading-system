@@ -345,6 +345,7 @@ function makeFakeJupiter({
         outAmount: String(out),
         swapMode: "ExactIn",
         platformFee: null,
+        contextSlot: 310_000_100, // Jupiter's priced-at slot (W68 #766: required on 2-hop legs)
         otherAmountThreshold: String((out * (10_000n - slip)) / 10_000n),
         slippageBps: Number(slip),
         routePlan,
@@ -435,7 +436,14 @@ function makeMainnet({
       const flashFee = (borrow * flashFeeBps + 9_999n) / 10_000n;
 
       const swapCount = ixs.filter((c) => staticKeys[c.programIdIndex] === S.JUPITER_V6_PROGRAM_ID).length;
-      const legQuotes = quotes.slice(-swapCount);
+      // A 2-hop live-producer candidate is re-sized with parallel quotes (W68 #766), so its legs are matched by the borrowed
+      // amount (leg 1 in = borrow, leg 2 in = leg 1's minimum out), not taken as the last two quotes.
+      let legQuotes = quotes.slice(-swapCount);
+      if (swapCount === 2) {
+        const leg1 = quotes.findLast((q) => q.inputMint === S.WSOL_MINT && q.inAmount === String(borrow));
+        const leg2 = leg1 && quotes.findLast((q) => q.inputMint === leg1.outputMint && q.inAmount === leg1.otherAmountThreshold);
+        if (leg1 && leg2) legQuotes = [leg1, leg2];
+      }
       const finalQuote = legQuotes.at(-1);
       const wsolGain = simWsolProfitOverride !== null ? simWsolProfitOverride : BigInt(finalQuote.outAmount) - borrow - flashFee;
 
@@ -668,7 +676,7 @@ test("W68 3-hop flag safety: default off (0/unset) keeps 3-hop shadow-only & 2-h
     assert.equal(res.ok, true);
     assert.equal(res.status.liveProducer.triangularLiveEnabled, false);
     assert.equal(res.status.liveProducer.triangularSubmittedThisCycle, 0);
-    assert.equal(net.calls.sentBundles.length, 1, "2-hop still executes unchanged");
+    assert.equal(net.calls.sentBundles.length, 1, `2-hop still executes unchanged: ${JSON.stringify(res.liveCycle?.results ?? res.liveCycle, (k, v) => (typeof v === "bigint" ? String(v) : v))}`);
     assert.equal(res.liveCycle.results[0].kind, "SOL_LST_CLMM_ARB");
     const decoded = S.decodeV0Transaction(net.calls.sentBundles[0].txs[0]);
     const swapCount = decoded.message.compiledInstructions.filter(
