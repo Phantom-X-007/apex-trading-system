@@ -263,6 +263,34 @@ function parseOptionalPositiveIntEnv(env, key, fallback, min = 1) {
   return n;
 }
 
+/** #766 round 3: SOL_JITO_RESIZE_BUDGET_MS bounds (strict integer ms; unset = the executor's 400 ms default). */
+export const RESIZE_BUDGET_MS_MIN = 50;
+export const RESIZE_BUDGET_MS_MAX = 1_000;
+
+/**
+ * #766 round 3: optional operator borrow cap (strict integer lamports >= 1; unset = no operator cap, the 50 SOL live-producer
+ * cap and the live KLend liquidity still apply). Malformed ("12.5", "1e10", "-1", "0", "12 SOL") refuses startup.
+ */
+function parseMaxBorrowLamports(env) {
+  const raw = env?.SOL_JITO_MAX_BORROW_LAMPORTS;
+  if (raw === undefined || String(raw).trim() === "") return null;
+  const s = String(raw).trim();
+  if (!/^\d{1,20}$/.test(s)) throw new RangeError("SOL_JITO_MAX_BORROW_LAMPORTS must be an integer number of lamports");
+  return toStrictBigInt(s, "SOL_JITO_MAX_BORROW_LAMPORTS", { min: 1n, max: KAMINO_U64_MAX });
+}
+
+/** #766 round 3: execution-time re-size budget (strict integer ms in [50, 1000]); null = executor default (400 ms). */
+function parseResizeBudgetMs(env) {
+  const raw = env?.SOL_JITO_RESIZE_BUDGET_MS;
+  if (raw === undefined || String(raw).trim() === "") return null;
+  const s = String(raw).trim();
+  const n = /^\d{1,4}$/.test(s) ? Number(s) : NaN;
+  if (!Number.isSafeInteger(n) || n < RESIZE_BUDGET_MS_MIN || n > RESIZE_BUDGET_MS_MAX) {
+    throw new RangeError(`SOL_JITO_RESIZE_BUDGET_MS must be an integer in [${RESIZE_BUDGET_MS_MIN}, ${RESIZE_BUDGET_MS_MAX}]`);
+  }
+  return n;
+}
+
 export const DEFAULT_MAX_CANDIDATES_PER_CYCLE = 5;
 export const MAX_CANDIDATES_PER_CYCLE_CEILING = 16;
 
@@ -388,6 +416,13 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
       }),
       // SOLJITO-6: optional absolute per-bundle tip ceiling (unset = share-of-profit tip only, never a flat low cap).
       maxTipLamports: parseOptionalBigIntEnv(env, "SOL_JITO_MAX_TIP_LAMPORTS", null, { min: 1_000n }),
+      // #766 round 3: operator borrow cap (scanner + executor final-borrow ceiling) and the re-size budget. Absent keys
+      // keep the defaults (no operator cap; 400 ms budget).
+      ...(() => {
+        const maxBorrowLamports = parseMaxBorrowLamports(env);
+        const resizeBudgetMs = parseResizeBudgetMs(env);
+        return { ...(maxBorrowLamports !== null ? { maxBorrowLamports } : {}), ...(resizeBudgetMs !== null ? { resizeBudgetMs } : {}) };
+      })(),
     },
     // W68: live Jito tip floor (background read; fixed floors above when off, missing, failed, malformed or stale).
     liveTipFloor: {

@@ -173,7 +173,7 @@ function makeSnapshot(dislocationBp = 150n, slot = HEAD - 1n) {
 /** One real 3-hop opportunity (WSOL -> JitoSOL -> mSOL -> WSOL) from the producer, built on slot HEAD - 1. */
 function produce3Hop(dislocationBp = 150n) {
   const cfg = P.loadProducerConfig({
-    SOL_JITO_PRODUCER_MAX_BORROW_LAMPORTS: (2_000n * SOL).toString(),
+    SOL_JITO_PRODUCER_MAX_BORROW_LAMPORTS: (50n * SOL).toString(), // #766 round 3: the 50 SOL live-producer cap binds 3-hop too
     SOL_JITO_PRODUCER_BORROW_STEP_LAMPORTS: SOL.toString(),
   });
   const res = P.produceFromSnapshot({
@@ -631,7 +631,8 @@ test("P1-2 invariant: any landing within the encoded bounds keeps realised PnL >
   const sent = Object.fromEntries(Object.keys(scenarios).map((k) => [k, 0]));
   const payerLamports = 520_000_000n;
   for (const [name, mk] of Object.entries(scenarios)) {
-    for (const borrow of [10n * SOL, 100n * SOL]) {
+    // #766 round 3: 50 SOL (the live-producer cap) replaces 100 SOL; a producer 3-hop above it is refused before quoting.
+    for (const borrow of [10n * SOL, 50n * SOL]) {
       for (const premium of [5_000_000n, 8_000_000n, 14_005_000n, 60_000_000n]) {
         const atas = mk();
         const fixed = { borrow, flashFee: (borrow + 9_999n) / 10_000n, premium };
@@ -1063,4 +1064,79 @@ test("the 2-hop path: no token-account read, its own quote-slot pin (not the 3-h
   // 310_000_100), never left at the 3-hop's earlier pin.
   const firstPin = reads.find((c) => c.params[0][0] === PAYER).params[1];
   assert.deepEqual(firstPin, { encoding: "base64", commitment: "processed", minContextSlot: 310_000_100 }, "pre-state read pinned to the 2-hop quote slot");
+});
+
+// =============================================================================
+// #766 fix round 3 P1-1: the 3-hop borrow is bounded like the 2-hop one (operator cap, live KLend liquidity, 50 SOL
+// live-producer cap), at plan time and again in the builder right after the live fee read, before any quote.
+// =============================================================================
+
+/** Armed runtime with a live liquidity reader; runs one candidate with `jitoConfig` extras. */
+async function runCapped(t, { candidate, liquidityLamports = null, jitoExtra = {} }) {
+  const quotes = [];
+  const premium = 60_000_000n;
+  const net = makeNet({ jupiter: makeJupiter({ quotes, fixed: { borrow: candidate.borrowSolLamports, flashFee: (candidate.borrowSolLamports + 9_999n) / 10_000n, premium } }), quotes, payerLamports: 2n * SOL });
+  const rt = await X.createSolLiveRuntime({
+    env: armedEnv(),
+    cfg: loadRunnerConfig({ SOL_JITO_LIVE_ARMED: "0" }, { stateDir: tmp(t, "w68-r3-state-") }),
+    fetchImpl: net.fetch,
+    signerLockDir: tmp(t, "w68-r3-lock-"),
+    haltPaths: [],
+    klendFlashFeeReader: async () => ({ flashLoanFeeSf: ONE_BP_SF, ...(liquidityLamports === null ? {} : { availableLiquidityLamports: liquidityLamports }) }),
+  });
+  t.after(() => rt.release());
+  const cycle = await rt.runCycle({ candidates: [candidate], jitoConfig: { ...JITO_CFG, ...jitoExtra } });
+  return { net, row: cycle.results[0], quotes };
+}
+
+test("#766 round 3 P1-1: an armed 80 SOL 3-hop with maxBorrowLamports 12 SOL and 15 SOL of KLend liquidity is refused, never sent", async (t) => {
+  const cand80 = thinCandidate(80n * SOL, 60_000_000n);
+  // Before the fix this exact run was SENT with an 80 SOL borrow.
+  const capped = await runCapped(t, { candidate: cand80, liquidityLamports: 15n * SOL, jitoExtra: { maxBorrowLamports: 12n * SOL } });
+  assert.notEqual(capped.row.status, "SENT", JSON.stringify(capped.row, (k, v) => (typeof v === "bigint" ? String(v) : v)));
+  assert.match(String(capped.row.reason), /BORROW_EXCEEDS_CAP/);
+  assert.equal(capped.net.calls.sentBundles.length, 0);
+  assert.equal(capped.quotes.length, 0, "refused before any quote");
+  // No operator cap: the 50 SOL live-producer cap still refuses an 80 SOL producer 3-hop.
+  const producerCap = await runCapped(t, { candidate: cand80, liquidityLamports: 100_000n * SOL });
+  assert.match(String(producerCap.row.reason), /BORROW_EXCEEDS_CAP/);
+  assert.equal(producerCap.net.calls.sentBundles.length, 0);
+  // Not a producer candidate (no `producer`), no operator cap: the live KLend liquidity (15 SOL) refuses it in the builder.
+  const { producer: _p, ...plain80 } = cand80;
+  const shallow = await runCapped(t, { candidate: plain80, liquidityLamports: 15n * SOL });
+  assert.match(String(shallow.row.reason), /KLEND_INSUFFICIENT_LIQUIDITY/);
+  assert.equal(shallow.net.calls.sentBundles.length, 0);
+  assert.equal(shallow.quotes.length, 0, "refused before any quote");
+  // Inside every bound (10 SOL producer 3-hop, cap 12 SOL, 15 SOL liquidity) it is still sent.
+  const ok = await runCapped(t, { candidate: thinCandidate(10n * SOL, 60_000_000n), liquidityLamports: 15n * SOL, jitoExtra: { maxBorrowLamports: 12n * SOL } });
+  assert.equal(ok.row.status, "SENT", JSON.stringify(ok.row, (k, v) => (typeof v === "bigint" ? String(v) : v)));
+  assert.equal(ok.net.calls.sentBundles.length, 1);
+});
+
+test("#766 round 3 P1-1 builder: cap, live liquidity and the producer cap are enforced right after the live fee read", async () => {
+  const quotes = [];
+  const net = makeNet({ jupiter: makeJupiter({ quotes }), quotes });
+  const opp80 = { ...produce3Hop(150n), borrowSolLamports: 80n * SOL, borrowLamports: 80n * SOL };
+  const { producer: _p, ...plain80 } = opp80;
+  const reader = (liq) => async () => ({ flashLoanFeeSf: ONE_BP_SF, ...(liq === undefined ? {} : { availableLiquidityLamports: liq }) });
+  const base = builderArgs(net);
+  const build = (extra) => X.buildTriangularFlashArbInstructions({ ...base, ...extra, cfg: { ...base.cfg, ...(extra.cfg ?? {}) } });
+  await assert.rejects(build({ opportunity: plain80, cfg: { maxBorrowLamports: 12n * SOL } }), { code: "BORROW_EXCEEDS_CAP" });
+  await assert.rejects(build({ opportunity: plain80, klendFlashFeeReader: reader(15n * SOL) }), { code: "KLEND_INSUFFICIENT_LIQUIDITY" });
+  await assert.rejects(build({ opportunity: opp80 }), { code: "BORROW_EXCEEDS_CAP" }, "producer 3-hop above 50 SOL");
+  await assert.rejects(build({ opportunity: plain80, klendFlashFeeReader: reader("-1") }), { code: "KLEND_LIQUIDITY_TELEMETRY_INVALID" });
+  await assert.rejects(build({ opportunity: plain80, cfg: { maxBorrowLamports: "12.5" } }), { code: "TRIANGULAR_CONFIG_INVALID" });
+  assert.equal(quotes.length, 0, "no quote for any refused borrow");
+  // Plan time: resolveSolExecution refuses an over-cap 3-hop before returning a plan.
+  const plan = X.resolveSolExecution(opp80, {
+    rpc: null, jupiter: base.jupiterClient, klendWsol: klendConfig(),
+    cfg: { liveTriangularEnabled: true, currentSlot: HEAD, maxSlotLag: 10n, flashFeeBps: "1", minProfitLamports: MIN_PROFIT, klendFlashFeeReader: reader(), maxBorrowLamports: 12n * SOL },
+  });
+  assert.equal(plan.ok, false);
+  assert.match(plan.reason, /^BORROW_EXCEEDS_CAP/);
+  const badCap = X.resolveSolExecution(opp80, { rpc: null, jupiter: base.jupiterClient, klendWsol: klendConfig(), cfg: { liveTriangularEnabled: true, klendFlashFeeReader: reader(), maxBorrowLamports: "-5" } });
+  assert.match(badCap.reason, /^INVALID_BORROW_CAP/);
+  // Within the caps the builder still builds (10 SOL producer 3-hop, cap 12 SOL, 15 SOL liquidity).
+  const built = await build({ opportunity: { ...produce3Hop(150n), borrowSolLamports: 10n * SOL, borrowLamports: 10n * SOL }, klendFlashFeeReader: reader(15n * SOL), cfg: { maxBorrowLamports: 12n * SOL } });
+  assert.equal(built.borrowLamports, 10n * SOL);
 });

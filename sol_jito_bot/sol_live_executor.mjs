@@ -944,15 +944,54 @@ export function flooredQuote(q, required) {
 
 /**
  * W68 execution-time flash re-size: at most 8 round trips = 16 Jupiter quotes, in two parallel waves (about two quote
- * round-trip latencies in all), inside a 250 ms budget by default.
+ * round-trip latencies in all), inside a 400 ms budget (one Solana slot) by default. #766 round 3 (fake Jupiter): at 75 ms
+ * per quote 250 ms skips wave 2 and reaches ~91 % (deep pool) / ~82 % (shallow pool) of the grid-optimal net, 400 ms reaches
+ * 99.5-100 % for one more round trip (~150 ms); at >= 100 ms per quote both budgets stop after wave 1 (same net, same time).
  */
 export const DEFAULT_RESIZE_MAX_EVALUATIONS = 8;
-export const DEFAULT_RESIZE_BUDGET_MS = 250;
+export const DEFAULT_RESIZE_BUDGET_MS = 400;
 const RESIZE_WAVE_SIZE = 4;
 /** Two legs of one round trip, and every leg built against the newest slot this search saw, may differ by at most this. */
 export const DEFAULT_QUOTE_MAX_SLOT_SKEW = 1n;
 /** The owner's "arm small" borrow cap (same figure as the producer's default); a re-size never borrows above it. */
 export const RESIZE_MAX_BORROW_LAMPORTS = DEFAULT_PRODUCER_MAX_BORROW_LAMPORTS;
+
+/**
+ * #766 round 3 P1-1: the 50 SOL "arm small" cap holds for every live-producer candidate (it carries a `producer` object)
+ * while re-sizing is on: the same predicate as the scanner (`evaluateLstClmmArb`), whether or not `borrowRange` is present,
+ * and for 2-hop and 3-hop candidates alike.
+ */
+export function producerBorrowCapApplies(candidate, cfg = {}) {
+  const p = candidate?.producer;
+  return cfg?.resizeBorrow !== false && p !== null && typeof p === "object";
+}
+
+/** Live KLend WSOL liquidity from a fee reader's answer: absent = null (no live bound); present but malformed refuses. */
+function liveLiquidityOf(liveFee) {
+  const raw = liveFee && typeof liveFee === "object" ? liveFee.availableLiquidityLamports : undefined;
+  if (raw === undefined || raw === null) return null;
+  try {
+    return big(raw, "availableLiquidityLamports", { min: 0n, max: KAMINO_U64_MAX });
+  } catch (err) {
+    throw new LiveExecutionRefusal("KLEND_LIQUIDITY_TELEMETRY_INVALID", errText(err, 80));
+  }
+}
+
+/**
+ * Final-borrow ceiling shared by the 2-hop and 3-hop builders: <= `cfgMaxBorrowLamports` (when set), <= 50 SOL when
+ * `producerCap`, <= live KLend WSOL liquidity when the reader reports it.
+ */
+function assertFinalBorrowCeiling(borrow, { cfgMaxBorrowLamports = null, producerCap = false, liquidityLamports = null } = {}) {
+  if (cfgMaxBorrowLamports !== null && borrow > cfgMaxBorrowLamports) {
+    throw new LiveExecutionRefusal("BORROW_EXCEEDS_CAP", `borrow ${borrow} > maxBorrowLamports ${cfgMaxBorrowLamports}`);
+  }
+  if (producerCap && borrow > RESIZE_MAX_BORROW_LAMPORTS) {
+    throw new LiveExecutionRefusal("BORROW_EXCEEDS_CAP", `borrow ${borrow} > live-producer cap ${RESIZE_MAX_BORROW_LAMPORTS}`);
+  }
+  if (typeof liquidityLamports === "bigint" && borrow > liquidityLamports) {
+    throw new LiveExecutionRefusal("KLEND_INSUFFICIENT_LIQUIDITY", `borrow ${borrow} > live KLend liquidity ${liquidityLamports}`);
+  }
+}
 
 /** Quote errors that only mean "no usable round trip at this size": a budget abort, or a non-429 4xx (e.g. no route). */
 function resizeErrorIsLocal(err) {
@@ -966,10 +1005,12 @@ function resizeErrorIsLocal(err) {
  * bracketing wave 1's best, all at once. Wave 2 is skipped when wave 1's best is at the cap, nothing is feasible, or the
  * budget would not cover a second wave.
  *
- * `evaluate(borrow, { signal })` resolves to `{ feasible, score, slot, maxSlot, ... }` (`slot` = the older leg's context
- * slot, `maxSlot` = the newer one; omit both for slot-free callers) or null. Probe calls get a signal that aborts at the
- * budget (deferred while the producer's own round trip is still running, plus a short grace); the producer's round trip is
- * never budget-aborted (the build needs it anyway). An error that is not local to one size
+ * `evaluate(borrow, { signal, observeSlot })` resolves to `{ feasible, score, slot, maxSlot, ... }` (`slot` = the older leg's
+ * context slot, `maxSlot` = the newer one; omit both for slot-free callers) or null. `observeSlot(slot)` records a context
+ * slot as soon as a quote resolves (#766 round 3 P1-2): a round trip whose first leg saw a newer slot and whose second leg
+ * then failed (no route at that size, budget abort) still raises the newest observed slot, so an older winner is stale.
+ * Probe calls get a signal that aborts at the budget (deferred while the producer's own round trip is still running, plus a
+ * short grace); the producer's round trip is never budget-aborted (the build needs it anyway). An error that is not local to one size
  * (`resizeErrorIsLocal`: HTTP 429, transport, timeout, any refusal) aborts every call in flight and is rethrown.
  *
  * Only sizes whose legs are within `maxSlotSkew` of the newest slot any call observed can win; the producer's size wins
@@ -1010,10 +1051,15 @@ export async function resizeFlashBorrow({
   }, Math.max(0, budgetMs));
   timer.unref?.();
   let fatal = null;
+  // Newest context slot seen by ANY quote of this search, completed round trip or not (P1-2 round 3).
+  let observedSlot = null;
+  const observeSlot = (s) => {
+    if (typeof s === "bigint" && (observedSlot === null || s > observedSlot)) observedSlot = s;
+  };
   const runOnce = async (b, signal) => {
     evaluations += 1;
     try {
-      return (await evaluate(b, { signal })) ?? null;
+      return (await evaluate(b, { signal, observeSlot })) ?? null;
     } catch (err) {
       if (resizeErrorIsLocal(err)) return null;
       if (fatal === null) fatal = err;
@@ -1041,7 +1087,8 @@ export async function resizeFlashBorrow({
     return fresh.length;
   };
   const feasible = (r) => r !== null && (r.feasible ?? (r.score !== null && r.score !== undefined)) === true;
-  const newestSlot = () => [...results.values()].reduce((acc, r) => (typeof r?.maxSlot === "bigint" && (acc === null || r.maxSlot > acc) ? r.maxSlot : acc), null);
+  const newestSlot = () =>
+    [...results.values()].reduce((acc, r) => (typeof r?.maxSlot === "bigint" && (acc === null || r.maxSlot > acc) ? r.maxSlot : acc), observedSlot);
   const isFresh = (r, newest) => r.slot === undefined || (typeof r.slot === "bigint" && (newest === null || newest - r.slot <= maxSlotSkew));
   const pick = (onlyFresh) => {
     const newest = newestSlot();
@@ -1647,6 +1694,7 @@ export async function buildTriangularFlashArbInstructions({
   let minProfitLamports;
   let maxTipLamports;
   let maxTxBytes;
+  let cfgMaxBorrowLamports = null;
   try {
     if (cfg.computeUnitLimit !== undefined && cfg.computeUnitLimit !== null) {
       const cfgCu = big(cfg.computeUnitLimit, "computeUnitLimit", { min: 1n });
@@ -1666,6 +1714,9 @@ export async function buildTriangularFlashArbInstructions({
       min: DEFAULT_STATIC_MIN_TIP_LAMPORTS,
     });
     maxTxBytes = Number(big(cfg.maxTxBytes ?? SOLANA_MAX_TX_BYTES, "maxTxBytes", { min: 1n, max: BigInt(SOLANA_MAX_TX_BYTES) }));
+    if (cfg.maxBorrowLamports !== undefined && cfg.maxBorrowLamports !== null) {
+      cfgMaxBorrowLamports = big(cfg.maxBorrowLamports, "maxBorrowLamports", { min: 1n });
+    }
   } catch (err) {
     if (err instanceof LiveExecutionRefusal) throw err;
     throw new LiveExecutionRefusal("TRIANGULAR_CONFIG_INVALID", errText(err, 120));
@@ -1695,6 +1746,13 @@ export async function buildTriangularFlashArbInstructions({
         : "PROFIT_FLOOR_UNCOMPUTABLE";
     throw new LiveExecutionRefusal(code, feeCheck.detail ?? feeCheck.reason);
   }
+  // #766 round 3 P1-1: the 3-hop borrow is bounded like the 2-hop one, before any quote: the operator's cap, the 50 SOL
+  // live-producer cap and the live KLend WSOL liquidity from the same snapshot read.
+  assertFinalBorrowCeiling(v.borrowLamports, {
+    cfgMaxBorrowLamports,
+    producerCap: producerBorrowCapApplies(opportunity, cfg),
+    liquidityLamports: liveLiquidityOf(liveFee),
+  });
   const txFeeLamports = BASE_SIGNATURE_FEE_LAMPORTS + (cuLimit * cuPrice + 999_999n) / 1_000_000n;
   const flashFeeLamports = (v.borrowLamports * feeCheck.configuredFlashFeeBps + 9_999n) / 10_000n;
 
@@ -2190,6 +2248,15 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
   ]) {
     if (isDriftOrDsol(v)) return { ok: false, reason: "BLOCKED_PROTOCOL_DRIFT" };
   }
+  // W68 #766 P1-1: the configured borrow cap is parsed once, before any branch (2-hop, 3-hop, upstream block); a present but
+  // malformed cap refuses the plan (never ignored).
+  let cfgMaxBorrowLamports = null;
+  try {
+    if (cfg.maxBorrowLamports !== undefined && cfg.maxBorrowLamports !== null) cfgMaxBorrowLamports = big(cfg.maxBorrowLamports, "maxBorrowLamports", { min: 1n });
+  } catch (err) {
+    return { ok: false, reason: `INVALID_BORROW_CAP: ${errText(err, 80)}` };
+  }
+  const producerCap = producerBorrowCapApplies(candidate, cfg);
 
   // W68: Real atomic 3-hop triangular KLend flash-loan execution (strictly gated by SOL_JITO_LIVE_TRIANGULAR=1).
   if (candidate?.kind === TRIANGULAR_KIND) {
@@ -2199,6 +2266,12 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
       maxSlotLag: cfg.maxSlotLag ?? DEFAULT_MAX_SLOT_LAG,
     });
     if (!v.ok) return { ok: false, reason: v.code, ...(v.detail ? { detail: v.detail } : {}) };
+    // #766 round 3 P1-1: refuse an over-cap 3-hop borrow at plan time too (the builder checks it again with live liquidity).
+    try {
+      assertFinalBorrowCeiling(v.borrowLamports, { cfgMaxBorrowLamports, producerCap });
+    } catch (err) {
+      return { ok: false, reason: `${err.code}: ${errText(err, 80)}` };
+    }
     const hasLegBuilders =
       typeof cfg.triangularLegBuilders === "function" ||
       (Array.isArray(cfg.triangularLegBuilders) &&
@@ -2349,7 +2422,7 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
       expectedFlashFeeBps,
       onchainFlashLoanFeeSf,
       // Live KLend WSOL liquidity from the same snapshot (bounds an execution-time re-size; never the producer's size).
-      availableLiquidityLamports: typeof liveFee.availableLiquidityLamports === "bigint" ? liveFee.availableLiquidityLamports : null,
+      availableLiquidityLamports: liveLiquidityOf(liveFee),
     };
   };
   const floorOf = (borrowLamports, feeOverrides = {}) => {
@@ -2365,33 +2438,21 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
   };
   const probe = requiredOut(ex?.borrowLamports ?? candidate?.borrowSolLamports ?? 1n);
   if (!probe.ok) return { ok: false, reason: probe.reason };
-  // W68 #766 P1-1: the configured borrow cap is parsed once here; a present but malformed cap refuses the plan (never ignored).
-  let cfgMaxBorrowLamports = null;
   let maxSlotSkew;
   try {
-    if (cfg.maxBorrowLamports !== undefined && cfg.maxBorrowLamports !== null) cfgMaxBorrowLamports = big(cfg.maxBorrowLamports, "maxBorrowLamports", { min: 1n });
     maxSlotSkew = big(cfg.quoteMaxSlotSkew ?? DEFAULT_QUOTE_MAX_SLOT_SKEW, "quoteMaxSlotSkew", { min: 0n, max: 32n });
   } catch (err) {
-    return { ok: false, reason: `INVALID_BORROW_CAP: ${errText(err, 80)}` };
+    return { ok: false, reason: `INVALID_SLOT_SKEW: ${errText(err, 80)}` };
   }
   // A live-producer candidate (it carries `producer.borrowRange`, even a malformed one) is re-sized unless re-sizing is off.
   const resizeApplies = cfg.resizeBorrow !== false && candidate?.producer?.borrowRange !== undefined && candidate?.producer?.borrowRange !== null;
   /**
    * W68 #766 P1-1: hard ceiling on the FINAL borrow of every build path, whatever chose it (re-size, fallback, producer,
    * upstream block): <= cfg.maxBorrowLamports, <= live KLend WSOL liquidity when the reader reports it, and <= the 50 SOL
-   * "arm small" cap whenever the candidate is re-sized.
+   * "arm small" cap for every live-producer candidate (round 3: same predicate as the scanner, borrowRange or not).
    */
-  const assertBorrowCeiling = (borrow, feeOverrides) => {
-    if (cfgMaxBorrowLamports !== null && borrow > cfgMaxBorrowLamports) {
-      throw new LiveExecutionRefusal("BORROW_EXCEEDS_CAP", `borrow ${borrow} > maxBorrowLamports ${cfgMaxBorrowLamports}`);
-    }
-    if (resizeApplies && borrow > RESIZE_MAX_BORROW_LAMPORTS) {
-      throw new LiveExecutionRefusal("BORROW_EXCEEDS_CAP", `borrow ${borrow} > re-size cap ${RESIZE_MAX_BORROW_LAMPORTS}`);
-    }
-    if (typeof feeOverrides.availableLiquidityLamports === "bigint" && borrow > feeOverrides.availableLiquidityLamports) {
-      throw new LiveExecutionRefusal("KLEND_INSUFFICIENT_LIQUIDITY", `borrow ${borrow} > live KLend liquidity ${feeOverrides.availableLiquidityLamports}`);
-    }
-  };
+  const assertBorrowCeiling = (borrow, feeOverrides) =>
+    assertFinalBorrowCeiling(borrow, { cfgMaxBorrowLamports, producerCap, liquidityLamports: feeOverrides.availableLiquidityLamports ?? null });
   /** Slot facts of one round trip: `slot` = older leg, `maxSlot` = newer leg, `slotError` when missing or split. */
   const roundTripSlots = (legs) => {
     const a = legs.leg1.contextSlot;
@@ -2453,8 +2514,8 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
       budgetMs,
       maxSlotSkew,
       nowFn: typeof cfg.resizeNowFn === "function" ? cfg.resizeNowFn : Date.now,
-      evaluate: async (borrow, { signal }) => {
-        const legs = await quoteRoundTrip(borrow, signal);
+      evaluate: async (borrow, { signal, observeSlot }) => {
+        const legs = await quoteRoundTrip(borrow, signal, observeSlot);
         const slots = roundTripSlots(legs);
         if (slots.slotError) return { feasible: false, score: null, legs, ...slots, code: slots.slotError };
         const e = economicsAt(borrow, legs, feeOverrides, maxShareBps);
@@ -2541,7 +2602,15 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
         const producerBorrow = big(candidate.borrowSolLamports, "borrowSolLamports", { min: 1n });
         const feeOverrides = await resolveFeeOverrides(klendWsol.accounts.reserve);
         let quotes = 0;
-        const quoteRoundTrip = async (borrow, signal = null) => {
+        // P1-2 round 3: newest context slot seen by any quote of this build, recorded as each leg resolves (leg 1 before
+        // leg 2 is even requested), so a failed second leg cannot hide a newer slot from the staleness checks.
+        let seenSlot = null;
+        const quoteRoundTrip = async (borrow, signal = null, observeSlot = null) => {
+          const note = (s) => {
+            if (typeof s !== "bigint") return;
+            if (seenSlot === null || s > seenSlot) seenSlot = s;
+            observeSlot?.(s);
+          };
           quotes += 1;
           const q1 = await jupiter.quote({
             inputMint: WSOL_MINT,
@@ -2552,6 +2621,7 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
             maxAccounts: 24,
             ...(signal ? { signal } : {}),
           });
+          note(q1.contextSlot);
           quotes += 1;
           const q2 = await jupiter.quote({
             inputMint: candidate.lstMint,
@@ -2562,6 +2632,7 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
             maxAccounts: 24,
             ...(signal ? { signal } : {}),
           });
+          note(q2.contextSlot);
           return { leg1: q1, leg2: q2 };
         };
         const sizing = await resizeProducerBorrow(producerBorrow, feeOverrides, quoteRoundTrip, maxShareBps);
@@ -2577,8 +2648,9 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
         // P1-2: both legs priced at (nearly) the same slot, and no older than the newest slot the search observed.
         const slots = roundTripSlots(legs);
         if (slots.slotError) throw new LiveExecutionRefusal(slots.slotError, `leg slots ${String(legs.leg1.contextSlot)} / ${String(legs.leg2.contextSlot)}`);
-        if (typeof sizing.newestSlot === "bigint" && sizing.newestSlot - slots.slot > maxSlotSkew) {
-          throw new LiveExecutionRefusal("QUOTE_SLOT_STALE", `legs at slot ${slots.slot} < newest observed ${sizing.newestSlot}`);
+        const newest = [sizing.newestSlot, seenSlot].filter((s) => typeof s === "bigint").reduce((a, b) => (b > a ? b : a), slots.maxSlot);
+        if (newest - slots.slot > maxSlotSkew) {
+          throw new LiveExecutionRefusal("QUOTE_SLOT_STALE", `legs at slot ${slots.slot} < newest observed ${newest}`);
         }
         // P1-3: floor and #748 tip share on whatever is finally built.
         const econ = economicsAt(borrowLamports, legs, feeOverrides, maxShareBps);

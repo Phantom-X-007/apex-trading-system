@@ -5,6 +5,9 @@
 //        aborted at the budget, swap-instructions in parallel.
 //   P1-3 quote cap + 429: <= 16 quotes, tip share checked on whatever is built, HTTP 429 short-circuits (client cooldown,
 //        "stop" classification).
+// Fix round 3 (end of file): every observed contextSlot counts (a newer leg-1 slot whose leg 2 then fails still makes an older
+//   winner stale: Run A no-route 400, Run B budget abort); a producer candidate without borrowRange is still held to 50 SOL;
+//   SOL_JITO_MAX_BORROW_LAMPORTS / SOL_JITO_RESIZE_BUDGET_MS are parsed strictly; the 400 ms default runs wave 2 at 75 ms/quote.
 // Throwaway keypairs, in-memory fakes only; nothing here can reach a network.
 
 import assert from "node:assert/strict";
@@ -75,6 +78,11 @@ function fakeJupiterFetch({ leg2Out = impactOut(), slotFor = () => SLOT, delayMs
       stats.quoteAmounts.push(BigInt(q.amount));
       const code = status(q, i);
       if (code === 429) return json({ error: "rate limited" }, 429, { "retry-after": "2" });
+      // Round 3: a slot can be observed on a leg whose answer is then an error (e.g. HTTP 400 no route at this size).
+      if (code !== 200) {
+        await sleep(delayMs(q, i), init.signal);
+        return json({ error: "no route" }, code);
+      }
       await sleep(delayMs(q, i), init.signal);
       const a = BigInt(q.amount);
       const out = q.inputMint === S.WSOL_MINT ? a : leg2Out(a);
@@ -394,4 +402,129 @@ test("latency: wave-1 probes may finish alongside a slow producer round trip (no
   assert.equal(r.waves, 1);
   assert.equal(r.evaluations, 4);
   assert.ok(ms < 400, `${Math.round(ms)} ms: about one round trip, not two`);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Fix round 3 (Gemini round-2 review at 0bd8dcc9)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** Producer's own round trip: leg 1 borrows PRODUCER_BORROW (1:1), leg 2 sells leg 1's 30 bp minimum out. */
+const PRODUCER_LEG2_IN = (PRODUCER_BORROW * 9_970n) / 10_000n;
+const isProducerQuote = (q) => BigInt(q.amount) === (q.inputMint === S.WSOL_MINT ? PRODUCER_BORROW : PRODUCER_LEG2_IN);
+
+test("round 3 P1-2 Run A: a probe whose leg 1 saw a newer slot and whose leg 2 then failed (HTTP 400) makes the producer's old round trip stale", async () => {
+  // Producer round trip priced at SLOT; every probe's leg 1 answers at SLOT + 8, its leg 2 has no route (HTTP 400).
+  const jup = fakeJupiterFetch({ slotFor: (q) => (isProducerQuote(q) ? SLOT : SLOT + 8), status: (q) => (isProducerQuote(q) || q.inputMint === S.WSOL_MINT ? 200 : 400) });
+  const r = await buildPlan({ jup });
+  // Before the fix: built at minContextSlot 310000100 although 310000108 had been observed.
+  assert.equal(r.built, null, `must not build the 8-slot-stale round trip (built minContextSlot ${r.built?.minContextSlot})`);
+  assert.equal(r.err?.code, "QUOTE_SLOT_STALE", String(r.err));
+  assert.ok(r.stats.slots.includes(SLOT + 8), "the newer slot was observed");
+  assert.ok(r.stats.quotes <= 2 * X.DEFAULT_RESIZE_MAX_EVALUATIONS, `${r.stats.quotes} quotes`);
+  // The one re-quote of the stale winner is at the producer's size (and, here, still stale -> refused).
+  assert.equal(r.stats.quoteAmounts.filter((a) => a === PRODUCER_BORROW).length, 2, "exactly one re-quote of the stale winner");
+
+  // When the re-quote answers at the newer slot, the fresh legs are built and pinned to it.
+  let producerQuotes = 0;
+  const jup2 = fakeJupiterFetch({
+    slotFor: (q) => (isProducerQuote(q) ? (producerQuotes++ < 2 ? SLOT : SLOT + 8) : SLOT + 8),
+    status: (q) => (isProducerQuote(q) || q.inputMint === S.WSOL_MINT ? 200 : 400),
+  });
+  const r2 = await buildPlan({ jup: jup2 });
+  assert.equal(r2.err, null, String(r2.err));
+  assert.equal(r2.built.minContextSlot, BigInt(SLOT + 8));
+  assert.equal(r2.built.sizing.reason, "RESIZED_REQUOTED");
+  assert.equal(borrowOf(r2.built.instructions), PRODUCER_BORROW);
+});
+
+test("round 3 P1-2 Run B: a probe whose leg 1 saw a newer slot and whose leg 2 was aborted at the budget makes the producer's round trip stale", async () => {
+  // Probe leg 1 is fast and newer (SLOT + 8); probe leg 2 takes 2 s and is aborted at the 250 ms budget (JUPITER_ABORTED).
+  const jup = fakeJupiterFetch({
+    slotFor: (q) => (isProducerQuote(q) ? SLOT : SLOT + 8),
+    delayMs: (q) => (isProducerQuote(q) || q.inputMint === S.WSOL_MINT ? 5 : 2_000),
+  });
+  const r = await buildPlan({ jup, cfg: { resizeBudgetMs: 250 } });
+  assert.equal(r.built, null, `must not build the 8-slot-stale round trip (built minContextSlot ${r.built?.minContextSlot})`);
+  assert.equal(r.err?.code, "QUOTE_SLOT_STALE", String(r.err));
+  assert.ok(r.ms < 1_000, `${Math.round(r.ms)} ms: aborted probes never outlive the budget`);
+});
+
+test("round 3 P1-2 unit: resizeFlashBorrow counts a slot observed by a failed evaluation (observeSlot)", async () => {
+  const r = await X.resizeFlashBorrow({
+    producerBorrow: PRODUCER_BORROW, lo: RANGE.min, hi: RANGE.max, step: RANGE.step, maxEvaluations: 4, nowFn: () => 0,
+    evaluate: async (b, { observeSlot } = {}) => {
+      if (b === PRODUCER_BORROW) return { feasible: true, score: 5n, slot: 100n, maxSlot: 100n };
+      observeSlot?.(108n); // leg 1 answered at a newer slot ...
+      throw Object.assign(new Error("no route"), { code: "JUPITER_HTTP_400" }); // ... then leg 2 failed locally
+    },
+  });
+  assert.equal(r.reason, "QUOTE_SLOT_STALE");
+  assert.equal(r.result, null);
+});
+
+test("round 3 P1-1: a producer candidate WITHOUT borrowRange is still held to the 50 SOL cap (same predicate as the scanner)", async () => {
+  const noRange = await buildPlan({ jup: fakeJupiterFetch({ leg2Out: impactOut({ impactK: null }) }), cand: candidate({ borrowSolLamports: 80n * SOL, producer: { snapshotSlot: 1 } }) });
+  assert.equal(noRange.err?.code, "BORROW_EXCEEDS_CAP", String(noRange.err ?? `built ${noRange.built && borrowOf(noRange.built.instructions)}`));
+  assert.equal(noRange.stats.quotes, 0, "refused before any quote");
+  // Scanner parity: the scanner refuses the same candidate.
+  const scan = evaluateLstClmmArb({ ...SAMPLE_LST_CLMM_OPPORTUNITIES[0], borrowSolLamports: 80n * SOL, producer: { snapshotSlot: 1 } }, {});
+  assert.equal(scan.reason, "BORROW_EXCEEDS_CAP");
+  assert.equal(X.producerBorrowCapApplies({ producer: { snapshotSlot: 1 } }, {}), true);
+  assert.equal(X.producerBorrowCapApplies({ producer: { snapshotSlot: 1 } }, { resizeBorrow: false }), false);
+  assert.equal(X.producerBorrowCapApplies({}, {}), false);
+  // A plain scanner candidate (no producer) at 80 SOL is bounded by the operator cap and live liquidity only.
+  const plain = await buildPlan({ jup: fakeJupiterFetch({ leg2Out: impactOut({ impactK: null }) }), cand: candidate({ borrowSolLamports: 80n * SOL, producer: undefined }) });
+  assert.equal(plain.err, null, String(plain.err));
+  assert.equal(borrowOf(plain.built.instructions), 80n * SOL);
+});
+
+test("round 3: SOL_JITO_MAX_BORROW_LAMPORTS and SOL_JITO_RESIZE_BUDGET_MS are parsed strictly into jitoConfig", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "w68-resize-r3-env-"));
+  try {
+    const load = (env) => loadRunnerConfig({ SOL_JITO_LIVE_ARMED: "0", ...env }, { stateDir: dir }).jitoConfig;
+    const none = load({});
+    assert.equal("maxBorrowLamports" in none, false, "unset = no operator cap");
+    assert.equal("resizeBudgetMs" in none, false, "unset = executor default");
+    assert.equal(X.DEFAULT_RESIZE_BUDGET_MS, 400, "default budget = one Solana slot");
+    assert.equal(load({ SOL_JITO_MAX_BORROW_LAMPORTS: "12000000000" }).maxBorrowLamports, 12n * SOL);
+    assert.equal(load({ SOL_JITO_MAX_BORROW_LAMPORTS: " 12000000000 " }).maxBorrowLamports, 12n * SOL);
+    for (const bad of ["12.5", "1e10", "-1", "0", "12 SOL", "0x10", "+5", "99999999999999999999999"]) {
+      assert.throws(() => load({ SOL_JITO_MAX_BORROW_LAMPORTS: bad }), RangeError, `SOL_JITO_MAX_BORROW_LAMPORTS=${bad}`);
+    }
+    assert.equal(load({ SOL_JITO_RESIZE_BUDGET_MS: "400" }).resizeBudgetMs, 400);
+    assert.equal(load({ SOL_JITO_RESIZE_BUDGET_MS: "50" }).resizeBudgetMs, 50);
+    assert.equal(load({ SOL_JITO_RESIZE_BUDGET_MS: "1000" }).resizeBudgetMs, 1_000);
+    for (const bad of ["49", "1001", "abc", "400.5", "-400", "4e2"]) {
+      assert.throws(() => load({ SOL_JITO_RESIZE_BUDGET_MS: bad }), RangeError, `SOL_JITO_RESIZE_BUDGET_MS=${bad}`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("round 3: env.example documents both new keys", () => {
+  const text = fs.readFileSync(new URL("../../env.example", import.meta.url), "utf8");
+  assert.match(text, /SOL_JITO_MAX_BORROW_LAMPORTS=/);
+  assert.match(text, /SOL_JITO_RESIZE_BUDGET_MS=400/);
+});
+
+test("round 3 budget: at 75 ms per quote a 250 ms budget skips wave 2, the 400 ms default runs it (deterministic clock)", async () => {
+  const gain = (b) => (b * 697n) / 100_000n - ((b * 997n) / 1_000n) ** 2n / IMPACT_K;
+  // Model clock: one wave = one round trip = 2 quotes x 75 ms = 150 ms (the wave's round trips run in parallel); wave 1 is
+  // the first four evaluations.
+  const runModel = async (budgetMs) => {
+    let calls = 0;
+    let clock = 0;
+    return X.resizeFlashBorrow({ producerBorrow: PRODUCER_BORROW, lo: RANGE.min, hi: RANGE.max, step: RANGE.step, budgetMs, nowFn: () => clock,
+      evaluate: async (b) => {
+        calls += 1;
+        clock = calls <= 4 ? 150 : 300;
+        return { score: gain(b) };
+      } });
+  };
+  const short = await runModel(250);
+  const dflt = await runModel(X.DEFAULT_RESIZE_BUDGET_MS);
+  assert.equal(short.waves, 1, "150 ms wave 1 x 2 > 250 ms: wave 2 skipped");
+  assert.equal(dflt.waves, 2, "150 ms wave 1 x 2 <= 400 ms: wave 2 runs");
+  assert.ok(gain(dflt.borrowLamports) > gain(short.borrowLamports), "wave 2 raises the net on this curve");
 });

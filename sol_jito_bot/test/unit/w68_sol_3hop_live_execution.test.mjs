@@ -274,7 +274,7 @@ function armedEnv(extra = {}) {
     SOL_JITO_KLEND_WSOL_FEE_RECEIVER: ADDR.klendFee,
     SOL_JITO_KLEND_FLASH_FEE_BPS: "1",
     SOL_JITO_LIVE_SLIPPAGE_BPS: "8",
-    SOL_JITO_PRODUCER_MAX_BORROW_LAMPORTS: (2_000n * SOL).toString(),
+    SOL_JITO_PRODUCER_MAX_BORROW_LAMPORTS: (50n * SOL).toString(), // #766 round 3: the 50 SOL live-producer cap binds 3-hop too
     SOL_JITO_PRODUCER_BORROW_STEP_LAMPORTS: SOL.toString(),
     ...extra,
   };
@@ -484,7 +484,7 @@ function makeMainnet({
 /** Produce one real 3-hop opportunity from `live_opportunity_producer.mjs`. */
 function produceWhale3Hop(doc = whaleSnapshot({ asOfMs: 50_000 }), envExtra = {}) {
   const cfg = P.loadProducerConfig({
-    SOL_JITO_PRODUCER_MAX_BORROW_LAMPORTS: (2_000n * SOL).toString(),
+    SOL_JITO_PRODUCER_MAX_BORROW_LAMPORTS: (50n * SOL).toString(), // #766 round 3: the 50 SOL live-producer cap binds 3-hop too
     SOL_JITO_PRODUCER_BORROW_STEP_LAMPORTS: SOL.toString(),
     ...envExtra,
   });
