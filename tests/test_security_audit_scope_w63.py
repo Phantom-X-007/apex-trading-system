@@ -119,8 +119,7 @@ def test_a_second_identical_sink_in_a_reviewed_file_fails(tmp_path: Path, sink: 
 def test_real_tree_sink_counts_equal_the_pins_exactly() -> None:
     # The audit flags fewer-than-pinned only while the file still has the expression; this pins the zero case on the real tree.
     for (rel, expr), (count, _) in sorted(sa.REVIEWED_HTML_SINKS.items()):
-        lines = (REPO_ROOT / rel).read_text(encoding="utf-8").splitlines()
-        live = [ln for ln in lines if not ln.lstrip().startswith(("//", "*"))]
+        live = [ln for _, ln in sa._js_code_lines((REPO_ROOT / rel).read_text(encoding="utf-8"))]   # W66: comments as the audit sees them
         assert sum(expr in sa._raw_html_sink_reads(ln) for ln in live) == count, (rel, expr, count)
 
 
