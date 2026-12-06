@@ -87,6 +87,9 @@ export function createFakeSolanaNetwork({
   sendBundleResponder = null,
 } = {}) {
   const accounts = new Map(); // pubkey -> { lamports, owner, data }
+  // Optional per-account view served to `confirmed` / `finalized` reads (null = missing there). Unset keys fall back to
+  // `accounts`, so a test that never sets one sees one chain state at every commitment.
+  const confirmedAccounts = new Map();
   const signatureStatuses = new Map(); // txSignature -> status
   const calls = { rpc: [], blockEngine: [], jupiter: [], tipFloor: 0, sentBundles: [] };
   const state = { slot, blockHeight, finalizedBlockHeight: finalizedBlockHeight ?? blockHeight, lastValidBlockHeight, blockhash };
@@ -110,8 +113,12 @@ export function createFakeSolanaNetwork({
         return { context: { slot: state.slot }, value: accounts.get(params[0])?.lamports ?? 0n };
       case "getAccountInfo":
         return { context: { slot: state.slot }, value: accountJson(accounts.get(params[0])) };
-      case "getMultipleAccounts":
-        return { context: { slot: state.slot }, value: params[0].map((k) => accountJson(accounts.get(k))) };
+      case "getMultipleAccounts": {
+        const c = params?.[1]?.commitment;
+        const atConfirmed = c === "confirmed" || c === "finalized";
+        const view = (k) => (atConfirmed && confirmedAccounts.has(k) ? confirmedAccounts.get(k) : accounts.get(k));
+        return { context: { slot: state.slot }, value: params[0].map((k) => accountJson(view(k))) };
+      }
       case "getSignatureStatuses":
         return { context: { slot: state.slot }, value: params[0].map((s) => signatureStatuses.get(s) ?? null) };
       case "simulateTransaction": {
@@ -195,6 +202,13 @@ export function createFakeSolanaNetwork({
     signatureStatuses,
     setAccount(pubkey, account) {
       accounts.set(pubkey, { lamports: BigInt(account.lamports ?? 0n), owner: account.owner ?? "11111111111111111111111111111111", data: account.data ?? Buffer.alloc(0) });
+    },
+    /** Sets what `confirmed` / `finalized` reads see for `pubkey` (null = missing at those commitments). */
+    setConfirmedAccount(pubkey, account) {
+      confirmedAccounts.set(
+        pubkey,
+        account ? { lamports: BigInt(account.lamports ?? 0n), owner: account.owner ?? "11111111111111111111111111111111", data: account.data ?? Buffer.alloc(0) } : null,
+      );
     },
     setTokenAccount(pubkey, { mint, owner, amount, lamports = 2_039_280n, program = SPL_TOKEN_PROGRAM_ID }) {
       accounts.set(pubkey, { lamports, owner: program, data: tokenAccountData({ mint, owner, amount }) });
