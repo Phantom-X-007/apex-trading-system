@@ -1709,6 +1709,30 @@ const SEL_OPERATOR_FEE = functionSelector("getOperatorFee(uint256)");
 const WORD_RE = /^0x[0-9a-fA-F]{64}$/;
 
 /**
+ * What a mined transaction cost: gasUsed x effectiveGasPrice (the signed maxFeePerGas when the receipt has no price)
+ * plus landedRollupFeeWei. The ONE rule for a receipt settled from the pending journal (`rec` = the journal record) and
+ * for one found late through the nonce mark (`rec` = the bounds that mark kept, {} when it kept none).
+ */
+export function landedCostWei(rec, rc) {
+  const price = rc.effectiveGasPrice ? parseQuantity(rc.effectiveGasPrice, "effectiveGasPrice") : BigInt(rec.maxFeePerGas ?? 0);
+  return parseQuantity(rc.gasUsed ?? "0x0", "gasUsed") * price + landedRollupFeeWei(rec, rc);
+}
+
+/**
+ * The cost bounds a nonce mark keeps for the hash it names, so a transaction settled unmined (expired / dropped: its
+ * journal record is gone) that lands later is still charged by landedCostWei. Written only for a record signed against
+ * a rollup fee, so every other mark (all of L1 / Arbitrum without a plan-stated fee) is byte-identical to before.
+ */
+const markBoundsOf = (rec) => (decWei(rec?.l1FeeWei) > 0n
+  ? { lastBounds: { maxFeePerGas: String(rec.maxFeePerGas), l1FeeWei: String(rec.l1FeeWei), operatorFeeWei: String(rec.operatorFeeWei ?? "0") } } : {});
+/** The bounds of a mark read back from disk, or null when it has none or any field is not a decimal string. */
+const readMarkBounds = (m) => {
+  const b = m?.lastBounds;
+  const dec = (v) => typeof v === "string" && /^\d{1,78}$/.test(v);
+  return b && typeof b === "object" && dec(b.maxFeePerGas) && dec(b.l1FeeWei) && BigInt(b.l1FeeWei) > 0n && dec(b.operatorFeeWei) ? b : null;
+};
+
+/**
  * The size to hand getL1FeeUpperBound(uint256) so its answer bounds the L1 fee of EVERY signed transaction of at
  * most `unsignedLen` unsigned bytes. The chain charges on FastLZ(signed bytes); the signed form is at most 68 bytes
  * longer and FastLZ grows n bytes to at most n + ceil(n / 32) (one control byte per 32 literals). The oracle assumes
@@ -2153,7 +2177,10 @@ export function callPolicyProblem(policy, { chainId, to, data, value = 0n }) {
   return null;
 }
 
-/** The durable nonce mark of one (chain, signer): { next, lastHash } = the latest nonce this journal accounts for. */
+/**
+ * The durable nonce mark of one (chain, signer): { next, lastHash } = the latest nonce this journal accounts for, plus
+ * `lastBounds` (markBoundsOf) when lastHash was signed against a rollup fee.
+ */
 export const nonceMarkPath = (stateDir, chainId, address) => path.join(stateDir, `live_nonce_mark_${chainId}_${lc(address)}.json`);
 function createNonceMark(file, fsImpl) {
   return {
@@ -2172,9 +2199,9 @@ function createNonceMark(file, fsImpl) {
         return { corrupt: true };
       }
     },
-    write(next, lastHash = null, { lastHashCharged = false } = {}) {
+    write(next, lastHash = null, { lastHashCharged = false, rec = null } = {}) {
       try {
-        const doc = { schema: "APEX_EVM_LIVE_NONCE_MARK_V1", next, lastHash, ...(lastHashCharged ? { lastHashCharged: true } : {}) };
+        const doc = { schema: "APEX_EVM_LIVE_NONCE_MARK_V1", next, lastHash, ...(lastHashCharged ? { lastHashCharged: true } : {}), ...(lastHash ? markBoundsOf(rec) : {}) };
         fsyncWrite(fsImpl, file, `${JSON.stringify(doc)}\n`);
         return true;
       } catch {
@@ -2293,7 +2320,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
    * After a settle: a mined record moves the mark past its nonce; any other outcome leaves it at the record's nonce and
    * remembers the hash (only that hash, found mined later, can explain a +1 nonce without a foreign transaction).
    */
-  const markSettled = (ch, rec, mined, charged = false) => ch.mark.write(mined ? rec.nonce + 1 : rec.nonce, mined ? null : lc(rec.hash), { lastHashCharged: charged });
+  const markSettled = (ch, rec, mined, charged = false) => ch.mark.write(mined ? rec.nonce + 1 : rec.nonce, mined ? null : lc(rec.hash), { lastHashCharged: charged, rec });
 
   /**
    * W67 P2 #7: hashes already charged to the breaker. In memory for this session, plus a best-effort `breakerCharged`
@@ -2325,11 +2352,19 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     if (found) {
       // our own last transaction did land after all (a lagging read node / a late landing): account for it, nothing
       // foreign happened. W67 KEEPERS-A-3: a REVERT found here was settled uncharged (expired / dropped) unless the mark
-      // says it was already charged (UNKNOWN_OUTCOME worst case): charge gasUsed x effectiveGasPrice exactly once.
+      // says it was already charged (UNKNOWN_OUTCOME worst case): charge it exactly once, by the rule settleMined uses
+      // (landedCostWei) on the bounds the mark kept for this hash.
       const rc = found.rc;
       if (rc.status === "0x0" && m.lastHashCharged !== true && !chargedHashes.has(lc(m.lastHash))) {
-        const gasCostWei = parseQuantity(rc.gasUsed ?? "0x0", "gasUsed") * (rc.effectiveGasPrice ? parseQuantity(rc.effectiveGasPrice, "effectiveGasPrice") : 0n)
-          + (l1FeeModelOf(ch.cfg.chainId) === "OP" && typeof rc.l1Fee === "string" && HEX_QTY_RE.test(rc.l1Fee) ? BigInt(rc.l1Fee) : 0n);
+        const bounds = readMarkBounds(m);
+        let gasCostWei = landedCostWei(bounds ?? {}, rc);
+        if (!bounds && l1FeeModelOf(ch.cfg.chainId) === "OP") {
+          // Fail safe: a mark written before the bounds existed (or whose bounds do not parse) cannot say what this rollup
+          // transaction was signed against. Charge what the receipt shows, and never less than the session's whole
+          // per-transaction cost cap (the most the signer's own gate lets one transaction cost).
+          if (typeof rc.l1Fee === "string" && HEX_QTY_RE.test(rc.l1Fee)) gasCostWei += BigInt(rc.l1Fee);
+          if (gasCostWei < ch.cfg.maxTxCostWei) gasCostWei = ch.cfg.maxTxCostWei;
+        }
         chargedHashes.add(lc(m.lastHash));
         stats.reverted += 1;
         breaker.recordRevert({ chainId: ch.cfg.chainId, gasCostWei, outcome: "REVERTED", hash: m.lastHash });
@@ -2401,9 +2436,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
   /** Account one mined receipt for the journalled record exactly once, then settle it. */
   async function settleMined(ch, rec, rc, servedBy = null) {
     const chainId = ch.cfg.chainId;
-    const gasUsed = parseQuantity(rc.gasUsed ?? "0x0", "gasUsed");
-    const price = rc.effectiveGasPrice ? parseQuantity(rc.effectiveGasPrice, "effectiveGasPrice") : BigInt(rec.maxFeePerGas ?? 0);
-    const gasCostWei = gasUsed * price + landedRollupFeeWei(rec, rc);
+    const gasCostWei = landedCostWei(rec, rc);
     const ok = rc.status === "0x1";
     const expectedProfitWei = /^\d{1,78}$/.test(String(rec.expectedProfitWei ?? "")) ? BigInt(rec.expectedProfitWei) : null;
     let realized = { probed: false, wei: null };
@@ -2779,7 +2812,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       };
       // the nonce mark names this signed hash BEFORE the journal and the send: a later settle whose mark write is lost (full
       // disk, crash) then heals on the next pass (our hash found mined) instead of blocking the chain as FOREIGN_NONCE forever
-      if (!ch.mark.write(Number(nonce), lc(signed.txHash))) return skip("NONCE_MARK_UNWRITABLE", "nothing was sent");
+      if (!ch.mark.write(Number(nonce), lc(signed.txHash), { rec: journalRec })) return skip("NONCE_MARK_UNWRITABLE", "nothing was sent");
       if (!ch.journal.write(journalRec)) return skip("JOURNAL_FAILED", "PENDING_RECORD_UNWRITABLE (nothing was sent)");
       // ---- broadcast (HALT re-checked once more; a refusal here provably never left the process) ----------------
       const h2 = halt();
