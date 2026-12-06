@@ -119,10 +119,12 @@
  * openings while exits run. The shadow book's own paper breaker still gates entry_intents as before.
  */
 
+import crypto from "node:crypto";
 import path from "node:path";
 import fs from "node:fs";
 
 import {
+  COMPUTE_BUDGET_PROGRAM_ID,
   SPL_TOKEN_2022_PROGRAM_ID,
   SPL_TOKEN_PROGRAM_ID,
   SolanaKeypairError,
@@ -308,6 +310,75 @@ export function withSupersededSellsUnlatched(journal) {
     ...journal,
     recentFailedOnchain: (...args) => journal.recentFailedOnchain(...args).filter((e) => !isSupersededSellFailure(e)),
   };
+}
+
+/**
+ * W69 round 12 (A-R11-1): how far below the configured compute-unit limit an exit attempt may go to make its signed bytes
+ * differ from every earlier attempt on the same blockhash once every verified tip account was used there. Lowering the
+ * limit only lowers the priority fee (the reserve and the proceeds guard count the configured limit, so nothing tightens).
+ */
+export const EXIT_VARIANT_MAX_CU_DECREASE = 512n;
+
+/**
+ * W69 round 12 (A-R11-1): what makes a signed exit's bytes differ between attempts on one blockhash: its Jito tip account
+ * and its compute-unit limit, read from the signed bytes the journal keeps. `tipAccount` is null when the tip account is
+ * not a static key (an address-lookup-table entry); null for bytes that cannot be decoded.
+ */
+export function exitVariantOf(txBase64) {
+  let msg;
+  try {
+    msg = decodeV0Transaction(Buffer.from(String(txBase64 ?? ""), "base64")).message;
+  } catch {
+    return null;
+  }
+  let computeUnitLimit = null;
+  for (const ix of msg.compiledInstructions) {
+    if (msg.staticAccountKeys[ix.programIdIndex] === COMPUTE_BUDGET_PROGRAM_ID && ix.data.length === 5 && ix.data[0] === 2) {
+      computeUnitLimit = BigInt(ix.data.readUInt32LE(1));
+    }
+  }
+  const tipIx = msg.compiledInstructions.at(-1);
+  const tipIndex = tipIx?.accountKeyIndexes?.[1];
+  const tipAccount = Number.isInteger(tipIndex) && tipIndex < msg.staticAccountKeys.length ? msg.staticAccountKeys[tipIndex] : null;
+  return { tipAccount, computeUnitLimit };
+}
+
+const variantKey = (tipAccount, computeUnitLimit) => `${tipAccount ?? "*"}|${computeUnitLimit ?? "*"}`;
+
+/**
+ * W69 round 12 (A-R11-1): the (tip account, compute-unit limit) an exit attempt signs with, never one an earlier attempt
+ * on the same blockhash used (`used`: variantKey strings; a key with tip "*" blocks that limit for every tip account, a
+ * key with limit "*" blocks nothing). Tip accounts are tried round-robin from a start fixed by `seed` (spreads write
+ * locks across tip accounts, deterministic), all at the configured limit first, then the limit one unit lower, and so on
+ * (at most EXIT_VARIANT_MAX_CU_DECREASE lower, never below 1). Null = every variant is used (the caller refuses this
+ * attempt; a later blockhash frees them all).
+ */
+export function pickExitVariant({ tips, computeUnitLimit, used = new Set(), seed = "" }) {
+  const n = tips.length;
+  if (!n) return null;
+  const start = crypto.createHash("sha256").update(String(seed)).digest().readUInt32BE(0) % n;
+  for (let d = 0n; d <= EXIT_VARIANT_MAX_CU_DECREASE && computeUnitLimit - d >= 1n; d++) {
+    const cu = computeUnitLimit - d;
+    if (used.has(variantKey(null, cu))) continue;
+    for (let j = 0; j < n; j++) {
+      const tipAccount = tips[(start + j) % n];
+      if (!used.has(variantKey(tipAccount, cu))) return { tipAccount, computeUnitLimit: cu };
+    }
+  }
+  return null;
+}
+
+/**
+ * W69 round 12 (A-R11-1): the variant keys of journaled attempts' signed bytes (see pickExitVariant). Bytes that do not
+ * decode cannot equal a new, well-formed transaction's, so they block nothing.
+ */
+export function usedExitVariants(entries) {
+  const used = new Set();
+  for (const e of entries) {
+    const v = exitVariantOf(e.txBase64);
+    if (v) used.add(variantKey(v.tipAccount, v.computeUnitLimit));
+  }
+  return used;
 }
 
 /** W62 C4: default cap on a Token-2022 TransferFeeConfig (0 = any non-zero transfer fee is refused). */
@@ -1744,6 +1815,36 @@ export async function createMemeLiveRuntime({
     const reduceOnlyStart = !pre.ok && pre.problems.every(exitable) && ledger.open().length > 0;
     if (!pre.ok && !reduceOnlyStart) throw refusal(pre.problems);
     started = true; // from here a non-mainnet verdict blocks its endpoint and alerts (verifyGenesis)
+    /**
+     * W69 round 12 (A-R11-1): the executor's verified tip accounts, as its pick saw them just before it builds. An entry
+     * tips a random one (as before); an exit build replaces the pick with its own variant (pickExitVariant, keyed on the
+     * blockhash it is handed), so no two attempts of a position on one blockhash ever sign identical bytes.
+     */
+    let executorTips = null;
+    const pickTipAccount = (tips) => {
+      executorTips = [...tips];
+      return tips[crypto.randomInt(tips.length)];
+    };
+    /**
+     * W69 round 12 (A-R11-1), defence in depth: variants whose signed bytes the executor still found journaled
+     * (ALREADY_JOURNALED), per `${positionId}|${blockhash}`; the next attempt skips them. Bounded (oldest dropped).
+     */
+    const exitCollisions = new Map();
+    function noteExitCollision(positionId, blockhash, key) {
+      const k = `${positionId}|${blockhash}`;
+      const set = exitCollisions.get(k) ?? new Set();
+      set.add(key);
+      exitCollisions.delete(k);
+      exitCollisions.set(k, set);
+      while (exitCollisions.size > 256) exitCollisions.delete(exitCollisions.keys().next().value);
+    }
+    /** The variant an exit attempt of `positionId` signs with on `blockhash` (pickExitVariant); null = none left. */
+    function exitVariantFor(positionId, blockhash, journaled) {
+      if (!executorTips?.length) return null;
+      const used = usedExitVariants(journaled.filter((e) => e.recentBlockhash === blockhash));
+      for (const k of exitCollisions.get(`${positionId}|${blockhash}`) ?? []) used.add(k);
+      return pickExitVariant({ tips: executorTips, computeUnitLimit: cfg.computeUnitLimit, used, seed: `${positionId}|${blockhash}` });
+    }
     const executor = createLiveBundleExecutor({
       armed: true,
       signer,
@@ -1755,6 +1856,7 @@ export async function createMemeLiveRuntime({
       gas,
       blockhashSource: signingBlockhash,
       tipAccounts: pre.tipAccounts,
+      pickTipAccount,
       nowFn,
       maxPendingBundles: Math.max(1, Number(limits?.maxConcurrent ?? 3)),
       onEvent,
@@ -2399,6 +2501,7 @@ export async function createMemeLiveRuntime({
         exitBlockhash = Object.freeze({ ok: true, reason: "OK", ageMs: 0, blockhash: freshest.blockhash, lastValidBlockHeight: freshest.lastValidBlockHeight, contextSlot: freshest.contextSlot, fetchedAtMs: nowFn(), currentBlockHeight: heightNow });
       }
       let res;
+      let signedWith = null; // W69 round 12: the blockhash and variant this attempt's bytes were built with
       try {
         res = await executor.submit({
           intentKey,
@@ -2422,7 +2525,7 @@ export async function createMemeLiveRuntime({
             tipEscalation: String(policy.escalation ?? 1n),
           },
           guard: memeExitGuard({ payer: signer.publicKey, tokenAta: position.tokenAta, mint: position.mint }),
-          buildInstructions: async ({ payer, tipAccount }) => {
+          buildInstructions: async ({ payer, recentBlockhash }) => {
             if (sized.refusal) throw sized.refusal;
             if (sized.wait) {
               noteSlotWait(position, { phase: "PRE_SIGN_READ", waitingForSlot: sized.minSlot, lagging: sized.wait });
@@ -2441,18 +2544,26 @@ export async function createMemeLiveRuntime({
             if (tip > cfg.maxTipLamports) tip = cfg.maxTipLamports;
             const ix = await provider.swapInstructions({ quote, userPublicKey: payer, wrapAndUnwrapSol: true });
             const assertion = tokenBalanceAssertIx({ owner: payer, mint: position.mint, tokenProgram: position.tokenProgram ?? SPL_TOKEN_PROGRAM_ID, minUnits: base, decimals, account: position.tokenAta });
+            const addressLookupTables = await fetchLookupTables(rpc, ix.addressLookupTableAddresses ?? []);
+            // W69 round 12 (A-R11-1): a retry on the same blockhash with the same quote and tip (a rejected send, a capped
+            // escalation) would otherwise sign byte-identical bytes, the same signature, and be refused ALREADY_JOURNALED.
+            // The tip account (round-robin over the verified ones), then the compute-unit limit, differ from every
+            // earlier attempt of this position on this blockhash. Chosen last (no await after it) from the journal now.
+            const variant = exitVariantFor(position.positionId, recentBlockhash, sellsOf(position.positionId));
+            if (!variant) throw new LiveExecutionRefusal("EXIT_VARIANTS_EXHAUSTED", "every tip account / compute-unit variant was used on this blockhash");
+            signedWith = { blockhash: recentBlockhash, key: variantKey(variant.tipAccount, variant.computeUnitLimit), ...variant };
             return {
               instructions: composeSwapInstructions({
                 payer,
-                computeUnitLimit: cfg.computeUnitLimit,
+                computeUnitLimit: variant.computeUnitLimit,
                 computeUnitPriceMicroLamports: cfg.microLamportsPerCu,
                 setupInstructions: [assertion, ...(ix.setupInstructions ?? [])],
                 swapInstructions: [ix.swapInstruction],
                 cleanupInstructions: ix.cleanupInstructions,
-                tip: { account: tipAccount, lamports: tip },
+                tip: { account: variant.tipAccount, lamports: tip },
               }),
-              addressLookupTables: await fetchLookupTables(rpc, ix.addressLookupTableAddresses ?? []),
-              expectedTip: { account: tipAccount, lamports: tip },
+              addressLookupTables,
+              expectedTip: { account: variant.tipAccount, lamports: tip },
               labels: [position.market?.venue],
               meta: { minOutAmount: quote.minOutAmount, amountUnits: amount, baseUnits: base },
             };
@@ -2460,6 +2571,14 @@ export async function createMemeLiveRuntime({
         });
       } finally {
         exitBlockhash = null;
+      }
+      if (res?.ok === false && res.reason === "ALREADY_JOURNALED" && signedWith) {
+        // W69 round 12 (A-R11-1), defence in depth: these exact bytes are already journaled (an attempt in flight or
+        // settled; the reconcile loop owns it). Not a refusal of the exit: nothing is latched or patched, and the next
+        // tick signs a different variant (this one is skipped from now on).
+        noteExitCollision(position.positionId, signedWith.blockhash, signedWith.key);
+        stats.exitAlreadyJournaled = (stats.exitAlreadyJournaled ?? 0) + 1;
+        return { ok: false, stage: "exit", reason: "EXIT_ATTEMPT_ALREADY_JOURNALED", retry: "next_tick" };
       }
       if (res.txSignature && (res.status === "SENT" || res.status === "SEND_UNKNOWN")) {
         stats.exitsSubmitted += 1;

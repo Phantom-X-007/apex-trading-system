@@ -361,11 +361,17 @@ test('R10 A-R9-1 iii (R11 schedule): replacements every 3 s for six attempts, th
   assert.equal(onChainUnits(w, mint), 200_000_000_000n);
 });
 
+// W69 round 12 (A-R11-1): deterministic. The Block Engine verifies ONE tip account, so the retry (same blockhash, same
+// quote and tip) can differ from the rejected attempt only by its compute-unit limit; ef96335a signed identical bytes here
+// every time (ALREADY_JOURNALED, stuck at ['OPEN', 1]) and, with eight tip accounts, ~1 run in 8.
 test('R10 A-R9-1 i: a send the Block Engine REJECTED keeps the position OPEN: the next tick sends again at once (never PENDING_EXIT on a bundle never delivered)', async (t) => {
   const w = world();
   let reject = 0;
   const net = multiRpc(w, 1, {}, {
-    blockEngine: (req) => (req?.method === 'sendBundle' && reject > 0 && reject-- ? rpcErr(req.id, -32602, 'bundle rejected: rate limited') : null),
+    blockEngine: (req) => {
+      if (req?.method === 'getTipAccounts') return json(req.id, [S.JITO_TIP_ACCOUNTS[0]]);
+      return req?.method === 'sendBundle' && reject > 0 && reject-- ? rpcErr(req.id, -32602, 'bundle rejected: rate limited') : null;
+    },
   });
   const { clock, mint, live, pos } = await opened(t, w, net, 'r10-rejected');
   reject = 1;
@@ -378,6 +384,9 @@ test('R10 A-R9-1 i: a send the Block Engine REJECTED keeps the position OPEN: th
   const p2 = live.ledger.get(pos.positionId);
   assert.deepEqual([p2.status, p2.exitSeq], ['PENDING_EXIT', 2]);
   assert.equal(sellBundles(w).length, 1, 'the rejected one never reached the fake engine');
+  const [rejectedSell, sentSell] = live.journal.list().filter((e) => e.meta?.side === 'sell').sort((a, b) => a.createdAtMs - b.createdAtMs);
+  assert.equal(sentSell.recentBlockhash, rejectedSell.recentBlockhash, 'the chain did not move: the same blockhash');
+  assert.notEqual(sentSell.txSignature, rejectedSell.txSignature, 'R12: different bytes on the same blockhash');
   w.landAll();
   clock.now += 1_000;
   await live.tick({ force: true });
