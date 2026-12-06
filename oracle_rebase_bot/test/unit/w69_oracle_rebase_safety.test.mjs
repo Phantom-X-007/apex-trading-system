@@ -115,7 +115,9 @@ const lagHandlers = (headTsS) => (t, sel) => (t === FEED && sel === FN_LATEST_RO
 const rebaseHandlers = (t, sel) => (t === VAULT ? u256(1_186_000_000_000_000_000n) : t === POOL && sel === FN_SLOT0.selector ? [true, abiEncode(FN_SLOT0.outTypes, [SP, 0n, 0n, 0n, 0n, 0n, true])] : null);
 const pendleHandlers = (headTsS) => (t) => (t === MARKET ? u256(headTsS + 86_400n * 40n) : t === PT_ORACLE ? u256(942_000_000_000_000_000n) : null);
 
-describe("P0: an armed L2 cycle with no L1-data-fee evidence never reaches the signer", () => {
+// W70: the rollup L1 data fee is charged once, by the signer, from its own read of the chain (mock GasPriceOracle). The bot
+// no longer vetoes a rollup plan for a missing fee record; the P0 (never broadcast with the fee uncharged) is the signer's.
+describe("P0: an armed L2 cycle with no L1-data-fee evidence never broadcasts with the fee uncharged", () => {
   const EXECUTOR = A(0xe7e7);
   const BASE_WETH = E.WRAPPED_NATIVE_BY_CHAIN[8453];
   const SHARE = A(0x31);
@@ -136,9 +138,9 @@ describe("P0: an armed L2 cycle with no L1-data-fee evidence never reaches the s
   };
 
   /** One real armed cycle on Base 8453 (real openOracleRebaseLive + signer against the mock EVM), as main() runs it. */
-  async function armedBaseCycle(extraCtx = {}) {
+  async function armedBaseCycle(extraCtx = {}, { chainL1FeeWei = 1n } = {}) {
     const dir = tempDir();
-    const mock = createMockEvm({ chainId: 8453, executor: EXECUTOR, baseFeeWei: GWEI / 100n, onCall });
+    const mock = createMockEvm({ chainId: 8453, executor: EXECUTOR, baseFeeWei: GWEI / 100n, onCall, l1FeeUpperBoundWei: chainL1FeeWei });
     try {
       const env = {
         ...armedEnv("ORACLE_REBASE", { keyFile: writeKeyFile(dir), chainId: 8453, executor: EXECUTOR, extra: { ORACLE_REBASE_SUBMIT_MODE_8453: "sequencer", ORACLE_REBASE_SEQUENCER_URLS_8453: SEQUENCER_URL } }),
@@ -152,7 +154,7 @@ describe("P0: an armed L2 cycle with no L1-data-fee evidence never reaches the s
       });
       try {
         const doc = await runCycle({ cfg, now: () => NOW_MS, cycle: 1, sample: true, breaker, rpcFor: () => null, lastAlerts: new Map(), rateHistory: new Map(), say: () => {}, live, ...extraCtx });
-        return { doc, sequencerSends: mock.state.sequencerLog.length };
+        return { doc, sequencerSends: mock.state.sequencerLog.length, feeReads: mock.state.l1FeeLog.length };
       } finally {
         live.close();
       }
@@ -161,14 +163,16 @@ describe("P0: an armed L2 cycle with no L1-data-fee evidence never reaches the s
     }
   }
 
-  it("no evidence source (the CLI default): vetoed L2_L1_DATA_FEE_UNACCOUNTED, nothing signed or sent", async () => {
-    const { doc, sequencerSends } = await armedBaseCycle();
+  it("no evidence source (the CLI default), chain L1 fee 0.002 ETH above the probe: the signer refuses, nothing signed or sent", async () => {
+    const { doc, sequencerSends, feeReads } = await armedBaseCycle({}, { chainL1FeeWei: 2_000_000_000_000_000n });
     assert.equal(sequencerSends, 0, "nothing may reach the sequencer");
     assert.equal(doc.liveExecution.broadcast, 0);
     const ev = doc.oracleEvidenceGate.evaluations.find((e) => e.opportunityId === ID);
-    assert.deepEqual([ev.status, ev.reason, ev.chainId], ["VETOED", "L2_L1_DATA_FEE_UNACCOUNTED", 8453]);
-    assert.equal(doc.oracleEvidenceGate.acceptedIds.includes(ID), false);
-    assert.equal(doc.liveExecution.results.length, 0, "the vetoed plan was never handed to the binder or the signer");
+    assert.deepEqual([ev.status, ev.chainId], ["PASSED", 8453]);
+    assert.ok(feeReads >= 1, "the signer read the chain's L1 data fee itself");
+    const res = doc.liveExecution.results.find((r) => String(r.id).endsWith(ID));
+    assert.equal(res.outcome, "UNPROFITABLE", JSON.stringify(doc.liveExecution.results));
+    assert.match(res.reason, /^NET_BELOW_MIN/);
   });
 
   it("control: the same cycle WITH L1-data-fee evidence below the probed profit still broadcasts once", async () => {
@@ -226,16 +230,16 @@ describe("round 2 P0: the verified scan chain and the plan object carry every de
     return { doc, atSigner, scan: doc.scanners.rebase_arb, gate: doc.oracleEvidenceGate.evaluations.map((e) => [e.status, e.chainId ?? null, e.reason ?? null]) };
   }
 
-  it("control: a Base plan with no L1-data-fee evidence is vetoed; with it, ONE plan reaches the signer on 8453 with its own cap", () => withTmp(async (t) => {
+  it("control: a Base plan reaches the signer on 8453 once, with or without L1-fee evidence (the signer charges the fee)", () => withTmp(async (t) => {
     const noFee = await baseCycle(t, "nofee", [vaultRow({ opportunityId: "same", chain: "base" })]);
     assert.deepEqual([noFee.scan.status, noFee.scan.plans], ["OK", 1]);
-    assert.deepEqual(noFee.gate, [["VETOED", 8453, "L2_L1_DATA_FEE_UNACCOUNTED"]]);
-    assert.deepEqual(noFee.atSigner.plans, []);
+    assert.deepEqual(noFee.gate, [["PASSED", 8453, null]]);
+    assert.deepEqual(noFee.atSigner.plans.map((p) => [p.id, p.chainId, p.profitCap]), [["rebase_arb:same", 8453, null]]);
 
     const withFee = await baseCycle(t, "fee", [vaultRow({ opportunityId: "same", chain: "base" })], { evidence: { byOpportunity: { same: { l2: l2Fee } } } });
     assert.deepEqual(withFee.gate, [["PASSED", 8453, null]]);
     assert.deepEqual(Object.keys(withFee.atSigner.args), ["accepted"], "the signer path is handed the gate's entries, no id set and no cap table");
-    assert.deepEqual(withFee.atSigner.plans.map((p) => [p.id, p.chainId, p.profitCap.l1DataFeeWei, p.profitCap.chainId]), [["rebase_arb:same", 8453, 100_000_000_000_000n, 8453]]);
+    assert.deepEqual(withFee.atSigner.plans.map((p) => [p.id, p.chainId, Object.keys(p.profitCap).sort().join(), p.profitCap.chainId]), [["rebase_arb:same", 8453, "capWei,chainId", 8453]]);
     assert.ok(withFee.atSigner.plans[0].expectedProfitWei <= withFee.atSigner.plans[0].profitCap.capWei);
   }));
 
@@ -289,7 +293,7 @@ describe("round 2 P0: the verified scan chain and the plan object carry every de
     assert.equal(pendleArbConfigFromEnv({ PENDLE_ARB_CHAIN_ID: "33139" }).chainName, "chain-33139");
   }));
 
-  it("an opportunity id carried by plans of two scanners vetoes BOTH (the L2 veto cannot be bypassed by a second plan)", () => {
+  it("an opportunity id carried by plans of two scanners vetoes BOTH (no plan can ride another plan's decisions)", () => {
     const plan = (over) => ({ kind: "LST_REBASE_ARB_PLAN", opportunityId: "same", grossProfitUsdMicro: 200_000_000n, totalCostUsdMicro: 1_000_000n, netProfitUsdMicro: 199_000_000n, optimalFlashLoanUsdMicro: 250_000_000n, ...over });
     const scans = [
       { scanner: "rebase_arb", chainId: 8453, plans: [plan({ chain: "base", chainId: 8453 })] },
@@ -301,9 +305,9 @@ describe("round 2 P0: the verified scan chain and the plan object carry every de
     // only the L1 plan was latency-accepted: the duplicate elsewhere in the cycle still vetoes it
     const partial = R.applyOracleRebaseEvidenceGates({ candidates: R.oracleRebaseCandidates(scans).slice(1), scans, evidence: {} });
     assert.deepEqual(partial.evaluations.map((e) => e.reason), ["DUPLICATE_OPPORTUNITY_ID"]);
-    // control: alone, the L1 plan passes and the Base plan is vetoed for its missing L1 data fee
-    assert.deepEqual(R.applyOracleRebaseEvidenceGates({ candidates: R.oracleRebaseCandidates([scans[1]]), scans: [scans[1]], evidence: {} }).evaluations.map((e) => e.status), ["PASSED"]);
-    assert.deepEqual(R.applyOracleRebaseEvidenceGates({ candidates: R.oracleRebaseCandidates([scans[0]]), scans: [scans[0]], evidence: {} }).evaluations.map((e) => e.reason), ["L2_L1_DATA_FEE_UNACCOUNTED"]);
+    // control: alone, each passes on its OWN verified chain (W70: the Base plan's L1 data fee is the signer's to charge)
+    assert.deepEqual(R.applyOracleRebaseEvidenceGates({ candidates: R.oracleRebaseCandidates([scans[1]]), scans: [scans[1]], evidence: {} }).accepted.map((e) => e.chainId), [1]);
+    assert.deepEqual(R.applyOracleRebaseEvidenceGates({ candidates: R.oracleRebaseCandidates([scans[0]]), scans: [scans[0]], evidence: {} }).accepted.map((e) => e.chainId), [8453]);
   });
 
   it("the binder refuses duplicate ids, an unverified chain, a plan / route on another chain, and ignores id sets", () => {
