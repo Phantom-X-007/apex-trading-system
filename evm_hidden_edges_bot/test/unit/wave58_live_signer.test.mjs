@@ -102,7 +102,7 @@ describe("Euler V2 -> direct-EOA EVC.batch (EVC never allowlisted on V3)", () =>
     kind: "EULER_EVC_BATCH_PLAN", wouldExecute: true, opportunityId: "e1", vault: A(0xee), violator: A(0x77), liquidatorSubAccount: liquidator,
     expectedNetUsdMicro: 60_000_000n, steps: [{ op: "Vault.liquidate", collateral: A(0xa1) }, { op: "Vault.liquidate", collateral: A(0xa2) }], ...extra,
   });
-  const route = { chainId: 1, minYieldBps: 9_950, items: [
+  const route = { chainId: 1, minYieldBps: 9_950, collaterals: [A(0xa1), A(0xa2)], items: [
     { kind: "raw", targetContract: A(0x5a5), onBehalfOfAccount: "$LIQUIDATOR", value: "0", data: "0x12345678" },
     { kind: "verifyDebtMax", verifier: A(0x5f), vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR", amountMax: "0", deadlineSecs: 60 },
   ] };
@@ -136,6 +136,7 @@ describe("Euler V2 -> direct-EOA EVC.batch (EVC never allowlisted on V3)", () =>
     const base = { routes: new Map([[A(0xee), route]]), evc: EVC, chainId: 1, signerAddress: signer.address, liquidatorSubAccountId: 255, ethCall, nowMs: NOW, nativeUsdMicro: 3_000_000_000n };
     const reasons = async (over, plan = eulerPlan()) => (await buildEulerEvcPlans({ ...base, ...over, eulerPlans: [plan] })).skipped.map((s) => s.reason.split(":")[0]);
     assert.deepEqual(await reasons({ routes: new Map() }), ["NO_UNWIND_ROUTE"]);
+    assert.deepEqual(await reasons({ routes: new Map([[A(0xee), { ...route, collaterals: [A(0xa1)] }]]) }), ["COLLATERAL_NOT_LISTED"]);
     assert.deepEqual(await reasons({ routes: new Map([[A(0xee), { ...route, items: route.items.slice(0, 1) }]]) }), ["ROUTES_INVALID"]);
     assert.deepEqual(await reasons({}, eulerPlan({ liquidatorSubAccount: A(0x1234) })), ["LIQUIDATOR_OWNER_NOT_SIGNER"]);
     assert.deepEqual(await reasons({ nativeUsdMicro: null }), ["NO_NATIVE_PRICE"]);
@@ -154,6 +155,17 @@ describe("Euler V2 -> direct-EOA EVC.batch (EVC never allowlisted on V3)", () =>
     assert.throws(() => buildEulerUnwindItems([{ kind: "verifyDebtMax", verifier: EVC, vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR" }], ctx), /verifier may not be the EVC itself/);
     assert.throws(() => buildEulerUnwindItems([{ kind: "verifyDebtMax", verifier: A(0x5f), onBehalfOfAccount: S.ZERO_ADDRESS, vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR" }], ctx), /never ZERO_ADDRESS/);
     assert.throws(() => buildEulerUnwindItems([{ kind: "verifyDebtMax", verifier: A(1), vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR", amountMax: "5" }], ctx), /amountMax must be 0/);
+    // W67 GPT review: never build what the live signer refuses (every item on behalf of the liquidator, bound to the
+    // route's liability vault, repay only the liquidator's own debt, and END with the zero-debt check)
+    const verify = { kind: "verifyDebtMax", verifier: A(0x5f), vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR" };
+    const unwind = (...items) => () => buildEulerUnwindItems([...items, verify], ctx);
+    assert.throws(unwind({ kind: "raw", targetContract: A(0x5a5), onBehalfOfAccount: "$OWNER", data: "0x12345678" }), /must be the liquidator sub-account/);
+    assert.throws(() => buildEulerUnwindItems([{ ...verify, onBehalfOfAccount: "$OWNER" }], ctx), /must be the liquidator sub-account/);
+    assert.throws(() => buildEulerUnwindItems([verify, { kind: "disableController" }], ctx), /must END with verifyDebtMax/);
+    assert.throws(unwind({ kind: "disableController", vault: A(0x99) }), /this route's liability vault/);
+    assert.throws(unwind({ kind: "repayWithShares", vault: A(0x99), amount: "1" }), /this route's liability vault/);
+    assert.throws(unwind({ kind: "repayWithShares", amount: "1", receiver: "$OWNER" }), /liquidator's own debt/);
+    assert.equal(unwind({ kind: "repayWithShares", amount: "1", vault: "$LIABILITY_VAULT", receiver: "$LIQUIDATOR" }, { kind: "disableController" })().length, 3);
   });
 });
 
