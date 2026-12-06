@@ -747,10 +747,11 @@ export function createLiveSuiSigner({
     if (!executed || executed.status !== 'success') return no('LIVE_SIMULATION_FAILED');
     if (executed.digest !== txDigest) return no('SIMULATION_DIGEST_MISMATCH');
     let gasMist;
+    let grossGasMist;
     try {
       gasMist = suiGasMist(executed.gasUsed);
-      const charged = exactUint(executed.gasUsed.computationCost, 'computation cost') + exactUint(executed.gasUsed.storageCost, 'storage cost');
-      if (charged > exactUint(String(request.gasBudgetMist), 'gas budget', 1n)) return no('LIVE_SIMULATION_GAS_ABOVE_BUDGET');
+      grossGasMist = exactUint(executed.gasUsed.computationCost, 'computation cost', 1n) + exactUint(executed.gasUsed.storageCost, 'storage cost', 0n);
+      if (grossGasMist > exactUint(String(request.gasBudgetMist), 'gas budget', 1n)) return no('LIVE_SIMULATION_GAS_ABOVE_BUDGET');
     } catch {
       return no('LIVE_SIMULATION_GAS_INVALID');
     }
@@ -771,6 +772,7 @@ export function createLiveSuiSigner({
       txDigest,
       txBytesB64,
       simulatedGasMist: gasMist.toString(),
+      simulatedGrossGasMist: grossGasMist.toString(),
       simulatedProfitUnits: profitUnits === null ? null : profitUnits.toString(),
       simulatedAtMs: epochMs(now()),
       route,
@@ -919,11 +921,17 @@ export function createPtbSubmissionSeam({
     }
   }
 
+  const canonicalCoinKey = (id) => (typeof id === 'string' && /^0x[0-9a-fA-F]{1,64}$/.test(id.trim()) ? normalizeSuiAddress(id.trim()) : String(id ?? ''));
+
   async function resyncQuarantinedCoins(coins, epoch) {
     const nowMs = epochMs(now());
-    const byId = new Map(coins.map((coin) => [coin.coinId, coin]));
+    const byId = new Map();
+    for (const coin of coins) {
+      byId.set(coin.coinId, coin);
+      byId.set(canonicalCoinKey(coin.coinId), coin);
+    }
     for (const entry of breaker.quarantines(nowMs)) {
-      const coin = byId.get(entry.coinId);
+      const coin = byId.get(entry.coinId) ?? byId.get(canonicalCoinKey(entry.coinId));
       if (!coin) continue;
       const version = entry.version === null ? null : BigInt(entry.version);
       if (version !== null && coin.version < version) continue;
@@ -1090,7 +1098,12 @@ export function createPtbSubmissionSeam({
         prepared = await seam.prepare(request);
         if (prepared?.ok && prepared.simulatedProfitUnits != null) {
           const gross = valueInMist(BigInt(prepared.simulatedProfitUnits), row.ptb.assetType, row.valuation);
-          if (gross - BigInt(prepared.simulatedGasMist) < config.minNetProfitMist) {
+          // P2-2: align the final off-chain minNet guard with gross charged gas (before storage rebates),
+          // matching dynamic gas bid selection and README_SUI_DEPLOY.md.
+          const gasForFloor = prepared.simulatedGrossGasMist != null
+            ? BigInt(prepared.simulatedGrossGasMist)
+            : BigInt(prepared.simulatedGasMist);
+          if (gross - gasForFloor < config.minNetProfitMist) {
             prepared = { ok: false, reason: 'LIVE_SIMULATION_NET_PROFIT_BELOW_FLOOR' };
           }
         }

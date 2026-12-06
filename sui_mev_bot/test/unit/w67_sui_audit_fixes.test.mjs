@@ -219,7 +219,9 @@ test('a confirmed submission resets the streak and a confirmed late success pres
   fx.chain.candidate = false;
   await fx.tick();
   const state = JSON.parse(readFileSync(join(fx.stateDir, 'breaker_state.json'), 'utf8'));
+  const quarantines = JSON.parse(readFileSync(join(fx.stateDir, 'coin_quarantines.json'), 'utf8'));
   assert.equal(state.unresolved, 0);
   assert.equal(state.reverts.length, 0);
-  assert.equal(state.quarantined.length, 1, 'digest confirmation during resync still preserves the epoch lock');
+  assert.equal(state.quarantined, undefined, 'quarantines live in their own durable coin_quarantines.json ledger');
+  assert.equal(quarantines.quarantined.length, 1, 'digest confirmation during resync still preserves the epoch lock');
 });

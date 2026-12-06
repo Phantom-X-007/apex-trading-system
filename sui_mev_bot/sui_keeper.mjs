@@ -72,12 +72,24 @@ import {
   assertSuiDisarmed,
   computeConcurrentPtbThroughput,
 } from './gas_coin_pool_n16.mjs';
+import {
+  SUI_FLASHLOAN_LENDERS,
+  computeCongestionAwareGasBid,
+  optimizeSplitExecution,
+  optimizeSuiFlashloan,
+  quoteMultiHopCycle,
+  quoteSuiClmmSwap,
+  scheduleParallelGasCoinLanes,
+} from './sui_flashloan_optimizer.mjs';
 
 const DRY_RUN = 'DRY_RUN_SUI_PTB_KEEPER';
 const SUI_TYPE = '0x2::sui::SUI';
 const MAX_FILE_BYTES = 1_048_576;
 const MAX_CANDIDATES = 100;
 const DEFAULT_POLL_MS = 250;
+export const BREAKER_STATE_FILE = 'breaker_state.json';
+export const COIN_QUARANTINES_FILE = 'coin_quarantines.json';
+export const MAX_ACCOUNTED_QUARANTINES = 2_048;
 const STATE_DIR = fileURLToPath(new URL('../state/paper/sui_mev_bot/', import.meta.url));
 const stringify = (value) => JSON.stringify(value, (_, entry) => typeof entry === 'bigint' ? entry.toString() : entry);
 
@@ -125,6 +137,7 @@ export function loadSuiConfig(env = process.env) {
     gasPriceRefreshLeadMs,
     gasBidBps: exactUint(env.SUI_MEV_GAS_BID_BPS ?? '2000', 'gas bid share', 0n, 10_000n),
     gasPriceMaxMultiple: exactUint(env.SUI_MEV_GAS_PRICE_MAX_MULTIPLE ?? '10', 'gas price multiple', 1n, 20n),
+    congestionFloorMist: exactUint(env.SUI_MEV_CONGESTION_FLOOR_MIST ?? '0', 'congestion floor', 0n),
     balanceCacheTtlMs: Number(exactUint(env.SUI_MEV_BALANCE_CACHE_TTL_MS ?? '0', 'balance cache TTL', 0n, BigInt(MAX_BALANCE_CACHE_TTL_MS))),
     handoffCheckpointRecheckMs: Number(exactUint(env.SUI_MEV_HANDOFF_RECHECK_MS ?? '500', 'handoff checkpoint recheck ms', 0n, 5_000n)),
     streamPollMs: Number(exactUint(env.SUI_MEV_STREAM_POLL_MS ?? '250', 'stream poll ms', 50n, 10_000n)),
@@ -176,12 +189,171 @@ function readJson(path, info) {
   return JSON.parse(bytes.toString('utf8'));
 }
 
+function validateQuarantineEntry(entry) {
+  if (!entry || typeof entry !== 'object' || typeof entry.coinId !== 'string' || !entry.coinId || typeof entry.accounted !== 'boolean') {
+    throw error('Invalid Sui gas coin quarantine');
+  }
+  const version = entry.version === null ? null : amount(entry.version, 'quarantined coin version').toString();
+  const budgetMist = amount(entry.budgetMist, 'quarantined gas budget').toString();
+  const expirationEpoch = entry.expirationEpoch === null ? null : amount(entry.expirationEpoch, 'expiration epoch', 0n).toString();
+  return {
+    coinId: entry.coinId,
+    version,
+    expirationEpoch,
+    budgetMist,
+    txDigest: entry.txDigest ?? null,
+    fingerprint: entry.fingerprint ?? null,
+    accounted: entry.accounted,
+  };
+}
+
+function quarantineEntryKey(entry) {
+  return stringify([entry.coinId, entry.txDigest ?? null, entry.fingerprint ?? null]);
+}
+
+function mergeQuarantineEntries(target, incoming) {
+  let changed = false;
+  const byKey = new Map(target.map((item) => [quarantineEntryKey(item), item]));
+  for (const raw of incoming) {
+    const valid = validateQuarantineEntry(raw);
+    const key = quarantineEntryKey(valid);
+    const existing = byKey.get(key);
+    if (!existing) {
+      target.push(valid);
+      byKey.set(key, valid);
+      changed = true;
+    } else if (valid.accounted && !existing.accounted) {
+      existing.accounted = true;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function loadQuarantineLedger(quarantinePath, mustExist) {
+  const info = stat(quarantinePath);
+  if (!info && mustExist) throw error('Sui coin quarantine ledger is missing');
+  const ledger = info ? readJson(quarantinePath, info) : { version: 1, quarantined: [] };
+  if (ledger?.version !== 1 || !Array.isArray(ledger.quarantined)) {
+    throw error('Invalid Sui coin quarantine ledger');
+  }
+  ledger.quarantined = ledger.quarantined.map(validateQuarantineEntry);
+  return { info, ledger };
+}
+
+function writeCheckedLedger(path, payload, exclusive = false) {
+  const body = stringify(payload);
+  if (Buffer.byteLength(body) > MAX_FILE_BYTES) throw error('Sui keeper state exceeds size limit');
+  durableAtomicWrite(path, body + '\n', { exclusive });
+}
+
+/**
+ * Bound `state.accountedQuarantines` to at most `maxEntries` (default 2,048) while ALWAYS preserving every
+ * key belonging to an active entry in `coin_quarantines.json` (plus an optional in-flight `keepKey`).
+ */
+function boundAccountedQuarantines(list, activeQuarantines = [], keepKey = null, maxEntries = MAX_ACCOUNTED_QUARANTINES) {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  const activeKeys = new Set(activeQuarantines.map(quarantineEntryKey));
+  if (keepKey) activeKeys.add(keepKey);
+  const deduped = [];
+  const seen = new Set();
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const k = list[i];
+    if (typeof k !== 'string' || seen.has(k)) continue;
+    seen.add(k);
+    deduped.push(k);
+  }
+  deduped.reverse();
+  if (deduped.length <= maxEntries) return deduped;
+  const active = deduped.filter((k) => activeKeys.has(k));
+  const historicalBudget = Math.max(0, maxEntries - active.length);
+  const historical = historicalBudget > 0
+    ? deduped.filter((k) => !activeKeys.has(k)).slice(-historicalBudget)
+    : [];
+  return [...historical, ...active];
+}
+
+/**
+ * Safely resets breaker trip/HALT counters in `breaker_state.json` (and removes the local `HALT` latch when
+ * `clearHalt` is true) WITHOUT ever touching active epoch gas-coin quarantines in `coin_quarantines.json`
+ * (PR #686 P2-2). Any legacy quarantines still present in `breaker_state.json` are durably migrated into
+ * `coin_quarantines.json` FIRST before `breaker_state.json` is reset.
+ */
+export function resetBreakerTripState({ stateDir = STATE_DIR, clearHalt = true, clearReverts = true } = {}) {
+  mkdirSync(stateDir, { recursive: true });
+  const statePath = join(stateDir, BREAKER_STATE_FILE);
+  const quarantinePath = join(stateDir, COIN_QUARANTINES_FILE);
+  const haltPath = join(stateDir, 'HALT');
+
+  // 1. Validate the separate durable quarantine ledger first (fail closed if corrupt).
+  const { info: qInfo, ledger: qLedger } = loadQuarantineLedger(quarantinePath, false);
+
+  // 2. Read existing breaker_state.json (if present) and migrate any legacy quarantines FIRST.
+  let existingReverts = [];
+  let lastSubmission;
+  let accountedQuarantines = [];
+  let migrated = false;
+  const bInfo = stat(statePath);
+  if (bInfo) {
+    const prev = readJson(statePath, bInfo);
+    if (prev?.version !== 1 || typeof prev.tripped !== 'boolean' || !Array.isArray(prev.reverts)) {
+      throw error('Invalid Sui breaker state');
+    }
+    if (prev.quarantined !== undefined) {
+      if (!Array.isArray(prev.quarantined)) throw error('Invalid Sui submission breaker state');
+      if (mergeQuarantineEntries(qLedger.quarantined, prev.quarantined) || prev.quarantined.length > 0) {
+        migrated = true;
+      }
+    }
+    if (!clearReverts) existingReverts = prev.reverts;
+    if (typeof prev.lastSubmission === 'string') lastSubmission = prev.lastSubmission;
+    if (Array.isArray(prev.accountedQuarantines)) {
+      accountedQuarantines = boundAccountedQuarantines(
+        prev.accountedQuarantines.filter((k) => typeof k === 'string'),
+        qLedger.quarantined,
+      );
+    }
+  }
+  if (!qInfo || migrated) {
+    writeCheckedLedger(quarantinePath, qLedger, !qInfo);
+  }
+
+  // 3. Reset ONLY breaker_state.json trip/unresolved/revert counters (never coin_quarantines.json).
+  const nextState = {
+    version: 1,
+    tripped: false,
+    unresolved: 0,
+    reverts: existingReverts,
+    ...(lastSubmission !== undefined ? { lastSubmission } : {}),
+    ...(accountedQuarantines.length ? { accountedQuarantines } : {}),
+  };
+  writeCheckedLedger(statePath, nextState, false);
+
+  // 4. Clear ONLY the local breaker HALT file when requested (never GLOBAL_HALT).
+  let haltCleared = false;
+  if (clearHalt) {
+    const hInfo = stat(haltPath);
+    if (hInfo?.isFile()) {
+      unlinkSync(haltPath);
+      haltCleared = true;
+    }
+  }
+
+  return Object.freeze({
+    reset: true,
+    haltCleared,
+    activeQuarantines: qLedger.quarantined.length,
+    quarantinedCoinIds: Object.freeze(qLedger.quarantined.map((entry) => entry.coinId)),
+  });
+}
+
 export function createSuiBreaker({
   stateDir = STATE_DIR, limitMist = 100_000_000n, windowMs = 3_600_000, writeHalt = writeAtomic,
 } = {}) {
   const limit = amount(limitMist, 'revert gas limit');
   const window = epochMs(windowMs);
-  const statePath = join(stateDir, 'breaker_state.json');
+  const statePath = join(stateDir, BREAKER_STATE_FILE);
+  const quarantinePath = join(stateDir, COIN_QUARANTINES_FILE);
   const haltPath = join(stateDir, 'HALT');
   let opened = false;
   let fault;
@@ -193,44 +365,87 @@ export function createSuiBreaker({
       const halted = Boolean(stat(haltPath));
       if (halted && !update) return { blocked: true, reason: 'HALT' };
       mkdirSync(stateDir, { recursive: true });
+
       const info = stat(statePath);
       if (!info && opened) throw error('Sui breaker state is missing');
-      const state = info ? readJson(statePath, info) : { version: 1, tripped: false, reverts: [] };
-      if (!info) durableAtomicWrite(statePath, stringify(state) + '\n', { exclusive: true });
+      const state = info ? readJson(statePath, info) : { version: 1, tripped: false, unresolved: 0, reverts: [] };
       if (state?.version !== 1 || typeof state.tripped !== 'boolean' || !Array.isArray(state.reverts)) {
         throw error('Invalid Sui breaker state');
       }
       state.unresolved ??= 0;
-      state.quarantined ??= [];
-      if (!Number.isInteger(state.unresolved) || state.unresolved < 0 || state.unresolved > 3 ||
-          !Array.isArray(state.quarantined)) throw error('Invalid Sui submission breaker state');
-      for (const entry of state.quarantined) {
-        if (typeof entry.coinId !== 'string' || !entry.coinId || typeof entry.accounted !== 'boolean') {
-          throw error('Invalid Sui gas coin quarantine');
-        }
-        if (entry.version !== null) amount(entry.version, 'quarantined coin version');
-        amount(entry.budgetMist, 'quarantined gas budget');
-        if (entry.expirationEpoch !== null) amount(entry.expirationEpoch, 'expiration epoch', 0n);
+      if (!Number.isInteger(state.unresolved) || state.unresolved < 0 || state.unresolved > 3) {
+        throw error('Invalid Sui submission breaker state');
       }
+      if (state.accountedQuarantines !== undefined &&
+          (!Array.isArray(state.accountedQuarantines) || !state.accountedQuarantines.every((k) => typeof k === 'string'))) {
+        throw error('Invalid Sui submission breaker state');
+      }
+
+      // Separate durable quarantine ledger (`coin_quarantines.json`), migrating any legacy entries from `breaker_state.json`.
+      const { info: qInfo, ledger: qLedger } = loadQuarantineLedger(quarantinePath, opened);
+      let migratedLegacy = false;
+      let hadLegacyField = false;
+      if (state.quarantined !== undefined) {
+        if (!Array.isArray(state.quarantined)) throw error('Invalid Sui submission breaker state');
+        hadLegacyField = true;
+        if (state.quarantined.length > 0) {
+          mergeQuarantineEntries(qLedger.quarantined, state.quarantined);
+          migratedLegacy = true;
+        }
+        delete state.quarantined;
+      }
+
+      // Crash-safe initialization / migration order: persist coin_quarantines.json BEFORE stripping breaker_state.json.
+      if (!qInfo || migratedLegacy) {
+        writeCheckedLedger(quarantinePath, qLedger, !qInfo);
+      }
+      if (!info) {
+        writeCheckedLedger(statePath, state, true);
+      } else if (hadLegacyField) {
+        writeCheckedLedger(statePath, state, false);
+      }
+
       state.reverts = state.reverts.map((entry) => {
         const at = epochMs(entry.at);
         if (at > now) throw error('Invalid Sui breaker timestamp');
         return { at, mist: amount(entry.mist, 'recorded revert gas') };
       }).filter(({ at }) => now - at < window);
-      const dirty = update?.(state, now);
+
+      const updateRes = update?.(state, qLedger, now);
+      const breakerDirty = typeof updateRes === 'object' && updateRes !== null ? Boolean(updateRes.breakerDirty) : Boolean(updateRes);
+      const quarantineDirty = typeof updateRes === 'object' && updateRes !== null && Boolean(updateRes.quarantineDirty);
+      const writeOrder = typeof updateRes === 'object' && updateRes !== null ? updateRes.writeOrder : 'breaker_first';
+      const keepAccountedKey = typeof updateRes === 'object' && updateRes !== null ? (updateRes.keepAccountedKey ?? null) : null;
+      let accountedTrimmed = false;
+      if (Array.isArray(state.accountedQuarantines) && state.accountedQuarantines.length > MAX_ACCOUNTED_QUARANTINES) {
+        state.accountedQuarantines = boundAccountedQuarantines(
+          state.accountedQuarantines,
+          qLedger.quarantined,
+          keepAccountedKey,
+        );
+        accountedTrimmed = true;
+      }
+
       const spentMist = state.reverts.reduce((sum, entry) => sum + entry.mist, 0n);
       const haltReason = state.haltReason ?? (state.unresolved === 3
         ? 'three consecutive unresolved submissions' : 'rolling revert gas limit reached');
       const tripped = state.tripped || spentMist >= limit || state.unresolved === 3;
-      if (dirty || (tripped && !state.tripped)) {
+      const needBreakerWrite = breakerDirty || accountedTrimmed || (tripped && !state.tripped);
+
+      if (needBreakerWrite) {
         state.tripped = tripped;
         if (tripped) state.haltReason = haltReason;
-        const body = stringify(state);
-        if (Buffer.byteLength(body) > MAX_FILE_BYTES) throw error('Sui breaker state exceeds size limit');
-        durableAtomicWrite(statePath, body + '\n');
       }
+      if (writeOrder === 'quarantine_first') {
+        if (quarantineDirty) writeCheckedLedger(quarantinePath, qLedger, false);
+        if (needBreakerWrite) writeCheckedLedger(statePath, state, false);
+      } else {
+        if (needBreakerWrite) writeCheckedLedger(statePath, state, false);
+        if (quarantineDirty) writeCheckedLedger(quarantinePath, qLedger, false);
+      }
+
       opened = true;
-      const fields = { spentMist, quarantined: state.quarantined };
+      const fields = { spentMist, quarantined: qLedger.quarantined };
       if (halted) return { blocked: true, reason: 'HALT', ...fields };
       if (!tripped) return { blocked: false, reason: 'READY', ...fields };
       try {
@@ -248,21 +463,22 @@ export function createSuiBreaker({
 
   return Object.freeze({
     status: (nowMs = Date.now()) => assessment(nowMs),
-    recordRevert: (mist, nowMs = Date.now()) => assessment(nowMs, (state, at) => {
+    recordRevert: (mist, nowMs = Date.now()) => assessment(nowMs, (state, _qLedger, at) => {
       state.reverts.push({ at, mist: amount(mist, 'revert gas') });
-      return true;
+      return { breakerDirty: true, quarantineDirty: false };
     }),
     recordSubmission(pending, status, mist, fallbackBudget, nowMs) {
-      return assessment(nowMs, (state, at) => {
+      return assessment(nowMs, (state, qLedger, at) => {
         const id = stringify([pending.fingerprint, pending.txDigest, pending.ptbId, pending.timestampMs]);
         // This state is committed before unlinking the pre-send journal. A crash can replay the transition.
         if (state.lastSubmission === id) return false;
         if (status !== 'unresolved' && state.unresolved === 0 && (status !== 'failure' || mist <= 0n)) return false;
         state.lastSubmission = id;
+        let quarantineDirty = false;
         if (status === 'unresolved') {
           state.unresolved = Math.min(3, state.unresolved + 1);
           if (pending.gasCoinId) {
-            state.quarantined.push({
+            const added = mergeQuarantineEntries(qLedger.quarantined, [{
               coinId: pending.gasCoinId,
               version: pending.gasCoinVersion == null ? null : amount(pending.gasCoinVersion, 'journaled coin version').toString(),
               expirationEpoch: pending.epoch == null ? null : amount(pending.epoch, 'expiration epoch', 0n).toString(),
@@ -270,13 +486,15 @@ export function createSuiBreaker({
               txDigest: pending.txDigest ?? null,
               fingerprint: pending.fingerprint,
               accounted: false,
-            });
+            }]);
+            quarantineDirty = added;
           }
         } else {
           state.unresolved = 0;
           if (status === 'failure' && mist > 0n) state.reverts.push({ at, mist });
         }
-        return true;
+        // Crash-safe order: persist coin_quarantines.json FIRST, then breaker_state.json, before unlinking submission_pending.
+        return { breakerDirty: true, quarantineDirty, writeOrder: 'quarantine_first' };
       });
     },
     quarantines(nowMs) {
@@ -285,16 +503,45 @@ export function createSuiBreaker({
       return state.quarantined;
     },
     observeQuarantinedCoin(entry, { advanced, expired, confirmedSuccess }, nowMs) {
-      return assessment(nowMs, (state, at) => {
-        const current = state.quarantined.find((item) => item.coinId === entry.coinId && item.txDigest === entry.txDigest);
+      return assessment(nowMs, (state, qLedger, at) => {
+        const current = qLedger.quarantined.find((item) => item.coinId === entry.coinId && item.txDigest === entry.txDigest);
         if (!current) return false;
+        let breakerDirty = false;
+        let quarantineDirty = false;
+        const qKey = quarantineEntryKey(current);
+        let keepAccountedKey = null;
         if (advanced && !current.accounted) {
-          if (!confirmedSuccess) state.reverts.push({ at, mist: amount(current.budgetMist, 'quarantined gas budget') });
+          if (!confirmedSuccess) {
+            state.accountedQuarantines ??= [];
+            if (!state.accountedQuarantines.includes(qKey)) {
+              state.reverts.push({ at, mist: amount(current.budgetMist, 'quarantined gas budget') });
+              state.accountedQuarantines.push(qKey);
+              keepAccountedKey = qKey;
+              breakerDirty = true;
+            }
+          }
           current.accounted = true;
+          quarantineDirty = true;
         }
-        if (expired) state.quarantined.splice(state.quarantined.indexOf(current), 1);
-        return true;
+        if (expired) {
+          qLedger.quarantined.splice(qLedger.quarantined.indexOf(current), 1);
+          quarantineDirty = true;
+        }
+        if (Array.isArray(state.accountedQuarantines) && state.accountedQuarantines.length > 0) {
+          const bounded = boundAccountedQuarantines(state.accountedQuarantines, qLedger.quarantined, keepAccountedKey);
+          if (bounded.length !== state.accountedQuarantines.length) {
+            state.accountedQuarantines = bounded;
+            breakerDirty = true;
+          }
+        }
+        // Crash-safe order: persist breaker_state.json (with accountedQuarantines idempotency key) BEFORE coin_quarantines.json.
+        return { breakerDirty, quarantineDirty, writeOrder: 'breaker_first', keepAccountedKey };
       });
+    },
+    resetBreakerTripState(options = {}) {
+      const res = resetBreakerTripState({ stateDir, ...options });
+      fault = undefined;
+      return res;
     },
   });
 }
@@ -314,18 +561,27 @@ function valueInMist(units, assetType, valuation) {
   return units * amount(valuation?.numerator, 'price numerator') / amount(valuation?.denominator, 'price denominator');
 }
 
-function competitiveGasPrice(referencePrice, winner, config) {
-  const reference = amount(referencePrice, 'reference gas price');
-  const { computationCost } = winner;
-  const extraBudget = config.maxGasBudgetMist - winner.grossGasMist;
-  const edge = winner.grossEdgeMist - winner.grossGasMist - config.minNetProfitMist;
-  if (edge <= 0n) return reference;
-  // Only computation fees scale with price. Storage rebates never finance the premium.
-  const share = winner.quote.directNetMist * (config.gasBidBps ?? 2000n) / 10_000n;
-  const extra = [share, edge, extraBudget].reduce((a, b) => a < b ? a : b);
-  const bid = reference + extra * reference / computationCost;
-  const cap = reference * (config.gasPriceMaxMultiple ?? 10n);
-  return [bid, cap, (1n << 64n) - 1n].reduce((a, b) => a < b ? a : b);
+export function competitiveGasBid(referencePrice, winner, config) {
+  const storageCost = winner.grossGasMist - winner.computationCost;
+  const entryFloor = exactUint(winner.congestionFloorMist ?? winner.item?.entry?.congestionFloorMist ?? 0n, 'congestion floor', 0n);
+  const configFloor = exactUint(config.congestionFloorMist ?? 0n, 'congestion floor', 0n);
+  const congestionFloorMist = entryFloor > configFloor ? entryFloor : configFloor;
+  return computeCongestionAwareGasBid({
+    referenceGasPrice: referencePrice,
+    computationCost: winner.computationCost,
+    storageCost,
+    grossEdgeMist: winner.grossEdgeMist,
+    directNetMist: winner.quote?.directNetMist,
+    maxGasBudgetMist: config.maxGasBudgetMist,
+    minNetProfitMist: config.minNetProfitMist,
+    gasBidBps: config.gasBidBps ?? 2000n,
+    gasPriceMaxMultiple: config.gasPriceMaxMultiple ?? 10n,
+    congestionFloorMist,
+  });
+}
+
+export function competitiveGasPrice(referencePrice, winner, config) {
+  return competitiveGasBid(referencePrice, winner, config).gasPrice;
 }
 
 function observedProfit(inspection, ptb) {
@@ -387,15 +643,22 @@ export function createSuiKeeper({
   let gasPoolLoadError = null;
   let gasPoolLoadAttemptMs = null;
   let gasPoolResyncAttemptMs = null;
+  let gasPoolResyncEpoch = null;
   const GAS_POOL_RELOAD_BACKOFF_MS = 30_000; // a failed coin load is retried at most every 30 s (no per-tick RTT)
-  /** Re-read quarantined chain coins. The durable lock survives pool reload and process restart. */
+  /** Re-read quarantined chain coins directly by exact object ID (dust-griefing proof, PR #686 P2-1). */
   async function resyncQuarantinedCoins(head) {
     if (!config.operator) return;
     const nowMs = epochMs(now());
     const locked = new Set(breaker.quarantines(nowMs).map((entry) => entry.coinId));
     activeGasPool?.resyncCoins([], locked);
-    if (!locked.size && (activeGasPool?.source !== 'CHAIN' || activeGasPool.needsResyncCount() === 0)) return;
-    if (gasPoolResyncAttemptMs !== null && nowMs - gasPoolResyncAttemptMs < GAS_POOL_RELOAD_BACKOFF_MS) return;
+    const poolNeedsResync = activeGasPool?.source === 'CHAIN' && typeof activeGasPool.needsResyncCoinIds === 'function'
+      ? activeGasPool.needsResyncCoinIds()
+      : [];
+    const targetIds = [...new Set([...locked, ...poolNeedsResync])];
+    if (targetIds.length === 0) return;
+    const headEpoch = head?.epoch != null ? String(head.epoch) : null;
+    const epochChanged = headEpoch !== null && gasPoolResyncEpoch !== null && headEpoch !== gasPoolResyncEpoch;
+    if (!epochChanged && gasPoolResyncAttemptMs !== null && nowMs - gasPoolResyncAttemptMs < GAS_POOL_RELOAD_BACKOFF_MS) return;
     gasPoolResyncAttemptMs = nowMs;
     try {
       if (!head) {
@@ -407,7 +670,8 @@ export function createSuiKeeper({
         head = (await checkpointLegacy()).head;
       }
       if (!fresh(head.timestamp)) return;
-      const coins = await SuiGasCoinPoolN16.loadCoinsFromChain(rpc, { owner: config.operator });
+      gasPoolResyncEpoch = head.epoch != null ? String(head.epoch) : gasPoolResyncEpoch;
+      const coins = await SuiGasCoinPoolN16.loadCoinsByIds(rpc, targetIds, { owner: config.operator });
       const retained = locked.size ? await submissionSeam.resyncQuarantinedCoins(coins, head.epoch) : locked;
       activeGasPool?.resyncCoins(coins, retained);
       return locked.size > 0;
@@ -1069,9 +1333,16 @@ export function createSuiKeeper({
       return finalizeMetrics('SIMULATED_GAS_ABOVE_BUDGET');
     }
 
-    const bid = competitiveGasPrice(gasPrice, winner, config);
+    const bidInfo = competitiveGasBid(gasPrice, winner, config);
+    const bid = bidInfo.gasPrice;
     report.latestQuote.referenceGasPrice = gasPrice;
     report.latestQuote.bidGasPrice = bid.toString();
+    if (bidInfo.congestionFloorMist > 0n) {
+      report.latestQuote.congestionFloorMist = bidInfo.congestionFloorMist.toString();
+      if (!bidInfo.clearsCongestionFloor) {
+        return finalizeMetrics('CONGESTION_FLOOR_UNMET');
+      }
+    }
     const ptbId = `sui_seam_${head.seq.toString()}_${++tickSeq}`;
     const outcomeReason = await submissionSeam.submit({
       row: {
@@ -1190,6 +1461,13 @@ export {
   SUI_MIN_POOL_GAS_RESERVE_MIST,
   SUI_DEFAULT_POOL_SIZE,
   SUI_DEFAULT_FINALITY_MS,
+  SUI_FLASHLOAN_LENDERS,
+  computeCongestionAwareGasBid,
+  optimizeSplitExecution,
+  optimizeSuiFlashloan,
+  quoteMultiHopCycle,
+  quoteSuiClmmSwap,
+  scheduleParallelGasCoinLanes,
   enforceDisarmedCli,
   createDisarmedLaneASigner,
   DISARMED_EXIT_CODE,
