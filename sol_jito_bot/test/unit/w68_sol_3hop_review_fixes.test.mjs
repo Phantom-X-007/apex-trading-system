@@ -427,6 +427,7 @@ const tokenState = (atas, contextSlot = HEAD) =>
     mintA: JITOSOL_MINT,
     mintB: MSOL_MINT,
     snapshots: [atas.wsol, atas.jito, atas.msol, mintAcct(), mintAcct()],
+    confirmedSnapshots: [atas.wsol, atas.jito, atas.msol],
     contextSlot,
   }) ?? null;
 
@@ -495,7 +496,14 @@ test("P1-1b: lamports sent to a not-yet-created payer token account do not refus
 test("P1-1 guard arithmetic: allowance = min(rent shortfall, non-token lamports added), per created account", () => {
   const tip = 10_000n;
   const signed = { analysis: { priorityFeeLamports: 0n, tipLamports: tip } };
-  const plan = { instructions: [] };
+  // #729 round 3: the 3-hop guard only grants rent to declared accounts; both may be created here (one rent each).
+  const plan = {
+    instructions: [],
+    payerTokenAccounts: [
+      { address: WSOL_ATA, mint: S.WSOL_MINT, create: true, rentPayableLamports: RENT },
+      { address: JITO_ATA, mint: JITOSOL_MINT, create: true, rentPayableLamports: RENT },
+    ],
+  };
   const addresses = [PAYER, WSOL_ATA, JITO_ATA];
   const gain = 3n * SOL;
   const run = ({ preWsol = null, preJito = tokenAcct(JITOSOL_MINT, 0n), drop, guardOpts = {}, planExtra = {}, slots = {} }) =>

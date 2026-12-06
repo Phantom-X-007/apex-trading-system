@@ -239,6 +239,8 @@ const TOKEN_STATE_EXISTING = X.planTriangularPayerTokenAccounts({
   mintA: JITOSOL_MINT,
   mintB: MSOL_MINT,
   snapshots: [tokenAcct(S.WSOL_MINT, 0n), tokenAcct(JITOSOL_MINT, 100_000n), tokenAcct(MSOL_MINT, 100_000n), mintAcct(), mintAcct()],
+  // #729 round 3: existence is proven at `confirmed` (same accounts here).
+  confirmedSnapshots: [tokenAcct(S.WSOL_MINT, 0n), tokenAcct(JITOSOL_MINT, 100_000n), tokenAcct(MSOL_MINT, 100_000n)],
   contextSlot: HEAD,
 });
 
@@ -556,15 +558,14 @@ test("W68 3-hop E2E: armed --once whale dislocation -> KLend borrow + 3 verified
   assert.equal(verified.txSignature, txSignature);
   assert.equal(verified.payer, PAYER);
 
-  // Exact instruction layout: [CU_limit, CU_price, 3x ATA_idempotent, KLend_borrow, 3x Jupiter_route, KLend_repay, Jito_tip].
+  // Exact instruction layout: [CU_limit, CU_price, KLend_borrow, 3x Jupiter_route, KLend_repay, Jito_tip]. All three payer
+  // token accounts exist at `confirmed`, so no ATA create is signed (#729 round 3: a create is emitted only for an
+  // account proven absent, and its rent is then charged).
   const ixs = decoded.message.compiledInstructions;
   const progs = ixs.map((c) => decoded.message.staticAccountKeys[c.programIdIndex]);
   assert.deepEqual(progs, [
     S.COMPUTE_BUDGET_PROGRAM_ID,
     S.COMPUTE_BUDGET_PROGRAM_ID,
-    S.ASSOCIATED_TOKEN_PROGRAM_ID,
-    S.ASSOCIATED_TOKEN_PROGRAM_ID,
-    S.ASSOCIATED_TOKEN_PROGRAM_ID,
     S.KLEND_PROGRAM_ID,
     S.JUPITER_V6_PROGRAM_ID,
     S.JUPITER_V6_PROGRAM_ID,
@@ -572,11 +573,11 @@ test("W68 3-hop E2E: armed --once whale dislocation -> KLend borrow + 3 verified
     S.KLEND_PROGRAM_ID,
     S.SYSTEM_PROGRAM_ID,
   ]);
-  // Verify exact borrowInstructionIndex in KLend flash_repay points directly at KLend flash_borrow (index 5)!
+  // Verify exact borrowInstructionIndex in KLend flash_repay points directly at KLend flash_borrow (index 2)!
   const borrowIdx = progs.indexOf(S.KLEND_PROGRAM_ID);
   const repayIdx = progs.lastIndexOf(S.KLEND_PROGRAM_ID);
-  assert.equal(borrowIdx, 5);
-  assert.equal(repayIdx, 9);
+  assert.equal(borrowIdx, 2);
+  assert.equal(repayIdx, 6);
   assert.equal(ixs[repayIdx].data[16], borrowIdx, "KLend flash_repay borrowInstructionIndex MUST equal borrow IX index");
   assert.equal(ixs[borrowIdx].data.readBigUInt64LE(8), ixs[repayIdx].data.readBigUInt64LE(8), "borrow & repay amounts match");
 

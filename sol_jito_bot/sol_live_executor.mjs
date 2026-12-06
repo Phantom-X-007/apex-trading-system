@@ -352,11 +352,16 @@ export async function fetchLookupTables(rpc, keys, { strictDsol = false } = {}) 
   });
 }
 
+/** Byte-exact identity of a normalized instruction (program, ordered account metas, data). */
+function instructionIdentity(ix) {
+  return `${ix.programId}|${ix.keys.map((k) => `${k.pubkey}:${k.isSigner ? 1 : 0}${k.isWritable ? 1 : 0}`).join(",")}|${Buffer.from(ix.data).toString("hex")}`;
+}
+
 /** Removes byte-identical duplicate instructions (e.g. two idempotent ATA creations for the same account). */
 function dedupeInstructions(list) {
   const seen = new Set();
   return list.filter((ix) => {
-    const id = `${ix.programId}|${ix.keys.map((k) => `${k.pubkey}:${k.isSigner ? 1 : 0}${k.isWritable ? 1 : 0}`).join(",")}|${Buffer.from(ix.data).toString("hex")}`;
+    const id = instructionIdentity(ix);
     if (seen.has(id)) return false;
     seen.add(id);
     return true;
@@ -426,6 +431,70 @@ export function tokenAccountRentShortfall(preLamports) {
   return have >= TOKEN_ACCOUNT_RENT_EXEMPT_LAMPORTS ? 0n : TOKEN_ACCOUNT_RENT_EXEMPT_LAMPORTS - have;
 }
 
+/** Byte offsets of an SPL token account (165 bytes): delegate COption tag, state, close-authority COption tag. */
+const TOKEN_DELEGATE_TAG_OFFSET = 72;
+const TOKEN_STATE_OFFSET = 108;
+const TOKEN_CLOSE_AUTHORITY_TAG_OFFSET = 129;
+const TOKEN_STATE_INITIALIZED = 1;
+const TOKEN_STATE_FROZEN = 2;
+
+/**
+ * Why `snap` is not the payer's healthy classic SPL token account of `mint`, or null when it is: owned by the classic
+ * SPL Token program (never Token-2022), exactly 165 bytes, the expected mint and token owner, state Initialized (never
+ * Frozen), no delegate and no close authority. Used for a plan's declared token accounts, before and after simulation.
+ */
+export function payerTokenAccountDefect(snap, { payer, mint }) {
+  if (!snap || isUninitializedAccount(snap)) return "MISSING";
+  if (snap.owner !== SPL_TOKEN_PROGRAM_ID) return "TOKEN_PROGRAM_UNEXPECTED";
+  if (!snap.data || snap.data.length !== TOKEN_ACCOUNT_BYTES) return "NOT_A_TOKEN_ACCOUNT";
+  if (base58Encode(snap.data.subarray(0, 32)) !== mint) return "MINT_MISMATCH";
+  if (base58Encode(snap.data.subarray(32, 64)) !== payer) return "OWNER_MISMATCH";
+  if (snap.data[TOKEN_STATE_OFFSET] === TOKEN_STATE_FROZEN) return "FROZEN";
+  if (snap.data[TOKEN_STATE_OFFSET] !== TOKEN_STATE_INITIALIZED) return "NOT_INITIALIZED";
+  if (snap.data.readUInt32LE(TOKEN_DELEGATE_TAG_OFFSET) !== 0) return "DELEGATE_SET";
+  if (snap.data.readUInt32LE(TOKEN_CLOSE_AUTHORITY_TAG_OFFSET) !== 0) return "CLOSE_AUTHORITY_SET";
+  return null;
+}
+
+/** Lamports of a token account that are not its token amount (a native WSOL account holds rent + amount). */
+function nonTokenLamports(snap, mint) {
+  if (!snap) return 0n;
+  if (mint === WSOL_MINT && !isUninitializedAccount(snap) && snap.data?.length >= TOKEN_ACCOUNT_BYTES) {
+    const amt = snap.data.readBigUInt64LE(64);
+    return snap.lamports > amt ? snap.lamports - amt : 0n;
+  }
+  return snap.lamports;
+}
+
+/**
+ * Validates a plan's declared payer token accounts (`plan.payerTokenAccounts`): each one is the payer's classic ATA of
+ * its mint, with `create` (the plan emits its idempotent create) and a per-account rent budget (0 unless created).
+ * Returns `{ ok: true, byAddress }` or `{ ok: false, reason }`.
+ */
+function parseDeclaredTokenAccounts(raw, { payer, wsolAta }) {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 3) return { ok: false, reason: "PAYER_TOKEN_ACCOUNTS_INVALID" };
+  const byAddress = new Map();
+  for (const e of raw) {
+    if (!e || typeof e.address !== "string" || typeof e.mint !== "string" || !isValidPubkey(e.mint)) {
+      return { ok: false, reason: "PAYER_TOKEN_ACCOUNTS_INVALID" };
+    }
+    if (e.address !== getAssociatedTokenAddress({ owner: payer, mint: e.mint }) || byAddress.has(e.address)) {
+      return { ok: false, reason: `PAYER_TOKEN_ACCOUNTS_INVALID (${e.address.slice(0, 8)})` };
+    }
+    const create = typeof e.create === "boolean" ? e.create : e.exists === false;
+    let budget;
+    try {
+      budget = big(e.rentPayableLamports ?? 0n, "rentPayableLamports", { max: TOKEN_ACCOUNT_RENT_EXEMPT_LAMPORTS });
+    } catch {
+      return { ok: false, reason: "PAYER_TOKEN_ACCOUNTS_INVALID" };
+    }
+    if (!create && budget !== 0n) return { ok: false, reason: "PAYER_TOKEN_ACCOUNTS_INVALID" };
+    byAddress.set(e.address, { mint: e.mint, create, budget });
+  }
+  if (!byAddress.has(wsolAta)) return { ok: false, reason: "PAYER_TOKEN_ACCOUNTS_INVALID (WSOL account not declared)" };
+  return { ok: true, byAddress };
+}
+
 /**
  * Exact flash-arb net-balance guard over the simulated post-state (R-222, SOLJITO-3, SOLJITO-8).
  *
@@ -441,8 +510,11 @@ export function flashArbNetBalanceGuard({
   enforcePayerSolDrop = false,
   maxBaseTxFeeLamports = null,
   gasFloorLamports = null,
+  requireDeclaredTokenAccounts = null,
 }) {
   const floor = big(minProfitLamports, "minProfitLamports", { min: 1n });
+  // The 3-hop path (enforcePayerSolDrop) must declare every payer token account it may create or write.
+  const mustDeclare = requireDeclaredTokenAccounts ?? enforcePayerSolDrop === true;
   const maxBaseFee = maxBaseTxFeeLamports !== null && maxBaseTxFeeLamports !== undefined
     ? big(maxBaseTxFeeLamports, "maxBaseTxFeeLamports")
     : null;
@@ -472,12 +544,58 @@ export function flashArbNetBalanceGuard({
     if (!Array.isArray(plan?.instructions)) return { ok: false, reason: "GUARD_PLAN_MISSING" };
     const unwatched = writableAccountsOf(plan.instructions).find((k) => !addresses.includes(k));
     if (unwatched) return { ok: false, reason: `GUARD_WRITABLE_UNWATCHED (${unwatched.slice(0, 8)})` };
+    // Finding 1 (PR #729 round 3): the declared payer token accounts are the ONLY accounts this transaction may create
+    // or fund. Each one is checked before and after (classic SPL program, mint, owner, not frozen, no delegate / close
+    // authority, rent within its own budget, token balance never down); any other created account, or any other payer
+    // token account that gains lamports, refuses.
+    let declared = null;
+    if (plan.payerTokenAccounts !== undefined && plan.payerTokenAccounts !== null) {
+      const parsed = parseDeclaredTokenAccounts(plan.payerTokenAccounts, { payer, wsolAta });
+      if (!parsed.ok) return { ok: false, reason: parsed.reason };
+      declared = parsed.byAddress;
+      for (const addr of declared.keys()) {
+        if (!addresses.includes(addr)) return { ok: false, reason: `DECLARED_TOKEN_ACCOUNT_UNWATCHED (${addr.slice(0, 8)})` };
+      }
+    } else if (mustDeclare) {
+      return { ok: false, reason: "PAYER_TOKEN_ACCOUNTS_UNDECLARED" };
+    }
     const nonWsolResiduals = [];
     let newPayerTokenRentLamports = 0n;
     for (let i = 0; i < addresses.length; i += 1) {
+      const id = addresses[i].slice(0, 8);
+      if (declared !== null && addresses[i] !== payer) {
+        const d = declared.get(addresses[i]);
+        if (d) {
+          const wasThere = !isUninitializedAccount(pre[i]);
+          if (!d.create && !wasThere) return { ok: false, reason: `DECLARED_TOKEN_ACCOUNT_MISSING (${id})` };
+          if (wasThere) {
+            const preDefect = payerTokenAccountDefect(pre[i], { payer, mint: d.mint });
+            if (preDefect) return { ok: false, reason: `DECLARED_TOKEN_ACCOUNT_${preDefect} (${id})` };
+          }
+          const postDefect = payerTokenAccountDefect(post[i], { payer, mint: d.mint });
+          if (postDefect) return { ok: false, reason: `DECLARED_TOKEN_ACCOUNT_${postDefect === "MISSING" ? "CLOSED" : postDefect} (${id})` };
+          const before = wasThere ? nonTokenLamports(pre[i], d.mint) : pre[i] ? pre[i].lamports : 0n;
+          const after = nonTokenLamports(post[i], d.mint);
+          if (wasThere) {
+            if (after > before) return { ok: false, reason: `DECLARED_TOKEN_ACCOUNT_FUNDED (${id})` };
+          } else {
+            const rentPaid = minBig(tokenAccountRentShortfall(before), after > before ? after - before : 0n);
+            if (rentPaid > d.budget) return { ok: false, reason: `DECLARED_TOKEN_RENT_ABOVE_PLAN (${id}: ${rentPaid} > ${d.budget})` };
+          }
+        } else {
+          // Not declared: never created here, and (when it is the payer's token account) never funded here.
+          if (isUninitializedAccount(pre[i]) && !isUninitializedAccount(post[i])) {
+            return { ok: false, reason: `UNDECLARED_ACCOUNT_CREATED (${id})` };
+          }
+          const pa = payerToken(pre[i], payer);
+          const pb = payerToken(post[i], payer);
+          if ((pa || pb) && post[i] && pre[i] && post[i].lamports > pre[i].lamports) {
+            return { ok: false, reason: `UNDECLARED_PAYER_TOKEN_ACCOUNT_FUNDED (${id})` };
+          }
+        }
+      }
       const a = payerToken(pre[i], payer);
       const b = payerToken(post[i], payer);
-      const id = addresses[i].slice(0, 8);
       if (a) {
         if (!b || !b.subarray(0, 32).equals(a.subarray(0, 32))) return { ok: false, reason: `PAYER_TOKEN_ACCOUNT_LOST (${id})` };
         const preAmt = a.readBigUInt64LE(64);
@@ -499,7 +617,7 @@ export function flashArbNetBalanceGuard({
         // P1-1: rent the payer really contributes to this account. "Not initialized before" covers a missing address
         // and a system-owned one holding dust; lamports already there reduce the allowance; a native WSOL account
         // holds rent + token amount in lamports, and the token amount is never rent.
-        if (isUninitializedAccount(pre[i]) && typeof post[i]?.lamports === "bigint") {
+        if (isUninitializedAccount(pre[i]) && typeof post[i]?.lamports === "bigint" && (declared === null || declared.has(addresses[i]))) {
           const preLamports = pre[i] ? pre[i].lamports : 0n;
           const isNativeWsol = base58Encode(b.subarray(0, 32)) === WSOL_MINT;
           const nonTokenLamports = isNativeWsol ? post[i].lamports - postAmt : post[i].lamports;
@@ -1048,21 +1166,32 @@ const SPL_MINT_BYTES = 82;
 const MAX_TRIANGULAR_PAYER_RENT_LAMPORTS = 3n * TOKEN_ACCOUNT_RENT_EXEMPT_LAMPORTS;
 
 /**
- * Pure pre-trade plan of the payer's WSOL / mintA / mintB token accounts for a 3-hop cycle (P1-2, P2-1).
- * `snapshots` = [wsolAta, ataA, ataB, mintAAccount, mintBAccount] from ONE `getMultipleAccounts` call (null = missing).
+ * Pure pre-trade plan of the payer's WSOL / mintA / mintB token accounts for a 3-hop cycle (P1-2, P2-1, #729 round 3).
+ * `snapshots` = [wsolAta, ataA, ataB, mintAAccount, mintBAccount] read at `processed` pinned to the plan slot, and
+ * `confirmedSnapshots` = [wsolAta, ataA, ataB] read at `confirmed` (null = missing). Both are required.
  *   - each intermediate mint must exist, be owned by the classic SPL Token program and be initialized (a Token-2022
  *     mint, e.g. one charging a transfer fee, is refused: the route credits full minimum-outs and creates classic ATAs);
- *   - each token account is either an initialized classic account of that mint owned by the payer (rent 0), or not
- *     initialized yet (missing, or system-owned with dust), in which case the idempotent create debits the payer
- *     `rent-exempt minimum - lamports already there`. Any other state refuses.
- * Returns `{ payer, mintA, mintB, contextSlot, accounts, rentPayableLamports }`.
+ *   - a token account counts as existing (no create, rent 0) only when it is the payer's healthy classic account of
+ *     that mint at `confirmed` AND at `processed`: classic SPL program, right mint and owner, Initialized (never Frozen),
+ *     no delegate, no close authority. Confirmed state does not roll back, and with no close authority and no delegate
+ *     only the payer could close it, so the account exists on whichever fork the bundle lands;
+ *   - an account not initialized at `confirmed` is created by this plan (`create: true`) and its rent is charged:
+ *     `rent-exempt minimum - lamports already there` (the lower of the two reads), even when `processed` already shows
+ *     it (an unconfirmed fork may be dropped). A `processed` account it would reuse must still be healthy;
+ *   - any other state (a foreign / frozen / delegated / closable account, or one present at confirmed and gone at
+ *     processed) refuses.
+ * Returns `{ payer, mintA, mintB, contextSlot, confirmedContextSlot, accounts, rentPayableLamports }`; each account is
+ * `{ mint, address, exists, create, preLamports, rentPayableLamports }`.
  */
-export function planTriangularPayerTokenAccounts({ payer, mintA, mintB, snapshots, contextSlot = null } = {}) {
+export function planTriangularPayerTokenAccounts({ payer, mintA, mintB, snapshots, confirmedSnapshots, contextSlot = null, confirmedContextSlot = null } = {}) {
   if (!isValidPubkey(payer) || !isValidPubkey(mintA) || !isValidPubkey(mintB)) {
     throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_INVALID", "payer / mints must be base58 public keys");
   }
   if (!Array.isArray(snapshots) || snapshots.length !== 5) {
     throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_INVALID", "expected 5 account snapshots [wsolAta, ataA, ataB, mintA, mintB]");
+  }
+  if (!Array.isArray(confirmedSnapshots) || confirmedSnapshots.length !== 3) {
+    throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_INVALID", "expected 3 confirmed token-account snapshots [wsolAta, ataA, ataB]");
   }
   const mints = [WSOL_MINT, mintA, mintB];
   for (const [i, mint] of [mintA, mintB].entries()) {
@@ -1078,60 +1207,75 @@ export function planTriangularPayerTokenAccounts({ payer, mintA, mintB, snapshot
   let rentPayableLamports = 0n;
   const accounts = mints.map((mint, i) => {
     const address = getAssociatedTokenAddress({ owner: payer, mint });
-    const snap = snapshots[i];
-    if (isUninitializedAccount(snap)) {
-      const preLamports = snap ? snap.lamports : 0n;
-      const rent = tokenAccountRentShortfall(preLamports);
-      rentPayableLamports += rent;
-      return { mint, address, exists: false, preLamports, rentPayableLamports: rent };
+    const processed = snapshots[i];
+    const confirmed = confirmedSnapshots[i];
+    const unexpected = (snap, at) => {
+      const defect = payerTokenAccountDefect(snap, { payer, mint });
+      if (defect) {
+        throw new LiveExecutionRefusal("PAYER_TOKEN_ACCOUNT_UNEXPECTED", `token account ${address.slice(0, 12)} at ${at}: ${defect} (not the payer's healthy classic SPL account)`);
+      }
+    };
+    if (!isUninitializedAccount(confirmed)) {
+      unexpected(confirmed, "confirmed");
+      if (isUninitializedAccount(processed)) {
+        throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_INCONSISTENT", `token account ${address.slice(0, 12)} exists at confirmed but not at processed`);
+      }
+      unexpected(processed, "processed");
+      return { mint, address, exists: true, create: false, preLamports: processed.lamports, rentPayableLamports: 0n };
     }
-    const ok =
-      snap.owner === SPL_TOKEN_PROGRAM_ID &&
-      snap.data.length === TOKEN_ACCOUNT_BYTES &&
-      base58Encode(snap.data.subarray(0, 32)) === mint &&
-      base58Encode(snap.data.subarray(32, 64)) === payer &&
-      snap.data[108] === 1;
-    if (!ok) {
-      throw new LiveExecutionRefusal("PAYER_TOKEN_ACCOUNT_UNEXPECTED", `token account ${address.slice(0, 12)} is not the payer's initialized classic SPL account`);
-    }
-    return { mint, address, exists: true, preLamports: snap.lamports, rentPayableLamports: 0n };
+    if (!isUninitializedAccount(processed)) unexpected(processed, "processed");
+    const confirmedLamports = confirmed ? confirmed.lamports : 0n;
+    const preLamports = isUninitializedAccount(processed) && processed ? minBig(processed.lamports, confirmedLamports) : confirmedLamports;
+    const rent = tokenAccountRentShortfall(preLamports);
+    rentPayableLamports += rent;
+    return { mint, address, exists: false, create: true, preLamports, rentPayableLamports: rent };
   });
+  const slotOrNull = (v, name) => (v === null || v === undefined ? null : big(v, name));
   return {
     payer,
     mintA,
     mintB,
-    contextSlot: contextSlot === null || contextSlot === undefined ? null : big(contextSlot, "contextSlot"),
+    contextSlot: slotOrNull(contextSlot, "contextSlot"),
+    confirmedContextSlot: slotOrNull(confirmedContextSlot, "confirmedContextSlot"),
     accounts,
     rentPayableLamports,
   };
 }
 
 /**
- * Reads the payer's three token accounts and the two intermediate mints in ONE `getMultipleAccounts` call at
- * `processed`, pinned to `minContextSlot` (the plan slot): the request carries it and an answer from an older slot, or
- * with no context slot, refuses (P1-3). Returns `planTriangularPayerTokenAccounts(...)`.
+ * Reads the payer's three token accounts and the two intermediate mints at `processed`, pinned to `minContextSlot`
+ * (the plan slot: an answer from an older slot, or with no context slot, refuses — P1-3), and, in the same round trip,
+ * the three token accounts at `confirmed` (existence proof: a create is skipped only for an account that exists there).
+ * Returns `planTriangularPayerTokenAccounts(...)`.
  */
 export async function readTriangularPayerTokenState({ rpc, payer, mintA, mintB, minContextSlot = null } = {}) {
   if (!rpc || typeof rpc.getMultipleAccounts !== "function") {
     throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_UNAVAILABLE", "rpc.getMultipleAccounts is required to read the payer token accounts");
   }
   const pin = minContextSlot === null || minContextSlot === undefined ? null : big(minContextSlot, "minContextSlot", { min: 1n, max: BigInt(Number.MAX_SAFE_INTEGER) });
-  const keys = [
+  const atas = [
     getAssociatedTokenAddress({ owner: payer, mint: WSOL_MINT }),
     getAssociatedTokenAddress({ owner: payer, mint: mintA }),
     getAssociatedTokenAddress({ owner: payer, mint: mintB }),
-    mintA,
-    mintB,
   ];
+  const keys = [...atas, mintA, mintB];
   let res;
+  let resConfirmed;
   try {
-    res = await rpc.getMultipleAccounts(keys, { encoding: "base64", commitment: "processed", ...(pin !== null ? { minContextSlot: Number(pin) } : {}) });
+    [res, resConfirmed] = await Promise.all([
+      rpc.getMultipleAccounts(keys, { encoding: "base64", commitment: "processed", ...(pin !== null ? { minContextSlot: Number(pin) } : {}) }),
+      rpc.getMultipleAccounts(atas, { encoding: "base64", commitment: "confirmed" }),
+    ]);
   } catch (err) {
     throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_READ_FAILED", errText(err, 160));
   }
   const values = res?.value;
   if (!Array.isArray(values) || values.length !== keys.length) {
     throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_READ_FAILED", "getMultipleAccounts returned a malformed value array");
+  }
+  const confirmedValues = resConfirmed?.value;
+  if (!Array.isArray(confirmedValues) || confirmedValues.length !== atas.length) {
+    throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_READ_FAILED", "confirmed getMultipleAccounts returned a malformed value array");
   }
   let contextSlot = null;
   if (res?.context?.slot !== undefined && res?.context?.slot !== null) {
@@ -1145,13 +1289,21 @@ export async function readTriangularPayerTokenState({ rpc, payer, mintA, mintB, 
     if (contextSlot === null) throw new LiveExecutionRefusal("PLAN_SLOT_UNVERIFIABLE", "getMultipleAccounts omitted context.slot");
     if (contextSlot < pin) throw new LiveExecutionRefusal("PLAN_SLOT_NOT_REACHED", `token-account read at slot ${contextSlot} < plan slot ${pin}`);
   }
+  let confirmedContextSlot = null;
+  try {
+    if (resConfirmed?.context?.slot !== undefined && resConfirmed?.context?.slot !== null) confirmedContextSlot = big(resConfirmed.context.slot, "context.slot");
+  } catch {
+    confirmedContextSlot = null;
+  }
   let snapshots;
+  let confirmedSnapshots;
   try {
     snapshots = values.map((v, i) => decodeAccountSnapshot(v, `payerTokenState[${i}]`));
+    confirmedSnapshots = confirmedValues.map((v, i) => decodeAccountSnapshot(v, `payerTokenState.confirmed[${i}]`));
   } catch (err) {
     throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_READ_FAILED", errText(err, 160));
   }
-  return planTriangularPayerTokenAccounts({ payer, mintA, mintB, snapshots, contextSlot });
+  return planTriangularPayerTokenAccounts({ payer, mintA, mintB, snapshots, confirmedSnapshots, contextSlot, confirmedContextSlot });
 }
 
 /**
@@ -1348,6 +1500,25 @@ export async function buildTriangularFlashArbInstructions({
   ) {
     throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_INVALID", "payer token-account state does not match this plan");
   }
+  // #729 round 3: exactly the cycle's three classic ATAs, each with an explicit create decision and rent budget.
+  const expectedAtaMints = [WSOL_MINT, v.mintA, v.mintB];
+  if (
+    !Array.isArray(tokenState.accounts) ||
+    tokenState.accounts.length !== 3 ||
+    tokenState.accounts.some(
+      (a, i) =>
+        !a ||
+        a.mint !== expectedAtaMints[i] ||
+        a.address !== getAssociatedTokenAddress({ owner: payer, mint: expectedAtaMints[i] }) ||
+        typeof a.create !== "boolean" ||
+        typeof a.rentPayableLamports !== "bigint" ||
+        a.rentPayableLamports < 0n ||
+        (!a.create && a.rentPayableLamports !== 0n),
+    ) ||
+    tokenState.accounts.reduce((acc, a) => acc + a.rentPayableLamports, 0n) !== tokenState.rentPayableLamports
+  ) {
+    throw new LiveExecutionRefusal("PAYER_TOKEN_STATE_INVALID", "payer token-account state must declare the cycle's three ATAs with create decisions");
+  }
   if (typeof tokenState.contextSlot !== "bigint") {
     throw new LiveExecutionRefusal("PLAN_SLOT_UNVERIFIABLE", "payer token-account state carries no context slot");
   }
@@ -1415,13 +1586,32 @@ export async function buildTriangularFlashArbInstructions({
 
   // P2-2: the validator's SAME_POOL_SELF_LOOP invariant, applied to the pools Jupiter actually routes through.
   const quotedPoolLeg = new Map();
-  const assertDistinctQuotedPools = (q, legIdx) => {
+  const cycleMints = new Set([WSOL_MINT, v.mintA, v.mintB]);
+  // #729 round 3: every routePlan step (not only the leg's ends) stays inside the cycle's allow-listed mints, and a pool
+  // is used once per leg as well as once per route.
+  const assertRoutePlanSteps = (routePlan, legIdx) => {
+    if (!Array.isArray(routePlan) || routePlan.length === 0) throw new LiveExecutionRefusal("QUOTE_MALFORMED", `leg[${legIdx}] routePlan missing`);
     const own = new Set();
-    for (const step of q.quoteResponse.routePlan) {
-      const key = step?.swapInfo?.ammKey;
+    for (const [j, step] of routePlan.entries()) {
+      const info = step?.swapInfo;
+      for (const f of [info?.ammKey, info?.label, info?.inputMint, info?.outputMint]) {
+        if (isDriftOrDsol(f)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL in leg[${legIdx}] routePlan`);
+      }
+      for (const m of [info?.inputMint, info?.outputMint]) {
+        if (typeof m !== "string" || !m) throw new LiveExecutionRefusal("QUOTE_MALFORMED", `leg[${legIdx}] routePlan step ${j} has no mint`);
+        if (!TRIANGULAR_ALLOWED_MINTS.has(m) || !cycleMints.has(m)) {
+          throw new LiveExecutionRefusal("TRIANGULAR_MINT_NOT_ALLOWLISTED", `leg[${legIdx}] routePlan step ${j} touches mint ${m.slice(0, 12)} outside the cycle allowlist`);
+        }
+      }
+      const key = info?.ammKey;
       if (typeof key !== "string" || !key) throw new LiveExecutionRefusal("QUOTE_MALFORMED", `leg[${legIdx}] routePlan step has no ammKey`);
+      if (own.has(key)) throw new LiveExecutionRefusal("SAME_POOL_SELF_LOOP", `leg[${legIdx}] reuses pool ${key.slice(0, 12)} within the leg`);
       own.add(key);
     }
+    return own;
+  };
+  const assertDistinctQuotedPools = (q, legIdx) => {
+    const own = assertRoutePlanSteps(q.quoteResponse.routePlan, legIdx);
     for (const key of own) {
       if (quotedPoolLeg.has(key)) {
         throw new LiveExecutionRefusal("SAME_POOL_SELF_LOOP", `leg[${legIdx}] reuses pool ${key.slice(0, 12)} of leg[${quotedPoolLeg.get(key)}]`);
@@ -1447,11 +1637,6 @@ export async function buildTriangularFlashArbInstructions({
     if (!Array.isArray(qr.routePlan) || qr.routePlan.length === 0) {
       throw new LiveExecutionRefusal("QUOTE_MALFORMED", `leg[${legIdx}] routePlan missing`);
     }
-    for (const step of qr.routePlan) {
-      for (const f of [step?.swapInfo?.ammKey, step?.swapInfo?.label, step?.swapInfo?.inputMint, step?.swapInfo?.outputMint]) {
-        if (isDriftOrDsol(f)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL in leg[${legIdx}] routePlan`);
-      }
-    }
     assertDistinctQuotedPools(q, legIdx);
   };
 
@@ -1465,10 +1650,35 @@ export async function buildTriangularFlashArbInstructions({
     return chained;
   };
 
+  // #729 round 3: a swap provider's setup may only be the payer's idempotent classic-ATA create for one of the cycle's
+  // three mints (its token accounts pass the same allowlist). It is checked, then dropped: the plan's own creates —
+  // emitted only for accounts not proven to exist — are the only ones signed, so no unbudgeted rent is ever paid.
+  const ownAtaCreates = new Map(
+    [WSOL_MINT, v.mintA, v.mintB].map((mint) => {
+      const ix = createAtaIdempotentIx({ payer, mint });
+      return [instructionIdentity(ix), mint];
+    }),
+  );
+  const assertSetupInstruction = (ix, legIdx) => {
+    if (ix.programId !== ASSOCIATED_TOKEN_PROGRAM_ID) {
+      throw new LiveExecutionRefusal("UNEXPECTED_SETUP_INSTRUCTION", `leg[${legIdx}] setup may only create payer ATAs`);
+    }
+    if (ownAtaCreates.has(instructionIdentity(ix))) return;
+    const mint = ix.keys[3]?.pubkey;
+    const tokenProgram = ix.keys[5]?.pubkey;
+    if (isDriftOrDsol(mint)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL mint in leg[${legIdx}] setup`);
+    if (typeof mint === "string" && (!TRIANGULAR_ALLOWED_MINTS.has(mint) || !cycleMints.has(mint))) {
+      throw new LiveExecutionRefusal("TRIANGULAR_MINT_NOT_ALLOWLISTED", `leg[${legIdx}] setup creates an account for mint ${mint.slice(0, 12)} outside the cycle allowlist`);
+    }
+    if (tokenProgram !== undefined && tokenProgram !== SPL_TOKEN_PROGRAM_ID) {
+      throw new LiveExecutionRefusal("TOKEN_PROGRAM_UNEXPECTED", `leg[${legIdx}] setup uses token program ${String(tokenProgram).slice(0, 12)}`);
+    }
+    throw new LiveExecutionRefusal("UNEXPECTED_SETUP_INSTRUCTION", `leg[${legIdx}] setup is not the payer's idempotent ATA create for a cycle mint`);
+  };
+
   let tipCalibration;
   let tipLamports;
   let requiredOutLamports;
-  const legSetupIxs = [];
   const middleSwapIxs = [];
   const collectedAltKeys = [];
   const legDetails = [];
@@ -1516,12 +1726,9 @@ export async function buildTriangularFlashArbInstructions({
         }
       }
       for (const sIx of Array.isArray(built.setupInstructions) ? built.setupInstructions : []) {
-        const normSetup = normalizeInstruction(sIx, `triangular.leg[${i}].setup`);
-        if (normSetup.programId !== ASSOCIATED_TOKEN_PROGRAM_ID) {
-          throw new LiveExecutionRefusal("UNEXPECTED_SETUP_INSTRUCTION", `leg[${i}] setup may only create payer ATAs`);
-        }
-        legSetupIxs.push(normSetup);
+        assertSetupInstruction(normalizeInstruction(sIx, `triangular.leg[${i}].setup`), i);
       }
+      if (swapIx.programId === JUPITER_V6_PROGRAM_ID) assertRoutePlanSteps(built.quoteResponse?.routePlan, i);
       for (const altKey of Array.isArray(built.addressLookupTableAddresses) ? built.addressLookupTableAddresses : []) {
         if (isDriftOrDsol(altKey)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL ALT in leg[${i}]`);
         collectedAltKeys.push(altKey);
@@ -1635,11 +1842,7 @@ export async function buildTriangularFlashArbInstructions({
         throw new LiveExecutionRefusal("SWAP_INSTRUCTION_REJECTED", `leg[${i}] Jupiter route accounts do not match expected hop ATAs/mint`);
       }
       for (const sIx of Array.isArray(ixObj.setupInstructions) ? ixObj.setupInstructions : []) {
-        const normSetup = normalizeInstruction(sIx, `triangular.jupiter.leg[${i}].setup`);
-        if (normSetup.programId !== ASSOCIATED_TOKEN_PROGRAM_ID) {
-          throw new LiveExecutionRefusal("UNEXPECTED_SETUP_INSTRUCTION", `leg[${i}] setup may only create payer ATAs`);
-        }
-        legSetupIxs.push(normSetup);
+        assertSetupInstruction(normalizeInstruction(sIx, `triangular.jupiter.leg[${i}].setup`), i);
       }
       for (const altKey of Array.isArray(ixObj.addressLookupTableAddresses) ? ixObj.addressLookupTableAddresses : []) {
         if (isDriftOrDsol(altKey)) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL ALT in leg[${i}]`);
@@ -1660,12 +1863,8 @@ export async function buildTriangularFlashArbInstructions({
     }
   }
 
-  const setup = dedupeInstructions([
-    createAtaIdempotentIx({ payer, mint: WSOL_MINT }),
-    createAtaIdempotentIx({ payer, mint: v.mintA }),
-    createAtaIdempotentIx({ payer, mint: v.mintB }),
-    ...legSetupIxs,
-  ]);
+  // #729 round 3: create only the accounts not proven to exist at `confirmed`; each one's rent is already in the floor.
+  const setup = tokenState.accounts.filter((a) => a.create).map((a) => createAtaIdempotentIx({ payer, mint: a.mint }));
   const instructions = composeFlashArbInstructions({
     payer,
     computeUnitLimit: cuLimit,
@@ -3066,6 +3265,10 @@ export async function createSolLiveRuntime({
           const build = async (ctx) => {
             const built = await plan.build(payerTokenState ? { ...ctx, payerTokenState } : ctx);
             for (const k of writableAccountsOf(built.instructions)) if (k !== signer.publicKey && !watch.includes(k)) watch.push(k);
+            // #729 round 3: the guard checks every declared payer token account before / after, so each one is watched.
+            for (const a of Array.isArray(built.payerTokenAccounts) ? built.payerTokenAccounts : []) {
+              if (typeof a?.address === "string" && a.address !== signer.publicKey && !watch.includes(a.address)) watch.push(a.address);
+            }
             // P1-3: from here the executor's pre-state read and simulation must have reached the plan's slot.
             if (built.minContextSlot !== undefined && built.minContextSlot !== null) {
               releasePin = executorRpc.pinMinContextSlot(built.minContextSlot);
