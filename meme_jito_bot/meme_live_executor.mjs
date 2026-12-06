@@ -27,6 +27,10 @@
  *   PENDING_ENTRY --entry LANDED--> OPEN (held units read from the token account) --exit LANDED, balance 0--> CLOSED
  *   PENDING_ENTRY --entry EXPIRED / FAILED / REJECTED--> ENTRY_ABANDONED      (meme entries are never retried)
  *   OPEN --exit trigger--> PENDING_EXIT --exit EXPIRED--> OPEN (exit re-submitted with the next sequence number)
+ *   OPEN --FINALIZED token balance 0--> CLOSED (`closedBy: "onchain_balance_zero"`: sold or moved outside this process).
+ *     Read after an exit found nothing to sell, and every BALANCE_RECONCILE_MS while latched reduce-only, so a phantom
+ *     record neither retries a sale of nothing forever nor keeps a reduce-only wind-down from reaching flat (exit 3).
+ *     A balance that cannot be read, or reads above zero, leaves the position where it is.
  * Exit triggers: the shadow book's `exit_fill` actions (half on take-profit, all otherwise), its `pendingExit`, and a
  * per-strategy maximum holding time so a live position never outlives its strategy when the feed goes quiet.
  *
@@ -123,6 +127,8 @@ export const EXIT_TIP_PROCEEDS_BPS = 500n;
 export const EXIT_TIP_FLOOR_MAX_AGE_MS = 60_000;
 /** Minimum spacing of live tip-floor fetch attempts (successful or not). */
 export const TIP_FLOOR_REFRESH_MS = 10_000;
+/** Spacing of the latched reduce-only OPEN-balance reconcile (one getMultipleAccounts for every OPEN position). */
+export const BALANCE_RECONCILE_MS = 5_000;
 /** W62 C4: default cap on a Token-2022 TransferFeeConfig (0 = any non-zero transfer fee is refused). */
 export const DEFAULT_MAX_TRANSFER_FEE_BPS = 0n;
 /** Longest a live position may be held per strategy (mirrors the exit ladder: M2 leaves within slots, M4 30 min). */
@@ -802,6 +808,9 @@ export async function createMemeLiveRuntime({
       released: false,
       /** Reduce-only latch (its reason): set by a reduce-only start or by flatten(), never cleared in this process. */
       reduceOnly: reduceOnlyStart ? `restart:${pre.problems.map((problem) => problem.split(/[ :]/)[0]).join("+")}` : null,
+      /** OPEN positions whose last exit build found no tokens to sell: their balance is re-read at finalized next tick. */
+      nothingToSell: new Set(),
+      balanceReconcileAtMs: -Infinity,
     };
     /** Single-flight background risk settlement off the serialized execution queue (never delays exits). */
     function kickSettleRisk() {
@@ -817,7 +826,7 @@ export async function createMemeLiveRuntime({
       state.riskSettleInFlight = p;
       return p;
     }
-    const stats = { entriesSubmitted: 0, exitsSubmitted: 0, entriesSkipped: 0, skipped: {} };
+    const stats = { entriesSubmitted: 0, exitsSubmitted: 0, entriesSkipped: 0, phantomClosed: 0, skipped: {} };
     const skip = (reason) => {
       stats.entriesSkipped += 1;
       stats.skipped[reason] = (stats.skipped[reason] ?? 0) + 1;
@@ -1008,7 +1017,43 @@ export async function createMemeLiveRuntime({
       if (res?.ok === false && res.reason === "GAS_BELOW_FLOOR" && fallback < policy.reserve) {
         res = await submitExitWithTip(position, { mode: "static", tip: fallback, reserve: fallback });
       }
+      if (res?.ok === false && res.reason === "EXIT_NOTHING_TO_SELL") state.nothingToSell.add(position.positionId);
       return res;
+    }
+
+    /**
+     * Phantom reconcile: an OPEN record is checked against its FINALIZED token balance (a finalized zero cannot roll back)
+     * when its last exit found nothing to sell, and every BALANCE_RECONCILE_MS while latched reduce-only. A zero balance
+     * closes the record (`onchain_balance_zero`); the risk ledger then books it from the confirmed deltas it already holds.
+     * An unreadable or non-zero balance changes nothing.
+     */
+    async function reconcileOpenBalances(now) {
+      const due = Boolean(state.reduceOnly) && now - state.balanceReconcileAtMs >= BALANCE_RECONCILE_MS;
+      const open = ledger.list().filter((p) => p.status === "OPEN" && (due || state.nothingToSell.has(p.positionId)));
+      if (due) state.balanceReconcileAtMs = now;
+      if (!open.length) return 0;
+      let snaps;
+      try {
+        snaps = await readAccountSnapshots(rpc, open.map((p) => p.tokenAta), { commitment: "finalized" });
+      } catch {
+        return 0; // unreadable: never closes anything, retried next time
+      }
+      let closed = 0;
+      open.forEach((p, i) => {
+        state.nothingToSell.delete(p.positionId);
+        let held;
+        try {
+          held = tokenAmountOf(snaps[i], { mint: p.mint, owner: signer.publicKey });
+        } catch {
+          return;
+        }
+        if (held !== 0n) return;
+        ledger.patch(p.positionId, { status: "CLOSED", heldUnits: "0", exitRequested: null, closedBy: "onchain_balance_zero", closedAtMs: now });
+        stats.phantomClosed += 1;
+        closed += 1;
+        if (typeof onEvent === "function") onEvent("LIVE_POSITION_RECONCILED", { positionId: p.positionId, closedBy: "onchain_balance_zero" });
+      });
+      return closed;
     }
 
     async function submitExitWithTip(position, policy) {
@@ -1150,6 +1195,7 @@ export async function createMemeLiveRuntime({
           }
         }
       }
+      await reconcileOpenBalances(now);
       for (const p of ledger.list()) {
         if (p.status !== "OPEN") continue;
         const maxHold = Math.min(LIVE_MAX_HOLD_MS[p.strategy] ?? cfg.maxHoldCapMs, cfg.maxHoldCapMs);
@@ -1296,6 +1342,14 @@ export async function createMemeLiveRuntime({
           await runTick({ force: true });
           return ledger.open().length;
         });
+      },
+      /**
+       * Latches reduce-only SYNCHRONOUSLY and does nothing else (no tick, no exit request): the bus session calls it on
+       * the failure path itself, so no entry can be signed or sent between a stop and the flatten() that follows it.
+       */
+      latchReduceOnly(reason) {
+        state.reduceOnly ??= String(reason ?? "latched").slice(0, 48);
+        return state.reduceOnly;
       },
       idle: () => state.working ?? Promise.resolve(),
       /** True when this process came up under the reduce-only start rule (it can never open anything). */

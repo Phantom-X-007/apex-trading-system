@@ -38,7 +38,7 @@ const status = (dir) => JSON.parse(readFileSync(join(dir, 'keeper_status.json'),
 const regressed = (w, label) => launchFrame(9, T0 - 60_000, { mint: w.addMint(label) });
 /** What anyone can put on chain for a token of their own, each of which used to crash the runner. */
 const POISON = {
-  'self-funding edge': [{ kind: 'funding', ref: 'poison-fund', sender: 'loop', recipient: 'loop' }],
+  'unknown observation kind': [{ kind: 'mystery', ref: 'poison-mystery' }],
   'holder balances above supply': [{ kind: 'holders', ref: 'poison-holders', balances: [['whale', '2000000000000000']] }],
   'trade above supply': [{ kind: 'buy', ref: 'poison-buy', buyer: 'whale', quantity: '2000000000000000' }],
 };
@@ -339,7 +339,7 @@ test('P1-3: an unrelated token with adversarial on-chain data cannot stop the ru
   }
 });
 
-test('P1-3: bad data in a HELD market exits that position only, through the normal reduce-only exit', async (t) => {
+test('P1-3 (round 2): bad data in a HELD market latches its entries but never forces the held position out', async (t) => {
   const dir = temp(t);
   const w = world();
   const clock = { now: T0 + 20 };
@@ -351,13 +351,14 @@ test('P1-3: bad data in a HELD market exits that position only, through the norm
   w.landAll();
   assert.equal(await armed(w, dir, clock, logs), 0);
   clock.now += 1_000;
-  appendFileSync(feed, line({ ...launchFrame(0, T0, { mint: held, events: POISON['self-funding edge'] }), decision: { slot: 1002, ms: T0 + 1_000, index: 0 } }));
+  appendFileSync(feed, line({ ...launchFrame(0, T0, { mint: held, events: POISON['holder balances above supply'] }), decision: { slot: 1002, ms: T0 + 1_000, index: 0 } }));
   assert.equal(await armed(w, dir, clock, logs), 0);
-  assert.deepEqual(sides(w), ['BUY', 'BUY', 'SELL']);
-  assert.deepEqual(positions(dir).map((p) => [p.mint === held, p.status, p.exitRequested?.reason ?? null]).sort(), [[false, 'OPEN', null], [true, 'PENDING_EXIT', 'shield_anomaly']]);
+  assert.deepEqual(sides(w), ['BUY', 'BUY'], 'no sale was forced');
+  assert.deepEqual(positions(dir).map((p) => [p.mint === held, p.status, p.exitRequested?.reason ?? null]).sort(), [[false, 'OPEN', null], [true, 'OPEN', null]]);
+  assert.deepEqual([tape(dir).at(-1).shield.flags, tape(dir).at(-1).pendingExit], [['frame_anomaly'], null]);
 });
 
-test('P1-3: the shadow book rolls a half-decided frame back, latches the market and exits its position at the next quote', async (t) => {
+test('P1-3 (round 2): the shadow book rolls a half-decided frame back and latches the market; its position exits only on a real trigger', async (t) => {
   const dir = temp(t);
   const feed = join(dir, 'feed.jsonl');
   const [decision, fill, , close] = sampleFrames();
@@ -371,13 +372,16 @@ test('P1-3: the shadow book rolls a half-decided frame back, latches the market 
   writeFileSync(feed, [decision, fill, late].map(line).join(''));
   const st = await runOnce({ stateDir: dir, feedPath: feed, env: ENV0 });
   assert.deepEqual([st.sequence, st.openCount, st.anomalousMarkets], [3, 1, 1]);
-  assert.deepEqual([tape(dir)[2].shield.flags, tape(dir)[2].anomaly, tape(dir)[2].pendingExit], [['frame_anomaly'], 'Holder balances exceed supply', 'shield_anomaly']);
+  assert.deepEqual([tape(dir)[2].shield.flags, tape(dir)[2].anomaly, tape(dir)[2].pendingExit], [['frame_anomaly'], 'Holder balances exceed supply', null]);
   const row = Object.values(readState(join(dir, 'checkpoint.json')).book.markets)[0];
-  assert.deepEqual([row.anomaly, row.position.exitReason, row.last.ms], ['Holder balances exceed supply', 'shield_anomaly', late.decision.ms], 'consumed once, not mistaken for a duplicate');
+  assert.deepEqual([row.anomaly, row.position.exitReason ?? null, row.last.ms], ['Holder balances exceed supply', null, late.decision.ms], 'consumed once, not mistaken for a duplicate; no exit forced');
 
   appendFileSync(feed, line(close));
   assert.equal((await runOnce({ stateDir: dir, feedPath: feed, env: ENV0 })).openCount, 0);
-  assert.deepEqual(tape(dir)[3].actions.filter((a) => a.kind === 'exit_fill').map((a) => [a.reason, a.closed]), [['shield_anomaly', true]]);
+  const exits = tape(dir)[3].actions.filter((a) => a.kind === 'exit_fill');
+  assert.equal(exits.length, 1, 'the next decidable frame still runs the real exit ladder');
+  assert.notEqual(exits[0].reason, 'shield_anomaly');
+  assert.equal(exits[0].closed, true);
 
   // The stops that remain are about our own state and the feed's order, and they still stop.
   appendFileSync(feed, line({ ...close, decision: at(90, 100) }));
@@ -386,8 +390,8 @@ test('P1-3: the shadow book rolls a half-decided frame back, latches the market 
 
 test('P1-3: the bus session consumes an anomalous frame and keeps deciding; a frame with no usable market or stamp is recorded without a latch', (t) => {
   const session = createMemeBusSession({ stateDir: temp(t), env: ENV0, flushIntervalMs: 60_000 });
-  const junk = session.push(1, jsonExact(launchFrame(0, T0, { mint: 'bus-junk', events: POISON['self-funding edge'] })));
-  assert.deepEqual([junk.accepted, junk.record.shield.flags, junk.record.anomaly], [true, ['frame_anomaly'], 'Invalid self funding edge']);
+  const junk = session.push(1, jsonExact(launchFrame(0, T0, { mint: 'bus-junk', events: POISON['holder balances above supply'] })));
+  assert.deepEqual([junk.accepted, junk.record.shield.flags, junk.record.anomaly], [true, ['frame_anomaly'], 'Holder balances exceed supply']);
   const nameless = session.push(2, jsonExact({ ...launchFrame(1, T0 + 5, { mint: 'bus-nameless' }), launch: { kind: 'launch', chain: 'solana', venue: 'not-a-launchpad' } }));
   assert.deepEqual([nameless.record.market, nameless.record.pendingExit, nameless.record.actions], [null, null, []]);
   const unstamped = session.push(3, jsonExact({ ...launchFrame(2, T0 + 6, { mint: 'bus-unstamped' }), decision: { slot: 'soon' } }));

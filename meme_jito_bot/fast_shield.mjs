@@ -16,6 +16,28 @@ export function authorityCheckFailed(item) {
   if (item.rpcError !== undefined && item.rpcError !== null && item.rpcError !== false) return true;
   return typeof item.status === 'string' && AUTHORITY_FAILURE_STATUSES.has(item.status.toLowerCase());
 }
+/**
+ * A token move that moves nothing: a self-transfer (sender === recipient) or a zero-quantity transfer. Anyone can put
+ * one on chain for any token for about $0.001, so it carries no evidence and every shield check ignores it (it is never
+ * an anomaly). Raw values are compared as given: a malformed move is not a no-op and is still validated.
+ */
+export function isNoopTokenMove(move) {
+  if (!move || typeof move !== 'object') return false;
+  if (typeof move.sender === 'string' && move.sender === move.recipient) return true;
+  try {
+    return exact(move.quantity, 'token quantity', 0n) === 0n;
+  } catch {
+    return false;
+  }
+}
+
+/** A shield observation that carries no evidence: a self-funding edge, a self-transfer or a zero-quantity transfer. */
+export function isNoopShieldEvent(event) {
+  if (!event || typeof event !== 'object') return false;
+  if (event.kind === 'funding') return typeof event.sender === 'string' && event.sender === event.recipient;
+  return event.kind === 'transfer' && isNoopTokenMove(event);
+}
+
 const sum = (values) => values.reduce((total, value) => total + value, 0n);
 const quantity = (event) => exact(event.quantity, 'token quantity', 1n);
 const byStamp = (a, b) => stampOrder(stamp(a.at), stamp(b.at)) || compare(a.ref, b.ref);
@@ -30,6 +52,7 @@ function fundingGraphs(links) {
   const graph = new Map();
   const parents = new Map();
   for (const link of links) {
+    if (isNoopShieldEvent({ ...link, kind: 'funding' })) continue;
     const a = identity(link.sender, 'funder');
     const b = identity(link.recipient, 'funding recipient');
     if (a === b) throw new Error('Invalid self funding edge');
@@ -87,6 +110,7 @@ function bucketEvents(view) {
   const refs = new Set([launch.ref]);
   const buckets = new Map();
   for (const event of events) {
+    if (isNoopShieldEvent(event)) continue;
     if (!TYPES.has(event.kind)) throw new Error('Unknown shield observation');
     if (refs.has(event.ref)) throw new Error('Duplicate shield observation');
     refs.add(event.ref);

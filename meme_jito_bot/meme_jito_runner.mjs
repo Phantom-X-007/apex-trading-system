@@ -11,7 +11,7 @@ import {
   identity, normalizeLaunchpad, scrubSecrets, stamp, stampOrder,
 } from './meme_rpc_jito.mjs';
 import {
-  bundlerOverhang, fastShieldGate, memeShieldBitmaskInputs, shieldReports, washVolumeRadar,
+  bundlerOverhang, fastShieldGate, isNoopShieldEvent, isNoopTokenMove, memeShieldBitmaskInputs, shieldReports, washVolumeRadar,
 } from './fast_shield.mjs';
 import { evalMemeShieldBitmask, loadNativeShieldKernel, nativeShieldStatus } from './native_shield_kernel.mjs';
 import { detectWashCessation, washFeaturesWire, washHistoryRow, washTapeFeatures } from './wash_tape.mjs';
@@ -172,24 +172,44 @@ function readFeed(path, book) {
     const ticks = [];
     let start = 0;
     let offset = book.offset;
+    // A frame longer than READ_BYTES is one market's oversized data, never a fault of our state or the feed's order: it
+    // is dropped and counted (`oversized`), never decided and never a stop (so never a flatten). Its bytes are consumed
+    // window by window (`skipping` in the checkpoint) through its terminating newline.
+    let skipping = book.skipping === true;
     while (ticks.length < TICK_LIMIT) {
       const newline = bytes.indexOf(10, start);
       if (newline < 0) break;
       const raw = bytes.subarray(start, newline + 1);
       offset += raw.length;
-      ticks.push({ raw, offset });
+      ticks.push(skipping ? { raw, offset, drop: { counted: true, skipping: false } } : { raw, offset });
+      skipping = false;
       start = newline + 1;
     }
-    if (!ticks.length && bytes.length === READ_BYTES) throw new Error('Decoded feed frame exceeds byte limit');
+    if (!ticks.length && (skipping ? bytes.length > 0 : bytes.length === READ_BYTES)) {
+      ticks.push({ raw: bytes, offset: offset + bytes.length, drop: { counted: skipping, skipping: true } });
+    }
     return { ticks, feedId };
   } finally {
     closeSync(fd);
   }
 }
 
+// No-op token moves (self-funding edges, self-transfers, zero-quantity transfers) cost anyone about $0.001 for any token
+// and carry no evidence: they are dropped here, before every shield check, so they can never latch a market as anomalous.
+function withoutNoopMoves(window) {
+  return window && typeof window === 'object' && Array.isArray(window.transfers)
+    ? { ...window, transfers: window.transfers.filter((move) => !isNoopTokenMove(move)) } : window;
+}
+
 function normalizeTick({ provider = 'relay', launch, decision, events, quote, ...rest }) {
   const normalize = (value) => normalizeEventFrame(value.provider ? value : { provider, event: value });
-  const view = { ...rest, launch: normalize(launch), decision: stamp(decision), events: events.map(normalize) };
+  if (rest.wash && typeof rest.wash === 'object') {
+    rest.wash = { ...rest.wash, previous: withoutNoopMoves(rest.wash.previous), current: withoutNoopMoves(rest.wash.current) };
+  }
+  const view = {
+    ...rest, launch: normalize(launch), decision: stamp(decision),
+    events: events.map(normalize).filter((event) => !isNoopShieldEvent(event)),
+  };
   if (!quote) return { view, quote: null };
   requireCausal(view.decision, [quote]);
   if (!availableBy(view.launch.at, stamp(quote.at))) throw new Error('Executable quote predates launch');
@@ -439,12 +459,13 @@ function restore(book, undo) {
 
 /**
  * A frame the book cannot decide because of what is IN it (an observation anyone can put on chain for an unrelated
- * token: a self-funding edge, balances or trades above the declared supply, a blocked program, a malformed quote).
- * It is a fail-closed shield verdict on THAT market only: the frame is consumed (the cursor and watermarks advance),
- * the market is latched (`row.anomaly`: no entry there again; its pending entry is cancelled), and a position held
- * there leaves through the normal exit path (`shield_anomaly`: a shadow exit at its next quote, a live reduce-only
- * sell now). No other market is touched and nothing is thrown. A frame without a usable decision stamp or market is
- * consumed and recorded with no latch.
+ * token: balances or trades above the declared supply, a blocked program, a malformed quote). It is a fail-closed
+ * shield verdict on THAT market's ENTRIES only: the frame is consumed (the cursor and watermarks advance), the market is
+ * latched (`row.anomaly`: no entry there again; its pending entry is cancelled). An anomaly never forces an exit by
+ * itself (whoever can make a frame anomalous could otherwise force our sale at exit slippage): a position held there
+ * keeps its real exit triggers (stop, take-profit, rug evidence on the next decidable frame; the live max hold). No other
+ * market is touched and nothing is thrown. A frame without a usable decision stamp or market is consumed and recorded
+ * with no latch. No-op moves never get here: normalizeTick drops them first.
  */
 function quarantine(book, input, error, start) {
   const reason = scrubSecrets(String(error?.message ?? 'undecidable frame')).slice(0, 96);
@@ -472,12 +493,11 @@ function quarantine(book, input, error, start) {
     Object.assign(row, { last: now, lastHash: canonicalHash(input), anomaly: row.anomaly ?? reason });
     if (row.pending) actions.push({ kind: 'entry_miss', strategy: row.pending.strategy, reason: 'risk' });
     row.pending = null;
-    if (row.position && !row.position.exitReason) Object.assign(row.position, { exitReason: 'shield_anomaly', exitDecision: now });
   }
   return {
     market, decision: now, launchRef: null, decisionMs: performance.now() - start, createToDecisionFeedMs: null,
     shield: { flags: ['frame_anomaly'], evidence: {}, metrics: {}, snapshotSha256: null }, anomaly: reason,
-    candidates: [], actions, pendingExit: row ? 'shield_anomaly' : null,
+    candidates: [], actions, pendingExit: row?.position?.exitReason ?? null,
   };
 }
 
@@ -659,6 +679,7 @@ function status(book, limits, halted, mode, telemetry) {
     consecutiveLosses: book.breaker.losses, ...totals,
     openCount: rows.filter((row) => row.position).length, pendingCount: rows.filter((row) => row.pending).length,
     anomalousMarkets: rows.filter((row) => row.anomaly).length,
+    ...(book.oversized ? { oversizedFramesDropped: book.oversized } : {}),
     ...telemetry,
   };
 }
@@ -832,7 +853,14 @@ export async function runOnce({
     const feed = readFeed(source, book);
     const previous = book.sequence;
     const records = [];
-    for (const { raw, offset } of feed?.ticks ?? []) {
+    for (const { raw, offset, drop } of feed?.ticks ?? []) {
+      if (drop) {
+        if (!drop.counted) book.oversized = (book.oversized ?? 0) + 1;
+        book.skipping = drop.skipping;
+        book.offset = offset;
+        book.anchor = { length: raw.length, hash: canonicalHash(raw.toString('base64')) };
+        continue;
+      }
       let frame;
       try { frame = parseFeedJson(raw.toString('utf8')); } catch { throw new Error('Malformed or inexact decoded feed JSON'); }
       const record = tick(book, frame, limits, haltPresent(stateDir));
@@ -884,7 +912,11 @@ export async function runOnce({
 export const DEFAULT_BUS_DIR = fileURLToPath(new URL('../state/paper/meme_jito_bot/bus/', import.meta.url));
 export const BUS_TOPIC_MEME = 'meme_frame';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
-const MAX_BUS_LINE_BYTES = 1_048_576;
+/** Largest decoded frame either feed decides (the file feed's read window): a longer one is dropped and counted. */
+export const MAX_FRAME_BYTES = READ_BYTES;
+/** Largest bus envelope line kept in memory (JSON escaping of the inner frame line can grow it): longer is discarded. */
+const MAX_BUS_LINE_BYTES = 4 * MAX_FRAME_BYTES;
+const oversizedText = (text) => text.length > MAX_FRAME_BYTES || (text.length * 3 > MAX_FRAME_BYTES && Buffer.byteLength(text) > MAX_FRAME_BYTES);
 
 export function createMemeBusSession({
   stateDir = DEFAULT_BUS_DIR,
@@ -935,7 +967,18 @@ export function createMemeBusSession({
   let decisionFailure = null; // decision failure: nothing more may be decided
   let haltCachedAt = -Infinity;
   let haltCached = false;
-  const stats = { pushed: 0, decided: 0, duplicatesSkipped: 0, rejected: 0, flushes: 0, journaledRecords: 0, maxDecisionUs: 0 };
+  const stats = { pushed: 0, decided: 0, duplicatesSkipped: 0, rejected: 0, oversizedDropped: 0, flushes: 0, journaledRecords: 0, maxDecisionUs: 0 };
+  // Any error out of push() stops the session, and main() then flattens. The live executor is latched reduce-only HERE,
+  // synchronously, before the error leaves push(): an entry intent decided earlier and still queued (or being quoted)
+  // can never be signed or sent between this failure and the flatten.
+  const stopLive = (error) => {
+    try {
+      live?.latchReduceOnly?.('runner_stopped');
+    } catch {
+      /* the latch is a plain assignment; nothing here may mask the stop */
+    }
+    return error;
+  };
 
   const halted = () => {
     const now = nowFn();
@@ -996,14 +1039,21 @@ export function createMemeBusSession({
     stateDir,
     /** Decide one bus frame now. `seq` is the bus sequence (strictly increasing; re-delivered sequences are skipped). */
     push(seq, frameOrLine) {
-      if (closed) throw new Error('Bus session closed');
-      if (failure) throw failure;
-      if (decisionFailure) throw decisionFailure;
-      if (!Number.isSafeInteger(seq) || seq < 1) throw new Error('Bus sequence must be a positive safe integer');
+      if (closed) throw stopLive(new Error('Bus session closed'));
+      if (failure) throw stopLive(failure);
+      if (decisionFailure) throw stopLive(decisionFailure);
+      if (!Number.isSafeInteger(seq) || seq < 1) throw stopLive(new Error('Bus sequence must be a positive safe integer'));
       stats.pushed += 1;
       if (seq <= book.busSeq) {
         stats.duplicatesSkipped += 1;
         return { accepted: false, duplicate: true, record: null };
+      }
+      // One market's oversized frame is dropped and counted, never decided and never a stop (so never a flatten).
+      if (typeof frameOrLine === 'string' && oversizedText(frameOrLine)) {
+        stats.oversizedDropped += 1;
+        book.oversized = (book.oversized ?? 0) + 1;
+        book.busSeq = seq;
+        return { accepted: false, duplicate: false, oversized: true, record: null };
       }
       const started = process.hrtime.bigint();
       // A malformed line or a fault in the feed's order or our own state (regressed watermark, breaker) stops the session
@@ -1022,7 +1072,7 @@ export function createMemeBusSession({
       } catch (error) {
         stats.rejected += 1;
         decisionFailure = error instanceof Error ? error : new Error('Bus decision failed');
-        throw decisionFailure;
+        throw stopLive(decisionFailure);
       }
       book.busSeq = seq;
       const elapsedUs = Number(process.hrtime.bigint() - started) / 1000;
@@ -1049,11 +1099,21 @@ export function createMemeBusSession({
           }
         }
       }
-      if (pending.length >= maxBatchFrames) flushNow();
-      else if (pending.length) schedule();
+      if (pending.length >= maxBatchFrames) {
+        try {
+          flushNow();
+        } catch (error) {
+          throw stopLive(error);
+        }
+      } else if (pending.length) schedule();
       return { accepted: true, duplicate: false, record: out, decisionUs: elapsedUs };
     },
     flush: flushNow,
+    /** Counts an envelope the bus client dropped as oversized before it could be parsed (its sequence is unknown). */
+    dropOversized() {
+      stats.oversizedDropped += 1;
+      book.oversized = (book.oversized ?? 0) + 1;
+    },
     get busSeq() {
       return book.busSeq;
     },
@@ -1101,6 +1161,7 @@ export function connectMemeBus(session, { port = null, host = '127.0.0.1', socke
   return new Promise((resolveDone, rejectDone) => {
     const socket = socketPath !== null ? connectImpl({ path: socketPath }) : connectImpl({ port, host });
     let buffer = '';
+    let discarding = false; // inside an envelope line longer than MAX_BUS_LINE_BYTES: dropped through its newline
     let failed = null;
     let aborted = false;
     const onAbort = () => {
@@ -1112,17 +1173,32 @@ export function connectMemeBus(session, { port = null, host = '127.0.0.1', socke
     socket.on('data', (chunk) => {
       if (failed || aborted) return;
       buffer += chunk;
-      if (buffer.length > MAX_BUS_LINE_BYTES && !buffer.includes('\n')) {
-        failed = new Error('Meme bus line exceeds byte limit');
-        socket.destroy();
-        return;
+      if (discarding) {
+        const end = buffer.indexOf('\n');
+        if (end < 0) {
+          buffer = '';
+          return;
+        }
+        buffer = buffer.slice(end + 1);
+        discarding = false;
       }
       let newline = buffer.indexOf('\n');
+      if (newline < 0 && buffer.length > MAX_BUS_LINE_BYTES) {
+        // One oversized envelope: dropped and counted, never a stop (memory stays bounded while the rest streams in).
+        buffer = '';
+        discarding = true;
+        session.dropOversized?.();
+        return;
+      }
       while (newline >= 0) {
         const raw = buffer.slice(0, newline);
         buffer = buffer.slice(newline + 1);
         newline = buffer.indexOf('\n');
         if (!raw.trim()) continue;
+        if (raw.length > MAX_BUS_LINE_BYTES) {
+          session.dropOversized?.();
+          continue;
+        }
         let msg;
         try {
           msg = JSON.parse(raw);
