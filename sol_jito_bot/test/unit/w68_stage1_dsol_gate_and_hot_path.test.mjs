@@ -62,8 +62,10 @@ test("Hard Line 5: the LST scanner refuses Drift's dSOL as BLOCKED_PROTOCOL_DRIF
   assert.equal(res.blockedField, "lstSymbol");
   assert.equal(res.netProfitLamports, 0n);
 
-  // The same economics on an allowed LST stay executable: only the identity is refused.
-  const allowed = evaluateLstClmmArb({ ...DSOL_SAMPLE, lstSymbol: "JitoSOL" }, SCAN_CFG);
+  // The same economics on an allowed LST stay executable: only the identity is refused. The sample's own id names dSOL
+  // ("dsol-orca-discount-005"), and an id that names dSOL is refused too, so the control carries a neutral id.
+  assert.equal(evaluateLstClmmArb({ ...DSOL_SAMPLE, lstSymbol: "JitoSOL" }, SCAN_CFG).reason, "BLOCKED_PROTOCOL_DRIFT");
+  const allowed = evaluateLstClmmArb({ ...DSOL_SAMPLE, opportunityId: "same-economics-on-jitosol", lstSymbol: "JitoSOL" }, SCAN_CFG);
   assert.equal(allowed.executable, true);
   assert.equal(allowed.lstMint, SUPPORTED_LSTS.JitoSOL.mint);
 

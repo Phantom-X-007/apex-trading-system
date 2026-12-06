@@ -173,22 +173,161 @@ export const BLOCKED_PROTOCOL_IDS = Object.freeze(
 );
 
 /**
- * Returns true if the candidate venue/protocol/program identifier matches Drift.
- * Fails closed on any variant containing "drift" or the Drift mainnet program ID.
+ * Hard Line 5 also covers Drift's staked SOL (dSOL): a Drift product even though a Sanctum SPL stake pool issues it. The
+ * mint lives here, next to the program id, so every consumer of `isBlockedProtocol` (signer, executor, scanners, feeder,
+ * verifier, parity gate) refuses it without its own copy of the rule.
+ */
+export const DRIFT_DSOL_MINT = "Dso1bDeDjCQxTrWHqUUi63oBvV7Mdm6WaobLbQ7gnPQ";
+
+const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/** Strict base58 -> 32-byte key. Used once at load for the two blocked keys; throws on anything that is not 32 bytes. */
+function decodeBlockedKey(text) {
+  let n = 0n;
+  for (const ch of text) {
+    const digit = BASE58_ALPHABET.indexOf(ch);
+    if (digit < 0) throw new RangeError("blocked key is not base58");
+    n = n * 58n + BigInt(digit);
+  }
+  const hex = n.toString(16);
+  const body = Buffer.from(hex.length % 2 ? `0${hex}` : hex, "hex");
+  let zeros = 0;
+  while (zeros < text.length && text[zeros] === "1") zeros += 1;
+  const out = Buffer.concat([Buffer.alloc(zeros), body]);
+  if (out.length !== 32) throw new RangeError("blocked key is not 32 bytes");
+  return out;
+}
+
+const DRIFT_PROGRAM_ID_BYTES = decodeBlockedKey(DRIFT_PROGRAM_ID);
+const DRIFT_DSOL_MINT_BYTES = decodeBlockedKey(DRIFT_DSOL_MINT);
+const DRIFT_PROGRAM_ID_LOWER = DRIFT_PROGRAM_ID.toLowerCase();
+const DRIFT_NAME_RE = /(?:^|[^a-z0-9])drift(?:[^a-z0-9]|v\d|lend|perp|spot|amm|vault|protocol|$)/;
+// The symbol as a whole token: "dSOL", " dsol ", "dSOL/SOL", "SOL-dSOL". Never a substring of a longer word or address.
+const DSOL_SYMBOL_RE = /(?:^|[^a-z0-9])dsol(?:[^a-z0-9]|$)/;
+const MAX_BYTE_ARRAY_SCAN = 65_536;
+
+/**
+ * Raw-byte forms of a key or payload: Buffer / typed array / DataView / ArrayBuffer, the JSON form of a Buffer
+ * (`{ type: "Buffer", data: [...] }`) and a plain array of byte values. Returns a Buffer view, or null when the value is
+ * not bytes.
+ */
+function asByteView(value) {
+  if (ArrayBuffer.isView(value)) return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  if (value instanceof ArrayBuffer) return Buffer.from(value);
+  if (Array.isArray(value)) {
+    if (value.length < 32 || value.length > MAX_BYTE_ARRAY_SCAN) return null;
+    for (const b of value) if (!Number.isInteger(b) || b < 0 || b > 255) return null;
+    return Buffer.from(value);
+  }
+  if (value && value.type === "Buffer" && Array.isArray(value.data)) return asByteView(value.data);
+  return null;
+}
+
+/** True when a byte payload contains the Drift program id or the dSOL mint as 32 raw bytes (anywhere in it). */
+export function bytesTouchDrift(bytes) {
+  const view = Buffer.isBuffer(bytes) ? bytes : asByteView(bytes);
+  if (!view || view.length < 32) return false;
+  return view.includes(DRIFT_PROGRAM_ID_BYTES) || view.includes(DRIFT_DSOL_MINT_BYTES);
+}
+
+/**
+ * Drift's staked SOL by identity: the symbol (trimmed, any case), the exact mint string, or the mint as 32 raw bytes.
+ * Base58 is case-sensitive, so the mint is never case-folded: a re-cased mint is a different (or invalid) address.
+ */
+export function isDriftStakedSol(symbolOrMint) {
+  if (symbolOrMint == null) return false;
+  if (typeof symbolOrMint === "object") {
+    const view = asByteView(symbolOrMint);
+    if (view) return view.length === 32 && view.equals(DRIFT_DSOL_MINT_BYTES);
+  }
+  const s = String(symbolOrMint).trim();
+  return s === DRIFT_DSOL_MINT || s.toLowerCase() === "dsol";
+}
+
+/**
+ * Returns true if the candidate venue / protocol / program / mint / symbol identifier is Drift's. Fails closed on:
+ *   - any variant containing "drift", or the Drift mainnet program id (any case);
+ *   - Drift's staked SOL: the exact, case-sensitive dSOL mint (alone or inside a longer id) and the symbol `dsol` as a
+ *     whole token (trimmed, any case);
+ *   - either 32-byte key supplied as raw bytes (Buffer, typed array, byte array, JSON Buffer).
  */
 export function isBlockedProtocol(value) {
   if (value == null) return false;
+  if (typeof value === "object") {
+    const view = asByteView(value);
+    if (view) {
+      if (bytesTouchDrift(view)) return true;
+      // An identifier handed over as text bytes is still checked as text. A binary payload is not text: reading an
+      // amount or a discriminator as letters would refuse a healthy instruction by coincidence.
+      if (view.length > 256 || !view.every((b) => b >= 0x20 && b <= 0x7e)) return false;
+      value = view.toString("latin1");
+    }
+  }
   const raw = String(value).trim();
   if (!raw) return false;
+  if (raw.includes(DRIFT_DSOL_MINT)) return true;
   const lower = raw.toLowerCase();
   if (BLOCKED_PROTOCOL_IDS.has(lower)) return true;
-  if (lower.includes(DRIFT_PROGRAM_ID.toLowerCase())) return true;
+  if (lower.includes(DRIFT_PROGRAM_ID_LOWER)) return true;
   // Catch drift_v2, drift-amm, driftLend, etc. without false positives on unrelated IDs.
-  if (/(?:^|[^a-z0-9])drift(?:[^a-z0-9]|v\d|lend|perp|spot|amm|vault|protocol|$)/i.test(lower)) {
-    return true;
-  }
+  if (DRIFT_NAME_RE.test(lower)) return true;
   if (lower.startsWith("drift")) return true;
+  if (DSOL_SYMBOL_RE.test(lower)) return true;
   return false;
+}
+
+const ENCODED_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const ENCODED_HEX_RE = /^(?:0x)?(?:[0-9a-fA-F]{2})+$/;
+const MAX_SCANNED_STRING = 262_144;
+export const BLOCKED_SCAN_BUDGET_EXCEEDED = "<scan budget exceeded>";
+
+/** A string that could carry >= 32 encoded bytes (instruction data, a serialized message): decode it and look inside. */
+function encodedBytesTouchDrift(text) {
+  if (text.length < 44) return false;
+  if (text.length % 4 === 0 && ENCODED_BASE64_RE.test(text) && bytesTouchDrift(Buffer.from(text, "base64"))) return true;
+  if (text.length >= 64 && ENCODED_HEX_RE.test(text)) {
+    return bytesTouchDrift(Buffer.from(text.startsWith("0x") ? text.slice(2) : text, "hex"));
+  }
+  return false;
+}
+
+/**
+ * Bounded deep walk of a whole candidate / config / instruction list. Returns the path of the first Drift or dSOL hit
+ * (`"execution.middleInstructions[1].accounts[9].pubkey"`), or null when clean. Looks at every string leaf, every object
+ * key, every byte payload, and inside base64 / hex strings (so a mint hidden in instruction data is seen). A value too
+ * deep or too large to scan is refused, not waved through: the walk returns `BLOCKED_SCAN_BUDGET_EXCEEDED`.
+ */
+export function findBlockedProtocolPath(value, { maxDepth = 10, maxNodes = 65_536 } = {}) {
+  let nodes = 0;
+  const walk = (v, where, depth) => {
+    if (v == null) return null;
+    nodes += 1;
+    if (nodes > maxNodes || depth > maxDepth) return BLOCKED_SCAN_BUDGET_EXCEEDED;
+    const t = typeof v;
+    if (t === "string") {
+      if (v.length > MAX_SCANNED_STRING) return BLOCKED_SCAN_BUDGET_EXCEEDED;
+      return isBlockedProtocol(v) || encodedBytesTouchDrift(v) ? where : null;
+    }
+    if (t !== "object") return null;
+    const view = asByteView(v);
+    if (view) return isBlockedProtocol(view) ? where : null;
+    if (Array.isArray(v)) {
+      for (let i = 0; i < v.length; i += 1) {
+        const hit = walk(v[i], `${where}[${i}]`, depth + 1);
+        if (hit !== null) return hit;
+      }
+      return null;
+    }
+    const entries = v instanceof Map ? v.entries() : v instanceof Set ? [...v].entries() : Object.entries(v);
+    for (const [k, child] of entries) {
+      const at = where ? `${where}.${String(k).slice(0, 64)}` : String(k).slice(0, 64);
+      if (typeof k === "string" && isBlockedProtocol(k)) return `${at}(key)`;
+      const hit = walk(child, at, depth + 1);
+      if (hit !== null) return hit;
+    }
+    return null;
+  };
+  return walk(value, "", 0);
 }
 
 /** Throws BlockedProtocolError immediately if any supplied identifier touches Drift. */

@@ -932,7 +932,10 @@ export function normalizeWriterConfig(cfg) {
     const poolAddrs = new Set();
     const pools = e.pools.map((p, j) => {
       const venueId = String(p?.dexVenue ?? "").trim().toLowerCase();
-      if (!VENUE_KINDS[venueId] || !VERIFIED_CLMM_VENUES[venueId]) refuse("UNSUPPORTED_VENUE", `lsts[${i}].pools[${j}]`);
+      // Own keys only: `VENUE_KINDS["constructor"]` / `["__proto__"]` are truthy on a plain lookup and would pass as a venue.
+      if (!Object.hasOwn(VENUE_KINDS, venueId) || !Object.hasOwn(VERIFIED_CLMM_VENUES, venueId) || !Object.hasOwn(VENUE_PROGRAM_IDS, venueId)) {
+        refuse("UNSUPPORTED_VENUE", `lsts[${i}].pools[${j}]`);
+      }
       const address = assertPubkey(p.address, `lsts[${i}].pools[${j}].address`);
       if (poolAddrs.has(address)) refuse("CONFIG_INVALID", `duplicate pool ${address}`);
       poolAddrs.add(address);

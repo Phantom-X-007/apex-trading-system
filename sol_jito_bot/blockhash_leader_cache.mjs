@@ -30,10 +30,21 @@ export const DEFAULT_BLOCKHASH_REFRESH_MS = 400;
 export const DEFAULT_FEE_REFRESH_MS = 2_000;
 export const DEFAULT_LEADER_REFRESH_MS = 30_000;
 export const DEFAULT_MAX_BLOCKHASH_AGE_MS = 5_000;
+/** A blockhash is valid for 150 blocks after its own: `getLatestBlockhash` returns `lastValidBlockHeight = height + 150`. */
+export const BLOCKHASH_VALIDITY_BLOCKS = 150n;
 export const DEFAULT_LEADER_WINDOW_SLOTS = 2_048;
 export const DEFAULT_CONTROLLER_LOOKAHEAD_SLOTS = 64;
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/** Calls `fn` and always returns a promise: a synchronous throw becomes a rejection instead of escaping mid-setup. */
+function started(fn) {
+  try {
+    return Promise.resolve(fn());
+  } catch (err) {
+    return Promise.reject(err);
+  }
+}
 
 export class LeaderRpcError extends Error {
   constructor(message) {
@@ -223,25 +234,45 @@ export function createBlockhashLeaderCache({
     return coalesce("blockhash", async () => {
       enforceDisarmedMode(env);
       // One round trip, not two: the block height is requested alongside the blockhash unless this client proved it returns
-      // the height inline. Both must succeed (a failed height read still fails the refresh; the cache keeps its last value).
-      const heightRead = !heightInline && typeof rpc.getBlockHeight === "function" ? rpc.getBlockHeight(commitment) : null;
-      const [latest, separateHeight] = await Promise.all([rpc.getLatestBlockhash(commitment), heightRead]);
-      heightInline = latest?.blockHeight !== undefined && latest?.blockHeight !== null;
-      let rawHeight = heightInline ? latest.blockHeight : separateHeight;
-      // The inline height just disappeared and no parallel read was started: read it now (the pre-W68 sequential path).
-      if (!heightInline && heightRead === null && typeof rpc.getBlockHeight === "function") rawHeight = await rpc.getBlockHeight(commitment);
-      if (rawHeight !== null) {
-        const height = toStrictBigInt(rawHeight, "currentBlockHeight", { min: 0n });
-        if (state.currentBlockHeight === null || height > state.currentBlockHeight) state.currentBlockHeight = height;
-      }
+      // the height inline. Both reads are started through `started()` and awaited with `allSettled`, so a client that
+      // throws synchronously, or one read failing while the other is still in flight, never leaves an unobserved promise.
+      const canReadHeight = typeof rpc.getBlockHeight === "function";
+      const latestRead = started(() => rpc.getLatestBlockhash(commitment));
+      const heightRead = !heightInline && canReadHeight ? started(() => rpc.getBlockHeight(commitment)) : null;
+      const [latestRes, heightRes] = await Promise.allSettled([latestRead, heightRead]);
+      if (latestRes.status === "rejected") throw latestRes.reason;
+      if (heightRes.status === "rejected") throw heightRes.reason;
+
+      // Validate everything before any state changes: a malformed or failed refresh leaves the previous verified pair, the
+      // block height and the inline-height memo exactly as they were.
+      const latest = latestRes.value;
       if (!latest || typeof latest.blockhash !== "string" || !latest.blockhash) throw new Error("Malformed latest blockhash");
       const lastValidBlockHeight = toStrictBigInt(latest.lastValidBlockHeight, "lastValidBlockHeight", { min: 0n });
       const contextSlot = latest.contextSlot == null ? null : toStrictBigInt(latest.contextSlot, "contextSlot", { min: 0n });
+      const inlineNow = latest.blockHeight !== undefined && latest.blockHeight !== null;
+      let rawHeight = inlineNow ? latest.blockHeight : heightRes.value;
+      // The inline height just disappeared and no parallel read was started: read it now (the pre-W68 sequential path).
+      if (!inlineNow && heightRead === null && canReadHeight) rawHeight = await rpc.getBlockHeight(commitment);
+      let height = rawHeight === null || rawHeight === undefined ? null : toStrictBigInt(rawHeight, "currentBlockHeight", { min: 0n });
+      // The two reads are separate calls, and a load-balanced endpoint may answer them from different slots. A height read
+      // from an older slot than the blockhash would overstate the blocks left, so it is floored at the height the blockhash
+      // response itself implies (`lastValidBlockHeight` is its own block height + 150). A height from a newer slot only
+      // understates the blocks left. Either way the margin errs short, never long.
+      if (height !== null) {
+        const impliedHeight = lastValidBlockHeight > BLOCKHASH_VALIDITY_BLOCKS ? lastValidBlockHeight - BLOCKHASH_VALIDITY_BLOCKS : 0n;
+        if (impliedHeight > height) height = impliedHeight;
+      }
       const prev = state.blockhash;
       if (prev && contextSlot !== null && prev.contextSlot !== null && contextSlot < prev.contextSlot) {
-        stats.blockhashRegressionsIgnored += 1; // a lagging endpoint never rolls the cache back
+        // A lagging endpoint never rolls the cache back, and nothing that came with its answer is kept: the height read in
+        // the same refresh is dropped with it. The cached pair stays bounded by `maxBlockhashAgeMs` until a current answer.
+        stats.blockhashRegressionsIgnored += 1;
         return { ok: true, ignored: true };
       }
+
+      // Commit: synchronous from here, so readers see the old state or the new one, never a mix.
+      heightInline = inlineNow;
+      if (height !== null && (state.currentBlockHeight === null || height > state.currentBlockHeight)) state.currentBlockHeight = height;
       state.blockhash = Object.freeze({ blockhash: latest.blockhash, lastValidBlockHeight, contextSlot, fetchedAtMs: nowFn() });
       if (contextSlot !== null && (state.lastKnownSlot === null || contextSlot > state.lastKnownSlot)) state.lastKnownSlot = contextSlot;
       stats.blockhashRefreshes += 1;

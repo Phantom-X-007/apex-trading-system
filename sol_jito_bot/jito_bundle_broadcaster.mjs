@@ -42,10 +42,13 @@ import fs from "node:fs";
 import path from "node:path";
 
 import {
+  DRIFT_DSOL_MINT,
   DRIFT_PROGRAM_ID,
   LiveArmViolationError,
   REPO_ROOT,
+  bytesTouchDrift,
   errText,
+  findBlockedProtocolPath,
   isBlockedProtocol,
   redactUrl,
 } from "./sol_rpc_safety.mjs";
@@ -56,6 +59,7 @@ import {
   SolanaSignerError,
   base58Encode,
   buildSignedV0Transaction,
+  getAssociatedTokenAddress,
   isValidPubkey,
 } from "./sol_live_tx_signer.mjs";
 import { assertJitoBackrunBundle } from "./jito_bundle_order_guard.mjs";
@@ -987,6 +991,46 @@ export async function simulateSignedTransaction({
 }
 
 // -----------------------------------------------------------------------------
+// Hard Line 5 gate over the built plan, before anything is signed
+// -----------------------------------------------------------------------------
+
+/** The fee payer's own dSOL token accounts (SPL Token and Token-2022 ATAs): holding dSOL needs one of them. */
+export function driftStakedSolAccountsOf(payer) {
+  return [SPL_TOKEN_PROGRAM_ID, SPL_TOKEN_2022_PROGRAM_ID].map((tokenProgram) =>
+    getAssociatedTokenAddress({ owner: payer, mint: DRIFT_DSOL_MINT, tokenProgram }),
+  );
+}
+
+/**
+ * Where a built plan touches Drift or Drift's staked SOL, or null when it is clean. Runs on the composed instructions
+ * before they are signed, so it sees what the string checks on program ids and account keys cannot:
+ *   - the dSOL mint (or the Drift program id) as raw bytes inside instruction data;
+ *   - either key in any program id, account, lookup table key / entry or label (same rule as `isBlockedProtocol`);
+ *   - the payer's own dSOL token account, which a swap into dSOL writes without ever naming the mint.
+ */
+export function findDriftInLivePlan({ payer = null, instructions = [], addressLookupTables = [], labels = [], dsolAccounts = null } = {}) {
+  const named = findBlockedProtocolPath({ labels, instructions, addressLookupTables });
+  if (named !== null) return named;
+  const own = dsolAccounts ?? (payer ? driftStakedSolAccountsOf(payer) : []);
+  if (!own.length) return null;
+  for (const [i, ix] of (Array.isArray(instructions) ? instructions : []).entries()) {
+    const keys = Array.isArray(ix?.keys) ? ix.keys : Array.isArray(ix?.accounts) ? ix.accounts : [];
+    for (const [j, k] of keys.entries()) if (own.includes(k?.pubkey)) return `instructions[${i}].keys[${j}] (payer's dSOL token account)`;
+  }
+  for (const [i, t] of (Array.isArray(addressLookupTables) ? addressLookupTables : []).entries()) {
+    for (const [j, a] of (Array.isArray(t?.addresses) ? t.addresses : []).entries()) {
+      if (own.includes(a)) return `addressLookupTables[${i}].addresses[${j}] (payer's dSOL token account)`;
+    }
+  }
+  return null;
+}
+
+/** A pre-state or simulated account that is Drift-owned, or whose data holds the Drift program id / dSOL mint bytes. */
+function snapshotTouchesDrift(snapshot) {
+  return Boolean(snapshot) && (isBlockedProtocol(snapshot.owner) || bytesTouchDrift(snapshot.data));
+}
+
+// -----------------------------------------------------------------------------
 // The live bundle executor
 // -----------------------------------------------------------------------------
 
@@ -1001,9 +1045,11 @@ export function makeIntentKey(...parts) {
 
 /**
  * The live pipeline. `submit()` runs, in order: halts (reduce-only exits pass) -> journal lookup first (I3) -> pending
- * cap -> on-chain-failure latch -> fresh gas >= floor + spend -> fresh blockhash with margin -> build + Drift guard +
- * atomic layout + sign -> journal re-check -> pre-state -> simulate (sigVerify) -> caller guard -> halts + expiry
- * re-check -> durable SIGNED_PRE_SEND -> sendBundle -> SENT / SEND_REJECTED / SEND_UNKNOWN. Nothing is retried here.
+ * cap -> on-chain-failure latch -> fresh gas >= floor + spend -> fresh blockhash with margin -> build -> Hard Line 5
+ * plan gate (`findDriftInLivePlan`: Drift / dSOL in keys, lookup tables, labels, instruction data, the payer's dSOL
+ * token account) -> signer Drift guard + atomic layout + sign -> journal re-check -> pre-state -> simulate (sigVerify)
+ * -> Drift / dSOL in any read account -> caller guard -> halts + expiry re-check -> durable SIGNED_PRE_SEND ->
+ * sendBundle -> SENT / SEND_REJECTED / SEND_UNKNOWN. Nothing is retried here.
  */
 export function createLiveBundleExecutor({
   armed,
@@ -1055,6 +1101,7 @@ export function createLiveBundleExecutor({
     return row;
   };
   const chooseTip = () => (typeof pickTipAccount === "function" ? pickTipAccount(verifiedTips) : verifiedTips[crypto.randomInt(verifiedTips.length)]);
+  const payerDsolAccounts = driftStakedSolAccountsOf(signer.publicKey); // derived once: the signer never changes
 
   async function freshBlockhash() {
     let bh = blockhashSource.getBlockhash();
@@ -1128,6 +1175,16 @@ export function createLiveBundleExecutor({
     let signed;
     try {
       plan = await buildInstructions({ payer: signer.publicKey, recentBlockhash: bh.blockhash, tipAccount: chooseTip() });
+      const planLabels = [...labels, ...(plan.labels ?? [])];
+      // Hard Line 5, before the key is used: nothing naming Drift or dSOL (text, raw bytes, or the payer's dSOL account)
+      // is handed to the signer.
+      const driftAt = findDriftInLivePlan({
+        instructions: plan.instructions,
+        addressLookupTables: plan.addressLookupTables ?? [],
+        labels: planLabels,
+        dsolAccounts: payerDsolAccounts,
+      });
+      if (driftAt !== null) throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL (Hard Line 5) found in ${driftAt}`);
       signed = buildSignedV0Transaction({
         signer,
         instructions: plan.instructions,
@@ -1135,12 +1192,15 @@ export function createLiveBundleExecutor({
         addressLookupTables: plan.addressLookupTables ?? [],
         layout,
         expectedTip: plan.expectedTip ?? null,
-        labels: [...labels, ...(plan.labels ?? [])],
+        labels: planLabels,
         maxPriorityFeeLamports: plan.maxPriorityFeeLamports,
       });
     } catch (err) {
       const code = err instanceof SolanaSignerError ? err.code : err?.code ?? "BUILD_FAILED";
       return refuse("build", code, { detail: errText(err, 160) });
+    }
+    if (bytesTouchDrift(Buffer.from(signed.base64, "base64"))) {
+      return refuse("build", "BLOCKED_PROTOCOL_DRIFT", { detail: "Drift / dSOL key bytes in the serialized transaction", txSignature: signed.txSignature });
     }
     if (journal.get(signed.txSignature)) return refuse("journal", "ALREADY_JOURNALED");
 
@@ -1155,6 +1215,7 @@ export function createLiveBundleExecutor({
       const code = err instanceof LiveExecutionRefusal ? err.code : "PRESTATE_READ_FAILED";
       return refuse("prestate", code, { detail: errText(err, 160) });
     }
+    if (pre.some(snapshotTouchesDrift)) return refuse("prestate", "BLOCKED_PROTOCOL_DRIFT", { txSignature: signed.txSignature });
     const sim = await simulateSignedTransaction({
       rpc,
       signed,
@@ -1166,6 +1227,7 @@ export function createLiveBundleExecutor({
       requireContextSlot,
     });
     if (!sim.ok) return refuse("simulate", sim.reason, { detail: sim.detail ?? null, txSignature: signed.txSignature });
+    if (sim.accounts.some(snapshotTouchesDrift)) return refuse("simulate", "BLOCKED_PROTOCOL_DRIFT", { txSignature: signed.txSignature });
     let verdict;
     try {
       verdict = guard({ addresses, pre, post: sim.accounts, signed, plan, sim, preStateSlot, simSlot: sim.simSlot ?? null });

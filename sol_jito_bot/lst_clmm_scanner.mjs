@@ -36,7 +36,10 @@ import {
   errText,
   formatLamportsAsSol,
   formatUsdMicros,
+  DRIFT_DSOL_MINT,
+  findBlockedProtocolPath,
   isBlockedProtocol,
+  isDriftStakedSol,
   maxBigInt,
   mulDivDown,
   mulDivUp,
@@ -82,21 +85,18 @@ export const SUPPORTED_LSTS = Object.freeze({
   }),
   dSOL: Object.freeze({
     symbol: "dSOL",
-    mint: "Dso1bDeDjCQxTrWHqUUi63oBvV7Mdm6WaobLbQ7gnPQ",
+    mint: DRIFT_DSOL_MINT,
     decimals: 9,
   }),
 });
 
 /**
  * Hard Line 5: Drift's staked SOL (dSOL) is a Drift product even though a Sanctum SPL pool issues it. Its metadata stays in
- * `SUPPORTED_LSTS` so the read-only catalog can recognise the mint, but it is never tradable: `evaluateLstClmmArb` refuses it
- * (`BLOCKED_PROTOCOL_DRIFT`) by canonical symbol (trimmed, case-insensitive) and by mint, in every identity field.
+ * `SUPPORTED_LSTS` so the read-only catalog can recognise the mint, but it is never tradable. The rule itself lives in
+ * `sol_rpc_safety.mjs` (`isBlockedProtocol`, `isDriftStakedSol`, `findBlockedProtocolPath`) so the signer, the executor and
+ * every scanner share one copy; `evaluateLstClmmArb` walks the whole candidate with it, the `execution` block included.
  */
-export const DRIFT_DSOL_MINT = SUPPORTED_LSTS.dSOL.mint;
-export function isDriftStakedSol(symbolOrMint) {
-  const s = String(symbolOrMint ?? "").trim();
-  return s.toLowerCase() === "dsol" || s === DRIFT_DSOL_MINT;
-}
+export { DRIFT_DSOL_MINT, isDriftStakedSol };
 
 export const VERIFIED_CLMM_VENUES = Object.freeze({
   orca_whirlpool: Object.freeze({
@@ -222,14 +222,16 @@ export function evaluateLstClmmArb(opportunity, jitoConfig = {}) {
     }
   }
 
-  // 1b. Hard Line 5: Drift's dSOL is refused by canonical symbol and by mint, whichever identity field names it.
-  for (const field of ["lstSymbol", "lstMint", "mint", "inputMint", "outputMint"]) {
-    if (isDriftStakedSol(opportunity?.[field])) {
-      return reject("BLOCKED_PROTOCOL_DRIFT", `Rejected fail-closed: Drift's dSOL (Hard Line 5) named in ${field}`, {
-        blocked: true,
-        blockedField: field,
-      });
-    }
+  // 1b. Hard Line 5: Drift and Drift's dSOL are refused wherever the candidate names them: any field (symbol, mint as
+  //     text or raw bytes), and anywhere inside a supplied `execution` block (program ids, accounts, lookup tables,
+  //     instruction data). A candidate labelled JitoSOL whose instructions swap dSOL is a dSOL candidate.
+  const namedField = ["lstSymbol", "lstMint", "mint", "inputMint", "outputMint"].find((f) => isBlockedProtocol(opportunity?.[f]));
+  const blockedPath = namedField ?? findBlockedProtocolPath(opportunity);
+  if (blockedPath != null) {
+    return reject("BLOCKED_PROTOCOL_DRIFT", `Rejected fail-closed: Drift / Drift's dSOL (Hard Line 5) found in ${blockedPath}`, {
+      blocked: true,
+      blockedField: blockedPath,
+    });
   }
 
   // 2. Strict allowlist verification for LST, CLMM venue, flash provider, and Sanctum venue
