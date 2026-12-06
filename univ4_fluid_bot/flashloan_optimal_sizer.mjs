@@ -7,7 +7,8 @@ const I128_MIN = -(1n << 127n);
 const I128_MAX = (1n << 127n) - 1n;
 const Q96_SHIFT = 96n;
 const Q96_MASK = (1n << Q96_SHIFT) - 1n;
-const DEFAULT_LOTS = 4096n;
+const SCAN_WIDTH = 8n; // golden-section stops at <= 8 lattice points, then scans them exactly
+const NO_QUOTE = -(1n << 256n); // below any real profit: a size the route cannot fill
 const GOLDEN_NUM = 618_033_988_749n;
 const GOLDEN_DEN = 1_000_000_000_000n;
 const MAX_SPLIT_VENUES = 16;
@@ -68,11 +69,12 @@ export function computeProfitShareBidWei(netProfitWei, maxPriorityCapWei, bidSha
 }
 
 /**
- * Maximize rounded net profit over the borrow lattice, including its capacity endpoint.
+ * Maximize rounded net profit over the borrow lattice (multiples of lotSize, default one
+ * token unit, plus the capacity endpoint), independent of how large the source's capacity is.
  * quote(amount) must be nondecreasing, return raw repayment-token units, and return null
- * above the route's full-fill limit. Large domains default to 4096 lots.
- * Ternary probes seed the incumbent. The interval proof handles rounding plateaus
- * and local extrema that would make ordinary discrete ternary search unsafe.
+ * above the route's full-fill limit; the search is capped at the last quotable size.
+ * Geometric seeds (powers of two) bracket the peak, golden-section refines it on the exact
+ * quote down to SCAN_WIDTH lattice points, which are then scanned exactly.
  */
 export function sizeFlashloan({
   sources, quote, maxBorrow, lotSize = null, gasUnits, baseFeePerGasWei, l1DataFeeWei,
@@ -118,53 +120,70 @@ export function sizeFlashloan({
       cap = lo;
     }
     if (cap === 0n) continue;
-    const step = lotSize === null ? ceilDiv(cap, DEFAULT_LOTS) : uint(lotSize, "lotSize", 1n);
+    const step = lotSize === null ? 1n : uint(lotSize, "lotSize", 1n);
     const last = ceilDiv(cap, step);
-    if (last > DEFAULT_LOTS) throw new RangeError("lotSize exceeds the maximum number of borrow lots");
     const amountAt = (i) => min(i * step, cap);
     const repayment = (amount) => amount + (source.kind === "AAVE"
       ? (amount * source.feeBps + BPS / 2n) / BPS : ceilDiv(amount * source.feeBps, BPS));
     const toWei = (profit) => profit >= 0n
       ? profit * numerator / denominator
       : -ceilDiv(-profit * numerator, denominator);
+    // Gas is one constant per source, so the raw repayment-token profit orders lattice points
+    // exactly as net wei does (toWei is monotone) at full token-unit resolution.
     let bestAmount = 0n;
-    let bestNet = 0n;
-    let bestGross = 0n;
+    let bestProfit = NO_QUOTE;
     function probe(i) {
       const amount = amountAt(i);
       const out = receive(amount);
-      if (out === null) return -gasCostWei - 1n;
-      const gross = toWei(out - repayment(amount));
-      const net = gross - gasCostWei;
-      if (net > bestNet || (net === bestNet && net > 0n && amount < bestAmount)) {
+      if (out === null) return NO_QUOTE;
+      const profit = out - repayment(amount);
+      if (profit > bestProfit || (profit === bestProfit && amount < bestAmount)) {
         bestAmount = amount;
-        bestNet = net;
-        bestGross = gross;
+        bestProfit = profit;
       }
-      return net;
+      return profit;
     }
-    let lo = 1n;
-    let hi = last;
-    while (hi - lo > 6n) {
-      const third = (hi - lo) / 3n;
-      if (probe(lo + third) < probe(hi - third)) lo += third;
-      else hi -= third;
+    // Golden-section on lattice indices [a, b]; goldenStep(w) > w / 2 keeps c < e, and for
+    // w > SCAN_WIDTH the reused interior point stays strictly inside the shrunk interval.
+    function refine(a, b) {
+      if (b - a > SCAN_WIDTH) {
+        let c = b - goldenStep(b - a);
+        let e = a + goldenStep(b - a);
+        let fc = probe(c);
+        let fe = probe(e);
+        while (b - a > SCAN_WIDTH) {
+          if (fc >= fe) {
+            b = e; e = c; fe = fc;
+            c = b - goldenStep(b - a);
+            if (c <= a || c >= e) c = (a + e) >> 1n;
+            fc = probe(c);
+          } else {
+            a = c; c = e; fc = fe;
+            e = a + goldenStep(b - a);
+            if (e <= c || e >= b) e = (c + b) >> 1n;
+            fe = probe(e);
+          }
+        }
+      }
+      for (let i = a; i <= b; i++) probe(i);
     }
-    for (let i = lo; i <= hi; i++) probe(i);
-
-    const intervals = [[1n, last]];
-    while (intervals.length) {
-      const [left, right] = intervals.pop();
-      const rightOut = receive(amountAt(right));
-      if (rightOut === null) continue;
-      const upperNet = toWei(rightOut - repayment(amountAt(left))) - gasCostWei;
-      if (upperNet < bestNet || (upperNet === bestNet && (bestNet === 0n || amountAt(left) >= bestAmount))) continue;
-      const mid = (left + right) / 2n;
-      probe(mid);
-      if (mid < right) intervals.push([mid + 1n, right]);
-      if (left < mid) intervals.push([left, mid - 1n]);
+    // Geometric seeds 1, 2, 4, ... plus the capacity endpoint bracket the peak at any
+    // capacity: for a concave profit the optimum lies between the best seed's neighbours.
+    const seeds = [];
+    for (let i = 1n; i < last; i <<= 1n) seeds.push(i);
+    seeds.push(last);
+    const vals = seeds.map(probe);
+    const peaks = seeds.map((_, k) => k).filter((k) => vals[k] > NO_QUOTE
+      && (k === 0 || vals[k] >= vals[k - 1]) && (k + 1 === seeds.length || vals[k] >= vals[k + 1]))
+      .sort((x, y) => vals[y] > vals[x] ? 1 : vals[y] < vals[x] ? -1 : x - y);
+    // Refine the best local peak, and a runner-up within 5% (non-concave multi-tick curves).
+    for (const k of peaks.slice(0, 2)) {
+      if (k !== peaks[0] && vals[k] * 20n < vals[peaks[0]] * 19n) continue;
+      refine(seeds[k > 0 ? k - 1 : 0], seeds[k + 1 < seeds.length ? k + 1 : k]);
     }
-    if (bestAmount > 0n && (!winner || bestNet > winner.netProfitWei)) {
+    const bestGross = bestProfit === NO_QUOTE ? 0n : toWei(bestProfit);
+    const bestNet = bestGross - gasCostWei;
+    if (bestAmount > 0n && bestNet > 0n && (!winner || bestNet > winner.netProfitWei)) {
       const priorityBidWei = computeProfitShareBidWei(bestNet, bidCap, bidShareBps);
       winner = {
         source, borrowAmount: bestAmount, lotSize: step, flashFee: repayment(bestAmount) - bestAmount,
