@@ -116,8 +116,9 @@ npm run watch:keepers
   admitted that way, a later honest head leads the anchor (see review r6 below for how that no longer wedges). The
   armed boundary below still holds the signer to the plan's block.
 - **The anchor never refuses alone (review r6):** the anchor's own history is not trusted over fresh evidence. A head
-  the anchor calls future is admitted when a second chain-verified host (distinct hostname: two keys on one provider
-  are one witness) agrees on its time within 30 s, neither future by its own `Date`, or when its own response `Date`
+  the anchor calls future is admitted when a second chain-verified host (distinct provider, see "Provider identity"
+  below) agrees on its time within 30 s, neither future by its own `Date`, and this PC's wall clock agrees (review r7:
+  two endpoints glitching to one fork never outvote the anchor and the wall clock), or when its own response `Date`
   says it is current AND this PC's wall clock agrees; a head the anchor calls stale is admitted when its own `Date`
   says it is current and the wall clock agrees. Either way the anchor is RESET to that head once it is attested. On a
   warm scan the other hosts are asked only when the anchor objects (one extra round trip, that path only). A lone host
@@ -128,6 +129,13 @@ npm run watch:keepers
   **Residual:** a lone fork whose own `Date` and this PC's wall clock are both as far off as its head is admitted at
   the scan (on one host it is indistinguishable from a VM pause of that length); its plans still meet the armed
   boundary (`SCAN_SIGNER_HEAD_AHEAD` when its block number is past the signer head + 1).
+- **No fork poisons the floor (review r7):** a head the wall clock calls future while the anchor's raw verdict also
+  did is never attested (no floor raise, no anchor reset), and with several URLs a head the wall clock puts in the
+  future is never chosen over another host whose own current `Date` the wall clock agrees with (cold start included).
+  A floor still poisoned (the round-4 residual above: a lone `Date`-less host at cold start) refuses every honest head
+  `HEAD_REGRESSED`; while every clock calls that head current this is reported like an anchor-only refusal
+  (`anchorBlocked` reason `HEAD_REGRESSED`, `healthy: false`, `HEAD_ANCHOR_BLOCKED`, frozen `heartbeat_ms`), so the
+  supervisor's deadman restart clears it instead of a silent wedge.
 - **Armed boundary: ONE rule for every plan (review r5):** every plan forwarded to the signer (keeper, cascade, backrun,
   multi-hop) carries its chain id and the block it was priced at (`pricedAtBlock`, a BigInt: the keeper scan's head,
   or the cascade / backrun source snapshot's own block, `src.pricedAtBlock` / a candidate's `pricedAtBlock`), and is
@@ -147,7 +155,13 @@ npm run watch:keepers
   transaction on the live tip, so the signer head is never one provider's word. Review r6: every armed chain this
   runner scans needs its SCAN list (`KEEPER_ETH_RPC_URLS` for chain 1, `KEEPER_BASE_RPC_URLS` for 8453) on two
   distinct hosts as well (`ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS`), so a head the anchor doubts can be corroborated;
-  an armed chain with no scan list has no scan plane. **Residual:** one load-balanced URL per
+  an armed chain with no scan list has no scan plane. **Provider identity (review r7):** hosts are compared by
+  registrable domain (eTLD+1 with a small built-in multi-label suffix list: `co.uk`, `com.au`, `co.jp`, ...; no
+  network), so `a.base.quiknode.pro` + `b.base.quiknode.pro` or `eth-mainnet.g.alchemy.com` +
+  `eth-us-east.g.alchemy.com` are ONE provider; IP literals and RFC 2606 / 6761 fixture names (`.invalid`, `.test`,
+  `.example`, `localhost`) keep their full hostname. **Residual:** two registrable domains served by one provider (a
+  cross-domain CNAME, a shared load balancer, a white-label reseller) still count as two; nothing offline sees that.
+  **Residual:** one load-balanced URL per
   provider can still answer the head read from one replica and the signer's simulation from another; the highest head
   across providers bounds it.
 - **PegKeeper cooldown:** a pool whose `last_change` or `action_delay` cannot be read is skipped

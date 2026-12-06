@@ -1146,7 +1146,7 @@ function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError =
  *   FUTURE_HEAD_ANCHOR; one its own current `Date` (wall clock agreeing) vouches for is not STALE_HEAD; the client
  *   resets the anchor to that head once attested (`headEvidence.anchorFutureOverride` / `anchorStaleOverride`). A
  *   head refused by the anchor alone is reported (`anchorBlocked`: reason, lead / age, `sinceMs`) so the caller can
- *   surface it.
+ *   surface it; so is a HEAD_REGRESSED head every clock calls current (review r7: a poisoned floor is never silent).
  *   - STALE_HEAD_HTTP_DATE / FUTURE_HEAD_HTTP_DATE: older than `maxHeadAgeS`, or more than `FUTURE_SKEW_S` ahead,
  *     against the `Date` header of the response that carried the head (per response; absent -> nothing).
  *   - STALE_BLOCK_TELEMETRY / FUTURE_BLOCK_TIMESTAMP: older than `maxHeadAgeS`, or more than `FUTURE_SKEW_S` ahead, on
@@ -1218,10 +1218,15 @@ export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS 
   // head read by a caller that does not check `staleReason` (e.g. Sky auction discovery) never moves the evidence: a
   // stale head would set the anchor low (fresh heads would then look "future"), a future one would set floor and
   // anchor high (honest heads would then look regressed / stale).
-  if (httpDateFuture || anchorFuture || (staleReason !== null && staleReason !== "FUTURE_BLOCK_TIMESTAMP")) scan.withholdEvidence?.();
+  // Review r7 P1-2a: a head the wall clock refuses as future while the anchor's RAW verdict also called it future (an
+  // override, e.g. corroborating hosts, cleared only the anchor's verdict) is two clocks against it: never evidence,
+  // never attested, never an anchor reset (a one-cycle glitch of two endpoints to a forked head would otherwise poison
+  // the chain's floor and anchor for the life of the process).
+  const wallAndAnchorFuture = staleReason === "FUTURE_BLOCK_TIMESTAMP" && anchorFutureRaw;
+  if (httpDateFuture || anchorFuture || wallAndAnchorFuture || (staleReason !== null && staleReason !== "FUTURE_BLOCK_TIMESTAMP")) scan.withholdEvidence?.();
   // only the WALL clock says "future" (Date and anchor do not): this PC's clock may be slow, so the head may still
   // become evidence through one attestation-only batch
-  if (staleReason === "FUTURE_BLOCK_TIMESTAMP" && typeof scan.attestHead === "function" && !scan.attested) {
+  if (staleReason === "FUTURE_BLOCK_TIMESTAMP" && !wallAndAnchorFuture && typeof scan.attestHead === "function" && !scan.attested) {
     // one batch, on a scan that is refused anyway: its failure only feeds routing (onReadError)
     await scan.attestHead().catch(() => {});
   }
@@ -1230,7 +1235,10 @@ export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS 
   // with since when, so a caller can surface it (keeper_runner: headEvidence.anchorBlocked, unhealthy status) and an
   // anchor wedge is never silent.
   const httpDateReason = httpDateAgeS !== null && (httpDateAgeS > maxAge || httpDateFuture);
-  const anchorOnly = (staleReason === "STALE_HEAD" || staleReason === "FUTURE_HEAD_ANCHOR") && !httpDateReason && clockReason === null;
+  // Review r7 P1-2b: HEAD_REGRESSED with every clock agreeing the head is current is the same kind of wedge (a floor
+  // poisoned by a future head refuses every honest head for the life of the process): surfaced the same way, so the
+  // status goes unhealthy, heartbeat_ms freezes and the supervisor's deadman restart clears the in-memory evidence.
+  const anchorOnly = (staleReason === "STALE_HEAD" || staleReason === "FUTURE_HEAD_ANCHOR" || staleReason === "HEAD_REGRESSED") && !httpDateReason && clockReason === null;
   const verdict = anchorOnly ? { reason: staleReason, leadS: anchorLeadS, ageS: anchorAgeS } : null;
   const kept = typeof scan.reportAnchorVerdict === "function" ? scan.reportAnchorVerdict(verdict) : undefined;
   const anchorBlocked = verdict ? (kept && typeof kept === "object" ? kept : { ...verdict, sinceMs: null, lastMs: null }) : null;
@@ -1273,6 +1281,55 @@ const FAILOVER_HEALTH = new Map();
 /** The routing-memory key of a client: its chain id and its URL list. */
 export function failoverHealthKey(expectedChainId, urls) {
   return `chain:${expectedChainId == null ? "unbound" : BigInt(expectedChainId).toString()}\n${urls.join("\n")}`;
+}
+
+/**
+ * Multi-label public suffixes under which the registrable domain is THREE labels (built in: no network, no PSL
+ * download). Any other host's registrable domain is its last two labels. A suffix missing here only merges more
+ * hosts into one provider (fewer witnesses: fail-closed), never splits one provider into two.
+ */
+const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
+  "co.uk", "org.uk", "ac.uk", "gov.uk", "ltd.uk", "plc.uk", "me.uk", "net.uk",
+  "com.au", "net.au", "org.au", "edu.au", "gov.au", "id.au", "asn.au",
+  "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "ad.jp", "ed.jp", "gr.jp", "lg.jp",
+  "co.nz", "net.nz", "org.nz", "ac.nz", "govt.nz",
+  "co.kr", "or.kr", "ne.kr", "re.kr", "ac.kr", "go.kr",
+  "co.in", "net.in", "org.in", "firm.in", "gen.in", "ind.in", "ac.in",
+  "com.br", "net.br", "org.br", "com.cn", "net.cn", "org.cn", "com.hk", "net.hk", "org.hk",
+  "com.sg", "net.sg", "org.sg", "edu.sg", "com.tw", "net.tw", "org.tw", "co.za", "org.za", "net.za",
+  "com.mx", "com.ar", "com.tr", "net.tr", "org.tr", "co.id", "or.id", "web.id", "com.my", "net.my",
+  "co.il", "org.il", "com.ua", "co.th", "in.th", "com.vn", "com.ph", "com.pk", "com.ng", "co.ke",
+  "com.eg", "com.sa", "com.co", "com.pe", "com.ec", "co.ve", "com.uy", "com.py", "com.bo", "co.cr",
+]);
+
+/** RFC 2606 / RFC 6761 names: never a real provider (offline fixtures), so each full hostname stays its own witness. */
+const RESERVED_TLDS = new Set(["invalid", "test", "example", "localhost", "local"]);
+const RESERVED_SECOND_LEVEL = new Set(["example.com", "example.net", "example.org"]);
+
+/**
+ * Provider identity of an RPC URL (PR #731 review r7 P1-1): the registrable domain (eTLD+1, with the small built-in
+ * multi-label suffix list above), lower-cased, so two subdomains of ONE provider (a.base.quiknode.pro and
+ * b.base.quiknode.pro; eth-mainnet.g.alchemy.com and eth-us-east.g.alchemy.com; rpc.ankr.com and premium.ankr.com) are
+ * one witness. An IP literal is its own identity; an RFC 2606 / 6761 reserved name (`.invalid`, `.test`, `.example`,
+ * `localhost`, example.com/net/org) keeps its full hostname. null for an unparseable URL.
+ * Offline residual: two registrable domains served by ONE provider (a cross-domain CNAME, a shared load balancer, a
+ * white-label reseller) still count as two witnesses; nothing offline can see that.
+ */
+export function rpcProviderKey(url) {
+  let host;
+  try {
+    host = new URL(String(url)).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  host = host.replace(/\.+$/, "");
+  if (!host) return null;
+  if (host.startsWith("[") || /^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return host; // IPv6 / IPv4 literal
+  const labels = host.split(".");
+  if (labels.length <= 2) return host;
+  if (RESERVED_TLDS.has(labels.at(-1)) || RESERVED_SECOND_LEVEL.has(labels.slice(-2).join("."))) return host;
+  const take = MULTI_LABEL_PUBLIC_SUFFIXES.has(labels.slice(-2).join(".")) ? 3 : 2;
+  return labels.slice(-take).join(".");
 }
 
 /** A verified endpoint this many blocks behind the freshest verified head is still preferred by configured order. */
@@ -1418,14 +1475,8 @@ export function makeFailoverEvmRpc(
   }
   const full = list.map((u) => clientFactory(u, opts));
   const multi = list.length > 1;
-  // one witness per provider host (lower-cased hostname; an unparseable URL is its own witness)
-  const hostOf = list.map((u) => {
-    try {
-      return new URL(u).hostname.toLowerCase();
-    } catch {
-      return u.toLowerCase();
-    }
-  });
+  // one witness per provider (registrable domain: rpcProviderKey; an unparseable URL is its own witness)
+  const hostOf = list.map((u) => rpcProviderKey(u) ?? u.toLowerCase());
   // opening a scan gives each endpoint one attempt (a single endpoint keeps its own retry policy)
   const fast = multi ? list.map((u) => clientFactory(u, { ...opts, retries: 0 })) : full;
   const redactedOf = (idx) => full[idx].redacted ?? redactUrl(list[idx]);
@@ -1597,9 +1648,10 @@ export function makeFailoverEvmRpc(
     const wallS = Number(now()) / 1000;
     const wallAgrees = (v) => Number.isFinite(wallS) && tsOf(v) - wallS <= FUTURE_SKEW_S && wallS - tsOf(v) <= maxAge;
     const dateVouches = (v) => dateCurrent(v) && wallAgrees(v);
-    // another chain-verified host (distinct hostname: one provider is one witness) agrees on the head's time, and
-    // neither head is future by its own Date
-    const corroborated = (v) => !dateFuture(v) && verified.some((w) => hostOf[w.idx] !== hostOf[v.idx] && !dateFuture(w) && Math.abs(tsOf(w) - tsOf(v)) <= maxAge);
+    // another chain-verified host (distinct provider: one registrable domain is one witness) agrees on the head's
+    // time, neither head is future by its own Date, and this PC's wall clock does not contradict it either (review
+    // r7 P1-2a: two endpoints glitching to one future / forked head must not outvote the anchor AND the wall clock)
+    const corroborated = (v) => !dateFuture(v) && wallAgrees(v) && verified.some((w) => hostOf[w.idx] !== hostOf[v.idx] && !dateFuture(w) && Math.abs(tsOf(w) - tsOf(v)) <= maxAge);
     /** Why the anchor's "future" verdict on `v` does not stand ("HTTP_DATE" | "HOSTS"), else null. */
     const futureOverride = (v) => (dateVouches(v) ? "HTTP_DATE" : corroborated(v) ? "HOSTS" : null);
     const anchorFutureOf = (v) => (leadOf(v) ?? -Infinity) > futureLead && futureOverride(v) === null;
@@ -1607,7 +1659,11 @@ export function makeFailoverEvmRpc(
     // fork or a lying endpoint) is never preferred over a verified head neither puts there. This PC's wall clock does
     // not demote a head: a slow PC clock makes every fresh head look "future" and a stale one look valid, which a
     // wall-clock preference would invert.
-    const futureDated = (v) => dateFuture(v) || anchorFutureOf(v);
+    // Review r7 P1-2a: the wall clock demotes a head it puts in the future only while ANOTHER verified head's own
+    // current Date agrees with the wall clock (two independent clocks against one head; covers a cold start, where
+    // there is no anchor yet, e.g. a Date-less backup serving a forked +24 h head next to an honest host).
+    const wallFutureVouched = (v) => Number.isFinite(wallS) && tsOf(v) - wallS > FUTURE_SKEW_S && verified.some((w) => w.idx !== v.idx && dateVouches(w));
+    const futureDated = (v) => dateFuture(v) || anchorFutureOf(v) || wallFutureVouched(v);
     const dated = verified.filter((v) => !futureDated(v));
     const eligible = dated.length ? dated : verified;
     let freshest = eligible[0].block.number;

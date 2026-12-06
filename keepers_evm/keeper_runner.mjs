@@ -46,6 +46,7 @@ import {
   openScan,
   parseDecimalToBigInt,
   redactUrl,
+  rpcProviderKey,
 } from "./evm_rpc.mjs";
 import { scanPegKeepersV2 } from "./pegkeeper_v2.mjs";
 import { SKY_DISCOVERY_MAX_AUCTIONS, discoverSkyAuctions, encodeSkyPokeBark, scanSkyBarkRedo } from "./sky_bark_redo.mjs";
@@ -3366,13 +3367,12 @@ export async function signerHeadGate({ plans = [], scanHeads = null, readHead })
  * stale-priced transaction on the live tip). Returns the problems (empty: none).
  */
 function distinctRpcHosts(urls) {
+  // review r7 P1-1: one provider per registrable domain (rpcProviderKey): two subdomains of one provider are one host
   const hosts = new Set();
   for (const u of Array.isArray(urls) ? urls : []) {
-    try {
-      hosts.add(new URL(String(u)).hostname.toLowerCase());
-    } catch {
-      // an unparseable URL counts for no host (the signer's own preflight and the scan client refuse it anyway)
-    }
+    // an unparseable URL counts for no host (the signer's own preflight and the scan client refuse it anyway)
+    const key = rpcProviderKey(u);
+    if (key) hosts.add(key);
   }
   return hosts;
 }
