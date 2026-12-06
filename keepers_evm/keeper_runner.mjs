@@ -793,12 +793,6 @@ async function skyCycleAuctions({ rpc, sky, events, now }) {
 }
 
 /**
- * EARN-2 / R-072 fix 3: a SIMULATED_READY bark the scanner found unsafe only after Spotter.poke(ilk) becomes one
- * Multicall3.aggregate3 tx [poke(configured Spotter), bark(plan's own calldata)] -- poke first. A poke target that is not
- * the configured Spotter drops the plan. The signer's call policy still decides: (Multicall3, aggregate3) must be an
- * owner KEEPER_ALLOWED_CALLS_JSON row, else the session refuses it (CALL_NOT_ALLOWLISTED). Other plans are unchanged.
- */
-/**
  * Return check of a poke+bark plan (Multicall3.aggregate3 [poke, bark]): exactly two results, both succeeded, the poke
  * returned nothing and the bark returned one word, a non-zero auction id (an address without code returns nothing).
  */
@@ -815,6 +809,12 @@ function pokeBarkReturn(ret) {
   return BigInt(res[1].returnData) > 0n ? null : "ZERO_AUCTION_ID";
 }
 
+/**
+ * EARN-2 / R-072 fix 3: a SIMULATED_READY bark the scanner found unsafe only after Spotter.poke(ilk) becomes one
+ * Multicall3.aggregate3 tx [poke(configured Spotter), bark(plan's own calldata)] -- poke first. A poke target that is not
+ * the configured Spotter drops the plan. The signer's call policy still decides: (Multicall3, aggregate3) must be an
+ * owner KEEPER_ALLOWED_CALLS_JSON row, else the session refuses it (CALL_NOT_ALLOWLISTED). Other plans are unchanged.
+ */
 export function applySkyPokeBark({ plans = [], keepers, spotterAddress, multicallAddress = MULTICALL3_ADDRESS }) {
   const spotter = isValidAddress(spotterAddress) ? spotterAddress.toLowerCase() : null;
   const needs = new Map();
