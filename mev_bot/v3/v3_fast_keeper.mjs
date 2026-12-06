@@ -30,6 +30,13 @@
  * Usage:
  *   node mev_bot/v3/v3_fast_keeper.mjs --once
  *   node mev_bot/v3/v3_fast_keeper.mjs                # WS newHeads (APEX_HYPEREVM_WS_URL), heartbeat poll fallback
+ *   node mev_bot/v3/v3_fast_keeper.mjs --liq-only     # HyperLend liquidations only (APEX_V3_LIQ_ONLY=1)
+ *
+ * W68 sub-second HyperLend lane (all opt-in): APEX_V3_LIQ_FAST_LANE=1 sends a liquidation netting >= APEX_V3_LIQ_BYPASS_FLOOR_USD
+ * (default $25) without waiting on the arbitrage stage (it claims the scan's one slot; the arb is SKIP_OUTRANKED);
+ * APEX_V3_MAX_SEND_ELAPSED_MS (50-5000, default 0 = off) refuses any send once the newHeads header is older than that
+ * (HyperEVM burns the priority fee of a reverted tx); APEX_V3_PREWARM_HF (default 1.08, 0 = off) pre-plans borrowers
+ * with 1.0 <= HF <= it off the scan path. Liquidation calls of all borrowers verify in ONE micro-batched round trip.
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -92,6 +99,19 @@ export function loadV3Config(env = process.env) {
   if (!points.length || points.length > 4) throw new Error("config APEX_V3_VERIFY_POINTS must list 1-4 fractions in (0, 1]");
   const floorRaw = String(env.APEX_V3_GAS_FLOOR_WEI ?? "").trim();
   if (floorRaw && !/^\d{1,30}$/.test(floorRaw)) throw new Error("config APEX_V3_GAS_FLOOR_WEI must be an integer wei amount");
+  // strict 0/1 switches (unset = off); any other value refuses without echoing it
+  const flag = (k) => {
+    const raw = env[k];
+    if (raw === undefined || raw === "" || raw === "0") return false;
+    if (raw === "1") return true;
+    throw new Error(`config ${k} must be 0 or 1`);
+  };
+  // 0 = off; otherwise a number in [lo, hi]
+  const offOr = (k, d, lo, hi) => {
+    const v = num(k, d, { min: 0, max: hi });
+    if (v !== 0 && v < lo) throw new Error(`config ${k} must be 0 (off) or a number in [${lo}, ${hi}]`);
+    return v;
+  };
   return {
     v3Armed: env.APEX_MEV_V3_LIVE_ARMED === "1",
     maxHeadServeMs: num("APEX_V3_MAX_HEAD_SERVE_MS", 2_000, { min: 200, max: 10_000 }),
@@ -118,7 +138,49 @@ export function loadV3Config(env = process.env) {
     extraTokens: parseExtraList(env.APEX_V3_EXTRA_TOKENS, "APEX_V3_EXTRA_TOKENS", (t, i, all) => !extraTokenProblem(t, TOKENS, all.slice(0, i))),
     extraPools: parseExtraList(env.APEX_V3_EXTRA_POOLS, "APEX_V3_EXTRA_POOLS", (p) =>
       /^[A-Za-z0-9_]{1,48}$/.test(p.label) && /^[a-z0-9_]{1,24}$/.test(p.dex) && isChecksumHexAddr(p.address)),
+    // W68 HyperLend sub-second fast lane (every switch off by default: the cross-stage ranking is unchanged)
+    liqOnly: flag("APEX_V3_LIQ_ONLY"),                      // a dedicated liquidation sniper: no arbitrage stage at all
+    liqOnlyMorpho: flag("APEX_V3_LIQ_ONLY_MORPHO"),         // liq-only keeps the Morpho stage only when this is 1 too
+    liqFastLane: flag("APEX_V3_LIQ_FAST_LANE"),             // a liquidation >= liqBypassFloorUsd sends without waiting on the arb
+    liqBypassFloorUsd: num("APEX_V3_LIQ_BYPASS_FLOOR_USD", 25, { min: 0.01, max: 1_000_000 }),
+    maxSendElapsedMs: offOr("APEX_V3_MAX_SEND_ELAPSED_MS", 0, 50, 5_000),   // 0: telemetry only
+    prewarmHf: offOr("APEX_V3_PREWARM_HF", 1.08, 1, 2),                     // 0: no pre-warmed liquidation templates
+    prewarmMax: num("APEX_V3_PREWARM_MAX", PREWARM_MAX_ENTRIES, { min: 1, max: PREWARM_MAX_ENTRIES }),
   };
+}
+
+/** The pre-warmed liquidation template cache: at most 64 borrowers, each template valid for at most PREWARM_MAX_AGE_MS. */
+export const PREWARM_MAX_ENTRIES = 64;
+export const PREWARM_MAX_AGE_MS = 60_000;
+const PREWARM_DEBT_TOLERANCE = 0.005;                    // a debt change above 0.5% (borrow / repay) invalidates the template
+const PREWARM_LT_TOLERANCE = 0.001;                      // a weighted liquidation-threshold change (collateral mix) invalidates it
+const WAD = 10n ** 18n;
+const CLOSE_FACTOR_HF = 95n * 10n ** 16n;                // the sealed planLiquidation's 100% close-factor tier (HF < 0.95)
+
+/**
+ * The position fingerprint of a HyperLend health row: debt in base units and 1/LT (collateralBase / (HF x debtBase)),
+ * which is constant while the collateral MIX is (a price move changes HF and collateral value, not 1/LT). null when the
+ * row cannot be fingerprinted (missing fields, zero debt): such a borrower is never served from the cache.
+ */
+export function positionFingerprint(row) {
+  try {
+    const debt = BigInt(row?.debtBase);
+    const col = BigInt(row?.collateralBase);
+    const hf = BigInt(row?.healthFactor);
+    if (debt <= 0n || col <= 0n || hf <= 0n) return null;
+    const ltInv = Number((col * WAD * 1_000_000n) / (hf * debt)) / 1e6;
+    if (!Number.isFinite(ltInv) || ltInv <= 0) return null;
+    return { debt, ltInv, closeTier: hf < CLOSE_FACTOR_HF ? "FULL" : "HALF" };
+  } catch {
+    return null;
+  }
+}
+
+/** True only when a cached fingerprint still describes the position (same close-factor tier, debt and collateral mix). */
+export function fingerprintMatches(cached, cur) {
+  if (!cached || !cur || cached.closeTier !== cur.closeTier) return false;
+  const dd = Number(cur.debt > cached.debt ? cur.debt - cached.debt : cached.debt - cur.debt) / Number(cached.debt);
+  return dd <= PREWARM_DEBT_TOLERANCE && Math.abs(cur.ltInv - cached.ltInv) / cached.ltInv <= PREWARM_LT_TOLERANCE;
 }
 
 /** A JSON array of owner-verified entries (no address is built in); one bad entry refuses the whole list. */
@@ -736,14 +798,25 @@ const jsonSafe = (v, space) => JSON.stringify(v, (k, x) => (typeof x === "bigint
  * scan.floorUsd only RAISES minProfitUsd (a liquidation must beat the best verified arb net) at every GATE read, never at
  * the sealed planBid's read (it reads maxPrioritySpendUsd, then minProfitUsd, synchronously: that pair gets the base, so
  * the floor can never cut a bid); planOff stops the sealed HyperLend stage after its health read.
- * minProfitUsd (APEX_V3_MIN_PROFIT_USD) replaces the base floor. */
+ * minProfitUsd (APEX_V3_MIN_PROFIT_USD) replaces the base floor.
+ * W68: a gate read is +Infinity (nothing passes it, no bid is touched) once another stage claimed the scan's slot
+ * (scan.claimedBy, the fast lane) or the scan is past its small-block send deadline (scan.pastDeadline()). */
 export function scopedConfig(base, scope, minProfitUsd = null) {
+  const barred = (s) => {
+    const sc = s?.scan;
+    if (!sc) return false;
+    if (sc.claimedBy != null && sc.claimedBy !== s.stage) return true;
+    return typeof sc.pastDeadline === "function" && sc.pastDeadline() === true;
+  };
   return new Proxy(base, {
     get(t, k, r) {
       const s = scope.getStore();
       const bidRead = s?.lastKey === "maxPrioritySpendUsd";
       if (s) s.lastKey = k;
-      if (k === "minProfitUsd") return Math.max(minProfitUsd ?? t.minProfitUsd, bidRead ? -Infinity : s?.scan?.floorUsd ?? -Infinity);
+      if (k === "minProfitUsd") {
+        if (!bidRead && barred(s)) return Infinity;
+        return Math.max(minProfitUsd ?? t.minProfitUsd, bidRead ? -Infinity : s?.scan?.floorUsd ?? -Infinity);
+      }
       if (k === "liqMaxBorrowers" && s?.planOff) return 0;
       return Reflect.get(t, k, r);
     },
@@ -836,6 +909,8 @@ export function createFastKeeper({
     morphoCachePath: morphoCachePath ?? path.join(stateDir, "morpho_positions_cache.json"),
   });
   const st = keeper.state;
+  const sealedChooseBest = keeper.chooseBest;           // replaced (tests, tooling): the per-borrower sealed path is kept
+  const prewarm = { cache: new Map(), busy: null, passes: 0, planned: 0, evicted: 0, hits: 0, misses: 0, lastError: null };
   const iface = new ethers.Interface(artifact.abi);
   const breaker = new FastBreaker(arbBreakerOptions(config, stateDir, now));
   assertSameBreakerPolicy(st.breaker, breaker);
@@ -1070,31 +1145,184 @@ export function createFastKeeper({
     return { pairSpreads, woofi, sizing, opportunity: view(priced), execution: notExecutedView(priced) };
   }
 
+  // ---- W68: the pre-warmed liquidation templates and the small-block send deadline ------------------------------
+  /** The pool-set / reserve-set / flash-lender epoch a template was planned under (any change: every template misses). */
+  const poolEpoch = () => `${(st.pools || []).map((p) => lc(p.address)).join(",")}|${(st.reserves || []).map(lc).join(",")}|${lc(config.morpho)}|${lc(st.exec?.address)}`;
+
+  /** A pre-warmed template's sealed plan calls for this target, or null (no entry, stale, or position/epoch changed). */
+  function prewarmLookup(t, epoch) {
+    if (!(v3.prewarmHf > 0)) return null;
+    const key = lc(t?.user);
+    const e = prewarm.cache.get(key);
+    if (!e) return null;
+    const fresh = now() - e.at <= PREWARM_MAX_AGE_MS;
+    if (!fresh || e.epoch !== epoch || !fingerprintMatches(e.fp, positionFingerprint(t))) {
+      prewarm.cache.delete(key);                         // fail closed: the template is gone, the sealed planner runs
+      return null;
+    }
+    return e.calls;
+  }
+
+  /**
+   * Off the critical path (after a scan that broadcast no liquidation; single flight): plan the sealed HyperLend calls of
+   * every borrower with 1.0 <= HF <= APEX_V3_PREWARM_HF (lowest HF first, at most APEX_V3_PREWARM_MAX) so the block it
+   * crosses HF < 1 skips planLiquidation and goes straight to the one verification batch. Nothing here signs or sends.
+   */
+  function prewarmLiquidations() {
+    if (!(v3.prewarmHf > 0) || prewarm.busy) return prewarm.busy || Promise.resolve(null);
+    prewarm.busy = (async () => {
+      const hiWad = BigInt(Math.round(v3.prewarmHf * 1e6)) * 10n ** 12n;
+      const rows = [...st.borrowerHealth.values()].filter((r) => r && typeof r.healthFactor === "bigint");
+      const near = rows.filter((r) => r.healthFactor >= WAD && r.healthFactor <= hiWad).sort((a, b) => (a.healthFactor < b.healthFactor ? -1 : 1)).slice(0, v3.prewarmMax);
+      const keep = new Map(rows.filter((r) => r.healthFactor <= hiWad).map((r) => [lc(r.user), r]));
+      for (const [k, e] of prewarm.cache) {                // evict: healthy again, unknown, stale or a changed position
+        const r = keep.get(k);
+        if (!r || now() - e.at > PREWARM_MAX_AGE_MS || !fingerprintMatches(e.fp, positionFingerprint(r))) {
+          prewarm.cache.delete(k);
+          prewarm.evicted += 1;
+        }
+      }
+      const epoch = poolEpoch();
+      const todo = near.filter((r) => !prewarm.cache.has(lc(r.user)) && positionFingerprint(r));
+      await mapBounded(todo, v3.planConcurrency, async (r) => {
+        try {
+          const plan = await keeper.planLiquidation(r);
+          const fp = positionFingerprint(r);
+          if (!plan?.calls?.length || !fp) return;
+          prewarm.cache.set(lc(r.user), { calls: plan.calls, fp, epoch, at: now(), hf: r.healthFactor,
+            assets: [...new Set(plan.calls.flatMap((c) => [lc(c.args?.[0]?.debtAsset), lc(c.args?.[0]?.collateralAsset)]))] });
+          prewarm.planned += 1;
+        } catch (err) {
+          prewarm.lastError = errText(err, 120);
+        }
+      });
+      if (prewarm.cache.size > v3.prewarmMax) {           // bounded: the highest HF (furthest from liquidation) goes first
+        const order = [...prewarm.cache.entries()].sort((a, b) => (a[1].hf < b[1].hf ? -1 : a[1].hf > b[1].hf ? 1 : a[1].at - b[1].at));
+        for (const [k] of order.slice(v3.prewarmMax)) {
+          prewarm.cache.delete(k);
+          prewarm.evicted += 1;
+        }
+      }
+      prewarm.passes += 1;
+      return { size: prewarm.cache.size, planned: todo.length };
+    })().finally(() => {
+      prewarm.busy = null;
+    });
+    return prewarm.busy;
+  }
+
+  /** The small-block deadline refusal for a send now (null: allowed). Nothing is signed, sent or charged when it refuses. */
+  function deadlineRefusal(scan) {
+    if (!scan || typeof scan.headElapsed !== "function") return null;
+    const e = scan.headElapsed();
+    scan.sendHeadElapsedMs = e == null ? null : +e.toFixed(3);
+    if (!(v3.maxSendElapsedMs > 0) || !scan.headServed || e == null || !(e > v3.maxSendElapsedMs)) return null;
+    scan.deadlineSkipped = (scan.deadlineSkipped || 0) + 1;
+    return { status: "SKIP_BLOCK_DEADLINE_EXCEEDED", elapsedMs: Math.round(e), maxSendElapsedMs: v3.maxSendElapsedMs };
+  }
+
+  /** Plan (or take pre-warmed) every target's calls, then verify ALL of them (simulation + gas estimate) in ONE micro-batch. */
+  async function planLiqBatched(targets, gctx, px, lat) {
+    const epoch = poolEpoch();
+    const plans = await mapBounded(targets, v3.planConcurrency, async (t) => {
+      try {
+        const warm = prewarmLookup(t, epoch);
+        if (warm) {
+          lat.prewarmHits += 1;
+          return { t, calls: [...warm, ...fullCloseCalls(warm, t)], prewarmed: true };
+        }
+        if (v3.prewarmHf > 0) lat.prewarmMisses += 1;
+        const plan = await keeper.planLiquidation(t);
+        const calls = [...plan.calls, ...fullCloseCalls(plan.calls, t)];
+        return calls.length ? { t, calls } : { t, status: plan.reason };
+      } catch (err) {
+        return { t, status: errText(err, 120) };
+      }
+    });
+    const flat = [];
+    plans.forEach((p, pi) => (p.calls || []).forEach((c) => flat.push({ c, pi })));
+    let sims = [];
+    let ests = [];
+    if (flat.length) {
+      const mb = makeMicroBatchRpc(scanRpc, { maxBatch: v3.verifyBatchMax });
+      [sims, ests] = await Promise.all([
+        Promise.all(flat.map(({ c }) => keeper.simulate(c.fn, withMinProfit(c, MAX), mb))),
+        Promise.all(flat.map(({ c }) => estimateVia(mb, c))),
+      ]);
+      const s = mb.stats();
+      lat.liqBatchCalls = s.requests;
+      lat.liqBatchPosts = s.posts;
+    }
+    const byNet = (a, b) => (b.netUsd ?? -Infinity) - (a.netUsd ?? -Infinity) || b.profitUsd - a.profitUsd;
+    const per = plans.map(() => ({ rows: [], tried: [] }));
+    flat.forEach(({ c, pi }, i) => {
+      const s = sims[i];
+      per[pi].tried.push({ label: c.label, ok: Boolean(s?.ok), profit: s?.ok ? s.profit.toString() : null, reason: s?.ok ? null : s?.reason ?? null });
+      const row = costRow(c, s, ests[i], gctx, px);
+      if (row) per[pi].rows.push(row);
+    });
+    return plans.map((p, pi) => {
+      if (!p.calls) return p;
+      const rows = per[pi].rows;
+      const bestExecutable = rows.filter((r) => r.executable).sort(byNet)[0] || null;
+      const bestPriced = [...rows].sort(byNet)[0] || null;
+      return { t: p.t, prewarmed: Boolean(p.prewarmed), best: bestExecutable || bestPriced, bestExecutable, bestPriced, tried: per[pi].tried };
+    });
+  }
+
   /** The v3 HyperLend stage: sealed health read (planOff), then every liquidatable borrower planned in parallel (bounded) with its full-close
-   * variants; the best NET executable row of all of them is sent once this scan's arbitrage floor is known. */
+   * variants (pre-warmed templates skip planning) and verified in ONE micro-batched round trip; the best NET executable row of all of them
+   * is sent once this scan's arbitrage floor is known, or AT ONCE on the fast lane (APEX_V3_LIQ_FAST_LANE=1, net >= the bypass floor). */
   async function scanLiqV3(gctx, px, scan) {
+    const l0 = performance.now();
     const out = await scope.run({ planOff: true }, () => keeper.scanLiquidations(gctx, px));   // planning runs at the base floor
+    const lat = { liqReadMs: +(performance.now() - l0).toFixed(3), liqPlanMs: null, liqBatched: false, liqBatchCalls: 0, liqBatchPosts: 0, liqFastLaneFired: false, prewarmHits: 0, prewarmMisses: 0 };
     const targets = (out.liquidatable || []).slice(0, config.liqMaxBorrowers).map((l) => st.borrowerHealth.get(l.borrower)).filter(Boolean);
-    if (!targets.length) return out;
-    const plans = await mapBounded(targets, v3.planConcurrency, (t) => keeper.planLiquidation(t).then(async (plan) => {
-      const calls = [...plan.calls, ...fullCloseCalls(plan.calls, t)];
-      return calls.length ? { t, ...(await keeper.chooseBest(calls, gctx, px)) } : { t, status: plan.reason };
-    }).catch((err) => ({ t, status: errText(err, 120) })));
-    const considered = plans.slice(0, 8).map((p) => ({ borrower: p.t.user, status: p.status ?? (p.bestExecutable ? "EXECUTABLE" : p.bestPriced ? "NOT_EXECUTABLE" : "UNPROFITABLE") }));
+    if (!targets.length) return { ...out, latency: lat };
+    const l1 = performance.now();
+    let plans;
+    if (keeper.chooseBest === sealedChooseBest) {
+      lat.liqBatched = true;
+      plans = await planLiqBatched(targets, gctx, px, lat);
+    } else {
+      const epoch = poolEpoch();
+      plans = await mapBounded(targets, v3.planConcurrency, (t) => Promise.resolve().then(() => {
+        const warm = prewarmLookup(t, epoch);
+        if (warm) lat.prewarmHits += 1;
+        else if (v3.prewarmHf > 0) lat.prewarmMisses += 1;
+        return warm ? { calls: warm, reason: null } : keeper.planLiquidation(t);
+      }).then(async (plan) => {
+        const calls = [...plan.calls, ...fullCloseCalls(plan.calls, t)];
+        return calls.length ? { t, ...(await keeper.chooseBest(calls, gctx, px)) } : { t, status: plan.reason };
+      }).catch((err) => ({ t, status: errText(err, 120) })));
+    }
+    lat.liqPlanMs = +(performance.now() - l1).toFixed(3);
+    prewarm.hits += lat.prewarmHits;
+    prewarm.misses += lat.prewarmMisses;
+    const considered = plans.slice(0, 8).map((p) => ({ borrower: p.t.user, status: p.status ?? (p.bestExecutable ? "EXECUTABLE" : p.bestPriced ? "NOT_EXECUTABLE" : "UNPROFITABLE"), ...(p.prewarmed ? { prewarmed: true } : {}) }));
     const view = (p, row) => ({ kind: "AAVE_LIQUIDATION", borrower: p.t.user, choice: row.label, fullClose: String(row.label).startsWith("FULL@"), profitUsd: +row.profitUsd.toFixed(4),
-      netUsd: row.netUsd == null ? null : +row.netUsd.toFixed(4), gas: row.gasUnits.toString(), bid: bidView(row), executable: row.executable, notExecutable: row.notExecutable, considered });
+      netUsd: row.netUsd == null ? null : +row.netUsd.toFixed(4), gas: row.gasUnits.toString(), fits: row.fits, bid: bidView(row), executable: row.executable, notExecutable: row.notExecutable, considered });
     const top = (k) => plans.filter((p) => p[k]).sort((a, b) => (b[k].netUsd ?? -Infinity) - (a[k].netUsd ?? -Infinity))[0] || null;
     const win = top("bestExecutable");
     if (win) {
-      countOpportunity(win.bestExecutable);
-      await scan?.arbSettled;                            // the cross-stage floor is set before the in-flight slot is claimed
-      const execution = await scope.run({ scan }, () => keeper.maybeExecute(win.bestExecutable, null));   // the floor gates the send only
-      return { ...out, opportunity: view(win, win.bestExecutable), execution };
+      const row = win.bestExecutable;
+      countOpportunity(row);
+      // the fast lane claims the scan's one slot synchronously (no await between the check and the claim)
+      const fast = Boolean(v3.liqFastLane && scan && scan.claimedBy == null && row.netUsd != null && row.netUsd >= v3.liqBypassFloorUsd);
+      if (fast) {
+        scan.claimedBy = "liq";
+        lat.liqFastLaneFired = true;
+      } else {
+        await scan?.arbSettled;                          // the cross-stage floor is set before the in-flight slot is claimed
+      }
+      const refused = deadlineRefusal(scan);
+      const execution = refused ?? await scope.run({ scan, stage: "liq" }, () => keeper.maybeExecute(row, null));   // the floor gates the send only
+      return { ...out, latency: lat, opportunity: view(win, row), execution };
     }
     const priced = top("bestPriced");
-    if (!priced) return { ...out, opportunity: { kind: "AAVE_LIQUIDATION", status: "NONE_PROFITABLE", considered } };
+    if (!priced) return { ...out, latency: lat, opportunity: { kind: "AAVE_LIQUIDATION", status: "NONE_PROFITABLE", considered } };
     countOpportunity(priced.bestPriced);
-    return { ...out, opportunity: { ...view(priced, priced.bestPriced), status: "NONE_EXECUTABLE" }, execution: notExecutedView(priced.bestPriced) };
+    return { ...out, latency: lat, opportunity: { ...view(priced, priced.bestPriced), status: "NONE_EXECUTABLE" }, execution: notExecutedView(priced.bestPriced) };
   }
 
   // ---- one scan ------------------------------------------------------------------------------------------------
@@ -1108,6 +1336,9 @@ export function createFastKeeper({
     const m = midsNow();
     const gctx = await gasContextV3(scanRpc, config, now);
     const headServed = headTracker.stats().served > servedBefore;
+    // the age of the newHeads header this scan prices on, and the perf clock at that instant: elapsed = age + perf delta
+    const headAgeAtGctx = headServed ? headTracker.ageMs() : null;
+    const pHead = performance.now();
     const px = keeper.pricer(m);
     keeper.kickBorrowerIndex(gctx.blockNumber);          // background: never delays a scan
     const emptyLiq = { activeBorrowers: 0, liquidatable: [], closest: null, opportunity: null, execution: null };
@@ -1120,25 +1351,43 @@ export function createFastKeeper({
     };
     // Cross-stage priority: the arb stage only PRICES; its best verified net is the floor the HyperLend / Morpho stages
     // must beat to send, and the arb is sent only if neither did (the slot is never first-come-first-served).
-    const scan = { floorUsd: null };
-    scan.arbSettled = stage("arb", () => scanArbV3(gctx, px, { defer: true }), { pairSpreads: [], opportunity: null, execution: null }).then((a) => {
-      if (a.deferredRow?.netUsd != null) scan.floorUsd = a.deferredRow.netUsd;
-      return a;
-    });
+    // W68: the fast lane claims the slot (scan.claimedBy) without waiting on the arb; past the send deadline every stage refuses.
+    const scan = {
+      floorUsd: null, claimedBy: null, headServed, headAgeAtGctxMs: headAgeAtGctx, sendHeadElapsedMs: null, deadlineSkipped: 0,
+      headReceivedAtMs: headAgeAtGctx == null ? null : now() - headAgeAtGctx,
+    };
+    scan.headElapsed = () => (headAgeAtGctx == null ? null : headAgeAtGctx + (performance.now() - pHead));
+    scan.pastDeadline = () => {
+      const e = scan.headElapsed();
+      return v3.maxSendElapsedMs > 0 && scan.headServed && e != null && e > v3.maxSendElapsedMs;
+    };
+    const emptyArb = { pairSpreads: [], opportunity: null, execution: null };
+    scan.arbSettled = v3.liqOnly
+      ? Promise.resolve({ ...emptyArb, skipped: "LIQ_ONLY" })
+      : stage("arb", () => scanArbV3(gctx, px, { defer: true }), emptyArb).then((a) => {
+        if (a.deferredRow?.netUsd != null) scan.floorUsd = a.deferredRow.netUsd;
+        return a;
+      });
     const scoped = (fn) => scope.run({ scan }, fn);
+    const liqDue = v3.liqOnly || st.scans % config.liqEveryN === 0;
+    const morphoOn = Boolean(keeper.morpho) && (!v3.liqOnly || v3.liqOnlyMorpho);
     const [arb, liq, mo] = await Promise.all([
       scan.arbSettled,
-      st.scans % config.liqEveryN === 0 ? stage("liq", () => scanLiqV3(gctx, px, scan), emptyLiq) : emptyLiq,
-      keeper.morpho && st.scans % config.morphoEveryN === 0
+      liqDue ? stage("liq", () => scanLiqV3(gctx, px, scan), emptyLiq) : emptyLiq,
+      morphoOn && st.scans % config.morphoEveryN === 0
         ? scoped(() => stage("morpho", () => keeper.scanMorpho(gctx, px), { enabled: true, opportunity: null, execution: null }))
         : { enabled: false, opportunity: null, execution: null },
     ]);
     if (arb.deferredRow) {
-      const won = liq.execution?.txHash ? "liq" : mo.execution?.txHash ? "morpho" : null;
-      arb.execution = won ? { status: "SKIP_OUTRANKED", by: won } : await keeper.maybeExecute(arb.deferredRow, gctx);
+      const won = liq.execution?.txHash ? "liq" : mo.execution?.txHash ? "morpho" : scan.claimedBy;
+      // the arb's own send runs at the base floor (no arb floor), but a deadline passed mid-send still bars its gates
+      const arbScope = { scan: { floorUsd: null, claimedBy: null, pastDeadline: scan.pastDeadline }, stage: "arb" };
+      arb.execution = won ? { status: "SKIP_OUTRANKED", by: won } : deadlineRefusal(scan) ?? await scope.run(arbScope, () => keeper.maybeExecute(arb.deferredRow, gctx));
       delete arb.deferredRow;
     }
     const execution = [arb.execution, liq.execution, mo.execution].find((x) => x?.txHash) || arb.execution || liq.execution || mo.execution;
+    const scanMs = +(performance.now() - p0).toFixed(3);
+    const headElapsedMs = scan.sendHeadElapsedMs ?? (scan.headElapsed() == null ? null : +scan.headElapsed().toFixed(3));
     const gate = st.breaker.canBroadcast();
     const event = {
       asOfUtc: new Date(now()).toISOString(),
@@ -1153,9 +1402,18 @@ export function createFastKeeper({
       gasGwei: +(Number(gctx.baseFeeWei) / 1e9).toFixed(6),
       latencyMs: now() - t0,
       latency: {
-        scanMs: +(performance.now() - p0).toFixed(3), headSource: gctx.source, headServed, headAgeMs: headTracker.ageMs(),
+        scanMs, headSource: gctx.source, headServed, headAgeMs: headTracker.ageMs(),
         rpcRequests: counted.count() - before, midsAgeMs: typeof mids?.get === "function" ? mids.get().ageMs : null, sizing: arb.sizing ?? null,
+        liqOnly: v3.liqOnly, liqReadMs: liq.latency?.liqReadMs ?? null, liqPlanMs: liq.latency?.liqPlanMs ?? null, liqBatched: liq.latency?.liqBatched ?? false,
+        liqBatchCalls: liq.latency?.liqBatchCalls ?? 0, liqBatchPosts: liq.latency?.liqBatchPosts ?? 0, liqFastLaneFired: liq.latency?.liqFastLaneFired ?? false,
+        headReceivedAtMs: scan.headReceivedAtMs, headElapsedMs, maxSendElapsedMs: v3.maxSendElapsedMs,
+        withinSubSecondBlock: scanMs < 1_000 && (headElapsedMs == null || headElapsedMs < 1_000), deadlineSkipped: scan.deadlineSkipped > 0,
+        prewarmHits: liq.latency?.prewarmHits ?? 0, prewarmMisses: liq.latency?.prewarmMisses ?? 0, prewarmCacheSize: prewarm.cache.size,
       },
+      liquidationPrewarm: v3.prewarmHf > 0 ? {
+        hf: v3.prewarmHf, max: v3.prewarmMax, cacheSize: prewarm.cache.size, passes: prewarm.passes, planned: prewarm.planned, evicted: prewarm.evicted,
+        hits: prewarm.hits, misses: prewarm.misses, lastError: prewarm.lastError,
+      } : null,
       pairSpreads: arb.pairSpreads,
       arbOpportunity: arb.opportunity,
       activeBorrowers: liq.activeBorrowers,
@@ -1178,12 +1436,17 @@ export function createFastKeeper({
       algebraDecaying: (st.algebraFeesView || []).filter((r) => r.regime === ALGEBRA_REGIMES.DECAYING).map((r) => r.pool),
       pendingTx: journal?.blockReason?.() ?? null,
       transport: typeof provider?.stats === "function" ? provider.stats() : null,
-      priority: { arbFloorUsd: scan.floorUsd },
+      priority: { arbFloorUsd: scan.floorUsd, claimedBy: scan.claimedBy },
+      stageExecutions: { arb: arb.execution ?? null, liq: liq.execution ?? null, morpho: mo.execution ?? null },
       warnings: st.warnings,
     };
     v3state.lastScan = { at: event.asOfUtc, block: event.blockNumber, latency: event.latency };
     appendEvent(event);
     writeStatus(event);
+    // off the critical path: the event is written and every send of this scan is settled; never awaited by the scan
+    if (v3.prewarmHf > 0 && !liq.execution?.txHash) {
+      v3state.prewarm = new Promise((resolve) => setImmediate(resolve)).then(() => prewarmLiquidations()).catch(() => null);   // starts after this scan returns
+    }
     return event;
   }
 
@@ -1210,6 +1473,8 @@ export function createFastKeeper({
       policy: {
         verifyPoints: v3.verifyPoints, maxHeadServeMs: v3.maxHeadServeMs, midsMaxAgeMs: v3.midsMaxAgeMs, mirrorMaxAgeMs: v3.mirrorMaxAgeMs,
         arbMinUsd: config.arbMinUsd, arbMaxUsd: config.arbMaxUsd, minProfitUsd: config.minProfitUsd, maxDailyGasHype: config.maxDailyGasHype,
+        liqOnly: v3.liqOnly, liqFastLane: v3.liqFastLane, liqBypassFloorUsd: v3.liqBypassFloorUsd, maxSendElapsedMs: v3.maxSendElapsedMs,
+        prewarmHf: v3.prewarmHf, prewarmMax: v3.prewarmMax,
       },
       ...gas.fields(),
     };
@@ -1374,6 +1639,7 @@ export function createFastKeeper({
   return {
     init, scanOnce, scanArbV3, costRow, reconcileJournal, prefetchWoofi, startBackground, stopBackground,
     keeper, state: st, breaker, mirror, journal, headTracker, scanRpc, counted, v3state, gas, scanLiqV3, config,
+    prewarmLiquidations, liqPrewarm: prewarm, v3,
     overdrive: createOverdrivePlanning({ env: overdriveEnv }),     // planning hooks only; off unless the caller opts in
   };
 }
@@ -1432,7 +1698,9 @@ async function main() {
   const pollIdx = args.indexOf("--poll-ms");
   const pollMs = pollIdx >= 0 ? Math.max(250, parseInt(args[pollIdx + 1] || "1000", 10) || 1000) : 1000;
 
-  const v3 = loadV3Config(env);
+  // --liq-only: a dedicated HyperLend liquidation sniper (no arbitrage stage; Morpho only with APEX_V3_LIQ_ONLY_MORPHO=1)
+  const v3 = loadV3Config(args.includes("--liq-only") ? { ...env, APEX_V3_LIQ_ONLY: "1" } : env);
+  if (v3.liqOnly) say(`[keeper v3] LIQ-ONLY: arbitrage stage off${v3.liqOnlyMorpho ? "" : ", Morpho stage off"}; fast lane ${v3.liqFastLane ? `on (>= $${v3.liqBypassFloorUsd})` : "off"}`);
   if (v3.extraTokens.length || v3.extraPools.length) say(`[keeper v3] ${v3.extraTokens.length} extra token(s) (decimals verified on chain at init), ${v3.extraPools.length} extra pool(s)`);
   const RPC_URLS = rpcUrlsFromEnv(env);
   const WS_URL = String(env.APEX_HYPEREVM_WS_URL || "").trim();
