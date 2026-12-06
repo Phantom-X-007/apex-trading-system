@@ -220,9 +220,10 @@ describe("P2-a: live.execute is serialised per engine session, so one plan's flo
       }
       return inner(url, init);
     };
-    // liquidation probes $6.50 (guaranteed $5.85 > the $5 gross backstop, ~$4.20 net < its $5 floor); the arb $1
+    // liquidation probes $6.50 (guaranteed $5.85 > the $5 gross backstop, below its $5 floor after gas at a 3 gwei base
+    // fee: W68 dynamic bid shrinks the bid to keep the floor, so gas must bite; a leaked $1.50 floor would sign it); the arb $1
     const probed = (sel) => (sel === E.V3_SELECTORS.executeFlashSteps ? 6_500_000n : 1_000_000n);
-    await withArmed({ probed, wrapFetch }, async ({ live, mock }) => {
+    await withArmed({ probed, wrapFetch, baseFeeWei: 3_000_000_000n }, async ({ live, mock }) => {
       const pLiq = live.execute({
         candidates: [{ opportunityId: "liq", venue: "fluid" }], feedById: new Map([["liq", { execution: fluidRoute() }]]),
         gateById: new Map([["liq", { hookSafetyPassed: true, v4Pools: [] }]]), floorUsdMicrosOf: () => 5_000_000n,

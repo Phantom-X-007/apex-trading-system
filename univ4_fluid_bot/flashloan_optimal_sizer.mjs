@@ -60,11 +60,15 @@ export function v4TickPriceLimit({ tick, spacing, zeroForOne }) {
   return tickToSqrtPriceX96(boundary) + (zeroForOne ? 1n : -1n);
 }
 
-export function computeProfitShareBidWei(netProfitWei, maxPriorityCapWei, bidShareBps) {
+// W68 dynamic bid: with minNetProfitWei the bid also keeps net - bid >= minNetProfitWei (the signer's
+// computePriorityBid rule), so a priority ceiling far above the share never prices a plan under its own floor.
+export function computeProfitShareBidWei(netProfitWei, maxPriorityCapWei, bidShareBps, minNetProfitWei = 0n) {
   const net = toStrictBigInt(netProfitWei, "netProfitWei");
   const cap = uint(maxPriorityCapWei, "maxPriorityCapWei");
   const share = uint(bidShareBps, "bidShareBps", 0n, BPS);
-  return net > 0n ? min(cap, net * share / BPS) : 0n;
+  const keep = uint(minNetProfitWei, "minNetProfitWei");
+  if (net <= keep) return 0n;
+  return min(min(cap, net * share / BPS), net - keep);
 }
 
 /**
@@ -77,7 +81,7 @@ export function computeProfitShareBidWei(netProfitWei, maxPriorityCapWei, bidSha
 export function sizeFlashloan({
   sources, quote, maxBorrow, lotSize = null, gasUnits, baseFeePerGasWei, l1DataFeeWei,
   weiNumerator, weiDenominator, maxPriorityCapWei = MAX_UNITS, maxTxCostWei = MAX_UNITS,
-  rollingBudgetWei = MAX_UNITS, bidShareBps = 5000n,
+  rollingBudgetWei = MAX_UNITS, bidShareBps = 5000n, minNetProfitWei = 0n,
 }) {
   const limit = uint(maxBorrow, "maxBorrow", 1n);
   const units = uint(gasUnits, "gasUnits", 1n);
@@ -165,7 +169,7 @@ export function sizeFlashloan({
       if (left < mid) intervals.push([left, mid - 1n]);
     }
     if (bestAmount > 0n && (!winner || bestNet > winner.netProfitWei)) {
-      const priorityBidWei = computeProfitShareBidWei(bestNet, bidCap, bidShareBps);
+      const priorityBidWei = computeProfitShareBidWei(bestNet, bidCap, bidShareBps, minNetProfitWei);
       winner = {
         source, borrowAmount: bestAmount, lotSize: step, flashFee: repayment(bestAmount) - bestAmount,
         grossProfitWei: bestGross, gasCostWei, netProfitWei: bestNet, priorityBidWei,
