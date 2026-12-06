@@ -13,6 +13,7 @@
  */
 
 import {
+  allInOrder,
   BPS,
   WAD,
   ZERO_ADDRESS,
@@ -22,10 +23,13 @@ import {
   errText,
   formatBigIntDecimal,
   isValidSelector,
+  mapLimit,
   mulDivUp,
   normalizeAddress,
   padAddress,
   parseDecimalToBigInt,
+  SCAN_SIM_CONCURRENCY,
+  simulateCallAndGas,
   tokenToUsdWadFloor,
   weiToUsdWadCeil,
 } from "./evm_rpc.mjs";
@@ -211,29 +215,8 @@ export async function scanPegKeepersV2({
   if (ethPx <= 0n) throw new RangeError("scanPegKeepersV2 requires ethPriceUsdWad > 0");
   const fromAddr = normalizeAddress(keeperAddress, "keeperAddress");
 
-  if (!skipChainIdCheck) {
-    await rpc.verifyChainId(expectedChainId);
-  }
-
-  const block = await rpc.eth_getBlockByNumber("latest", false);
-  const baseFeeWei = block.baseFeePerGas ?? (await rpc.eth_gasPrice());
-  const clockS = typeof nowS === "function" ? nowS() : Number(nowS);
-
-  if (!Array.isArray(pools) || pools.length === 0) {
-    return {
-      keeper: "curve_pegkeeper_v2",
-      chainId: expectedChainId.toString(),
-      blockNumber: block.number.toString(),
-      blockTimestampS: block.timestamp.toString(),
-      baseFeeWei: baseFeeWei.toString(),
-      scanned: 0,
-      ready: 0,
-      opportunities: [],
-    };
-  }
-
-  // Validate pool configs upfront and assemble a single Multicall3 batch (4 reads per pool).
-  const validatedPools = pools.map((p, idx) => {
+  // Validate pool configs upfront (before any I/O) and assemble a single Multicall3 batch (4 reads per pool).
+  const validatedPools = (Array.isArray(pools) ? pools : []).map((p, idx) => {
     const address = normalizeAddress(p.address, `pools[${idx}].address`);
     const profitSelector = p.estimateCallerProfitSelector || PEG_KEEPER_SELECTORS.estimateCallerProfit;
     if (!isValidSelector(profitSelector)) {
@@ -260,18 +243,25 @@ export async function scanPegKeepersV2({
     );
   }
 
-  const mcRes = await rpc.multicall3(mcCalls, multicallAddress ? { multicallAddress } : {});
-  const opportunities = [];
+  // One round trip instead of three: the chain-id check, the head block and the state multicall are independent
+  // reads. Nothing is returned unless all of them succeed, so a wrong-chain endpoint still fails the whole scan.
+  const [, block, mcRes] = await allInOrder([
+    skipChainIdCheck ? null : rpc.verifyChainId(expectedChainId),
+    rpc.eth_getBlockByNumber("latest", false),
+    mcCalls.length > 0 ? rpc.multicall3(mcCalls, multicallAddress ? { multicallAddress } : {}) : [],
+  ]);
+  const baseFeeWei = block.baseFeePerGas ?? (await rpc.eth_gasPrice());
+  const clockS = typeof nowS === "function" ? nowS() : Number(nowS);
 
-  for (let i = 0; i < validatedPools.length; i++) {
-    const pool = validatedPools[i];
+  // Candidates simulate concurrently (bounded); results keep the configured pool order.
+  const opportunities = await mapLimit(validatedPools, SCAN_SIM_CONCURRENCY, async (pool, i) => {
     const rProfit = mcRes[i * 4];
     const rLast = mcRes[i * 4 + 1];
     const rDelay = mcRes[i * 4 + 2];
     const rDebt = mcRes[i * 4 + 3];
 
     if (!rProfit?.success) {
-      opportunities.push({
+      return {
         keeper: "curve_pegkeeper_v2",
         poolId: pool.id,
         poolAddress: pool.address,
@@ -280,8 +270,7 @@ export async function scanPegKeepersV2({
         skipReason: `ESTIMATE_CALL_REVERTED: ${decodeRevertReason(rProfit?.returnData)}`,
         zeroCollateralRequired: true,
         zeroFlashLoanRequired: true,
-      });
-      continue;
+      };
     }
 
     let estProfitRaw;
@@ -294,7 +283,7 @@ export async function scanPegKeepersV2({
       if (rDelay?.success && rDelay.returnData !== "0x") actionDelayS = decodeUint256At(rDelay.returnData, 0);
       if (rDebt?.success && rDebt.returnData !== "0x") debtRaw = decodeUint256At(rDebt.returnData, 0);
     } catch (err) {
-      opportunities.push({
+      return {
         keeper: "curve_pegkeeper_v2",
         poolId: pool.id,
         poolAddress: pool.address,
@@ -303,8 +292,7 @@ export async function scanPegKeepersV2({
         skipReason: `MALFORMED_RETURN_DATA: ${errText(err, 100)}`,
         zeroCollateralRequired: true,
         zeroFlashLoanRequired: true,
-      });
-      continue;
+      };
     }
 
     const preEval = evaluatePegKeeperOpportunity({
@@ -328,31 +316,27 @@ export async function scanPegKeepersV2({
       debtRaw,
     });
 
-    if (!preEval.executable) {
-      opportunities.push(preEval);
-      continue;
-    }
+    if (!preEval.executable) return preEval;
 
-    // Dry-run simulate update() via eth_call + eth_estimateGas
+    // Dry-run simulate update() via eth_call + eth_estimateGas (one round trip)
     const callData = encodePegKeeperUpdate(pool.beneficiary);
     const tx = { from: fromAddr, to: pool.address, data: callData };
 
     let simProfitRaw;
     let simGasRaw;
     try {
-      const simReturn = await rpc.eth_call(tx, "latest");
-      simProfitRaw = simReturn === "0x" ? estProfitRaw : decodeUint256At(simReturn, 0);
-      simGasRaw = await rpc.eth_estimateGas(tx, "latest");
+      const sim = await simulateCallAndGas(rpc, tx);
+      simProfitRaw = sim.ret === "0x" ? estProfitRaw : decodeUint256At(sim.ret, 0);
+      simGasRaw = sim.gas;
     } catch (err) {
       const revertTxt = err?.data ? decodeRevertReason(err.data) : errText(err, 120);
-      opportunities.push({
+      return {
         ...preEval,
         action: "SKIP",
         executable: false,
         skipReason: `SIMULATION_FAILED: ${revertTxt}`,
         callData,
-      });
-      continue;
+      };
     }
 
     const bufferedGasUnits = mulDivUp(simGasRaw, BigInt(gasBufferBps), BPS);
@@ -377,7 +361,7 @@ export async function scanPegKeepersV2({
       debtRaw,
     });
 
-    opportunities.push({
+    return {
       ...postEval,
       action: postEval.executable ? "SIMULATED_READY" : "SKIP",
       simulated: true,
@@ -385,8 +369,8 @@ export async function scanPegKeepersV2({
       simBufferedGasUnits: bufferedGasUnits.toString(),
       simReturnedProfitRaw: simProfitRaw.toString(),
       tx: { to: pool.address, data: callData },
-    });
-  }
+    };
+  });
 
   return {
     keeper: "curve_pegkeeper_v2",

@@ -107,6 +107,49 @@ export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * Run `fn(item, index)` over `items` with at most `limit` in flight and return the results in input order. The first
+ * throw rejects the whole call (the scanners' existing all-or-nothing contract); nothing is left unhandled.
+ */
+export async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i], i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(Math.floor(limit) || 1, items.length)) }, worker));
+  return out;
+}
+
+/**
+ * Independent reads that were already issued (one round trip), awaited IN ORDER: the first failure in list order is the
+ * one reported, exactly as when they ran one after another (so a wrong chain is always CHAIN_ID_MISMATCH, never a
+ * decode error of a read that raced it). A later rejection is never left unhandled.
+ */
+export async function allInOrder(promises) {
+  for (const p of promises) if (p && typeof p.catch === "function") p.catch(() => {});
+  const out = [];
+  for (const p of promises) out.push(await p);
+  return out;
+}
+
+/** Simulations a scanner keeps in flight at once (each is one eth_call + eth_estimateGas pair). */
+export const SCAN_SIM_CONCURRENCY = 8;
+
+/**
+ * eth_call + eth_estimateGas of one candidate in the SAME round trip. Both must succeed; when both fail the eth_call
+ * error wins (it carries the revert data), so the reported reason is the one the sequential code reported.
+ */
+export async function simulateCallAndGas(rpc, tx, blockTag = "latest") {
+  const [ret, gas] = await Promise.allSettled([rpc.eth_call(tx, blockTag), rpc.eth_estimateGas(tx, blockTag)]);
+  if (ret.status === "rejected") throw ret.reason;
+  if (gas.status === "rejected") throw gas.reason;
+  return { ret: ret.value, gas: gas.value };
+}
+
 // -----------------------------------------------------------------------------
 // Exact Fixed-Point BigInt Arithmetic Helpers
 // -----------------------------------------------------------------------------
@@ -785,9 +828,23 @@ export function makeEvmRpc(
   return attachEvmHelpers({ call, redacted });
 }
 
+/** URL list -> { active, lastPrimaryProbeAt, probing }: which endpoint answered last, kept for the process lifetime. */
+const FAILOVER_HEALTH = new Map();
+
+/** Forget every remembered failover state (tests; an operator who swapped an endpoint restarts the process anyway). */
+export function resetFailoverHealth() {
+  FAILOVER_HEALTH.clear();
+}
+
 /**
  * Multi-endpoint failover wrapper around `makeEvmRpc`.
  * Fails over ONLY on transport errors; deterministic EVM reverts / JSON-RPC errors propagate immediately.
+ *
+ * With more than one endpoint the next endpoint IS the retry: a call first gives every endpoint one attempt (no
+ * in-place retries or backoff sleeps on a dead one) and only when all of them fail falls back to the full per-endpoint
+ * retry policy. Which endpoint is healthy is remembered in `health` (shared by every client built over the same URL
+ * list: keeper_runner builds a fresh client each cycle), and a demoted primary is re-probed off the hot path with one
+ * `eth_chainId` every `primaryRetryMs`, never by routing a live read to it.
  */
 export function makeFailoverEvmRpc(
   urls,
@@ -796,6 +853,7 @@ export function makeFailoverEvmRpc(
     now = () => Date.now(),
     primaryRetryMs = 60_000,
     clientFactory = makeEvmRpc,
+    health = FAILOVER_HEALTH,
     ...opts
   } = {},
 ) {
@@ -804,23 +862,33 @@ export function makeFailoverEvmRpc(
     throw new RangeError("makeFailoverEvmRpc requires at least one RPC URL");
   }
   const clients = list.map((u) => clientFactory(u, opts));
-  let active = 0;
-  let lastPrimaryProbeAt = 0;
+  const multi = list.length > 1;
+  // one attempt per endpoint for the first pass (a single endpoint keeps its own retry policy)
+  const fast = multi ? list.map((u) => clientFactory(u, { ...opts, retries: 0 })) : clients;
+  const key = list.join("\n");
+  const state = health.get(key) ?? { active: 0, lastPrimaryProbeAt: 0, probing: false };
+  health.set(key, state);
 
-  function order() {
-    let start = active;
-    if (active !== 0 && now() - lastPrimaryProbeAt >= primaryRetryMs) {
-      lastPrimaryProbeAt = now();
-      start = 0;
-    }
-    return clients.map((_, i) => (start + i) % clients.length);
+  const order = () => clients.map((_, i) => (state.active + i) % clients.length);
+
+  /** Off the hot path: one eth_chainId to the demoted primary; an answer promotes it for the NEXT call. */
+  function probePrimary() {
+    if (state.active === 0 || state.probing || now() - state.lastPrimaryProbeAt < primaryRetryMs) return;
+    state.lastPrimaryProbeAt = now();
+    state.probing = true;
+    Promise.resolve()
+      .then(() => fast[0].call("eth_chainId", []))
+      .then(() => settle(0, null), () => {})
+      .finally(() => {
+        state.probing = false;
+      });
   }
 
   function settle(idx, err) {
-    if (idx === active) return;
-    const prev = active;
-    active = idx;
-    if (idx !== 0) lastPrimaryProbeAt = now();
+    if (idx === state.active) return;
+    const prev = state.active;
+    state.active = idx;
+    if (idx !== 0) state.lastPrimaryProbeAt = now();
     try {
       onSwitch({
         from: clients[prev].redacted ?? redactUrl(list[prev]),
@@ -833,18 +901,22 @@ export function makeFailoverEvmRpc(
   }
 
   async function call(method, params = []) {
+    probePrimary();
     let lastErr = null;
-    for (const idx of order()) {
-      try {
-        const res = await clients[idx].call(method, params);
-        settle(idx, lastErr);
-        return res;
-      } catch (err) {
-        if (!err?.transport) {
+    // pass 1: one attempt per endpoint, healthy one first; pass 2 (all failed): the full per-endpoint retry policy
+    for (const pool of multi && (opts.retries ?? 3) > 0 ? [fast, clients] : [fast]) {
+      for (const idx of order()) {
+        try {
+          const res = await pool[idx].call(method, params);
           settle(idx, lastErr);
-          throw err;
+          return res;
+        } catch (err) {
+          if (!err?.transport) {
+            settle(idx, lastErr);
+            throw err;
+          }
+          lastErr = err;
         }
-        lastErr = err;
       }
     }
     throw lastErr;
@@ -854,9 +926,9 @@ export function makeFailoverEvmRpc(
     call,
     redactedUrls: clients.map((c, i) => c.redacted ?? redactUrl(list[i])),
     get redacted() {
-      return clients[active].redacted ?? redactUrl(list[active]);
+      return clients[state.active].redacted ?? redactUrl(list[state.active]);
     },
-    activeIndex: () => active,
+    activeIndex: () => state.active,
   });
 }
 
@@ -1069,8 +1141,20 @@ export function createKeeperBreaker({
     return check();
   }
 
+  /** HALT by stat: ENOENT is the only "absent"; any other error (EACCES, EIO, ...) counts as present (fail closed). */
+  function probeHaltFile() {
+    if (!haltPath) return { exists: false, error: null };
+    try {
+      fs.statSync(haltPath);
+      return { exists: true, error: null };
+    } catch (err) {
+      return err?.code === "ENOENT" ? { exists: false, error: null } : { exists: true, error: `HALT_PROBE_ERROR:${err?.code || "ERROR"}` };
+    }
+  }
+
   function check() {
-    const haltExists = Boolean(haltPath && fs.existsSync(haltPath));
+    const haltProbe = probeHaltFile();
+    const haltExists = haltProbe.exists;
 
     // If breaker previously wrote HALT (non-corrupt) and owner explicitly removed it, resume cleanly.
     if (state.tripped && !state.corrupt && state.haltWritten && !haltExists) {
@@ -1095,7 +1179,7 @@ export function createKeeperBreaker({
       reason = state.corrupt;
     } else if (haltExists) {
       ok = false;
-      reason = state.tripped ? `HALT_ACTIVE: ${state.tripped}` : "HALT_FILE_PRESENT";
+      reason = haltProbe.error ?? (state.tripped ? `HALT_ACTIVE: ${state.tripped}` : "HALT_FILE_PRESENT");
     } else if (state.tripped) {
       ok = false;
       reason = state.tripped;

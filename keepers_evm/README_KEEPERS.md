@@ -68,6 +68,22 @@ npm run watch:keepers
 - **URL & Credential Scrubbing:** Every RPC endpoint, error message, status output, and rotated `events.jsonl` line passes through `redactUrl()` before writing or logging.
 - **Arming (Lane B):** the live EOA signer exists since PR-B8 but stays off until the owner sets `KEEPER_LIVE_ARMED=1` with a complete live block, after a 24–48 h dry-run soak with zero unexpected simulation drift and a green `Fast Gate (Security, JS, Live & UI)`.
 
+## Operator notes (W68 engineering pass)
+
+- **Folder layout:** `keeper_runner.mjs` imports `../deploy/multichain_route_cache_engine.mjs`, so deploy `keepers_evm/` with
+  `deploy/` beside it (the repo layout, as `deploy/Dockerfile` does). `../rust/apex-napi` is optional: without it the exact
+  JS twins decide (`APEX_NAPI_DISABLE=1` forces them).
+- **RPC failover:** list at least two URLs in `KEEPER_ETH_RPC_URLS` / `KEEPER_BASE_RPC_URLS`. A dead endpoint costs one
+  attempt, the healthy one is remembered across cycles, and the first URL is re-probed in the background every 60 s.
+- **Scan round trips (sequential RPC waits per scan):** PegKeeper 1 idle / 2 with ready pools, Avantis 1 / 2, Sky 1 to 7
+  depending on what is configured (benchmark fixture with vaults, auctions and a Spotter: 5 idle, 6 ready).
+- **Settings read by the code but not listed in `env.example`:** `KEEPER_SKY_ILKS` (comma-separated ilks whose
+  `Dog.ilks(ilk).clip` is checked by discovery), `KEEPER_SKY_MAX_DISCOVERED_AUCTIONS` (default 64, max 256),
+  `KEEPER_GAS_BUFFER_BPS` (default 12000), `KEEPER_DROP_AFTER_MS` (default 120000),
+  `APEX_TREASURY_ADDRESS` (must equal the V3 executor's `treasury()` when set) and the shared fallbacks
+  `APEX_EVM_RELAYS_<chainId>` / `APEX_EVM_SEQUENCER_URLS_<chainId>`.
+- **HALT file:** a `HALT` path that cannot be read (any error other than "not found") counts as halted.
+
 ## Wave 58 PR-B8 — live signer (Lane B)
 
 This folder is Lane B (`scripts/check_lane_guard.py`). It still ships disarmed: `KEEPER_LIVE_ARMED=0` runs only the
