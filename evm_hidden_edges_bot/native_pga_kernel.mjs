@@ -3,7 +3,7 @@
  * for `evm_hidden_edges_bot` (`mc_pga_nash_tip_wei`: Firepit / Morpho PreLiq / Euler EVC
  * optimal Tullock-Nash gas tip & EV gate).
  *
- * Pure Lane A, zero external npm dependencies, strictly DISARMED (`HIDDEN_EDGES_LIVE_ARMED=0`).
+ * Zero external npm dependencies; pure integer math that never signs or broadcasts (`LIVE_BROADCAST_CAPABLE = false`).
  *
  * Fail-closed auto-loader:
  *   - Auto-loads `../rust/apex-napi/index.mjs` at startup when `APEX_NAPI_DISABLE !== "1"` and
@@ -11,13 +11,24 @@
  *     `nativeLoaded === true`, `FLEET_KERNELS_CONTRACT`, and startup self-parity vectors.
  *   - Falls back cleanly and bit-exactly to the pure-ESM BigInt twin with explicit reason codes:
  *     `NAPI_DISABLED` | `NAPI_ABSENT` | `NAPI_LOAD_FAILED` | `NAPI_API_MISSING` |
- *     `NAPI_NATIVE_UNLOADED` | `NAPI_PARITY_MISMATCH`.
+ *     `NAPI_NATIVE_UNLOADED` | `NAPI_PARITY_MISMATCH` | `NAPI_RUNTIME_DEMOTED`.
+ *
+ * W67 SPEED-8 — armed bots keep the verified native kernel:
+ *   - The loader no longer refuses `HIDDEN_EDGES_LIVE_ARMED=1` and the import-time auto-load runs armed or disarmed, so an
+ *     armed bot is no longer pushed onto the slower JS twin. The kernel is pure integer math: it signs nothing and sends
+ *     nothing (`LIVE_BROADCAST_CAPABLE` stays false); arming itself is still decided by the runner's live preflight.
+ *   - The armed flag is parsed strictly ("0" / "1" / unset); any other value is refused (`FLAG_MALFORMED`).
+ *   - Native is used only after the contract string and the startup vector check (5 golden vectors plus the
+ *     RangeError / TypeError refusal probes) match the twin bit for bit; otherwise the twin decides.
+ *   - At run time a native result that disagrees with the twin under crossCheck, or 3 non-validation native errors,
+ *     demote the process to the twin for good (`NAPI_RUNTIME_DEMOTED`).
+ *   - `activeEngine` ("rust_napi" | "js_twin"), `armed` and the startup check timing are reported in the status.
  */
 
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { BROADCAST_CAPABLE, assertDryRunOnly } from "./rpc_and_safety.mjs";
+import { BROADCAST_CAPABLE, assertDryRunOnly, parseArmedFlag } from "./rpc_and_safety.mjs";
 
 export const NATIVE_PGA_SCHEMA = "apex.evm_hidden_edges_bot.native_pga_kernel.v1";
 export const NATIVE_KERNEL_NAME = "mc_pga_nash_tip_wei";
@@ -26,6 +37,8 @@ export const NATIVE_DISABLE_SWITCH = "APEX_NAPI_DISABLE";
 export const RUST_CORE_SWITCH = "APEX_RUST_CORE";
 export const ENV_LIVE_ARMED_KEY = "HIDDEN_EDGES_LIVE_ARMED";
 export const LIVE_BROADCAST_CAPABLE = BROADCAST_CAPABLE; // strictly false
+export const ARMED_NATIVE_ALLOWED = true; // W67 SPEED-8
+export const NATIVE_ERROR_DEMOTE_THRESHOLD = 3;
 
 export const FLEET_KERNELS_CONTRACT_VERSION = 1;
 export const FLEET_KERNELS_CONSTS = Object.freeze([
@@ -223,8 +236,12 @@ export function verifyNativePgaParity(nativeFn) {
   return threwRange && threwType;
 }
 
+const freshStats = () => ({ nativeCalls: 0, jsCalls: 0, nativeErrors: 0, parityChecks: 0, parityMismatches: 0, lastEngine: null });
+const freshStartupCheck = () => ({ ran: false, vectors: PARITY_VECTORS.length, refusalProbes: 2, passed: false, durationNs: null });
+
 const registry = {
   loaded: false,
+  armed: false,
   crossCheck: false,
   fn: null,
   addon: null,
@@ -232,11 +249,14 @@ const registry = {
   detail: "native addon not probed yet",
   contractMatched: false,
   startupParityVerified: false,
-  stats: { nativeCalls: 0, jsCalls: 0, nativeErrors: 0, parityChecks: 0, parityMismatches: 0 },
+  demoted: false,
+  startupCheck: freshStartupCheck(),
+  stats: freshStats(),
 };
 
 export function resetNativePgaKernel() {
   registry.loaded = false;
+  registry.armed = false;
   registry.crossCheck = false;
   registry.fn = null;
   registry.addon = null;
@@ -244,7 +264,16 @@ export function resetNativePgaKernel() {
   registry.detail = "native addon not loaded (exact JS twin decides)";
   registry.contractMatched = false;
   registry.startupParityVerified = false;
-  registry.stats = { nativeCalls: 0, jsCalls: 0, nativeErrors: 0, parityChecks: 0, parityMismatches: 0 };
+  registry.demoted = false;
+  registry.startupCheck = freshStartupCheck();
+  registry.stats = freshStats();
+}
+
+function demoteToTwin(detail) {
+  registry.fn = null;
+  registry.demoted = true;
+  registry.reason = "NAPI_RUNTIME_DEMOTED";
+  registry.detail = `${detail}: exact JS twin decides for the rest of this process`;
 }
 
 export async function loadNativePgaKernel({
@@ -255,10 +284,12 @@ export async function loadNativePgaKernel({
   crossCheck = false,
   force = false,
 } = {}) {
-  assertDryRunOnly(env);
+  // SPEED-8: armed or disarmed both load the verified kernel; only a malformed flag is refused (FLAG_MALFORMED).
+  const armed = parseArmedFlag(env?.[ENV_LIVE_ARMED_KEY]);
   if (registry.loaded && !force) return nativePgaKernelStatus();
   resetNativePgaKernel();
   registry.loaded = true;
+  registry.armed = armed;
   registry.crossCheck = crossCheck === true;
 
   if (env?.[NATIVE_DISABLE_SWITCH] === "1") {
@@ -335,11 +366,13 @@ export async function loadNativePgaKernel({
     registry.contractMatched = true;
 
     let parityOk = false;
+    const t0 = process.hrtime.bigint();
     try {
       parityOk = verifyNativePgaParity(fns[NATIVE_KERNEL_NAME]);
     } catch {
       parityOk = false;
     }
+    registry.startupCheck = { ...registry.startupCheck, ran: true, passed: parityOk, durationNs: process.hrtime.bigint() - t0 };
     if (!parityOk) {
       registry.reason = "NAPI_PARITY_MISMATCH";
       registry.detail = "startup self-parity check failed: exact JS twin decides";
@@ -365,8 +398,11 @@ export function nativePgaKernelStatus() {
     kernel: NATIVE_KERNEL_NAME,
     impl: registry.fn ? "native" : "js",
     engine: registry.fn ? "rust_napi" : "js_twin",
+    activeEngine: registry.fn ? "rust_napi" : "js_twin",
     nativeLoaded: registry.fn !== null,
     loaded: registry.loaded,
+    armed: registry.armed,
+    armedNativeAllowed: ARMED_NATIVE_ALLOWED,
     addon: registry.addon,
     reason: registry.reason,
     loadReason: registry.reason ?? "loaded",
@@ -374,6 +410,8 @@ export function nativePgaKernelStatus() {
     contract: FLEET_KERNELS_CONTRACT,
     contractMatched: registry.contractMatched,
     startupParityVerified: registry.startupParityVerified,
+    startupCheck: { ...registry.startupCheck },
+    demoted: registry.demoted,
     crossCheck: registry.crossCheck,
     liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
     stats: { ...registry.stats },
@@ -399,19 +437,27 @@ export function solveHiddenEdgePgaTipWei(
       if (err instanceof TypeError || err instanceof RangeError) throw err;
       registry.stats.nativeErrors += 1;
       nativeOut = null;
+      if (registry.stats.nativeErrors >= NATIVE_ERROR_DEMOTE_THRESHOLD) demoteToTwin(`${registry.stats.nativeErrors} native kernel errors`);
     }
     if (nativeOut !== null) {
-      if (!registry.crossCheck) return { ...nativeOut, engine: "rust_napi" };
+      if (!registry.crossCheck) {
+        registry.stats.lastEngine = "rust_napi";
+        return { ...nativeOut, engine: "rust_napi" };
+      }
       registry.stats.parityChecks += 1;
       const twinOut = mcPgaNashTipWeiTwin(...args);
       if (!samePga(nativeOut, twinOut)) {
         registry.stats.parityMismatches += 1;
+        demoteToTwin("native result differed from the exact twin at run time");
+        registry.stats.lastEngine = "js_twin";
         return { ...twinOut, engine: "js_twin", parityMismatch: true };
       }
+      registry.stats.lastEngine = "rust_napi";
       return { ...nativeOut, engine: "rust_napi", parityChecked: true };
     }
   }
   registry.stats.jsCalls += 1;
+  registry.stats.lastEngine = "js_twin";
   return { ...mcPgaNashTipWeiTwin(...args), engine: "js_twin" };
 }
 
@@ -456,11 +502,9 @@ export function evaluateHiddenEdgePgaGate({
   };
 }
 
-// Best-effort fail-closed auto-load at module init when disarmed.
-if (!process.env[ENV_LIVE_ARMED_KEY] || process.env[ENV_LIVE_ARMED_KEY] === "0") {
-  try {
-    await loadNativePgaKernel({ env: process.env });
-  } catch {
-    resetNativePgaKernel();
-  }
+// Best-effort fail-closed auto-load at module init, armed or disarmed (SPEED-8). A malformed armed flag leaves the twin.
+try {
+  await loadNativePgaKernel({ env: process.env });
+} catch {
+  resetNativePgaKernel();
 }
