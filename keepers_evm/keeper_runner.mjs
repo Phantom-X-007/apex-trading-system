@@ -1105,7 +1105,14 @@ export async function runKeeperCycle({
       try {
         const src = typeof cascade === "function" ? await cascade({ nowMs: startedMs }) : cascade;
         if (src) {
-          cascadeOverdrive = planKeeperCascadeOverdrive({ ...src, settings: src.settings ?? config.cascade ?? undefined });
+          // the runner's own settings win; a source may only tighten planning knobs, never enable signer forwarding
+          const settings = {
+            ...keeperCascadeSettings({}),
+            ...(src.settings && typeof src.settings === "object" ? src.settings : {}),
+            ...(config.cascade ?? {}),
+            liveForwarding: config.cascade?.liveForwarding === true,
+          };
+          cascadeOverdrive = planKeeperCascadeOverdrive({ ...src, settings });
         }
       } catch (err) {
         cascadeOverdrive = { schema: CASCADE_OVERDRIVE_SCHEMA, error: errText(err, 200), entries: [], signerPlans: [] };
@@ -1856,6 +1863,8 @@ export function createEvmKeeperAccelerator({
 export const CASCADE_OVERDRIVE_SCHEMA = "apex.keepers_evm.cascade_overdrive.v1";
 export const CASCADE_SOURCES = Object.freeze(["aaveV3", "compoundV3", "skyClipper"]);
 const MAX_CASCADE_CANDIDATES_PER_SOURCE = 64;
+const CASCADE_MAX_CANDIDATE_GAS = 30_000_000n;
+export const CASCADE_BATCH_MODES = Object.freeze(["NONCE_SEQUENCE", "BATCH_STEPS"]);
 
 function boundedIntEnv(env, key, dflt, { min, max }) {
   const raw = String(env?.[key] ?? "").trim();
@@ -1890,6 +1899,11 @@ export function keeperCascadeSettings(env = {}) {
     maxBatchGas: BigInt(boundedIntEnv(env, "KEEPER_CASCADE_MAX_BATCH_GAS", 12_000_000, { min: 21_000, max: 60_000_000 })),
     minNetProfitWei,
     maxTxCostCapWei,
+    batchMode: (() => {
+      const m = String(env.KEEPER_CASCADE_BATCH_MODE || "NONCE_SEQUENCE").trim();
+      if (!CASCADE_BATCH_MODES.includes(m)) throw new RangeError("KEEPER_CASCADE_BATCH_MODE must be NONCE_SEQUENCE or BATCH_STEPS");
+      return m;
+    })(),
     liveForwarding: strictFlagEnv(env, "KEEPER_CASCADE_LIVE_PLANS"),
   };
 }
@@ -1901,20 +1915,29 @@ function cascadeLivePlanProblem(lp) {
   if (lp === undefined || lp === null) return "NO_LIVE_PLAN";
   if (typeof lp !== "object" || Array.isArray(lp)) return "LIVE_PLAN_INVALID";
   if (!Number.isSafeInteger(lp.chainId) || lp.chainId <= 0) return "LIVE_PLAN_BAD_CHAIN";
-  if (lp.kind === "EOA") {
-    if (!isValidAddress(lp.to) || lcStr(lp.to) === ZERO_ADDRESS) return "LIVE_PLAN_BAD_TARGET";
-    if (typeof lp.data !== "string" || !/^0x(?:[0-9a-fA-F]{2}){4,}$/.test(lp.data)) return "LIVE_PLAN_BAD_CALLDATA";
-    return null;
+  if (lp.kind !== "EOA" && lp.kind !== "V3") return "LIVE_PLAN_BAD_KIND";
+  if (!isValidAddress(lp.to) || lcStr(lp.to) === ZERO_ADDRESS) return "LIVE_PLAN_BAD_TARGET";
+  if (typeof lp.data !== "string" || !/^0x(?:[0-9a-fA-F]{2}){4,}$/.test(lp.data)) return "LIVE_PLAN_BAD_CALLDATA";
+  if (lp.kind === "V3") {
+    // the signer's V3 contract (evm_live_signer executeOne): { kind: "V3", to: executor, data, v3: { encode, floor, profitToWei } }
+    const v3 = lp.v3;
+    if (!v3 || typeof v3 !== "object") return "LIVE_PLAN_NO_V3_BINDING";
+    if (typeof v3.encode !== "function") return "LIVE_PLAN_V3_NO_ENCODE";
+    if (typeof v3.floor !== "bigint" || v3.floor <= 0n) return "LIVE_PLAN_V3_BAD_FLOOR";
+    if (typeof v3.profitToWei !== "function") return "LIVE_PLAN_V3_NO_PROFIT_TO_WEI";
   }
-  if (lp.kind === "V3") return lp.binding && typeof lp.binding === "object" ? null : "LIVE_PLAN_NO_BINDING";
-  return "LIVE_PLAN_BAD_KIND";
+  return null;
 }
 
 function sizeCascadeCandidate(source, c) {
   if (source === "aaveV3") {
     const r = sizeEvmFlashloanLiquidation(c.input);
     if (!r.profitable) return { ok: false, reason: r.reason || "NOT_PROFITABLE" };
-    return { ok: true, netProfitWei: r.plan.netProfitWei, gasUnits: r.plan.gasUnits, sized: r.plan, kind: r.kind };
+    const borrower = typeof c.input?.borrower === "string" && c.input.borrower ? lcStr(c.input.borrower) : null;
+    return {
+      ok: true, netProfitWei: r.plan.netProfitWei, gasUnits: r.plan.gasUnits, sized: r.plan, kind: r.kind,
+      ...(borrower ? { defaultConflictKey: `aaveV3:${borrower}` } : {}),
+    };
   }
   if (source === "compoundV3") {
     const r = planCompoundV3AtomicAbsorbBuy(c.input);
@@ -1961,6 +1984,8 @@ export function planKeeperCascadeOverdrive({
   for (const key of Object.keys(candidates)) {
     if (!CASCADE_SOURCES.includes(key)) throw new RangeError(`unknown cascade source ${String(key).slice(0, 32)}`);
   }
+  const batchMode = settings.batchMode ?? "NONCE_SEQUENCE";
+  if (!CASCADE_BATCH_MODES.includes(batchMode)) throw new RangeError("cascade batchMode must be NONCE_SEQUENCE or BATCH_STEPS");
   const rejected = [];
   const packable = [];
   const byId = new Map();
@@ -1998,6 +2023,11 @@ export function planKeeperCascadeOverdrive({
         rejected.push({ id, source, reason: "NON_POSITIVE_PROFIT" });
         continue;
       }
+      // one oversized candidate is rejected on its own (packCascadeBatch would otherwise throw for the whole cycle)
+      if (typeof sized.gasUnits !== "bigint" || sized.gasUnits < 1n || sized.gasUnits > CASCADE_MAX_CANDIDATE_GAS) {
+        rejected.push({ id, source, reason: "GAS_UNITS_OUT_OF_RANGE" });
+        continue;
+      }
       const conflictKey = typeof c.conflictKey === "string" && c.conflictKey ? c.conflictKey : sized.defaultConflictKey ?? id;
       byId.set(id, { source, candidate: c, sized });
       packable.push({ id, netProfitWei: sized.netProfitWei, gasUnits: sized.gasUnits, conflictKey: conflictKey.slice(0, 128) });
@@ -2007,8 +2037,8 @@ export function planKeeperCascadeOverdrive({
     candidates: packable,
     maxBatchGas: settings.maxBatchGas,
     maxBatchCount: settings.maxBatchCount,
-    mode: "NONCE_SEQUENCE",
-    baseNonce,
+    mode: batchMode,
+    ...(batchMode === "NONCE_SEQUENCE" ? { baseNonce } : {}),
   });
   // a supplied revert budget is shared by the whole batch (each accepted entry spends its worst case); absent, each
   // entry is bounded by the per-transaction cost cap alone
@@ -2032,7 +2062,7 @@ export function planKeeperCascadeOverdrive({
       id: e.id,
       source,
       kind: sized.kind,
-      relativeNonce: e.nonce,
+      ...(batchMode === "NONCE_SEQUENCE" ? { relativeNonce: e.nonce } : { stepIndex: e.stepIndex }),
       netProfitWei: e.netProfitWei,
       gasUnits: e.gasUnits,
       shouldSend: bid.shouldSend,
@@ -2043,9 +2073,9 @@ export function planKeeperCascadeOverdrive({
       netAfterBidWei: bid.netAfterBidWei,
     };
     entries.push(entry);
-    if (!bid.shouldSend) continue;
+    if (!bid.shouldSend || livePlanProblem) continue;
+    // only an entry that can actually reach the signer spends the shared revert budget
     if (budget !== null) budget -= bid.worstCaseTxCostWei;
-    if (livePlanProblem) continue;
     const lp = candidate.livePlan;
     const prior = typeof lp.expectedProfitWei === "bigint" ? lp.expectedProfitWei : null;
     signerPlans.push({
@@ -2064,7 +2094,7 @@ export function planKeeperCascadeOverdrive({
     liveForwarding: settings.liveForwarding === true,
     considered,
     rejected,
-    batch: { count: batch.count, totalGasUnits: batch.totalGasUnits, totalNetProfitWei: batch.totalNetProfitWei, skipped: batch.skipped },
+    batch: { mode: batchMode, count: batch.count, totalGasUnits: batch.totalGasUnits, totalNetProfitWei: batch.totalNetProfitWei, skipped: batch.skipped },
     entries,
     signerPlans,
   };
@@ -2084,6 +2114,11 @@ export function summarizeCascadeOverdrive(o) {
  */
 export async function activateKeeperArmedNativeKernels({ env = process.env, armed = false, importFn = null } = {}) {
   const optIn = strictFlagEnv(env, "KEEPER_ARMED_NATIVE_KERNELS");
+  if (armed === true && !optIn) {
+    // armed without the opt-in: drop any earlier native load so the exact JS twins govern armed execution
+    resetNativeKeeperKernels();
+    return null;
+  }
   if (!optIn || armed !== true) return null;
   return loadNativeKeeperKernels({ env, armedNativeLoad: true, force: true, ...(typeof importFn === "function" ? { importFn } : {}) });
 }

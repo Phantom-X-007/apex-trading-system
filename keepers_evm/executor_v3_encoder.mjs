@@ -735,9 +735,19 @@ export function parseRouteTable(raw, what = "routes") {
   return out;
 }
 
+const FLASH_KIND_IDS = new Set(Object.values(FLASH_KIND));
 const flashKindOf = (k) => {
-  if (typeof k === "number" || /^\d$/.test(String(k))) return Number(k);
-  const v = ownDispatch(FLASH_KIND, String(k ?? "").toUpperCase());
+  // strict: only a safe-integer id or a string (never an array / boolean / object coerced through String())
+  if (typeof k === "number") {
+    if (Number.isSafeInteger(k) && FLASH_KIND_IDS.has(k)) return k;
+    throw new LiveSignerError("V3_INVALID", "flash.kind must be MORPHO, BALANCER, AAVE or EULER");
+  }
+  if (typeof k !== "string") throw new LiveSignerError("V3_INVALID", "flash.kind must be MORPHO, BALANCER, AAVE or EULER");
+  if (/^\d$/.test(k)) {
+    if (FLASH_KIND_IDS.has(Number(k))) return Number(k);
+    throw new LiveSignerError("V3_INVALID", "flash.kind must be MORPHO, BALANCER, AAVE or EULER");
+  }
+  const v = ownDispatch(FLASH_KIND, k.toUpperCase());
   if (typeof v !== "number") throw new LiveSignerError("V3_INVALID", "flash.kind must be MORPHO, BALANCER, AAVE or EULER");
   return v;
 };
@@ -761,7 +771,10 @@ export const WRAPPED_NATIVE_BY_CHAIN = Object.freeze({
 export function isWrappedNativeToken(chainId, token) {
   const t = lc(token);
   if (t === NATIVE) return true;
-  const w = ownDispatch(WRAPPED_NATIVE_BY_CHAIN, Number(chainId));
+  // strict chain id: a safe integer or a canonical decimal string (never true, [1], "0x1" or " 1")
+  const cid = typeof chainId === "number" ? chainId : typeof chainId === "string" && /^[1-9]\d{0,15}$/.test(chainId) ? Number(chainId) : NaN;
+  if (!Number.isSafeInteger(cid) || cid <= 0) return false;
+  const w = ownDispatch(WRAPPED_NATIVE_BY_CHAIN, cid);
   return Boolean(w && t === w);
 }
 

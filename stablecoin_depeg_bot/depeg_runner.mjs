@@ -732,7 +732,13 @@ export async function runCycle({
   if (flashloanSizing) {
     try {
       const src = typeof flashloanSizing === "function" ? await flashloanSizing({ plans: scan.plans, nowMs }) : flashloanSizing;
-      if (src) flashSizing = applyDepegFlashloanSizing({ plans: scan.plans, acceptedIds: gateAcceptedIds, sizing: src });
+      if (!src || typeof src !== "object") {
+        // a configured sizing source that returns nothing vetoes every candidate (never falls back to unsized)
+        flashSizing = { schema: DEPEG_SIZING_WIRING_SCHEMA, error: "FLASHLOAN_SIZING_SOURCE_EMPTY", acceptedIds: new Set(), hints: new Map(), evaluations: [] };
+        appendEvent(eventsFile, { ts: nowMs, type: "FLASHLOAN_SIZING_ERROR", cycle, error: "FLASHLOAN_SIZING_SOURCE_EMPTY" });
+      } else {
+        flashSizing = applyDepegFlashloanSizing({ plans: scan.plans, acceptedIds: gateAcceptedIds, sizing: src });
+      }
     } catch (e) {
       // fail closed: a broken sizing source vetoes every candidate this cycle
       flashSizing = { schema: DEPEG_SIZING_WIRING_SCHEMA, error: errText(e), acceptedIds: new Set(), hints: new Map(), evaluations: [] };
@@ -838,7 +844,11 @@ export function applyDepegFlashloanSizing({ plans = [], acceptedIds = new Set(),
     const planChainId = Number.isSafeInteger(plan.chainId) ? plan.chainId : null;
     const input = ownEntry(byOpportunity, id);
     if (input === undefined || input === null) {
-      if (planChainId !== null && isL2RollupChain(planChainId)) {
+      if (planChainId === null) {
+        evaluations.push({ opportunityId: id, chainId: null, status: "VETOED", reason: "PLAN_CHAIN_UNKNOWN" });
+        continue;
+      }
+      if (isL2RollupChain(planChainId)) {
         evaluations.push({ opportunityId: id, chainId: planChainId, status: "VETOED", reason: "L2_L1_DATA_FEE_UNACCOUNTED" });
         continue;
       }
@@ -846,8 +856,16 @@ export function applyDepegFlashloanSizing({ plans = [], acceptedIds = new Set(),
       accepted.add(id);
       continue;
     }
-    const chainId = input.chainId ?? planChainId ?? 1;
-    if (planChainId !== null && Number(chainId) !== planChainId) {
+    if (input.chainId !== undefined && (typeof input.chainId !== "number" || !Number.isSafeInteger(input.chainId) || input.chainId <= 0)) {
+      evaluations.push({ opportunityId: id, chainId: planChainId, status: "VETOED", reason: "SIZING_CHAIN_INVALID" });
+      continue;
+    }
+    const chainId = input.chainId ?? planChainId;
+    if (chainId === null || chainId === undefined) {
+      evaluations.push({ opportunityId: id, chainId: null, status: "VETOED", reason: "PLAN_CHAIN_UNKNOWN" });
+      continue;
+    }
+    if (planChainId !== null && chainId !== planChainId) {
       evaluations.push({ opportunityId: id, chainId: planChainId, status: "VETOED", reason: "SIZING_CHAIN_MISMATCH" });
       continue;
     }
@@ -880,6 +898,8 @@ export function applyDepegFlashloanSizing({ plans = [], acceptedIds = new Set(),
     }
     accepted.add(id);
     hints.set(id, {
+      chainId: acct.chainId,
+      l1DataFeeWei: acct.l1DataFeeWei,
       lenderId: sized.lenderId,
       borrowAmount: sized.borrowAmount,
       priorityFeeHintWei: sized.priorityFeePerGasWei,
@@ -950,8 +970,118 @@ export function applyDepegSizingHints(builtPlans, hints) {
       ...bp,
       priorityFeeHintWei: h.priorityFeeHintWei,
       expectedProfitWei: prior !== null && prior < h.maxExpectedProfitWei ? prior : h.maxExpectedProfitWei,
+      ...(bp.v3 ? { v3: deductL1FeeFromV3(bp.v3, h.l1DataFeeWei) } : {}),
     };
   });
+}
+
+/**
+ * P0-1: the signer converts the live probed V3 minProfit with v3.profitToWei and judges it against L2 execution gas
+ * only. On an L2 the L1 data fee is a real cost too, so the converter deducts it: a probe at or below the L1 data fee
+ * becomes 0 wei (the signer refuses UNPROFITABLE: NET_BELOW_MIN) and every larger probe is judged net of it.
+ */
+export function deductL1FeeFromV3(v3, l1DataFeeWei) {
+  if (!v3 || typeof l1DataFeeWei !== "bigint" || l1DataFeeWei <= 0n || typeof v3.profitToWei !== "function") return v3;
+  const orig = v3.profitToWei;
+  return {
+    ...v3,
+    profitToWei: (raw) => {
+      const w = orig(raw);
+      return typeof w === "bigint" ? (w > l1DataFeeWei ? w - l1DataFeeWei : 0n) : null;
+    },
+  };
+}
+
+/** Canonical V3 flash kind of each depeg optimizer lender (UNIV4 / SKY_FLASH have no executor flash path). */
+const DEPEG_LENDER_FLASH_KIND = Object.freeze({ BALANCER: "BALANCER", MORPHO: "MORPHO", AAVE_V3: "AAVE" });
+const FLASH_KIND_NAME_BY_ID = Object.freeze({ 0: "MORPHO", 1: "BALANCER", 2: "AAVE", 3: "EULER" });
+
+function routeFlashKindName(kind) {
+  if (typeof kind === "number" && Number.isSafeInteger(kind)) return Object.hasOwn(FLASH_KIND_NAME_BY_ID, kind) ? FLASH_KIND_NAME_BY_ID[kind] : null;
+  if (typeof kind !== "string") return null;
+  if (/^\d$/.test(kind)) return Object.hasOwn(FLASH_KIND_NAME_BY_ID, kind) ? FLASH_KIND_NAME_BY_ID[kind] : null;
+  const k = kind.toUpperCase();
+  return Object.values(FLASH_KIND_NAME_BY_ID).includes(k) ? k : null;
+}
+
+/** P2-3: a route whose chain differs from its scan plan's chain never binds. */
+export function reconcileDepegRouteChains(plans, acceptedIds, routes) {
+  const out = new Set(acceptedIds ?? []);
+  const skipped = [];
+  for (const p of Array.isArray(plans) ? plans : []) {
+    const id = p?.opportunityId;
+    if (!id || !out.has(id)) continue;
+    const route = routes?.get?.(String(id).toLowerCase());
+    if (!route || !Number.isSafeInteger(p.chainId)) continue;
+    if (Number(route.chainId) !== p.chainId) {
+      out.delete(id);
+      skipped.push({ id: `stable_depeg:${id}`, reason: `ROUTE_CHAIN_MISMATCH: route ${String(route.chainId).slice(0, 12)} != plan ${p.chainId}` });
+    }
+  }
+  return { acceptedIds: out, skipped };
+}
+
+/**
+ * P1-5: a sized opportunity binds only to a route that executes what was sized: same chain, a FLASH_STEPS route (a
+ * BATCH_STEPS route cannot carry the sized flash loan), the same lender (BALANCER / MORPHO / AAVE_V3 -> AAVE), and
+ * either a FROM_PLAN amount or a fixed amount equal to the sized borrow. Anything else is vetoed.
+ */
+export function reconcileDepegSizingWithRoutes(plans, acceptedIds, hints, routes) {
+  const out = new Set(acceptedIds ?? []);
+  const skipped = [];
+  const veto = (id, reason) => {
+    out.delete(id);
+    skipped.push({ id: `stable_depeg:${id}`, reason });
+  };
+  for (const p of Array.isArray(plans) ? plans : []) {
+    const id = p?.opportunityId;
+    if (!id || !out.has(id)) continue;
+    const h = hints?.get?.(id);
+    const route = routes?.get?.(String(id).toLowerCase());
+    if (!h || !route) continue;
+    if (Number(route.chainId) !== h.chainId) {
+      veto(id, "SIZING_ROUTE_CHAIN_MISMATCH");
+      continue;
+    }
+    if (route.path !== "FLASH_STEPS") {
+      veto(id, "SIZING_ROUTE_NOT_FLASH");
+      continue;
+    }
+    const want = Object.hasOwn(DEPEG_LENDER_FLASH_KIND, h.lenderId) ? DEPEG_LENDER_FLASH_KIND[h.lenderId] : null;
+    if (want === null) {
+      veto(id, `SIZING_LENDER_NOT_EXECUTABLE: ${String(h.lenderId).slice(0, 24)}`);
+      continue;
+    }
+    if (routeFlashKindName(route.flash?.kind) !== want) {
+      veto(id, `SIZING_LENDER_MISMATCH: sized ${h.lenderId}, route ${String(route.flash?.kind).slice(0, 24)}`);
+      continue;
+    }
+    const amt = route.flash?.amount;
+    if (amt !== "FROM_PLAN") {
+      let fixed = null;
+      try {
+        fixed = typeof amt === "bigint" ? amt : /^\d{1,78}$/.test(String(amt ?? "")) ? BigInt(String(amt)) : null;
+      } catch {
+        fixed = null;
+      }
+      if (fixed !== h.borrowAmount) {
+        veto(id, "SIZING_AMOUNT_MISMATCH");
+        continue;
+      }
+    } else {
+      let scale = null;
+      try {
+        scale = BigInt(route.flashUsdMicroToRaw);
+      } catch {
+        scale = null;
+      }
+      if (scale === null || scale <= 0n || h.borrowAmount / scale <= 0n) {
+        veto(id, "SIZING_FROM_PLAN_UNSCALABLE");
+        continue;
+      }
+    }
+  }
+  return { acceptedIds: out, skipped };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1402,10 +1532,15 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
     session,
     isAtomicRoute: (opportunityId) => atomicRouteIds.has(String(opportunityId ?? "").toLowerCase()),
     async execute({ plans, acceptedIds, flashSizing = null }) {
+      // route chain must be the plan's chain; with sizing, the route must execute exactly what was sized
+      const chainChecked = reconcileDepegRouteChains(plans, acceptedIds, routes);
+      const rec = flashSizing
+        ? reconcileDepegSizingWithRoutes(plans, chainChecked.acceptedIds, flashSizing, routes)
+        : { acceptedIds: chainChecked.acceptedIds, skipped: [] };
       const sizedPlans = flashSizing ? applyDepegSizedBorrow(plans, flashSizing, routes) : plans;
-      const built = buildDepegLivePlans({ plans: sizedPlans, acceptedIds, routes, executorByChain, nativeUsdMicro: nativeUsdFor });
+      const built = buildDepegLivePlans({ plans: sizedPlans, acceptedIds: rec.acceptedIds, routes, executorByChain, nativeUsdMicro: nativeUsdFor });
       const res = await session.executePlans(flashSizing ? applyDepegSizingHints(built.plans, flashSizing) : built.plans);
-      return { ...res, planSkips: built.skipped };
+      return { ...res, planSkips: [...chainChecked.skipped, ...rec.skipped, ...built.skipped] };
     },
     statusFields: () => session.statusFields(),
     close: () => session.close(),

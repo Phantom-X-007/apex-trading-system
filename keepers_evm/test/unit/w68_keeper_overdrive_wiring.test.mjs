@@ -10,11 +10,17 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 
 import { GWEI, WAD } from "../../flashloan_cascade_planner.mjs";
+import * as S from "../../evm_live_signer.mjs";
+import * as E from "../../executor_v3_encoder.mjs";
+import { createKeeperBreaker } from "../../evm_rpc.mjs";
+import { armedEnv, createMockEvm, tempDir, writeKeyFile } from "./live_harness.mjs";
 import {
   CASCADE_OVERDRIVE_SCHEMA,
   LIVE_BROADCAST_CAPABLE,
   activateKeeperArmedNativeKernels,
   keeperCascadeSettings,
+  keeperDynamicBidSpec,
+  openKeeperLive,
   loadRunnerConfig,
   planKeeperCascadeOverdrive,
   runKeeperCycle,
@@ -423,5 +429,204 @@ describe("W68 shared revert budget across a cascade batch", () => {
     if (second.shouldSend) assert.ok(spent + second.worstCaseTxCostWei <= 60_000_000_000_000_000n);
     else assert.equal(second.vetoReason, "REVERT_BUDGET_EXHAUSTED");
     assert.equal(out.signerPlans.length, out.entries.filter((e) => e.shouldSend).length);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// PR #715 review round 1 (P0-3, P1-1, P1-3, P2-1, P2-2, P2-4)
+// ---------------------------------------------------------------------------------------------------------------
+
+const A = (n) => `0x${n.toString(16).padStart(40, "0")}`;
+const EXECUTOR = A(0xe9e9);
+const WETH = E.WRAPPED_NATIVE_BY_CHAIN[1];
+const v3Route = () => ({
+  chainId: 1, path: "FLASH_STEPS", profitToken: WETH, minProfit: "1000000000000000",
+  flash: { kind: "BALANCER", provider: A(0xba), loanToken: WETH, amount: "1000000000000000000" },
+  steps: [
+    { kind: "uniV3ExactInputSingle", router: A(0x33), tokenIn: WETH, tokenOut: A(0x31), fee: 100, recipient: "$EXECUTOR" },
+    { kind: "erc4626Redeem", vault: A(0x31), asset: WETH, receiver: "$EXECUTOR", owner: "$EXECUTOR" },
+  ],
+});
+const boundV3Plan = () => {
+  const { chainId, binding } = E.bindV3Route(v3Route(), { executor: EXECUTOR });
+  return { chainId, kind: "V3", to: EXECUTOR, data: binding.data, value: 0n, v3: binding };
+};
+const flashExecutor = (actual) => ({ to, data }) => {
+  if (to !== EXECUTOR) return null;
+  if (data.slice(0, 10) !== E.V3_SELECTORS.executeFlashSteps) return { revert: E.encodeV3Error("Unauthorized()") };
+  const minProfit = E.abiDecode(["uint8", "address", "address", "uint256", `${E.STEP_TUPLE}[]`, "address", "uint256"], `0x${data.slice(10)}`)[6];
+  return minProfit > actual ? { revert: E.encodeV3Error("InsufficientProfit(uint256,uint256)", [actual, minProfit]) } : { result: "0x" };
+};
+const jsonBig = (x) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
+
+describe("P0-3: V3 cascade plans use the signer's { to, data, v3: { encode, floor, profitToWei } } contract", () => {
+  it("a real bound V3 cascade plan is forwarded and broadcasts through openKeeperLive; a { binding: {} } stub is refused", async () => {
+    const out = planKeeperCascadeOverdrive({
+      candidates: {
+        aaveV3: [
+          { id: "real", input: aaveInput(), livePlan: boundV3Plan() },
+          { id: "stub", input: aaveInput({ minNetProfitDebt: 101n * E6 }), conflictKey: "stub", livePlan: { chainId: 1, kind: "V3", binding: {} } },
+          { id: "stub2", input: aaveInput({ minNetProfitDebt: 102n * E6 }), conflictKey: "stub2", livePlan: { ...boundV3Plan(), v3: { encode: () => "0x", floor: 0n, profitToWei: () => 1n } } },
+        ],
+      },
+      baseFeeWei: 10n * GWEI,
+      settings: settings(),
+    });
+    const why = Object.fromEntries(out.entries.map((e) => [e.id, e.vetoReason]));
+    assert.equal(why["aaveV3:real"], null);
+    assert.equal(why["aaveV3:stub"], "LIVE_PLAN_BAD_TARGET");
+    assert.equal(why["aaveV3:stub2"], "LIVE_PLAN_V3_BAD_FLOOR");
+    assert.deepEqual(out.signerPlans.map((p) => p.id), ["cascade:aaveV3:real"]);
+
+    const dir = tempDir();
+    const mock = createMockEvm({ executor: EXECUTOR, onCall: flashExecutor(WAD) });
+    try {
+      const env = armedEnv("KEEPER", { keyFile: writeKeyFile(dir), executor: EXECUTOR, extra: { KEEPER_STATE_DIR: path.join(dir, "state") } });
+      const config = loadRunnerConfig({ ...env, KEEPER_LIVE_ARMED: "0" });
+      const breaker = createKeeperBreaker({ statePath: config.breakerStatePath, haltPath: config.haltPath });
+      const live = await openKeeperLive({ env, config, armedConfig: S.resolveLiveArming(env, keeperDynamicBidSpec(env)).config, breaker, deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } } });
+      try {
+        // the stub, had it been forwarded, is refused by the signer before any signature
+        const stub = await live.execute({ keepers: {}, ethPriceUsdWad: 3_000n * WAD, cascadePlans: [{ id: "x", source: "cascade_aaveV3", chainId: 1, kind: "V3", binding: {}, expectedProfitWei: WAD }] });
+        assert.equal(stub.broadcast, 0);
+        assert.equal(stub.results[0].outcome, "PLAN_INVALID");
+        assert.equal(mock.state.relayLog.length, 0);
+        const res = await live.execute({ keepers: {}, ethPriceUsdWad: 3_000n * WAD, cascadePlans: out.signerPlans });
+        assert.equal(res.broadcast, 1, jsonBig(res.results));
+        const sent = S.parseSignedEip1559(mock.bundleTxs()[0]);
+        assert.equal(sent.tx.data.slice(0, 10), E.V3_SELECTORS.executeFlashSteps);
+      } finally {
+        live.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("P1-1: a cascade source can never enable signer forwarding", () => {
+  const mkConfig = (dir) =>
+    loadRunnerConfig({ KEEPER_LIVE_ARMED: "0", KEEPER_STATE_DIR: dir, KEEPER_ENABLE_PEGKEEPER: "0", KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0" });
+  for (const [label, cascadeCfg] of [["KEEPER_CASCADE_LIVE_PLANS=0", keeperCascadeSettings({})], ["no runner cascade settings", undefined]]) {
+    it(`${label}: src.settings { liveForwarding: true } is ignored`, async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "w68-keeper-"));
+      try {
+        const config = mkConfig(dir);
+        if (cascadeCfg) config.cascade = cascadeCfg;
+        let seen = null;
+        const live = { execute: async (a) => ((seen = a), { planned: 0, broadcast: 0, results: [] }), statusFields: () => ({}) };
+        const out = await runKeeperCycle({
+          config, live, now: () => 1_000,
+          cascade: { candidates: { aaveV3: [{ id: "whale", input: aaveInput(), livePlan: eoaPlan() }] }, baseFeeWei: 10n * GWEI, settings: { ...keeperCascadeSettings({}), liveForwarding: true } },
+        });
+        assert.equal(out.cascadeOverdrive.liveForwarding, false);
+        assert.equal("cascadePlans" in seen, false);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+describe("P1-3: armed without KEEPER_ARMED_NATIVE_KERNELS=1 resets to the exact JS twins", () => {
+  after(async () => {
+    clearKeeperArmedDemotionLatch();
+    await loadNativeKeeperKernels({ env: { KEEPER_LIVE_ARMED: "0" }, force: true });
+  });
+  it("a native engine loaded earlier is dropped when armed and not opted in", async () => {
+    clearKeeperArmedDemotionLatch();
+    await loadNativeKeeperKernels({
+      env: { KEEPER_LIVE_ARMED: "0" },
+      importFn: async () => ({
+        nativeLoaded: true,
+        fleet_kernels_contract: () => FLEET_KERNELS_CONTRACT,
+        mc_erc4626_pendle_quote: (i) => mcErc4626PendleQuoteTwin(i),
+        mc_pga_nash_tip_wei: (...a) => mcPgaNashTipWeiTwin(...a),
+      }),
+      force: true,
+    });
+    assert.equal(nativeKeeperKernelsStatus().activeEngine, "native_rust_napi");
+    for (const flag of [undefined, "0", ""]) {
+      const env = { KEEPER_LIVE_ARMED: "1", ...(flag === undefined ? {} : { KEEPER_ARMED_NATIVE_KERNELS: flag }) };
+      assert.equal(await activateKeeperArmedNativeKernels({ env, armed: true }), null);
+      const st = nativeKeeperKernelsStatus();
+      assert.equal(st.activeEngine, "js_twin");
+      assert.equal(st.armedMode, false);
+    }
+    // disarmed: untouched (the dry-run plane keeps its own choice)
+    assert.equal(await activateKeeperArmedNativeKernels({ env: { KEEPER_LIVE_ARMED: "0" }, armed: false }), null);
+  });
+});
+
+describe("P2-1 / P2-2: candidate isolation, batch mode, budget order and borrower conflicts", () => {
+  it("an oversized candidate is rejected alone; the rest still pack", () => {
+    const out = planKeeperCascadeOverdrive({
+      candidates: {
+        aaveV3: [{ id: "ok", input: aaveInput() }, { id: "huge", input: aaveInput({ gasUnits: 31_000_000n }) }],
+        skyClipper: [{ id: "huge-sky", input: skyInput(), gasUnits: 31_000_000n }],
+      },
+      baseFeeWei: 10n * GWEI,
+      settings: settings(),
+    });
+    const why = Object.fromEntries(out.rejected.map((r) => [r.id, r.reason]));
+    assert.equal(why["skyClipper:huge-sky"], "GAS_UNITS_OUT_OF_RANGE");
+    assert.equal(why["aaveV3:huge"], "PLANNER_BIGINT_ABOVE_MAX");
+    assert.deepEqual(out.entries.map((e) => e.id), ["aaveV3:ok"]);
+  });
+
+  it("BATCH_STEPS mode is honoured (step indexes, overhead), invalid modes refuse", () => {
+    const out = planKeeperCascadeOverdrive({
+      candidates: { aaveV3: [{ id: "ok", input: aaveInput() }], compoundV3: [{ id: "c", input: cometInput() }] },
+      baseFeeWei: 10n * GWEI,
+      settings: settings({ batchMode: "BATCH_STEPS" }),
+    });
+    assert.equal(out.batch.mode, "BATCH_STEPS");
+    assert.deepEqual(out.entries.map((e) => e.stepIndex), [0, 1]);
+    assert.ok(out.entries.every((e) => !("relativeNonce" in e)));
+    assert.equal(keeperCascadeSettings({ KEEPER_CASCADE_BATCH_MODE: "BATCH_STEPS" }).batchMode, "BATCH_STEPS");
+    assert.throws(() => keeperCascadeSettings({ KEEPER_CASCADE_BATCH_MODE: "PARALLEL" }), /KEEPER_CASCADE_BATCH_MODE/);
+    assert.throws(() => planKeeperCascadeOverdrive({ candidates: {}, baseFeeWei: 1n, settings: settings({ batchMode: "X" }) }), /batchMode/);
+  });
+
+  it("planning-only entries never drain the revert budget ahead of a live plan", () => {
+    const out = planKeeperCascadeOverdrive({
+      candidates: {
+        aaveV3: [{ id: "plan-only", input: aaveInput() }], // ranks first (best profit per gas), no livePlan
+        compoundV3: [{ id: "live", input: cometInput(), livePlan: eoaPlan() }],
+      },
+      baseFeeWei: 10n * GWEI,
+      revertBudgetRemainingWei: 51_000_000_000_000_000n,
+      settings: settings(),
+    });
+    assert.equal(out.entries[0].id, "aaveV3:plan-only");
+    assert.equal(out.entries[0].vetoReason, "NO_LIVE_PLAN");
+    const live = out.entries.find((e) => e.id === "compoundV3:live");
+    assert.equal(live.shouldSend, true, jsonBig(live));
+    assert.deepEqual(out.signerPlans.map((p) => p.id), ["cascade:compoundV3:live"]);
+  });
+
+  it("two Aave liquidations of the same borrower never share a batch", () => {
+    const out = planKeeperCascadeOverdrive({
+      candidates: { aaveV3: [{ id: "a", input: { ...aaveInput(), borrower: "0xAbC0000000000000000000000000000000000001" } }, { id: "b", input: { ...aaveInput({ minNetProfitDebt: 101n * E6 }), borrower: "0xabc0000000000000000000000000000000000001" } }] },
+      baseFeeWei: 10n * GWEI,
+      settings: settings(),
+    });
+    assert.equal(out.entries.length, 1);
+    assert.deepEqual(out.batch.skipped.map((x) => x.reason), ["CONFLICT_KEY"]);
+  });
+});
+
+describe("P2-4: encoder flash kind and chain id inputs are strict", () => {
+  const route = (kind) => ({ ...v3Route(), flash: { ...v3Route().flash, kind } });
+  it("flash.kind refuses arrays, booleans, objects and unknown ids", () => {
+    for (const bad of [["MORPHO"], true, { toString: () => "MORPHO" }, 7, 1.5, "9", null]) {
+      assert.throws(() => E.bindV3Route(route(bad), { executor: EXECUTOR }), /flash\.kind/, jsonBig(bad));
+    }
+    for (const good of ["MORPHO", "balancer", 2, "3"]) assert.ok(E.bindV3Route(route(good), { executor: EXECUTOR }).binding);
+  });
+  it("isWrappedNativeToken accepts only safe-integer or canonical decimal chain ids", () => {
+    assert.equal(isWrappedNativeToken(1, WETH), true);
+    assert.equal(isWrappedNativeToken("1", WETH), true);
+    for (const bad of [true, [1], "0x1", " 1", "01", 1.0000001, {}, null]) assert.equal(isWrappedNativeToken(bad, WETH), false, jsonBig(bad));
   });
 });

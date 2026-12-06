@@ -6,12 +6,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import * as S from "../../../keepers_evm/evm_live_signer.mjs";
+import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
+import { SEQUENCER_URL, armedEnv, createMockEvm, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { depegLiveSpec } from "../../depeg_live_plans.mjs";
 import {
   DEPEG_SIZING_WIRING_SCHEMA,
   applyDepegFlashloanSizing,
   applyDepegSizedBorrow,
   applyDepegSizingHints,
   buildConfig,
+  deductL1FeeFromV3,
+  openDepegLive,
+  reconcileDepegRouteChains,
+  reconcileDepegSizingWithRoutes,
   runCycle,
 } from "../../depeg_runner.mjs";
 import { isL2RollupChain, sizeDepegFlashloan } from "../../depeg_flashloan_optimizer.mjs";
@@ -222,4 +230,144 @@ describe("W68 runCycle flashloan sizing wiring", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// PR #715 review round 1 (P0-1, P1-2, P1-5, P2-3)
+// ---------------------------------------------------------------------------------------------------------------
+
+const A = (n) => `0x${n.toString(16).padStart(40, "0")}`;
+const EXECUTOR = A(0xe8e8);
+const BASE_WETH = E.WRAPPED_NATIVE_BY_CHAIN[8453];
+const L1_FEE = 2_000_000_000_000_000n; // 0.002 ETH L1 data fee
+const baseFlashRoute = (over = {}) => ({
+  chainId: 8453, path: "FLASH_STEPS", profitToken: BASE_WETH, minProfit: "1000", flashUsdMicroToRaw: "1",
+  flash: { kind: "AAVE", provider: A(0xaa), loanToken: BASE_WETH, amount: "FROM_PLAN" },
+  steps: [
+    { kind: "uniV3ExactInputSingle", router: A(0x33), tokenIn: BASE_WETH, tokenOut: A(0x31), fee: 100, recipient: "$EXECUTOR" },
+    { kind: "erc4626Redeem", vault: A(0x31), asset: BASE_WETH, receiver: "$EXECUTOR", owner: "$EXECUTOR" },
+  ],
+  ...over,
+});
+const baseSizing = (over = {}) => sizingInput({
+  chainId: 8453, baseFeePerGasWei: GWEI / 100n, l1DataFeeWei: L1_FEE, lenders: [{ id: "AAVE_V3", capacity: 2_000_000n * USDC_1 }], ...over,
+});
+const flashExecutor = (actual) => ({ to, data }) => {
+  if (to !== EXECUTOR) return null;
+  if (data.slice(0, 10) !== E.V3_SELECTORS.executeFlashSteps) return { revert: E.encodeV3Error("Unauthorized()") };
+  const minProfit = E.abiDecode(["uint8", "address", "address", "uint256", `${E.STEP_TUPLE}[]`, "address", "uint256"], `0x${data.slice(10)}`)[6];
+  return minProfit > actual ? { revert: E.encodeV3Error("InsufficientProfit(uint256,uint256)", [actual, minProfit]) } : { result: "0x" };
+};
+
+async function runBaseLive({ actual, route = baseFlashRoute(), sizing = baseSizing() }) {
+  const dir = tempDir();
+  const mock = createMockEvm({ chainId: 8453, executor: EXECUTOR, baseFeeWei: GWEI / 100n, onCall: flashExecutor(actual) });
+  try {
+    const keyFile = writeKeyFile(dir);
+    const env = {
+      ...armedEnv("STABLE_DEPEG", { keyFile, chainId: 8453, executor: EXECUTOR, extra: { STABLE_DEPEG_SUBMIT_MODE_8453: "sequencer", STABLE_DEPEG_SEQUENCER_URLS_8453: SEQUENCER_URL } }),
+      STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ "base-x": route }),
+    };
+    const cfg = buildConfig({ ...env, STABLE_DEPEG_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "s") });
+    const live = await openDepegLive({
+      env, cfg, armedConfig: S.resolveLiveArming(env, depegLiveSpec(env)).config,
+      breaker: createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now: () => NOW }),
+      deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } }, now: () => NOW,
+    });
+    try {
+      const plans = [{ opportunityId: "base-x", chainId: 8453, optimalFlashUsdMicro: 1n }];
+      const gated = applyDepegFlashloanSizing({ plans, acceptedIds: new Set(["base-x"]), sizing: { byOpportunity: { "base-x": sizing } } });
+      const out = await live.execute({ plans, acceptedIds: gated.acceptedIds, flashSizing: gated.hints });
+      return { out, mock, gated };
+    } finally {
+      live.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe("P0-1: a live V3 probe at or below the L1 data fee never broadcasts on Base 8453", () => {
+  it("probe 0.001 ETH (> L2 execution gas, < 0.002 ETH L1 data fee) -> UNPROFITABLE: NET_BELOW_MIN, broadcast 0", async () => {
+    const { out, mock, gated } = await runBaseLive({ actual: 1_000_000_000_000_000n });
+    assert.equal(gated.acceptedIds.has("base-x"), true, "sizing alone accepts it (large modelled edge)");
+    assert.equal(out.broadcast, 0);
+    assert.equal(out.results[0].outcome, "UNPROFITABLE");
+    assert.match(out.results[0].reason, /^NET_BELOW_MIN/);
+    assert.equal(mock.state.sequencerLog.length, 0);
+  });
+  it("control: a probe well above the L1 data fee still broadcasts", async () => {
+    const { out, mock } = await runBaseLive({ actual: 50_000_000_000_000_000n });
+    assert.equal(out.broadcast, 1, JSON.stringify(out.results, (_, v) => (typeof v === "bigint" ? String(v) : v)));
+    assert.equal(mock.state.sequencerLog.length, 1);
+  });
+  it("deductL1FeeFromV3 converts net of the L1 fee and keeps unknown conversions unknown", () => {
+    const v3 = deductL1FeeFromV3({ profitToWei: (r) => (r === 7n ? null : r) }, 100n);
+    assert.equal(v3.profitToWei(150n), 50n);
+    assert.equal(v3.profitToWei(100n), 0n);
+    assert.equal(v3.profitToWei(7n), null);
+    const same = { profitToWei: (r) => r };
+    assert.equal(deductL1FeeFromV3(same, 0n), same);
+  });
+});
+
+describe("P1-5: sized hints bind only to the route that executes what was sized", () => {
+  const hints = new Map([["x", { chainId: 8453, lenderId: "AAVE_V3", borrowAmount: 5_000_000n, l1DataFeeWei: L1_FEE }]]);
+  const plans = [{ opportunityId: "x", chainId: 8453 }];
+  const run = (route) => reconcileDepegSizingWithRoutes(plans, new Set(["x"]), hints, new Map([["x", route]]));
+  it("vetoes lender mismatch, BATCH_STEPS, fixed-amount mismatch, unexecutable lenders and chain mismatch", () => {
+    assert.equal(run(baseFlashRoute()).acceptedIds.has("x"), true);
+    assert.equal(run(baseFlashRoute({ flash: { ...baseFlashRoute().flash, kind: 2 } })).acceptedIds.has("x"), true, "numeric AAVE id matches");
+    assert.match(run(baseFlashRoute({ flash: { ...baseFlashRoute().flash, kind: "BALANCER" } })).skipped[0].reason, /^SIZING_LENDER_MISMATCH/);
+    assert.equal(run(baseFlashRoute({ path: "BATCH_STEPS" })).skipped[0].reason, "SIZING_ROUTE_NOT_FLASH");
+    assert.equal(run(baseFlashRoute({ flash: { ...baseFlashRoute().flash, amount: "4999999" } })).skipped[0].reason, "SIZING_AMOUNT_MISMATCH");
+    assert.equal(run(baseFlashRoute({ flash: { ...baseFlashRoute().flash, amount: "5000000" } })).acceptedIds.has("x"), true, "exact fixed amount ok");
+    assert.equal(run(baseFlashRoute({ chainId: 1 })).skipped[0].reason, "SIZING_ROUTE_CHAIN_MISMATCH");
+    const sky = reconcileDepegSizingWithRoutes(plans, new Set(["x"]), new Map([["x", { ...hints.get("x"), lenderId: "SKY_FLASH" }]]), new Map([["x", baseFlashRoute()]]));
+    assert.match(sky.skipped[0].reason, /^SIZING_LENDER_NOT_EXECUTABLE/);
+  });
+  it("end to end: a lender-mismatched route never reaches the signer", async () => {
+    const { out, mock } = await runBaseLive({ actual: 50_000_000_000_000_000n, route: baseFlashRoute({ flash: { ...baseFlashRoute().flash, kind: "BALANCER" } }) });
+    assert.equal(out.broadcast, 0);
+    assert.equal(out.results.length, 0);
+    assert.ok(out.planSkips.some((sk) => /^SIZING_LENDER_MISMATCH/.test(sk.reason)));
+    assert.equal(mock.state.sequencerLog.length, 0);
+  });
+});
+
+describe("P2-3: chains are strict and routes must match the plan's chain", () => {
+  it("route chain != plan chain is vetoed; strict sizing chainId; unknown plan chain fails closed", () => {
+    const rc = reconcileDepegRouteChains([{ opportunityId: "x", chainId: 1 }], new Set(["x"]), new Map([["x", baseFlashRoute()]]));
+    assert.equal(rc.acceptedIds.size, 0);
+    assert.match(rc.skipped[0].reason, /^ROUTE_CHAIN_MISMATCH/);
+    const out = applyDepegFlashloanSizing({
+      plans: [{ opportunityId: "t", chainId: 1 }, { opportunityId: "s", chainId: 1 }, { opportunityId: "u" }],
+      acceptedIds: new Set(["t", "s", "u"]),
+      sizing: { byOpportunity: { t: sizingInput({ chainId: true }), s: sizingInput({ chainId: "1" }) } },
+    });
+    const by = Object.fromEntries(out.evaluations.map((e) => [e.opportunityId, e.reason]));
+    assert.equal(by.t, "SIZING_CHAIN_INVALID");
+    assert.equal(by.s, "SIZING_CHAIN_INVALID");
+    assert.equal(by.u, "PLAN_CHAIN_UNKNOWN");
+    assert.equal(out.acceptedIds.size, 0);
+  });
+});
+
+describe("P1-2: a configured sizing source that returns nothing fails closed", () => {
+  for (const [label, src] of [["null", () => null], ["undefined", async () => undefined], ["non-object", () => 7]]) {
+    it(`flashloanSizing -> ${label}: no candidate reaches the signer`, async () => {
+      const dir = tmp();
+      try {
+        const cfg = buildConfig(DISARMED, { stateDir: dir });
+        const breaker = createCircuitBreaker({ stateDir: dir, ...cfg.breaker, now: () => NOW });
+        const sink = {};
+        const live = { isAtomicRoute: () => true, execute: async (a) => ((sink.args = a), { planned: 0, broadcast: 0, results: [] }), statusFields: () => ({}) };
+        const doc = await runCycle({ cfg, now: () => NOW, cycle: 1, sample: true, breaker, say: () => {}, live, flashloanSizing: src });
+        assert.equal(sink.args.acceptedIds.size, 0);
+        assert.equal(doc.flashloanSizing.error, "FLASHLOAN_SIZING_SOURCE_EMPTY");
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
 });
