@@ -3041,7 +3041,7 @@ def build_demo_mev_intelligence_dataset() -> dict[str, Any]:
         "gas_sleeves": gas_sleeves,
         "ltv_buckets": ltv_buckets,
         "apex_trading_address": "0x111100000000000000000000000000000000aa11",
-        "intafaced_builder_address": "0x222200000000000000000000000000000000bb22",
+        "intafaced_builder_address": None,
     }
 
 

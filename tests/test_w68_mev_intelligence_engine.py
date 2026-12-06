@@ -759,6 +759,7 @@ def test_tampered_radar_sha256_and_unmasked_radar_rejected_fail_closed() -> None
 
 def test_unified_report_seal_constant_time_verify_and_tamper_rejection() -> None:
     demo = build_demo_mev_intelligence_dataset()
+    assert demo["intafaced_builder_address"] is None
     report = build_mev_intelligence_report(
         now_ms=demo["now_ms"],
         radar_report=demo["radar_report"],
