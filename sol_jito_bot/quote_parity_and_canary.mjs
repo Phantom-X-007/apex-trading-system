@@ -135,6 +135,11 @@ export const JUPITER_SWAP_VARIANTS = Object.freeze({
   40: Object.freeze({ name: "RaydiumClmmV2", payloadMax: Object.freeze([]) }),
   46: Object.freeze({ name: "RaydiumCP", payloadMax: Object.freeze([]) }),
   47: Object.freeze({ name: "WhirlpoolSwapV2", payloadMax: Object.freeze([1, 0]) }),
+  // SanctumSV2 { src_lst_value_calc_accs: u8, dst_lst_value_calc_accs: u8, src_lst_index: u32, dst_lst_index: u32 } (10 fixed bytes)
+  135: Object.freeze({ name: "SanctumSV2", payloadMax: Object.freeze([255, 255, 255, 255, 255, 255, 255, 255, 255, 255]) }),
+  // PumpSwap V4 buy/sell (each 1 Borsh bool) — verified against Jupiter on-chain IDL C88XWfp26heEmDkmfSzeXP7Fd7GQJ2j9dDTUsyiZbUTa
+  193: Object.freeze({ name: "PumpSwapBuyV4", payloadMax: Object.freeze([1]) }),
+  194: Object.freeze({ name: "PumpSwapSellV4", payloadMax: Object.freeze([1]) }),
 });
 export const MAX_JUPITER_ROUTE_STEPS = 16;
 

@@ -56,8 +56,8 @@ function jupRoute({ steps = [[17, 1]], inAmount = 210n * SOL, quotedOut = NEED, 
   return { programId: S.JUPITER_V6_PROGRAM_ID, keys, data };
 }
 
-function jupShared({ steps = [[17, 0]], inAmount = BORROW, quotedOut = 210n * SOL, source = WSOL_ATA, sourceMint = S.WSOL_MINT, dest = LST_ATA } = {}) {
-  const data = Buffer.concat([S.anchorDiscriminator("shared_accounts_route"), Buffer.from([3]), plan(steps), tail({ inAmount, quotedOut, slip: 30 })]);
+function jupShared({ steps = [[17, 0]], inAmount = BORROW, quotedOut = 211n * SOL, slip = 30, source = WSOL_ATA, sourceMint = S.WSOL_MINT, dest = LST_ATA } = {}) {
+  const data = Buffer.concat([S.anchorDiscriminator("shared_accounts_route"), Buffer.from([3]), plan(steps), tail({ inAmount, quotedOut, slip })]);
   const keys = [ro(S.SPL_TOKEN_PROGRAM_ID), ro(pubkeyFor("w67-jup-program-authority")), { pubkey: PAYER, isSigner: true, isWritable: false }, rw(source),
     rw(pubkeyFor("w67-jup-prog-src")), rw(pubkeyFor("w67-jup-prog-dst")), rw(dest), ro(sourceMint), ro(JITOSOL), ro(S.JUPITER_V6_PROGRAM_ID),
     ro(S.JUPITER_V6_PROGRAM_ID), ro(pubkeyFor("w67-jup-event-authority")), ro(S.JUPITER_V6_PROGRAM_ID), rw(POOL)];
@@ -84,7 +84,7 @@ const floor = (middle) => {
     return { refused: err.code, message: err.message };
   }
 };
-const leg1 = () => orca({ amount: BORROW, threshold: 1n }); // WSOL (a) -> LST (b), exact in = the borrow
+const leg1 = () => orca({ amount: BORROW, threshold: 210n * SOL }); // WSOL (a) -> LST (b), exact in = borrow, minOut funds leg 2
 
 test("P2-1: a fake tail appended after the real `route` tail is refused (Anchor reads the first, real tail)", () => {
   // Real tail: quoted_out 1, slippage 10,000 (on-chain minimum 0). Fake tail after it claims the full floor.
@@ -136,12 +136,12 @@ test("P2-2: an earlier exact-OUT leg in the flash window is refused (it may spen
 test("P2-2: the window's exact-in WSOL input may not exceed the borrow", () => {
   assert.equal(floor([orca({ amount: BORROW + 1n, threshold: 1n }), jupRoute()]).refused, "PROFIT_FLOOR_UNVERIFIABLE");
   assert.equal(floor([orca({ amount: BORROW / 2n, threshold: 1n }), orca({ amount: BORROW / 2n + 1n, threshold: 1n }), jupRoute()]).refused, "PROFIT_FLOOR_UNVERIFIABLE");
-  assert.equal(floor([orca({ amount: BORROW / 2n, threshold: 1n }), orca({ amount: BORROW / 2n, threshold: 1n }), jupRoute()]).minOutLamports, NEED);
+  assert.equal(floor([orca({ amount: BORROW / 2n, threshold: 105n * SOL }), orca({ amount: BORROW / 2n, threshold: 105n * SOL }), jupRoute()]).minOutLamports, NEED);
   // b -> a direction: the input is token account b.
   assert.equal(floor([orca({ amount: BORROW + 1n, threshold: 1n, aToB: 0, a: LST_ATA, b: WSOL_ATA }), jupRoute()]).refused, "PROFIT_FLOOR_UNVERIFIABLE");
   // Jupiter legs count their source too: `route` (account 2) and `shared_accounts_route` (account 3 / source mint 7).
   assert.equal(floor([jupRoute({ inAmount: BORROW + 1n, source: WSOL_ATA, dest: LST_ATA, destMint: JITOSOL, quotedOut: 1n }), jupRoute()]).refused, "PROFIT_FLOOR_UNVERIFIABLE");
-  assert.equal(floor([jupShared(), jupRoute()]).minOutLamports, NEED);
+  assert.equal(floor([jupShared({ quotedOut: 211n * SOL, slip: 30 }), jupRoute()]).minOutLamports, NEED);
   assert.equal(floor([jupShared({ inAmount: BORROW + 1n }), jupRoute()]).refused, "PROFIT_FLOOR_UNVERIFIABLE");
   assert.equal(floor([jupShared({ inAmount: BORROW + 1n, source: pubkeyFor("w67-other-wsol") }), jupRoute()]).refused, "PROFIT_FLOOR_UNVERIFIABLE", "WSOL source mint");
   // The final swap's own WSOL input counts (a circular WSOL -> WSOL route spending more than the borrow).
@@ -167,4 +167,45 @@ test("quote guard: `route` payloads are parsed from the front; a trailing fake t
   assert.equal(shared.id, 3);
   assert.throws(() => Q.decodeJupiterRouteArgs(Buffer.concat([Q.JUPITER_ROUTE_DISCRIMINATORS.route_v2, real.subarray(8)])), (e) => e.reason === "ROUTE_ENTRYPOINT_UNSUPPORTED");
   assert.ok(Object.isFrozen(Q.JUPITER_SWAP_VARIANTS));
+});
+
+test("review P1-1 & P2: PumpSwapBuyV4 (193), PumpSwapSellV4 (194) and SanctumSV2 (135) decode strictly and refuse bad bytes", () => {
+  const AMM = POOL;
+  const quote = { inAmount: "1000", outAmount: "2000", routePlan: [{ swapInfo: { ammKey: AMM, label: "PumpSwap" } }] };
+  const mkIx = (steps, extra = Buffer.alloc(0)) => ({
+    programId: Q.JUPITER_V6_PROGRAM_ID,
+    accounts: [{ pubkey: PAYER }, { pubkey: AMM }],
+    data: Buffer.concat([Q.JUPITER_ROUTE_DISCRIMINATORS.route, plan(steps), tail({ inAmount: 1_000n, quotedOut: 2_000n, slip: 50 }), extra]).toString("base64"),
+  });
+  // Real PumpSwapBuyV4 (tag 193, 1 bool) and PumpSwapSellV4 (tag 194, 1 bool) pass BYTE_EXACT for meme entries & exits.
+  assert.equal(Q.validateJupiterV6SwapInstruction(mkIx([[193, 0]]), quote, 50n).payloadGuard, "BYTE_EXACT");
+  assert.equal(Q.validateJupiterV6SwapInstruction(mkIx([[194, 1]]), quote, 50n).payloadGuard, "BYTE_EXACT");
+  // Real SanctumSV2 (tag 135, u8 + u8 + u32 + u32 = 10 fixed bytes) passes BYTE_EXACT for JitoSOL <-> WSOL unwinds.
+  const sanctumPayload = [135, 2, 1, 5, 0, 0, 0, 0, 0, 0, 0];
+  assert.equal(Q.validateJupiterV6SwapInstruction(mkIx([sanctumPayload]), quote, 50n).payloadGuard, "BYTE_EXACT");
+  assert.equal(floor([leg1(), jupRoute({ steps: [sanctumPayload] })]).minOutLamports, NEED);
+
+  // Invalid bool bytes (>1), truncated SanctumSV2, and trailing bytes are all refused fail-closed.
+  assert.equal(Q.checkJupiterV6SwapInstruction(mkIx([[193, 2]]), quote, 50n).reason, "ROUTE_PLAN_UNVERIFIABLE");
+  assert.equal(Q.checkJupiterV6SwapInstruction(mkIx([[194, 2]]), quote, 50n).reason, "ROUTE_PLAN_UNVERIFIABLE");
+  assert.equal(Q.checkJupiterV6SwapInstruction(mkIx([[193, 0]], Buffer.from([0])), quote, 50n).reason, "ROUTE_TRAILING_BYTES");
+  assert.equal(Q.checkJupiterV6SwapInstruction(mkIx([[135, 2, 1, 5, 0, 0, 0]]), quote, 50n).reason, "PAYLOAD_TOO_SHORT");
+});
+
+test("review P1-2: flash floor bounds EVERY leg source account by guaranteed earlier proceeds (blocks retained inventory & non-ATA WSOL)", () => {
+  // GPT P1-2 probe: leg 1 guarantees only 1 raw unit of LST, while leg 2 tries to spend 210 SOL of LST from retained inventory -> REFUSED.
+  const underfunded = floor([orca({ amount: BORROW, threshold: 1n }), jupRoute({ inAmount: 210n * SOL })]);
+  assert.equal(underfunded.refused, "PROFIT_FLOOR_UNVERIFIABLE");
+  assert.match(underfunded.message, /guaranteed available/);
+
+  // Off-by-one underfunding (leg 1 guarantees 210 SOL - 1, leg 2 requests 210 SOL) -> REFUSED.
+  assert.equal(floor([orca({ amount: BORROW, threshold: 210n * SOL - 1n }), jupRoute({ inAmount: 210n * SOL })]).refused, "PROFIT_FLOOR_UNVERIFIABLE");
+
+  // Non-ATA WSOL source on plain Jupiter route or direct Whirlpool swap -> REFUSED (not funded by flash borrow).
+  const otherWsol = pubkeyFor("w67-non-ata-wsol");
+  assert.equal(floor([jupRoute({ source: otherWsol, inAmount: BORROW })]).refused, "PROFIT_FLOOR_UNVERIFIABLE");
+  assert.equal(floor([orca({ amount: BORROW, threshold: 210n * SOL, a: otherWsol }), jupRoute()]).refused, "PROFIT_FLOOR_UNVERIFIABLE");
+
+  // Shared leg whose slippage brings minOut below leg 2's inAmount -> REFUSED.
+  assert.equal(floor([jupShared({ quotedOut: 210n * SOL, slip: 30 }), jupRoute({ inAmount: 210n * SOL })]).refused, "PROFIT_FLOOR_UNVERIFIABLE");
 });

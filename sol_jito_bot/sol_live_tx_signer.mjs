@@ -1118,13 +1118,36 @@ function decodeExactInSwap(ix, payer) {
     if (a.platformFeeBps !== 0n || a.slippageBps > 10_000n) unverifiable("Jupiter swap carries a platform fee or invalid slippage");
     const shared = a.entrypoint === "shared_accounts_route";
     if (k.length < (shared ? 13 : 9) || k[shared ? 2 : 1] !== payer) unverifiable("Jupiter swap is not authorized by the payer");
+    if (!shared && k[4] !== JUPITER_V6_PROGRAM_ID && k[4] !== k[3]) {
+      unverifiable("Jupiter route uses an unmodeled optional destination account");
+    }
     const minOut = (a.quotedOutAmount * (10_000n - a.slippageBps)) / 10_000n;
-    return { entrypoint: a.entrypoint, source: k[shared ? 3 : 2], sourceMint: shared ? k[7] : null, keys: k, inAmount: a.inAmount, minOut };
+    return {
+      entrypoint: a.entrypoint,
+      source: k[shared ? 3 : 2],
+      destination: k[shared ? 6 : 3],
+      sourceMint: shared ? k[7] : null,
+      destinationMint: k[shared ? 8 : 5],
+      keys: k,
+      inAmount: a.inAmount,
+      minOut,
+    };
   }
   if (ix.programId === ORCA_WHIRLPOOL_PROGRAM_ID && d.length === 42 && discOf(d).equals(ORCA_SWAP_DISC) && d[40] <= 1 && d[41] <= 1) {
     if (d[40] !== 1) unverifiable("Whirlpool swap is exact-out (its input depends on on-chain state)");
     if (k.length < 7 || k[1] !== payer) unverifiable("Whirlpool swap is not authorized by the payer");
-    return { entrypoint: "whirlpool_swap", aToB: d[41] === 1, source: k[d[41] === 1 ? 3 : 5], sourceMint: null, keys: k, inAmount: d.readBigUInt64LE(8), minOut: d.readBigUInt64LE(16) };
+    const aToB = d[41] === 1;
+    return {
+      entrypoint: "whirlpool_swap",
+      aToB,
+      source: k[aToB ? 3 : 5],
+      destination: k[aToB ? 5 : 3],
+      sourceMint: null,
+      destinationMint: null,
+      keys: k,
+      inAmount: d.readBigUInt64LE(8),
+      minOut: d.readBigUInt64LE(16),
+    };
   }
   return unverifiable("not an exact-in swap encoding with a decodable input and minimum-out");
 }
@@ -1152,10 +1175,11 @@ export function swapMinOutToWsol(ix, { payer }) {
 
 /**
  * Refuses (throws) unless (a) every swap / lending instruction inside the flash window is a decodable exact-in swap
- * whose total input from the payer's WSOL account (or a WSOL source mint) is <= the flash borrow, so no leg can spend
- * retained WSOL beyond what the floor assumes (an exact-out leg's input depends on on-chain state), and (b) the LAST
- * one encodes an on-chain minimum WSOL out >= `requiredOutLamports` (exact integers), so a bundle that would lose
- * reverts on chain. Returns `{ index, minOutLamports, requiredOutLamports, wsolInLamports }`.
+ * whose input from EVERY source account is bounded by proceeds already guaranteed into that exact account inside this
+ * flash window (starting only from the flash borrow in the payer's WSOL ATA, so no leg can draw on retained WSOL or
+ * retained LST inventory from earlier blocks), and (b) the LAST swap encodes an on-chain minimum WSOL out >=
+ * `requiredOutLamports` (exact integers), so a bundle that would lose reverts on chain.
+ * Returns `{ index, minOutLamports, requiredOutLamports, wsolInLamports }`.
  */
 export function assertFlashArbProfitFloor(instructions, { payer, requiredOutLamports }) {
   const required = exactBigInt(requiredOutLamports, "requiredOutLamports", { min: 1n });
@@ -1167,11 +1191,19 @@ export function assertFlashArbProfitFloor(instructions, { payer, requiredOutLamp
   const last = legs.at(-1);
   if (last?.kind !== "swap") unverifiable("the flash window does not end with a swap");
   const wsolAta = getAssociatedTokenAddress({ owner: payer, mint: WSOL_MINT });
+  const available = new Map([[wsolAta, items[borrow].amount]]);
   let wsolIn = 0n;
   for (const c of legs) {
     if (c.kind !== "swap") unverifiable(`instruction #${c.index} in the flash window is not a decodable exact-in swap`);
     const s = decodeExactInSwap(c.ix, payer);
+    if (s.inAmount <= 0n) unverifiable(`swap #${c.index} has zero input`);
+    const have = available.get(s.source) ?? 0n;
+    if (s.inAmount > have) {
+      unverifiable(`swap #${c.index} spends ${s.inAmount} from ${s.source} > ${have} guaranteed available in this flash window`);
+    }
+    available.set(s.source, have - s.inAmount);
     if (s.source === wsolAta || s.sourceMint === WSOL_MINT) wsolIn += s.inAmount;
+    available.set(s.destination, (available.get(s.destination) ?? 0n) + s.minOut);
   }
   if (wsolIn > items[borrow].amount) unverifiable(`swaps in the flash window spend ${wsolIn} WSOL > the ${items[borrow].amount} borrowed`);
   const minOut = swapMinOutToWsol(last.ix, { payer });

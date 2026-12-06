@@ -954,23 +954,30 @@ function armedEnv(extra = {}) {
   };
 }
 
-function orcaExactInData(minOut) {
+function orcaExactInData(inAmount, minOut, aToB = 1) {
   const args = Buffer.alloc(34);
+  args.writeBigUInt64LE(inAmount, 0);
   args.writeBigUInt64LE(minOut, 8);
   args[32] = 1;
+  args[33] = aToB;
   return Buffer.concat([S.anchorDiscriminator("swap"), args]).toString("base64");
 }
 
 function lstWithExecution() {
   const sample = SAMPLE_LST_CLMM_OPPORTUNITIES[0];
+  const borrow = BigInt(sample.borrowSolLamports);
+  const baseIx = orcaSwapIx();
+  // Funded by the flash borrow in WSOL_ATA (index 3) and settling back into WSOL_ATA (index 5) so the single-swap fixture
+  // satisfies per-account flash funding while keeping the 6-instruction program sequence unchanged.
+  const accounts = baseIx.accounts.map((a, i) => (i === 5 ? { ...a, pubkey: WSOL_ATA } : a));
   return {
     ...sample,
     execution: {
       flashProvider: "klend",
       borrowLamports: String(sample.borrowSolLamports),
       klend: klendAccounts({ userLiquidity: undefined }),
-      // R-219: the final swap is exact-in (b -> a = WSOL) with an on-chain minimum-out above the profit floor.
-      middleInstructions: [{ ...orcaSwapIx(), data: orcaExactInData(BigInt(sample.borrowSolLamports) + 1_000_000_000n) }],
+      // R-219: exact-in swap funded by the flash borrow with an on-chain minimum-out above the profit floor.
+      middleInstructions: [{ ...baseIx, accounts, data: orcaExactInData(borrow, borrow + 1_000_000_000n, 1) }],
       addressLookupTableAddresses: [ALT_KEY],
     },
   };
