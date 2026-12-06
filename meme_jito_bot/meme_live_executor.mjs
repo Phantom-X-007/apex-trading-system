@@ -46,6 +46,11 @@
  *     it sizes a sell. A landing whose status carried no slot is resolved from its confirmed delta row or getTransaction
  *     before it is judged; until then the position stays PENDING and is retried every tick, shown in status as
  *     EXIT_WAITING_FOR_SLOT (slot awaited + lagging endpoints) when an exit is wanted.
+ *   W69 round 6: every other RPC call that decides whether an exit can proceed is multi-endpoint too (createExitSafeRpc):
+ *     getLatestBlockhash (gated, floor-raising, expired answers skipped), getSignatureStatuses (merged: the first
+ *     confirmed / finalized status per signature wins), getBlockHeight (max across endpoints), getBalance (gated at the
+ *     landed slot) and slot-pinned simulateTransaction (gated). The signing blockhash never trusts a height below the
+ *     highest any endpoint reported (heightFlooredBlockhashSource). No endpoint answering = refused, as before.
  * Exit triggers: the shadow book's `exit_fill` actions (half on take-profit, all otherwise), its `pendingExit`, and a
  * per-strategy maximum holding time so a live position never outlives its strategy when the feed goes quiet.
  *
@@ -81,6 +86,7 @@ import {
 } from "../sol_jito_bot/sol_live_tx_signer.mjs";
 import {
   BROADCASTER_SCHEMA,
+  DEFAULT_MIN_BLOCK_HEIGHT_MARGIN,
   DEFAULT_SOL_GAS_FLOOR_LAMPORTS,
   LIVE_EXECUTOR_BROADCAST_CAPABLE,
   LiveExecutionRefusal,
@@ -480,36 +486,42 @@ export function exactSlot(value) {
 const maxSlot = (...slots) => slots.reduce((m, s) => (typeof s === "bigint" && (m === null || s > m) ? s : m), null);
 
 /**
- * W69 round 5: the slot-gated multi-RPC reader. `call(method, params, { minSlot })` asks the configured endpoints IN
- * ORDER and returns the first answer that carries `context.slot` at or past `minSlot` ({ result, contextSlot, endpoint });
- * an endpoint that errors, omits the slot or answers below `minSlot` is skipped, never trusted. When none can, it throws
- * a SLOT_NOT_REACHED refusal whose `.lagging` lists each endpoint (redacted) and what it answered. Read-only; never sends.
+ * W69 round 5: the slot-gated multi-RPC reader. `call(method, params, { minSlot, accept })` asks the configured endpoints
+ * IN ORDER and returns the first answer that carries `context.slot` at or past `minSlot` ({ result, contextSlot, endpoint });
+ * an endpoint that errors, omits the slot, answers below `minSlot` or fails `accept(result)` is skipped, never trusted.
+ * When none can, it throws a SLOT_NOT_REACHED refusal whose `.lagging` lists each endpoint (redacted) and what it
+ * answered. W69 round 6: `ask(i, method, params)` is the same single-endpoint request (result or a coded error) for the
+ * merged reads (signature statuses, block height) that have no single qualifying answer. Read-only; never sends.
  */
 export function createSlotGatedReader({ rpcUrls, redactedUrls = null, fetchImpl, timeoutMs = 2_000 }) {
   const safe = rpcUrls.map((u, i) => redactedUrls?.[i] ?? redactUrlSafe(u));
   let id = 0;
-  async function call(method, params, { minSlot = null } = {}) {
+  async function ask(i, method, params) {
+    const reqId = ++id;
+    const res = await fetchImpl(rpcUrls[i], {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+      body: JSON.stringify({ jsonrpc: "2.0", id: reqId, method, params }),
+    });
+    if (!res?.ok) throw Object.assign(new Error("http"), { code: `HTTP_${res?.status ?? "ERR"}` });
+    const text = await res.text();
+    if (typeof text !== "string" || text.length > 2_000_000) throw Object.assign(new Error("size"), { code: "OVERSIZED" });
+    const body = parseJsonExact(text);
+    if (!body || body.jsonrpc !== "2.0" || String(body.id) !== String(reqId)) throw Object.assign(new Error("envelope"), { code: "MALFORMED" });
+    if (body.error) throw Object.assign(new Error("rpc"), { code: `RPC_${exactSlot(Math.abs(Number(body.error.code))) ?? "ERROR"}` });
+    return body.result;
+  }
+  const reasonOf = (err) => (typeof err?.code === "string" ? err.code.slice(0, 24) : "UNREACHABLE");
+  async function call(method, params, { minSlot = null, accept = null } = {}) {
     const lagging = [];
     for (let i = 0; i < rpcUrls.length; i++) {
       let result;
       try {
-        const reqId = ++id;
-        const res = await fetchImpl(rpcUrls[i], {
-          method: "POST",
-          headers: { "content-type": "application/json", accept: "application/json" },
-          redirect: "error",
-          signal: AbortSignal.timeout(timeoutMs),
-          body: JSON.stringify({ jsonrpc: "2.0", id: reqId, method, params }),
-        });
-        if (!res?.ok) throw Object.assign(new Error("http"), { code: `HTTP_${res?.status ?? "ERR"}` });
-        const text = await res.text();
-        if (typeof text !== "string" || text.length > 2_000_000) throw Object.assign(new Error("size"), { code: "OVERSIZED" });
-        const body = parseJsonExact(text);
-        if (!body || body.jsonrpc !== "2.0" || String(body.id) !== String(reqId)) throw Object.assign(new Error("envelope"), { code: "MALFORMED" });
-        if (body.error) throw Object.assign(new Error("rpc"), { code: `RPC_${exactSlot(Math.abs(Number(body.error.code))) ?? "ERROR"}` });
-        result = body.result;
+        result = await ask(i, method, params);
       } catch (err) {
-        lagging.push({ endpoint: safe[i], slot: null, reason: typeof err?.code === "string" ? err.code.slice(0, 24) : "UNREACHABLE" });
+        lagging.push({ endpoint: safe[i], slot: null, reason: reasonOf(err) });
         continue;
       }
       const contextSlot = exactSlot(result?.context?.slot);
@@ -521,6 +533,10 @@ export function createSlotGatedReader({ rpcUrls, redactedUrls = null, fetchImpl,
         lagging.push({ endpoint: safe[i], slot: contextSlot.toString(), reason: "BEHIND" });
         continue;
       }
+      if (typeof accept === "function" && !accept(result)) {
+        lagging.push({ endpoint: safe[i], slot: contextSlot.toString(), reason: "MALFORMED" });
+        continue;
+      }
       return { result, contextSlot, endpoint: i };
     }
     throw Object.assign(new LiveExecutionRefusal("SLOT_NOT_REACHED", `no RPC answered at or past slot ${minSlot ?? "?"}`), {
@@ -528,7 +544,128 @@ export function createSlotGatedReader({ rpcUrls, redactedUrls = null, fetchImpl,
       lagging,
     });
   }
-  return { call, redactedUrls: safe };
+  return { call, ask, reasonOf, size: rpcUrls.length, redactedUrls: safe };
+}
+
+const CONFIRMED_STATUSES = new Set(["confirmed", "finalized"]);
+
+/**
+ * W69 round 6: every RPC call that decides whether an exit can proceed, served across ALL configured endpoints (the
+ * shared client stays pinned to whichever endpoint last answered with HTTP 200, so a lagging or stalled first endpoint
+ * would otherwise block exits while the next one is healthy). Same return shapes as the shared client's methods.
+ *   getLatestBlockhash: gated, endpoints in order, minContextSlot = max(newest landed slot, newest blockhash context
+ *     slot) once one exists; an error, a missing context slot, an answer below the floor or a malformed value moves on.
+ *     The floor only rises, so the blockhash cache never sees a regression it would drop. An answer whose blockhash has
+ *     fewer than DEFAULT_MIN_BLOCK_HEIGHT_MARGIN blocks left above the highest block height any endpoint has reported is
+ *     skipped too: a stalled endpoint keeps answering its old blockhash at its old slot, which no exit could use.
+ *   getSignatureStatuses: endpoints in order, merged per signature: the first `confirmed` / `finalized` status wins; a
+ *     null or `processed` answer never hides a confirmation from a later endpoint. Stops once every signature is
+ *     confirmed; only the unresolved signatures are asked again. No endpoint answering = the call fails (as today).
+ *   getBlockHeight: every endpoint at once, the MAX valid height (a stalled endpoint cannot hide a blockhash expiry, and
+ *     a higher height only shortens the blockhash margin); endpoints that fail are skipped; none = the call fails.
+ *   getBalance: gated at the newest landed slot once one exists (the wallet check of every exit reads it).
+ *   simulateTransaction: with opts.minContextSlot, gated at that slot (an HTTP 200 answer below it moves on).
+ */
+export function createExitSafeRpc({ baseRpc, gated, slowGated = gated, landedFloor = () => null }) {
+  let blockhashFloor = null;
+  let heightSeen = null; // the highest block height any endpoint has reported (any commitment)
+  const raise = (slot) => {
+    if (typeof slot === "bigint" && (blockhashFloor === null || slot > blockhashFloor)) blockhashFloor = slot;
+  };
+  const validBlockhash = (r) => {
+    const v = r?.value;
+    const lastValid = exactSlot(v?.lastValidBlockHeight);
+    if (!v || typeof v.blockhash !== "string" || !isValidPubkey(v.blockhash) || lastValid === null) return false;
+    return heightSeen === null || lastValid >= heightSeen + DEFAULT_MIN_BLOCK_HEIGHT_MARGIN;
+  };
+  return {
+    ...baseRpc,
+    blockhashFloor: () => blockhashFloor,
+    heightSeen: () => heightSeen,
+    async getLatestBlockhash(commitment = "confirmed") {
+      const floor = maxSlot(landedFloor(), blockhashFloor);
+      const params = [{ commitment, ...(floor !== null ? { minContextSlot: Number(floor) } : {}) }];
+      const { result, contextSlot } = await gated.call("getLatestBlockhash", params, { minSlot: floor, accept: validBlockhash });
+      raise(contextSlot);
+      return { blockhash: result.value.blockhash, lastValidBlockHeight: exactSlot(result.value.lastValidBlockHeight), contextSlot };
+    },
+    async getSignatureStatuses(signatures, { searchTransactionHistory = true } = {}) {
+      if (!Array.isArray(signatures) || signatures.length > 256) throw new RangeError("getSignatureStatuses takes at most 256 signatures");
+      const sigs = signatures.map(String);
+      const merged = sigs.map(() => null);
+      let context = null;
+      let open = sigs.map((_s, i) => i);
+      const failures = [];
+      for (let e = 0; e < gated.size && open.length; e++) {
+        let result;
+        try {
+          result = await gated.ask(e, "getSignatureStatuses", [open.map((i) => sigs[i]), { searchTransactionHistory }]);
+          if (!Array.isArray(result?.value) || result.value.length !== open.length) throw Object.assign(new Error("shape"), { code: "MALFORMED" });
+        } catch (err) {
+          failures.push(`${gated.redactedUrls[e]}: ${gated.reasonOf(err)}`);
+          continue;
+        }
+        context ??= result.context && typeof result.context === "object" ? result.context : {};
+        open.forEach((i, k) => {
+          const st = result.value[k];
+          if (!st || typeof st !== "object") return;
+          if (CONFIRMED_STATUSES.has(st.confirmationStatus) || merged[i] === null) merged[i] = st;
+        });
+        open = open.filter((i) => !CONFIRMED_STATUSES.has(merged[i]?.confirmationStatus));
+      }
+      if (context === null) throw new Error(`All ${gated.size} meme RPC endpoint(s) failed for getSignatureStatuses: ${failures.join(" | ")}`.slice(0, 600));
+      return { context, value: merged };
+    },
+    async getBlockHeight(commitment = "confirmed") {
+      const answers = await Promise.allSettled(Array.from({ length: gated.size }, (_x, e) => gated.ask(e, "getBlockHeight", [{ commitment }])));
+      let best = null;
+      const failures = [];
+      answers.forEach((a, e) => {
+        const h = a.status === "fulfilled" ? exactSlot(a.value) : null;
+        if (h === null) failures.push(`${gated.redactedUrls[e]}: ${a.status === "fulfilled" ? "MALFORMED" : gated.reasonOf(a.reason)}`);
+        else if (best === null || h > best) best = h;
+      });
+      if (best === null) throw new Error(`All ${gated.size} meme RPC endpoint(s) failed for getBlockHeight: ${failures.join(" | ")}`.slice(0, 600));
+      if (heightSeen === null || best > heightSeen) heightSeen = best;
+      return best;
+    },
+    async getBalance(pubkey, commitment = "confirmed") {
+      const floor = landedFloor();
+      if (floor === null) return baseRpc.getBalance(pubkey, commitment);
+      const params = [String(pubkey), { commitment, minContextSlot: Number(floor) }];
+      const { result, contextSlot } = await gated.call("getBalance", params, { minSlot: floor, accept: (r) => exactSlot(r?.value) !== null });
+      return { lamports: exactSlot(result.value), contextSlot };
+    },
+    async simulateTransaction(base64, opts) {
+      const floor = exactSlot(opts?.minContextSlot);
+      if (floor === null) return baseRpc.simulateTransaction(base64, opts);
+      const { result } = await slowGated.call("simulateTransaction", [String(base64), opts], { minSlot: floor, accept: (r) => Boolean(r?.value && typeof r.value === "object") });
+      return result;
+    },
+  };
+}
+
+/**
+ * W69 round 6: the blockhash source the executor signs from. The shared cache's block height only moves when its own
+ * refresh runs, so for up to its max age it can vouch for a pair a healthy endpoint has already shown expired. Here the
+ * current height is never below `heightSeen()` (the highest any endpoint reported): that only shortens the margin, and a
+ * pair at or past its last valid height reads BLOCKHASH_EXPIRED, which makes the executor refresh before it signs.
+ */
+export function heightFlooredBlockhashSource(source, heightSeen) {
+  return {
+    refreshBlockhash: (...args) => source.refreshBlockhash(...args),
+    getBlockhash(opts) {
+      const bh = source.getBlockhash(opts);
+      const seen = heightSeen();
+      if (!bh?.ok || seen === null) return bh;
+      const current = exactSlot(bh.currentBlockHeight);
+      const lastValid = exactSlot(bh.lastValidBlockHeight);
+      if (current === null || lastValid === null) return { ok: false, reason: "BLOCKHASH_MALFORMED", ageMs: bh.ageMs };
+      if (seen <= current) return bh;
+      if (seen > lastValid) return { ok: false, reason: "BLOCKHASH_EXPIRED", ageMs: bh.ageMs };
+      return { ...bh, currentBlockHeight: seen };
+    },
+  };
 }
 
 function redactUrlSafe(u) {
@@ -810,8 +947,16 @@ export async function createMemeLiveRuntime({
     const raiseFloor = (slot) => {
       if (typeof slot === "bigint" && (slotFloor === null || slot > slotFloor)) slotFloor = slot;
     };
+    // W69 round 6: blockhash, block height, signature statuses, the wallet balance and slot-pinned simulation also decide
+    // whether an exit can proceed, so they are served across every endpoint too (createExitSafeRpc).
+    const exitSafe = createExitSafeRpc({
+      baseRpc,
+      gated,
+      slowGated: createSlotGatedReader({ rpcUrls, redactedUrls: baseRpc.redactedUrls, fetchImpl, timeoutMs: 4_000 }),
+      landedFloor: () => slotFloor,
+    });
     const rpc = {
-      ...baseRpc,
+      ...exitSafe,
       async getMultipleAccounts(pubkeys, opts = { encoding: "base64", commitment: "processed" }) {
         const floor = maxSlot(slotFloor, exactSlot(opts?.minContextSlot));
         if (floor === null) return baseRpc.getMultipleAccounts(pubkeys, opts);
@@ -829,7 +974,8 @@ export async function createMemeLiveRuntime({
     const ledger = createLivePositionLedger({ file: path.join(stateDir, "live_positions.json"), nowFn });
     for (const p of ledger.list()) raiseFloor(maxSlot(slotOf(p.lastLandedSlot), slotOf(p.entryLandedSlot)));
     const recoveredAtStart = recoverFromJournal(); // before the preflight: the start rule below reads the recovered ledger
-    const pre = await runArmedNetworkPreflight({ rpc, blockEngine, gas, blockhashSource: cache, haltPaths: halts, requireMainnetGenesis });
+    const signingBlockhash = heightFlooredBlockhashSource(cache, exitSafe.heightSeen);
+    const pre = await runArmedNetworkPreflight({ rpc, blockEngine, gas, blockhashSource: signingBlockhash, haltPaths: halts, requireMainnetGenesis });
     // REDUCE-ONLY START: with open or pending positions in the durable ledger, a start refused ONLY for a halt and / or
     // the gas floor still comes up, latched reduce-only for the life of the process, so the positions can be exited.
     // Every other refusal stands, and so does a halted or under-funded start with a flat ledger.
@@ -845,7 +991,7 @@ export async function createMemeLiveRuntime({
       journal,
       haltPaths: halts,
       gas,
-      blockhashSource: cache,
+      blockhashSource: signingBlockhash,
       tipAccounts: pre.tipAccounts,
       nowFn,
       maxPendingBundles: Math.max(1, Number(limits?.maxConcurrent ?? 3)),
