@@ -62,17 +62,20 @@ describe("oracle_rebase_bot armed refusals", () => {
 });
 
 describe("oracle_rebase live plans", () => {
-  it("binds gate-accepted plans with an owner route (FROM_PLAN flash size x scale); skips unaccepted / unrouted / wrong-path", () => {
+  it("binds gate-accepted entries with an owner route (FROM_PLAN flash size x scale); skips unrouted / wrong-path; binds nothing it was not handed", () => {
     const routes = loadOracleRebaseRoutes({ ORACLE_REBASE_EXECUTION_ROUTES_JSON: JSON.stringify({ r1: rebaseRoute(), r2: rebaseRoute(), r3: { ...rebaseRoute(), path: "UNIV4_UNLOCK" } }) });
-    const scans = [{ scanner: "rebase_arb", plans: [
-      { opportunityId: "r1", optimalFlashLoanUsdMicro: 250_000_000n, netProfitUsdMicro: 15_000_000n },
-      { opportunityId: "r2", optimalFlashLoanUsdMicro: 1n },
-      { opportunityId: "r3", optimalFlashLoanUsdMicro: 1n },
-      { opportunityId: "r4" },
-    ] }];
-    const { plans, skipped } = buildOracleRebaseLivePlans({ scans, acceptedIds: new Set(["r1", "r3", "r4"]), routes, executorByChain: new Map([[1, EXECUTOR]]), nativeUsdMicro: 3_000_000_000n });
+    // r2 has a route but is NOT among the gate's accepted entries: only entries are ever bound
+    const entry = (plan) => ({ scanner: "rebase_arb", chainId: 1, plan, profitCap: null });
+    const accepted = [
+      entry({ opportunityId: "r1", optimalFlashLoanUsdMicro: 250_000_000n, netProfitUsdMicro: 15_000_000n }),
+      entry({ opportunityId: "r3", optimalFlashLoanUsdMicro: 1n }),
+      entry({ opportunityId: "r4" }),
+    ];
+    const { plans, skipped } = buildOracleRebaseLivePlans({ accepted, routes, executorByChain: new Map([[1, EXECUTOR]]), nativeUsdMicro: 3_000_000_000n });
     assert.deepEqual(plans.map((p) => p.id), ["rebase_arb:r1"]);
-    assert.deepEqual(skipped.map((s) => s.reason.split(":")[0]), ["LATENCY_GATE_NOT_ACCEPTED", "ROUTE_INVALID", "NO_EXECUTION_ROUTE"]);
+    assert.deepEqual(skipped.map((s) => s.reason.split(":")[0]), ["ROUTE_INVALID", "NO_EXECUTION_ROUTE"]);
+    assert.deepEqual(buildOracleRebaseLivePlans({ scans: [{ scanner: "rebase_arb", plans: accepted.map((e) => e.plan) }], acceptedIds: new Set(["r1"]), routes, executorByChain: new Map([[1, EXECUTOR]]) }),
+      { plans: [], skipped: [] }, "the old id-set call shape binds nothing");
     const args = E.abiDecode(["uint8", "address", "address", "uint256", `${E.STEP_TUPLE}[]`, "address", "uint256"], `0x${plans[0].data.slice(10)}`);
     assert.equal(args[0], 1n, "FLASH_BALANCER = 1");
     assert.equal(args[3], 250_000_000n * 1_000_000_000_000n, "flash amount = scanner size x route scale");
@@ -102,7 +105,8 @@ describe("runCycle armed end to end", () => {
       assert.equal(doc.o3OnchainLog, undefined);
       assert.equal(fs.existsSync(path.join(stateDir, "o3_onchain_oracle_age.jsonl")), false);
       assert.equal(doc.liveExecution.broadcast, 1, JSON.stringify(doc.liveExecution));
-      assert.ok(doc.liveExecution.planSkips.length >= 5 && doc.liveExecution.planSkips.every((s) => s.reason === "NO_EXECUTION_ROUTE"));
+      // only gate-accepted entries reach the binder now; the accepted ones without a route are reported here
+      assert.ok(doc.liveExecution.planSkips.length >= 2 && doc.liveExecution.planSkips.every((s) => s.reason === "NO_EXECUTION_ROUTE"));
       const sent = S.parseSignedEip1559(mock.bundleTxs()[0]);
       assert.equal(sent.from, mock.signer.address);
       assert.equal(sent.tx.data.slice(0, 10), E.V3_SELECTORS.executeFlashSteps);
