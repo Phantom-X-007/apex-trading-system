@@ -1,0 +1,1036 @@
+/**
+ * APEX W67-MAX — Multi-chain EVM zero-collateral liquidation & flashloan cascade planner (`keepers_evm/`).
+ *
+ * Pure planning functions. Exact BigInt on every amount, price, fee and gas value; JS number floats are refused.
+ * No I/O, no network, no keys, no signing. `LIVE_BROADCAST_CAPABLE = false`: the output is a plan that the
+ * existing disarmed signer path would have to re-simulate and gate before anything could be sent.
+ *
+ *   1. `sizeEvmFlashloanLiquidation`  Aave V3.3 / Spark liquidation sized across every flashloan lender
+ *      (BALANCER, MORPHO, UNIV4 at 0 bps; AAVE_V3, SPARK at 5 bps). Each lender is searched over its own
+ *      capacity; the strictly highest net profit wins; ties go to the lower fee, then the configured order.
+ *      Close factor and the MUST_NOT_LEAVE_DUST leftover rule mirror Aave V3.3 LiquidationLogic.
+ *      Seized collateral is valued through a greedy split across several V2 / V3 pools.
+ *   2. `planCompoundV3AtomicAbsorbBuy`  Comet absorb -> flash borrow base -> buyCollateral -> swap -> repay -> sweep.
+ *   3. `planSkyDutchAuctionSnipe`  Sky Clipper take: earliest block where the auction price makes the take
+ *      clear `minNetProfit` (LinearDecrease / StairstepExponentialDecrease, exact ray math, Clipper chost rule).
+ *   4. `packCascadeBatch` / `computeKeeperPriorityBid`  profit-per-gas knapsack batching and a profit-share
+ *      priority bid bounded by the per-tx cost cap, the revert-gas budget and the net-profit floor.
+ */
+
+export const SCHEMA = "apex.keepers_evm.flashloan_cascade_planner.v1";
+export const LIVE_BROADCAST_CAPABLE = false;
+
+export const BPS = 10_000n;
+export const PIPS = 1_000_000n;
+export const WAD = 10n ** 18n;
+export const RAY = 10n ** 27n;
+export const Q96 = 1n << 96n;
+export const GWEI = 1_000_000_000n;
+export const ETH = WAD;
+
+/** Default flashloan fee table (bps). A lender id outside this table is refused. */
+export const FLASHLOAN_LENDER_FEES_BPS = Object.freeze({
+  BALANCER: 0n,
+  MORPHO: 0n,
+  UNIV4: 0n,
+  AAVE_V3: 5n,
+  SPARK: 5n,
+});
+
+/** Aave V3.3 LiquidationLogic constants (base currency is USD with 8 decimals). */
+export const AAVE_CLOSE_FACTOR_HF_THRESHOLD = 950_000_000_000_000_000n; // 0.95e18
+export const AAVE_DEFAULT_LIQUIDATION_CLOSE_FACTOR_BPS = 5_000n;
+export const AAVE_MAX_LIQUIDATION_CLOSE_FACTOR_BPS = 10_000n;
+export const AAVE_MIN_BASE_MAX_CLOSE_FACTOR_THRESHOLD = 2_000n * 10n ** 8n; // $2,000
+export const AAVE_MIN_LEFTOVER_BASE = 1_000n * 10n ** 8n; // $1,000
+export const HEALTH_FACTOR_LIQUIDATION_THRESHOLD = WAD;
+
+/** Comet factor scale. */
+export const COMET_FACTOR_SCALE = WAD;
+
+/** Existing KEEPERS per-tx cost cap (0.05 ETH). */
+export const DEFAULT_MAX_TX_COST_CAP_WEI = 50_000_000_000_000_000n;
+
+const MAX_GRID = 256n;
+const MAX_SPLIT_CHUNKS = 1_024n;
+const MAX_POOLS = 16;
+const MAX_LENDERS = 16;
+const MAX_CANDIDATES = 4_096;
+const MAX_SNIPE_BLOCKS = 1_000_000n;
+const U256_MAX = (1n << 256n) - 1n;
+
+// -----------------------------------------------------------------------------
+// Errors & validation
+// -----------------------------------------------------------------------------
+
+export class CascadePlannerError extends Error {
+  constructor(code, message) {
+    super(`[${code}] ${message}`);
+    this.name = "CascadePlannerError";
+    this.code = code;
+  }
+}
+
+const fail = (code, message) => {
+  throw new CascadePlannerError(code, message);
+};
+
+function big(value, name, { min = 0n, max = U256_MAX } = {}) {
+  if (typeof value !== "bigint") fail("INVALID_BIGINT", `${name} must be a BigInt (floats are refused)`);
+  if (value < min) fail("BIGINT_BELOW_MIN", `${name}=${value} < ${min}`);
+  if (value > max) fail("BIGINT_ABOVE_MAX", `${name}=${value} > ${max}`);
+  return value;
+}
+
+function optBig(value, name, dflt, bounds) {
+  return value === undefined ? dflt : big(value, name, bounds);
+}
+
+function obj(value, name) {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    fail("INVALID_OBJECT", `${name} must be a plain object`);
+  }
+  return value;
+}
+
+function arr(value, name, { min = 1, max = MAX_CANDIDATES } = {}) {
+  if (!Array.isArray(value)) fail("INVALID_ARRAY", `${name} must be an array`);
+  if (value.length < min || value.length > max) {
+    fail("ARRAY_LENGTH", `${name} must hold between ${min} and ${max} entries (got ${value.length})`);
+  }
+  return value;
+}
+
+function str(value, name) {
+  if (typeof value !== "string" || value.length === 0 || value.length > 128) {
+    fail("INVALID_STRING", `${name} must be a non-empty string of at most 128 chars`);
+  }
+  return value;
+}
+
+const minBig = (a, b) => (a < b ? a : b);
+const maxBig = (a, b) => (a > b ? a : b);
+const ceilDiv = (a, b) => (a === 0n ? 0n : (a + b - 1n) / b);
+const pow10 = (decimals) => 10n ** big(decimals, "decimals", { max: 36n });
+
+/** Aave WadRayMath/PercentageMath half-up percentMul. */
+export const percentMul = (value, percentage) => (value * percentage + BPS / 2n) / BPS;
+/** Aave PercentageMath half-up percentDiv. */
+export const percentDiv = (value, percentage) => (value * BPS + percentage / 2n) / percentage;
+
+/** Convert a wei gas cost into debt-token units, rounding up (cost is never understated). */
+export function gasCostInDebtUnits(gasCostWei, debtUnitsPerEth) {
+  big(gasCostWei, "gasCostWei");
+  big(debtUnitsPerEth, "debtUnitsPerEth", { min: 1n });
+  return ceilDiv(gasCostWei * debtUnitsPerEth, ETH);
+}
+
+/** Convert debt-token units into wei, rounding toward zero (signed). */
+export function debtUnitsToWei(amount, debtUnitsPerEth) {
+  big(debtUnitsPerEth, "debtUnitsPerEth", { min: 1n });
+  if (typeof amount !== "bigint") fail("INVALID_BIGINT", "amount must be a BigInt");
+  return (amount * ETH) / debtUnitsPerEth;
+}
+
+// -----------------------------------------------------------------------------
+// Flashloan lenders
+// -----------------------------------------------------------------------------
+
+function parseLenders(lenders) {
+  arr(lenders, "lenders", { max: MAX_LENDERS });
+  const seen = new Set();
+  return lenders.map((raw, order) => {
+    const l = obj(raw, `lenders[${order}]`);
+    const id = str(l.id, `lenders[${order}].id`);
+    if (!Object.hasOwn(FLASHLOAN_LENDER_FEES_BPS, id)) fail("UNKNOWN_LENDER", `lender ${id} is not configured`);
+    if (seen.has(id)) fail("DUPLICATE_LENDER", `lender ${id} listed twice`);
+    seen.add(id);
+    const feeBps = optBig(l.feeBps, `${id}.feeBps`, FLASHLOAN_LENDER_FEES_BPS[id], { max: 100n });
+    return { id, order, feeBps, capacity: big(l.capacity, `${id}.capacity`) };
+  });
+}
+
+/** Flash fee rounded up so the repay amount is never understated. */
+export const flashFee = (amount, feeBps) => ceilDiv(amount * feeBps, BPS);
+
+// -----------------------------------------------------------------------------
+// DEX pools & split-swap valuation
+// -----------------------------------------------------------------------------
+
+function parsePools(pools) {
+  arr(pools, "pools", { max: MAX_POOLS });
+  return pools.map((raw, i) => {
+    const p = obj(raw, `pools[${i}]`);
+    const kind = str(p.kind, `pools[${i}].kind`);
+    if (kind === "V2") {
+      return {
+        kind,
+        id: p.id ?? `pool${i}`,
+        reserveIn: big(p.reserveIn, `pools[${i}].reserveIn`, { min: 1n }),
+        reserveOut: big(p.reserveOut, `pools[${i}].reserveOut`, { min: 1n }),
+        feeBps: big(p.feeBps, `pools[${i}].feeBps`, { max: BPS - 1n }),
+      };
+    }
+    if (kind === "V3") {
+      if (typeof p.zeroForOne !== "boolean") fail("INVALID_BOOL", `pools[${i}].zeroForOne must be boolean`);
+      const sqrtPriceX96 = big(p.sqrtPriceX96, `pools[${i}].sqrtPriceX96`, { min: 1n, max: (1n << 160n) - 1n });
+      const limit = optBig(p.sqrtPriceLimitX96, `pools[${i}].sqrtPriceLimitX96`, null, { min: 1n, max: (1n << 160n) - 1n });
+      if (limit !== null && (p.zeroForOne ? limit >= sqrtPriceX96 : limit <= sqrtPriceX96)) {
+        fail("INVALID_PRICE_LIMIT", `pools[${i}].sqrtPriceLimitX96 is on the wrong side of the price`);
+      }
+      return {
+        kind,
+        id: p.id ?? `pool${i}`,
+        liquidity: big(p.liquidity, `pools[${i}].liquidity`, { min: 1n, max: (1n << 128n) - 1n }),
+        sqrtPriceX96,
+        sqrtPriceLimitX96: limit,
+        zeroForOne: p.zeroForOne,
+        feePips: big(p.feePips, `pools[${i}].feePips`, { max: PIPS - 1n }),
+      };
+    }
+    return fail("INVALID_POOL_KIND", `pools[${i}].kind must be V2 or V3`);
+  });
+}
+
+/** Exact single-pool output. V2: constant product. V3: one active liquidity range, clamped at the price limit. */
+export function poolAmountOut(pool, amountIn) {
+  if (amountIn <= 0n) return 0n;
+  if (pool.kind === "V2") {
+    const inWithFee = amountIn * (BPS - pool.feeBps);
+    return (inWithFee * pool.reserveOut) / (pool.reserveIn * BPS + inWithFee);
+  }
+  const L = pool.liquidity;
+  const sqrtP = pool.sqrtPriceX96;
+  const amt = (amountIn * (PIPS - pool.feePips)) / PIPS;
+  if (amt === 0n) return 0n;
+  if (pool.zeroForOne) {
+    // getNextSqrtPriceFromAmount0RoundingUp, then getAmount1Delta rounding down.
+    const num = L * Q96;
+    let next = ceilDiv(num * sqrtP, num + amt * sqrtP);
+    if (pool.sqrtPriceLimitX96 !== null && next < pool.sqrtPriceLimitX96) next = pool.sqrtPriceLimitX96;
+    return (L * (sqrtP - next)) / Q96;
+  }
+  // getNextSqrtPriceFromAmount1RoundingDown, then getAmount0Delta rounding down.
+  let next = sqrtP + (amt * Q96) / L;
+  if (pool.sqrtPriceLimitX96 !== null && next > pool.sqrtPriceLimitX96) next = pool.sqrtPriceLimitX96;
+  return ((L * Q96 * (next - sqrtP)) / next) / sqrtP;
+}
+
+/**
+ * Greedy marginal split of `amountIn` across pools in `chunks` equal slices (remainder on the last slice).
+ * Each slice goes to the pool with the largest marginal output (ties: lowest pool index).
+ */
+export function quoteSplitSwap(pools, amountIn, { chunks = 32n } = {}) {
+  big(amountIn, "amountIn");
+  big(chunks, "chunks", { min: 1n, max: MAX_SPLIT_CHUNKS });
+  const alloc = pools.map(() => 0n);
+  const outs = pools.map(() => 0n);
+  if (amountIn > 0n) {
+    const n = amountIn < chunks ? amountIn : chunks;
+    const slice = amountIn / n;
+    for (let k = 0n; k < n; k += 1n) {
+      const piece = k === n - 1n ? amountIn - slice * (n - 1n) : slice;
+      let bestIdx = 0;
+      let bestGain = -1n;
+      let bestOut = 0n;
+      for (let i = 0; i < pools.length; i += 1) {
+        const o = poolAmountOut(pools[i], alloc[i] + piece);
+        const gain = o - outs[i];
+        if (gain > bestGain) {
+          bestGain = gain;
+          bestIdx = i;
+          bestOut = o;
+        }
+      }
+      alloc[bestIdx] += piece;
+      outs[bestIdx] = bestOut;
+    }
+  }
+  const allocations = [];
+  let amountOut = 0n;
+  for (let i = 0; i < pools.length; i += 1) {
+    amountOut += outs[i];
+    if (alloc[i] > 0n) allocations.push({ poolId: pools[i].id, kind: pools[i].kind, amountIn: alloc[i], amountOut: outs[i] });
+  }
+  return { amountIn, amountOut, allocations };
+}
+
+/** Public wrapper with validation. */
+export function quoteSplitSwapValidated(pools, amountIn, opts = {}) {
+  return quoteSplitSwap(parsePools(pools), amountIn, opts);
+}
+
+// -----------------------------------------------------------------------------
+// Deterministic integer search over [0, xmax]
+// -----------------------------------------------------------------------------
+
+/**
+ * Grid + two refinement rounds. `evaluate(x)` returns `{ net, ... }` or null (infeasible).
+ * Higher `net` wins; ties keep the smaller x.
+ */
+function maximizeOverRange(xmax, evaluate, grid) {
+  if (xmax <= 0n) return null;
+  let best = null;
+  const consider = (x) => {
+    const r = evaluate(x);
+    if (r === null) return;
+    if (best === null || r.net > best.net || (r.net === best.net && r.x < best.x)) best = r;
+  };
+  let lo = 0n;
+  let hi = xmax;
+  for (let round = 0; round < 3; round += 1) {
+    const span = hi - lo;
+    if (span <= 0n) break;
+    const steps = span < grid ? span : grid;
+    for (let k = 1n; k <= steps; k += 1n) consider(lo + (span * k) / steps);
+    if (best === null) break;
+    const step = span / steps;
+    lo = maxBig(0n, best.x - step);
+    hi = minBig(xmax, best.x + step);
+  }
+  return best;
+}
+
+// -----------------------------------------------------------------------------
+// 1. Aave V3.3 / Spark liquidation sized across every flashloan lender
+// -----------------------------------------------------------------------------
+
+function parseAaveInput(input) {
+  const i = obj(input, "liquidation input");
+  const d = obj(i.debt, "debt");
+  const c = obj(i.collateral, "collateral");
+  const debt = {
+    unit: pow10(d.decimals),
+    price: big(d.priceBase, "debt.priceBase", { min: 1n }),
+    userDebt: big(d.userDebt, "debt.userDebt", { min: 1n }),
+  };
+  const bonus = big(c.liquidationBonusBps, "collateral.liquidationBonusBps", { min: BPS + 1n, max: 2n * BPS });
+  const collateral = {
+    unit: pow10(c.decimals),
+    price: big(c.priceBase, "collateral.priceBase", { min: 1n }),
+    userBalance: big(c.userBalance, "collateral.userBalance", { min: 1n }),
+    bonus,
+    protocolFeeBps: optBig(c.protocolFeeBps, "collateral.protocolFeeBps", 0n, { max: BPS }),
+  };
+  const hf = big(i.healthFactorE18, "healthFactorE18");
+  if (hf >= HEALTH_FACTOR_LIQUIDATION_THRESHOLD) fail("NOT_LIQUIDATABLE", "health factor is at or above 1.0");
+  return { debt, collateral, hf };
+}
+
+/** Aave V3.3 max liquidatable debt for this reserve pair (close factor 50% or 100%). */
+export function aaveCloseFactor(p) {
+  const debtBase = (p.debt.userDebt * p.debt.price) / p.debt.unit;
+  const collBase = (p.collateral.userBalance * p.collateral.price) / p.collateral.unit;
+  const half =
+    debtBase >= AAVE_MIN_BASE_MAX_CLOSE_FACTOR_THRESHOLD &&
+    collBase >= AAVE_MIN_BASE_MAX_CLOSE_FACTOR_THRESHOLD &&
+    p.hf > AAVE_CLOSE_FACTOR_HF_THRESHOLD;
+  const closeFactorBps = half ? AAVE_DEFAULT_LIQUIDATION_CLOSE_FACTOR_BPS : AAVE_MAX_LIQUIDATION_CLOSE_FACTOR_BPS;
+  return {
+    closeFactorBps,
+    maxLiquidatableDebt: half ? percentMul(p.debt.userDebt, closeFactorBps) : p.debt.userDebt,
+    debtBase,
+    collateralBase: collBase,
+  };
+}
+
+/** Exact Aave V3.3 outcome of `liquidationCall(debtToCover)`, including the MUST_NOT_LEAVE_DUST check. */
+export function aaveLiquidationOutcome(p, maxLiquidatableDebt, debtToCover) {
+  const { debt, collateral } = p;
+  const requested = minBig(debtToCover, maxLiquidatableDebt);
+  const baseCollateral = (debt.price * requested * collateral.unit) / (collateral.price * debt.unit);
+  const maxCollateral = percentMul(baseCollateral, collateral.bonus);
+  let collateralAmount;
+  let debtAmount;
+  if (maxCollateral > collateral.userBalance) {
+    collateralAmount = collateral.userBalance;
+    debtAmount = percentDiv((collateral.price * collateralAmount * debt.unit) / (debt.price * collateral.unit), collateral.bonus);
+  } else {
+    collateralAmount = maxCollateral;
+    debtAmount = requested;
+  }
+  let protocolFee = 0n;
+  if (collateral.protocolFeeBps !== 0n) {
+    const bonusCollateral = collateralAmount - percentDiv(collateralAmount, collateral.bonus);
+    protocolFee = percentMul(bonusCollateral, collateral.protocolFeeBps);
+    collateralAmount -= protocolFee;
+  }
+  let dustRevert = false;
+  if (debtAmount < debt.userDebt && collateralAmount + protocolFee < collateral.userBalance) {
+    const leftDebtBase = ((debt.userDebt - debtAmount) * debt.price) / debt.unit;
+    const leftCollBase = ((collateral.userBalance - collateralAmount - protocolFee) * collateral.price) / collateral.unit;
+    dustRevert = leftDebtBase < AAVE_MIN_LEFTOVER_BASE || leftCollBase < AAVE_MIN_LEFTOVER_BASE;
+  }
+  return { debtToCover: debtAmount, collateralToLiquidator: collateralAmount, protocolFee, dustRevert };
+}
+
+/** Largest debtToCover <= x that does not revert MUST_NOT_LEAVE_DUST (0n if none). */
+function dustSafeDebt(p, maxDebt, x) {
+  if (!aaveLiquidationOutcome(p, maxDebt, x).dustRevert) return x;
+  let lo = 0n;
+  let hi = x;
+  while (hi - lo > 1n) {
+    const mid = (lo + hi) / 2n;
+    if (aaveLiquidationOutcome(p, maxDebt, mid).dustRevert) hi = mid;
+    else lo = mid;
+  }
+  return lo;
+}
+
+/**
+ * Size an Aave V3.3 / Spark liquidation across every lender and return the strictly highest-net plan.
+ * All profit figures are in debt-token units; `netProfitWei` is the same figure converted to wei.
+ */
+export function sizeEvmFlashloanLiquidation(input) {
+  const p = parseAaveInput(input);
+  const lenders = parseLenders(input.lenders);
+  const pools = parsePools(input.pools);
+  const debtUnitsPerEth = big(input.debtUnitsPerEth, "debtUnitsPerEth", { min: 1n });
+  const gasUnits = big(input.gasUnits, "gasUnits", { min: 1n, max: 30_000_000n });
+  const gasPriceWei = big(input.gasPriceWei, "gasPriceWei");
+  const minNetProfitDebt = optBig(input.minNetProfitDebt, "minNetProfitDebt", 1n, { min: 1n });
+  const grid = optBig(input.grid, "grid", 32n, { min: 2n, max: MAX_GRID });
+  const splitChunks = optBig(input.splitChunks, "splitChunks", 32n, { min: 1n, max: MAX_SPLIT_CHUNKS });
+
+  const cf = aaveCloseFactor(p);
+  const gasCostDebt = gasCostInDebtUnits(gasUnits * gasPriceWei, debtUnitsPerEth);
+  const swapCache = new Map();
+  const swap = (amount) => {
+    let q = swapCache.get(amount);
+    if (q === undefined) {
+      q = quoteSplitSwap(pools, amount, { chunks: splitChunks });
+      swapCache.set(amount, q);
+    }
+    return q;
+  };
+
+  const perLender = [];
+  for (const lender of lenders) {
+    const xmax = minBig(cf.maxLiquidatableDebt, lender.capacity);
+    const best = maximizeOverRange(
+      xmax,
+      (x) => {
+        const safe = dustSafeDebt(p, cf.maxLiquidatableDebt, x);
+        if (safe === 0n) return null;
+        const o = aaveLiquidationOutcome(p, cf.maxLiquidatableDebt, safe);
+        if (o.dustRevert || o.debtToCover === 0n || o.debtToCover > lender.capacity) return null;
+        const q = swap(o.collateralToLiquidator);
+        const fee = flashFee(o.debtToCover, lender.feeBps);
+        const net = q.amountOut - o.debtToCover - fee - gasCostDebt;
+        return { x: safe, net, outcome: o, swap: q, fee };
+      },
+      grid,
+    );
+    if (best === null) {
+      perLender.push({ lender: lender.id, feeBps: lender.feeBps, feasible: false, reason: xmax === 0n ? "NO_CAPACITY" : "DUST_ZONE" });
+      continue;
+    }
+    perLender.push({
+      lender: lender.id,
+      order: lender.order,
+      feeBps: lender.feeBps,
+      feasible: true,
+      borrowAmount: best.outcome.debtToCover,
+      debtToCover: best.outcome.debtToCover,
+      collateralSeized: best.outcome.collateralToLiquidator,
+      protocolFee: best.outcome.protocolFee,
+      swapOut: best.swap.amountOut,
+      splits: best.swap.allocations,
+      flashFee: best.fee,
+      gasCostDebt,
+      netProfitDebt: best.net,
+    });
+  }
+
+  let winner = null;
+  for (const c of perLender) {
+    if (!c.feasible) continue;
+    if (
+      winner === null ||
+      c.netProfitDebt > winner.netProfitDebt ||
+      (c.netProfitDebt === winner.netProfitDebt &&
+        (c.feeBps < winner.feeBps || (c.feeBps === winner.feeBps && c.order < winner.order)))
+    ) {
+      winner = c;
+    }
+  }
+  const profitable = winner !== null && winner.netProfitDebt >= minNetProfitDebt;
+  const plan = profitable
+    ? {
+        ...winner,
+        netProfitWei: debtUnitsToWei(winner.netProfitDebt, debtUnitsPerEth),
+        gasUnits,
+        minSwapOut: winner.borrowAmount + winner.flashFee + gasCostDebt + minNetProfitDebt,
+      }
+    : null;
+  return {
+    schema: SCHEMA,
+    kind: "AAVE_V3_FLASHLOAN_LIQUIDATION",
+    profitable,
+    reason: profitable ? null : winner === null ? "NO_FEASIBLE_LENDER" : "BELOW_MIN_NET_PROFIT",
+    closeFactorBps: cf.closeFactorBps,
+    maxLiquidatableDebt: cf.maxLiquidatableDebt,
+    plan,
+    candidates: perLender,
+    liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+  };
+}
+
+// -----------------------------------------------------------------------------
+// 2. Compound V3 (Comet) atomic absorb + buyCollateral + swap
+// -----------------------------------------------------------------------------
+
+/** Comet `quoteCollateral(asset, baseAmount)`, exact. */
+export function cometQuoteCollateral(comet, asset, baseAmount) {
+  const discountFactor = (comet.storeFrontPriceFactor * (COMET_FACTOR_SCALE - asset.liquidationFactor)) / COMET_FACTOR_SCALE;
+  const assetPriceDiscounted = (asset.price * (COMET_FACTOR_SCALE - discountFactor)) / COMET_FACTOR_SCALE;
+  if (assetPriceDiscounted === 0n) fail("INVALID_COMET_PRICE", `discounted price of ${asset.asset} is zero`);
+  return (comet.basePrice * baseAmount * asset.scale) / assetPriceDiscounted / comet.baseScale;
+}
+
+function parseComet(raw) {
+  const c = obj(raw, "comet");
+  const assets = arr(c.assets, "comet.assets", { max: 24 }).map((a, i) => {
+    const o = obj(a, `comet.assets[${i}]`);
+    return {
+      asset: str(o.asset, `comet.assets[${i}].asset`),
+      price: big(o.price, `comet.assets[${i}].price`, { min: 1n }),
+      scale: big(o.scale, `comet.assets[${i}].scale`, { min: 1n }),
+      liquidationFactor: big(o.liquidationFactor, `comet.assets[${i}].liquidationFactor`, { max: COMET_FACTOR_SCALE }),
+      collateralReserves: big(o.collateralReserves, `comet.assets[${i}].collateralReserves`),
+      pools: parsePools(o.pools),
+      gasUnits: optBig(o.gasUnits, `comet.assets[${i}].gasUnits`, 250_000n, { min: 1n }),
+    };
+  });
+  return {
+    address: str(c.address, "comet.address"),
+    basePrice: big(c.basePrice, "comet.basePrice", { min: 1n }),
+    baseScale: big(c.baseScale, "comet.baseScale", { min: 1n }),
+    storeFrontPriceFactor: big(c.storeFrontPriceFactor, "comet.storeFrontPriceFactor", { max: COMET_FACTOR_SCALE }),
+    reserves: (() => {
+      if (typeof c.reserves !== "bigint") fail("INVALID_BIGINT", "comet.reserves must be a BigInt");
+      return c.reserves;
+    })(),
+    targetReserves: big(c.targetReserves, "comet.targetReserves"),
+    assets,
+  };
+}
+
+/**
+ * Plan one atomic Comet sequence: absorb(absorber, accounts) -> flash borrow base -> buyCollateral per asset ->
+ * split-swap collateral to base -> repay -> sweep. Profit is in base-token units.
+ */
+export function planCompoundV3AtomicAbsorbBuy(input) {
+  const i = obj(input, "Compound V3 input");
+  const comet = parseComet(i.comet);
+  const lenders = parseLenders(i.lenders);
+  const absorber = str(i.absorber, "absorber");
+  const executor = str(i.executor, "executor");
+  const baseUnitsPerEth = big(i.baseUnitsPerEth, "baseUnitsPerEth", { min: 1n });
+  const gasPriceWei = big(i.gasPriceWei, "gasPriceWei");
+  const absorbGasPerAccount = optBig(i.absorbGasPerAccount, "absorbGasPerAccount", 150_000n, { min: 1n });
+  const baseGasUnits = optBig(i.baseGasUnits, "baseGasUnits", 120_000n);
+  const minNetProfitBase = optBig(i.minNetProfitBase, "minNetProfitBase", 1n, { min: 1n });
+  const grid = optBig(i.grid, "grid", 32n, { min: 2n, max: MAX_GRID });
+  const splitChunks = optBig(i.splitChunks, "splitChunks", 32n, { min: 1n, max: MAX_SPLIT_CHUNKS });
+
+  const byAsset = new Map(comet.assets.map((a) => [a.asset, a]));
+  const accounts = [];
+  const skipped = [];
+  const absorbed = new Map();
+  let absorbedDebtBase = 0n;
+  let absorbedValueBase = 0n;
+  for (const [k, rawB] of arr(i.borrowers, "borrowers", { max: 64 }).entries()) {
+    const b = obj(rawB, `borrowers[${k}]`);
+    const account = str(b.account, `borrowers[${k}].account`);
+    if (b.isLiquidatable !== true) {
+      skipped.push({ account, reason: "NOT_LIQUIDATABLE" });
+      continue;
+    }
+    const debtBase = big(b.debtBase, `borrowers[${k}].debtBase`, { min: 1n });
+    let deltaValue = 0n;
+    for (const [assetName, amt] of Object.entries(obj(b.collateral, `borrowers[${k}].collateral`))) {
+      const a = byAsset.get(assetName);
+      if (!a) fail("UNKNOWN_COMET_ASSET", `borrower ${account} holds unlisted asset ${assetName}`);
+      const amount = big(amt, `borrowers[${k}].collateral.${assetName}`);
+      absorbed.set(assetName, (absorbed.get(assetName) ?? 0n) + amount);
+      const value = (amount * a.price) / a.scale;
+      deltaValue += (value * a.liquidationFactor) / COMET_FACTOR_SCALE;
+    }
+    // Comet divPrice: value (price units) -> base units.
+    const deltaBalance = (deltaValue * comet.baseScale) / comet.basePrice;
+    absorbedDebtBase += debtBase;
+    absorbedValueBase += maxBig(debtBase, deltaBalance);
+    accounts.push(account);
+  }
+  if (accounts.length === 0) {
+    return { schema: SCHEMA, kind: "COMET_ABSORB_BUY", profitable: false, reason: "NO_LIQUIDATABLE_ACCOUNTS", plan: null, skipped, liveBroadcastCapable: LIVE_BROADCAST_CAPABLE };
+  }
+  // Reserves = balance - totalSupply + totalBorrow; absorb removes `debt` of borrow and credits max(0, delta - debt).
+  const reservesAfter = comet.reserves - absorbedValueBase;
+  if (reservesAfter >= comet.targetReserves) {
+    return { schema: SCHEMA, kind: "COMET_ABSORB_BUY", profitable: false, reason: "NOT_FOR_SALE", reservesAfter, plan: null, skipped, liveBroadcastCapable: LIVE_BROADCAST_CAPABLE };
+  }
+
+  const absorbGas = absorbGasPerAccount * BigInt(accounts.length);
+  const perLender = [];
+  for (const lender of lenders) {
+    let remaining = lender.capacity;
+    const legs = [];
+    let gasUnits = baseGasUnits + absorbGas;
+    for (const a of comet.assets) {
+      const available = a.collateralReserves + (absorbed.get(a.asset) ?? 0n);
+      if (available === 0n || remaining === 0n) continue;
+      // Largest base amount whose quote stays within available reserves (buyCollateral reverts InsufficientReserves).
+      let hiBase = remaining;
+      if (cometQuoteCollateral(comet, a, hiBase) > available) {
+        let lo = 0n;
+        let hi = hiBase;
+        while (hi - lo > 1n) {
+          const mid = (lo + hi) / 2n;
+          if (cometQuoteCollateral(comet, a, mid) > available) hi = mid;
+          else lo = mid;
+        }
+        hiBase = lo;
+      }
+      const legGasCost = gasCostInDebtUnits(a.gasUnits * gasPriceWei, baseUnitsPerEth);
+      const best = maximizeOverRange(
+        hiBase,
+        (x) => {
+          const collateralOut = cometQuoteCollateral(comet, a, x);
+          if (collateralOut === 0n) return null;
+          const q = quoteSplitSwap(a.pools, collateralOut, { chunks: splitChunks });
+          const fee = flashFee(x, lender.feeBps);
+          return { x, net: q.amountOut - x - fee - legGasCost, collateralOut, swap: q, fee };
+        },
+        grid,
+      );
+      if (best === null || best.net <= 0n) continue;
+      remaining -= best.x;
+      gasUnits += a.gasUnits;
+      legs.push({
+        asset: a.asset,
+        baseAmount: best.x,
+        minAmount: best.collateralOut,
+        collateralOut: best.collateralOut,
+        swapOut: best.swap.amountOut,
+        splits: best.swap.allocations,
+        flashFee: best.fee,
+        netProfitBase: best.net,
+      });
+    }
+    const borrow = legs.reduce((s, l) => s + l.baseAmount, 0n);
+    const fee = flashFee(borrow, lender.feeBps);
+    const swapOut = legs.reduce((s, l) => s + l.swapOut, 0n);
+    const gasCostBase = gasCostInDebtUnits(gasUnits * gasPriceWei, baseUnitsPerEth);
+    perLender.push({
+      lender: lender.id,
+      order: lender.order,
+      feeBps: lender.feeBps,
+      feasible: legs.length > 0,
+      borrowAmount: borrow,
+      flashFee: fee,
+      swapOut,
+      gasUnits,
+      gasCostBase,
+      netProfitBase: legs.length > 0 ? swapOut - borrow - fee - gasCostBase : 0n,
+      legs,
+    });
+  }
+
+  let winner = null;
+  for (const c of perLender) {
+    if (!c.feasible) continue;
+    if (
+      winner === null ||
+      c.netProfitBase > winner.netProfitBase ||
+      (c.netProfitBase === winner.netProfitBase &&
+        (c.feeBps < winner.feeBps || (c.feeBps === winner.feeBps && c.order < winner.order)))
+    ) {
+      winner = c;
+    }
+  }
+  const profitable = winner !== null && winner.netProfitBase >= minNetProfitBase;
+  let plan = null;
+  if (profitable) {
+    const steps = [{ op: "ABSORB", comet: comet.address, absorber, accounts: [...accounts] }];
+    steps.push({ op: "FLASH_BORROW", lender: winner.lender, amount: winner.borrowAmount, feeBps: winner.feeBps });
+    for (const leg of winner.legs) {
+      steps.push({ op: "BUY_COLLATERAL", comet: comet.address, asset: leg.asset, minAmount: leg.minAmount, baseAmount: leg.baseAmount, recipient: executor });
+      steps.push({ op: "SWAP", asset: leg.asset, amountIn: leg.collateralOut, splits: leg.splits });
+    }
+    const repay = winner.borrowAmount + winner.flashFee;
+    steps.push({ op: "REPAY_FLASH", lender: winner.lender, amount: repay });
+    steps.push({ op: "SWEEP", minBalanceAfterRepay: winner.gasCostBase + minNetProfitBase, to: executor });
+    plan = {
+      ...winner,
+      accounts: [...accounts],
+      reservesAfter,
+      steps,
+      netProfitWei: debtUnitsToWei(winner.netProfitBase, baseUnitsPerEth),
+    };
+  }
+  return {
+    schema: SCHEMA,
+    kind: "COMET_ABSORB_BUY",
+    profitable,
+    reason: profitable ? null : winner === null ? "NO_PROFITABLE_LEG" : "BELOW_MIN_NET_PROFIT",
+    absorbedDebtBase,
+    reservesAfter,
+    plan,
+    candidates: perLender,
+    skipped,
+    liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+  };
+}
+
+// -----------------------------------------------------------------------------
+// 3. Sky Clipper Dutch-auction sniper
+// -----------------------------------------------------------------------------
+
+const rmul = (x, y) => (x * y) / RAY;
+
+/** MakerDAO abaci `rpow` (exact, rounds half-up like the assembly implementation). */
+export function rpow(x, n, b) {
+  if (x === 0n) return n === 0n ? b : 0n;
+  const half = b / 2n;
+  let z = n % 2n === 0n ? b : x;
+  let xx = x;
+  for (let k = n / 2n; k > 0n; k /= 2n) {
+    xx = (xx * xx + half) / b;
+    if (k % 2n === 1n) z = (z * xx + half) / b;
+  }
+  return z;
+}
+
+/** Clipper abacus price at `dur` seconds after `tic`. */
+export function clipperPrice(calc, top, dur) {
+  if (calc.kind === "LinearDecrease") {
+    if (dur >= calc.tau) return 0n;
+    return rmul(top, ((calc.tau - dur) * RAY) / calc.tau);
+  }
+  if (calc.kind === "StairstepExponentialDecrease") {
+    return rmul(top, rpow(calc.cut, dur / calc.step, RAY));
+  }
+  return fail("INVALID_ABACUS", "calc.kind must be LinearDecrease or StairstepExponentialDecrease");
+}
+
+/** Clipper.take slice/owe arithmetic for a requested amount `amt` at `price` (ray). owe is rad. */
+export function clipperTake(auction, amt, price) {
+  let slice = minBig(auction.lot, amt);
+  let owe = slice * price;
+  if (owe > auction.tab) {
+    owe = auction.tab;
+    slice = owe / price;
+  } else if (owe < auction.tab && slice < auction.lot) {
+    if (auction.tab - owe < auction.chost) {
+      if (auction.tab <= auction.chost) return null; // Clipper/no-partial-purchase
+      owe = auction.tab - auction.chost;
+      slice = owe / price;
+    }
+  }
+  if (slice === 0n) return null;
+  return { slice, owe, oweWad: ceilDiv(owe, RAY) };
+}
+
+function parseCalc(raw) {
+  const c = obj(raw, "calc");
+  if (c.kind === "LinearDecrease") return { kind: c.kind, tau: big(c.tau, "calc.tau", { min: 1n }) };
+  if (c.kind === "StairstepExponentialDecrease") {
+    return { kind: c.kind, cut: big(c.cut, "calc.cut", { max: RAY }), step: big(c.step, "calc.step", { min: 1n }) };
+  }
+  return fail("INVALID_ABACUS", "calc.kind must be LinearDecrease or StairstepExponentialDecrease");
+}
+
+/**
+ * Earliest block-aligned time t* at which the best take clears `minNetProfitWad`.
+ * Profit = dexOut(slice) - ceil(owe/RAY) - flashFee - gasCost, all in DAI/USDS wad.
+ * Price is non-increasing in t, so the best achievable profit is non-decreasing until the auction needs a reset;
+ * the search is a binary search over blocks.
+ */
+export function planSkyDutchAuctionSnipe(input) {
+  const i = obj(input, "Sky snipe input");
+  const a = obj(i.auction, "auction");
+  const auction = {
+    id: big(a.id, "auction.id"),
+    top: big(a.top, "auction.top", { min: 1n }),
+    tic: big(a.tic, "auction.tic"),
+    lot: big(a.lot, "auction.lot", { min: 1n }),
+    tab: big(a.tab, "auction.tab", { min: 1n }),
+    chost: optBig(a.chost, "auction.chost", 0n),
+    tail: big(a.tail, "auction.tail", { min: 1n }),
+    cusp: big(a.cusp, "auction.cusp", { max: RAY }),
+  };
+  const calc = parseCalc(i.calc);
+  const pools = parsePools(i.pools);
+  const lenders = parseLenders(i.lenders);
+  const nowTs = big(i.nowTs, "nowTs");
+  if (nowTs < auction.tic) fail("CLOCK_SKEW", "nowTs is before auction.tic");
+  const currentBlock = big(i.currentBlock, "currentBlock");
+  const blockTimeSecs = big(i.blockTimeSecs, "blockTimeSecs", { min: 1n, max: 3_600n });
+  const gasCostWad = big(i.gasCostWad, "gasCostWad");
+  const minNetProfitWad = optBig(i.minNetProfitWad, "minNetProfitWad", 1n, { min: 1n });
+  const daiUnitsPerEth = optBig(i.daiUnitsPerEth, "daiUnitsPerEth", null, { min: 1n });
+  const grid = optBig(i.grid, "grid", 32n, { min: 2n, max: MAX_GRID });
+  const splitChunks = optBig(i.splitChunks, "splitChunks", 32n, { min: 1n, max: MAX_SPLIT_CHUNKS });
+
+  const needsRedo = (t) => {
+    const dur = t - auction.tic;
+    const price = clipperPrice(calc, auction.top, dur);
+    return dur > auction.tail || (price * RAY) / auction.top < auction.cusp;
+  };
+  const swapCache = new Map();
+  const swap = (amount) => {
+    let q = swapCache.get(amount);
+    if (q === undefined) {
+      q = quoteSplitSwap(pools, amount, { chunks: splitChunks });
+      swapCache.set(amount, q);
+    }
+    return q;
+  };
+  const bestAt = (t) => {
+    const price = clipperPrice(calc, auction.top, t - auction.tic);
+    if (price === 0n) return null;
+    let best = null;
+    for (const lender of lenders) {
+      const r = maximizeOverRange(
+        auction.lot,
+        (amt) => {
+          const tk = clipperTake(auction, amt, price);
+          if (tk === null || tk.oweWad > lender.capacity) return null;
+          const q = swap(tk.slice);
+          const fee = flashFee(tk.oweWad, lender.feeBps);
+          return { x: tk.slice, net: q.amountOut - tk.oweWad - fee - gasCostWad, take: tk, swap: q, fee, lender, price };
+        },
+        grid,
+      );
+      if (r === null) continue;
+      if (
+        best === null ||
+        r.net > best.net ||
+        (r.net === best.net && (r.lender.feeBps < best.lender.feeBps || (r.lender.feeBps === best.lender.feeBps && r.lender.order < best.lender.order)))
+      ) {
+        best = r;
+      }
+    }
+    return best;
+  };
+
+  const base = { schema: SCHEMA, kind: "SKY_CLIPPER_SNIPE", auctionId: auction.id, liveBroadcastCapable: LIVE_BROADCAST_CAPABLE };
+  if (needsRedo(nowTs)) return { ...base, ready: false, reason: "NEEDS_REDO", readyNow: false, plan: null };
+
+  // Last block-aligned offset k with t = now + k*blockTime before the auction needs a reset.
+  let lo = 0n;
+  let hi = MAX_SNIPE_BLOCKS;
+  if (!needsRedo(nowTs + hi * blockTimeSecs)) {
+    // Auction would never need a reset in range: clamp the search to MAX_SNIPE_BLOCKS.
+    lo = hi;
+  } else {
+    while (hi - lo > 1n) {
+      const mid = (lo + hi) / 2n;
+      if (needsRedo(nowTs + mid * blockTimeSecs)) hi = mid;
+      else lo = mid;
+    }
+  }
+  const kMax = lo;
+  const ok = (k) => {
+    const b = bestAt(nowTs + k * blockTimeSecs);
+    return b !== null && b.net >= minNetProfitWad ? b : null;
+  };
+  if (ok(kMax) === null) {
+    return { ...base, ready: false, reason: "NEVER_PROFITABLE_BEFORE_REDO", readyNow: false, lastBlockBeforeRedo: currentBlock + kMax, plan: null };
+  }
+  let kStar;
+  if (ok(0n) !== null) {
+    kStar = 0n;
+  } else {
+    let l = 0n;
+    let h = kMax;
+    while (h - l > 1n) {
+      const mid = (l + h) / 2n;
+      if (ok(mid) !== null) h = mid;
+      else l = mid;
+    }
+    kStar = h;
+  }
+  const best = ok(kStar);
+  const targetTs = nowTs + kStar * blockTimeSecs;
+  return {
+    ...base,
+    ready: true,
+    reason: null,
+    readyNow: kStar === 0n,
+    waitSeconds: targetTs - nowTs,
+    waitBlocks: kStar,
+    targetBlock: currentBlock + kStar,
+    targetTimestamp: targetTs,
+    lastBlockBeforeRedo: currentBlock + kMax,
+    plan: {
+      lender: best.lender.id,
+      feeBps: best.lender.feeBps,
+      priceRay: best.price,
+      optimalLot: best.take.slice,
+      takeAmt: best.take.slice,
+      takeMaxPriceRay: best.price,
+      oweRad: best.take.owe,
+      repayWad: best.take.oweWad,
+      flashFee: best.fee,
+      swapOut: best.swap.amountOut,
+      splits: best.swap.allocations,
+      gasCostWad,
+      expectedNetProfitWad: best.net,
+      expectedNetProfitWei: daiUnitsPerEth === null ? null : debtUnitsToWei(best.net, daiUnitsPerEth),
+    },
+  };
+}
+
+// -----------------------------------------------------------------------------
+// 4. Knapsack-density cascade batcher & profit-share priority bid
+// -----------------------------------------------------------------------------
+
+/**
+ * Rank independent candidates by netProfitWei / gasUnits (exact cross-multiplication) and greedily pack them.
+ * Candidates sharing a `conflictKey` (same borrower / vault / auction) are never batched together.
+ */
+export function packCascadeBatch(input) {
+  const i = obj(input, "batch input");
+  const maxBatchGas = big(i.maxBatchGas, "maxBatchGas", { min: 1n, max: 60_000_000n });
+  const maxBatchCountRaw = big(i.maxBatchCount, "maxBatchCount", { min: 1n, max: 256n });
+  const mode = i.mode ?? "NONCE_SEQUENCE";
+  if (mode !== "NONCE_SEQUENCE" && mode !== "BATCH_STEPS") fail("INVALID_MODE", "mode must be NONCE_SEQUENCE or BATCH_STEPS");
+  const baseNonce = mode === "NONCE_SEQUENCE" ? big(i.baseNonce, "baseNonce") : null;
+  const batchOverheadGas = optBig(i.batchOverheadGas, "batchOverheadGas", mode === "BATCH_STEPS" ? 30_000n : 0n);
+  const seenIds = new Set();
+  const cands = arr(i.candidates, "candidates", { min: 0 }).map((raw, k) => {
+    const c = obj(raw, `candidates[${k}]`);
+    const id = str(c.id, `candidates[${k}].id`);
+    if (seenIds.has(id)) fail("DUPLICATE_CANDIDATE", `candidate ${id} listed twice`);
+    seenIds.add(id);
+    if (typeof c.netProfitWei !== "bigint") fail("INVALID_BIGINT", `candidates[${k}].netProfitWei must be a BigInt`);
+    return {
+      id,
+      netProfitWei: c.netProfitWei,
+      gasUnits: big(c.gasUnits, `candidates[${k}].gasUnits`, { min: 1n, max: 30_000_000n }),
+      conflictKey: c.conflictKey === undefined ? id : str(c.conflictKey, `candidates[${k}].conflictKey`),
+      plan: c.plan ?? null,
+    };
+  });
+  const ranked = cands
+    .filter((c) => c.netProfitWei > 0n)
+    .sort((a, b) => {
+      const l = a.netProfitWei * b.gasUnits;
+      const r = b.netProfitWei * a.gasUnits;
+      if (l !== r) return l > r ? -1 : 1;
+      if (a.netProfitWei !== b.netProfitWei) return a.netProfitWei > b.netProfitWei ? -1 : 1;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+  const maxBatchCount = Number(maxBatchCountRaw);
+  const picked = [];
+  const skipped = cands.filter((c) => c.netProfitWei <= 0n).map((c) => ({ id: c.id, reason: "NON_POSITIVE_PROFIT" }));
+  const usedKeys = new Set();
+  let gas = batchOverheadGas;
+  for (const c of ranked) {
+    if (picked.length >= maxBatchCount) {
+      skipped.push({ id: c.id, reason: "BATCH_COUNT_FULL" });
+      continue;
+    }
+    if (usedKeys.has(c.conflictKey)) {
+      skipped.push({ id: c.id, reason: "CONFLICT_KEY" });
+      continue;
+    }
+    if (gas + c.gasUnits > maxBatchGas) {
+      skipped.push({ id: c.id, reason: "BATCH_GAS_FULL" });
+      continue;
+    }
+    gas += c.gasUnits;
+    usedKeys.add(c.conflictKey);
+    picked.push(c);
+  }
+  const totalNetProfitWei = picked.reduce((s, c) => s + c.netProfitWei, 0n);
+  const entries = picked.map((c, k) => ({
+    id: c.id,
+    netProfitWei: c.netProfitWei,
+    gasUnits: c.gasUnits,
+    ...(mode === "NONCE_SEQUENCE" ? { nonce: baseNonce + BigInt(k) } : { stepIndex: k }),
+    plan: c.plan,
+  }));
+  return {
+    schema: SCHEMA,
+    kind: "CASCADE_BATCH",
+    mode,
+    count: entries.length,
+    totalGasUnits: gas,
+    totalNetProfitWei,
+    entries,
+    skipped,
+    liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+  };
+}
+
+/**
+ * Profit-share priority bid:
+ *   bid = min(maxTxCostCapWei - baseGasCostWei, maxPriorityCapWei, floor(netProfitWei * bidShareBps / 10000),
+ *             revertBudgetRemainingWei - baseGasCostWei, netProfitWei - minNetProfitWei)
+ * `netProfitWei` is profit after base gas. `baseGasCostWei = gasUnits * (baseFeeWei + baseFeeHeadroomWei)`.
+ * No fixed per-gas ceiling: the bid is limited only by the caps above.
+ */
+export function computeKeeperPriorityBid(input) {
+  const i = obj(input, "priority bid input");
+  const netProfitWei = (() => {
+    if (typeof i.netProfitWei !== "bigint") fail("INVALID_BIGINT", "netProfitWei must be a BigInt");
+    return i.netProfitWei;
+  })();
+  const gasUnits = big(i.gasUnits, "gasUnits", { min: 1n, max: 30_000_000n });
+  const baseFeeWei = big(i.baseFeeWei, "baseFeeWei");
+  const headroom = optBig(i.baseFeeHeadroomWei, "baseFeeHeadroomWei", baseFeeWei / 8n);
+  const bidShareBps = big(i.bidShareBps, "bidShareBps", { max: BPS });
+  const minNetProfitWei = big(i.minNetProfitWei, "minNetProfitWei", { min: 1n });
+  const maxTxCostCapWei = optBig(i.maxTxCostCapWei, "maxTxCostCapWei", DEFAULT_MAX_TX_COST_CAP_WEI, { min: 1n, max: DEFAULT_MAX_TX_COST_CAP_WEI });
+  const maxPriorityCapWei = optBig(i.maxPriorityCapWei, "maxPriorityCapWei", DEFAULT_MAX_TX_COST_CAP_WEI);
+  const revertBudget = optBig(i.revertBudgetRemainingWei, "revertBudgetRemainingWei", maxTxCostCapWei);
+
+  const maxFeePerGasBase = baseFeeWei + headroom;
+  const baseGasCostWei = gasUnits * maxFeePerGasBase;
+  const refuse = (reason) => ({
+    schema: SCHEMA,
+    kind: "PRIORITY_BID",
+    shouldSend: false,
+    reason,
+    priorityBidWei: 0n,
+    maxPriorityFeePerGasWei: 0n,
+    maxFeePerGasWei: 0n,
+    baseGasCostWei,
+    netAfterBidWei: netProfitWei,
+    liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+  });
+  if (netProfitWei < minNetProfitWei) return refuse("BELOW_MIN_NET_PROFIT");
+  if (baseGasCostWei > maxTxCostCapWei) return refuse("BASE_GAS_EXCEEDS_TX_COST_CAP");
+  if (baseGasCostWei > revertBudget) return refuse("REVERT_BUDGET_EXHAUSTED");
+
+  const share = (netProfitWei * bidShareBps) / BPS;
+  let bid = minBig(maxTxCostCapWei - baseGasCostWei, maxPriorityCapWei);
+  bid = minBig(bid, share);
+  bid = minBig(bid, revertBudget - baseGasCostWei);
+  bid = minBig(bid, netProfitWei - minNetProfitWei);
+  const tipPerGas = bid / gasUnits;
+  const priorityBidWei = tipPerGas * gasUnits;
+  const maxFeePerGasWei = maxFeePerGasBase + tipPerGas;
+  const worstCase = gasUnits * maxFeePerGasWei;
+  if (worstCase > maxTxCostCapWei) return refuse("TX_COST_CAP");
+  const netAfterBidWei = netProfitWei - priorityBidWei;
+  if (netAfterBidWei < minNetProfitWei) return refuse("BELOW_MIN_NET_PROFIT");
+  return {
+    schema: SCHEMA,
+    kind: "PRIORITY_BID",
+    shouldSend: true,
+    reason: null,
+    priorityBidWei,
+    maxPriorityFeePerGasWei: tipPerGas,
+    maxFeePerGasWei,
+    baseGasCostWei,
+    worstCaseTxCostWei: worstCase,
+    shareCapWei: share,
+    netAfterBidWei,
+    liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+  };
+}
