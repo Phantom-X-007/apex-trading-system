@@ -70,13 +70,22 @@
  *   W69 round 10: replacements never wait for a proven expiry (the round-9 assertion makes them safe). States:
  *     OPEN / PENDING_EXIT --exit due--> an attempt is signed and sent; SENT / SEND_UNKNOWN -> PENDING_EXIT, a Block
  *       Engine REJECTION keeps the status (only exitSeq moves: the next tick sends again).
- *     PENDING_EXIT --due again--> the next exitSeq attempt when no attempt in flight serves the CURRENT request (a full
- *       exit supersedes a half's attempt at once), when every one asserts more than the position holds, or when the
- *       newest is unconfirmed after MEME_JITO_EXIT_REPLACE_MS (3 s); at most MEME_JITO_EXIT_MAX_IN_FLIGHT (6) in flight;
+ *     PENDING_EXIT --due again--> the next exitSeq attempt when no LIVE attempt in flight serves the CURRENT request (a
+ *       full exit supersedes a half's attempts at once; round 11: an attempt asserting more than the position holds, or
+ *       whose blockhash the observed height has passed, is dead and never counts), or when the newest live one is
+ *       unconfirmed after MEME_JITO_EXIT_REPLACE_MS (3 s) for the request's first six attempts, 6 s after that, for as
+ *       long as the request stands; at most MEME_JITO_EXIT_MAX_IN_FLIGHT (16) live attempts per request and 2 x that
+ *       of the position in flight (dead included);
  *       each signs the freshest usable blockhash across endpoints (one already tried by this request is never reused
  *       while another exists) and tips x2 per earlier sent attempt of the request, at most x4 and the cap.
- *     ANY sell of the position LANDED past lastLandedSlot --one corroborated read at or past every such landing-->
- *       CLOSED (0), else PENDING_EXIT (attempts still in flight) / OPEN; the request ends when its own attempt landed.
+ *     ANY sell of the position LANDED and not yet applied (round 11: by signature, appliedExitSigs, so a sale in the
+ *       buy's slot or an earlier sale's slot counts; a pre-round-11 record keeps "slot past lastLandedSlot" once) --one
+ *       corroborated read at or past every such landing--> CLOSED (0), else PENDING_EXIT (attempts still in flight) /
+ *       OPEN; the request ends when its own attempt landed. A half request a corroborated read shows already took effect
+ *       ends with nothing submitted (EXIT_REQUEST_CONSUMED: no fallback); no request, or an unknown fraction, is never
+ *       sized as "all" (EXIT_NO_REQUEST); the static-tip fallback serves only the same request still standing.
+ *     A superseded attempt that lands FAILED with InsufficientFunds at its own balance assertion (round 11) settles its
+ *       fee into the risk ledger but never latches entries (ONCHAIN_FAILURE_LATCHED); any other on-chain failure does.
  *     PENDING_EXIT, nothing landed and nothing in flight (EXPIRED / FAILED / rejected / un-journaled) --> OPEN.
  *     Invariants: of attempts sized from one balance at most one executes; a half request's attempts all carry its
  *     first attempt's base / amount, that first one sized from a CORROBORATED balance; a request ends without a sale
@@ -119,6 +128,7 @@ import {
   SolanaKeypairError,
   WSOL_MINT,
   composeSwapInstructions,
+  decodeV0Transaction,
   getAssociatedTokenAddress,
   isValidPubkey,
   loadSolanaKeypair,
@@ -193,8 +203,21 @@ export const EXIT_TIP_FLOOR_MAX_AGE_MS = 60_000;
  * freshest usable blockhash, and whichever lands settles the position.
  */
 export const EXIT_REPLACE_AFTER_MS = 3_000;
-/** W69 round 10: at most this many attempts of one position's exit in flight at once (MEME_JITO_EXIT_MAX_IN_FLIGHT). */
-export const EXIT_MAX_IN_FLIGHT = 6;
+/**
+ * W69 round 11 (A-R10-2): at most this many LIVE attempts of one exit REQUEST in flight at once
+ * (MEME_JITO_EXIT_MAX_IN_FLIGHT). Live = not provably dead: an attempt asserting more than the position holds, or whose
+ * blockhash the observed block height has passed, can never execute and never counts. Sized to the replacement
+ * schedule below: at most ~13 attempts of one request are signed inside one ~60 s blockhash validity window.
+ */
+export const EXIT_MAX_IN_FLIGHT = 16;
+/** W69 round 11: all of a position's attempts in flight (any request, dead or not) never exceed this x the request cap. */
+export const EXIT_POSITION_IN_FLIGHT_FACTOR = 2;
+/**
+ * W69 round 11 (A-R10-2): replacement schedule. The first EXIT_FAST_ATTEMPTS attempts of a request are spaced
+ * MEME_JITO_EXIT_REPLACE_MS (3 s) apart, every later one 2 x that (6 s), for as long as the request stands: a freshly
+ * quoted attempt is never more than 6 s old, and the busiest second is the same as round 10's.
+ */
+export const EXIT_FAST_ATTEMPTS = 6;
 /** W69 round 10: a replacement's tip doubles per earlier sent attempt of the same request, to at most this multiple. */
 export const EXIT_TIP_ESCALATION_MAX = 4n;
 /** Minimum spacing of live tip-floor fetch attempts (successful or not). */
@@ -226,6 +249,67 @@ export function finalizedZeroMayClose({ contextSlot, entryLandedSlot }) {
 export function landedReadMayJudge({ contextSlot, landedSlot }) {
   return typeof contextSlot === "bigint" && typeof landedSlot === "bigint" && contextSlot >= landedSlot;
 }
+/**
+ * W69 round 11 (A-R10-4): the instruction index of the ONE balance assertion (tokenBalanceAssertIx: a self
+ * TransferChecked) a signed transaction carries, asserting exactly `minUnits`; null when it carries none, several, or
+ * one for another amount. Read from the signed bytes the journal keeps.
+ */
+export function balanceAssertIndexOf(txBase64, minUnits) {
+  let msg;
+  try {
+    msg = decodeV0Transaction(Buffer.from(String(txBase64 ?? ""), "base64")).message;
+  } catch {
+    return null;
+  }
+  const found = [];
+  msg.compiledInstructions.forEach((ix, index) => {
+    const program = msg.staticAccountKeys[ix.programIdIndex];
+    if ((program !== SPL_TOKEN_PROGRAM_ID && program !== SPL_TOKEN_2022_PROGRAM_ID) || ix.data.length !== 10 || ix.data[0] !== 12) return;
+    if (ix.accountKeyIndexes.length !== 4 || ix.accountKeyIndexes[0] !== ix.accountKeyIndexes[2]) return;
+    found.push({ index, minUnits: ix.data.readBigUInt64LE(1) });
+  });
+  return found.length === 1 && found[0].minUnits === minUnits ? found[0].index : null;
+}
+
+/**
+ * W69 round 11 (A-R10-4): a FAILED_ONCHAIN journal entry that is a SUPERSEDED exit attempt: a reduce-only sell of this bot
+ * that failed with exactly InstructionError [the index of its own balance assertion, { Custom: 1 }] (the token program's
+ * InsufficientFunds: another attempt of the position had already sold). Nothing but the fee moved (its confirmed delta is
+ * still settled into the risk ledger), so it does not latch new entries. Any other index or code, a buy, or an entry
+ * whose bytes or base cannot be read is a real on-chain failure (fail closed: it latches).
+ */
+export function isSupersededSellFailure(entry) {
+  if (entry?.state !== "FAILED_ONCHAIN" || entry.reduceOnly !== true) return false;
+  const m = entry.meta ?? {};
+  if (m.bot !== "meme_jito_bot" || m.side !== "sell") return false;
+  const base = typeof m.guard?.baseUnits === "string" && /^\d{1,20}$/.test(m.guard.baseUnits) ? BigInt(m.guard.baseUnits) : null;
+  if (base === null) return false;
+  let err;
+  try {
+    err = JSON.parse(String(entry.failure?.err ?? ""));
+  } catch {
+    return false;
+  }
+  if (!err || typeof err !== "object" || Array.isArray(err) || Object.keys(err).length !== 1) return false;
+  const ie = err.InstructionError;
+  if (!Array.isArray(ie) || ie.length !== 2 || !Number.isSafeInteger(ie[0])) return false;
+  const code = ie[1];
+  if (!code || typeof code !== "object" || Array.isArray(code) || Object.keys(code).length !== 1 || code.Custom !== 1) return false;
+  const index = balanceAssertIndexOf(entry.txBase64, base);
+  return index !== null && index === ie[0];
+}
+
+/**
+ * The journal the executor latches on: its 24 h on-chain-failure latch (recentFailedOnchain) leaves out superseded exit
+ * attempts (isSupersededSellFailure); every other method is the journal's own.
+ */
+export function withSupersededSellsUnlatched(journal) {
+  return {
+    ...journal,
+    recentFailedOnchain: (...args) => journal.recentFailedOnchain(...args).filter((e) => !isSupersededSellFailure(e)),
+  };
+}
+
 /** W62 C4: default cap on a Token-2022 TransferFeeConfig (0 = any non-zero transfer fee is refused). */
 export const DEFAULT_MAX_TRANSFER_FEE_BPS = 0n;
 /** Longest a live position may be held per strategy (mirrors the exit ladder: M2 leaves within slots, M4 30 min). */
@@ -1618,7 +1702,8 @@ export async function createMemeLiveRuntime({
     const gas = createSolGasTelemetry({ rpc, pubkey: signer.publicKey, floorLamports: floor, nowFn });
     const cache = createBlockhashLeaderCache({ rpc, env: scannerEnv, commitment: "confirmed", nowFn });
     const halts = haltPaths ?? defaultHaltPaths({ stateDir });
-    const journal = createPreSendJournal({ dir: path.join(stateDir, "live_journal"), nowFn });
+    // W69 round 11 (A-R10-4): a superseded exit attempt that lands failed does not latch new entries
+    const journal = withSupersededSellsUnlatched(createPreSendJournal({ dir: path.join(stateDir, "live_journal"), nowFn }));
     const ledger = createLivePositionLedger({ file: path.join(stateDir, "live_positions.json"), nowFn });
     for (const p of ledger.list()) raiseFloor(maxSlot(slotOf(p.lastLandedSlot), slotOf(p.entryLandedSlot)));
     const recoveredAtStart = recoverFromJournal(); // before the preflight: the start rule below reads the recovered ledger
@@ -1684,7 +1769,7 @@ export async function createMemeLiveRuntime({
       maxTransferFeeBps: big(env.MEME_JITO_MAX_TRANSFER_FEE_BPS ?? DEFAULT_MAX_TRANSFER_FEE_BPS, "MEME_JITO_MAX_TRANSFER_FEE_BPS", { max: 10_000n }),
       maxConcurrent: Math.max(1, Number(limits?.maxConcurrent ?? 3)),
       exitReplaceMs: Number(big(env.MEME_JITO_EXIT_REPLACE_MS ?? EXIT_REPLACE_AFTER_MS, "MEME_JITO_EXIT_REPLACE_MS", { min: 500n, max: 60_000n })),
-      exitMaxInFlight: Number(big(env.MEME_JITO_EXIT_MAX_IN_FLIGHT ?? EXIT_MAX_IN_FLIGHT, "MEME_JITO_EXIT_MAX_IN_FLIGHT", { min: 1n, max: 16n })),
+      exitMaxInFlight: Number(big(env.MEME_JITO_EXIT_MAX_IN_FLIGHT ?? EXIT_MAX_IN_FLIGHT, "MEME_JITO_EXIT_MAX_IN_FLIGHT", { min: 1n, max: 32n })),
       reconcileMs: Math.max(250, Number.parseInt(env.MEME_JITO_LIVE_RECONCILE_MS ?? "1000", 10) || 1000),
       maxHoldCapMs: Math.max(1_000, Number.parseInt(env.MEME_JITO_LIVE_MAX_HOLD_MS ?? "1800000", 10) || 1_800_000),
       dailyLossCap: big(limits?.dailyLossCap ?? env.MEME_JITO_DAILY_LOSS_LAMPORTS ?? 1_000_000_000n, "MEME_JITO_DAILY_LOSS_LAMPORTS", { min: 1n }),
@@ -2099,6 +2184,7 @@ export async function createMemeLiveRuntime({
           exitSeq: 0,
           exitTxSignature: null,
           exitRequested: null,
+          appliedExitSigs: [],
           createdAtMs: nowFn(),
           openedAtMs: null,
         });
@@ -2123,9 +2209,16 @@ export async function createMemeLiveRuntime({
       let res = await submitExitWithTip(position, policy);
       // An exit whose tip reserve the wallet cannot afford is re-sent once at the static tip: the tip choice must never be
       // what blocks a risk reduction (nothing was signed or journaled for the refused attempt).
+      // W69 round 11 (A-R10-1): only while the SAME request still stands on the same live position. A request the first
+      // try ended (EXIT_REQUEST_CONSUMED) or one superseded meanwhile is never served by this fallback.
       const fallback = staticTip();
       if (res?.ok === false && res.reason === "GAS_BELOW_FLOOR" && fallback < policy.reserve) {
-        res = await submitExitWithTip(ledger.get(position.positionId) ?? position, { mode: "static", tip: fallback, reserve: fallback, escalation: 1n });
+        const again = ledger.get(position.positionId);
+        if (again && (again.status === "OPEN" || again.status === "PENDING_EXIT") && again.exitRequested && requestIdOf(again.exitRequested) === rid) {
+          res = await submitExitWithTip(again, { mode: "static", tip: fallback, reserve: fallback, escalation: 1n });
+        } else {
+          stats.exitFallbackSkipped = (stats.exitFallbackSkipped ?? 0) + 1;
+        }
       }
       if (res?.ok === false && res.reason === "EXIT_NOTHING_TO_SELL") state.nothingToSell.add(position.positionId);
       return res;
@@ -2265,6 +2358,12 @@ export async function createMemeLiveRuntime({
     async function submitExitWithTip(position, policy) {
       const request = position.exitRequested;
       const requestId = requestIdOf(request);
+      // W69 round 11 (A-R10-1): what a sell sells comes ONLY from a standing request whose fraction is known. No request,
+      // or an unknown fraction, is never read as "all": nothing is sized, signed or sent (fail closed).
+      if (!request || (request.fraction !== "half" && request.fraction !== "all")) {
+        stats.exitNoRequest = (stats.exitNoRequest ?? 0) + 1;
+        return { ok: false, stage: "exit", reason: "EXIT_NO_REQUEST" };
+      }
       const sells = sellsOf(position.positionId);
       // exitSeq: past every attempt this position ever journaled (a crash between the journal and the ledger write, or a
       // rejected send, never reuses an attempted intent key)
@@ -2277,12 +2376,23 @@ export async function createMemeLiveRuntime({
         (async () => sizeExit(position, request, planOf(position, request)))().catch((err) => ({ refusal: err })),
         exitSafe.freshestBlockhash({ exclude: tried }).catch(() => null),
       ]);
+      if (sized.consumed !== undefined) {
+        // W69 round 11 (A-R10-1): the half request already took effect (corroborated read below its base): it ends here.
+        // Nothing is submitted (so no GAS_BELOW_FLOOR or other refusal can stand in for this outcome) and no fallback runs.
+        const now = ledger.get(position.positionId);
+        if (now && requestIdOf(now.exitRequested) === requestId) {
+          ledger.patch(position.positionId, { exitRequested: null, heldUnits: sized.consumed.toString() });
+          stats.exitRequestsConsumed = (stats.exitRequestsConsumed ?? 0) + 1;
+          if (typeof onEvent === "function") onEvent("LIVE_EXIT_REQUEST_CONSUMED", { positionId: position.positionId, requestId, heldUnits: sized.consumed.toString() });
+        }
+        return { ok: false, stage: "exit", reason: "EXIT_REQUEST_CONSUMED" };
+      }
       let base = null;
       let amount = null;
       if (sized.plan) ({ baseUnits: base, amountUnits: amount } = sized.plan);
       else if (sized.held !== undefined) {
         base = sized.held;
-        amount = request?.fraction === "half" ? sized.held / 2n : sized.held;
+        amount = request.fraction === "half" ? sized.held / 2n : request.fraction === "all" ? sized.held : null;
       }
       if (freshest && base !== null) {
         const heightNow = maxSlot(exitSafe.heightSeen(), freshest.lastValidBlockHeight > BLOCKHASH_VALIDITY_BLOCKS ? freshest.lastValidBlockHeight - BLOCKHASH_VALIDITY_BLOCKS : 0n);
@@ -2314,13 +2424,13 @@ export async function createMemeLiveRuntime({
           guard: memeExitGuard({ payer: signer.publicKey, tokenAta: position.tokenAta, mint: position.mint }),
           buildInstructions: async ({ payer, tipAccount }) => {
             if (sized.refusal) throw sized.refusal;
-            if (sized.consumed !== undefined) throw new LiveExecutionRefusal("EXIT_REQUEST_CONSUMED", "a corroborated balance is below what this half request was sized from");
             if (sized.wait) {
               noteSlotWait(position, { phase: "PRE_SIGN_READ", waitingForSlot: sized.minSlot, lagging: sized.wait });
               throw new LiveExecutionRefusal("EXIT_WAITING_FOR_SLOT", `no balance read at or past slot ${sized.minSlot ?? "unknown"}`);
             }
             clearSlotWait(position.positionId);
             if (payer !== signer.publicKey) throw new LiveExecutionRefusal("PAYER_MISMATCH");
+            if (typeof amount !== "bigint" || typeof base !== "bigint") throw new LiveExecutionRefusal("EXIT_SIZE_UNKNOWN");
             if (amount < 1n) throw new LiveExecutionRefusal("EXIT_NOTHING_TO_SELL");
             // W69 round 9: SAFETY BY CONSTRUCTION. `base` is the balance this sell is sized from and the transaction
             // asserts it on chain (tokenBalanceAssertIx): once any sell of this account has landed the balance is below
@@ -2350,14 +2460,6 @@ export async function createMemeLiveRuntime({
         });
       } finally {
         exitBlockhash = null;
-      }
-      if (sized.consumed !== undefined) {
-        const now = ledger.get(position.positionId);
-        if (now && requestIdOf(now.exitRequested) === requestId) {
-          ledger.patch(position.positionId, { exitRequested: null, heldUnits: sized.consumed.toString() });
-          stats.exitRequestsConsumed = (stats.exitRequestsConsumed ?? 0) + 1;
-          if (typeof onEvent === "function") onEvent("LIVE_EXIT_REQUEST_CONSUMED", { positionId: position.positionId, requestId, heldUnits: sized.consumed.toString() });
-        }
       }
       if (res.txSignature && (res.status === "SENT" || res.status === "SEND_UNKNOWN")) {
         stats.exitsSubmitted += 1;
@@ -2464,6 +2566,7 @@ export async function createMemeLiveRuntime({
               openedAtMs: now,
               entryLandedSlot: entryLandedSlot.toString(),
               lastLandedSlot: entryLandedSlot.toString(),
+              ...(Array.isArray(p.appliedExitSigs) ? {} : { appliedExitSigs: [] }),
             });
           } else if (e && ["EXPIRED", "FAILED_ONCHAIN"].includes(e.state)) {
             clearSlotWait(p.positionId);
@@ -2498,10 +2601,17 @@ export async function createMemeLiveRuntime({
         ledger.patch(p.positionId, { status: "OPEN", exitTxSignature: null });
         return;
       }
+      // W69 round 11 (A-R10-3): which landed sells are already applied is tracked by SIGNATURE (appliedExitSigs): a sell
+      // landing in the same slot as the buy or as an earlier sale is applied like any other. Only a record written before
+      // round 11 (no appliedExitSigs) falls back to the slot rule, once: its landings at or before lastLandedSlot count as
+      // applied and are written into the set.
+      const appliedSigs = Array.isArray(p.appliedExitSigs) ? new Set(p.appliedExitSigs) : null;
       const applied = slotOf(p.lastLandedSlot) ?? slotOf(p.entryLandedSlot);
+      const legacyApplied = [];
       const landed = [];
       for (const e of sells) {
         if (e.state !== "LANDED") continue;
+        if (appliedSigs?.has(e.txSignature)) continue;
         const slot = await landedSlotFor(e);
         if (slot === null) {
           // a landing is never judged without its slot: the position waits (an exit request keeps being served)
@@ -2509,7 +2619,8 @@ export async function createMemeLiveRuntime({
           noteSlotWait(p, { phase: "EXIT_SLOT_UNKNOWN" });
           return;
         }
-        if (applied === null || slot > applied) landed.push({ e, slot });
+        if (appliedSigs === null && applied !== null && slot <= applied) legacyApplied.push(e.txSignature);
+        else landed.push({ e, slot });
       }
       const flying = sells.filter((e) => IN_FLIGHT.has(e.state));
       const newest = flying.reduce((m, e) => (m === null || e.createdAtMs > m.createdAtMs ? e : m), null);
@@ -2528,9 +2639,11 @@ export async function createMemeLiveRuntime({
           exitTxSignature: held > 0n && newest ? newest.txSignature : null,
           exitRequested: keep ? p.exitRequested : null,
           lastLandedSlot: minSlot.toString(),
+          appliedExitSigs: [...(appliedSigs ?? []), ...legacyApplied, ...landed.map((l) => l.e.txSignature)],
         });
         return;
       }
+      if (appliedSigs === null) ledger.patch(p.positionId, { appliedExitSigs: legacyApplied }); // migrated once
       if (p.status === "PENDING_EXIT" && !newest) {
         clearSlotWait(p.positionId);
         ledger.patch(p.positionId, { status: "OPEN", exitTxSignature: null });
@@ -2540,11 +2653,26 @@ export async function createMemeLiveRuntime({
     }
 
     /**
-     * W69 round 10 (A-R9-1 ii / iii): whether `p`'s exit request may send an attempt now. None in flight: yes. Otherwise
-     * a replacement goes when no attempt in flight serves the CURRENT request (a full exit supersedes a half's attempt at
-     * once), when every one of them asserts more than the position holds (it can never execute), or when the newest has
-     * not confirmed within cfg.exitReplaceMs; never past cfg.exitMaxInFlight attempts in flight. A half request one of
-     * whose attempts already LANDED is done (its bookkeeping is pending): never sent again.
+     * W69 round 11 (A-R10-2): an attempt in flight that can provably never execute: it asserts more than the position
+     * holds (a sale already reduced the balance below its base), or the observed block height has passed its
+     * blockhash's lastValidBlockHeight. Such an attempt never holds a slot of the in-flight cap.
+     */
+    function attemptDead(e, held, height) {
+      const base = units(e.meta?.guard?.baseUnits);
+      if (held !== null && base !== null && base > held) return true;
+      const lastValid = exactSlot(e.lastValidBlockHeight);
+      return height !== null && lastValid !== null && height > lastValid;
+    }
+
+    /**
+     * W69 round 10 (A-R9-1 ii / iii), round 11 (A-R10-2): whether `p`'s exit request may send an attempt now. None of
+     * the CURRENT request's attempts live in flight: yes, at once (a full exit supersedes a half's attempts immediately;
+     * attempts that can never execute, attemptDead, do not count). Otherwise the next attempt goes when the newest live
+     * one is older than the schedule's spacing: MEME_JITO_EXIT_REPLACE_MS (3 s) for the request's first
+     * EXIT_FAST_ATTEMPTS attempts, 2 x that after, for as long as the request stands. Bounds: at most
+     * MEME_JITO_EXIT_MAX_IN_FLIGHT live attempts of the request, and at most EXIT_POSITION_IN_FLIGHT_FACTOR x that of the
+     * position in flight in all (dead or not). A half request one of whose attempts already LANDED is done (its
+     * bookkeeping is pending): never sent again.
      */
     function exitDue(p, now) {
       const rid = requestIdOf(p.exitRequested);
@@ -2552,15 +2680,21 @@ export async function createMemeLiveRuntime({
       if (p.exitRequested.fraction !== "all" && sells.some((e) => e.state === "LANDED" && e.meta.requestId === rid)) return false;
       const flying = sells.filter((e) => IN_FLIGHT.has(e.state));
       if (!flying.length) return true;
-      if (flying.length >= cfg.exitMaxInFlight) {
+      if (flying.length >= cfg.exitMaxInFlight * EXIT_POSITION_IN_FLIGHT_FACTOR) {
         stats.exitReplaceCapped = (stats.exitReplaceCapped ?? 0) + 1;
         return false;
       }
-      const mine = flying.filter((e) => e.meta.requestId === rid);
-      if (!mine.length) return true;
       const held = units(p.heldUnits);
-      if (held !== null && mine.every((e) => (units(e.meta.guard?.baseUnits) ?? 0n) > held)) return true;
-      return now - Math.max(...mine.map((e) => e.createdAtMs)) >= cfg.exitReplaceMs;
+      const height = exitSafe.heightSeen();
+      const live = flying.filter((e) => e.meta.requestId === rid && !attemptDead(e, held, height));
+      if (!live.length) return true;
+      if (live.length >= cfg.exitMaxInFlight) {
+        stats.exitReplaceCapped = (stats.exitReplaceCapped ?? 0) + 1;
+        return false;
+      }
+      const sent = sells.filter((e) => e.meta.requestId === rid && e.state !== "SEND_REJECTED").length;
+      const spacing = sent < EXIT_FAST_ATTEMPTS ? cfg.exitReplaceMs : 2 * cfg.exitReplaceMs;
+      return now - Math.max(...live.map((e) => e.createdAtMs)) >= spacing;
     }
 
     /** Max-hold requests, then one exit attempt per OPEN / PENDING_EXIT position whose request is due (not in `done`). */
@@ -2624,6 +2758,7 @@ export async function createMemeLiveRuntime({
             exitSeq: 0,
             exitTxSignature: null,
             exitRequested: null,
+            appliedExitSigs: [],
             createdAtMs: e.createdAtMs,
             openedAtMs: null,
             recovered: true,

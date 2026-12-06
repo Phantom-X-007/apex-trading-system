@@ -341,7 +341,9 @@ test('R10 A-R9-1 1C/iii: a dropped stop-loss is replaced after MEME_JITO_EXIT_RE
   assert.deepEqual([live.ledger.get(pos.positionId).status, onChainUnits(w, mint)], ['CLOSED', 0n]);
 });
 
-test('R10 A-R9-1 iii: never more than MEME_JITO_EXIT_MAX_IN_FLIGHT attempts in flight; the tip escalates x2 per attempt to at most x4 (and the cap)', async (t) => {
+// W69 round 11 (A-R10-2): the cap is per request and counts live attempts only; the schedule steps from 3 s to 6 s after
+// six attempts (the cap itself is exercised in w69_review_round11.test.mjs).
+test('R10 A-R9-1 iii (R11 schedule): replacements every 3 s for six attempts, then every 6 s; the tip escalates x2 per attempt to at most x4 (and the cap)', async (t) => {
   const w = world();
   const net = multiRpc(w, 1);
   const { clock, mint, live } = await opened(t, w, net, 'r10-cap');
@@ -353,9 +355,9 @@ test('R10 A-R9-1 iii: never more than MEME_JITO_EXIT_MAX_IN_FLIGHT attempts in f
     await live.tick({ force: true });
   }
   const tips = sellBundles(w).map(tipOf);
-  assert.equal(tips.length, Live.EXIT_MAX_IN_FLIGHT, tips.join());
-  assert.deepEqual(tips.map((x) => x / tips[0]), [1n, 2n, 4n, 4n, 4n, 4n]);
-  assert.ok(live.statusFields().live.stats.exitReplaceCapped > 0);
+  assert.equal(tips.length, 10, tips.join()); // t = 0, 3, ..., 15, 21, 27, 33, 39
+  assert.ok(tips.length <= Live.EXIT_MAX_IN_FLIGHT);
+  assert.deepEqual(tips.map((x) => x / tips[0]), [1n, 2n, 4n, 4n, 4n, 4n, 4n, 4n, 4n, 4n]);
   assert.equal(onChainUnits(w, mint), 200_000_000_000n);
 });
 
