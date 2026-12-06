@@ -13,6 +13,7 @@
 //!   multichain_amm exact integer multi-chain AMM quotes (EVM V3/V4 Q96, Curve StableSwap-NG, WOOFi sPMM, Sui DeepBook CLOB) and mixed cycle borrow
 //!   fleet_kernels exact integer fleet decision kernels: OZ ERC-4626 previews + Pendle PT implied APR + Pyth/Chainlink lag edge, PGA Nash tip, HyperCore vs HyperEVM arb
 //!   stage_kernels Stage 1-7 kernels: SOR split, center-book netting, BS + SVI greeks, Uniswap V3 range math, Dutch book + Kelly, Atom OEV bid + Felix batch
+//!   w67max_kernels Wave 67-Max twins: Curve StableSwap-NG get_dy, split-swap water-fill, multi-hop cycle pre-filter + flash sizer
 //!   py         the Python module (feature "python", built by maturin)
 //!
 //! Nothing here sends an order, holds a key or opens a connection.
@@ -30,6 +31,7 @@ pub mod solana_amm;
 pub mod speed_stack;
 pub mod stage_kernels;
 pub mod tape;
+pub mod w67max_kernels;
 
 #[cfg(feature = "python")]
 mod py;

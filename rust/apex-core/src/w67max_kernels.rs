@@ -1,0 +1,2483 @@
+//! Wave 68 Track 5: native hot-path twins of the Wave 67-Max JS kernels, in exact integers only.
+//!
+//!   1. `curve_stableswap_ng_quote`   Curve StableSwap-NG `get_D` + `get_y` + dynamic fee `get_dy`, bit for bit with
+//!                                    `stablecoin_depeg_bot/stableswap_math.mjs` `getDyDetailed` (2..=4 coins).
+//!   2. `split_swap_waterfill_quote`  multi-venue split of one exact input over 1..=16 V2 / V3-V4 multi-tick / Curve pools,
+//!                                    bit for bit with `univ4_fluid_bot/flashloan_optimal_sizer.mjs` `quoteSplitExit`.
+//!   3. `multihop_cycle_eval_and_size` a batch of 2..=4 hop cycles: an exact rational marginal-rate pre-filter (no per-hop
+//!                                    WAD truncation) and, per surviving cycle, the multi-lender flash borrow sizer bit for
+//!                                    bit with `sizeFlashloan` in the same JS file; returns the single best cycle.
+//!
+//! Every money, price, fee and amount value is an unsigned or signed integer (`u128`, `i128`, or the fixed-width
+//! [`Big`] used where JS BigInt would exceed 128 bits). There is no float type, no clock, no I/O and no network here.
+//! Every malformed, overflowing or divide-by-zero input is a typed refusal (`Err(String)`), never a panic.
+//!
+//! The N-API ABI is a JSON string in and a JSON string out; every integer travels as a base-10 string (JSON numbers
+//! are accepted only as small non-negative integers that serde reads as `u64`; floats are refused).
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+use serde_json::{json, Map, Value};
+
+use crate::multichain_amm::{self, EvmTick, EvmV3V4Pool, MC_MAX_SQRT_PRICE_X96, MC_MAX_TICKS, MC_MIN_SQRT_PRICE_X96};
+
+/// Bumped whenever an input field, a rule or a constant below changes.
+pub const CONTRACT_VERSION: u32 = 1;
+
+/// Curve StableSwap-NG constants (same names and values as `stablecoin_depeg_bot/rpc_safety.mjs`).
+pub const W67_A_PRECISION: u64 = 100;
+pub const W67_FEE_DENOMINATOR: u64 = 10_000_000_000;
+pub const W67_MAX_ITERATIONS: u32 = 255;
+pub const W67_MIN_COINS: usize = 2;
+pub const W67_MAX_COINS: usize = 4;
+pub const W67_MAX_A: u64 = 1_000_000;
+pub const W67_MAX_AMP_PRECISE: u64 = W67_MAX_A * W67_A_PRECISION;
+pub const W67_MAX_FEE_1E10: u64 = 5_000_000_000;
+pub const W67_MAX_OFFPEG_1E10: u64 = 1_000 * W67_FEE_DENOMINATOR;
+/// `MAX_SANE = 10^60` in `rpc_safety.mjs`: every normalized Curve balance, `dx`, `D` and `rates` entry is capped here.
+pub const W67_MAX_SANE_POW10: u32 = 60;
+/// Split router (`quoteSplitExit`) constants.
+pub const W67_MAX_SPLIT_VENUES: usize = 16;
+pub const W67_GOLDEN_NUM: u128 = 618_033_988_749;
+pub const W67_GOLDEN_DEN: u128 = 1_000_000_000_000;
+pub const W67_DEFAULT_GRID_POINTS: u32 = 12;
+pub const W67_DEFAULT_MAX_STEPS: u32 = 28;
+/// Flash sizer (`sizeFlashloan`) constants.
+pub const W67_DEFAULT_LOTS: u128 = 4_096;
+pub const W67_BPS: u128 = 10_000;
+pub const W67_PPM: u128 = 1_000_000;
+/// Batch limits.
+pub const W67_MIN_HOPS: usize = 2;
+pub const W67_MAX_HOPS: usize = 4;
+pub const W67_MAX_CYCLES: usize = 256;
+pub const W67_MAX_LENDERS: usize = 16;
+/// Native-only bound: borrows above 2^120 raw units are refused so every signed profit fits `i128` exactly.
+pub const W67_MAX_BORROW_BITS: u32 = 120;
+
+/// Lender kinds in `sizeFlashloan`'s SOURCE_ORDER with their default fee in bps.
+const LENDER_KINDS: [(&str, u128); 4] = [("UNIV4", 0), ("MORPHO", 0), ("BALANCER", 0), ("AAVE", 5)];
+
+type R<T> = Result<T, String>;
+
+fn refuse<T>(msg: impl Into<String>) -> R<T> {
+    Err(msg.into())
+}
+
+// ------------------------------------------------------------------------------------------------ fixed-width big integers
+/// Unsigned integer of at most `64 * L` bits; limbs little-endian, limbs at and above `n` are always zero.
+/// Every operation that could exceed the width returns `None` (never wraps, never panics).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Big<const L: usize> {
+    d: [u64; L],
+    n: usize,
+}
+
+impl<const L: usize> Big<L> {
+    pub const ZERO: Self = Big { d: [0; L], n: 0 };
+
+    fn norm(mut self) -> Self {
+        while self.n > 0 && self.d[self.n - 1] == 0 {
+            self.n -= 1;
+        }
+        self
+    }
+
+    pub fn from_u64(v: u64) -> Self {
+        let mut b = Self::ZERO;
+        if v != 0 {
+            b.d[0] = v;
+            b.n = 1;
+        }
+        b
+    }
+
+    pub fn from_u128(v: u128) -> Self {
+        let mut b = Self::ZERO;
+        b.d[0] = v as u64;
+        b.d[1] = (v >> 64) as u64;
+        b.n = 2;
+        b.norm()
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.n == 0
+    }
+
+    pub fn to_u128(&self) -> Option<u128> {
+        match self.n {
+            0 => Some(0),
+            1 => Some(self.d[0] as u128),
+            2 => Some(self.d[0] as u128 | ((self.d[1] as u128) << 64)),
+            _ => None,
+        }
+    }
+
+    pub fn resize<const M: usize>(&self) -> Option<Big<M>> {
+        if self.n > M {
+            return None;
+        }
+        let mut b = Big::<M>::ZERO;
+        b.d[..self.n].copy_from_slice(&self.d[..self.n]);
+        b.n = self.n;
+        Some(b)
+    }
+
+    pub fn add(&self, o: &Self) -> Option<Self> {
+        let n = self.n.max(o.n);
+        let mut r = Self::ZERO;
+        let mut carry = 0u128;
+        for i in 0..n {
+            let t = self.d[i] as u128 + o.d[i] as u128 + carry;
+            r.d[i] = t as u64;
+            carry = t >> 64;
+        }
+        r.n = n;
+        if carry != 0 {
+            if n == L {
+                return None;
+            }
+            r.d[n] = 1;
+            r.n = n + 1;
+        }
+        Some(r)
+    }
+
+    pub fn add_u64(&self, v: u64) -> Option<Self> {
+        self.add(&Self::from_u64(v))
+    }
+
+    pub fn sub(&self, o: &Self) -> Option<Self> {
+        if *self < *o {
+            return None;
+        }
+        let mut r = *self;
+        let mut borrow = 0u64;
+        for i in 0..self.n {
+            let (a, b1) = r.d[i].overflowing_sub(o.d[i]);
+            let (a, b2) = a.overflowing_sub(borrow);
+            r.d[i] = a;
+            borrow = (b1 || b2) as u64;
+        }
+        Some(r.norm())
+    }
+
+    /// |self - o|.
+    pub fn abs_diff(&self, o: &Self) -> Self {
+        if *self >= *o {
+            self.sub(o).unwrap_or(Self::ZERO)
+        } else {
+            o.sub(self).unwrap_or(Self::ZERO)
+        }
+    }
+
+    pub fn mul(&self, o: &Self) -> Option<Self> {
+        if self.n == 0 || o.n == 0 {
+            return Some(Self::ZERO);
+        }
+        if self.n + o.n > L + 1 {
+            return None;
+        }
+        let mut r = Self::ZERO;
+        for i in 0..self.n {
+            let a = self.d[i] as u128;
+            let mut carry = 0u128;
+            for j in 0..o.n {
+                let k = i + j;
+                let t = a * o.d[j] as u128 + r.d[k] as u128 + carry;
+                r.d[k] = t as u64;
+                carry = t >> 64;
+            }
+            let k = i + o.n;
+            if carry != 0 {
+                if k >= L {
+                    return None;
+                }
+                r.d[k] = carry as u64;
+            }
+        }
+        r.n = (self.n + o.n).min(L);
+        Some(r.norm())
+    }
+
+    pub fn mul_u64(&self, m: u64) -> Option<Self> {
+        self.mul(&Self::from_u64(m))
+    }
+
+    /// (quotient, remainder) by a nonzero u64.
+    pub fn divrem_u64(&self, m: u64) -> Option<(Self, u64)> {
+        if m == 0 {
+            return None;
+        }
+        let mut q = Self::ZERO;
+        let mut rem = 0u128;
+        for i in (0..self.n).rev() {
+            let cur = (rem << 64) | self.d[i] as u128;
+            q.d[i] = (cur / m as u128) as u64;
+            rem = cur % m as u128;
+        }
+        q.n = self.n;
+        Some((q.norm(), rem as u64))
+    }
+
+    /// Knuth algorithm D. `None` on a zero divisor, or when a multi-limb dividend fills all `L` limbs (the normalized
+    /// dividend needs one spare limb; that top limb is the refusal margin of every width used here).
+    pub fn divrem(&self, v: &Self) -> Option<(Self, Self)> {
+        if v.n == 0 {
+            return None;
+        }
+        if *self < *v {
+            return Some((Self::ZERO, *self));
+        }
+        if v.n == 1 {
+            let (q, r) = self.divrem_u64(v.d[0])?;
+            return Some((q, Self::from_u64(r)));
+        }
+        if self.n >= L {
+            return None;
+        }
+        let (m, n) = (self.n, v.n);
+        let s = v.d[n - 1].leading_zeros();
+        let shl = |hi: u64, lo: u64| -> u64 {
+            if s == 0 {
+                hi
+            } else {
+                (hi << s) | (lo >> (64 - s))
+            }
+        };
+        let mut vn = [0u64; L];
+        for i in (1..n).rev() {
+            vn[i] = shl(v.d[i], v.d[i - 1]);
+        }
+        vn[0] = v.d[0] << s;
+        let mut un = [0u64; L];
+        un[m] = if s == 0 { 0 } else { self.d[m - 1] >> (64 - s) };
+        for i in (1..m).rev() {
+            un[i] = shl(self.d[i], self.d[i - 1]);
+        }
+        un[0] = self.d[0] << s;
+        const B: u128 = 1u128 << 64;
+        let mut q = Self::ZERO;
+        let vtop = vn[n - 1] as u128;
+        let vsec = vn[n - 2] as u128;
+        for j in (0..=(m - n)).rev() {
+            let num = ((un[j + n] as u128) << 64) | un[j + n - 1] as u128;
+            let mut qhat = num / vtop;
+            let mut rhat = num % vtop;
+            while qhat >= B || qhat * vsec > ((rhat << 64) | un[j + n - 2] as u128) {
+                qhat -= 1;
+                rhat += vtop;
+                if rhat >= B {
+                    break;
+                }
+            }
+            let mut borrow: i128 = 0;
+            for i in 0..n {
+                let p = qhat * vn[i] as u128;
+                let t = un[i + j] as i128 - borrow - (p & 0xFFFF_FFFF_FFFF_FFFF) as i128;
+                un[i + j] = t as u64;
+                borrow = (p >> 64) as i128 - (t >> 64);
+            }
+            let t = un[j + n] as i128 - borrow;
+            un[j + n] = t as u64;
+            let mut qj = qhat as u64;
+            if t < 0 {
+                qj = qj.wrapping_sub(1);
+                let mut carry = 0u128;
+                for i in 0..n {
+                    let t2 = un[i + j] as u128 + vn[i] as u128 + carry;
+                    un[i + j] = t2 as u64;
+                    carry = t2 >> 64;
+                }
+                un[j + n] = un[j + n].wrapping_add(carry as u64);
+            }
+            q.d[j] = qj;
+        }
+        q.n = m - n + 1;
+        let mut r = Self::ZERO;
+        for i in 0..n {
+            r.d[i] = if s == 0 { un[i] } else { (un[i] >> s) | (un[i + 1] << (64 - s)) };
+        }
+        r.n = n;
+        Some((q.norm(), r.norm()))
+    }
+
+    pub fn div(&self, v: &Self) -> Option<Self> {
+        self.divrem(v).map(|(q, _)| q)
+    }
+
+    pub fn pow10(e: u32) -> Option<Self> {
+        let mut r = Self::from_u64(1);
+        for _ in 0..e {
+            r = r.mul_u64(10)?;
+        }
+        Some(r)
+    }
+
+    pub fn to_dec(&self) -> String {
+        if self.n == 0 {
+            return "0".to_string();
+        }
+        const CHUNK: u64 = 10_000_000_000_000_000_000;
+        let mut parts: Vec<u64> = Vec::new();
+        let mut cur = *self;
+        while !cur.is_zero() {
+            let (q, r) = cur.divrem_u64(CHUNK).unwrap_or((Self::ZERO, 0));
+            parts.push(r);
+            cur = q;
+        }
+        let mut s = parts.pop().unwrap_or(0).to_string();
+        while let Some(p) = parts.pop() {
+            s.push_str(&format!("{p:019}"));
+        }
+        s
+    }
+
+    /// Strict ASCII base-10 (no sign, no spaces); `None` if empty, malformed or wider than `L` limbs.
+    pub fn parse_dec(s: &str) -> Option<Self> {
+        if s.is_empty() || s.len() > 2_000 || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut r = Self::ZERO;
+        for chunk in s.as_bytes().chunks(18) {
+            let mut v = 0u64;
+            for b in chunk {
+                v = v * 10 + (b - b'0') as u64;
+            }
+            r = r.mul_u64(10u64.pow(chunk.len() as u32))?.add_u64(v)?;
+        }
+        Some(r)
+    }
+}
+
+impl<const L: usize> Ord for Big<L> {
+    fn cmp(&self, o: &Self) -> Ordering {
+        if self.n != o.n {
+            return self.n.cmp(&o.n);
+        }
+        for i in (0..self.n).rev() {
+            if self.d[i] != o.d[i] {
+                return self.d[i].cmp(&o.d[i]);
+            }
+        }
+        Ordering::Equal
+    }
+}
+
+impl<const L: usize> PartialOrd for Big<L> {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+/// 1792-bit Curve working width (dividends up to 1728 bits): the widest JS intermediate for 4 coins at `MAX_SANE`
+/// balances is ~1,000 bits; anything wider is refused, never wrapped.
+pub type C = Big<28>;
+/// 320-bit helper for u128 x u128 products (one spare limb for division).
+type W = Big<5>;
+/// 6144-bit width for the product of up to 4 hop marginal-rate rationals.
+type P = Big<96>;
+
+fn mul_div_floor(a: u128, b: u128, d: u128) -> Option<u128> {
+    if d == 0 {
+        return None;
+    }
+    if let Some(p) = a.checked_mul(b) {
+        return Some(p / d);
+    }
+    W::from_u128(a).mul(&W::from_u128(b))?.div(&W::from_u128(d))?.to_u128()
+}
+
+fn mul_div_ceil(a: u128, b: u128, d: u128) -> Option<u128> {
+    if d == 0 {
+        return None;
+    }
+    if let Some(p) = a.checked_mul(b) {
+        return Some(p / d + u128::from(p % d != 0));
+    }
+    let (q, r) = W::from_u128(a).mul(&W::from_u128(b))?.divrem(&W::from_u128(d))?;
+    let q = q.to_u128()?;
+    if r.is_zero() {
+        Some(q)
+    } else {
+        q.checked_add(1)
+    }
+}
+
+fn ceil_div(n: u128, d: u128) -> Option<u128> {
+    if d == 0 {
+        return None;
+    }
+    Some(n / d + u128::from(n % d != 0))
+}
+
+/// `MAX_SANE = 10^60` as little-endian limbs (checked against `pow10(60)` in the tests).
+const MAX_SANE_LIMBS: [u64; 4] = [0x1000000000000000, 0xd762422c946590d9, 0x4f2726179a224501, 0x000000000000009f];
+
+const fn big_from_limbs<const L: usize>(l: [u64; 4]) -> Big<L> {
+    let mut d = [0u64; L];
+    d[0] = l[0];
+    d[1] = l[1];
+    d[2] = l[2];
+    d[3] = l[3];
+    Big { d, n: 4 }
+}
+
+const MAX_SANE_C: C = big_from_limbs::<28>(MAX_SANE_LIMBS);
+
+fn max_sane() -> C {
+    MAX_SANE_C
+}
+
+// ------------------------------------------------------------------------------------------------ JSON helpers
+fn obj<'a>(v: &'a Value, what: &str) -> R<&'a Map<String, Value>> {
+    v.as_object().ok_or_else(|| format!("{what} must be an object"))
+}
+
+fn field<'a>(o: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+    match o.get(key) {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v),
+    }
+}
+
+fn req<'a>(o: &'a Map<String, Value>, key: &str) -> R<&'a Value> {
+    field(o, key).ok_or_else(|| format!("{key} is required"))
+}
+
+fn int_text(v: &Value, what: &str) -> R<String> {
+    match v {
+        Value::String(s) => Ok(s.clone()),
+        Value::Number(n) => match n.as_u64() {
+            Some(u) => Ok(u.to_string()),
+            None => match n.as_i64() {
+                Some(i) => Ok(i.to_string()),
+                None => refuse(format!("{what} must be an exact integer (decimal string), not a float")),
+            },
+        },
+        _ => refuse(format!("{what} must be an integer decimal string")),
+    }
+}
+
+fn as_u128(v: &Value, what: &str) -> R<u128> {
+    let s = int_text(v, what)?;
+    if s.is_empty() || s.len() > 39 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return refuse(format!("{what} must be an unsigned base-10 integer within u128"));
+    }
+    s.parse::<u128>().map_err(|_| format!("{what} exceeds u128"))
+}
+
+fn as_i128(v: &Value, what: &str) -> R<i128> {
+    let s = int_text(v, what)?;
+    let digits = s.strip_prefix('-').unwrap_or(&s);
+    if digits.is_empty() || digits.len() > 39 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return refuse(format!("{what} must be a signed base-10 integer within i128"));
+    }
+    s.parse::<i128>().map_err(|_| format!("{what} exceeds i128"))
+}
+
+fn as_u64(v: &Value, what: &str) -> R<u64> {
+    let x = as_u128(v, what)?;
+    u64::try_from(x).map_err(|_| format!("{what} exceeds u64"))
+}
+
+fn as_big(v: &Value, what: &str) -> R<C> {
+    let s = int_text(v, what)?;
+    C::parse_dec(&s).ok_or_else(|| format!("{what} must be an unsigned base-10 integer string"))
+}
+
+fn as_bool(v: &Value, what: &str) -> R<bool> {
+    v.as_bool().ok_or_else(|| format!("{what} must be a boolean"))
+}
+
+fn as_arr<'a>(v: &'a Value, what: &str, min: usize, max: usize) -> R<&'a Vec<Value>> {
+    let a = v.as_array().ok_or_else(|| format!("{what} must be an array"))?;
+    if a.len() < min || a.len() > max {
+        return refuse(format!("{what} must hold {min}..={max} entries"));
+    }
+    Ok(a)
+}
+
+fn opt_u128(o: &Map<String, Value>, key: &str, default: u128) -> R<u128> {
+    field(o, key).map_or(Ok(default), |v| as_u128(v, key))
+}
+
+fn parse_root(input: &str) -> R<Value> {
+    if input.len() > 8 * 1024 * 1024 {
+        return refuse("input JSON exceeds 8 MiB");
+    }
+    serde_json::from_str(input).map_err(|e| format!("input is not valid JSON: {e}"))
+}
+
+// ------------------------------------------------------------------------------------------------ 1. Curve StableSwap-NG
+/// A Curve StableSwap-NG pool in `getDyDetailed`'s view: normalized 1e18 balances `xp`, `amp = A * A_PRECISION`,
+/// fee and off-peg multiplier on the 1e10 denominator, and optional `stored_rates()` for native-unit in/out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurveNgPool {
+    pub xp: Vec<C>,
+    pub amp: u64,
+    pub fee1e10: u64,
+    pub offpeg1e10: u64,
+    pub rates: Option<Vec<C>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CurveNgQuote {
+    pub dy: C,
+    pub dy_before_fee: C,
+    pub fee_amount: C,
+    pub dynamic_fee_1e10: C,
+    pub d: C,
+    pub y: C,
+    pub new_xp_i: C,
+    pub new_xp_j: C,
+    pub effective_price_wad: C,
+}
+
+fn validate_xp(xp: &[C]) -> R<C> {
+    if xp.len() < W67_MIN_COINS || xp.len() > W67_MAX_COINS {
+        return refuse(format!("xp must be an array of {W67_MIN_COINS}..{W67_MAX_COINS} balances"));
+    }
+    let cap = max_sane();
+    for (k, x) in xp.iter().enumerate() {
+        if x.is_zero() || *x > cap {
+            return refuse(format!("xp[{k}] must be in [1, 10^60]"));
+        }
+    }
+    Ok(C::from_u64(xp.len() as u64))
+}
+
+fn validate_amp(amp: u64) -> R<()> {
+    if !(W67_A_PRECISION..=W67_MAX_AMP_PRECISE).contains(&amp) {
+        return refuse("amp must be in [100, 100000000]");
+    }
+    Ok(())
+}
+
+const OVF: &str = "overflow: intermediate exceeds the 1792-bit Curve width";
+
+/// Curve arithmetic error inside one width tier: `Ovf` retries the next wider tier; `Msg` is a final refusal.
+enum CE {
+    Ovf,
+    Msg(String),
+}
+
+type CR<T> = Result<T, CE>;
+
+fn cmsg<T>(m: impl Into<String>) -> CR<T> {
+    Err(CE::Msg(m.into()))
+}
+
+trait Ov<T> {
+    fn ov(self) -> CR<T>;
+}
+
+impl<T> Ov<T> for Option<T> {
+    fn ov(self) -> CR<T> {
+        self.ok_or(CE::Ovf)
+    }
+}
+
+/// Runs `f` at 384, 768, then 1792 bits; every tier computes the identical JS BigInt values (a tier only overflows).
+macro_rules! tiered {
+    ($f:ident ( $($a:expr),* )) => {{
+        match $f::<6>($($a),*) {
+            Err(CE::Ovf) => match $f::<12>($($a),*) {
+                Err(CE::Ovf) => match $f::<28>($($a),*) {
+                    Err(CE::Ovf) => Err(OVF.to_string()),
+                    Err(CE::Msg(m)) => Err(m),
+                    Ok(v) => Ok(v),
+                },
+                Err(CE::Msg(m)) => Err(m),
+                Ok(v) => Ok(v),
+            },
+            Err(CE::Msg(m)) => Err(m),
+            Ok(v) => Ok(v),
+        }
+    }};
+}
+
+fn down<const L: usize>(v: &C) -> CR<Big<L>> {
+    v.resize::<L>().ov()
+}
+
+fn up<const L: usize>(v: &Big<L>) -> C {
+    v.resize::<28>().unwrap_or(C::ZERO)
+}
+
+fn down_all<const L: usize>(xp: &[C]) -> CR<Vec<Big<L>>> {
+    xp.iter().map(down::<L>).collect()
+}
+
+fn get_d_t<const L: usize>(xp_c: &[C], amp: u64) -> CR<C> {
+    let xp = down_all::<L>(xp_c)?;
+    let n = Big::<L>::from_u64(xp.len() as u64);
+    let mut s = Big::<L>::ZERO;
+    for x in &xp {
+        s = s.add(x).ov()?;
+    }
+    let a_prec = Big::<L>::from_u64(W67_A_PRECISION);
+    let ann = Big::<L>::from_u64(amp).mul(&n).ov()?;
+    let ann_s = ann.mul(&s).ov()?.div(&a_prec).ov()?;
+    let ann_m = ann.sub(&a_prec).ov()?;
+    let n1 = n.add_u64(1).ov()?;
+    let one = Big::<L>::from_u64(1);
+    let mut d = s;
+    for _ in 0..W67_MAX_ITERATIONS {
+        let mut dp = d;
+        for x in &xp {
+            dp = dp.mul(&d).ov()?.div(&x.mul(&n).ov()?).ov()?;
+        }
+        let prev = d;
+        let numerator = ann_s.add(&dp.mul(&n).ov()?).ov()?.mul(&d).ov()?;
+        let denominator = ann_m.mul(&d).ov()?.div(&a_prec).ov()?.add(&n1.mul(&dp).ov()?).ov()?;
+        if denominator.is_zero() {
+            return cmsg("computeD denominator became non-positive");
+        }
+        d = numerator.div(&denominator).ov()?;
+        if d.abs_diff(&prev) <= one {
+            return Ok(up(&d));
+        }
+    }
+    cmsg(format!("computeD did not converge in {W67_MAX_ITERATIONS} iterations"))
+}
+
+/// Exact `get_D(_xp, _amp)` (Newton-Raphson until |D - D_prev| <= 1).
+pub fn curve_get_d(xp: &[C], amp: u64) -> R<C> {
+    validate_xp(xp)?;
+    validate_amp(amp)?;
+    tiered!(get_d_t(xp, amp))
+}
+
+fn get_y_t<const L: usize>(i: usize, j: usize, x_c: &C, xp_c: &[C], amp: u64, d_c: &C) -> CR<C> {
+    let xp = down_all::<L>(xp_c)?;
+    let x = down::<L>(x_c)?;
+    let d = down::<L>(d_c)?;
+    let n = Big::<L>::from_u64(xp.len() as u64);
+    let a_prec = Big::<L>::from_u64(W67_A_PRECISION);
+    let ann = Big::<L>::from_u64(amp).mul(&n).ov()?;
+    let mut c = d;
+    let mut s_ = Big::<L>::ZERO;
+    for (k, xk) in xp.iter().enumerate() {
+        let xv = if k == i {
+            &x
+        } else if k != j {
+            xk
+        } else {
+            continue;
+        };
+        s_ = s_.add(xv).ov()?;
+        c = c.mul(&d).ov()?.div(&xv.mul(&n).ov()?).ov()?;
+    }
+    c = c.mul(&d).ov()?.mul(&a_prec).ov()?.div(&ann.mul(&n).ov()?).ov()?;
+    let b = s_.add(&d.mul(&a_prec).ov()?.div(&ann).ov()?).ov()?;
+    let one = Big::<L>::from_u64(1);
+    let mut y = d;
+    for _ in 0..W67_MAX_ITERATIONS {
+        let prev = y;
+        let two_y_b = y.mul_u64(2).ov()?.add(&b).ov()?;
+        if two_y_b <= d {
+            return cmsg("computeY denominator became non-positive");
+        }
+        let denom = two_y_b.sub(&d).ov()?;
+        y = y.mul(&y).ov()?.add(&c).ov()?.div(&denom).ov()?;
+        if y.abs_diff(&prev) <= one {
+            return Ok(up(&y));
+        }
+    }
+    cmsg(format!("computeY did not converge in {W67_MAX_ITERATIONS} iterations"))
+}
+
+/// Exact `get_y(i, j, x, _xp, _amp, _D)`.
+pub fn curve_get_y(i: usize, j: usize, x: &C, xp: &[C], amp: u64, d: &C) -> R<C> {
+    validate_xp(xp)?;
+    validate_amp(amp)?;
+    if i >= xp.len() || j >= xp.len() {
+        return refuse("coin index out of range");
+    }
+    if i == j {
+        return refuse("coin indices i and j must differ");
+    }
+    let cap = max_sane();
+    if x.is_zero() || *x > cap {
+        return refuse("x must be in [1, 10^60]");
+    }
+    if d.is_zero() || *d > cap {
+        return refuse("D must be in [1, 10^60]");
+    }
+    tiered!(get_y_t(i, j, x, xp, amp, d))
+}
+
+fn dyn_fee_t<const L: usize>(xpi_c: &C, xpj_c: &C, fee1e10: u64, offpeg1e10: u64) -> CR<C> {
+    let (xpi, xpj) = (down::<L>(xpi_c)?, down::<L>(xpj_c)?);
+    let fd = Big::<L>::from_u64(W67_FEE_DENOMINATOR);
+    let mf = Big::<L>::from_u64(offpeg1e10).mul(&Big::<L>::from_u64(fee1e10)).ov()?;
+    let sum = xpi.add(&xpj).ov()?;
+    if sum.is_zero() {
+        return Ok(up(&mf.div(&fd).ov()?));
+    }
+    let xps2 = sum.mul(&sum).ov()?;
+    let denom = Big::<L>::from_u64(offpeg1e10 - W67_FEE_DENOMINATOR)
+        .mul_u64(4)
+        .ov()?
+        .mul(&xpi)
+        .ov()?
+        .mul(&xpj)
+        .ov()?
+        .div(&xps2)
+        .ov()?
+        .add(&fd)
+        .ov()?;
+    Ok(up(&mf.div(&denom).ov()?))
+}
+
+/// Exact `_dynamic_fee(xpi, xpj, _fee, _fee_multiplier)` on the 1e10 denominator.
+pub fn curve_dynamic_fee(xpi: &C, xpj: &C, fee1e10: u64, offpeg1e10: u64) -> R<C> {
+    let cap = max_sane();
+    if *xpi > cap || *xpj > cap {
+        return refuse("dynamic fee balance exceeds 10^60");
+    }
+    if fee1e10 > W67_MAX_FEE_1E10 {
+        return refuse("fee1e10 must be in [0, 5000000000]");
+    }
+    if offpeg1e10 > W67_MAX_OFFPEG_1E10 {
+        return refuse("offpegFeeMultiplier must be in [0, 10^13]");
+    }
+    if offpeg1e10 <= W67_FEE_DENOMINATOR || fee1e10 == 0 {
+        return Ok(C::from_u64(fee1e10));
+    }
+    tiered!(dyn_fee_t(xpi, xpj, fee1e10, offpeg1e10))
+}
+
+/// The `getDyDetailed` tail after `D` and the `dx === 0` exit, inside one width tier.
+fn quote_tail_t<const L: usize>(pool: &CurveNgPool, i: usize, j: usize, dx_c: &C, d: &C) -> CR<CurveNgQuote> {
+    let dx = down::<L>(dx_c)?;
+    let (xi, xj) = (down::<L>(&pool.xp[i])?, down::<L>(&pool.xp[j])?);
+    let fee = C::from_u64(pool.fee1e10);
+    let flat = |y: C, nxi: C, nxj: C| CurveNgQuote {
+        dy: C::ZERO,
+        dy_before_fee: C::ZERO,
+        fee_amount: C::ZERO,
+        dynamic_fee_1e10: fee,
+        d: *d,
+        y,
+        new_xp_i: nxi,
+        new_xp_j: nxj,
+        effective_price_wad: C::ZERO,
+    };
+    let wad = Big::<L>::from_u64(1_000_000_000_000_000_000);
+    let dx_xp = match &pool.rates {
+        Some(r) => dx.mul(&down::<L>(&r[i])?).ov()?.div(&wad).ov()?,
+        None => dx,
+    };
+    if dx_xp.is_zero() {
+        return Ok(flat(pool.xp[j], pool.xp[i], pool.xp[j]));
+    }
+    let x = xi.add(&dx_xp).ov()?;
+    let x_c = up(&x);
+    // get_y's own range checks (x, D in [1, 10^60]) are refusals, never overflow retries.
+    let cap = max_sane();
+    if x_c > cap {
+        return cmsg("x must be in [1, 10^60]");
+    }
+    if d.is_zero() || *d > cap {
+        return cmsg("D must be in [1, 10^60]");
+    }
+    let y_c = get_y_t::<L>(i, j, &x_c, &pool.xp, pool.amp, d)?;
+    let y = down::<L>(&y_c)?;
+    let one = Big::<L>::from_u64(1);
+    if xj <= y.add(&one).ov()? {
+        return Ok(flat(y_c, x_c, y_c));
+    }
+    let dy_before = xj.sub(&y).ov()?.sub(&one).ov()?;
+    let xpi_mid = up(&xi.add(&x).ov()?.divrem_u64(2).ov()?.0);
+    let xpj_mid = up(&xj.add(&y).ov()?.divrem_u64(2).ov()?.0);
+    let dyn_fee_c = if pool.offpeg1e10 <= W67_FEE_DENOMINATOR || pool.fee1e10 == 0 {
+        fee
+    } else {
+        dyn_fee_t::<L>(&xpi_mid, &xpj_mid, pool.fee1e10, pool.offpeg1e10)?
+    };
+    let dyn_fee = down::<L>(&dyn_fee_c)?;
+    let fee_xp = dyn_fee.mul(&dy_before).ov()?.div(&Big::<L>::from_u64(W67_FEE_DENOMINATOR)).ov()?;
+    let dy_net = if dy_before > fee_xp { dy_before.sub(&fee_xp).ov()? } else { Big::<L>::ZERO };
+    let unrate = |v: &Big<L>| -> CR<C> {
+        match &pool.rates {
+            Some(r) => Ok(up(&v.mul(&wad).ov()?.div(&down::<L>(&r[j])?).ov()?)),
+            None => Ok(up(v)),
+        }
+    };
+    Ok(CurveNgQuote {
+        dy: unrate(&dy_net)?,
+        dy_before_fee: unrate(&dy_before)?,
+        fee_amount: unrate(&fee_xp)?,
+        dynamic_fee_1e10: dyn_fee_c,
+        d: *d,
+        y: y_c,
+        new_xp_i: x_c,
+        new_xp_j: y_c,
+        effective_price_wad: up(&dy_net.mul(&wad).ov()?.div(&dx_xp).ov()?),
+    })
+}
+
+impl CurveNgPool {
+    /// Checks the pool exactly as `getDyDetailed` does for a given `(i, j)` before any arithmetic.
+    fn check(&self, i: usize, j: usize) -> R<()> {
+        validate_xp(&self.xp)?;
+        validate_amp(self.amp)?;
+        if i >= self.xp.len() || j >= self.xp.len() {
+            return refuse("coin index out of range");
+        }
+        if i == j {
+            return refuse("coin indices i and j must differ");
+        }
+        if self.fee1e10 > W67_MAX_FEE_1E10 {
+            return refuse("fee1e10 must be in [0, 5000000000]");
+        }
+        if self.offpeg1e10 > W67_MAX_OFFPEG_1E10 {
+            return refuse("offpegFeeMultiplier must be in [0, 10^13]");
+        }
+        if let Some(rates) = &self.rates {
+            if rates.len() != self.xp.len() {
+                return refuse("rates length must match xp length");
+            }
+            let cap = max_sane();
+            for k in [i, j] {
+                if rates[k].is_zero() || rates[k] > cap {
+                    return refuse(format!("rates[{k}] must be in [1, 10^60]"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Exact `getDyDetailed(i, j, dx, xp, amp, fee1e10, offpeg, { rates, D })`; `d` is an optional precomputed D.
+    pub fn quote_detailed(&self, i: usize, j: usize, dx: &C, d: Option<&C>) -> R<CurveNgQuote> {
+        self.check(i, j)?;
+        self.quote_checked(i, j, dx, d)
+    }
+
+    /// `quote_detailed` for a pool already checked for this `(i, j)` (the split / cycle venues check once at parse).
+    fn quote_checked(&self, i: usize, j: usize, dx: &C, d: Option<&C>) -> R<CurveNgQuote> {
+        if *dx > max_sane() {
+            return refuse("dx must be in [0, 10^60]");
+        }
+        let d = match d {
+            Some(v) => *v,
+            None => curve_get_d(&self.xp, self.amp)?,
+        };
+        if dx.is_zero() {
+            let fee = C::from_u64(self.fee1e10);
+            let (xi, xj) = (self.xp[i], self.xp[j]);
+            return Ok(CurveNgQuote {
+                dy: C::ZERO,
+                dy_before_fee: C::ZERO,
+                fee_amount: C::ZERO,
+                dynamic_fee_1e10: fee,
+                d,
+                y: xj,
+                new_xp_i: xi,
+                new_xp_j: xj,
+                effective_price_wad: C::ZERO,
+            });
+        }
+        tiered!(quote_tail_t(self, i, j, dx, &d))
+    }
+}
+
+fn parse_fee_1e10(o: &Map<String, Value>) -> R<u64> {
+    match (field(o, "fee1e10"), field(o, "feePpm")) {
+        (Some(_), Some(_)) => refuse("pass either fee1e10 or feePpm, not both"),
+        (Some(v), None) => as_u64(v, "fee1e10"),
+        (None, Some(v)) => {
+            let ppm = as_u64(v, "feePpm")?;
+            if ppm > W67_MAX_FEE_1E10 / 10_000 {
+                return refuse("feePpm must be in [0, 500000]");
+            }
+            Ok(ppm * 10_000)
+        }
+        (None, None) => Ok(0),
+    }
+}
+
+fn parse_amp(o: &Map<String, Value>) -> R<u64> {
+    match (field(o, "amp"), field(o, "A")) {
+        (Some(_), Some(_)) => refuse("pass either amp (A_precise) or A, not both"),
+        (Some(v), None) => as_u64(v, "amp"),
+        (None, Some(v)) => {
+            let a = as_u64(v, "A")?;
+            if a == 0 || a > W67_MAX_A {
+                return refuse("A must be in [1, 1000000]");
+            }
+            Ok(a * W67_A_PRECISION)
+        }
+        (None, None) => refuse("amp is required"),
+    }
+}
+
+fn parse_big_list(v: &Value, what: &str) -> R<Vec<C>> {
+    let a = as_arr(v, what, 1, W67_MAX_COINS + 4)?;
+    a.iter().enumerate().map(|(k, x)| as_big(x, &format!("{what}[{k}]"))).collect()
+}
+
+fn parse_index(o: &Map<String, Value>, key: &str) -> R<usize> {
+    let v = as_u64(req(o, key)?, key)?;
+    usize::try_from(v).map_err(|_| format!("{key} out of range"))
+}
+
+/// Parses `{ xp | balances, amp | A, fee1e10 | feePpm, offpegFeeMultiplier?, rates? }`.
+fn parse_curve_pool(o: &Map<String, Value>) -> R<CurveNgPool> {
+    let rates = field(o, "rates").map(|v| parse_big_list(v, "rates")).transpose()?;
+    let xp = match (field(o, "xp"), field(o, "balances")) {
+        (Some(_), Some(_)) => return refuse("pass either xp or balances, not both"),
+        (Some(v), None) => parse_big_list(v, "xp")?,
+        (None, Some(v)) => {
+            let bal = parse_big_list(v, "balances")?;
+            let r = rates.as_ref().ok_or("balances need rates (Curve stored_rates())")?;
+            if r.len() != bal.len() {
+                return refuse("rates length must match balances length");
+            }
+            let wad = C::pow10(18).ok_or(OVF)?;
+            let mut xp = Vec::with_capacity(bal.len());
+            for (k, b) in bal.iter().enumerate() {
+                if b.is_zero() || *b > max_sane() || r[k].is_zero() || r[k] > max_sane() {
+                    return refuse(format!("balances[{k}] and rates[{k}] must be in [1, 10^60]"));
+                }
+                xp.push(b.mul(&r[k]).ok_or(OVF)?.div(&wad).ok_or(OVF)?);
+            }
+            xp
+        }
+        (None, None) => return refuse("xp (or balances + rates) is required"),
+    };
+    if xp.len() < W67_MIN_COINS || xp.len() > W67_MAX_COINS {
+        return refuse(format!("xp must be an array of {W67_MIN_COINS}..{W67_MAX_COINS} balances"));
+    }
+    Ok(CurveNgPool {
+        xp,
+        amp: parse_amp(o)?,
+        fee1e10: parse_fee_1e10(o)?,
+        offpeg1e10: field(o, "offpegFeeMultiplier").map_or(Ok(0), |v| as_u64(v, "offpegFeeMultiplier"))?,
+        rates,
+    })
+}
+
+/// Kernel 1 JSON entry: `{ i, j, dx, xp | balances, amp | A, fee1e10 | feePpm, offpegFeeMultiplier?, rates? }`.
+pub fn curve_stableswap_ng_quote_json(input: &str) -> R<String> {
+    let root = parse_root(input)?;
+    let o = obj(&root, "Curve StableSwap-NG input")?;
+    let pool = parse_curve_pool(o)?;
+    let i = parse_index(o, "i")?;
+    let j = parse_index(o, "j")?;
+    let dx = as_big(req(o, "dx")?, "dx")?;
+    let q = pool.quote_detailed(i, j, &dx, None)?;
+    Ok(json!({
+        "dy": q.dy.to_dec(),
+        "dyBeforeFee": q.dy_before_fee.to_dec(),
+        "feeAmount": q.fee_amount.to_dec(),
+        "dynamicFee1e10": q.dynamic_fee_1e10.to_dec(),
+        "D": q.d.to_dec(),
+        "y": q.y.to_dec(),
+        "newXpI": q.new_xp_i.to_dec(),
+        "newXpJ": q.new_xp_j.to_dec(),
+        "effectivePriceWad": q.effective_price_wad.to_dec(),
+    })
+    .to_string())
+}
+
+// ------------------------------------------------------------------------------------------------ shared venue model
+/// One directed swap venue. Every quote maps an exact input to `Some(output)` or `None` (cannot fill).
+#[derive(Debug, Clone)]
+pub enum Venue {
+    /// Uniswap V2 style x*y=k with an input-side fee in ppm.
+    V2 { reserve_in: u128, reserve_out: u128, fee_ppm: u32 },
+    /// Uniswap V3/V4 multi-tick (exact `multichain_amm::evm_v3_v4_quote`); `locked` = limit not beyond the price.
+    V4 { pool: EvmV3V4Pool, locked: bool },
+    /// Curve StableSwap-NG `get_dy(i, j)` with D precomputed (`Err` text kept: every quote then refuses).
+    Curve { pool: CurveNgPool, i: usize, j: usize, d: Result<C, String> },
+}
+
+impl Venue {
+    pub fn quote(&self, amount: u128) -> Option<u128> {
+        if amount == 0 {
+            return Some(0);
+        }
+        match self {
+            Venue::V2 { reserve_in, reserve_out, fee_ppm } => {
+                let keep = W67_PPM - *fee_ppm as u128;
+                if let Some(net) = amount.checked_mul(keep) {
+                    if let (Some(num), Some(den)) =
+                        (net.checked_mul(*reserve_out), reserve_in.checked_mul(W67_PPM).and_then(|r| r.checked_add(net)))
+                    {
+                        return Some(num / den);
+                    }
+                }
+                let net = W::from_u128(amount).mul(&W::from_u128(W67_PPM - *fee_ppm as u128))?;
+                let num = net.mul(&W::from_u128(*reserve_out))?;
+                let den = W::from_u128(*reserve_in).mul(&W::from_u128(W67_PPM))?.add(&net)?;
+                num.div(&den)?.to_u128()
+            }
+            Venue::V4 { pool, locked } => {
+                if *locked {
+                    return None;
+                }
+                match multichain_amm::evm_v3_v4_quote(pool, amount) {
+                    Ok(q) if !q.exhausted && q.amount_in_used == amount => Some(q.amount_out),
+                    _ => None,
+                }
+            }
+            Venue::Curve { pool, i, j, d } => {
+                let d = d.as_ref().ok()?;
+                let q = pool.quote_checked(*i, *j, &C::from_u128(amount), Some(d)).ok()?;
+                q.dy.to_u128()
+            }
+        }
+    }
+
+    /// Exact marginal output/input rate at zero size as a rational `(num, den)` in raw token units.
+    fn marginal_rate(&self) -> R<(P, P)> {
+        let o = || "overflow: marginal-rate rational exceeds 6144 bits".to_string();
+        let p = |v: u128| P::from_u128(v);
+        match self {
+            Venue::V2 { reserve_in, reserve_out, fee_ppm } => Ok((
+                p(*reserve_out).mul(&p(W67_PPM - *fee_ppm as u128)).ok_or_else(o)?,
+                p(*reserve_in).mul(&p(W67_PPM)).ok_or_else(o)?,
+            )),
+            Venue::V4 { pool, .. } => {
+                if pool.liquidity == 0 {
+                    return Ok((P::ZERO, P::from_u64(1)));
+                }
+                let fee = (pool.fee_ppm as u128) + (pool.hook_fee_ppm as u128);
+                let s2 = p(pool.sqrt_price_x96).mul(&p(pool.sqrt_price_x96)).ok_or_else(o)?;
+                let mut q192 = P::from_u64(1);
+                for _ in 0..3 {
+                    q192 = q192.mul(&P::from_u128(1u128 << 64)).ok_or_else(o)?;
+                }
+                let keep = p(W67_PPM - fee);
+                if pool.zero_for_one {
+                    Ok((s2.mul(&keep).ok_or_else(o)?, q192.mul(&p(W67_PPM)).ok_or_else(o)?))
+                } else {
+                    Ok((q192.mul(&keep).ok_or_else(o)?, s2.mul(&p(W67_PPM)).ok_or_else(o)?))
+                }
+            }
+            Venue::Curve { pool, i, j, d } => {
+                let d = d.as_ref().map_err(|e| e.clone())?;
+                let n = pool.xp.len() as u64;
+                let w = |v: &C| -> R<P> { v.resize::<96>().ok_or_else(o) };
+                // dy/dx = x_j (G x_i + H) / (x_i (G x_j + H)), G = amp * n^(n+1) * prod(xp), H = 100 * D^(n+1).
+                let mut g = P::from_u64(pool.amp);
+                for _ in 0..=n {
+                    g = g.mul_u64(n).ok_or_else(o)?;
+                }
+                for x in &pool.xp {
+                    g = g.mul(&w(x)?).ok_or_else(o)?;
+                }
+                let dd = w(d)?;
+                let mut h = P::from_u64(W67_A_PRECISION);
+                for _ in 0..=n {
+                    h = h.mul(&dd).ok_or_else(o)?;
+                }
+                let (xi, xj) = (w(&pool.xp[*i])?, w(&pool.xp[*j])?);
+                let fee = curve_dynamic_fee(&pool.xp[*i], &pool.xp[*j], pool.fee1e10, pool.offpeg1e10)?;
+                let fee = w(&fee)?;
+                let fd = P::from_u64(W67_FEE_DENOMINATOR);
+                let keep = fd.sub(&fee).unwrap_or(P::ZERO);
+                let (ri, rj) = match &pool.rates {
+                    Some(r) => (w(&r[*i])?, w(&r[*j])?),
+                    None => (P::from_u64(1), P::from_u64(1)),
+                };
+                let num = xj
+                    .mul(&g.mul(&xi).ok_or_else(o)?.add(&h).ok_or_else(o)?)
+                    .ok_or_else(o)?
+                    .mul(&keep)
+                    .ok_or_else(o)?
+                    .mul(&ri)
+                    .ok_or_else(o)?;
+                let den = xi
+                    .mul(&g.mul(&xj).ok_or_else(o)?.add(&h).ok_or_else(o)?)
+                    .ok_or_else(o)?
+                    .mul(&fd)
+                    .ok_or_else(o)?
+                    .mul(&rj)
+                    .ok_or_else(o)?;
+                Ok((num, den))
+            }
+        }
+    }
+}
+
+fn parse_v4(o: &Map<String, Value>) -> R<Venue> {
+    let in_range = |v: u128| (MC_MIN_SQRT_PRICE_X96..=MC_MAX_SQRT_PRICE_X96).contains(&v);
+    let s0 = as_u128(req(o, "sqrtPriceX96")?, "sqrtPriceX96")?;
+    if !in_range(s0) {
+        return refuse("sqrtPriceX96 out of range");
+    }
+    let liquidity = as_u128(req(o, "liquidity")?, "liquidity")?;
+    let zero_for_one = as_bool(req(o, "zeroForOne")?, "zeroForOne")?;
+    let fee_ppm = opt_u128(o, "feePpm", 0)?;
+    let hook_fee_ppm = opt_u128(o, "hookFeePpm", 0)?;
+    if fee_ppm >= W67_PPM || hook_fee_ppm >= W67_PPM || fee_ppm + hook_fee_ppm >= W67_PPM {
+        return refuse("total fee (feePpm + hookFeePpm) must be below 1,000,000");
+    }
+    let empty: Vec<Value> = Vec::new();
+    let ticks_v: &Vec<Value> = match field(o, "ticks") {
+        Some(v) => as_arr(v, "ticks", 0, MC_MAX_TICKS)?,
+        None => &empty,
+    };
+    let mut ticks = Vec::with_capacity(ticks_v.len());
+    for (k, t) in ticks_v.iter().enumerate() {
+        let to = obj(t, &format!("ticks[{k}]"))?;
+        let sp = as_u128(req(to, "sqrtPriceX96")?, "tick sqrtPriceX96")?;
+        if !in_range(sp) {
+            return refuse(format!("ticks[{k}].sqrtPriceX96 out of range"));
+        }
+        let net = as_i128(req(to, "liquidityNet")?, "tick liquidityNet")?;
+        ticks.push(EvmTick { sqrt_price_x96: sp, liquidity_net: net });
+    }
+    let limit = match field(o, "sqrtPriceLimitX96") {
+        Some(v) => {
+            let l = as_u128(v, "sqrtPriceLimitX96")?;
+            if !in_range(l) {
+                return refuse("sqrtPriceLimitX96 out of range");
+            }
+            l
+        }
+        None if zero_for_one => MC_MIN_SQRT_PRICE_X96 + 1,
+        None => MC_MAX_SQRT_PRICE_X96,
+    };
+    let locked = if zero_for_one { limit >= s0 } else { limit <= s0 };
+    let mut prev = s0;
+    for (k, t) in ticks.iter().enumerate() {
+        let v = t.sqrt_price_x96;
+        let ordered = if zero_for_one { if k == 0 { v <= prev } else { v < prev } } else { v > prev };
+        if !ordered {
+            return refuse("ticks must run strictly in the swap direction from sqrtPriceX96");
+        }
+        prev = v;
+    }
+    Ok(Venue::V4 {
+        pool: EvmV3V4Pool {
+            sqrt_price_x96: s0,
+            liquidity,
+            ticks,
+            zero_for_one,
+            fee_ppm: fee_ppm as u32,
+            hook_fee_ppm: hook_fee_ppm as u32,
+            sqrt_price_limit_x96: limit,
+        },
+        locked,
+    })
+}
+
+/// Parses one venue `{ kind: "v2" | "v4" | "curve", ... }`.
+pub fn parse_venue(v: &Value, what: &str) -> R<Venue> {
+    let o = obj(v, what)?;
+    let kind = req(o, "kind")?.as_str().ok_or_else(|| format!("{what}.kind must be a string"))?;
+    match kind {
+        "v2" => {
+            let reserve_in = as_u128(req(o, "reserveIn")?, "reserveIn")?;
+            let reserve_out = as_u128(req(o, "reserveOut")?, "reserveOut")?;
+            if reserve_in == 0 || reserve_out == 0 {
+                return refuse(format!("{what}: V2 reserves must be positive"));
+            }
+            let fee = opt_u128(o, "feePpm", 3_000)?;
+            if fee >= W67_PPM {
+                return refuse(format!("{what}: feePpm must be below 1,000,000"));
+            }
+            Ok(Venue::V2 { reserve_in, reserve_out, fee_ppm: fee as u32 })
+        }
+        "v3" | "v4" => parse_v4(o).map_err(|e| format!("{what}: {e}")),
+        "curve" => {
+            let pool = parse_curve_pool(o).map_err(|e| format!("{what}: {e}"))?;
+            let i = parse_index(o, "i")?;
+            let j = parse_index(o, "j")?;
+            pool.check(i, j).map_err(|e| format!("{what}: {e}"))?;
+            let d = curve_get_d(&pool.xp, pool.amp);
+            Ok(Venue::Curve { pool, i, j, d })
+        }
+        _ => refuse(format!("{what}.kind must be v2, v3, v4 or curve")),
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ 2. split-swap water-fill
+/// Exact output totals can exceed u128 (16 venues), so sums are 256-bit.
+type Tot = W;
+
+struct Evals<'a> {
+    venues: &'a [Venue],
+    cache: Vec<HashMap<u128, Option<u128>>>,
+}
+
+impl Evals<'_> {
+    fn ev(&mut self, k: usize, x: u128) -> Option<u128> {
+        if x == 0 {
+            return Some(0);
+        }
+        if let Some(v) = self.cache[k].get(&x) {
+            return *v;
+        }
+        let v = self.venues[k].quote(x);
+        self.cache[k].insert(x, v);
+        v
+    }
+
+    /// `findVenueCapacity` with no cap state: (capacity, output at the full amount if it fills).
+    fn capacity(&mut self, k: usize, max_input: u128) -> (u128, Option<u128>) {
+        if max_input == 0 {
+            return (0, Some(0));
+        }
+        match self.ev(k, max_input) {
+            Some(0) => (0, None),
+            Some(out) => (max_input, Some(out)),
+            None => {
+                if self.ev(k, 1).is_none() {
+                    return (0, None);
+                }
+                let (mut lo, mut hi) = (1u128, max_input);
+                while lo + 1 < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if self.ev(k, mid).is_none() {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                match self.ev(k, lo) {
+                    None | Some(0) => (0, None),
+                    Some(_) => (lo, None),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PairRes {
+    xa: u128,
+    xb: u128,
+    oa: u128,
+    ob: u128,
+    tot: Tot,
+}
+
+fn tot2(a: u128, b: u128) -> Tot {
+    W::from_u128(a).add(&W::from_u128(b)).unwrap_or(W::ZERO)
+}
+
+fn golden_step(width: u128) -> u128 {
+    let d = mul_div_floor(width, W67_GOLDEN_NUM, W67_GOLDEN_DEN).unwrap_or(0);
+    let half = (width >> 1) + 1;
+    d.max(half)
+}
+
+/// Total of an optional pair result, `None` sorting below every real total (the JS `?? -1n`).
+fn tv(r: &Option<PairRes>) -> Option<Tot> {
+    r.map(|p| p.tot)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn optimize_two(
+    ev: &mut Evals,
+    total: u128,
+    a: usize,
+    b: usize,
+    cap_a: u128,
+    cap_b: u128,
+    grid_points: u32,
+    max_steps: u32,
+) -> Option<PairRes> {
+    let lo = total.saturating_sub(cap_b);
+    let hi = cap_a.min(total);
+    if lo > hi {
+        return None;
+    }
+    let pair = |x: u128, ev: &mut Evals| -> Option<PairRes> {
+        let xb = total - x;
+        let oa = ev.ev(a, x)?;
+        let ob = ev.ev(b, xb)?;
+        Some(PairRes { xa: x, xb, oa, ob, tot: tot2(oa, ob) })
+    };
+    let mut best: Option<PairRes> = None;
+    let consider = |best: &mut Option<PairRes>, r: Option<PairRes>| {
+        if let Some(r) = r {
+            if best.map_or(true, |b| r.tot > b.tot) {
+                *best = Some(r);
+            }
+        }
+    };
+    let r = pair(lo, ev);
+    consider(&mut best, r);
+    let r = pair(hi, ev);
+    consider(&mut best, r);
+    if hi - lo <= 8 {
+        let mut x = lo + 1;
+        while x < hi {
+            let r = pair(x, ev);
+            consider(&mut best, r);
+            x += 1;
+        }
+        return best;
+    }
+    let gp = if grid_points == 0 { 16 } else { grid_points };
+    let steps = gp.clamp(4, 64) as u128;
+    let mut samples: Vec<(u128, Option<PairRes>)> = Vec::with_capacity(steps as usize + 1);
+    for i in 0..=steps {
+        let x = if i == steps { hi } else { lo + mul_div_floor(hi - lo, i, steps).unwrap_or(0) };
+        if samples.last().is_some_and(|s| s.0 == x) {
+            continue;
+        }
+        let r = pair(x, ev);
+        consider(&mut best, r);
+        samples.push((x, r));
+    }
+    let mut peaks: Vec<(usize, Tot)> = Vec::new();
+    for i in 0..samples.len() {
+        let Some(cur) = tv(&samples[i].1) else { continue };
+        let left = if i > 0 { tv(&samples[i - 1].1) } else { None };
+        let right = if i + 1 < samples.len() { tv(&samples[i + 1].1) } else { None };
+        if left.map_or(true, |l| cur >= l) && right.map_or(true, |r| cur >= r) {
+            peaks.push((i, cur));
+        }
+    }
+    peaks.sort_by(|p, q| q.1.cmp(&p.1).then(p.0.cmp(&q.0)));
+    let take = if peaks.len() >= 2 && {
+        let lhs = peaks[1].1.mul_u64(20);
+        let rhs = peaks[0].1.mul_u64(19);
+        matches!((lhs, rhs), (Some(l), Some(r)) if l >= r)
+    } {
+        2
+    } else {
+        1.min(peaks.len())
+    };
+    for &(pi, _) in peaks.iter().take(take) {
+        let mut a_ = samples[pi.saturating_sub(1)].0;
+        let mut b_ = samples[(pi + 1).min(samples.len() - 1)].0;
+        if b_ - a_ <= 8 {
+            for x in a_..=b_ {
+                let r = pair(x, ev);
+                consider(&mut best, r);
+            }
+            continue;
+        }
+        let step0 = golden_step(b_ - a_);
+        let mut c = b_ - step0;
+        let mut e = a_ + step0;
+        if c <= a_ {
+            c = a_ + 1;
+        }
+        if e >= b_ {
+            e = b_ - 1;
+        }
+        if c >= e {
+            c = a_ + (b_ - a_) / 3;
+            e = b_ - (b_ - a_) / 3;
+        }
+        let mut fc = pair(c, ev);
+        let mut fe = pair(e, ev);
+        consider(&mut best, fc);
+        consider(&mut best, fe);
+        let mut iter = 0u32;
+        while iter < max_steps && b_ - a_ > 8 {
+            iter += 1;
+            let left_wins = match (tv(&fc), tv(&fe)) {
+                (_, None) => true,
+                (None, Some(_)) => false,
+                (Some(x), Some(y)) => x >= y,
+            };
+            if left_wins {
+                b_ = e;
+                e = c;
+                fe = fc;
+                let w = b_ - a_;
+                if w <= 8 {
+                    break;
+                }
+                let st = golden_step(w);
+                c = b_ - st;
+                if c <= a_ || c >= e {
+                    // JS (a + e) >> 1; when e <= a it lands at or below a and the next line breaks.
+                    c = if e > a_ { a_ + (e - a_) / 2 } else { a_ };
+                }
+                if c <= a_ || c >= e {
+                    break;
+                }
+                fc = pair(c, ev);
+                consider(&mut best, fc);
+            } else {
+                a_ = c;
+                c = e;
+                fc = fe;
+                let w = b_ - a_;
+                if w <= 8 {
+                    break;
+                }
+                let st = golden_step(w);
+                e = a_ + st;
+                if e >= b_ || e <= c {
+                    e = if b_ > c { c + (b_ - c) / 2 } else { c };
+                }
+                if e >= b_ || e <= c {
+                    break;
+                }
+                fe = pair(e, ev);
+                consider(&mut best, fe);
+            }
+        }
+        if b_ - a_ <= 8 {
+            for x in a_..=b_ {
+                let r = pair(x, ev);
+                consider(&mut best, r);
+            }
+        }
+    }
+    best
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitQuote {
+    pub total_out: Tot,
+    pub allocations: Vec<u128>,
+    pub outputs: Vec<u128>,
+    pub single_best_out: Option<u128>,
+    /// `-1` when no single venue fills the whole amount.
+    pub single_best_index: i64,
+}
+
+/// `(sign, |value|)` product compare helper: is `g1 * d1 > g2 * d2` for signed gains `g` and unsigned deltas `d`?
+fn gain_ratio_gt(g1: (bool, u128), d1: u128, g2: (bool, u128), d2: u128) -> bool {
+    let p1 = W::from_u128(g1.1).mul(&W::from_u128(d1)).unwrap_or(W::ZERO);
+    let p2 = W::from_u128(g2.1).mul(&W::from_u128(d2)).unwrap_or(W::ZERO);
+    let n1 = g1.0 && !p1.is_zero();
+    let n2 = g2.0 && !p2.is_zero();
+    match (n1, n2) {
+        (false, true) => true,
+        (true, false) => false,
+        (false, false) => p1 > p2,
+        (true, true) => p1 < p2,
+    }
+}
+
+/// Exact `quoteSplitExit(amount, venues, { gridPoints, maxSteps })`. `Ok(None)` is the JS `null` (cannot fill).
+pub fn split_swap_waterfill(total: u128, venues: &[Venue], grid_points: u32, max_steps: u32) -> R<Option<SplitQuote>> {
+    let k = venues.len();
+    if k == 0 || k > W67_MAX_SPLIT_VENUES {
+        return refuse(format!("pools must hold 1..={W67_MAX_SPLIT_VENUES} venues"));
+    }
+    if total == 0 {
+        return Ok(Some(SplitQuote {
+            total_out: Tot::ZERO,
+            allocations: vec![0; k],
+            outputs: vec![0; k],
+            single_best_out: Some(0),
+            single_best_index: 0,
+        }));
+    }
+    let mut ev = Evals { venues, cache: (0..k).map(|_| HashMap::new()).collect() };
+    let mut caps = vec![0u128; k];
+    let mut cap_sum = 0u128;
+    let mut single: Option<(u128, usize)> = None;
+    for (i, cap_slot) in caps.iter_mut().enumerate() {
+        let (cap, at_max) = ev.capacity(i, total);
+        *cap_slot = cap;
+        cap_sum = cap_sum.saturating_add(cap);
+        if let Some(o) = at_max {
+            if single.map_or(true, |(b, _)| o > b) {
+                single = Some((o, i));
+            }
+        }
+    }
+    if cap_sum < total {
+        return Ok(None);
+    }
+    if k == 1 {
+        let o = single.map_or(0, |s| s.0);
+        return Ok(Some(SplitQuote {
+            total_out: W::from_u128(o),
+            allocations: vec![total],
+            outputs: vec![o],
+            single_best_out: single.map(|s| s.0),
+            single_best_index: 0,
+        }));
+    }
+    let (mut alloc, mut outs, mut total_out);
+    if k == 2 {
+        let Some(r) = optimize_two(&mut ev, total, 0, 1, caps[0], caps[1], grid_points, max_steps) else {
+            return Ok(None);
+        };
+        alloc = vec![r.xa, r.xb];
+        outs = vec![r.oa, r.ob];
+        total_out = r.tot;
+    } else {
+        alloc = vec![0u128; k];
+        outs = vec![0u128; k];
+        let mut rem = total;
+        let step = |chunk: u128, alloc: &mut Vec<u128>, outs: &mut Vec<u128>, rem: &mut u128, ev: &mut Evals| -> bool {
+            let mut best: Option<(usize, u128, (bool, u128), u128)> = None;
+            for i in 0..k {
+                if caps[i] <= alloc[i] {
+                    continue;
+                }
+                let room = caps[i] - alloc[i];
+                let delta = chunk.min(room).min(*rem);
+                let Some(next) = ev.ev(i, alloc[i] + delta) else { continue };
+                let gain = if next >= outs[i] { (false, next - outs[i]) } else { (true, outs[i] - next) };
+                let take = match best {
+                    None => true,
+                    Some((_, bd, bg, _)) => gain_ratio_gt(gain, bd, bg, delta),
+                };
+                if take {
+                    best = Some((i, delta, gain, next));
+                }
+            }
+            match best {
+                None => false,
+                Some((i, d, _, next)) => {
+                    alloc[i] += d;
+                    outs[i] = next;
+                    *rem -= d;
+                    true
+                }
+            }
+        };
+        let coarse = (total / 32).max(1);
+        let mut s = 0;
+        while s < 64 && rem > 0 {
+            s += 1;
+            let chunk = if rem >= coarse { coarse } else { (rem / 8).max(1) };
+            if !step(chunk, &mut alloc, &mut outs, &mut rem, &mut ev) {
+                return Ok(None);
+            }
+        }
+        let mut t = 0;
+        while t < k + 4 && rem > 0 {
+            t += 1;
+            let r = rem;
+            if !step(r, &mut alloc, &mut outs, &mut rem, &mut ev) {
+                return Ok(None);
+            }
+        }
+        if rem > 0 {
+            return Ok(None);
+        }
+        for _pass in 0..2 {
+            let mut improved = false;
+            for i in 0..k {
+                for j in (i + 1)..k {
+                    let pair_total = alloc[i] + alloc[j];
+                    if pair_total == 0 {
+                        continue;
+                    }
+                    let res = optimize_two(
+                        &mut ev,
+                        pair_total,
+                        i,
+                        j,
+                        caps[i],
+                        caps[j],
+                        grid_points.min(16),
+                        max_steps.min(64),
+                    );
+                    if let Some(r) = res {
+                        if r.tot > tot2(outs[i], outs[j]) {
+                            alloc[i] = r.xa;
+                            alloc[j] = r.xb;
+                            outs[i] = r.oa;
+                            outs[j] = r.ob;
+                            improved = true;
+                        }
+                    }
+                }
+            }
+            if !improved {
+                break;
+            }
+        }
+        total_out = Tot::ZERO;
+        for o in &outs {
+            total_out = total_out.add(&W::from_u128(*o)).ok_or(OVF)?;
+        }
+    }
+    if let Some((so, si)) = single {
+        if W::from_u128(so) >= total_out {
+            alloc = vec![0; k];
+            outs = vec![0; k];
+            alloc[si] = total;
+            outs[si] = so;
+            total_out = W::from_u128(so);
+        }
+    }
+    Ok(Some(SplitQuote {
+        total_out,
+        allocations: alloc,
+        outputs: outs,
+        single_best_out: single.map(|s| s.0),
+        single_best_index: single.map_or(-1, |s| s.1 as i64),
+    }))
+}
+
+fn opt_small(o: &Map<String, Value>, key: &str, default: u32, max: u32) -> R<u32> {
+    match field(o, key) {
+        None => Ok(default),
+        Some(v) => {
+            let x = as_u64(v, key)?;
+            if x > max as u64 {
+                return refuse(format!("{key} must be in [0, {max}]"));
+            }
+            Ok(x as u32)
+        }
+    }
+}
+
+/// Kernel 2 JSON entry: `{ amountIn, pools: [venue, ...], gridPoints?, maxSteps? }`.
+pub fn split_swap_waterfill_quote_json(input: &str) -> R<String> {
+    let root = parse_root(input)?;
+    let o = obj(&root, "split input")?;
+    let total = as_u128(req(o, "amountIn")?, "amountIn")?;
+    let pools_v = as_arr(req(o, "pools")?, "pools", 1, W67_MAX_SPLIT_VENUES)?;
+    let venues = pools_v
+        .iter()
+        .enumerate()
+        .map(|(k, v)| parse_venue(v, &format!("pools[{k}]")))
+        .collect::<R<Vec<_>>>()?;
+    let grid = opt_small(o, "gridPoints", W67_DEFAULT_GRID_POINTS, 1_024)?;
+    let steps = opt_small(o, "maxSteps", W67_DEFAULT_MAX_STEPS, 1_024)?;
+    let res = split_swap_waterfill(total, &venues, grid, steps)?;
+    Ok(match res {
+        None => json!({ "feasible": false }),
+        Some(q) => json!({
+            "feasible": true,
+            "totalOut": q.total_out.to_dec(),
+            "allocations": q.allocations.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+            "outputs": q.outputs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+            "singleBestOut": q.single_best_out.map(|v| v.to_string()),
+            "singleBestIndex": q.single_best_index.to_string(),
+        }),
+    }
+    .to_string())
+}
+
+// ------------------------------------------------------------------------------------------------ 3. multi-hop cycles
+/// A flash lender profile (`sizeFlashloan` source).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lender {
+    pub kind: usize,
+    pub fee_bps: u128,
+    pub capacity: u128,
+    pub provider: String,
+    pub index: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct Cycle {
+    pub hops: Vec<Venue>,
+    pub max_borrow: u128,
+    pub lot_size: Option<u128>,
+    pub wei_numerator: u128,
+    pub wei_denominator: u128,
+    pub gas_units: Option<u128>,
+    pub lenders: Option<Vec<Lender>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GasCfg {
+    pub gas_units: u128,
+    pub base_fee_per_gas_wei: u128,
+    pub l1_data_fee_wei: u128,
+    pub max_priority_cap_wei: u128,
+    pub max_tx_cost_wei: u128,
+    pub rolling_budget_wei: u128,
+    pub bid_share_bps: u128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sized {
+    pub lender_index: usize,
+    pub lender_kind: &'static str,
+    pub borrow_amount: u128,
+    pub expected_out: u128,
+    pub lot_size: u128,
+    pub flash_fee: u128,
+    pub gross_profit_wei: i128,
+    pub gas_cost_wei: u128,
+    pub net_profit_wei: i128,
+    pub priority_bid_wei: u128,
+    pub priority_fee_per_gas_wei: u128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CycleOutcome {
+    /// The exact marginal product of the cycle is not above 1.
+    PrefilterReject,
+    /// `sizeFlashloan` returned `null` (no positive net at any lattice point, or gas above the cost cap).
+    NoProfit,
+    Sized(Sized),
+    /// The cycle could not be priced (overflow, too many lots, unpriceable hop); skipped fail-closed.
+    Refused(String),
+}
+
+/// Exact rational marginal product of the cycle: `(prod num, prod den)`; profitable at the margin iff `num > den`.
+pub fn cycle_marginal_rational(hops: &[Venue]) -> R<(P, P)> {
+    let (mut num, mut den) = (P::from_u64(1), P::from_u64(1));
+    let o = || "overflow: cycle rational exceeds 6144 bits".to_string();
+    for h in hops {
+        let (a, b) = h.marginal_rate()?;
+        num = num.mul(&a).ok_or_else(o)?;
+        den = den.mul(&b).ok_or_else(o)?;
+    }
+    Ok((num, den))
+}
+
+fn chain_quote(hops: &[Venue], amount: u128) -> Option<u128> {
+    let mut a = amount;
+    for h in hops {
+        a = h.quote(a)?;
+    }
+    Some(a)
+}
+
+fn repay_fee(amount: u128, fee_bps: u128, aave: bool) -> Option<u128> {
+    if aave {
+        let p = W::from_u128(amount).mul(&W::from_u128(fee_bps))?.add(&W::from_u128(W67_BPS / 2))?;
+        p.div(&W::from_u128(W67_BPS))?.to_u128()
+    } else {
+        mul_div_ceil(amount, fee_bps, W67_BPS)
+    }
+}
+
+fn to_wei(profit: i128, num: u128, den: u128) -> Option<i128> {
+    if profit >= 0 {
+        i128::try_from(mul_div_floor(profit as u128, num, den)?).ok()
+    } else {
+        let v = mul_div_ceil(profit.unsigned_abs(), num, den)?;
+        if v > i128::MAX as u128 {
+            return None;
+        }
+        Some(-(v as i128))
+    }
+}
+
+fn utf16_cmp(a: &str, b: &str) -> Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+/// Exact `sizeFlashloan` for one cycle (its `quote` = the hop chain). `Ok(None)` is the JS `null`.
+pub fn size_cycle(cycle: &Cycle, lenders: &[Lender], gas: &GasCfg) -> R<Option<Sized>> {
+    let ovf = || "overflow: sizer value exceeds i128".to_string();
+    let limit = cycle.max_borrow;
+    if limit == 0 || limit >> W67_MAX_BORROW_BITS != 0 {
+        return refuse(format!("maxBorrow must be in [1, 2^{W67_MAX_BORROW_BITS}]"));
+    }
+    let units = cycle.gas_units.unwrap_or(gas.gas_units);
+    if units == 0 || gas.base_fee_per_gas_wei == 0 {
+        return refuse("gasUnits and baseFeePerGasWei must be positive");
+    }
+    let (num, den) = (cycle.wei_numerator, cycle.wei_denominator);
+    if num == 0 || den == 0 {
+        return refuse("weiNumerator and weiDenominator must be positive");
+    }
+    let cost_cap = gas.max_tx_cost_wei.min(gas.rolling_budget_wei);
+    let gas_cost = match units.checked_mul(gas.base_fee_per_gas_wei).and_then(|g| g.checked_add(gas.l1_data_fee_wei)) {
+        Some(g) => g,
+        None => return Ok(None), // exceeds u128 >= costCap: the JS returns null
+    };
+    if gas_cost >= cost_cap {
+        return Ok(None);
+    }
+    if gas_cost > (i128::MAX as u128) / 2 {
+        return refuse("gas cost exceeds the native i128 profit range");
+    }
+    let gas_i = gas_cost as i128;
+    let bid_cap = gas.max_priority_cap_wei.min(cost_cap - gas_cost);
+    let mut sources: Vec<&Lender> = lenders.iter().collect();
+    sources.sort_by(|a, b| a.fee_bps.cmp(&b.fee_bps).then(a.kind.cmp(&b.kind)).then(utf16_cmp(&a.provider, &b.provider)));
+
+    let mut cache: HashMap<u128, Option<u128>> = HashMap::new();
+    let mut receive = |amount: u128| -> Option<u128> {
+        if let Some(v) = cache.get(&amount) {
+            return *v;
+        }
+        let v = chain_quote(&cycle.hops, amount);
+        cache.insert(amount, v);
+        v
+    };
+    let mut winner: Option<Sized> = None;
+    for src in sources {
+        let aave = LENDER_KINDS[src.kind].0 == "AAVE";
+        let mut cap = src.capacity.min(limit);
+        if cap == 0 {
+            continue;
+        }
+        if receive(cap).is_none() {
+            let (mut lo, mut hi) = (0u128, cap);
+            while lo + 1 < hi {
+                let mid = lo + (hi - lo) / 2;
+                if receive(mid).is_none() {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            cap = lo;
+        }
+        if cap == 0 {
+            continue;
+        }
+        let step = match cycle.lot_size {
+            None => ceil_div(cap, W67_DEFAULT_LOTS).ok_or_else(ovf)?,
+            Some(s) => s,
+        };
+        let last = ceil_div(cap, step).ok_or_else(ovf)?;
+        if last > W67_DEFAULT_LOTS {
+            return refuse("lotSize exceeds the maximum number of borrow lots");
+        }
+        let amount_at = |i: u128| -> u128 { i.checked_mul(step).map_or(cap, |v| v.min(cap)) };
+        let repayment = |amount: u128| -> R<u128> {
+            let fee = repay_fee(amount, src.fee_bps, aave).ok_or_else(ovf)?;
+            amount.checked_add(fee).ok_or_else(ovf)
+        };
+        let gross_of = |out: u128, amount: u128| -> R<i128> {
+            let rep = repayment(amount)?;
+            let profit = if out >= rep {
+                i128::try_from(out - rep).map_err(|_| ovf())?
+            } else {
+                -i128::try_from(rep - out).map_err(|_| ovf())?
+            };
+            to_wei(profit, num, den).ok_or_else(ovf)
+        };
+        let probe = |i: u128,
+                         receive: &mut dyn FnMut(u128) -> Option<u128>,
+                         best: &mut (u128, i128, i128)|
+         -> R<i128> {
+            let amount = amount_at(i);
+            let Some(out) = receive(amount) else { return Ok(-gas_i - 1) };
+            let gross = gross_of(out, amount)?;
+            let net = gross.checked_sub(gas_i).ok_or_else(ovf)?;
+            if net > best.1 || (net == best.1 && net > 0 && amount < best.0) {
+                *best = (amount, net, gross);
+            }
+            Ok(net)
+        };
+        let mut best = (0u128, 0i128, 0i128);
+        let (mut lo, mut hi) = (1u128, last);
+        while hi - lo > 6 {
+            let third = (hi - lo) / 3;
+            let p1 = probe(lo + third, &mut receive, &mut best)?;
+            let p2 = probe(hi - third, &mut receive, &mut best)?;
+            if p1 < p2 {
+                lo += third;
+            } else {
+                hi -= third;
+            }
+        }
+        let mut i = lo;
+        while i <= hi {
+            probe(i, &mut receive, &mut best)?;
+            i += 1;
+        }
+        let mut intervals: Vec<(u128, u128)> = vec![(1, last)];
+        while let Some((left, right)) = intervals.pop() {
+            let Some(right_out) = receive(amount_at(right)) else { continue };
+            let upper = gross_of(right_out, amount_at(left))?.checked_sub(gas_i).ok_or_else(ovf)?;
+            if upper < best.1 || (upper == best.1 && (best.1 == 0 || amount_at(left) >= best.0)) {
+                continue;
+            }
+            let mid = left + (right - left) / 2;
+            probe(mid, &mut receive, &mut best)?;
+            if mid < right {
+                intervals.push((mid + 1, right));
+            }
+            if left < mid {
+                intervals.push((left, mid - 1));
+            }
+        }
+        let (best_amount, best_net, best_gross) = best;
+        if best_amount > 0 && winner.as_ref().map_or(true, |w| best_net > w.net_profit_wei) {
+            let bid = if best_net > 0 {
+                bid_cap.min(mul_div_floor(best_net as u128, gas.bid_share_bps, W67_BPS).ok_or_else(ovf)?)
+            } else {
+                0
+            };
+            let expected_out = receive(best_amount).ok_or("internal: winning borrow lost its quote")?;
+            winner = Some(Sized {
+                lender_index: src.index,
+                lender_kind: LENDER_KINDS[src.kind].0,
+                borrow_amount: best_amount,
+                expected_out,
+                lot_size: step,
+                flash_fee: repayment(best_amount)? - best_amount,
+                gross_profit_wei: best_gross,
+                gas_cost_wei: gas_cost,
+                net_profit_wei: best_net,
+                priority_bid_wei: bid,
+                priority_fee_per_gas_wei: bid / units,
+            });
+        }
+    }
+    Ok(winner)
+}
+
+/// Evaluates every cycle (pre-filter, then size) and returns per-cycle outcomes plus the strictly best `(index, Sized)`.
+pub fn multihop_cycle_eval_and_size(
+    cycles: &[Cycle],
+    lenders: &[Lender],
+    gas: &GasCfg,
+    prefilter: bool,
+) -> (Vec<CycleOutcome>, Option<(usize, Sized)>) {
+    let mut outcomes = Vec::with_capacity(cycles.len());
+    let mut best: Option<(usize, Sized)> = None;
+    for (ci, cyc) in cycles.iter().enumerate() {
+        if prefilter {
+            match cycle_marginal_rational(&cyc.hops) {
+                Err(e) => {
+                    outcomes.push(CycleOutcome::Refused(e));
+                    continue;
+                }
+                Ok((n, d)) if n <= d => {
+                    outcomes.push(CycleOutcome::PrefilterReject);
+                    continue;
+                }
+                Ok(_) => {}
+            }
+        }
+        let ls = cyc.lenders.as_deref().unwrap_or(lenders);
+        match size_cycle(cyc, ls, gas) {
+            Err(e) => outcomes.push(CycleOutcome::Refused(e)),
+            Ok(None) => outcomes.push(CycleOutcome::NoProfit),
+            Ok(Some(s)) => {
+                if best.as_ref().map_or(true, |(_, b)| s.net_profit_wei > b.net_profit_wei) {
+                    best = Some((ci, s.clone()));
+                }
+                outcomes.push(CycleOutcome::Sized(s));
+            }
+        }
+    }
+    (outcomes, best)
+}
+
+fn parse_lenders(v: &Value, what: &str) -> R<Vec<Lender>> {
+    let a = as_arr(v, what, 1, W67_MAX_LENDERS)?;
+    let mut out = Vec::with_capacity(a.len());
+    for (k, l) in a.iter().enumerate() {
+        let o = obj(l, &format!("{what}[{k}]"))?;
+        let kind_s = req(o, "kind")?.as_str().ok_or("lender kind must be a string")?;
+        let kind = LENDER_KINDS.iter().position(|(n, _)| *n == kind_s).ok_or("unsupported flash source")?;
+        let fee_bps = opt_u128(o, "feeBps", LENDER_KINDS[kind].1)?;
+        if fee_bps > W67_BPS {
+            return refuse("flash feeBps must be in [0, 10000]");
+        }
+        let provider = match field(o, "provider") {
+            None => "undefined".to_string(),
+            Some(Value::String(s)) if s.len() <= 128 => s.clone(),
+            Some(_) => return refuse("lender provider must be a string of at most 128 bytes"),
+        };
+        out.push(Lender { kind, fee_bps, capacity: as_u128(req(o, "capacity")?, "flash capacity")?, provider, index: k });
+    }
+    Ok(out)
+}
+
+fn sized_json(s: &Sized) -> Value {
+    json!({
+        "lenderIndex": s.lender_index.to_string(),
+        "lenderKind": s.lender_kind,
+        "borrowAmount": s.borrow_amount.to_string(),
+        "expectedOut": s.expected_out.to_string(),
+        "lotSize": s.lot_size.to_string(),
+        "flashFee": s.flash_fee.to_string(),
+        "grossProfitWei": s.gross_profit_wei.to_string(),
+        "gasCostWei": s.gas_cost_wei.to_string(),
+        "netProfitWei": s.net_profit_wei.to_string(),
+        "priorityBidWei": s.priority_bid_wei.to_string(),
+        "priorityFeePerGasWei": s.priority_fee_per_gas_wei.to_string(),
+    })
+}
+
+/// Kernel 3 JSON entry. Global `{ cycles: [...], lenders, gasUnits, baseFeePerGasWei, l1DataFeeWei?, maxPriorityCapWei?,
+/// maxTxCostWei?, rollingBudgetWei?, bidShareBps?, prefilter? }`; each cycle `{ hops: [venue x 2..4], maxBorrow,
+/// weiNumerator, weiDenominator, lotSize?, gasUnits?, lenders? }`.
+pub fn multihop_cycle_eval_and_size_json(input: &str) -> R<String> {
+    let root = parse_root(input)?;
+    let o = obj(&root, "cycle batch input")?;
+    let lenders = parse_lenders(req(o, "lenders")?, "lenders")?;
+    let gas = GasCfg {
+        gas_units: as_u128(req(o, "gasUnits")?, "gasUnits")?,
+        base_fee_per_gas_wei: as_u128(req(o, "baseFeePerGasWei")?, "baseFeePerGasWei")?,
+        l1_data_fee_wei: opt_u128(o, "l1DataFeeWei", 0)?,
+        max_priority_cap_wei: opt_u128(o, "maxPriorityCapWei", u128::MAX)?,
+        max_tx_cost_wei: opt_u128(o, "maxTxCostWei", u128::MAX)?,
+        rolling_budget_wei: opt_u128(o, "rollingBudgetWei", u128::MAX)?,
+        bid_share_bps: opt_u128(o, "bidShareBps", 5_000)?,
+    };
+    if gas.gas_units == 0 || gas.base_fee_per_gas_wei == 0 {
+        return refuse("gasUnits and baseFeePerGasWei must be positive");
+    }
+    if gas.bid_share_bps > W67_BPS {
+        return refuse("bidShareBps must be in [0, 10000]");
+    }
+    let prefilter = field(o, "prefilter").map_or(Ok(true), |v| as_bool(v, "prefilter"))?;
+    let cycles_v = as_arr(req(o, "cycles")?, "cycles", 1, W67_MAX_CYCLES)?;
+    let mut cycles = Vec::with_capacity(cycles_v.len());
+    for (ci, cv) in cycles_v.iter().enumerate() {
+        let what = format!("cycles[{ci}]");
+        let co = obj(cv, &what)?;
+        let hops_v = as_arr(req(co, "hops")?, &format!("{what}.hops"), W67_MIN_HOPS, W67_MAX_HOPS)?;
+        let hops = hops_v
+            .iter()
+            .enumerate()
+            .map(|(h, v)| parse_venue(v, &format!("{what}.hops[{h}]")))
+            .collect::<R<Vec<_>>>()?;
+        let lot_size = field(co, "lotSize").map(|v| as_u128(v, "lotSize")).transpose()?;
+        if lot_size == Some(0) {
+            return refuse(format!("{what}.lotSize must be >= 1"));
+        }
+        let gas_units = field(co, "gasUnits").map(|v| as_u128(v, "gasUnits")).transpose()?;
+        if gas_units == Some(0) {
+            return refuse(format!("{what}.gasUnits must be >= 1"));
+        }
+        cycles.push(Cycle {
+            hops,
+            max_borrow: as_u128(req(co, "maxBorrow")?, "maxBorrow")?,
+            lot_size,
+            wei_numerator: as_u128(req(co, "weiNumerator")?, "weiNumerator")?,
+            wei_denominator: as_u128(req(co, "weiDenominator")?, "weiDenominator")?,
+            gas_units,
+            lenders: field(co, "lenders").map(|v| parse_lenders(v, &format!("{what}.lenders"))).transpose()?,
+        });
+    }
+    let (outcomes, best) = multihop_cycle_eval_and_size(&cycles, &lenders, &gas, prefilter);
+    let rows: Vec<Value> = outcomes
+        .iter()
+        .enumerate()
+        .map(|(i, oc)| match oc {
+            CycleOutcome::PrefilterReject => json!({ "index": i.to_string(), "status": "prefilter_reject" }),
+            CycleOutcome::NoProfit => json!({ "index": i.to_string(), "status": "no_profit" }),
+            CycleOutcome::Refused(e) => json!({ "index": i.to_string(), "status": "refused", "reason": e }),
+            CycleOutcome::Sized(s) => json!({ "index": i.to_string(), "status": "sized", "sized": sized_json(s) }),
+        })
+        .collect();
+    let best_v = match &best {
+        None => Value::Null,
+        Some((ci, s)) => {
+            let mut v = sized_json(s);
+            if let Some(m) = v.as_object_mut() {
+                m.insert("cycleIndex".into(), Value::String(ci.to_string()));
+            }
+            v
+        }
+    };
+    Ok(json!({ "best": best_v, "cycles": rows, "evaluated": cycles.len().to_string() }).to_string())
+}
+
+/// Every rule and constant a JS caller must share before dispatching to this build.
+pub fn contract() -> String {
+    let fields: [(&str, u128); 21] = [
+        ("W67_A_PRECISION", W67_A_PRECISION as u128),
+        ("W67_FEE_DENOMINATOR", W67_FEE_DENOMINATOR as u128),
+        ("W67_MAX_ITERATIONS", W67_MAX_ITERATIONS as u128),
+        ("W67_MIN_COINS", W67_MIN_COINS as u128),
+        ("W67_MAX_COINS", W67_MAX_COINS as u128),
+        ("W67_MAX_AMP_PRECISE", W67_MAX_AMP_PRECISE as u128),
+        ("W67_MAX_FEE_1E10", W67_MAX_FEE_1E10 as u128),
+        ("W67_MAX_OFFPEG_1E10", W67_MAX_OFFPEG_1E10 as u128),
+        ("W67_MAX_SANE_POW10", W67_MAX_SANE_POW10 as u128),
+        ("W67_MAX_SPLIT_VENUES", W67_MAX_SPLIT_VENUES as u128),
+        ("W67_GOLDEN_NUM", W67_GOLDEN_NUM),
+        ("W67_GOLDEN_DEN", W67_GOLDEN_DEN),
+        ("W67_DEFAULT_GRID_POINTS", W67_DEFAULT_GRID_POINTS as u128),
+        ("W67_DEFAULT_MAX_STEPS", W67_DEFAULT_MAX_STEPS as u128),
+        ("W67_DEFAULT_LOTS", W67_DEFAULT_LOTS),
+        ("W67_MIN_HOPS", W67_MIN_HOPS as u128),
+        ("W67_MAX_HOPS", W67_MAX_HOPS as u128),
+        ("W67_MAX_CYCLES", W67_MAX_CYCLES as u128),
+        ("W67_MAX_LENDERS", W67_MAX_LENDERS as u128),
+        ("W67_MAX_BORROW_BITS", W67_MAX_BORROW_BITS as u128),
+        ("W67_JSON_ABI", 1),
+    ];
+    let mut text = format!("w67max_kernels/{CONTRACT_VERSION}");
+    for (name, value) in fields {
+        text.push_str(&format!(";{name}={value}"));
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const E18: u128 = 1_000_000_000_000_000_000;
+
+    /// xorshift64*: deterministic, dependency-free test randomness.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn u128(&mut self) -> u128 {
+            ((self.next() as u128) << 64) | self.next() as u128
+        }
+        fn range(&mut self, lo: u128, hi: u128) -> u128 {
+            lo + self.u128() % (hi - lo + 1)
+        }
+        fn pick<T: Copy>(&mut self, xs: &[T]) -> T {
+            xs[(self.next() % xs.len() as u64) as usize]
+        }
+    }
+
+    fn get<'a>(v: &'a Value, k: &str) -> &'a str {
+        v[k].as_str().unwrap_or_else(|| panic!("missing {k} in {v}"))
+    }
+
+    // ------------------------------------------------------------------ big integers
+    #[test]
+    fn big_matches_u128_and_division_identity() {
+        let mut r = Rng(0x1234_5678_9abc_def1);
+        for _ in 0..20_000 {
+            let a = r.u128() >> r.range(0, 127);
+            let b = (r.u128() >> r.range(0, 127)).max(1);
+            let (ba, bb) = (W::from_u128(a), W::from_u128(b));
+            assert_eq!(ba.div(&bb).unwrap().to_u128(), Some(a / b));
+            assert_eq!(ba.divrem(&bb).unwrap().1.to_u128(), Some(a % b));
+            if let Some(s) = a.checked_add(b) {
+                assert_eq!(ba.add(&bb).unwrap().to_u128(), Some(s));
+            }
+            assert_eq!(ba.add(&bb).unwrap().sub(&bb), Some(ba));
+            if let Some(p) = a.checked_mul(b) {
+                assert_eq!(ba.mul(&bb).unwrap().to_u128(), Some(p));
+            }
+            assert_eq!(ba.to_dec(), a.to_string());
+            assert_eq!(W::parse_dec(&a.to_string()).unwrap(), ba);
+        }
+        // multi-limb: q * v + r == u and r < v at every width (exercises the Knuth add-back path)
+        for _ in 0..5_000 {
+            let mut u = C::ZERO;
+            for _ in 0..r.range(1, 20) {
+                u = u.mul(&C::from_u128(r.u128() | 1)).unwrap_or(u);
+            }
+            let mut v = C::from_u128(r.u128() | 1);
+            for _ in 0..r.range(0, 4) {
+                v = v.mul(&C::from_u64(r.next() | (1 << 63))).unwrap_or(v);
+            }
+            let Some((q, rem)) = u.divrem(&v) else { continue };
+            assert!(rem < v);
+            assert_eq!(q.mul(&v).unwrap().add(&rem).unwrap(), u);
+        }
+        assert_eq!(C::pow10(60).unwrap(), max_sane());
+        assert!(C::from_u64(5).divrem(&C::ZERO).is_none());
+        assert!(C::from_u64(5).divrem_u64(0).is_none());
+        assert!(W::from_u128(u128::MAX).mul(&W::from_u128(u128::MAX)).unwrap().mul(&W::from_u128(u128::MAX)).is_none());
+        assert_eq!(mul_div_floor(u128::MAX, u128::MAX, u128::MAX), Some(u128::MAX));
+        assert_eq!(mul_div_floor(1, 1, 0), None);
+        assert_eq!(mul_div_ceil(u128::MAX, 2, 1), None);
+        assert_eq!(ceil_div(u128::MAX, 2), Some(1u128 << 127));
+        assert!(C::parse_dec("12a").is_none() && C::parse_dec("").is_none() && C::parse_dec("-1").is_none());
+    }
+
+    // ------------------------------------------------------------------ 1. Curve StableSwap-NG (vectors from stableswap_math.mjs)
+    #[test]
+    fn curve_bit_exact_vectors_from_js_twin() {
+        let cases = [
+            (
+                r#"{"i":0,"j":1,"dx":"1000000000000000000000","xp":["1000000000000000000000000","1000000000000000000000000"],"amp":"200000","fee1e10":"4000000"}"#,
+                ["999599500449525711807", "999999500249625562031", "399999800099850224", "4000000", "2000000000000000000000000", "999000000499750374437968", "1001000000000000000000000", "999000000499750374437968", "999599500449525711"],
+            ),
+            (
+                r#"{"i":1,"j":0,"dx":"250000000000000000000000","xp":["3000000000000000000000000","700000000000000000000000"],"amp":"10000","fee1e10":"1000000","offpegFeeMultiplier":"50000000000"}"#,
+                ["255775342439711154863498", "255809236575196124227006", "33894135484969363508", "1324977", "3688570799708924449639270", "2744190763424803875772993", "950000000000000000000000", "2744190763424803875772993", "1023101369758844619"],
+            ),
+            (
+                r#"{"i":0,"j":2,"dx":"12345678","xp":["5000000000000000000000000","4900000000000000000000000","5100000000000000000000000"],"amp":"100000","fee1e10":"1000000","rates":["1000000000000000000000000000000","1000000000000000000","1000000000000000000000000000000"]}"#,
+                ["12344685", "12345919", "1234", "1000000", "14999998001199546246285675", "5099987654080098306807413", "5000012345678000000000000", "5099987654080098306807413", "999919592079351435"],
+            ),
+            (
+                r#"{"i":3,"j":1,"dx":"700000000","xp":["1000000000000000000000000000000","2000000000000000000000000000000","3000000000000000000000000000000","4000000000000000000000000000000"],"amp":"500000","fee1e10":"30000000","offpegFeeMultiplier":"20000000000","rates":["1000000000000000000","1000000000000000000","1000000000000000000","10000000000000000000000000000"]}"#,
+                ["6976345876517028929", "6998576648783879784", "22230772266850855", "31764705", "9999686309864994927096176694285", "1999999999993001423351216120215", "4000000000007000000000000000000", "1999999999993001423351216120215", "996620839502432704"],
+            ),
+            // dxXp === 0 (dx * rates[i] / 1e18 floors to 0): zero output, never a phantom wei
+            (
+                r#"{"i":0,"j":1,"dx":"999999999999","xp":["1000000000000000000000000","1000000000000000000000000"],"rates":["1","1000000000000000000"],"amp":"200000"}"#,
+                ["0", "0", "0", "0", "2000000000000000000000000", "1000000000000000000000000", "1000000000000000000000000", "1000000000000000000000000", "0"],
+            ),
+        ];
+        let keys = ["dy", "dyBeforeFee", "feeAmount", "dynamicFee1e10", "D", "y", "newXpI", "newXpJ", "effectivePriceWad"];
+        for (input, want) in cases {
+            let out: Value = serde_json::from_str(&curve_stableswap_ng_quote_json(input).unwrap()).unwrap();
+            for (k, w) in keys.iter().zip(want) {
+                assert_eq!(get(&out, k), w, "{k} for {input}");
+            }
+        }
+    }
+
+    #[test]
+    fn curve_refusals_and_ceil_safety() {
+        let refuse_cases = [
+            r#"{"i":0,"j":1,"dx":"1","xp":["0","1000"],"amp":"200000"}"#,
+            r#"{"i":0,"j":0,"dx":"1","xp":["1000","1000"],"amp":"200000"}"#,
+            r#"{"i":0,"j":1,"dx":"1","xp":["1000","1000","1000","1000","1000"],"amp":"200000"}"#,
+            r#"{"i":0,"j":1,"dx":"1","xp":["1000","1000"],"amp":"99"}"#,
+            r#"{"i":0,"j":1,"dx":"1","xp":["1000","1000"],"amp":"200000","fee1e10":"5000000001"}"#,
+            r#"{"i":0,"j":1,"dx":1.5,"xp":["1000","1000"],"amp":"200000"}"#,
+            r#"{"i":0,"j":1,"dx":"1e3","xp":["1000","1000"],"amp":"200000"}"#,
+            r#"{"i":0,"j":1,"dx":"1","xp":["1000","1000"],"amp":"200000","rates":["0","1"]}"#,
+            r#"{"i":0,"j":1,"dx":"1000000000000000000000000000000000000000000000000000000000001","xp":["1000","1000"],"amp":"200000"}"#,
+            // JS computeD non-convergence: 10^30 vs 10^20 at A = 1
+            r#"{"i":0,"j":1,"dx":"10000000000000000000000000000000000000000","xp":["1000000000000000000000000000000","100000000000000000000"],"amp":"100","fee1e10":"5000000000"}"#,
+            r#"not json"#,
+        ];
+        for c in refuse_cases {
+            assert!(curve_stableswap_ng_quote_json(c).is_err(), "must refuse {c}");
+        }
+        let nc = curve_stableswap_ng_quote_json(refuse_cases[9]).unwrap_err();
+        assert!(nc.contains("did not converge"), "{nc}");
+        // ceil safety: a 1-wei input on a balanced pool yields 0 (xp[j] <= y + 1), never a phantom wei
+        let out: Value = serde_json::from_str(
+            &curve_stableswap_ng_quote_json(r#"{"i":0,"j":1,"dx":"1","xp":["1000000000000000000000000","1000000000000000000000000"],"amp":"200000"}"#).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(get(&out, "dy"), "0");
+        // dx === 0 returns 0 with D still computed
+        let out: Value = serde_json::from_str(
+            &curve_stableswap_ng_quote_json(r#"{"i":1,"j":0,"dx":"0","balances":["1000000000000000000000000","1000000000000"],"rates":["1000000000000000000","1000000000000000000000000000000"],"A":"2000","feePpm":"100"}"#).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(get(&out, "dy"), "0");
+        assert_eq!(get(&out, "D"), "2000000000000000000000000");
+    }
+
+    #[test]
+    fn curve_output_monotone_and_below_balance() {
+        let mut r = Rng(77);
+        for _ in 0..300 {
+            let n = r.range(2, 4) as usize;
+            let xp: Vec<C> = (0..n).map(|_| C::from_u128(r.range(E18, 10u128.pow(12) * E18))).collect();
+            let pool = CurveNgPool { xp: xp.clone(), amp: r.pick(&[100, 20_000, 200_000, 100_000_000]), fee1e10: r.pick(&[0, 4_000_000]), offpeg1e10: r.pick(&[0, 20_000_000_000]), rates: None };
+            let Ok(d) = curve_get_d(&pool.xp, pool.amp) else { continue };
+            let mut prev = C::ZERO;
+            for k in 1..6u128 {
+                let dx = C::from_u128(k * 10u128.pow(k as u32 * 3));
+                let Ok(q) = pool.quote_detailed(0, 1, &dx, Some(&d)) else { break };
+                assert!(q.dy >= prev && q.dy < xp[1]);
+                prev = q.dy;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ venues for split / cycles
+    fn v2(rin: u128, rout: u128, fee: u128) -> Value {
+        json!({"kind":"v2","reserveIn":rin.to_string(),"reserveOut":rout.to_string(),"feePpm":fee.to_string()})
+    }
+
+    fn random_venue(r: &mut Rng, depth: u128) -> Value {
+        match r.range(0, 2) {
+            0 => v2(depth * r.range(1, 20), depth * r.range(1, 20), r.pick(&[0, 500, 3_000, 10_000])),
+            1 => {
+                let s0 = (1u128 << 96) / r.range(1, 4) * r.range(1, 4);
+                let zero_for_one = r.range(0, 1) == 0;
+                let step = s0 / r.range(100, 1_000);
+                let t = if zero_for_one { s0 - step } else { s0 + step };
+                json!({"kind":"v4","sqrtPriceX96":s0.to_string(),"liquidity":(depth * r.range(1, 50)).to_string(),"zeroForOne":zero_for_one,
+                       "feePpm":"3000","ticks":[{"sqrtPriceX96":t.to_string(),"liquidityNet":"0"}]})
+            }
+            _ => json!({"kind":"curve","i":0,"j":1,"xp":[(depth * r.range(5, 15)).to_string(),(depth * r.range(5, 15)).to_string()],
+                        "amp":r.pick(&[1_000u64, 20_000, 200_000]).to_string(),"fee1e10":"4000000"}),
+        }
+    }
+
+    #[test]
+    fn split_matches_js_vector() {
+        let input = json!({"amountIn":(400_000 * E18).to_string(),"pools":[
+            v2(3_000_000 * E18, 3_010_000 * E18, 3_000), v2(1_000_000 * E18, 1_002_000 * E18, 500),
+            {"kind":"curve","i":0,"j":1,"xp":[(2_000_000 * E18).to_string(),(2_000_000 * E18).to_string()],"amp":"200000","fee1e10":"4000000"}]});
+        let out: Value = serde_json::from_str(&split_swap_waterfill_quote_json(&input.to_string()).unwrap()).unwrap();
+        assert_eq!(get(&out, "totalOut"), "399800159277143355023615");
+        assert_eq!(out["allocations"], json!(["1412583574138009486640", "1057720144200733841759", "397529696281661256671601"]));
+        assert_eq!(out["outputs"], json!(["1412377270950104211012", "1058186960665097032096", "397329595045528153780507"]));
+        assert_eq!(get(&out, "singleBestOut"), "399798377097538584023583");
+        assert_eq!(get(&out, "singleBestIndex"), "2");
+    }
+
+    #[test]
+    fn split_200_case_dominance_fuzz() {
+        let mut r = Rng(0xfeed_beef);
+        let mut feasible = 0;
+        for case in 0..200 {
+            let k = r.pick(&[2usize, 2, 3, 4, 5, 8, 16]);
+            let depth = 10u128.pow(r.range(20, 27) as u32);
+            let pools: Vec<Value> = (0..k).map(|_| random_venue(&mut r, depth)).collect();
+            let venues: Vec<Venue> = pools.iter().map(|p| parse_venue(p, "p").unwrap()).collect();
+            let amount = depth / r.range(1, 1_000) + r.range(0, 1_000);
+            let res = split_swap_waterfill(amount, &venues, 12, 28).unwrap();
+            let Some(q) = res else { continue };
+            feasible += 1;
+            assert_eq!(q.allocations.iter().sum::<u128>(), amount, "case {case}: sum(allocations) == amount");
+            for (i, v) in venues.iter().enumerate() {
+                assert_eq!(q.outputs[i], v.quote(q.allocations[i]).unwrap(), "case {case}: outputs are the venues' own quotes");
+                if let Some(direct) = v.quote(amount) {
+                    assert!(q.total_out >= W::from_u128(direct), "case {case}: split below single pool {i}");
+                }
+            }
+            if let Some(sb) = q.single_best_out {
+                assert!(q.total_out >= W::from_u128(sb));
+            }
+        }
+        assert!(feasible >= 150, "fuzz must exercise feasible splits ({feasible})");
+    }
+
+    #[test]
+    fn split_extremes_never_panic() {
+        let huge = u128::MAX;
+        let pools = vec![
+            parse_venue(&v2(huge, huge, 0), "a").unwrap(),
+            parse_venue(&v2(1, huge, 999_999), "b").unwrap(),
+            parse_venue(&json!({"kind":"curve","i":0,"j":1,"xp":["1","1000000000000000000000000000000000000000000000000000000000000"],"amp":"100"}), "c").unwrap(),
+            parse_venue(&json!({"kind":"v4","sqrtPriceX96":"4295128739","liquidity":"0","zeroForOne":true}), "d").unwrap(),
+        ];
+        for amount in [0, 1, 2, huge / 2, huge - 1, huge] {
+            let _ = split_swap_waterfill(amount, &pools, 12, 28);
+            let _ = split_swap_waterfill(amount, &pools[..2], 0, 0);
+            let _ = split_swap_waterfill(amount, &pools[2..], 64, 1_024);
+        }
+        // dead (0-output) and boundary-locked pools are skipped, the live pool takes everything
+        let dead = vec![
+            parse_venue(&json!({"kind":"v4","sqrtPriceX96":"4295128740","liquidity":"1000","zeroForOne":true}), "locked").unwrap(),
+            parse_venue(&v2(E18, 1, 3_000), "dust").unwrap(),
+            parse_venue(&v2(1_000 * E18, 1_000 * E18, 3_000), "live").unwrap(),
+        ];
+        let q = split_swap_waterfill(E18, &dead, 12, 28).unwrap().unwrap();
+        assert_eq!(q.allocations, vec![0, 0, E18]);
+        assert!(split_swap_waterfill(E18, &[], 12, 28).is_err());
+        let refuse = [
+            r#"{"amountIn":"1","pools":[{"kind":"v2","reserveIn":"0","reserveOut":"5"}]}"#,
+            r#"{"amountIn":"1","pools":[{"kind":"v2","reserveIn":"5","reserveOut":"5","feePpm":"1000000"}]}"#,
+            r#"{"amountIn":"340282366920938463463374607431768211456","pools":[{"kind":"v2","reserveIn":"5","reserveOut":"5"}]}"#,
+            r#"{"amountIn":"1","pools":[{"kind":"uni","reserveIn":"5","reserveOut":"5"}]}"#,
+            r#"{"amountIn":"1","pools":[{"kind":"v4","sqrtPriceX96":"79228162514264337593543950336","liquidity":"1","zeroForOne":true,"ticks":[{"sqrtPriceX96":"79228162514264337593543950337","liquidityNet":"0"}]}]}"#,
+            r#"{"amountIn":"1","pools":[]}"#,
+        ];
+        for c in refuse {
+            assert!(split_swap_waterfill_quote_json(c).is_err(), "must refuse {c}");
+        }
+    }
+
+    // ------------------------------------------------------------------ 3. multi-hop cycles
+    fn dai_usdc_wbtc_dai() -> Value {
+        json!({
+            "hops": [
+                {"kind":"curve","i":0,"j":1,"balances":[(50_000_000 * E18).to_string(),"50000000000000"],"rates":[E18.to_string(),"1000000000000000000000000000000"],"A":"2000","fee1e10":"1000000"},
+                v2(30_000_000_000_000, 50_000_000_000, 500),
+                v2(40_000_000_000, 24_144_000 * E18, 500),
+            ],
+            "maxBorrow": (2_000_000 * E18).to_string(),
+            "weiNumerator": E18.to_string(),
+            "weiDenominator": (3_000 * E18).to_string(),
+        })
+    }
+
+    fn batch(cycles: Vec<Value>) -> Value {
+        json!({"cycles":cycles,"lenders":[{"kind":"AAVE","capacity":"1000000000000000000000000000000"},
+               {"kind":"BALANCER","capacity":(300_000 * E18).to_string()},{"kind":"MORPHO","capacity":"1000000000000000000000000000000","feeBps":"1"}],
+               "gasUnits":"450000","baseFeePerGasWei":"5000000000","l1DataFeeWei":"0","bidShareBps":"5000"})
+    }
+
+    #[test]
+    fn dai_usdc_wbtc_dai_mixed_decimal_cycle_matches_js_twin() {
+        let out: Value = serde_json::from_str(&multihop_cycle_eval_and_size_json(&batch(vec![dai_usdc_wbtc_dai()]).to_string()).unwrap()).unwrap();
+        let b = &out["best"];
+        let want = [
+            ("cycleIndex", "0"), ("lenderIndex", "1"), ("lenderKind", "BALANCER"), ("borrowAmount", "32592773437500000000000"),
+            ("expectedOut", "32672467339893393093664"), ("lotSize", "73242187500000000000"), ("flashFee", "0"),
+            ("grossProfitWei", "26564634131131031"), ("gasCostWei", "2250000000000000"), ("netProfitWei", "24314634131131031"),
+            ("priorityBidWei", "12157317065565515"), ("priorityFeePerGasWei", "27016260145"),
+        ];
+        for (k, w) in want {
+            assert_eq!(get(b, k), w, "{k}");
+        }
+    }
+
+    #[test]
+    fn exact_rational_prefilter_beats_wad_truncation() {
+        // DAI(18) -> USDC(6) -> DAI(18) with a 1e-12 relative edge: per-hop WAD rates floor DAI->USDC to exactly 1e6,
+        // so a WAD product says "not profitable"; the exact rational keeps the edge.
+        let hops = vec![
+            parse_venue(&v2(10u128.pow(24), 10u128.pow(12) + 1, 0), "a").unwrap(),
+            parse_venue(&v2(10u128.pow(12), 10u128.pow(24), 0), "b").unwrap(),
+        ];
+        let (num, den) = cycle_marginal_rational(&hops).unwrap();
+        assert!(num > den);
+        let wad_a = mul_div_floor(10u128.pow(12) + 1, E18, 10u128.pow(24)).unwrap(); // floor -> 1_000_000
+        let wad_b = mul_div_floor(10u128.pow(24), E18, 10u128.pow(12)).unwrap();
+        assert_eq!(wad_a, 1_000_000);
+        assert!(mul_div_floor(wad_a, wad_b, E18).unwrap() <= E18, "the WAD product truncates the edge away");
+        // the mainnet mixed-decimal cycle passes; its mirror (edge reversed) is rejected
+        let good: Vec<Venue> = dai_usdc_wbtc_dai()["hops"].as_array().unwrap().iter().map(|h| parse_venue(h, "h").unwrap()).collect();
+        let (n, d) = cycle_marginal_rational(&good).unwrap();
+        assert!(n > d);
+        let bad = vec![good[0].clone(), good[1].clone(), parse_venue(&v2(40_000_000_000, 23_900_000 * E18, 500), "h").unwrap()];
+        let (n, d) = cycle_marginal_rational(&bad).unwrap();
+        assert!(n <= d);
+    }
+
+    #[test]
+    fn cycle_batch_picks_strict_best_and_fails_closed() {
+        let mut weak = dai_usdc_wbtc_dai();
+        weak["hops"][2] = v2(40_000_000_000, 24_100_000 * E18, 500);
+        let mut rejected = dai_usdc_wbtc_dai();
+        rejected["hops"][2] = v2(40_000_000_000, 23_000_000 * E18, 500);
+        let mut too_big = dai_usdc_wbtc_dai();
+        too_big["maxBorrow"] = json!(((1u128 << 120) + 1).to_string());
+        let mut lots = dai_usdc_wbtc_dai();
+        lots["lotSize"] = json!("1");
+        let mut gas_ovf = dai_usdc_wbtc_dai();
+        gas_ovf["gasUnits"] = json!(u128::MAX.to_string());
+        let cycles = vec![weak, dai_usdc_wbtc_dai(), rejected, too_big, lots, gas_ovf, dai_usdc_wbtc_dai()];
+        let out: Value = serde_json::from_str(&multihop_cycle_eval_and_size_json(&batch(cycles).to_string()).unwrap()).unwrap();
+        let st: Vec<&str> = out["cycles"].as_array().unwrap().iter().map(|c| get(c, "status")).collect();
+        assert_eq!(st, ["sized", "sized", "prefilter_reject", "refused", "refused", "no_profit", "sized"]);
+        assert_eq!(get(&out["best"], "cycleIndex"), "1", "strictly best net; ties keep the earlier cycle");
+        let n0: i128 = get(&out["cycles"][0]["sized"], "netProfitWei").parse().unwrap();
+        let n1: i128 = get(&out["best"], "netProfitWei").parse().unwrap();
+        assert!(n1 > n0 && n0 > 0);
+        // whole-call refusals: bad lender kind, 1-hop cycle, float input, zero gas
+        let mut b = batch(vec![dai_usdc_wbtc_dai()]);
+        b["lenders"][0]["kind"] = json!("DYDX");
+        assert!(multihop_cycle_eval_and_size_json(&b.to_string()).is_err());
+        let mut b = batch(vec![dai_usdc_wbtc_dai()]);
+        b["cycles"][0]["hops"] = json!([v2(1, 1, 0)]);
+        assert!(multihop_cycle_eval_and_size_json(&b.to_string()).is_err());
+        let mut b = batch(vec![dai_usdc_wbtc_dai()]);
+        b["baseFeePerGasWei"] = json!(1.5);
+        assert!(multihop_cycle_eval_and_size_json(&b.to_string()).is_err());
+        let mut b = batch(vec![dai_usdc_wbtc_dai()]);
+        b["gasUnits"] = json!("0");
+        assert!(multihop_cycle_eval_and_size_json(&b.to_string()).is_err());
+    }
+
+    #[test]
+    fn cycle_fuzz_never_panics_and_respects_bounds() {
+        let mut r = Rng(0xc0ffee);
+        for _ in 0..60 {
+            let depth = 10u128.pow(r.range(20, 26) as u32);
+            let hops: Vec<Value> = (0..r.range(2, 4)).map(|_| random_venue(&mut r, depth)).collect();
+            let max_borrow = depth / r.range(1, 100) + 1;
+            let cyc = json!({"hops":hops,"maxBorrow":max_borrow.to_string(),"weiNumerator":"1","weiDenominator":"1"});
+            let mut b = batch(vec![cyc]);
+            b["prefilter"] = json!(r.range(0, 1) == 0);
+            b["baseFeePerGasWei"] = json!("1");
+            b["gasUnits"] = json!("1");
+            let out: Value = serde_json::from_str(&multihop_cycle_eval_and_size_json(&b.to_string()).unwrap()).unwrap();
+            if let Some(s) = out["cycles"][0].get("sized") {
+                let borrow: u128 = get(s, "borrowAmount").parse().unwrap();
+                assert!(borrow >= 1 && borrow <= max_borrow);
+                assert!(get(s, "netProfitWei").parse::<i128>().unwrap() > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn contract_text_is_stable() {
+        let c = contract();
+        assert!(c.starts_with("w67max_kernels/1;W67_A_PRECISION=100;W67_FEE_DENOMINATOR=10000000000;"));
+        assert!(c.ends_with(";W67_MAX_BORROW_BITS=120;W67_JSON_ABI=1"));
+    }
+}

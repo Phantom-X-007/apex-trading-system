@@ -22,6 +22,12 @@
  *   - Exact JS BigInt twins of the 3 fleet kernels and the stage kernel live in `./fleet_twins.mjs` (pure, no native
  *     code) for callers that want a bit-identical fallback instead of the fail-closed throw.
  *
+ *   - The Wave 67-Max group (`W67MAX_KERNELS`, contract `EXPECTED_W67MAX_CONTRACTS`, Wave 68 Track 5) is verified on its
+ *     own exactly like the Stage group: `w67maxLoaded` is `true` only when the core group loaded AND the binary exports the
+ *     3 kernels with a matching `w67max_kernels_contract()`. Those kernels use a JSON ABI: the wrapper takes a plain object
+ *     (BigInt / safe-integer / decimal-string integers), sends one JSON string with every BigInt as a base-10 string, and
+ *     returns the parsed reply with every integer string turned back into a BigInt. `KERNELS` / `ALL_KERNELS` are unchanged.
+ *
  * Build locally:
  *   cargo build --release --manifest-path rust/apex-napi/Cargo.toml
  */
@@ -157,6 +163,41 @@ export const KERNELS = Object.freeze([
   ...FLEET_KERNELS,
 ]);
 
+/** Wave 67-Max group (Wave 68 Track 5): JSON string in / JSON string out, verified on its own contract. */
+export const W67MAX_KERNELS = Object.freeze([
+  "curve_stableswap_ng_quote",
+  "split_swap_waterfill_quote",
+  "multihop_cycle_eval_and_size",
+]);
+
+const W67MAX_CONSTS = [
+  ["W67_A_PRECISION", 100n],
+  ["W67_FEE_DENOMINATOR", 10_000_000_000n],
+  ["W67_MAX_ITERATIONS", 255n],
+  ["W67_MIN_COINS", 2n],
+  ["W67_MAX_COINS", 4n],
+  ["W67_MAX_AMP_PRECISE", 100_000_000n],
+  ["W67_MAX_FEE_1E10", 5_000_000_000n],
+  ["W67_MAX_OFFPEG_1E10", 10_000_000_000_000n],
+  ["W67_MAX_SANE_POW10", 60n],
+  ["W67_MAX_SPLIT_VENUES", 16n],
+  ["W67_GOLDEN_NUM", 618_033_988_749n],
+  ["W67_GOLDEN_DEN", 1_000_000_000_000n],
+  ["W67_DEFAULT_GRID_POINTS", 12n],
+  ["W67_DEFAULT_MAX_STEPS", 28n],
+  ["W67_DEFAULT_LOTS", 4_096n],
+  ["W67_MIN_HOPS", 2n],
+  ["W67_MAX_HOPS", 4n],
+  ["W67_MAX_CYCLES", 256n],
+  ["W67_MAX_LENDERS", 16n],
+  ["W67_MAX_BORROW_BITS", 120n],
+  ["W67_JSON_ABI", 1n],
+];
+
+export const EXPECTED_W67MAX_CONTRACTS = Object.freeze({
+  w67max_kernels: buildContract("w67max_kernels/1", W67MAX_CONSTS),
+});
+
 /** All 17 kernels: the 16 core kernels, then the Stage 1 group. */
 export const ALL_KERNELS = Object.freeze([...KERNELS, ...STAGE_KERNELS]);
 
@@ -210,6 +251,39 @@ function verifyStageGroup(raw) {
   }
 }
 
+/** The Wave 67-Max group: every export present and the contract verbatim, else unavailable (other groups unaffected). */
+function verifyW67MaxGroup(raw) {
+  try {
+    for (const name of ["w67max_kernels_contract", ...W67MAX_KERNELS]) {
+      if (typeof raw[name] !== "function") return { ok: false, reason: `missing w67max export '${name}' (older native binary)` };
+    }
+    if (raw.w67max_kernels_contract() !== EXPECTED_W67MAX_CONTRACTS.w67max_kernels) {
+      return { ok: false, reason: "contract mismatch for w67max_kernels (stale native binary)" };
+    }
+    return { ok: true, reason: "loaded" };
+  } catch (err) {
+    return { ok: false, reason: `w67max group check failed (${err instanceof Error ? err.message : String(err)})` };
+  }
+}
+
+/** JSON ABI encoder: BigInt -> base-10 string; refuses non-integer JS numbers (no float ever reaches the native side). */
+function encodeW67Input(input) {
+  return JSON.stringify(input, (_key, value) => {
+    if (typeof value === "bigint") return value.toString();
+    if (typeof value === "number" && !Number.isSafeInteger(value)) {
+      throw new RangeError(`w67max input must not contain non-integer numbers (got ${value})`);
+    }
+    return value;
+  });
+}
+
+const INT_STR_RE = /^-?[0-9]+$/;
+
+/** JSON ABI decoder: every base-10 integer string in the native reply becomes an exact BigInt. */
+function decodeW67Output(text) {
+  return JSON.parse(text, (_key, value) => (typeof value === "string" && INT_STR_RE.test(value) ? BigInt(value) : value));
+}
+
 function tryLoadNative(options = {}) {
   if (options.disabled || process.env.APEX_NAPI_DISABLE === "1") {
     return {
@@ -219,6 +293,8 @@ function tryLoadNative(options = {}) {
       reason: "disabled (APEX_NAPI_DISABLE=1)",
       stageLoaded: false,
       stageReason: "disabled (APEX_NAPI_DISABLE=1)",
+      w67maxLoaded: false,
+      w67maxReason: "disabled (APEX_NAPI_DISABLE=1)",
       raw: null,
     };
   }
@@ -245,6 +321,8 @@ function tryLoadNative(options = {}) {
         "native addon binary not found; build with `cargo build --release --manifest-path rust/apex-napi/Cargo.toml`",
       stageLoaded: false,
       stageReason: "native addon binary not found",
+      w67maxLoaded: false,
+      w67maxReason: "native addon binary not found",
       raw: null,
     };
   }
@@ -279,6 +357,7 @@ function tryLoadNative(options = {}) {
       }
 
       const stage = verifyStageGroup(raw);
+      const w67 = verifyW67MaxGroup(raw);
       return {
         nativeLoaded: true,
         binaryPath: candidate,
@@ -286,6 +365,8 @@ function tryLoadNative(options = {}) {
         reason: "loaded",
         stageLoaded: stage.ok,
         stageReason: stage.reason,
+        w67maxLoaded: w67.ok,
+        w67maxReason: w67.reason,
         raw,
       };
     } catch (err) {
@@ -300,6 +381,8 @@ function tryLoadNative(options = {}) {
     reason: `failed to load native addon (${lastErr})`,
     stageLoaded: false,
     stageReason: "native addon did not load",
+    w67maxLoaded: false,
+    w67maxReason: "native addon did not load",
     raw: null,
   };
 }
@@ -333,6 +416,11 @@ export function createBridge(options = {}) {
     throw new ApexNapiUnavailableError(kernel, reason);
   };
   const stageLoaded = loaded.nativeLoaded && loaded.stageLoaded === true;
+  const w67maxLoaded = loaded.nativeLoaded && loaded.w67maxLoaded === true;
+  const w67Kernel = (name) =>
+    w67maxLoaded
+      ? (input) => decodeW67Output(raw[name](encodeW67Input(input)))
+      : unavailableThrow(name, loaded.nativeLoaded ? loaded.w67maxReason : loaded.reason);
 
   const api = {
     nativeLoaded: loaded.nativeLoaded,
@@ -340,6 +428,10 @@ export function createBridge(options = {}) {
     loadReason: loaded.reason,
     stageLoaded,
     stageLoadReason: loaded.stageReason,
+    w67maxLoaded,
+    w67maxLoadReason: loaded.w67maxReason,
+    W67MAX_KERNELS,
+    EXPECTED_W67MAX_CONTRACTS,
     KERNELS,
     STAGE_KERNELS,
     ALL_KERNELS,
@@ -367,6 +459,10 @@ export function createBridge(options = {}) {
         stageContracts: stageLoaded ? { stage_kernels: raw.stage_kernels_contract() } : null,
         kernels: [...KERNELS],
         stageKernels: [...STAGE_KERNELS],
+        w67maxLoaded,
+        w67maxReason: loaded.w67maxReason,
+        w67maxContracts: w67maxLoaded ? { w67max_kernels: raw.w67max_kernels_contract() } : null,
+        w67maxKernels: [...W67MAX_KERNELS],
       };
     },
 
@@ -376,6 +472,7 @@ export function createBridge(options = {}) {
     multichain_amm_contract: loaded.nativeLoaded ? raw.multichain_amm_contract : () => null,
     fleet_kernels_contract: loaded.nativeLoaded ? raw.fleet_kernels_contract : () => null,
     stage_kernels_contract: stageLoaded ? raw.stage_kernels_contract : () => null,
+    w67max_kernels_contract: w67maxLoaded ? raw.w67max_kernels_contract : () => null,
 
     // Group 1: speed_stack (fail closed cleanly with refusal values when unloaded)
     eval_meme_shield_bitmask: loaded.nativeLoaded
@@ -437,6 +534,12 @@ export function createBridge(options = {}) {
     atom_oev_nash_bid_and_felix_batch: stageLoaded
       ? (...args) => normalizeStageOutput(raw.atom_oev_nash_bid_and_felix_batch(...args))
       : unavailableThrow("atom_oev_nash_bid_and_felix_batch", loaded.nativeLoaded ? loaded.stageReason : loaded.reason),
+
+    // Group 6: w67max_kernels (Wave 68 Track 5, JSON ABI, verified on its own; JS twins: stableswap_math.mjs and
+    // flashloan_optimal_sizer.mjs, cross-checked bit for bit by test_napi_parity.mjs)
+    curve_stableswap_ng_quote: w67Kernel("curve_stableswap_ng_quote"),
+    split_swap_waterfill_quote: w67Kernel("split_swap_waterfill_quote"),
+    multihop_cycle_eval_and_size: w67Kernel("multihop_cycle_eval_and_size"),
   };
 
   return Object.freeze(api);
@@ -450,6 +553,8 @@ export const {
   loadReason,
   stageLoaded,
   stageLoadReason,
+  w67maxLoaded,
+  w67maxLoadReason,
   status,
   version,
   speed_stack_contract,
@@ -457,6 +562,7 @@ export const {
   multichain_amm_contract,
   fleet_kernels_contract,
   stage_kernels_contract,
+  w67max_kernels_contract,
   eval_meme_shield_bitmask,
   eval_jito_ev_lamports,
   hl_alo_maker_price_str,
@@ -474,6 +580,9 @@ export const {
   mc_pga_nash_tip_wei,
   mc_hypercore_evm_arb_quote,
   atom_oev_nash_bid_and_felix_batch,
+  curve_stableswap_ng_quote,
+  split_swap_waterfill_quote,
+  multihop_cycle_eval_and_size,
 } = defaultBridge;
 
 export default defaultBridge;

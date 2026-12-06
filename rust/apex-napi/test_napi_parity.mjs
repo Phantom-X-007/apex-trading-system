@@ -4,7 +4,9 @@
  * verification suite for `rust/apex-napi` across all 17 `apex-core` hot-path kernels
  * (13 AMM/speed-stack kernels + 3 fleet kernels + the Stage 1 Atom OEV bid / Felix batch kernel; the
  * last 4 also cross-checked against the exact JS BigInt twins in `fleet_twins.mjs`, and the stage
- * kernel by a seeded randomized native-vs-twin sweep).
+ * kernel by a seeded randomized native-vs-twin sweep), plus the 3 Wave 67-Max JSON-ABI kernels (Wave 68 Track 5:
+ * `curve_stableswap_ng_quote`, `split_swap_waterfill_quote`, `multihop_cycle_eval_and_size`) swept bit for bit against
+ * `stablecoin_depeg_bot/stableswap_math.mjs` and `univ4_fluid_bot/flashloan_optimal_sizer.mjs` by `w67max_parity.mjs`.
  *
  * Usage:
  *   node rust/apex-napi/test_napi_parity.mjs           # human-readable report + assertions
@@ -28,6 +30,7 @@ import bridge, {
   createBridge,
 } from "./index.mjs";
 import * as fleetTwins from "./fleet_twins.mjs";
+import { runW67MaxParity } from "./w67max_parity.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -1542,6 +1545,16 @@ function main() {
 
   const stageSweep = runStageRandomSweep(4_000);
 
+  // Wave 67-Max group: fail closed when absent, then the seeded native-vs-JS-twin sweep (0 mismatches required).
+  const absentW67 = createBridge({ binaryPath: path.join(__dirname, "missing", "apex_napi.node") });
+  assert.equal(absentW67.w67maxLoaded, false);
+  for (const k of bridge.W67MAX_KERNELS) {
+    assert.throws(() => absentW67[k]({}), ApexNapiUnavailableError, `${k} must fail closed without the binary`);
+  }
+  assert.throws(() => bridge.curve_stableswap_ng_quote({ i: 0, j: 1, dx: 1.5, xp: [1n, 1n], amp: 100n }), RangeError);
+  const w67 = runW67MaxParity(bridge);
+  assert.equal(w67.mismatches, 0, "w67max native vs JS twin mismatches");
+
   const latency = runBenchmarks(vectors, KERNELS);
   const stageLatency = runBenchmarks(vectors, STAGE_KERNELS);
   const allLatency = { ...latency, ...stageLatency };
@@ -1564,6 +1577,7 @@ function main() {
     vectorsValueParity: passedCount,
     vectorsRefusalParity: refusalCount,
     stageRandomSweep: stageSweep,
+    w67maxSweep: w67,
     maxP50Us: Number(maxP50Us.toFixed(2)),
     maxP99Us: Number(maxP99Us.toFixed(2)),
     latency,
@@ -1575,6 +1589,11 @@ function main() {
   } else {
     console.log(`[APEX-NAPI PARITY PASS] ${summary.allKernelsVerified}/${ALL_KERNELS.length} kernels (${summary.kernelsVerified} core + ${summary.stageKernelsVerified} stage), ${summary.vectorsTotal} vectors (${passedCount} value parity, ${refusalCount} refusal parity), 0 mismatches`);
     console.log(`  stage kernel randomized sweep: ${stageSweep.vectors} vectors (${stageSweep.refusals} refusals), ${stageSweep.mismatches} native vs JS twin mismatches`);
+    console.log(`  w67max kernels: curve ${w67.curve.cases} cases (${w67.curve.refusals} refusals), split ${w67.split.cases} cases (${w67.split.feasible} feasible, ${w67.split.splitWins} multi-venue), cycles ${w67.cycles.cycles} in ${w67.cycles.batches} batches (${w67.cycles.sized} sized, ${w67.cycles.prefilterRejects} pre-filter rejects), ${w67.mismatches} native vs JS twin mismatches`);
+    for (const [k, r] of Object.entries(w67.latency)) {
+      console.log(`    ${k.padEnd(40)} p50=${String(r.p50_us).padStart(9)} us  p95=${String(r.p95_us).padStart(9)} us  p99=${String(r.p99_us).padStart(9)} us`);
+    }
+    console.log(`    JS twin multihop_cycle_eval_and_size_100cycles p50=${w67.jsTwinLatency.multihop_cycle_eval_and_size_100cycles.p50_us} us`);
     console.log(`  binary:  ${summary.binaryPath}`);
     console.log(`  version: ${summary.version}`);
     console.log("  latency (hrtime.bigint, warmup=500, samples=2000):");
