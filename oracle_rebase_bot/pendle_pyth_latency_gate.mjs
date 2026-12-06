@@ -201,7 +201,7 @@ export function verifyOracleFreshnessAndConfidence({
       reasons.push("CHAINLINK_MALFORMED_FEED");
     } else {
       const answer = chainlink.answer;
-      const decimals = chainlink.decimals ?? 8;
+      const decimals = chainlink.decimals; // never defaults: a missing value is CHAINLINK_MALFORMED_PAYLOAD
       const roundId = chainlink.roundId;
       const answeredInRound = chainlink.answeredInRound;
       const updatedAtMs =
