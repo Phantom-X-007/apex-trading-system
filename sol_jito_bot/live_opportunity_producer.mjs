@@ -496,6 +496,7 @@ export function producerTipLamports({ preTipLamports, minProfitLamports, tipShar
     tipFloorP75Lamports: policy.p75,
     tipFloorP95Lamports: policy.p95,
     targetShareBps: share,
+    maxTipShareBps,
     ...(maxTipLamports !== null && maxTipLamports !== undefined ? { maxTipLamports } : {}),
   });
   if (!r || r.ok !== true || typeof r.tipLamports !== "bigint") return { ok: false, reason: String(r?.reason ?? "TIP_CALIBRATION_REFUSED").slice(0, 64) };

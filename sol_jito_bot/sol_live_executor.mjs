@@ -136,6 +136,8 @@ export const DEFAULT_FLASH_TIP_P75_LAMPORTS = 60_000n;
 export const DEFAULT_FLASH_TIP_P95_LAMPORTS = 250_000n;
 export const DEFAULT_FLASH_TARGET_TIP_SHARE_BPS = 5_000n;
 export const DEFAULT_FLASH_MAX_TIP_LAMPORTS = 5_000_000_000n; // 5 SOL hard tip cap
+/** Share of the tip budget (gross - minNet) a tier floor may claim; mirrors SOL_JITO_MAX_TIP_SHARE_BP (7,500 bp). */
+export const DEFAULT_FLASH_MAX_TIP_SHARE_BPS = 7_500n;
 
 const DAY_MS = 86_400_000;
 const JUPITER_VENUE_LABELS = Object.freeze({
@@ -740,12 +742,20 @@ export function verifyKlendFlashFeeBps({ flashFeeBps, expectedFlashFeeBps = null
 /**
  * Pure exact-BigInt dynamic multi-tier Jito tip auction calibrator for Solana flashloan arbs.
  *
- * Smoothly bids competitive percentile floors (`ceil(P50 * 1.15)` for thin edges, linearly stepping up toward
- * `P75` and `P95`, and scaling up to `targetShareBps` of net surplus on fat 50-500 bps flash arbs) while ALWAYS
- * enforcing:
+ * With `surplus = gross - minNet` (the tip budget above the profit floor) the bid is
+ *   `tip = max(shareTip, min(tierFloor, floorCap))` where
+ *   `shareTip = min(maxTip, surplus, max(minTip, surplus * min(targetShareBps, maxTipShareBps)))` (the pre-#748 result
+ *   whenever targetShareBps <= maxTipShareBps, as configured by default: 5,000 <= 7,500) and
+ *   `floorCap = min(maxTip, surplus, max(minTip, surplus * maxTipShareBps))`.
+ * The tier floor is `ceil(P50 * 1.15)` on thin edges, stepping linearly toward `P75` and then `P95` as the edge grows.
+ * W68 PR #748 P1-3: before, the tier floor was clamped back down to the target share, so the bid never depended on the
+ * curve. Now a busy curve lifts the bid above the target share, but only up to `maxTipShareBps` of the budget and
+ * `maxTipLamports`; a quiet curve (tier floor <= share bid) leaves the bid exactly as before. ALWAYS enforces:
  *   1. `grossProfitBeforeTipLamports - tipLamports >= minNetProfitLamports > 0n`
  *   2. `staticMinTipLamports <= tipLamports <= maxTipLamports`
  *   3. Refusal (`ok: false, tipLamports: 0n`) whenever `grossProfitBeforeTipLamports < minNetProfitLamports + staticMinTipLamports`.
+ *   4. A tier floor above `floorCap` is never a refusal: the bid is `floorCap` and `belowFloor` is true (a bundle that
+ *      does not land costs nothing; a refusal always loses the edge).
  */
 export function calibrateFlashArbTipLamports({
   grossProfitBeforeTipLamports,
@@ -755,6 +765,7 @@ export function calibrateFlashArbTipLamports({
   tipFloorP95Lamports = DEFAULT_FLASH_TIP_P95_LAMPORTS,
   targetShareBps = DEFAULT_FLASH_TARGET_TIP_SHARE_BPS,
   maxTipLamports = DEFAULT_FLASH_MAX_TIP_LAMPORTS,
+  maxTipShareBps = DEFAULT_FLASH_MAX_TIP_SHARE_BPS,
   staticMinTipLamports = DEFAULT_STATIC_MIN_TIP_LAMPORTS,
 } = {}) {
   const reject = (reason, extra = {}) => ({
@@ -775,6 +786,7 @@ export function calibrateFlashArbTipLamports({
   let p75;
   let p95;
   let shareBps;
+  let maxShareBps;
   let maxTip;
   let minTip;
   try {
@@ -785,6 +797,8 @@ export function calibrateFlashArbTipLamports({
     p95 = big(tipFloorP95Lamports, "tipFloorP95Lamports");
     shareBps = big(targetShareBps, "targetShareBps");
     if (shareBps > 10_000n) throw new RangeError("targetShareBps must be <= 10000");
+    maxShareBps = big(maxTipShareBps, "maxTipShareBps", { min: 1n });
+    if (maxShareBps > 10_000n) throw new RangeError("maxTipShareBps must be <= 10000");
     minTip = big(staticMinTipLamports, "staticMinTipLamports", { min: DEFAULT_STATIC_MIN_TIP_LAMPORTS });
     maxTip = big(maxTipLamports, "maxTipLamports", { min: minTip });
   } catch (err) {
@@ -804,28 +818,31 @@ export function calibrateFlashArbTipLamports({
   const p50Bid = maxBig(minTip, (p50 * 115n + 99n) / 100n);
   const p75Bid = maxBig(p50Bid, p75);
   const p95Bid = maxBig(p75Bid, p95);
-  const shareBid = (surplus * shareBps) / 10_000n;
-  // P2-4: never hand away > targetShareBps of surplus on thin edges unless forced by Jito's protocol staticMinTip.
-  const shareCap = maxBig(minTip, minBig(surplus, shareBid));
+  // The target share never exceeds the max share (as in calibrateJitoBundleBid and the producer's flat tip).
+  const shareBid = (surplus * minBig(shareBps, maxShareBps)) / 10_000n;
   const hardCeiling = minBig(surplus, maxTip);
-  const effectiveCap = minBig(hardCeiling, shareCap);
-  let desired;
+  // Target-share bid (the pre-#748 result; P2-4: on its own it never hands away > targetShareBps of a thin edge).
+  const shareTip = minBig(hardCeiling, maxBig(minTip, shareBid));
+  // Tier floor from the P50 / P75 / P95 curve, by edge size.
+  let tierFloor;
   if (surplus < p50Bid) {
-    desired = p50Bid;
+    tierFloor = p50Bid;
   } else if (surplus < 2n * p75Bid) {
     const span = 2n * p75Bid - p50Bid;
-    const interp = span > 0n ? p50Bid + ((p75Bid - p50Bid) * (surplus - p50Bid)) / span : p75Bid;
-    desired = maxBig(interp, shareBid);
+    tierFloor = span > 0n ? p50Bid + ((p75Bid - p50Bid) * (surplus - p50Bid)) / span : p75Bid;
   } else if (surplus < 2n * p95Bid) {
     const span = 2n * p95Bid - 2n * p75Bid;
-    const interp = span > 0n ? p75Bid + ((p95Bid - p75Bid) * (surplus - 2n * p75Bid)) / span : p95Bid;
-    desired = maxBig(interp, shareBid);
+    tierFloor = span > 0n ? p75Bid + ((p95Bid - p75Bid) * (surplus - 2n * p75Bid)) / span : p95Bid;
   } else {
-    desired = maxBig(p95Bid, shareBid);
+    tierFloor = p95Bid;
   }
-  const tipLamports = minBig(maxBig(desired, minTip), effectiveCap);
+  // The floor lifts the bid only up to maxTipShareBps of the budget and maxTip; above that it bids the cap (never refuses).
+  const floorCapLamports = minBig(hardCeiling, maxBig(minTip, (surplus * maxShareBps) / 10_000n));
+  const tipLamports = maxBig(shareTip, minBig(tierFloor, floorCapLamports));
+  const desired = maxBig(tierFloor, shareBid);
+  const belowFloor = tipLamports < tierFloor;
   let tier;
-  if (desired > maxTip && maxTip <= surplus && maxTip <= shareCap) tier = "MAX_TIP_CAPPED";
+  if (desired > maxTip && tipLamports === maxTip) tier = "MAX_TIP_CAPPED";
   else if (tipLamports < p50Bid) tier = "THIN_SHARE_CAPPED";
   else if (tipLamports === p50Bid) tier = "THIN_P50";
   else if (tipLamports < p75Bid) tier = "THIN_TO_P75";
@@ -847,6 +864,10 @@ export function calibrateFlashArbTipLamports({
     p75BidLamports: p75Bid,
     p95BidLamports: p95Bid,
     shareBidLamports: shareBid,
+    tierFloorLamports: tierFloor,
+    floorCapLamports,
+    maxTipShareBps: maxShareBps,
+    belowFloor,
     effectiveShareBps,
   };
 }
@@ -1551,6 +1572,7 @@ export async function buildTriangularFlashArbInstructions({
       tipFloorP95Lamports: cfg.tipFloorP95Lamports ?? DEFAULT_FLASH_TIP_P95_LAMPORTS,
       targetShareBps: cfg.targetShareBps ?? cfg.targetTipShareBp ?? DEFAULT_FLASH_TARGET_TIP_SHARE_BPS,
       maxTipLamports,
+      maxTipShareBps: cfg.maxTipShareBps ?? cfg.maxTipShareBp ?? DEFAULT_FLASH_MAX_TIP_SHARE_BPS,
     });
     if (!cal.ok) throw new LiveExecutionRefusal("PROFIT_FLOOR_UNREACHABLE", cal.reason);
     if (cal.tipLamports < DEFAULT_STATIC_MIN_TIP_LAMPORTS || cal.tipLamports > maxTipLamports) {
@@ -2015,6 +2037,7 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
       tipFloorP95Lamports: cfg.tipFloorP95Lamports ?? DEFAULT_FLASH_TIP_P95_LAMPORTS,
       targetShareBps: cfg.targetShareBps ?? cfg.targetTipShareBp ?? DEFAULT_FLASH_TARGET_TIP_SHARE_BPS,
       maxTipLamports: maxTipCap,
+      maxTipShareBps: cfg.maxTipShareBps ?? cfg.maxTipShareBp ?? DEFAULT_FLASH_MAX_TIP_SHARE_BPS,
     });
     if (!tipCalibration.ok) return { ok: false, reason: tipCalibration.reason };
     const tipLamports = tipCalibration.tipLamports;
@@ -2084,12 +2107,24 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
         tipFloorP95Lamports: cfg.tipFloorP95Lamports ?? DEFAULT_FLASH_TIP_P95_LAMPORTS,
         targetShareBps: cfg.targetShareBps ?? cfg.targetTipShareBp ?? DEFAULT_FLASH_TARGET_TIP_SHARE_BPS,
         maxTipLamports: cfg.maxTipLamports ?? DEFAULT_FLASH_MAX_TIP_LAMPORTS,
+        maxTipShareBps: cfg.maxTipShareBps ?? cfg.maxTipShareBp ?? DEFAULT_FLASH_MAX_TIP_SHARE_BPS,
       });
       if (!tipCalibration.ok) return { ok: false, reason: tipCalibration.reason };
       tipLamports = tipCalibration.tipLamports;
     }
   }
   if (tipLamports === null || tipLamports < 1_000n) return { ok: false, reason: "TIP_NOT_CALIBRATED" };
+  // W68 PR #748 P1-1 (defence in depth): whatever produced the tip (scanner plan, upstream execution block, recalibration),
+  // the absolute SOL_JITO_MAX_TIP_LAMPORTS / 5 SOL cap is applied here, before any floor or tip instruction is built from it.
+  // Lowering the tip only raises net profit; the required-out floor below is computed from the clamped tip.
+  let maxTipCapLamports;
+  try {
+    maxTipCapLamports = big(cfg.maxTipLamports ?? DEFAULT_FLASH_MAX_TIP_LAMPORTS, "maxTipLamports", { min: DEFAULT_STATIC_MIN_TIP_LAMPORTS });
+  } catch (err) {
+    return { ok: false, reason: `INVALID_TIP_CAP: ${errText(err, 80)}` };
+  }
+  const tipClampedFromLamports = tipLamports > maxTipCapLamports ? tipLamports : null;
+  if (tipClampedFromLamports !== null) tipLamports = maxTipCapLamports;
   const ex = candidate?.execution;
   const baseExpectedFlashFeeBps = ex?.expectedFlashFeeBps ?? candidate?.expectedFlashFeeBps ?? cfg.expectedFlashFeeBps ?? null;
   const baseOnchainFlashLoanFeeSf =
@@ -2147,6 +2182,7 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
       intentKey: makeIntentKey("sol_jito_bot", candidate.kind, id),
       tipLamports,
       ...(tipCalibration ? { tipCalibration } : {}),
+      ...(tipClampedFromLamports !== null ? { tipClampedFromLamports } : {}),
       async build({ payer, tipAccount }) {
         const borrowLamports = big(ex.borrowLamports ?? candidate.borrowSolLamports, "borrowLamports", { min: 1n });
         const klend = provider === "klend" ? { ...ex.klend } : null;
@@ -2199,6 +2235,7 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
       intentKey: makeIntentKey("sol_jito_bot", candidate.kind, id),
       tipLamports,
       ...(tipCalibration ? { tipCalibration } : {}),
+      ...(tipClampedFromLamports !== null ? { tipClampedFromLamports } : {}),
       async build({ payer, tipAccount }) {
         const borrowLamports = big(candidate.borrowSolLamports, "borrowSolLamports", { min: 1n });
         const feeOverrides = await resolveFeeOverrides(klendWsol.accounts.reserve);
@@ -3220,6 +3257,7 @@ export async function createSolLiveRuntime({
               tipFloorP95Lamports: jitoConfig.tipFloorP95Lamports ?? DEFAULT_FLASH_TIP_P95_LAMPORTS,
               targetShareBps: jitoConfig.targetShareBps ?? jitoConfig.targetTipShareBp ?? DEFAULT_FLASH_TARGET_TIP_SHARE_BPS,
               maxTipLamports: jitoConfig.maxTipLamports ?? maxTipLamports,
+              maxTipShareBps: jitoConfig.maxTipShareBp ?? DEFAULT_FLASH_MAX_TIP_SHARE_BPS,
               recalibrateTip: jitoConfig.recalibrateTip === true,
               klendFlashFeeReader,
               liveTriangularEnabled,
@@ -3264,6 +3302,12 @@ export async function createSolLiveRuntime({
           let releasePin = null;
           const build = async (ctx) => {
             const built = await plan.build(payerTokenState ? { ...ctx, payerTokenState } : ctx);
+            // W68 PR #748 P1-1: last check before signing; resolveSolExecution already clamped, so this only fires on a bug.
+            const builtTip = built?.expectedTip?.lamports;
+            const tipCap = jitoConfig.maxTipLamports ?? maxTipLamports;
+            if (typeof builtTip !== "bigint" || builtTip > tipCap || builtTip > plan.tipLamports) {
+              throw new LiveExecutionRefusal("TIP_ABOVE_MAX_TIP_LAMPORTS", `built tip ${String(builtTip)} > cap ${tipCap} / plan ${plan.tipLamports}`);
+            }
             for (const k of writableAccountsOf(built.instructions)) if (k !== signer.publicKey && !watch.includes(k)) watch.push(k);
             // #729 round 3: the guard checks every declared payer token account before / after, so each one is watched.
             for (const a of Array.isArray(built.payerTokenAccounts) ? built.payerTokenAccounts : []) {
