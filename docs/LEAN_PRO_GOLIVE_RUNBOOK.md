@@ -273,8 +273,8 @@ node deploy/benchmark_solana_relay.mjs --mode live-shadow --region eu --duration
 | `univ4_fluid_bot` | `UNIV4_FLUID_RUST_NAPI_PATH` | *(blank or local `.node` path)* | Optional PR #8 `mc_evm_v3_v4_quote` |
 | `oracle_rebase_bot` | `ORACLE_REBASE_LIVE_ARMED` | `0` | Strictly `0` (Lane A) |
 | `oracle_rebase_bot` | `ORACLE_REBASE_RPC_URLS` / `ORACLE_LAG_FEEDS_FILE` | `https://...` / `/path/feeds.json` | Read-only Multicall3 oracle feeds |
-| `oracle_rebase_bot` | `ORACLE_LAG_WS_URL` / `ORACLE_LAG_WS_PROTOCOL` | `wss://api.hyperliquid.xyz/ws` / `hyperliquid_allmids` | PR #8 WS ref stream (`hyperliquid_allmids` \| `pyth_hermes` \| `cex_ticker`) |
-| `oracle_rebase_bot` | `ORACLE_LAG_WS_PRICE_IDS_JSON` | `{}` | Pyth Hermes feed ID → symbol map |
+| `oracle_rebase_bot` | `ORACLE_LAG_WS_URL` / `ORACLE_LAG_WS_PROTOCOL` | `wss://hermes.pyth.network/ws` / `pyth_hermes` | WS ref stream; `pyth_hermes` is the only head-liveness witness (any other protocol: no plan, armed run refused) |
+| `oracle_rebase_bot` | `ORACLE_LAG_WS_PRICE_SYMBOLS` / `ORACLE_LAG_WS_PRICE_IDS_JSON` | `ETH,BTC,HYPE` / `{}` | Hermes feeds by symbol (built-in Pyth mainnet ids) plus any extra feed ID → symbol map |
 | `oracle_rebase_bot` | `ORACLE_LAG_HL_INFO_URL` | `https://api.hyperliquid.xyz/info` | HTTP `allMids` fallback |
 | `oracle_rebase_bot` | `ORACLE_LAG_RPC_CONCURRENCY` / `ORACLE_LAG_RPC_BATCH_SIZE` | `4` / `32` | PR #8 concurrent Multicall3 chunks |
 | `sui_mev_bot` | `SUI_MEV_LIVE_ARMED` | `0` | Strictly `0` (Lane A) |

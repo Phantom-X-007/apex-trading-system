@@ -85,7 +85,7 @@ describe("W68 applyOracleRebaseEvidenceGates", () => {
     },
   };
 
-  it("verifies oracle evidence, enforces the L2 L1 data fee and keeps evidence-free L1 plans", () => {
+  it("verifies oracle evidence, leaves the L1 data fee to the signer and keeps evidence-free plans", () => {
     const out = applyOracleRebaseEvidenceGates({ candidates, evidence });
     assert.equal(out.schema, ORACLE_EVIDENCE_WIRING_SCHEMA);
     const by = Object.fromEntries(out.evaluations.map((e) => [e.opportunityId, e]));
@@ -95,32 +95,37 @@ describe("W68 applyOracleRebaseEvidenceGates", () => {
     assert.equal(by["lag-missing"].reason, "ORACLE_EVIDENCE_MISSING");
     assert.equal(by["lag-arb"].status, "PASSED");
     assert.equal(by["lag-arb"].l2.isL2Rollup, true);
-    assert.equal(by["lag-arb-nofee"].reason, "L2_L1_DATA_FEE_REQUIRED", "Arbitrum without an L1 data fee fails closed");
+    // W70: the signer reads and charges the rollup L1 data fee for the exact transaction (evm_live_signer l1FeeModelOf);
+    // the gate neither requires nor subtracts one, so these three are no longer refused here (one charge, not two)
+    assert.equal(by["lag-arb-nofee"].status, "PASSED");
     assert.equal(by["reb-l1"].status, "PASSED");
-    assert.equal(by["reb-base"].reason, "L2_L1_DATA_FEE_UNACCOUNTED", "Base plan with no L2 accounting fails closed");
-    assert.equal(by["reb-op-thin"].reason, "L1_DATA_FEE_UNPROFITABLE", "Optimism L1 data fee eats the edge");
+    assert.equal(by["reb-base"].status, "PASSED");
+    assert.equal(by["reb-op-thin"].status, "PASSED");
+    assert.equal(by["reb-op-thin"].l2.l1DataFeeChargedBy, "SIGNER");
     assert.equal(by["reb-not-accepted"], undefined, "the latency gate still decides first");
-    assert.deepEqual([...out.acceptedIds].sort(), ["lag-arb", "lag-good", "reb-l1"]);
+    assert.deepEqual([...out.acceptedIds].sort(), ["lag-arb", "lag-arb-nofee", "lag-good", "reb-base", "reb-l1", "reb-op-thin"]);
     // the decision travels with the plan object: each accepted entry is { scanner, chainId, plan, profitCap }
     const arb = out.accepted.find((e) => e.plan.opportunityId === "lag-arb");
     assert.equal(arb.plan, candidates.find((c) => c.plan.opportunityId === "lag-arb").plan, "the very plan object that was gated");
     assert.deepEqual([arb.scanner, arb.chainId], ["oracle_lag", 42161]);
     assert.equal(out.accepted.find((e) => e.plan.opportunityId === "reb-l1").profitCap, null);
-    // the L1-fee-aware cap: (gross - scanner cost) in wei minus the L1 data fee
+    // the cap: (gross - scanner cost) in wei, gross of the L1 data fee (the signer subtracts the fee it reads)
     const cap = arb.profitCap;
-    assert.equal(cap.capWei, (60_000_000n * 10n ** 18n) / ETH_USD - 30_000_000_000_000n);
-    assert.equal(cap.l1DataFeeWei, 30_000_000_000_000n);
+    assert.deepEqual(cap, { capWei: (60_000_000n * 10n ** 18n) / ETH_USD, chainId: 42161 });
   });
 
-  it("an owner cannot switch the L1-fee requirement off; inherited keys are no evidence", () => {
-    const out = applyOracleRebaseEvidenceGates({
+  it("evidence L1-fee fields cannot move the cap (the signer charges its own read); inherited keys are no evidence", () => {
+    const run = (l2Entry) => applyOracleRebaseEvidenceGates({
       candidates: [cand(rebasePlan("x", "base")), cand(lagPlan("constructor"))],
-      evidence: { byOpportunity: { x: { l2: l2({ chainId: 8453, l1DataFeeWei: 0n, requireL1FeeOnL2: false }) } } },
+      evidence: { byOpportunity: { x: { l2: l2Entry } } },
     });
+    const out = run(l2({ chainId: 8453, l1DataFeeWei: 0n, requireL1FeeOnL2: false }));
     const by = Object.fromEntries(out.evaluations.map((e) => [e.opportunityId, e]));
-    assert.equal(by.x.reason, "L2_L1_DATA_FEE_REQUIRED");
+    assert.equal(by.x.status, "PASSED");
     assert.equal(by.constructor.reason, "ORACLE_EVIDENCE_MISSING");
-    assert.equal(out.acceptedIds.size, 0);
+    assert.deepEqual([...out.acceptedIds], ["x"]);
+    const big = run(l2({ chainId: 8453, l1DataFeeWei: 10n ** 18n }));
+    assert.deepEqual(big.accepted[0].profitCap, out.accepted[0].profitCap);
   });
 });
 
@@ -132,9 +137,10 @@ describe("P0-2: the verified scan chain decides; evidence and labels cannot spoo
     assert.equal(gate(rebasePlan("b", "arbitrum"), l2({ chainId: true, l1DataFeeWei: null })).evaluations[0].reason, "L2_CHAIN_INVALID");
     assert.equal(gate(rebasePlan("c", "arbitrum"), l2({ chainId: "42161" })).evaluations[0].reason, "L2_CHAIN_INVALID");
     assert.equal(gate(rebasePlan("d", "arbitrum"), l2()).evaluations[0].status, "PASSED");
-    // omitting l2.chainId uses the verified scan chain (Arbitrum), so the L1 fee is still required
+    // omitting l2.chainId uses the verified scan chain (Arbitrum); no L1 fee is needed (the signer charges it)
     const { chainId: _omit, ...noChain } = l2({ l1DataFeeWei: null });
-    assert.equal(gate(rebasePlan("e", "arbitrum"), noChain).evaluations[0].reason, "L2_L1_DATA_FEE_REQUIRED");
+    const e = gate(rebasePlan("e", "arbitrum"), noChain);
+    assert.deepEqual([e.evaluations[0].status, e.accepted[0].chainId, e.accepted[0].profitCap.chainId], ["PASSED", 42161, 42161]);
   });
   it("no verified chain, a malformed plan chainId, and unknown or disagreeing chain names fail closed", () => {
     assert.equal(gate(rebasePlan("f", "ethereum", { chainId: true }), undefined).evaluations[0].reason, "PLAN_CHAIN_INVALID");
@@ -269,6 +275,7 @@ describe("W68 KEEPERS-B-7 mandatory route lint", () => {
   });
 });
 
+// W70: the fee is the chain's own (the mock GasPriceOracle), read and charged by the signer; the bot's evidence fee is ignored
 describe("P0-1: a live V3 probe at or below the L1 data fee never broadcasts on Base 8453", () => {
   const L1_FEE = 2_000_000_000_000_000n;
   const baseRoute = flashRoute({ chainId: 8453, profitToken: BASE_WETH, minProfit: "1000", flash: { kind: "BALANCER", provider: A(0xba), loanToken: BASE_WETH, amount: "FROM_PLAN" }, steps: flatSteps(BASE_WETH) });
@@ -280,7 +287,7 @@ describe("P0-1: a live V3 probe at or below the L1 data fee never broadcasts on 
   };
   async function runBase(actual) {
     const dir = tempDir();
-    const mock = createMockEvm({ chainId: 8453, executor: EXECUTOR, baseFeeWei: GWEI / 100n, onCall: flashExecutor(actual) });
+    const mock = createMockEvm({ chainId: 8453, executor: EXECUTOR, baseFeeWei: GWEI / 100n, onCall: flashExecutor(actual), l1FeeUpperBoundWei: L1_FEE });
     try {
       const keyFile = writeKeyFile(dir);
       const env = {
@@ -312,15 +319,16 @@ describe("P0-1: a live V3 probe at or below the L1 data fee never broadcasts on 
     assert.equal(out.results[0].outcome, "UNPROFITABLE");
     assert.match(out.results[0].reason, /^NET_BELOW_MIN/);
     assert.equal(mock.state.sequencerLog.length, 0);
+    assert.ok(mock.state.l1FeeLog.length >= 1, "refused on the fee the signer read itself");
   });
   it("control: a probe well above the L1 data fee still broadcasts", async () => {
     const { out, mock } = await runBase(50_000_000_000_000_000n);
     assert.equal(out.broadcast, 1, JSON.stringify(out.results, (_, v) => (typeof v === "bigint" ? String(v) : v)));
     assert.equal(mock.state.sequencerLog.length, 1);
   });
-  it("applyOracleRebaseProfitCaps never raises a lower figure and wraps only fee-bearing V3 plans", () => {
+  it("applyOracleRebaseProfitCaps never raises a lower figure and never nets the V3 conversion of an L1 fee", () => {
     // each built plan carries its OWN cap (from the gate entry it was built from); nothing is looked up by id
-    const cap = { capWei: 10n ** 16n, l1DataFeeWei: 100n };
+    const cap = { capWei: 10n ** 16n, l1DataFeeWei: 100n }; // a stray fee field is ignored (W70: the signer charges it)
     const [a, b, c, d] = applyOracleRebaseProfitCaps([
       { id: "rebase_arb:r1", expectedProfitWei: 10n ** 18n, v3: { profitToWei: (r) => r }, profitCap: cap },
       { id: "rebase_arb:r1b", expectedProfitWei: 5n, profitCap: cap },
@@ -328,8 +336,8 @@ describe("P0-1: a live V3 probe at or below the L1 data fee never broadcasts on 
       { id: "rebase_arb:r2", expectedProfitWei: 10n ** 18n, profitCap: { capWei: 10n ** 16n, l1DataFeeWei: 0n } },
     ]);
     assert.equal(a.expectedProfitWei, 10n ** 16n);
-    assert.equal(a.v3.profitToWei(150n), 50n);
-    assert.equal(a.v3.profitToWei(100n), 0n);
+    assert.equal(a.v3.profitToWei(150n), 150n);
+    assert.equal(a.v3.profitToWei(100n), 100n);
     assert.equal(b.expectedProfitWei, 5n);
     assert.equal(c.expectedProfitWei, 7n);
     assert.equal(d.expectedProfitWei, 10n ** 16n);
@@ -351,26 +359,29 @@ describe("W68 runCycle evidence wiring", () => {
     statusFields: () => ({}),
   });
 
-  it("disarmed + no evidence: no gate; armed with no / empty evidence vetoes every oracle-lag plan and every L2 plan", async () => {
+  it("disarmed + no evidence: no gate; armed with no / empty evidence vetoes every oracle-lag plan, not L2 plans", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "w68-oracle-"));
     try {
       const d0 = await runCycle(ctx(dir));
       assert.equal("oracleEvidenceGate" in d0, false, "a disarmed cycle with no evidence source is unchanged");
-      const L1_ONLY = ["pendle-eth-weeth-parity-mint-02", "rebase-eth-wsteth-daily-01", "rebase-hyperevm-khype-03"];
+      // W70: L2 plans are no longer vetoed for a missing L1-fee record: the signer reads and charges the fee itself
+      const NON_LAG = ["pendle-arb-pt-matured-redeem-04", "pendle-arb-susde-parity-buy-01", "pendle-eth-weeth-parity-mint-02", "rebase-base-susds-drip-02", "rebase-eth-wsteth-daily-01", "rebase-hyperevm-khype-03"];
 
       // W69: an armed session with NO evidence source (the CLI wires none) still runs the gate, on empty evidence
       const base = {};
       const d1 = await runCycle(ctx(dir, { live: mkLive(base) }));
       const sent = (sinkArgs) => sinkArgs.accepted.map((e) => e.plan.opportunityId).sort();
-      assert.deepEqual(sent(base.args), L1_ONLY, "no evidence source never lets an L2 plan reach the signer");
+      assert.deepEqual(sent(base.args), NON_LAG, "no evidence source still vetoes every oracle-lag plan");
       const by = Object.fromEntries(d1.oracleEvidenceGate.evaluations.map((e) => [e.opportunityId, e.reason ?? e.status]));
-      assert.equal(by["rebase-base-susds-drip-02"], "L2_L1_DATA_FEE_UNACCOUNTED");
-      assert.equal(by["pendle-arb-susde-parity-buy-01"], "L2_L1_DATA_FEE_UNACCOUNTED");
+      assert.equal(by["rebase-base-susds-drip-02"], "PASSED");
+      assert.equal(by["pendle-arb-susde-parity-buy-01"], "PASSED");
+      assert.deepEqual(base.args.accepted.map((e) => [e.plan.opportunityId, e.chainId]).filter(([id]) => /-(base|arb)-/.test(id)).sort(),
+        [["pendle-arb-pt-matured-redeem-04", 42161], ["pendle-arb-susde-parity-buy-01", 42161], ["rebase-base-susds-drip-02", 8453]], "each on its own verified chain");
       assert.ok(d1.nextgenPendlePythGate.acceptedCount >= 6, "the sample latency gate still accepts oracle-lag, L1 and L2 plans");
 
       const sink = {};
       const doc = await runCycle(ctx(dir, { live: mkLive(sink), oracleEvidence: async () => ({ byOpportunity: {} }) }));
-      assert.deepEqual(sent(sink.args), L1_ONLY, "only evidence-free L1 (ethereum / hyperevm) non-oracle-lag plans survive");
+      assert.deepEqual(sent(sink.args), NON_LAG, "only non-oracle-lag plans survive empty evidence");
       assert.equal(doc.oracleEvidenceGate.schema, ORACLE_EVIDENCE_WIRING_SCHEMA);
       const disk = JSON.parse(fs.readFileSync(path.join(dir, "keeper_status.json"), "utf8"));
       assert.equal(disk.oracleEvidenceGate.passedCount + disk.oracleEvidenceGate.vetoedCount, doc.oracleEvidenceGate.evaluations.length);
