@@ -17,6 +17,8 @@ export const DEFAULT_LIVE_TIP_FLOOR_TIMEOUT_MS = 2_500;
 /** A published floor above 1 SOL is treated as malformed (it is never a floor anyone should anchor on). */
 export const MAX_SANE_LIVE_TIP_FLOOR_LAMPORTS = 1_000_000_000n;
 const MAX_BODY_CHARS = 65_536;
+/** Byte bound on the HTTP body while it streams (the read is cancelled past it, never buffered whole). */
+export const MAX_TIP_FLOOR_BODY_BYTES = 65_536;
 const FIELDS = Object.freeze([
   ["tipFloorP50Lamports", "landed_tips_50th_percentile"],
   ["tipFloorP75Lamports", "landed_tips_75th_percentile"],
@@ -77,6 +79,37 @@ function readOnlyEndpoint(endpoint) {
   return url.href;
 }
 
+/**
+ * Reads a fetch Response body as UTF-8 text, cancelling the stream once it passes `maxBytes` (a hostile or broken endpoint
+ * cannot make the feed buffer an unbounded body). Falls back to `text()` + a byte check when there is no readable stream.
+ */
+export async function readBoundedBodyText(res, maxBytes = MAX_TIP_FLOOR_BODY_BYTES) {
+  const reader = res?.body && typeof res.body.getReader === "function" ? res.body.getReader() : null;
+  if (!reader) {
+    const text = await res.text();
+    if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > maxBytes) throw new RangeError("tip floor body too large");
+    return text;
+  }
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let total = 0;
+  let out = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      try {
+        await reader.cancel();
+      } catch {
+        // already closed / errored: nothing more to release
+      }
+      throw new RangeError("tip floor body too large");
+    }
+    out += decoder.decode(value, { stream: true });
+  }
+  return out + decoder.decode();
+}
+
 function positiveInt(value, label) {
   if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(`${label} must be a positive integer`);
   return value;
@@ -105,6 +138,7 @@ export function createLiveTipFloorFeed({
   let fetchedAtMono = null;
   let lastError = null;
   let inFlight = null;
+  let inFlightAbort = null;
   let timer = null;
   const stats = { reads: 0, failures: 0 };
 
@@ -113,10 +147,14 @@ export function createLiveTipFloorFeed({
     if (inFlight) return inFlight;
     inFlight = (async () => {
       let stage = "LIVE_READ_FAILED";
+      const controller = new AbortController();
+      inFlightAbort = controller;
       try {
-        const res = await fetchImpl(url, { method: "GET", redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
+        // stop() aborts an in-flight read; the timeout bounds a hung one.
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]);
+        const res = await fetchImpl(url, { method: "GET", redirect: "error", signal });
         if (!res || res.ok !== true) throw new Error("tip floor HTTP failure");
-        const text = await res.text();
+        const text = await readBoundedBodyText(res);
         stage = "LIVE_READ_MALFORMED";
         const parsed = parseJitoTipFloorBody(text);
         floors = parsed;
@@ -128,6 +166,7 @@ export function createLiveTipFloorFeed({
         stats.failures += 1;
       } finally {
         inFlight = null;
+        if (inFlightAbort === controller) inFlightAbort = null;
       }
     })();
     return inFlight;
@@ -168,6 +207,7 @@ export function createLiveTipFloorFeed({
     stop() {
       if (timer !== null) clearIntervalFn(timer);
       timer = null;
+      if (inFlightAbort) inFlightAbort.abort();
     },
   };
 }

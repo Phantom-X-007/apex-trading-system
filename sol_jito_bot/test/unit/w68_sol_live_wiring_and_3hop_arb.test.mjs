@@ -363,7 +363,8 @@ test("dynamic tip: thin arbs keep their net share, fat arbs outbid P75 / P95, in
       });
       assert.equal(ex.tipLamports, ref.tipLamports, label);
       assert.equal(ex.tipTier, ref.tier, label);
-      if (label === "thin") assert.ok(ref.effectiveShareBps <= 5_000n, "thin arbs retain >= half their surplus");
+      // PR #748 P1-3: the tier floor may lift a thin bid past the 50% target, never past maxTipShareBps (75%) of the surplus.
+      if (label === "thin") assert.ok(ref.effectiveShareBps <= 7_500n, "thin arbs retain >= a quarter of their surplus");
       if (label === "fat" && maxTipLamports === null) assert.ok(ex.tipLamports >= 250_000n, "a fat arb outbids the P95 rival floor");
     }
   }

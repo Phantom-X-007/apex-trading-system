@@ -213,10 +213,11 @@ test("caps: a live floor far above the caps is still capped by SOL_JITO_MAX_TIP_
   const capped = calibrateFlashArbTipLamports({ grossProfitBeforeTipLamports: 1_000_000_000n, minNetProfitLamports: minNet, maxTipLamports: 2_000_000n, ...floors });
   assert.equal(capped.ok, true);
   assert.equal(capped.tipLamports, 2_000_000n);
-  // Share-of-profit cap (50% of the surplus), far below the 0.9 SOL floor.
+  // Max-share cap (PR #748 P1-3: the 0.95 SOL floor lifts the bid past the 50% target share, to 75% of the surplus at most).
   const share = calibrateFlashArbTipLamports({ grossProfitBeforeTipLamports: 2_000_000n, minNetProfitLamports: minNet, ...floors });
   assert.equal(share.ok, true);
-  assert.equal(share.tipLamports, 975_000n);
+  assert.equal(share.tipLamports, 1_462_500n);
+  assert.equal(share.belowFloor, true);
   assert.ok(share.netProfitAfterTipLamports >= minNet);
   // 5 SOL hard cap on a whale edge.
   const whale = calibrateFlashArbTipLamports({ grossProfitBeforeTipLamports: 100_000_000_000n, minNetProfitLamports: minNet, ...floors });

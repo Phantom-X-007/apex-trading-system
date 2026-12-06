@@ -75,6 +75,7 @@ import {
   DEFAULT_MIN_PROFIT_LAMPORTS,
   DEFAULT_SOL_PRICE_USD_MICROS,
   DEFAULT_TARGET_TIP_SHARE_BP,
+  TIP_FLOOR_SOURCES,
   URGENCY_TIERS,
 } from "./jito_tip_engine.mjs";
 import {
@@ -397,8 +398,12 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
   };
 }
 
-/** The background live tip-floor feed for a loop / once run (null in --sample or when SOL_JITO_LIVE_TIP_FLOOR is off). */
-export function buildRunnerTipFloorFeed(cfg, deps = {}, fetchImpl = globalThis.fetch) {
+/**
+ * The background live tip-floor feed for a loop run: null in --once (PR #748: no background cache to warm, so nothing is
+ * built, no timer and no fetch), in --sample, or when SOL_JITO_LIVE_TIP_FLOOR is off.
+ */
+export function buildRunnerTipFloorFeed(cfg, deps = {}, fetchImpl = globalThis.fetch, { once = false } = {}) {
+  if (once) return null;
   if (deps.tipFloorFeed !== undefined) return deps.tipFloorFeed;
   if (cfg.useSample || !cfg.liveTipFloor?.enabled) return null;
   return createLiveTipFloorFeed({ fetchImpl, maxAgeMs: cfg.liveTipFloor.maxAgeMs, refreshMs: cfg.liveTipFloor.refreshMs });
@@ -1733,6 +1738,9 @@ export async function runScanOnce({
   const effectiveJitoConfig = {
     ...cfg.jitoConfig,
     ...(tipFloorRead ? tipFloorRead.floors : {}),
+    // W68 PR #748 P1-2: only a fresh live read is "live"; a live floor above the caps is clamped (bid below_floor), never a
+    // refusal. Fixed / fallback floors keep their refusal semantics.
+    tipFloorSource: tipFloorRead?.status?.source === "live" ? TIP_FLOOR_SOURCES.LIVE : TIP_FLOOR_SOURCES.FIXED,
     currentSlot: rpcHead?.slot ?? null,
     microLamportsPerCu:
       rpcHead && rpcHead.p75MicroLamportsPerCu > 0n
@@ -1937,6 +1945,10 @@ export async function runScanOnce({
       tipFloorP75Lamports: effectiveJitoConfig.tipFloorP75Lamports.toString(),
       tipFloorP95Lamports: effectiveJitoConfig.tipFloorP95Lamports.toString(),
       tipFloorSource: tipFloorRead ? tipFloorRead.status : fixedTipFloorStatus(),
+      // Executable bids this cycle that sit below the live tip floor because a cap clamped them (W68 PR #748 P1-2).
+      tipBelowFloorCount: [...(lendingSummary.results ?? []), ...(lstSummary.results ?? [])].filter(
+        (r) => r?.executable === true && r?.jito?.belowFloor === true,
+      ).length,
       maxTipShareBp: effectiveJitoConfig.maxTipShareBp.toString(),
       minProfitLamports: effectiveJitoConfig.minProfitLamports.toString(),
       microLamportsPerCu: effectiveJitoConfig.microLamportsPerCu.toString(),
@@ -2218,7 +2230,7 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
       log(`[sol_jito_runner] native kernels unavailable (exact JS twins decide): ${errText(err, 160)}\n`);
     }
   }
-  const tipFloorFeed = buildRunnerTipFloorFeed(cfg, deps, fetchImpl);
+  const tipFloorFeed = buildRunnerTipFloorFeed(cfg, deps, fetchImpl, { once: cli.once });
   const scanArgs = {
     env: scannerEnv,
     config: cfg,
@@ -2401,7 +2413,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       return fatal(err, "speed stack");
     }
   }
-  const tipFloorFeed = buildRunnerTipFloorFeed(cfg, deps, deps.fetchImpl ?? globalThis.fetch);
+  const tipFloorFeed = buildRunnerTipFloorFeed(cfg, deps, deps.fetchImpl ?? globalThis.fetch, { once: cli.once });
   const scanArgs = {
     env,
     config: cfg,
