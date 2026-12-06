@@ -117,16 +117,22 @@ describe("runCycle armed end to end", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
-  it("unset STABLE_DEPEG_NATIVE_USD refuses PROFIT_WEI_UNKNOWN, and negative net-after-gas probe ($2 USDC) refuses before signing", async () => {
+  it("unset STABLE_DEPEG_NATIVE_USD refuses the armed start, an unpriced profit token refuses PROFIT_WEI_UNKNOWN, and negative net-after-gas probe ($2 USDC) refuses before signing", async () => {
     const dir = tempDir();
     try {
       const keyFile = writeKeyFile(dir);
       const samplePlan = { opportunityId: "eth-usds-usdc-sky-litepsm", routeKind: "PSM_DEX_ARB", grossProfitUsdMicro: 50_000_000n, netProfitUsdMicro: 38_000_000n };
 
-      // (a) unset STABLE_DEPEG_NATIVE_USD on non-native USDC -> PROFIT_WEI_UNKNOWN
+      // (a) unset STABLE_DEPEG_NATIVE_USD: the USD net-profit floor cannot be converted -> the armed start is refused
+      //     (review P1-2); with it set, a profit token that has no USD price -> PROFIT_WEI_UNKNOWN
       const mockUnp = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor(30_000_000n) });
-      const envUnp = { ...armedEnv("STABLE_DEPEG", { keyFile, executor: EXECUTOR }), STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ "eth-usds-usdc-sky-litepsm": psmRoute() }) };
-      const cfgUnp = buildConfig({ ...envUnp, STABLE_DEPEG_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "sUnp") });
+      const envNoUsd = { ...armedEnv("STABLE_DEPEG", { keyFile, executor: EXECUTOR }), STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ "eth-usds-usdc-sky-litepsm": psmRoute() }) };
+      const cfgUnp = buildConfig({ ...envNoUsd, STABLE_DEPEG_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "sUnp") });
+      await assert.rejects(
+        openDepegLive({ env: envNoUsd, cfg: cfgUnp, armedConfig: S.resolveLiveArming(envNoUsd, depegLiveSpec(envNoUsd)).config, breaker: createCircuitBreaker({ stateDir: cfgUnp.stateDir, ...cfgUnp.breaker, now: () => NOW }), deps: { live: { fetchImpl: mockUnp.fetchImpl, lockDir: path.join(dir, "lNoUsd"), haltFiles: [] } }, now: () => NOW }),
+        { code: "BAD_CONFIG" },
+      );
+      const envUnp = { ...envNoUsd, STABLE_DEPEG_NATIVE_USD: "3000", STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ "eth-usds-usdc-sky-litepsm": { ...psmRoute(), profitTokenPriceUsd: undefined } }) };
       const liveUnp = await openDepegLive({ env: envUnp, cfg: cfgUnp, armedConfig: S.resolveLiveArming(envUnp, depegLiveSpec(envUnp)).config, breaker: createCircuitBreaker({ stateDir: cfgUnp.stateDir, ...cfgUnp.breaker, now: () => NOW }), deps: { live: { fetchImpl: mockUnp.fetchImpl, lockDir: path.join(dir, "lUnp"), haltFiles: [] } }, now: () => NOW });
       const outUnp = await liveUnp.execute({ plans: [samplePlan], acceptedIds: new Set(["eth-usds-usdc-sky-litepsm"]) });
       liveUnp.close();
@@ -136,7 +142,7 @@ describe("runCycle armed end to end", () => {
 
       // (b) $2 USDC live probe ($1.80 minProfit = 0.0006 ETH < ~0.0038 ETH base gas) -> UNPROFITABLE
       const mockNeg = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor(2_000_000n) });
-      const envNeg = { ...envUnp, STABLE_DEPEG_NATIVE_USD: "3000" };
+      const envNeg = { ...envNoUsd, STABLE_DEPEG_NATIVE_USD: "3000" };
       const cfgNeg = buildConfig({ ...envNeg, STABLE_DEPEG_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "sNeg") });
       const liveNeg = await openDepegLive({ env: envNeg, cfg: cfgNeg, armedConfig: S.resolveLiveArming(envNeg, depegLiveSpec(envNeg)).config, breaker: createCircuitBreaker({ stateDir: cfgNeg.stateDir, ...cfgNeg.breaker, now: () => NOW }), deps: { live: { fetchImpl: mockNeg.fetchImpl, lockDir: path.join(dir, "lNeg"), haltFiles: [] } }, now: () => NOW });
       const outNeg = await liveNeg.execute({ plans: [samplePlan], acceptedIds: new Set(["eth-usds-usdc-sky-litepsm"]) });

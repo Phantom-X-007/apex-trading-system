@@ -82,6 +82,8 @@ A JSON array of opportunity specs. With `"onChain": true` every pool, PSM and fe
 - `curve.decimals` / `dex.decimals` are required for a pool without `stored_rates()` (pre-NG): decimals are never assumed, an unreadable rate with no configured decimals fails the read (`RPC_POOL_READ_FAILED`). CLMM `decimals0` / `decimals1` are read once from the chain when omitted.
 - CLMM token order: for `PSM_DEX_ARB` set `dex.stableIsToken0: false` when the protocol stable is the pool's `token1` (USDS or crvUSD against USDC on Ethereum; `token0` is the lower address). For `CURVE_CLMM_ARB`, `tokenA` must be the CLMM pool's `token0` and `curve.idxA` its Curve index: there is no flag for the other order yet.
 - `psm.psmType: "gho_gsm"` needs explicit `tinBps` / `toutBps`. A LitePSM mint cap is not read on chain: `mintCapRemainingUsdMicro` defaults to `0`, which keeps the mint direction off.
+- A failed read that feeds a price or a capacity refuses the pool for that cycle; nothing is defaulted. `psm.gemDecimals` is required whenever the pocket balance (or a GSM) is read, and a failed `balanceOf(pocket)` is `RPC_PSM_READ_FAILED` even when a static `reserveAvailableUsdMicro` is configured. A failed CLMM `fee()` needs a configured `feePips`; a failed Curve `offpeg_fee_multiplier()` needs a configured `offpegFeeMultiplier` (a pre-NG pool without the method sets `"offpegFeeMultiplier": 0`). Otherwise the read is `RPC_POOL_READ_FAILED`.
+- Static (not `onChain`) specs that price a CLMM from `sqrtPriceX96` must carry token decimals: `dex.decimalsStable` / `dex.decimalsGem`, or `dex.decimals0` / `dex.decimals1` (mapped by `stableIsToken0`) for `PSM_DEX_ARB`; `clmm.decimalsA` / `clmm.decimalsB` (or `decimals0` / `decimals1`) for `CURVE_CLMM_ARB`. No decimals is `INVALID_INPUT`.
 
 ### Exit Codes (`--once` / `--sample`)
 
@@ -113,6 +115,24 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   the verified live-state row of every leg, forbidden algorithmic assets on every leg, the scanner's net hurdle). A route
   counts as atomic only if it binds on an armed V3 executor. The redemption-solvency gate stays in force for every other
   plan.
+- **Forbidden algorithmic stables (three layers, W69 review):**
+  1. *Token address, the primary control.* Before a route binds, the profit token, the flash loan token and the
+     `tokenIn` / `tokenOut` of every built step (so an ERC-4626 `vault` / `asset` and a PSM `gem` count) are compared, as
+     lower-case addresses, with `FORBIDDEN_TOKEN_ADDRESSES_BY_CHAIN` in `redemption_par_arb_gate.mjs`. A match skips the
+     plan (`FORBIDDEN_TOKEN_ADDRESS`) whatever the pools file calls the token. The set holds only addresses read from a
+     published source (Wormhole token list, Terra asset list, Axelar asset config, Ampleforth contracts README,
+     CoinGecko token list; cited per entry in the code): UST / USTC / aUST bridged to Ethereum, BNB Chain, Polygon, Fantom,
+     Moonbeam and Avalanche, AMPL / WAMPL, Neutrino USDN, Basis Cash and TITAN. It is a blocklist and so never complete.
+  2. *Optional token allowlist.* `STABLE_DEPEG_TOKEN_ALLOWLIST_JSON={"<chainId>": ["0x...", ...]}`: when set, a route
+     may touch only listed addresses on its chain (`TOKEN_NOT_ALLOWLISTED` otherwise; a chain it does not name allows
+     nothing). Malformed JSON, a bad address or a forbidden token on the list refuses the armed start. It is not required
+     yet: making it mandatory for arming is the open follow-up.
+  3. *Symbol, defence in depth.* Tickers are normalised (Unicode NFKC, zero-width / format characters removed) and a
+     ticker that is not plain ASCII afterwards is refused. A forbidden base name (`UST`, `USTC`, `IRON`, `TITAN`, `USN`,
+     `USDN`, `AMPL`, `ESD`, `BAC`) is refused bare, as a separator-delimited part (`UST.e`, `axl_UST`) or inside one
+     wrapper prefix / suffix (`wUST`, `aUST`, `axlUST`, `USTpo`, `USTv2`, `WAMPL`, `sUSDN`). `USTB` and `TRUST` are not
+     matched. The ticker cannot tell Neutrino `USDN` from Noble / SmarDex `USDN`, or the NEAR `USN` from Noon `USN`: all
+     are refused by symbol.
 - **Revert breaker (W67, KEEPERS-B-8):** Ethereum mainnet relay routes and non-L2 chains keep the strict 3-revert latching
   `HALT`. Reverts on an L2 rollup in sequencer mode use a cost lane: the same rolling USD cap or
   `STABLE_DEPEG_L2_MAX_CONSECUTIVE_REVERTS` (10) trips a paged cooldown (`BREAKER_L2_ALERT` event, `PAGE` line) that clears
@@ -127,12 +147,21 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   transaction hash and written with fsync BEFORE the broadcast, and private submission with `X-Flashbots-Signature`.
   On start and every tick the journal is reconciled by receipt, nonce and lookup. A transaction is never blindly resent.
 - **Live profit floor and L1 data fee:** the signer judges the probed on-chain profit after gas against
-  `STABLE_DEPEG_MIN_NET_PROFIT_USD` on every chain with a native USD price (`STABLE_DEPEG_NATIVE_USD[_<chainId>]`; without
-  one the floor is `STABLE_DEPEG_MIN_NET_PROFIT_WEI_<chainId>`, default 1 wei). On an L2 rollup the L1 data fee is read
+  `STABLE_DEPEG_MIN_NET_PROFIT_USD` (default 2) on every armed chain, converted with `STABLE_DEPEG_NATIVE_USD[_<chainId>]`.
+  A value of `0` is `BAD_CONFIG`, and an armed chain with no native USD price refuses the armed start (exit 2): the floor
+  never falls back to the signer's 1 wei default. A higher `STABLE_DEPEG_MIN_NET_PROFIT_WEI_<chainId>` still wins. On an
+  L2 rollup the L1 data fee is read
   from the OP-Stack `GasPriceOracle` (Optimism, Unichain, World Chain, Base), padded 25 %, taken out of the judged profit
   and counted inside `STABLE_DEPEG_MAX_TX_COST_ETH_<chainId>`. Any other chain outside the L1 list (Ethereum, HyperEVM,
   Avalanche) has no fee reader here, so its plans are skipped with `L2_L1_DATA_FEE_UNACCOUNTED`: today that includes
-  X Layer, Plasma and Arbitrum.
+  X Layer, Plasma and Arbitrum. A plan whose chain id is not a positive safe integer is skipped (`CHAIN_ID_INVALID`),
+  never treated as an L1.
+- **Still open (W69 review):** (1) once the shared signer charges the L1 data fee itself (PR #742), remove this bot's own
+  OP-Stack read so the fee is charged once; until then it would be charged twice (safe, but thin rollup plans are
+  refused). (2) Make the token allowlist mandatory for arming. (3) The L1 data fee is priced on the pre-probe calldata, a
+  few bytes smaller than what is signed (inside the 25 % headroom). (4) `computeD` division order (the live simulation
+  refuses an overstated plan). (5) Forbidden addresses not yet verified from a published source: IRON (Polygon), ESD,
+  NEAR / Aurora USN. (6) Scan reads are not pinned to one block (the live `eth_call` is).
 - **One signer per key:** `state/paper/.signer_lock_<chainId>_<address>.lock`, the same lock mev_bot/v3 uses.
 - **Supervisor telemetry:** `keeper_status.json` carries `gas_balance_base_units` (exact wei) and `gasObservedAtMs` only while
   the operator balance reading is under 30 s old. A missing or stale reading omits both, so the fleet supervisor fails closed.

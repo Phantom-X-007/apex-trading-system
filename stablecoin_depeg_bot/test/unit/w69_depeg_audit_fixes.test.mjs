@@ -64,7 +64,7 @@ function chainCalls({ actual, l1Fee, seen }) {
 }
 
 /** One armed cycle exactly as depeg_runner main() runs it by default: no flashloan sizing source. */
-async function runLiveNoSizing({ chainId = 8453, actual, l1Fee, extra = {}, estimateGas = 250_000n }) {
+async function runLiveNoSizing({ chainId = 8453, actual, l1Fee, extra = {}, estimateGas = 250_000n, nativeUsd = "3000" }) {
   const dir = tempDir();
   const seen = { oracle: [] };
   const mock = createMockEvm({ chainId, executor: EXECUTOR, baseFeeWei: GWEI / 100n, estimateGas, onCall: chainCalls({ actual, l1Fee, seen }) });
@@ -73,7 +73,8 @@ async function runLiveNoSizing({ chainId = 8453, actual, l1Fee, extra = {}, esti
     const env = {
       ...armedEnv("STABLE_DEPEG", {
         keyFile, chainId, executor: EXECUTOR,
-        extra: { [`STABLE_DEPEG_SUBMIT_MODE_${chainId}`]: "sequencer", [`STABLE_DEPEG_SEQUENCER_URLS_${chainId}`]: SEQUENCER_URL, ...extra },
+        // every armed chain needs a native USD price: the USD net-profit floor is converted with it (review P1-2)
+        extra: { [`STABLE_DEPEG_SUBMIT_MODE_${chainId}`]: "sequencer", [`STABLE_DEPEG_SEQUENCER_URLS_${chainId}`]: SEQUENCER_URL, ...(nativeUsd === null ? {} : { STABLE_DEPEG_NATIVE_USD: nativeUsd }), ...extra },
       }),
       STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ "l2-x": flashRoute(chainId) }),
     };
@@ -207,7 +208,7 @@ describe("W69: an armed L2 plan carries its L1 data fee without any sizing sourc
 
 describe("W69: STABLE_DEPEG_MIN_NET_PROFIT_USD is the live net-profit floor, not only the scan hurdle", () => {
   // Ethereum, relays mode, base fee 0.01 gwei: the 300k-gas call costs about 0.000004 ETH. $2 at $3,000 / ETH = 0.000667 ETH.
-  const run = (actual, extra) => runLiveNoSizing({ chainId: 1, actual, l1Fee: null, extra: { STABLE_DEPEG_SUBMIT_MODE_1: "relays", ...extra } });
+  const run = (actual, extra, nativeUsd = null) => runLiveNoSizing({ chainId: 1, actual, l1Fee: null, nativeUsd, extra: { STABLE_DEPEG_SUBMIT_MODE_1: "relays", ...extra } });
 
   it("a probed profit worth $1.35 net is refused under the default $2 floor (was: sent, the signer floor is 1 wei)", async () => {
     const { out, mock } = await run(500_000_000_000_000n, { STABLE_DEPEG_NATIVE_USD: "3000" });
@@ -216,11 +217,10 @@ describe("W69: STABLE_DEPEG_MIN_NET_PROFIT_USD is the live net-profit floor, not
     assert.match(out.results[0].reason, /^NET_BELOW_MIN/);
   });
 
-  it("control: $13 net clears the floor; with no native USD price the signer's own floor is unchanged", async () => {
+  it("control: $13 net clears the floor; with no native USD price the armed start is refused (was: sent at the 1 wei floor)", async () => {
     const rich = await run(5_000_000_000_000_000n, { STABLE_DEPEG_NATIVE_USD: "3000" });
     assert.equal(rich.out.broadcast, 1, JSON.stringify(rich.out.results, (_, v) => (typeof v === "bigint" ? String(v) : v)));
-    const unpriced = await run(500_000_000_000_000n, {});
-    assert.equal(unpriced.out.broadcast, 1);
+    await assert.rejects(run(500_000_000_000_000n, {}), { code: "BAD_CONFIG" });
   });
 
   it("a higher STABLE_DEPEG_MIN_NET_PROFIT_WEI_<chain> wins; a lower one never weakens the USD floor", async () => {

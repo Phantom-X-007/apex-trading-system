@@ -65,10 +65,11 @@ import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const DEPEG_SOAK_METRICS = new SoakMetrics();
-import { buildDepegLivePlans, depegLiveSpec, isBindableAtomicDepegRoute, loadDepegRoutes } from "./depeg_live_plans.mjs";
+import { buildDepegLivePlans, depegLiveSpec, isBindableAtomicDepegRoute, loadDepegRoutes, loadDepegTokenAllowlist } from "./depeg_live_plans.mjs";
 import {
   SCHEMA as DEPEG_OPTIMIZER_SCHEMA,
   computeDepegGasAccounting,
+  isKnownL1Chain,
   isL2RollupChain,
   sizeDepegFlashloan,
 } from "./depeg_flashloan_optimizer.mjs";
@@ -333,6 +334,18 @@ function parseBigEnv(name, val, def, { min = 0n, max = 10_000n } = {}) {
   return b;
 }
 
+/**
+ * STABLE_DEPEG_MIN_NET_PROFIT_USD in USD micro: unset / empty -> $2. "0" / "0.00" is refused (BAD_CONFIG), like
+ * STABLE_DEPEG_MIN_NET_PROFIT_WEI_<id> refuses <= 0: a zero USD floor converted to no wei floor at all, which left the
+ * live signer at its 1 wei default.
+ */
+function parseMinNetProfitUsdMicro(raw) {
+  if (raw === undefined || raw === null || raw === "") return 2n * USD_MICRO;
+  const v = parseDecimalToScaled("STABLE_DEPEG_MIN_NET_PROFIT_USD", raw, 6);
+  if (v <= 0n) throw new SafetyError("BAD_CONFIG", "STABLE_DEPEG_MIN_NET_PROFIT_USD must be greater than 0");
+  return v;
+}
+
 export function buildConfig(env = process.env, args = {}) {
   const stateDir = args.stateDir
     ? path.resolve(args.stateDir)
@@ -403,9 +416,7 @@ export function buildConfig(env = process.env, args = {}) {
     poolsFile,
     opportunities,
     scanner: {
-      minNetProfitUsdMicro: env.STABLE_DEPEG_MIN_NET_PROFIT_USD
-        ? parseDecimalToScaled("STABLE_DEPEG_MIN_NET_PROFIT_USD", env.STABLE_DEPEG_MIN_NET_PROFIT_USD, 6)
-        : 2n * USD_MICRO,
+      minNetProfitUsdMicro: parseMinNetProfitUsdMicro(env.STABLE_DEPEG_MIN_NET_PROFIT_USD),
       minNetMarginBps: parseBigEnv("STABLE_DEPEG_MIN_NET_MARGIN_BPS", env.STABLE_DEPEG_MIN_NET_MARGIN_BPS, 0n, {
         min: 0n,
         max: 10_000n,
@@ -852,7 +863,7 @@ export function applyDepegFlashloanSizing({ plans = [], acceptedIds = new Set(),
         evaluations.push({ opportunityId: id, chainId: null, status: "VETOED", reason: "PLAN_CHAIN_UNKNOWN" });
         continue;
       }
-      if (isL2RollupChain(planChainId)) {
+      if (!isKnownL1Chain(planChainId)) {
         evaluations.push({ opportunityId: id, chainId: planChainId, status: "VETOED", reason: "L2_L1_DATA_FEE_UNACCOUNTED" });
         continue;
       }
@@ -1019,8 +1030,9 @@ export async function readOpStackL1DataFeeWei(bp, chainCfg, ethCall) {
 }
 
 /**
- * KEEPERS-B-11 on the armed path. The signer judges L2 execution gas only, so every built plan on an L2 rollup
- * (isL2RollupChain: any chain outside KNOWN_L1_CHAIN_IDS) gets its L1 data fee here, with or without a sizing source:
+ * KEEPERS-B-11 on the armed path. The signer judges L2 execution gas only, so every built plan that is not on a
+ * validated KNOWN_L1_CHAIN_IDS chain gets its L1 data fee here, with or without a sizing source (a plan whose chain id
+ * is not a positive safe integer is skipped CHAIN_ID_INVALID):
  *   - fee: the sizing hint's (applyDepegSizingHints already deducted it), else `readL1Fee` (the live oracle). No fee, a
  *     failed read or a chain that is not armed skips the plan (L2_L1_DATA_FEE_UNACCOUNTED): never sent unpriced;
  *   - net profit: the probed profit is judged net of the fee (deductL1FeeFromV3; expectedProfitWei reduced alike);
@@ -1030,8 +1042,14 @@ export async function accountDepegL1DataFees(builtPlans, { chains, hints = null,
   const plans = [];
   const skipped = [];
   for (const bp of Array.isArray(builtPlans) ? builtPlans : []) {
-    if (!isL2RollupChain(bp?.chainId)) {
+    // P2-1: only a validated chain id on the no-data-fee list passes unpriced. "8453", 8453n, undefined, 0 and -1 are
+    // not L1 chains: a malformed id is refused, never treated as an L1.
+    if (isKnownL1Chain(bp?.chainId)) {
       plans.push(bp);
+      continue;
+    }
+    if (!isL2RollupChain(bp?.chainId)) {
+      skipped.push({ id: bp?.id ?? null, reason: "CHAIN_ID_INVALID: plan chain id is not a positive safe integer" });
       continue;
     }
     const cfg = chains?.get?.(bp.chainId);
@@ -1578,12 +1596,20 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
   const nativeUsdMicro = nativeUsdMicroFromEnv(env, "STABLE_DEPEG", null);
   const nativeUsdByChain = new Map([...armedConfig.chains.keys()].map((cid) => [cid, nativeUsdMicroForChain(env, "STABLE_DEPEG", cid, null)]));
   const nativeUsdFor = (cid) => (nativeUsdByChain.has(cid) ? nativeUsdByChain.get(cid) : nativeUsdMicro);
+  const tokenAllowlist = loadDepegTokenAllowlist(env);
   // The scan hurdle STABLE_DEPEG_MIN_NET_PROFIT_USD is judged on scanner estimates. The signer judges the live probed
-  // profit after gas against minNetProfitWei, which defaults to 1 wei: lift it to the same USD floor on every chain with
-  // a native USD price (a higher STABLE_DEPEG_MIN_NET_PROFIT_WEI_<chainId> still wins; it is never lowered).
+  // profit after gas against minNetProfitWei, which defaults to 1 wei: lift it to the same USD floor on every armed chain
+  // (a higher STABLE_DEPEG_MIN_NET_PROFIT_WEI_<chainId> still wins; it is never lowered). P1-2: a floor that is not
+  // positive, or a chain with no native USD price to convert it with, refuses the armed start instead of leaving that
+  // chain at 1 wei.
+  const usdFloorMicro = cfg.scanner?.minNetProfitUsdMicro;
+  if (typeof usdFloorMicro !== "bigint" || usdFloorMicro <= 0n) throw new SafetyError("BAD_CONFIG", "STABLE_DEPEG_MIN_NET_PROFIT_USD must be greater than 0");
   for (const c of armedConfig.chains.values()) {
-    const usdFloorWei = usdMicroToWei(cfg.scanner?.minNetProfitUsdMicro, nativeUsdFor(c.chainId));
-    if (usdFloorWei !== null && (typeof c.minNetProfitWei !== "bigint" || usdFloorWei > c.minNetProfitWei)) c.minNetProfitWei = usdFloorWei;
+    const usdFloorWei = usdMicroToWei(usdFloorMicro, nativeUsdFor(c.chainId));
+    if (typeof usdFloorWei !== "bigint" || usdFloorWei <= 0n) {
+      throw new SafetyError("BAD_CONFIG", `chain ${c.chainId}: STABLE_DEPEG_MIN_NET_PROFIT_USD cannot be converted to wei; set STABLE_DEPEG_NATIVE_USD or STABLE_DEPEG_NATIVE_USD_${c.chainId}`);
+    }
+    if (typeof c.minNetProfitWei !== "bigint" || usdFloorWei > c.minNetProfitWei) c.minNetProfitWei = usdFloorWei;
   }
   const bridge = signerBreakerBridge({ breaker, armedConfig, nativeUsdFor });
   const eventsFile = path.join(cfg.stateDir, "events.jsonl");
@@ -1606,7 +1632,7 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
   });
   const executorByChain = new Map([...armedConfig.chains.values()].filter((c) => c.executorV3).map((c) => [c.chainId, c.executorV3]));
   // P2-2: only routes that bind on an armed executor count as atomic (routes are fixed for the process lifetime).
-  const atomicRouteIds = new Set([...routes].filter(([, r]) => isBindableAtomicDepegRoute(r, { executorByChain, nativeUsdMicro: nativeUsdFor })).map(([k]) => k));
+  const atomicRouteIds = new Set([...routes].filter(([, r]) => isBindableAtomicDepegRoute(r, { executorByChain, nativeUsdMicro: nativeUsdFor, tokenAllowlist })).map(([k]) => k));
   return {
     signerAddress: session.signerAddress,
     chains: session.chains,
@@ -1619,7 +1645,7 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
         ? reconcileDepegSizingWithRoutes(plans, chainChecked.acceptedIds, flashSizing, routes)
         : { acceptedIds: chainChecked.acceptedIds, skipped: [] };
       const sizedPlans = flashSizing ? applyDepegSizedBorrow(plans, flashSizing, routes) : plans;
-      const built = buildDepegLivePlans({ plans: sizedPlans, acceptedIds: rec.acceptedIds, routes, executorByChain, nativeUsdMicro: nativeUsdFor });
+      const built = buildDepegLivePlans({ plans: sizedPlans, acceptedIds: rec.acceptedIds, routes, executorByChain, nativeUsdMicro: nativeUsdFor, tokenAllowlist });
       const priced = await accountDepegL1DataFees(flashSizing ? applyDepegSizingHints(built.plans, flashSizing) : built.plans, {
         chains: armedConfig.chains,
         hints: flashSizing,

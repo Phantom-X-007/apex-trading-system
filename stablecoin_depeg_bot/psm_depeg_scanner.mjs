@@ -704,6 +704,12 @@ export const SUPPORTED_CHAINS = Object.freeze({
  * Exact BigInt UniV3/V4 spot price (token0 priced in token1, scaled to 1e18 WAD) from sqrtPriceX96.
  * price0In1Wad = (sqrtPriceX96^2 * 10^(18 + dec0 - dec1)) / 2^192
  */
+/** Token decimals that feed a price or a capacity: a missing value is refused, never defaulted. */
+function reqDecimals(name, value) {
+  if (value === undefined || value === null) throw new SafetyError("INVALID_INPUT", `${name} is required (token decimals are never assumed)`);
+  return reqInt(name, typeof value === "bigint" ? Number(value) : value, { min: 0, max: 36 });
+}
+
 export function clmmSpotPriceFromSqrtX96(sqrtPriceX96, decimals0 = 6, decimals1 = 6) {
   reqPos("sqrtPriceX96", sqrtPriceX96, (1n << 160n) - 1n);
   reqInt("decimals0", decimals0, { min: 0, max: 36 });
@@ -912,8 +918,8 @@ export function evaluateCurveClmmArb(opp, cfg = {}, nowMs = null) {
   const clmmPriceAInBWad = clmm.sqrtPriceX96 != null
     ? clmmSpotPriceFromSqrtX96(
         toBigField("clmm.sqrtPriceX96", clmm.sqrtPriceX96),
-        clmm.decimalsA ?? 6,
-        clmm.decimalsB ?? 6,
+        reqDecimals("clmm.decimalsA", clmm.decimalsA ?? clmm.decimals0),
+        reqDecimals("clmm.decimalsB", clmm.decimalsB ?? clmm.decimals1),
       )
     : reqPos("clmm.priceAInBWad", toBigField("clmm.priceAInBWad", clmm.priceAInBWad));
   const activeLiquidityWad = reqPos("clmm.activeLiquidityWad", toBigField("clmm.activeLiquidityWad", clmm.activeLiquidityWad));
@@ -1200,9 +1206,11 @@ export function evaluatePsmDexArb(opp, cfg = {}, nowMs = null) {
       // sqrtPriceX96 prices token0 in token1. When the stable is token1 (stableIsToken0 === false: USDS / crvUSD against
       // USDC on Ethereum) the pool price is gem-in-stable and is inverted; the single-band swap math below is symmetric
       // under that relabeling. Passing swapped decimals instead read a 38 bp discount as a 1e42 price (false broken peg).
+      // P2-3: decimals come from decimalsStable / decimalsGem or, as the on-chain hydration maps them, from decimals0 /
+      // decimals1 by stableIsToken0. Neither form supplied is refused: an assumed 18 / 6 misprices every other pair.
       const stableIsToken0 = dex.stableIsToken0 !== false;
-      const decStable = dex.decimalsStable ?? 18;
-      const decGem = dex.decimalsGem ?? 6;
+      const decStable = reqDecimals("dex.decimalsStable", dex.decimalsStable ?? (stableIsToken0 ? dex.decimals0 : dex.decimals1));
+      const decGem = reqDecimals("dex.decimalsGem", dex.decimalsGem ?? (stableIsToken0 ? dex.decimals1 : dex.decimals0));
       const price0In1Wad = clmmSpotPriceFromSqrtX96(toBigField("dex.sqrtPriceX96", dex.sqrtPriceX96), stableIsToken0 ? decStable : decGem, stableIsToken0 ? decGem : decStable);
       dexStablePriceInGemWad = stableIsToken0 ? price0In1Wad : (WAD * WAD) / reqPos("dex.price0In1Wad", price0In1Wad);
     } else {
@@ -1514,7 +1522,15 @@ export async function fetchCurvePoolOnChain(rpc, poolCfg) {
   }
   const amp = res[0].value[0];
   const fee1e10 = res[1].value[0];
-  const offpegFeeMultiplier = res[2].ok ? res[2].value[0] : 0n;
+  // A failed offpeg_fee_multiplier() read is not 0 (that understates the off-peg fee of an NG pool): a pre-NG pool
+  // without the method must say so in config (offpegFeeMultiplier: 0).
+  if (!res[2].ok && (poolCfg.offpegFeeMultiplier === undefined || poolCfg.offpegFeeMultiplier === null)) {
+    throw new SafetyError("RPC_POOL_READ_FAILED", `Curve offpeg_fee_multiplier() unreadable for ${addr} and offpegFeeMultiplier is not configured (fail closed)`);
+  }
+  const cfgOffpeg = poolCfg.offpegFeeMultiplier;
+  const offpegFeeMultiplier = res[2].ok
+    ? res[2].value[0]
+    : reqBig("curve.offpegFeeMultiplier", typeof cfgOffpeg === "number" ? BigInt(reqInt("curve.offpegFeeMultiplier", cfgOffpeg)) : toBigField("curve.offpegFeeMultiplier", cfgOffpeg), { min: 0n });
   const rawBalances = res[3].value[0];
   const storedRates = res[4].ok ? res[4].value[0] : null;
   const xp = rawBalances.map((b, k) => {
@@ -1566,7 +1582,11 @@ export async function fetchClmmPoolOnChain(rpc, poolCfg) {
   }
   const sqrtPriceX96 = res[0].value[0];
   const rawLiquidity = res[1].value[0];
-  const feePips = res[2].ok ? res[2].value[0] : BigInt(poolCfg.feePips ?? 100);
+  // A failed fee() read is not 1 bp: only an explicitly configured feePips stands in for it.
+  if (!res[2].ok && (poolCfg.feePips === undefined || poolCfg.feePips === null)) {
+    throw new SafetyError("RPC_POOL_READ_FAILED", `CLMM fee() unreadable for ${addr} and feePips is not configured (fail closed)`);
+  }
+  const feePips = res[2].ok ? res[2].value[0] : BigInt(poolCfg.feePips);
   // Wave 58: never assume 6/6 decimals (USDS / DAI / GHO / USDe are 18-decimal stables). Use explicit config or
   // read token0()/token1().decimals() on chain; unreadable decimals fail closed.
   let dec0 = poolCfg.decimals0 ?? null;
@@ -1616,7 +1636,7 @@ export async function fetchPsmOnChain(rpc, psmCfg) {
       { target: addr, fn: FN_GSM_IS_SEIZED },
     ]);
     if (!res[0].ok || !res[1].ok) throw new SafetyError("RPC_PSM_READ_FAILED", `GHO GSM read failed for ${addr}`);
-    const dec = psmCfg.gemDecimals ?? 6;
+    const dec = reqDecimals("psm.gemDecimals", psmCfg.gemDecimals);
     const cap = scaleTokenAmount(res[0].value[0], dec, 6);
     const availMint = scaleTokenAmount(res[1].value[0], dec, 6);
     const usedExposure = cap > availMint ? cap - availMint : 0n;
@@ -1650,9 +1670,12 @@ export async function fetchPsmOnChain(rpc, psmCfg) {
   // Wave 58: fail CLOSED on unreadable tin/tout (never 0 bp) and honour the LitePSM HALTED sentinel.
   const tin = psmFeeWadToBps(res[0], "tin");
   const tout = psmFeeWadToBps(res[1], "tout");
-  const dec = psmCfg.gemDecimals ?? 6;
-  const reserveUsdMicro = res[2]?.ok
-    ? scaleTokenAmount(res[2].value[0], dec, 6)
+  // The pocket balance is the redeem capacity. When it is read on chain a failed read refuses the pool (never the
+  // static configured reserve, never 0) and the gem decimals must be configured (never an assumed 6).
+  const readsPocket = items.length === 3;
+  if (readsPocket && !res[2]?.ok) throw new SafetyError("RPC_PSM_READ_FAILED", `PSM pocket balanceOf read failed for ${addr}`);
+  const reserveUsdMicro = readsPocket
+    ? scaleTokenAmount(res[2].value[0], reqDecimals("psm.gemDecimals", psmCfg.gemDecimals), 6)
     : toBigField("psm.reserveAvailableUsdMicro", psmCfg.reserveAvailableUsdMicro, 0n);
   return {
     protocol: psmCfg.protocol ?? "SKY_LITE_PSM",
