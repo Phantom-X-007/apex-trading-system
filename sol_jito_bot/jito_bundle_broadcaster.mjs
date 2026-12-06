@@ -50,10 +50,14 @@ import {
   errText,
   findBlockedProtocolPath,
   isBlockedProtocol,
+  isDriftStakedSol,
   redactUrl,
 } from "./sol_rpc_safety.mjs";
 import {
   JITO_TIP_ACCOUNTS,
+  METEORA_DLMM_PROGRAM_ID,
+  ORCA_WHIRLPOOL_PROGRAM_ID,
+  RAYDIUM_CLMM_PROGRAM_ID,
   SPL_TOKEN_2022_PROGRAM_ID,
   SPL_TOKEN_PROGRAM_ID,
   SolanaSignerError,
@@ -1005,11 +1009,28 @@ export function driftStakedSolAccountsOf(payer) {
  * Where a built plan touches Drift or Drift's staked SOL, or null when it is clean. Runs on the composed instructions
  * before they are signed, so it sees what the string checks on program ids and account keys cannot:
  *   - the dSOL mint (or the Drift program id) as raw bytes inside instruction data;
- *   - either key in any program id, account, lookup table key / entry or label (same rule as `isBlockedProtocol`);
+ *   - either key in any program id, instruction account or label (same rule as `isBlockedProtocol`);
  *   - the payer's own dSOL token account, which a swap into dSOL writes without ever naming the mint.
+ *
+ * Lookup tables. A transaction can only load a table entry whose index it references, and here the message is compiled
+ * from `instructions`: an entry is referenced exactly when an instruction names it as an account. So:
+ *   - a table KEY that is blocked, and a Drift PROGRAM id entry anywhere in a table, refuse the plan (strict on the whole
+ *     table: a table listing the Drift program was built for Drift routes, and the signer applies the same rule);
+ *   - the dSOL MINT as a table entry refuses the plan only when it is referenced, which the instruction walk has already
+ *     reported by the time the tables are looked at. A shared Jupiter / Sanctum table that merely lists the mint of every
+ *     LST it serves does not make a JitoSOL swap a dSOL trade;
+ *   - the payer's own dSOL token account in a table still refuses it (no shared table lists a private account).
  */
 export function findDriftInLivePlan({ payer = null, instructions = [], addressLookupTables = [], labels = [], dsolAccounts = null } = {}) {
-  const named = findBlockedProtocolPath({ labels, instructions, addressLookupTables });
+  const tables = Array.isArray(addressLookupTables)
+    ? addressLookupTables.map((t) =>
+        Array.isArray(t?.addresses) && t.addresses.includes(DRIFT_DSOL_MINT)
+          ? { ...t, addresses: t.addresses.map((a) => (a === DRIFT_DSOL_MINT ? null : a)) } // index-preserving: paths stay exact
+          : t,
+      )
+    : addressLookupTables;
+  // One walk, in this order: labels and instructions first, so a referenced dSOL mint is reported before any table.
+  const named = findBlockedProtocolPath({ labels, instructions, addressLookupTables: tables });
   if (named !== null) return named;
   const own = dsolAccounts ?? (payer ? driftStakedSolAccountsOf(payer) : []);
   if (!own.length) return null;
@@ -1025,9 +1046,58 @@ export function findDriftInLivePlan({ payer = null, instructions = [], addressLo
   return null;
 }
 
-/** A pre-state or simulated account that is Drift-owned, or whose data holds the Drift program id / dSOL mint bytes. */
-function snapshotTouchesDrift(snapshot) {
-  return Boolean(snapshot) && (isBlockedProtocol(snapshot.owner) || bytesTouchDrift(snapshot.data));
+// -----------------------------------------------------------------------------
+// Hard Line 5 gate over the accounts the signed transaction reads and writes
+// -----------------------------------------------------------------------------
+
+const TOKEN_PROGRAM_IDS = Object.freeze([SPL_TOKEN_PROGRAM_ID, SPL_TOKEN_2022_PROGRAM_ID]);
+
+/**
+ * The two mint fields of each two-token pool state the bot trades through, by owning program. Offsets are the ones the
+ * bot's own decoders read in `live_pool_snapshot_writer.mjs` (`decodeWhirlpool`, `decodeRaydiumPoolState`,
+ * `decodeLbPair`); a unit test pins the two together. A Map, so a program id is an own-key lookup.
+ */
+export const POOL_STATE_MINT_OFFSETS = new Map([
+  [ORCA_WHIRLPOOL_PROGRAM_ID, Object.freeze([101, 181])], // Whirlpool.token_mint_a, token_mint_b
+  [RAYDIUM_CLMM_PROGRAM_ID, Object.freeze([73, 105])], // PoolState.token_mint_0, token_mint_1
+  [METEORA_DLMM_PROGRAM_ID, Object.freeze([88, 120])], // LbPair.token_x_mint, token_y_mint
+]);
+
+/**
+ * Why one pre-state or simulated account means the transaction touches Drift or moves dSOL, or null. Exact tests only:
+ *   1. the account's own address is the Drift program or the dSOL mint (a mint account is caught here, by address);
+ *   2. the account is OWNED by the Drift program;
+ *   3. the account is owned by SPL Token or Token-2022 and its mint field, bytes 0..32 of a token account, is the dSOL
+ *      mint. A swap, deposit, withdrawal or liquidation that moves dSOL must write a dSOL token account (the payer's, a
+ *      pool vault, a reserve supply), so this is the test for "this transaction moves dSOL". A mint account cannot match
+ *      by accident: its first four bytes are a COption tag (0 or 1), which the dSOL mint's bytes are not;
+ *   4. the account is a two-token pool state of a program in `POOL_STATE_MINT_OFFSETS` and one of its two mint fields, at
+ *      that layout's exact offset, is the dSOL mint. Redundant with (3) for a swap (the pool's dSOL vault is written);
+ *      kept because it reads a named field of a known layout, not because the bytes occur somewhere.
+ *
+ * Deliberately NOT done: a search for the 32 bytes anywhere in another program's account data. A multi-asset state
+ * account (Sanctum Infinity's LST state list, a router config, a token registry) legitimately stores the dSOL mint next
+ * to every other mint it supports, and a transaction that writes it for a JitoSOL swap moves no dSOL.
+ */
+export function driftExposureOfAccount(address, snapshot) {
+  if (isBlockedProtocol(address)) return "its address is the Drift program or the dSOL mint";
+  if (!snapshot) return null;
+  if (isBlockedProtocol(snapshot.owner)) return "it is owned by the Drift program";
+  const data = snapshot.data;
+  if (!Buffer.isBuffer(data)) return "its data is not readable bytes"; // never produced by decodeAccountSnapshot: fail closed
+  const mintAt = (offset) => data.length >= offset + 32 && isDriftStakedSol(data.subarray(offset, offset + 32));
+  if (TOKEN_PROGRAM_IDS.includes(snapshot.owner)) return mintAt(0) ? "it is a dSOL token account (mint field)" : null;
+  const offsets = POOL_STATE_MINT_OFFSETS.get(snapshot.owner);
+  return offsets !== undefined && offsets.some(mintAt) ? "it is a pool whose token mint is dSOL" : null;
+}
+
+/** First account of `snapshots` (aligned with `addresses`) that `driftExposureOfAccount` refuses, as a short text; or null. */
+export function findDriftInAccounts(addresses, snapshots) {
+  for (let i = 0; i < snapshots.length; i += 1) {
+    const why = driftExposureOfAccount(addresses[i] ?? null, snapshots[i]);
+    if (why !== null) return `account ${String(addresses[i] ?? `#${i}`)}: ${why}`;
+  }
+  return null;
 }
 
 // -----------------------------------------------------------------------------
@@ -1047,8 +1117,9 @@ export function makeIntentKey(...parts) {
  * The live pipeline. `submit()` runs, in order: halts (reduce-only exits pass) -> journal lookup first (I3) -> pending
  * cap -> on-chain-failure latch -> fresh gas >= floor + spend -> fresh blockhash with margin -> build -> Hard Line 5
  * plan gate (`findDriftInLivePlan`: Drift / dSOL in keys, lookup tables, labels, instruction data, the payer's dSOL
- * token account) -> signer Drift guard + atomic layout + sign -> journal re-check -> pre-state -> simulate (sigVerify)
- * -> Drift / dSOL in any read account -> caller guard -> halts + expiry re-check -> durable SIGNED_PRE_SEND ->
+ * token account) -> signer Drift guard + atomic layout + sign -> journal re-check -> pre-state -> Hard Line 5 account
+ * gate (`findDriftInAccounts`: a Drift-owned account, a dSOL token account or vault, a dSOL pool) -> simulate (sigVerify)
+ * -> the same account gate on the simulated accounts -> caller guard -> halts + expiry re-check -> durable SIGNED_PRE_SEND ->
  * sendBundle -> SENT / SEND_REJECTED / SEND_UNKNOWN. Nothing is retried here.
  */
 export function createLiveBundleExecutor({
@@ -1215,7 +1286,8 @@ export function createLiveBundleExecutor({
       const code = err instanceof LiveExecutionRefusal ? err.code : "PRESTATE_READ_FAILED";
       return refuse("prestate", code, { detail: errText(err, 160) });
     }
-    if (pre.some(snapshotTouchesDrift)) return refuse("prestate", "BLOCKED_PROTOCOL_DRIFT", { txSignature: signed.txSignature });
+    const driftInPre = findDriftInAccounts(addresses, pre);
+    if (driftInPre !== null) return refuse("prestate", "BLOCKED_PROTOCOL_DRIFT", { detail: driftInPre, txSignature: signed.txSignature });
     const sim = await simulateSignedTransaction({
       rpc,
       signed,
@@ -1227,7 +1299,8 @@ export function createLiveBundleExecutor({
       requireContextSlot,
     });
     if (!sim.ok) return refuse("simulate", sim.reason, { detail: sim.detail ?? null, txSignature: signed.txSignature });
-    if (sim.accounts.some(snapshotTouchesDrift)) return refuse("simulate", "BLOCKED_PROTOCOL_DRIFT", { txSignature: signed.txSignature });
+    const driftInPost = findDriftInAccounts(addresses, sim.accounts);
+    if (driftInPost !== null) return refuse("simulate", "BLOCKED_PROTOCOL_DRIFT", { detail: driftInPost, txSignature: signed.txSignature });
     let verdict;
     try {
       verdict = guard({ addresses, pre, post: sim.accounts, signed, plan, sim, preStateSlot, simSlot: sim.simSlot ?? null });

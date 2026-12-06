@@ -503,7 +503,7 @@ test("bypass 4b: the signer refuses the dSOL mint in an account, a lookup table 
   assert.match(trySign({ middle: [clean()], alts: [{ key: pubkeyFor("alt-ok"), addresses: [SUPPORTED_LSTS.JitoSOL.mint] }], labels: ["JitoSOL", "orca_whirlpool"] }).txSignature, /./, "control: JitoSOL in a table and a label signs");
   const refused = {
     "dSOL mint as an account": { middle: [orcaSwap(WSOL_ATA, WSOL_ATA, BORROW, PROFITABLE_OUT, { extraReadonly: [DRIFT_DSOL_MINT] })] },
-    "dSOL mint in a lookup table": { middle: [clean()], alts: [{ key: pubkeyFor("alt-1"), addresses: [DRIFT_DSOL_MINT] }] },
+    "Drift program in a lookup table": { middle: [clean()], alts: [{ key: pubkeyFor("alt-1"), addresses: [DRIFT_PROGRAM_ID] }] },
     "dSOL mint as a lookup table key": { middle: [clean()], alts: [{ key: DRIFT_DSOL_MINT, addresses: [pubkeyFor("x")] }] },
     "dSOL symbol in a label": { middle: [clean()], labels: ["dSOL"] },
     "dSOL symbol in a label, other case": { middle: [clean()], labels: ["  dsol "] },
@@ -512,6 +512,15 @@ test("bypass 4b: the signer refuses the dSOL mint in an account, a lookup table 
   };
   for (const [label, args] of Object.entries(refused)) {
     assert.throws(() => trySign(args), (err) => err.code === "BLOCKED_PROTOCOL_DRIFT", label);
+  }
+  // Round 2 (re-review P2): the dSOL mint listed in a table at an index no instruction references. Today the signer
+  // (locked by PR #729) still refuses the whole table; once its entry check reads `isBlockedUnreferencedTableEntry` it
+  // signs, because the message loads nothing from that index. Both states are valid here; any other error is not.
+  try {
+    const signed = trySign({ middle: [clean()], alts: [{ key: pubkeyFor("alt-1"), addresses: [DRIFT_DSOL_MINT] }] });
+    assert.equal(Buffer.from(signed.base64, "base64").includes(DSOL_BYTES), false, "an unreferenced entry never reaches the signed bytes");
+  } catch (err) {
+    assert.equal(err.code, "BLOCKED_PROTOCOL_DRIFT", `unreferenced dSOL table entry: ${err.message}`);
   }
 });
 
@@ -606,7 +615,11 @@ test("live plan gate: findDriftInLivePlan sees mint bytes in instruction data an
     assert.match(B.findDriftInLivePlan({ payer: PAYER, instructions: compose([orcaSwap(WSOL_ATA, account, BORROW, PROFITABLE_OUT)]) }), /payer's dSOL token account/);
     assert.match(B.findDriftInLivePlan({ payer: PAYER, instructions: compose(HEALTHY_SWAP()), addressLookupTables: [{ key: pubkeyFor("alt"), addresses: [account] }] }), /addressLookupTables\[0\]\.addresses\[0\]/);
   }
-  assert.equal(B.findDriftInLivePlan({ payer: PAYER, instructions: compose(HEALTHY_SWAP()), addressLookupTables: [{ key: pubkeyFor("alt"), addresses: [DRIFT_DSOL_MINT] }] }), "addressLookupTables[0].addresses[0]");
+  // Round 2: the dSOL mint listed in a table at an index no instruction references is not a dSOL trade (a transaction can
+  // only load what it references); the Drift program id still fails the whole table. Both directions are covered in
+  // `w68_dsol_exact_exposure_round2.test.mjs`.
+  assert.equal(B.findDriftInLivePlan({ payer: PAYER, instructions: compose(HEALTHY_SWAP()), addressLookupTables: [{ key: pubkeyFor("alt"), addresses: [DRIFT_DSOL_MINT] }] }), null);
+  assert.equal(B.findDriftInLivePlan({ payer: PAYER, instructions: compose(HEALTHY_SWAP()), addressLookupTables: [{ key: pubkeyFor("alt"), addresses: [DRIFT_PROGRAM_ID] }] }), "addressLookupTables[0].addresses[0]");
   assert.equal(B.findDriftInLivePlan({ payer: PAYER, instructions: compose(HEALTHY_SWAP()), labels: ["klend", "dSOL"] }), "labels[1]");
   // Someone else's dSOL account is a different address: not derivable here (listed as open in the PR).
   const other = S.getAssociatedTokenAddress({ owner: pubkeyFor("someone-else"), mint: DRIFT_DSOL_MINT });

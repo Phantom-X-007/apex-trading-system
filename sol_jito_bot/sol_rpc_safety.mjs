@@ -276,8 +276,22 @@ export function isBlockedProtocol(value) {
   return false;
 }
 
+/**
+ * True when a lookup-table ENTRY fails its whole table, whether or not a transaction references it: the Drift program id
+ * (or any Drift-named id). Such a table was built for Drift routes and no healthy route needs it.
+ *
+ * The exact dSOL mint is deliberately not one of these. A shared Jupiter / Sanctum table lists the mint of every LST it
+ * serves, and a transaction can only load an entry whose index it references. Every consumer therefore refuses the dSOL
+ * mint where it is referenced (an instruction account or program id, checked by `isBlockedProtocol` /
+ * `findBlockedProtocolPath`), never for merely sitting in a table.
+ */
+export function isBlockedUnreferencedTableEntry(address) {
+  return isBlockedProtocol(address) && address !== DRIFT_DSOL_MINT;
+}
+
 const ENCODED_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
-const ENCODED_HEX_RE = /^(?:0x)?(?:[0-9a-fA-F]{2})+$/;
+const ENCODED_HEX_RE = /^(?:0[xX])?(?:[0-9a-fA-F]{2})+$/;
+const HEX_PREFIX_RE = /^0[xX]/;
 const MAX_SCANNED_STRING = 262_144;
 export const BLOCKED_SCAN_BUDGET_EXCEEDED = "<scan budget exceeded>";
 
@@ -286,7 +300,7 @@ function encodedBytesTouchDrift(text) {
   if (text.length < 44) return false;
   if (text.length % 4 === 0 && ENCODED_BASE64_RE.test(text) && bytesTouchDrift(Buffer.from(text, "base64"))) return true;
   if (text.length >= 64 && ENCODED_HEX_RE.test(text)) {
-    return bytesTouchDrift(Buffer.from(text.startsWith("0x") ? text.slice(2) : text, "hex"));
+    return bytesTouchDrift(Buffer.from(HEX_PREFIX_RE.test(text) ? text.slice(2) : text, "hex"));
   }
   return false;
 }
