@@ -22,7 +22,7 @@
 import {
   STEP_TUPLE, V3_SELECTORS, abiDecode, bindV3Route, buildStepsFromTemplate, parseRouteTable, usdMicroToWei,
 } from "../keepers_evm/executor_v3_encoder.mjs";
-import { functionSelector, keccak256Hex, parseUrlList } from "../keepers_evm/evm_live_signer.mjs";
+import { KEEPER_DYNAMIC_PRIORITY_CEILING_GWEI, functionSelector, keccak256Hex, parseUrlList } from "../keepers_evm/evm_live_signer.mjs";
 
 const lc = (s) => String(s ?? "").toLowerCase();
 export const UNIV4_FLUID_LIVE_PATHS = Object.freeze(new Set(["UNIV4_UNLOCK", "FLASH_STEPS", "BATCH_STEPS"]));
@@ -403,6 +403,31 @@ export function assertRouteV4Pools(route, { executor, hookAllowlist = new Set(),
   return keys;
 }
 
+/**
+ * W68 dynamic bid: the per-chain fee-cap rows this bot ships on top of the shared signer defaults. maxFeeGwei caps the
+ * BASE-FEE part of maxFeePerGas only (maxFeeCapsBaseOnly below); the tip rides on top. maxPriorityGwei is keepers_evm's
+ * Ethereum dynamic ceiling (KEEPER_DYNAMIC_PRIORITY_CEILING_GWEI[1], 500 gwei), a ceiling and never the bid. The signer
+ * defaults (2 gwei max fee, 0.5 gwei tip off Ethereum) refused every HyperEVM plan BASE_FEE_ABOVE_CAP at the measured
+ * 4.17 gwei base fee.
+ *   999   HyperEVM: 20 gwei base-fee cap (about 4.8x the measured 4.17 gwei; 2x headroom is 8.34 gwei)
+ *   43114 Avalanche C-Chain: 25 gwei base-fee cap (the chain's pre-Etna minimum base fee, so every base fee seen since fits)
+ * maxGasLimit and maxTxCostEth are NOT raised (signer defaults: 8,000,000 gas and 0.01 native per transaction), so the
+ * per-transaction cost cap, the minimum net profit, the rolling revert budget and the breaker still bound every spend.
+ * UNIV4_FLUID_MAX_FEE_GWEI_<id> / UNIV4_FLUID_MAX_PRIORITY_GWEI_<id> still override any row.
+ */
+export const UNIV4_FLUID_FEE_CAP_ROWS = Object.freeze({
+  999: Object.freeze({ maxFeeGwei: "20", maxPriorityGwei: KEEPER_DYNAMIC_PRIORITY_CEILING_GWEI[1] }),
+  43114: Object.freeze({ maxFeeGwei: "25", maxPriorityGwei: KEEPER_DYNAMIC_PRIORITY_CEILING_GWEI[1] }),
+});
+
+/**
+ * The live spec. W68 dynamic bid: the same bid spec keepers_evm ships (keeper_runner.mjs keeperDynamicBidSpec):
+ * base-fee-only fee caps, keepers' dynamic priority ceiling (500 gwei on Ethereum, 50 on Base) unless the owner sets
+ * UNIV4_FLUID_MAX_PRIORITY_GWEI_<id>, and the bid as UNIV4_FLUID_PRIORITY_BID_BPS of the simulated net, sized by the
+ * signer's computePriorityBid. keeperDynamicBidSpec itself wraps keepers' own KEEPER_* spec (its caps read
+ * KEEPER_ETH_* variables), so it cannot take this bot's spec; its two-line capDefaults rule is restated here against
+ * the same exported ceiling table, not copied from the runner.
+ */
 export function univ4FluidLiveSpec(env = {}) {
   return {
     botId: "univ4_fluid_bot",
@@ -412,6 +437,13 @@ export function univ4FluidLiveSpec(env = {}) {
     fallbackRpcUrls: () => parseUrlList(env.UNIV4_FLUID_RPC_URLS || env.UNIV4_FLUID_RPC_URL),
     requiresV3: () => true,
     gasAsset: () => "ETH",
+    maxFeeCapsBaseOnly: true,
+    capDefaults: (cid) => {
+      const row = Object.hasOwn(UNIV4_FLUID_FEE_CAP_ROWS, cid) ? UNIV4_FLUID_FEE_CAP_ROWS[cid] : null;
+      if (row) return { ...row };
+      const ceiling = Object.hasOwn(KEEPER_DYNAMIC_PRIORITY_CEILING_GWEI, cid) ? KEEPER_DYNAMIC_PRIORITY_CEILING_GWEI[cid] : null;
+      return ceiling ? { maxPriorityGwei: ceiling } : {};
+    },
   };
 }
 

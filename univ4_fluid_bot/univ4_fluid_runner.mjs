@@ -2826,7 +2826,10 @@ export function bindDiscoveredFlashPlan({
   const gasUnits = toStrictBigInt(config.gasUnits, "gasUnits", { min: 21_000n, max: chain.maxGasLimit });
   const costCap = rollingBudgetWei < chain.maxTxCostWei ? rollingBudgetWei : chain.maxTxCostWei;
   const availablePerGas = costCap / gasUnits;
-  const feeCapWei = availablePerGas < chain.maxFeeWei ? availablePerGas : chain.maxFeeWei;
+  // W68 dynamic bid: on a base-fee-only chain maxFeeWei caps the base part and the tip rides on top, so the per-gas
+  // ceiling is base cap + priority ceiling; the reservation gasUnits x feeCapWei stays within the cost cap either way.
+  const perGasCap = chain.maxFeeCapsBaseOnly === true ? chain.maxFeeWei + chain.maxPriorityFeeWei : chain.maxFeeWei;
+  const feeCapWei = availablePerGas < perGasCap ? availablePerGas : perGasCap;
   if (feeCapWei < scan.baseFeePerGasWei + (chain.minPriorityFeeWei ?? 0n) || grossProfitWei <= 0n) {
     throw new Error("DISCOVERY_TX_BUDGET");
   }
@@ -3010,18 +3013,19 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
     ]),
   ];
   // The shared signer reads these caps again at signing time. During a cycle with a discovery reservation the session
-  // copy narrows only the per-gas fee cap on that chain: with the plan's gasLimitCap (gasUnits) and the signer's
-  // inclusive fee cap, the gas part of the worst case stays within gasUnits x feeCapWei = the reservation. The
-  // per-transaction cost cap is NOT narrowed to that product: the shared signer adds the rollup / L1 data fee on top of
-  // gas, and a cap that excludes it would make the signer refuse every such plan. (A chain whose fee cap bounds only
-  // the base-fee part, maxFeeCapsBaseOnly, keeps the old narrowing: there the fee cap alone does not bound gas spend.)
+  // copy narrows only the per-gas fee cap on that chain and signs it with the signer's INCLUSIVE fee cap (W68 dynamic
+  // bid: the chain is base-fee-only otherwise): with the plan's gasLimitCap (gasUnits), maxFeePerGas <= feeCapWei keeps
+  // the gas part of the worst case within gasUnits x feeCapWei = the reservation. The per-transaction cost cap is NOT
+  // narrowed to that product: the shared signer adds the rollup / L1 data fee on top of gas, and a cap that excludes it
+  // would make the signer refuse every such plan.
+  const reserved = (id) => projectedRevert?.chainId === id;
   const sessionChains = new Map([...armedConfig.chains].map(([id, chain]) => [id, {
     ...chain,
-    get maxFeeWei() {
-      return projectedRevert?.chainId === id ? projectedRevert.feeCapWei : chain.maxFeeWei;
+    get maxFeeCapsBaseOnly() {
+      return reserved(id) ? false : chain.maxFeeCapsBaseOnly === true;
     },
-    get maxTxCostWei() {
-      return projectedRevert?.chainId === id && chain.maxFeeCapsBaseOnly === true ? projectedRevert.reservedCostWei : chain.maxTxCostWei;
+    get maxFeeWei() {
+      return reserved(id) ? projectedRevert.feeCapWei : chain.maxFeeWei;
     },
     get minNetProfitWei() {
       const floorWei = usdMicroToWei(activeFloorMicros, nativeUsdFor(id));
