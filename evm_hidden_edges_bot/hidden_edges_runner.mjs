@@ -28,14 +28,15 @@ import {
 } from "./rpc_and_safety.mjs";
 import { firepitConfigFromEnv, scanFirepit } from "./firepit_basket_scanner.mjs";
 import {
-  LiveSignerError, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
+  LiveSignerError, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const HIDDEN_EDGES_SOAK_METRICS = new SoakMetrics();
 import {
-  SCAN_ONLY_REASON, armedChainRefusal, buildEulerEvcPlans, createSimRevertCooldown, buildMorphoPreLiqPlans, hiddenEdgesLiveSpec, loadHiddenEdgesRoutes,
+  SCAN_ONLY_REASON, TWELVE_SECOND_CHAIN_IDS, armedChainRefusal, buildEulerEvcPlans, createSimRevertCooldown, buildMorphoPreLiqPlans, hiddenEdgesLiveSpec,
+  isArmedExecutionChain, loadHiddenEdgesRoutes, nativeUsdResolver,
 } from "./hidden_edges_live_plans.mjs";
 import { createMorphoScanState, morphoConfigFromEnv, scanMorpho } from "./morpho_preliq_watcher.mjs";
 import {
@@ -1736,9 +1737,14 @@ export function createHiddenEdgesAccelerator({
  */
 export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps = {}, now = () => Date.now() }) {
   const routes = loadHiddenEdgesRoutes(env);
-  const nativeUsdMicro = nativeUsdMicroFromEnv(env, "HIDDEN_EDGES", null);
-  const nativeUsdByChain = new Map([...armedConfig.chains.keys()].map((cid) => [cid, nativeUsdMicroForChain(env, "HIDDEN_EDGES", cid, null)]));
-  const nativeUsdFor = (cid) => (nativeUsdByChain.has(cid) ? nativeUsdByChain.get(cid) : nativeUsdMicro);
+  const armedChainIds = [...armedConfig.chains.keys()];
+  // The Morpho scanner's block-time default (12 s) is Ethereum's: on a faster chain it would shrink the discovery
+  // window, the reorg overlap and the alert horizon (all in blocks) to a fraction of the intended time.
+  const morphoChain = cfg.morpho?.enabled ? cfg.morpho.chainId : null;
+  if (armedChainIds.includes(morphoChain) && isArmedExecutionChain(morphoChain) && !TWELVE_SECOND_CHAIN_IDS.includes(morphoChain) && String(env.MORPHO_BLOCK_TIME_MS ?? "").trim() === "") {
+    throw new LiveSignerError("CONFIG_INVALID", `MORPHO_BLOCK_TIME_MS must be set for Morpho chain ${morphoChain} (the 12000 default is Ethereum's)`);
+  }
+  const nativeUsdFor = nativeUsdResolver(env, armedChainIds);
   const bridge = {
     check: () => {
       const b = breaker.status();
@@ -1769,8 +1775,8 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
     },
   });
   const executorByChain = new Map([...armedConfig.chains.values()].filter((c) => c.executorV3).map((c) => [c.chainId, c.executorV3]));
-  // Armed chains this bot only scans: the shared signer does not charge a rollup's L1 data fee yet (see
-  // ARMED_EXECUTION_CHAIN_IDS). The scan plane, alerts and dry-run output on them are unchanged.
+  // Armed chains this bot only scans: the shared signer has no L1 fee model for them (isArmedExecutionChain). The
+  // scan plane, alerts and dry-run output on them are unchanged.
   const scanOnlyChains = [...armedConfig.chains.keys()].filter((cid) => armedChainRefusal(cid) !== null).map((chainId) => ({ chainId, reason: SCAN_ONLY_REASON }));
   for (const c of scanOnlyChains) {
     try {
@@ -1805,7 +1811,7 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
         })
         : { plans: [], skipped: [] };
       // Last gate before the signer, on the built plan itself: whatever produced it, a plan whose chain id is not a
-      // plain integer on the allowlist never leaves this function.
+      // plain integer the signer has an L1 fee model for never leaves this function.
       const forward = [];
       const refused = [];
       for (const plan of [...m.plans, ...e.plans]) {

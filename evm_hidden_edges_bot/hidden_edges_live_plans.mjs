@@ -12,8 +12,9 @@
  *     liquidator, 0, deadline): a liquidation that cannot repay its whole debt reverts. The EVC is called directly by
  *     the EOA and never allowlisted on the V3 executor.
  *   Firepit TokenJar alerts stay dry-run (no live path).
- *   Armed execution is limited to ARMED_EXECUTION_CHAIN_IDS (chains with no data fee billed outside execution gas).
- *   Every other chain is scan-only when armed (L2_L1_DATA_FEE_UNACCOUNTED) until the shared signer charges that fee.
+ *   Armed execution runs on every chain the shared signer has an L1 fee model for (l1FeeModelOf: L1, Arbitrum IN_GAS,
+ *   OP Stack). The signer charges a rollup's L1 data fee itself; this bot never deducts it. Any other chain is
+ *   scan-only when armed (L2_L1_DATA_FEE_UNACCOUNTED).
  */
 
 import {
@@ -31,7 +32,9 @@ import {
   parseRouteTable,
   usdMicroToWei,
 } from "../keepers_evm/executor_v3_encoder.mjs";
-import { LiveSignerError, ZERO_ADDRESS, isValidAddress, parseUrlList } from "../keepers_evm/evm_live_signer.mjs";
+import {
+  LiveSignerError, ZERO_ADDRESS, isValidAddress, l1FeeModelOf, nativeUsdMicroForChain, nativeUsdMicroFromEnv, parseUrlList,
+} from "../keepers_evm/evm_live_signer.mjs";
 import { mapLimit } from "./rpc_and_safety.mjs";
 
 const lc = (s) => String(s ?? "").toLowerCase();
@@ -39,22 +42,41 @@ const CHECK_LIQUIDATION_SIG = "checkLiquidation(address,address,address)";
 export const PRELIQUIDATE_TYPES = ["address", "uint256", "uint256", "bytes"];
 
 /**
- * The only chains this bot forwards a plan on when armed: no data fee is billed outside execution gas there (Ethereum,
- * Sepolia, HyperEVM, Avalanche C-Chain), and the shared signer (keepers_evm/evm_live_signer.mjs, l1FeeModelOf) has a
- * verified fee source for each of them ("L1"). The signer refuses any chain missing from its own table, so a chain
- * listed here that it cannot sign on would only fail later (Holesky 17000 and Hoodi 560048 were removed for that). On
- * any other chain (every rollup, every unknown id) this bot stays scan-only. No env var, route or plan field adds a
- * chain: the array is frozen and the check takes the chain the scan ran on.
+ * The chains this bot forwards a plan on when armed are exactly the chains the shared signer
+ * (keepers_evm/evm_live_signer.mjs) has an L1 fee model for: l1FeeModelOf is imported, never copied, so the two can
+ * never disagree. On an OP Stack chain the signer reads the L1 data fee and operator fee itself and deducts them from
+ * the expected profit in every money check; on Arbitrum the fee is inside gas; an L1 chain has none. No bot-level fee
+ * deduction exists here (it would double-charge). A chain the signer has no model for (an unknown id, Blast, Linea,
+ * Scroll, zkSync, ...) is refused before the signer. No env var, route or plan field adds a chain.
  */
-export const ARMED_EXECUTION_CHAIN_IDS = Object.freeze([1, 999, 43114, 11155111]);
 export const SCAN_ONLY_REASON = "L2_L1_DATA_FEE_UNACCOUNTED";
 const strictInt = (v, min, max) => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max;
+
+/** True when a plan on `chainId` may go to the signer: a plain safe integer the signer has an L1 fee model for. */
+export const isArmedExecutionChain = (chainId) => strictInt(chainId, 1, Number.MAX_SAFE_INTEGER) && l1FeeModelOf(chainId) !== null;
+
+/** Chains whose block time is Ethereum's 12 s slot, the Morpho scanner's default; any other armed Morpho chain must set MORPHO_BLOCK_TIME_MS. */
+export const TWELVE_SECOND_CHAIN_IDS = Object.freeze([1, 11155111]);
 
 /** null when a plan on `chainId` may go to the signer, else the skip reason. Only a safe integer chain id can pass. */
 export function armedChainRefusal(chainId) {
   if (!strictInt(chainId, 1, Number.MAX_SAFE_INTEGER)) return `${SCAN_ONLY_REASON}: the chain id is not a validated integer`;
-  if (!ARMED_EXECUTION_CHAIN_IDS.includes(chainId)) return `${SCAN_ONLY_REASON}: chain ${chainId} is scan-only when armed (no signer-level L1 data fee yet)`;
+  if (!isArmedExecutionChain(chainId)) return `${SCAN_ONLY_REASON}: chain ${chainId} is scan-only when armed (the shared signer has no L1 fee model for it)`;
   return null;
+}
+
+/**
+ * Native USD (micro) per chain for an armed session on `armedChainIds`. One global HIDDEN_EDGES_NATIVE_USD prices one
+ * native token, so it is used only when exactly one chain is armed. With several (ETH on a rollup, HYPE on 999, AVAX
+ * on 43114) every chain needs its own HIDDEN_EDGES_NATIVE_USD_<chainId>; a chain without one has no price, and a plan
+ * that needs one is refused (Euler NO_NATIVE_PRICE, Morpho PROFIT_WEI_UNKNOWN unless the loan token is wrapped native).
+ */
+export function nativeUsdResolver(env, armedChainIds) {
+  const ids = [...armedChainIds];
+  const priceEnv = ids.length === 1 ? env : { ...env, HIDDEN_EDGES_NATIVE_USD: "" };
+  const fallback = nativeUsdMicroFromEnv(priceEnv, "HIDDEN_EDGES", null);
+  const byChain = new Map(ids.map((cid) => [cid, nativeUsdMicroForChain(priceEnv, "HIDDEN_EDGES", cid, null)]));
+  return (cid) => (byChain.has(cid) ? byChain.get(cid) : fallback);
 }
 
 /** The live-config spec of evm_hidden_edges_bot: Morpho / Euler chains; V3 is required where Morpho routes exist. */

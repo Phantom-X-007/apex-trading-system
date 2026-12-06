@@ -113,17 +113,31 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   route per market), and Euler V2 liquidations through a direct-EOA `EVC.batch` (enableController, enableCollateral,
   liquidate with fresh `checkLiquidation` amounts, then the owner unwind, which must end in `verifyDebtMax(vault, liquidator, 0)`).
   The EVC is never allowlisted on V3. Firepit stays dry-run.
-- **Where it sends (armed):** only on chains that bill no data fee outside execution gas: Ethereum `1`, HyperEVM `999`,
-  Avalanche C-Chain `43114`, and the Sepolia testnet `11155111` (`ARMED_EXECUTION_CHAIN_IDS` in
-  `hidden_edges_live_plans.mjs`; each one is an L1 row of the shared signer's own fee table, which refuses every other id,
-  so Holesky `17000` and Hoodi `560048` are not on it). An Euler plan whose batch simulation reverts in the signer sits out
-  `min(2^n, 64)` cycles after its n-th revert in a row, so it cannot take a signer slot every cycle. **Every other chain is scan-only when armed**: Arbitrum, Base, OP Mainnet, Unichain, World
-  Chain, Blast and any chain id not on that list. The shared signer judges a plan on its execution gas alone, so on a rollup
-  the L1 data fee would be missing from its profit gate, its cost cap and its revert accounting. On such a chain the scan,
-  the alerts and the dry-run output are unchanged; no plan is handed to the signer, each one is listed in
+- **Where it sends (armed):** on every chain the shared signer has an L1 fee model for (`l1FeeModelOf` in
+  `keepers_evm/evm_live_signer.mjs`, imported by `isArmedExecutionChain` in `hidden_edges_live_plans.mjs`, never copied):
+  today Ethereum `1`, HyperEVM `999`, Avalanche `43114`, Sepolia `11155111` (L1), Arbitrum `42161` (fee inside gas), and
+  the OP Stack chains OP `10`, Base `8453`, Unichain `130`, World Chain `480`, Base Sepolia `84532`, OP Sepolia `11155420`.
+  **The signer charges the rollup L1 data fee** (OP Stack: `GasPriceOracle.getL1FeeUpperBound` + `getOperatorFee`, carried
+  over the submission window) and deducts it from the expected profit in every money check; this bot never deducts it
+  itself. Any chain the signer has no model for (Blast, Linea, Scroll, zkSync, Holesky, Hoodi, an unknown id) stays
+  scan-only when armed: the scan and alerts are unchanged, no plan reaches the signer, each is listed in
   `liveExecution.planSkips` with `L2_L1_DATA_FEE_UNACCOUNTED`, and `liveExecution.scanOnlyChains`, the start line and a
-  `LIVE_CHAIN_SCAN_ONLY` event name the chain. No env var, route or plan field changes this. **Rollup execution for this bot
-  unlocks in a follow-up, once the signer-level L1 data fee (PR #742) has merged.**
+  `LIVE_CHAIN_SCAN_ONLY` event name the chain. No env var, route or plan field adds a chain. An Euler plan whose batch
+  simulation reverts in the signer sits out `min(2^n, 64)` cycles after its n-th revert in a row.
+- **What the owner configures per armed chain** (no address is defaulted or invented): `HIDDEN_EDGES_LIVE_CHAIN_IDS`,
+  `HIDDEN_EDGES_LIVE_RPC_URLS_<id>`, a private sequencer endpoint `HIDDEN_EDGES_SEQUENCER_URLS_<id>` (every chain but 1),
+  `MORPHO_BLUE` / `EULER_EVC` / `EULER_VAULTS` of that chain, this bot's V3 executor `HIDDEN_EDGES_EXECUTOR_V3_ADDRESS_<id>`,
+  route tables whose `chainId` is that chain, and `MORPHO_BLOCK_TIME_MS` (required to arm Morpho on any chain but 1 /
+  11155111: the discovery window, its reorg overlap and the alert horizon are counted in blocks). With more than one armed
+  chain the global `HIDDEN_EDGES_NATIVE_USD` is ignored and each chain needs `HIDDEN_EDGES_NATIVE_USD_<id>`.
+  `profitTokenIsNative` holds only for the chain's own wrapped native token (`WRAPPED_NATIVE_BY_CHAIN`; Base / OP
+  `0x4200…0006`, Arbitrum WETH; the testnets are not listed, so the flag is refused there). Gas caps on rollups are the
+  signer's defaults (2 gwei base-fee cap, 0.5 gwei priority, 8 M gas, 0.01 ETH per transaction including the L1 fee):
+  no cap row was added or raised.
+- **Discovery on fast chains:** the reorg overlap keeps Ethereum's 12.8 min as time (64 blocks at 12 s, 384 at 2 s, 3,072
+  at 250 ms) and the alert horizon defaults to one day of blocks. The discovery window stays capped at 10,000 blocks per
+  eth_getLogs (about 5.6 h on Base / OP, about 42 min at Arbitrum's 250 ms), so on a rollup use the durable borrower index
+  (`HIDDEN_EDGES_MORPHO_INDEX_*`) for full coverage.
 - **Before a plan reaches the signer:** a Morpho route is refused unless its `chainId` is the scan chain's integer id and its
   `loanToken` is the market's own. The loan token and its decimals come from the scanner's on-chain read and are what is
   bound: a route's `profitTokenDecimals` may only agree with them, and `profitTokenIsNative` is honoured only when that loan

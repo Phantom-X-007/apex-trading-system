@@ -455,9 +455,8 @@ describe("W68 round 3 P2-a: an Euler plan whose batch simulation reverts cannot 
 
 // =================================================================================================================
 describe("W68 round 3 P2-b: every armed execution chain is one the shared signer can sign on", () => {
-  it("each id is in the signer's own fee table as an L1 chain (no data fee outside gas); 17000 and 560048 are gone", () => {
-    assert.deepEqual([...LP.ARMED_EXECUTION_CHAIN_IDS], [1, 999, 43114, 11155111]);
-    for (const cid of LP.ARMED_EXECUTION_CHAIN_IDS) {
+  it("the armable set is the signer's own fee table (rollups included since the signer charges the L1 fee); 17000 and 560048 are refused", () => {
+    for (const cid of [1, 999, 43114, 11155111]) {
       assert.equal(SG.l1FeeModelOf(cid), "L1", `the signer signs on ${cid} with no rollup fee`);
       assert.equal(LP.armedChainRefusal(cid), null);
     }

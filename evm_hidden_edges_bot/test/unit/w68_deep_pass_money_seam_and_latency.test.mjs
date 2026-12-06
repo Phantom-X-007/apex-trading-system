@@ -159,6 +159,7 @@ const VAULT = addr(0xee);
 const COLL = addr(0xa1);
 const ETH_USD = 3_000_000_000n;
 const ROLLUPS = [8453, 130, 777_777]; // Base, Unichain, and a chain id nothing knows
+const NO_FEE_MODEL = [81457, 59144, 777_777]; // Blast, Linea, an unknown id: the shared signer has no L1 fee model for them
 const unwindTo = (token) => [{ kind: "uniV3ExactInputSingle", router: addr(0x20), tokenIn: addr(0x30), tokenOut: token, fee: 500, recipient: "$EXECUTOR" }];
 const morphoRoute = (chainId, over = {}) => ({ chainId, loanToken: USDC, profitTokenDecimals: 6, profitTokenPriceUsd: "1", minProfit: "1000", unwind: unwindTo(USDC), ...over });
 const eulerRoute = (chainId, over = {}) => ({
@@ -211,6 +212,7 @@ async function withArmed({ chainId = 1, morpho = null, euler = null, env: extra 
     const env = {
       ...armedEnv("HIDDEN_EDGES", { keyFile, chainId, executor: EXECUTOR, extra: seq }),
       HIDDEN_EDGES_NATIVE_USD: "3000", MORPHO_CHAIN_ID: String(chainId), EULER_CHAIN_ID: String(chainId), EULER_ENABLED: euler ? "1" : "0",
+      ...(LP.TWELVE_SECOND_CHAIN_IDS.includes(chainId) ? {} : { MORPHO_BLOCK_TIME_MS: "2000" }),
       ...(morpho ? { HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [SAMPLE_MARKET]: morpho }) } : {}),
       ...(euler ? { HIDDEN_EDGES_EULER_ROUTES_JSON: JSON.stringify({ [VAULT]: euler }), EULER_EVC: EVC, EULER_LIQUIDATOR_OWNER: mock.signer.address } : {}),
       ...extra,
@@ -356,22 +358,24 @@ describe("W68 review P1-1: a route cannot bypass the decimals and price checks",
 });
 
 // =================================================================================================================
-describe("W68 review P1-2 / P1-4 / P1-5: armed, a plan is forwarded only where no data fee is billed outside gas", () => {
-  it("the allowlist is exact and frozen; only a safe integer on it passes; the bot-level fee mechanism is gone", () => {
-    assert.deepEqual([...LP.ARMED_EXECUTION_CHAIN_IDS], [1, 999, 43114, 11155111]);
-    assert.throws(() => LP.ARMED_EXECUTION_CHAIN_IDS.push(8453), TypeError);
-    for (const cid of LP.ARMED_EXECUTION_CHAIN_IDS) assert.equal(LP.armedChainRefusal(cid), null, String(cid));
-    // Arbitrum, Base, OP Mainnet, Unichain, World Chain, Blast, Linea, Scroll, zkSync, an unknown chain
-    for (const cid of [42161, 8453, 10, 130, 480, 81457, 59144, 534352, 324, 777_777]) assert.match(LP.armedChainRefusal(cid), /^L2_L1_DATA_FEE_UNACCOUNTED: chain \d+ is scan-only/, String(cid));
+describe("W68 review P1-2 / P1-4 / P1-5: armed, a plan is forwarded only where the shared signer has an L1 fee model", () => {
+  it("the armable set is the signer's own l1FeeModelOf; only a safe integer passes; the bot-level fee mechanism is gone", () => {
+    // Ethereum, HyperEVM, Avalanche, Sepolia, Arbitrum, OP, Base, Unichain, World Chain, Base Sepolia, OP Sepolia
+    for (const cid of [1, 999, 43114, 11155111, 42161, 10, 8453, 130, 480, 84532, 11155420]) {
+      assert.notEqual(SG.l1FeeModelOf(cid), null, String(cid));
+      assert.equal(LP.armedChainRefusal(cid), null, String(cid));
+    }
+    // Blast, Linea, Scroll, zkSync, Holesky, Hoodi, an unknown chain: no signer fee model, refused before the signer
+    for (const cid of [81457, 59144, 534352, 324, 17000, 560048, 777_777]) assert.match(LP.armedChainRefusal(cid), /^L2_L1_DATA_FEE_UNACCOUNTED: chain \d+ is scan-only/, String(cid));
     for (const cid of ["1", "8453", 1n, [1], 1.5, NaN, Infinity, true, null, undefined, 0, -1, new Number(1), { valueOf: () => 1 }]) {
       assert.match(LP.armedChainRefusal(cid), /^L2_L1_DATA_FEE_UNACCOUNTED: the chain id is not a validated integer/, String(cid));
     }
-    for (const gone of ["applyL1DataFee", "loadL1DataFeeSources", "OP_STACK_GAS_PRICE_ORACLE", "OP_STACK_CHAIN_IDS", "KNOWN_L1_CHAIN_IDS", "L1_DATA_FEE_MARGIN_BPS"]) assert.equal(gone in LP, false, gone);
+    for (const gone of ["applyL1DataFee", "loadL1DataFeeSources", "OP_STACK_GAS_PRICE_ORACLE", "OP_STACK_CHAIN_IDS", "KNOWN_L1_CHAIN_IDS", "L1_DATA_FEE_MARGIN_BPS", "ARMED_EXECUTION_CHAIN_IDS"]) assert.equal(gone in LP, false, gone);
   });
 
   it("no route or plan field can assert that a chain has no data fee: both builders refuse before any read", async () => {
     const claims = { profitTokenIsNative: true, l1DataFee: "included", l1DataFeeWei: 1, noL1DataFee: true, isL1: true };
-    for (const cid of ROLLUPS) {
+    for (const cid of NO_FEE_MODEL) {
       const m = bindMorpho(morphoRoute(cid, claims), { plan: { ...claims, chainId: 1 }, chainId: cid });
       assert.deepEqual(codes(m.skipped), ["L2_L1_DATA_FEE_UNACCOUNTED"], String(cid));
       assert.equal(m.plans.length, 0);
@@ -391,7 +395,7 @@ describe("W68 review P1-2 / P1-4 / P1-5: armed, a plan is forwarded only where n
     }
   });
 
-  for (const cid of ROLLUPS) {
+  for (const cid of NO_FEE_MODEL) {
     it(`armed on chain ${cid}: no plan reaches the signer whatever the route or the env says, and the reason is reported`, async () => {
       // reviewer case (Unichain): $50 profit, $300 L1 fee, HIDDEN_EDGES_L1_DATA_FEE_WEI_130=included -> broadcast
       const name = `HIDDEN_EDGES_L1_DATA_FEE_WEI_${cid}`;
@@ -462,7 +466,7 @@ describe("W68 review P1-2 / P1-4 / P1-5: armed, a plan is forwarded only where n
   });
 
   for (const cid of [999, 43114]) {
-    it(`chain ${cid} is on the allowlist: a healthy Morpho plan is signed there too`, async () => {
+    it(`chain ${cid} has a signer fee model: a healthy Morpho plan is signed there too`, async () => {
       await withArmed({ chainId: cid, morpho: morphoRoute(cid), onCall: v3Probe(80_000_000n) }, async ({ live, mock }) => {
         assert.deepEqual(live.scanOnlyChains, []);
         const res = await live.execute({ morpho: { plans: [readyMorpho()] }, euler: { plans: [] }, nowMs: NOW });

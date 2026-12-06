@@ -559,7 +559,8 @@ export function morphoConfigFromEnv(env = process.env) {
     optimizer: {
       minNetProfitUsdMicro: parseDecimalToScaled("MORPHO_MIN_NET_PROFIT_USD", env.MORPHO_MIN_NET_PROFIT_USD || "5", 6),
       maxTelemetryAgeMs: reqInt("MORPHO_MAX_TELEMETRY_AGE_MS", Number(env.MORPHO_MAX_TELEMETRY_AGE_MS || 15_000), { min: 1 }),
-      alertHorizonBlocks: reqInt("MORPHO_ALERT_HORIZON_BLOCKS", Number(env.MORPHO_ALERT_HORIZON_BLOCKS || 7_200), { min: 1 }),
+      // default: one day of blocks at MORPHO_BLOCK_TIME_MS (7,200 at 12 s, 43,200 at Base / OP's 2 s)
+      alertHorizonBlocks: reqInt("MORPHO_ALERT_HORIZON_BLOCKS", Number(env.MORPHO_ALERT_HORIZON_BLOCKS || (86_400_000n + blockTimeMs - 1n) / blockTimeMs), { min: 1 }),
     },
     index: morphoIndexConfigFromEnv(env),
     sizing: morphoSizingConfigFromEnv(env),
@@ -952,6 +953,17 @@ export function isLogRangeLimitError(e) {
   return isRangeLimitError(e) || LOG_RANGE_LIMIT_RE.test(msg);
 }
 export const MORPHO_DISCOVERY_OVERLAP_BLOCKS = 64n;
+/**
+ * The reorg overlap in blocks for a chain's block time: the 64 blocks of the 12 s default (12.8 min, two Ethereum
+ * epochs) kept as TIME, never fewer than 64 blocks and never more than MORPHO_DISCOVERY_MAX_BLOCKS: 384 at Base / OP's
+ * 2 s, 3,072 at 250 ms (Arbitrum). A rollup block can reorg until the L1 block holding its batch is final.
+ */
+export function morphoDiscoveryOverlapBlocks(blockTimeMs = 12_000n) {
+  const bt = BigInt(blockTimeMs);
+  if (bt <= 0n) throw new SafetyError("INVALID_INPUT", "blockTimeMs must be > 0");
+  const n = (MORPHO_DISCOVERY_OVERLAP_BLOCKS * 12_000n + bt - 1n) / bt;
+  return n < MORPHO_DISCOVERY_OVERLAP_BLOCKS ? MORPHO_DISCOVERY_OVERLAP_BLOCKS : n > BigInt(MORPHO_DISCOVERY_MAX_BLOCKS) ? BigInt(MORPHO_DISCOVERY_MAX_BLOCKS) : n;
+}
 /** eth_getLogs per market per cycle, refused range probes included. */
 export const MORPHO_DISCOVERY_MAX_REQUESTS = 16;
 /** Accepted reads after which a remembered refused span is forgotten and the chunk may probe above it again. */
@@ -962,12 +974,12 @@ export const MORPHO_DISCOVERY_LAG_RESET_CYCLES = 64;
 /**
  * Borrow-log discovery of one market over the window [head - maxBlocks + 1, head], incremental when `seen` (one object
  * per market, kept across cycles) is given. `seen` holds exactly what was read: byBlock (block -> borrowers) for the
- * contiguous scanned range [lo, hi], `fin` (every scanned block below it was read at least 64 blocks deep and is never
+ * contiguous scanned range [lo, hi], `fin` (every scanned block below it was read at least `overlapBlocks` deep and is never
  * read again), `chunk` (the span of the next read), `ceil` (the smallest span refused since it was last forgotten)
  * and `okRun` (accepted reads since the last refusal).
  *
  *   tail      [max(windowStart, fin), head] is read again every cycle, oldest block first, and REPLACES what was stored
- *             for those blocks: new blocks, plus everything first read shallower than the 64-block overlap. A Borrow
+ *             for those blocks: new blocks, plus everything first read shallower than the reorg overlap. A Borrow
  *             that a reorg moved or removed moves or disappears here too.
  *   backfill  [windowStart, lo - 1], newest block first: the part of the window an earlier cycle could not read.
  *   chunks    every read is at most `chunk` blocks. A range-limit answer halves the span just asked (down to 1 block),
@@ -984,15 +996,15 @@ export const MORPHO_DISCOVERY_LAG_RESET_CYCLES = 64;
  *   bounds    at most MORPHO_DISCOVERY_MAX_REQUESTS requests per cycle; blocks below the window are dropped.
  *
  * Invariant: when a cycle returns no error and no backlog, [lo, hi] is the whole window and the borrowers are exactly
- * those of a stateless scan of that window at this head, as long as no reorg replaces a block more than 64 below the
+ * those of a stateless scan of that window at this head, as long as no reorg replaces a block more than `overlapBlocks` below the
  * highest head already scanned (a head further back than `fin`, or a gap wider than the window, starts over). Any
  * other cycle returns the borrowers already known, the error, and the count of window blocks still unread. With no
  * `seen` the same code is one stateless scan. Never throws.
  */
-async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumber: head, maxBlocks, seen = null }) {
+async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumber: head, maxBlocks, seen = null, overlapBlocks = MORPHO_DISCOVERY_OVERLAP_BLOCKS }) {
   const win = BigInt(maxBlocks);
   const start = head >= win ? head - win + 1n : 0n;
-  const deep = head >= MORPHO_DISCOVERY_OVERLAP_BLOCKS ? head + 1n - MORPHO_DISCOVERY_OVERLAP_BLOCKS : 0n;
+  const deep = head >= overlapBlocks ? head + 1n - overlapBlocks : 0n;
   const st = seen ?? {};
   const lagged = st.byBlock instanceof Map && st.lo > head + 1n && Number.isSafeInteger(st.lagRun) && st.lagRun >= MORPHO_DISCOVERY_LAG_RESET_CYCLES;
   if (!(st.byBlock instanceof Map) || st.hi < start || head < st.fin || lagged) Object.assign(st, { lo: head + 1n, hi: head, fin: head + 1n, byBlock: new Map(), lagRun: 0 });
@@ -1136,7 +1148,9 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
     const memo = morphoState ? (morphoState.discovery ??= new Map()) : null;
     const found = await mapLimit([...templates], 8, async ([marketId, tmpl]) => {
       const seen = memo ? memo.get(marketId) ?? memo.set(marketId, {}).get(marketId) : null;
-      const d = await discoverMarketBorrowersBounded({ rpc, morpho: cfg.morpho, marketId, headNumber: head.number, maxBlocks: cfg.discoveryBlocks, seen });
+      const d = await discoverMarketBorrowersBounded({
+        rpc, morpho: cfg.morpho, marketId, headNumber: head.number, maxBlocks: cfg.discoveryBlocks, seen, overlapBlocks: morphoDiscoveryOverlapBlocks(cfg.blockTimeMs ?? 12_000n),
+      });
       if (d.error) discoveryErrors.push({ marketId, ...d.error });
       discoveryBacklogBlocks += d.backlog;
       return { marketId, tmpl, borrowers: d.borrowers };
