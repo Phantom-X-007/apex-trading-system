@@ -1,6 +1,8 @@
 // W68 review round (PR #759): the flash sizer must find the optimum of any monotone quote, not only concave
 // ones. Each case below failed on the geometric-seed + golden-section head (bdcfb547) and passes with the
-// branch-and-bound search. Offline only: pure BigInt quotes and a mocked multicall, no network, no keys.
+// branch-and-bound search. Round 3 (#759): the search is eps-optimal (EPS_BPS = 1, 0.01% or one wei) and
+// stops a smooth peak after STALL_SPLITS splits without an eps gain, so each case asserts its round-2 value
+// or a result within eps of it. Offline only: pure BigInt quotes and a mocked multicall, no network, no keys.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -9,7 +11,7 @@ import test from "node:test";
 import { functionSelector } from "../../../keepers_evm/evm_live_signer.mjs";
 import { getDy } from "../../../stablecoin_depeg_bot/stableswap_math.mjs";
 import { aggregateFluidBranchCascade } from "../../fluid_live_discovery.mjs";
-import { makeFluidSwapQuote, sizeFlashloan } from "../../flashloan_optimal_sizer.mjs";
+import { EPS_BPS, makeFluidSwapQuote, sizeFlashloan } from "../../flashloan_optimal_sizer.mjs";
 import { loadRunnerConfig, runScanOnce } from "../../univ4_fluid_runner.mjs";
 import { padAddress, padUint256, ZERO_ADDRESS } from "../../rpc_safety.mjs";
 import { legacyGridSizeFlashloan } from "../fixtures/legacy_grid_sizer.mjs";
@@ -21,6 +23,19 @@ const usd = (n) => n * E6;
 const MAX_U128 = (1n << 128n) - 1n;
 // Documented per-source worst case: 128 capacity probes + 129 seeds + 2 refines of 192 + 2,048 splits.
 const QUOTE_BOUND = 2_689;
+
+/** eps in raw units for an incumbent raw profit: max(one wei of net, EPS_BPS of the profit). */
+const epsRaw = (profit, { weiNumerator, weiDenominator }) => {
+  const unit = (weiDenominator + weiNumerator - 1n) / weiNumerator;
+  const rel = profit > 0n ? profit * EPS_BPS / 10_000n : 0n;
+  return rel > unit ? rel : unit;
+};
+/** A reference net (wei) minus eps of its raw profit, rounded the sizer's way: the floor the result must reach. */
+const epsFloorWei = (refNetWei, cfg) => {
+  const gas = cfg.gasUnits * cfg.baseFeePerGasWei + cfg.l1DataFeeWei;
+  const refRaw = ((refNetWei + gas) * cfg.weiDenominator + cfg.weiNumerator - 1n) / cfg.weiNumerator;
+  return ((refRaw - epsRaw(refRaw, cfg)) * cfg.weiNumerator) / cfg.weiDenominator - gas;
+};
 
 const counted = (quote) => {
   const fn = (x) => { fn.calls += 1; return quote(x); };
@@ -81,17 +96,22 @@ test("Fluid 3-branch cascade into a Fluid T1 pool: global optimum at the bonus b
   const fresh = sizeFlashloan({ ...cfg, quote: q });
   const legacy = legacyGridSizeFlashloan({ ...cfg, quote });
   // Head bdcfb547: $38,024.88 borrow, 93723506905926493 wei. Legacy grid: $219,946.29, 353300423313016243 wei.
+  // Round 2 (exact): $219,999.999991, 353614432646035567 wei. Round 3: $219,999.999964, one raw unit less.
   assert.ok(fresh.netProfitWei >= legacy.netProfitWei, `${fresh.netProfitWei} < legacy ${legacy.netProfitWei}`);
-  assert.equal(fresh.borrowAmount, 219_999_999_991n);
-  assert.equal(fresh.netProfitWei, 353_614_432_646_035_567n);
-  // The bound closed: no lattice point within +-2,000 raw units beats it, and the dense $100 grid does not either.
+  assert.ok(fresh.netProfitWei >= epsFloorWei(353_614_432_646_035_567n, cfg), `${fresh.netProfitWei} below eps of round 2`);
+  assert.ok(fresh.borrowAmount > usd(219_999n) && fresh.borrowAmount <= usd(220_000n), `${fresh.borrowAmount}`);
+  // No lattice point within +-2,000 raw units beats it by eps, and the dense $100 grid does not either.
+  const best = quote(fresh.borrowAmount) - fresh.borrowAmount;
+  const eps = epsRaw(best, cfg);
   for (let x = fresh.borrowAmount - 2_000n; x <= fresh.borrowAmount + 2_000n; x++) {
-    assert.ok(quote(x) - x <= quote(fresh.borrowAmount) - fresh.borrowAmount);
+    assert.ok(quote(x) - x < best + eps);
   }
   for (let x = usd(100n); x <= cascade.debtAmt; x += usd(100n)) {
-    assert.ok(quote(x) - x <= quote(fresh.borrowAmount) - fresh.borrowAmount, `$100 grid point ${x}`);
+    assert.ok(quote(x) - x < best + eps, `$100 grid point ${x}`);
   }
-  assert.ok(q.calls <= QUOTE_BOUND, `${q.calls} quotes`);
+  // The refine after the bonus branch is found lands on its edge; 128 splits later the search stops (the
+  // round-2 search spent 2,147 quotes certifying the same point).
+  assert.ok(q.calls <= 400, `${q.calls} quotes`);
 });
 
 test("runScanOnce: both cascade vaults are sized at the bonus branch edge (head dropped one and kept $378 of the other)", async () => {
@@ -240,7 +260,7 @@ test("flat profit plateau before a later peak: exact (head kept 2048 / 90, legac
   assert.equal(fresh.netProfitWei, 640n);
 });
 
-test("every seed loses, the only profit sits inside (1024, 2048): exact (head returned null)", () => {
+test("every seed loses, the only profit sits inside (1024, 2048): found, within eps of exact (head returned null)", () => {
   const quote = (x) => {
     const base = x - (x + 99n) / 100n; // a 1% loss everywhere
     if (x <= 1100n || x >= 1900n) return base;
@@ -249,9 +269,13 @@ test("every seed loses, the only profit sits inside (1024, 2048): exact (head re
   for (let i = 1n; i <= 100_000n; i <<= 1n) assert.ok(quote(i) - i < 0n, "fixture: every seed loses");
   const fresh = sizeFlashloan({ ...small, quote });
   const dense = denseOptimum({ ...small, maxBorrow: 4_096n, quote });
-  assert.deepEqual({ borrowAmount: fresh.borrowAmount, netProfitWei: fresh.netProfitWei }, dense);
-  assert.equal(fresh.borrowAmount, 1500n);
-  assert.equal(fresh.netProfitWei, 15n);
+  assert.deepEqual(dense, { borrowAmount: 1500n, netProfitWei: 15n });
+  // The unit staircase (1% fee rounding) makes 1500 a one-unit spike over a 24-unit plateau; round 2 found it
+  // after 517 splits. Round 3 stops 128 splits after the pocket and keeps 24 of 25 raw units (eps = 1 unit),
+  // reporting the open bound honestly.
+  assert.ok(fresh.borrowAmount > 1100n && fresh.borrowAmount < 1900n, `${fresh.borrowAmount}`);
+  assert.ok(fresh.netProfitWei >= epsFloorWei(dense.netProfitWei, small), `${fresh.netProfitWei}`);
+  assert.ok(fresh.optimalityGapRaw > 0n);
 });
 
 test("randomized monotone quotes on small lattices: exact dense optimum, never below the legacy grid", () => {
@@ -281,6 +305,8 @@ test("randomized monotone quotes on small lattices: exact dense optimum, never b
     const dense = denseOptimum({ ...cfg, quote });
     const legacy = legacyGridSizeFlashloan({ ...cfg, quote });
     assert.deepEqual(fresh && { borrowAmount: fresh.borrowAmount, netProfitWei: fresh.netProfitWei }, dense, `trial ${trial}`);
+    // eps = 1 raw unit here and the lattice fits the budget, so the search closes and certifies exactness.
+    if (fresh) assert.equal(fresh.optimalityGapRaw, 0n, `trial ${trial}`);
     assert.ok((fresh?.netProfitWei ?? 0n) >= (legacy?.netProfitWei ?? 0n), `trial ${trial}`);
     if (fresh) sized += 1;
   }

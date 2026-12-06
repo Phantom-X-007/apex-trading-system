@@ -102,9 +102,9 @@ test("optimum found within tolerance for capacities from 10x to 10,000x the opti
     assert.ok(rawProfit(cycleQuote, fresh.borrowAmount) >= OPT.p - 4n, `${mult}x profit`);
     const gap = fresh.borrowAmount > OPT.x ? fresh.borrowAmount - OPT.x : OPT.x - fresh.borrowAmount;
     assert.ok(gap * 1000n <= OPT.x, `${mult}x size ${fresh.borrowAmount} vs ${OPT.x}`);
-    // A smooth peak never closes the monotone bound, so the search spends its 2,048 splits; the documented
-    // per-source ceiling is 128 capacity probes + 129 seeds + 2 refines of 192 + 2,048 splits = 2,689.
-    assert.ok(quotes <= 2_689, `${mult}x used ${quotes} quotes`);
+    // A smooth peak never closes the monotone bound; round 3 stops it STALL_SPLITS splits after the
+    // golden-section refine (round 2 spent the whole 2,048-split budget here).
+    assert.ok(quotes <= 400, `${mult}x used ${quotes} quotes`);
     assert.ok(fresh.netProfitWei >= (legacy?.netProfitWei ?? 0n));
     rows.push(`${mult}x cap: new ${fresh.borrowAmount} (${quotes} quotes) old ${legacy?.borrowAmount ?? "null"}`);
   }
@@ -131,7 +131,8 @@ test("a V4 curve whose quote fails past its verified ticks returns the best quot
   for (const cap of [usd(100_000_000n), usd(1_000_000_000n), usd(2_000_000_000n)]) {
     const fresh = sizeFlashloan({ ...common, quote, sources: morpho(cap) });
     assert.ok(fresh, "a quote failure past the ticks must cap the search, not drop the opportunity");
-    assert.ok(fresh.borrowAmount <= frontier && fresh.borrowAmount >= frontier - 16n);
+    // Rounding makes the last raw units a plateau: the smallest amount with the frontier's profit wins the tie.
+    assert.ok(fresh.borrowAmount <= frontier && fresh.borrowAmount >= frontier - 1_000n, `${fresh.borrowAmount}`);
     assert.ok(rawProfit(quote, fresh.borrowAmount) >= rawProfit(quote, frontier));
   }
 });
@@ -159,13 +160,17 @@ test("per-source fees and best-net source selection are unchanged (0 bp Morpho/B
   const aaveOnly = sizeFlashloan({ ...common, quote: cycleQuote, sources: [sources[0]] });
   // The deep 5 bp Aave source at its own optimum nets more than the capped 0 bp sources.
   assert.equal(fresh.source.kind, "AAVE");
-  assert.deepEqual(fresh, aaveOnly);
+  // Same plan; only the certified gap differs (the other sources' probes tighten it).
+  const { optimalityGapRaw: gapAll, ...plan } = fresh;
+  const { optimalityGapRaw: gapAave, ...aavePlan } = aaveOnly;
+  assert.deepEqual(plan, aavePlan);
+  assert.ok(gapAll <= gapAave);
   assert.equal(fresh.flashFee, (fresh.borrowAmount * 5n + 5_000n) / 10_000n);
   const aaveRef = referenceOptimum(cycleQuote, usd(1_000_000n), 5n);
   assert.ok(rawProfit(cycleQuote, fresh.borrowAmount, 5n) >= aaveRef.p - 4n);
   // Return shape is unchanged.
   const legacy = legacyGridSizeFlashloan({ ...common, quote: cycleQuote, sources });
-  assert.deepEqual(Object.keys(fresh).sort(), Object.keys(legacy).sort());
+  assert.deepEqual(Object.keys(fresh).sort(), [...Object.keys(legacy), "optimalityGapRaw"].sort());
 });
 
 test("never worse than the old 4,096-lot grid on the existing fixtures and the capacity sweep", () => {
