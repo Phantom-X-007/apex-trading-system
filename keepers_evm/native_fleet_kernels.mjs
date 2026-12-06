@@ -749,7 +749,9 @@ export async function loadNativeKeeperKernels({
   if (crossCheckEvery !== null && (!Number.isSafeInteger(crossCheckEvery) || crossCheckEvery < 1 || crossCheckEvery > 1_000_000)) {
     throw new RangeError("crossCheckEvery must be a safe integer in [1, 1000000]");
   }
-  if (registry.loaded && !force) return nativeKeeperKernelsStatus();
+  // Never reuse a cached load across an armed/disarmed transition or past an armed demotion latch.
+  const mustReload = armed !== registry.armedMode || (armed && armedDemotionLatch !== null);
+  if (registry.loaded && !force && !mustReload) return nativeKeeperKernelsStatus();
   resetNativeKeeperKernels();
   registry.loaded = true;
   registry.armedMode = armed;

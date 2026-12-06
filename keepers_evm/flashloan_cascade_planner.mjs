@@ -57,6 +57,7 @@ const MAX_POOLS = 16;
 const MAX_LENDERS = 16;
 const MAX_CANDIDATES = 4_096;
 const MAX_SNIPE_BLOCKS = 1_000_000n;
+const MAX_REFINE_ROUNDS = 12;
 const U256_MAX = (1n << 256n) - 1n;
 
 // -----------------------------------------------------------------------------
@@ -207,12 +208,12 @@ export function poolAmountOut(pool, amountIn) {
     // getNextSqrtPriceFromAmount0RoundingUp, then getAmount1Delta rounding down.
     const num = L * Q96;
     let next = ceilDiv(num * sqrtP, num + amt * sqrtP);
-    if (pool.sqrtPriceLimitX96 !== null && next < pool.sqrtPriceLimitX96) next = pool.sqrtPriceLimitX96;
+    if (pool.sqrtPriceLimitX96 != null && next < pool.sqrtPriceLimitX96) next = pool.sqrtPriceLimitX96;
     return (L * (sqrtP - next)) / Q96;
   }
   // getNextSqrtPriceFromAmount1RoundingDown, then getAmount0Delta rounding down.
   let next = sqrtP + (amt * Q96) / L;
-  if (pool.sqrtPriceLimitX96 !== null && next > pool.sqrtPriceLimitX96) next = pool.sqrtPriceLimitX96;
+  if (pool.sqrtPriceLimitX96 != null && next > pool.sqrtPriceLimitX96) next = pool.sqrtPriceLimitX96;
   return ((L * Q96 * (next - sqrtP)) / next) / sqrtP;
 }
 
@@ -252,6 +253,26 @@ export function quoteSplitSwap(pools, amountIn, { chunks = 32n } = {}) {
     amountOut += outs[i];
     if (alloc[i] > 0n) allocations.push({ poolId: pools[i].id, kind: pools[i].kind, amountIn: alloc[i], amountOut: outs[i] });
   }
+  // Never return less than the best single pool; on a tie prefer the single hop.
+  if (amountIn > 0n) {
+    let bestIdx = -1;
+    let bestSingle = -1n;
+    for (let i = 0; i < pools.length; i += 1) {
+      const o = poolAmountOut(pools[i], amountIn);
+      if (o > bestSingle) {
+        bestSingle = o;
+        bestIdx = i;
+      }
+    }
+    if (bestSingle > amountOut || (bestSingle === amountOut && allocations.length > 1)) {
+      const pool = pools[bestIdx];
+      return {
+        amountIn,
+        amountOut: bestSingle,
+        allocations: [{ poolId: pool.id, kind: pool.kind, amountIn, amountOut: bestSingle }],
+      };
+    }
+  }
   return { amountIn, amountOut, allocations };
 }
 
@@ -265,30 +286,52 @@ export function quoteSplitSwapValidated(pools, amountIn, opts = {}) {
 // -----------------------------------------------------------------------------
 
 /**
- * Grid + two refinement rounds. `evaluate(x)` returns `{ net, ... }` or null (infeasible).
- * Higher `net` wins; ties keep the smaller x.
+ * Deterministic integer search. Round 0 probes a linear grid plus geometric points xmax >> k down to 1, so small
+ * optima on a huge range are found. Later rounds refine linearly between the probes that bracket the best point,
+ * until the bracket is exhausted (every integer probed) or MAX_REFINE_ROUNDS is hit.
+ * `evaluate(x)` returns `{ x, net, ... }` or null (infeasible). Higher `net` wins; ties keep the smaller x.
  */
-function maximizeOverRange(xmax, evaluate, grid) {
+function maximizeOverRange(xmax, evaluate, grid, seeds = []) {
   if (xmax <= 0n) return null;
   let best = null;
+  const seen = new Set();
+  const probes = [];
   const consider = (x) => {
+    if (x <= 0n || x > xmax || seen.has(x)) return;
+    seen.add(x);
+    probes.push(x);
     const r = evaluate(x);
     if (r === null) return;
     if (best === null || r.net > best.net || (r.net === best.net && r.x < best.x)) best = r;
   };
-  let lo = 0n;
-  let hi = xmax;
-  for (let round = 0; round < 3; round += 1) {
+  const steps0 = xmax < grid ? xmax : grid;
+  for (let k = 1n; k <= steps0; k += 1n) consider((xmax * k) / steps0);
+  for (let g = xmax >> 1n; g > 0n; g >>= 1n) consider(g);
+  for (const sd of seeds) consider(sd);
+  for (let round = 0; round < MAX_REFINE_ROUNDS && best !== null; round += 1) {
+    const anchor = best.x;
+    let lo = 0n;
+    let hi = xmax + 1n;
+    for (const x of probes) {
+      if (x < anchor && x > lo) lo = x;
+      if (x > anchor && x < hi) hi = x;
+    }
+    if (hi > xmax) hi = xmax;
     const span = hi - lo;
-    if (span <= 0n) break;
+    if (span <= 1n) break;
     const steps = span < grid ? span : grid;
-    for (let k = 1n; k <= steps; k += 1n) consider(lo + (span * k) / steps);
-    if (best === null) break;
-    const step = span / steps;
-    lo = maxBig(0n, best.x - step);
-    hi = minBig(xmax, best.x + step);
+    const before = probes.length;
+    for (let k = 1n; k < steps; k += 1n) consider(lo + (span * k) / steps);
+    if (probes.length === before) break;
   }
   return best;
+}
+
+/** Keep the better of two search results (higher net, then smaller x). */
+function better(a, b) {
+  if (a === null) return b;
+  if (b === null) return a;
+  return b.net > a.net || (b.net === a.net && b.x < a.x) ? b : a;
 }
 
 // -----------------------------------------------------------------------------
@@ -389,6 +432,7 @@ export function sizeEvmFlashloanLiquidation(input) {
   const gasUnits = big(input.gasUnits, "gasUnits", { min: 1n, max: 30_000_000n });
   const gasPriceWei = big(input.gasPriceWei, "gasPriceWei");
   const minNetProfitDebt = optBig(input.minNetProfitDebt, "minNetProfitDebt", 1n, { min: 1n });
+  const minNetProfitWei = optBig(input.minNetProfitWei, "minNetProfitWei", 1n, { min: 1n });
   const grid = optBig(input.grid, "grid", 32n, { min: 2n, max: MAX_GRID });
   const splitChunks = optBig(input.splitChunks, "splitChunks", 32n, { min: 1n, max: MAX_SPLIT_CHUNKS });
 
@@ -404,26 +448,45 @@ export function sizeEvmFlashloanLiquidation(input) {
     return q;
   };
 
-  const perLender = [];
-  for (const lender of lenders) {
+  const evaluateFor = (lender) => (x) => {
+    const safe = dustSafeDebt(p, cf.maxLiquidatableDebt, x);
+    if (safe === 0n) return null;
+    const o = aaveLiquidationOutcome(p, cf.maxLiquidatableDebt, safe);
+    if (o.dustRevert || o.debtToCover === 0n || o.debtToCover > lender.capacity) return null;
+    const q = swap(o.collateralToLiquidator);
+    const fee = flashFee(o.debtToCover, lender.feeBps);
+    const net = q.amountOut - o.debtToCover - fee - gasCostDebt;
+    // x is the requested debtToCover passed to liquidationCall; o.debtToCover is what Aave actually pulls.
+    return { x: safe, net, outcome: o, swap: q, fee };
+  };
+  const searched = lenders.map((lender) => {
     const xmax = minBig(cf.maxLiquidatableDebt, lender.capacity);
-    const best = maximizeOverRange(
-      xmax,
-      (x) => {
-        const safe = dustSafeDebt(p, cf.maxLiquidatableDebt, x);
-        if (safe === 0n) return null;
-        const o = aaveLiquidationOutcome(p, cf.maxLiquidatableDebt, safe);
-        if (o.dustRevert || o.debtToCover === 0n || o.debtToCover > lender.capacity) return null;
-        const q = swap(o.collateralToLiquidator);
-        const fee = flashFee(o.debtToCover, lender.feeBps);
-        const net = q.amountOut - o.debtToCover - fee - gasCostDebt;
-        return { x: safe, net, outcome: o, swap: q, fee };
-      },
-      grid,
-    );
+    return { lender, xmax, best: maximizeOverRange(xmax, evaluateFor(lender), grid) };
+  });
+  // Cross-seed: every lender also tries every other lender's best size, so a cheaper lender with at least the
+  // same capacity can never lose to a costlier one because of search granularity.
+  for (const s1 of searched) {
+    const ev = evaluateFor(s1.lender);
+    for (const s2 of searched) {
+      if (s2 === s1 || s2.best === null || s2.best.x > s1.xmax) continue;
+      s1.best = better(s1.best, ev(s2.best.x));
+    }
+  }
+  const perLender = [];
+  for (const { lender, xmax, best } of searched) {
     if (best === null) {
       perLender.push({ lender: lender.id, feeBps: lender.feeBps, feasible: false, reason: xmax === 0n ? "NO_CAPACITY" : "DUST_ZONE" });
       continue;
+    }
+    // Round trip: replaying the emitted debtToCover must reproduce the same outcome and never hit the dust revert.
+    const replay = aaveLiquidationOutcome(p, cf.maxLiquidatableDebt, best.x);
+    if (
+      replay.dustRevert ||
+      replay.debtToCover !== best.outcome.debtToCover ||
+      replay.collateralToLiquidator !== best.outcome.collateralToLiquidator ||
+      replay.protocolFee !== best.outcome.protocolFee
+    ) {
+      fail("ROUND_TRIP_MISMATCH", `Aave replay of debtToCover=${best.x} does not reproduce the planned outcome`);
     }
     perLender.push({
       lender: lender.id,
@@ -431,7 +494,7 @@ export function sizeEvmFlashloanLiquidation(input) {
       feeBps: lender.feeBps,
       feasible: true,
       borrowAmount: best.outcome.debtToCover,
-      debtToCover: best.outcome.debtToCover,
+      debtToCover: best.x,
       collateralSeized: best.outcome.collateralToLiquidator,
       protocolFee: best.outcome.protocolFee,
       swapOut: best.swap.amountOut,
@@ -454,7 +517,10 @@ export function sizeEvmFlashloanLiquidation(input) {
       winner = c;
     }
   }
-  const profitable = winner !== null && winner.netProfitDebt >= minNetProfitDebt;
+  const profitable =
+    winner !== null &&
+    winner.netProfitDebt >= minNetProfitDebt &&
+    debtUnitsToWei(winner.netProfitDebt, debtUnitsPerEth) >= minNetProfitWei;
   const plan = profitable
     ? {
         ...winner,
@@ -512,7 +578,14 @@ function parseComet(raw) {
       return c.reserves;
     })(),
     targetReserves: big(c.targetReserves, "comet.targetReserves"),
-    assets,
+    assets: (() => {
+      const names = new Set();
+      for (const a of assets) {
+        if (names.has(a.asset)) fail("DUPLICATE_COMET_ASSET", `comet asset ${a.asset} listed twice`);
+        names.add(a.asset);
+      }
+      return assets;
+    })(),
   };
 }
 
@@ -531,6 +604,7 @@ export function planCompoundV3AtomicAbsorbBuy(input) {
   const absorbGasPerAccount = optBig(i.absorbGasPerAccount, "absorbGasPerAccount", 150_000n, { min: 1n });
   const baseGasUnits = optBig(i.baseGasUnits, "baseGasUnits", 120_000n);
   const minNetProfitBase = optBig(i.minNetProfitBase, "minNetProfitBase", 1n, { min: 1n });
+  const minNetProfitWei = optBig(i.minNetProfitWei, "minNetProfitWei", 1n, { min: 1n });
   const grid = optBig(i.grid, "grid", 32n, { min: 2n, max: MAX_GRID });
   const splitChunks = optBig(i.splitChunks, "splitChunks", 32n, { min: 1n, max: MAX_SPLIT_CHUNKS });
 
@@ -540,9 +614,12 @@ export function planCompoundV3AtomicAbsorbBuy(input) {
   const absorbed = new Map();
   let absorbedDebtBase = 0n;
   let absorbedValueBase = 0n;
+  const seenAccounts = new Set();
   for (const [k, rawB] of arr(i.borrowers, "borrowers", { max: 64 }).entries()) {
     const b = obj(rawB, `borrowers[${k}]`);
     const account = str(b.account, `borrowers[${k}].account`);
+    if (seenAccounts.has(account.toLowerCase())) fail("DUPLICATE_BORROWER", `borrower ${account} listed twice`);
+    seenAccounts.add(account.toLowerCase());
     if (b.isLiquidatable !== true) {
       skipped.push({ account, reason: "NOT_LIQUIDATABLE" });
       continue;
@@ -573,43 +650,69 @@ export function planCompoundV3AtomicAbsorbBuy(input) {
   }
 
   const absorbGas = absorbGasPerAccount * BigInt(accounts.length);
+  const assetOrder = new Map(comet.assets.map((a, k) => [a.asset, k]));
+
+  // Best single buyCollateral leg for asset `a` with at most `cap` base units and lender fee `feeBps`.
+  const bestLeg = (a, cap, feeBps) => {
+    const available = a.collateralReserves + (absorbed.get(a.asset) ?? 0n);
+    if (available === 0n || cap === 0n) return null;
+    // Largest base amount whose quote stays within available reserves (buyCollateral reverts InsufficientReserves).
+    let hiBase = cap;
+    if (cometQuoteCollateral(comet, a, hiBase) > available) {
+      let lo = 0n;
+      let hi = hiBase;
+      while (hi - lo > 1n) {
+        const mid = (lo + hi) / 2n;
+        if (cometQuoteCollateral(comet, a, mid) > available) hi = mid;
+        else lo = mid;
+      }
+      hiBase = lo;
+    }
+    const legGasCost = gasCostInDebtUnits(a.gasUnits * gasPriceWei, baseUnitsPerEth);
+    const best = maximizeOverRange(
+      hiBase,
+      (x) => {
+        const collateralOut = cometQuoteCollateral(comet, a, x);
+        if (collateralOut === 0n) return null;
+        const q = quoteSplitSwap(a.pools, collateralOut, { chunks: splitChunks });
+        const fee = flashFee(x, feeBps);
+        return { x, net: q.amountOut - x - fee - legGasCost, collateralOut, swap: q, fee };
+      },
+      grid,
+    );
+    return best === null || best.net <= 0n ? null : best;
+  };
+
   const perLender = [];
   for (const lender of lenders) {
-    let remaining = lender.capacity;
-    const legs = [];
-    let gasUnits = baseGasUnits + absorbGas;
+    // Rank assets by their stand-alone leg profit, then buy in that order. Each buyCollateral call reverts
+    // NotForSale() once reserves reach targetReserves, and every buy adds its baseAmount to reserves.
+    const ranked = [];
     for (const a of comet.assets) {
-      const available = a.collateralReserves + (absorbed.get(a.asset) ?? 0n);
-      if (available === 0n || remaining === 0n) continue;
-      // Largest base amount whose quote stays within available reserves (buyCollateral reverts InsufficientReserves).
-      let hiBase = remaining;
-      if (cometQuoteCollateral(comet, a, hiBase) > available) {
-        let lo = 0n;
-        let hi = hiBase;
-        while (hi - lo > 1n) {
-          const mid = (lo + hi) / 2n;
-          if (cometQuoteCollateral(comet, a, mid) > available) hi = mid;
-          else lo = mid;
-        }
-        hiBase = lo;
+      const r = bestLeg(a, lender.capacity, lender.feeBps);
+      if (r !== null) ranked.push({ a, net: r.net });
+    }
+    ranked.sort((u, v) => (u.net !== v.net ? (u.net > v.net ? -1 : 1) : assetOrder.get(u.a.asset) - assetOrder.get(v.a.asset)));
+    let remaining = lender.capacity;
+    let runningReserves = reservesAfter;
+    const legs = [];
+    const droppedLegs = [];
+    let gasUnits = baseGasUnits + absorbGas;
+    for (const { a } of ranked) {
+      if (runningReserves >= comet.targetReserves) {
+        droppedLegs.push({ asset: a.asset, reason: "NOT_FOR_SALE" });
+        continue;
       }
-      const legGasCost = gasCostInDebtUnits(a.gasUnits * gasPriceWei, baseUnitsPerEth);
-      const best = maximizeOverRange(
-        hiBase,
-        (x) => {
-          const collateralOut = cometQuoteCollateral(comet, a, x);
-          if (collateralOut === 0n) return null;
-          const q = quoteSplitSwap(a.pools, collateralOut, { chunks: splitChunks });
-          const fee = flashFee(x, lender.feeBps);
-          return { x, net: q.amountOut - x - fee - legGasCost, collateralOut, swap: q, fee };
-        },
-        grid,
-      );
-      if (best === null || best.net <= 0n) continue;
+      const best = bestLeg(a, remaining, lender.feeBps);
+      if (best === null) {
+        droppedLegs.push({ asset: a.asset, reason: remaining === 0n ? "NO_CAPACITY" : "NOT_PROFITABLE" });
+        continue;
+      }
       remaining -= best.x;
       gasUnits += a.gasUnits;
       legs.push({
         asset: a.asset,
+        reservesBefore: runningReserves,
         baseAmount: best.x,
         minAmount: best.collateralOut,
         collateralOut: best.collateralOut,
@@ -618,6 +721,7 @@ export function planCompoundV3AtomicAbsorbBuy(input) {
         flashFee: best.fee,
         netProfitBase: best.net,
       });
+      runningReserves += best.x;
     }
     const borrow = legs.reduce((s, l) => s + l.baseAmount, 0n);
     const fee = flashFee(borrow, lender.feeBps);
@@ -634,7 +738,9 @@ export function planCompoundV3AtomicAbsorbBuy(input) {
       gasUnits,
       gasCostBase,
       netProfitBase: legs.length > 0 ? swapOut - borrow - fee - gasCostBase : 0n,
+      reservesAfterBuys: runningReserves,
       legs,
+      droppedLegs,
     });
   }
 
@@ -650,7 +756,10 @@ export function planCompoundV3AtomicAbsorbBuy(input) {
       winner = c;
     }
   }
-  const profitable = winner !== null && winner.netProfitBase >= minNetProfitBase;
+  const profitable =
+    winner !== null &&
+    winner.netProfitBase >= minNetProfitBase &&
+    debtUnitsToWei(winner.netProfitBase, baseUnitsPerEth) >= minNetProfitWei;
   let plan = null;
   if (profitable) {
     const steps = [{ op: "ABSORB", comet: comet.address, absorber, accounts: [...accounts] }];
@@ -771,13 +880,15 @@ export function planSkyDutchAuctionSnipe(input) {
   const gasCostWad = big(i.gasCostWad, "gasCostWad");
   const minNetProfitWad = optBig(i.minNetProfitWad, "minNetProfitWad", 1n, { min: 1n });
   const daiUnitsPerEth = optBig(i.daiUnitsPerEth, "daiUnitsPerEth", null, { min: 1n });
+  const minNetProfitWei = optBig(i.minNetProfitWei, "minNetProfitWei", 1n, { min: 1n });
   const grid = optBig(i.grid, "grid", 32n, { min: 2n, max: MAX_GRID });
   const splitChunks = optBig(i.splitChunks, "splitChunks", 32n, { min: 1n, max: MAX_SPLIT_CHUNKS });
 
   const needsRedo = (t) => {
     const dur = t - auction.tic;
     const price = clipperPrice(calc, auction.top, dur);
-    return dur > auction.tail || (price * RAY) / auction.top < auction.cusp;
+    // A zero price is terminal too (covers cusp == 0 with a LinearDecrease that reaches zero).
+    return price === 0n || dur > auction.tail || (price * RAY) / auction.top < auction.cusp;
   };
   const swapCache = new Map();
   const swap = (amount) => {
@@ -792,15 +903,20 @@ export function planSkyDutchAuctionSnipe(input) {
     const price = clipperPrice(calc, auction.top, t - auction.tic);
     if (price === 0n) return null;
     let best = null;
+    const tabWad = ceilDiv(auction.tab, RAY);
     for (const lender of lenders) {
+      // Largest requested amt whose repay fits this lender: any amt when the whole tab fits, else
+      // slice * price <= capacity * RAY.
+      const bound = tabWad <= lender.capacity ? auction.lot : minBig(auction.lot, (lender.capacity * RAY) / price);
       const r = maximizeOverRange(
-        auction.lot,
+        bound,
         (amt) => {
           const tk = clipperTake(auction, amt, price);
           if (tk === null || tk.oweWad > lender.capacity) return null;
           const q = swap(tk.slice);
           const fee = flashFee(tk.oweWad, lender.feeBps);
-          return { x: tk.slice, net: q.amountOut - tk.oweWad - fee - gasCostWad, take: tk, swap: q, fee, lender, price };
+          // `amt` is what Clipper.take receives; replaying it reproduces `tk` exactly.
+          return { x: tk.slice, amt, net: q.amountOut - tk.oweWad - fee - gasCostWad, take: tk, swap: q, fee, lender, price };
         },
         grid,
       );
@@ -835,7 +951,9 @@ export function planSkyDutchAuctionSnipe(input) {
   const kMax = lo;
   const ok = (k) => {
     const b = bestAt(nowTs + k * blockTimeSecs);
-    return b !== null && b.net >= minNetProfitWad ? b : null;
+    if (b === null || b.net < minNetProfitWad) return null;
+    if (daiUnitsPerEth !== null && debtUnitsToWei(b.net, daiUnitsPerEth) < minNetProfitWei) return null;
+    return b;
   };
   if (ok(kMax) === null) {
     return { ...base, ready: false, reason: "NEVER_PROFITABLE_BEFORE_REDO", readyNow: false, lastBlockBeforeRedo: currentBlock + kMax, plan: null };
@@ -855,6 +973,10 @@ export function planSkyDutchAuctionSnipe(input) {
   }
   const best = ok(kStar);
   const targetTs = nowTs + kStar * blockTimeSecs;
+  const replay = clipperTake(auction, best.amt, best.price);
+  if (replay === null || replay.slice !== best.take.slice || replay.owe !== best.take.owe || replay.oweWad !== best.take.oweWad) {
+    fail("ROUND_TRIP_MISMATCH", "Clipper.take replay of takeAmt does not reproduce the planned slice/owe");
+  }
   return {
     ...base,
     ready: true,
@@ -870,7 +992,7 @@ export function planSkyDutchAuctionSnipe(input) {
       feeBps: best.lender.feeBps,
       priceRay: best.price,
       optimalLot: best.take.slice,
-      takeAmt: best.take.slice,
+      takeAmt: best.amt,
       takeMaxPriceRay: best.price,
       oweRad: best.take.owe,
       repayWad: best.take.oweWad,
@@ -959,7 +1081,7 @@ export function packCascadeBatch(input) {
     kind: "CASCADE_BATCH",
     mode,
     count: entries.length,
-    totalGasUnits: gas,
+    totalGasUnits: entries.length === 0 ? 0n : gas,
     totalNetProfitWei,
     entries,
     skipped,
