@@ -96,6 +96,11 @@ export const ENTRIES_OFF_MARKER = "APEX_FLEET_ENTRIES_OFF";
 export const GAS_FLOOR_ENTRIES_OFF_MARKER = "APEX_FLEET_GAS_FLOOR_ENTRIES_OFF";
 /** First line of an ENTRIES_OFF this supervisor wrote for a reduce-only restart (released only when the bot is not alive). */
 export const REDUCE_ONLY_ENTRIES_OFF_MARKER = "APEX_FLEET_REDUCE_ONLY_ENTRIES_OFF";
+/**
+ * HALT written by a programmatic hardKillBot() outside GLOBAL_HALT. Never auto-released (it does not start with HALT_MARKER):
+ * the owner deletes it, and that deletion is what clears the bot's hard-kill latch.
+ */
+export const HARD_KILL_HALT_MARKER = "APEX_FLEET_HARD_KILL_HALT";
 /** Set to "1" in the env of a child spawned by a reduce-only restart (and never otherwise). */
 export const REDUCE_ONLY_ENV = "APEX_FLEET_REDUCE_ONLY";
 export const REDUCE_ONLY_DRAIN_REASON = "REDUCE_ONLY_RESTART";
@@ -2114,6 +2119,9 @@ class BotRuntime {
     this.reduceOnlyFailures = 0; // reduce-only runs that ended without the ledger going flat (backoff exponent)
     this.reduceOnlyNextMs = 0;
     this.lastReduceOnly = null;
+    // W69 round 3: hard-kill latch { reason, sinceMs, heldBy: "HALT" | "GLOBAL_HALT" }. While set, no process with this
+    // bot's key starts (reduce-only or normal); cleared only by the owner clearing `heldBy`.
+    this.hardKilled = null;
     this.liveEffective = "0";
     this.gasWatchdog = evaluateGasFloor(spec, null, { liveArmed: false });
   }
@@ -2354,6 +2362,7 @@ export class FleetSupervisor {
     this.haltError = null;
     this.globalHaltWriteFailed = false;
     this.pendingGlobalHalt = null;
+    this.globalHardKilled = null; // { reason, sinceMs }: triggerGlobalHalt({ hardKill: true }); cleared by the owner clearing GLOBAL_HALT
     this.emptyHaltIds = new Map(); // per-bot HALT files this process created EMPTY (disk full): released like HALT_MARKER files
     this.emptyEntriesOffIds = new Map(); // per-bot ENTRIES_OFF files this process created EMPTY (disk full)
     this.statfsImpl = typeof statfsImpl === "function" ? statfsImpl : null;
@@ -2504,6 +2513,7 @@ export class FleetSupervisor {
         reduce_only: b.reduceOnlyRun !== null,
         reduce_only_starts: b.reduceOnlyStarts,
         last_reduce_only: b.lastReduceOnly,
+        hard_kill_latch: b.hardKilled ? { reason: b.hardKilled.reason, since_ms: b.hardKilled.sinceMs, held_by: b.hardKilled.heldBy } : null,
         signer_refusal: b.signerRefusal,
         last_exit: b.lastExit,
         heartbeat: b.heartbeat,
@@ -2549,6 +2559,7 @@ export class FleetSupervisor {
         since_ms: this.haltSinceMs,
         note: this.haltNote,
         error: this.haltError,
+        hard_kill_latch: this.globalHardKilled ? { reason: this.globalHardKilled.reason, since_ms: this.globalHardKilled.sinceMs } : null,
       },
       gas_watchdog: {
         ok: breachedBots.length === 0,
@@ -3560,17 +3571,45 @@ export class FleetSupervisor {
     }
   }
 
-  /** Programmatic immediate-kill escape hatch: aborts any drain and sends SIGTERM immediately. */
+  /**
+   * Programmatic immediate-kill escape hatch: aborts any drain and sends SIGTERM immediately, and LATCHES the bot
+   * (bot.hardKilled) so no process with its key starts again, reduce-only or not, until the owner clears the halt it
+   * was killed under: GLOBAL_HALT when one is engaged, else the bot's own HALT (written here, HARD_KILL_HALT_MARKER, if
+   * absent). The latch is set even when the child is already gone; the return value still says whether one was stopped.
+   */
   hardKillBot(botOrId, reason = "HARD_KILL") {
     const bot = typeof botOrId === "string" ? this.bots.get(botOrId) : botOrId;
-    if (!bot || !bot.alive()) return false;
+    if (!bot) return false;
     const now = this.clock();
     const safeReason = scrubSecrets(String(reason || "HARD_KILL")).slice(0, 80);
+    const heldBy = this.state === "GLOBAL_HALTED" ? "GLOBAL_HALT" : "HALT";
+    bot.hardKilled = { reason: safeReason, sinceMs: now, heldBy };
+    if (heldBy === "HALT" && !this.safeProbe(bot.spec.haltFile).present) this.writeBotHalt(bot, now, `HARD_KILL:${safeReason}`, HARD_KILL_HALT_MARKER);
+    this.emit("BOT_HARD_KILL_LATCHED", { bot: bot.spec.id, reason: safeReason, held_by: heldBy });
+    this.dirty = true;
+    if (!bot.alive()) return false;
     if (bot.state === "DRAINING") {
       this.emit("BOT_DRAIN_ABORTED", { bot: bot.spec.id, reason: safeReason, elapsed_ms: now - (bot.drainStartedMs ?? now) });
     }
     this.emit("BOT_HARD_KILL", { bot: bot.spec.id, pid: bot.pid, reason: safeReason });
     return this.requestStop(bot, this.state === "GLOBAL_HALTED" ? "GLOBAL_HALT_HARD_KILL" : "HARD_KILL", now);
+  }
+
+  /** The hard-kill latch holding `bot` down (its own, then the global one), or null. */
+  hardKillHold(bot) {
+    if (bot.hardKilled) return "BOT_HARD_KILL_LATCH";
+    if (this.globalHardKilled) return "GLOBAL_HARD_KILL_LATCH";
+    return null;
+  }
+
+  /** Emits one refusal event per latch and event type (not one per tick). */
+  emitHardKillRefusal(bot, type, hold) {
+    const latch = bot.hardKilled ?? this.globalHardKilled;
+    latch.refused ??= new Set();
+    const key = `${type}:${bot.spec.id}`;
+    if (latch.refused.has(key)) return;
+    latch.refused.add(key);
+    this.emit(type, { bot: bot.spec.id, reason: hold });
   }
 
   enterGlobalHalt(now, halt, { hardKill = false } = {}) {
@@ -3630,7 +3669,15 @@ export class FleetSupervisor {
     this.haltNote = null;
     this.haltError = null;
     this.releaseOwnHaltMarkers();
+    if (ownerCleared && this.globalHardKilled) {
+      this.globalHardKilled = null;
+      this.emit("GLOBAL_HARD_KILL_LATCH_CLEARED", { by: "GLOBAL_HALT_CLEARED" });
+    }
     for (const bot of this.bots.values()) {
+      if (ownerCleared && bot.hardKilled?.heldBy === "GLOBAL_HALT") {
+        bot.hardKilled = null;
+        this.emit("BOT_HARD_KILL_LATCH_CLEARED", { bot: bot.spec.id, by: "GLOBAL_HALT_CLEARED" });
+      }
       if (ownerCleared) this.resetGasGrace(bot, "GLOBAL_HALT_CLEARED");
       if (bot.state === "DRAINING" && bot.alive() && bot.drainReason === "GLOBAL_HALT") {
         bot.state = "RUNNING";
@@ -3687,6 +3734,11 @@ export class FleetSupervisor {
   triggerGlobalHalt(reason = "SIGNAL_KILLSWITCH", { hardKill = false } = {}) {
     const now = this.clock();
     const safeReason = scrubSecrets(String(reason || "SIGNAL_KILLSWITCH")).slice(0, 160);
+    if (hardKill) {
+      // latched before any child is signalled: no reduce-only (or normal) start until the owner clears GLOBAL_HALT
+      this.globalHardKilled = { reason: safeReason, sinceMs: now };
+      this.emit("GLOBAL_HARD_KILL_LATCHED", { reason: safeReason });
+    }
     this.pendingGlobalHalt = this.haltText(now, safeReason);
     this.persistGlobalHalt();
     this.enterGlobalHalt(now, { present: true, error: this.globalHaltWriteFailed ? "GLOBAL_HALT_WRITE_FAILED" : null }, { hardKill });
@@ -4033,6 +4085,11 @@ export class FleetSupervisor {
           return;
         }
         if (this.mode === "run" && !this.safeProbe(bot.spec.haltFile).present && !this.checkImmediateKill(bot).present) {
+          if (bot.hardKilled?.heldBy === "HALT") {
+            bot.hardKilled = null; // the owner deleted the HALT this hard kill was held by
+            this.emit("BOT_HARD_KILL_LATCH_CLEARED", { bot: bot.spec.id, by: "HALT_CLEARED" });
+          }
+          if (this.hardKillHold(bot)) return; // still latched (a GLOBAL_HALT hard kill): stays down
           this.releaseBotGasFloorEntriesOff(bot);
           bot.state = "PENDING";
           bot.consecutiveFailures = 0;
@@ -4164,6 +4221,12 @@ export class FleetSupervisor {
       this.enterGlobalHalt(now, halt);
       return;
     }
+    const hold = this.hardKillHold(bot);
+    if (hold) {
+      bot.state = "BOT_HALTED";
+      this.emitHardKillRefusal(bot, "BOT_START_REFUSED", hold);
+      return;
+    }
     const env = buildChildEnv(this.env, bot.spec, { fleetLiveArmed: this.fleetLiveArmed });
     bot.liveEffective = env[bot.spec.liveArmedKey] ?? "0";
     if (this.mode !== "once") {
@@ -4221,6 +4284,12 @@ export class FleetSupervisor {
    */
   maybeReduceOnlyRestart(bot, now, reason) {
     if (this.mode !== "run" || !bot.spec.reduceOnlyRestart || bot.alive()) return false;
+    const hold = this.hardKillHold(bot);
+    if (hold) {
+      // a hard kill means no process with the key runs, reduce-only or not
+      this.emitHardKillRefusal(bot, "BOT_REDUCE_ONLY_REFUSED", hold);
+      return false;
+    }
     if (!bot.spec.enabled || !bot.spec.deployed || now < bot.reduceOnlyNextMs) return false;
     const env = buildChildEnv(this.env, bot.spec, { fleetLiveArmed: this.fleetLiveArmed });
     if (env[bot.spec.liveArmedKey] !== "1") return false;
@@ -4408,7 +4477,9 @@ export class FleetSupervisor {
     if (bot.reduceOnlyRun) {
       // A reduce-only child never becomes a normal one: any exit returns the bot to its held state. A run that left the
       // ledger flat resets the backoff; any other end (crash, deadline, refusal) waits min(max, base * 2^n) before the next
-      // reduce-only start, so a bot that cannot reduce never spins; crashes outside GLOBAL_HALT still count toward quarantine.
+      // reduce-only start, so a bot that cannot reduce never spins. A crash counts toward quarantine under every hold,
+      // GLOBAL_HALT included (W69 round 3): the same crash loop quarantines whatever holds the bot, and QUARANTINED is
+      // then kept through the GLOBAL_HALT.
       const run = bot.reduceOnlyRun;
       bot.reduceOnlyRun = null;
       const inv = readBotInventoryStatus(bot.spec);
@@ -4418,10 +4489,6 @@ export class FleetSupervisor {
       bot.reduceOnlyNextMs = now + wait;
       bot.lastReduceOnly = { held_by: run.reason, since_ms: run.sinceMs, ended_ms: now, code: code ?? null, signal: signal ?? null, flat, next_ms: bot.reduceOnlyNextMs };
       this.emit("BOT_REDUCE_ONLY_EXITED", { bot: bot.spec.id, held_by: run.reason, code: code ?? null, signal: signal ?? null, flat, open_positions: inv.open_positions, next_reduce_only_ms: bot.reduceOnlyNextMs });
-      if (this.state === "GLOBAL_HALTED") {
-        bot.state = "GLOBAL_HALTED";
-        return;
-      }
       if (this.state === "STOPPING" || this.state === "STOPPED" || stopReason === "SHUTDOWN") {
         bot.state = "STOPPED";
         return;
@@ -4430,6 +4497,10 @@ export class FleetSupervisor {
       if (!clean) {
         this.recordFailure(bot, now, runtimeMs);
         if (bot.state === "QUARANTINED") return;
+      }
+      if (this.state === "GLOBAL_HALTED") {
+        bot.state = "GLOBAL_HALTED"; // recordFailure's BACKOFF is overridden; the reduce-only backoff above still applies
+        return;
       }
       bot.state = "BOT_HALTED"; // held again; BOT_HALTED releases it to a normal start once nothing holds it any more
       return;

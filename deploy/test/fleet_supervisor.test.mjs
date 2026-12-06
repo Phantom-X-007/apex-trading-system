@@ -19,6 +19,7 @@ import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import * as fleet from "../fleet_supervisor.mjs";
+import { FEED_DURABILITY, MEME_FEED_MAX_FRAME_BYTES, MemeFeedEmitter, buildSampleRelayFrames } from "../solana_laserstream_relay.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SUPERVISOR = path.resolve(HERE, "..", "fleet_supervisor.mjs");
@@ -2509,9 +2510,149 @@ describe("reduce-only restart: a held armed bot with an open position is spawned
     assert.equal(s.of("BOT_REDUCE_ONLY_RESTART")[0].held_by, "GLOBAL_HALT");
   });
 
+  // ---------------------------------------------------------------------------------------------------------------
+  // Review round 3 (W69): a hard kill latches; a reduce-only crash loop quarantines under GLOBAL_HALT too
+  // ---------------------------------------------------------------------------------------------------------------
+
+  /** Advances the injected clock and ticks `n` times: a latched bot must stay down however much time passes. */
+  const idle = (s, n = 10) => {
+    for (let i = 0; i < n; i++) {
+      s.clock.now += 10_000;
+      s.sup.tick();
+    }
+  };
+
+  test("review R3 B-1: hardKillBot under GLOBAL_HALT latches the bot: no reduce-only restart until the owner clears GLOBAL_HALT", async (t) => {
+    const w = world(t);
+    w.goodGas();
+    const s = supervise(t, w);
+    s.sup.start("run");
+    await waitFor(() => w.starts()[0], "the normal start");
+    fs.writeFileSync(path.join(w.stateRoot, "GLOBAL_HALT"), "halt\n");
+    s.sup.tick();
+    assert.equal(s.bot().state, "DRAINING");
+    assert.equal(s.sup.hardKillBot("meme_jito_bot", "SIGNER_COMPROMISE"), true);
+    await waitFor(() => !s.bot().alive() && s.bot().state === "GLOBAL_HALTED", "the hard-killed bot down");
+    idle(s);
+    await sleep(100); // a respawned child would have reported by now
+    assert.equal(s.bot().totalStarts, 1, "no process with the key ran again");
+    assert.equal(w.starts().length, 1);
+    assert.equal(s.of("BOT_REDUCE_ONLY_RESTART").length, 0);
+    assert.deepEqual(s.of("BOT_REDUCE_ONLY_REFUSED").map((e) => e.reason), ["BOT_HARD_KILL_LATCH"], "refused once, not once per tick");
+    assert.deepEqual([s.bot().hardKilled.heldBy, s.bot().hardKilled.reason], ["GLOBAL_HALT", "SIGNER_COMPROMISE"]);
+
+    // Only the owner clearing GLOBAL_HALT clears the latch; then the bot starts normally.
+    fs.rmSync(path.join(w.stateRoot, "GLOBAL_HALT"));
+    s.sup.tick();
+    assert.equal(s.bot().hardKilled, null);
+    assert.equal(s.of("BOT_HARD_KILL_LATCH_CLEARED").length, 1);
+    s.sup.tick();
+    const normal = await waitFor(() => w.starts()[1], "the normal start after the owner cleared GLOBAL_HALT");
+    assert.equal(normal.reduceOnly, null);
+  });
+
+  test("review R3 B-1: triggerGlobalHalt({ hardKill: true }) latches globally: no reduce-only restart until the owner clears GLOBAL_HALT", async (t) => {
+    const w = world(t);
+    w.goodGas();
+    const s = supervise(t, w);
+    s.sup.start("run");
+    await waitFor(() => w.starts()[0], "the normal start");
+    s.sup.triggerGlobalHalt("SIGNER_COMPROMISE", { hardKill: true });
+    await waitFor(() => !s.bot().alive() && s.bot().state === "GLOBAL_HALTED", "the bot hard-killed without a drain");
+    idle(s);
+    await sleep(100);
+    assert.equal(s.bot().totalStarts, 1, "no process with the key ran again");
+    assert.equal(s.of("BOT_REDUCE_ONLY_RESTART").length, 0);
+    assert.deepEqual(s.of("BOT_REDUCE_ONLY_REFUSED").map((e) => e.reason), ["GLOBAL_HARD_KILL_LATCH"]);
+    assert.equal(s.of("GLOBAL_HARD_KILL_LATCHED").length, 1);
+
+    fs.rmSync(path.join(w.stateRoot, "GLOBAL_HALT"));
+    s.sup.tick();
+    assert.equal(s.sup.globalHardKilled, null);
+    assert.equal(s.of("GLOBAL_HARD_KILL_LATCH_CLEARED").length, 1);
+    s.sup.tick();
+    const normal = await waitFor(() => w.starts()[1], "the normal start after the owner cleared GLOBAL_HALT");
+    assert.equal(normal.reduceOnly, null);
+  });
+
+  test("review R3 B-1: hardKillBot outside a halt writes the bot's HALT and holds it (reduce-only or normal) until the owner deletes it", async (t) => {
+    const w = world(t);
+    w.goodGas();
+    const s = supervise(t, w);
+    s.sup.start("run");
+    await waitFor(() => w.starts()[0], "the normal start");
+    assert.equal(s.sup.hardKillBot("meme_jito_bot", "SIGNER_COMPROMISE"), true);
+    await waitFor(() => !s.bot().alive() && s.bot().state === "BOT_HALTED", "the hard-killed bot held");
+    assert.ok(fs.readFileSync(path.join(w.dir, "HALT"), "utf8").startsWith(fleet.HARD_KILL_HALT_MARKER));
+    idle(s);
+    s.sup.releaseOwnHaltMarkers(); // never releases a hard-kill HALT: only the owner does
+    assert.equal(fs.existsSync(path.join(w.dir, "HALT")), true);
+    await sleep(100);
+    assert.equal(s.bot().totalStarts, 1, "no process with the key ran again");
+    assert.equal(s.of("BOT_REDUCE_ONLY_RESTART").length, 0);
+    assert.deepEqual(s.of("BOT_REDUCE_ONLY_REFUSED").map((e) => e.reason), ["BOT_HARD_KILL_LATCH"]);
+    assert.deepEqual(s.sup.snapshot(s.clock.now).bots.meme_jito_bot.hard_kill_latch, { reason: "SIGNER_COMPROMISE", since_ms: s.bot().hardKilled.sinceMs, held_by: "HALT" });
+
+    fs.rmSync(path.join(w.dir, "HALT"));
+    s.sup.tick();
+    assert.deepEqual(s.of("BOT_HARD_KILL_LATCH_CLEARED").map((e) => e.by), ["HALT_CLEARED"]);
+    s.sup.tick();
+    const normal = await waitFor(() => w.starts()[1], "the normal start after the owner deleted HALT");
+    assert.equal(normal.reduceOnly, null);
+  });
+
+  for (const hold of ["HALT", "GLOBAL_HALT"]) {
+    test(`review R3 B-2: a reduce-only child crash-looping under ${hold} quarantines after maxCrashesInWindow starts and stays QUARANTINED`, async (t) => {
+      const w = world(t, { behaviour: "crash" });
+      if (hold === "HALT") fs.writeFileSync(path.join(w.dir, "HALT"), "owner halt\n");
+      else fs.writeFileSync(path.join(w.stateRoot, "GLOBAL_HALT"), "global halt\n");
+      w.goodGas();
+      const s = supervise(t, w);
+      s.sup.start("run");
+      for (let k = 1; k <= 8 && s.bot().state !== "QUARANTINED"; k++) {
+        await waitFor(() => s.of("BOT_REDUCE_ONLY_EXITED").length >= k && !s.bot().alive(), `reduce-only exit ${k}`);
+        if (s.bot().state === "QUARANTINED") break;
+        s.clock.now += 10_000; // past the reduce-only backoff (max 8 s), well inside the 300 s crash window
+        s.sup.tick();
+      }
+      assert.equal(s.bot().state, "QUARANTINED");
+      assert.equal(s.bot().totalStarts, 5, "the same crash loop quarantines under every hold");
+      assert.equal(s.of("BOT_QUARANTINED").length, 1);
+      idle(s);
+      await sleep(100);
+      assert.equal(s.bot().state, "QUARANTINED", "QUARANTINED is preserved while the hold stands");
+      assert.equal(s.bot().totalStarts, 5);
+    });
+  }
+
   test("the fleet table opts meme_jito_bot in, with its own entries-off switch, and no other bot", () => {
     const cfg = fleet.resolveConfig({ root: os.tmpdir() });
     const opted = Object.values(cfg.bots).filter((b) => b.reduceOnlyRestart).map((b) => [b.id, { ...b.reduceOnlyEnv }]);
     assert.deepEqual(opted, [["meme_jito_bot", { MEME_JITO_ENTRIES_OFF: "1" }]]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Review round 3 (W69) B-3, defence in depth: the relay's meme feed emitter drops a > 1 MiB frame and counts it
+// ---------------------------------------------------------------------------------------------------------------
+describe("MemeFeedEmitter frame cap (review R3 B-3)", () => {
+  it("drops and counts a frame line over 1 MiB without writing it or moving any watermark", (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "apex-meme-cap-"));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const feed = path.join(tmp, "feed.jsonl");
+    const emitter = new MemeFeedEmitter({ feedPath: feed, durability: FEED_DURABILITY.SYNC_FSYNC });
+    const base = buildSampleRelayFrames()[2].payload;
+    assert.equal(emitter.emit(base).ok, true);
+    const later = { slot: base.decision.slot + 1, ms: base.decision.ms + 100, index: 0 };
+    const balances = Array.from({ length: 30_000 }, (_, i) => [`holder_wallet_pubkey_pad_${String(i).padStart(12, "0")}`, "1"]);
+    const huge = { ...base, decision: later, events: [...base.events, { kind: "holders", ref: "huge", at: base.events[0].at, balances }] };
+    const res = emitter.emit(huge);
+    assert.deepEqual([res.ok, res.reason], [false, "MEME_FRAME_TOO_LARGE"]);
+    assert.equal(MEME_FEED_MAX_FRAME_BYTES, 1_048_576);
+    const stats = emitter.getStats();
+    assert.deepEqual([stats.oversizedDroppedCount, stats.rejectedCount, stats.emittedCount], [1, 1, 1]);
+    assert.equal(fs.readFileSync(feed, "utf8").trim().split(/\r?\n/).length, 1, "nothing of the oversized frame reached the tape");
+    // Its decision stamp was never recorded: a normal frame at the same stamp is still accepted.
+    assert.equal(emitter.emit({ ...base, decision: later }).ok, true);
   });
 });
