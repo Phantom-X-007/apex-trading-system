@@ -997,6 +997,50 @@ def test_compose_documents_the_v3_profiles_with_the_master_switch_pinned() -> No
     assert all(env[k] == "${%s:-0}" % k for k in armed - {"APEX_FLEET_LIVE_ARMED", "APEX_UNIVERSAL_FLEET_MASTER_ARMED"})
     assert not [k for k in env if re.search(r"KEY|SECRET|TOKEN|PASSWORD|MNEMONIC|SEED", k, re.I)]
     assert env["APEX_ATOM_AUCTION_WS_URL"] == "${APEX_ATOM_AUCTION_WS_URL:-}" and env["APEX_ATOM_BID_URL"] == "${APEX_ATOM_BID_URL:-}"
+    # oracle_rebase reads its WS reference protocol and Pyth Hermes feeds from deploy/.env; without these an armed bot is refused under Compose
+    for k in ("ORACLE_REBASE_RPC_URLS", "ORACLE_LAG_WS_URL", "ORACLE_LAG_HL_INFO_URL", "ORACLE_LAG_WS_PROTOCOL", "ORACLE_LAG_WS_PRICE_SYMBOLS", "ORACLE_LAG_WS_PRICE_IDS_JSON"):
+        assert env[k] == "${%s:-}" % k, k
+    # The fleet image has no bot .env, and compose environment: overrides env_file: even when empty, so a cap missing from deploy/.env
+    # would run at the bot's (looser) code default: each mev_bot cap defaults to the tight Day-1 template value instead. The cold
+    # addresses have no static default (keeper_engine addr() reads "" as unset). The strict parsers that refuse ""
+    # (v3_flashloan_optimizer priorityBid, meme_jito exact(), sui_keeper exactUint()) default to their code defaults.
+    tight = {"APEX_MAX_DAILY_GAS_HYPE": "0.5", "APEX_MAX_ROLLING_REVERT_GAS_USD": "5.00", "APEX_MAX_CONSECUTIVE_REVERTS": "3",
+             "APEX_MIN_OPERATOR_HYPE": "0.5", "APEX_MAX_DAILY_PRIORITY_SPEND_USD": "250", "APEX_MAX_PRIORITY_SPEND_USD": "250",
+             "MEME_JITO_DAILY_LOSS_LAMPORTS": "1000000000", "MEME_JITO_STAKE_LAMPORTS": "200000000",
+             "SUI_MEV_MIN_OPERATOR_MIST": "1000000000"}
+    for k, default in tight.items():
+        assert env[k] == "${%s:-%s}" % (k, default), k
+    for k in ("APEX_TREASURY_ADDRESS", "APEX_EXECUTOR_ADDRESS"):
+        assert env[k] == "${%s:-}" % k, k
+
+    def resolve(value: str, vars_: dict[str, str]) -> str:
+        # Compose ${VAR:-default}: the default when VAR is unset or empty (nested ${...} in the default resolved first)
+        def sub(m: re.Match[str]) -> str:
+            name, default = m.group(1), m.group(2) or ""
+            return vars_.get(name) or default
+        prev = None
+        while prev != value:
+            prev, value = value, re.sub(r"\$\{(\w+)(?::-([^${}]*))?\}", sub, value)
+        return value
+
+    def parse_env(path: Path) -> dict[str, str]:
+        out = {}
+        for line in path.read_text(encoding="utf-8").splitlines():
+            m = re.match(r"^\s*([A-Za-z_]\w*)=(.*)$", line)
+            if m:
+                out[m.group(1)] = m.group(2).split(" #")[0].strip().strip("'\"")
+        return out
+
+    # Interpolated against each template on its own (and an empty deploy/.env), no Day-1 cap is ever looser than the template.
+    cases = {"empty": {}}
+    for f in ("deploy/.env.example", "deploy/env_templates/stage1_7_tokyo.env.example", "deploy/env_templates/stage1_7_eu.env.example"):
+        cases[f] = parse_env(ROOT / f)
+    for name, vars_ in cases.items():
+        got = {k: resolve(str(env[k]), vars_) for k in tight}
+        assert float(got["APEX_MAX_DAILY_GAS_HYPE"]) <= 0.5, (name, got)
+        assert float(got["APEX_MAX_ROLLING_REVERT_GAS_USD"]) <= 5.00, (name, got)
+        assert int(got["APEX_MAX_CONSECUTIVE_REVERTS"]) <= 3, (name, got)
+        assert float(got["APEX_MAX_DAILY_PRIORITY_SPEND_USD"]) <= 250, (name, got)
     lines = text.splitlines()
     i = next(n for n, line in enumerate(lines) if line.strip().startswith("APEX_FLEET_PROFILE:"))
     block = "\n".join(lines[i - 4:i + 1])

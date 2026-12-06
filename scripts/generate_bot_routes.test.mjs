@@ -37,6 +37,7 @@ const byKey = (res) => Object.fromEntries(res.drafts.map((d) => [d.key, d]));
 const T = {
   USDC: A(0x1001), USDT: A(0x1002), CRVUSD: A(0x1003), USDE: A(0x1004), USDS: A(0x1005), WETH: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
   MORPHO: A(0x3001), BALANCER: A(0x3002), ROUTER: A(0x4001), PM: A(0x4002), VERIFIER: A(0x4003),
+  MLOAN: A(0x10), // the offline Morpho sample market's on-chain loan token (6 decimals)
   CURVE_USDC_USDT: A(0x5001), CLMM_USDC_USDT: A(0x5002), SUSDS: A(0x5101), SUSDS_POOL: A(0x5102), SWAPPER: A(0x5201),
 };
 
@@ -46,13 +47,13 @@ const ownerBook = (over = {}) => ({
       tokens: {
         USDC: { address: T.USDC, decimals: 6, priceUsd: "1" }, USDT: { address: T.USDT, decimals: 6, priceUsd: "1" },
         crvUSD: { address: T.CRVUSD, decimals: 18, priceUsd: "1" }, USDe: { address: T.USDE, decimals: 18, priceUsd: "1" },
-        WETH: { address: T.WETH, decimals: 18, priceUsd: "3000" },
+        WETH: { address: T.WETH, decimals: 18, priceUsd: "3000" }, MLOAN: { address: T.MLOAN, decimals: 6, priceUsd: "1" },
       },
       flashProviders: { MORPHO: T.MORPHO, BALANCER: T.BALANCER },
       defaultFlashKind: "MORPHO",
       uniV3Router: T.ROUTER,
       univ4PoolManager: T.PM,
-      minProfit: { [T.USDC]: "1000000", [T.CRVUSD]: "1000000000000000000" },
+      minProfit: { [T.USDC]: "1000000", [T.CRVUSD]: "1000000000000000000", [T.MLOAN]: "1000000" },
     },
     8453: {
       tokens: { USDS: { address: T.USDS, decimals: 18, priceUsd: "1" } },
@@ -63,7 +64,7 @@ const ownerBook = (over = {}) => ({
     143: { eulerSwapVerifier: T.VERIFIER },
   },
   depegTokenAllowlist: { 1: [T.USDC, T.USDT, T.CRVUSD, T.USDE] },
-  morphoMarkets: { ["0x" + "ab".repeat(32)]: { loanToken: T.USDC, collateralToken: T.WETH, unwindFee: "500" } },
+  morphoMarkets: { ["0x" + "ab".repeat(32)]: { loanToken: T.MLOAN, collateralToken: T.WETH, unwindFee: "500" } },
   eulerChainId: 143,
   ...over,
 });
@@ -231,6 +232,17 @@ describe("evm_hidden_edges_bot", () => {
     for (const d of res.drafts) assert.equal(d.status, "needs_owner", d.key);
     assert.ok(byKey(res)[euler[0].vault].needsOwner.some((n) => n.field === "items[last].verifier"));
     assert.equal(reviewFiles(res).some((f) => f.name.endsWith("_ROUTES_JSON.json")), false);
+  });
+
+  it("an owner-book loanToken that is not the market's on-chain loan token -> needs_owner, nothing written", async () => {
+    const { morpho } = await hiddenEdgesPlans();
+    const mkt = "0x" + "ab".repeat(32);
+    const book = ownerBook({ morphoMarkets: { [mkt]: { loanToken: T.USDC, collateralToken: T.WETH, unwindFee: "500" } } });
+    const res = generateForBot({ bot: "evm_hidden_edges_bot", candidates: morpho.map(ser), ownerBook: book });
+    const d = byKey(res)[mkt];
+    assert.equal(d.status, "needs_owner");
+    assert.ok(d.needsOwner.some((n) => n.field === "loanToken" && n.why.includes(T.MLOAN)), JSON.stringify(d.needsOwner));
+    assert.equal(reviewFiles(res).some((f) => f.name.endsWith("HIDDEN_EDGES_MORPHO_ROUTES_JSON.json")), false);
   });
 
   it("routes the bot's builders reject are reported with their reasons", async () => {

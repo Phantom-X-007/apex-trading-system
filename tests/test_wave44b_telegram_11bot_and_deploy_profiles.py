@@ -485,7 +485,9 @@ def test_the_default_six_services_and_their_commands_are_untouched():
     assert {n for n, c in s.items() if not c.get("profiles")} == set(DEFAULT_SIX) | {"owner"}
     for name, command in DEFAULT_SIX.items():
         c = s[name]
-        assert c["command"] == command and c["restart"] == "on-failure:5" and c["init"] is True and not c.get("profiles")
+        # PR #688: quiet-alert, the dead-man, restarts unless-stopped so monitoring returns after a host reboot or daemon restart
+        restart = "unless-stopped" if name == "quiet-alert" else "on-failure:5"
+        assert c["command"] == command and c["restart"] == restart and c["init"] is True and not c.get("profiles")
         assert c["depends_on"]["owner"]["condition"] == "service_completed_successfully"
         assert "../state/mainnet:/app/state/mainnet:ro" in c["volumes"]
     assert set(s) == set(DEFAULT_SIX) | {"owner"} | set(EXISTING_PROFILED) | set(NEW_PROFILES)
