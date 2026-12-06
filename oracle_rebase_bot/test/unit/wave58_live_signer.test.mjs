@@ -130,9 +130,14 @@ describe("runCycle armed end to end", () => {
       assert.match(docNeg.liveExecution.results[0].reason, /^NET_BELOW_MIN/);
       assert.equal(mockNeg.state.relayLog.length, 0);
 
-      // (b) non-native profitToken without ORACLE_REBASE_NATIVE_USD -> PROFIT_WEI_UNKNOWN
+      // (b) non-native profitToken without ORACLE_REBASE_NATIVE_USD -> PROFIT_WEI_UNKNOWN. W68: the route must stay flat
+      // (loanToken = first tokenIn = final tokenOut = profitToken) or the mandatory KEEPERS-B-7 lint refuses it first.
       const mockUnp = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor(50_000_000n) });
-      const nonNative = { ...rebaseRoute(), profitToken: A(0x39), profitTokenDecimals: 6, profitTokenPriceUsd: "1", minProfit: "1000000" };
+      const rr = rebaseRoute();
+      const nonNative = {
+        ...rr, profitToken: A(0x39), profitTokenDecimals: 6, profitTokenPriceUsd: "1", minProfit: "1000000",
+        flash: { ...rr.flash, loanToken: A(0x39) }, steps: [{ ...rr.steps[0], tokenIn: A(0x39) }, { ...rr.steps[1], asset: A(0x39) }],
+      };
       const envUnp = { ...armedEnv("ORACLE_REBASE", { keyFile, executor: EXECUTOR }), ORACLE_REBASE_EXECUTION_ROUTES_JSON: JSON.stringify({ "rebase-eth-wsteth-daily-01": nonNative }) };
       const cfgUnp = buildConfig({ ...envUnp, ORACLE_REBASE_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "sUnp") });
       const brkUnp = createCircuitBreaker({ stateDir: cfgUnp.stateDir, ...cfgUnp.breaker, now: () => NOW });
@@ -142,6 +147,19 @@ describe("runCycle armed end to end", () => {
       assert.equal(docUnp.liveExecution.broadcast, 0);
       assert.match(docUnp.liveExecution.results[0].reason, /^PROFIT_WEI_UNKNOWN/);
       assert.equal(mockUnp.state.relayLog.length, 0);
+
+      // (c) W68 KEEPERS-B-7: a non-flat route (profitToken != loanToken) is refused by the lint before binding/signing
+      const mockMix = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor(50_000_000n) });
+      const envMix = { ...armedEnv("ORACLE_REBASE", { keyFile, executor: EXECUTOR }), ORACLE_REBASE_EXECUTION_ROUTES_JSON: JSON.stringify({ "rebase-eth-wsteth-daily-01": { ...rr, profitToken: A(0x39) } }) };
+      const cfgMix = buildConfig({ ...envMix, ORACLE_REBASE_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "sMix") });
+      const brkMix = createCircuitBreaker({ stateDir: cfgMix.stateDir, ...cfgMix.breaker, now: () => NOW });
+      const liveMix = await openOracleRebaseLive({ env: envMix, cfg: cfgMix, armedConfig: S.resolveLiveArming(envMix, oracleRebaseLiveSpec(envMix)).config, breaker: brkMix, deps: { live: { fetchImpl: mockMix.fetchImpl, lockDir: path.join(dir, "lMix"), haltFiles: [] } }, now: () => NOW });
+      const docMix = await runCycle({ cfg: cfgMix, now: () => NOW, cycle: 1, sample: true, breaker: brkMix, rpcFor: () => null, lastAlerts: new Map(), rateHistory: new Map(), say: () => {}, live: liveMix });
+      liveMix.close();
+      assert.equal(docMix.liveExecution.broadcast, 0);
+      assert.equal(docMix.liveExecution.results.length, 0);
+      assert.ok(docMix.liveExecution.planSkips.some((sk) => /^ROUTE_LINT_REFUSED: .*SETTLEMENT_LOAN_TOKEN_MISMATCH/.test(sk.reason)));
+      assert.equal(mockMix.state.relayLog.length, 0);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
