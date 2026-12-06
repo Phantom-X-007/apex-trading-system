@@ -12,7 +12,7 @@
 # --state-root) still names the hostname, so the supervisor with the explicit id refuses it ("leased to fleet host ...").
 # Stop the old supervisor first, then delete that lease file once, then start with the new id:
 #   sudo systemctl stop apex-mev-fleet.service
-#   sudo -u apex rm /home/apex/apex-trading-system/state/paper/fleet_owner.json
+#   sudo -u apex-mev rm /home/apex/apex-trading-system/state/paper/fleet_owner.json
 #   sudo systemctl daemon-reload && sudo systemctl start apex-mev-fleet.service
 # One key set lives on exactly one host: a second host or a cloned image gets a new id AND its own keys, never a copy of these.
 [Service]

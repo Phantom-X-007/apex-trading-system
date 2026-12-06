@@ -1,4 +1,5 @@
 # APEX zero-capital MEV fleet supervisor (Wave 21-E; Wave 58 S1-D node path, host id, secret file). Disarmed by default.
+# Provision the apex-mev account and state ACLs first (deploy/systemd/README.md).
 # Install:  sudo install -m 644 deploy/systemd/apex-mev-fleet.service /etc/systemd/system/
 #           sudo install -d -m 700 -o root -g root /etc/apex
 #           sudo install -m 600 -o root -g root /dev/null /etc/apex/mev-fleet.env && sudoedit /etc/apex/mev-fleet.env   # only if this host's bots need a secret
@@ -32,15 +33,16 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-User=apex
-Group=apex
+User=apex-mev
+Group=apex-mev
 WorkingDirectory=/home/apex/apex-trading-system
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 ExecStart=/usr/bin/env node deploy/fleet_supervisor.mjs --run
 
-# Disarmed. This is the only arming line in the unit and it must stay 0: an owner-approved arming needs the fleet flag,
+# Disarmed. The master switches stay at 0: an owner-approved arming needs the fleet flag,
 # the bot's allowLive in the supervisor config and the bot's own key together (see the README), never this file.
 Environment=APEX_FLEET_LIVE_ARMED=0
+Environment=APEX_UNIVERSAL_FLEET_MASTER_ARMED=0
 Environment=NODE_ENV=production
 Environment=APEX_FLEET_HOST_ID=%H
 # Optional, root-owned, mode 600, outside the checkout (a leading '-' makes a missing file harmless). fleet.env: RPC endpoints and other
@@ -49,6 +51,7 @@ Environment=APEX_FLEET_HOST_ID=%H
 # starts, so keep only this host's own bots' secrets there. Never point EnvironmentFile= into the repository.
 EnvironmentFile=-/etc/apex/fleet.env
 EnvironmentFile=-/etc/apex/mev-fleet.env
+UnsetEnvironment=APEX_FLEET_LIVE_ARMED=1 APEX_UNIVERSAL_FLEET_MASTER_ARMED=1
 
 # Restart only after a crash. Exit 2 (refused: bad config, another supervisor live on this root, state leased to another host, a lock or
 # .recovery of the wrong file type, the lock or lease lost mid-run) and 3 (halt) are deliberate stops. A stale lock left by a SIGKILL is
@@ -72,7 +75,9 @@ PrivateTmp=true
 PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/home/apex/apex-trading-system/state
+ProtectProc=invisible
+InaccessiblePaths=-/run/docker.sock
+ReadWritePaths=/home/apex/apex-trading-system/state/paper
 ReadOnlyPaths=-/home/apex/apex-trading-system/state/mainnet
 ReadOnlyPaths=-/home/apex/apex-trading-system/state/app
 ProtectKernelTunables=true

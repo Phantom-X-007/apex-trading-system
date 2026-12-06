@@ -341,7 +341,7 @@ describe("P3: executor fallback parity, per-bot skew allowance, named recovery m
   test("P2-3: the host-id drop-in names the lease file to delete once, after the old supervisor is stopped", () => {
     const dropIn = fs.readFileSync(path.join(REPO, "deploy", "systemd", "apex-mev-fleet.service.d", "host-id.conf.example"), "utf8");
     const lease = path.basename(fleet.resolveConfig({ root: mkTmp() }).paths.ownerLease);
-    assert.match(dropIn, new RegExp(`systemctl stop apex-mev-fleet\\.service\\n#\\s+sudo -u apex rm /home/apex/apex-trading-system/state/paper/${lease.replace(".", "\\.")}`));
+    assert.match(dropIn, new RegExp(`systemctl stop apex-mev-fleet\\.service\\n#\\s+sudo -u apex-mev rm /home/apex/apex-trading-system/state/paper/${lease.replace(".", "\\.")}`));
     assert.ok(!dropIn.includes("\r"));
   });
 

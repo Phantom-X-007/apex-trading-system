@@ -1,6 +1,7 @@
 # docker compose -f deploy/compose.yml up -d --build
 # With no profile this starts the six paper and testnet services below and nothing else: the five of 2026-11-17 and, since 2026-11-18, the
-# quiet-loop watcher (it does nothing until the server is armed). Each restarts by itself after a crash or a server reboot. Paper only unless
+# quiet-loop watcher (it does nothing until the server is armed). They retry crashes up to five times. Start the selected profiles
+# explicitly after a host or Docker daemon reboot. Paper only unless
 # APEX_HL_CORE_TESTNET=1 is set. Four more services sit behind profiles and never start unless the owner names one (deploy/README.md):
 # mainnet (real money), app, twin, fullrate.
 # deploy/.env must set APEX_HOST_ID (this server's own name, e.g. tokyo-1): compose refuses to start without it. Until 2026-11-18 it defaulted
@@ -55,13 +56,33 @@ x-health: &health
   retries: 3
   start_period: 10m
 
+# Keep the child's diagnostics and signals. A policy refusal (2) or HALT exit (3) leaves the service stopped.
+x-stop-on-refusal: &stop-on-refusal
+  - /bin/sh
+  - -c
+  - |
+    "$$@" & child=$$!
+    trap 'kill -TERM "$$child" 2>/dev/null || :' TERM
+    trap 'kill -INT "$$child" 2>/dev/null || :' INT
+    trap 'kill -USR2 "$$child" 2>/dev/null || :' USR2
+    while :; do
+      wait "$$child"
+      status=$$?
+      kill -0 "$$child" 2>/dev/null || break
+    done
+    case "$$status" in
+      2|3) echo "APEX service stopped on policy exit $$status"; exit 0 ;;
+      *) exit "$$status" ;;
+    esac
+  - apex-start
+
 x-apex: &apex
   build:
     context: ..
     dockerfile: deploy/Dockerfile
     target: runtime         # the Python image; deploy/Dockerfile also holds the `fleet` target, which only fleet-supervisor builds
   image: apex-hl
-  restart: always
+  restart: on-failure:5
   init: true                # signals reach Python, so a stop is clean and a crash is a real exit
   stop_grace_period: 30s
   volumes:
@@ -184,11 +205,11 @@ services:
   mainnet:                  # REAL MONEY (docs/HL_EDGE.md section 78). Starts only with --profile mainnet, and trades only once armed on this server
     <<: *apex
     profiles: ["mainnet"]
+    restart: unless-stopped  # restore risk monitoring after a host reboot. The guard waits or starts close-only on a stale arm.
     depends_on:
       owner:
         condition: service_completed_successfully
-    # mainnet_start.py waits until the key matches the app's addresses and the account was armed on this server, then becomes
-    # `python -m apex.live.mainnet --loop`: the hourly pass at :25 and the limits every 5 minutes, in one process.
+    # mainnet_start.py checks the key, host, boot and arm age before starting the loop. Stale local arms start close-only.
     command: python -m deploy.mainnet_start
     # The agent key comes from this one file and nowhere else. It lives on the server, outside the repo, the image and the git bundle, owned by
     # root with mode 600. Compose refuses to start the service without it. HL_MAINNET_* must never appear under `environment:` in any service.
@@ -302,6 +323,7 @@ services:
     volumes:                # state/paper is the only place it writes (HALT files, replay guard, heartbeat)
       - ../state:/app/state
       - ../state/mainnet:/app/state/mainnet:ro   # Audit Y07 / H-03: a phone command cannot forge ARMED either
+    entrypoint: *stop-on-refusal
     command: python -m apex.telegram_killswitch_bot --run --root /app
     # Root-owned chmod 600 env file outside repo/deploy/.env holding APEX_TELEGRAM_BOT_TOKEN and APEX_TELEGRAM_OWNER_CHAT_ID.
     env_file:
@@ -320,7 +342,7 @@ services:
       dockerfile: deploy/Dockerfile
       target: fleet
     image: apex-fleet
-    restart: always
+    restart: on-failure:5
     init: true              # signals reach the supervisor, which stops its children itself
     stop_grace_period: 30s
     user: "1000:1000"       # the fleet image's own `apex` user, the same uid the owner step hands state/ to
@@ -332,6 +354,7 @@ services:
     depends_on:
       owner:
         condition: service_completed_successfully
+    entrypoint: *stop-on-refusal
     command: ["node", "deploy/fleet_supervisor.mjs", "--run"]
     # This host's bot secrets (e.g. the mev_bot operator hot key) come only from this root-owned chmod 600 file outside the repository, read
     # by compose at start and never baked into the image. Optional: a disarmed fleet needs none. `environment:` below wins over it, so arming
@@ -345,6 +368,7 @@ services:
         required: false
     environment:
       APEX_FLEET_LIVE_ARMED: "0"   # the master switch stays pinned here: arming needs an owner-approved override that sets it AND passes --config with allowLive
+      APEX_UNIVERSAL_FLEET_MASTER_ARMED: "0"
       # Stage 1 per-bot flags, the names the bots and deploy/fleet_supervisor.mjs read. Each defaults to "0"; a "1" from deploy/.env still reaches a
       # bot only while APEX_FLEET_LIVE_ARMED=1 and that bot is allowLive in --config (buildChildEnv forces every other *_ARMED to "0").
       APEX_MEV_LIVE_ARMED: ${APEX_MEV_LIVE_ARMED:-0}
@@ -454,7 +478,7 @@ services:
   caddy-terminal:           # the public edge of the commercial APEX TERMINAL: Caddy in front of the app's loopback listener, serving only the licensed read-only routes in the Caddyfile
     profiles: ["commercial-terminal"]
     image: caddy:2.8.4-alpine
-    restart: always
+    restart: on-failure:5
     init: true
     depends_on:
       app:
@@ -467,6 +491,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     read_only: true
     tmpfs: ["/tmp"]
+    entrypoint: *stop-on-refusal
     command:                # refuses to start with an empty domain or an empty/loopback APEX_TERMINAL_ORIGIN_HOST
       - sh
       - -c

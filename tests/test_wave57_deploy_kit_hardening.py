@@ -339,8 +339,9 @@ def test_compose_fleet_supervisor_mount_isolation_and_rpc_env_mapping() -> None:
     ):
         assert rpc_var in env, f"missing approved RPC env var {rpc_var}"
     armed = {k: v for k, v in env.items() if "ARMED" in k}
-    assert len(armed) == 14 and armed["APEX_FLEET_LIVE_ARMED"] == "0"
-    assert all(v == "${%s:-0}" % k for k, v in armed.items() if k != "APEX_FLEET_LIVE_ARMED")
+    master_keys = {"APEX_FLEET_LIVE_ARMED", "APEX_UNIVERSAL_FLEET_MASTER_ARMED"}
+    assert len(armed) == 15 and all(armed[k] == "0" for k in master_keys)
+    assert all(armed[k] == "${%s:-0}" % k for k in armed.keys() - master_keys)
     for secret_key in ("APEX_OPERATOR_KEY", "APEX_DEPLOYER_KEY", "HL_MAINNET_AGENT_KEY", "HL_TESTNET_KEY", "APEX_TELEGRAM_BOT_TOKEN"):
         assert secret_key not in env
 

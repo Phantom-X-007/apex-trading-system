@@ -1520,8 +1520,8 @@ describe("deployment artifacts and source hygiene", () => {
     ]) {
       assert.ok(service.split("\n").includes(line), `missing line: ${line}`);
     }
-    assert.match(service, /^User=apex$/m);
-    assert.match(service, /^ReadWritePaths=.*state$/m);
+    assert.match(service, /^User=apex-mev$/m);
+    assert.match(service, /^ReadWritePaths=.*state\/paper$/m);
     assert.match(service, /^RestartPreventExitStatus=2 3$/m, "a refused start or a --once halt must not restart-loop");
     assert.match(service, /^MemoryDenyWriteExecute=(no|false)$/m, "V8 needs writable+executable memory");
     assert.match(service, /^WantedBy=multi-user\.target$/m);

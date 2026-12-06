@@ -3138,7 +3138,7 @@ def _would_trip_pre(acct: Optional[dict], cfg: dict, cap: float, now: pd.Timesta
 
 
 def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, post: Callable = INFO_POST, exchange=None,
-             reuse_exchange: bool = False) -> dict:
+             reuse_exchange: bool = False, *, close_only: bool = False) -> dict:
     """One pass of the armed loop. "full" in the result is True when the book's full pass ran (not the limits alone): main() counts the
     hour's full pass done only then. reuse_exchange: the loop's passes share one exchange object (shared_exchange); main() alone sets it.
     HALT: no opening order is sent; the limits are still checked every pass and a trip's or a FLATTEN's closing orders still go (review,
@@ -3283,6 +3283,7 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
                "stops stay, and a FLATTEN or a limit trip still closes. FLATTEN in the app to close them; once the account is flat the loop disarms.")
     close_only_reason = cap_mismatch_reason or hard_close_reason
     close_only_short = cap_mismatch_reason or hard_close_short
+    openings_held = close_only or bool(close_only_reason)
     soft = [i for i in blocking if is_soft(i)]
     hold = _hold(now, soft)
     fs = next((i for i in r["items"] if i.get("key") == "foreign_stops" and not i.get("ok") and not i.get("soft")), None)
@@ -3306,7 +3307,7 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     cur_a, cur_cfg = armed(), config()
     if not cur_a or _arm_token(cur_a) != _arm_token(a):
         return {"status": "held", "reason": "arm record changed during pass; re-reading on next pass"}
-    if not close_only_reason and abs(float(cur_cfg["cap_usd"]) - effective_cap) > 1e-6:
+    if not openings_held and abs(float(cur_cfg["cap_usd"]) - effective_cap) > 1e-6:
         return {"status": "held", "reason": "capital cap changed during pass; re-reading on next pass"}
     addr, key = env.get("HL_MAINNET_ADDRESS", "").strip(), env.get("HL_MAINNET_AGENT_KEY", "").strip()
     if not key or addr.lower() != cfg["address"].lower():
@@ -3326,14 +3327,14 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     ex = exchange if exchange is not None else (shared_exchange(addr, key)[0] if reuse_exchange else make_exchange(addr, key))
     try:
         setattr(ex, "_apex_expected_arm", a)
-        if close_only_reason or exchange is None:  # set at every pass: a kept object never carries an earlier pass's flag
-            setattr(ex, "_apex_close_only", bool(close_only_reason))
+        if openings_held or exchange is None:  # set at every pass: a kept object never carries an earlier pass's flag
+            setattr(ex, "_apex_close_only", openings_held)
     except (AttributeError, TypeError):
         pass
     del key
     _tell_once("key", "", "")
     venue = MainnetVenue(ex, addr, effective_cap, post, builder_markets((r.get("account") or {}).get("mode"), cfg))
-    if close_only_reason:
+    if openings_held:
         venue.close_only = True
     try:
         venue.pass_id = now.isoformat(timespec="seconds")  # in each order's in-flight record (inflight.py); a record only
@@ -3373,7 +3374,7 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     foreign_fail_hold = sw.FOREIGN_WATERMARK and not foreign_ok
     foreign_reduce = (sw.FOREIGN_HALT_REDUCE and halted and not flat and not closing and not hold
                       and not foreign_fail_hold and _is_foreign_halt(foreign))
-    lo = True if close_only_reason else ((limits_only or hold or halted or foreign_fail_hold) and not flat)      # close-only pass stays strictly close-only (FLATTEN/trip runs via hx.watch; lifting FLATTEN mid-pass never opens)
+    lo = openings_held or ((limits_only or hold or halted or foreign_fail_hold) and not flat)      # FLATTEN/trip still runs via hx.watch
     transfer_delta = 0.0
     spot = None
     try:
@@ -4433,7 +4434,10 @@ def main(argv=None) -> int:
     g.add_argument("--check", action="store_true")
     g.add_argument("--dry-run", action="store_true")
     g.add_argument("--loop", action="store_true")
+    a.add_argument("--close-only", action="store_true", help="Keep limits, stops and FLATTEN active with openings disabled")
     args = a.parse_args(argv)
+    if args.close_only and not args.loop:
+        a.error("--close-only requires --loop")
     if args.check:
         print(json.dumps(readiness(), indent=1, default=str))
         return 0
@@ -4450,7 +4454,7 @@ def main(argv=None) -> int:
         now = pd.Timestamp.now(tz="UTC")
         full = full_due(now)                         # the first look at or after :25 with no full pass yet this hour
         try:
-            r = one_pass(limits_only=not full, post=http_keepalive.post, reuse_exchange=True)     # public reads kept alive; one exchange object kept
+            r = one_pass(limits_only=not full, post=http_keepalive.post, reuse_exchange=True, close_only=args.close_only)
             print(now.isoformat(), json.dumps({k: r.get(k) for k in ("status", "trigger", "failed", "equity", "reason", "timing", "halt")}, default=str), flush=True)
             if full and r.get("full"):                # held, or limits only (an unhealthy twin, HALT): the next look tries the full pass again
                 mark_full(now)

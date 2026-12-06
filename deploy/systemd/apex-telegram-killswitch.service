@@ -1,6 +1,7 @@
 # APEX Telegram kill switch (Audit A9, Wave 44-B). The owner's phone: /halt all, /halt <desk or bot>, /status. It never arms mainnet, never
 # places or cancels an order, never clears a HALT, and answers only the owner's chat id. It halts all 11 zero-capital bots (the fleet
 # supervisor's table, meme_jito_bot included) and the 10 desks by writing HALT files under state/paper.
+# Provision the apex-telegram account and state ACLs first (deploy/systemd/README.md).
 # Install:  sudo install -m 644 deploy/systemd/apex-telegram-killswitch.service /etc/systemd/system/
 #           sudo install -m 600 -o root -g root /dev/null /etc/apex/telegram.env && sudoedit /etc/apex/telegram.env
 #           sudo systemctl daemon-reload && sudo systemctl enable --now apex-telegram-killswitch
@@ -23,8 +24,8 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-User=apex
-Group=apex
+User=apex-telegram
+Group=apex-telegram
 WorkingDirectory=/home/apex/apex-trading-system
 ExecStartPre=/usr/bin/test -x /home/apex/apex-trading-system/.venv/bin/python
 ExecStart=/home/apex/apex-trading-system/.venv/bin/python -m apex.telegram_killswitch_bot --run --root /home/apex/apex-trading-system
@@ -43,14 +44,15 @@ RestartPreventExitStatus=2
 TimeoutStopSec=30
 KillSignal=SIGTERM
 
-# Hardening. state/ is the only writable path (HALT files, replay guard, heartbeat live in state/paper) and state/mainnet inside it is
-# read-only again on top, so a phone command can never forge or touch ARMED (Audit Y07 / H-03). A leading '-' ignores a folder that does not exist yet.
-NoNewPrivileges=yes
-PrivateTmp=yes
+# Hardening. Only state/paper is writable. It holds HALT files, the replay guard and the heartbeat.
+NoNewPrivileges=true
+PrivateTmp=true
 PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/home/apex/apex-trading-system/state
+ProtectProc=invisible
+InaccessiblePaths=-/run/docker.sock
+ReadWritePaths=/home/apex/apex-trading-system/state/paper
 ReadOnlyPaths=-/home/apex/apex-trading-system/state/mainnet
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

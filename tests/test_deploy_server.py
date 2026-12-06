@@ -35,6 +35,9 @@ def guard(monkeypatch, tmp_path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     monkeypatch.chdir(tmp_path)
+    boot_stat = tmp_path / "proc-stat"
+    boot_stat.write_text(f"btime {int(NOW.timestamp()) - 3600}\n", encoding="ascii")
+    monkeypatch.setattr(mod, "BOOT_STAT", boot_stat)
     return mod
 
 
@@ -68,7 +71,7 @@ def test_no_profile_starts_exactly_todays_services_and_every_new_one_is_behind_i
             assert c["profiles"] == ["app", "commercial-terminal"] and c["command"] == command
         else:
             assert c["profiles"] == [name] and c["command"] == command
-        assert c["restart"] == "always" and c["init"] is True                      # the same restart policy as the five
+        assert c["restart"] == ("unless-stopped" if name == "mainnet" else "on-failure:5") and c["init"] is True
         assert c["depends_on"]["owner"]["condition"] == "service_completed_successfully"
     assert not any("mainnet" in str(c.get("command")) for n, c in s.items() if n != "mainnet")
 
@@ -165,7 +168,7 @@ def test_the_host_id_has_no_shared_default_and_is_given_to_every_service_that_co
 def test_the_quiet_loop_watcher_runs_without_a_profile_and_without_a_key():
     c = services()["quiet-alert"]
     assert c["command"] == "python -m apex.live.quiet_alert --loop" and not c.get("profiles")
-    assert c["restart"] == "always" and c["depends_on"]["owner"]["condition"] == "service_completed_successfully"
+    assert c["restart"] == "on-failure:5" and c["depends_on"]["owner"]["condition"] == "service_completed_successfully"
     assert not any(str(k).startswith("HL_") for k in c["environment"]) and "env_file" not in c
     assert set(SHARED).issubset(c["volumes"])
     assert "../state/mainnet:/app/state/mainnet:ro" in c["volumes"]
@@ -250,7 +253,7 @@ def test_an_armed_file_is_accepted_only_when_it_was_made_on_this_server(guard):
     fresh = {"at": (NOW - pd.Timedelta(seconds=20)).isoformat()}
     why, pin = guard.arm_problem(fresh, {}, "tokyo", NOW)
     assert why is None and pin == {"at": fresh["at"], "host": "tokyo", "seen": NOW.isoformat(timespec="seconds")}
-    # the same ARMED a week later, after a reboot: the pin matches, nothing new is written
+    # A matching pin proves origin. The launcher separately checks the signed time and current boot.
     assert guard.arm_problem(fresh, pin, "tokyo", NOW + pd.Timedelta(days=7)) == (None, None)
     # an ARMED that came with the PC's state: made yesterday, no pin here
     copied = {"at": (NOW - pd.Timedelta(hours=20)).isoformat()}
@@ -287,13 +290,13 @@ def test_rearming_after_a_disarm_is_pinned_again(guard):
     configure(guard, account, agent)
     env = {"HL_MAINNET_ADDRESS": account, "HL_MAINNET_AGENT_KEY": key}
     write_armed(guard, NOW - pd.Timedelta(seconds=5))
-    assert guard.step(env, "tokyo", NOW) is None
+    assert guard.step(env, "tokyo", NOW) == (None, False)
     first = json.loads(guard.PIN.read_text())
     assert guard.mn.disarm("owner (app)")
-    assert "not armed" in guard.step(env, "tokyo", NOW + pd.Timedelta(hours=1))
+    assert "not armed" in guard.step(env, "tokyo", NOW + pd.Timedelta(hours=1))[0]
     second_at = NOW + pd.Timedelta(hours=2)
     write_armed(guard, second_at)
-    assert guard.step(env, "tokyo", second_at + pd.Timedelta(seconds=10)) is None
+    assert guard.step(env, "tokyo", second_at + pd.Timedelta(seconds=10)) == (None, False)
     assert json.loads(guard.PIN.read_text())["at"] == second_at.isoformat() != first["at"]
 
 
@@ -303,13 +306,13 @@ def test_step_records_the_key_check_without_the_key_and_withdraws_it_when_the_ch
     _, account = wallet()
     configure(guard, account, agent)
     env = {"HL_MAINNET_ADDRESS": account, "HL_MAINNET_AGENT_KEY": key}
-    assert "not armed" in guard.step(env, "tokyo", NOW)                             # the key is right, nothing is armed
+    assert "not armed" in guard.step(env, "tokyo", NOW)[0]                          # the key is right, nothing is armed
     mark = json.loads(guard.KEY_OK.read_text())
     assert mark["ok"] is True and mark["host"] == "tokyo" and mark["agent_address"] == agent.lower()
     before = guard.KEY_OK.read_text()
-    assert "not armed" in guard.step(env, "tokyo", NOW + pd.Timedelta(minutes=5)) and guard.KEY_OK.read_text() == before   # not rewritten every look
+    assert "not armed" in guard.step(env, "tokyo", NOW + pd.Timedelta(minutes=5))[0] and guard.KEY_OK.read_text() == before
     write_armed(guard, NOW)
-    assert "belongs to" in guard.step({**env, "HL_MAINNET_AGENT_KEY": wrong}, "tokyo", NOW)
+    assert "belongs to" in guard.step({**env, "HL_MAINNET_AGENT_KEY": wrong}, "tokyo", NOW)[0]
     assert not guard.KEY_OK.exists() and not guard.PIN.exists()                     # a wrong key: no mark, and the fresh ARMED is not pinned
     for p in guard.mn.STATE.rglob("*"):
         if p.is_file():
@@ -322,13 +325,14 @@ def test_restart_of_an_armed_server_starts_at_once_and_a_copied_armed_never_does
     configure(guard, account, agent)
     env = {"HL_MAINNET_ADDRESS": account, "HL_MAINNET_AGENT_KEY": key}
     write_armed(guard, NOW - pd.Timedelta(seconds=30))
-    assert guard.step(env, "tokyo", NOW) is None
+    assert guard.step(env, "tokyo", NOW) == (None, False)
     pinned = guard.PIN.read_text()
-    for later in (pd.Timedelta(minutes=30), pd.Timedelta(days=30)):                 # every later start, however old the arming
-        assert guard.step(env, "tokyo", NOW + later) is None
+    assert guard.step(env, "tokyo", NOW + pd.Timedelta(minutes=30)) == (None, False)
+    why, close_only = guard.step(env, "tokyo", NOW + pd.Timedelta(days=30))
+    assert close_only and "re-confirm" in why
     assert guard.PIN.read_text() == pinned
     guard.PIN.unlink()                                                              # the same file arriving on a server that never saw it made
-    assert "was not made on this server" in guard.step(env, "tokyo", NOW + pd.Timedelta(days=1))
+    assert "was not made on this server" in guard.step(env, "tokyo", NOW + pd.Timedelta(days=1))[0]
     assert not guard.PIN.exists()
 
 

@@ -118,12 +118,12 @@ def test_compose_has_5_vps_profiles_hardening_and_zero_armed_defaults() -> None:
         assert svc.get("logging", {}).get("driver") == "json-file", svc_name
         assert svc["logging"]["options"]["max-size"] and svc["logging"]["options"]["max-file"], svc_name
 
-    # All 11 bots + the v3 / Atom OEV flags "0" by default, the master fleet flag pinned to "0" on fleet-supervisor (Wave 58 S1-D)
+    # Bot flags default to zero. Both master flags are pinned.
     fleet_env = services["fleet-supervisor"]["environment"]
-    armed_keys = [k for k in fleet_env if "ARMED" in k]
-    assert len(armed_keys) == 14
-    assert fleet_env["APEX_FLEET_LIVE_ARMED"] == "0"
-    assert all(fleet_env[k] == "${%s:-0}" % k for k in armed_keys if k != "APEX_FLEET_LIVE_ARMED")
+    armed_keys = {k for k in fleet_env if "ARMED" in k}
+    master_keys = {"APEX_FLEET_LIVE_ARMED", "APEX_UNIVERSAL_FLEET_MASTER_ARMED"}
+    assert len(armed_keys) == 15 and all(fleet_env[k] == "0" for k in master_keys)
+    assert all(fleet_env[k] == "${%s:-0}" % k for k in armed_keys - master_keys)
     assert "APEX_FLEET_PROFILE" in fleet_env
 
 
