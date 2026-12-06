@@ -20,9 +20,10 @@ import {
   conservativeL2AccountingPlan,
   evaluateOracleRebaseWithLatencyGate,
   latencyGateInputsForPlan,
+  candidateChainVeto,
   lintAcceptedOracleRebaseRoutes,
   openOracleRebaseLive,
-  oracleRebasePlanChainId,
+  oracleRebaseCandidates,
   parseRouteLintTargets,
   runCycle,
 } from "../../oracle_rebase_runner.mjs";
@@ -41,7 +42,12 @@ const ETH_USD = 3_000_000_000n; // micro-USD per ETH
 
 const freshCl = { answer: 320_000_000_000n, decimals: 8, roundId: 100n, answeredInRound: 100n, updatedAt: NOW_S - 30n };
 const freshPyth = { price: 317_440_000_000n, conf: 150_000_000n, expo: -8, publishTime: NOW_S - 1n }; // -80 bps
-const goodOracle = { chainlink: freshCl, pyth: freshPyth, deviationBps: 50n, heartbeatS: 3_600n, maxChainlinkAgeS: 60n, maxPythAgeS: 2n };
+// nowS: the block time the evidence was read at. Ages are block time against block time; a PC clock is never used.
+const goodOracle = { chainlink: freshCl, pyth: freshPyth, nowS: NOW_S, deviationBps: 50n, heartbeatS: 3_600n, maxChainlinkAgeS: 60n, maxPythAgeS: 2n };
+const CHAIN = { ethereum: 1, arbitrum: 42161, base: 8453, optimism: 10 };
+// One gate candidate as a scan produces it: the chain is the one the scan's RPC was VERIFIED to be (here the id the
+// test states for that scan), never the label on the plan.
+const cand = (plan, scanner = plan.kind === "ORACLE_LAG_PRESTAGE_PLAN" ? "oracle_lag" : "rebase_arb", chainId = CHAIN[plan.chain]) => ({ scanner, chainId, plan });
 
 const lagPlan = (id, chain = "ethereum") => ({
   kind: "ORACLE_LAG_PRESTAGE_PLAN", opportunityId: id, chain, grossProfitUsdMicro: 80_000_000n, totalCostUsdMicro: 20_000_000n, netProfitUsdMicro: 60_000_000n,
@@ -63,11 +69,11 @@ const flashRoute = (over = {}) => ({
 });
 
 describe("W68 applyOracleRebaseEvidenceGates", () => {
-  const scans = [
-    { scanner: "oracle_lag", plans: [lagPlan("lag-good"), lagPlan("lag-stale"), lagPlan("lag-missing"), lagPlan("lag-arb", "arbitrum"), lagPlan("lag-arb-nofee", "arbitrum")] },
-    { scanner: "rebase_arb", plans: [rebasePlan("reb-l1"), rebasePlan("reb-base", "base"), rebasePlan("reb-op-thin", "optimism"), rebasePlan("reb-not-accepted")] },
-  ];
-  const acceptedIds = new Set(["lag-good", "lag-stale", "lag-missing", "lag-arb", "lag-arb-nofee", "reb-l1", "reb-base", "reb-op-thin"]);
+  // the candidates the latency gate accepted ("reb-not-accepted" was not, so it is simply not among them)
+  const candidates = [
+    lagPlan("lag-good"), lagPlan("lag-stale"), lagPlan("lag-missing"), lagPlan("lag-arb", "arbitrum"), lagPlan("lag-arb-nofee", "arbitrum"),
+    rebasePlan("reb-l1"), rebasePlan("reb-base", "base"), rebasePlan("reb-op-thin", "optimism"),
+  ].map((p) => cand(p));
   const evidence = {
     byOpportunity: {
       "lag-good": { oracle: goodOracle },
@@ -80,7 +86,7 @@ describe("W68 applyOracleRebaseEvidenceGates", () => {
   };
 
   it("verifies oracle evidence, enforces the L2 L1 data fee and keeps evidence-free L1 plans", () => {
-    const out = applyOracleRebaseEvidenceGates({ scans, acceptedIds, evidence, nowMs: NOW_MS });
+    const out = applyOracleRebaseEvidenceGates({ candidates, evidence });
     assert.equal(out.schema, ORACLE_EVIDENCE_WIRING_SCHEMA);
     const by = Object.fromEntries(out.evaluations.map((e) => [e.opportunityId, e]));
     assert.equal(by["lag-good"].status, "PASSED");
@@ -95,18 +101,21 @@ describe("W68 applyOracleRebaseEvidenceGates", () => {
     assert.equal(by["reb-op-thin"].reason, "L1_DATA_FEE_UNPROFITABLE", "Optimism L1 data fee eats the edge");
     assert.equal(by["reb-not-accepted"], undefined, "the latency gate still decides first");
     assert.deepEqual([...out.acceptedIds].sort(), ["lag-arb", "lag-good", "reb-l1"]);
+    // the decision travels with the plan object: each accepted entry is { scanner, chainId, plan, profitCap }
+    const arb = out.accepted.find((e) => e.plan.opportunityId === "lag-arb");
+    assert.equal(arb.plan, candidates.find((c) => c.plan.opportunityId === "lag-arb").plan, "the very plan object that was gated");
+    assert.deepEqual([arb.scanner, arb.chainId], ["oracle_lag", 42161]);
+    assert.equal(out.accepted.find((e) => e.plan.opportunityId === "reb-l1").profitCap, null);
     // the L1-fee-aware cap: (gross - scanner cost) in wei minus the L1 data fee
-    const cap = out.profitCapsWei.get("lag-arb");
+    const cap = arb.profitCap;
     assert.equal(cap.capWei, (60_000_000n * 10n ** 18n) / ETH_USD - 30_000_000_000_000n);
     assert.equal(cap.l1DataFeeWei, 30_000_000_000_000n);
   });
 
   it("an owner cannot switch the L1-fee requirement off; inherited keys are no evidence", () => {
     const out = applyOracleRebaseEvidenceGates({
-      scans: [{ scanner: "rebase_arb", plans: [rebasePlan("x", "base"), lagPlan("constructor")] }],
-      acceptedIds: new Set(["x", "constructor"]),
+      candidates: [cand(rebasePlan("x", "base")), cand(lagPlan("constructor"))],
       evidence: { byOpportunity: { x: { l2: l2({ chainId: 8453, l1DataFeeWei: 0n, requireL1FeeOnL2: false }) } } },
-      nowMs: NOW_MS,
     });
     const by = Object.fromEntries(out.evaluations.map((e) => [e.opportunityId, e]));
     assert.equal(by.x.reason, "L2_L1_DATA_FEE_REQUIRED");
@@ -115,24 +124,34 @@ describe("W68 applyOracleRebaseEvidenceGates", () => {
   });
 });
 
-describe("P0-2: the plan's own chain decides; evidence cannot spoof it", () => {
-  const gate = (plan, l2Entry) =>
-    applyOracleRebaseEvidenceGates({ scans: [{ scanner: "rebase_arb", plans: [plan] }], acceptedIds: new Set([plan.opportunityId]), evidence: { byOpportunity: { [plan.opportunityId]: { l2: l2Entry } } }, nowMs: NOW_MS });
+describe("P0-2: the verified scan chain decides; evidence and labels cannot spoof it", () => {
+  const gate = (plan, l2Entry, chainId = CHAIN[plan.chain]) =>
+    applyOracleRebaseEvidenceGates({ candidates: [cand(plan, "rebase_arb", chainId)], evidence: { byOpportunity: { [plan.opportunityId]: { l2: l2Entry } } } });
   it("l2.chainId 1 / true / '42161' on an Arbitrum plan is vetoed", () => {
     assert.equal(gate(rebasePlan("a", "arbitrum"), l2({ chainId: 1, l1DataFeeWei: null })).evaluations[0].reason, "L2_CHAIN_MISMATCH");
     assert.equal(gate(rebasePlan("b", "arbitrum"), l2({ chainId: true, l1DataFeeWei: null })).evaluations[0].reason, "L2_CHAIN_INVALID");
     assert.equal(gate(rebasePlan("c", "arbitrum"), l2({ chainId: "42161" })).evaluations[0].reason, "L2_CHAIN_INVALID");
     assert.equal(gate(rebasePlan("d", "arbitrum"), l2()).evaluations[0].status, "PASSED");
-    // omitting l2.chainId uses the plan's own chain (Arbitrum), so the L1 fee is still required
+    // omitting l2.chainId uses the verified scan chain (Arbitrum), so the L1 fee is still required
     const { chainId: _omit, ...noChain } = l2({ l1DataFeeWei: null });
     assert.equal(gate(rebasePlan("e", "arbitrum"), noChain).evaluations[0].reason, "L2_L1_DATA_FEE_REQUIRED");
   });
-  it("malformed plan chainId and unknown chain names fail closed", () => {
+  it("no verified chain, a malformed plan chainId, and unknown or disagreeing chain names fail closed", () => {
     assert.equal(gate(rebasePlan("f", "ethereum", { chainId: true }), undefined).evaluations[0].reason, "PLAN_CHAIN_INVALID");
-    assert.equal(gate(rebasePlan("g", "fraxtal"), undefined).evaluations[0].reason, "PLAN_CHAIN_UNKNOWN");
-    assert.equal(gate(rebasePlan("h", ""), undefined).evaluations[0].reason, "PLAN_CHAIN_UNKNOWN");
-    assert.equal(oracleRebasePlanChainId({ chain: "Base" }), 8453);
-    assert.equal(oracleRebasePlanChainId({ chainId: 10, chain: "ethereum" }), 10, "an explicit strict chainId wins");
+    assert.equal(gate(rebasePlan("g", "fraxtal"), undefined, 1).evaluations[0].reason, "PLAN_CHAIN_UNKNOWN");
+    assert.equal(gate(rebasePlan("h", ""), undefined, 1).evaluations[0].reason, "PLAN_CHAIN_UNKNOWN");
+    // a plan that only CLAIMS a chain (label or its own chainId) with no verified scan chain is not on any chain
+    assert.equal(gate(rebasePlan("i", "ethereum"), undefined, null).evaluations[0].reason, "PLAN_CHAIN_UNVERIFIED");
+    assert.equal(gate(rebasePlan("j", "ethereum", { chainId: 1 }), undefined, "1").evaluations[0].reason, "PLAN_CHAIN_UNVERIFIED");
+    // the label says Ethereum, the scan's RPC is Base: refused, never relabelled, never treated as an L1 plan
+    assert.equal(gate(rebasePlan("k", "ethereum"), undefined, 8453).evaluations[0].reason, "PLAN_CHAIN_MISMATCH");
+    assert.equal(gate(rebasePlan("l", "base", { chainId: 1 }), undefined, 8453).evaluations[0].reason, "PLAN_CHAIN_MISMATCH");
+    assert.equal(candidateChainVeto({ chainId: 8453, plan: { chain: "Base" } }), null);
+    assert.equal(candidateChainVeto({ chainId: 33139, plan: { chain: "chain-33139", chainId: 33139 } }), null, "an unnamed chain keeps its derived name");
+    // scans without a verified chain produce candidates with chainId null; --offline-sample fixtures carry their own
+    assert.deepEqual(oracleRebaseCandidates([{ scanner: "rebase_arb", plans: [{ opportunityId: "m", chainId: 1 }] }])[0].chainId, null);
+    assert.deepEqual(oracleRebaseCandidates([{ scanner: "rebase_arb", chainId: 8453, plans: [{ opportunityId: "m", chainId: 1 }] }])[0].chainId, 8453);
+    assert.deepEqual(oracleRebaseCandidates([{ scanner: "rebase_arb", summary: { mode: "offline_sample" }, plans: [{ opportunityId: "m", chainId: 10 }] }])[0].chainId, 10);
   });
 });
 
@@ -140,7 +159,7 @@ describe("P1-4: real scanner plans never inflate L2 profit", () => {
   // gross $80, scanner total cost $79 (net $1), on Base with a $9 L1 data fee: a real net loss
   const realPlan = { kind: "LST_REBASE_ARB_PLAN", opportunityId: "real", chain: "base", grossProfitUsdMicro: 80_000_000n, totalCostUsdMicro: 79_000_000n, netProfitUsdMicro: 1_000_000n };
   const entry = { l2: l2({ chainId: 8453, l1DataFeeWei: 3_000_000_000_000_000n }) };
-  const run = (plan) => applyOracleRebaseEvidenceGates({ scans: [{ scanner: "rebase_arb", plans: [plan] }], acceptedIds: new Set([plan.opportunityId]), evidence: { byOpportunity: { [plan.opportunityId]: entry } }, nowMs: NOW_MS });
+  const run = (plan) => applyOracleRebaseEvidenceGates({ candidates: [cand(plan)], evidence: { byOpportunity: { [plan.opportunityId]: entry } } });
   it("charges the scanner's totalCostUsdMicro (or caps at its net) before the L1 data fee", () => {
     assert.equal(run(realPlan).evaluations[0].status, "VETOED");
     const { totalCostUsdMicro: _t, ...netOnly } = realPlan;
@@ -157,15 +176,15 @@ describe("P1-4: real scanner plans never inflate L2 profit", () => {
 describe("P2-3: verified evidence is attached before the latency gate", () => {
   it("attachOracleEvidenceToScans puts verified oracleEvidence on the plan; the live latency inputs then carry it", () => {
     const scans = [{ scanner: "oracle_lag", plans: [lagPlan("lag-good"), lagPlan("lag-stale")] }];
-    const { oracleResults } = attachOracleEvidenceToScans({
+    const { oracleResults, planVerdicts } = attachOracleEvidenceToScans({
       scans,
       evidence: { byOpportunity: { "lag-good": { oracle: goodOracle }, "lag-stale": { oracle: { ...goodOracle, pyth: { ...freshPyth, publishTime: NOW_S - 60n } } } } },
-      nowMs: NOW_MS,
     });
     assert.equal(oracleResults.get("lag-good").qualified, true);
     assert.equal(oracleResults.get("lag-stale").qualified, false);
     const good = scans[0].plans.find((p) => p.opportunityId === "lag-good");
     const stale = scans[0].plans.find((p) => p.opportunityId === "lag-stale");
+    assert.deepEqual([planVerdicts.get(good).qualified, planVerdicts.get(stale).qualified], [true, false], "the verdict the gate reads is keyed by the plan object");
     assert.equal(good.oracleEvidence.verified, true);
     assert.equal(stale.oracleEvidence, undefined, "unverified evidence is never attached");
     const inputs = latencyGateInputsForPlan(good, { sample: false, evalNowMs: NOW_MS });
@@ -189,10 +208,11 @@ describe("P2-3: verified evidence is attached before the latency gate", () => {
         cfg, now: () => NOW_MS, cycle: 1, sample: true, breaker, rpcFor: () => null, lastAlerts: new Map(), rateHistory: new Map(), say: () => {}, live,
         oracleEvidence: { byOpportunity: { "oracle-eth-chainlink-liq-01": { oracle: goodOracle } } },
       });
-      const plan = sink.args.scans.flatMap((s) => s.plans).find((p) => p.opportunityId === "oracle-eth-chainlink-liq-01");
-      assert.equal(plan.oracleEvidence.verified, true);
-      assert.equal(sink.args.acceptedIds.has("oracle-eth-chainlink-liq-01"), true);
-      assert.equal(sink.args.acceptedIds.has("oracle-hyperevm-hype-hb-02"), false, "no evidence supplied: vetoed");
+      assert.deepEqual(Object.keys(sink.args), ["accepted"], "the signer path receives the gate's accepted entries and nothing else");
+      const entry = sink.args.accepted.find((e) => e.plan.opportunityId === "oracle-eth-chainlink-liq-01");
+      assert.equal(entry.plan.oracleEvidence.verified, true);
+      assert.deepEqual([entry.scanner, entry.chainId], ["oracle_lag", 1]);
+      assert.equal(sink.args.accepted.some((e) => e.plan.opportunityId === "oracle-hyperevm-hype-hb-02"), false, "no evidence supplied: vetoed");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -200,7 +220,8 @@ describe("P2-3: verified evidence is attached before the latency gate", () => {
 });
 
 describe("W68 KEEPERS-B-7 mandatory route lint", () => {
-  const scans = [{ scanner: "rebase_arb", plans: [rebasePlan("ok"), rebasePlan("zero-min"), rebasePlan("smuggle"), rebasePlan("mixed"), rebasePlan("unrouted")] }];
+  const entry = (id, chain = "ethereum", chainId = CHAIN[chain]) => ({ scanner: "rebase_arb", chainId, plan: rebasePlan(id, chain), profitCap: null });
+  const ids = (out) => out.accepted.map((e) => e.plan.opportunityId).sort();
   const routes = new Map([
     ["ok", flashRoute()],
     ["zero-min", flashRoute({ minProfit: "0" })],
@@ -210,31 +231,36 @@ describe("W68 KEEPERS-B-7 mandatory route lint", () => {
   const executorByChain = new Map([[1, EXECUTOR]]);
 
   it("refuses zero minProfit, raw-call smuggling and residual exposure; passes a clean flat route", () => {
-    const out = lintAcceptedOracleRebaseRoutes({ scans, acceptedIds: new Set(["ok", "zero-min", "smuggle", "mixed", "unrouted"]), routes, executorByChain });
-    assert.deepEqual([...out.acceptedIds].sort(), ["ok", "unrouted"]);
+    const accepted = ["ok", "zero-min", "smuggle", "mixed", "unrouted"].map((id) => entry(id));
+    const out = lintAcceptedOracleRebaseRoutes({ accepted, routes, executorByChain });
+    assert.deepEqual(ids(out), ["ok", "unrouted"]);
+    assert.equal(out.accepted[0], accepted[0], "an entry leaves the lint as the same object");
     const why = Object.fromEntries(out.skipped.map((s) => [s.id, s.reason]));
     assert.match(why["rebase_arb:zero-min"], /^ROUTE_LINT_REFUSED: .*NON_POSITIVE_MIN_PROFIT/);
     assert.match(why["rebase_arb:smuggle"], /^ROUTE_LINT_REFUSED: /);
     assert.match(why["rebase_arb:mixed"], /SETTLEMENT_LOAN_TOKEN_MISMATCH/);
   });
 
-  it("no executor on the chain never falls back to route.executor; route chain must be the plan's chain", () => {
+  it("no executor on the chain never falls back to route.executor; route chain must be the VERIFIED scan chain", () => {
     const spoof = new Map([["ok", flashRoute({ executor: A(0xbad) })]]);
-    const noExec = lintAcceptedOracleRebaseRoutes({ scans, acceptedIds: new Set(["ok"]), routes: spoof, executorByChain: new Map() });
-    assert.equal(noExec.acceptedIds.size, 0);
+    const noExec = lintAcceptedOracleRebaseRoutes({ accepted: [entry("ok")], routes: spoof, executorByChain: new Map() });
+    assert.equal(noExec.accepted.length, 0);
     assert.equal(noExec.skipped[0].reason, "ROUTE_LINT_REFUSED: NO_EXECUTOR_FOR_CHAIN");
-    const baseScans = [{ scanner: "rebase_arb", plans: [rebasePlan("ok", "base")] }];
-    const mismatch = lintAcceptedOracleRebaseRoutes({ scans: baseScans, acceptedIds: new Set(["ok"]), routes, executorByChain });
+    const mismatch = lintAcceptedOracleRebaseRoutes({ accepted: [entry("ok", "base")], routes, executorByChain });
     assert.match(mismatch.skipped[0].reason, /ROUTE_CHAIN_MISMATCH/);
-    const unknown = lintAcceptedOracleRebaseRoutes({ scans: [{ scanner: "rebase_arb", plans: [rebasePlan("ok", "fraxtal")] }], acceptedIds: new Set(["ok"]), routes, executorByChain });
-    assert.match(unknown.skipped[0].reason, /PLAN_CHAIN_UNKNOWN/);
+    // the plan label agrees with the chain-1 route, the scan's RPC was Base: the verified chain wins and it is refused
+    const labelled = lintAcceptedOracleRebaseRoutes({ accepted: [entry("ok", "ethereum", 8453)], routes, executorByChain: new Map([[1, EXECUTOR], [8453, EXECUTOR]]) });
+    assert.match(labelled.skipped[0].reason, /ROUTE_CHAIN_MISMATCH \(route 1 != verified scan chain 8453\)/);
+    const unverified = lintAcceptedOracleRebaseRoutes({ accepted: [entry("ok", "ethereum", null)], routes, executorByChain });
+    assert.match(unverified.skipped[0].reason, /PLAN_CHAIN_UNVERIFIED/);
+    assert.deepEqual(lintAcceptedOracleRebaseRoutes({ scans: [{ scanner: "rebase_arb", plans: [rebasePlan("ok")] }], acceptedIds: new Set(["ok"]), routes, executorByChain }).accepted, [], "the old id-set call shape accepts nothing");
   });
 
   it("target allowlist: unapproved targets refuse; zero / bad-checksum entries are refused at parse", () => {
-    const unapproved = lintAcceptedOracleRebaseRoutes({ scans, acceptedIds: new Set(["ok"]), routes, executorByChain, allowedTargets: parseRouteLintTargets(A(0x34)) });
+    const unapproved = lintAcceptedOracleRebaseRoutes({ accepted: [entry("ok")], routes, executorByChain, allowedTargets: parseRouteLintTargets(A(0x34)) });
     assert.match(unapproved.skipped[0].reason, /UNAPPROVED_TARGET/);
-    const approved = lintAcceptedOracleRebaseRoutes({ scans, acceptedIds: new Set(["ok"]), routes, executorByChain, allowedTargets: parseRouteLintTargets(`${A(0x33)}, ${WSTETH}`) });
-    assert.deepEqual([...approved.acceptedIds], ["ok"]);
+    const approved = lintAcceptedOracleRebaseRoutes({ accepted: [entry("ok")], routes, executorByChain, allowedTargets: parseRouteLintTargets(`${A(0x33)}, ${WSTETH}`) });
+    assert.deepEqual(ids(approved), ["ok"]);
     assert.equal(parseRouteLintTargets(""), null);
     assert.throws(() => parseRouteLintTargets("0xnope"), /ORACLE_REBASE_V3_ALLOWED_TARGETS/);
     assert.throws(() => parseRouteLintTargets("0x0000000000000000000000000000000000000000"), /ORACLE_REBASE_V3_ALLOWED_TARGETS/);
@@ -268,10 +294,10 @@ describe("P0-1: a live V3 probe at or below the L1 data fee never broadcasts on 
         deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } }, now: () => NOW_MS,
       });
       try {
-        const scans = [{ scanner: "rebase_arb", plans: [rebasePlan("base-x", "base", { grossProfitUsdMicro: 1_000_000_000n, totalCostUsdMicro: 10_000_000n, optimalFlashLoanUsdMicro: 250_000_000n })] }];
-        const gate = applyOracleRebaseEvidenceGates({ scans, acceptedIds: new Set(["base-x"]), evidence: { byOpportunity: { "base-x": { l2: l2({ chainId: 8453, l1DataFeeWei: L1_FEE }) } } }, nowMs: NOW_MS });
+        const plan = rebasePlan("base-x", "base", { grossProfitUsdMicro: 1_000_000_000n, totalCostUsdMicro: 10_000_000n, optimalFlashLoanUsdMicro: 250_000_000n });
+        const gate = applyOracleRebaseEvidenceGates({ candidates: [cand(plan)], evidence: { byOpportunity: { "base-x": { l2: l2({ chainId: 8453, l1DataFeeWei: L1_FEE }) } } } });
         assert.equal(gate.acceptedIds.has("base-x"), true, "the modelled edge passes the gate");
-        const out = await live.execute({ scans, acceptedIds: gate.acceptedIds, profitCapsWei: gate.profitCapsWei });
+        const out = await live.execute({ accepted: gate.accepted });
         return { out, mock };
       } finally {
         live.close();
@@ -293,16 +319,14 @@ describe("P0-1: a live V3 probe at or below the L1 data fee never broadcasts on 
     assert.equal(mock.state.sequencerLog.length, 1);
   });
   it("applyOracleRebaseProfitCaps never raises a lower figure and wraps only fee-bearing V3 plans", () => {
-    const caps = new Map([["r1", { capWei: 10n ** 16n, l1DataFeeWei: 100n }], ["r2", 10n ** 16n]]);
-    const [a, b, c, d] = applyOracleRebaseProfitCaps(
-      [
-        { id: "rebase_arb:r1", expectedProfitWei: 10n ** 18n, v3: { profitToWei: (r) => r } },
-        { id: "rebase_arb:r1", expectedProfitWei: 5n },
-        { id: "oracle_lag:other", expectedProfitWei: 7n },
-        { id: "rebase_arb:r2", expectedProfitWei: 10n ** 18n },
-      ],
-      caps,
-    );
+    // each built plan carries its OWN cap (from the gate entry it was built from); nothing is looked up by id
+    const cap = { capWei: 10n ** 16n, l1DataFeeWei: 100n };
+    const [a, b, c, d] = applyOracleRebaseProfitCaps([
+      { id: "rebase_arb:r1", expectedProfitWei: 10n ** 18n, v3: { profitToWei: (r) => r }, profitCap: cap },
+      { id: "rebase_arb:r1b", expectedProfitWei: 5n, profitCap: cap },
+      { id: "rebase_arb:r1", expectedProfitWei: 7n, profitCap: null }, // same id as the first, no cap of its own: untouched
+      { id: "rebase_arb:r2", expectedProfitWei: 10n ** 18n, profitCap: { capWei: 10n ** 16n, l1DataFeeWei: 0n } },
+    ]);
     assert.equal(a.expectedProfitWei, 10n ** 16n);
     assert.equal(a.v3.profitToWei(150n), 50n);
     assert.equal(a.v3.profitToWei(100n), 0n);
@@ -337,7 +361,8 @@ describe("W68 runCycle evidence wiring", () => {
       // W69: an armed session with NO evidence source (the CLI wires none) still runs the gate, on empty evidence
       const base = {};
       const d1 = await runCycle(ctx(dir, { live: mkLive(base) }));
-      assert.deepEqual([...base.args.acceptedIds].sort(), L1_ONLY, "no evidence source never lets an L2 plan reach the signer");
+      const sent = (sinkArgs) => sinkArgs.accepted.map((e) => e.plan.opportunityId).sort();
+      assert.deepEqual(sent(base.args), L1_ONLY, "no evidence source never lets an L2 plan reach the signer");
       const by = Object.fromEntries(d1.oracleEvidenceGate.evaluations.map((e) => [e.opportunityId, e.reason ?? e.status]));
       assert.equal(by["rebase-base-susds-drip-02"], "L2_L1_DATA_FEE_UNACCOUNTED");
       assert.equal(by["pendle-arb-susde-parity-buy-01"], "L2_L1_DATA_FEE_UNACCOUNTED");
@@ -345,7 +370,7 @@ describe("W68 runCycle evidence wiring", () => {
 
       const sink = {};
       const doc = await runCycle(ctx(dir, { live: mkLive(sink), oracleEvidence: async () => ({ byOpportunity: {} }) }));
-      assert.deepEqual([...sink.args.acceptedIds].sort(), L1_ONLY, "only evidence-free L1 (ethereum / hyperevm) non-oracle-lag plans survive");
+      assert.deepEqual(sent(sink.args), L1_ONLY, "only evidence-free L1 (ethereum / hyperevm) non-oracle-lag plans survive");
       assert.equal(doc.oracleEvidenceGate.schema, ORACLE_EVIDENCE_WIRING_SCHEMA);
       const disk = JSON.parse(fs.readFileSync(path.join(dir, "keeper_status.json"), "utf8"));
       assert.equal(disk.oracleEvidenceGate.passedCount + disk.oracleEvidenceGate.vetoedCount, doc.oracleEvidenceGate.evaluations.length);
@@ -364,7 +389,7 @@ describe("W68 runCycle evidence wiring", () => {
       try {
         const sink = {};
         const doc = await runCycle(ctx(dir, { live: mkLive(sink), oracleEvidence: src }));
-        assert.equal(sink.args.acceptedIds.size, 0);
+        assert.deepEqual(sink.args.accepted, []);
         assert.match(doc.oracleEvidenceGate.error, why);
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });

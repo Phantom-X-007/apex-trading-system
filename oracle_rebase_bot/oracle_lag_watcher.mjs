@@ -34,10 +34,14 @@ import {
   reqAddress,
   reqBytes32,
   freshnessSkip,
-  assertHeadLive,
+  CHAIN_IDS_BY_NAME,
+  assertUniqueOpportunityIds,
   callMany,
-  callManyWithHead,
+  chainNameForId,
   getHead,
+  readAtLiveHead,
+  rowChainSkip,
+  scannerChainName,
   fetchPublicJson,
   readJsonFile,
   redactUrl,
@@ -63,6 +67,12 @@ const WS_LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const DECIMAL_POS_RE = /^\d+(?:\.\d+)?$/;
 const INT_SIGNED_RE = /^-?\d{1,38}$/;
 
+// Pyth publish_time is whole SECONDS. Anything outside this window is not a seconds timestamp: a millisecond epoch
+// (about 1.8e12 today) is above the upper bound, and both bounds reject junk without ever touching a clock.
+const MIN_PUBLISH_TIME_S = 1_000_000_000; // 2001-09-09
+const MAX_PUBLISH_TIME_S = 99_999_999_999; // year 5138; every millisecond epoch since 1973 is larger
+const PUBLISH_MAX_AHEAD_MS = 5_000n; // PC-clock bound, refuse-only: a frame "from the future" of this PC is dropped
+const PYTH_PRICE_ID_RE = /^(0x)?[0-9a-fA-F]{64}$/;
 const PRICE_USD_SCALE = 10n ** 30n; // (qtyWad [1e18] * priceWad [1e18]) / 1e30 -> USD micro [1e6]
 
 /** Strictly validates a read-only WS URL (`wss://` or loopback `ws://` only; zero credentials). */
@@ -135,8 +145,11 @@ export function createLiveRefPriceStreamAdapter({
   if (priceIdToSymbol && typeof priceIdToSymbol === "object") {
     for (const [id, sym] of Object.entries(priceIdToSymbol)) {
       const k = normalizePriceIdKey(id);
-      if (k && typeof sym === "string" && sym.trim()) idToSym.set(k, sym.trim().toUpperCase());
+      if (PYTH_PRICE_ID_RE.test(k) && typeof sym === "string" && sym.trim()) idToSym.set(k, sym.trim().toUpperCase());
     }
+  }
+  if (proto === "pyth_hermes" && idToSym.size === 0) {
+    throw new SafetyError("BAD_CONFIG", "pyth_hermes needs at least one 32-byte price id (a stream that subscribes to nothing is refused)");
   }
 
   if (typeof WebSocketImpl !== "function") {
@@ -198,9 +211,10 @@ export function createLiveRefPriceStreamAdapter({
     if (confBp > maxConfidenceBp) return false;
     const priceWad = shift >= 0 ? price * 10n ** BigInt(shift) : price / 10n ** BigInt(-shift);
     if (priceWad <= 0n) return false;
-    // The publisher's own publish_time is mandatory: receipt time alone would call a replayed old price fresh.
-    const pubS = Number(pObj.publish_time);
-    if (!Number.isSafeInteger(pubS) || pubS <= 0) return false;
+    // The publisher's own publish_time is mandatory (receipt time alone would call a replayed old price fresh) and
+    // must be a JSON number of whole seconds: a string, an array, a fraction or a millisecond value is never coerced.
+    const pubS = pObj.publish_time;
+    if (typeof pubS !== "number" || !Number.isSafeInteger(pubS) || pubS < MIN_PUBLISH_TIME_S || pubS > MAX_PUBLISH_TIME_S) return false;
     return applyMid(sym, priceWad, recvMsBig, BigInt(pubS));
   }
 
@@ -376,11 +390,27 @@ export function createLiveRefPriceStreamAdapter({
     for (const [sym, entry] of cache.entries()) {
       if (entry.timestampMs > nowBig || nowBig - entry.timestampMs > maxAgeBig) continue;
       const pubS = entry.providerPublishTimeS;
-      // publish_time has 1 s resolution: allow one second on top of maxAgeMs, then the price is stale whatever its receipt
-      if (pubS !== null && nowBig - pubS * 1_000n > maxAgeBig + 1_000n) continue;
+      // PC clock against publisher time, refuse-only (the scan repeats both bounds against BLOCK time, which decides).
+      // publish_time has 1 s resolution: one second on top of maxAgeMs, then the price is stale whatever its receipt.
+      if (pubS !== null && (nowBig - pubS * 1_000n > maxAgeBig + 1_000n || pubS * 1_000n - nowBig > PUBLISH_MAX_AHEAD_MS)) continue;
       mids[sym] = { priceWad: entry.priceWad, timestampMs: entry.timestampMs, ...(pubS !== null ? { publishTimeS: pubS } : {}) };
     }
     return { source: `ws_${proto}`, mids };
+  }
+
+  /**
+   * Publisher times in hand for the head-liveness check: [{ timeS, heldMs }]. Only "how long have we held it" is
+   * measured here (two readings of one clock, an interval), so a skewed PC clock does not hide them; whether a head
+   * agrees with them is decided against block time by the caller.
+   */
+  function trustedTimes({ nowMs: evalNowMs = nowMs(), maxAgeMs = 15_000n } = {}) {
+    const nowBig = BigInt(Math.floor(evalNowMs));
+    const out = [];
+    for (const entry of cache.values()) {
+      if (entry.providerPublishTimeS === null || entry.timestampMs > nowBig || nowBig - entry.timestampMs > BigInt(maxAgeMs)) continue;
+      out.push({ timeS: entry.providerPublishTimeS, heldMs: nowBig - entry.timestampMs });
+    }
+    return out;
   }
 
   function close() {
@@ -400,6 +430,7 @@ export function createLiveRefPriceStreamAdapter({
     active: true,
     protocol: proto,
     getFreshMids,
+    trustedTimes,
     close,
     stats: () => ({
       active: !closed,
@@ -461,7 +492,7 @@ export function normalizeOnChainOracle(oracle, { nowS, heartbeatS, maxStaleGrace
     updatedAtS = oracle.publishTimeS;
   } else {
     // Chainlink / RedStone latestRoundData() -> (roundId, answer, startedAt, updatedAt, answeredInRound)
-    const { roundId, answer, updatedAtS: uAt, answeredInRound, decimals = 8 } = oracle;
+    const { roundId, answer, updatedAtS: uAt, answeredInRound, decimals } = oracle; // decimals never default
     if (typeof answer !== "bigint" || typeof uAt !== "bigint") {
       return { ok: false, skipReason: "MALFORMED_ORACLE_DATA" };
     }
@@ -525,6 +556,7 @@ export function evaluateOracleLagOpportunity(input, cfg = {}) {
     scanner: SCANNER_NAME,
     opportunityId,
     chain,
+    chainId: input.chainId ?? null,
     asset,
     oracleProvider: String(input.oracleProvider || input.oracle?.oracleKind || "chainlink").toLowerCase(),
     refSource: String(input.refSource || "hyperliquid_allmids"),
@@ -570,10 +602,18 @@ export function evaluateOracleLagOpportunity(input, cfg = {}) {
     };
   }
 
-  // The reference must be the newer side. When it carries its publisher's time (Pyth Hermes) and that is before the
-  // on-chain oracle's own update, the "lag" is our older reference: refuse (publisher time against chain time).
-  if (typeof input.refPublishTimeS === "bigint" && input.refPublishTimeS < norm.updatedAtS) {
-    return { ...base, onChainPriceWad: norm.priceWad, refMidWad: input.refMidWad, oracleAgeS: norm.ageS, skipReason: "REF_OLDER_THAN_ORACLE" };
+  // A reference that carries its publisher's time (Pyth Hermes) is judged against BLOCK time, never the PC clock:
+  //   - more than maxHeadAgeMs past the block time: a live head is at most that old, so no real publish is later;
+  //   - older than the block time by more than maxRefAgeMs (+1 s resolution): stale;
+  //   - at or before the on-chain oracle's own update: the reference is not the newer side, so the "lag" is ours.
+  //     EQUAL seconds refuses: both stamps have 1 s resolution, so equal cannot prove the reference is newer.
+  if (typeof input.refPublishTimeS === "bigint") {
+    const refSkip = input.refPublishTimeS > nowS + (cfg.maxHeadAgeMs ?? 30_000n) / 1_000n
+      ? "REF_PUBLISH_AHEAD_OF_BLOCK"
+      : (nowS - input.refPublishTimeS) * 1_000n > maxRefAgeMs + 1_000n
+        ? "REF_STALE_VS_BLOCK"
+        : input.refPublishTimeS <= norm.updatedAtS ? "REF_OLDER_THAN_ORACLE" : null;
+    if (refSkip) return { ...base, onChainPriceWad: norm.priceWad, refMidWad: input.refMidWad, oracleAgeS: norm.ageS, skipReason: refSkip };
   }
 
   const onChainPriceWad = norm.priceWad;
@@ -761,6 +801,7 @@ export function buildPreStagePlan(result) {
     scanner: SCANNER_NAME,
     opportunityId: result.opportunityId,
     chain: result.chain,
+    chainId: result.chainId ?? null,
     asset: result.asset,
     bundleKind: result.bundleKind,
     triggerReason: result.triggerReason,
@@ -802,6 +843,16 @@ function parseOptionalJsonObject(name, raw) {
   return parsed;
 }
 
+/**
+ * Trusted publisher times a reference stream holds, for the head-liveness check: the stream's own `trustedTimes()`
+ * (the Hermes adapter), else none. A stream without publisher times (allMids, CEX tickers) contributes nothing.
+ */
+export function trustedTimesOf(refStream, { nowMs, maxAgeMs = 15_000n } = {}) {
+  if (!refStream || typeof refStream.trustedTimes !== "function") return [];
+  const out = refStream.trustedTimes({ nowMs, maxAgeMs });
+  return Array.isArray(out) ? out : [];
+}
+
 export function oracleLagConfigFromEnv(env = process.env) {
   const enabled = parseFlag01("ORACLE_LAG_ENABLED", env.ORACLE_LAG_ENABLED, true);
   const rpcUrls = splitList(env.ORACLE_LAG_RPC_URLS || env.ORACLE_REBASE_RPC_URLS);
@@ -812,6 +863,11 @@ export function oracleLagConfigFromEnv(env = process.env) {
     throw new SafetyError("BAD_CONFIG", `ORACLE_LAG_WS_PROTOCOL must be one of ${[...SUPPORTED_WS_REF_PROTOCOLS].join(", ")}`);
   }
   const wsPriceIds = parseOptionalJsonObject("ORACLE_LAG_WS_PRICE_IDS_JSON", env.ORACLE_LAG_WS_PRICE_IDS_JSON);
+  for (const [id, sym] of Object.entries(wsPriceIds)) {
+    if (!PYTH_PRICE_ID_RE.test(id.trim()) || typeof sym !== "string" || !/^[A-Za-z0-9._-]{1,24}$/.test(sym.trim())) {
+      throw new SafetyError("BAD_CONFIG", "ORACLE_LAG_WS_PRICE_IDS_JSON entries must be \"0x<64 hex price id>\": \"SYMBOL\"");
+    }
+  }
   // Pyth Hermes is refused unless complete: no silent downgrade to the HTTP / file fallback, no stream that subscribes to nothing.
   if (wsProtocol === "pyth_hermes" && enabled) {
     if (!wsUrl) throw new SafetyError("BAD_CONFIG", "ORACLE_LAG_WS_PROTOCOL=pyth_hermes needs ORACLE_LAG_WS_URL (the Hermes wss:// endpoint, with its key in the path if the provider issues one)");
@@ -821,7 +877,7 @@ export function oracleLagConfigFromEnv(env = process.env) {
     enabled,
     rpcUrls,
     chainId,
-    chainName: String(env.ORACLE_LAG_CHAIN_NAME || "ethereum").toLowerCase(),
+    chainName: scannerChainName("ORACLE_LAG_CHAIN_NAME", env.ORACLE_LAG_CHAIN_NAME, chainId),
     feedsFile: env.ORACLE_LAG_FEEDS_FILE || "",
     refQuotesFile: env.ORACLE_LAG_REF_QUOTES_FILE || "",
     hlInfoUrl: env.ORACLE_LAG_HL_INFO_URL || "",
@@ -984,13 +1040,14 @@ export async function scanOracleLag({
   nowMs = Date.now(),
   sample = false,
   clockMs = () => Date.now(),
+  headLiveness = null,
 } = {}) {
   if (!cfg.enabled) {
     return { scanner: SCANNER_NAME, status: "DISABLED", results: [], plans: [], summary: {} };
   }
   if (sample) {
     const inputs = sampleOracleLagInputs(nowMs);
-    const results = inputs.map((inp) => evaluateOracleLagOpportunity(inp, cfg));
+    const results = inputs.map((inp) => evaluateOracleLagOpportunity({ ...inp, chainId: CHAIN_IDS_BY_NAME[inp.chain] ?? null }, cfg));
     const plans = results.filter((r) => r.executable).map(buildPreStagePlan);
     return {
       scanner: SCANNER_NAME,
@@ -1037,8 +1094,66 @@ export async function scanOracleLag({
       };
     }
 
-    // Fallback reference fetch only when the stream does not cover every asset; the head is read WITH the oracle data below.
-    const fallbackRefData = !wsCoversAll && hasHttpOrFileFallback ? await fetchRefMids({ cfg, fetchImpl, nowMs }) : null;
+    const calls = [];
+    const callMeta = [];
+    // decimals: absent -> read on chain (null); stated -> must be a plain integer. null / "8" / 8.5 are never coerced:
+    // NaN stays on the row and the feed is refused INVALID_ORACLE_DECIMALS.
+    const perFeed = feeds.map((f) => ({
+      decimals: f.decimals === undefined ? null : typeof f.decimals === "number" && Number.isSafeInteger(f.decimals) ? f.decimals : Number.NaN,
+      oracle: null,
+      error: null,
+    }));
+
+    for (let idx = 0; idx < feeds.length; idx++) {
+      const f = feeds[idx];
+      const kind = String(f.oracleKind || "chainlink").toLowerCase();
+      const addr = reqAddress(`feeds[${idx}].feedAddress`, f.feedAddress);
+      if (kind === "pyth") {
+        const priceId = reqBytes32(`feeds[${idx}].priceId`, f.priceId);
+        calls.push({ target: addr, fn: FN_PYTH_GET_PRICE_UNSAFE, args: [priceId] });
+        callMeta.push({ idx, role: "pyth", addr });
+      } else {
+        calls.push({ target: addr, fn: FN_LATEST_ROUND_DATA, args: [] });
+        callMeta.push({ idx, role: "round", addr });
+        if (perFeed[idx].decimals === null) {
+          const decCacheKey = `${cfg.chainId}:${addr}`;
+          const cachedDec = decimalsCache instanceof Map ? decimalsCache.get(decCacheKey) : undefined;
+          if (cachedDec !== undefined) {
+            perFeed[idx].decimals = cachedDec;
+          } else {
+            calls.push({ target: addr, fn: FN_DECIMALS, args: [] });
+            callMeta.push({ idx, role: "decimals", addr, decCacheKey });
+          }
+        }
+      }
+    }
+
+    // Execute chunked Multicall3 oracle reads concurrently with bounded concurrency!
+    const batchSize = Math.max(1, Number(cfg.rpcBatchSize || 32));
+    const concurrency = Math.max(1, Number(cfg.rpcConcurrency || 4));
+    const chunks = [];
+    for (let start = 0; start < calls.length; start += batchSize) {
+      chunks.push(calls.slice(start, start + batchSize));
+    }
+    // The chain read (verified chain id, head, oracle reads pinned to that head) and the fallback reference request do
+    // not depend on each other: they run CONCURRENTLY. One chunk: head + reads in one aggregate3 on the fast-path chains,
+    // else head then the reads pinned to it. More chunks: head first, every chunk pinned to it.
+    const readChunks = async () => {
+      const head = await getHead(rpc);
+      const blockTag = `0x${head.number.toString(16)}`;
+      return { head, replies: (await mapWithConcurrency(chunks, concurrency, (chunk) => callMany(rpc, chunk, { blockTag }))).flat() };
+    };
+    const [fallbackRefData, chainRead] = await Promise.all([
+      !wsCoversAll && hasHttpOrFileFallback ? fetchRefMids({ cfg, fetchImpl, nowMs }) : null,
+      // A head that is not provably live is OUR lagging read: a "lagging oracle" seen at it is not an edge (throws).
+      readAtLiveHead(rpc, calls, {
+        chainId: cfg.chainId, nowMs, maxHeadAgeMs: cfg.maxHeadAgeMs ?? 30_000n, headLiveness,
+        trustedTimes: trustedTimesOf(refStream, { nowMs, maxAgeMs: cfg.maxRefAgeMs ?? 15_000n }), read: chunks.length <= 1 ? null : readChunks,
+      }),
+    ]);
+    const { head, replies, chainId } = chainRead;
+    const chainName = chainNameForId(chainId);
+    const oracleReceiptMs = Math.floor(clockMs()); // W62 B16: PC receipt of the on-chain reads (never subtracted from chain time)
 
     const mergedMids = {};
     let wsRefHits = 0;
@@ -1062,59 +1177,6 @@ export async function scanOracleLag({
           ? wsData.source
           : fallbackRefData?.source ?? wsData?.source ?? "none";
 
-    const calls = [];
-    const callMeta = [];
-    const perFeed = feeds.map((f) => ({
-      decimals: f.decimals !== undefined ? Number(f.decimals) : null,
-      oracle: null,
-      error: null,
-    }));
-
-    for (let idx = 0; idx < feeds.length; idx++) {
-      const f = feeds[idx];
-      const kind = String(f.oracleKind || "chainlink").toLowerCase();
-      const addr = reqAddress(`feeds[${idx}].feedAddress`, f.feedAddress);
-      if (kind === "pyth") {
-        const priceId = reqBytes32(`feeds[${idx}].priceId`, f.priceId);
-        calls.push({ target: addr, fn: FN_PYTH_GET_PRICE_UNSAFE, args: [priceId] });
-        callMeta.push({ idx, role: "pyth", addr });
-      } else {
-        calls.push({ target: addr, fn: FN_LATEST_ROUND_DATA, args: [] });
-        callMeta.push({ idx, role: "round", addr });
-        if (perFeed[idx].decimals === null) {
-          const decCacheKey = `${cfg.chainId ?? 1}:${addr}`;
-          const cachedDec = decimalsCache instanceof Map ? decimalsCache.get(decCacheKey) : undefined;
-          if (cachedDec !== undefined) {
-            perFeed[idx].decimals = cachedDec;
-          } else {
-            calls.push({ target: addr, fn: FN_DECIMALS, args: [] });
-            callMeta.push({ idx, role: "decimals", addr, decCacheKey });
-          }
-        }
-      }
-    }
-
-    // Execute chunked Multicall3 oracle reads concurrently with bounded concurrency!
-    const batchSize = Math.max(1, Number(cfg.rpcBatchSize || 32));
-    const concurrency = Math.max(1, Number(cfg.rpcConcurrency || 4));
-    const chunks = [];
-    for (let start = 0; start < calls.length; start += batchSize) {
-      chunks.push(calls.slice(start, start + batchSize));
-    }
-    // One chunk: head + oracle reads in ONE aggregate3 (one round trip, one block). More: head first, chunks pinned to it.
-    let head;
-    let replies;
-    if (chunks.length <= 1) {
-      ({ head, replies } = await callManyWithHead(rpc, calls, { chainId: cfg.chainId }));
-    } else {
-      head = await getHead(rpc);
-      const blockTag = `0x${head.number.toString(16)}`;
-      replies = (await mapWithConcurrency(chunks, concurrency, (chunk) => callMany(rpc, chunk, { blockTag }))).flat();
-    }
-    // A head the local clock calls stale is OUR lagging read: a "lagging oracle" seen at it is not an edge.
-    assertHeadLive(head, nowMs, cfg.maxHeadAgeMs ?? 30_000n);
-    const oracleReceiptMs = Math.floor(clockMs()); // W62 B16: PC receipt of the on-chain reads (never subtracted from chain time)
-
     for (let i = 0; i < replies.length; i++) {
       const { idx, role, decCacheKey } = callMeta[i];
       const rep = replies[i];
@@ -1136,10 +1198,17 @@ export async function scanOracleLag({
     }
 
     const nowBigMs = BigInt(nowMs);
+    const ids = feeds.map((f, idx) => f.opportunityId || `oracle-${chainName}-${String(f.asset || "").toLowerCase()}-${idx}`);
+    assertUniqueOpportunityIds(ids, "feeds file");
     const results = feeds.map((f, idx) => {
       const assetKey = String(f.asset || "").toUpperCase();
       const refEntry = mergedMids[assetKey];
       const pf = perFeed[idx];
+      // A row that claims another chain than the one this RPC was verified to be is refused: it is never relabelled.
+      const chainSkip = rowChainSkip(f, chainId);
+      if (chainSkip) {
+        return { scanner: SCANNER_NAME, opportunityId: reqId("opportunityId", ids[idx]), chain: chainName, chainId, asset: f.asset, action: ACTION_SKIP, executable: false, imminentPush: false, skipReason: chainSkip, dryRun: true, broadcast: BROADCAST_CAPABLE };
+      }
       const oracle = pf.oracle
         ? pf.oracle.oracleKind === "pyth"
           ? pf.oracle
@@ -1147,8 +1216,9 @@ export async function scanOracleLag({
         : null;
       return evaluateOracleLagOpportunity(
         {
-          opportunityId: f.opportunityId || `oracle-${cfg.chainName}-${assetKey.toLowerCase()}-${idx}`,
-          chain: f.chain || cfg.chainName,
+          opportunityId: ids[idx],
+          chain: chainName,
+          chainId,
           asset: f.asset,
           oracleProvider: f.oracleKind || "chainlink",
           refSource: refEntry?.source ?? primaryRefSource,
@@ -1182,17 +1252,19 @@ export async function scanOracleLag({
     // changes the scan's status, results or plans.
     let o3 = { rows: [], skipped: {} };
     try {
-      o3 = buildO3OnchainAgeRows({ feeds, perFeed, head, receiptMs: oracleReceiptMs, chainName: cfg.chainName, chainId: cfg.chainId });
+      o3 = buildO3OnchainAgeRows({ feeds, perFeed, head, receiptMs: oracleReceiptMs, chainName, chainId });
     } catch {
       o3 = { rows: [], skipped: { BUILD_FAULT: feeds.length } };
     }
     return {
       scanner: SCANNER_NAME,
       status: "OK",
+      chainId, // the chain this scan's RPC was verified to be; every plan of this scan executes there or nowhere
       results,
       plans,
       o3Rows: o3.rows,
       summary: {
+        headEvidence: chainRead.liveness.evidence,
         o3OnchainRows: o3.rows.length,
         o3OnchainSkipped: o3.skipped,
         blockNumber: head.number,

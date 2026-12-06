@@ -63,7 +63,7 @@ describe("KEEPERS-B-1: atomic rebase / Pendle plans are judged by the signer's o
       let acceptedIds = null;
       const live = {
         isAtomicRoute: () => true,
-        execute: async (a) => ((acceptedIds = a.acceptedIds), { planned: 0, broadcast: 0, results: [] }),
+        execute: async (a) => ((acceptedIds = new Set(a.accepted.map((e) => e.plan.opportunityId))), { planned: 0, broadcast: 0, results: [] }),
         statusFields: () => ({}),
       };
       const doc = await runCycle({ cfg, now: () => NOW, cycle: 1, sample: true, breaker, rpcFor: () => null, lastAlerts: new Map(), rateHistory: new Map(), say: () => {}, live });
@@ -136,10 +136,16 @@ describe("P1-3: the matured-PT atomic redeem binds a FLASH_STEPS FROM_PLAN route
     assert.equal(matured.convergenceMode, "MATURED_PT_ATOMIC_REDEEM");
     assert.equal(typeof matured.optimalNotionalUsdMicro, "bigint");
     const routes = loadOracleRebaseRoutes({ ORACLE_REBASE_EXECUTION_ROUTES_JSON: JSON.stringify({ "pendle-arb-pt-matured-redeem-04": flashRoute() }) });
+    // the gate entry: the plan object, on the chain its scan was verified to be (here chain 1, like the route)
+    const onMainnet = { ...matured, chain: "ethereum", chainId: 1 };
     const { plans, skipped } = buildOracleRebaseLivePlans({
-      scans: [{ scanner: "pendle_arb", plans: [matured] }], acceptedIds: new Set([matured.opportunityId]), routes,
+      accepted: [{ scanner: "pendle_arb", chainId: 1, plan: onMainnet, profitCap: null }], routes,
       executorByChain: new Map([[1, EXECUTOR]]), nativeUsdMicro: 3_000_000_000n,
     });
+    // the fixture's own chain (Arbitrum) against a chain-1 route never binds
+    const wrongChain = buildOracleRebaseLivePlans({ accepted: [{ scanner: "pendle_arb", chainId: 42161, plan: matured, profitCap: null }], routes, executorByChain: new Map([[1, EXECUTOR], [42161, EXECUTOR]]), nativeUsdMicro: 3_000_000_000n });
+    assert.equal(wrongChain.plans.length, 0);
+    assert.match(wrongChain.skipped[0].reason, /^ROUTE_CHAIN_MISMATCH/);
     assert.deepEqual(skipped, []);
     assert.equal(plans.length, 1);
     const args = E.abiDecode(["uint8", "address", "address", "uint256", `${E.STEP_TUPLE}[]`, "address", "uint256"], `0x${plans[0].data.slice(10)}`);
@@ -148,7 +154,7 @@ describe("P1-3: the matured-PT atomic redeem binds a FLASH_STEPS FROM_PLAN route
   it("a pull-to-par plan is never sized from its notional", () => {
     const routes = loadOracleRebaseRoutes({ ORACLE_REBASE_EXECUTION_ROUTES_JSON: JSON.stringify({ ptp: flashRoute() }) });
     const plan = { opportunityId: "ptp", kind: "PENDLE_MATURITY_CONVERGENCE_PLAN", convergenceMode: "NEAR_MATURITY_PULL_TO_PAR", optimalNotionalUsdMicro: 5_000_000n };
-    const { plans, skipped } = buildOracleRebaseLivePlans({ scans: [{ scanner: "pendle_arb", plans: [plan] }], acceptedIds: new Set(["ptp"]), routes, executorByChain: new Map([[1, EXECUTOR]]) });
+    const { plans, skipped } = buildOracleRebaseLivePlans({ accepted: [{ scanner: "pendle_arb", chainId: 1, plan, profitCap: null }], routes, executorByChain: new Map([[1, EXECUTOR]]) });
     assert.equal(plans.length, 0);
     assert.match(skipped[0].reason, /^ROUTE_INVALID/);
   });

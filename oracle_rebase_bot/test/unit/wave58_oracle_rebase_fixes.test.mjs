@@ -37,6 +37,7 @@ test("live plans with real evidence pass it through unchanged", () => {
     opportunityId: "lag-2",
     chain: "ethereum",
     oracleEvidence: {
+      nowS: BigInt(Math.floor(NOW / 1_000)), // the block time the evidence was verified at (ages never use the PC clock)
       pyth: { price: 345_100_000_000n, conf: 100_000_000n, expo: -8, publishTimeMs: NOW - 300 },
       chainlink: { answer: 345_000_000_000n, decimals: 8, roundId: 5n, answeredInRound: 5n, updatedAtMs: NOW - 4_000 },
     },
@@ -47,4 +48,8 @@ test("live plans with real evidence pass it through unchanged", () => {
   assert.equal(g.oracle.pyth.price, 345_100_000_000n);
   assert.equal(g.revm.simStateBlock, 22_100_000);
   assert.deepEqual(g.missingEvidence, []);
+  assert.equal(g.oracle.nowMs, Math.floor(NOW / 1_000) * 1_000, "the gate's clock is the evidence block time");
+  const { nowS: _dropped, ...noBlockTime } = plan.oracleEvidence;
+  const bare = latencyGateInputsForPlan({ ...plan, oracleEvidence: noBlockTime }, { sample: false, evalNowMs: NOW });
+  assert.ok(bare.missingEvidence.includes("ORACLE_EVIDENCE_MISSING"), "evidence with no block time is no evidence");
 });

@@ -243,7 +243,7 @@ export function buildOracleLagEvidence({
   pyth = null,
   dexSpot = null,
   nowS = null,
-  nowMs = null,
+  nowMs = undefined,
   deviationBps = 50n,
   heartbeatS = 3_600n,
   preStageLeadS = 0n,
@@ -255,13 +255,12 @@ export function buildOracleLagEvidence({
   maxFutureSkewS = 0n,
   requireConfidenceAdjusted = false,
 } = {}) {
+  // The clock is BLOCK time (`nowS`: the timestamp of the block the feeds were read at) and nothing else. A PC wall
+  // clock (`nowMs`) is refused, not converted: under host skew it turned a 3 s Chainlink age into 63 s or -57 s.
+  if (nowMs !== undefined && nowMs !== null) fail("WALL_CLOCK_REFUSED", "nowMs (PC clock) is not accepted; pass nowS = block timestamp in seconds");
   const resolvedNowS = nowS !== null && nowS !== undefined
     ? reqBigInt(nowS, "nowS", { min: 1n })
-    : nowMs !== null && nowMs !== undefined
-      ? typeof nowMs === "bigint"
-        ? reqBigInt(nowMs / 1_000n, "nowMs/1000", { min: 1n })
-        : BigInt(Math.floor(reqSafeInt(nowMs, "nowMs", { min: 1_000 }) / 1_000))
-      : fail("MISSING_CLOCK", "nowS (BigInt seconds) is required");
+    : fail("MISSING_CLOCK", "nowS (BigInt block-time seconds) is required");
 
   const devThresh = reqBigInt(deviationBps, "deviationBps", { min: 1n, max: BPS });
   const hbS = reqBigInt(heartbeatS, "heartbeatS", { min: 1n, max: 86_400n * 30n });
@@ -506,10 +505,11 @@ export function buildOracleLagEvidence({
     }
   }
 
-  // The reference must be the newer observation. One published BEFORE the on-chain oracle's own update is the older
-  // side: the oracle has already moved past it, so the divergence is our stale reference, never a pending push.
+  // The reference must be the NEWER observation. One published at or before the on-chain oracle's own update is not:
+  // the oracle has already caught up with it, so the divergence is our stale reference, never a pending push. EQUAL
+  // seconds refuses too: both stamps have 1 s resolution, so equal cannot prove the reference came second.
   const refPublishS = normalizedPyth?.publishTimeS ?? normalizedDexSpot?.publishTimeS ?? null;
-  if (refPublishS !== null && normalizedChainlink !== null && refPublishS < normalizedChainlink.updatedAtS) {
+  if (refPublishS !== null && normalizedChainlink !== null && refPublishS <= normalizedChainlink.updatedAtS) {
     reasons.push("REFERENCE_OLDER_THAN_ORACLE");
     stale = true;
   }
@@ -543,6 +543,7 @@ export function buildOracleLagEvidence({
   return {
     schema: SCHEMA,
     liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+    nowS: resolvedNowS, // the block time every age in this record was computed against
     refSource,
     verified,
     qualified: oracleLagDetected,

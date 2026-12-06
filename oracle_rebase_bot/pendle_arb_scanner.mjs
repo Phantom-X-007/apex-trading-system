@@ -36,8 +36,12 @@ import {
   reqId,
   reqAddress,
   freshnessSkip,
-  assertHeadLive,
-  callManyWithHead,
+  CHAIN_IDS_BY_NAME,
+  assertUniqueOpportunityIds,
+  chainNameForId,
+  readAtLiveHead,
+  rowChainSkip,
+  scannerChainName,
   readJsonFile,
   splitList,
   errText,
@@ -76,6 +80,7 @@ export function evaluatePendleParityArb(input, cfg = {}) {
     subStrategy: "pendle_parity_arb",
     opportunityId,
     chain,
+    chainId: input.chainId ?? null,
     marketSymbol,
     sySymbol,
     direction: PARITY_DIR_ALIGNED,
@@ -251,6 +256,7 @@ export function evaluatePtMaturityConvergence(input, cfg = {}) {
     subStrategy: "pendle_maturity_convergence",
     opportunityId,
     chain,
+    chainId: input.chainId ?? null,
     marketSymbol,
     sySymbol,
     convergenceMode: MATURITY_MODE_NONE,
@@ -276,8 +282,13 @@ export function evaluatePtMaturityConvergence(input, cfg = {}) {
   const remainingS = input.maturityS > input.nowS ? input.maturityS - input.nowS : 0n;
   const matured = remainingS === 0n;
 
-  const benchmarkApyBps = reqBps("benchmarkApyBps", input.benchmarkApyBps ?? 500n, { max: 50_000n });
-  const borrowCostApyBps = reqBps("borrowCostApyBps", input.borrowCostApyBps ?? benchmarkApyBps, { max: 50_000n });
+  // The benchmark yield and the borrow cost are rates and never default: a pull-to-par row without both is refused.
+  // A matured PT redeems 1:1 and uses neither (the 0 below feeds only terms that are zero at maturity).
+  if (!matured && (typeof input.benchmarkApyBps !== "bigint" || typeof input.borrowCostApyBps !== "bigint")) {
+    return { ...base, skipReason: remainingS > maxHorizonS ? "BEYOND_MATURITY_HORIZON" : "PULL_TO_PAR_RATES_REQUIRED" };
+  }
+  const benchmarkApyBps = reqBps("benchmarkApyBps", input.benchmarkApyBps ?? 0n, { max: 50_000n });
+  const borrowCostApyBps = reqBps("borrowCostApyBps", input.borrowCostApyBps ?? 0n, { max: 50_000n });
   const flashLoanFeeBps = reqBps("flashLoanFeeBps", input.flashLoanFeeBps ?? 0n);
   const redeemFeeBps = reqBps("redeemFeeBps", input.redeemFeeBps ?? 2n);
   const swapFeeBps = reqBps("swapFeeBps", input.swapFeeBps ?? 5n);
@@ -403,6 +414,7 @@ export function buildPendlePlan(result) {
       scanner: SCANNER_NAME,
       opportunityId: result.opportunityId,
       chain: result.chain,
+      chainId: result.chainId ?? null,
       marketSymbol: result.marketSymbol,
       direction: result.direction,
       parityDeviationBp: result.parityDeviationBp,
@@ -433,6 +445,7 @@ export function buildPendlePlan(result) {
     scanner: SCANNER_NAME,
     opportunityId: result.opportunityId,
     chain: result.chain,
+    chainId: result.chainId ?? null,
     marketSymbol: result.marketSymbol,
     convergenceMode: result.convergenceMode,
     secondsToMaturity: result.secondsToMaturity,
@@ -467,7 +480,7 @@ export function pendleArbConfigFromEnv(env = process.env) {
     enabled,
     rpcUrls,
     chainId,
-    chainName: String(env.PENDLE_ARB_CHAIN_NAME || "ethereum").toLowerCase(),
+    chainName: scannerChainName("PENDLE_ARB_CHAIN_NAME", env.PENDLE_ARB_CHAIN_NAME, chainId),
     marketsFile: env.PENDLE_ARB_MARKETS_FILE || "",
     minNetProfitUsdMicro: parseDecimalToScaled("PENDLE_ARB_MIN_NET_PROFIT_USD", env.PENDLE_ARB_MIN_NET_PROFIT_USD || "3", 6),
     minNetMarginBps: BigInt(reqInt("PENDLE_ARB_MIN_NET_MARGIN_BPS", Number(env.PENDLE_ARB_MIN_NET_MARGIN_BPS || 2), { min: 0 })),
@@ -568,14 +581,15 @@ export function samplePendleInputs(nowMs) {
   };
 }
 
-export async function scanPendleArb({ cfg, rpc, nowMs = Date.now(), sample = false } = {}) {
+export async function scanPendleArb({ cfg, rpc, nowMs = Date.now(), sample = false, trustedTimes = [], headLiveness = null } = {}) {
   if (!cfg.enabled) {
     return { scanner: SCANNER_NAME, status: "DISABLED", results: [], plans: [], summary: {} };
   }
   if (sample) {
     const fixtures = samplePendleInputs(nowMs);
-    const parityResults = fixtures.parity.map((inp) => evaluatePendleParityArb(inp, cfg));
-    const maturityResults = fixtures.maturity.map((inp) => evaluatePtMaturityConvergence(inp, cfg));
+    const withChain = (inp) => ({ ...inp, chainId: CHAIN_IDS_BY_NAME[inp.chain] ?? null });
+    const parityResults = fixtures.parity.map((inp) => evaluatePendleParityArb(withChain(inp), cfg));
+    const maturityResults = fixtures.maturity.map((inp) => evaluatePtMaturityConvergence(withChain(inp), cfg));
     const results = [...parityResults, ...maturityResults];
     const plans = results.filter((r) => r.executable).map(buildPendlePlan);
     return {
@@ -616,10 +630,14 @@ export async function scanPendleArb({ cfg, rpc, nowMs = Date.now(), sample = fal
       }
     }
 
-    const { head, replies } = await callManyWithHead(rpc, calls, { chainId: cfg.chainId });
-    assertHeadLive(head, nowMs, cfg.maxTelemetryAgeMs ?? 30_000n);
+    const { head, replies, chainId, liveness } = await readAtLiveHead(rpc, calls, {
+      chainId: cfg.chainId, nowMs, maxHeadAgeMs: cfg.maxTelemetryAgeMs ?? 30_000n, trustedTimes, headLiveness,
+    });
+    const chainName = chainNameForId(chainId);
     const onChain = markets.map((m) => ({
-      expiryS: m.maturityS !== undefined ? BigInt(m.maturityS) : null,
+      // Maturity is the market's own expiry() at this block and nothing else: a failed read leaves null
+      // (INVALID_MATURITY). A `maturityS` typed into the markets file is only a cross-check (see below).
+      expiryS: null,
       // A configured on-chain PT oracle is the only PT price source: a failed read leaves null (INVALID_PT_PRICE), it
       // never falls back to the static `ptPriceInSy` typed into the markets file.
       ptRateWad: !m.oracleAddress && m.ptPriceInSy ? parseDecimalToScaled("ptPriceInSy", m.ptPriceInSy, 18) : null,
@@ -634,10 +652,19 @@ export async function scanPendleArb({ cfg, rpc, nowMs = Date.now(), sample = fal
 
     const nowBigMs = BigInt(nowMs);
     const results = [];
+    const ids = markets.map((m, idx) => m.opportunityId || `pendle-${chainName}-${idx}`);
+    assertUniqueOpportunityIds(ids, "markets file");
     for (let idx = 0; idx < markets.length; idx++) {
       const m = markets[idx];
       const oc = onChain[idx];
-      const id = m.opportunityId || `pendle-${cfg.chainName}-${idx}`;
+      const id = ids[idx];
+      // A row that claims another chain than the verified one, or a typed maturity that disagrees with expiry(), is refused.
+      const rowSkip = rowChainSkip(m, chainId)
+        ?? (m.maturityS !== undefined && oc.expiryS !== null && String(m.maturityS) !== String(oc.expiryS) ? "MATURITY_CONFIG_MISMATCH" : null);
+      if (rowSkip) {
+        results.push({ scanner: SCANNER_NAME, opportunityId: reqId("opportunityId", id), chain: chainName, chainId, action: ACTION_SKIP, executable: false, skipReason: rowSkip, dryRun: true, broadcast: BROADCAST_CAPABLE });
+        continue;
+      }
       const ptPriceInSyWad = oc.ptRateWad;
       const ytPriceInSyWad = m.ytPriceInSy !== undefined ? parseDecimalToScaled("ytPriceInSy", m.ytPriceInSy, 18) : null;
       const syPriceUsdMicro = parseDecimalToScaled("syPriceUsd", m.syPriceUsd ?? "1", 6);
@@ -651,7 +678,8 @@ export async function scanPendleArb({ cfg, rpc, nowMs = Date.now(), sample = fal
           evaluatePendleParityArb(
             {
               opportunityId: `${id}-parity`,
-              chain: m.chain || cfg.chainName,
+              chain: chainName,
+              chainId,
               marketSymbol: m.marketSymbol || id,
               sySymbol: m.sySymbol || "SY",
               ptPriceInSyWad,
@@ -679,7 +707,8 @@ export async function scanPendleArb({ cfg, rpc, nowMs = Date.now(), sample = fal
         evaluatePtMaturityConvergence(
           {
             opportunityId: `${id}-maturity`,
-            chain: m.chain || cfg.chainName,
+            chain: chainName,
+            chainId,
             marketSymbol: m.marketSymbol || id,
             sySymbol: m.sySymbol || "SY",
             ptPriceInSyWad,
@@ -687,8 +716,8 @@ export async function scanPendleArb({ cfg, rpc, nowMs = Date.now(), sample = fal
             nowS: head.timestampS,
             nowMs: nowBigMs,
             timestampMs: nowBigMs,
-            benchmarkApyBps: BigInt(m.benchmarkApyBps ?? 500),
-            borrowCostApyBps: BigInt(m.borrowCostApyBps ?? m.benchmarkApyBps ?? 500),
+            benchmarkApyBps: m.benchmarkApyBps !== undefined ? BigInt(m.benchmarkApyBps) : undefined,
+            borrowCostApyBps: m.borrowCostApyBps !== undefined ? BigInt(m.borrowCostApyBps) : undefined,
             ptAmmLiquidityUsdMicro,
             maxNotionalUsdMicro: maxFlashLoanUsdMicro,
             gasCostUsdMicro,
@@ -702,9 +731,11 @@ export async function scanPendleArb({ cfg, rpc, nowMs = Date.now(), sample = fal
     return {
       scanner: SCANNER_NAME,
       status: "OK",
+      chainId, // the chain this scan's RPC was verified to be
       results,
       plans,
       summary: {
+        headEvidence: liveness.evidence,
         blockNumber: head.number,
         blockTimestampS: head.timestampS,
         evaluations: results.length,
