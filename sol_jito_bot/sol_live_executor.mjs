@@ -15,9 +15,13 @@
  * skipped with `EXECUTION_UNRESOLVED` (accounts are never guessed).
  *
  * Net-balance guard (flash arb): net = delta(payer lamports) + delta(payer WSOL token amount) over the simulated
- * post-state, minus the transaction fee (5,000 lamports + ceil(cu * price / 1e6)) charged once more so profit is
- * never overstated; requires net >= minProfitLamports. The tip, the flash fee and any account rent are already inside
- * the simulated deltas.
+ * post-state, which already carries the transaction fee, the tip, the flash fee and any rent (each charged once);
+ * requires net >= minProfitLamports. Every writable account of the plan is watched, and any payer-owned token account
+ * that ends lower, closes, changes owner / delegate / close authority is refused (R-222).
+ *
+ * On-chain profit floor (R-219): before signing, the final swap of the flash window must encode a minimum WSOL out >=
+ * borrow + flash fee + tip + fee + minProfitLamports (exact integers; `assertFlashArbProfitFloor`), so a bundle that
+ * would lose reverts on chain. The Jupiter route tightens leg 2's slippage to meet it; an uncomputable floor refuses.
  */
 
 import fs from "node:fs";
@@ -29,9 +33,13 @@ import { checkJupiterV6SwapInstruction } from "./quote_parity_and_canary.mjs";
 import { errText, isBlockedProtocol, redactUrl } from "./sol_rpc_safety.mjs";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
+  JITO_TIP_ACCOUNTS,
   SPL_TOKEN_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
+  TOKEN_PROGRAM_IDS,
   WSOL_MINT,
+  assertFlashArbProfitFloor,
+  base58Encode,
   composeFlashArbInstructions,
   getAssociatedTokenAddress,
   isValidPubkey,
@@ -166,13 +174,14 @@ export function createJupiterSwapClient({ baseUrl, apiKey = null, fetchImpl = gl
         slippageBps: slip,
       };
     },
-    async swapInstructions({ quote, userPublicKey, wrapAndUnwrapSol }) {
+    async swapInstructions({ quote, userPublicKey, wrapAndUnwrapSol, useSharedAccounts = null }) {
       if (!isValidPubkey(userPublicKey)) throw new RangeError("userPublicKey must be a base58 public key");
       const r = await request("POST", `${base}/swap-instructions`, {
         quoteResponse: quote.quoteResponse,
         userPublicKey,
         wrapAndUnwrapSol: Boolean(wrapAndUnwrapSol),
         dynamicComputeUnitLimit: false,
+        ...(useSharedAccounts === null ? {} : { useSharedAccounts: Boolean(useSharedAccounts) }),
       });
       if (!r || typeof r !== "object" || r.error) throw new LiveExecutionRefusal("SWAP_INSTRUCTIONS_ERROR", typeof r?.error === "string" ? r.error : "malformed");
       if (r.tokenLedgerInstruction) throw new LiveExecutionRefusal("SWAP_INSTRUCTIONS_UNSUPPORTED", "token ledger instructions are not used");
@@ -270,22 +279,75 @@ export function readKlendWsolReserveConfig(env) {
   return { ok: true, accounts: { ...keys, reserveLiquidityMint: WSOL_MINT, tokenProgram: SPL_TOKEN_PROGRAM_ID } };
 }
 
+/** Unique writable account keys of an instruction list, minus verified Jito tip accounts (the guard's watch set). */
+export function writableAccountsOf(instructions) {
+  const keys = instructions.flatMap((ix) => (ix.keys ?? ix.accounts ?? []).filter((k) => k.isWritable && !JITO_TIP_ACCOUNTS.includes(k.pubkey)));
+  return [...new Set(keys.map((k) => k.pubkey))];
+}
+
+/** Token-account snapshot owned by `payer` (SPL Token / Token-2022, >= 165 bytes), else null. */
+function payerToken(snap, payer) {
+  if (!snap || !TOKEN_PROGRAM_IDS.has(snap.owner) || snap.data.length < 165) return null;
+  return base58Encode(snap.data.subarray(32, 64)) === payer ? snap.data : null;
+}
+
 /** Exact flash-arb net-balance guard over the simulated post-state (see module docstring). */
 export function flashArbNetBalanceGuard({ payer, wsolAta, minProfitLamports }) {
   const floor = big(minProfitLamports, "minProfitLamports", { min: 1n });
-  return ({ addresses, pre, post, signed }) => {
+  return ({ addresses, pre, post, signed, plan }) => {
     const iPayer = addresses.indexOf(payer);
     const iWsol = addresses.indexOf(wsolAta);
     if (iPayer < 0 || iWsol < 0) return { ok: false, reason: "GUARD_ACCOUNTS_MISSING" };
     if (!pre[iPayer] || !post[iPayer]) return { ok: false, reason: "GUARD_PAYER_MISSING" };
+    if (!Array.isArray(plan?.instructions)) return { ok: false, reason: "GUARD_PLAN_MISSING" };
+    const unwatched = writableAccountsOf(plan.instructions).find((k) => !addresses.includes(k));
+    if (unwatched) return { ok: false, reason: `GUARD_WRITABLE_UNWATCHED (${unwatched.slice(0, 8)})` };
+    for (let i = 0; i < addresses.length; i += 1) {
+      const a = payerToken(pre[i], payer);
+      if (!a) continue;
+      const b = payerToken(post[i], payer);
+      const id = addresses[i].slice(0, 8);
+      if (!b || !b.subarray(0, 32).equals(a.subarray(0, 32))) return { ok: false, reason: `PAYER_TOKEN_ACCOUNT_LOST (${id})` };
+      if (b.readBigUInt64LE(64) < a.readBigUInt64LE(64)) return { ok: false, reason: `PAYER_TOKEN_DECREASE (${id})` };
+      if (!b.subarray(72, 108).equals(a.subarray(72, 108)) || !b.subarray(129, 165).equals(a.subarray(129, 165))) {
+        return { ok: false, reason: `PAYER_TOKEN_AUTHORITY_CHANGED (${id})` };
+      }
+    }
     const lamportsDelta = post[iPayer].lamports - pre[iPayer].lamports;
     const wsolDelta = tokenAmountOf(post[iWsol], { mint: WSOL_MINT, owner: payer }) - tokenAmountOf(pre[iWsol], { mint: WSOL_MINT, owner: payer });
+    // The simulated payer post-state is already debited the fee (Agave `validate_fee_payer`): charge it once, not twice.
     const fee = BASE_SIGNATURE_FEE_LAMPORTS + signed.analysis.priorityFeeLamports;
-    const net = lamportsDelta + wsolDelta - fee;
+    const net = lamportsDelta + wsolDelta;
     const summary = { lamportsDelta: lamportsDelta.toString(), wsolDelta: wsolDelta.toString(), feeLamports: fee.toString(), netLamports: net.toString() };
     if (net < floor) return { ok: false, reason: `NET_BELOW_MIN_PROFIT (${net} < ${floor})`, summary };
     return { ok: true, reason: "OK", summary };
   };
+}
+
+/**
+ * Minimum WSOL the final swap must return: borrow + ceil(borrow * flashFeeBps / 10,000) + tip + 5,000 + ceil(cu *
+ * price / 1e6) + minProfit, exact integers. `{ ok: false, reason }` when an input is missing (nothing is guessed).
+ */
+export function flashArbRequiredOut({ borrowLamports, flashFeeBps, tipLamports, computeUnitLimit, microLamportsPerCu, minProfitLamports }) {
+  try {
+    if (flashFeeBps === undefined || flashFeeBps === null || flashFeeBps === "") throw new RangeError("SOL_JITO_KLEND_FLASH_FEE_BPS unset");
+    const bps = big(flashFeeBps, "flashFeeBps");
+    if (bps > 10_000n) throw new RangeError("flashFeeBps above 10000");
+    const borrow = big(borrowLamports, "borrowLamports", { min: 1n });
+    const fee = BASE_SIGNATURE_FEE_LAMPORTS + (big(computeUnitLimit, "computeUnitLimit") * big(microLamportsPerCu, "microLamportsPerCu") + 999_999n) / 1_000_000n;
+    const flashFee = (borrow * bps + 9_999n) / 10_000n;
+    return { ok: true, lamports: borrow + flashFee + big(tipLamports, "tipLamports") + fee + big(minProfitLamports, "minProfitLamports", { min: 1n }) };
+  } catch (err) {
+    return { ok: false, reason: `PROFIT_FLOOR_UNCOMPUTABLE: ${errText(err, 80)}` };
+  }
+}
+
+/** Leg-2 quote with the widest slippage (<= the configured one) whose on-chain minimum still covers `required`. */
+export function flooredQuote(q, required) {
+  if (q.outAmount < required) throw new LiveExecutionRefusal("PROFIT_FLOOR_UNREACHABLE", `quote ${q.outAmount} < required ${required}`);
+  const slip = [q.slippageBps, ((q.outAmount - required) * 10_000n) / q.outAmount].reduce((a, b) => (a < b ? a : b));
+  const min = (q.outAmount * (10_000n - slip)) / 10_000n;
+  return { ...q, slippageBps: slip, minOutAmount: min, quoteResponse: { ...q.quoteResponse, slippageBps: Number(slip), otherAmountThreshold: min.toString() } };
 }
 
 function candidateId(c) {
@@ -307,10 +369,21 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
   const cuLimit = big(candidate?.execution?.computeUnitLimit ?? cfg.computeUnitLimit ?? DEFAULT_LIVE_COMPUTE_UNIT_LIMIT, "computeUnitLimit", { min: 1n });
   const cuPrice = big(cfg.microLamportsPerCu ?? 0n, "microLamportsPerCu");
   const ex = candidate?.execution;
+  const requiredOut = (borrowLamports) =>
+    flashArbRequiredOut({ borrowLamports, flashFeeBps: cfg.flashFeeBps, tipLamports, computeUnitLimit: cuLimit, microLamportsPerCu: cuPrice, minProfitLamports: cfg.minProfitLamports });
+  const floorOf = (borrowLamports) => {
+    const r = requiredOut(borrowLamports);
+    if (!r.ok) throw new LiveExecutionRefusal("PROFIT_FLOOR_UNCOMPUTABLE", r.reason);
+    return r.lamports;
+  };
+  const probe = requiredOut(ex?.borrowLamports ?? candidate?.borrowSolLamports ?? 1n);
+  if (!probe.ok) return { ok: false, reason: probe.reason };
 
   if (ex && typeof ex === "object") {
     const provider = String(ex.flashProvider ?? candidate.flashProvider ?? "").toLowerCase();
     if (provider !== "klend" && provider !== "marginfi") return { ok: false, reason: "EXECUTION_FLASH_PROVIDER_UNVERIFIED" };
+    // MarginFi's repaid asset and source account are not typed fields, so its floor cannot be computed in lamports.
+    if (provider !== "klend") return { ok: false, reason: "PROFIT_FLOOR_UNCOMPUTABLE: marginfi repay asset unverified" };
     return {
       ok: true,
       source: "upstream_execution",
@@ -321,6 +394,9 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
         const klend = provider === "klend" ? { ...ex.klend } : null;
         if (klend && !ALLOWED_KLEND_MARKETS.has(klend.lendingMarket)) throw new LiveExecutionRefusal("KLEND_MARKET_NOT_ALLOWLISTED");
         if (klend) klend.userLiquidity ??= getAssociatedTokenAddress({ owner: payer, mint: klend.reserveLiquidityMint ?? WSOL_MINT, tokenProgram: klend.tokenProgram ?? SPL_TOKEN_PROGRAM_ID });
+        if ((klend.reserveLiquidityMint ?? WSOL_MINT) !== WSOL_MINT || klend.userLiquidity !== getAssociatedTokenAddress({ owner: payer, mint: WSOL_MINT })) {
+          throw new LiveExecutionRefusal("PROFIT_FLOOR_UNCOMPUTABLE", "the flash loan must borrow WSOL into the payer's WSOL account");
+        }
         const instructions = composeFlashArbInstructions({
           payer,
           computeUnitLimit: cuLimit,
@@ -333,6 +409,7 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
           middleInstructions: ex.middleInstructions ?? [],
           tip: { account: tipAccount, lamports: tipLamports },
         });
+        assertFlashArbProfitFloor(instructions, { payer, requiredOutLamports: floorOf(borrowLamports) });
         return {
           instructions,
           addressLookupTables: await fetchLookupTables(rpc, ex.addressLookupTableAddresses ?? []),
@@ -365,17 +442,19 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
           ...(label ? (buyOnDex ? { dexes: label } : { excludeDexes: label }) : {}),
           maxAccounts: 24,
         });
-        const leg2 = await jupiter.quote({
+        const required = floorOf(borrowLamports);
+        const leg2 = flooredQuote(await jupiter.quote({
           inputMint: candidate.lstMint,
           outputMint: WSOL_MINT,
           amount: leg1.minOutAmount,
           slippageBps,
           ...(label ? (buyOnDex ? { excludeDexes: label } : { dexes: label }) : {}),
           maxAccounts: 24,
-        });
+        }), required);
         const [ix1, ix2] = [
           await jupiter.swapInstructions({ quote: leg1, userPublicKey: payer, wrapAndUnwrapSol: false }),
-          await jupiter.swapInstructions({ quote: leg2, userPublicKey: payer, wrapAndUnwrapSol: false }),
+          // The final leg must be the byte-exact `route` entrypoint so its floored minimum-out is decodable.
+          await jupiter.swapInstructions({ quote: leg2, userPublicKey: payer, wrapAndUnwrapSol: false, useSharedAccounts: false }),
         ];
         const setup = dedupeInstructions([
           createAtaIdempotentIx({ payer, mint: WSOL_MINT }),
@@ -393,6 +472,7 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
           middleInstructions: [ix1.swapInstruction, ...ix1.cleanupInstructions, ix2.swapInstruction, ...ix2.cleanupInstructions],
           tip: { account: tipAccount, lamports: tipLamports },
         });
+        assertFlashArbProfitFloor(instructions, { payer, requiredOutLamports: required });
         return {
           instructions,
           addressLookupTables: await fetchLookupTables(rpc, [...ix1.addressLookupTableAddresses, ...ix2.addressLookupTableAddresses]),
@@ -537,6 +617,7 @@ export async function createSolLiveRuntime({
       jupiter = createJupiterSwapClient({ baseUrl: env.SOL_JITO_JUPITER_API_URL, apiKey: env.SOL_JITO_JUPITER_API_KEY ?? null, fetchImpl });
     }
     const klendWsol = readKlendWsolReserveConfig(env);
+    const flashFeeBps = env.SOL_JITO_KLEND_FLASH_FEE_BPS ?? null;
     const maxPerCycle = Math.max(1, Math.min(4, Number.parseInt(env.SOL_JITO_MAX_SUBMISSIONS_PER_CYCLE ?? "1", 10) || 1));
     let lastCycle = null;
     let released = false;
@@ -576,7 +657,12 @@ export async function createSolLiveRuntime({
             rpc,
             jupiter,
             klendWsol,
-            cfg: { microLamportsPerCu: jitoConfig.microLamportsPerCu ?? 0n, slippageBps: env.SOL_JITO_LIVE_SLIPPAGE_BPS ?? DEFAULT_LIVE_SLIPPAGE_BPS },
+            cfg: {
+              microLamportsPerCu: jitoConfig.microLamportsPerCu ?? 0n,
+              slippageBps: env.SOL_JITO_LIVE_SLIPPAGE_BPS ?? DEFAULT_LIVE_SLIPPAGE_BPS,
+              minProfitLamports: jitoConfig.minProfitLamports ?? 50_000n,
+              flashFeeBps,
+            },
           });
           if (!plan.ok) {
             results.push({ id: candidateId(cand), status: "SKIPPED", reason: plan.reason });
@@ -584,11 +670,19 @@ export async function createSolLiveRuntime({
           }
           submitted += 1;
           const wsolAta = getAssociatedTokenAddress({ owner: signer.publicKey, mint: WSOL_MINT });
+          // The executor reads simAddresses after build(): every writable account of the plan is watched (the guard
+          // refuses with GUARD_WRITABLE_UNWATCHED if one is ever missing, so this fails closed).
+          const watch = [wsolAta];
+          const build = async (ctx) => {
+            const built = await plan.build(ctx);
+            for (const k of writableAccountsOf(built.instructions)) if (k !== signer.publicKey && !watch.includes(k)) watch.push(k);
+            return built;
+          };
           const res = await executor.submit({
             intentKey: plan.intentKey,
             layout: "flash_arb",
-            buildInstructions: plan.build,
-            simAddresses: [wsolAta],
+            buildInstructions: build,
+            simAddresses: watch,
             guard: flashArbNetBalanceGuard({ payer: signer.publicKey, wsolAta, minProfitLamports: jitoConfig.minProfitLamports ?? 50_000n }),
             requiredLamports: plan.tipLamports + BASE_SIGNATURE_FEE_LAMPORTS,
             labels: [cand.protocol, cand.dexVenue, cand.swapVenue, cand.flashProvider].filter(Boolean),
