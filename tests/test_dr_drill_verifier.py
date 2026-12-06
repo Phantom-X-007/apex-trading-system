@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from decimal import Decimal
@@ -11,12 +12,34 @@ from pathlib import Path
 
 import pytest
 
+from apex import dr_drill_behaviour as bh
 from apex import dr_drill_verifier as dr
 
 D = Decimal
 NOW = dr.SAMPLE_NOW_MS
 ROOT = Path(__file__).resolve().parents[1]
 ADDRESS = re.compile(r"0x[a-fA-F0-9]{40}")
+
+
+@pytest.fixture(scope="module")
+def behaviour_report():
+    """The five behaviour drills, run once for real against this checkout; the snapshot tests below reuse that report."""
+    return bh.run_behaviour_drills()
+
+
+@pytest.fixture(autouse=True)
+def _reuse_behaviour_report(request, monkeypatch):
+    if request.node.name.startswith("test_behaviour_"):            # these run the drills themselves
+        return
+    report = request.getfixturevalue("behaviour_report")
+    monkeypatch.setattr(dr.behaviour, "run_behaviour_drills", lambda root=bh.ROOT: copy.deepcopy(report))
+
+
+def reseal(snap):
+    body = {k: v for k, v in snap.items() if k != "content_sha256"}
+    snap["content_sha256"] = hashlib.sha256(
+        json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+    return snap
 
 
 def fx(drill_id=None, **overrides):
@@ -44,24 +67,34 @@ def metric(result, name):
 def test_module_flags_and_schema():
     assert dr.PAPER_SHADOW_ONLY is True
     assert dr.LIVE_ORDER_CAPABLE is False
-    assert dr.SCHEMA == "apex.dr_drill.v1"
+    assert dr.SCHEMA == "apex.dr_drill.v2"
+    assert dr.BEHAVIOUR_IDS == (bh.E03, bh.E04, bh.M1, bh.R6, bh.R7)
     assert len(dr.DRILL_IDS) == 9 and len(set(dr.DRILL_IDS)) == 9
     assert dr.DR9 == "DR9_MEV_CORRUPT_BREAKER_STATE"
     assert dr.DRILL_IDS[-1] == dr.DR9
 
 
-def test_module_has_no_live_or_network_imports():
-    tree = ast.parse((ROOT / "apex" / "dr_drill_verifier.py").read_text(encoding="utf-8"))
+def _imports(path, top_level_only=False):
+    tree = ast.parse(path.read_text(encoding="utf-8"))
     names = set()
-    for node in ast.walk(tree):
+    for node in (tree.body if top_level_only else ast.walk(tree)):
         if isinstance(node, ast.Import):
             names.update(a.name for a in node.names)
         elif isinstance(node, ast.ImportFrom):
             names.add(node.module or "")
-    banned = ("apex.live", "apex.desk.execution", "apex.fund.ledger", "apex.ratelimit", "apex.risk_guardrails",
-              "requests", "urllib", "socket", "http", "websocket", "aiohttp", "ccxt", "subprocess", "eth_account")
-    assert not [n for n in names if any(n == b or n.startswith(b + ".") for b in banned)]
-    assert not [n for n in names if n.startswith("apex")]
+    return names
+
+
+def test_module_has_no_live_or_network_imports():
+    """The verifier imports no live, network or apex module but the behaviour drills; those import the code under drill only inside
+    the drill functions, so importing either module loads no live code (R-043)."""
+    banned = ("apex.live", "apex.carry_exec", "apex.desk", "apex.fund.ledger", "apex.ratelimit", "apex.risk_guardrails", "apex.fsutil",
+              "requests", "urllib", "http", "websocket", "aiohttp", "ccxt", "eth_account", "pandas", "cryptography")
+    names = _imports(ROOT / "apex" / "dr_drill_verifier.py")
+    assert not [n for n in names if any(n == b or n.startswith(b + ".") for b in banned + ("socket", "subprocess"))]
+    assert [n for n in names if n.startswith("apex")] == ["apex"]          # from apex import dr_drill_behaviour
+    top = _imports(ROOT / "apex" / "dr_drill_behaviour.py", top_level_only=True)
+    assert not [n for n in top if n.startswith("apex") or any(n == b or n.startswith(b + ".") for b in banned)]
 
 
 def test_sample_fixtures_pass_every_drill():
@@ -71,6 +104,7 @@ def test_sample_fixtures_pass_every_drill():
     assert snap["drill_count"] == 9 and snap["passed_count"] == 9
     assert [d["drill_id"] for d in snap["drills"]] == list(dr.DRILL_IDS)
     assert all(d["status"] == "PASS" and d["reasons"] == [] and d["checks"] for d in snap["drills"])
+    assert snap["behaviour_drill_count"] == 5 and snap["behaviour_passed_count"] == 5
     assert dr.verify_dr_drill_snapshot(snap) is True
 
 
@@ -721,7 +755,12 @@ def test_snapshot_tamper_is_detected():
         lambda s: s.__setitem__("content_sha256", "0" * 64),
         lambda s: s.__setitem__("live_order_capable", True),
         lambda s: s.__setitem__("paper_shadow_only", False),
-        lambda s: s.__setitem__("schema", "apex.dr_drill.v2"),
+        lambda s: s.__setitem__("schema", "apex.dr_drill.v1"),
+        lambda s: s["drills"][0].__setitem__("evidence", dr.BEHAVIOUR_EXERCISED),
+        lambda s: s["behaviour_drills"][0].__setitem__("evidence", dr.CONFIG_SCORED),
+        lambda s: s["behaviour_drills"].pop(),
+        lambda s: s["code_under_test"].__setitem__("commit", "f" * 39),
+        lambda s: s.pop("code_under_test"),
         lambda s: s.__setitem__("extra", 1),
         lambda s: s.pop("failed_drills"),
     ):
@@ -819,3 +858,148 @@ def test_cli_requires_a_source_and_an_output(tmp_path):
     assert cli("--out", str(tmp_path / "x.json")).returncode != 0
     assert cli("--offline-sample").returncode != 0
     assert cli("--offline-sample", "--fixtures", "f.json", "--out", str(tmp_path / "x.json")).returncode != 0
+
+
+# ---- R-043: evidence labels, empty lists, behaviour drills, the code under test ------------------------------------------------------
+def test_every_result_says_what_it_proves(behaviour_report):
+    snap = dr.build_dr_drill_snapshot(fx(), now_ms=NOW)
+    assert {d["evidence"] for d in snap["drills"]} == {"CONFIG_SCORED"}
+    assert {d["evidence"] for d in snap["behaviour_drills"]} == {"BEHAVIOUR_EXERCISED"}
+    assert [d["drill_id"] for d in snap["behaviour_drills"]] == list(dr.BEHAVIOUR_IDS)
+    assert {d["evidence"] for d in dr.run_drills({}, now_ms=NOW)} == {"CONFIG_SCORED"}          # failures are labelled too
+
+
+def test_snapshot_records_the_code_under_test():
+    snap = dr.build_dr_drill_snapshot(fx(), now_ms=NOW)
+    code = snap["code_under_test"]
+    head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    assert code["commit"] == head
+    assert "apex/live/mainnet.py" in code["files"] and "apex/carry_exec/live_runner.py" in code["files"]
+    for rel, sha in code["files"].items():
+        assert sha == hashlib.sha256((ROOT / rel).read_bytes()).hexdigest(), rel
+
+
+def test_an_unknown_commit_fails_the_snapshot(behaviour_report):
+    report = copy.deepcopy(behaviour_report)
+    report["code_under_test"]["commit"] = "unknown"
+    snap = dr.build_dr_drill_snapshot(fx(), now_ms=NOW, behaviour_report=report)
+    assert snap["all_drills_passed"] is False and snap["failed_drills"] == [dr.CODE_UNPINNED] and dr.verify_dr_drill_snapshot(snap)
+
+
+def test_a_drill_that_checks_nothing_fails(monkeypatch):
+    """Old code: a drill with an empty check list scored PASS."""
+    monkeypatch.setitem(dr._DRILLS, dr.DR1, lambda r: ([], {}))
+    result = dr.evaluate_drill(dr.DR1, fx(dr.DR1), now_ms=NOW)
+    assert result["passed"] is False and result["reasons"] == ["NO_CHECKS"]
+
+
+def test_an_empty_observed_key_list_is_invalid():
+    """Old code: DR8 with no observed payload keys passed zero_customer_order_fields vacuously."""
+    assert run(dr.DR8, observed_payload_keys=[])["reasons"] == ["FIXTURE_INVALID"]
+
+
+@pytest.mark.parametrize("section", ["drills", "behaviour_drills"])
+def test_a_snapshot_whose_drill_has_an_empty_check_list_is_rejected(section):
+    """Old code: a sealed snapshot whose drills claimed PASS with "checks": [] verified (a hand-written pass)."""
+    snap = dr.build_dr_drill_snapshot(fx(), now_ms=NOW)
+    snap[section][0]["checks"] = []
+    assert dr.verify_dr_drill_snapshot(reseal(snap)) is False
+    snap = dr.build_dr_drill_snapshot(fx(), now_ms=NOW)
+    snap[section][0]["checks"][0]["ok"] = False                       # a failed check under a PASS
+    assert dr.verify_dr_drill_snapshot(reseal(snap)) is False
+
+
+def test_a_behaviour_report_must_hold_the_five_drills(behaviour_report):
+    for bad in ({}, {"drills": [], "code_under_test": behaviour_report["code_under_test"]},
+                {**behaviour_report, "drills": behaviour_report["drills"][:4]},
+                {**behaviour_report, "drills": [{**d, "checks": []} for d in behaviour_report["drills"]]}):
+        with pytest.raises(ValueError):
+            dr.build_dr_drill_snapshot(fx(), now_ms=NOW, behaviour_report=bad)
+
+
+def test_behaviour_drills_pass_on_this_checkout(behaviour_report):
+    for d in behaviour_report["drills"]:
+        assert d["passed"] is True and d["checks"] and d["evidence"] == "BEHAVIOUR_EXERCISED", (d["drill_id"], d["reasons"], d["detail"])
+
+
+def test_behaviour_a_missing_or_unimportable_module_fails_the_drill(tmp_path, monkeypatch):
+    assert bh.run_behaviour_drill(bh.E03, root=tmp_path)["reasons"] == ["MODULE_MISSING"]
+    real = bh.importlib.import_module
+
+    def broken(name, *a, **k):
+        if name == "apex.carry_exec.live_runner":
+            raise SyntaxError("broken")
+        return real(name, *a, **k)
+    monkeypatch.setattr(bh.importlib, "import_module", broken)
+    result = bh.run_behaviour_drill(bh.R7)
+    assert result["passed"] is False and result["reasons"] == ["MODULE_IMPORT_FAILED"] and "SyntaxError" in result["detail"]
+
+
+def test_behaviour_a_drill_with_no_checks_fails(monkeypatch):
+    monkeypatch.setitem(bh._DRILLS, bh.M1, lambda mods: [])
+    assert bh.run_behaviour_drill(bh.M1)["reasons"] == ["NO_CHECKS"]
+
+
+def test_behaviour_drills_catch_regressions_in_the_code_they_run(monkeypatch):
+    """The drills exercise behaviour, not typed values: breaking the code under drill (here in memory) fails them."""
+    from apex.carry_exec import live_runner as LR
+    from apex.live import mainnet as M
+    with monkeypatch.context() as mp:                                 # FLATTEN cancels the stops first again (pre-E03)
+        real = M.switch_on
+        mp.setattr(M, "switch_on", lambda key, cfg=None: False if key == "flatten_keeps_stops" else real(key, cfg))
+        assert bh.run_behaviour_drill(bh.E03)["passed"] is False
+    with monkeypatch.context() as mp:                                 # the loop ignores the phone's GLOBAL_HALT again (pre-R-002)
+        mp.setattr(M, "halt_in_place", lambda: M._flag_present(M.HALT))
+        result = bh.run_behaviour_drill(bh.M1)
+        assert result["passed"] is False and all(r.startswith("global_halt_") for r in result["reasons"]), result["reasons"]
+    with monkeypatch.context() as mp:                                 # a drift hold lets openings out again (pre-N-001)
+        mp.setattr(LR.CarryLiveRunner, "clip_guard", lambda self, it: "")
+        assert "hold_refuses_everything_that_adds_exposure" in bh.run_behaviour_drill(bh.R7)["reasons"]
+    with monkeypatch.context() as mp:                                 # a full journal stops the runner again (pre-R6)
+        mp.setattr(LR, "journal_fault", lambda e: False)
+        assert bh.run_behaviour_drill(bh.R6)["passed"] is False
+
+
+def test_behaviour_sandbox_leaves_the_process_as_it_found_it(tmp_path, monkeypatch):
+    import builtins
+    import socket
+
+    from apex.carry_exec import gate
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("APEX_HOST_ID", "outer-host")
+    before = (builtins.open, socket.socket.connect, socket.create_connection, sys.stdout, gate.LIVE_ORDER_CAPABLE, gate.OWNER_ARMING_KEYS)
+    with bh._Sandbox() as sb:
+        assert Path.cwd() == sb.root and Path("state/mainnet/ARMED").resolve().is_relative_to(sb.root)
+        with pytest.raises(OSError):
+            socket.create_connection(("127.0.0.1", 9), timeout=1)
+        with pytest.raises(OSError):
+            socket.getaddrinfo("example.com", 443)
+        assert os.environ["APEX_HOST_ID"] == bh._HOST
+    for drill_id in (bh.E03, bh.R6):
+        assert bh.run_behaviour_drill(drill_id)["passed"] is True
+    after = (builtins.open, socket.socket.connect, socket.create_connection, sys.stdout, gate.LIVE_ORDER_CAPABLE, gate.OWNER_ARMING_KEYS)
+    assert after == before and Path.cwd() == tmp_path and os.environ["APEX_HOST_ID"] == "outer-host"
+    assert list(tmp_path.iterdir()) == [] and not sb.root.exists()                   # nothing written where the caller stands
+    assert gate.LIVE_ORDER_CAPABLE is False and gate.OWNER_ARMING_KEYS == ()
+
+
+def test_behaviour_drills_fail_with_mainnet_deleted_from_a_copy(tmp_path):
+    """The audit's probe (ARM-3 p4): on a copy with apex/live/mainnet.py deleted the old drills scored 9/9 and exited 0. Now the three
+    mainnet behaviour drills fail MODULE_MISSING, the snapshot is not passed, and the CLI exits 2."""
+    copy_root = tmp_path / "broken"
+    shutil.copytree(ROOT / "apex", copy_root / "apex",
+                    ignore=lambda d, names: [n for n in names if n == "__pycache__" or (Path(d, n).is_file() and not n.endswith(".py"))])
+    (copy_root / "apex" / "live" / "mainnet.py").unlink()
+    fixtures, out = tmp_path / "fixtures.json", tmp_path / "dr_drill.json"
+    fixtures.write_text(json.dumps(fx()), encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"} | {"PYTHONPATH": str(copy_root)}
+    done = subprocess.run([sys.executable, "-m", "apex.dr_drill_verifier", "--fixtures", str(fixtures), "--now-ms", str(NOW),
+                           "--out", str(out)], cwd=copy_root, env=env, capture_output=True, text=True, timeout=300)
+    assert done.returncode == 2, done.stdout + done.stderr
+    snap = json.loads(out.read_text(encoding="utf-8"))
+    assert dr.verify_dr_drill_snapshot(snap) and snap["all_drills_passed"] is False and snap["passed_count"] == 9
+    by_id = {d["drill_id"]: d for d in snap["behaviour_drills"]}
+    for drill_id in (bh.E03, bh.E04, bh.M1):
+        assert by_id[drill_id]["reasons"] == ["MODULE_MISSING"] and drill_id in snap["failed_drills"]
+    assert snap["code_under_test"]["files"]["apex/live/mainnet.py"] is None
+    assert "config scored" in done.stdout and "behaviour exercised" in done.stdout

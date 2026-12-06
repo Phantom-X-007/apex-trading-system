@@ -591,14 +591,17 @@ def test_hot_restart_preserves_state_under_halt_and_dr1_to_dr9_verify(isolated_s
         lock.release()
 
     snapshot_path = isolated_state / "dr" / "snapshot.json"
-    env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR") if key in os.environ}
+    # R-043: the snapshot now runs the behaviour drills, which import the real mainnet loop and carry runner (pandas, eth_account,
+    # cryptography): the child needs PATH (git, for the commit), the user profile (site-packages) and a temp folder; still no secrets.
+    keep = ("SystemRoot", "WINDIR", "PATH", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME", "TEMP", "TMP", "TMPDIR")
+    env = {key: os.environ[key] for key in keep if key in os.environ}
     result = subprocess.run(
         [sys.executable, "-m", "apex.dr_drill_verifier", "--offline-sample",
          "--now-ms", str(NOW_MS), "--out", str(snapshot_path)],
         cwd=isolated_state, env={**env, "PYTHONPATH": str(ROOT)},
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, timeout=180,
     )
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 0, result.stdout + result.stderr
     snapshot = json.loads(snapshot_path.read_bytes())
     assert dr.verify_dr_drill_snapshot(snapshot)
     assert snapshot["all_drills_passed"] and snapshot["passed_count"] == 9

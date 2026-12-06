@@ -28,6 +28,16 @@ from apex import rust_build as RB
 from apex import tuesday_golive_preflight as TGP
 from apex import universal_strategy_infra_adapter as USIA
 from apex import zero_collateral_golive_readiness as ZCG
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _dr_behaviour_drills_once():
+    """R-043: every DR snapshot carries the five behaviour drills, which run the real mainnet loop and carry runner (~5 s). They run
+    once, for real, per module here; each snapshot this module builds reuses that report."""
+    report = DRV.behaviour.run_behaviour_drills()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(DRV.behaviour, "run_behaviour_drills", lambda root=None: copy.deepcopy(report))
+        yield
 from apex.app import apex2_data as A2
 from apex.app import cockpit_data as CD
 from apex.app import data as D
