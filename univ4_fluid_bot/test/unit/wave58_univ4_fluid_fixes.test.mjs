@@ -81,7 +81,8 @@ test("hook/OEV gate inputs come from the candidate (no hardcoded hasHook:false, 
   const cand = {
     opportunityId: "c1",
     chain: "base",
-    hops: [{ hookAddress: "0x1111111111111111111111111111111111110080", beforeSwapFeePpm: 2_500n }],
+    // a dynamic-fee pool (PoolKey.fee 0x800000) whose hook states 2_500 ppm: the PoolKey fee is required by the cap
+    hops: [{ hookAddress: "0x1111111111111111111111111111111111110080", poolKeyFee: 0x800000n, beforeSwapFeePpm: 2_500n }],
   };
   const g = buildHookOevGateInputs(cand, { evalNowMs: NOW, headBlockNum: 100 });
   assert.equal(g.hook.hasHook, true);

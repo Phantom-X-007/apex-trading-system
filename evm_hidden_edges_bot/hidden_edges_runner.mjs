@@ -34,7 +34,9 @@ import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const HIDDEN_EDGES_SOAK_METRICS = new SoakMetrics();
-import { buildEulerEvcPlans, buildMorphoPreLiqPlans, hiddenEdgesLiveSpec, loadHiddenEdgesRoutes } from "./hidden_edges_live_plans.mjs";
+import {
+  SCAN_ONLY_REASON, armedChainRefusal, buildEulerEvcPlans, createSimRevertCooldown, buildMorphoPreLiqPlans, hiddenEdgesLiveSpec, loadHiddenEdgesRoutes,
+} from "./hidden_edges_live_plans.mjs";
 import { createMorphoScanState, morphoConfigFromEnv, scanMorpho } from "./morpho_preliq_watcher.mjs";
 import {
   EVC_MIN_SUB_ACCOUNT_ID, EVC_MAX_SUB_ACCOUNT_ID, deriveEvcSubAccount, eulerConfigFromEnv, scanEuler,
@@ -705,6 +707,18 @@ export async function runCycle(ctx) {
     run("euler", scanEuler, cfg.euler),
   ]);
 
+  // Armed: plans go to the signer the moment the scans return. Alert files, the dry-run gate telemetry and the status
+  // document below are bookkeeping and never sit between a READY plan and its simulation.
+  let liveExecution = null;
+  if (live) {
+    try {
+      liveExecution = await live.execute({ morpho, euler, nowMs });
+    } catch (e) {
+      liveExecution = { error: errText(e), planned: 0, broadcast: 0, results: [] };
+      appendEvent(eventsFile, { ts: nowMs, type: "LIVE_EXECUTION_ERROR", cycle, error: errText(e) });
+    }
+  }
+
   let alerts = 0;
   const revmEvaluations = [];
   const evalNowMs = Math.max(1, Math.floor(nowMs));
@@ -825,15 +839,6 @@ export async function runCycle(ctx) {
           ]),
         )
       : null;
-  let liveExecution = null;
-  if (live) {
-    try {
-      liveExecution = await live.execute({ morpho, euler, nowMs });
-    } catch (e) {
-      liveExecution = { error: errText(e), planned: 0, broadcast: 0, results: [] };
-      appendEvent(eventsFile, { ts: nowMs, type: "LIVE_EXECUTION_ERROR", cycle, error: errText(e) });
-    }
-  }
   const scans = [firepit, morpho, euler];
   soakMetrics.recordCycle({
     latencyMs: elapsedMs(soakStartNs),
@@ -1764,20 +1769,53 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
     },
   });
   const executorByChain = new Map([...armedConfig.chains.values()].filter((c) => c.executorV3).map((c) => [c.chainId, c.executorV3]));
+  // Armed chains this bot only scans: the shared signer does not charge a rollup's L1 data fee yet (see
+  // ARMED_EXECUTION_CHAIN_IDS). The scan plane, alerts and dry-run output on them are unchanged.
+  const scanOnlyChains = [...armedConfig.chains.keys()].filter((cid) => armedChainRefusal(cid) !== null).map((chainId) => ({ chainId, reason: SCAN_ONLY_REASON }));
+  for (const c of scanOnlyChains) {
+    try {
+      appendEvent(eventsFile, { ts: now(), type: "LIVE_CHAIN_SCAN_ONLY", ...c });
+    } catch {
+      // the event log never blocks the session
+    }
+  }
+  // Euler plans whose batch simulation reverted sit out a bounded number of cycles, so they cannot hold the signer's
+  // per-cycle slots every cycle and starve the healthy plans ranked below them.
+  const eulerCooldown = createSimRevertCooldown();
+  let executeCycle = 0;
   return {
     signerAddress: session.signerAddress,
     chains: session.chains,
+    scanOnlyChains,
     session,
+    eulerCooldown,
     async execute({ morpho, euler, nowMs }) {
-      const m = buildMorphoPreLiqPlans({ morphoPlans: morpho?.plans ?? [], routes: routes.morpho, executorByChain, nativeUsdMicro: nativeUsdFor });
+      executeCycle += 1;
+      const cycle = executeCycle;
+      // Each builder is given the chain its scan ran on (the scan RPC must answer that chain id before any read) and
+      // refuses every plan when that chain is scan-only, before any route is bound or any RPC is read.
+      const m = buildMorphoPreLiqPlans({
+        morphoPlans: morpho?.plans ?? [], routes: routes.morpho, executorByChain, nativeUsdMicro: nativeUsdFor, chainId: cfg.morpho?.chainId,
+      });
       const e = cfg.euler?.enabled
         ? await buildEulerEvcPlans({
           eulerPlans: euler?.plans ?? [], routes: routes.euler, evc: cfg.euler.evc, chainId: cfg.euler.chainId, signerAddress: session.signerAddress,
           liquidatorSubAccountId: cfg.euler.liquidatorSubAccountId, ethCall: session.ethCall, nowMs, nativeUsdMicro: nativeUsdFor,
+          maxPlans: armedConfig.maxPlansPerCycle ?? 4, cooldown: (id) => eulerCooldown.reasonFor(id, cycle),
         })
         : { plans: [], skipped: [] };
-      const res = await session.executePlans([...m.plans, ...e.plans]);
-      return { ...res, planSkips: [...m.skipped, ...e.skipped] };
+      // Last gate before the signer, on the built plan itself: whatever produced it, a plan whose chain id is not a
+      // plain integer on the allowlist never leaves this function.
+      const forward = [];
+      const refused = [];
+      for (const plan of [...m.plans, ...e.plans]) {
+        const reason = armedChainRefusal(plan.chainId);
+        if (reason) refused.push({ id: plan.id, reason });
+        else forward.push(plan);
+      }
+      const res = await session.executePlans(forward);
+      eulerCooldown.record(res?.results, cycle, e.cooldownKeys);
+      return { ...res, scanOnlyChains, planSkips: [...m.skipped, ...e.skipped, ...refused] };
     },
     statusFields: () => session.statusFields(),
     close: () => session.close(),
@@ -1821,7 +1859,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       return rpcCache.get(k);
     };
     say(live
-      ? `LIVE ARMED, signer=${maskAddress(live.signerAddress)}, chains=${live.chains.join(",")}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}`
+      ? `LIVE ARMED, signer=${maskAddress(live.signerAddress)}, chains=${live.chains.join(",")}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}${live.scanOnlyChains?.length ? `, scan-only=${live.scanOnlyChains.map((c) => c.chainId).join(",")} (${SCAN_ONLY_REASON})` : ""}`
       : `DRY RUN ONLY, armed=0, broadcast_capable=${BROADCAST_CAPABLE}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}${args.offlineSample ? ", offline sample" : ""}`);
 
     const lastAlerts = new Map();

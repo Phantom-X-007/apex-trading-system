@@ -27,10 +27,10 @@
 import {
   BPS, WAD, RAY, SafetyError, reqAddress, reqBig, reqBool, reqBps, reqBytes32, reqId, reqInt, reqPos, mulDivCeil, ceilDiv,
   freshnessSkip, getHead, getGasPriceWei, callMany, defineFn, eventTopic, parseDecimalToScaled, readJsonFile,
-  splitList, parseFlag01, rawToUsdMicro, toQuantity,
+  splitList, parseFlag01, rawToUsdMicro, toQuantity, mapLimit, quantityToBig,
 } from "./rpc_and_safety.mjs";
 import path from "node:path";
-import { borrowersForMarket, runBorrowerIndexer, DEFAULT_MAX_BORROWERS_PER_MARKET, DEFAULT_MAX_CHUNKS_PER_MARKET } from "./morpho_borrower_indexer.mjs";
+import { borrowersForMarket, isRangeLimitError, runBorrowerIndexer, DEFAULT_MAX_BORROWERS_PER_MARKET, DEFAULT_MAX_CHUNKS_PER_MARKET } from "./morpho_borrower_indexer.mjs";
 import {
   loanRawToWei, morphoBlueLiquidationIncentiveFactorWad, normalizeFlashSources, planFlashloanLiquidationGlobal, profitSharePriorityFee,
 } from "./flashloan_optimal_sizer.mjs";
@@ -78,6 +78,7 @@ export const ABI = Object.freeze({
   preLiquidate: defineFn("preLiquidate(address,uint256,uint256,bytes)", ["address", "uint256", "uint256", "bytes"], []),
 });
 export const BORROW_EVENT_SIG = "Borrow(bytes32,address,address,address,uint256,uint256)";
+const BORROW_TOPIC0 = eventTopic(BORROW_EVENT_SIG); // hashed once, not per market per cycle
 
 // ---------------------------------------------------------------------------------------------------------------
 // RAY fixed-point exp / ln (pure BigInt)
@@ -265,6 +266,7 @@ export function normalizeMorphoPosition(p) {
     collateralQuotedAssets: reqPos("collateralQuotedAssets", p.collateralQuotedAssets),
     borrowedAssets: reqPos("borrowedAssets", p.borrowedAssets),
     loanDecimals: reqInt("loanDecimals", p.loanDecimals, { min: 0, max: 36 }),
+    loanToken: p.loanToken == null ? null : reqAddress("loanToken", p.loanToken),
     loanPriceUsdWad: reqPos("loanPriceUsdWad", p.loanPriceUsdWad),
     oraclePrice: reqBig("oraclePrice", p.oraclePrice ?? 0n),
     lltvWad,
@@ -408,6 +410,8 @@ export function evaluatePreLiquidation(rawPos, rawCfg = MORPHO_DEFAULTS, nowMs =
     marketId: pos.marketId,
     borrower: pos.borrower,
     preLiquidation: pos.preLiquidation,
+    loanToken: pos.loanToken,
+    loanDecimals: pos.loanDecimals,
     zone,
     action,
     level,
@@ -466,6 +470,9 @@ export function planPreLiquidation(result, cfg = MORPHO_DEFAULTS) {
     marketId: result.marketId,
     borrower: result.borrower,
     target: result.preLiquidation,
+    // the market's loan token and its decimals as read on-chain: the live seam checks the owner's route against them
+    loanToken: result.loanToken ?? null,
+    loanDecimals: result.loanDecimals ?? null,
     zone: result.zone,
     routeTo: result.routeTo ?? null,
     standardLiquidationCandidate: result.standardLiquidationCandidate === true,
@@ -899,44 +906,172 @@ export function selectMorphoTargets({ targets, staticKeys, tierMemory = null, cy
   return { targets: kept.slice(0, limit).map((x) => x.t), tierDeferred, dropped: Math.max(0, kept.length - limit) };
 }
 
-/** Optional: borrowers that opened or grew a loan in the last N blocks, from Borrow logs (bounded inclusive window). */
-export async function discoverBorrowers({ rpc, morpho, marketId, fromBlock, toBlock }) {
+/**
+ * Borrow logs of one bounded inclusive window as block -> Set(borrower). A log without an in-window block number is
+ * filed under toBlock, or refused (RPC_MALFORMED) with `strictBlocks`: the incremental scan needs every log's block.
+ */
+async function borrowSightings({ rpc, morpho, marketId, fromBlock, toBlock, strictBlocks = false }) {
   if (toBlock < fromBlock || toBlock - fromBlock + 1n > BigInt(MORPHO_DISCOVERY_MAX_BLOCKS)) throw new SafetyError("INVALID_INPUT", "log window must be 1..10000 blocks");
-  const logs = await rpc.call("eth_getLogs", [{ address: morpho, fromBlock: toQuantity(fromBlock), toBlock: toQuantity(toBlock), topics: [eventTopic(BORROW_EVENT_SIG), marketId] }]);
+  const logs = await rpc.call("eth_getLogs", [{ address: morpho, fromBlock: toQuantity(fromBlock), toBlock: toQuantity(toBlock), topics: [BORROW_TOPIC0, marketId] }]);
   if (!Array.isArray(logs)) throw new SafetyError("RPC_MALFORMED", "eth_getLogs did not return an array");
-  const out = new Set();
+  const out = new Map();
   for (const l of logs) {
     const t = l?.topics;
     if (!Array.isArray(t) || t.length < 4 || !/^0x[0-9a-fA-F]{64}$/.test(t[2])) throw new SafetyError("RPC_MALFORMED", "Borrow log has no onBehalf topic");
-    out.add(`0x${t[2].slice(26)}`.toLowerCase());
+    let at = null;
+    try {
+      const n = quantityToBig(l.blockNumber, "log.blockNumber");
+      if (n >= fromBlock && n <= toBlock) at = n;
+    } catch {
+      /* no usable block number */
+    }
+    if (at === null && strictBlocks) throw new SafetyError("RPC_MALFORMED", "Borrow log has no block number inside the requested window");
+    at ??= toBlock;
+    (out.get(at) ?? out.set(at, new Set()).get(at)).add(`0x${t[2].slice(26)}`.toLowerCase());
   }
-  return [...out];
+  return out;
 }
 
-const LOG_RANGE_LIMIT_RE = /block range|max(?:imum)?\s*(?:block|range|results)|exceeds?\s*(?:max|limit|block)|too many|range\s*(?:is\s*)?too\s*(?:large|wide)|more than \d[\d,]* blocks|query returned more/i;
-const MORPHO_DISCOVERY_MIN_FALLBACK_BLOCKS = 500n;
-const MORPHO_DISCOVERY_MAX_HALVINGS = 4;
+/** Optional: borrowers that opened or grew a loan in the last N blocks, from Borrow logs (bounded inclusive window). */
+export async function discoverBorrowers(args) {
+  return [...new Set([...(await borrowSightings(args)).values()].flatMap((set) => [...set]))];
+}
 
-async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumber, maxBlocks }) {
-  let win = BigInt(maxBlocks);
-  let lastErr = null;
-  for (let attempt = 0; attempt <= MORPHO_DISCOVERY_MAX_HALVINGS; attempt++) {
-    const span = win > 0n ? win - 1n : 0n;
-    const fromBlock = headNumber > span ? headNumber - span : 0n;
-    try {
-      return await discoverBorrowers({ rpc, morpho, marketId, fromBlock, toBlock: headNumber });
-    } catch (e) {
-      lastErr = e;
-      const msg = String(e?.message ?? e);
-      if (attempt < MORPHO_DISCOVERY_MAX_HALVINGS && win > MORPHO_DISCOVERY_MIN_FALLBACK_BLOCKS && LOG_RANGE_LIMIT_RE.test(msg)) {
-        const nextWin = win / 2n;
-        win = nextWin < MORPHO_DISCOVERY_MIN_FALLBACK_BLOCKS ? MORPHO_DISCOVERY_MIN_FALLBACK_BLOCKS : nextWin;
-        continue;
-      }
-      throw lastErr;
-    }
+/**
+ * A log window that names a block the endpoint has not reached ("block range extends beyond current head block",
+ * "header not found", ...). It is not a range-size limit: halving the span would not help, so it never shrinks the
+ * chunk and it fails the cycle like any other read error.
+ */
+export const LOG_BEYOND_HEAD_RE = /beyond\s+(?:the\s+)?(?:current\s+|latest\s+|chain\s+)?(?:head|tip)|(?:greater|higher|later|newer)\s+than\s+(?:the\s+)?(?:current|latest|chain|last)\s+(?:head|block)|(?:after|past|ahead\s+of)\s+(?:the\s+)?(?:current|latest|chain)\s+(?:head|block|tip)|header\s+not\s+found|unknown\s+block|block\s+not\s+found|(?:cannot|can't|could\s+not)\s+be\s+found|future\s+block/i;
+/** A range-size limit (halve and retry), excluding every "beyond the head" answer (see LOG_BEYOND_HEAD_RE). */
+export const LOG_RANGE_LIMIT_RE = /^(?![\s\S]*(?:beyond\s+(?:the\s+)?(?:current\s+|latest\s+|chain\s+)?(?:head|tip)|(?:greater|higher|later|newer)\s+than\s+(?:the\s+)?(?:current|latest|chain|last)\s+(?:head|block)|(?:after|past|ahead\s+of)\s+(?:the\s+)?(?:current|latest|chain)\s+(?:head|block|tip)|header\s+not\s+found|unknown\s+block|block\s+not\s+found|(?:cannot|can't|could\s+not)\s+be\s+found|future\s+block))[\s\S]*(?:block range|max(?:imum)?\s*(?:block|range|results)|exceeds?\s*(?:max|limit|block)|too many|range\s*(?:is\s*)?too\s*(?:large|wide)|more than \d[\d,]* blocks|query returned more)/i;
+/** True only for an eth_getLogs answer that says the span (or its result) is too large; never for "beyond the head". */
+export function isLogRangeLimitError(e) {
+  const msg = String(e?.message ?? e);
+  if (LOG_BEYOND_HEAD_RE.test(msg)) return false;
+  return isRangeLimitError(e) || LOG_RANGE_LIMIT_RE.test(msg);
+}
+export const MORPHO_DISCOVERY_OVERLAP_BLOCKS = 64n;
+/** eth_getLogs per market per cycle, refused range probes included. */
+export const MORPHO_DISCOVERY_MAX_REQUESTS = 16;
+/** Accepted reads after which a remembered refused span is forgotten and the chunk may probe above it again. */
+export const MORPHO_DISCOVERY_CEILING_FORGET_READS = 16;
+/** Consecutive DISCOVERY_HEAD_LAGGING cycles after which the stored range is dropped and the window read afresh. */
+export const MORPHO_DISCOVERY_LAG_RESET_CYCLES = 64;
+
+/**
+ * Borrow-log discovery of one market over the window [head - maxBlocks + 1, head], incremental when `seen` (one object
+ * per market, kept across cycles) is given. `seen` holds exactly what was read: byBlock (block -> borrowers) for the
+ * contiguous scanned range [lo, hi], `fin` (every scanned block below it was read at least 64 blocks deep and is never
+ * read again), `chunk` (the span of the next read), `ceil` (the smallest span refused since it was last forgotten)
+ * and `okRun` (accepted reads since the last refusal).
+ *
+ *   tail      [max(windowStart, fin), head] is read again every cycle, oldest block first, and REPLACES what was stored
+ *             for those blocks: new blocks, plus everything first read shallower than the 64-block overlap. A Borrow
+ *             that a reorg moved or removed moves or disappears here too.
+ *   backfill  [windowStart, lo - 1], newest block first: the part of the window an earlier cycle could not read.
+ *   chunks    every read is at most `chunk` blocks. A range-limit answer halves the span just asked (down to 1 block),
+ *             remembers it as `ceil` and retries the same position, so a lag larger than the provider's cap is walked,
+ *             never retried whole. Every accepted read doubles `chunk` (capped at the window) while the doubled span
+ *             stays under `ceil`; after MORPHO_DISCOVERY_CEILING_FORGET_READS accepted reads `ceil` is forgotten, so a
+ *             transient burst of range-limit answers never leaves the scan permanently slower than the tail it must
+ *             read. A cycle that had to halve stops at its first accepted backfill chunk; later cycles finish it.
+ *             An answer that the window is beyond the endpoint's head is an error, never a range limit.
+ *   head      no read ever asks for a block above this cycle's head. A head below the stored range by more than one
+ *             block (a lagging endpoint, after the window moved past what this head can see) reads nothing, keeps
+ *             the stored range as it is and reports DISCOVERY_HEAD_LAGGING: the scan resumes when the head reaches it
+ *             (after MORPHO_DISCOVERY_LAG_RESET_CYCLES such cycles in a row it starts over at the head it is given).
+ *   bounds    at most MORPHO_DISCOVERY_MAX_REQUESTS requests per cycle; blocks below the window are dropped.
+ *
+ * Invariant: when a cycle returns no error and no backlog, [lo, hi] is the whole window and the borrowers are exactly
+ * those of a stateless scan of that window at this head, as long as no reorg replaces a block more than 64 below the
+ * highest head already scanned (a head further back than `fin`, or a gap wider than the window, starts over). Any
+ * other cycle returns the borrowers already known, the error, and the count of window blocks still unread. With no
+ * `seen` the same code is one stateless scan. Never throws.
+ */
+async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumber: head, maxBlocks, seen = null }) {
+  const win = BigInt(maxBlocks);
+  const start = head >= win ? head - win + 1n : 0n;
+  const deep = head >= MORPHO_DISCOVERY_OVERLAP_BLOCKS ? head + 1n - MORPHO_DISCOVERY_OVERLAP_BLOCKS : 0n;
+  const st = seen ?? {};
+  const lagged = st.byBlock instanceof Map && st.lo > head + 1n && Number.isSafeInteger(st.lagRun) && st.lagRun >= MORPHO_DISCOVERY_LAG_RESET_CYCLES;
+  if (!(st.byBlock instanceof Map) || st.hi < start || head < st.fin || lagged) Object.assign(st, { lo: head + 1n, hi: head, fin: head + 1n, byBlock: new Map(), lagRun: 0 });
+  if (!(st.chunk >= 1n && st.chunk <= win)) st.chunk = win;
+  if (!(typeof st.ceil === "bigint" && st.ceil > st.chunk)) st.ceil = null;
+  if (!(Number.isSafeInteger(st.okRun) && st.okRun >= 0)) st.okRun = 0;
+  const known = () => [...new Set([...st.byBlock.values()].flatMap((set) => [...set]))];
+  if (st.lo > head + 1n) {
+    // A lagging endpoint: the stored range starts above this head (the window moved past what it can see). Nothing
+    // between this head and the stored range was ever read, so this cycle cannot be complete. Read nothing (no window
+    // above the head is ever asked), move nothing back, and resume once the head reaches the stored range. An endpoint
+    // that stays behind for MORPHO_DISCOVERY_LAG_RESET_CYCLES cycles in a row (the higher head was the wrong one) is
+    // answered by reading this head's window afresh, never by stitching the two together.
+    st.lagRun = (Number.isSafeInteger(st.lagRun) ? st.lagRun : 0) + 1;
+    return {
+      borrowers: known(),
+      error: { code: "DISCOVERY_HEAD_LAGGING", detail: `head ${head} is below the scanned range starting at ${st.lo}; the scan resumes when the head reaches it` },
+      backlog: head - start + 1n,
+    };
   }
-  throw lastErr;
+  st.lagRun = 0;
+  for (const blk of st.byBlock.keys()) if (blk < start) st.byBlock.delete(blk);
+  if (st.lo < start) st.lo = start;
+  let requests = 0;
+  let halved = false;
+  let error = null;
+  /** Read one accepted chunk at the low (or, fromTop, the high) end of [from, to] and store it; returns its bounds. */
+  const readChunk = async (from, to, fromTop) => {
+    if (to > head) throw new SafetyError("DISCOVERY_HEAD_LAGGING", "a log window above this cycle's head is never asked");
+    for (;;) {
+      const span = to - from + 1n < st.chunk ? to - from + 1n : st.chunk;
+      const [a, b] = fromTop ? [to - span + 1n, to] : [from, from + span - 1n];
+      if (requests >= MORPHO_DISCOVERY_MAX_REQUESTS) throw new SafetyError("DISCOVERY_BEHIND", "eth_getLogs request budget of this cycle is spent; the scan resumes next cycle");
+      requests += 1;
+      try {
+        const fresh = await borrowSightings({ rpc, morpho, marketId, fromBlock: a, toBlock: b, strictBlocks: seen !== null });
+        for (const blk of st.byBlock.keys()) if (blk >= a && blk <= b) st.byBlock.delete(blk);
+        for (const [blk, set] of fresh) st.byBlock.set(blk, set);
+        // an accepted read lets the span grow back toward the window (a cap can be transient); a refused span is not
+        // asked again until enough reads were accepted to forget it
+        st.okRun += 1;
+        if (st.ceil !== null && st.okRun >= MORPHO_DISCOVERY_CEILING_FORGET_READS) st.ceil = null;
+        const grown = st.chunk * 2n < win ? st.chunk * 2n : win;
+        if (grown > st.chunk && (st.ceil === null || grown < st.ceil)) st.chunk = grown;
+        return [a, b];
+      } catch (e) {
+        if (span <= 1n || !isLogRangeLimitError(e)) throw e;
+        st.chunk = span / 2n;
+        st.ceil = st.ceil !== null && st.ceil < span ? st.ceil : span;
+        st.okRun = 0;
+        halved = true;
+      }
+    }
+  };
+  try {
+    for (let from = st.fin > start ? st.fin : start; from <= head;) {
+      const [, b] = await readChunk(from, head, false);
+      if (b > st.hi) st.hi = b;
+      const settled = b + 1n < deep ? b + 1n : deep;
+      if (settled > st.fin) st.fin = settled;
+      from = b + 1n;
+    }
+    if (st.hi > head) {
+      // this head is behind the last scan (a lagging endpoint): the answer is this head's window, nothing above it
+      for (const blk of st.byBlock.keys()) if (blk > head) st.byBlock.delete(blk);
+      st.hi = head;
+    }
+    while (st.lo > start) {
+      const [a, b] = await readChunk(start, st.lo - 1n, true);
+      st.lo = a;
+      const shallow = a > deep ? a : deep; // blocks of this chunk at or above `deep` were read shallow: the tail re-reads them
+      if (b >= deep && shallow < st.fin) st.fin = shallow;
+      if (halved) break;
+    }
+  } catch (e) {
+    error = { code: e?.code || "DISCOVERY_FAILED", detail: String(e?.message ?? e).slice(0, 120) };
+  }
+  const backlog = (st.lo > start ? st.lo - start : 0n) + (head > st.hi ? head - st.hi : 0n);
+  return { borrowers: known(), error, backlog };
 }
 
 /** Read market, position, opt-in and PreLiquidation params for every target in two pinned-block multicalls. */
@@ -992,28 +1127,27 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
   }
 
   const discoveryErrors = [];
+  let discoveryBacklogBlocks = 0n; // window blocks no cycle has read yet (a capped provider's backfill in progress)
   if (cfg.discoveryBlocks > 0) {
     // Borrow-log discovery (on by default, bounded): borrowers of markets we already know a PreLiquidation contract for.
     // Isolated per market so an eth_getLogs failure or provider range cap never drops evaluation of known targets.
-    const byMarket = templates;
+    // Markets are read together (at most 8 in flight); with a runner state each market after its first window only asks
+    // for the blocks since its last scan plus the reorg overlap, and keeps its known borrowers when a read fails.
+    const memo = morphoState ? (morphoState.discovery ??= new Map()) : null;
+    const found = await mapLimit([...templates], 8, async ([marketId, tmpl]) => {
+      const seen = memo ? memo.get(marketId) ?? memo.set(marketId, {}).get(marketId) : null;
+      const d = await discoverMarketBorrowersBounded({ rpc, morpho: cfg.morpho, marketId, headNumber: head.number, maxBlocks: cfg.discoveryBlocks, seen });
+      if (d.error) discoveryErrors.push({ marketId, ...d.error });
+      discoveryBacklogBlocks += d.backlog;
+      return { marketId, tmpl, borrowers: d.borrowers };
+    });
     const extra = [];
-    for (const [marketId, tmpl] of byMarket) {
-      try {
-        const found = await discoverMarketBorrowersBounded({
-          rpc,
-          morpho: cfg.morpho,
-          marketId,
-          headNumber: head.number,
-          maxBlocks: cfg.discoveryBlocks,
-        });
-        for (const borrower of found) {
-          const k = keyOf(marketId, borrower);
-          if (known.has(k)) continue;
-          known.add(k);
-          extra.push(extraOf(marketId, borrower, tmpl));
-        }
-      } catch (e) {
-        discoveryErrors.push({ marketId, code: e?.code || "DISCOVERY_FAILED", detail: String(e?.message ?? e).slice(0, 120) });
+    for (const { marketId, tmpl, borrowers } of found) {
+      for (const borrower of borrowers) {
+        const k = keyOf(marketId, borrower);
+        if (known.has(k)) continue;
+        known.add(k);
+        extra.push(extraOf(marketId, borrower, tmpl));
       }
     }
     targets = [...targets, ...extra];
@@ -1116,10 +1250,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
       params = r1[pIdx].value;
       if (staticCache) staticCache.set(pKey, params, nowMs);
     }
-    if (m.ok && params !== undefined) {
-      marketInfo.set(id, { market: m.value, params });
-      if (morphoState) (morphoState.marketOracles ??= new Map()).set(String(id).toLowerCase(), String(params[2]).toLowerCase());
-    }
+    if (m.ok && params !== undefined) marketInfo.set(id, { market: m.value, params });
   }
 
   const preLiqValues = new Map(cachedPreLiqParams);
@@ -1134,11 +1265,9 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
   const s2Index = new Map();
   const cachedLoanDec = new Map();
   for (const [id, info] of marketInfo) {
-    const [loanToken, , oracle, irm] = info.params;
+    const [loanToken, , , irm] = info.params;
     const rateIdx = s2.length;
     s2.push({ target: irm, fn: ABI.rateAtTarget, args: [id] });
-    const priceIdx = s2.length;
-    s2.push({ target: oracle, fn: ABI.oraclePrice, args: [] });
     const decKey = `morpho:${cfg.chainId}:decimals:${String(loanToken).toLowerCase()}`;
     const hitDec = staticCache ? staticCache.get(decKey, nowMs) : undefined;
     let decIdx = -1;
@@ -1150,15 +1279,43 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
       decIdx = s2.length;
       s2.push({ target: loanToken, fn: ABI.decimals, args: [] });
     }
-    s2Index.set(id, { rateIdx, priceIdx, decIdx, decKey });
+    s2Index.set(id, { rateIdx, decIdx, decKey });
+  }
+  // PreLiquidation.preLiquidate prices the collateral with its OWN preLiquidationOracle (params[5]); that oracle may
+  // differ from the market's, so it is the one read here (once per distinct oracle), never the market oracle.
+  const oracleOf = (pl) => {
+    const v = preLiqValues.get(pl);
+    return v ? String(v[5]).toLowerCase() : null;
+  };
+  const priceIdx = new Map();
+  for (const pl of uniquePreLiqs) {
+    const o = oracleOf(pl);
+    if (o === null || priceIdx.has(o)) continue;
+    priceIdx.set(o, s2.length);
+    s2.push({ target: o, fn: ABI.oraclePrice, args: [] });
   }
   const r2 = await callMany(rpc, s2, { blockTag });
+  const priceRow = (pl) => r2[priceIdx.get(oracleOf(pl))] ?? null;
   const recvMs = nowMs; // receipt clock
   if (morphoState) {
+    // The tier pre-read watches the oracle that prices a market's pre-liquidations. A market whose targets use more
+    // than one (or an unread one) has no single reference and is never deferred.
+    const oracles = (morphoState.marketOracles ??= new Map());
     const lastPx = (morphoState.lastOraclePrice ??= new Map());
-    for (const [id, k] of s2Index) {
-      const px = r2[k.priceIdx]?.ok ? r2[k.priceIdx].value[0] : null;
-      if (typeof px === "bigint" && px > 0n) lastPx.set(String(id).toLowerCase(), px); // a zero-price glitch never resets it
+    const perMarket = new Map();
+    for (const t of targets) perMarket.set(t.marketId, (perMarket.get(t.marketId) ?? new Set()).add(oracleOf(t.preLiquidation)));
+    for (const [id, set] of perMarket) {
+      const mid = String(id).toLowerCase();
+      const only = set.size === 1 ? [...set][0] : null;
+      if (oracles.get(mid) !== only) lastPx.delete(mid); // another oracle's price is no reference for this one
+      if (only === null) {
+        oracles.delete(mid);
+        continue;
+      }
+      oracles.set(mid, only);
+      const row = r2[priceIdx.get(only)];
+      const px = row?.ok ? row.value[0] : null;
+      if (typeof px === "bigint" && px > 0n) lastPx.set(mid, px); // a zero-price glitch never resets it
     }
   }
 
@@ -1171,7 +1328,8 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
     const preVal = preLiqValues.get(t.preLiquidation);
     const info = marketInfo.get(t.marketId);
     const k = s2Index.get(t.marketId);
-    if (!pos.ok || !auth.ok || !preVal || !info || !k || !r2[k.rateIdx].ok || !r2[k.priceIdx].ok) {
+    const px = preVal ? priceRow(t.preLiquidation) : null;
+    if (!pos.ok || !auth.ok || !preVal || !info || !k || !r2[k.rateIdx].ok || !px?.ok) {
       skipped.push({ marketId: t.marketId, borrower: t.borrower, reason: "READ_FAILED" });
       return;
     }
@@ -1190,7 +1348,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
     const [, borrowShares, collateral] = pos.value;
     const [preLltv, lcf1, lcf2, lif1, lif2] = preVal;
     const rate = r2[k.rateIdx].value[0];
-    const price = r2[k.priceIdx].value[0];
+    const price = px.value[0];
     if (totalSupplyAssets <= 0n || price <= 0n || rate <= 0n) {
       // market-level telemetry glitch (zero price / rate / supply): says nothing about this borrower's tier
       skipped.push({ marketId: t.marketId, borrower: t.borrower, reason: "MARKET_TELEMETRY_INVALID" });
@@ -1209,6 +1367,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
       collateralQuotedAssets: (collateral * price) / ORACLE_PRICE_SCALE,
       borrowedAssets: mulDivCeil(borrowShares, totalBorrowAssets + 1n, totalBorrowShares + 1_000_000n),
       loanDecimals: decimals,
+      loanToken: String(info.params[0]).toLowerCase(),
       loanPriceUsdWad: t.loanPriceUsdWad,
       oraclePrice: price,
       lltvWad: lltv,
@@ -1241,7 +1400,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
     skippedRows: skipped,
     gasPriceWei,
     meta: {
-      block: head.number, markets: markets.length, skipped: skipped.length, staticCacheHits, staticCacheMisses, discoveryErrors,
+      block: head.number, markets: markets.length, skipped: skipped.length, staticCacheHits, staticCacheMisses, discoveryErrors, discoveryBacklogBlocks,
       ...(morphoIndex ? { morphoIndex } : {}), ...(tierMemory ? { tierDeferred, oracleInvalidated } : {}),
     },
   };
@@ -1260,6 +1419,7 @@ export function sampleMorphoPositions(nowMs) {
     collateralQuotedAssets: collateral,
     borrowedAssets: (collateral * ltvWad) / WAD,
     loanDecimals: 6,
+    loanToken: `0x${"10".padStart(40, "0")}`,
     loanPriceUsdWad: WAD,
     oraclePrice: 10n ** 36n,
     lltvWad: 915n * 10n ** 15n,
