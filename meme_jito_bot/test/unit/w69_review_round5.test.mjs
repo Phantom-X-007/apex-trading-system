@@ -20,7 +20,7 @@ import test from 'node:test';
 
 import * as S from '../../../sol_jito_bot/sol_live_tx_signer.mjs';
 import * as F from '../../../sol_jito_bot/test/helpers/fake_solana_network.mjs';
-import { createMemeLiveRuntime, createSlotGatedReader, exactSlot } from '../../meme_live_executor.mjs';
+import { PRIMARY_STALL_MS, createMemeLiveRuntime, createPrimaryAnchors, createSlotGatedReader, exactSlot } from '../../meme_live_executor.mjs';
 import { entryRecord, liveEnv, runtime, temp, world } from './w69_live_world.mjs';
 
 const T0 = 1_900_000_000_000;
@@ -67,7 +67,10 @@ test('R5 reader: endpoints in order, minContextSlot passed, a missing / lagging 
     seen.push([new URL(url).hostname.split('.')[0], req.params[1].minContextSlot]);
     return answers[new URL(url).hostname.split('.')[0]](req.id);
   };
-  const r = createSlotGatedReader({ rpcUrls: urls, fetchImpl });
+  // W69 round 8: another endpoint's slot only counts once the primary has reported one (createPrimaryAnchors)
+  const anchors = createPrimaryAnchors({ nowFn: () => T0 });
+  anchors.observe('slot', 100n, 0);
+  const r = createSlotGatedReader({ rpcUrls: urls, fetchImpl, anchors });
   const got = await r.call('getMultipleAccounts', [['k'], { commitment: 'confirmed', minContextSlot: 100 }], { minSlot: 100n });
   assert.deepEqual([got.endpoint, got.contextSlot, got.result.value], [3, 100n, ['ok']]);
   assert.deepEqual(seen, [['rpc-a', 100], ['rpc-b', 100], ['rpc-c', 100], ['rpc-d', 100]]);
@@ -181,6 +184,11 @@ test('R5 A-R5-2A: a stalled first RPC is skipped: the second is read, the positi
   clock.now += 1_000;
   await live.tick({ force: true });
   assert.ok(ctl.rpc2Reads > rpc2Before, 'old code: the healthy second RPC was never asked');
+  // W69 round 8: a lone non-primary balance decides nothing until the primary has been unable to for PRIMARY_STALL_MS
+  assert.equal(live.ledger.list()[0].status, 'PENDING_ENTRY');
+  assert.equal(live.statusFields().live.slotWaits[0].laggingEndpoints[0].reason, 'UNCORROBORATED');
+  clock.now += PRIMARY_STALL_MS;
+  await live.tick({ force: true });
   const [p] = live.ledger.list();
   assert.deepEqual([p.status, p.heldUnits], ['OPEN', '200000000000'], 'old code: stuck PENDING_ENTRY');
 
@@ -192,6 +200,10 @@ test('R5 A-R5-2A: a stalled first RPC is skipped: the second is read, the positi
   assert.deepEqual(live.statusFields().live.slotWaits, []);
   w.landAll();
   clock.now += 1_000;
+  await live.tick({ force: true });
+  // W69 round 8: the read at the sell's landed slot is a new decision rpc1 cannot make: rpc2's lone answer after the wait
+  assert.equal(live.ledger.list()[0].status, 'PENDING_EXIT');
+  clock.now += PRIMARY_STALL_MS;
   await live.tick({ force: true });
   assert.deepEqual(live.ledger.list().map((q) => [q.status, q.heldUnits]), [['CLOSED', '0']]);
 });

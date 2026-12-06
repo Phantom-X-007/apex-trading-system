@@ -98,8 +98,10 @@ test('R6 A-R6-1: a lagging rpc1 (slot below the cache) is skipped for getLatestB
   lag = true;
   rpc1Calls.length = 0;
   clock.now += 6_000; // past the cache's 5 s max age: only a fresh refresh can sign anything now
+  // W69 round 8: rpc1 also refuses the pre-sign balance read (minContextSlot not reached), so rpc2's lone balance sizes
+  // the sell only once rpc1 has been unable to for PRIMARY_STALL_MS; the blockhash comes from rpc2 throughout.
   for (let i = 0; i < 3; i++) {
-    clock.now += 1_000;
+    clock.now += Live.PRIMARY_STALL_MS / 2;
     await live.flatten('runner_stopped');
   }
   assert.deepEqual(swaps(w), ['BUY:200000000000', 'SELL:200000000000'], 'flatten sold once, from rpc2\'s blockhash');
@@ -111,6 +113,13 @@ test('R6 A-R6-1: a lagging rpc1 (slot below the cache) is skipped for getLatestB
   w.landAll();
   clock.now += 1_000;
   await live.tick({ force: true });
+  // W69 round 8: rpc1's null is from before the landing slot, so rpc2's lone confirmation counts after PRIMARY_STALL_MS,
+  // then its lone balance at the landed slot (a new decision) after another
+  assert.equal(live.ledger.get(pos.positionId).status, 'PENDING_EXIT');
+  for (let i = 0; i < 2; i++) {
+    clock.now += Live.PRIMARY_STALL_MS;
+    await live.tick({ force: true });
+  }
   assert.equal(live.ledger.get(pos.positionId).status, 'CLOSED');
 });
 
@@ -155,8 +164,11 @@ test('R6 A-R6-2: stalled rpc1 + dropped SELL: expiry is seen via rpc2\'s finaliz
   w.net.state.finalizedBlockHeight = 289_500_350n;
   w.net.state.lastValidBlockHeight = 289_500_530n;
   w.net.state.blockhash = F.pubkeyFor('r6-fresh-blockhash');
+  // W69 round 8: the chain moved ~340 slots (over two minutes of real time). rpc2's heights only become plausible as the
+  // time since rpc1 stopped advancing allows the chain to have produced them (createPrimaryAnchors), so the clock moves
+  // at a realistic pace here: 10 x 15 s.
   for (let i = 0; i < 10; i++) {
-    clock.now += 1_000;
+    clock.now += 15_000;
     await live.flatten('runner_stopped');
   }
   assert.equal(live.journal.get(sell1).state, 'EXPIRED', 'the dropped sell expired on rpc2\'s finalized height');
@@ -168,9 +180,13 @@ test('R6 A-R6-2: stalled rpc1 + dropped SELL: expiry is seen via rpc2\'s finaliz
   assert.equal(sell2.lastValidBlockHeight, '289500530', 'the replacement signs rpc2\'s fresh blockhash, never rpc1\'s expired one');
   assert.notEqual(S.verifySignedV0Transaction(w.net.calls.sentBundles.at(-1).txs[0]).message.recentBlockhash, oldBlockhash);
   w.landAll();
-  clock.now += 1_000;
-  await live.tick({ force: true });
+  // rpc1 stays frozen: rpc2's lone landing, then its lone balance read, each count after PRIMARY_STALL_MS
+  for (let i = 0; i < 3 && live.ledger.get(pos.positionId).status !== 'CLOSED'; i++) {
+    clock.now += Live.PRIMARY_STALL_MS;
+    await live.tick({ force: true });
+  }
   assert.equal(live.ledger.get(pos.positionId).status, 'CLOSED');
+  assert.equal(swaps(w).length, 3, 'still exactly one replacement sell');
 });
 
 test('R6: a landed buy whose bundle id is unknown (send timed out) is found via rpc2\'s signature status while rpc1 answers null', async (t) => {
@@ -178,8 +194,10 @@ test('R6: a landed buy whose bundle id is unknown (send timed out) is found via 
   const clock = { now: T0 };
   const mint = w.addMint('r6-null-bundle');
   const RPC1 = 'https://rpc1-nullstatus.fake-solana.test/';
+  // W69 round 8: rpc1's null is from BEFORE the landing (a lagging endpoint); a null at or past the landing slot would
+  // contradict rpc2 (the R8 tests cover that case: nothing is final)
   const { fetchImpl } = twoRpcFetch(w, RPC1, (req) => (req.method === 'getSignatureStatuses'
-    ? json(req.id, { context: { slot: Number(w.net.state.slot) }, value: req.params[0].map(() => null) })
+    ? json(req.id, { context: { slot: Number(w.net.state.slot) - 5 }, value: req.params[0].map(() => null) })
     : null), {
     blockEngine: async (req, url, init) => {
       if (req?.method !== 'sendBundle') return null;
@@ -194,6 +212,9 @@ test('R6: a landed buy whose bundle id is unknown (send timed out) is found via 
   assert.equal(buy.bundleId, null);
   w.landAll();
   clock.now += 1_000;
+  await live.tick({ force: true });
+  assert.equal(live.journal.get(buy.txSignature).state, 'SEND_UNKNOWN', 'a lone confirmation waits for the primary');
+  clock.now += Live.PRIMARY_STALL_MS;
   await live.tick({ force: true });
   assert.equal(live.journal.get(buy.txSignature).state, 'LANDED');
   assert.equal(live.ledger.list()[0].status, 'OPEN');
@@ -269,7 +290,8 @@ test('R6 wrapper: getSignatureStatuses merges per signature; null / processed ne
   assert.equal(res.value[1].confirmationStatus, 'finalized', 'rpc a\'s processed never hides rpc b\'s finalized');
   assert.equal(res.value[2].confirmationStatus, 'processed', 'a processed status is kept over a later null');
   assert.equal(res.value[3], null);
-  assert.deepEqual(net.calls.map((c) => [c.host, c.params[0]]), [['a', ['S1', 'S2', 'S3', 'S4']], ['b', ['S2', 'S3', 'S4']], ['c', ['S3', 'S4']]], 'only unresolved signatures are asked again');
+  // W69 round 8 (A-R7-4): what the primary left unconfirmed is asked of every other endpoint at once
+  assert.deepEqual(net.calls.map((c) => [c.host, c.params[0]]), [['a', ['S1', 'S2', 'S3', 'S4']], ['b', ['S2', 'S3', 'S4']], ['c', ['S2', 'S3', 'S4']]], 'only unresolved signatures are asked again');
 
   net.calls.length = 0;
   await rpc.getSignatureStatuses(['S1']);
@@ -287,20 +309,23 @@ test('R6 wrapper: getSignatureStatuses / getBlockHeight / getLatestBlockhash fai
   await assert.rejects(wrap(bad).getSignatureStatuses(['S1']), /failed for getSignatureStatuses/, 'a malformed array is not an answer');
 });
 
-test('R6 wrapper: getBlockHeight is the MAX valid height across endpoints; a failing or malformed endpoint is skipped', async () => {
+test('R6 wrapper: getBlockHeight asks every endpoint; heightSeen is the MAX plausible height, the value returned the corroborated one; a failing or malformed endpoint is skipped', async () => {
+  // W69 round 8: rounds 6-7 returned and latched the max of every answer; one wrong far-future height then expired live
+  // sells early and wedged exits. See w69_review_round8 for the implausible and stalled-primary cases.
   const net = scripted({
     a: (req) => json(req.id, 289_500_044),
-    b: (req) => json(req.id, 289_500_350),
+    b: (req) => json(req.id, 289_500_060),
     c: () => new Response('x', { status: 503 }),
     d: (req) => json(req.id, 'not-a-height'),
   });
   const rpc = wrap(net);
-  assert.equal(await rpc.getBlockHeight('finalized'), 289_500_350n);
-  assert.equal(rpc.heightSeen(), 289_500_350n);
+  assert.equal(await rpc.getBlockHeight('finalized'), 289_500_044n, 'b alone does not decide an expiry');
+  assert.equal(rpc.heightSeen(), 289_500_060n, 'b shortens the signing margin');
   assert.deepEqual(net.calls.map((c) => c.params[0].commitment), ['finalized', 'finalized', 'finalized', 'finalized']);
 });
 
 test('R6 wrapper: getLatestBlockhash is gated (floor, context slot, validity, expiry) and its floor only rises', async () => {
+  // W69 round 8: rpc b's heights / slots / last valid heights stay within what rpc a (the primary) makes plausible.
   let aSlot = 90;
   let aLastValid = 1_150;
   let bSlot = 120;
@@ -309,35 +334,39 @@ test('R6 wrapper: getLatestBlockhash is gated (floor, context slot, validity, ex
       ? json(req.id, 1_000)
       : json(req.id, { context: { slot: aSlot }, value: { blockhash: BH, lastValidBlockHeight: aLastValid } })),
     b: (req) => (req.method === 'getBlockHeight'
-      ? json(req.id, 1_200)
-      : json(req.id, { context: { slot: bSlot }, value: { blockhash: BH, lastValidBlockHeight: 1_350 } })),
+      ? json(req.id, 1_030)
+      : json(req.id, { context: { slot: bSlot }, value: { blockhash: BH, lastValidBlockHeight: 1_180 } })),
   });
+  const latestCalls = () => net.calls.filter((c) => c.method === 'getLatestBlockhash');
   const rpc = wrap(net, 100n);
   const first = await rpc.getLatestBlockhash('confirmed');
-  assert.deepEqual(first, { blockhash: BH, lastValidBlockHeight: 1_350n, contextSlot: 120n }, 'rpc a below the landed floor is skipped');
-  assert.equal(net.calls[0].params[0].minContextSlot, 100);
+  assert.deepEqual(first, { blockhash: BH, lastValidBlockHeight: 1_180n, contextSlot: 120n }, 'rpc a below the landed floor is skipped');
+  assert.deepEqual(net.calls.slice(0, 2).map((c) => c.method), ['getBlockHeight', 'getBlockHeight'], 'the height is read before the blockhash is judged');
+  assert.equal(latestCalls()[0].params[0].minContextSlot, 100);
   assert.equal(rpc.blockhashFloor(), 120n);
 
   aSlot = 125; // rpc a has caught up, so it answers first again
   net.calls.length = 0;
   assert.equal((await rpc.getLatestBlockhash('confirmed')).contextSlot, 125n);
-  assert.equal(net.calls[0].params[0].minContextSlot, 120, 'the floor is the newest blockhash context slot');
+  assert.equal(latestCalls()[0].params[0].minContextSlot, 120, 'the floor is the newest blockhash context slot');
 
-  await rpc.getBlockHeight('confirmed'); // rpc b reports height 1,200: rpc a's blockhash (last valid 1,150) is expired
+  // rpc b reports height 1,030 (plausible): rpc a's blockhash at last valid 1,020 is expired
   net.calls.length = 0;
   aSlot = 130;
   bSlot = 140;
-  assert.equal((await rpc.getLatestBlockhash('confirmed')).lastValidBlockHeight, 1_350n, 'an expired blockhash is skipped');
-  aLastValid = 1_210; // inside the 20-block signing margin above 1,200: skipped too
-  assert.equal((await rpc.getLatestBlockhash('confirmed')).lastValidBlockHeight, 1_350n);
+  aLastValid = 1_020;
+  assert.equal((await rpc.getLatestBlockhash('confirmed')).lastValidBlockHeight, 1_180n, 'an expired blockhash is skipped');
+  aLastValid = 1_045; // inside the 20-block signing margin above 1,030: skipped too
+  assert.equal((await rpc.getLatestBlockhash('confirmed')).lastValidBlockHeight, 1_180n);
 
+  // no primary reference at all: nothing another endpoint says is plausible
   const noSlot = scripted({ a: (req) => json(req.id, { value: { blockhash: BH, lastValidBlockHeight: 5 } }), b: (req) => json(req.id, { context: { slot: 3 }, value: { blockhash: 'bad', lastValidBlockHeight: 5 } }) });
-  await assert.rejects(wrap(noSlot).getLatestBlockhash(), (err) => err.code === 'SLOT_NOT_REACHED' && err.lagging.map((l) => l.reason).join() === 'NO_CONTEXT_SLOT,MALFORMED');
+  await assert.rejects(wrap(noSlot).getLatestBlockhash(), (err) => err.code === 'SLOT_NOT_REACHED' && err.lagging.map((l) => l.reason).join() === 'NO_CONTEXT_SLOT,IMPLAUSIBLE');
 });
 
 test('R6 wrapper: getBalance and pinned simulateTransaction fail over past an HTTP 200 answer below the slot; unpinned calls use the shared client', async () => {
   const net = scripted({
-    a: (req) => json(req.id, { context: { slot: 50 }, value: req.method === 'getBalance' ? 7 : { err: null, logs: [], unitsConsumed: 1 } }),
+    a: (req) => json(req.id, { context: { slot: 90 }, value: req.method === 'getBalance' ? 7 : { err: null, logs: [], unitsConsumed: 1 } }),
     b: (req) => json(req.id, { context: { slot: 101 }, value: req.method === 'getBalance' ? 9 : { err: null, logs: ['b'], unitsConsumed: 2 } }),
   });
   assert.deepEqual(await wrap(net).getBalance('P'), { lamports: 1n, contextSlot: null, base: true }, 'no landed floor yet: the shared client');

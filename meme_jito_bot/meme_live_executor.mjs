@@ -51,6 +51,12 @@
  *     confirmed / finalized status per signature wins), getBlockHeight (max across endpoints), getBalance (gated at the
  *     landed slot) and slot-pinned simulateTransaction (gated). The signing blockhash never trusts a height below the
  *     highest any endpoint reported (heightFlooredBlockhashSource). No endpoint answering = refused, as before.
+ *   W69 round 8: one trust rule over every multi-endpoint answer (createPrimaryAnchors): the first configured endpoint
+ *     (primary) is the reference; another endpoint's slot / height counts only up to the primary's newest value + 32 +
+ *     what the chain could produce since the primary last advanced, and a final or closing decision (LANDED / FAILED,
+ *     EXPIRED, a balance that moves a position) taken on its answer needs the primary or a second endpoint, or a primary
+ *     unable to decide for PRIMARY_STALL_MS. At most MAX_MEME_RPC_URLS endpoints; each must be mainnet. A blockhash not
+ *     fresh at start no longer refuses the reduce-only start of a ledger with open positions.
  * Exit triggers: the shadow book's `exit_fill` actions (half on take-profit, all otherwise), its `pendingExit`, and a
  * per-strategy maximum holding time so a live position never outlives its strategy when the feed goes quiet.
  *
@@ -90,6 +96,7 @@ import {
   DEFAULT_SOL_GAS_FLOOR_LAMPORTS,
   LIVE_EXECUTOR_BROADCAST_CAPABLE,
   LiveExecutionRefusal,
+  SOLANA_MAINNET_GENESIS_HASH,
   acquireSolSignerLock,
   createJitoBlockEngineClient,
   createLiveBundleExecutor,
@@ -108,7 +115,7 @@ import {
   writeDurableJson,
 } from "../sol_jito_bot/jito_bundle_broadcaster.mjs";
 import { createJupiterSwapClient, fetchLookupTables } from "../sol_jito_bot/sol_live_executor.mjs";
-import { createBlockhashLeaderCache } from "../sol_jito_bot/blockhash_leader_cache.mjs";
+import { BLOCKHASH_VALIDITY_BLOCKS, createBlockhashLeaderCache } from "../sol_jito_bot/blockhash_leader_cache.mjs";
 import { isBlockedProtocol } from "../sol_jito_bot/sol_rpc_safety.mjs";
 import { calibrateTip, fetchTipFloor, scrubSecrets } from "./meme_rpc_jito.mjs";
 
@@ -450,11 +457,11 @@ export function createLiveRiskLedger({ file, latchFile, nowFn = () => Date.now()
  * W69 round 5, a lagging endpoint's null no longer hides the transaction from the next one). It never sends; errors
  * never carry an endpoint. Kept here so the shared broadcaster's RPC allowlist is unchanged.
  */
-function createConfirmedTxReader({ rpcUrls, fetchImpl, timeoutMs = 4_000 }) {
+function createConfirmedTxReader({ rpcUrls, fetchImpl, timeoutMs = 4_000, anchors = null }) {
   let id = 0;
   return async (signature) => {
     let answered = false;
-    for (const url of rpcUrls) {
+    for (const [i, url] of rpcUrls.entries()) {
       try {
         const res = await fetchImpl(url, {
           method: "POST",
@@ -464,6 +471,8 @@ function createConfirmedTxReader({ rpcUrls, fetchImpl, timeoutMs = 4_000 }) {
         });
         const body = res.ok ? parseJsonExact(await res.text()) : null;
         if (body && body.error === undefined) {
+          // W69 round 8: a non-primary endpoint's landed slot is used only when plausible (createPrimaryAnchors)
+          if (body.result && anchors && !anchors.plausible("slot", exactSlot(body.result.slot), i)) continue;
           if (body.result) return body.result;
           answered = true; // null here: maybe a lagging endpoint, ask the next one
         }
@@ -478,12 +487,92 @@ function createConfirmedTxReader({ rpcUrls, fetchImpl, timeoutMs = 4_000 }) {
 
 /** An exact non-negative slot (number, decimal string or bigint) as a BigInt, or null. */
 export function exactSlot(value) {
-  if (typeof value === "bigint") return value >= 0n ? value : null;
+  const MAX = BigInt(Number.MAX_SAFE_INTEGER); // a slot is sent back as a JSON number (minContextSlot): never past this
+  if (typeof value === "bigint") return value >= 0n && value <= MAX ? value : null;
   if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
-  if (typeof value === "string" && /^\d{1,20}$/.test(value)) return BigInt(value);
+  if (typeof value === "string" && /^\d{1,16}$/.test(value) && BigInt(value) <= MAX) return BigInt(value);
   return null;
 }
 const maxSlot = (...slots) => slots.reduce((m, s) => (typeof s === "bigint" && (m === null || s > m) ? s : m), null);
+
+/** W69 round 8: the most MEME_JITO_RPC_URLS endpoints (each exit-deciding read may ask every one of them). */
+export const MAX_MEME_RPC_URLS = 4;
+/** Slots / blocks a non-primary endpoint may lead the primary's newest report by (~13 s of honest skew). */
+export const PLAUSIBLE_LEAD = 32n;
+/** The fastest the chain advances: one slot (and at most one block) per 400 ms. */
+export const CHAIN_MS_PER_SLOT = 400;
+/**
+ * How long a decision waits for the primary before a lone other endpoint may decide it. Longer than PLAUSIBLE_LEAD
+ * slots take (32 x ~400-450 ms), so an advancing primary always reaches, and so confirms or contradicts, any plausible
+ * claim first; only a primary that is down or frozen for this long yields.
+ */
+export const PRIMARY_STALL_MS = 20_000;
+const MAX_UNDECIDED_KEYS = 1_024;
+
+/**
+ * W69 round 8: the ONE trust rule for a multi-endpoint read. Rounds 5-7 took the max / merge of every endpoint's answer,
+ * assuming each is trustworthy; one wrong far-future height or slot then expired a live sell early (a double sell),
+ * closed a position that still held tokens, or wedged exits for the life of the process. The first configured endpoint
+ * (the primary) is the reference:
+ *   plausible: a slot or block height from any OTHER endpoint counts only up to
+ *     primary's newest value + PLAUSIBLE_LEAD + (ms since that value rose) / CHAIN_MS_PER_SLOT
+ *     i.e. it may lead by honest skew plus whatever the chain could have produced since the primary stopped advancing.
+ *     Anything above is dropped: never returned, latched (height seen, blockhash floor), persisted or used as a floor.
+ *     Before the primary has answered at all nothing from another endpoint is plausible.
+ *   corroborated: a decision that is final or closes (a signature LANDED / FAILED, an exit EXPIRED, a balance that moves a
+ *     position) taken on a non-primary answer also needs the primary's agreement or a second endpoint's. A primary at or
+ *     past the claimed slot that disagrees contradicts it (nothing is decided). A primary that cannot decide (down,
+ *     behind the claim, frozen) is waited for PRIMARY_STALL_MS, then the lone plausible answer decides: a dead or frozen
+ *     primary never blocks a risk reduction for longer than that.
+ * The primary itself is always trusted. With one endpoint nothing changes.
+ */
+export function createPrimaryAnchors({ nowFn = () => Date.now() } = {}) {
+  const anchors = { slot: null, height: null };
+  const undecided = new Map(); // decision key -> when the primary first could not decide it
+  const now = () => {
+    const n = Number(nowFn());
+    return Number.isFinite(n) ? n : 0;
+  };
+  const ceiling = (kind) => {
+    const a = anchors[kind];
+    if (!a) return null;
+    return a.value + PLAUSIBLE_LEAD + BigInt(Math.floor(Math.max(0, now() - a.sinceMs) / CHAIN_MS_PER_SLOT));
+  };
+  return {
+    /** The primary (endpoint 0) reported `value`: the anchor rises, never falls. */
+    observe(kind, value, endpoint = 0) {
+      const a = anchors[kind];
+      if (endpoint === 0 && typeof value === "bigint" && (!a || value > a.value)) anchors[kind] = { value, sinceMs: now() };
+    },
+    ceiling,
+    plausible(kind, value, endpoint) {
+      if (endpoint === 0) return true;
+      const c = ceiling(kind);
+      return typeof value === "bigint" && c !== null && value <= c;
+    },
+    /** The primary's newest `kind` value has not risen for PRIMARY_STALL_MS. */
+    primaryStalled(kind) {
+      const a = anchors[kind];
+      return Boolean(a) && now() - a.sinceMs >= PRIMARY_STALL_MS;
+    },
+    /** The primary could not decide `key` now: true once it has not been able to for PRIMARY_STALL_MS. */
+    waitedOut(key) {
+      if (!undecided.has(key)) {
+        if (undecided.size >= MAX_UNDECIDED_KEYS) undecided.delete(undecided.keys().next().value);
+        undecided.set(key, now());
+      }
+      return now() - undecided.get(key) >= PRIMARY_STALL_MS;
+    },
+    /** `key` was decided (or contradicted) by the primary: its wait starts over. */
+    settle(key) {
+      undecided.delete(key);
+    },
+    snapshot() {
+      const row = (kind) => (anchors[kind] ? { value: anchors[kind].value.toString(), sinceMs: anchors[kind].sinceMs, ceiling: ceiling(kind).toString() } : null);
+      return { slot: row("slot"), height: row("height") };
+    },
+  };
+}
 
 /**
  * W69 round 5: the slot-gated multi-RPC reader. `call(method, params, { minSlot, accept })` asks the configured endpoints
@@ -493,7 +582,7 @@ const maxSlot = (...slots) => slots.reduce((m, s) => (typeof s === "bigint" && (
  * answered. W69 round 6: `ask(i, method, params)` is the same single-endpoint request (result or a coded error) for the
  * merged reads (signature statuses, block height) that have no single qualifying answer. Read-only; never sends.
  */
-export function createSlotGatedReader({ rpcUrls, redactedUrls = null, fetchImpl, timeoutMs = 2_000 }) {
+export function createSlotGatedReader({ rpcUrls, redactedUrls = null, fetchImpl, timeoutMs = 2_000, anchors = createPrimaryAnchors() }) {
   const safe = rpcUrls.map((u, i) => redactedUrls?.[i] ?? redactUrlSafe(u));
   let id = 0;
   async function ask(i, method, params) {
@@ -511,12 +600,13 @@ export function createSlotGatedReader({ rpcUrls, redactedUrls = null, fetchImpl,
     const body = parseJsonExact(text);
     if (!body || body.jsonrpc !== "2.0" || String(body.id) !== String(reqId)) throw Object.assign(new Error("envelope"), { code: "MALFORMED" });
     if (body.error) throw Object.assign(new Error("rpc"), { code: `RPC_${exactSlot(Math.abs(Number(body.error.code))) ?? "ERROR"}` });
+    anchors.observe("slot", exactSlot(body.result?.context?.slot), i); // W69 round 8: the primary's slot is the reference
     return body.result;
   }
   const reasonOf = (err) => (typeof err?.code === "string" ? err.code.slice(0, 24) : "UNREACHABLE");
-  async function call(method, params, { minSlot = null, accept = null } = {}) {
+  async function call(method, params, { minSlot = null, accept = null, from = 0 } = {}) {
     const lagging = [];
-    for (let i = 0; i < rpcUrls.length; i++) {
+    for (let i = from; i < rpcUrls.length; i++) {
       let result;
       try {
         result = await ask(i, method, params);
@@ -529,11 +619,15 @@ export function createSlotGatedReader({ rpcUrls, redactedUrls = null, fetchImpl,
         lagging.push({ endpoint: safe[i], slot: null, reason: "NO_CONTEXT_SLOT" });
         continue;
       }
+      if (!anchors.plausible("slot", contextSlot, i)) {
+        lagging.push({ endpoint: safe[i], slot: contextSlot.toString(), reason: "IMPLAUSIBLE" });
+        continue;
+      }
       if (minSlot !== null && contextSlot < minSlot) {
         lagging.push({ endpoint: safe[i], slot: contextSlot.toString(), reason: "BEHIND" });
         continue;
       }
-      if (typeof accept === "function" && !accept(result)) {
+      if (typeof accept === "function" && !accept(result, i)) {
         lagging.push({ endpoint: safe[i], slot: contextSlot.toString(), reason: "MALFORMED" });
         continue;
       }
@@ -544,7 +638,7 @@ export function createSlotGatedReader({ rpcUrls, redactedUrls = null, fetchImpl,
       lagging,
     });
   }
-  return { call, ask, reasonOf, size: rpcUrls.length, redactedUrls: safe };
+  return { call, ask, reasonOf, anchors, size: rpcUrls.length, redactedUrls: safe };
 }
 
 const CONFIRMED_STATUSES = new Set(["confirmed", "finalized"]);
@@ -556,33 +650,74 @@ const CONFIRMED_STATUSES = new Set(["confirmed", "finalized"]);
  *   getLatestBlockhash: gated, endpoints in order, minContextSlot = max(newest landed slot, newest blockhash context
  *     slot) once one exists; an error, a missing context slot, an answer below the floor or a malformed value moves on.
  *     The floor only rises, so the blockhash cache never sees a regression it would drop. An answer whose blockhash has
- *     fewer than DEFAULT_MIN_BLOCK_HEIGHT_MARGIN blocks left above the highest block height any endpoint has reported is
- *     skipped too: a stalled endpoint keeps answering its old blockhash at its old slot, which no exit could use.
- *   getSignatureStatuses: endpoints in order, merged per signature: the first `confirmed` / `finalized` status wins; a
- *     null or `processed` answer never hides a confirmation from a later endpoint. Stops once every signature is
- *     confirmed; only the unresolved signatures are asked again. No endpoint answering = the call fails (as today).
- *   getBlockHeight: every endpoint at once, the MAX valid height (a stalled endpoint cannot hide a blockhash expiry, and
- *     a higher height only shortens the blockhash margin); endpoints that fail are skipped; none = the call fails.
+ *     fewer than DEFAULT_MIN_BLOCK_HEIGHT_MARGIN blocks left above the highest PLAUSIBLE block height any endpoint has
+ *     reported is skipped too: a stalled endpoint keeps answering its old blockhash at its old slot, which no exit could
+ *     use. W69 round 8: the height is resolved BEFORE the blockhash is judged (one single-flight read shared with the
+ *     cache's concurrent getBlockHeight), and a non-primary answer needs a plausible context slot and last valid height.
+ *   getSignatureStatuses: the primary first, then (only for what it left unconfirmed) every other endpoint at once. A
+ *     `confirmed` / `finalized` status from another endpoint is taken only at a plausible slot and when corroborated: the
+ *     primary already knows the signature, the primary's answer is from before that slot, a second endpoint confirms it
+ *     too, or the primary has stalled. Otherwise a lagging primary's null never hides a confirmation; a primary at or
+ *     past the slot that has never seen the signature contradicts it, and nothing is final. None answering = refused.
+ *   getBlockHeight: every endpoint at once. heightSeen (the signing margin) latches the highest PLAUSIBLE height; the
+ *     value returned (the cache's height, and the finalized height an expiry is judged on) is the CORROBORATED one: the
+ *     primary's, the second highest plausible answer, or (primary stalled) the highest plausible. None = refused.
  *   getBalance: gated at the newest landed slot once one exists (the wallet check of every exit reads it).
  *   simulateTransaction: with opts.minContextSlot, gated at that slot (an HTTP 200 answer below it moves on).
+ * Trust rule (plausible / corroborated): createPrimaryAnchors.
  */
 export function createExitSafeRpc({ baseRpc, gated, slowGated = gated, landedFloor = () => null }) {
+  const anchors = gated.anchors;
   let blockhashFloor = null;
-  let heightSeen = null; // the highest block height any endpoint has reported (any commitment)
+  let heightSeen = null; // the highest PLAUSIBLE block height any endpoint has reported (any commitment)
   const raise = (slot) => {
     if (typeof slot === "bigint" && (blockhashFloor === null || slot > blockhashFloor)) blockhashFloor = slot;
   };
-  const validBlockhash = (r) => {
+  const validBlockhash = (r, endpoint) => {
     const v = r?.value;
     const lastValid = exactSlot(v?.lastValidBlockHeight);
     if (!v || typeof v.blockhash !== "string" || !isValidPubkey(v.blockhash) || lastValid === null) return false;
+    // a non-primary blockhash can be at most one validity window past the plausible height (else it would never expire)
+    if (endpoint !== 0 && !anchors.plausible("height", lastValid > BLOCKHASH_VALIDITY_BLOCKS ? lastValid - BLOCKHASH_VALIDITY_BLOCKS : 0n, endpoint)) return false;
     return heightSeen === null || lastValid >= heightSeen + DEFAULT_MIN_BLOCK_HEIGHT_MARGIN;
+  };
+  async function readHeight(commitment) {
+    const answers = await Promise.allSettled(Array.from({ length: gated.size }, (_x, e) => gated.ask(e, "getBlockHeight", [{ commitment }])));
+    const heights = answers.map((a) => (a.status === "fulfilled" ? exactSlot(a.value) : null));
+    anchors.observe("height", heights[0], 0); // before the others are judged against it
+    const plausible = [];
+    const failures = [];
+    heights.forEach((h, e) => {
+      if (h === null) failures.push(`${gated.redactedUrls[e]}: ${answers[e].status === "fulfilled" ? "MALFORMED" : gated.reasonOf(answers[e].reason)}`);
+      else if (!anchors.plausible("height", h, e)) failures.push(`${gated.redactedUrls[e]}: IMPLAUSIBLE`);
+      else plausible.push(h);
+    });
+    plausible.sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
+    if (plausible.length && (heightSeen === null || plausible[0] > heightSeen)) heightSeen = plausible[0];
+    const corroborated = maxSlot(heights[0], plausible[1] ?? null, anchors.primaryStalled("height") ? plausible[0] ?? null : null);
+    if (corroborated === null) throw new Error(`All ${gated.size} meme RPC endpoint(s) failed for getBlockHeight (no corroborated height): ${failures.join(" | ")}`.slice(0, 600));
+    return corroborated;
+  }
+  const heightInFlight = new Map(); // commitment -> the one height read in flight (the blockhash refresh and the cache share it)
+  const heightOnce = (commitment) => {
+    if (!heightInFlight.has(commitment)) {
+      const p = readHeight(commitment).finally(() => heightInFlight.delete(commitment));
+      heightInFlight.set(commitment, p);
+    }
+    return heightInFlight.get(commitment);
   };
   return {
     ...baseRpc,
     blockhashFloor: () => blockhashFloor,
     heightSeen: () => heightSeen,
+    anchors,
     async getLatestBlockhash(commitment = "confirmed") {
+      const height = heightOnce(commitment);
+      try {
+        await height; // W69 round 8: judge the blockhash against the current height, never against none
+      } catch {
+        // no height this time: judged against the last plausible one (the cache keeps refusing an expired pair)
+      }
       const floor = maxSlot(landedFloor(), blockhashFloor);
       const params = [{ commitment, ...(floor !== null ? { minContextSlot: Number(floor) } : {}) }];
       const { result, contextSlot } = await gated.call("getLatestBlockhash", params, { minSlot: floor, accept: validBlockhash });
@@ -592,43 +727,67 @@ export function createExitSafeRpc({ baseRpc, gated, slowGated = gated, landedFlo
     async getSignatureStatuses(signatures, { searchTransactionHistory = true } = {}) {
       if (!Array.isArray(signatures) || signatures.length > 256) throw new RangeError("getSignatureStatuses takes at most 256 signatures");
       const sigs = signatures.map(String);
+      if (!sigs.length) return { context: {}, value: [] };
       const merged = sigs.map(() => null);
-      let context = null;
-      let open = sigs.map((_s, i) => i);
       const failures = [];
-      for (let e = 0; e < gated.size && open.length; e++) {
-        let result;
+      const askStatuses = async (e, idx) => {
         try {
-          result = await gated.ask(e, "getSignatureStatuses", [open.map((i) => sigs[i]), { searchTransactionHistory }]);
-          if (!Array.isArray(result?.value) || result.value.length !== open.length) throw Object.assign(new Error("shape"), { code: "MALFORMED" });
+          const result = await gated.ask(e, "getSignatureStatuses", [idx.map((i) => sigs[i]), { searchTransactionHistory }]);
+          if (!Array.isArray(result?.value) || result.value.length !== idx.length) throw Object.assign(new Error("shape"), { code: "MALFORMED" });
+          return result;
         } catch (err) {
           failures.push(`${gated.redactedUrls[e]}: ${gated.reasonOf(err)}`);
-          continue;
+          return null;
         }
-        context ??= result.context && typeof result.context === "object" ? result.context : {};
+      };
+      const all = sigs.map((_s, i) => i);
+      const primary = await askStatuses(0, all);
+      const primaryKnows = sigs.map(() => false);
+      const primarySlot = primary ? exactSlot(primary.context?.slot) : null;
+      let context = primary ? (primary.context && typeof primary.context === "object" ? primary.context : {}) : null;
+      primary?.value.forEach((st, i) => {
+        if (!st || typeof st !== "object") return;
+        merged[i] = st;
+        primaryKnows[i] = true;
+      });
+      all.forEach((i) => {
+        if (CONFIRMED_STATUSES.has(merged[i]?.confirmationStatus)) anchors.settle(`sig:${sigs[i]}`);
+      });
+      const open = all.filter((i) => !CONFIRMED_STATUSES.has(merged[i]?.confirmationStatus));
+      if (open.length && gated.size > 1) {
+        // A-R7-4: the other endpoints at once (one timeout, not one per endpoint)
+        const others = await Promise.all(Array.from({ length: gated.size - 1 }, (_x, k) => askStatuses(k + 1, open)));
         open.forEach((i, k) => {
-          const st = result.value[k];
-          if (!st || typeof st !== "object") return;
-          if (CONFIRMED_STATUSES.has(st.confirmationStatus) || merged[i] === null) merged[i] = st;
+          const claims = [];
+          others.forEach((r, j) => {
+            const e = j + 1;
+            const st = r?.value[k];
+            if (!st || typeof st !== "object") return;
+            if (!CONFIRMED_STATUSES.has(st.confirmationStatus)) {
+              if (merged[i] === null) merged[i] = st;
+              return;
+            }
+            const slot = exactSlot(st.slot);
+            if (slot === null || !anchors.plausible("slot", slot, e) || !anchors.plausible("slot", exactSlot(r.context?.slot) ?? slot, e)) return;
+            claims.push({ st, slot });
+          });
+          if (!claims.length) return;
+          const key = `sig:${sigs[i]}`;
+          if (claims.length >= 2 || primaryKnows[i]) {
+            anchors.settle(key);
+            merged[i] = claims[0].st; // a second endpoint, or the primary itself, has seen it
+          } else if (primary && primarySlot !== null && primarySlot >= claims[0].slot) {
+            anchors.settle(key); // the primary is at or past that slot and has never seen it: contradicted
+          } else if (anchors.waitedOut(key)) {
+            merged[i] = claims[0].st; // the primary could not decide it (down / behind) for PRIMARY_STALL_MS
+          }
         });
-        open = open.filter((i) => !CONFIRMED_STATUSES.has(merged[i]?.confirmationStatus));
+        context ??= others.find(Boolean)?.context ?? (others.some(Boolean) ? {} : null);
       }
       if (context === null) throw new Error(`All ${gated.size} meme RPC endpoint(s) failed for getSignatureStatuses: ${failures.join(" | ")}`.slice(0, 600));
       return { context, value: merged };
     },
-    async getBlockHeight(commitment = "confirmed") {
-      const answers = await Promise.allSettled(Array.from({ length: gated.size }, (_x, e) => gated.ask(e, "getBlockHeight", [{ commitment }])));
-      let best = null;
-      const failures = [];
-      answers.forEach((a, e) => {
-        const h = a.status === "fulfilled" ? exactSlot(a.value) : null;
-        if (h === null) failures.push(`${gated.redactedUrls[e]}: ${a.status === "fulfilled" ? "MALFORMED" : gated.reasonOf(a.reason)}`);
-        else if (best === null || h > best) best = h;
-      });
-      if (best === null) throw new Error(`All ${gated.size} meme RPC endpoint(s) failed for getBlockHeight: ${failures.join(" | ")}`.slice(0, 600));
-      if (heightSeen === null || best > heightSeen) heightSeen = best;
-      return best;
-    },
+    getBlockHeight: (commitment = "confirmed") => heightOnce(commitment),
     async getBalance(pubkey, commitment = "confirmed") {
       const floor = landedFloor();
       if (floor === null) return baseRpc.getBalance(pubkey, commitment);
@@ -648,22 +807,26 @@ export function createExitSafeRpc({ baseRpc, gated, slowGated = gated, landedFlo
 /**
  * W69 round 6: the blockhash source the executor signs from. The shared cache's block height only moves when its own
  * refresh runs, so for up to its max age it can vouch for a pair a healthy endpoint has already shown expired. Here the
- * current height is never below `heightSeen()` (the highest any endpoint reported): that only shortens the margin, and a
- * pair at or past its last valid height reads BLOCKHASH_EXPIRED, which makes the executor refresh before it signs.
+ * current height is never below `heightSeen()` (the highest plausible height any endpoint reported): that only shortens
+ * the margin, and a pair at or past its last valid height reads BLOCKHASH_EXPIRED, which makes the executor refresh
+ * before it signs. W69 round 8 (A-R7-1b): so does a pair with fewer than `margin` blocks left (the executor's own
+ * signing margin): read ok, the executor would refuse BLOCKHASH_EXPIRY_MARGIN without refreshing, for up to the cache's
+ * max age, while another endpoint already serves a fresher blockhash.
  */
-export function heightFlooredBlockhashSource(source, heightSeen) {
+export function heightFlooredBlockhashSource(source, heightSeen, { margin = DEFAULT_MIN_BLOCK_HEIGHT_MARGIN } = {}) {
   return {
     refreshBlockhash: (...args) => source.refreshBlockhash(...args),
     getBlockhash(opts) {
       const bh = source.getBlockhash(opts);
+      if (!bh?.ok) return bh;
       const seen = heightSeen();
-      if (!bh?.ok || seen === null) return bh;
-      const current = exactSlot(bh.currentBlockHeight);
+      const cached = exactSlot(bh.currentBlockHeight);
       const lastValid = exactSlot(bh.lastValidBlockHeight);
-      if (current === null || lastValid === null) return { ok: false, reason: "BLOCKHASH_MALFORMED", ageMs: bh.ageMs };
-      if (seen <= current) return bh;
-      if (seen > lastValid) return { ok: false, reason: "BLOCKHASH_EXPIRED", ageMs: bh.ageMs };
-      return { ...bh, currentBlockHeight: seen };
+      if (cached === null || lastValid === null) return { ok: false, reason: "BLOCKHASH_MALFORMED", ageMs: bh.ageMs };
+      const current = seen !== null && seen > cached ? seen : cached;
+      if (current > lastValid) return { ok: false, reason: "BLOCKHASH_EXPIRED", ageMs: bh.ageMs };
+      if (lastValid - current < BigInt(margin)) return { ok: false, reason: "BLOCKHASH_EXPIRY_MARGIN", ageMs: bh.ageMs };
+      return current === cached ? bh : { ...bh, currentBlockHeight: current };
     },
   };
 }
@@ -727,7 +890,9 @@ export function memeExitGuard({ payer, tokenAta, mint }) {
 // -----------------------------------------------------------------------------
 
 function memeRpcUrls(env) {
-  return parseHttpsEndpoints(env.MEME_JITO_RPC_URLS ?? "", "Solana RPC");
+  const urls = parseHttpsEndpoints(env.MEME_JITO_RPC_URLS ?? "", "Solana RPC");
+  if (urls.length > MAX_MEME_RPC_URLS) throw new Error(`at most ${MAX_MEME_RPC_URLS} Solana RPC endpoints (got ${urls.length})`);
+  return urls;
 }
 
 function memeBlockEngineUrls(env) {
@@ -942,7 +1107,9 @@ export async function createMemeLiveRuntime({
     // newest landed slot this process knows for any of its transactions: the executor's pre-state reads (the guard's
     // token and lamport balances) are refused below it and fail over to the next endpoint instead of trusting a
     // lagging one (the shared client stays on whichever endpoint last answered).
-    const gated = createSlotGatedReader({ rpcUrls, redactedUrls: baseRpc.redactedUrls, fetchImpl, timeoutMs: 2_000 });
+    // W69 round 8: one primary anchor shared by every multi-endpoint reader (createPrimaryAnchors: the trust rule)
+    const anchors = createPrimaryAnchors({ nowFn });
+    const gated = createSlotGatedReader({ rpcUrls, redactedUrls: baseRpc.redactedUrls, fetchImpl, timeoutMs: 2_000, anchors });
     let slotFloor = null;
     const raiseFloor = (slot) => {
       if (typeof slot === "bigint" && (slotFloor === null || slot > slotFloor)) slotFloor = slot;
@@ -952,7 +1119,7 @@ export async function createMemeLiveRuntime({
     const exitSafe = createExitSafeRpc({
       baseRpc,
       gated,
-      slowGated: createSlotGatedReader({ rpcUrls, redactedUrls: baseRpc.redactedUrls, fetchImpl, timeoutMs: 4_000 }),
+      slowGated: createSlotGatedReader({ rpcUrls, redactedUrls: baseRpc.redactedUrls, fetchImpl, timeoutMs: 4_000, anchors }),
       landedFloor: () => slotFloor,
     });
     const rpc = {
@@ -976,10 +1143,24 @@ export async function createMemeLiveRuntime({
     const recoveredAtStart = recoverFromJournal(); // before the preflight: the start rule below reads the recovered ledger
     const signingBlockhash = heightFlooredBlockhashSource(cache, exitSafe.heightSeen);
     const pre = await runArmedNetworkPreflight({ rpc, blockEngine, gas, blockhashSource: signingBlockhash, haltPaths: halts, requireMainnetGenesis });
-    // REDUCE-ONLY START: with open or pending positions in the durable ledger, a start refused ONLY for a halt and / or
-    // the gas floor still comes up, latched reduce-only for the life of the process, so the positions can be exited.
-    // Every other refusal stands, and so does a halted or under-funded start with a flat ledger.
-    const exitable = (problem) => problem.startsWith("HALTED (") || problem.startsWith("GAS_BELOW_FLOOR: ");
+    if (requireMainnetGenesis && rpcUrls.length > 1) {
+      // W69 round 8: every configured endpoint, not only the one the shared client reached, must be mainnet; one that
+      // cannot be read now is not a refusal (its answers are still bounded by the trust rule), a wrong one is.
+      const genesis = await Promise.allSettled(rpcUrls.map((_u, i) => gated.ask(i, "getGenesisHash", [])));
+      genesis.forEach((g, i) => {
+        if (g.status === "fulfilled" && g.value !== SOLANA_MAINNET_GENESIS_HASH) {
+          pre.ok = false;
+          pre.problems.push(`GENESIS_NOT_MAINNET: Solana RPC endpoint ${i + 1} (${gated.redactedUrls[i]}) is not mainnet-beta`);
+        }
+      });
+    }
+    // REDUCE-ONLY START: with open or pending positions in the durable ledger, a start refused ONLY for a halt, the gas
+    // floor and / or (W69 round 8, A-R7-1) a blockhash not fresh right now still comes up, latched reduce-only for the
+    // life of the process, so the positions can be exited: the executor refreshes the blockhash (failing over across the
+    // endpoints) before every exit and never signs without a fresh one. Every other refusal stands, and so does a
+    // halted, under-funded or blockhash-less start with a flat ledger.
+    const exitable = (problem) => problem.startsWith("HALTED (") || problem.startsWith("GAS_BELOW_FLOOR: ")
+      || problem.startsWith("BLOCKHASH_NOT_FRESH (") || problem === "BLOCKHASH_EXPIRY_MARGIN";
     const reduceOnlyStart = !pre.ok && pre.problems.every(exitable) && ledger.open().length > 0;
     if (!pre.ok && !reduceOnlyStart) throw refusal(pre.problems);
     const executor = createLiveBundleExecutor({
@@ -1020,7 +1201,7 @@ export async function createMemeLiveRuntime({
     /** Everything the entry guard lets one buy spend: reserved alike for a new buy and for each buy whose delta is unread. */
     const entryReserve = (budget, tip) => budget + tip + txFeeLamports + ENTRY_RENT_ALLOWANCE_LAMPORTS;
     const risk = createLiveRiskLedger({ file: path.join(stateDir, LIVE_RISK_LEDGER_FILE), latchFile: path.join(stateDir, LIVE_LOSS_LATCH_FILE), nowFn });
-    const readTx = createConfirmedTxReader({ rpcUrls, fetchImpl, timeoutMs: 2_000 });
+    const readTx = createConfirmedTxReader({ rpcUrls, fetchImpl, timeoutMs: 2_000, anchors });
     const deltaRetryAt = new Map();
     const offPaths = entriesOffPaths ?? [path.join(stateDir, ENTRIES_OFF_FILE)];
     const entriesOff = () => cfg.entriesOffEnv || offPaths.some(present);
@@ -1176,25 +1357,47 @@ export async function createMemeLiveRuntime({
      * getMultipleAccounts answered at or past `minSlot` by the first endpoint that can (configured order; minContextSlot
      * passed, context.slot required). { ok: true, contextSlot, held: [bigint | null] } or, when no endpoint reached
      * `minSlot` this tick, { ok: false, minSlot, lagging }: unknown, so nothing moves and nothing is signed.
+     * W69 round 8 (A-R7-3): every one of these reads can move or close a position, so an answer from a non-primary
+     * endpoint is used only when corroborated (createPrimaryAnchors): a later endpoint answers the same balances at or
+     * past `minSlot`, or the primary has stalled. Else it is unknown (UNCORROBORATED in the lagging list).
      */
     async function readHeldBalances(positions, { minSlot, commitment = "confirmed" }) {
       if (typeof minSlot !== "bigint") return { ok: false, minSlot: null, lagging: [] };
+      const params = [positions.map((p) => p.tokenAta), { encoding: "base64", commitment, minContextSlot: Number(minSlot) }];
+      const heldOf = (answer) => {
+        const values = answer.result?.value;
+        if (!Array.isArray(values) || values.length !== positions.length) return null;
+        return positions.map((p, i) => {
+          try {
+            return tokenAmountOf(decodeAccountSnapshot(values[i], `held[${i}]`), { mint: p.mint, owner: signer.publicKey });
+          } catch {
+            return null;
+          }
+        });
+      };
       let answer;
       try {
-        answer = await gated.call("getMultipleAccounts", [positions.map((p) => p.tokenAta), { encoding: "base64", commitment, minContextSlot: Number(minSlot) }], { minSlot });
+        answer = await gated.call("getMultipleAccounts", params, { minSlot });
       } catch (err) {
         return { ok: false, minSlot, lagging: Array.isArray(err?.lagging) ? err.lagging : [] };
       }
-      const values = answer.result?.value;
-      if (!Array.isArray(values) || values.length !== positions.length) return { ok: false, minSlot, lagging: [] };
-      const held = positions.map((p, i) => {
-        try {
-          return tokenAmountOf(decodeAccountSnapshot(values[i], `held[${i}]`), { mint: p.mint, owner: signer.publicKey });
-        } catch {
-          return null;
-        }
-      });
-      return { ok: true, contextSlot: answer.contextSlot, held };
+      const held = heldOf(answer);
+      if (held === null) return { ok: false, minSlot, lagging: [] };
+      // one wait per slot: a primary still answering reads at an older slot never restarts the wait for a newer one
+      const waitKey = `balance:${minSlot}`;
+      if (answer.endpoint === 0) {
+        anchors.settle(waitKey);
+        return { ok: true, contextSlot: answer.contextSlot, held };
+      }
+      let second = null;
+      try {
+        second = heldOf(await gated.call("getMultipleAccounts", params, { minSlot, from: answer.endpoint + 1 }));
+      } catch {
+        // no other endpoint at the slot
+      }
+      if (second !== null && second.every((h, i) => h === held[i])) return { ok: true, contextSlot: answer.contextSlot, held };
+      if (second === null && anchors.waitedOut(waitKey)) return { ok: true, contextSlot: answer.contextSlot, held };
+      return { ok: false, minSlot, lagging: [{ endpoint: gated.redactedUrls[answer.endpoint], slot: answer.contextSlot.toString(), reason: "UNCORROBORATED" }] };
     }
     /** The one held-balance reader (every path: PENDING moves, the pre-sign exit read, the phantom reconcile). */
     async function readHeldBalance(position, { minSlot, commitment = "confirmed" }) {
@@ -1868,6 +2071,8 @@ export async function createMemeLiveRuntime({
             slotWaits: [...state.slotWaits.values()].map((w) => ({ ...w, laggingEndpoints: w.laggingEndpoints.map((l) => ({ ...l })) })),
             exitWaitingForSlot: [...state.slotWaits.values()].filter((w) => w.status === "EXIT_WAITING_FOR_SLOT").map((w) => w.positionId),
             slotFloor: slotFloor === null ? null : slotFloor.toString(),
+            // W69 round 8: the primary's newest slot / height and the ceiling another endpoint's answer must stay under
+            rpcTrust: anchors.snapshot(),
             lastRefusals: ex.lastRefusals,
           },
         };
