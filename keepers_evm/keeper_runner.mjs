@@ -96,6 +96,15 @@ import {
   resetNativeKeeperKernels,
   solveKeeperPgaNashTipWei,
 } from "./native_fleet_kernels.mjs";
+import {
+  DEFAULT_MAX_TX_COST_CAP_WEI as CASCADE_MAX_TX_COST_CAP_WEI,
+  SCHEMA as CASCADE_PLANNER_SCHEMA,
+  computeKeeperPriorityBid,
+  packCascadeBatch,
+  planCompoundV3AtomicAbsorbBuy,
+  planSkyDutchAuctionSnipe,
+  sizeEvmFlashloanLiquidation,
+} from "./flashloan_cascade_planner.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -776,6 +785,7 @@ export async function runKeeperCycle({
   fsImpl = fs,
   live = null,
   soakMetrics = KEEPER_SOAK_METRICS,
+  cascade = null,
 } = {}) {
   const startedMs = now();
   const soakStartNs = process.hrtime.bigint();
@@ -805,6 +815,7 @@ export async function runKeeperCycle({
   let pgaAdvisorySummary = null;
   let ethUsdOracleSummary = null;
   let o1Latency = null;
+  let cascadeOverdrive = null;
 
   if (!breakerStatus.ok) {
     events.push({
@@ -1088,10 +1099,25 @@ export async function runKeeperCycle({
       }
     }
 
+    // W68: optional overdrive cascade (Aave V3 / Compound V3 / Sky Clipper) sized, packed and bid per cycle. Planning
+    // never throws into the cycle: a bad source or candidate is reported and vetoed (fail closed).
+    if (cascade) {
+      try {
+        const src = typeof cascade === "function" ? await cascade({ nowMs: startedMs }) : cascade;
+        if (src) {
+          cascadeOverdrive = planKeeperCascadeOverdrive({ ...src, settings: src.settings ?? config.cascade ?? undefined });
+        }
+      } catch (err) {
+        cascadeOverdrive = { schema: CASCADE_OVERDRIVE_SCHEMA, error: errText(err, 200), entries: [], signerPlans: [] };
+        events.push({ ts: new Date(now()).toISOString(), level: "error", event: "cascade_overdrive_error", error: errText(err, 180) });
+      }
+    }
+
     // Armed only: the live session re-simulates, caps, signs, journals and privately submits the best plan.
     if (live) {
       try {
-        liveExecution = await live.execute({ keepers, ethPriceUsdWad: liveEthPriceUsdWad });
+        const cascadePlans = cascadeOverdrive?.liveForwarding === true ? cascadeOverdrive.signerPlans : [];
+        liveExecution = await live.execute({ keepers, ethPriceUsdWad: liveEthPriceUsdWad, ...(cascadePlans.length ? { cascadePlans } : {}) });
       } catch (err) {
         liveExecution = { error: errText(err, 200), planned: 0, broadcast: 0, results: [] };
         events.push({ ts: new Date(now()).toISOString(), level: "error", event: "live_execution_error", error: errText(err, 180) });
@@ -1157,6 +1183,7 @@ export async function runKeeperCycle({
     ...(acceleratorTelemetry ? { accelerator: acceleratorTelemetry } : {}),
     ...(o1Latency ? { o1MeasuredLatency: o1Latency } : {}),
     nativeFleetKernels: nativeKeeperKernelsStatus(),
+    ...(cascadeOverdrive ? { cascadeOverdrive: summarizeCascadeOverdrive(cascadeOverdrive) } : {}),
     ...(live ? { liveExecution, ...live.statusFields() } : {}),
     soakMetrics: soakMetrics.snapshot(),
   });
@@ -1823,6 +1850,245 @@ export function createEvmKeeperAccelerator({
 }
 
 // -----------------------------------------------------------------------------
+// W68: overdrive cascade wiring (PR #702 flashloan_cascade_planner + SPEED-8 armed native kernels)
+// -----------------------------------------------------------------------------
+
+export const CASCADE_OVERDRIVE_SCHEMA = "apex.keepers_evm.cascade_overdrive.v1";
+export const CASCADE_SOURCES = Object.freeze(["aaveV3", "compoundV3", "skyClipper"]);
+const MAX_CASCADE_CANDIDATES_PER_SOURCE = 64;
+
+function boundedIntEnv(env, key, dflt, { min, max }) {
+  const raw = String(env?.[key] ?? "").trim();
+  if (raw === "") return dflt;
+  if (!/^\d{1,12}$/.test(raw)) throw new RangeError(`${key} must be an integer in [${min}, ${max}]`);
+  const v = Number(raw);
+  if (v < min || v > max) throw new RangeError(`${key} must be an integer in [${min}, ${max}]`);
+  return v;
+}
+
+function strictFlagEnv(env, key) {
+  const raw = env?.[key];
+  if (raw === undefined || raw === null || raw === "" || raw === "0") return false;
+  if (raw === "1") return true;
+  throw new RangeError(`${key} must be "0" or "1"`);
+}
+
+/**
+ * Cascade settings (all exact BigInt). KEEPER_CASCADE_LIVE_PLANS=1 is an extra opt-in that lets sized + bid cascade
+ * plans reach the armed signer; it arms nothing by itself (KEEPER_LIVE_ARMED + the live preflight still decide).
+ */
+export function keeperCascadeSettings(env = {}) {
+  const maxTxCostCapWei = parseDecimalToBigInt(String(env.KEEPER_CASCADE_MAX_TX_COST_ETH || "0.05"), 18);
+  if (maxTxCostCapWei <= 0n || maxTxCostCapWei > CASCADE_MAX_TX_COST_CAP_WEI) {
+    throw new RangeError("KEEPER_CASCADE_MAX_TX_COST_ETH must be in (0, 0.05]");
+  }
+  const minNetProfitWei = parseDecimalToBigInt(String(env.KEEPER_CASCADE_MIN_NET_PROFIT_ETH || "0.001"), 18);
+  if (minNetProfitWei <= 0n) throw new RangeError("KEEPER_CASCADE_MIN_NET_PROFIT_ETH must be > 0");
+  return {
+    bidShareBps: BigInt(boundedIntEnv(env, "KEEPER_CASCADE_BID_SHARE_BPS", 5_000, { min: 0, max: 9_500 })),
+    maxBatchCount: BigInt(boundedIntEnv(env, "KEEPER_CASCADE_MAX_BATCH_COUNT", 4, { min: 1, max: 256 })),
+    maxBatchGas: BigInt(boundedIntEnv(env, "KEEPER_CASCADE_MAX_BATCH_GAS", 12_000_000, { min: 21_000, max: 60_000_000 })),
+    minNetProfitWei,
+    maxTxCostCapWei,
+    liveForwarding: strictFlagEnv(env, "KEEPER_CASCADE_LIVE_PLANS"),
+  };
+}
+
+const lcStr = (v) => String(v ?? "").toLowerCase();
+
+/** A cascade candidate's prebuilt signer plan: only a well-formed EOA call or a bound V3 call is ever forwarded. */
+function cascadeLivePlanProblem(lp) {
+  if (lp === undefined || lp === null) return "NO_LIVE_PLAN";
+  if (typeof lp !== "object" || Array.isArray(lp)) return "LIVE_PLAN_INVALID";
+  if (!Number.isSafeInteger(lp.chainId) || lp.chainId <= 0) return "LIVE_PLAN_BAD_CHAIN";
+  if (lp.kind === "EOA") {
+    if (!isValidAddress(lp.to) || lcStr(lp.to) === ZERO_ADDRESS) return "LIVE_PLAN_BAD_TARGET";
+    if (typeof lp.data !== "string" || !/^0x(?:[0-9a-fA-F]{2}){4,}$/.test(lp.data)) return "LIVE_PLAN_BAD_CALLDATA";
+    return null;
+  }
+  if (lp.kind === "V3") return lp.binding && typeof lp.binding === "object" ? null : "LIVE_PLAN_NO_BINDING";
+  return "LIVE_PLAN_BAD_KIND";
+}
+
+function sizeCascadeCandidate(source, c) {
+  if (source === "aaveV3") {
+    const r = sizeEvmFlashloanLiquidation(c.input);
+    if (!r.profitable) return { ok: false, reason: r.reason || "NOT_PROFITABLE" };
+    return { ok: true, netProfitWei: r.plan.netProfitWei, gasUnits: r.plan.gasUnits, sized: r.plan, kind: r.kind };
+  }
+  if (source === "compoundV3") {
+    const r = planCompoundV3AtomicAbsorbBuy(c.input);
+    if (!r.profitable) return { ok: false, reason: r.reason || "NOT_PROFITABLE" };
+    return {
+      ok: true, netProfitWei: r.plan.netProfitWei, gasUnits: r.plan.gasUnits, sized: r.plan, kind: r.kind,
+      defaultConflictKey: `compoundV3:${lcStr(c.input?.comet?.address)}`,
+    };
+  }
+  const r = planSkyDutchAuctionSnipe(c.input);
+  if (!r.ready) return { ok: false, reason: r.reason || "NOT_READY" };
+  if (!r.readyNow) return { ok: false, reason: "NOT_READY_NOW", waitBlocks: r.waitBlocks ?? null };
+  if (typeof r.plan?.expectedNetProfitWei !== "bigint") return { ok: false, reason: "NO_WEI_CONVERSION" };
+  if (typeof c.gasUnits !== "bigint" || c.gasUnits <= 0n) return { ok: false, reason: "GAS_UNITS_REQUIRED" };
+  return {
+    ok: true, netProfitWei: r.plan.expectedNetProfitWei, gasUnits: c.gasUnits, sized: r.plan, kind: r.kind,
+    defaultConflictKey: `skyClipper:${lcStr(c.clipper)}:${String(r.auctionId)}`,
+  };
+}
+
+/**
+ * W68: size every supplied cascade candidate (Aave V3 flashloan liquidation, Compound V3 absorb + buyCollateral, Sky
+ * Clipper Dutch-auction snipe), pack the non-conflicting ones strictly by profit per gas (packCascadeBatch) and bid each
+ * packed entry with computeKeeperPriorityBid; the bid's per-gas tip becomes the signer's `priorityFeeHintWei`.
+ *
+ *   candidates = { aaveV3: [{ id, input, conflictKey?, livePlan? }], compoundV3: [...], skyClipper: [{ ..., gasUnits, clipper? }] }
+ *   baseFeeWei (BigInt, required), revertBudgetRemainingWei? (BigInt), baseNonce? (relative offset; the signer owns
+ *   real nonces), settings (keeperCascadeSettings).
+ *
+ * Fail closed: a malformed or unprofitable candidate is rejected (never packed), a refused bid vetoes its entry, a
+ * packed entry without a valid prebuilt livePlan is planning evidence only, and the revert budget shrinks by every
+ * accepted entry's worst-case cost. Pure and synchronous; never signs or sends.
+ */
+export function planKeeperCascadeOverdrive({
+  candidates = {},
+  baseFeeWei,
+  baseFeeHeadroomWei,
+  revertBudgetRemainingWei,
+  baseNonce = 0n,
+  settings = keeperCascadeSettings({}),
+} = {}) {
+  if (typeof baseFeeWei !== "bigint" || baseFeeWei < 0n) throw new RangeError("cascade baseFeeWei must be a non-negative BigInt");
+  if (!candidates || typeof candidates !== "object" || Array.isArray(candidates)) throw new RangeError("cascade candidates must be an object");
+  for (const key of Object.keys(candidates)) {
+    if (!CASCADE_SOURCES.includes(key)) throw new RangeError(`unknown cascade source ${String(key).slice(0, 32)}`);
+  }
+  const rejected = [];
+  const packable = [];
+  const byId = new Map();
+  const seenIds = new Set();
+  let considered = 0;
+  for (const source of CASCADE_SOURCES) {
+    if (!Object.hasOwn(candidates, source)) continue;
+    const list = candidates[source];
+    if (!Array.isArray(list)) throw new RangeError(`cascade candidates.${source} must be an array`);
+    if (list.length > MAX_CASCADE_CANDIDATES_PER_SOURCE) throw new RangeError(`cascade candidates.${source} exceeds ${MAX_CASCADE_CANDIDATES_PER_SOURCE}`);
+    for (const c of list) {
+      considered += 1;
+      const id = typeof c?.id === "string" && c.id.length > 0 && c.id.length <= 96 ? `${source}:${c.id}` : null;
+      if (!id) {
+        rejected.push({ id: null, source, reason: "BAD_CANDIDATE_ID" });
+        continue;
+      }
+      if (seenIds.has(id)) {
+        rejected.push({ id, source, reason: "DUPLICATE_CANDIDATE" });
+        continue;
+      }
+      seenIds.add(id);
+      let sized;
+      try {
+        sized = sizeCascadeCandidate(source, c);
+      } catch (err) {
+        rejected.push({ id, source, reason: err?.code ? `PLANNER_${err.code}` : "PLANNER_ERROR", detail: errText(err, 160) });
+        continue;
+      }
+      if (!sized.ok) {
+        rejected.push({ id, source, reason: sized.reason, ...(sized.waitBlocks !== undefined ? { waitBlocks: sized.waitBlocks } : {}) });
+        continue;
+      }
+      if (typeof sized.netProfitWei !== "bigint" || sized.netProfitWei <= 0n) {
+        rejected.push({ id, source, reason: "NON_POSITIVE_PROFIT" });
+        continue;
+      }
+      const conflictKey = typeof c.conflictKey === "string" && c.conflictKey ? c.conflictKey : sized.defaultConflictKey ?? id;
+      byId.set(id, { source, candidate: c, sized });
+      packable.push({ id, netProfitWei: sized.netProfitWei, gasUnits: sized.gasUnits, conflictKey: conflictKey.slice(0, 128) });
+    }
+  }
+  const batch = packCascadeBatch({
+    candidates: packable,
+    maxBatchGas: settings.maxBatchGas,
+    maxBatchCount: settings.maxBatchCount,
+    mode: "NONCE_SEQUENCE",
+    baseNonce,
+  });
+  // a supplied revert budget is shared by the whole batch (each accepted entry spends its worst case); absent, each
+  // entry is bounded by the per-transaction cost cap alone
+  let budget = typeof revertBudgetRemainingWei === "bigint" ? revertBudgetRemainingWei : null;
+  const entries = [];
+  const signerPlans = [];
+  for (const e of batch.entries) {
+    const { source, candidate, sized } = byId.get(e.id);
+    const bid = computeKeeperPriorityBid({
+      netProfitWei: e.netProfitWei,
+      gasUnits: e.gasUnits,
+      baseFeeWei,
+      ...(typeof baseFeeHeadroomWei === "bigint" ? { baseFeeHeadroomWei } : {}),
+      bidShareBps: settings.bidShareBps,
+      minNetProfitWei: settings.minNetProfitWei,
+      maxTxCostCapWei: settings.maxTxCostCapWei,
+      ...(budget !== null ? { revertBudgetRemainingWei: budget < 0n ? 0n : budget } : {}),
+    });
+    const livePlanProblem = cascadeLivePlanProblem(candidate.livePlan);
+    const entry = {
+      id: e.id,
+      source,
+      kind: sized.kind,
+      relativeNonce: e.nonce,
+      netProfitWei: e.netProfitWei,
+      gasUnits: e.gasUnits,
+      shouldSend: bid.shouldSend,
+      vetoReason: bid.shouldSend ? livePlanProblem : bid.reason,
+      priorityFeeHintWei: bid.shouldSend ? bid.maxPriorityFeePerGasWei : 0n,
+      priorityBidWei: bid.priorityBidWei,
+      worstCaseTxCostWei: bid.worstCaseTxCostWei ?? null,
+      netAfterBidWei: bid.netAfterBidWei,
+    };
+    entries.push(entry);
+    if (!bid.shouldSend) continue;
+    if (budget !== null) budget -= bid.worstCaseTxCostWei;
+    if (livePlanProblem) continue;
+    const lp = candidate.livePlan;
+    const prior = typeof lp.expectedProfitWei === "bigint" ? lp.expectedProfitWei : null;
+    signerPlans.push({
+      ...lp,
+      id: `cascade:${e.id}`,
+      source: `cascade_${source}`,
+      // never overstate: the planner's exact net (after its own gas model) caps any prebuilt figure
+      expectedProfitWei: prior !== null && prior < e.netProfitWei ? prior : e.netProfitWei,
+      priorityFeeHintWei: bid.maxPriorityFeePerGasWei,
+    });
+  }
+  return {
+    schema: CASCADE_OVERDRIVE_SCHEMA,
+    plannerSchema: CASCADE_PLANNER_SCHEMA,
+    liveBroadcastCapable: false,
+    liveForwarding: settings.liveForwarding === true,
+    considered,
+    rejected,
+    batch: { count: batch.count, totalGasUnits: batch.totalGasUnits, totalNetProfitWei: batch.totalNetProfitWei, skipped: batch.skipped },
+    entries,
+    signerPlans,
+  };
+}
+
+/** Status-file view of a cascade plan (signer plans reduced to ids: no calldata in keeper_status.json). */
+export function summarizeCascadeOverdrive(o) {
+  if (!o || typeof o !== "object") return null;
+  const { signerPlans = [], ...rest } = o;
+  return { ...rest, signerPlanIds: signerPlans.map((p) => p.id) };
+}
+
+/**
+ * W68 SPEED-8: opt into armed native kernel loading only when armed AND KEEPER_ARMED_NATIVE_KERNELS=1. The armed load
+ * runs the golden self-test, keeps the sampled runtime cross-check on and honours the process-wide demotion latch; any
+ * failure leaves the exact JS twins deciding. A malformed flag refuses. Disarmed or not opted in -> null (no change).
+ */
+export async function activateKeeperArmedNativeKernels({ env = process.env, armed = false, importFn = null } = {}) {
+  const optIn = strictFlagEnv(env, "KEEPER_ARMED_NATIVE_KERNELS");
+  if (!optIn || armed !== true) return null;
+  return loadNativeKeeperKernels({ env, armedNativeLoad: true, force: true, ...(typeof importFn === "function" ? { importFn } : {}) });
+}
+
+// -----------------------------------------------------------------------------
 // CLI Entrypoint
 // -----------------------------------------------------------------------------
 
@@ -1983,7 +2249,7 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
       signerAddress: session.signerAddress,
       chains: session.chains,
       session,
-      async execute({ keepers, ethPriceUsdWad }) {
+      async execute({ keepers, ethPriceUsdWad, cascadePlans = [] }) {
         if (typeof ethPriceUsdWad === "bigint" && ethPriceUsdWad > 0n) state.ethUsdWad = ethPriceUsdWad;
         const built = buildKeeperLivePlans({ keepers, ethPriceUsdWad, beneficiary, takes });
         const pegKeepers = built.plans.filter((p) => p.source === "curve_pegkeeper_v2").map((p) => p.to);
@@ -1992,7 +2258,9 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
         }
         const probed = attachKeeperRealizedProbes({ plans: built.plans, keepers, beneficiary, ethPriceUsdWad, vatAddress: config.sky.vatAddress, lpTokenFor: lpTokenCache });
         const poked = applySkyPokeBark({ plans: probed, keepers, spotterAddress: config.sky.spotterAddress });
-        const res = await session.executePlans(poked.plans);
+        // W68: cascade plans arrive already sized, packed and bid (priorityFeeHintWei); the session re-simulates them
+        // and its call policy, caps and minimum net still decide exactly as for every other plan.
+        const res = await session.executePlans([...poked.plans, ...(Array.isArray(cascadePlans) ? cascadePlans : [])]);
         return { ...res, planSkips: [...built.skipped, ...poked.skipped] };
       },
       statusFields: () => session.statusFields(),
@@ -2049,6 +2317,12 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     now: deps.now,
   });
   const scanEnv = arming.armed ? scanPlaneEnv(env, "KEEPER_LIVE_ARMED") : env;
+  try {
+    config.cascade = keeperCascadeSettings(env);
+  } catch (err) {
+    stderr.write(`${redactUrl(`[keeper_runner] refused: ${errText(err, 240)}`)}\n`);
+    return 2;
+  }
 
   let live = null;
   if (arming.armed) {
@@ -2061,6 +2335,15 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     }
     stderr.write(`[keeper_runner] LIVE ARMED: signer ${maskAddress(live.signerAddress)} on chain(s) ${live.chains.join(",")}\n`);
   }
+  // W68 SPEED-8: armed native kernels only on explicit opt-in (golden self-test + runtime cross-check + demotion latch).
+  try {
+    const nat = await activateKeeperArmedNativeKernels({ env, armed: arming.armed, importFn: deps.nativeImportFn ?? null });
+    if (nat) stderr.write(`[keeper_runner] armed native kernels: ${nat.activeEngine}${nat.reason ? ` (${nat.reason})` : ""}\n`);
+  } catch (err) {
+    live?.close();
+    stderr.write(`${redactUrl(`[keeper_runner] refused: ${errText(err, 240)}`)}\n`);
+    return 2;
+  }
 
   if (cli.once) {
     try {
@@ -2071,6 +2354,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
         baseRpc: deps.baseRpc ?? null,
         now: deps.now ?? (() => Date.now()),
         live,
+        cascade: deps.cascade ?? null,
       });
       stdout.write(`${redactUrl(JSON.stringify(out))}\n`);
       return out.breaker?.ok === false ? 3 : 0;
@@ -2091,6 +2375,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
         baseRpc: deps.baseRpc ?? null,
         now: deps.now ?? (() => Date.now()),
         live,
+        cascade: deps.cascade ?? null,
       });
       stdout.write(
         `${redactUrl(JSON.stringify({ ts: out.updatedUtc, mode: out.mode, halted: out.breaker.halted, totalReady: out.totalReady, durationMs: out.durationMs }))}\n`,

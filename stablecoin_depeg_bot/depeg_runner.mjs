@@ -63,6 +63,12 @@ import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 const DEPEG_SOAK_METRICS = new SoakMetrics();
 import { buildDepegLivePlans, depegLiveSpec, isBindableAtomicDepegRoute, loadDepegRoutes } from "./depeg_live_plans.mjs";
 import {
+  SCHEMA as DEPEG_OPTIMIZER_SCHEMA,
+  computeDepegGasAccounting,
+  isL2RollupChain,
+  sizeDepegFlashloan,
+} from "./depeg_flashloan_optimizer.mjs";
+import {
   ACTIVE_REDEMPTION_RAILS,
   DEFAULT_DEPEG_LIVE_STATE_REL_PATH,
   REPO_ROOT as DEPEG_REPO_ROOT,
@@ -564,6 +570,7 @@ export async function runCycle({
   curveQuoteHook = null,
   live = null,
   soakMetrics = DEPEG_SOAK_METRICS,
+  flashloanSizing = null,
 } = {}) {
   const nowMs = now();
   const soakStartNs = process.hrtime.bigint();
@@ -718,11 +725,26 @@ export async function runCycle({
     });
   }
 
+  // W68: exact multi-lender split-route flashloan sizing + KEEPERS-B-11 L2 L1-data-fee accounting (only when sizing
+  // inputs are supplied; absent, the cycle is unchanged). Any veto removes the opportunity before the signer.
+  const gateAcceptedIds = new Set(redemptionEvaluations.filter((e) => e.accepted && !e.hardKnifeCatchBlocked && e.opportunityId).map((e) => e.opportunityId));
+  let flashSizing = null;
+  if (flashloanSizing) {
+    try {
+      const src = typeof flashloanSizing === "function" ? await flashloanSizing({ plans: scan.plans, nowMs }) : flashloanSizing;
+      if (src) flashSizing = applyDepegFlashloanSizing({ plans: scan.plans, acceptedIds: gateAcceptedIds, sizing: src });
+    } catch (e) {
+      // fail closed: a broken sizing source vetoes every candidate this cycle
+      flashSizing = { schema: DEPEG_SIZING_WIRING_SCHEMA, error: errText(e), acceptedIds: new Set(), hints: new Map(), evaluations: [] };
+      appendEvent(eventsFile, { ts: nowMs, type: "FLASHLOAN_SIZING_ERROR", cycle, error: errText(e) });
+    }
+  }
+
   let liveExecution = null;
   if (live) {
     try {
-      const acceptedIds = new Set(redemptionEvaluations.filter((e) => e.accepted && !e.hardKnifeCatchBlocked && e.opportunityId).map((e) => e.opportunityId));
-      liveExecution = await live.execute({ plans: scan.plans, acceptedIds });
+      const acceptedIds = flashSizing ? flashSizing.acceptedIds : gateAcceptedIds;
+      liveExecution = await live.execute({ plans: scan.plans, acceptedIds, ...(flashSizing ? { flashSizing: flashSizing.hints } : {}) });
     } catch (e) {
       liveExecution = { error: errText(e), planned: 0, broadcast: 0, results: [] };
       appendEvent(eventsFile, { ts: nowMs, type: "LIVE_EXECUTION_ERROR", cycle, error: errText(e) });
@@ -768,6 +790,7 @@ export async function runCycle({
       plans: scan.plans,
     },
     nextgenRedemptionParArb,
+    ...(flashSizing ? { flashloanSizing: summarizeDepegFlashloanSizing(flashSizing) } : {}),
     alerts,
     ...(live ? { liveExecution, ...live.statusFields() } : {}),
     soakMetrics: soakMetrics.snapshot(),
@@ -777,6 +800,158 @@ export async function runCycle({
     `cycle ${cycle} status=${scan.status} evaluated=${scan.results.length} actionable=${scan.plans.length} blocked=${scan.summary?.blocked ?? 0} alerts=${alerts}`,
   );
   return doc;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// W68: PR #709 depeg_flashloan_optimizer wiring (global multi-lender split-route sizing + KEEPERS-B-11 L1 data fee)
+// ---------------------------------------------------------------------------------------------------------------
+
+export const DEPEG_SIZING_WIRING_SCHEMA = "apex.stablecoin_depeg_bot.flashloan_sizing_wiring.v1";
+
+function ownEntry(table, key) {
+  if (!table || typeof table !== "object" || typeof key !== "string") return undefined;
+  if (table instanceof Map) return table.get(key);
+  return Object.hasOwn(table, key) ? table[key] : undefined;
+}
+
+/**
+ * Size each scan plan that carries sizing inputs (`sizing.byOpportunity[opportunityId]` = sizeDepegFlashloan input:
+ * lenders + entryVenues/exitVenues (Curve, CLMM, PSM, UniV2) or quote, maxBorrow, gasUnits, baseFeePerGasWei,
+ * l1DataFeeWei, tokenDecimals/nativeUsdMicro, ...). requireL1FeeOnL2 is always forced on.
+ *
+ * Vetoes (removed from the accepted set, never reach the signer):
+ *   - sizing returns no profitable lender (FLASHLOAN_UNPROFITABLE) or throws (its typed code, e.g.
+ *     L2_L1_DATA_FEE_REQUIRED for an L2 rollup without a positive L1 data fee);
+ *   - the exact KEEPERS-B-11 total tx cost (base gas + bid + L1 data fee) is not covered by the gross profit;
+ *   - the sizing chain differs from the scan plan's chain;
+ *   - an L2-rollup plan with no sizing inputs at all (its L1 data fee is unaccounted).
+ * L1 plans without sizing inputs keep their earlier gate decision (backwards compatible).
+ */
+export function applyDepegFlashloanSizing({ plans = [], acceptedIds = new Set(), sizing = {} } = {}) {
+  const byOpportunity = sizing?.byOpportunity ?? {};
+  const accepted = new Set();
+  const hints = new Map();
+  const evaluations = [];
+  for (const plan of Array.isArray(plans) ? plans : []) {
+    const id = typeof plan?.opportunityId === "string" ? plan.opportunityId : null;
+    if (!id || !acceptedIds.has(id)) continue;
+    const planChainId = Number.isSafeInteger(plan.chainId) ? plan.chainId : null;
+    const input = ownEntry(byOpportunity, id);
+    if (input === undefined || input === null) {
+      if (planChainId !== null && isL2RollupChain(planChainId)) {
+        evaluations.push({ opportunityId: id, chainId: planChainId, status: "VETOED", reason: "L2_L1_DATA_FEE_UNACCOUNTED" });
+        continue;
+      }
+      evaluations.push({ opportunityId: id, chainId: planChainId, status: "NOT_SIZED" });
+      accepted.add(id);
+      continue;
+    }
+    const chainId = input.chainId ?? planChainId ?? 1;
+    if (planChainId !== null && Number(chainId) !== planChainId) {
+      evaluations.push({ opportunityId: id, chainId: planChainId, status: "VETOED", reason: "SIZING_CHAIN_MISMATCH" });
+      continue;
+    }
+    let sized;
+    let acct;
+    try {
+      sized = sizeDepegFlashloan({ ...input, chainId, requireL1FeeOnL2: true });
+      if (sized) {
+        acct = computeDepegGasAccounting({
+          chainId: sized.chainId,
+          gasUnits: sized.gasUnits,
+          baseFeePerGasWei: sized.baseFeePerGasWei,
+          l1DataFeeWei: sized.l1DataFeeWei,
+          priorityBidWei: sized.priorityBidWei,
+          requireL1FeeOnL2: true,
+        });
+      }
+    } catch (err) {
+      evaluations.push({ opportunityId: id, chainId, status: "VETOED", reason: String(err?.code || "SIZING_ERROR"), detail: errText(err).slice(0, 160) });
+      continue;
+    }
+    if (!sized) {
+      evaluations.push({ opportunityId: id, chainId, status: "VETOED", reason: "FLASHLOAN_UNPROFITABLE" });
+      continue;
+    }
+    const netAfterAllWei = sized.grossProfitWei - acct.totalTxCostWei;
+    if (netAfterAllWei <= 0n || sized.netProfitAfterBidWei <= 0n) {
+      evaluations.push({ opportunityId: id, chainId, status: "VETOED", reason: "NET_AFTER_TOTAL_TX_COST_NON_POSITIVE", netAfterAllWei });
+      continue;
+    }
+    accepted.add(id);
+    hints.set(id, {
+      lenderId: sized.lenderId,
+      borrowAmount: sized.borrowAmount,
+      priorityFeeHintWei: sized.priorityFeePerGasWei,
+      // the signer subtracts L2 execution gas only: the L1 data fee is taken out of the profit it judges
+      maxExpectedProfitWei: sized.grossProfitWei - acct.l1DataFeeWei,
+    });
+    evaluations.push({
+      opportunityId: id,
+      chainId: acct.chainId,
+      status: "SIZED",
+      lenderId: sized.lenderId,
+      borrowAmount: sized.borrowAmount,
+      grossProfitWei: sized.grossProfitWei,
+      isL2Rollup: acct.isL2Rollup,
+      l1DataFeeWei: acct.l1DataFeeWei,
+      totalTxCostWei: acct.totalTxCostWei,
+      priorityBidWei: sized.priorityBidWei,
+      netProfitAfterBidWei: sized.netProfitAfterBidWei,
+      usedEntryVenues: sized.splitRoute?.entry?.usedVenueCount ?? null,
+    });
+  }
+  return { schema: DEPEG_SIZING_WIRING_SCHEMA, optimizerSchema: DEPEG_OPTIMIZER_SCHEMA, acceptedIds: accepted, hints, evaluations };
+}
+
+/** Status view of a sizing pass (Sets/Maps flattened). */
+export function summarizeDepegFlashloanSizing(fs_) {
+  if (!fs_) return null;
+  const evaluations = Array.isArray(fs_.evaluations) ? fs_.evaluations : [];
+  return {
+    schema: fs_.schema,
+    ...(fs_.optimizerSchema ? { optimizerSchema: fs_.optimizerSchema } : {}),
+    ...(fs_.error ? { error: fs_.error } : {}),
+    acceptedIds: [...(fs_.acceptedIds ?? [])],
+    sizedCount: evaluations.filter((e) => e.status === "SIZED").length,
+    vetoedCount: evaluations.filter((e) => e.status === "VETOED").length,
+    evaluations,
+  };
+}
+
+/**
+ * Armed: a FLASH_STEPS route whose amount is FROM_PLAN borrows the exact sized amount (raw units / flashUsdMicroToRaw,
+ * floor: never borrows more than sized). Plans without a usable scale keep the scanner amount.
+ */
+export function applyDepegSizedBorrow(plans, hints, routes) {
+  return (Array.isArray(plans) ? plans : []).map((p) => {
+    const h = hints?.get?.(p?.opportunityId);
+    const route = routes?.get?.(String(p?.opportunityId ?? "").toLowerCase());
+    if (!h || !route || route.path !== "FLASH_STEPS" || route.flash?.amount !== "FROM_PLAN" || !route.flashUsdMicroToRaw) return p;
+    let scale;
+    try {
+      scale = BigInt(route.flashUsdMicroToRaw);
+    } catch {
+      return p;
+    }
+    if (scale <= 0n) return p;
+    return { ...p, optimalFlashUsdMicro: h.borrowAmount / scale };
+  });
+}
+
+/** Armed: attach the optimizer's per-gas bid as the signer hint and cap the profit it judges (never overstated). */
+export function applyDepegSizingHints(builtPlans, hints) {
+  return (Array.isArray(builtPlans) ? builtPlans : []).map((bp) => {
+    const oid = String(bp?.id ?? "").startsWith("stable_depeg:") ? String(bp.id).slice("stable_depeg:".length) : null;
+    const h = oid !== null ? hints?.get?.(oid) : undefined;
+    if (!h) return bp;
+    const prior = typeof bp.expectedProfitWei === "bigint" ? bp.expectedProfitWei : null;
+    return {
+      ...bp,
+      priorityFeeHintWei: h.priorityFeeHintWei,
+      expectedProfitWei: prior !== null && prior < h.maxExpectedProfitWei ? prior : h.maxExpectedProfitWei,
+    };
+  });
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1226,9 +1401,10 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
     chains: session.chains,
     session,
     isAtomicRoute: (opportunityId) => atomicRouteIds.has(String(opportunityId ?? "").toLowerCase()),
-    async execute({ plans, acceptedIds }) {
-      const built = buildDepegLivePlans({ plans, acceptedIds, routes, executorByChain, nativeUsdMicro: nativeUsdFor });
-      const res = await session.executePlans(built.plans);
+    async execute({ plans, acceptedIds, flashSizing = null }) {
+      const sizedPlans = flashSizing ? applyDepegSizedBorrow(plans, flashSizing, routes) : plans;
+      const built = buildDepegLivePlans({ plans: sizedPlans, acceptedIds, routes, executorByChain, nativeUsdMicro: nativeUsdFor });
+      const res = await session.executePlans(flashSizing ? applyDepegSizingHints(built.plans, flashSizing) : built.plans);
       return { ...res, planSkips: built.skipped };
     },
     statusFields: () => session.statusFields(),
@@ -1323,6 +1499,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
           say,
           curveQuoteHook,
           live,
+          flashloanSizing: deps.flashloanSizing ?? null,
         });
       },
       {

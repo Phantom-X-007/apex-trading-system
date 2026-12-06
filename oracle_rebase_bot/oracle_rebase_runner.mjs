@@ -57,6 +57,14 @@ const ORACLE_REBASE_SOAK_METRICS = new SoakMetrics();
 import { buildOracleRebaseLivePlans, isBindableAtomicOracleRebaseRoute, loadOracleRebaseRoutes, oracleRebaseLiveSpec } from "./oracle_rebase_live_plans.mjs";
 import { MATURITY_MODE_ATOMIC_REDEEM, pendleArbConfigFromEnv, scanPendleArb } from "./pendle_arb_scanner.mjs";
 import {
+  SCHEMA as ORACLE_EVIDENCE_SCHEMA,
+  applyL2DataFeeToOracleRebasePlan,
+  attachVerifiedOracleLagEvidence,
+  buildOracleLagEvidence,
+  isL2RollupChain,
+  lintOracleRebaseV3Route,
+} from "./oracle_lag_evidence.mjs";
+import {
   DEFAULT_PENDLE_LIVE_STATE_REL_PATH,
   GWEI as NEXTGEN_GWEI,
   REPO_ROOT as ORACLE_REPO_ROOT,
@@ -378,6 +386,7 @@ export async function runCycle(ctx) {
     triggerSource = "http_poll",
     live = null,
     soakMetrics = ORACLE_REBASE_SOAK_METRICS,
+    oracleEvidence = null,
   } = ctx;
   const nowMs = now();
   const soakStartNs = process.hrtime.bigint();
@@ -512,11 +521,29 @@ export async function runCycle(ctx) {
     }
   }
 
+  // W68: Chainlink-vs-Pyth oracle-lag evidence + KEEPERS-B-11 L2 L1-data-fee accounting (only when evidence inputs
+  // are supplied; absent, the cycle is unchanged). Any failed verification removes the opportunity before the signer.
+  const latencyAcceptedIds = new Set(latencyEvaluations.filter((e) => e.accepted && e.opportunityId).map((e) => e.opportunityId));
+  let evidenceGate = null;
+  if (oracleEvidence) {
+    try {
+      const src = typeof oracleEvidence === "function" ? await oracleEvidence({ scans: [oracleLag, rebaseArb, pendleArb], nowMs }) : oracleEvidence;
+      if (src) evidenceGate = applyOracleRebaseEvidenceGates({ scans: [oracleLag, rebaseArb, pendleArb], acceptedIds: latencyAcceptedIds, evidence: src, nowMs });
+    } catch (e) {
+      evidenceGate = { schema: ORACLE_EVIDENCE_WIRING_SCHEMA, error: errText(e), acceptedIds: new Set(), profitCapsWei: new Map(), evaluations: [] };
+      appendEvent(eventsFile, { ts: nowMs, type: "ORACLE_EVIDENCE_ERROR", cycle, error: errText(e) });
+    }
+  }
+
   let liveExecution = null;
   if (live) {
     try {
-      const acceptedIds = new Set(latencyEvaluations.filter((e) => e.accepted && e.opportunityId).map((e) => e.opportunityId));
-      liveExecution = await live.execute({ scans: [oracleLag, rebaseArb, pendleArb], acceptedIds });
+      const acceptedIds = evidenceGate ? evidenceGate.acceptedIds : latencyAcceptedIds;
+      liveExecution = await live.execute({
+        scans: [oracleLag, rebaseArb, pendleArb],
+        acceptedIds,
+        ...(evidenceGate ? { profitCapsWei: evidenceGate.profitCapsWei } : {}),
+      });
     } catch (e) {
       liveExecution = { error: errText(e), planned: 0, broadcast: 0, results: [] };
       appendEvent(eventsFile, { ts: nowMs, type: "LIVE_EXECUTION_ERROR", cycle, error: errText(e) });
@@ -570,6 +597,7 @@ export async function runCycle(ctx) {
     breaker: brk,
     scanners,
     nextgenPendlePythGate,
+    ...(evidenceGate ? { oracleEvidenceGate: summarizeOracleEvidenceGate(evidenceGate) } : {}),
     nativeFleetKernel: nativeFleetStatus(),
     alerts,
     ...(o3OnchainLog ? { o3OnchainLog } : {}),
@@ -581,6 +609,173 @@ export async function runCycle(ctx) {
   atomicWriteFileSync(statusFile, safeJson(doc));
   say(`cycle ${cycle} ${Object.entries(scanners).map(([k, v]) => `${k}=${v.status}`).join(" ")} alerts=${alerts}${live ? ` live_broadcast=${liveExecution?.broadcast ?? 0}` : ""}`);
   return doc;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// W68: PR #709 oracle_lag_evidence wiring (evidence gate, KEEPERS-B-7 route lint, KEEPERS-B-11 L1 data fee)
+// ---------------------------------------------------------------------------------------------------------------
+
+export const ORACLE_EVIDENCE_WIRING_SCHEMA = "apex.oracle_rebase_bot.evidence_gate_wiring.v1";
+const CHAIN_IDS_BY_NAME = Object.freeze({ ethereum: 1, mainnet: 1, arbitrum: 42161, base: 8453, optimism: 10, hyperevm: 999 });
+const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+
+function ownEvidenceEntry(table, key) {
+  if (!table || typeof table !== "object" || typeof key !== "string") return undefined;
+  if (table instanceof Map) return table.get(key);
+  return Object.hasOwn(table, key) ? table[key] : undefined;
+}
+
+function planChainId(plan, entry) {
+  if (entry?.l2?.chainId !== undefined) return Number(entry.l2.chainId);
+  if (Number.isSafeInteger(plan?.chainId)) return plan.chainId;
+  const name = String(plan?.chain ?? "").toLowerCase();
+  return Object.hasOwn(CHAIN_IDS_BY_NAME, name) ? CHAIN_IDS_BY_NAME[name] : null;
+}
+
+/**
+ * Gate every latency-accepted plan on supplied evidence (`evidence.byOpportunity[opportunityId]`):
+ *   - `oracle`: buildOracleLagEvidence inputs (Chainlink latestRoundData + Pyth Hermes / DEX spot). Every
+ *     ORACLE_LAG_PRESTAGE_PLAN must carry it and pass attachVerifiedOracleLagEvidence (verified, lag detected, not
+ *     stale, both feeds present) or it is vetoed.
+ *   - `l2`: applyL2DataFeeToOracleRebasePlan inputs (chainId, gasUnits, baseFeePerGasWei, l1DataFeeWei,
+ *     priorityBidWei, nativeUsdMicro, minNetProfitUsdMicro); requireL1FeeOnL2 is always forced on. A plan on an L2
+ *     rollup (Arbitrum / Base / Optimism / any chain outside KNOWN_L1_CHAIN_IDS) without it is vetoed
+ *     (L2_L1_DATA_FEE_UNACCOUNTED); a missing / zero L1 data fee or a net below the floor after it is vetoed too.
+ * Plans with neither requirement keep their latency-gate decision. Accepted L2-accounted plans get a profit cap in
+ * wei (gross - non-gas costs - L1 data fee) so the signer never judges a figure that ignores the L1 fee.
+ */
+export function applyOracleRebaseEvidenceGates({ scans = [], acceptedIds = new Set(), evidence = {}, nowMs } = {}) {
+  const byOpportunity = evidence?.byOpportunity ?? {};
+  const accepted = new Set();
+  const profitCapsWei = new Map();
+  const evaluations = [];
+  for (const scan of Array.isArray(scans) ? scans : []) {
+    for (const plan of scan?.plans ?? []) {
+      const id = typeof plan?.opportunityId === "string" ? plan.opportunityId : null;
+      if (!id || !acceptedIds.has(id)) continue;
+      const entry = ownEvidenceEntry(byOpportunity, id) ?? null;
+      const ev = { scanner: scan.scanner ?? null, opportunityId: id, planKind: plan.kind ?? null };
+      const veto = (reason, extra = {}) => evaluations.push({ ...ev, ...extra, status: "VETOED", reason });
+
+      let oracleSummary = null;
+      if (plan.kind === "ORACLE_LAG_PRESTAGE_PLAN") {
+        if (!entry?.oracle || typeof entry.oracle !== "object") {
+          veto("ORACLE_EVIDENCE_MISSING");
+          continue;
+        }
+        let att;
+        try {
+          const built = buildOracleLagEvidence({ ...entry.oracle, nowMs: entry.oracle.nowMs ?? nowMs });
+          att = attachVerifiedOracleLagEvidence(plan, built);
+          oracleSummary = { divergenceBps: built.divergenceBps, chainlinkAgeS: built.chainlinkAgeS, pythAgeS: built.pythAgeS, reasons: built.reasons };
+        } catch (err) {
+          veto(String(err?.code || "ORACLE_EVIDENCE_ERROR"), { detail: errText(err).slice(0, 160) });
+          continue;
+        }
+        if (!att.qualified) {
+          veto(att.reason || "ORACLE_EVIDENCE_UNVERIFIED", { oracle: oracleSummary });
+          continue;
+        }
+      }
+
+      const chainId = planChainId(plan, entry);
+      let l2Summary = null;
+      if (entry?.l2 && typeof entry.l2 === "object") {
+        let acct;
+        try {
+          acct = applyL2DataFeeToOracleRebasePlan(plan, { ...entry.l2, chainId, requireL1FeeOnL2: true });
+        } catch (err) {
+          veto(String(err?.code || "L2_ACCOUNTING_ERROR"), { chainId, detail: errText(err).slice(0, 160) });
+          continue;
+        }
+        l2Summary = {
+          chainId: acct.chainId, isL2Rollup: acct.isL2Rollup, l1DataFeeWei: acct.l1DataFeeWei,
+          totalGasCostWei: acct.totalGasCostWei, netProfitUsdMicro: acct.netProfitUsdMicro,
+        };
+        if (!acct.accepted) {
+          veto(acct.reason, { chainId, l2: l2Summary });
+          continue;
+        }
+        const nativeUsd = entry.l2.nativeUsdMicro;
+        const capWei = ((acct.grossProfitUsdMicro - acct.nonGasCostsUsdMicro) * 10n ** 18n) / nativeUsd - acct.l1DataFeeWei;
+        if (capWei <= 0n) {
+          veto("L1_DATA_FEE_UNPROFITABLE", { chainId, l2: l2Summary });
+          continue;
+        }
+        profitCapsWei.set(id, capWei);
+      } else if (chainId !== null && isL2RollupChain(chainId)) {
+        veto("L2_L1_DATA_FEE_UNACCOUNTED", { chainId });
+        continue;
+      }
+      accepted.add(id);
+      evaluations.push({ ...ev, chainId, status: "PASSED", ...(oracleSummary ? { oracle: oracleSummary } : {}), ...(l2Summary ? { l2: l2Summary } : {}) });
+    }
+  }
+  return { schema: ORACLE_EVIDENCE_WIRING_SCHEMA, evidenceSchema: ORACLE_EVIDENCE_SCHEMA, acceptedIds: accepted, profitCapsWei, evaluations };
+}
+
+/** Status view of an evidence-gate pass (Sets/Maps flattened). */
+export function summarizeOracleEvidenceGate(g) {
+  if (!g) return null;
+  const evaluations = Array.isArray(g.evaluations) ? g.evaluations : [];
+  return {
+    schema: g.schema,
+    ...(g.evidenceSchema ? { evidenceSchema: g.evidenceSchema } : {}),
+    ...(g.error ? { error: g.error } : {}),
+    acceptedIds: [...(g.acceptedIds ?? [])],
+    passedCount: evaluations.filter((e) => e.status === "PASSED").length,
+    vetoedCount: evaluations.filter((e) => e.status === "VETOED").length,
+    evaluations,
+  };
+}
+
+/** ORACLE_REBASE_V3_ALLOWED_TARGETS: optional comma-separated target allowlist for the route lint (strict addresses). */
+export function parseRouteLintTargets(raw) {
+  const parts = String(raw ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+  if (parts.length === 0) return null;
+  for (const a of parts) {
+    if (!ADDRESS_RE.test(a)) throw new LiveSignerError("ROUTE_INVALID", "ORACLE_REBASE_V3_ALLOWED_TARGETS must list 0x addresses");
+  }
+  return new Set(parts.map((a) => a.toLowerCase()));
+}
+
+/**
+ * KEEPERS-B-7 mandatory lint of every accepted plan's V3 route (approved targets / selectors, positive minProfit,
+ * executor-only recipients, flat settlement, bound borrow). A failing route drops its opportunity before binding.
+ */
+export function lintAcceptedOracleRebaseRoutes({ scans = [], acceptedIds = new Set(), routes = new Map(), executorByChain = new Map(), allowedTargets = null } = {}) {
+  const out = new Set();
+  const skipped = [];
+  const lints = [];
+  for (const scan of Array.isArray(scans) ? scans : []) {
+    for (const p of scan?.plans ?? []) {
+      const id = p?.opportunityId;
+      if (!id || !acceptedIds.has(id)) continue;
+      const route = routes.get(String(id).toLowerCase());
+      if (!route) {
+        out.add(id); // no route: buildOracleRebaseLivePlans reports NO_EXECUTION_ROUTE (nothing to bind)
+        continue;
+      }
+      const executor = executorByChain.get(Number(route.chainId)) ?? null;
+      const lint = lintOracleRebaseV3Route(route, { executor, ...(allowedTargets ? { allowedTargets } : {}) });
+      lints.push({ opportunityId: id, ok: lint.ok, reasons: lint.reasons });
+      if (lint.ok) out.add(id);
+      else skipped.push({ id: `${scan.scanner}:${id}`, reason: `ROUTE_LINT_REFUSED: ${lint.reasons.join(",").slice(0, 160)}` });
+    }
+  }
+  return { acceptedIds: out, skipped, lints };
+}
+
+/** Cap each built plan's judged profit at the L1-fee-aware figure (never overstated). */
+export function applyOracleRebaseProfitCaps(builtPlans, profitCapsWei) {
+  return (Array.isArray(builtPlans) ? builtPlans : []).map((bp) => {
+    const sep = String(bp?.id ?? "").indexOf(":");
+    const oid = sep >= 0 ? String(bp.id).slice(sep + 1) : null;
+    const cap = oid !== null ? profitCapsWei?.get?.(oid) : undefined;
+    if (typeof cap !== "bigint") return bp;
+    const prior = typeof bp.expectedProfitWei === "bigint" ? bp.expectedProfitWei : null;
+    return { ...bp, expectedProfitWei: prior !== null && prior < cap ? prior : cap };
+  });
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1019,6 +1214,7 @@ export function breakerAlertHandler({ stateDir, now = () => Date.now(), say = ()
  */
 export async function openOracleRebaseLive({ env, cfg, armedConfig, breaker, deps = {}, now = () => Date.now() }) {
   const routes = loadOracleRebaseRoutes(env);
+  const routeLintTargets = parseRouteLintTargets(env.ORACLE_REBASE_V3_ALLOWED_TARGETS);
   const nativeUsdMicro = nativeUsdMicroFromEnv(env, "ORACLE_REBASE", null);
   const nativeUsdByChain = new Map([...armedConfig.chains.keys()].map((cid) => [cid, nativeUsdMicroForChain(env, "ORACLE_REBASE", cid, null)]));
   const nativeUsdFor = (cid) => (nativeUsdByChain.has(cid) ? nativeUsdByChain.get(cid) : nativeUsdMicro);
@@ -1049,10 +1245,12 @@ export async function openOracleRebaseLive({ env, cfg, armedConfig, breaker, dep
     chains: session.chains,
     session,
     isAtomicRoute: (opportunityId) => atomicRouteIds.has(String(opportunityId ?? "").toLowerCase()),
-    async execute({ scans, acceptedIds }) {
-      const built = buildOracleRebaseLivePlans({ scans, acceptedIds, routes, executorByChain, nativeUsdMicro: nativeUsdFor });
-      const res = await session.executePlans(built.plans);
-      return { ...res, planSkips: built.skipped };
+    async execute({ scans, acceptedIds, profitCapsWei = null }) {
+      // KEEPERS-B-7 (mandatory): every accepted V3 route is linted before it is bound or signed.
+      const linted = lintAcceptedOracleRebaseRoutes({ scans, acceptedIds, routes, executorByChain, allowedTargets: routeLintTargets });
+      const built = buildOracleRebaseLivePlans({ scans, acceptedIds: linted.acceptedIds, routes, executorByChain, nativeUsdMicro: nativeUsdFor });
+      const res = await session.executePlans(profitCapsWei ? applyOracleRebaseProfitCaps(built.plans, profitCapsWei) : built.plans);
+      return { ...res, planSkips: [...linted.skipped, ...built.skipped] };
     },
     statusFields: () => session.statusFields(),
     close: () => session.close(),
@@ -1147,6 +1345,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
           decimalsCache,
           triggerSource: triggeredByWs ? "ws_ref_stream" : "http_poll",
           live,
+          oracleEvidence: deps.oracleEvidence ?? null,
         });
       },
       {
