@@ -63,6 +63,13 @@
  *                                       held state, and the next reduce-only start waits a backoff. FLATTEN / HARD_KILL,
  *                                       QUARANTINED, a signer collision, a disarmed bot or a flat / unreadable ledger:
  *                                       never spawned, exactly as before.
+ *   hard kill (W69 round 4)              hardKillBot() / triggerGlobalHalt({ hardKill: true }) latch durably: the latch is
+ *                                       the file `<botStateDir>/HARD_KILL` / `<stateRoot>/HARD_KILL` (written exclusive,
+ *                                       empty on ENOSPC, retried every tick while the write fails; the in-memory latch
+ *                                       holds meanwhile). Any HARD_KILL file refuses every spawn, reduce-only or not, and
+ *                                       a supervisor restart re-reads the latch from it. Lifting GLOBAL_HALT or a HALT,
+ *                                       or a failed write, never clears it: only the owner deleting the HARD_KILL file
+ *                                       (seen on disk, then ENOENT) does.
  *   NOT_DEPLOYED / DISABLED             entry file missing / owner disabled: never spawned, never a crash
  *   Run lasting >= stableRunMs resets the backoff exponent (not the rolling crash window).
  *
@@ -98,9 +105,14 @@ export const GAS_FLOOR_ENTRIES_OFF_MARKER = "APEX_FLEET_GAS_FLOOR_ENTRIES_OFF";
 export const REDUCE_ONLY_ENTRIES_OFF_MARKER = "APEX_FLEET_REDUCE_ONLY_ENTRIES_OFF";
 /**
  * HALT written by a programmatic hardKillBot() outside GLOBAL_HALT. Never auto-released (it does not start with HALT_MARKER):
- * the owner deletes it, and that deletion is what clears the bot's hard-kill latch.
+ * only the owner deletes it. Deleting it does NOT clear the hard-kill latch (W69 round 4): the HARD_KILL file does.
  */
 export const HARD_KILL_HALT_MARKER = "APEX_FLEET_HARD_KILL_HALT";
+/**
+ * First line of a HARD_KILL latch file (`<botStateDir>/HARD_KILL` or `<stateRoot>/HARD_KILL`) this supervisor wrote. Never
+ * auto-released: the owner deleting the file is the only thing that clears a hard-kill latch.
+ */
+export const HARD_KILL_LATCH_MARKER = "APEX_FLEET_HARD_KILL_LATCH";
 /** Set to "1" in the env of a child spawned by a reduce-only restart (and never otherwise). */
 export const REDUCE_ONLY_ENV = "APEX_FLEET_REDUCE_ONLY";
 export const REDUCE_ONLY_DRAIN_REASON = "REDUCE_ONLY_RESTART";
@@ -2119,8 +2131,9 @@ class BotRuntime {
     this.reduceOnlyFailures = 0; // reduce-only runs that ended without the ledger going flat (backoff exponent)
     this.reduceOnlyNextMs = 0;
     this.lastReduceOnly = null;
-    // W69 round 3: hard-kill latch { reason, sinceMs, heldBy: "HALT" | "GLOBAL_HALT" }. While set, no process with this
-    // bot's key starts (reduce-only or normal); cleared only by the owner clearing `heldBy`.
+    // W69 round 3/4: hard-kill latch { reason, sinceMs, heldBy, persisted, writeFailed }. While set, no process with this
+    // bot's key starts (reduce-only or normal). Durable as `<botStateDir>/HARD_KILL`; cleared only when the owner deletes
+    // that file (persisted, then ENOENT), never by a HALT or GLOBAL_HALT being lifted.
     this.hardKilled = null;
     this.liveEffective = "0";
     this.gasWatchdog = evaluateGasFloor(spec, null, { liveArmed: false });
@@ -2362,7 +2375,7 @@ export class FleetSupervisor {
     this.haltError = null;
     this.globalHaltWriteFailed = false;
     this.pendingGlobalHalt = null;
-    this.globalHardKilled = null; // { reason, sinceMs }: triggerGlobalHalt({ hardKill: true }); cleared by the owner clearing GLOBAL_HALT
+    this.globalHardKilled = null; // { reason, sinceMs, persisted, writeFailed }: <stateRoot>/HARD_KILL; cleared only by the owner deleting it
     this.emptyHaltIds = new Map(); // per-bot HALT files this process created EMPTY (disk full): released like HALT_MARKER files
     this.emptyEntriesOffIds = new Map(); // per-bot ENTRIES_OFF files this process created EMPTY (disk full)
     this.statfsImpl = typeof statfsImpl === "function" ? statfsImpl : null;
@@ -2513,7 +2526,13 @@ export class FleetSupervisor {
         reduce_only: b.reduceOnlyRun !== null,
         reduce_only_starts: b.reduceOnlyStarts,
         last_reduce_only: b.lastReduceOnly,
-        hard_kill_latch: b.hardKilled ? { reason: b.hardKilled.reason, since_ms: b.hardKilled.sinceMs, held_by: b.hardKilled.heldBy } : null,
+        hard_kill_latch: b.hardKilled ? {
+          reason: b.hardKilled.reason,
+          since_ms: b.hardKilled.sinceMs,
+          held_by: b.hardKilled.heldBy,
+          file: this.rel(b.spec.hardKillFile),
+          persisted: b.hardKilled.persisted === true,
+        } : null,
         signer_refusal: b.signerRefusal,
         last_exit: b.lastExit,
         heartbeat: b.heartbeat,
@@ -2559,7 +2578,12 @@ export class FleetSupervisor {
         since_ms: this.haltSinceMs,
         note: this.haltNote,
         error: this.haltError,
-        hard_kill_latch: this.globalHardKilled ? { reason: this.globalHardKilled.reason, since_ms: this.globalHardKilled.sinceMs } : null,
+        hard_kill_latch: this.globalHardKilled ? {
+          reason: this.globalHardKilled.reason,
+          since_ms: this.globalHardKilled.sinceMs,
+          file: this.rel(this.paths.globalHardKill),
+          persisted: this.globalHardKilled.persisted === true,
+        } : null,
       },
       gas_watchdog: {
         ok: breachedBots.length === 0,
@@ -3048,6 +3072,7 @@ export class FleetSupervisor {
       bots: [...this.bots.keys()],
       host_id: this.lease ? this.lease.host_id : null,
     });
+    this.restoreHardKillLatches();
     for (const b of this.bots.values()) {
       if (mode === "once") b.liveEffective = "0";
       if (b.spec.enabled && b.spec.deployed && this.safeProbe(this.quarantineMarker(b)).present) {
@@ -3072,6 +3097,7 @@ export class FleetSupervisor {
     if (!this.verifyLockHeld()) return; // never start or keep a child once another supervisor holds the lock
     try {
       if (this.globalHaltWriteFailed) this.persistGlobalHalt();
+      this.syncHardKillLatches();
       const halt = this.checkGlobalHalt();
       if (halt.present) {
         if (this.state !== "GLOBAL_HALTED") this.enterGlobalHalt(now, halt);
@@ -3573,9 +3599,10 @@ export class FleetSupervisor {
 
   /**
    * Programmatic immediate-kill escape hatch: aborts any drain and sends SIGTERM immediately, and LATCHES the bot
-   * (bot.hardKilled) so no process with its key starts again, reduce-only or not, until the owner clears the halt it
-   * was killed under: GLOBAL_HALT when one is engaged, else the bot's own HALT (written here, HARD_KILL_HALT_MARKER, if
-   * absent). The latch is set even when the child is already gone; the return value still says whether one was stopped.
+   * (bot.hardKilled) so no process with its key starts again, reduce-only or not, until the owner deletes
+   * `<botStateDir>/HARD_KILL` (written here before any signal; W69 round 4). Outside GLOBAL_HALT the bot's own HALT is
+   * also written (HARD_KILL_HALT_MARKER, if absent) so the bot halts itself too; lifting it does not clear the latch.
+   * The latch is set even when the child is already gone; the return value still says whether one was stopped.
    */
   hardKillBot(botOrId, reason = "HARD_KILL") {
     const bot = typeof botOrId === "string" ? this.bots.get(botOrId) : botOrId;
@@ -3583,7 +3610,8 @@ export class FleetSupervisor {
     const now = this.clock();
     const safeReason = scrubSecrets(String(reason || "HARD_KILL")).slice(0, 80);
     const heldBy = this.state === "GLOBAL_HALTED" ? "GLOBAL_HALT" : "HALT";
-    bot.hardKilled = { reason: safeReason, sinceMs: now, heldBy };
+    bot.hardKilled = { reason: safeReason, sinceMs: now, heldBy, persisted: false, writeFailed: false };
+    this.persistHardKillLatch(bot.hardKilled, bot.spec.hardKillFile, { bot: bot.spec.id });
     if (heldBy === "HALT" && !this.safeProbe(bot.spec.haltFile).present) this.writeBotHalt(bot, now, `HARD_KILL:${safeReason}`, HARD_KILL_HALT_MARKER);
     this.emit("BOT_HARD_KILL_LATCHED", { bot: bot.spec.id, reason: safeReason, held_by: heldBy });
     this.dirty = true;
@@ -3593,6 +3621,94 @@ export class FleetSupervisor {
     }
     this.emit("BOT_HARD_KILL", { bot: bot.spec.id, pid: bot.pid, reason: safeReason });
     return this.requestStop(bot, this.state === "GLOBAL_HALTED" ? "GLOBAL_HALT_HARD_KILL" : "HARD_KILL", now);
+  }
+
+  /**
+   * Create a HARD_KILL latch file: exclusive with its text, else (ENOSPC, EDQUOT, EIO) EMPTY with O_CREAT|O_EXCL; an
+   * existing regular file counts (the owner's, or ours from before a restart). Throws when neither lands.
+   */
+  writeHardKillFile(file, text) {
+    let result;
+    try {
+      result = writeFileExclusiveSync(file, text, { requireLink: true });
+    } catch {
+      result = createEmptyFileExclusiveSync(file).result;
+    }
+    if (result === "EXISTS" && !fs.lstatSync(file).isFile()) throw Object.assign(new Error("HARD_KILL is not a file"), { code: "ENOTFILE" });
+    if (process.platform !== "win32") {
+      const directory = fs.openSync(path.dirname(file), "r");
+      try {
+        fs.fsyncSync(directory);
+      } finally {
+        fs.closeSync(directory);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * W69 round 4: make a hard-kill latch durable. On success `persisted` (the file is on disk); on failure `writeFailed`,
+   * retried by every tick (syncHardKillLatches). The in-memory latch holds either way.
+   */
+  persistHardKillLatch(latch, file, fields) {
+    try {
+      const result = this.writeHardKillFile(file, this.haltText(this.clock(), `HARD_KILL:${latch.reason}`, HARD_KILL_LATCH_MARKER));
+      latch.persisted = true;
+      latch.writeFailed = false;
+      this.emit("HARD_KILL_FILE_WRITTEN", { ...fields, file: this.rel(file), result });
+      return true;
+    } catch (e) {
+      if (!latch.writeFailed) this.emit("HARD_KILL_FILE_WRITE_FAILED", { ...fields, file: this.rel(file), error: scrubSecrets((e && e.code) || "EIO") });
+      latch.writeFailed = true;
+      return false;
+    }
+  }
+
+  /**
+   * W69 round 4, run at the top of every tick: retry a failed HARD_KILL write; clear a latch ONLY when its file was on
+   * disk and now reads ENOENT (the owner deleted it). A probe error, or a file never written, keeps the latch.
+   */
+  syncHardKillLatches() {
+    const sync = (latch, file, fields, clear) => {
+      if (!latch) return;
+      if (!latch.persisted) {
+        this.persistHardKillLatch(latch, file, fields);
+        return;
+      }
+      const r = this.safeProbe(file);
+      if (r.present || r.error) return;
+      clear();
+    };
+    sync(this.globalHardKilled, this.paths.globalHardKill, {}, () => {
+      this.globalHardKilled = null;
+      this.emit("GLOBAL_HARD_KILL_LATCH_CLEARED", { by: "HARD_KILL_FILE_DELETED" });
+    });
+    for (const bot of this.bots.values()) {
+      sync(bot.hardKilled, bot.spec.hardKillFile, { bot: bot.spec.id }, () => {
+        bot.hardKilled = null;
+        this.emit("BOT_HARD_KILL_LATCH_CLEARED", { bot: bot.spec.id, by: "HARD_KILL_FILE_DELETED" });
+      });
+    }
+  }
+
+  /** W69 round 4, at start(): a HARD_KILL file on disk (ours or the owner's, or unprobeable) restores its latch. */
+  restoreHardKillLatches() {
+    const restored = (file) => {
+      const r = this.safeProbe(file);
+      return r.present ? { reason: "HARD_KILL_FILE", sinceMs: this.startedMs, heldBy: "HARD_KILL_FILE", persisted: true, writeFailed: false, probeError: r.error } : null;
+    };
+    const g = restored(this.paths.globalHardKill);
+    if (g && !this.globalHardKilled) {
+      this.globalHardKilled = g;
+      this.emit("GLOBAL_HARD_KILL_LATCH_RESTORED", { file: this.rel(this.paths.globalHardKill), error: g.probeError });
+    }
+    for (const bot of this.bots.values()) {
+      const b = restored(bot.spec.hardKillFile);
+      if (b && !bot.hardKilled) {
+        bot.hardKilled = b;
+        this.emit("BOT_HARD_KILL_LATCH_RESTORED", { bot: bot.spec.id, file: this.rel(bot.spec.hardKillFile), error: b.probeError });
+      }
+    }
   }
 
   /** The hard-kill latch holding `bot` down (its own, then the global one), or null. */
@@ -3669,15 +3785,8 @@ export class FleetSupervisor {
     this.haltNote = null;
     this.haltError = null;
     this.releaseOwnHaltMarkers();
-    if (ownerCleared && this.globalHardKilled) {
-      this.globalHardKilled = null;
-      this.emit("GLOBAL_HARD_KILL_LATCH_CLEARED", { by: "GLOBAL_HALT_CLEARED" });
-    }
+    // W69 round 4: lifting GLOBAL_HALT never clears a hard-kill latch (bot or global); only its HARD_KILL file does
     for (const bot of this.bots.values()) {
-      if (ownerCleared && bot.hardKilled?.heldBy === "GLOBAL_HALT") {
-        bot.hardKilled = null;
-        this.emit("BOT_HARD_KILL_LATCH_CLEARED", { bot: bot.spec.id, by: "GLOBAL_HALT_CLEARED" });
-      }
       if (ownerCleared) this.resetGasGrace(bot, "GLOBAL_HALT_CLEARED");
       if (bot.state === "DRAINING" && bot.alive() && bot.drainReason === "GLOBAL_HALT") {
         bot.state = "RUNNING";
@@ -3736,8 +3845,9 @@ export class FleetSupervisor {
     const safeReason = scrubSecrets(String(reason || "SIGNAL_KILLSWITCH")).slice(0, 160);
     if (hardKill) {
       // latched before any child is signalled: no reduce-only (or normal) start until the owner clears GLOBAL_HALT
-      this.globalHardKilled = { reason: safeReason, sinceMs: now };
-      this.emit("GLOBAL_HARD_KILL_LATCHED", { reason: safeReason });
+      this.globalHardKilled = { reason: safeReason, sinceMs: now, persisted: false, writeFailed: false };
+      this.persistHardKillLatch(this.globalHardKilled, this.paths.globalHardKill, {});
+      this.emit("GLOBAL_HARD_KILL_LATCHED", { reason: safeReason, persisted: this.globalHardKilled.persisted });
     }
     this.pendingGlobalHalt = this.haltText(now, safeReason);
     this.persistGlobalHalt();
@@ -4085,11 +4195,8 @@ export class FleetSupervisor {
           return;
         }
         if (this.mode === "run" && !this.safeProbe(bot.spec.haltFile).present && !this.checkImmediateKill(bot).present) {
-          if (bot.hardKilled?.heldBy === "HALT") {
-            bot.hardKilled = null; // the owner deleted the HALT this hard kill was held by
-            this.emit("BOT_HARD_KILL_LATCH_CLEARED", { bot: bot.spec.id, by: "HALT_CLEARED" });
-          }
-          if (this.hardKillHold(bot)) return; // still latched (a GLOBAL_HALT hard kill): stays down
+          // W69 round 4: a deleted (or never written) HALT never clears a hard kill; only its HARD_KILL file does
+          if (this.hardKillHold(bot)) return;
           this.releaseBotGasFloorEntriesOff(bot);
           bot.state = "PENDING";
           bot.consecutiveFailures = 0;

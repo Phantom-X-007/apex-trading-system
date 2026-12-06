@@ -2514,6 +2514,8 @@ describe("reduce-only restart: a held armed bot with an open position is spawned
   // ---------------------------------------------------------------------------------------------------------------
 
   /** Advances the injected clock and ticks `n` times: a latched bot must stay down however much time passes. */
+  /** A fresh gas reading at `ms` (the injected clock), so a held bot is not also held by stale gas telemetry. */
+  const gasAt = (w, ms) => fs.writeFileSync(path.join(w.dir, "keeper_status.json"), JSON.stringify({ gas_balance_base_units: "1000000000", gasObservedAtMs: ms }));
   const idle = (s, n = 10) => {
     for (let i = 0; i < n; i++) {
       s.clock.now += 10_000;
@@ -2521,7 +2523,7 @@ describe("reduce-only restart: a held armed bot with an open position is spawned
     }
   };
 
-  test("review R3 B-1: hardKillBot under GLOBAL_HALT latches the bot: no reduce-only restart until the owner clears GLOBAL_HALT", async (t) => {
+  test("review R3 B-1 / R4: hardKillBot under GLOBAL_HALT latches the bot: no restart until the owner deletes its HARD_KILL (not GLOBAL_HALT)", async (t) => {
     const w = world(t);
     w.goodGas();
     const s = supervise(t, w);
@@ -2539,18 +2541,28 @@ describe("reduce-only restart: a held armed bot with an open position is spawned
     assert.equal(s.of("BOT_REDUCE_ONLY_RESTART").length, 0);
     assert.deepEqual(s.of("BOT_REDUCE_ONLY_REFUSED").map((e) => e.reason), ["BOT_HARD_KILL_LATCH"], "refused once, not once per tick");
     assert.deepEqual([s.bot().hardKilled.heldBy, s.bot().hardKilled.reason], ["GLOBAL_HALT", "SIGNER_COMPROMISE"]);
+    assert.ok(fs.readFileSync(path.join(w.dir, "HARD_KILL"), "utf8").startsWith(fleet.HARD_KILL_LATCH_MARKER), "the latch is on disk");
 
-    // Only the owner clearing GLOBAL_HALT clears the latch; then the bot starts normally.
+    // R4: lifting GLOBAL_HALT no longer clears it.
     fs.rmSync(path.join(w.stateRoot, "GLOBAL_HALT"));
+    idle(s);
+    await sleep(100);
+    assert.notEqual(s.bot().hardKilled, null);
+    assert.equal(s.bot().totalStarts, 1);
+    assert.equal(s.of("BOT_HARD_KILL_LATCH_CLEARED").length, 0);
+
+    // Only the owner deleting HARD_KILL clears it; then the bot starts normally.
+    gasAt(w, s.clock.now); // the idle ticks aged the fixture's gas reading past its deadline
+    fs.rmSync(path.join(w.dir, "HARD_KILL"));
     s.sup.tick();
     assert.equal(s.bot().hardKilled, null);
-    assert.equal(s.of("BOT_HARD_KILL_LATCH_CLEARED").length, 1);
-    s.sup.tick();
-    const normal = await waitFor(() => w.starts()[1], "the normal start after the owner cleared GLOBAL_HALT");
+    assert.deepEqual(s.of("BOT_HARD_KILL_LATCH_CLEARED").map((e) => e.by), ["HARD_KILL_FILE_DELETED"]);
+    idle(s, 2);
+    const normal = await waitFor(() => w.starts()[1], "the normal start after the owner deleted HARD_KILL");
     assert.equal(normal.reduceOnly, null);
   });
 
-  test("review R3 B-1: triggerGlobalHalt({ hardKill: true }) latches globally: no reduce-only restart until the owner clears GLOBAL_HALT", async (t) => {
+  test("review R3 B-1 / R4: triggerGlobalHalt({ hardKill: true }) latches globally: no restart until the owner deletes <stateRoot>/HARD_KILL", async (t) => {
     const w = world(t);
     w.goodGas();
     const s = supervise(t, w);
@@ -2564,17 +2576,25 @@ describe("reduce-only restart: a held armed bot with an open position is spawned
     assert.equal(s.of("BOT_REDUCE_ONLY_RESTART").length, 0);
     assert.deepEqual(s.of("BOT_REDUCE_ONLY_REFUSED").map((e) => e.reason), ["GLOBAL_HARD_KILL_LATCH"]);
     assert.equal(s.of("GLOBAL_HARD_KILL_LATCHED").length, 1);
+    assert.ok(fs.readFileSync(path.join(w.stateRoot, "HARD_KILL"), "utf8").startsWith(fleet.HARD_KILL_LATCH_MARKER));
 
     fs.rmSync(path.join(w.stateRoot, "GLOBAL_HALT"));
+    idle(s);
+    await sleep(100);
+    assert.notEqual(s.sup.globalHardKilled, null, "R4: lifting GLOBAL_HALT never clears a hard kill");
+    assert.equal(s.bot().totalStarts, 1);
+
+    gasAt(w, s.clock.now); // the idle ticks aged the fixture's gas reading past its deadline
+    fs.rmSync(path.join(w.stateRoot, "HARD_KILL"));
     s.sup.tick();
     assert.equal(s.sup.globalHardKilled, null);
-    assert.equal(s.of("GLOBAL_HARD_KILL_LATCH_CLEARED").length, 1);
-    s.sup.tick();
-    const normal = await waitFor(() => w.starts()[1], "the normal start after the owner cleared GLOBAL_HALT");
+    assert.deepEqual(s.of("GLOBAL_HARD_KILL_LATCH_CLEARED").map((e) => e.by), ["HARD_KILL_FILE_DELETED"]);
+    idle(s, 2);
+    const normal = await waitFor(() => w.starts()[1], "the normal start after the owner deleted HARD_KILL");
     assert.equal(normal.reduceOnly, null);
   });
 
-  test("review R3 B-1: hardKillBot outside a halt writes the bot's HALT and holds it (reduce-only or normal) until the owner deletes it", async (t) => {
+  test("review R3 B-1 / R4: hardKillBot outside a halt writes HARD_KILL and the bot's HALT, and holds it until the owner deletes HARD_KILL", async (t) => {
     const w = world(t);
     w.goodGas();
     const s = supervise(t, w);
@@ -2590,14 +2610,192 @@ describe("reduce-only restart: a held armed bot with an open position is spawned
     assert.equal(s.bot().totalStarts, 1, "no process with the key ran again");
     assert.equal(s.of("BOT_REDUCE_ONLY_RESTART").length, 0);
     assert.deepEqual(s.of("BOT_REDUCE_ONLY_REFUSED").map((e) => e.reason), ["BOT_HARD_KILL_LATCH"]);
-    assert.deepEqual(s.sup.snapshot(s.clock.now).bots.meme_jito_bot.hard_kill_latch, { reason: "SIGNER_COMPROMISE", since_ms: s.bot().hardKilled.sinceMs, held_by: "HALT" });
+    const latch = s.sup.snapshot(s.clock.now).bots.meme_jito_bot.hard_kill_latch;
+    assert.deepEqual([latch.reason, latch.since_ms, latch.held_by, latch.persisted], ["SIGNER_COMPROMISE", s.bot().hardKilled.sinceMs, "HALT", true]);
+    assert.match(latch.file, /HARD_KILL$/);
 
+    // R4: deleting the HALT alone does not clear it.
     fs.rmSync(path.join(w.dir, "HALT"));
+    idle(s);
+    await sleep(100);
+    assert.notEqual(s.bot().hardKilled, null);
+    assert.equal(s.bot().totalStarts, 1);
+    gasAt(w, s.clock.now); // the idle ticks aged the fixture's gas reading past its deadline
+    fs.rmSync(path.join(w.dir, "HARD_KILL"));
     s.sup.tick();
-    assert.deepEqual(s.of("BOT_HARD_KILL_LATCH_CLEARED").map((e) => e.by), ["HALT_CLEARED"]);
-    s.sup.tick();
-    const normal = await waitFor(() => w.starts()[1], "the normal start after the owner deleted HALT");
+    assert.deepEqual(s.of("BOT_HARD_KILL_LATCH_CLEARED").map((e) => e.by), ["HARD_KILL_FILE_DELETED"]);
+    idle(s, 2);
+    const normal = await waitFor(() => w.starts()[1], "the normal start after the owner deleted HARD_KILL");
     assert.equal(normal.reduceOnly, null);
+  });
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Review round 4 (W69): the hard-kill latch is durable (HARD_KILL files) and only the owner deleting them clears it
+  // ---------------------------------------------------------------------------------------------------------------
+
+  /** A second supervisor on the same state (systemd Restart=on-failure, reboot, systemctl restart). */
+  const restart = async (t, s, w) => {
+    await s.sup.shutdown("simulated_supervisor_restart");
+    return supervise(t, w);
+  };
+
+  test("review R4 B-R4-1A: a supervisor restart under GLOBAL_HALT after triggerGlobalHalt({ hardKill: true }) spawns nothing", async (t) => {
+    const w = world(t);
+    w.goodGas();
+    const s = supervise(t, w);
+    s.sup.start("run");
+    await waitFor(() => w.starts()[0], "the normal start");
+    s.sup.triggerGlobalHalt("SIGNER_COMPROMISE", { hardKill: true });
+    await waitFor(() => !s.bot().alive(), "the bot hard-killed");
+    const s2 = await restart(t, s, w);
+    s2.sup.start("run");
+    assert.notEqual(s2.sup.globalHardKilled, null, "the latch is restored from <stateRoot>/HARD_KILL");
+    assert.equal(s2.of("GLOBAL_HARD_KILL_LATCH_RESTORED").length, 1);
+    idle(s2);
+    await sleep(150); // a respawned child would have reported by now
+    assert.equal(w.starts().length, 1, "old code: the compromised signer was respawned (reduce-only, armed)");
+    assert.equal(s2.of("BOT_REDUCE_ONLY_RESTART").length, 0);
+    const refusals = s2.of("BOT_REDUCE_ONLY_REFUSED").map((e) => e.reason); // one shared event log across both supervisors
+    assert.ok(refusals.length >= 1 && refusals.every((r) => r === "GLOBAL_HARD_KILL_LATCH"), JSON.stringify(refusals));
+    // GLOBAL_HALT lifted after the restart: still nothing until HARD_KILL is deleted.
+    fs.rmSync(path.join(w.stateRoot, "GLOBAL_HALT"));
+    idle(s2);
+    await sleep(100);
+    assert.equal(w.starts().length, 1);
+  });
+
+  test("review R4 B-R4-1B: a supervisor restart after hardKillBot outside a halt spawns nothing (HARD_KILL + its HALT on disk)", async (t) => {
+    const w = world(t);
+    w.goodGas();
+    const s = supervise(t, w);
+    s.sup.start("run");
+    await waitFor(() => w.starts()[0], "the normal start");
+    s.sup.hardKillBot("meme_jito_bot", "SIGNER_COMPROMISE");
+    await waitFor(() => !s.bot().alive(), "the bot hard-killed");
+    const s2 = await restart(t, s, w);
+    s2.sup.start("run");
+    assert.notEqual(s2.bot().hardKilled, null);
+    assert.equal(s2.of("BOT_HARD_KILL_LATCH_RESTORED").length, 1);
+    idle(s2);
+    await sleep(150);
+    assert.equal(w.starts().length, 1, "old code: respawned despite the HARD_KILL HALT marker");
+    // Deleting the HALT after the restart: still nothing.
+    fs.rmSync(path.join(w.dir, "HALT"));
+    idle(s2);
+    await sleep(100);
+    assert.equal(w.starts().length, 1);
+    assert.equal(s2.bot().state, "BOT_HALTED");
+  });
+
+  test("review R4 B-R4-2A: lifting GLOBAL_HALT while the owner's bot HALT stays never clears hardKillBot's latch (no reduce-only respawn)", async (t) => {
+    const w = world(t);
+    w.goodGas();
+    const s = supervise(t, w);
+    s.sup.start("run");
+    await waitFor(() => w.starts()[0], "the normal start");
+    fs.writeFileSync(path.join(w.dir, "HALT"), "OWNER_HALT: compromised key\n");
+    fs.writeFileSync(path.join(w.stateRoot, "GLOBAL_HALT"), "pause fleet\n");
+    s.sup.tick();
+    s.sup.hardKillBot("meme_jito_bot", "SIGNER_COMPROMISE");
+    await waitFor(() => !s.bot().alive(), "the bot hard-killed");
+    fs.rmSync(path.join(w.stateRoot, "GLOBAL_HALT"));
+    idle(s);
+    await sleep(150);
+    assert.equal(w.starts().length, 1, "old code: maybeReduceOnlyRestart under the owner's HALT respawned it");
+    assert.notEqual(s.bot().hardKilled, null);
+    assert.equal(s.of("BOT_HARD_KILL_LATCH_CLEARED").length, 0);
+    assert.equal(s.of("BOT_REDUCE_ONLY_RESTART").length, 0);
+  });
+
+  test("review R4 B-R4-2B: a failed HARD_KILL / HALT write keeps the latch, nothing spawns, and the write is retried every tick", async (t) => {
+    const w = world(t);
+    w.goodGas();
+    const s = supervise(t, w);
+    s.sup.start("run");
+    await waitFor(() => w.starts()[0], "the normal start");
+    let failing = true;
+    let attempts = 0;
+    const real = s.sup.writeHardKillFile.bind(s.sup);
+    s.sup.writeHardKillFile = (file, text) => {
+      attempts += 1;
+      if (failing) throw Object.assign(new Error("no space"), { code: "ENOSPC" });
+      return real(file, text);
+    };
+    s.sup.writeBotHalt = (bot) => s.sup.emit("BOT_HALT_WRITE_FAILED", { bot: bot.spec.id, error: "ENOSPC" });
+    s.sup.hardKillBot("meme_jito_bot", "SIGNER_COMPROMISE");
+    await waitFor(() => !s.bot().alive(), "the bot hard-killed");
+    assert.equal(fs.existsSync(path.join(w.dir, "HARD_KILL")), false);
+    assert.equal(fs.existsSync(path.join(w.dir, "HALT")), false);
+    idle(s);
+    await sleep(150);
+    assert.equal(w.starts().length, 1, "old code: the missing HALT read as an owner deletion and a NORMAL armed bot started");
+    assert.notEqual(s.bot().hardKilled, null);
+    assert.equal(s.bot().hardKilled.writeFailed, true);
+    assert.ok(attempts >= 10, `retried every tick (attempts ${attempts})`);
+    assert.equal(s.of("HARD_KILL_FILE_WRITE_FAILED").length, 1, "one event per failure episode, not one per tick");
+    // The disk frees up: the next tick lands the file; the latch holds until the owner deletes it.
+    failing = false;
+    s.sup.tick();
+    assert.ok(fs.readFileSync(path.join(w.dir, "HARD_KILL"), "utf8").startsWith(fleet.HARD_KILL_LATCH_MARKER));
+    assert.equal(s.bot().hardKilled.persisted, true);
+    idle(s);
+    await sleep(100);
+    assert.equal(w.starts().length, 1);
+  });
+
+  test("review R4 B-R4-2B: an ENOSPC text write still lands an EMPTY HARD_KILL (O_CREAT|O_EXCL), which holds the latch across a restart", async (t) => {
+    const w = world(t);
+    w.goodGas();
+    const s = supervise(t, w);
+    s.sup.start("run");
+    await waitFor(() => w.starts()[0], "the normal start");
+    const file = path.join(w.dir, "HARD_KILL");
+    t.mock.method(fs, "writeFileSync", function (target, ...rest) {
+      if (typeof target === "number" || String(target).includes(".HARD_KILL.")) throw Object.assign(new Error("no space"), { code: "ENOSPC" });
+      return fs.writeFileSync.mock.original.call(this, target, ...rest);
+    });
+    s.sup.hardKillBot("meme_jito_bot", "SIGNER_COMPROMISE");
+    t.mock.restoreAll();
+    await waitFor(() => !s.bot().alive(), "the bot hard-killed");
+    assert.equal(fs.existsSync(file), true);
+    assert.equal(fs.statSync(file).size, 0, "the empty fallback landed");
+    assert.equal(s.bot().hardKilled.persisted, true);
+    const s2 = await restart(t, s, w);
+    s2.sup.start("run");
+    idle(s2);
+    await sleep(150);
+    assert.equal(w.starts().length, 1);
+    assert.notEqual(s2.bot().hardKilled, null);
+  });
+
+  test("review R4: the owner deleting HARD_KILL (after a restart) resumes normal behaviour; a probe error never clears it", async (t) => {
+    const w = world(t);
+    w.goodGas();
+    const s = supervise(t, w);
+    s.sup.start("run");
+    await waitFor(() => w.starts()[0], "the normal start");
+    s.sup.hardKillBot("meme_jito_bot", "SIGNER_COMPROMISE");
+    await waitFor(() => !s.bot().alive(), "the bot hard-killed");
+    const s2 = await restart(t, s, w);
+    s2.sup.start("run");
+    // An unreadable HARD_KILL (EACCES) is not a deletion.
+    const file = path.join(w.dir, "HARD_KILL");
+    const realProbe = s2.sup.probe;
+    s2.sup.probe = (f) => (f === file ? { present: false, error: "EACCES" } : realProbe(f));
+    fs.rmSync(path.join(w.dir, "HALT"));
+    idle(s2);
+    await sleep(100);
+    assert.notEqual(s2.bot().hardKilled, null);
+    assert.equal(w.starts().length, 1);
+    s2.sup.probe = realProbe;
+    fs.rmSync(file);
+    s2.sup.tick();
+    assert.equal(s2.bot().hardKilled, null);
+    assert.deepEqual(s2.of("BOT_HARD_KILL_LATCH_CLEARED").map((e) => e.by), ["HARD_KILL_FILE_DELETED"]);
+    idle(s2, 2);
+    const normal = await waitFor(() => w.starts()[1], "the normal start after the owner deleted HARD_KILL");
+    assert.equal(normal.reduceOnly, null);
+    assert.equal(s2.bot().state, "RUNNING");
   });
 
   for (const hold of ["HALT", "GLOBAL_HALT"]) {

@@ -69,6 +69,8 @@ python scripts/zero_cap_fleet_cli.py --show-halt-commands
 
 Run the printed PowerShell or Linux command from the active runner's repository root. If its state directory or HALT path is overridden, use the path the deployed process actually checks. The CLI prints the commands without creating markers. Confirm the process acknowledges the stop. For suspected operator-key compromise, use the separate cold-owner contract pause procedure. For a pending submission, reconcile the nonce or external signer fingerprint before clearing any marker.
 
+A fleet supervisor hard kill (`hardKillBot()`, or a global halt with `hardKill: true`) is durable: it writes `state/paper/<bot>/HARD_KILL` (one bot) or `state/paper/HARD_KILL` (the fleet) before any process is signalled, and while either file exists nothing with that key starts, reduce-only or not, across supervisor restarts and reboots. Removing `GLOBAL_HALT` or the bot's `HALT` does not undo it. To undo a hard kill, the owner deletes the `HARD_KILL` file after the key has been rotated or cleared; delete the bot's `HALT` too if the hard kill wrote one (first line `APEX_FLEET_HARD_KILL_HALT`). If the supervisor could not write the file (disk full), it keeps the kill in memory, retries every tick and starts nothing.
+
 When the rolling revert-gas breaker trips, preserve the HALT file, receipts, breaker state and logs. Diagnose the gas burn and verify the current balance, RPC chain, block lag and pending submissions. Recheck the configured window and streak policy. Repair corrupt state using the runner's documented procedure and retain the original incident evidence. Resume with explicit owner approval, first disarmed, then with fresh telemetry and a new successful simulation.
 
 ### Telemetry files
