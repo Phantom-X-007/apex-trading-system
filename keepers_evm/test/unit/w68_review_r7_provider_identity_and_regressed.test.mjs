@@ -476,3 +476,48 @@ test("r8 P1-1 warm scan: the active endpoint glitches to a +30 s fork for one cy
   assert.deepEqual([s3.staleReason, s3.anchorBlocked], [null, null], "the next honest cycle is admitted");
   resetFailoverHealth();
 });
+
+// =====================================================================================================================
+// r9: a refused wall-future fork never raises the floor, with or without the honest host's Date, and even when the
+// anchor alone would call it current (PC clock a few seconds slow)
+// =====================================================================================================================
+async function r9Fork({ honestDate, pcSlowS = 0, forkLeadS = 30 }) {
+  const A = "https://rpc.ankr.com/eth/K1";
+  const H = "https://mainnet.infura.io/v3/K2";
+  let glitch = false;
+  let utc = T;
+  let mono = 0;
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (glitch && url === A) return nodeReply(body, { number: 22_000_000, hash: hashOf(`fork-${forkLeadS}`), timestamp: utc + forkLeadS }, null);
+    return nodeReply(body, honestAt(utc), url === H && honestDate ? httpDate(utc) : null);
+  };
+  const health = new Map();
+  const mk = () => makeFailoverEvmRpc([A, H], { expectedChainId: 1, fetchImpl, health, retries: 0, now: () => (utc - pcSlowS) * 1_000, monotonicNow: () => mono });
+  resetFailoverHealth();
+  const step = async (dt) => { utc += dt; mono += dt * 1_000; const s = await openScan(mk(), { expectedChainId: 1 }); await touch(s); return s; };
+  const s1 = await openScan(mk(), { expectedChainId: 1 });
+  await touch(s1);
+  await step(12);
+  glitch = true;
+  const s2 = await step(12);
+  const floorAfterS2 = health.get(headEvidenceKey(1)).maxNumber;
+  glitch = false;
+  const s3 = await step(12);
+  resetFailoverHealth();
+  return { s2Block: s2.block.number, floorAfterS2, s3Stale: s3.staleReason, s3Blocked: s3.anchorBlocked };
+}
+
+test("r9 P1-1: a +30 s fork on the active endpoint while the honest provider sends NO Date is refused and never raises the floor; the next honest cycle is admitted (reviewer: fork chosen and attested, HEAD_REGRESSED until deadman)", async () => {
+  const r = await r9Fork({ honestDate: false });
+  assert.ok(r.floorAfterS2 < 22_000_000n, `floor ${r.floorAfterS2}`);
+  assert.deepEqual([r.s3Stale, r.s3Blocked], [null, null]);
+});
+
+test("r9 P1-2: PC clock 8 s slow (healthy), a fork wall-future but anchor-current is never attested; the next honest cycle is admitted (reviewer: honest provider never asked, floor poisoned)", async () => {
+  for (const honestDate of [true, false]) {
+    const r = await r9Fork({ honestDate, pcSlowS: 8, forkLeadS: 12 });
+    assert.ok(r.floorAfterS2 < 22_000_000n, `Date=${honestDate}: floor ${r.floorAfterS2}`);
+    assert.deepEqual([r.s3Stale, r.s3Blocked], [null, null], `Date=${honestDate}`);
+  }
+});

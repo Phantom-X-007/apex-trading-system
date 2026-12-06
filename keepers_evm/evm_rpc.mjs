@@ -1222,7 +1222,10 @@ export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS 
   // override, e.g. corroborating hosts, cleared only the anchor's verdict) is two clocks against it: never evidence,
   // never attested, never an anchor reset (a one-cycle glitch of two endpoints to a forked head would otherwise poison
   // the chain's floor and anchor for the life of the process).
-  const wallAndAnchorFuture = staleReason === "FUTURE_BLOCK_TIMESTAMP" && anchorFutureRaw;
+  const anchorWallValid = ev && Number.isFinite(ev.anchorWallSkewS) && ev.anchorWallSkewS <= FUTURE_SKEW_S;
+  const wallAndAnchorFuture =
+    staleReason === "FUTURE_BLOCK_TIMESTAMP" &&
+    (anchorFutureRaw || (anchorLeadS !== null && (anchorLeadS > FUTURE_SKEW_S || (anchorWallValid && anchorLeadS > 0))));
   if (httpDateFuture || anchorFuture || wallAndAnchorFuture || (staleReason !== null && staleReason !== "FUTURE_BLOCK_TIMESTAMP")) scan.withholdEvidence?.();
   // only the WALL clock says "future" (Date and anchor do not): this PC's clock may be slow, so the head may still
   // become evidence through one attestation-only batch
@@ -1361,6 +1364,9 @@ function chainHeadEvidence(health, chainId) {
   if (!Number.isFinite(ev.anchorOffsetS) || !Number.isFinite(ev.anchorMonoS)) {
     ev.anchorOffsetS = null;
     ev.anchorMonoS = null;
+    ev.anchorWallSkewS = null;
+  } else if (!Number.isFinite(ev.anchorWallSkewS)) {
+    ev.anchorWallSkewS = null;
   }
   health.set(key, ev);
   return ev;
@@ -1378,7 +1384,7 @@ function anchorUpAt(ev, monoS) {
   return ev.anchorOffsetS + MONOTONIC_DRIFT_PER_S * Math.max(0, monoS - ev.anchorMonoS);
 }
 
-function recordAttestedHead(ev, block, monoS, { reset = false } = {}) {
+function recordAttestedHead(ev, block, monoS, { reset = false, wallS = null } = {}) {
   if (ev.maxNumber === null || block.number > ev.maxNumber) ev.maxNumber = block.number;
   const offset = Number(block.timestamp) - monoS;
   const anchor = anchorAt(ev, monoS);
@@ -1386,6 +1392,7 @@ function recordAttestedHead(ev, block, monoS, { reset = false } = {}) {
   if (reset || anchor === null || offset > anchor) {
     ev.anchorOffsetS = offset;
     ev.anchorMonoS = monoS;
+    ev.anchorWallSkewS = Number.isFinite(wallS) ? Number(block.timestamp) - wallS : null;
   }
 }
 
@@ -1626,9 +1633,11 @@ export function makeFailoverEvmRpc(
     const tsOf = (v) => Number(v.block.timestamp);
     const dateFuture = (v) => v.httpDateS !== null && tsOf(v) - v.httpDateS > FUTURE_SKEW_S;
     let wallS = Number(now()) / 1000;
+    const wallSkewBase = chainEv.anchorWallSkewS !== null && chainEv.anchorWallSkewS > FUTURE_SKEW_S ? chainEv.anchorWallSkewS : 0;
     const futureSuspect = (v) => {
       const lead = leadOf(v) ?? -Infinity;
-      return dateFuture(v) || lead > futureLead || (lead > FUTURE_SKEW_S && Number.isFinite(wallS) && tsOf(v) - wallS > FUTURE_SKEW_S);
+      const wallAhead = Number.isFinite(wallS) && tsOf(v) - wallS > FUTURE_SKEW_S;
+      return dateFuture(v) || lead > futureLead || (wallAhead && (lead > FUTURE_SKEW_S || (chainEv.anchorOffsetS !== null && tsOf(v) - wallS - wallSkewBase > FUTURE_SKEW_S)));
     };
     if (verified.length && multi && !askedAll && verified.some(futureSuspect)) {
       const asked = new Set([...verified.map((v) => v.idx), ...failures.keys()]);
@@ -1672,7 +1681,15 @@ export function makeFailoverEvmRpc(
     // Review r7 P1-2a: the wall clock demotes a head it puts in the future only while ANOTHER verified head's own
     // current Date agrees with the wall clock (two independent clocks against one head; covers a cold start, where
     // there is no anchor yet, e.g. a Date-less backup serving a forked +24 h head next to an honest host).
-    const wallFutureVouched = (v) => Number.isFinite(wallS) && tsOf(v) - wallS > FUTURE_SKEW_S && verified.some((w) => w.idx !== v.idx && dateVouches(w));
+    const anchorCurrent = (w) =>
+      anchor !== null &&
+      anchor - (tsOf(w) - monoS) <= maxAge &&
+      (leadOf(w) ?? -Infinity) <= futureLead &&
+      (chainEv.maxNumber === null || w.block.number + HEAD_REORG_TOLERANCE_BLOCKS >= chainEv.maxNumber);
+    const wallFutureVouched = (v) =>
+      Number.isFinite(wallS) &&
+      tsOf(v) - wallS > FUTURE_SKEW_S &&
+      verified.some((w) => w.idx !== v.idx && (dateVouches(w) || (hostOf[w.idx] !== hostOf[v.idx] && !dateFuture(w) && wallAgrees(w) && anchorCurrent(w))));
     const futureDated = (v) => dateFuture(v) || anchorFutureOf(v) || wallFutureVouched(v);
     const dated = verified.filter((v) => !futureDated(v));
     const eligible = dated.length ? dated : verified;
@@ -1722,6 +1739,7 @@ export function makeFailoverEvmRpc(
       anchorLeadS,
       anchorFutureOverride,
       anchorStaleOverride,
+      anchorWallSkewS: chainEv.anchorWallSkewS,
       httpDateS: chosen.httpDateS,
     });
     return makeScan(readers[idx], {
@@ -1730,7 +1748,7 @@ export function makeFailoverEvmRpc(
       endpoint: redactedOf(idx),
       attest: true, // every Multicall3 batch of the scan attests its own chain id, block number and parent hash
       headEvidence,
-      onAttested: () => recordAttestedHead(chainEv, chosen.block, monoS, { reset: resetAnchor }),
+      onAttested: () => recordAttestedHead(chainEv, chosen.block, monoS, { reset: resetAnchor, wallS }),
       // openScan's verdict on whether the anchor ALONE refused this head: kept per chain (since when) until a scan of
       // the chain is no longer refused by the anchor alone; returned so the caller can surface it (never silent)
       onAnchorVerdict: (blocked) => noteAnchorBlocked(chainEv, blocked, now()),
