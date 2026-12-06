@@ -140,6 +140,8 @@ const mixedSrc = (extra = {}, pools = MIXED) => ({
 });
 
 const brSettings = (env = {}) => keeperBackrunMultihopSettings(env);
+/** What profitToWei keeps away from the signer at the default settings: the minimum net profit, all but 1 wei. */
+const RESERVE = keeperBackrunMultihopSettings({}).minNetProfitWei - 1n;
 const noKeepers = { KEEPER_ENABLE_PEGKEEPER: "0", KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0" };
 const refusal = (code) => (e) => e?.code === code;
 
@@ -249,8 +251,9 @@ describe("W68 E2E: standalone mixed-decimal DAI(18) -> USDC(6) -> WBTC(8) -> DAI
       [TOKENS.USDC.address, TOKENS.WBTC.address],
       [TOKENS.WBTC.address, TOKENS.DAI.address],
     ]);
-    // exact decimals-aware floor conversion: 3,000 DAI -> 1 ETH (floor)
-    assert.equal(a.signerPlan.v3.profitToWei(3_000n * W), (3_000n * W * (W / 3_000n)) / W);
+    // exact decimals-aware floor conversion: 3,000 DAI -> 1 ETH (floor), less the reserved minimum net profit
+    assert.equal(a.signerPlan.v3.profitToWei(3_000n * W), (3_000n * W * (W / 3_000n)) / W - RESERVE);
+    assert.equal(a.signerPlan.expectedProfitWei, a.netProfitWei, "the signer is handed the true net, never a clamp");
 
     await withLiveSession(flashExecutor(a.minProfit * 2n), async ({ live, mock, config }) => {
       config.backrunMultihop = brSettings({ KEEPER_BACKRUN_MULTIHOP_LIVE_PLANS: "1" });
@@ -290,7 +293,7 @@ describe("W68 P0-2: anchor decimals are explicit and exact", () => {
     assert.equal(a.netProfitWei, exactNet);
     assert.ok(a.netProfitWei > W / 100n && a.netProfitWei < e18(10), `plausible ETH net ${a.netProfitWei}`);
     assert.equal(decodeFlash(a.signerPlan.data)[2], TOKENS.USDC.address);
-    assert.equal(a.signerPlan.v3.profitToWei(3_000n * 10n ** 6n), (3_000n * 10n ** 6n * (W / 3_000n)) / 10n ** 6n, "3,000 USDC -> ~1 ETH");
+    assert.equal(a.signerPlan.v3.profitToWei(3_000n * 10n ** 6n), (3_000n * 10n ** 6n * (W / 3_000n)) / 10n ** 6n - RESERVE, "3,000 USDC -> ~1 ETH");
   });
 
   it("a 27-decimal anchor with < $1 real profit is rejected (no hallucinated ETH)", () => {
@@ -350,28 +353,43 @@ describe("W68 P0-3: L1 data fee on every non-L1 chain, in the cost cap, the reve
     assert.deepEqual(tight.rejected.map((r) => r.reason), ["REVERT_BUDGET_EXHAUSTED"]);
   });
 
-  it("Base: the on-chain minProfit floor covers L1 + L2 worst + min net; slippage inside the haircut is refused (0 broadcasts)", async () => {
+  it("Base: the on-chain minProfit floor covers L1 + L2 worst + min net; the plan is shadow-only (never a signer plan)", () => {
     const l1 = 13_000_000_000_000_000n;
     const src = baseSrc(l1);
     const out = planKeeperBackrunMultihopOverdrive(src, brSettings());
-    assert.equal(out.signerPlans.length, 1, jsonBig(out.rejected));
+    assert.equal(out.accepted.length, 1, jsonBig(out.rejected));
+    assert.deepEqual(out.signerPlans, [], "a rollup plan is never a signer plan");
     const a = out.accepted[0];
+    assert.equal(a.forwardable, false);
+    assert.equal(a.shadowReason, "ROLLUP_SIGNER_L1_FEE_REQUIRED");
     const haircutMin = engineCycle(src, DAI_ANCHOR).minProfit;
     const need = l1 + a.bid.l2WorstCaseWei + brSettings().minNetProfitWei;
     assert.ok(a.signerPlan.v3.floor > haircutMin, "the fee floor binds above the 10 % haircut here");
     assert.equal(a.signerPlan.v3.floor, (need * 10n ** 18n + DAI_ANCHOR.weiPerTokenWad - 1n) / DAI_ANCHOR.weiPerTokenWad, "ceil(wei -> DAI atoms)");
-    // profitToWei is net of the L1 fee: at minProfit the signer may spend at most the L2 worst case + the min net
-    assert.ok(a.signerPlan.v3.profitToWei(a.signerPlan.v3.floor) >= need - l1, "even at minProfit the tx nets >= minNetProfitWei");
-    assert.ok(a.signerPlan.v3.profitToWei(a.signerPlan.v3.floor) < need - l1 + DAI_ANCHOR.weiPerTokenWad, "and never counts the L1 fee as spendable");
+    // profitToWei keeps the L1 fee and the minimum net (all but 1 wei) away from the signer: at minProfit it could
+    // spend the L2 worst case + 1 wei and nothing more
+    const spendable = a.signerPlan.v3.profitToWei(a.signerPlan.v3.floor);
+    assert.ok(spendable >= a.bid.l2WorstCaseWei + 1n, "the planner's own worst case still fits");
+    assert.ok(spendable < a.bid.l2WorstCaseWei + 1n + DAI_ANCHOR.weiPerTokenWad, "and neither the L1 fee nor the minimum net is spendable");
     assert.equal(decodeFlash(a.signerPlan.data)[6], a.signerPlan.v3.floor);
-    // realised profit slipped to the engine's haircut minimum: above the haircut, below the fee floor -> refused
+  });
+
+  it("Ethereum: realised profit that slipped below the fee floor (inside the 10 % haircut) is refused, 0 broadcasts", async () => {
+    // a small (60,600) dislocation with no rival history: about 64 DAI gross, 0.016 ETH net
+    const src = mixedSrc({ auctionContext: { chainId: 1, baseFeeWei: 10n * GWEI } }, mixedPools(60_600n));
+    const out = planKeeperBackrunMultihopOverdrive(src, brSettings());
+    assert.equal(out.signerPlans.length, 1, jsonBig(out.rejected));
+    const a = out.accepted[0];
+    const haircutMin = engineCycle(src, DAI_ANCHOR).minProfit;
+    assert.ok(a.signerPlan.v3.floor > haircutMin, "the fee floor binds above the 10 % haircut here");
+    assert.equal(a.signerPlan.v3.floor, ((a.bid.l2WorstCaseWei + brSettings().minNetProfitWei) * 10n ** 18n + DAI_ANCHOR.weiPerTokenWad - 1n) / DAI_ANCHOR.weiPerTokenWad, "ceil(L2 worst + min net -> DAI atoms)");
     await withLiveSession(flashExecutor(haircutMin), async ({ live, mock, config }) => {
       config.backrunMultihop = brSettings({ KEEPER_BACKRUN_MULTIHOP_LIVE_PLANS: "1" });
       const cyc = await runKeeperCycle({ config, live, backrunMultihop: src, now: () => 1_000 });
       assert.equal(cyc.liveExecution.broadcast, 0, jsonBig(cyc.liveExecution.results));
       assert.match(cyc.liveExecution.results[0].reason, /PROBED_PROFIT_BELOW_FLOOR/);
       assert.equal(mock.state.relayLog.length, 0);
-    }, { chainId: 8453, baseFeeWei: BASE_FEE });
+    });
   });
 
   it("an L1 fee larger than the floor can be reached refuses (no guaranteed-negative tx)", () => {
@@ -386,16 +404,19 @@ describe("W68 P1-1: EIP-55 checksummed pools, tokens and anchors are canonical",
     const CS_USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
     const CS_DAI = "0x6B175474E89094C44Da98b954EedeAC495271d0F";
     const CS_WETH = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2";
-    const CURVE_ID = "0x1111111111111111111111111111111111111AbC";
-    const FLUID_ID = "0x2222222222222222222222222222222222222dEf";
-    const UNI_ID = "0x3333333333333333333333333333333333333aBc";
+    const CURVE_ID = S.toChecksumAddress("0x1111111111111111111111111111111111111abc");
+    const FLUID_ID = S.toChecksumAddress("0x2222222222222222222222222222222222222def");
+    const UNI_ID = S.toChecksumAddress("0x3333333333333333333333333333333333333abc");
+    for (const id of [CURVE_ID, FLUID_ID, UNI_ID]) assert.notEqual(id, id.toLowerCase(), "a real mixed-case checksum");
     const pools = [
       { id: UNI_ID, kind: "v2", token0: CS_WETH, token1: CS_USDC, feePpm: 3_000n, reserve0: e18(10_000), reserve1: e18(30_000_000) },
       { id: CURVE_ID, kind: "curve", token0: CS_USDC, token1: CS_DAI, feePpm: 100n, amp: 200n, balances: [e18(50_000_000), e18(50_000_000)] },
       { id: FLUID_ID, kind: "fluid", token0: CS_DAI, token1: CS_WETH, feePpm: 500n, imaginaryReserve0: e18(24_000_000), imaginaryReserve1: e18(8_276), realReserve0: e18(12_000_000), realReserve1: e18(4_138) },
     ];
     const src = {
-      chainId: 1, executor: EXECUTOR, tokens: {}, stepTargetAllowlist: STEP_TARGETS,
+      chainId: 1, executor: EXECUTOR, stepTargetAllowlist: STEP_TARGETS,
+      // an address-keyed registry (EIP-55 keys, `address` omitted): every pool token is found by its contract address
+      tokens: { [CS_USDC]: { decimals: 18 }, [CS_DAI]: { decimals: 18 }, [CS_WETH]: { decimals: 18 } },
       poolSteps: { [UNI_ID]: { kind: "uniV3ExactInputSingle", router: ROUTER_V2, fee: 3_000 }, [CURVE_ID]: { kind: "curveExchange", pool: CURVE_POOL }, [FLUID_ID]: { kind: "fluidSwapIn", dex: FLUID_DEX } },
       pools, poolAllowlist: pools.map((p) => p.id), dirtyPools: [FLUID_ID],
       anchors: [{ token: CS_WETH, decimals: 18, weiPerTokenWad: W }],
@@ -671,172 +692,343 @@ describe("W68 P1-3: revert budget order and cascade + multi-hop merge", () => {
 });
 
 // =====================================================================================================================
-// PR #728 review round 2 (head 9c554fea): F1 signer boundary, F2 token-map canonicalisation, F3 shared revert budget.
-// Every test below fails on 9c554fea.
+// PR #728 review rounds 2 + 3 (round 3 head 393eacc7). Round 3 drops the assumption both earlier fixes shared, that
+// the runner can make rollup execution safe without signer support: rollup plans are shadow-only, the profit clamp is
+// gone, and the signer's own cost cap is the bound. Tests marked "fails on 393eacc7" are the round-3 regressions.
 // =====================================================================================================================
 
-describe("PR #728 F1 (P0): what the signer consumes is net of the L1 data fee and bounded by the cost cap", () => {
-  const BASE_FEE = 10_000_000n; // 0.01 gwei
+/** Reviewer round-3 fixture: a 2-hop USDC(6) -> DAI(18) -> USDC(6) arb on two v2 pools, sized by reserves. */
+const usdcArbSrc = ({ chainId = 1, planBaseFeeWei = 10n * GWEI, reservesUsd = 10_000_000n, dislocationBps = 300n, l1DataFeeWei, extra = {} } = {}) => ({
+  chainId, executor: EXECUTOR, tokens: TOKENS, stepTargetAllowlist: STEP_TARGETS,
+  poolSteps: { P1_USDC_DAI: { kind: "uniV3ExactInputSingle", router: ROUTER_V3, fee: 100 }, P2_DAI_USDC: { kind: "uniV3ExactInputSingle", router: ROUTER_V2, fee: 100 } },
+  pools: [
+    { id: "P1_USDC_DAI", kind: "v2", token0: "USDC", token1: "DAI", feePpm: 100n, reserve0: reservesUsd * 10n ** 6n, reserve1: reservesUsd * 10n ** 18n },
+    { id: "P2_DAI_USDC", kind: "v2", token0: "DAI", token1: "USDC", feePpm: 100n, reserve0: reservesUsd * 10n ** 18n, reserve1: (reservesUsd * (10_000n + dislocationBps) * 10n ** 6n) / 10_000n },
+  ],
+  poolAllowlist: ["P1_USDC_DAI", "P2_DAI_USDC"], dirtyPoolIds: ["P2_DAI_USDC"],
+  anchors: [{ token: "USDC", decimals: 6, weiPerTokenWad: W / 2_500n }],
+  lenders: [{ name: "MORPHO", feeBps: 0n, liquidity: { USDC: 50_000_000n * 10n ** 6n }, flashKind: "MORPHO", provider: A(0xb0b) }],
+  maxHops: 2n,
+  auctionContext: { chainId, baseFeeWei: planBaseFeeWei, nativeUsdWad: 2_500n * W, ...(l1DataFeeWei === undefined ? {} : { l1DataFeeWei }) },
+  ...extra,
+});
+const usdcWei = (atoms) => (atoms * (W / 2_500n)) / 10n ** 6n; // independent of the plan's own profitToWei
+// the harness runs relays mode with KEEPER_BUNDLE_BLOCKS=2: the signer judges profit at this base-fee bound
+const windowBase = (b) => [0, 1].reduce((x) => (x * 1_125n + 999n) / 1_000n, b);
+
+/** One armed cycle through the real openKeeperLive -> evm_live_signer.executeOne; the signed tx (or null) + the cycle. */
+async function signOnce({ src, chainId = 1, baseFeeWei, estimateGas, actual, extraEnv = {}, brEnv = {}, cascade = null, casEnv = null }) {
+  let res = null;
+  await withLiveSession(flashExecutor(actual), async ({ live, mock, config }) => {
+    config.backrunMultihop = brSettings({ KEEPER_BACKRUN_MULTIHOP_LIVE_PLANS: "1", ...brEnv });
+    if (casEnv) config.cascade = keeperCascadeSettings(casEnv);
+    const cyc = await runKeeperCycle({ config, live, backrunMultihop: src, ...(cascade ? { cascade } : {}), now: () => 1_000 });
+    const raws = [...new Set(mock.bundleTxs())]; // one bundle per relay and target block: the distinct signed txs
+    assert.equal(cyc.liveExecution.broadcast, raws.length);
+    assert.equal(mock.state.sequencerLog.length, 0);
+    res = {
+      cyc, sent: raws.map((r) => S.parseSignedEip1559(r).tx), tx: raws[0] ? S.parseSignedEip1559(raws[0]).tx : null,
+      reason: cyc.liveExecution.results[0]?.reason ?? null, relayed: mock.state.relayLog.length, pending: live.statusFields().liveSigner.chains[String(chainId)].pending,
+    };
+  }, { chainId, baseFeeWei, estimateGas, extraEnv });
+  return res;
+}
+
+describe("PR #728 round 3 (design): rollup plans are shadow-only; nothing off the no-data-fee list reaches the signer", () => {
+  const rollup = (chainId, l1 = 100_000_000_000_000n) => usdcArbSrc({ chainId, planBaseFeeWei: 10_000_000n, l1DataFeeWei: l1 });
+
+  it("planner: Base, Arbitrum and an unknown chain are planned, scored and reported, never a signer plan (fails on 393eacc7)", () => {
+    for (const chainId of [8453, 42161, 777_777]) {
+      const out = planKeeperBackrunMultihopOverdrive(rollup(chainId), brSettings({ KEEPER_BACKRUN_MULTIHOP_LIVE_PLANS: "1" }));
+      assert.equal(out.accepted.length, 1, `${chainId}: ${jsonBig(out.rejected)}`);
+      const a = out.accepted[0];
+      assert.equal(a.forwardable, false, String(chainId));
+      assert.equal(a.shadowReason, "ROLLUP_SIGNER_L1_FEE_REQUIRED", String(chainId));
+      assert.ok(a.netProfitWei > 0n && a.bid.bidShareBps >= BACKRUN_MIN_BID_SHARE_BPS, "still scored and bid");
+      assert.deepEqual(out.signerPlans, [], String(chainId));
+      assert.equal(out.shadowOnlyRollupCount, 1);
+      assert.equal(out.shadowOnlyBackrunCount, 0);
+      const view = KR.summarizeBackrunMultihop(out);
+      assert.equal(view.winning.shadowReason, "ROLLUP_SIGNER_L1_FEE_REQUIRED");
+      assert.equal(view.winningForwardable, null);
+      assert.deepEqual(view.signerPlanIds, []);
+    }
+    // the no-data-fee chains stay live-capable; a fee stated there makes that plan shadow-only too (the signer has no L1 term)
+    for (const chainId of BACKRUN_L1_CHAIN_IDS) {
+      const out = planKeeperBackrunMultihopOverdrive(usdcArbSrc({ chainId }), brSettings());
+      assert.equal(out.signerPlans.length, 1, `${chainId}: ${jsonBig(out.rejected)}`);
+      assert.equal(out.accepted[0].forwardable, true);
+      assert.equal(out.shadowOnlyRollupCount, 0);
+      const stated = planKeeperBackrunMultihopOverdrive(usdcArbSrc({ chainId, l1DataFeeWei: 7n * GWEI }), brSettings());
+      assert.deepEqual(stated.signerPlans, []);
+      assert.equal(stated.accepted[0].shadowReason, "ROLLUP_SIGNER_L1_FEE_REQUIRED");
+    }
+  });
+
+  it("armed, both live flags at 1, on Base / Arbitrum / an unknown chain: 0 signed, 0 relayed, 0 journaled (fails on 393eacc7)", async () => {
+    for (const chainId of [8453, 42161, 777_777]) {
+      const src = rollup(chainId);
+      const a = planKeeperBackrunMultihopOverdrive(src, brSettings()).accepted[0];
+      await withLiveSession(flashExecutor(a.signerPlan.v3.floor * 5n), async ({ live, mock, config }) => {
+        config.backrunMultihop = brSettings({ KEEPER_BACKRUN_MULTIHOP_LIVE_PLANS: "1" });
+        config.cascade = keeperCascadeSettings({ KEEPER_CASCADE_LIVE_PLANS: "1" });
+        const cyc = await runKeeperCycle({ config, live, backrunMultihop: src, now: () => 1_000 });
+        assert.equal(cyc.backrunMultihop.liveForwarding, true);
+        assert.equal(cyc.backrunMultihop.acceptedCount, 1);
+        assert.equal(cyc.backrunMultihop.shadowOnlyRollupCount, 1);
+        assert.equal(cyc.backrunMultihop.winning.shadowReason, "ROLLUP_SIGNER_L1_FEE_REQUIRED");
+        assert.deepEqual(cyc.backrunMultihop.signerPlanIds, []);
+        assert.equal(cyc.liveExecution.broadcast, 0, `${chainId}: ${jsonBig(cyc.liveExecution.results)}`);
+        assert.deepEqual(cyc.liveExecution.results, [], "the signer never saw the plan");
+        // the session's own gate is the last check: a rollup plan handed straight to live.execute is refused as well,
+        // also when it is relabelled as fee-free (the chain is not on the list) or loses its cost cap
+        for (const forged of [a.signerPlan, { ...a.signerPlan, l1DataFeeWei: 0n }, { ...a.signerPlan, l1DataFeeWei: 0n, maxTxCostCapWei: undefined }]) {
+          const direct = await live.execute({ keepers: {}, cascadePlans: [forged] });
+          assert.equal(direct.broadcast, 0);
+          assert.deepEqual(direct.results.map((r) => [r.outcome, r.reason]), [["SKIPPED", "ROLLUP_SIGNER_L1_FEE_REQUIRED"]]);
+        }
+        assert.equal(mock.state.relayLog.length, 0, "nothing reached a relay");
+        assert.equal(mock.state.sequencerLog.length, 0, "nothing reached a sequencer");
+        assert.equal(live.statusFields().liveSigner.chains[String(chainId)].pending, null, "nothing journaled");
+      }, { chainId, baseFeeWei: 10_000_000n });
+    }
+  });
+
+  it("the forwarding gate only refuses: whale backruns, rollups, a missing cap, and a signer cap above the plan cap", () => {
+    const CAP = brSettings().maxTxCostCapWei;
+    const plan = planKeeperBackrunMultihopOverdrive(usdcArbSrc(), brSettings()).signerPlans[0];
+    assert.deepEqual([...KR.BACKRUN_PLAN_SOURCES], ["backrun_whale", "multihop_flash_arb"]);
+    assert.equal(plan.maxTxCostCapWei, CAP);
+    assert.equal(plan.l1DataFeeWei, 0n);
+    assert.equal(KR.backrunSignerForwardRefusal(plan, CAP), null, "signer cap == plan cap");
+    assert.equal(KR.backrunSignerForwardRefusal(plan, 1n), null, "signer cap below the plan cap");
+    assert.equal(KR.backrunSignerForwardRefusal(plan, CAP + 1n), "SIGNER_COST_CAP_ABOVE_PLAN_CAP");
+    for (const bad of [0n, -1n, undefined, null, Number(CAP), String(CAP)]) assert.equal(KR.backrunSignerForwardRefusal(plan, bad), "SIGNER_COST_CAP_UNKNOWN", String(bad));
+    for (const bad of [undefined, 0n, -1n, Number(CAP)]) assert.equal(KR.backrunSignerForwardRefusal({ ...plan, maxTxCostCapWei: bad }, CAP), "PLAN_COST_CAP_REQUIRED", String(bad));
+    assert.equal(KR.backrunSignerForwardRefusal({ ...plan, source: "backrun_whale" }, CAP), "BACKRUN_BUNDLE_SIGNER_REQUIRED");
+    assert.equal(KR.backrunSignerForwardRefusal({ ...plan, chainId: 8453 }, CAP), "ROLLUP_SIGNER_L1_FEE_REQUIRED");
+    for (const fee of [1n, undefined, 0, "0"]) assert.equal(KR.backrunSignerForwardRefusal({ ...plan, l1DataFeeWei: fee }, CAP), "ROLLUP_SIGNER_L1_FEE_REQUIRED", String(fee));
+    // plans of another source keep their own gates (the cascade is not judged here)
+    assert.equal(KR.backrunSignerForwardRefusal({ id: "cascade:x", source: "cascade_aaveV3", chainId: 8453 }, undefined), null);
+    assert.equal(KR.backrunSignerForwardRefusal(null, CAP), null);
+  });
+});
+
+describe("PR #728 round 3 P1-2: the profit clamp is gone; the signer is handed the true net and its own cost cap is the bound", () => {
+  const CAP = brSettings().maxTxCostCapWei;
+  const E6 = 1_000_000n;
+  const E8 = 100_000_000n;
+  const LIQ_TARGET = A(0x4444);
+  // the reviewer's small liquidation (about +0.03 ETH), on Ethereum
+  const smallCascade = {
+    candidates: { aaveV3: [{
+      id: "small_liq",
+      input: {
+        debt: { decimals: 6n, priceBase: E8, userDebt: 2_000n * E6 },
+        collateral: { decimals: 18n, priceBase: 3_000n * E8, userBalance: 2n * W, liquidationBonusBps: 10_500n, protocolFeeBps: 1_000n },
+        healthFactorE18: 940_000_000_000_000_000n, lenders: [{ id: "AAVE_V3", capacity: 10_000_000n * E6 }],
+        pools: [{ kind: "V2", id: "uni-v2-deep", reserveIn: 20_000n * W, reserveOut: 60_000_000n * E6, feeBps: 30n }],
+        debtUnitsPerEth: 2_500n * E6, gasUnits: 300_000n, gasPriceWei: 1n * GWEI, minNetProfitDebt: 5n * E6, grid: 8n, splitChunks: 8n,
+      },
+      livePlan: { chainId: 1, kind: "EOA", to: LIQ_TARGET, data: "0x1234567800", value: 0n },
+    }] },
+    baseFeeWei: 1n * GWEI,
+  };
+  const CASCADE_ID = "cascade:aaveV3:small_liq";
+  const bigArb = () => usdcArbSrc({ planBaseFeeWei: 1n * GWEI, dislocationBps: 400n });
+
+  it("the clamp, its WeakMap bound and the lift function no longer exist (fails on 393eacc7)", () => {
+    assert.equal(KR.liftBackrunSignerProfitClamp, undefined);
+    assert.equal(KR.backrunSignerBoundOf, undefined);
+    const out = planKeeperBackrunMultihopOverdrive(bigArb(), brSettings());
+    const a = out.accepted[0];
+    assert.ok(a.netProfitWei > CAP / 2n, "a net far above the old (cap - L1 fee) / 2 clamp");
+    assert.equal(a.signerPlan.expectedProfitWei, a.netProfitWei, "expectedProfitWei is the exact planner net");
+    assert.equal("signerProfitCapWei" in a, false);
+    assert.equal("signerProfitCapWei" in KR.summarizeBackrunMultihop(out).winning, false);
+    // a tighter plan cap changes what is charged to the budget, never the profit the signer ranks and spends on
+    const tight = planKeeperBackrunMultihopOverdrive(bigArb(), brSettings({ KEEPER_BACKRUN_MAX_TX_COST_ETH: "0.01" })).accepted[0];
+    assert.equal(tight.signerPlan.expectedProfitWei, tight.netProfitWei);
+    assert.ok(tight.worstCaseTxCostWei <= 10_000_000_000_000_000n);
+  });
+
+  it("reviewer (i): a large arb outranks a smaller liquidation in the signer session's own order (fails on 393eacc7)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "w68-br-r3-rank-"));
+    try {
+      const config = mkConfig(dir, { KEEPER_BACKRUN_MULTIHOP_LIVE_PLANS: "1" });
+      config.cascade = keeperCascadeSettings({ KEEPER_CASCADE_LIVE_PLANS: "1" });
+      let seen = null;
+      const live = { execute: async (x) => ((seen = x), { planned: 0, broadcast: 0, results: [] }), statusFields: () => ({}) };
+      const cyc = await runKeeperCycle({ config, live, cascade: smallCascade, backrunMultihop: bigArb(), now: () => 1_000 });
+      const arbNet = BigInt(cyc.backrunMultihop.winning.expectedNetWei);
+      const casNet = BigInt(cyc.cascadeOverdrive.entries[0].netProfitWei);
+      const arbId = cyc.backrunMultihop.signerPlanIds[0];
+      assert.ok(casNet > CAP / 2n && arbNet > 10n * casNet, `the old clamp (cap / 2) sat below the liquidation: arb ${arbNet}, liquidation ${casNet}`);
+      assert.deepEqual(cyc.overdriveRanking.forwardedIds, [arbId, CASCADE_ID], "the runner ranks the arb first");
+      // what evm_live_signer.executePlans does with the plans it is handed: best expectedProfitWei first
+      const sessionOrder = [...seen.cascadePlans].sort((x, y) => (y.expectedProfitWei > x.expectedProfitWei ? 1 : y.expectedProfitWei < x.expectedProfitWei ? -1 : 0));
+      assert.deepEqual(sessionOrder.map((p) => p.id), [arbId, CASCADE_ID], "and so does the signer session");
+      assert.equal(seen.cascadePlans.find((p) => p.id === arbId).expectedProfitWei, arbNet);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reviewer (i) end to end on Ethereum: the arb is broadcast, the liquidation is deferred ONE_IN_FLIGHT_PER_CHAIN", async () => {
+    const src = bigArb();
+    const a = planKeeperBackrunMultihopOverdrive(src, brSettings()).accepted[0];
+    const { cyc, sent } = await signOnce({
+      src, baseFeeWei: 1n * GWEI, estimateGas: 250_000n, actual: a.signerPlan.v3.floor * 3n, cascade: smallCascade, casEnv: { KEEPER_CASCADE_LIVE_PLANS: "1" },
+      extraEnv: { KEEPER_ALLOWED_CALLS_JSON: JSON.stringify([{ chainId: 1, to: LIQ_TARGET, selector: "0x12345678", maxValueWei: "0" }]) },
+    });
+    assert.deepEqual(cyc.liveExecution.results.map((r) => [r.id, r.outcome, r.reason]), [
+      [a.signerPlan.id, "BROADCAST", null],
+      [CASCADE_ID, "DEFERRED", "ONE_IN_FLIGHT_PER_CHAIN"],
+    ]);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].to.toLowerCase(), EXECUTOR);
+    // and the liquidation alone is executable, so the order above is a real choice, not a refusal of the liquidation
+    const alone = await signOnce({
+      src: async () => null, baseFeeWei: 1n * GWEI, estimateGas: 250_000n, actual: 0n, cascade: smallCascade, casEnv: { KEEPER_CASCADE_LIVE_PLANS: "1" },
+      extraEnv: { KEEPER_ALLOWED_CALLS_JSON: JSON.stringify([{ chainId: 1, to: LIQ_TARGET, selector: "0x12345678", maxValueWei: "0" }]) },
+    });
+    assert.deepEqual(alone.cyc.liveExecution.results.map((r) => [r.id, r.outcome]), [[CASCADE_ID, "BROADCAST"]]);
+  });
+
+  it("reviewer (ii): Ethereum, 25 gwei base fee, a healthy arb whose worst case fits the cap is signed, never NET_BELOW_MIN (fails on 393eacc7)", async () => {
+    const src = usdcArbSrc({ planBaseFeeWei: 25n * GWEI, dislocationBps: 400n });
+    const a = planKeeperBackrunMultihopOverdrive(src, brSettings()).accepted[0];
+    const base = { src, baseFeeWei: 25n * GWEI, estimateGas: 750_000n, actual: a.signerPlan.v3.floor * 4n };
+    // signer cap == plan cap (the defaults): signed; gasLimit 900k x (2 x 25 gwei + tip) stays inside 0.05 ETH
+    const ok = await signOnce({ ...base, extraEnv: { KEEPER_ETH_MAX_GAS_GWEI: "60" } });
+    assert.ok(ok.tx, `signed (${ok.reason})`);
+    assert.equal(ok.tx.gasLimit, 900_000n);
+    assert.ok(ok.tx.gasLimit * ok.tx.maxFeePerGas <= CAP, String(ok.tx.gasLimit * ok.tx.maxFeePerGas));
+    assert.ok(usdcWei(decodeFlash(ok.tx.data)[6]) - ok.tx.gasLimit * (windowBase(25n * GWEI) + ok.tx.maxPriorityFeePerGas) >= brSettings().minNetProfitWei);
+    // the reviewer's exact posture (signer cap 0.06 ETH above the 0.05 ETH plan cap): the plan cap would not hold, so
+    // the plan is not forwarded, with a configuration reason; it is never reported as unprofitable (NET_BELOW_MIN)
+    const over = await signOnce({ ...base, extraEnv: { KEEPER_ETH_MAX_GAS_GWEI: "60", KEEPER_MAX_TX_COST_ETH_1: "0.06" } });
+    assert.equal(over.tx, null);
+    assert.equal(over.relayed, 0);
+    assert.deepEqual(over.cyc.backrunMultihop.signerGateRefused, [{ id: a.signerPlan.id, reason: "SIGNER_COST_CAP_ABOVE_PLAN_CAP" }]);
+    assert.deepEqual(over.cyc.liveExecution.results, [], "it never reached the signer");
+    assert.equal(JSON.stringify(over.cyc.liveExecution).includes("NET_BELOW_MIN"), false);
+    // lowering the signer cap to the plan cap (or below) is the fix the reason code names
+    const lowered = await signOnce({ ...base, extraEnv: { KEEPER_ETH_MAX_GAS_GWEI: "60", KEEPER_MAX_TX_COST_ETH_1: "0.046" } });
+    assert.ok(lowered.tx && lowered.tx.gasLimit * lowered.tx.maxFeePerGas <= 46_000_000_000_000_000n, `signed inside the lower cap (${lowered.reason})`);
+  });
+
+  it("a gate refusal spends no shared budget and never displaces a cascade plan; live.execute refuses it as well", async () => {
+    const src = bigArb();
+    const a = planKeeperBackrunMultihopOverdrive(src, brSettings()).accepted[0];
+    const allow = { KEEPER_ALLOWED_CALLS_JSON: JSON.stringify([{ chainId: 1, to: LIQ_TARGET, selector: "0x12345678", maxValueWei: "0" }]) };
+    const { cyc, sent } = await signOnce({
+      src: { ...src, sharedRevertBudgetWei: e18(1) }, baseFeeWei: 1n * GWEI, estimateGas: 250_000n, actual: a.signerPlan.v3.floor * 3n, cascade: smallCascade,
+      casEnv: { KEEPER_CASCADE_LIVE_PLANS: "1" }, extraEnv: { ...allow, KEEPER_MAX_TX_COST_ETH_1: "0.2" },
+    });
+    assert.deepEqual(cyc.backrunMultihop.signerGateRefused, [{ id: a.signerPlan.id, reason: "SIGNER_COST_CAP_ABOVE_PLAN_CAP" }]);
+    assert.deepEqual(cyc.overdriveRanking.forwardedIds, [CASCADE_ID]);
+    assert.deepEqual(cyc.liveExecution.results.map((r) => [r.id, r.outcome]), [[CASCADE_ID, "BROADCAST"]]);
+    assert.equal(sent.length, 1);
+    await withLiveSession(flashExecutor(a.signerPlan.v3.floor * 3n), async ({ live, mock }) => {
+      const direct = await live.execute({ keepers: {}, cascadePlans: [a.signerPlan] });
+      assert.equal(direct.broadcast, 0);
+      assert.equal(direct.planned, 1);
+      assert.equal(direct.skipped, 1);
+      assert.deepEqual(direct.results.map((r) => [r.id, r.outcome, r.reason]), [[a.signerPlan.id, "SKIPPED", "SIGNER_COST_CAP_ABOVE_PLAN_CAP"]]);
+      assert.equal(mock.state.relayLog.length, 0);
+    }, { baseFeeWei: 1n * GWEI, extraEnv: { KEEPER_MAX_TX_COST_ETH_1: "0.2" } });
+  });
+});
+
+describe("PR #728 round 3 P1-1: KEEPER_BACKRUN_MIN_NET_PROFIT_ETH holds at the signing boundary", () => {
   const CAP = brSettings().maxTxCostCapWei;
   const daiWei = (atoms) => (atoms * DAI_ANCHOR.weiPerTokenWad) / W; // independent of the plan's own profitToWei
-  // the harness runs relays mode with KEEPER_BUNDLE_BLOCKS=2: the signer judges profit at this base-fee bound
-  const windowBase = (b) => [0, 1].reduce((x) => (x * 1_125n + 999n) / 1_000n, b);
-  const rollupSrc = (l1, wbtcDai, extra = {}) => mixedSrc({ chainId: 8453, auctionContext: auction({ chainId: 8453, targetBlock: undefined, baseFeeWei: BASE_FEE, l1DataFeeWei: l1 }), ...extra }, mixedPools(wbtcDai));
 
-  /** One armed cycle through the real openKeeperLive -> evm_live_signer.executeOne; the signed tx or null. */
-  const signOnce = async ({ src, chainId, baseFeeWei, estimateGas, actual, extraEnv = {}, brEnv = {} }) => {
-    let res = null;
-    await withLiveSession(flashExecutor(actual), async ({ live, mock, config }) => {
-      config.backrunMultihop = brSettings({ KEEPER_BACKRUN_MULTIHOP_LIVE_PLANS: "1", ...brEnv });
-      const cyc = await runKeeperCycle({ config, live, backrunMultihop: src, now: () => 1_000 });
-      const raw = mock.bundleTxs()[0];
-      assert.equal(cyc.liveExecution.broadcast, raw ? 1 : 0);
-      res = { tx: raw ? S.parseSignedEip1559(raw).tx : null, reason: cyc.liveExecution.results[0]?.reason ?? null };
-    }, { chainId, baseFeeWei, estimateGas, extraEnv });
-    return res;
-  };
-
-  /** Exact accounting of one signed tx: a succeeding tx realises at least its signed minProfit (it reverts below). */
-  const account = ({ tx, l1, baseFeeWei }) => {
-    const gross = daiWei(decodeFlash(tx.data)[6]);
-    return {
-      netAtWindowBase: gross - tx.gasLimit * (windowBase(baseFeeWei) + tx.maxPriorityFeePerGas) - l1,
-      netAtCurrentBase: gross - tx.gasLimit * (baseFeeWei + tx.maxPriorityFeePerGas) - l1, // the reviewer's realizedNetWei
-      totalWorstWei: tx.gasLimit * tx.maxFeePerGas + l1,
-    };
-  };
-
-  it("reviewer 1A-i / 1A-ii (Base, L1 fee 0.013 ETH, actual == v3.floor): no net-losing broadcast", async () => {
-    const l1 = 13_000_000_000_000_000n;
-    const src = rollupSrc(l1, 60_600n);
-    const a = planKeeperBackrunMultihopOverdrive(src, brSettings()).accepted[0];
-    for (const [label, estimateGas, extraEnv] of [
-      ["1A-i default KEEPER_PRIORITY_BID_BPS=5000, estimateGas 600k", 600_000n, {}],
-      ["1A-ii KEEPER_PRIORITY_BID_BPS=9000, estimateGas 250k", 250_000n, { KEEPER_PRIORITY_BID_BPS: "9000" }],
-    ]) {
-      const { tx, reason } = await signOnce({ src, chainId: 8453, baseFeeWei: BASE_FEE, estimateGas, actual: a.signerPlan.v3.floor, extraEnv });
-      assert.ok(tx, `${label}: a still-profitable plan is signed, not refused (${reason})`);
-      const acc = account({ tx, l1, baseFeeWei: BASE_FEE });
-      assert.ok(acc.netAtCurrentBase > 0n, `${label}: realizedNetWei ${acc.netAtCurrentBase}`);
-      assert.ok(acc.netAtWindowBase > 0n, `${label}: net at the window base fee ${acc.netAtWindowBase}`);
-      assert.ok(acc.totalWorstWei <= CAP, `${label}: ${acc.totalWorstWei}`);
-    }
+  it("reviewer 5A: configured 0.01 ETH, estimateGas == planned gas, KEEPER_PRIORITY_BID_BPS=9500 (fails on 393eacc7)", async () => {
+    const brEnv = { KEEPER_BACKRUN_MIN_NET_PROFIT_ETH: "0.01" };
+    const minNet = brSettings(brEnv).minNetProfitWei;
+    const src = usdcArbSrc({ planBaseFeeWei: 2n * GWEI, reservesUsd: 1_000_000n, dislocationBps: 250n });
+    const a = planKeeperBackrunMultihopOverdrive(src, brSettings(brEnv)).accepted[0];
+    assert.ok(a.netProfitWei > minNet && a.netProfitWei < 5n * minNet, `a mid-sized arb (${a.netProfitWei})`);
+    const { tx, reason } = await signOnce({ src, baseFeeWei: 2n * GWEI, estimateGas: a.gasUnits, actual: a.signerPlan.v3.floor, extraEnv: { KEEPER_PRIORITY_BID_BPS: "9500" }, brEnv });
+    assert.ok(tx, `still signed (${reason})`);
+    const gross = usdcWei(decodeFlash(tx.data)[6]);
+    const netAtJudgedBase = gross - tx.gasLimit * (windowBase(2n * GWEI) + tx.maxPriorityFeePerGas);
+    assert.ok(netAtJudgedBase >= minNet, `realised net at the judged base fee ${netAtJudgedBase} < configured ${minNet}`);
+    assert.ok(tx.maxPriorityFeePerGas > 0n, "and it still bids");
   });
 
-  it("reviewer 1B (Base, L1 fee 0.045 ETH, signer cap 0.05 ETH): L2 worst case + L1 fee stays inside the 0.05 ETH cap", async () => {
-    const l1 = 45_000_000_000_000_000n;
-    const src = rollupSrc(l1, 61_800n);
-    const a = planKeeperBackrunMultihopOverdrive(src, brSettings()).accepted[0];
-    assert.equal(a.signerPlan.expectedProfitWei, (CAP - l1) / 2n, "profit clamp = (cap - L1 fee) / 2");
-    assert.ok(a.netProfitWei > a.signerPlan.expectedProfitWei, "the exact net is larger; only the signer's spend is clamped");
-    const { tx, reason } = await signOnce({ src, chainId: 8453, baseFeeWei: BASE_FEE, estimateGas: 400_000n, actual: a.signerPlan.v3.floor * 2n, extraEnv: { KEEPER_MAX_TX_COST_ETH_8453: "0.05" } });
-    assert.ok(tx, `the plan is still signed (${reason})`);
-    const acc = account({ tx, l1, baseFeeWei: BASE_FEE });
-    assert.ok(acc.totalWorstWei <= CAP, `totalWorstWei ${acc.totalWorstWei} > cap ${CAP}`);
-    assert.ok(acc.totalWorstWei <= a.signerPlan.worstCaseTxCostWei, "and inside the worst case charged to the revert budget");
-    assert.ok(acc.netAtWindowBase > 0n);
-  });
-
-  it("rollup matrix (estimateGas x KEEPER_PRIORITY_BID_BPS x realised profit x signer cap): never net-negative, never above the cap", async () => {
+  it("matrix on Ethereum (fixture x min net x base fee x estimateGas x bid bps x realised profit): every signed tx nets >= the configured minimum at the signer's judged base fee, and never costs more than the cap (fails on 393eacc7)", async (t) => {
+    const fixtures = [
+      // [label, source, configured minimum, anchor atoms -> wei]
+      ["healthy 3-hop DAI arb", mixedSrc(), "0.001", daiWei],
+      ["healthy 3-hop DAI arb", mixedSrc(), "0.01", daiWei],
+      ["low-margin 3-hop DAI arb", mixedSrc({ auctionContext: { chainId: 1, baseFeeWei: 10n * GWEI } }, mixedPools(60_600n)), "0.001", daiWei],
+      ["reviewer mid-sized 2-hop USDC arb", usdcArbSrc({ planBaseFeeWei: 2n * GWEI, reservesUsd: 1_000_000n, dislocationBps: 250n }), "0.01", usdcWei],
+    ];
     let signed = 0;
-    for (const [l1, wbtcDai, signerCap] of [
-      [13_000_000_000_000_000n, 60_600n, null], // default 0.01 ETH Base cap: clamp lifted (0.01 + 0.013 <= 0.05)
-      [100_000_000_000_000n, 61_800n, null], // realistic L1 fee, large net
-      [100_000_000_000_000n, 61_800n, "0.2"], // a signer cap far above the plan cap: clamp stays
-      [45_000_000_000_000_000n, 61_800n, "0.05"], // signer cap + L1 fee > cap: clamp stays
-    ]) {
-      const src = rollupSrc(l1, wbtcDai);
-      const a = planKeeperBackrunMultihopOverdrive(src, brSettings()).accepted[0];
-      assert.ok(a.signerPlan.worstCaseTxCostWei <= CAP);
-      for (const estimateGas of [250_000n, 600_000n, 1_200_000n]) {
-        for (const bps of ["0", "5000", "9500"]) {
-          for (const actual of [a.signerPlan.v3.floor, a.signerPlan.v3.floor * 2n]) {
-            const label = `l1=${l1} cap=${signerCap} est=${estimateGas} bps=${bps} actual=${actual}`;
-            const extraEnv = { KEEPER_PRIORITY_BID_BPS: bps, ...(signerCap ? { KEEPER_MAX_TX_COST_ETH_8453: signerCap } : {}) };
-            const { tx, reason } = await signOnce({ src, chainId: 8453, baseFeeWei: BASE_FEE, estimateGas, actual, extraEnv });
-            if (!tx) {
-              assert.match(String(reason), /NET_BELOW_MIN|TX_COST_ABOVE_CAP/, label); // refused, never signed at a loss
-              continue;
+    let trials = 0;
+    let worst = null;
+    for (const [name, src, minNetEth, toWei] of fixtures) {
+      const brEnv = { KEEPER_BACKRUN_MIN_NET_PROFIT_ETH: minNetEth };
+      const minNet = brSettings(brEnv).minNetProfitWei;
+      const planBase = src.auctionContext.baseFeeWei;
+      const out = planKeeperBackrunMultihopOverdrive(src, brSettings(brEnv));
+      assert.equal(out.signerPlans.length, 1, `${name}: ${jsonBig(out.rejected)}`);
+      const a = out.accepted[0];
+      const floor = a.signerPlan.v3.floor;
+      // the reserve is exactly the configured minimum less the signer's own 1 wei
+      assert.equal(a.signerPlan.v3.profitToWei(floor), toWei(floor) - (minNet - 1n));
+      assert.equal(a.signerPlan.v3.profitToWei(1n), 0n, "below the reserve: 0, which the signer refuses");
+      assert.equal(a.signerPlan.expectedProfitWei, a.netProfitWei);
+      for (const baseFeeWei of [planBase, (planBase * 5n) / 2n]) {
+        for (const estimateGas of [250_000n, a.gasUnits, 600_000n, 1_200_000n]) {
+          for (const bps of ["0", "5000", "9500"]) {
+            for (const [tag, actual] of [["at the floor", floor], ["just above", floor + 1n], ["far above", floor * 5n]]) {
+              const label = `${name} minNet=${minNetEth} base=${baseFeeWei} est=${estimateGas} bps=${bps} profit ${tag}`;
+              trials += 1;
+              const { tx, reason } = await signOnce({ src, baseFeeWei, estimateGas, actual, extraEnv: { KEEPER_PRIORITY_BID_BPS: bps, KEEPER_ETH_MAX_GAS_GWEI: "60" }, brEnv });
+              if (!tx) {
+                assert.match(String(reason), /NET_BELOW_MIN|TX_COST_ABOVE_CAP/, label); // refused, never signed below the minimum
+                // at the planning base fee and less than the planned gas, a still-profitable plan is signed
+                assert.equal(baseFeeWei === planBase && estimateGas === 250_000n, false, `${label}: refused (${reason})`);
+                continue;
+              }
+              signed += 1;
+              // a succeeding transaction realises at least its signed minProfit and burns at most its gas limit
+              const net = toWei(decodeFlash(tx.data)[6]) - tx.gasLimit * (windowBase(baseFeeWei) + tx.maxPriorityFeePerGas);
+              assert.ok(net >= minNet, `${label}: realised net ${net} < configured minimum ${minNet}`);
+              assert.ok(tx.gasLimit * tx.maxFeePerGas <= CAP, `${label}: worst case ${tx.gasLimit * tx.maxFeePerGas} > cap ${CAP}`);
+              assert.ok(tx.gasLimit * tx.maxFeePerGas <= a.signerPlan.worstCaseTxCostWei, `${label}: above the budget charge`);
+              if (worst === null || net - minNet < worst.margin) worst = { margin: net - minNet, net, minNet, label, gasLimit: tx.gasLimit };
             }
-            signed += 1;
-            const acc = account({ tx, l1, baseFeeWei: BASE_FEE });
-            assert.ok(acc.netAtWindowBase > 0n, `${label}: net ${acc.netAtWindowBase}`);
-            assert.ok(acc.totalWorstWei <= CAP, `${label}: worst ${acc.totalWorstWei}`);
-            assert.ok(acc.totalWorstWei <= a.signerPlan.worstCaseTxCostWei, `${label}: above the budget charge`);
           }
         }
       }
     }
-    assert.equal(signed, 72, "the bound is not a refusal: every still-profitable rollup case is signed");
+    assert.equal(trials, 288);
+    assert.ok(signed >= 144, `the reserve is not a refusal: ${signed} of ${trials} signed`);
+    // the matrix reaches the boundary: the tightest signed tx keeps the minimum plus less than one wei per gas unit
+    assert.ok(worst.margin >= 0n && worst.margin < worst.gasLimit, `tightest margin ${worst.margin} wei [${worst.label}]`);
+    t.diagnostic(`min-net matrix: ${signed}/${trials} signed; worst realised net at the judged base fee ${worst.net} wei vs configured ${worst.minNet} wei (margin ${worst.margin} wei) [${worst.label}]`);
   });
 
-  it("L1 chain (Ethereum): the same escalation path cannot go net-negative or above the plan cap; a healthy arb is signed", async () => {
+  it("a healthy arb well above the minimum bids at full capacity: the reserve costs it no tip", async () => {
     const src = mixedSrc();
     const baseFeeWei = src.auctionContext.baseFeeWei;
-    const signedBy = [];
-    for (const [brEnv, signerCap] of [
-      [{}, null], // defaults: plan cap 0.05 == signer cap 0.05, clamp lifted
-      [{ KEEPER_BACKRUN_MAX_TX_COST_ETH: "0.01" }, null], // plan cap below the signer's 0.05 ETH: clamp stays
-      [{}, "0.2"], // signer cap raised above the plan cap: clamp stays
-    ]) {
-      const cap = brSettings(brEnv).maxTxCostCapWei;
-      let signed = 0;
-      const a = planKeeperBackrunMultihopOverdrive(src, brSettings(brEnv)).accepted[0];
-      assert.equal(a.signerPlan.v3.profitToWei(3_000n * W), daiWei(3_000n * W), "no L1 fee on Ethereum: profitToWei is the exact gross");
-      for (const estimateGas of [250_000n, 600_000n, 1_200_000n]) {
-        for (const bps of ["0", "5000", "9500"]) {
-          for (const actual of [a.signerPlan.v3.floor, a.signerPlan.v3.floor * 2n]) {
-            const label = `brEnv=${jsonBig(brEnv)} cap=${signerCap} est=${estimateGas} bps=${bps} actual=${actual}`;
-            const extraEnv = { KEEPER_PRIORITY_BID_BPS: bps, ...(signerCap ? { KEEPER_MAX_TX_COST_ETH_1: signerCap } : {}) };
-            const { tx, reason } = await signOnce({ src, chainId: 1, baseFeeWei, estimateGas, actual, extraEnv, brEnv });
-            if (!tx) {
-              assert.match(String(reason), /NET_BELOW_MIN|TX_COST_ABOVE_CAP/, label);
-              continue;
-            }
-            signed += 1;
-            const acc = account({ tx, l1: 0n, baseFeeWei });
-            assert.ok(acc.netAtWindowBase > 0n, `${label}: net ${acc.netAtWindowBase}`);
-            assert.ok(acc.totalWorstWei <= cap, `${label}: worst ${acc.totalWorstWei} > plan cap ${cap}`);
-            assert.ok(acc.totalWorstWei <= a.signerPlan.worstCaseTxCostWei, label);
-          }
-        }
-      }
-      signedBy.push(signed);
-    }
-    assert.equal(signedBy[0], 18, "default posture: every healthy L1-chain case is signed");
-    assert.ok(signedBy[1] >= 6 && signedBy[2] >= 6, `a tighter plan cap shrinks the bid, it does not refuse everything (${signedBy})`);
-    // the default posture lifts the clamp (signer cap 0.05 == plan cap, no L1 fee): the healthy arb is signed with a tip
-    // above anything the clamped profit (cap / 2) could pay, i.e. the bound costs no bid capacity here
     const a = planKeeperBackrunMultihopOverdrive(src, brSettings()).accepted[0];
-    const { tx } = await signOnce({ src, chainId: 1, baseFeeWei, estimateGas: 400_000n, actual: a.signerPlan.v3.floor * 2n });
-    assert.ok(tx && tx.gasLimit * tx.maxPriorityFeePerGas > CAP / 2n, "default posture: full bid capacity");
+    const run = (brEnv) => signOnce({ src, baseFeeWei, estimateGas: 400_000n, actual: a.signerPlan.v3.floor * 5n, brEnv });
+    const withReserve = await run({});
+    const noReserve = await run({ KEEPER_BACKRUN_MIN_NET_PROFIT_ETH: "0.000000000000000001" }); // 1 wei: reserves nothing
+    assert.ok(withReserve.tx && noReserve.tx);
+    assert.equal(withReserve.tx.maxPriorityFeePerGas, noReserve.tx.maxPriorityFeePerGas, "same tip with and without the reserve");
+    const tx = withReserve.tx;
+    assert.ok(tx.gasLimit * tx.maxPriorityFeePerGas > CAP / 2n, "a tip above anything the old clamp (cap / 2) could pay");
+    assert.ok(CAP - tx.gasLimit * tx.maxFeePerGas < tx.gasLimit, "the bid runs to the per-transaction cost cap: only the cap binds");
   });
 
-  it("the profit clamp is planner-owned: lifted only for the planner's own plan when the armed cap + L1 fee fits", () => {
-    const a = planKeeperBackrunMultihopOverdrive(mixedSrc(), brSettings()).accepted[0];
-    const plan = a.signerPlan;
-    assert.equal(plan.expectedProfitWei, CAP / 2n);
-    assert.equal(a.signerProfitCapWei, CAP / 2n);
-    assert.equal(plan.worstCaseTxCostWei, CAP);
-    assert.equal(KR.backrunSignerBoundOf(plan).netProfitWei, a.netProfitWei);
-    assert.equal(Object.isFrozen(KR.backrunSignerBoundOf(plan)), true);
-    assert.equal(KR.liftBackrunSignerProfitClamp(plan, CAP).expectedProfitWei, a.netProfitWei, "signer cap == plan cap, no L1 fee");
-    for (const bad of [CAP + 1n, 0n, -1n, undefined, null, Number(CAP), String(CAP)]) {
-      assert.equal(KR.liftBackrunSignerProfitClamp(plan, bad), plan, `not lifted for ${String(bad)}`);
-    }
-    // a copy, or a foreign plan that claims a bound, is never lifted (the bound lives in a private WeakMap)
-    const forged = { ...plan, signerBound: { netProfitWei: e18(1_000), l2AllowanceWei: e18(1_000) } };
-    assert.equal(KR.backrunSignerBoundOf(forged), null);
-    assert.equal(KR.liftBackrunSignerProfitClamp(forged, 1n), forged);
-    assert.equal(KR.liftBackrunSignerProfitClamp({ id: "cascade:x", expectedProfitWei: 1n }, 1n).expectedProfitWei, 1n);
-    // with an L1 fee the allowance shrinks: signer cap 0.01 fits 0.05 - 0.013, 0.04 does not
-    const r = planKeeperBackrunMultihopOverdrive(rollupSrc(13_000_000_000_000_000n, 61_800n), brSettings()).accepted[0];
-    assert.equal(r.signerPlan.expectedProfitWei, (CAP - 13_000_000_000_000_000n) / 2n);
-    assert.equal(KR.liftBackrunSignerProfitClamp(r.signerPlan, 10_000_000_000_000_000n).expectedProfitWei, r.netProfitWei);
-    assert.equal(KR.liftBackrunSignerProfitClamp(r.signerPlan, 40_000_000_000_000_000n), r.signerPlan);
-  });
-
-  it("buildBackrunMultihopLivePlan: profitToWei is net of l1DataFeeWei (floored at 0); a rollup without one refuses", () => {
+  it("buildBackrunMultihopLivePlan: profitToWei reserves the L1 fee and the minimum net; bad reserves refuse", () => {
     const cycle = engineCycle(mixedSrc(), DAI_ANCHOR);
     const args = { cycle, executor: EXECUTOR, tokens: TOKENS, poolSteps: mixedSteps(), pools: MIXED, lenders: [MORPHO_DAI], stepTargetAllowlist: STEP_TARGETS, weiPerTokenWad: W / 3_000n, decimals: 18 };
     const l1 = 13_000_000_000_000_000n;
@@ -844,54 +1036,183 @@ describe("PR #728 F1 (P0): what the signer consumes is net of the L1 data fee an
     assert.equal(p.v3.profitToWei(3_000n * W), daiWei(3_000n * W) - l1);
     assert.equal(p.v3.profitToWei(30n * W), 0n, "30 DAI (0.01 ETH) < the L1 fee: 0, which the signer refuses");
     assert.equal(p.v3.profitToWei(-1n), null);
+    const minNet = daiWei(30n * W); // 30 DAI, about 0.01 ETH
+    const m = buildBackrunMultihopLivePlan({ ...args, chainId: 1, minNetProfitWei: minNet });
+    assert.equal(m.v3.profitToWei(3_000n * W), daiWei(3_000n * W) - (minNet - 1n));
+    assert.equal(m.v3.profitToWei(30n * W), 1n, "exactly the minimum: 1 wei spendable");
+    assert.equal(m.v3.profitToWei(30n * W - 3_001n), 0n, "one wei short of the minimum: 0, which the signer refuses");
+    assert.equal(buildBackrunMultihopLivePlan({ ...args, chainId: 8453, l1DataFeeWei: l1, minNetProfitWei: minNet }).v3.profitToWei(3_000n * W), daiWei(3_000n * W) - l1 - (minNet - 1n));
+    for (const bad of [0n, -1n, 1, "1", null]) assert.throws(() => buildBackrunMultihopLivePlan({ ...args, chainId: 1, minNetProfitWei: bad }), refusal("MIN_NET_PROFIT_INVALID"), String(bad));
     assert.throws(() => buildBackrunMultihopLivePlan({ ...args, chainId: 8453 }), refusal("L1_DATA_FEE_REQUIRED"));
     assert.throws(() => buildBackrunMultihopLivePlan({ ...args, chainId: 8453, l1DataFeeWei: 0n }), refusal("L1_DATA_FEE_REQUIRED"));
     assert.throws(() => buildBackrunMultihopLivePlan({ ...args, chainId: 1, l1DataFeeWei: -1n }), refusal("L1_DATA_FEE_INVALID"));
     assert.throws(() => buildBackrunMultihopLivePlan({ ...args, chainId: 1, l1DataFeeWei: 1 }), refusal("L1_DATA_FEE_INVALID"));
-    assert.equal(buildBackrunMultihopLivePlan({ ...args, chainId: 1 }).v3.profitToWei(3_000n * W), daiWei(3_000n * W));
+    assert.equal(buildBackrunMultihopLivePlan({ ...args, chainId: 1 }).v3.profitToWei(3_000n * W), daiWei(3_000n * W), "default: nothing reserved beyond the signer's own 1 wei");
   });
 });
 
-describe("PR #728 F2 (P1): src.tokens is canonical in every path that reads it", () => {
+describe("PR #728 F2 / round 3 P1-3: one token registry keyed by contract address, read for every decimals lookup", () => {
   const CS_USDC = S.toChecksumAddress(TOKENS.USDC.address);
   const LC_USDC = TOKENS.USDC.address;
+  const DAI = TOKENS.DAI.address;
+  const WBTC = TOKENS.WBTC.address;
   const pools = [
-    { id: "UNIV2_DAI_USDC", kind: "v2", token0: TOKENS.DAI.address, token1: CS_USDC, feePpm: 100n, reserve0: 10_000_000n * 10n ** 18n, reserve1: 10_000_000n * 10n ** 6n },
+    { id: "UNIV2_DAI_USDC", kind: "v2", token0: DAI, token1: CS_USDC, feePpm: 100n, reserve0: 10_000_000n * 10n ** 18n, reserve1: 10_000_000n * 10n ** 6n },
     {
-      id: "UNIV3_USDC_WBTC", kind: "v3", token0: CS_USDC, token1: TOKENS.WBTC.address, feePpm: 100n, sqrtPriceX96: BTC_SP,
+      id: "UNIV3_USDC_WBTC", kind: "v3", token0: CS_USDC, token1: WBTC, feePpm: 100n, sqrtPriceX96: BTC_SP,
       segments: [{ sqrtLowerX96: BE.sqrtPriceX96FromPriceWad(W / 1_200n), sqrtUpperX96: BE.sqrtPriceX96FromPriceWad(W / 300n), liquidity: BE.v3LiquidityFromReserve0(10n ** 13n, BTC_SP) }],
     },
-    { id: "UNIV2_WBTC_DAI", kind: "v2", token0: TOKENS.WBTC.address, token1: TOKENS.DAI.address, feePpm: 100n, reserve0: 100n * 10n ** 8n, reserve1: 100n * 61_800n * 10n ** 18n },
+    { id: "UNIV2_WBTC_DAI", kind: "v2", token0: WBTC, token1: DAI, feePpm: 100n, reserve0: 100n * 10n ** 8n, reserve1: 100n * 61_800n * 10n ** 18n },
   ];
   const usdcLenders = [{ ...MORPHO_DAI, liquidity: { [CS_USDC]: 100_000_000n * 10n ** 6n } }];
-  const src = (tokens, anchor) => ({
+  const src = (tokens, anchor, extra = {}) => ({
     chainId: 1, executor: EXECUTOR, tokens, stepTargetAllowlist: STEP_TARGETS, poolSteps: mixedSteps(),
     graphState: { pools }, poolAllowlist: pools.map((p) => p.id), dirtyPools: ["UNIV2_WBTC_DAI"],
-    anchors: [anchor], lenders: usdcLenders, maxHops: 3n, auctionContext: { chainId: 1, baseFeeWei: 10n * GWEI },
+    anchors: [anchor], lenders: usdcLenders, maxHops: 3n, auctionContext: { chainId: 1, baseFeeWei: 10n * GWEI }, ...extra,
   });
-  const plan = (tokens, anchor) => planKeeperBackrunMultihopOverdrive(src(tokens, anchor), brSettings());
+  const plan = (tokens, anchor, extra) => planKeeperBackrunMultihopOverdrive(src(tokens, anchor, extra), brSettings());
+  const REST = { [DAI]: { address: DAI, decimals: 18 }, [WBTC]: { address: WBTC, decimals: 8 } }; // the other pool tokens
+  const usdcAnchor = (extra = {}) => ({ token: LC_USDC, decimals: 6, weiPerTokenWad: W / 3_000n, ...extra });
+  /** Flip the case of one hex letter so the result is mixed-case with a broken EIP-55 checksum (same 20 bytes). */
+  const badChecksum = (cs) => {
+    for (let i = 2; i < cs.length; i += 1) {
+      if (!/[a-f]/i.test(cs[i])) continue;
+      const flipped = cs[i] === cs[i].toLowerCase() ? cs[i].toUpperCase() : cs[i].toLowerCase();
+      const out = `${cs.slice(0, i)}${flipped}${cs.slice(i + 1)}`;
+      if (!S.isValidAddress(out)) return out;
+    }
+    throw new Error(`no broken-checksum variant of ${cs}`);
+  };
 
   it("reviewer 2A: an EIP-55 keyed token still cross-checks a lower-case anchor (no ~195,870 ETH hallucination)", () => {
     assert.equal(CS_USDC !== LC_USDC && CS_USDC.toLowerCase() === LC_USDC, true);
-    const wrong = { token: LC_USDC, decimals: 0, weiPerTokenWad: W / 3_000n };
+    const wrong = usdcAnchor({ decimals: 0 });
     // the reviewer's exact input: case-equivalent duplicate keys
-    assert.throws(() => plan({ [CS_USDC]: { address: CS_USDC, decimals: 6 }, [LC_USDC]: { address: LC_USDC } }, wrong), refusal("DUPLICATE_CANONICAL_ID"));
+    assert.throws(() => plan({ ...REST, [CS_USDC]: { address: CS_USDC, decimals: 6 }, [LC_USDC]: { address: LC_USDC } }, wrong), refusal("DUPLICATE_CANONICAL_ID"));
     // one EIP-55 key, lower-case anchor with wrong decimals (0 overstates 1e6x, 18 understates 1e12x)
-    assert.throws(() => plan({ [CS_USDC]: { address: CS_USDC, decimals: 6 } }, wrong), refusal("DECIMALS_MISMATCH"));
-    assert.throws(() => plan({ [CS_USDC]: { address: CS_USDC, decimals: 6 } }, { ...wrong, decimals: 18 }), refusal("DECIMALS_MISMATCH"));
+    assert.throws(() => plan({ ...REST, [CS_USDC]: { address: CS_USDC, decimals: 6 } }, wrong), refusal("DECIMALS_MISMATCH"));
+    assert.throws(() => plan({ ...REST, [CS_USDC]: { address: CS_USDC, decimals: 6 } }, usdcAnchor({ decimals: 18 })), refusal("DECIMALS_MISMATCH"));
     // the mirror image: lower-case key, EIP-55 anchor
-    assert.throws(() => plan({ [LC_USDC]: { address: LC_USDC, decimals: 6 } }, { ...wrong, token: CS_USDC }), refusal("DECIMALS_MISMATCH"));
+    assert.throws(() => plan({ ...REST, [LC_USDC]: { address: LC_USDC, decimals: 6 } }, { ...wrong, token: CS_USDC }), refusal("DECIMALS_MISMATCH"));
+  });
+
+  it("round 3 reviewer case: a SYMBOL-keyed registry cross-checks an ADDRESS-keyed anchor (fails on 393eacc7)", () => {
+    // the repo's standard registry shape, with address-keyed pools and anchor
+    const symbols = { USDC: { address: LC_USDC, decimals: 6 }, DAI: { address: DAI, decimals: 18 }, WBTC: { address: WBTC, decimals: 8 } };
+    for (const decimals of [0, 2, 18]) {
+      assert.throws(() => plan(symbols, usdcAnchor({ decimals })), refusal("DECIMALS_MISMATCH"), `anchor decimals ${decimals}`);
+      assert.throws(() => plan(symbols, usdcAnchor({ decimals, token: CS_USDC })), refusal("DECIMALS_MISMATCH"), `EIP-55 anchor, decimals ${decimals}`);
+      assert.throws(() => plan(new Map(Object.entries(symbols)), usdcAnchor({ decimals })), refusal("DECIMALS_MISMATCH"), `Map registry, decimals ${decimals}`);
+    }
+    // the same registry with the correct anchor is planned exactly, with the address taken from the registry entry
+    const out = plan(symbols, usdcAnchor());
+    assert.equal(out.signerPlans.length, 1, jsonBig(out.rejected));
+    assert.ok(out.accepted[0].netProfitWei > W / 100n && out.accepted[0].netProfitWei < e18(10), `plausible ETH net ${out.accepted[0].netProfitWei}`);
+    assert.equal(decodeFlash(out.signerPlans[0].data)[2], LC_USDC);
+    assert.deepEqual(decodeFlash(out.signerPlans[0].data)[4].map((s) => [s[1], s[2]]), [[LC_USDC, WBTC], [WBTC, DAI], [DAI, LC_USDC]]);
+  });
+
+  it("round 3 reviewer case end to end: the 302-atom arb behind a decimals-0 anchor is never signed (fails on 393eacc7)", async () => {
+    const dust = [
+      { id: "P1_USDC_DAI", kind: "v2", token0: CS_USDC, token1: DAI, feePpm: 100n, reserve0: 100_000n * 10n ** 6n, reserve1: 100_000n * 10n ** 18n },
+      { id: "P2_DAI_USDC", kind: "v2", token0: DAI, token1: LC_USDC, feePpm: 100n, reserve0: 100_000n * 10n ** 18n, reserve1: 100_035n * 10n ** 6n },
+    ];
+    const dustSrc = (decimals) => usdcArbSrc({ extra: {
+      tokens: { USDC: { address: LC_USDC, decimals: 6 }, DAI: { address: DAI, decimals: 18 } }, pools: dust,
+      anchors: [{ token: LC_USDC, decimals, weiPerTokenWad: W / 2_500n }],
+      lenders: [{ name: "MORPHO", feeBps: 0n, liquidity: { [CS_USDC]: 50_000_000n * 10n ** 6n }, flashKind: "MORPHO", provider: A(0xb0b) }],
+    } });
+    await withLiveSession(flashExecutor(302n), async ({ live, mock, config }) => {
+      config.backrunMultihop = brSettings({ KEEPER_BACKRUN_MULTIHOP_LIVE_PLANS: "1" });
+      const cyc = await runKeeperCycle({ config, live, backrunMultihop: dustSrc(0), now: () => 1_000 });
+      assert.match(cyc.backrunMultihop.error, /DECIMALS_MISMATCH/);
+      assert.deepEqual(cyc.backrunMultihop.signerPlanIds, []);
+      assert.equal(cyc.liveExecution.broadcast, 0);
+      // with the true decimals the same dust is simply not an edge
+      const honest = await runKeeperCycle({ config, live, backrunMultihop: dustSrc(6), now: () => 1_000 });
+      assert.equal(honest.backrunMultihop.acceptedCount, 0, jsonBig(honest.backrunMultihop.rejected));
+      assert.equal(honest.liveExecution.broadcast, 0);
+      assert.equal(mock.state.relayLog.length, 0, "nothing reached a relay");
+      assert.equal(live.statusFields().liveSigner.chains["1"].pending, null);
+    });
+  });
+
+  it("two entries naming one contract refuse: DECIMALS_MISMATCH when they differ, DUPLICATE_CANONICAL_ID when equal (fails on 393eacc7)", () => {
+    const dup = (first, second) => ({ ...REST, USDC: first, [LC_USDC]: second });
+    // the reviewer's case: a symbol entry (6) and an address entry (0) for the same contract
+    assert.throws(() => plan(dup({ address: CS_USDC, decimals: 6 }, { address: LC_USDC, decimals: 0 }), usdcAnchor({ decimals: 0 })), refusal("DECIMALS_MISMATCH"));
+    assert.throws(() => plan(dup({ address: CS_USDC, decimals: 6 }, { address: LC_USDC, decimals: 0 }), usdcAnchor()), refusal("DECIMALS_MISMATCH"));
+    assert.throws(() => plan({ ...REST, USDC: { address: LC_USDC, decimals: 6 }, "USDC.e": { address: CS_USDC, decimals: 18 } }, usdcAnchor()), refusal("DECIMALS_MISMATCH"));
+    // exact duplicates are refused too (not merged): one contract, one entry
+    assert.throws(() => plan(dup({ address: CS_USDC, decimals: 6 }, { address: LC_USDC, decimals: 6 }), usdcAnchor()), refusal("DUPLICATE_CANONICAL_ID"));
+    assert.throws(() => plan(new Map([...Object.entries(REST), [CS_USDC, { address: CS_USDC, decimals: 6 }], [LC_USDC, { address: LC_USDC, decimals: 6 }]]), usdcAnchor()), refusal("DUPLICATE_CANONICAL_ID"));
+    // an address key that names a different address, a bad address, missing decimals, a non-object registry
+    assert.throws(() => plan({ ...REST, [LC_USDC]: { address: DAI, decimals: 6 } }, usdcAnchor()), refusal("TOKEN_KEY_ADDRESS_MISMATCH"));
+    assert.throws(() => plan({ ...REST, USDC: { address: "0x1234", decimals: 6 } }, usdcAnchor()), refusal("TOKEN_ADDRESS_INVALID"));
+    assert.throws(() => plan({ ...REST, USDC: { address: `0x${"0".repeat(40)}`, decimals: 6 } }, usdcAnchor()), refusal("TOKEN_ADDRESS_INVALID"));
+    assert.throws(() => plan({ ...REST, USDC: { decimals: 6 } }, usdcAnchor()), refusal("TOKEN_ADDRESS_UNKNOWN"));
+    assert.throws(() => plan({ ...REST, USDC: { address: LC_USDC } }, usdcAnchor()), refusal("DECIMALS_REQUIRED"));
+    assert.throws(() => plan({ ...REST, USDC: LC_USDC }, usdcAnchor()), refusal("DECIMALS_REQUIRED"));
+    assert.throws(() => plan({ ...REST, [LC_USDC]: { decimals: "6" } }, usdcAnchor()), refusal("DECIMALS_REQUIRED"));
+    assert.throws(() => plan([LC_USDC], usdcAnchor()), refusal("TOKENS_INVALID"));
+    // two anchors naming one contract (one by symbol, one by address) refuse as well
+    assert.throws(() => plan({ ...REST, USDC: { address: LC_USDC, decimals: 6 } }, usdcAnchor(), { anchors: [usdcAnchor(), usdcAnchor({ token: "USDC" })] }), refusal("DUPLICATE_CANONICAL_ID"));
+  });
+
+  it("a token the registry does not hold refuses: decimals are never taken from the anchor alone (fails on 393eacc7)", () => {
+    // the anchor's own contract is missing: a context fault
+    assert.throws(() => plan({}, usdcAnchor()), refusal("TOKEN_ADDRESS_UNKNOWN"));
+    assert.throws(() => plan(REST, usdcAnchor()), refusal("TOKEN_ADDRESS_UNKNOWN"));
+    assert.throws(() => plan(undefined, usdcAnchor()), refusal("TOKEN_ADDRESS_UNKNOWN"));
+    assert.throws(() => plan(REST, usdcAnchor({ token: "USDC" })), refusal("TOKEN_ADDRESS_UNKNOWN"));
+    // a leg token is missing: that candidate is rejected, nothing is forwarded
+    const noWbtc = plan({ [DAI]: { address: DAI, decimals: 18 }, [LC_USDC]: { address: LC_USDC, decimals: 6 } }, usdcAnchor());
+    assert.deepEqual(noWbtc.signerPlans, []);
+    assert.equal(noWbtc.accepted.length, 0);
+    assert.ok(noWbtc.rejected.length >= 1 && noWbtc.rejected.every((r) => r.reason === "TOKEN_ADDRESS_UNKNOWN"), jsonBig(noWbtc.rejected));
+  });
+
+  it("an invalid mixed-case checksum is refused before it is lower-cased (fails on 393eacc7)", () => {
+    const BAD = badChecksum(CS_USDC);
+    assert.equal(BAD.toLowerCase(), LC_USDC);
+    assert.equal(S.isValidAddress(BAD), false);
+    const tokens = { ...REST, [LC_USDC]: { address: LC_USDC, decimals: 6 } };
+    assert.throws(() => plan(tokens, usdcAnchor({ token: BAD })), refusal("ADDRESS_INVALID"), "anchor");
+    assert.throws(() => plan({ ...REST, [BAD]: { decimals: 6 } }, usdcAnchor()), refusal("ADDRESS_INVALID"), "registry key");
+    assert.throws(() => plan({ ...REST, USDC: { address: BAD, decimals: 6 } }, usdcAnchor()), refusal("TOKEN_ADDRESS_INVALID"), "registry address");
+    assert.throws(() => plan(tokens, usdcAnchor(), { graphState: { pools: [{ ...pools[0], token1: BAD }, pools[1], pools[2]] } }), refusal("ADDRESS_INVALID"), "pool token");
+    assert.throws(() => plan(tokens, usdcAnchor(), { lenders: [{ ...MORPHO_DAI, liquidity: { [BAD]: 100_000_000n * 10n ** 6n } }] }), refusal("ADDRESS_INVALID"), "lender liquidity key");
+    assert.throws(() => plan(tokens, usdcAnchor(), { poolSteps: { ...mixedSteps(), [badChecksum(S.toChecksumAddress(A(0xabcdef)))]: { kind: "curveExchange", pool: CURVE_POOL } } }), refusal("ADDRESS_INVALID"), "poolSteps key");
+    // the addresses that are encoded into the call are held to the same rule
+    const cyc = BE.findBestMultiHopFlashArb({
+      pools, poolAllowlist: pools.map((p) => p.id), dirtyPoolIds: ["UNIV2_WBTC_DAI"], anchors: [{ token: LC_USDC, weiPerTokenWad: (W / 3_000n) * 10n ** 12n }],
+      lenders: [{ name: "MORPHO", feeBps: 0n, liquidity: { [LC_USDC]: 100_000_000n * 10n ** 6n } }], maxHops: 3,
+    }).best;
+    const args = { cycle: cyc, chainId: 1, executor: EXECUTOR, tokens, poolSteps: mixedSteps(), pools, lenders: usdcLenders, stepTargetAllowlist: STEP_TARGETS, weiPerTokenWad: W / 3_000n, decimals: 6 };
+    const badAddr = badChecksum(S.toChecksumAddress(A(0xabcdef)));
+    assert.equal(buildBackrunMultihopLivePlan(args).loanToken, LC_USDC);
+    assert.throws(() => buildBackrunMultihopLivePlan({ ...args, executor: badAddr }), refusal("EXECUTOR_INVALID"));
+    assert.throws(() => buildBackrunMultihopLivePlan({ ...args, lenders: [{ ...usdcLenders[0], provider: badAddr }] }), refusal("LENDER_PROVIDER_INVALID"));
+    const CS_ROUTER = S.toChecksumAddress(A(0xabc123));
+    const oneRouter = Object.fromEntries(Object.keys(mixedSteps()).map((id) => [id, { kind: "uniV3ExactInputSingle", router: CS_ROUTER, fee: 100 }]));
+    assert.equal(buildBackrunMultihopLivePlan({ ...args, poolSteps: oneRouter, stepTargetAllowlist: [CS_ROUTER.toLowerCase()] }).loanToken, LC_USDC);
+    assert.throws(() => buildBackrunMultihopLivePlan({ ...args, poolSteps: oneRouter, stepTargetAllowlist: [badChecksum(CS_ROUTER), ROUTER_V3] }), refusal("STEP_TARGET_NOT_ALLOWLISTED"), "a bad allowlist entry allowlists nothing");
+    assert.throws(() => buildBackrunMultihopLivePlan({ ...args, poolSteps: oneRouter, stepTargetAllowlist: [badChecksum(CS_ROUTER)] }), refusal("STEP_TARGET_ALLOWLIST_REQUIRED"));
+    const badRouter = Object.fromEntries(Object.keys(oneRouter).map((id) => [id, { ...oneRouter[id], router: badChecksum(CS_ROUTER) }]));
+    assert.throws(() => buildBackrunMultihopLivePlan({ ...args, poolSteps: badRouter, stepTargetAllowlist: [CS_ROUTER] }), refusal("STEP_TARGET_NOT_ALLOWLISTED"), "a bad step target is never encoded");
+    // all-lower-case, all-upper-case and a valid checksum are one token
+    for (const token of [LC_USDC, CS_USDC, `0x${LC_USDC.slice(2).toUpperCase()}`]) assert.equal(plan(tokens, usdcAnchor({ token })).signerPlans.length, 1, token);
   });
 
   it("the correct 6-decimal anchor with EIP-55 keyed tokens is still planned exactly (not refused)", () => {
-    const out = plan({ [CS_USDC]: { address: CS_USDC, decimals: 6 } }, { token: LC_USDC, decimals: 6, weiPerTokenWad: W / 3_000n });
+    const out = plan({ ...REST, [CS_USDC]: { address: CS_USDC, decimals: 6 } }, usdcAnchor());
     assert.equal(out.signerPlans.length, 1, jsonBig(out.rejected));
     assert.ok(out.accepted[0].netProfitWei > W / 100n && out.accepted[0].netProfitWei < e18(10), `plausible ETH net ${out.accepted[0].netProfitWei}`);
-    assert.equal(out.signerPlans[0].v3.profitToWei(3_000n * 10n ** 6n), (3_000n * 10n ** 6n * (W / 3_000n)) / 10n ** 6n, "3,000 USDC -> ~1 ETH");
+    assert.equal(out.signerPlans[0].v3.profitToWei(3_000n * 10n ** 6n), (3_000n * 10n ** 6n * (W / 3_000n)) / 10n ** 6n - RESERVE, "3,000 USDC -> ~1 ETH");
     assert.equal(decodeFlash(out.signerPlans[0].data)[2], LC_USDC);
   });
 
-  it("reviewer 2B: buildBackrunMultihopLivePlan (lower-case cycle.anchor, EIP-55 tokens) refuses wrong decimals", () => {
+  it("reviewer 2B: buildBackrunMultihopLivePlan (lower-case cycle.anchor, EIP-55 or symbol registry) refuses wrong decimals", () => {
     const cycle = BE.findBestMultiHopFlashArb({
       pools, poolAllowlist: pools.map((p) => p.id), dirtyPoolIds: ["UNIV2_WBTC_DAI"],
       anchors: [{ token: CS_USDC, weiPerTokenWad: (W / 3_000n) * 10n ** 12n }],
@@ -899,15 +1220,25 @@ describe("PR #728 F2 (P1): src.tokens is canonical in every path that reads it",
     }).best;
     assert.equal(cycle.anchor, LC_USDC, "the engine lower-cases the anchor");
     const args = { cycle, chainId: 1, executor: EXECUTOR, poolSteps: mixedSteps(), pools, lenders: usdcLenders, stepTargetAllowlist: STEP_TARGETS, weiPerTokenWad: W / 3_000n };
-    const tokens = { [CS_USDC]: { address: CS_USDC, decimals: 6 } };
-    assert.throws(() => buildBackrunMultihopLivePlan({ ...args, tokens, decimals: 18 }), refusal("DECIMALS_MISMATCH"));
-    assert.throws(() => buildBackrunMultihopLivePlan({ ...args, tokens: new Map(Object.entries(tokens)), decimals: 18 }), refusal("DECIMALS_MISMATCH"));
-    assert.throws(() => buildBackrunMultihopLivePlan({ ...args, tokens: { ...tokens, [LC_USDC]: { address: LC_USDC, decimals: 18 } }, decimals: 18 }), refusal("DUPLICATE_CANONICAL_ID"));
-    assert.equal(buildBackrunMultihopLivePlan({ ...args, tokens, decimals: 6 }).v3.profitToWei(3_000n * 10n ** 6n), (3_000n * 10n ** 6n * (W / 3_000n)) / 10n ** 6n);
+    const tokens = { ...REST, [CS_USDC]: { address: CS_USDC, decimals: 6 } };
+    const symbols = { USDC: { address: CS_USDC, decimals: 6 }, DAI: { address: DAI, decimals: 18 }, WBTC: { address: WBTC, decimals: 8 } };
+    for (const reg of [tokens, new Map(Object.entries(tokens)), symbols, new Map(Object.entries(symbols))]) {
+      assert.throws(() => buildBackrunMultihopLivePlan({ ...args, tokens: reg, decimals: 18 }), refusal("DECIMALS_MISMATCH"));
+      assert.throws(() => buildBackrunMultihopLivePlan({ ...args, tokens: reg, decimals: 0 }), refusal("DECIMALS_MISMATCH"));
+      assert.equal(buildBackrunMultihopLivePlan({ ...args, tokens: reg, decimals: 6 }).v3.profitToWei(3_000n * 10n ** 6n), (3_000n * 10n ** 6n * (W / 3_000n)) / 10n ** 6n);
+    }
+    assert.throws(() => buildBackrunMultihopLivePlan({ ...args, tokens: { ...tokens, [LC_USDC]: { address: LC_USDC, decimals: 18 } }, decimals: 18 }), refusal("DECIMALS_MISMATCH"));
+    assert.throws(() => buildBackrunMultihopLivePlan({ ...args, tokens: { ...tokens, [LC_USDC]: { address: LC_USDC, decimals: 6 } }, decimals: 6 }), refusal("DUPLICATE_CANONICAL_ID"));
+    assert.throws(() => buildBackrunMultihopLivePlan({ ...args, tokens: REST, decimals: 6 }), refusal("TOKEN_ADDRESS_UNKNOWN"));
+    // the profit token is resolved through the same registry, by symbol or by address
+    assert.equal(buildBackrunMultihopLivePlan({ ...args, tokens: symbols, decimals: 6, profitToken: "USDC" }).profitToken, LC_USDC);
+    assert.equal(buildBackrunMultihopLivePlan({ ...args, tokens: symbols, decimals: 6, profitToken: CS_USDC }).profitToken, LC_USDC);
+    assert.throws(() => buildBackrunMultihopLivePlan({ ...args, tokens: symbols, decimals: 6, profitToken: "DAI" }), refusal("PROFIT_TOKEN_NOT_LOAN_TOKEN"));
+    assert.throws(() => buildBackrunMultihopLivePlan({ ...args, tokens: symbols, decimals: 6, profitToken: "NOPE" }), refusal("TOKEN_ADDRESS_UNKNOWN"));
   });
 });
 
-describe("PR #728 F3 (P1): the shared revert budget binds whichever planner produced plans; a malformed one refuses", () => {
+describe("PR #728 F3 / round 3 P2-1: the shared revert budget binds live planners only; a malformed one refuses; a throwing source never starves the cascade", () => {
   const E6 = 1_000_000n;
   const E8 = 100_000_000n;
   const aave = {
@@ -918,22 +1249,23 @@ describe("PR #728 F3 (P1): the shared revert budget binds whichever planner prod
     pools: [{ kind: "V2", id: "uni-v2-deep", reserveIn: 20_000n * W, reserveOut: 60_000_000n * E6, feeBps: 30n }],
     debtUnitsPerEth: 3_000n * E6, gasUnits: 1_200_000n, gasPriceWei: 20n * GWEI, minNetProfitDebt: 100n * E6, grid: 8n, splitChunks: 8n,
   };
-  const cascadeSrc = { candidates: { aaveV3: [{ id: "whale", input: aave, livePlan: { chainId: 1, kind: "EOA", to: A(0x22), data: "0xdeadbeef00", value: 0n } }] }, baseFeeWei: 10n * GWEI };
+  const cascadeSrc = (extra = {}) => ({ candidates: { aaveV3: [{ id: "whale", input: aave, livePlan: { chainId: 1, kind: "EOA", to: A(0x22), data: "0xdeadbeef00", value: 0n } }] }, baseFeeWei: 10n * GWEI, ...extra });
   const CASCADE_ID = "cascade:aaveV3:whale";
-  /** One cycle with both planners live-forwarding into a recording fake live session. */
-  const cycle = async (backrunMultihop) => {
+  /** One cycle into a recording fake live session; cascade live-forwarding, backrun live-forwarding per `backrunLive`. */
+  const cycle = async (backrunMultihop, { backrunLive = "1", cascade = cascadeSrc() } = {}) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "w68-br-f3-"));
     try {
-      const config = mkConfig(dir, { KEEPER_BACKRUN_MULTIHOP_LIVE_PLANS: "1" });
+      const config = mkConfig(dir, { KEEPER_BACKRUN_MULTIHOP_LIVE_PLANS: backrunLive });
       config.cascade = keeperCascadeSettings({ KEEPER_CASCADE_LIVE_PLANS: "1" });
       let seen = null;
       const live = { execute: async (x) => ((seen = x), { planned: x.cascadePlans?.length ?? 0, broadcast: 0, results: [] }), statusFields: () => ({}) };
-      const out = await runKeeperCycle({ config, live, cascade: cascadeSrc, ...(backrunMultihop === undefined ? {} : { backrunMultihop }), now: () => 1_000 });
+      const out = await runKeeperCycle({ config, live, cascade, ...(backrunMultihop === undefined ? {} : { backrunMultihop }), now: () => 1_000 });
       return { out, forwarded: (seen?.cascadePlans ?? []).map((p) => p.id) };
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   };
+  const throwing = async () => { throw new Error("mempool hint websocket disconnected"); };
 
   it("reviewer 3A: an exhausted budget (0n) forwards nothing, cascade included", async () => {
     for (const src of [
@@ -981,10 +1313,10 @@ describe("PR #728 F3 (P1): the shared revert budget binds whichever planner prod
     const viaCtx = await cycle(mixedSrc({ auctionContext: auction({ targetBlock: undefined, revertBudgetRemainingWei: -1n }) }));
     assert.deepEqual(viaCtx.forwarded, []);
     assert.match(viaCtx.out.backrunMultihop.error, /REVERT_BUDGET_INVALID/);
-    // a source that throws leaves the budget unknown: fail closed for the merged plans this cycle
-    const thrown = await cycle(async () => { throw new Error("source down"); });
-    assert.deepEqual(thrown.forwarded, []);
-    assert.deepEqual(thrown.out.overdriveRanking.dropped, [{ id: CASCADE_ID, reason: "REVERT_BUDGET_EXHAUSTED" }]);
+    // a source that answers with something that is not a source at all fails closed too
+    const garbage = await cycle(async () => "0");
+    assert.deepEqual(garbage.forwarded, []);
+    assert.match(garbage.out.backrunMultihop.error, /INPUT_INVALID/);
     // a valid budget is read before planning: a later planner refusal still binds the cascade under it
     const refused = await cycle(mixedSrc({ sharedRevertBudgetWei: 0n, auctionContext: auction({ chainId: 10 }) }));
     assert.match(refused.out.backrunMultihop.error, /CHAIN_ID_MISMATCH/);
@@ -992,6 +1324,59 @@ describe("PR #728 F3 (P1): the shared revert budget binds whichever planner prod
     assert.equal(KR.sharedRevertBudgetOf({}), null);
     assert.equal(KR.sharedRevertBudgetOf({ sharedRevertBudgetWei: 5n, auctionContext: { revertBudgetRemainingWei: 3n } }), 3n, "the tighter one");
     assert.throws(() => KR.sharedRevertBudgetOf("0"), refusal("INPUT_INVALID"));
+  });
+
+  it("round 3 reviewer case: a SHADOW-ONLY backrun source that throws never touches the live cascade (fails on 393eacc7)", async () => {
+    const { out, forwarded } = await cycle(throwing, { backrunLive: "0", cascade: cascadeSrc({ revertBudgetRemainingWei: W }) });
+    assert.equal(out.backrunMultihop.error.includes("mempool hint websocket disconnected"), true, "the outage is still reported");
+    assert.deepEqual(out.cascadeOverdrive.signerPlanIds, [CASCADE_ID]);
+    assert.deepEqual(forwarded, [CASCADE_ID], "the live liquidation is forwarded");
+    assert.equal("overdriveRanking" in out, false, "exactly the path with no backrun source at all");
+  });
+
+  it("a shadow-only planner can never affect live execution: no budget of its source binds the cascade (fails on 393eacc7)", async () => {
+    for (const src of [
+      mixedSrc({ sharedRevertBudgetWei: 0n }), // a valid, exhausted budget
+      mixedSrc({ sharedRevertBudgetWei: -1n }), // a malformed one: reported, not applied
+      mixedSrc({ auctionContext: auction({ targetBlock: undefined, revertBudgetRemainingWei: 0n }) }),
+      mixedSrc({ auctionContext: auction({ chainId: 10 }) }), // a planner refusal
+      async () => "0",
+      async () => null,
+      mixedSrc(),
+    ]) {
+      const { out, forwarded } = await cycle(src, { backrunLive: "0" });
+      assert.deepEqual(forwarded, [CASCADE_ID]);
+      assert.equal("overdriveRanking" in out, false);
+      if (out.backrunMultihop) assert.deepEqual(out.backrunMultihop.signerGateRefused, []);
+    }
+    const shadow = await cycle(mixedSrc({ sharedRevertBudgetWei: -1n }), { backrunLive: "0" });
+    assert.match(shadow.out.backrunMultihop.error, /REVERT_BUDGET_INVALID/, "the malformed budget is still reported");
+    // the shadow planner still plans and reports
+    const ok = await cycle(mixedSrc(), { backrunLive: "0" });
+    assert.equal(ok.out.backrunMultihop.liveForwarding, false);
+    assert.equal(ok.out.backrunMultihop.acceptedCount, 1);
+  });
+
+  it("both live, the backrun source THROWS before supplying a budget: the cascade proceeds under its own budget; no backrun plan is forwarded (fails on 393eacc7)", async () => {
+    const open = await cycle(throwing);
+    assert.deepEqual(open.forwarded, [CASCADE_ID]);
+    assert.deepEqual(open.out.backrunMultihop.signerPlanIds, []);
+    assert.match(open.out.backrunMultihop.error, /PLANNER_ERROR/);
+    assert.equal("overdriveRanking" in open.out, false);
+    // the cascade's own revertBudgetRemainingWei still binds it (inside the cascade planner: the bid shrinks to fit it,
+    // and with no budget left nothing is forwarded), exactly as with no backrun source at all
+    const cWorst = BigInt(open.out.cascadeOverdrive.entries[0].worstCaseTxCostWei);
+    for (const budget of [cWorst, cWorst - 1n, cWorst / 2n, 0n]) {
+      const own = await cycle(throwing, { cascade: cascadeSrc({ revertBudgetRemainingWei: budget }) });
+      const alone = await cycle(undefined, { cascade: cascadeSrc({ revertBudgetRemainingWei: budget }) });
+      assert.deepEqual(own.forwarded, alone.forwarded, `budget ${budget}`);
+      assert.deepEqual(own.out.cascadeOverdrive.entries, alone.out.cascadeOverdrive.entries, `budget ${budget}`);
+      if (own.forwarded.length) assert.ok(BigInt(own.out.cascadeOverdrive.entries[0].worstCaseTxCostWei) <= budget, `budget ${budget}`);
+    }
+    assert.deepEqual((await cycle(throwing, { cascade: cascadeSrc({ revertBudgetRemainingWei: 0n }) })).forwarded, [], "its own budget is exhausted: not forwarded");
+    // a synchronous throw and a rejected promise are the same case
+    assert.deepEqual((await cycle(() => { throw new Error("boom"); })).forwarded, [CASCADE_ID]);
+    assert.deepEqual((await cycle(() => Promise.reject(new Error("boom")))).forwarded, [CASCADE_ID]);
   });
 
   it("the planner spends the tighter of both budgets itself; equal ids tie-break to 0 (stable order)", () => {
