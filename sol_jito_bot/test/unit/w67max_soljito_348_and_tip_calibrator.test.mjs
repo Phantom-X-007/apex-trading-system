@@ -1070,21 +1070,25 @@ test("Dynamic Jito tip calibrator: thin/medium/fat/whale tiers, hard profit floo
   assert.equal(micro.tipLamports, 1_000n);
   assert.equal(micro.netProfitAfterTipLamports, 50_000n);
 
-  // 3. P2-4 Thin edge below 2*P50*1.15 (surplus = 17_250n -> gross = 67_250n): capped at targetShareBps (50% = 8_625n),
-  //    retaining net surplus share (58_625n) instead of handing 100% of thin surplus to Jito!
+  // 3. Thin edge below 2*P50*1.15 (surplus = 17_250n -> gross = 67_250n). W68 PR #748 P1-3: the P50*1.15 tier floor
+  //    (17_250n) now lifts the bid above the 50% target share (8_625n), but only up to maxTipShareBps (75% = 12_937n) of the
+  //    surplus, never 100% of a thin surplus; the bid is marked belowFloor.
   const thinCapped = X.calibrateFlashArbTipLamports({ ...baseCfg, grossProfitBeforeTipLamports: 67_250n });
   assert.equal(thinCapped.ok, true);
   assert.equal(thinCapped.tier, "THIN_SHARE_CAPPED");
-  assert.equal(thinCapped.tipLamports, 8_625n);
-  assert.equal(thinCapped.netProfitAfterTipLamports, 58_625n);
-  assert.ok(thinCapped.effectiveShareBps <= baseCfg.targetShareBps);
+  assert.equal(thinCapped.tipLamports, 12_937n);
+  assert.equal(thinCapped.netProfitAfterTipLamports, 54_313n);
+  assert.equal(thinCapped.belowFloor, true);
+  assert.ok(thinCapped.effectiveShareBps <= 7_500n);
 
-  // 3b. Thin edge clearing P50 * 1.15 within targetShareBps (surplus = 34_500n -> gross = 84_500n): bids exact P50 * 1.15 = 17_250n
+  // 3b. Thin edge clearing P50 * 1.15 (surplus = 34_500n -> gross = 84_500n). W68 PR #748 P1-3: the tier floor interpolates
+  //     P50*1.15 -> P75 (17_250 + 42_750 * 17_250 / 102_750 = 24_427n), above the 50% share (17_250n), within 75% (25_875n).
   const thin = X.calibrateFlashArbTipLamports({ ...baseCfg, grossProfitBeforeTipLamports: 84_500n });
   assert.equal(thin.ok, true);
-  assert.equal(thin.tier, "THIN_P50");
-  assert.equal(thin.tipLamports, 17_250n);
-  assert.equal(thin.netProfitAfterTipLamports, 67_250n);
+  assert.equal(thin.tier, "THIN_TO_P75");
+  assert.equal(thin.tipLamports, 24_427n);
+  assert.equal(thin.netProfitAfterTipLamports, 60_073n);
+  assert.equal(thin.belowFloor, false);
 
   // 4. Medium edge (surplus = 2 * P75 = 120_000n -> gross = 170_000n): steps smoothly up to P75 = 60_000n
   const medium = X.calibrateFlashArbTipLamports({ ...baseCfg, grossProfitBeforeTipLamports: 170_000n });
@@ -1140,9 +1144,10 @@ test("Dynamic Jito tip calibrator: thin/medium/fat/whale tiers, hard profit floo
     assert.ok(r.tipLamports >= prevTip, `tip must be monotonically non-decreasing at gross=${gross} (${r.tipLamports} < ${prevTip})`);
     assert.ok(r.tipLamports >= 1_000n && r.tipLamports <= baseCfg.maxTipLamports);
     const surplus = gross - baseCfg.minNetProfitLamports;
-    const shareLimit = (surplus * baseCfg.targetShareBps) / 10_000n;
+    // PR #748 P1-3: a tier floor may lift the bid past the target share, never past maxTipShareBps (default 75%) of surplus.
+    const shareLimit = (surplus * 7_500n) / 10_000n;
     const maxAllowedByShare = shareLimit > 1_000n ? shareLimit : 1_000n;
-    assert.ok(r.tipLamports <= maxAllowedByShare, `P2-4: tip ${r.tipLamports} must not exceed max(minTip, targetShare) ${maxAllowedByShare}`);
+    assert.ok(r.tipLamports <= maxAllowedByShare, `tip ${r.tipLamports} must not exceed max(minTip, maxTipShare) ${maxAllowedByShare}`);
     assert.equal(r.netProfitAfterTipLamports, gross - r.tipLamports);
     assert.ok(r.netProfitAfterTipLamports >= baseCfg.minNetProfitLamports && r.netProfitAfterTipLamports > 0n);
     prevTip = r.tipLamports;
