@@ -306,7 +306,7 @@ test("keepers_evm main(): newHeads drive cycles; a gap with a failed pinned catc
       if (!this.listeners.has(type)) this.listeners.set(type, []);
       this.listeners.get(type).push(fn);
     }
-    send() {}
+    send(s) { const m = JSON.parse(s); if (m.method === "eth_chainId") queueMicrotask(() => this.emit("message", { data: JSON.stringify({ jsonrpc: "2.0", id: m.id, result: "0x1" }) })); }
     emit(type, ev) { for (const fn of this.listeners.get(type) ?? []) fn(ev); }
     close() { this.closed = true; }
   }

@@ -15,11 +15,16 @@
  *                           block / checkpoint / bus seq) is recorded as a gap and arms a catch-up; a same-height head with
  *                           a different 32-byte hash (reorg / second provider on the canonical fork) is admitted and also
  *                           arms a catch-up, so a canonical head can clear a catch-up that a fork head left pending.
- *     take()                async, called at cycle start. Returns the latest pending head, or null. With a catch-up armed
- *                           it first runs the gate's `catchUp` (a pinned read AT that head, e.g. eth_getBlockByNumber +
- *                           hash match); a failed catch-up admits nothing and keeps the gate unhealthy (poll fallback on)
- *                           until a later head's catch-up succeeds. Streams without a pinned read admit the head and let
- *                           the cycle's own full re-read be the catch-up.
+ *     take()                async, called at cycle start. Returns the latest pending head, or null. A head that owes a
+ *                           catch-up (its own gap / same-height hash / reset, or a parent that was never verified) first
+ *                           runs the gate's `catchUp` (a pinned read AT that head, e.g. eth_getBlockByNumber + hash match);
+ *                           a failed catch-up admits nothing, marks the head failed (later lower heads are judged against
+ *                           the last ADMITTED head again) and keeps the gate unhealthy (poll fallback on) until a later
+ *                           head is admitted; a refused competing hash at an already-admitted height leaves the stream
+ *                           healthy. A head landing during a catch-up read gets its own round (bounded, MAX_TAKE_ROUNDS);
+ *                           a head verified on the way is returned if the newer one is refused. Streams without a pinned
+ *                           read admit the head and let the cycle's own full re-read be the catch-up.
+ *   Watermarks: only an ADMITTED head commits the gate's watermark (`lastAdmittedSeq`); see the state notes below.
  *     healthy()             a fresh head arrived within `staleAfterMs` (default 3 x the nominal block time, >= 1 s) and
  *                           no catch-up is outstanding. Unhealthy => the runner's poll timer runs cycles again.
  *   createPushTriggerSet    the per-runner view: `pollNeeded()` (true unless every scanned chain has a healthy push
@@ -39,6 +44,8 @@ export const DEFAULT_STALE_MULTIPLE = 3;
 export const MIN_STALE_AFTER_MS = 1_000;
 /** Block / checkpoint timestamps have 1 s resolution and PC clocks drift: a head up to this far ahead is accepted. */
 export const MAX_HEAD_AHEAD_MS = 3_000;
+/** take() verifies at most this many successive pending heads (newer heads landing during catch-up reads) per call. */
+export const MAX_TAKE_ROUNDS = 4;
 
 const HEX_QTY_RE = /^0x(0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/;
 const HASH_RE = /^0x[0-9a-fA-F]{64}$/;
@@ -90,6 +97,8 @@ export function createPushHeadGate({
   maxHeadAgeMs = null,
   gapDetection = true,
   catchUp = null,
+  // Round 3: with a pinned read, also verify the stream's FIRST head (no admitted head to be contiguous with yet).
+  verifyFirstHead = false,
   now = Date.now,
 } = {}) {
   const nominal = Number(expectedIntervalMs);
@@ -102,14 +111,21 @@ export function createPushHeadGate({
   if (maxAge !== null && (!Number.isSafeInteger(maxAge) || maxAge <= 0)) throw new RangeError("maxHeadAgeMs must be a positive integer");
   if (catchUp !== null && typeof catchUp !== "function") throw new TypeError("catchUp must be a function");
 
-  let lastSeq = null;
-  let lastHash = null;
-  let lastAdmittedSeq = null;
   let autoSeq = 0n;
-  let pending = null;
+  // Watermarks (round 3): `adm` is the last ADMITTED head (verified by a catch-up, or contiguous with an admitted one):
+  // the only committed watermark. `tip` is the last head accepted into the slot (the stream's position, used for
+  // duplicate / regression / gap checks). A head whose catch-up fails is marked `failed`: from then on a lower head is
+  // judged against `adm` again, so a bogus high head (wrong-chain socket, fabricated head with a current timestamp) can
+  // never mask later honest heads. Each head carries its own catch-up requirement (`need`, or an unverified parent), so
+  // a head that arrives while another head's catch-up is in flight is verified on its own, never by the earlier result.
+  let tip = null;
+  let adm = null;
+  let gen = 0; // bumped by resetSequence(): a catch-up result from an older stream session is discarded
+  let resetArmed = false;
+  let lastRefused = null; // { seq, hash } of the last head whose catch-up failed: its repeats are refused without a read
+  let pending = null; // { head, node }
   let lastFreshEventMs = null;
   let catchUpPending = false;
-  let needCatchUp = false;
   let down = false; // every socket of the stream closed: unhealthy at once, not after staleAfterMs
   let lastGap = null;
   let lastCatchUpReason = null;
@@ -117,6 +133,7 @@ export function createPushHeadGate({
   const c = {
     headsOffered: 0, duplicates: 0, invalidHeads: 0, staleHeadsRejected: 0, futureHeadsRejected: 0, missingTimestampRejected: 0,
     sameHeightReorgs: 0, coalescedDropped: 0, gapsTotal: 0, missedTotal: 0n, catchUpsOk: 0, catchUpFailures: 0, admitted: 0, staleEpisodes: 0, disconnects: 0,
+    benignForkRefusals: 0, supersededByReset: 0,
   };
 
   function ageRejects(h, t) {
@@ -127,9 +144,12 @@ export function createPushHeadGate({
     return null;
   }
 
+  /** A head needs a catch-up when it carries its own reason (gap / same-height hash / reset) or its parent is unverified. */
+  const requires = (node) => node.need !== null || (node.parent !== null && !node.parent.trusted);
+
   /**
    * `opts.trigger: false` = a liveness-only event (e.g. a relay heartbeat on the same sequenced bus): it refreshes the
-   * stream's health and sequence but starts no cycle, UNLESS it reveals a gap, which forces one catch-up cycle.
+   * stream's health and sequence but starts no cycle, UNLESS it needs a catch-up, which forces one catch-up cycle.
    */
   function offer(raw = {}, { trigger = true } = {}) {
     const t = safeNow(now);
@@ -146,9 +166,15 @@ export function createPushHeadGate({
     }
     c.headsOffered += 1;
     const hash = typeof raw.hash === "string" && HASH_RE.test(raw.hash) ? raw.hash.toLowerCase() : null;
+    // Reference head: the tip, unless the tip failed its catch-up and this head is not above it (then the admitted head).
+    if (lastRefused !== null && seq === lastRefused.seq && hash === lastRefused.hash) {
+      c.duplicates += 1; // the refused head again (second endpoint): refused again without another read
+      return false;
+    }
+    const ref = tip !== null && (!tip.failed || seq > tip.seq) ? tip : adm;
     // Same height, different 32-byte hash: a reorg, or a second provider on the canonical fork after a fork head.
-    const sameHeightReorg = gapDetection && lastSeq !== null && seq === lastSeq && hash !== null && lastHash !== null && hash !== lastHash;
-    if (lastSeq !== null && (seq < lastSeq || (seq === lastSeq && !sameHeightReorg))) {
+    const reorg = gapDetection && ref !== null && seq === ref.seq && hash !== null && ref.hash !== null && hash !== ref.hash;
+    if (ref !== null && (seq < ref.seq || (seq === ref.seq && !reorg))) {
       c.duplicates += 1;
       return false;
     }
@@ -168,74 +194,106 @@ export function createPushHeadGate({
       c.missingTimestampRejected += 1;
       return false;
     }
+    let need = resetArmed ? "reset" : verifyFirstHead && catchUp && ref === null ? "first" : null;
     // Gap = the STREAM skipped sequence numbers (missed block / checkpoint / bus seq), not heads this gate coalesced.
-    if (gapDetection && lastSeq !== null && seq > lastSeq + 1n) {
-      const missed = seq - lastSeq - 1n;
+    if (gapDetection && ref !== null && seq > ref.seq + 1n) {
+      const missed = seq - ref.seq - 1n;
       c.gapsTotal += 1;
       c.missedTotal += missed;
-      lastGap = { fromSeq: (lastSeq + 1n).toString(), toSeq: (seq - 1n).toString(), missed: missed.toString(), atMs: t };
-      needCatchUp = true;
+      lastGap = { fromSeq: (ref.seq + 1n).toString(), toSeq: (seq - 1n).toString(), missed: missed.toString(), atMs: t };
+      need ??= "gap";
     }
-    if (sameHeightReorg) {
+    if (reorg) {
       c.sameHeightReorgs += 1;
-      needCatchUp = true; // the pinned read (when the stream has one) verifies the replacement head's hash
+      need ??= "reorg"; // the pinned read (when the stream has one) verifies the replacement head's hash
     }
-    lastSeq = seq;
-    lastHash = hash;
+    const parent = need === null ? ref : null;
+    const node = { seq, hash, need, parent, trusted: need === null && (parent === null || parent.trusted), failed: false };
+    resetArmed = false;
+    tip = node;
     lastFreshEventMs = t;
     down = false;
-    if (!trigger && !needCatchUp) return false;
+    if (!trigger && !requires(node)) return false;
     if (pending) c.coalescedDropped += 1;
-    pending = head;
+    pending = { head, node };
     return true;
   }
 
+  function admit(node) {
+    node.trusted = true;
+    node.parent = null; // keep no chain of ancestors alive
+    adm = node;
+    catchUpPending = false;
+  }
+
   async function take() {
-    // At most two rounds: a newer head that lands while a catch-up read is in flight replaces the verified one.
-    for (let round = 0; round < 2; round += 1) {
-      const h = pending;
+    // Bounded: each round verifies (or refuses) the pending head; a newer head landing during a catch-up read gets its
+    // own round, and a head verified on the way is kept as the fallback answer (never dropped for a later refusal).
+    let best = null;
+    for (let round = 0; round < MAX_TAKE_ROUNDS; round += 1) {
+      const p = pending;
+      if (!p) break;
       pending = null;
-      if (!h) return null;
+      const { head: h, node } = p;
       if (ageRejects(h, safeNow(now)) === "stale") {
         c.staleHeadsRejected += 1;
-        return null;
+        continue;
       }
-      if (needCatchUp && catchUp) {
+      if (requires(node) && catchUp) {
+        const g0 = gen;
         let res;
         try {
           res = await catchUp({ label, head: h, gap: lastGap, maxHeadAgeMs: maxAge });
         } catch (err) {
           res = { ok: false, reason: reasonOf(err) };
         }
+        if (g0 !== gen) {
+          c.supersededByReset += 1; // resetSequence() ran meanwhile: this head belongs to the old stream session
+          best = null;
+          continue;
+        }
         const ok = res === true || (res && typeof res === "object" && res.ok === true);
         if (!ok) {
           c.catchUpFailures += 1;
-          catchUpPending = true;
+          node.failed = true;
           lastCatchUpReason = res && typeof res === "object" && typeof res.reason === "string" ? res.reason.slice(0, 48) : "CATCH_UP_FAILED";
-          return null;
+          // A competing hash at an already-admitted height that the pinned read refuses leaves the admitted head in
+          // place: the stream stays healthy. Any other refused head keeps the gate unhealthy (poll fallback).
+          lastRefused = { seq: node.seq, hash: node.hash };
+          if (node.need === "reorg" && adm !== null && node.seq === adm.seq) {
+            c.benignForkRefusals += 1;
+            if (tip === node) tip = adm; // the admitted head stays the stream position: its successor needs no read
+          } else {
+            catchUpPending = true;
+          }
+          continue;
         }
         c.catchUpsOk += 1;
-        needCatchUp = false;
-        catchUpPending = false;
         lastCatchUpReason = null;
-        if (pending && pending.seq > h.seq) {
-          lastAdmittedSeq = h.seq;
+        if (adm !== null && node.seq < adm.seq) continue; // overtaken (never expected: take() is single-flight)
+        admit(node);
+        if (pending) {
+          best = h;
           c.coalescedDropped += 1;
           continue;
         }
         if (ageRejects(h, safeNow(now)) === "stale") {
           c.staleHeadsRejected += 1;
-          lastAdmittedSeq = h.seq;
-          return null;
+          best = null;
+          continue;
         }
-      } else if (needCatchUp) {
-        // No pinned read for this stream: the admitted cycle itself is the full re-read (e.g. Sui getFreshHead, Solana
-        // single-slot snapshot), so the gap is recorded and the head admitted.
-        needCatchUp = false;
+      } else {
+        // No catch-up owed, or no pinned read for this stream: the admitted cycle itself is the full re-read (e.g.
+        // Sui getFreshHead, Solana single-slot snapshot), so the gap is recorded and the head admitted.
+        if (adm !== null && node.seq < adm.seq) continue;
+        admit(node);
       }
-      lastAdmittedSeq = h.seq;
       c.admitted += 1;
       return h;
+    }
+    if (best && ageRejects(best, safeNow(now)) !== "stale") {
+      c.admitted += 1;
+      return best;
     }
     return null;
   }
@@ -249,6 +307,7 @@ export function createPushHeadGate({
 
   function health(t = safeNow(now)) {
     const ok = healthy(t);
+    const streamSeq = tip !== null && !tip.failed ? tip.seq : adm?.seq ?? null;
     return {
       label,
       unit,
@@ -257,10 +316,10 @@ export function createPushHeadGate({
       staleAfterMs: staleMs,
       maxHeadAgeMs: maxAge,
       lastEventAgeMs: lastFreshEventMs === null ? null : Math.max(0, t - lastFreshEventMs),
-      lastSeq: lastSeq === null ? null : lastSeq.toString(),
-      lastAdmittedSeq: lastAdmittedSeq === null ? null : lastAdmittedSeq.toString(),
+      lastSeq: streamSeq === null ? null : streamSeq.toString(),
+      lastAdmittedSeq: adm === null ? null : adm.seq.toString(),
       catchUpPending,
-      catchUpRequired: needCatchUp,
+      catchUpRequired: resetArmed || (pending !== null && requires(pending.node)),
       lastCatchUpReason,
       lastGap,
       ...c,
@@ -286,13 +345,16 @@ export function createPushHeadGate({
     },
     /**
      * A new stream session whose sequence restarts (e.g. the relay bus reconnected / restarted): forget the old
-     * sequence and arm a catch-up so the first event after the reconnect forces one full re-read cycle.
+     * sequence and the old session's pending head, and arm a catch-up so the first event after the reconnect forces one
+     * full re-read cycle. A catch-up still in flight for an old-session head is discarded when it resolves.
      */
     resetSequence() {
-      lastSeq = null;
-      lastHash = null;
-      lastAdmittedSeq = null;
-      needCatchUp = true;
+      gen += 1;
+      tip = null;
+      adm = null;
+      lastRefused = null;
+      pending = null;
+      resetArmed = true;
     },
     staleAfterMs: staleMs,
   });
@@ -508,6 +570,30 @@ export async function takeAdmittedHeads(gates = {}) {
     if (heads[i]) out[label] = heads[i];
   });
   return out;
+}
+
+/**
+ * WS chain proof (round 3). Each newHeads socket first sends `eth_chainId` (this request id) and subscribes only when the
+ * reply equals the stream's expected chain id; a wrong-chain socket is refused (closed, never reconnected), so a wrong
+ * WS URL (another chain's heads, all with current timestamps) can never reach the gate.
+ */
+export const WS_CHAIN_ID_REQ_ID = 7001;
+export const WS_CHAIN_ID_REQUEST = JSON.stringify({ jsonrpc: "2.0", id: WS_CHAIN_ID_REQ_ID, method: "eth_chainId", params: [] });
+
+/** Expected chain id as a BigInt, or null (no check). A malformed value throws: never a silent skip. */
+export function parseExpectedChainId(v) {
+  if (v === null || v === undefined) return null;
+  const id = toSeq(v);
+  if (id === null || id === 0n) throw new RangeError("expectedChainId must be a positive chain id");
+  return id;
+}
+
+/** Verdict on a socket message while its chain is unproven: null (not the eth_chainId reply), "OK", "WRONG_CHAIN" or "CHAIN_ID_UNVERIFIED". */
+export function wsChainIdVerdict(msg, expectedChainId) {
+  if (!msg || typeof msg !== "object" || msg.id !== WS_CHAIN_ID_REQ_ID) return null;
+  const got = typeof msg.result === "string" && HEX_QTY_RE.test(msg.result) ? BigInt(msg.result) : null;
+  if (got === null) return "CHAIN_ID_UNVERIFIED";
+  return got === expectedChainId ? "OK" : "WRONG_CHAIN";
 }
 
 /** Parses a push-trigger env list (comma / whitespace separated). */

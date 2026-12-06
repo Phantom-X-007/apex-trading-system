@@ -22,7 +22,8 @@ class FakeWs {
     if (!this.listeners.has(type)) this.listeners.set(type, []);
     this.listeners.get(type).push(fn);
   }
-  send() {}
+  // W68 round 3: the runner proves the socket's chain (eth_chainId) before it subscribes.
+  send(s) { const m = JSON.parse(s); if (m.method === "eth_chainId") queueMicrotask(() => this.emit("message", { data: JSON.stringify({ jsonrpc: "2.0", id: m.id, result: "0x1" }) })); }
   emit(type, ev) { for (const fn of this.listeners.get(type) ?? []) fn(ev); }
   close() { this.closed = true; }
 }

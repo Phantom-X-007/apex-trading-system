@@ -1355,7 +1355,7 @@ describe("PR #8: WS newHeads trigger, PGA fee advisory consumer & cached chain/g
         if (!this.listeners.has(type)) this.listeners.set(type, []);
         this.listeners.get(type).push(fn);
       }
-      send(payload) { this.sent.push(payload); }
+      send(payload) { this.sent.push(payload); const m = JSON.parse(payload); if (m.method === "eth_chainId") queueMicrotask(() => this.emit("message", { data: JSON.stringify({ jsonrpc: "2.0", id: m.id, result: "0x1" }) })); }
       close() { this.closed = true; }
       emit(type, ev) {
         for (const fn of this.listeners.get(type) ?? []) fn(ev);
@@ -1394,7 +1394,8 @@ describe("PR #8: WS newHeads trigger, PGA fee advisory consumer & cached chain/g
 
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(sockets.length, 1);
-    assert.deepEqual(JSON.parse(sockets[0].sent[0]).params, ["newHeads"]);
+    assert.equal(JSON.parse(sockets[0].sent[0]).method, "eth_chainId", "W68 round 3: the socket proves its chain first");
+    assert.deepEqual(JSON.parse(sockets[0].sent[1]).params, ["newHeads"]);
 
     sockets[0].emit("message", {
       data: JSON.stringify({
@@ -1434,7 +1435,7 @@ describe("PR #8: WS newHeads trigger, PGA fee advisory consumer & cached chain/g
         if (!this.listeners.has(type)) this.listeners.set(type, []);
         this.listeners.get(type).push(fn);
       }
-      send(payload) { this.sent.push(payload); }
+      send(payload) { this.sent.push(payload); const m = JSON.parse(payload); if (m.method === "eth_chainId") queueMicrotask(() => this.emit("message", { data: JSON.stringify({ jsonrpc: "2.0", id: m.id, result: "0x1" }) })); }
       close() { this.closed = true; }
       emit(type, ev) {
         for (const fn of this.listeners.get(type) ?? []) fn(ev);

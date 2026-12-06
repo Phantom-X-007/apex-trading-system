@@ -92,7 +92,7 @@ import {
   toStrictBigInt,
 } from "../deploy/multichain_route_cache_engine.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
-import { createEvmPushSet, takeAdmittedHeads } from "../keepers_evm/push_trigger.mjs";
+import { createEvmPushSet, takeAdmittedHeads, WS_CHAIN_ID_REQUEST, parseExpectedChainId, wsChainIdVerdict } from "../keepers_evm/push_trigger.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const UNIV4_SOAK_METRICS = new SoakMetrics();
@@ -1011,11 +1011,14 @@ export function validateWsUrl(url) {
  * Node 22 built-in `WebSocket` `eth_subscribe("newHeads")` event-driven trigger for UniV4/Fluid.
  * Enforces `UNIV4_FLUID_LIVE_ARMED=0` and falls back seamlessly to HTTP polling if WS drops.
  */
+const NEW_HEADS_SUBSCRIBE = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] });
+
 export function createWsNewHeadsTrigger({
   urls = [],
   onHead = () => {},
   onError = () => {},
   onClose = () => {}, // W68: { endpoint, openSockets } on every socket close (0 open => the stream is down)
+  expectedChainId = null, // W68 round 3: each socket must prove this chain (eth_chainId) before it subscribes
   WebSocketImpl = globalThis.WebSocket,
   reconnectDelayMs = 1_500,
   maxReconnectDelayMs = 30_000,
@@ -1027,16 +1030,19 @@ export function createWsNewHeadsTrigger({
     return Object.freeze({
       active: false,
       close: () => {},
-      stats: () => ({ active: false, endpoints: [], highestBlock: null, headsReceived: 0, triggersEmitted: 0, errors: 0 }),
+      stats: () => ({ active: false, endpoints: [], lastAcceptedBlock: null, refusedEndpoints: 0, headsReceived: 0, triggersEmitted: 0, errors: 0 }),
     });
   }
 
   let closed = false;
-  // W68: the watermark (highestBlock / highestHash) moves only when onHead does not return false (the push gate refused
-  // the head), so a bad endpoint's future / stale / undated head can never mask later honest heads; a same-height head
-  // with a different hash (reorg, or another endpoint on the canonical fork) is passed on too.
-  let highestBlock = null;
-  let highestHash = null;
+  // W68 round 3: the trigger filters nothing but an exact repeat of the head the gate last accepted (multi-endpoint
+  // fan-in). Duplicates, regressions, gaps and catch-up rollbacks are the gate's job, and the gate commits its watermark
+  // only when a head is ADMITTED, so a refused / failed head (wrong-chain, fabricated, fork) can never mask honest heads.
+  // `lastAcceptedBlock` is observation only.
+  const wantChainId = parseExpectedChainId(expectedChainId);
+  const refusedEndpoints = new Set(); // wrong-chain sockets: closed and never reconnected
+  let lastAcceptedBlock = null;
+  let lastAcceptedHash = null;
   let headsReceived = 0;
   let triggersEmitted = 0;
   let errorCount = 0;
@@ -1071,15 +1077,16 @@ export function createWsNewHeadsTrigger({
       return;
     }
     sockets.set(idx, ws);
+    let chainOk = wantChainId === null; // per connection: a reconnect proves its chain again
 
     const handleOpen = () => {
       if (closed) {
         try { ws.close(); } catch { /* ignore */ }
         return;
       }
-      retries.set(idx, 0);
+      if (chainOk) retries.set(idx, 0);
       try {
-        ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] }));
+        ws.send(chainOk ? NEW_HEADS_SUBSCRIBE : WS_CHAIN_ID_REQUEST);
       } catch (err) {
         errorCount++;
         onError({ endpoint: ep.redacted, error: errText(err, 160) });
@@ -1097,6 +1104,26 @@ export function createWsNewHeadsTrigger({
       } catch {
         return;
       }
+      if (!chainOk) {
+        const verdict = wsChainIdVerdict(msg, wantChainId);
+        if (verdict === null) return; // nothing is read from a socket before its chain is proven
+        if (verdict !== "OK") {
+          errorCount++;
+          if (verdict === "WRONG_CHAIN") refusedEndpoints.add(idx);
+          onError({ endpoint: ep.redacted, error: verdict === "WRONG_CHAIN" ? `WRONG_CHAIN: socket refused (expected chain ${wantChainId})` : "CHAIN_ID_UNVERIFIED: reconnecting" });
+          try { ws.close(); } catch { /* ignore */ }
+          return;
+        }
+        chainOk = true;
+        retries.set(idx, 0);
+        try {
+          ws.send(NEW_HEADS_SUBSCRIBE);
+        } catch (err) {
+          errorCount++;
+          onError({ endpoint: ep.redacted, error: errText(err, 160) });
+        }
+        return;
+      }
       if (!msg || msg.method !== "eth_subscription") return;
       const h = msg.params?.result;
       if (!h || typeof h.number !== "string" || !HEX_QTY_RE.test(h.number)) return;
@@ -1105,13 +1132,11 @@ export function createWsNewHeadsTrigger({
       const baseFeePerGas = typeof h.baseFeePerGas === "string" && HEX_QTY_RE.test(h.baseFeePerGas) ? BigInt(h.baseFeePerGas) : null;
       headsReceived++;
       const hash = typeof h.hash === "string" && /^0x[0-9a-fA-F]{64}$/.test(h.hash) ? h.hash.toLowerCase() : null;
-      const sameHeightNewHash = highestBlock !== null && number === highestBlock && hash !== null && hash !== highestHash;
-      if (highestBlock === null || number > highestBlock || sameHeightNewHash) {
-        triggersEmitted++;
-        if (onHead({ endpoint: ep.redacted, number, timestampS, baseFeePerGas, hash }) !== false) {
-          highestBlock = number;
-          highestHash = hash;
-        }
+      if (lastAcceptedBlock !== null && number === lastAcceptedBlock && hash === lastAcceptedHash) return; // fan-in repeat
+      triggersEmitted++;
+      if (onHead({ endpoint: ep.redacted, number, timestampS, baseFeePerGas, hash }) !== false) {
+        lastAcceptedBlock = number;
+        lastAcceptedHash = hash;
       }
     };
 
@@ -1125,7 +1150,7 @@ export function createWsNewHeadsTrigger({
       if (!closed) {
         try { onClose({ endpoint: ep.redacted, openSockets: sockets.size }); } catch { /* observer never breaks reconnects */ }
       }
-      if (!closed) schedule(idx, ep);
+      if (!closed && !refusedEndpoints.has(idx)) schedule(idx, ep);
     };
 
     if (typeof ws.addEventListener === "function") {
@@ -1160,7 +1185,8 @@ export function createWsNewHeadsTrigger({
     stats: () => ({
       active: !closed,
       endpoints: normalized.map((e) => e.redacted),
-      highestBlock: highestBlock === null ? null : highestBlock.toString(),
+      lastAcceptedBlock: lastAcceptedBlock === null ? null : lastAcceptedBlock.toString(),
+      refusedEndpoints: refusedEndpoints.size,
       headsReceived,
       triggersEmitted,
       errors: errorCount,
@@ -3370,6 +3396,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   if (!cfg.useSample && cfg.wsUrls.length > 0) {
     wsTrigger = createWsNewHeadsTrigger({
       urls: cfg.wsUrls,
+      expectedChainId: Number(cfg.scanChainId),
       WebSocketImpl: deps.WebSocketImpl ?? globalThis.WebSocket,
       env: scanEnv,
       onHead: (h) => {

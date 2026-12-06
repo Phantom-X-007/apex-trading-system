@@ -1055,6 +1055,7 @@ export function createSuiKeeper({
     chainIdentifier: config.chainIdentifier,
     allowLoopbackHttp: !config.liveArmed,
     fastPollMs: config.streamPollMs,
+    pushMaxAgeMs: config.maxAgeMs,
     gasPriceTtlMs: config.gasPriceTtlMs,
     gasPriceRefreshLeadMs: config.gasPriceRefreshLeadMs,
     simulationGasBudgetMist: config.maxGasBudgetMist,
@@ -1230,14 +1231,8 @@ export function createSuiKeeper({
   }
 
   async function getFreshHead(currentHead, headFetchedAtMs) {
-    // 0-RTT fast path: consume pushed checkpoint from stream if available and newer/fresh
-    if (typeof rpc.getLatestPushedCheckpoint === 'function') {
-      const pushed = rpc.getLatestPushedCheckpoint(config.maxAgeMs);
-      if (pushed) {
-        const ingested = ingestCheckpointHead(pushed);
-        if (ingested.seq >= currentHead.seq) return ingested;
-      }
-    }
+    // W68 round 3: a pushed (streamed) checkpoint is a wake-up only and never becomes the pre-sign head: the head is the
+    // one this tick read from a verified endpoint, or a fresh re-read below.
     // 0-RTT fast path: reuse current head when verifyTreasury completed inside the recheck window
     const recheckMs = config.handoffCheckpointRecheckMs ?? 500;
     const elapsedSinceHead = epochMs(now()) - headFetchedAtMs;
@@ -1564,7 +1559,7 @@ export function createSuiKeeper({
           owner: needBalance ? config.operator : null,
           coinType: SUI_TYPE,
           maxAgeMs: config.maxAgeMs,
-          preferPushed: true,
+          preferPushed: false, // W68 round 3: pushed checkpoints only wake the tick; the tick reads its own checkpoint
         }),
       );
       balancePromise = Promise.resolve(cachedBal);
@@ -2784,6 +2779,63 @@ export function createSuiKeeper({
     return inFlight;
   }
 
+  /**
+   * W68 round 3: the push gate's catch-up for a Sui checkpoint stream. A pushed checkpoint that owes verification (the
+   * first one, a sequence gap) is read back BY SEQUENCE from a verified endpoint (sui_getCheckpoint): it must exist,
+   * match the pushed digest when both carry one, and its own timestamp must be fresh. A refused checkpoint also resets
+   * the transport's pushed watermark so a bogus high header cannot hold back the honest stream. Never throws.
+   */
+  async function verifyPushedCheckpoint({ head, maxHeadAgeMs = null } = {}) {
+    if (typeof rpc.sui_getCheckpoint !== 'function') return { ok: false, reason: 'NO_PINNED_READ' };
+    const refuse = (reason) => {
+      try { rpc.resetPushedWatermark?.(head?.seq); } catch { /* wake-up state only */ }
+      return { ok: false, reason };
+    };
+    let seq;
+    try {
+      seq = amount(head?.seq, 'checkpoint sequence', 0n);
+    } catch {
+      return refuse('BAD_CHECKPOINT_SEQ');
+    }
+    const maxAge = maxHeadAgeMs ?? config.maxAgeMs;
+    let reason = 'RPC_ERROR';
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (attempt > 0) await new Promise((r) => { const t = setTimeout(r, 150); t.unref?.(); });
+      let cp;
+      try {
+        cp = await rpc.sui_getCheckpoint(seq.toString());
+      } catch {
+        reason = 'RPC_ERROR'; // includes "not yet on this endpoint": retried once
+        continue;
+      }
+      if (!cp) {
+        reason = 'CHECKPOINT_NOT_FOUND';
+        continue;
+      }
+      let got;
+      try {
+        got = amount(cp.sequenceNumber, 'checkpoint sequence', 0n);
+      } catch {
+        return refuse('BAD_RESPONSE');
+      }
+      if (got !== seq) return refuse('BAD_RESPONSE');
+      const pushedDigest = typeof head.digest === 'string' && head.digest ? head.digest : null;
+      const readDigest = typeof cp.digest === 'string' && cp.digest ? cp.digest : null;
+      if (pushedDigest !== null && readDigest !== null && pushedDigest !== readDigest) return refuse('DIGEST_MISMATCH');
+      let ts;
+      try {
+        ts = parseSuiTimestampMs(cp.timestampMs);
+      } catch {
+        return refuse('NO_TIMESTAMP');
+      }
+      const age = epochMs(now()) - ts;
+      if (age < -3_000) return refuse('FUTURE_CHECKPOINT');
+      if (maxAge !== null && age > maxAge) return refuse('STALE_CHECKPOINT');
+      return { ok: true, reason: 'OK', seq };
+    }
+    return refuse(reason);
+  }
+
   async function startStream({ onReport = null, gate = null } = {}) {
     if (typeof rpc.onCheckpoint === 'function' && !unsubscribeStream) {
       // W68: with a push gate, each checkpoint is offered (duplicates, regressions, heads older than maxAgeMs dropped)
@@ -2811,7 +2863,7 @@ export function createSuiKeeper({
       };
       unsubscribeStream = rpc.onCheckpoint((header) => {
         if (gate) {
-          if (gate.offer({ seq: header?.seq, timestampMs: header?.timestampNum ?? null })) kick();
+          if (gate.offer({ seq: header?.seq, timestampMs: header?.timestampNum ?? null, digest: header?.digest ?? null })) kick();
           return;
         }
         const run = tick();
@@ -2847,6 +2899,7 @@ export function createSuiKeeper({
     reconcilePending: reconcile,
     startStream,
     stopStream,
+    verifyPushedCheckpoint,
     close,
     /** W68: embed the stream's push-trigger health in keeper_status.json (soakMetrics.pushTrigger). */
     attachPushTrigger: (fn) => soakMetrics.attachPushTrigger?.(fn),
@@ -3407,6 +3460,19 @@ export function suiStreamDefault(env = process.env) {
   return Boolean(String(env.APEX_SUI_GRPC_URL ?? '').trim());
 }
 
+/**
+ * W68 round 3: the push gate for a Sui checkpoint stream. The first checkpoint and every gapped one are read back by
+ * sequence (keeper.verifyPushedCheckpoint) before they are admitted; a refused one changes no watermark (see
+ * push_trigger.mjs). An admitted checkpoint only wakes a tick: the tick reads its own checkpoint.
+ */
+export function createSuiCheckpointGate({ keeper, maxHeadAgeMs = 5_000, now = Date.now } = {}) {
+  return createPushHeadGate({
+    label: 'sui_checkpoints', unit: 'checkpoint', expectedIntervalMs: 250, maxHeadAgeMs, now,
+    verifyFirstHead: true,
+    catchUp: typeof keeper?.verifyPushedCheckpoint === 'function' ? (args) => keeper.verifyPushedCheckpoint(args) : null,
+  });
+}
+
 async function runKeeperLoop({ keeper, once, streamMode, pollMs, stdout, maxHeadAgeMs = 5_000, now = Date.now }) {
   if (once) {
     const report = await keeper.tick();
@@ -3423,7 +3489,7 @@ async function runKeeperLoop({ keeper, once, streamMode, pollMs, stdout, maxHead
       // W68 push gate: checkpoints (~250 ms) drive ticks; a sequence jump is counted and the tick itself re-reads a fresh
       // pinned checkpoint (getFreshHead) before any candidate; no admissible checkpoint within 1 s => the pollMs loop
       // below runs ticks (poll fallback) and keeper_status.json reports soakMetrics.pushTrigger.healthy=false.
-      const gate = createPushHeadGate({ label: 'sui_checkpoints', unit: 'checkpoint', expectedIntervalMs: 250, maxHeadAgeMs, now });
+      const gate = createSuiCheckpointGate({ keeper, maxHeadAgeMs, now });
       const push = createPushTriggerSet({ gates: [gate], coversAllChains: true, pollMs, now });
       keeper.attachPushTrigger?.(() => push.health());
       const write = (report) => stdout(`${redactUrl(stringify(report))}\n`);
@@ -3479,6 +3545,7 @@ async function runArmedCli({ once, streamMode, pollMs, effectiveEnv, deps, stdou
       chainIdentifier: config.chainIdentifier,
       allowLoopbackHttp: false,
       fastPollMs: config.streamPollMs,
+      pushMaxAgeMs: config.maxAgeMs,
       gasPriceTtlMs: config.gasPriceTtlMs,
       gasPriceRefreshLeadMs: config.gasPriceRefreshLeadMs,
       simulationGasBudgetMist: config.maxGasBudgetMist,

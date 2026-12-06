@@ -156,7 +156,7 @@ for (const tr of TRIGGERS) {
       good.head(101, T0, HASH(101));
       good.head(102, T0, HASH(102));
       assert.deepEqual(seen, [100n, 999_999n, 101n, 102n], "the honest heads still reach the gate");
-      assert.equal(trig.stats().highestBlock, "102");
+      assert.equal(trig.stats().lastAcceptedBlock, "102");
       assert.equal(gate.health().lastSeq, "102");
       assert.equal(gate.health().futureHeadsRejected, 1);
       bad.head(102, T0, HASH(102, 5)); // same height, other fork
