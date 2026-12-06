@@ -100,6 +100,7 @@ export const DEFAULT_MIN_BLOCK_HEIGHT_MARGIN = 20n; // ~8 s of headroom between 
 /** A non-final attempt counts as dead for I3 only this many blocks past its lastValidBlockHeight (fork safety). */
 export const EXPIRY_SAFETY_BLOCKS = 32n;
 export const DEFAULT_MAX_PENDING_BUNDLES = 2;
+export const DEFAULT_MAX_SIM_SLOT_LAG = 2n;
 export const DEFAULT_SIGNER_LOCK_DIR = path.join(REPO_ROOT, "state", "paper");
 export const DEFAULT_GLOBAL_HALT_FILE = path.join(REPO_ROOT, "state", "paper", "GLOBAL_HALT");
 
@@ -844,26 +845,84 @@ export function tokenAmountOf(snapshot, { mint = null, owner = null } = {}) {
   return snapshot.data.readBigUInt64LE(64);
 }
 
-/** Account snapshots (defaults to `processed` to match simulation; pass `{ commitment: "confirmed" }` for post-landing reads). */
-export async function readAccountSnapshots(rpc, addresses, { commitment = "processed" } = {}) {
-  if (!addresses.length) return [];
+/**
+ * Account snapshots plus the RPC `context.slot` from the same `getMultipleAccounts` call (SOLJITO-3).
+ * When `requireContextSlot` is true (default in armed production), a missing or non-integer `context.slot` fails closed.
+ */
+export async function readAccountSnapshotsWithContext(rpc, addresses, { commitment = "processed", requireContextSlot = false } = {}) {
+  if (!addresses.length) return { snapshots: [], contextSlot: null };
   const res = await rpc.getMultipleAccounts(addresses, { encoding: "base64", commitment });
   const values = res?.value;
   if (!Array.isArray(values) || values.length !== addresses.length) throw new Error("getMultipleAccounts returned a malformed value array");
-  return values.map((v, i) => decodeAccountSnapshot(v, `pre[${i}]`));
+  let contextSlot = null;
+  if (res?.context?.slot !== undefined && res?.context?.slot !== null) {
+    try {
+      contextSlot = exactLamports(res.context.slot, "preState.context.slot");
+    } catch {
+      throw new LiveExecutionRefusal("PRESTATE_CONTEXT_SLOT_INVALID", "getMultipleAccounts returned an invalid context.slot");
+    }
+  } else if (requireContextSlot) {
+    throw new LiveExecutionRefusal("PRESTATE_CONTEXT_SLOT_MISSING", "getMultipleAccounts omitted context.slot");
+  }
+  const snapshots = values.map((v, i) => decodeAccountSnapshot(v, `pre[${i}]`));
+  return { snapshots, contextSlot };
+}
+
+/** Account snapshots (defaults to `processed` to match simulation; pass `{ commitment: "confirmed" }` for post-landing reads). */
+export async function readAccountSnapshots(rpc, addresses, { commitment = "processed", requireContextSlot = false } = {}) {
+  const { snapshots, contextSlot } = await readAccountSnapshotsWithContext(rpc, addresses, { commitment, requireContextSlot });
+  Object.defineProperty(snapshots, "contextSlot", { value: contextSlot, enumerable: false });
+  return snapshots;
 }
 
 /**
  * `simulateTransaction` on the exact signed bytes: `sigVerify: true`, `replaceRecentBlockhash: false`. Requires
- * err === null, `unitsConsumed` present and <= the compute limit, no Drift in the logs, and the post-state of every
- * requested address.
+ * err === null, `unitsConsumed` present and <= the compute limit, no Drift in the logs, same-slot / bounded-lag
+ * `minContextSlot` consistency (`SOLJITO-3`), and the post-state of every requested address.
  */
-export async function simulateSignedTransaction({ rpc, signed, simAddresses = [], computeUnitLimit }) {
+export async function simulateSignedTransaction({
+  rpc,
+  signed,
+  simAddresses = [],
+  computeUnitLimit,
+  minContextSlot = null,
+  preStateSlot = null,
+  maxSlotLag = DEFAULT_MAX_SIM_SLOT_LAG,
+  requireContextSlot = true,
+}) {
+  let effectivePreSlot = null;
+  if (preStateSlot !== null && preStateSlot !== undefined) {
+    try {
+      effectivePreSlot = exactLamports(preStateSlot, "preStateSlot");
+    } catch {
+      return { ok: false, reason: "SIM_CONTEXT_SLOT_INVALID", detail: "preStateSlot must be an exact non-negative integer" };
+    }
+  }
+  let effectiveMinSlot = effectivePreSlot;
+  if (minContextSlot !== null && minContextSlot !== undefined) {
+    try {
+      effectiveMinSlot = exactLamports(minContextSlot, "minContextSlot");
+    } catch {
+      return { ok: false, reason: "SIM_CONTEXT_SLOT_INVALID", detail: "minContextSlot must be an exact non-negative integer" };
+    }
+  }
+  if (effectiveMinSlot !== null && effectiveMinSlot > BigInt(Number.MAX_SAFE_INTEGER)) {
+    return { ok: false, reason: "SIM_CONTEXT_SLOT_INVALID", detail: "minContextSlot exceeds safe integer" };
+  }
+  let lagCap = null;
+  if (maxSlotLag !== null && maxSlotLag !== undefined) {
+    try {
+      lagCap = exactLamports(maxSlotLag, "maxSlotLag");
+    } catch {
+      return { ok: false, reason: "SIM_CONTEXT_SLOT_INVALID", detail: "maxSlotLag must be an exact non-negative integer" };
+    }
+  }
   const opts = {
     encoding: "base64",
     sigVerify: true,
     replaceRecentBlockhash: false,
     commitment: "processed",
+    ...(effectiveMinSlot !== null ? { minContextSlot: Number(effectiveMinSlot) } : {}),
     ...(simAddresses.length ? { accounts: { encoding: "base64", addresses: simAddresses } } : {}),
   };
   let res;
@@ -875,6 +934,37 @@ export async function simulateSignedTransaction({ rpc, signed, simAddresses = []
   const v = res?.value;
   if (!v || typeof v !== "object") return { ok: false, reason: "SIM_MALFORMED" };
   if (v.err !== null) return { ok: false, reason: "SIM_ERR", detail: redactUrl(JSON.stringify(v.err ?? "missing")).slice(0, 200) };
+  let simSlot = null;
+  if (res?.context?.slot !== undefined && res?.context?.slot !== null) {
+    try {
+      simSlot = exactLamports(res.context.slot, "sim.context.slot");
+    } catch {
+      return { ok: false, reason: "SIM_CONTEXT_SLOT_INVALID", detail: "simulateTransaction returned an invalid context.slot" };
+    }
+  } else if (requireContextSlot) {
+    return { ok: false, reason: "SIM_CONTEXT_SLOT_MISSING", detail: "simulateTransaction omitted context.slot" };
+  }
+  const anchorSlot = effectivePreSlot ?? effectiveMinSlot;
+  if (simSlot !== null && anchorSlot !== null) {
+    if (simSlot < anchorSlot) {
+      return {
+        ok: false,
+        reason: "SIM_SLOT_REGRESSION",
+        detail: `sim slot ${simSlot} < pre-state slot ${anchorSlot}`,
+        preStateSlot: effectivePreSlot,
+        simSlot,
+      };
+    }
+    if (effectivePreSlot !== null && lagCap !== null && simSlot - effectivePreSlot > lagCap) {
+      return {
+        ok: false,
+        reason: "SIM_SLOT_DRIFT",
+        detail: `sim slot ${simSlot} drifted ${simSlot - effectivePreSlot} slots past pre-state slot ${effectivePreSlot} (max ${lagCap})`,
+        preStateSlot: effectivePreSlot,
+        simSlot,
+      };
+    }
+  }
   let units;
   try {
     units = exactLamports(v.unitsConsumed, "unitsConsumed");
@@ -893,7 +983,7 @@ export async function simulateSignedTransaction({ rpc, signed, simAddresses = []
       return { ok: false, reason: "SIM_ACCOUNTS_MALFORMED", detail: errText(err, 120) };
     }
   }
-  return { ok: true, reason: "OK", unitsConsumed: units, accounts, logCount: logs.length };
+  return { ok: true, reason: "OK", unitsConsumed: units, accounts, logCount: logs.length, preStateSlot: effectivePreSlot, simSlot, contextSlot: simSlot };
 }
 
 // -----------------------------------------------------------------------------
@@ -929,9 +1019,13 @@ export function createLiveBundleExecutor({
   nowFn = () => Date.now(),
   minBlockHeightMargin = DEFAULT_MIN_BLOCK_HEIGHT_MARGIN,
   maxPendingBundles = DEFAULT_MAX_PENDING_BUNDLES,
+  requireContextSlot = true,
+  maxSimSlotLag = DEFAULT_MAX_SIM_SLOT_LAG,
   pickTipAccount = null,
   onEvent = null,
+  onLanded = null,
   onFailedOnchain = null,
+  checkRiskGate = null,
 } = {}) {
   if (armed !== true) throw new LiveExecutionRefusal("DISARMED", "the live executor exists only when armed");
   if (!signer || typeof signer.sign !== "function" || !isValidPubkey(signer.publicKey)) throw new LiveExecutionRefusal("SIGNER_MISSING");
@@ -1013,7 +1107,13 @@ export function createLiveBundleExecutor({
     if (intent.possiblyLandable) return refuse("journal", "INTENT_IN_FLIGHT");
     if (intent.attempts > 0 && !allowRetry) return refuse("journal", "INTENT_NOT_RETRYABLE");
     if (!reduceOnly && journal.pending().length >= maxPendingBundles) return refuse("journal", "MAX_PENDING_BUNDLES");
-    if (!reduceOnly && journal.recentFailedOnchain().length > 0) return refuse("journal", "ONCHAIN_FAILURE_LATCHED");
+    if (!reduceOnly && journal.recentFailedOnchain().length > 0) {
+      return refuse("journal", "ONCHAIN_FAILURE_LATCHED");
+    }
+    if (!reduceOnly && typeof checkRiskGate === "function") {
+      const gate = checkRiskGate();
+      if (!gate?.ok) return refuse("risk_latch", gate?.reason ?? "SOL_LIVE_LOSS_LATCHED");
+    }
 
     let balance = gas.lamports();
     if (balance === null) {
@@ -1046,16 +1146,29 @@ export function createLiveBundleExecutor({
 
     const addresses = [...new Set([signer.publicKey, ...simAddresses])];
     let pre;
+    let preStateSlot = null;
     try {
-      pre = await readAccountSnapshots(rpc, addresses);
+      const snap = await readAccountSnapshotsWithContext(rpc, addresses, { commitment: "processed", requireContextSlot });
+      pre = snap.snapshots;
+      preStateSlot = snap.contextSlot;
     } catch (err) {
-      return refuse("prestate", "PRESTATE_READ_FAILED", { detail: errText(err, 160) });
+      const code = err instanceof LiveExecutionRefusal ? err.code : "PRESTATE_READ_FAILED";
+      return refuse("prestate", code, { detail: errText(err, 160) });
     }
-    const sim = await simulateSignedTransaction({ rpc, signed, simAddresses: addresses, computeUnitLimit: signed.analysis.computeUnitLimit });
+    const sim = await simulateSignedTransaction({
+      rpc,
+      signed,
+      simAddresses: addresses,
+      computeUnitLimit: signed.analysis.computeUnitLimit,
+      minContextSlot: preStateSlot,
+      preStateSlot,
+      maxSlotLag: maxSimSlotLag,
+      requireContextSlot,
+    });
     if (!sim.ok) return refuse("simulate", sim.reason, { detail: sim.detail ?? null, txSignature: signed.txSignature });
     let verdict;
     try {
-      verdict = guard({ addresses, pre, post: sim.accounts, signed, plan, sim });
+      verdict = guard({ addresses, pre, post: sim.accounts, signed, plan, sim, preStateSlot, simSlot: sim.simSlot ?? null });
     } catch (err) {
       verdict = { ok: false, reason: `GUARD_THREW: ${errText(err, 120)}` };
     }
@@ -1072,7 +1185,13 @@ export function createLiveBundleExecutor({
     if (intentAgain.possiblyLandable) return refuse("journal", "INTENT_IN_FLIGHT");
     if (intentAgain.attempts > 0 && !allowRetry) return refuse("journal", "INTENT_NOT_RETRYABLE");
     if (!reduceOnly && journal.pending().length >= maxPendingBundles) return refuse("journal", "MAX_PENDING_BUNDLES");
-    if (!reduceOnly && journal.recentFailedOnchain().length > 0) return refuse("journal", "ONCHAIN_FAILURE_LATCHED");
+    if (!reduceOnly && journal.recentFailedOnchain().length > 0) {
+      return refuse("journal", "ONCHAIN_FAILURE_LATCHED");
+    }
+    if (!reduceOnly && typeof checkRiskGate === "function") {
+      const gateAgain = checkRiskGate();
+      if (!gateAgain?.ok) return refuse("risk_latch", gateAgain?.reason ?? "SOL_LIVE_LOSS_LATCHED");
+    }
     if (journal.get(signed.txSignature)) return refuse("journal", "ALREADY_JOURNALED");
     try {
       assertJitoBackrunBundle([signed.base64], { ourFeePayer: signer.publicKey });
@@ -1089,7 +1208,14 @@ export function createLiveBundleExecutor({
         lastValidBlockHeight: lastValid,
         layout,
         reduceOnly,
-        meta: { ...meta, guard: verdict.summary ?? null, unitsConsumed: sim.unitsConsumed.toString(), tipLamports: signed.analysis.tipLamports.toString() },
+        meta: {
+          ...meta,
+          guard: verdict.summary ?? null,
+          unitsConsumed: sim.unitsConsumed.toString(),
+          tipLamports: signed.analysis.tipLamports.toString(),
+          ...(preStateSlot !== null ? { preStateSlot: preStateSlot.toString() } : {}),
+          ...(sim.simSlot !== null && sim.simSlot !== undefined ? { simSlot: sim.simSlot.toString() } : {}),
+        },
       });
     } catch (err) {
       return refuse("journal", err?.code ?? "JOURNAL_WRITE_FAILED", { detail: errText(err, 120) });
@@ -1170,18 +1296,25 @@ export function createLiveBundleExecutor({
           return;
         }
         if (st.err === null || st.err === undefined) {
-          journal.markLanded(entry.txSignature, { slot: String(st.slot ?? ""), confirmationStatus: st.confirmationStatus, source: "signature_status" });
+          const updated = journal.markLanded(entry.txSignature, { slot: String(st.slot ?? ""), confirmationStatus: st.confirmationStatus, source: "signature_status" });
           stats.landed += 1;
           out.landed += 1;
           emit("LIVE_LANDED", { txSignature: entry.txSignature, intentKey: entry.intentKey });
+          if (typeof onLanded === "function") {
+            try {
+              onLanded(updated);
+            } catch {
+              // settlement observers run outside the reconcile critical path
+            }
+          }
         } else {
-          journal.markFailedOnchain(entry.txSignature, { slot: String(st.slot ?? ""), confirmationStatus: st.confirmationStatus, err: redactUrl(JSON.stringify(st.err)).slice(0, 160) });
+          const updated = journal.markFailedOnchain(entry.txSignature, { slot: String(st.slot ?? ""), confirmationStatus: st.confirmationStatus, err: redactUrl(JSON.stringify(st.err)).slice(0, 160) });
           stats.failedOnchain += 1;
           out.failedOnchain += 1;
           emit("LIVE_FAILED_ONCHAIN", { txSignature: entry.txSignature, intentKey: entry.intentKey });
           if (typeof onFailedOnchain === "function") {
             try {
-              onFailedOnchain(entry);
+              onFailedOnchain(updated);
             } catch {
               // the latch in submit() still holds
             }
@@ -1190,10 +1323,17 @@ export function createLiveBundleExecutor({
         return;
       }
       if (bundle && bundle.err && Object.hasOwn(bundle.err, "Ok") && ["confirmed", "finalized"].includes(bundle.confirmation_status)) {
-        journal.markLanded(entry.txSignature, { slot: String(bundle.slot ?? ""), confirmationStatus: bundle.confirmation_status, source: "bundle_status" });
+        const updated = journal.markLanded(entry.txSignature, { slot: String(bundle.slot ?? ""), confirmationStatus: bundle.confirmation_status, source: "bundle_status" });
         stats.landed += 1;
         out.landed += 1;
         emit("LIVE_LANDED", { txSignature: entry.txSignature, intentKey: entry.intentKey });
+        if (typeof onLanded === "function") {
+          try {
+            onLanded(updated);
+          } catch {
+            // settlement observers run outside the reconcile critical path
+          }
+        }
         return;
       }
       if (finalizedHeight !== null && finalizedHeight > BigInt(entry.lastValidBlockHeight)) {

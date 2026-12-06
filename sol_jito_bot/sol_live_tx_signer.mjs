@@ -108,6 +108,7 @@ export const DEFAULT_MAX_PRIORITY_FEE_LAMPORTS = 50_000_000n; // 0.05 SOL ceilin
 const U64_MAX = (1n << 64n) - 1n;
 const U32_MAX = 0xffff_ffff;
 const MICRO_LAMPORTS_PER_LAMPORT = 1_000_000n;
+export const KLEND_FRACTION_ONE = 1n << 60n;
 
 // -----------------------------------------------------------------------------
 // Errors (messages never carry key material, URLs or raw instruction bytes)
@@ -1174,19 +1175,66 @@ export function swapMinOutToWsol(ix, { payer }) {
 }
 
 /**
- * Refuses (throws) unless (a) every swap / lending instruction inside the flash window is a decodable exact-in swap
- * whose input from EVERY source account is bounded by proceeds already guaranteed into that exact account inside this
- * flash window (starting only from the flash borrow in the payer's WSOL ATA, so no leg can draw on retained WSOL or
- * retained LST inventory from earlier blocks), and (b) the LAST swap encodes an on-chain minimum WSOL out >=
- * `requiredOutLamports` (exact integers), so a bundle that would lose reverts on chain.
- * Returns `{ index, minOutLamports, requiredOutLamports, wsolInLamports }`.
+ * Converts a decoded Kamino KLend reserve `flashLoanFeeSf` (u64, 2^60 scaled fraction) to its exact ceiling in whole
+ * basis points. Refuses `u64::MAX` (flash loans disabled on the reserve) and any value above `2^60`.
  */
-export function assertFlashArbProfitFloor(instructions, { payer, requiredOutLamports }) {
+export function klendFlashFeeSfToBpsCeil(flashLoanFeeSf) {
+  const sf = exactBigInt(flashLoanFeeSf, "onchainFlashLoanFeeSf", { min: 0n, max: U64_MAX });
+  if (sf === U64_MAX) throw new SolanaSignerError("KLEND_FLASH_LOAN_DISABLED", "KLend reserve flashLoanFeeSf is u64::MAX (disabled)");
+  if (sf > KLEND_FRACTION_ONE) throw new SolanaSignerError("KLEND_FLASH_FEE_INVALID", "KLend reserve flashLoanFeeSf exceeds 2^60");
+  if (sf === 0n) return 0n;
+  return (sf * 10_000n + KLEND_FRACTION_ONE - 1n) / KLEND_FRACTION_ONE;
+}
+
+/**
+ * Refuses (throws) unless:
+ *   (a) if optional on-chain KLend flash-fee telemetry (`expectedFlashFeeBps` or `onchainFlashLoanFeeSf`) is provided,
+ *       the reserve is enabled and its on-chain fee does not exceed configured `flashFeeBps` (`SOL_JITO_KLEND_FLASH_FEE_BPS`),
+ *       otherwise throws `KLEND_FLASH_FEE_EXCEEDS_CONFIG` / `KLEND_FLASH_LOAN_DISABLED` (SOLJITO-8);
+ *   (b) every swap / lending instruction inside the flash window is a decodable exact-in swap whose input from EVERY
+ *       source account is bounded by proceeds already guaranteed into that exact account inside this flash window
+ *       (starting only from the flash borrow in the payer's WSOL ATA, so no leg can draw on retained WSOL or retained
+ *       LST inventory from earlier blocks; positive non-WSOL residual dust `>= 0` left in an intermediate LST ATA by
+ *       exact-in rounding is explicitly allowed and NEVER credited toward the WSOL floor);
+ *   (c) the LAST swap encodes an on-chain minimum WSOL out >= `requiredOutLamports` (exact integers, 100% hard WSOL),
+ *       so a bundle that would lose reverts on chain.
+ * Returns `{ index, minOutLamports, requiredOutLamports, wsolInLamports, nonWsolResidualFloorUnits }`.
+ */
+export function assertFlashArbProfitFloor(
+  instructions,
+  { payer, requiredOutLamports, flashFeeBps = null, expectedFlashFeeBps = null, onchainFlashLoanFeeSf = null } = {},
+) {
   const required = exactBigInt(requiredOutLamports, "requiredOutLamports", { min: 1n });
   const items = instructions.map((ix, i) => classify(normalizeInstruction(ix, `instructions[${i}]`), i));
   const borrow = items.findIndex((c) => c.kind === "klend_borrow" || c.kind === "mfi_borrow");
   const repay = items.findIndex((c) => c.kind === "klend_repay" || c.kind === "mfi_repay");
   if (borrow < 0 || repay <= borrow) unverifiable("no flash borrow / repay window");
+  if (expectedFlashFeeBps !== null && expectedFlashFeeBps !== undefined) {
+    const onchainBps = exactBigInt(expectedFlashFeeBps, "expectedFlashFeeBps", { min: 0n, max: 10_000n });
+    if (flashFeeBps === null || flashFeeBps === undefined || flashFeeBps === "") {
+      throw new SolanaSignerError("PROFIT_FLOOR_UNCOMPUTABLE", "flashFeeBps is required to verify expectedFlashFeeBps");
+    }
+    const configuredBps = exactBigInt(flashFeeBps, "flashFeeBps", { min: 0n, max: 10_000n });
+    if (onchainBps > configuredBps) {
+      throw new SolanaSignerError(
+        "KLEND_FLASH_FEE_EXCEEDS_CONFIG",
+        `on-chain KLend flash fee ${onchainBps} bps exceeds configured SOL_JITO_KLEND_FLASH_FEE_BPS ${configuredBps} bps`,
+      );
+    }
+  }
+  if (onchainFlashLoanFeeSf !== null && onchainFlashLoanFeeSf !== undefined) {
+    const sfBps = klendFlashFeeSfToBpsCeil(onchainFlashLoanFeeSf);
+    if (flashFeeBps === null || flashFeeBps === undefined || flashFeeBps === "") {
+      throw new SolanaSignerError("PROFIT_FLOOR_UNCOMPUTABLE", "flashFeeBps is required to verify onchainFlashLoanFeeSf");
+    }
+    const configuredBps = exactBigInt(flashFeeBps, "flashFeeBps", { min: 0n, max: 10_000n });
+    if (sfBps > configuredBps) {
+      throw new SolanaSignerError(
+        "KLEND_FLASH_FEE_EXCEEDS_CONFIG",
+        `on-chain KLend flash fee ${sfBps} bps exceeds configured SOL_JITO_KLEND_FLASH_FEE_BPS ${configuredBps} bps`,
+      );
+    }
+  }
   const legs = items.slice(borrow + 1, repay).filter((c) => c.kind === "swap" || c.kind === "lending_other");
   const last = legs.at(-1);
   if (last?.kind !== "swap") unverifiable("the flash window does not end with a swap");
@@ -1208,7 +1256,11 @@ export function assertFlashArbProfitFloor(instructions, { payer, requiredOutLamp
   if (wsolIn > items[borrow].amount) unverifiable(`swaps in the flash window spend ${wsolIn} WSOL > the ${items[borrow].amount} borrowed`);
   const minOut = swapMinOutToWsol(last.ix, { payer });
   if (minOut < required) throw new SolanaSignerError("PROFIT_FLOOR_NOT_MET", `final swap minimum-out ${minOut} < required ${required}`);
-  return { index: last.index, minOutLamports: minOut, requiredOutLamports: required, wsolInLamports: wsolIn };
+  const nonWsolResidualFloorUnits = {};
+  for (const [acct, rem] of available.entries()) {
+    if (acct !== wsolAta && rem > 0n) nonWsolResidualFloorUnits[acct] = rem;
+  }
+  return { index: last.index, minOutLamports: minOut, requiredOutLamports: required, wsolInLamports: wsolIn, nonWsolResidualFloorUnits };
 }
 
 // -----------------------------------------------------------------------------
