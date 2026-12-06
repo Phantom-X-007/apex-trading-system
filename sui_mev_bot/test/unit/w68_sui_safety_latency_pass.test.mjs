@@ -353,6 +353,8 @@ test('gas pool: a case or short-form alias of an owned / shared object or pool g
   assert.equal(released.released, true);
   assert.equal(pool.poolStatus().quarantinedOwnedObjects, 0, 'the owned object was found in the effects');
   assert.deepEqual(reserve('stale', { ownedObjects: [[upper(OWNED), 7n]] }).reasons, ['SUI_OWNED_OBJECT_STALE_VERSION']);
-  // Non-hex fixture ids keep working unchanged.
-  assert.equal(reserve('fixture', { ownedObjects: [['sui_owned_vault_1', 3n]] }).reserved, true);
+  // A non-hex fixture label is refused by a pool of real coins (PR #739 follow-up) and still works in an offline fixture.
+  assert.deepEqual(reserve('fixture', { ownedObjects: [['sui_owned_vault_1', 3n]] }).reasons, ['SUI_OBJECT_ID_SPELLING_REFUSED']);
+  const fixture = new SuiGasCoinPoolN16({ offlineFixture: true, env });
+  assert.equal(fixture.reservePtb({ ptbId: 'fixture', requiredGasBudgetMist: 50_000_000n, ownedObjects: [['sui_owned_vault_1', 3n]], env }).reserved, true);
 });

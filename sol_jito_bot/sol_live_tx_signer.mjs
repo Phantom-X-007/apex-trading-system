@@ -42,6 +42,7 @@ import { JITO_MAINNET_TIP_ACCOUNTS } from "./jito_tip_engine.mjs";
 import { decodeJupiterRouteArgs } from "./quote_parity_and_canary.mjs";
 
 export const SIGNER_SCHEMA = "apex.sol_jito.live_tx_signer.v1";
+export const DRIFT_DSOL_MINT = "Dso1bDeDjCQxTrWHqUUi63oBvV7Mdm6WaobLbQ7gnPQ";
 export { DRIFT_PROGRAM_ID };
 
 // -----------------------------------------------------------------------------
@@ -592,7 +593,7 @@ export function normalizeInstruction(ix, label = "instruction") {
   if (!ix || typeof ix !== "object") throw new SolanaSignerError("INVALID_INSTRUCTION", `${label} must be an object`);
   const programId = ix.programId;
   if (typeof programId !== "string") throw new SolanaSignerError("INVALID_INSTRUCTION", `${label}.programId must be a base58 string`);
-  if (programId === DRIFT_PROGRAM_ID || isBlockedProtocol(programId)) throw new DriftBlockedError(`${label}.programId`);
+  if (isDriftKey(programId)) throw new DriftBlockedError(`${label}.programId`);
   const rawKeys = Array.isArray(ix.keys) ? ix.keys : Array.isArray(ix.accounts) ? ix.accounts : null;
   if (!rawKeys || rawKeys.length > MAX_TX_ACCOUNT_KEYS) {
     throw new SolanaSignerError("INVALID_INSTRUCTION", `${label} needs a keys/accounts array of <= ${MAX_TX_ACCOUNT_KEYS}`);
@@ -601,7 +602,7 @@ export function normalizeInstruction(ix, label = "instruction") {
     if (!k || typeof k.pubkey !== "string" || typeof k.isSigner !== "boolean" || typeof k.isWritable !== "boolean") {
       throw new SolanaSignerError("INVALID_INSTRUCTION", `${label}.keys[${i}] needs pubkey + boolean isSigner/isWritable`);
     }
-    if (k.pubkey === DRIFT_PROGRAM_ID || isBlockedProtocol(k.pubkey)) throw new DriftBlockedError(`${label}.keys[${i}]`);
+    if (isDriftKey(k.pubkey)) throw new DriftBlockedError(`${label}.keys[${i}]`);
     return meta(k.pubkey, k.isSigner, k.isWritable, `${label}.keys[${i}]`);
   });
   let data;
@@ -823,22 +824,26 @@ export function composeSwapInstructions({
 // -----------------------------------------------------------------------------
 
 const DRIFT_BYTES = decodePubkey(DRIFT_PROGRAM_ID, "DRIFT_PROGRAM_ID");
+const DRIFT_DSOL_BYTES = decodePubkey(DRIFT_DSOL_MINT, "DRIFT_DSOL_MINT");
 
 function isDriftKey(key) {
-  return key === DRIFT_PROGRAM_ID || isBlockedProtocol(key);
+  if (key === null || key === undefined) return false;
+  const s = String(key).trim();
+  return s === DRIFT_PROGRAM_ID || s === DRIFT_DSOL_MINT || s.toLowerCase() === "dsol" || isBlockedProtocol(s);
 }
 
-/** Throws DriftBlockedError if Drift appears in any program id, account, lookup table key / entry, data or label. */
+/** Throws DriftBlockedError if Drift or dSOL appears in any program id, account, lookup table key / entry, data or label. */
 export function assertNoDrift({ instructions = [], addressLookupTables = [], labels = [] } = {}) {
   for (const [i, label] of labels.entries()) {
-    if (label !== null && label !== undefined && isBlockedProtocol(label)) throw new DriftBlockedError(`labels[${i}]`);
+    if (label !== null && label !== undefined && isDriftKey(label)) throw new DriftBlockedError(`labels[${i}]`);
   }
   instructions.forEach((ix, i) => {
     if (isDriftKey(ix.programId)) throw new DriftBlockedError(`instructions[${i}].programId`);
     ix.keys.forEach((k, j) => {
       if (isDriftKey(k.pubkey)) throw new DriftBlockedError(`instructions[${i}].keys[${j}]`);
     });
-    if (Buffer.from(ix.data).includes(DRIFT_BYTES)) throw new DriftBlockedError(`instructions[${i}].data`);
+    const raw = Buffer.from(ix.data);
+    if (raw.includes(DRIFT_BYTES) || raw.includes(DRIFT_DSOL_BYTES)) throw new DriftBlockedError(`instructions[${i}].data`);
   });
   addressLookupTables.forEach((t, i) => {
     if (isDriftKey(t?.key)) throw new DriftBlockedError(`addressLookupTables[${i}].key`);
@@ -1543,7 +1548,7 @@ export function buildSignedV0Transaction({
   const message = compileV0Message({ payer: s.publicKey, instructions: ixs, recentBlockhash, addressLookupTables: tables });
   if (message.header.numRequiredSignatures !== 1) throw new SolanaSignerError("SINGLE_SIGNER_REQUIRED", "only the payer may sign");
   const messageBytes = serializeV0Message(message);
-  if (messageBytes.includes(DRIFT_BYTES)) throw new DriftBlockedError("compiled message bytes");
+  if (messageBytes.includes(DRIFT_BYTES) || messageBytes.includes(DRIFT_DSOL_BYTES)) throw new DriftBlockedError("compiled message bytes");
   const txBytes = 1 + SIGNATURE_BYTES + messageBytes.length;
   if (txBytes > maxTxBytes) throw new SolanaSignerError("TX_TOO_LARGE", `signed transaction is ${txBytes} bytes (> ${maxTxBytes})`);
   const signature = s.sign(messageBytes);

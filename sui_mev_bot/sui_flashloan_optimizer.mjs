@@ -2206,7 +2206,15 @@ export function scheduleParallelGasCoinLanes({
       rejected.push(Object.freeze({ index: i, id, netProfitMist, reason: 'NET_PROFIT_BELOW_MINIMUM' }));
       continue;
     }
-    const sets = extractOpportunityObjectSets(opp, i);
+    // One opportunity with unreadable object lists is one rejected opportunity, never a throw out of the whole schedule.
+    let sets;
+    try {
+      sets = extractOpportunityObjectSets(opp, i);
+    } catch (err) {
+      if (!(err instanceof SuiFlashloanOptimizerError)) throw err;
+      rejected.push(Object.freeze({ index: i, id, reason: 'INVALID_OPPORTUNITY_OBJECTS', detail: err.code }));
+      continue;
+    }
     normalizedOpps.push({
       index: i,
       id,

@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { witnessedHeadLiveness } from "./head_liveness_harness.mjs";
 import {
   SCHEMA_VERSION,
   BROADCAST_CAPABLE,
@@ -521,8 +522,9 @@ test("sqrtPriceX96 <-> WAD conversion is exact across equal and mixed token deci
   assert.ok(backInv >= rate18 - 10n && backInv <= rate18 + 10n);
 
   // V2 reserve ratio helper
-  const v2Rate = poolRateWadFromReserves(1000n * WAD, 1185n * WAD);
+  const v2Rate = poolRateWadFromReserves(1000n * WAD, 1185n * WAD, { vaultDecimals: 18, assetDecimals: 18 });
   assert.equal(v2Rate, 1_185_000_000_000_000_000n);
+  assert.throws(() => poolRateWadFromReserves(1000n * WAD, 1185n * WAD), /vaultDecimals/, "decimals never default");
 });
 
 test("rebase-block scanner detects wstETH/sUSDS/kHYPE jumps vs lagging DEX and enforces buffer cap & fee band", () => {
@@ -592,10 +594,11 @@ test("rebase-block scanner fails closed on expired window, paused vault, negativ
   assert.equal(flat.direction, DIR_NO_DISLOCATION);
   assert.equal(flat.skipReason, "NO_RATE_DISLOCATION");
 
-  // 1-wei sqrtPriceX96 quantization dust with no actual jump fails closed inside fee band
+  // 1-wei sqrtPriceX96 quantization dust with no actual jump fails closed (the buy side now rounds the pool rate up,
+  // so the dust is no dislocation at all; before it was a sub-fee spread)
   const dust = evaluateRebaseArb({ ...wsteth, newRateWad: wsteth.prevRateWad });
   assert.equal(dust.executable, false);
-  assert.equal(dust.skipReason, "INSIDE_NO_ARB_FEE_BAND");
+  assert.ok(["NO_RATE_DISLOCATION", "INSIDE_NO_ARB_FEE_BAND"].includes(dust.skipReason), dust.skipReason);
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -698,6 +701,7 @@ test("Pendle maturity convergence scanner evaluates matured atomic 1:1 SY redeem
     ptPriceInSyWad: 999_800_000_000_000_000n,
     maturityS: FIXED_NOW_S + 5n * 86_400n,
     benchmarkApyBps: 500n,
+    borrowCostApyBps: 500n,
   });
   assert.equal(rExpensive.executable, false);
   assert.equal(rExpensive.skipReason, "PT_AT_OR_ABOVE_FAIR_VALUE");
@@ -746,6 +750,9 @@ test("live read-only scanners execute Multicall3 aggregate3 over mock RPC and tr
           rateMethod: "convertToAssets",
           poolAddress: poolAddr,
           poolKind: "v3_slot0",
+          token0Decimals: 18,
+          token1Decimals: 18,
+          vaultIsToken0: true,
           dexPoolLiquidityUsd: "50000000",
           vaultInstantCapacityUsd: "1000000",
           maxFlashLoanUsd: "1500000",
@@ -779,6 +786,7 @@ test("live read-only scanners execute Multicall3 aggregate3 over mock RPC and tr
     const poolSp = sqrtPriceX96FromRateWad(1_184_000_000_000_000_000n);
 
     const mockRpc = {
+      verifiedChainId: 1, // stands for a failover client pinned to chain 1 (each endpoint's eth_chainId checked)
       async call(method, params) {
         assertReadOnlyMethod(method);
         if (method === "eth_getBlockByNumber") {
@@ -821,9 +829,13 @@ test("live read-only scanners execute Multicall3 aggregate3 over mock RPC and tr
       ok: true,
       text: async () => JSON.stringify({ ETH: "3175.00" }),
     });
+    // the previous block was seen one interval earlier: block 100 is an in-step advance (head liveness proven)
+    const headLiveness = witnessedHeadLiveness();
     const olScan = await scanOracleLag({
+      headLiveness,
       cfg: {
         enabled: true,
+        chainId: 1,
         chainName: "ethereum",
         feedsFile,
         refQuotesFile: "",
@@ -844,6 +856,7 @@ test("live read-only scanners execute Multicall3 aggregate3 over mock RPC and tr
     const rateHistory = new Map();
     const rebaseCfg = {
       enabled: true,
+      chainId: 1,
       chainName: "ethereum",
       vaultsFile,
       minNetProfitUsdMicro: 2n * USD_MICRO,
@@ -852,13 +865,13 @@ test("live read-only scanners execute Multicall3 aggregate3 over mock RPC and tr
       maxRepricingWindowBlocks: 5n,
       minRebaseJumpBp: 5n,
     };
-    const rb1 = await scanRebaseArb({ cfg: rebaseCfg, rpc: mockRpc, nowMs: FIXED_NOW_MS, rateHistory });
+    const rb1 = await scanRebaseArb({ cfg: rebaseCfg, rpc: mockRpc, nowMs: FIXED_NOW_MS, rateHistory, headLiveness });
     assert.equal(rb1.status, "OK");
     assert.equal(rb1.plans.length, 0);
 
     blockNum = 101n;
     vaultRate = 1_186_368_000_000_000_000n; // +20 bp jump while DEX pool lags!
-    const rb2 = await scanRebaseArb({ cfg: rebaseCfg, rpc: mockRpc, nowMs: FIXED_NOW_MS + 12_000, rateHistory });
+    const rb2 = await scanRebaseArb({ cfg: rebaseCfg, rpc: mockRpc, nowMs: FIXED_NOW_MS + 12_000, rateHistory, headLiveness });
     assert.equal(rb2.status, "OK");
     assert.equal(rb2.plans.length, 1);
     assert.equal(rb2.plans[0].deltaRateBp, 20n);
@@ -866,8 +879,10 @@ test("live read-only scanners execute Multicall3 aggregate3 over mock RPC and tr
 
     // 3. Pendle live scan: 0.941 + 0.068 = 1.009 SY (+90 bp -> FLASH_MINT_AND_SELL_PT_YT)
     const pdScan = await scanPendleArb({
+      headLiveness,
       cfg: {
         enabled: true,
+        chainId: 1,
         chainName: "ethereum",
         marketsFile,
         minNetProfitUsdMicro: 3n * USD_MICRO,
@@ -1108,6 +1123,7 @@ test("PR #8: scanOracleLag merges WS stream with allMids fallback, runs concurre
     let maxInflight = 0;
     let decimalsCalls = 0;
     const mockRpc = {
+      verifiedChainId: 1, // stands for a failover client pinned to chain 1 (each endpoint's eth_chainId checked)
       async call(method, params) {
         assertReadOnlyMethod(method);
         if (method === "eth_getBlockByNumber") {
@@ -1169,7 +1185,8 @@ test("PR #8: scanOracleLag merges WS stream with allMids fallback, runs concurre
       maxStaleGraceS: 60n,
     };
 
-    const s1 = await scanOracleLag({ cfg, rpc: mockRpc, refStream: fakeWsStream, decimalsCache, fetchImpl: mockFetch, nowMs: FIXED_NOW_MS, clockMs: () => FIXED_NOW_MS + 7 });
+    const headLiveness = witnessedHeadLiveness();
+    const s1 = await scanOracleLag({ cfg, rpc: mockRpc, refStream: fakeWsStream, decimalsCache, fetchImpl: mockFetch, nowMs: FIXED_NOW_MS, clockMs: () => FIXED_NOW_MS + 7, headLiveness });
     assert.equal(s1.status, "OK");
     // W62 B16 (B6): the same on-chain reads come back as sealed O3-field rows (chain-clock age, no CEX/mid fill leg).
     assert.equal(s1.summary.o3OnchainRows, 2);
@@ -1186,7 +1203,7 @@ test("PR #8: scanOracleLag merges WS stream with allMids fallback, runs concurre
     assert.equal(decimalsCalls, 2);
 
     // Tick 2 reuses cached decimals -> zero extra decimals() RPC calls!
-    const s2 = await scanOracleLag({ cfg, rpc: mockRpc, refStream: fakeWsStream, decimalsCache, fetchImpl: mockFetch, nowMs: FIXED_NOW_MS + 1000 });
+    const s2 = await scanOracleLag({ cfg, rpc: mockRpc, refStream: fakeWsStream, decimalsCache, fetchImpl: mockFetch, nowMs: FIXED_NOW_MS + 1000, headLiveness });
     assert.equal(s2.status, "OK");
     assert.equal(decimalsCalls, 2, "cached Chainlink decimals must skip redundant RPC calls on tick 2");
   } finally {
@@ -1237,20 +1254,25 @@ test("PR #8: continuous runner wakes immediately on live WS allMids price push a
       ]),
     );
     const mockRpc = {
+      verifiedChainId: 1, // stands for a failover client pinned to chain 1 (each endpoint's eth_chainId checked)
       async call(method) {
         assertReadOnlyMethod(method);
         if (method === "eth_getBlockByNumber") {
           return { number: "0x65", timestamp: `0x${FIXED_NOW_S.toString(16)}`, baseFeePerGas: "0x3b9aca00" };
         }
         if (method === "eth_call") {
-          return abiEncode(FN_AGGREGATE3.outTypes, [
-            [[true, abiEncode(FN_LATEST_ROUND_DATA.outTypes, [55n, 320_000_000_000n, FIXED_NOW_S - 100n, FIXED_NOW_S - 100n, 55n])]],
-          ]);
+          // head (getBlockNumber, getCurrentBlockTimestamp) + the feed read arrive in ONE aggregate3
+          return abiEncode(FN_AGGREGATE3.outTypes, [[
+            [true, abiEncode(["uint256"], [0x65n])],
+            [true, abiEncode(["uint256"], [FIXED_NOW_S])],
+            [true, abiEncode(FN_LATEST_ROUND_DATA.outTypes, [55n, 320_000_000_000n, FIXED_NOW_S - 100n, FIXED_NOW_S - 100n, 55n])],
+          ]]);
         }
         throw new Error(`unexpected method ${method}`);
       },
     };
 
+    const runnerLiveness = witnessedHeadLiveness();
     const t0 = Date.now();
     const runPromise = main(["--poll-ms", "60000", "--state-dir", dir], {
       env: {
@@ -1264,6 +1286,7 @@ test("PR #8: continuous runner wakes immediately on live WS allMids price push a
       loadDotenv: false,
       now: () => FIXED_NOW_MS,
       rpcFactory: () => mockRpc,
+      headLivenessFor: () => runnerLiveness,
       WebSocketImpl: MockWs,
       maxCycles: 2,
       stdout: { write: () => {} },

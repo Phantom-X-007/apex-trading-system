@@ -130,7 +130,7 @@ test('gas pool never invents coin ids for a configured sender and loads real ref
 
 test('settled release takes the gas coin version strictly from effects; missing effects quarantine the coin', async () => {
   const pool = await SuiGasCoinPoolN16.fromChain(coinsRpc(), { owner: OPERATOR, env: DISARMED });
-  const l1 = pool.reservePtb({ ptbId: 'e1', requiredGasBudgetMist: 50_000_000n, ownedObjects: [['0xvault', 5n]], env: DISARMED });
+  const l1 = pool.reservePtb({ ptbId: 'e1', requiredGasBudgetMist: 50_000_000n, ownedObjects: [['0x7a', 5n]], env: DISARMED });
   const coinId = l1.leasedGasCoinId;
   const rel = pool.releasePtb({
     ptbId: 'e1',
@@ -138,7 +138,7 @@ test('settled release takes the gas coin version strictly from effects; missing 
     settled: true,
     effects: {
       gasObject: { reference: { objectId: coinId, version: '1234', digest: 'DigNew' } },
-      mutated: [{ reference: { objectId: '0xvault', version: '1234', digest: 'V' } }],
+      mutated: [{ reference: { objectId: '0x7a', version: '1234', digest: 'V' } }],
     },
     env: DISARMED,
   });
@@ -147,11 +147,11 @@ test('settled release takes the gas coin version strictly from effects; missing 
   assert.equal(rel.coinNeedsResync, false);
   assert.equal(extractMutatedVersionsFromEffects({ objectChanges: { nodes: [{ address: '0xAB', outputState: { version: 9, digest: 'z' } }] } }).get('0xab').version, 9n);
 
-  const l2 = pool.reservePtb({ ptbId: 'e2', requiredGasBudgetMist: 50_000_000n, ownedObjects: [['0xvault', 1234n]], env: DISARMED });
+  const l2 = pool.reservePtb({ ptbId: 'e2', requiredGasBudgetMist: 50_000_000n, ownedObjects: [['0x7a', 1234n]], env: DISARMED });
   const rel2 = pool.releasePtb({ ptbId: 'e2', gasSpentMist: 0n, settled: true, env: DISARMED });
   assert.equal(rel2.coinNeedsResync, true, 'no effects -> quarantined until resync');
   assert.equal(pool.availableCoinCount(), 1);
-  const probe = pool.reservePtb({ ptbId: 'e3', requiredGasBudgetMist: 50_000_000n, ownedObjects: [['0xvault', 1235n]], env: DISARMED });
+  const probe = pool.reservePtb({ ptbId: 'e3', requiredGasBudgetMist: 50_000_000n, ownedObjects: [['0x7a', 1235n]], env: DISARMED });
   assert.equal(probe.reserved, false);
   assert.ok(probe.reasons.includes('SUI_OWNED_OBJECT_QUARANTINED_NEEDS_RESYNC'));
   assert.deepEqual(pool.resyncCoins([{ coinId: l2.leasedGasCoinId, version: '5000', digest: 'R', balance: '3000000000' }]).needsResync, 0);
@@ -209,7 +209,7 @@ test('reconcilePending keeps the lock while unknown, then quarantines and clears
   assert.equal(existsSync(early.pendingPath), true);
 
   const late = seamFixture(t, { nowMs: NOW + 5_000 + 120_001 });
-  late.pool.reservePtb({ ptbId: 'amb3', requiredGasBudgetMist: 50_000_000n, ownedObjects: [['0xowned', 3n]], env: DISARMED });
+  late.pool.reservePtb({ ptbId: 'amb3', requiredGasBudgetMist: 50_000_000n, ownedObjects: [['0x0b', 3n]], env: DISARMED });
   writeFileSync(late.pendingPath, JSON.stringify({ fingerprint: 'd'.repeat(64), ptbId: 'amb3', timestampMs: NOW, expiresAtMs: NOW + 5_000 }));
   const res = await late.seam.reconcilePending();
   assert.equal(res.reason, 'RECONCILED_EXPIRED_QUARANTINED');
