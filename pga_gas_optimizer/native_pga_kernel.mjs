@@ -42,6 +42,8 @@ export const NATIVE_DISABLE_SWITCH = "APEX_NAPI_DISABLE";
 export const RUST_CORE_SWITCH = "APEX_RUST_CORE";
 export const ENV_LIVE_ARMED_KEY = "PGA_LIVE_ARMED";
 export const LIVE_BROADCAST_CAPABLE = PGA_LIVE_CAPABLE; // strictly false
+export const ACTIVE_ENGINE_NATIVE = "native_rust_napi";
+export const ACTIVE_ENGINE_JS_TWIN = "js_twin";
 
 export const FLEET_KERNELS_CONTRACT_VERSION = 1;
 export const FLEET_KERNELS_CONSTS = Object.freeze([
@@ -275,8 +277,12 @@ export async function loadNativePgaKernel({
   baseUrl = import.meta.url,
   crossCheck = false,
   force = false,
+  allowArmedEnv = false,
 } = {}) {
-  assertDisarmed(env);
+  // Pure read-only integer math only (no RPC, no signer, liveBroadcastCapable === false).
+  // Unrelated armed env flags never block loading; caller-level ENV_LIVE_ARMED_KEY refusal
+  // stays enforced unless allowArmedEnv is explicitly set (e.g. module-init math auto-load).
+  if (!allowArmedEnv) assertDisarmed(env);
   if (registry.loaded && !force) return nativePgaKernelStatus();
   resetNativePgaKernel();
   registry.loaded = true;
@@ -381,11 +387,13 @@ export async function loadNativePgaKernel({
 }
 
 export function nativePgaKernelStatus() {
+  const activeEngine = registry.fn ? ACTIVE_ENGINE_NATIVE : ACTIVE_ENGINE_JS_TWIN;
   return {
     schema: NATIVE_PGA_SCHEMA,
     kernel: NATIVE_KERNEL_NAME,
     impl: registry.fn ? "native" : "js",
     engine: registry.fn ? "rust_napi" : "js_twin",
+    activeEngine,
     nativeLoaded: registry.fn !== null,
     loaded: registry.loaded,
     addon: registry.addon,
@@ -440,11 +448,11 @@ export function solvePgaNashTipWei(
   return { ...mcPgaNashTipWeiTwin(...args), engine: "js_twin" };
 }
 
-// Best-effort fail-closed auto-load at module init when disarmed.
-if (process.env[ENV_LIVE_ARMED_KEY] === undefined || process.env[ENV_LIVE_ARMED_KEY] === "0") {
-  try {
-    await loadNativePgaKernel({ env: process.env });
-  } catch {
-    resetNativePgaKernel();
-  }
+// SPEED-8: best-effort fail-closed auto-load at module init regardless of unrelated/armed env flags.
+// This module performs pure read-only BigInt/Rust math only (zero RPC, zero signing, deterministic
+// contract & startup parity self-check enforced). The runner enforces PGA_LIVE_ARMED=0.
+try {
+  await loadNativePgaKernel({ env: process.env, allowArmedEnv: true });
+} catch {
+  resetNativePgaKernel();
 }

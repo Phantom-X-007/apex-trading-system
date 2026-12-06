@@ -575,6 +575,19 @@ export function buildFleetFastRead({ chains = [], nextgenMultiChainGas = null, w
 
 export function buildAdvisory({ mode, nowMs, ttlMs, chains, halted = false, haltFile = null, nextgenMultiChainGas = null, wsRaceByChain = null }) {
   const fleetFastRead = buildFleetFastRead({ chains, nextgenMultiChainGas, wsRaceByChain });
+  const ks = nativePgaKernelStatus();
+  const nativePgaKernel = ks
+    ? {
+        schema: ks.schema,
+        kernel: ks.kernel,
+        activeEngine: ks.activeEngine,
+        engine: ks.engine,
+        nativeLoaded: ks.nativeLoaded,
+        loadReason: ks.loadReason,
+        contractMatched: ks.contractMatched,
+        startupParityVerified: ks.startupParityVerified,
+      }
+    : null;
   return sealAdvisory({
     schema: ADVISORY_SCHEMA,
     mode,
@@ -589,6 +602,7 @@ export function buildAdvisory({ mode, nowMs, ttlMs, chains, halted = false, halt
     notice: "Advisory only: act on a tier only when decision is exactly BID, mode is live, halted is false and now <= validUntilMs.",
     chains: Object.fromEntries(chains.map((c) => [String(c.chainId), c])),
     fleetFastRead,
+    ...(nativePgaKernel ? { nativePgaKernel } : {}),
     ...(nextgenMultiChainGas ? { nextgenMultiChainGas } : {}),
     ...(wsRaceByChain && Object.keys(wsRaceByChain).length > 0 ? { wsRace: wsRaceByChain } : {}),
   });
