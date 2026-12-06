@@ -32,8 +32,9 @@ export function mintData({ mintAuthority = false } = {}) {
 
 /**
  * `tune` is mutable: `minOut(out, slippageBps)` overrides the provider's quoted minimum out, `fill(out)` the units the
- * encoded buy really delivers, `onQuote()` runs inside every quote (e.g. to advance a fake clock), and `tip` drives the
- * Jito tip-floor endpoint: `{ mode: 'ok' | 'hang', delayMs, calls }`.
+ * encoded buy really delivers, `out(amount)` the units a buy quote promises, `onQuote()` runs inside every quote and
+ * `onSimulate()` inside every simulation (e.g. to advance a fake clock), and `tip` drives the Jito tip-floor endpoint:
+ * `{ mode: 'ok' | 'hang', delayMs, calls }`. `drop(sig)` makes `landAll()` skip a bundle that never landed.
  */
 export function world(tune = {}) {
   const sims = new Map();
@@ -55,6 +56,7 @@ export function world(tune = {}) {
       const payer = pre.get(PAYER);
       const units = held(pre.get(ataOf(mint)));
       const fee = 25_000n;
+      tune.onSimulate?.({ buy, mint });
       post.set(PAYER, { ...payer, lamports: buy ? payer.lamports - b - tip - fee - 2_039_280n : payer.lamports + b - tip - fee });
       post.set(ataOf(mint), { lamports: 2_039_280n, owner: S.SPL_TOKEN_PROGRAM_ID, data: F.tokenAccountData({ mint, owner: PAYER, amount: buy ? units + a : units - a }) });
       sims.set(verified.txSignature, { post, mint });
@@ -68,7 +70,7 @@ export function world(tune = {}) {
     async quote({ inputMint, outputMint, amount, slippageBps }) {
       const buy = inputMint === S.WSOL_MINT;
       const mint = buy ? outputMint : inputMint;
-      const out = buy ? BigInt(amount) * 1_000n : (BigInt(amount) * (value.get(mint) ?? 1_000n)) / 1_000_000n;
+      const out = buy ? (tune.out ? tune.out(BigInt(amount)) : BigInt(amount) * 1_000n) : (BigInt(amount) * (value.get(mint) ?? 1_000n)) / 1_000_000n;
       this.last = { buy, mint };
       this.quotes += 1;
       await tune.onQuote?.({ buy, mint });
@@ -121,7 +123,7 @@ export function world(tune = {}) {
     net.setAccount(mint, { lamports: 1_461_600n, owner: S.SPL_TOKEN_PROGRAM_ID, data: mintData(options) });
     return mint;
   };
-  return { net, provider, value, landAll, fetch, ataOf, addMint, tune, releaseTip: () => hung.splice(0).forEach((resolve) => resolve()) };
+  return { net, provider, value, landAll, fetch, ataOf, addMint, tune, drop: (sig) => sims.delete(sig), releaseTip: () => hung.splice(0).forEach((resolve) => resolve()) };
 }
 
 export const liveEnv = (extra = {}) => ({

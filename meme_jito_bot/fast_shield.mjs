@@ -368,14 +368,15 @@ export function memeShieldBitmaskInputs(report, snapshot = {}) {
 
 /**
  * Fast shield + instant bitmask in one synchronous call (native bitmask when the N-API addon is loaded, exact JS twin
- * otherwise). `allowed` requires BOTH the evidence shield and the bitmask; without a screener snapshot the bitmask is
- * skipped unless `requireBitmask` is true, in which case it fails closed.
+ * otherwise). `allowed` requires BOTH the evidence shield and the bitmask. Only an ABSENT snapshot (undefined) skips the
+ * bitmask, unless `requireBitmask` is true; a present but empty one (null, false, 0, "") is a screener with no answer and
+ * fails closed as FAIL_INVALID_INPUT, the rule the runner's tick() applies.
  */
-export function fastShieldGate(view, { shieldSnapshot = view?.shieldSnapshot ?? null, requireBitmask = false } = {}) {
+export function fastShieldGate(view, { shieldSnapshot = view?.shieldSnapshot, requireBitmask = false } = {}) {
   const t0 = process.hrtime.bigint();
   const report = fastShield(view);
   let bitmask = null;
-  if (shieldSnapshot !== null || requireBitmask === true) {
+  if (shieldSnapshot !== undefined || requireBitmask === true) {
     bitmask = evalMemeShieldBitmask(memeShieldBitmaskInputs(report, shieldSnapshot ?? {}));
   }
   const allowed = report.allowed && (bitmask === null || bitmask.passed);

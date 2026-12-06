@@ -10,9 +10,9 @@
  * costs 0 lamports (the tip is inside the transaction) and the swap's own minimum-out makes the fill all-or-nothing.
  *
  * Tips stay competitive: `calibrateTip(liveTipFloor)` (landed P50 x 1.15, the shadow formula) capped by
- * MEME_JITO_MAX_TIP_LAMPORTS, for buys and sells alike. With no live floor known, a BUY runs the same formula on
- * STATIC_TIP_FLOOR_P50_LAMPORTS (W62 C8, never the cap). A reduce-only EXIT with no USABLE live floor (none, or older than
- * EXIT_TIP_FLOOR_MAX_AGE_MS) tips by its own proceeds, set from the sell quote inside buildInstructions:
+ * MEME_JITO_MAX_TIP_LAMPORTS, for buys and sells alike. A live floor is USABLE while it was fetched successfully within
+ * EXIT_TIP_FLOOR_MAX_AGE_MS (60 s). Without one, a BUY runs the same formula on STATIC_TIP_FLOOR_P50_LAMPORTS (W62 C8,
+ * never the cap), and a reduce-only EXIT tips by its own proceeds, set from the sell quote inside buildInstructions:
  * min(cap, max(static tip, quote.outAmount x EXIT_TIP_PROCEEDS_BPS / 10,000)), dropping to the static tip whenever that
  * would push the guard's floor (minOut - tip - fee) below zero. The wallet check still reserves cap + fee; an exit the
  * wallet cannot afford at that reserve is re-sent once at the static tip, so the tip choice never blocks a reduction.
@@ -32,6 +32,11 @@
  *
  * Halts: GLOBAL_HALT / HALT block every entry; exits are reduce-only and keep running (risk reductions are never
  * blocked). Only Solana markets are executed live; Base / BSC signals stay shadow-only (`LIVE_CHAIN_UNSUPPORTED`).
+ *
+ * Reduce-only latch (W69): flatten() sets it synchronously and a reduce-only start is born with it; it is never cleared in
+ * the process. Latched, no entry is quoted, signed or sent (LIVE_REDUCE_ONLY at the top of the entry path, just before
+ * signing, and in the guard after simulation); exits are untouched. Reduce-only start: with open or pending positions in
+ * the ledger, a preflight refused ONLY for a halt and / or the gas floor still builds the runtime, latched.
  *
  * Live risk (W67, R-145 / R-147 / R-246 / N-012), entries only, exits never: every landed or failed meme bundle's
  * CONFIRMED payer delta (getTransaction meta: SOL + WSOL, and the mint's units) goes to `<stateDir>/live_risk_ledger.jsonl`
@@ -676,8 +681,14 @@ export async function createMemeLiveRuntime({
     const halts = haltPaths ?? defaultHaltPaths({ stateDir });
     const journal = createPreSendJournal({ dir: path.join(stateDir, "live_journal"), nowFn });
     const ledger = createLivePositionLedger({ file: path.join(stateDir, "live_positions.json"), nowFn });
+    const recoveredAtStart = recoverFromJournal(); // before the preflight: the start rule below reads the recovered ledger
     const pre = await runArmedNetworkPreflight({ rpc, blockEngine, gas, blockhashSource: cache, haltPaths: halts, requireMainnetGenesis });
-    if (!pre.ok) throw refusal(pre.problems);
+    // REDUCE-ONLY START: with open or pending positions in the durable ledger, a start refused ONLY for a halt and / or
+    // the gas floor still comes up, latched reduce-only for the life of the process, so the positions can be exited.
+    // Every other refusal stands, and so does a halted or under-funded start with a flat ledger.
+    const exitable = (problem) => problem.startsWith("HALTED (") || problem.startsWith("GAS_BELOW_FLOOR: ");
+    const reduceOnlyStart = !pre.ok && pre.problems.every(exitable) && ledger.open().length > 0;
+    if (!pre.ok && !reduceOnlyStart) throw refusal(pre.problems);
     const executor = createLiveBundleExecutor({
       armed: true,
       signer,
@@ -711,6 +722,10 @@ export async function createMemeLiveRuntime({
       entriesOffEnv: !["", "0"].includes(String(env.MEME_JITO_ENTRIES_OFF ?? "").trim()),
     };
     cfg.rollingLossCap = big(limits?.rollingLossCap ?? env.MEME_JITO_ROLLING_LOSS_LAMPORTS ?? cfg.dailyLossCap, "MEME_JITO_ROLLING_LOSS_LAMPORTS", { min: 1n });
+    /** Lamports one buy or exit pays in fees besides the tip (base signature + CU limit x CU price), as the guards count them. */
+    const txFeeLamports = BASE_SIGNATURE_FEE_LAMPORTS + (cfg.computeUnitLimit * cfg.microLamportsPerCu + 999_999n) / 1_000_000n;
+    /** Everything the entry guard lets one buy spend: reserved alike for a new buy and for each buy whose delta is unread. */
+    const entryReserve = (budget, tip) => budget + tip + txFeeLamports + ENTRY_RENT_ALLOWANCE_LAMPORTS;
     const risk = createLiveRiskLedger({ file: path.join(stateDir, LIVE_RISK_LEDGER_FILE), latchFile: path.join(stateDir, LIVE_LOSS_LATCH_FILE), nowFn });
     const readTx = createConfirmedTxReader({ rpcUrls, fetchImpl, timeoutMs: 2_000 });
     const deltaRetryAt = new Map();
@@ -735,7 +750,7 @@ export async function createMemeLiveRuntime({
       if (risk.unreadable) return risk.unreadable;
       let reserved = 0n;
       for (const p of ledger.open()) {
-        const n = risk.hasDeltas(p.positionId) ? -risk.pnlOf(p.positionId) : BigInt(p.budgetLamports) + BigInt(p.tipLamports);
+        const n = risk.hasDeltas(p.positionId) ? -risk.pnlOf(p.positionId) : entryReserve(BigInt(p.budgetLamports), BigInt(p.tipLamports));
         if (n > 0n) reserved += n;
       }
       if (budget > 0n && reserved + budget - minBig(0n, t.daily) > cfg.dailyLossCap) return "LIVE_DAILY_RESERVE_CAP";
@@ -785,6 +800,8 @@ export async function createMemeLiveRuntime({
       drainScheduled: false,
       tickInFlight: null,
       released: false,
+      /** Reduce-only latch (its reason): set by a reduce-only start or by flatten(), never cleared in this process. */
+      reduceOnly: reduceOnlyStart ? `restart:${pre.problems.map((problem) => problem.split(/[ :]/)[0]).join("+")}` : null,
     };
     /** Single-flight background risk settlement off the serialized execution queue (never delays exits). */
     function kickSettleRisk() {
@@ -833,23 +850,21 @@ export async function createMemeLiveRuntime({
       const tip = minBig(cfg.maxTipLamports, calibrateTip(floor, { maxTipLamports: cfg.maxTipLamports }).tipLamports);
       return tip < 1_000n ? 1_000n : tip;
     };
-    /** BUY tip: the live floor, else (W62 C8) the documented static P50, never the cap. */
-    const currentTip = () => calibrated(state.tipFloorLamports ?? STATIC_TIP_FLOOR_P50_LAMPORTS);
     /** The static tip (calibrateTip of the documented P50): the least any bundle tips. */
     const staticTip = () => calibrated(STATIC_TIP_FLOOR_P50_LAMPORTS);
     const tipFloorAgeMs = (now = nowFn()) => (state.tipFloorFetchedAtMs === null ? null : now - state.tipFloorFetchedAtMs);
-    /** A live floor an EXIT may tip: known and fetched successfully within EXIT_TIP_FLOOR_MAX_AGE_MS. */
+    /** A live floor a BUY or an EXIT may tip: known and fetched successfully within EXIT_TIP_FLOOR_MAX_AGE_MS. */
     const usableExitFloor = (now = nowFn()) => {
       const age = tipFloorAgeMs(now);
       return state.tipFloorLamports !== null && age !== null && age <= EXIT_TIP_FLOOR_MAX_AGE_MS ? state.tipFloorLamports : null;
     };
+    /** BUY tip: the usable live floor, else (W62 C8) the documented static P50; never the cap, never a floor gone stale. */
+    const currentTip = () => calibrated(usableExitFloor() ?? STATIC_TIP_FLOOR_P50_LAMPORTS);
     /** EXIT tip with a usable live floor (calibrated); null means the exit tips by its proceeds (exitProceedsTip). */
     const currentExitTip = () => {
       const floor = usableExitFloor();
       return floor === null ? null : calibrated(floor);
     };
-    /** Lamports one buy or exit pays in fees besides the tip (base signature + CU limit x CU price), as the guards count them. */
-    const txFeeLamports = BASE_SIGNATURE_FEE_LAMPORTS + (cfg.computeUnitLimit * cfg.microLamportsPerCu + 999_999n) / 1_000_000n;
     /**
      * Pure on the quote: min(cap, max(static, outAmount x EXIT_TIP_PROCEEDS_BPS / 10,000)); the static tip whenever that
      * would leave minOut - tip - fee below zero, so an exit always goes and never tips the cap for dust.
@@ -865,6 +880,7 @@ export async function createMemeLiveRuntime({
     };
 
     async function submitEntry(record, action) {
+      if (state.reduceOnly) return skip("LIVE_REDUCE_ONLY"); // a queued entry intent is discarded, never quoted
       const market = record.market ?? {};
       if (market.chain !== "solana") return skip("LIVE_CHAIN_UNSUPPORTED");
       const mint = market.asset;
@@ -886,7 +902,7 @@ export async function createMemeLiveRuntime({
       if (state.tipFloorLamports === null) await refreshed;
       const tip = currentTip();
       // Reserve everything the entry guard lets this buy spend, not only its stake.
-      const riskBlocked = liveRiskBlock(budget + tip + txFeeLamports + ENTRY_RENT_ALLOWANCE_LAMPORTS);
+      const riskBlocked = liveRiskBlock(entryReserve(budget, tip));
       if (riskBlocked) return skip(riskBlocked);
       let tokenProgram;
       try {
@@ -895,12 +911,13 @@ export async function createMemeLiveRuntime({
         return skip(err?.code ?? "MINT_UNREADABLE");
       }
       const tokenAta = getAssociatedTokenAddress({ owner: signer.publicKey, mint, tokenProgram });
+      const spendGuard = memeEntryGuard({ payer: signer.publicKey, tokenAta, mint, budgetLamports: budget, tipLamports: tip });
       const res = await executor.submit({
         intentKey: positionId,
         layout: "swap",
         allowRetry: false,
         reduceOnly: false,
-        requiredLamports: budget + tip + BASE_SIGNATURE_FEE_LAMPORTS + ENTRY_RENT_ALLOWANCE_LAMPORTS,
+        requiredLamports: entryReserve(budget, tip),
         simAddresses: [tokenAta],
         labels: [market.venue, action.strategy],
         meta: {
@@ -917,16 +934,24 @@ export async function createMemeLiveRuntime({
           budgetLamports: budget.toString(),
           tipLamports: tip.toString(),
         },
-        guard: memeEntryGuard({ payer: signer.publicKey, tokenAta, mint, budgetLamports: budget, tipLamports: tip }),
+        // The shared executor calls the guard after simulation, with no await left before it journals and sends: the
+        // latch and R-147 are checked here once more, after the account-snapshot and simulation round trips.
+        guard: (ctx) => {
+          if (state.reduceOnly) return { ok: false, reason: "LIVE_REDUCE_ONLY" };
+          if (nowFn() - decisionMs > maxAge) return { ok: false, reason: "LIVE_DECISION_STALE" };
+          return spendGuard(ctx);
+        },
         buildInstructions: async ({ payer, tipAccount }) => {
           const quote = await provider.quote({ inputMint: WSOL_MINT, outputMint: mint, amount: budget, slippageBps: cfg.entrySlippageBps });
-          // The minimum out is bounded by OUR slippage setting: a swap API answering a looser threshold is refused.
-          if (quote.minOutAmount < (quote.outAmount * (10_000n - cfg.entrySlippageBps)) / 10_000n) {
+          // The minimum out is bounded by OUR slippage setting: a swap API answering a looser threshold is refused, and
+          // so is a bound that rounds to zero units.
+          if (quote.minOutAmount < 1n || quote.minOutAmount < (quote.outAmount * (10_000n - cfg.entrySlippageBps)) / 10_000n) {
             throw new LiveExecutionRefusal("QUOTE_MIN_OUT_BELOW_SLIPPAGE_BOUND");
           }
           const ix = await provider.swapInstructions({ quote, userPublicKey: payer, wrapAndUnwrapSol: true });
           const addressLookupTables = await fetchLookupTables(rpc, ix.addressLookupTableAddresses ?? []);
-          // R-147 again at the last step before signing: the round trips above can outlast the decision's window.
+          // The latch and R-147 again immediately before signing: the round trips above can outlast both.
+          if (state.reduceOnly) throw new LiveExecutionRefusal("LIVE_REDUCE_ONLY");
           if (nowFn() - decisionMs > maxAge) throw new LiveExecutionRefusal("LIVE_DECISION_STALE");
           return {
             instructions: composeSwapInstructions({
@@ -1200,8 +1225,6 @@ export async function createMemeLiveRuntime({
       }
       return recovered;
     }
-    const recoveredAtStart = recoverFromJournal();
-
     async function drain() {
       while (state.queue.length) {
         const record = state.queue.shift();
@@ -1260,9 +1283,12 @@ export async function createMemeLiveRuntime({
       tick,
       /**
        * Reduce-only: requests a full exit of every live position (the book can no longer manage them) and runs one
-       * forced tick. Never opens anything and runs under HALT like any exit. Resolves to the positions still open.
+       * forced tick. It latches reduce-only SYNCHRONOUSLY, before it queues behind any drain(): from this call on no
+       * entry is quoted, signed or sent in this process (queued intents are skipped as LIVE_REDUCE_ONLY), while exits
+       * run under HALT and below the gas floor like any exit. Resolves to the positions still open.
        */
       flatten(reason) {
+        state.reduceOnly ??= String(reason ?? "flatten").slice(0, 48);
         return runSerialized(async () => {
           for (const p of ledger.open()) {
             if (p.exitRequested?.fraction !== "all") ledger.patch(p.positionId, { exitRequested: { fraction: "all", reason: String(reason ?? "flatten").slice(0, 48), atMs: nowFn() } });
@@ -1272,6 +1298,9 @@ export async function createMemeLiveRuntime({
         });
       },
       idle: () => state.working ?? Promise.resolve(),
+      /** True when this process came up under the reduce-only start rule (it can never open anything). */
+      reduceOnlyStart,
+      reduceOnly: () => state.reduceOnly,
       statusFields({ nowMs = nowFn() } = {}) {
         const ex = executor.status();
         const positions = ledger.list();
@@ -1279,7 +1308,9 @@ export async function createMemeLiveRuntime({
         const t = risk.totals(nowMs);
         const unread = unreadDeltas().length;
         const liveRisk = {
-          blocked: entriesOff() ? "LIVE_ENTRIES_OFF" : risk.unreadable ?? (unread ? "LIVE_DELTA_UNREAD" : risk.latched() ? "LIVE_LOSS_LATCHED" : null),
+          blocked: state.reduceOnly ? "LIVE_REDUCE_ONLY"
+            : entriesOff() ? "LIVE_ENTRIES_OFF" : risk.unreadable ?? (unread ? "LIVE_DELTA_UNREAD" : risk.latched() ? "LIVE_LOSS_LATCHED" : null),
+          reduceOnly: state.reduceOnly,
           entriesOff: entriesOff(),
           latched: risk.latched(),
           consecutiveLosses: t.streak,

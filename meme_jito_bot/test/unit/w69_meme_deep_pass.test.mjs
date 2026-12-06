@@ -31,7 +31,7 @@ const raced = async (promise, ms = 5_000) => {
 // P0: a decision failure must not strand live inventory (reductions are never blocked)
 // ---------------------------------------------------------------------------------------------------------------
 
-test('P0: a frame the book cannot decide stops the armed runner (exit 1) but first flattens the live positions it can no longer manage', async (t) => {
+test('P0: a fault in the feed order stops the armed runner (exit 1) but first flattens the live positions it can no longer manage', async (t) => {
   const dir = temp(t);
   const w = world();
   const clock = { now: T0 + 20 };
@@ -50,13 +50,12 @@ test('P0: a frame the book cannot decide stops the armed runner (exit 1) but fir
   assert.equal(w.net.calls.sentBundles.length, 1, 'the M1 launch bought');
   w.landAll();
 
-  // Another market's frame the shield refuses to evaluate (holder balances above the declared supply, as a token whose
-  // mint authority minted more would produce): the book stops fail closed and can never advance past it.
+  // The feed's own order breaks (a frame decided before the book's watermark): the book stops fail closed and can never
+  // advance past it. (One market's bad DATA no longer stops anything: see w69_review_fixes.test.mjs, P1-3.)
   clock.now += 1_500;
-  appendFileSync(feed, JSON.stringify(launchFrame(1, T0 + 1_000, { mint: w.addMint('w69-poison-mint'),
-    events: [{ kind: 'holders', ref: 'holders-poison', balances: [['whale', '2000000000000000']] }] })) + '\n');
+  appendFileSync(feed, JSON.stringify(launchFrame(1, T0 - 60_000, { mint: w.addMint('w69-regressed-mint') })) + '\n');
   assert.equal(await run(), 1, 'still a hard stop: nothing is decided past the bad frame');
-  assert.match(logs.join('\n'), /Holder balances exceed supply/);
+  assert.match(logs.join('\n'), /Runner frame timestamp regressed/);
   assert.equal(w.net.calls.sentBundles.length, 2, 'the stranded position was sold before the process exits');
   const sell = S.verifySignedV0Transaction(w.net.calls.sentBundles[1].txs[0]).message;
   const swap = sell.compiledInstructions.find((ix) => sell.staticAccountKeys[ix.programIdIndex] === S.PUMP_FUN_PROGRAM_ID);
