@@ -2370,7 +2370,9 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         breaker.recordRevert({ chainId: ch.cfg.chainId, gasCostWei, outcome: "REVERTED", hash: m.lastHash });
         emit("LIVE_TX_REVERTED", { chainId: ch.cfg.chainId, hash: m.lastHash, nonce: Number(m.next), gasCostWei: gasCostWei.toString(), late: true });
       }
-      if (!ch.mark.write(Number(latest), m.lastHash, { lastHashCharged: true })) return "NONCE_MARK_UNWRITABLE (nothing was signed)";
+      // the healed mark names no hash: m.lastHash was mined at m.next, so it can never explain the chain moving past
+      // `latest` (a transaction at `latest` that this signer did not mark first is foreign: FOREIGN_NONCE)
+      if (!ch.mark.write(Number(latest), null)) return "NONCE_MARK_UNWRITABLE (nothing was signed)";
       emit("LIVE_NONCE_MARK_HEALED", { chainId: ch.cfg.chainId, hash: m.lastHash, nonce: Number(latest) });
       return null;
     }
