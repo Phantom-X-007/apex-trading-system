@@ -1,7 +1,7 @@
 {
   "schema": "APEX_MEV_LAUNCH_LOCK_V2",
   "owner": "Phantom-X-007",
-  "sealedAtUtc": "2026-12-03T01:25:16.442Z",
+  "sealedAtUtc": "2026-12-06T00:11:37.422Z",
   "lockedFileCount": 18,
   "expectedBytecodeSha256": "776128b76448c32277cc9bb3704d949f493cef7c18bbe875264e0c2ee2875642",
   "files": {
@@ -10,12 +10,12 @@
     "mev_bot/deploy_executor.mjs": "47811b7ba6e6a8e019f538b88381c5af1d6d84635d316d2ba61cf02f5dffad32",
     "mev_bot/hl_big_blocks.mjs": "975131ae2388c270497af9b868b65711c73d6fd19092c0d859efe805d26676e5",
     "mev_bot/hyperevm_common.mjs": "bf59b347729efb1d0c98cb6812f0848fb320467167df7d3e4c47982b5b4c648c",
-    "mev_bot/keeper_engine.mjs": "aa87a14d313bb190759b535bbe724550be3cd5a015f5dde86fd248682c859d8b",
+    "mev_bot/keeper_engine.mjs": "7a301917802801bd592819a6ab78da59b8f3a5b02d66f1fc29e721e57c6af57a",
     "mev_bot/morpho_scanner.mjs": "75529e66c6697c7b90acb92aa1d350f1945feb63c1afb59336b34c72cee428c4",
     "mev_bot/felix_cdp_keeper.mjs": "f73c7074e13039165676c68027f8dc794bd6c311310ba320145a5cbac60b086d",
     "mev_bot/chains.mjs": "9b762dcfb1031906a1789c0e85f7e36a5b47d8912ff1dd2f2de1899c2c62e863",
     "mev_bot/multichain_evm_keeper.mjs": "416ca08195cf9a82243d4c330dd4a1f5f2656ebadae127e87dd338a2c363c76a",
-    "mev_bot/hyperevm_ws_keeper.mjs": "ddefb3322498551a9bd9ef67f092a872bdcfe9d9ccc755ac8745318f22697c68",
+    "mev_bot/hyperevm_ws_keeper.mjs": "a004a39bb283dacaa956349d178ef07a0a5992d54ffeedf06ebbacec987cd612",
     "mev_bot/solana_jito_fast_watcher.mjs": "b0fc6bc659bf79a1ffa1f80b359c893175c492fdf6ee1a8dc9aea90c1afa0e2f",
     "mev_bot/verify_launch_lock.mjs": "9c632753a0d69daae1816045045bc30332e0c8b73ebf92f46e97054e5b125a7b",
     "mev_bot/export_frozen_bundle.mjs": "94ec23b6865f3332caa8646dc03ba6aefb7f5ff91ec200458954aa8d5832a663",

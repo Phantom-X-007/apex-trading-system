@@ -72,6 +72,12 @@
  *   - one transaction in flight; no pending nonce before sending; the transaction is signed locally first so its hash
  *     is known: a send error with the transaction visible on chain is waited on, a transaction not mined within
  *     APEX_TX_TIMEOUT_MS trips the breaker (no guessing, no automatic replacement)
+ *   - kit v2.6 (audit MEVBOT-1): armed sends need a local key. Before the broadcast, with no await in between, the nonce
+ *     mark (nonce_mark.json) names the signed hash and the pending journal (pending_tx.json: hash, nonce, gas limit,
+ *     maxFeePerGas) is written with fsync + atomic rename + read-back; unwritable = nothing is sent. The record goes only
+ *     after the receipt's gas is charged (once, by hash) and saved. At start and before every send an existing record is
+ *     resolved on chain, lookup first, never resent (reconcilePending): until it is, every send is refused. A chain
+ *     nonce past the mark that our own journalled hash does not explain is a FOREIGN_NONCE hard halt.
  */
 
 import fs from "node:fs";
@@ -1204,6 +1210,141 @@ export class Breaker {
 }
 
 // -------------------------------------------------------------------------------------------------------------
+// Durable pending-transaction journal and nonce mark (kit v2.6, audit MEVBOT-1; the pattern of keepers_evm #632)
+// -------------------------------------------------------------------------------------------------------------
+export const PENDING_TX_SCHEMA = "APEX_MEV_KEEPER_PENDING_TX_V1";
+export const NONCE_MARK_SCHEMA = "APEX_MEV_KEEPER_NONCE_MARK_V1";
+const HEX_QTY_RE = /^0x[0-9a-fA-F]{1,64}$/;
+
+/** A non-negative integer quantity (bigint, safe number or 0x hex) as a bigint, else null. */
+function qty(v) {
+  if (typeof v === "bigint") return v >= 0n ? v : null;
+  if (typeof v === "number") return Number.isSafeInteger(v) && v >= 0 ? BigInt(v) : null;
+  return typeof v === "string" && HEX_QTY_RE.test(v) ? BigInt(v) : null;
+}
+
+/** Temp file + fsync + atomic rename (+ directory fsync where the OS allows it). Throws on any failure. */
+function fsyncWrite(fsImpl, file, text) {
+  fsImpl.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  const fd = fsImpl.openSync(tmp, "w");
+  try {
+    fsImpl.writeSync(fd, text);
+    fsImpl.fsyncSync(fd);
+  } finally {
+    fsImpl.closeSync(fd);
+  }
+  fsImpl.renameSync(tmp, file);
+  try {
+    const dfd = fsImpl.openSync(path.dirname(file), "r");
+    try {
+      fsImpl.fsyncSync(dfd);
+    } finally {
+      fsImpl.closeSync(dfd);
+    }
+  } catch {
+    // directory fsync is unsupported on Windows; the file itself was fsync'd before the rename
+  }
+}
+
+/** { none } | { value } | { corrupt } for a JSON file checked by `valid`. */
+function readChecked(fsImpl, file, valid) {
+  let raw;
+  try {
+    raw = fsImpl.readFileSync(file, "utf-8");
+  } catch (err) {
+    return err?.code === "ENOENT" ? { none: true } : { corrupt: `unreadable (${err?.code || "error"})` };
+  }
+  try {
+    const v = JSON.parse(raw);
+    return valid(v) ? { value: v } : { corrupt: "an invalid record" };
+  } catch {
+    return { corrupt: "not valid JSON" };
+  }
+}
+
+/**
+ * A mined receipt for exactly `hash`, as ethers (hash, numbers, bigints) or raw JSON-RPC (transactionHash, hex) returns
+ * it: the same hash, a block number and gasUsed above 0, status 0 or 1. Anything else is NOT a receipt.
+ */
+export function isMinedReceiptFor(rc, hash) {
+  if (!rc || typeof rc !== "object" || Array.isArray(rc) || typeof hash !== "string") return false;
+  const h = rc.hash ?? rc.transactionHash;
+  if (typeof h !== "string" || h.toLowerCase() !== hash.toLowerCase()) return false;
+  const block = qty(rc.blockNumber);
+  const gasUsed = qty(rc.gasUsed);
+  if (block == null || block <= 0n || gasUsed == null || gasUsed <= 0n) return false;
+  const status = qty(rc.status);
+  return status === 0n || status === 1n;
+}
+
+/**
+ * The keeper's durable pending-transaction journal (one record at a time). write() persists the signed transaction's
+ * hash and nonce (fsync + atomic rename + read-back) BEFORE it is broadcast; settle() removes it only once its fate is
+ * known on chain. While a record or a corrupt file exists, blockReason() refuses every send.
+ */
+export function createPendingJournal(file, { fsImpl = fs } = {}) {
+  let record = null;
+  let corrupt = null;
+  const valid = (r) => r?.schema === PENDING_TX_SCHEMA && TX_HASH_RE.test(String(r.hash)) && Number.isSafeInteger(r.nonce) && r.nonce >= 0
+    && ethers.isAddress(String(r.from)) && /^\d+$/.test(String(r.gasLimit)) && /^\d+$/.test(String(r.maxFeePerGas));
+  const load = () => {
+    const r = readChecked(fsImpl, file, valid);
+    record = r.value ?? null;
+    corrupt = r.corrupt ?? null;
+    return r;
+  };
+  return {
+    file,
+    load,
+    record: () => record,
+    blockReason() {
+      if (corrupt) return `PENDING_TX_RECORD_CORRUPT: ${path.basename(file)} is ${corrupt}; check the wallet, then remove it`;
+      return record ? `PENDING_TX_UNRECONCILED: ${record.hash} nonce ${record.nonce}` : null;
+    },
+    /** Durable write; true only when the record reads back with the same hash. */
+    write(rec) {
+      const full = { schema: PENDING_TX_SCHEMA, ...rec, hash: String(rec.hash).toLowerCase() };
+      try {
+        fsyncWrite(fsImpl, file, `${JSON.stringify(full)}\n`);
+      } catch {
+        return false;
+      }
+      return load().value?.hash === full.hash;
+    },
+    /** Remove the record of `hash`; false if the file could not be removed. */
+    settle(hash) {
+      if (!record || record.hash !== String(hash).toLowerCase()) return true;
+      try {
+        fsImpl.rmSync(file, { force: true });
+      } catch {
+        return false;
+      }
+      if (fsImpl.existsSync(file)) return false;
+      record = null;
+      return true;
+    },
+  };
+}
+
+/** The durable nonce mark: { next, lastHash } = the next nonce this keeper accounts for, and the hash that may explain +1. */
+export function createNonceMark(file, { fsImpl = fs } = {}) {
+  const valid = (m) => m?.schema === NONCE_MARK_SCHEMA && Number.isSafeInteger(m.next) && m.next >= 0 && (m.lastHash === null || TX_HASH_RE.test(String(m.lastHash)));
+  return {
+    file,
+    read: () => readChecked(fsImpl, file, valid),
+    write(next, lastHash = null) {
+      try {
+        fsyncWrite(fsImpl, file, `${JSON.stringify({ schema: NONCE_MARK_SCHEMA, next: Number(next), lastHash: lastHash == null ? null : String(lastHash).toLowerCase() })}\n`);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  };
+}
+
+// -------------------------------------------------------------------------------------------------------------
 // Keeper
 // -------------------------------------------------------------------------------------------------------------
 export function createKeeper({
@@ -1274,6 +1415,8 @@ export function createKeeper({
     : null;
   const eventsLog = path.join(stateDir, "ws_events.jsonl");
   const statusPath = path.join(stateDir, "keeper_status.json");
+  const journal = createPendingJournal(path.join(stateDir, "pending_tx.json"));
+  const nonceMark = createNonceMark(path.join(stateDir, "nonce_mark.json"));
 
   /** HyperLend's AddressesProvider.getPool() must be the pool in the address book. A mismatch throws (the address book
    * is wrong: fail closed); an unreadable provider disables HyperLend liquidations until a later check reads it. */
@@ -1398,6 +1541,8 @@ export function createKeeper({
         state.bigBlocks = await checkBigBlocks(me);                  // throws unless the operator is on small blocks
         state.exec.from = me;
         state.armed = true;
+        // MEVBOT-1: a record left by a crash is resolved on chain before the first send (unresolved: every send refused)
+        state.pendingCheck = await reconcilePending(provider || signer.provider);
       }
     } else {
       if (config.liveArmed) throw new Error("LIVE_ARMED=1 requires APEX_EXECUTOR_ADDRESS");
@@ -1424,7 +1569,7 @@ export function createKeeper({
     }
     return {
       pools: state.pools.length, rejected: state.rejectedPools, executor: state.exec.address, virtual: state.exec.virtual, armed: state.armed,
-      morpho: config.morpho || null, morphoScanner: state.morphoInit, hyperlend: state.hyperlend, bigBlocks: state.bigBlocks,
+      pendingTx: state.pendingCheck ?? null, morpho: config.morpho || null, morphoScanner: state.morphoInit, hyperlend: state.hyperlend, bigBlocks: state.bigBlocks,
       treasuryChecked: Boolean(config.executor && config.treasury),
       woofi: state.woofi, warnings: state.warnings, borrowerIndex: { start: state.hlIndexStart, lastBlock: state.lastBlockIndexed, note: state.hlCacheNote },
     };
@@ -1635,6 +1780,81 @@ export function createKeeper({
     return { ok: true, fees, worstGasWei, worstGasUsd };
   }
 
+  /** eth_getTransactionReceipt through an ethers provider, or a provider that only exposes send(). */
+  const receiptOf = (prov, hash) => (typeof prov.getTransactionReceipt === "function" ? prov.getTransactionReceipt(hash) : prov.send("eth_getTransactionReceipt", [hash]));
+
+  /** Charge a journalled transaction once (by hash); an unsaved charge trips the breaker and keeps the record. */
+  function chargeOnce(rec, status, gasWei) {
+    const r = state.breaker.record({ status, gasWei, hypeUsd: rec.hypeUsd ?? null, txHash: rec.hash });
+    if (!r.ok) state.breaker.trip(`BREAKER: the gas of ${rec.hash} could not be recorded durably (breaker_state.json); its pending record is kept`);
+    return r.ok;
+  }
+
+  /**
+   * Resolve the journal's record on chain, lookup first, never a resend (MEVBOT-1). A valid mined receipt for its hash:
+   * charged once by hash, settled, the mark moves past its nonce. Its nonce consumed with no receipt for its hash: its
+   * worst case is charged and the mark stays at its nonce naming the hash (only that hash, found mined later, explains
+   * the +1; anything else is a FOREIGN_NONCE). Not consumed: kept (every send refused) unless the endpoint does not know
+   * the transaction APEX_TX_TIMEOUT_MS after it was signed (dropped). A failed or malformed lookup keeps the record.
+   */
+  async function reconcilePending(prov) {
+    journal.load();
+    const blocked = journal.blockReason();
+    const rec = journal.record();
+    if (!rec) return blocked ? { ok: false, state: "CORRUPT", reason: blocked } : { ok: true, state: "CLEAR" };
+    const keep = (why) => ({ ok: false, state: "PENDING", hash: rec.hash, nonce: rec.nonce, reason: `PENDING_TX_UNRECONCILED: ${why}; every send stays refused` });
+    const settle = (mined, outcome) => {
+      if (!journal.settle(rec.hash)) return keep("the record could not be removed (charged once)");
+      nonceMark.write(mined ? rec.nonce + 1 : rec.nonce, mined ? null : rec.hash);   // a lost write heals by lastHash
+      return { ok: true, state: outcome, hash: rec.hash, nonce: rec.nonce };
+    };
+    try {
+      const rc = await receiptOf(prov, rec.hash);
+      if (rc != null && !isMinedReceiptFor(rc, rec.hash)) return keep("RECEIPT_MALFORMED (not a mined receipt for this hash)");
+      if (rc) {
+        const success = qty(rc.status) === 1n;
+        const gasWei = qty(rc.gasUsed) * (qty(rc.gasPrice ?? rc.effectiveGasPrice) ?? BigInt(rec.maxFeePerGas));
+        if (!chargeOnce(rec, success ? "RECONCILED_SUCCESS" : "TX_REVERTED_ONCHAIN", gasWei)) return keep("CHARGE_NOT_PERSISTED");
+        return settle(true, success ? "MINED_SUCCESS" : "MINED_REVERTED");
+      }
+      const latest = qty(await prov.getTransactionCount(rec.from, "latest"));
+      if (latest == null) return keep("NONCE_MALFORMED");
+      if (latest > BigInt(rec.nonce)) {
+        if (!chargeOnce(rec, "RECONCILED_NONCE_ADVANCED", BigInt(rec.gasLimit) * BigInt(rec.maxFeePerGas))) return keep("CHARGE_NOT_PERSISTED");
+        return settle(false, "NONCE_CONSUMED");
+      }
+      const age = now() - Date.parse(rec.signedAtUtc);
+      if (!(age > config.txTimeoutMs)) return keep(`nonce ${rec.nonce} not mined yet (latest ${latest})`);
+      if ((await prov.getTransaction(rec.hash)) != null) return keep(`nonce ${rec.nonce} not mined (latest ${latest}), the transaction is still known`);
+      return settle(false, "DROPPED_UNKNOWN");
+    } catch (err) {
+      return keep(`lookup failed (${errText(err, 80)})`);
+    }
+  }
+
+  /** null when the chain's latest nonce is the one the mark accounts for; else { trip, reason } (no send). */
+  async function nonceProblem(prov, latest) {
+    const m = nonceMark.read();
+    if (m.corrupt) return { trip: true, reason: `NONCE_MARK_CORRUPT: nonce_mark.json is ${m.corrupt}; check the wallet, then remove it` };
+    if (m.none) return null;                                   // the first send on this key: the chain's nonce is the baseline
+    const next = BigInt(m.value.next);
+    const chain = BigInt(latest);
+    if (chain === next) return null;
+    if (chain < next) return { trip: false, reason: `NONCE_BEHIND_MARK: endpoint nonce ${chain} < mark ${next} (a lagging endpoint)` };
+    if (chain === next + 1n && m.value.lastHash) {
+      const rc = await receiptOf(prov, m.value.lastHash);
+      if (isMinedReceiptFor(rc, m.value.lastHash)) {
+        // our own last transaction landed after all: charge it (once, by hash) and account for it, nothing foreign happened
+        const rec = { hash: m.value.lastHash, hypeUsd: null };
+        const price = qty(rc.gasPrice ?? rc.effectiveGasPrice);
+        if (price == null) return { trip: true, reason: `NONCE_MARK_RECEIPT_NO_GAS_PRICE: ${m.value.lastHash} cannot be charged; check the wallet, then remove nonce_mark.json` };
+        if (!chargeOnce(rec, qty(rc.status) === 1n ? "RECONCILED_SUCCESS" : "TX_REVERTED_ONCHAIN", qty(rc.gasUsed) * price)) return { trip: false, reason: "CHARGE_NOT_PERSISTED" };
+        return null;
+      }
+    }
+    return { trip: true, reason: `FOREIGN_NONCE: chain nonce ${chain} != nonce mark ${next}; a transaction this keeper did not journal used the operator key. Check the wallet, then remove nonce_mark.json` };
+  }
+
   /**
    * The single send path. Order: claim the one in-flight slot (synchronously, before any await: concurrent scanner
    * stages can never both send), pure gates on the candidate, then ONE round trip for the fresh head, the operator's
@@ -1663,6 +1883,12 @@ export function createKeeper({
       if (!planned.ok) return { status: planned.status, reason: planned.reason, netUsd: planned.netUsd };
 
       const prov = provider || signer.provider;
+      // MEVBOT-1: the pre-send journal needs the signed hash before any endpoint sees the bytes (a local key)
+      if (!(signer instanceof ethers.Wallet)) return { status: "SKIP_SIGNER_NOT_LOCAL", reason: "armed sends need a local key: the pending-tx journal records the signed hash before broadcast" };
+      // an unresolved (or corrupt) pending record refuses every send until its fate is known on chain
+      const pend = await reconcilePending(prov);
+      state.pendingCheck = pend;
+      if (!pend.ok) return { status: "SKIP_PENDING_TX_UNRECONCILED", reason: pend.reason };
       const me = await signer.getAddress();
       // The fresh head and the re-simulation come from the SAME endpoint that will broadcast (the provider), so the
       // state checked before signing is the state the transaction is sent into (no split brain across failover RPCs).
@@ -1682,6 +1908,11 @@ export function createKeeper({
       if (pending !== latest) {
         state.breaker.trip(`BREAKER: operator has a pending transaction (nonce ${latest}..${pending - 1}); check the wallet before resuming`);
         return { status: "SKIP_PENDING_NONCE", pending, latest };
+      }
+      const foreign = await nonceProblem(prov, latest);
+      if (foreign) {
+        if (foreign.trip) state.breaker.trip(`BREAKER: ${foreign.reason}`);
+        return { status: foreign.trip ? "HALT_FOREIGN_NONCE" : "SKIP_NONCE_MARK", reason: foreign.reason };
       }
       const floorWei = operatorFloorWei;
       const balanceWei = BigInt(balance ?? 0n);
@@ -1714,32 +1945,38 @@ export function createKeeper({
       const args = withMinProfit(best, best.minProfit);
       const overrides = { gasLimit: best.gasLimit, maxFeePerGas: fees.maxFeePerGas, maxPriorityFeePerGas: fees.maxPriorityFeePerGas, type: 2 };
       signing = true;
-      if (signer instanceof ethers.Wallet) {
-        // Sign locally so the hash is known before the network sees it.
-        const req = await contract[best.fn].populateTransaction(...args, { ...overrides, nonce: latest, chainId: 999 });
-        const signed = await signer.signTransaction(req);
-        const finalGate = state.breaker.canBroadcast();
-        if (!finalGate.ok) return { status: "BREAKER_BLOCKED", reason: finalGate.reason };
-        hash = ethers.Transaction.from(signed).hash;
+      // Sign locally so the hash is known before the network sees it.
+      const req = await contract[best.fn].populateTransaction(...args, { ...overrides, nonce: latest, chainId: 999 });
+      const signed = await signer.signTransaction(req);
+      const finalGate = state.breaker.canBroadcast();
+      if (!finalGate.ok) return { status: "BREAKER_BLOCKED", reason: finalGate.reason };
+      const signedHash = ethers.Transaction.from(signed).hash.toLowerCase();
+      // MEVBOT-1, BEFORE the broadcast and with no await in between: the nonce mark names this hash (a lost settle write
+      // heals by it), then the durable journal record (fsync + rename + read-back). Either unwritable: nothing is sent.
+      if (!nonceMark.write(Number(latest), signedHash)) return { status: "SKIP_PENDING_RECORD_UNWRITABLE", reason: "nonce_mark.json could not be written: nothing was sent" };
+      const record = {
+        hash: signedHash, nonce: Number(latest), from: me, chainId: 999, label: best.label, signedAtUtc: new Date(now()).toISOString(),
+        hypeUsd: best.hypeUsd, gasLimit: best.gasLimit.toString(), maxFeePerGas: fees.maxFeePerGas.toString(),
+      };
+      if (!journal.write(record)) return { status: "SKIP_PENDING_RECORD_UNWRITABLE", reason: "pending_tx.json could not be written durably: nothing was sent" };
+      hash = signedHash;
+      try {
+        await prov.broadcastTransaction(signed);
+      } catch (err) {
+        // "lookup first, never blindly resend": only a lookup that ANSWERS "not known" makes this a plain failed
+        // send; a lookup that fails leaves the transaction's fate unknown, which is a hard halt. Either way the journal
+        // record stays until reconcilePending() resolves it on chain (a known-unknown one drops after APEX_TX_TIMEOUT_MS).
+        let seen;
         try {
-          await prov.broadcastTransaction(signed);
-        } catch (err) {
-          // "lookup first, never blindly resend": only a lookup that ANSWERS "not known" makes this a plain failed
-          // send; a lookup that fails leaves the transaction's fate unknown, which is a hard halt
-          let seen;
-          try {
-            seen = await prov.getTransaction(hash);
-          } catch (lookupErr) {
-            state.breaker.record({ status: "AMBIGUOUS_SEND", hypeUsd: best.hypeUsd });
-            return { status: "AMBIGUOUS_SEND", txHash: hash, reason: `broadcast failed (${errText(err, 80)}) and the lookup failed (${errText(lookupErr, 60)})` };
-          }
-          if (!seen) {
-            state.breaker.record({ status: "BROADCAST_ERROR", hypeUsd: best.hypeUsd });
-            return { status: "BROADCAST_ERROR", reason: errText(err, 160) };
-          }
+          seen = await prov.getTransaction(hash);
+        } catch (lookupErr) {
+          state.breaker.record({ status: "AMBIGUOUS_SEND", hypeUsd: best.hypeUsd });
+          return { status: "AMBIGUOUS_SEND", txHash: hash, reason: `broadcast failed (${errText(err, 80)}) and the lookup failed (${errText(lookupErr, 60)})` };
         }
-      } else {
-        hash = (await contract[best.fn](...args, overrides)).hash;
+        if (!seen) {
+          state.breaker.record({ status: "BROADCAST_ERROR", hypeUsd: best.hypeUsd });
+          return { status: "BROADCAST_ERROR", reason: errText(err, 160) };
+        }
       }
       state.lastTx = { hash, sentAt: new Date(t0).toISOString(), label: best.label };
       const rc = await prov.waitForTransaction(hash, 1, config.txTimeoutMs).catch(() => null);
@@ -1753,7 +1990,13 @@ export function createKeeper({
       const gasWei = BigInt(rc.gasUsed) * effPrice;
       const priorityWei = BigInt(rc.gasUsed) * (fees.maxPriorityFeePerGas < effPrice ? fees.maxPriorityFeePerGas : effPrice);
       const status = rc.status === 1 ? "EXECUTED_PROFIT_CAPTURED" : "TX_REVERTED_ONCHAIN";
-      state.breaker.record({ status, gasWei, priorityWei, hypeUsd: best.hypeUsd });
+      // charged once by hash and durably BEFORE the journal record goes: an unsaved charge keeps the record (and trips)
+      const charged = state.breaker.record({ status, gasWei, priorityWei, hypeUsd: best.hypeUsd, txHash: hash });
+      if (!charged.ok) {
+        state.breaker.trip(`BREAKER: the gas of ${hash} could not be recorded durably (breaker_state.json); its pending record is kept`);
+        return { status: "CHARGE_NOT_PERSISTED", txHash: hash, outcome: status };
+      }
+      if (journal.settle(hash)) nonceMark.write(Number(latest) + 1, null);   // a leftover record reconciles without re-charging
       let netProfit = null;
       if (rc.status === 1) {
         for (const lg of rc.logs || []) {

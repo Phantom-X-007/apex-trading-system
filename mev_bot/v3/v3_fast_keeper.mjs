@@ -646,7 +646,8 @@ export class FastBreaker extends Breaker {
     const cur = j?.inFlight?.() ?? null;
     const status = args?.status;
     const mined = status === "EXECUTED_PROFIT_CAPTURED" || status === "TX_REVERTED_ONCHAIN";
-    const own = Boolean(cur) && args?.txHash == null;
+    // kit v2.6: the sealed send path charges its own transaction by hash (MEVBOT-1); that hash is still this flight
+    const own = Boolean(cur) && (args?.txHash == null || lc(args.txHash) === lc(cur.hash));
     const r = super.record(own && mined ? { ...args, txHash: cur.hash } : args);
     if (own) {
       if (mined) {

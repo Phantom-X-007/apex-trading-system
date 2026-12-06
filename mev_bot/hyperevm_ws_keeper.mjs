@@ -128,6 +128,7 @@ async function main() {
   say(`[keeper v2.2] HyperLend pool check: ${info.hyperlend?.ok ? "OK (AddressesProvider.getPool() matches)" : info.hyperlend?.reason}` +
     (info.bigBlocks ? ` | big blocks: ${info.bigBlocks.checked ? "operator on small blocks" : info.bigBlocks.reason}` : "") +
     (info.treasuryChecked ? " | treasury matches APEX_TREASURY_ADDRESS" : ""));
+  if (info.pendingTx) say(`[keeper v2.6] pending-tx journal at start: ${info.pendingTx.ok ? info.pendingTx.state : `${info.pendingTx.reason} (no send until it resolves)`}`);
   say(`[keeper v2.2] breaker: revert gas <= $${config.maxRollingRevertGasUsd} per ${config.revertWindowS} s (HALT), ${config.maxConsecutiveReverts} reverts in a row -> ` +
     `${config.revertCooldownS > 0 ? `${config.revertCooldownS} s pause` : "HALT"}, operator HYPE floor ${config.minOperatorHype}, head age <= ${config.maxBlockAgeS} s, lag <= ${config.maxBlockLag} blocks`);
   for (const r of info.rejected) say(`[keeper v2] pool refused: ${r.label} — ${r.reasons.join("; ")}`);
