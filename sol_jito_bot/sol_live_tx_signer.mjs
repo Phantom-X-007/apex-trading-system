@@ -39,6 +39,7 @@ import path from "node:path";
 
 import { DRIFT_PROGRAM_ID, isBlockedProtocol } from "./sol_rpc_safety.mjs";
 import { JITO_MAINNET_TIP_ACCOUNTS } from "./jito_tip_engine.mjs";
+import { decodeJupiterRouteArgs } from "./quote_parity_and_canary.mjs";
 
 export const SIGNER_SCHEMA = "apex.sol_jito.live_tx_signer.v1";
 export { DRIFT_PROGRAM_ID };
@@ -1088,56 +1089,94 @@ export function validateAtomicLayout(instructions, {
 // On-chain profit floor (R-219): the FINAL swap's encoded minimum-out must cover repay + tip + fee + minimum profit
 // -----------------------------------------------------------------------------
 
-const JUPITER_ROUTE_DISC = anchorDiscriminator("route");
 const ORCA_SWAP_DISC = anchorDiscriminator("swap");
 
-/**
- * Exact on-chain minimum WSOL out of one swap instruction whose output lands in the payer's WSOL account, or throws.
- * Supported encodings: Jupiter v6 `route` (args tail `in u64 | quoted_out u64 | slippage_bps u16 | platform_fee_bps u8`;
- * accounts 1 authority, 3 user destination, 4 optional destination, 5 destination mint) — minimum = floor(quoted_out *
- * (10,000 - slippage_bps) / 10,000), the lowest any rounding can give; Orca Whirlpool `swap` exact-in (`amount u64 |
- * other_amount_threshold u64 | sqrt_price_limit u128 | amount_specified_is_input | a_to_b`) — minimum =
- * other_amount_threshold, output account a_to_b ? 5 : 3. Anything else cannot carry a verifiable floor.
- */
-export function swapMinOutToWsol(ix, { payer }) {
-  const fail = (code, msg) => {
-    throw new SolanaSignerError(code, msg);
-  };
-  const wsolAta = getAssociatedTokenAddress({ owner: payer, mint: WSOL_MINT });
-  const d = ix.data;
-  const k = ix.keys.map((x) => x.pubkey);
-  if (ix.programId === JUPITER_V6_PROGRAM_ID && d.length >= 8 + 4 + 19 && discOf(d).equals(JUPITER_ROUTE_DISC)) {
-    const t = d.length - 19;
-    const slip = BigInt(d.readUInt16LE(t + 16));
-    if (d[t + 18] !== 0 || slip > 10_000n) fail("PROFIT_FLOOR_UNVERIFIABLE", "final Jupiter route carries a platform fee or invalid slippage");
-    if (k.length < 9 || k[1] !== payer || k[3] !== wsolAta || (k[4] !== JUPITER_V6_PROGRAM_ID && k[4] !== wsolAta) || k[5] !== WSOL_MINT) {
-      fail("PROFIT_FLOOR_UNVERIFIABLE", "final Jupiter route does not pay WSOL into the payer's WSOL account");
-    }
-    return (d.readBigUInt64LE(t + 8) * (10_000n - slip)) / 10_000n;
-  }
-  if (ix.programId === ORCA_WHIRLPOOL_PROGRAM_ID && d.length === 42 && discOf(d).equals(ORCA_SWAP_DISC) && d[40] === 1 && d[41] <= 1) {
-    if (k.length < 7 || k[1] !== payer || k[d[41] === 1 ? 5 : 3] !== wsolAta) fail("PROFIT_FLOOR_UNVERIFIABLE", "final Whirlpool swap does not pay the payer's WSOL account");
-    return d.readBigUInt64LE(16);
-  }
-  return fail("PROFIT_FLOOR_UNVERIFIABLE", "the final swap is not an exact-in encoding with a decodable minimum-out");
+function unverifiable(msg) {
+  throw new SolanaSignerError("PROFIT_FLOOR_UNVERIFIABLE", msg);
 }
 
 /**
- * Refuses (throws) unless the LAST swap / lending instruction inside the flash window is a swap whose encoded on-chain
- * minimum WSOL out >= `requiredOutLamports` (exact integers), so a bundle that would lose reverts on chain instead of
- * drawing on retained WSOL or native SOL. Returns `{ index, minOutLamports, requiredOutLamports }`.
+ * Decodes one exact-in swap into `{ entrypoint, source, sourceMint, keys, inAmount, minOut }` (exact integers), or
+ * throws PROFIT_FLOOR_UNVERIFIABLE. Jupiter v6 `route` / `shared_accounts_route`: args parsed from the front by
+ * `decodeJupiterRouteArgs` (allow-listed swap variants, no trailing bytes: Anchor ignores leftovers, so a fake tail
+ * appended after the real one is refused); minimum = floor(quoted_out * (10,000 - slippage_bps) / 10,000), the lowest
+ * any rounding can give; `route` accounts 1 authority, 2 source, 3 destination, 4 optional destination, 5 destination
+ * mint; `shared_accounts_route` 2 authority, 3 source, 7 source mint. Orca Whirlpool `swap` (`amount u64 |
+ * other_amount_threshold u64 | sqrt_price_limit u128 | amount_specified_is_input | a_to_b`) exact-in only: input
+ * account a_to_b ? 3 : 5, minimum = other_amount_threshold. Anything else has no decodable exact input.
+ */
+function decodeExactInSwap(ix, payer) {
+  const d = ix.data;
+  const k = ix.keys.map((x) => x.pubkey);
+  if (ix.programId === JUPITER_V6_PROGRAM_ID) {
+    let a;
+    try {
+      a = decodeJupiterRouteArgs(d);
+    } catch (err) {
+      unverifiable(`Jupiter swap args not decodable (${err?.reason ?? "malformed"})`);
+    }
+    if (a.platformFeeBps !== 0n || a.slippageBps > 10_000n) unverifiable("Jupiter swap carries a platform fee or invalid slippage");
+    const shared = a.entrypoint === "shared_accounts_route";
+    if (k.length < (shared ? 13 : 9) || k[shared ? 2 : 1] !== payer) unverifiable("Jupiter swap is not authorized by the payer");
+    const minOut = (a.quotedOutAmount * (10_000n - a.slippageBps)) / 10_000n;
+    return { entrypoint: a.entrypoint, source: k[shared ? 3 : 2], sourceMint: shared ? k[7] : null, keys: k, inAmount: a.inAmount, minOut };
+  }
+  if (ix.programId === ORCA_WHIRLPOOL_PROGRAM_ID && d.length === 42 && discOf(d).equals(ORCA_SWAP_DISC) && d[40] <= 1 && d[41] <= 1) {
+    if (d[40] !== 1) unverifiable("Whirlpool swap is exact-out (its input depends on on-chain state)");
+    if (k.length < 7 || k[1] !== payer) unverifiable("Whirlpool swap is not authorized by the payer");
+    return { entrypoint: "whirlpool_swap", aToB: d[41] === 1, source: k[d[41] === 1 ? 3 : 5], sourceMint: null, keys: k, inAmount: d.readBigUInt64LE(8), minOut: d.readBigUInt64LE(16) };
+  }
+  return unverifiable("not an exact-in swap encoding with a decodable input and minimum-out");
+}
+
+/**
+ * Exact on-chain minimum WSOL out of the final swap, whose output must land in the payer's WSOL account, or throws.
+ * Accepted: Jupiter v6 `route` (destination 3 = WSOL ATA, optional destination 4 = None or the WSOL ATA, mint 5 =
+ * WSOL) and Orca Whirlpool exact-in `swap` (output account a_to_b ? 5 : 3); see `decodeExactInSwap`.
+ */
+export function swapMinOutToWsol(ix, { payer }) {
+  const wsolAta = getAssociatedTokenAddress({ owner: payer, mint: WSOL_MINT });
+  const s = decodeExactInSwap(ix, payer);
+  const k = s.keys;
+  if (s.entrypoint === "route") {
+    if (k[3] !== wsolAta || (k[4] !== JUPITER_V6_PROGRAM_ID && k[4] !== wsolAta) || k[5] !== WSOL_MINT) {
+      unverifiable("final Jupiter route does not pay WSOL into the payer's WSOL account");
+    }
+  } else if (s.entrypoint === "whirlpool_swap") {
+    if (k[s.aToB ? 5 : 3] !== wsolAta) unverifiable("final Whirlpool swap does not pay the payer's WSOL account");
+  } else {
+    unverifiable(`the final swap must be Jupiter \`route\` or an Orca exact-in swap, not ${s.entrypoint}`);
+  }
+  return s.minOut;
+}
+
+/**
+ * Refuses (throws) unless (a) every swap / lending instruction inside the flash window is a decodable exact-in swap
+ * whose total input from the payer's WSOL account (or a WSOL source mint) is <= the flash borrow, so no leg can spend
+ * retained WSOL beyond what the floor assumes (an exact-out leg's input depends on on-chain state), and (b) the LAST
+ * one encodes an on-chain minimum WSOL out >= `requiredOutLamports` (exact integers), so a bundle that would lose
+ * reverts on chain. Returns `{ index, minOutLamports, requiredOutLamports, wsolInLamports }`.
  */
 export function assertFlashArbProfitFloor(instructions, { payer, requiredOutLamports }) {
   const required = exactBigInt(requiredOutLamports, "requiredOutLamports", { min: 1n });
   const items = instructions.map((ix, i) => classify(normalizeInstruction(ix, `instructions[${i}]`), i));
   const borrow = items.findIndex((c) => c.kind === "klend_borrow" || c.kind === "mfi_borrow");
   const repay = items.findIndex((c) => c.kind === "klend_repay" || c.kind === "mfi_repay");
-  if (borrow < 0 || repay <= borrow) throw new SolanaSignerError("PROFIT_FLOOR_UNVERIFIABLE", "no flash borrow / repay window");
-  const last = items.slice(borrow + 1, repay).filter((c) => c.kind === "swap" || c.kind === "lending_other").at(-1);
-  if (last?.kind !== "swap") throw new SolanaSignerError("PROFIT_FLOOR_UNVERIFIABLE", "the flash window does not end with a swap");
+  if (borrow < 0 || repay <= borrow) unverifiable("no flash borrow / repay window");
+  const legs = items.slice(borrow + 1, repay).filter((c) => c.kind === "swap" || c.kind === "lending_other");
+  const last = legs.at(-1);
+  if (last?.kind !== "swap") unverifiable("the flash window does not end with a swap");
+  const wsolAta = getAssociatedTokenAddress({ owner: payer, mint: WSOL_MINT });
+  let wsolIn = 0n;
+  for (const c of legs) {
+    if (c.kind !== "swap") unverifiable(`instruction #${c.index} in the flash window is not a decodable exact-in swap`);
+    const s = decodeExactInSwap(c.ix, payer);
+    if (s.source === wsolAta || s.sourceMint === WSOL_MINT) wsolIn += s.inAmount;
+  }
+  if (wsolIn > items[borrow].amount) unverifiable(`swaps in the flash window spend ${wsolIn} WSOL > the ${items[borrow].amount} borrowed`);
   const minOut = swapMinOutToWsol(last.ix, { payer });
   if (minOut < required) throw new SolanaSignerError("PROFIT_FLOOR_NOT_MET", `final swap minimum-out ${minOut} < required ${required}`);
-  return { index: last.index, minOutLamports: minOut, requiredOutLamports: required };
+  return { index: last.index, minOutLamports: minOut, requiredOutLamports: required, wsolInLamports: wsolIn };
 }
 
 // -----------------------------------------------------------------------------

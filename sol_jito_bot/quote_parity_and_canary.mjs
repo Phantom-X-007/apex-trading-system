@@ -121,22 +121,86 @@ function strictQuoteAmount(value, label) {
 }
 
 /**
- * Decodes the fixed-width tail shared by the `route` entrypoint:
- * `... | in_amount u64 | quoted_out_amount u64 | slippage_bps u16 | platform_fee_bps u8` (19 bytes),
- * preceded by `disc(8) | route_plan vec length u32`.
+ * Jupiter v6 `Swap` enum variants a route plan may carry here: Borsh u8 tag -> name and the per-byte maximum of its
+ * fixed payload (a bool or `Side` is <= 1; `None` is 0). Only the venues this bot routes (Raydium AMM / CLMM / CPMM,
+ * Orca Whirlpool, Phoenix, Meteora DLMM); `WhirlpoolSwapV2` only with `remaining_accounts_info: None`. Any other tag
+ * cannot be sized without guessing, so it refuses.
  */
-export function decodeJupiterRouteGuardFields(payload) {
+export const JUPITER_SWAP_VARIANTS = Object.freeze({
+  7: Object.freeze({ name: "Raydium", payloadMax: Object.freeze([]) }),
+  17: Object.freeze({ name: "Whirlpool", payloadMax: Object.freeze([1]) }),
+  26: Object.freeze({ name: "RaydiumClmm", payloadMax: Object.freeze([]) }),
+  28: Object.freeze({ name: "Phoenix", payloadMax: Object.freeze([1]) }),
+  38: Object.freeze({ name: "MeteoraDlmm", payloadMax: Object.freeze([]) }),
+  40: Object.freeze({ name: "RaydiumClmmV2", payloadMax: Object.freeze([]) }),
+  46: Object.freeze({ name: "RaydiumCP", payloadMax: Object.freeze([]) }),
+  47: Object.freeze({ name: "WhirlpoolSwapV2", payloadMax: Object.freeze([1, 0]) }),
+});
+export const MAX_JUPITER_ROUTE_STEPS = 16;
+
+/**
+ * Parses a Jupiter v6 `route` / `shared_accounts_route` payload FROM THE FRONT, in Anchor's order:
+ * `disc(8) | [id u8, shared only] | route_plan Vec<RoutePlanStep> (u32 len; each: swap tag + payload | percent u8 |
+ * input_index u8 | output_index u8) | in_amount u64 | quoted_out_amount u64 | slippage_bps u16 | platform_fee_bps u8`.
+ * The parse must end exactly at the payload's end: Anchor ignores trailing bytes, so a fake tail appended after the
+ * real one would otherwise be read here while the program reads the real one. Throws `JupiterGuardError`.
+ */
+export function decodeJupiterRouteArgs(payload) {
   if (!Buffer.isBuffer(payload) || payload.length < 8 + 4 + 19) {
     throw new JupiterGuardError("PAYLOAD_TOO_SHORT", "route payload shorter than its fixed layout");
   }
-  const tail = payload.length - 19;
-  return {
-    routePlanLength: payload.readUInt32LE(8),
-    inAmount: payload.readBigUInt64LE(tail),
-    quotedOutAmount: payload.readBigUInt64LE(tail + 8),
-    slippageBps: BigInt(payload.readUInt16LE(tail + 16)),
-    platformFeeBps: BigInt(payload[tail + 18]),
+  const entrypoint = DISCRIMINATOR_NAME_BY_HEX.get(payload.subarray(0, 8).toString("hex"));
+  if (entrypoint !== "route" && entrypoint !== "shared_accounts_route") {
+    throw new JupiterGuardError("ROUTE_ENTRYPOINT_UNSUPPORTED", String(entrypoint ?? "unknown"));
+  }
+  let off = 8;
+  const need = (n) => {
+    if (off + n > payload.length) throw new JupiterGuardError("PAYLOAD_TOO_SHORT", "route payload truncated");
   };
+  let id = null;
+  if (entrypoint === "shared_accounts_route") {
+    need(1);
+    id = payload[off];
+    off += 1;
+  }
+  need(4);
+  const routePlanLength = payload.readUInt32LE(off);
+  off += 4;
+  if (routePlanLength < 1 || routePlanLength > MAX_JUPITER_ROUTE_STEPS) {
+    throw new JupiterGuardError("ROUTE_PLAN_UNVERIFIABLE", `route plan has ${routePlanLength} steps`);
+  }
+  const routePlan = [];
+  for (let i = 0; i < routePlanLength; i += 1) {
+    need(1);
+    const variant = JUPITER_SWAP_VARIANTS[payload[off]];
+    if (!variant) throw new JupiterGuardError("ROUTE_VARIANT_UNSUPPORTED", `swap variant ${payload[off]} is not allow-listed`);
+    off += 1;
+    need(variant.payloadMax.length + 3);
+    variant.payloadMax.forEach((max, j) => {
+      if (payload[off + j] > max) throw new JupiterGuardError("ROUTE_PLAN_UNVERIFIABLE", `${variant.name} payload byte ${j} out of range`);
+    });
+    off += variant.payloadMax.length;
+    routePlan.push({ swap: variant.name, percent: payload[off], inputIndex: payload[off + 1], outputIndex: payload[off + 2] });
+    off += 3;
+  }
+  need(19);
+  const fields = {
+    entrypoint,
+    id,
+    routePlanLength,
+    routePlan,
+    inAmount: payload.readBigUInt64LE(off),
+    quotedOutAmount: payload.readBigUInt64LE(off + 8),
+    slippageBps: BigInt(payload.readUInt16LE(off + 16)),
+    platformFeeBps: BigInt(payload[off + 18]),
+  };
+  if (off + 19 !== payload.length) throw new JupiterGuardError("ROUTE_TRAILING_BYTES", `${payload.length - off - 19} bytes after the route args`);
+  return fields;
+}
+
+/** The `route` guard fields (`routePlanLength`, `inAmount`, `quotedOutAmount`, `slippageBps`, `platformFeeBps`). */
+export function decodeJupiterRouteGuardFields(payload) {
+  return decodeJupiterRouteArgs(payload);
 }
 
 /**
@@ -148,7 +212,8 @@ export function decodeJupiterRouteGuardFields(payload) {
  *  3. The selected pool (`routePlan[0].swapInfo.ammKey`) must be among the instruction accounts.
  *  4. The first 8 bytes must equal one of the four Anchor discriminators
  *     (`route`, `shared_accounts_route`, `route_v2`, `route_with_token_ledger`).
- *  5. For `global:route` the payload is verified BYTE-EXACT against the quote: route-plan length,
+ *  5. For `global:route` the payload is parsed from the front (`decodeJupiterRouteArgs`: allow-listed swap
+ *     variants, no trailing bytes) and verified BYTE-EXACT against the quote: route-plan length,
  *     `inAmount`, `outAmount`, `slippageBps` and `platformFeeBps === 0`. The other three entrypoints
  *     are accepted on discriminator alone (`payloadGuard: "DISCRIMINATOR_ONLY"`) because their
  *     payload layouts are not byte-asserted here.
