@@ -159,6 +159,7 @@ import {
   serializeSnapshot,
   writeLivePoolSnapshotAtomic,
 } from "./live_pool_snapshot_writer.mjs";
+import { createLiveTipFloorFeed, fixedTipFloorStatus, readLiveTipFloorFlag } from "./jito_tip_floor_feed.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 
@@ -387,7 +388,20 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
       // SOLJITO-6: optional absolute per-bundle tip ceiling (unset = share-of-profit tip only, never a flat low cap).
       maxTipLamports: parseOptionalBigIntEnv(env, "SOL_JITO_MAX_TIP_LAMPORTS", null, { min: 1_000n }),
     },
+    // W68: live Jito tip floor (background read; fixed floors above when off, missing, failed, malformed or stale).
+    liveTipFloor: {
+      enabled: readLiveTipFloorFlag(env),
+      maxAgeMs: parseOptionalPositiveIntEnv(env, "SOL_JITO_LIVE_TIP_FLOOR_MAX_AGE_MS", 60_000, 1_000),
+      refreshMs: parseOptionalPositiveIntEnv(env, "SOL_JITO_LIVE_TIP_FLOOR_REFRESH_MS", 10_000, 1_000),
+    },
   };
+}
+
+/** The background live tip-floor feed for a loop / once run (null in --sample or when SOL_JITO_LIVE_TIP_FLOOR is off). */
+export function buildRunnerTipFloorFeed(cfg, deps = {}, fetchImpl = globalThis.fetch) {
+  if (deps.tipFloorFeed !== undefined) return deps.tipFloorFeed;
+  if (cfg.useSample || !cfg.liveTipFloor?.enabled) return null;
+  return createLiveTipFloorFeed({ fetchImpl, maxAgeMs: cfg.liveTipFloor.maxAgeMs, refreshMs: cfg.liveTipFloor.refreshMs });
 }
 
 export const LIVE_CATALOG_GRAPH_BASES = Object.freeze([WSOL_MINT, USDC_MINT]);
@@ -1620,6 +1634,7 @@ export async function runScanOnce({
   speedStack = null,
   live = null,
   opportunityProducer = null,
+  tipFloorFeed = null,
   soakMetrics = SOL_JITO_SOAK_METRICS,
 } = {}) {
   const soakStartNs = process.hrtime.bigint();
@@ -1713,9 +1728,11 @@ export async function runScanOnce({
     }
   }
 
-  // 3. Build scan context
+  // 3. Build scan context. The live tip floor is a synchronous cache read (never awaited here); caps apply downstream.
+  const tipFloorRead = tipFloorFeed ? tipFloorFeed.resolve(cfg.jitoConfig) : null;
   const effectiveJitoConfig = {
     ...cfg.jitoConfig,
+    ...(tipFloorRead ? tipFloorRead.floors : {}),
     currentSlot: rpcHead?.slot ?? null,
     microLamportsPerCu:
       rpcHead && rpcHead.p75MicroLamportsPerCu > 0n
@@ -1919,6 +1936,7 @@ export async function runScanOnce({
       tipFloorP50Lamports: effectiveJitoConfig.tipFloorP50Lamports.toString(),
       tipFloorP75Lamports: effectiveJitoConfig.tipFloorP75Lamports.toString(),
       tipFloorP95Lamports: effectiveJitoConfig.tipFloorP95Lamports.toString(),
+      tipFloorSource: tipFloorRead ? tipFloorRead.status : fixedTipFloorStatus(),
       maxTipShareBp: effectiveJitoConfig.maxTipShareBp.toString(),
       minProfitLamports: effectiveJitoConfig.minProfitLamports.toString(),
       microLamportsPerCu: effectiveJitoConfig.microLamportsPerCu.toString(),
@@ -2200,6 +2218,7 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
       log(`[sol_jito_runner] native kernels unavailable (exact JS twins decide): ${errText(err, 160)}\n`);
     }
   }
+  const tipFloorFeed = buildRunnerTipFloorFeed(cfg, deps, fetchImpl);
   const scanArgs = {
     env: scannerEnv,
     config: cfg,
@@ -2210,6 +2229,7 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
     live: runtime,
     speedStack,
     opportunityProducer,
+    tipFloorFeed,
     obligations: deps.obligations ?? null,
     lstOpportunities: deps.lstOpportunities ?? null,
     triangularOpportunities: deps.triangularOpportunities ?? null,
@@ -2234,6 +2254,7 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
   }
 
   runtime.start();
+  if (tipFloorFeed) tipFloorFeed.start();
   const loop = createCoalescedLoop(
     async () => {
       await runScanOnce(argsForCycle());
@@ -2251,13 +2272,14 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
   const shutdown = () => {
     clearInterval(timer);
     if (speedStack) speedStack.stop();
+    if (tipFloorFeed) tipFloorFeed.stop();
     runtime.release();
     process.removeListener("exit", releaseOnExit);
     process.exitCode = 0;
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
-  return { ok: true, exitCode: 0, armed: true, loop, stop: shutdown, runtime, speedStack, opportunityProducer };
+  return { ok: true, exitCode: 0, armed: true, loop, stop: shutdown, runtime, speedStack, opportunityProducer, tipFloorFeed };
 }
 
 // -----------------------------------------------------------------------------
@@ -2379,6 +2401,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       return fatal(err, "speed stack");
     }
   }
+  const tipFloorFeed = buildRunnerTipFloorFeed(cfg, deps, deps.fetchImpl ?? globalThis.fetch);
   const scanArgs = {
     env,
     config: cfg,
@@ -2387,6 +2410,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     catalogFeeder: sharedFeeder,
     speedStack,
     opportunityProducer,
+    tipFloorFeed,
     ...(deps.nowFn ? { nowFn: deps.nowFn } : {}),
   };
 
@@ -2396,6 +2420,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     return { ok: true, exitCode: 0, status: res.status };
   }
 
+  if (tipFloorFeed) tipFloorFeed.start();
   const loop = createCoalescedLoop(
     async () => {
       await runScanOnce(scanArgs);
@@ -2415,11 +2440,12 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   const shutdown = () => {
     clearInterval(timer);
     if (speedStack) speedStack.stop();
+    if (tipFloorFeed) tipFloorFeed.stop();
     process.exitCode = 0;
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
-  return { ok: true, exitCode: 0, loop, stop: shutdown, speedStack };
+  return { ok: true, exitCode: 0, loop, stop: shutdown, speedStack, tipFloorFeed };
 }
 
 const isDirectRun =

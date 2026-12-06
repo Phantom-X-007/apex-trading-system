@@ -1,0 +1,178 @@
+/**
+ * Live Jito tip-floor feed for sol_jito_bot (W68, Lane B, read-only).
+ *
+ * Reads Jito's public landed-tip percentiles (P50 / P75 / P95, published in SOL) in the BACKGROUND on a timer and keeps the
+ * last good read with a monotonic-clock age. The tip calculation never awaits this feed: `resolve(fixedFloors)` is
+ * synchronous and returns the live floors only while fresh, else the fixed env floors with the reason. Parsing is strict:
+ * raw JSON number tokens (no float rounding), converted to integer lamports by ceiling, each in [1, 1 SOL], and
+ * P50 <= P75 <= P95. The floors only feed the calibrator: the 5 SOL cap, share-of-profit cap and profit floor are applied
+ * after them, unchanged. Fetch / parse logic follows meme_jito_bot/meme_rpc_jito.mjs (copied, not imported across bots).
+ */
+import { performance } from "node:perf_hooks";
+
+export const JITO_TIP_FLOOR_URL = "https://bundles.jito.wtf/api/v1/bundles/tip_floor";
+export const DEFAULT_LIVE_TIP_FLOOR_MAX_AGE_MS = 60_000;
+export const DEFAULT_LIVE_TIP_FLOOR_REFRESH_MS = 10_000;
+export const DEFAULT_LIVE_TIP_FLOOR_TIMEOUT_MS = 2_500;
+/** A published floor above 1 SOL is treated as malformed (it is never a floor anyone should anchor on). */
+export const MAX_SANE_LIVE_TIP_FLOOR_LAMPORTS = 1_000_000_000n;
+const MAX_BODY_CHARS = 65_536;
+const FIELDS = Object.freeze([
+  ["tipFloorP50Lamports", "landed_tips_50th_percentile"],
+  ["tipFloorP75Lamports", "landed_tips_75th_percentile"],
+  ["tipFloorP95Lamports", "landed_tips_95th_percentile"],
+]);
+const TOKEN_RE = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
+
+/** `SOL_JITO_LIVE_TIP_FLOOR`: unset / "" / "0" = off (fixed floors), "1" = on; anything else is a config error. */
+export function readLiveTipFloorFlag(env) {
+  const raw = env?.SOL_JITO_LIVE_TIP_FLOOR;
+  if (raw === undefined || String(raw).trim() === "" || String(raw).trim() === "0") return false;
+  if (String(raw).trim() === "1") return true;
+  throw new RangeError('SOL_JITO_LIVE_TIP_FLOOR must be "0" or "1"');
+}
+
+/** Decimal SOL literal -> integer lamports (ceiling). Refuses signs, NaN / Infinity, and anything that is not a plain number. */
+export function solLiteralToLamports(value) {
+  const parts = /^(\d{1,20})(?:\.(\d{1,30}))?(?:[eE]([+-]?\d{1,3}))?$/.exec(typeof value === "string" ? value : "");
+  if (!parts) throw new RangeError("tip floor is not a non-negative decimal SOL literal");
+  const fraction = parts[2] ?? "";
+  const power = 9 - fraction.length + Number(parts[3] ?? 0);
+  if (Math.abs(power) > 40) throw new RangeError("tip floor exponent out of range");
+  const digits = BigInt(parts[1] + fraction);
+  if (power >= 0) return digits * 10n ** BigInt(power);
+  const div = 10n ** BigInt(-power);
+  return (digits + div - 1n) / div;
+}
+
+/** Parses Jito's tip_floor body into exact lamport floors, or throws. Number tokens stay raw strings (no float rounding). */
+export function parseJitoTipFloorBody(body) {
+  if (typeof body !== "string" || body.length > MAX_BODY_CHARS) throw new RangeError("tip floor body missing or too large");
+  const data = JSON.parse(body.replace(TOKEN_RE, (t) => (t.startsWith('"') ? t : JSON.stringify(t))));
+  const row = Array.isArray(data) ? data[0] : null;
+  if (!row || typeof row !== "object" || Array.isArray(row)) throw new RangeError("tip floor body has no percentile row");
+  const out = {};
+  for (const [key, field] of FIELDS) {
+    const lamports = solLiteralToLamports(row[field]);
+    if (lamports < 1n || lamports > MAX_SANE_LIVE_TIP_FLOOR_LAMPORTS) throw new RangeError(`${field} out of range`);
+    out[key] = lamports;
+  }
+  if (out.tipFloorP50Lamports > out.tipFloorP75Lamports || out.tipFloorP75Lamports > out.tipFloorP95Lamports) {
+    throw new RangeError("tip floor percentiles are not monotonic");
+  }
+  return Object.freeze(out);
+}
+
+function readOnlyEndpoint(endpoint) {
+  let url;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    throw new RangeError("tip floor endpoint is invalid");
+  }
+  const local = url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  if ((url.protocol !== "https:" && !local) || url.username || url.password || url.hash) {
+    throw new RangeError("tip floor endpoint must be https without credentials or fragment");
+  }
+  return url.href;
+}
+
+function positiveInt(value, label) {
+  if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(`${label} must be a positive integer`);
+  return value;
+}
+
+/**
+ * Background tip-floor cache. `start()` refreshes now and every `refreshMs` (single-flight, never throws); `resolve()` is
+ * synchronous and never triggers I/O. Only a successful, valid read moves the age, so a failing feed ages out to fixed.
+ */
+export function createLiveTipFloorFeed({
+  enabled = true,
+  fetchImpl = globalThis.fetch,
+  endpoint = JITO_TIP_FLOOR_URL,
+  maxAgeMs = DEFAULT_LIVE_TIP_FLOOR_MAX_AGE_MS,
+  refreshMs = DEFAULT_LIVE_TIP_FLOOR_REFRESH_MS,
+  timeoutMs = DEFAULT_LIVE_TIP_FLOOR_TIMEOUT_MS,
+  monoNowMs = () => performance.now(),
+  setIntervalFn = setInterval,
+  clearIntervalFn = clearInterval,
+} = {}) {
+  const url = readOnlyEndpoint(endpoint);
+  positiveInt(maxAgeMs, "maxAgeMs");
+  positiveInt(refreshMs, "refreshMs");
+  positiveInt(timeoutMs, "timeoutMs");
+  let floors = null;
+  let fetchedAtMono = null;
+  let lastError = null;
+  let inFlight = null;
+  let timer = null;
+  const stats = { reads: 0, failures: 0 };
+
+  function refresh() {
+    if (!enabled) return Promise.resolve();
+    if (inFlight) return inFlight;
+    inFlight = (async () => {
+      let stage = "LIVE_READ_FAILED";
+      try {
+        const res = await fetchImpl(url, { method: "GET", redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
+        if (!res || res.ok !== true) throw new Error("tip floor HTTP failure");
+        const text = await res.text();
+        stage = "LIVE_READ_MALFORMED";
+        const parsed = parseJitoTipFloorBody(text);
+        floors = parsed;
+        fetchedAtMono = monoNowMs();
+        lastError = null;
+        stats.reads += 1;
+      } catch {
+        lastError = stage;
+        stats.failures += 1;
+      } finally {
+        inFlight = null;
+      }
+    })();
+    return inFlight;
+  }
+
+  /** Synchronous hot-path read: `{ floors, status }` where status.source is "live" or "fixed_fallback" (with reason). */
+  function resolve(fixed) {
+    const fixedFloors = {
+      tipFloorP50Lamports: fixed.tipFloorP50Lamports,
+      tipFloorP75Lamports: fixed.tipFloorP75Lamports,
+      tipFloorP95Lamports: fixed.tipFloorP95Lamports,
+    };
+    const base = { maxAgeMs, lastError, reads: stats.reads, failures: stats.failures };
+    if (!enabled) return { floors: fixedFloors, status: { source: "fixed_fallback", reason: "LIVE_TIP_FLOOR_DISABLED", ageMs: null, ...base } };
+    if (floors === null) {
+      return { floors: fixedFloors, status: { source: "fixed_fallback", reason: lastError ?? "NO_LIVE_READ_YET", ageMs: null, ...base } };
+    }
+    const age = monoNowMs() - fetchedAtMono;
+    const ageMs = Number.isFinite(age) ? Math.floor(age) : null;
+    if (!Number.isFinite(age) || age < 0 || age > maxAgeMs) {
+      return { floors: fixedFloors, status: { source: "fixed_fallback", reason: "LIVE_READ_STALE", ageMs, ...base } };
+    }
+    return { floors: { ...floors }, status: { source: "live", reason: "FRESH", ageMs, ...base } };
+  }
+
+  return {
+    get enabled() {
+      return enabled;
+    },
+    refresh,
+    resolve,
+    start() {
+      if (!enabled || timer !== null) return;
+      void refresh();
+      timer = setIntervalFn(() => void refresh(), refreshMs);
+      if (timer && typeof timer.unref === "function") timer.unref();
+    },
+    stop() {
+      if (timer !== null) clearIntervalFn(timer);
+      timer = null;
+    },
+  };
+}
+
+/** Fixed-floor status used when no feed is configured (sample mode, or SOL_JITO_LIVE_TIP_FLOOR unset / "0"). */
+export function fixedTipFloorStatus(reason = "LIVE_TIP_FLOOR_DISABLED") {
+  return { source: "fixed_fallback", reason, ageMs: null };
+}
