@@ -70,6 +70,8 @@ import {
   toStrictBigInt,
 } from "./sol_rpc_safety.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
+import { createPushHeadGate, createPushTriggerSet } from "../keepers_evm/push_trigger.mjs";
+import { createLoopbackBusTrigger } from "../keepers_evm/loopback_bus_trigger.mjs";
 import {
   DEFAULT_MAX_TIP_SHARE_BP,
   DEFAULT_MIN_PROFIT_LAMPORTS,
@@ -2267,8 +2269,17 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
 
   runtime.start();
   if (tipFloorFeed) tipFloorFeed.start();
+  const solPush = createSolPushTrigger({
+    busConfig: cfg.pushBus ?? null,
+    pollMs: cfg.pollMs,
+    onTrigger: () => void loop.trigger(),
+    log,
+    ...(deps.nowFn ? { now: deps.nowFn } : {}),
+    connectImpl: deps.busConnectImpl,
+  });
   const loop = createCoalescedLoop(
     async () => {
+      if (!(await solPush.beginCycle())) return;
       await runScanOnce(argsForCycle());
     },
     {
@@ -2279,10 +2290,11 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
   );
   await loop.trigger();
   const timer = setInterval(() => {
-    void loop.trigger();
+    if (solPush.pollTick()) void loop.trigger();
   }, cfg.pollMs);
   const shutdown = () => {
     clearInterval(timer);
+    solPush.close();
     if (speedStack) speedStack.stop();
     if (tipFloorFeed) tipFloorFeed.stop();
     runtime.release();
@@ -2292,6 +2304,74 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
   return { ok: true, exitCode: 0, armed: true, loop, stop: shutdown, runtime, speedStack, opportunityProducer, tipFloorFeed };
+}
+
+// -----------------------------------------------------------------------------
+// W68 push trigger: the relay's loopback event bus (account deltas + slot heartbeats)
+// -----------------------------------------------------------------------------
+
+/**
+ * `SOL_JITO_EVENT_BUS_PORT` (loopback TCP) or `SOL_JITO_EVENT_BUS_SOCKET` (unix socket) of
+ * deploy/solana_laserstream_relay.mjs `--event-bus-port / --event-bus-socket`. Set => push is the default trigger.
+ * Both set, or a port outside 1-65535, is refused. Empty => null (poll only, unchanged).
+ */
+export function solPushBusConfig(env = process.env) {
+  const portRaw = String(env.SOL_JITO_EVENT_BUS_PORT ?? "").trim();
+  const socketRaw = String(env.SOL_JITO_EVENT_BUS_SOCKET ?? "").trim();
+  if (portRaw && socketRaw) throw new RangeError("set only one of SOL_JITO_EVENT_BUS_PORT / SOL_JITO_EVENT_BUS_SOCKET");
+  if (socketRaw) return { socketPath: path.resolve(socketRaw) };
+  if (!portRaw) return null;
+  const port = /^\d{1,5}$/.test(portRaw) ? Number(portRaw) : NaN;
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65_535) throw new RangeError("SOL_JITO_EVENT_BUS_PORT must be 1-65535");
+  return { port, host: "127.0.0.1" };
+}
+
+/**
+ * Push trigger over the relay bus. A changed account delta (`sol_delta`) starts a cycle; slot heartbeats only prove the
+ * stream live. The bus sequence is contiguous per relay session: a jump (dropped frames) forces one cycle, whose
+ * single-slot RPC snapshot IS the catch-up read; a reconnect resets the sequence and forces the same. No event for
+ * 2 s => the poll timer runs cycles again and keeper_status.json reports soakMetrics.pushTrigger.healthy=false.
+ * Every candidate still passes the snapshot slot-freshness and SOL_JITO_OPPORTUNITY_MAX_AGE_MS gates.
+ */
+export function createSolPushTrigger({ busConfig = null, pollMs = null, onTrigger = () => {}, log = () => {}, now = Date.now, connectImpl = undefined } = {}) {
+  const gate = busConfig ? createPushHeadGate({ label: "relay_event_bus", unit: "bus_seq", expectedIntervalMs: 400, staleAfterMs: 2_000, now }) : null;
+  const set = createPushTriggerSet({ gates: [gate], coversAllChains: true, pollMs, now });
+  SOL_JITO_SOAK_METRICS.attachPushTrigger(() => set.health());
+  let pollDue = true; // the first cycle always runs
+  const bus = gate
+    ? createLoopbackBusTrigger({
+        ...busConfig,
+        topics: ["sol_delta", "heartbeat"],
+        ...(connectImpl ? { connectImpl } : {}),
+        onConnect: () => gate.resetSequence(),
+        onEvent: ({ seq, topic, payload }) => {
+          const trigger = topic === "sol_delta" && payload?.contentChanged !== false;
+          if (gate.offer({ seq, topic }, { trigger })) {
+            set.notePush();
+            onTrigger();
+          }
+        },
+        onError: ({ error }) => log(`[sol_jito_runner] event bus: ${error}\n`),
+      })
+    : null;
+  return {
+    set,
+    gate,
+    /** Cycle start: consumes the pending bus event; false => a push wake with nothing admissible (skip the cycle). */
+    async beginCycle() {
+      const head = gate ? await gate.take() : null;
+      const polled = pollDue;
+      pollDue = false;
+      return polled || Boolean(head);
+    },
+    /** Poll-timer tick: true => run a polled cycle now (no bus, or the bus is stale). */
+    pollTick() {
+      if (!set.onPollTick()) return false;
+      pollDue = true;
+      return true;
+    },
+    close: () => bus?.close(),
+  };
 }
 
 // -----------------------------------------------------------------------------
@@ -2323,6 +2403,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
         useSample: false,
         liveCatalog: Boolean(cli.liveCatalog),
       });
+      cfg.pushBus = solPushBusConfig(env); // W68: a configured relay bus is the default trigger (bad value exits here)
       return await runArmedMain({ cli, cfg, env, scannerEnv, deps });
     }
     if (cli.emitShadowTelemetryDir) {
@@ -2339,6 +2420,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       useSample: cli.useSample,
       liveCatalog: Boolean(cli.liveCatalog),
     });
+    cfg.pushBus = cfg.useSample ? null : solPushBusConfig(env); // W68: a configured relay bus is the default trigger
   } catch (err) {
     const code = err instanceof LiveArmViolationError ? 2 : 1;
     process.stderr.write(`[sol_jito_runner] FATAL: ${errText(err, 240)}\n`);
@@ -2433,8 +2515,17 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   }
 
   if (tipFloorFeed) tipFloorFeed.start();
+  const solPush = createSolPushTrigger({
+    busConfig: cfg.pushBus ?? null,
+    pollMs: cfg.pollMs,
+    onTrigger: () => void loop.trigger(),
+    log: (s) => process.stderr.write(s),
+    ...(deps.nowFn ? { now: deps.nowFn } : {}),
+    connectImpl: deps.busConnectImpl,
+  });
   const loop = createCoalescedLoop(
     async () => {
+      if (!(await solPush.beginCycle())) return;
       await runScanOnce(scanArgs);
     },
     {
@@ -2446,11 +2537,12 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
 
   await loop.trigger();
   const timer = setInterval(() => {
-    void loop.trigger();
+    if (solPush.pollTick()) void loop.trigger();
   }, cfg.pollMs);
 
   const shutdown = () => {
     clearInterval(timer);
+    solPush.close();
     if (speedStack) speedStack.stop();
     if (tipFloorFeed) tipFloorFeed.stop();
     process.exitCode = 0;

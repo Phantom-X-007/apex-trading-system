@@ -21,6 +21,8 @@
  *                                    class that looks like it could carry a secret is counted as "Redacted"
  *   scanLatencyMs                    {p50, p95, max, samples, window}: nearest-rank over the last `window` cycles
  *   metricsFaultsTotal               faults inside this module (counted, never raised)
+ *   pushTrigger                      OPTIONAL (W68): the runner's push-trigger health (`apex.push_trigger.v1`, see
+ *                                    keepers_evm/push_trigger.mjs) when the runner attached one; absent otherwise
  * No floats are used for money: profit totals are BigInt, serialised as decimal strings.
  *
  * Schema compatibility: the `soakMetrics` block shape is unchanged since #534, so it stays `apex.soak_metrics.v1`
@@ -139,6 +141,14 @@ export class SoakMetrics {
     this.metricsFaultsTotal = 0;
     this.cached = null;
     this.cachedAtMs = null;
+    this.pushTriggerFn = null;
+  }
+
+  /** W68: embed the runner's push-trigger health (`fn()` -> JSON-safe block) in every snapshot. Never throws. */
+  attachPushTrigger(fn) {
+    this.pushTriggerFn = typeof fn === "function" ? fn : null;
+    this.cached = null;
+    this.cachedAtMs = null;
   }
 
   #now() {
@@ -227,7 +237,14 @@ export class SoakMetrics {
   snapshot({ force = false } = {}) {
     const now = this.#now();
     if (!force && this.cached && this.cachedAtMs !== null && now - this.cachedAtMs < this.snapshotMinMs && now >= this.cachedAtMs) {
-      return this.cached;
+      if (!this.pushTriggerFn) return this.cached;
+      // W68: the counters may be cached, the push-trigger health never is (a stale stream must show at once).
+      try {
+        return Object.freeze({ ...this.cached, pushTrigger: this.pushTriggerFn(now) });
+      } catch {
+        this.metricsFaultsTotal = addSafe(this.metricsFaultsTotal, 1);
+        return this.cached;
+      }
     }
     try {
       const sorted = [...this.latency].sort((a, b) => a - b);
@@ -256,6 +273,14 @@ export class SoakMetrics {
         },
         metricsFaultsTotal: this.metricsFaultsTotal,
       };
+      if (this.pushTriggerFn) {
+        try {
+          block.pushTrigger = this.pushTriggerFn(now);
+        } catch {
+          this.metricsFaultsTotal = addSafe(this.metricsFaultsTotal, 1);
+          block.metricsFaultsTotal = this.metricsFaultsTotal;
+        }
+      }
       this.cached = Object.freeze(block);
       this.cachedAtMs = now;
       return this.cached;

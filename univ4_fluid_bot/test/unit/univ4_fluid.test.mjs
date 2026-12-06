@@ -1493,6 +1493,18 @@ describe("PR #8: UniV4 Multicall3 hydration, Hooks.sol flags, Rust N-API quote h
         assert.equal(sockets.length, 1);
         assert.deepEqual(JSON.parse(sockets[0].sent[0]).params, ["newHeads"]);
 
+        // W68: a head older than the 15 s head bound never starts (or pins) a cycle.
+        const runsStale = handle.loop.stats().runs;
+        sockets[0].emit("message", {
+          data: JSON.stringify({
+            jsonrpc: "2.0",
+            method: "eth_subscription",
+            params: { subscription: "0x1", result: { number: "0x17d7844", timestamp: "0x69279680", baseFeePerGas: "0x2faf080" } },
+          }),
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(handle.loop.stats().runs, runsStale, "a stale WS head must not trigger a scan");
+
         const runsBefore = handle.loop.stats().runs;
         sockets[0].emit("message", {
           data: JSON.stringify({
@@ -1500,7 +1512,7 @@ describe("PR #8: UniV4 Multicall3 hydration, Hooks.sol flags, Rust N-API quote h
             method: "eth_subscription",
             params: {
               subscription: "0x1",
-              result: { number: "0x17d7845", timestamp: "0x69279680", baseFeePerGas: "0x2faf080" },
+              result: { number: "0x17d7845", timestamp: "0x6b08c7ff", baseFeePerGas: "0x2faf080" },
             },
           }),
         });

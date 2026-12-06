@@ -124,6 +124,7 @@ import {
   validateBuilderEndpoint,
 } from "./backrun_multihop_auction_engine.mjs";
 import { FLASH_KIND, bindV3Call, buildStepsFromTemplate, isWrappedNativeToken, ownDispatch } from "./executor_v3_encoder.mjs";
+import { createEvmPushSet, evmHeadToGateHead, takeAdmittedHeads } from "./push_trigger.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -308,6 +309,7 @@ export function createWsNewHeadsTrigger({
   label = "evm",
   onHead = () => {},
   onError = () => {},
+  onClose = () => {}, // W68: { endpoint, openSockets } on every socket close (0 open => the stream is down)
   WebSocketImpl = globalThis.WebSocket,
   reconnectDelayMs = 2_000,
   maxReconnectDelayMs = 30_000,
@@ -389,11 +391,12 @@ export function createWsNewHeadsTrigger({
       const blockNumber = BigInt(res.number);
       const timestampS = typeof res.timestamp === "string" && HEX_QTY_RE.test(res.timestamp) ? BigInt(res.timestamp) : null;
       const baseFeePerGas = typeof res.baseFeePerGas === "string" && HEX_QTY_RE.test(res.baseFeePerGas) ? BigInt(res.baseFeePerGas) : null;
+      const hash = typeof res.hash === "string" && /^0x[0-9a-fA-F]{64}$/.test(res.hash) ? res.hash.toLowerCase() : null;
       headsReceived++;
       if (highestBlock === null || blockNumber > highestBlock) {
         highestBlock = blockNumber;
         triggersEmitted++;
-        onHead({ label, endpoint: ep.redacted, blockNumber, timestampS, baseFeePerGas });
+        onHead({ label, endpoint: ep.redacted, blockNumber, timestampS, baseFeePerGas, hash });
       }
     };
 
@@ -404,6 +407,9 @@ export function createWsNewHeadsTrigger({
 
     const handleClose = () => {
       if (sockets.get(idx) === ws) sockets.delete(idx);
+      if (!closed) {
+        try { onClose({ endpoint: ep.redacted, openSockets: sockets.size }); } catch { /* observer never breaks reconnects */ }
+      }
       if (!closed) schedule(idx, ep);
     };
 
@@ -621,7 +627,9 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
   const statusPath = path.join(stateDir, "keeper_status.json");
   const eventsPath = path.join(stateDir, "events.jsonl");
 
-  const pollMsRaw = overrides.pollMs ?? (env.KEEPER_POLL_MS ? Number(env.KEEPER_POLL_MS) : 3000);
+  // W68: 1,000 ms is the FALLBACK poll (no WS configured, or the newHeads stream went stale); a healthy push stream
+  // suppresses it. Base blocks are 2 s, so a 3 s poll missed heads outright (cost: ~3x the polled RPC reads).
+  const pollMsRaw = overrides.pollMs ?? (env.KEEPER_POLL_MS ? Number(env.KEEPER_POLL_MS) : 1000);
   if (!Number.isFinite(pollMsRaw) || pollMsRaw < 250 || pollMsRaw > 3_600_000) {
     throw new RangeError(`invalid pollMs: ${pollMsRaw} (must be in [250, 3600000])`);
   }
@@ -3215,10 +3223,29 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     }
   }
 
+  // W68 push-by-default: a configured newHeads stream triggers cycles; the poll timer runs a cycle only while some
+  // scanned chain has no healthy stream (none configured, stale, or a failed gap catch-up). See push_trigger.mjs.
+  const push = createEvmPushSet({
+    chains: [
+      { label: "ethereum", wsUrls: config.ethWsUrls, rpcUrls: config.ethRpcUrls },
+      { label: "base", wsUrls: config.baseWsUrls, rpcUrls: config.baseRpcUrls },
+    ],
+    pollMs: config.pollMs,
+    now: deps.now ?? Date.now,
+    fetchImpl: deps.pushFetchImpl ?? globalThis.fetch,
+    ...(deps.pushCatchUpFactory ? { catchUpFactory: deps.pushCatchUpFactory } : {}),
+  });
+  KEEPER_SOAK_METRICS.attachPushTrigger(() => push.set.health());
+  let pollDue = true; // the first cycle always runs
+
   let cycles = 0;
   let onCycleDone = null;
   const loop = createCoalescedLoop(
     async () => {
+      const admitted = await takeAdmittedHeads(push.gates);
+      const polled = pollDue;
+      pollDue = false;
+      if (!polled && Object.keys(admitted).length === 0) return; // push wake with nothing admissible: no cycle
       cycles += 1;
       const out = await runKeeperCycle({
         config,
@@ -3250,8 +3277,14 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       label,
       WebSocketImpl: deps.WebSocketImpl ?? globalThis.WebSocket,
       env: scanEnv,
-      onHead: () => {
-        void loop.trigger();
+      onHead: (h) => {
+        if (push.gates[label]?.offer(evmHeadToGateHead(h))) {
+          push.set.notePush();
+          void loop.trigger();
+        }
+      },
+      onClose: ({ openSockets }) => {
+        if (openSockets === 0) push.gates[label]?.markDown();
       },
       onError: (e) => {
         stderr.write(`${redactUrl(`[keeper_runner] ws(${e.label}) ${e.endpoint}: ${e.error}`)}\n`);
@@ -3287,6 +3320,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     };
     onCycleDone = checkMax;
     const timer = setInterval(() => {
+      if (!push.set.onPollTick()) return;
+      pollDue = true;
       void loop.trigger();
     }, config.pollMs);
 

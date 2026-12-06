@@ -92,6 +92,7 @@ import {
   toStrictBigInt,
 } from "../deploy/multichain_route_cache_engine.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
+import { createEvmPushSet, takeAdmittedHeads } from "../keepers_evm/push_trigger.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const UNIV4_SOAK_METRICS = new SoakMetrics();
@@ -1014,6 +1015,7 @@ export function createWsNewHeadsTrigger({
   urls = [],
   onHead = () => {},
   onError = () => {},
+  onClose = () => {}, // W68: { endpoint, openSockets } on every socket close (0 open => the stream is down)
   WebSocketImpl = globalThis.WebSocket,
   reconnectDelayMs = 1_500,
   maxReconnectDelayMs = 30_000,
@@ -1101,7 +1103,8 @@ export function createWsNewHeadsTrigger({
       if (highestBlock === null || number > highestBlock) {
         highestBlock = number;
         triggersEmitted++;
-        onHead({ endpoint: ep.redacted, number, timestampS, baseFeePerGas });
+        const hash = typeof h.hash === "string" && /^0x[0-9a-fA-F]{64}$/.test(h.hash) ? h.hash.toLowerCase() : null;
+        onHead({ endpoint: ep.redacted, number, timestampS, baseFeePerGas, hash });
       }
     };
 
@@ -1112,6 +1115,9 @@ export function createWsNewHeadsTrigger({
 
     const handleClose = () => {
       if (sockets.get(idx) === ws) sockets.delete(idx);
+      if (!closed) {
+        try { onClose({ endpoint: ep.redacted, openSockets: sockets.size }); } catch { /* observer never breaks reconnects */ }
+      }
       if (!closed) schedule(idx, ep);
     };
 
@@ -3303,11 +3309,34 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     }
   }
 
-  let pendingWsHead = null;
+  // W68 push-by-default: the newHeads stream on the scan chain triggers (and pins) cycles; the poll timer runs a cycle
+  // only while the stream is missing / stale / awaiting a gap catch-up, or discovery scans another chain. The fallback
+  // poll stays 3,000 ms here: Ethereum's 12 s blocks and a pinned discovery cycle make 1 s polling ~3x the RPC for
+  // ~1 s mean detection; UNIV4_FLUID_WS_URLS is the lever. See push_trigger.mjs.
+  const discoveryChainId = cfg.discovery && !cfg.useSample ? Number(cfg.discovery.chainId ?? 1) : null;
+  const push = createEvmPushSet({
+    chains: cfg.useSample
+      ? []
+      : [
+          { label: "scan", chain: Number(cfg.scanChainId), wsUrls: cfg.wsUrls, rpcUrls: cfg.rpcUrls, scanned: true },
+          ...(discoveryChainId !== null && discoveryChainId !== Number(cfg.scanChainId)
+            ? [{ label: "discovery", chain: discoveryChainId, wsUrls: [], scanned: true }]
+            : []),
+        ],
+    pollMs: cfg.pollMs,
+    now: deps.now ?? Date.now,
+    fetchImpl: deps.pushFetchImpl ?? globalThis.fetch,
+    ...(deps.pushCatchUpFactory ? { catchUpFactory: deps.pushCatchUpFactory } : {}),
+  });
+  UNIV4_SOAK_METRICS.attachPushTrigger(() => push.set.health());
+  let pollDue = true; // the first cycle always runs
   const loop = createCoalescedLoop(
     async () => {
-      const wsHead = pendingWsHead;
-      pendingWsHead = null;
+      const admitted = await takeAdmittedHeads(push.gates);
+      const polled = pollDue;
+      pollDue = false;
+      const wsHead = admitted.scan ?? null;
+      if (!polled && !wsHead) return; // push wake with nothing admissible: no cycle
       await runScanOnce({
         env: scanEnv,
         config: cfg,
@@ -3333,8 +3362,13 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       WebSocketImpl: deps.WebSocketImpl ?? globalThis.WebSocket,
       env: scanEnv,
       onHead: (h) => {
-        pendingWsHead = h;
+        const ts = h.timestampS !== null && h.timestampS !== undefined ? h.timestampS * 1000n : null;
+        if (!push.gates.scan?.offer({ ...h, seq: h.number, timestampMs: ts, hash: h.hash ?? null })) return;
+        push.set.notePush();
         void loop.trigger();
+      },
+      onClose: ({ openSockets }) => {
+        if (openSockets === 0) push.gates.scan?.markDown();
       },
       onError: ({ endpoint, error }) => {
         process.stderr.write(`[univ4_fluid_runner] ws newHeads warning (${endpoint}): ${error}\n`);
@@ -3344,6 +3378,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
 
   await loop.trigger();
   const timer = setInterval(() => {
+    if (!push.set.onPollTick()) return;
+    pollDue = true;
     void loop.trigger();
   }, cfg.pollMs);
 

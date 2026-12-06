@@ -60,6 +60,7 @@ import {
 } from "../keepers_evm/evm_live_signer.mjs";
 import { usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
+import { createEvmPushSet, evmHeadToGateHead, takeAdmittedHeads } from "../keepers_evm/push_trigger.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const DEPEG_SOAK_METRICS = new SoakMetrics();
@@ -91,7 +92,9 @@ import {
 } from "../deploy/multichain_route_cache_engine.mjs";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
-export const DEFAULT_POLL_MS = 3_000;
+// W68: the FALLBACK poll (no WS for a scanned chain, or its newHeads stream went stale); a healthy push stream on every
+// scanned chain suppresses it. Base / Arbitrum / HyperEVM heads are 0.25-2 s, so 3 s missed heads (cost: ~3x RPC reads).
+export const DEFAULT_POLL_MS = 1_000;
 const REALERT_EVERY_CYCLES = 20;
 const WS_LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const HEX_QTY_RE = /^0x(0|[1-9a-fA-F][0-9a-fA-F]{0,31})$/;
@@ -128,6 +131,7 @@ export function createWsNewHeadsTrigger({
   label = "stable-depeg",
   onHead = () => {},
   onError = () => {},
+  onClose = () => {}, // W68: { endpoint, openSockets } on every socket close (0 open => the stream is down)
   WebSocketImpl = globalThis.WebSocket,
   reconnectDelayMs = 2_000,
   maxReconnectDelayMs = 30_000,
@@ -208,11 +212,12 @@ export function createWsNewHeadsTrigger({
       if (!res || typeof res.number !== "string" || !HEX_QTY_RE.test(res.number)) return;
       const blockNumber = BigInt(res.number);
       const timestampS = typeof res.timestamp === "string" && HEX_QTY_RE.test(res.timestamp) ? BigInt(res.timestamp) : null;
+      const hash = typeof res.hash === "string" && /^0x[0-9a-fA-F]{64}$/.test(res.hash) ? res.hash.toLowerCase() : null;
       headsReceived++;
       if (highestBlock === null || blockNumber > highestBlock) {
         highestBlock = blockNumber;
         triggersEmitted++;
-        onHead({ label, endpoint: ep.redacted, blockNumber, timestampS });
+        onHead({ label, endpoint: ep.redacted, blockNumber, timestampS, hash });
       }
     };
 
@@ -223,6 +228,9 @@ export function createWsNewHeadsTrigger({
 
     const handleClose = () => {
       if (sockets.get(idx) === ws) sockets.delete(idx);
+      if (!closed) {
+        try { onClose({ endpoint: ep.redacted, openSockets: sockets.size }); } catch { /* observer never breaks reconnects */ }
+      }
       if (!closed) schedule(idx, ep);
     };
 
@@ -1672,8 +1680,31 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     let last = null;
     let failed = false;
 
+    // W68 push-by-default: a configured newHeads stream triggers cycles; the poll timer runs a cycle only while some
+    // scanned chain has no healthy stream (none configured, stale, or a failed gap catch-up). See push_trigger.mjs.
+    const push = createEvmPushSet({
+      chains: args.offlineSample
+        ? []
+        : Object.keys(SUPPORTED_CHAINS).map((name) => ({
+            label: name,
+            wsUrls: cfg.chainWsUrls?.[name] ?? [],
+            rpcUrls: cfg.chainRpcUrls?.[name] ?? [],
+            scanned: rpcByChain.has(name) || (cfg.chainRpcUrls?.[name] ?? []).length > 0,
+          })),
+      pollMs: args.pollMs,
+      now,
+      fetchImpl: deps.pushFetchImpl ?? deps.fetchImpl ?? globalThis.fetch,
+      ...(deps.pushCatchUpFactory ? { catchUpFactory: deps.pushCatchUpFactory } : {}),
+    });
+    DEPEG_SOAK_METRICS.attachPushTrigger(() => push.set.health());
+    let pollDue = true; // the first cycle always runs
+
     const runner = createCoalescedRunner(
       async () => {
+        const admitted = await takeAdmittedHeads(push.gates);
+        const polled = pollDue;
+        pollDue = false;
+        if (!polled && Object.keys(admitted).length === 0) return; // push wake with nothing admissible: no cycle
         cycle++;
         last = await runCycle({
           cfg,
@@ -1734,9 +1765,14 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
             label: chainName,
             WebSocketImpl: WsCtor,
             env: scanEnv,
-            onHead: () => {
+            onHead: (h) => {
+              if (!push.gates[chainName]?.offer(evmHeadToGateHead(h))) return;
+              push.set.notePush();
               runner.trigger();
               triggerWake();
+            },
+            onClose: ({ openSockets }) => {
+              if (openSockets === 0) push.gates[chainName]?.markDown();
             },
             onError: (e) => say(`ws(${e.label}) ${e.endpoint}: ${e.error}`),
           }),
@@ -1749,11 +1785,11 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       return new Promise((resolve) => {
         const t = setTimeout(() => {
           if (wakeWait === done) wakeWait = null;
-          resolve();
+          resolve("timeout");
         }, ms);
         const done = () => {
           clearTimeout(t);
-          resolve();
+          resolve("wake");
         };
         wakeWait = done;
       });
@@ -1764,7 +1800,8 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         await runner.trigger();
         if (deps.maxCycles && cycle >= deps.maxCycles) break;
         if (stop) break;
-        await waitPollOrWs(args.pollMs);
+        const woke = await waitPollOrWs(args.pollMs);
+        if (woke !== "wake" && push.set.onPollTick()) pollDue = true;
       }
       return 0;
     } finally {

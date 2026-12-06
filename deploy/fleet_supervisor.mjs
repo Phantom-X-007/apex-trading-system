@@ -899,16 +899,20 @@ function botSpec(o) {
   });
 }
 
+// W68 push-by-default: every EVM sleeve is triggered by its newHeads / reference stream whenever one is configured;
+// --poll-ms is only the FALLBACK cadence (no stream, or a stale one). 1000 ms for the sleeves that scan <= 2 s-block
+// chains (Base / Arbitrum / HyperEVM) or follow Pyth; univ4_fluid_bot keeps 3000 ms (Ethereum 12 s blocks, pinned
+// discovery cycle: ~3x RPC for ~1 s). See keepers_evm/push_trigger.mjs.
 export const FLEET = Object.freeze([
   botSpec({ id: "mev_bot", label: "HyperEVM MEV keeper (sealed kit)", entry: "mev_bot/hyperevm_ws_keeper.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "APEX_MEV_LIVE_ARMED", gasAsset: "HYPE" }),
   botSpec({ id: "sui_mev_bot", label: "Sui PTB keeper", entry: "sui_mev_bot/sui_keeper.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "SUI_MEV_LIVE_ARMED", gasAsset: "SUI" }),
-  botSpec({ id: "keepers_evm", label: "EVM protocol keepers (PegKeeper, Sky, Avantis)", entry: "keepers_evm/keeper_runner.mjs", runArgs: ["--poll-ms", "3000"], liveArmedKey: "KEEPER_LIVE_ARMED", gasAsset: "ETH" }),
-  botSpec({ id: "evm_hidden_edges_bot", label: "EVM hidden edges (Firepit, Morpho PreLiq, Euler EVC)", entry: "evm_hidden_edges_bot/hidden_edges_runner.mjs", runArgs: ["--poll-ms", "3000"], liveArmedKey: "HIDDEN_EDGES_LIVE_ARMED", gasAsset: "ETH" }),
+  botSpec({ id: "keepers_evm", label: "EVM protocol keepers (PegKeeper, Sky, Avantis)", entry: "keepers_evm/keeper_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "KEEPER_LIVE_ARMED", gasAsset: "ETH" }),
+  botSpec({ id: "evm_hidden_edges_bot", label: "EVM hidden edges (Firepit, Morpho PreLiq, Euler EVC)", entry: "evm_hidden_edges_bot/hidden_edges_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "HIDDEN_EDGES_LIVE_ARMED", gasAsset: "ETH" }),
   botSpec({ id: "univ4_fluid_bot", label: "Uniswap v4 / Fluid / OEV bot", entry: "univ4_fluid_bot/univ4_fluid_runner.mjs", runArgs: ["--poll-ms", "3000"], liveArmedKey: "UNIV4_FLUID_LIVE_ARMED", gasAsset: "ETH" }),
-  botSpec({ id: "oracle_rebase_bot", label: "Oracle-lag, rebase and Pendle bot", entry: "oracle_rebase_bot/oracle_rebase_runner.mjs", runArgs: ["--poll-ms", "3000"], liveArmedKey: "ORACLE_REBASE_LIVE_ARMED", gasAsset: "ETH" }),
+  botSpec({ id: "oracle_rebase_bot", label: "Oracle-lag, rebase and Pendle bot", entry: "oracle_rebase_bot/oracle_rebase_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "ORACLE_REBASE_LIVE_ARMED", gasAsset: "ETH" }),
   botSpec({ id: "pga_gas_optimizer", label: "PGA gas-auction calibrator", entry: "pga_gas_optimizer/pga_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "PGA_LIVE_ARMED", statusFile: "fee_advisory.json", gasAsset: "HYPE" }),
   botSpec({ id: "sol_jito_bot", label: "Solana Jito flash-liq and LST scanner", entry: "sol_jito_bot/sol_jito_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "SOL_JITO_LIVE_ARMED", hostProfile: "solana", gasAsset: "SOL" }),
-  botSpec({ id: "stablecoin_depeg_bot", label: "Stablecoin depeg, StableSwap-NG and PSM scanner", entry: "stablecoin_depeg_bot/depeg_runner.mjs", runArgs: ["--poll-ms", "3000"], liveArmedKey: "STABLE_DEPEG_LIVE_ARMED", gasAsset: "ETH" }),
+  botSpec({ id: "stablecoin_depeg_bot", label: "Stablecoin depeg, StableSwap-NG and PSM scanner", entry: "stablecoin_depeg_bot/depeg_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "STABLE_DEPEG_LIVE_ARMED", gasAsset: "ETH" }),
   botSpec({ id: "hypercore_evm_arb", label: "HyperEVM <-> HyperCore precompile and cross-pool lag arb radar", entry: "hypercore_evm_arb/hypercore_arb_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "HYPERCORE_ARB_LIVE_ARMED", gasAsset: "HYPE" }),
   botSpec({ id: "meme_jito_bot", label: "Solana meme-launch Jito shadow bot (shadow only)", entry: "meme_jito_bot/meme_jito_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "MEME_JITO_LIVE_ARMED", hostProfile: "solana", statusFile: null, gasStatusFile: "keeper_status.json", gasAsset: "SOL", inventoryDrainOnHalt: true, reduceOnlyRestart: true, reduceOnlyEnv: { MEME_JITO_ENTRIES_OFF: "1" } }),
 ]);

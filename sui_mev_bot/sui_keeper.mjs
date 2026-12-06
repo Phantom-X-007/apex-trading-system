@@ -65,6 +65,7 @@ import {
   toStrictBigInt,
 } from '../deploy/multichain_route_cache_engine.mjs';
 import { SoakMetrics, elapsedMs, errorClass } from '../keepers_evm/soak_metrics.mjs';
+import { createPushHeadGate, createPushTriggerSet } from '../keepers_evm/push_trigger.mjs';
 import {
   LIVE_BROADCAST_CAPABLE as SUI_GAS_POOL_LIVE_BROADCAST_CAPABLE,
   SCHEMA as GAS_POOL_SCHEMA,
@@ -2783,9 +2784,36 @@ export function createSuiKeeper({
     return inFlight;
   }
 
-  async function startStream({ onReport = null } = {}) {
+  async function startStream({ onReport = null, gate = null } = {}) {
     if (typeof rpc.onCheckpoint === 'function' && !unsubscribeStream) {
-      unsubscribeStream = rpc.onCheckpoint(() => {
+      // W68: with a push gate, each checkpoint is offered (duplicates, regressions, heads older than maxAgeMs dropped)
+      // and ticks are coalesced latest-wins: a checkpoint landing mid-tick queues exactly one follow-up tick instead of
+      // being lost behind the in-flight one. Without a gate the original one-tick-per-checkpoint path is unchanged.
+      let streamRun = null;
+      let streamQueued = false;
+      const report = (rep) => {
+        if (typeof onReport !== 'function' || !rep) return;
+        try { onReport(rep); } catch { /* isolate callback errors */ }
+      };
+      const kick = () => {
+        if (streamRun) {
+          streamQueued = true;
+          return;
+        }
+        streamRun = (async () => {
+          do {
+            streamQueued = false;
+            try {
+              if (await gate.take()) report(await tick());
+            } catch { /* tick() records its own failures */ }
+          } while (streamQueued);
+        })().finally(() => { streamRun = null; });
+      };
+      unsubscribeStream = rpc.onCheckpoint((header) => {
+        if (gate) {
+          if (gate.offer({ seq: header?.seq, timestampMs: header?.timestampNum ?? null })) kick();
+          return;
+        }
         const run = tick();
         if (typeof onReport === 'function') {
           run.then((rep) => {
@@ -2820,6 +2848,8 @@ export function createSuiKeeper({
     startStream,
     stopStream,
     close,
+    /** W68: embed the stream's push-trigger health in keeper_status.json (soakMetrics.pushTrigger). */
+    attachPushTrigger: (fn) => soakMetrics.attachPushTrigger?.(fn),
     get gasPool() { return activeGasPool; },
     gasPriceCache,
     gasTelemetry,
@@ -3365,7 +3395,19 @@ const CLI_USAGE = 'Usage: node sui_keeper.mjs [--once] [--sample] [--poll-ms <ms
 
 const ONCE_SUCCESS_REASONS = new Set(['SCAN_COMPLETE', 'NO_CANDIDATES', 'HALT', 'SUBMISSION_CONFIRMED']);
 
-async function runKeeperLoop({ keeper, once, streamMode, pollMs, stdout }) {
+/**
+ * W68: `--stream` is the default whenever a stream endpoint is configured (APEX_SUI_GRPC_URL) unless SUI_MEV_STREAM=0;
+ * SUI_MEV_STREAM=1 forces it on. Any other SUI_MEV_STREAM value is refused.
+ */
+export function suiStreamDefault(env = process.env) {
+  const raw = env.SUI_MEV_STREAM === undefined ? '' : String(env.SUI_MEV_STREAM).trim();
+  if (raw === '1') return true;
+  if (raw === '0') return false;
+  if (raw !== '') throw error('SUI_MEV_STREAM must be 0, 1 or unset');
+  return Boolean(String(env.APEX_SUI_GRPC_URL ?? '').trim());
+}
+
+async function runKeeperLoop({ keeper, once, streamMode, pollMs, stdout, maxHeadAgeMs = 5_000, now = Date.now }) {
   if (once) {
     const report = await keeper.tick();
     stdout(`${redactUrl(stringify(report))}\n`);
@@ -3378,14 +3420,20 @@ async function runKeeperLoop({ keeper, once, streamMode, pollMs, stdout }) {
   process.once('SIGTERM', onStop);
   try {
     if (streamMode) {
-      await keeper.startStream({
-        onReport: (report) => stdout(`${redactUrl(stringify(report))}\n`),
-      });
+      // W68 push gate: checkpoints (~250 ms) drive ticks; a sequence jump is counted and the tick itself re-reads a fresh
+      // pinned checkpoint (getFreshHead) before any candidate; no admissible checkpoint within 1 s => the pollMs loop
+      // below runs ticks (poll fallback) and keeper_status.json reports soakMetrics.pushTrigger.healthy=false.
+      const gate = createPushHeadGate({ label: 'sui_checkpoints', unit: 'checkpoint', expectedIntervalMs: 250, maxHeadAgeMs, now });
+      const push = createPushTriggerSet({ gates: [gate], coversAllChains: true, pollMs, now });
+      keeper.attachPushTrigger?.(() => push.health());
+      const write = (report) => stdout(`${redactUrl(stringify(report))}\n`);
+      await keeper.startStream({ onReport: write, gate });
       while (!stopping) {
         await new Promise((done) => {
           const timer = setTimeout(done, pollMs);
           timer.unref?.();
         });
+        if (!stopping && push.onPollTick()) write(await keeper.tick());
       }
       await keeper.stopStream();
       return 0;
@@ -3413,8 +3461,10 @@ async function runArmedCli({ once, streamMode, pollMs, effectiveEnv, deps, stdou
   let lock = null;
   let signer = null;
   let keeper = null;
+  let streamMaxHeadAgeMs = 5_000;
   try {
     const config = deps.config ?? loadSuiConfig(effectiveEnv);
+    if (config.maxAgeMs) streamMaxHeadAgeMs = config.maxAgeMs;
     if (!config.liveArmed) throw new SuiLiveArmViolationError('Sui live arming refused: configuration is not armed');
     const keypair = deps.keypair ?? loadSuiKeypairFromEnv(effectiveEnv);
     if (keypair.address !== config.operator) {
@@ -3476,7 +3526,7 @@ async function runArmedCli({ once, streamMode, pollMs, effectiveEnv, deps, stdou
   };
   process.once('exit', releaseAll);
   try {
-    return await runKeeperLoop({ keeper, once, streamMode, pollMs, stdout });
+    return await runKeeperLoop({ keeper, once, streamMode, pollMs, stdout, maxHeadAgeMs: streamMaxHeadAgeMs, now: deps.now ?? Date.now });
   } finally {
     releaseAll();
     process.removeListener('exit', releaseAll);
@@ -3572,6 +3622,8 @@ export async function runCli(args = process.argv.slice(2), deps = {}) {
       stderr('--sample cannot be combined with --stream\n');
       return DISARMED_EXIT_CODE;
     }
+    // W68: a configured stream endpoint makes checkpoint-driven stream mode the default (SUI_MEV_STREAM=0 opts out).
+    if (!streamMode && !once && !sampleMode) streamMode = suiStreamDefault(env);
     if (pollMs < 50 || pollMs > 2_147_483_647) {
       stderr('Polling interval must be in [50, 2147483647] ms\n');
       return DISARMED_EXIT_CODE;
@@ -3600,7 +3652,7 @@ export async function runCli(args = process.argv.slice(2), deps = {}) {
     ...(deps.now ? { now: deps.now } : {}),
   });
 
-  return runKeeperLoop({ keeper, once, streamMode, pollMs, stdout });
+  return runKeeperLoop({ keeper, once, streamMode, pollMs, stdout, maxHeadAgeMs: config.maxAgeMs, now: deps.now ?? Date.now });
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
