@@ -812,6 +812,10 @@ export function makeEvmRpc(
     if (!out || typeof out !== "object" || Array.isArray(out)) {
       throw transportError(`RPC malformed response envelope (${redacted})`, { network: false });
     }
+    // A reply answers this request only when it carries this request's id (an error may carry a null id).
+    if (out.id !== reqId && !(out.error && out.id == null)) {
+      throw transportError(`RPC response id mismatch (${redacted})`, { network: false });
+    }
     if (out.error) {
       const e = new Error(redactUrl(out.error.message || "JSON-RPC error"));
       e.code = out.error.code;
@@ -828,8 +832,14 @@ export function makeEvmRpc(
   return attachEvmHelpers({ call, redacted });
 }
 
-/** URL list -> { active, lastPrimaryProbeAt, probing }: which endpoint answered last, kept for the process lifetime. */
+/**
+ * URL list -> { active, lastPrimaryProbeAt, probing, epoch }: which endpoint answered last, kept for the process
+ * lifetime. `epoch` counts routing changes: a request only moves `active` when no change happened since it started.
+ */
 const FAILOVER_HEALTH = new Map();
+
+/** JSON-RPC methods that are never sent to an endpoint before its own chain id has been checked. */
+const RPC_WRITE_METHOD_RE = /^eth_send/;
 
 /** Forget every remembered failover state (tests; an operator who swapped an endpoint restarts the process anyway). */
 export function resetFailoverHealth() {
@@ -845,6 +855,15 @@ export function resetFailoverHealth() {
  * retry policy. Which endpoint is healthy is remembered in `health` (shared by every client built over the same URL
  * list: keeper_runner builds a fresh client each cycle), and a demoted primary is re-probed off the hot path with one
  * `eth_chainId` every `primaryRetryMs`, never by routing a live read to it.
+ *
+ * Chain binding. Once the expected chain is known (`expectedChainId` here, or the first `verifyChainId(n)` call), an
+ * endpoint serves a request only after ITS OWN `eth_chainId` returned that chain (asked once per endpoint per client,
+ * and again by every `verifyChainId`). An endpoint on another chain is skipped like a dead one and never promoted;
+ * when no endpoint on the expected chain answers, the call fails with CHAIN_ID_MISMATCH, never with another chain's
+ * data. Scanners issue `verifyChainId` first and their other reads in the same turn, so those reads are bound too.
+ *
+ * Routing epoch. A request records `state.epoch` when it starts and may only move `active` while the epoch is still
+ * the same, so a slow answer to a request issued before a promotion (or a demotion) cannot undo it.
  */
 export function makeFailoverEvmRpc(
   urls,
@@ -854,6 +873,7 @@ export function makeFailoverEvmRpc(
     primaryRetryMs = 60_000,
     clientFactory = makeEvmRpc,
     health = FAILOVER_HEALTH,
+    expectedChainId = null,
     ...opts
   } = {},
 ) {
@@ -866,28 +886,83 @@ export function makeFailoverEvmRpc(
   // one attempt per endpoint for the first pass (a single endpoint keeps its own retry policy)
   const fast = multi ? list.map((u) => clientFactory(u, { ...opts, retries: 0 })) : clients;
   const key = list.join("\n");
-  const state = health.get(key) ?? { active: 0, lastPrimaryProbeAt: 0, probing: false };
+  const state = health.get(key) ?? { active: 0, lastPrimaryProbeAt: 0, probing: false, epoch: 0 };
+  state.epoch ??= 0;
   health.set(key, state);
 
   const order = () => clients.map((_, i) => (state.active + i) % clients.length);
+  const redactedOf = (idx) => clients[idx].redacted ?? redactUrl(list[idx]);
 
-  /** Off the hot path: one eth_chainId to the demoted primary; an answer promotes it for the NEXT call. */
+  // Chain binding (see the doc comment): the chain this client must read, and what each endpoint itself reported.
+  let expected = expectedChainId == null ? null : BigInt(expectedChainId);
+  const chains = new Map(); // endpoint index -> { chain: bigint | undefined, promise }
+  const servedUnbound = new Set(); // endpoints that answered this client before it knew its chain
+
+  /** Ask endpoint `idx` for its chain id now (replaces what this client knew about it); a failed read is forgotten. */
+  function readChain(pool, idx) {
+    const entry = { chain: undefined, promise: null };
+    entry.promise = pool[idx].call("eth_chainId", []).then((raw) => {
+      entry.chain = hexToBigInt(raw, { maxBits: 64 });
+      return entry.chain;
+    });
+    entry.promise.catch(() => {
+      if (chains.get(idx) === entry) chains.delete(idx);
+    });
+    chains.set(idx, entry);
+    return entry;
+  }
+
+  function assertChain(idx, chain, want) {
+    if (chain === want) return;
+    const err = new Error(`CHAIN_ID_MISMATCH: expected ${want}, got ${chain} from ${redactedOf(idx)}`);
+    err.chainMismatch = true;
+    throw err;
+  }
+
+  /** One request to endpoint `idx`; with a known chain its answer is used only if that endpoint is on that chain. */
+  async function attempt(pool, idx, method, params, want) {
+    if (want === null) return pool[idx].call(method, params);
+    const entry = chains.get(idx) ?? readChain(pool, idx);
+    if (entry.chain !== undefined) {
+      assertChain(idx, entry.chain, want);
+      return pool[idx].call(method, params);
+    }
+    // The check is still in flight: a read leaves with it (same round trip) and is discarded unless the check passes.
+    const data = RPC_WRITE_METHOD_RE.test(method) ? null : pool[idx].call(method, params);
+    data?.catch(() => {});
+    assertChain(idx, await entry.promise, want);
+    return data ?? pool[idx].call(method, params);
+  }
+
+  /**
+   * Off the hot path: ask the demoted primary for its chain id; it is promoted for the NEXT call only when it answers
+   * with the chain this client reads (the expected chain, else the chain the serving endpoint reports right now).
+   */
   function probePrimary() {
     if (state.active === 0 || state.probing || now() - state.lastPrimaryProbeAt < primaryRetryMs) return;
     state.lastPrimaryProbeAt = now();
     state.probing = true;
+    const epoch = state.epoch;
+    const want = expected;
+    const serving = state.active;
+    const chainOf = (idx) => fast[idx].call("eth_chainId", []).then((raw) => hexToBigInt(raw, { maxBits: 64 }));
     Promise.resolve()
-      .then(() => fast[0].call("eth_chainId", []))
-      .then(() => settle(0, null), () => {})
+      .then(() => Promise.all([chainOf(0), want ?? chainOf(serving)]))
+      .then(([primaryChain, reference]) => {
+        if (primaryChain === reference) settle(0, null, epoch);
+      })
+      .catch(() => {})
       .finally(() => {
         state.probing = false;
       });
   }
 
-  function settle(idx, err) {
-    if (idx === state.active) return;
+  function settle(idx, err, epoch) {
+    // `epoch` is the routing epoch the request started in: an answer from before a later switch changes nothing
+    if (idx === state.active || epoch !== state.epoch) return;
     const prev = state.active;
     state.active = idx;
+    state.epoch += 1;
     if (idx !== 0) state.lastPrimaryProbeAt = now();
     try {
       onSwitch({
@@ -900,36 +975,76 @@ export function makeFailoverEvmRpc(
     }
   }
 
-  async function call(method, params = []) {
+  /**
+   * Run `run(pool, idx)` on the endpoints in order; a transport failure or a wrong chain moves on to the next one.
+   * `unbound` marks a request made before the chain is known: the endpoint that answers it is remembered, so a later
+   * `verifyChainId` can refuse a client that already returned another chain's data.
+   */
+  async function route(run, unbound = false) {
     probePrimary();
+    const epoch = state.epoch;
     let lastErr = null;
+    let mismatch = null;
     // pass 1: one attempt per endpoint, healthy one first; pass 2 (all failed): the full per-endpoint retry policy
     for (const pool of multi && (opts.retries ?? 3) > 0 ? [fast, clients] : [fast]) {
       for (const idx of order()) {
         try {
-          const res = await pool[idx].call(method, params);
-          settle(idx, lastErr);
+          const res = await run(pool, idx);
+          if (unbound) servedUnbound.add(idx);
+          settle(idx, lastErr, epoch);
           return res;
         } catch (err) {
-          if (!err?.transport) {
-            settle(idx, lastErr);
+          if (err?.chainMismatch) {
+            mismatch ??= err;
+          } else if (!err?.transport) {
+            if (unbound) servedUnbound.add(idx);
+            settle(idx, lastErr, epoch);
             throw err;
           }
           lastErr = err;
         }
       }
     }
-    throw lastErr;
+    // no endpoint on the expected chain answered: the chain verdict outranks any transport error
+    throw mismatch ?? lastErr;
   }
 
-  return attachEvmHelpers({
+  function call(method, params = []) {
+    const want = expected;
+    return route((pool, idx) => attempt(pool, idx, method, params, want), want === null);
+  }
+
+  const rpc = attachEvmHelpers({
     call,
-    redactedUrls: clients.map((c, i) => c.redacted ?? redactUrl(list[i])),
+    redactedUrls: clients.map((_, i) => redactedOf(i)),
     get redacted() {
-      return clients[state.active].redacted ?? redactUrl(list[state.active]);
+      return redactedOf(state.active);
     },
     activeIndex: () => state.active,
   });
+
+  /**
+   * Binds this client to `expectedChainId` (synchronously, so reads issued in the same turn are bound too) and resolves
+   * once an endpoint has freshly reported that chain. Rejects with CHAIN_ID_MISMATCH when none on that chain answers,
+   * and also when an endpoint that answered this client BEFORE it was bound is not on that chain (what it returned
+   * then may already be part of this cycle's decision); such an endpoint that cannot be asked fails the call too.
+   */
+  rpc.verifyChainId = async (expectedChainId) => {
+    const want = BigInt(expectedChainId);
+    expected = want; // no await above: reads issued right after this call are already bound
+    const chain = await route(async (pool, idx) => {
+      const reported = await readChain(pool, idx).promise;
+      assertChain(idx, reported, want);
+      return reported;
+    });
+    for (const idx of [...servedUnbound]) {
+      const entry = chains.get(idx) ?? readChain(fast, idx);
+      assertChain(idx, entry.chain ?? (await entry.promise), want);
+      servedUnbound.delete(idx);
+    }
+    return chain;
+  };
+  return rpc;
 }
 
 // -----------------------------------------------------------------------------

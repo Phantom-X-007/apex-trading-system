@@ -74,9 +74,16 @@ npm run watch:keepers
   `deploy/` beside it (the repo layout, as `deploy/Dockerfile` does). `../rust/apex-napi` is optional: without it the exact
   JS twins decide (`APEX_NAPI_DISABLE=1` forces them).
 - **RPC failover:** list at least two URLs in `KEEPER_ETH_RPC_URLS` / `KEEPER_BASE_RPC_URLS`. A dead endpoint costs one
-  attempt, the healthy one is remembered across cycles, and the first URL is re-probed in the background every 60 s.
-- **Scan round trips (sequential RPC waits per scan):** PegKeeper 1 idle / 2 with ready pools, Avantis 1 / 2, Sky 1 to 7
-  depending on what is configured (benchmark fixture with vaults, auctions and a Spotter: 5 idle, 6 ready).
+  failed round trip (a scan's chain check and head read leave together, so two requests), the healthy one is remembered
+  across cycles, and the first URL is re-probed in the background every 60 s. Every URL in a list must be on that
+  chain: an endpoint serves a scan only after its own `eth_chainId` matched, one that reports another chain is skipped
+  and never promoted (the switch event's reason starts with `CHAIN_ID_MISMATCH`), and when no endpoint on the expected
+  chain answers the scan fails with `CHAIN_ID_MISMATCH`.
+- **One block per scan:** PegKeeper and Sky read all state and run all simulations at the head block the scan reports
+  (explicit block number, never `latest`). An endpoint that does not have that block yet answers with an error and the
+  pool / vault / scan is skipped for that cycle. Avantis (dry-run only) reads its head first and simulates at `latest`.
+- **Scan round trips (sequential RPC waits per scan):** PegKeeper 2 idle / 3 with ready pools, Avantis 1 / 2, Sky 1 to 8
+  depending on what is configured (benchmark fixture with vaults, auctions and a Spotter: 6 idle, 7 ready).
 - **Settings read by the code but not listed in `env.example`:** `KEEPER_SKY_ILKS` (comma-separated ilks whose
   `Dog.ilks(ilk).clip` is checked by discovery), `KEEPER_SKY_MAX_DISCOVERED_AUCTIONS` (default 64, max 256),
   `KEEPER_GAS_BUFFER_BPS` (default 12000), `KEEPER_DROP_AFTER_MS` (default 120000),

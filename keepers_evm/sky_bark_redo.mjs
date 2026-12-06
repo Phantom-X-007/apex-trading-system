@@ -609,18 +609,16 @@ export async function scanSkyBarkRedo({
   if (ethPx <= 0n) throw new RangeError("scanSkyBarkRedo requires ethPriceUsdWad > 0");
   const kprAddr = normalizeAddress(keeperAddress, "keeperAddress");
 
-  // The chain-id check and the head block leave now and are awaited together with a phase's first multicall (one round
-  // trip instead of three). Nothing is returned unless the chain check passed.
-  let block;
-  let baseFeeWei;
-  const headP = allInOrder([skipChainIdCheck ? null : rpc.verifyChainId(expectedChainId), rpc.eth_getBlockByNumber("latest", false)])
-    .then(async ([, b]) => {
-      block = b;
-      baseFeeWei = b.baseFeePerGas ?? (await rpc.eth_gasPrice());
-    });
-  headP.catch(() => {}); // awaited below; a config throw before that await must not leave it unhandled
-  const withHead = async (p) => (await allInOrder([headP, p]))[1];
-  const mcOpts = multicallAddress ? { multicallAddress } : {};
+  // Round trip 1: the chain-id check and the head block leave together and are awaited in order, so a wrong chain is
+  // CHAIN_ID_MISMATCH whatever else is wrong (a malformed block, a bad address below). The head block read here is
+  // THE block of this scan: every multicall and simulation below is pinned to its number, never to `latest`.
+  const [, block] = await allInOrder([
+    skipChainIdCheck ? null : rpc.verifyChainId(expectedChainId),
+    rpc.eth_getBlockByNumber("latest", false),
+  ]);
+  const baseFeeWei = block.baseFeePerGas ?? (await rpc.eth_gasPrice());
+  const scanBlock = block.number;
+  const mcOpts = { ...(multicallAddress ? { multicallAddress } : {}), blockTag: scanBlock };
   const opportunities = [];
 
   // ----- Phase 1: Dog.bark() vault scans -----
@@ -666,7 +664,7 @@ export async function scanSkyBarkRedo({
       });
     }
 
-    const res1 = await withHead(rpc.multicall3(calls1, mcOpts));
+    const res1 = await rpc.multicall3(calls1, mcOpts);
     if (!res1[0]?.success || !res1[1]?.success) {
       for (const v of normVaults) {
         opportunities.push({
@@ -843,7 +841,7 @@ export async function scanSkyBarkRedo({
         let simGasRaw;
         let simAuctionId = null;
         try {
-          const sim = await simulateCallAndGas(rpc, tx); // eth_call + eth_estimateGas in one round trip
+          const sim = await simulateCallAndGas(rpc, tx, scanBlock); // eth_call + eth_estimateGas in one round trip
           const barkOut = poke ? (decodeAggregate3(sim.ret)[1]?.returnData ?? "0x") : sim.ret;
           if (barkOut !== "0x") simAuctionId = decodeUint256At(barkOut, 0).toString();
           simGasRaw = sim.gas;
@@ -898,7 +896,7 @@ export async function scanSkyBarkRedo({
       );
     }
 
-    const rRedo = await withHead(rpc.multicall3(redoCalls, mcOpts));
+    const rRedo = await rpc.multicall3(redoCalls, mcOpts);
     const clipParams = new Map();
     const PER_CLIPPER = 6;
     for (let i = 0; i < uniqueClippers.length; i++) {
@@ -1025,7 +1023,7 @@ export async function scanSkyBarkRedo({
       const tx = { from: kprAddr, to: a.clipper, data: callData };
       let simGasRaw;
       try {
-        simGasRaw = (await simulateCallAndGas(rpc, tx)).gas; // eth_call + eth_estimateGas in one round trip
+        simGasRaw = (await simulateCallAndGas(rpc, tx, scanBlock)).gas; // eth_call + eth_estimateGas in one round trip
       } catch (err) {
         const rev = err?.data ? decodeRevertReason(err.data) : errText(err, 120);
         return { ...pre, action: "SKIP", executable: false, skipReason: `SIMULATION_FAILED: ${rev}`, tx: { to: a.clipper, data: callData } };
@@ -1070,7 +1068,6 @@ export async function scanSkyBarkRedo({
     })));
   }
 
-  await headP;
   return {
     keeper: "sky_bark_redo",
     chainId: expectedChainId.toString(),

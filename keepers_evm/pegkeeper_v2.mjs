@@ -215,7 +215,18 @@ export async function scanPegKeepersV2({
   if (ethPx <= 0n) throw new RangeError("scanPegKeepersV2 requires ethPriceUsdWad > 0");
   const fromAddr = normalizeAddress(keeperAddress, "keeperAddress");
 
-  // Validate pool configs upfront (before any I/O) and assemble a single Multicall3 batch (4 reads per pool).
+  // Round trip 1: the chain-id check and the head block leave together and are awaited in order, so a wrong chain is
+  // CHAIN_ID_MISMATCH whatever else is wrong (a malformed block, a bad pool config below). The head block read here
+  // is THE block of this scan: every state read and simulation below is pinned to its number, never to `latest`.
+  const [, block] = await allInOrder([
+    skipChainIdCheck ? null : rpc.verifyChainId(expectedChainId),
+    rpc.eth_getBlockByNumber("latest", false),
+  ]);
+  const baseFeeWei = block.baseFeePerGas ?? (await rpc.eth_gasPrice());
+  const clockS = typeof nowS === "function" ? nowS() : Number(nowS);
+  const scanBlock = block.number;
+
+  // Validate pool configs and assemble a single Multicall3 batch (4 reads per pool).
   const validatedPools = (Array.isArray(pools) ? pools : []).map((p, idx) => {
     const address = normalizeAddress(p.address, `pools[${idx}].address`);
     const profitSelector = p.estimateCallerProfitSelector || PEG_KEEPER_SELECTORS.estimateCallerProfit;
@@ -243,15 +254,10 @@ export async function scanPegKeepersV2({
     );
   }
 
-  // One round trip instead of three: the chain-id check, the head block and the state multicall are independent
-  // reads. Nothing is returned unless all of them succeed, so a wrong-chain endpoint still fails the whole scan.
-  const [, block, mcRes] = await allInOrder([
-    skipChainIdCheck ? null : rpc.verifyChainId(expectedChainId),
-    rpc.eth_getBlockByNumber("latest", false),
-    mcCalls.length > 0 ? rpc.multicall3(mcCalls, multicallAddress ? { multicallAddress } : {}) : [],
-  ]);
-  const baseFeeWei = block.baseFeePerGas ?? (await rpc.eth_gasPrice());
-  const clockS = typeof nowS === "function" ? nowS() : Number(nowS);
+  // Round trip 2: all pool state at the scan block.
+  const mcRes = mcCalls.length > 0
+    ? await rpc.multicall3(mcCalls, { ...(multicallAddress ? { multicallAddress } : {}), blockTag: scanBlock })
+    : [];
 
   // Candidates simulate concurrently (bounded); results keep the configured pool order.
   const opportunities = await mapLimit(validatedPools, SCAN_SIM_CONCURRENCY, async (pool, i) => {
@@ -273,13 +279,27 @@ export async function scanPegKeepersV2({
       };
     }
 
+    // An unreadable last_change is not "never changed": without it the action-delay cooldown cannot be checked.
+    if (!rLast?.success || rLast.returnData === "0x") {
+      return {
+        keeper: "curve_pegkeeper_v2",
+        poolId: pool.id,
+        poolAddress: pool.address,
+        action: "SKIP",
+        executable: false,
+        skipReason: "LAST_CHANGE_UNREADABLE",
+        zeroCollateralRequired: true,
+        zeroFlashLoanRequired: true,
+      };
+    }
+
     let estProfitRaw;
-    let lastChangeS = 0n;
+    let lastChangeS;
     let actionDelayS = pool.fallbackActionDelayS;
     let debtRaw = null;
     try {
       estProfitRaw = decodeUint256At(rProfit.returnData, 0);
-      if (rLast?.success && rLast.returnData !== "0x") lastChangeS = decodeUint256At(rLast.returnData, 0);
+      lastChangeS = decodeUint256At(rLast.returnData, 0);
       if (rDelay?.success && rDelay.returnData !== "0x") actionDelayS = decodeUint256At(rDelay.returnData, 0);
       if (rDebt?.success && rDebt.returnData !== "0x") debtRaw = decodeUint256At(rDebt.returnData, 0);
     } catch (err) {
@@ -318,14 +338,14 @@ export async function scanPegKeepersV2({
 
     if (!preEval.executable) return preEval;
 
-    // Dry-run simulate update() via eth_call + eth_estimateGas (one round trip)
+    // Dry-run simulate update() via eth_call + eth_estimateGas (one round trip), on the scan block's state
     const callData = encodePegKeeperUpdate(pool.beneficiary);
     const tx = { from: fromAddr, to: pool.address, data: callData };
 
     let simProfitRaw;
     let simGasRaw;
     try {
-      const sim = await simulateCallAndGas(rpc, tx);
+      const sim = await simulateCallAndGas(rpc, tx, scanBlock);
       simProfitRaw = sim.ret === "0x" ? estProfitRaw : decodeUint256At(sim.ret, 0);
       simGasRaw = sim.gas;
     } catch (err) {
