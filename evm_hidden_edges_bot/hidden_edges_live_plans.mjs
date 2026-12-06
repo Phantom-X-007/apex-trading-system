@@ -39,13 +39,14 @@ const CHECK_LIQUIDATION_SIG = "checkLiquidation(address,address,address)";
 export const PRELIQUIDATE_TYPES = ["address", "uint256", "uint256", "bytes"];
 
 /**
- * The only chains this bot forwards a plan on when armed: no data fee is billed outside execution gas there (Ethereum
- * and its testnets, HyperEVM, Avalanche C-Chain). The shared signer judges a plan on its execution gas only, so on any
- * other chain (every rollup, every unknown id) the L1 data fee would be missing from its profit gate, its cost cap and
- * its revert accounting. Rollup execution unlocks only with the signer-level fee (PR #742). No env var, route or plan
- * field adds a chain: the array is frozen and the check takes the chain the scan ran on.
+ * The only chains this bot forwards a plan on when armed: no data fee is billed outside execution gas there (Ethereum,
+ * Sepolia, HyperEVM, Avalanche C-Chain), and the shared signer (keepers_evm/evm_live_signer.mjs, l1FeeModelOf) has a
+ * verified fee source for each of them ("L1"). The signer refuses any chain missing from its own table, so a chain
+ * listed here that it cannot sign on would only fail later (Holesky 17000 and Hoodi 560048 were removed for that). On
+ * any other chain (every rollup, every unknown id) this bot stays scan-only. No env var, route or plan field adds a
+ * chain: the array is frozen and the check takes the chain the scan ran on.
  */
-export const ARMED_EXECUTION_CHAIN_IDS = Object.freeze([1, 999, 43114, 11155111, 17000, 560048]);
+export const ARMED_EXECUTION_CHAIN_IDS = Object.freeze([1, 999, 43114, 11155111]);
 export const SCAN_ONLY_REASON = "L2_L1_DATA_FEE_UNACCOUNTED";
 const strictInt = (v, min, max) => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max;
 
@@ -237,6 +238,49 @@ export function buildEulerUnwindItems(items, ctx) {
   return out;
 }
 
+/**
+ * Bounded, deterministic cool-down of Euler plans whose whole-batch simulation reverted in the signer
+ * (outcome SIMULATION_FAILED). A reverting plan keeps its top rank every cycle (the scanner still sees the same
+ * opportunity), so without this it would take a signer slot every cycle and starve the healthy plans ranked below it.
+ * After its n-th consecutive revert a plan sits out min(2^n, maxCycles) cycles before it is read again; a broadcast
+ * clears it. At most `maxEntries` plans are remembered: when full, the entry that cools down first is dropped (ties by
+ * id), so memory is bounded and the order never depends on time or insertion.
+ */
+export const SIM_REVERT_COOLDOWN_MAX_CYCLES = 64;
+export const SIM_REVERT_COOLDOWN_MAX_ENTRIES = 1_024;
+export function createSimRevertCooldown({ maxCycles = SIM_REVERT_COOLDOWN_MAX_CYCLES, maxEntries = SIM_REVERT_COOLDOWN_MAX_ENTRIES } = {}) {
+  const entries = new Map(); // id -> { strikes, until }
+  return {
+    /** null when the plan may be read this cycle, else the reason it sits out. */
+    reasonFor(id, cycle) {
+      const e = entries.get(id);
+      return e && cycle < e.until ? `the batch simulation reverted ${e.strikes} time(s) in a row; next read at cycle ${e.until}` : null;
+    },
+    /** Record one cycle's signer results (only euler_evc plans count). */
+    record(results, cycle) {
+      for (const r of Array.isArray(results) ? results : []) {
+        if (!r || r.source !== "euler_evc" || typeof r.id !== "string") continue;
+        if (r.outcome === "BROADCAST") {
+          entries.delete(r.id);
+          continue;
+        }
+        if (r.outcome !== "SIMULATION_FAILED") continue;
+        const strikes = Math.min((entries.get(r.id)?.strikes ?? 0) + 1, 30);
+        entries.delete(r.id);
+        if (entries.size >= maxEntries) {
+          let drop = null;
+          for (const [k, v] of entries) if (drop === null || v.until < drop[1].until || (v.until === drop[1].until && k < drop[0])) drop = [k, v];
+          entries.delete(drop[0]);
+        }
+        entries.set(r.id, { strikes, until: cycle + 1 + Math.min(2 ** strikes, maxCycles) });
+      }
+    },
+    get size() {
+      return entries.size;
+    },
+  };
+}
+
 const collateralVaultsOf = (plan) => [...new Set((plan.steps ?? []).filter((s) => s?.op === "Vault.liquidate").map((s) => lc(s.collateral)))];
 
 export const EULER_READS_IN_FLIGHT = 8;
@@ -250,13 +294,16 @@ export const EULER_READS_IN_FLIGHT = 8;
  * time, and with `maxPlans` (the signer's per-cycle cut) reading stops once that many plans are built, so a burst of
  * small plans can neither rate-limit the read of the best one nor spend reads on plans the signer would defer.
  *
+ * `cooldown(id)` (optional) returns a reason when a plan sits out this cycle (createSimRevertCooldown): such a plan is
+ * skipped before any read, so it takes no slot of the cut and the next best plan is read in its place.
+ *
  * Block consistency: the session's ethCall reads at "latest" and takes no block tag, so the legs of one batch are NOT
  * pinned to one block and can straddle a new head. That is a liveness cost, not a safety one: the signer simulates the
  * whole batch (eth_call + eth_estimateGas of the exact calldata) against one state before it signs, EVK's liquidate
  * reverts when repayAssets exceeds the current maxRepay or the yield is under minYieldBalance, and the route must end
  * in verifyDebtMax. Follow-up: a block tag on the session's ethCall (keepers_evm) to pin every leg to one block.
  */
-export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId, signerAddress, liquidatorSubAccountId, ethCall, nowMs, nativeUsdMicro, maxPlans = null }) {
+export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId, signerAddress, liquidatorSubAccountId, ethCall, nowMs, nativeUsdMicro, maxPlans = null, cooldown = null }) {
   const plans = [];
   const skipped = [];
   const fail = (id, err) => skipped.push({ id, reason: `${err?.code || "PLAN_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });
@@ -270,6 +317,11 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
     const id = `euler_evc:${p.opportunityId}`;
     if (chainRefusal) {
       skipped.push({ id, reason: chainRefusal });
+      continue;
+    }
+    const cooling = typeof cooldown === "function" ? cooldown(id) : null;
+    if (cooling) {
+      skipped.push({ id, reason: `SIM_REVERT_COOLDOWN: ${String(cooling).slice(0, 120)}` });
       continue;
     }
     try {

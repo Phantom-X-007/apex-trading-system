@@ -358,7 +358,7 @@ describe("W68 review P1-1: a route cannot bypass the decimals and price checks",
 // =================================================================================================================
 describe("W68 review P1-2 / P1-4 / P1-5: armed, a plan is forwarded only where no data fee is billed outside gas", () => {
   it("the allowlist is exact and frozen; only a safe integer on it passes; the bot-level fee mechanism is gone", () => {
-    assert.deepEqual([...LP.ARMED_EXECUTION_CHAIN_IDS], [1, 999, 43114, 11155111, 17000, 560048]);
+    assert.deepEqual([...LP.ARMED_EXECUTION_CHAIN_IDS], [1, 999, 43114, 11155111]);
     assert.throws(() => LP.ARMED_EXECUTION_CHAIN_IDS.push(8453), TypeError);
     for (const cid of LP.ARMED_EXECUTION_CHAIN_IDS) assert.equal(LP.armedChainRefusal(cid), null, String(cid));
     // Arbitrum, Base, OP Mainnet, Unichain, World Chain, Blast, Linea, Scroll, zkSync, an unknown chain

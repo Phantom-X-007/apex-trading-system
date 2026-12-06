@@ -937,24 +937,50 @@ export async function discoverBorrowers(args) {
   return [...new Set([...(await borrowSightings(args)).values()].flatMap((set) => [...set]))];
 }
 
-const LOG_RANGE_LIMIT_RE = /block range|max(?:imum)?\s*(?:block|range|results)|exceeds?\s*(?:max|limit|block)|too many|range\s*(?:is\s*)?too\s*(?:large|wide)|more than \d[\d,]* blocks|query returned more/i;
+/**
+ * A log window that names a block the endpoint has not reached ("block range extends beyond current head block",
+ * "header not found", ...). It is not a range-size limit: halving the span would not help, so it never shrinks the
+ * chunk and it fails the cycle like any other read error.
+ */
+export const LOG_BEYOND_HEAD_RE = /beyond\s+(?:the\s+)?(?:current\s+|latest\s+|chain\s+)?(?:head|tip)|(?:greater|higher|later|newer)\s+than\s+(?:the\s+)?(?:current|latest|chain|last)\s+(?:head|block)|(?:after|past|ahead\s+of)\s+(?:the\s+)?(?:current|latest|chain)\s+(?:head|block|tip)|header\s+not\s+found|unknown\s+block|block\s+not\s+found|(?:cannot|can't|could\s+not)\s+be\s+found|future\s+block/i;
+/** A range-size limit (halve and retry), excluding every "beyond the head" answer (see LOG_BEYOND_HEAD_RE). */
+export const LOG_RANGE_LIMIT_RE = /^(?![\s\S]*(?:beyond\s+(?:the\s+)?(?:current\s+|latest\s+|chain\s+)?(?:head|tip)|(?:greater|higher|later|newer)\s+than\s+(?:the\s+)?(?:current|latest|chain|last)\s+(?:head|block)|(?:after|past|ahead\s+of)\s+(?:the\s+)?(?:current|latest|chain)\s+(?:head|block|tip)|header\s+not\s+found|unknown\s+block|block\s+not\s+found|(?:cannot|can't|could\s+not)\s+be\s+found|future\s+block))[\s\S]*(?:block range|max(?:imum)?\s*(?:block|range|results)|exceeds?\s*(?:max|limit|block)|too many|range\s*(?:is\s*)?too\s*(?:large|wide)|more than \d[\d,]* blocks|query returned more)/i;
+/** True only for an eth_getLogs answer that says the span (or its result) is too large; never for "beyond the head". */
+export function isLogRangeLimitError(e) {
+  const msg = String(e?.message ?? e);
+  if (LOG_BEYOND_HEAD_RE.test(msg)) return false;
+  return isRangeLimitError(e) || LOG_RANGE_LIMIT_RE.test(msg);
+}
 export const MORPHO_DISCOVERY_OVERLAP_BLOCKS = 64n;
 /** eth_getLogs per market per cycle, refused range probes included. */
 export const MORPHO_DISCOVERY_MAX_REQUESTS = 16;
+/** Accepted reads after which a remembered refused span is forgotten and the chunk may probe above it again. */
+export const MORPHO_DISCOVERY_CEILING_FORGET_READS = 16;
+/** Consecutive DISCOVERY_HEAD_LAGGING cycles after which the stored range is dropped and the window read afresh. */
+export const MORPHO_DISCOVERY_LAG_RESET_CYCLES = 64;
 
 /**
  * Borrow-log discovery of one market over the window [head - maxBlocks + 1, head], incremental when `seen` (one object
  * per market, kept across cycles) is given. `seen` holds exactly what was read: byBlock (block -> borrowers) for the
  * contiguous scanned range [lo, hi], `fin` (every scanned block below it was read at least 64 blocks deep and is never
- * read again) and `chunk` (the widest span the provider is known to accept).
+ * read again), `chunk` (the span of the next read), `ceil` (the smallest span refused since it was last forgotten)
+ * and `okRun` (accepted reads since the last refusal).
  *
  *   tail      [max(windowStart, fin), head] is read again every cycle, oldest block first, and REPLACES what was stored
  *             for those blocks: new blocks, plus everything first read shallower than the 64-block overlap. A Borrow
  *             that a reorg moved or removed moves or disappears here too.
  *   backfill  [windowStart, lo - 1], newest block first: the part of the window an earlier cycle could not read.
- *   chunks    every read is at most `chunk` blocks. A range-limit answer halves the span just asked (down to 1 block)
- *             and retries the same position, so a lag larger than the provider's cap is walked, never retried whole.
- *             A cycle that had to halve stops at its first accepted backfill chunk; later cycles finish the backfill.
+ *   chunks    every read is at most `chunk` blocks. A range-limit answer halves the span just asked (down to 1 block),
+ *             remembers it as `ceil` and retries the same position, so a lag larger than the provider's cap is walked,
+ *             never retried whole. Every accepted read doubles `chunk` (capped at the window) while the doubled span
+ *             stays under `ceil`; after MORPHO_DISCOVERY_CEILING_FORGET_READS accepted reads `ceil` is forgotten, so a
+ *             transient burst of range-limit answers never leaves the scan permanently slower than the tail it must
+ *             read. A cycle that had to halve stops at its first accepted backfill chunk; later cycles finish it.
+ *             An answer that the window is beyond the endpoint's head is an error, never a range limit.
+ *   head      no read ever asks for a block above this cycle's head. A head below the stored range by more than one
+ *             block (a lagging endpoint, after the window moved past what this head can see) reads nothing, keeps
+ *             the stored range as it is and reports DISCOVERY_HEAD_LAGGING: the scan resumes when the head reaches it
+ *             (after MORPHO_DISCOVERY_LAG_RESET_CYCLES such cycles in a row it starts over at the head it is given).
  *   bounds    at most MORPHO_DISCOVERY_MAX_REQUESTS requests per cycle; blocks below the window are dropped.
  *
  * Invariant: when a cycle returns no error and no backlog, [lo, hi] is the whole window and the borrowers are exactly
@@ -968,8 +994,26 @@ async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumbe
   const start = head >= win ? head - win + 1n : 0n;
   const deep = head >= MORPHO_DISCOVERY_OVERLAP_BLOCKS ? head + 1n - MORPHO_DISCOVERY_OVERLAP_BLOCKS : 0n;
   const st = seen ?? {};
-  if (!(st.byBlock instanceof Map) || st.hi < start || head < st.fin) Object.assign(st, { lo: head + 1n, hi: head, fin: head + 1n, byBlock: new Map() });
+  const lagged = st.byBlock instanceof Map && st.lo > head + 1n && Number.isSafeInteger(st.lagRun) && st.lagRun >= MORPHO_DISCOVERY_LAG_RESET_CYCLES;
+  if (!(st.byBlock instanceof Map) || st.hi < start || head < st.fin || lagged) Object.assign(st, { lo: head + 1n, hi: head, fin: head + 1n, byBlock: new Map(), lagRun: 0 });
   if (!(st.chunk >= 1n && st.chunk <= win)) st.chunk = win;
+  if (!(typeof st.ceil === "bigint" && st.ceil > st.chunk)) st.ceil = null;
+  if (!(Number.isSafeInteger(st.okRun) && st.okRun >= 0)) st.okRun = 0;
+  const known = () => [...new Set([...st.byBlock.values()].flatMap((set) => [...set]))];
+  if (st.lo > head + 1n) {
+    // A lagging endpoint: the stored range starts above this head (the window moved past what it can see). Nothing
+    // between this head and the stored range was ever read, so this cycle cannot be complete. Read nothing (no window
+    // above the head is ever asked), move nothing back, and resume once the head reaches the stored range. An endpoint
+    // that stays behind for MORPHO_DISCOVERY_LAG_RESET_CYCLES cycles in a row (the higher head was the wrong one) is
+    // answered by reading this head's window afresh, never by stitching the two together.
+    st.lagRun = (Number.isSafeInteger(st.lagRun) ? st.lagRun : 0) + 1;
+    return {
+      borrowers: known(),
+      error: { code: "DISCOVERY_HEAD_LAGGING", detail: `head ${head} is below the scanned range starting at ${st.lo}; the scan resumes when the head reaches it` },
+      backlog: head - start + 1n,
+    };
+  }
+  st.lagRun = 0;
   for (const blk of st.byBlock.keys()) if (blk < start) st.byBlock.delete(blk);
   if (st.lo < start) st.lo = start;
   let requests = 0;
@@ -977,6 +1021,7 @@ async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumbe
   let error = null;
   /** Read one accepted chunk at the low (or, fromTop, the high) end of [from, to] and store it; returns its bounds. */
   const readChunk = async (from, to, fromTop) => {
+    if (to > head) throw new SafetyError("DISCOVERY_HEAD_LAGGING", "a log window above this cycle's head is never asked");
     for (;;) {
       const span = to - from + 1n < st.chunk ? to - from + 1n : st.chunk;
       const [a, b] = fromTop ? [to - span + 1n, to] : [from, from + span - 1n];
@@ -986,10 +1031,18 @@ async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumbe
         const fresh = await borrowSightings({ rpc, morpho, marketId, fromBlock: a, toBlock: b, strictBlocks: seen !== null });
         for (const blk of st.byBlock.keys()) if (blk >= a && blk <= b) st.byBlock.delete(blk);
         for (const [blk, set] of fresh) st.byBlock.set(blk, set);
+        // an accepted read lets the span grow back toward the window (a cap can be transient); a refused span is not
+        // asked again until enough reads were accepted to forget it
+        st.okRun += 1;
+        if (st.ceil !== null && st.okRun >= MORPHO_DISCOVERY_CEILING_FORGET_READS) st.ceil = null;
+        const grown = st.chunk * 2n < win ? st.chunk * 2n : win;
+        if (grown > st.chunk && (st.ceil === null || grown < st.ceil)) st.chunk = grown;
         return [a, b];
       } catch (e) {
-        if (span <= 1n || !(isRangeLimitError(e) || LOG_RANGE_LIMIT_RE.test(String(e?.message ?? e)))) throw e;
+        if (span <= 1n || !isLogRangeLimitError(e)) throw e;
         st.chunk = span / 2n;
+        st.ceil = st.ceil !== null && st.ceil < span ? st.ceil : span;
+        st.okRun = 0;
         halved = true;
       }
     }
@@ -1014,13 +1067,11 @@ async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumbe
       if (b >= deep && shallow < st.fin) st.fin = shallow;
       if (halved) break;
     }
-    // a complete cycle that met no range limit lets the span grow back (a cap can be transient); a backfill keeps it
-    if (!halved && st.lo <= start && st.chunk < win) st.chunk = st.chunk * 2n < win ? st.chunk * 2n : win;
   } catch (e) {
     error = { code: e?.code || "DISCOVERY_FAILED", detail: String(e?.message ?? e).slice(0, 120) };
   }
   const backlog = (st.lo > start ? st.lo - start : 0n) + (head > st.hi ? head - st.hi : 0n);
-  return { borrowers: [...new Set([...st.byBlock.values()].flatMap((set) => [...set]))], error, backlog };
+  return { borrowers: known(), error, backlog };
 }
 
 /** Read market, position, opt-in and PreLiquidation params for every target in two pinned-block multicalls. */

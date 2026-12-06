@@ -35,7 +35,7 @@ import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const HIDDEN_EDGES_SOAK_METRICS = new SoakMetrics();
 import {
-  SCAN_ONLY_REASON, armedChainRefusal, buildEulerEvcPlans, buildMorphoPreLiqPlans, hiddenEdgesLiveSpec, loadHiddenEdgesRoutes,
+  SCAN_ONLY_REASON, armedChainRefusal, buildEulerEvcPlans, createSimRevertCooldown, buildMorphoPreLiqPlans, hiddenEdgesLiveSpec, loadHiddenEdgesRoutes,
 } from "./hidden_edges_live_plans.mjs";
 import { createMorphoScanState, morphoConfigFromEnv, scanMorpho } from "./morpho_preliq_watcher.mjs";
 import {
@@ -1779,12 +1779,19 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
       // the event log never blocks the session
     }
   }
+  // Euler plans whose batch simulation reverted sit out a bounded number of cycles, so they cannot hold the signer's
+  // per-cycle slots every cycle and starve the healthy plans ranked below them.
+  const eulerCooldown = createSimRevertCooldown();
+  let executeCycle = 0;
   return {
     signerAddress: session.signerAddress,
     chains: session.chains,
     scanOnlyChains,
     session,
+    eulerCooldown,
     async execute({ morpho, euler, nowMs }) {
+      executeCycle += 1;
+      const cycle = executeCycle;
       // Each builder is given the chain its scan ran on (the scan RPC must answer that chain id before any read) and
       // refuses every plan when that chain is scan-only, before any route is bound or any RPC is read.
       const m = buildMorphoPreLiqPlans({
@@ -1794,7 +1801,7 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
         ? await buildEulerEvcPlans({
           eulerPlans: euler?.plans ?? [], routes: routes.euler, evc: cfg.euler.evc, chainId: cfg.euler.chainId, signerAddress: session.signerAddress,
           liquidatorSubAccountId: cfg.euler.liquidatorSubAccountId, ethCall: session.ethCall, nowMs, nativeUsdMicro: nativeUsdFor,
-          maxPlans: armedConfig.maxPlansPerCycle ?? 4,
+          maxPlans: armedConfig.maxPlansPerCycle ?? 4, cooldown: (id) => eulerCooldown.reasonFor(id, cycle),
         })
         : { plans: [], skipped: [] };
       // Last gate before the signer, on the built plan itself: whatever produced it, a plan whose chain id is not a
@@ -1807,6 +1814,7 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
         else forward.push(plan);
       }
       const res = await session.executePlans(forward);
+      eulerCooldown.record(res?.results, cycle);
       return { ...res, scanOnlyChains, planSkips: [...m.skipped, ...e.skipped, ...refused] };
     },
     statusFields: () => session.statusFields(),
