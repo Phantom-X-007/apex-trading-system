@@ -1652,7 +1652,7 @@ function jsonRows(raw) {
 }
 
 /** Build the session's call policy. Throws CALL_POLICY_INVALID on a malformed ${P}_ALLOWED_CALLS_JSON row. */
-export function buildEvmCallPolicy({ config, env = {} }) {
+export function buildEvmCallPolicy({ config, env = {}, signerAddress = null }) {
   const rules = new Map();
   const add = (chainId, to, selector, maxValueWei = 0n) => {
     if (isValidAddress(to)) rules.set(`${chainId}|${lc(to)}|${selector}`, maxValueWei);
@@ -1660,11 +1660,21 @@ export function buildEvmCallPolicy({ config, env = {} }) {
   const chainIds = [...(config.chains?.keys?.() ?? [])];
   const everywhere = (to, selector) => chainIds.forEach((cid) => add(cid, to, selector));
   for (const c of config.chains?.values?.() ?? []) if (c.executorV3) V3_ENTRY_SELECTORS.forEach((s) => add(c.chainId, c.executorV3, s));
+  let skyPokeBark = null;
   if (config.prefix === "KEEPER") {
     if (env.KEEPER_ENABLE_PEGKEEPER !== "0") jsonRows(env.KEEPER_PEGKEEPER_POOLS_JSON).forEach((p) => everywhere(p?.address, POLICY_SELECTORS.pegKeeperUpdate));
     if (env.KEEPER_ENABLE_SKY !== "0") {
-      everywhere(String(env.KEEPER_SKY_DOG_ADDRESS ?? "").trim(), POLICY_SELECTORS.dogBark);
+      const dogRaw = String(env.KEEPER_SKY_DOG_ADDRESS ?? "").trim();
+      const spotterRaw = String(env.KEEPER_SKY_SPOTTER_ADDRESS ?? "").trim();
+      const benRaw = String(env.KEEPER_BENEFICIARY_ADDRESS ?? "").trim();
+      everywhere(dogRaw, POLICY_SELECTORS.dogBark);
       jsonRows(env.KEEPER_SKY_AUCTIONS_JSON).forEach((a) => everywhere(a?.clipper, POLICY_SELECTORS.clipperRedo));
+      skyPokeBark = {
+        spotter: isValidAddress(spotterRaw) ? lc(spotterRaw) : null,
+        dog: isValidAddress(dogRaw) ? lc(dogRaw) : null,
+        beneficiary: isValidAddress(benRaw) ? lc(benRaw) : isValidAddress(signerAddress) ? lc(signerAddress) : null,
+        beneficiaryInvalid: Boolean(benRaw && lc(benRaw) !== ZERO_ADDRESS && !isValidAddress(benRaw)),
+      };
     }
     jsonRows(env.KEEPER_SKY_TAKES_JSON).forEach((t) => everywhere(t?.clipper, POLICY_SELECTORS.clipperTake));
   }
@@ -1690,7 +1700,7 @@ export function buildEvmCallPolicy({ config, env = {} }) {
     });
   }
   const takeCallees = new Set(String(env.KEEPER_SKY_TAKE_CALLEES ?? "").split(",").map((s) => lc(s.trim())).filter((a) => isValidAddress(a)));
-  return { rules, takeCallees, size: rules.size };
+  return { rules, takeCallees, skyPokeBark, size: rules.size };
 }
 
 /** ABI-decode EVC.batch((address,address,uint256,bytes)[]) calldata into items, or null when malformed. */
@@ -1723,6 +1733,111 @@ export function decodeEvcBatchItems(data) {
   }
 }
 
+const MULTICALL3_CANONICAL = "0xca11bde05977b3631167028862be2a173976ca11";
+const MULTICALL3_AGGREGATE3_SELECTOR = sig4("aggregate3((address,bool,bytes)[])");
+const SPOTTER_POKE_SELECTOR = sig4("poke(bytes32)");
+
+/** Strictly ABI-decode Multicall3.aggregate3((address,bool,bytes)[]) calldata, or null on malformed / non-canonical ABI. */
+export function decodeMulticall3Aggregate3(data) {
+  try {
+    const d = lc(data ?? "");
+    if (!d.startsWith(MULTICALL3_AGGREGATE3_SELECTOR) || d.length < 10 + 128 || (d.length - 10) % 64 !== 0) return null;
+    const b = hexToBytes(`0x${d.slice(10)}`);
+    const w = (off) => {
+      if (!Number.isSafeInteger(off) || off < 0 || off + 32 > b.length) throw new Error("short");
+      return bytesToBigInt(b.subarray(off, off + 32));
+    };
+    if (w(0) !== 32n) return null;
+    const nBig = w(32);
+    if (nBig > 64n) return null;
+    const n = Number(nBig);
+    const headsBase = 64;
+    if (headsBase + n * 32 > b.length) return null;
+    let cursor = headsBase + n * 32;
+    const calls = [];
+    for (let i = 0; i < n; i++) {
+      if (w(headsBase + i * 32) !== BigInt(cursor - headsBase)) return null;
+      const t = cursor;
+      if (t + 128 > b.length) return null;
+      for (let k = 0; k < 12; k++) if (b[t + k] !== 0) return null;
+      const target = bytesToHex(b.subarray(t + 12, t + 32));
+      const allowWord = w(t + 32);
+      if (allowWord !== 0n && allowWord !== 1n) return null;
+      if (w(t + 64) !== 96n) return null;
+      const lenBig = w(t + 96);
+      if (lenBig > BigInt(b.length - (t + 128))) return null;
+      const len = Number(lenBig);
+      const paddedLen = Math.ceil(len / 32) * 32;
+      if (t + 128 + paddedLen > b.length) return null;
+      for (let k = len; k < paddedLen; k++) if (b[t + 128 + k] !== 0) return null;
+      calls.push({ target, allowFailure: allowWord === 1n, callData: bytesToHex(b.subarray(t + 128, t + 128 + len)) });
+      cursor = t + 128 + paddedLen;
+    }
+    if (cursor !== b.length) return null;
+    return calls;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Strict inner-call policy for Multicall3.aggregate3((address,bool,bytes)[]) (0x82ad56cb): even with an explicit
+ * owner row, allow ONLY Ethereum mainnet (chain 1) atomic Sky [Spotter.poke(ilk), Dog.bark(ilk, urn, kpr)] with
+ * allowFailure=false, exact calldata lengths, no nested Multicall3, and matching configured Spotter/Dog/beneficiary.
+ */
+function multicall3Aggregate3Problem(policy, { chainId, to, data, value = 0n }) {
+  if (chainId !== 1 && chainId !== 1n) {
+    return `MULTICALL3_CHAIN_NOT_ALLOWED: Multicall3 aggregate3 poke-bark is allowed only on chain 1 (got ${chainId})`;
+  }
+  if (value > 0n) return `MULTICALL3_VALUE_NOT_ALLOWED: Multicall3 aggregate3 poke-bark must carry 0 value (got ${value})`;
+  const calls = decodeMulticall3Aggregate3(data);
+  if (!calls) return "MULTICALL3_CALLDATA_MALFORMED: cannot strictly decode Multicall3.aggregate3 Call3[]";
+  for (const [i, c] of calls.entries()) {
+    if (lc(c.target) === lc(to) || lc(c.target) === MULTICALL3_CANONICAL || c.callData.slice(0, 10) === MULTICALL3_AGGREGATE3_SELECTOR) {
+      return `MULTICALL3_NESTED_NOT_ALLOWED: item ${i} invokes Multicall3 recursively`;
+    }
+  }
+  if (calls.length !== 2) {
+    return `MULTICALL3_ITEM_NOT_ALLOWED: aggregate3 poke-bark requires exactly 2 calls [Spotter.poke, Dog.bark] (got ${calls.length})`;
+  }
+  const sky = policy?.skyPokeBark;
+  if (!sky?.spotter) return "MULTICALL3_SPOTTER_NOT_CONFIGURED: KEEPER_SKY_SPOTTER_ADDRESS is not configured";
+  if (!sky?.dog) return "MULTICALL3_DOG_NOT_CONFIGURED: KEEPER_SKY_DOG_ADDRESS is not configured";
+  if (sky.beneficiaryInvalid) return "MULTICALL3_BENEFICIARY_NOT_ALLOWED: KEEPER_BENEFICIARY_ADDRESS is invalid";
+  const [poke, bark] = calls;
+  if (poke.allowFailure) return "MULTICALL3_ALLOW_FAILURE_NOT_ALLOWED: item 0 must set allowFailure=false";
+  if (lc(poke.target) !== sky.spotter) {
+    return `MULTICALL3_ITEM_NOT_ALLOWED: item 0 target ${maskAddress(poke.target)} is not configured KEEPER_SKY_SPOTTER_ADDRESS`;
+  }
+  if (poke.callData.length !== 2 + 36 * 2 || poke.callData.slice(0, 10) !== SPOTTER_POKE_SELECTOR) {
+    return "MULTICALL3_ITEM_NOT_ALLOWED: item 0 must be Spotter.poke(bytes32) with exact 36-byte calldata";
+  }
+  if (bark.allowFailure) return "MULTICALL3_ALLOW_FAILURE_NOT_ALLOWED: item 1 must set allowFailure=false";
+  if (lc(bark.target) !== sky.dog) {
+    return `MULTICALL3_ITEM_NOT_ALLOWED: item 1 target ${maskAddress(bark.target)} is not configured KEEPER_SKY_DOG_ADDRESS`;
+  }
+  if (bark.callData.length !== 2 + 100 * 2 || bark.callData.slice(0, 10) !== POLICY_SELECTORS.dogBark) {
+    return "MULTICALL3_ITEM_NOT_ALLOWED: item 1 must be Dog.bark(bytes32,address,address) with exact 100-byte calldata";
+  }
+  if (poke.callData.slice(10, 74) !== bark.callData.slice(10, 74)) {
+    return "MULTICALL3_ITEM_NOT_ALLOWED: item 0 Spotter.poke ilk does not match item 1 Dog.bark ilk";
+  }
+  const urnWord = bark.callData.slice(74, 138);
+  const kprWord = bark.callData.slice(138, 202);
+  if (!urnWord.startsWith("0".repeat(24)) || !kprWord.startsWith("0".repeat(24))) {
+    return "MULTICALL3_CALLDATA_MALFORMED: item 1 Dog.bark has dirty address padding";
+  }
+  const urn = `0x${urnWord.slice(24)}`;
+  const kpr = `0x${kprWord.slice(24)}`;
+  if (urn === ZERO_ADDRESS || kpr === ZERO_ADDRESS) {
+    return "MULTICALL3_ITEM_NOT_ALLOWED: item 1 Dog.bark urn and kpr must be non-zero addresses";
+  }
+  if (sky.beneficiary && kpr !== sky.beneficiary) {
+    return `MULTICALL3_BENEFICIARY_NOT_ALLOWED: item 1 Dog.bark kpr ${maskAddress(kpr)} is not the allowed Sky beneficiary`;
+  }
+  return null;
+}
+
 /** null when the call is allowed, else "CODE: detail". Pure; evaluated on the exact (to, data, value) about to be signed. */
 export function callPolicyProblem(policy, { chainId, to, data, value = 0n }) {
   const d = lc(data ?? "0x");
@@ -1731,6 +1846,7 @@ export function callPolicyProblem(policy, { chainId, to, data, value = 0n }) {
   const max = policy?.rules?.get(`${chainId}|${lc(to)}|${selector}`);
   if (max === undefined) return `CALL_NOT_ALLOWLISTED: (${maskAddress(to)}, ${selector}) is not in this bot's allowlist`;
   if (value > max) return `CALL_VALUE_NOT_ALLOWED: value ${value} > allowed ${max}`;
+  if (selector === MULTICALL3_AGGREGATE3_SELECTOR) return multicall3Aggregate3Problem(policy, { chainId, to, data: d, value });
   if (selector === POLICY_SELECTORS.clipperTake) {
     const who = d.length >= 10 + 64 * 4 ? `0x${d.slice(10 + 64 * 3 + 24, 10 + 64 * 4)}` : "";
     if (!policy.takeCallees.has(who)) return "TAKE_CALLEE_NOT_ALLOWLISTED: Clipper.take who is not on KEEPER_SKY_TAKE_CALLEES";
@@ -1808,7 +1924,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
   if (!relayAuthSigner && [...config.chains.values()].some((c) => c.submitMode === "relays")) {
     throw new LiveSignerError("NO_RELAY_AUTH_KEY", `relays mode needs ${config.prefix}_RELAY_AUTH_KEY_FILE (never the funds key)`);
   }
-  const callPolicy = buildEvmCallPolicy({ config, env });
+  const callPolicy = buildEvmCallPolicy({ config, env, signerAddress: signer.address });
   const locks = [];
   const chains = new Map();
   const releaseAll = () => {

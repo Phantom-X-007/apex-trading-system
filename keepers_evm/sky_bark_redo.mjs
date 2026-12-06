@@ -500,19 +500,29 @@ export function decodeUint256Array(hex, { maxLen = 10_000 } = {}) {
   return out;
 }
 
-/**
- * Clipper.list() active-auction discovery for one clipper (read-only eth_call). Returns
- * `[{ ilk, clipper, auctionId }]` ready for `scanSkyBarkRedo({ auctions })`.
- */
-export async function discoverClipperAuctions(rpc, { clipper, ilkLabel = null, blockTag = "latest", maxAuctions = 500 } = {}) {
-  const clip = normalizeAddress(clipper, "clipper");
-  const out = await rpc.eth_call({ to: clip, data: SKY_SELECTORS.clipperList }, blockTag);
-  const ids = decodeUint256Array(out, { maxLen: maxAuctions });
-  return ids.filter((id) => id > 0n).map((auctionId) => ({ ilk: ilkLabel ?? clip, ilkLabel: ilkLabel ?? clip, clipper: clip, auctionId }));
-}
-
 export const SKY_DISCOVERY_MAX_CLIPPERS = 16;
 export const SKY_DISCOVERY_MAX_AUCTIONS = 256;
+export const SKY_DISCOVERY_DECODE_MAX = 10_000;
+
+/**
+ * Clipper.list() active-auction discovery for one clipper (read-only eth_call). Decodes up to `maxDecodeLen`
+ * (default 10_000) so >256 active auctions during a liquidation wave never drop the whole clipper, then bounds
+ * the returned list to `maxAuctions`. Returns `[{ ilk, clipper, auctionId }]` ready for `scanSkyBarkRedo({ auctions })`.
+ */
+export async function discoverClipperAuctions(
+  rpc,
+  { clipper, ilkLabel = null, blockTag = "latest", maxAuctions = 500, maxDecodeLen = SKY_DISCOVERY_DECODE_MAX } = {},
+) {
+  const clip = normalizeAddress(clipper, "clipper");
+  const out = await rpc.eth_call({ to: clip, data: SKY_SELECTORS.clipperList }, blockTag);
+  const decodeMax = Math.max(1, Math.floor(Number(maxDecodeLen)) || SKY_DISCOVERY_DECODE_MAX);
+  const maxN = Number.isFinite(Number(maxAuctions)) && Number(maxAuctions) > 0 ? Math.floor(Number(maxAuctions)) : decodeMax;
+  const ids = decodeUint256Array(out, { maxLen: decodeMax });
+  return ids
+    .filter((id) => id > 0n)
+    .slice(0, maxN)
+    .map((auctionId) => ({ ilk: ilkLabel ?? clip, ilkLabel: ilkLabel ?? clip, clipper: clip, auctionId }));
+}
 
 /**
  * R-027 Sky part: per-cycle, read-only auction discovery. `configuredClippers` (Map clipper -> ilk label | null) is the
@@ -553,7 +563,9 @@ export async function discoverSkyAuctions(rpc, { dogAddress = null, ilks = [], c
   }
   const entries = [...allowed].slice(0, SKY_DISCOVERY_MAX_CLIPPERS);
   const settled = await Promise.allSettled(
-    entries.map(([clipper, ilkLabel]) => discoverClipperAuctions(rpc, { clipper, ilkLabel, maxAuctions: SKY_DISCOVERY_MAX_AUCTIONS })),
+    entries.map(([clipper, ilkLabel]) =>
+      discoverClipperAuctions(rpc, { clipper, ilkLabel, maxAuctions: SKY_DISCOVERY_DECODE_MAX, maxDecodeLen: SKY_DISCOVERY_DECODE_MAX }),
+    ),
   );
   const auctions = [];
   const errors = [];
