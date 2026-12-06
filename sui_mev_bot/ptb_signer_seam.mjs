@@ -441,11 +441,35 @@ function normalizedTarget(target) {
 }
 
 /**
+ * Registry flash-loan lender calls (W68): exact `pkg::module::function` -> 'borrow' | 'repay'. They are allowlisted by
+ * exact target only (a lender's package is never allowlisted whole for them), never in a framework package. Throws on
+ * anything else.
+ */
+export function normalizeLenderCalls(raw) {
+  const out = new Map();
+  if (raw === null || raw === undefined) return out;
+  const rows = raw instanceof Map ? [...raw.entries()] : Array.isArray(raw) ? raw : null;
+  if (!rows) throw new TypeError('lenderCalls must be a Map or [target, role] pairs');
+  for (const row of rows) {
+    const [target, role] = Array.isArray(row) ? row : [];
+    const parts = String(target).split('::');
+    if (parts.length !== 3 || !/^[A-Za-z_]\w*$/.test(parts[1]) || !/^[A-Za-z_]\w*$/.test(parts[2])) throw new TypeError('lender call target is invalid');
+    const norm = normalizedTarget(target);
+    if (FRAMEWORK_PACKAGES.has(norm.split('::')[0])) throw new TypeError('a framework function cannot be a lender call');
+    if ((role !== 'borrow' && role !== 'repay') || (out.has(norm) && out.get(norm) !== role)) throw new TypeError('lender call role is invalid');
+    out.set(norm, role);
+  }
+  return out;
+}
+
+/**
  * Structural safety check of the TransactionKind about to be signed: strict decode (no Publish / Upgrade), the gas coin
  * is never an argument (no gas draining / transfer), every TransferObjects destination is a pure input equal to the
- * treasury, and every MoveCall targets an allowlisted package (framework calls only from FRAMEWORK_CALL_ALLOWLIST).
+ * treasury, and every MoveCall targets an allowlisted package (framework calls only from FRAMEWORK_CALL_ALLOWLIST) or
+ * is an exact registry lender call. A lender call must sit in a composer pair: each borrow's receipt (result index 1)
+ * is consumed exactly once, by a lender repay call, and each repay consumes exactly one lender borrow receipt.
  */
-export function verifySignablePtb(kindBytes, { treasury, allowedPackages }) {
+export function verifySignablePtb(kindBytes, { treasury, allowedPackages, lenderCalls = null }) {
   const problems = [];
   let kind;
   try {
@@ -458,7 +482,29 @@ export function verifySignablePtb(kindBytes, { treasury, allowedPackages }) {
   const treasuryHex = treasuryNorm.slice(2);
   const allowed = allowedPackages instanceof Set ? allowedPackages : new Set();
   if (allowed.size === 0) problems.push('PACKAGE_ALLOWLIST_REQUIRED');
+  let lenders;
+  try {
+    lenders = normalizeLenderCalls(lenderCalls);
+  } catch {
+    return Object.freeze({ ok: false, problems: Object.freeze(['LENDER_CALLS_INVALID']) });
+  }
+  const roles = kind.commands.map((command) => (command.kind === 'MoveCall' ? lenders.get(normalizedTarget(command.target)) ?? null : null));
+  const receiptUses = new Map(); // borrow command index -> [consuming command index, ...]
   kind.commands.forEach((command, index) => {
+    for (const arg of commandArguments(command)) {
+      if (Number.isInteger(arg?.result) && roles[arg.result] === 'borrow' && arg.index !== 0) {
+        receiptUses.set(arg.result, [...(receiptUses.get(arg.result) ?? []), index]);
+      }
+    }
+  });
+  kind.commands.forEach((command, index) => {
+    if (roles[index] === 'borrow') {
+      const uses = receiptUses.get(index) ?? [];
+      if (uses.length !== 1 || roles[uses[0]] !== 'repay') problems.push(`LENDER_CALL_UNPAIRED@${index}`);
+    } else if (roles[index] === 'repay') {
+      const receipts = command.args.filter((arg) => Number.isInteger(arg?.result) && roles[arg.result] === 'borrow' && arg.index === 1);
+      if (receipts.length !== 1) problems.push(`LENDER_CALL_UNPAIRED@${index}`);
+    }
     for (const arg of commandArguments(command)) if (arg.gasCoin === true) problems.push(`GAS_COIN_ARGUMENT@${index}`);
     if (command.kind === 'TransferObjects') {
       const dest = command.address;
@@ -468,7 +514,7 @@ export function verifySignablePtb(kindBytes, { treasury, allowedPackages }) {
     if (command.kind === 'MoveCall') {
       const target = normalizedTarget(command.target);
       const pkg = target.split('::')[0];
-      if (FRAMEWORK_PACKAGES.has(pkg) ? !FRAMEWORK_CALL_ALLOWLIST.has(target) : !allowed.has(pkg)) {
+      if (FRAMEWORK_PACKAGES.has(pkg) ? !FRAMEWORK_CALL_ALLOWLIST.has(target) : !allowed.has(pkg) && roles[index] === null) {
         problems.push(`MOVE_CALL_NOT_ALLOWED@${index}`);
       }
     }
@@ -691,6 +737,7 @@ export function createLiveSuiSigner({
   signerLockDir = null,
   allowLegacyJsonRpc = undefined,
   allowedPackages = null,
+  lenderCalls = null,
   probes = {},
   now = Date.now,
 } = {}) {
@@ -711,6 +758,12 @@ export function createLiveSuiSigner({
   const allowed = new Set([...(allowedPackages ?? [])].map((pkg) => normalizeSuiAddress(String(pkg))));
   if (allowed.size === 0) throw refuse('a non-empty package allowlist is required');
   for (const pkg of allowed) if (FRAMEWORK_PACKAGES.has(pkg)) throw refuse('framework packages may not be allowlisted whole');
+  let lenders;
+  try {
+    lenders = normalizeLenderCalls(lenderCalls);
+  } catch {
+    throw refuse('registry lender calls are invalid');
+  }
   const legacy = allowLegacyJsonRpc ?? env?.APEX_SUI_ALLOW_LEGACY_JSONRPC === '1';
   const halts = haltFiles ?? defaultSuiHaltFiles(config.stateDir);
   const gasFloor = [config.minOperatorSui, config.maxGasBudgetMist, gasTelemetry.floorMist]
@@ -739,7 +792,7 @@ export function createLiveSuiSigner({
   async function verifyTreasury(request) {
     if (!request || normalizeSuiAddress(String(request.treasury ?? '0x0')) !== treasury) return false;
     if (normalizeSuiAddress(String(request.sender ?? '0x0')) !== address) return false;
-    return verifySignablePtb(request.bytes, { treasury, allowedPackages: allowed }).ok;
+    return verifySignablePtb(request.bytes, { treasury, allowedPackages: allowed, lenderCalls: lenders }).ok;
   }
 
   async function prepare(request) {

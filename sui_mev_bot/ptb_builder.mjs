@@ -11,6 +11,8 @@ const LSTS = ['spring_sui', 'haedal', 'alphafi', 'volo', 'aftermath'];
 const DEXES = ['cetus', 'deepbook_v3', 'turbos', 'aftermath', 'bluefin', 'momentum'];
 const LENDERS = ['current', 'suilend', 'navi', 'scallop', 'fluid_sui', 'bucket_v2'];
 const FLASH_CALL = /^(borrow|return)_flashloan_(base|quote)$/;
+// Move framework packages (0x1 std, 0x2 sui, 0x3 sui_system): never a flash-loan lender.
+const FRAMEWORK_PACKAGES = new Set(['0x1', '0x2', '0x3'].map((id) => '0x' + id.slice(2).padStart(64, '0')));
 
 function requireValue(condition, message) {
   if (!condition) throw new Error(redactUrl(message));
@@ -325,6 +327,10 @@ function buildFlashPtb({ flash, treasury, minProfitUnits }, legs) {
   const loans = flash.loans === undefined ? [{ ...flash, kind: 'deepbook_v3' }] : flash.loans;
   requireValue(Array.isArray(loans) && loans.length >= 1 && loans.length <= MAX_LOANS, 'Invalid flash-loan list');
   const reserved = new Set();
+  // Lender / pool objects of this PTB's loans that a stage may not take as an input (the route's own flash pool keeps
+  // its pre-W68 behaviour: a stage may trade on it).
+  const ownPool = flash.pool?.objectId ? normalizeAddress(flash.pool.objectId) : null;
+  const loanObjects = new Set();
   let total = 0n;
   let owed = 0n;
   const taken = loans.map((loan) => {
@@ -338,17 +344,23 @@ function buildFlashPtb({ flash, treasury, minProfitUnits }, legs) {
       const target = normalizeAddress(loan.packageId) + '::pool::';
       const types = [loan.baseType, loan.quoteType];
       const pool = input({ ...loan.pool, kind: 'shared' });
+      if (normalizeAddress(loan.pool.objectId) !== ownPool) loanObjects.add(normalizeAddress(loan.pool.objectId));
       const owedArg = pure('u64', principal); // one input for borrow and repay, as before multi-loan support
       const at = call(target + 'borrow_flashloan_' + loan.side, types, [pool, owedArg]);
       return { at, owedArg, repay: (part) => call(target + 'return_flashloan_' + loan.side, types, [pool, part, { result: at, index: 1 }]) };
     }
     requireValue(loan.kind === 'call' && sameType(loan.coinType, assetType) && loan.lender?.kind === 'shared' &&
-      loan.lender.mutable === true && loan.borrow?.target !== loan.repay?.target, 'Invalid flash loan');
-    for (const step of [loan.borrow, loan.repay]) {
-      requireValue(Array.isArray(step.args) && !abi(step.target)[2].match(FLASH_CALL), 'Invalid flash loan');
-      reserved.add(abi(step.target).join('::'));
-    }
+      loan.lender.mutable === true && loan.borrow && loan.repay, 'Invalid flash loan');
+    const [borrowTarget, repayTarget] = [loan.borrow, loan.repay].map((step) => {
+      const [pkg, , fun] = abi(step.target);
+      requireValue(Array.isArray(step.args) && !fun.match(FLASH_CALL) && !FRAMEWORK_PACKAGES.has(pkg), 'Invalid flash loan');
+      return abi(step.target).join('::');
+    });
+    requireValue(borrowTarget !== repayTarget, 'Invalid flash loan');
+    reserved.add(borrowTarget);
+    reserved.add(repayTarget);
     const lender = input(loan.lender);
+    loanObjects.add(normalizeAddress(loan.lender.objectId));
     const fill = (step, tokens) => {
       const used = new Set();
       const args = step.args.map((arg) => {
@@ -376,7 +388,12 @@ function buildFlashPtb({ flash, treasury, minProfitUnits }, legs) {
     requireValue(!reserved.has(abi(target).join('::')), 'Flash-loan receipt calls belong to the composer');
     return call(target, typeArgs, args);
   };
-  const { coin, type } = legs.reduce((previous, stage) => stageCoin(stage, previous, stageCall, input),
+  const stageInput = (arg) => {
+    requireValue(arg?.kind === 'pure' || !loanObjects.has(normalizeAddress(arg?.objectId)),
+      'A route stage may not use a flash-loan lender object');
+    return input(arg);
+  };
+  const { coin, type } = legs.reduce((previous, stage) => stageCoin(stage, previous, stageCall, stageInput),
     { coin: first, type: assetType });
   requireValue(sameType(assetType, type), 'Route asset does not match repayment asset');
   const repaidAt = taken.map((loan) => loan.repay(split(coin, loan.owedArg ?? pure('u64', loan.owed))));
