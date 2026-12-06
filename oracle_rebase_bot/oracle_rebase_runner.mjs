@@ -64,7 +64,6 @@ import {
   applyL2DataFeeToOracleRebasePlan,
   attachVerifiedOracleLagEvidence,
   buildOracleLagEvidence,
-  isL2RollupChain,
   lintOracleRebaseV3Route,
 } from "./oracle_lag_evidence.mjs";
 import {
@@ -564,13 +563,13 @@ export async function runCycle(ctx) {
     }
   }
 
-  // W68: Chainlink-vs-Pyth oracle-lag evidence + KEEPERS-B-11 L2 L1-data-fee accounting (only when evidence inputs
-  // are supplied; absent, the cycle is unchanged). Any failed verification removes the opportunity before the signer.
+  // W68: Chainlink-vs-Pyth oracle-lag evidence + L2 execution-gas accounting (only when evidence inputs are supplied;
+  // absent, the cycle is unchanged). Any failed verification removes the opportunity before the signer.
   let evidenceGate = null;
   const gateRefused = (error) => ({ schema: ORACLE_EVIDENCE_WIRING_SCHEMA, error, accepted: [], acceptedIds: new Set(), profitCapsWei: new Map(), evaluations: [] });
   // An armed session ALWAYS runs this gate. With no evidence source (the CLI wires none) it runs on empty evidence, so a
-  // plan on a rollup or an unknown chain is vetoed (L2_L1_DATA_FEE_UNACCOUNTED / PLAN_CHAIN_UNKNOWN) instead of reaching
-  // the signer with the L1 data fee missing from its net-profit check.
+  // plan on an unverified or unknown chain is vetoed (PLAN_CHAIN_UNVERIFIED / PLAN_CHAIN_UNKNOWN) before the signer. The
+  // rollup L1 data fee is NOT charged here: the signer reads it for the exact transaction and charges it once (W70).
   if (oracleEvidence || live) {
     if (evidenceError) {
       evidenceGate = gateRefused(evidenceError);
@@ -588,7 +587,7 @@ export async function runCycle(ctx) {
   if (live) {
     try {
       // Only the evidence gate's own accepted entries ({ scanner, chainId, plan, profitCap }) reach the signer session:
-      // each carries the plan object it was decided on, its verified chain and its L1-fee cap.
+      // each carries the plan object it was decided on, its verified chain and its profit cap.
       liveExecution = await live.execute({ accepted: evidenceGate ? evidenceGate.accepted : [] });
     } catch (e) {
       liveExecution = { error: errText(e), planned: 0, broadcast: 0, results: [] };
@@ -794,8 +793,10 @@ export function conservativeL2AccountingPlan(plan) {
  *     `l2.chainId` that is not a strict positive integer (L2_CHAIN_INVALID) or differs (L2_CHAIN_MISMATCH) vetoes.
  *   - `oracle`: every ORACLE_LAG_PRESTAGE_PLAN must have verified Chainlink-vs-Pyth evidence (`planVerdicts` from
  *     attachOracleEvidenceToScans, keyed by plan object) or it is vetoed.
- *   - `l2`: applyL2DataFeeToOracleRebasePlan (requireL1FeeOnL2 forced on) over conservative costs. A plan on any chain
- *     outside KNOWN_L1_CHAIN_IDS without it is vetoed (L2_L1_DATA_FEE_UNACCOUNTED).
+ *   - `l2`: applyL2DataFeeToOracleRebasePlan over conservative costs and L2 execution gas only. The rollup L1 data fee
+ *     is never charged here (an `l2.l1DataFeeWei` is ignored) and a rollup plan without `l2` is not vetoed for it: the
+ *     signer reads the fee for the exact transaction it signs and charges it in every money check (keepers_evm/
+ *     evm_live_signer.mjs l1FeeModelOf / readOpStackFee; a chain off its table is refused NO_L1_FEE_SOURCE). W70.
  * `acceptedIds` / `profitCapsWei` in the result are status views of `accepted`; nothing on the signer path reads them.
  */
 export function applyOracleRebaseEvidenceGates({ candidates = [], scans = [], evidence = {}, planVerdicts = null } = {}) {
@@ -860,28 +861,25 @@ export function applyOracleRebaseEvidenceGates({ candidates = [], scans = [], ev
       }
       let acct;
       try {
-        acct = applyL2DataFeeToOracleRebasePlan(costed, { ...entry.l2, chainId, requireL1FeeOnL2: true });
+        acct = applyL2DataFeeToOracleRebasePlan(costed, { ...entry.l2, chainId, l1DataFeeWei: 0n, requireL1FeeOnL2: false });
       } catch (err) {
         veto(String(err?.code || "L2_ACCOUNTING_ERROR"), { chainId, detail: errText(err).slice(0, 160) });
         continue;
       }
       l2Summary = {
-        chainId: acct.chainId, isL2Rollup: acct.isL2Rollup, l1DataFeeWei: acct.l1DataFeeWei,
+        chainId: acct.chainId, isL2Rollup: acct.isL2Rollup, l1DataFeeChargedBy: "SIGNER",
         totalGasCostWei: acct.totalGasCostWei, netProfitUsdMicro: acct.netProfitUsdMicro,
       };
       if (!acct.accepted) {
         veto(acct.reason, { chainId, l2: l2Summary });
         continue;
       }
-      const capWei = ((acct.grossProfitUsdMicro - acct.nonGasCostsUsdMicro) * 10n ** 18n) / entry.l2.nativeUsdMicro - acct.l1DataFeeWei;
+      const capWei = ((acct.grossProfitUsdMicro - acct.nonGasCostsUsdMicro) * 10n ** 18n) / entry.l2.nativeUsdMicro;
       if (capWei <= 0n) {
-        veto("L1_DATA_FEE_UNPROFITABLE", { chainId, l2: l2Summary });
+        veto("PROFIT_CAP_NOT_POSITIVE", { chainId, l2: l2Summary });
         continue;
       }
-      profitCap = { capWei, l1DataFeeWei: acct.l1DataFeeWei, chainId };
-    } else if (isL2RollupChain(chainId)) {
-      veto("L2_L1_DATA_FEE_UNACCOUNTED", { chainId });
-      continue;
+      profitCap = { capWei, chainId };
     }
     accepted.push({ scanner: cand.scanner ?? null, chainId, plan, profitCap });
     evaluations.push({ ...ev, chainId, status: "PASSED", ...(oracleSummary ? { oracle: oracleSummary } : {}), ...(l2Summary ? { l2: l2Summary } : {}) });
@@ -965,26 +963,17 @@ export function lintAcceptedOracleRebaseRoutes({ accepted = [], routes = new Map
 }
 
 /**
- * Cap each built plan's judged profit at its OWN L1-fee-aware figure (`bp.profitCap`, carried from the evidence gate
- * entry the plan was built from; never overstated) and (P0-1) make the signer's live V3 profit conversion net of the
- * L1 data fee: a probe at or below the fee converts to 0 wei and the signer refuses (UNPROFITABLE: NET_BELOW_MIN).
+ * Cap each built plan's judged profit at its OWN figure (`bp.profitCap`, carried from the evidence gate entry the plan
+ * was built from; never raised). Gross of the rollup L1 data fee on purpose (W70): the signer subtracts the fee it
+ * reads for the exact transaction from this figure and from the live V3 probe, so subtracting it here too charged it
+ * twice and refused plans that were profitable after one charge.
  */
 export function applyOracleRebaseProfitCaps(builtPlans) {
   return (Array.isArray(builtPlans) ? builtPlans : []).map((bp) => {
-    const entry = bp?.profitCap;
-    const cap = entry?.capWei;
+    const cap = bp?.profitCap?.capWei;
     if (typeof cap !== "bigint") return bp;
-    const l1Fee = typeof entry.l1DataFeeWei === "bigint" ? entry.l1DataFeeWei : 0n;
     const prior = typeof bp.expectedProfitWei === "bigint" ? bp.expectedProfitWei : null;
-    const out = { ...bp, expectedProfitWei: prior !== null && prior < cap ? prior : cap };
-    if (bp.v3 && l1Fee > 0n && typeof bp.v3.profitToWei === "function") {
-      const orig = bp.v3.profitToWei;
-      out.v3 = { ...bp.v3, profitToWei: (raw) => {
-        const w = orig(raw);
-        return typeof w === "bigint" ? (w > l1Fee ? w - l1Fee : 0n) : null;
-      } };
-    }
-    return out;
+    return { ...bp, expectedProfitWei: prior !== null && prior < cap ? prior : cap };
   });
 }
 

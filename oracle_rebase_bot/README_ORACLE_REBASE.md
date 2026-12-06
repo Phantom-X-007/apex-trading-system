@@ -152,9 +152,14 @@ closed: inside one file the scan errors (`INPUT_FILE_INVALID`), across scanners 
   a string, an array, a fraction or a millisecond value rejects the frame. A keyed Hermes endpoint carries its key in
   the URL path; it is redacted in every log line.
 - `*_CHAIN_NAME` naming a different chain than `*_CHAIN_ID`: exit 2 (`BAD_CONFIG`). Leave it blank.
-- Armed, plan on a rollup (anything except Ethereum, its testnets and HyperEVM): vetoed `L2_L1_DATA_FEE_UNACCOUNTED`. The
-  shared signer does not price the L1 data fee and this CLI wires no fee source yet, so rollup plans are scanned and
-  logged but never sent.
+- Armed, plan on a rollup: the rollup L1 data fee is charged ONCE, by the shared signer (W70). It reads the fee for the
+  exact transaction it is about to sign (`l1FeeModelOf` / `readOpStackFee` in `keepers_evm/evm_live_signer.mjs`: the OP
+  Stack GasPriceOracle on Base / Optimism / Unichain / World Chain; Arbitrum's is inside gas) and subtracts it in the
+  net-profit, bid and per-transaction cost checks. A chain off its verified table is refused `NO_L1_FEE_SOURCE`; a
+  missing, zero or malformed fee read is refused `L1_FEE_UNAVAILABLE`; nothing is signed. The bot does not subtract the
+  fee itself (an `l2.l1DataFeeWei` in evidence is ignored; its profit cap is gross of the fee), because doing both
+  refused plans that were profitable after one charge. Chain-identity vetoes are unchanged (`PLAN_CHAIN_*`,
+  `L2_CHAIN_MISMATCH`, `ROUTE_CHAIN_MISMATCH`, `DUPLICATE_OPPORTUNITY_ID`).
 - Oracle-lag and pull-to-par plans need verified Pyth + Chainlink evidence and a simulation record that this CLI does not
   yet produce: they stay `ORACLE_EVIDENCE_MISSING` and are never sent. Rebase, Pendle parity and matured-PT plans on an
   owner route are the plans an armed run can send.
@@ -164,6 +169,27 @@ closed: inside one file the scan errors (`INPUT_FILE_INVALID`), across scanners 
   read skips it (`INVALID_MATURITY`) and a typed `maturityS` that disagrees with `expiry()` skips it
   (`MATURITY_CONFIG_MISMATCH`); a pull-to-par row without both yields is skipped (`PULL_TO_PAR_RATES_REQUIRED`). Pool
   rates are rounded against us (up on the buy side, down on the sell side).
+
+## Hermes witness runbook (W70)
+
+- **What the witness is.** A Pyth Hermes price frame carries a `publish_time` set by Pyth's publishers, who are
+  independent of the RPC this bot reads. A fresh one (received after the connect snapshot, within 30 s of the block) is
+  the only thing that can prove the RPC head is current (see "Is our own read live?" above). Hermes prices are also the
+  oracle-lag scanner's reference mids for the symbols in `ORACLE_LAG_WS_PRICE_IDS_JSON`.
+- **Shipped default.** `env.example` ships `ORACLE_LAG_WS_PROTOCOL=pyth_hermes`, `ORACLE_LAG_WS_URL=wss://hermes.pyth.network/ws`
+  (public, no key) and the Pyth mainnet ids for ETH, BTC and HYPE (copied from `apex/live_public_feeds.py`; a test checks
+  they match). A feed row whose `asset` is not in that map has no Hermes mid: add its id from Pyth's published price-feed
+  id list before arming. The code's own default when the variable is unset is still `hyperliquid_allmids` (no witness).
+- **Choosing an endpoint.** The public endpoint is rate-limited and best-effort: fine for the read-only plane, a
+  soak, or a small armed run. For a sustained armed run use a paid / private Hermes provider: same protocol, its
+  `wss://` URL with the key in the path (never `user:pass@`; it is redacted in every log line). One stream serves all
+  three scanners; a dropped stream reconnects, and until a fresh post-connect frame arrives nothing is planned.
+- **`HEAD_LIVENESS_UNPROVEN` operationally.** The scanner could not prove its RPC head is current, so it emitted no plan
+  this cycle (`ERROR HEAD_LIVENESS_UNPROVEN` in `keeper_status.json`; `--once` exits 1). It is a refusal, not a fault in
+  the chain data. Check in order: the protocol is `pyth_hermes` and the URL is set; the host can reach the endpoint
+  (`ws ref stream warning` lines); frames are not all rejected (`rejectedPublishTime` climbing means the PC clock is
+  off: fix NTP); the RPC is not lagging (`STALE_HEAD` beside it). Persistent on a healthy host: switch to a private
+  Hermes endpoint. Never work around it by changing the protocol; nothing else can admit a head.
 
 ## Wave 58 PR-B8 — live signer (Lane B)
 
