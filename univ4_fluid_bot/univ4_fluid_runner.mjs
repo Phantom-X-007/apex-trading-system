@@ -3384,23 +3384,38 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   });
   UNIV4_SOAK_METRICS.attachPushTrigger(() => push.set.health());
   let pollDue = true; // the first cycle always runs
+  // W68 round 5 (Gemini P1, starvation): the poll timer and the SIGINT / SIGTERM handlers are in place BEFORE the stream
+  // opens, and main() waits only for the FIRST cycle (a one-shot latch), never for the coalesced loop to go idle (its
+  // trigger() drains until idle, which a steady stream of wakes can postpone forever). `stopped` makes every run queued
+  // after shutdown a no-op.
+  let stopped = false;
+  let firstCycleDone;
+  const firstCycle = new Promise((resolve) => {
+    firstCycleDone = resolve;
+  });
   const loop = createCoalescedLoop(
     async () => {
-      const woken = await push.set.takeWakes();
-      const polled = pollDue;
-      pollDue = false;
-      const wsHead = woken.scan ?? null;
-      if (!polled && !wsHead) return; // a queued run whose wake an earlier cycle consumed
-      await runScanOnce({
-        env: scanEnv,
-        config: cfg,
-        breaker,
-        rpc: deps.rpc ?? null,
-        inputs: deps.inputs ?? null,
-        wsHead,
-        now: deps.now,
-        live,
-      });
+      try {
+        if (stopped) return;
+        const woken = await push.set.takeWakes();
+        if (stopped) return; // shut down during the wake spacing
+        const polled = pollDue;
+        pollDue = false;
+        const wsHead = woken.scan ?? null;
+        if (!polled && !wsHead) return; // a queued run whose wake an earlier cycle consumed
+        await runScanOnce({
+          env: scanEnv,
+          config: cfg,
+          breaker,
+          rpc: deps.rpc ?? null,
+          inputs: deps.inputs ?? null,
+          wsHead,
+          now: deps.now,
+          live,
+        });
+      } finally {
+        firstCycleDone();
+      }
     },
     {
       onError: (err) => {
@@ -3410,37 +3425,14 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   );
 
   let wsTrigger = null;
-  if (!cfg.useSample && cfg.wsUrls.length > 0) {
-    wsTrigger = createWsNewHeadsTrigger({
-      urls: cfg.wsUrls,
-      expectedChainId: Number(cfg.scanChainId),
-      WebSocketImpl: deps.WebSocketImpl ?? globalThis.WebSocket,
-      env: scanEnv,
-      onHead: (h) => {
-        const ts = h.timestampS !== null && h.timestampS !== undefined ? h.timestampS * 1000n : null;
-        const gate = push.gates.scan;
-        if (gate && !gate.offer({ ...h, seq: h.number, timestampMs: ts, hash: h.hash ?? null })) return false; // exact repeat (fan-in): no extra wake
-        push.set.notePush();
-        void loop.trigger();
-        return true;
-      },
-      onClose: ({ openSockets }) => {
-        if (openSockets === 0) push.gates.scan?.markDown();
-      },
-      onError: ({ endpoint, error }) => {
-        process.stderr.write(`[univ4_fluid_runner] ws newHeads warning (${endpoint}): ${error}\n`);
-      },
-    });
-  }
-
-  await loop.trigger();
   const timer = setInterval(() => {
-    if (!push.set.onPollTick()) return;
+    if (stopped || !push.set.onPollTick()) return;
     pollDue = true;
     void loop.trigger();
   }, cfg.pollMs);
-
   const shutdown = () => {
+    if (stopped) return;
+    stopped = true;
     clearInterval(timer);
     if (wsTrigger) wsTrigger.close();
     live?.close();
@@ -3450,6 +3442,39 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
+
+  // The stream opens only now, with every control already armed.
+  if (!cfg.useSample && cfg.wsUrls.length > 0) {
+    try {
+      wsTrigger = createWsNewHeadsTrigger({
+        urls: cfg.wsUrls,
+        expectedChainId: Number(cfg.scanChainId),
+        WebSocketImpl: deps.WebSocketImpl ?? globalThis.WebSocket,
+        env: scanEnv,
+        onHead: (h) => {
+          if (stopped) return false;
+          const ts = h.timestampS !== null && h.timestampS !== undefined ? h.timestampS * 1000n : null;
+          const gate = push.gates.scan;
+          if (gate && !gate.offer({ ...h, seq: h.number, timestampMs: ts, hash: h.hash ?? null })) return false; // exact repeat (fan-in): no extra wake
+          push.set.notePush();
+          void loop.trigger();
+          return true;
+        },
+        onClose: ({ openSockets }) => {
+          if (openSockets === 0) push.gates.scan?.markDown();
+        },
+        onError: ({ endpoint, error }) => {
+          process.stderr.write(`[univ4_fluid_runner] ws newHeads warning (${endpoint}): ${error}\n`);
+        },
+      });
+    } catch (err) {
+      shutdown();
+      throw err;
+    }
+  }
+
+  void loop.trigger(); // the first cycle (polled); main() returns once THAT cycle is done, whatever the stream does
+  await firstCycle;
   return { ok: true, exitCode: 0, loop, wsTrigger, stop: shutdown };
 }
 

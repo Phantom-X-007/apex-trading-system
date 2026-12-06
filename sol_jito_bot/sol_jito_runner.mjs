@@ -2269,41 +2269,85 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
 
   runtime.start();
   if (tipFloorFeed) tipFloorFeed.start();
-  const solPush = createSolPushTrigger({
-    busConfig: cfg.pushBus ?? null,
-    pollMs: cfg.pollMs,
-    onTrigger: () => void loop.trigger(),
+  const { loop, stop: shutdown } = await startSolPushLoop({
+    cfg,
+    deps,
     log,
-    ...(deps.nowFn ? { now: deps.nowFn } : {}),
-    connectImpl: deps.busConnectImpl,
+    label: "armed scan",
+    runCycle: () => runScanOnce(argsForCycle()),
+    onStop: () => {
+      if (speedStack) speedStack.stop();
+      if (tipFloorFeed) tipFloorFeed.stop();
+      runtime.release();
+      process.removeListener("exit", releaseOnExit);
+    },
+  });
+  return { ok: true, exitCode: 0, armed: true, loop, stop: shutdown, runtime, speedStack, opportunityProducer, tipFloorFeed };
+}
+
+/**
+ * W68 round 5 (Gemini P1, starvation): the one loop shape both sol_jito main() paths (armed and disarmed) run. The poll
+ * timer and the SIGINT / SIGTERM handlers are in place BEFORE the relay bus opens; the first cycle is started and only
+ * IT is awaited (a one-shot latch), never the coalesced loop going idle (its trigger() drains until idle, which a steady
+ * stream of bus wakes can postpone forever). After stop() every queued run is a no-op and no bus event wakes anything.
+ * Resolves to { loop, solPush, stop } once the first cycle is done.
+ */
+async function startSolPushLoop({ cfg, deps, log, label, runCycle, onStop }) {
+  let stopped = false;
+  let solPush = null;
+  let firstCycleDone;
+  const firstCycle = new Promise((resolve) => {
+    firstCycleDone = resolve;
   });
   const loop = createCoalescedLoop(
     async () => {
-      if (!(await solPush.beginCycle())) return;
-      await runScanOnce(argsForCycle());
+      try {
+        if (stopped || !(await solPush.beginCycle()) || stopped) return;
+        await runCycle();
+      } finally {
+        firstCycleDone();
+      }
     },
     {
       onError: (err) => {
-        log(`[sol_jito_runner] armed scan error: ${errText(err, 200)}\n`);
+        log(`[sol_jito_runner] ${label} error: ${errText(err, 200)}\n`);
       },
     },
   );
-  await loop.trigger();
   const timer = setInterval(() => {
-    if (solPush.pollTick()) void loop.trigger();
+    if (!stopped && solPush?.pollTick()) void loop.trigger();
   }, cfg.pollMs);
-  const shutdown = () => {
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
     clearInterval(timer);
-    solPush.close();
-    if (speedStack) speedStack.stop();
-    if (tipFloorFeed) tipFloorFeed.stop();
-    runtime.release();
-    process.removeListener("exit", releaseOnExit);
+    solPush?.close();
+    process.removeListener("SIGINT", stop);
+    process.removeListener("SIGTERM", stop);
+    onStop();
     process.exitCode = 0;
   };
-  process.once("SIGINT", shutdown);
-  process.once("SIGTERM", shutdown);
-  return { ok: true, exitCode: 0, armed: true, loop, stop: shutdown, runtime, speedStack, opportunityProducer, tipFloorFeed };
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+  try {
+    solPush = createSolPushTrigger({
+      busConfig: cfg.pushBus ?? null,
+      pollMs: cfg.pollMs,
+      onTrigger: () => {
+        if (!stopped) void loop.trigger();
+      },
+      log,
+      ...(deps.nowFn ? { now: deps.nowFn } : {}),
+      connectImpl: deps.busConnectImpl,
+      ...(deps.pushMinWakeSpacingMs !== undefined ? { minWakeSpacingMs: deps.pushMinWakeSpacingMs } : {}),
+    });
+  } catch (err) {
+    stop();
+    throw err;
+  }
+  void loop.trigger(); // the first cycle (polled)
+  await firstCycle;
+  return { loop, solPush, stop };
 }
 
 // -----------------------------------------------------------------------------
@@ -2517,40 +2561,17 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   }
 
   if (tipFloorFeed) tipFloorFeed.start();
-  const solPush = createSolPushTrigger({
-    busConfig: cfg.pushBus ?? null,
-    pollMs: cfg.pollMs,
-    onTrigger: () => void loop.trigger(),
+  const { loop, stop: shutdown } = await startSolPushLoop({
+    cfg,
+    deps,
     log: (s) => process.stderr.write(s),
-    ...(deps.nowFn ? { now: deps.nowFn } : {}),
-    connectImpl: deps.busConnectImpl,
+    label: "scan",
+    runCycle: () => runScanOnce(scanArgs),
+    onStop: () => {
+      if (speedStack) speedStack.stop();
+      if (tipFloorFeed) tipFloorFeed.stop();
+    },
   });
-  const loop = createCoalescedLoop(
-    async () => {
-      if (!(await solPush.beginCycle())) return;
-      await runScanOnce(scanArgs);
-    },
-    {
-      onError: (err) => {
-        process.stderr.write(`[sol_jito_runner] scan error: ${errText(err, 200)}\n`);
-      },
-    },
-  );
-
-  await loop.trigger();
-  const timer = setInterval(() => {
-    if (solPush.pollTick()) void loop.trigger();
-  }, cfg.pollMs);
-
-  const shutdown = () => {
-    clearInterval(timer);
-    solPush.close();
-    if (speedStack) speedStack.stop();
-    if (tipFloorFeed) tipFloorFeed.stop();
-    process.exitCode = 0;
-  };
-  process.once("SIGINT", shutdown);
-  process.once("SIGTERM", shutdown);
   return { ok: true, exitCode: 0, loop, stop: shutdown, speedStack, tipFloorFeed };
 }
 

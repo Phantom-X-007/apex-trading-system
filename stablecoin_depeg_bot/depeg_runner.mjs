@@ -1820,8 +1820,11 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
               const gate = push.gates[chainName];
               if (gate && !gate.offer(evmHeadToGateHead(h))) return false; // exact repeat (fan-in): no extra wake
               push.set.notePush();
-              runner.trigger();
-              triggerWake();
+              // W68 round 5 (Gemini P1, starvation): a head only wakes the while loop below; it never calls
+              // runner.trigger() itself. The loop is then the coalesced runner's ONLY caller, so each `await
+              // runner.trigger()` is exactly one run and the poll deadline, maxCycles and SIGTERM are re-checked after
+              // every cycle, whatever the head rate.
+              if (!stop) triggerWake();
               return true;
             },
             onClose: ({ openSockets }) => {

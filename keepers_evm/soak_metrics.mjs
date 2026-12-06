@@ -21,7 +21,7 @@
  *                                    class that looks like it could carry a secret is counted as "Redacted"
  *   scanLatencyMs                    {p50, p95, max, samples, window}: nearest-rank over the last `window` cycles
  *   metricsFaultsTotal               faults inside this module (counted, never raised)
- *   pushTrigger                      OPTIONAL (W68): the runner's push-trigger health (`apex.push_trigger.v1`, see
+ *   pushTrigger                      OPTIONAL (W68): the runner's push-trigger health (`apex.push_trigger.v2`, see
  *                                    keepers_evm/push_trigger.mjs) when the runner attached one; absent otherwise
  * No floats are used for money: profit totals are BigInt, serialised as decimal strings.
  *

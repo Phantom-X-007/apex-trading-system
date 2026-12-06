@@ -3288,29 +3288,39 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   KEEPER_SOAK_METRICS.attachPushTrigger(() => push.set.health());
   let pollDue = true; // the first cycle always runs
 
+  // W68 round 5 (Gemini P1, starvation): the poll timer, the SIGINT / SIGTERM handlers and the maxCycles check are all in
+  // place BEFORE any stream opens, and nothing on the startup or control path awaits the coalesced loop (its trigger()
+  // drains until idle, which a steady stream of wakes can postpone forever). `stopped` makes every run queued after
+  // shutdown a no-op, so a stream can never extend the process past SIGTERM / maxCycles.
   let cycles = 0;
+  let stopped = false;
   let onCycleDone = null;
   const loop = createCoalescedLoop(
     async () => {
+      if (stopped) return;
       const woken = await push.set.takeWakes();
+      if (stopped) return; // shut down during the wake spacing
       const polled = pollDue;
       pollDue = false;
       if (!polled && Object.keys(woken).length === 0) return; // a queued run whose wake an earlier cycle consumed
       cycles += 1;
-      const out = await runKeeperCycle({
-        config,
-        breaker,
-        ethRpc: deps.ethRpc ?? null,
-        baseRpc: deps.baseRpc ?? null,
-        now: deps.now ?? (() => Date.now()),
-        live,
-        cascade: deps.cascade ?? null,
-        backrunMultihop: deps.backrunMultihop ?? null,
-      });
-      stdout.write(
-        `${redactUrl(JSON.stringify({ ts: out.updatedUtc, mode: out.mode, halted: out.breaker.halted, totalReady: out.totalReady, durationMs: out.durationMs }))}\n`,
-      );
-      if (typeof onCycleDone === "function") onCycleDone();
+      try {
+        const out = await runKeeperCycle({
+          config,
+          breaker,
+          ethRpc: deps.ethRpc ?? null,
+          baseRpc: deps.baseRpc ?? null,
+          now: deps.now ?? (() => Date.now()),
+          live,
+          cascade: deps.cascade ?? null,
+          backrunMultihop: deps.backrunMultihop ?? null,
+        });
+        stdout.write(
+          `${redactUrl(JSON.stringify({ ts: out.updatedUtc, mode: out.mode, halted: out.breaker.halted, totalReady: out.totalReady, durationMs: out.durationMs }))}\n`,
+        );
+      } finally {
+        if (typeof onCycleDone === "function") onCycleDone(); // a failed cycle still counts toward maxCycles
+      }
     },
     {
       onError: (err) => {
@@ -3329,6 +3339,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       WebSocketImpl: deps.WebSocketImpl ?? globalThis.WebSocket,
       env: scanEnv,
       onHead: (h) => {
+        if (stopped) return false;
         const gate = push.gates[label];
         if (gate && !gate.offer(evmHeadToGateHead(h))) return false; // exact repeat (fan-in): no extra wake
         push.set.notePush();
@@ -3344,47 +3355,48 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     });
     wsTriggers.push(trig);
   };
-  startWs(config.ethWsUrls, "ethereum", 1);
-  startWs(config.baseWsUrls, "base", 8453);
 
-  await loop.trigger();
-  if (deps.maxCycles !== undefined && cycles >= deps.maxCycles) {
+  let resolveDone;
+  const done = new Promise((resolve) => {
+    resolveDone = resolve;
+  });
+  let timer = null;
+  const finish = (code) => {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(timer);
+    onCycleDone = null;
     for (const t of wsTriggers) t.close();
     live?.close();
-    return 0;
+    process.removeListener("SIGINT", shutdown);
+    process.removeListener("SIGTERM", shutdown);
+    resolveDone(code);
+  };
+  const shutdown = () => {
+    stdout.write("[keeper_runner] shutting down cleanly\n");
+    finish(0);
+  };
+  onCycleDone = () => {
+    if (deps.maxCycles !== undefined && cycles >= deps.maxCycles) finish(0);
+  };
+  timer = setInterval(() => {
+    if (stopped || !push.set.onPollTick()) return;
+    pollDue = true;
+    void loop.trigger();
+  }, config.pollMs);
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+
+  // Streams open only now, with every control already armed; the first cycle is started, never awaited.
+  try {
+    startWs(config.ethWsUrls, "ethereum", 1);
+    startWs(config.baseWsUrls, "base", 8453);
+  } catch (err) {
+    finish(1);
+    throw err;
   }
-
-  return await new Promise((resolve) => {
-    let settled = false;
-    const finish = (code) => {
-      if (settled) return;
-      settled = true;
-      clearInterval(timer);
-      onCycleDone = null;
-      for (const t of wsTriggers) t.close();
-      live?.close();
-      process.removeListener("SIGINT", shutdown);
-      process.removeListener("SIGTERM", shutdown);
-      resolve(code);
-    };
-    const checkMax = () => {
-      if (deps.maxCycles !== undefined && cycles >= deps.maxCycles) finish(0);
-    };
-    onCycleDone = checkMax;
-    const timer = setInterval(() => {
-      if (!push.set.onPollTick()) return;
-      pollDue = true;
-      void loop.trigger();
-    }, config.pollMs);
-
-    const shutdown = () => {
-      stdout.write("[keeper_runner] shutting down cleanly\n");
-      finish(0);
-    };
-    process.on("SIGINT", shutdown);
-    process.on("SIGTERM", shutdown);
-    checkMax();
-  });
+  void loop.trigger();
+  return await done;
 }
 
 const isDirectRun =
