@@ -144,6 +144,9 @@ export function createLiveRefPriceStreamAdapter({
   monoMs = () => performance.now(),
   onPriceUpdate = null,
   onError = null,
+  // W68: called on every socket close while the adapter is open (the runner's push gate goes down at once, so the
+  // poll fallback resumes on its next tick instead of after the stale window).
+  onClose = null,
   reconnectDelayMs = 1_500,
   maxReconnectDelayMs = 30_000,
   // Publisher-time staleness bound applied AT PARSE (pyth_hermes): a frame whose publish_time is older than this (+1 s
@@ -421,7 +424,11 @@ export function createLiveRefPriceStreamAdapter({
     };
 
     const handleClose = () => {
-      if (socket === ws) socket = null;
+      const wasCurrent = socket === ws;
+      if (wasCurrent) socket = null;
+      if (!closed && wasCurrent && typeof onClose === "function") {
+        try { onClose({ endpoint: endpoint.redacted }); } catch { /* observer never breaks reconnects */ }
+      }
       if (!closed) scheduleReconnect();
     };
 

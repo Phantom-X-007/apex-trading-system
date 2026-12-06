@@ -1032,7 +1032,11 @@ export function createWsNewHeadsTrigger({
   }
 
   let closed = false;
+  // W68: the watermark (highestBlock / highestHash) moves only when onHead does not return false (the push gate refused
+  // the head), so a bad endpoint's future / stale / undated head can never mask later honest heads; a same-height head
+  // with a different hash (reorg, or another endpoint on the canonical fork) is passed on too.
   let highestBlock = null;
+  let highestHash = null;
   let headsReceived = 0;
   let triggersEmitted = 0;
   let errorCount = 0;
@@ -1100,11 +1104,14 @@ export function createWsNewHeadsTrigger({
       const timestampS = typeof h.timestamp === "string" && HEX_QTY_RE.test(h.timestamp) ? BigInt(h.timestamp) : null;
       const baseFeePerGas = typeof h.baseFeePerGas === "string" && HEX_QTY_RE.test(h.baseFeePerGas) ? BigInt(h.baseFeePerGas) : null;
       headsReceived++;
-      if (highestBlock === null || number > highestBlock) {
-        highestBlock = number;
+      const hash = typeof h.hash === "string" && /^0x[0-9a-fA-F]{64}$/.test(h.hash) ? h.hash.toLowerCase() : null;
+      const sameHeightNewHash = highestBlock !== null && number === highestBlock && hash !== null && hash !== highestHash;
+      if (highestBlock === null || number > highestBlock || sameHeightNewHash) {
         triggersEmitted++;
-        const hash = typeof h.hash === "string" && /^0x[0-9a-fA-F]{64}$/.test(h.hash) ? h.hash.toLowerCase() : null;
-        onHead({ endpoint: ep.redacted, number, timestampS, baseFeePerGas, hash });
+        if (onHead({ endpoint: ep.redacted, number, timestampS, baseFeePerGas, hash }) !== false) {
+          highestBlock = number;
+          highestHash = hash;
+        }
       }
     };
 
@@ -1971,7 +1978,10 @@ export async function runScanOnce({
   const scanAtMs = now();
   const breakerStatus = safetyBreaker.check();
 
-  let rpcHead = wsHead && typeof wsHead.number === "bigint" ? wsHead : null;
+  // W68: a WS newHeads head is a WAKE-UP only (it sets triggerSource). The cycle head, and with it the block every
+  // hydration read is pinned to, always comes from the bot's own HTTP RPC (getLatestBlockSummary), never from a bare
+  // pushed block number that carried no verified hash / timestamp.
+  let rpcHead = null;
   let rpcError = null;
   // Every client is bound to the chain it serves: the scan list to UNIV4_FLUID_SCAN_CHAIN_ID (default 1), so an
   // endpoint reporting another chain is dead and its head is never adopted.
@@ -1990,7 +2000,7 @@ export async function runScanOnce({
     }
   })() : null;
 
-  if (activeRpc && breakerStatus.ok && !rpcHead) {
+  if (activeRpc && breakerStatus.ok) {
     try {
       rpcHead = await activeRpc.getLatestBlockSummary();
     } catch (err) {
@@ -1998,7 +2008,7 @@ export async function runScanOnce({
     }
   }
 
-  // A WebSocket head carries `number`, getLatestBlockSummary() carries `blockNumber`: both pin the cycle's reads.
+  // getLatestBlockSummary() carries `blockNumber` (an injected test rpc may carry `number`): it pins the cycle's reads.
   const rawHeadNumber = rpcHead?.blockNumber ?? rpcHead?.number;
   const headNumber = typeof rawHeadNumber === "bigint" && rawHeadNumber > 0n ? rawHeadNumber : null;
 
@@ -3309,8 +3319,9 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     }
   }
 
-  // W68 push-by-default: the newHeads stream on the scan chain triggers (and pins) cycles; the poll timer runs a cycle
-  // only while the stream is missing / stale / awaiting a gap catch-up, or discovery scans another chain. The fallback
+  // W68 push-by-default: the newHeads stream on the scan chain wakes cycles (each cycle still reads its head from the
+  // HTTP RPC); the poll timer runs a cycle only while the stream is missing / stale / awaiting a gap catch-up, or
+  // discovery scans another chain. The fallback
   // poll stays 3,000 ms here: Ethereum's 12 s blocks and a pinned discovery cycle make 1 s polling ~3x the RPC for
   // ~1 s mean detection; UNIV4_FLUID_WS_URLS is the lever. See push_trigger.mjs.
   const discoveryChainId = cfg.discovery && !cfg.useSample ? Number(cfg.discovery.chainId ?? 1) : null;
@@ -3363,9 +3374,11 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       env: scanEnv,
       onHead: (h) => {
         const ts = h.timestampS !== null && h.timestampS !== undefined ? h.timestampS * 1000n : null;
-        if (!push.gates.scan?.offer({ ...h, seq: h.number, timestampMs: ts, hash: h.hash ?? null })) return;
+        const gate = push.gates.scan;
+        if (gate && !gate.offer({ ...h, seq: h.number, timestampMs: ts, hash: h.hash ?? null })) return false; // refused: keep the trigger watermark
         push.set.notePush();
         void loop.trigger();
+        return true;
       },
       onClose: ({ openSockets }) => {
         if (openSockets === 0) push.gates.scan?.markDown();

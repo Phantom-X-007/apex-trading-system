@@ -56,16 +56,16 @@ test("relay bus: deltas trigger, heartbeats do not, a gap forces a catch-up cycl
   send({ seq: 2, topic: "heartbeat", payload: { slot: "300000002" } });
   send({ seq: 3, topic: "logs", payload: {} });
   await settle();
-  assert.equal(triggers, 1, "heartbeats only prove the bus live; other topics are filtered");
+  assert.equal(triggers, 1, "heartbeats and other topics only prove the bus live (their seq still counts)");
   assert.equal(p.pollTick(), false, "live bus suppresses the poll");
-  send({ seq: 3, topic: "sol_delta", payload: { contentChanged: true } });
+  send({ seq: 4, topic: "sol_delta", payload: { contentChanged: true } });
   await settle();
   assert.equal(triggers, 2);
   assert.equal(await p.beginCycle(), true);
-  send({ seq: 4, topic: "sol_delta", payload: { contentChanged: false } });
+  send({ seq: 5, topic: "sol_delta", payload: { contentChanged: false } });
   await settle();
   assert.equal(triggers, 2, "an unchanged account write starts no cycle");
-  send({ seq: 9, topic: "heartbeat", payload: { slot: "300000009" } }); // 5..8 dropped
+  send({ seq: 10, topic: "heartbeat", payload: { slot: "300000010" } }); // 6..9 dropped
   await settle();
   assert.equal(triggers, 3, "a bus gap forces a catch-up cycle");
   assert.equal(await p.beginCycle(), true);
@@ -79,4 +79,57 @@ test("relay bus: deltas trigger, heartbeats do not, a gap forces a catch-up cycl
   assert.equal(h.healthy, false);
   assert.equal(h.mode, "poll_fallback");
   assert.equal(await p.beginCycle(), true);
+});
+
+test("W68 round 2: one bus seq across ALL topics -> no false gaps, no cycle per heartbeat; a close re-enables the poll at once", async (t) => {
+  let sock = null;
+  const server = net.createServer((s) => {
+    sock = s;
+    s.on("error", () => {});
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const clock = { t: 1_800_000_000_000 };
+  let triggers = 0;
+  const p = createSolPushTrigger({
+    busConfig: { port: server.address().port, host: "127.0.0.1" },
+    pollMs: 1000,
+    onTrigger: () => { triggers += 1; },
+    now: () => clock.t,
+  });
+  t.after(() => {
+    p.close();
+    return new Promise((r) => server.close(r));
+  });
+  for (let i = 0; i < 100 && !sock; i += 1) await new Promise((r) => setTimeout(r, 10));
+  const send = (o) => sock.write(`${JSON.stringify(o)}\n`);
+  const settle = () => new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(await p.beginCycle(), true, "initial polled cycle");
+  send({ seq: 1, topic: "heartbeat", payload: { slot: "1" } }); // first event after connect: one catch-up cycle
+  await settle();
+  assert.equal(await p.beginCycle(), true);
+  const before = triggers;
+  // the relay interleaves every topic on ONE contiguous sequence
+  send({ seq: 2, topic: "meme_frame", line: "{}" });
+  send({ seq: 3, topic: "heartbeat", payload: { slot: "2" } });
+  send({ seq: 4, topic: "logs", payload: {} });
+  send({ seq: 5, topic: "meme_frame", line: "{}" });
+  send({ seq: 6, topic: "heartbeat", payload: { slot: "3" } });
+  await settle();
+  assert.equal(triggers, before, "no topic but a changed sol_delta starts a cycle");
+  assert.equal(p.set.health().streams[0].gapsTotal, 0, "interleaved topics are not gaps");
+  assert.equal(await p.beginCycle(), false, "a heartbeat never runs a scan");
+  send({ seq: 7, topic: "sol_delta", payload: { contentChanged: true } });
+  await settle();
+  assert.equal(triggers, before + 1);
+  assert.equal(await p.beginCycle(), true);
+  assert.equal(p.set.health().streams[0].lastSeq, "7");
+  assert.equal(p.pollTick(), false, "live bus suppresses the poll");
+
+  sock.destroy(); // relay goes away: the clock does not move, yet the poll resumes on the very next tick
+  await settle();
+  const h = p.set.health();
+  assert.equal(h.streams[0].state, "disconnected");
+  assert.equal(h.streams[0].disconnects, 1);
+  assert.equal(p.pollTick(), true, "a closed bus re-enables the poll immediately");
 });

@@ -8,10 +8,13 @@
  *
  *   createPushHeadGate      one gate per stream (chain). Pure state machine, no I/O of its own.
  *     offer(head)           sync, called from the stream callback. Drops duplicates / regressions (multi-endpoint fan-in),
- *                           drops heads older than the bot's freshness bound (`maxHeadAgeMs`) or dated in the future,
- *                           then stores the head in a ONE-slot latest-wins buffer (a burst never queues stale heads).
- *                           A sequence jump in the STREAM (missed block / checkpoint / bus seq) is recorded as a gap and
- *                           arms a catch-up.
+ *                           drops heads older than the bot's freshness bound (`maxHeadAgeMs`), dated in the future, or
+ *                           (with a freshness bound set) carrying no timestamp at all, BEFORE the head touches the
+ *                           sequence watermark (a rejected head never poisons it), then stores the head in a ONE-slot
+ *                           latest-wins buffer (a burst never queues stale heads). A sequence jump in the STREAM (missed
+ *                           block / checkpoint / bus seq) is recorded as a gap and arms a catch-up; a same-height head with
+ *                           a different 32-byte hash (reorg / second provider on the canonical fork) is admitted and also
+ *                           arms a catch-up, so a canonical head can clear a catch-up that a fork head left pending.
  *     take()                async, called at cycle start. Returns the latest pending head, or null. With a catch-up armed
  *                           it first runs the gate's `catchUp` (a pinned read AT that head, e.g. eth_getBlockByNumber +
  *                           hash match); a failed catch-up admits nothing and keeps the gate unhealthy (poll fallback on)
@@ -23,7 +26,8 @@
  *                           stream) and `health()` (the `pushTrigger` block embedded in keeper_status.json via the
  *                           shared SoakMetrics snapshot).
  *   pinnedEvmBlockRead      the EVM catch-up read: eth_getBlockByNumber(<head>, false) on the bot's own read-only
- *                           HTTP RPC list, hash-matched against the pushed head (a reorg / divergent provider fails).
+ *                           HTTP RPC list, hash-matched against the pushed head's REQUIRED 32-byte hash (a reorg /
+ *                           divergent provider fails) and age-checked on the RPC block's own timestamp.
  *   (the Solana relay's loopback event-bus reader lives in loopback_bus_trigger.mjs: no socket module is loaded here)
  *
  * Observation / trigger only: nothing here signs, sends, reads keys or arming flags, or changes a freshness rule. Every
@@ -99,6 +103,7 @@ export function createPushHeadGate({
   if (catchUp !== null && typeof catchUp !== "function") throw new TypeError("catchUp must be a function");
 
   let lastSeq = null;
+  let lastHash = null;
   let lastAdmittedSeq = null;
   let autoSeq = 0n;
   let pending = null;
@@ -110,12 +115,13 @@ export function createPushHeadGate({
   let lastCatchUpReason = null;
   let wasHealthy = false;
   const c = {
-    headsOffered: 0, duplicates: 0, invalidHeads: 0, staleHeadsRejected: 0, futureHeadsRejected: 0, coalescedDropped: 0,
-    gapsTotal: 0, missedTotal: 0n, catchUpsOk: 0, catchUpFailures: 0, admitted: 0, staleEpisodes: 0, disconnects: 0,
+    headsOffered: 0, duplicates: 0, invalidHeads: 0, staleHeadsRejected: 0, futureHeadsRejected: 0, missingTimestampRejected: 0,
+    sameHeightReorgs: 0, coalescedDropped: 0, gapsTotal: 0, missedTotal: 0n, catchUpsOk: 0, catchUpFailures: 0, admitted: 0, staleEpisodes: 0, disconnects: 0,
   };
 
   function ageRejects(h, t) {
-    if (h.timestampMs === null) return null;
+    // With a freshness bound, a head that cannot prove its age is refused (never fail-open).
+    if (h.timestampMs === null) return maxAge !== null ? "no_timestamp" : null;
     if (h.timestampMs - t > MAX_HEAD_AHEAD_MS) return "future";
     if (maxAge !== null && t - h.timestampMs > maxAge) return "stale";
     return null;
@@ -139,8 +145,27 @@ export function createPushHeadGate({
       seq = raw.seq !== undefined && toSeq(raw.seq) !== null ? toSeq(raw.seq) : autoSeq;
     }
     c.headsOffered += 1;
-    if (lastSeq !== null && seq <= lastSeq) {
+    const hash = typeof raw.hash === "string" && HASH_RE.test(raw.hash) ? raw.hash.toLowerCase() : null;
+    // Same height, different 32-byte hash: a reorg, or a second provider on the canonical fork after a fork head.
+    const sameHeightReorg = gapDetection && lastSeq !== null && seq === lastSeq && hash !== null && lastHash !== null && hash !== lastHash;
+    if (lastSeq !== null && (seq < lastSeq || (seq === lastSeq && !sameHeightReorg))) {
       c.duplicates += 1;
+      return false;
+    }
+    const head = { ...raw, seq, timestampMs: toMs(raw.timestampMs), hash, receivedAtMs: t };
+    // Age first: a rejected (future / stale / undated) head never moves the watermark nor arms a catch-up, so a bad
+    // provider's far-future head cannot make every later honest head look like a duplicate.
+    const rej = ageRejects(head, t);
+    if (rej === "future") {
+      c.futureHeadsRejected += 1;
+      return false;
+    }
+    if (rej === "stale") {
+      c.staleHeadsRejected += 1;
+      return false;
+    }
+    if (rej === "no_timestamp") {
+      c.missingTimestampRejected += 1;
       return false;
     }
     // Gap = the STREAM skipped sequence numbers (missed block / checkpoint / bus seq), not heads this gate coalesced.
@@ -151,17 +176,12 @@ export function createPushHeadGate({
       lastGap = { fromSeq: (lastSeq + 1n).toString(), toSeq: (seq - 1n).toString(), missed: missed.toString(), atMs: t };
       needCatchUp = true;
     }
+    if (sameHeightReorg) {
+      c.sameHeightReorgs += 1;
+      needCatchUp = true; // the pinned read (when the stream has one) verifies the replacement head's hash
+    }
     lastSeq = seq;
-    const head = { ...raw, seq, timestampMs: toMs(raw.timestampMs), hash: typeof raw.hash === "string" ? raw.hash : null, receivedAtMs: t };
-    const rej = ageRejects(head, t);
-    if (rej === "future") {
-      c.futureHeadsRejected += 1;
-      return false;
-    }
-    if (rej === "stale") {
-      c.staleHeadsRejected += 1;
-      return false;
-    }
+    lastHash = hash;
     lastFreshEventMs = t;
     down = false;
     if (!trigger && !needCatchUp) return false;
@@ -183,7 +203,7 @@ export function createPushHeadGate({
       if (needCatchUp && catchUp) {
         let res;
         try {
-          res = await catchUp({ label, head: h, gap: lastGap });
+          res = await catchUp({ label, head: h, gap: lastGap, maxHeadAgeMs: maxAge });
         } catch (err) {
           res = { ok: false, reason: reasonOf(err) };
         }
@@ -270,6 +290,7 @@ export function createPushHeadGate({
      */
     resetSequence() {
       lastSeq = null;
+      lastHash = null;
       lastAdmittedSeq = null;
       needCatchUp = true;
     },
@@ -337,13 +358,17 @@ export function catchUpRpcUrlAllowed(url) {
 
 /**
  * Pinned catch-up read for an EVM head: eth_getBlockByNumber(<seq>, false) on each read-only HTTP RPC in turn until one
- * returns that exact block. With `expectedHash` the hash must match (a reorged / divergent provider fails closed). A
- * provider one block behind the WS stream gets `attempts` tries `retryDelayMs` apart. Never throws, never returns a URL.
+ * returns that exact block. `expectedHash` (32 bytes) is REQUIRED and must match (a missing hash, or a reorged /
+ * divergent provider, fails closed). The matched block's own timestamp must be present, not more than MAX_HEAD_AHEAD_MS
+ * ahead of `now()` and, with `maxAgeMs`, not older than that. A provider one block behind the WS stream gets `attempts`
+ * tries `retryDelayMs` apart. Never throws, never returns a URL.
  */
 export async function pinnedEvmBlockRead({
   urls = [],
   blockNumber,
   expectedHash = null,
+  maxAgeMs = null,
+  now = Date.now,
   fetchImpl = globalThis.fetch,
   timeoutMs = 1_500,
   attempts = 2,
@@ -354,6 +379,9 @@ export async function pinnedEvmBlockRead({
   const list = (Array.isArray(urls) ? urls : []).filter(catchUpRpcUrlAllowed);
   if (list.length === 0 || typeof fetchImpl !== "function") return { ok: false, reason: "NO_CATCH_UP_RPC" };
   const want = typeof expectedHash === "string" && HASH_RE.test(expectedHash) ? expectedHash.toLowerCase() : null;
+  if (want === null) return { ok: false, reason: "NO_EXPECTED_HASH" };
+  const maxAge = maxAgeMs === null || maxAgeMs === undefined ? null : Math.floor(Number(maxAgeMs));
+  if (maxAge !== null && (!Number.isSafeInteger(maxAge) || maxAge <= 0)) return { ok: false, reason: "BAD_MAX_AGE" };
   const tag = `0x${seq.toString(16)}`;
   let reason = "RPC_ERROR";
   for (let attempt = 0; attempt < Math.max(1, attempts); attempt += 1) {
@@ -379,11 +407,17 @@ export async function pinnedEvmBlockRead({
           continue;
         }
         const hash = typeof b.hash === "string" && HASH_RE.test(b.hash) ? b.hash.toLowerCase() : null;
-        if (want && hash !== want) {
+        if (hash !== want) {
           reason = "HASH_MISMATCH";
           continue;
         }
+        // Hash matched: this IS the pushed block, so its timestamp is the same on every provider. Judge it once.
         const timestampS = typeof b.timestamp === "string" && HEX_QTY_RE.test(b.timestamp) ? BigInt(b.timestamp) : null;
+        if (timestampS === null || timestampS === 0n) return { ok: false, reason: "NO_TIMESTAMP" };
+        const tsMs = Number(timestampS) * 1000;
+        const t = safeNow(now);
+        if (tsMs - t > MAX_HEAD_AHEAD_MS) return { ok: false, reason: "FUTURE_BLOCK" };
+        if (maxAge !== null && t - tsMs > maxAge) return { ok: false, reason: "STALE_BLOCK" };
         return { ok: true, reason: "OK", blockNumber: seq, hash, timestampS };
       } catch {
         reason = "RPC_ERROR";
@@ -395,9 +429,13 @@ export async function pinnedEvmBlockRead({
   return { ok: false, reason };
 }
 
-/** `catchUp` for an EVM newHeads gate, bound to the bot's read-only HTTP RPC list for that chain. */
-export function createEvmCatchUp({ urls = [], fetchImpl = globalThis.fetch, timeoutMs = 1_500, attempts = 2, retryDelayMs = 150 } = {}) {
-  return ({ head }) => pinnedEvmBlockRead({ urls, blockNumber: head.seq, expectedHash: head.hash, fetchImpl, timeoutMs, attempts, retryDelayMs });
+/**
+ * `catchUp` for an EVM newHeads gate, bound to the bot's read-only HTTP RPC list for that chain. The age bound is
+ * `maxAgeMs` when given, else the calling gate's own `maxHeadAgeMs`.
+ */
+export function createEvmCatchUp({ urls = [], fetchImpl = globalThis.fetch, timeoutMs = 1_500, attempts = 2, retryDelayMs = 150, maxAgeMs = null, now = Date.now } = {}) {
+  return ({ head, maxHeadAgeMs = null }) =>
+    pinnedEvmBlockRead({ urls, blockNumber: head.seq, expectedHash: head.hash, maxAgeMs: maxAgeMs ?? maxHeadAgeMs ?? null, now, fetchImpl, timeoutMs, attempts, retryDelayMs });
 }
 
 /** Adapts a bot's newHeads `onHead` payload ({ blockNumber, timestampS, hash }) to a gate head. */
@@ -454,7 +492,7 @@ export function createEvmPushSet({ chains = [], pollMs = null, now = Date.now, f
       staleAfterMs: prof.staleAfterMs ?? null,
       maxHeadAgeMs: ch.maxHeadAgeMs ?? prof.maxHeadAgeMs,
       now,
-      catchUp: catchUpFactory ? catchUpFactory(ch) : createEvmCatchUp({ urls: ch.rpcUrls ?? [], fetchImpl }),
+      catchUp: catchUpFactory ? catchUpFactory(ch) : createEvmCatchUp({ urls: ch.rpcUrls ?? [], fetchImpl, now }),
     });
   }
   const set = createPushTriggerSet({ gates: Object.values(gates), coversAllChains: covers, pollMs, now });

@@ -207,7 +207,11 @@ export function createWsNewHeadsTrigger({
   }
 
   let closed = false;
+  // W68: the watermark (highestBlock / highestHash) moves only when onHead does not return false (the push gate refused
+  // the head), so a bad endpoint's future / stale / undated head can never mask later honest heads; a same-height head
+  // with a different hash (reorg, or another endpoint on the canonical fork) is passed on too.
   let highestBlock = null;
+  let highestHash = null;
   let headsReceived = 0;
   let triggersEmitted = 0;
   let errorCount = 0;
@@ -275,11 +279,14 @@ export function createWsNewHeadsTrigger({
       const timestampS = typeof h.timestamp === "string" && HEX_QTY_RE.test(h.timestamp) ? BigInt(h.timestamp) : null;
       const baseFeePerGas = typeof h.baseFeePerGas === "string" && HEX_QTY_RE.test(h.baseFeePerGas) ? BigInt(h.baseFeePerGas) : null;
       headsReceived++;
-      if (highestBlock === null || number > highestBlock) {
-        highestBlock = number;
+      const hash = typeof h.hash === "string" && /^0x[0-9a-fA-F]{64}$/.test(h.hash) ? h.hash.toLowerCase() : null;
+      const sameHeightNewHash = highestBlock !== null && number === highestBlock && hash !== null && hash !== highestHash;
+      if (highestBlock === null || number > highestBlock || sameHeightNewHash) {
         triggersEmitted++;
-        const hash = typeof h.hash === "string" && /^0x[0-9a-fA-F]{64}$/.test(h.hash) ? h.hash.toLowerCase() : null;
-        onHead({ endpoint: ep.redacted, number, timestampS, baseFeePerGas, hash, rawHead: h });
+        if (onHead({ endpoint: ep.redacted, number, timestampS, baseFeePerGas, hash, rawHead: h }) !== false) {
+          highestBlock = number;
+          highestHash = hash;
+        }
       }
     };
 
@@ -363,7 +370,7 @@ export function createHiddenEdgesContextCache({
     chainIdHits: 0,
     staticMetaHits: 0,
     staticMetaMisses: 0,
-    wsHeadSeeds: 0,
+    headInvalidations: 0,
     blockInvalidations: 0,
   };
 
@@ -414,18 +421,13 @@ export function createHiddenEdgesContextCache({
     }
   }
 
-  function seedWsHead(chainId, wsHead, nowMs = Date.now()) {
-    if (!wsHead || typeof wsHead.number !== "bigint" || typeof wsHead.timestampS !== "bigint") return false;
-    const k = String(chainId);
-    const block = {
-      number: toQuantity(wsHead.number),
-      timestamp: toQuantity(wsHead.timestampS),
-      ...(typeof wsHead.baseFeePerGas === "bigint" ? { baseFeePerGas: toQuantity(wsHead.baseFeePerGas) } : {}),
-    };
-    headCache.set(k, { block, tsMs: nowMs });
-    gasCache.delete(k);
-    counters.wsHeadSeeds++;
-    return true;
+  // W68: a WS newHeads head is a WAKE-UP only. It is never written into the head cache (the old seedWsHead let a WS
+  // head stand in for eth_getBlockByNumber("latest") for headTtlMs, bypassing STALE_HEAD on a stale HTTP RPC): every
+  // cycle drops the cached head instead, so each scanner's getHead() is one fresh read of the bot's own HTTP RPC.
+  function invalidateHead(chainId = null) {
+    counters.headInvalidations++;
+    if (chainId === null || chainId === undefined) headCache.clear();
+    else headCache.delete(String(chainId));
   }
 
   function wrapRpc(rpc, { chainId, nowMs = Date.now(), pgaFeeWei = null } = {}) {
@@ -500,7 +502,7 @@ export function createHiddenEdgesContextCache({
   return Object.freeze({
     staticMeta,
     invalidateBlockState,
-    seedWsHead,
+    invalidateHead,
     wrapRpc,
     stats: () => ({
       ...counters,
@@ -1906,10 +1908,9 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       pollDue = false;
       const wsHead = admitted.primary ?? null;
       if (!polled && !wsHead) return; // push wake with nothing admissible: no cycle
-      if (wsHead) {
-        contextCache.invalidateBlockState();
-        if (wsHead.timestampS !== null && wsHead.timestampS !== undefined) contextCache.seedWsHead(primaryChainId, wsHead, now());
-      }
+      // The cycle head always comes from the HTTP RPC (getHead -> STALE_HEAD rule intact); the WS head only woke us.
+      if (wsHead) contextCache.invalidateBlockState();
+      else contextCache.invalidateHead();
       cycle++;
       last = await runCycle({
         cfg,
@@ -1982,9 +1983,11 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         env: scanEnv,
         onHead: (h) => {
           const ts = h.timestampS !== null && h.timestampS !== undefined ? h.timestampS * 1000n : null;
-          if (!push.gates.primary?.offer({ ...h, seq: h.number, timestampMs: ts, hash: h.hash ?? null })) return;
+          const gate = push.gates.primary;
+          if (gate && !gate.offer({ ...h, seq: h.number, timestampMs: ts, hash: h.hash ?? null })) return false; // refused: keep the trigger watermark
           push.set.notePush();
           if (!stop) triggerWake();
+          return true;
         },
         onClose: ({ openSockets }) => {
           if (openSockets === 0) push.gates.primary?.markDown();

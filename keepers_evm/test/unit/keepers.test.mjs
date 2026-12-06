@@ -1599,7 +1599,8 @@ test("PR #8: WS newHeads trigger, PGA fee_advisory.json consumer, and KEEPER_LIV
     await new Promise((r) => setTimeout(r, 25));
     assert.equal(sockets.length, 1);
     assert.deepEqual(sockets[0].sent[0], { jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] });
-    sockets[0].emit("message", { data: JSON.stringify({ jsonrpc: "2.0", method: "eth_subscription", params: { result: { number: "0x1500001" } } }) });
+    // W68 round 2: an undated head is refused by the push gate (no fail-open), so the fixture head carries a fresh timestamp.
+    sockets[0].emit("message", { data: JSON.stringify({ jsonrpc: "2.0", method: "eth_subscription", params: { result: { number: "0x1500001", timestamp: `0x${Math.floor((nowMs + 1_000) / 1000).toString(16)}` } } }) });
     const code = await runP;
     assert.equal(code, 0);
     assert.ok(Date.now() - t0 < 5_000, "WS newHeads woke runner immediately");

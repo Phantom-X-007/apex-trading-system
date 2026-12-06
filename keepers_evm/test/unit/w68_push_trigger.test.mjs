@@ -235,12 +235,13 @@ test("pinnedEvmBlockRead: exact block + hash match, reorg -> HASH_MISMATCH, lagg
   const refused = await pinnedEvmBlockRead({
     urls: ["http://public.example.invalid", "https://user:pw@rpc.example.invalid", "ftp://x.example.invalid"],
     blockNumber: 1n,
+    expectedHash: HASH(1),
     fetchImpl,
   });
   assert.deepEqual(refused, { ok: false, reason: "NO_CATCH_UP_RPC" });
   assert.equal(seen.length, 0);
   assert.equal(catchUpRpcUrlAllowed("http://127.0.0.1:8545"), true);
-  const err = await pinnedEvmBlockRead({ urls: ["https://rpc.example.invalid/SECRET"], blockNumber: 5n, fetchImpl: async () => { throw new Error("https://rpc.example.invalid/SECRET down"); }, attempts: 1 });
+  const err = await pinnedEvmBlockRead({ urls: ["https://rpc.example.invalid/SECRET"], blockNumber: 5n, expectedHash: HASH(5), fetchImpl: async () => { throw new Error("https://rpc.example.invalid/SECRET down"); }, attempts: 1 });
   assert.deepEqual(err, { ok: false, reason: "RPC_ERROR" });
   assert.ok(!JSON.stringify(err).includes("SECRET"));
 });

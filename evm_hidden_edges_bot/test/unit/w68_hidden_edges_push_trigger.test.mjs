@@ -26,7 +26,8 @@ class FakeWs {
   emit(type, ev) { for (const fn of this.listeners.get(type) ?? []) fn(ev); }
   close() { this.closed = true; }
 }
-const head = (n) => ({ data: JSON.stringify({ jsonrpc: "2.0", method: "eth_subscription", params: { result: { number: `0x${n.toString(16)}`, hash: `0x${n.toString(16).padStart(64, "0")}` } } }) });
+// W68 round 2: an undated head is refused once a freshness bound is set, so every fixture head carries a fresh timestamp.
+const head = (n) => ({ data: JSON.stringify({ jsonrpc: "2.0", method: "eth_subscription", params: { result: { number: `0x${n.toString(16)}`, hash: `0x${n.toString(16).padStart(64, "0")}`, timestamp: `0x${Math.floor(Date.now() / 1000).toString(16)}` } } }) });
 
 test("evm_hidden_edges_bot main(): a gapped head waits for its pinned catch-up; a failed catch-up admits nothing and is retried at the next head", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "w68-evm_hidden_edges_bot-"));

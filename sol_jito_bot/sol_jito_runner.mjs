@@ -2327,10 +2327,12 @@ export function solPushBusConfig(env = process.env) {
 }
 
 /**
- * Push trigger over the relay bus. A changed account delta (`sol_delta`) starts a cycle; slot heartbeats only prove the
- * stream live. The bus sequence is contiguous per relay session: a jump (dropped frames) forces one cycle, whose
- * single-slot RPC snapshot IS the catch-up read; a reconnect resets the sequence and forces the same. No event for
- * 2 s => the poll timer runs cycles again and keeper_status.json reports soakMetrics.pushTrigger.healthy=false.
+ * Push trigger over the relay bus. A changed account delta (`sol_delta`) starts a cycle; every other topic (slot
+ * heartbeats, meme frames, logs) only proves the stream live. The relay numbers ALL topics with ONE contiguous sequence
+ * per session, so every topic's seq is offered to the gate (filtering topics first would read as false gaps): a real
+ * jump (dropped frames) forces one cycle, whose single-slot RPC snapshot IS the catch-up read; a reconnect resets the
+ * sequence and forces the same. A socket close marks the stream down at once and no event for 2 s marks it stale:
+ * either way the poll timer runs cycles again and keeper_status.json reports soakMetrics.pushTrigger.healthy=false.
  * Every candidate still passes the snapshot slot-freshness and SOL_JITO_OPPORTUNITY_MAX_AGE_MS gates.
  */
 export function createSolPushTrigger({ busConfig = null, pollMs = null, onTrigger = () => {}, log = () => {}, now = Date.now, connectImpl = undefined } = {}) {
@@ -2341,9 +2343,10 @@ export function createSolPushTrigger({ busConfig = null, pollMs = null, onTrigge
   const bus = gate
     ? createLoopbackBusTrigger({
         ...busConfig,
-        topics: ["sol_delta", "heartbeat"],
+        topics: null, // one bus seq across all topics: the gate must see every one of them
         ...(connectImpl ? { connectImpl } : {}),
         onConnect: () => gate.resetSequence(),
+        onClose: () => gate.markDown(),
         onEvent: ({ seq, topic, payload }) => {
           const trigger = topic === "sol_delta" && payload?.contentChanged !== false;
           if (gate.offer({ seq, topic }, { trigger })) {

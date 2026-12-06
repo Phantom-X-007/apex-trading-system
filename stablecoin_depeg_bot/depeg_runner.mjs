@@ -148,7 +148,11 @@ export function createWsNewHeadsTrigger({
   }
 
   let closed = false;
+  // W68: the watermark (highestBlock / highestHash) moves only when onHead does not return false (the push gate refused
+  // the head), so a bad endpoint's future / stale / undated head can never mask later honest heads; a same-height head
+  // with a different hash (reorg, or another endpoint on the canonical fork) is passed on too.
   let highestBlock = null;
+  let highestHash = null;
   let headsReceived = 0;
   let triggersEmitted = 0;
   let errorCount = 0;
@@ -214,10 +218,13 @@ export function createWsNewHeadsTrigger({
       const timestampS = typeof res.timestamp === "string" && HEX_QTY_RE.test(res.timestamp) ? BigInt(res.timestamp) : null;
       const hash = typeof res.hash === "string" && /^0x[0-9a-fA-F]{64}$/.test(res.hash) ? res.hash.toLowerCase() : null;
       headsReceived++;
-      if (highestBlock === null || blockNumber > highestBlock) {
-        highestBlock = blockNumber;
+      const sameHeightNewHash = highestBlock !== null && blockNumber === highestBlock && hash !== null && hash !== highestHash;
+      if (highestBlock === null || blockNumber > highestBlock || sameHeightNewHash) {
         triggersEmitted++;
-        onHead({ label, endpoint: ep.redacted, blockNumber, timestampS, hash });
+        if (onHead({ label, endpoint: ep.redacted, blockNumber, timestampS, hash }) !== false) {
+          highestBlock = blockNumber;
+          highestHash = hash;
+        }
       }
     };
 
@@ -1766,10 +1773,12 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
             WebSocketImpl: WsCtor,
             env: scanEnv,
             onHead: (h) => {
-              if (!push.gates[chainName]?.offer(evmHeadToGateHead(h))) return;
+              const gate = push.gates[chainName];
+              if (gate && !gate.offer(evmHeadToGateHead(h))) return false; // refused: the trigger keeps its watermark
               push.set.notePush();
               runner.trigger();
               triggerWake();
+              return true;
             },
             onClose: ({ openSockets }) => {
               if (openSockets === 0) push.gates[chainName]?.markDown();

@@ -9,7 +9,12 @@
  *   poll_1000 / poll_3000  a setInterval(pollMs) poller whose cycle "sees" every head published before its tick
  * Latency = cycle start - the instant the server wrote the head frame (same PC clock, performance.now()).
  *
- *   node keepers_evm/bench/push_vs_poll_latency.mjs [--heads 40] [--min-gap-ms 300] [--max-gap-ms 1500] [--json]
+ * W68 round 2: the WS head is a WAKE-UP only, so every push cycle then reads its head from the HTTP RPC
+ * (eth_getBlockByNumber "latest") before it scans. `push_ws_newHeads_then_rpc_head` = the instant that read returns,
+ * against a loopback JSON-RPC mock (no network); `rpc_head_read` is that one round trip on its own. A real provider adds
+ * its own RTT (`--rpc-delay-ms` simulates one).
+ *
+ *   node keepers_evm/bench/push_vs_poll_latency.mjs [--heads 40] [--min-gap-ms 300] [--max-gap-ms 1500] [--rpc-delay-ms 0] [--json]
  */
 import http from "node:http";
 import crypto from "node:crypto";
@@ -33,6 +38,27 @@ function wsFrame(text) {
 }
 
 /** Loopback mock WS server: accepts the upgrade, ignores client frames, exposes publish(head). */
+/** Loopback JSON-RPC mock: eth_getBlockByNumber("latest") answers the newest published head after `delayMs`. */
+async function startMockRpcServer(latest, delayMs = 0) {
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      let id = 1;
+      try { id = JSON.parse(body).id ?? 1; } catch { /* malformed: answer id 1 */ }
+      const n = latest();
+      const reply = () => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        jsonrpc: "2.0", id, result: { number: `0x${n.toString(16)}`, hash: `0x${n.toString(16).padStart(64, "0")}`, timestamp: `0x${Math.floor(Date.now() / 1000).toString(16)}` },
+      }));
+      if (delayMs > 0) setTimeout(reply, delayMs);
+      else reply();
+    });
+  });
+  server.keepAliveTimeout = 60_000;
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  return { url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((r) => { server.closeAllConnections?.(); server.close(r); }) };
+}
+
 async function startMockWsServer() {
   const clients = new Set();
   const server = http.createServer((_req, res) => res.writeHead(426).end());
@@ -74,10 +100,14 @@ function stats(xs) {
   return { n: s.length, mean_ms: +mean.toFixed(2), p50_ms: +q(50).toFixed(2), p95_ms: +q(95).toFixed(2), max_ms: +s[s.length - 1].toFixed(2) };
 }
 
-export async function runBenchmark({ heads = 40, minGapMs = 300, maxGapMs = 1_500, computeMs = 5 } = {}) {
+export async function runBenchmark({ heads = 40, minGapMs = 300, maxGapMs = 1_500, computeMs = 5, rpcDelayMs = 0 } = {}) {
   const srv = await startMockWsServer();
   const published = new Map(); // seq -> publish time
+  let latestSeq = 0n;
+  const rpc = await startMockRpcServer(() => latestSeq, rpcDelayMs);
   const pushLat = [];
+  const pushHeadLat = [];
+  const headRtt = [];
   const pollLat = { 1000: [], 3000: [] };
   const pollSeen = { 1000: 0, 3000: 0 };
 
@@ -86,7 +116,16 @@ export async function runBenchmark({ heads = 40, minGapMs = 300, maxGapMs = 1_50
   const loop = createCoalescedLoop(async () => {
     const start = performance.now();
     const h = await gate.take();
-    if (h && published.has(h.seq)) pushLat.push(start - published.get(h.seq));
+    if (h && published.has(h.seq)) {
+      pushLat.push(start - published.get(h.seq));
+      // round 2: the cycle head always comes from the HTTP RPC (the WS head only woke the cycle)
+      const t0 = performance.now();
+      const res = await fetch(rpc.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_getBlockByNumber", params: ["latest", false] }) });
+      await res.json();
+      const t1 = performance.now();
+      headRtt.push(t1 - t0);
+      pushHeadLat.push(t1 - published.get(h.seq));
+    }
     await new Promise((r) => setTimeout(r, computeMs));
   });
   const trig = createWsNewHeadsTrigger({
@@ -124,19 +163,24 @@ export async function runBenchmark({ heads = 40, minGapMs = 300, maxGapMs = 1_50
   for (let i = 0; i < heads; i += 1) {
     await new Promise((r) => setTimeout(r, minGapMs + Math.random() * (maxGapMs - minGapMs)));
     seq += 1n;
+    latestSeq = seq;
     published.set(seq, srv.publish(seq));
   }
   await new Promise((r) => setTimeout(r, 3_200)); // let the 3 s poller see the last head
   for (const t of timers) { clearTimeout(t); clearInterval(t); }
   trig.close();
   await srv.close();
+  await rpc.close();
   return {
     schema: "apex.w68.push_vs_poll_latency.v1",
     node: process.version,
     heads,
     gapMs: [minGapMs, maxGapMs],
     computeMs,
+    rpcDelayMs,
     push_ws_newHeads: stats(pushLat),
+    push_ws_newHeads_then_rpc_head: stats(pushHeadLat),
+    rpc_head_read: stats(headRtt),
     poll_1000ms: stats(pollLat[1000]),
     poll_3000ms: stats(pollLat[3000]),
     pushGate: (({ admitted, coalescedDropped, gapsTotal, duplicates }) => ({ admitted, coalescedDropped, gapsTotal, duplicates }))(gate.health()),
@@ -144,6 +188,6 @@ export async function runBenchmark({ heads = 40, minGapMs = 300, maxGapMs = 1_50
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const out = await runBenchmark({ heads: arg("heads", 40), minGapMs: arg("min-gap-ms", 300), maxGapMs: arg("max-gap-ms", 1_500) });
+  const out = await runBenchmark({ heads: arg("heads", 40), minGapMs: arg("min-gap-ms", 300), maxGapMs: arg("max-gap-ms", 1_500), rpcDelayMs: arg("rpc-delay-ms", 0) });
   process.stdout.write(`${JSON.stringify(out, null, process.argv.includes("--json") ? 0 : 2)}\n`);
 }

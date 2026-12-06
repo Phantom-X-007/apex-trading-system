@@ -30,7 +30,6 @@ import { MEME_ARMED_KEY, createMemeLiveRuntime } from './meme_live_executor.mjs'
 import {
   SoakMetrics, createLoopHeartbeat, createThrottledJsonWriter, elapsedMs,
 } from '../keepers_evm/soak_metrics.mjs';
-import { createPushHeadGate, createPushTriggerSet } from '../keepers_evm/push_trigger.mjs';
 
 const DEFAULT_DIR = fileURLToPath(new URL('../state/paper/meme_jito_bot/', import.meta.url));
 const READ_BYTES = 1_048_576;
@@ -778,26 +777,6 @@ export async function runOnce({
 export const DEFAULT_BUS_DIR = fileURLToPath(new URL('../state/paper/meme_jito_bot/bus/', import.meta.url));
 export const BUS_TOPIC_MEME = 'meme_frame';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
-// W68 bus push path: reconnect backoff and the silence after which a connection is dropped and re-opened.
-export const MEME_BUS_BACKOFF_MS = 250;
-export const MEME_BUS_MAX_BACKOFF_MS = 5_000;
-export const MEME_BUS_STALE_MS = 5_000;
-
-/**
- * W68: `MEME_JITO_BUS_PORT` (loopback TCP) or `MEME_JITO_BUS_SOCKET` (unix socket) of the relay's event bus
- * (deploy/solana_laserstream_relay.mjs --event-bus-port / --event-bus-socket). Set => bus mode is the default with no CLI
- * flag; both set or a bad port is refused. Empty => null (file-feed poll runner, unchanged).
- */
-export function memeBusFromEnv(env = process.env) {
-  const portRaw = String(env.MEME_JITO_BUS_PORT ?? '').trim();
-  const socketRaw = String(env.MEME_JITO_BUS_SOCKET ?? '').trim();
-  if (portRaw && socketRaw) throw new Error('Set only one of MEME_JITO_BUS_PORT or MEME_JITO_BUS_SOCKET');
-  if (socketRaw) return { socketPath: resolve(socketRaw) };
-  if (!portRaw) return null;
-  const port = /^\d{1,5}$/.test(portRaw) ? Number(portRaw) : NaN;
-  if (!Number.isSafeInteger(port) || port < 1 || port > 65_535) throw new Error('MEME_JITO_BUS_PORT must be 1-65535');
-  return { port };
-}
 const MAX_BUS_LINE_BYTES = 1_048_576;
 
 export function createMemeBusSession({
@@ -809,18 +788,10 @@ export function createMemeBusSession({
   onRecord = null,
   nowFn = () => Date.now(),
   live = null,
-  statusExtra = null, // W68: () => extra JSON-safe status fields (the bus push-trigger health), never throws into a flush
 } = {}) {
   assertDisarmed(env);
   const limits = config(env);
   const busMode = live ? 'bus_live_armed' : 'bus_shadow';
-  const extraFields = () => {
-    try {
-      return typeof statusExtra === 'function' ? statusExtra() ?? {} : {};
-    } catch {
-      return {};
-    }
-  };
   const liveFields = () => (live ? live.statusFields() : {});
   if (limits.stakeLamports > 500_000_000n) throw new Error('Stake exceeds 0.5 SOL before confluence');
   if (!Number.isSafeInteger(flushIntervalMs) || flushIntervalMs < 1 || flushIntervalMs > 60_000) {
@@ -893,7 +864,7 @@ export function createMemeBusSession({
       previous = book.sequence;
       stats.flushes += 1;
       stats.journaledRecords += records.length;
-      publishStatus(join(stateDir, 'keeper_status.json'), { ...status(book, limits, halted(), busMode, liveFields()), ...extraFields() });
+      publishStatus(join(stateDir, 'keeper_status.json'), status(book, limits, halted(), busMode, liveFields()));
       return { flushed: records.length };
     } catch (error) {
       failure = error instanceof Error ? error : new Error('Bus journal flush failed');
@@ -985,7 +956,6 @@ export function createMemeBusSession({
         pendingRecords: pending.length,
         bus: { ...stats },
         nativeShield: nativeShieldStatus(),
-        ...extraFields(),
       };
     },
     close() {
@@ -1010,7 +980,7 @@ export function createMemeBusSession({
  * --event-bus-socket`). Loopback only: any non-loopback host is refused before a socket opens. Each line is
  * `{"seq":N,"topic":"meme_frame","line":"<exact feed JSON>"}`; other topics are ignored. Resolves when the connection closes.
  */
-export function connectMemeBus(session, { port = null, host = '127.0.0.1', socketPath = null, connectImpl = net.connect, signal = null, onBusEvent = null } = {}) {
+export function connectMemeBus(session, { port = null, host = '127.0.0.1', socketPath = null, connectImpl = net.connect, signal = null } = {}) {
   if (socketPath === null && !LOOPBACK_HOSTS.has(String(host))) {
     return Promise.reject(new Error('Meme bus host must be loopback'));
   }
@@ -1024,7 +994,6 @@ export function connectMemeBus(session, { port = null, host = '127.0.0.1', socke
     const socket = socketPath !== null ? connectImpl({ path: socketPath }) : connectImpl({ port, host });
     let buffer = '';
     let failed = null;
-    let sessionFailed = false; // a decision / journal failure: fail closed, never reconnect past it
     let aborted = false;
     const onAbort = () => {
       aborted = true;
@@ -1052,16 +1021,11 @@ export function connectMemeBus(session, { port = null, host = '127.0.0.1', socke
         } catch {
           continue;
         }
-        // W68: every topic (heartbeats included) proves the bus live and keeps its sequence contiguity observable.
-        if (typeof onBusEvent === 'function') {
-          try { onBusEvent({ seq: msg?.seq, topic: msg?.topic }); } catch { /* observer never breaks the bus */ }
-        }
         if (msg?.topic !== BUS_TOPIC_MEME || typeof msg.line !== 'string') continue;
         try {
           session.push(msg.seq, msg.line);
         } catch (error) {
           failed = error;
-          sessionFailed = true;
           socket.destroy();
           return;
         }
@@ -1073,9 +1037,7 @@ export function connectMemeBus(session, { port = null, host = '127.0.0.1', socke
     socket.once('close', () => {
       signal?.removeEventListener('abort', onAbort);
       if (failed && !aborted) {
-        const stopped = new Error('Meme bus stopped: ' + scrubSecrets(failed.message ?? 'error'));
-        stopped.sessionFailure = sessionFailed;
-        rejectDone(stopped);
+        rejectDone(new Error('Meme bus stopped: ' + scrubSecrets(failed.message ?? 'error')));
       } else {
         resolveDone();
       }
@@ -1154,12 +1116,7 @@ export async function main(args, { env = process.env, log = console.log, signals
     signals.once('SIGINT', onStop);
   }
   try {
-    const parsed = argumentsFor(args);
-    const { pollMs, once, sample, stateDir = runEnv.APEX_FLEET_STATE_DIR, flushMs, batch } = parsed;
-    // W68 push-by-default: a relay bus configured in the environment is used without a CLI flag (CLI flags still win).
-    const envBus = parsed.busPort === undefined && parsed.busSocket === undefined && !once && !sample ? memeBusFromEnv(env) : null;
-    const busPort = parsed.busPort ?? envBus?.port;
-    const busSocket = parsed.busSocket ?? envBus?.socketPath;
+    const { pollMs, once, sample, stateDir = runEnv.APEX_FLEET_STATE_DIR, busPort, busSocket, flushMs, batch } = argumentsFor(args);
     const busMode = busPort !== undefined || busSocket !== undefined;
     if (armed) {
       if (sample) {
@@ -1191,19 +1148,8 @@ export async function main(args, { env = process.env, log = console.log, signals
     if (busMode) {
       // Low-latency bus mode: decisions in memory per frame, journal in batches (see createMemeBusSession).
       await loadNativeShieldKernel({ env: runEnv });
-      // W68: the bus's own health (any topic proves it live; a sequence jump inside one connection is a counted gap; the
-      // relay keeps no replay, so frames missed across a reconnect are counted as reconnects, never re-decided).
-      const nowFn = deps.nowFn ?? Date.now;
-      const busGate = createPushHeadGate({ label: 'relay_event_bus', unit: 'bus_seq', expectedIntervalMs: 400, staleAfterMs: MEME_BUS_STALE_MS, now: nowFn });
-      const busHealth = createPushTriggerSet({ gates: [busGate], coversAllChains: true, pollMs: null, now: nowFn });
-      let busReconnects = 0;
-      const pushTrigger = () => {
-        const h = busHealth.health();
-        return { ...h, mode: h.healthy ? 'push' : 'reconnecting', reconnects: busReconnects, pollFallback: 'none (bus book is not the file-feed book)' };
-      };
       const session = createMemeBusSession({
         stateDir: stateDir ?? DEFAULT_BUS_DIR, env: runEnv, flushIntervalMs: flushMs ?? 250, maxBatchFrames: batch ?? 64, live,
-        statusExtra: () => ({ pushTrigger: pushTrigger() }),
       });
       if (live) {
         liveTimer = setInterval(() => {
@@ -1220,54 +1166,13 @@ export async function main(args, { env = process.env, log = console.log, signals
           print('Meme Jito bus session stopped. ' + error.message);
         }
       };
-      // W68: reconnect with backoff (250 ms doubling to 5 s; reset after a connection that lived 10 s) on a socket close,
-      // a socket error or a silent bus (no line for MEME_BUS_STALE_MS). A decision / journal failure is NOT retried:
-      // it stops the session fail-closed exactly as before.
-      let backoffMs = MEME_BUS_BACKOFF_MS;
       try {
-        while (!stopping) {
-          const conn = new AbortController();
-          const onStopAbort = () => conn.abort();
-          busAbort.signal.addEventListener('abort', onStopAbort, { once: true });
-          const connectedAt = nowFn();
-          let lastLineAt = connectedAt;
-          busGate.resetSequence();
-          const staleTimer = setInterval(() => {
-            if (nowFn() - lastLineAt > MEME_BUS_STALE_MS) conn.abort();
-          }, 1_000);
-          staleTimer.unref?.();
-          try {
-            await (deps.connectBus ?? connectMemeBus)(session, {
-              ...(busSocket !== undefined ? { socketPath: busSocket } : { port: busPort }),
-              signal: conn.signal,
-              onBusEvent: ({ seq }) => {
-                lastLineAt = nowFn();
-                busGate.offer({ seq }, { trigger: false });
-              },
-            });
-          } catch (error) {
-            if (error?.sessionFailure !== false) throw error;
-            print('Meme Jito bus disconnected; reconnecting. ' + error.message);
-          } finally {
-            clearInterval(staleTimer);
-            busAbort.signal.removeEventListener('abort', onStopAbort);
-          }
-          if (stopping) break;
-          busReconnects += 1;
-          if (nowFn() - connectedAt >= 10_000) backoffMs = MEME_BUS_BACKOFF_MS;
-          await new Promise((resolveWake) => {
-            const timer = setTimeout(() => {
-              if (wakeSleep === finish) wakeSleep = null;
-              resolveWake();
-            }, backoffMs);
-            const finish = () => {
-              clearTimeout(timer);
-              resolveWake();
-            };
-            wakeSleep = finish;
-          });
-          backoffMs = Math.min(MEME_BUS_MAX_BACKOFF_MS, backoffMs * 2);
-        }
+        await connectMemeBus(
+          session,
+          busSocket !== undefined
+            ? { socketPath: busSocket, signal: busAbort.signal }
+            : { port: busPort, signal: busAbort.signal },
+        );
       } finally {
         stop();
       }

@@ -598,6 +598,24 @@ describe("P2-2: one block per hydration, and a failover client that cannot settl
     assert.equal(target.executable, false);
   });
 
+  it("W68 round 2: a WS newHeads head is a wake-up only; a forked / bare WS block number never pins the hydration", async () => {
+    // Before: runScanOnce adopted wsHead.number (0x99, a fork the RPC never saw) as the pin, so the two chunks read a
+    // block the HTTP RPC serves differently and the mixed prices made a phantom spread. Now the head is the RPC's.
+    const chain = movingChain();
+    const dir = tempDir();
+    try {
+      const cfg = R.loadRunnerConfig({ ...DISARMED, UNIV4_FLUID_STATE_DIR: dir, UNIV4_STATE_VIEW_ADDRESS: A(0x3333) });
+      const forkedWsHead = { number: 0x99n, timestampS: BigInt(Math.floor(NOW / 1000)), baseFeePerGas: 1n, hash: null };
+      const out = await R.runScanOnce({ env: DISARMED, config: cfg, rpc: chain.rpc, inputs: mixedFeed(), now: () => NOW, wsHead: forkedWsHead });
+      assert.equal(out.status.triggerSource, "ws_newHeads");
+      assert.equal(out.status.rpcHead.blockNumber, 100n, "the cycle head comes from the HTTP RPC");
+      assert.deepEqual(chain.tags, ["0x64", "0x64"], "hydration pinned to the RPC head, never the WS number");
+      assert.equal(out.univ4Summary.executableCount, 0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("with no head to pin to, the hydration is one atomic aggregate call, or nothing", async () => {
     const chain = movingChain({ headFails: true });
     const out = await run(chain);

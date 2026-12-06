@@ -1680,6 +1680,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
             pendingWsUpdate = true;
             if (!stop) triggerWake();
           },
+          onClose: () => streamGate?.markDown(),
           onError: ({ endpoint, error }) => say(`ws ref stream warning (${endpoint}): ${error}`),
         });
         ownedStream = true;

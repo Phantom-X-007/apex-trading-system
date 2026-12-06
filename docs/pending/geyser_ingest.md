@@ -31,7 +31,7 @@ Status: proposal only. Nothing here is built. It arms nothing and changes no ven
 2. **Replay on reconnect.** The relay's ring buffer already has `readSince(seq)`, but only inside its
    own process. Expose it on the socket as `{"op":"since","seq":N}` so that after a short disconnect the
    client replays the events it missed. Today a reconnect forces a full re-read instead. The same
-   change fixes `meme_jito_bot`: frames missed across a reconnect are counted today, never replayed.
+   change serves `meme_jito_bot` once its bus push lands (spec: `docs/pending/meme_bus_default.md`).
    It would also fix the bus `seq` resetting when the relay restarts. Include a relay session id
    (`epoch`) in every event so a consumer can tell a restart from a gap.
 3. **Direct in-process Geyser (optional, after 1 and 2 are measured).** Only build this if the loopback

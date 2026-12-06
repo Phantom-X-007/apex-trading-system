@@ -1520,7 +1520,9 @@ describe("PR #8: UniV4 Multicall3 hydration, Hooks.sol flags, Rust N-API quote h
         assert.ok(handle.loop.stats().runs > runsBefore, "WS newHeads must trigger scan loop immediately");
         const status = JSON.parse(fs.readFileSync(path.join(tmp, "keeper_status.json"), "utf8"));
         assert.equal(status.triggerSource, "ws_newHeads");
-        assert.equal(status.rpcHead.number, "25000005");
+        // W68 round 2: the WS head only woke the scan; it is never adopted (or reported) as the cycle head. No HTTP RPC is
+        // configured here, so the cycle has no head at all.
+        assert.equal(status.rpcHead, null);
       } finally {
         handle.stop();
       }
