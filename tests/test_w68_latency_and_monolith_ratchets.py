@@ -57,7 +57,7 @@ ALLOC_CEILING_KIB: Dict[Tuple[str, str], int] = {
     ("binance", "hmac_sign_query"): 5,                      # 1.64
     ("binance", "e2e_submit"): 12,                          # 4.55
     ("okx", "prepare_round"): 4,                            # 1.27
-    ("okx", "hmac_sign_headers"): 4,                        # 1.39
+    ("okx", "hmac_sign_headers"): 12,                       # 1.39 Win / 4.44 Linux CI py3.13 (run 47605070344)
     ("okx", "e2e_submit"): 14,                              # 5.30
     ("bybit", "prepare_round"): 4,                          # 1.19
     ("bybit", "hmac_sign"): 4,                              # 0.35
