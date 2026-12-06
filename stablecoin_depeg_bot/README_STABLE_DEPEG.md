@@ -184,16 +184,14 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   `STABLE_DEPEG_MIN_NET_PROFIT_USD` (default 2) on every armed chain, converted with `STABLE_DEPEG_NATIVE_USD[_<chainId>]`.
   A value of `0` is `BAD_CONFIG`, and an armed chain with no native USD price refuses the armed start (exit 2): the floor
   never falls back to the signer's 1 wei default. A higher `STABLE_DEPEG_MIN_NET_PROFIT_WEI_<chainId>` still wins. On an
-  L2 rollup the L1 data fee is read
-  from the OP-Stack `GasPriceOracle` (Optimism, Unichain, World Chain, Base), padded 25 %, taken out of the judged profit
-  and counted inside `STABLE_DEPEG_MAX_TX_COST_ETH_<chainId>`. Any other chain outside the L1 list (Ethereum, HyperEVM,
-  Avalanche) has no fee reader here, so its plans are skipped with `L2_L1_DATA_FEE_UNACCOUNTED`: today that includes
-  X Layer, Plasma and Arbitrum. A plan whose chain id is not a positive safe integer is skipped (`CHAIN_ID_INVALID`),
+  L2 rollup the shared signer charges the L1 data fee once, at signing (`l1FeeModelOf`: the OP-Stack `GasPriceOracle` on
+  Optimism, Unichain, World Chain and Base; on Arbitrum it is bought as gas), takes it out of the judged profit and counts
+  it inside `STABLE_DEPEG_MAX_TX_COST_ETH_<chainId>`. The bot never deducts it again; a flashloan sizing source's L1 fee
+  is a sizing estimate only. A chain the signer has no fee model for (X Layer, Plasma, ...) is skipped before the signer
+  with `L2_L1_DATA_FEE_UNACCOUNTED`. A plan whose chain id is not a positive safe integer is skipped (`CHAIN_ID_INVALID`),
   never treated as an L1.
-- **Still open (W69 review):** (1) once the shared signer charges the L1 data fee itself (PR #742), remove this bot's own
-  OP-Stack read so the fee is charged once; until then it would be charged twice (safe, but thin rollup plans are
-  refused). (2) The L1 data fee is priced on the pre-probe calldata, a few bytes smaller than what is signed (inside the
-  25 % headroom). (3) `computeD` division order (the live simulation refuses an overstated plan). (4) Forbidden
+- **Still open (W69 review):** (1) done: the L1 data fee is charged once, by the signer. (2) done: the signer prices
+  the calldata it signs. (3) `computeD` division order (the live simulation refuses an overstated plan). (4) Forbidden
   addresses not yet verified from a published source: IRON (Polygon), ESD, NEAR / Aurora USN. (5) Scan reads are not
   pinned to one block (the live `eth_call` is). (6) A route's declared tokens are not compared on chain with the pool's
   `coins(i)` / the vault's `asset()` (see above).

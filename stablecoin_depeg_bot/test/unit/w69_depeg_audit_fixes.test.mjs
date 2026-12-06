@@ -1,6 +1,6 @@
 // W69 (Lane B) stablecoin_depeg_bot audit fixes. Offline: mocked EVM / RPC, generated test keys, no network.
-//   1. KEEPERS-B-11 on the armed path: an L2 plan never reaches the signer without its L1 data fee (default config has
-//      no sizing source, so the fee used to be skipped entirely).
+//   1. KEEPERS-B-11 on the armed path: the shared signer charges the rollup L1 data fee once (PR #742); the bot never
+//      deducts it again and only refuses, before the signer, a chain the signer has no fee model for.
 //   2. Curve hydration never assumes 18 decimals when stored_rates() is unreadable.
 //   3. Scan latency: fee and pool reads run in one round trip; immutable CLMM token decimals are read once.
 //   4. STABLE_DEPEG_MIN_NET_PROFIT_USD is the live net-profit floor; a PSM stable that is the CLMM token1 is priced;
@@ -14,14 +14,7 @@ import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
 import { SEQUENCER_URL, armedEnv, createMockEvm, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import { depegLiveSpec } from "../../depeg_live_plans.mjs";
-import {
-  L1_DATA_FEE_HEADROOM_BPS,
-  OP_STACK_GAS_PRICE_ORACLE,
-  accountDepegL1DataFees,
-  buildConfig,
-  openDepegLive,
-  readOpStackL1DataFeeWei,
-} from "../../depeg_runner.mjs";
+import { buildConfig, openDepegLive } from "../../depeg_runner.mjs";
 import { isL2RollupChain } from "../../depeg_flashloan_optimizer.mjs";
 import { fetchClmmPoolOnChain, scanStableDepegs } from "../../psm_depeg_scanner.mjs";
 import { evaluateAtomicDepegRouteGate, evaluateRedemptionParArbGate, isForbiddenAlgoSymbol } from "../../redemption_par_arb_gate.mjs";
@@ -35,7 +28,6 @@ const GWEI = 1_000_000_000n;
 const A = (n) => `0x${n.toString(16).padStart(40, "0")}`;
 const EXECUTOR = A(0xe8e8);
 const BASE_WETH = E.WRAPPED_NATIVE_BY_CHAIN[8453];
-const SEL_GET_L1_FEE = "0x49948e0e"; // GasPriceOracle.getL1Fee(bytes)
 
 // ---------------------------------------------------------------------------------------------------------------
 // 1. L1 data fee on the armed path
@@ -50,24 +42,23 @@ const flashRoute = (chainId, over = {}) => ({
   ...over,
 });
 
-/** Mock chain: the V3 executor reports `actual` profit; the OP-Stack oracle answers `l1Fee` (null = reverts). */
-function chainCalls({ actual, l1Fee, seen }) {
+/** Mock chain: the V3 executor reports `actual` profit (the OP-Stack oracle is answered by the mock EVM itself). */
+function chainCalls({ actual }) {
   return ({ to, data }) => {
-    if (to === OP_STACK_GAS_PRICE_ORACLE) {
-      seen.oracle.push(data);
-      return l1Fee === null ? { revert: "0x" } : { result: E.abiEncode(["uint256"], [l1Fee]) };
-    }
     if (to !== EXECUTOR) return null;
     const minProfit = E.abiDecode(["uint8", "address", "address", "uint256", `${E.STEP_TUPLE}[]`, "address", "uint256"], `0x${data.slice(10)}`)[6];
     return minProfit > actual ? { revert: E.encodeV3Error("InsufficientProfit(uint256,uint256)", [actual, minProfit]) } : { result: "0x" };
   };
 }
 
-/** One armed cycle exactly as depeg_runner main() runs it by default: no flashloan sizing source. */
-async function runLiveNoSizing({ chainId = 8453, actual, l1Fee, extra = {}, estimateGas = 250_000n, nativeUsd = "3000" }) {
+/**
+ * One armed cycle exactly as depeg_runner main() runs it by default: no flashloan sizing source. `l1Fee` is what the
+ * OP-Stack GasPriceOracle answers the signer's getL1FeeUpperBound (null = it reverts). `allow` = the chain's token
+ * allowlist. Returns the signer's oracle reads (`oracleReads`) and how many plans reached it (`out.planned`).
+ */
+async function runLiveNoSizing({ chainId = 8453, actual, l1Fee, extra = {}, estimateGas = 250_000n, nativeUsd = "3000", allow = [BASE_WETH, A(0x31)] }) {
   const dir = tempDir();
-  const seen = { oracle: [] };
-  const mock = createMockEvm({ chainId, executor: EXECUTOR, baseFeeWei: GWEI / 100n, estimateGas, onCall: chainCalls({ actual, l1Fee, seen }) });
+  const mock = createMockEvm({ chainId, executor: EXECUTOR, baseFeeWei: GWEI / 100n, estimateGas, l1FeeUpperBoundWei: l1Fee, onCall: chainCalls({ actual }) });
   try {
     const keyFile = writeKeyFile(dir);
     const env = {
@@ -77,7 +68,7 @@ async function runLiveNoSizing({ chainId = 8453, actual, l1Fee, extra = {}, esti
         // and a token allowlist naming every token of its routes (review round 2)
         extra: {
           [`STABLE_DEPEG_SUBMIT_MODE_${chainId}`]: "sequencer", [`STABLE_DEPEG_SEQUENCER_URLS_${chainId}`]: SEQUENCER_URL, ...(nativeUsd === null ? {} : { STABLE_DEPEG_NATIVE_USD: nativeUsd }),
-          STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: JSON.stringify({ [chainId]: [BASE_WETH, A(0x31)] }), ...extra,
+          STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: JSON.stringify({ [chainId]: allow }), ...extra,
         },
       }),
       STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ "l2-x": flashRoute(chainId) }),
@@ -90,8 +81,11 @@ async function runLiveNoSizing({ chainId = 8453, actual, l1Fee, extra = {}, esti
     });
     try {
       const plans = [{ opportunityId: "l2-x", chainId, optimalFlashUsdMicro: 1_000_000n }];
+      const estimatesBefore = mock.state.readLog.filter((m) => m === "eth_estimateGas").length;
       const out = await live.execute({ plans, acceptedIds: new Set(["l2-x"]) });
-      return { out, mock, seen };
+      const estimates = mock.state.readLog.filter((m) => m === "eth_estimateGas").length - estimatesBefore;
+      const oracleReads = mock.state.l1FeeLog.filter((r) => r.fn === "l1FeeUpperBound").length;
+      return { out, mock, oracleReads, estimates };
     } finally {
       live.close();
     }
@@ -100,113 +94,79 @@ async function runLiveNoSizing({ chainId = 8453, actual, l1Fee, extra = {}, esti
   }
 }
 
-describe("W69: an armed L2 plan carries its L1 data fee without any sizing source (default config)", () => {
-  const L1_FEE = 2_000_000_000_000_000n; // 0.002 ETH
+const big = (_, v) => (typeof v === "bigint" ? String(v) : v);
 
-  it("Base: probe 0.001 ETH under a 0.002 ETH L1 data fee is refused; nothing is broadcast", async () => {
-    const { out, mock, seen } = await runLiveNoSizing({ actual: 1_000_000_000_000_000n, l1Fee: L1_FEE });
-    assert.equal(mock.state.sequencerLog.length, 0, "a transaction that loses 0.001 ETH after the L1 data fee was sent");
+describe("W69: the rollup L1 data fee is charged ONCE, by the shared signer (default config, no sizing source)", () => {
+  const L1_FEE = 2_000_000_000_000_000n; // 0.002 ETH, as the signer's getL1FeeUpperBound reads it
+
+  it("Base: a probe positive after ONE L1-fee deduction is no longer refused; it reaches the signer once and broadcasts", async () => {
+    // probe 0.004 ETH -> minProfit 0.0036 ETH; after the signer's 0.00225 ETH fee 0.00135 ETH > the $2 floor (0.00067 ETH).
+    // Charged twice (bot 0.0025 padded + signer 0.00225) it was refused NET_BELOW_MIN.
+    const actual = 4_000_000_000_000_000n;
+    const { out, mock, oracleReads, estimates } = await runLiveNoSizing({ actual, l1Fee: L1_FEE });
+    assert.equal(out.planned, 1);
+    assert.equal(out.broadcast, 1, JSON.stringify(out.results, big));
+    assert.equal(mock.state.sequencerLog.length, 1);
+    assert.equal(oracleReads, 1, "one L1 fee read, by the signer");
+    assert.equal(estimates, 1, "the plan reached the signer once");
+    assert.equal(BigInt(out.results[0].probe.minProfitWei), actual - actual / 10n, "the probed profit reaches the signer gross");
+  });
+
+  it("Base: the signer still refuses a probe the L1 data fee makes unprofitable; nothing is broadcast", async () => {
+    const { out, mock, oracleReads } = await runLiveNoSizing({ actual: 2_000_000_000_000_000n, l1Fee: L1_FEE });
+    assert.equal(out.planned, 1);
     assert.equal(out.broadcast, 0);
     assert.equal(out.results[0].outcome, "UNPROFITABLE");
     assert.match(out.results[0].reason, /^NET_BELOW_MIN/);
-    assert.equal(seen.oracle.length, 1, "the L1 data fee was read from the OP-Stack oracle");
-    assert.equal(seen.oracle[0].slice(0, 10), SEL_GET_L1_FEE);
+    assert.equal(oracleReads, 1);
+    assert.equal(mock.state.sequencerLog.length, 0);
   });
 
-  it("Base control: a probe well above the L1 data fee broadcasts, judged net of the padded fee", async () => {
-    const actual = 50_000_000_000_000_000n;
-    const { out, mock } = await runLiveNoSizing({ actual, l1Fee: L1_FEE, extra: { STABLE_DEPEG_MAX_TX_COST_ETH_8453: "0.05" } });
-    assert.equal(out.broadcast, 1, JSON.stringify(out.results, (_, v) => (typeof v === "bigint" ? String(v) : v)));
+  it("Base: an unreadable or zero oracle answer is refused by the signer (L1_FEE_UNAVAILABLE), never sent unpriced", async () => {
+    for (const l1Fee of [null, 0n]) {
+      const { out, mock } = await runLiveNoSizing({ actual: 50_000_000_000_000_000n, l1Fee });
+      assert.equal(out.results[0].outcome, "L1_FEE_UNAVAILABLE", String(l1Fee));
+      assert.equal(mock.state.sequencerLog.length, 0);
+    }
+  });
+
+  it("Arbitrum 42161 (fee bought as gas): a healthy plan reaches the signer once and broadcasts, with no oracle read", async () => {
+    assert.equal(S.l1FeeModelOf(42161), "IN_GAS");
+    const { out, mock, oracleReads, estimates } = await runLiveNoSizing({ chainId: 42161, actual: 50_000_000_000_000_000n, l1Fee: L1_FEE });
+    assert.equal(out.planned, 1);
+    assert.equal(estimates, 1);
+    assert.equal(out.broadcast, 1, JSON.stringify(out, big));
     assert.equal(mock.state.sequencerLog.length, 1);
-    const padded = (L1_FEE * L1_DATA_FEE_HEADROOM_BPS) / 10_000n;
-    const minProfit = actual - actual / 10n; // default 10 % profit tolerance
-    assert.equal(BigInt(out.results[0].probe.minProfitWei), minProfit - padded);
+    assert.equal(oracleReads, 0);
   });
 
-  it("Base: an unreadable oracle skips the plan (never sent unpriced)", async () => {
-    const { out, mock } = await runLiveNoSizing({ actual: 50_000_000_000_000_000n, l1Fee: null });
+  it("a chain the signer has no fee model for (X Layer 196) is refused before the signer", async () => {
+    assert.equal(S.l1FeeModelOf(196), null);
+    const { out, mock, estimates } = await runLiveNoSizing({ chainId: 196, actual: 50_000_000_000_000_000n, l1Fee: L1_FEE });
     assert.equal(out.planned, 0);
+    assert.equal(estimates, 0);
     assert.equal(mock.state.sequencerLog.length, 0);
     assert.match(out.planSkips.at(-1).reason, /^L2_L1_DATA_FEE_UNACCOUNTED/);
   });
 
-  it("Base: a zero oracle answer is not a price (skipped)", async () => {
-    const { out, mock } = await runLiveNoSizing({ actual: 50_000_000_000_000_000n, l1Fee: 0n });
-    assert.equal(mock.state.sequencerLog.length, 0);
-    assert.match(out.planSkips.at(-1).reason, /^L2_L1_DATA_FEE_UNACCOUNTED/);
+  it("a route token missing from the mandatory allowlist is still refused before the signer (Base and Arbitrum)", async () => {
+    for (const chainId of [8453, 42161]) {
+      const { out, mock, estimates } = await runLiveNoSizing({ chainId, actual: 50_000_000_000_000_000n, l1Fee: L1_FEE, allow: [BASE_WETH] });
+      assert.equal(out.planned, 0, String(chainId));
+      assert.equal(estimates, 0);
+      assert.equal(mock.state.sequencerLog.length, 0);
+      assert.match(out.planSkips.at(-1).reason, /^TOKEN_NOT_ALLOWLISTED/);
+    }
   });
 
-  it("a rollup with no fee reader here (Arbitrum 42161) is skipped, not sent unpriced", async () => {
-    assert.equal(isL2RollupChain(42161), true);
-    const { out, mock, seen } = await runLiveNoSizing({ chainId: 42161, actual: 50_000_000_000_000_000n, l1Fee: L1_FEE });
-    assert.equal(seen.oracle.length, 0);
-    assert.equal(out.planned, 0);
-    assert.equal(mock.state.sequencerLog.length, 0);
-    assert.match(out.planSkips.at(-1).reason, /^L2_L1_DATA_FEE_UNACCOUNTED/);
-  });
-
-  it("cost cap: L1 data fee + worst-case execution cost stays inside the per-transaction cap", async () => {
-    // cap 0.01 ETH, max fee 2 gwei (non-mainnet defaults): a 0.0096 ETH padded fee leaves 0.0004 ETH = 200k gas of room,
-    // below the 300k gas limit this call needs -> GAS_CAP, even though the profit clears every other gate
-    const { out, mock } = await runLiveNoSizing({ actual: 500_000_000_000_000_000n, l1Fee: 7_680_000_000_000_000n });
+  it("cost cap: the signer keeps its L1 data fee + worst-case execution cost inside the per-transaction cap", async () => {
+    // cap 0.01 ETH (non-mainnet default): a fee the signer carries to >= the cap is refused GAS_CAP, nothing sent
+    const { out, mock } = await runLiveNoSizing({ actual: 500_000_000_000_000_000n, l1Fee: 9_000_000_000_000_000n });
     assert.equal(out.broadcast, 0);
     assert.equal(out.results[0].outcome, "GAS_CAP");
+    assert.match(out.results[0].reason, /^TX_COST_ABOVE_CAP/);
     assert.equal(mock.state.sequencerLog.length, 0);
-    // an L1 data fee at or above the cap never reaches the signer at all
-    const over = await runLiveNoSizing({ actual: 500_000_000_000_000_000n, l1Fee: 8_000_000_000_000_000n });
-    assert.equal(over.out.planned, 0);
-    assert.match(over.out.planSkips.at(-1).reason, /^TX_COST_ABOVE_CAP/);
-  });
-
-  it("accountDepegL1DataFees: L1 chains pass through untouched; a sizing hint's fee is not deducted twice", async () => {
-    const chains = new Map([[1, { maxTxCostWei: 10n ** 16n, maxFeeWei: 2n * GWEI }], [8453, { maxTxCostWei: 10n ** 16n, maxFeeWei: 2n * GWEI }]]);
-    const v3 = { profitToWei: (r) => r };
-    const eth = { id: "stable_depeg:eth", chainId: 1, expectedProfitWei: 9n, v3 };
-    const hintedPlan = { id: "stable_depeg:base", chainId: 8453, expectedProfitWei: 900n, v3 };
-    let reads = 0;
-    const out = await accountDepegL1DataFees([eth, hintedPlan], {
-      chains, hints: new Map([["base", { l1DataFeeWei: 100n }]]),
-      readL1Fee: async () => {
-        reads += 1;
-        return 5n;
-      },
-    });
-    assert.equal(reads, 0);
-    assert.equal(out.plans[0], eth);
-    assert.equal(out.plans[1].v3, v3, "the hint path already deducted the fee (applyDepegSizingHints)");
-    assert.equal(out.plans[1].expectedProfitWei, 900n);
-    assert.equal(out.plans[1].gasLimitCap, (10n ** 16n - 100n) / (2n * GWEI));
-    const bare = await accountDepegL1DataFees([{ ...hintedPlan }], { chains, readL1Fee: async () => 300n });
-    assert.equal(bare.plans[0].expectedProfitWei, 600n);
-    assert.equal(bare.plans[0].v3.profitToWei(1_000n), 700n);
-    const unknownChain = await accountDepegL1DataFees([{ ...hintedPlan, chainId: 10 }], { chains, readL1Fee: async () => 300n });
-    assert.equal(unknownChain.plans.length, 0, "a chain that is not armed has no cost cap to check against");
-    // Avalanche C-Chain is an L1 (no L1 data fee): it passes through; X Layer / Plasma stay fail closed until confirmed
-    const avax = { id: "stable_depeg:avax", chainId: 43114, expectedProfitWei: 9n, v3 };
-    const mixed = await accountDepegL1DataFees([avax, { ...avax, chainId: 196 }, { ...avax, chainId: 9745 }], { chains, readL1Fee: async () => null });
-    assert.deepEqual(mixed.plans, [avax]);
-    assert.equal(mixed.skipped.length, 2);
-    assert.equal(isL2RollupChain(43114), false);
-  });
-
-  it("readOpStackL1DataFeeWei prices an unsigned type-2 envelope carrying the plan's exact calldata", async () => {
-    const cfg = { maxPriorityFeeWei: GWEI / 2n, maxFeeWei: 2n * GWEI, maxGasLimit: 8_000_000n };
-    const calls = [];
-    const ethCall = async (chainId, call) => {
-      calls.push({ chainId, ...call });
-      return E.abiEncode(["uint256"], [1_000n]);
-    };
-    const fee = await readOpStackL1DataFeeWei({ chainId: 8453, to: EXECUTOR, data: "0xdeadbeef0102" }, cfg, ethCall);
-    assert.equal(fee, 1_250n, "padded by the 25 % headroom");
-    assert.equal(calls[0].to, OP_STACK_GAS_PRICE_ORACLE);
-    const [unsigned] = E.abiDecode(["bytes"], `0x${calls[0].data.slice(10)}`);
-    assert.equal(unsigned.slice(0, 4), "0x02");
-    const fields = S.rlpDecode(S.hexToBytes(`0x${unsigned.slice(4)}`));
-    assert.equal(S.bytesToBigInt(fields[0]), 8453n);
-    assert.equal(S.bytesToBigInt(fields[4]), cfg.maxGasLimit);
-    assert.equal(S.bytesToHex(fields[5]), EXECUTOR);
-    assert.equal(S.bytesToHex(fields[7]), "0xdeadbeef0102");
-    assert.equal(await readOpStackL1DataFeeWei({ chainId: 42161, to: EXECUTOR, data: "0x" }, cfg, ethCall), null, "no reader for this chain");
+    assert.equal(isL2RollupChain(8453), true);
   });
 });
 

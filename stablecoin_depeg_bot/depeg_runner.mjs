@@ -27,10 +27,8 @@ import {
   appendEvent,
   assertDisarmed,
   atomicWriteFileSync,
-  ceilDiv,
   checkHalt,
   createCircuitBreaker,
-  defineFn,
   errText,
   loadEnvFile,
   makeFailoverRpc,
@@ -57,8 +55,8 @@ import {
 } from "./psm_depeg_scanner.mjs";
 import { computeD, getDyDetailed, getSpotPriceWad } from "./stableswap_math.mjs";
 import {
-  LiveSignerError, bigintToBytes, bytesToHex, concatBytes, hexToBytes, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv,
-  openEvmLiveSession, resolveLiveArming, rlpEncode, scanPlaneEnv, weiToUsdUnits,
+  LiveSignerError, l1FeeModelOf, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv,
+  openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
 import { usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
@@ -69,8 +67,6 @@ import { buildDepegLivePlans, depegLiveSpec, hasDepegTokenAllowlistFor, isBindab
 import {
   SCHEMA as DEPEG_OPTIMIZER_SCHEMA,
   computeDepegGasAccounting,
-  isKnownL1Chain,
-  isL2RollupChain,
   sizeDepegFlashloan,
 } from "./depeg_flashloan_optimizer.mjs";
 import {
@@ -838,15 +834,20 @@ function ownEntry(table, key) {
 /**
  * Size each scan plan that carries sizing inputs (`sizing.byOpportunity[opportunityId]` = sizeDepegFlashloan input:
  * lenders + entryVenues/exitVenues (Curve, CLMM, PSM, UniV2) or quote, maxBorrow, gasUnits, baseFeePerGasWei,
- * l1DataFeeWei, tokenDecimals/nativeUsdMicro, ...). requireL1FeeOnL2 is always forced on.
+ * l1DataFeeWei, tokenDecimals/nativeUsdMicro, ...). requireL1FeeOnL2 is forced on except on a chain whose parent-chain
+ * data fee is bought as gas (the signer's IN_GAS model: Arbitrum), where gasUnits already carries it.
+ *
+ * The L1 data fee here is a SIZING / ranking estimate only: it picks the lender and vetoes a candidate the estimate
+ * already shows losing, but it is never taken out of the profit handed to the signer. The shared signer reads the
+ * rollup fee itself at signing (l1FeeModelOf) and deducts it once.
  *
  * Vetoes (removed from the accepted set, never reach the signer):
  *   - sizing returns no profitable lender (FLASHLOAN_UNPROFITABLE) or throws (its typed code, e.g.
- *     L2_L1_DATA_FEE_REQUIRED for an L2 rollup without a positive L1 data fee);
- *   - the exact KEEPERS-B-11 total tx cost (base gas + bid + L1 data fee) is not covered by the gross profit;
+ *     L2_L1_DATA_FEE_REQUIRED for an OP-Stack rollup without a positive L1 data fee estimate);
+ *   - the estimated total tx cost (base gas + bid + L1 data fee) is not covered by the gross profit;
  *   - the sizing chain differs from the scan plan's chain;
- *   - an L2-rollup plan with no sizing inputs at all (its L1 data fee is unaccounted).
- * L1 plans without sizing inputs keep their earlier gate decision (backwards compatible).
+ *   - a plan on a chain the signer has no L1 fee model for (L2_L1_DATA_FEE_UNACCOUNTED).
+ * Plans without sizing inputs on a chain the signer can price keep their earlier gate decision.
  */
 export function applyDepegFlashloanSizing({ plans = [], acceptedIds = new Set(), sizing = {} } = {}) {
   const byOpportunity = sizing?.byOpportunity ?? {};
@@ -863,7 +864,7 @@ export function applyDepegFlashloanSizing({ plans = [], acceptedIds = new Set(),
         evaluations.push({ opportunityId: id, chainId: null, status: "VETOED", reason: "PLAN_CHAIN_UNKNOWN" });
         continue;
       }
-      if (!isKnownL1Chain(planChainId)) {
+      if (!l1FeeModelOf(planChainId)) {
         evaluations.push({ opportunityId: id, chainId: planChainId, status: "VETOED", reason: "L2_L1_DATA_FEE_UNACCOUNTED" });
         continue;
       }
@@ -884,10 +885,15 @@ export function applyDepegFlashloanSizing({ plans = [], acceptedIds = new Set(),
       evaluations.push({ opportunityId: id, chainId: planChainId, status: "VETOED", reason: "SIZING_CHAIN_MISMATCH" });
       continue;
     }
+    if (!l1FeeModelOf(chainId)) {
+      evaluations.push({ opportunityId: id, chainId, status: "VETOED", reason: "L2_L1_DATA_FEE_UNACCOUNTED" });
+      continue;
+    }
+    const requireL1FeeOnL2 = l1FeeModelOf(chainId) !== "IN_GAS";
     let sized;
     let acct;
     try {
-      sized = sizeDepegFlashloan({ ...input, chainId, requireL1FeeOnL2: true });
+      sized = sizeDepegFlashloan({ ...input, chainId, requireL1FeeOnL2 });
       if (sized) {
         acct = computeDepegGasAccounting({
           chainId: sized.chainId,
@@ -895,7 +901,7 @@ export function applyDepegFlashloanSizing({ plans = [], acceptedIds = new Set(),
           baseFeePerGasWei: sized.baseFeePerGasWei,
           l1DataFeeWei: sized.l1DataFeeWei,
           priorityBidWei: sized.priorityBidWei,
-          requireL1FeeOnL2: true,
+          requireL1FeeOnL2,
         });
       }
     } catch (err) {
@@ -914,12 +920,11 @@ export function applyDepegFlashloanSizing({ plans = [], acceptedIds = new Set(),
     accepted.add(id);
     hints.set(id, {
       chainId: acct.chainId,
-      l1DataFeeWei: acct.l1DataFeeWei,
       lenderId: sized.lenderId,
       borrowAmount: sized.borrowAmount,
       priorityFeeHintWei: sized.priorityFeePerGasWei,
-      // the signer subtracts L2 execution gas only: the L1 data fee is taken out of the profit it judges
-      maxExpectedProfitWei: sized.grossProfitWei - acct.l1DataFeeWei,
+      // gross: the signer takes out L2 execution gas AND its own rollup fee read once (the estimate is never deducted)
+      maxExpectedProfitWei: sized.grossProfitWei,
     });
     evaluations.push({
       opportunityId: id,
@@ -985,101 +990,30 @@ export function applyDepegSizingHints(builtPlans, hints) {
       ...bp,
       priorityFeeHintWei: h.priorityFeeHintWei,
       expectedProfitWei: prior !== null && prior < h.maxExpectedProfitWei ? prior : h.maxExpectedProfitWei,
-      ...(bp.v3 ? { v3: deductL1FeeFromV3(bp.v3, h.l1DataFeeWei) } : {}),
     };
   });
 }
 
 /**
- * P0-1: the signer converts the live probed V3 minProfit with v3.profitToWei and judges it against L2 execution gas
- * only. On an L2 the L1 data fee is a real cost too, so the converter deducts it: a probe at or below the L1 data fee
- * becomes 0 wei (the signer refuses UNPROFITABLE: NET_BELOW_MIN) and every larger probe is judged net of it.
+ * The rollup L1 data fee is charged by the shared signer, never here (fleet rule, PR #742). At signing the signer looks
+ * the chain up in its own fee table (l1FeeModelOf: L1 / IN_GAS / OP), reads the OP-Stack GasPriceOracle
+ * (getL1FeeUpperBound + getOperatorFee) itself, deducts that fee once from the probed profit, keeps it inside the
+ * per-transaction cost cap and refuses L1_FEE_UNAVAILABLE when it has no model or the read fails. This gate only
+ * refuses, before the signer, a plan the signer could never price: a chain id that is not a positive safe integer
+ * (CHAIN_ID_INVALID) or a chain with no signer fee model (L2_L1_DATA_FEE_UNACCOUNTED). Plans pass through unchanged.
  */
-export function deductL1FeeFromV3(v3, l1DataFeeWei) {
-  if (!v3 || typeof l1DataFeeWei !== "bigint" || l1DataFeeWei <= 0n || typeof v3.profitToWei !== "function") return v3;
-  const orig = v3.profitToWei;
-  return {
-    ...v3,
-    profitToWei: (raw) => {
-      const w = orig(raw);
-      return typeof w === "bigint" ? (w > l1DataFeeWei ? w - l1DataFeeWei : 0n) : null;
-    },
-  };
-}
-
-/** OP-Stack GasPriceOracle predeploy, and the chains this bot reads it on (Optimism, Unichain, World Chain, Base, testnets). */
-export const OP_STACK_GAS_PRICE_ORACLE = "0x420000000000000000000000000000000000000f";
-export const OP_STACK_L1_FEE_CHAIN_IDS = Object.freeze(new Set([10, 130, 480, 8453, 84532, 11155420]));
-/** The L1 base / blob fee can move between the read and inclusion: the oracle figure is padded by 25 %. */
-export const L1_DATA_FEE_HEADROOM_BPS = 12_500n;
-const FN_OP_GET_L1_FEE = defineFn("getL1Fee(bytes)", ["bytes"], ["uint256"]);
-
-/**
- * Live L1 data fee (wei, padded) of one built plan from the OP-Stack oracle; null when this chain has no reader here or
- * the oracle answers 0. The oracle prices an unsigned type-2 envelope holding the plan's calldata with the chain's cap
- * values in the nonce / fee / gas fields, so the transaction that is signed is never larger than what was priced.
- */
-export async function readOpStackL1DataFeeWei(bp, chainCfg, ethCall) {
-  if (!OP_STACK_L1_FEE_CHAIN_IDS.has(bp?.chainId)) return null;
-  const unsigned = bytesToHex(concatBytes(Uint8Array.of(0x02), rlpEncode([
-    bigintToBytes(BigInt(bp.chainId)), bigintToBytes(0xffff_ffffn), bigintToBytes(chainCfg.maxPriorityFeeWei), bigintToBytes(chainCfg.maxFeeWei),
-    bigintToBytes(chainCfg.maxGasLimit), hexToBytes(bp.to), new Uint8Array(0), hexToBytes(bp.data), [],
-  ])));
-  const [fee] = FN_OP_GET_L1_FEE.decode(await ethCall(bp.chainId, { to: OP_STACK_GAS_PRICE_ORACLE, data: FN_OP_GET_L1_FEE.data([unsigned]) }));
-  return fee > 0n ? ceilDiv(fee * L1_DATA_FEE_HEADROOM_BPS, BPS) : null;
-}
-
-/**
- * KEEPERS-B-11 on the armed path. The signer judges L2 execution gas only, so every built plan that is not on a
- * validated KNOWN_L1_CHAIN_IDS chain gets its L1 data fee here, with or without a sizing source (a plan whose chain id
- * is not a positive safe integer is skipped CHAIN_ID_INVALID):
- *   - fee: the sizing hint's (applyDepegSizingHints already deducted it), else `readL1Fee` (the live oracle). No fee, a
- *     failed read or a chain that is not armed skips the plan (L2_L1_DATA_FEE_UNACCOUNTED): never sent unpriced;
- *   - net profit: the probed profit is judged net of the fee (deductL1FeeFromV3; expectedProfitWei reduced alike);
- *   - cost cap: gasLimitCap keeps fee + gasLimit x maxFee inside the chain's per-transaction cap (no room -> skipped).
- */
-export async function accountDepegL1DataFees(builtPlans, { chains, hints = null, readL1Fee }) {
+export function gateDepegSignerFeeModels(builtPlans) {
   const plans = [];
   const skipped = [];
   for (const bp of Array.isArray(builtPlans) ? builtPlans : []) {
-    // P2-1: only a validated chain id on the no-data-fee list passes unpriced. "8453", 8453n, undefined, 0 and -1 are
-    // not L1 chains: a malformed id is refused, never treated as an L1.
-    if (isKnownL1Chain(bp?.chainId)) {
-      plans.push(bp);
-      continue;
-    }
-    if (!isL2RollupChain(bp?.chainId)) {
+    const cid = bp?.chainId;
+    if (!Number.isSafeInteger(cid) || cid <= 0) {
       skipped.push({ id: bp?.id ?? null, reason: "CHAIN_ID_INVALID: plan chain id is not a positive safe integer" });
-      continue;
+    } else if (!l1FeeModelOf(cid)) {
+      skipped.push({ id: bp.id, reason: `L2_L1_DATA_FEE_UNACCOUNTED: the signer has no L1 data fee model for chain ${cid}` });
+    } else {
+      plans.push(bp);
     }
-    const cfg = chains?.get?.(bp.chainId);
-    const hinted = hints?.get?.(String(bp.id).slice("stable_depeg:".length))?.l1DataFeeWei;
-    const fromHint = typeof hinted === "bigint" && hinted > 0n;
-    let fee = fromHint ? hinted : null;
-    let why = "no L1 data fee source for this chain";
-    if (fee === null && cfg) {
-      try {
-        fee = await readL1Fee(bp, cfg);
-      } catch (e) {
-        why = `L1 data fee read failed (${errText(e, 80)})`;
-      }
-    }
-    if (typeof fee !== "bigint" || fee <= 0n || !cfg || !(cfg.maxFeeWei > 0n)) {
-      skipped.push({ id: bp.id, reason: `L2_L1_DATA_FEE_UNACCOUNTED: ${why}` });
-      continue;
-    }
-    const gasLimitCap = fee < cfg.maxTxCostWei ? (cfg.maxTxCostWei - fee) / cfg.maxFeeWei : 0n;
-    if (gasLimitCap < 21_000n) {
-      skipped.push({ id: bp.id, reason: `TX_COST_ABOVE_CAP: L1 data fee ${fee} leaves no room under the per-transaction cap` });
-      continue;
-    }
-    const prior = typeof bp.expectedProfitWei === "bigint" ? bp.expectedProfitWei : null;
-    plans.push(fromHint ? { ...bp, gasLimitCap } : {
-      ...bp,
-      gasLimitCap,
-      expectedProfitWei: prior === null ? null : prior > fee ? prior - fee : 0n,
-      ...(bp.v3 ? { v3: deductL1FeeFromV3(bp.v3, fee) } : {}),
-    });
   }
   return { plans, skipped };
 }
@@ -1654,11 +1588,7 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
         : { acceptedIds: chainChecked.acceptedIds, skipped: [] };
       const sizedPlans = flashSizing ? applyDepegSizedBorrow(plans, flashSizing, routes) : plans;
       const built = buildDepegLivePlans({ plans: sizedPlans, acceptedIds: rec.acceptedIds, routes, executorByChain, nativeUsdMicro: nativeUsdFor, tokenAllowlist });
-      const priced = await accountDepegL1DataFees(flashSizing ? applyDepegSizingHints(built.plans, flashSizing) : built.plans, {
-        chains: armedConfig.chains,
-        hints: flashSizing,
-        readL1Fee: (bp, chainCfg) => readOpStackL1DataFeeWei(bp, chainCfg, session.ethCall),
-      });
+      const priced = gateDepegSignerFeeModels(flashSizing ? applyDepegSizingHints(built.plans, flashSizing) : built.plans);
       const res = await session.executePlans(priced.plans);
       return { ...res, planSkips: [...chainChecked.skipped, ...rec.skipped, ...built.skipped, ...priced.skipped] };
     },
