@@ -462,6 +462,11 @@ function draftMorpho(plan, book) {
   const loan = market ? { symbol: "loanToken", address: normAddr(market.loanToken), addrSource: "owner-book morphoMarkets.loanToken" } : null;
   const coll = market ? { symbol: "collateralToken", address: normAddr(market.collateralToken) } : null;
   if (market && !loan.address) need(d, "loanToken", "owner-book morphoMarkets.<marketId>.loanToken is missing or invalid");
+  // The bot refuses a route whose loanToken is not the market's on-chain loan token (LOAN_TOKEN_MISMATCH): say so here.
+  const onChainLoan = normAddr(plan.loanToken);
+  if (loan?.address && onChainLoan && onChainLoan !== loan.address) {
+    need(d, "loanToken", `owner-book morphoMarkets.${plan.marketId}.loanToken ${loan.address} is not the market's on-chain loan token ${onChainLoan}`);
+  }
   if (market && !coll.address) need(d, "unwind[0].tokenIn", "owner-book morphoMarkets.<marketId>.collateralToken is missing or invalid");
   if (loan?.address) {
     setField(d, "loanToken", loan.address, loan.addrSource);
