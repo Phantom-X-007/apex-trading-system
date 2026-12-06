@@ -2370,7 +2370,9 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         breaker.recordRevert({ chainId: ch.cfg.chainId, gasCostWei, outcome: "REVERTED", hash: m.lastHash });
         emit("LIVE_TX_REVERTED", { chainId: ch.cfg.chainId, hash: m.lastHash, nonce: Number(m.next), gasCostWei: gasCostWei.toString(), late: true });
       }
-      if (!ch.mark.write(Number(latest), m.lastHash, { lastHashCharged: true })) return "NONCE_MARK_UNWRITABLE (nothing was signed)";
+      // the healed mark names no hash: m.lastHash was mined at m.next, so it can never explain the chain moving past
+      // `latest` (a transaction at `latest` that this signer did not mark first is foreign: FOREIGN_NONCE)
+      if (!ch.mark.write(Number(latest), null)) return "NONCE_MARK_UNWRITABLE (nothing was signed)";
       emit("LIVE_NONCE_MARK_HEALED", { chainId: ch.cfg.chainId, hash: m.lastHash, nonce: Number(latest) });
       return null;
     }
@@ -2618,6 +2620,9 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       await reconcile(plan.chainId);
       const blocked = ch.journal.blockReason();
       if (blocked) return skip("BLOCKED_PENDING", blocked);
+      // reconcile may have charged a revert/loss into the breaker: re-check before going on
+      const bR = breaker.check();
+      if (!bR?.ok) return skip("BREAKER", bR?.reason ?? "BREAKER_TRIPPED");
     }
     if (!plan || !isValidAddress(plan.to)) return skip("PLAN_INVALID", "plan.to is not a valid address");
     if (plan.kind === "V3" && (!c.executorV3 || lc(plan.to) !== c.executorV3)) return skip("PLAN_INVALID", "V3 plans must target the configured executor");
@@ -2793,9 +2798,13 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       if (pending < nonce) return skip("BLOCKED_PENDING", `NONCE_RPC_DISAGREE: pending ${pending} < latest ${nonce}`);
       const foreign = await foreignNonceProblem(ch, nonce);
       if (foreign) return skip("BLOCKED_FOREIGN_NONCE", foreign);
-      // ---- sign (HALT re-checked immediately before) -----------------------------------------------------------
+      // ---- sign (HALT and breaker re-checked immediately before) -----------------------------------------------
       const h1 = halt();
       if (h1.halted) return skip("HALTED", h1.reason);
+      // the nonce heal above (and any reconcile in this pass) can charge a late revert that trips the breaker
+      // without writing a HALT file; a tripped breaker must stop this pass before anything is signed
+      const b1 = breaker.check();
+      if (!b1?.ok) return skip("BREAKER", b1?.reason ?? "BREAKER_TRIPPED");
       const txFields = { chainId: c.chainId, nonce, maxPriorityFeePerGas: priority, maxFeePerGas: maxFee, gasLimit, to: plan.to, value, data };
       if (fee && BigInt(unsignedEip1559Length(txFields)) > fee.sizeBound) return skip("L1_FEE_UNAVAILABLE", "L1_FEE_SIZE_BOUND_EXCEEDED (nothing was signed)");
       const signed = signer.signEip1559(txFields);
