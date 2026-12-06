@@ -71,10 +71,12 @@ import { o1LatencyPath, startMonotonicTimer, updateO1LatencyFile } from "./o1_me
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const KEEPER_SOAK_METRICS = new SoakMetrics();
 import {
+  KEEPER_DYNAMIC_PRIORITY_CEILING_GWEI,
   LiveSignerError,
   POLICY_SELECTORS,
   buildEvmCallPolicy,
   defaultHaltFiles,
+  functionSelector,
   maskAddress,
   nativeUsdMicroFromEnv,
   openEvmLiveSession,
@@ -82,7 +84,7 @@ import {
   scanPlaneEnv,
   weiToUsdUnits,
 } from "./evm_live_signer.mjs";
-import { buildKeeperLivePlans, keeperLiveSpec, parseSkyTakes, resolveKeeperBeneficiary } from "./keeper_live_plans.mjs";
+import { buildKeeperLivePlans, keeperLiveSpec as baseKeeperLiveSpec, parseSkyTakes, resolveKeeperBeneficiary } from "./keeper_live_plans.mjs";
 import {
   FLEET_KERNELS_CONTRACT,
   fleetKernelsContract,
@@ -1825,17 +1827,126 @@ export function createEvmKeeperAccelerator({
 // -----------------------------------------------------------------------------
 
 /**
+ * W67 KEEPERS-A: the keepers_evm live spec with the dynamic profit-share priority ceiling. keeperLiveSpec defaults the
+ * Ethereum / Base tip cap to 2 / 0.05 gwei, which loses every contested auction; when the owner has NOT set
+ * KEEPER_ETH_MAX_PRIORITY_GWEI / KEEPER_BASE_MAX_PRIORITY_GWEI the ceiling becomes KEEPER_DYNAMIC_PRIORITY_CEILING_GWEI
+ * (500 / 50 gwei). An explicit value (e.g. KEEPER_ETH_MAX_PRIORITY_GWEI=2) or KEEPER_MAX_PRIORITY_GWEI_<id> still wins.
+ * The bid itself is KEEPER_PRIORITY_BID_BPS of the simulated net; the per-transaction cost cap stays the bound.
+ */
+export function keeperDynamicBidSpec(env = {}) {
+  const base = baseKeeperLiveSpec(env);
+  const explicit = { 1: env.KEEPER_ETH_MAX_PRIORITY_GWEI, 8453: env.KEEPER_BASE_MAX_PRIORITY_GWEI };
+  return {
+    ...base,
+    // keepers read KEEPER_*_MAX_GAS_GWEI / KEEPER_MAX_FEE_GWEI_<id> as the base-fee cap; the tip rides on top (opt-in)
+    maxFeeCapsBaseOnly: true,
+    capDefaults: (cid, e) => {
+      const caps = { ...(base.capDefaults ? base.capDefaults(cid, e) ?? {} : {}) };
+      const ceiling = KEEPER_DYNAMIC_PRIORITY_CEILING_GWEI[cid];
+      if (ceiling && !String(explicit[cid] ?? "").trim()) caps.maxPriorityGwei = ceiling;
+      return caps;
+    },
+  };
+}
+
+/** The armed plane's keeper spec (keepers_evm live spec + the W67 dynamic ceiling). */
+const keeperLiveSpec = keeperDynamicBidSpec;
+
+const SEL_BALANCE_OF = functionSelector("balanceOf(address)");
+const SEL_PEGKEEPER_POOL = functionSelector("pool()");
+const SEL_VAT_DAI = functionSelector("dai(address)");
+const addrWord = (a) => String(a).toLowerCase().replace(/^0x/, "").padStart(64, "0");
+const posBig = (v) => {
+  try {
+    const b = typeof v === "bigint" ? v : BigInt(String(v));
+    return b > 0n ? b : null;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * W67 KEEPERS-A-2: attach a realised-reward probe to each keeper plan so the signer can charge a mined transaction that
+ * succeeded but delivered less than its gas. Sky Dog.bark / Clipper.redo pay the keeper through vat.suck into
+ * vat.dai(kpr) (rad, 1e45 = 1 DAI; valued at $1 like the plan): wei = rad x 1e18 / (1e27 x ethUsdWad), probed only
+ * when KEEPER_SKY_VAT_ADDRESS is configured. PegKeeperV2.update(beneficiary) pays LP tokens of its Curve pool, a
+ * DIFFERENT contract from the PegKeeper (plan.to): lpToken.balanceOf(beneficiary), scaled exactly as the plan's profit
+ * (explicit reward price, else the scan's ratio). `lpTokenFor` maps a PegKeeper address to its LP token (see
+ * resolvePegKeeperLpTokens); without one, or when it equals the PegKeeper itself, the plan stays unprobed.
+ * A plan without a usable probe is left as it was (the signer then accounts it as before).
+ */
+export function attachKeeperRealizedProbes({ plans = [], keepers = null, beneficiary, ethPriceUsdWad, vatAddress = null, lpTokenFor = new Map() }) {
+  if (!isValidAddress(beneficiary) || typeof ethPriceUsdWad !== "bigint" || ethPriceUsdWad <= 0n) return plans;
+  const vat = isValidAddress(vatAddress) ? String(vatAddress).toLowerCase() : null;
+  const pegById = new Map((keepers?.curve_pegkeeper_v2?.opportunities ?? []).map((o) => [`curve_pegkeeper_v2:${o?.poolId}`, o]));
+  return plans.map((p) => {
+    if ((p.source === "sky_dog_bark" || p.source === "sky_clipper_redo") && vat) {
+      return { ...p, realizedProbe: { to: vat, data: `${SEL_VAT_DAI}${addrWord(beneficiary)}`, scaleNum: WAD, scaleDen: 10n ** 27n * ethPriceUsdWad } };
+    }
+    if (p.source === "curve_pegkeeper_v2") {
+      const o = pegById.get(p.id);
+      if (!o || !isValidAddress(p.to)) return p;
+      const lp = lpTokenFor.get(String(p.to).toLowerCase());
+      if (!isValidAddress(lp) || String(lp).toLowerCase() === String(p.to).toLowerCase()) return p; // never balanceOf on the PegKeeper
+      const dec = o.rewardDecimals !== undefined && o.rewardDecimals !== null ? Number(o.rewardDecimals) : null;
+      const price = posBig(o.rewardTokenPriceUsdWad);
+      let scale = null;
+      if (dec !== null && Number.isSafeInteger(dec) && dec >= 0 && dec <= 36 && price) {
+        scale = { scaleNum: price * WAD, scaleDen: 10n ** BigInt(dec) * ethPriceUsdWad };
+      } else {
+        const raw = posBig(o.simReturnedProfitRaw ?? o.estimatedCallerProfitRaw);
+        const usd = posBig(o.grossRewardUsdWad);
+        if (raw && usd) scale = { scaleNum: usd * WAD, scaleDen: raw * ethPriceUsdWad };
+      }
+      return scale ? { ...p, realizedProbe: { to: String(lp).toLowerCase(), data: `${SEL_BALANCE_OF}${addrWord(beneficiary)}`, ...scale } } : p;
+    }
+    return p;
+  });
+}
+
+/**
+ * W67 KEEPERS-A-2: PegKeeper address -> Curve LP token. An explicit pool row `lpTokenAddress` (KEEPER_PEGKEEPER_POOLS_JSON)
+ * wins; otherwise PegKeeperV2.pool() is read once (eth_call, cached on success). An answer that is not a valid address,
+ * or that names the PegKeeper itself, is ignored (the plan stays unprobed, never mis-probed).
+ */
+export async function resolvePegKeeperLpTokens({ pools = [], pegKeepers = [], ethCall, cache = new Map() }) {
+  const lower = (a) => String(a).toLowerCase();
+  for (const row of Array.isArray(pools) ? pools : []) {
+    const pk = row?.address;
+    const lp = row?.lpTokenAddress;
+    if (isValidAddress(pk) && isValidAddress(lp) && lower(lp) !== lower(pk)) cache.set(lower(pk), lower(lp));
+  }
+  for (const pk of pegKeepers) {
+    if (!isValidAddress(pk) || cache.has(lower(pk)) || typeof ethCall !== "function") continue;
+    try {
+      const ret = String(await ethCall({ to: lower(pk), data: SEL_PEGKEEPER_POOL }));
+      if (!/^0x0{24}[0-9a-fA-F]{40}$/.test(ret.slice(0, 66)) || ret.length < 66) continue;
+      const lp = `0x${ret.slice(26, 66).toLowerCase()}`;
+      if (isValidAddress(lp) && lp !== lower(pk)) cache.set(lower(pk), lp);
+    } catch {
+      // unresolved this cycle: the plan stays unprobed
+    }
+  }
+  return cache;
+}
+
+/**
  * Open the armed live session of keepers_evm (only after resolveLiveArming passed). The scanners then encode and
  * simulate with the live beneficiary; reverted live transactions are charged to this runner's own breaker.
  */
 export async function openKeeperLive({ env, config, armedConfig, breaker, deps = {} }) {
   const fallbackNativeUsdMicro = nativeUsdMicroFromEnv(env, "KEEPER", 5_000_000_000n);
   const state = { ethUsdWad: null };
+  // W67 KEEPERS-A-2/-3: the signer charges reverted gas (REVERTED), the net loss of a mined success whose measured
+  // reward was below its gas (SUCCESS_NET_LOSS) and the worst case of a consumed nonce with no receipt on any endpoint
+  // (UNKNOWN_OUTCOME); each counts toward the rolling USD budget and the consecutive streak. Measured winners only
+  // reset the streak.
+  const BREAKER_REASONS = { REVERTED: "LIVE_TX_REVERTED", SUCCESS_NET_LOSS: "LIVE_TX_SUCCESS_NET_LOSS", UNKNOWN_OUTCOME: "LIVE_TX_UNKNOWN_OUTCOME" };
   const bridge = {
     check: () => breaker.check(),
-    recordRevert: ({ gasCostWei }) => {
+    recordRevert: ({ gasCostWei, outcome = "REVERTED" } = {}) => {
       const usdMicro = state.ethUsdWad ? state.ethUsdWad / 1_000_000_000_000n : fallbackNativeUsdMicro;
-      breaker.recordRevert({ gasUsdWad: weiToUsdUnits(gasCostWei, usdMicro, 18), reason: "LIVE_TX_REVERTED" });
+      breaker.recordRevert({ gasUsdWad: weiToUsdUnits(gasCostWei, usdMicro, 18), reason: BREAKER_REASONS[outcome] ?? "LIVE_TX_REVERTED" });
     },
     recordSuccess: () => breaker.recordSuccess(),
   };
@@ -1866,6 +1977,7 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
   try {
     const beneficiary = resolveKeeperBeneficiary(env, session.signerAddress);
     const takes = parseSkyTakes(env.KEEPER_SKY_TAKES_JSON, { callees: env.KEEPER_SKY_TAKE_CALLEES });
+    const lpTokenCache = new Map();
     config.keeperAddress = beneficiary;
     return {
       signerAddress: session.signerAddress,
@@ -1874,7 +1986,12 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
       async execute({ keepers, ethPriceUsdWad }) {
         if (typeof ethPriceUsdWad === "bigint" && ethPriceUsdWad > 0n) state.ethUsdWad = ethPriceUsdWad;
         const built = buildKeeperLivePlans({ keepers, ethPriceUsdWad, beneficiary, takes });
-        const poked = applySkyPokeBark({ plans: built.plans, keepers, spotterAddress: config.sky.spotterAddress });
+        const pegKeepers = built.plans.filter((p) => p.source === "curve_pegkeeper_v2").map((p) => p.to);
+        if (pegKeepers.length) {
+          await resolvePegKeeperLpTokens({ pools: config.pegKeeper.pools, pegKeepers, ethCall: (call) => session.ethCall(1, call), cache: lpTokenCache });
+        }
+        const probed = attachKeeperRealizedProbes({ plans: built.plans, keepers, beneficiary, ethPriceUsdWad, vatAddress: config.sky.vatAddress, lpTokenFor: lpTokenCache });
+        const poked = applySkyPokeBark({ plans: probed, keepers, spotterAddress: config.sky.spotterAddress });
         const res = await session.executePlans(poked.plans);
         return { ...res, planSkips: [...built.skipped, ...poked.skipped] };
       },
