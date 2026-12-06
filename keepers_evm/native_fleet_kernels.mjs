@@ -17,6 +17,16 @@
  *   - Falls back cleanly and bit-exactly to the pure-ESM BigInt twins with explicit reason codes:
  *     `NAPI_DISABLED` | `NAPI_ABSENT` | `NAPI_LOAD_FAILED` | `NAPI_API_MISSING` |
  *     `NAPI_NATIVE_UNLOADED` | `NAPI_PARITY_MISMATCH`.
+ *
+ * SPEED-8 (W67-MAX, Lane B): armed native loading.
+ *   - With `KEEPER_LIVE_ARMED=1` the loader still refuses (`LIVE_ARMED_REFUSED`) unless the caller passes
+ *     `armedNativeLoad: true`. In that path the flag must be exactly "0" or "1" (anything else is refused with
+ *     `ARMED_FLAG_MALFORMED`), and the native addon is used only after the contract string, the twin-vs-native
+ *     self-parity vectors and the pinned golden vectors all pass. Any startup failure leaves the exact JS twins.
+ *   - At runtime a native/twin mismatch (sampled cross-check, always on when armed), a refusal the twin does not
+ *     share, or `NATIVE_ERROR_DEMOTE_LIMIT` (3) native errors demotes to the JS twins. In armed mode the demotion
+ *     is latched for the process: a forced reload does not re-promote native.
+ *   - Status exposes `activeEngine: "native_rust_napi" | "js_twin"`.
  */
 
 import fs from "node:fs";
@@ -31,6 +41,24 @@ export const NATIVE_DISABLE_SWITCH = "APEX_NAPI_DISABLE";
 export const RUST_CORE_SWITCH = "APEX_RUST_CORE";
 export const ENV_LIVE_ARMED_KEY = "KEEPER_LIVE_ARMED";
 export const LIVE_BROADCAST_CAPABLE = false;
+export const NATIVE_ERROR_DEMOTE_LIMIT = 3;
+export const ARMED_DEFAULT_CROSS_CHECK_EVERY = 4;
+
+export class KeeperNativeArmError extends Error {
+  constructor(code, message) {
+    super(`[${code}] ${message}`);
+    this.name = "KeeperNativeArmError";
+    this.code = code;
+  }
+}
+
+/** Strict armed-flag parse for the armed native path: "0" / unset / "" -> false, "1" -> true, else refuse. */
+export function parseKeeperArmedFlag(env = process.env) {
+  const raw = env?.[ENV_LIVE_ARMED_KEY];
+  if (raw === undefined || raw === null || raw === "" || raw === "0") return false;
+  if (raw === "1") return true;
+  throw new KeeperNativeArmError("ARMED_FLAG_MALFORMED", `${ENV_LIVE_ARMED_KEY} must be "0" or "1"`);
+}
 
 export const FLEET_KERNELS_CONTRACT_VERSION = 1;
 export const FLEET_KERNELS_CONSTS = Object.freeze([
@@ -483,6 +511,142 @@ function samePga(a, b) {
   );
 }
 
+/** Pinned golden outputs (also cross-checked by the Python reference oracle in tests/). */
+export const KEEPER_GOLDEN_VECTORS = Object.freeze({
+  erc4626: Object.freeze([
+    {
+      input: { total_assets: 1_000_000n, total_supply: 999_000n, decimals_offset: 3n, assets_in: 12_345n, shares_in: 12_345n },
+      expect: {
+        preview_deposit: 12_344n,
+        preview_mint: 12_346n,
+        preview_withdraw: 12_345n,
+        preview_redeem: 12_345n,
+        assets_per_share_e18: 1_000_001_000_000_000_000n,
+        pendle: null,
+        oracle: null,
+      },
+    },
+    {
+      input: {
+        total_assets: 5_000_000n * E18,
+        total_supply: 4_800_000n * E18,
+        assets_in: 1_000n * E18,
+        shares_in: 1_000n * E18,
+        pendle: {
+          pt_to_sy_rate_e18: 950_000_000_000_000_000n,
+          sy_exchange_rate_e18: 1_020_000_000_000_000_000n,
+          expiry_ts: 1_800_000_000n,
+          now_ts: 1_790_000_000n,
+          reference_apr_bps: 400n,
+        },
+        oracle: {
+          fast_price_e18: 3_010n * E18,
+          fast_conf_e18: E18,
+          fast_publish_ts: 1_790_000_000n,
+          slow_price_e18: 3_000n * E18,
+          slow_updated_ts: 1_789_999_500n,
+          now_ts: 1_790_000_002n,
+          max_fast_age_secs: 15n,
+          max_slow_age_secs: 3_600n,
+          cost_bps: 5n,
+          min_edge_bps: 10n,
+        },
+      },
+      expect: {
+        preview_deposit: 960_000_000_000_000_000_000n,
+        preview_mint: 1_041_666_666_666_666_666_667n,
+        preview_withdraw: 960_000_000_000_000_000_001n,
+        preview_redeem: 1_041_666_666_666_666_666_666n,
+        assets_per_share_e18: 1_041_666_666_666_666_666n,
+        pendle: {
+          pt_to_asset_e18: 969_000_000_000_000_000n,
+          seconds_to_expiry: 10_000_000n,
+          discount_to_par_e18: 31_000_000_000_000_000n,
+          discount_to_par_bps: 310n,
+          implied_apr_bps: 1_008n,
+          yield_spread_bps: 608n,
+        },
+        oracle: {
+          gap_bps: 33n,
+          conf_adjusted_gap_bps: 30n,
+          edge_bps: 25n,
+          direction: 1n,
+          fast_age_secs: 2n,
+          slow_age_secs: 502n,
+          edge_ok: true,
+        },
+      },
+    },
+  ]),
+  pga: Object.freeze([
+    {
+      args: [E18, E18 / 100n, 3n, 10_000n, 9_000n],
+      expect: {
+        tip_wei: 185_625_000_000_000_000n,
+        net_ev_wei: 61_875_000_000_000_000n,
+        should_bid: true,
+        prize_wei: 990_000_000_000_000_000n,
+        nash_tip_wei: 185_625_000_000_000_000n,
+        tip_cap_wei: 900_000_000_000_000_000n,
+        win_prob_bps: 2_500n,
+        capped: false,
+      },
+    },
+    {
+      args: [100n, 1_001n, 5n, 5_000n, 9_000n],
+      expect: {
+        tip_wei: 0n,
+        net_ev_wei: -451n,
+        should_bid: false,
+        prize_wei: 0n,
+        nash_tip_wei: 0n,
+        tip_cap_wei: 90n,
+        win_prob_bps: 0n,
+        capped: false,
+      },
+    },
+    {
+      args: [1_000_000_000n, 0n, 1n, 10_000n, 100n],
+      expect: {
+        tip_wei: 10_000_000n,
+        net_ev_wei: 28_461_538n,
+        should_bid: true,
+        prize_wei: 1_000_000_000n,
+        nash_tip_wei: 250_000_000n,
+        tip_cap_wei: 10_000_000n,
+        win_prob_bps: 384n,
+        capped: true,
+      },
+    },
+    {
+      args: [7n * E18, (3n * E18) / 1_000n, 12n, 8_500n, 6_000n],
+      expect: {
+        tip_wei: 422_304_142_011_834_319n,
+        net_ev_wei: 35_192_011_834_319_527n,
+        should_bid: true,
+        prize_wei: 5_947_450_000_000_000_000n,
+        nash_tip_wei: 422_304_142_011_834_319n,
+        tip_cap_wei: 4_200_000_000_000_000_000n,
+        win_prob_bps: 769n,
+        capped: false,
+      },
+    },
+  ]),
+});
+
+/** Golden-vector self-test: both the JS twins and the candidate native functions must match the pinned outputs. */
+export function verifyKeeperGoldenVectors(ercFn, pgaFn) {
+  for (const vec of KEEPER_GOLDEN_VECTORS.erc4626) {
+    if (!sameErc4626(mcErc4626PendleQuoteTwin(vec.input), vec.expect)) return false;
+    if (!sameErc4626(ercFn(vec.input), vec.expect)) return false;
+  }
+  for (const vec of KEEPER_GOLDEN_VECTORS.pga) {
+    if (!samePga(mcPgaNashTipWeiTwin(...vec.args), vec.expect)) return false;
+    if (!samePga(pgaFn(...vec.args), vec.expect)) return false;
+  }
+  return true;
+}
+
 export function verifyKeeperNativeParity(ercFn, pgaFn) {
   for (const vec of ERC4626_PARITY_VECTORS) {
     if (!sameErc4626(ercFn(vec.input), mcErc4626PendleQuoteTwin(vec.input))) return false;
@@ -520,8 +684,32 @@ const registry = {
   detail: "native addon not probed yet",
   contractMatched: false,
   startupParityVerified: false,
+  goldenVerified: false,
+  armedMode: false,
+  crossCheckEvery: 1,
+  callCounter: 0,
+  demoted: false,
+  demotionReason: null,
   stats: { nativeCalls: 0, jsCalls: 0, nativeErrors: 0, parityChecks: 0, parityMismatches: 0 },
 };
+
+// Armed-mode demotion latch: survives forced reloads for the life of the process.
+let armedDemotionLatch = null;
+
+/** Test hook only: clears the armed demotion latch. */
+export function clearKeeperArmedDemotionLatch() {
+  armedDemotionLatch = null;
+}
+
+function demoteToJsTwin(reason) {
+  registry.ercFn = null;
+  registry.pgaFn = null;
+  registry.demoted = true;
+  registry.demotionReason = reason;
+  registry.reason = reason;
+  registry.detail = `native demoted to exact JS twins (${reason})`;
+  if (registry.armedMode) armedDemotionLatch = reason;
+}
 
 export function resetNativeKeeperKernels() {
   registry.loaded = false;
@@ -533,6 +721,12 @@ export function resetNativeKeeperKernels() {
   registry.detail = "native addon not loaded (exact JS twins decide)";
   registry.contractMatched = false;
   registry.startupParityVerified = false;
+  registry.goldenVerified = false;
+  registry.armedMode = false;
+  registry.crossCheckEvery = 1;
+  registry.callCounter = 0;
+  registry.demoted = false;
+  registry.demotionReason = null;
   registry.stats = { nativeCalls: 0, jsCalls: 0, nativeErrors: 0, parityChecks: 0, parityMismatches: 0 };
 }
 
@@ -542,13 +736,36 @@ export async function loadNativeKeeperKernels({
   specifiers = NATIVE_ADDON_SPECIFIERS,
   baseUrl = import.meta.url,
   crossCheck = false,
+  crossCheckEvery = null,
+  armedNativeLoad = false,
   force = false,
 } = {}) {
-  assertKeeperDisarmed(env);
-  if (registry.loaded && !force) return nativeKeeperKernelsStatus();
+  let armed = false;
+  if (armedNativeLoad === true) {
+    armed = parseKeeperArmedFlag(env);
+  } else {
+    assertKeeperDisarmed(env);
+  }
+  if (crossCheckEvery !== null && (!Number.isSafeInteger(crossCheckEvery) || crossCheckEvery < 1 || crossCheckEvery > 1_000_000)) {
+    throw new RangeError("crossCheckEvery must be a safe integer in [1, 1000000]");
+  }
+  // Never reuse a cached load across an armed/disarmed transition or past an armed demotion latch.
+  const mustReload = armed !== registry.armedMode || (armed && armedDemotionLatch !== null);
+  if (registry.loaded && !force && !mustReload) return nativeKeeperKernelsStatus();
   resetNativeKeeperKernels();
   registry.loaded = true;
-  registry.crossCheck = crossCheck === true;
+  registry.armedMode = armed;
+  // Armed: runtime cross-check is always on (sampled); disarmed keeps the caller's choice.
+  registry.crossCheck = armed ? true : crossCheck === true;
+  registry.crossCheckEvery = crossCheckEvery ?? (armed ? ARMED_DEFAULT_CROSS_CHECK_EVERY : 1);
+
+  if (armed && armedDemotionLatch !== null) {
+    registry.reason = "NAPI_DEMOTED_LATCHED";
+    registry.detail = `armed native demoted earlier in this process (${armedDemotionLatch}): exact JS twins decide`;
+    registry.demoted = true;
+    registry.demotionReason = armedDemotionLatch;
+    return nativeKeeperKernelsStatus();
+  }
 
   if (env?.[NATIVE_DISABLE_SWITCH] === "1") {
     registry.reason = "NAPI_DISABLED";
@@ -629,7 +846,9 @@ export async function loadNativeKeeperKernels({
 
     let parityOk = false;
     try {
-      parityOk = verifyKeeperNativeParity(fns.mc_erc4626_pendle_quote, fns.mc_pga_nash_tip_wei);
+      parityOk =
+        verifyKeeperNativeParity(fns.mc_erc4626_pendle_quote, fns.mc_pga_nash_tip_wei) &&
+        verifyKeeperGoldenVectors(fns.mc_erc4626_pendle_quote, fns.mc_pga_nash_tip_wei);
     } catch {
       parityOk = false;
     }
@@ -642,6 +861,7 @@ export async function loadNativeKeeperKernels({
     registry.ercFn = fns.mc_erc4626_pendle_quote;
     registry.pgaFn = fns.mc_pga_nash_tip_wei;
     registry.startupParityVerified = true;
+    registry.goldenVerified = true;
     registry.reason = null;
     registry.detail = "native fleet_kernels/1 contract & self-parity verified";
     break;
@@ -660,7 +880,14 @@ export function nativeKeeperKernelsStatus() {
     kernels: [...NATIVE_KERNELS],
     impl: nativeLoaded ? "native" : "js",
     engine: nativeLoaded ? "rust_napi" : "js_twin",
+    activeEngine: nativeLoaded ? "native_rust_napi" : "js_twin",
     nativeLoaded,
+    armedMode: registry.armedMode,
+    goldenVerified: registry.goldenVerified,
+    demoted: registry.demoted,
+    demotionReason: registry.demotionReason,
+    nativeErrorLimit: NATIVE_ERROR_DEMOTE_LIMIT,
+    crossCheckEvery: registry.crossCheckEvery,
     loaded: registry.loaded,
     addon: registry.addon,
     reason: registry.reason,
@@ -675,61 +902,76 @@ export function nativeKeeperKernelsStatus() {
   };
 }
 
-export function quoteKeeperVaultErc4626(input) {
-  if (registry.ercFn) {
+function runTwin(twinFn, args) {
+  try {
+    return { ok: true, value: twinFn(...args) };
+  } catch (err) {
+    return { ok: false, err };
+  }
+}
+
+/**
+ * Native dispatch with runtime demotion. A native refusal (TypeError / RangeError) is honoured only when the twin
+ * refuses too; otherwise it counts as a mismatch. Non-refusal native errors count toward the demotion limit.
+ */
+function dispatch(nativeKey, twinFn, isValid, same, args) {
+  const nativeFn = registry[nativeKey];
+  if (nativeFn) {
     let nativeOut = null;
+    let nativeRefusal = null;
     try {
-      const raw = registry.ercFn(input);
-      if (!isValidErc4626Shape(raw)) throw new Error("malformed native ERC-4626 quote");
+      const raw = nativeFn(...args);
+      if (!isValid(raw)) throw new Error("malformed native output");
       nativeOut = raw;
       registry.stats.nativeCalls += 1;
     } catch (err) {
-      if (err instanceof TypeError || err instanceof RangeError) throw err;
-      registry.stats.nativeErrors += 1;
-      nativeOut = null;
+      if (err instanceof TypeError || err instanceof RangeError) {
+        nativeRefusal = err;
+      } else {
+        registry.stats.nativeErrors += 1;
+        if (registry.stats.nativeErrors >= NATIVE_ERROR_DEMOTE_LIMIT) demoteToJsTwin("NAPI_NATIVE_ERRORS");
+      }
+    }
+    if (nativeRefusal !== null) {
+      const twin = runTwin(twinFn, args);
+      if (!twin.ok) throw twin.err;
+      registry.stats.parityMismatches += 1;
+      demoteToJsTwin("NAPI_RUNTIME_MISMATCH");
+      registry.stats.jsCalls += 1;
+      return { ...twin.value, engine: "js_twin", parityMismatch: true };
     }
     if (nativeOut !== null) {
-      if (!registry.crossCheck) return { ...nativeOut, engine: "rust_napi" };
+      registry.callCounter += 1;
+      const sample = registry.crossCheck && (registry.callCounter - 1) % registry.crossCheckEvery === 0;
+      if (!sample) return { ...nativeOut, engine: "rust_napi" };
       registry.stats.parityChecks += 1;
-      const twinOut = mcErc4626PendleQuoteTwin(input);
-      if (!sameErc4626(nativeOut, twinOut)) {
+      const twin = runTwin(twinFn, args);
+      if (!twin.ok || !same(nativeOut, twin.value)) {
         registry.stats.parityMismatches += 1;
-        return { ...twinOut, engine: "js_twin", parityMismatch: true };
+        demoteToJsTwin("NAPI_RUNTIME_MISMATCH");
+        if (!twin.ok) throw twin.err;
+        registry.stats.jsCalls += 1;
+        return { ...twin.value, engine: "js_twin", parityMismatch: true };
       }
       return { ...nativeOut, engine: "rust_napi", parityChecked: true };
     }
   }
   registry.stats.jsCalls += 1;
-  return { ...mcErc4626PendleQuoteTwin(input), engine: "js_twin" };
+  return { ...twinFn(...args), engine: "js_twin" };
+}
+
+export function quoteKeeperVaultErc4626(input) {
+  return dispatch("ercFn", mcErc4626PendleQuoteTwin, isValidErc4626Shape, sameErc4626, [input]);
 }
 
 export function solveKeeperPgaNashTipWei(grossEvWei, baseGasCostWei, competitorCount, inclusionProbBps, maxTipShareBps) {
-  const args = [grossEvWei, baseGasCostWei, competitorCount, inclusionProbBps, maxTipShareBps];
-  if (registry.pgaFn) {
-    let nativeOut = null;
-    try {
-      const raw = registry.pgaFn(...args);
-      if (!isValidPgaShape(raw)) throw new Error("malformed native PGA quote");
-      nativeOut = raw;
-      registry.stats.nativeCalls += 1;
-    } catch (err) {
-      if (err instanceof TypeError || err instanceof RangeError) throw err;
-      registry.stats.nativeErrors += 1;
-      nativeOut = null;
-    }
-    if (nativeOut !== null) {
-      if (!registry.crossCheck) return { ...nativeOut, engine: "rust_napi" };
-      registry.stats.parityChecks += 1;
-      const twinOut = mcPgaNashTipWeiTwin(...args);
-      if (!samePga(nativeOut, twinOut)) {
-        registry.stats.parityMismatches += 1;
-        return { ...twinOut, engine: "js_twin", parityMismatch: true };
-      }
-      return { ...nativeOut, engine: "rust_napi", parityChecked: true };
-    }
-  }
-  registry.stats.jsCalls += 1;
-  return { ...mcPgaNashTipWeiTwin(...args), engine: "js_twin" };
+  return dispatch("pgaFn", mcPgaNashTipWeiTwin, isValidPgaShape, samePga, [
+    grossEvWei,
+    baseGasCostWei,
+    competitorCount,
+    inclusionProbBps,
+    maxTipShareBps,
+  ]);
 }
 
 // Best-effort fail-closed auto-load at module init when disarmed.
