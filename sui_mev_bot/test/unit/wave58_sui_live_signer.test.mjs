@@ -766,7 +766,12 @@ test('GraphQL client: executeTransaction mutation, effects lookup, exact (no gas
     if (op === 'ApexChainId') return gqlReply({ chainIdentifier: '35834a8a' });
     if (op === 'ApexExecuteTransaction') return gqlReply({ executeTransaction: { effects: rawEffects } });
     if (op === 'ApexTransactionEffects') return gqlReply({ transactionEffects: body.variables.digest === digest ? rawEffects : null });
-    if (op === 'ApexSimulateExactTransaction') return gqlReply({ simulateTransaction: { effects: rawEffects, outputs: [] } });
+    if (op === 'ApexSimulateExactTransaction') {
+      return gqlReply({ simulateTransaction: { effects: { ...rawEffects, balanceChanges: { pageInfo: { hasNextPage: false }, nodes: [
+        { owner: { address: OPERATOR }, coinType: { repr: SUI_FULL }, amount: '-2500' },
+        { owner: { address: TREASURY }, coinType: { repr: SUI_FULL }, amount: '20000000' },
+      ] } }, outputs: [] } });
+    }
     if (op === 'ApexSimulateTransaction') return gqlReply({ simulateTransaction: { effects: { status: 'SUCCESS', gasEffects: { gasSummary: rawEffects.gasEffects.gasSummary } }, outputs: [] } });
     return { ok: false, json: async () => ({}) };
   };
@@ -787,6 +792,10 @@ test('GraphQL client: executeTransaction mutation, effects lookup, exact (no gas
   await assert.rejects(client.getTransactionEffects('not-a-digest'), /digest/);
   const exact = await client.simulateTransactionData(tx.toString('base64'));
   assert.equal(exact.executed.digest, digest);
+  assert.deepEqual(exact.balanceChanges, [
+    { owner: OPERATOR, coinType: SUI_FULL, amount: '-2500' }, { owner: TREASURY, coinType: SUI_FULL, amount: '20000000' },
+  ]);
+  assert.ok(!mutation.query.includes('balanceChanges'), 'only the exact dry run pays for balance changes');
   assert.ok(seen.find((b) => b.query.includes('ApexSimulateExactTransaction')).query.includes('checksEnabled: true, doGasSelection: false'));
   // Dev-inspect semantics: TransactionKind bytes are wrapped into gas-selected TransactionData (bare kind bytes are rejected by mainnet).
   const kindB64 = encodePtb(buildDeepBookLstArbPtb(lstPlan()));
@@ -1001,8 +1010,19 @@ test('producer reads live pool / LST / lending state, resolves shared versions f
 // 8. End to end: producer -> simulation -> durable pre-send journal -> sign -> GraphQL -> settle, via the CLI
 // =================================================================================================================
 
-function makeChainMock({ objects = chainObjects(), stateDir = null, executeFails = false, lookupLanded = true, balance = '6000000000' } = {}) {
+function makeChainMock({
+  objects = chainObjects(), stateDir = null, executeFails = false, lookupLanded = true, balance = '6000000000', simBalanceChanges = null,
+} = {}) {
   const calls = [];
+  // What a faithful node reports for the dry run: the operator pays gas, the treasury receives the profit coin.
+  const honestBalanceChanges = (b64) => {
+    const tx = decodeTransactionData(b64);
+    const value = tx.kind.commands.find((command) => command.kind === 'MoveCall' && command.target.endsWith('::coin::value'));
+    return { pageInfo: { hasNextPage: false }, nodes: [
+      { owner: { address: tx.sender }, coinType: { repr: SUI_FULL }, amount: '-2500' },
+      ...(value ? [{ owner: { address: TREASURY }, coinType: { repr: value.typeArgs[0] }, amount: '20000000' }] : []),
+    ] };
+  };
   const landed = new Map();
   let lastExecuted = null;
   const pendingAtExecute = [];
@@ -1047,7 +1067,13 @@ function makeChainMock({ objects = chainObjects(), stateDir = null, executeFails
       }
       case 'ApexSimulateExactTransaction': {
         const b64 = body.variables.transaction.bcs.value;
-        return gqlReply({ simulateTransaction: { effects: rawEffects(b64), outputs: outputsFor(b64) } });
+        const effects = rawEffects(b64);
+        // Like the real service, the reply carries balanceChanges only when the query selects them.
+        if (/balanceChanges/.test(body.query)) {
+          const rows = simBalanceChanges ? simBalanceChanges(b64, honestBalanceChanges(b64)) : honestBalanceChanges(b64);
+          if (rows !== undefined) effects.balanceChanges = rows;
+        }
+        return gqlReply({ simulateTransaction: { effects, outputs: outputsFor(b64) } });
       }
       case 'ApexExecuteTransaction': {
         const { transactionDataBcs: b64, signatures } = body.variables;
@@ -1578,4 +1604,111 @@ test('zero-address treasury is rejected in live signer + verifySignablePtb; exte
   const halted = await extKeeper.tick();
   assert.equal(halted.reason, 'GLOBAL_HALT');
   assert.equal(extSigned, 0);
+});
+
+// =================================================================================================================
+// 10. W68 safety + latency pass: dry-run balance changes reach the signer; producer pages are fetched concurrently
+// =================================================================================================================
+
+test('E2E armed: a dry run that cannot prove its balance changes is never signed (missing, truncated or malformed rows)', async (t) => {
+  const cases = [
+    ['missing', () => undefined],
+    ['null', () => null],
+    ['truncated', (_b64, honest) => ({ ...honest, pageInfo: { hasNextPage: true } })],
+    ['malformed amount', (_b64, honest) => ({ ...honest, nodes: [{ ...honest.nodes[0], amount: '1e9' }] })],
+    ['ownerless row', (_b64, honest) => ({ ...honest, nodes: [{ ...honest.nodes[0], owner: null }] })],
+    ['bad coin type', (_b64, honest) => ({ ...honest, nodes: [{ ...honest.nodes[0], coinType: { repr: 'SUI' } }] })],
+  ];
+  for (const [label, simBalanceChanges] of cases) {
+    const fx = cliFixture(t);
+    const mock = makeChainMock({ stateDir: fx.stateDir, simBalanceChanges });
+    const { report } = await runArmedOnce(fx, mock);
+    assert.equal(report.reason, 'LIVE_SIMULATION_UNAVAILABLE', label);
+    assert.equal(report.submitted, 0, label);
+    assert.equal(mock.ops('ApexSimulateExactTransaction').length, 1, label);
+    assert.equal(mock.ops('ApexExecuteTransaction').length, 0, `${label}: nothing is signed or broadcast`);
+    assert.equal(existsSync(join(fx.stateDir, 'submission_pending')), false, `${label}: no pre-send journal is left behind`);
+  }
+});
+
+test('E2E armed: a dry run showing operator principal loss is refused through the real GraphQL client: 0 execute calls', async (t) => {
+  const fx = cliFixture(t);
+  // The dry run shows the operator losing 3 SUI of principal on top of gas (budget: 0.005 SUI).
+  const drain = (_b64, honest) => ({ ...honest, nodes: [{ ...honest.nodes[0], amount: '-3000000000' }, ...honest.nodes.slice(1)] });
+  const mock = makeChainMock({ stateDir: fx.stateDir, simBalanceChanges: drain });
+  const transport = createSuiStreamingTransport({ urls: ['https://sui-gql.test/graphql'], fetch: mock.fetch, now: () => NOW, simulationGasBudgetMist: 5_000_000n });
+  const handedToSigner = [];
+  const rpc = {
+    ...transport,
+    simulateTransactionData: async (b64) => {
+      const sim = await transport.simulateTransactionData(b64);
+      handedToSigner.push(sim.balanceChanges);
+      return sim;
+    },
+  };
+  const { report } = await runArmedOnce(fx, mock, { rpc });
+  assert.equal(handedToSigner.length, 1);
+  assert.deepEqual(handedToSigner[0], [
+    { owner: OPERATOR, coinType: SUI_FULL, amount: '-3000000000' }, { owner: TREASURY, coinType: SUI_FULL, amount: '20000000' },
+  ]);
+  assert.equal(report.reason, 'LIVE_SIMULATION_OPERATOR_PRINCIPAL_LOSS');
+  assert.equal(report.submitted, 0);
+  assert.equal(mock.ops('ApexExecuteTransaction').length, 0, 'a principal-losing transaction is never signed or broadcast');
+  assert.equal(existsSync(join(fx.stateDir, 'submission_pending')), false);
+
+  // The treasury receiving less than the on-chain floor in the profit asset is refused the same way.
+  const fx2 = cliFixture(t);
+  const short = (_b64, honest) => ({ ...honest, nodes: [honest.nodes[0], { ...honest.nodes[1], amount: '5999999' }] });
+  const mock2 = makeChainMock({ stateDir: fx2.stateDir, simBalanceChanges: short });
+  const low = await runArmedOnce(fx2, mock2);
+  assert.equal(low.report.reason, 'LIVE_SIMULATION_TREASURY_DELTA_BELOW_FLOOR');
+  assert.equal(mock2.ops('ApexExecuteTransaction').length, 0);
+});
+
+test('producer fetches its object pages concurrently and yields the same candidates as the two-route registry', async () => {
+  const objects = chainObjects();
+  const doc = registryDoc();
+  // 4 extra routes x 8 gates x 4 distinct objects = 128 more ids: 3 pages of 50.
+  let serial = 0x5000;
+  const gateObject = () => ({ object: `0x${(serial += 1).toString(16).padStart(64, '0')}`, path: 'value' });
+  for (let r = 0; r < 4; r += 1) {
+    doc.routes.push({
+      ...structuredClone(doc.routes[1]),
+      id: `wide-gates-${r}`,
+      gates: Array.from({ length: 8 }, () => ({ left: { num: gateObject(), den: gateObject() }, op: 'gt', right: { num: gateObject(), den: gateObject() } })),
+    });
+  }
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const pageSizes = [];
+  const rpc = {
+    multiGetObjects: async (ids) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      pageSizes.push(ids.length);
+      await new Promise((done) => setImmediate(done));
+      inFlight -= 1;
+      return ids.map((id) => {
+        const raw = objects[id];
+        if (!raw) return null;
+        return {
+          objectId: raw.address, version: String(raw.version), digest: raw.digest,
+          owner: { kind: 'Shared', initialSharedVersion: String(raw.owner.initialSharedVersion) },
+          type: raw.asMoveObject.contents.type.repr, json: raw.asMoveObject.contents.json,
+        };
+      });
+    },
+  };
+  const producer = createSuiLiveCandidateProducer({ registry: validateSuiRouteRegistry(doc), operator: OPERATOR });
+  const entries = await producer.produce({ rpc, checkpoint: 900n, checkpointMs: NOW - 10 });
+  assert.deepEqual(pageSizes, [50, 50, 34]);
+  assert.equal(maxInFlight, 3, 'all 3 pages are in flight together (one round trip, not three)');
+  const baseline = await createSuiLiveCandidateProducer({ registry: validateSuiRouteRegistry(registryDoc()), operator: OPERATOR })
+    .produce({ rpc, checkpoint: 900n, checkpointMs: NOW - 10 });
+  assert.deepEqual(entries, baseline, 'same 3 candidates, same order');
+  assert.deepEqual(producer.describe().skipped.map((s) => s.reason), Array(4).fill('GATE_FIELD_UNREADABLE'));
+  // A failing page still fails the whole tick closed.
+  let page = 0;
+  const failing = { multiGetObjects: async (ids) => { if ((page += 1) === 2) throw new Error('page down'); return rpc.multiGetObjects(ids); } };
+  await assert.rejects(producer.produce({ rpc: failing, checkpoint: 901n, checkpointMs: NOW - 10 }), /page down/);
 });

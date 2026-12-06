@@ -2,6 +2,8 @@
 
 Run from the repository root with Node 22 (zero external npm dependencies — Node 22 built-ins only). The keeper uses existing Move packages through a programmable transaction block (PTB) with no contract deployment or npm installation.
 
+**Deploying this folder on its own:** `sui_keeper.mjs` imports 2 files from sibling folders, so copy them next to `sui_mev_bot/` at the same relative paths: `deploy/multichain_route_cache_engine.mjs` and `keepers_evm/soak_metrics.mjs` (both dependency-free). Without them the keeper stops at start-up with `ERR_MODULE_NOT_FOUND`. State defaults to `../state/paper/` beside the folder (`SUI_MEV_STATE_DIR`, `SUI_MEV_SIGNER_LOCK_DIR` and `--state-dir` move it). Rehearse disarmed first: `node sui_keeper.mjs --once` prints one JSON report and exits `0` (`SCAN_COMPLETE` / `NO_CANDIDATES` / `HALT`), `1` on a failed scan, `2` on a refused configuration.
+
 ~~~shell
 node --test "sui_mev_bot/test/unit/*.test.mjs"
 node sui_mev_bot/sui_keeper.mjs --once
@@ -14,6 +16,7 @@ node sui_mev_bot/sui_keeper.mjs --stream --poll-ms 250
 - `SUI_MEV_LIVE_ARMED=0` (or unset) is the default: full scan + simulation + paper telemetry, zero key loads, zero signing, zero broadcast. `LIVE_BROADCAST_CAPABLE` (the static module posture in `ptb_signer_seam.mjs`) stays `false`.
 - The CLI runs `enforceLiveArmingPreflight` **before any disk or network I/O**. Any value other than `0` / `1` exits `2`. `1` exits `2` unless every static gate holds: exactly one key source (`APEX_SUI_PRIVATE_KEY` or `APEX_SUI_PRIVATE_KEY_FILE`), `SUI_MEV_OPERATOR` + a distinct `SUI_MEV_TREASURY`, HTTPS-only RPC / GraphQL URLs (no plaintext, not even loopback), a GraphQL execution endpoint (or `APEX_SUI_ALLOW_LEGACY_JSONRPC=1`), a candidate source and a package allowlist.
 - Armed start-up then loads the key, requires its address to equal `SUI_MEV_OPERATOR`, and takes the exclusive signer lock `state/paper/.signer_lock_sui_<operator>.lock` (atomic hard link; a dead holder is reaped under `<lock>.reap`; released on stop, `SIGINT` / `SIGTERM`, process exit and any start-up failure).
+- `APEX_SUI_GRPC_URL` is reserved: no gRPC client ships here. With it set, checkpoints still arrive by GraphQL polling and the labels say so (`transport: "graphql"` in `keeper_status.json`; `grpcStreamClient: "NOT_BUNDLED_POLLING_ONLY"` in the transport's `getTelemetry()`).
 - A live signer is `broadcastCapable` only while armed + lock held + zero `state/paper/GLOBAL_HALT`, `state/paper/sui_mev_bot/HALT` and `<stateDir>/HALT` (fail-closed probes: any error other than `ENOENT` halts) + fresh SUI gas above the floor; every transaction must also pass an exact dry run of the bytes it signs.
 
 ## Exact Sui crypto & BCS (`sui_ed25519_signer.mjs`, `sui_bcs_ptb.mjs`)
@@ -25,7 +28,7 @@ node sui_mev_bot/sui_keeper.mjs --stream --poll-ms 250
 
 ## Live submission (`ptb_signer_seam.mjs`, `sui_rpc.mjs`)
 
-lease a disjoint gas coin (`SuiGasCoinPoolN16`, real chain refs) → frozen request → PTB safety policy (every transfer goes to the treasury, the gas coin is never an argument, MoveCalls only into allowlisted packages, framework calls only from `FRAMEWORK_CALL_ALLOWLIST`) → `prepare`: TransactionData, pre-send digest, exact GraphQL `simulateTransaction(checksEnabled: true, doGasSelection: false)` (success, digest parity, gas within budget, profit ≥ floor) → freshness + HALT re-check → **durable pre-send journal** `submission_pending` (fsync'd temp file published by an exclusive hard link + directory fsync, keyed by the pre-send `txDigest`) → sign → broadcast → settle from effects.
+lease a disjoint gas coin (`SuiGasCoinPoolN16`, real chain refs) → frozen request → PTB safety policy (every transfer goes to the treasury, the gas coin is never an argument, MoveCalls only into allowlisted packages, framework calls only from `FRAMEWORK_CALL_ALLOWLIST`) → `prepare`: TransactionData, pre-send digest, exact GraphQL `simulateTransaction(checksEnabled: true, doGasSelection: false)` (success, digest parity, gas within budget, profit ≥ floor, and the dry run's `balanceChanges`: the treasury gains at least the floor in the profit asset and the operator loses nothing but gas; a missing, truncated or malformed list is `LIVE_SIMULATION_UNAVAILABLE` and nothing is signed) → freshness + HALT re-check → **durable pre-send journal** `submission_pending` (fsync'd temp file published by an exclusive hard link + directory fsync, keyed by the pre-send `txDigest`) → sign → broadcast → settle from effects.
 
 - Broadcast: GraphQL `executeTransaction(transactionDataBcs, signatures)` (the live schema; the retired beta `executeTransactionBlock` does not exist) in a single attempt with no failover. JSON-RPC `sui_executeTransactionBlock` is used only with `APEX_SUI_ALLOW_LEGACY_JSONRPC=1`.
 - Preflight refuses a configured `APEX_SUI_SHIO_ENDPOINT` with `SHIO_ENDPOINT_REMOVED`.

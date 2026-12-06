@@ -33,6 +33,8 @@ const U64_MAX = (1n << 64n) - 1n;
 export const DEFAULT_SIMULATION_GAS_BUDGET_MIST = 50_000_000n;
 /** GraphQL `multiGetObjects` keys per request (service limit is 200; contents JSON keeps pages small). */
 export const MAX_OBJECTS_PER_QUERY = 50;
+/** Balance-change rows read from an exact dry run; a longer (truncated) list fails closed. */
+export const MAX_BALANCE_CHANGES = 50;
 const TX_DIGEST_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
 const METHODS = [
@@ -557,10 +559,25 @@ const GQL_EXECUTE_TX_MUTATION = `mutation ApexExecuteTransaction($transactionDat
 }`;
 
 // Exact pre-sign dry run of the very bytes that will be signed: checks on, no server-side gas selection (any
-// rewrite of the gas data would change the digest).
+// rewrite of the gas data would change the digest). It is the only query that selects `balanceChanges` (live schema:
+// `BalanceChange { owner: Address, coinType: MoveType, amount: BigInt }`), which the signer cross-checks before signing.
 const GQL_SIMULATE_EXACT_QUERY = `query ApexSimulateExactTransaction($transaction: JSON!) {
   simulateTransaction(transaction: $transaction, checksEnabled: true, doGasSelection: false) {
     effects {${GQL_EFFECTS_FIELDS}
+    balanceChanges(first: ${MAX_BALANCE_CHANGES}) {
+      pageInfo {
+        hasNextPage
+      }
+      nodes {
+        owner {
+          address
+        }
+        coinType {
+          repr
+        }
+        amount
+      }
+    }
     }
     outputs {
       returnValues {
@@ -906,6 +923,29 @@ function normalizeBalanceNode(balanceNode, fallbackCoinType = SUI_COIN_TYPE) {
 }
 
 /**
+ * Normalize the exact dry run's `effects.balanceChanges` connection into `[{ owner, coinType, amount }]` (canonical
+ * 0x address, Move type string, signed decimal string): the rows the live signer cross-checks (treasury gain reaches
+ * the floor, the operator loses nothing but gas). Fails closed: a missing or truncated connection, or any malformed
+ * row, throws, so a transport that cannot prove where the money went can never satisfy a live prepare.
+ */
+export function normalizeGraphqlBalanceChanges(raw) {
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.nodes) || raw.pageInfo?.hasNextPage !== false ||
+      raw.nodes.length > MAX_BALANCE_CHANGES) {
+    throw error('Sui simulation balance changes missing or truncated');
+  }
+  return Object.freeze(raw.nodes.map((node) => {
+    const amount = typeof node?.amount === 'number' && Number.isSafeInteger(node.amount) ? String(node.amount) : node?.amount;
+    const coinType = node?.coinType?.repr;
+    const owner = node?.owner?.address;
+    if (typeof amount !== 'string' || !/^-?[0-9]{1,40}$/.test(amount) || typeof coinType !== 'string' ||
+        !sameTypeTag(coinType, coinType) || typeof owner !== 'string' || !/^0x[0-9a-fA-F]{1,64}$/.test(owner)) {
+      throw error('Invalid Sui simulation balance change');
+    }
+    return Object.freeze({ owner: normalizeSuiAddress(owner), coinType, amount });
+  }));
+}
+
+/**
  * Normalizes Sui GraphQL `simulateTransaction` (or `dryRunTransactionBlock`) output into the
  * exact canonical shape consumed by `sui_keeper.mjs` (`effects.status.status`, `effects.gasUsed`,
  * and `results[i].returnValues = [[byteArray, typeRepr]]`).
@@ -1079,12 +1119,17 @@ export function makeSuiGraphqlClient(url, {
     }
   }
 
-  /** Exact dry run of signed-to-be TransactionData bytes (no gas selection); returns `{ ...simulation, executed }`. */
+  /**
+   * Exact dry run of signed-to-be TransactionData bytes (no gas selection); returns `{ ...simulation, executed,
+   * balanceChanges }`. A successful dry run without a complete balance-change list throws (fail closed).
+   */
   async function simulateTransactionData(txBytesB64) {
     await verify();
     const data = await gql(GQL_SIMULATE_EXACT_QUERY, { transaction: graphqlSimulationTransactionArg(txBytesB64) }, 'simulateExact');
     const sim = data.simulateTransaction;
-    return Object.freeze({ ...normalizeGraphqlSimulation(sim), executed: normalizeGraphqlEffects(sim?.effects) });
+    const executed = normalizeGraphqlEffects(sim?.effects);
+    const balanceChanges = executed.status === 'success' ? normalizeGraphqlBalanceChanges(sim.effects.balanceChanges) : null;
+    return Object.freeze({ ...normalizeGraphqlSimulation(sim), executed, balanceChanges });
   }
 
   /** Submit signed TransactionData (single attempt). Throws on any transport/GraphQL error (caller reconciles). */
@@ -1388,6 +1433,9 @@ export function createSuiStreamingTransport({
   const grpcValidated = grpcEndpoint
     ? parseEndpoint(grpcEndpoint, { allowLoopbackHttp, allowGrpc: true }).verdict
     : null;
+  // No gRPC client ships in this folder: a configured endpoint streams only through an injected `streamFactory`.
+  // Without one, checkpoints arrive by polling and every label below says so (never "grpc_stream").
+  const grpcStream = Boolean(grpcValidated) && typeof streamFactory === 'function';
 
   const combinedUrls = [...new Set([...(Array.isArray(graphqlUrls) ? graphqlUrls : []), ...(Array.isArray(urls) ? urls : [])])];
   if (!combinedUrls.length) throw error('Missing Sui transport URLs');
@@ -1458,7 +1506,7 @@ export function createSuiStreamingTransport({
     const header = normalizePushedHeader(
       rawHeader,
       now(),
-      grpcValidated ? 'grpc_stream' : 'graphql_stream',
+      grpcStream ? 'grpc_stream' : 'graphql_stream',
     );
     if (latestPushed !== null && header.seq < latestPushed.seq) {
       throw error('Regressed Sui streamed checkpoint sequence');
@@ -1737,7 +1785,7 @@ export function createSuiStreamingTransport({
     }
     return Object.freeze({
       schema: SUI_TRANSPORT_SCHEMA,
-      transportMode: grpcValidated
+      transportMode: grpcStream
         ? 'grpc_stream+graphql_hybrid'
         : preferred?.transportKind === 'graphql'
           ? 'graphql_primary'
@@ -1746,6 +1794,7 @@ export function createSuiStreamingTransport({
             : 'jsonrpc_private_fullnode',
       preferredTransport: preferred?.transportKind ?? null,
       grpcEndpoint: grpcValidated?.redacted ?? null,
+      grpcStreamClient: grpcStream ? 'INJECTED' : (grpcValidated ? 'NOT_BUNDLED_POLLING_ONLY' : null),
       activeEndpoints: endpoints.map((ep) => ({ origin: ep.origin, transportKind: ep.transportKind })),
       chainVerified,
       streamActive,
@@ -1774,7 +1823,7 @@ export function createSuiStreamingTransport({
     },
     {
       schema: SUI_TRANSPORT_SCHEMA,
-      transportKind: grpcValidated ? 'grpc_stream' : (gqlEntries.length ? 'graphql' : 'json-rpc'),
+      transportKind: grpcStream ? 'grpc_stream' : (gqlEntries.length ? 'graphql' : 'json-rpc'),
       gasPriceCache,
       fetchTickSnapshot,
       getLatestCheckpointHeader,

@@ -1,7 +1,7 @@
 /**
  * APEX Sui Ed25519 keypair, exact Sui crypto & pre-send digest (Lane B, zero dependencies, Node 22 built-ins only).
  *
- *   - RFC 7693 BLAKE2b in pure JS (BigInt 64-bit words). Sui hashes with BLAKE2b-256, which is NOT a truncated
+ *   - RFC 7693 BLAKE2b in pure JS (64-bit words as uint32 pairs). Sui hashes with BLAKE2b-256, which is NOT a truncated
  *     BLAKE2b-512: the digest length is mixed into the parameter block (byte 0 = 0x20 instead of 0x40), so
  *     `crypto.createHash('blake2b512')` cannot be used.
  *   - Sui address = 0x || hex(blake2b256(0x00 || ed25519_pubkey)).
@@ -47,12 +47,14 @@ export class SuiSignerError extends Error {
 // RFC 7693 BLAKE2b (unkeyed, digest length 1..64)
 // -----------------------------------------------------------------------------------------------------------------
 
-const BLAKE2B_IV = BigUint64Array.from([
-  0x6a09e667f3bcc908n, 0xbb67ae8584caa73bn, 0x3c6ef372fe94f82bn, 0xa54ff53a5f1d36f1n,
-  0x510e527fade682d1n, 0x9b05688c2b3e6c1fn, 0x1f83d9abfb41bd6bn, 0x5be0cd19137e2179n,
+// 64-bit words are (low, high) uint32 pairs: 32-bit integer math, zero BigInt and zero allocation per block.
+const BLAKE2B_IV32 = Uint32Array.from([
+  0xf3bcc908, 0x6a09e667, 0x84caa73b, 0xbb67ae85, 0xfe94f82b, 0x3c6ef372, 0x5f1d36f1, 0xa54ff53a,
+  0xade682d1, 0x510e527f, 0x2b3e6c1f, 0x9b05688c, 0xfb41bd6b, 0x1f83d9ab, 0x137e2179, 0x5be0cd19,
 ]);
 
-const SIGMA = [
+// Message word offsets (2 * sigma) for the 12 rounds; rounds 10 and 11 reuse permutations 0 and 1.
+const SIGMA2 = [
   [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
   [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
   [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
@@ -63,71 +65,85 @@ const SIGMA = [
   [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
   [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
   [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
-];
+].map((row) => Uint8Array.from(row, (word) => word * 2));
 
-const MASK64 = (1n << 64n) - 1n;
-// Values are stored into BigUint64Array slots, which wrap modulo 2^64 on assignment.
-const rotr64 = (x, n) => (x >> n) | (x << (64n - n));
+const V = new Uint32Array(32); // working vector (reused: hashing is synchronous and never re-entrant)
+const M = new Uint32Array(32); // message block
 
-function mix(v, a, b, c, d, x, y) {
-  v[a] = v[a] + v[b] + x;
-  v[d] = rotr64(v[d] ^ v[a], 32n);
-  v[c] = v[c] + v[d];
-  v[b] = rotr64(v[b] ^ v[c], 24n);
-  v[a] = v[a] + v[b] + y;
-  v[d] = rotr64(v[d] ^ v[a], 16n);
-  v[c] = v[c] + v[d];
-  v[b] = rotr64(v[b] ^ v[c], 63n);
+/** V[a] = V[a] + V[b] + (x0, x1) mod 2^64. Typed-array stores wrap mod 2^32; sums stay far below 2^53. */
+function add64(a, b, x0, x1) {
+  const low = V[a] + V[b] + x0;
+  V[a + 1] = V[a + 1] + V[b + 1] + x1 + Math.floor(low / 0x100000000);
+  V[a] = low;
 }
 
-function compress(h, block, t, last) {
-  const v = new BigUint64Array(16);
-  const m = new BigUint64Array(16);
-  const view = new DataView(block.buffer, block.byteOffset, 128);
-  for (let i = 0; i < 16; i += 1) m[i] = view.getBigUint64(i * 8, true);
-  for (let i = 0; i < 8; i += 1) {
-    v[i] = h[i];
-    v[i + 8] = BLAKE2B_IV[i];
+function mix(a, b, c, d, ix, iy) {
+  add64(a, b, M[ix], M[ix + 1]);
+  let x0 = V[d] ^ V[a];
+  let x1 = V[d + 1] ^ V[a + 1];
+  V[d] = x1; // rotr 32
+  V[d + 1] = x0;
+  add64(c, d, 0, 0);
+  x0 = V[b] ^ V[c];
+  x1 = V[b + 1] ^ V[c + 1];
+  V[b] = (x0 >>> 24) ^ (x1 << 8); // rotr 24
+  V[b + 1] = (x1 >>> 24) ^ (x0 << 8);
+  add64(a, b, M[iy], M[iy + 1]);
+  x0 = V[d] ^ V[a];
+  x1 = V[d + 1] ^ V[a + 1];
+  V[d] = (x0 >>> 16) ^ (x1 << 16); // rotr 16
+  V[d + 1] = (x1 >>> 16) ^ (x0 << 16);
+  add64(c, d, 0, 0);
+  x0 = V[b] ^ V[c];
+  x1 = V[b + 1] ^ V[c + 1];
+  V[b] = (x1 >>> 31) ^ (x0 << 1); // rotr 63
+  V[b + 1] = (x0 >>> 31) ^ (x1 << 1);
+}
+
+/** Compress the 128-byte block at `data[offset]`; `t` = bytes hashed so far (a safe integer: counter high word is 0). */
+function compress(h, data, offset, t, last) {
+  for (let i = 0; i < 16; i += 1) {
+    V[i] = h[i];
+    V[i + 16] = BLAKE2B_IV32[i];
   }
-  v[12] ^= t & MASK64;
-  v[13] ^= t >> 64n;
-  if (last) v[14] = ~v[14];
+  V[24] ^= t >>> 0;
+  V[25] ^= Math.floor(t / 0x100000000);
+  if (last) {
+    V[28] = ~V[28];
+    V[29] = ~V[29];
+  }
+  for (let i = 0; i < 32; i += 1) M[i] = data.readUInt32LE(offset + i * 4);
   for (let round = 0; round < 12; round += 1) {
-    const s = SIGMA[round % 10];
-    mix(v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
-    mix(v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
-    mix(v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
-    mix(v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
-    mix(v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
-    mix(v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
-    mix(v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
-    mix(v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+    const s = SIGMA2[round % 10];
+    mix(0, 8, 16, 24, s[0], s[1]);
+    mix(2, 10, 18, 26, s[2], s[3]);
+    mix(4, 12, 20, 28, s[4], s[5]);
+    mix(6, 14, 22, 30, s[6], s[7]);
+    mix(0, 10, 20, 30, s[8], s[9]);
+    mix(2, 12, 22, 24, s[10], s[11]);
+    mix(4, 14, 16, 26, s[12], s[13]);
+    mix(6, 8, 18, 28, s[14], s[15]);
   }
-  for (let i = 0; i < 8; i += 1) h[i] ^= v[i] ^ v[i + 8];
+  for (let i = 0; i < 16; i += 1) h[i] ^= V[i] ^ V[i + 16];
 }
 
 /** Unkeyed RFC 7693 BLAKE2b with digest length `outLen` (1..64 bytes). */
 export function blake2b(input, outLen = 64) {
   if (!Number.isInteger(outLen) || outLen < 1 || outLen > 64) throw new SuiSignerError('INVALID_DIGEST_LENGTH', 'BLAKE2b digest length must be 1..64');
   const data = toBytes(input, 'BLAKE2b input');
-  const h = BigUint64Array.from(BLAKE2B_IV);
+  const h = Uint32Array.from(BLAKE2B_IV32);
   // Parameter block word 0: digest length | key length (0) << 8 | fanout (1) << 16 | depth (1) << 24.
-  h[0] ^= 0x01010000n ^ BigInt(outLen);
-  const block = new Uint8Array(128);
+  h[0] ^= 0x01010000 ^ outLen;
   let offset = 0;
-  let counter = 0n;
   while (data.length - offset > 128) {
-    block.set(data.subarray(offset, offset + 128));
+    compress(h, data, offset, offset + 128, false);
     offset += 128;
-    counter += 128n;
-    compress(h, block, counter, false);
   }
-  block.fill(0);
-  block.set(data.subarray(offset));
-  counter += BigInt(data.length - offset);
-  compress(h, block, counter, true);
+  const block = Buffer.alloc(128);
+  data.copy(block, 0, offset);
+  compress(h, block, 0, data.length, true);
   const out = Buffer.alloc(64);
-  for (let i = 0; i < 8; i += 1) out.writeBigUInt64LE(h[i], i * 8);
+  for (let i = 0; i < 16; i += 1) out.writeUInt32LE(h[i], i * 4);
   return out.subarray(0, outLen);
 }
 
