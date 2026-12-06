@@ -470,6 +470,8 @@ function memeBlockEngineUrls(env) {
 // -----------------------------------------------------------------------------
 
 const MINT_BASE_LEN = 82;
+/** Base mint: mint_authority is a COption<Pubkey> at bytes 0..36 (u32 LE tag: 0 = None, 1 = Some, then 32 key bytes). */
+const MINT_AUTHORITY_OFFSET = 0;
 /** Base mint: is_initialized is a bool at byte 45 (1 = initialized). */
 const MINT_IS_INITIALIZED_OFFSET = 45;
 /** Base mint: freeze_authority is a COption<Pubkey> at bytes 46..82 (u32 LE tag: 0 = None, 1 = Some, then 32 key bytes). */
@@ -576,6 +578,9 @@ export function memeMintBuyPolicy(data, { tokenProgram, maxTransferFeeBps = DEFA
   const buf = mintBytes(data);
   if (buf === null || (tokenProgram === SPL_TOKEN_PROGRAM_ID && buf.length !== MINT_BASE_LEN)) return { ok: false, reason: "MINT_DATA_MALFORMED" };
   if (buf.length < MINT_BASE_LEN || buf[MINT_IS_INITIALIZED_OFFSET] !== 1) return { ok: false, reason: "MINT_DATA_MALFORMED" };
+  // A live mint authority can inflate the supply under the position: read from chain here, never taken from the feed.
+  const minter = buf.readUInt32LE(MINT_AUTHORITY_OFFSET);
+  if (minter !== 0) return { ok: false, reason: minter === 1 ? "MINT_AUTHORITY_SET" : "MINT_AUTHORITY_INVALID" };
   const freeze = mintFreezeAuthorityPolicy(buf);
   if (!freeze.ok) return freeze;
   if (tokenProgram === SPL_TOKEN_PROGRAM_ID) return { ok: true, reason: "OK" };
@@ -843,8 +848,8 @@ export async function createMemeLiveRuntime({
       const floor = usableExitFloor();
       return floor === null ? null : calibrated(floor);
     };
-    /** Lamports one exit pays in fees besides the tip (base signature + CU limit x CU price), as the guard counts them. */
-    const exitFeeLamports = BASE_SIGNATURE_FEE_LAMPORTS + (cfg.computeUnitLimit * cfg.microLamportsPerCu + 999_999n) / 1_000_000n;
+    /** Lamports one buy or exit pays in fees besides the tip (base signature + CU limit x CU price), as the guards count them. */
+    const txFeeLamports = BASE_SIGNATURE_FEE_LAMPORTS + (cfg.computeUnitLimit * cfg.microLamportsPerCu + 999_999n) / 1_000_000n;
     /**
      * Pure on the quote: min(cap, max(static, outAmount x EXIT_TIP_PROCEEDS_BPS / 10,000)); the static tip whenever that
      * would leave minOut - tip - fee below zero, so an exit always goes and never tips the cap for dust.
@@ -855,7 +860,7 @@ export async function createMemeLiveRuntime({
       const minOut = typeof quote?.minOutAmount === "bigint" ? quote.minOutAmount : 0n;
       let tip = minBig(cfg.maxTipLamports, (out * EXIT_TIP_PROCEEDS_BPS) / 10_000n);
       if (tip < floorTip) tip = floorTip;
-      if (minOut - tip - exitFeeLamports < 0n) tip = floorTip;
+      if (minOut - tip - txFeeLamports < 0n) tip = floorTip;
       return tip;
     };
 
@@ -875,10 +880,14 @@ export async function createMemeLiveRuntime({
       if (Number.isSafeInteger(decisionMs)) state.lastDecisionAgeMs = nowFn() - decisionMs;
       if (!Number.isSafeInteger(decisionMs) || nowFn() - decisionMs > maxAge) return skip("LIVE_DECISION_STALE");
       if (decisionMs - nowFn() > maxAge) return skip("LIVE_DECISION_CLOCK_SKEW"); // relay clock ahead: age unknowable
-      const riskBlocked = liveRiskBlock(budget);
-      if (riskBlocked) return skip(riskBlocked);
-      await refreshTipFloor();
+      // Stale-while-revalidate: once a floor is known the buy never waits on the tip-floor round trip (start() primes it
+      // and every tick refreshes it); only a buy with no floor at all waits for the first answer.
+      const refreshed = refreshTipFloor();
+      if (state.tipFloorLamports === null) await refreshed;
       const tip = currentTip();
+      // Reserve everything the entry guard lets this buy spend, not only its stake.
+      const riskBlocked = liveRiskBlock(budget + tip + txFeeLamports + ENTRY_RENT_ALLOWANCE_LAMPORTS);
+      if (riskBlocked) return skip(riskBlocked);
       let tokenProgram;
       try {
         tokenProgram = await mintTokenProgram(rpc, mint, { maxTransferFeeBps: cfg.maxTransferFeeBps });
@@ -911,7 +920,14 @@ export async function createMemeLiveRuntime({
         guard: memeEntryGuard({ payer: signer.publicKey, tokenAta, mint, budgetLamports: budget, tipLamports: tip }),
         buildInstructions: async ({ payer, tipAccount }) => {
           const quote = await provider.quote({ inputMint: WSOL_MINT, outputMint: mint, amount: budget, slippageBps: cfg.entrySlippageBps });
+          // The minimum out is bounded by OUR slippage setting: a swap API answering a looser threshold is refused.
+          if (quote.minOutAmount < (quote.outAmount * (10_000n - cfg.entrySlippageBps)) / 10_000n) {
+            throw new LiveExecutionRefusal("QUOTE_MIN_OUT_BELOW_SLIPPAGE_BOUND");
+          }
           const ix = await provider.swapInstructions({ quote, userPublicKey: payer, wrapAndUnwrapSol: true });
+          const addressLookupTables = await fetchLookupTables(rpc, ix.addressLookupTableAddresses ?? []);
+          // R-147 again at the last step before signing: the round trips above can outlast the decision's window.
+          if (nowFn() - decisionMs > maxAge) throw new LiveExecutionRefusal("LIVE_DECISION_STALE");
           return {
             instructions: composeSwapInstructions({
               payer,
@@ -922,7 +938,7 @@ export async function createMemeLiveRuntime({
               cleanupInstructions: ix.cleanupInstructions,
               tip: { account: tipAccount, lamports: tip },
             }),
-            addressLookupTables: await fetchLookupTables(rpc, ix.addressLookupTableAddresses ?? []),
+            addressLookupTables,
             expectedTip: { account: tipAccount, lamports: tip },
             labels: [market.venue],
             meta: { minOutAmount: quote.minOutAmount, quotedOutAmount: quote.outAmount },
@@ -1211,6 +1227,7 @@ export async function createMemeLiveRuntime({
       executor,
       start() {
         cache.start();
+        void refreshTipFloor(); // prime the floor off the buy path (never throws)
         return this;
       },
       release() {
@@ -1241,6 +1258,19 @@ export async function createMemeLiveRuntime({
         return state.working;
       },
       tick,
+      /**
+       * Reduce-only: requests a full exit of every live position (the book can no longer manage them) and runs one
+       * forced tick. Never opens anything and runs under HALT like any exit. Resolves to the positions still open.
+       */
+      flatten(reason) {
+        return runSerialized(async () => {
+          for (const p of ledger.open()) {
+            if (p.exitRequested?.fraction !== "all") ledger.patch(p.positionId, { exitRequested: { fraction: "all", reason: String(reason ?? "flatten").slice(0, 48), atMs: nowFn() } });
+          }
+          await runTick({ force: true });
+          return ledger.open().length;
+        });
+      },
       idle: () => state.working ?? Promise.resolve(),
       statusFields({ nowMs = nowFn() } = {}) {
         const ex = executor.status();

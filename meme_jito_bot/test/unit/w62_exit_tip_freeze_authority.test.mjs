@@ -51,7 +51,7 @@ const STATIC_TIP = 11_500n; // calibrateTip(STATIC_TIP_FLOOR_P50_LAMPORTS) = 10,
 /** 82-byte base mint; `freeze` = COption tag (0 None, 1 Some, else invalid) written at byte 46 with a non-zero key. */
 function baseMint({ freeze = 0, initialized = 1 } = {}) {
   const buf = Buffer.alloc(82);
-  buf.writeUInt32LE(1, 0); // mint authority Some (irrelevant to the freeze check)
+  // mint_authority stays None (bytes 0..4 = 0): since W69 the buy policy refuses a live mint authority as well
   buf[44] = 6; // decimals
   buf[45] = initialized; // is_initialized
   buf.writeUInt32LE(freeze, 46);

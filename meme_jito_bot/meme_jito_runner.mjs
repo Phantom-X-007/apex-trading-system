@@ -11,13 +11,14 @@ import {
   scrubSecrets, stamp, stampOrder,
 } from './meme_rpc_jito.mjs';
 import {
-  bundlerOverhang, exitTriggers, fastShield, fastShieldGate, memeShieldBitmaskInputs, washVolumeRadar,
+  bundlerOverhang, fastShieldGate, memeShieldBitmaskInputs, shieldReports, washVolumeRadar,
 } from './fast_shield.mjs';
 import { evalMemeShieldBitmask, loadNativeShieldKernel, nativeShieldStatus } from './native_shield_kernel.mjs';
 import { detectWashCessation, washFeaturesWire, washHistoryRow, washTapeFeatures } from './wash_tape.mjs';
 import { exitLadder, planStrategies } from './snipe_and_copy.mjs';
 import {
   DECISIONS as H1H2_DECISIONS,
+  HOUR_MS as H1H2_MAX_AGE_MS,
   LIVE_BROADCAST_CAPABLE as H1H2_LIVE_BROADCAST_CAPABLE,
   SCHEMA as H1H2_SCHEMA,
   evaluateH1H2MemeSnipeGate,
@@ -298,9 +299,16 @@ function prune(book, atMs) {
 
 function buildH1H2InputsFromTick(view, authority, now) {
   const source = view.h1H2 && typeof view.h1H2 === 'object' ? view.h1H2 : view;
+  // The clock is ours, and so is the freshness ceiling: a feed-supplied maxAgeMs may tighten the shield's 1 h default,
+  // never widen it (it used to reach 24 h). Anything that is not a number goes through unchanged and fails closed.
+  const own = (input) => {
+    const age = input.maxAgeMs ?? input.max_age_ms;
+    const wide = (typeof age === 'number' || typeof age === 'bigint') && age > H1H2_MAX_AGE_MS;
+    return { ...input, nowMs: now.ms, maxAgeMs: wide ? H1H2_MAX_AGE_MS : age };
+  };
   return {
-    h1: source.h1 ? { ...source.h1, nowMs: now.ms } : undefined,
-    h2: source.h2 ? { ...source.h2, nowMs: now.ms } : undefined,
+    h1: source.h1 ? own(source.h1) : undefined,
+    h2: source.h2 ? own(source.h2) : undefined,
     authority: authority ? { ...authority, observedMs: authority.at.ms } : null,
   };
 }
@@ -411,8 +419,9 @@ function tick(book, input, limits, halted) {
   const { view, quote } = normalizeTick(input);
   const now = view.decision;
   if (now.ms < book.lastMs) throw new Error('Runner frame timestamp regressed');
-  const fast = fastShield(view);
-  const plan = planStrategies(view, { ...limits, fastReport: fast, factoryBlacklist: book.factoryBlacklist });
+  // One shield pass yields both reports (fast + continuous) and one snapshot hash; the strategies reuse them.
+  const { fast, continuous: report } = shieldReports(view);
+  const plan = planStrategies(view, { ...limits, fastReport: fast, continuousReport: report, factoryBlacklist: book.factoryBlacklist });
   const decisionMs = performance.now() - start;
   const market = { chain: view.launch.chain, venue: view.launch.venue, asset: view.launch.asset };
   const key = marketKey(market);
@@ -422,7 +431,6 @@ function tick(book, input, limits, halted) {
     if (stampOrder(row.last, now) === 0 && row.lastHash === canonicalHash(input)) return null;
     throw new Error('Duplicate or regressing market watermark');
   }
-  const report = exitTriggers(view);
   // Instant bitmask (native N-API when loaded) only when an upstream screener snapshot rides on the frame.
   const bitmask = view.shieldSnapshot ? evalMemeShieldBitmask(memeShieldBitmaskInputs(report, view.shieldSnapshot)) : null;
   const bitmaskBlocks = bitmask !== null && !bitmask.passed;
@@ -1239,6 +1247,13 @@ export async function main(args, { env = process.env, log = console.log, signals
     return 0;
   } catch (error) {
     print('Meme Jito runner stopped. ' + error.message);
+    // Armed: the book has stopped (a frame it cannot decide, a journal fault) and can no longer watch the live positions.
+    // Reductions are never blocked: sell them (reduce-only, lookup first) before the process exits; a restart continues.
+    for (let attempt = 0; live?.flatten && attempt < (deps.flattenAttempts ?? 15); attempt++) {
+      const open = await live.flatten('runner_stopped').catch(() => null);
+      if (open === 0) break;
+      await new Promise((resolveWait) => setTimeout(resolveWait, deps.flattenWaitMs ?? 1_000));
+    }
     return 1;
   } finally {
     if (liveTimer) clearInterval(liveTimer);

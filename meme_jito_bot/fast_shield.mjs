@@ -113,7 +113,9 @@ function bucketEvents(view) {
   return { decision, launchAt, deployer, supply, get: (kind) => buckets.get(kind) ?? [] };
 }
 
-function evaluate(view, continuous) {
+// `mode`: false = fast report, true = continuous report, 'both' = { fast, continuous } from ONE pass over the frame (the
+// continuous checks only add flags and metrics on top of the fast ones, and the snapshot hash is the same for both).
+function evaluate(view, mode) {
   const { launch, events, complete } = view;
   const { decision, launchAt, deployer, supply, get } = bucketEvents(view);
   const { graph, parents } = fundingGraphs(get('funding'));
@@ -190,7 +192,23 @@ function evaluate(view, continuous) {
   });
   if (social.length) flag('social_timing', social.map((item) => item.ref));
 
-  if (continuous) {
+  let snapshotSha256;
+  const report = () => {
+    const flags = Object.keys(evidence).sort();
+    const risks = flags.filter((name) => name !== 'social_timing');
+    const ready = complete === true && Boolean(authority);
+    const factory = risks.includes('deployer_history') || risks.includes('network_membership');
+    snapshotSha256 ??= canonicalHash({ launch, decision, events: [...events].sort(byStamp), seeds, complete, seedEvidence: view.seedEvidence });
+    return {
+      flags, risks, evidence: { ...evidence }, metrics: { ...metrics }, ready, allowed: ready && !risks.length,
+      exitRequired: Boolean(risks.length), score: 12 - risks.length, bundlerWallets, knownFactoryWallets: seedNetwork.wallets, authority,
+      factoryWallets: new Set([...seedNetwork.wallets, ...(factory ? neighbors.wallets : []), ...bundlerWallets]),
+      snapshotSha256,
+    };
+  };
+  const fast = mode === true ? null : report();
+  if (mode === false) return fast;
+  {
     const handoffs = new Map();
     for (const move of get('transfer')) {
       if (move.sender === deployer && move.recipient !== deployer && Number(move.at.ms) - launchAt.ms <= 120_000) {
@@ -224,21 +242,13 @@ function evaluate(view, continuous) {
     const dumps = get('sell').filter((sell) => sell.seller === deployer && Number(sell.at.ms) - launchAt.ms <= 60_000);
     if (dumps.length) flag('dump_clock', dumps.map((sell) => sell.ref));
   }
-
-  const flags = Object.keys(evidence).sort();
-  const risks = flags.filter((name) => name !== 'social_timing');
-  const ready = complete === true && Boolean(authority);
-  const factory = risks.includes('deployer_history') || risks.includes('network_membership');
-  return {
-    flags, risks, evidence, metrics, ready, allowed: ready && !risks.length, exitRequired: Boolean(risks.length),
-    score: 12 - risks.length, bundlerWallets, knownFactoryWallets: seedNetwork.wallets, authority,
-    factoryWallets: new Set([...seedNetwork.wallets, ...(factory ? neighbors.wallets : []), ...bundlerWallets]),
-    snapshotSha256: canonicalHash({ launch, decision, events: [...events].sort(byStamp), seeds, complete, seedEvidence: view.seedEvidence }),
-  };
+  return mode === true ? report() : { fast, continuous: report() };
 }
 
 export const fastShield = (view) => evaluate(view, false);
 export const exitTriggers = (view) => evaluate(view, true);
+/** Both reports from one pass (the runner's hot path): exactly `{ fast: fastShield(view), continuous: exitTriggers(view) }`. */
+export const shieldReports = (view) => evaluate(view, 'both');
 
 export function washVolumeRadar(decision, previous, current, { funding = [], status, perpListed = false } = {}) {
   requireCausal(decision, [previous, current, ...funding, ...(status ? [status] : [])]);
