@@ -37,7 +37,9 @@ import {
 } from "./sol_rpc_safety.mjs";
 import {
   DEFAULT_SOL_PRICE_USD_MICROS,
+  TIP_FLOOR_SOURCES,
   URGENCY_TIERS,
+  applyAbsoluteTipCap,
   calibrateJitoBundleBid,
   verifyBundleEv,
 } from "./jito_tip_engine.mjs";
@@ -491,7 +493,7 @@ export function evaluateLendingLiquidation(obligation, jitoConfig = {}) {
   const grossProfitLamports = usdMicrosToLamportsDown(grossProfitUsdMicros, solPriceUsdMicros);
 
   // 7. Calibrate Jito tip-floor auction, priority fee, CU cap & minimum profit gate
-  const jito = calibrateJitoBundleBid({
+  const calibrated = calibrateJitoBundleBid({
     grossProfitLamports,
     computeUnits,
     microLamportsPerCu: obligation?.microLamportsPerCu ?? jitoConfig.microLamportsPerCu ?? 25_000n,
@@ -508,20 +510,36 @@ export function evaluateLendingLiquidation(obligation, jitoConfig = {}) {
     currentSlot: slotCheck.currentSlot,
     maxSlotLag: slotCheck.maxSlotLag,
     tipAccountSeed: slotCheck.currentSlot,
+    tipFloorSource: jitoConfig.tipFloorSource ?? TIP_FLOOR_SOURCES.FIXED,
   });
 
-  if (!jito.executable) {
-    return reject(jito.reason, jito.detail, {
+  if (!calibrated.executable) {
+    return reject(calibrated.reason, calibrated.detail, {
       ltvBp,
       liqThresholdBp,
       healthFactorBp,
       repayUsdMicros,
       grossProfitUsdMicros,
       grossProfitLamports,
-      jito,
+      jito: calibrated,
       slotLag: slotCheck.slotLag,
     });
   }
+  // W68 PR #748 P1-1: the absolute per-bundle tip ceiling (SOL_JITO_MAX_TIP_LAMPORTS) applies to liquidations too.
+  const tipCap = applyAbsoluteTipCap(calibrated, jitoConfig.maxTipLamports ?? null, solPriceUsdMicros);
+  if (!tipCap.ok) {
+    return reject(tipCap.reason, tipCap.detail, {
+      ltvBp,
+      liqThresholdBp,
+      healthFactorBp,
+      repayUsdMicros,
+      grossProfitUsdMicros,
+      grossProfitLamports,
+      jito: calibrated,
+      slotLag: slotCheck.slotLag,
+    });
+  }
+  const jito = tipCap.jito;
 
   const atomicV0Plan = {
     txVersion: "v0",
