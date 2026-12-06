@@ -53,6 +53,16 @@
  *                                       every max(tickMs, backoffBaseMs). Never kills a running bot; HALT / GLOBAL_HALT /
  *                                       shutdown act on it as on PENDING
  *   any live state -> GLOBAL_HALTED     GLOBAL_HALT; QUARANTINED / BOT_HALTED / DISABLED / NOT_DEPLOYED are kept
+ *   BOT_HALTED / GLOBAL_HALTED -> DRAINING (drain_reason REDUCE_ONLY_RESTART)   reduce-only restart: risk reductions are
+ *                                       never blocked. An ARMED bot with `reduceOnlyRestart` (meme_jito_bot) whose durable
+ *                                       ledger records an open position, held unspawned by its HALT, GLOBAL_HALT or the gas
+ *                                       floor (low or missing telemetry), is spawned ONLY in reduce-only mode: its
+ *                                       ENTRIES_OFF is on disk first (or nothing is spawned), its HALT stays, and its env
+ *                                       carries APEX_FLEET_REDUCE_ONLY=1 plus the bot's own entries-off switch. It is then
+ *                                       supervised as a drain (flat or deadline -> SIGTERM); any exit returns it to the
+ *                                       held state, and the next reduce-only start waits a backoff. FLATTEN / HARD_KILL,
+ *                                       QUARANTINED, a signer collision, a disarmed bot or a flat / unreadable ledger:
+ *                                       never spawned, exactly as before.
  *   NOT_DEPLOYED / DISABLED             entry file missing / owner disabled: never spawned, never a crash
  *   Run lasting >= stableRunMs resets the backoff exponent (not the rolling crash window).
  *
@@ -84,6 +94,11 @@ export const HALT_MARKER = "APEX_FLEET_GLOBAL_HALT";
 export const GAS_FLOOR_HALT_MARKER = "APEX_FLEET_GAS_FLOOR_HALT";
 export const ENTRIES_OFF_MARKER = "APEX_FLEET_ENTRIES_OFF";
 export const GAS_FLOOR_ENTRIES_OFF_MARKER = "APEX_FLEET_GAS_FLOOR_ENTRIES_OFF";
+/** First line of an ENTRIES_OFF this supervisor wrote for a reduce-only restart (released only when the bot is not alive). */
+export const REDUCE_ONLY_ENTRIES_OFF_MARKER = "APEX_FLEET_REDUCE_ONLY_ENTRIES_OFF";
+/** Set to "1" in the env of a child spawned by a reduce-only restart (and never otherwise). */
+export const REDUCE_ONLY_ENV = "APEX_FLEET_REDUCE_ONLY";
+export const REDUCE_ONLY_DRAIN_REASON = "REDUCE_ONLY_RESTART";
 export const DEFAULT_DRAIN_DEADLINE_MS = 660_000;
 export const DRAIN_SAFETY_MARGIN_MS = 60_000;
 export const DEFAULT_DISK_FREE_MIN_BYTES = 1_073_741_824;
@@ -878,7 +893,7 @@ export const FLEET = Object.freeze([
   botSpec({ id: "sol_jito_bot", label: "Solana Jito flash-liq and LST scanner", entry: "sol_jito_bot/sol_jito_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "SOL_JITO_LIVE_ARMED", hostProfile: "solana", gasAsset: "SOL" }),
   botSpec({ id: "stablecoin_depeg_bot", label: "Stablecoin depeg, StableSwap-NG and PSM scanner", entry: "stablecoin_depeg_bot/depeg_runner.mjs", runArgs: ["--poll-ms", "3000"], liveArmedKey: "STABLE_DEPEG_LIVE_ARMED", gasAsset: "ETH" }),
   botSpec({ id: "hypercore_evm_arb", label: "HyperEVM <-> HyperCore precompile and cross-pool lag arb radar", entry: "hypercore_evm_arb/hypercore_arb_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "HYPERCORE_ARB_LIVE_ARMED", gasAsset: "HYPE" }),
-  botSpec({ id: "meme_jito_bot", label: "Solana meme-launch Jito shadow bot (shadow only)", entry: "meme_jito_bot/meme_jito_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "MEME_JITO_LIVE_ARMED", hostProfile: "solana", statusFile: null, gasStatusFile: "keeper_status.json", gasAsset: "SOL", inventoryDrainOnHalt: true }),
+  botSpec({ id: "meme_jito_bot", label: "Solana meme-launch Jito shadow bot (shadow only)", entry: "meme_jito_bot/meme_jito_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "MEME_JITO_LIVE_ARMED", hostProfile: "solana", statusFile: null, gasStatusFile: "keeper_status.json", gasAsset: "SOL", inventoryDrainOnHalt: true, reduceOnlyRestart: true, reduceOnlyEnv: { MEME_JITO_ENTRIES_OFF: "1" } }),
 ]);
 
 /**
@@ -1242,6 +1257,13 @@ function resolveBot(spec, override, { root, stateRoot, relocated, only, tunables
   const heartbeatStaleMs = intInRange(`${spec.id}.heartbeatStaleMs`, ov.heartbeatStaleMs ?? spec.heartbeatStaleMs ?? tunables.heartbeatStaleMs, LIMITS.heartbeatStaleMs);
   const drainDeadlineMs = intInRange(`${spec.id}.drainDeadlineMs`, ov.drainDeadlineMs ?? spec.drainDeadlineMs ?? tunables.drainDeadlineMs, LIMITS.drainDeadlineMs);
   const inventoryDrainOnHalt = typeof spec.inventoryDrainOnHalt === "boolean" ? spec.inventoryDrainOnHalt : spec.id === "meme_jito_bot";
+  // A reduce-only restart needs a bot that drains on halt AND honours ENTRIES_OFF; its own entries-off env rides along.
+  const reduceOnlyRestart = inventoryDrainOnHalt && spec.reduceOnlyRestart === true;
+  const reduceOnlyEnv = {};
+  for (const [k, v] of Object.entries(reduceOnlyRestart && spec.reduceOnlyEnv && typeof spec.reduceOnlyEnv === "object" ? spec.reduceOnlyEnv : {})) {
+    if (!/^[A-Z][A-Z0-9_]{0,63}$/.test(k) || ARMED_KEY_RE.test(k) || v !== "1") throw new ConfigError(`${spec.id}.reduceOnlyEnv: only NAME="1" entries-off switches`);
+    reduceOnlyEnv[k] = "1";
+  }
   return Object.freeze({
     id: spec.id,
     label: String(spec.label ?? spec.id),
@@ -1264,6 +1286,8 @@ function resolveBot(spec, override, { root, stateRoot, relocated, only, tunables
     flattenFile: path.join(stateDir, "FLATTEN"),
     hardKillFile: path.join(stateDir, "HARD_KILL"),
     inventoryDrainOnHalt,
+    reduceOnlyRestart,
+    reduceOnlyEnv: Object.freeze(reduceOnlyEnv),
     drainDeadlineMs,
     statusPath: spec.statusFile ? path.join(stateDir, spec.statusFile) : null,
     gasStatusPath: gasStatusFile ? path.join(stateDir, gasStatusFile) : null,
@@ -2085,6 +2109,11 @@ class BotRuntime {
     this.drainStartedMs = null;
     this.drainDeadlineMs = null;
     this.drainInventory = null;
+    this.reduceOnlyRun = null; // { reason, sinceMs } while a reduce-only child is alive
+    this.reduceOnlyStarts = 0;
+    this.reduceOnlyFailures = 0; // reduce-only runs that ended without the ledger going flat (backoff exponent)
+    this.reduceOnlyNextMs = 0;
+    this.lastReduceOnly = null;
     this.liveEffective = "0";
     this.gasWatchdog = evaluateGasFloor(spec, null, { liveArmed: false });
   }
@@ -2472,6 +2501,9 @@ export class FleetSupervisor {
         drain_started_ms: b.drainStartedMs,
         drain_deadline_ms: b.drainDeadlineMs,
         drain_inventory: b.drainInventory,
+        reduce_only: b.reduceOnlyRun !== null,
+        reduce_only_starts: b.reduceOnlyStarts,
+        last_reduce_only: b.lastReduceOnly,
         signer_refusal: b.signerRefusal,
         last_exit: b.lastExit,
         heartbeat: b.heartbeat,
@@ -3033,6 +3065,9 @@ export class FleetSupervisor {
       if (halt.present) {
         if (this.state !== "GLOBAL_HALTED") this.enterGlobalHalt(now, halt);
         else this.enforceGlobalHalt(now);
+        for (const bot of this.managedBots()) {
+          if (bot.state === "GLOBAL_HALTED" || bot.state === "BOT_HALTED") this.maybeReduceOnlyRestart(bot, now, "GLOBAL_HALT");
+        }
       } else if (this.state === "GLOBAL_HALTED" && this.anyChildStopping()) {
         this.enforceGlobalHalt(now); // GLOBAL_HALT was removed but a SIGTERM'd child is still dying: finish the stop first
       } else {
@@ -3384,10 +3419,14 @@ export class FleetSupervisor {
     return true;
   }
 
-  /** Release a gas-floor ENTRIES_OFF file written by this supervisor when the bot's HALT is cleared by the owner. */
+  /**
+   * Release a gas-floor or reduce-only ENTRIES_OFF file written by this supervisor when the bot's HALT is cleared by the
+   * owner (never while a child is alive; never a file the owner wrote).
+   */
   releaseBotGasFloorEntriesOff(bot) {
-    if (!bot.spec.entriesOffFile) return;
-    if (!readHead(bot.spec.entriesOffFile, 64).startsWith(GAS_FLOOR_ENTRIES_OFF_MARKER)) return;
+    if (!bot.spec.entriesOffFile || bot.alive()) return;
+    const head = readHead(bot.spec.entriesOffFile, 64);
+    if (!head.startsWith(GAS_FLOOR_ENTRIES_OFF_MARKER) && !head.startsWith(REDUCE_ONLY_ENTRIES_OFF_MARKER)) return;
     try {
       fs.unlinkSync(bot.spec.entriesOffFile);
       this.emit("ENTRIES_OFF_MARKER_RELEASED", { bot: bot.spec.id });
@@ -3444,7 +3483,7 @@ export class FleetSupervisor {
       return;
     }
     if (bot.state === "DRAINING") {
-      if (reason === "GLOBAL_HALT" && bot.drainReason !== "GAS_FLOOR_BREACHED") bot.drainReason = "GLOBAL_HALT";
+      if (reason === "GLOBAL_HALT" && bot.drainReason !== "GAS_FLOOR_BREACHED" && bot.drainReason !== REDUCE_ONLY_DRAIN_REASON) bot.drainReason = "GLOBAL_HALT";
       this.monitorDrain(bot, now);
       return;
     }
@@ -3489,7 +3528,8 @@ export class FleetSupervisor {
       this.requestStop(bot, stopReason, now);
       return;
     }
-    const marker = bot.drainReason === "GAS_FLOOR_BREACHED" ? GAS_FLOOR_ENTRIES_OFF_MARKER : ENTRIES_OFF_MARKER;
+    const marker = bot.drainReason === "GAS_FLOOR_BREACHED" ? GAS_FLOOR_ENTRIES_OFF_MARKER
+      : bot.drainReason === REDUCE_ONLY_DRAIN_REASON ? REDUCE_ONLY_ENTRIES_OFF_MARKER : ENTRIES_OFF_MARKER;
     if (!this.safeProbe(bot.spec.entriesOffFile).present) {
       this.writeBotEntriesOff(bot, now, `${bot.drainReason ?? "HALT"} re-asserted`, marker);
     }
@@ -3630,7 +3670,8 @@ export class FleetSupervisor {
       if (bot.spec.entriesOffFile) {
         const ownEmptyEo = this.ownEmptyFile(this.emptyEntriesOffIds, bot.spec.entriesOffFile);
         this.emptyEntriesOffIds.delete(bot.spec.entriesOffFile);
-        if (ownEmptyEo || readHead(bot.spec.entriesOffFile, 64).startsWith(ENTRIES_OFF_MARKER)) {
+        const reduceOnlyMarker = !bot.alive() && readHead(bot.spec.entriesOffFile, 64).startsWith(REDUCE_ONLY_ENTRIES_OFF_MARKER);
+        if (ownEmptyEo || reduceOnlyMarker || readHead(bot.spec.entriesOffFile, 64).startsWith(ENTRIES_OFF_MARKER)) {
           try {
             fs.unlinkSync(bot.spec.entriesOffFile);
             this.emit("ENTRIES_OFF_MARKER_RELEASED", { bot: bot.spec.id });
@@ -3983,7 +4024,14 @@ export class FleetSupervisor {
         return;
       case "BOT_HALTED":
         if (bot.gasGrace && this.mode === "run") this.watchGasGraceHalt(bot);
-        if (bot.gasWatchdog?.breached && !this.checkGasFloor(bot, now)) return;
+        if (bot.gasWatchdog?.breached && !this.checkGasFloor(bot, now)) {
+          this.maybeReduceOnlyRestart(bot, now, "GAS_FLOOR");
+          return;
+        }
+        if (this.mode === "run" && this.safeProbe(bot.spec.haltFile).present) {
+          this.maybeReduceOnlyRestart(bot, now, "HALT");
+          return;
+        }
         if (this.mode === "run" && !this.safeProbe(bot.spec.haltFile).present && !this.checkImmediateKill(bot).present) {
           this.releaseBotGasFloorEntriesOff(bot);
           bot.state = "PENDING";
@@ -4160,6 +4208,56 @@ export class FleetSupervisor {
       this.haltForGasFloor(bot, now, bot.gasWatchdog);
       return;
     }
+    this.launchChild(bot, now, env, { onGasGrace });
+  }
+
+  /**
+   * Reduce-only restart (risk reductions are never blocked). `bot` is held unspawned by `reason` (HALT, GLOBAL_HALT or
+   * GAS_FLOOR). Spawns it ONLY when every one holds: run mode; the spec opts in (`reduceOnlyRestart`); the child env is
+   * armed; no FLATTEN / HARD_KILL; no signer collision; its HALT file is present (so the bot's own reduce-only start latch
+   * applies); its durable ledger records an open position; its ENTRIES_OFF is on disk; and the reduce-only backoff has
+   * passed. The child gets APEX_FLEET_REDUCE_ONLY=1 and the bot's own entries-off env, and is supervised as a drain.
+   * Returns true when a child was spawned. Never throws past a refusal event.
+   */
+  maybeReduceOnlyRestart(bot, now, reason) {
+    if (this.mode !== "run" || !bot.spec.reduceOnlyRestart || bot.alive()) return false;
+    if (!bot.spec.enabled || !bot.spec.deployed || now < bot.reduceOnlyNextMs) return false;
+    const env = buildChildEnv(this.env, bot.spec, { fleetLiveArmed: this.fleetLiveArmed });
+    if (env[bot.spec.liveArmedKey] !== "1") return false;
+    if (this.checkImmediateKill(bot).present) return false;
+    if (!this.safeProbe(bot.spec.haltFile).present) return false;
+    const inv = readBotInventoryStatus(bot.spec);
+    if (!(inv.known && !inv.flat && inv.source === "live_positions.json" && inv.open_positions > 0)) return false;
+    const refusal = armedSignerRefusal(this.cfg, this.env, bot.spec.id, { fleetLiveArmed: this.fleetLiveArmed });
+    if (refusal) return false;
+    const entriesOff = this.safeProbe(bot.spec.entriesOffFile).present ||
+      this.writeBotEntriesOff(bot, now, `${REDUCE_ONLY_DRAIN_REASON}:${reason}`, REDUCE_ONLY_ENTRIES_OFF_MARKER);
+    if (!entriesOff || !this.safeProbe(bot.spec.entriesOffFile).present) {
+      bot.reduceOnlyNextMs = now + Math.max(this.t.tickMs, this.t.backoffBaseMs);
+      this.emit("BOT_REDUCE_ONLY_REFUSED", { bot: bot.spec.id, reason: "ENTRIES_OFF_UNWRITABLE", held_by: reason });
+      return false;
+    }
+    const childEnv = { ...env, ...bot.spec.reduceOnlyEnv, [REDUCE_ONLY_ENV]: "1" };
+    bot.liveEffective = "1";
+    const heldState = bot.state;
+    if (!this.launchChild(bot, now, childEnv, { reduceOnly: { reason, sinceMs: now } })) {
+      if (bot.state !== "QUARANTINED") bot.state = heldState;
+      return false;
+    }
+    this.emit("BOT_REDUCE_ONLY_RESTART", {
+      bot: bot.spec.id,
+      pid: bot.pid,
+      held_by: reason,
+      open_positions: inv.open_positions,
+      entries_off_file: this.rel(bot.spec.entriesOffFile),
+      deadline_ms: bot.spec.drainDeadlineMs,
+      reduce_only_start_no: bot.reduceOnlyStarts,
+    });
+    return true;
+  }
+
+  /** Spawns the child with `env`. A reduce-only launch enters DRAINING (REDUCE_ONLY_RESTART), else RUNNING. */
+  launchChild(bot, now, env, { onGasGrace = false, reduceOnly = null } = {}) {
     const argv = this.mode === "once" ? bot.spec.onceArgv : bot.spec.runArgv;
     const gen = ++bot.gen;
     let child;
@@ -4167,8 +4265,9 @@ export class FleetSupervisor {
       child = spawn(bot.spec.command, argv, { cwd: bot.spec.cwd, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: false });
     } catch (e) {
       bot.startedMs = now;
+      bot.reduceOnlyRun = reduceOnly;
       this.onBotExit(bot, gen, { code: null, signal: null, error: e });
-      return;
+      return false;
     }
     bot.child = child;
     bot.pid = child.pid ?? null;
@@ -4183,12 +4282,14 @@ export class FleetSupervisor {
     bot.clockSkewWarned = false;
     bot.clockSkewMs = 0;
     bot.lastClockSkewWarnMs = -Infinity;
-    bot.drainReason = null;
-    bot.drainStartedMs = null;
-    bot.drainDeadlineMs = null;
+    bot.drainReason = reduceOnly ? REDUCE_ONLY_DRAIN_REASON : null;
+    bot.drainStartedMs = reduceOnly ? now : null;
+    bot.drainDeadlineMs = reduceOnly ? now + bot.spec.drainDeadlineMs : null;
     bot.drainInventory = null;
+    bot.reduceOnlyRun = reduceOnly;
+    if (reduceOnly) bot.reduceOnlyStarts++;
     bot.tail = [];
-    bot.state = "RUNNING";
+    bot.state = reduceOnly ? "DRAINING" : "RUNNING";
     bot.totalStarts++;
     if (bot.firstStartedMs === null) bot.firstStartedMs = now;
     child.once("error", (err) => {
@@ -4215,8 +4316,9 @@ export class FleetSupervisor {
       });
       stream.on("error", () => {});
     }
-    this.emit("BOT_STARTED", { bot: bot.spec.id, pid: bot.pid, mode: this.mode, live_armed_effective: bot.liveEffective, start_no: bot.totalStarts });
+    this.emit("BOT_STARTED", { bot: bot.spec.id, pid: bot.pid, mode: this.mode, live_armed_effective: bot.liveEffective, start_no: bot.totalStarts, ...(reduceOnly ? { reduce_only: true } : {}) });
     if (onGasGrace && bot.pid !== null) this.noteGasGrace(bot, now); // at a real spawn only
+    return true;
   }
 
   pushTail(bot, line) {
@@ -4302,6 +4404,36 @@ export class FleetSupervisor {
     this.emit("BOT_EXITED", { bot: bot.spec.id, ...bot.lastExit });
     const waiters = bot.exitWaiters.splice(0);
     for (const w of waiters) w();
+
+    if (bot.reduceOnlyRun) {
+      // A reduce-only child never becomes a normal one: any exit returns the bot to its held state. A run that left the
+      // ledger flat resets the backoff; any other end (crash, deadline, refusal) waits min(max, base * 2^n) before the next
+      // reduce-only start, so a bot that cannot reduce never spins; crashes outside GLOBAL_HALT still count toward quarantine.
+      const run = bot.reduceOnlyRun;
+      bot.reduceOnlyRun = null;
+      const inv = readBotInventoryStatus(bot.spec);
+      const flat = inv.known && inv.flat;
+      bot.reduceOnlyFailures = flat ? 0 : bot.reduceOnlyFailures + 1;
+      const wait = flat ? 0 : Math.min(this.t.backoffMaxMs, this.t.backoffBaseMs * 2 ** Math.min(30, bot.reduceOnlyFailures - 1));
+      bot.reduceOnlyNextMs = now + wait;
+      bot.lastReduceOnly = { held_by: run.reason, since_ms: run.sinceMs, ended_ms: now, code: code ?? null, signal: signal ?? null, flat, next_ms: bot.reduceOnlyNextMs };
+      this.emit("BOT_REDUCE_ONLY_EXITED", { bot: bot.spec.id, held_by: run.reason, code: code ?? null, signal: signal ?? null, flat, open_positions: inv.open_positions, next_reduce_only_ms: bot.reduceOnlyNextMs });
+      if (this.state === "GLOBAL_HALTED") {
+        bot.state = "GLOBAL_HALTED";
+        return;
+      }
+      if (this.state === "STOPPING" || this.state === "STOPPED" || stopReason === "SHUTDOWN") {
+        bot.state = "STOPPED";
+        return;
+      }
+      const clean = !error && (code === 3 || stopReason === REDUCE_ONLY_DRAIN_REASON || flat);
+      if (!clean) {
+        this.recordFailure(bot, now, runtimeMs);
+        if (bot.state === "QUARANTINED") return;
+      }
+      bot.state = "BOT_HALTED"; // held again; BOT_HALTED releases it to a normal start once nothing holds it any more
+      return;
+    }
 
     if (this.state === "GLOBAL_HALTED") {
       bot.state = "GLOBAL_HALTED";

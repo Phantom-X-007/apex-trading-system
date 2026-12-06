@@ -2245,3 +2245,273 @@ describe("armed gas first-reading grace", () => {
       { ...base, observed: null, observed_base_units: null, status: "STALE_TELEMETRY_FAIL_CLOSED", ok: false, breached: true });
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------------
+// Reduce-only restart (W68 lane-b, review of PR #734)
+// ---------------------------------------------------------------------------------------------------------------
+
+/*
+ * An ARMED meme_jito_bot whose durable ledger records an open
+ * position is spawned in an explicit reduce-only mode while its HALT, GLOBAL_HALT or the gas floor (low or missing
+ * telemetry) would otherwise keep it unspawned, so a position can always be reduced. Everything else is unchanged.
+ *
+ * Offline: each case builds a throwaway root in os.tmpdir() with a stub `meme_jito_bot/meme_jito_runner.mjs` (no network,
+ * no key, no repository state). The supervisor runs on an injected clock; assertions are on states, events, files and the
+ * child's own report of its env, never on elapsed wall time. Every supervisor is shut down in `t.after`.
+ */
+describe("reduce-only restart: a held armed bot with an open position is spawned only reduce-only", () => {
+  const NOW = 1_900_000_000_000;
+  const LEDGER_SCHEMA = "apex.meme_jito_bot.live_positions.v1";
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const test = (name, fn) => it(name, { timeout: 60_000 }, fn);
+  const supervisors = [];
+  const roots = [];
+  // Backstop: whatever a failed test left alive is killed and every throwaway root removed, after the supervisors stop.
+  after(async () => {
+    for (const sup of supervisors) {
+      await sup.shutdown("TEST_DONE").catch(() => {});
+      for (const b of sup.bots.values()) if (b.alive()) b.child.kill("SIGKILL");
+    }
+    for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  async function waitFor(fn, what) {
+    for (let i = 0; i < 1_000; i++) {
+      let v = null;
+      try {
+        v = await fn();
+      } catch {
+        v = null;
+      }
+      if (v) return v;
+      await sleep(20);
+    }
+    throw new Error(`timed out waiting for ${what}`);
+  }
+
+  /** The test process's environment with every arming flag removed. */
+  function cleanEnv(extra = {}) {
+    const env = {};
+    for (const [k, v] of Object.entries(process.env)) if (!/ARMED$/i.test(k) && !k.startsWith("APEX_FLEET_") && !k.startsWith("MEME_JITO_")) env[k] = v;
+    return { ...env, ...extra };
+  }
+  const ARMED = { APEX_FLEET_HOST_ID: "test-reduce-only-1", APEX_FLEET_LIVE_ARMED: "1", MEME_JITO_LIVE_ARMED: "1" };
+
+  // The stub runner reports what it was started with, then does what `behaviour` says: hold (until SIGTERM), go flat and
+  // exit 3 (a finished reduce-only wind-down), or crash (exit 1).
+  const STUB = `
+  import fs from "node:fs";
+  import path from "node:path";
+  const dir = process.env.APEX_FLEET_STATE_DIR || path.join(process.cwd(), "state", "paper", "meme_jito_bot");
+  const read = (name) => { try { return fs.readFileSync(path.join(dir, name), "utf8"); } catch { return null; } };
+  const report = {
+    reduceOnly: process.env.APEX_FLEET_REDUCE_ONLY ?? null,
+    memeEntriesOff: process.env.MEME_JITO_ENTRIES_OFF ?? null,
+    armed: process.env.MEME_JITO_LIVE_ARMED ?? null,
+    entriesOffFile: read("ENTRIES_OFF"),
+    haltFile: read("HALT") !== null,
+  };
+  const n = fs.readdirSync(dir).filter((f) => f.startsWith("child_start_")).length + 1;
+  fs.writeFileSync(path.join(dir, "child_start_" + n + ".json"), JSON.stringify(report));
+  const behaviour = (read("behaviour") || "hold").trim();
+  if (behaviour === "flat-exit-3") {
+    fs.writeFileSync(path.join(dir, "live_positions.json"), JSON.stringify({ schema: "${LEDGER_SCHEMA}", positions: { "pos-1": { positionId: "pos-1", status: "CLOSED" } } }));
+    process.exit(3);
+  } else if (behaviour === "crash") {
+    process.exit(1);
+  } else {
+    process.on("SIGTERM", () => process.exit(0));
+    setInterval(() => {}, 1_000);
+  }
+  `;
+
+  function world(t, { ledger = "open", behaviour = "hold" } = {}) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "apex-fleet-ro-"));
+    roots.push(root);
+    const stateRoot = path.join(root, "state", "paper");
+    const dir = path.join(stateRoot, "meme_jito_bot");
+    fs.mkdirSync(path.join(root, "meme_jito_bot"), { recursive: true });
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(root, "meme_jito_bot", "meme_jito_runner.mjs"), STUB);
+    fs.writeFileSync(path.join(dir, "behaviour"), behaviour);
+    const positions = { open: { "pos-1": { positionId: "pos-1", status: "OPEN", mint: "FakeMint111" } }, flat: { "pos-1": { positionId: "pos-1", status: "CLOSED" } } };
+    if (ledger === "corrupt") fs.writeFileSync(path.join(dir, "live_positions.json"), "{not json");
+    else if (ledger !== "none") fs.writeFileSync(path.join(dir, "live_positions.json"), JSON.stringify({ schema: LEDGER_SCHEMA, positions: positions[ledger] }));
+    const goodGas = () => fs.writeFileSync(path.join(dir, "keeper_status.json"), JSON.stringify({ gas_balance_base_units: "1000000000", gasObservedAtMs: NOW }));
+    const starts = () => fs.readdirSync(dir).filter((f) => f.startsWith("child_start_")).sort().map((f) => JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")));
+    return { root, stateRoot, dir, goodGas, starts };
+  }
+
+  function supervise(t, w, { env = ARMED, tunables = {} } = {}) {
+    const clock = { now: NOW };
+    const cfg = fleet.resolveConfig({
+      root: w.root,
+      only: ["meme_jito_bot"],
+      bots: { meme_jito_bot: { allowLive: true } },
+      tunables: { tickMs: 20, backoffBaseMs: 1_000, backoffMaxMs: 8_000, gracefulStopMs: 1_000, crashWindowMs: 300_000, maxCrashesInWindow: 5, ...tunables },
+    });
+    const sup = new fleet.FleetSupervisor({ cfg, env: cleanEnv(env), clock: () => clock.now });
+    supervisors.push(sup);
+    t.after(async () => {
+      await sup.shutdown("TEST_DONE");
+      for (const b of sup.bots.values()) if (b.alive()) b.child.kill("SIGKILL");
+    });
+    const bot = () => sup.bots.get("meme_jito_bot");
+    // The supervisor's own JSONL event log is the event stream.
+    const of = (type) => {
+      let text = "";
+      try {
+        text = fs.readFileSync(cfg.paths.events, "utf8");
+      } catch {
+        return [];
+      }
+      return text.split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.type === type);
+    };
+    return { sup, cfg, clock, bot, of };
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // The four ways the supervisor used to hold a bot with an open position unspawned
+  // ---------------------------------------------------------------------------------------------------------------
+
+  const HELD = {
+    "its own HALT": (w) => {
+      fs.writeFileSync(path.join(w.dir, "HALT"), "owner halt\n");
+      w.goodGas();
+    },
+    GLOBAL_HALT: (w) => {
+      fs.writeFileSync(path.join(w.stateRoot, "GLOBAL_HALT"), "global halt\n");
+      w.goodGas();
+    },
+    "gas below the floor": (w) => {
+      fs.writeFileSync(path.join(w.dir, "keeper_status.json"), JSON.stringify({ gas_balance_base_units: "345641440", gasObservedAtMs: NOW }));
+    },
+    "missing gas telemetry": () => {},
+  };
+
+  for (const [name, hold] of Object.entries(HELD)) {
+    test(`held by ${name} with an open position: spawned ONLY in reduce-only mode, supervised as a drain`, async (t) => {
+      const w = world(t);
+      hold(w);
+      const s = supervise(t, w);
+      s.sup.start("run");
+      const report = (await waitFor(() => w.starts()[0], "the reduce-only child"));
+      assert.equal(s.bot().state, "DRAINING");
+      assert.equal(s.bot().drainReason, fleet.REDUCE_ONLY_DRAIN_REASON);
+      assert.deepEqual(
+        [report.reduceOnly, report.memeEntriesOff, report.armed, report.haltFile],
+        ["1", "1", "1", true],
+        "reduce-only env, entries switched off, armed only to exit, and its HALT still there for its own reduce-only latch",
+      );
+      assert.ok(report.entriesOffFile?.startsWith(fleet.REDUCE_ONLY_ENTRIES_OFF_MARKER) || report.entriesOffFile?.startsWith(fleet.ENTRIES_OFF_MARKER) ||
+        report.entriesOffFile?.startsWith(fleet.GAS_FLOOR_ENTRIES_OFF_MARKER), "ENTRIES_OFF was on disk before the child started");
+      assert.equal(s.of("BOT_REDUCE_ONLY_RESTART").length, 1);
+      assert.equal(s.of("BOT_REDUCE_ONLY_RESTART")[0].open_positions, 1);
+      assert.notEqual(s.bot().reduceOnlyRun, null);
+    });
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Otherwise unchanged
+  // ---------------------------------------------------------------------------------------------------------------
+
+  const NOT_SPAWNED = {
+    "a flat ledger": { ledger: "flat" },
+    "no ledger at all": { ledger: "none" },
+    "a corrupt ledger": { ledger: "corrupt" },
+    "a disarmed fleet": { env: { APEX_FLEET_HOST_ID: "test-reduce-only-1" } },
+    "the bot's FLATTEN file": { flatten: true },
+  };
+
+  for (const [name, c] of Object.entries(NOT_SPAWNED)) {
+    test(`held by its own HALT with ${name}: never spawned, exactly as before`, async (t) => {
+      const w = world(t, { ledger: c.ledger ?? "open" });
+      fs.writeFileSync(path.join(w.dir, "HALT"), "owner halt\n");
+      if (c.flatten) fs.writeFileSync(path.join(w.dir, "FLATTEN"), "");
+      w.goodGas();
+      const s = supervise(t, w, { env: c.env ?? ARMED });
+      s.sup.start("run");
+      for (let i = 0; i < 10; i++) {
+        s.clock.now += 10_000;
+        s.sup.tick();
+      }
+      assert.equal(s.bot().totalStarts, 0);
+      assert.equal(s.bot().state, "BOT_HALTED");
+      assert.equal(s.of("BOT_REDUCE_ONLY_RESTART").length, 0);
+      assert.equal(fs.existsSync(path.join(w.dir, "ENTRIES_OFF")), false, "nothing was written for a bot that is not spawned");
+    });
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Lifecycle of a reduce-only run
+  // ---------------------------------------------------------------------------------------------------------------
+
+  test("a reduce-only run that goes flat (exit 3) returns to BOT_HALTED, is not a crash, and is not started again", async (t) => {
+    const w = world(t, { behaviour: "flat-exit-3" });
+    fs.writeFileSync(path.join(w.dir, "HALT"), "owner halt\n");
+    w.goodGas();
+    const s = supervise(t, w);
+    s.sup.start("run");
+    await waitFor(() => s.of("BOT_REDUCE_ONLY_EXITED").length === 1, "the reduce-only exit");
+    assert.deepEqual([s.bot().state, s.bot().totalFailures, s.of("BOT_REDUCE_ONLY_EXITED")[0].flat], ["BOT_HALTED", 0, true]);
+    for (let i = 0; i < 10; i++) {
+      s.clock.now += 10_000;
+      s.sup.tick();
+    }
+    assert.equal(s.bot().totalStarts, 1, "flat: nothing left to reduce, so it stays held");
+
+    // The owner lifts the HALT: the supervisor's own reduce-only ENTRIES_OFF is released and a NORMAL start follows.
+    fs.writeFileSync(path.join(w.dir, "behaviour"), "hold");
+    fs.rmSync(path.join(w.dir, "HALT"));
+    s.sup.tick();
+    const normal = await waitFor(() => w.starts()[1], "the normal start");
+    assert.equal(s.bot().state, "RUNNING");
+    assert.deepEqual([normal.reduceOnly, normal.memeEntriesOff, normal.entriesOffFile], [null, null, null]);
+  });
+
+  test("a reduce-only child that crashes is restarted reduce-only after a backoff, never in a tight loop", async (t) => {
+    const w = world(t, { behaviour: "crash" });
+    fs.writeFileSync(path.join(w.dir, "HALT"), "owner halt\n");
+    w.goodGas();
+    const s = supervise(t, w);
+    s.sup.start("run");
+    await waitFor(() => s.of("BOT_REDUCE_ONLY_EXITED").length === 1, "the first reduce-only exit");
+    const exited = s.of("BOT_REDUCE_ONLY_EXITED")[0];
+    assert.deepEqual([exited.flat, exited.next_reduce_only_ms], [false, NOW + 1_000]);
+    for (let i = 0; i < 5; i++) s.sup.tick(); // the clock has not moved: held, no respawn
+    assert.equal(s.bot().totalStarts, 1);
+    assert.equal(s.bot().state, "BOT_HALTED");
+    s.clock.now += 1_000;
+    s.sup.tick();
+    await waitFor(() => s.of("BOT_REDUCE_ONLY_EXITED").length === 2, "the second reduce-only exit");
+    assert.equal(s.bot().totalStarts, 2);
+    assert.equal(s.of("BOT_REDUCE_ONLY_EXITED")[1].next_reduce_only_ms, NOW + 1_000 + 2_000, "exponential backoff");
+    assert.ok(w.starts().every((r) => r.reduceOnly === "1"), "every restart was reduce-only");
+  });
+
+  test("review 3C: a bot that crashes while draining under GLOBAL_HALT with inventory is restarted reduce-only to finish the exit", async (t) => {
+    const w = world(t);
+    w.goodGas();
+    const s = supervise(t, w);
+    s.sup.start("run");
+    await waitFor(() => w.starts()[0], "the normal start");
+    assert.equal(s.bot().state, "RUNNING");
+    fs.writeFileSync(path.join(w.stateRoot, "GLOBAL_HALT"), "emergency\n");
+    s.sup.tick();
+    assert.equal(s.bot().state, "DRAINING");
+    s.bot().child.kill("SIGKILL"); // the drain dies mid-way (OOM, feed crash)
+    // The crash returns it to GLOBAL_HALTED; with an open position the very next tick restarts it, reduce-only.
+    await waitFor(() => w.starts()[1], "the reduce-only restart");
+    await waitFor(() => s.of("BOT_REDUCE_ONLY_RESTART").length === 1, "the reduce-only restart event");
+    assert.equal(s.bot().totalStarts, 2);
+    assert.equal(s.bot().drainReason, fleet.REDUCE_ONLY_DRAIN_REASON);
+    assert.equal(w.starts()[1].reduceOnly, "1");
+    assert.equal(s.of("BOT_REDUCE_ONLY_RESTART")[0].held_by, "GLOBAL_HALT");
+  });
+
+  test("the fleet table opts meme_jito_bot in, with its own entries-off switch, and no other bot", () => {
+    const cfg = fleet.resolveConfig({ root: os.tmpdir() });
+    const opted = Object.values(cfg.bots).filter((b) => b.reduceOnlyRestart).map((b) => [b.id, { ...b.reduceOnlyEnv }]);
+    assert.deepEqual(opted, [["meme_jito_bot", { MEME_JITO_ENTRIES_OFF: "1" }]]);
+  });
+});
