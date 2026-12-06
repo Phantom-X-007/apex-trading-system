@@ -54,7 +54,12 @@ import {
 } from "./sol_rpc_safety.mjs";
 import { KAMINO_U64_MAX } from "./lending_liq_scanner.mjs";
 import { DRIFT_DSOL_MINT, isDriftLst } from "./live_pool_snapshot_writer.mjs";
-import { DEFAULT_PRODUCER_MAX_BORROW_LAMPORTS, TRIANGULAR_KIND, TRIANGULAR_TOKEN_MINTS } from "./live_opportunity_producer.mjs";
+import {
+  DEFAULT_PRODUCER_MAX_BORROW_LAMPORTS,
+  TRIANGULAR_KIND,
+  TRIANGULAR_TOKEN_MINTS,
+  parseMaxBorrowLamportsEnv,
+} from "./live_opportunity_producer.mjs";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   JITO_TIP_ACCOUNTS,
@@ -955,6 +960,74 @@ const RESIZE_WAVE_SIZE = 4;
 export const DEFAULT_QUOTE_MAX_SLOT_SKEW = 1n;
 /** The owner's "arm small" borrow cap (same figure as the producer's default); a re-size never borrows above it. */
 export const RESIZE_MAX_BORROW_LAMPORTS = DEFAULT_PRODUCER_MAX_BORROW_LAMPORTS;
+
+/** #766 round 3/4: SOL_JITO_RESIZE_BUDGET_MS bounds (strict integer ms; unset = DEFAULT_RESIZE_BUDGET_MS). */
+export const RESIZE_BUDGET_MS_MIN = 50;
+export const RESIZE_BUDGET_MS_MAX = 1_000;
+
+/** #766 round 4: strict SOL_JITO_MAX_BORROW_LAMPORTS parser (defined by the producer; one parser everywhere). */
+export { parseMaxBorrowLamportsEnv };
+
+/** #766 round 4: strict SOL_JITO_RESIZE_BUDGET_MS (integer ms in [50, 1000]); unset / blank = null (executor default). */
+export function parseResizeBudgetMsEnv(env) {
+  const raw = env?.SOL_JITO_RESIZE_BUDGET_MS;
+  if (raw === undefined || raw === null || String(raw).trim() === "") return null;
+  return parseResizeBudgetMsValue(String(raw).trim(), "SOL_JITO_RESIZE_BUDGET_MS");
+}
+
+function parseResizeBudgetMsValue(value, label) {
+  let n = NaN;
+  if (typeof value === "number") n = value;
+  else if (typeof value === "bigint") n = value <= 1_000_000n && value >= 0n ? Number(value) : NaN;
+  else if (typeof value === "string" && /^\d{1,4}$/.test(value.trim())) n = Number(value.trim());
+  if (!Number.isSafeInteger(n) || n < RESIZE_BUDGET_MS_MIN || n > RESIZE_BUDGET_MS_MAX) {
+    throw new RangeError(`${label} must be an integer in [${RESIZE_BUDGET_MS_MIN}, ${RESIZE_BUDGET_MS_MAX}]`);
+  }
+  return n;
+}
+
+/**
+ * #766 round 4 P1-1: the live runtime's own borrow cap / re-size budget, read at preflight from BOTH the env and
+ * `cfg.jitoConfig` (malformed either way throws). The cap is the min of the present caps (neither source can raise the
+ * other's ceiling); the budget is the min of the present budgets. null = absent everywhere.
+ */
+export function resolveRuntimeResizeLimits({ env = {}, cfg = {} } = {}) {
+  const caps = [];
+  const budgets = [];
+  const envCap = parseMaxBorrowLamportsEnv(env);
+  if (envCap !== null) caps.push(envCap);
+  const envBudget = parseResizeBudgetMsEnv(env);
+  if (envBudget !== null) budgets.push(envBudget);
+  const jc = cfg?.jitoConfig;
+  if (jc !== undefined && jc !== null) {
+    if (typeof jc !== "object") throw new RangeError("cfg.jitoConfig must be an object");
+    if (jc.maxBorrowLamports !== undefined && jc.maxBorrowLamports !== null) {
+      caps.push(big(jc.maxBorrowLamports, "cfg.jitoConfig.maxBorrowLamports", { min: 1n, max: KAMINO_U64_MAX }));
+    }
+    if (jc.resizeBudgetMs !== undefined && jc.resizeBudgetMs !== null) {
+      budgets.push(parseResizeBudgetMsValue(jc.resizeBudgetMs, "cfg.jitoConfig.resizeBudgetMs"));
+    }
+  }
+  return {
+    maxBorrowLamports: caps.length ? caps.reduce((a, b) => (b < a ? b : a)) : null,
+    resizeBudgetMs: budgets.length ? Math.min(...budgets) : null,
+  };
+}
+
+/**
+ * #766 round 4 P1-1: per-call borrow cap for one runCycle = min(runtime cap, per-call cap). A malformed per-call value is
+ * passed through unchanged so `resolveSolExecution` refuses it (INVALID_BORROW_CAP); it is never silently replaced.
+ */
+export function effectiveCycleBorrowCap(runtimeCap, perCallCap) {
+  if (perCallCap === undefined || perCallCap === null) return runtimeCap ?? null;
+  let parsed;
+  try {
+    parsed = big(perCallCap, "maxBorrowLamports", { min: 1n });
+  } catch {
+    return perCallCap;
+  }
+  return runtimeCap !== null && runtimeCap !== undefined && runtimeCap < parsed ? runtimeCap : parsed;
+}
 
 /**
  * #766 round 3 P1-1: the 50 SOL "arm small" cap holds for every live-producer candidate (it carries a `producer` object)
@@ -2270,7 +2343,8 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
     try {
       assertFinalBorrowCeiling(v.borrowLamports, { cfgMaxBorrowLamports, producerCap });
     } catch (err) {
-      return { ok: false, reason: `${err.code}: ${errText(err, 80)}` };
+      // #766 round 4: the refusal message already starts with its code ("CODE: detail"); never prefix it twice.
+      return { ok: false, reason: errText(err, 120) };
     }
     const hasLegBuilders =
       typeof cfg.triangularLegBuilders === "function" ||
@@ -3442,6 +3516,14 @@ export async function createSolLiveRuntime({
   } catch (err) {
     problems.push(`SOL_LIVE_RISK_CONFIG_INVALID (${errText(err, 120)})`);
   }
+  // #766 round 4 P1-1: the runtime honours the operator borrow cap / re-size budget itself (env AND cfg.jitoConfig), so a
+  // runCycle caller that omits a per-call cap can never borrow above it; malformed values refuse arming.
+  let runtimeResize = { maxBorrowLamports: null, resizeBudgetMs: null };
+  try {
+    runtimeResize = resolveRuntimeResizeLimits({ env, cfg });
+  } catch (err) {
+    problems.push(`SOL_LIVE_RISK_CONFIG_INVALID (${errText(err, 120)})`);
+  }
   const refusal = (list) => Object.assign(new LiveExecutionRefusal("ARMED_PREFLIGHT_REFUSED", list.join("; ")), { problems: list });
   if (problems.length) throw refusal(problems);
 
@@ -3621,6 +3703,8 @@ export async function createSolLiveRuntime({
       journal,
       executor,
       riskLedger,
+      /** #766 round 4: the runtime-level borrow cap / re-size budget (env + cfg.jitoConfig; null = absent). */
+      resizeLimits: Object.freeze({ ...runtimeResize }),
       settlementReader: txSettlementReader,
       flushSettlements,
       release,
@@ -3652,6 +3736,8 @@ export async function createSolLiveRuntime({
             return c?.executable === true;
           })
           .sort(compareLiveCandidates);
+        const cycleBorrowCap = effectiveCycleBorrowCap(runtimeResize.maxBorrowLamports, jitoConfig.maxBorrowLamports);
+        const cycleBudgetMs = jitoConfig.resizeBudgetMs ?? runtimeResize.resizeBudgetMs;
         let submitted = 0;
         for (const cand of ranked) {
           if (submitted >= maxPerCycle) break;
@@ -3677,11 +3763,12 @@ export async function createSolLiveRuntime({
               currentSlot: jitoConfig.currentSlot ?? cand?.currentSlot ?? null,
               maxSlotLag: jitoConfig.maxSlotLag ?? DEFAULT_MAX_SLOT_LAG,
               triangularLegBuilders,
-              // W68 #766 P1-1: the operator's borrow cap reaches the final-borrow ceiling (it was dropped here before).
-              ...(jitoConfig.maxBorrowLamports !== undefined && jitoConfig.maxBorrowLamports !== null ? { maxBorrowLamports: jitoConfig.maxBorrowLamports } : {}),
+              // W68 #766 P1-1 / round 4: final-borrow ceiling = min(runtime cap from env + cfg.jitoConfig, per-call cap); a
+              // malformed per-call cap passes through and is refused (INVALID_BORROW_CAP). Budget = per-call ?? runtime.
+              ...(cycleBorrowCap !== null ? { maxBorrowLamports: cycleBorrowCap } : {}),
               ...(jitoConfig.resizeBorrow === false ? { resizeBorrow: false } : {}),
               ...(jitoConfig.resizeMaxEvaluations !== undefined ? { resizeMaxEvaluations: jitoConfig.resizeMaxEvaluations } : {}),
-              ...(jitoConfig.resizeBudgetMs !== undefined ? { resizeBudgetMs: jitoConfig.resizeBudgetMs } : {}),
+              ...(cycleBudgetMs !== undefined && cycleBudgetMs !== null ? { resizeBudgetMs: cycleBudgetMs } : {}),
               ...(jitoConfig.quoteMaxSlotSkew !== undefined ? { quoteMaxSlotSkew: jitoConfig.quoteMaxSlotSkew } : {}),
               resizeNowFn: nowFn,
             },

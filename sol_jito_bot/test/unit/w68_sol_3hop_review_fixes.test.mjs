@@ -1134,6 +1134,9 @@ test("#766 round 3 P1-1 builder: cap, live liquidity and the producer cap are en
   });
   assert.equal(plan.ok, false);
   assert.match(plan.reason, /^BORROW_EXCEEDS_CAP/);
+  // #766 round 4 follow-up: the code appears once ("CODE: detail", never "CODE: CODE: detail").
+  assert.doesNotMatch(plan.reason, /^BORROW_EXCEEDS_CAP: BORROW_EXCEEDS_CAP/);
+  assert.equal(plan.reason.split("BORROW_EXCEEDS_CAP").length, 2, plan.reason);
   const badCap = X.resolveSolExecution(opp80, { rpc: null, jupiter: base.jupiterClient, klendWsol: klendConfig(), cfg: { liveTriangularEnabled: true, klendFlashFeeReader: reader(), maxBorrowLamports: "-5" } });
   assert.match(badCap.reason, /^INVALID_BORROW_CAP/);
   // Within the caps the builder still builds (10 SOL producer 3-hop, cap 12 SOL, 15 SOL liquidity).
