@@ -249,7 +249,11 @@ function secretFindingsForValue(key, value, line) {
     if (!["https:", "wss:"].includes(u.protocol)) out.push(`L${line} ${key}: non-TLS scheme ${u.protocol}`);
     const host = u.hostname.toLowerCase();
     const placeholderHost = host.endsWith(".invalid");
-    if (!placeholderHost && !PUBLIC_TEMPLATE_HOSTS.has(host)) out.push(`L${line} ${key}: non-placeholder private host`);
+    // Hermes also supports keyed paths, so allow only the exact public witness URL.
+    const publicHermesWitness = key === "ORACLE_LAG_WS_URL" && part === "wss://hermes.pyth.network/ws";
+    if (!placeholderHost && !PUBLIC_TEMPLATE_HOSTS.has(host) && !publicHermesWitness) {
+      out.push(`L${line} ${key}: non-placeholder private host`);
+    }
     if (placeholderHost) {
       const rest = `${u.pathname}${u.search}`;
       const tokens = rest.split(/[/?&=]+/).filter(Boolean);
