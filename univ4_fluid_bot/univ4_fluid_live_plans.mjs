@@ -410,7 +410,9 @@ export function assertRouteV4Pools(route, { executor, hookAllowlist = new Set(),
  * defaults (2 gwei max fee, 0.5 gwei tip off Ethereum) refused every HyperEVM plan BASE_FEE_ABOVE_CAP at the measured
  * 4.17 gwei base fee.
  *   999   HyperEVM: 20 gwei base-fee cap (about 4.8x the measured 4.17 gwei; 2x headroom is 8.34 gwei)
- *   43114 Avalanche C-Chain: 25 gwei base-fee cap (the chain's pre-Etna minimum base fee, so every base fee seen since fits)
+ *   43114 Avalanche C-Chain: 25 gwei base-fee cap (the pre-Etna MINIMUM base fee; Etna lowered the minimum, so this is
+ *         headroom over today's base fee, not a bound every base fee fits under: above it a plan is refused
+ *         BASE_FEE_ABOVE_CAP, discovery included)
  * maxGasLimit and maxTxCostEth are NOT raised (signer defaults: 8,000,000 gas and 0.01 native per transaction), so the
  * per-transaction cost cap, the minimum net profit, the rolling revert budget and the breaker still bound every spend.
  * UNIV4_FLUID_MAX_FEE_GWEI_<id> / UNIV4_FLUID_MAX_PRIORITY_GWEI_<id> still override any row.
@@ -419,6 +421,7 @@ export const UNIV4_FLUID_FEE_CAP_ROWS = Object.freeze({
   999: Object.freeze({ maxFeeGwei: "20", maxPriorityGwei: KEEPER_DYNAMIC_PRIORITY_CEILING_GWEI[1] }),
   43114: Object.freeze({ maxFeeGwei: "25", maxPriorityGwei: KEEPER_DYNAMIC_PRIORITY_CEILING_GWEI[1] }),
 });
+export const UNIV4_FLUID_GAS_ASSETS = Object.freeze({ 999: "HYPE", 43114: "AVAX" });
 
 /**
  * The live spec. W68 dynamic bid: the same bid spec keepers_evm ships (keeper_runner.mjs keeperDynamicBidSpec):
@@ -436,7 +439,8 @@ export function univ4FluidLiveSpec(env = {}) {
     defaultChainIds: [1],
     fallbackRpcUrls: () => parseUrlList(env.UNIV4_FLUID_RPC_URLS || env.UNIV4_FLUID_RPC_URL),
     requiresV3: () => true,
-    gasAsset: () => "ETH",
+    // the native gas asset each fee-cap row is paid in (status reporting only; every cap is in that chain's native wei)
+    gasAsset: (cid) => UNIV4_FLUID_GAS_ASSETS[cid] ?? "ETH",
     maxFeeCapsBaseOnly: true,
     capDefaults: (cid) => {
       const row = Object.hasOwn(UNIV4_FLUID_FEE_CAP_ROWS, cid) ? UNIV4_FLUID_FEE_CAP_ROWS[cid] : null;
