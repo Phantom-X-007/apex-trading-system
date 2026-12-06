@@ -616,7 +616,7 @@ describe("W67-MAX review P1-3: sized net drives expectedNetUsdMicro and live-pla
       chainId: 1, loanToken: LOAN, profitTokenDecimals: 6, profitTokenPriceUsd: "1", minProfit: "1000",
       unwind: [{ kind: "uniV3ExactInputSingle", router: addr(0x20), tokenIn: COLL, tokenOut: LOAN, fee: 500, recipient: "$EXECUTOR" }],
     };
-    const { plans } = buildMorphoPreLiqPlans({ morphoPlans: out.plans, routes: new Map([[MKT_A, route]]), executorByChain: new Map([[1, addr(0xe5e5)]]), nativeUsdMicro: 3_000_000_000n });
+    const { plans } = buildMorphoPreLiqPlans({ morphoPlans: out.plans, routes: new Map([[MKT_A, route]]), executorByChain: new Map([[1, addr(0xe5e5)]]), nativeUsdMicro: 3_000_000_000n, chainId: 1 });
     assert.equal(plans.length, 2);
     // live plans carry the exact sized wei (in watcher order: deep first), never the linear USD estimate
     assert.deepEqual(plans.map((lp) => lp.expectedProfitWei), out.plans.filter((p) => p.wouldExecute).map((p) => p.expectedNetProfitWei));
