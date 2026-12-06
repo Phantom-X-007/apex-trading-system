@@ -447,10 +447,16 @@ function simulationFor(b64, { profit = 20_000_000n, status = 'success', gasUsed 
   const results = decoded.kind.commands.map((command) => ({
     returnValues: command.kind === 'MoveCall' && command.target.endsWith('::coin::value') ? [[[...u64(profit)], 'u64']] : [],
   }));
+  // What a real dry run reports: the operator pays net gas, the treasury receives the profit.
+  const netGas = BigInt(gasUsed.computationCost) + BigInt(gasUsed.storageCost) - BigInt(gasUsed.storageRebate);
   return {
     effects: { status: { status }, gasUsed },
     results,
     executed: { digest: digest ?? suiTransactionDigest(tx), status, gasUsed, effects: { gasObject: null, mutated: [] }, checkpoint: null, error: null },
+    balanceChanges: status === 'success' ? [
+      { owner: decoded.sender, coinType: SUI, amount: (-netGas).toString() },
+      { owner: TREASURY, coinType: SUI, amount: profit.toString() },
+    ] : null,
   };
 }
 
