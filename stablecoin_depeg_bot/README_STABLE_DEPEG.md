@@ -113,26 +113,60 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   `executeFlashSteps`. W67 (R-118 / KEEPERS-B-2): those V3 routes are atomic and end flat with an on-chain `minProfit`, so
   they hold no depeg inventory and are judged by the atomic-route gate (hard broken-peg breaker on the scanned depeg and on
   the verified live-state row of every leg, forbidden algorithmic assets on every leg, the scanner's net hurdle). A route
-  counts as atomic only if it binds on an armed V3 executor. The redemption-solvency gate stays in force for every other
-  plan.
-- **Forbidden algorithmic stables (three layers, W69 review):**
-  1. *Token address, the primary control.* Before a route binds, the profit token, the flash loan token and the
-     `tokenIn` / `tokenOut` of every built step (so an ERC-4626 `vault` / `asset` and a PSM `gem` count) are compared, as
-     lower-case addresses, with `FORBIDDEN_TOKEN_ADDRESSES_BY_CHAIN` in `redemption_par_arb_gate.mjs`. A match skips the
-     plan (`FORBIDDEN_TOKEN_ADDRESS`) whatever the pools file calls the token. The set holds only addresses read from a
-     published source (Wormhole token list, Terra asset list, Axelar asset config, Ampleforth contracts README,
-     CoinGecko token list; cited per entry in the code): UST / USTC / aUST bridged to Ethereum, BNB Chain, Polygon, Fantom,
-     Moonbeam and Avalanche, AMPL / WAMPL, Neutrino USDN, Basis Cash and TITAN. It is a blocklist and so never complete.
-  2. *Optional token allowlist.* `STABLE_DEPEG_TOKEN_ALLOWLIST_JSON={"<chainId>": ["0x...", ...]}`: when set, a route
-     may touch only listed addresses on its chain (`TOKEN_NOT_ALLOWLISTED` otherwise; a chain it does not name allows
-     nothing). Malformed JSON, a bad address or a forbidden token on the list refuses the armed start. It is not required
-     yet: making it mandatory for arming is the open follow-up.
-  3. *Symbol, defence in depth.* Tickers are normalised (Unicode NFKC, zero-width / format characters removed) and a
-     ticker that is not plain ASCII afterwards is refused. A forbidden base name (`UST`, `USTC`, `IRON`, `TITAN`, `USN`,
-     `USDN`, `AMPL`, `ESD`, `BAC`) is refused bare, as a separator-delimited part (`UST.e`, `axl_UST`) or inside one
-     wrapper prefix / suffix (`wUST`, `aUST`, `axlUST`, `USTpo`, `USTv2`, `WAMPL`, `sUSDN`). `USTB` and `TRUST` are not
-     matched. The ticker cannot tell Neutrino `USDN` from Noble / SmarDex `USDN`, or the NEAR `USN` from Noon `USN`: all
-     are refused by symbol.
+  counts as atomic only if it binds on an armed V3 executor, which includes passing the token rule below. The
+  redemption-solvency gate stays in force for every other plan.
+- **Which tokens a live route may touch (W69 review round 2).** An algorithmic stablecoin's collapse must never be
+  traded as a depeg arbitrage. The rule is positive: a route binds only when *every* token it touches is on the
+  operator's allowlist for its chain. Three things make that question answerable:
+  1. *The token allowlist is required to arm.* `STABLE_DEPEG_TOKEN_ALLOWLIST_JSON={"<chainId>": ["0x...", ...]}` must
+     name at least one token for every armed chain, or the armed start is refused (`BAD_CONFIG`, exit 2) before any key
+     is read. A route touching an address that is not listed is skipped (`TOKEN_NOT_ALLOWLISTED`); a chain the list does
+     not name allows nothing; with no allowlist nothing binds (`TOKEN_ALLOWLIST_REQUIRED`). Malformed JSON, a bad address
+     or a forbidden token on the list refuses the armed start (`TOKEN_ALLOWLIST_INVALID`). List the profit token, the
+     flash loan token and every step token, including vault shares and wrapped native. The disarmed scan and the sample
+     mode do not need it.
+  2. *Only step kinds whose every token is named are allowed in a route* (`DEPEG_STEP_TOKEN_OPERANDS` in
+     `depeg_live_plans.mjs`). Each token operand is checked:
+
+     | step `kind` | token operands checked |
+     | --- | --- |
+     | `uniV3ExactInputSingle` | `tokenIn`, `tokenOut` |
+     | `curveExchange` | `tokenIn`, `tokenOut` |
+     | `psmSellGem` | `gem`, `outToken` |
+     | `psmBuyGem` | `inToken`, `gem` |
+     | `fluidSwapIn` | `tokenIn`, `tokenOut` |
+     | `erc4626Deposit` | `asset`, `vault` (the share token) |
+     | `erc4626Redeem` | `vault` (the share token), `asset` |
+
+     plus the route's `profitToken` and, on `FLASH_STEPS`, `flash.loanToken`. Any other kind is refused
+     (`STEP_KIND_NOT_ALLOWED`): `raw` carries pre-encoded calldata (a multi-hop path, an aggregator call) whose tokens
+     cannot be read, and `v4Swap` / `v4Take` / `v4Sync` / `v4Settle` name their tokens as `currency*` inside calldata and
+     only work inside a PoolManager unlock, which is not a depeg path. A multi-hop swap is written as one
+     `uniV3ExactInputSingle` step per hop.
+  3. *Nothing is skipped.* A token operand that is missing, the zero address or not an address refuses the route
+     (`ROUTE_TOKEN_MISSING` / `ROUTE_INVALID`); it is never ignored. The built steps are compared with the declared
+     operands, so the executor approves and measures only tokens that were checked. `route.chainId` must be a positive
+     integer or its decimal string (`true`, `"0x1"` and `" 1 "` are refused).
+
+  Two more layers stay behind the allowlist:
+  - *Forbidden token addresses.* Every route token is also compared with `FORBIDDEN_TOKEN_ADDRESSES_BY_CHAIN` in
+    `redemption_par_arb_gate.mjs` (`FORBIDDEN_TOKEN_ADDRESS`), and a forbidden address cannot be put on the allowlist.
+    The set holds only addresses read from a published source (Wormhole token list, Terra asset list, Axelar asset
+    config, Ampleforth contracts README, CoinGecko token list; cited per entry in the code): UST / USTC / aUST bridged
+    to Ethereum, BNB Chain, Polygon, Fantom, Moonbeam and Avalanche, AMPL / WAMPL, Neutrino USDN, Basis Cash and TITAN.
+    It is a blocklist and so never complete: Base, HyperEVM, X Layer and Plasma have no entries at all.
+  - *Symbols.* Tickers are normalised (Unicode NFKC, zero-width / format characters removed) and a ticker that is not
+    plain ASCII afterwards is refused. A forbidden base name (`UST`, `USTC`, `IRON`, `TITAN`, `USN`, `USDN`, `AMPL`,
+    `ESD`, `BAC`) is refused bare, as a separator-delimited part (`UST.e`, `axl_UST`) or inside any run of wrapper /
+    bridge / version tags on either side (`wUST`, `aUST`, `axlUST`, `USTpo`, `USTv2`, `WAMPL`, `sUSDN`, `wsUST`,
+    `axlwUST`, `USTv2po`, `wUSTwhv2`, `TERRAUST`, `USTclassic`). `USTB` and `TRUST` are not matched. The ticker cannot
+    tell Neutrino `USDN` from Noble / SmarDex `USDN`, or the NEAR `USN` from Noon `USN`: all are refused by symbol.
+
+  What the allowlist does not prove: for `curveExchange` (`i` / `j`), `fluidSwapIn` (`swap0to1`), the PSM steps and the
+  ERC-4626 steps the token that actually moves is decided by the pool, PSM or vault contract, not by the template. The
+  builder checks the declared operands; it does not read `coins(i)` or `asset()` on chain. A mis-declared step cannot
+  spend a token the executor was not told about (it approves only the declared token and measures only the declared
+  output), so it reverts on chain instead of trading, but the owner still verifies each route's targets.
 - **Revert breaker (W67, KEEPERS-B-8):** Ethereum mainnet relay routes and non-L2 chains keep the strict 3-revert latching
   `HALT`. Reverts on an L2 rollup in sequencer mode use a cost lane: the same rolling USD cap or
   `STABLE_DEPEG_L2_MAX_CONSECUTIVE_REVERTS` (10) trips a paged cooldown (`BREAKER_L2_ALERT` event, `PAGE` line) that clears
@@ -158,10 +192,11 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   never treated as an L1.
 - **Still open (W69 review):** (1) once the shared signer charges the L1 data fee itself (PR #742), remove this bot's own
   OP-Stack read so the fee is charged once; until then it would be charged twice (safe, but thin rollup plans are
-  refused). (2) Make the token allowlist mandatory for arming. (3) The L1 data fee is priced on the pre-probe calldata, a
-  few bytes smaller than what is signed (inside the 25 % headroom). (4) `computeD` division order (the live simulation
-  refuses an overstated plan). (5) Forbidden addresses not yet verified from a published source: IRON (Polygon), ESD,
-  NEAR / Aurora USN. (6) Scan reads are not pinned to one block (the live `eth_call` is).
+  refused). (2) The L1 data fee is priced on the pre-probe calldata, a few bytes smaller than what is signed (inside the
+  25 % headroom). (3) `computeD` division order (the live simulation refuses an overstated plan). (4) Forbidden
+  addresses not yet verified from a published source: IRON (Polygon), ESD, NEAR / Aurora USN. (5) Scan reads are not
+  pinned to one block (the live `eth_call` is). (6) A route's declared tokens are not compared on chain with the pool's
+  `coins(i)` / the vault's `asset()` (see above).
 - **One signer per key:** `state/paper/.signer_lock_<chainId>_<address>.lock`, the same lock mev_bot/v3 uses.
 - **Supervisor telemetry:** `keeper_status.json` carries `gas_balance_base_units` (exact wei) and `gasObservedAtMs` only while
   the operator balance reading is under 30 s old. A missing or stale reading omits both, so the fleet supervisor fails closed.

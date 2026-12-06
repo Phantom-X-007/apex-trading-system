@@ -265,7 +265,7 @@ async function runBaseLive({ actual, route = baseFlashRoute(), sizing = baseSizi
   try {
     const keyFile = writeKeyFile(dir);
     const env = {
-      ...armedEnv("STABLE_DEPEG", { keyFile, chainId: 8453, executor: EXECUTOR, extra: { STABLE_DEPEG_SUBMIT_MODE_8453: "sequencer", STABLE_DEPEG_SEQUENCER_URLS_8453: SEQUENCER_URL, STABLE_DEPEG_NATIVE_USD: "3000" } }),
+      ...armedEnv("STABLE_DEPEG", { keyFile, chainId: 8453, executor: EXECUTOR, extra: { STABLE_DEPEG_SUBMIT_MODE_8453: "sequencer", STABLE_DEPEG_SEQUENCER_URLS_8453: SEQUENCER_URL, STABLE_DEPEG_NATIVE_USD: "3000", STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: JSON.stringify({ 8453: [BASE_WETH, A(0x31)] }) } }),
       STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ "base-x": route }),
     };
     const cfg = buildConfig({ ...env, STABLE_DEPEG_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "s") });

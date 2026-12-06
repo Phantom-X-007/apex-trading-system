@@ -1,7 +1,8 @@
 // W69 (Lane B) stablecoin_depeg_bot: fixes for the cross-vendor review of head 3c888475. Offline: mocked EVM / RPC,
 // generated test keys, no network.
-//   P1-1  a forbidden algorithmic stable is refused by token ADDRESS (primary), by an optional operator token
-//         allowlist, and by a symbol matcher that sees unseparated wrapper spellings and Unicode look-alikes.
+//   P1-1  a forbidden algorithmic stable is refused by token ADDRESS, by the operator token allowlist (required to
+//         arm since review round 2: see w69_depeg_review_round2.test.mjs), and by a symbol matcher that sees
+//         unseparated wrapper spellings and Unicode look-alikes.
 //   P1-2  STABLE_DEPEG_MIN_NET_PROFIT_USD = "0" is refused; an armed chain with no native USD price is refused.
 //   P2-1  a plan whose chain id is not a validated number is never passed through as an L1.
 //   P2-3  static PSM_DEX_ARB config maps decimals0 / decimals1; no decimals at all is refused.
@@ -163,7 +164,10 @@ const flashRoute = ({ chainId = 1, loanToken = USDC, profitToken = USDC, mid = V
     { kind: "erc4626Redeem", vault: mid, asset: profitToken, receiver: "$EXECUTOR", owner: "$EXECUTOR" },
   ],
 });
-const build = (route, { chainId = 1, tokenAllowlist = null } = {}) => buildDepegLivePlans({
+// Review round 2: the allowlist is required, so the default fixture names this file's legitimate tokens on each chain.
+const FIXTURE_TOKENS = [USDC, VAULT, WETH_ETH, WETH_BASE];
+const FIXTURE_ALLOWLIST = new Map([1, 8453, 43114].map((cid) => [cid, new Set(FIXTURE_TOKENS)]));
+const build = (route, { chainId = 1, tokenAllowlist = FIXTURE_ALLOWLIST } = {}) => buildDepegLivePlans({
   plans: [{ opportunityId: "opp-1", chainId, routeKind: "CURVE_CLMM_ARB", pair: "USD1/USDC", optimalFlashUsdMicro: 50_000n * 1_000_000n, grossProfitUsdMicro: 500n * 1_000_000n }],
   acceptedIds: new Set(["opp-1"]), routes: new Map([["opp-1", route]]), executorByChain: new Map([[chainId, EXECUTOR]]), nativeUsdMicro: 3000n * 1_000_000n, tokenAllowlist,
 });
@@ -233,7 +237,7 @@ describe("P1-1 addresses: a forbidden token is refused by address, whatever the 
 });
 
 // ---------------------------------------------------------------------------------------------------------------
-// P1-1 (b): optional operator token allowlist
+// P1-1 (b): operator token allowlist (required since review round 2)
 // ---------------------------------------------------------------------------------------------------------------
 describe("P1-1 allowlist: STABLE_DEPEG_TOKEN_ALLOWLIST_JSON, when configured, is enforced by address and fails closed", () => {
   const allow = (obj) => loadDepegTokenAllowlist({ STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: JSON.stringify(obj) });
@@ -284,7 +288,10 @@ function armed({ dir, chainId = 1, route, extra = {}, nativeUsd = "3000", routeK
     ? { STABLE_DEPEG_SUBMIT_MODE_1: "relays" }
     : { [`STABLE_DEPEG_SUBMIT_MODE_${chainId}`]: "sequencer", [`STABLE_DEPEG_SEQUENCER_URLS_${chainId}`]: SEQUENCER_URL };
   return {
-    ...armedEnv("STABLE_DEPEG", { keyFile, chainId, executor: EXECUTOR, extra: { ...modeExtra, ...(nativeUsd === null ? {} : { STABLE_DEPEG_NATIVE_USD: nativeUsd }), ...extra } }),
+    ...armedEnv("STABLE_DEPEG", {
+      keyFile, chainId, executor: EXECUTOR,
+      extra: { ...modeExtra, ...(nativeUsd === null ? {} : { STABLE_DEPEG_NATIVE_USD: nativeUsd }), STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: JSON.stringify({ [chainId]: FIXTURE_TOKENS }), ...extra },
+    }),
     STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ [routeKey]: route }),
   };
 }

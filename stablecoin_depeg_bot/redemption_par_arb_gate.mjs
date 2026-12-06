@@ -99,13 +99,30 @@ export const FORBIDDEN_ALGO_ASSETS = Object.freeze(
 
 /**
  * Wrapper / bridge / version tags that real tickers glue onto a base name WITHOUT a separator ("wUST", "aUST",
- * "axlUST", "anyUST", "USTpo", "USTv2", "WAMPL", "sUSDN"). One prefix and one suffix around a forbidden base name is
- * still that asset. "USTB" (Superstate T-bill) and "TRUST" are not: "B" and "TR" are not tags.
+ * "axlUST", "anyUST", "USTpo", "USTv2", "WAMPL", "sUSDN"), and stack ("wsUST", "axlwUST", "USTv2po", "wUSTwhv2").
+ * Any run of prefix tags and any run of suffix tags around a forbidden base name is still that asset. "USTB"
+ * (Superstate T-bill) and "TRUST" are not: "B" and "TR" are not tags.
  */
 const WRAPPER_PREFIXES = Object.freeze(new Set([
-  "W", "A", "S", "C", "V", "ST", "AM", "AV", "YV", "CE", "LZ", "WH", "AXL", "ANY", "MULTI", "BRIDGED", "WRAPPED", "STAKED", "WORMHOLE",
+  "W", "A", "S", "C", "V", "B", "P", "ST", "AM", "AV", "YV", "CE", "LZ", "WH", "AXL", "ANY", "MULTI", "BRIDGED", "WRAPPED", "STAKED", "WORMHOLE",
+  "TERRA", "PORTAL", "SHUTTLE", "CLASSIC",
 ]));
-const WRAPPER_SUFFIX_RE = /^(?:V?\d{1,3}|W|E|ET|SO|PO|BS|AV|WH|POS|AXL|BRIDGED|WRAPPED|WORMHOLE)$/;
+const WRAPPER_SUFFIX_RE = /^(?:V?\d{1,3}|W|E|ET|SO|PO|BS|AV|WH|POS|AXL|BRIDGED|WRAPPED|WORMHOLE|TERRA|PORTAL|SHUTTLE|CLASSIC)$/;
+const MAX_TAG_LENGTH = 8; // "WORMHOLE"
+
+/** True when `s` is empty or splits completely into tags (`isTag`), e.g. "AXLW" = AXL + W, "WHV2" = WH + V2. */
+function isTagRun(s, isTag) {
+  const ok = [true];
+  for (let end = 1; end <= s.length; end++) {
+    ok[end] = false;
+    for (let start = Math.max(0, end - MAX_TAG_LENGTH); start < end && !ok[end]; start++) {
+      ok[end] = ok[start] && isTag(s.slice(start, end));
+    }
+  }
+  return ok[s.length];
+}
+const isPrefixTag = (t) => WRAPPER_PREFIXES.has(t);
+const isSuffixTag = (t) => WRAPPER_SUFFIX_RE.test(t);
 
 /**
  * Canonical ticker for matching: Unicode NFKC (full-width U+FF35 U+FF33 U+FF34 -> "UST"), format / zero-width
@@ -124,19 +141,20 @@ function partNamesForbiddenAsset(part) {
     for (let at = part.indexOf(base); at !== -1; at = part.indexOf(base, at + 1)) {
       const pre = part.slice(0, at);
       const suf = part.slice(at + base.length);
-      if ((pre === "" || WRAPPER_PREFIXES.has(pre)) && (suf === "" || WRAPPER_SUFFIX_RE.test(suf))) return true;
+      if (isTagRun(pre, isPrefixTag) && isTagRun(suf, isSuffixTag)) return true;
     }
   }
   return false;
 }
 
 /**
- * Defence in depth behind the address check of depeg_live_plans.mjs (a symbol is free text; the address is the
- * primary control). A symbol names a forbidden algorithmic asset when, after normalizeStableSymbol, the whole symbol
- * or any separator-delimited part of it is a forbidden base name, bare or inside one wrapper prefix / suffix:
- * "UST.e", "UST-WORMHOLE", "axl_UST", "USTC:1", "wUST", "aUST", "axlUSTC", "USTpo", "USTv2", "WAMPL", "sUSDN". A
- * symbol that is not plain ASCII after normalization is refused too (fail closed). The match is by ticker only, so it
- * also refuses unrelated tokens that reuse a forbidden ticker (Noble / SmarDex "USDN", Noon "USN").
+ * The THIRD layer, behind the mandatory token allowlist and the forbidden-address set of depeg_live_plans.mjs (a
+ * symbol is free text; addresses are the control). A symbol names a forbidden algorithmic asset when, after
+ * normalizeStableSymbol, the whole symbol or any separator-delimited part of it is a forbidden base name, bare or
+ * inside any run of wrapper prefixes / suffixes: "UST.e", "UST-WORMHOLE", "axl_UST", "USTC:1", "wUST", "aUST",
+ * "axlUSTC", "USTpo", "USTv2", "WAMPL", "sUSDN", "wsUST", "axlwUST", "USTv2po", "wUSTwhv2", "TERRAUST", "USTclassic".
+ * A symbol that is not plain ASCII after normalization is refused too (fail closed). The match is by ticker only, so
+ * it also refuses unrelated tokens that reuse a forbidden ticker (Noble / SmarDex "USDN", Noon "USN").
  */
 export function isForbiddenAlgoSymbol(symbol) {
   const sym = normalizeStableSymbol(symbol);
@@ -147,8 +165,9 @@ export function isForbiddenAlgoSymbol(symbol) {
 }
 
 /**
- * Forbidden token ADDRESSES per chain (canonical lower case): the primary control, enforced on every bound route by
- * buildDepegLivePlans whatever the pools file calls the token. Every entry was read from a published source:
+ * Forbidden token ADDRESSES per chain (canonical lower case): the second layer behind the mandatory token allowlist,
+ * enforced on every bound route by buildDepegLivePlans whatever the pools file calls the token (and on the allowlist
+ * itself: a forbidden address cannot be allowlisted). Every entry was read from a published source:
  *   [W] Wormhole token list  github.com/wormhole-foundation/wormhole-token-list  content/by_source.csv ("UST (Portal)",
  *       "AnchorUST (Portal)")
  *   [T] Terra asset list     github.com/terra-money/assets  shuttle/eth.json, shuttle/bsc.json ("uusd"; AnchorUST is
@@ -156,7 +175,8 @@ export function isForbiddenAlgoSymbol(symbol) {
  *   [X] Axelar asset config  axelar-mainnet.s3.us-east-2.amazonaws.com/mainnet-asset-config.json ("uusd")
  *   [A] Ampleforth           github.com/ampleforth/ampleforth-contracts README (ERC-20 Token, WAMPL)
  *   [G] CoinGecko token list tokens.coingecko.com/{ethereum,polygon-pos}/all.json (2026-12-05 snapshot)
- * A blocklist is never complete: STABLE_DEPEG_TOKEN_ALLOWLIST_JSON (depeg_live_plans.mjs) is the stronger rule.
+ * A blocklist is never complete (Base, HyperEVM, X Layer and Plasma have no entries at all), which is why
+ * STABLE_DEPEG_TOKEN_ALLOWLIST_JSON (depeg_live_plans.mjs) is required to arm.
  */
 export const FORBIDDEN_TOKEN_ADDRESSES_BY_CHAIN = Object.freeze({
   1: Object.freeze(new Set([

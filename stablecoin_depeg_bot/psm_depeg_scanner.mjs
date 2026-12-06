@@ -1525,7 +1525,7 @@ export async function fetchCurvePoolOnChain(rpc, poolCfg) {
   // A failed offpeg_fee_multiplier() read is not 0 (that understates the off-peg fee of an NG pool): a pre-NG pool
   // without the method must say so in config (offpegFeeMultiplier: 0).
   if (!res[2].ok && (poolCfg.offpegFeeMultiplier === undefined || poolCfg.offpegFeeMultiplier === null)) {
-    throw new SafetyError("RPC_POOL_READ_FAILED", `Curve offpeg_fee_multiplier() unreadable for ${addr} and offpegFeeMultiplier is not configured (fail closed)`);
+    throw new SafetyError("RPC_POOL_READ_FAILED", `Curve offpeg_fee_multiplier() unreadable for ${addr} and offpegFeeMultiplier is not configured (fail closed; a pre-NG pool without the method sets offpegFeeMultiplier: 0)`);
   }
   const cfgOffpeg = poolCfg.offpegFeeMultiplier;
   const offpegFeeMultiplier = res[2].ok
@@ -1586,7 +1586,12 @@ export async function fetchClmmPoolOnChain(rpc, poolCfg) {
   if (!res[2].ok && (poolCfg.feePips === undefined || poolCfg.feePips === null)) {
     throw new SafetyError("RPC_POOL_READ_FAILED", `CLMM fee() unreadable for ${addr} and feePips is not configured (fail closed)`);
   }
-  const feePips = res[2].ok ? res[2].value[0] : BigInt(poolCfg.feePips);
+  // The configured stand-in is parsed strictly: BigInt("") and BigInt("   ") are 0n (a free swap), and -100 is a
+  // negative fee. An empty, whitespace, non-integer, negative or >= 100 % feePips refuses the pool (INVALID_INPUT).
+  const cfgFee = poolCfg.feePips;
+  const feePips = res[2].ok
+    ? res[2].value[0]
+    : reqBig("clmm.feePips", typeof cfgFee === "number" ? BigInt(reqInt("clmm.feePips", cfgFee)) : toBigField("clmm.feePips", cfgFee), { min: 0n, max: CLMM_FEE_DENOMINATOR - 1n });
   // Wave 58: never assume 6/6 decimals (USDS / DAI / GHO / USDe are 18-decimal stables). Use explicit config or
   // read token0()/token1().decimals() on chain; unreadable decimals fail closed.
   let dec0 = poolCfg.decimals0 ?? null;

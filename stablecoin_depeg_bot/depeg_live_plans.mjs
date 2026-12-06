@@ -7,6 +7,12 @@
  * per-route `flashUsdMicroToRaw` scale). Only plans the gate ACCEPTED (never a hard knife-catch on a broken peg) reach
  * the signer: the atomic-route gate for FLASH_STEPS / BATCH_STEPS routes, the redemption / par-arb gate otherwise; the
  * executor enforces minProfit > 0 atomically.
+ *
+ * Token rule (W69 review round 2): a route binds only when EVERY token it touches is on the operator's allowlist for
+ * its chain (STABLE_DEPEG_TOKEN_ALLOWLIST_JSON, required to arm). That question has a complete answer because a live
+ * route may only use the step kinds of DEPEG_STEP_TOKEN_OPERANDS, whose every token operand is named and checked, and
+ * a missing or zero token operand refuses the route instead of being skipped. The forbidden-address set and the symbol
+ * matcher of redemption_par_arb_gate.mjs stay as the second and third layers.
  */
 
 import { bindV3Route, buildStepsFromTemplate, parseRouteTable, usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
@@ -51,10 +57,11 @@ export function loadDepegRoutes(env) {
 const resolveNativeUsd = (nativeUsdMicro, chainId) => (typeof nativeUsdMicro === "function" ? nativeUsdMicro(chainId) : nativeUsdMicro);
 
 /**
- * Optional operator allowlist STABLE_DEPEG_TOKEN_ALLOWLIST_JSON = {"<chainId>": ["0x...", ...]}: the redeemable stables
- * (and any wrapped native / vault share a route passes through) this bot may touch on each chain. Unset -> null (only
- * the forbidden-address set applies). Set -> Map(chainId -> Set(lower-case address)); a chain it does not name allows
- * nothing. Malformed JSON, a bad chain id / address, or a forbidden token on the list refuses the armed start.
+ * Operator token allowlist STABLE_DEPEG_TOKEN_ALLOWLIST_JSON = {"<chainId>": ["0x...", ...]}: the redeemable stables
+ * (and any wrapped native / vault share a route passes through) this bot may touch on each chain. It is REQUIRED to
+ * arm: openDepegLive refuses an armed chain with no entry (BAD_CONFIG) and no route binds without one. Unset -> null.
+ * Set -> Map(chainId -> Set(lower-case address)); a chain it does not name allows nothing. Malformed JSON, a bad chain
+ * id / address, or a forbidden token on the list refuses the armed start.
  */
 export function loadDepegTokenAllowlist(env) {
   const raw = String(env?.STABLE_DEPEG_TOKEN_ALLOWLIST_JSON ?? "").trim();
@@ -84,51 +91,114 @@ export function loadDepegTokenAllowlist(env) {
   return out;
 }
 
+/** True when `tokenAllowlist` (loadDepegTokenAllowlist) names at least one token on `chainId`. */
+export function hasDepegTokenAllowlistFor(tokenAllowlist, chainId) {
+  const set = tokenAllowlist instanceof Map ? tokenAllowlist.get(chainId) : null;
+  return set instanceof Set && set.size > 0;
+}
+
 /**
- * Every token address a route touches on chain, canonical lower case: the profit token, the flash loan token, and the
- * tokenIn / tokenOut of every BUILT step (so erc4626 `vault` / `asset` and PSM `gem` / `inToken` / `outToken` count,
- * exactly as the executor approves and measures them). The zero address ("no token") is skipped.
+ * The ONLY step kinds a live depeg route may use, each with EVERY token operand of its template as [in, out] (the
+ * executor approves `in` to the step target and measures the balance change of `out`). These are the kinds whose
+ * tokens the builder can name completely. Everything else in STEP_BUILDERS is refused (STEP_KIND_NOT_ALLOWED):
+ *   - `raw` carries pre-encoded calldata (a UniV3 exactInput path, an aggregator call) whose tokens cannot be read;
+ *   - `v4Swap` / `v4Take` / `v4Sync` / `v4Settle` name their tokens as `currency*` inside calldata and only work inside
+ *     a PoolManager unlock (path UNIV4_UNLOCK), which is not a depeg path.
+ * Adding a kind here means listing all of its token operands.
+ */
+export const DEPEG_STEP_TOKEN_OPERANDS = Object.freeze({
+  uniV3ExactInputSingle: Object.freeze(["tokenIn", "tokenOut"]),
+  curveExchange: Object.freeze(["tokenIn", "tokenOut"]),
+  psmSellGem: Object.freeze(["gem", "outToken"]),
+  psmBuyGem: Object.freeze(["inToken", "gem"]),
+  fluidSwapIn: Object.freeze(["tokenIn", "tokenOut"]),
+  erc4626Deposit: Object.freeze(["asset", "vault"]),
+  erc4626Redeem: Object.freeze(["vault", "asset"]),
+});
+export const DEPEG_ALLOWED_STEP_KINDS = Object.freeze(Object.keys(DEPEG_STEP_TOKEN_OPERANDS));
+
+/**
+ * A route's chain id, strictly: a positive safe integer, or its canonical decimal string ("1", "8453"). `true`, "0x1",
+ * " 1 ", 1n, 1.5 and [1] all coerce to a number through Number() and are refused here (ROUTE_INVALID).
+ */
+export function depegRouteChainId(route) {
+  const v = route?.chainId;
+  const n = typeof v === "number" ? v : typeof v === "string" && /^[1-9]\d{0,15}$/.test(v) ? Number(v) : NaN;
+  if (!Number.isSafeInteger(n) || n <= 0) throw new LiveSignerError("ROUTE_INVALID", "route.chainId must be a positive integer or its decimal string");
+  return n;
+}
+
+/**
+ * Every token address a route touches on chain, canonical lower case: the profit token, the flash loan token, and
+ * every token operand of every step TEMPLATE (DEPEG_STEP_TOKEN_OPERANDS). Nothing is skipped: a token operand that is
+ * missing, the zero address (what the encoder substitutes for a missing one) or not an address refuses the route
+ * (ROUTE_TOKEN_MISSING / ROUTE_INVALID), and a step kind outside the list refuses it (STEP_KIND_NOT_ALLOWED). The
+ * built steps are then compared with the template operands, so the encoder cannot approve or measure a token this
+ * function did not return.
  */
 export function depegRouteTokenAddresses(route, { executor } = {}) {
   const out = new Set();
   const add = (v, what) => {
+    if (v === undefined || v === null || v === "") throw new LiveSignerError("ROUTE_TOKEN_MISSING", `${what} is missing`);
     const a = typeof v === "string" ? v.toLowerCase() : "";
     if (!TOKEN_ADDRESS_RE.test(a)) throw new LiveSignerError("ROUTE_INVALID", `${what} is not an address`);
-    if (a !== ZERO_ADDRESS) out.add(a);
+    if (a === ZERO_ADDRESS) throw new LiveSignerError("ROUTE_TOKEN_MISSING", `${what} is the zero address`);
+    out.add(a);
+    return a;
   };
-  add(route?.profitToken, "profitToken");
-  if (route?.path === "FLASH_STEPS") add(route.flash?.loanToken, "flash.loanToken");
-  buildStepsFromTemplate(route?.steps, { executor }).forEach((s, i) => {
-    add(s.tokenIn, `step ${i} tokenIn`);
-    add(s.tokenOut, `step ${i} tokenOut`);
+  const path = String(route?.path ?? "");
+  if (!DEPEG_LIVE_PATHS.has(path)) throw new LiveSignerError("ROUTE_INVALID", "depeg routes use BATCH_STEPS or FLASH_STEPS");
+  add(route.profitToken, "profitToken");
+  if (path === "FLASH_STEPS") add(route.flash?.loanToken, "flash.loanToken");
+  const templates = route.steps;
+  if (!Array.isArray(templates) || templates.length === 0) throw new LiveSignerError("ROUTE_INVALID", "route template needs steps");
+  const declared = templates.map((tpl, i) => {
+    const kind = typeof tpl?.kind === "string" ? tpl.kind : "";
+    if (!Object.hasOwn(DEPEG_STEP_TOKEN_OPERANDS, kind)) {
+      throw new LiveSignerError("STEP_KIND_NOT_ALLOWED", `step ${i}: kind ${JSON.stringify(kind.slice(0, 32))} is not allowed in a live depeg route (allowed: ${DEPEG_ALLOWED_STEP_KINDS.join(", ")})`);
+    }
+    return DEPEG_STEP_TOKEN_OPERANDS[kind].map((field) => add(Object.hasOwn(tpl, field) ? tpl[field] : undefined, `step ${i} (${kind}) ${field}`));
+  });
+  buildStepsFromTemplate(templates, { executor }).forEach((s, i) => {
+    if (s.tokenIn !== declared[i][0] || s.tokenOut !== declared[i][1]) {
+      throw new LiveSignerError("ROUTE_INVALID", `step ${i} (${templates[i].kind}): built tokens differ from the declared token operands`);
+    }
   });
   return out;
 }
 
 /**
- * P1-1, the primary control against an algorithmic stable entering under another name: refuse a route that touches a
- * forbidden token ADDRESS on its chain (FORBIDDEN_TOKEN_ADDRESSES_BY_CHAIN), or, when the operator configured
- * STABLE_DEPEG_TOKEN_ALLOWLIST_JSON, any token that is not on that chain's allowlist. Symbols are never consulted.
+ * The control against an algorithmic stable entering a live route, as a positive rule: EVERY token of the route
+ * (depegRouteTokenAddresses: complete, or the route is refused) must be on the operator's allowlist for the route's
+ * chain. Order: (1) no token is a forbidden ADDRESS on its chain (FORBIDDEN_TOKEN_ADDRESSES_BY_CHAIN); (2) an allowlist
+ * exists (TOKEN_ALLOWLIST_REQUIRED when STABLE_DEPEG_TOKEN_ALLOWLIST_JSON is not configured); (3) every token is on it
+ * (a chain it does not name, or a malformed allowlist object, allows nothing). Symbols are never consulted.
  */
 export function assertDepegRouteTokens(route, { executor, tokenAllowlist = null } = {}) {
-  const chainId = Number(route?.chainId);
-  if (!Number.isSafeInteger(chainId) || chainId <= 0) throw new LiveSignerError("ROUTE_INVALID", "route.chainId must be a positive integer");
-  const allowed = tokenAllowlist === null || tokenAllowlist === undefined ? null : tokenAllowlist instanceof Map ? tokenAllowlist.get(chainId) ?? new Set() : new Set();
-  for (const token of depegRouteTokenAddresses(route, { executor })) {
+  const chainId = depegRouteChainId(route);
+  const tokens = depegRouteTokenAddresses(route, { executor });
+  for (const token of tokens) {
     if (isForbiddenTokenAddress(chainId, token)) throw new LiveSignerError("FORBIDDEN_TOKEN_ADDRESS", `${token} is a forbidden algorithmic stable on chain ${chainId}`);
-    if (allowed !== null && !allowed.has(token)) throw new LiveSignerError("TOKEN_NOT_ALLOWLISTED", `${token} is not on the chain ${chainId} token allowlist`);
+  }
+  if (tokenAllowlist === null || tokenAllowlist === undefined) {
+    throw new LiveSignerError("TOKEN_ALLOWLIST_REQUIRED", `no token allowlist: set STABLE_DEPEG_TOKEN_ALLOWLIST_JSON for chain ${chainId}`);
+  }
+  const allowed = tokenAllowlist instanceof Map ? tokenAllowlist.get(chainId) : null;
+  for (const token of tokens) {
+    if (!(allowed instanceof Set) || !allowed.has(token)) throw new LiveSignerError("TOKEN_NOT_ALLOWLISTED", `${token} is not on the chain ${chainId} token allowlist`);
   }
 }
 
 /**
- * P2-2: the route is atomic AND binds for real: its chain has an armed V3 executor, a FROM_PLAN flash has a positive
- * `flashUsdMicroToRaw` scale, and bindV3Route encodes it (sentinel flash amount 1). A broken route stays on the full
- * solvency gate instead of being reported as accepted and then skipped at bind time.
+ * P2-2: the route is atomic AND binds for real: its chain has an armed V3 executor, every token it touches is on the
+ * allowlist (assertDepegRouteTokens), a FROM_PLAN flash has a positive `flashUsdMicroToRaw` scale, and bindV3Route
+ * encodes it (sentinel flash amount 1). A broken route stays on the full solvency gate instead of being reported as
+ * accepted and then skipped at bind time.
  */
 export function isBindableAtomicDepegRoute(route, { executorByChain, nativeUsdMicro = null, tokenAllowlist = null } = {}) {
   if (!isAtomicDepegRoute(route)) return false;
   try {
-    const chainId = Number(route.chainId);
+    const chainId = depegRouteChainId(route);
     const executor = executorByChain?.get(chainId);
     if (!executor) return false;
     assertDepegRouteTokens(route, { executor, tokenAllowlist });
@@ -147,8 +217,9 @@ export function isBindableAtomicDepegRoute(route, { executorByChain, nativeUsdMi
 /**
  * V3 plans for this cycle's actionable plans. `acceptedIds`: opportunityIds the redemption / par-arb gate accepted;
  * `nativeUsdMicro`: USD micro per native unit (BigInt or `(chainId) => BigInt | null`) for live profit-to-wei valuation.
- * `tokenAllowlist`: loadDepegTokenAllowlist(env) (null = not configured). Every route is checked by token ADDRESS
- * (assertDepegRouteTokens) before it binds: a forbidden or non-allowlisted token skips the plan.
+ * `tokenAllowlist`: loadDepegTokenAllowlist(env), REQUIRED (null binds nothing: TOKEN_ALLOWLIST_REQUIRED). Every route
+ * is checked by token ADDRESS (assertDepegRouteTokens) before it binds: a step kind outside DEPEG_ALLOWED_STEP_KINDS,
+ * a missing / zero token operand, a forbidden token or a non-allowlisted token skips the plan.
  */
 export function buildDepegLivePlans({ plans: scanPlans = [], acceptedIds = new Set(), routes = new Map(), executorByChain, nativeUsdMicro = null, tokenAllowlist = null }) {
   const plans = [];
@@ -167,7 +238,7 @@ export function buildDepegLivePlans({ plans: scanPlans = [], acceptedIds = new S
     }
     try {
       if (!DEPEG_LIVE_PATHS.has(String(route.path))) throw new LiveSignerError("ROUTE_INVALID", "depeg routes use BATCH_STEPS or FLASH_STEPS");
-      const routeChainId = Number(route.chainId);
+      const routeChainId = depegRouteChainId(route);
       const executor = executorByChain.get(routeChainId);
       if (!executor) throw new LiveSignerError("ROUTE_INVALID", `no V3 executor on chain ${route.chainId}`);
       assertDepegRouteTokens(route, { executor, tokenAllowlist });

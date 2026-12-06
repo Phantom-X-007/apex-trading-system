@@ -369,15 +369,17 @@ describe("P1-4: the L2 pager event keeps type BREAKER_L2_ALERT", () => {
 
 describe("P2-2: only routes that bind on an armed executor count as atomic", () => {
   const executorByChain = new Map([[1, EXECUTOR]]);
+  // W69 review round 2: no route binds without a token allowlist naming every token it touches
+  const tokenAllowlist = new Map([[1, new Set([A(0x41), A(0x42)])]]);
   const flashRoute = (over = {}) => psmRoute({ path: "FLASH_STEPS", flash: { kind: "MORPHO", provider: A(0x50), loanToken: A(0x41), amount: "FROM_PLAN" }, flashUsdMicroToRaw: "1", ...over });
   it("isBindableAtomicDepegRoute: armed chain + encodable route only", () => {
-    assert.equal(isBindableAtomicDepegRoute(psmRoute(), { executorByChain }), true);
-    assert.equal(isBindableAtomicDepegRoute(flashRoute(), { executorByChain }), true);
-    assert.equal(isBindableAtomicDepegRoute(psmRoute({ chainId: 8453 }), { executorByChain }), false, "no V3 executor on that chain");
-    assert.equal(isBindableAtomicDepegRoute(flashRoute({ flashUsdMicroToRaw: undefined }), { executorByChain }), false, "FROM_PLAN without a scale");
-    assert.equal(isBindableAtomicDepegRoute(psmRoute({ minProfit: "0" }), { executorByChain }), false, "ZeroMinProfit");
-    assert.equal(isBindableAtomicDepegRoute(psmRoute({ profitToken: "0xnot-an-address" }), { executorByChain }), false);
-    assert.equal(isBindableAtomicDepegRoute(psmRoute({ path: "MORPHO_PRELIQ" }), { executorByChain }), false);
+    assert.equal(isBindableAtomicDepegRoute(psmRoute(), { executorByChain, tokenAllowlist }), true);
+    assert.equal(isBindableAtomicDepegRoute(flashRoute(), { executorByChain, tokenAllowlist }), true);
+    assert.equal(isBindableAtomicDepegRoute(psmRoute({ chainId: 8453 }), { executorByChain, tokenAllowlist }), false, "no V3 executor on that chain");
+    assert.equal(isBindableAtomicDepegRoute(flashRoute({ flashUsdMicroToRaw: undefined }), { executorByChain, tokenAllowlist }), false, "FROM_PLAN without a scale");
+    assert.equal(isBindableAtomicDepegRoute(psmRoute({ minProfit: "0" }), { executorByChain, tokenAllowlist }), false, "ZeroMinProfit");
+    assert.equal(isBindableAtomicDepegRoute(psmRoute({ profitToken: "0xnot-an-address" }), { executorByChain, tokenAllowlist }), false);
+    assert.equal(isBindableAtomicDepegRoute(psmRoute({ path: "MORPHO_PRELIQ" }), { executorByChain, tokenAllowlist }), false);
   });
   it("openDepegLive: an unbindable route stays on the solvency gate", async () => {
     const dir = tempDir();
@@ -385,7 +387,7 @@ describe("P2-2: only routes that bind on an armed executor count as atomic", () 
     try {
       const keyFile = writeKeyFile(dir);
       const routes = { "good-psm": psmRoute(), "zero-profit": psmRoute({ minProfit: "0" }), "other-chain": psmRoute({ chainId: 8453 }) };
-      const env = { ...armedEnv("STABLE_DEPEG", { keyFile, executor: EXECUTOR }), STABLE_DEPEG_NATIVE_USD: "3000", STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify(routes) };
+      const env = { ...armedEnv("STABLE_DEPEG", { keyFile, executor: EXECUTOR }), STABLE_DEPEG_NATIVE_USD: "3000", STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: JSON.stringify({ 1: [A(0x41), A(0x42)] }), STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify(routes) };
       const cfg = buildConfig({ ...env, STABLE_DEPEG_LIVE_ARMED: "0" }, { stateDir: dir });
       const live = await openDepegLive({
         env, cfg, armedConfig: S.resolveLiveArming(env, depegLiveSpec(env)).config, breaker: createCircuitBreaker({ stateDir: dir, now: () => NOW }),

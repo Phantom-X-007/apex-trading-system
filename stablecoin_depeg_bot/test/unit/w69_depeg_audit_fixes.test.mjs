@@ -74,7 +74,11 @@ async function runLiveNoSizing({ chainId = 8453, actual, l1Fee, extra = {}, esti
       ...armedEnv("STABLE_DEPEG", {
         keyFile, chainId, executor: EXECUTOR,
         // every armed chain needs a native USD price: the USD net-profit floor is converted with it (review P1-2)
-        extra: { [`STABLE_DEPEG_SUBMIT_MODE_${chainId}`]: "sequencer", [`STABLE_DEPEG_SEQUENCER_URLS_${chainId}`]: SEQUENCER_URL, ...(nativeUsd === null ? {} : { STABLE_DEPEG_NATIVE_USD: nativeUsd }), ...extra },
+        // and a token allowlist naming every token of its routes (review round 2)
+        extra: {
+          [`STABLE_DEPEG_SUBMIT_MODE_${chainId}`]: "sequencer", [`STABLE_DEPEG_SEQUENCER_URLS_${chainId}`]: SEQUENCER_URL, ...(nativeUsd === null ? {} : { STABLE_DEPEG_NATIVE_USD: nativeUsd }),
+          STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: JSON.stringify({ [chainId]: [BASE_WETH, A(0x31)] }), ...extra,
+        },
       }),
       STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ "l2-x": flashRoute(chainId) }),
     };

@@ -65,7 +65,7 @@ import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const DEPEG_SOAK_METRICS = new SoakMetrics();
-import { buildDepegLivePlans, depegLiveSpec, isBindableAtomicDepegRoute, loadDepegRoutes, loadDepegTokenAllowlist } from "./depeg_live_plans.mjs";
+import { buildDepegLivePlans, depegLiveSpec, hasDepegTokenAllowlistFor, isBindableAtomicDepegRoute, loadDepegRoutes, loadDepegTokenAllowlist } from "./depeg_live_plans.mjs";
 import {
   SCHEMA as DEPEG_OPTIMIZER_SCHEMA,
   computeDepegGasAccounting,
@@ -1610,6 +1610,14 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
       throw new SafetyError("BAD_CONFIG", `chain ${c.chainId}: STABLE_DEPEG_MIN_NET_PROFIT_USD cannot be converted to wei; set STABLE_DEPEG_NATIVE_USD or STABLE_DEPEG_NATIVE_USD_${c.chainId}`);
     }
     if (typeof c.minNetProfitWei !== "bigint" || usdFloorWei > c.minNetProfitWei) c.minNetProfitWei = usdFloorWei;
+  }
+  // W69 review round 2: the token allowlist is mandatory to arm. The forbidden-address set has no entries at all for
+  // Base, HyperEVM, X Layer or Plasma, and a blocklist is never complete on any chain, so an armed chain without its
+  // own non-empty allowlist entry refuses the start (before any key is read) instead of trading on symbols alone.
+  for (const c of armedConfig.chains.values()) {
+    if (!hasDepegTokenAllowlistFor(tokenAllowlist, c.chainId)) {
+      throw new SafetyError("BAD_CONFIG", `chain ${c.chainId}: STABLE_DEPEG_TOKEN_ALLOWLIST_JSON has no token allowlist for this chain; it is required to arm`);
+    }
   }
   const bridge = signerBreakerBridge({ breaker, armedConfig, nativeUsdFor });
   const eventsFile = path.join(cfg.stateDir, "events.jsonl");
