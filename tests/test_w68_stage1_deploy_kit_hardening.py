@@ -8,7 +8,9 @@
 3. An armed bot could never start. Its own status file is the only producer of its gas reading, and the supervisor wrote its HALT
    for "no fresh reading" before the first spawn, and again whenever the owner deleted that HALT. `tunables.gasTelemetryGraceMs`
    (default 0 = the strict behaviour, unchanged) is the owner's opt-in first-reading grace; an invalid reading or a balance under
-   the floor is never graced.
+   the floor is never graced. Review of 46690103 (PR #740): the grace is ONE deadline per no-reading episode (a crash loop used to
+   re-arm it at every spawn), a corrupt status file or an unstamped balance under the floor is not "no reading", and
+   GAS_TELEMETRY_GRACE is logged at a real spawn only. The full set is in deploy/test/fleet_supervisor.test.mjs.
 4. BOT_OUTPUT_TAIL carried the last three lines of a dead bot's output. For a Node crash those are `url: ...`, `}` and the version
    banner: the cause (a missing module, on a host that has only part of the checkout) never reached the operator.
 Everything here is offline: fake bots, a temp state root, loopback sockets only. Nothing is armed outside those temp fleets.
@@ -121,13 +123,15 @@ const armedEnv = () => {
   for (const [k, v] of Object.entries(process.env)) if (!/ARMED$/i.test(k) && !k.startsWith("APEX_FLEET_")) env[k] = v;
   return { ...env, APEX_FLEET_LIVE_ARMED: "1", KEEPER_LIVE_ARMED: "1" };
 };
-function make({ fields = {}, graceMs = null, seed = null, clock = Date.now }) {
+function make({ fields = {}, graceMs = null, seed = null, seedText = null, halt = false, script = null, clock = Date.now }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-w68-gas-"));
   const stateDir = path.join(dir, "state", "paper", "keepers_evm");
   fs.mkdirSync(stateDir, { recursive: true });
-  if (seed) fs.writeFileSync(path.join(stateDir, "keeper_status.json"), JSON.stringify(seed));
-  const spec = { id: "keepers_evm", label: "k", gasAsset: "ETH", command: process.execPath, args: ["-e", botScript(fields)],
-    onceArgs: ["-e", botScript(fields)], statusFile: "keeper_status.json", liveArmedKey: "KEEPER_LIVE_ARMED" };
+  if (seed || seedText !== null) fs.writeFileSync(path.join(stateDir, "keeper_status.json"), seedText ?? JSON.stringify(seed));
+  if (halt) fs.writeFileSync(path.join(stateDir, "HALT"), "manual owner halt");
+  const code = script ?? botScript(fields);
+  const spec = { id: "keepers_evm", label: "k", gasAsset: "ETH", command: process.execPath, args: ["-e", code],
+    onceArgs: ["-e", code], statusFile: "keeper_status.json", liveArmedKey: "KEEPER_LIVE_ARMED" };
   const cfg = fleet.resolveConfig({ root: dir, fleet: [spec], tunables: graceMs === null ? FAST : { ...FAST, gasTelemetryGraceMs: graceMs },
     bots: { keepers_evm: { allowLive: true } } });
   const events = [];
@@ -183,6 +187,13 @@ out.grace_never_reports = await run({ fields: {}, graceMs: 300 }, halted, 300);
 out.grace_garbage_reading = await run({ fields: { gas_balance_base_units: "abc" }, graceMs: 20000, seed: { gas_balance_base_units: "abc" } }, halted, 200);
 out.grace_under_floor = await run({ fields: { gas_balance_base_units: "100" }, graceMs: 20000,
   seed: { gas_balance_base_units: "100", gasObservedAtMs: Date.now() - 1000 } }, halted, 200);
+// review of 46690103: one deadline per episode, "no reading" is absent or stale only, the event marks a real spawn
+out.grace_crash_loop = await run({ graceMs: 300, script: "setTimeout(() => process.exit(1), 120);" }, halted, 900);
+out.grace_zero_unstamped = await run({ graceMs: 20000, seed: { gas_balance_base_units: "0" } }, halted, 200);
+out.grace_corrupt_status = await run({ graceMs: 20000, seedText: '{"gas_balance_base_units":' }, halted, 200);
+out.grace_halt_in_place = await run({ graceMs: 20000, halt: true }, halted, 200);
+out.strict_zero_unstamped = await run({ seed: { gas_balance_base_units: "0" } }, halted, 200);
+out.strict_corrupt_status = await run({ seedText: '{"gas_balance_base_units":' }, halted, 200);
 // 4. a bot that dies on a missing import: the event log must carry the cause, not only the last three lines
 {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-w68-tail-"));
@@ -254,6 +265,18 @@ def test_the_grace_ends_closed_and_never_covers_an_invalid_reading_or_a_low_bala
     assert (low["gas"], low["starts"], low["state"]) == ("GAS_FLOOR_BREACHED", 0, "BOT_HALTED"), low
     assert garbage["halt"] == low["halt"] == "APEX_FLEET_GAS_FLOOR_HALT" and garbage["grace_events"] == low["grace_events"] == 0
     assert gas["range"] == {"-1": "ConfigError", "600001": "ConfigError", "1.5": "ConfigError", "60000": "ConfigError"}
+
+
+def test_the_grace_is_one_deadline_and_covers_only_an_absent_or_stale_reading(gas: dict) -> None:
+    loop = gas["grace_crash_loop"]                                                 # dies every 120 ms, never reports: 300 ms of grace in all
+    assert loop["state"] == "BOT_HALTED" and loop["halt"] == "APEX_FLEET_GAS_FLOOR_HALT" and 2 <= loop["starts"] <= 4, loop
+    assert loop["gas"] == "MISSING_TELEMETRY_FAIL_CLOSED" and loop["grace_events"] == 1, loop
+    halted = {"state": "BOT_HALTED", "armed": "1", "starts": 0, "halt": "APEX_FLEET_GAS_FLOOR_HALT", "grace_events": 0}
+    assert gas["grace_zero_unstamped"] == {**halted, "gas": "GAS_FLOOR_BREACHED"}, gas["grace_zero_unstamped"]
+    assert gas["grace_corrupt_status"] == {**halted, "gas": "INVALID_TELEMETRY_FAIL_CLOSED"}, gas["grace_corrupt_status"]
+    assert gas["grace_halt_in_place"] == {**halted, "gas": "MISSING_TELEMETRY_FAIL_CLOSED", "halt": "manual"}, gas["grace_halt_in_place"]
+    for case in ("strict_zero_unstamped", "strict_corrupt_status"):                # the default classifies both as before
+        assert gas[case] == {**halted, "gas": "MISSING_TELEMETRY_FAIL_CLOSED"}, (case, gas[case])
 
 
 def test_a_crashed_bots_output_tail_event_names_the_cause(gas: dict) -> None:

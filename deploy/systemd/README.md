@@ -45,8 +45,30 @@ To let an armed bot start, the owner sets a grace period in the `--config` file 
 ```
 
 - `0` is the default and keeps the strict behaviour. The maximum is `600000`.
-- The grace covers only a missing or stale reading. A malformed value or a balance under the floor halts the bot at once, grace or not.
-- A bot that publishes no reading within the grace after a start is halted and stopped. It is not restarted until the owner deletes its `HALT`.
-- Until the first reading arrives the status file and `/health` report the gas floor as breached, and the journal carries one `GAS_TELEMETRY_GRACE` event per start.
+- The grace covers only a reading that is absent or stale: no status file, a status file with no gas reading in it, or a timestamped reading over 180 s old.
+- These halt the bot at once, grace or not: a malformed value, a status file that exists but is not valid JSON, and a reported balance under the floor, with or without a timestamp.
+- A status file is called invalid only after three reads 4 ms apart all fail to parse, so a read that races the bot's own write does not halt a healthy bot. A file the supervisor cannot open at all counts as no reading.
+
+The grace is one deadline per episode. An episode begins at the first start of an armed bot that has no valid reading, and ends when a valid reading arrives.
+
+- A crash restart, a deadman restart or a restart of the supervisor does not begin a new episode. The deadline is kept on the monotonic clock and stored in `fleet_gas_grace/<bot>` under the fleet state root (`state/paper` by default), so setting the system clock back does not extend it. After a reboot an open episode counts as expired.
+- When the deadline passes with no valid reading, the supervisor writes the bot's `HALT` and stops it. The bot stays halted.
+- Only the owner begins a new episode: by deleting that `HALT` (with the supervisor running or stopped), by deleting `GLOBAL_HALT`, or by releasing a quarantine.
+- A bot restarted while its previous reading is still fresh has the same single deadline, counted from its own start, to publish a reading of its own.
+- A bot that has published a reading since its start and then loses it gets no grace. It is halted at once and stays halted until the owner deletes its `HALT`.
+
+Worst case, with `G` the grace: an armed bot runs for at most `G` plus one tick (`tickMs`, 500 ms by default) without a valid gas reading, counted from the start that began the episode and across every restart in it. Then its `HALT` is written and the stop begins. The process is gone within `gracefulStopMs` (10 s by default) after that. A bot that drains inventory on a halt gets `ENTRIES_OFF` at the same moment and exits within its drain deadline.
+
+The journal shows what happened:
+
+| Event | Meaning |
+|---|---|
+| `GAS_TELEMETRY_GRACE` | An armed bot is running with no valid gas reading. Logged once per episode with `remaining_ms`, when the bot is actually started (or, for a bot restarted on its previous reading, when that reading is gone). A supervisor that restarts inside the episode logs it once more with `resumed`. |
+| `GAS_FLOOR_RECOVERED` | The first valid reading arrived. The episode is over. |
+| `GAS_TELEMETRY_GRACE_EXPIRED` | The deadline passed with no reading. The bot is halted. |
+| `GAS_TELEMETRY_GRACE_RESET` | The owner cleared the halt. The next start begins a new episode. |
+| `GAS_GRACE_WRITE_FAILED` | The deadline could not be stored. The bot gets no grace and is halted. |
+
+Until the first reading arrives the status file and `/health` report the gas floor as breached.
 
 The config file must be readable by the fleet account. `/etc/apex` at mode `0700` hides it from `apex-mev`, and the supervisor then exits 2.
