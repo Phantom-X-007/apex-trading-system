@@ -53,6 +53,11 @@ import {
   createSnapshotRefresher, createFastBroadcastProvider, createNonceCache, createTxJournal, subscribeNewHeads, receiptAny,
 } from "./v3_fast_rpc.mjs";
 import { createLocalSizer, loadNapiSizer, verificationSizes, mapBounded, aaveFullCloseCover, debtUpperFromCover } from "./v3_local_sizer.mjs";
+import { LIVE_ORDER_CAPABLE as ORACLE_PUSH_LIVE_ORDER_CAPABLE, buildOraclePushPlan } from "./v3_oracle_push_liquidator.mjs";
+import { LIVE_ORDER_CAPABLE as SPLIT_LIVE_ORDER_CAPABLE, splitSwap } from "./v3_split_swap_router.mjs";
+import {
+  LIVE_ORDER_CAPABLE as CASCADE_LIVE_ORDER_CAPABLE, createCascadeScheduler, packCascade, planOracleTick, precomputeCascade,
+} from "./v3_cascade_scheduler.mjs";
 
 export const V3_STATE_DIR = path.join(ROOT, "state", "paper", "mev_bot_v3");
 export const GLOBAL_HALT_FILE = path.join(ROOT, "state", "paper", "mev_bot", "HALT");   // the v2.5 kill switch stops v3 too
@@ -770,12 +775,41 @@ export function fullCloseCalls(calls, target) {
  * and policy, and a v3 scan (scanOnce) whose arbitrage stage sizes locally and verifies in one batch; the HyperLend
  * and Morpho stages are the sealed ones (with the header gas context). Every send is the sealed maybeExecute.
  */
+/**
+ * Opt-in PLANNING hooks for the oracle-push liquidator, the split-swap router and the cascade scheduler. Off unless
+ * APEX_V3_OVERDRIVE_PLANNING=1; even then every hook only returns plans (no key, no signature, no broadcast), and
+ * `armed` is false while any of the three modules has LIVE_ORDER_CAPABLE = false. The keeper's own send path is untouched.
+ */
+export const V3_OVERDRIVE_LIVE_ORDER_CAPABLE = ORACLE_PUSH_LIVE_ORDER_CAPABLE && SPLIT_LIVE_ORDER_CAPABLE && CASCADE_LIVE_ORDER_CAPABLE;
+export function createOverdrivePlanning({ env = process.env, scheduler = null, schedulerOptions = {} } = {}) {
+  const enabled = env.APEX_V3_OVERDRIVE_PLANNING === "1";
+  const off = async () => null;
+  if (!enabled) {
+    return {
+      enabled: false, armed: false, scheduler: null,
+      planOraclePush: off, routeSplit: () => null, planOracleTick: () => null, precomputeCascade: () => [], packCascade: () => null,
+    };
+  }
+  const queue = scheduler ?? createCascadeScheduler(schedulerOptions);
+  return {
+    enabled: true,
+    armed: false,
+    scheduler: queue,
+    // the oracle-push plan's own `armed` stays false while LIVE_ORDER_CAPABLE is false; the env flag passed is neutral
+    planOraclePush: (options) => buildOraclePushPlan({ ...options, env: { ...env, ...options?.env, APEX_V3_ORACLE_PUSH_ARMED: "0" } }),
+    routeSplit: (request) => splitSwap(request),
+    planOracleTick: (update, options) => planOracleTick(queue, update, options),
+    precomputeCascade,
+    packCascade,
+  };
+}
+
 export function createFastKeeper({
   rpc, headTracker = createHeadTracker(), config: baseConfig, v3 = loadV3Config({}), artifact, signer = null, provider = null, mids = null,
   stateDir = V3_STATE_DIR, now = () => Date.now(), log = console.log, sizer = createLocalSizer(), extraHaltFiles = DEFAULT_EXTRA_HALT_FILES,
   journal = null, indexRpc = null, poolsList, extraOverrides = null, morphoMarkets, borrowerCachePath, morphoCachePath,
   watchImpl = fs.watch, timers = { setInterval, clearInterval, setTimeout, clearTimeout }, mirrorEnabled = true,
-  v25StatusFile = V25_STATUS_FILE, signerLockDir = null, operatorAddress = null, tokenTable = TOKENS,
+  v25StatusFile = V25_STATUS_FILE, signerLockDir = null, operatorAddress = null, tokenTable = TOKENS, overdriveEnv = {},
 }) {
   const scope = new AsyncLocalStorage();
   const config = scopedConfig(baseConfig, scope, v3.minProfitUsd);
@@ -1340,6 +1374,7 @@ export function createFastKeeper({
   return {
     init, scanOnce, scanArbV3, costRow, reconcileJournal, prefetchWoofi, startBackground, stopBackground,
     keeper, state: st, breaker, mirror, journal, headTracker, scanRpc, counted, v3state, gas, scanLiqV3, config,
+    overdrive: createOverdrivePlanning({ env: overdriveEnv }),     // planning hooks only; off unless the caller opts in
   };
 }
 
