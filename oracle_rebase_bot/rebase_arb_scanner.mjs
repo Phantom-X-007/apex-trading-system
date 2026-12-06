@@ -36,8 +36,12 @@ import {
   reqId,
   reqAddress,
   freshnessSkip,
-  callMany,
-  getHead,
+  CHAIN_IDS_BY_NAME,
+  assertUniqueOpportunityIds,
+  chainNameForId,
+  readAtLiveHead,
+  rowChainSkip,
+  scannerChainName,
   readJsonFile,
   splitList,
   errText,
@@ -58,7 +62,7 @@ const MAX_UINT160 = (1n << 160n) - 1n;
  */
 export function poolRateWadFromSqrtPriceX96(
   sqrtPriceX96,
-  { token0Decimals = 18, token1Decimals = 18, vaultIsToken0 = true } = {},
+  { token0Decimals = 18, token1Decimals = 18, vaultIsToken0 = true, roundUp = false } = {},
 ) {
   const sp = reqPos("sqrtPriceX96", sqrtPriceX96, MAX_UINT160);
   const dec0 = reqInt("token0Decimals", token0Decimals, { min: 0, max: 36 });
@@ -66,9 +70,8 @@ export function poolRateWadFromSqrtPriceX96(
   const scale0 = 10n ** BigInt(dec0);
   const scale1 = 10n ** BigInt(dec1);
   const sp2 = sp * sp;
-  const rateWad = vaultIsToken0
-    ? (sp2 * WAD * scale0) / (Q192 * scale1)
-    : (Q192 * WAD * scale1) / (sp2 * scale0);
+  const div = roundUp ? mulDivCeil : mulDivFloor;
+  const rateWad = vaultIsToken0 ? div(sp2 * WAD, scale0, Q192 * scale1) : div(Q192 * WAD, scale1, sp2 * scale0);
   if (rateWad <= 0n) throw new SafetyError("INVALID_INPUT", "decoded pool rate is zero");
   return rateWad;
 }
@@ -99,13 +102,13 @@ export function sqrtPriceX96FromRateWad(
 export function poolRateWadFromReserves(
   reserveVaultRaw,
   reserveAssetRaw,
-  { vaultDecimals = 18, assetDecimals = 18 } = {},
+  { vaultDecimals, assetDecimals, roundUp = false } = {},
 ) {
   const rv = reqPos("reserveVaultRaw", reserveVaultRaw);
   const ra = reqPos("reserveAssetRaw", reserveAssetRaw);
-  const vDec = reqInt("vaultDecimals", vaultDecimals, { min: 0, max: 36 });
+  const vDec = reqInt("vaultDecimals", vaultDecimals, { min: 0, max: 36 }); // required: decimals never default
   const aDec = reqInt("assetDecimals", assetDecimals, { min: 0, max: 36 });
-  const rateWad = (ra * WAD * 10n ** BigInt(vDec)) / (rv * 10n ** BigInt(aDec));
+  const rateWad = (roundUp ? mulDivCeil : mulDivFloor)(ra * WAD, 10n ** BigInt(vDec), rv * 10n ** BigInt(aDec));
   if (rateWad <= 0n) throw new SafetyError("INVALID_INPUT", "decoded reserve rate is zero");
   return rateWad;
 }
@@ -131,6 +134,7 @@ export function evaluateRebaseArb(input, cfg = {}) {
     scanner: SCANNER_NAME,
     opportunityId,
     chain,
+    chainId: input.chainId ?? null,
     vaultProtocol,
     vaultSymbol,
     assetSymbol,
@@ -155,16 +159,22 @@ export function evaluateRebaseArb(input, cfg = {}) {
     return { ...base, skipReason: "INVALID_NEW_RATE" };
   }
 
+  // The pool rate is an integer division. `poolRateWad` is rounded DOWN and `poolRateUpWad` UP, and each direction
+  // uses the one that makes its spread SMALLER (round against ourselves). Token decimals and the pool orientation are
+  // never assumed: a sqrtPrice without them is refused.
   let poolRateWad;
+  let poolRateUpWad;
   try {
     if (input.poolSqrtPriceX96 !== undefined && input.poolSqrtPriceX96 !== null) {
-      poolRateWad = poolRateWadFromSqrtPriceX96(input.poolSqrtPriceX96, {
-        token0Decimals: input.token0Decimals ?? 18,
-        token1Decimals: input.token1Decimals ?? 18,
-        vaultIsToken0: input.vaultIsToken0 ?? true,
-      });
+      const { token0Decimals, token1Decimals, vaultIsToken0 } = input;
+      if (!Number.isSafeInteger(token0Decimals) || !Number.isSafeInteger(token1Decimals) || typeof vaultIsToken0 !== "boolean") {
+        return { ...base, skipReason: "POOL_DECIMALS_REQUIRED" };
+      }
+      poolRateWad = poolRateWadFromSqrtPriceX96(input.poolSqrtPriceX96, { token0Decimals, token1Decimals, vaultIsToken0 });
+      poolRateUpWad = poolRateWadFromSqrtPriceX96(input.poolSqrtPriceX96, { token0Decimals, token1Decimals, vaultIsToken0, roundUp: true });
     } else if (typeof input.poolRateWad === "bigint" && input.poolRateWad > 0n) {
       poolRateWad = input.poolRateWad;
+      poolRateUpWad = typeof input.poolRateUpWad === "bigint" && input.poolRateUpWad >= poolRateWad ? input.poolRateUpWad : poolRateWad + 1n;
     } else {
       return { ...base, skipReason: "INVALID_POOL_RATE" };
     }
@@ -179,9 +189,9 @@ export function evaluateRebaseArb(input, cfg = {}) {
 
   let direction = DIR_NO_DISLOCATION;
   let grossSpreadWad = 0n;
-  if (newRateWad > poolRateWad) {
+  if (newRateWad > poolRateUpWad) {
     direction = DIR_BUY_DEX_REDEEM_VAULT;
-    grossSpreadWad = mulDivFloor(newRateWad - poolRateWad, WAD, poolRateWad);
+    grossSpreadWad = mulDivFloor(newRateWad - poolRateUpWad, WAD, poolRateUpWad);
   } else if (newRateWad < poolRateWad) {
     direction = DIR_DEPOSIT_VAULT_SELL_DEX;
     grossSpreadWad = mulDivFloor(poolRateWad - newRateWad, WAD, newRateWad);
@@ -305,6 +315,7 @@ export function evaluateRebaseArb(input, cfg = {}) {
     poolRateWad,
     deltaRateBp,
     rebaseJumpDetected,
+    grossSpreadWad,
     grossSpreadBp,
     totalFeeBps,
     netLinearEdgeBp,
@@ -331,6 +342,7 @@ export function buildRebaseArbPlan(result) {
     scanner: SCANNER_NAME,
     opportunityId: result.opportunityId,
     chain: result.chain,
+    chainId: result.chainId ?? null,
     vaultSymbol: result.vaultSymbol,
     assetSymbol: result.assetSymbol,
     direction: result.direction,
@@ -368,7 +380,7 @@ export function rebaseArbConfigFromEnv(env = process.env) {
     enabled,
     rpcUrls,
     chainId,
-    chainName: String(env.REBASE_ARB_CHAIN_NAME || "ethereum").toLowerCase(),
+    chainName: scannerChainName("REBASE_ARB_CHAIN_NAME", env.REBASE_ARB_CHAIN_NAME, chainId),
     vaultsFile: env.REBASE_ARB_VAULTS_FILE || "",
     minNetProfitUsdMicro: parseDecimalToScaled("REBASE_ARB_MIN_NET_PROFIT_USD", env.REBASE_ARB_MIN_NET_PROFIT_USD || "2", 6),
     minNetMarginBps: BigInt(reqInt("REBASE_ARB_MIN_NET_MARGIN_BPS", Number(env.REBASE_ARB_MIN_NET_MARGIN_BPS || 1), { min: 0 })),
@@ -393,6 +405,9 @@ export function sampleRebaseArbInputs(nowMs) {
       prevRateWad: 1_184_000_000_000_000_000n,
       newRateWad: 1_185_657_600_000_000_000n, // +14 bp
       poolSqrtPriceX96: sqrtPriceX96FromRateWad(1_184_000_000_000_000_000n),
+      token0Decimals: 18,
+      token1Decimals: 18,
+      vaultIsToken0: true,
       dexPoolLiquidityUsdMicro: 85_000_000n * USD_MICRO,
       vaultInstantCapacityUsdMicro: 1_500_000n * USD_MICRO,
       maxFlashLoanUsdMicro: 2_000_000n * USD_MICRO,
@@ -416,6 +431,9 @@ export function sampleRebaseArbInputs(nowMs) {
       prevRateWad: 1_062_000_000_000_000_000n,
       newRateWad: 1_063_911_600_000_000_000n, // +18 bp
       poolSqrtPriceX96: sqrtPriceX96FromRateWad(1_062_000_000_000_000_000n),
+      token0Decimals: 18,
+      token1Decimals: 18,
+      vaultIsToken0: true,
       dexPoolLiquidityUsdMicro: 18_000_000n * USD_MICRO,
       vaultInstantCapacityUsdMicro: 400_000n * USD_MICRO,
       maxFlashLoanUsdMicro: 1_000_000n * USD_MICRO,
@@ -439,6 +457,9 @@ export function sampleRebaseArbInputs(nowMs) {
       prevRateWad: 1_045_000_000_000_000_000n,
       newRateWad: 1_047_299_000_000_000_000n, // +22 bp
       poolSqrtPriceX96: sqrtPriceX96FromRateWad(1_045_000_000_000_000_000n),
+      token0Decimals: 18,
+      token1Decimals: 18,
+      vaultIsToken0: true,
       dexPoolLiquidityUsdMicro: 12_000_000n * USD_MICRO,
       vaultInstantCapacityUsdMicro: 250_000n * USD_MICRO,
       maxFlashLoanUsdMicro: 500_000n * USD_MICRO,
@@ -462,6 +483,9 @@ export function sampleRebaseArbInputs(nowMs) {
       prevRateWad: 1_140_000_000_000_000_000n,
       newRateWad: 1_140_228_000_000_000_000n, // +2 bp
       poolSqrtPriceX96: sqrtPriceX96FromRateWad(1_140_000_000_000_000_000n),
+      token0Decimals: 18,
+      token1Decimals: 18,
+      vaultIsToken0: true,
       dexPoolLiquidityUsdMicro: 40_000_000n * USD_MICRO,
       vaultInstantCapacityUsdMicro: 500_000n * USD_MICRO,
       maxFlashLoanUsdMicro: 1_000_000n * USD_MICRO,
@@ -483,13 +507,13 @@ function rateFnForMethod(method) {
   return { fn: FN_CONVERT_TO_ASSETS, args: [WAD] };
 }
 
-export async function scanRebaseArb({ cfg, rpc, nowMs = Date.now(), sample = false, rateHistory = new Map() } = {}) {
+export async function scanRebaseArb({ cfg, rpc, nowMs = Date.now(), sample = false, rateHistory = new Map(), trustedTimes = [], headLiveness = null } = {}) {
   if (!cfg.enabled) {
     return { scanner: SCANNER_NAME, status: "DISABLED", results: [], plans: [], summary: {} };
   }
   if (sample) {
     const inputs = sampleRebaseArbInputs(nowMs);
-    const results = inputs.map((inp) => evaluateRebaseArb(inp, cfg));
+    const results = inputs.map((inp) => evaluateRebaseArb({ ...inp, chainId: CHAIN_IDS_BY_NAME[inp.chain] ?? null }, cfg));
     const plans = results.filter((r) => r.executable).map(buildRebaseArbPlan);
     return {
       scanner: SCANNER_NAME,
@@ -513,7 +537,6 @@ export async function scanRebaseArb({ cfg, rpc, nowMs = Date.now(), sample = fal
     if (!Array.isArray(vaults) || !vaults.length) {
       throw new SafetyError("INPUT_FILE_INVALID", "vaults file must be a non-empty JSON array");
     }
-    const head = await getHead(rpc);
     const calls = [];
     const callMeta = [];
 
@@ -535,8 +558,19 @@ export async function scanRebaseArb({ cfg, rpc, nowMs = Date.now(), sample = fal
       }
     }
 
-    const replies = await callMany(rpc, calls, { blockTag: `0x${head.number.toString(16)}` });
-    const perVault = vaults.map(() => ({ rateWad: null, sqrtPriceX96: null, poolRateWad: null, error: null }));
+    // Vault rate and pool price come from one block on the VERIFIED chain; a head that is not provably live is our
+    // lagging read, not an edge (throws: the scan reports ERROR and emits no plan).
+    const { head, replies, chainId, liveness } = await readAtLiveHead(rpc, calls, {
+      chainId: cfg.chainId, nowMs, maxHeadAgeMs: cfg.maxTelemetryAgeMs ?? 30_000n, trustedTimes, headLiveness,
+    });
+    const chainName = chainNameForId(chainId);
+    const perVault = vaults.map(() => ({ rateWad: null, sqrtPriceX96: null, poolRateWad: null, poolRateUpWad: null, error: null }));
+    // Token decimals and the pool orientation come from the row and never default: a row without them is refused.
+    const poolShape = vaults.map((v) => (
+      Number.isSafeInteger(v.token0Decimals) && Number.isSafeInteger(v.token1Decimals) && typeof v.vaultIsToken0 === "boolean"
+        ? { token0Decimals: v.token0Decimals, token1Decimals: v.token1Decimals, vaultIsToken0: v.vaultIsToken0 }
+        : null
+    ));
 
     for (let i = 0; i < replies.length; i++) {
       const { idx, role } = callMeta[i];
@@ -549,22 +583,33 @@ export async function scanRebaseArb({ cfg, rpc, nowMs = Date.now(), sample = fal
         perVault[idx].rateWad = rep.value[0];
       } else if (role === "slot0") {
         perVault[idx].sqrtPriceX96 = rep.value[0];
-      } else if (role === "v2Reserves") {
+      } else if (role === "v2Reserves" && poolShape[idx]) {
         const [r0, r1] = rep.value;
-        const v = vaults[idx];
-        const vaultIsToken0 = v.vaultIsToken0 ?? true;
-        perVault[idx].poolRateWad = poolRateWadFromReserves(
+        const { token0Decimals, token1Decimals, vaultIsToken0 } = poolShape[idx];
+        const args = [
           vaultIsToken0 ? r0 : r1,
           vaultIsToken0 ? r1 : r0,
-          { vaultDecimals: v.token0Decimals ?? 18, assetDecimals: v.token1Decimals ?? 18 },
-        );
+          vaultIsToken0 ? { vaultDecimals: token0Decimals, assetDecimals: token1Decimals } : { vaultDecimals: token1Decimals, assetDecimals: token0Decimals },
+        ];
+        try {
+          perVault[idx].poolRateWad = poolRateWadFromReserves(...args);
+          perVault[idx].poolRateUpWad = poolRateWadFromReserves(args[0], args[1], { ...args[2], roundUp: true });
+        } catch (e) {
+          perVault[idx].error = e?.code || "INVALID_POOL_RATE"; // an empty or malformed reserve refuses this vault only
+        }
       }
     }
 
     const nowBig = BigInt(nowMs);
+    const ids = vaults.map((v, idx) => v.opportunityId || `rebase-${chainName}-${String(v.vaultSymbol || idx).toLowerCase()}`);
+    assertUniqueOpportunityIds(ids, "vaults file");
     const results = vaults.map((v, idx) => {
       const pv = perVault[idx];
-      const id = v.opportunityId || `rebase-${cfg.chainName}-${String(v.vaultSymbol || idx).toLowerCase()}`;
+      const id = ids[idx];
+      const chainSkip = rowChainSkip(v, chainId) ?? (poolShape[idx] ? null : "POOL_DECIMALS_REQUIRED");
+      if (chainSkip) {
+        return { scanner: SCANNER_NAME, opportunityId: reqId("opportunityId", id), chain: chainName, chainId, action: ACTION_SKIP, executable: false, skipReason: chainSkip, dryRun: true, broadcast: BROADCAST_CAPABLE };
+      }
       const prevEntry = rateHistory.get(id);
       let prevRateWad = prevEntry?.rateWad ?? pv.rateWad;
       let blocksSinceRebase = 0n;
@@ -585,7 +630,8 @@ export async function scanRebaseArb({ cfg, rpc, nowMs = Date.now(), sample = fal
       return evaluateRebaseArb(
         {
           opportunityId: id,
-          chain: v.chain || cfg.chainName,
+          chain: chainName,
+          chainId,
           vaultProtocol: v.vaultProtocol || "erc4626_vault",
           vaultSymbol: v.vaultSymbol || "VAULT",
           assetSymbol: v.assetSymbol || "ASSET",
@@ -595,9 +641,8 @@ export async function scanRebaseArb({ cfg, rpc, nowMs = Date.now(), sample = fal
           newRateWad: pv.rateWad,
           poolSqrtPriceX96: pv.sqrtPriceX96,
           poolRateWad: pv.poolRateWad,
-          token0Decimals: v.token0Decimals ?? 18,
-          token1Decimals: v.token1Decimals ?? 18,
-          vaultIsToken0: v.vaultIsToken0 ?? true,
+          poolRateUpWad: pv.poolRateUpWad,
+          ...poolShape[idx],
           dexPoolLiquidityUsdMicro: parseDecimalToScaled("dexPoolLiquidityUsd", v.dexPoolLiquidityUsd ?? "10000000", 6),
           vaultInstantCapacityUsdMicro: parseDecimalToScaled("vaultInstantCapacityUsd", v.vaultInstantCapacityUsd ?? "250000", 6),
           maxFlashLoanUsdMicro: parseDecimalToScaled("maxFlashLoanUsd", v.maxFlashLoanUsd ?? "500000", 6),
@@ -617,9 +662,11 @@ export async function scanRebaseArb({ cfg, rpc, nowMs = Date.now(), sample = fal
     return {
       scanner: SCANNER_NAME,
       status: "OK",
+      chainId, // the chain this scan's RPC was verified to be
       results,
       plans,
       summary: {
+        headEvidence: liveness.evidence,
         blockNumber: head.number,
         blockTimestampS: head.timestampS,
         vaultsEvaluated: results.length,
