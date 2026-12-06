@@ -69,20 +69,31 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   hookless pool; silence, two different values or a non-address refuse the hop) and that hook is the zero address or on
   the allow-list of the chain the plan runs on, `UNIV4_FLUID_HOOK_ALLOWLIST_<chainId>` (no chain-agnostic list, no
   fallback between chains); (2) every built step that can reach a V4 pool decodes to a `PoolKey` whose hook passes the
-  same check; and (3) the pools the route touches are exactly the pools the gates evaluated (same `PoolId`, hook and
-  fee). A Fluid spread with a `univ4` neighbour states that pool as `neighborPoolKey`. The feed's `hookVerified` and
+  same check; and (3) the pools the route touches are exactly the pools the gates evaluated: the same set of `PoolId`s,
+  and every gate entry matches the routed key of its id on hook and fee (two hops on one pool that claim different
+  hooks or fees are refused, `ROUTE_POOL_MISMATCH`; neither claim can overwrite the other). A Fluid spread with a `univ4` neighbour states that pool as `neighborPoolKey`. The feed's `hookVerified` and
   `hookFlags` are ignored. Dynamic-fee pools are priced and gated with the live `slot0.lpFee`.
 - **Fee cap (50 bp, fail closed):** every V4 hop must carry a known `PoolKey` fee (a whole `poolKey`, or a bytes32 pool
   id plus `poolKeyFee`); the route binding then proves it, because the `PoolId` hashes the fee. An unknown fee is refused
   (`V4_POOL_FEE_UNKNOWN`), and a dynamic-fee pool (`0x800000`) must state the fee it charges (`beforeSwapFeePpm` / `Bps`
-  on the hop or its key, or a spread's `neighborFeePpm`) or it is refused (`DYNAMIC_FEE_UNRESOLVED`). The cap judges the
-  highest fee stated anywhere for the hop, a Fluid spread's neighbour fee fields included.
+  on the hop or its key, or a spread's `neighborFeePpm`) or it is refused (`DYNAMIC_FEE_UNRESOLVED`). A hop's hook fee
+  is its beforeSwap fee plus its afterSwap fee (`afterSwapFeePpm` / `Bps`, which the scanner also charges). A ppm
+  beforeSwap value is read as a raw uint24 (range checked, then the `0x400000` override flag stripped); a bps value is
+  range checked and never masked; any fee field that is not an integer (bigint, safe number or decimal string) or is
+  100% or more refuses. On a dynamic pool the whole LP fee counts (the higher of the stated beforeSwap fee and the priced
+  `neighborFeePpm`); on a static pool the priced neighbour fee may not be below the pool's own LP fee
+  (`NEIGHBOR_FEE_BELOW_POOL_FEE`; a spread row with no `neighborFeePpm` is priced at the scanner's 500 ppm), a hookless
+  static pool's own fee is its price and is not capped, and on a hooked static pool only the part priced above the LP
+  fee is. The capped fees of all V4 hops of a leg are added up, and a fee-on-transfer rate (`feeOnTransferBp` on the
+  feed row or candidate: bigint, safe number or decimal string, 0..10000) is added on top.
 - **What the route layer decodes:** the built steps (the exact calldata the executor runs), not the template shapes.
   `PoolKey` is read from every `IPoolManager` function that takes one: `initialize`, `modifyLiquidity`, `swap`, `donate`,
   `updateDynamicLPFee` and `setProtocolFee`, wherever the call is sent. A PoolManager the route names accepts only those
   and the keyless accounting calls (`sync`, `take`, `settle`, `settleFor`, `clear`, `mint`, `burn`). Uniswap's router
-  entry points (`execute`, both `executeSigned` forms, `modifyLiquidities`, `modifyLiquiditiesWithoutUnlock`, `unlock`),
-  the PositionManager's `multicall(bytes[])` (`0xac9650d8`) and `initializePool(PoolKey,uint160)` (`0xf7020405`), and any
+  entry points (`execute`, the 8-argument `executeSigned` and both 4-argument orders, `0x57be37b3` and `0x419003c3`,
+  `modifyLiquidities`, `modifyLiquiditiesWithoutUnlock`, `unlock`), the PositionManager's `multicall(bytes[])`
+  (`0xac9650d8`) and `initializePool(PoolKey,uint160)` (`0xf7020405`), every Multicall3 entry point (`aggregate`,
+  `aggregate3` `0x82ad56cb`, `aggregate3Value`, `tryAggregate`, `tryBlockAndAggregate`, `blockAndAggregate`), and any
   call to a contract listed in `UNIV4_FLUID_V4_CONTRACTS_<chainId>` are refused as undecodable. The same refused set is
   checked again on the bound calldata of every plan, feed and discovery alike, just before the signer
   (`V4_CALL_REFUSED`). A raw step to any other target is not a V4 call and is left alone; the executor's on-chain
@@ -102,7 +113,10 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   on rollups. Discovery sizes with exactly zero L1 data fee on the chains above, whatever `l1DataFeeWei` its config
   carries. The discovery cost reservation narrows only the per-gas fee cap (with `gasLimitCap = gasUnits` that bounds
   the gas part to `gasUnits x feeCapWei`); the per-transaction cost cap is left at the chain's, so a signer-charged
-  data fee on top of gas is not refused.
+  data fee on top of gas is not refused. **Before any rollup is unlocked for armed execution**, the rollup's L1-fee bound
+  must be subtracted from `remainingRevertWei` before signing: once `l1DataFeeWei > 0`, gas plus the L1 data fee can
+  exceed the reservation and the rolling revert budget (cross-vendor review, round 3). Not reachable today: armed
+  execution is limited to the chains above.
 - **RPC chain binding:** every read-only client is bound to the chain it serves. The scan list (`UNIV4_FLUID_RPC_URLS`)
   serves `UNIV4_FLUID_SCAN_CHAIN_ID` (default 1); an endpoint that reports another chain id is dead for that client and
   its head is never adopted. Discovery's list is bound to the discovery `chainId`.

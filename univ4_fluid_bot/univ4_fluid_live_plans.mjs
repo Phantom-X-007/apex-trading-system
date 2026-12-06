@@ -13,7 +13,10 @@
  *      address or on the allow-list of the chain the plan executes on (UNIV4_FLUID_HOOK_ALLOWLIST_<chainId>);
  *   2. every built step that can reach a V4 pool decodes to a PoolKey (routeV4PoolKeys), and each key's hook passes
  *      the same per-chain check;
- *   3. the pools the route touches are exactly the pools the gates evaluated: same PoolId, hook and fee.
+ *   3. the pools the route touches are exactly the pools the gates evaluated: the same set of PoolIds, and every gate
+ *      entry matches the routed key of its id on hook and fee (duplicates cannot overwrite each other).
+ * Hook fee cap: beforeSwap + afterSwap fees per hop, summed over the V4 hops of a leg (hopCapFeePpm); a hookless static
+ * pool's own LP fee is its price, not a hook fee.
  */
 
 import {
@@ -140,62 +143,113 @@ export function hopV4Pool(hop) {
 }
 
 const LP_FEE_OVERRIDE_REMOVED = 0xbfffffn; // LPFeeLibrary.REMOVE_OVERRIDE_MASK (strips OVERRIDE_FEE_FLAG 0x400000)
+const MAX_UINT24 = 0xffffffn;
+const BPS_100PCT = 10_000n;
+// the neighbour fee the Fluid scanner prices when a spread row states none (fluid_dex_scanner: neighborFeePpm ?? 500n)
+export const FLUID_SCANNER_DEFAULT_NEIGHBOR_FEE_PPM = 500n;
+const feeFail = (message) => Object.assign(new RangeError(message), { code: "HOOK_FEE_INVALID_OR_POOL_PAUSED" });
+
+/** A fee field as an integer: bigint, safe-integer number or decimal string only (never "0x..", 1.5, true, [1]). */
+export function strictFeeInt(v) {
+  if (typeof v === "bigint") return v;
+  if (typeof v === "number" && Number.isSafeInteger(v)) return BigInt(v);
+  if (typeof v === "string" && /^-?\d{1,15}$/.test(v.trim())) return BigInt(v.trim());
+  throw feeFail("hop fee field is not an integer");
+}
+const stated = (values) => values.filter((v) => v !== undefined && v !== null);
+const maxOf = (xs) => (xs.length === 0 ? null : xs.reduce((a, b) => (a > b ? a : b)));
+// a raw uint24 beforeSwap return value (ppm, as read from chain): range first, then the override flag is stripped
+function chainLpFeePpm(v) {
+  const raw = strictFeeInt(v);
+  if (raw < 0n || raw > MAX_UINT24) throw feeFail("hop hook fee is outside uint24");
+  const fee = raw & LP_FEE_OVERRIDE_REMOVED;
+  if (fee >= MAX_LP_FEE) throw feeFail("hop hook fee is malformed or 100% (paused pool)");
+  return fee;
+}
+// a fee in basis points: below 100%, converted to ppm; never masked (the mask is for raw uint24 chain values only)
+function bpsFeePpm(v) {
+  const bps = strictFeeInt(v);
+  if (bps < 0n || bps >= BPS_100PCT) throw feeFail("hop hook fee in bps is negative or 100% or more");
+  return bps * 100n;
+}
+// a plain ppm fee below 100% (an afterSwap hook fee or a priced neighbour fee): no flag bits, never masked
+function plainFeePpm(v) {
+  const ppm = strictFeeInt(v);
+  if (ppm < 0n || ppm >= MAX_LP_FEE) throw feeFail("hop fee in ppm is negative or 100% or more");
+  return ppm;
+}
 
 /**
- * The hook swap fee a hop declares, in ppm, or null when it declares none. Every location is read (the hop, its
- * PoolKey, a Fluid spread's neighbour fields) and the highest wins. Read the way LPFeeLibrary reads a beforeSwap
- * return value: the override flag is stripped, what is left must be a fee below 100%. Throws otherwise.
+ * The beforeSwap (LP fee override) fee a hop declares, in ppm, or null. Every location is read (the hop, its PoolKey,
+ * a Fluid spread's neighbour fields) and the highest wins. A ppm value is a raw uint24 read the way LPFeeLibrary reads
+ * a beforeSwap return value (range checked, then the override flag stripped); a bps value is range checked and never
+ * masked. Anything that is not an integer, or is 100% or more, throws HOOK_FEE_INVALID_OR_POOL_PAUSED.
+ */
+export function hopBeforeSwapFeePpm(hop) {
+  return maxOf([
+    ...stated([hop?.beforeSwapFeePpm, hop?.poolKey?.beforeSwapFeePpm, hop?.neighborBeforeSwapFeePpm]).map(chainLpFeePpm),
+    ...stated([hop?.beforeSwapFeeBps, hop?.poolKey?.beforeSwapFeeBps, hop?.neighborBeforeSwapFeeBps]).map(bpsFeePpm),
+  ]);
+}
+
+/** The afterSwap hook fee a hop declares (charged on top of the LP fee, as the scanner prices it), in ppm, or null. */
+export function hopAfterSwapFeePpm(hop) {
+  return maxOf([
+    ...stated([hop?.afterSwapFeePpm, hop?.poolKey?.afterSwapFeePpm, hop?.neighborAfterSwapFeePpm]).map(plainFeePpm),
+    ...stated([hop?.afterSwapFeeBps, hop?.poolKey?.afterSwapFeeBps, hop?.neighborAfterSwapFeeBps]).map(bpsFeePpm),
+  ]);
+}
+
+/**
+ * The hook swap fee a hop declares, in ppm, or null when it declares none: its beforeSwap fee plus its afterSwap fee
+ * (the scanner charges both, univ4_scanner detectDynamicFeeHookRegime). A total of 100% or more throws.
  */
 export function hopHookFeePpm(hop) {
-  const stated = [];
-  for (const v of [hop?.beforeSwapFeePpm, hop?.poolKey?.beforeSwapFeePpm, hop?.neighborBeforeSwapFeePpm]) {
-    if (v !== undefined && v !== null) stated.push(BigInt(v));
-  }
-  for (const v of [hop?.beforeSwapFeeBps, hop?.poolKey?.beforeSwapFeeBps, hop?.neighborBeforeSwapFeeBps]) {
-    if (v !== undefined && v !== null) stated.push(BigInt(v) * 100n);
-  }
-  if (stated.length === 0) return null;
-  const fees = stated.map((raw) => (raw < 0n || raw > 0xffffffn ? MAX_LP_FEE : raw & LP_FEE_OVERRIDE_REMOVED));
-  const fee = fees.reduce((a, b) => (a > b ? a : b));
-  if (fee >= MAX_LP_FEE) throw Object.assign(new RangeError("hop hook fee is malformed or 100% (paused pool)"), { code: "HOOK_FEE_INVALID_OR_POOL_PAUSED" });
-  return fee;
+  const before = hopBeforeSwapFeePpm(hop);
+  const after = hopAfterSwapFeePpm(hop);
+  if (before === null && after === null) return null;
+  const total = (before ?? 0n) + (after ?? 0n);
+  if (total >= MAX_LP_FEE) throw feeFail("hop hook fees add up to 100% or more");
+  return total;
 }
 
 /**
  * The fee one V4 hop is held to under the hook fee cap, in ppm, from the pool the gate tied the hop to (`pool` from
  * hopV4Pool). Fail closed:
+ *   - every fee field must be an integer below 100% (HOOK_FEE_INVALID_OR_POOL_PAUSED);
  *   - the pool's PoolKey fee must be known (a whole PoolKey, or a bytes32 id plus `poolKeyFee`; the route check later
  *     proves it, because the PoolId hashes the fee): null / unknown is refused (V4_POOL_FEE_UNKNOWN);
- *   - a dynamic-fee pool (PoolKey.fee == 0x800000) must state the fee it charges (beforeSwapFeePpm / Bps, or the
- *     neighbour's neighborFeePpm): a dynamic flag that resolves to no number is refused (DYNAMIC_FEE_UNRESOLVED);
- *   - the result is the highest fee stated anywhere for the hop: hook fee and the neighbour fee the scanner priced.
- * A static pool's own LP fee is the pool's price, not a hook fee, and is not held to the cap.
+ *   - a dynamic-fee pool (PoolKey.fee == 0x800000) must state the LP fee it charges (beforeSwapFeePpm / Bps, or the
+ *     neighbour fee the scanner priced, neighborFeePpm): otherwise DYNAMIC_FEE_UNRESOLVED. Its whole LP fee is set by
+ *     the hook, so all of it is held to the cap;
+ *   - on a static pool the neighbour fee the scanner priced may not be below the pool's own LP fee
+ *     (NEIGHBOR_FEE_BELOW_POOL_FEE); a hookless static pool's LP fee is its price, not a hook fee, and is not held to
+ *     the cap; on a hooked static pool only the part the scanner priced above the LP fee is.
+ * The result is the larger of the stated hook fees (beforeSwap + afterSwap) and the hook part of the priced fee.
  */
 export function hopCapFeePpm(hop, pool) {
-  const stated = [];
   const hookFee = hopHookFeePpm(hop); // a malformed or 100% fee is reported first: it is the more specific problem
-  if (hookFee !== null) stated.push(hookFee);
   if (typeof pool?.fee !== "bigint") throw fail("V4_POOL_FEE_UNKNOWN", "V4 hop does not carry a known PoolKey fee");
-  if (hop?.neighborFeePpm !== undefined && hop?.neighborFeePpm !== null) {
-    let n;
-    try {
-      n = BigInt(hop.neighborFeePpm);
-    } catch {
-      n = -1n;
-    }
-    if (n < 0n || n >= MAX_LP_FEE) throw fail("HOOK_FEE_INVALID_OR_POOL_PAUSED", "neighbour fee is malformed or 100%");
-    stated.push(n);
+  const dynamic = pool.fee === DYNAMIC_FEE_FLAG;
+  const rawNeighbor = hop?.neighborFeePpm ?? (hop?.spreadNeighbor === true && !dynamic ? FLUID_SCANNER_DEFAULT_NEIGHBOR_FEE_PPM : null);
+  const n = rawNeighbor === null ? null : plainFeePpm(rawNeighbor);
+  let pricedHookPart = 0n;
+  if (dynamic) {
+    if (hopBeforeSwapFeePpm(hop) === null && n === null) throw fail("DYNAMIC_FEE_UNRESOLVED", "dynamic-fee V4 pool states no fee it charges");
+    pricedHookPart = n ?? 0n;
+  } else if (n !== null) {
+    if (n < pool.fee) throw fail("NEIGHBOR_FEE_BELOW_POOL_FEE", "the scanner priced the neighbour below the pool's own LP fee");
+    if (pool.hook !== ZERO_HOOK) pricedHookPart = n - pool.fee;
   }
-  if (pool.fee === DYNAMIC_FEE_FLAG && stated.length === 0) {
-    throw fail("DYNAMIC_FEE_UNRESOLVED", "dynamic-fee V4 pool states no fee it charges");
-  }
-  return stated.reduce((a, b) => (a > b ? a : b), 0n);
+  const own = hookFee ?? 0n;
+  return own > pricedHookPart ? own : pricedHookPart;
 }
 
 /**
  * The V4 hops a feed row touches: its `univ4` hops, and a Fluid spread's V4 neighbour pool (`neighborPoolKey`). The
- * neighbour carries every fee field the row states for it (the fee the scanner priced, `neighborFeePpm`, and any hook
- * fee on the row or on the key), so the gate's fee cap judges the same numbers the scanner used.
+ * neighbour carries every fee field the row states for it (the fee the scanner priced, `neighborFeePpm`, and any
+ * beforeSwap / afterSwap hook fee on the row or on the key), so the gate's fee cap judges the same numbers the scanner
+ * used.
  */
 export function candidateV4Hops(row) {
   const hops = (Array.isArray(row?.hops) ? row.hops : []).filter((h) => lc(h?.venue || "univ4").trim() === "univ4");
@@ -211,6 +265,11 @@ export function candidateV4Hops(row) {
       beforeSwapFeeBps: row.beforeSwapFeeBps,
       neighborBeforeSwapFeePpm: row.neighborBeforeSwapFeePpm,
       neighborBeforeSwapFeeBps: row.neighborBeforeSwapFeeBps,
+      afterSwapFeePpm: row.afterSwapFeePpm,
+      afterSwapFeeBps: row.afterSwapFeeBps,
+      neighborAfterSwapFeePpm: row.neighborAfterSwapFeePpm,
+      neighborAfterSwapFeeBps: row.neighborAfterSwapFeeBps,
+      spreadNeighbor: true, // a row with no neighborFeePpm is priced at the scanner's default (hopCapFeePpm)
     });
   }
   return hops;
@@ -239,13 +298,19 @@ export const POOL_MANAGER_KEYLESS_FUNCTIONS = Object.freeze([
 // IPositionManager) and PoolManager.unlock: their payload is a command stream this bot does not decode. Also refused:
 // v4-periphery Multicall_v4.multicall(bytes[]) (0xac9650d8, wraps any PositionManager call, modifyLiquidities
 // included), PoolInitializer_v4.initializePool(PoolKey,uint160) (0xf7020405, creates a pool with any hook) and the
-// 4-argument signed-execution form executeSigned(bytes commands, bytes[] inputs, bytes signature, uint256 deadline)
-// next to the 8-argument UniversalRouter one. Refused wherever they are sent, at the route lint and on the bound plan.
+// 4-argument signed-execution forms executeSigned(bytes,bytes[],bytes,uint256) (0x57be37b3) and
+// executeSigned(bytes,bytes[],uint256,bytes) (0x419003c3) next to the 8-argument UniversalRouter one, and every
+// Multicall3 entry point (aggregate, aggregate3, aggregate3Value, tryAggregate, tryBlockAndAggregate,
+// blockAndAggregate): a `raw` route step can call Multicall3, which would forward any wrapped router call unread.
+// Refused wherever they are sent, at the route lint and on the bound plan.
 export const V4_ROUTER_ENTRY_FUNCTIONS = Object.freeze([
   "execute(bytes,bytes[],uint256)", "execute(bytes,bytes[])",
   "executeSigned(bytes,bytes[],bytes32,bytes32,bool,bytes32,bytes,uint256)", "executeSigned(bytes,bytes[],bytes,uint256)",
+  "executeSigned(bytes,bytes[],uint256,bytes)",
   "modifyLiquidities(bytes,uint256)", "modifyLiquiditiesWithoutUnlock(bytes,bytes[])", "unlock(bytes)",
   "multicall(bytes[])", `initializePool(${KEY},uint160)`,
+  "aggregate((address,bytes)[])", "aggregate3((address,bool,bytes)[])", "aggregate3Value((address,bool,uint256,bytes)[])",
+  "tryAggregate(bool,(address,bytes)[])", "tryBlockAndAggregate(bool,(address,bytes)[])", "blockAndAggregate((address,bytes)[])",
 ]);
 const KEY_SELECTORS = new Set(POOL_MANAGER_KEY_FUNCTIONS.map(functionSelector));
 const KEYLESS_SELECTORS = new Set(POOL_MANAGER_KEYLESS_FUNCTIONS.map(functionSelector));
@@ -312,8 +377,11 @@ export function routeV4PoolKeys(route, { executor, v4Contracts = new Set() } = {
 }
 
 /**
- * Hook check plus pool binding for one route. `gatePools` is what the gates evaluated ([{ id, hook, fee }]); the
- * route's decoded pools must be exactly that set, so the gates cannot have judged pool A while the calldata uses B.
+ * Hook check plus pool binding for one route. `gatePools` is what the gates evaluated ([{ id, hook, fee }], one entry
+ * per V4 hop, so a pool used twice appears twice); the route's decoded pools must be exactly that set, so the gates
+ * cannot have judged pool A while the calldata uses B. The routed keys are indexed by PoolId (the id hashes the hook
+ * and fee, so one id is one key) and EVERY gate entry must match the routed key of its id on hook and fee: two hops on
+ * the same pool that disagree cannot hide one claim behind the other.
  */
 export function assertRouteV4Pools(route, { executor, hookAllowlist = new Set(), gatePools, v4Contracts } = {}) {
   const keys = routeV4PoolKeys(route, { executor, v4Contracts });
@@ -321,16 +389,17 @@ export function assertRouteV4Pools(route, { executor, hookAllowlist = new Set(),
     if (!hookAllowed(key.hooks, hookAllowlist)) throw fail("HOOK_NOT_ALLOWLISTED", "route reaches a V4 hook that is not on this chain's UNIV4_FLUID_HOOK_ALLOWLIST_<chainId>");
   }
   if (!Array.isArray(gatePools) || gatePools.some((p) => !p?.id)) throw fail("V4_POOL_UNBOUND", "a V4 hop of the candidate cannot be tied to one pool (it needs a PoolKey or a bytes32 pool id)");
-  const gated = new Map(gatePools.map((p) => [p.id, p]));
-  const routed = new Set(keys.map((k) => k.id));
   // Every gated pool carries the PoolKey fee the gate judged; it must be the fee in the routed key (whose PoolId
   // hashes that fee), so a hop identified by its id alone cannot hide which fee tier or dynamic flag it uses.
   if (gatePools.some((p) => typeof p.fee !== "bigint")) throw fail("V4_POOL_FEE_UNKNOWN", "a V4 hop of the candidate does not carry a known PoolKey fee");
-  const same = routed.size === gated.size && keys.every((k) => {
-    const g = gated.get(k.id);
-    return g && g.hook === k.hooks && g.fee === k.fee;
+  const routedById = new Map(keys.map((k) => [k.id, k]));
+  const gatedIds = new Set(gatePools.map((p) => p.id));
+  const sameIds = gatedIds.size === routedById.size && [...routedById.keys()].every((id) => gatedIds.has(id));
+  const everyEntryMatches = gatePools.every((p) => {
+    const k = routedById.get(p.id);
+    return Boolean(k) && p.hook === k.hooks && p.fee === k.fee;
   });
-  if (!same) throw fail("ROUTE_POOL_MISMATCH", "the V4 pools in the route are not the pools the gates evaluated");
+  if (!sameIds || !everyEntryMatches) throw fail("ROUTE_POOL_MISMATCH", "the V4 pools in the route are not the pools the gates evaluated");
   return keys;
 }
 

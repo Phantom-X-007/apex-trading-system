@@ -65,7 +65,7 @@ import {
 } from "../keepers_evm/evm_live_signer.mjs";
 import {
   NO_L1_DATA_FEE_CHAIN_IDS, assertBoundPlanCalls, assertRouteV4Pools, buildUniv4FluidLivePlans, candidateV4Hops,
-  executionChainProblem, hopCapFeePpm, hopHookAddress, hopHookFeePpm, hopV4Pool, loadUniv4FluidRoutes, parseChainAddressLists,
+  executionChainProblem, hopBeforeSwapFeePpm, hopCapFeePpm, hopHookAddress, hopHookFeePpm, hopV4Pool, loadUniv4FluidRoutes, parseChainAddressLists,
   strictChainId, univ4FluidLiveSpec,
 } from "./univ4_fluid_live_plans.mjs";
 import { scanOevAuctions } from "./oev_bid_engine.mjs";
@@ -206,6 +206,15 @@ const LP_FEE_MAX_PPM = 1_000_000n; // LPFeeLibrary.MAX_LP_FEE: a 100% fee is how
 // The hook swap fee a hop declares (ppm, or null): one reader for the gate, the hydration and the plans.
 export { hopHookFeePpm };
 
+// The beforeSwap (LP fee override) part only, or null when none is stated or it cannot be read (the gate refuses it).
+function statedBeforeSwapFeePpm(hop) {
+  try {
+    return hopBeforeSwapFeePpm(hop);
+  } catch {
+    return null;
+  }
+}
+
 // Hook flags of a hop for pricing telemetry. The hook rule itself (silence, conflicts) is enforced by the gate.
 function hopHookFlags(hop) {
   try {
@@ -333,7 +342,9 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
       // A dynamic pool charges the fee its hook last wrote (slot0.lpFee), not the number in the feed. Price and gate
       // with the higher of the two: a hook override can raise the fee above slot0, the feed can never lower it.
       let liveFee = {};
-      if (st.slot0.isDynamicFeeHook === true && !missingDynFee && st.slot0.lpFee > hopHookFeePpm(hop)) {
+      // Compared with the beforeSwap (LP fee) part only: an afterSwap fee is charged on top and stays as stated.
+      const statedLpFee = statedBeforeSwapFeePpm(hop);
+      if (st.slot0.isDynamicFeeHook === true && !missingDynFee && statedLpFee !== null && st.slot0.lpFee > statedLpFee) {
         liveFee = { beforeSwapFeePpm: st.slot0.lpFee, beforeSwapFeeBps: undefined };
       }
       return {
@@ -1523,6 +1534,15 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
 // Wave 44-A: Runner-Wired UniV4 Hook Safety (<= 50 bp), RedStone Atom OEV EV & revm Gate
 // -----------------------------------------------------------------------------
 
+/** A fee-on-transfer rate in bp (0..10000): bigint, safe-integer number or decimal string; null for anything else. */
+function strictFeeOnTransferBp(raw) {
+  let bp = null;
+  if (typeof raw === "bigint") bp = raw;
+  else if (typeof raw === "number" && Number.isSafeInteger(raw)) bp = BigInt(raw);
+  else if (typeof raw === "string" && /^\d{1,6}$/.test(raw.trim())) bp = BigInt(raw.trim());
+  return bp !== null && bp >= 0n && bp <= 10_000n ? bp : null;
+}
+
 /**
  * Build hook-safety / OEV / revm gate inputs strictly from a candidate's own data. `revm` is only set when the
  * candidate carries a real simulation record (`cand.simulation` with `simReverted`, `gasUsed`, `blockNumber` and
@@ -1535,6 +1555,9 @@ export function buildHookOevGateInputs(cand, { evalNowMs, headBlockNum = null, h
   let everyHookAllowed = true;
   let hookProblem = null;
   const v4Pools = []; // the pools this gate evaluated: the route must touch exactly these (assertRouteV4Pools)
+  // A leg pays the hook fee of every V4 hop it crosses: the capped fees ADD UP across hops (two 40 bp hooks are 80 bp).
+  let capPpmSum = 0n;
+  let capFeeFailed = false;
   for (const hop of candidateV4Hops(feedRow ?? cand)) {
     // always read from the hop's own hook statement: a `hookFlags` object in the feed is the candidate describing
     // itself. A hop the hook rule refuses (silent, conflicting, malformed) counts as an invalid hooked hop.
@@ -1555,14 +1578,28 @@ export function buildHookOevGateInputs(cand, { evalNowMs, headBlockNum = null, h
     }
     // The cap judges the fee of the pool the hop is tied to: an unknown PoolKey fee, or a dynamic flag that states no
     // number, fails the cap (hopCapFeePpm); a hop the hook rule refused already failed above.
-    let dynBp;
     try {
-      dynBp = ((pool ? hopCapFeePpm(hop, pool) : hopHookFeePpm(hop) ?? 0n) + 99n) / 100n;
+      capPpmSum += pool ? hopCapFeePpm(hop, pool) : hopHookFeePpm(hop) ?? 0n;
     } catch (err) {
       hookProblem ??= err?.code ?? "HOOK_FEE_INVALID_OR_POOL_PAUSED";
-      dynBp = 10_000n; // a malformed or 100% fee fails the 50 bp cap
+      capFeeFailed = true; // a malformed or 100% fee fails the 50 bp cap
     }
-    if (dynBp > dynamicHookFeeBp) dynamicHookFeeBp = dynBp;
+  }
+  if (capFeeFailed) dynamicHookFeeBp = 10_000n;
+  else {
+    const bp = (capPpmSum + 99n) / 100n;
+    dynamicHookFeeBp = bp > 10_000n ? 10_000n : bp;
+  }
+  // A fee-on-transfer token charges on every transfer of the leg. Read from the feed row (the scanner result drops
+  // it) and the candidate: bigint, safe-integer number or decimal string, 0..10000 bp; anything else fails the cap.
+  let feeOnTransferBp = 0n;
+  for (const src of new Set([feedRow, cand])) {
+    const raw = src?.feeOnTransferBp;
+    if (raw === undefined || raw === null) continue;
+    const bp = strictFeeOnTransferBp(raw);
+    if (bp === null) hookProblem ??= "FEE_ON_TRANSFER_INVALID";
+    const charged = bp ?? 10_000n;
+    if (charged > feeOnTransferBp) feeOnTransferBp = charged;
   }
   const hook = {
     hasHook,
@@ -1571,7 +1608,7 @@ export function buildHookOevGateInputs(cand, { evalNowMs, headBlockNum = null, h
     // `hookVerified` flag is the candidate vouching for itself and is ignored.
     hookVerified: hookAllowlist ? hasHook && everyHookAllowed : cand?.hookVerified === true,
     dynamicHookFeeBp,
-    feeOnTransferBp: typeof cand?.feeOnTransferBp === "bigint" ? cand.feeOnTransferBp : 0n,
+    feeOnTransferBp,
   };
 
   const isOev = Boolean(cand?.auctionId);
