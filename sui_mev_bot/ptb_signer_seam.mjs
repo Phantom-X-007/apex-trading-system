@@ -1101,8 +1101,10 @@ export function createPtbSubmissionSeam({
       lease = gasPool.reservePtb({
         ptbId,
         requiredGasBudgetMist: config.maxGasBudgetMist,
-        ownedObjects: Array.isArray(row.ownedObjects) ? row.ownedObjects : [],
-        sharedObjects: Array.isArray(row.sharedObjects) ? row.sharedObjects : [],
+        // Unchanged: an absent list is empty, anything else that is not a well-formed list is refused by the pool
+        // (`SUI_CANDIDATE_OBJECTS_MALFORMED`) before any signature, never cleaned into "locks nothing".
+        ownedObjects: row.ownedObjects,
+        sharedObjects: row.sharedObjects,
         nowMs: epochMs(now()),
         checkpointTsMs: head.timestamp,
         maxCheckpointAgeMs: config.maxAgeMs,
