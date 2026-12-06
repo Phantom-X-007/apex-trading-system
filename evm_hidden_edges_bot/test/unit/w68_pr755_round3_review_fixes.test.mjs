@@ -9,8 +9,8 @@
 //         away and refused itself NET_BELOW_MIN. Covered end to end here; unit tests in keepers_evm.
 //   P2-3  Morpho discovery at 100 ms behind a 10-block cap starved the tip (fixed reserve of 2 requests), and a cut
 //         overlap re-read restarted at `fin` every cycle, so a 1-block tip reorg went unseen for ~198 cycles.
-//   P2-4  (signer) a probe-less Morpho V3 rollup plan that landed net-negative (delayed inclusion at the signed maxFee +
-//         OP l1Fee spike) settled MINED_SUCCESS with no breaker charge.
+//   P2-4  (signer) round 3 charged a probe-less success whose landed cost exceeded rec.expectedProfitWei; round 4 reverts
+//         that charge (the record carries the clamped gate budget, not realised profit: healthy wins tripped the breaker).
 //   F-1   a non-canonical HIDDEN_EDGES_NATIVE_USD_<id> key (e.g. _08453) was silently ignored.
 // Offline: in-memory EVM / relay / sequencer harness, mocked read RPC. No network, no real key, nothing armed outside.
 import assert from "node:assert/strict";
@@ -208,7 +208,7 @@ describe("P1-1: the Euler realised-reward probe reads the account the surplus re
 });
 
 // =================================================================================================================
-describe("P1-2 / P2-4 at the bot seam (shared signer)", () => {
+describe("P1-2 / P2-4 (reverted) at the bot seam (shared signer)", () => {
   it("P1-2: chain 1, $9.90 minProfit vs $2.03 base gas ($7.88 pre-tip net) clears a $5 floor and is signed (before: NET_BELOW_MIN)", async () => {
     await withArmed({ env: { MORPHO_MIN_NET_PROFIT_USD: "5", HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [MARKET]: morphoRoute(1) }) }, onCall: v3Probe(11_000_000n), mock: { gasEstimate: 500_000n } }, async ({ open, mock }) => {
       const live = await open();
@@ -223,19 +223,28 @@ describe("P1-2 / P2-4 at the bot seam (shared signer)", () => {
     });
   });
 
-  it("P2-4: a Base V3 plan landing at the signed maxFee with an l1Fee spike (cost > signed minProfit) is charged (before: MINED_SUCCESS)", async () => {
+  it("round 4 (P2-4 reverted): three healthy probe-less Base V3 wins landing above the clamped expected profit never trip the breaker (round 3: CONSECUTIVE_REVERTS HALT)", async () => {
+    // the record's expectedProfitWei is min(plan profit, live minProfit): a gate budget, not realised profit. A win
+    // that lands at the signed maxFee with an l1Fee spike costs more than that budget and is still a win.
     const env = { MORPHO_MIN_NET_PROFIT_USD: "5", HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [MARKET]: morphoRoute(BASE) }) };
     await withArmed({ chainId: BASE, env, onCall: v3Probe(22_700_000n), mock: { baseFeeWei: 950_000_000n, estimateGas: 2_500_000n, l1FeeUpperBoundWei: 10n ** 14n } }, async ({ open, mock, breaker }) => {
       const live = await open();
       try {
-        const res = await live.execute({ morpho: { plans: [readyMorpho("m-a2")] }, euler: { plans: [] }, nowMs: NOW });
-        const r0 = res.results[0];
-        assert.equal(r0.outcome, "BROADCAST", JSON.stringify(res.results));
-        mock.mine(r0.txHash, 1, 2_900_000n, BigInt(r0.maxFeePerGas));
-        mock.state.receipts.get(r0.txHash.toLowerCase()).l1Fee = SG.toQuantity(2n * 10n ** 15n);
-        const rec = await live.session.reconcile(BASE);
-        assert.equal(rec.state, "MINED_SUCCESS_NET_LOSS", JSON.stringify(rec));
-        assert.equal(breaker.status().consecutiveReverts, 1);
+        for (let i = 1; i <= 3; i++) {
+          const res = await live.execute({ morpho: { plans: [readyMorpho(`m-w${i}`)] }, euler: { plans: [] }, nowMs: NOW });
+          const r0 = res.results[0];
+          assert.equal(r0.outcome, "BROADCAST", JSON.stringify(res.results));
+          mock.mine(r0.txHash, 1, 2_900_000n, BigInt(r0.maxFeePerGas));
+          mock.state.receipts.get(r0.txHash.toLowerCase()).l1Fee = SG.toQuantity(2n * 10n ** 15n);
+          const rec = await live.session.reconcile(BASE);
+          assert.equal(rec.state, "MINED_SUCCESS", JSON.stringify(rec));
+          const st = breaker.status();
+          assert.equal(st.consecutiveReverts, 0, `win ${i}`);
+          assert.equal(st.tripped, false, `win ${i}: ${JSON.stringify(st.reasons)}`);
+        }
+        // the bot keeps trading: a fourth plan is still signed
+        const res = await live.execute({ morpho: { plans: [readyMorpho("m-w4")] }, euler: { plans: [] }, nowMs: NOW });
+        assert.equal(res.results[0]?.outcome, "BROADCAST", JSON.stringify(res.results));
       } finally {
         live.close();
       }

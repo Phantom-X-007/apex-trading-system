@@ -225,13 +225,23 @@ export function buildMorphoPreLiqPlans({ morphoPlans = [], routes, executorByCha
         overrides: { preLiquidation: p.target, borrower, seizedAssets, repaidShares: 0n },
         nativeUsdMicro: chainNativeUsd,
       });
-      const usdWei = typeof p.expectedNetUsdMicro === "bigint" ? usdMicroToWei(p.expectedNetUsdMicro, chainNativeUsd) : null;
-      // W67-MAX: an exact flash-sized net (wei) outranks every estimate, so a thin-pool partial repay never outranks a
+      // W68 round 4: the signer gates and bids on expectedProfitWei and deducts the landed gas (and any rollup fee)
+      // itself, so it is handed the profit BEFORE gas (still net of the swap and the flash fee). The scanner's
+      // net-after-gas figure would be charged gas twice (a plan near the floor refused, or under-bid); it travels only
+      // as rankProfitWei (the signer's best-first order). A plan without a before-gas figure keeps its net (refuses
+      // conservatively, never over-bids).
+      const pos = (v) => (typeof v === "bigint" && v > 0n ? v : null);
+      const toWei = (usd) => (pos(usd) === null ? null : usdMicroToWei(usd, chainNativeUsd));
+      // W67-MAX: an exact flash-sized figure (wei) outranks every estimate, so a thin-pool partial repay never outranks a
       // deeper opportunity on its linear full-repay figure.
-      const sizedWei = typeof p.expectedNetProfitWei === "bigint" && p.expectedNetProfitWei > 0n ? p.expectedNetProfitWei : null;
+      const sizedNetWei = pos(p.expectedNetProfitWei);
+      const sizedGrossWei = sizedNetWei === null ? null : pos(p.expectedGrossProfitWei);
+      const grossWei = sizedGrossWei ?? (sizedNetWei === null ? expectedProfitWei ?? toWei(p.expectedGrossUsdMicro) : null);
+      const netWei = sizedNetWei ?? toWei(p.expectedNetUsdMicro);
       plans.push({
         id, source: "morpho_preliq", chainId, kind: "V3", to: executor, data: binding.data, value: 0n, v3: binding,
-        expectedProfitWei: sizedWei ?? expectedProfitWei ?? usdWei,
+        expectedProfitWei: grossWei ?? netWei ?? expectedProfitWei,
+        ...(netWei !== null ? { rankProfitWei: netWei } : {}),
       });
     } catch (err) {
       skipped.push({ id, reason: `${err?.code || "PLAN_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });
@@ -428,6 +438,9 @@ export async function eulerProfitTokenProblems({ routes, chainId, ethCall, signe
       const ret = await ethCall(chainId, { to: route.profitToken, data: `${SEL_BALANCE_OF}${account.replace(/^0x/, "").padStart(64, "0")}` });
       if (typeof ret !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(ret)) throw new LiveSignerError("PROFIT_TOKEN_NO_CODE", "profitToken did not answer balanceOf with one uint256 word (no contract at that address?)");
     } catch (err) {
+      // W68 round 4 (P2-3): an endpoint that could not answer (transport, or a provider error on every endpoint) says
+      // nothing about the route: rethrown so the start fails as RPC_UNAVAILABLE, never CONFIG_INVALID
+      if (err?.transport === true || err?.provider === true) throw err;
       const msg = String(err?.message ?? "");
       problems.push(`${where}: ${(err instanceof LiveSignerError ? msg : `PROFIT_TOKEN_UNREADABLE: ${msg}`).slice(0, 200)}`);
     }

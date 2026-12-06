@@ -3,8 +3,9 @@
  *   P1-2  the inclusive-cap branch of executeOne (every bot without maxFeeCapsBaseOnly) sized the profit-share bid
  *         without the minimum net profit, so a plan whose pre-tip net cleared the floor bid half of it away and refused
  *         itself NET_BELOW_MIN. The base-only branch already passed minNetProfitWei.
- *   P2-4  a mined success with no realised-reward probe was always recordSuccess, even when its landed cost (gas at the
- *         price actually paid plus the receipt's rollup fee) exceeded the profit it was gated on.
+ *   P2-4  (round 3 charged a probe-less success whose landed cost exceeded rec.expectedProfitWei; round 4 REVERTS that:
+ *         the record carries the clamped gate budget, not realised profit, so healthy wins tripped CONSECUTIVE_REVERTS.
+ *         Realised-profit accounting from the executor's ProfitSwept event is a separate follow-up.)
  *   P1-1  (signer half) a realised-reward probe may opt in to `chargeUnknown`: an unreadable reading is charged as a
  *         whole-cost SUCCESS_NET_LOSS (fail toward the breaker) instead of the default "unknown: no charge".
  * Every behavioural test fails on the parent commit and passes after the fix.
@@ -94,33 +95,42 @@ test("P1-2: inclusive-cap executeOne broadcasts a plan whose pre-tip net clears 
 }));
 
 // ---------------------------------------------------------------------------------------------------------------
-// P2-4
+// P2-4 (reverted in round 4): a probe-less mined success is never charged
 // ---------------------------------------------------------------------------------------------------------------
-test("P2-4: a probe-less success whose landed cost (gas + receipt l1Fee) exceeds the gated profit is charged as SUCCESS_NET_LOSS", () => withDir(async (dir) => {
-  const breaker = recordingBreaker();
+/** The breaker's CONSECUTIVE_REVERTS rule as every EVM bot runs it: N recordRevert in a row trip; recordSuccess resets. */
+const streakBreaker = (maxConsecutiveReverts = 3) => {
+  const s = { streak: 0, tripped: false, log: [] };
+  return Object.assign(s, {
+    check: () => ({ ok: !s.tripped, reason: s.tripped ? "BREAKER: CONSECUTIVE_REVERTS" : null }),
+    recordRevert: (x) => { s.log.push(["revert", x.outcome, x.gasCostWei]); s.streak += 1; if (s.streak >= maxConsecutiveReverts) s.tripped = true; },
+    recordSuccess: (x) => { s.log.push(["success", x.gasCostWei]); s.streak = 0; },
+  });
+};
+
+test("round 4: three healthy probe-less wins whose landed cost exceeds the clamped expectedProfitWei never trip CONSECUTIVE_REVERTS", () => withDir(async (dir) => {
+  // rec.expectedProfitWei is the gate budget min(plan profit, live minProfit) - already net of gas for several planners,
+  // a static floor for others - never realised profit. The round-3 charge read it as profit: 3 wins -> HALT.
+  const breaker = streakBreaker(3);
   const mock = createMockEvm({ chainId: 8453, baseFeeWei: GWEI / 100n, l1FeeUpperBoundWei: 10n ** 12n, onCall: () => ({ result: `0x${word(1n)}` }) });
   const { session } = await open(dir, mock, { breaker });
   try {
-    const expected = 10n ** 15n;
-    // 1. a delayed inclusion at a high price plus an L1 data-fee spike: cost > gated profit -> charged cost - expected
-    let r = await session.executeOne(plan(mock, { id: "loss", expectedProfitWei: expected }));
+    const clamped = 10n ** 15n; // the gated budget the record carries
+    for (let i = 0; i < 3; i++) {
+      const r = await session.executeOne(plan(mock, { id: `win${i}`, expectedProfitWei: clamped }));
+      assert.equal(r.outcome, "BROADCAST", JSON.stringify(r));
+      mock.mine(r.txHash, 1, 210_000n, 4n * GWEI); // landed at a higher price than the window bound
+      mock.state.receipts.get(r.txHash).l1Fee = S.toQuantity(6n * 10n ** 14n); // plus an L1 data-fee spike
+      const out = await session.reconcile(8453);
+      assert.ok(BigInt(out.gasCostWei) > clamped, "the landed cost exceeds the clamped expected profit");
+      assert.equal(out.state, "MINED_SUCCESS", JSON.stringify(out));
+      assert.equal(out.realizedProfitWei, undefined, "no probe: nothing measured");
+    }
+    assert.deepEqual(breaker.log.map((e) => e[0]), ["success", "success", "success"]);
+    assert.equal(breaker.tripped, false, "never CONSECUTIVE_REVERTS on healthy wins");
+    assert.equal(breaker.check().ok, true);
+    // a fourth plan still signs
+    const r = await session.executeOne(plan(mock, { id: "win3", expectedProfitWei: clamped }));
     assert.equal(r.outcome, "BROADCAST", JSON.stringify(r));
-    mock.mine(r.txHash, 1, 210_000n, 4n * GWEI);
-    const l1Paid = 6n * 10n ** 14n;
-    mock.state.receipts.get(r.txHash).l1Fee = S.toQuantity(l1Paid);
-    let out = await session.reconcile(8453);
-    const cost = 210_000n * 4n * GWEI + l1Paid;
-    assert.equal(out.state, "MINED_SUCCESS_NET_LOSS", JSON.stringify(out));
-    assert.equal(out.gasCostWei, cost.toString());
-    assert.deepEqual(breaker.log, [["revert", "SUCCESS_NET_LOSS", cost - expected]]);
-    // 2. the same plan landing at the expected price is a plain success (no charge)
-    r = await session.executeOne(plan(mock, { id: "win", expectedProfitWei: expected }));
-    mock.mine(r.txHash, 1, 210_000n, GWEI / 100n);
-    mock.state.receipts.get(r.txHash).l1Fee = S.toQuantity(10n ** 12n);
-    out = await session.reconcile(8453);
-    assert.equal(out.state, "MINED_SUCCESS", JSON.stringify(out));
-    assert.equal(breaker.log.at(-1)[0], "success");
-    assert.equal(breaker.log.length, 2);
   } finally {
     session.close();
   }

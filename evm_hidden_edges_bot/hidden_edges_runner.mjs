@@ -1811,6 +1811,11 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
         liquidatorSubAccountId: cfg.euler.liquidatorSubAccountId,
       });
     } catch (err) {
+      if (err?.transport === true || err?.provider === true) {
+        // every read endpoint failed to answer (after failover): not a route problem, the start is retried later
+        session.close();
+        throw new LiveSignerError("RPC_UNAVAILABLE", `Euler route profitToken check could not be read (nothing was signed): ${String(err?.message ?? "").slice(0, 160)}`);
+      }
       problems = [`PROFIT_TOKEN_UNREADABLE: ${String(err?.message ?? "").slice(0, 160)}`];
     }
     if (problems.length) {

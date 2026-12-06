@@ -448,6 +448,9 @@ export function evaluatePreLiquidation(rawPos, rawCfg = MORPHO_DEFAULTS, nowMs =
     economics: econ,
     seizedCollateralRaw,
     executableNetProfitUsdMicro: executable ? econ.netProfitUsdMicro : 0n,
+    // W68 round 4: the same figure BEFORE gas (still net of the DEX cost and the flash fee). The live signer deducts the
+    // landed gas itself, so it must be handed this one; the net-after-gas figure is a ranking hint only.
+    executableProfitBeforeGasUsdMicro: executable ? econ.netProfitUsdMicro + econ.gasCostUsdMicro : 0n,
     telemetryTimestampMs: pos.timestampMs,
   };
 }
@@ -479,6 +482,7 @@ export function planPreLiquidation(result, cfg = MORPHO_DEFAULTS) {
     firesBeforeStandardHfBreach: result.firesBeforeStandardHfBreach,
     minProfitUsdMicro: c.minNetProfitUsdMicro,
     expectedNetUsdMicro: result.executableNetProfitUsdMicro,
+    expectedGrossUsdMicro: result.executableProfitBeforeGasUsdMicro ?? 0n,
     forecast: result.forecast,
     calldata,
     abiSignature: ABI.preLiquidate.sig,
@@ -803,6 +807,8 @@ export function sizeMorphoCandidate(pos, result, sizing, { nativePriceUsdWad, ba
       repayAssets: p.optimalRepayAssets,
       seizedAssets: p.seizedCollateralAssets ?? 0n,
       expectedNetProfitWei: p.netProfitWei ?? 0n,
+      // W68 round 4: before gas (net of swap + flash fee): what the live signer gates on; it deducts landed gas itself
+      expectedGrossProfitWei: typeof p.grossProfitWei === "bigint" ? p.grossProfitWei : null,
       expectedNetUsdMicro: weiToUsdMicroFloor(p.netProfitWei ?? 0n, nativePriceUsdWad),
       priorityBidWei: p.priorityFeeWei,
       naiveFullRepayNetWei: p.naive?.netProfitWei ?? null,
@@ -819,11 +825,12 @@ export function sizeMorphoCandidate(pos, result, sizing, { nativePriceUsdWad, ba
     const repaid = toAssetsUp(repaidShares, pos.totalBorrowAssets, pos.totalBorrowShares);
     const fee = mulDivCeil(repaid, out.flashFeeBps, BPS);
     const gross = cpmmOut(pos.exitCpmm, seized) - repaid - fee;
-    const net = loanRawToWei(gross, pos.loanDecimals, priceNativeWad) - gasUnits * baseFeePerGasWei;
+    const grossWei = loanRawToWei(gross, pos.loanDecimals, priceNativeWad);
+    const net = grossWei - gasUnits * baseFeePerGasWei;
     const bid = profitSharePriorityFee({ netProfitWei: net, bidShareBps: sizing.bidShareBps, maxPriorityCapWei: sizing.maxPriorityCapWei, gasUnits });
     const fin = {
       ...out, seizedAssets: seized, repayAssets: repaid, repaidShares, repayableShares: terms.repayableShares,
-      expectedNetProfitWei: net, expectedNetUsdMicro: weiToUsdMicroFloor(net, nativePriceUsdWad), priorityBidWei: bid.priorityFeeWei,
+      expectedNetProfitWei: net, expectedGrossProfitWei: grossWei, expectedNetUsdMicro: weiToUsdMicroFloor(net, nativePriceUsdWad), priorityBidWei: bid.priorityFeeWei,
       seizeClampedBy: out.seizedAssets - seized,
     };
     if (!(net > 0n)) return { ...fin, executable: false, reason: "NOT_PROFITABLE_AFTER_CONTRACT_ROUNDING", priorityBidWei: 0n };
@@ -985,13 +992,11 @@ export function morphoDiscoveryRequestBudget(overlapBlocks, chunk) {
   return Number(need < BigInt(MORPHO_DISCOVERY_MAX_REQUESTS) ? BigInt(MORPHO_DISCOVERY_MAX_REQUESTS) : need > bound ? bound : need);
 }
 /**
- * The tip reserve while catching up (the new blocks alone need the whole budget or more). In steady state the reserve is
- * every request the new blocks need at this cycle's span (morphoDiscoveryTipReserve; W68 round 3, P2-3: a fixed 2
- * starved the tip whenever a cycle brought more than 2 x chunk new blocks, e.g. +30 blocks a cycle at 100 ms behind a
- * 10-block provider cap).
+ * Kept for callers and tests of round 3. Since W68 round 4 the tip is read FIRST in every cycle, so no request is held
+ * back for it any more; morphoDiscoveryTipReserve still counts the windows a tip needs at a span.
  */
 export const MORPHO_DISCOVERY_TIP_RESERVE = 2;
-/** The requests the tip reserve keeps for `newBlocks` new blocks at span `chunk`: ceil(newBlocks / chunk), >= 0. */
+/** The windows `newBlocks` new blocks need at span `chunk`: ceil(newBlocks / chunk), >= 0, bounded. */
 export function morphoDiscoveryTipReserve(newBlocks, chunk) {
   const n = BigInt(newBlocks);
   const c = BigInt(chunk);
@@ -1004,171 +1009,322 @@ export function morphoDiscoveryTipReserve(newBlocks, chunk) {
 export const MORPHO_DISCOVERY_CEILING_FORGET_READS = 16;
 /** Consecutive DISCOVERY_HEAD_LAGGING cycles after which the stored range is dropped and the window read afresh. */
 export const MORPHO_DISCOVERY_LAG_RESET_CYCLES = 64;
+/**
+ * W68 round 4 (latency): eth_getLogs windows of one market issued together as one wave. Independent block ranges of
+ * one pass are read concurrently instead of one after another, so a cycle costs a few round trips, not one per window.
+ */
+export const MORPHO_DISCOVERY_WAVE_WIDTH = 8;
+/** Waves per market per cycle after the tip (overlap re-read + backfill); the tip itself is bounded only by the budget. */
+export const MORPHO_DISCOVERY_MAX_WAVES = 8;
+/** Windows (at the accepted span) of the previous cycle's tip that are read again with this cycle's tip (hot band). */
+export const MORPHO_DISCOVERY_HOT_WINDOWS = 4;
 
 /**
  * Borrow-log discovery of one market over the window [head - maxBlocks + 1, head], incremental when `seen` (one object
  * per market, kept across cycles) is given. `seen` holds exactly what was read: byBlock (block -> borrowers) for the
- * contiguous scanned range [lo, hi], `fin` (every scanned block below it was read at least `overlapBlocks` deep and is never
- * read again), `chunk` (the span of the next read), `ceil` (the smallest span refused since it was last forgotten)
- * and `okRun` (accepted reads since the last refusal).
+ * contiguous scanned range [lo, hi]; `fin` (every stored block below it was read at least `overlapBlocks` deep and is
+ * never read again); `gap` (null or [a, b]: a run above `fin` that was also read that deep); `cursor` (where the
+ * rolling re-read resumes); `chunk` (the span the next probe may ask), `acceptedChunk` (the largest span the provider
+ * last accepted), `ceil` (the smallest span refused since it was last forgotten), `lastCeil` (a forgotten `ceil` not yet
+ * re-probed), `okRun` and `prevHi` (`hi` before the previous cycle's tip read).
  *
- *   tail      [max(windowStart, fin), head] is read again every cycle, oldest block first, and REPLACES what was stored
- *             for those blocks: new blocks, plus everything first read shallower than the reorg overlap. A Borrow
- *             that a reorg moved or removed moves or disappears here too.
- *   backfill  [windowStart, lo - 1], newest block first: the part of the window an earlier cycle could not read.
- *   chunks    every read is at most `chunk` blocks. A range-limit answer halves the span just asked (down to 1 block),
- *             remembers it as `ceil` and retries the same position, so a lag larger than the provider's cap is walked,
- *             never retried whole. Every accepted read doubles `chunk` (capped at the window) while the doubled span
- *             stays under `ceil`; after MORPHO_DISCOVERY_CEILING_FORGET_READS accepted reads `ceil` is forgotten, so a
- *             transient burst of range-limit answers never leaves the scan permanently slower than the tail it must
- *             read. A cycle that had to halve stops at its first accepted backfill chunk; later cycles finish it.
- *             An answer that the window is beyond the endpoint's head is an error, never a range limit.
+ * Order of one cycle (W68 round 4): the tip, then the reorg overlap, then the backfill. Nothing older ever delays the
+ * tip read.
+ *   tip       [hot, head], ascending, at the accepted span and never a probe above it: the blocks new since the last
+ *             cycle plus the hot band (the previous cycle's new blocks, at most MORPHO_DISCOVERY_HOT_WINDOWS windows),
+ *             so a reorg of the last tip is seen the next cycle. Its windows go out together (MORPHO_DISCOVERY_WAVE_WIDTH
+ *             per wave): a steady cycle reads its tip in one round trip. Bounded only by the request budget.
+ *   re-read   [max(windowStart, fin), hot - 1] with what is left (at most MORPHO_DISCOVERY_MAX_WAVES waves), oldest first,
+ *             replacing what was stored: everything first read shallower than the overlap. `gap` is skipped. When the
+ *             whole re-read does not fit, it resumes next cycle at `cursor`, which is persisted at every step of the
+ *             pass (a budget cut, a wave cap, an error and a same-head cycle alike), so the overlap is re-read end to
+ *             end over consecutive cycles instead of restarting at `fin`.
+ *   backfill  [windowStart, lo - 1], newest first, with what is left: the part of the window no cycle has read yet.
+ *   settle    every block read at least `overlapBlocks` below this head is settled: `fin` moves over it when nothing
+ *             unsettled lies below, otherwise it joins `gap` (one run; another run is simply re-read later).
+ *   chunks    a wave's windows use the accepted span; outside the tip, when `chunk` is above it, the LAST window of a
+ *             wave asks `chunk` (a refused probe costs one request, never the wave). A range-limit answer halves the
+ *             span just asked (down to 1 block), remembers it as `ceil` and retries that position; an accepted probe
+ *             doubles `chunk` while the doubled span stays under `ceil`; after MORPHO_DISCOVERY_CEILING_FORGET_READS
+ *             accepted reads `ceil` is forgotten. Only a wave's accepted prefix is stored. An answer that the window
+ *             is beyond the endpoint's head is an error, never a range limit. A cycle that had to halve stops its
+ *             backfill after one wave.
  *   head      no read ever asks for a block above this cycle's head. A head below the stored range by more than one
- *             block (a lagging endpoint, after the window moved past what this head can see) reads nothing, keeps
- *             the stored range as it is and reports DISCOVERY_HEAD_LAGGING: the scan resumes when the head reaches it
- *             (after MORPHO_DISCOVERY_LAG_RESET_CYCLES such cycles in a row it starts over at the head it is given).
- *   bounds    at most morphoDiscoveryRequestBudget(overlapBlocks, chunk) requests per cycle (16 unless the overlap
- *             needs more reads at this span; never above MORPHO_DISCOVERY_MAX_REQUESTS_BOUND); blocks below the window
- *             are dropped.
- *   tip       the re-read of the stored tail [fin, previous hi] never starves the new blocks: when the next re-read
- *             would leave fewer requests than the new blocks need (morphoDiscoveryTipReserve: ceil(new blocks / chunk);
- *             MORPHO_DISCOVERY_TIP_RESERVE while catching up, when that alone is the whole budget), the re-read stops
- *             there and the new blocks up to the head are read, so the tip is scanned every cycle.
- *             `fin` then stays where the re-read stopped and the cycle reports DISCOVERY_BEHIND (never complete).
- *   rolling   (W68 round 3, P2-3) a cut re-read leaves `cursor` where it stopped. When the whole tail cannot fit this
- *             cycle's budget, the next cycle resumes the re-read at `cursor` (not at `fin`), so the overlap is re-read
- *             end to end over consecutive cycles and a shallow reorg near the tip is seen within a few cycles instead
- *             of only once it sinks to `fin`. A pass that reaches the previous hi clears `cursor` and the next pass
- *             starts again at `fin` (the only start that moves `fin`). A cycle that started at `cursor` did not re-read
- *             [fin, cursor) and is never complete (DISCOVERY_BEHIND).
+ *             block reads nothing, keeps the stored range and reports DISCOVERY_HEAD_LAGGING (after
+ *             MORPHO_DISCOVERY_LAG_RESET_CYCLES such cycles in a row it starts over at the head it is given).
+ *   bounds    at most morphoDiscoveryRequestBudget(overlapBlocks, accepted span) requests per cycle.
  *
  * Invariant: when a cycle returns no error and no backlog, [lo, hi] is the whole window and the borrowers are exactly
- * those of a stateless scan of that window at this head, as long as no reorg replaces a block more than `overlapBlocks` below the
- * highest head already scanned (a head further back than `fin`, or a gap wider than the window, starts over). Any
- * other cycle returns the borrowers already known, the error, and the count of window blocks still unread. With no
- * `seen` the same code is one stateless scan. Never throws.
+ * those of a stateless scan of that window at this head, as long as no reorg replaces a block more than `overlapBlocks`
+ * below the highest head already scanned. Any other cycle returns the borrowers already known, the error, the count of
+ * window blocks still unread and its coverage. Every cycle reports `waves` (sequential eth_getLogs round trips),
+ * `requests` and `coverage` ({ tip: [from, to] read this cycle, reread: [from, to] re-read this cycle, fin, cursor,
+ * lo, hi, complete }). With no `seen` the same code is one stateless scan. Never throws.
  */
-async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumber: head, maxBlocks, seen = null, overlapBlocks = MORPHO_DISCOVERY_OVERLAP_BLOCKS }) {
+export async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumber: head, maxBlocks, seen = null, overlapBlocks = MORPHO_DISCOVERY_OVERLAP_BLOCKS }) {
   const win = BigInt(maxBlocks);
   const start = head >= win ? head - win + 1n : 0n;
   const deep = head >= overlapBlocks ? head + 1n - overlapBlocks : 0n;
   const st = seen ?? {};
+  const isBig = (v) => typeof v === "bigint";
   const lagged = st.byBlock instanceof Map && st.lo > head + 1n && Number.isSafeInteger(st.lagRun) && st.lagRun >= MORPHO_DISCOVERY_LAG_RESET_CYCLES;
-  if (!(st.byBlock instanceof Map) || st.hi < start || head < st.fin || lagged) Object.assign(st, { lo: head + 1n, hi: head, fin: head + 1n, byBlock: new Map(), lagRun: 0 });
+  if (!(st.byBlock instanceof Map) || st.hi < start || head < st.fin || lagged) {
+    Object.assign(st, { lo: head + 1n, hi: head, fin: head + 1n, byBlock: new Map(), lagRun: 0, cursor: null, gap: null, prevHi: null });
+  }
   if (!(st.chunk >= 1n && st.chunk <= win)) st.chunk = win;
-  if (!(typeof st.ceil === "bigint" && st.ceil > st.chunk)) st.ceil = null;
+  if (!(isBig(st.acceptedChunk) && st.acceptedChunk >= 1n && st.acceptedChunk <= st.chunk)) st.acceptedChunk = isBig(st.acceptedChunk) && st.acceptedChunk > st.chunk ? st.chunk : null;
+  if (!(isBig(st.ceil) && st.ceil > st.chunk)) st.ceil = null;
+  if (!(isBig(st.lastCeil) && st.lastCeil > 1n)) st.lastCeil = null;
   if (!(Number.isSafeInteger(st.okRun) && st.okRun >= 0)) st.okRun = 0;
+  if (!isBig(st.cursor)) st.cursor = null;
+  if (!(Array.isArray(st.gap) && st.gap.length === 2 && isBig(st.gap[0]) && isBig(st.gap[1]) && st.gap[0] <= st.gap[1])) st.gap = null;
+  if (!isBig(st.prevHi)) st.prevHi = null;
   const known = () => [...new Set([...st.byBlock.values()].flatMap((set) => [...set]))];
+  const coverage = { tip: null, reread: null, fin: st.fin, cursor: st.cursor, lo: st.lo, hi: st.hi, complete: false };
   if (st.lo > head + 1n) {
-    // A lagging endpoint: the stored range starts above this head (the window moved past what it can see). Nothing
-    // between this head and the stored range was ever read, so this cycle cannot be complete. Read nothing (no window
-    // above the head is ever asked), move nothing back, and resume once the head reaches the stored range. An endpoint
-    // that stays behind for MORPHO_DISCOVERY_LAG_RESET_CYCLES cycles in a row (the higher head was the wrong one) is
-    // answered by reading this head's window afresh, never by stitching the two together.
+    // A lagging endpoint: the stored range starts above this head. Read nothing, move nothing back, resume once the
+    // head reaches the stored range (or start over after MORPHO_DISCOVERY_LAG_RESET_CYCLES cycles in a row).
     st.lagRun = (Number.isSafeInteger(st.lagRun) ? st.lagRun : 0) + 1;
     return {
       borrowers: known(),
       error: { code: "DISCOVERY_HEAD_LAGGING", detail: `head ${head} is below the scanned range starting at ${st.lo}; the scan resumes when the head reaches it` },
-      backlog: head - start + 1n,
+      backlog: head - start + 1n, waves: 0, requests: 0, coverage,
     };
   }
   st.lagRun = 0;
   for (const blk of st.byBlock.keys()) if (blk < start) st.byBlock.delete(blk);
   if (st.lo < start) st.lo = start;
   let requests = 0;
+  let waves = 0;
   let halved = false;
   let error = null;
   const chunk0 = st.chunk; // a cycle "had to halve" only when it ends below the span it started with
-  const budget = morphoDiscoveryRequestBudget(overlapBlocks, chunk0);
-  let rereadCut = false;
-  /** Read one accepted chunk at the low (or, fromTop, the high) end of [from, to] and store it; returns its bounds. */
-  const readChunk = async (from, to, fromTop) => {
-    if (to > head) throw new SafetyError("DISCOVERY_HEAD_LAGGING", "a log window above this cycle's head is never asked");
-    for (;;) {
-      const span = to - from + 1n < st.chunk ? to - from + 1n : st.chunk;
-      const [a, b] = fromTop ? [to - span + 1n, to] : [from, from + span - 1n];
-      if (requests >= budget) throw new SafetyError("DISCOVERY_BEHIND", "eth_getLogs request budget of this cycle is spent; the scan resumes next cycle");
-      requests += 1;
-      try {
-        const fresh = await borrowSightings({ rpc, morpho, marketId, fromBlock: a, toBlock: b, strictBlocks: seen !== null });
-        for (const blk of st.byBlock.keys()) if (blk >= a && blk <= b) st.byBlock.delete(blk);
-        for (const [blk, set] of fresh) st.byBlock.set(blk, set);
-        // an accepted read lets the span grow back toward the window (a cap can be transient); a refused span is not
-        // asked again until enough reads were accepted to forget it
-        st.okRun += 1;
-        if (st.ceil !== null && st.okRun >= MORPHO_DISCOVERY_CEILING_FORGET_READS) st.ceil = null;
-        const grown = st.chunk * 2n < win ? st.chunk * 2n : win;
-        if (grown > st.chunk && (st.ceil === null || grown < st.ceil)) st.chunk = grown;
-        return [a, b];
-      } catch (e) {
-        if (span <= 1n || !isLogRangeLimitError(e)) throw e;
-        st.chunk = span / 2n;
-        st.ceil = st.ceil !== null && st.ceil < span ? st.ceil : span;
-        st.okRun = 0;
-        // a refused re-probe of a forgotten ceiling (the span grew this cycle, then fell back to where it began) is
-        // not a new limit: it never stops the backfill
-        if (st.chunk < chunk0) halved = true;
-      }
+  const budget = morphoDiscoveryRequestBudget(overlapBlocks, st.acceptedChunk ?? chunk0);
+  const behind = (why) => new SafetyError("DISCOVERY_BEHIND", why);
+
+  /** Blocks [p, q] were read at least `overlapBlocks` deep at this head: move `fin` over them or record them as `gap`. */
+  const settle = (p, q) => {
+    if (q < p) return;
+    if (st.fin >= p) {
+      if (q + 1n > st.fin) st.fin = q + 1n;
+    } else if (st.gap === null) {
+      st.gap = [p, q];
+    } else if (p <= st.gap[1] + 1n && q + 1n >= st.gap[0]) {
+      st.gap = [p < st.gap[0] ? p : st.gap[0], q > st.gap[1] ? q : st.gap[1]];
+    }
+    if (st.gap !== null && st.gap[0] <= st.fin) {
+      if (st.gap[1] + 1n > st.fin) st.fin = st.gap[1] + 1n;
+      st.gap = null;
     }
   };
-  let midTail = false;
-  try {
-    const hiBefore = st.hi;
-    const tail0 = st.fin > start ? st.fin : start;
-    let from = tail0;
-    const newBlocks = head > hiBefore ? head - hiBefore : 0n;
-    if (typeof st.cursor === "bigint" && st.cursor > tail0 && st.cursor <= hiBefore) {
-      // resume the rolling re-read where the last cut left it, unless this cycle can afford the whole tail from `fin`
-      const tailNeed = morphoDiscoveryTipReserve(hiBefore + 1n - tail0, st.chunk) + morphoDiscoveryTipReserve(newBlocks, st.chunk);
-      if (tailNeed > budget) {
-        from = st.cursor;
-        midTail = true;
+
+  /**
+   * One wave over [from, to]: consecutive windows (ascending, or newest first with `fromTop`) issued together. Returns
+   * the far end of the accepted prefix (ascending: its highest block; fromTop: its lowest), or null when the first
+   * window was refused for its size (the span shrinks; retry the same position). Any other failure is thrown after the
+   * accepted prefix is stored. The windows:
+   *   - no accepted span yet (cold start, or the accepted span itself was refused): ONE window at `chunk`, halving on
+   *     each refusal, one request per step;
+   *   - growing with no known limit (no `ceil`, none forgotten) through a range wider than a wave at the accepted span:
+   *     ONE window at `chunk`, doubling per accepted read (a burst recovery costs a few requests, not one per block);
+   *   - a range wider than the accepted span but no wider than `chunk` (`probe` or `cover`): ONE window over all of it
+   *     (a steady short tail stays one request, and the accepted span grows back to what the provider takes);
+   *   - otherwise up to MORPHO_DISCOVERY_WAVE_WIDTH windows at the accepted span, the LAST one asking `chunk` when it
+   *     is above (`probe`): a refused probe costs one request, never the wave. The tip alone never probes.
+   */
+  const wave = async (from, to, { fromTop = false, probe = true, cover = probe } = {}) => {
+    if (to > head) throw new SafetyError("DISCOVERY_HEAD_LAGGING", "a log window above this cycle's head is never asked");
+    const left = budget - requests;
+    if (left <= 0) throw behind("eth_getLogs request budget of this cycle is spent; the scan resumes next cycle");
+    const acc = st.acceptedChunk;
+    const range = to - from + 1n;
+    const covering = acc !== null && cover && st.chunk > acc && range > acc && range <= st.chunk;
+    const growing = !covering && acc !== null && probe && st.chunk > acc && st.ceil === null && st.lastCeil === null && to - from + 1n > acc * BigInt(MORPHO_DISCOVERY_WAVE_WIDTH);
+    const single = acc === null || growing || covering;
+    const n = single ? 1 : Math.min(MORPHO_DISCOVERY_WAVE_WIDTH, left);
+    const probeLast = !single && probe && st.chunk > acc;
+    const wins = [];
+    let lo = from;
+    let hi = to;
+    for (let i = 0; i < n && lo <= hi; i++) {
+      const asked = single || (probeLast && i === n - 1) ? st.chunk : acc;
+      const span = asked > hi - lo + 1n ? hi - lo + 1n : asked;
+      const full = span === asked; // a window cut short by the range end proves nothing about the provider's cap
+      if (fromTop) {
+        wins.push([hi - span + 1n, hi, full]);
+        hi -= span;
+      } else {
+        wins.push([lo, lo + span - 1n, full]);
+        lo += span;
       }
     }
-    st.cursor = null;
+    requests += wins.length;
+    waves += 1;
+    const got = await Promise.allSettled(wins.map(([a, b]) => borrowSightings({ rpc, morpho, marketId, fromBlock: a, toBlock: b, strictBlocks: seen !== null })));
+    let reach = null;
+    let refused = false;
+    for (let i = 0; i < wins.length; i++) {
+      const [a, b, full] = wins[i];
+      const span = b - a + 1n;
+      const r = got[i];
+      if (r.status === "fulfilled") {
+        for (const blk of st.byBlock.keys()) if (blk >= a && blk <= b) st.byBlock.delete(blk);
+        for (const [blk, set] of r.value) st.byBlock.set(blk, set);
+        st.okRun += 1;
+        // an accepted window wider than the accepted span raises it (cut short or not: the provider took that width);
+        // with no accepted span yet, only a full window sets it (a 3-block tip read says nothing about the cap)
+        if (st.acceptedChunk === null ? full : span > st.acceptedChunk) st.acceptedChunk = span;
+        // a full window at or above a remembered limit proves the limit gone
+        if (full && st.ceil !== null && span >= st.ceil) st.ceil = null;
+        if (full && st.lastCeil !== null && span >= st.lastCeil) st.lastCeil = null;
+        reach = fromTop ? a : b;
+        continue;
+      }
+      const e = r.reason;
+      if (span <= 1n || !isLogRangeLimitError(e)) throw e;
+      refused = true;
+      // a refused span above the accepted one falls back to the accepted span (a window cut short by the range end
+      // may be refused between the two); at or below it, a cap shrank: halve
+      let half = span / 2n;
+      if (st.acceptedChunk !== null && st.acceptedChunk < span && st.acceptedChunk > half) half = st.acceptedChunk;
+      if (half < st.chunk) st.chunk = half;
+      // the accepted span itself was refused (the provider's cap shrank): the span is unknown again, so the next waves
+      // ask one window at a time (sequential halving, one request per step) until one is accepted
+      if (st.acceptedChunk !== null && st.acceptedChunk >= span) st.acceptedChunk = null;
+      st.ceil = st.ceil !== null && st.ceil < span ? st.ceil : span;
+      st.lastCeil = null;
+      st.okRun = 0;
+      // a refused re-probe of a forgotten ceiling (the span grew, then fell back to where it began) is not a new limit
+      if (st.chunk < chunk0) halved = true;
+      break; // only the accepted prefix counts; later windows of this wave are not stored
+    }
+    if (st.ceil !== null && st.okRun >= MORPHO_DISCOVERY_CEILING_FORGET_READS) {
+      // forget the limit, but remember it: the next growth re-probes it as the last window of a flat wave
+      st.lastCeil = st.ceil;
+      st.ceil = null;
+    }
+    if (reach !== null && !refused) {
+      const grown = st.chunk * 2n < win ? st.chunk * 2n : win;
+      if (grown > st.chunk && (st.ceil === null || grown < st.ceil)) st.chunk = grown;
+    }
+    if (st.acceptedChunk !== null && st.acceptedChunk > st.chunk) st.acceptedChunk = st.chunk;
+    return reach;
+  };
+
+  const hiBefore = st.hi;
+  const tail0 = st.fin > start ? st.fin : start;
+  const accSpan = st.acceptedChunk ?? st.chunk;
+  const windowsFor = (blocks) => (blocks > 0n ? (blocks + accSpan - 1n) / accSpan : 0n);
+  const width = BigInt(MORPHO_DISCOVERY_WAVE_WIDTH);
+  let hot = hiBefore + 1n;
+  let combined = false;
+  if (st.acceptedChunk !== null && st.gap === null && tail0 <= hiBefore && windowsFor(head + 1n - tail0) <= width && windowsFor(head + 1n - tail0) <= BigInt(budget)) {
+    // the whole tail and the tip fit one wave: read them together (a steady 12 s chain stays one round trip)
+    hot = tail0;
+    combined = true;
+  } else if (st.prevHi !== null && st.prevHi < hiBefore && head > hiBefore) {
+    // the hot band: the previous cycle's new blocks, in what the tip leaves of the first wave (at most
+    // MORPHO_DISCOVERY_HOT_WINDOWS windows), re-read with this cycle's tip so a reorg of the last tip is seen next cycle
+    const room = width - windowsFor(head - hiBefore);
+    const hotWin = room <= 0n ? 0n : room < BigInt(MORPHO_DISCOVERY_HOT_WINDOWS) ? room : BigInt(MORPHO_DISCOVERY_HOT_WINDOWS);
+    const hotSpan = accSpan * hotWin;
+    const want = st.prevHi + 1n > hiBefore + 1n - hotSpan ? st.prevHi + 1n : hiBefore + 1n - hotSpan;
+    hot = want > tail0 ? want : tail0;
+    if (hot > hiBefore + 1n) hot = hiBefore + 1n;
+  }
+  let rereadTo = hot - 1n < head ? hot - 1n : head;
+  let rereadDone = tail0 > rereadTo; // nothing stored needs a re-read
+  let tipDone = hot > head;
+  let rereadFrom = null;
+  let rereadReach = null;
+  let rereadStart = tail0; // where a pass from `fin` begins (later when a refused one-wave read already covered more)
+  try {
+    // ---- 1. the tip (with the hot band), first ---------------------------------------------------------------------
+    let from = hot;
     while (from <= head) {
-      if (!rereadCut && from <= hiBefore && head > hiBefore) {
-        // the tip first: stop the re-read where it would leave the new blocks without their requests
-        // steady state (the new blocks fit this cycle's budget): reserve every request they need. Catch-up (they do
-        // not): keep the small fixed reserve so the short overlap re-read and the new blocks are read as one contiguous
-        // pass, which moves `fin` along with `hi` (a full reserve would take the whole budget and never settle `fin`)
-        const tipNeed = morphoDiscoveryTipReserve(newBlocks, st.chunk);
-        const reserve = tipNeed < budget ? tipNeed : MORPHO_DISCOVERY_TIP_RESERVE;
-        if (requests + 1 + reserve > budget) {
-          rereadCut = true;
-          st.cursor = from; // the next cycle resumes the re-read here (rolling), not at `fin`
-          from = hiBefore + 1n;
-          continue;
+      const b = await wave(from, head, { probe: false, cover: combined });
+      if (b === null) {
+        if (combined && from <= hiBefore && head > hiBefore) {
+          // the one-wave read of tail + tip was refused (the provider's cap shrank): the tip goes first after all; the
+          // stored tail from here on is left to the re-read below (what this cycle already read stays read)
+          combined = false;
+          rereadStart = from;
+          hot = hiBefore + 1n;
+          from = hot;
+          rereadTo = hiBefore < head ? hiBefore : head;
+          rereadDone = rereadStart > rereadTo;
         }
+        continue;
       }
-      const [, b] = await readChunk(from, head, false);
       if (b > st.hi) st.hi = b;
-      if (!rereadCut && !midTail) {
-        // `fin` moves only over a contiguous re-read from `fin`: never past a stored block this cycle skipped
-        const settled = b + 1n < deep ? b + 1n : deep;
-        if (settled > st.fin) st.fin = settled;
-      }
+      settle(from, b < deep ? b : deep - 1n);
+      coverage.tip = [hot, b];
       from = b + 1n;
     }
-    if (rereadCut) throw new SafetyError("DISCOVERY_BEHIND", `the reorg-overlap re-read stopped at block ${st.cursor ?? st.fin} to scan the tip; it resumes there next cycle`);
+    tipDone = true;
+    if (combined && tail0 <= hiBefore) {
+      st.cursor = null; // the whole tail was read with the tip
+      rereadDone = true;
+    }
+    // ---- 2. the reorg-overlap re-read, rolling, with what is left --------------------------------------------------
+    if (!rereadDone) {
+      const left = Math.min(budget - requests, MORPHO_DISCOVERY_MAX_WAVES * MORPHO_DISCOVERY_WAVE_WIDTH);
+      let pos = rereadStart;
+      let rolling = false;
+      if (st.cursor !== null && st.cursor > rereadStart && st.cursor <= rereadTo) {
+        const need = morphoDiscoveryTipReserve(rereadTo + 1n - tail0, st.acceptedChunk ?? st.chunk);
+        if (need > left) {
+          pos = st.cursor;
+          rolling = true;
+        }
+      }
+      rereadFrom = pos;
+      const wavesAtStart = waves;
+      for (;;) {
+        while (st.gap !== null && pos >= st.gap[0] && pos <= st.gap[1]) pos = st.gap[1] + 1n;
+        if (pos > rereadTo) break;
+        st.cursor = pos; // persisted before every read: any cut, cap or error resumes here next cycle
+        if (requests >= budget || (st.acceptedChunk !== null && waves - wavesAtStart >= MORPHO_DISCOVERY_MAX_WAVES)) throw behind(`the reorg-overlap re-read stopped at block ${pos}; it resumes there next cycle`);
+        const to = st.gap !== null && st.gap[0] > pos && st.gap[0] <= rereadTo ? st.gap[0] - 1n : rereadTo;
+        const b = await wave(pos, to);
+        if (b === null) continue;
+        settle(pos, b < deep ? b : deep - 1n);
+        rereadReach = b;
+        pos = b + 1n;
+      }
+      st.cursor = null;
+      rereadDone = !rolling;
+      if (rolling) throw behind(`the rolling reorg-overlap re-read pass reached the tip; the next pass restarts at block ${st.fin}`);
+    }
     if (st.hi > head) {
       // this head is behind the last scan (a lagging endpoint): the answer is this head's window, nothing above it
       for (const blk of st.byBlock.keys()) if (blk > head) st.byBlock.delete(blk);
       st.hi = head;
     }
+    // ---- 3. the backfill, newest first, with what is left ------------------------------------------------------------
+    const wavesAtBackfill = waves;
     while (st.lo > start) {
-      const [a, b] = await readChunk(start, st.lo - 1n, true);
+      if (st.acceptedChunk !== null && waves - wavesAtBackfill >= MORPHO_DISCOVERY_MAX_WAVES) throw behind("the backfill wave cap of this cycle is spent; the scan resumes next cycle");
+      const b = st.lo - 1n;
+      const a = await wave(start, b, { fromTop: true });
+      if (a === null) continue;
       st.lo = a;
-      const shallow = a > deep ? a : deep; // blocks of this chunk at or above `deep` were read shallow: the tail re-reads them
+      const shallow = a > deep ? a : deep; // blocks of this read at or above `deep` were read shallow: the re-read covers them
       if (b >= deep && shallow < st.fin) st.fin = shallow;
       if (halved) break;
     }
-    if (midTail) throw new SafetyError("DISCOVERY_BEHIND", `the rolling reorg-overlap re-read pass reached the tip; the next pass restarts at block ${st.fin}`);
   } catch (e) {
     error = { code: e?.code || "DISCOVERY_FAILED", detail: String(e?.message ?? e).slice(0, 120) };
   }
+  if (!tipDone && error === null) error = { code: "DISCOVERY_BEHIND", detail: "the tip read did not reach the head" };
+  if (st.hi < head && error === null) error = { code: "DISCOVERY_BEHIND", detail: `the tip read stopped ${head - st.hi} blocks below the head` };
+  if (st.gap !== null && (st.gap[1] < st.fin || st.gap[0] > st.hi)) st.gap = null;
+  if (st.cursor !== null && (st.cursor <= st.fin || st.cursor > st.hi)) st.cursor = null;
+  st.prevHi = head > hiBefore ? hiBefore : st.prevHi;
   const backlog = (st.lo > start ? st.lo - start : 0n) + (head > st.hi ? head - st.hi : 0n);
-  return { borrowers: known(), error, backlog };
+  if (rereadFrom !== null && rereadReach !== null) coverage.reread = [rereadFrom, rereadReach];
+  Object.assign(coverage, { fin: st.fin, cursor: st.cursor, lo: st.lo, hi: st.hi, complete: error === null && backlog === 0n && rereadDone });
+  return { borrowers: known(), error, backlog, waves, requests, coverage };
 }
 
 /** Read market, position, opt-in and PreLiquidation params for every target in two pinned-block multicalls. */
@@ -1225,6 +1381,12 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
 
   const discoveryErrors = [];
   let discoveryBacklogBlocks = 0n; // window blocks no cycle has read yet (a capped provider's backfill in progress)
+  // W68 round 4: what discovery cost and covered this cycle. discoveryWaves = the most sequential eth_getLogs round
+  // trips any one market needed (markets run in parallel), discoveryRequests = all eth_getLogs asked, and
+  // discoveryCoverage = per market { tip, reread, fin, cursor, lo, hi, complete } (block numbers as decimal strings).
+  let discoveryWaves = 0;
+  let discoveryRequests = 0;
+  const discoveryCoverage = [];
   if (cfg.discoveryBlocks > 0) {
     // Borrow-log discovery (on by default, bounded): borrowers of markets we already know a PreLiquidation contract for.
     // Isolated per market so an eth_getLogs failure or provider range cap never drops evaluation of known targets.
@@ -1238,6 +1400,13 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
       });
       if (d.error) discoveryErrors.push({ marketId, ...d.error });
       discoveryBacklogBlocks += d.backlog;
+      if (d.waves > discoveryWaves) discoveryWaves = d.waves;
+      discoveryRequests += d.requests;
+      const c = d.coverage;
+      const s2 = (v) => (v === null || v === undefined ? null : String(v));
+      discoveryCoverage.push({
+        marketId, tip: c.tip ? c.tip.map(String) : null, reread: c.reread ? c.reread.map(String) : null, fin: s2(c.fin), cursor: s2(c.cursor), lo: s2(c.lo), hi: s2(c.hi), complete: c.complete === true,
+      });
       return { marketId, tmpl, borrowers: d.borrowers };
     });
     const extra = [];
@@ -1500,6 +1669,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
     gasPriceWei,
     meta: {
       block: head.number, markets: markets.length, skipped: skipped.length, staticCacheHits, staticCacheMisses, discoveryErrors, discoveryBacklogBlocks,
+      ...(cfg.discoveryBlocks > 0 ? { discoveryWaves, discoveryRequests, discoveryCoverage } : {}),
       ...(morphoIndex ? { morphoIndex } : {}), ...(tierMemory ? { tierDeferred, oracleInvalidated } : {}),
     },
   };
@@ -1596,12 +1766,14 @@ function enrichMorphoScan({ cfg, positions, results, skippedRows = [], gasPriceW
         if (f.status === "SIZED" && f.executable === true && f.seizedAssets > 0n) {
           plan.calldata = ABI.preLiquidate.data([r.borrower, f.seizedAssets, 0n, "0x"]);
           plan.expectedNetProfitWei = f.expectedNetProfitWei;
+          plan.expectedGrossProfitWei = f.expectedGrossProfitWei ?? null; // before gas: what the live signer gates on
           plan.expectedNetUsdMicro = f.expectedNetUsdMicro; // the sized net, never the linear full-repay estimate
           plan.priorityBidWei = f.priorityBidWei;
         } else {
           plan.wouldExecute = false;
           plan.calldata = null;
           plan.expectedNetUsdMicro = 0n;
+          plan.expectedGrossUsdMicro = 0n;
           plan.sizingVeto = f.reason ?? f.status ?? "NOT_EXECUTABLE";
         }
       }

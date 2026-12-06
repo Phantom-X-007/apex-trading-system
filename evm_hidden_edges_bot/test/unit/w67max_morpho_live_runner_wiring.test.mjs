@@ -618,10 +618,14 @@ describe("W67-MAX review P1-3: sized net drives expectedNetUsdMicro and live-pla
     };
     const { plans } = buildMorphoPreLiqPlans({ morphoPlans: out.plans, routes: new Map([[MKT_A, route]]), executorByChain: new Map([[1, addr(0xe5e5)]]), nativeUsdMicro: 3_000_000_000n, chainId: 1 });
     assert.equal(plans.length, 2);
-    // live plans carry the exact sized wei (in watcher order: deep first), never the linear USD estimate
-    assert.deepEqual(plans.map((lp) => lp.expectedProfitWei), out.plans.filter((p) => p.wouldExecute).map((p) => p.expectedNetProfitWei));
-    const best = [...plans].sort((a, b) => (a.expectedProfitWei > b.expectedProfitWei ? -1 : 1))[0];
-    assert.equal(best.expectedProfitWei, deep.expectedNetProfitWei);
+    // live plans carry the exact sized wei (in watcher order: deep first), never the linear USD estimate. W68 round 4:
+    // the signer gates on the sized profit BEFORE gas (it deducts the landed gas itself); the sized net ranks
+    const sized = out.plans.filter((p) => p.wouldExecute);
+    assert.deepEqual(plans.map((lp) => lp.expectedProfitWei), sized.map((p) => p.expectedGrossProfitWei));
+    assert.deepEqual(plans.map((lp) => lp.rankProfitWei), sized.map((p) => p.expectedNetProfitWei));
+    for (const p of sized) assert.ok(p.expectedGrossProfitWei > p.expectedNetProfitWei, "before gas > after gas");
+    const best = [...plans].sort((a, b) => (a.rankProfitWei > b.rankProfitWei ? -1 : 1))[0];
+    assert.equal(best.rankProfitWei, deep.expectedNetProfitWei);
     assert.ok(deep.expectedNetProfitWei > thin.expectedNetProfitWei);
   });
 });

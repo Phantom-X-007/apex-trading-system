@@ -770,8 +770,7 @@ test("sequencer mode (L2): eth_sendRawTransaction only to the configured sequenc
     assert.equal(mock.state.relayLog.length, 0);
     assert.equal(mock.state.sequencerLog[0].hash, r.txHash);
     assert.equal((await session.reconcile(8453)).state, "PENDING_KNOWN", "the sequencer still knows it: wait, never resend");
-    // mined at the L2 price (a 12 gwei default would cost more than the 0.001 ETH gated profit: MINED_SUCCESS_NET_LOSS)
-    mock.mine(r.txHash, 1, 210_000n, GWEI / 100n);
+    mock.mine(r.txHash, 1);
     assert.equal((await session.reconcile(8453)).state, "MINED_SUCCESS");
     session.close();
   } finally {

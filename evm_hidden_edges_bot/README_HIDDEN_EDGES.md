@@ -78,9 +78,14 @@ Scanners that are not configured report `UNCONFIGURED` (never a crash). Run one 
   in chunks; every accepted read doubles the span back toward the window, and a refused span is asked again only after 16
   accepted reads, so a burst of range-limit answers never leaves discovery permanently behind). The per-market, per-cycle
   `eth_getLogs` budget is 16, scaled up to cover the overlap at the provider's span (`morphoDiscoveryRequestBudget`, at most
-  128). The new blocks at the tip are always read first (their requests are reserved: ceil(new blocks / span)); when the
-  rest of the budget cannot re-read the whole overlap, the re-read stops, the cycle is not complete, and the next cycle
-  resumes the re-read where it stopped (a rolling cursor), so the whole overlap is re-read over a few consecutive cycles.
+  128). Each cycle reads the tip first: the new blocks plus the previous cycle's new blocks (the hot band, so a reorg of
+  the last tip is seen the next cycle), in one wave of up to 8 windows sent together, never probing a span above the one
+  the provider last accepted. The overlap re-read and the backfill follow with what is left, also in parallel waves (at
+  most 8 waves each per cycle); when the overlap does not fit, the re-read stops, the cycle is not complete, and the next
+  cycle resumes where it stopped (a rolling cursor kept on every cut), so the whole overlap is re-read over a few
+  consecutive cycles. A steady 12 s / 2 s chain is one request in one wave, as before; 100 ms behind a 10-block cap went
+  from ~124 sequential `eth_getLogs` a cycle to ~8 waves with the tip in the first. Each scan reports `discoveryWaves`,
+  `discoveryRequests` and per-market `discoveryCoverage` (tip and re-read ranges, `fin`, cursor, complete).
   No window above the cycle's head is ever asked: a lagging endpoint whose head is below the range already
   scanned reads nothing and reports `DISCOVERY_HEAD_LAGGING` (never complete) until its head reaches that range (after 64
   such cycles in a row the window of its own head is read afresh). A "beyond current head" answer is an error, never a

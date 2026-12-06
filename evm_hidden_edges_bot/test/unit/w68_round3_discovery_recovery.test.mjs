@@ -113,7 +113,10 @@ describe("W68 round 3 P1-a: a burst of range-limit answers never leaves discover
       refuse = burst; // a short burst on the 65-block tail: 65 -> 32 -> 16 -> 8 -> 4 (-> 2)
       const hit = await scan(cfg, chain, state);
       assert.equal(complete(hit), false, "the burst cycle does not claim completeness");
-      assert.ok(state.discovery.get(MKT).chunk <= 4n, `the burst shrank the chunk to ${state.discovery.get(MKT).chunk}`);
+      // W68 round 4: the tip is read first, so the burst also refuses the 1-block tip read (an error that ends the
+      // cycle, never a range limit) instead of halving the tail all the way down; it still shrinks the chunk
+      assert.ok(state.discovery.get(MKT).chunk < WINDOW, `the burst shrank the chunk to ${state.discovery.get(MKT).chunk}`);
+      refuse = 0; // the burst is over: what the tip-first cycle did not consume never reaches the healthy cycles
       // a healthy provider from here on; a new borrower opens a position at the tip every cycle
       const tip = addr(0xbeef);
       let firstComplete = null;

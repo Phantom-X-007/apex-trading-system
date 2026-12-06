@@ -943,7 +943,23 @@ export async function postJson(url, body, { fetchImpl = globalThis.fetch, timeou
  * balances). Only LIVE_READ_METHODS pass; a send method throws before any I/O. A transport failure moves to the next
  * endpoint; a JSON-RPC error (e.g. a revert) is returned to the caller as a thrown error with `code` / `data` kept.
  */
-export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutMs = 4_000, allow = LIVE_READ_METHODS } = {}) {
+/**
+ * W68 round 4 (P2-3): a JSON-RPC error that belongs to the provider, not to the call: a rate limit (-32005), an
+ * internal error (-32603), a resource that is unavailable or a request that timed out (-32002), or the same said in
+ * words. Another endpoint (or the same one a moment later) can answer it. A contract revert (code 3, revert data, or
+ * "execution reverted") is never one: every endpoint would give the same answer.
+ */
+export function isProviderRpcError(error) {
+  if (!error || typeof error !== "object") return false;
+  const code = Number(error.code);
+  const msg = String(error.message ?? "");
+  if (code === 3 || /revert|invalid opcode|out of gas|gas required exceeds|insufficient funds|nonce/i.test(msg)) return false;
+  if (typeof error.data === "string" && /^0x[0-9a-fA-F]{8,}$/.test(error.data)) return false;
+  if (code === -32005 || code === -32603 || code === -32002) return true;
+  return /rate.?limit|too many requests|limit exceeded|timeout|timed out|header not found|busy|overloaded|unavailable|internal error|upstream|capacity|try again|temporar/i.test(msg);
+}
+
+export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutMs = 4_000, allow = LIVE_READ_METHODS, retryDelayMs = 150 } = {}) {
   const list = (Array.isArray(urls) ? urls : [urls]).map((u) => String(u ?? "").trim()).filter(Boolean);
   if (!list.length) throw new LiveSignerError("NO_RPC", "no read RPC endpoint");
   for (const u of list) {
@@ -955,8 +971,15 @@ export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutM
   async function call(method, params = []) {
     if (!allow.has(method)) throw new LiveSignerError("METHOD_NOT_ALLOWED", `${String(method).slice(0, 40)} is not a live read method`);
     let lastErr = null;
-    for (let attempt = 0; attempt < list.length; attempt++) {
-      const idx = (active + attempt) % list.length;
+    // a provider error fails over to the next endpoint; with a single endpoint it is asked once more after a short pause
+    const attempts = list.length === 1 ? 2 : list.length;
+    const first = active; // every endpoint is tried once from the one that last answered, whatever `active` becomes
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (attempt >= list.length) {
+        if (!lastErr?.provider) break;
+        await new Promise((r) => setTimeout(r, retryDelayMs));
+      }
+      const idx = (first + attempt) % list.length;
       let out;
       try {
         out = await postJson(list[idx], { jsonrpc: "2.0", id: id++, method, params }, { fetchImpl, timeoutMs });
@@ -973,6 +996,12 @@ export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutM
         const e = new LiveSignerError("RPC_ERROR", sanitizeText(out.error.message ?? "rpc error"));
         e.rpcCode = out.error.code;
         e.data = out.error.data;
+        if (isProviderRpcError(out.error)) {
+          // the provider's error, in an HTTP 200: try the next endpoint instead of failing the call
+          e.provider = true;
+          lastErr = e;
+          continue;
+        }
         throw e;
       }
       if (!("result" in out)) {
@@ -2232,9 +2261,10 @@ function createNonceMark(file, fsImpl) {
  *   breaker: { check() -> { ok, reason }, recordRevert({ chainId, gasCostWei, outcome, hash }),
  *              recordSuccess({ chainId, gasCostWei, expectedProfitWei, realizedProfitWei, hash }) }
  *     recordRevert outcomes (W67): REVERTED (gasUsed x effectiveGasPrice), SUCCESS_NET_LOSS (mined status 1 whose measured
- *     realised reward was below its gas: gas - reward; W68: with no probe, a landed cost above the gated expected profit:
- *     cost - expected; a chargeUnknown probe that could not be read: the whole cost), UNKNOWN_OUTCOME (nonce consumed, no receipt on any endpoint:
- *     gasLimit x maxFeePerGas). A measured winner calls recordSuccess and is never charged.
+ *     realised reward was below its gas: gas - reward; W68: a chargeUnknown probe that could not be read: the whole cost),
+ *     UNKNOWN_OUTCOME (nonce consumed, no receipt on any endpoint: gasLimit x maxFeePerGas). A measured winner calls
+ *     recordSuccess and is never charged. A mined success with NO probe is never charged: rec.expectedProfitWei is the
+ *     clamped gate budget (min(plan profit, live minProfit), often already net of gas), not realised profit (W68 round 4).
  */
 export async function openEvmLiveSession({ config, env = process.env, stateDir, deps = {} }) {
   const now = deps.now ?? (() => Date.now());
@@ -2472,13 +2502,6 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         }
         // default: the reward could not be measured: never reset the revert streak on an unproven win (and never charge
         // a winner)
-      } else if (!realized.probed && expectedProfitWei !== null && gasCostWei > expectedProfitWei) {
-        // W68: no probe, but the landed cost (gas at the price actually paid plus the rollup fee the receipt shows)
-        // exceeds the profit the plan was gated on (for a V3 plan, the signed on-chain minProfit floor): a delayed
-        // inclusion at the signed maxFeePerGas or an L1 data-fee spike made it a loss by the plan's own numbers
-        netLossWei = gasCostWei - expectedProfitWei;
-        stats.netLoss = (stats.netLoss ?? 0) + 1;
-        breaker.recordRevert({ chainId, gasCostWei: netLossWei, outcome: "SUCCESS_NET_LOSS", hash: rec.hash });
       } else if (realized.probed && gasCostWei > realized.wei) {
         // KEEPERS-A-2: it succeeded but delivered less than its gas -> the net loss is charged like reverted gas
         netLossWei = gasCostWei - realized.wei;
@@ -2886,7 +2909,9 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
   async function executePlans(plans) {
     stats.cycles += 1;
     const list = (Array.isArray(plans) ? plans : []).filter(Boolean);
-    const score = (p) => (typeof p.expectedProfitWei === "bigint" ? p.expectedProfitWei : 0n);
+    // an optional plan.rankProfitWei (W68 round 4: hidden_edges Morpho's net-after-gas) orders the plans; the gate and
+    // the bid still use expectedProfitWei (before gas: executeOne deducts the landed gas itself)
+    const score = (p) => (typeof p.rankProfitWei === "bigint" ? p.rankProfitWei : typeof p.expectedProfitWei === "bigint" ? p.expectedProfitWei : 0n);
     list.sort((a, b) => (score(b) > score(a) ? 1 : score(b) < score(a) ? -1 : 0));
     const results = [];
     const sentOn = new Set();
