@@ -17,8 +17,8 @@ import {
   rpcUrlsFromEnv,
 } from './sui_rpc.mjs';
 import {
-  buildDeepBookLstArbPtb, buildLendingLiquidationPtb, encodePtb, epochMs, evaluatePtbProfitability,
-  exactUint, normalizeAddress,
+  buildDeepBookLstArbPtb, buildLendingLiquidationPtb, buildOptimizedFlashloanPtb, encodePtb, epochMs,
+  evaluatePtbProfitability, exactUint, normalizeAddress,
 } from './ptb_builder.mjs';
 import {
   prescreenDeepBookCandidate,
@@ -1584,6 +1584,7 @@ export function createSuiKeeper({
     const optimizerRejections = [];
     let optimizerEvaluatedCount = 0;
     let ptbBytesRejectedCount = 0;
+    let compiledFromOptimizerCount = 0;
 
     for (let idx = 0; idx < entries.length; idx += 1) {
       const entry = entries[idx];
@@ -1621,11 +1622,34 @@ export function createSuiKeeper({
         const hasClassicPlan = (entry.kind === 'lst' || entry.kind === 'lending') && entry.plan;
         const hasPlanBuilder = config.optimizerEnabled && typeof entry.buildPtb === 'function';
         const hasPrebuiltPtb = config.optimizerEnabled && entry.ptb && typeof entry.bytes === 'string';
+        // W68: optimizer-native routes with declarative Move descriptors compile to real BCS PTB bytes in-process.
+        const hasRouteDescriptors = !hasClassicPlan && !hasPlanBuilder && !hasPrebuiltPtb &&
+          config.optimizerEnabled && optimization !== null && entry.routeDescriptors !== null &&
+          typeof entry.routeDescriptors === 'object' && !Array.isArray(entry.routeDescriptors);
 
-        if (hasClassicPlan || hasPlanBuilder || hasPrebuiltPtb) {
+        if (hasClassicPlan || hasPlanBuilder || hasPrebuiltPtb || hasRouteDescriptors) {
           let ptb;
           let bytes;
-          if (hasPrebuiltPtb) {
+          if (hasRouteDescriptors) {
+            const descriptors = entry.routeDescriptors;
+            const explicitFloor = descriptors.minProfitUnits ?? entry.minProfitUnits;
+            const compiled = buildOptimizedFlashloanPtb({
+              optimization,
+              routeDescriptors: descriptors,
+              treasury: config.treasury,
+              operator: config.operator,
+              // SUI default: the on-chain floor covers the net floor even if gas burns the whole budget.
+              minProfitMist: explicitFloor ?? (typeof descriptors.coinType === 'string' &&
+                /^0x0*2::sui::SUI$/.test(descriptors.coinType.trim())
+                ? config.minNetProfitMist + config.maxGasBudgetMist : null),
+              allowedPackages: config.allowedPackages,
+            });
+            // Same fail-closed parity pipeline as builder-supplied PTBs: re-encode, treasury, floor, allowlist.
+            const verified = verifyPrebuiltPtbParity(compiled.ptb, compiled.bytes, config.treasury, config.allowedPackages);
+            ptb = verified.ptb;
+            bytes = verified.bytes;
+            compiledFromOptimizerCount += 1;
+          } else if (hasPrebuiltPtb) {
             // P1-3: NEVER trust untrusted `entry.bytes` from a candidate feed without deterministic
             // byte-for-byte parity against `encodePtb(entry.ptb)` + treasury & profit-floor checks!
             const verified = verifyPrebuiltPtbParity(entry.ptb, entry.bytes, config.treasury, config.allowedPackages);
@@ -1727,6 +1751,8 @@ export function createSuiKeeper({
       }
     }
 
+    if (config.optimizerEnabled) report.compiledFromOptimizerCount = compiledFromOptimizerCount;
+
     if (!prepared.length && !optimizerDirectCandidates.length) {
       if (config.optimizerEnabled) {
         report.optimizerEnabled = true;
@@ -1739,6 +1765,7 @@ export function createSuiKeeper({
           rejectedCount: report.rejected,
           congestionRejectedCount: 0,
           ptbBytesRejectedCount,
+          compiledFromOptimizerCount,
           waveCount: 0,
           wave0ScheduledCount: 0,
           deferredCount: 0,
@@ -1950,6 +1977,8 @@ export function createSuiKeeper({
           rejectedCount: report.rejected,
           congestionRejectedCount,
           budgetRejectedCount,
+          ptbBytesRejectedCount,
+          compiledFromOptimizerCount,
           waveCount: 0,
           wave0ScheduledCount: 0,
           deferredCount: 0,
@@ -2055,6 +2084,7 @@ export function createSuiKeeper({
         congestionRejectedCount,
         budgetRejectedCount,
         ptbBytesRejectedCount,
+        compiledFromOptimizerCount,
         armedWaveLaneCap: config.liveArmed ? effectiveMaxLanes : null,
         waveCount: schedule.waves.length,
         wave0ScheduledCount: schedule.scheduledCount,

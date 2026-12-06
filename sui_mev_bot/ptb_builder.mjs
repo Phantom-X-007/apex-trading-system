@@ -395,3 +395,353 @@ export function evaluatePtbProfitability(options) {
     return { ok: false, reason: 'INVALID_PROFIT_INPUT' };
   }
 }
+
+// -----------------------------------------------------------------------------------------------------------------
+// Wave 68: deterministic multi-lender split-route flashloan PTB compiler (zero custom Move contracts).
+//
+// Compiles an exact-BigInt `optimizeSuiFlashloan` result plus declarative, allowlisted on-chain Move descriptors
+// into a `{ inputs, commands }` PTB and its canonical BCS `TransactionKind` bytes:
+//
+//   borrow_i(lender_i, amount_i) -> (Coin<T>, Receipt_i)          one per lender, receipts kept apart
+//   MergeCoins(coin_0, [coin_1..])                                  multi-lender principal
+//   per hop: SplitCoins(coin, [a_0..a_{k-2}]) -> swap_j(pool_j, part_j) -> MergeCoins(out_0, [out_1..])
+//   per lender: SplitCoins(settle, [repay_i]) -> repay_i(lender_i, part, Receipt_i)    every receipt consumed once
+//   SplitCoins(settle, [minProfit]) -> MergeCoins(settle, [floor])  on-chain profit floor (aborts below it)
+//   0x2::coin::value<T>(settle)                                     dev-inspect profit read-back
+//   TransferObjects([settle], treasury)                             remaining profit to the cold treasury only
+//
+// Every invariant is checked before a single byte is encoded; any failure throws `SuiPtbCompileError` with a
+// stable `code` and never echoes caller values.
+// -----------------------------------------------------------------------------------------------------------------
+
+export const OPTIMIZED_PTB_SCHEMA = 'apex.sui_mev_bot.optimized_flashloan_ptb.v1';
+export const MAX_PTB_INPUTS = 2048;
+const MAX_LOANS = 8;
+const MAX_HOP_ALLOCATIONS = 16;
+
+export class SuiPtbCompileError extends Error {
+  constructor(code) {
+    super('PTB_COMPILE_REJECTED:' + code);
+    this.name = 'SuiPtbCompileError';
+    this.code = code;
+  }
+}
+
+function compileCheck(condition, code) {
+  if (!condition) throw new SuiPtbCompileError(code);
+}
+
+function compileGuard(code, fn) {
+  try {
+    return fn();
+  } catch (err) {
+    if (err instanceof SuiPtbCompileError) throw err;
+    throw new SuiPtbCompileError(code);
+  }
+}
+
+function strictBigInt(value, code, minimum = 0n) {
+  return compileGuard(code, () => exactUint(typeof value === 'number' && Number.isSafeInteger(value)
+    ? BigInt(value) : value, code, minimum));
+}
+
+function objectKey(value) {
+  return typeof value === 'string' && /^0x[a-f0-9]{1,64}$/i.test(value.trim()) ? normalizeAddress(value.trim()) : null;
+}
+
+function descriptorList(value, code) {
+  if (Array.isArray(value)) return value;
+  compileCheck(value && typeof value === 'object', code);
+  return Object.entries(value).map(([key, entry]) => ({ key, ...entry }));
+}
+
+/**
+ * @param {object} options
+ * @param {object} options.optimization     `optimizeSuiFlashloan(...).best` (or `{ loans: [...], cycle }` for an
+ *                                          explicit multi-lender borrow); exact BigInt amounts only.
+ * @param {object} options.routeDescriptors `{ coinType, lenders: [...], pools: [...], slippageBps? }`.
+ * @param {string} options.treasury         cold profit recipient (distinct from `operator`).
+ * @param {bigint|string} options.minProfitMist  on-chain profit floor in `coinType` base units (> 0).
+ * @param {Iterable<string>} options.allowedPackages  verified Move package allowlist (non-empty).
+ * @param {string} [options.operator]       hot signer address; the treasury may never equal it.
+ */
+export function buildOptimizedFlashloanPtb({
+  optimization, routeDescriptors, treasury, minProfitMist, allowedPackages, operator = null,
+} = {}) {
+  compileCheck(optimization && typeof optimization === 'object', 'OPTIMIZATION_REQUIRED');
+  compileCheck(routeDescriptors && typeof routeDescriptors === 'object' && !Array.isArray(routeDescriptors),
+    'ROUTE_DESCRIPTORS_REQUIRED');
+
+  // --- Recipient & allowlist ---------------------------------------------------------------------------------
+  const treasuryNorm = compileGuard('TREASURY_INVALID', () => normalizeAddress(treasury));
+  compileCheck(BigInt(treasuryNorm) > 0n, 'TREASURY_INVALID');
+  if (operator !== null && operator !== undefined) {
+    const operatorNorm = compileGuard('OPERATOR_INVALID', () => normalizeAddress(operator));
+    compileCheck(operatorNorm !== treasuryNorm, 'PROFIT_RECIPIENT_NOT_TREASURY');
+  }
+  if (routeDescriptors.profitRecipient !== undefined) {
+    const recipient = compileGuard('PROFIT_RECIPIENT_NOT_TREASURY', () => normalizeAddress(routeDescriptors.profitRecipient));
+    compileCheck(recipient === treasuryNorm, 'PROFIT_RECIPIENT_NOT_TREASURY');
+  }
+  compileCheck(allowedPackages && typeof allowedPackages[Symbol.iterator] === 'function', 'PACKAGE_ALLOWLIST_REQUIRED');
+  const allowed = new Set();
+  for (const pkg of allowedPackages) {
+    const norm = compileGuard('PACKAGE_ALLOWLIST_INVALID', () => normalizeAddress(String(pkg)));
+    compileCheck(BigInt(norm) > 3n, 'PACKAGE_ALLOWLIST_INVALID');
+    allowed.add(norm);
+  }
+  compileCheck(allowed.size > 0, 'PACKAGE_ALLOWLIST_REQUIRED');
+  const minimum = strictBigInt(minProfitMist, 'MIN_PROFIT_REQUIRED', 1n);
+
+  const coinType = routeDescriptors.coinType;
+  compileGuard('COIN_TYPE_INVALID', () => typeTag(coinType));
+
+  function moveTarget(target, code) {
+    const [pkg, mod, fun] = compileGuard(code, () => abi(target));
+    compileCheck(allowed.has(pkg), 'UNALLOWLISTED_PACKAGE');
+    return { target: `${pkg}::${mod}::${fun}`, fun };
+  }
+
+  function typeArgList(value, code) {
+    compileCheck(value === undefined || (Array.isArray(value) && value.length <= 16), code);
+    const list = value ?? [];
+    for (const type of list) compileGuard(code, () => typeTag(type));
+    return [...list];
+  }
+
+  // --- Loans (one or more lenders) ---------------------------------------------------------------------------
+  const rawLoans = Array.isArray(optimization.loans) ? optimization.loans : [optimization];
+  compileCheck(rawLoans.length >= 1 && rawLoans.length <= MAX_LOANS, 'LOAN_COUNT_INVALID');
+  const lenderDescriptors = descriptorList(routeDescriptors.lenders, 'LENDER_DESCRIPTORS_REQUIRED');
+  const usedLenderObjects = new Set();
+  const loans = rawLoans.map((loan) => {
+    compileCheck(loan && typeof loan === 'object', 'LOAN_INVALID');
+    const borrowAmount = strictBigInt(loan.borrowAmount, 'BORROW_AMOUNT_INVALID', 1n);
+    const flashFee = strictBigInt(loan.flashFee ?? 0n, 'FLASH_FEE_INVALID');
+    const repayAmount = borrowAmount + flashFee;
+    if (loan.repayment !== undefined) {
+      compileCheck(strictBigInt(loan.repayment, 'REPAY_AMOUNT_INVALID', 1n) === repayAmount, 'REPAY_AMOUNT_MISMATCH');
+    }
+    compileCheck(repayAmount <= U64_MAX, 'REPAY_AMOUNT_INVALID');
+    const poolKey = objectKey(loan.poolId);
+    const lenderId = typeof loan.lenderId === 'string' ? loan.lenderId : null;
+    const matches = lenderDescriptors.filter((d) => {
+      const objectId = objectKey(d?.object?.objectId);
+      if (poolKey !== null) return objectId === poolKey;
+      return lenderId !== null && (d?.lenderId === lenderId || d?.key === lenderId);
+    });
+    compileCheck(matches.length === 1, 'LENDER_DESCRIPTOR_MISSING');
+    const d = matches[0];
+    compileCheck(typeof d.repayTarget === 'string' && d.repayTarget.length > 0, 'LENDER_REPAY_DESCRIPTOR_MISSING');
+    compileCheck(d.object?.kind === undefined || d.object.kind === 'shared', 'LENDER_OBJECT_INVALID');
+    compileCheck(d.object && d.object.mutable === true, 'LENDER_OBJECT_INVALID');
+    const object = { kind: 'shared', objectId: d.object.objectId,
+      initialSharedVersion: d.object.initialSharedVersion, mutable: true };
+    const objectId = objectKey(object.objectId);
+    compileCheck(objectId !== null && !usedLenderObjects.has(objectId), 'LENDER_OBJECT_INVALID');
+    usedLenderObjects.add(objectId);
+    compileCheck(d.coinType === undefined || compileGuard('COIN_TYPE_MISMATCH', () => sameType(d.coinType, coinType)),
+      'COIN_TYPE_MISMATCH');
+    const borrow = moveTarget(d.borrowTarget, 'BORROW_TARGET_INVALID');
+    const repay = moveTarget(d.repayTarget, 'REPAY_TARGET_INVALID');
+    compileCheck(borrow.target !== repay.target, 'REPAY_TARGET_INVALID');
+    return {
+      borrowAmount, flashFee, repayAmount, object, objectId,
+      borrowTarget: borrow.target, repayTarget: repay.target,
+      typeArgs: typeArgList(d.typeArgs, 'LENDER_TYPE_ARGS_INVALID'),
+      borrowArgs: d.borrowArgs ?? ['$object', '$amount'],
+      repayArgs: d.repayArgs ?? ['$object', '$repayCoin', '$receipt'],
+      source: typeof loan.source === 'string' ? loan.source : null,
+    };
+  });
+  const totalBorrow = loans.reduce((sum, loan) => sum + loan.borrowAmount, 0n);
+  const totalRepay = loans.reduce((sum, loan) => sum + loan.repayAmount, 0n);
+  compileCheck(totalBorrow > 0n && totalBorrow <= U64_MAX, 'BORROW_AMOUNT_INVALID');
+  if (Array.isArray(optimization.loans) && optimization.borrowAmount !== undefined) {
+    compileCheck(strictBigInt(optimization.borrowAmount, 'BORROW_AMOUNT_INVALID', 1n) === totalBorrow,
+      'BORROW_AMOUNT_MISMATCH');
+  }
+
+  // --- Route (hops & split allocations) ----------------------------------------------------------------------
+  const hops = optimization.cycle?.hopQuotes;
+  compileCheck(Array.isArray(hops) && hops.length >= 1 && hops.length <= 4, 'OPTIMIZATION_ROUTE_MISSING');
+  const poolDescriptors = descriptorList(routeDescriptors.pools, 'POOL_DESCRIPTORS_REQUIRED');
+  const slippageBps = strictBigInt(routeDescriptors.slippageBps ?? 0n, 'SLIPPAGE_INVALID');
+  compileCheck(slippageBps < BPS, 'SLIPPAGE_INVALID');
+  let hopInType = coinType;
+  let quotedOut = 0n;
+  const plannedHops = hops.map((hop, hopIndex) => {
+    const allocations = hop?.allocations;
+    compileCheck(Array.isArray(allocations) && allocations.length >= 1 &&
+      allocations.length <= MAX_HOP_ALLOCATIONS, 'SPLIT_ALLOCATIONS_INVALID');
+    const legs = allocations.map((alloc) => {
+      const amountIn = strictBigInt(alloc?.amountIn, 'SPLIT_ALLOCATIONS_INVALID', 1n);
+      const amountOut = strictBigInt(alloc?.amountOut, 'SPLIT_ALLOCATIONS_INVALID', 1n);
+      const poolKey = objectKey(alloc?.poolId);
+      compileCheck(poolKey !== null, 'POOL_DESCRIPTOR_MISSING');
+      const matches = poolDescriptors.filter((d) => objectKey(d?.poolId ?? d?.object?.objectId ?? d?.key) === poolKey);
+      compileCheck(matches.length === 1, 'POOL_DESCRIPTOR_MISSING');
+      const d = matches[0];
+      const swap = moveTarget(d.swapTarget, 'SWAP_TARGET_INVALID');
+      compileCheck(!FLASH_CALL.test(swap.fun), 'SWAP_TARGET_INVALID');
+      compileCheck(compileGuard('COIN_TYPE_MISMATCH', () => sameType(d.inCoinType, hopInType)), 'COIN_TYPE_MISMATCH');
+      compileGuard('COIN_TYPE_MISMATCH', () => typeTag(d.outCoinType));
+      const object = d.object ?? { kind: 'shared', objectId: poolKey, initialSharedVersion: d.initialSharedVersion,
+        mutable: true };
+      compileCheck(object.kind === 'shared' && objectKey(object.objectId) === poolKey, 'POOL_OBJECT_INVALID');
+      compileCheck(!usedLenderObjects.has(poolKey), 'FLASH_POOL_REUSED_IN_ROUTE');
+      const outputIndex = d.outputIndex ?? 0;
+      compileCheck(Number.isInteger(outputIndex) && outputIndex >= 0 && outputIndex < 16, 'SWAP_OUTPUT_INVALID');
+      return {
+        poolId: poolKey, amountIn, amountOut, minOut: amountOut * (BPS - slippageBps) / BPS,
+        target: swap.target, typeArgs: typeArgList(d.typeArgs, 'POOL_TYPE_ARGS_INVALID'),
+        args: d.args ?? ['$object', '$coin'], object, outCoinType: d.outCoinType, outputIndex,
+      };
+    });
+    const outType = legs[0].outCoinType;
+    for (const leg of legs) {
+      compileCheck(compileGuard('COIN_TYPE_MISMATCH', () => sameType(leg.outCoinType, outType)), 'COIN_TYPE_MISMATCH');
+    }
+    const allocated = legs.reduce((sum, leg) => sum + leg.amountIn, 0n);
+    if (hopIndex === 0) {
+      // Exact principal conservation: every borrowed base unit is routed, zero dust dropped or invented.
+      compileCheck(allocated === totalBorrow, 'SPLIT_ALLOCATION_SUM_MISMATCH');
+    } else {
+      compileCheck(allocated === strictBigInt(hop.amountIn, 'SPLIT_ALLOCATIONS_INVALID', 1n),
+        'SPLIT_ALLOCATION_SUM_MISMATCH');
+      compileCheck(allocated <= quotedOut, 'SPLIT_ALLOCATION_SUM_MISMATCH');
+    }
+    quotedOut = legs.reduce((sum, leg) => sum + leg.amountOut, 0n);
+    hopInType = outType;
+    return legs;
+  });
+  compileCheck(compileGuard('COIN_TYPE_MISMATCH', () => sameType(hopInType, coinType)), 'ROUTE_NOT_CYCLIC');
+  compileCheck(quotedOut >= totalRepay + minimum, 'OPTIMIZATION_BELOW_PROFIT_FLOOR');
+  compileCheck(totalRepay + minimum <= U64_MAX, 'REPAY_AMOUNT_INVALID');
+
+  // --- Encode ------------------------------------------------------------------------------------------------
+  const ptb = { inputs: [], commands: [], assetType: coinType, treasury: treasuryNorm, minProfitUnits: minimum };
+  const objects = new Map();
+  function input(arg) {
+    const clean = structuredClone(arg);
+    const bytes = compileGuard('PTB_INPUT_INVALID', () => inputBytes(clean));
+    if (clean.kind !== 'pure') {
+      const id = normalizeAddress(clean.objectId);
+      clean.objectId = id;
+      const existing = objects.get(id);
+      if (existing) {
+        compileCheck(bytes.equals(existing.bytes), 'CONFLICTING_OBJECT_INPUTS');
+        return existing.reference;
+      }
+      objects.set(id, { bytes, reference: { input: ptb.inputs.length } });
+    }
+    compileCheck(ptb.inputs.length < MAX_PTB_INPUTS, 'PTB_INPUT_LIMIT');
+    return { input: ptb.inputs.push(clean) - 1 };
+  }
+  function add(command) {
+    compileCheck(ptb.commands.length < COMMAND_LIMIT, 'PTB_COMMAND_LIMIT');
+    return ptb.commands.push(command) - 1;
+  }
+  const pure = (type, value) => input({ kind: 'pure', type, value });
+  function expandArgs(template, tokens, required, code) {
+    compileCheck(Array.isArray(template) && template.length <= 32, code);
+    const seen = new Map(required.map((token) => [token, 0]));
+    const args = template.map((arg) => {
+      if (typeof arg === 'string') {
+        compileCheck(Object.hasOwn(tokens, arg), code);
+        if (seen.has(arg)) seen.set(arg, seen.get(arg) + 1);
+        return tokens[arg]();
+      }
+      compileCheck(arg && typeof arg === 'object' && ['shared', 'pure'].includes(arg.kind), code);
+      return input(arg);
+    });
+    for (const count of seen.values()) compileCheck(count === 1, code);
+    return args;
+  }
+
+  // 1. Borrow from every lender; coin parts and hot-potato receipts stay in separate slots.
+  const receipts = loans.map((loan) => {
+    const args = expandArgs(loan.borrowArgs, {
+      $object: () => input(loan.object),
+      $amount: () => pure('u64', loan.borrowAmount),
+    }, ['$amount'], 'BORROW_ARGS_INVALID');
+    const at = add({ kind: 'MoveCall', target: loan.borrowTarget, typeArgs: [...loan.typeArgs], args });
+    return { coin: { result: at, index: 0 }, receipt: { result: at, index: 1 } };
+  });
+  let coin = receipts[0].coin;
+  if (receipts.length > 1) {
+    add({ kind: 'MergeCoins', destination: coin, sources: receipts.slice(1).map((r) => r.coin) });
+  }
+
+  // 2. Split-route hops: exact SplitCoins for legs 0..k-2, remainder to leg k-1, merge outputs.
+  for (const legs of plannedHops) {
+    const parts = [];
+    if (legs.length > 1) {
+      const at = add({ kind: 'SplitCoins', coin,
+        amounts: legs.slice(0, -1).map((leg) => pure('u64', leg.amountIn)) });
+      legs.slice(0, -1).forEach((_, index) => parts.push({ result: at, index }));
+    }
+    parts.push(coin);
+    const outputs = legs.map((leg, index) => {
+      const args = expandArgs(leg.args, {
+        $object: () => input(leg.object),
+        $coin: () => parts[index],
+        $amountIn: () => pure('u64', leg.amountIn),
+        $minOut: () => pure('u64', leg.minOut),
+      }, ['$coin'], 'SWAP_ARGS_INVALID');
+      const at = add({ kind: 'MoveCall', target: leg.target, typeArgs: [...leg.typeArgs], args });
+      return { result: at, index: leg.outputIndex };
+    });
+    if (outputs.length > 1) add({ kind: 'MergeCoins', destination: outputs[0], sources: outputs.slice(1) });
+    coin = outputs[0];
+  }
+
+  // 3. Repay every lender with its exact repayment, consuming its own receipt.
+  loans.forEach((loan, index) => {
+    const part = { result: add({ kind: 'SplitCoins', coin, amounts: [pure('u64', loan.repayAmount)] }), index: 0 };
+    const args = expandArgs(loan.repayArgs, {
+      $object: () => input(loan.object),
+      $repayCoin: () => part,
+      $receipt: () => receipts[index].receipt,
+    }, ['$repayCoin', '$receipt'], 'REPAY_ARGS_INVALID');
+    add({ kind: 'MoveCall', target: loan.repayTarget, typeArgs: [...loan.typeArgs], args });
+  });
+
+  // 4. On-chain profit floor, profit read-back, and transfer of the remainder to the cold treasury only.
+  const floor = { result: add({ kind: 'SplitCoins', coin, amounts: [pure('u64', minimum)] }), index: 0 };
+  add({ kind: 'MergeCoins', destination: coin, sources: [floor] });
+  ptb.profitResult = add({ kind: 'MoveCall', target: '0x2::coin::value', typeArgs: [coinType], args: [coin] });
+  add({ kind: 'TransferObjects', objects: [coin], address: pure('address', treasuryNorm) });
+
+  // 5. Hot-potato audit: each receipt referenced exactly once, by its own lender's repay call.
+  const receiptUse = new Map(receipts.map((r) => [r.receipt.result, []]));
+  ptb.commands.forEach((command, at) => {
+    const args = command.kind === 'MoveCall' ? command.args
+      : command.kind === 'SplitCoins' ? [command.coin, ...command.amounts]
+        : command.kind === 'MergeCoins' ? [command.destination, ...command.sources]
+          : [...command.objects, command.address];
+    for (const arg of args) {
+      if (receiptUse.has(arg?.result) && arg.index === 1) receiptUse.get(arg.result).push(at);
+    }
+  });
+  loans.forEach((loan, index) => {
+    const uses = receiptUse.get(receipts[index].receipt.result);
+    compileCheck(uses.length === 1 && ptb.commands[uses[0]].target === loan.repayTarget &&
+      uses[0] > receipts[index].receipt.result, 'DANGLING_HOT_POTATO_RECEIPT');
+  });
+
+  const bytes = compileGuard('PTB_ENCODE_FAILED', () => encodePtb(ptb));
+  const sharedObjects = ptb.inputs.filter((inp) => inp.kind === 'shared')
+    .map((inp) => [inp.objectId, exactUint(inp.initialSharedVersion, 'shared object version', 1n), inp.mutable])
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  ptb.compiled = Object.freeze({
+    schema: OPTIMIZED_PTB_SCHEMA,
+    lenderCount: loans.length,
+    hopCount: plannedHops.length,
+    splitLegCount: plannedHops.reduce((n, legs) => n + (legs.length > 1 ? legs.length : 0), 0),
+    totalBorrow,
+    totalRepay,
+    quotedOut,
+  });
+  return Object.freeze({ ptb, bytes, sharedObjects, commandCount: ptb.commands.length, inputCount: ptb.inputs.length });
+}
