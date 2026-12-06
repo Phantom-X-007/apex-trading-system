@@ -1147,15 +1147,19 @@ export async function runKeeperCycle({
     // Same contract as the cascade: planning never throws into the cycle, and a source can never enable forwarding.
     let sharedRevertBudgetWei = null;
     if (backrunMultihop) {
+      // Fail closed: until the source has answered and its budget has been read, the shared budget is 0 (nothing is
+      // forwarded under it). A malformed budget, or a source that throws, therefore blocks this cycle's merged plans
+      // instead of reading as "no limit"; a source that answers with nothing (null) supplies no budget.
+      sharedRevertBudgetWei = 0n;
       try {
         const src = typeof backrunMultihop === "function" ? await backrunMultihop({ nowMs: startedMs }) : backrunMultihop;
-        if (src) {
+        if (!src) sharedRevertBudgetWei = null;
+        else {
+          // the tighter of every supplied budget (backrun shared / auction budget and the cascade's own) binds the
+          // merge, whichever planner produced plans; read before planning so a later planner refusal keeps it
+          sharedRevertBudgetWei = sharedRevertBudgetOf(src);
           const brSettings = { ...keeperBackrunMultihopSettings({}), ...(config.backrunMultihop ?? {}), liveForwarding: config.backrunMultihop?.liveForwarding === true };
           backrunOverdrive = planKeeperBackrunMultihopOverdrive(src, brSettings);
-          // the tighter of every supplied budget (backrun shared / auction budget and the cascade's own) binds the merge
-          for (const b of [src.sharedRevertBudgetWei, src.auctionContext?.revertBudgetRemainingWei]) {
-            if (typeof b === "bigint" && b >= 0n && (sharedRevertBudgetWei === null || b < sharedRevertBudgetWei)) sharedRevertBudgetWei = b;
-          }
         }
       } catch (err) {
         backrunOverdrive = { schema: BACKRUN_MULTIHOP_SCHEMA, error: `${refusalCode(err)}: ${errText(err, 160)}`, accepted: [], rejected: [], signerPlans: [] };
@@ -1168,8 +1172,11 @@ export async function runKeeperCycle({
       try {
         const cascadeFwd = cascadeOverdrive?.liveForwarding === true ? cascadeOverdrive.signerPlans : [];
         const backrunFwd = backrunOverdrive?.liveForwarding === true ? backrunOverdrive.signerPlans : [];
+        const backrunAccepted = backrunFwd.length ? backrunOverdrive.accepted.filter((a) => a.forwardable) : [];
         let cascadePlans = cascadeFwd;
-        if (backrunFwd.length) {
+        // A supplied shared budget binds whichever planner produced plans: cascade plans are ranked under it even
+        // when the backrun planner forwards nothing (budget exhausted, no edge, planner refusal, forwarding off).
+        if (backrunFwd.length || (sharedRevertBudgetWei !== null && cascadeFwd.length)) {
           // both planners compete on one exact-BigInt ranking under the shared revert budget
           const cascadeEntry = new Map((cascadeOverdrive?.entries ?? []).map((e) => [`cascade:${e.id}`, e]));
           let budget = sharedRevertBudgetWei;
@@ -1181,8 +1188,8 @@ export async function runKeeperCycle({
                 const e = cascadeEntry.get(p.id);
                 return { plan: p, netProfitWei: p.expectedProfitWei, gasUnits: e?.gasUnits, worstCaseTxCostWei: e?.worstCaseTxCostWei ?? null };
               }),
-              ...backrunOverdrive.accepted.filter((a) => a.forwardable)
-                .map((a) => ({ plan: a.signerPlan, netProfitWei: a.netProfitWei, gasUnits: a.gasUnits, worstCaseTxCostWei: a.bid.revertExposureWei })),
+              // charged the signer-boundary worst case (planner quote or what the signer could sign, L1 fee included)
+              ...backrunAccepted.map((a) => ({ plan: a.signerPlan, netProfitWei: a.netProfitWei, gasUnits: a.gasUnits, worstCaseTxCostWei: a.worstCaseTxCostWei })),
             ],
             revertBudgetRemainingWei: budget,
           });
@@ -2240,30 +2247,34 @@ const brRefuse = (code, detail) => {
 };
 const refusalCode = (err) => (typeof err?.code === "string" && err.code ? err.code.slice(0, 64) : "PLANNER_ERROR");
 const isPosChainId = (v) => Number.isSafeInteger(v) && v > 0;
-const ownGet = (obj, key) => (obj && typeof obj === "object" && typeof key === "string" && Object.hasOwn(obj, key) ? obj[key] : undefined);
 const mulDivFloor = (a, b, d) => (a * b) / d;
-
-function tokenAddress(tokens, id) {
-  if (isValidAddress(id)) return lcStr(id);
-  const t = ownGet(tokens, id);
-  const a = typeof t === "string" ? t : t?.address;
-  if (!isValidAddress(a) || lcStr(a) === ZERO_ADDRESS) brRefuse("TOKEN_ADDRESS_UNKNOWN", String(id).slice(0, 48));
-  return lcStr(a);
-}
 
 /** Canonical id (EVM addresses lowercased, exactly as the engine keys pools, tokens and anchors). */
 const canonId = (x, what) => canonicalId(x, what);
 
-/** Owner map keyed by any id form -> Map keyed by the canonical id (own keys only; duplicates after canonicalisation refuse). */
+/**
+ * Owner map (plain object or Map) keyed by any id form -> Map keyed by the canonical id (own keys only; duplicates
+ * after canonicalisation refuse). A Map is re-keyed too, so a caller's EIP-55 keys can never miss a canonical lookup.
+ */
 function canonicalKeyMap(obj, what) {
   const out = new Map();
   if (!obj || typeof obj !== "object") return out;
-  for (const k of Object.keys(obj)) {
+  const entries = obj instanceof Map ? [...obj.entries()] : Object.keys(obj).map((k) => [k, obj[k]]);
+  for (const [k, v] of entries) {
     const c = canonId(k, `${what} key`);
     if (out.has(c)) brRefuse("DUPLICATE_CANONICAL_ID", `${what}: ${c.slice(0, 48)}`);
-    out.set(c, obj[k]);
+    out.set(c, v);
   }
   return out;
+}
+
+/** `tokens` is always the canonical Map (canonicalKeyMap(src.tokens, "tokens")), never the caller's raw object. */
+function tokenAddress(tokens, id) {
+  if (isValidAddress(id)) return lcStr(id);
+  const t = typeof id === "string" ? tokens.get(id) : undefined;
+  const a = typeof t === "string" ? t : t?.address;
+  if (!isValidAddress(a) || lcStr(a) === ZERO_ADDRESS) brRefuse("TOKEN_ADDRESS_UNKNOWN", String(id).slice(0, 48));
+  return lcStr(a);
 }
 
 function decimalsInt(v, what) {
@@ -2275,15 +2286,17 @@ function decimalsInt(v, what) {
 /**
  * Anchor pricing in exact units. weiPerTokenWad = native wei per WHOLE token x 1e18; decimals is explicit (0..36), so
  * wei(atoms) = atoms x weiPerTokenWad / 10^decimals. The canonical wrapped native token is pinned 1:1 (18 dec, WAD).
+ * `tokens` is the canonical Map: an EIP-55 keyed entry is found from a lower-case anchor (and the reverse), so the
+ * owner's decimals always cross-check the anchor's (DECIMALS_MISMATCH).
  */
 function resolveAnchor(a, { chainId, tokens }) {
   const token = canonId(a?.token, "anchor.token");
   const weiPerTokenWad = a?.weiPerTokenWad;
   if (typeof weiPerTokenWad !== "bigint" || weiPerTokenWad <= 0n) brRefuse("ANCHOR_PRICE_INVALID", `${token.slice(0, 48)}: weiPerTokenWad must be a positive BigInt`);
   const decimals = decimalsInt(a.decimals, `anchor ${token.slice(0, 48)}`);
-  const tokDec = ownGet(tokens, a.token)?.decimals ?? ownGet(tokens, token)?.decimals;
+  const tokDec = tokens.get(token)?.decimals;
   if (tokDec !== undefined && decimalsInt(tokDec, `tokens.${token.slice(0, 48)}`) !== decimals) brRefuse("DECIMALS_MISMATCH", token.slice(0, 48));
-  const address = tokenAddress(tokens, a.token);
+  const address = tokenAddress(tokens, token);
   if (isWrappedNativeToken(chainId, address) && (decimals !== 18n || weiPerTokenWad !== WAD)) {
     brRefuse("WRAPPED_NATIVE_NOT_1_TO_1", `${token.slice(0, 48)} is the wrapped native token: decimals 18 and weiPerTokenWad = 1e18 required`);
   }
@@ -2306,14 +2319,15 @@ function legStepTemplate(leg, { poolSteps, poolsById, tokens, stepTargets }) {
   if (!BACKRUN_STEP_KINDS.includes(kind)) brRefuse("POOL_STEP_KIND_UNSUPPORTED", kind.slice(0, 32));
   const pool = poolsById.get(pid);
   if (!pool) brRefuse("POOL_STEP_UNMAPPED", pid.slice(0, 64));
-  const tokenIn = tokenAddress(tokens, leg.tokenIn);
-  const tokenOut = tokenAddress(tokens, leg.tokenOut);
   // both sides canonical: an EIP-55 checksummed token0 can never invert the swap direction
   const legIn = canonId(leg.tokenIn, "leg.tokenIn");
+  const tokenIn = tokenAddress(tokens, legIn);
+  const tokenOut = tokenAddress(tokens, canonId(leg.tokenOut, "leg.tokenOut"));
   if (legIn !== pool.token0 && legIn !== pool.token1) brRefuse("TOKEN_NOT_IN_POOL", pid.slice(0, 64));
   const zeroForOne = legIn === pool.token0;
-  const targetOf = { uniV3ExactInputSingle: tpl.router, curveExchange: tpl.pool, fluidSwapIn: tpl.dex }[kind];
-  if (!isValidAddress(targetOf) || !stepTargets.has(lcStr(targetOf))) brRefuse("STEP_TARGET_NOT_ALLOWLISTED", pid.slice(0, 64));
+  const rawTarget = { uniV3ExactInputSingle: tpl.router, curveExchange: tpl.pool, fluidSwapIn: tpl.dex }[kind];
+  if (!isValidAddress(rawTarget) || !stepTargets.has(lcStr(rawTarget))) brRefuse("STEP_TARGET_NOT_ALLOWLISTED", pid.slice(0, 64));
+  const targetOf = lcStr(rawTarget); // the encoded target is the canonical form the allowlist was checked against
   if (kind === "uniV3ExactInputSingle") {
     return { kind, router: targetOf, tokenIn, tokenOut, fee: tpl.fee, recipient: "$EXECUTOR", ...(tpl.routerVersion ? { routerVersion: tpl.routerVersion } : {}) };
   }
@@ -2337,16 +2351,25 @@ function normalizedPoolsById(pools) {
 /**
  * Our own deterministic ApexAtomicFlashExecutorV3.executeFlashSteps binding for one engine cycle. One lender per
  * executor tx, loanToken === profitToken (the anchor), minProfit > 0 (minProfitFloor may only raise it), every step
- * built via the own-property dispatch of executor_v3_encoder (no rival calldata is ever an input). profitToWei scales
- * raw atoms by the anchor's explicit decimals. Returns the signer's { kind: "V3", to, data, v3 } shape.
+ * built via the own-property dispatch of executor_v3_encoder (no rival calldata is ever an input). Returns the
+ * signer's { kind: "V3", to, data, v3 } shape.
+ *
+ * profitToWei is what evm_live_signer.executeOne spends from (its bid and its NET_BELOW_MIN gate run on
+ * profitToWei(probed minProfit)), so it is NET of the L1 data fee: floor(atoms x weiPerTokenWad / 10^decimals) -
+ * l1DataFeeWei, floored at 0 (the signer refuses a 0-wei profit). The signer has no L1 term of its own; a gross value
+ * here would let it bid the L1-fee reserve away. Off the L1 allowlist a positive l1DataFeeWei is required (fail closed).
  */
 export function buildBackrunMultihopLivePlan({
   cycle, chainId, executor, tokens, poolSteps, pools, lenders, stepTargetAllowlist, weiPerTokenWad, decimals, profitToken = null, minProfitFloor = 0n,
+  l1DataFeeWei = 0n,
 }) {
   if (!isPosChainId(chainId)) brRefuse("CHAIN_ID_INVALID", "chainId must be a positive safe integer");
   if (!isValidAddress(executor) || lcStr(executor) === ZERO_ADDRESS) brRefuse("EXECUTOR_INVALID", "executor address required");
   if (!cycle || typeof cycle !== "object") brRefuse("INPUT_INVALID", "cycle required");
-  const anchor = resolveAnchor({ token: cycle.anchor, weiPerTokenWad, decimals }, { chainId, tokens });
+  if (typeof l1DataFeeWei !== "bigint" || l1DataFeeWei < 0n) brRefuse("L1_DATA_FEE_INVALID", "l1DataFeeWei must be a non-negative BigInt");
+  if (!BACKRUN_L1_CHAIN_SET.has(chainId) && l1DataFeeWei <= 0n) brRefuse("L1_DATA_FEE_REQUIRED", `chain ${chainId} is not on the L1 allowlist: l1DataFeeWei > 0 (BigInt) is required`);
+  const tokenMap = canonicalKeyMap(tokens, "tokens");
+  const anchor = resolveAnchor({ token: cycle.anchor, weiPerTokenWad, decimals }, { chainId, tokens: tokenMap });
   if (typeof minProfitFloor !== "bigint" || minProfitFloor < 0n) brRefuse("INPUT_INVALID", "minProfitFloor must be a non-negative BigInt");
   const minProfit = cycle.minProfit > minProfitFloor ? cycle.minProfit : minProfitFloor;
   const engPlan = buildExecutorPlan({ ...cycle, minProfit }); // re-proves minProfit > 0 and _checkNoLoss exactly
@@ -2357,18 +2380,23 @@ export function buildBackrunMultihopLivePlan({
   if (typeof flashKind !== "number") brRefuse("LENDER_FLASH_KIND_UNKNOWN", String(loan.lender).slice(0, 32));
   if (!isValidAddress(lender.provider) || lcStr(lender.provider) === ZERO_ADDRESS) brRefuse("LENDER_PROVIDER_INVALID", String(loan.lender).slice(0, 32));
   const loanToken = anchor.address;
-  const profit = profitToken === null ? loanToken : tokenAddress(tokens, profitToken);
+  const profit = profitToken === null ? loanToken : tokenAddress(tokenMap, typeof profitToken === "string" ? canonId(profitToken, "profitToken") : profitToken);
   if (profit !== loanToken) brRefuse("PROFIT_TOKEN_NOT_LOAN_TOKEN", "profitToken must equal loanToken");
   const stepTargets = new Set((Array.isArray(stepTargetAllowlist) ? stepTargetAllowlist : []).filter(isValidAddress).map(lcStr));
   if (stepTargets.size === 0) brRefuse("STEP_TARGET_ALLOWLIST_REQUIRED", "an owner step-target allowlist is required");
   const stepMap = poolSteps instanceof Map ? poolSteps : canonicalKeyMap(poolSteps, "poolSteps");
   const poolsById = pools instanceof Map ? pools : normalizedPoolsById(pools);
-  const templates = cycle.legs.map((leg) => legStepTemplate(leg, { poolSteps: stepMap, poolsById, tokens, stepTargets }));
+  const templates = cycle.legs.map((leg) => legStepTemplate(leg, { poolSteps: stepMap, poolsById, tokens: tokenMap, stepTargets }));
   const steps = buildStepsFromTemplate(templates, { executor: lcStr(executor) });
   const binding = bindV3Call("FLASH_STEPS", {
     flashKind, provider: lcStr(lender.provider), loanToken, amount: loan.amount, steps, profitToken: profit, minProfit: engPlan.minProfit,
-    // exact floor conversion of raw anchor atoms to native wei at the anchor's own decimals (never overstates)
-    profitToWei: (raw) => (typeof raw === "bigint" && raw >= 0n ? anchor.weiOf(raw) : null),
+    // exact floor conversion of raw anchor atoms to native wei at the anchor's own decimals, net of the L1 data fee
+    // (never overstates what the signer may spend on L2 gas + bid)
+    profitToWei: (raw) => {
+      if (typeof raw !== "bigint" || raw < 0n) return null;
+      const net = anchor.weiOf(raw) - l1DataFeeWei;
+      return net > 0n ? net : 0n;
+    },
   });
   return { chainId, kind: "V3", to: lcStr(executor), data: binding.data, value: 0n, v3: binding, loanToken, profitToken: profit, minProfit: engPlan.minProfit };
 }
@@ -2381,7 +2409,9 @@ const LEGAL_PLACEMENTS = new Set(["BACKRUN", "BACKRUN_ONLY"]);
  * BACKRUN / BACKRUN_ONLY (frontrun, sandwich, ...) refuses.
  */
 function assertTargetIsBackrunOnly(t) {
-  if (t.txs !== undefined) brRefuse("I11_CALLER_BUNDLE_FORBIDDEN", "a target may not carry its own bundle txs");
+  for (const [k, v] of [["txs", t.txs], ["bundle", t.bundle], ["pendingSwap.txs", t.pendingSwap?.txs], ["pendingSwap.order", t.pendingSwap?.order], ["pendingSwap.bundle", t.pendingSwap?.bundle]]) {
+    if (v !== undefined) brRefuse("I11_CALLER_BUNDLE_FORBIDDEN", `a target may not carry its own bundle (${k})`);
+  }
   for (const [k, v] of [["mode", t.mode], ["placement", t.placement], ["pendingSwap.mode", t.pendingSwap?.mode], ["pendingSwap.placement", t.pendingSwap?.placement]]) {
     if (v === undefined) continue;
     if (typeof v !== "string" || !LEGAL_PLACEMENTS.has(v.trim().toUpperCase())) brRefuse("I11_PLACEMENT_FORBIDDEN", `${k} ${String(v).slice(0, 24)}`);
@@ -2476,6 +2506,58 @@ function nativeParity(nativeCycleSizer, cycle) {
   }
 }
 
+/**
+ * The shared revert budget a backrun / multi-hop source supplies: the tighter of src.sharedRevertBudgetWei and
+ * src.auctionContext.revertBudgetRemainingWei, or null when neither is stated. A stated value must be a non-negative
+ * BigInt: -1n, 0 (number), "0", NaN and null all refuse (REVERT_BUDGET_INVALID) instead of reading as "no limit".
+ */
+export function sharedRevertBudgetOf(src) {
+  if (!src || typeof src !== "object") brRefuse("INPUT_INVALID", "backrunMultihop must be an object");
+  let budget = null;
+  for (const [name, b] of [["sharedRevertBudgetWei", src.sharedRevertBudgetWei], ["auctionContext.revertBudgetRemainingWei", src.auctionContext?.revertBudgetRemainingWei]]) {
+    if (b === undefined) continue;
+    if (typeof b !== "bigint" || b < 0n) brRefuse("REVERT_BUDGET_INVALID", `${name} must be a non-negative BigInt`);
+    if (budget === null || b < budget) budget = b;
+  }
+  return budget;
+}
+
+/**
+ * Signer-boundary cost bound (PR #728 review F1). evm_live_signer.executeOne does not read a plan's worst case: it
+ * takes priorityFeeHintWei as a floor, raises the tip toward its per-chain ceiling, and its only cost cap is
+ * gasLimit x maxFeePerGas <= <chain>.maxTxCostWei, with no L1 data fee term. What it does hold for every transaction
+ * it signs (its NET_BELOW_MIN gate, minNetProfitWei >= 1):
+ *     gasLimit x (windowBaseFee + priority) < effectiveProfitWei <= plan.expectedProfitWei
+ * and maxFeePerGas <= max(2 x baseFee, windowBaseFee) + priority with windowBaseFee >= baseFee, hence
+ *     gasLimit x maxFeePerGas <= 2 x plan.expectedProfitWei.
+ * So a plan whose expectedProfitWei is at most (cap - l1DataFeeWei) / 2 can never cost more than the cap including
+ * the L1 fee, whatever eth_estimateGas, KEEPER_PRIORITY_BID_BPS or the priority ceiling are. The planner emits every
+ * signer plan with that clamp (safe wherever it is forwarded); openKeeperLive lifts it only when the armed chain's own
+ * cost cap already fits (signer cap + L1 fee <= cap), where the signer's cap check is the bound. The bound is kept
+ * in a module-private WeakMap keyed by the plan object, so no source (e.g. a cascade livePlan) can forge one.
+ */
+const BACKRUN_SIGNER_BOUNDS = new WeakMap();
+
+/** The (immutable) signer-boundary bound the planner recorded for one of its own signer plans, else null. */
+export function backrunSignerBoundOf(plan) {
+  return (plan && typeof plan === "object" && BACKRUN_SIGNER_BOUNDS.get(plan)) || null;
+}
+
+/**
+ * Lift the planner's profit clamp for one armed chain. Returns the plan unchanged unless it is a planner-made backrun
+ * / multi-hop plan AND signerMaxTxCostWei (the armed chain's per-transaction cost cap) is a positive BigInt with
+ * signerMaxTxCostWei + l1DataFeeWei <= maxTxCostCapWei; then expectedProfitWei is restored to the exact planner net.
+ */
+export function liftBackrunSignerProfitClamp(plan, signerMaxTxCostWei) {
+  const b = backrunSignerBoundOf(plan);
+  if (!b) return plan;
+  if (typeof signerMaxTxCostWei !== "bigint" || signerMaxTxCostWei <= 0n || signerMaxTxCostWei > b.l2AllowanceWei) return plan;
+  if (plan.expectedProfitWei >= b.netProfitWei) return plan;
+  const lifted = { ...plan, expectedProfitWei: b.netProfitWei };
+  BACKRUN_SIGNER_BOUNDS.set(lifted, b);
+  return lifted;
+}
+
 const isPlannerRefusal = (err) => err instanceof BackrunEngineRefusal || err instanceof BackrunWiringRefusal || err instanceof LiveSignerError;
 const byNetDesc = (a, b) => {
   if (a.netProfitWei !== b.netProfitWei) return b.netProfitWei > a.netProfitWei ? 1 : -1;
@@ -2500,12 +2582,16 @@ const byNetDesc = (a, b) => {
  *           auctionContext { chainId, baseFeeWei, l1DataFeeWei (every chain off the L1 allowlist), builders, history,
  *           radarPriorBps, maxBidShareBps, revertBudgetRemainingWei, nativeUsdWad, targetBlock }, nativeCycleSizer? }
  *
- * Every candidate is scored first; the revert budget is then spent strictly by exact net (profit per gas on ties).
+ * Every candidate is scored first; the revert budget (the tighter of src.sharedRevertBudgetWei and
+ * auctionContext.revertBudgetRemainingWei) is then spent strictly by exact net (profit per gas on ties), each plan
+ * charged its worstCaseTxCostWei: the larger of the planner's quote and what the signer could sign (L1 fee included).
  * Context faults throw; per-candidate faults are rejected one by one. Pure and synchronous; never signs or sends.
  */
 export function planKeeperBackrunMultihopOverdrive(src = {}, settings = keeperBackrunMultihopSettings({})) {
   if (!src || typeof src !== "object") brRefuse("INPUT_INVALID", "backrunMultihop must be an object");
   const ctx = normalizeAuctionContext(src, settings);
+  const revertBudgetWei = sharedRevertBudgetOf(src); // a malformed budget refuses; it never reads as unlimited
+  const tokens = canonicalKeyMap(src.tokens, "tokens"); // EIP-55 / lower-case keys are one token; duplicates refuse
   const rawPools = Array.isArray(src.pools) ? src.pools : Array.isArray(src.graphState?.pools) ? src.graphState.pools : [];
   const dirtyPoolIds = Array.isArray(src.dirtyPoolIds) ? src.dirtyPoolIds : Array.isArray(src.dirtyPools) ? src.dirtyPools : [];
   const targets = Array.isArray(src.backrunTargets) ? src.backrunTargets : [];
@@ -2513,7 +2599,7 @@ export function planKeeperBackrunMultihopOverdrive(src = {}, settings = keeperBa
   const rejected = [];
   const anchors = new Map();
   for (const a of Array.isArray(src.anchors) ? src.anchors : []) {
-    const r = resolveAnchor(a, { chainId: ctx.chainId, tokens: src.tokens });
+    const r = resolveAnchor(a, { chainId: ctx.chainId, tokens });
     if (anchors.has(r.token)) brRefuse("DUPLICATE_CANONICAL_ID", `anchor ${r.token.slice(0, 48)}`);
     if (r.engineWeiPerAtomWad <= 0n) {
       rejected.push({ id: `anchor:${r.token.slice(0, 64)}`, reason: "ANCHOR_PRICE_UNDERFLOW" });
@@ -2550,9 +2636,19 @@ export function planKeeperBackrunMultihopOverdrive(src = {}, settings = keeperBa
     const floorAtoms = anchor.atomsCeil(l1 + bid.l2WorstCaseWei + settings.minNetProfitWei);
     if (floorAtoms > cycle.grossProfit) return rejected.push({ id, reason: "MIN_PROFIT_FLOOR_UNREACHABLE" });
     const live = buildBackrunMultihopLivePlan({
-      cycle, chainId: ctx.chainId, executor: src.executor, tokens: src.tokens, poolSteps, pools: poolsById, lenders,
+      cycle, chainId: ctx.chainId, executor: src.executor, tokens, poolSteps, pools: poolsById, lenders,
       stepTargetAllowlist: src.stepTargetAllowlist, weiPerTokenWad: anchor.weiPerTokenWad, decimals: anchor.decimals, minProfitFloor: floorAtoms,
+      l1DataFeeWei: l1,
     });
+    // signer-boundary bound (see BACKRUN_SIGNER_BOUNDS): the signer never signs gasLimit x maxFeePerGas above
+    // 2 x expectedProfitWei, so expectedProfitWei <= (cap - L1 fee) / 2 keeps L2 worst case + L1 fee inside the cap
+    const l2AllowanceWei = settings.maxTxCostCapWei - l1; // > 0: quoteAuction refused the candidate otherwise
+    const signerProfitCapWei = l2AllowanceWei / 2n;
+    if (signerProfitCapWei <= 0n) return rejected.push({ id, reason: "TX_COST_EXCEEDS_CAP" });
+    const signerProfitWei = netProfitWei < signerProfitCapWei ? netProfitWei : signerProfitCapWei;
+    const signerL2WorstWei = 2n * netProfitWei < l2AllowanceWei ? 2n * netProfitWei : l2AllowanceWei;
+    // charged to the revert budget: never less than the planner's own quote, never more than the cap
+    const worstCaseTxCostWei = l1 + signerL2WorstWei > bid.revertExposureWei ? l1 + signerL2WorstWei : bid.revertExposureWei;
     let fanout = null;
     if (bundle && ctx.builders.length && ctx.targetBlock !== null) {
       fanout = buildMultiBuilderFanoutPlan({ bundle, builders: ctx.builders, targetBlock: ctx.targetBlock });
@@ -2561,6 +2657,7 @@ export function planKeeperBackrunMultihopOverdrive(src = {}, settings = keeperBa
     scored.push({
       id, source, routeKind, hops: cycle.hops, anchor: cycle.anchor, netProfitWei, gasUnits: cycle.gasUnits, minProfit: live.minProfit,
       borrowAmount: cycle.borrowAmount, engine: nativeParity(src.nativeCycleSizer, cycle), bid, forwardable,
+      worstCaseTxCostWei, signerProfitCapWei,
       ...(forwardable ? {} : { shadowReason: "BACKRUN_BUNDLE_SIGNER_REQUIRED" }),
       ...(bundle ? { backrun: { placement: bundle.placement, order: [ROLE_TARGET, ROLE_OURS], targetTxHash: bundle.txs[0].txHash } } : {}),
       ...(fanout ? { fanout: { clientId: fanout.clientId, builders: fanout.builders.map((b) => b.builder) } } : {}),
@@ -2568,12 +2665,16 @@ export function planKeeperBackrunMultihopOverdrive(src = {}, settings = keeperBa
         ...live,
         id: `${source}:${id}`,
         source,
-        // never overstate: exact decimals-aware net after the gas model and the L1 data fee, before the bid
-        expectedProfitWei: netProfitWei,
+        // never overstate: exact decimals-aware net after the gas model and the L1 data fee, before the bid, clamped
+        // to the signer-boundary profit cap (openKeeperLive lifts the clamp when the armed chain's cost cap fits)
+        expectedProfitWei: signerProfitWei,
         priorityFeeHintWei: bid.priorityFeeHintWei,
-        worstCaseTxCostWei: bid.revertExposureWei,
+        worstCaseTxCostWei,
       },
     });
+    BACKRUN_SIGNER_BOUNDS.set(scored[scored.length - 1].signerPlan, Object.freeze({
+      maxTxCostCapWei: settings.maxTxCostCapWei, l1DataFeeWei: l1, l2AllowanceWei, netProfitWei, signerProfitCapWei,
+    }));
     return null;
   };
 
@@ -2622,7 +2723,7 @@ export function planKeeperBackrunMultihopOverdrive(src = {}, settings = keeperBa
 
   // budget only after every candidate is scored: strictly highest exact net first, so a small one never starves a large one
   scored.sort(byNetDesc);
-  let budget = ctx.revertBudgetRemainingWei;
+  let budget = revertBudgetWei;
   const accepted = [];
   const usedAnchors = new Set();
   for (const s of scored) {
@@ -2633,11 +2734,11 @@ export function planKeeperBackrunMultihopOverdrive(src = {}, settings = keeperBa
         continue;
       }
       if (budget !== null) {
-        if (s.bid.revertExposureWei > budget) {
+        if (s.worstCaseTxCostWei > budget) {
           rejected.push({ id: s.id, reason: "REVERT_BUDGET_EXHAUSTED" });
           continue;
         }
-        budget -= s.bid.revertExposureWei;
+        budget -= s.worstCaseTxCostWei;
       }
       usedAnchors.add(s.anchor);
     }
@@ -2665,7 +2766,7 @@ export function summarizeBackrunMultihop(o) {
   const view = (a) => (a
     ? { id: a.signerPlan.id, routeKind: a.routeKind, hops: a.hops, engine: a.engine, bidShareBps: a.bid.bidShareBps,
       priorityFeeHintWei: a.bid.priorityFeeHintWei, coinbaseMode: a.bid.coinbaseMode, revertExposureWei: a.bid.revertExposureWei,
-      expectedNetWei: a.netProfitWei, ...(a.forwardable ? {} : { shadowReason: a.shadowReason, order: a.backrun?.order ?? null }) }
+      worstCaseTxCostWei: a.worstCaseTxCostWei, signerProfitCapWei: a.signerProfitCapWei, expectedNetWei: a.netProfitWei, ...(a.forwardable ? {} : { shadowReason: a.shadowReason, order: a.backrun?.order ?? null }) }
     : null);
   return {
     schema: o.schema,
@@ -2686,16 +2787,21 @@ export function summarizeBackrunMultihop(o) {
 /**
  * W68: one ranked list of live plans from the cascade and the backrun / multi-hop planners. Strictly by exact BigInt
  * net profit (ties: higher profit per gas, then id); a supplied shared revert budget is spent in that order by each
- * plan's worst-case cost, and a plan that no longer fits is dropped (REVERT_BUDGET_EXHAUSTED).
+ * plan's worst-case cost, and a plan that no longer fits is dropped (REVERT_BUDGET_EXHAUSTED). null / undefined mean
+ * "no budget"; any other value must be a non-negative BigInt (REVERT_BUDGET_INVALID: never read as unlimited).
  */
 export function rankKeeperOverdrivePlans({ candidates = [], revertBudgetRemainingWei = null } = {}) {
+  if (revertBudgetRemainingWei !== null && revertBudgetRemainingWei !== undefined && (typeof revertBudgetRemainingWei !== "bigint" || revertBudgetRemainingWei < 0n)) {
+    brRefuse("REVERT_BUDGET_INVALID", "revertBudgetRemainingWei must be a non-negative BigInt");
+  }
   const list = candidates.filter((c) => c && typeof c.netProfitWei === "bigint" && c.netProfitWei > 0n && typeof c.gasUnits === "bigint" && c.gasUnits > 0n);
   list.sort((a, b) => {
     if (a.netProfitWei !== b.netProfitWei) return b.netProfitWei > a.netProfitWei ? 1 : -1;
     const l = a.netProfitWei * b.gasUnits;
     const r = b.netProfitWei * a.gasUnits;
     if (l !== r) return r > l ? 1 : -1;
-    return String(a.plan.id) < String(b.plan.id) ? -1 : 1;
+    const [x, y] = [String(a.plan.id), String(b.plan.id)];
+    return x < y ? -1 : x > y ? 1 : 0;
   });
   let budget = typeof revertBudgetRemainingWei === "bigint" ? revertBudgetRemainingWei : null;
   const plans = [];
@@ -2885,8 +2991,12 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
         const probed = attachKeeperRealizedProbes({ plans: built.plans, keepers, beneficiary, ethPriceUsdWad, vatAddress: config.sky.vatAddress, lpTokenFor: lpTokenCache });
         const poked = applySkyPokeBark({ plans: probed, keepers, spotterAddress: config.sky.spotterAddress });
         // W68: cascade plans arrive already sized, packed and bid (priorityFeeHintWei); the session re-simulates them
-        // and its call policy, caps and minimum net still decide exactly as for every other plan.
-        const res = await session.executePlans([...poked.plans, ...(Array.isArray(cascadePlans) ? cascadePlans : [])]);
+        // and its call policy, caps and minimum net still decide exactly as for every other plan. Backrun / multi-hop
+        // plans arrive profit-clamped to their signer-boundary cost bound; the clamp is lifted only where this armed
+        // chain's own per-transaction cost cap plus the plan's L1 data fee already fits the plan's cap.
+        const overdrive = (Array.isArray(cascadePlans) ? cascadePlans : [])
+          .map((p) => liftBackrunSignerProfitClamp(p, armedConfig?.chains instanceof Map ? armedConfig.chains.get(p?.chainId)?.maxTxCostWei : undefined));
+        const res = await session.executePlans([...poked.plans, ...overdrive]);
         return { ...res, planSkips: [...built.skipped, ...poked.skipped] };
       },
       statusFields: () => session.statusFields(),
