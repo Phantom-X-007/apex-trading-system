@@ -863,3 +863,26 @@ export function createHyperEvmWsNewHeadsTrigger({
     }),
   });
 }
+
+// Wave 68 Track 4: Extended exact-BigInt L1Read precompile ABI encoders & decoders (0x0800..0x080f)
+export {
+  L1READ_PRECOMPILES,
+  checkL1BlockLagAndFreshness,
+  decodeL1ReadBbo,
+  decodeL1ReadBundle,
+  decodeL1ReadL1BlockNumber,
+  decodeL1ReadMarkPx,
+  decodeL1ReadOraclePx,
+  decodeL1ReadPerpAssetInfo,
+  decodeL1ReadSpotInfo,
+  decodeL1ReadSpotPx,
+  encodeL1ReadBboCall,
+  encodeL1ReadL1BlockNumberCall,
+  encodeL1ReadMarkPxCall,
+  encodeL1ReadOraclePxCall,
+  encodeL1ReadPerpAssetInfoCall,
+  encodeL1ReadSpotInfoCall,
+  encodeL1ReadSpotPxCall,
+  scalePerpRawPxToWad,
+  scaleSpotRawPxToWad,
+} from "./hypercore_basis_overdrive.mjs";

@@ -110,6 +110,35 @@ import {
   quoteHypercoreEvmArb,
   resetNativeHypercoreKernel,
 } from "./native_hypercore_kernel.mjs";
+import {
+  BASIS_DIRECTIONS,
+  BLOCK_LANES,
+  HYPEREVM_BIG_BLOCK_GAS_LIMIT,
+  HYPEREVM_BIG_BLOCK_SAFETY_CEILING,
+  HYPEREVM_SMALL_BLOCK_GAS_LIMIT,
+  HYPEREVM_SMALL_BLOCK_SAFETY_CEILING,
+  L1READ_PRECOMPILES,
+  LIVE_ORDER_CAPABLE as BASIS_OVERDRIVE_LIVE_ORDER_CAPABLE,
+  SCHEMA as BASIS_OVERDRIVE_SCHEMA,
+  checkL1BlockLagAndFreshness,
+  classifyDualBlockOpportunity,
+  compareProfitDensity,
+  computeEip1559PriorityBid,
+  decodeL1ReadBbo,
+  decodeL1ReadBundle,
+  decodeL1ReadL1BlockNumber,
+  decodeL1ReadMarkPx,
+  decodeL1ReadOraclePx,
+  decodeL1ReadPerpAssetInfo,
+  decodeL1ReadSpotInfo,
+  decodeL1ReadSpotPx,
+  evaluateCoreWriterLatencyGuard,
+  optimizeHyperCoreBasisArb,
+  packBigBlockCascade,
+  planHyperCoreBasisOverdrive,
+  scheduleDualBlockAuction,
+  splitRouteHyperEvmSwap,
+} from "./hypercore_basis_overdrive.mjs";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_POLL_MS = 1_000;
@@ -746,27 +775,71 @@ export function evaluateHypercoreEvmArbQuote(input, { env = process.env } = {}) 
   };
 }
 
+/**
+ * Wave 68 Track 4: Runner-wired, strictly disarmed read-only basis overdrive hook
+ * (L1Read decoder + multi-DEX HyperEVM split-route basis optimizer + dual-block auction scheduler).
+ */
+export function evaluateHyperCoreBasisOverdrive(params = {}, { env = process.env } = {}) {
+  assertDisarmed(env);
+  const plan = planHyperCoreBasisOverdrive(params);
+  return {
+    ...plan,
+    runnerWired: true,
+    liveArmed: false,
+    liveOrderCapable: BASIS_OVERDRIVE_LIVE_ORDER_CAPABLE,
+    liveBroadcastCapable: BROADCAST_CAPABLE,
+    broadcastsAttempted: 0,
+  };
+}
+
 export {
+  BASIS_DIRECTIONS,
+  BASIS_OVERDRIVE_LIVE_ORDER_CAPABLE,
+  BASIS_OVERDRIVE_SCHEMA,
+  BLOCK_LANES,
   COREWRITER_SETTLEMENT_MODE,
   COREWRITER_SINGLE_TX_ATOMIC,
   COREWRITER_REPAYS_FLASH,
   DEFAULT_HYPERCORE_PERP_FEE_PPM,
   DEFAULT_HYPERCORE_SPOT_FEE_PPM,
   FLEET_KERNELS_CONTRACT,
+  HYPEREVM_BIG_BLOCK_GAS_LIMIT,
+  HYPEREVM_BIG_BLOCK_SAFETY_CEILING,
   HYPEREVM_SMALL_BLOCK_GAS_CAP,
+  HYPEREVM_SMALL_BLOCK_GAS_LIMIT,
+  HYPEREVM_SMALL_BLOCK_SAFETY_CEILING,
+  L1READ_PRECOMPILES,
   MAX_COREWRITER_DELAY_MS,
   DEFAULT_MIN_HYPE_GAS_RESERVE_WEI,
   DEFAULT_SIGMA_1D_BP,
   DEFAULT_BUFFER_Z_SCALE100,
+  checkL1BlockLagAndFreshness,
+  classifyDualBlockOpportunity,
+  compareProfitDensity,
   computeAdverseMoveBuffer,
+  computeEip1559PriorityBid,
   createHyperEvmWsNewHeadsTrigger,
+  decodeL1ReadBbo,
+  decodeL1ReadBundle,
+  decodeL1ReadL1BlockNumber,
+  decodeL1ReadMarkPx,
+  decodeL1ReadOraclePx,
+  decodeL1ReadPerpAssetInfo,
+  decodeL1ReadSpotInfo,
+  decodeL1ReadSpotPx,
+  evaluateCoreWriterLatencyGuard,
   fleetKernelsContract,
   loadNativeHypercoreKernel,
   mcHypercoreEvmArbQuoteTwin,
   nativeHypercoreKernelStatus,
+  optimizeHyperCoreBasisArb,
+  packBigBlockCascade,
   parseWsNewHeadNotification,
+  planHyperCoreBasisOverdrive,
   quoteHypercoreEvmArb,
   resetNativeHypercoreKernel,
+  scheduleDualBlockAuction,
+  splitRouteHyperEvmSwap,
   validateHyperEvmWsUrl,
 };
 
