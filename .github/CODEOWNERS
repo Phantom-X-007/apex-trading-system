@@ -33,6 +33,7 @@
 /scripts/fund_tick.py                           @Phantom-X-007
 /scripts/keepalive.ps1                          @Phantom-X-007
 /scripts/install_all_tasks.ps1                  @Phantom-X-007
+/scripts/verify.ps1                             @Phantom-X-007
 # Production/mainnet deployment artifacts & desktop launcher
 /deploy/mainnet_start.py                        @Phantom-X-007
 /deploy/compose.yml                             @Phantom-X-007

@@ -195,6 +195,8 @@ NON_ORDER_LAUNCH_TARGETS: Dict[str, str] = {
     "apex/fullrate.py": "public BBO/trade recorder (HL + Binance USD-M); no key, no order; its closure has no apex.live module",
     "apex/fund/grand_main_live_shadow.py": "PAPER_SHADOW_ONLY forward shadow, off by default; live=True raises" + REACHES_LIVE,
     "apex/security_audit.py": "offline static scanner (verify.ps1, preflight health); imports no apex module",
+    "scripts/check_lane_guard.py": "Two-Lane PR path guard (verify.ps1, CI Fast Gate); imports no apex module",
+    "apex/full_app_readiness_doctor.py": "read-only Stage 1-7 readiness doctor (verify.ps1, CI Fast Gate); PAPER_SHADOW_ONLY, LIVE_ORDER_CAPABLE=False" + REACHES_LIVE,
     "apex/telegram_killswitch_bot.py": "kill switch: writes HALT files and reads status; places and cancels nothing; imports no apex module",
     "scripts/check_lock_wheels.py": "dependency tooling (install_deps.ps1); imports no apex module",
     "scripts/make_lock.py": "dependency tooling (Dockerfile, install_deps.ps1); imports no apex module",
