@@ -98,10 +98,20 @@ function strictMist(value, name, min = 0n, max = U64_MAX) {
   }
 }
 
+/** Canonical object id: `0x` + 64 lowercase hex for any 0x id (a case or short-form alias is the same object). */
 function canonicalCoinId(value, label = "coinId") {
   const s = strictStr(value, label);
   if (/^0x[0-9a-fA-F]{1,64}$/.test(s)) return normalizeSuiAddress(s);
   return s;
+}
+
+/** An object's `{ version, digest }` in an effects map (keys: lower-cased ids), matching short and full 0x forms alike. */
+function effectsRef(mutated, id) {
+  const direct = mutated.get(id.toLowerCase());
+  if (direct || !/^0x[0-9a-fA-F]{1,64}$/.test(id)) return direct;
+  const wanted = normalizeSuiAddress(id);
+  for (const [key, ref] of mutated) if (/^0x[0-9a-f]{1,64}$/.test(key) && normalizeSuiAddress(key) === wanted) return ref;
+  return undefined;
 }
 
 function extractCoinBalanceFromRow(row) {
@@ -166,10 +176,10 @@ function parseOwnedObjects(rawObjects = []) {
     let oid;
     let ver;
     if (Array.isArray(item) && item.length === 2) {
-      oid = strictStr(item[0], `ownedObjects[${i}][0]`);
+      oid = canonicalCoinId(item[0], `ownedObjects[${i}][0]`);
       ver = strictMist(typeof item[1] === "number" && Number.isSafeInteger(item[1]) ? BigInt(item[1]) : item[1], `ownedObjects[${i}][1]`, 1n);
     } else if (item && typeof item === "object") {
-      oid = strictStr(item.objectId ?? item.object_id, `ownedObjects[${i}].objectId`);
+      oid = canonicalCoinId(item.objectId ?? item.object_id, `ownedObjects[${i}].objectId`);
       const rawVer = item.version;
       ver = strictMist(typeof rawVer === "number" && Number.isSafeInteger(rawVer) ? BigInt(rawVer) : rawVer, `ownedObjects[${i}].version`, 1n);
     } else {
@@ -194,11 +204,11 @@ function parseSharedObjects(rawObjects = []) {
     let ver;
     let mut;
     if (Array.isArray(item) && item.length === 3) {
-      oid = strictStr(item[0], `sharedObjects[${i}][0]`);
+      oid = canonicalCoinId(item[0], `sharedObjects[${i}][0]`);
       ver = strictMist(typeof item[1] === "number" && Number.isSafeInteger(item[1]) ? BigInt(item[1]) : item[1], `sharedObjects[${i}][1]`, 1n);
       mut = strictBool(item[2], `sharedObjects[${i}][2]`);
     } else if (item && typeof item === "object") {
-      oid = strictStr(item.objectId ?? item.object_id, `sharedObjects[${i}].objectId`);
+      oid = canonicalCoinId(item.objectId ?? item.object_id, `sharedObjects[${i}].objectId`);
       const rawVer = item.version ?? 1n;
       ver = strictMist(typeof rawVer === "number" && Number.isSafeInteger(rawVer) ? BigInt(rawVer) : rawVer, `sharedObjects[${i}].version`, 1n);
       mut = strictBool(item.mutable ?? true, `sharedObjects[${i}].mutable`);
@@ -476,7 +486,7 @@ export class SuiGasCoinPoolN16 {
 
   /** Re-sync one owned object's version from chain (clears its quarantine). */
   resyncOwnedObject(objectId, version) {
-    const oid = strictStr(objectId, "objectId");
+    const oid = canonicalCoinId(objectId, "objectId");
     const ver = strictMist(typeof version === "string" ? BigInt(version) : version, "version", 1n);
     this._committedOwnedVersions.set(oid, ver);
     this._quarantinedObjects.delete(oid);
@@ -644,7 +654,7 @@ export class SuiGasCoinPoolN16 {
 
     // Owned-object FastPath equivocation & stale version checks
     for (const [oid, ver] of [...parsedOwned.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-      if (this._coins.has(oid)) {
+      if (this._findCoin(oid)) {
         equivocationConflict = true;
         conflictingObjects.push(oid);
         reasons.push("SUI_GAS_COIN_MANUAL_OWNED_CONFLICT");
@@ -820,7 +830,7 @@ export class SuiGasCoinPoolN16 {
     if (didSettle) {
       const mutated = extractMutatedVersionsFromEffects(effects);
       coin.balanceMist -= spent;
-      const coinRef = mutated.get(coin.coinId.toLowerCase());
+      const coinRef = effectsRef(mutated, coin.coinId);
       if (coinRef && coinRef.version > lease.gasCoinVersion) {
         coin.version = coinRef.version;
         coin.digest = coinRef.digest;
@@ -833,7 +843,7 @@ export class SuiGasCoinPoolN16 {
       this._totalGasSpentMist += spent;
       for (const [oid, ver] of lease.ownedObjects.entries()) {
         const prevCommitted = this._committedOwnedVersions.get(oid) ?? 1n;
-        const ref = mutated.get(oid.toLowerCase());
+        const ref = effectsRef(mutated, oid);
         let nextVer = null;
         if (ref) {
           nextVer = ref.version;
@@ -882,7 +892,7 @@ export class SuiGasCoinPoolN16 {
     if (!coin) throw new SuiGasPoolError("UNKNOWN_GAS_COIN", `unknown gas coinId ${cid}`);
     if (coin.leasedByPtb !== null) throw new SuiGasPoolError("COIN_CURRENTLY_LEASED", `cannot refill leased coin ${cid}`);
     coin.balanceMist += add;
-    const ref = extractMutatedVersionsFromEffects(effects).get(cid.toLowerCase());
+    const ref = effectsRef(extractMutatedVersionsFromEffects(effects), cid);
     if (ref && ref.version > coin.version) {
       coin.version = ref.version;
       coin.digest = ref.digest;

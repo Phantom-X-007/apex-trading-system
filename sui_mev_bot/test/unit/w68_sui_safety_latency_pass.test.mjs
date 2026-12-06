@@ -315,3 +315,44 @@ test('a gRPC endpoint with no stream client is reported as GraphQL polling, neve
   // No gRPC endpoint at all: nothing to report.
   assert.equal(createSuiStreamingTransport({ urls: ['https://sui-gql.test/graphql'], fetch: pollingFixture().fetch }).getTelemetry().grpcStreamClient, null);
 });
+
+// -----------------------------------------------------------------------------------------------------------------
+// 5. Gas-coin pool: object ids are compared in canonical form
+// -----------------------------------------------------------------------------------------------------------------
+
+test('gas pool: a case or short-form alias of an owned / shared object or pool gas coin never takes a second lease', async () => {
+  const { SuiGasCoinPoolN16 } = await import('../../gas_coin_pool_n16.mjs');
+  const env = { SUI_MEV_LIVE_ARMED: '0' };
+  const upper = (id) => `0x${id.slice(2).toUpperCase()}`;
+  const coins = ['c1', 'c2', 'c3', 'c4'].map((b) => ({ coinId: addr(b), version: 10n, digest: 'D', balanceMist: 2_000_000_000n }));
+  const pool = new SuiGasCoinPoolN16({ coins, env });
+  const reserve = (ptbId, extra) => pool.reservePtb({ ptbId, requiredGasBudgetMist: 50_000_000n, env, ...extra });
+  const OWNED = `0x${'0'.repeat(60)}abcd`;
+
+  assert.equal(reserve('a', { ownedObjects: [[OWNED, 7n]] }).reserved, true);
+  for (const alias of [upper(OWNED), '0xabcd', '0xABCD', ` ${OWNED} `]) {
+    const again = reserve(`alias-${alias.trim().length}-${alias.trim().slice(-4)}`, { ownedObjects: [{ objectId: alias, version: 7n }] });
+    assert.equal(again.reserved, false, `owned alias ${alias}`);
+    assert.deepEqual(again.reasons, ['SUI_OWNED_OBJECT_EQUIVOCATION_CONFLICT']);
+  }
+  // A pool gas coin can never be handed in as a PTB input under another spelling.
+  const coinAlias = reserve('coin-alias', { ownedObjects: [[upper(addr('c3')), 10n]] });
+  assert.deepEqual([coinAlias.reserved, coinAlias.reasons], [false, ['SUI_GAS_COIN_MANUAL_OWNED_CONFLICT']]);
+  // Shared mutable contention sees through aliases too.
+  const SHARED = `0x${'0'.repeat(62)}6f`;
+  assert.equal(reserve('s1', { sharedObjects: [[SHARED, 5n, true]] }).reserved, true);
+  const contended = reserve('s2', { sharedObjects: [['0x6F', 5n, true]] });
+  assert.deepEqual([contended.reserved, contended.reasons], [false, ['SUI_SHARED_OBJECT_MUTABLE_CONTENTION']]);
+  assert.equal(pool.activeLeaseCount(), 2, 'only the 2 legitimate leases exist');
+
+  // Settlement reads the new owned version from effects whatever spelling they use, and the old version is then stale.
+  const released = pool.releasePtb({
+    ptbId: 'a', gasSpentMist: 1_000n, settled: true, env,
+    effects: { mutated: [{ reference: { objectId: '0xABCD', version: '9', digest: 'D9' } }] },
+  });
+  assert.equal(released.released, true);
+  assert.equal(pool.poolStatus().quarantinedOwnedObjects, 0, 'the owned object was found in the effects');
+  assert.deepEqual(reserve('stale', { ownedObjects: [[upper(OWNED), 7n]] }).reasons, ['SUI_OWNED_OBJECT_STALE_VERSION']);
+  // Non-hex fixture ids keep working unchanged.
+  assert.equal(reserve('fixture', { ownedObjects: [['sui_owned_vault_1', 3n]] }).reserved, true);
+});
