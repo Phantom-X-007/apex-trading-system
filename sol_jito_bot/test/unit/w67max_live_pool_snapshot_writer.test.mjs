@@ -82,6 +82,7 @@ function encodeRaydiumPool(f) {
   putU128(b, 253, f.sqrtPriceX64);
   b.writeInt32LE(Number(f.tickCurrent), 269);
   b[389] = Number(f.status ?? 0);
+  b.writeBigUInt64LE(BigInt(f.openTime ?? 0n), 1080);
   return b;
 }
 
@@ -132,6 +133,7 @@ function encodeLbPair(f) {
   b.writeInt32LE(Number(f.activeId), 76);
   b.writeUInt16LE(Number(f.binStep), 80);
   b[82] = Number(f.status ?? 0);
+  b[86] = Number(f.activationType ?? 0);
   putPk(b, 88, f.mintX);
   putPk(b, 120, f.mintY);
   putPk(b, 152, f.reserveX);
@@ -216,8 +218,8 @@ function encodeKlendReserve(f) {
   putPk(b, 128, f.mint ?? WSOL);
   putPk(b, 160, key("klend-supply"));
   b.writeBigUInt64LE(BigInt(f.available), 224);
-  b.writeBigUInt64LE(9n, 272);
-  putPk(b, 408, W.SPL_TOKEN_PROGRAM_ID);
+  b.writeBigUInt64LE(BigInt(f.decimals ?? 9n), 272);
+  putPk(b, 408, f.tokenProgram ?? W.SPL_TOKEN_PROGRAM_ID);
   b[4856] = Number(f.status ?? 0);
   b.writeBigUInt64LE(BigInt(f.flashLoanFeeSf), 4856 + 48);
   return b;
@@ -342,23 +344,37 @@ function buildWorld({ dlmmPools = 1, dlmmRadius = 2, stakeEpoch = EPOCH, reserve
   return { accounts, config, addrs: { orca, ray, rayCfg, dlmm: dlmmAddrs, reserveAddr, stakePool } };
 }
 
-function mockRpc(accounts, { slotStep = 0n, headLead = 0n, log = [] } = {}) {
-  let slot = START_SLOT;
+/**
+ * Mock read-only RPC. Each getMultipleAccounts call answers at the next context slot (`ctxSlots[i]` when scripted, else
+ * START_SLOT + i * slotStep); the Clock sysvar reports the slot of the call that returned it (as on chain, unless
+ * `clockSlotDelta` skews it); getSlot answers `headSlot` or the last context slot + headLead.
+ */
+function mockRpc(accounts, { slotStep = 0n, headLead = 0n, ctxSlots = null, headSlot = null, clockSlotDelta = 0n, mutate = null, log = [] } = {}) {
+  let i = 0;
+  let last = START_SLOT;
   return {
     log,
     async call(method, params) {
-      log.push({ method, n: method === "getMultipleAccounts" ? params[0].length : 0 });
-      if (method === "getSlot") return Number(slot + headLead);
+      log.push({ method, n: method === "getMultipleAccounts" ? params[0].length : 0, params });
+      if (method === "getSlot") return Number(headSlot ?? last + headLead);
       if (method !== "getMultipleAccounts") throw new Error(`unexpected ${method}`);
       assert.ok(params[0].length <= W.MAX_ACCOUNTS_PER_CALL);
       assert.equal(params[1].encoding, "base64");
-      const ctx = Number(slot);
-      slot += slotStep;
+      const ctx = ctxSlots ? ctxSlots[Math.min(i, ctxSlots.length - 1)] : START_SLOT + BigInt(i) * slotStep;
+      i += 1;
+      if (ctx > last) last = ctx;
       return {
-        context: { slot: ctx },
+        context: { slot: Number(ctx) },
         value: params[0].map((k) => {
           const a = accounts.get(k);
-          return a ? { owner: a.owner, lamports: 1, executable: false, data: [a.data.toString("base64"), "base64"] } : null;
+          if (!a) return null;
+          let data = a.data;
+          if (k === W.SYSVAR_CLOCK_ADDRESS) {
+            data = Buffer.from(data);
+            data.writeBigUInt64LE(ctx + clockSlotDelta, 0);
+          }
+          const value = { owner: a.owner, lamports: 1, executable: false, data: [data.toString("base64"), "base64"] };
+          return mutate ? mutate(k, value) : value;
         }),
       };
     },
@@ -823,4 +839,218 @@ test("atomic write refuses a symlinked target and a directory target", async (t)
   assert.throws(() => W.readLivePoolSnapshotFile(link), { code: "SNAPSHOT_PATH_UNSAFE" });
   assert.equal(fs.readFileSync(victim, "utf8"), "keep");
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// ----------------------------------------------------------------------------- review fixes (P1-1..3, Hard Line 5, P2-1..5)
+
+const DSOL = W.DRIFT_DSOL_MINT;
+
+test("P1-1: phase B behind phase A, a snapshot ahead of the head slot, and a Clock outside the chunk slots all refuse", async () => {
+  const { accounts, config } = buildWorld();
+  // Phase A answered at S + 5, phase B at S + 3: a regression behind minContextSlot.
+  await assert.rejects(W.fetchLivePoolSnapshot({ config, rpc: mockRpc(accounts, { ctxSlots: [START_SLOT + 5n, START_SLOT + 3n] }) }), {
+    code: "SNAPSHOT_SLOT_SKEW",
+  });
+  // Future slot: the accounts claim a slot the head has not reached.
+  await assert.rejects(W.fetchLivePoolSnapshot({ config, rpc: mockRpc(accounts, { headSlot: START_SLOT - 1n }) }), { code: "SNAPSHOT_SLOT_SKEW" });
+  // Clock must sit inside [minSlot, maxSlot] exactly: lagging by one slot is refused even within maxSlotSpread.
+  await assert.rejects(W.fetchLivePoolSnapshot({ config, rpc: mockRpc(accounts, { clockSlotDelta: -1n }) }), { code: "SNAPSHOT_SLOT_SKEW" });
+  await assert.rejects(W.fetchLivePoolSnapshot({ config, rpc: mockRpc(accounts, { clockSlotDelta: 1n }) }), { code: "SNAPSHOT_SLOT_SKEW" });
+  const noClock = new Map(accounts);
+  noClock.delete(W.SYSVAR_CLOCK_ADDRESS);
+  await assert.rejects(W.fetchLivePoolSnapshot({ config, rpc: mockRpc(noClock) }), { code: "ACCOUNT_MISSING" });
+  // Phase B is pinned to phase A's slot.
+  const rpc = mockRpc(accounts, { ctxSlots: [START_SLOT, START_SLOT + 1n] });
+  const doc = await W.fetchLivePoolSnapshot({ config, rpc });
+  assert.equal(doc.slot, START_SLOT + 1n);
+  const gma = rpc.log.filter((c) => c.method === "getMultipleAccounts");
+  assert.equal(gma[0].params[1].minContextSlot, undefined);
+  assert.equal(gma[1].params[1].minContextSlot, Number(START_SLOT));
+});
+
+test("P1-2: DLMM bin step / bin id bounds and kernel-range bin prices", () => {
+  assert.throws(() => W.dlmmPriceX64FromBinId(0, 10_001), { code: "INVALID_BIN_STEP" });
+  assert.throws(() => W.dlmmPriceX64FromBinId(443_637, 1), { code: "BIN_ID_OUT_OF_RANGE" });
+  assert.throws(() => W.dlmmPriceX64FromBinId(-443_637, 1), { code: "BIN_ID_OUT_OF_RANGE" });
+  assert.throws(() => W.dlmmPriceX64FromBinId(64, 10_000), { code: "BIN_PRICE_OUT_OF_RANGE" }); // 2^64 * 2^64 > u128::MAX
+  assert.throws(() => W.dlmmPriceX64FromBinId(-65, 10_000), { code: "BIN_PRICE_OUT_OF_RANGE" }); // floors to 0
+  assert.equal(W.dlmmPriceX64FromBinId(63, 10_000), 1n << 127n);
+  const f = { activeId: 60n, binStep: 10_000n, mintX: WSOL, mintY: JITOSOL, reserveX: key("rx"), reserveY: key("ry") };
+  assert.throws(() => W.decodeLbPair(acct(W.METEORA_DLMM_PROGRAM_ID, encodeLbPair({ ...f, binStep: 10_001n }))), { code: "INVALID_BIN_STEP" });
+  assert.throws(() => W.decodeLbPair(acct(W.METEORA_DLMM_PROGRAM_ID, encodeLbPair({ ...f, activeId: 443_637n }))), { code: "BIN_ID_OUT_OF_RANGE" });
+  const pairKey = key("wide-pair");
+  const pair = W.decodeLbPair(acct(W.METEORA_DLMM_PROGRAM_ID, encodeLbPair(f)));
+  const binFn = (id) => ({ x: id >= 60n ? 1n : 0n, y: id <= 60n ? 1n : 0n, storePrice: false }); // 1-unit reserves keep maxIn within u64 at 2^124 prices
+  const binArrays = new Map(
+    [-1n, 0n, 1n].map((i) => [i, W.decodeBinArray(acct(W.METEORA_DLMM_PROGRAM_ID, encodeBinArray(pairKey, i, 10_000n, binFn)), { lbPair: pairKey })]),
+  );
+  const up = W.buildDlmmView({ pair, binArrays, clockUnixTs: 1_800_000_000n, swapForY: false });
+  assert.equal(up.reason, "BIN_RANGE_END");
+  assert.deepEqual(up.view.bins.map((b) => b.binId), [60n, 61n, 62n, 63n]); // bin 64's price would exceed u128::MAX
+  for (const b of up.view.bins) assert.ok(W.isKernelBinPrice(b.priceX64));
+  assert.ok(solanaDlmmQuote(10n, up.view)); // the exact kernel accepts every emitted bin
+  const down = W.buildDlmmView({ pair, binArrays, clockUnixTs: 1_800_000_000n, swapForY: true });
+  for (const b of down.view.bins) assert.ok(W.isKernelBinPrice(b.priceX64));
+  assert.equal(down.view.bins.at(-1).binId, -64n); // bin -65 floors to a zero price: coverage stops before it
+});
+
+test("P1-3: a zero fair value or a zero DEX mid is isolated in rejections, never a division-by-zero crash", async () => {
+  const w = buildWorld();
+  const sp = new Map(w.accounts);
+  sp.set(w.addrs.stakePool, acct(W.SPL_STAKE_POOL_PROGRAM_ID, encodeStakePool({
+    poolMint: JITOSOL, totalLamports: 1n, poolTokenSupply: 1_000_000_000_000_000_000n, lastUpdateEpoch: EPOCH,
+  })));
+  const d1 = await W.fetchLivePoolSnapshot({ config: w.config, rpc: mockRpc(sp) });
+  assert.equal(d1.lsts.length, 0);
+  assert.equal(d1.rejections[0].reason, "STAKE_POOL_FAIR_VALUE_OUT_OF_RANGE");
+
+  // Raydium pool (WSOL = token 1) priced at the bottom of the tick range: SOL per LST floors to 0 at WAD scale.
+  const mid = new Map(w.accounts);
+  const tick = -443_600n;
+  mid.set(w.addrs.ray, acct(W.RAYDIUM_CLMM_PROGRAM_ID, encodeRaydiumPool({
+    ammConfig: w.addrs.rayCfg, mint0: JITOSOL, mint1: WSOL, vault0: key("ray-vault-0"), vault1: key("ray-vault-1"), tickSpacing: 1n,
+    liquidity: 4_000_000_000_000n, sqrtPriceX64: W.sqrtPriceX64FromTick(tick) + 1n, tickCurrent: tick,
+  })));
+  for (const s of W.tickArrayStarts(tick, 1n, W.RAYDIUM_TICK_ARRAY_SIZE, 2).starts) {
+    mid.set(W.raydiumTickArrayAddress(w.addrs.ray, s), acct(W.RAYDIUM_CLMM_PROGRAM_ID, encodeRaydiumTickArray(w.addrs.ray, s, 1n, [])));
+  }
+  const d2 = await W.fetchLivePoolSnapshot({ config: w.config, rpc: mockRpc(mid) });
+  assert.deepEqual(d2.rejections.map((r) => r.reason), ["MID_PRICE_OUT_OF_RANGE"]);
+  assert.deepEqual(d2.lsts[0].pools.map((p) => p.dexVenue), ["orca_whirlpool", "meteora_dlmm"]);
+  assert.equal(d2.spreads.dexToDex.length, 2);
+});
+
+test("Hard Line 5: Drift's dSOL is refused by symbol and by mint, in config and on chain", async () => {
+  assert.equal(W.isDriftLst("dSOL"), true);
+  assert.equal(W.isDriftLst("DSOL"), true);
+  assert.equal(W.isDriftLst(DSOL), true);
+  assert.equal(W.isDriftLst("JitoSOL"), false);
+  assert.equal(DSOL, SUPPORTED_LSTS.dSOL.mint); // still in the shared scanner list, refused here
+  const w = buildWorld();
+  const rpc = mockRpc(w.accounts);
+  for (const symbol of ["dSOL", "dsol", "DSOL"]) {
+    const c = structuredClone(w.config);
+    c.lsts[0].lstSymbol = symbol;
+    await assert.rejects(W.fetchLivePoolSnapshot({ config: c, rpc }), { code: "BLOCKED_PROTOCOL_DRIFT" });
+  }
+  const byMint = structuredClone(w.config);
+  byMint.lsts[0].stakePool.address = DSOL;
+  await assert.rejects(W.fetchLivePoolSnapshot({ config: byMint, rpc }), { code: "BLOCKED_PROTOCOL_DRIFT" });
+  assert.equal(rpc.log.length, 0); // refused before any RPC
+  // On chain: a configured pool that actually trades dSOL, or a stake pool minting dSOL, refuses the snapshot.
+  const pool = new Map(w.accounts);
+  pool.set(w.addrs.orca, acct(W.ORCA_WHIRLPOOL_PROGRAM_ID, encodeWhirlpool({
+    tickSpacing: 8n, feeRate: 100n, liquidity: 1n, sqrtPrice: W.sqrtPriceX64FromTick(-2738n) + 1n, tickCurrentIndex: -2738n,
+    mintA: WSOL, vaultA: key("orca-vault-a"), mintB: DSOL, vaultB: key("orca-vault-b"),
+  })));
+  await assert.rejects(W.fetchLivePoolSnapshot({ config: w.config, rpc: mockRpc(pool) }), { code: "BLOCKED_PROTOCOL_DRIFT" });
+  const sp = new Map(w.accounts);
+  sp.set(w.addrs.stakePool, acct(W.SPL_STAKE_POOL_PROGRAM_ID, encodeStakePool({
+    poolMint: DSOL, totalLamports: 2n, poolTokenSupply: 1n, lastUpdateEpoch: EPOCH,
+  })));
+  await assert.rejects(W.fetchLivePoolSnapshot({ config: w.config, rpc: mockRpc(sp) }), { code: "BLOCKED_PROTOCOL_DRIFT" });
+});
+
+test("P2-1: Raydium openTime in the future and an unknown DLMM activationType are refused", async () => {
+  const w = buildWorld();
+  const m = new Map(w.accounts);
+  const rayTick = 2734n;
+  m.set(w.addrs.ray, acct(W.RAYDIUM_CLMM_PROGRAM_ID, encodeRaydiumPool({
+    ammConfig: w.addrs.rayCfg, mint0: JITOSOL, mint1: WSOL, vault0: key("ray-vault-0"), vault1: key("ray-vault-1"), tickSpacing: 1n,
+    liquidity: 4_000_000_000_000n, sqrtPriceX64: W.sqrtPriceX64FromTick(rayTick) + 777n, tickCurrent: rayTick, openTime: UNIX + 1n,
+  })));
+  const d = await W.fetchLivePoolSnapshot({ config: w.config, rpc: mockRpc(m) });
+  assert.deepEqual(d.rejections.map((r) => r.reason), ["POOL_NOT_ACTIVATED"]);
+  const f = { activeId: 0n, binStep: 1n, mintX: WSOL, mintY: JITOSOL, reserveX: key("rx"), reserveY: key("ry") };
+  assert.throws(() => W.decodeLbPair(acct(W.METEORA_DLMM_PROGRAM_ID, encodeLbPair({ ...f, activationType: 2 }))), { code: "ACCOUNT_DATA_INVALID" });
+  assert.equal(W.decodeLbPair(acct(W.METEORA_DLMM_PROGRAM_ID, encodeLbPair({ ...f, activationType: 1 }))).activationType, 1n);
+});
+
+test("P2-2: symlinked or non-directory ancestors, POSIX-only fchmod tolerance, and an fd-based reader", async (t) => {
+  const { accounts, config } = buildWorld();
+  const doc = await W.fetchLivePoolSnapshot({ config, rpc: mockRpc(accounts) });
+  const dir = tmpDir();
+  const plain = path.join(dir, "plain-file");
+  fs.writeFileSync(plain, "x");
+  assert.throws(() => W.writeLivePoolSnapshotAtomic(path.join(plain, "sub", "snap.json"), doc), { code: "SNAPSHOT_PATH_UNSAFE" });
+  // fchmod failure is tolerated only on Windows.
+  const noChmod = { ...fs, fchmodSync: () => { throw Object.assign(new Error("EPERM"), { code: "EPERM" }); } };
+  const target = path.join(dir, "snap.json");
+  if (process.platform === "win32") {
+    assert.ok(W.writeLivePoolSnapshotAtomic(target, doc, { fsImpl: noChmod }).bytes > 0);
+  } else {
+    assert.throws(() => W.writeLivePoolSnapshotAtomic(target, doc, { fsImpl: noChmod }), { code: "EPERM" });
+    W.writeLivePoolSnapshotAtomic(target, doc);
+  }
+  // The reader goes through one opened descriptor (fstat + read), never a path-based readFileSync.
+  const noPathRead = { ...fs, readFileSync: () => { throw new Error("path read used"); } };
+  assert.equal(W.readLivePoolSnapshotFile(target, { fsImpl: noPathRead }).schema, W.POOL_SNAPSHOT_SCHEMA);
+  assert.throws(() => W.readLivePoolSnapshotFile(target, { maxBytes: 10 }), { code: "SNAPSHOT_PATH_UNSAFE" });
+  const realDir = path.join(dir, "real");
+  fs.mkdirSync(realDir);
+  const linkDir = path.join(dir, "linkdir");
+  try {
+    fs.symlinkSync(realDir, linkDir, "dir");
+  } catch (err) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    t.skip(`symlinks unavailable here (${err.code})`);
+    return;
+  }
+  assert.throws(() => W.writeLivePoolSnapshotAtomic(path.join(linkDir, "nested", "snap.json"), doc), { code: "SNAPSHOT_PATH_UNSAFE" });
+  assert.deepEqual(fs.readdirSync(realDir), []);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("P2-3: Token-2022 pool vaults and a non-SPL / non-9-decimal KLend reserve are refused", async () => {
+  const w = buildWorld();
+  const m = new Map(w.accounts);
+  const vault = key("orca-vault-a");
+  m.set(vault, acct(W.SPL_TOKEN_2022_PROGRAM_ID, Buffer.concat([encodeTokenAccount(WSOL, w.addrs.orca, 1n), Buffer.alloc(2)])));
+  const d = await W.fetchLivePoolSnapshot({ config: w.config, rpc: mockRpc(m) });
+  assert.deepEqual(d.rejections.map((r) => r.reason), ["TOKEN_2022_UNSUPPORTED"]);
+  const t22 = buildWorld({ reserve: { tokenProgram: W.SPL_TOKEN_2022_PROGRAM_ID } });
+  await assert.rejects(W.fetchLivePoolSnapshot({ config: t22.config, rpc: mockRpc(t22.accounts) }), { code: "KLEND_RESERVE_TOKEN_MISMATCH" });
+  const dec = buildWorld({ reserve: { decimals: 6n } });
+  await assert.rejects(W.fetchLivePoolSnapshot({ config: dec.config, rpc: mockRpc(dec.accounts) }), { code: "KLEND_RESERVE_TOKEN_MISMATCH" });
+});
+
+test("P2-4: a pool's slot is the oldest slot across its own accounts", () => {
+  const w = buildWorld();
+  const config = W.normalizeWriterConfig(w.config);
+  const newer = START_SLOT + 2n;
+  const slots = new Map([...w.accounts.keys()].map((k) => [k, newer]));
+  slots.set(key("orca-vault-b"), START_SLOT); // one vault came from an older chunk
+  slots.set(W.raydiumTickArrayAddress(w.addrs.ray, W.tickArrayStarts(2734n, 1n, W.RAYDIUM_TICK_ARRAY_SIZE, 0).current), START_SLOT + 1n);
+  const doc = W.buildLivePoolSnapshot({ config, accounts: w.accounts, accountSlots: slots, slot: START_SLOT, observedAtMs: 1 });
+  const [orca, ray, dl] = doc.lsts[0].pools;
+  assert.equal(orca.slot, START_SLOT);
+  assert.equal(ray.slot, START_SLOT + 1n);
+  assert.equal(dl.slot, newer);
+});
+
+test("P2-5: strict base64 account data, safe minContextSlot, and out-of-range current ticks are refused", async () => {
+  const { accounts, config } = buildWorld();
+  const notString = mockRpc(accounts, { mutate: (k, v) => (k === W.SYSVAR_CLOCK_ADDRESS ? { ...v, data: [123, "base64"] } : v) });
+  await assert.rejects(W.fetchLivePoolSnapshot({ config, rpc: notString }), { code: "RPC_MALFORMED" });
+  for (const bad of ["abc$", "abc", "ab=c", "a===", " QUJD"]) {
+    const rpc = mockRpc(accounts, { mutate: (k, v) => (k === W.SYSVAR_CLOCK_ADDRESS ? { ...v, data: [bad, "base64"] } : v) });
+    await assert.rejects(W.fetchLivePoolSnapshot({ config, rpc }), { code: "RPC_MALFORMED" }, bad);
+  }
+  let calls = 0;
+  const call = async () => {
+    calls += 1;
+    return { context: { slot: 1 }, value: [null] };
+  };
+  await assert.rejects(W.getAccountsChunked(call, [W.SYSVAR_CLOCK_ADDRESS], { minContextSlot: 1n << 60n }), { code: "RPC_MALFORMED" });
+  assert.equal(calls, 0);
+  const wpFix = { tickSpacing: 8n, feeRate: 100n, liquidity: 1n, sqrtPrice: 1n << 64n, mintA: WSOL, vaultA: key("a"), mintB: JITOSOL, vaultB: key("b") };
+  assert.throws(() => W.decodeWhirlpool(acct(W.ORCA_WHIRLPOOL_PROGRAM_ID, encodeWhirlpool({ ...wpFix, tickCurrentIndex: 443_637n }))), {
+    code: "TICK_OUT_OF_RANGE",
+  });
+  assert.throws(() => W.decodeRaydiumPoolState(acct(W.RAYDIUM_CLMM_PROGRAM_ID, encodeRaydiumPool({
+    ammConfig: key("c"), mint0: JITOSOL, mint1: WSOL, vault0: key("v0"), vault1: key("v1"), tickSpacing: 1n, liquidity: 1n,
+    sqrtPriceX64: 1n << 64n, tickCurrent: -443_637n,
+  }))), { code: "TICK_OUT_OF_RANGE" });
+  assert.throws(() => W.assertCurrentTick(-443_637), { code: "TICK_OUT_OF_RANGE" });
+  assert.equal(W.assertCurrentTick(443_636), 443_636n);
 });

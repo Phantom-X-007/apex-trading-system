@@ -62,6 +62,15 @@ export const SPL_TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEp
 export const SYSVAR_PROGRAM_ID = "Sysvar1111111111111111111111111111111111111";
 export const SYSVAR_CLOCK_ADDRESS = "SysvarC1ock11111111111111111111111111111111";
 export const WSOL_MINT = "So11111111111111111111111111111111111111112";
+/**
+ * Hard Line 5: Drift's staked SOL (dSOL) is a Drift product even though it is issued through a Sanctum SPL pool. It stays in
+ * the shared scanner allowlist, but this writer refuses it by symbol and by mint.
+ */
+export const DRIFT_DSOL_MINT = "Dso1bDeDjCQxTrWHqUUi63oBvV7Mdm6WaobLbQ7gnPQ";
+export function isDriftLst(symbolOrMint) {
+  const s = String(symbolOrMint ?? "").trim();
+  return s.toLowerCase() === "dsol" || s === DRIFT_DSOL_MINT;
+}
 
 export const VENUE_PROGRAM_IDS = Object.freeze({
   orca_whirlpool: ORCA_WHIRLPOOL_PROGRAM_ID,
@@ -81,6 +90,9 @@ export const MAX_SNAPSHOT_FEE_BP = 500n; // the producer's own Sanctum fee bound
 const MAX_ACCOUNT_BYTES = 16 * 1024;
 
 const WAD = 1_000_000_000_000_000_000n;
+const U128_MAX = (1n << 128n) - 1n;
+export const DLMM_MAX_BIN_STEP = 10_000n;
+export const DLMM_MAX_ABS_BIN_ID = 443_636n;
 const CLMM_FEE_DENOM = 1_000_000n;
 const DLMM_FEE_PRECISION = 1_000_000_000n;
 const DLMM_MAX_FEE_RATE = 100_000_000n;
@@ -290,9 +302,23 @@ export function sqrtPriceX64FromTick(tick) {
 /** floor((1 + binStep / 10,000)^binId * 2^64): Meteora's Q64.64 bin price (used only when a bin stores no price). */
 export function dlmmPriceX64FromBinId(binId, binStep) {
   const step = BigInt(binStep);
-  if (step <= 0n || step > 10_000n) refuse("INVALID_BIN_STEP");
+  if (step <= 0n || step > DLMM_MAX_BIN_STEP) refuse("INVALID_BIN_STEP");
+  const id = BigInt(binId);
+  if (id < -DLMM_MAX_ABS_BIN_ID || id > DLMM_MAX_ABS_BIN_ID) refuse("BIN_ID_OUT_OF_RANGE", String(binId));
   const base = ((10_000n + step) << FP) / 10_000n;
-  return powToQ64(base, BigInt(binId));
+  const price = powToQ64(base, id);
+  if (price < 1n || price > U128_MAX) refuse("BIN_PRICE_OUT_OF_RANGE", String(binId));
+  return price;
+}
+
+/** A bin price the kernel accepts: 1 <= priceX64 <= u128::MAX. */
+export const isKernelBinPrice = (p) => typeof p === "bigint" && p >= 1n && p <= U128_MAX;
+
+/** A pool's current tick must already lie in [MIN_TICK, MAX_TICK]: refused, never clamped. */
+export function assertCurrentTick(tick, what = "tickCurrent") {
+  const t = BigInt(tick);
+  if (t < BigInt(CLMM_MIN_TICK) || t > BigInt(CLMM_MAX_TICK)) refuse("TICK_OUT_OF_RANGE", what);
+  return t;
 }
 
 const floorDiv = (a, b) => {
@@ -369,6 +395,7 @@ export function decodeWhirlpool(account) {
   };
   if (tickSpacing === 0n) refuse("UNINITIALIZED_ACCOUNT", "whirlpool tickSpacing is 0");
   if (out.sqrtPrice === 0n) refuse("UNINITIALIZED_ACCOUNT", "whirlpool sqrtPrice is 0");
+  assertCurrentTick(out.tickCurrentIndex, "whirlpool tickCurrentIndex");
   if (out.feeRate >= CLMM_FEE_DENOM) refuse("INVALID_FEE", "whirlpool feeRate");
   // Adaptive-fee pools charge a variable fee held in a separate Oracle account: no exact view without it, so refuse.
   if (feeTierIndex !== tickSpacing) refuse("ORCA_ADAPTIVE_FEE_UNSUPPORTED", "whirlpool feeTierIndex != tickSpacing");
@@ -426,6 +453,7 @@ export function decodeRaydiumPoolState(account) {
     openTime: r.u64(1080),
   };
   if (out.tickSpacing === 0n || out.sqrtPriceX64 === 0n) refuse("UNINITIALIZED_ACCOUNT", "raydium pool");
+  assertCurrentTick(out.tickCurrent, "raydium tickCurrent");
   if (out.status & RAYDIUM_STATUS_SWAP_DISABLED_BIT) refuse("POOL_SWAP_DISABLED", "raydium status");
   return out;
 }
@@ -505,7 +533,10 @@ export function decodeLbPair(account) {
     tokenMintYProgramFlag: r.u8(881),
   };
   if (out.binStep === 0n) refuse("UNINITIALIZED_ACCOUNT", "lbPair binStep is 0");
+  if (out.binStep > DLMM_MAX_BIN_STEP) refuse("INVALID_BIN_STEP", "lbPair binStep > 10,000");
+  if (out.activeId < -DLMM_MAX_ABS_BIN_ID || out.activeId > DLMM_MAX_ABS_BIN_ID) refuse("BIN_ID_OUT_OF_RANGE", "lbPair activeId");
   if (out.status !== 0n) refuse("POOL_DISABLED", "lbPair status");
+  if (out.activationType > 1n) refuse("ACCOUNT_DATA_INVALID", "lbPair activationType");
   if (out.parameters.baseFeePowerFactor > DLMM_MAX_BASE_FEE_POWER) refuse("INVALID_FEE", "lbPair baseFeePowerFactor > 9");
   if (out.parameters.reductionFactor > BPS) refuse("INVALID_FEE", "lbPair reductionFactor");
   if (out.activeId < out.parameters.minBinId || out.activeId > out.parameters.maxBinId) refuse("ACCOUNT_DATA_INVALID", "lbPair activeId");
@@ -736,6 +767,7 @@ const clampTick = (t) => (t < BigInt(CLMM_MIN_TICK) ? BigInt(CLMM_MIN_TICK) : t 
  * array holding the current tick through contiguous present arrays; the limit price is the far edge of that coverage.
  */
 export function buildClmmView({ sqrtPriceX64, liquidity, tickCurrent, feePpm, aToB, arrays, current, span }) {
+  assertCurrentTick(tickCurrent);
   if (!arrays.has(current) || arrays.get(current) === null) return { view: null, reason: "CURRENT_TICK_ARRAY_MISSING" };
   let edge = current;
   const step = aToB ? -span : span;
@@ -777,19 +809,37 @@ export function buildDlmmView({ pair, binArrays, clockUnixTs, swapForY }) {
   if (!binArrays.get(current)) return { view: null, reason: "ACTIVE_BIN_ARRAY_MISSING" };
   const step = swapForY ? -1n : 1n;
   const bins = [];
-  for (let idx = current; binArrays.get(idx); idx += step) {
+  let reason = "OK";
+  walk: for (let idx = current; binArrays.get(idx); idx += step) {
     const list = [...binArrays.get(idx).bins];
     if (swapForY) list.reverse();
     for (const b of list) {
       if (swapForY ? b.binId > pair.activeId : b.binId < pair.activeId) continue;
-      if (b.binId < pair.parameters.minBinId || b.binId > pair.parameters.maxBinId) continue;
-      const priceX64 = b.storedPriceX64 > 0n ? b.storedPriceX64 : dlmmPriceX64FromBinId(b.binId, pair.binStep);
+      if (b.binId < pair.parameters.minBinId || b.binId > pair.parameters.maxBinId) break walk;
+      // Coverage ends where a bin id or its price leaves the kernel's range (1 <= priceX64 <= u128::MAX): never emit a bin
+      // the exact kernel would refuse.
+      if (b.binId < -DLMM_MAX_ABS_BIN_ID || b.binId > DLMM_MAX_ABS_BIN_ID) {
+        reason = "BIN_RANGE_END";
+        break walk;
+      }
+      let priceX64 = b.storedPriceX64;
+      if (priceX64 === 0n) {
+        try {
+          priceX64 = dlmmPriceX64FromBinId(b.binId, pair.binStep);
+        } catch {
+          reason = "BIN_RANGE_END";
+          break walk;
+        }
+      }
+      if (!isKernelBinPrice(priceX64)) {
+        reason = "BIN_RANGE_END";
+        break walk;
+      }
       const prev = bins.length ? bins[bins.length - 1] : null;
       if (prev && (swapForY ? priceX64 >= prev.priceX64 : priceX64 <= prev.priceX64)) return { view: null, reason: "BIN_PRICE_ORDER" };
       bins.push({ binId: b.binId, priceX64, reserveX: b.reserveX, reserveY: b.reserveY });
-      if (bins.length >= 1_024) break;
+      if (bins.length >= 1_024) break walk;
     }
-    if (bins.length >= 1_024) break;
   }
   if (!bins.length) return { view: null, reason: "NO_BINS" };
   if (clockUnixTs < pair.vParameters.lastUpdateTimestamp) return { view: null, reason: "CLOCK_BEFORE_POOL_UPDATE" };
@@ -814,7 +864,7 @@ export function buildDlmmView({ pair, binArrays, clockUnixTs, swapForY }) {
       lastUpdateTimestamp: v.lastUpdateTimestamp,
       baseFeePowerFactor: p.baseFeePowerFactor,
     },
-    reason: "OK",
+    reason,
   };
 }
 
@@ -844,9 +894,9 @@ const signedBps = (num, den) => floorDiv(num * BPS, den);
 
 function blockedDeep(value, depth = 0) {
   if (depth > 6) return false;
-  if (typeof value === "string") return isBlockedProtocol(value);
+  if (typeof value === "string") return isBlockedProtocol(value) || isDriftLst(value);
   if (Array.isArray(value)) return value.some((v) => blockedDeep(v, depth + 1));
-  if (value && typeof value === "object") return Object.entries(value).some(([k, v]) => isBlockedProtocol(k) || blockedDeep(v, depth + 1));
+  if (value && typeof value === "object") return Object.entries(value).some(([k, v]) => isBlockedProtocol(k) || isDriftLst(k) || blockedDeep(v, depth + 1));
   return false;
 }
 
@@ -872,8 +922,10 @@ export function normalizeWriterConfig(cfg) {
   const seen = new Set();
   const lsts = cfg.lsts.map((e, i) => {
     const symbol = String(e?.lstSymbol ?? "");
+    if (isDriftLst(symbol)) refuse("BLOCKED_PROTOCOL_DRIFT", `lsts[${i}] is Drift's dSOL (Hard Line 5)`);
     const meta = Object.hasOwn(SUPPORTED_LSTS, symbol) ? SUPPORTED_LSTS[symbol] : null;
     if (!meta) refuse("UNSUPPORTED_LST", `lsts[${i}]`);
+    if (isDriftLst(meta.mint)) refuse("BLOCKED_PROTOCOL_DRIFT", `lsts[${i}] mint is Drift's dSOL (Hard Line 5)`);
     if (meta.decimals !== 9) refuse("UNSUPPORTED_LST", `lsts[${i}] decimals`);
     if (seen.has(symbol)) refuse("CONFIG_INVALID", `duplicate lst ${symbol}`);
     seen.add(symbol);
@@ -995,13 +1047,17 @@ function wrapRpc(rpc) {
   };
 }
 
+const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
 function decodeRpcAccount(value, address) {
   if (value === null) return null;
   if (!value || typeof value !== "object" || !Array.isArray(value.data) || value.data[1] !== "base64") {
     refuse("RPC_MALFORMED", `account ${address}`);
   }
-  const b64 = String(value.data[0]);
+  if (typeof value.data[0] !== "string") refuse("RPC_MALFORMED", `account ${address} data is not a string`);
+  const b64 = value.data[0];
   if (b64.length > Math.ceil(MAX_ACCOUNT_BYTES / 3) * 4) refuse("ACCOUNT_TOO_LARGE", address);
+  if (b64.length % 4 !== 0 || !BASE64_RE.test(b64)) refuse("RPC_MALFORMED", `account ${address} data is not strict base64`);
   const owner = String(value.owner ?? "");
   if (owner === DRIFT_PROGRAM_ID || isBlockedProtocol(owner)) refuse("BLOCKED_PROTOCOL_DRIFT", `account ${address} is Drift-owned`);
   return { address, owner, data: Buffer.from(b64, "base64"), executable: value.executable === true };
@@ -1016,7 +1072,11 @@ export async function getAccountsChunked(call, addresses, { commitment = "confir
   for (let i = 0; i < unique.length; i += MAX_ACCOUNTS_PER_CALL) {
     const keys = unique.slice(i, i + MAX_ACCOUNTS_PER_CALL);
     const opts = { encoding: "base64", commitment };
-    if (minContextSlot !== null) opts.minContextSlot = Number(minContextSlot);
+    if (minContextSlot !== null) {
+      const m = BigInt(minContextSlot);
+      if (m < 0n || m > BigInt(Number.MAX_SAFE_INTEGER)) refuse("RPC_MALFORMED", "minContextSlot beyond a safe integer");
+      opts.minContextSlot = Number(m);
+    }
     const res = await call("getMultipleAccounts", [keys, opts]);
     const slot = toStrictBigInt(res?.context?.slot, "context.slot", { min: 1n });
     if (!Array.isArray(res?.value) || res.value.length !== keys.length) refuse("RPC_MALFORMED", "getMultipleAccounts value length");
@@ -1072,6 +1132,9 @@ export function buildLivePoolSnapshot({ config, accounts, accountSlots = new Map
   if (kr.lendingMarket !== KAMINO_MAIN_MARKET) refuse("KLEND_MARKET_UNVERIFIED", "reserve is not on the Kamino Main Market");
   if (kr.liquidity.mintPubkey !== WSOL_MINT) refuse("KLEND_RESERVE_NOT_WSOL");
   if (kr.config.status !== 0n) refuse("KLEND_RESERVE_NOT_ACTIVE");
+  if (kr.liquidity.mintDecimals !== 9n || kr.liquidity.tokenProgram !== SPL_TOKEN_PROGRAM_ID) {
+    refuse("KLEND_RESERVE_TOKEN_MISMATCH", "WSOL reserve must be 9-decimal SPL Token");
+  }
   const feeBps = flashLoanFeeBpsCeil(kr.config.fees.flashLoanFeeSf);
   const kaminoWsolReserve = {
     address: cfg.reserve.address,
@@ -1091,16 +1154,22 @@ export function buildLivePoolSnapshot({ config, accounts, accountSlots = new Map
   const dexToDex = [];
   for (const l of cfg.lsts) {
     let sp;
+    let fair;
     try {
+      if (isDriftLst(l.lstSymbol) || isDriftLst(l.lstMint)) refuse("BLOCKED_PROTOCOL_DRIFT", "dSOL (Hard Line 5)");
       sp = decodeStakePool(get(l.stakePool.address));
+      if (isDriftLst(sp.poolMint)) refuse("BLOCKED_PROTOCOL_DRIFT", "stake pool mints dSOL (Hard Line 5)");
       if (sp.poolMint !== l.lstMint) refuse("STAKE_POOL_MINT_MISMATCH");
       if (sp.lastUpdateEpoch < clock.epoch) refuse("STAKE_POOL_NOT_UPDATED", `last ${sp.lastUpdateEpoch} < epoch ${clock.epoch}`);
+      fair = stakePoolFairValue(sp);
+      if (fair.fairLamportsPerLstWad < 1n || fair.navSolPerLst < 1n || fair.navSolPerLst > KAMINO_U64_MAX) {
+        refuse("STAKE_POOL_FAIR_VALUE_OUT_OF_RANGE");
+      }
     } catch (err) {
       if (err?.code === "BLOCKED_PROTOCOL_DRIFT") throw err;
       rejections.push({ reason: err?.code ?? "STAKE_POOL_INVALID", where: l.lstSymbol, detail: errText(err, 120) });
       continue;
     }
-    const fair = stakePoolFairValue(sp);
     const depositFeeBp = stakePoolFeeBpsCeil(sp.solDepositFee);
     const withdrawFeeBp = stakePoolFeeBpsCeil(sp.solWithdrawalFee);
     const unstakeFeeBp = l.sanctum.unstakeFeeBp > withdrawFeeBp ? l.sanctum.unstakeFeeBp : withdrawFeeBp;
@@ -1114,6 +1183,8 @@ export function buildLivePoolSnapshot({ config, accounts, accountSlots = new Map
       try {
         const d = decodePoolAccount(p, get(p.address));
         const m = venueMints(p.dexVenue, d);
+        if (isDriftLst(m.a) || isDriftLst(m.b)) refuse("BLOCKED_PROTOCOL_DRIFT", "pool trades dSOL (Hard Line 5)");
+        const poolSlots = [slotOf(p.address)];
         const wsolIsA = m.a === WSOL_MINT && m.b === l.lstMint;
         if (!wsolIsA && !(m.b === WSOL_MINT && m.a === l.lstMint)) refuse("POOL_MINT_MISMATCH");
         const vaults = {};
@@ -1121,7 +1192,9 @@ export function buildLivePoolSnapshot({ config, accounts, accountSlots = new Map
           const acc = get(addr);
           if (!acc) refuse("VAULT_MISSING", side);
           const tok = decodeTokenAccount(acc);
+          if (tok.tokenProgram !== SPL_TOKEN_PROGRAM_ID) refuse("TOKEN_2022_UNSUPPORTED", `vault ${side}`);
           if (tok.mint !== mint) refuse("VAULT_MINT_MISMATCH", side);
+          poolSlots.push(slotOf(addr));
           if (tok.frozen) refuse("VAULT_FROZEN", side);
           vaults[side] = { address: addr, amount: tok.amount };
         }
@@ -1134,8 +1207,10 @@ export function buildLivePoolSnapshot({ config, accounts, accountSlots = new Map
           const isOrca = p.dexVenue === "orca_whirlpool";
           if (!isOrca) {
             if (d.mintDecimals0 !== 9n || d.mintDecimals1 !== 9n) refuse("MINT_DECIMALS_MISMATCH");
+            if (clock.unixTimestamp < d.openTime) refuse("POOL_NOT_ACTIVATED", "raydium openTime");
             const cfgAcc = decodeRaydiumAmmConfig(get(d.ammConfig));
             if (cfgAcc.tickSpacing !== d.tickSpacing) refuse("AMM_CONFIG_MISMATCH");
+            poolSlots.push(slotOf(d.ammConfig));
             feePpm = cfgAcc.tradeFeeRate;
           } else {
             feePpm = d.feeRate;
@@ -1143,7 +1218,7 @@ export function buildLivePoolSnapshot({ config, accounts, accountSlots = new Map
           const spacing = d.tickSpacing;
           const tickCurrent = isOrca ? d.tickCurrentIndex : d.tickCurrent;
           const sqrtPriceX64 = isOrca ? d.sqrtPrice : d.sqrtPriceX64;
-          const lo = sqrtPriceX64FromTick(clampTick(tickCurrent));
+          const lo = sqrtPriceX64FromTick(assertCurrentTick(tickCurrent));
           const hi = sqrtPriceX64FromTick(clampTick(tickCurrent + 1n));
           // The pool's sqrt price must sit in [tick, tick + 1) (one Q64 unit of slack for first-principles rounding).
           if (sqrtPriceX64 + 1n < lo || sqrtPriceX64 > hi + 1n) refuse("SQRT_PRICE_TICK_INCONSISTENT");
@@ -1161,6 +1236,7 @@ export function buildLivePoolSnapshot({ config, accounts, accountSlots = new Map
               : decodeRaydiumTickArray(acc, { pool: p.address, tickSpacing: spacing });
             if (ta.startTickIndex !== key) refuse("TICK_ARRAY_MISALIGNED", "start index");
             arrays.set(key, ta.ticks);
+            poolSlots.push(slotOf(address));
           }
           const common = { sqrtPriceX64, liquidity: d.liquidity, tickCurrent, feePpm, arrays, current, span };
           // buy = WSOL in: a -> b when WSOL is token A / 0.
@@ -1173,6 +1249,7 @@ export function buildLivePoolSnapshot({ config, accounts, accountSlots = new Map
             const acc = get(address);
             binArrays.set(key, acc ? decodeBinArray(acc, { lbPair: p.address }) : null);
             if (acc && binArrays.get(key).index !== key) refuse("BIN_ARRAY_MISALIGNED");
+            if (acc) poolSlots.push(slotOf(address));
           }
           if (d.activationType === 0n ? BigInt(slot) < d.activationPoint : clock.unixTimestamp < d.activationPoint) {
             refuse("POOL_NOT_ACTIVATED");
@@ -1182,17 +1259,20 @@ export function buildLivePoolSnapshot({ config, accounts, accountSlots = new Map
           const active = binArrays.get(binArrayIndexes(d.activeId, 0).current)?.bins.find((b) => b.binId === d.activeId);
           if (!active) refuse("ACTIVE_BIN_ARRAY_MISSING");
           const priceX64 = active.storedPriceX64 > 0n ? active.storedPriceX64 : dlmmPriceX64FromBinId(d.activeId, d.binStep);
+          if (!isKernelBinPrice(priceX64)) refuse("BIN_PRICE_OUT_OF_RANGE", "active bin");
           midSolPerLstWad = dlmmMidSolPerLstWad(priceX64, wsolIsA);
           feePpm = ceilDivPos(dlmmFeeRate(d) * CLMM_FEE_DENOM, DLMM_FEE_PRECISION);
         }
         if (!buy.view && !sell.view) refuse("NO_KERNEL_VIEW", `${buy.reason}/${sell.reason}`);
+        // A zero mid would divide by zero in the spread telemetry below: reject this pool only.
+        if (midSolPerLstWad < 1n) refuse("MID_PRICE_OUT_OF_RANGE");
         const feeBpCeil = ceilDivPos(feePpm, 100n);
         const entry = {
           dexVenue: p.dexVenue,
           kind: p.kind,
           address: p.address,
           programId: p.programId,
-          slot: slotOf(p.address),
+          slot: poolSlots.reduce((x, y) => (y < x ? y : x)),
           wsolIsTokenA: wsolIsA,
           feePpm,
           feeBpCeil,
@@ -1319,11 +1399,15 @@ export async function fetchLivePoolSnapshot({ config, rpc = null, rpcUrls = null
   const minSlot = phaseB.slots.reduce((a, b) => (b < a ? b : a));
   const maxSlot = phaseB.slots.reduce((a, b) => (b > a ? b : a));
   if (maxSlot - minSlot > cfg.maxSlotSpread) refuse("SNAPSHOT_SLOT_SKEW", `chunk slots ${minSlot}..${maxSlot}`);
+  // minContextSlot pins phase B at or after phase A: an answer behind it is a lagging / lying node.
+  if (minSlot < minSlotA) refuse("SNAPSHOT_SLOT_SKEW", `phase B slot ${minSlot} behind phase A ${minSlotA}`);
   const head = toStrictBigInt(await call("getSlot", [{ commitment }]), "head slot", { min: 1n });
-  if (head > minSlot && head - minSlot > cfg.maxSlotLag) refuse("SNAPSHOT_STALE", `head ${head} - snapshot ${minSlot} > ${cfg.maxSlotLag}`);
+  if (maxSlot > head) refuse("SNAPSHOT_SLOT_SKEW", `snapshot slot ${maxSlot} is ahead of head ${head}`);
+  if (head - minSlot > cfg.maxSlotLag) refuse("SNAPSHOT_STALE", `head ${head} - snapshot ${minSlot} > ${cfg.maxSlotLag}`);
   const clock = phaseB.accounts.get(SYSVAR_CLOCK_ADDRESS);
-  const clockSlot = clock ? decodeClock(clock).slot : 0n;
-  if (clockSlot + cfg.maxSlotSpread < minSlot || clockSlot > maxSlot) refuse("SNAPSHOT_SLOT_SKEW", "clock sysvar outside the chunk slots");
+  if (!clock) refuse("ACCOUNT_MISSING", "clock sysvar");
+  const clockSlot = decodeClock(clock).slot;
+  if (clockSlot < minSlot || clockSlot > maxSlot) refuse("SNAPSHOT_SLOT_SKEW", "clock sysvar outside the chunk slots");
   const accountSlots = new Map();
   const ordered = [...new Set(wanted)];
   ordered.forEach((a, i) => accountSlots.set(a, phaseB.slots[Math.floor(i / MAX_ACCOUNTS_PER_CALL)]));
@@ -1350,6 +1434,25 @@ export function serializeSnapshot(doc) {
 
 const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 
+/**
+ * Refuses a symlink in any existing ancestor of `dir` before the writer creates anything under it. The first component below
+ * the filesystem root is OS-managed and exempt (macOS links /var and /tmp into /private); everything deeper is checked.
+ */
+export function assertNoSymlinkAncestors(dir, fsImpl = fs) {
+  const abs = path.resolve(dir);
+  const root = path.parse(abs).root;
+  const parts = abs.slice(root.length).split(path.sep).filter(Boolean);
+  let cur = root;
+  for (let i = 0; i < parts.length; i++) {
+    cur = path.join(cur, parts[i]);
+    const st = lstatOrNull(cur, fsImpl);
+    if (!st) return; // the rest does not exist yet: mkdir creates real directories
+    if (i === 0) continue;
+    if (st.isSymbolicLink()) refuse("SNAPSHOT_PATH_UNSAFE", "an ancestor of the output directory is a symlink");
+    if (!st.isDirectory()) refuse("SNAPSHOT_PATH_UNSAFE", "an ancestor of the output directory is not a directory");
+  }
+}
+
 function lstatOrNull(p, fsImpl) {
   try {
     return fsImpl.lstatSync(p);
@@ -1368,6 +1471,7 @@ export function writeLivePoolSnapshotAtomic(filePath, doc, { fsImpl = fs } = {})
   const target = path.resolve(filePath);
   const payload = serializeSnapshot(doc);
   const dir = path.dirname(target);
+  assertNoSymlinkAncestors(dir, fsImpl);
   fsImpl.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const dirStat = lstatOrNull(dir, fsImpl);
   if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) refuse("SNAPSHOT_PATH_UNSAFE", "output directory");
@@ -1382,8 +1486,8 @@ export function writeLivePoolSnapshotAtomic(filePath, doc, { fsImpl = fs } = {})
     while (off < bytes.length) off += fsImpl.writeSync(fd, bytes, off, bytes.length - off);
     try {
       fsImpl.fchmodSync(fd, 0o600);
-    } catch {
-      // Windows: mode bits are advisory.
+    } catch (err) {
+      if (process.platform !== "win32") throw err; // only Windows may lack POSIX mode bits
     }
     fsImpl.fsyncSync(fd);
     fsImpl.closeSync(fd);
@@ -1436,9 +1540,36 @@ export function writeLivePoolSnapshotAtomic(filePath, doc, { fsImpl = fs } = {})
 
 /** Reads a written snapshot back (refuses symlinks and other schemas). Integers stay decimal strings, as the producer expects. */
 export function readLivePoolSnapshotFile(filePath, { fsImpl = fs, maxBytes = 8 * 1024 * 1024 } = {}) {
-  const st = fsImpl.lstatSync(filePath);
-  if (st.isSymbolicLink() || !st.isFile() || st.size > maxBytes) refuse("SNAPSHOT_PATH_UNSAFE");
-  const doc = JSON.parse(fsImpl.readFileSync(filePath, "utf8"));
+  // Windows has no O_NOFOLLOW (0): the lstat refusal covers it there; on POSIX the open itself refuses a symlink (ELOOP).
+  const pre = fsImpl.lstatSync(filePath);
+  if (pre.isSymbolicLink()) refuse("SNAPSHOT_PATH_UNSAFE");
+  let fd;
+  try {
+    fd = fsImpl.openSync(filePath, fs.constants.O_RDONLY | O_NOFOLLOW);
+  } catch (err) {
+    if (err?.code === "ELOOP") refuse("SNAPSHOT_PATH_UNSAFE");
+    throw err;
+  }
+  let text;
+  try {
+    const st = fsImpl.fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) refuse("SNAPSHOT_PATH_UNSAFE");
+    // POSIX: the opened file must be the one lstat saw (Windows reports differing ino values for lstat vs fstat).
+    if (process.platform !== "win32" && (pre.ino !== st.ino || pre.dev !== st.dev)) {
+      refuse("SNAPSHOT_PATH_UNSAFE", "file replaced between lstat and open");
+    }
+    const buf = Buffer.alloc(st.size);
+    let off = 0;
+    while (off < st.size) {
+      const n = fsImpl.readSync(fd, buf, off, st.size - off, off);
+      if (n === 0) break;
+      off += n;
+    }
+    text = buf.subarray(0, off).toString("utf8");
+  } finally {
+    fsImpl.closeSync(fd);
+  }
+  const doc = JSON.parse(text);
   if (!doc || doc.schema !== POOL_SNAPSHOT_SCHEMA) refuse("SNAPSHOT_SCHEMA_MISMATCH");
   return doc;
 }
