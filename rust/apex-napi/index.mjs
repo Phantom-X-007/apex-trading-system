@@ -198,7 +198,7 @@ const W67MAX_CONSTS = [
 ];
 
 export const EXPECTED_W67MAX_CONTRACTS = Object.freeze({
-  w67max_kernels: buildContract("w67max_kernels/3", W67MAX_CONSTS),
+  w67max_kernels: buildContract("w67max_kernels/4", W67MAX_CONSTS),
 });
 
 /** All 17 kernels: the 16 core kernels, then the Stage 1 group. */

@@ -23,7 +23,7 @@ use serde_json::{json, Map, Value};
 use crate::multichain_amm::{self, EvmTick, EvmV3V4Pool, MC_MAX_SQRT_PRICE_X96, MC_MAX_TICKS, MC_MIN_SQRT_PRICE_X96};
 
 /// Bumped whenever an input field, a rule or a constant below changes.
-pub const CONTRACT_VERSION: u32 = 3;
+pub const CONTRACT_VERSION: u32 = 4;
 
 /// Curve StableSwap-NG constants (same names and values as `stablecoin_depeg_bot/rpc_safety.mjs`).
 pub const W67_A_PRECISION: u64 = 100;
@@ -45,8 +45,9 @@ pub const W67_DEFAULT_GRID_POINTS: u32 = 12;
 pub const W67_DEFAULT_MAX_STEPS: u32 = 28;
 /// Flash sizer (`sizeFlashloan`) constants: golden-section stops at <= `W67_SCAN_WIDTH` lattice points, then scans them;
 /// the branch-and-bound phase spends at most `W67_SEARCH_BUDGET` probes (splits plus their refines) per lender, splits
-/// a gap only while it can beat the incumbent by eps = max(one wei, `W67_EPS_BPS` of it), and stops after
-/// `W67_STALL_SPLITS` splits without an eps gain once the open gaps exceed the remaining budget.
+/// a gap only while it can beat the incumbent by eps = max(one wei, `W67_EPS_BPS` of it), explores gaps in order of
+/// `bound^2 / amount_at(l)` (contract 4), and stops after `W67_STALL_SPLITS` splits without an eps gain once the open
+/// gaps exceed the remaining budget.
 pub const W67_SCAN_WIDTH: u128 = 8;
 pub const W67_SEARCH_BUDGET: u32 = 2_048;
 pub const W67_EPS_BPS: u128 = 1;
@@ -1847,19 +1848,31 @@ impl PartialOrd for Bound {
     }
 }
 
-/// A lattice gap `[l, r]` with `quote(amount_at(r)) <= q`. Max-heap order: bound desc, then `l` asc; gaps are disjoint,
-/// so `l` is unique and the pop sequence matches the JS `makeGapQueue` exactly.
+/// A lattice gap `[l, r]` with `quote(amount_at(r)) <= q`. Max-heap order (the JS `makeGapQueue`): relative bound
+/// `bound^2 / amount_at(l)` desc by exact cross-multiplication `sq * o.amt_l` vs `o.sq * amt_l`, then `l` asc. Every
+/// queued bound is positive (`open` requires `bound >= min_win >= 1`), `bound.mag < 2^128` and `amt_l < 2^128`, so each
+/// product is below 2^384 and fits `W` exactly. Gaps are disjoint, so `l` is unique and the pop sequence matches JS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Gap {
     bound: Bound,
     l: u128,
     r: u128,
     q: u128,
+    amt_l: u128,
+    /// `bound.mag^2` (< 2^256).
+    sq: W,
+}
+
+impl Gap {
+    fn key(&self, o: &Self) -> W {
+        // sq < 2^256 and amt_l < 2^128: the product is < 2^384, inside W's six limbs.
+        self.sq.mul(&W::from_u128(o.amt_l)).expect("bound^2 * amount < 2^384")
+    }
 }
 
 impl Ord for Gap {
     fn cmp(&self, o: &Self) -> Ordering {
-        self.bound.cmp(&o.bound).then(o.l.cmp(&self.l)).then(self.r.cmp(&o.r)).then(self.q.cmp(&o.q))
+        self.key(o).cmp(&o.key(self)).then(o.l.cmp(&self.l)).then(self.r.cmp(&o.r)).then(self.q.cmp(&o.q))
     }
 }
 
@@ -2087,9 +2100,12 @@ impl<'q, F: FnMut(u128) -> Option<u128>> LatticeSearch<'q, F> {
         if l > r {
             return Ok(());
         }
-        let bound = Bound::diff(q, self.repayment(self.amount_at(l))?);
+        let amt_l = self.amount_at(l);
+        let bound = Bound::diff(q, self.repayment(amt_l)?);
         if self.open(l, bound) {
-            self.queue.push(Gap { bound, l, r, q });
+            let mag = W::from_u128(bound.mag);
+            let sq = mag.mul(&mag).ok_or("overflow: sizer bound^2 exceeds 384 bits")?;
+            self.queue.push(Gap { bound, l, r, q, amt_l, sq });
             self.open_width += r - l + 1;
         } else if self.dropped.map_or(true, |d| bound > d) {
             self.dropped = Some(bound);
@@ -2130,28 +2146,33 @@ impl<'q, F: FnMut(u128) -> Option<u128>> LatticeSearch<'q, F> {
         let start = self.probed.len();
         let mut splits = 0u32;
         let mut last_gain = 0u32;
-        while let Some(&gap) = self.queue.peek() {
-            // Ordered by (bound desc, l asc): once the head cannot win, nothing left can.
+        while let Some(gap) = self.queue.pop() {
+            let width = gap.r - gap.l + 1;
+            self.open_width -= width;
+            // Relative order, not raw bound: a gap the incumbent has overtaken is dropped (its bound still counts
+            // toward the certified upper bound) and costs no split.
             if !self.open(gap.l, gap.bound) {
-                break;
+                if self.dropped.map_or(true, |d| gap.bound > d) {
+                    self.dropped = Some(gap.bound);
+                }
+                continue;
             }
             let work = self.probed.len() - start;
-            if work >= W67_SEARCH_BUDGET as usize {
-                break;
-            }
-            if splits - last_gain >= W67_STALL_SPLITS
-                && self.open_width > (W67_SEARCH_BUDGET as usize - work) as u128
+            if work >= W67_SEARCH_BUDGET as usize
+                || (splits - last_gain >= W67_STALL_SPLITS
+                    && self.open_width + width > (W67_SEARCH_BUDGET as usize - work) as u128)
             {
+                self.queue.push(gap);
+                self.open_width += width;
                 break;
             }
             splits += 1;
-            self.queue.pop();
-            self.open_width -= gap.r - gap.l + 1;
             let before = self.incumbent();
             let prev_best = self.best_profit;
+            let mark = self.probed.len();
             let mid = gap.l + (gap.r - gap.l) / 2;
             self.probe(mid)?;
-            // A new winning region: golden-section to its local peak before the bound order resumes.
+            // A new winning region: golden-section to its local peak before the queue order resumes.
             if self.best_profit > before
                 && reaches(self.best_profit, self.min_win)
                 && gain_at_least(self.best_profit, prev_best, eps_of(prev_best, self.min_unit))
@@ -2162,18 +2183,29 @@ impl<'q, F: FnMut(u128) -> Option<u128>> LatticeSearch<'q, F> {
             if !reaches(after, self.min_win) || gain_at_least(after, before, eps_of(before, self.min_unit)) {
                 last_gain = splits;
             }
-            let mid_out = self.quotes.cache.get(&self.amount_at(mid)).copied().flatten();
-            if mid > gap.l {
-                self.push_gap(gap.l, mid - 1, mid_out.unwrap_or(gap.q))?;
+            // Re-split the gap at every point probed in this split (the midpoint and any refine probes, all inside
+            // it): queued gaps never hold a probed point, so open_width counts unprobed points only.
+            let mut inside: Vec<u128> =
+                self.probed[mark..].iter().copied().filter(|&i| i >= gap.l && i <= gap.r).collect();
+            inside.sort_unstable();
+            inside.dedup();
+            let (mut hi, mut rq) = (gap.r, gap.q);
+            // p >= gap.l >= 1, so p - 1 cannot underflow; push_gap ignores an empty [l, r].
+            for &p in inside.iter().rev() {
+                self.push_gap(p + 1, hi, rq)?;
+                if let Some(o) = self.quotes.cache.get(&self.amount_at(p)).copied().flatten() {
+                    rq = o;
+                }
+                hi = p - 1;
             }
-            self.push_gap(mid + 1, gap.r, gap.q)?;
+            self.push_gap(gap.l, hi, rq)?;
         }
         Ok(())
     }
 
     /// Certified upper bound on every lattice point's raw profit: max(best, largest pruned or still-queued bound).
     fn upper(&self) -> Option<Bound> {
-        let head = self.queue.peek().map(|g| g.bound);
+        let head = self.queue.iter().map(|g| g.bound).max();
         self.best_profit.map(Bound::of).max(self.dropped).max(head)
     }
 }
@@ -3312,7 +3344,7 @@ mod tests {
     #[test]
     fn contract_text_is_stable() {
         let c = contract();
-        assert!(c.starts_with("w67max_kernels/3;W67_A_PRECISION=100;W67_FEE_DENOMINATOR=10000000000;"));
+        assert!(c.starts_with("w67max_kernels/4;W67_A_PRECISION=100;W67_FEE_DENOMINATOR=10000000000;"));
         assert!(c.contains(";W67_SEARCH_BUDGET=2048;W67_EPS_BPS=1;W67_STALL_SPLITS=128;"), "{c}");
         assert!(c.ends_with(";W67_MAX_BORROW_BITS=120;W67_JSON_ABI=1"));
     }

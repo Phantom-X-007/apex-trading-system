@@ -78,14 +78,21 @@ export function computeProfitShareBidWei(netProfitWei, maxPriorityCapWei, bidSha
   return min(min(cap, net * share / BPS), net - keep);
 }
 
-// Max-heap of disjoint lattice gaps ordered by (bound desc, l asc); gaps are disjoint, so the
-// order is total and the pop sequence is deterministic (any correct priority queue agrees).
+// Max-heap of disjoint lattice gaps ordered by relative bound: bound^2 / amountAt(l) desc (exact
+// cross-multiplication, bound > 0 for every queued gap), then l asc. Raw bound grows with a gap's
+// absolute width, so on deep exits it would spend every split on the widest top octaves; the
+// relative key keeps mid-scale octaves in play. Gaps are disjoint, so l is unique, the order is
+// total and the pop sequence is deterministic (any correct priority queue agrees).
 function makeGapQueue() {
   const heap = [];
-  const before = (x, y) => x.bound > y.bound || (x.bound === y.bound && x.l < y.l);
+  const before = (x, y) => {
+    const a = x.sq * y.amtL;
+    const b = y.sq * x.amtL;
+    return a > b || (a === b && x.l < y.l);
+  };
   return {
     size: () => heap.length,
-    peek: () => heap[0],
+    maxBound: () => heap.reduce((m, g) => (g.bound > m ? g.bound : m), NO_QUOTE),
     push(item) {
       let i = heap.length;
       heap.push(item);
@@ -130,12 +137,16 @@ const cmpBig = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
  * quoted (capacity search, earlier sources), golden-section refine between the best point's
  * nearest probed neighbours, then run best-first branch-and-bound over the gaps between all
  * probed points. A monotone quote bounds every lattice index i in [l, r] by
- * profit(i) <= quote(r) - repayment(l). With incumbent T (the best raw profit of this source or
+ * profit(i) <= quote(r) - repayment(l). Gaps are explored in order of bound^2 / amountAt(l) (the
+ * bound weighted by its size relative to the gap's position), so deep exits whose raw bound grows
+ * with absolute width do not starve mid-scale octaves. With incumbent T (the best raw profit of this source or
  * the current winner) a gap is split (one quote at its midpoint) only while its bound reaches
  * the smallest raw profit that nets > 0 wei after gas and beats T by at least
  * eps = max(ceil(weiDenominator / weiNumerator), T * EPS_BPS / 10,000); with eps = 1 a gap tying
  * T at a smaller amount is split too, so the smallest amount wins ties. A split that finds a new
- * winning region (a gain >= eps) golden-section refines it at once. An empty queue certifies the
+ * winning region (a gain >= eps) golden-section refines it at once, and the gap is re-split at
+ * every point that refine probed. A popped gap that can no longer beat the incumbent is dropped
+ * without counting as a split. An empty queue certifies the
  * result eps-optimal over the whole lattice, for non-concave and multi-peak routes too.
  *
  * A smooth peak never closes under a monotone-only bound (near the peak a gap's bound exceeds T
@@ -299,9 +310,10 @@ export function sizeFlashloan({
     const queue = makeGapQueue();
     const pushGap = (l, r, q) => {
       if (l > r) return;
-      const bound = q - repayment(amountAt(l));
+      const amtL = amountAt(l);
+      const bound = q - repayment(amtL);
       if (open(l, bound)) {
-        queue.push({ l, r, q, bound });
+        queue.push({ l, r, q, bound, amtL, sq: bound * bound });
         openWidth += r - l + 1n;
       } else if (bound > dropped) dropped = bound;
     };
@@ -326,32 +338,51 @@ export function sizeFlashloan({
     let splits = 0;
     let lastGain = 0; // split count at the last eps-improvement, or while nothing nets above gas
     while (queue.size() > 0) {
-      const gap = queue.peek();
-      // The queue is ordered by (bound desc, l asc): once its head cannot win, nothing can.
-      if (!open(gap.l, gap.bound)) break;
+      const gap = queue.pop();
+      const width = gap.r - gap.l + 1n;
+      openWidth -= width;
+      // The order is relative, not raw bound: a gap the incumbent has overtaken is dropped (its bound
+      // still counts toward the certified upper bound) and costs no split.
+      if (!open(gap.l, gap.bound)) {
+        if (gap.bound > dropped) dropped = gap.bound;
+        continue;
+      }
       const work = probed.length - start;
-      if (work >= SEARCH_BUDGET) break;
-      // Stall: STALL_SPLITS splits without an eps-improvement while the open gaps hold more lattice
-      // points than the remaining budget can split (so the budget could not certify them anyway).
-      if (splits - lastGain >= STALL_SPLITS && openWidth > BigInt(SEARCH_BUDGET - work)) break;
+      // Stall: STALL_SPLITS splits without an eps-improvement while the open gaps (this one included)
+      // hold more lattice points than the remaining budget can split (it could not certify them anyway).
+      if (work >= SEARCH_BUDGET
+        || (splits - lastGain >= STALL_SPLITS && openWidth + width > BigInt(SEARCH_BUDGET - work))) {
+        queue.push(gap);
+        openWidth += width;
+        break;
+      }
       splits += 1;
-      queue.pop();
-      openWidth -= gap.r - gap.l + 1n;
       const before = incumbent();
       const prevBest = bestProfit;
+      const mark = probed.length;
       const mid = gap.l + (gap.r - gap.l) / 2n;
       probe(mid);
-      // A new winning region: golden-section to its local peak before the bound order resumes.
+      // A new winning region: golden-section to its local peak before the queue order resumes.
       if (bestProfit > before && bestProfit >= minWinProfit && bestProfit - prevBest >= epsOf(prevBest)) {
         refineAroundBest();
       }
       const after = incumbent();
       if (after < minWinProfit || after - before >= epsOf(before)) lastGain = splits;
-      const midOut = quoted.get(amountAt(mid));
-      pushGap(gap.l, mid - 1n, midOut === null ? gap.q : midOut);
-      pushGap(mid + 1n, gap.r, gap.q);
+      // Re-split the gap at every point probed in this split (the midpoint and any refine probes, all
+      // inside it): queued gaps never hold a probed point, so openWidth counts unprobed points only.
+      const inside = [...new Set(probed.slice(mark))].filter((i) => i >= gap.l && i <= gap.r).sort(cmpBig);
+      let hi = gap.r;
+      let rq = gap.q;
+      for (let k = inside.length - 1; k >= 0; k--) {
+        const p = inside[k];
+        pushGap(p + 1n, hi, rq);
+        const out = quoted.get(amountAt(p));
+        if (out !== null) rq = out;
+        hi = p - 1n;
+      }
+      pushGap(gap.l, hi, rq);
     }
-    const head = queue.size() > 0 ? queue.peek().bound : NO_QUOTE;
+    const head = queue.maxBound();
     upper = max(upper, max(bestProfit, max(dropped, head)));
     const bestGross = bestProfit === NO_QUOTE ? 0n : toWei(bestProfit);
     const bestNet = bestGross - gasCostWei;
