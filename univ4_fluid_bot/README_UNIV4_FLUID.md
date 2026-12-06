@@ -64,11 +64,36 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
 - **What it sends:** executable UniV4 / Fluid candidates whose hook-safety gate passed and that carry an owner-verified
   route (`execution` block or `UNIV4_FLUID_EXECUTION_ROUTES_JSON`) through `executeUniV4Unlock` / `executeFlashSteps` /
   `executeBatchSteps`. RedStone Atom OEV bids stay with the mev_bot/v3 solver.
-- **Hooks:** a swap through a V4 hook is sent only when the hook is in `UNIV4_FLUID_HOOK_ALLOWLIST`. The gate reads the
-  opportunity's own hops, and the route's `v4Swap` / raw swap steps are checked again when the plan is built. The feed's
-  `hookVerified` flag is ignored. Dynamic-fee pools are priced and gated with the live `slot0.lpFee`.
-- **Costs and floors:** a route off chain 1 must declare `l1DataFeeWei`; it comes off the probed profit and counts against
-  the per-transaction cost cap. The lowest configured USD floor is the minimum net profit after gas and bid.
+- **Hooks (one positive rule, fail closed):** a plan is forwarded only when (1) every V4 hop of the candidate states its
+  hook in exactly one way (`hookAddress`, `hooks`, `poolKey.hooks` or `poolKey.hookAddress`; the zero address states a
+  hookless pool; silence, two different values or a non-address refuse the hop) and that hook is the zero address or on
+  the allow-list of the chain the plan runs on, `UNIV4_FLUID_HOOK_ALLOWLIST_<chainId>` (no chain-agnostic list, no
+  fallback between chains); (2) every built step that can reach a V4 pool decodes to a `PoolKey` whose hook passes the
+  same check; and (3) the pools the route touches are exactly the pools the gates evaluated (same `PoolId`, hook and
+  fee). A Fluid spread with a `univ4` neighbour states that pool as `neighborPoolKey`. The feed's `hookVerified` and
+  `hookFlags` are ignored. Dynamic-fee pools are priced and gated with the live `slot0.lpFee`.
+- **What the route layer decodes:** the built steps (the exact calldata the executor runs), not the template shapes.
+  `PoolKey` is read from every `IPoolManager` function that takes one: `initialize`, `modifyLiquidity`, `swap`, `donate`,
+  `updateDynamicLPFee` and `setProtocolFee`, wherever the call is sent. A PoolManager the route names accepts only those
+  and the keyless accounting calls (`sync`, `take`, `settle`, `settleFor`, `clear`, `mint`, `burn`). Uniswap's router
+  entry points (`execute`, `executeSigned`, `modifyLiquidities`, `modifyLiquiditiesWithoutUnlock`, `unlock`) and any
+  call to a contract listed in `UNIV4_FLUID_V4_CONTRACTS_<chainId>` are refused as undecodable. A raw step to any other
+  target is not a V4 call and is left alone; the executor's on-chain `allowedTargets` list still bounds it.
+- **Hydration consistency:** a hop's `PoolKey` fee must be one a pool can have, must hash (with the rest of the key) to
+  the hop's pool id, and on a static pool must equal `slot0.lpFee`; a pool at a 100% LP fee is paused. Each failure
+  skips that candidate with a reason code. All reads of one hydration come from one block: the head block when it is
+  known, otherwise a single `aggregate3` call.
+- **Floors:** each plan is held to its own engine's USD floor (`UNIV4_MIN_PROFIT_USD`, `FLUID_ARB_MIN_PROFIT_USD`,
+  `FLUID_LIQ_MIN_PROFIT_USD`) on the probed on-chain profit, net of gas and bid. A non-positive floor is refused at
+  configuration; an armed start that cannot convert the floors to wei on every armed chain exits 2.
+- **Chains:** while armed, a plan is forwarded only on chains with no separate L1 data fee: 1 (Ethereum), 999 (HyperEVM),
+  43114 (Avalanche C-Chain) and 11155111 (Sepolia). On every other chain the plan is dropped with
+  `L2_L1_DATA_FEE_UNACCOUNTED` in `liveExecution.planSkips`; disarmed scanning and dry-run output there are unchanged.
+  The bot models no L1 data fee of its own: the shared signer will read and charge it (PR #742), and rollup execution
+  unlocks in a follow-up once that merges. That follow-up must also widen the discovery cost reservation, which today
+  narrows the session cost cap to exactly `gasUnits x feeCapWei` and would leave no room for a signer-charged fee.
+- **One bad row never stops a cycle:** a malformed or paused candidate is skipped with a reason code
+  (`rejectedCandidates` in `keeper_status.json`); the other candidates of every engine are still scanned.
 - **Before signing:** the halt files (`state/paper/GLOBAL_HALT`, `state/paper/mev_bot/HALT`, this bot's `HALT`; any stat error
   other than ENOENT counts as halted), the bot's circuit breaker, `eth_call` + `eth_estimateGas` of the exact calldata,
   the V3 profit probe (`minProfit = type(uint256).max` -> `InsufficientProfit(actual)`, then `minProfit` just under it),

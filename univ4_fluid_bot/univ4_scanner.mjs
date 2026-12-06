@@ -815,7 +815,15 @@ export async function fetchUniV4PoolStatesViaMulticall(rpc, stateViewAddress, po
     calls.push({ target: stateViewAddress, allowFailure: true, callData: encodeCall(STATE_VIEW_GET_SLOT0_SELECTOR, padded) });
     calls.push({ target: stateViewAddress, allowFailure: true, callData: encodeCall(STATE_VIEW_GET_LIQUIDITY_SELECTOR, padded) });
   }
-  const rows = await rpc.multicall3(calls, { blockTag });
+  // Every read of one hydration must come from one block. A numbered block pins the chunks; without one the whole
+  // set goes out as a single aggregate3 call (one eth_call is one block). A failed read fails every pool closed.
+  const pinned = /^0x[0-9a-fA-F]+$/.test(String(blockTag));
+  let rows;
+  try {
+    rows = await rpc.multicall3(calls, pinned ? { blockTag } : { blockTag, chunkSize: calls.length, allowFallbackBatch: false });
+  } catch {
+    rows = [];
+  }
   const out = [];
   for (let i = 0; i < poolIds.length; i++) {
     const s0Row = rows[i * 2];

@@ -64,7 +64,8 @@ import {
   LiveSignerError, defaultHaltFiles, keccak256Hex, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
 import {
-  assertRouteHooksAllowed, buildUniv4FluidLivePlans, loadUniv4FluidRoutes, parseHookAllowlist, univ4FluidLiveSpec,
+  assertRouteV4Pools, buildUniv4FluidLivePlans, candidateV4Hops, executionChainProblem, hopHookAddress, hopV4Pool,
+  loadUniv4FluidRoutes, parseChainAddressLists, strictChainId, univ4FluidLiveSpec,
 } from "./univ4_fluid_live_plans.mjs";
 import { scanOevAuctions } from "./oev_bid_engine.mjs";
 import {
@@ -199,6 +200,34 @@ function sqrtPriceX96ToSpotPriceWad(sqrtPriceX96, { token0Decimals = 18, token1D
   return zeroForOne ? price1Per0Wad : (WAD * WAD) / price1Per0Wad;
 }
 
+const LP_FEE_OVERRIDE_REMOVED = 0xbfffffn; // LPFeeLibrary.REMOVE_OVERRIDE_MASK (strips OVERRIDE_FEE_FLAG 0x400000)
+const LP_FEE_MAX_PPM = 1_000_000n; // LPFeeLibrary.MAX_LP_FEE: a 100% fee is how a hook pauses a pool
+
+/**
+ * The hook swap fee a hop declares, in ppm, or null when it declares none. Read the way LPFeeLibrary reads a
+ * beforeSwap return value: the override flag is stripped, what is left must be a fee below 100%. Throws otherwise.
+ */
+export function hopHookFeePpm(hop) {
+  const stated = [];
+  if (hop?.beforeSwapFeePpm !== undefined) stated.push(BigInt(hop.beforeSwapFeePpm));
+  if (hop?.beforeSwapFeeBps !== undefined) stated.push(BigInt(hop.beforeSwapFeeBps) * 100n);
+  if (stated.length === 0) return null;
+  const fees = stated.map((raw) => (raw < 0n || raw > 0xffffffn ? LP_FEE_MAX_PPM : raw & LP_FEE_OVERRIDE_REMOVED));
+  const fee = fees.reduce((a, b) => (a > b ? a : b));
+  if (fee >= LP_FEE_MAX_PPM) throw Object.assign(new RangeError("hop hook fee is malformed or 100% (paused pool)"), { code: "HOOK_FEE_INVALID_OR_POOL_PAUSED" });
+  return fee;
+}
+
+// Hook flags of a hop for pricing telemetry. The hook rule itself (silence, conflicts) is enforced by the gate.
+function hopHookFlags(hop) {
+  try {
+    return decodeUniV4HookAddressFlags(hopHookAddress(hop));
+  } catch (err) {
+    if (err?.code === "HOOK_UNPROVEN") return decodeUniV4HookAddressFlags(null);
+    throw err;
+  }
+}
+
 /**
  * Live on-chain Multicall3 pool-slot (`StateView.getSlot0` + `getLiquidity`) and V4 hook-flag
  * hydration path. Runs alongside existing env/sample JSON mode so offline tests stay 100% deterministic.
@@ -233,7 +262,11 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
       if (typeof pid === "string" && isValidBytes32(pid)) {
         const lower = pid.toLowerCase();
         const keyFee = hop.poolKey?.fee ?? hop.poolKeyFee ?? null;
-        if (keyFee !== null && keyFee !== undefined && !poolKeyFees.has(lower)) poolKeyFees.set(lower, BigInt(keyFee));
+        try {
+          if (keyFee !== null && keyFee !== undefined && !poolKeyFees.has(lower)) poolKeyFees.set(lower, BigInt(keyFee));
+        } catch {
+          // a malformed fee leaves the pool's key fee unknown: its hops fail closed below
+        }
         if (!seen.has(lower)) {
           seen.add(lower);
           uniqueIds.push(lower);
@@ -252,11 +285,11 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
   let failedPools = 0;
   const ts = BigInt(Math.floor(nowMs));
 
-  const hydrated = opportunities.map((opp) => {
+  const hydrateOne = (opp) => {
     let oppTouched = false;
     let freshHops = 0;
     const hops = (opp?.hops ?? []).map((hop) => {
-      const hookFlags = decodeUniV4HookAddressFlags(hop.hookAddress ?? hop.hooks ?? null);
+      const hookFlags = hopHookFlags(hop);
       const pid = hop.onChainPoolId ?? hop.poolId;
       const lower = typeof pid === "string" && isValidBytes32(pid) ? pid.toLowerCase() : null;
       if (!lower || !stateById.has(lower)) {
@@ -287,19 +320,33 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
         st.slot0.isDynamicFeeHook === true &&
         hop.beforeSwapFeePpm === undefined &&
         hop.beforeSwapFeeBps === undefined;
+      // The PoolKey fee must be one a pool can have, must be the fee this hop declares, must hash to the hop's pool
+      // id when the hop carries a whole key, and on a static pool must equal slot0.lpFee (only a dynamic pool's
+      // lpFee can differ from its key). A 100% lpFee is a paused pool.
+      const keyFee = st.slot0.poolKeyFee;
+      const ownKeyFee = hop.poolKey?.fee ?? hop.poolKeyFee;
+      let keyError = null;
+      try {
+        hopV4Pool(hop);
+      } catch (err) {
+        if (String(err?.code).startsWith("POOL_KEY_")) keyError = err.code;
+      }
+      if (keyError === null && !keyFeeUnknown) {
+        if (ownKeyFee !== undefined && ownKeyFee !== null && BigInt(ownKeyFee) !== keyFee) keyError = "POOL_KEY_FEE_CONFLICT";
+        else if (keyFee > LP_FEE_MAX_PPM && keyFee !== LP_FEE_DYNAMIC_FLAG) keyError = "POOL_KEY_FEE_INVALID";
+        else if (st.slot0.lpFee >= LP_FEE_MAX_PPM) keyError = "POOL_PAUSED_LP_FEE_100PCT";
+        else if (st.slot0.isDynamicFeeHook !== true && st.slot0.lpFee !== keyFee) keyError = "POOL_KEY_FEE_SLOT0_MISMATCH";
+      }
       const hydrationError = keyFeeUnknown
         ? "POOL_KEY_FEE_UNKNOWN_DYNAMIC_FLAG_UNVERIFIED"
-        : missingDynFee
-          ? "DYNAMIC_FEE_HOOK_MISSING_BEFORE_SWAP_FEE"
-          : null;
+        : keyError ?? (missingDynFee ? "DYNAMIC_FEE_HOOK_MISSING_BEFORE_SWAP_FEE" : null);
       const okHop = hydrationError === null && spotPriceWad > 0n;
       if (okHop) freshHops++;
       // A dynamic pool charges the fee its hook last wrote (slot0.lpFee), not the number in the feed. Price and gate
       // with the higher of the two: a hook override can raise the fee above slot0, the feed can never lower it.
       let liveFee = {};
-      if (st.slot0.isDynamicFeeHook === true && !missingDynFee) {
-        const declared = hop.beforeSwapFeePpm !== undefined ? BigInt(hop.beforeSwapFeePpm) : BigInt(hop.beforeSwapFeeBps) * 100n;
-        if (st.slot0.lpFee > (declared & 0x3fffffn)) liveFee = { beforeSwapFeePpm: st.slot0.lpFee, beforeSwapFeeBps: undefined };
+      if (st.slot0.isDynamicFeeHook === true && !missingDynFee && st.slot0.lpFee > hopHookFeePpm(hop)) {
+        liveFee = { beforeSwapFeePpm: st.slot0.lpFee, beforeSwapFeeBps: undefined };
       }
       return {
         ...hop,
@@ -332,6 +379,14 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
           ...(failedHop ? { onChainHydrationError: failedHop.onChainHydrationError } : {}),
         }
       : { ...opp, hops };
+  };
+  // One malformed hop fails its own opportunity closed; it never throws out of the hydration of the others.
+  const hydrated = opportunities.map((opp) => {
+    try {
+      return hydrateOne(opp);
+    } catch (err) {
+      return { ...opp, onChainHydrationError: `HOP_MALFORMED_${err?.code ?? "FIELD"}` };
+    }
   });
 
   return {
@@ -1369,6 +1424,13 @@ function parseJsonEnv(raw, fallback, label) {
   }
 }
 
+// A USD profit floor must be a positive amount: "0" would let the signer send at 1 wei of net profit.
+function usdFloorMicros(env, name, fallback) {
+  const micros = parseDecimalToBigInt(env[name] || fallback, 6);
+  if (micros <= 0n) throw new RangeError(`${name} must be a positive USD amount`);
+  return micros;
+}
+
 export function loadRunnerConfig(env = process.env, overrides = {}) {
   // Fail-closed disarmed validation
   const posture = enforceDisarmedMode(env);
@@ -1409,17 +1471,19 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
         ? String(env.UNIV4_STATE_VIEW_ADDRESS).trim().toLowerCase()
         : null,
     rustNapiPath: env.UNIV4_FLUID_RUST_NAPI_PATH ? path.resolve(String(env.UNIV4_FLUID_RUST_NAPI_PATH).trim()) : null,
-    hookAllowlist: parseHookAllowlist(env.UNIV4_FLUID_HOOK_ALLOWLIST),
+    // Map(chainId -> Set): hooks the owner reviewed on that chain, and extra V4 contracts (routers, forks) on it
+    hookAllowlists: parseChainAddressLists(env, "UNIV4_FLUID_HOOK_ALLOWLIST"),
+    v4Contracts: parseChainAddressLists(env, "UNIV4_FLUID_V4_CONTRACTS"),
     univ4Config: {
-      minNetProfitUsdMicros: parseDecimalToBigInt(env.UNIV4_MIN_PROFIT_USD || "1.50", 6),
+      minNetProfitUsdMicros: usdFloorMicros(env, "UNIV4_MIN_PROFIT_USD", "1.50"),
       maxTelemetryAgeMs: BigInt(Number(env.UNIV4_MAX_TELEMETRY_AGE_MS || 15_000)),
     },
     fluidArbConfig: {
-      minNetProfitUsdMicros: parseDecimalToBigInt(env.FLUID_ARB_MIN_PROFIT_USD || "2.00", 6),
+      minNetProfitUsdMicros: usdFloorMicros(env, "FLUID_ARB_MIN_PROFIT_USD", "2.00"),
       maxTelemetryAgeMs: BigInt(Number(env.FLUID_MAX_TELEMETRY_AGE_MS || 15_000)),
     },
     fluidLiqConfig: {
-      minNetProfitUsdMicros: parseDecimalToBigInt(env.FLUID_LIQ_MIN_PROFIT_USD || "5.00", 6),
+      minNetProfitUsdMicros: usdFloorMicros(env, "FLUID_LIQ_MIN_PROFIT_USD", "5.00"),
       maxTelemetryAgeMs: BigInt(Number(env.FLUID_MAX_TELEMETRY_AGE_MS || 20_000)),
     },
     oevConfig: {
@@ -1466,18 +1530,23 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
  * candidate carries a real simulation record (`cand.simulation` with `simReverted`, `gasUsed`, `blockNumber` and
  * out amounts); `oev` only when the candidate carries every OEV number. Never fabricates defaults.
  */
-export function buildHookOevGateInputs(cand, { evalNowMs, headBlockNum = null, hookAllowlist = null } = {}) {
-  const hops = Array.isArray(cand?.hops) ? cand.hops : [];
+export function buildHookOevGateInputs(cand, { evalNowMs, headBlockNum = null, hookAllowlist = null, feedRow = null } = {}) {
   let hasHook = false;
   let hookAddress = ZERO_ADDRESS;
   let dynamicHookFeeBp = 0n;
   let everyHookAllowed = true;
-  for (const hop of hops) {
-    // always decoded from the hop's hook address: a `hookFlags` object in the feed is the candidate describing itself
+  let hookProblem = null;
+  const v4Pools = []; // the pools this gate evaluated: the route must touch exactly these (assertRouteV4Pools)
+  for (const hop of candidateV4Hops(feedRow ?? cand)) {
+    // always read from the hop's own hook statement: a `hookFlags` object in the feed is the candidate describing
+    // itself. A hop the hook rule refuses (silent, conflicting, malformed) counts as an invalid hooked hop.
     let flags;
     try {
-      flags = decodeUniV4HookAddressFlags(hop?.hookAddress ?? hop?.hooks ?? null);
-    } catch {
+      const pool = hopV4Pool(hop);
+      v4Pools.push(pool);
+      flags = decodeUniV4HookAddressFlags(pool.hook);
+    } catch (err) {
+      hookProblem ??= err?.code ?? "HOOK_FIELD_INVALID";
       flags = { hasHook: true, hookAddress: "invalid" };
     }
     if (flags.hasHook) {
@@ -1485,12 +1554,13 @@ export function buildHookOevGateInputs(cand, { evalNowMs, headBlockNum = null, h
       hookAddress = flags.hookAddress ?? hookAddress;
       if (!hookAllowlist?.has(flags.hookAddress)) everyHookAllowed = false;
     }
-    const dynBp =
-      hop?.beforeSwapFeeBps !== undefined
-        ? BigInt(hop.beforeSwapFeeBps)
-        : hop?.beforeSwapFeePpm !== undefined
-          ? (BigInt(hop.beforeSwapFeePpm) + 99n) / 100n
-          : 0n;
+    let dynBp;
+    try {
+      dynBp = ((hopHookFeePpm(hop) ?? 0n) + 99n) / 100n;
+    } catch (err) {
+      hookProblem ??= err?.code ?? "HOOK_FEE_INVALID_OR_POOL_PAUSED";
+      dynBp = 10_000n; // a malformed or 100% fee fails the 50 bp cap
+    }
     if (dynBp > dynamicHookFeeBp) dynamicHookFeeBp = dynBp;
   }
   const hook = {
@@ -1555,7 +1625,7 @@ export function buildHookOevGateInputs(cand, { evalNowMs, headBlockNum = null, h
         feeOnTransferOrHookBp: hook.feeOnTransferBp + dynamicHookFeeBp,
       }
     : null;
-  return { hook, oev, requireOev: isOev, revm };
+  return { hook, oev, requireOev: isOev, revm, v4Pools, hookProblem };
 }
 
 export function evaluateUniv4FluidWithHookOevGate(params = {}) {
@@ -1670,6 +1740,8 @@ const compareSized = (a, b) => a.netProfitWei > b.netProfitWei ? -1 : a.netProfi
 
 // UNIV4_FLUID_DISCOVERY_JSON takes chainId, vaults, v4Pools (PoolKeys), fluidPools and flashSources.
 // To size, supply gasUnits, l1DataFeeWei on L2, and tokenWei[token] = { numerator, denominator } in wei/raw-unit.
+// l1DataFeeWei is a sizing estimate for dry-run ranking only: it never reaches a live plan (W68: armed execution is
+// refused off the chains with no separate L1 data fee, see NO_L1_DATA_FEE_CHAIN_IDS).
 // Native settlement is 1:1. Other prices are operator inputs, and the armed signer still probes actual profit.
 async function rankDiscoveredFlashPlans({ rpc, config, env, live, now }) {
   const scan = await discoverFluidOpportunities({ rpc, config, nowMs: now() });
@@ -1795,13 +1867,21 @@ async function rankDiscoveredFlashPlans({ rpc, config, env, live, now }) {
 
 // One failover client per runner config and URL list, kept across cycles: a client rebuilt every cycle forgets which
 // endpoint is down and pays the dead primary's retries and timeouts again on every scan.
+// The client outlives the cycle that built it, so it reads the current cycle's clock (never the first cycle's `now`
+// closure, which would freeze its primary-retry timer). With `expectedChainId` an endpoint on another chain is dead.
 const RPC_CLIENTS = new WeakMap();
-function sharedFailoverRpc(cfg, urls, now) {
+function sharedFailoverRpc(cfg, urls, now, expectedChainId = null) {
   let byUrls = RPC_CLIENTS.get(cfg);
   if (!byUrls) RPC_CLIENTS.set(cfg, (byUrls = new Map()));
-  const key = urls.join(",");
-  if (!byUrls.has(key)) byUrls.set(key, makeFailoverReadOnlyRpc(urls, { now }));
-  return byUrls.get(key);
+  const key = `${expectedChainId}|${urls.join(",")}`;
+  let entry = byUrls.get(key);
+  if (!entry) {
+    entry = { now };
+    entry.rpc = makeFailoverReadOnlyRpc(urls, { now: () => entry.now(), expectedChainId });
+    byUrls.set(key, entry);
+  }
+  entry.now = now;
+  return entry.rpc;
 }
 
 export async function runScanOnce({
@@ -1842,7 +1922,8 @@ export async function runScanOnce({
   const discoveryEnabled = Boolean(cfg.discovery && !cfg.useSample);
   const discoveryTask = breakerStatus.ok && discoveryEnabled ? (async () => {
     try {
-      const discoveryRpc = rpc || (cfg.discoveryRpcUrls.length ? sharedFailoverRpc(cfg, cfg.discoveryRpcUrls, now) : null);
+      const discoveryRpc = rpc || (cfg.discoveryRpcUrls.length
+        ? sharedFailoverRpc(cfg, cfg.discoveryRpcUrls, now, strictChainId(cfg.discovery.chainId ?? 1)) : null);
       if (!discoveryRpc) throw new Error("DISCOVERY_RPC_MISSING");
       return await rankDiscoveredFlashPlans({ rpc: discoveryRpc, config: cfg.discovery, env, live, now });
     } catch (err) {
@@ -1857,6 +1938,10 @@ export async function runScanOnce({
       rpcError = errText(err, 180);
     }
   }
+
+  // A WebSocket head carries `number`, getLatestBlockSummary() carries `blockNumber`: both pin the cycle's reads.
+  const rawHeadNumber = rpcHead?.blockNumber ?? rpcHead?.number;
+  const headNumber = typeof rawHeadNumber === "bigint" && rawHeadNumber > 0n ? rawHeadNumber : null;
 
   let univ4Summary = { scannedCount: 0, executableCount: 0, skippedCount: 0, best: null, results: [] };
   let fluidSummary = {
@@ -1880,6 +1965,7 @@ export async function runScanOnce({
   };
   let discovery = { enabled: discoveryEnabled, top: [] };
   let discoveryPlans = [];
+  const rejectedCandidates = [];
 
   if (breakerStatus.ok) {
     const feed = inputs || (cfg.useSample ? buildSampleOpportunities(scanAtMs) : {
@@ -1897,10 +1983,9 @@ export async function runScanOnce({
       }),
     );
     if (!cfg.useSample && activeRpc && typeof activeRpc.multicall3 === "function" && cfg.stateViewAddress && hasBytes32Pool) {
-      const blockTag =
-        rpcHead && typeof rpcHead.number === "bigint" && rpcHead.number > 0n
-          ? `0x${rpcHead.number.toString(16)}`
-          : "latest";
+      // Every hydration read of the cycle is pinned to the head block; with no head the reads go out as one atomic
+      // aggregate3 call (fetchUniV4PoolStatesViaMulticall), never as concurrent chunks at a moving "latest".
+      const blockTag = headNumber !== null ? `0x${headNumber.toString(16)}` : "latest";
       const hydrated = await hydrateUniV4OpportunitiesFromMulticall({
         rpc: activeRpc,
         stateViewAddress: cfg.stateViewAddress,
@@ -1936,24 +2021,62 @@ export async function runScanOnce({
       }
     }
 
-    const rawUniv4Summary = scanUniV4Opportunities(scannableUniv4Inputs, cfg.univ4Config, scanAtMs);
-    // results[i] was computed from scannableUniv4Inputs[i]; the result drops the hops, the hook gate needs them
-    const univ4InputOf = new Map(rawUniv4Summary.results.map((res, i) => [res, scannableUniv4Inputs[i]]));
+    // One malformed or paused row is skipped on its own with a reason code: it never throws out of the cycle and
+    // takes the healthy rows of every engine with it. The per-row probe only runs after a scan has thrown.
+    const survivors = (rows, scanRows, engine) => rows.filter((row) => {
+      try {
+        scanRows([row]);
+        return true;
+      } catch (err) {
+        const rejected = {
+          opportunityId: row?.opportunityId ?? row?.auctionId ?? null, engine, chain: row?.chain || "ethereum", executable: false,
+          action: "SKIP", skipReason: `CANDIDATE_REJECTED: ${errText(err, 100)}`, rawNetProfitUsdMicros: 0n, rawNetProfitUsd: "0",
+        };
+        rejectedCandidates.push(rejected);
+        if (engine === "univ4") hydrationFailedOpps.push(rejected);
+        return false;
+      }
+    });
+    const scanU = (rows) => scanUniV4Opportunities(rows, cfg.univ4Config, scanAtMs);
+    const scanF = (dexSpreads, vaultLiquidations) => scanFluidOpportunities(
+      { dexSpreads, vaultLiquidations }, { arbConfig: cfg.fluidArbConfig, liqConfig: cfg.fluidLiqConfig }, scanAtMs,
+    );
+    const scanO = (rows) => scanOevAuctions(rows, cfg.oevConfig, scanAtMs);
+    let uRows = scannableUniv4Inputs;
+    let sRows = feed.fluidDexSpreads || [];
+    let lRows = feed.fluidVaultLiquidations || [];
+    let oRows = feed.oevAuctions || [];
+    const scanAll = () => [scanU(uRows), scanF(sRows, lRows), scanO(oRows)];
+    let rawUniv4Summary;
+    try {
+      [rawUniv4Summary, fluidSummary, oevSummary] = scanAll();
+    } catch {
+      uRows = survivors(uRows, scanU, "univ4");
+      sRows = survivors(sRows, (rows) => scanF(rows, []), "fluid_spread");
+      lRows = survivors(lRows, (rows) => scanF([], rows), "fluid_liquidation");
+      oRows = survivors(oRows, scanO, "oev");
+      [rawUniv4Summary, fluidSummary, oevSummary] = scanAll();
+    }
+    // results[i] was computed from rows[i]: the gate reads each candidate's own feed row (hops, pool keys, route),
+    // and the signer holds each plan to its own engine's USD floor.
+    const feedRowOf = new Map();
+    const engineFloorOf = new Map();
+    for (const [results, rows, engineCfg] of [
+      [rawUniv4Summary.results, uRows, cfg.univ4Config],
+      [fluidSummary.spreadResults, sRows, cfg.fluidArbConfig],
+      [fluidSummary.liquidationResults, lRows, cfg.fluidLiqConfig],
+    ]) {
+      results.forEach((res, i) => {
+        feedRowOf.set(res, rows[i]);
+        engineFloorOf.set(res, engineCfg.minNetProfitUsdMicros);
+      });
+    }
     univ4Summary = {
       ...rawUniv4Summary,
       scannedCount: rawUniv4Summary.scannedCount + hydrationFailedOpps.length,
       skippedCount: rawUniv4Summary.skippedCount + hydrationFailedOpps.length,
       results: [...rawUniv4Summary.results, ...hydrationFailedOpps],
     };
-    fluidSummary = scanFluidOpportunities(
-      {
-        dexSpreads: feed.fluidDexSpreads || [],
-        vaultLiquidations: feed.fluidVaultLiquidations || [],
-      },
-      { arbConfig: cfg.fluidArbConfig, liqConfig: cfg.fluidLiqConfig },
-      scanAtMs,
-    );
-    oevSummary = scanOevAuctions(feed.oevAuctions || [], cfg.oevConfig, scanAtMs);
 
     const candidates = [
       ...univ4Summary.results.filter((r) => r.executable),
@@ -1963,29 +2086,39 @@ export async function runScanOnce({
     ];
 
     const evalNowMs = Math.max(1, Math.floor(scanAtMs));
-    const headBlockNum =
-      rpcHead && typeof rpcHead.number === "bigint" && rpcHead.number > 0n
-        ? Number(rpcHead.number)
-        : 25_000_100;
+    const headBlockNum = headNumber !== null ? Number(headNumber) : 25_000_100;
 
     for (const cand of candidates) {
       // Wave 58: the hook / OEV / revm gate only receives facts about THIS candidate (its decoded hook flags, its
       // dynamic hook fee, its own OEV numbers and a real simulation if one was run). No hardcoded `hasHook: false`,
       // no fabricated sim outputs or default OEV edges; missing evidence fails the gate closed.
-      const gateInputs = buildHookOevGateInputs(
-        univ4InputOf.has(cand) ? { ...cand, hops: univ4InputOf.get(cand).hops } : cand,
-        { evalNowMs, headBlockNum, hookAllowlist: cfg.hookAllowlist ?? new Set() },
-      );
-      const gateRes = evaluateUniv4FluidWithHookOevGate({ ...gateInputs, env: { UNIV4_FLUID_LIVE_ARMED: "0" } });
-      nextgenHookOevEvaluations.push({
-        opportunityId: cand?.opportunityId || cand?.auctionId || null,
-        accepted: gateRes.accepted,
-        hookSafetyPassed: gateRes.hookSafetyPassed,
-        oevEvPassed: gateRes.oevEvPassed,
-        revmGateVerified: gateRes.revmGateVerified,
-        simulationEvidence: gateInputs.revm ? "CANDIDATE_SIMULATION" : "NONE",
-        reasons: gateInputs.revm ? gateRes.reasons : [...new Set(["NO_SIMULATION_EVIDENCE", ...gateRes.reasons])],
-      });
+      // The hook is verified against the allow-list of the candidate's own chain (its route's chainId, else the
+      // row's numeric chainId); a candidate that names no chain has no allow-list. A gate that cannot be evaluated
+      // fails this candidate closed and the cycle goes on.
+      const opportunityId = cand?.opportunityId || cand?.auctionId || null;
+      try {
+        const feedRow = feedRowOf.get(cand) ?? cand;
+        const gateChainId = strictChainId(feedRow?.execution?.chainId ?? feedRow?.chainId);
+        const { v4Pools, hookProblem, ...gateInputs } = buildHookOevGateInputs(cand, {
+          evalNowMs, headBlockNum, feedRow, hookAllowlist: cfg.hookAllowlists?.get(gateChainId) ?? new Set(),
+        });
+        const gateRes = evaluateUniv4FluidWithHookOevGate({ ...gateInputs, env: { UNIV4_FLUID_LIVE_ARMED: "0" } });
+        nextgenHookOevEvaluations.push({
+          opportunityId,
+          accepted: gateRes.accepted,
+          hookSafetyPassed: gateRes.hookSafetyPassed,
+          oevEvPassed: gateRes.oevEvPassed,
+          revmGateVerified: gateRes.revmGateVerified,
+          simulationEvidence: gateInputs.revm ? "CANDIDATE_SIMULATION" : "NONE",
+          reasons: [...new Set([...(gateInputs.revm ? [] : ["NO_SIMULATION_EVIDENCE"]), ...gateRes.reasons, ...(hookProblem ? [hookProblem] : [])])],
+          v4Pools,
+        });
+      } catch (err) {
+        nextgenHookOevEvaluations.push({
+          opportunityId, accepted: false, hookSafetyPassed: false, oevEvPassed: false, revmGateVerified: false,
+          simulationEvidence: "NONE", reasons: [`GATE_INPUT_INVALID: ${errText(err, 80)}`], v4Pools: null,
+        });
+      }
 
       guardDecisions.push(
         await attemptExecutionGuard({
@@ -2001,12 +2134,6 @@ export async function runScanOnce({
 
     // Armed only: route-carrying UniV4 / Fluid candidates go to the live session (V3 executor, atomic minProfit).
     if (live) {
-      const feedById = new Map(
-        [...(feed.univ4Opportunities || []), ...(feed.fluidDexSpreads || []), ...(feed.fluidVaultLiquidations || [])]
-          .filter((o) => o && o.opportunityId)
-          .map((o) => [o.opportunityId, o]),
-      );
-      const gateById = new Map(nextgenHookOevEvaluations.filter((e) => e.opportunityId).map((e) => [e.opportunityId, e]));
       try {
         const knownIds = new Set();
         const distinct = candidates.filter(({ opportunityId }) => {
@@ -2016,7 +2143,15 @@ export async function runScanOnce({
           knownIds.add(id);
           return true;
         });
-        liveExecution = await live.execute({ candidates: distinct, feedById, gateById, discoveryPlans });
+        // each candidate is handed over with its own feed row and its own gate evaluation (first of an id wins)
+        const feedById = new Map(distinct.filter((c) => c.opportunityId).map((c) => [c.opportunityId, feedRowOf.get(c)]));
+        const gateById = new Map();
+        candidates.forEach((c, i) => {
+          if (distinct.includes(c) && c.opportunityId) gateById.set(c.opportunityId, nextgenHookOevEvaluations[i]);
+        });
+        liveExecution = await live.execute({
+          candidates: distinct, feedById, gateById, discoveryPlans, floorUsdMicrosOf: (c) => engineFloorOf.get(c) ?? null,
+        });
       } catch (err) {
         liveExecution = { error: errText(err, 200), planned: 0, broadcast: 0, results: [] };
       }
@@ -2044,6 +2179,7 @@ export async function runScanOnce({
     rpcError,
     multicallHydration,
     discovery,
+    rejectedCandidates,
     breaker: breakerStatus,
     engines: {
       univ4: {
@@ -2102,6 +2238,7 @@ export async function runScanOnce({
       fluidExecutable: fluidSummary.executableCount,
       oevBiddable: oevSummary.biddableCount,
       broadcastsAttempted: liveExecution?.broadcast ?? 0,
+      ...(liveExecution?.planSkips?.length ? { planSkipReasons: [...new Set(liveExecution.planSkips.map((p) => String(p.reason).split(":")[0]))] } : {}),
     },
     { maxBytes: cfg.maxLogBytes, maxFiles: cfg.maxLogFiles },
   );
@@ -2617,7 +2754,7 @@ export function scanMultiHopUniV4FluidCycles({
  */
 function discoverySourceMatches(route, chainId, source) {
   const profitToken = source.token === ZERO_ADDRESS ? NATIVE : source.token;
-  if (!route || Number(route.chainId) !== chainId || String(route.profitToken).toLowerCase() !== profitToken) return false;
+  if (!route || strictChainId(route.chainId) !== chainId || String(route.profitToken).toLowerCase() !== profitToken) return false;
   if (source.kind === "UNIV4") return route.path === "UNIV4_UNLOCK" && String(route.poolManager).toLowerCase() === source.provider;
   const flash = route.flash;
   return route.path === "FLASH_STEPS" && flash?.amount === "FROM_PLAN" && String(flash.loanToken).toLowerCase() === source.token
@@ -2629,19 +2766,20 @@ function discoverySourceMatches(route, chainId, source) {
 // A raw Fluid liquidation step uses the existing V3 amountIn patch against liquidate's first argument.
 export function bindDiscoveredFlashPlan({
   route, executor, chain, nativeUsdMicro, rollingBudgetWei, scan, config, candidate, amounts, sized, hookAllowlist = new Set(),
+  v4Contracts = new Set(),
 }) {
   const { source, borrowAmount, grossProfitWei, priorityFeePerGasWei } = sized;
   if (!discoverySourceMatches(route, scan.chainId, source)) throw new Error("DISCOVERY_SOURCE_ROUTE_MISMATCH");
-  assertRouteHooksAllowed(route, hookAllowlist);
-  const l1Fee = toStrictBigInt(config.l1DataFeeWei ?? 0n, "l1DataFeeWei", { min: 0n });
+  // No L1 data fee is modelled here: the shared signer will price it (PR #742), and until then execute() refuses
+  // every plan on a chain that charges one. A bot-level copy would charge the fee twice.
   const gasUnits = toStrictBigInt(config.gasUnits, "gasUnits", { min: 21_000n, max: chain.maxGasLimit });
   const costCap = rollingBudgetWei < chain.maxTxCostWei ? rollingBudgetWei : chain.maxTxCostWei;
-  const availablePerGas = (costCap - l1Fee) / gasUnits;
+  const availablePerGas = costCap / gasUnits;
   const feeCapWei = availablePerGas < chain.maxFeeWei ? availablePerGas : chain.maxFeeWei;
-  if (feeCapWei < scan.baseFeePerGasWei + (chain.minPriorityFeeWei ?? 0n) || grossProfitWei <= l1Fee) {
+  if (feeCapWei < scan.baseFeePerGasWei + (chain.minPriorityFeeWei ?? 0n) || grossProfitWei <= 0n) {
     throw new Error("DISCOVERY_TX_BUDGET");
   }
-  const reservedCostWei = gasUnits * feeCapWei + l1Fee;
+  const reservedCostWei = gasUnits * feeCapWei;
   const params = new Map([["FROM_BORROW", borrowAmount], ["FROM_PROFIT", amounts.at(-1) - borrowAmount - (sized.flashFee ?? 0n)]]);
   const splitDetail = amounts?.splitDetail;
   if (candidate.splitExit) {
@@ -2742,13 +2880,19 @@ export function bindDiscoveredFlashPlan({
   }
   const flash = source.kind === "UNIV4" ? undefined
     : { ...route.flash, kind: source.kind, provider: source.provider };
-  const { binding } = bindV3Route({ ...route, flash, steps },
+  // The bound steps are what the executor runs: their V4 pools must be exactly the candidate's own V4 legs
+  // (discovery only quotes hookless PoolKeys), and every hook they reach must pass this chain's allow-list.
+  assertRouteV4Pools({ ...route, steps }, {
+    executor, hookAllowlist, v4Contracts,
+    gatePools: candidate.legs.filter((leg) => leg.venue === "univ4").map((leg) => ({ id: leg.id, hook: ZERO_ADDRESS, fee: leg.fee })),
+  });
+  const { binding } = bindV3Route({ ...route, chainId: scan.chainId, flash, steps },
     { executor, nativeUsdMicro, overrides: { amount: borrowAmount } });
   return {
     id: `univ4_fluid:${keccak256Hex(Buffer.from(candidate.opportunityId))}`, source: candidate.vault ? "fluid" : "univ4_fluid_spread",
     chainId: scan.chainId, kind: "V3", to: executor, data: binding.data, value: 0n, v3: binding,
-    expectedProfitWei: grossProfitWei - l1Fee, priorityFeeHintWei: priorityFeePerGasWei, gasLimitCap: gasUnits,
-    reservedCostWei, feeCapWei, l1Fee,
+    expectedProfitWei: grossProfitWei, priorityFeeHintWei: priorityFeePerGasWei, gasLimitCap: gasUnits,
+    reservedCostWei, feeCapWei,
   };
 }
 
@@ -2758,12 +2902,37 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
   const nativeUsdByChain = new Map([...armedConfig.chains.keys()].map((cid) => [cid, nativeUsdMicroForChain(env, "UNIV4_FLUID", cid, null)]));
   const nativeUsdFor = (cid) => (nativeUsdByChain.has(cid) ? nativeUsdByChain.get(cid) : nativeUsdMicro);
   let projectedRevert = null;
-  let staticL1Fee = new Map(); // chainId -> largest L1 data fee among this cycle's static-route plans
-  const hookAllowlist = cfg.hookAllowlist ?? parseHookAllowlist(env.UNIV4_FLUID_HOOK_ALLOWLIST);
-  // The bot's own USD floors, not the route's minProfit, bound what the signer may send: the lowest configured floor
-  // becomes the session's minimum net profit after gas and bid, judged on the probed on-chain profit.
-  const usdFloorMicros = [cfg.univ4Config, cfg.fluidArbConfig, cfg.fluidLiqConfig]
-    .map((c) => c.minNetProfitUsdMicros).reduce((a, b) => (a < b ? a : b));
+  const hookAllowlists = cfg.hookAllowlists ?? parseChainAddressLists(env, "UNIV4_FLUID_HOOK_ALLOWLIST");
+  const v4Contracts = cfg.v4Contracts ?? parseChainAddressLists(env, "UNIV4_FLUID_V4_CONTRACTS");
+  // The bot's own USD floors, not the route's minProfit, bound what the signer may send. Each plan is held to ITS
+  // engine's floor on the probed on-chain profit, net of gas and bid. The shared signer reads one minimum per chain
+  // (`minNetProfitWei`, read when it judges a plan) and works one plan at a time, so the session's chain view
+  // answers with the floor of the plan in hand: every plan's `encode` / `profitToWei` (both called by the signer
+  // before it reads the minimum) name that plan's floor first. With no plan in hand it is the highest floor.
+  const highestFloorMicros = [cfg.univ4Config, cfg.fluidArbConfig, cfg.fluidLiqConfig]
+    .map((c) => c.minNetProfitUsdMicros).reduce((a, b) => (a > b ? a : b));
+  for (const cid of armedConfig.chains.keys()) {
+    if (usdMicroToWei(highestFloorMicros, nativeUsdFor(cid)) === null) {
+      throw Object.assign(new Error(`the USD profit floors cannot be converted on chain ${cid}: set UNIV4_FLUID_NATIVE_USD_${cid} or UNIV4_FLUID_NATIVE_USD`), { code: "USD_FLOOR_UNCONVERTIBLE" });
+    }
+  }
+  let activeFloorMicros = highestFloorMicros;
+  const withOwnFloor = (plan) => {
+    const floor = typeof plan.floorUsdMicros === "bigint" && plan.floorUsdMicros > 0n ? plan.floorUsdMicros : highestFloorMicros;
+    const floorWei = usdMicroToWei(floor, nativeUsdFor(plan.chainId));
+    return { ...plan, v3: { ...plan.v3,
+      encode: (minProfit) => {
+        activeFloorMicros = floor;
+        return plan.v3.encode(minProfit);
+      },
+      profitToWei: (raw) => {
+        activeFloorMicros = floor;
+        const wei = plan.v3.profitToWei(raw);
+        if (typeof wei !== "bigint" || floorWei === null) return null;
+        // backstop that needs no call order: guaranteed profit under this plan's own floor, before gas, is refused
+        return wei < floorWei ? 0n : wei;
+      } } };
+  };
   function remainingRevertWei(chainId, state = breaker.check()) {
     const price = nativeUsdFor(chainId);
     const remaining = state.maxRollingGasUsdMicros - state.rollingGasUsdMicros;
@@ -2778,10 +2947,7 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
       return state;
     },
     recordRevert: ({ chainId, gasCostWei }) => {
-      const usdMicro = nativeUsdFor(chainId) ?? 5_000_000_000n;
-      const l1 = chainId !== 1 && chainId === Number(cfg.discovery?.chainId)
-        ? toStrictBigInt(cfg.discovery.l1DataFeeWei ?? 0n, "l1DataFeeWei", { min: 0n }) : 0n;
-      breaker.recordRevert({ gasUsdMicros: weiToUsdUnits(gasCostWei + l1, usdMicro, 6), reason: "LIVE_TX_REVERTED" });
+      breaker.recordRevert({ gasUsdMicros: weiToUsdUnits(gasCostWei, nativeUsdFor(chainId) ?? 5_000_000_000n, 6), reason: "LIVE_TX_REVERTED" });
     },
     recordSuccess: () => breaker.recordSuccess(),
   };
@@ -2792,19 +2958,17 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
     ]),
   ];
   // The shared signer reads these caps again at signing time. Narrow only the session copy
-  // on the discovery chain during a cycle with a reservation, including L2 data fees.
+  // on the discovery chain during a cycle with a reservation.
   const sessionChains = new Map([...armedConfig.chains].map(([id, chain]) => [id, {
     ...chain,
     get maxFeeWei() {
       return projectedRevert?.chainId === id ? projectedRevert.feeCapWei : chain.maxFeeWei;
     },
     get maxTxCostWei() {
-      const own = chain.maxTxCostWei - (staticL1Fee.get(id) ?? 0n);
-      const reserved = projectedRevert?.chainId === id ? projectedRevert.reservedCostWei - projectedRevert.l1Fee : own;
-      return reserved < own ? reserved : own;
+      return projectedRevert?.chainId === id ? projectedRevert.reservedCostWei : chain.maxTxCostWei;
     },
     get minNetProfitWei() {
-      const floorWei = usdMicroToWei(usdFloorMicros, nativeUsdFor(id)) ?? 0n;
+      const floorWei = usdMicroToWei(activeFloorMicros, nativeUsdFor(id));
       return floorWei > chain.minNetProfitWei ? floorWei : chain.minNetProfitWei;
     },
   }]));
@@ -2859,24 +3023,31 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
       if (!nativePrice || postBidNetWei <= 0n || postBidNetWei * nativePrice / WAD < floor) {
         throw new Error("DISCOVERY_PROFIT_BELOW_FLOOR");
       }
-      return bindDiscoveredFlashPlan({ ...args, hookAllowlist, route: routes.get(args.candidate.opportunityId),
+      const plan = bindDiscoveredFlashPlan({ ...args, route: routes.get(args.candidate.opportunityId),
+        hookAllowlist: hookAllowlists.get(chainId), v4Contracts: v4Contracts.get(chainId),
         chain: armedConfig.chains.get(chainId), executor: executorByChain.get(chainId),
         nativeUsdMicro: nativePrice, rollingBudgetWei: remainingRevertWei(chainId) });
+      return { ...plan, floorUsdMicros: floor };
     },
-    async execute({ candidates, feedById, gateById, discoveryPlans = [] }) {
-      const built = buildUniv4FluidLivePlans({ candidates, feedById, routes, executorByChain, gateById, nativeUsdMicro: nativeUsdFor, hookAllowlist });
-      staticL1Fee = new Map();
-      for (const p of built.plans) if (p.l1Fee > (staticL1Fee.get(p.chainId) ?? 0n)) staticL1Fee.set(p.chainId, p.l1Fee);
+    async execute({ candidates, feedById, gateById, discoveryPlans = [], floorUsdMicrosOf }) {
+      const built = buildUniv4FluidLivePlans({
+        candidates, feedById, routes, executorByChain, gateById, nativeUsdMicro: nativeUsdFor, hookAllowlists, v4Contracts, floorUsdMicrosOf,
+      });
+      // Last point this bot controls: whatever a route, a discovery config or the environment says, no plan is
+      // forwarded on a chain that charges a separate L1 data fee (the signer cannot price it before PR #742).
+      const offChain = [...discoveryPlans, ...built.plans].filter((p) => executionChainProblem(p.chainId));
       // All discovery plans share one chain and the same worst-case gas reservation per cycle.
-      const affordable = discoveryPlans.filter((p) => p.reservedCostWei <= remainingRevertWei(p.chainId));
+      const eligible = discoveryPlans.filter((p) => !offChain.includes(p));
+      const affordable = eligible.filter((p) => p.reservedCostWei <= remainingRevertWei(p.chainId));
       projectedRevert = affordable[0] ?? null;
       try {
-        const res = await session.executePlans([...affordable, ...built.plans]);
-        return { ...res, planSkips: [...built.skipped, ...discoveryPlans.filter((p) => !affordable.includes(p))
-          .map(({ id }) => ({ id, reason: "DISCOVERY_ROLLING_REVERT_BUDGET" }))] };
+        const res = await session.executePlans([...affordable, ...built.plans.filter((p) => !offChain.includes(p))].map(withOwnFloor));
+        return { ...res, planSkips: [...built.skipped,
+          ...offChain.map(({ id, chainId }) => ({ id, reason: executionChainProblem(chainId) })),
+          ...eligible.filter((p) => !affordable.includes(p)).map(({ id }) => ({ id, reason: "DISCOVERY_ROLLING_REVERT_BUDGET" }))] };
       } finally {
         projectedRevert = null;
-        staticL1Fee = new Map();
+        activeFloorMicros = highestFloorMicros;
       }
     },
     statusFields: () => session.statusFields(),
@@ -2906,6 +3077,9 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     return { ok: false, exitCode: code, error: errText(err, 240) };
   }
   const scanEnv = arming.armed ? scanPlaneEnv(env, "UNIV4_FLUID_LIVE_ARMED") : env;
+  if (String(env.UNIV4_FLUID_HOOK_ALLOWLIST ?? "").trim()) {
+    process.stderr.write("[univ4_fluid_runner] UNIV4_FLUID_HOOK_ALLOWLIST is ignored: hooks are allow-listed per chain (UNIV4_FLUID_HOOK_ALLOWLIST_<chainId>)\n");
+  }
 
   const breaker = createSafetyBreaker({
     statePath: cfg.breakerStatePath,

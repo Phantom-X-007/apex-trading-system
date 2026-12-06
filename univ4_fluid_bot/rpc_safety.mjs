@@ -1008,6 +1008,7 @@ export function makeFailoverReadOnlyRpc(
     now = () => Date.now(),
     primaryRetryMs = 60_000,
     clientFactory = makeReadOnlyRpc,
+    expectedChainId = null,
     ...opts
   } = {},
 ) {
@@ -1018,6 +1019,29 @@ export function makeFailoverReadOnlyRpc(
   const clients = list.map((u) => clientFactory(u, opts));
   let active = 0;
   let lastPrimaryProbeAt = 0;
+
+  // With `expectedChainId` an endpoint is used, and so settled on, only after it has itself reported that chain id.
+  // One that reports another chain is dead for the life of the client; one that could not be asked is asked again.
+  const expected = expectedChainId === null || expectedChainId === undefined ? null : BigInt(expectedChainId);
+  const chainVerified = clients.map(() => expected === null);
+  const wrongChain = clients.map(() => false);
+  async function requireChain(idx) {
+    if (chainVerified[idx]) return;
+    if (!wrongChain[idx]) {
+      let got = null;
+      try {
+        got = BigInt(await clients[idx].call("eth_chainId", []));
+      } catch (err) {
+        if (err?.transport) throw err;
+      }
+      if (got === expected) {
+        chainVerified[idx] = true;
+        return;
+      }
+      wrongChain[idx] = true;
+    }
+    throw transportError(`RPC endpoint is not on chain ${expected} (${clients[idx].redacted ?? redactUrl(list[idx])})`);
+  }
 
   function order() {
     let start = active;
@@ -1049,6 +1073,7 @@ export function makeFailoverReadOnlyRpc(
     let lastErr = null;
     for (const idx of order()) {
       try {
+        await requireChain(idx);
         const res = await clients[idx].call(method, params);
         settle(idx, lastErr);
         return res;
@@ -1073,7 +1098,14 @@ export function makeFailoverReadOnlyRpc(
     let last = null;
     let lastErr = null;
     for (const idx of order()) {
-      const res = await clients[idx].batch(reqs);
+      let res;
+      try {
+        await requireChain(idx);
+        res = await clients[idx].batch(reqs);
+      } catch (err) {
+        if (!err?.transport) throw err;
+        res = reqs.map(() => ({ ok: false, error: err }));
+      }
       const down = res.length > 0 && res.every((r) => !r.ok && r.error?.transport);
       if (!down) {
         settle(idx, lastErr);

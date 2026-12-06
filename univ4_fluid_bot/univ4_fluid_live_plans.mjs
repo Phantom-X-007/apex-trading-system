@@ -7,51 +7,224 @@
  * opportunity itself (`execution`) or keyed by opportunityId in UNIV4_FLUID_EXECUTION_ROUTES_JSON. A candidate whose
  * hook-safety gate failed (dynamic hook fee > 50 bp, unsafe hook flags) never reaches the signer. RedStone Atom OEV
  * bids stay with the mev_bot/v3 solver (no live path here).
+ *
+ * W68 hook rule (positive, fail closed). A plan is forwarded only when all of these hold:
+ *   1. every V4 hop of the candidate states its hook in exactly one way (hopHookAddress) and that hook is the zero
+ *      address or on the allow-list of the chain the plan executes on (UNIV4_FLUID_HOOK_ALLOWLIST_<chainId>);
+ *   2. every built step that can reach a V4 pool decodes to a PoolKey (routeV4PoolKeys), and each key's hook passes
+ *      the same per-chain check;
+ *   3. the pools the route touches are exactly the pools the gates evaluated: same PoolId, hook and fee.
  */
 
-import { VENUE_SIGNATURES, bindV3Route, parseRouteTable, usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
-import { functionSelector, parseUrlList } from "../keepers_evm/evm_live_signer.mjs";
+import { bindV3Route, buildStepsFromTemplate, parseRouteTable, usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
+import { functionSelector, keccak256Hex, parseUrlList } from "../keepers_evm/evm_live_signer.mjs";
 
 const lc = (s) => String(s ?? "").toLowerCase();
 export const UNIV4_FLUID_LIVE_PATHS = Object.freeze(new Set(["UNIV4_UNLOCK", "FLASH_STEPS", "BATCH_STEPS"]));
 
 const ZERO_HOOK = `0x${"0".repeat(40)}`;
-const V4_SWAP_SELECTOR = functionSelector(VENUE_SIGNATURES.v4Swap);
+const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+const CHAIN_ID_RE = /^[1-9]\d{0,15}$/;
 const fail = (code, message) => Object.assign(new Error(message), { code });
 
-/** UNIV4_FLUID_HOOK_ALLOWLIST: comma-separated V4 hook contracts the owner has reviewed (lower-cased Set). */
-export function parseHookAllowlist(raw) {
+/**
+ * Chains this bot may execute on while armed: no separate L1 data fee is charged on top of execution gas there
+ * (Ethereum, Sepolia, HyperEVM, Avalanche C-Chain: the "L1" rows of the shared signer's fee-model table in PR #742).
+ * Every other chain is refused with L2_L1_DATA_FEE_UNACCOUNTED until the shared signer prices that fee itself.
+ */
+export const NO_L1_DATA_FEE_CHAIN_IDS = Object.freeze(new Set([1, 999, 43114, 11155111]));
+
+/** A chain id as a positive safe integer, or null: a number or canonical decimal string only (never true, [1], "0x1"). */
+export function strictChainId(raw) {
+  const n = typeof raw === "number" ? raw : typeof raw === "string" && CHAIN_ID_RE.test(raw) ? Number(raw) : NaN;
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+/** Why a plan on `chainId` may not be forwarded while armed (a reason code), or null when it may. */
+export function executionChainProblem(chainId) {
+  if (typeof chainId !== "number" || strictChainId(chainId) === null) return "CHAIN_ID_INVALID";
+  return NO_L1_DATA_FEE_CHAIN_IDS.has(chainId) ? null : "L2_L1_DATA_FEE_UNACCOUNTED";
+}
+
+function parseAddressList(raw, what, { allowZero = false } = {}) {
   const out = new Set();
   for (const part of String(raw ?? "").split(",")) {
     const addr = part.trim().toLowerCase();
     if (!addr) continue;
-    if (!/^0x[0-9a-f]{40}$/.test(addr) || addr === ZERO_HOOK) throw new RangeError("UNIV4_FLUID_HOOK_ALLOWLIST has an invalid hook address");
+    if (!ADDRESS_RE.test(addr) || (!allowZero && addr === ZERO_HOOK)) throw new RangeError(`${what} has an invalid address`);
     out.add(addr);
   }
   return out;
 }
 
+/** One chain's allow-list: comma-separated V4 hook contracts the owner has reviewed on that chain (lower-cased Set). */
+export const parseHookAllowlist = (raw) => parseAddressList(raw, "UNIV4_FLUID_HOOK_ALLOWLIST_<chainId>");
+
 /**
- * The route is what the executor runs, so the hook check reads the route itself: every PoolManager.swap step (a
- * `v4Swap` template, or a `raw` step carrying the swap selector) must be hookless or name an allow-listed hook.
- * A hook can take a fee, change the swap delta, block the swap or re-enter, whatever its permission bits say.
+ * `<prefix>_<chainId>` address lists as Map(chainId -> Set). There is no chain-agnostic list and no fallback from one
+ * chain to another: the same address can hold different code on each chain.
  */
-export function assertRouteHooksAllowed(route, hookAllowlist = new Set()) {
-  for (const step of Array.isArray(route?.steps) ? route.steps : []) {
-    let hook = null;
-    if (step?.kind === "v4Swap") hook = step.hooks ?? ZERO_HOOK;
-    else if (step?.kind === "raw" && lc(step.callData).startsWith(V4_SWAP_SELECTOR)) hook = `0x${String(step.callData).slice(10 + 64 * 4 + 24, 10 + 64 * 5)}`;
-    if (hook === null) continue;
-    const addr = lc(hook).trim();
-    if (addr !== ZERO_HOOK && !hookAllowlist.has(addr)) throw fail("HOOK_NOT_ALLOWLISTED", "route swaps through a V4 hook that is not in UNIV4_FLUID_HOOK_ALLOWLIST");
+export function parseChainAddressLists(env = {}, prefix = "UNIV4_FLUID_HOOK_ALLOWLIST") {
+  const out = new Map();
+  for (const [name, raw] of Object.entries(env ?? {})) {
+    if (!name.startsWith(`${prefix}_`)) continue;
+    const chainId = strictChainId(name.slice(prefix.length + 1));
+    if (chainId === null) throw new RangeError(`${prefix}_<chainId> has an invalid chain id`);
+    out.set(chainId, parseAddressList(raw, `${prefix}_${chainId}`));
   }
+  return out;
 }
 
-/** L1 data fee (wei) a route declares. Chain 1 has none; every other chain must state it (0 where there is none). */
-export function routeL1DataFeeWei(route) {
-  const raw = route?.l1DataFeeWei ?? (Number(route?.chainId) === 1 ? "0" : null);
-  if (raw === null || !/^\d{1,30}$/.test(String(raw))) throw fail("L1_DATA_FEE_UNKNOWN", "a route off chain 1 must declare l1DataFeeWei (0 where the chain charges none)");
-  return BigInt(raw);
+const hookAllowed = (hook, allowlist) => hook === ZERO_HOOK || Boolean(allowlist?.has(hook));
+
+// ---------------------------------------------------------------------------------------------------------------
+// V4 PoolKey / PoolId (v4-core types/PoolKey.sol, types/PoolId.sol: PoolId = keccak256(abi.encode(poolKey)))
+// ---------------------------------------------------------------------------------------------------------------
+const DYNAMIC_FEE_FLAG = 0x800000n; // LPFeeLibrary.DYNAMIC_FEE_FLAG: the only fee above MAX_LP_FEE a PoolKey may carry
+const MAX_LP_FEE = 1_000_000n; // LPFeeLibrary.MAX_LP_FEE
+const word = (n) => BigInt.asUintN(256, n).toString(16).padStart(64, "0");
+
+function strictInt(v, what) {
+  if (typeof v === "bigint") return v;
+  if (typeof v === "number" && Number.isSafeInteger(v)) return BigInt(v);
+  if (typeof v === "string" && /^-?\d{1,9}$/.test(v)) return BigInt(v);
+  throw fail("POOL_KEY_INVALID", `${what} is not an integer`);
+}
+
+/** A canonical PoolKey with its PoolId; refuses anything PoolManager.initialize would not accept. */
+export function v4PoolKey({ currency0, currency1, fee, tickSpacing, hooks } = {}) {
+  const c0 = lc(currency0);
+  const c1 = lc(currency1);
+  const h = lc(hooks);
+  if (![currency0, currency1, hooks].every((a) => typeof a === "string" && ADDRESS_RE.test(a)) || BigInt(c0) >= BigInt(c1)) {
+    throw fail("POOL_KEY_INVALID", "PoolKey needs ordered currency0 < currency1 and a hooks address");
+  }
+  const f = strictInt(fee, "PoolKey.fee");
+  const ts = strictInt(tickSpacing, "PoolKey.tickSpacing");
+  if (f < 0n || (f > MAX_LP_FEE && f !== DYNAMIC_FEE_FLAG) || ts < 1n || ts > 32_767n) throw fail("POOL_KEY_INVALID", "PoolKey fee or tickSpacing out of range");
+  const id = keccak256Hex(Buffer.from(c0.slice(2).padStart(64, "0") + c1.slice(2).padStart(64, "0") + word(f) + word(ts) + h.slice(2).padStart(64, "0"), "hex"));
+  return { currency0: c0, currency1: c1, fee: f, tickSpacing: ts, hooks: h, id };
+}
+
+/**
+ * The one place a hop's hook is read. Every supported location is looked at; undefined, null and "" say nothing, the
+ * zero address says "no hook". Locations that disagree, a value that is not an address, and a hop that says nothing
+ * at all are refused: silence never proves a hookless pool.
+ */
+export function hopHookAddress(hop) {
+  const stated = new Set();
+  for (const v of [hop?.hookAddress, hop?.hooks, hop?.poolKey?.hooks, hop?.poolKey?.hookAddress]) {
+    if (v === undefined || v === null || v === "") continue;
+    if (typeof v !== "string" || !ADDRESS_RE.test(v)) throw fail("HOOK_FIELD_INVALID", "hop names its hook in a form that is not an address");
+    stated.add(v.toLowerCase());
+  }
+  if (stated.size === 0) throw fail("HOOK_UNPROVEN", "V4 hop does not state its hook (the zero address states a hookless pool)");
+  if (stated.size > 1) throw fail("HOOK_FIELD_CONFLICT", "hop names different hooks in different fields");
+  return [...stated][0];
+}
+
+/** What the gates know about one V4 hop: { hook, id, fee }. `id` is null when the hop cannot be tied to one pool. */
+export function hopV4Pool(hop) {
+  const hook = hopHookAddress(hop);
+  const pk = hop?.poolKey ?? {};
+  const full = ["currency0", "currency1", "fee", "tickSpacing"].every((k) => pk[k] !== undefined && pk[k] !== null);
+  const key = full ? v4PoolKey({ ...pk, hooks: hook }) : null;
+  const rawId = hop?.onChainPoolId ?? hop?.poolId;
+  const statedId = typeof rawId === "string" && /^0x[0-9a-fA-F]{64}$/.test(rawId) ? rawId.toLowerCase() : null;
+  if (key && statedId && key.id !== statedId) throw fail("POOL_KEY_ID_MISMATCH", "hop PoolKey does not hash to the hop's pool id");
+  const fees = [pk.fee, hop?.poolKeyFee].filter((f) => f !== undefined && f !== null).map((f) => strictInt(f, "PoolKey.fee"));
+  if (fees.length === 2 && fees[0] !== fees[1]) throw fail("POOL_KEY_FEE_CONFLICT", "hop states two different PoolKey fees");
+  return { hook, id: key?.id ?? statedId, fee: key?.fee ?? fees[0] ?? null };
+}
+
+/** The V4 hops a feed row touches: its `univ4` hops, and a Fluid spread's V4 neighbour pool (`neighborPoolKey`). */
+export function candidateV4Hops(row) {
+  const hops = (Array.isArray(row?.hops) ? row.hops : []).filter((h) => lc(h?.venue || "univ4").trim() === "univ4");
+  const fluidSpread = row?.fluidPoolId !== undefined || row?.neighborVenue !== undefined || row?.neighborPriceWad !== undefined;
+  if (fluidSpread && lc(row.neighborVenue || "univ4").trim() === "univ4") hops.push({ poolKey: row.neighborPoolKey });
+  return hops;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Route layer: decode the PoolKey of every built step that can reach a V4 pool
+// ---------------------------------------------------------------------------------------------------------------
+const KEY = "(address,address,uint24,int24,address)";
+// Every IPoolManager function that takes a PoolKey (v4-core src/interfaces/IPoolManager.sol + IProtocolFees.sol).
+// The PoolKey is static and always the first argument, so it is the first five words after the selector.
+export const POOL_MANAGER_KEY_FUNCTIONS = Object.freeze([
+  `initialize(${KEY},uint160)`,
+  `modifyLiquidity(${KEY},(int24,int24,int256,bytes32),bytes)`,
+  `swap(${KEY},(bool,int256,uint160),bytes)`,
+  `donate(${KEY},uint256,uint256,bytes)`,
+  `updateDynamicLPFee(${KEY},uint24)`,
+  `setProtocolFee(${KEY},uint24)`,
+]);
+// IPoolManager accounting calls that name no pool; every other PoolManager selector is refused as undecodable.
+export const POOL_MANAGER_KEYLESS_FUNCTIONS = Object.freeze([
+  "sync(address)", "take(address,address,uint256)", "settle()", "settleFor(address)", "clear(address,uint256)",
+  "mint(address,uint256,uint256)", "burn(address,uint256,uint256)",
+]);
+// Entry points of Uniswap's V4-capable routers (universal-router IUniversalRouter / UniversalRouter, v4-periphery
+// IPositionManager) and PoolManager.unlock: their payload is a command stream this bot does not decode.
+export const V4_ROUTER_ENTRY_FUNCTIONS = Object.freeze([
+  "execute(bytes,bytes[],uint256)", "execute(bytes,bytes[])",
+  "executeSigned(bytes,bytes[],bytes32,bytes32,bool,bytes32,bytes,uint256)",
+  "modifyLiquidities(bytes,uint256)", "modifyLiquiditiesWithoutUnlock(bytes,bytes[])", "unlock(bytes)",
+]);
+const KEY_SELECTORS = new Set(POOL_MANAGER_KEY_FUNCTIONS.map(functionSelector));
+const KEYLESS_SELECTORS = new Set(POOL_MANAGER_KEYLESS_FUNCTIONS.map(functionSelector));
+const ROUTER_SELECTORS = new Set(V4_ROUTER_ENTRY_FUNCTIONS.map(functionSelector));
+
+/**
+ * PoolKeys of every step of `route` that can reach a V4 pool, read from the built steps (the exact calldata the
+ * executor runs, so a `v4Swap` template and a `raw` step are judged the same way). A step whose target is a V4
+ * contract (a PoolManager the route names, or an owner-declared V4 contract in `v4Contracts`) must decode; so must
+ * any step using a PoolManager PoolKey selector, wherever it is sent. Router entry points are refused. A step to any
+ * other target with any other selector is not a V4 call and is left alone.
+ */
+export function routeV4PoolKeys(route, { executor, v4Contracts = new Set() } = {}) {
+  const templates = Array.isArray(route?.steps) ? route.steps : [];
+  const managers = new Set([route?.poolManager, ...templates.map((t) => (String(t?.kind).startsWith("v4") ? t?.poolManager : null))]
+    .filter((a) => typeof a === "string").map(lc));
+  const keys = [];
+  for (const step of buildStepsFromTemplate(templates, { executor })) {
+    const sel = step.callData.slice(0, 10);
+    const v4Target = managers.has(step.target) || v4Contracts.has(step.target);
+    if (KEY_SELECTORS.has(sel)) {
+      const w = step.callData.slice(10, 10 + 64 * 5).match(/.{64}/g) ?? [];
+      const clean = w.length === 5 && [0, 1, 4].every((i) => /^0{24}/.test(w[i])) && /^0{58}/.test(w[2]);
+      // the executor writes the live amount into the calldata at patchOffset: it must not land on the PoolKey words
+      const keyPatched = step.patchOffset !== 0n && step.patchOffset < 4n + 32n * 5n;
+      if (!clean || keyPatched) throw fail("V4_CALL_UNDECODABLE", "PoolManager call does not carry a well-formed, fixed PoolKey");
+      keys.push(v4PoolKey({
+        currency0: `0x${w[0].slice(24)}`, currency1: `0x${w[1].slice(24)}`, fee: BigInt(`0x${w[2]}`),
+        tickSpacing: BigInt.asIntN(256, BigInt(`0x${w[3]}`)), hooks: `0x${w[4].slice(24)}`,
+      }));
+    } else if (ROUTER_SELECTORS.has(sel) || (v4Target && !KEYLESS_SELECTORS.has(sel))) {
+      throw fail("V4_CALL_UNDECODABLE", "route calls a V4 router or PoolManager function whose pools cannot be decoded");
+    }
+  }
+  return keys;
+}
+
+/**
+ * Hook check plus pool binding for one route. `gatePools` is what the gates evaluated ([{ id, hook, fee }]); the
+ * route's decoded pools must be exactly that set, so the gates cannot have judged pool A while the calldata uses B.
+ */
+export function assertRouteV4Pools(route, { executor, hookAllowlist = new Set(), gatePools, v4Contracts } = {}) {
+  const keys = routeV4PoolKeys(route, { executor, v4Contracts });
+  for (const key of keys) {
+    if (!hookAllowed(key.hooks, hookAllowlist)) throw fail("HOOK_NOT_ALLOWLISTED", "route reaches a V4 hook that is not on this chain's UNIV4_FLUID_HOOK_ALLOWLIST_<chainId>");
+  }
+  if (!Array.isArray(gatePools) || gatePools.some((p) => !p?.id)) throw fail("V4_POOL_UNBOUND", "a V4 hop of the candidate cannot be tied to one pool (it needs a PoolKey or a bytes32 pool id)");
+  const gated = new Map(gatePools.map((p) => [p.id, p]));
+  const routed = new Set(keys.map((k) => k.id));
+  const same = routed.size === gated.size && keys.every((k) => {
+    const g = gated.get(k.id);
+    return g && g.hook === k.hooks && (g.fee === null || g.fee === undefined || g.fee === k.fee);
+  });
+  if (!same) throw fail("ROUTE_POOL_MISMATCH", "the V4 pools in the route are not the pools the gates evaluated");
+  return keys;
 }
 
 export function univ4FluidLiveSpec(env = {}) {
@@ -74,10 +247,13 @@ const resolveNativeUsd = (nativeUsdMicro, chainId) => (typeof nativeUsdMicro ===
 
 /**
  * V3 plans for this cycle's executable UniV4 / Fluid candidates. `feedById` maps opportunityId -> the input
- * opportunity (for its `execution` block); `gateById` maps opportunityId -> the hook / OEV gate evaluation.
+ * opportunity (for its `execution` block); `gateById` maps opportunityId -> the hook / OEV gate evaluation (required:
+ * a candidate no gate evaluated is refused); `hookAllowlists` / `v4Contracts` are Map(chainId -> Set);
+ * `floorUsdMicrosOf(candidate)` is the candidate's own engine floor, carried on the plan as `floorUsdMicros`.
  */
 export function buildUniv4FluidLivePlans({
-  candidates = [], feedById = new Map(), routes = new Map(), executorByChain, gateById = new Map(), nativeUsdMicro = null, hookAllowlist = new Set(),
+  candidates = [], feedById = new Map(), routes = new Map(), executorByChain, gateById = new Map(), nativeUsdMicro = null,
+  hookAllowlists = new Map(), v4Contracts = new Map(), floorUsdMicrosOf = () => null,
 }) {
   const plans = [];
   const skipped = [];
@@ -86,8 +262,8 @@ export function buildUniv4FluidLivePlans({
     if (!oppId) continue; // OEV auctions (auctionId only) are not executed here
     const id = `univ4_fluid:${oppId}`;
     const gate = gateById.get(oppId);
-    if (gate && gate.hookSafetyPassed === false) {
-      skipped.push({ id, reason: "HOOK_SAFETY_FAILED" });
+    if (gate?.hookSafetyPassed !== true) {
+      skipped.push({ id, reason: gate ? "HOOK_SAFETY_FAILED" : "HOOK_GATE_MISSING" });
       continue;
     }
     const route = feedById.get(oppId)?.execution ?? routes.get(lc(oppId));
@@ -97,23 +273,21 @@ export function buildUniv4FluidLivePlans({
     }
     try {
       if (!UNIV4_FLUID_LIVE_PATHS.has(String(route.path))) throw new Error(`path ${String(route.path).slice(0, 24)} is not UNIV4_UNLOCK, FLASH_STEPS or BATCH_STEPS`);
-      assertRouteHooksAllowed(route, hookAllowlist);
-      const l1Fee = routeL1DataFeeWei(route);
-      const routeChainId = Number(route.chainId);
+      const routeChainId = strictChainId(route.chainId);
+      const refused = executionChainProblem(routeChainId);
+      if (refused) throw fail(refused, "armed execution is limited to chains with no separate L1 data fee");
       const executor = executorByChain.get(routeChainId);
-      if (!executor) throw new Error(`no V3 executor on chain ${route.chainId}`);
+      if (!executor) throw new Error(`no V3 executor on chain ${routeChainId}`);
+      assertRouteV4Pools(route, { executor, hookAllowlist: hookAllowlists.get(routeChainId), gatePools: gate.v4Pools, v4Contracts: v4Contracts.get(routeChainId) });
       const chainNativeUsd = resolveNativeUsd(nativeUsdMicro, routeChainId);
-      const { chainId, binding, expectedProfitWei } = bindV3Route(route, { executor, nativeUsdMicro: chainNativeUsd });
+      const { chainId, binding, expectedProfitWei } = bindV3Route({ ...route, chainId: routeChainId }, { executor, nativeUsdMicro: chainNativeUsd });
       const scannerUsd = typeof cand.grossProfitUsdMicros === "bigint"
         ? cand.grossProfitUsdMicros
         : typeof cand.rawNetProfitUsdMicros === "bigint" ? cand.rawNetProfitUsdMicros : null;
-      // The shared signer prices only execution gas. The L1 data fee comes off the probed profit here, so its
-      // net-profit gate and its bid both see profit after that fee.
-      const netOfL1 = (wei) => (typeof wei === "bigint" ? wei - l1Fee : wei);
-      const v3 = l1Fee > 0n ? { ...binding, profitToWei: (raw) => netOfL1(binding.profitToWei(raw)) } : binding;
       plans.push({
-        id, source: cand.venue ?? (route.path === "UNIV4_UNLOCK" ? "univ4" : "fluid"), chainId, kind: "V3", to: executor, data: binding.data, value: 0n, v3, l1Fee,
-        expectedProfitWei: netOfL1(expectedProfitWei ?? (scannerUsd !== null ? usdMicroToWei(scannerUsd, chainNativeUsd) : null)),
+        id, source: cand.venue ?? (route.path === "UNIV4_UNLOCK" ? "univ4" : "fluid"), chainId, kind: "V3", to: executor, data: binding.data, value: 0n, v3: binding,
+        expectedProfitWei: expectedProfitWei ?? (scannerUsd !== null ? usdMicroToWei(scannerUsd, chainNativeUsd) : null),
+        floorUsdMicros: floorUsdMicrosOf(cand),
       });
     } catch (err) {
       skipped.push({ id, reason: `${err?.code || "ROUTE_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });

@@ -2,7 +2,7 @@
  * W68 (Lane B) univ4_fluid_bot deep pass. Each test failed on feat/agent-desk 96513dae and passes with the fix:
  *   1. the hook-safety gate never saw a candidate's hooks (the scanner result drops `hops`), so a hooked pool reached the signer
  *   2. a route's own PoolManager.swap hook was never checked (v4Swap template, raw step, discovery route)
- *   3. a route off chain 1 had no L1 data fee anywhere in the signer's net-profit gate or cost cap
+ *   3. (superseded by the fix round: see w68_review_fix_round.test.mjs, L2_L1_DATA_FEE_UNACCOUNTED)
  *   4. the bot's USD profit floors bounded the scanner model only, never the probed on-chain profit
  *   5. a dynamic-fee pool was priced and gated with the feed's fee instead of the live slot0 fee
  *   6. the failover RPC client was rebuilt every cycle, so a dead primary was retried on every scan
@@ -18,7 +18,7 @@ import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
 import { armedEnv, createMockEvm, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import { discoverFluidOpportunities } from "../../fluid_live_discovery.mjs";
-import { assertRouteHooksAllowed, buildUniv4FluidLivePlans, parseHookAllowlist, routeL1DataFeeWei, univ4FluidLiveSpec } from "../../univ4_fluid_live_plans.mjs";
+import { assertRouteV4Pools, buildUniv4FluidLivePlans, parseHookAllowlist, univ4FluidLiveSpec, v4PoolKey } from "../../univ4_fluid_live_plans.mjs";
 import {
   bindDiscoveredFlashPlan, buildHookOevGateInputs, buildSampleOpportunities, hydrateUniV4OpportunitiesFromMulticall, loadRunnerConfig,
   openUniv4FluidLive, runScanOnce,
@@ -47,10 +47,19 @@ const onlyUniv4 = (mutate = (o) => o) => {
   const feed = buildSampleOpportunities(NOW);
   return { univ4Opportunities: [mutate(feed.univ4Opportunities[0])], fluidDexSpreads: [], fluidVaultLiquidations: [], oevAuctions: [] };
 };
-const planOnlyLive = (hookAllowlist = new Set()) => ({
+// v4Route() swaps one pool: a candidate's V4 hops name that pool, so the gates and the route see the same thing
+const routePool = (hooks = ZERO_ADDRESS) => ({ currency0: USDC, currency1: WETH, fee: 500, tickSpacing: 10, hooks });
+const gatePool = (hooks = ZERO_ADDRESS) => {
+  const key = v4PoolKey(routePool(hooks));
+  return { id: key.id, hook: key.hooks, fee: key.fee };
+};
+const onPool = (o, hooks = ZERO_ADDRESS) => ({
+  ...o, hops: o.hops.map(({ poolKeyFee, beforeSwapFeePpm, ...h }) => ({ ...h, baseLpFeePpm: 500n, poolKey: routePool(hooks) })),
+});
+const planOnlyLive = (hookAllowlists = new Map()) => ({
   statusFields: () => ({}),
   async execute({ candidates, feedById, gateById }) {
-    const built = buildUniv4FluidLivePlans({ candidates, feedById, gateById, routes: new Map(), executorByChain: new Map([[1, EXECUTOR]]), nativeUsdMicro: 3_000_000_000n, hookAllowlist });
+    const built = buildUniv4FluidLivePlans({ candidates, feedById, gateById, routes: new Map(), executorByChain: new Map([[1, EXECUTOR]]), nativeUsdMicro: 3_000_000_000n, hookAllowlists });
     return { planned: built.plans.length, broadcast: 0, results: [], planIds: built.plans.map((p) => p.id), planSkips: built.skipped };
   },
 });
@@ -71,10 +80,10 @@ describe("hook safety on the live path", () => {
         assert.deepEqual(out.status.liveExecution.planIds, []);
         assert.deepEqual(out.status.liveExecution.planSkips.map((s) => s.reason), ["HOOK_SAFETY_FAILED"]);
       }
-      // the owner's allow-list (any case, padded) is what verifies a hook
-      const listed = loadRunnerConfig({ ...DISARMED, UNIV4_FLUID_STATE_DIR: dir, UNIV4_FLUID_HOOK_ALLOWLIST: ` ${DELTA_HOOK.toUpperCase().replace("0X", "0x")} ` });
-      const inputs = onlyUniv4((o) => ({ ...o, execution: v4Route({}, DELTA_HOOK), hops: o.hops.map((h) => ({ ...h, hookAddress: DELTA_HOOK })) }));
-      const ok = await runScanOnce({ env: DISARMED, config: listed, inputs, now: () => NOW, live: planOnlyLive(listed.hookAllowlist) });
+      // the owner's allow-list for that chain (any case, padded) is what verifies a hook
+      const listed = loadRunnerConfig({ ...DISARMED, UNIV4_FLUID_STATE_DIR: dir, UNIV4_FLUID_HOOK_ALLOWLIST_1: ` ${DELTA_HOOK.toUpperCase().replace("0X", "0x")} ` });
+      const inputs = onlyUniv4((o) => ({ ...onPool(o, DELTA_HOOK), execution: v4Route({}, DELTA_HOOK) }));
+      const ok = await runScanOnce({ env: DISARMED, config: listed, inputs, now: () => NOW, live: planOnlyLive(listed.hookAllowlists) });
       assert.equal(ok.status.nextgenHookOevGate.evaluations[0].hookSafetyPassed, true);
       assert.equal(ok.status.liveExecution.planIds.length, 1);
     } finally {
@@ -83,23 +92,26 @@ describe("hook safety on the live path", () => {
   });
 
   it("the route's own swap hook is refused unless allow-listed: v4Swap template, raw swap step, discovery route", () => {
-    const build = (route, hookAllowlist) => buildUniv4FluidLivePlans({
+    // the gates evaluated the pool the route swaps (hook `gateHook`); only the allow-list differs between the cases
+    const build = (route, allowed, gateHook = ZERO_ADDRESS) => buildUniv4FluidLivePlans({
       candidates: [{ opportunityId: "u1", rawNetProfitUsdMicros: 6_000_000n }], feedById: new Map([["u1", { execution: route }]]),
-      gateById: new Map([["u1", { hookSafetyPassed: true }]]), routes: new Map(), executorByChain: new Map([[1, EXECUTOR]]), nativeUsdMicro: 3_000_000_000n, hookAllowlist,
+      gateById: new Map([["u1", { hookSafetyPassed: true, v4Pools: [gatePool(gateHook)] }]]), routes: new Map(), executorByChain: new Map([[1, EXECUTOR]]),
+      nativeUsdMicro: 3_000_000_000n, hookAllowlists: new Map(allowed ? [[1, allowed]] : []),
     });
-    assert.match(build(v4Route({}, DELTA_HOOK)).skipped[0].reason, /^HOOK_NOT_ALLOWLISTED/);
-    assert.match(build(v4Route({}, DELTA_HOOK.toUpperCase().replace("0X", "0x"))).skipped[0].reason, /^HOOK_NOT_ALLOWLISTED/);
-    assert.equal(build(v4Route({}, DELTA_HOOK), parseHookAllowlist(DELTA_HOOK)).plans.length, 1);
+    assert.match(build(v4Route({}, DELTA_HOOK), null, DELTA_HOOK).skipped[0].reason, /^HOOK_NOT_ALLOWLISTED/);
+    assert.match(build(v4Route({}, DELTA_HOOK.toUpperCase().replace("0X", "0x")), null, DELTA_HOOK).skipped[0].reason, /^HOOK_NOT_ALLOWLISTED/);
+    assert.equal(build(v4Route({}, DELTA_HOOK), parseHookAllowlist(DELTA_HOOK), DELTA_HOOK).plans.length, 1);
     assert.equal(build(v4Route()).plans.length, 1, "a hookless route needs no allow-list");
     assert.equal(build(v4Route({}, ZERO_ADDRESS)).plans.length, 1);
 
     const swapData = (hooks) => E.encodeFunctionCall(E.VENUE_SIGNATURES.v4Swap, [[USDC, WETH, 500n, 10n, hooks], [true, -1_000_000_000n, E.V4_MIN_SQRT_PRICE_LIMIT], "0x"]);
     const rawRoute = (hooks) => ({ steps: [{ kind: "raw", target: PM, tokenIn: ZERO_ADDRESS, tokenOut: ZERO_ADDRESS, callData: swapData(hooks) }] });
-    assert.throws(() => assertRouteHooksAllowed(rawRoute(DELTA_HOOK)), /UNIV4_FLUID_HOOK_ALLOWLIST/);
-    assert.doesNotThrow(() => assertRouteHooksAllowed(rawRoute(ZERO_ADDRESS)));
-    assert.doesNotThrow(() => assertRouteHooksAllowed(rawRoute(DELTA_HOOK), new Set([DELTA_HOOK])));
-    assert.throws(() => parseHookAllowlist("0x1234"), /invalid hook address/);
-    assert.throws(() => parseHookAllowlist(ZERO_ADDRESS), /invalid hook address/);
+    const check = (hooks, hookAllowlist) => assertRouteV4Pools(rawRoute(hooks), { executor: EXECUTOR, hookAllowlist, gatePools: [gatePool(hooks)] });
+    assert.throws(() => check(DELTA_HOOK), /UNIV4_FLUID_HOOK_ALLOWLIST/);
+    assert.doesNotThrow(() => check(ZERO_ADDRESS));
+    assert.doesNotThrow(() => check(DELTA_HOOK, new Set([DELTA_HOOK])));
+    assert.throws(() => parseHookAllowlist("0x1234"), /invalid address/);
+    assert.throws(() => parseHookAllowlist(ZERO_ADDRESS), /invalid address/);
 
     const lender = A(0xb0);
     const fluidDex = A(0xf1);
@@ -118,7 +130,12 @@ describe("hook safety on the live path", () => {
       },
     };
     assert.throws(() => bindDiscoveredFlashPlan(args), /UNIV4_FLUID_HOOK_ALLOWLIST/);
-    assert.equal(bindDiscoveredFlashPlan({ ...args, hookAllowlist: new Set([DELTA_HOOK]) }).kind, "V3");
+    // discovery quotes hookless PoolKeys only: even an allow-listed hooked swap is not one of the candidate's legs
+    assert.throws(() => bindDiscoveredFlashPlan({ ...args, hookAllowlist: new Set([DELTA_HOOK]) }), { code: "ROUTE_POOL_MISMATCH" });
+    const hookless = { ...args.route, steps: [args.route.steps[0], { ...args.route.steps[1], hooks: ZERO_ADDRESS }] };
+    assert.throws(() => bindDiscoveredFlashPlan({ ...args, route: hookless }), { code: "ROUTE_POOL_MISMATCH" }, "a V4 swap the candidate has no leg for");
+    const withLeg = { ...args.candidate, legs: [{ venue: "fluid" }, { venue: "univ4", id: gatePool().id, fee: 500n, zeroForOne: false, sqrtPriceLimitX96: E.V4_MAX_SQRT_PRICE_LIMIT }] };
+    assert.equal(bindDiscoveredFlashPlan({ ...args, route: hookless, candidate: withLeg, amounts: [78n, 100n, 101n] }).kind, "V3");
   });
 
   it("a hydrated dynamic-fee pool is priced and gated with the live slot0 fee, never a lower feed fee", async () => {
@@ -156,7 +173,7 @@ describe("costs and floors at the signer seam", () => {
       const breaker = createSafetyBreaker({ statePath: cfg.breakerStatePath, haltPath: cfg.haltPath });
       const live = await openUniv4FluidLive({ env, cfg, armedConfig: S.resolveLiveArming(env, univ4FluidLiveSpec(env)).config, breaker, deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } } });
       try {
-        const out = await runScanOnce({ env: DISARMED, config: cfg, breaker, inputs: onlyUniv4((o) => ({ ...o, execution: route })), now: () => NOW, live });
+        const out = await runScanOnce({ env: DISARMED, config: cfg, breaker, inputs: onlyUniv4((o) => ({ ...onPool(o), execution: route })), now: () => NOW, live });
         return { exec: out.status.liveExecution, relayed: mock.state.relayLog.length };
       } finally {
         live.close();
@@ -165,37 +182,6 @@ describe("costs and floors at the signer seam", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
-
-  it("a route off chain 1 must declare its L1 data fee, and the fee comes off the probed profit", async () => {
-    assert.equal(routeL1DataFeeWei({ chainId: 1 }), 0n);
-    assert.equal(routeL1DataFeeWei({ chainId: 8453, l1DataFeeWei: "0" }), 0n, "an explicit 0 covers a chain with no L1 fee");
-    assert.throws(() => routeL1DataFeeWei({ chainId: 8453 }), /l1DataFeeWei/);
-    assert.throws(() => routeL1DataFeeWei({ chainId: 8453, l1DataFeeWei: "-1" }), /l1DataFeeWei/);
-
-    const undeclared = await armedCycle({ chainId: 8453, probedUsdc: 30_000_000n, route: v4Route({ chainId: 8453 }) });
-    assert.equal(undeclared.exec.broadcast, 0);
-    assert.match(undeclared.exec.planSkips[0].reason, /^L1_DATA_FEE_UNKNOWN/);
-    assert.equal(undeclared.relayed, 0);
-
-    // $3.00 probed -> 0.0009 ETH guaranteed; a 0.0008 ETH L1 data fee leaves $0.30, under gas plus the $1.50 floor
-    const eaten = await armedCycle({ chainId: 8453, probedUsdc: 3_000_000n, route: v4Route({ chainId: 8453, l1DataFeeWei: "800000000000000" }) });
-    assert.equal(eaten.exec.broadcast, 0);
-    assert.equal(eaten.exec.results[0].outcome, "UNPROFITABLE");
-    assert.equal(eaten.relayed, 0);
-
-    const paid = await armedCycle({ chainId: 8453, probedUsdc: 30_000_000n, route: v4Route({ chainId: 8453, l1DataFeeWei: "800000000000000" }) });
-    assert.equal(paid.exec.broadcast, 1, JSON.stringify(paid.exec));
-    assert.equal(paid.exec.results[0].probe.minProfitWei, "8200000000000000", "0.009 ETH guaranteed minus the 0.0008 ETH L1 data fee");
-
-    // the L1 data fee also counts against the per-transaction cost cap: 0.003 ETH cap, 0.000156 ETH of execution gas
-    const cap = { UNIV4_FLUID_MAX_TX_COST_ETH_8453: "0.003" };
-    const within = await armedCycle({ chainId: 8453, probedUsdc: 30_000_000n, env: cap, route: v4Route({ chainId: 8453, l1DataFeeWei: "100000000000000" }) });
-    assert.equal(within.exec.broadcast, 1, JSON.stringify(within.exec));
-    const capped = await armedCycle({ chainId: 8453, probedUsdc: 30_000_000n, env: cap, route: v4Route({ chainId: 8453, l1DataFeeWei: "2900000000000000" }) });
-    assert.equal(capped.exec.broadcast, 0);
-    assert.match(capped.exec.results[0].reason, /^TX_COST_ABOVE_CAP/);
-    assert.equal(capped.relayed, 0);
-  });
 
   it("the configured USD floor binds the probed on-chain profit, whatever minProfit the route carries", async () => {
     // route.minProfit is 1 raw unit; the probe returns $1.00, so the guaranteed $0.90 nets under the $1.50 floor

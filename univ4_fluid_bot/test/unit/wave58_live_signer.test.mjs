@@ -11,7 +11,7 @@ import path from "node:path";
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
 import { armedEnv as harnessArmedEnv, createMockEvm, tempDir, relayAuthAddress, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
-import { buildUniv4FluidLivePlans, univ4FluidLiveSpec } from "../../univ4_fluid_live_plans.mjs";
+import { buildUniv4FluidLivePlans, univ4FluidLiveSpec, v4PoolKey } from "../../univ4_fluid_live_plans.mjs";
 import { buildSampleOpportunities, loadRunnerConfig, main, openUniv4FluidLive, runScanOnce } from "../../univ4_fluid_runner.mjs";
 import { createSafetyBreaker } from "../../rpc_safety.mjs";
 
@@ -21,8 +21,12 @@ const EXECUTOR = A(0xe6e6);
 const PM = A(0x4444);
 const USDC = A(0x10);
 const WETH = A(0x20);
-// univ4Route() swaps through the hook A(0x80): the owner allow-lists it (an unlisted hook never reaches the signer)
-const armedEnv = (prefix, opts) => ({ ...harnessArmedEnv(prefix, opts), UNIV4_FLUID_HOOK_ALLOWLIST: A(0x80) });
+// univ4Route() swaps through the hook A(0x80): the owner allow-lists it on chain 1 (an unlisted hook never reaches the signer)
+const armedEnv = (prefix, opts) => ({ ...harnessArmedEnv(prefix, opts), UNIV4_FLUID_HOOK_ALLOWLIST_1: A(0x80) });
+// the two pools univ4Route() swaps: every V4 hop of a candidate names its pool, and the route must touch exactly those
+const HOOKED_POOL = { currency0: USDC, currency1: WETH, fee: 8_388_608, tickSpacing: 60, hooks: A(0x80) };
+const STATIC_POOL = { currency0: USDC, currency1: WETH, fee: 500, tickSpacing: 10, hooks: `0x${"0".repeat(40)}` };
+const gatePools = [HOOKED_POOL, STATIC_POOL].map((k) => v4PoolKey(k)).map(({ id, hooks, fee }) => ({ id, hook: hooks, fee }));
 
 const univ4Route = () => ({
   chainId: 1, path: "UNIV4_UNLOCK", poolManager: PM, profitToken: USDC, profitTokenDecimals: 6, profitTokenPriceUsd: "1", minProfit: "1000000",
@@ -43,7 +47,9 @@ const fluidRoute = () => ({
 const feedWithRoutes = () => {
   const feed = buildSampleOpportunities(NOW);
   feed.univ4Opportunities[0].execution = univ4Route();
+  feed.univ4Opportunities[0].hops = feed.univ4Opportunities[0].hops.map((h, i) => ({ ...h, poolKey: i === 0 ? HOOKED_POOL : STATIC_POOL }));
   feed.fluidDexSpreads[0].execution = fluidRoute();
+  feed.fluidDexSpreads[0].neighborVenue = "univ3"; // fluidRoute() sells on a V3 router: the candidate touches no V4 pool
   return feed;
 };
 const mockExecutor = ({ actual = 9_000_000n } = {}) => ({ to, data }) => {
@@ -93,14 +99,15 @@ describe("univ4_fluid_bot armed refusals", () => {
 describe("univ4 / fluid live plans", () => {
   it("binds route-carrying candidates to executeUniV4Unlock / executeFlashSteps; skips unsafe hooks, unrouted and OEV candidates", () => {
     const feedById = new Map([["u1", { execution: univ4Route() }], ["f1", { execution: fluidRoute() }], ["bad", { execution: { ...univ4Route(), path: "MORPHO_PRELIQ" } }]]);
-    const gateById = new Map([["u2", { hookSafetyPassed: false }]]);
+    const pass = (v4Pools = []) => ({ hookSafetyPassed: true, v4Pools });
+    const gateById = new Map([["u1", pass(gatePools)], ["f1", pass()], ["u2", { hookSafetyPassed: false }], ["nope", pass()], ["bad", pass(gatePools)]]);
     const { plans, skipped } = buildUniv4FluidLivePlans({
       candidates: [
         { opportunityId: "u1", rawNetProfitUsdMicros: 6_000_000n }, { opportunityId: "f1", rawNetProfitUsdMicros: 3_000_000n },
         { opportunityId: "u2" }, { opportunityId: "nope" }, { auctionId: "oev-1" }, { opportunityId: "bad" },
       ],
       feedById, gateById, routes: new Map(), executorByChain: new Map([[1, EXECUTOR]]), nativeUsdMicro: 3_000_000_000n,
-      hookAllowlist: new Set([A(0x80)]),
+      hookAllowlists: new Map([[1, new Set([A(0x80)])]]),
     });
     assert.deepEqual(plans.map((p) => [p.id, p.data.slice(0, 10)]), [["univ4_fluid:u1", E.V3_SELECTORS.executeUniV4Unlock], ["univ4_fluid:f1", E.V3_SELECTORS.executeFlashSteps]]);
     assert.deepEqual(skipped.map((s) => s.reason.split(":")[0]), ["HOOK_SAFETY_FAILED", "NO_EXECUTION_ROUTE", "ROUTE_INVALID"]);
@@ -164,20 +171,19 @@ describe("runScanOnce / main armed end to end", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
-  it("unset UNIV4_FLUID_NATIVE_USD refuses PROFIT_WEI_UNKNOWN, and negative net-after-gas live probe refuses before signing", async () => {
+  it("unset UNIV4_FLUID_NATIVE_USD refuses the armed start, and negative net-after-gas live probe refuses before signing", async () => {
     const dir = tempDir();
     try {
       const keyFile = writeKeyFile(dir);
-      // (a) unset UNIV4_FLUID_NATIVE_USD on non-native USDC profitToken -> PROFIT_WEI_UNKNOWN
+      // (a) unset UNIV4_FLUID_NATIVE_USD: the USD floors cannot be converted, so the live session never opens
       const mockA = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor({ actual: 60_000_000n }) });
       const envA = { ...armedEnv("UNIV4_FLUID", { keyFile, executor: EXECUTOR }), UNIV4_FLUID_STATE_DIR: path.join(dir, "sA") };
       const cfgA = loadRunnerConfig({ ...envA, UNIV4_FLUID_LIVE_ARMED: "0" });
       const brkA = createSafetyBreaker({ statePath: cfgA.breakerStatePath, haltPath: cfgA.haltPath });
-      const liveA = await openUniv4FluidLive({ env: envA, cfg: cfgA, armedConfig: S.resolveLiveArming(envA, univ4FluidLiveSpec(envA)).config, breaker: brkA, deps: { live: { fetchImpl: mockA.fetchImpl, lockDir: path.join(dir, "lA"), haltFiles: [] } } });
-      const outA = await runScanOnce({ env: { UNIV4_FLUID_LIVE_ARMED: "0" }, config: cfgA, breaker: brkA, inputs: feedWithRoutes(), now: () => NOW, live: liveA });
-      liveA.close();
-      assert.equal(outA.status.liveExecution.broadcast, 0);
-      assert.match(outA.status.liveExecution.results[0].reason, /^PROFIT_WEI_UNKNOWN/);
+      await assert.rejects(
+        openUniv4FluidLive({ env: envA, cfg: cfgA, armedConfig: S.resolveLiveArming(envA, univ4FluidLiveSpec(envA)).config, breaker: brkA, deps: { live: { fetchImpl: mockA.fetchImpl, lockDir: path.join(dir, "lA"), haltFiles: [] } } }),
+        { code: "USD_FLOOR_UNCONVERTIBLE" },
+      );
       assert.equal(mockA.state.relayLog.length, 0);
 
       // (b) live probe drops to $9 USDC ($8.10 minProfit = 0.0027 ETH < ~0.0038 ETH base gas) -> UNPROFITABLE
