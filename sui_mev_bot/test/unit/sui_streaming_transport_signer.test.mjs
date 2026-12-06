@@ -464,12 +464,31 @@ test('BENCHMARK: GraphQL fast-poll reduces 6-candidate scan to <= 2 RTT waves (~
   assert.equal(tick1.rttMetrics.balanceRtts, 0, 'balance bundled inside GraphQL snapshot -> 0 extra RTTs');
   assert.equal(tick1.rttMetrics.devInspectParallelWaves, 1, '6 candidates simulated in 1 parallel wave');
   assert.ok(tick1.rttMetrics.sequentialRounds <= 2, `expected <= 2 sequential RTT waves, got ${tick1.rttMetrics.sequentialRounds}`);
-  assert.ok(fx.peakInFlightSim >= 4, `expected parallel devInspect in-flight >= 4, got ${fx.peakInFlightSim}`);
-  // 2 parallel waves * 15ms = ~30ms (vs 13+ sequential RTTs * 15ms >= 195ms previously!)
-  // The RTT-wave counts above are the real check; wall clock is only a sanity bound. The Linux Fast Gate runs every bot suite
-  // on a shared 2-vCPU runner (242 ms seen there, W67), so CI gets a looser bound than a quiet machine.
-  const latencyBudgetMs = process.env.CI ? 1000 : 140;
-  assert.ok(tick1.rttMetrics.elapsedMs < latencyBudgetMs, `expected fast parallel latency < ${latencyBudgetMs}ms, got ${tick1.rttMetrics.elapsedMs.toFixed(1)}ms`);
+  // 2 parallel waves * 15ms = ~30ms (vs 13+ sequential RTTs * 15ms >= 195ms previously!). The scan is fast because its
+  // simulations overlap, and that is what is asserted: all 6 requests are in flight at once on the stubbed fetch. The
+  // wall clock is reported, never asserted: an absolute bound (140 ms) measured the machine, not the keeper, and failed
+  // whenever other bot suites ran beside this one (201.6 ms in the fleet soak, 242 ms on the 2-vCPU Fast Gate runner).
+  assert.equal(fx.peakInFlightSim, CANDIDATE_COUNT, `expected all ${CANDIDATE_COUNT} simulations in flight at once, got ${fx.peakInFlightSim}`);
+  t.diagnostic(`parallel scan: ${tick1.rttMetrics.elapsedMs.toFixed(1)} ms for ${CANDIDATE_COUNT} simulations at ${RTT_MS} ms RTT (informational, not asserted)`);
+
+  // Control in the same process: the same scan with concurrency 1 never overlaps two requests and needs 6 waves, so
+  // the peak above is the keeper's concurrency and not an artefact of the stub.
+  const serialFx = makeGraphqlFetchFixture({
+    seq: 900, timestampIso: new Date(NOW - 10).toISOString(), epoch: '600', referenceGasPrice: '750', balance: '5000000000', profitMist: 600n, rttDelayMs: RTT_MS,
+  });
+  const serialKeeper = createSuiKeeper({
+    config: loadSuiConfig({
+      SUI_MEV_OPERATOR: OPERATOR, SUI_MEV_TREASURY: TREASURY, SUI_MEV_STATE_DIR: tempDir(t), SUI_MEV_DEVINSPECT_CONCURRENCY: '1', SUI_MEV_BALANCE_CACHE_TTL_MS: '5000',
+    }),
+    rpc: createSuiStreamingTransport({ urls: ['https://sui-gql.test/graphql'], fetch: serialFx.fetch, now: () => NOW }),
+    candidates: async ({ checkpoint }) => makeCandidates(checkpoint.toString()),
+    now: () => NOW,
+  });
+  await serialKeeper.warmup();
+  const serialTick = await serialKeeper.tick();
+  assert.deepEqual([serialTick.reason, serialTick.profitable], ['SCAN_COMPLETE', CANDIDATE_COUNT]);
+  assert.deepEqual([serialFx.peakInFlightSim, serialTick.rttMetrics.devInspectParallelWaves], [1, CANDIDATE_COUNT], 'serial control: one request at a time');
+  t.diagnostic(`serial control: ${serialTick.rttMetrics.elapsedMs.toFixed(1)} ms (informational, not asserted)`);
 
   // Pushed gRPC checkpoint stream tick -> 0 checkpoint RTTs + 0 cached balance RTTs + 1 parallel sim wave = 1 RTT wave!
   transport.pushCheckpoint({

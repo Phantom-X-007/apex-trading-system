@@ -35,6 +35,8 @@ export const DEFAULT_SIMULATION_GAS_BUDGET_MIST = 50_000_000n;
 export const MAX_OBJECTS_PER_QUERY = 50;
 /** Balance-change rows read from an exact dry run; a longer (truncated) list fails closed. */
 export const MAX_BALANCE_CHANGES = 50;
+/** How long a GraphQL endpoint whose exact dry run failed stays demoted before it is re-probed in the background. */
+export const DRY_RUN_REPROBE_MS = 30_000;
 const TX_DIGEST_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
 const METHODS = [
@@ -748,6 +750,7 @@ export function normalizeCoinsPage(page, { coinType = SUI_COIN_TYPE } = {}) {
     const version = parseExactUint(row.version, 'coin version', 1n).toString();
     const digest = typeof row.digest === 'string' && row.digest.length > 0 ? row.digest : null;
     if (!digest) throw error('Invalid Sui coin digest');
+    if (typeof row.coinType === 'string' && !sameTypeTag(row.coinType, coinType)) throw error('Unexpected Sui coin type');
     const rawBalance = row.balance ?? row.coinBalance;
     const balance = rawBalance !== undefined && rawBalance !== null
       ? parseExactUint(rawBalance, 'coin balance', 0n).toString()
@@ -811,8 +814,12 @@ export function normalizeGraphqlEffects(raw) {
 export function normalizeJsonRpcEffects(raw, digestHint = null) {
   const effects = raw?.effects ?? raw;
   if (!effects || typeof effects !== 'object') throw error('Invalid Sui transaction effects');
-  const digest = [raw?.digest, effects.transactionDigest, digestHint].find((d) => typeof d === 'string' && TX_DIGEST_RE.test(d)) ?? null;
-  if (!digest) throw error('Invalid Sui transaction digest in effects');
+  // Every digest the reply names, and the caller's hint, must be the same valid digest: a reply that contradicts
+  // itself, or answers for another transaction, is refused.
+  const named = [raw?.digest, effects.transactionDigest, digestHint].filter((d) => d !== undefined && d !== null);
+  const digest = named[0];
+  if (!named.length || named.some((d) => typeof d !== 'string' || !TX_DIGEST_RE.test(d))) throw error('Invalid Sui transaction digest in effects');
+  if (named.some((d) => d !== digest)) throw error('Contradictory Sui transaction digest in effects');
   const statusRaw = typeof effects.status?.status === 'string' ? effects.status.status.toLowerCase() : null;
   if (statusRaw !== 'success' && statusRaw !== 'failure') throw error('Invalid Sui execution status');
   const ref = (row) => objectRefOrNull(row?.reference?.objectId, row?.reference?.version, row?.reference?.digest);
@@ -1166,7 +1173,11 @@ export function makeSuiGraphqlClient(url, {
   async function getTransactionEffects(digest) {
     await verify();
     const data = await gql(GQL_TX_EFFECTS_QUERY, { digest: validateTxDigest(digest) }, 'transactionEffects');
-    return data.transactionEffects ? normalizeGraphqlEffects(data.transactionEffects) : null;
+    if (!data.transactionEffects) return null;
+    const executed = normalizeGraphqlEffects(data.transactionEffects);
+    // A reply about another transaction is not the answer to this lookup (same rule as the JSON-RPC client).
+    if (executed.digest !== digest) throw error('GraphQL transactionEffects reply names another transaction digest');
+    return executed;
   }
 
   async function multiGetObjects(ids) {
@@ -1357,7 +1368,10 @@ export function makeSuiRpc(url, {
 
   return expose(verify, async (method, params) => {
     const chain = await verify();
-    return method === 'sui_getChainIdentifier' ? chain : send(method, params);
+    if (method === 'sui_getChainIdentifier') return chain;
+    const result = await send(method, params);
+    // Same row validation as the GraphQL client: a malformed coin ref never reaches the gas-coin pool.
+    return method === 'suix_getCoins' ? normalizeCoinsPage(result, { coinType: params[1] ?? SUI_COIN_TYPE }) : result;
   }, {
     transportKind: 'json-rpc',
     origin,
@@ -1476,6 +1490,8 @@ export function createSuiStreamingTransport({
 
   let startupPromise = null;
   let preferred = null;
+  // GraphQL endpoint -> when its exact dry run last failed (or was last re-probed). Asked after the healthy ones.
+  const dryRunDemoted = new Map();
   let latestPushed = null;
   let streamAbort = null;
   let streamTask = null;
@@ -1683,28 +1699,47 @@ export function createSuiStreamingTransport({
     });
   }
 
+  /** One endpoint's exact dry run; a successful one without its complete balance-change list is not an answer. */
+  async function askExactDryRun(ep, txBytesB64) {
+    const sim = await ep.simulateTransactionData(txBytesB64);
+    if (sim?.executed?.status === 'success' && !Array.isArray(sim.balanceChanges)) throw error('balance changes missing');
+    return sim;
+  }
+
   /**
    * Exact dry run of full TransactionData bytes (read-only: fails over across verified endpoints). A failover never
    * downgrades the evidence: an endpoint's successful dry run counts only with its complete balance-change list for
    * these bytes, and endpoints are asked in evidence order (GraphQL: command results and balance changes; JSON-RPC:
-   * balance changes only) on every call, so one GraphQL miss cannot pin later dry runs to JSON-RPC.
+   * balance changes only) on every call, so one GraphQL miss cannot pin later dry runs to JSON-RPC. Among GraphQL
+   * endpoints, one whose dry run failed is demoted behind those that answer, so a hanging endpoint costs its timeout
+   * once, not on every dry run. After `DRY_RUN_REPROBE_MS` a demoted endpoint is sent the same read in the background
+   * (the caller never waits for it) and takes its place back when it answers.
    */
   async function simulateTransactionData(txBytesB64) {
     const active = await ready();
+    const nowMs = parseSuiTimestampMs(now());
     const graphqlActive = active.filter((ep) => ep.transportKind === 'graphql');
+    const graphqlOrdered = [...(graphqlActive.includes(preferred) ? [preferred] : []), ...graphqlActive.filter((ep) => ep !== preferred)];
     const ordered = [
-      ...(graphqlActive.includes(preferred) ? [preferred] : []),
-      ...graphqlActive.filter((ep) => ep !== preferred),
+      ...graphqlOrdered.filter((ep) => !dryRunDemoted.has(ep)),
+      ...graphqlOrdered.filter((ep) => dryRunDemoted.has(ep)),
       ...active.filter((ep) => ep.transportKind !== 'graphql'),
     ];
     for (let i = 0; i < ordered.length; i += 1) {
+      const ep = ordered[i];
       try {
-        const sim = await ordered[i].simulateTransactionData(txBytesB64);
-        if (sim?.executed?.status === 'success' && !Array.isArray(sim.balanceChanges)) throw error('balance changes missing');
+        const sim = await askExactDryRun(ep, txBytesB64);
+        dryRunDemoted.delete(ep);
         if (i > 0) failovers += 1;
+        for (const [demoted, sinceMs] of dryRunDemoted) {
+          if (nowMs - sinceMs < DRY_RUN_REPROBE_MS) continue;
+          dryRunDemoted.set(demoted, nowMs);
+          askExactDryRun(demoted, txBytesB64).then(() => { dryRunDemoted.delete(demoted); }, () => {});
+        }
         return sim;
       } catch {
         // Verified endpoint failed or returned incomplete evidence; ask the next one
+        if (ep.transportKind === 'graphql') dryRunDemoted.set(ep, nowMs);
       }
     }
     throw error('Sui transport simulateTransactionData failed on all verified endpoints');

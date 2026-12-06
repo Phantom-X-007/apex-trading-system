@@ -672,11 +672,21 @@ export function makeRpc(url, { fetchImpl = globalThis.fetch, timeoutMs = 8000, r
   if (typeof fetchImpl !== "function") throw new SafetyError("RPC_NO_FETCH", "no fetch implementation");
   const redacted = redactUrl(url);
   let nextId = 1;
+  // The endpoint's own HTTP `Date` header, captured PER RESPONSE: the latest answer's header, or null when that answer
+  // carried none (an earlier header is never carried forward). The endpoint vouches for itself here, so head liveness
+  // uses it REFUSE-ONLY: it may raise the "now" anchor (exposing a head older than the endpoint's own clock), it can
+  // never admit a head (createHeadLiveness).
+  let serverTime = null;
+  const noteServerTime = (res) => {
+    const ms = Date.parse(String(res?.headers?.get?.("date") ?? ""));
+    serverTime = Number.isFinite(ms) && ms > 1_000_000_000_000 ? { timeS: BigInt(Math.floor(ms / 1_000)), monoMs: performance.now() } : null;
+  };
 
   async function post(body) {
     let last;
     for (let attempt = 0; attempt <= retries; attempt++) {
       try {
+        serverTime = null; // a failed attempt leaves no header behind
         const res = await fetchImpl(url, {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -688,6 +698,7 @@ export function makeRpc(url, { fetchImpl = globalThis.fetch, timeoutMs = 8000, r
             network: !res || res.status >= 500 || res.status === 429,
           });
         }
+        noteServerTime(res);
         const text = await res.text();
         try {
           return JSON.parse(text);
@@ -719,7 +730,7 @@ export function makeRpc(url, { fetchImpl = globalThis.fetch, timeoutMs = 8000, r
     return out.result;
   }
 
-  return { call, url: undefined, redacted };
+  return { call, url: undefined, redacted, serverTime: () => serverTime };
 }
 
 export function makeFailoverRpc(
@@ -778,6 +789,9 @@ export function makeFailoverRpc(
 
   return {
     call,
+    // every endpoint's eth_chainId is checked against expectChainId before its first answer is used (verifyChain)
+    verifiedChainId: expectChainId === undefined ? null : Number(expectChainId),
+    serverTime: () => (typeof clients[active].serverTime === "function" ? clients[active].serverTime() : null),
     endpoints: clients.map((c) => c.redacted),
     get activeEndpoint() {
       return clients[active].redacted;
@@ -842,6 +856,271 @@ export async function callMany(rpc, items, opts = {}) {
       return { ok: false, error: e.code || "DECODE_FAILED", value: null };
     }
   });
+}
+
+// Multicall3 exposes its own block: read with the data, the head and every value come from ONE block in ONE round trip.
+export const FN_MC_GET_BLOCK_NUMBER = defineFn("getBlockNumber()", [], ["uint256"]);
+export const FN_MC_GET_BLOCK_TIMESTAMP = defineFn("getCurrentBlockTimestamp()", [], ["uint256"]);
+/**
+ * ALLOWLIST of chains where the single-call fast path may read the head inside Multicall3. A chain is listed only when
+ * the EVM `block.number` / `block.timestamp` seen by a contract are verified to be that chain's own block height and
+ * time. Multicall3 `getBlockNumber()` returns `block.number` and `getCurrentBlockTimestamp()` returns `block.timestamp`
+ * (mds1/multicall3 src/Multicall3.sol). Every other chain, an unknown or missing chain id included, takes the two-step
+ * pinned path (eth_getBlockByNumber, then the reads pinned to that block), which needs no such assumption.
+ *   1        Ethereum mainnet: the reference EVM; NUMBER / TIMESTAMP are the block's own header fields.
+ *   10, 130, 480, 34443, 57073, 7777777
+ *            OP Mainnet, Unichain, World Chain, Mode, Ink, Zora: listed as OP Stack mainnet L2s in
+ *            ethereum-optimism/superchain-registry chainList.json. OP Stack: docs.optimism.io/stack/differences lists
+ *            COINBASE, PREVRANDAO, ORIGIN and CALLER as the only opcodes that differ from Ethereum, and the derivation
+ *            spec (ethereum-optimism/specs protocol/derivation.md) sets block.timestamp = prev_l2_timestamp + l2_block_time.
+ * Deliberately NOT listed (read on 2026-12-06):
+ *   Arbitrum One / Nova / Sepolia and every Orbit chain (ApeChain 33139, Xai 660279, ...): `block.number` is "the block
+ *     of the first non-Arbitrum ancestor chain" (docs.arbitrum.io, "Block gas limit, numbers and time").
+ *   Base, zkSync Era, Linea, Scroll, Blast, Mantle, HyperEVM, Avalanche and anything else: not verified here.
+ */
+export const MULTICALL_HEAD_FAST_PATH_CHAIN_IDS = Object.freeze(new Set([1, 10, 130, 480, 34443, 57073, 7777777]));
+const NO_MULTICALL_HEAD = new WeakSet(); // rpc clients whose Multicall3 did not answer the head calls
+
+/**
+ * `items` plus the head they were read at: { head: { number, timestampS, baseFeePerGas }, replies }. Fast path (only on
+ * MULTICALL_HEAD_FAST_PATH_CHAIN_IDS): one aggregate3 at "latest" carrying getBlockNumber() + getCurrentBlockTimestamp()
+ * in front of the items (one round trip, one block). Two-step path (the same atomic snapshot): eth_getBlockByNumber,
+ * then the items pinned to that block.
+ */
+export async function callManyWithHead(rpc, items, { chainId = null, chunkSize = 150 } = {}) {
+  if (MULTICALL_HEAD_FAST_PATH_CHAIN_IDS.has(chainId) && items.length + 2 <= chunkSize && !NO_MULTICALL_HEAD.has(rpc)) {
+    const headItems = [FN_MC_GET_BLOCK_NUMBER, FN_MC_GET_BLOCK_TIMESTAMP].map((fn) => ({ target: MULTICALL3_ADDRESS, fn }));
+    const [num, ts, ...replies] = await callMany(rpc, [...headItems, ...items], { chunkSize });
+    if (num.ok && ts.ok && num.value[0] > 0n && ts.value[0] > 0n) {
+      return { head: { number: num.value[0], timestampS: ts.value[0], baseFeePerGas: null }, replies };
+    }
+    NO_MULTICALL_HEAD.add(rpc);
+  }
+  const head = await getHead(rpc);
+  return { head, replies: await callMany(rpc, items, { blockTag: toQuantity(head.number) }) };
+}
+
+// ---- Verified scan chain -----------------------------------------------------------------------------------------
+/** Chain names the scanners and routes use; any other name is UNKNOWN and fails closed. */
+export const CHAIN_IDS_BY_NAME = Object.freeze({
+  ethereum: 1, mainnet: 1, sepolia: 11155111, hyperevm: 999,
+  arbitrum: 42161, "arbitrum-one": 42161, base: 8453, optimism: 10, unichain: 130, linea: 59144, scroll: 534352,
+  blast: 81457, mantle: 5000, zksync: 324, mode: 34443, zora: 7777777, ink: 57073, "world-chain": 480,
+});
+const CHAIN_NAME_BY_ID = new Map(Object.entries(CHAIN_IDS_BY_NAME).filter(([n]) => n !== "mainnet" && n !== "arbitrum-one").map(([n, id]) => [id, n]));
+/** Canonical name of a chain id (`chain-<id>` when the id has no name here). */
+export const chainNameForId = (chainId) => CHAIN_NAME_BY_ID.get(chainId) ?? `chain-${chainId}`;
+
+/**
+ * A scanner's display name for its chain. The chain itself is `chainId` (verified against the RPC); a configured name
+ * that belongs to a DIFFERENT known chain is refused, and an unset name is derived from the id.
+ */
+export function scannerChainName(key, raw, chainId) {
+  const name = String(raw ?? "").trim().toLowerCase();
+  if (!name) return chainNameForId(chainId);
+  if (Object.hasOwn(CHAIN_IDS_BY_NAME, name) && CHAIN_IDS_BY_NAME[name] !== chainId) {
+    throw new SafetyError("BAD_CONFIG", `${key}=${name.slice(0, 24)} names chain ${CHAIN_IDS_BY_NAME[name]} but the scanner chain id is ${chainId}`);
+  }
+  return name;
+}
+
+const PROBED_CHAIN_ID = new WeakMap(); // rpc client -> Promise<number> from its own eth_chainId answer
+
+/**
+ * The chain this RPC client was VERIFIED to be, as a number. A failover client built with `expectChainId` checks every
+ * endpoint's eth_chainId before it uses that endpoint's first answer and exposes the pinned id as `verifiedChainId`;
+ * any other client is asked eth_chainId once. A plan's chain is this value: never a label on a row, a route or a config
+ * name. Throws RPC_WRONG_CHAIN when it differs from `expectChainId`.
+ */
+export async function verifiedChainIdOf(rpc, expectChainId) {
+  if (!Number.isSafeInteger(expectChainId) || expectChainId <= 0) throw new SafetyError("BAD_CONFIG", "scanner chainId must be a positive integer");
+  let got = rpc?.verifiedChainId;
+  if (!Number.isSafeInteger(got)) {
+    let probe = PROBED_CHAIN_ID.get(rpc);
+    if (!probe) {
+      probe = Promise.resolve().then(() => rpc.call("eth_chainId", [])).then((q) => Number(quantityToBig(q, "chainId")));
+      PROBED_CHAIN_ID.set(rpc, probe);
+      probe.catch(() => PROBED_CHAIN_ID.delete(rpc));
+    }
+    got = await probe;
+  }
+  if (got !== expectChainId) throw new SafetyError("RPC_WRONG_CHAIN", `RPC answers chain ${got}, scanner is configured for ${expectChainId}`);
+  return got;
+}
+
+/**
+ * A row's own chain claim against the verified scan chain. A row may omit `chain` / `chainId`; when it states one, a
+ * malformed id, an unknown name, or a chain other than the verified one refuses that row. Returns a skip code or null.
+ */
+export function rowChainSkip(row, verifiedChainId) {
+  if (row?.chainId !== undefined && row.chainId !== null && row.chainId !== verifiedChainId) return "ROW_CHAIN_MISMATCH";
+  if (row?.chain === undefined || row.chain === null) return null;
+  const name = typeof row.chain === "string" ? row.chain.trim().toLowerCase() : "";
+  if (!Object.hasOwn(CHAIN_IDS_BY_NAME, name)) return "ROW_CHAIN_UNKNOWN";
+  return CHAIN_IDS_BY_NAME[name] === verifiedChainId ? null : "ROW_CHAIN_MISMATCH";
+}
+
+/** Opportunity ids must be unique within one scan (decisions, routes and rate history are per opportunity). */
+export function assertUniqueOpportunityIds(ids, label) {
+  const seen = new Set();
+  for (const id of ids) {
+    const k = String(id).toLowerCase();
+    if (seen.has(k)) throw new SafetyError("INPUT_FILE_INVALID", `${label}: duplicate opportunityId ${redactUrl(String(id)).slice(0, 48)}`);
+    seen.add(k);
+  }
+}
+
+// ---- Head liveness -----------------------------------------------------------------------------------------------
+export const HEAD_MAX_AHEAD_MS = 15_000n;
+
+/**
+ * PC-clock window on a head, REFUSE-ONLY: it can add a refusal, it is never what admits a plan (createHeadLiveness
+ * decides that). A head older than maxAgeMs by the PC clock, or more than HEAD_MAX_AHEAD_MS in front of it, means the
+ * RPC or the PC clock is wrong, and either way the read is refused. Throws SafetyError STALE_HEAD /
+ * HEAD_AHEAD_OF_CLOCK / INVALID_HEAD.
+ */
+export function assertHeadLive(head, nowMs, maxAgeMs) {
+  const headMs = typeof head?.timestampS === "bigint" && head.timestampS > 0n ? head.timestampS * 1_000n : null;
+  if (headMs === null || !Number.isFinite(Number(nowMs)) || Number(nowMs) <= 0) {
+    throw new SafetyError("INVALID_HEAD", "head timestamp or local clock is not usable");
+  }
+  const now = BigInt(Math.floor(Number(nowMs)));
+  if (headMs > now + HEAD_MAX_AHEAD_MS) {
+    throw new SafetyError("HEAD_AHEAD_OF_CLOCK", `block ${head.number} is ${headMs - now} ms ahead of the local clock`);
+  }
+  if (now - headMs > BigInt(maxAgeMs)) {
+    throw new SafetyError("STALE_HEAD", `block ${head.number} is ${now - headMs} ms old (max ${maxAgeMs}); RPC lagging or sequencer down`);
+  }
+  return head;
+}
+
+/**
+ * Head liveness for one RPC client. Design (round 3): nothing the RPC under test says about itself, and nothing this
+ * PC's clock says, can PROVE a head is current; they can only show it is not. So the signals are split in two:
+ *
+ * REFUSE-ONLY (each may veto a head; none can admit one):
+ *   1. HEAD_REGRESSED: a NEWER block number never carries an OLDER block time than the newest block seen on this
+ *      client (a different fork or chain). An older block than the newest seen is not an error (scanners share a
+ *      client, load-balanced endpoints answer a block apart); line 2 bounds how old it may be.
+ *   2. Monotonic age floor (no wall clock): the largest `eventTimeMs - monotonicMs` over the blocks first seen on this
+ *      client in the last HEAD_ANCHOR_WINDOW_MS (10 min; the newest block seen is always kept), over every witness
+ *      handed in with THIS read, and over `refuseOnly` times (the RPC's own HTTP Date header of the answer that carried
+ *      the read). Each such event had already happened when we learned of it, so true-now is at least that anchor plus
+ *      the monotonic clock, and a head is AT LEAST `anchor + monotonicNow - blockTime` old. Above maxAgeMs ->
+ *      STALE_HEAD. Catches a frozen head (for as long as it stays frozen), a failover to a lagging endpoint, and a head
+ *      older than a publisher's or the endpoint's own clock, whatever the PC clock says. Times handed in are never
+ *      remembered, so one bad value cannot poison later reads.
+ *   3. PC-clock window (assertHeadLive): block time more than maxAgeMs behind or HEAD_MAX_AHEAD_MS ahead of the PC
+ *      clock -> STALE_HEAD / HEAD_AHEAD_OF_CLOCK.
+ *
+ * POSITIVE PROOF, required to admit (else HEAD_LIVENESS_UNPROVEN): at least one `witnesses` entry, a time from a
+ * publisher INDEPENDENT of the RPC (a live Pyth Hermes publish_time), with the head within maxAgeMs of the publisher's
+ * time plus how long we have held it. The stream that supplies witnesses (createLiveRefPriceStreamAdapter
+ * .trustedTimes) hands over only frames that were received within maxRefAgeMs, are strictly newer than every
+ * publish_time of the snapshot replayed on connect, and pass the same PC-clock checks as the prices it serves; this
+ * function additionally ignores a witness held longer than maxAgeMs. A newer block arriving (HEAD_ADVANCED) and the
+ * RPC Date header admit nothing. The accepted cost: with no Hermes stream the bot plans nothing.
+ *
+ * Bound: an admitted head is at most maxAgeMs older than the publisher's clock at its last frame; against true time
+ * that is maxAgeMs plus the publisher-to-us delivery latency (sub-second to ~2 s for live Hermes), and line 3 caps it
+ * at maxAgeMs minus the PC skew.
+ */
+export const HEAD_ANCHOR_WINDOW_MS = 600_000n;
+
+/** A `{ timeS, heldMs }` time handed in with one read, or null when it is not usable. */
+function heldTime(t) {
+  if (typeof t?.timeS !== "bigint" || typeof t?.heldMs !== "bigint" || t.timeS <= 0n || t.heldMs < 0n) return null;
+  return { timeMs: t.timeS * 1_000n, heldMs: t.heldMs };
+}
+
+export function createHeadLiveness({ monoMs = () => performance.now() } = {}) {
+  // Sliding-window maximum of (block time - monotonic time) over blocks first seen: a deque with strictly decreasing
+  // offsets, front = the maximum inside the window. The newest block's entry is the back and is never dropped.
+  const seen = [];
+  let last = null; // { number, timestampS }
+  const monoNow = () => BigInt(Math.floor(monoMs()));
+  return {
+    /**
+     * `witnesses`: independent publisher times [{ timeS: BigInt seconds, heldMs: BigInt ms since we received it }]
+     * (may admit, and raise the anchor). `refuseOnly`: the same shape (the RPC Date header); raises the anchor only.
+     */
+    admit(head, { pcNowMs, maxAgeMs, witnesses = [], refuseOnly = [] }) {
+      const maxAge = BigInt(maxAgeMs);
+      if (typeof head?.number !== "bigint" || typeof head?.timestampS !== "bigint" || head.timestampS <= 0n) {
+        throw new SafetyError("INVALID_HEAD", "head number or timestamp is not usable");
+      }
+      const m = monoNow();
+      const headMs = head.timestampS * 1_000n;
+      if (last && head.number > last.number && head.timestampS < last.timestampS) {
+        throw new SafetyError("HEAD_REGRESSED", `block ${head.number} is dated before block ${last.number} already seen on this client`);
+      }
+      const headOffset = headMs - m;
+      if (!last || head.number > last.number) {
+        last = { number: head.number, timestampS: head.timestampS };
+        while (seen.length > 0 && seen[seen.length - 1].offset <= headOffset) seen.pop();
+        seen.push({ m, offset: headOffset });
+      }
+      // evict AFTER the push: an expired sole entry is dropped on the read that brings its successor, not one read later
+      while (seen.length > 1 && m - seen[0].m > HEAD_ANCHOR_WINDOW_MS) seen.shift();
+      const anchorMs = seen[0].offset;
+      let anchorNow = anchorMs;
+      let witnessed = false;
+      const raise = (t) => {
+        const offset = t.timeMs - (m - t.heldMs);
+        if (offset > anchorNow) anchorNow = offset;
+      };
+      for (const raw of Array.isArray(refuseOnly) ? refuseOnly : []) {
+        const t = heldTime(raw);
+        if (t) raise(t);
+      }
+      for (const raw of Array.isArray(witnesses) ? witnesses : []) {
+        const t = heldTime(raw);
+        if (!t || t.heldMs > maxAge) continue;
+        raise(t);
+        const gap = headMs - (t.timeMs + t.heldMs);
+        if (gap <= maxAge && -gap <= maxAge) witnessed = true;
+      }
+      const ageFloorMs = anchorNow - headOffset;
+      if (ageFloorMs > maxAge) {
+        const by = anchorNow > anchorMs ? "against a publisher or endpoint time in hand" : "by the monotonic clock";
+        throw new SafetyError("STALE_HEAD", `block ${head.number} is at least ${ageFloorMs} ms old ${by} (max ${maxAge}); RPC lagging or sequencer down`);
+      }
+      assertHeadLive(head, pcNowMs, maxAge);
+      if (!witnessed) {
+        throw new SafetyError("HEAD_LIVENESS_UNPROVEN", `block ${head.number}: no fresh publish time from an independent publisher (Pyth Hermes) within ${maxAge} ms of it; the RPC and the PC clock cannot prove a head current`);
+      }
+      return { ageFloorMs, evidence: "INDEPENDENT_WITNESS" };
+    },
+  };
+}
+
+const HEAD_LIVENESS_BY_RPC = new WeakMap();
+/** The liveness tracker of an RPC client (one per client object, for the life of the process). */
+export function headLivenessFor(rpc) {
+  let t = HEAD_LIVENESS_BY_RPC.get(rpc);
+  if (!t) HEAD_LIVENESS_BY_RPC.set(rpc, (t = createHeadLiveness()));
+  return t;
+}
+
+/**
+ * One scanner read: the VERIFIED chain, the head, the replies read at that head, and the head-liveness verdict (throws
+ * when the chain is wrong or the head is not admitted). `trustedTimes` are the independent-publisher witnesses (a
+ * Hermes stream's trustedTimes()); the endpoint's own Date header of the answer is added REFUSE-ONLY. `read` overrides
+ * how head + replies are fetched (chunked scans).
+ */
+export async function readAtLiveHead(rpc, items, { chainId, nowMs, maxHeadAgeMs, trustedTimes = [], headLiveness = null, read = null }) {
+  const [verified, { head, replies }] = await Promise.all([
+    verifiedChainIdOf(rpc, chainId),
+    read ? read() : callManyWithHead(rpc, items, { chainId }),
+  ]);
+  const refuseOnly = [];
+  const st = typeof rpc?.serverTime === "function" ? rpc.serverTime() : null;
+  if (st && typeof st.timeS === "bigint" && Number.isFinite(st.monoMs)) {
+    refuseOnly.push({ timeS: st.timeS, heldMs: BigInt(Math.max(0, Math.floor(performance.now() - st.monoMs))) });
+  }
+  const witnesses = Array.isArray(trustedTimes) ? trustedTimes : [];
+  const liveness = (headLiveness ?? headLivenessFor(rpc)).admit(head, { pcNowMs: nowMs, maxAgeMs: maxHeadAgeMs, witnesses, refuseOnly });
+  return { chainId: verified, head, replies, liveness };
 }
 
 /** Read-only HTTP JSON fetch for public reference feeds (e.g. Hyperliquid allMids). Never leaks URLs. */
