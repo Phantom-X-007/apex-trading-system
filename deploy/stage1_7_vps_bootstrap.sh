@@ -11,14 +11,18 @@
 # SHA-256-pinned Node.js and pm2 and creates the non-root user):
 #   1. As root, over a TAILNET SSH session (or the provider console with --console):
 #        sudo --preserve-env=SSH_CONNECTION bash deploy/stage1_7_vps_bootstrap.sh --role tokyo
-#      Low-latency sysctl profile, chrony NTS clock sync, the non-root `apex` user, root-owned chmod 700 /etc/apex with one
-#      chmod 600 secret env stub per stage, a clock-gate drop-in for the trading fleet unit, then (tailnet / console only)
-#      the sshd drop-in and ufw. It refuses to touch sshd/ufw from a session it cannot place on the tailnet or console.
+#      Low-latency sysctl profile, chrony NTS clock sync, the non-root `apex` checkout user, dedicated nologin Unix
+#      service users per stage (`apex-mev`, `apex-mainnet`, `apex-carry`, `apex-cex`, `apex-deribit`, `apex-defi`,
+#      `apex-mt5`, `apex-pred`, `apex-telegram` matching the role), root-owned chmod 711 /etc/apex with one chmod 600
+#      secret env stub owned by that stage's own user (so no stage user can list /etc/apex or read another stage's
+#      secrets), a clock-gate drop-in (supporting per-bot tolerance) for the trading fleet unit, then (tailnet / console
+#      only) the sshd drop-in and ufw. Neither `apex` nor any `apex-*` stage user is ever added to the `docker` group
+#      (docker-group membership is root-equivalent; a separate admin user owns `docker compose`).
 #   2. As `apex`, from its own checkout:
 #        bash deploy/stage1_7_vps_bootstrap.sh --role tokyo
-#      Verifies Docker + the Compose plugin, the pinned Node 22, Python 3.13, the Rust cargo toolchain; creates the
-#      Python 3.13 .venv; builds rust/apex-napi and rust/apex-core with `cargo build --release --locked`; runs the
-#      clock gate and the read-only preflight.
+#      Refuses if `apex` is in the `docker` group or can write `/var/run/docker.sock`; verifies the Docker + Compose CLIs,
+#      the pinned Node 22, Python 3.13, the Rust cargo toolchain; creates the Python 3.13 .venv; builds rust/apex-napi
+#      and rust/apex-core with `cargo build --release --locked`; runs the clock gate and the read-only preflight.
 #   Either run with --dry-run prints every action and changes nothing (any user, any OS).
 #
 # It never arms anything: APEX_FLEET_LIVE_ARMED=0 and APEX_UNIVERSAL_FLEET_MASTER_ARMED=0 are forced in its own environment,
@@ -52,7 +56,10 @@ CLOCK_DRIFT_TIMER="/etc/systemd/system/apex-clock-drift.timer"
 REQUIRED_PYTHON="python3.13"
 REQUIRED_NODE_MAJOR="22"
 
-# Per-stage secret env stubs: one root-owned chmod 600 file per stage, so no service ever reads another stage's keys.
+# Per-stage secret env stubs (R-013 / CEIL-3): /etc/apex is root-owned mode 711 (traverse-only for non-root, never
+# listable), and each stage's chmod 600 env file is owned by its own dedicated nologin Unix user (apex-mev, apex-mainnet,
+# ...), preventing cross-stage file reads and cross-stage /proc/<pid>/environ reads once each stage runs under its UID
+# (bots sharing one UID inside a stage still require per-bot UIDs / DynamicUser= + LoadCredential= for intra-stage isolation).
 readonly STAGE_ENV_FILES_TOKYO=(
   "$APEX_ETC/mev-fleet.env"
   "$APEX_ETC/mainnet.env"
@@ -198,31 +205,102 @@ pinned_node_version() {
 # ------------------------------------------------------------------------------------------------ clock gate (chrony)
 # Prints the absolute offset in seconds from `chronyc tracking` and succeeds only when it is below MAX_CLOCK_OFFSET_S and the
 # leap status is Normal; at or above CLOCK_ALARM_OFFSET_S it still succeeds but raises an alarm. Used by the bootstrap and
-# installed verbatim as /usr/local/sbin/apex-clock-gate. `--watch` (the 5-minute drift timer) never waits for sync, always
-# writes the status file and exits 0 unless the offset is at or above the gate; it never stops or starts a service.
+# installed verbatim as /usr/local/sbin/apex-clock-gate. Supports per-bot tolerances (--bot <id>: 5 ms default for
+# latency-critical MEV/Jito/Sui/Atom/V3 bots, 50 ms for non-latency keepers such as oracle_rebase / depeg) and explicit
+# tolerance overrides (--tolerance-ms <ms>, --max-offset-ms <ms>, --max-offset-s <s>, or positional <seconds|Nms>), while
+# NEVER gating the Telegram kill switch or any HALT / FLATTEN path. `--watch` (the 5-minute drift timer) never waits for
+# sync, always writes the status file and exits 0 unless the offset is at or above the gate; it never stops a service.
 CLOCK_GATE_SCRIPT='#!/usr/bin/env bash
 # APEX clock gate (written by deploy/stage1_7_vps_bootstrap.sh). Exit 0 only when chrony is synchronised with
-# |System time offset| < 50 ms and leap status Normal; 5 ms or more is an alarm (journal at err priority + status file)
-# that keeps nothing down. ExecStartPre of trading units; never used for HALT / FLATTEN paths.
+# |System time offset| < max and leap status Normal. Host-wide unit default is 50 ms (alarm at 5 ms).
+# Per-bot mode (--bot <id>) defaults to 5 ms for latency-critical MEV/Jito/Sui/Atom/V3 bots and 50 ms for non-latency
+# keepers (oracle_rebase, depeg, keepers_evm, evm_hidden_edges, univ4_fluid); an explicit tolerance argument
+# (--tolerance-ms <ms>, --max-offset-ms <ms>, --tolerance-s <s>, --max-offset-s <s>, or positional <seconds|Nms>) overrides.
+# ExecStartPre of trading units only; NEVER used for the Telegram kill switch or any HALT / FLATTEN path.
 # --watch: the runtime drift check of apex-clock-drift.timer (no waitsync; alarms only; stops nothing).
 set -euo pipefail
 max="${APEX_CLOCK_MAX_OFFSET_S:-0.050}"
 alarm="${APEX_CLOCK_ALARM_OFFSET_S:-0.005}"
 status="${APEX_CLOCK_DRIFT_STATUS:-/var/lib/apex/clock_drift.json}"
 mode="gate"
-[ "${1:-}" = "--watch" ] && mode="watch"
+bot=""
+explicit_max=""
 say_err() {
   echo "apex-clock-gate: $1" >&2
   command -v logger >/dev/null 2>&1 && logger -p user.err -t apex-clock-gate -- "$1" || true
 }
+parse_ms_to_s() {
+  awk -v ms="$1" "BEGIN { if (ms !~ /^[0-9]+(\.[0-9]+)?$/ || ms + 0 <= 0) exit 1; out = sprintf(\"%.6f\", ms / 1000.0); sub(/0{1,3}$/, \"\", out); printf \"%s\", out }"
+}
+parse_s() {
+  awk -v s="$1" "BEGIN { if (s !~ /^[0-9]+(\.[0-9]+)?$/ || s + 0 <= 0) exit 1; printf \"%s\", s }"
+}
+bot_default_offset_s() {
+  case "$1" in
+    oracle_rebase|oracle_rebase_bot|depeg|stablecoin_depeg|stablecoin_depeg_bot|keepers_evm|evm_hidden_edges|evm_hidden_edges_bot|univ4_fluid|univ4_fluid_bot)
+      printf "%s" "0.050" ;;
+    *)
+      printf "%s" "0.005" ;;
+  esac
+}
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --watch)
+      mode="watch"; shift ;;
+    --bot)
+      [ $# -ge 2 ] && [ -n "$2" ] || { say_err "--bot requires a bot id"; exit 2; }
+      bot="$2"; shift 2 ;;
+    --bot=*)
+      bot="${1#--bot=}"; [ -n "$bot" ] || { say_err "--bot requires a bot id"; exit 2; }; shift ;;
+    --tolerance-ms|--max-offset-ms)
+      [ $# -ge 2 ] || { say_err "$1 requires milliseconds"; exit 2; }
+      explicit_max="$(parse_ms_to_s "$2")" || { say_err "invalid milliseconds: $2"; exit 2; }
+      shift 2 ;;
+    --tolerance-ms=*|--max-offset-ms=*)
+      val="${1#*=}"
+      explicit_max="$(parse_ms_to_s "$val")" || { say_err "invalid milliseconds: $val"; exit 2; }
+      shift ;;
+    --tolerance-s|--max-offset-s)
+      [ $# -ge 2 ] || { say_err "$1 requires seconds"; exit 2; }
+      explicit_max="$(parse_s "$2")" || { say_err "invalid seconds: $2"; exit 2; }
+      shift 2 ;;
+    --tolerance-s=*|--max-offset-s=*)
+      val="${1#*=}"
+      explicit_max="$(parse_s "$val")" || { say_err "invalid seconds: $val"; exit 2; }
+      shift ;;
+    -*)
+      say_err "unknown option: $1"
+      exit 2 ;;
+    *ms)
+      val="${1%ms}"
+      explicit_max="$(parse_ms_to_s "$val")" || { say_err "invalid tolerance: $1"; exit 2; }
+      shift ;;
+    *s)
+      val="${1%s}"
+      explicit_max="$(parse_s "$val")" || { say_err "invalid tolerance: $1"; exit 2; }
+      shift ;;
+    [0-9]*)
+      explicit_max="$(parse_s "$1")" || { say_err "invalid tolerance: $1"; exit 2; }
+      shift ;;
+    *)
+      say_err "unknown argument: $1"
+      exit 2 ;;
+  esac
+done
+if [ -n "$explicit_max" ]; then
+  max="$explicit_max"
+elif [ -n "$bot" ] && [ -z "${APEX_CLOCK_MAX_OFFSET_S:-}" ]; then
+  max="$(bot_default_offset_s "$bot")"
+fi
 record() {
   # $1 state (ok | alarm | blocked | unsynced), $2 offset or empty. Whole-or-nothing; a failure here never changes the verdict.
-  local dir tmp
+  local dir tmp bot_field=""
   dir="$(dirname "$status")"
   mkdir -p "$dir" 2>/dev/null || return 0
   tmp="$(mktemp "$dir/.clock_drift.XXXXXX" 2>/dev/null)" || return 0
-  printf "{\"schema\":\"apex.clock_drift.v1\",\"at_utc\":\"%s\",\"mode\":\"%s\",\"state\":\"%s\",\"offset_s\":\"%s\",\"alarm_s\":\"%s\",\"gate_s\":\"%s\"}\n" \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$mode" "$1" "$2" "$alarm" "$max" >"$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$status" || rm -f "$tmp"
+  [ -n "$bot" ] && bot_field="$(printf ",\"bot\":\"%s\"" "$bot")"
+  printf "{\"schema\":\"apex.clock_drift.v1\",\"at_utc\":\"%s\",\"mode\":\"%s\",\"state\":\"%s\",\"offset_s\":\"%s\",\"alarm_s\":\"%s\",\"gate_s\":\"%s\"%s}\n" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$mode" "$1" "$2" "$alarm" "$max" "$bot_field" >"$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$status" || rm -f "$tmp"
 }
 command -v chronyc >/dev/null 2>&1 || { say_err "chronyc missing"; record unsynced ""; exit 1; }
 [ "$mode" = gate ] && { chronyc -n waitsync 30 "$max" 0 1 >/dev/null 2>&1 || true; }
@@ -325,9 +403,62 @@ PermitRootLogin no
 PubkeyAuthentication yes
 X11Forwarding no'
 
+stage_service_user() {
+  # Dedicated nologin Unix user per stage secret file (R-013 / CEIL-3).
+  case "$(basename "$1")" in
+    mev-fleet.env)  printf '%s' "apex-mev" ;;
+    mainnet.env)    printf '%s' "apex-mainnet" ;;
+    carry.env)      printf '%s' "apex-carry" ;;
+    cex.env)        printf '%s' "apex-cex" ;;
+    mt5.env)        printf '%s' "apex-mt5" ;;
+    deribit.env)    printf '%s' "apex-deribit" ;;
+    prediction.env) printf '%s' "apex-pred" ;;
+    defi.env)       printf '%s' "apex-defi" ;;
+    telegram.env)   printf '%s' "apex-telegram" ;;
+    *)              die "unknown stage env file $1" ;;
+  esac
+}
+
+user_in_docker_group() {
+  local u="$1" g members docker_gid primary_gid
+  if id -u "$u" >/dev/null 2>&1; then
+    for g in $(id -nG "$u" 2>/dev/null || true); do
+      [ "$g" = "docker" ] && return 0
+    done
+  fi
+  if command -v getent >/dev/null 2>&1; then
+    docker_gid="$(getent group docker 2>/dev/null | cut -d: -f3 || true)"
+    members="$(getent group docker 2>/dev/null | cut -d: -f4 || true)"
+    case ",${members}," in
+      *,"${u}",*) return 0 ;;
+    esac
+    if [ -n "$docker_gid" ]; then
+      primary_gid="$(getent passwd "$u" 2>/dev/null | cut -d: -f4 || true)"
+      [ "$primary_gid" = "$docker_gid" ] && return 0
+    fi
+  fi
+  return 1
+}
+
+refuse_docker_group_member() {
+  # Docker-group membership is root-equivalent via /var/run/docker.sock (CEIL-3): no trading/stage user nor `apex` may hold it.
+  local u="$1"
+  if [ "$DRY_RUN" = 1 ]; then
+    if user_in_docker_group "$u"; then
+      note "user '$u' is in the 'docker' group here (dry-run continues; a real run refuses — R-013/CEIL-3)"
+    else
+      echo "DRY-RUN: verify user '$u' is NOT in the 'docker' group"
+    fi
+    return 0
+  fi
+  if user_in_docker_group "$u"; then
+    die "user '$u' is in the 'docker' group (root-equivalent via /var/run/docker.sock, R-013/CEIL-3): remove with 'gpasswd -d $u docker' and run docker compose from a separate admin user"
+  fi
+}
+
 stage_env_stub() {
   # Header only: key NAMES as comments, never values. The owner fills values with sudoedit.
-  local file="$1" stage keys
+  local file="$1" svc_user="$2" stage keys
   case "$(basename "$file")" in
     mev-fleet.env)  stage="Stage 1 zero-capital fleet (deploy/fleet_supervisor.mjs via compose env_file)"
                     keys="per-bot hot gas-only operator keys and private RPC URLs" ;;
@@ -351,30 +482,58 @@ stage_env_stub() {
   esac
   printf '%s\n' \
     "# $file — $stage" \
-    "# Root-owned, mode 600, created empty by deploy/stage1_7_vps_bootstrap.sh. Fill with: sudoedit $file" \
+    "# Owned by ${svc_user}:${svc_user}, mode 600, under root-owned mode 711 /etc/apex (deploy/stage1_7_vps_bootstrap.sh). Fill with: sudoedit $file" \
     "# Expected keys (names only): $keys" \
     "# Arming never belongs here: APEX_FLEET_LIVE_ARMED=0 and APEX_UNIVERSAL_FLEET_MASTER_ARMED=0 stay pinned by compose / systemd."
 }
 
-create_apex_etc() {
-  local file
+create_stage_users() {
+  local file svc_user shell_now
   local -a files
   if [ "$ROLE" = tokyo ]; then files=("${STAGE_ENV_FILES_TOKYO[@]}"); else files=("${STAGE_ENV_FILES_EU[@]}"); fi
-  run install -d -m 700 -o root -g root "$APEX_ETC"
-  run chown root:root "$APEX_ETC"
-  run chmod 700 "$APEX_ETC"
   for file in "${files[@]}"; do
-    if [ "$DRY_RUN" = 0 ] && [ -e "$file" ]; then
-      # never overwrite an existing secret file: only re-assert its owner and mode
-      [ -L "$file" ] && die "$file is a symlink: refusing to touch it"
-      chown root:root "$file"
-      chmod 600 "$file"
-      note "kept existing $file (root:root, chmod 600 re-asserted)"
+    svc_user="$(stage_service_user "$file")"
+    if [ "$DRY_RUN" = 0 ] && id -u "$svc_user" >/dev/null 2>&1; then
+      shell_now="$(getent passwd "$svc_user" 2>/dev/null | cut -d: -f7 || true)"
+      case "$shell_now" in
+        /usr/sbin/nologin|/sbin/nologin|/bin/false) ;;
+        *) usermod --shell /usr/sbin/nologin "$svc_user" ;;
+      esac
+      refuse_docker_group_member "$svc_user"
+      note "stage user '$svc_user' exists (nologin verified, not in docker group)"
       continue
     fi
-    run install -m 600 -o root -g root /dev/null "$file"
+    run useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$svc_user"
+    refuse_docker_group_member "$svc_user"
+  done
+}
+
+create_apex_etc() {
+  local file svc_user
+  local -a files
+  if [ "$ROLE" = tokyo ]; then files=("${STAGE_ENV_FILES_TOKYO[@]}"); else files=("${STAGE_ENV_FILES_EU[@]}"); fi
+  if [ "$DRY_RUN" = 0 ] && [ -L "$APEX_ETC" ]; then
+    die "$APEX_ETC is a symlink: refusing to touch it"
+  fi
+  run install -d -m 711 -o root -g root "$APEX_ETC"
+  run chown root:root "$APEX_ETC"
+  run chmod 711 "$APEX_ETC"
+  for file in "${files[@]}"; do
+    svc_user="$(stage_service_user "$file")"
+    if [ "$DRY_RUN" = 0 ] && [ -L "$file" ]; then
+      die "$file is a symlink: refusing to touch it"
+    fi
+    if [ "$DRY_RUN" = 0 ] && [ -e "$file" ]; then
+      # never overwrite an existing secret file: only re-assert its dedicated stage owner and mode 600
+      chown "$svc_user:$svc_user" "$file"
+      chmod 600 "$file"
+      note "kept existing $file ($svc_user:$svc_user, chmod 600 re-asserted)"
+      continue
+    fi
+    run install -m 600 -o "$svc_user" -g "$svc_user" /dev/null "$file"
     if [ "$DRY_RUN" = 0 ]; then
-      stage_env_stub "$file" >"$file"
+      stage_env_stub "$file" "$svc_user" >"$file"
+      chown "$svc_user:$svc_user" "$file"
     fi
     run chmod 600 "$file"
   done
@@ -418,11 +577,17 @@ setup_chrony() {
 }
 
 create_apex_user() {
-  if id -u "$APEX_USER" >/dev/null 2>&1; then
-    note "user '$APEX_USER' exists"
+  if [ "$DRY_RUN" = 0 ] && id -u "$APEX_USER" >/dev/null 2>&1; then
+    refuse_docker_group_member "$APEX_USER"
+    note "user '$APEX_USER' exists (not in docker group)"
     return 0
   fi
-  run adduser --disabled-password --gecos "" "$APEX_USER"
+  if id -u "$APEX_USER" >/dev/null 2>&1; then
+    note "user '$APEX_USER' exists"
+  else
+    run adduser --disabled-password --gecos "" "$APEX_USER"
+  fi
+  refuse_docker_group_member "$APEX_USER"
 }
 
 harden_ssh_and_firewall() {
@@ -490,10 +655,11 @@ system_phase() {
   step "[3/7] Chrony NTS clock sync + clock gate ($CLOCK_GATE_BIN, < 50 ms, alarm at 5 ms) + 5-minute drift timer"
   setup_chrony
 
-  step "[4/7] Non-root '$APEX_USER' user"
+  step "[4/7] Non-root '$APEX_USER' user + dedicated nologin stage users (no docker group)"
   create_apex_user
+  create_stage_users
 
-  step "[5/7] Root-owned chmod 700 $APEX_ETC with one chmod 600 secret stub per stage (role $ROLE)"
+  step "[5/7] Root-owned chmod 711 $APEX_ETC with per-stage owned chmod 600 secret stubs (role $ROLE)"
   create_apex_etc
 
   step "[6/7] Clock check (trading services stay down until it passes)"
@@ -528,14 +694,19 @@ require_tool() {
 }
 
 verify_docker() {
+  local cur_user
+  cur_user="$(id -un 2>/dev/null || printf '%s' "$APEX_USER")"
+  refuse_docker_group_member "$cur_user"
+  if [ "$DRY_RUN" = 0 ] && [ -S /var/run/docker.sock ] && [ -w /var/run/docker.sock ]; then
+    die "/var/run/docker.sock is writable by $cur_user (root-equivalent, R-013/CEIL-3): remove docker-group/ACL access; run docker compose from a separate admin user"
+  fi
   if require_tool docker "install Docker Engine from Docker's signed apt repository (docs.docker.com/engine/install/ubuntu)"; then
     if [ "$DRY_RUN" = 1 ]; then
-      echo "DRY-RUN: docker version && docker compose version"
+      echo "DRY-RUN: docker --version && docker compose version (client check only; a separate admin user owns docker compose)"
     else
-      docker version --format '{{.Server.Version}}' >/dev/null 2>&1 \
-        || die "docker daemon unreachable for $(id -un): add it to the docker group from the console, or run compose as an admin"
+      docker --version >/dev/null 2>&1 || die "docker CLI check failed"
       docker compose version >/dev/null 2>&1 || die "Docker Compose plugin missing: apt-get install docker-compose-plugin"
-      note "docker $(docker version --format '{{.Server.Version}}') + $(docker compose version --short 2>/dev/null || echo compose)"
+      note "$(docker --version) + $(docker compose version --short 2>/dev/null || echo compose) (daemon owned by separate admin user, never $cur_user)"
     fi
   fi
 }

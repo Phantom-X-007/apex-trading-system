@@ -45,7 +45,7 @@ EXPECTED_ENV_FILES = {
 }
 ARM_KEY_RE = re.compile(r"(?:_ARMED|_OPT_IN|_ALLOW_LIVE)$")
 # checks whose result depends on the machine running the suite, not on this kit
-ENVIRONMENT_DEPENDENT_CHECKS = {"node_version", "clock_sync", "rust_napi"}
+ENVIRONMENT_DEPENDENT_CHECKS = {"node_version", "clock_sync", "rust_napi", "host_secret_isolation"}
 
 
 def _clean_env() -> dict:
@@ -134,10 +134,10 @@ def test_bootstrap_structural_safety_invariants():
     assert 'MAX_CLOCK_OFFSET_S="0.050"' in text and 'CLOCK_ALARM_OFFSET_S="0.005"' in text and "chronyc -n tracking" in text
     assert "ExecStartPre=/usr/local/sbin/apex-clock-gate" in text
     assert "apex-mev-fleet.service.d" in text and "apex-telegram-killswitch.service.d" not in text
-    # non-root user + root-owned chmod 700 /etc/apex + chmod 600 per-stage stubs
+    # non-root user + dedicated per-stage users + root-owned chmod 711 /etc/apex + chmod 600 per-stage stubs
     assert 'APEX_USER="${APEX_USER:-apex}"' in text
-    assert 'install -d -m 700 -o root -g root "$APEX_ETC"' in text
-    assert "install -m 600 -o root -g root /dev/null" in text
+    assert 'install -d -m 711 -o root -g root "$APEX_ETC"' in text
+    assert 'install -m 600 -o "$svc_user" -g "$svc_user" /dev/null "$file"' in text
     for f in ALL_STAGE_ENV_FILES:
         assert f.replace("/etc/apex", "$APEX_ETC") in text, f
     # toolchain verification + local Release builds
@@ -165,9 +165,9 @@ def test_bootstrap_dry_run_changes_nothing(role):
     out = r.stdout
     assert "DRY-RUN complete: nothing was changed." in out
     assert "Posture: APEX_FLEET_LIVE_ARMED=0 APEX_UNIVERSAL_FLEET_MASTER_ARMED=0" in out
-    stubs = set(re.findall(r"install -m 600 -o root -g root /dev/null (/etc/apex/[a-z0-9-]+\.env)", out))
+    stubs = set(re.findall(r"install -m 600 -o apex-[a-z0-9-]+ -g apex-[a-z0-9-]+ /dev/null (/etc/apex/[a-z0-9-]+\.env)", out))
     assert stubs == EXPECTED_ENV_FILES[role]
-    assert "install -d -m 700 -o root -g root /etc/apex" in out
+    assert "install -d -m 711 -o root -g root /etc/apex" in out
     assert "write /etc/sysctl.d/99-apex-lowlatency.conf (mode 644" in out
 
 
@@ -223,7 +223,7 @@ def test_preflight_offline_json(host):
     hosts = ["tokyo", "eu"] if host == "all" else [host]
     assert [h["id"] for h in report["hosts"]] == hosts
     for h in hosts:
-        for cid in ("env_template", "template_region_rules"):
+        for cid in ("template_env", "template_region_rules"):
             [c] = [c for c in _checks_by(report, cid) if c["host"] == h]
             assert c["status"] == "PASS", c
     for cid in ("launch_lock", "bootstrap_script", "runtime_disarmed"):
@@ -299,7 +299,7 @@ def test_preflight_flags_tampered_template(tmp_path):
     r = _run_preflight("--host", "tokyo", "--json", root=tmp_path)
     assert r.returncode == 1
     report = json.loads(r.stdout)
-    [tpl] = _checks_by(report, "env_template")
+    [tpl] = _checks_by(report, "template_env")
     assert tpl["status"] == "FAIL"
     joined = "\n".join(tpl["findings"])
     assert "APEX_MEV_LIVE_ARMED: arming key is not 0" in joined
@@ -434,7 +434,7 @@ def test_preflight_fails_fleet_only_outside_profile(tmp_path):
     assert "APEX_FLEET_PROFILE=tokyo-mev\n" in text and f"APEX_FLEET_ONLY={old_only}\n" in text
     (tmp_path / "deploy" / "env_templates" / TEMPLATES["tokyo"].name).write_text(text, encoding="utf-8")
     report = json.loads(_run_preflight("--host", "tokyo", "--json", root=tmp_path).stdout)
-    [tpl] = _checks_by(report, "env_template")
+    [tpl] = _checks_by(report, "template_env")
     assert tpl["status"] == "FAIL"
     assert [f for f in tpl["findings"] if "APEX_FLEET_PROFILE=tokyo-mev excludes it" in f] == [
         "APEX_FLEET_ONLY names sui_mev_bot but APEX_FLEET_PROFILE=tokyo-mev excludes it: the supervisor intersects them, "
