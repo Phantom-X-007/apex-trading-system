@@ -34,16 +34,25 @@ export function tempDir(prefix = "apex-w58-live-") {
 export const word = (n) => BigInt(n).toString(16).padStart(64, "0");
 export const wordAddr = (a) => String(a).toLowerCase().replace(/^0x/, "").padStart(64, "0");
 
+/** The OP Stack GasPriceOracle predeploy (stated here, not imported: the harness must not depend on what it tests). */
+export const OP_GAS_PRICE_ORACLE = "0x420000000000000000000000000000000000000f";
+
 const SEL = {
   operator: functionSelector("operator()"),
   paused: functionSelector("paused()"),
   treasury: functionSelector("treasury()"),
   owner: functionSelector("owner()"),
+  l1FeeUpperBound: functionSelector("getL1FeeUpperBound(uint256)"),
+  operatorFee: functionSelector("getOperatorFee(uint256)"),
 };
 
 /**
  * createMockEvm({ chainId, operatorKey, executor, treasury, owner, balanceWei, baseFeeWei, headNumber, onCall, estimateGas })
  * onCall({ from, to, data, value }) -> { result: "0x..." } | { revert: "0x<revert data>" } | null (default "0x").
+ * The OP Stack GasPriceOracle predeploy is answered before onCall: getL1FeeUpperBound -> state.l1FeeUpperBoundWei
+ * (default 1 wei, so a rollup session that predates the L1 fee gate still has a fee source; set a bigint to price it,
+ * null to make the oracle revert, or a string to return that raw result) and getOperatorFee -> state.operatorFeeWei.
+ * Every oracle call is logged in state.l1FeeLog as { fn, arg }.
  */
 export function createMockEvm({
   chainId = 1,
@@ -57,6 +66,8 @@ export function createMockEvm({
   headNumber = 20_000_000n,
   onCall = () => null,
   estimateGas = 250_000n,
+  l1FeeUpperBoundWei = 1n,
+  operatorFeeWei = 0n,
 } = {}) {
   const signer = createSigner(operatorKey);
   const state = {
@@ -77,6 +88,9 @@ export function createMockEvm({
     relayLog: [],
     sequencerLog: [],
     estimateGas,
+    l1FeeUpperBoundWei,
+    operatorFeeWei,
+    l1FeeLog: [],
     failBalance: false,
   };
   const reply = (id, payload) => ({ status: 200, ok: true, text: async () => JSON.stringify({ jsonrpc: "2.0", id, ...payload }) });
@@ -104,6 +118,13 @@ export function createMockEvm({
       case "eth_call": {
         const call = params[0];
         const to = String(call.to).toLowerCase();
+        const oracleFn = to === OP_GAS_PRICE_ORACLE ? ["l1FeeUpperBound", "operatorFee"].find((k) => String(call.data).startsWith(SEL[k])) : null;
+        if (oracleFn) {
+          state.l1FeeLog.push({ fn: oracleFn, arg: BigInt(`0x${String(call.data).slice(10)}`) });
+          const v = oracleFn === "operatorFee" ? state.operatorFeeWei : state.l1FeeUpperBoundWei;
+          if (v === null) return { error: { code: 3, message: "execution reverted" } };
+          return { result: typeof v === "bigint" ? `0x${word(v)}` : v };
+        }
         if (state.executor && to === state.executor) {
           if (call.data === SEL.operator) return { result: `0x${wordAddr(state.signer.address)}` };
           if (call.data === SEL.paused) return { result: `0x${word(state.paused ? 1 : 0)}` };
