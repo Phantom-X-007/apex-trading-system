@@ -1,6 +1,7 @@
-# APEX EVM Hidden Edges Bot (Wave 17-G, Lane A)
+# APEX EVM Hidden Edges Bot (Lane B, ships disarmed)
 
-Standalone, **dry-run-only** watcher for three institutional zero-capital EVM mechanisms documented in
+Watcher for three institutional zero-capital EVM mechanisms, **dry-run by default**, with an armed signer path for two of
+them (see "Live signer" at the end). The mechanisms are documented in
 [`docs/HIDDEN_ZERO_CAPITAL_EDGES_2026.md`](../docs/HIDDEN_ZERO_CAPITAL_EDGES_2026.md) (edges #5, #7, #8). Its math mirrors the
 offline Python spec in [`apex/firepit_preliq_evc_engine.py`](../apex/firepit_preliq_evc_engine.py), redone in exact `BigInt`.
 
@@ -15,11 +16,16 @@ Multicall3 helpers, `redactUrl`, the HALT switch and the revert-gas circuit brea
 
 ## Safety posture (read this first)
 
-- **Dry run only.** `HIDDEN_EDGES_LIVE_ARMED=0` is the default and the only value this build runs with. `=1` (or any malformed
-  value) is **refused with exit 2**. There is no signer, no key handling, and the RPC client has a **read-only method allowlist**
-  (`eth_call`, `eth_getLogs`, `eth_getBlockByNumber`, ...); `eth_sendRawTransaction` and every other write method throw before any
-  network I/O. Going live is a separate Lane B PR with owner approval, never a flag flip here.
-- **Zero dependencies.** Node >= 20 built-ins only. No `npm install`, no `node_modules`.
+- **Dry run by default.** `HIDDEN_EDGES_LIVE_ARMED=0` is the shipped value. The scan plane never reads a key and its RPC client
+  has a **read-only method allowlist** (`eth_call`, `eth_getLogs`, `eth_getBlockByNumber`, ...): `eth_sendRawTransaction` and every
+  other write method throw before any network I/O. `=1` arms only with the complete live block of `env.example`; anything
+  missing, malformed, or any other value is **refused with exit 2** before any I/O. Arming is the owner's act.
+- **Zero dependencies, one sibling folder.** Node >= 20 built-ins only: no `npm install`, no `node_modules` (the optional
+  `HIDDEN_EDGES_WS_URLS` trigger needs Node 22's built-in WebSocket; without it the poll loop runs alone). The runner imports
+  the fleet's shared signer, so the deploy unit is **two folders side by side**: `evm_hidden_edges_bot/` and `keepers_evm/`
+  (`evm_live_signer.mjs`, `executor_v3_encoder.mjs`, `soak_metrics.mjs`). Copied alone, the bot stops at start with
+  `ERR_MODULE_NOT_FOUND ... keepers_evm/evm_live_signer.mjs`. State defaults to `../state/paper/` next to both folders
+  (signer lock, HALT files, this bot's own directory); `HIDDEN_EDGES_STATE_DIR` moves the bot's own directory.
 - **Fail closed.** Missing, stale (`maxTelemetryAgeMs`), future-dated, negative, `NaN`, overflowing or malformed data skips the
   opportunity; a corrupt breaker file or unreadable HALT counts as tripped / halted.
 - **No leaks.** Every log line, error and status/event file goes through `redactUrl()` (URLs shrink to `scheme://host`).
@@ -63,7 +69,20 @@ Scanners that are not configured report `UNCONFIGURED` (never a crash). Run one 
   `swapFeeBps`, `marginalGasUsd`; stale quotes fail the scan, a token without a quote is treated as illiquid, never guessed).
 - **Morpho:** `MORPHO_TARGETS_FILE` (`{targets:[{marketId, borrower, preLiquidation, loanPriceUsd}]}`, e.g. an indexer export;
   `MORPHO_DISCOVERY_BLOCKS` adds borrowers seen in recent `Borrow` logs: default one day of blocks at `MORPHO_BLOCK_TIME_MS`,
-  capped at 10,000 (7,200 at 12 s), `0` = off) plus `MORPHO_NATIVE_PRICE_USD` for gas in USD.
+  capped at 10,000 (7,200 at 12 s), `0` = off) plus `MORPHO_NATIVE_PRICE_USD` for gas in USD. A position is priced with the
+  `PreLiquidation` contract's own `preLiquidationOracle`, which can differ from the market's oracle. In the loop, discovery is
+  incremental: after the first window a market is asked only for its new blocks plus a 64-block overlap that is re-read and
+  replaced every cycle (a `Borrow` a short reorg moved or removed follows it). Every request is at most the span the provider
+  accepts (a range-limit answer halves the span and retries, so a lag larger than the provider's cap is walked in chunks;
+  every accepted read doubles the span back toward the window, and a refused span is asked again only after 16 accepted
+  reads, so a burst of range-limit answers never leaves discovery permanently behind), at most 16 `eth_getLogs` per market
+  per cycle. No window above the cycle's head is ever asked: a lagging endpoint whose head is below the range already
+  scanned reads nothing and reports `DISCOVERY_HEAD_LAGGING` (never complete) until its head reaches that range (after 64
+  such cycles in a row the window of its own head is read afresh). A "beyond current head" answer is an error, never a
+  range limit. Window blocks not read yet are reported as `discoveryBacklogBlocks` and read by
+  the next cycles; a failed read is reported in `discoveryErrors` and keeps the borrowers already known. Reorgs deeper than
+  64 blocks are outside this guarantee. A single `--once` run on a provider that caps the range reads the newest accepted
+  span only (the backlog is reported); the loop completes it.
 - **Euler:** `EULER_EVC`, `EULER_VAULTS`, and owners via `EULER_OWNERS` / `EULER_OWNERS_FILE`; `EULER_LIQUIDATOR_OWNER` is an
   address only (never a key).
 
@@ -94,6 +113,24 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   route per market), and Euler V2 liquidations through a direct-EOA `EVC.batch` (enableController, enableCollateral,
   liquidate with fresh `checkLiquidation` amounts, then the owner unwind, which must end in `verifyDebtMax(vault, liquidator, 0)`).
   The EVC is never allowlisted on V3. Firepit stays dry-run.
+- **Where it sends (armed):** only on chains that bill no data fee outside execution gas: Ethereum `1`, HyperEVM `999`,
+  Avalanche C-Chain `43114`, and the Sepolia testnet `11155111` (`ARMED_EXECUTION_CHAIN_IDS` in
+  `hidden_edges_live_plans.mjs`; each one is an L1 row of the shared signer's own fee table, which refuses every other id,
+  so Holesky `17000` and Hoodi `560048` are not on it). An Euler plan whose batch simulation reverts in the signer sits out
+  `min(2^n, 64)` cycles after its n-th revert in a row, so it cannot take a signer slot every cycle. **Every other chain is scan-only when armed**: Arbitrum, Base, OP Mainnet, Unichain, World
+  Chain, Blast and any chain id not on that list. The shared signer judges a plan on its execution gas alone, so on a rollup
+  the L1 data fee would be missing from its profit gate, its cost cap and its revert accounting. On such a chain the scan,
+  the alerts and the dry-run output are unchanged; no plan is handed to the signer, each one is listed in
+  `liveExecution.planSkips` with `L2_L1_DATA_FEE_UNACCOUNTED`, and `liveExecution.scanOnlyChains`, the start line and a
+  `LIVE_CHAIN_SCAN_ONLY` event name the chain. No env var, route or plan field changes this. **Rollup execution for this bot
+  unlocks in a follow-up, once the signer-level L1 data fee (PR #742) has merged.**
+- **Before a plan reaches the signer:** a Morpho route is refused unless its `chainId` is the scan chain's integer id and its
+  `loanToken` is the market's own. The loan token and its decimals come from the scanner's on-chain read and are what is
+  bound: a route's `profitTokenDecimals` may only agree with them, and `profitTokenIsNative` is honoured only when that loan
+  token is the chain's wrapped native token. Route numbers are taken as written (a list or a quoted number is refused, never
+  converted). Euler plans are read best expected net first, at most 8 `checkLiquidation` calls in flight, and only until
+  `HIDDEN_EDGES_MAX_PLANS_PER_CYCLE` plans are built; those reads are at `latest` (the legs of one batch are not pinned to
+  one block), which the signer's simulation of the whole batch covers.
 - **Before signing:** the halt files (`state/paper/GLOBAL_HALT`, `state/paper/mev_bot/HALT`, this bot's `HALT`; any stat error
   other than ENOENT counts as halted), the bot's circuit breaker, `eth_call` + `eth_estimateGas` of the exact calldata,
   the V3 profit probe (`minProfit = type(uint256).max` -> `InsufficientProfit(actual)`, then `minProfit` just under it),
