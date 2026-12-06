@@ -2533,6 +2533,7 @@ export class FleetSupervisor {
           file: this.rel(b.spec.hardKillFile),
           persisted: b.hardKilled.persisted === true,
         } : null,
+        hard_kill_file: this.hardKillFileStatus(b.spec.hardKillFile),
         signer_refusal: b.signerRefusal,
         last_exit: b.lastExit,
         heartbeat: b.heartbeat,
@@ -2584,6 +2585,10 @@ export class FleetSupervisor {
           file: this.rel(this.paths.globalHardKill),
           persisted: this.globalHardKilled.persisted === true,
         } : null,
+        hard_kill_file: this.hardKillFileStatus(this.paths.globalHardKill),
+        default_hard_kill_file: this.paths.globalHardKillDefault && !samePath(this.paths.globalHardKillDefault, this.paths.globalHardKill)
+          ? this.hardKillFileStatus(this.paths.globalHardKillDefault)
+          : null,
       },
       gas_watchdog: {
         ok: breachedBots.length === 0,
@@ -3183,6 +3188,9 @@ export class FleetSupervisor {
     const open = new Map();
     if (this.state === "GLOBAL_HALTED") open.set("GLOBAL_HALT", `GLOBAL_HALT engaged${this.haltError ? ` (${this.haltError})` : ""}`);
     if (this.globalHaltWriteFailed) open.set("GLOBAL_HALT_NOT_ON_DISK", "GLOBAL_HALT held in memory only: the disk write failed");
+    if (this.globalHardKilled) {
+      open.set("GLOBAL_HARD_KILL", `fleet HARD_KILLED (${this.rel(this.paths.globalHardKill)}${this.globalHardKilled.persisted ? " is present" : " held in memory only: the disk write failed"}; only the owner deleting it clears the kill)`);
+    }
     if (this.diskHealth?.diskLow) {
       open.set("DISK_LOW", `disk low on state root: ${this.diskHealth.diskFreeBytes} bytes free (min ${this.diskHealth.minFreeBytes})`);
     }
@@ -3193,7 +3201,16 @@ export class FleetSupervisor {
         open.set(`QUARANTINED:${id}`, `${id} QUARANTINED (${why}; owner release needed)`);
       }
       if (bot.state === "DRAINING") open.set(`DRAINING:${id}`, `${id} DRAINING (${bot.drainReason ?? "HALT"}; ENTRIES_OFF active)`);
-      if (bot.state === "BOT_HALTED") open.set(`HALTED:${id}`, `${id} HALTED (its HALT file is present)`);
+      if (bot.state === "BOT_HALTED" || bot.state === "GLOBAL_HALTED") {
+        // W69 round 5: name the real cause; a HARD_KILL file is not cleared by deleting HALT
+        const hk = this.hardKillCause(bot);
+        if (hk) {
+          open.set(`HALTED:${id}`, `${id} HARD_KILLED (${hk.scope === "BOT" ? "its" : "the fleet"} HARD_KILL file ${hk.file}${hk.memoryOnly ? " is held in memory only: the disk write failed" : " is present"}; only the owner deleting it clears the kill)`);
+        } else if (bot.state === "BOT_HALTED") {
+          const kill = this.checkImmediateKill(bot);
+          open.set(`HALTED:${id}`, kill.present ? `${id} HALTED (${kill.reason} file ${this.rel(kill.file)} is present)` : `${id} HALTED (its HALT file is present)`);
+        }
+      }
       if (bot.state === "REFUSED_SIGNER_COLLISION") open.set(`SIGNER_COLLISION:${id}`, `${id} REFUSED_SIGNER_COLLISION (armed respawn refused: shared key or executor)`);
       if (bot.gasWatchdog?.breached) open.set(`GAS_FLOOR:${id}`, `${id} GAS_FLOOR ${bot.gasWatchdog.status ?? "BREACHED"}`);
       if (bot.clockSkewWarned) open.set(`CLOCK_SKEW:${id}`, `${id} heartbeat clock skew warning (+${bot.clockSkewMs}ms)`);
@@ -3600,8 +3617,9 @@ export class FleetSupervisor {
   /**
    * Programmatic immediate-kill escape hatch: aborts any drain and sends SIGTERM immediately, and LATCHES the bot
    * (bot.hardKilled) so no process with its key starts again, reduce-only or not, until the owner deletes
-   * `<botStateDir>/HARD_KILL` (written here before any signal; W69 round 4). Outside GLOBAL_HALT the bot's own HALT is
-   * also written (HARD_KILL_HALT_MARKER, if absent) so the bot halts itself too; lifting it does not clear the latch.
+   * `<botStateDir>/HARD_KILL` (written here before any signal; W69 round 4). The bot's own HALT always carries
+   * HARD_KILL_HALT_MARKER afterwards, inside GLOBAL_HALT too (W69 round 5: an own GLOBAL marker is replaced), so the bot
+   * halts itself, lifting GLOBAL_HALT never releases it, and deleting HARD_KILL alone restarts the bot reduce-only.
    * The latch is set even when the child is already gone; the return value still says whether one was stopped.
    */
   hardKillBot(botOrId, reason = "HARD_KILL") {
@@ -3609,10 +3627,10 @@ export class FleetSupervisor {
     if (!bot) return false;
     const now = this.clock();
     const safeReason = scrubSecrets(String(reason || "HARD_KILL")).slice(0, 80);
-    const heldBy = this.state === "GLOBAL_HALTED" ? "GLOBAL_HALT" : "HALT";
-    bot.hardKilled = { reason: safeReason, sinceMs: now, heldBy, persisted: false, writeFailed: false };
+    bot.hardKilled = { reason: safeReason, sinceMs: now, heldBy: "HARD_KILL_FILE", persisted: false, writeFailed: false };
     this.persistHardKillLatch(bot.hardKilled, bot.spec.hardKillFile, { bot: bot.spec.id });
-    if (heldBy === "HALT" && !this.safeProbe(bot.spec.haltFile).present) this.writeBotHalt(bot, now, `HARD_KILL:${safeReason}`, HARD_KILL_HALT_MARKER);
+    this.markHardKillHalt(bot, now, `HARD_KILL:${safeReason}`);
+    const heldBy = this.refreshHardKillHeldBy(bot);
     this.emit("BOT_HARD_KILL_LATCHED", { bot: bot.spec.id, reason: safeReason, held_by: heldBy });
     this.dirty = true;
     if (!bot.alive()) return false;
@@ -3621,6 +3639,48 @@ export class FleetSupervisor {
     }
     this.emit("BOT_HARD_KILL", { bot: bot.spec.id, pid: bot.pid, reason: safeReason });
     return this.requestStop(bot, this.state === "GLOBAL_HALTED" ? "GLOBAL_HALT_HARD_KILL" : "HARD_KILL", now);
+  }
+
+  /**
+   * W69 round 5: make the bot's HALT a hard-kill HALT (HARD_KILL_HALT_MARKER, never auto-released). Absent -> written
+   * (empty on a full disk). Ours with the GLOBAL marker (or our tracked empty HALT) -> atomically replaced, so there is
+   * no instant without a HALT. The owner's own HALT, or one already marked, is kept as it is.
+   */
+  markHardKillHalt(bot, now, reason) {
+    const file = bot.spec.haltFile;
+    if (!this.safeProbe(file).present) {
+      this.writeBotHalt(bot, now, reason, HARD_KILL_HALT_MARKER);
+      return;
+    }
+    const ownGlobal = this.ownEmptyHalt(file) || readHead(file, 64).startsWith(HALT_MARKER);
+    if (!ownGlobal) return;
+    try {
+      atomicWriteFileSync(file, this.haltText(now, reason, HARD_KILL_HALT_MARKER));
+      this.emptyHaltIds.delete(file);
+      this.emit("BOT_HALT_MARKED_HARD_KILL", { bot: bot.spec.id });
+    } catch (e) {
+      // the GLOBAL-marker HALT stays; releaseOwnHaltMarkers() still never removes it while the bot is hard-killed
+      this.emit("BOT_HALT_MARK_HARD_KILL_FAILED", { bot: bot.spec.id, error: scrubSecrets((e && e.code) || "EIO") });
+    }
+  }
+
+  /**
+   * W69 round 5: what on disk holds a hard-killed bot down besides its HARD_KILL latch, re-read from disk (status
+   * `held_by`): "HARD_KILL_HALT" (its HALT carries HARD_KILL_HALT_MARKER), "GLOBAL_HALT" (its HALT is our GLOBAL marker),
+   * "HALT" (the owner's HALT) or "HARD_KILL_FILE" (no HALT: only the HARD_KILL file).
+   */
+  refreshHardKillHeldBy(bot) {
+    const latch = bot.hardKilled;
+    if (!latch) return null;
+    let heldBy = "HARD_KILL_FILE";
+    if (this.safeProbe(bot.spec.haltFile).present) {
+      const head = readHead(bot.spec.haltFile, 64);
+      if (head.startsWith(HARD_KILL_HALT_MARKER)) heldBy = "HARD_KILL_HALT";
+      else if (head.startsWith(HALT_MARKER) || this.ownEmptyHalt(bot.spec.haltFile)) heldBy = "GLOBAL_HALT";
+      else heldBy = "HALT";
+    }
+    latch.heldBy = heldBy;
+    return heldBy;
   }
 
   /**
@@ -3639,6 +3699,9 @@ export class FleetSupervisor {
       const directory = fs.openSync(path.dirname(file), "r");
       try {
         fs.fsyncSync(directory);
+      } catch (e) {
+        // W69 round 5: some filesystems refuse a directory fsync (EINVAL); the file itself is on disk
+        if (!(e && e.code === "EINVAL")) throw e;
       } finally {
         fs.closeSync(directory);
       }
@@ -3669,8 +3732,13 @@ export class FleetSupervisor {
    * disk and now reads ENOENT (the owner deleted it). A probe error, or a file never written, keeps the latch.
    */
   syncHardKillLatches() {
-    const sync = (latch, file, fields, clear) => {
-      if (!latch) return;
+    const sync = (latch, file, fields, clear, adopt) => {
+      if (!latch) {
+        // W69 round 5: a HARD_KILL file that appears at runtime (the owner's, or another tool's) is adopted at once
+        const r = this.safeProbe(file);
+        if (r.present) adopt({ reason: "HARD_KILL_FILE", sinceMs: this.clock(), heldBy: "HARD_KILL_FILE", persisted: true, writeFailed: false, probeError: r.error }, r.error);
+        return;
+      }
       if (!latch.persisted) {
         this.persistHardKillLatch(latch, file, fields);
         return;
@@ -3682,12 +3750,24 @@ export class FleetSupervisor {
     sync(this.globalHardKilled, this.paths.globalHardKill, {}, () => {
       this.globalHardKilled = null;
       this.emit("GLOBAL_HARD_KILL_LATCH_CLEARED", { by: "HARD_KILL_FILE_DELETED" });
+      // W69 round 5: GLOBAL_HALT may have been lifted first; its markers were held for the kill and go now (a bot's
+      // own hard-kill HALT is never released here: it is not ours to release)
+      if (!this.checkGlobalHalt().present) this.releaseOwnHaltMarkers();
+    }, (latch, error) => {
+      this.globalHardKilled = latch;
+      this.dirty = true;
+      this.emit("GLOBAL_HARD_KILL_LATCH_ADOPTED", { file: this.rel(this.paths.globalHardKill), error });
     });
     for (const bot of this.bots.values()) {
       sync(bot.hardKilled, bot.spec.hardKillFile, { bot: bot.spec.id }, () => {
         bot.hardKilled = null;
         this.emit("BOT_HARD_KILL_LATCH_CLEARED", { bot: bot.spec.id, by: "HARD_KILL_FILE_DELETED" });
+      }, (latch, error) => {
+        bot.hardKilled = latch;
+        this.dirty = true;
+        this.emit("BOT_HARD_KILL_LATCH_ADOPTED", { bot: bot.spec.id, file: this.rel(bot.spec.hardKillFile), error });
       });
+      if (bot.hardKilled) this.refreshHardKillHeldBy(bot);
     }
   }
 
@@ -3709,6 +3789,29 @@ export class FleetSupervisor {
         this.emit("BOT_HARD_KILL_LATCH_RESTORED", { bot: bot.spec.id, file: this.rel(bot.spec.hardKillFile), error: b.probeError });
       }
     }
+  }
+
+  /** W69 round 5 status: { path, present, error } of a HARD_KILL file, probed now (a probe error reads present). */
+  hardKillFileStatus(file) {
+    if (!file) return null;
+    const r = this.safeProbe(file);
+    return { path: this.rel(file), present: Boolean(r.present), error: r.error ?? null };
+  }
+
+  /**
+   * W69 round 5: the HARD_KILL file holding `bot` down (its own latch or file, then the fleet's), as
+   * { scope: "BOT" | "GLOBAL", file }, or null. Used so alerts and health name the real cause.
+   */
+  hardKillCause(bot) {
+    if (bot.hardKilled || this.safeProbe(bot.spec.hardKillFile).present) {
+      return { scope: "BOT", file: this.rel(bot.spec.hardKillFile), memoryOnly: Boolean(bot.hardKilled && !bot.hardKilled.persisted) };
+    }
+    if (this.globalHardKilled || this.safeProbe(this.paths.globalHardKill).present) {
+      return { scope: "GLOBAL", file: this.rel(this.paths.globalHardKill), memoryOnly: Boolean(this.globalHardKilled && !this.globalHardKilled.persisted) };
+    }
+    if (this.paths.globalHardKillDefault && !samePath(this.paths.globalHardKillDefault, this.paths.globalHardKill)
+      && this.safeProbe(this.paths.globalHardKillDefault).present) return { scope: "GLOBAL", file: this.rel(this.paths.globalHardKillDefault) };
+    return null;
   }
 
   /** The hard-kill latch holding `bot` down (its own, then the global one), or null. */
@@ -3809,10 +3912,18 @@ export class FleetSupervisor {
     this.emit("GLOBAL_HALT_CLEARED", {});
   }
 
-  /** Remove only the HALT and ENTRIES_OFF files this supervisor wrote (carrying our markers or tracked empty inodes). */
+  /**
+   * Remove only the HALT and ENTRIES_OFF files this supervisor wrote (carrying our markers or tracked empty inodes).
+   * W69 round 5: never for a hard-killed bot (its latch, or any HARD_KILL / FLATTEN file present): its HALT and
+   * ENTRIES_OFF stay, so a direct run of the bot stays halted and deleting HARD_KILL alone restarts it reduce-only.
+   */
   releaseOwnHaltMarkers() {
     if (this.checkGlobalHalt().present) return;
     for (const bot of this.managedBots()) {
+      if (this.hardKillHold(bot) || this.checkImmediateKill(bot).present) {
+        this.emit("HALT_MARKER_RELEASE_HELD", { bot: bot.spec.id, reason: this.hardKillHold(bot) ?? this.checkImmediateKill(bot).reason });
+        continue;
+      }
       const ownEmpty = this.ownEmptyHalt(bot.spec.haltFile);
       this.emptyHaltIds.delete(bot.spec.haltFile);
       if (ownEmpty || readHead(bot.spec.haltFile, 64).startsWith(HALT_MARKER)) {
@@ -4895,6 +5006,8 @@ export function buildHealthSnapshot(snapshot) {
   const drainingBots = [];
   const deadmanRecoveryBots = [];
   const clockSkewBots = [];
+  const hardKilledBots = [];
+  const hardKillFiles = [];
   const botSummary = {};
   for (const id of Object.keys(bots).sort()) {
     const b = bots[id] ?? {};
@@ -4902,6 +5015,13 @@ export function buildHealthSnapshot(snapshot) {
     const isDraining = b.state === "DRAINING" || b.draining === true;
     const isDeadmanRecovery = b.deadman_recovery === true || (b.state === "BACKOFF" && b.last_exit?.reason === "DEADMAN_STALE");
     const hasClockSkew = b.clock_skew_warning === true || b.heartbeat?.clock_skew_warning === true;
+    // W69 round 5: a bot latched by (or holding) a HARD_KILL file is never "healthy", enabled or not
+    const isHardKilled = Boolean(b.hard_kill_latch) || b.hard_kill_file?.present === true;
+    if (isHardKilled) {
+      hardKilledBots.push(id);
+      const file = b.hard_kill_latch?.file ?? b.hard_kill_file?.path;
+      if (typeof file === "string") hardKillFiles.push(file);
+    }
     if (isEnabled) {
       if (b.state === "QUARANTINED") quarantinedBots.push(id);
       if (isDraining) drainingBots.push(id);
@@ -4921,8 +5041,16 @@ export function buildHealthSnapshot(snapshot) {
       deadman_recovery: Boolean(isDeadmanRecovery),
       draining: Boolean(isDraining),
       clock_skew_warning: Boolean(hasClockSkew),
+      hard_killed: isHardKilled,
     };
   }
+  const globalHardKilled = Boolean(gh.hard_kill_latch) || gh.hard_kill_file?.present === true || gh.default_hard_kill_file?.present === true;
+  if (globalHardKilled) {
+    for (const f of [gh.hard_kill_latch?.file, gh.hard_kill_file?.present ? gh.hard_kill_file.path : null, gh.default_hard_kill_file?.present ? gh.default_hard_kill_file.path : null]) {
+      if (typeof f === "string") hardKillFiles.push(f);
+    }
+  }
+  const hardKilled = globalHardKilled || hardKilledBots.length > 0;
   const quarantined = Math.max(promNum(summary.QUARANTINED), quarantinedBots.length);
   const draining = Math.max(promNum(summary.DRAINING), drainingBots.length);
   const diskLow = snap.diskLow === true || snap.disk?.diskLow === true;
@@ -4938,6 +5066,7 @@ export function buildHealthSnapshot(snapshot) {
     : clockSkewBots;
 
   const degradedReasons = [];
+  if (hardKilled) degradedReasons.push("HARD_KILLED");
   if (quarantined > 0) degradedReasons.push("QUARANTINED");
   if (draining > 0) degradedReasons.push("DRAINING");
   if (deadmanRecoveryBots.length > 0) degradedReasons.push("DEADMAN_RECOVERY");
@@ -4945,15 +5074,17 @@ export function buildHealthSnapshot(snapshot) {
   if (clockAlarm) degradedReasons.push("CLOCK_DRIFT_ALARM");
 
   const ok = sup.state === "RUNNING" && !gh.present && breached.length === 0 && degradedReasons.length === 0;
-  const status = gh.present
-    ? "GLOBAL_HALTED"
-    : breached.length > 0
-      ? "GAS_FLOOR_BREACHED"
-      : degradedReasons.length > 0
-        ? "DEGRADED"
-        : sup.state !== "RUNNING"
-          ? String(sup.state ?? "DEGRADED")
-          : "HEALTHY";
+  const status = hardKilled
+    ? "HARD_KILLED"
+    : gh.present
+      ? "GLOBAL_HALTED"
+      : breached.length > 0
+        ? "GAS_FLOOR_BREACHED"
+        : degradedReasons.length > 0
+          ? "DEGRADED"
+          : sup.state !== "RUNNING"
+            ? String(sup.state ?? "DEGRADED")
+            : "HEALTHY";
 
   return scrubDeep({
     schema: "apex.fleet_supervisor.health.v1",
@@ -4965,6 +5096,10 @@ export function buildHealthSnapshot(snapshot) {
     profile: sup.profile ?? null,
     heartbeat_ms: sup.heartbeat_ms ?? null,
     global_halt: Boolean(gh.present),
+    hard_killed: hardKilled,
+    global_hard_killed: globalHardKilled,
+    hard_killed_bots: hardKilledBots,
+    hard_kill_files: [...new Set(hardKillFiles)].sort(),
     fleet_live_armed: Boolean(sup.fleet_live_armed),
     bots_total: Object.keys(bots).length,
     running,

@@ -71,6 +71,16 @@ Run the printed PowerShell or Linux command from the active runner's repository 
 
 A fleet supervisor hard kill (`hardKillBot()`, or a global halt with `hardKill: true`) is durable: it writes `state/paper/<bot>/HARD_KILL` (one bot) or `state/paper/HARD_KILL` (the fleet) before any process is signalled, and while either file exists nothing with that key starts, reduce-only or not, across supervisor restarts and reboots. Removing `GLOBAL_HALT` or the bot's `HALT` does not undo it. To undo a hard kill, the owner deletes the `HARD_KILL` file after the key has been rotated or cleared; delete the bot's `HALT` too if the hard kill wrote one (first line `APEX_FLEET_HARD_KILL_HALT`). If the supervisor could not write the file (disk full), it keeps the kill in memory, retries every tick and starts nothing.
 
+A `HARD_KILL` file the owner creates by hand while the supervisor runs is adopted on the next tick, just like one the supervisor wrote. While any `HARD_KILL` file exists, the status file shows `hard_kill_latch` and `hard_kill_file` for the bot (and under `global_halt` for the fleet), the bot's alert reads `HARD_KILLED` and names the file, and `/health` returns HTTP 503 with status `HARD_KILLED` and the file under `hard_kill_files`. A hard kill made inside a `GLOBAL_HALT` also rewrites the bot's `HALT` as `APEX_FLEET_HARD_KILL_HALT`. Lifting `GLOBAL_HALT` never removes a hard-killed bot's `HALT` or `ENTRIES_OFF`.
+
+Manual wind-down of a hard-killed bot that still holds inventory (for example meme tokens in its wallet):
+
+1. **Key compromised or suspected compromised.** Do not restart the bot with that key, reduce-only or not. Rotating the key file does not move the tokens: they stay in the old key's token accounts. With the owner present, sweep the old key's token accounts to a safe wallet, or sell them from the old key, using a separate, owner-run tool. Close the emptied token accounts. Record every transaction signature. Then install the new key, check that the bot's ledger matches the chain, and only then delete `HARD_KILL` and the bot's `HALT`.
+2. **Key not compromised, reduce-only wind-down wanted.** Keep the bot's `HALT` (create it if it is missing; the hard kill normally wrote it) and delete only `HARD_KILL`. The supervisor then restarts the bot reduce-only (`APEX_FLEET_REDUCE_ONLY=1`, `ENTRIES_OFF`): it sells what it holds and opens nothing. Watch `last_reduce_only` in the status file until the bot reports flat.
+3. **Resume normal trading.** Delete both `HARD_KILL` and the bot's `HALT`. Do this only after the owner approves it.
+
+For a fleet hard kill (`state/paper/HARD_KILL`), lift `GLOBAL_HALT` and delete `state/paper/HARD_KILL`. Each bot's `GLOBAL_HALT` marker is removed once both files are gone. A bot with its own `HARD_KILL` stays held until that file is deleted too.
+
 When the rolling revert-gas breaker trips, preserve the HALT file, receipts, breaker state and logs. Diagnose the gas burn and verify the current balance, RPC chain, block lag and pending submissions. Recheck the configured window and streak policy. Repair corrupt state using the runner's documented procedure and retain the original incident evidence. Resume with explicit owner approval, first disarmed, then with fresh telemetry and a new successful simulation.
 
 ### Telemetry files

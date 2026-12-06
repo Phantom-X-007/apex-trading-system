@@ -2540,7 +2540,9 @@ describe("reduce-only restart: a held armed bot with an open position is spawned
     assert.equal(w.starts().length, 1);
     assert.equal(s.of("BOT_REDUCE_ONLY_RESTART").length, 0);
     assert.deepEqual(s.of("BOT_REDUCE_ONLY_REFUSED").map((e) => e.reason), ["BOT_HARD_KILL_LATCH"], "refused once, not once per tick");
-    assert.deepEqual([s.bot().hardKilled.heldBy, s.bot().hardKilled.reason], ["GLOBAL_HALT", "SIGNER_COMPROMISE"]);
+    // R5 B-R5-1: inside GLOBAL_HALT too, the bot's HALT is rewritten as a hard-kill HALT (status held_by re-read from disk)
+    assert.deepEqual([s.bot().hardKilled.heldBy, s.bot().hardKilled.reason], ["HARD_KILL_HALT", "SIGNER_COMPROMISE"]);
+    assert.ok(fs.readFileSync(path.join(w.dir, "HALT"), "utf8").startsWith(fleet.HARD_KILL_HALT_MARKER));
     assert.ok(fs.readFileSync(path.join(w.dir, "HARD_KILL"), "utf8").startsWith(fleet.HARD_KILL_LATCH_MARKER), "the latch is on disk");
 
     // R4: lifting GLOBAL_HALT no longer clears it.
@@ -2551,15 +2553,17 @@ describe("reduce-only restart: a held armed bot with an open position is spawned
     assert.equal(s.bot().totalStarts, 1);
     assert.equal(s.of("BOT_HARD_KILL_LATCH_CLEARED").length, 0);
 
-    // Only the owner deleting HARD_KILL clears it; then the bot starts normally.
+    // R5 B-R5-1: lifting GLOBAL_HALT kept the bot's hard-kill HALT, so the owner deleting HARD_KILL alone clears the
+    // latch and the bot restarts reduce-only (wind-down); deleting the HALT too resumes normal trading.
+    assert.ok(fs.readFileSync(path.join(w.dir, "HALT"), "utf8").startsWith(fleet.HARD_KILL_HALT_MARKER));
     gasAt(w, s.clock.now); // the idle ticks aged the fixture's gas reading past its deadline
     fs.rmSync(path.join(w.dir, "HARD_KILL"));
     s.sup.tick();
     assert.equal(s.bot().hardKilled, null);
     assert.deepEqual(s.of("BOT_HARD_KILL_LATCH_CLEARED").map((e) => e.by), ["HARD_KILL_FILE_DELETED"]);
     idle(s, 2);
-    const normal = await waitFor(() => w.starts()[1], "the normal start after the owner deleted HARD_KILL");
-    assert.equal(normal.reduceOnly, null);
+    const windDown = await waitFor(() => w.starts()[1], "the reduce-only start after the owner deleted HARD_KILL");
+    assert.equal(windDown.reduceOnly, "1");
   });
 
   test("review R3 B-1 / R4: triggerGlobalHalt({ hardKill: true }) latches globally: no restart until the owner deletes <stateRoot>/HARD_KILL", async (t) => {
@@ -2611,7 +2615,7 @@ describe("reduce-only restart: a held armed bot with an open position is spawned
     assert.equal(s.of("BOT_REDUCE_ONLY_RESTART").length, 0);
     assert.deepEqual(s.of("BOT_REDUCE_ONLY_REFUSED").map((e) => e.reason), ["BOT_HARD_KILL_LATCH"]);
     const latch = s.sup.snapshot(s.clock.now).bots.meme_jito_bot.hard_kill_latch;
-    assert.deepEqual([latch.reason, latch.since_ms, latch.held_by, latch.persisted], ["SIGNER_COMPROMISE", s.bot().hardKilled.sinceMs, "HALT", true]);
+    assert.deepEqual([latch.reason, latch.since_ms, latch.held_by, latch.persisted], ["SIGNER_COMPROMISE", s.bot().hardKilled.sinceMs, "HARD_KILL_HALT", true]);
     assert.match(latch.file, /HARD_KILL$/);
 
     // R4: deleting the HALT alone does not clear it.
@@ -2821,6 +2825,138 @@ describe("reduce-only restart: a held armed bot with an open position is spawned
       assert.equal(s.bot().totalStarts, 5);
     });
   }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Review round 5 (W69): a hard-killed bot keeps its own HALT; HARD_KILL files are adopted, reported and alerted on
+  // ---------------------------------------------------------------------------------------------------------------
+
+  test("review R5 B-R5-1: hardKillBot during GLOBAL_HALT marks the bot's HALT; lifting GLOBAL_HALT keeps HALT + ENTRIES_OFF; deleting HARD_KILL alone restarts reduce-only", async (t) => {
+    const w = world(t);
+    w.goodGas();
+    const s = supervise(t, w);
+    s.sup.start("run");
+    await waitFor(() => w.starts()[0], "the normal start");
+    s.sup.triggerGlobalHalt("FLEET_PAUSE");
+    assert.equal(s.bot().state, "DRAINING");
+    assert.ok(fs.readFileSync(path.join(w.dir, "HALT"), "utf8").startsWith(fleet.HALT_MARKER), "the GLOBAL marker first");
+    assert.equal(s.sup.hardKillBot("meme_jito_bot", "SIGNER_COMPROMISE"), true);
+    assert.ok(fs.readFileSync(path.join(w.dir, "HALT"), "utf8").startsWith(fleet.HARD_KILL_HALT_MARKER), "old code: the GLOBAL marker stayed");
+    assert.equal(s.of("BOT_HALT_MARKED_HARD_KILL").length, 1);
+    await waitFor(() => !s.bot().alive(), "the hard-killed bot down");
+
+    s.sup.releaseOwnHaltMarkers(); // a direct call releases nothing of a hard-killed bot
+    fs.rmSync(path.join(w.stateRoot, "GLOBAL_HALT"));
+    s.clock.now += 100;
+    s.sup.tick();
+    assert.equal(fs.existsSync(path.join(w.dir, "HALT")), true, "old code: lifting GLOBAL_HALT deleted the hard-killed bot's HALT");
+    assert.equal(fs.existsSync(path.join(w.dir, "ENTRIES_OFF")), true, "old code: lifting GLOBAL_HALT deleted its ENTRIES_OFF");
+    assert.ok(s.of("HALT_MARKER_RELEASE_HELD").length >= 1);
+    assert.equal(s.of("HALT_MARKER_RELEASED").length, 0);
+    const latch = s.sup.snapshot(s.clock.now).bots.meme_jito_bot.hard_kill_latch;
+    assert.equal(latch.held_by, "HARD_KILL_HALT", "old code: held_by still said GLOBAL_HALT after it was lifted");
+
+    // The owner deletes HARD_KILL only: the latch clears and the bot winds down reduce-only, never in normal mode.
+    gasAt(w, s.clock.now);
+    fs.rmSync(path.join(w.dir, "HARD_KILL"));
+    idle(s, 2);
+    const windDown = await waitFor(() => w.starts()[1], "the restart after the owner deleted HARD_KILL");
+    assert.deepEqual([windDown.reduceOnly, windDown.memeEntriesOff, windDown.haltFile], ["1", "1", true], "old code: a normal armed start");
+    assert.equal(s.of("BOT_REDUCE_ONLY_RESTART").length, 1);
+  });
+
+  test("review R5 B-R5-1: hardKillBot under GLOBAL_HALT keeps the owner's own HALT text as it is", async (t) => {
+    const w = world(t);
+    w.goodGas();
+    const s = supervise(t, w);
+    s.sup.start("run");
+    await waitFor(() => w.starts()[0], "the normal start");
+    fs.writeFileSync(path.join(w.dir, "HALT"), "OWNER_HALT\n");
+    fs.writeFileSync(path.join(w.stateRoot, "GLOBAL_HALT"), "halt\n");
+    s.sup.tick();
+    s.sup.hardKillBot("meme_jito_bot", "SIGNER_COMPROMISE");
+    assert.equal(fs.readFileSync(path.join(w.dir, "HALT"), "utf8"), "OWNER_HALT\n");
+    assert.equal(s.bot().hardKilled.heldBy, "HALT");
+    await waitFor(() => !s.bot().alive(), "the hard-killed bot down");
+  });
+
+  test("review R5 B-R5-2a: a bot HARD_KILL file created at runtime is adopted as the latch, shown in status, alerted on and fails /health", async (t) => {
+    const w = world(t);
+    w.goodGas();
+    const s = supervise(t, w);
+    s.sup.start("run");
+    await waitFor(() => w.starts()[0], "the normal start");
+    const healthy = fleet.buildHealthSnapshot(s.sup.snapshot(s.clock.now));
+    assert.equal(healthy.hard_killed, false);
+    assert.equal(s.sup.snapshot(s.clock.now).bots.meme_jito_bot.hard_kill_file.present, false);
+
+    fs.writeFileSync(path.join(w.dir, "HARD_KILL"), "operator emergency hard kill\n");
+    s.clock.now += 100;
+    s.sup.tick();
+    assert.notEqual(s.bot().hardKilled, null, "old code: the file was never adopted");
+    assert.deepEqual(s.of("BOT_HARD_KILL_LATCH_ADOPTED").map((e) => e.bot), ["meme_jito_bot"]);
+    await waitFor(() => !s.bot().alive(), "stopped by the runtime HARD_KILL");
+    s.clock.now += 100;
+    s.sup.tick();
+    const snap = s.sup.snapshot(s.clock.now);
+    const bot = snap.bots.meme_jito_bot;
+    assert.equal(bot.state, "BOT_HALTED");
+    assert.equal(bot.hard_kill_latch.reason, "HARD_KILL_FILE");
+    assert.deepEqual([bot.hard_kill_file.present, bot.hard_kill_file.path.endsWith("HARD_KILL")], [true, true]);
+    const alert = new Map(s.sup.alertConditions(s.clock.now)).get("HALTED:meme_jito_bot");
+    assert.match(alert, /HARD_KILLED .*HARD_KILL file .*HARD_KILL is present/, `old code: "its HALT file is present": ${alert}`);
+    const health = fleet.buildHealthSnapshot(snap);
+    assert.deepEqual([health.ok, health.status, health.hard_killed, health.hard_killed_bots], [false, "HARD_KILLED", true, ["meme_jito_bot"]], "old code: 200 HEALTHY");
+    assert.ok(health.degraded_reasons.includes("HARD_KILLED"));
+    assert.ok(health.hard_kill_files.some((f) => f.endsWith("HARD_KILL")));
+    assert.equal(health.bots.meme_jito_bot.hard_killed, true);
+    // The HTTP endpoint follows ok: 503, naming the file.
+    const server = await fleet.startMetricsServer({ supervisor: () => s.sup.snapshot(s.clock.now), host: "127.0.0.1", port: 0 });
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.port}/health`);
+      const body = await res.json();
+      assert.deepEqual([res.status, body.status], [503, "HARD_KILLED"]);
+    } finally {
+      await server.close();
+    }
+
+    // The owner deletes it: the adopted latch clears and (no HALT was written for an owner's file) the bot starts normally.
+    gasAt(w, s.clock.now);
+    fs.rmSync(path.join(w.dir, "HARD_KILL"));
+    s.sup.tick();
+    assert.equal(s.bot().hardKilled, null);
+    idle(s, 2);
+    const normal = await waitFor(() => w.starts()[1], "the start after the owner deleted HARD_KILL");
+    assert.equal(normal.reduceOnly, null);
+    assert.equal(fleet.buildHealthSnapshot(s.sup.snapshot(s.clock.now)).hard_killed, false);
+  });
+
+  test("review R5 B-R5-2b: a fleet HARD_KILL (stale at start or created at runtime) is reported, alerted on and fails /health", async (t) => {
+    const w = world(t);
+    w.goodGas();
+    fs.writeFileSync(path.join(w.stateRoot, "HARD_KILL"), `${fleet.HARD_KILL_LATCH_MARKER} 2026-12-01T00:00:00Z reason=OLD_INCIDENT\n`);
+    const s = supervise(t, w);
+    s.sup.start("run");
+    idle(s, 3);
+    const snap = s.sup.snapshot(s.clock.now);
+    assert.equal(snap.bots.meme_jito_bot.state, "BOT_HALTED");
+    assert.equal(snap.global_halt.hard_kill_file.present, true);
+    const alerts = new Map(s.sup.alertConditions(s.clock.now));
+    assert.match(alerts.get("HALTED:meme_jito_bot"), /HARD_KILLED \(the fleet HARD_KILL file .*HARD_KILL is present/, "old code: blamed the HALT file");
+    assert.match(alerts.get("GLOBAL_HARD_KILL"), /fleet HARD_KILLED/);
+    const health = fleet.buildHealthSnapshot(snap);
+    assert.deepEqual([health.ok, health.status, health.global_hard_killed], [false, "HARD_KILLED", true], "old code: 200 HEALTHY with 0 running");
+    assert.equal(w.starts().length, 0);
+
+    // Deleted, then dropped again at runtime: adopted on the next tick.
+    fs.rmSync(path.join(w.stateRoot, "HARD_KILL"));
+    s.sup.tick();
+    assert.equal(s.sup.globalHardKilled, null);
+    fs.writeFileSync(path.join(w.stateRoot, "HARD_KILL"), "owner\n");
+    s.sup.tick();
+    assert.notEqual(s.sup.globalHardKilled, null, "old code: a runtime fleet HARD_KILL was never adopted");
+    assert.equal(s.of("GLOBAL_HARD_KILL_LATCH_ADOPTED").length, 1);
+    assert.equal(fleet.buildHealthSnapshot(s.sup.snapshot(s.clock.now)).status, "HARD_KILLED");
+  });
 
   test("the fleet table opts meme_jito_bot in, with its own entries-off switch, and no other bot", () => {
     const cfg = fleet.resolveConfig({ root: os.tmpdir() });
