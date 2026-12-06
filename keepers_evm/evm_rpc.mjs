@@ -1227,9 +1227,9 @@ export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS 
   const wallAndAnchorFuture =
     staleReason === "FUTURE_BLOCK_TIMESTAMP" &&
     (anchorFutureRaw || (anchorLeadS !== null && (anchorLeadS > FUTURE_SKEW_S || (anchorWallValid && anchorLeadS > 0))) ||
-      // review r9d: a wall clock already measured within FUTURE_SKEW_S of an attested head is not a slow clock, so it is a
-      // second clock against this head (a smaller-lead fork after a cold-start fork must not reach the slow-clock path)
-      (ev !== null && Number.isFinite(ev.anchorWallSkewS) && ev.anchorWallSkewS <= FUTURE_SKEW_S));
+      // review r9d: a wall clock already measured within FUTURE_SKEW_S of an attested head (and not stepped backward since)
+      // is not a slow clock, and a cold-start wall-future head disputed by a distinct wall-agreeing provider is two clocks too
+      (ev !== null && ((Number.isFinite(ev.anchorWallSkewS) && ev.anchorWallSkewS <= FUTURE_SKEW_S) || ev.coldWallDisputed === true)));
   if (httpDateFuture || anchorFuture || wallAndAnchorFuture || (staleReason !== null && staleReason !== "FUTURE_BLOCK_TIMESTAMP")) scan.withholdEvidence?.();
   // only the WALL clock says "future" (Date and anchor do not): this PC's clock may be slow, so the head may still
   // become evidence through one attestation-only batch
@@ -1369,8 +1369,10 @@ function chainHeadEvidence(health, chainId) {
     ev.anchorOffsetS = null;
     ev.anchorMonoS = null;
     ev.anchorWallSkewS = null;
-  } else if (!Number.isFinite(ev.anchorWallSkewS)) {
+    ev.anchorWallMonoS = null;
+  } else if (!Number.isFinite(ev.anchorWallSkewS) || !Number.isFinite(ev.anchorWallMonoS)) {
     ev.anchorWallSkewS = null;
+    ev.anchorWallMonoS = null;
   }
   health.set(key, ev);
   return ev;
@@ -1400,10 +1402,17 @@ function recordAttestedHead(ev, block, monoS, { reset = false, wallS = null, ske
     ev.anchorMonoS = monoS;
     // a skew that RELAXES the wall-clock fork checks (> FUTURE_SKEW_S) is recorded only when a distinct provider agreed
     // on this head's time; a lone wall-future head (e.g. a cold-start fork) leaves the previous skew in place
-    ev.anchorWallSkewS = skew === null ? null : recordableSkew ? skew : (ev.anchorWallSkewS ?? null);
+    if (skew === null) {
+      ev.anchorWallSkewS = null;
+      ev.anchorWallMonoS = null;
+    } else if (recordableSkew) {
+      ev.anchorWallSkewS = skew;
+      ev.anchorWallMonoS = wallS - monoS;
+    }
   } else if (ev.anchorWallSkewS === null && recordableSkew) {
     // review r9c P1: a skew still unknown (lone cold-start head) is learned from the next recordable attested head
     ev.anchorWallSkewS = skew;
+    ev.anchorWallMonoS = wallS - monoS;
   }
 }
 
@@ -1644,8 +1653,14 @@ export function makeFailoverEvmRpc(
     const tsOf = (v) => Number(v.block.timestamp);
     const dateFuture = (v) => v.httpDateS !== null && tsOf(v) - v.httpDateS > FUTURE_SKEW_S;
     let wallS = Number(now()) / 1000;
-    const wallSkewBase = chainEv.anchorWallSkewS !== null && chainEv.anchorWallSkewS > FUTURE_SKEW_S ? chainEv.anchorWallSkewS : 0;
-    const anchorWallKnownValid = chainEv.anchorWallSkewS !== null && chainEv.anchorWallSkewS <= FUTURE_SKEW_S;
+    const effectiveWallSkew = () => {
+      if (!Number.isFinite(chainEv.anchorWallSkewS)) return null;
+      if (!Number.isFinite(chainEv.anchorWallMonoS) || !Number.isFinite(wallS)) return chainEv.anchorWallSkewS;
+      return chainEv.anchorWallSkewS + (chainEv.anchorWallMonoS - (wallS - monoS));
+    };
+    const skewNow = effectiveWallSkew();
+    const wallSkewBase = skewNow !== null && skewNow > FUTURE_SKEW_S ? skewNow : 0;
+    const anchorWallKnownValid = skewNow !== null && skewNow <= FUTURE_SKEW_S;
     // the active head itself jumped ahead (its Date, the anchor, or the wall clock against a wall-valid anchor)
     const activeJumpedFuture = (v) => {
       const lead = leadOf(v) ?? -Infinity;
@@ -1710,14 +1725,7 @@ export function makeFailoverEvmRpc(
       Number.isFinite(wallS) &&
       tsOf(v) - wallS > FUTURE_SKEW_S &&
       verified.some((w) => w.idx !== v.idx && (dateVouches(w) || (hostOf[w.idx] !== hostOf[v.idx] && !dateFuture(w) && wallAgrees(w) && anchorCurrent(w))));
-    // review r9d: cold start (no anchor, no floor) - a wall-future head is demoted when a distinct provider's head agrees
-    // with the wall clock and trails it by at most maxAge: either head is then at most maxAge old in real time whichever
-    // clock is wrong, so choosing the wall-agreeing one cannot admit a head older than a slow-clock world would; a gap
-    // above maxAge (a 1 h slow clock next to a 1 h stale host) keeps the no-demotion rule.
-    const coldWallWitness = (v) =>
-      anchor === null && chainEv.maxNumber === null && Number.isFinite(wallS) && tsOf(v) - wallS > FUTURE_SKEW_S &&
-      verified.some((w) => hostOf[w.idx] !== hostOf[v.idx] && !dateFuture(w) && wallAgrees(w) && tsOf(v) - tsOf(w) <= maxAge);
-    const futureDated = (v) => dateFuture(v) || anchorFutureOf(v) || wallFutureVouched(v) || coldWallWitness(v);
+    const futureDated = (v) => dateFuture(v) || anchorFutureOf(v) || wallFutureVouched(v);
     const dated = verified.filter((v) => !futureDated(v));
     const eligible = dated.length ? dated : verified;
     let freshest = eligible[0].block.number;
@@ -1756,6 +1764,10 @@ export function makeFailoverEvmRpc(
     // is not trusted over the evidence that contradicted it
     const resetAnchor = anchorFutureOverride !== null || anchorStaleOverride !== null;
     const skewCorroborated = verified.some((w) => hostOf[w.idx] !== hostOf[chosen.idx] && Math.abs(tsOf(w) - tsOf(chosen)) <= FUTURE_SKEW_S);
+    const coldWallDisputed =
+      Number.isFinite(wallS) &&
+      tsOf(chosen) - wallS > FUTURE_SKEW_S &&
+      verified.some((w) => hostOf[w.idx] !== hostOf[chosen.idx] && !dateFuture(w) && wallAgrees(w) && tsOf(chosen) - tsOf(w) <= futureLead);
     const headEvidence = Object.freeze({
       floorNumber: chainEv.maxNumber,
       regressed: chainEv.maxNumber !== null && chosen.block.number + HEAD_REORG_TOLERANCE_BLOCKS < chainEv.maxNumber,
@@ -1767,7 +1779,8 @@ export function makeFailoverEvmRpc(
       anchorLeadS,
       anchorFutureOverride,
       anchorStaleOverride,
-      anchorWallSkewS: chainEv.anchorWallSkewS,
+      anchorWallSkewS: effectiveWallSkew(),
+      coldWallDisputed,
       httpDateS: chosen.httpDateS,
     });
     return makeScan(readers[idx], {
