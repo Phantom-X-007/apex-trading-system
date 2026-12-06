@@ -1,4 +1,6 @@
-# APEX Control Center
+# APEX Control Center (Legacy v1 Overview — Superseded)
+
+> **Superseded (2026-12-06):** For the current Control Center (`apex/app/static/v2/`, version in `apex/app/version.py`, 8 workspaces, 3 editions, `/api/live/*`, `/api/desk/*`, owner investor preview, and `OWNER_ONLY` RBAC), read **[`docs/CONTROL_CENTER_MAP.md`](CONTROL_CENTER_MAP.md)** and `apex/app/static/v2/DATA_MAP.md`. Kept below for legacy v1 history only.
 
 One local app to see and steer the whole system. Double-click **`APEX Control Center.bat`** in the repository root. It starts
 quietly in the background and opens `http://127.0.0.1:8765` in the browser; double-clicking again only reopens the page.

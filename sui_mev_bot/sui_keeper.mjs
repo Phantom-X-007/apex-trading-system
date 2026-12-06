@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
-  appendFileSync, closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync,
-  unlinkSync, writeFileSync,
+  appendFileSync, closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync,
+  renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -30,6 +30,7 @@ import {
   LANE_B_PROMOTION_REQUIRED,
   LIVE_BROADCAST_CAPABLE,
   MAX_BALANCE_CACHE_TTL_MS,
+  SUI_SIGNER_SEAM_SCHEMA,
   SuiLiveArmViolationError,
   acquireSuiSignerLock,
   checkHaltFiles,
@@ -43,6 +44,7 @@ import {
   enforceLiveArmingPreflight,
   parseAllowedPackages,
   resolveSignerSeam,
+  verifySignablePtb,
 } from './ptb_signer_seam.mjs';
 import { digestBytes } from './sui_bcs_ptb.mjs';
 import { loadSuiKeypairFromEnv } from './sui_ed25519_signer.mjs';
@@ -81,6 +83,19 @@ import {
   quoteSuiClmmSwap,
   scheduleParallelGasCoinLanes,
 } from './sui_flashloan_optimizer.mjs';
+import {
+  LIVE_BROADCAST_CAPABLE as SUI_SNAPSHOT_DECODER_LIVE_BROADCAST_CAPABLE,
+  SCHEMA as SUI_SNAPSHOT_DECODER_SCHEMA,
+  assertReadOnlyGraphqlQuery,
+  assertReadOnlyRpcMethod,
+  assertReadOnlyRpcRequest,
+  decodeClmmPoolSnapshot,
+  decodeDeepBookV3PoolSnapshot,
+  decodeFlashloanLenderSnapshot,
+  decodeSuiPoolSnapshot,
+  fetchReadOnlySuiObjects,
+  normalizeCanonicalSuiObjectId,
+} from './sui_pool_snapshot_decoder.mjs';
 
 const DRY_RUN = 'DRY_RUN_SUI_PTB_KEEPER';
 const SUI_TYPE = '0x2::sui::SUI';
@@ -90,6 +105,7 @@ const DEFAULT_POLL_MS = 250;
 export const BREAKER_STATE_FILE = 'breaker_state.json';
 export const COIN_QUARANTINES_FILE = 'coin_quarantines.json';
 export const MAX_ACCOUNTED_QUARANTINES = 2_048;
+export const MAX_CONSECUTIVE_UNRESOLVED = 3;
 const STATE_DIR = fileURLToPath(new URL('../state/paper/sui_mev_bot/', import.meta.url));
 const stringify = (value) => JSON.stringify(value, (_, entry) => typeof entry === 'bigint' ? entry.toString() : entry);
 
@@ -99,6 +115,11 @@ function amount(value, label, minimum = 1n) { return exactUint(value, label, min
 export function loadSuiConfig(env = process.env) {
   const armed = env.SUI_MEV_LIVE_ARMED ?? '0';
   if (armed !== '0' && armed !== '1') throw error('Invalid Sui live arming value');
+  const optimizerEnabledRaw = env.SUI_MEV_OPTIMIZER_ENABLED ?? '0';
+  if (optimizerEnabledRaw !== '0' && optimizerEnabledRaw !== '1') throw error('Invalid SUI_MEV_OPTIMIZER_ENABLED value');
+  const maxParallelLanes = Number(
+    exactUint(env.SUI_MEV_MAX_PARALLEL_LANES ?? String(SUI_DEFAULT_POOL_SIZE), 'max parallel lanes', 1n, BigInt(SUI_DEFAULT_POOL_SIZE)),
+  );
   const operator = env.SUI_MEV_OPERATOR ? normalizeAddress(env.SUI_MEV_OPERATOR) : null;
   const treasury = env.SUI_MEV_TREASURY ? normalizeAddress(env.SUI_MEV_TREASURY) : null;
   if ((operator && BigInt(operator) === 0n) || (treasury && BigInt(treasury) === 0n) ||
@@ -146,6 +167,9 @@ export function loadSuiConfig(env = process.env) {
     allowedPackages: Object.freeze([...allowedPackages]),
     allowLegacyJsonRpc: env.APEX_SUI_ALLOW_LEGACY_JSONRPC === '1',
     signerLockDir: env.SUI_MEV_SIGNER_LOCK_DIR ? resolve(env.SUI_MEV_SIGNER_LOCK_DIR) : DEFAULT_SIGNER_LOCK_DIR,
+    // Wave 68 Track 2: opt-in live optimizer & N=16 parallel multi-wave dispatch (disarmed unless SUI_MEV_LIVE_ARMED=1).
+    optimizerEnabled: optimizerEnabledRaw === '1',
+    maxParallelLanes,
   });
 }
 
@@ -445,7 +469,12 @@ export function createSuiBreaker({
       }
 
       opened = true;
-      const fields = { spentMist, quarantined: qLedger.quarantined };
+      const fields = {
+        spentMist,
+        quarantined: qLedger.quarantined,
+        unresolved: state.unresolved,
+        maxUnresolved: MAX_CONSECUTIVE_UNRESOLVED,
+      };
       if (halted) return { blocked: true, reason: 'HALT', ...fields };
       if (!tripped) return { blocked: false, reason: 'READY', ...fields };
       try {
@@ -467,16 +496,24 @@ export function createSuiBreaker({
       state.reverts.push({ at, mist: amount(mist, 'revert gas') });
       return { breakerDirty: true, quarantineDirty: false };
     }),
-    recordSubmission(pending, status, mist, fallbackBudget, nowMs) {
+    recordSubmission(pending, status, mist, fallbackBudget, nowMs, { preserveUnresolved = false } = {}) {
       return assessment(nowMs, (state, qLedger, at) => {
         const id = stringify([pending.fingerprint, pending.txDigest, pending.ptbId, pending.timestampMs]);
         // This state is committed before unlinking the pre-send journal. A crash can replay the transition.
         if (state.lastSubmission === id) return false;
-        if (status !== 'unresolved' && state.unresolved === 0 && (status !== 'failure' || mist <= 0n)) return false;
+        if (status !== 'unresolved') {
+          if (preserveUnresolved) {
+            if (status !== 'failure' || mist <= 0n) return false;
+            state.lastSubmission = id;
+            state.reverts.push({ at, mist });
+            return { breakerDirty: true, quarantineDirty: false };
+          }
+          if (state.unresolved === 0 && (status !== 'failure' || mist <= 0n)) return false;
+        }
         state.lastSubmission = id;
         let quarantineDirty = false;
         if (status === 'unresolved') {
-          state.unresolved = Math.min(3, state.unresolved + 1);
+          state.unresolved = Math.min(MAX_CONSECUTIVE_UNRESOLVED, state.unresolved + 1);
           if (pending.gasCoinId) {
             const added = mergeQuarantineEntries(qLedger.quarantined, [{
               coinId: pending.gasCoinId,
@@ -495,6 +532,13 @@ export function createSuiBreaker({
         }
         // Crash-safe order: persist coin_quarantines.json FIRST, then breaker_state.json, before unlinking submission_pending.
         return { breakerDirty: true, quarantineDirty, writeOrder: 'quarantine_first' };
+      });
+    },
+    clearUnresolvedOnCleanWave(nowMs = Date.now()) {
+      return assessment(nowMs, (state) => {
+        if (state.tripped || state.unresolved === 0) return false;
+        state.unresolved = 0;
+        return { breakerDirty: true, quarantineDirty: false };
       });
     },
     quarantines(nowMs) {
@@ -596,6 +640,331 @@ function observedProfit(inspection, ptb) {
   return profit;
 }
 
+function canonicalSharedObjectId(raw) {
+  const s = String(raw ?? '').trim();
+  if (/^0x[0-9a-fA-F]{1,64}$/.test(s)) return normalizeAddress(s);
+  return s;
+}
+
+function isRawSuiObjectSnapshot(item) {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  if (item.rawObject || item.object) return true;
+  if (item.data && typeof item.data === 'object' && (item.data.content?.fields || item.data.objectId)) return true;
+  if (item.content && typeof item.content === 'object' && item.content.fields) return true;
+  if (item.asMoveObject && typeof item.asMoveObject === 'object') return true;
+  if (item.json && typeof item.json === 'object' && (item.objectId || item.address)) return true;
+  return false;
+}
+
+function decodeOptimizerPoolEntry(rawEntry) {
+  if (!isRawSuiObjectSnapshot(rawEntry)) return rawEntry;
+  const rawObj = rawEntry.rawObject ?? rawEntry.object ?? rawEntry;
+  const opts = rawEntry.rawObject || rawEntry.object ? rawEntry : {};
+  const moveType = String(
+    rawObj?.data?.content?.type ??
+    rawObj?.data?.type ??
+    rawObj?.content?.type ??
+    rawObj?.asMoveObject?.contents?.type?.repr ??
+    rawObj?.type ??
+    '',
+  ).toLowerCase();
+  const isDeepBook = String(opts.kind ?? '').toLowerCase() === 'clob' ||
+    String(opts.venue ?? '').toLowerCase() === 'deepbook_v3' ||
+    moveType.includes('deepbook');
+  return isDeepBook ? decodeDeepBookV3PoolSnapshot(rawObj, opts) : decodeClmmPoolSnapshot(rawObj, opts);
+}
+
+function decodeOptimizerLenderEntry(rawEntry) {
+  if (!isRawSuiObjectSnapshot(rawEntry)) return rawEntry;
+  const rawObj = rawEntry.rawObject ?? rawEntry.object ?? rawEntry;
+  const opts = rawEntry.rawObject || rawEntry.object ? rawEntry : {};
+  return decodeFlashloanLenderSnapshot(rawObj, opts);
+}
+
+function mergeOpportunitySharedObjects(entry, optimization, ptb) {
+  const byId = new Map();
+  const addShared = (rawId, rawVersion = 1n, mutable = true) => {
+    if (rawId === undefined || rawId === null || String(rawId).trim() === '') return;
+    const oid = canonicalSharedObjectId(rawId);
+    let ver = 1n;
+    try {
+      ver = rawVersion !== undefined && rawVersion !== null
+        ? amount(typeof rawVersion === 'number' && Number.isSafeInteger(rawVersion) ? BigInt(rawVersion) : rawVersion, 'shared version', 1n)
+        : 1n;
+    } catch {
+      ver = 1n;
+    }
+    const prev = byId.get(oid);
+    if (!prev) {
+      byId.set(oid, { version: ver, mutable: Boolean(mutable) });
+    } else {
+      byId.set(oid, {
+        version: ver > prev.version ? ver : prev.version,
+        mutable: prev.mutable || Boolean(mutable),
+      });
+    }
+  };
+
+  if (Array.isArray(entry?.sharedObjects)) {
+    for (const item of entry.sharedObjects) {
+      if (Array.isArray(item) && item.length >= 2) {
+        addShared(item[0], item[1], item.length >= 3 ? Boolean(item[2]) : true);
+      } else if (item && typeof item === 'object') {
+        addShared(item.objectId ?? item.object_id ?? item.id, item.version ?? item.initialSharedVersion ?? 1n, item.mutable !== false);
+      } else if (typeof item === 'string') {
+        addShared(item, 1n, true);
+      }
+    }
+  }
+  if (Array.isArray(entry?.mutableSharedObjectIds)) {
+    for (const id of entry.mutableSharedObjectIds) addShared(id, 1n, true);
+  }
+  if (Array.isArray(entry?.readonlySharedObjectIds)) {
+    for (const id of entry.readonlySharedObjectIds) addShared(id, 1n, false);
+  }
+  if (Array.isArray(ptb?.inputs)) {
+    for (const inp of ptb.inputs) {
+      if (inp?.kind === 'shared' && inp.objectId) {
+        addShared(inp.objectId, inp.initialSharedVersion ?? 1n, inp.mutable !== false);
+      }
+    }
+  }
+  if (optimization) {
+    if (optimization.poolId) {
+      addShared(optimization.poolId, optimization.initialSharedVersion ?? 1n, true);
+    }
+    for (const hop of optimization.cycle?.hopQuotes ?? []) {
+      for (const alloc of hop.allocations ?? []) {
+        if (alloc.poolId) addShared(alloc.poolId, 1n, true);
+      }
+    }
+  }
+
+  return [...byId.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([objectId, info]) => [objectId, info.version, info.mutable]);
+}
+
+function isOptimizerCandidateEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  if (entry.kind === 'optimizer' || entry.kind === 'flashloan_arb') return true;
+  if (entry.optimizer && typeof entry.optimizer === 'object') return true;
+  if (Array.isArray(entry.lenders) && (Array.isArray(entry.legs) || typeof entry.evaluateCycle === 'function')) return true;
+  return false;
+}
+
+function samePtbArgRef(a, b) {
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Object.hasOwn(a, 'input') || Object.hasOwn(b, 'input')) {
+    return Object.hasOwn(a, 'input') && Object.hasOwn(b, 'input') && a.input === b.input;
+  }
+  return Object.hasOwn(a, 'result') && Object.hasOwn(b, 'result') &&
+    a.result === b.result && a.index === b.index;
+}
+
+/**
+ * Deterministically verifies prebuilt / builder-supplied PTB parity (P1-3):
+ *   1. Re-encodes `ptb` via `encodePtb(ptb)` (also validating hot-potato receipt balance).
+ *   2. If `suppliedBytes` is present, requires exact base64 byte identity (`suppliedBytes === canonicalBytes`).
+ *   3. Verifies `ptb.treasury` and every `TransferObjects` destination equal `expectedTreasury`.
+ *   4. Verifies `ptb.profitResult` points to `0x2::coin::value<ptb.assetType>` on the exact coin
+ *      enforced by the preceding `SplitCoins`/`MergeCoins` profit-floor guard matching `ptb.minProfitUnits`
+ *      and transferred to `expectedTreasury` (closing metadata & coin-substitution spoofing).
+ *   5. When `allowedPackages` is non-empty, additionally runs `verifySignablePtb`.
+ */
+function verifyPrebuiltPtbParity(ptb, suppliedBytes, expectedTreasury, allowedPackages = []) {
+  if (!ptb || typeof ptb !== 'object') throw error('PTB_INVALID');
+  const canonicalBytes = encodePtb(ptb);
+  if (suppliedBytes !== undefined && suppliedBytes !== null) {
+    if (typeof suppliedBytes !== 'string' || suppliedBytes !== canonicalBytes) {
+      throw error('PTB_BYTES_MISMATCH');
+    }
+  }
+  const treasuryNorm = normalizeAddress(expectedTreasury);
+  if (!ptb.treasury || normalizeAddress(ptb.treasury) !== treasuryNorm) {
+    throw error('PTB_TREASURY_MISMATCH');
+  }
+  if (typeof ptb.assetType !== 'string' || !ptb.assetType.trim()) {
+    throw error('PTB_ASSET_TYPE_MISSING');
+  }
+  const minProfitUnits = exactUint(ptb.minProfitUnits, 'minimum profit', 1n);
+  if (!Number.isInteger(ptb.profitResult) || ptb.profitResult < 2 || ptb.profitResult >= ptb.commands.length) {
+    throw error('PTB_PROFIT_RESULT_INVALID');
+  }
+  const valueCmd = ptb.commands[ptb.profitResult];
+  if (valueCmd?.kind !== 'MoveCall' || typeof valueCmd.target !== 'string') {
+    throw error('PTB_PROFIT_RESULT_INVALID');
+  }
+  const targetParts = valueCmd.target.split('::');
+  if (targetParts.length !== 3 || normalizeAddress(targetParts[0]) !== normalizeAddress('0x2') ||
+      targetParts[1] !== 'coin' || targetParts[2] !== 'value') {
+    throw error('PTB_PROFIT_RESULT_INVALID');
+  }
+  if (!Array.isArray(valueCmd.typeArgs) || valueCmd.typeArgs.length !== 1 ||
+      valueCmd.typeArgs[0].trim() !== ptb.assetType.trim() ||
+      !Array.isArray(valueCmd.args) || valueCmd.args.length !== 1) {
+    throw error('PTB_PROFIT_RESULT_INVALID');
+  }
+  const profitCoinArg = valueCmd.args[0];
+
+  // Verify on-chain SplitCoins + MergeCoins profit floor operates on the same coin & matches `ptb.minProfitUnits`.
+  const floorSplitIdx = ptb.profitResult - 2;
+  const floorMergeIdx = ptb.profitResult - 1;
+  const splitCmd = ptb.commands[floorSplitIdx];
+  const mergeCmd = ptb.commands[floorMergeIdx];
+  const splitAmtInputIdx = splitCmd?.kind === 'SplitCoins' && splitCmd.amounts?.length === 1
+    ? splitCmd.amounts[0]?.input
+    : null;
+  const splitAmtInput = Number.isInteger(splitAmtInputIdx) ? ptb.inputs[splitAmtInputIdx] : null;
+  if (splitAmtInput?.kind !== 'pure' || splitAmtInput.type !== 'u64' ||
+      exactUint(splitAmtInput.value, 'on-chain profit floor', 1n) !== minProfitUnits ||
+      !samePtbArgRef(splitCmd.coin, profitCoinArg)) {
+    throw error('PTB_PROFIT_FLOOR_MISMATCH');
+  }
+  if (mergeCmd?.kind !== 'MergeCoins' || !Array.isArray(mergeCmd.sources) || mergeCmd.sources.length !== 1 ||
+      mergeCmd.sources[0]?.result !== floorSplitIdx || mergeCmd.sources[0]?.index !== 0 ||
+      !samePtbArgRef(mergeCmd.destination, profitCoinArg)) {
+    throw error('PTB_PROFIT_FLOOR_MISMATCH');
+  }
+
+  // Verify every TransferObjects destination is a pure address matching expectedTreasury and transfers profitCoinArg.
+  let transferCount = 0;
+  let transfersProfitCoin = false;
+  for (const cmd of ptb.commands) {
+    if (cmd?.kind !== 'TransferObjects') continue;
+    transferCount += 1;
+    const addrIdx = cmd.address?.input;
+    const addrInput = Number.isInteger(addrIdx) ? ptb.inputs[addrIdx] : null;
+    if (addrInput?.kind !== 'pure' || addrInput.type !== 'address' ||
+        normalizeAddress(addrInput.value) !== treasuryNorm) {
+      throw error('PTB_TREASURY_MISMATCH');
+    }
+    if (Array.isArray(cmd.objects) && cmd.objects.some((obj) => samePtbArgRef(obj, profitCoinArg))) {
+      transfersProfitCoin = true;
+    }
+  }
+  if (transferCount === 0 || !transfersProfitCoin) throw error('PTB_TREASURY_TRANSFER_REQUIRED');
+
+  if (Array.isArray(allowedPackages) && allowedPackages.length > 0) {
+    const check = verifySignablePtb(canonicalBytes, {
+      treasury: treasuryNorm,
+      allowedPackages: new Set(allowedPackages),
+    });
+    if (!check.ok) throw error(`PTB_SAFETY_REJECTED:${check.problems.join(',')}`);
+  }
+
+  return { ptb, bytes: canonicalBytes };
+}
+
+/**
+ * Pure exact-BigInt evaluation of a single candidate against `sui_pool_snapshot_decoder.mjs`
+ * and `sui_flashloan_optimizer.mjs` (`optimizeSuiFlashloan` + multi-hop split-route solver).
+ */
+function evaluateOptimizerCandidate(entry, { gasPrice, config }) {
+  const spec = entry.optimizer && typeof entry.optimizer === 'object' ? entry.optimizer : entry;
+  const decoderRejections = [];
+
+  const rawLenders = Array.isArray(spec.lenders) ? spec.lenders : [];
+  if (rawLenders.length === 0) {
+    return { ok: false, reason: 'NO_USABLE_LENDERS', optimization: null, decoderRejections };
+  }
+  const decodedLenders = [];
+  for (let i = 0; i < rawLenders.length; i += 1) {
+    try {
+      decodedLenders.push(decodeOptimizerLenderEntry(rawLenders[i]));
+    } catch (err) {
+      decoderRejections.push({ kind: 'lender', index: i, code: err?.code ?? 'LENDER_DECODE_FAILED' });
+    }
+  }
+  if (decodedLenders.length === 0) {
+    return { ok: false, reason: 'NO_USABLE_LENDERS', optimization: null, decoderRejections };
+  }
+
+  let decodedLegs = null;
+  if (Array.isArray(spec.legs)) {
+    decodedLegs = [];
+    for (let li = 0; li < spec.legs.length; li += 1) {
+      const legRaw = spec.legs[li];
+      const legList = Array.isArray(legRaw)
+        ? legRaw
+        : (legRaw && typeof legRaw === 'object' && Array.isArray(legRaw.pools) ? legRaw.pools : [legRaw]);
+      const legDecoded = [];
+      for (let pi = 0; pi < legList.length; pi += 1) {
+        try {
+          legDecoded.push(decodeOptimizerPoolEntry(legList[pi]));
+        } catch (err) {
+          decoderRejections.push({ kind: 'pool', legIndex: li, poolIndex: pi, code: err?.code ?? 'POOL_DECODE_FAILED' });
+        }
+      }
+      if (legDecoded.length === 0) {
+        const lastCode = decoderRejections.at(-1)?.code ?? 'POOL_DECODE_FAILED';
+        return { ok: false, reason: lastCode, optimization: null, decoderRejections };
+      }
+      decodedLegs.push(legDecoded);
+    }
+  }
+
+  const refGas = exactUint(gasPrice, 'reference gas price', 1n);
+  let estimatedComp;
+  let estimatedStorage = 0n;
+  const rawComp = spec.computationCostMist ?? entry.computationCostMist;
+  const rawStorage = spec.storageCostMist ?? entry.storageCostMist;
+  const rawGas = spec.gasCostMist ?? entry.gasCostMist;
+  if (rawComp !== undefined && rawComp !== null) {
+    estimatedComp = exactUint(rawComp, 'computation cost', 1n);
+    estimatedStorage = rawStorage !== undefined && rawStorage !== null ? exactUint(rawStorage, 'storage cost', 0n) : 0n;
+  } else if (rawGas !== undefined && rawGas !== null) {
+    const g = exactUint(rawGas, 'gas cost', 0n);
+    estimatedComp = g > 0n ? g : 1n;
+    estimatedStorage = 0n;
+  } else {
+    estimatedComp = refGas * 1_000n;
+    estimatedStorage = 0n;
+  }
+  const baseGasMist = estimatedComp + estimatedStorage;
+
+  const opt = optimizeSuiFlashloan({
+    lenders: decodedLenders,
+    legs: decodedLegs,
+    evaluateCycle: typeof spec.evaluateCycle === 'function' ? spec.evaluateCycle : null,
+    minBorrow: spec.minBorrow ?? 1n,
+    maxBorrow: spec.maxBorrow ?? null,
+    gasCostMist: baseGasMist,
+    minNetProfitMist: config.minNetProfitMist,
+    valuation: spec.valuation ?? entry.valuation ?? null,
+    allowSplit: spec.allowSplit !== false,
+    requireFullFill: spec.requireFullFill !== false,
+  });
+
+  if (!opt.ok || !opt.best) {
+    return {
+      ok: false,
+      reason: opt.reason ?? 'NO_PROFITABLE_LENDER',
+      optimization: null,
+      optResult: opt,
+      decoderRejections,
+      estimatedComp,
+      estimatedStorage,
+      baseGasMist,
+    };
+  }
+
+  // Reconcile lender-specific gas overhead into computationCost so grossEdgeMist - grossGasMist === opt.best.netProfitMist.
+  const totalGasMist = opt.best.gasCostMist;
+  const effectiveComp = totalGasMist > estimatedStorage ? totalGasMist - estimatedStorage : 1n;
+  const effectiveGrossGas = effectiveComp + estimatedStorage;
+  return {
+    ok: true,
+    reason: 'OPTIMAL_FLASHLOAN_FOUND',
+    optimization: opt.best,
+    optResult: opt,
+    decoderRejections,
+    estimatedComp: effectiveComp,
+    estimatedStorage,
+    baseGasMist: effectiveGrossGas,
+  };
+}
+
 export function createSuiKeeper({
   config = loadSuiConfig(),
   rpc = createSuiStreamingTransport({
@@ -627,6 +996,7 @@ export function createSuiKeeper({
   gasPool = null,
   signer,
   verifyTreasury,
+  ptbSubmissionSeam = null,
   haltFiles = null,
   now = Date.now,
   gasTelemetry = createSuiGasTelemetry({ now, floorMist: config.minOperatorSui ?? 1_000_000_000n }),
@@ -634,6 +1004,10 @@ export function createSuiKeeper({
   soakMetrics = new SoakMetrics({ nowFn: now }),
 } = {}) {
   const pending = join(config.stateDir, 'submission_pending');
+  const usingInjectedSeam = Boolean(ptbSubmissionSeam && typeof ptbSubmissionSeam === 'object');
+  const seamRequiresCompiledPtb = !usingInjectedSeam ||
+    ptbSubmissionSeam.schema === SUI_SIGNER_SEAM_SCHEMA ||
+    ptbSubmissionSeam.requiresCompiledPtb === true;
   const liveSignerWired = Boolean(signer && typeof signer === 'object' && signer.liveSigner === true);
   const armedHaltFiles = haltFiles ?? defaultSuiHaltFiles(config.stateDir);
   // Wave 58: a configured operator NEVER gets invented `sui_gas_coin_NN` ids. Real coin refs are loaded lazily
@@ -672,7 +1046,9 @@ export function createSuiKeeper({
       if (!fresh(head.timestamp)) return;
       gasPoolResyncEpoch = head.epoch != null ? String(head.epoch) : gasPoolResyncEpoch;
       const coins = await SuiGasCoinPoolN16.loadCoinsByIds(rpc, targetIds, { owner: config.operator });
-      const retained = locked.size ? await submissionSeam.resyncQuarantinedCoins(coins, head.epoch) : locked;
+      const retained = locked.size && typeof submissionSeam.resyncQuarantinedCoins === 'function'
+        ? await submissionSeam.resyncQuarantinedCoins(coins, head.epoch)
+        : locked;
       activeGasPool?.resyncCoins(coins, retained);
       return locked.size > 0;
     } catch {
@@ -710,6 +1086,7 @@ export function createSuiKeeper({
   let telemetryFault = false;
   let unsubscribeStream = null;
   let tickSeq = 0;
+  let pendingWaveHadUnresolved = false;
 
   const fresh = (timestamp) => {
     const age = epochMs(now()) - epochMs(timestamp);
@@ -718,6 +1095,7 @@ export function createSuiKeeper({
 
   function liveBroadcastCapableNow() {
     if (!config.liveArmed) return LIVE_BROADCAST_CAPABLE;
+    if (usingInjectedSeam) return ptbSubmissionSeam.ready === true;
     if (!resolveSignerSeam({ signer, verifyTreasury }).ready) return false;
     return liveSignerWired ? signer.broadcastCapable === true : true;
   }
@@ -790,11 +1168,39 @@ export function createSuiKeeper({
     return refreshed.head;
   }
 
-  function gate() {
+  /**
+   * ALWAYS lists `submission_pending` AND every `submission_pending.lane_<N>` file in strict numeric
+   * lane order (`submission_pending`, `lane_0`, `lane_1`, `lane_2`, ..., `lane_10`), regardless of
+   * `config.optimizerEnabled` (P0-1: prevents gas-coin equivocation if restarted with optimizer off!).
+   */
+  function listPendingFiles() {
+    const files = [];
+    if (stat(pending)) files.push(pending);
+    const laneEntries = [];
+    try {
+      for (const name of readdirSync(config.stateDir)) {
+        const match = /^submission_pending\.lane_(\d+)$/.exec(name);
+        if (!match) continue;
+        const full = join(config.stateDir, name);
+        if (stat(full)) laneEntries.push({ laneNum: Number(match[1]), full });
+      }
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw error('Cannot inspect Sui pending lane directory');
+    }
+    laneEntries.sort((a, b) => a.laneNum - b.laneNum);
+    for (const item of laneEntries) files.push(item.full);
+    return files;
+  }
+
+  function gateForLane(lanePendingFile = null) {
     if (telemetryFault) return 'TELEMETRY_WRITE_FAILED';
     const state = breaker.status(now());
     if (state.blocked) return state.reason;
-    if (stat(pending)) return 'SUBMISSION_RECONCILIATION_REQUIRED';
+    if (lanePendingFile !== null) {
+      if (stat(lanePendingFile)) return 'SUBMISSION_RECONCILIATION_REQUIRED';
+    } else if (listPendingFiles().length > 0) {
+      return 'SUBMISSION_RECONCILIATION_REQUIRED';
+    }
     // Armed (live signer OR external callback signer): enforce fail-closed GLOBAL_HALT + HALT probes.
     if (config.liveArmed) {
       const halt = liveSignerWired && typeof signer.haltStatus === 'function'
@@ -803,6 +1209,10 @@ export function createSuiKeeper({
       if (halt.halted) return halt.reason;
     }
     return null;
+  }
+
+  function gate() {
+    return gateForLane(null);
   }
 
   function snapshotFresh(row, head) {
@@ -877,25 +1287,65 @@ export function createSuiKeeper({
     }
   }
 
-  const submissionSeam = createPtbSubmissionSeam({
-    config,
-    gasPool: () => activeGasPool,
-    breaker,
-    pendingPath: pending,
-    signer,
-    verifyTreasury,
-    now,
-    gate,
-    snapshotFresh,
-    getFreshHead,
-    // Durable pre-send journal: fsync'd temp file published by an exclusive hard link + directory fsync.
-    writeExclusive: (path, body) => durableAtomicWrite(path, body, { exclusive: true }),
-    unlink: unlinkSync,
-    valueInMist,
-    onSettled: () => {
-      cachedBalance = null; // Invalidate operator balance cache immediately after any settled tx
-    },
-  });
+  /** Wave-safe breaker wrapper: preserves `state.unresolved` during concurrent multi-lane dispatch/reconciliation (P1-2). */
+  function createWavePreservingBreaker(baseBreaker) {
+    return Object.freeze({
+      status: (atMs) => baseBreaker.status(atMs),
+      recordRevert: (mist, atMs) => baseBreaker.recordRevert(mist, atMs),
+      recordSubmission: (pendingReq, outcomeStatus, mist, fallbackBudget, atMs) =>
+        baseBreaker.recordSubmission(pendingReq, outcomeStatus, mist, fallbackBudget, atMs, { preserveUnresolved: true }),
+      quarantines: (atMs) => baseBreaker.quarantines(atMs),
+      observeQuarantinedCoin: (entry, obs, atMs) => baseBreaker.observeQuarantinedCoin(entry, obs, atMs),
+    });
+  }
+
+  /** Read-through gasPool observer proxy capturing the exact `leasedGasCoinId` reserved by `createPtbSubmissionSeam` (P2-6). */
+  function createLeaseObserverGasPool(onReserved) {
+    return () => {
+      if (!activeGasPool) return null;
+      return new Proxy(activeGasPool, {
+        get(target, prop) {
+          if (prop === 'reservePtb') {
+            return (opts) => {
+              const res = target.reservePtb(opts);
+              if (res?.reserved) onReserved(res);
+              return res;
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    };
+  }
+
+  function buildDefaultSubmissionSeam(
+    pendingFile = pending,
+    laneGate = gate,
+    { laneBreaker = breaker, laneGasPool = null, laneSigner = signer } = {},
+  ) {
+    return createPtbSubmissionSeam({
+      config,
+      gasPool: laneGasPool ?? (() => activeGasPool),
+      breaker: laneBreaker,
+      pendingPath: pendingFile,
+      signer: laneSigner,
+      verifyTreasury,
+      now,
+      gate: laneGate,
+      snapshotFresh,
+      getFreshHead,
+      // Durable pre-send journal: fsync'd temp file published by an exclusive hard link + directory fsync.
+      writeExclusive: (path, body) => durableAtomicWrite(path, body, { exclusive: true }),
+      unlink: unlinkSync,
+      valueInMist,
+      onSettled: () => {
+        cachedBalance = null; // Invalidate operator balance cache immediately after any settled tx
+      },
+    });
+  }
+
+  const submissionSeam = usingInjectedSeam ? ptbSubmissionSeam : buildDefaultSubmissionSeam(pending, gate);
 
   async function warmup() {
     // Startup reconciliation of a crash-left `submission_pending` lock.
@@ -1122,14 +1572,22 @@ export function createSuiKeeper({
     gasPrice = amount(gasPrice, 'reference gas price').toString();
 
     // -------------------------------------------------------------------------
-    // Local Synchronous Pre-Screen & PTB Compilation (0 RTTs)
+    // Local Synchronous Pre-Screen, Live Optimizer Evaluation & PTB Compilation (0 RTTs)
     //   - Freshness check
+    //   - When SUI_MEV_OPTIMIZER_ENABLED=1: decodes raw Sui pool/lender snapshots via
+    //     sui_pool_snapshot_decoder.mjs & runs optimizeSuiFlashloan (multi-lender + split-route)
     //   - DeepBook V3 exact BigInt lot_size / min_size CLOB abort pre-screen
     //   - PTB compilation & deterministic BCS TransactionKind encoding
     // -------------------------------------------------------------------------
     const prepared = [];
+    const optimizerDirectCandidates = [];
+    const optimizerRejections = [];
+    let optimizerEvaluatedCount = 0;
+    let ptbBytesRejectedCount = 0;
+
     for (let idx = 0; idx < entries.length; idx += 1) {
       const entry = entries[idx];
+      const entryId = entry?.id ?? entry?.routeId ?? `sui_opt_${head.seq.toString()}_${idx + 1}`;
       try {
         const seq = amount(entry?.checkpoint, 'candidate checkpoint', 0n);
         const oracleMs = epochMs(entry.oracleMs);
@@ -1142,19 +1600,159 @@ export function createSuiKeeper({
           continue;
         }
 
-        const build = entry.kind === 'lst' ? buildDeepBookLstArbPtb
-          : entry.kind === 'lending' ? buildLendingLiquidationPtb : null;
-        if (!build) throw error('Invalid Sui candidate kind');
+        let optimization = null;
+        let optEval = null;
+        if (config.optimizerEnabled && isOptimizerCandidateEntry(entry)) {
+          optimizerEvaluatedCount += 1;
+          optEval = evaluateOptimizerCandidate(entry, { gasPrice, config });
+          if (!optEval.ok || !optEval.optimization) {
+            report.rejected += 1;
+            optimizerRejections.push({
+              index: idx,
+              id: entryId,
+              reason: optEval.reason ?? 'OPTIMIZER_NO_PROFITABLE_LENDER',
+              decoderRejections: optEval.decoderRejections ?? [],
+            });
+            continue;
+          }
+          optimization = optEval.optimization;
+        }
 
-        const ptb = build({ ...entry.plan, treasury: config.treasury });
-        const bytes = encodePtb(ptb);
-        prepared.push({ index: idx, entry, seq, oracleMs, ptb, bytes, prescreen });
-      } catch {
+        const hasClassicPlan = (entry.kind === 'lst' || entry.kind === 'lending') && entry.plan;
+        const hasPlanBuilder = config.optimizerEnabled && typeof entry.buildPtb === 'function';
+        const hasPrebuiltPtb = config.optimizerEnabled && entry.ptb && typeof entry.bytes === 'string';
+
+        if (hasClassicPlan || hasPlanBuilder || hasPrebuiltPtb) {
+          let ptb;
+          let bytes;
+          if (hasPrebuiltPtb) {
+            // P1-3: NEVER trust untrusted `entry.bytes` from a candidate feed without deterministic
+            // byte-for-byte parity against `encodePtb(entry.ptb)` + treasury & profit-floor checks!
+            const verified = verifyPrebuiltPtbParity(entry.ptb, entry.bytes, config.treasury, config.allowedPackages);
+            ptb = verified.ptb;
+            bytes = verified.bytes;
+          } else if (hasPlanBuilder) {
+            const built = entry.buildPtb(optimization, { treasury: config.treasury, head, gasPrice });
+            const rawPtb = built?.ptb ?? built;
+            const rawBytes = typeof built?.bytes === 'string' ? built.bytes : null;
+            const verified = verifyPrebuiltPtbParity(rawPtb, rawBytes, config.treasury, config.allowedPackages);
+            ptb = verified.ptb;
+            bytes = verified.bytes;
+          } else {
+            const build = entry.kind === 'lst' ? buildDeepBookLstArbPtb : buildLendingLiquidationPtb;
+            const plan = optimization && entry.syncOptimizedBorrow === true && entry.plan?.flash
+              ? { ...entry.plan, flash: { ...entry.plan.flash, amount: optimization.borrowAmount.toString() } }
+              : entry.plan;
+            ptb = build({ ...plan, treasury: config.treasury });
+            bytes = encodePtb(ptb);
+          }
+          const mergedShared = config.optimizerEnabled
+            ? mergeOpportunitySharedObjects(entry, optimization, ptb)
+            : (Array.isArray(entry.sharedObjects) ? entry.sharedObjects : []);
+          prepared.push({
+            index: idx,
+            entry,
+            seq,
+            oracleMs,
+            ptb,
+            bytes,
+            prescreen,
+            optimization,
+            sharedObjects: mergedShared,
+          });
+          continue;
+        }
+
+        if (config.optimizerEnabled && optimization) {
+          // P2-7: When armed with a compiled-PTB seam, exclude optimizer-only candidates that lack an
+          // executable PTB BEFORE Wave-0 lane scheduling, gas leasing, or counting in `report.profitable`!
+          if (config.liveArmed && seamRequiresCompiledPtb) {
+            ptbBytesRejectedCount += 1;
+            report.rejected += 1;
+            optimizerRejections.push({
+              index: idx,
+              id: entryId,
+              reason: 'PTB_BYTES_REQUIRED',
+            });
+            continue;
+          }
+          const grossEdgeMist = optimization.grossProfitMist;
+          if (grossEdgeMist <= 0n || optimization.netProfitMist < config.minNetProfitMist) {
+            report.rejected += 1;
+            optimizerRejections.push({
+              index: idx,
+              id: entryId,
+              reason: 'NET_PROFIT_BELOW_MINIMUM',
+            });
+            continue;
+          }
+          const mergedShared = mergeOpportunitySharedObjects(entry, optimization, null);
+          const item = {
+            index: idx,
+            entry,
+            seq,
+            oracleMs,
+            ptb: null,
+            bytes: null,
+            prescreen,
+            optimization,
+            sharedObjects: mergedShared,
+          };
+          optimizerDirectCandidates.push({
+            item,
+            profit: optimization.grossProfitUnits,
+            grossEdgeMist,
+            quote: {
+              ok: true,
+              gasMist: optEval.baseGasMist,
+              directNetMist: optimization.netProfitMist,
+            },
+            grossGasMist: optEval.baseGasMist,
+            computationCost: optEval.estimatedComp,
+            optimization,
+          });
+          continue;
+        }
+
+        throw error('Invalid Sui candidate kind');
+      } catch (err) {
         report.rejected += 1;
+        if (config.optimizerEnabled) {
+          optimizerRejections.push({
+            index: idx,
+            id: entryId,
+            reason: redactUrl(err?.message ?? 'CANDIDATE_REJECTED'),
+          });
+        }
       }
     }
 
-    if (!prepared.length) return finalizeMetrics(report.reason);
+    if (!prepared.length && !optimizerDirectCandidates.length) {
+      if (config.optimizerEnabled) {
+        report.optimizerEnabled = true;
+        report.maxParallelLanes = config.maxParallelLanes;
+        report.optimizerWaves = [];
+        report.scheduledBatches = [];
+        report.optimizerSummary = {
+          evaluatedCount: optimizerEvaluatedCount,
+          profitableCount: 0,
+          rejectedCount: report.rejected,
+          congestionRejectedCount: 0,
+          ptbBytesRejectedCount,
+          waveCount: 0,
+          wave0ScheduledCount: 0,
+          deferredCount: 0,
+          distinctGasCoinsUsed: 0,
+          disjointMutableSharedVerified: true,
+          rejections: optimizerRejections,
+        };
+        if (config.liveArmed && ptbBytesRejectedCount > 0 &&
+            optimizerRejections.every((r) => r.reason === 'PTB_BYTES_REQUIRED')) {
+          return finalizeMetrics('PTB_BYTES_REQUIRED');
+        }
+      }
+      return finalizeMetrics(report.reason);
+    }
 
     const preSimBlocked = gate();
     if (preSimBlocked) return finalizeMetrics(preSimBlocked);
@@ -1181,60 +1779,74 @@ export function createSuiKeeper({
     // Wave 2: Bounded-Concurrency Parallel devInspect / GraphQL simulateTransaction
     //   - Eliminates serial O(K) candidate RTT loop -> 1 parallel RTT wave!
     // -------------------------------------------------------------------------
-    const concurrency = config.devInspectConcurrency ?? 8;
-    report.simulated += prepared.length;
-    rttMetrics.devInspectRtts = prepared.length;
-    rttMetrics.devInspectParallelWaves = Math.ceil(prepared.length / concurrency);
-    rttMetrics.sequentialRounds += rttMetrics.devInspectParallelWaves;
-
-    const simOptions = {
-      gasPayment: simGasCoin ? [simGasCoin] : null,
-      allowUnfundedFallback: !config.liveArmed,
-    };
-    const simOutcomes = await mapWithConcurrency(prepared, concurrency, async (item) => {
-      try {
-        const inspection = typeof rpc.simulateTransaction === 'function'
-          ? await rpc.simulateTransaction(config.operator, item.bytes, gasPrice, simOptions)
-          : await rpc.sui_devInspectTransactionBlock(config.operator, item.bytes, gasPrice);
-        return { ok: true, item, inspection };
-      } catch {
-        return { ok: false, item, inspection: null };
-      }
-    });
-
     const profitableCandidates = [];
-    for (const sim of simOutcomes) {
-      if (!sim.ok) {
-        report.rejected += 1;
-        continue;
-      }
-      const { item, inspection } = sim;
-      if (inspection?.effects?.status?.status !== 'success' || inspection.error) {
-        report.reverted += 1;
-        continue;
-      }
-      try {
-        const profit = observedProfit(inspection, item.ptb);
-        const grossEdgeMist = valueInMist(profit, item.ptb.assetType, item.entry.valuation);
-        const computationCost = exactUint(inspection.effects.gasUsed?.computationCost, 'computation cost', 1n);
-        const grossGasMist = computationCost + exactUint(inspection.effects.gasUsed?.storageCost, 'storage cost', 0n);
-        const quote = evaluatePtbProfitability({
-          grossEdgeMist,
-          gasUsed: inspection.effects.gasUsed,
-          minNetProfitMist: config.minNetProfitMist,
-          nowMs: now(),
-          checkpointMs: head.timestamp,
-          oracleMs: item.oracleMs,
-          maxAgeMs: config.maxAgeMs,
-        });
-        if (!quote.ok) {
+    if (prepared.length > 0) {
+      const concurrency = config.devInspectConcurrency ?? 8;
+      report.simulated += prepared.length;
+      rttMetrics.devInspectRtts = prepared.length;
+      rttMetrics.devInspectParallelWaves = Math.ceil(prepared.length / concurrency);
+      rttMetrics.sequentialRounds += rttMetrics.devInspectParallelWaves;
+
+      const simOptions = {
+        gasPayment: simGasCoin ? [simGasCoin] : null,
+        allowUnfundedFallback: !config.liveArmed,
+      };
+      const simOutcomes = await mapWithConcurrency(prepared, concurrency, async (item) => {
+        try {
+          const inspection = typeof rpc.simulateTransaction === 'function'
+            ? await rpc.simulateTransaction(config.operator, item.bytes, gasPrice, simOptions)
+            : await rpc.sui_devInspectTransactionBlock(config.operator, item.bytes, gasPrice);
+          return { ok: true, item, inspection };
+        } catch {
+          return { ok: false, item, inspection: null };
+        }
+      });
+
+      for (const sim of simOutcomes) {
+        if (!sim.ok) {
           report.rejected += 1;
           continue;
         }
-        profitableCandidates.push({ item, profit, grossEdgeMist, quote, grossGasMist, computationCost });
-      } catch {
-        report.rejected += 1;
+        const { item, inspection } = sim;
+        if (inspection?.effects?.status?.status !== 'success' || inspection.error) {
+          report.reverted += 1;
+          continue;
+        }
+        try {
+          const profit = observedProfit(inspection, item.ptb);
+          const grossEdgeMist = valueInMist(profit, item.ptb.assetType, item.entry.valuation);
+          const computationCost = exactUint(inspection.effects.gasUsed?.computationCost, 'computation cost', 1n);
+          const grossGasMist = computationCost + exactUint(inspection.effects.gasUsed?.storageCost, 'storage cost', 0n);
+          const quote = evaluatePtbProfitability({
+            grossEdgeMist,
+            gasUsed: inspection.effects.gasUsed,
+            minNetProfitMist: config.minNetProfitMist,
+            nowMs: now(),
+            checkpointMs: head.timestamp,
+            oracleMs: item.oracleMs,
+            maxAgeMs: config.maxAgeMs,
+          });
+          if (!quote.ok) {
+            report.rejected += 1;
+            continue;
+          }
+          profitableCandidates.push({
+            item,
+            profit,
+            grossEdgeMist,
+            quote,
+            grossGasMist,
+            computationCost,
+            optimization: item.optimization ?? null,
+          });
+        } catch {
+          report.rejected += 1;
+        }
       }
+    }
+
+    for (const direct of optimizerDirectCandidates) {
+      profitableCandidates.push(direct);
     }
 
     if (!profitableCandidates.length) return finalizeMetrics(report.reason);
@@ -1243,6 +1855,534 @@ export function createSuiKeeper({
       report.gasPoolStatus = { source: 'CHAIN_LOAD_FAILED', error: gasPoolLoadError };
       // Live path never submits without a real leased gas coin; dry-run continues without leasing.
       if (config.liveArmed) return finalizeMetrics('GAS_COINS_UNAVAILABLE');
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 68 Track 2: Opt-In Optimizer + Congestion Gas Bid + N=16 Parallel Wave Pipeline
+    //   - Strictly gated behind `SUI_MEV_OPTIMIZER_ENABLED=1` (0 keeps legacy path untouched)
+    //   - Evaluates `computeCongestionAwareGasBid` fail-closed (`CONGESTION_FLOOR_UNMET`)
+    //   - Schedules disjoint shared-object waves via `scheduleParallelGasCoinLanes` over
+    //     live `SuiGasCoinPoolN16` respecting `1.00 SUI` spendable reserve & `coin_quarantines.json`
+    //   - Disarmed (`SUI_MEV_LIVE_ARMED=0`): deterministic telemetry + dry-run leasing, 0 broadcasts
+    //   - Armed (`SUI_MEV_LIVE_ARMED=1`): parallel wave-0 dispatch capped by `SUI_MEV_MAX_PARALLEL_LANES`
+    // -------------------------------------------------------------------------
+    if (config.optimizerEnabled) {
+      report.optimizerEnabled = true;
+      report.maxParallelLanes = config.maxParallelLanes;
+
+      const bidQualified = [];
+      let congestionRejectedCount = 0;
+      let budgetRejectedCount = 0;
+
+      for (let i = 0; i < profitableCandidates.length; i += 1) {
+        const cand = profitableCandidates[i];
+        const oppId = typeof cand.item.entry.id === 'string' && cand.item.entry.id.trim()
+          ? cand.item.entry.id.trim()
+          : (typeof cand.item.entry.routeId === 'string' && cand.item.entry.routeId.trim()
+            ? cand.item.entry.routeId.trim()
+            : `sui_opt_${head.seq.toString()}_${cand.item.index + 1}`);
+
+        if (cand.grossGasMist > config.maxGasBudgetMist) {
+          budgetRejectedCount += 1;
+          report.rejected += 1;
+          optimizerRejections.push({ index: cand.item.index, id: oppId, reason: 'SIMULATED_GAS_ABOVE_BUDGET' });
+          continue;
+        }
+
+        const bidInfo = competitiveGasBid(gasPrice, cand, config);
+        if (bidInfo.congestionFloorMist > 0n && !bidInfo.clearsCongestionFloor) {
+          congestionRejectedCount += 1;
+          report.rejected += 1;
+          optimizerRejections.push({
+            index: cand.item.index,
+            id: oppId,
+            reason: 'CONGESTION_FLOOR_UNMET',
+            congestionFloorMist: bidInfo.congestionFloorMist,
+            maxAffordablePrice: bidInfo.maxAffordablePrice,
+          });
+          continue;
+        }
+        if (!bidInfo.affordable) {
+          const failReason = bidInfo.reason === 'CONGESTION_FLOOR_EXCEEDS_PROFIT_OR_CAP'
+            ? 'CONGESTION_FLOOR_UNMET'
+            : (bidInfo.reason === 'GAS_ABOVE_BUDGET' ? 'SIMULATED_GAS_ABOVE_BUDGET' : bidInfo.reason);
+          if (failReason === 'CONGESTION_FLOOR_UNMET') congestionRejectedCount += 1;
+          if (failReason === 'SIMULATED_GAS_ABOVE_BUDGET') budgetRejectedCount += 1;
+          report.rejected += 1;
+          optimizerRejections.push({ index: cand.item.index, id: oppId, reason: failReason });
+          continue;
+        }
+
+        const rawReqBudget = cand.item.entry.gasBudgetMist ?? cand.item.entry.requiredGasBudgetMist ?? config.maxGasBudgetMist;
+        let reqBudget = exactUint(rawReqBudget, 'opportunity gas budget', 1n, config.maxGasBudgetMist);
+        if (reqBudget < bidInfo.projectedGrossGasMist) reqBudget = bidInfo.projectedGrossGasMist;
+        if (reqBudget > config.maxGasBudgetMist) {
+          budgetRejectedCount += 1;
+          report.rejected += 1;
+          optimizerRejections.push({ index: cand.item.index, id: oppId, reason: 'SIMULATED_GAS_ABOVE_BUDGET' });
+          continue;
+        }
+
+        const sharedObjects = Array.isArray(cand.item.sharedObjects)
+          ? cand.item.sharedObjects
+          : mergeOpportunitySharedObjects(cand.item.entry, cand.optimization, cand.item.ptb);
+        const ownedObjects = Array.isArray(cand.item.entry.ownedObjects) ? cand.item.entry.ownedObjects : [];
+
+        bidQualified.push({
+          id: oppId,
+          netProfitMist: bidInfo.projectedNetProfitMist,
+          requiredGasBudgetMist: reqBudget,
+          sharedObjects,
+          ownedObjects,
+          ptb: cand.item.ptb,
+          cand,
+          bidInfo,
+          optimization: cand.optimization,
+        });
+      }
+
+      if (bidQualified.length === 0) {
+        report.optimizerWaves = [];
+        report.scheduledBatches = [];
+        report.optimizerSummary = {
+          evaluatedCount: optimizerEvaluatedCount,
+          profitableCount: 0,
+          rejectedCount: report.rejected,
+          congestionRejectedCount,
+          budgetRejectedCount,
+          waveCount: 0,
+          wave0ScheduledCount: 0,
+          deferredCount: 0,
+          distinctGasCoinsUsed: 0,
+          disjointMutableSharedVerified: true,
+          rejections: optimizerRejections,
+        };
+        if (congestionRejectedCount > 0 && budgetRejectedCount === 0) {
+          return finalizeMetrics('CONGESTION_FLOOR_UNMET');
+        }
+        if (budgetRejectedCount > 0 && congestionRejectedCount === 0) {
+          return finalizeMetrics('SIMULATED_GAS_ABOVE_BUDGET');
+        }
+        return finalizeMetrics(report.reason);
+      }
+
+      if (!activeGasPool) {
+        report.optimizerWaves = [];
+        report.scheduledBatches = [];
+        return finalizeMetrics(config.liveArmed ? 'GAS_COINS_UNAVAILABLE' : report.reason);
+      }
+
+      // Sync active durable quarantines from `coin_quarantines.json` into `activeGasPool` & scheduler
+      // so quarantined coins are NEVER scheduled and NEVER counted toward the 1.00 SUI spendable reserve floor.
+      const activeQuarantinedIds = new Set(breaker.quarantines(epochMs(now())).map((entry) => entry.coinId));
+      activeGasPool.resyncCoins([], activeQuarantinedIds);
+
+      // P1-2: When armed, strictly cap parallel Wave-0 broadcast concurrency to the remaining
+      // 3-unresolved breaker budget (`min(maxParallelLanes, max(0, 3 - unresolved))`) so a single
+      // wave can NEVER exceed the 3-unresolved HALT cap! Disarmed planning keeps full N=16 telemetry.
+      let effectiveMaxLanes = config.maxParallelLanes;
+      if (config.liveArmed) {
+        const preWaveBreaker = breaker.status(now());
+        if (preWaveBreaker.blocked) return finalizeMetrics(preWaveBreaker.reason);
+        const currentUnresolved = Number.isInteger(preWaveBreaker.unresolved) ? preWaveBreaker.unresolved : 0;
+        const maxAllowedUnresolved = Number.isInteger(preWaveBreaker.maxUnresolved)
+          ? preWaveBreaker.maxUnresolved
+          : MAX_CONSECUTIVE_UNRESOLVED;
+        const remainingBreakerBudget = Math.max(0, maxAllowedUnresolved - currentUnresolved);
+        effectiveMaxLanes = Math.min(config.maxParallelLanes, remainingBreakerBudget);
+        if (effectiveMaxLanes <= 0) return finalizeMetrics('BREAKER_TRIPPED');
+      }
+
+      const schedule = scheduleParallelGasCoinLanes({
+        opportunities: bidQualified,
+        gasPool: activeGasPool,
+        quarantinedCoinIds: [...activeQuarantinedIds],
+        minNetProfitMist: config.minNetProfitMist,
+        minPoolReserveMist: SUI_MIN_POOL_GAS_RESERVE_MIST,
+        defaultGasBudgetMist: config.maxGasBudgetMist,
+        maxLanes: effectiveMaxLanes,
+      });
+
+      if (!schedule.disjointMutableSharedVerified) {
+        return finalizeMetrics('PARALLEL_SCHEDULE_DISJOINT_FAILED');
+      }
+
+      const formatWaveLanes = (waveScheduled) => waveScheduled.map((s) => ({
+        laneIndex: s.laneIndex,
+        id: s.id,
+        gasCoinId: s.gasCoinId,
+        gasCoinVersion: s.gasCoinVersion,
+        netProfitMist: s.netProfitMist,
+        requiredGasBudgetMist: s.requiredGasBudgetMist,
+        mutableSharedObjectIds: s.mutableSharedObjectIds,
+        readonlySharedObjectIds: s.readonlySharedObjectIds,
+        ownedObjectIds: s.ownedObjectIds,
+        lenderSource: s.opportunity.optimization?.source ?? null,
+        lenderPoolId: s.opportunity.optimization?.poolId ?? null,
+        borrowAmount: s.opportunity.optimization?.borrowAmount ?? null,
+        flashFee: s.opportunity.optimization?.flashFee ?? null,
+        splitExecutionUsed: s.opportunity.optimization?.splitExecutionUsed === true,
+        bidGasPrice: s.opportunity.bidInfo.gasPrice,
+        congestionFloorMist: s.opportunity.bidInfo.congestionFloorMist,
+      }));
+
+      report.optimizerWaves = schedule.waves.map((wave) => ({
+        waveIndex: wave.waveIndex,
+        waveNumber: wave.waveIndex + 1,
+        scheduledCount: wave.scheduled.length,
+        distinctGasCoinsUsed: wave.distinctGasCoinsUsed,
+        totalNetProfitMist: wave.totalNetProfitMist,
+        lanes: formatWaveLanes(wave.scheduled),
+      }));
+
+      report.scheduledBatches = schedule.waves.map((wave) => ({
+        batchIndex: wave.waveIndex,
+        waveIndex: wave.waveIndex,
+        waveNumber: wave.waveIndex + 1,
+        dispatchEligible: wave.waveIndex === 0,
+        dispatched: false,
+        scheduledCount: wave.scheduled.length,
+        distinctGasCoinsUsed: wave.distinctGasCoinsUsed,
+        totalNetProfitMist: wave.totalNetProfitMist,
+        lanes: formatWaveLanes(wave.scheduled),
+        ...(wave.waveIndex === 0 && schedule.deferred.length > 0 ? { deferredFromWave0: schedule.deferred } : {}),
+      }));
+
+      report.optimizerSummary = {
+        evaluatedCount: optimizerEvaluatedCount,
+        profitableCount: bidQualified.length,
+        rejectedCount: report.rejected,
+        congestionRejectedCount,
+        budgetRejectedCount,
+        ptbBytesRejectedCount,
+        armedWaveLaneCap: config.liveArmed ? effectiveMaxLanes : null,
+        waveCount: schedule.waves.length,
+        wave0ScheduledCount: schedule.scheduledCount,
+        deferredCount: schedule.deferredCount,
+        distinctGasCoinsUsed: schedule.distinctGasCoinsUsed,
+        disjointMutableSharedVerified: schedule.disjointMutableSharedVerified,
+        totalPoolBalanceMist: schedule.totalPoolBalanceMist,
+        spendablePoolBalanceMist: schedule.spendablePoolBalanceMist,
+        minPoolReserveMist: schedule.minPoolReserveMist,
+        quarantinedCoinCount: activeQuarantinedIds.size,
+        totalScheduledNetProfitMist: schedule.totalScheduledNetProfitMist,
+        deferred: schedule.deferred,
+        rejections: optimizerRejections,
+      };
+
+      if (schedule.scheduledCount === 0) {
+        const deferredReasons = [...new Set(schedule.deferred.map((d) => d.reason))];
+        if (deferredReasons.length > 0) report.gasPoolRejected = deferredReasons;
+        report.gasPoolStatus = activeGasPool.poolStatus();
+        if (config.liveArmed) return finalizeMetrics('GAS_POOL_REJECTED');
+        return finalizeMetrics(report.reason);
+      }
+
+      // Disarmed (`SUI_MEV_LIVE_ARMED=0`): deterministic multi-wave telemetry + dry-run gas coin
+      // reservation/release verification, strictly ZERO signing and ZERO broadcasting!
+      if (!config.liveArmed) {
+        const leasedPtbIds = [];
+        const leasesSummary = [];
+        const currentTick = ++tickSeq;
+        const wave0 = schedule.scheduled.slice(0, effectiveMaxLanes);
+
+        for (let i = 0; i < wave0.length; i += 1) {
+          const lane = wave0[i];
+          const opp = lane.opportunity;
+          const dryPtbId = `sui_opt_dryrun_${head.seq.toString()}_${currentTick}_w0_l${lane.laneIndex}`;
+          const lease = activeGasPool.reservePtb({
+            ptbId: dryPtbId,
+            requiredGasBudgetMist: lane.requiredGasBudgetMist,
+            ownedObjects: opp.ownedObjects,
+            sharedObjects: opp.sharedObjects,
+            nowMs: epochMs(now()),
+            checkpointTsMs: head.timestamp,
+            maxCheckpointAgeMs: config.maxAgeMs,
+            env: { SUI_MEV_LIVE_ARMED: '0' },
+          });
+          if (!lease.reserved) {
+            report.rejected += 1;
+            report.gasPoolRejected = lease.reasons;
+            report.gasPoolStatus = activeGasPool.poolStatus();
+            continue;
+          }
+          leasedPtbIds.push(dryPtbId);
+          const gasPoolLease = {
+            ptbId: dryPtbId,
+            laneIndex: lane.laneIndex,
+            leasedGasCoinId: lease.leasedGasCoinId,
+            leasedGasCoinVersion: lease.leasedGasCoinVersion,
+          };
+          leasesSummary.push(gasPoolLease);
+          if (report.optimizerWaves[0]?.lanes[i]) {
+            report.optimizerWaves[0].lanes[i].scheduledGasCoinId = report.optimizerWaves[0].lanes[i].gasCoinId;
+            report.optimizerWaves[0].lanes[i].gasCoinId = lease.leasedGasCoinId;
+            report.optimizerWaves[0].lanes[i].gasCoinVersion = lease.leasedGasCoinVersion;
+          }
+          if (report.scheduledBatches[0]?.lanes[i]) {
+            report.scheduledBatches[0].lanes[i].scheduledGasCoinId = report.scheduledBatches[0].lanes[i].gasCoinId;
+            report.scheduledBatches[0].lanes[i].gasCoinId = lease.leasedGasCoinId;
+            report.scheduledBatches[0].lanes[i].gasCoinVersion = lease.leasedGasCoinVersion;
+          }
+          report.profitable += 1;
+          report.latestQuote = {
+            grossEdgeMist: opp.cand.grossEdgeMist,
+            gasMist: opp.bidInfo.projectedGrossGasMist,
+            directNetMist: opp.bidInfo.projectedNetProfitMist,
+            referenceGasPrice: gasPrice,
+            bidGasPrice: opp.bidInfo.gasPrice.toString(),
+            ...(opp.bidInfo.congestionFloorMist > 0n ? { congestionFloorMist: opp.bidInfo.congestionFloorMist.toString() } : {}),
+            ...(opp.optimization
+              ? {
+                lenderSource: opp.optimization.source,
+                borrowAmount: opp.optimization.borrowAmount.toString(),
+                flashFee: opp.optimization.flashFee.toString(),
+                splitExecutionUsed: opp.optimization.splitExecutionUsed,
+              }
+              : {}),
+            gasPoolLease,
+          };
+        }
+
+        if (leasedPtbIds.length > 0) {
+          report.gasPoolLeases = leasesSummary;
+          for (const pid of leasedPtbIds) {
+            activeGasPool.releasePtb({
+              ptbId: pid,
+              gasSpentMist: 0n,
+              settled: false,
+              env: { SUI_MEV_LIVE_ARMED: '0' },
+            });
+          }
+          report.gasPoolStatus = activeGasPool.poolStatus();
+        }
+        return finalizeMetrics(report.reason);
+      }
+
+      // Armed (`SUI_MEV_LIVE_ARMED=1`): re-check breaker / HALT / GLOBAL_HALT gate before ANY wave dispatch.
+      const preDispatchBlocked = gate();
+      if (preDispatchBlocked) return finalizeMetrics(preDispatchBlocked);
+
+      const currentTick = ++tickSeq;
+      const wave0 = schedule.scheduled.slice(0, effectiveMaxLanes);
+      const waveConcurrency = Math.min(effectiveMaxLanes, wave0.length);
+      const waveBreaker = !usingInjectedSeam && wave0.length > 1
+        ? createWavePreservingBreaker(breaker)
+        : breaker;
+
+      const waveDispatches = await mapWithConcurrency(wave0, waveConcurrency, async (lane) => {
+        const opp = lane.opportunity;
+        const lanePending = lane.laneIndex === 0
+          ? pending
+          : join(config.stateDir, `submission_pending.lane_${lane.laneIndex}`);
+        const laneBlocked = gateForLane(lanePending);
+        if (laneBlocked) {
+          return {
+            laneIndex: lane.laneIndex,
+            id: lane.id,
+            ptbId: null,
+            gasCoinId: null,
+            scheduledGasCoinId: lane.gasCoinId,
+            gasPrice: opp.bidInfo.gasPrice.toString(),
+            dispatched: false,
+            reason: laneBlocked,
+            submitted: 0,
+            rejected: 0,
+            netProfitMist: lane.netProfitMist,
+            lenderSource: opp.optimization?.source ?? null,
+            borrowAmount: opp.optimization?.borrowAmount ?? null,
+            splitExecutionUsed: opp.optimization?.splitExecutionUsed === true,
+            lastSubmission: null,
+            gasPoolStatus: null,
+            gasPoolRejected: null,
+          };
+        }
+
+        if (seamRequiresCompiledPtb && (!opp.cand.item.ptb || typeof opp.cand.item.bytes !== 'string')) {
+          return {
+            laneIndex: lane.laneIndex,
+            id: lane.id,
+            ptbId: null,
+            gasCoinId: null,
+            scheduledGasCoinId: lane.gasCoinId,
+            gasPrice: opp.bidInfo.gasPrice.toString(),
+            dispatched: false,
+            reason: 'PTB_BYTES_REQUIRED',
+            submitted: 0,
+            rejected: 1,
+            netProfitMist: lane.netProfitMist,
+            lenderSource: opp.optimization?.source ?? null,
+            borrowAmount: opp.optimization?.borrowAmount ?? null,
+            splitExecutionUsed: opp.optimization?.splitExecutionUsed === true,
+            lastSubmission: null,
+            gasPoolStatus: null,
+            gasPoolRejected: null,
+          };
+        }
+
+        const ptbId = `sui_wave0_${head.seq.toString()}_${currentTick}_l${lane.laneIndex}`;
+        const laneReport = {
+          rejected: 0,
+          submitted: 0,
+          lastSubmission: null,
+          gasPoolStatus: null,
+          gasPoolRejected: null,
+        };
+        // P2-6: Capture the ACTUAL gas coin leased by `createPtbSubmissionSeam` via `activeGasPool.reservePtb`.
+        let actualLeasedGasCoinId = null;
+        let actualLeasedGasCoinVersion = null;
+        const laneGasPool = createLeaseObserverGasPool((leaseRes) => {
+          actualLeasedGasCoinId = leaseRes.leasedGasCoinId;
+          actualLeasedGasCoinVersion = leaseRes.leasedGasCoinVersion;
+        });
+        const laneSeam = usingInjectedSeam
+          ? submissionSeam
+          : buildDefaultSubmissionSeam(lanePending, () => gateForLane(lanePending), {
+            laneBreaker: waveBreaker,
+            laneGasPool,
+          });
+
+        const rawOutcome = await laneSeam.submit({
+          row: {
+            seq: opp.cand.item.seq,
+            oracleMs: opp.cand.item.oracleMs,
+            ptb: opp.cand.item.ptb,
+            valuation: opp.cand.item.entry.valuation,
+            ownedObjects: opp.ownedObjects,
+            sharedObjects: opp.sharedObjects,
+          },
+          bytes: opp.cand.item.bytes,
+          gasPrice: opp.bidInfo.gasPrice,
+          head,
+          headFetchedAtMs,
+          report: laneReport,
+          ptbId,
+          laneIndex: lane.laneIndex,
+          waveIndex: 0,
+          gasCoinId: lane.gasCoinId,
+          gasCoinVersion: lane.gasCoinVersion,
+          gasCoinDigest: lane.gasCoinDigest,
+          gasCoinBalanceMist: lane.gasCoinBalanceMist,
+          opportunityId: lane.id,
+          optimization: opp.optimization,
+          bidInfo: opp.bidInfo,
+        });
+
+        const reason = typeof rawOutcome === 'string'
+          ? rawOutcome
+          : (typeof rawOutcome?.reason === 'string'
+            ? rawOutcome.reason
+            : (rawOutcome?.ok === true ? 'SUBMISSION_CONFIRMED' : 'SUBMISSION_FAILED'));
+        let submitted = laneReport.submitted;
+        if (usingInjectedSeam && submitted === 0 && (reason === 'SUBMISSION_CONFIRMED' || reason === 'SUBMISSION_REVERTED')) {
+          submitted = 1;
+        }
+        const reportedGasCoinId = !usingInjectedSeam
+          ? actualLeasedGasCoinId
+          : (typeof rawOutcome?.gasCoinId === 'string'
+            ? rawOutcome.gasCoinId
+            : (typeof laneReport.leasedGasCoinId === 'string' ? laneReport.leasedGasCoinId : lane.gasCoinId));
+        return {
+          laneIndex: lane.laneIndex,
+          id: lane.id,
+          ptbId,
+          gasCoinId: reportedGasCoinId,
+          gasCoinVersion: !usingInjectedSeam ? actualLeasedGasCoinVersion : lane.gasCoinVersion,
+          scheduledGasCoinId: lane.gasCoinId,
+          gasPrice: opp.bidInfo.gasPrice.toString(),
+          dispatched: true,
+          reason,
+          submitted,
+          rejected: laneReport.rejected,
+          netProfitMist: lane.netProfitMist,
+          lenderSource: opp.optimization?.source ?? null,
+          borrowAmount: opp.optimization?.borrowAmount ?? null,
+          splitExecutionUsed: opp.optimization?.splitExecutionUsed === true,
+          lastSubmission: laneReport.lastSubmission,
+          gasPoolStatus: laneReport.gasPoolStatus,
+          gasPoolRejected: laneReport.gasPoolRejected,
+        };
+      });
+
+      // P1-2: Only clear `state.unresolved` after a multi-lane wave when ZERO lanes remained ambiguous/pending
+      // and at least one lane definitively settled on chain.
+      if (!usingInjectedSeam && wave0.length > 1) {
+        const waveHasAmbiguous = waveDispatches.some((d) => d.reason === 'SUBMISSION_RECONCILIATION_REQUIRED') ||
+          listPendingFiles().length > 0;
+        const waveSettledAny = waveDispatches.some(
+          (d) => d.reason === 'SUBMISSION_CONFIRMED' || d.reason === 'SUBMISSION_REVERTED',
+        );
+        if (!waveHasAmbiguous && waveSettledAny && typeof breaker.clearUnresolvedOnCleanWave === 'function') {
+          breaker.clearUnresolvedOnCleanWave(now());
+        }
+      }
+
+      report.waveDispatches = waveDispatches;
+      if (report.optimizerWaves.length > 0) {
+        for (const d of waveDispatches) {
+          const optLane = report.optimizerWaves[0].lanes.find((l) => l.laneIndex === d.laneIndex);
+          if (optLane && d.dispatched && d.gasCoinId) {
+            optLane.scheduledGasCoinId = optLane.gasCoinId;
+            optLane.gasCoinId = d.gasCoinId;
+            if (d.gasCoinVersion != null) optLane.gasCoinVersion = d.gasCoinVersion;
+          }
+        }
+      }
+      if (report.scheduledBatches.length > 0) {
+        report.scheduledBatches[0].dispatched = waveDispatches.some((d) => d.dispatched);
+        report.scheduledBatches[0].dispatches = waveDispatches;
+        for (const d of waveDispatches) {
+          const batchLane = report.scheduledBatches[0].lanes.find((l) => l.laneIndex === d.laneIndex);
+          if (batchLane && d.dispatched && d.gasCoinId) {
+            batchLane.scheduledGasCoinId = batchLane.gasCoinId;
+            batchLane.gasCoinId = d.gasCoinId;
+            if (d.gasCoinVersion != null) batchLane.gasCoinVersion = d.gasCoinVersion;
+          }
+        }
+      }
+
+      for (const d of waveDispatches) {
+        report.submitted += d.submitted;
+        report.rejected += d.rejected;
+        if (d.lastSubmission) report.lastSubmission = d.lastSubmission;
+        if (d.gasPoolStatus) report.gasPoolStatus = d.gasPoolStatus;
+        if (d.gasPoolRejected) report.gasPoolRejected = d.gasPoolRejected;
+      }
+
+      const dispatchedLanes = waveDispatches.filter((d) => d.dispatched);
+      const lead = wave0[0];
+      report.profitable += dispatchedLanes.length;
+      if (dispatchedLanes.length > 0) {
+        report.latestQuote = {
+          grossEdgeMist: lead.opportunity.cand.grossEdgeMist,
+          gasMist: lead.opportunity.bidInfo.projectedGrossGasMist,
+          directNetMist: lead.opportunity.bidInfo.projectedNetProfitMist,
+          referenceGasPrice: gasPrice,
+          bidGasPrice: lead.opportunity.bidInfo.gasPrice.toString(),
+          ...(lead.opportunity.bidInfo.congestionFloorMist > 0n
+            ? { congestionFloorMist: lead.opportunity.bidInfo.congestionFloorMist.toString() }
+            : {}),
+          ...(lead.opportunity.optimization
+            ? {
+              lenderSource: lead.opportunity.optimization.source,
+              borrowAmount: lead.opportunity.optimization.borrowAmount.toString(),
+              flashFee: lead.opportunity.optimization.flashFee.toString(),
+              splitExecutionUsed: lead.opportunity.optimization.splitExecutionUsed,
+            }
+            : {}),
+        };
+      }
+      if (!report.gasPoolStatus && activeGasPool) report.gasPoolStatus = activeGasPool.poolStatus();
+
+      const faultOutcome = waveDispatches.find((d) => d.reason === 'BREAKER_STATE_ERROR' || d.reason === 'HALT_WRITE_FAILED');
+      if (faultOutcome) return finalizeMetrics(faultOutcome.reason);
+      const reconOutcome = waveDispatches.find((d) => d.reason === 'SUBMISSION_RECONCILIATION_REQUIRED');
+      if (reconOutcome) return finalizeMetrics(reconOutcome.reason);
+      const confirmed = waveDispatches.some((d) => d.reason === 'SUBMISSION_CONFIRMED');
+      if (confirmed) return finalizeMetrics('SUBMISSION_CONFIRMED');
+      const reverted = waveDispatches.some((d) => d.reason === 'SUBMISSION_REVERTED');
+      if (reverted) return finalizeMetrics('SUBMISSION_REVERTED');
+      return finalizeMetrics(waveDispatches[0]?.reason ?? 'SCAN_COMPLETE');
     }
 
     // -------------------------------------------------------------------------
@@ -1363,9 +2503,82 @@ export function createSuiKeeper({
     return finalizeMetrics(outcomeReason);
   }
 
+  /**
+   * ALWAYS reconciles `submission_pending` AND ALL `submission_pending.lane_*` files in strict
+   * numeric lane order regardless of `config.optimizerEnabled` (P0-1 + P1-2). Preserves
+   * `state.unresolved` across concurrent wave lanes so a single confirmed sibling lane can NEVER
+   * erase unresolved outcomes from the same wave!
+   */
   async function reconcile() {
     try {
-      return await submissionSeam.reconcilePending();
+      const pendingFiles = listPendingFiles();
+      if (pendingFiles.length === 0) {
+        pendingWaveHadUnresolved = false;
+        if (usingInjectedSeam && typeof submissionSeam.reconcilePending === 'function') {
+          return await submissionSeam.reconcilePending();
+        }
+        return Object.freeze({ action: 'NONE', reason: 'NO_PENDING_SUBMISSION' });
+      }
+      if (pendingFiles.length === 1 && pendingFiles[0] === pending && !pendingWaveHadUnresolved) {
+        const singleRes = typeof submissionSeam.reconcilePending === 'function'
+          ? await submissionSeam.reconcilePending()
+          : Object.freeze({ action: 'NONE', reason: 'NO_PENDING_SUBMISSION' });
+        if (singleRes?.reason === 'RECONCILED_EXPIRED_QUARANTINED') {
+          activeGasPool?.resyncCoins([], new Set(breaker.quarantines(epochMs(now())).map((e) => e.coinId)));
+        }
+        return singleRes;
+      }
+
+      const reconcileSigner = signer ?? (
+        usingInjectedSeam && typeof ptbSubmissionSeam.reconcilePending === 'function'
+          ? { reconcilePending: (fp, p) => ptbSubmissionSeam.reconcilePending(fp, p) }
+          : undefined
+      );
+      const preserveWaveUnresolved = pendingFiles.length > 1 || pendingWaveHadUnresolved;
+      const laneBreaker = preserveWaveUnresolved ? createWavePreservingBreaker(breaker) : breaker;
+
+      let firstKeep = null;
+      let firstUnresolved = null;
+      let firstCleared = null;
+      let anyKeep = false;
+      let anyUnresolved = false;
+      let anyCleared = false;
+
+      for (const laneFile of pendingFiles) {
+        const laneSeam = buildDefaultSubmissionSeam(laneFile, () => gateForLane(laneFile), {
+          laneBreaker,
+          laneSigner: reconcileSigner,
+        });
+        const res = await laneSeam.reconcilePending();
+        if (res.action === 'KEEP') {
+          anyKeep = true;
+          firstKeep ??= res;
+        } else if (res.action === 'CLEARED') {
+          anyCleared = true;
+          firstCleared ??= res;
+          if (res.reason === 'RECONCILED_EXPIRED_QUARANTINED') {
+            anyUnresolved = true;
+            firstUnresolved ??= res;
+          }
+        }
+      }
+
+      if (anyUnresolved) {
+        activeGasPool?.resyncCoins([], new Set(breaker.quarantines(epochMs(now())).map((e) => e.coinId)));
+      }
+      if (anyKeep && anyUnresolved) {
+        pendingWaveHadUnresolved = true;
+      } else if (!anyKeep) {
+        if (preserveWaveUnresolved && !anyUnresolved && !pendingWaveHadUnresolved && anyCleared &&
+            typeof breaker.clearUnresolvedOnCleanWave === 'function') {
+          breaker.clearUnresolvedOnCleanWave(now());
+        }
+        pendingWaveHadUnresolved = false;
+      }
+
+      if (anyKeep) return firstKeep;
+      if (anyUnresolved) return firstUnresolved;
+      return firstCleared ?? Object.freeze({ action: 'NONE', reason: 'NO_PENDING_SUBMISSION' });
     } catch {
       return Object.freeze({ action: 'KEEP', reason: 'RECONCILE_FAILED_CLOSED' });
     }
@@ -1462,7 +2675,18 @@ export {
   SUI_DEFAULT_POOL_SIZE,
   SUI_DEFAULT_FINALITY_MS,
   SUI_FLASHLOAN_LENDERS,
+  SUI_SNAPSHOT_DECODER_SCHEMA,
+  SUI_SNAPSHOT_DECODER_LIVE_BROADCAST_CAPABLE,
+  assertReadOnlyGraphqlQuery,
+  assertReadOnlyRpcMethod,
+  assertReadOnlyRpcRequest,
   computeCongestionAwareGasBid,
+  decodeClmmPoolSnapshot,
+  decodeDeepBookV3PoolSnapshot,
+  decodeFlashloanLenderSnapshot,
+  decodeSuiPoolSnapshot,
+  fetchReadOnlySuiObjects,
+  normalizeCanonicalSuiObjectId,
   optimizeSplitExecution,
   optimizeSuiFlashloan,
   quoteMultiHopCycle,
@@ -2077,6 +3301,7 @@ async function runArmedCli({ once, streamMode, pollMs, effectiveEnv, deps, stdou
       ...(deps.candidates ? { candidates: deps.candidates } : {}),
       ...(deps.breaker ? { breaker: deps.breaker } : {}),
       ...(deps.gasPool ? { gasPool: deps.gasPool } : {}),
+      ...(deps.ptbSubmissionSeam ? { ptbSubmissionSeam: deps.ptbSubmissionSeam } : {}),
       ...(deps.haltFiles ? { haltFiles: deps.haltFiles } : {}),
     });
   } catch (err) {
@@ -2166,6 +3391,7 @@ export async function runCli(args = process.argv.slice(2), deps = {}) {
     ...(deps.producer ? { producer: deps.producer } : {}),
     ...(deps.breaker ? { breaker: deps.breaker } : {}),
     ...(deps.gasPool ? { gasPool: deps.gasPool } : {}),
+    ...(deps.ptbSubmissionSeam ? { ptbSubmissionSeam: deps.ptbSubmissionSeam } : {}),
     ...(deps.now ? { now: deps.now } : {}),
   });
 

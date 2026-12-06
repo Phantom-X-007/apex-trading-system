@@ -1,4 +1,4 @@
-//! `apex_napi`: Native Node-API v8 cdylib exposing all 17 `apex_core` hot-path kernels to Node.js.
+//! `apex_napi`: Native Node-API v8 cdylib exposing all 20 `apex_core` hot-path kernels to Node.js.
 //!
 //! Exports:
 //!   Metadata & contracts:
@@ -30,6 +30,10 @@
 //!     - `mc_hypercore_evm_arb_quote`
 //!   Stage kernels (1, Stage 1 HyperEVM):
 //!     - `atom_oev_nash_bid_and_felix_batch`
+//!   Wave 67-Max kernels (3, JSON string in / JSON string out, contract `w67max_kernels_contract`):
+//!     - `curve_stableswap_ng_quote`
+//!     - `split_swap_waterfill_quote`
+//!     - `multihop_cycle_eval_and_size`
 
 mod kernels;
 pub mod napi_sys;
@@ -73,6 +77,11 @@ napi_fn!(cb_mc_pga_nash_tip_wei, kernels::mc_pga_nash_tip_wei);
 napi_fn!(cb_mc_hypercore_evm_arb_quote, kernels::mc_hypercore_evm_arb_quote);
 
 napi_fn!(cb_atom_oev_nash_bid_and_felix_batch, kernels::atom_oev_nash_bid_and_felix_batch);
+
+napi_fn!(cb_w67max_kernels_contract, kernels::w67max_kernels_contract);
+napi_fn!(cb_curve_stableswap_ng_quote, kernels::curve_stableswap_ng_quote);
+napi_fn!(cb_split_swap_waterfill_quote, kernels::split_swap_waterfill_quote);
+napi_fn!(cb_multihop_cycle_eval_and_size, kernels::multihop_cycle_eval_and_size);
 
 /// Node-API self-contained module API version declaration (N-API v8).
 #[no_mangle]
@@ -124,6 +133,11 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
             c"atom_oev_nash_bid_and_felix_batch",
             cb_atom_oev_nash_bid_and_felix_batch,
         )?;
+
+        e.export_fn(exp, c"w67max_kernels_contract", cb_w67max_kernels_contract)?;
+        e.export_fn(exp, c"curve_stableswap_ng_quote", cb_curve_stableswap_ng_quote)?;
+        e.export_fn(exp, c"split_swap_waterfill_quote", cb_split_swap_waterfill_quote)?;
+        e.export_fn(exp, c"multihop_cycle_eval_and_size", cb_multihop_cycle_eval_and_size)?;
         Ok(())
     })
 }

@@ -1,5 +1,5 @@
-//! Safe Node-API kernel wrappers for all 17 `apex_core` hot-path kernels (13 AMM/speed-stack + 3 fleet kernels + the
-//! Stage 1 Atom OEV bid / Felix batch kernel).
+//! Safe Node-API kernel wrappers for all 20 `apex_core` hot-path kernels (13 AMM/speed-stack + 3 fleet kernels + the
+//! Stage 1 Atom OEV bid / Felix batch kernel + the 3 Wave 67-Max JSON-ABI kernels).
 //!
 //! Zero `unsafe` code, zero floating-point types (`f32`/`f64`), zero wall clocks, zero I/O,
 //! zero secret/key handling. Every integer input is decoded strictly from JS `BigInt` or exact
@@ -12,6 +12,7 @@ use std::ffi::{CStr, CString};
 
 use apex_core::fleet_kernels::{self, Erc4626Vault, HyperArbInput, OracleLag, PendlePt};
 use apex_core::stage_kernels::{self, AtomBidInput, FelixTrove, SK_MAX_TROVES};
+use apex_core::w67max_kernels;
 use apex_core::multichain_amm::{
     self, ClobLevel, CurveStableSwapPool, DeepBookClobPool, EvmTick, EvmV3V4Pool, MultiChainHop,
     WoofiPmmPool, MC_CURVE_MAX_ITERATIONS, MC_MAX_COINS, MC_MAX_HOPS, MC_MAX_LEVELS, MC_MAX_TICKS,
@@ -1031,4 +1032,35 @@ pub fn atom_oev_nash_bid_and_felix_batch(env: &Env, info: CbInfo) -> NapiResult<
     };
     env.set_prop(out, c"felix", felix_v)?;
     Ok(out)
+}
+
+// ------------------------------------------------------------------------------------------------ 18-20. w67max_kernels (JSON ABI)
+/// Max JSON input accepted by the W67-Max kernels (a 256-cycle batch of 4-hop multi-tick pools fits well inside).
+const W67_MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
+
+pub fn w67max_kernels_contract(env: &Env, _info: CbInfo) -> NapiResult<JsVal> {
+    env.create_string(&w67max_kernels::contract())
+}
+
+/// One JSON string in, one JSON string out; every integer is a base-10 string. A refusal is a RangeError with the Rust text.
+fn json_kernel(env: &Env, info: CbInfo, name: &str, f: fn(&str) -> Result<String, String>) -> NapiResult<JsVal> {
+    let [in_v] = expect_argc::<1>(env, info, name)?;
+    let text = env.get_string_capped(in_v, &format!("{name} input JSON"), W67_MAX_JSON_BYTES)?;
+    let out = f(&text).map_err(NapiErr::range_err)?;
+    env.create_string(&out)
+}
+
+/// Kernel 18: Curve StableSwap-NG exact get_D + get_y + dynamic-fee get_dy (bit for bit with stableswap_math.mjs).
+pub fn curve_stableswap_ng_quote(env: &Env, info: CbInfo) -> NapiResult<JsVal> {
+    json_kernel(env, info, "curve_stableswap_ng_quote", w67max_kernels::curve_stableswap_ng_quote_json)
+}
+
+/// Kernel 19: exact multi-venue split-swap water-fill + pairwise refinement (bit for bit with quoteSplitExit).
+pub fn split_swap_waterfill_quote(env: &Env, info: CbInfo) -> NapiResult<JsVal> {
+    json_kernel(env, info, "split_swap_waterfill_quote", w67max_kernels::split_swap_waterfill_quote_json)
+}
+
+/// Kernel 20: batch 2..4-hop cycle exact rational pre-filter + multi-lender flash sizer (bit for bit with sizeFlashloan).
+pub fn multihop_cycle_eval_and_size(env: &Env, info: CbInfo) -> NapiResult<JsVal> {
+    json_kernel(env, info, "multihop_cycle_eval_and_size", w67max_kernels::multihop_cycle_eval_and_size_json)
 }

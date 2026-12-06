@@ -33,6 +33,20 @@ import {
   reqPos,
   signedBps,
 } from "./rpc_safety.mjs";
+import {
+  BASIS_DIRECTIONS,
+  BLOCK_LANES,
+  HYPEREVM_BIG_BLOCK_GAS_LIMIT,
+  HYPEREVM_BIG_BLOCK_SAFETY_CEILING,
+  HYPEREVM_SMALL_BLOCK_GAS_LIMIT,
+  HYPEREVM_SMALL_BLOCK_SAFETY_CEILING,
+  LIVE_ORDER_CAPABLE as OVERDRIVE_LIVE_ORDER_CAPABLE,
+  computeEip1559PriorityBid,
+  optimizeHyperCoreBasisArb,
+  planHyperCoreBasisOverdrive,
+  scheduleDualBlockAuction,
+  splitRouteHyperEvmSwap,
+} from "./hypercore_basis_overdrive.mjs";
 
 export const DEFAULT_SCAN_CONFIG = Object.freeze({
   defaultFlashNotionalUsdMicro: 10_000n * USD_MICRO, // $10,000 standard zero-capital flash probe
@@ -994,3 +1008,26 @@ export function scanDislocations({
     },
   };
 }
+
+/**
+ * Wave 68 Track 4 — Read-only scanner hook for multi-DEX HyperEVM split-route basis
+ * optimization and HyperEVM dual-block (2M small / 30M big) auction planning.
+ */
+export function evaluateBasisOverdrivePlan(params = {}) {
+  return planHyperCoreBasisOverdrive(params);
+}
+
+export {
+  BASIS_DIRECTIONS,
+  BLOCK_LANES,
+  HYPEREVM_BIG_BLOCK_GAS_LIMIT,
+  HYPEREVM_BIG_BLOCK_SAFETY_CEILING,
+  HYPEREVM_SMALL_BLOCK_GAS_LIMIT,
+  HYPEREVM_SMALL_BLOCK_SAFETY_CEILING,
+  OVERDRIVE_LIVE_ORDER_CAPABLE,
+  computeEip1559PriorityBid,
+  optimizeHyperCoreBasisArb,
+  planHyperCoreBasisOverdrive,
+  scheduleDualBlockAuction,
+  splitRouteHyperEvmSwap,
+};

@@ -1,4 +1,6 @@
-# Prompt guide coverage
+# Prompt guide coverage (2026-11-12 — Historical Archive)
+
+> **Status (2026-12-06): Superseded.** The 2026-11-12 medium-effort trial is closed; active defaults live in [`AGENTS.md`](../AGENTS.md) and [`configs/codex-astra.toml`](../configs/codex-astra.toml) (`gpt-6.2-astra`, `high` effort). Kept for provenance only.
 
 Read directly from [Agent-Architects/breakdowns](https://github.com/Agent-Architects/breakdowns/blob/main/fable-5-2-prompting/README.md)
 on 2026-11-12, GitHub blob `663a4287fd112c58cfea96b06fae2fe82793a503`.
