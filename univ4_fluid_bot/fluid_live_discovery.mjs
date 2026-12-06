@@ -5,6 +5,9 @@ import {
   toStrictBigInt,
 } from "./rpc_safety.mjs";
 import { decodeUniV4Slot0, STATE_VIEW_GET_LIQUIDITY_SELECTOR, STATE_VIEW_GET_SLOT0_SELECTOR } from "./univ4_scanner.mjs";
+import {
+  tickToSqrtPriceX96, v4TickPriceLimit, V4_MAX_SQRT_PRICE_X96, V4_MAX_TICK, V4_MIN_SQRT_PRICE_X96, V4_MIN_TICK,
+} from "./flashloan_optimal_sizer.mjs";
 
 // Fluid's published deployments/{mainnet,arbitrum,base} and Uniswap v4's deployment registry.
 const DEX_RESOLVER = "0x05bd8269a20c472b148246de20e6852091bf16ff";
@@ -29,20 +32,41 @@ export const FLUID_VAULT_REGISTRY = Object.freeze({
   }),
 });
 
-const SEL = Object.fromEntries(Object.entries({
+const SEL = Object.freeze(Object.fromEntries(Object.entries({
   liquidation: "getVaultLiquidation(address,uint256)", state: "getVaultState(address)",
   vaultConfig: "getVaultVariables2Raw(address)", fluidReserves: "getPoolReservesAdjusted(address)",
   fluidSwap: "estimateSwapIn(address,bool,uint256,uint256)", decimals: "decimals()", manager: "poolManager()",
   balance: "balanceOf(address)", nativeBalance: "getEthBalance(address)", premium: "FLASHLOAN_PREMIUM_TOTAL()",
   aaveConfig: "getConfiguration(address)", aaveReserve: "getReserveData(address)",
   balancerCollector: "getProtocolFeesCollector()", balancerFee: "getFlashLoanFeePercentage()",
-}).map(([k, signature]) => [k, functionSelector(signature)]));
+  tickBitmap: "getTickBitmap(bytes32,int16)", tickInfo: "getTickInfo(bytes32,int24)",
+}).map(([k, signature]) => [k, functionSelector(signature)])));
+
+export const STATE_VIEW_GET_TICK_BITMAP_SELECTOR = SEL.tickBitmap;
+export const STATE_VIEW_GET_TICK_INFO_SELECTOR = SEL.tickInfo;
 
 const PPM = 1_000_000n;
 const Q192 = 1n << 192n;
+const MAX_UINT128 = (1n << 128n) - 1n;
+const I128_MIN = -(1n << 127n);
+const I128_MAX = (1n << 127n) - 1n;
 const MAX_SIZE = (1n << 127n) - 1n;
+const INT16_MIN = -32_768n;
+const INT16_MAX = 32_767n;
+const DEFAULT_TICK_BITMAP_WORDS = 4n;
+const MAX_TICK_BITMAP_WORDS = 4n;
+const DEFAULT_MAX_TICKS_PER_POOL = 16n;
+const MAX_TICKS_PER_POOL_LIMIT = 16n;
+const DEFAULT_CASCADE_PROBES_PER_VAULT = 3n;
+const MAX_CASCADE_PROBES_PER_VAULT = 4n;
 const NATIVE_FLUID = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const configInt = (v, label, min, max) => toStrictBigInt(v, label, { min, max });
+const floorDiv = (a, b) => {
+  const q = a / b;
+  return a % b < 0n ? q - 1n : q;
+};
+const clampSqrtPrice = (v) => v < V4_MIN_SQRT_PRICE_X96 ? V4_MIN_SQRT_PRICE_X96
+  : v > V4_MAX_SQRT_PRICE_X96 ? V4_MAX_SQRT_PRICE_X96 : v;
 const address = (value) => {
   const addr = normalizeAddress(value);
   if (addr === ZERO_ADDRESS) throw new RangeError("contract address must be nonzero");
@@ -102,35 +126,301 @@ function parseConfig(config) {
       maxAmount: configInt(row.maxAmount ?? MAX_SIZE, "source maxAmount", 1n, MAX_SIZE),
     };
   }));
-  return { chainId, vaults, v4Pools, fluidPools, sources, manager,
+  const vaultBranches = new Map();
+  if (config.vaultBranches && typeof config.vaultBranches === "object") {
+    for (const [rawVault, list] of Object.entries(config.vaultBranches)) {
+      const vAddr = address(rawVault);
+      vaultBranches.set(vAddr, bounded(list, `vaultBranches[${vAddr}]`, 16));
+    }
+  }
+  return { chainId, vaults, v4Pools, fluidPools, sources, manager, vaultBranches,
     view: address(config.stateView ?? defaults.view),
     vaultResolver: address(config.vaultResolver ?? defaults.resolver),
     dexResolver: address(config.dexReservesResolver ?? DEX_RESOLVER),
-    maxHeadAgeMs: configInt(config.maxHeadAgeMs ?? 15_000, "maxHeadAgeMs", 1n, 120_000n) };
+    maxHeadAgeMs: configInt(config.maxHeadAgeMs ?? 15_000, "maxHeadAgeMs", 1n, 120_000n),
+    tickBitmapWords: configInt(config.tickBitmapWords ?? DEFAULT_TICK_BITMAP_WORDS, "tickBitmapWords", 0n, MAX_TICK_BITMAP_WORDS),
+    maxInitializedTicksPerPool: configInt(
+      config.maxInitializedTicksPerPool ?? DEFAULT_MAX_TICKS_PER_POOL,
+      "maxInitializedTicksPerPool", 0n, MAX_TICKS_PER_POOL_LIMIT,
+    ),
+    maxCascadeProbesPerVault: configInt(
+      config.maxCascadeProbesPerVault ?? DEFAULT_CASCADE_PROBES_PER_VAULT,
+      "maxCascadeProbesPerVault", 0n, MAX_CASCADE_PROBES_PER_VAULT,
+    ),
+    tokenWei: config.tokenWei ?? null };
 }
 
 const vaultProbe = (resolver, vault, amount = 0n) => request(resolver, SEL.liquidation, padAddress(vault), padUint256(amount));
 
-function decodeLiquidation(data, vault) {
-  if (decodeAddressAt(data, 0) !== vault) throw new Error("VAULT_MISMATCH");
+export function decodeFluidLiquidation(data, vault) {
+  const expected = normalizeAddress(vault);
+  if (decodeAddressAt(data, 0) !== expected) throw new Error("VAULT_MISMATCH");
   return {
     debtToken: currency(decodeAddressAt(data, 1)), collateralToken: currency(decodeAddressAt(data, 2)),
     usesShares: decodeAddressAt(data, 3) !== ZERO_ADDRESS || decodeAddressAt(data, 4) !== ZERO_ADDRESS,
     debtAmt: decodeUint256At(data, 5), colAmt: decodeUint256At(data, 6),
   };
 }
+const decodeLiquidation = decodeFluidLiquidation;
 
-function decodeFluidPool(data, pool, resolver) {
-  if (decodeAddressAt(data, 0) !== pool || decodeUint256At(data, 4) === 0n) throw new Error("FLUID_POOL_UNAVAILABLE");
+export function decodeFluidVaultState(data) {
+  const totalPositions = decodeUint256At(data, 0);
+  const topTick = decodeInt256At(data, 1);
+  const branch = decodeUint256At(data, 2);
+  const totalBranch = decodeUint256At(data, 3);
+  const totalBorrow = decodeUint256At(data, 4);
+  const totalSupply = decodeUint256At(data, 5);
+  const branchStatus = decodeUint256At(data, 6);
+  const branchMinTick = decodeInt256At(data, 7);
+  const branchDebtFactor = decodeUint256At(data, 8);
+  const branchPartials = decodeUint256At(data, 9);
+  const branchDebtLiquidity = decodeUint256At(data, 10);
+  const baseBranchId = decodeUint256At(data, 11);
+  const baseBranchMinima = decodeInt256At(data, 12);
+  return {
+    totalPositions, tick: topTick, topTick, branch, totalBranch, totalBorrow, totalSupply,
+    branchStatus, branchMinTick, branchDebtFactor, branchPartials, branchDebtLiquidity,
+    baseBranchId, baseBranchMinima,
+  };
+}
+
+export function decodeFluidVaultLiquidationPenaltyBps(data) {
+  return decodeUint256At(data, 0) >> 72n & 1023n;
+}
+
+export function decodeFluidPoolReserves(data, pool, resolver = DEX_RESOLVER) {
+  const expected = normalizeAddress(pool);
+  if (decodeAddressAt(data, 0) !== expected || decodeUint256At(data, 4) === 0n) throw new Error("FLUID_POOL_UNAVAILABLE");
   const token0 = currency(decodeAddressAt(data, 1));
   const token1 = currency(decodeAddressAt(data, 2));
   const feePpm = decodeUint256At(data, 3);
+  const centerPrice = decodeUint256At(data, 4);
   const curves = [5, 11].map((idx) => ({
     real0: decodeUint256At(data, idx), real1: decodeUint256At(data, idx + 1),
     reserve0: decodeUint256At(data, idx + 2), reserve1: decodeUint256At(data, idx + 3),
   })).filter((c) => c.reserve0 > 0n && c.reserve1 > 0n);
   if (token0 === token1 || feePpm >= PPM || curves.length === 0) throw new Error("FLUID_POOL_UNAVAILABLE");
-  return { id: pool, venue: "fluid", token0, token1, feePpm, curves, resolver };
+  return { id: expected, venue: "fluid", token0, token1, feePpm, centerPrice, curves, resolver };
+}
+const decodeFluidPool = decodeFluidPoolReserves;
+
+/** Decode Uniswap v4 StateView.getTickBitmap(bytes32,int16) word into ascending initialized tick indices. */
+export function decodeUniV4TickBitmapWord(wordPos, data, spacing) {
+  const wp = configInt(wordPos, "wordPos", INT16_MIN, INT16_MAX);
+  const sp = configInt(spacing, "tickSpacing", 1n, 32_767n);
+  let mask = typeof data === "bigint" ? data : decodeUint256At(data, 0);
+  if (mask === 0n) return [];
+  const baseCompressed = wp << 8n;
+  const ticks = [];
+  while (mask !== 0n) {
+    const lsb = mask & -mask;
+    const bitPos = BigInt(lsb.toString(2).length - 1);
+    const tick = (baseCompressed + bitPos) * sp;
+    if (tick >= V4_MIN_TICK && tick <= V4_MAX_TICK) ticks.push(tick);
+    mask ^= lsb;
+  }
+  return ticks;
+}
+
+/**
+ * Decode Uniswap v4 StateView.getTickInfo(bytes32,int24):
+ * `(uint128 liquidityGross, int128 liquidityNet, uint256 feeGrowthOutside0X128, uint256 feeGrowthOutside1X128)`.
+ * Fails closed on overflow or `|liquidityNet| > liquidityGross`.
+ */
+export function decodeUniV4TickInfo(data) {
+  const liquidityGross = decodeUint256At(data, 0);
+  const liquidityNet = decodeInt256At(data, 1);
+  const feeGrowthOutside0X128 = decodeUint256At(data, 2);
+  const feeGrowthOutside1X128 = decodeUint256At(data, 3);
+  if (liquidityGross > MAX_UINT128 || liquidityNet < I128_MIN || liquidityNet > I128_MAX) {
+    throw new RangeError("V4_TICK_INFO_OVERFLOW");
+  }
+  const absNet = liquidityNet < 0n ? -liquidityNet : liquidityNet;
+  if (absNet > liquidityGross) throw new RangeError("V4_TICK_INFO_NET_EXCEEDS_GROSS");
+  return { liquidityGross, liquidityNet, feeGrowthOutside0X128, feeGrowthOutside1X128 };
+}
+
+/** Decode Aave V3 ReserveConfigurationMap uint256 (bits 56=active, 60=paused, 63=flashLoanEnabled). */
+export function decodeAaveV3ReserveConfig(data) {
+  const raw = typeof data === "bigint" ? data : decodeUint256At(data, 0);
+  const flag = (bit) => ((raw >> bit) & 1n) === 1n;
+  return {
+    raw,
+    ltvBps: raw & 0xffffn,
+    liquidationThresholdBps: (raw >> 16n) & 0xffffn,
+    liquidationBonusBps: (raw >> 32n) & 0xffffn,
+    decimals: (raw >> 48n) & 0xffn,
+    isActive: flag(56n),
+    isFrozen: flag(57n),
+    borrowingEnabled: flag(58n),
+    stableRateBorrowingEnabled: flag(59n),
+    isPaused: flag(60n),
+    isolationModeBorrowingEnabled: flag(61n),
+    siloedBorrowing: flag(62n),
+    flashLoanEnabled: flag(63n),
+    reserveFactorBps: (raw >> 64n) & 0xffffn,
+  };
+}
+
+/**
+ * Aggregate total liquidatable debt and collateral across consecutive underwater Fluid vault branches/ticks
+ * strictly within the on-chain `getVaultLiquidation(vault, amount)` ceiling.
+ * Pure exact-BigInt; never exceeds `ceilingDebtAmt` or `ceilingColAmt`.
+ */
+export function aggregateFluidBranchCascade({
+  ceilingDebtAmt,
+  ceilingColAmt,
+  branches = [],
+  topTick = 0n,
+  branch = 0n,
+  branchMinTick = 0n,
+  baseBranchId = 0n,
+  baseBranchMinima = 0n,
+  branchDebtLiquidity = 0n,
+  liquidationPenaltyBps = 0n,
+}) {
+  const maxDebt = toStrictBigInt(ceilingDebtAmt, "ceilingDebtAmt", { min: 0n });
+  const maxCol = toStrictBigInt(ceilingColAmt, "ceilingColAmt", { min: 0n });
+  const penalty = toStrictBigInt(liquidationPenaltyBps, "liquidationPenaltyBps", { min: 0n, max: 10_000n });
+  if (maxDebt === 0n || maxCol === 0n) {
+    return {
+      debtAmt: 0n, colAmt: 0n, ceilingDebtAmt: maxDebt, ceilingColAmt: maxCol,
+      cascadeBranchCount: 0n, cascadeTickSpan: 0n, isMultiBranchCascade: false,
+      cascadeBranches: [], liquidationPenaltyBps: penalty,
+    };
+  }
+
+  let ordered;
+  if (Array.isArray(branches) && branches.length > 0) {
+    ordered = bounded(branches, "branches", 64).map((b, idx) => {
+      const bTop = toStrictBigInt(b.topTick ?? b.tick ?? 0n, `branches[${idx}].topTick`);
+      const bMin = toStrictBigInt(b.minimaTick ?? b.branchMinTick ?? bTop, `branches[${idx}].minimaTick`);
+      const bDebt = toStrictBigInt(b.debtAmt ?? b.debtLiquidity ?? 0n, `branches[${idx}].debtAmt`, { min: 0n });
+      const bCol = b.colAmt !== undefined && b.colAmt !== null
+        ? toStrictBigInt(b.colAmt, `branches[${idx}].colAmt`, { min: 0n })
+        : null;
+      return {
+        branchId: toStrictBigInt(b.branchId ?? b.branch ?? BigInt(idx + 1), `branches[${idx}].branchId`, { min: 0n }),
+        topTick: bTop,
+        minimaTick: bMin,
+        debtAmt: bDebt,
+        colAmt: bCol,
+      };
+    }).sort((a, b) => (b.topTick > a.topTick ? 1 : b.topTick < a.topTick ? -1
+      : b.branchId > a.branchId ? 1 : b.branchId < a.branchId ? -1 : 0));
+  } else {
+    const tTop = toStrictBigInt(topTick, "topTick");
+    const tMin = toStrictBigInt(branchMinTick, "branchMinTick");
+    const curBranch = toStrictBigInt(branch, "branch", { min: 0n });
+    const baseId = toStrictBigInt(baseBranchId, "baseBranchId", { min: 0n });
+    const baseMin = toStrictBigInt(baseBranchMinima, "baseBranchMinima");
+    const topLiq = toStrictBigInt(branchDebtLiquidity, "branchDebtLiquidity", { min: 0n });
+    if (baseId > 0n && topLiq > 0n && topLiq < maxDebt) {
+      ordered = [
+        { branchId: curBranch, topTick: tTop, minimaTick: tMin, debtAmt: topLiq, colAmt: null },
+        { branchId: baseId, topTick: tMin, minimaTick: baseMin < tMin ? baseMin : tMin, debtAmt: maxDebt - topLiq, colAmt: null },
+      ];
+    } else if (baseId > 0n && topLiq === 0n && baseMin < tMin) {
+      const halfDebt = maxDebt / 2n;
+      ordered = [
+        { branchId: curBranch, topTick: tTop, minimaTick: tMin, debtAmt: halfDebt, colAmt: null },
+        { branchId: baseId, topTick: tMin, minimaTick: baseMin, debtAmt: maxDebt - halfDebt, colAmt: null },
+      ];
+    } else {
+      ordered = [{ branchId: curBranch, topTick: tTop, minimaTick: tMin, debtAmt: maxDebt, colAmt: maxCol }];
+    }
+  }
+
+  let remDebt = maxDebt;
+  let remCol = maxCol;
+  let aggDebt = 0n;
+  let aggCol = 0n;
+  let totalTickSpan = 0n;
+  const absorbed = [];
+  let usedExplicitCol = false;
+
+  for (const b of ordered) {
+    if (remDebt === 0n) break;
+    if (b.debtAmt === 0n) continue;
+    const takeDebt = b.debtAmt < remDebt ? b.debtAmt : remDebt;
+    let takeCol;
+    if (b.colAmt !== null) {
+      usedExplicitCol = true;
+      const rawCol = takeDebt === b.debtAmt ? b.colAmt : (takeDebt * b.colAmt) / b.debtAmt;
+      takeCol = rawCol < remCol ? rawCol : remCol;
+    } else {
+      const proRated = (takeDebt * maxCol) / maxDebt;
+      takeCol = proRated < remCol ? proRated : remCol;
+    }
+    const tickSpan = b.topTick > b.minimaTick ? b.topTick - b.minimaTick : 0n;
+    absorbed.push({
+      branchId: b.branchId,
+      topTick: b.topTick,
+      minimaTick: b.minimaTick,
+      tickSpan,
+      absorbedDebtAmt: takeDebt,
+      absorbedColAmt: takeCol,
+    });
+    aggDebt += takeDebt;
+    aggCol += takeCol;
+    remDebt -= takeDebt;
+    remCol -= takeCol;
+    totalTickSpan += tickSpan;
+  }
+
+  // If all branches used the uniform on-chain ceiling ratio and absorbed 100% of ceilingDebtAmt,
+  // distribute any floor-division dust (<= absorbed.length - 1 wei) onto the last branch within ceilingColAmt.
+  if (!usedExplicitCol && aggDebt === maxDebt && aggCol < maxCol && absorbed.length > 0) {
+    const dust = maxCol - aggCol;
+    if (dust < BigInt(absorbed.length)) {
+      absorbed[absorbed.length - 1].absorbedColAmt += dust;
+      aggCol += dust;
+    }
+  }
+
+  return {
+    debtAmt: aggDebt,
+    colAmt: aggCol,
+    ceilingDebtAmt: maxDebt,
+    ceilingColAmt: maxCol,
+    cascadeBranchCount: BigInt(absorbed.length),
+    cascadeTickSpan: totalTickSpan,
+    isMultiBranchCascade: absorbed.length > 1,
+    cascadeBranches: absorbed,
+    liquidationPenaltyBps: penalty,
+  };
+}
+
+/** Deterministic ranking of Fluid liquidations by exact single-tx capture value (highest first). */
+export function rankFluidLiquidations(liquidations, { tokenWei = null } = {}) {
+  const scoreOf = (liq) => {
+    const penaltyWeight = (liq.liquidationPenaltyBps ?? 0n) > 0n ? liq.liquidationPenaltyBps : 1n;
+    const rawBonus = liq.debtAmt * penaltyWeight;
+    if (liq.debtToken === ZERO_ADDRESS) return rawBonus;
+    const price = tokenWei?.[liq.debtToken];
+    if (price?.numerator !== undefined && price?.denominator !== undefined) {
+      try {
+        const num = toStrictBigInt(price.numerator, "tokenWei.numerator", { min: 1n });
+        const den = toStrictBigInt(price.denominator, "tokenWei.denominator", { min: 1n });
+        return (rawBonus * num) / den;
+      } catch {
+        return rawBonus;
+      }
+    }
+    return rawBonus;
+  };
+  return [...liquidations].sort((a, b) => {
+    const sa = scoreOf(a);
+    const sb = scoreOf(b);
+    if (sb !== sa) return sb > sa ? 1 : -1;
+    const ba = a.cascadeBranchCount ?? 1n;
+    const bb = b.cascadeBranchCount ?? 1n;
+    if (bb !== ba) return bb > ba ? 1 : -1;
+    const ta = a.cascadeTickSpan ?? 0n;
+    const tb = b.cascadeTickSpan ?? 0n;
+    if (tb !== ta) return tb > ta ? 1 : -1;
+    return a.vault < b.vault ? -1 : a.vault > b.vault ? 1 : 0;
+  });
 }
 
 function directions(pool, scales) {
@@ -145,6 +435,12 @@ function directions(pool, scales) {
       const squared = pool.sqrtPriceX96 ** 2n;
       leg.rateNum = (zeroForOne ? squared : Q192) * (PPM - leg.feePpm);
       leg.rateDen = (zeroForOne ? Q192 : squared) * PPM;
+      const dirState = pool.directionTicks?.[zeroForOne ? "zeroForOne" : "oneForZero"];
+      const singleLimit = clampSqrtPrice(v4TickPriceLimit({ tick: pool.tick, spacing: pool.spacing, zeroForOne }));
+      leg.ticks = dirState?.ticks ?? [];
+      leg.sqrtPriceLimitX96 = dirState?.sqrtPriceLimitX96 ?? singleLimit;
+      leg.multiTickEnabled = Boolean(dirState?.multiTickEnabled);
+      leg.bitmapWordsScanned = dirState?.bitmapWordsScanned ?? 0;
     } else {
       leg.inputScale = scales.get(tokenIn);
       leg.outputScale = scales.get(tokenOut);
@@ -175,9 +471,8 @@ function decodeSource(source, results) {
   let feeBps = 0n;
   if (source.kind === "AAVE") {
     feeBps = decodeUint256At(getData(results[1]));
-    const flags = decodeUint256At(getData(results[2]));
-    const flag = (bit) => (flags >> bit & 1n) === 1n;
-    if (feeBps > 10_000n || !flag(56n) || flag(60n) || !flag(63n)
+    const cfgFlags = decodeAaveV3ReserveConfig(getData(results[2]));
+    if (feeBps > 10_000n || !cfgFlags.isActive || cfgFlags.isPaused || !cfgFlags.flashLoanEnabled
       || decodeAddressAt(getData(results[3]), 8) !== source.holder) throw new Error("AAVE_RESERVE_UNAVAILABLE");
   }
   if (source.kind === "BALANCER" && (decodeAddressAt(getData(results[1])) !== source.collector
@@ -218,10 +513,9 @@ export async function discoverFluidOpportunities({ rpc, config, nowMs = Date.now
       request(cfg.vaultResolver, SEL.vaultConfig, padAddress(vault))], (rows) => {
       const quote = decodeLiquidation(getData(rows[0]), vault);
       if (quote.debtAmt === 0n || quote.colAmt === 0n) return;
-      const state = getData(rows[1]);
-      const liquidationPenaltyBps = decodeUint256At(getData(rows[2])) >> 72n & 1023n;
-      liquidations.push({ ...quote, vault, liquidationPenaltyBps, tick: decodeInt256At(state, 1),
-        branch: decodeUint256At(state, 2), branchMinTick: decodeInt256At(state, 7),
+      const vaultState = decodeFluidVaultState(getData(rows[1]));
+      const liquidationPenaltyBps = decodeFluidVaultLiquidationPenaltyBps(getData(rows[2]));
+      liquidations.push({ ...quote, ...vaultState, vault, liquidationPenaltyBps,
         opportunityId: `fluid-liq:${cfg.chainId}:${vault}` });
     });
   }
@@ -271,6 +565,281 @@ export async function discoverFluidOpportunities({ rpc, config, nowMs = Date.now
       failures.push(token);
     }
   });
+  // Bounded canonical-block-pinned multi-branch cascade ceiling probes for vaults with deeper branches.
+  if (cfg.maxCascadeProbesPerVault > 0n) {
+    const cascadeCalls = [];
+    const cascadeMeta = [];
+    const maxProbes = Number(cfg.maxCascadeProbesPerVault);
+    for (let liqIdx = 0; liqIdx < liquidations.length; liqIdx++) {
+      const liq = liquidations[liqIdx];
+      if (liq.usesShares || liq.totalBorrow <= liq.debtAmt) continue;
+      if (liq.baseBranchId === 0n && liq.totalBranch <= 1n) continue;
+      const probeAmounts = [];
+      const seenAmt = new Set([liq.debtAmt]);
+      let mult = 2n;
+      for (let p = 0; p < maxProbes - 1; p++) {
+        const candidateAmt = liq.debtAmt * mult;
+        const clamped = candidateAmt < liq.totalBorrow ? candidateAmt : liq.totalBorrow;
+        if (!seenAmt.has(clamped)) {
+          seenAmt.add(clamped);
+          probeAmounts.push(clamped);
+        }
+        mult *= 2n;
+      }
+      if (!seenAmt.has(liq.totalBorrow)) probeAmounts.push(liq.totalBorrow);
+      for (const probeAmt of probeAmounts.slice(0, maxProbes)) {
+        cascadeCalls.push(vaultProbe(cfg.vaultResolver, liq.vault, probeAmt));
+        cascadeMeta.push({ liqIdx, probeAmt });
+      }
+    }
+    if (cascadeCalls.length > 0) {
+      try {
+        const cascadeRows = await batch(cascadeCalls);
+        if (Array.isArray(cascadeRows) && cascadeRows.length === cascadeCalls.length) {
+          cascadeMeta.forEach(({ liqIdx }, idx) => {
+            try {
+              const liq = liquidations[liqIdx];
+              const q = decodeLiquidation(getData(cascadeRows[idx]), liq.vault);
+              if (!q.usesShares && q.debtToken === liq.debtToken && q.collateralToken === liq.collateralToken
+                && q.debtAmt > liq.debtAmt && q.debtAmt <= liq.totalBorrow && q.colAmt > liq.colAmt) {
+                liq.debtAmt = q.debtAmt;
+                liq.colAmt = q.colAmt;
+              }
+            } catch {
+              // Optional cascade probe failed or reverted above ceiling; keep verified ceiling.
+            }
+          });
+        }
+      } catch {
+        // Optional cascade probes unavailable; keep verified initial ceiling.
+      }
+    }
+  }
+
+  for (let i = 0; i < liquidations.length; i++) {
+    const liq = liquidations[i];
+    const cascade = aggregateFluidBranchCascade({
+      ceilingDebtAmt: liq.debtAmt,
+      ceilingColAmt: liq.colAmt,
+      branches: cfg.vaultBranches.get(liq.vault) ?? [],
+      topTick: liq.topTick,
+      branch: liq.branch,
+      branchMinTick: liq.branchMinTick,
+      baseBranchId: liq.baseBranchId,
+      baseBranchMinima: liq.baseBranchMinima,
+      branchDebtLiquidity: liq.branchDebtLiquidity,
+      liquidationPenaltyBps: liq.liquidationPenaltyBps,
+    });
+    liquidations[i] = { ...liq, ...cascade };
+  }
+  const rankedLiquidations = rankFluidLiquidations(liquidations, { tokenWei: cfg.tokenWei });
+
+  // Bounded canonical-block-pinned UniV4 tick-bitmap & tick-info hydration (up to +-4 words, max 16 ticks/pool).
+  // Fails gracefully back to single-tick quote if optional StateView tick-bitmap reads are unavailable.
+  const v4Discovered = pools.filter((p) => p.venue === "univ4");
+  if (v4Discovered.length > 0 && cfg.tickBitmapWords > 0n && cfg.maxInitializedTicksPerPool > 0n) {
+    const bitmapCalls = [];
+    const poolPlans = v4Discovered.map((pool) => {
+      const compressed = floorDiv(BigInt(pool.tick), pool.spacing);
+      const centerWord = compressed >> 8n;
+      const minWord = centerWord - cfg.tickBitmapWords < INT16_MIN ? INT16_MIN : centerWord - cfg.tickBitmapWords;
+      const maxWord = centerWord + cfg.tickBitmapWords > INT16_MAX ? INT16_MAX : centerWord + cfg.tickBitmapWords;
+      const words = [];
+      const startOffset = bitmapCalls.length;
+      for (let w = minWord; w <= maxWord; w++) {
+        words.push(w);
+        bitmapCalls.push(request(cfg.view, SEL.tickBitmap, padBytes32(pool.id), padInt256(w)));
+      }
+      return { pool, centerWord, minWord, maxWord, words, startOffset };
+    });
+
+    try {
+      const bitmapRows = await batch(bitmapCalls);
+      if (Array.isArray(bitmapRows) && bitmapRows.length === bitmapCalls.length) {
+        const maxTicks = Number(cfg.maxInitializedTicksPerPool);
+        const halfTicks = Math.floor(maxTicks / 2);
+        const tickInfoCalls = [];
+        const tickInfoKeys = [];
+        const directionPlans = [];
+
+        for (const plan of poolPlans) {
+          const { pool, centerWord, minWord, maxWord, words, startOffset } = plan;
+          const wordMap = new Map();
+          words.forEach((w, idx) => {
+            try {
+              wordMap.set(w, decodeUint256At(getData(bitmapRows[startOffset + idx]), 0));
+            } catch {
+              wordMap.set(w, null);
+            }
+          });
+
+          let downContiguous = false;
+          let lowestWord = centerWord;
+          let downWordsScanned = 0;
+          const downCandidates = [];
+          if (wordMap.get(centerWord) !== null) {
+            downContiguous = true;
+            for (let w = centerWord; w >= minWord; w--) {
+              const bits = wordMap.get(w);
+              if (bits === null || bits === undefined) break;
+              lowestWord = w;
+              downWordsScanned += 1;
+              if (downCandidates.length <= maxTicks) {
+                const wordTicks = decodeUniV4TickBitmapWord(w, bits, pool.spacing);
+                for (let k = wordTicks.length - 1; k >= 0; k--) {
+                  const t = wordTicks[k];
+                  if (t <= BigInt(pool.tick)) {
+                    downCandidates.push(t);
+                    if (downCandidates.length > maxTicks) break;
+                  }
+                }
+              }
+            }
+          }
+
+          let upContiguous = false;
+          let highestWord = centerWord;
+          let upWordsScanned = 0;
+          const upCandidates = [];
+          if (wordMap.get(centerWord) !== null) {
+            upContiguous = true;
+            for (let w = centerWord; w <= maxWord; w++) {
+              const bits = wordMap.get(w);
+              if (bits === null || bits === undefined) break;
+              highestWord = w;
+              upWordsScanned += 1;
+              if (upCandidates.length <= maxTicks) {
+                const wordTicks = decodeUniV4TickBitmapWord(w, bits, pool.spacing);
+                for (let k = 0; k < wordTicks.length; k++) {
+                  const t = wordTicks[k];
+                  if (t > BigInt(pool.tick)) {
+                    upCandidates.push(t);
+                    if (upCandidates.length > maxTicks) break;
+                  }
+                }
+              }
+            }
+          }
+
+          let downQuota = Math.min(downCandidates.length, halfTicks);
+          let upQuota = Math.min(upCandidates.length, halfTicks);
+          let extra = maxTicks - downQuota - upQuota;
+          if (extra > 0 && downQuota < downCandidates.length) {
+            const add = Math.min(extra, downCandidates.length - downQuota);
+            downQuota += add;
+            extra -= add;
+          }
+          if (extra > 0 && upQuota < upCandidates.length) {
+            const add = Math.min(extra, upCandidates.length - upQuota);
+            upQuota += add;
+          }
+
+          for (let i = 0; i < downQuota; i++) {
+            const t = downCandidates[i];
+            tickInfoCalls.push(request(cfg.view, SEL.tickInfo, padBytes32(pool.id), padInt256(t)));
+            tickInfoKeys.push(`${pool.id}:${t}`);
+          }
+          for (let i = 0; i < upQuota; i++) {
+            const t = upCandidates[i];
+            tickInfoCalls.push(request(cfg.view, SEL.tickInfo, padBytes32(pool.id), padInt256(t)));
+            tickInfoKeys.push(`${pool.id}:${t}`);
+          }
+
+          directionPlans.push({
+            pool,
+            zeroForOne: {
+              contiguous: downContiguous, edgeWord: lowestWord, wordsScanned: downWordsScanned,
+              candidates: downCandidates, quota: downQuota,
+            },
+            oneForZero: {
+              contiguous: upContiguous, edgeWord: highestWord, wordsScanned: upWordsScanned,
+              candidates: upCandidates, quota: upQuota,
+            },
+          });
+        }
+
+        const tickInfoMap = new Map();
+        if (tickInfoCalls.length > 0) {
+          try {
+            const infoRows = await batch(tickInfoCalls);
+            if (Array.isArray(infoRows) && infoRows.length === tickInfoCalls.length) {
+              tickInfoKeys.forEach((key, idx) => {
+                try {
+                  tickInfoMap.set(key, decodeUniV4TickInfo(getData(infoRows[idx])));
+                } catch {
+                  tickInfoMap.set(key, null);
+                }
+              });
+            }
+          } catch {
+            // Tick info batch unavailable; directions with pending ticks fail closed to single-tick limit.
+          }
+        }
+
+        const buildDirectionState = (pool, zeroForOne, dirPlan) => {
+          const singleLimit = clampSqrtPrice(v4TickPriceLimit({ tick: pool.tick, spacing: pool.spacing, zeroForOne }));
+          if (!dirPlan.contiguous) {
+            return { ticks: [], sqrtPriceLimitX96: singleLimit, multiTickEnabled: false, bitmapWordsScanned: 0 };
+          }
+          const verified = [];
+          let prev = pool.sqrtPriceX96;
+          for (let idx = 0; idx < dirPlan.quota; idx++) {
+            const t = dirPlan.candidates[idx];
+            const info = tickInfoMap.get(`${pool.id}:${t}`);
+            if (!info) break;
+            const sTick = tickToSqrtPriceX96(t);
+            if (sTick < V4_MIN_SQRT_PRICE_X96 || sTick > V4_MAX_SQRT_PRICE_X96) break;
+            const ordered = zeroForOne ? (verified.length === 0 ? sTick <= prev : sTick < prev) : sTick > prev;
+            if (!ordered) break;
+            verified.push({
+              tick: t,
+              sqrtPriceX96: sTick,
+              liquidityGross: info.liquidityGross,
+              liquidityNet: info.liquidityNet,
+            });
+            prev = sTick;
+          }
+
+          let safeLimit;
+          if (verified.length < dirPlan.candidates.length) {
+            const stopTick = dirPlan.candidates[verified.length];
+            const stopSqrt = tickToSqrtPriceX96(stopTick);
+            safeLimit = clampSqrtPrice(stopSqrt + (zeroForOne ? 1n : -1n));
+          } else if (zeroForOne) {
+            const unseenTick = ((dirPlan.edgeWord << 8n) - 1n) * pool.spacing;
+            const boundTick = unseenTick < V4_MIN_TICK ? V4_MIN_TICK : unseenTick;
+            safeLimit = boundTick === V4_MIN_TICK
+              ? V4_MIN_SQRT_PRICE_X96
+              : clampSqrtPrice(tickToSqrtPriceX96(boundTick) + 1n);
+          } else {
+            const unseenTick = ((dirPlan.edgeWord + 1n) << 8n) * pool.spacing;
+            const boundTick = unseenTick > V4_MAX_TICK ? V4_MAX_TICK : unseenTick;
+            safeLimit = boundTick === V4_MAX_TICK
+              ? V4_MAX_SQRT_PRICE_X96
+              : clampSqrtPrice(tickToSqrtPriceX96(boundTick) - 1n);
+          }
+
+          const clippedTicks = verified.filter((tk) => (zeroForOne ? tk.sqrtPriceX96 >= safeLimit : tk.sqrtPriceX96 <= safeLimit));
+          return {
+            ticks: clippedTicks,
+            sqrtPriceLimitX96: safeLimit,
+            multiTickEnabled: true,
+            bitmapWordsScanned: dirPlan.wordsScanned,
+          };
+        };
+
+        for (const dp of directionPlans) {
+          dp.pool.directionTicks = {
+            zeroForOne: buildDirectionState(dp.pool, true, dp.zeroForOne),
+            oneForZero: buildDirectionState(dp.pool, false, dp.oneForZero),
+          };
+        }
+      }
+    } catch {
+      // Optional StateView.getTickBitmap unavailable on this RPC; pools stay on single-tick fallback.
+    }
+  }
+
   const legs = pools.sort(byKey).flatMap((pool) => {
     try { return directions(pool, scales); } catch { failures.push(pool.id); return []; }
   });
@@ -285,7 +854,7 @@ export async function discoverFluidOpportunities({ rpc, config, nowMs = Date.now
   }
   return {
     chainId: cfg.chainId, blockHash, blockNumber, timestampMs, baseFeePerGasWei, maxHeadAgeMs: cfg.maxHeadAgeMs,
-    failures, liquidations, spreads, legs, sources,
+    failures, liquidations: rankedLiquidations, spreads, legs, sources,
     async verifyHead() {
       const canonical = await read("eth_getBlockByNumber", [head.number, false]);
       if (canonical?.hash?.toLowerCase() !== blockHash) throw new Error("DISCOVERY_HEAD_REORGED");
@@ -301,12 +870,25 @@ export async function discoverFluidOpportunities({ rpc, config, nowMs = Date.now
             && q.debtAmt === amount && q.colAmt >= inputs[0];
         });
       }
-      candidate.legs.forEach((leg, i) => {
-        if (leg.venue !== "fluid") return;
-        calls.push(request(leg.resolver, SEL.fluidSwap, padAddress(leg.id), padBool(leg.zeroForOne),
-          padUint256(inputs[i]), padUint256(0n)));
-        checks.push((data) => decodeUint256At(data) >= inputs[i + 1]);
-      });
+      if (candidate.splitExit && inputs?.splitDetail) {
+        candidate.legs.forEach((leg, i) => {
+          if (leg.venue !== "fluid") return;
+          const legIn = inputs.splitDetail.allocations[i];
+          const legOut = inputs.splitDetail.outputs[i];
+          if (legIn <= 0n) return;
+          calls.push(request(leg.resolver, SEL.fluidSwap, padAddress(leg.id), padBool(leg.zeroForOne),
+            padUint256(legIn), padUint256(0n)));
+          checks.push((data) => decodeUint256At(data) >= legOut);
+        });
+      } else {
+        candidate.legs.forEach((leg, i) => {
+          if (leg.venue !== "fluid") return;
+          calls.push(request(leg.resolver, SEL.fluidSwap, padAddress(leg.id), padBool(leg.zeroForOne),
+            padUint256(inputs[i]), padUint256(0n)));
+          checks.push((data) => decodeUint256At(data) >= inputs[i + 1]);
+        });
+      }
+      if (calls.length === 0) return true;
       const output = await batch(calls);
       return checks.every((check, i) => check(getData(output[i])));
     },

@@ -55,7 +55,7 @@ import {
 } from "./univ4_scanner.mjs";
 import { FLUID_VAULT_SMART_BOTH, scanFluidOpportunities } from "./fluid_dex_scanner.mjs";
 import { discoverFluidOpportunities } from "./fluid_live_discovery.mjs";
-import { makeFluidSwapQuote, sizeFlashloan, v4TickPriceLimit } from "./flashloan_optimal_sizer.mjs";
+import { makeFluidSwapQuote, makeSplitExitQuote, makeUniV4MultiTickQuote, sizeFlashloan, v4TickPriceLimit } from "./flashloan_optimal_sizer.mjs";
 import { bindV3Route, NATIVE } from "../keepers_evm/executor_v3_encoder.mjs";
 import {
   LiveSignerError, defaultHaltFiles, keccak256Hex, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
@@ -1554,19 +1554,63 @@ export function evaluateUniv4FluidWithHookOevGate(params = {}) {
 
 export { HARD_MAX_HOOK_SLIPPAGE_BP, evaluateRedstoneOevAuctionEv, verifyUniV4HookSafety, verifyUniv4FluidRevmPreGate };
 
-function quoteDiscoveredRoute(candidate, quoteHook) {
-  const quoteLegs = candidate.legs.map((leg) => {
-    if (leg.venue === "fluid") return makeFluidSwapQuote(leg);
-    const limit = v4TickPriceLimit(leg);
-    if (leg.zeroForOne ? limit >= leg.sqrtPriceX96 : limit <= leg.sqrtPriceX96) return () => null;
-    const pool = { ...leg, sqrtPriceLimitX96: limit };
+function liquidateCollateralOut(candidate, borrow) {
+  const branches = candidate.cascadeBranches;
+  if (!Array.isArray(branches) || branches.length <= 1) {
+    return borrow * candidate.colAmt / candidate.debtAmt;
+  }
+  let rem = borrow;
+  let col = 0n;
+  for (const b of branches) {
+    if (rem === 0n) break;
+    if (b.absorbedDebtAmt <= 0n) continue;
+    if (rem >= b.absorbedDebtAmt) {
+      col += b.absorbedColAmt;
+      rem -= b.absorbedDebtAmt;
+    } else {
+      col += (rem * b.absorbedColAmt) / b.absorbedDebtAmt;
+      rem = 0n;
+    }
+  }
+  return rem === 0n ? col : null;
+}
+
+function buildDiscoveredLegQuote(leg, quoteHook) {
+  if (leg.venue === "fluid") return makeFluidSwapQuote(leg);
+  const limit = leg.sqrtPriceLimitX96 ?? v4TickPriceLimit(leg);
+  const ticks = leg.ticks ?? [];
+  if (leg.zeroForOne ? limit >= leg.sqrtPriceX96 : limit <= leg.sqrtPriceX96) return () => null;
+  const pool = { ...leg, ticks, sqrtPriceLimitX96: limit };
+  if (quoteHook && quoteHook.engine === "rust_napi") {
     return (amount) => {
-      const q = quoteHook.quotePool(amount, pool);
-      return !q.exhausted && q.amountInUsed === amount ? q.amountOut : null;
+      try {
+        const q = quoteHook.quotePool(amount, pool);
+        return !q.exhausted && q.amountInUsed === amount ? q.amountOut : null;
+      } catch {
+        return null;
+      }
     };
-  });
+  }
+  return makeUniV4MultiTickQuote(pool);
+}
+
+function quoteDiscoveredRoute(candidate, quoteHook) {
+  const quoteLegs = candidate.legs.map((leg) => buildDiscoveredLegQuote(leg, quoteHook));
+  if (candidate.splitExit) {
+    const splitQuote = makeSplitExitQuote(quoteLegs);
+    return (borrow) => {
+      const first = candidate.vault ? liquidateCollateralOut(candidate, borrow) : borrow;
+      if (first === null) return null;
+      const detail = splitQuote.detail(first);
+      if (detail === null) return null;
+      const amounts = [first, detail.totalOut];
+      amounts.splitDetail = detail;
+      return amounts;
+    };
+  }
   return (borrow) => {
-    const first = candidate.vault ? borrow * candidate.colAmt / candidate.debtAmt : borrow;
+    const first = candidate.vault ? liquidateCollateralOut(candidate, borrow) : borrow;
+    if (first === null) return null;
     const amounts = [first];
     for (const quote of quoteLegs) {
       const next = quote(amounts.at(-1));
@@ -1578,11 +1622,29 @@ function quoteDiscoveredRoute(candidate, quoteHook) {
 }
 
 function discoveredFlashCandidates(scan) {
-  const liquidationRoutes = scan.liquidations.filter((q) => !q.usesShares).flatMap((q) =>
-    scan.legs.filter((l) => l.tokenIn === q.collateralToken && l.tokenOut === q.debtToken
-      && q.colAmt * l.rateNum > q.debtAmt * l.rateDen)
-      .map((leg) => ({ ...q, opportunityId: `${q.opportunityId}:${leg.id}`, legs: [leg] })),
-  );
+  const liquidationRoutes = scan.liquidations.filter((q) => !q.usesShares).flatMap((q) => {
+    const matching = scan.legs
+      .filter((l) => l.tokenIn === q.collateralToken && l.tokenOut === q.debtToken)
+      .sort((a, b) => {
+        const lhs = b.rateNum * a.rateDen;
+        const rhs = a.rateNum * b.rateDen;
+        if (lhs !== rhs) return lhs > rhs ? 1 : -1;
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      });
+    const singles = matching
+      .filter((l) => q.colAmt * l.rateNum > q.debtAmt * l.rateDen)
+      .map((leg) => ({ ...q, opportunityId: `${q.opportunityId}:${leg.id}`, legs: [leg] }));
+    if (matching.length >= 2 && singles.length > 0) {
+      const splitLegs = matching.slice(0, 4);
+      singles.push({
+        ...q,
+        opportunityId: `${q.opportunityId}:split:${splitLegs.map((l) => l.id).join("+")}`,
+        legs: splitLegs,
+        splitExit: true,
+      });
+    }
+    return singles;
+  });
   return [...liquidationRoutes, ...scan.spreads];
 }
 
@@ -1622,7 +1684,28 @@ async function rankDiscoveredFlashPlans({ rpc, config, env, live, now }) {
         baseFeePerGasWei: scan.baseFeePerGasWei, weiNumerator: price.numerator, weiDenominator: price.denominator,
         bidShareBps: config.bidShareBps, ...terms,
       });
-      if (sized) ranked.push({ ...sized, opportunityId: id, candidate, amounts: quote(sized.borrowAmount) });
+      if (sized) {
+        const amounts = quote(sized.borrowAmount);
+        if (candidate.splitExit) {
+          const activeLegs = amounts?.splitDetail?.allocations?.filter((x) => x > 0n).length ?? 0;
+          if (activeLegs < 2) continue;
+        }
+        ranked.push({
+          ...sized,
+          opportunityId: id,
+          candidate,
+          amounts,
+          ...(candidate.splitExit && amounts?.splitDetail ? {
+            splitExit: true,
+            splitAllocations: amounts.splitDetail.allocations,
+            splitOutputs: amounts.splitDetail.outputs,
+          } : {}),
+          ...(candidate.vault ? {
+            cascadeBranchCount: candidate.cascadeBranchCount ?? 1n,
+            isMultiBranchCascade: Boolean(candidate.isMultiBranchCascade),
+          } : {}),
+        });
+      }
     } catch {
       failures.push(id);
     }
@@ -2483,10 +2566,11 @@ export function bindDiscoveredFlashPlan({
   }
   const reservedCostWei = gasUnits * feeCapWei + l1Fee;
   const params = new Map([["FROM_BORROW", borrowAmount], ["FROM_PROFIT", amounts.at(-1) - borrowAmount - (sized.flashFee ?? 0n)]]);
+  const splitDetail = amounts?.splitDetail;
   candidate.legs.forEach((leg, i) => {
-    params.set(`FROM_LEG_${i}_IN`, amounts[i]);
-    params.set(`FROM_LEG_${i}_OUT`, amounts[i + 1]);
-    if (leg.venue === "univ4") params.set(`FROM_LEG_${i}_PRICE_LIMIT`, v4TickPriceLimit(leg));
+    params.set(`FROM_LEG_${i}_IN`, candidate.splitExit && splitDetail ? splitDetail.allocations[i] : amounts[i]);
+    params.set(`FROM_LEG_${i}_OUT`, candidate.splitExit && splitDetail ? splitDetail.outputs[i] : amounts[i + 1]);
+    if (leg.venue === "univ4") params.set(`FROM_LEG_${i}_PRICE_LIMIT`, leg.sqrtPriceLimitX96 ?? v4TickPriceLimit(leg));
   });
   let usesBorrow = false;
   let v4Borrow = false;
