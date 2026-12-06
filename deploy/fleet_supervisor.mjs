@@ -2006,7 +2006,7 @@ class BotRuntime {
     this.pid = null;
     this.gen = 0;
     this.handledGen = 0;
-    this.gasGraceGen = 0; // the spawn generation whose first-gas-reading grace was already logged
+    this.gasGraceNoted = false; // GAS_TELEMETRY_GRACE already logged for this start attempt
     this.startedMs = null;
     this.nextStartMs = 0;
     this.backoffMs = 0;
@@ -3697,12 +3697,15 @@ export class FleetSupervisor {
    */
   awaitingFirstGasReading(bot, result, now) {
     const graceMs = this.t.gasTelemetryGraceMs ?? 0;
-    if (!(graceMs > 0) || bot.liveEffective !== "1") return false;
-    if (result.status !== "MISSING_TELEMETRY_FAIL_CLOSED" && result.status !== "STALE_TELEMETRY_FAIL_CLOSED") return false;
-    if (!bot.alive()) return true;
-    if (bot.state !== "RUNNING" || now - bot.startedMs >= graceMs) return false;
-    if (bot.gasGraceGen !== bot.gen) {
-      bot.gasGraceGen = bot.gen;
+    const noReading = result.status === "MISSING_TELEMETRY_FAIL_CLOSED" || result.status === "STALE_TELEMETRY_FAIL_CLOSED";
+    const inGrace = bot.alive() ? bot.state === "RUNNING" && now - bot.startedMs < graceMs : true;
+    if (!(graceMs > 0) || bot.liveEffective !== "1" || !noReading || !inGrace) {
+      bot.gasGraceNoted = false;
+      return false;
+    }
+    // logged once per start attempt, at the decision to let the bot start; a bot waiting on its HALT is not "in grace"
+    if (!bot.gasGraceNoted && bot.state !== "BOT_HALTED") {
+      bot.gasGraceNoted = true;
       this.emit("GAS_TELEMETRY_GRACE", { bot: bot.spec.id, status: result.status, grace_ms: graceMs });
     }
     return true;
@@ -3738,6 +3741,7 @@ export class FleetSupervisor {
       });
     }
     const shouldHalt = nowBreached && (this.gasFloorHaltOnBreach || bot.liveEffective === "1");
+    if (!nowBreached) bot.gasGraceNoted = false;
     if (shouldHalt && this.awaitingFirstGasReading(bot, result, now)) return true;
     if (shouldHalt) {
       const drainable = this.shouldDrainOnHalt(bot);

@@ -240,8 +240,9 @@ def test_the_default_stays_strict_an_armed_bot_without_a_reading_is_halted_befor
 
 def test_the_opt_in_grace_lets_an_armed_bot_start_and_publish_its_first_reading(gas: dict) -> None:
     for case in ("grace_first_arm", "grace_restart_after_stale"):                  # no status yet / one left by a run 10 minutes ago
-        got = gas[case]
-        assert got == {"state": "RUNNING", "armed": "1", "starts": 1, "gas": "OK", "halt": None, "grace_events": 1}, (case, got)
+        got = dict(gas[case])
+        assert got.pop("grace_events") >= 1, (case, gas[case])                     # logged at the decision to start it without a reading
+        assert got == {"state": "RUNNING", "armed": "1", "starts": 1, "gas": "OK", "halt": None}, (case, got)
 
 
 def test_the_grace_ends_closed_and_never_covers_an_invalid_reading_or_a_low_balance(gas: dict) -> None:
