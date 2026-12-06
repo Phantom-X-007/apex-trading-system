@@ -991,7 +991,7 @@ const sha8 = (name) => crypto.createHash("sha256").update(name).digest().subarra
 const USER = "UserWa11etPubkey111111111111111111111111111";
 const AMM = "8sLbNZoA1cfnvMJLPfp98ZLAnFSYCFApfJKMbiXNLwxj";
 
-function routeData({ disc = "route", planLen = 1, inAmount = 1_000n, outAmount = 2_000n, slippage = 50, feeBps = 0, stepBytes = 13 } = {}) {
+function routeData({ disc = "route", planLen = 1, inAmount = 1_000n, outAmount = 2_000n, slippage = 50, feeBps = 0, stepBytes = null } = {}) {
   const len = Buffer.alloc(4);
   len.writeUInt32LE(planLen);
   const tail = Buffer.alloc(19);
@@ -999,7 +999,7 @@ function routeData({ disc = "route", planLen = 1, inAmount = 1_000n, outAmount =
   tail.writeBigUInt64LE(outAmount, 8);
   tail.writeUInt16LE(slippage, 16);
   tail.writeUInt8(feeBps, 18);
-  return Buffer.concat([sha8(`global:${disc}`), len, Buffer.alloc(stepBytes, 7), tail]);
+  return Buffer.concat([sha8(`global:${disc}`), len, Buffer.alloc(stepBytes ?? 4 * planLen, 7), tail]); // each step: Swap::Raydium (tag 7) | percent | in | out
 }
 const swapIx = (over = {}) => ({
   programId: JUPITER_V6_PROGRAM_ID,

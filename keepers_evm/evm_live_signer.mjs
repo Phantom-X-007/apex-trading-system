@@ -1632,7 +1632,25 @@ export const POLICY_SELECTORS = Object.freeze({
   clipperTake: sig4("take(uint256,uint256,uint256,address,bytes)"), evcBatch: sig4("batch((address,address,uint256,bytes)[])"),
 });
 /** The only EVC self-calls the Euler builder emits; anything else on the EVC (call, controlCollateral, batch...) could wrap a transfer. */
-const EVC_SELF_SELECTORS = Object.freeze([sig4("enableController(address,address)"), sig4("enableCollateral(address,address)")]);
+const EVC_ENABLE_CONTROLLER = sig4("enableController(address,address)");
+const EVC_SELF_SELECTORS = Object.freeze([EVC_ENABLE_CONTROLLER, sig4("enableCollateral(address,address)")]);
+/**
+ * W67 EVC item ALLOWLIST (closes the W65 review P2): the liquidation + unwind selectors the Euler builder emits. An item
+ * that can send value out (withdraw / redeem / borrow / repayWithShares) must name a receiver that is ours: the liquidator
+ * sub-account or an owner-listed swapper. Anything else needs an explicit owner ${P}_ALLOWED_CALLS_JSON row.
+ */
+export const EVC_ITEM_SELECTORS = Object.freeze([
+  "liquidate(address,address,uint256,uint256)", "repayWithShares(uint256,address)", "disableController()", "verifyDebtMax(address,address,uint256,uint256)",
+].map(sig4));
+const [EVC_LIQUIDATE, EVC_REPAY_WITH_SHARES, , EVC_VERIFY_DEBT_MAX] = EVC_ITEM_SELECTORS;
+/** liquidate / repayWithShares / disableController: their TARGET must be the selected route's liability vault. */
+const EVC_LIABILITY_TARGET = Object.freeze(EVC_ITEM_SELECTORS.slice(0, 3));
+/** selector -> ABI word index of the receiver argument. */
+export const EVC_RECEIVER_ARG = Object.freeze(Object.fromEntries([
+  ["withdraw(uint256,address,address)", 1], ["redeem(uint256,address,address)", 1], ["borrow(uint256,address)", 1], ["repayWithShares(uint256,address)", 1],
+].map(([s, i]) => [sig4(s), i])));
+/** withdraw / redeem / borrow: target must be the selected route's liability vault or a collateral, or an owner row. */
+const EVC_UNWIND_PAYOUT = Object.freeze(Object.keys(EVC_RECEIVER_ARG).filter((s) => s !== EVC_REPAY_WITH_SHARES));
 const V3_STEP = "(address,address,address,uint8,uint256,uint256,bytes)";
 /** ApexAtomicFlashExecutorV3 entrypoints (pinned equal to executor_v3_encoder V3_SELECTORS by test). */
 export const V3_ENTRY_SELECTORS = Object.freeze([
@@ -1651,9 +1669,46 @@ function jsonRows(raw) {
   }
 }
 
+/**
+ * The owner's Euler route table (HIDDEN_EDGES_EULER_ROUTES_JSON, the same object / [{key}] shapes the builder's
+ * executor_v3_encoder.parseRouteTable reads; parsed here because the encoder imports this module) -> a Map keyed
+ * "chainId|liabilityVault" of { liabilityVault, collaterals, verifiers }. GPT review: one route never lends its
+ * collaterals / verifiers to another vault or chain; a missing chainId is the builder's Euler chain. Fail closed
+ * (CALL_POLICY_INVALID): case-equivalent duplicate keys, a non-array collaterals or a non-address collateral.
+ */
+function eulerRoutes(raw, eulerChainId) {
+  const routes = new Map();
+  const s = String(raw ?? "").trim();
+  if (!s) return routes;
+  let parsed = null;
+  try {
+    parsed = JSON.parse(s);
+  } catch {
+    parsed = null;
+  }
+  const entries = Array.isArray(parsed) ? parsed.map((r) => [r?.key, r]) : parsed && typeof parsed === "object" ? Object.entries(parsed) : null;
+  const bad = (why) => new LiveSignerError("CALL_POLICY_INVALID", `HIDDEN_EDGES_EULER_ROUTES_JSON: ${why}`);
+  if (!entries) throw bad("must be a route object or array");
+  const seen = new Set();
+  for (const [key, route] of entries) {
+    if (!route || typeof route !== "object" || Array.isArray(route)) throw bad("every route must be an object");
+    const k = lc(String(key ?? ""));
+    if (seen.has(k)) throw bad("duplicate (case-equivalent) route key");
+    seen.add(k);
+    if (!isValidAddress(key)) continue; // a non-address key never matches a vault: never admitted
+    const chainId = Number(route.chainId ?? eulerChainId);
+    if (!Number.isSafeInteger(chainId) || chainId <= 0) throw bad("chainId must be a positive integer");
+    if (!Array.isArray(route.collaterals) || route.collaterals.some((c) => !isValidAddress(c))) throw bad("collaterals must be an array of addresses");
+    const verifiers = (Array.isArray(route.items) ? route.items : []).filter((it) => it?.kind === "verifyDebtMax" && isValidAddress(it.verifier)).map((it) => lc(it.verifier));
+    routes.set(`${chainId}|${k}`, { liabilityVault: k, collaterals: new Set(route.collaterals.map(lc)), verifiers: new Set(verifiers) });
+  }
+  return routes;
+}
+
 /** Build the session's call policy. Throws CALL_POLICY_INVALID on a malformed ${P}_ALLOWED_CALLS_JSON row. */
-export function buildEvmCallPolicy({ config, env = {} }) {
+export function buildEvmCallPolicy({ config, env = {}, signerAddress = null }) {
   const rules = new Map();
+  const ownerRows = new Set();
   const add = (chainId, to, selector, maxValueWei = 0n) => {
     if (isValidAddress(to)) rules.set(`${chainId}|${lc(to)}|${selector}`, maxValueWei);
   };
@@ -1686,14 +1741,112 @@ export function buildEvmCallPolicy({ config, env = {} }) {
       if (!isValidAddress(r?.to) || !SEL_RE.test(sel) || max === null || cids.some((c) => !Number.isSafeInteger(c) || c <= 0)) {
         throw new LiveSignerError("CALL_POLICY_INVALID", `${P}_ALLOWED_CALLS_JSON[${i}] needs to, selector (0x + 8 hex, or 0x for no data), maxValueWei`);
       }
-      cids.forEach((cid) => add(cid, r.to, sel, max));
+      cids.forEach((cid) => {
+        add(cid, r.to, sel, max);
+        ownerRows.add(`${cid}|${lc(r.to)}|${sel}`);
+      });
     });
   }
   const takeCallees = new Set(String(env.KEEPER_SKY_TAKE_CALLEES ?? "").split(",").map((s) => lc(s.trim())).filter((a) => isValidAddress(a)));
-  return { rules, takeCallees, size: rules.size };
+  // EVC item receivers that are ours: the liquidator sub-account (owner XOR EULER_LIQUIDATOR_SUB_ID) + owner-listed swappers.
+  const evcReceivers = new Set();
+  let euler = null;
+  if (config.prefix === "HIDDEN_EDGES") {
+    const owner = String(env.EULER_LIQUIDATOR_OWNER ?? "").trim() || String(signerAddress ?? "");
+    const subId = Number(String(env.EULER_LIQUIDATOR_SUB_ID ?? "").trim() || 255);
+    if ((owner && !isValidAddress(owner)) || !Number.isSafeInteger(subId) || subId < 0 || subId > 255) {
+      throw new LiveSignerError("CALL_POLICY_INVALID", "EULER_LIQUIDATOR_OWNER / EULER_LIQUIDATOR_SUB_ID do not name a liquidator sub-account");
+    }
+    const liquidator = owner ? `0x${(BigInt(owner) ^ BigInt(subId)).toString(16).padStart(40, "0")}` : null;
+    if (liquidator) evcReceivers.add(liquidator);
+    euler = { liquidator, routes: eulerRoutes(env.HIDDEN_EDGES_EULER_ROUTES_JSON, Number(env.EULER_CHAIN_ID || 1)) };
+    for (const s of String(env.HIDDEN_EDGES_EULER_SWAPPERS ?? "").split(",").map((x) => x.trim()).filter(Boolean)) {
+      if (!isValidAddress(s)) throw new LiveSignerError("CALL_POLICY_INVALID", "HIDDEN_EDGES_EULER_SWAPPERS has an invalid address");
+      evcReceivers.add(lc(s));
+    }
+  }
+  return { rules, ownerRows, takeCallees, evcReceivers, euler, size: rules.size };
 }
 
-/** ABI-decode EVC.batch((address,address,uint256,bytes)[]) calldata into items, or null when malformed. */
+const evcSel = (it) => (it.data.length >= 10 ? it.data.slice(0, 10) : "0x");
+/** ABI word k of an item's arguments as an address, or "" when short or not a clean address word. */
+const evcAddrArg = (it, k) => {
+  const w = it.data.slice(10 + 64 * k, 10 + 64 * (k + 1));
+  return w.length === 64 && w.startsWith("0".repeat(24)) ? `0x${w.slice(24)}` : "";
+};
+
+/**
+ * null when an EVC batch is allowed, else "CODE: detail". Fail closed: no owner-listed route -> every batch is refused.
+ * 1) every item: no ERC-20 move, no value; EVC self-calls only enableController/enableCollateral with
+ *    onBehalfOfAccount == 0 (the EVC reverts otherwise) for the liquidator sub-account; every external item runs on
+ *    behalf of the liquidator sub-account, never another account or the signer itself.
+ * 2) the LAST item is verifyDebtMax(liabilityVault, liquidator, 0, deadline) on that route's verifier: it selects the
+ *    ONE route ("chainId|liabilityVault") the whole batch is bound to, and proves the batch ends with zero debt.
+ * 3) every item is bound to that route: controller / liquidate / repayWithShares / disableController = its liability
+ *    vault; enableCollateral / the seized collateral in its collaterals; verifyDebtMax on its verifiers; withdraw /
+ *    redeem / borrow on its vault or a collateral (or an owner row) paying the liquidator or an owner-listed swapper;
+ *    repayWithShares repays only the liquidator's own debt.
+ * An owner ${P}_ALLOWED_CALLS_JSON row admits its (chain, target, selector) item AS A WHOLE: a swapper multicall's
+ * inner calls are never decoded, so list only swappers whose code you trust.
+ */
+function evcBatchProblem(policy, { chainId, evc, items }) {
+  const eu = policy?.euler;
+  if (!eu?.routes?.size) return "EVC_NO_OWNER_VAULTS: item 0: HIDDEN_EDGES_EULER_ROUTES_JSON names no liability vault, so no EVC item is allowed";
+  const liq = eu.liquidator;
+  const isEvc = (it) => lc(it.target) === lc(evc);
+  for (const [i, it] of items.entries()) {
+    const sel = evcSel(it);
+    if (ERC20_MOVE_SELECTORS.includes(sel)) return `EVC_ITEM_TOKEN_MOVE: item ${i} is an ERC-20 transfer/approve/transferFrom`;
+    if (it.value > 0n) return `EVC_ITEM_VALUE: item ${i} carries value`;
+    if (isEvc(it)) {
+      if (!EVC_SELF_SELECTORS.includes(sel)) return `EVC_ITEM_EVC_CALL: item ${i} calls the EVC beyond enableController/enableCollateral`;
+      if (it.onBehalfOfAccount !== ZERO_ADDRESS) return `EVC_ITEM_ON_BEHALF_NOT_LIQUIDATOR: item ${i} is an EVC self-call whose onBehalfOfAccount is not address(0)`;
+      if (!liq || evcAddrArg(it, 0) !== liq) return `EVC_ITEM_ACCOUNT_NOT_LIQUIDATOR: item ${i} enables a vault for an account that is not the liquidator sub-account`;
+    } else if (!liq || it.onBehalfOfAccount !== liq) {
+      return `EVC_ITEM_ON_BEHALF_NOT_LIQUIDATOR: item ${i} (${maskAddress(it.target)}, ${sel}) runs on behalf of an account that is not the liquidator sub-account`;
+    }
+  }
+  const last = items.length - 1;
+  const fin = items[last];
+  if (isEvc(fin) || evcSel(fin) !== EVC_VERIFY_DEBT_MAX || fin.data.length !== 10 + 64 * 4) {
+    return `EVC_FINAL_NOT_VERIFY_DEBT: item ${last}: the batch must END with verifyDebtMax(liability vault, liquidator, 0, deadline)`;
+  }
+  const route = eu.routes.get(`${chainId}|${evcAddrArg(fin, 0)}`);
+  if (!route) return `EVC_ROUTE_NOT_LISTED: item ${last} verifies a liability vault the owner route table does not list on chain ${chainId}`;
+  if (evcAddrArg(fin, 1) !== liq) return `EVC_FINAL_ACCOUNT_NOT_LIQUIDATOR: item ${last} verifies the debt of an account that is not the liquidator sub-account`;
+  if (BigInt(`0x${fin.data.slice(10 + 128, 10 + 192)}`) !== 0n) return `EVC_FINAL_DEBT_NOT_ZERO: item ${last} verifyDebtMax maxDebt must be 0`;
+  for (const [i, it] of items.entries()) {
+    const sel = evcSel(it);
+    const to = lc(it.target);
+    if (isEvc(it)) {
+      const controller = sel === EVC_ENABLE_CONTROLLER;
+      if (controller ? evcAddrArg(it, 1) !== route.liabilityVault : !route.collaterals.has(evcAddrArg(it, 1))) {
+        return `EVC_ITEM_VAULT_NOT_LISTED: item ${i} enables a ${controller ? "controller other than the selected route's liability vault" : "collateral vault the selected route does not list"}`;
+      }
+      continue;
+    }
+    const where = `item ${i} (${maskAddress(it.target)}, ${sel})`;
+    if (EVC_LIABILITY_TARGET.includes(sel) && to !== route.liabilityVault) return `EVC_ITEM_TARGET_NOT_LISTED: ${where} targets a vault other than the selected route's liability vault`;
+    if (sel === EVC_VERIFY_DEBT_MAX && !route.verifiers.has(to)) return `EVC_ITEM_TARGET_NOT_LISTED: ${where} targets a verifier the selected route does not list`;
+    if (sel === EVC_LIQUIDATE && !route.collaterals.has(evcAddrArg(it, 1))) return `EVC_ITEM_VAULT_NOT_LISTED: item ${i} liquidates into a collateral vault the selected route does not list`;
+    if (sel === EVC_REPAY_WITH_SHARES && evcAddrArg(it, 1) !== liq) return `EVC_ITEM_RECEIVER_NOT_OURS: ${where} repays debt of an account that is not the liquidator sub-account`;
+    const ownerRow = policy?.ownerRows?.has(`${chainId}|${to}|${sel}`);
+    if (EVC_UNWIND_PAYOUT.includes(sel)) {
+      if (to !== route.liabilityVault && !route.collaterals.has(to) && !ownerRow) {
+        return `EVC_ITEM_TARGET_NOT_LISTED: ${where} is neither the selected route's liability vault, one of its collaterals, nor an owner-listed call`;
+      }
+      if (!policy?.evcReceivers?.has(evcAddrArg(it, 1))) return `EVC_ITEM_RECEIVER_NOT_OURS: ${where} pays a receiver that is neither the liquidator sub-account nor an owner-listed swapper`;
+      continue;
+    }
+    if (!EVC_ITEM_SELECTORS.includes(sel) && !ownerRow) return `EVC_ITEM_NOT_ALLOWLISTED: ${where} is not an allowlisted EVC item`;
+  }
+  return null;
+}
+
+/**
+ * ABI-decode EVC.batch((address,address,uint256,bytes)[]) calldata into { target, onBehalfOfAccount, value, data } items,
+ * or null when malformed (including an address word with dirty upper bytes, which the EVC's own decoder rejects).
+ */
 export function decodeEvcBatchItems(data) {
   try {
     const b = hexToBytes(`0x${String(data).slice(10)}`);
@@ -1706,6 +1859,11 @@ export function decodeEvcBatchItems(data) {
       if (v > BigInt(b.length)) throw new Error("offset");
       return Number(v);
     };
+    const addr = (off) => {
+      const v = w(off);
+      if (v >> 160n) throw new Error("dirty address");
+      return `0x${v.toString(16).padStart(40, "0")}`;
+    };
     const arr = num(0);
     const n = num(arr);
     if (n < 1 || n > 64) return null;
@@ -1715,7 +1873,7 @@ export function decodeEvcBatchItems(data) {
       const dOff = t + num(t + 96);
       const len = num(dOff);
       if (dOff + 32 + len > b.length) return null;
-      items.push({ target: `0x${w(t).toString(16).padStart(40, "0")}`, value: w(t + 64), data: bytesToHex(b.subarray(dOff + 32, dOff + 32 + len)) });
+      items.push({ target: addr(t), onBehalfOfAccount: addr(t + 32), value: w(t + 64), data: bytesToHex(b.subarray(dOff + 32, dOff + 32 + len)) });
     }
     return items;
   } catch {
@@ -1738,11 +1896,8 @@ export function callPolicyProblem(policy, { chainId, to, data, value = 0n }) {
   if (selector === POLICY_SELECTORS.evcBatch) {
     const items = decodeEvcBatchItems(d);
     if (!items) return "EVC_BATCH_MALFORMED: cannot decode the batch items";
-    for (const [i, it] of items.entries()) {
-      if (ERC20_MOVE_SELECTORS.includes(it.data.slice(0, 10))) return `EVC_ITEM_TOKEN_MOVE: item ${i} is an ERC-20 transfer/approve/transferFrom`;
-      if (it.value > 0n) return `EVC_ITEM_VALUE: item ${i} carries value`;
-      if (lc(it.target) === lc(to) && !EVC_SELF_SELECTORS.includes(it.data.slice(0, 10))) return `EVC_ITEM_EVC_CALL: item ${i} calls the EVC beyond enableController/enableCollateral`;
-    }
+    const bad = evcBatchProblem(policy, { chainId, evc: to, items });
+    if (bad) return bad;
   }
   return null;
 }
@@ -1808,7 +1963,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
   if (!relayAuthSigner && [...config.chains.values()].some((c) => c.submitMode === "relays")) {
     throw new LiveSignerError("NO_RELAY_AUTH_KEY", `relays mode needs ${config.prefix}_RELAY_AUTH_KEY_FILE (never the funds key)`);
   }
-  const callPolicy = buildEvmCallPolicy({ config, env });
+  const callPolicy = buildEvmCallPolicy({ config, env, signerAddress: signer.address });
   const locks = [];
   const chains = new Map();
   const releaseAll = () => {

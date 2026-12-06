@@ -1,5 +1,5 @@
 /**
- * APEX Sui PTB signer seam, live Ed25519 signer, Shio auction route, signer lock & durable pre-send journal (Lane B).
+ * APEX Sui PTB signer seam, live Ed25519 signer, signer lock & durable pre-send journal (Lane B).
  *
  * Posture:
  *   - Disarmed by default: `SUI_MEV_LIVE_ARMED` unset / "0" keeps every path dry-run. `LIVE_BROADCAST_CAPABLE` (the
@@ -15,7 +15,7 @@
  *   PTB safety verification -> live `prepare`: TransactionData BCS, pre-send digest, exact dry run (digest parity, gas
  *   within budget, profit floor) -> freshness + HALT re-check -> durable `submission_pending` (fsync'd temp file
  *   published by an exclusive hard link + directory fsync) holding the pre-send `txDigest` -> breaker re-check ->
- *   sign + broadcast (GraphQL `executeTransaction`, optional Shio `shio_executeAuction` first) -> settle from effects.
+ *   sign + broadcast (direct RPC) -> settle from effects.
  *   Ambiguous outcomes keep the pending record AND the leased gas coin quarantined; `reconcilePending()` looks the
  *   pre-send digest up on chain first and never re-sends.
  */
@@ -51,9 +51,6 @@ export const DEFAULT_PENDING_RECONCILE_GRACE_MS = 120_000;
 export const GAS_TELEMETRY_MAX_AGE_MS = 30_000;
 /** Balance cache TTL ceiling, strictly below GAS_TELEMETRY_MAX_AGE_MS so cached balances never age past freshness. */
 export const MAX_BALANCE_CACHE_TTL_MS = 25_000;
-export const SHIO_EXECUTE_AUCTION_METHOD = 'shio_executeAuction';
-export const DEFAULT_SHIO_ENDPOINT = 'https://rpc.getshio.com';
-export const DEFAULT_SHIO_MAX_DELAY_MS = 500;
 
 const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url));
 export const DEFAULT_SIGNER_LOCK_DIR = join(REPO_ROOT, 'state', 'paper');
@@ -91,15 +88,6 @@ function envUrls(value) {
   return [...new Set(String(value ?? '').trim().split(/[\s,]+/).filter(Boolean))];
 }
 
-/** Validate an optional Shio auction endpoint: HTTPS only, no userinfo, query or fragment (nothing secret to echo). */
-export function validateShioEndpoint(raw) {
-  const verdict = validateArmedSuiRpcUrl(raw, { allowLoopbackHttp: false });
-  if (!verdict.ok) return Object.freeze({ ok: false, reason: verdict.reason, redacted: verdict.redacted });
-  if (verdict.scheme !== 'https') return Object.freeze({ ok: false, reason: 'SCHEME_NOT_ALLOWED', redacted: verdict.redacted });
-  if (new URL(raw.trim()).search) return Object.freeze({ ok: false, reason: 'QUERY_NOT_ALLOWED', redacted: verdict.redacted });
-  return Object.freeze({ ok: true, reason: null, redacted: verdict.redacted });
-}
-
 /** Comma / whitespace separated package ids (strict 0x addresses); framework packages can never be allowlisted whole. */
 export function parseAllowedPackages(value) {
   const out = new Set();
@@ -118,6 +106,7 @@ export function parseAllowedPackages(value) {
  */
 export function enforceLiveArmingPreflight(env = process.env) {
   if (env == null || typeof env !== 'object') throw new SuiLiveArmViolationError('Environment missing; cannot verify SUI_MEV_LIVE_ARMED');
+  if (String(env.APEX_SUI_SHIO_ENDPOINT ?? '').trim()) throw new SuiLiveArmViolationError('SHIO_ENDPOINT_REMOVED');
   const raw = env.SUI_MEV_LIVE_ARMED;
   if (raw === undefined || raw === '0') return Object.freeze({ armed: false });
   if (raw !== '1') throw new SuiLiveArmViolationError('SUI_MEV_LIVE_ARMED must be exactly "0" (dry run) or "1" (armed)');
@@ -150,11 +139,6 @@ export function enforceLiveArmingPreflight(env = process.env) {
     if (!verdict.ok) problems.push(`GRPC_URL_${verdict.reason}`);
   }
   if (!allUrls.some(isGraphqlUrl) && env.APEX_SUI_ALLOW_LEGACY_JSONRPC !== '1') problems.push('GRAPHQL_EXECUTION_ENDPOINT_REQUIRED');
-  const shio = String(env.APEX_SUI_SHIO_ENDPOINT ?? '').trim();
-  if (shio) {
-    const verdict = validateShioEndpoint(shio);
-    if (!verdict.ok) problems.push(`SHIO_ENDPOINT_${verdict.reason}`);
-  }
   const registry = String(env.SUI_MEV_REGISTRY_FILE ?? '').trim();
   if (!registry && !String(env.SUI_MEV_CANDIDATES_FILE ?? '').trim()) problems.push('CANDIDATE_SOURCE_REQUIRED');
   let allowed = new Set();
@@ -447,65 +431,6 @@ export function createSuiGasTelemetry({ now = Date.now, maxAgeMs = GAS_TELEMETRY
 }
 
 // -----------------------------------------------------------------------------------------------------------------
-// Shio auction route (only the published `shio_executeAuction` JSON-RPC call is used)
-// -----------------------------------------------------------------------------------------------------------------
-
-/**
- * Shio JSON-RPC client. `executeAuction(txBytesB64, signatureB64)` posts `shio_executeAuction` with
- * `[base64 TransactionData, base64 signature]` (the method in Shio's published SDK); Shio runs its backrun auction and
- * submits a SIP-19 soft bundle. The reply body is never echoed; any non-2xx / JSON-RPC error is just "not accepted".
- */
-export function createShioClient({ endpoint, fetch: fetchImpl = globalThis.fetch, timeoutMs = 2_000 } = {}) {
-  const verdict = validateShioEndpoint(endpoint);
-  if (!verdict.ok) throw new SuiLiveArmViolationError(`Invalid APEX_SUI_SHIO_ENDPOINT (${verdict.reason})`);
-  if (typeof fetchImpl !== 'function' || !Number.isInteger(timeoutMs) || timeoutMs < 50 || timeoutMs > 30_000) {
-    throw new SuiLiveArmViolationError('Invalid Shio client options');
-  }
-  const href = new URL(endpoint.trim()).href;
-  let requestId = 0;
-  let submissions = 0;
-  let failures = 0;
-  async function executeAuction(txBytesB64, signatureB64) {
-    fromBase64Strict(txBytesB64, 'transaction bytes');
-    fromBase64Strict(signatureB64, 'signature');
-    submissions += 1;
-    const id = ++requestId;
-    try {
-      const response = await fetchImpl(href, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', accept: 'application/json' },
-        redirect: 'error',
-        signal: AbortSignal.timeout(timeoutMs),
-        body: JSON.stringify({ jsonrpc: '2.0', id, method: SHIO_EXECUTE_AUCTION_METHOD, params: [txBytesB64, signatureB64] }),
-      });
-      if (!response?.ok) {
-        failures += 1;
-        return Object.freeze({ accepted: false, reason: 'SHIO_HTTP_ERROR' });
-      }
-      let reply = null;
-      try {
-        reply = await response.json();
-      } catch {
-        reply = null;
-      }
-      if (reply && typeof reply === 'object' && Object.hasOwn(reply, 'error')) {
-        failures += 1;
-        return Object.freeze({ accepted: false, reason: 'SHIO_RPC_ERROR' });
-      }
-      return Object.freeze({ accepted: true, reason: null });
-    } catch {
-      failures += 1;
-      return Object.freeze({ accepted: false, reason: 'SHIO_TRANSPORT_ERROR' });
-    }
-  }
-  return Object.freeze({
-    origin: verdict.redacted,
-    executeAuction,
-    stats: () => Object.freeze({ origin: verdict.redacted, submissions, failures }),
-  });
-}
-
-// -----------------------------------------------------------------------------------------------------------------
 // Pre-sign PTB safety policy
 // -----------------------------------------------------------------------------------------------------------------
 
@@ -728,17 +653,13 @@ export function createLiveSuiSigner({
   haltFiles = null,
   lock = null,
   signerLockDir = null,
-  shio = undefined,
-  fetch: fetchImpl = globalThis.fetch,
   allowLegacyJsonRpc = undefined,
   allowedPackages = null,
-  shioMaxDelayMs = DEFAULT_SHIO_MAX_DELAY_MS,
-  shioPollMs = 100,
-  sleep = (ms) => new Promise((done) => { const timer = setTimeout(done, ms); timer.unref?.(); }),
   probes = {},
   now = Date.now,
 } = {}) {
   const refuse = (message) => new SuiLiveArmViolationError(`Sui live signer refused: ${message}`);
+  if (String(env?.APEX_SUI_SHIO_ENDPOINT ?? '').trim()) throw refuse('SHIO_ENDPOINT_REMOVED');
   if (!config || config.liveArmed !== true) throw refuse('SUI_MEV_LIVE_ARMED=1 is required');
   if (!keypair || typeof keypair.signTransactionData !== 'function') throw refuse('a valid Ed25519 keypair is required');
   const address = normalizeSuiAddress(keypair.address);
@@ -754,21 +675,10 @@ export function createLiveSuiSigner({
   const allowed = new Set([...(allowedPackages ?? [])].map((pkg) => normalizeSuiAddress(String(pkg))));
   if (allowed.size === 0) throw refuse('a non-empty package allowlist is required');
   for (const pkg of allowed) if (FRAMEWORK_PACKAGES.has(pkg)) throw refuse('framework packages may not be allowlisted whole');
-  const maxDelay = Number(exactUint(String(shioMaxDelayMs), 'Shio max delay', 50n, 10_000n));
-  const pollMs = Number(exactUint(String(shioPollMs), 'Shio poll interval', 10n, 2_000n));
   const legacy = allowLegacyJsonRpc ?? env?.APEX_SUI_ALLOW_LEGACY_JSONRPC === '1';
   const halts = haltFiles ?? defaultSuiHaltFiles(config.stateDir);
   const gasFloor = [config.minOperatorSui, config.maxGasBudgetMist, gasTelemetry.floorMist]
     .filter((v) => typeof v === 'bigint').reduce((a, b) => (b > a ? b : a), 0n);
-
-  let shioClient = null;
-  if (shio === undefined) {
-    const raw = String(env?.APEX_SUI_SHIO_ENDPOINT ?? '').trim();
-    if (raw) shioClient = createShioClient({ endpoint: raw, fetch: fetchImpl });
-  } else if (shio !== null) {
-    if (typeof shio.executeAuction !== 'function') throw refuse('invalid Shio client');
-    shioClient = shio;
-  }
 
   const signerLock = lock ?? acquireSuiSignerLock({ address, dir: signerLockDir ?? DEFAULT_SIGNER_LOCK_DIR, now });
   if (!signerLock?.ok) throw refuse(signerLock?.reason ?? 'SIGNER_LOCK_UNAVAILABLE');
@@ -776,7 +686,7 @@ export function createLiveSuiSigner({
   let closed = false;
   let broadcastsAttempted = 0;
   let lastGateFailure = null;
-  const route = shioClient ? 'shio_auction+graphql_fallback' : 'graphql_execute';
+  const route = 'graphql_execute';
 
   function gates() {
     const reasons = [];
@@ -803,6 +713,7 @@ export function createLiveSuiSigner({
     if (!(await verifyTreasury(request))) return no('PTB_SAFETY_REJECTED');
     const pay = request.gasPayment;
     if (!pay?.coinId || !pay.version || typeof pay.digest !== 'string' || !TX_DIGEST_RE.test(pay.digest)) return no('GAS_COIN_REF_INCOMPLETE');
+    if (request.epoch === null || request.epoch === undefined) return no('EXPIRATION_EPOCH_REQUIRED');
     let txBytes;
     try {
       txBytes = encodeTransactionData({
@@ -814,7 +725,7 @@ export function createLiveSuiSigner({
           price: request.gasPrice,
           budget: request.gasBudgetMist,
         },
-        expiration: request.epoch !== null && request.epoch !== undefined ? { epoch: request.epoch } : null,
+        expiration: { epoch: request.epoch },
       });
       const decoded = decodeTransactionData(txBytes);
       if (decoded.sender !== address || decoded.gasData.owner !== address || decoded.gasData.payment.length !== 1 ||
@@ -844,10 +755,11 @@ export function createLiveSuiSigner({
       return no('LIVE_SIMULATION_GAS_INVALID');
     }
     let profitUnits = null;
-    if (request.profitResult !== null && request.profitResult !== undefined && Array.isArray(sim.results) && sim.results.length > 0) {
+    if (request.profitResult != null || request.minProfitUnits != null) {
+      if (!Array.isArray(sim.results) || sim.results.length === 0) return no('SIMULATION_RESULTS_MISSING');
       profitUnits = profitFromSimulation(sim, request.profitResult);
       if (profitUnits === null) return no('LIVE_SIMULATION_PROFIT_UNREADABLE');
-      if (request.minProfitUnits !== null && profitUnits < exactUint(String(request.minProfitUnits), 'minimum profit', 0n)) {
+      if (request.minProfitUnits != null && profitUnits < exactUint(String(request.minProfitUnits), 'minimum profit', 0n)) {
         return no('LIVE_SIMULATION_PROFIT_BELOW_FLOOR');
       }
     }
@@ -863,21 +775,6 @@ export function createLiveSuiSigner({
       simulatedAtMs: epochMs(now()),
       route,
     });
-  }
-
-  async function pollEffects(digest, windowMs) {
-    const started = epochMs(now());
-    const maxPolls = Math.max(1, Math.ceil(windowMs / pollMs));
-    for (let poll = 0; poll < maxPolls && epochMs(now()) - started < windowMs; poll += 1) {
-      await sleep(pollMs);
-      try {
-        const found = await rpc.getTransactionEffects(digest);
-        if (found) return found;
-      } catch {
-        // Lookup failures inside the auction window just fall through to the direct submission.
-      }
-    }
-    return null;
   }
 
   async function signAndExecute(request, prepared) {
@@ -901,20 +798,8 @@ export function createLiveSuiSigner({
     broadcastsAttempted += 1;
     const base = { digest: prepared.txDigest, route };
     try {
-      let executed = null;
-      let via = 'graphql_execute';
-      if (shioClient) {
-        const auction = await shioClient.executeAuction(prepared.txBytesB64, signed.signature);
-        via = auction.accepted ? 'shio_auction' : 'graphql_execute_after_shio_error';
-        if (auction.accepted) executed = await pollEffects(prepared.txDigest, maxDelay);
-        if (!executed) {
-          if (auction.accepted) via = 'graphql_execute_after_shio_window';
-          // Identical signed bytes (same digest): re-submitting them can never double-execute or equivocate.
-          executed = await rpc.executeTransaction(prepared.txBytesB64, [signed.signature], { allowLegacyJsonRpc: legacy });
-        }
-      } else {
-        executed = await rpc.executeTransaction(prepared.txBytesB64, [signed.signature], { allowLegacyJsonRpc: legacy });
-      }
+      const via = route;
+      const executed = await rpc.executeTransaction(prepared.txBytesB64, [signed.signature], { allowLegacyJsonRpc: legacy });
       if (!executed || executed.digest !== prepared.txDigest) return Object.freeze({ status: 'unknown', reason: 'EFFECTS_DIGEST_MISMATCH', ...base, via });
       return outcomeFromEffects(executed, { ...base, via });
     } catch {
@@ -945,7 +830,6 @@ export function createLiveSuiSigner({
       broadcastCapable: reasons.length === 0,
       gateFailures: Object.freeze([...reasons]),
       route,
-      shio: shioClient ? shioClient.origin ?? 'configured' : null,
       lockFile: basename(signerLock.file ?? ''),
       allowedPackages: allowed.size,
       broadcastsAttempted,
@@ -1025,6 +909,35 @@ export function createPtbSubmissionSeam({
     ?? (signer && typeof signer === 'object' && typeof signer.reconcilePending === 'function'
       ? (fingerprint, pending) => signer.reconcilePending(fingerprint, pending)
       : null);
+  const breakerFault = (result) => ['BREAKER_STATE_ERROR', 'HALT_WRITE_FAILED'].includes(result.reason);
+
+  async function lookupOutcome(pending) {
+    try {
+      return await lookup?.(pending.fingerprint, Object.freeze({ ...pending }));
+    } catch {
+      return { status: 'unknown', reason: 'RECONCILIATION_LOOKUP_FAILED' };
+    }
+  }
+
+  async function resyncQuarantinedCoins(coins, epoch) {
+    const nowMs = epochMs(now());
+    const byId = new Map(coins.map((coin) => [coin.coinId, coin]));
+    for (const entry of breaker.quarantines(nowMs)) {
+      const coin = byId.get(entry.coinId);
+      if (!coin) continue;
+      const version = entry.version === null ? null : BigInt(entry.version);
+      if (version !== null && coin.version < version) continue;
+      const advanced = version !== null && coin.version > version;
+      const expired = epoch != null && entry.expirationEpoch !== null && BigInt(epoch) > BigInt(entry.expirationEpoch);
+      if (!expired && (!advanced || entry.accounted)) continue;
+      const result = advanced && !entry.accounted ? await lookupOutcome(entry) : null;
+      const confirmedSuccess = result?.status === 'success' && result.digest === entry.txDigest;
+      const state = breaker.observeQuarantinedCoin(entry, { advanced, expired, confirmedSuccess }, nowMs);
+      if (breakerFault(state)) throw new Error(state.reason);
+      if (advanced) onSettled?.({ gasCoinId: entry.coinId });
+    }
+    return new Set(breaker.quarantines(nowMs).map((entry) => entry.coinId));
+  }
 
   /**
    * Reconcile an on-disk `submission_pending` lock so an ambiguous submission can never deadlock the keeper:
@@ -1056,19 +969,13 @@ export function createPtbSubmissionSeam({
       ? Number(pending.expiresAtMs)
       : (Number.isSafeInteger(Number(pending.timestampMs)) ? Number(pending.timestampMs) + Number(config.maxAgeMs ?? 0) : 0);
 
-    let res = null;
-    if (lookup) {
-      try {
-        res = await lookup(pending.fingerprint, Object.freeze({ ...pending }));
-      } catch {
-        res = null;
-      }
-    }
+    const res = await lookupOutcome(pending);
     const status = res && typeof res === 'object' ? res.status : null;
     const digest = typeof pending.txDigest === 'string' ? pending.txDigest : null;
     if (status === 'success' || status === 'failure') {
       const spent = res.gasUsed ? suiGasMist(res.gasUsed) : 0n;
-      if (status === 'failure' && spent > 0n) breaker.recordRevert(spent, now());
+      const state = breaker.recordSubmission(pending, status, spent, config.maxGasBudgetMist, now());
+      if (breakerFault(state)) return Object.freeze({ action: 'KEEP', reason: state.reason, txDigest: digest });
       if (pool && pending.ptbId) {
         try {
           pool.releasePtb({
@@ -1087,6 +994,8 @@ export function createPtbSubmissionSeam({
       return Object.freeze({ action: 'CLEARED', reason: status === 'success' ? 'RECONCILED_CONFIRMED' : 'RECONCILED_REVERTED', txDigest: digest });
     }
     if (nowMs > expiresAtMs + pendingReconcileGraceMs) {
+      const state = breaker.recordSubmission(pending, 'unresolved', 0n, config.maxGasBudgetMist, now());
+      if (breakerFault(state)) return Object.freeze({ action: 'KEEP', reason: state.reason, txDigest: digest });
       if (pool && pending.ptbId) {
         try {
           pool.quarantinePtb({ ptbId: pending.ptbId, env: { SUI_MEV_LIVE_ARMED: '0' } });
@@ -1095,17 +1004,20 @@ export function createPtbSubmissionSeam({
         }
       }
       unlink(pendingPath);
-      return Object.freeze({ action: 'CLEARED', reason: 'RECONCILED_EXPIRED_QUARANTINED', txDigest: digest });
+      return Object.freeze({ action: 'CLEARED', reason: 'RECONCILED_EXPIRED_QUARANTINED', txDigest: digest,
+        ...(res?.reason === 'RECONCILIATION_LOOKUP_FAILED' ? { lookupFailure: res.reason } : {}) });
     }
-    return Object.freeze({ action: 'KEEP', reason: lookup ? 'RECONCILIATION_WAITING' : 'RECONCILIATION_WAITING_FOR_EXPIRY', txDigest: digest });
+    return Object.freeze({ action: 'KEEP', reason: res?.reason === 'RECONCILIATION_LOOKUP_FAILED'
+      ? res.reason : lookup ? 'RECONCILIATION_WAITING' : 'RECONCILIATION_WAITING_FOR_EXPIRY', txDigest: digest });
   }
 
   async function submit({ row, bytes, gasPrice, head, headFetchedAtMs, report, ptbId }) {
     if (!seam.ready) return seam.reason;
     const gasPool = currentPool();
 
-    const netFloor = valueInMist(row.ptb.minProfitUnits, row.ptb.assetType, row.valuation);
-    if (netFloor < config.minNetProfitMist + config.maxGasBudgetMist) return 'LIVE_PROFIT_FLOOR_REQUIRED';
+    // The on-chain split must leave the configured net floor even if the chosen price burns the entire budget.
+    const grossFloor = valueInMist(row.ptb.minProfitUnits, row.ptb.assetType, row.valuation);
+    if (grossFloor < config.minNetProfitMist + config.maxGasBudgetMist) return 'LIVE_PROFIT_FLOOR_REQUIRED';
 
     let lease = null;
     let leaseReleased = false;
@@ -1176,6 +1088,12 @@ export function createPtbSubmissionSeam({
     if (seam.prepare) {
       try {
         prepared = await seam.prepare(request);
+        if (prepared?.ok && prepared.simulatedProfitUnits != null) {
+          const gross = valueInMist(BigInt(prepared.simulatedProfitUnits), row.ptb.assetType, row.valuation);
+          if (gross - BigInt(prepared.simulatedGasMist) < config.minNetProfitMist) {
+            prepared = { ok: false, reason: 'LIVE_SIMULATION_NET_PROFIT_BELOW_FLOOR' };
+          }
+        }
       } catch {
         prepared = null;
       }
@@ -1186,8 +1104,15 @@ export function createPtbSubmissionSeam({
       }
     }
 
-    const latestHead = await getFreshHead(head, headFetchedAtMs);
-    if (!snapshotFresh(row, latestHead) || epochMs(now()) > request.expiresAtMs) {
+    let latestHead;
+    try {
+      latestHead = await getFreshHead(head, headFetchedAtMs);
+    } catch {
+      releaseUnsettled();
+      return 'CHECKPOINT_RECHECK_UNAVAILABLE';
+    }
+    if (!snapshotFresh(row, latestHead) || epochMs(now()) > request.expiresAtMs ||
+        (request.epoch !== null && String(latestHead.epoch) !== request.epoch)) {
       releaseUnsettled();
       return 'STALE_CANDIDATE';
     }
@@ -1199,23 +1124,22 @@ export function createPtbSubmissionSeam({
     }
 
     // Durable pre-send journal (fsync'd + atomically published BEFORE any broadcast), keyed by the pre-send digest.
+    const pendingRequest = {
+      schema: SUI_PRESEND_JOURNAL_SCHEMA,
+      phase: prepared ? 'PRESEND_SIGNING' : 'EXTERNAL_HANDOFF',
+      fingerprint: request.fingerprint,
+      txDigest: prepared?.txDigest ?? null,
+      ptbId,
+      gasCoinId: lease?.leasedGasCoinId ?? null,
+      gasCoinVersion: lease ? String(lease.leasedGasCoinVersion) : null,
+      gasCoinDigest: lease?.leasedGasCoinDigest ?? null,
+      gasBudgetMist: request.gasBudgetMist,
+      timestampMs: epochMs(now()),
+      expiresAtMs: request.expiresAtMs,
+      epoch: request.epoch,
+    };
     try {
-      writeExclusive(
-        pendingPath,
-        redactUrl(stringify({
-          schema: SUI_PRESEND_JOURNAL_SCHEMA,
-          phase: prepared ? 'PRESEND_SIGNING' : 'EXTERNAL_HANDOFF',
-          fingerprint: request.fingerprint,
-          txDigest: prepared?.txDigest ?? null,
-          ptbId,
-          gasCoinId: lease?.leasedGasCoinId ?? null,
-          gasCoinVersion: lease ? String(lease.leasedGasCoinVersion) : null,
-          gasCoinDigest: lease?.leasedGasCoinDigest ?? null,
-          timestampMs: epochMs(now()),
-          expiresAtMs: request.expiresAtMs,
-          epoch: request.epoch,
-        })) + '\n',
-      );
+      writeExclusive(pendingPath, redactUrl(stringify(pendingRequest)) + '\n');
     } catch {
       releaseUnsettled();
       return 'SUBMISSION_LOCK_FAILED';
@@ -1247,13 +1171,8 @@ export function createPtbSubmissionSeam({
       }
 
       const spent = outcome.gasUsed ? suiGasMist(outcome.gasUsed) : 0n;
-      let breakerFaultReason = null;
-      if (outcome.status === 'failure' && spent > 0n) {
-        const charged = breaker.recordRevert(spent, now());
-        if (['BREAKER_STATE_ERROR', 'HALT_WRITE_FAILED'].includes(charged.reason)) {
-          breakerFaultReason = charged.reason;
-        }
-      }
+      const recorded = breaker.recordSubmission(pendingRequest, outcome.status, spent, config.maxGasBudgetMist, now());
+      if (breakerFault(recorded)) return recorded.reason;
 
       if (lease && !leaseReleased && gasPool) {
         leaseReleased = true;
@@ -1270,8 +1189,6 @@ export function createPtbSubmissionSeam({
         });
         report.gasPoolStatus = gasPool.poolStatus();
       }
-
-      if (breakerFaultReason) return breakerFaultReason;
 
       report.submitted += 1;
       report.lastSubmission = {
@@ -1298,6 +1215,7 @@ export function createPtbSubmissionSeam({
     live: typeof seam.prepare === 'function',
     submit,
     reconcilePending,
+    resyncQuarantinedCoins,
   });
 }
 

@@ -800,3 +800,78 @@ def test_a_full_pass_keeps_its_hour_id_while_another_coins_order_is_unresolved(t
     _sent(p, _cloid(BASE_ID, "ETH", "add"), "ETH")
     r = hx.cycle(v, s, targets(), tmp_path, NOW)
     assert r["cycle"] == BASE_ID and r["status"] == "traded"
+
+
+class _ThrottledAfterCloses(PaperVenue):
+    """DST seed 18: a FLATTEN pass whose close of `refuse` is turned down, after which the venue's reads answer 429."""
+    refuse = frozenset()
+    throttled = False
+    throttles = True                                        # whether a fill starts the 429s
+
+    def submit(self, o):
+        if o.coin in self.refuse:
+            return Fill(o.coin, False, error="rejected")
+        fill = super().submit(o)
+        self.throttled = self.throttles
+        return fill
+
+    def account(self):
+        if self.throttled:
+            raise RuntimeError("429 Too Many Requests")
+        return super().account()
+
+
+class _SpotThrottledAfterSale(hx.PaperSpot):
+    """The spot leg's reads answer 429 once its sale has gone: the venue's read after the closes came back first."""
+    throttled = False
+
+    def trade(self, side, qty, px, cloid):
+        out = super().trade(side, qty, px, cloid)
+        self.throttled = side < 0
+        return out
+
+    def holding(self):
+        if self.throttled:
+            raise RuntimeError("429 Too Many Requests")
+        return super().holding()
+
+
+def _flatten_rig(tmp_path, spot_cls=hx.PaperSpot):
+    m = dict(MIDS)
+    v, s = _ThrottledAfterCloses(tmp_path, lambda: m, equity=10_000.0, cost_bp=0.0), spot_cls(tmp_path, cost_bp=0.0)
+    hx.cycle(v, s, targets(), tmp_path, NOW)
+    v.throttled = s.throttled = False                                                     # the book is built; the reads are up again
+    assert {"BTC", "ETH", "HYPE"} <= set(v.account()[1])
+    (tmp_path / "FLATTEN").write_text("x")
+    v.refuse = frozenset({"ETH"})
+    return v, s
+
+
+def test_a_flatten_that_errors_after_some_closes_reports_what_may_be_open_and_the_next_pass_closes_it(tmp_path):
+    """Regression since #479 (DST seed 18): the pass closed BTC and HYPE, ETH's close was refused, then the read after the closes hit
+    a 429. It ended a plain "error" with no flatten_left. The read never came back, so every coin held at the pass's start is named."""
+    v, s = _flatten_rig(tmp_path)
+    r = hx.cycle(v, s, targets(), tmp_path, NOW + pd.Timedelta(days=1))
+    assert r["flatten"] is True and r["status"] == "flatten_incomplete"
+    assert set(r["flatten_left"]) == {"BTC", "ETH", "HYPE"} and r["unclosed"] == 3          # overstated: the post-close read failed
+    assert any("cycle stopped part way" in n for n in r["notes"]) and any("FLATTEN INCOMPLETE" in n for n in r["notes"])
+    assert set(v.s["qty"]) == {"ETH"}                                                      # what the venue really holds
+    journal = [json.loads(x) for x in (tmp_path / "journal.jsonl").read_text().splitlines()]
+    assert journal[-1]["status"] == "flatten_incomplete" and journal[-1]["flatten_left"] == r["flatten_left"]
+    v.refuse, v.throttled, v.throttles = frozenset(), False, False                          # the venue recovers; FLATTEN is still set
+    r2 = hx.cycle(v, s, targets(), tmp_path, NOW + pd.Timedelta(days=1, minutes=5))
+    assert r2["status"] == "flattened" and v.account()[1] == {} and s.holding() == pytest.approx(0.0, abs=1e-9)
+
+
+def test_a_flatten_that_errors_after_the_post_close_read_names_only_what_that_read_still_held(tmp_path):
+    v, s = _flatten_rig(tmp_path, spot_cls=_SpotThrottledAfterSale)
+    v.account = PaperVenue.account.__get__(v)                                               # the venue's reads stay up; the spot's fail
+    r = hx.cycle(v, s, targets(), tmp_path, NOW + pd.Timedelta(days=1))
+    assert r["status"] == "flatten_incomplete" and r["flatten_left"] == ["ETH"] and r["unclosed"] == 1
+
+
+def test_a_cycle_error_without_a_flatten_stays_a_plain_error(tmp_path):
+    m = dict(MIDS)
+    v, s = _ThrottledAfterCloses(tmp_path, lambda: m, equity=10_000.0, cost_bp=0.0), hx.PaperSpot(tmp_path, cost_bp=0.0)
+    r = hx.cycle(v, s, targets(), tmp_path, NOW)                                            # the first trade, then the read fails
+    assert r["status"] == "error" and "flatten_left" not in r and "unclosed" not in r

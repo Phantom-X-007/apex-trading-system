@@ -79,8 +79,6 @@ def test_disarmed_default_zero_deps_and_docs_pins() -> None:
         "#SUI_MEV_REGISTRY_FILE=",
         "#SUI_MEV_ALLOWED_PACKAGES=",
         "#SUI_MEV_SIGNER_LOCK_DIR=",
-        "#APEX_SUI_SHIO_ENDPOINT=",
-        "#APEX_SUI_SHIO_MAX_DELAY_MS=",
     ):
         assert any(line.startswith(commented) for line in env_lines), (
             f"{commented} must ship commented out in sui_mev_bot/env.example"
@@ -88,6 +86,8 @@ def test_disarmed_default_zero_deps_and_docs_pins() -> None:
         assert not any(line.startswith(commented[1:]) for line in env_lines), (
             f"{commented[1:]} must not be uncommented in sui_mev_bot/env.example"
         )
+    # SUI-1 (R-239): retired Shio endpoint keys must not ship in env.example.
+    assert not any("APEX_SUI_SHIO_ENDPOINT" in line or "APEX_SUI_SHIO_MAX_DELAY_MS" in line for line in env_lines)
 
     seam = _src("sui_mev_bot/ptb_signer_seam.mjs")
     pool = _src("sui_mev_bot/gas_coin_pool_n16.mjs")
@@ -101,7 +101,7 @@ def test_disarmed_default_zero_deps_and_docs_pins() -> None:
         "sui_ed25519_signer.mjs",
         "sui_bcs_ptb.mjs",
         "sui_live_candidate_producer.mjs",
-        "shio_executeAuction",
+        "SHIO_ENDPOINT_REMOVED",
         "submission_pending",
         "gas_balance_base_units",
         "GLOBAL_HALT",
@@ -175,7 +175,8 @@ def test_live_graphql_shio_lock_journal_halt_and_producer_pins() -> None:
 
     seam = _src("sui_mev_bot/ptb_signer_seam.mjs")
     assert "export const FRAMEWORK_CALL_ALLOWLIST" in seam
-    assert "export const SHIO_EXECUTE_AUCTION_METHOD = 'shio_executeAuction';" in seam
+    assert "SHIO_ENDPOINT_REMOVED" in seam
+    assert "shio_executeAuction" not in seam
     assert "export const MAX_BALANCE_CACHE_TTL_MS = 25_000;" in seam
     assert "const reap = `${file}.reap`;" in seam
     assert "lstatSync(file, { bigint: true })" in seam

@@ -4,8 +4,9 @@ here sends an order, holds a key or opens a connection.
 Why a bridge: the maker studies spend their hours in Python loops (xyz_mm ran 12 hours on 2026-11-19 and still timed out at 3 h
 the run before). The Rust kernels are line-for-line ports that give the same floats, fill for fill (tests/test_core_bridge.py), so a
 study's verdict does not depend on which one ran. The bridge defaults to Python fallback when the native module is missing,
-disabled (APEX_RUST_CORE=0), or raises. The speed-stack and Solana AMM wrappers honor APEX_RUST_CORE=strict. Speed-stack
-decisions, DLMM quotes and cycle borrows also accept require_rust=True.
+disabled (APEX_RUST_CORE=0), or raises. Every kernel family (speed stack, Solana AMM, multi-chain AMM, fleet, stage) honors
+APEX_RUST_CORE=strict. Speed-stack decisions, DLMM quotes and cycle borrows also accept require_rust=True. A loaded build must also
+pass a known-answer self-test per kernel before it decides (see "build self-test" below).
 
 python -m apex.core_bridge            whether the module is built, and its version
 python -m apex.core_bridge status     which engine decides each speed-stack kernel (Meme Shield, Jito EV, ALO maker price) and each
@@ -134,6 +135,8 @@ def _route(family: str, kernel: str, switch: Optional[str], kernels: Dict[str, s
     hit = _ROUTES.get(key)
     if hit is None or hit[0] is not core or hit[1] is not off:
         route = _resolve_route(core, off, kernels, kernel, matches)
+        if route[0] is not None and isinstance(core, type(sys)) and not _self_test_passes(family, kernel, kernels[kernel], route[0]):
+            route = (None, SELF_TEST_REASON)          # a loaded build that answers its known-answer vector differently (R-232)
         preferred = (None, TWIN_FASTER_REASON) if route[0] is not None and key in TWIN_FASTER else route
         hit = _ROUTES[key] = (core, off, route, preferred)
         if _ROUTES_GEN[0] != gen:                     # a module write raced this resolve: answer this call, cache nothing
@@ -263,11 +266,40 @@ def margin_distance_sigma(mark: str, liq: str, sigma_1d: str, is_short: bool = T
         return _plain_decimal(distance / denominator)
 
 
+def _notional_units(text: str, what: str) -> int:
+    """Decimal text as exact units of 10^-8, refused (ValueError) exactly where fixed.rs Price/Qty::parse refuses it (not finite
+    decimal text, over 36 figures or an exponent beyond +-400, more than 8 decimals, beyond i64), and when negative (W67 R-238)."""
+    sign, digits, exponent = _parse_decimal_text(text).as_tuple()
+    mant, shift = int("".join(map(str, digits))) * (-1 if sign else 1), exponent + 8
+    if shift > 30:                                    # to_units: out of range even for a zero mantissa
+        raise ValueError(f"{what} is out of range")
+    if shift < 0 and mant % 10 ** -shift:
+        raise ValueError(f"{what} has more than 8 decimals")
+    units = mant * 10 ** shift if shift >= 0 else mant // 10 ** -shift
+    if not _I64_MIN <= units <= _I64_MAX:
+        raise ValueError(f"{what} is out of range")
+    if units < 0:
+        raise ValueError(f"{what} must not be negative")
+    return units
+
+
 def notional_ok(px: str, sz: str, min_usd: int = 10) -> bool:
-    """price * size >= the venue's $10 minimum, exactly (decimal strings, as the venue sends and takes them)."""
-    if available():
-        return _core.notional_ok(str(px), str(sz), int(min_usd))
-    return Decimal(str(px)) * abs(Decimal(str(sz))) >= Decimal(int(min_usd))
+    """price * size >= the venue's $10 minimum, exactly (decimal strings, as the venue sends and takes them). The Rust and the
+    Python refuse the same inputs (W67 R-238): both are checked here first (_notional_units: not finite decimal text, more than 8
+    decimals, negative, beyond the 64-bit fixed point; min_usd beyond i64), so each engine only answers what both accept."""
+    px_text, sz_text, floor = str(px), str(sz), int(min_usd)
+    px_units, sz_units = _notional_units(px_text, "price"), _notional_units(sz_text, "size")
+    if not _I64_MIN <= floor <= _I64_MAX:
+        raise ValueError("min_usd is out of range")
+    native = getattr(_core, "notional_ok", None) if available() else None
+    if native is not None:
+        try:
+            return bool(native(px_text, sz_text, floor))
+        except Exception as exc:
+            if os.environ.get(SWITCH) == "strict":
+                raise
+            _log_native_fallback("notional_ok", exc)
+    return px_units * sz_units >= floor * 10 ** 16    # hl.rs notional_ok: units of 10^-8 on both sides
 
 
 # ------------------------------------------------------------------------------------------------ speed stack (Wave 26-F)
@@ -470,6 +502,10 @@ def fast_jito_ev_lamports(gross_edge_lamports, jito_tip_lamports, priority_fee_l
             if strict:
                 raise
             _log_speed_fallback("jito_ev", exc)
+    return _jito_ev_py(gross, tip, prio, base, floor)
+
+
+def _jito_ev_py(gross: int, tip: int, prio: int, base: int, floor: int) -> Tuple[bool, int]:
     net = gross - tip - prio - base
     if net <= JITO_EV_INVALID:
         return False, JITO_EV_INVALID
@@ -557,11 +593,16 @@ def fast_hl_alo_maker_price(best_bid, best_ask, is_buy, tick, sig_figs, max_deci
                 native_refusal = exc
             else:
                 _log_speed_fallback("hl_alo", exc)
-    bid, ask, step = _price_units(texts[0], "best bid"), _price_units(texts[1], "best ask"), _price_units(texts[2], "tick")
-    price = _units_text(_alo_units_py(bid, ask, bool(is_buy), step, sig, dec))
+    price = _hl_alo_py(texts[0], texts[1], bool(is_buy), texts[2], sig, dec)
     if native_refusal is not None:
         _log_speed_fallback("hl_alo", native_refusal)
     return price
+
+
+def _hl_alo_py(bid, ask, is_buy: bool, tick, sig: int, dec: int) -> str:
+    """The ALO twin on the kernel's own arguments (decimal text in, decimal text out)."""
+    units = (_price_units(bid, "best bid"), _price_units(ask, "best ask"))
+    return _units_text(_alo_units_py(*units, is_buy, _price_units(tick, "tick"), sig, dec))
 
 
 # ------------------------------------------------------------------------------------------------ Solana AMM kernels (Wave 27)
@@ -665,6 +706,33 @@ def _amm_call(kernel: str, fields: Tuple[str, ...], twin, *args, require_rust=Fa
             else:
                 _log_native_fallback(name, exc)
     result = dict(zip(fields, twin(*args)))
+    if native_refusal is not None:
+        _log_native_fallback(name, native_refusal)
+    return result
+
+
+def _native_call(family: str, kernels: Dict[str, str], matches, kernel: str, twin, args: tuple, require_rust=False):
+    """One multi-chain, fleet or stage kernel call under _amm_call's rules (W67 R-232): strict mode (APEX_RUST_CORE=strict or
+    require_rust=True) raises RustCoreMissing without a route and lets a native error through; otherwise a native error is logged
+    and the twin answers (a native ValueError is logged only when the twin then accepts what the build refused)."""
+    switch = os.environ.get(SWITCH)
+    strict = _amm_flag(require_rust, "require_rust") or switch == "strict"
+    fn, reason = _route(family, kernel, switch, kernels, matches, not strict)
+    name = kernels[kernel]
+    if strict and fn is None:
+        raise RustCoreMissing(f"{name}: {reason.removeprefix('python: ')}")
+    native_refusal = None
+    if fn is not None:
+        try:
+            return fn(*args)
+        except Exception as exc:
+            if strict:
+                raise
+            if isinstance(exc, ValueError):
+                native_refusal = exc
+            else:
+                _log_native_fallback(name, exc)
+    result = twin(*args)
     if native_refusal is not None:
         _log_native_fallback(name, native_refusal)
     return result
@@ -1303,14 +1371,9 @@ def _mc_route(kernel: str):
     return _route("multichain_amm", kernel, os.environ.get(SWITCH), MULTICHAIN_AMM_KERNELS, _mc_contract_matches)
 
 
-def _mc_call(kernel: str, fields: Tuple[str, ...], twin, *args) -> Dict[str, object]:
-    fn, _ = _route("multichain_amm", kernel, os.environ.get(SWITCH), MULTICHAIN_AMM_KERNELS, _mc_contract_matches)
-    if fn is not None:
-        try:
-            return dict(zip(fields, fn(*args)))
-        except Exception:
-            pass                                      # the twin decides, and raises its own ValueError for a real refusal
-    return dict(zip(fields, twin(*args)))
+def _mc_call(kernel: str, fields: Tuple[str, ...], twin, *args, require_rust=False) -> Dict[str, object]:
+    return dict(zip(fields, _native_call("multichain_amm", MULTICHAIN_AMM_KERNELS, _mc_contract_matches, kernel, twin, args,
+                                         require_rust)))
 
 
 def _mc_items(value, what: str, n: Optional[int] = None, max_len: Optional[int] = None):
@@ -2155,14 +2218,8 @@ def _fleet_kernels_status() -> Dict[str, object]:
     }
 
 
-def _fk_call(kernel: str, twin, *args) -> tuple:
-    fn, _ = _route("fleet_kernels", kernel, os.environ.get(SWITCH), FLEET_KERNELS, _fk_contract_matches)
-    if fn is not None:
-        try:
-            return tuple(fn(*args))
-        except Exception:
-            pass                                      # the twin decides, and raises its own ValueError for a real refusal
-    return twin(*args)
+def _fk_call(kernel: str, twin, *args, require_rust=False) -> tuple:
+    return tuple(_native_call("fleet_kernels", FLEET_KERNELS, _fk_contract_matches, kernel, twin, args, require_rust))
 
 
 # exact plain-int Python twins (line for line with fleet_kernels.rs)
@@ -2554,14 +2611,8 @@ def _stage_kernels_status() -> Dict[str, object]:
     }
 
 
-def _sk_call(kernel: str, twin, *args):
-    fn, _ = _route("stage_kernels", kernel, os.environ.get(SWITCH), STAGE_KERNELS, _sk_contract_matches)
-    if fn is not None:
-        try:
-            return fn(*args)
-        except Exception:
-            pass                                      # the twin decides, and raises its own ValueError for a real refusal
-    return twin(*args)
+def _sk_call(kernel: str, twin, *args, require_rust=False):
+    return _native_call("stage_kernels", STAGE_KERNELS, _sk_contract_matches, kernel, twin, args, require_rust)
 
 
 # exact Python twins (line for line with stage_kernels.rs)
@@ -3134,6 +3185,98 @@ def fast_pred_dutch_book_kelly(asks, fees, *, budget_micro=0, kelly=None) -> Dic
     out["leg_costs"] = list(r[4])
     out["kelly"] = None if r[8] is None else dict(zip(_SK_KELLY_FIELDS, r[8]))
     return out
+
+
+# ------------------------------------------------------------------------------------------------ build self-test (W67 R-232)
+# A family's contract text holds its constants and version, not its arithmetic: a stale or rebuilt wheel whose logic changed without
+# a contract bump would answer differently while its route still said "rust" (SPEED-4). So before a loaded build decides a kernel,
+# _route runs the kernel once on the known-answer vector below and requires the twin's answer, as plain typed data (lists and tuples
+# alike). A different answer, or a raise (a PyO3 panic included) where the twin answers, retires that kernel for that build: the twin
+# answers, strict mode raises RustCoreMissing with SELF_TEST_REASON, and the warning is logged. The result is kept with the route, so
+# it runs once per build, switch state and module write. Only a module is self-tested (what `import apex_core` gives); the dispatch
+# tests hand the bridge plain objects whose kernels answer sentinels on purpose, to show which engine ran.
+SELF_TEST_REASON = "python: this build fails its known-answer self-test against the Python twin (stale build, same contract)"
+_ST_Q64, _ST_Q96 = 1 << 64, 1 << 96
+_ST_DLMM = dict(base_factor=10_000, filter_period=30, decay_period=600, reduction_factor=5_000, variable_fee_control=40_000,
+                max_volatility_accumulator=350_000, volatility_accumulator=20_000, volatility_reference=10_000, index_reference=0,
+                last_update_timestamp=990)
+# (family, kernel) -> (the Python twin, bound here at import as this file ships it; a function giving the exact arguments the
+# wrapper hands the compiled kernel, built when the self-test runs). One vector per kernel of the five families.
+_SELF_TEST_CASES = {
+    ("speed", "meme_shield"): (_meme_shield_py, lambda: (True, False, True, 3_001, 2_000, 1_001, 99_999, 501, False, True)),
+    ("speed", "jito_ev"): (_jito_ev_py, lambda: (1_000_000, 120_000, 30_000, 5_000, 800_000)),
+    ("speed", "hl_alo"): (_hl_alo_py, lambda: ("97123.45", "97127.5", False, "0.5", 5, 1)),
+    ("solana_amm", "cpmm_quote"): (_cpmm_quote_py, lambda: (10**9, _cpmm_pool(
+        5 * 10**12, 7 * 10**12, 25, 10_000, transfer_fee_in_bps=30, transfer_fee_in_max=10**6))),
+    ("solana_amm", "clmm_quote"): (_clmm_quote_py, lambda: (10**12, _clmm_pool(
+        _ST_Q64, 10**12, ((_ST_Q64 - _ST_Q64 // 1_000, 10**11),), True, 3_000, MIN_SQRT_PRICE_X64))),
+    ("solana_amm", "dlmm_quote"): (_dlmm_quote_py, lambda: (3 * 10**9, _dlmm_pool(
+        0, 10, ((0, _ST_Q64, 0, 2 * 10**9), (-1, _ST_Q64 - _ST_Q64 // 1_000, 0, 2 * 10**9)), True, 1_000, **_ST_DLMM))),
+    ("solana_amm", "cycle_prescreen"): (_prescreen_py, lambda: (
+        ((_ST_Q64 * 103 // 100, 25, 10_000), (_ST_Q64 * 99 // 100, 30, 10_000)),)),
+    ("solana_amm", "cycle_borrow"): (_optimal_borrow_py, lambda: (
+        (("cpmm", _cpmm_pool(10**12, 11 * 10**11, 25, 10_000)), ("cpmm", _cpmm_pool(10**12, 10**12, 30, 10_000))),
+        9, 10_000, 0, 0, 10**11)),
+    ("multichain_amm", "evm_v3_v4"): (_mc_evm_v3_v4_quote_py, lambda: (10**18, _mc_evm_pool(
+        _ST_Q96, 10**21, ((_ST_Q96 + _ST_Q96 // 1_000, -10**20),), False, 3_000, MC_MAX_SQRT_PRICE_X96, hook_fee_ppm=100))),
+    ("multichain_amm", "curve_stableswap"): (_mc_curve_stableswap_quote_py, lambda: (10**8, _mc_curve_pool(
+        (10**9, 2 * 10**9), 0, 1, 20_000, 400, offpeg_fee_multiplier_ppm=20_000_000))),
+    ("multichain_amm", "woofi_pmm"): (_mc_woofi_pmm_quote_py, lambda: (1_000 * FK_E18, _mc_woofi_pool(
+        2 * FK_E18, FK_E18 // 1_000, 500_000_000_000, FK_E18 // 10, 100_000 * FK_E18, 100_000 * FK_E18, 1_000_000 * FK_E18,
+        25, True, 1_010, 1_000, 30))),
+    ("multichain_amm", "sui_deepbook_clob"): (_mc_sui_deepbook_clob_quote_py, lambda: (2_500, _mc_deepbook_pool(
+        ((_ST_Q64 * 2, 1_000), (_ST_Q64 * 19 // 10, 2_000)), True, 2_500, lot_size=10, min_size=10))),
+    ("multichain_amm", "cycle_borrow"): (_mc_optimal_borrow_py, lambda: (
+        (("sui_deepbook_clob", _mc_deepbook_pool(((_ST_Q64 * 11 // 10, 10**12),), True, 0)),
+         ("curve_stableswap", _mc_curve_pool((10**12, 10**12), 0, 1, 20_000, 400))), 9, 10_000, 0, 10**6)),
+    ("fleet_kernels", "erc4626_pendle"): (_fk_erc4626_pendle_py, lambda: (
+        (1_000_000, 999_000, 3, 12_345, 12_345), (95 * FK_E18 // 100, FK_E18, 15_768_000, 0, 800),
+        (2 * FK_E18 + FK_E18 // 100, FK_E18 // 10_000, 1_000, 2 * FK_E18, 990, 1_001, 5, 60, 3, 10))),
+    ("fleet_kernels", "pga_nash_tip"): (_fk_pga_py, lambda: (FK_E18, FK_E18 // 100, 3, 9_000, 9_000)),
+    ("fleet_kernels", "hypercore_evm_arb"): (_fk_arb_py, lambda: ((
+        1_000 * FK_E18, 25 * FK_E18 + FK_E18 // 10, 25 * FK_E18, True, 450, 300, 5, 6 * 10**14, 25 * FK_E18, 5_000_000,
+        1_700_000_000_500, 1_700_000_000_400, 1_700_000_000_300, 1_700_000_000_000, 1_000),)),
+    ("stage_kernels", "sor_split"): (_sk_sor_py, lambda: (True, 3 * 10**8, (
+        (1, 10**10, 10**8, 5, _U128_MAX, _U128_MAX), (2, 10**10 + 10**6, 2 * 10**8, 2, _U128_MAX, 2 * 10**18)))),
+    ("stage_kernels", "netting"): (_sk_netting_py, lambda: (
+        ((1, 5, 10, False), (2, 5, -4, True), (3, 5, 6, True), (4, 2, -7, False), (5, 2, 7, False)),)),
+    ("stage_kernels", "options_svi"): (_sk_options_py, lambda: (100.0, 95.0, 0.5, 0.03, False, (0.04, 0.1, -0.3, 0.0, 0.1), 0.25)),
+    ("stage_kernels", "clmm_range"): (_sk_clmm_py, lambda: ((FK_E18, FK_E18, -600, 600, 0, 488, 2_000, FK_E18 // 100, 30),)),
+    ("stage_kernels", "dutch_kelly"): (_sk_dutch_py, lambda: (
+        (480_000, 490_000), (5_000, 5_000), 10**9, (600_000, 500_000, 10_000, 100_000, 250_000, 10**9))),
+}
+
+
+def _plain(x):
+    """An answer as typed plain data, lists and tuples alike all the way down (a compiled kernel may hand back either)."""
+    return tuple(map(_plain, x)) if isinstance(x, (list, tuple)) else (type(x).__name__, x)
+
+
+def _known_answer(f, args: tuple) -> tuple:
+    try:
+        return "ok", _plain(f(*args))
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:                      # a Rust panic reaches Python as PyO3's PanicException, a BaseException
+        return "raised", type(exc).__name__
+
+
+def _self_test_passes(family: str, kernel: str, name: str, fn) -> bool:
+    """Whether the compiled kernel gives its known-answer vector the twin's answer (a vector the twin refuses fails too)."""
+    try:
+        twin, make_args = _SELF_TEST_CASES[(family, kernel)]
+        args = make_args()
+        want = _known_answer(twin, args)
+    except Exception:                                 # no vector for this kernel, or one the rules here can no longer build
+        want = ("raised", "no vector")
+    got = _known_answer(fn, args) if want[0] == "ok" else want
+    if want[0] == "ok" and got == want:
+        return True
+    import logging
+
+    logging.getLogger(__name__).warning("%s: the build's known-answer self-test gave %r, the Python twin %r; using Python",
+                                        name, got, want)
+    return False
 
 
 # ------------------------------------------------------------------------------------------------ flow_mm (HL_EDGE 97, xyz_mm 102)

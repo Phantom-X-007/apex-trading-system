@@ -47,9 +47,21 @@ models
 mev_bot/artifacts
 mev_bot/cache
 mev_bot/edr-cache
-# every dotenv-shaped file at any depth: .env, .env.local, .envrc, editor leftovers such as .env~ (the bots' env.example templates have no leading dot)
+# Dotenv files and backups at any depth.
 **/.env*
 **/*.env
+**/env.*
+!mev_bot/env.example
+!sui_mev_bot/env.example
+!keepers_evm/env.example
+!evm_hidden_edges_bot/env.example
+!univ4_fluid_bot/env.example
+!oracle_rebase_bot/env.example
+!pga_gas_optimizer/env.example
+!sol_jito_bot/env.example
+!stablecoin_depeg_bot/env.example
+!hypercore_evm_arb/env.example
+!meme_jito_bot/env.example
 **/.npmrc
 **/*.key
 **/*.pem
@@ -60,9 +72,13 @@ mev_bot/edr-cache
 **/keystore
 **/UTC--*
 **/id.json
-**/*keypair*.json
+**/keys
+**/wallets
+**/*key*
+**/*mnemonic*
+**/*seed*
 **/*wallet*.json
-**/*secret*.json
+**/*secret*
 **/*credential*.json
 **/id_rsa*
 **/id_ed25519*

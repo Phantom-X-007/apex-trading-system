@@ -767,6 +767,7 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
     hedge_only = exited = False
     net = bool(getattr(spot, "nets_hedge", False))          # mainnet.MainnetSpot: the coin cap and gross see HYPE net of the spot held
     spot_w = 0.0
+    held_after = None                                       # the positions read after the closes; None until that read succeeds
     try:                                                    # orders may already be out: whatever happens next, the journal must say so
         if why:
             d = flatten_decision(why, cycle_id)
@@ -868,6 +869,16 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
     except Exception as e:                                  # ccxt and requests raise many types
         rec["status"] = "error"
         rec["notes"].append(f"cycle stopped part way: {type(e).__name__}: {str(e)[:200]}. Retried next hour")
+        if why:                                             # a flatten that stopped part way (DST seed 18: a 429 after some closes) names what
+            try:                                            # may still be open: the read after the closes if it came back, else the pass's start
+                floor = planner_min(venue)                  # (overstating is safe). The FLATTEN file / the trip stays, so the next pass closes again
+            except Exception:
+                floor = 0.0
+            held = pos if held_after is None else held_after
+            left = sorted(c for c, q in held.items() if q and (not mids.get(c) or abs(q) * float(mids[c]) >= floor))
+            if left:
+                rec.update(status="flatten_incomplete", flatten_left=left, unclosed=len(left))
+                rec["notes"].append(f"FLATTEN INCOMPLETE: {','.join(left)} may still be held (the pass stopped part way)")
     try:
         _append_journal(state / "journal.jsonl", rec)
     except OSError as e:                                    # R-016: a flatten's closes have gone and its result is returned; any other cycle

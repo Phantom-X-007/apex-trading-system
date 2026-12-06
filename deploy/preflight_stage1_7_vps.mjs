@@ -4,24 +4,30 @@
  *
  * Zero dependencies (Node 22 built-ins only), zero secrets read or printed, zero orders, zero disk writes.
  *
- *   node deploy/preflight_stage1_7_vps.mjs [--host tokyo|eu|all] [--json] [--root DIR]
+ *   node deploy/preflight_stage1_7_vps.mjs [--host tokyo|eu|all] [--check-host] [--etc-dir DIR] [--json] [--root DIR]
  *   node deploy/preflight_stage1_7_vps.mjs --host tokyo --probe-rtt [--samples 3] [--timeout-ms 5000] [--json]
  *
  * Offline by default. It checks, read-only:
- *   node_version      Node 22, and whether the patch matches the sealed pin in mev_bot/setup_tokyo_vps.sh
- *   rust_napi         a compiled rust/apex-napi addon on disk, else the exact JS BigInt twin (rust/apex-napi/fleet_twins.mjs)
- *   launch_lock       mev_bot/launch_lock.json parses, is APEX_MEV_LAUNCH_LOCK_V2 and every sealed file's CRLF-normalised
- *                     SHA-256 matches (the same rule as mev_bot/verify_launch_lock.mjs; the lock is only read)
- *   env_template      deploy/env_templates/stage1_7_<host>.env.example: every *_ARMED / *_OPT_IN / *_ALLOW_LIVE is 0, every
- *                     *_MODE is PAPER_SHADOW, no secret-shaped value, the per-stage /etc/apex/*.env files match the host,
- *                     and the region rules hold (no Solana Jito on Tokyo, no HyperLiquid / HyperEVM MEV on EU); a
- *                     non-empty APEX_FLEET_ONLY must sit inside APEX_FLEET_PROFILE's set, because the supervisor intersects
- *                     the two and would silently never run the rest (Wave 61 A9: sui_mev_bot under tokyo-mev)
- *   bootstrap_script  deploy/stage1_7_vps_bootstrap.sh keeps set -euo pipefail, umask 077, the tailnet guard, zero ARMED=1
- *   runtime_disarmed  no *_ARMED variable in this shell is anything but 0 (names only are reported, never values)
- *   runtime_region    APEX_VPS_ROLE / APEX_FLEET_ONLY / APEX_FLEET_PROFILE in this shell against the host's region rules:
- *                     LOUD warning for Solana Jito from Tokyo or HyperLiquid MEV from EU, or an ONLY bot the profile drops
- *   clock_sync        `chronyc -n tracking` when chronyc exists: leap Normal and |offset| < 50 ms (WARN from 5 ms; SKIP when unavailable)
+ *   node_version           Node 22, and whether the patch matches the sealed pin in mev_bot/setup_tokyo_vps.sh
+ *   rust_napi              a compiled rust/apex-napi addon on disk, else the exact JS BigInt twin (rust/apex-napi/fleet_twins.mjs)
+ *   launch_lock            mev_bot/launch_lock.json parses, is APEX_MEV_LAUNCH_LOCK_V2 and every sealed file's CRLF-normalised
+ *                          SHA-256 matches (the same rule as mev_bot/verify_launch_lock.mjs; the lock is only read)
+ *   template_env           deploy/env_templates/stage1_7_<host>.env.example (TEMPLATE ONLY, never confused with live /etc/apex):
+ *                          every *_ARMED / *_OPT_IN / *_ALLOW_LIVE is 0, every *_MODE is PAPER_SHADOW, no secret-shaped value,
+ *                          declared /etc/apex/*.env paths match the host, and a non-empty APEX_FLEET_ONLY sits inside
+ *                          APEX_FLEET_PROFILE's set (Wave 61 A9: sui_mev_bot under tokyo-mev)
+ *   template_region_rules  template obeys the host region split (no Solana Jito on Tokyo, no HyperLiquid / HyperEVM MEV on EU)
+ *   host_secret_isolation  LIVE HOST /etc/apex check on Linux (or when --check-host / --etc-dir DIR is passed; SKIP off-Linux
+ *                          without --etc-dir / --check-host): /etc/apex is mode 0711 or 0750 root-owned (not symlink), every
+ *                          role stage *.env file is mode 0600, not a symlink, owned by its dedicated distinct nologin stage user
+ *                          (apex-mev, apex-mainnet, ...), no trading/stage user (nor apex) is in the docker group, and zero
+ *                          *_ARMED / *_OPT_IN / *_ALLOW_LIVE keys in /etc/apex/*.env are non-0 (key names only, never values)
+ *   bootstrap_script       deploy/stage1_7_vps_bootstrap.sh keeps set -euo pipefail, umask 077, the tailnet guard, per-stage
+ *                          nologin service users, no docker-group escalation, and zero ARMED=1
+ *   runtime_disarmed       no *_ARMED variable in this shell is anything but 0 (names only are reported, never values)
+ *   runtime_region         APEX_VPS_ROLE / APEX_FLEET_ONLY / APEX_FLEET_PROFILE in this shell against the host's region rules:
+ *                          LOUD warning for Solana Jito from Tokyo or HyperLiquid MEV from EU, or an ONLY bot the profile drops
+ *   clock_sync             `chronyc -n tracking` when chronyc exists: leap Normal and |offset| < 50 ms (WARN from 5 ms; SKIP when unavailable)
  *
  * --probe-rtt (opt-in, network): DNS, TCP connect and TLS handshake round trips to the mainnet venue endpoints (HyperLiquid,
  * Binance, Bybit, OKX, Coinbase, Deribit, Polymarket, Kalshi, Jito Frankfurt / Amsterdam / NY, Sui GraphQL). It opens a
@@ -43,7 +49,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const SCHEMA = "apex.stage1_7_vps_preflight.v1";
-export const PREFLIGHT_VERSION = "w61a9.1";
+export const PREFLIGHT_VERSION = "w67.r013.1";
 export const LIVE_ORDER_CAPABLE = false;
 export const PAPER_SHADOW_ONLY = true;
 export const REQUIRED_NODE_MAJOR = 22;
@@ -100,6 +106,19 @@ export function fleetOnlyOutsideProfile(profile, bots) {
   const set = profile && Object.hasOwn(FLEET_PROFILE_BOTS, profile) ? FLEET_PROFILE_BOTS[profile] : null;
   return set && bots.length ? bots.filter((b) => !set.includes(b)) : [];
 }
+
+// Dedicated nologin Unix service user per /etc/apex/<stage>.env file (R-013 / CEIL-3).
+export const STAGE_FILE_USERS = Object.freeze({
+  "mev-fleet.env": "apex-mev",
+  "mainnet.env": "apex-mainnet",
+  "carry.env": "apex-carry",
+  "cex.env": "apex-cex",
+  "mt5.env": "apex-mt5",
+  "deribit.env": "apex-deribit",
+  "prediction.env": "apex-pred",
+  "defi.env": "apex-defi",
+  "telegram.env": "apex-telegram",
+});
 
 export const HOSTS = Object.freeze({
   tokyo: Object.freeze({
@@ -361,17 +380,262 @@ export function checkLaunchLock(root) {
 export function checkEnvTemplate(root, hostId) {
   const spec = HOSTS[hostId];
   const text = readText(path.join(root, spec.template));
-  if (text === null) return [check("env_template", hostId, "FAIL", `${spec.template} missing`)];
+  if (text === null) return [check("template_env", hostId, "FAIL", `${spec.template} missing`)];
   const r = checkEnvTemplateText(text, hostId);
   const out = [];
   out.push(r.problems.length
-    ? check("env_template", hostId, "FAIL", `${spec.template}: ${r.problems.length} problem(s)`, r.problems)
-    : check("env_template", hostId, "PASS",
-      `${spec.template}: ${r.keyCount} keys, ${r.armKeys} arming keys all 0, PAPER_SHADOW, zero secrets, ${r.envFiles.length} per-stage /etc/apex files`));
+    ? check("template_env", hostId, "FAIL", `${spec.template} (template): ${r.problems.length} problem(s)`, r.problems)
+    : check("template_env", hostId, "PASS",
+      `${spec.template} (template only, not live /etc/apex): ${r.keyCount} keys, ${r.armKeys} arming keys all 0, PAPER_SHADOW, zero secrets, ${r.envFiles.length} declared /etc/apex paths`));
   out.push(r.regionProblems.length
     ? check("template_region_rules", hostId, "FAIL", `${spec.template} breaks the ${hostId} region rules`, r.regionProblems)
     : check("template_region_rules", hostId, "PASS", `stages ${spec.stages.join(",")} only; ${spec.forbiddenRule} rule holds`));
   return out;
+}
+
+function parsePasswdText(text) {
+  const byUid = new Map();
+  const byName = new Map();
+  if (!text) return { byUid, byName };
+  for (const raw of String(text).replace(/\r\n/g, "\n").split("\n")) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const parts = line.split(":");
+    if (parts.length < 7) continue;
+    const uid = Number.parseInt(parts[2], 10);
+    const gid = Number.parseInt(parts[3], 10);
+    if (!Number.isInteger(uid) || !Number.isInteger(gid)) continue;
+    const rec = { name: parts[0], uid, gid, shell: parts[6] };
+    if (!byUid.has(uid)) byUid.set(uid, rec);
+    byName.set(rec.name, rec);
+  }
+  return { byUid, byName };
+}
+
+function parseDockerGroupMembers(groupText, byName, extraMembers = []) {
+  const members = new Set(extraMembers.map(String));
+  if (!groupText) return members;
+  for (const raw of String(groupText).replace(/\r\n/g, "\n").split("\n")) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const parts = line.split(":");
+    if (parts.length < 4 || parts[0] !== "docker") continue;
+    const dockerGid = Number.parseInt(parts[2], 10);
+    for (const u of parts[3].split(",").map((s) => s.trim()).filter(Boolean)) members.add(u);
+    if (Number.isInteger(dockerGid)) {
+      for (const u of byName.values()) if (u.gid === dockerGid) members.add(u.name);
+    }
+  }
+  return members;
+}
+
+export function checkHostSecretIsolation(hostId, {
+  etcDir = null,
+  checkHost = false,
+  platform = process.platform,
+  passwdPath = "/etc/passwd",
+  groupPath = "/etc/group",
+} = {}) {
+  const spec = HOSTS[hostId];
+  if (platform !== "linux" && !etcDir && !checkHost) {
+    return check("host_secret_isolation", hostId, "SKIP",
+      "live /etc/apex secret & user-isolation check runs on Linux (or pass --etc-dir DIR / --check-host)");
+  }
+  const targetDir = etcDir ? path.resolve(etcDir) : "/etc/apex";
+  const isRealEtcApex = targetDir === "/etc/apex";
+  let dirStat;
+  try {
+    dirStat = fs.lstatSync(targetDir);
+  } catch {
+    return check("host_secret_isolation", hostId, "FAIL", "/etc/apex directory missing on host", ["/etc/apex: missing"]);
+  }
+  if (dirStat.isSymbolicLink()) {
+    return check("host_secret_isolation", hostId, "FAIL", "/etc/apex directory is a symlink", ["/etc/apex: symlink refused"]);
+  }
+  if (!dirStat.isDirectory()) {
+    return check("host_secret_isolation", hostId, "FAIL", "/etc/apex is not a directory", ["/etc/apex: not a directory"]);
+  }
+
+  let testMeta = null;
+  if (!isRealEtcApex) {
+    const metaPath = path.join(targetDir, ".apex-test-stat.json");
+    if (fs.existsSync(metaPath)) {
+      const metaRaw = readText(metaPath);
+      try {
+        testMeta = metaRaw ? JSON.parse(metaRaw) : null;
+      } catch {
+        return check("host_secret_isolation", hostId, "FAIL", "malformed .apex-test-stat.json fixture",
+          [".apex-test-stat.json: invalid JSON"]);
+      }
+    }
+  }
+
+  const problems = [];
+  const passwdRaw = testMeta?.passwdText !== undefined
+    ? String(testMeta.passwdText)
+    : (platform !== "win32" ? readText(passwdPath) : null);
+  const groupRaw = testMeta?.groupText !== undefined
+    ? String(testMeta.groupText)
+    : (platform !== "win32" ? readText(groupPath) : null);
+  const { byUid, byName } = parsePasswdText(passwdRaw);
+  const dockerMembers = parseDockerGroupMembers(
+    groupRaw,
+    byName,
+    Array.isArray(testMeta?.dockerGroupMembers) ? testMeta.dockerGroupMembers : [],
+  );
+
+  const stageUsersForHost = [...new Set(["apex", ...spec.envFiles.map((f) => STAGE_FILE_USERS[path.basename(f)]).filter(Boolean)])].sort();
+  for (const u of stageUsersForHost) {
+    if (dockerMembers.has(u)) {
+      problems.push(`user ${u}: member of docker group (root-equivalent via /var/run/docker.sock)`);
+    }
+  }
+
+  const dirMode = testMeta?.dirMode !== undefined
+    ? Number.parseInt(String(testMeta.dirMode), 8)
+    : (platform !== "win32" ? (dirStat.mode & 0o777) : null);
+  if (dirMode === null) {
+    problems.push("/etc/apex: POSIX directory mode unavailable on win32 without fixture metadata");
+  } else if (dirMode !== 0o711 && dirMode !== 0o750) {
+    problems.push(`/etc/apex: mode 0${dirMode.toString(8).padStart(3, "0")} must be 0711 or 0750 (prevents cross-stage listing)`);
+  }
+
+  const dirOwner = testMeta?.dirOwner !== undefined
+    ? String(testMeta.dirOwner)
+    : (isRealEtcApex ? (dirStat.uid === 0 ? "root" : (byUid.get(dirStat.uid)?.name ?? `uid:${dirStat.uid}`)) : null);
+  if (dirOwner !== null && dirOwner !== "root") {
+    problems.push(`/etc/apex: owner ${dirOwner} must be root`);
+  }
+
+  const expectedBasenames = new Set(spec.envFiles.map((f) => path.basename(f)));
+  try {
+    const entries = fs.readdirSync(targetDir).sort();
+    if (isRealEtcApex && typeof process.getuid === "function" && process.getuid() !== 0 && dirMode === 0o711) {
+      problems.push("/etc/apex: directory listing succeeded for non-root caller under mode 0711");
+    }
+    for (const entry of entries) {
+      if (!isRealEtcApex && entry === ".apex-test-stat.json") continue;
+      if (expectedBasenames.has(entry)) continue;
+      let est;
+      try {
+        est = fs.lstatSync(path.join(targetDir, entry));
+      } catch {
+        continue;
+      }
+      if (est.isSymbolicLink()) problems.push(`${entry}: symlink inside /etc/apex refused`);
+    }
+  } catch (e) {
+    if (!(e && (e.code === "EACCES" || e.code === "EPERM"))) {
+      problems.push(`/etc/apex: directory check error (${e?.code || "EREADDIR"})`);
+    }
+  }
+
+  const seenOwners = new Map();
+  let lockedOutCount = 0;
+  for (const declPath of [...spec.envFiles].sort()) {
+    const base = path.basename(declPath);
+    const expectedUser = STAGE_FILE_USERS[base];
+    const absFile = path.join(targetDir, base);
+    let st;
+    try {
+      st = fs.lstatSync(absFile);
+    } catch {
+      problems.push(`${base}: missing`);
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      problems.push(`${base}: symlink refused`);
+      continue;
+    }
+    if (!st.isFile()) {
+      problems.push(`${base}: not a regular file`);
+      continue;
+    }
+
+    const fMeta = testMeta?.files?.[base] ?? null;
+    const fMode = fMeta?.mode !== undefined
+      ? Number.parseInt(String(fMeta.mode), 8)
+      : (platform !== "win32" ? (st.mode & 0o777) : null);
+    if (fMode === null) {
+      problems.push(`${base}: POSIX file mode unavailable on win32 without fixture metadata`);
+    } else if (fMode !== 0o600) {
+      problems.push(`${base}: mode 0${fMode.toString(8).padStart(3, "0")} is not 0600`);
+    }
+
+    let ownerName = null;
+    let ownerKey = null;
+    let ownerShell = null;
+    if (fMeta?.owner !== undefined) {
+      ownerName = String(fMeta.owner);
+      ownerKey = fMeta.uid !== undefined ? `uid:${fMeta.uid}` : `user:${ownerName}`;
+      ownerShell = fMeta.shell !== undefined ? String(fMeta.shell) : (byName.get(ownerName)?.shell ?? null);
+    } else if (platform !== "win32") {
+      const pw = byUid.get(st.uid);
+      ownerName = pw ? pw.name : (st.uid === 0 ? "root" : `uid:${st.uid}`);
+      ownerKey = `uid:${st.uid}`;
+      ownerShell = pw?.shell ?? null;
+    }
+
+    if (ownerName === null) {
+      problems.push(`${base}: owner unavailable on win32 without fixture metadata`);
+    } else {
+      if (ownerName === "root" || ownerName === "apex" || ownerName !== expectedUser) {
+        problems.push(`${base}: owner ${ownerName} != expected dedicated stage user ${expectedUser}`);
+      }
+      if (ownerShell !== null && !["/usr/sbin/nologin", "/sbin/nologin", "/bin/false"].includes(ownerShell)) {
+        problems.push(`${base}: owner ${ownerName} shell ${ownerShell} is not nologin`);
+      }
+      if (seenOwners.has(ownerKey)) {
+        problems.push(`${base}: shares owner ${ownerName} with ${seenOwners.get(ownerKey)}`);
+      } else {
+        seenOwners.set(ownerKey, base);
+      }
+    }
+
+    try {
+      const raw = fs.readFileSync(absFile, "utf-8");
+      if (isRealEtcApex && typeof process.getuid === "function") {
+        const callerUid = process.getuid();
+        if (callerUid !== 0 && callerUid !== st.uid) {
+          problems.push(`${base}: readable by non-owner uid ${callerUid}`);
+        }
+      }
+      for (const e of parseEnvTemplate(raw)) {
+        if (e.malformed) {
+          problems.push(`${base}:L${e.line}: malformed env line`);
+          continue;
+        }
+        if (ARM_KEY_RE.test(e.key) && e.value !== "0") {
+          problems.push(`${base}:L${e.line} ${e.key}: arming key is not 0`);
+        }
+        if (MODE_KEY_RE.test(e.key) && e.value !== "PAPER_SHADOW") {
+          problems.push(`${base}:L${e.line} ${e.key}: mode is not PAPER_SHADOW`);
+        }
+      }
+    } catch (err) {
+      if (
+        !checkHost &&
+        isRealEtcApex &&
+        (err?.code === "EACCES" || err?.code === "EPERM") &&
+        typeof process.getuid === "function" &&
+        process.getuid() !== 0 &&
+        process.getuid() !== st.uid
+      ) {
+        lockedOutCount += 1;
+      } else {
+        problems.push(`${base}: unreadable (${err?.code || "EREAD"})`);
+      }
+    }
+  }
+
+  if (problems.length) {
+    return check("host_secret_isolation", hostId, "FAIL", `host /etc/apex isolation failed: ${problems.length} problem(s)`, problems);
+  }
+  const contentSummary = lockedOutCount > 0
+    ? `caller locked out of ${lockedOutCount}/${spec.envFiles.length} stage files as expected (run sudo --check-host to scan *_ARMED contents)`
+    : `zero *_ARMED=1 across ${spec.envFiles.length} stage files`;
+  return check("host_secret_isolation", hostId, "PASS",
+    `${spec.envFiles.length} stage files mode 0600, ${seenOwners.size} distinct stage users, no symlinks, no docker-group escalation, ${contentSummary}`);
 }
 
 export function checkBootstrapScript(root) {
@@ -385,17 +649,22 @@ export function checkBootstrapScript(root) {
     ["tailnet IPv4 guard", /100\.64\.0\.0\/10/],
     ["tailnet IPv6 guard", /fd7a:115c:a1e0/],
     ["bbr", /net\.ipv4\.tcp_congestion_control=bbr/],
-    ["chmod 700 /etc/apex", /install -d -m 700 -o root -g root "\$APEX_ETC"/],
-    ["chmod 600 stage files", /install -m 600 -o root -g root \/dev\/null/],
+    ["chmod 711/750 /etc/apex", /install -d -m 7(?:11|50) -o root -g root "\$APEX_ETC"/],
+    ["per-stage chmod 600 files", /install -m 600 -o "\$svc_user" -g "\$svc_user" \/dev\/null "\$file"/],
+    ["per-stage nologin users", /useradd --system --user-group --no-create-home --home-dir \/nonexistent --shell \/usr\/sbin\/nologin "\$svc_user"/],
+    ["docker-group escalation guard", /refuse_docker_group_member/],
   ];
   for (const [name, re] of required) if (!re.test(text)) problems.push(`missing: ${name}`);
   text.replace(/\r\n/g, "\n").split("\n").forEach((line, i) => {
     if (/^\s*#/.test(line)) return;
     if (/\b[A-Z0-9_]*_ARMED=(?!0\b)[^\s]/.test(line)) problems.push(`L${i + 1}: arming assignment that is not 0`);
+    if (/\b(?:usermod\s+[^\n]*\bdocker\b|gpasswd\s+-a\s+[^\n]*\bdocker\b|adduser\s+[^\n#]*\bdocker\b)/.test(line)) {
+      problems.push(`L${i + 1}: adds a user to the docker group`);
+    }
   });
   return problems.length
     ? check("bootstrap_script", "local", "FAIL", `${rel}: ${problems.length} problem(s)`, problems)
-    : check("bootstrap_script", "local", "PASS", `${rel}: fail-closed, umask 077, tailnet guard, never arms`);
+    : check("bootstrap_script", "local", "PASS", `${rel}: fail-closed, umask 077, per-stage nologin users, no docker group, tailnet guard, never arms`);
 }
 
 export function checkRuntimeDisarmed(env = process.env) {
@@ -541,14 +810,26 @@ export async function probeAll(hostSel, opts) {
 }
 
 // ------------------------------------------------------------------------------------------------ report
-export async function runPreflight({ root = DEFAULT_ROOT, host = "all", probeRtt = false, samples = 3, timeoutMs = 5000,
-  env = process.env } = {}) {
+export async function runPreflight({
+  root = DEFAULT_ROOT,
+  host = "all",
+  probeRtt = false,
+  samples = 3,
+  timeoutMs = 5000,
+  env = process.env,
+  checkHost = false,
+  etcDir = null,
+  platform = process.platform,
+  passwdPath = "/etc/passwd",
+  groupPath = "/etc/group",
+} = {}) {
   const hostIds = host === "all" ? ["tokyo", "eu"] : [host];
   const checks = [
     checkNodeVersion(root),
     checkRustNapi(root),
     checkLaunchLock(root),
     ...hostIds.flatMap((h) => checkEnvTemplate(root, h)),
+    ...hostIds.map((h) => checkHostSecretIsolation(h, { etcDir, checkHost, platform, passwdPath, groupPath })),
     checkBootstrapScript(root),
     checkRuntimeDisarmed(env),
     checkRuntimeRegion(host, env),
@@ -596,11 +877,12 @@ function renderText(r) {
   return lines.join("\n");
 }
 
-const USAGE = "usage: node deploy/preflight_stage1_7_vps.mjs [--host tokyo|eu|all] [--json] [--probe-rtt] [--samples N] " +
-  "[--timeout-ms MS] [--root DIR]";
+const USAGE = "usage: node deploy/preflight_stage1_7_vps.mjs [--host tokyo|eu|all] [--check-host] [--etc-dir DIR] [--json] " +
+  "[--probe-rtt] [--samples N] [--timeout-ms MS] [--root DIR]";
 
 export function parseArgs(argv) {
-  const o = { host: "all", json: false, probeRtt: false, samples: 3, timeoutMs: 5000, root: DEFAULT_ROOT };
+  const o = { host: "all", json: false, probeRtt: false, samples: 3, timeoutMs: 5000, root: DEFAULT_ROOT,
+    checkHost: false, etcDir: null };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     const next = () => {
@@ -610,7 +892,16 @@ export function parseArgs(argv) {
     };
     if (a === "--host") o.host = next();
     else if (a.startsWith("--host=")) o.host = a.slice(7);
-    else if (a === "--json") o.json = true;
+    else if (a === "--check-host") o.checkHost = true;
+    else if (a === "--etc-dir") {
+      const v = next();
+      if (!v) throw new Error("--etc-dir needs a value");
+      o.etcDir = path.resolve(v);
+    } else if (a.startsWith("--etc-dir=")) {
+      const v = a.slice(10);
+      if (!v) throw new Error("--etc-dir needs a value");
+      o.etcDir = path.resolve(v);
+    } else if (a === "--json") o.json = true;
     else if (a === "--probe-rtt") o.probeRtt = true;
     else if (a === "--samples") o.samples = Number.parseInt(next(), 10);
     else if (a === "--timeout-ms") o.timeoutMs = Number.parseInt(next(), 10);

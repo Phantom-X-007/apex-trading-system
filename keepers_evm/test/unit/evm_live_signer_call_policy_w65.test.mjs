@@ -44,7 +44,10 @@ const UNWIND = [
   { targetContract: VERIFIER, onBehalfOfAccount: LIQ, data: E.encodeVerifyDebtMax({ vault: VAULT, account: LIQ, amountMax: 0n, deadline: 2_000_000_000n }) },
 ];
 const evcPlan = (items) => ({ id: "euler", chainId: 1, kind: "EOA", to: EVC, data: evcBatchRaw(items), value: 0n, expectedProfitWei: 10n ** 16n });
-const HE = { prefix: "HIDDEN_EDGES", spec: hiddenEdgesLiveSpec({}), extra: { EULER_EVC: EVC } };
+// W67: the EVC item allowlist pays only our receivers -> name LIQ as the liquidator sub-account (owner XOR 255) and SWAPPER,
+// and touches only the owner route table's vaults / collaterals / verifiers
+const ROUTES = JSON.stringify({ [VAULT]: { chainId: 1, collaterals: [COL], items: [{ kind: "verifyDebtMax", verifier: VERIFIER }] } });
+const HE = { prefix: "HIDDEN_EDGES", spec: hiddenEdgesLiveSpec({}), extra: { EULER_EVC: EVC, EULER_LIQUIDATOR_OWNER: A(0x11d ^ 0xff), HIDDEN_EDGES_EULER_SWAPPERS: SWAPPER, HIDDEN_EDGES_EULER_ROUTES_JSON: ROUTES } };
 
 async function withDir(fn) {
   const dir = tempDir("apex-w65-");

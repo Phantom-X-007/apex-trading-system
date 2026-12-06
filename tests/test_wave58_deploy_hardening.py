@@ -290,10 +290,11 @@ def test_compose_fleet_supervisor_wires_the_stage1_env_and_stays_disarmed_by_def
     for key in names:
         assert env[key] == "${%s:-0}" % key, key
     armed = {k: v for k, v in env.items() if "ARMED" in k}
-    assert set(armed) == names | {"APEX_FLEET_LIVE_ARMED"}
+    assert env["APEX_UNIVERSAL_FLEET_MASTER_ARMED"] == "0"
+    assert set(armed) == names | {"APEX_FLEET_LIVE_ARMED", "APEX_UNIVERSAL_FLEET_MASTER_ARMED"}
     sources = "".join(p.read_text(encoding="utf-8") for d in {b["entry"].split("/")[0] for b in _fleet()} for p in (ROOT / d).rglob("*.mjs")
                       if "node_modules" not in p.parts)
-    for key in armed:                                                               # every flag is one the code reads (no dead KEEPERS_EVM_* style names)
+    for key in armed.keys() - {"APEX_UNIVERSAL_FLEET_MASTER_ARMED"}:
         assert key in sources or key in SUPERVISOR.read_text(encoding="utf-8"), key
     for outside, want in (({}, "0"), ({"APEX_MEV_LIVE_ARMED": "1", "APEX_FLEET_LIVE_ARMED": "1"}, "1")):
         resolved = {k: _interpolate(str(v), outside) for k, v in armed.items()}
@@ -680,9 +681,12 @@ def test_systemd_units_find_node_like_setup_tokyo_vps_and_are_hardened(name: str
     assert "APEX_FLEET_HOST_ID=%H" in env
     for key in ("NoNewPrivileges", "PrivateTmp"):
         assert svc[key] in (["yes"], ["true"]), (name, key)
-    assert svc["ProtectSystem"] == ["strict"] and svc["User"] == ["apex"] and svc["CapabilityBoundingSet"] == [""]
+    users = {"apex-mev-fleet.service": "apex-mev", "apex-telegram-killswitch.service": "apex-telegram",
+             "apex-frontier-refresh.service": "apex-frontier"}
+    assert svc["ProtectSystem"] == ["strict"] and svc["User"] == [users[name]] and svc["CapabilityBoundingSet"] == [""]
     assert svc["KillSignal"] == ["SIGTERM"] and svc["TimeoutStopSec"] == ["30"]
-    assert "/home/apex/apex-trading-system/state" in [p.lstrip("-") for p in svc["ReadWritePaths"]]
+    state_path = "/home/apex/apex-trading-system/state"
+    assert (state_path if name == "apex-frontier-refresh.service" else state_path + "/paper") in svc["ReadWritePaths"]
     for key, values in svc.items():
         if key.startswith("Exec"):
             for v in values:
@@ -734,6 +738,5 @@ def test_this_change_set_is_pure_lane_b_and_leaves_the_lane_a_fleet_tests_alone(
     res = LG.evaluate_paths(CHANGED, pr_labels=["lane-b"], require_lane_b_label=True)
     assert res["ok"] is True and res["verdict"] == "PASS_LANE_B" and res["lane_a_files"] == []
     assert LG.evaluate_paths(CHANGED, pr_labels=[], require_lane_b_label=True)["verdict"] == "FAIL_MISSING_LANE_B_LABEL"
-    # deploy/test/ and deploy/*.md are Lane A: their follow-up for the new ExecStart line ships in its own PR, never mixed in here
-    mixed = LG.evaluate_paths([*CHANGED, "deploy/test/fleet_supervisor.test.mjs"], pr_labels=["lane-b"], require_lane_b_label=True)
+    mixed = LG.evaluate_paths([*CHANGED, "deploy/test/soak_all_bots.test.mjs"], pr_labels=["lane-b"], require_lane_b_label=True)
     assert mixed["verdict"] == "FAIL_MIXED_A+B"

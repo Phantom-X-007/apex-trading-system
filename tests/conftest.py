@@ -266,3 +266,16 @@ def _hl_core_net_window_reset():
     _hx._net_down_until = _mn._net_down_until = 0.0
     yield
     _hx._net_down_until = _mn._net_down_until = 0.0
+
+
+@pytest.fixture(autouse=True)
+def _restore_decimal_context():
+    """The thread's decimal context is process-wide state: ccxt's decimal_to_precision leaves it at ROUND_HALF_UP with an Underflow
+    trap, so a test that ran ccxt changed how every later test in the same worker rounds (nightly triage, #681). Each test gets back
+    the context it started with, whatever it or a library it called did to it."""
+    import decimal
+    saved = decimal.getcontext().copy()
+    try:
+        yield
+    finally:
+        decimal.setcontext(saved)

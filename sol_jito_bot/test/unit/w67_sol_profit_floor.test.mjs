@@ -55,7 +55,7 @@ function fakeJupiter(edgeBp, quotes) {
       const accounts = [ro(S.SPL_TOKEN_PROGRAM_ID), { pubkey: PAYER, isSigner: true, isWritable: false }, { pubkey: ata(q.inputMint), isSigner: false, isWritable: true },
         { pubkey: ata(q.outputMint), isSigner: false, isWritable: true }, ro(S.JUPITER_V6_PROGRAM_ID), ro(q.outputMint), ro(S.JUPITER_V6_PROGRAM_ID),
         ro(pubkeyFor("w67-jup-event-authority")), ro(S.JUPITER_V6_PROGRAM_ID), { pubkey: POOL, isSigner: false, isWritable: true }];
-      const data = Buffer.concat([S.anchorDiscriminator("route"), Buffer.from([1, 0, 0, 0, 9, 9, 9, 9]), tail]).toString("base64");
+      const data = Buffer.concat([S.anchorDiscriminator("route"), Buffer.from([1, 0, 0, 0, 17, 1, 100, 0, 1]), tail]).toString("base64");
       return { swapInstruction: { programId: S.JUPITER_V6_PROGRAM_ID, accounts, data }, setupInstructions: [], addressLookupTableAddresses: [] };
     },
   };
@@ -186,27 +186,29 @@ test("R-222 guard: unwatched writable accounts, closed accounts and new delegate
 test("R-219 signer: only a decodable exact-in final swap into the payer's WSOL account meets the floor", () => {
   const klend = { lendingMarket: X.KAMINO_MAIN_MARKET, lendingMarketAuthority: pubkeyFor("klend-lma"), reserve: pubkeyFor("klend-wsol-reserve"), reserveLiquidityMint: S.WSOL_MINT,
     reserveLiquiditySupply: pubkeyFor("klend-wsol-supply"), reserveLiquidityFeeReceiver: pubkeyFor("klend-wsol-fee"), userLiquidity: WSOL_ATA };
-  const orca = (minOut, { exactIn = 1, aToB = 0, out = WSOL_ATA } = {}) => {
+  const orca = (minOut, { amount = BORROW, exactIn = 1, aToB = 0, src = LST_ATA, out = WSOL_ATA } = {}) => {
     const args = Buffer.alloc(34);
+    args.writeBigUInt64LE(amount, 0);
     args.writeBigUInt64LE(minOut, 8);
     args[32] = exactIn;
     args[33] = aToB;
-    const k = [S.SPL_TOKEN_PROGRAM_ID, PAYER, POOL, aToB ? LST_ATA : out, pubkeyFor("va"), aToB ? out : LST_ATA, pubkeyFor("vb")];
+    const k = [S.SPL_TOKEN_PROGRAM_ID, PAYER, POOL, aToB ? src : out, pubkeyFor("va"), aToB ? out : src, pubkeyFor("vb")];
     return { programId: S.ORCA_WHIRLPOOL_PROGRAM_ID, keys: k.map((pubkey, i) => ({ pubkey, isSigner: i === 1, isWritable: i >= 2 })), data: Buffer.concat([S.anchorDiscriminator("swap"), args]) };
   };
+  const leg1 = orca(BORROW, { amount: BORROW, aToB: 1, src: WSOL_ATA, out: LST_ATA });
   const arb = (middle) => S.composeFlashArbInstructions({ payer: PAYER, computeUnitLimit: 600_000n, flashProvider: "klend", borrowLamports: BORROW, klend,
     middleInstructions: middle, tip: { account: S.JITO_TIP_ACCOUNTS[0], lamports: 25_000n } });
   const need = BORROW + 25_000n + FEE + MIN_PROFIT;
   const code = (fn) => { try { fn(); return "OK"; } catch (err) { return err.code; } };
   const floor = (middle) => code(() => S.assertFlashArbProfitFloor(arb(middle), { payer: PAYER, requiredOutLamports: need }));
-  assert.equal(floor([orca(need)]), "OK");
-  assert.equal(floor([orca(need, { aToB: 1 })]), "OK");
-  assert.equal(floor([orca(need - 1n)]), "PROFIT_FLOOR_NOT_MET");
-  assert.equal(floor([orca(need, { exactIn: 0 })]), "PROFIT_FLOOR_UNVERIFIABLE");
-  assert.equal(floor([orca(need, { out: S.getAssociatedTokenAddress({ owner: pubkeyFor("w67-thief"), mint: S.WSOL_MINT }) })]), "PROFIT_FLOOR_UNVERIFIABLE");
+  assert.equal(floor([leg1, orca(need)]), "OK");
+  assert.equal(floor([leg1, orca(need, { aToB: 1 })]), "OK");
+  assert.equal(floor([leg1, orca(need - 1n)]), "PROFIT_FLOOR_NOT_MET");
+  assert.equal(floor([leg1, orca(need, { exactIn: 0 })]), "PROFIT_FLOOR_UNVERIFIABLE");
+  assert.equal(floor([leg1, orca(need, { out: S.getAssociatedTokenAddress({ owner: pubkeyFor("w67-thief"), mint: S.WSOL_MINT }) })]), "PROFIT_FLOOR_UNVERIFIABLE");
   const lendingLast = { programId: S.SAVE_PROGRAM_ID, keys: [{ pubkey: POOL, isSigner: false, isWritable: true }], data: Buffer.from([1]) };
-  assert.equal(floor([orca(need), lendingLast]), "PROFIT_FLOOR_UNVERIFIABLE");
-  assert.equal(floor([orca(need), orca(1n)]), "PROFIT_FLOOR_NOT_MET", "only the LAST swap counts");
+  assert.equal(floor([leg1, orca(need), lendingLast]), "PROFIT_FLOOR_UNVERIFIABLE");
+  assert.equal(floor([orca(2n * BORROW, { amount: BORROW, aToB: 1, src: WSOL_ATA, out: LST_ATA }), orca(need), orca(1n)]), "PROFIT_FLOOR_NOT_MET", "only the LAST swap counts");
   // Upstream MarginFi plans cannot express the repaid asset in lamports: refused, never signed.
   const mfi = X.resolveSolExecution({ kind: "LIQ", obligationId: "o1", jito: { optimalTipLamports: 25_000n }, execution: { flashProvider: "marginfi" } },
     { cfg: { minProfitLamports: MIN_PROFIT, flashFeeBps: "0" } });

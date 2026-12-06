@@ -303,13 +303,16 @@ test('Jupiter v6 /swap-instructions path: wrap-SOL setup, byte-exact route guard
   const pool = pubkeyFor('pumpswap-pool');
   let drift = false;
   const routeData = (inAmount, outAmount, slippageBps) => {
-    const buf = Buffer.alloc(8 + 4 + 3 + 19);
+    // One RoutePlanStep in a Swap variant the guard can size (Raydium, tag 7 | percent | in | out): the guard parses
+    // the args from the front and refuses unknown variants or trailing bytes.
+    const buf = Buffer.alloc(8 + 4 + 4 + 19);
     crypto.createHash('sha256').update('global:route').digest().copy(buf, 0, 0, 8);
     buf.writeUInt32LE(1, 8);
-    buf.writeBigUInt64LE(inAmount, 15);
-    buf.writeBigUInt64LE(outAmount, 23);
-    buf.writeUInt16LE(Number(slippageBps), 31);
-    buf[33] = 0;
+    buf.set([7, 100, 0, 1], 12);
+    buf.writeBigUInt64LE(inAmount, 16);
+    buf.writeBigUInt64LE(outAmount, 24);
+    buf.writeUInt16LE(Number(slippageBps), 32);
+    buf[34] = 0;
     return buf.toString('base64');
   };
   const ix = (programId, accounts, data) => ({ programId, accounts, data: Buffer.from(data).toString('base64') });
