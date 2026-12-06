@@ -595,6 +595,28 @@ export function runReviewRegressions(bridge, fail) {
   check("P2-8", bridge.multihop_cycle_eval_and_size, jsCycleBatch,
     regressionBatch([ids("0xAbC", "0xdef", " 0xabc "), ids("0xabc", "0xdef", "0x123"), ids("", "0xdef", "")]),
     (n) => assert.deepEqual(n.value.cycles.map((c) => c.status), ["refused", "sized", "sized"]));
+  // PR #759 review P1-1a: an off-peg Curve NG cycle whose only profitable sizes sit inside the (2^81, 2^82) octave
+  // gap (both seeds lose). The geometric-seed + golden-section search returned no_profit; the 4,096-lot grid nets
+  // 7833354622793763 wei; branch-and-bound must size it at or above that, inside the gap.
+  const offpegCurve = { kind: "curve", i: 0, j: 1, xp: [2_000_000n * E18, 8_000_000n * E18], amp: 100_000n,
+    fee1e10: 100_000_000n, offpegFeeMultiplier: 100_000_000_000n };
+  const tightV2 = { kind: "v2", reserveIn: 10n ** 36n, reserveOut: 1_009_798_040_374_237_068_391_070_668_660_172_820n, feePpm: 0n };
+  check("#759 P1-1a octave gap", bridge.multihop_cycle_eval_and_size, jsCycleBatch,
+    regressionBatch([{ hops: [offpegCurve, tightV2], maxBorrow: 20_000_000n * E18, weiNumerator: 1n, weiDenominator: 3000n }],
+      { lenders: [{ kind: "BALANCER", capacity: 20_000_000n * E18 }], gasUnits: 350_000n, baseFeePerGasWei: 10n ** 9n, prefilter: false }),
+    (n) => {
+      const s = n.value.cycles[0].sized;
+      assert.equal(n.value.cycles[0].status, "sized");
+      assert.ok(BigInt(s.netProfitWei) >= 7_833_354_622_793_763n, `net ${s.netProfitWei}`);
+      assert.ok(BigInt(s.borrowAmount) > 1n << 81n && BigInt(s.borrowAmount) < 1n << 82n, `borrow ${s.borrowAmount}`);
+    });
+  // P1-4's pool at maxBorrow 10M: the optimum is interior; the 4,096-lot grid nets 11556672307226702384873 wei.
+  check("#759 P1-4 interior", bridge.multihop_cycle_eval_and_size, jsCycleBatch,
+    regressionBatch([{ hops: [offpegCurve,
+      { kind: "v2", reserveIn: 10n ** 36n, reserveOut: 1_012_023_739_409_917_026_480_598_805_101_370_874n, feePpm: 0n }],
+    maxBorrow: 10_000_000n * E18, weiNumerator: 1n, weiDenominator: 1n }],
+    { lenders: [{ kind: "BALANCER", capacity: 10n ** 30n }], gasUnits: 1n, baseFeePerGasWei: 1n }),
+    (n) => assert.ok(BigInt(n.value.best.netProfitWei) >= 11_556_672_307_226_702_384_873n, `net ${n.value.best.netProfitWei}`));
   return out;
 }
 

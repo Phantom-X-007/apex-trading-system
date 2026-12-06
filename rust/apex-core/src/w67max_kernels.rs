@@ -16,7 +16,7 @@
 //! are accepted only as small non-negative integers that serde reads as `u64`; floats are refused).
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 
 use serde_json::{json, Map, Value};
 
@@ -43,8 +43,10 @@ pub const W67_GOLDEN_NUM: u128 = 618_033_988_749;
 pub const W67_GOLDEN_DEN: u128 = 1_000_000_000_000;
 pub const W67_DEFAULT_GRID_POINTS: u32 = 12;
 pub const W67_DEFAULT_MAX_STEPS: u32 = 28;
-/// Flash sizer (`sizeFlashloan`) constants: golden-section stops at <= `W67_SCAN_WIDTH` lattice points, then scans them.
+/// Flash sizer (`sizeFlashloan`) constants: golden-section stops at <= `W67_SCAN_WIDTH` lattice points, then scans them;
+/// the branch-and-bound runs at most `W67_SEARCH_BUDGET` gap splits (one quote each) per lender.
 pub const W67_SCAN_WIDTH: u128 = 8;
+pub const W67_SEARCH_BUDGET: u32 = 2_048;
 pub const W67_BPS: u128 = 10_000;
 pub const W67_PPM: u128 = 1_000_000;
 /// Batch limits.
@@ -1802,55 +1804,262 @@ fn to_wei(profit: i128, num: u128, den: u128) -> Option<i128> {
     }
 }
 
-/// Exact `a * ma < b * mb` for signed `i128` profits (the JS BigInt `vals[k] * 20n < vals[best] * 19n`).
-fn scaled_lt(a: i128, ma: u128, b: i128, mb: u128) -> bool {
-    let mag = |v: i128, m: u128| W::from_u128(v.unsigned_abs()).mul(&W::from_u128(m)).unwrap_or(W::ZERO);
-    let (na, nb) = (a < 0 && ma != 0, b < 0 && mb != 0);
-    let (pa, pb) = (mag(a, ma), mag(b, mb));
-    match (na, nb) {
-        (true, false) => true,
-        (false, true) => false,
-        (false, false) => pa < pb,
-        (true, true) => pa > pb,
+/// A signed bound `quote(r) - repayment(l)` in (-2^128, 2^128): sign and magnitude (zero is never negative).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Bound {
+    neg: bool,
+    mag: u128,
+}
+
+impl Bound {
+    fn diff(a: u128, b: u128) -> Self {
+        if a >= b {
+            Bound { neg: false, mag: a - b }
+        } else {
+            Bound { neg: true, mag: b - a }
+        }
+    }
+    fn of(v: i128) -> Self {
+        Bound { neg: v < 0, mag: v.unsigned_abs() }
     }
 }
 
-/// `sizeFlashloan`'s `refine(a, b)`: golden-section on lattice indices `[a, b]` until at most `W67_SCAN_WIDTH`
-/// points remain, then every remaining index is probed exactly. `None` (no quote) sorts below every profit.
-fn golden_refine(mut a: u128, mut b: u128, probe: &mut impl FnMut(u128) -> R<Option<i128>>) -> R<()> {
-    if b - a > W67_SCAN_WIDTH {
-        let mut c = b - golden_step(b - a);
-        let mut e = a + golden_step(b - a);
-        let mut fc = probe(c)?;
-        let mut fe = probe(e)?;
-        while b - a > W67_SCAN_WIDTH {
-            if fc >= fe {
-                b = e;
-                e = c;
-                fe = fc;
-                c = b - golden_step(b - a);
-                if c <= a || c >= e {
-                    c = (a + e) >> 1;
+impl Ord for Bound {
+    fn cmp(&self, o: &Self) -> Ordering {
+        match (self.neg, o.neg) {
+            (false, false) => self.mag.cmp(&o.mag),
+            (true, true) => o.mag.cmp(&self.mag),
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+        }
+    }
+}
+
+impl PartialOrd for Bound {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+/// A lattice gap `[l, r]` with `quote(amount_at(r)) <= q`. Max-heap order: bound desc, then `l` asc; gaps are disjoint,
+/// so `l` is unique and the pop sequence matches the JS `makeGapQueue` exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Gap {
+    bound: Bound,
+    l: u128,
+    r: u128,
+    q: u128,
+}
+
+impl Ord for Gap {
+    fn cmp(&self, o: &Self) -> Ordering {
+        self.bound.cmp(&o.bound).then(o.l.cmp(&self.l)).then(self.r.cmp(&o.r)).then(self.q.cmp(&o.q))
+    }
+}
+
+impl PartialOrd for Gap {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+/// Memoized quote shared by every lender of one cycle (the JS `receive`); `size_cycle` quotes the hop chain.
+struct QuoteCache<F: FnMut(u128) -> Option<u128>> {
+    quote: F,
+    cache: HashMap<u128, Option<u128>>,
+}
+
+impl<F: FnMut(u128) -> Option<u128>> QuoteCache<F> {
+    fn new(quote: F) -> Self {
+        QuoteCache { quote, cache: HashMap::new() }
+    }
+    fn receive(&mut self, amount: u128) -> Option<u128> {
+        if let Some(v) = self.cache.get(&amount) {
+            return *v;
+        }
+        let v = (self.quote)(amount);
+        self.cache.insert(amount, v);
+        v
+    }
+}
+
+/// One lender's `sizeFlashloan` search state: the lattice, the incumbent and every probed index.
+struct LatticeSearch<'q, F: FnMut(u128) -> Option<u128>> {
+    quotes: &'q mut QuoteCache<F>,
+    step: u128,
+    cap: u128,
+    fee_bps: u128,
+    aave: bool,
+    best_index: u128,
+    best_amount: u128,
+    /// Raw repayment-token profit; `None` is the JS `NO_QUOTE` (below every real profit, as `Option`'s order is).
+    best_profit: Option<i128>,
+    probed: Vec<u128>,
+    /// Smallest raw profit that nets > 0 wei after gas; `None` when it exceeds u128 (nothing can win).
+    min_win: Option<u128>,
+}
+
+impl<F: FnMut(u128) -> Option<u128>> LatticeSearch<'_, F> {
+    fn amount_at(&self, i: u128) -> u128 {
+        i.checked_mul(self.step).map_or(self.cap, |v| v.min(self.cap))
+    }
+
+    fn repayment(&self, amount: u128) -> R<u128> {
+        let ovf = || "overflow: sizer value exceeds i128".to_string();
+        let fee = repay_fee(amount, self.fee_bps, self.aave).ok_or_else(ovf)?;
+        amount.checked_add(fee).ok_or_else(ovf)
+    }
+
+    fn probe(&mut self, i: u128) -> R<Option<i128>> {
+        let ovf = || "overflow: sizer value exceeds i128".to_string();
+        let amount = self.amount_at(i);
+        let out = self.quotes.receive(amount);
+        self.probed.push(i);
+        let Some(out) = out else { return Ok(None) };
+        let rep = self.repayment(amount)?;
+        let profit = if out >= rep {
+            i128::try_from(out - rep).map_err(|_| ovf())?
+        } else {
+            -i128::try_from(rep - out).map_err(|_| ovf())?
+        };
+        if self.best_profit.map_or(true, |bp| profit > bp || (profit == bp && amount < self.best_amount)) {
+            self.best_index = i;
+            self.best_amount = amount;
+            self.best_profit = Some(profit);
+        }
+        Ok(Some(profit))
+    }
+
+    /// `sizeFlashloan`'s `refine(a, b)`: golden-section on lattice indices `[a, b]` until at most `W67_SCAN_WIDTH`
+    /// points remain, then every remaining index is probed exactly. `None` (no quote) sorts below every profit.
+    fn refine(&mut self, mut a: u128, mut b: u128) -> R<()> {
+        if b - a > W67_SCAN_WIDTH {
+            let mut c = b - golden_step(b - a);
+            let mut e = a + golden_step(b - a);
+            let mut fc = self.probe(c)?;
+            let mut fe = self.probe(e)?;
+            while b - a > W67_SCAN_WIDTH {
+                if fc >= fe {
+                    b = e;
+                    e = c;
+                    fe = fc;
+                    c = b - golden_step(b - a);
+                    if c <= a || c >= e {
+                        c = (a + e) >> 1;
+                    }
+                    fc = self.probe(c)?;
+                } else {
+                    a = c;
+                    c = e;
+                    fc = fe;
+                    e = a + golden_step(b - a);
+                    if e <= c || e >= b {
+                        e = (c + b) >> 1;
+                    }
+                    fe = self.probe(e)?;
                 }
-                fc = probe(c)?;
-            } else {
-                a = c;
-                c = e;
-                fc = fe;
-                e = a + golden_step(b - a);
-                if e <= c || e >= b {
-                    e = (c + b) >> 1;
-                }
-                fe = probe(e)?;
+            }
+        }
+        let mut i = a;
+        while i <= b {
+            self.probe(i)?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Golden-section between the best point's nearest probed neighbours (the JS `refineAroundBest`).
+    fn refine_around_best(&mut self) -> R<()> {
+        let best = self.best_index;
+        let (mut lo, mut hi) = (best, best);
+        for &i in &self.probed {
+            if i < best && (lo == best || i > lo) {
+                lo = i;
+            }
+            if i > best && (hi == best || i < hi) {
+                hi = i;
+            }
+        }
+        self.refine(lo, hi)
+    }
+
+    /// The JS `open(l, bound)`: the gap may still hold the winner (or a tie at a smaller amount).
+    fn open(&self, l: u128, bound: Bound) -> bool {
+        let Some(min_win) = self.min_win else { return false };
+        if bound.neg || bound.mag < min_win {
+            return false;
+        }
+        match self.best_profit {
+            None => true,
+            Some(bp) => {
+                let best = Bound::of(bp);
+                bound > best || (bound == best && self.amount_at(l) < self.best_amount)
             }
         }
     }
-    let mut i = a;
-    while i <= b {
-        probe(i)?;
-        i += 1;
+
+    fn push_gap(&self, queue: &mut BinaryHeap<Gap>, l: u128, r: u128, q: u128) -> R<()> {
+        if l > r {
+            return Ok(());
+        }
+        let bound = Bound::diff(q, self.repayment(self.amount_at(l))?);
+        if self.open(l, bound) {
+            queue.push(Gap { bound, l, r, q });
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// Geometric seeds 1, 2, 4, ..., last, a golden-section refine around the best seed, then best-first
+    /// branch-and-bound over the gaps between the seeds (the JS `sizeFlashloan` search, step for step).
+    fn run(&mut self, last: u128) -> R<()> {
+        let mut seeds: Vec<u128> = Vec::new();
+        let mut i = 1u128;
+        while i < last {
+            seeds.push(i);
+            i <<= 1;
+        }
+        seeds.push(last);
+        let mut seed_out: Vec<Option<u128>> = Vec::with_capacity(seeds.len());
+        for &sd in &seeds {
+            self.probe(sd)?;
+            seed_out.push(self.quotes.receive(self.amount_at(sd)));
+        }
+        self.refine_around_best()?;
+        let polished_index = self.best_index;
+        let mut queue: BinaryHeap<Gap> = BinaryHeap::new();
+        let n = seeds.len();
+        let mut right_quote = seed_out[n - 1].ok_or("internal: the capacity endpoint lost its quote")?;
+        for k in (1..n).rev() {
+            if let Some(o) = seed_out[k] {
+                right_quote = o;
+            }
+            self.push_gap(&mut queue, seeds[k - 1] + 1, seeds[k] - 1, right_quote)?;
+        }
+        let mut splits = 0u32;
+        while let Some(&gap) = queue.peek() {
+            // Ordered by (bound desc, l asc): once the head cannot win, nothing left can.
+            if !self.open(gap.l, gap.bound) {
+                queue.clear();
+                break;
+            }
+            if splits == W67_SEARCH_BUDGET {
+                break;
+            }
+            splits += 1;
+            queue.pop();
+            let mid = gap.l + (gap.r - gap.l) / 2;
+            self.probe(mid)?;
+            let mid_out = self.quotes.receive(self.amount_at(mid));
+            if mid > gap.l {
+                self.push_gap(&mut queue, gap.l, mid - 1, mid_out.unwrap_or(gap.q))?;
+            }
+            self.push_gap(&mut queue, mid + 1, gap.r, gap.q)?;
+        }
+        if !queue.is_empty() && self.best_index != polished_index {
+            self.refine_around_best()?;
+        }
+        Ok(())
+    }
 }
 
 fn utf16_cmp(a: &str, b: &str) -> Ordering {
@@ -1888,15 +2097,14 @@ pub fn size_cycle(cycle: &Cycle, lenders: &[Lender], gas: &GasCfg) -> R<Option<S
     let mut sources: Vec<&Lender> = lenders.iter().collect();
     sources.sort_by(|a, b| a.fee_bps.cmp(&b.fee_bps).then(a.kind.cmp(&b.kind)).then(utf16_cmp(&a.provider, &b.provider)));
 
-    let mut cache: HashMap<u128, Option<u128>> = HashMap::new();
-    let mut receive = |amount: u128| -> Option<u128> {
-        if let Some(v) = cache.get(&amount) {
-            return *v;
-        }
-        let v = chain_quote(&cycle.hops, amount);
-        cache.insert(amount, v);
-        v
-    };
+    let mut quotes = QuoteCache::new(|amount| chain_quote(&cycle.hops, amount));
+    // Smallest raw profit whose rounded wei value clears gas: ceil((gas + 1) * den / num), in 384-bit.
+    let min_win = W::from_u128(gas_cost)
+        .add_u64(1)
+        .and_then(|g| g.mul(&W::from_u128(den)))
+        .and_then(|g| g.add(&W::from_u128(num - 1)))
+        .and_then(|g| g.div(&W::from_u128(num)))
+        .and_then(|g| g.to_u128());
     let mut winner: Option<Sized> = None;
     for src in sources {
         let aave = LENDER_KINDS[src.kind].0 == "AAVE";
@@ -1904,11 +2112,11 @@ pub fn size_cycle(cycle: &Cycle, lenders: &[Lender], gas: &GasCfg) -> R<Option<S
         if cap == 0 {
             continue;
         }
-        if receive(cap).is_none() {
+        if quotes.receive(cap).is_none() {
             let (mut lo, mut hi) = (0u128, cap);
             while lo + 1 < hi {
                 let mid = lo + (hi - lo) / 2;
-                if receive(mid).is_none() {
+                if quotes.receive(mid).is_none() {
                     hi = mid;
                 } else {
                     lo = mid;
@@ -1922,58 +2130,25 @@ pub fn size_cycle(cycle: &Cycle, lenders: &[Lender], gas: &GasCfg) -> R<Option<S
         // lot = lotSize, else one raw token unit (the lattice is then every integer amount up to `cap`).
         let step = cycle.lot_size.unwrap_or(1);
         let last = ceil_div(cap, step).ok_or_else(ovf)?;
-        let amount_at = |i: u128| -> u128 { i.checked_mul(step).map_or(cap, |v| v.min(cap)) };
+        let mut search = LatticeSearch {
+            quotes: &mut quotes,
+            step,
+            cap,
+            fee_bps: src.fee_bps,
+            aave,
+            best_index: 0,
+            best_amount: 0,
+            best_profit: None,
+            probed: Vec::new(),
+            min_win,
+        };
+        // Gas is one constant per source and `to_wei` is monotone, so raw profit orders lattice points as net wei does.
+        search.run(last)?;
+        let (best_amount, best_profit) = (search.best_amount, search.best_profit);
         let repayment = |amount: u128| -> R<u128> {
             let fee = repay_fee(amount, src.fee_bps, aave).ok_or_else(ovf)?;
             amount.checked_add(fee).ok_or_else(ovf)
         };
-        // Raw repayment-token profit; `None` is the JS `NO_QUOTE` (below every real profit, as `Option`'s order is).
-        // Gas is one constant per source and `to_wei` is monotone, so raw profit orders lattice points as net wei does.
-        let mut best: (u128, Option<i128>) = (0, None);
-        let mut probe = |i: u128| -> R<Option<i128>> {
-            let amount = amount_at(i);
-            let Some(out) = receive(amount) else { return Ok(None) };
-            let rep = repayment(amount)?;
-            let profit = if out >= rep {
-                i128::try_from(out - rep).map_err(|_| ovf())?
-            } else {
-                -i128::try_from(rep - out).map_err(|_| ovf())?
-            };
-            if best.1.map_or(true, |bp| profit > bp || (profit == bp && amount < best.0)) {
-                best = (amount, Some(profit));
-            }
-            Ok(Some(profit))
-        };
-        // Geometric seeds 1, 2, 4, ... plus the capacity endpoint bracket the peak at any capacity.
-        let mut seeds: Vec<u128> = Vec::new();
-        let mut i = 1u128;
-        while i < last {
-            seeds.push(i);
-            i <<= 1;
-        }
-        seeds.push(last);
-        let mut vals: Vec<Option<i128>> = Vec::with_capacity(seeds.len());
-        for &sd in &seeds {
-            vals.push(probe(sd)?);
-        }
-        let n = seeds.len();
-        let mut peaks: Vec<usize> = (0..n)
-            .filter(|&k| vals[k].is_some() && (k == 0 || vals[k] >= vals[k - 1]) && (k + 1 == n || vals[k] >= vals[k + 1]))
-            .collect();
-        peaks.sort_by(|&x, &y| vals[y].cmp(&vals[x]).then(x.cmp(&y)));
-        // Refine the best local peak, and a runner-up within 5% (non-concave multi-tick curves).
-        for (rank, &k) in peaks.iter().take(2).enumerate() {
-            if rank > 0 && k != peaks[0] {
-                let (vk, v0) = (vals[k].unwrap_or(0), vals[peaks[0]].unwrap_or(0));
-                if scaled_lt(vk, 20, v0, 19) {
-                    continue;
-                }
-            }
-            let a = seeds[if k > 0 { k - 1 } else { 0 }];
-            let b = seeds[if k + 1 < n { k + 1 } else { k }];
-            golden_refine(a, b, &mut probe)?;
-        }
-        let (best_amount, best_profit) = best;
         // A non-positive raw profit can never net positive (num, den, gas >= 1), so skip this
         // lender before to_wei: a huge loss must not overflow and refuse the whole cycle.
         let Some(p) = best_profit.filter(|&p| p > 0) else { continue; };
@@ -1981,7 +2156,7 @@ pub fn size_cycle(cycle: &Cycle, lenders: &[Lender], gas: &GasCfg) -> R<Option<S
         let best_net = best_gross.checked_sub(gas_i).ok_or_else(ovf)?;
         if best_amount > 0 && best_net > 0 && winner.as_ref().map_or(true, |w| best_net > w.net_profit_wei) {
             let bid = bid_cap.min(mul_div_floor(best_net as u128, gas.bid_share_bps, W67_BPS).ok_or_else(ovf)?);
-            let expected_out = receive(best_amount).ok_or("internal: winning borrow lost its quote")?;
+            let expected_out = quotes.receive(best_amount).ok_or("internal: winning borrow lost its quote")?;
             winner = Some(Sized {
                 lender_index: src.index,
                 lender_kind: LENDER_KINDS[src.kind].0,
@@ -2184,7 +2359,7 @@ pub fn multihop_cycle_eval_and_size_json(input: &str) -> R<String> {
 
 /// Every rule and constant a JS caller must share before dispatching to this build.
 pub fn contract() -> String {
-    let fields: [(&str, u128); 21] = [
+    let fields: [(&str, u128); 22] = [
         ("W67_A_PRECISION", W67_A_PRECISION as u128),
         ("W67_FEE_DENOMINATOR", W67_FEE_DENOMINATOR as u128),
         ("W67_MAX_ITERATIONS", W67_MAX_ITERATIONS as u128),
@@ -2200,6 +2375,7 @@ pub fn contract() -> String {
         ("W67_DEFAULT_GRID_POINTS", W67_DEFAULT_GRID_POINTS as u128),
         ("W67_DEFAULT_MAX_STEPS", W67_DEFAULT_MAX_STEPS as u128),
         ("W67_SCAN_WIDTH", W67_SCAN_WIDTH),
+        ("W67_SEARCH_BUDGET", W67_SEARCH_BUDGET as u128),
         ("W67_MIN_HOPS", W67_MIN_HOPS as u128),
         ("W67_MAX_HOPS", W67_MAX_HOPS as u128),
         ("W67_MAX_CYCLES", W67_MAX_CYCLES as u128),
@@ -2858,16 +3034,90 @@ mod tests {
         assert_eq!(get(s, "borrowAmount"), (238_000 * E6).to_string());
     }
 
+    /// One 0 bp lender's lattice search (one-unit lattice, weiNumerator = weiDenominator = 1) on a raw quote:
+    /// `(borrow, raw profit, distinct quotes)`, the JS `sizeFlashloan` search on the same quote.
+    fn lattice_best(cap: u128, gas: u128, quote: impl FnMut(u128) -> Option<u128>) -> (u128, Option<i128>, usize) {
+        let mut q = QuoteCache::new(quote);
+        let mut s = LatticeSearch {
+            quotes: &mut q, step: 1, cap, fee_bps: 0, aave: false, best_index: 0, best_amount: 0, best_profit: None,
+            probed: Vec::new(), min_win: Some(gas + 1),
+        };
+        s.run(cap).unwrap();
+        let (a, p) = (s.best_amount, s.best_profit);
+        (a, p, q.cache.len())
+    }
+
     #[test]
-    fn scaled_lt_is_exact_across_signs_and_i128_extremes() {
-        assert!(scaled_lt(94, 20, 100, 19)); // 1880 < 1900
-        assert!(!scaled_lt(95, 20, 100, 19)); // 1900 == 1900
-        assert!(scaled_lt(-1, 20, 0, 19));
-        assert!(!scaled_lt(0, 20, -1, 19));
-        assert!(scaled_lt(-100, 20, -100, 19)); // -2000 < -1900
-        assert!(!scaled_lt(i128::MAX, 20, i128::MAX, 19));
-        assert!(scaled_lt(i128::MIN, 20, i128::MIN, 19));
-        assert!(scaled_lt(i128::MAX - 1, 19, i128::MAX, 19));
+    fn sizer_review_759_non_concave_monotone_quotes_are_exact() {
+        // dust zero-profit plateau on [1, 1024], peak at 1536 (the geometric-seed head returned null)
+        let dust = |x: u128| Some(if x <= 1024 { x } else if x <= 1536 { 1024 + 2 * (x - 1024) } else { 2048 });
+        let (a, p, _) = lattice_best(100_000, 10, dust);
+        assert_eq!((a, p), (1536, Some(512)));
+        // flat profit plateau on [2048, 3000] before the 3500 peak (head kept 2048)
+        let flat = |x: u128| {
+            let p = if x <= 2048 { x * 100 / 2048 } else if x <= 3000 { 100 } else if x <= 3500 { 100 + (x - 3000) * 550 / 500 }
+                else if x <= 4096 { 650 - (x - 3500) * 590 / 596 } else if x <= 8192 { 60 - (x - 4096) * 60 / 4096 } else { 0 };
+            Some(x + p)
+        };
+        let (a, p, _) = lattice_best(100_000, 10, flat);
+        assert_eq!((a, p), (3500, Some(650)));
+        // every seed loses; the only profit sits inside (1024, 2048) (head returned null)
+        let neg = |x: u128| {
+            let base = x - (x + 99) / 100;
+            Some(if x <= 1100 || x >= 1900 { base } else { base + (x - 1100).min(1900 - x) / 10 })
+        };
+        let (a, p, _) = lattice_best(100_000, 10, neg);
+        assert_eq!((a, p), (1500, Some(25)));
+    }
+
+    #[test]
+    fn sizer_branch_and_bound_matches_a_dense_scan_on_small_lattices() {
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        for trial in 0..300 {
+            let cap = 2 + r.range(0, 1_500);
+            let mut breaks = vec![0u128];
+            while *breaks.last().unwrap() < cap + 1 {
+                breaks.push(breaks.last().unwrap() + 1 + r.range(0, cap / 3 + 1));
+            }
+            let slopes: Vec<u128> = breaks.iter().map(|_| r.range(0, 13)).collect();
+            let mut outs = vec![0u128];
+            let mut seg = 0;
+            for x in 1..=cap {
+                while breaks[seg + 1] <= x {
+                    seg += 1;
+                }
+                outs.push(outs.last().unwrap() + slopes[seg]);
+            }
+            let quote = |x: u128| Some(outs[x as usize] / 4);
+            let gas = 1 + r.range(0, 20);
+            let mut dense: (u128, i128) = (0, i128::MIN);
+            for x in 1..=cap {
+                let p = (outs[x as usize] / 4) as i128 - x as i128;
+                if p > dense.1 {
+                    dense = (x, p);
+                }
+            }
+            let (a, p, _) = lattice_best(cap, gas, quote);
+            if dense.1 > gas as i128 {
+                assert_eq!((a, p), (dense.0, Some(dense.1)), "trial {trial}");
+            } else {
+                assert!(p.unwrap() <= gas as i128, "trial {trial}");
+            }
+        }
+    }
+
+    #[test]
+    fn sizer_quote_count_stays_within_the_documented_bound() {
+        // 129 seeds + 2 refines of <= 192 + W67_SEARCH_BUDGET splits (the capacity probes are size_cycle's).
+        let bound = 129 + 2 * 192 + W67_SEARCH_BUDGET as usize;
+        let cap = (1u128 << 120) - 1;
+        let plus_one = |x: u128| Some(x + 1);
+        let stairs = |x: u128| Some(x + if x % 1_000 == 0 { 5 } else { 0 });
+        let smooth = |x: u128| Some(x + (x / 1_000).min(1u128 << 100) - (x / (1u128 << 60)).pow(2).min(x / 1_000));
+        for (name, n) in [("plus_one", lattice_best(cap, 1, plus_one).2), ("stairs", lattice_best(cap, 1, stairs).2),
+                          ("smooth", lattice_best(cap, 1, smooth).2)] {
+            assert!(n <= bound, "{name}: {n} quotes > {bound}");
+        }
     }
 
     #[test]
