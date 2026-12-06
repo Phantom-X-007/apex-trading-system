@@ -247,3 +247,98 @@ test("a foreign transaction at `next` with no own hash outstanding is refused (u
     session.close();
   }
 }));
+
+// ---------------------------------------------------------------------------------------------------------------
+// Review of PR #746 (P1): a breaker tripped DURING a pass (no HALT file) must stop that pass before anything is signed.
+// Breakers such as the L2 revert cooldown trip without writing HALT; executeOne used to check the breaker only once,
+// at the top, so a late-revert charge in the nonce heal or in the inline reconcile did not stop the same pass.
+// ---------------------------------------------------------------------------------------------------------------
+
+/** A breaker whose revert charge trips it WITHOUT raising any HALT file. */
+function silentBreaker() {
+  const b = {
+    log: [],
+    tripped: false,
+    check: () => (b.tripped ? { ok: false, reason: "BREAKER: L2_CONSECUTIVE_REVERTS" } : { ok: true, reason: null }),
+    recordRevert: (x) => {
+      b.log.push(["revert", x.outcome, x.gasCostWei]);
+      b.tripped = true;
+    },
+    recordSuccess: (x) => b.log.push(["success", x.gasCostWei]),
+  };
+  return b;
+}
+
+test("a late revert charged in the nonce heal trips the breaker (no HALT file) -> that pass stops before signing", () => withDir(async (dir) => {
+  const mock = newChain();
+  const breaker = silentBreaker();
+  const { counter, signer } = countingSigner(mock);
+  const session = await open(dir, mock, { breaker, signer });
+  try {
+    const first = await session.executeOne(plan(mock, "first"));
+    assert.equal(first.outcome, "BROADCAST", JSON.stringify(first));
+    mock.state.headNumber += 10n;
+    assert.equal((await session.reconcile(1)).state, "EXPIRED_UNMINED");
+    mock.mine(first.txHash, 0); // lands late, reverted
+    const before = sends(mock);
+    const r = await session.executeOne(plan(mock, "second"));
+    assert.equal(r.outcome, "BREAKER", JSON.stringify(r));
+    assert.match(r.reason, /L2_CONSECUTIVE_REVERTS/);
+    assert.equal(fs.existsSync(path.join(dir, "HALT")), false, "no HALT file was involved");
+    assert.equal(counter.n, 1, "zero new signatures");
+    assert.equal(sends(mock), before, "zero new broadcasts");
+    assert.equal(breaker.log.length, 1, "the late revert is charged exactly once");
+    // the heal itself is kept: the mark accounts for nonce 1 and names no hash
+    assert.deepEqual(markOf(dir, mock), { schema: MARK_SCHEMA, next: 1, lastHash: null });
+    // the breaker stays tripped: later passes are refused at the top
+    assert.equal((await session.executeOne(plan(mock, "third"))).outcome, "BREAKER");
+    assert.equal(counter.n, 1);
+    // once the breaker clears, the next send proceeds at nonce 1 and nothing is charged again
+    breaker.tripped = false;
+    const ok = await session.executeOne(plan(mock, "fourth"));
+    assert.equal(ok.outcome, "BROADCAST", JSON.stringify(ok));
+    assert.equal(ok.nonce, 1);
+    assert.equal(breaker.log.length, 1);
+  } finally {
+    session.close();
+  }
+}));
+
+test("a revert settled by the inline reconcile trips the breaker (no HALT file) -> that pass stops before signing", () => withDir(async (dir) => {
+  const mock = newChain();
+  const breaker = silentBreaker();
+  const { counter, signer } = countingSigner(mock);
+  const session = await open(dir, mock, { breaker, signer });
+  try {
+    const first = await session.executeOne(plan(mock, "first"));
+    assert.equal(first.outcome, "BROADCAST", JSON.stringify(first));
+    mock.mine(first.txHash, 0); // mined reverted while still journalled: executeOne's own reconcile settles it
+    const before = sends(mock);
+    const r = await session.executeOne(plan(mock, "second"));
+    assert.equal(r.outcome, "BREAKER", JSON.stringify(r));
+    assert.equal(counter.n, 1, "zero new signatures");
+    assert.equal(sends(mock), before, "zero new broadcasts");
+    assert.equal(breaker.log.filter((e) => e[0] === "revert").length, 1, "charged exactly once");
+    assert.equal(session.journal(1).record(), null, "the reverted record was settled");
+  } finally {
+    session.close();
+  }
+}));
+
+test("a success settled by the inline reconcile does not trip anything -> the pass proceeds (no over-refusal)", () => withDir(async (dir) => {
+  const mock = newChain();
+  const breaker = silentBreaker();
+  const { counter, signer } = countingSigner(mock);
+  const session = await open(dir, mock, { breaker, signer });
+  try {
+    const first = await session.executeOne(plan(mock, "first"));
+    mock.mine(first.txHash, 1);
+    const r = await session.executeOne(plan(mock, "second"));
+    assert.equal(r.outcome, "BROADCAST", JSON.stringify(r));
+    assert.equal(r.nonce, 1);
+    assert.equal(counter.n, 2);
+    assert.equal(breaker.log.filter((e) => e[0] === "revert").length, 0);
+  } finally {
+    session.close();
+  }
+}));
