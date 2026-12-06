@@ -59,11 +59,13 @@ import {
   makeFluidSwapQuote, makeSplitExitQuote, makeUniV4MultiTickQuote, sizeFlashloan,
   V4_MIN_SQRT_PRICE_X96, v4TickPriceLimit,
 } from "./flashloan_optimal_sizer.mjs";
-import { bindV3Route, NATIVE } from "../keepers_evm/executor_v3_encoder.mjs";
+import { bindV3Route, NATIVE, usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
 import {
   LiveSignerError, defaultHaltFiles, keccak256Hex, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
-import { buildUniv4FluidLivePlans, loadUniv4FluidRoutes, univ4FluidLiveSpec } from "./univ4_fluid_live_plans.mjs";
+import {
+  assertRouteHooksAllowed, buildUniv4FluidLivePlans, loadUniv4FluidRoutes, parseHookAllowlist, univ4FluidLiveSpec,
+} from "./univ4_fluid_live_plans.mjs";
 import { scanOevAuctions } from "./oev_bid_engine.mjs";
 import {
   HARD_MAX_HOOK_SLIPPAGE_BP,
@@ -292,8 +294,16 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
           : null;
       const okHop = hydrationError === null && spotPriceWad > 0n;
       if (okHop) freshHops++;
+      // A dynamic pool charges the fee its hook last wrote (slot0.lpFee), not the number in the feed. Price and gate
+      // with the higher of the two: a hook override can raise the fee above slot0, the feed can never lower it.
+      let liveFee = {};
+      if (st.slot0.isDynamicFeeHook === true && !missingDynFee) {
+        const declared = hop.beforeSwapFeePpm !== undefined ? BigInt(hop.beforeSwapFeePpm) : BigInt(hop.beforeSwapFeeBps) * 100n;
+        if (st.slot0.lpFee > (declared & 0x3fffffn)) liveFee = { beforeSwapFeePpm: st.slot0.lpFee, beforeSwapFeeBps: undefined };
+      }
       return {
         ...hop,
+        ...liveFee,
         spotPriceWad,
         poolLiquidityInWad: st.liquidity > 0n ? st.liquidity : (hop.poolLiquidityInWad ?? 0n),
         poolKeyFee: st.slot0.poolKeyFee,
@@ -1399,6 +1409,7 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
         ? String(env.UNIV4_STATE_VIEW_ADDRESS).trim().toLowerCase()
         : null,
     rustNapiPath: env.UNIV4_FLUID_RUST_NAPI_PATH ? path.resolve(String(env.UNIV4_FLUID_RUST_NAPI_PATH).trim()) : null,
+    hookAllowlist: parseHookAllowlist(env.UNIV4_FLUID_HOOK_ALLOWLIST),
     univ4Config: {
       minNetProfitUsdMicros: parseDecimalToBigInt(env.UNIV4_MIN_PROFIT_USD || "1.50", 6),
       maxTelemetryAgeMs: BigInt(Number(env.UNIV4_MAX_TELEMETRY_AGE_MS || 15_000)),
@@ -1455,23 +1466,24 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
  * candidate carries a real simulation record (`cand.simulation` with `simReverted`, `gasUsed`, `blockNumber` and
  * out amounts); `oev` only when the candidate carries every OEV number. Never fabricates defaults.
  */
-export function buildHookOevGateInputs(cand, { evalNowMs, headBlockNum = null } = {}) {
+export function buildHookOevGateInputs(cand, { evalNowMs, headBlockNum = null, hookAllowlist = null } = {}) {
   const hops = Array.isArray(cand?.hops) ? cand.hops : [];
   let hasHook = false;
   let hookAddress = ZERO_ADDRESS;
   let dynamicHookFeeBp = 0n;
+  let everyHookAllowed = true;
   for (const hop of hops) {
-    let flags = hop?.hookFlags;
-    if (!flags) {
-      try {
-        flags = decodeUniV4HookAddressFlags(hop?.hookAddress ?? hop?.hooks ?? null);
-      } catch {
-        flags = { hasHook: true, hookAddress: "invalid" };
-      }
+    // always decoded from the hop's hook address: a `hookFlags` object in the feed is the candidate describing itself
+    let flags;
+    try {
+      flags = decodeUniV4HookAddressFlags(hop?.hookAddress ?? hop?.hooks ?? null);
+    } catch {
+      flags = { hasHook: true, hookAddress: "invalid" };
     }
     if (flags.hasHook) {
       hasHook = true;
       hookAddress = flags.hookAddress ?? hookAddress;
+      if (!hookAllowlist?.has(flags.hookAddress)) everyHookAllowed = false;
     }
     const dynBp =
       hop?.beforeSwapFeeBps !== undefined
@@ -1484,7 +1496,9 @@ export function buildHookOevGateInputs(cand, { evalNowMs, headBlockNum = null } 
   const hook = {
     hasHook,
     hookAddress,
-    hookVerified: cand?.hookVerified === true,
+    // With an allow-list (the runner always passes one) only the owner's list verifies a hook; the feed's own
+    // `hookVerified` flag is the candidate vouching for itself and is ignored.
+    hookVerified: hookAllowlist ? hasHook && everyHookAllowed : cand?.hookVerified === true,
     dynamicHookFeeBp,
     feeOnTransferBp: typeof cand?.feeOnTransferBp === "bigint" ? cand.feeOnTransferBp : 0n,
   };
@@ -1748,16 +1762,24 @@ async function rankDiscoveredFlashPlans({ rpc, config, env, live, now }) {
   ranked.sort(compareSized);
   const top = [];
   const plans = [];
-  for (const row of ranked) {
-    if (top.length === topK) break;
-    const { candidate, amounts, ...sized } = row;
-    try {
-      const plan = live?.bindDiscoveryPlan?.({ scan, config, candidate, amounts, sized });
-      if (!await scan.verifyFluidLegs(candidate, sized.borrowAmount, amounts)) throw new Error("PINNED_QUOTE_MISMATCH");
-      if (plan) plans.push(plan);
-      top.push(sized);
-    } catch {
-      failures.push(row.opportunityId);
+  for (let next = 0; next < ranked.length && top.length < topK;) {
+    const wave = ranked.slice(next, next + topK - top.length);
+    next += wave.length;
+    const settled = await Promise.all(wave.map(async ({ candidate, amounts, ...sized }) => {
+      try {
+        const plan = live?.bindDiscoveryPlan?.({ scan, config, candidate, amounts, sized });
+        if (!await scan.verifyFluidLegs(candidate, sized.borrowAmount, amounts)) throw new Error("PINNED_QUOTE_MISMATCH");
+        return { plan, sized };
+      } catch {
+        return { failed: sized.opportunityId };
+      }
+    }));
+    for (const { failed, plan, sized } of settled) {
+      if (failed !== undefined) failures.push(failed);
+      else {
+        if (plan) plans.push(plan);
+        top.push(sized);
+      }
     }
   }
   if (top.length) await scan.verifyHead();
@@ -1770,6 +1792,17 @@ async function rankDiscoveredFlashPlans({ rpc, config, env, live, now }) {
 // -----------------------------------------------------------------------------
 // Single Scan Execution + Status / Event Persistence
 // -----------------------------------------------------------------------------
+
+// One failover client per runner config and URL list, kept across cycles: a client rebuilt every cycle forgets which
+// endpoint is down and pays the dead primary's retries and timeouts again on every scan.
+const RPC_CLIENTS = new WeakMap();
+function sharedFailoverRpc(cfg, urls, now) {
+  let byUrls = RPC_CLIENTS.get(cfg);
+  if (!byUrls) RPC_CLIENTS.set(cfg, (byUrls = new Map()));
+  const key = urls.join(",");
+  if (!byUrls.has(key)) byUrls.set(key, makeFailoverReadOnlyRpc(urls, { now }));
+  return byUrls.get(key);
+}
 
 export async function runScanOnce({
   env = process.env,
@@ -1803,7 +1836,19 @@ export async function runScanOnce({
 
   let rpcHead = wsHead && typeof wsHead.number === "bigint" ? wsHead : null;
   let rpcError = null;
-  const activeRpc = cfg.useSample ? null : rpc || (cfg.rpcUrls.length ? makeFailoverReadOnlyRpc(cfg.rpcUrls, { now }) : null);
+  const activeRpc = cfg.useSample ? null : rpc || (cfg.rpcUrls.length ? sharedFailoverRpc(cfg, cfg.rpcUrls, now) : null);
+
+  // Discovery reads its own pinned head, so it runs alongside the head fetch and the feed hydration below.
+  const discoveryEnabled = Boolean(cfg.discovery && !cfg.useSample);
+  const discoveryTask = breakerStatus.ok && discoveryEnabled ? (async () => {
+    try {
+      const discoveryRpc = rpc || (cfg.discoveryRpcUrls.length ? sharedFailoverRpc(cfg, cfg.discoveryRpcUrls, now) : null);
+      if (!discoveryRpc) throw new Error("DISCOVERY_RPC_MISSING");
+      return await rankDiscoveredFlashPlans({ rpc: discoveryRpc, config: cfg.discovery, env, live, now });
+    } catch (err) {
+      return { plans: [], status: { enabled: true, top: [], error: errText(err, 180) } };
+    }
+  })() : null;
 
   if (activeRpc && breakerStatus.ok && !rpcHead) {
     try {
@@ -1833,21 +1878,10 @@ export async function runScanOnce({
     failedPools: 0,
     stateViewAddress: cfg.stateViewAddress ?? null,
   };
-  let discovery = { enabled: Boolean(cfg.discovery && !cfg.useSample), top: [] };
+  let discovery = { enabled: discoveryEnabled, top: [] };
   let discoveryPlans = [];
 
   if (breakerStatus.ok) {
-    if (discovery.enabled) {
-      try {
-        const discoveryRpc = rpc || (cfg.discoveryRpcUrls.length ? makeFailoverReadOnlyRpc(cfg.discoveryRpcUrls, { now }) : null);
-        if (!discoveryRpc) throw new Error("DISCOVERY_RPC_MISSING");
-        const scan = await rankDiscoveredFlashPlans({ rpc: discoveryRpc, config: cfg.discovery, env, live, now });
-        discovery = scan.status;
-        discoveryPlans = scan.plans;
-      } catch (err) {
-        discovery.error = errText(err, 180);
-      }
-    }
     const feed = inputs || (cfg.useSample ? buildSampleOpportunities(scanAtMs) : {
       univ4Opportunities: cfg.univ4Opportunities,
       fluidDexSpreads: cfg.fluidDexSpreads,
@@ -1903,6 +1937,8 @@ export async function runScanOnce({
     }
 
     const rawUniv4Summary = scanUniV4Opportunities(scannableUniv4Inputs, cfg.univ4Config, scanAtMs);
+    // results[i] was computed from scannableUniv4Inputs[i]; the result drops the hops, the hook gate needs them
+    const univ4InputOf = new Map(rawUniv4Summary.results.map((res, i) => [res, scannableUniv4Inputs[i]]));
     univ4Summary = {
       ...rawUniv4Summary,
       scannedCount: rawUniv4Summary.scannedCount + hydrationFailedOpps.length,
@@ -1936,7 +1972,10 @@ export async function runScanOnce({
       // Wave 58: the hook / OEV / revm gate only receives facts about THIS candidate (its decoded hook flags, its
       // dynamic hook fee, its own OEV numbers and a real simulation if one was run). No hardcoded `hasHook: false`,
       // no fabricated sim outputs or default OEV edges; missing evidence fails the gate closed.
-      const gateInputs = buildHookOevGateInputs(cand, { evalNowMs, headBlockNum });
+      const gateInputs = buildHookOevGateInputs(
+        univ4InputOf.has(cand) ? { ...cand, hops: univ4InputOf.get(cand).hops } : cand,
+        { evalNowMs, headBlockNum, hookAllowlist: cfg.hookAllowlist ?? new Set() },
+      );
       const gateRes = evaluateUniv4FluidWithHookOevGate({ ...gateInputs, env: { UNIV4_FLUID_LIVE_ARMED: "0" } });
       nextgenHookOevEvaluations.push({
         opportunityId: cand?.opportunityId || cand?.auctionId || null,
@@ -1957,6 +1996,8 @@ export async function runScanOnce({
         }),
       );
     }
+
+    if (discoveryTask) ({ plans: discoveryPlans, status: discovery } = await discoveryTask);
 
     // Armed only: route-carrying UniV4 / Fluid candidates go to the live session (V3 executor, atomic minProfit).
     if (live) {
@@ -2587,10 +2628,11 @@ function discoverySourceMatches(route, chainId, source) {
 // Owner route steps may bind the current borrow, a leg's amount, and its pinned V4 price limit.
 // A raw Fluid liquidation step uses the existing V3 amountIn patch against liquidate's first argument.
 export function bindDiscoveredFlashPlan({
-  route, executor, chain, nativeUsdMicro, rollingBudgetWei, scan, config, candidate, amounts, sized,
+  route, executor, chain, nativeUsdMicro, rollingBudgetWei, scan, config, candidate, amounts, sized, hookAllowlist = new Set(),
 }) {
   const { source, borrowAmount, grossProfitWei, priorityFeePerGasWei } = sized;
   if (!discoverySourceMatches(route, scan.chainId, source)) throw new Error("DISCOVERY_SOURCE_ROUTE_MISMATCH");
+  assertRouteHooksAllowed(route, hookAllowlist);
   const l1Fee = toStrictBigInt(config.l1DataFeeWei ?? 0n, "l1DataFeeWei", { min: 0n });
   const gasUnits = toStrictBigInt(config.gasUnits, "gasUnits", { min: 21_000n, max: chain.maxGasLimit });
   const costCap = rollingBudgetWei < chain.maxTxCostWei ? rollingBudgetWei : chain.maxTxCostWei;
@@ -2716,6 +2758,12 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
   const nativeUsdByChain = new Map([...armedConfig.chains.keys()].map((cid) => [cid, nativeUsdMicroForChain(env, "UNIV4_FLUID", cid, null)]));
   const nativeUsdFor = (cid) => (nativeUsdByChain.has(cid) ? nativeUsdByChain.get(cid) : nativeUsdMicro);
   let projectedRevert = null;
+  let staticL1Fee = new Map(); // chainId -> largest L1 data fee among this cycle's static-route plans
+  const hookAllowlist = cfg.hookAllowlist ?? parseHookAllowlist(env.UNIV4_FLUID_HOOK_ALLOWLIST);
+  // The bot's own USD floors, not the route's minProfit, bound what the signer may send: the lowest configured floor
+  // becomes the session's minimum net profit after gas and bid, judged on the probed on-chain profit.
+  const usdFloorMicros = [cfg.univ4Config, cfg.fluidArbConfig, cfg.fluidLiqConfig]
+    .map((c) => c.minNetProfitUsdMicros).reduce((a, b) => (a < b ? a : b));
   function remainingRevertWei(chainId, state = breaker.check()) {
     const price = nativeUsdFor(chainId);
     const remaining = state.maxRollingGasUsdMicros - state.rollingGasUsdMicros;
@@ -2751,7 +2799,13 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
       return projectedRevert?.chainId === id ? projectedRevert.feeCapWei : chain.maxFeeWei;
     },
     get maxTxCostWei() {
-      return projectedRevert?.chainId === id ? projectedRevert.reservedCostWei - projectedRevert.l1Fee : chain.maxTxCostWei;
+      const own = chain.maxTxCostWei - (staticL1Fee.get(id) ?? 0n);
+      const reserved = projectedRevert?.chainId === id ? projectedRevert.reservedCostWei - projectedRevert.l1Fee : own;
+      return reserved < own ? reserved : own;
+    },
+    get minNetProfitWei() {
+      const floorWei = usdMicroToWei(usdFloorMicros, nativeUsdFor(id)) ?? 0n;
+      return floorWei > chain.minNetProfitWei ? floorWei : chain.minNetProfitWei;
     },
   }]));
   const session = await openEvmLiveSession({
@@ -2805,12 +2859,14 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
       if (!nativePrice || postBidNetWei <= 0n || postBidNetWei * nativePrice / WAD < floor) {
         throw new Error("DISCOVERY_PROFIT_BELOW_FLOOR");
       }
-      return bindDiscoveredFlashPlan({ ...args, route: routes.get(args.candidate.opportunityId),
+      return bindDiscoveredFlashPlan({ ...args, hookAllowlist, route: routes.get(args.candidate.opportunityId),
         chain: armedConfig.chains.get(chainId), executor: executorByChain.get(chainId),
         nativeUsdMicro: nativePrice, rollingBudgetWei: remainingRevertWei(chainId) });
     },
     async execute({ candidates, feedById, gateById, discoveryPlans = [] }) {
-      const built = buildUniv4FluidLivePlans({ candidates, feedById, routes, executorByChain, gateById, nativeUsdMicro: nativeUsdFor });
+      const built = buildUniv4FluidLivePlans({ candidates, feedById, routes, executorByChain, gateById, nativeUsdMicro: nativeUsdFor, hookAllowlist });
+      staticL1Fee = new Map();
+      for (const p of built.plans) if (p.l1Fee > (staticL1Fee.get(p.chainId) ?? 0n)) staticL1Fee.set(p.chainId, p.l1Fee);
       // All discovery plans share one chain and the same worst-case gas reservation per cycle.
       const affordable = discoveryPlans.filter((p) => p.reservedCostWei <= remainingRevertWei(p.chainId));
       projectedRevert = affordable[0] ?? null;
@@ -2820,6 +2876,7 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
           .map(({ id }) => ({ id, reason: "DISCOVERY_ROLLING_REVERT_BUDGET" }))] };
       } finally {
         projectedRevert = null;
+        staticL1Fee = new Map();
       }
     },
     statusFields: () => session.statusFields(),

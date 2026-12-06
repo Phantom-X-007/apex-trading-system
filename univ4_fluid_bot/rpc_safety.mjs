@@ -762,14 +762,17 @@ function attachReadOnlyHelpers(client) {
       chunkSize = 200,
       multicallAddress = MULTICALL3_ADDRESS,
       allowFallbackBatch = true,
+      concurrency = 4,
     } = {},
   ) {
     if (!Array.isArray(calls)) throw new TypeError("multicall3 expects an array of calls");
     if (calls.length === 0) return [];
     const size = Math.max(1, Math.floor(Number(chunkSize) || 200));
+    const width = Math.max(1, Math.floor(Number(concurrency) || 1));
     const out = new Array(calls.length);
 
-    for (let offset = 0; offset < calls.length; offset += size) {
+    // Chunks are independent reads at one block tag: up to `concurrency` of them share a round trip.
+    const runChunk = async (offset) => {
       const slice = calls.slice(offset, offset + size);
       try {
         const callData = encodeAggregate3(slice);
@@ -795,7 +798,10 @@ function attachReadOnlyHelpers(client) {
             : { success: false, returnData: typeof item?.error?.data === "string" ? item.error.data : "0x" };
         }
       }
-    }
+    };
+    const offsets = [];
+    for (let offset = 0; offset < calls.length; offset += size) offsets.push(offset);
+    for (let i = 0; i < offsets.length; i += width) await Promise.all(offsets.slice(i, i + width).map(runChunk));
     return out;
   }
 

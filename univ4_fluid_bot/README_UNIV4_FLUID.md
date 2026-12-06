@@ -64,6 +64,11 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
 - **What it sends:** executable UniV4 / Fluid candidates whose hook-safety gate passed and that carry an owner-verified
   route (`execution` block or `UNIV4_FLUID_EXECUTION_ROUTES_JSON`) through `executeUniV4Unlock` / `executeFlashSteps` /
   `executeBatchSteps`. RedStone Atom OEV bids stay with the mev_bot/v3 solver.
+- **Hooks:** a swap through a V4 hook is sent only when the hook is in `UNIV4_FLUID_HOOK_ALLOWLIST`. The gate reads the
+  opportunity's own hops, and the route's `v4Swap` / raw swap steps are checked again when the plan is built. The feed's
+  `hookVerified` flag is ignored. Dynamic-fee pools are priced and gated with the live `slot0.lpFee`.
+- **Costs and floors:** a route off chain 1 must declare `l1DataFeeWei`; it comes off the probed profit and counts against
+  the per-transaction cost cap. The lowest configured USD floor is the minimum net profit after gas and bid.
 - **Before signing:** the halt files (`state/paper/GLOBAL_HALT`, `state/paper/mev_bot/HALT`, this bot's `HALT`; any stat error
   other than ENOENT counts as halted), the bot's circuit breaker, `eth_call` + `eth_estimateGas` of the exact calldata,
   the V3 profit probe (`minProfit = type(uint256).max` -> `InsufficientProfit(actual)`, then `minProfit` just under it),
@@ -72,5 +77,10 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   transaction hash and written with fsync BEFORE the broadcast, and private submission with `X-Flashbots-Signature`.
   On start and every tick the journal is reconciled by receipt, nonce and lookup. A transaction is never blindly resent.
 - **One signer per key:** `state/paper/.signer_lock_<chainId>_<address>.lock`, the same lock mev_bot/v3 uses.
+- **What to copy to a server:** this folder does not run alone. It imports `keepers_evm/evm_live_signer.mjs`,
+  `keepers_evm/executor_v3_encoder.mjs`, `keepers_evm/soak_metrics.mjs` and `deploy/multichain_route_cache_engine.mjs` by
+  relative path (`rust/apex-napi/` is optional). Keep the repository layout, then check with
+  `node univ4_fluid_bot/univ4_fluid_runner.mjs --once --sample` (no network, no key).
+- **Latency check:** `node univ4_fluid_bot/test/bench/latency_bench.mjs 25` times a discovery cycle against a mock RPC.
 - **Supervisor telemetry:** `keeper_status.json` carries `gas_balance_base_units` (exact wei) and `gasObservedAtMs` only while
   the operator balance reading is under 30 s old. A missing or stale reading omits both, so the fleet supervisor fails closed.

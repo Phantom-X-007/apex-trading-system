@@ -10,7 +10,7 @@ import path from "node:path";
 
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { armedEnv, createMockEvm, tempDir, relayAuthAddress, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { armedEnv as harnessArmedEnv, createMockEvm, tempDir, relayAuthAddress, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import { buildUniv4FluidLivePlans, univ4FluidLiveSpec } from "../../univ4_fluid_live_plans.mjs";
 import { buildSampleOpportunities, loadRunnerConfig, main, openUniv4FluidLive, runScanOnce } from "../../univ4_fluid_runner.mjs";
 import { createSafetyBreaker } from "../../rpc_safety.mjs";
@@ -21,6 +21,8 @@ const EXECUTOR = A(0xe6e6);
 const PM = A(0x4444);
 const USDC = A(0x10);
 const WETH = A(0x20);
+// univ4Route() swaps through the hook A(0x80): the owner allow-lists it (an unlisted hook never reaches the signer)
+const armedEnv = (prefix, opts) => ({ ...harnessArmedEnv(prefix, opts), UNIV4_FLUID_HOOK_ALLOWLIST: A(0x80) });
 
 const univ4Route = () => ({
   chainId: 1, path: "UNIV4_UNLOCK", poolManager: PM, profitToken: USDC, profitTokenDecimals: 6, profitTokenPriceUsd: "1", minProfit: "1000000",
@@ -98,6 +100,7 @@ describe("univ4 / fluid live plans", () => {
         { opportunityId: "u2" }, { opportunityId: "nope" }, { auctionId: "oev-1" }, { opportunityId: "bad" },
       ],
       feedById, gateById, routes: new Map(), executorByChain: new Map([[1, EXECUTOR]]), nativeUsdMicro: 3_000_000_000n,
+      hookAllowlist: new Set([A(0x80)]),
     });
     assert.deepEqual(plans.map((p) => [p.id, p.data.slice(0, 10)]), [["univ4_fluid:u1", E.V3_SELECTORS.executeUniV4Unlock], ["univ4_fluid:f1", E.V3_SELECTORS.executeFlashSteps]]);
     assert.deepEqual(skipped.map((s) => s.reason.split(":")[0]), ["HOOK_SAFETY_FAILED", "NO_EXECUTION_ROUTE", "ROUTE_INVALID"]);
