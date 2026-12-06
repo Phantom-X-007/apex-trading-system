@@ -508,7 +508,8 @@ describe("P2-3: static PSM_DEX_ARB config maps decimals0 / decimals1 by stableIs
 // ---------------------------------------------------------------------------------------------------------------
 describe("a failed fee / capacity read refuses the pool instead of defaulting", () => {
   /** Multicall3 mock: `fail` holds "<target>:<selector>" keys whose call reverts. */
-  const rpcWith = (fail = new Set()) => ({
+  const rpcWith = (fail = new Set(), chainId = 1) => ({
+    chainId, // chain-pinned, as makeFailoverRpc: a pool is hydrated only from an RPC on its own chain
     async call(method, params) {
       if (method === "eth_getBlockByNumber") return { number: "0x1", timestamp: `0x${BigInt(NOW / 1000).toString(16)}`, baseFeePerGas: "0x3b9aca00" };
       if (method === "eth_maxPriorityFeePerGas") return "0x5f5e100";
@@ -587,7 +588,7 @@ describe("a failed fee / capacity read refuses the pool instead of defaulting", 
       }];
       const { live, breaker } = await openLive({ dir, env, mock, cfg });
       try {
-        const doc = await runCycle({ cfg, now: () => NOW, cycle: 1, breaker, rpcByChain: new Map([[chainName, rpcWith()]]), live });
+        const doc = await runCycle({ cfg, now: () => NOW, cycle: 1, breaker, rpcByChain: new Map([[chainName, rpcWith(new Set(), chainId)]]), live });
         return { doc, sent: mock.state.relayLog.length + mock.state.sequencerLog.length };
       } finally {
         live.close();

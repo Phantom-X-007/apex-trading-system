@@ -29,6 +29,13 @@ Zero-npm-dependency **Node 22 ESM** multi-chain stablecoin arbitrage and depeg-e
 | **X Layer** | `196` | `USDC`, `USDT` | UniV3 Flash-Swap |
 | **Base** | `8453` | `USDC`, `USDbC`, `crvUSD` | Morpho Blue |
 | **Plasma** | `9745` | `USDT0`, `USDe` | UniV4 Singleton |
+| **Arbitrum** | `42161` | `USDC`, `USDT0`, `crvUSD` | Morpho Blue |
+
+These seven are the chains `main()` scans (one RPC list per chain, below). Armed, the shared signer prices five of them:
+Ethereum, HyperEVM and Avalanche (no L1 data fee), Base (OP-Stack `GasPriceOracle`) and Arbitrum (the parent-chain fee
+is bought as L2 gas). X Layer and Plasma are scanned but their plans are skipped before the signer
+(`L2_L1_DATA_FEE_UNACCOUNTED`). An `onChain` pool whose `chainId` is not its `chainName`'s chain, or whose RPC answers
+another chain, is refused (`POOL_CHAIN_MISMATCH`).
 
 ---
 
@@ -78,7 +85,7 @@ A JSON array of opportunity specs. With `"onChain": true` every pool, PSM and fe
 ]
 ```
 
-- `chainName`: `ethereum`, `hyperevm`, `avalanche`, `xlayer`, `base` or `plasma`. Optional per spec: `minFlashUsdMicro`, `maxFlashUsdMicro`, `flashLoanFeeBps`, `gasUnits`, `l1DataFeeUsdMicro` (scan estimate only).
+- `chainName`: `ethereum`, `hyperevm`, `avalanche`, `xlayer`, `base`, `plasma` or `arbitrum` (RPCs: `STABLE_DEPEG_<ETH|HYPEREVM|AVAX|XLAYER|BASE|PLASMA|ARBITRUM>_RPC_URLS`). Optional per spec: `minFlashUsdMicro`, `maxFlashUsdMicro`, `flashLoanFeeBps`, `gasUnits`, `l1DataFeeUsdMicro` (scan estimate only).
 - `curve.decimals` / `dex.decimals` are required for a pool without `stored_rates()` (pre-NG): decimals are never assumed, an unreadable rate with no configured decimals fails the read (`RPC_POOL_READ_FAILED`). CLMM `decimals0` / `decimals1` are read once from the chain when omitted.
 - CLMM token order: for `PSM_DEX_ARB` set `dex.stableIsToken0: false` when the protocol stable is the pool's `token1` (USDS or crvUSD against USDC on Ethereum; `token0` is the lower address). For `CURVE_CLMM_ARB`, `tokenA` must be the CLMM pool's `token0` and `curve.idxA` its Curve index: there is no flag for the other order yet.
 - `psm.psmType: "gho_gsm"` needs explicit `tinBps` / `toutBps`. A LitePSM mint cap is not read on chain: `mintCapRemainingUsdMicro` defaults to `0`, which keeps the mint direction off.
@@ -154,7 +161,7 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
     The set holds only addresses read from a published source (Wormhole token list, Terra asset list, Axelar asset
     config, Ampleforth contracts README, CoinGecko token list; cited per entry in the code): UST / USTC / aUST bridged
     to Ethereum, BNB Chain, Polygon, Fantom, Moonbeam and Avalanche, AMPL / WAMPL, Neutrino USDN, Basis Cash and TITAN.
-    It is a blocklist and so never complete: Base, HyperEVM, X Layer and Plasma have no entries at all.
+    It is a blocklist and so never complete: Base, Arbitrum, HyperEVM, X Layer and Plasma have no entries at all.
   - *Symbols.* Tickers are normalised (Unicode NFKC, zero-width / format characters removed) and a ticker that is not
     plain ASCII afterwards is refused. A forbidden base name (`UST`, `USTC`, `IRON`, `TITAN`, `USN`, `USDN`, `AMPL`,
     `ESD`, `BAC`) is refused bare, as a separator-delimited part (`UST.e`, `axl_UST`) or inside any run of wrapper /
@@ -185,10 +192,10 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   A value of `0` is `BAD_CONFIG`, and an armed chain with no native USD price refuses the armed start (exit 2): the floor
   never falls back to the signer's 1 wei default. A higher `STABLE_DEPEG_MIN_NET_PROFIT_WEI_<chainId>` still wins. On an
   L2 rollup the shared signer charges the L1 data fee once, at signing (`l1FeeModelOf`: the OP-Stack `GasPriceOracle` on
-  Optimism, Unichain, World Chain and Base; on Arbitrum it is bought as gas), takes it out of the judged profit and counts
-  it inside `STABLE_DEPEG_MAX_TX_COST_ETH_<chainId>`. The bot never deducts it again; a flashloan sizing source's L1 fee
-  is a sizing estimate only. A chain the signer has no fee model for (X Layer, Plasma, ...) is skipped before the signer
-  with `L2_L1_DATA_FEE_UNACCOUNTED`. A plan whose chain id is not a positive safe integer is skipped (`CHAIN_ID_INVALID`),
+  Base; on Arbitrum it is bought as gas, inside `eth_estimateGas`), takes it out of the judged profit and counts it inside
+  `STABLE_DEPEG_MAX_TX_COST_ETH_<chainId>`. The bot never deducts it again; a flashloan sizing source's L1 fee is a
+  sizing estimate only. A chain the signer has no fee model for (X Layer, Plasma) is skipped before the signer with
+  `L2_L1_DATA_FEE_UNACCOUNTED`. A plan whose chain id is not a positive safe integer is skipped (`CHAIN_ID_INVALID`),
   never treated as an L1.
 - **Still open (W69 review):** (1) done: the L1 data fee is charged once, by the signer. (2) done: the signer prices
   the calldata it signs. (3) `computeD` division order (the live simulation refuses an overstated plan). (4) Forbidden

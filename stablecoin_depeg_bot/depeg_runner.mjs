@@ -357,6 +357,7 @@ export function buildConfig(env = process.env, args = {}) {
     xlayer: splitList(env.STABLE_DEPEG_XLAYER_RPC_URLS || ""),
     base: splitList(env.STABLE_DEPEG_BASE_RPC_URLS || ""),
     plasma: splitList(env.STABLE_DEPEG_PLASMA_RPC_URLS || ""),
+    arbitrum: splitList(env.STABLE_DEPEG_ARBITRUM_RPC_URLS || ""),
   };
 
   const poolsFile = env.STABLE_DEPEG_POOLS_FILE ? path.resolve(env.STABLE_DEPEG_POOLS_FILE) : null;
@@ -392,6 +393,7 @@ export function buildConfig(env = process.env, args = {}) {
     xlayer: splitList(env.STABLE_DEPEG_XLAYER_WS_URLS || ""),
     base: splitList(env.STABLE_DEPEG_BASE_WS_URLS || ""),
     plasma: splitList(env.STABLE_DEPEG_PLASMA_WS_URLS || ""),
+    arbitrum: splitList(env.STABLE_DEPEG_ARBITRUM_WS_URLS || ""),
   };
   for (const list of Object.values(chainWsUrls)) {
     for (const u of list) validateWsUrl(u);
@@ -1546,8 +1548,8 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
     if (typeof c.minNetProfitWei !== "bigint" || usdFloorWei > c.minNetProfitWei) c.minNetProfitWei = usdFloorWei;
   }
   // W69 review round 2: the token allowlist is mandatory to arm. The forbidden-address set has no entries at all for
-  // Base, HyperEVM, X Layer or Plasma, and a blocklist is never complete on any chain, so an armed chain without its
-  // own non-empty allowlist entry refuses the start (before any key is read) instead of trading on symbols alone.
+  // Base, Arbitrum, HyperEVM, X Layer or Plasma, and a blocklist is never complete on any chain, so an armed chain
+  // without its own non-empty allowlist entry refuses the start (before any key is read) instead of trading on symbols.
   for (const c of armedConfig.chains.values()) {
     if (!hasDepegTokenAllowlistFor(tokenAllowlist, c.chainId)) {
       throw new SafetyError("BAD_CONFIG", `chain ${c.chainId}: STABLE_DEPEG_TOKEN_ALLOWLIST_JSON has no token allowlist for this chain; it is required to arm`);

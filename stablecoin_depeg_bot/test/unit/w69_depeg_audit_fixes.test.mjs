@@ -227,6 +227,7 @@ function mockRpc({ storedRates = [10n ** 30n, 10n ** 30n], balances = [95_000_00
   };
   return {
     log,
+    chainId: 1, // a chain-pinned client (as makeFailoverRpc): the scanner's POOL_CHAIN_MISMATCH check adds no read
     async call(method, params) {
       const entry = { method, startedWith: inFlight };
       log.push(entry);
@@ -317,6 +318,7 @@ describe("W69: a PSM stable that is the CLMM pool's token1 is priced, not report
   // USDS (18 dec) at 0.9962 USDC (6 dec). Raw pool price is token1 per token0, in raw units.
   const sqrtFor = (num, den) => isqrt((num << 192n) / den);
   const psmRpc = ({ sqrtPriceX96 }) => ({
+    chainId: 1,
     async call(method, params) {
       if (method === "eth_getBlockByNumber") return { number: "0x1", timestamp: `0x${BigInt(NOW / 1000).toString(16)}`, baseFeePerGas: "0x3b9aca00" };
       if (method === "eth_maxPriorityFeePerGas") return "0x5f5e100";
