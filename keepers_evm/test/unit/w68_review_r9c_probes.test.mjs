@@ -265,12 +265,14 @@ test("r9c 1D/1E: a +30 s fork during a routine missed slot (3 s polling grid) ne
   }
 });
 
-test("r9c 2A/2B: an honest backup penalised by one transient 503 is still asked when the active head jumps ahead; the honest head is chosen", async () => {
+test("r9c 2A/2B: an honest backup penalised by one transient 503 is still asked when the active head jumps ahead; the fork never wins and never poisons the floor", async () => {
   for (const coldStartFork of [20, null]) {
     const r = await probePenalisedHonestSkipped({ coldStartFork });
     assert.equal(r.glitchReqs, 2, `cold ${coldStartFork}: backup asked`);
-    assert.equal(r.glitchStale, null);
-    assert.ok(r.glitchBlock < 22_000_000);
+    // review r9f: after a cold-start fork pushed the anchor ahead, the glitch cycle may be refused (the wall clock alone
+    // no longer demotes the freshest head) instead of served by the backup - either way the fork is not admitted
+    assert.ok((r.glitchStale === null && r.glitchBlock < 22_000_000) || r.glitchStale === "FUTURE_BLOCK_TIMESTAMP", JSON.stringify(r));
+    assert.ok(r.floorAfterGlitch < 22_000_000, `cold ${coldStartFork}: floor ${r.floorAfterGlitch}`);
     assert.equal(r.refusedNext40HonestCycles, "0/40");
   }
 });

@@ -1724,7 +1724,9 @@ export function makeFailoverEvmRpc(
     const wallFutureVouched = (v) =>
       Number.isFinite(wallS) &&
       tsOf(v) - wallS > FUTURE_SKEW_S &&
-      verified.some((w) => w.idx !== v.idx && (dateVouches(w) || (hostOf[w.idx] !== hostOf[v.idx] && !dateFuture(w) && wallAgrees(w) && anchorCurrent(w))));
+      // review r9f: the host-witness branch also needs the ANCHOR to put v ahead - the slow wall clock alone must not
+      // demote the freshest head in favour of a backup the anchor only vouches for within its own lag
+      verified.some((w) => w.idx !== v.idx && (dateVouches(w) || (hostOf[w.idx] !== hostOf[v.idx] && !dateFuture(w) && wallAgrees(w) && anchorCurrent(w) && (leadOf(v) ?? -Infinity) > FUTURE_SKEW_S)));
     const futureDated = (v) => dateFuture(v) || anchorFutureOf(v) || wallFutureVouched(v);
     const dated = verified.filter((v) => !futureDated(v));
     const eligible = dated.length ? dated : verified;
