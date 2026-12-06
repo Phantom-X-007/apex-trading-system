@@ -129,7 +129,7 @@ describe("univ4 / fluid live plans", () => {
 describe("runScanOnce / main armed end to end", () => {
   it("executable UniV4 candidate -> profit probe -> signed private bundle via the V3 executor; status carries gas telemetry", async () => {
     const dir = tempDir();
-    const mock = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor({ actual: 60_000_000n }) });
+    const mock = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor({ actual: 60_000_000n }), now: () => NOW }); // W68 round 8: the head is stamped on main()'s fixed clock
     try {
       const keyFile = writeKeyFile(dir);
       const env = { ...armedEnv("UNIV4_FLUID", { keyFile, executor: EXECUTOR }), UNIV4_FLUID_NATIVE_USD: "3000", UNIV4_FLUID_STATE_DIR: dir };

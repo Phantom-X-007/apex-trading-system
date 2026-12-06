@@ -17,7 +17,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 
 import * as SG from "../../../keepers_evm/evm_live_signer.mjs";
-import { GWEI, armedEnv, createMockEvm, tempDir, word as w64, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { GWEI, armedEnv, createMockEvm as createMockEvmAt, tempDir, word as w64, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import * as LP from "../../hidden_edges_live_plans.mjs";
 import * as R from "../../hidden_edges_runner.mjs";
 import * as S from "../../rpc_and_safety.mjs";
@@ -27,6 +27,8 @@ import * as EUL from "../../euler_evc_scanner.mjs";
 const WAD = 10n ** 18n;
 const E6 = 10n ** 6n;
 const NOW = 1_795_737_600_000;
+// W68 round 8 (R7-2b): the mock chain stamps its head from this file's fixed clock, not the wall clock
+const createMockEvm = (o = {}) => createMockEvmAt({ now: () => NOW, ...o });
 const HEAD = 21_000_000n;
 const WINDOW = 7_200n;
 const addr = (i) => `0x${BigInt(i).toString(16).padStart(40, "0")}`;

@@ -477,7 +477,7 @@ test("opFeeSizeArg: the oracle's FastLZ bound for the padded size covers the wor
 const PARENT_COMMIT_READS = ["eth_getBlockByNumber", "eth_call", "eth_estimateGas", "eth_getTransactionCount", "eth_getTransactionCount"];
 
 test("L1 unchanged: an Ethereum plan signs the parent commit's exact bytes with the parent commit's exact reads", () => withDir(async (dir) => {
-  const mock = createMockEvm({ onCall: () => ({ result: `0x${word(1n)}` }) });
+  const mock = createMockEvm({ onCall: () => ({ result: `0x${word(1n)}` }), now: () => 1_800_000_000_000 }); // W68 round 8: head on the session clock
   const { session } = await open(dir, mock, { now: () => 1_800_000_000_000 });
   try {
     mock.state.readLog.length = 0;
@@ -497,7 +497,7 @@ test("L1 unchanged: an Ethereum plan signs the parent commit's exact bytes with 
 }));
 
 test("IN_GAS (Arbitrum One): the data fee is inside eth_estimateGas, so the plan signs the parent commit's bytes with no extra read", () => withDir(async (dir) => {
-  const mock = rollup({ chainId: 42161 });
+  const mock = rollup({ chainId: 42161, now: () => 1_800_000_000_000 }); // W68 round 8: head on the session clock
   const { session } = await open(dir, mock, { relays: true, now: () => 1_800_000_000_000 });
   try {
     mock.state.readLog.length = 0;

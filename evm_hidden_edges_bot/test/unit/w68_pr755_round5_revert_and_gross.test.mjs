@@ -26,6 +26,8 @@ import * as R from "../../hidden_edges_runner.mjs";
 import * as S from "../../rpc_and_safety.mjs";
 
 const NOW = 1_795_737_600_000;
+// W68 round 8 (R7-2b): the mock chain stamps its head from this file's fixed clock, not the wall clock
+const createMockEvmNow = (o = {}) => LH.createMockEvm({ now: () => NOW, ...o });
 const GWEI = 1_000_000_000n;
 const WAD = 10n ** 18n;
 const addr = (i) => `0x${BigInt(i).toString(16).padStart(40, "0")}`;
@@ -45,7 +47,7 @@ const toOf = (body) => String(body.params?.[0]?.to ?? "").toLowerCase();
 /** Open an armed hidden-edges Euler session over `fetchFor(mock)`; run `fn(live, mock)`; always close and clean up. */
 async function withEulerSession({ mockOpts = {}, extraEnv = {}, envOverrides = {}, fetchFor = (mock) => mock.fetchImpl }, fn) {
   const dir = LH.tempDir();
-  const mock = LH.createMockEvm({
+  const mock = createMockEvmNow({
     chainId: 1, executor: EXECUTOR, baseFeeWei: GWEI, estimateGas: 250_000n,
     onCall: ({ to }) => {
       if (to === USDC) return { result: `0x${LH.word(0n)}` };

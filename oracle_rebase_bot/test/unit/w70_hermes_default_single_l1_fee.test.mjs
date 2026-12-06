@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { SEQUENCER_URL, armedEnv, createMockEvm, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import { PYTH_MAINNET_FEED_IDS, oracleLagConfigFromEnv, sampleOracleLagInputs } from "../../oracle_lag_watcher.mjs";
 import { oracleRebaseLiveSpec } from "../../oracle_rebase_live_plans.mjs";
 import * as R from "../../oracle_rebase_runner.mjs";
@@ -27,6 +27,8 @@ const A = (n) => `0x${n.toString(16).padStart(40, "0")}`;
 const GWEI = 1_000_000_000n;
 const ETH = 10n ** 18n;
 const NOW_MS = 1_800_000_000_000;
+// W68 round 8 (R7-2b): the mock chain stamps its head from this file's fixed clock, not the wall clock
+const createMockEvm = (o = {}) => createMockEvmAt({ now: () => NOW_MS, ...o });
 
 /** KEY=VALUE lines of a dotenv file (comments and blank lines skipped). */
 function parseDotenv(text) {

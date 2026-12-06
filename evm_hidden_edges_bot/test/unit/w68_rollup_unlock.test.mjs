@@ -11,13 +11,15 @@ import { describe, it } from "node:test";
 
 import * as SG from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { SEQUENCER_URL, armedEnv, createMockEvm, tempDir, word as w64, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, tempDir, word as w64, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import * as LP from "../../hidden_edges_live_plans.mjs";
 import * as R from "../../hidden_edges_runner.mjs";
 import * as S from "../../rpc_and_safety.mjs";
 import * as W from "../../morpho_preliq_watcher.mjs";
 
 const NOW = 1_795_737_600_000;
+// W68 round 8 (R7-2b): the mock chain stamps its head from this file's fixed clock, not the wall clock
+const createMockEvm = (o = {}) => createMockEvmAt({ now: () => NOW, ...o });
 const addr = (i) => `0x${BigInt(i).toString(16).padStart(40, "0")}`;
 const EXECUTOR = addr(0xe5e5);
 const MARKET = `0x${"ab".repeat(32)}`;

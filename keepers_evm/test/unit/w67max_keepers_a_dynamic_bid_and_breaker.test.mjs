@@ -627,10 +627,10 @@ test("P1 #4b: stale nonce + null receipt on the lagging primary past the bundle 
 }));
 
 test("P1 #4b: a non-expiring record past dropAfterMs -> fan-out before DROPPED_UNKNOWN", () => withDir(async (dir) => {
-  const mock = createMockEvm({ onCall: () => ({ result: `0x${word(1n)}` }) });
+  let t = 1_800_000_000_000;
+  const mock = createMockEvm({ onCall: () => ({ result: `0x${word(1n)}` }), now: () => t }); // W68 round 8: head stamped on the test clock
   const breaker = recordingBreaker();
   let lag = false;
-  let t = 1_800_000_000_000;
   const fetchImpl = lagFetch(mock, { hide: { lag: () => lag, all: () => false }, staleNonce: () => (lag ? 0n : null) });
   const extra = { KEEPER_LIVE_RPC_URLS_1: `${LAG_URL},${RPC_URL}`, KEEPER_SUBMIT_MODE_1: "sequencer", KEEPER_SEQUENCER_URLS_1: SEQUENCER_URL };
   const { session, events } = await openKeeperSession(dir, mock, { breaker, fetchImpl, extra, now: () => t });

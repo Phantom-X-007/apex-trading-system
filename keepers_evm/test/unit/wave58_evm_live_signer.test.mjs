@@ -844,7 +844,8 @@ test("keepers_evm main() armed end to end: PegKeeperV2.update(beneficiary) SIMUL
   const dir = tempDir();
   const blockTs = 1_700_050_000n;
   const pool = "0x9999999999999999999999999999999999999991";
-  const mock = createMockEvm({ onCall: ({ to }) => (to === pool ? { result: `0x${word(50n * WAD)}` } : null) });
+  // W68 round 8: the signer head is stamped on main()'s clock
+  const mock = createMockEvm({ onCall: ({ to }) => (to === pool ? { result: `0x${word(50n * WAD)}` } : null), now: () => Number(blockTs) * 1000 });
   const stateDir = path.join(dir, "state", "keepers_evm");
   const keyFile = writeKeyFile(dir);
   const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: stateDir, KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ id: "crvusd-usdc", address: pool }]), KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0" } });
@@ -958,7 +959,7 @@ test("shared signer + encoder modules import only node: built-ins (zero npm, zer
 test("a builder's private eth_sendRawTransaction pool has no block expiry: the record waits for lookup + drop timer, not the bundle window", async () => {
   const dir = tempDir();
   let clock = 1_800_000_000_000;
-  const mock = createMockEvm({ onCall: () => ({ result: `0x${word(1n)}` }) });
+  const mock = createMockEvm({ onCall: () => ({ result: `0x${word(1n)}` }), now: () => clock }); // W68 round 8: head on the test clock
   try {
     const keyFile = writeKeyFile(dir);
     const env = { ...armedEnv("KEEPER", { keyFile }), KEEPER_RELAYS_1: `buildernet=${RELAY_URL}|eth_sendRawTransaction`, KEEPER_DROP_AFTER_MS: "60000", KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ address: A(0x9006) }]) };

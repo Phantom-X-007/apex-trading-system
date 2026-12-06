@@ -10,7 +10,7 @@ import path from "node:path";
 
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { GWEI, armedEnv, createMockEvm, tempDir, word, relayAuthAddress, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { GWEI, armedEnv, createMockEvm as createMockEvmAt, tempDir, word, relayAuthAddress, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import {
   buildEulerEvcPlans, buildEulerUnwindItems, buildMorphoPreLiqPlans, decodePreLiquidateCalldata, evcSubAccount, hiddenEdgesLiveSpec, loadHiddenEdgesRoutes,
 } from "../../hidden_edges_live_plans.mjs";
@@ -19,6 +19,8 @@ import { createCircuitBreaker } from "../../rpc_and_safety.mjs";
 
 const A = (n) => `0x${n.toString(16).padStart(40, "0")}`;
 const NOW = 1_800_000_000_000;
+// W68 round 8 (R7-2b): the mock chain stamps its head from this file's fixed clock, not the wall clock
+const createMockEvm = (o = {}) => createMockEvmAt({ now: () => NOW, ...o });
 const EXECUTOR = A(0xe5e5);
 const EVC = A(0xec0);
 const MARKET = `0x${"ab".repeat(32)}`;

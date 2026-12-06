@@ -26,6 +26,8 @@ import * as W from "../../morpho_preliq_watcher.mjs";
 import * as S from "../../rpc_and_safety.mjs";
 
 const NOW = 1_795_737_600_000;
+// W68 round 8 (R7-2b): the mock chain stamps its head from this file's fixed clock, not the wall clock
+const createMockEvmNow = (o = {}) => LH.createMockEvm({ now: () => NOW, ...o });
 const GWEI = 1_000_000_000n;
 const WAD = 10n ** 18n;
 const addr = (i) => `0x${BigInt(i).toString(16).padStart(40, "0")}`;
@@ -60,7 +62,12 @@ function modelledChain(mock, ep, evcAt = () => null) {
     if (e.down?.(body)) return { status: 503, ok: false, text: async () => "upstream down" };
     const p = body.params ?? [];
     if (body.method === "eth_getBlockByNumber" && p[0] === "latest") {
-      return reply({ result: { number: SG.toQuantity(e.head), hash: hashOf(e.head), baseFeePerGas: SG.toQuantity(mock.state.baseFeeWei), timestamp: "0x6b49d200" } });
+      return reply({ result: { number: SG.toQuantity(e.head), hash: hashOf(e.head), baseFeePerGas: SG.toQuantity(mock.state.baseFeeWei), timestamp: SG.toQuantity(BigInt(NOW / 1000)) } }); // W68 round 8: fresh on the session clock
+    }
+    // W68 round 8: a block read by number (the estimate failover check) answers that block's own hash
+    if (body.method === "eth_getBlockByNumber" && /^0x[0-9a-f]+$/.test(String(p[0]))) {
+      const n = BigInt(p[0]);
+      return reply({ result: n > e.head ? null : { number: SG.toQuantity(n), hash: hashOf(n), baseFeePerGas: SG.toQuantity(mock.state.baseFeeWei) } });
     }
     if ((body.method === "eth_call" || body.method === "eth_estimateGas") && p[1] !== undefined && p[1] !== "latest") {
       const n = typeof p[1] === "object" ? BigInt(p[1].blockHash) : BigInt(p[1]);
@@ -85,7 +92,7 @@ function modelledChain(mock, ep, evcAt = () => null) {
 /** Open an armed hidden-edges Euler session over `fetchFor(mock)`; run `fn(live, mock)`; always close and clean up. */
 async function withEulerSession(fetchFor, fn) {
   const dir = LH.tempDir();
-  const mock = LH.createMockEvm({
+  const mock = createMockEvmNow({
     chainId: 1, executor: EXECUTOR, baseFeeWei: GWEI, estimateGas: 250_000n,
     onCall: ({ to }) => {
       if (to === USDC) return { result: `0x${LH.word(0n)}` };

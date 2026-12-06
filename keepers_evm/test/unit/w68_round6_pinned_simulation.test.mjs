@@ -157,7 +157,12 @@ function modelledChain(mock, ep, { answer = () => null } = {}) {
     if (e.down?.(body)) return { ok: false, status: 503, text: async () => "upstream down" };
     const p = body.params ?? [];
     if (body.method === "eth_getBlockByNumber" && p[0] === "latest") {
-      return reply({ result: { number: S.toQuantity(e.head), hash: hashOf(e.head), baseFeePerGas: S.toQuantity(mock.state.baseFeeWei), timestamp: "0x6b49d200" } });
+      return reply({ result: { number: S.toQuantity(e.head), hash: hashOf(e.head), baseFeePerGas: S.toQuantity(mock.state.baseFeeWei), timestamp: S.toQuantity(BigInt(Math.floor(Date.now() / 1_000))) } }); // W68 round 8: fresh on the session (wall) clock
+    }
+    // W68 round 8: a block read by number (the estimate failover check) answers that block's own hash
+    if (body.method === "eth_getBlockByNumber" && /^0x[0-9a-f]+$/.test(String(p[0]))) {
+      const n = BigInt(p[0]);
+      return reply({ result: n > (e.state ?? e.head) ? null : { number: S.toQuantity(n), hash: hashOf(n), baseFeePerGas: S.toQuantity(mock.state.baseFeeWei) } });
     }
     if ((body.method === "eth_call" || body.method === "eth_estimateGas") && p[1] !== "latest" && p[1] !== undefined) {
       const tag = p[1];
