@@ -131,7 +131,7 @@ from .hl_universal_router import EXIT_SLIPPAGE, FLATTEN, OPEN, REDUCE, VENUE_HL,
 from .hl_universal_router import _answer as hl_answer
 from .onchain_relay_transports import (EVM_CHAINS, SEL_AAVE_REPAY, SEL_AAVE_WITHDRAW, SEL_MORPHO_REPAY, SEL_MORPHO_WITHDRAW_COLLATERAL,
                                        STATE_SEND_FAILED, STATE_SEND_UNCONFIRMED, STATE_SENDING, STATE_SENT, STATE_SIMULATED_OK,
-                                       validate_evm_raw_tx)
+                                       evm_reduction_health_reads, validate_evm_raw_tx)
 from .onchain_relay_transports import TransportBlocked as RelayBlocked
 
 LIVE_ORDER_CAPABLE = False            # no live entry point imports this module; flipping it is the owner's Lane B promotion
@@ -157,6 +157,16 @@ EVM_CLMM_PROTOCOLS: frozenset = frozenset({"hyperswap_v3"})
 EVM_REDUCTION_FAMILY: Mapping[str, str] = {"aave_v3": "aave", "hyperlend": "aave", "morpho_blue": "morpho"}
 EVM_PROTOCOLS: frozenset = defi.ALLOWED_PROTOCOLS - defi.SOLANA_PROTOCOLS
 DELEVERAGE_ACTIONS: frozenset = frozenset({"REPAY", "WITHDRAW", "DELEVERAGE"})
+# I10 (R-209): the selectors each reduction action may sign; the relay's call policy then binds targets and arguments.
+COLLATERAL_WITHDRAW_SELECTORS: frozenset = frozenset({SEL_AAVE_WITHDRAW, SEL_MORPHO_WITHDRAW_COLLATERAL})
+_REPAY_CALLS = frozenset({SEL_APPROVE, SEL_AAVE_REPAY, SEL_MORPHO_REPAY})
+_EXIT_CALLS = COLLATERAL_WITHDRAW_SELECTORS | {SEL_DECREASE_LIQUIDITY, SEL_COLLECT}
+REDUCTION_CALL_POLICY: Mapping[str, frozenset] = {"REPAY": _REPAY_CALLS, "WITHDRAW": _EXIT_CALLS,
+                                                   "DELEVERAGE": _REPAY_CALLS | _EXIT_CALLS}
+# never a reduction, even as an owner allowlist extra: Aave borrow / supply, Morpho borrow / supply / supplyCollateral, NPM mint /
+# increaseLiquidity
+NEVER_A_REDUCTION: frozenset = frozenset({"0xa415bcad", "0x617ba037", "0x50d8cd4b", "0xa99aad89", "0x238d6579", SEL_MINT,
+                                          SEL_INCREASE_LIQUIDITY})
 DEFAULT_EMERGENCY_HF_FLOOR = Decimal("1.35")
 DEFAULT_MAX_FEE_PER_GAS_WEI = 500 * 10 ** 9          # 500 gwei: a local ceiling, not a venue rule
 MIN_GAS_LIMIT, MAX_GAS_LIMIT = 21_000, 30_000_000
@@ -1580,6 +1590,18 @@ class DefiClmmYieldLiveExecutor:
     eth_call_simulator: callable(request) -> {"ok": True, "bundle_id": <the bundle's id>, "tx_hashes": [...], "error": None}.
     signer_address: the account the signer signs for (default tx_signer.address, else the relay's sender_address); CLMM collect /
     mint recipients must be exactly this address.
+    debt_reader: optional callable(kind "aave" | "morpho", pool, Morpho market id hex ("" for Aave), signer address) -> the open
+    debt as an int (Aave getUserAccountData totalDebtBase, Morpho position borrowShares), read through OUR OWN RPC (the same host as
+    the relay's health_reader); without it a reduction that withdraws lending collateral is never signed (I10).
+
+    I10 (R-209) a reduction is bound to its ACTION before anything is signed (the path arming and HALT never hold must never carry
+    new risk): every selector is in REDUCTION_CALL_POLICY[action] (REPAY: approve + repay; WITHDRAW, after repay: withdraw /
+    withdrawCollateral / LP exit; DELEVERAGE: all of these; WITHDRAW / DELEVERAGE may also use the relay's owner (to, selector)
+    reduction_allowlist), never a borrow / supply / mint (NEVER_A_REDUCTION); the bundle passes the relay's own call policy
+    (relay.reduction_problem: targets, onBehalfOf / recipient == signer, approval < 2**128 to a pool the bundle then calls); and a
+    lending collateral withdrawal needs debt_reader to read exactly 0 debt on every position it withdraws from. Else
+    TX_NOT_A_REDUCTION, never signed: a REPAY that borrows, a full withdrawal with debt open, an unprovable withdrawal. A signer
+    exposing a call_policy must not allow_any_call and must list its allowed_calls (refused at construction).
     chain_probe: optional callable({"chain_id", "address", "tx_hashes"}) -> {"chain_id": echoed, "address": echoed,
     "head_block": int, "read_block": int (the block nonce and receipts were read at; must equal head_block), "head_timestamp": int,
     "nonce": the signer's on-chain nonce at read_block (int), "receipts": {tx_hash: bool}}; read-only chain state the deleverage
@@ -1590,7 +1612,8 @@ class DefiClmmYieldLiveExecutor:
                  clock_ms: Optional[Callable[[], int]] = None, emergency_hf_floor: Any = DEFAULT_EMERGENCY_HF_FLOOR,
                  max_hf_telemetry_age_ms: int = 30_000, max_fee_per_gas_wei: int = DEFAULT_MAX_FEE_PER_GAS_WEI,
                  max_slippage_bp: Any = defi.MAX_SLIPPAGE_BP, signer_address: Optional[str] = None,
-                 status_path: Any = None, chain_probe: Optional[Callable[[Mapping[str, Any]], Any]] = None) -> None:
+                 status_path: Any = None, chain_probe: Optional[Callable[[Mapping[str, Any]], Any]] = None,
+                 debt_reader: Optional[Callable[[str, str, str, str], Any]] = None) -> None:
         if not isinstance(rail, defi.DefiYieldClmmRail):
             raise ExecutorConfigError("rail must be a DefiYieldClmmRail")
         chain_id = getattr(relay, "chain_id", None)
@@ -1603,7 +1626,13 @@ class DefiClmmYieldLiveExecutor:
             raise ExecutorConfigError("tx_signer and eth_call_simulator must be callable")
         if chain_probe is not None and not callable(chain_probe):
             raise ExecutorConfigError("chain_probe must be callable or None")
+        if debt_reader is not None and not callable(debt_reader):
+            raise ExecutorConfigError("debt_reader must be callable or None")
+        policy = getattr(tx_signer, "call_policy", None)
+        if policy is not None and (getattr(policy, "allow_any_call", True) is not False or not getattr(policy, "allowed_calls", None)):
+            raise ExecutorConfigError("tx_signer call_policy must not allow_any_call and must list allowed_calls (I10)")
         self._chain_probe = chain_probe
+        self._debt_reader = debt_reader
         self._bridge = _RelayBridge(self)
         if not isinstance(rail.transport, defi.DisarmedNoopTransport):
             raise ExecutorConfigError("the rail already sends through another transport")
@@ -1759,6 +1788,43 @@ class DefiClmmYieldLiveExecutor:
             out.append("DUPLICATE_NONCE")
         return list(dict.fromkeys(out))
 
+    def reduction_call_reasons(self, action: str, txs: Sequence[EvmTx]) -> List[str]:
+        """I10 (R-209), for well-formed txs: [] when the bundle IS the named reduction, else [TX_NOT_A_REDUCTION:<why>]."""
+        allowed = REDUCTION_CALL_POLICY.get(action, frozenset())
+        extras = frozenset(getattr(self.relay, "reduction_allowlist", None) or ()) if action != "REPAY" else frozenset()
+        calls = [(t.to.lower(), t.value_wei, t.data.lower()) for t in txs]
+        for i, (to, _, data) in enumerate(calls):
+            if data[:10] in NEVER_A_REDUCTION or (data[:10] not in allowed and (to, data[:10]) not in extras):
+                return [f"TX_NOT_A_REDUCTION:{action}:{i}:{data[:10]}"]
+        try:
+            why = self.relay.reduction_problem(calls)             # the relay's own call policy: targets, recipients, approvals
+        except Exception as e:
+            why = f"RAISED:{type(e).__name__}"
+        if why is None and any(d[:10] in COLLATERAL_WITHDRAW_SELECTORS for _, _, d in calls):
+            why = self._debt_open(calls)
+        return [] if why is None else [f"TX_NOT_A_REDUCTION:{str(why)[:80]}"]
+
+    def _debt_open(self, calls: Sequence[Tuple[str, int, str]]) -> Optional[str]:
+        """None only when debt_reader reads exactly int 0 debt on every position the bundle withdraws collateral from (the relay's
+        own N-006 reads); a withdrawal is never proven safe by the caller's word, the relay's reply or a missing reader."""
+        if self._debt_reader is None:
+            return "WITHDRAW_DEBT_UNPROVEN:NO_DEBT_READER"
+        me = self.signer_address
+        reads = evm_reduction_health_reads([(to, v, bytes.fromhex(d[2:])) for to, v, d in calls], str(me),
+                                           getattr(self.relay, "reduction_targets", None) or {})
+        if not reads:
+            return "WITHDRAW_DEBT_UNPROVEN:NO_POSITION_READ"
+        for kind, contract, market in reads:
+            try:
+                debt = self._debt_reader(kind, contract, market, me)
+            except Exception:
+                return "WITHDRAW_DEBT_UNPROVEN:READ_FAILED"
+            if type(debt) is not int or debt < 0:
+                return "WITHDRAW_DEBT_UNPROVEN:READ_MALFORMED"
+            if debt:
+                return "WITHDRAW_WITH_DEBT_OPEN"                  # REPAY first, withdraw after the debt is gone
+        return None
+
     def _window_ok(self, window: Any) -> bool:
         return isinstance(window, BundleWindow) and all(type(v) is int for v in (window.target_block, window.min_timestamp,
                                                                                   window.max_timestamp))
@@ -1799,6 +1865,8 @@ class DefiClmmYieldLiveExecutor:
             if not self._window_ok(window):
                 reasons.append("BUNDLE_WINDOW_INVALID")
             reasons += self.tx_problems(txs, opening=False)
+            if not reasons:
+                reasons += self.reduction_call_reasons(action, txs)
             if reasons:
                 return DefiReceipt("REFUSED", tuple(reasons))
             return self._run(dict(req), tuple(txs), window, opening=False)
@@ -1966,6 +2034,9 @@ class DefiClmmYieldLiveExecutor:
                 # mutually exclusive on chain
                 return DefiReceipt("DELEVERAGE_RETRY_NONCE_MISMATCH",
                                    (f"EXPIRED_ATTEMPT_NONCES:{','.join(str(s[0]) for s in pinned)}",), triggered_by=tuple(why))
+            bound = self.reduction_call_reasons(plan.action, plan.txs)     # I10: never signed unless the bytes ARE plan.action
+            if bound:
+                return DefiReceipt("DELEVERAGE_PLAN_INVALID", tuple(bound), triggered_by=tuple(why))
             req["intent_key"] = key
             return self._run(req, tuple(plan.txs), plan.window, opening=False, triggered_by=tuple(why))
 
