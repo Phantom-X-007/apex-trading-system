@@ -16,7 +16,8 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { exactUint } from "./ptb_builder.mjs";
-import { redactUrl } from "./sui_rpc.mjs";
+import { normalizeSuiAddress, sameTypeTag } from "./sui_bcs_ptb.mjs";
+import { MAX_OBJECTS_PER_QUERY, redactUrl } from "./sui_rpc.mjs";
 
 export const SCHEMA = "apex.sui_mev_bot.gas_coin_pool_n16.v1";
 export const LIVE_BROADCAST_CAPABLE = false;
@@ -95,6 +96,58 @@ function strictMist(value, name, min = 0n, max = U64_MAX) {
   } catch (err) {
     throw new SuiGasPoolError("INVALID_MIST", err instanceof Error ? err.message : `Invalid ${name}`);
   }
+}
+
+function canonicalCoinId(value, label = "coinId") {
+  const s = strictStr(value, label);
+  if (/^0x[0-9a-fA-F]{1,64}$/.test(s)) return normalizeSuiAddress(s);
+  return s;
+}
+
+function extractCoinBalanceFromRow(row) {
+  const raw = row?.balanceMist ??
+    row?.balance ??
+    row?.json?.balance?.value ??
+    row?.json?.balance ??
+    row?.content?.fields?.balance?.value ??
+    row?.content?.fields?.balance;
+  if (raw === undefined || raw === null) return undefined;
+  return strictMist(typeof raw === "number" && Number.isSafeInteger(raw) ? BigInt(raw) : raw, "coin balance", 0n);
+}
+
+function parseCoinObjectRow(rawRow, expectedId, { owner = null, coinType = "0x2::sui::SUI" } = {}) {
+  if (!rawRow || typeof rawRow !== "object") return null;
+  if (rawRow.error && !rawRow.data) return null;
+  const row = rawRow.data && typeof rawRow.data === "object" ? rawRow.data : rawRow;
+  const rawId = row.objectId ?? row.coinObjectId ?? row.coinId ?? row.address;
+  if (typeof rawId !== "string" || !rawId.trim()) return null;
+  const actualId = canonicalCoinId(rawId, "objectId");
+  if (actualId !== expectedId) {
+    throw new SuiGasPoolError("COIN_OBJECT_ID_MISMATCH", `multiGetObjects returned ${actualId} for requested ${expectedId}`);
+  }
+  if (owner && row.owner !== undefined && row.owner !== null) {
+    if (typeof row.owner !== "object") return null;
+    const expectedOwner = canonicalCoinId(owner, "owner");
+    const rowOwner = row.owner.kind === "AddressOwner"
+      ? row.owner.address
+      : typeof row.owner.AddressOwner === "string"
+        ? row.owner.AddressOwner
+        : null;
+    if (!rowOwner || canonicalCoinId(rowOwner, "row.owner") !== expectedOwner) return null;
+  }
+  if (typeof row.type === "string" && row.type.trim().length > 0) {
+    if (!sameTypeTag(row.type, `0x2::coin::Coin<${coinType}>`)) return null;
+  }
+  const version = strictMist(
+    typeof row.version === "number" && Number.isSafeInteger(row.version) ? BigInt(row.version) : row.version,
+    `coin ${actualId} version`,
+    1n,
+  );
+  const digest = strictStr(row.digest, `coin ${actualId} digest`);
+  const balanceMist = extractCoinBalanceFromRow(row);
+  return balanceMist !== undefined
+    ? { coinId: actualId, version, digest, balanceMist }
+    : { coinId: actualId, version, digest };
 }
 
 function formatScaled2(scaledInt2) {
@@ -304,6 +357,68 @@ export class SuiGasCoinPoolN16 {
     return coins;
   }
 
+  /**
+   * Dust-proof exact object-ID read for quarantined / resync-needed gas coins (PR #686 P2-1).
+   * Queries exact object IDs via chunked `rpc.multiGetObjects` / `rpc.sui_multiGetObjects` so dust-coin griefing
+   * on the operator address can NEVER push quarantined pool coins out of a 16-row `suix_getCoins` page.
+   * Falls back to target-ID-filtered `suix_getCoins` pagination ONLY when neither object-read method exists.
+   */
+  static async loadCoinsByIds(
+    rpc,
+    coinIds,
+    { owner = null, coinType = "0x2::sui::SUI", chunkSize = MAX_OBJECTS_PER_QUERY, maxFallbackPages = 64 } = {},
+  ) {
+    if (!Array.isArray(coinIds)) throw new SuiGasPoolError("INVALID_COIN_IDS", "coinIds must be an array");
+    const uniqueIds = [...new Set(coinIds.map((id, i) => canonicalCoinId(id, `coinIds[${i}]`)))];
+    if (uniqueIds.length === 0) return [];
+    const step = strictSafeInt(chunkSize, "chunkSize", 1, MAX_OBJECTS_PER_QUERY);
+
+    const hasNormalizedMultiGet = typeof rpc?.multiGetObjects === "function";
+    const hasJsonRpcMultiGet = typeof rpc?.sui_multiGetObjects === "function";
+    if (hasNormalizedMultiGet || hasJsonRpcMultiGet) {
+      const coins = [];
+      for (let i = 0; i < uniqueIds.length; i += step) {
+        const chunk = uniqueIds.slice(i, i + step);
+        const rows = hasNormalizedMultiGet
+          ? await rpc.multiGetObjects(chunk)
+          : await rpc.sui_multiGetObjects(chunk, { showOwner: true, showType: true, showContent: true });
+        if (!Array.isArray(rows) || rows.length !== chunk.length) {
+          throw new SuiGasPoolError("INVALID_OBJECTS_PAGE", "multiGetObjects returned mismatched page length");
+        }
+        for (let j = 0; j < chunk.length; j++) {
+          const parsed = parseCoinObjectRow(rows[j], chunk[j], { owner, coinType });
+          if (parsed) coins.push(parsed);
+        }
+      }
+      return coins;
+    }
+
+    // Legacy mock RPC fallback (no multiGetObjects): scan suix_getCoins filtering strictly to requested coinIds.
+    if (!owner || typeof owner !== "string") throw new SuiGasPoolError("OWNER_REQUIRED", "owner address is required");
+    if (!rpc || typeof rpc.suix_getCoins !== "function") {
+      throw new SuiGasPoolError("RPC_OBJECTS_UNSUPPORTED", "rpc.multiGetObjects or rpc.suix_getCoins is required");
+    }
+    const wanted = new Set(uniqueIds);
+    const found = new Map();
+    let cursor = null;
+    for (let page = 0; page < maxFallbackPages && found.size < wanted.size; page++) {
+      const res = await rpc.suix_getCoins(owner, coinType, cursor, 50);
+      const rows = Array.isArray(res?.data) ? res.data : null;
+      if (!rows) throw new SuiGasPoolError("INVALID_COINS_PAGE", "suix_getCoins returned no data array");
+      for (const row of rows) {
+        const coinId = canonicalCoinId(row?.coinObjectId, "coinObjectId");
+        if (!wanted.has(coinId) || found.has(coinId)) continue;
+        const version = strictMist(typeof row?.version === "string" ? BigInt(row.version) : row?.version, `coin ${coinId} version`, 1n);
+        const balanceMist = strictMist(typeof row?.balance === "string" ? BigInt(row.balance) : row?.balance, `coin ${coinId} balance`, 0n);
+        const digest = strictStr(row?.digest, `coin ${coinId} digest`);
+        found.set(coinId, { coinId, version, digest, balanceMist });
+      }
+      if (!res.hasNextPage || !res.nextCursor) break;
+      cursor = res.nextCursor;
+    }
+    return [...found.values()];
+  }
+
   /** Build a pool from real on-chain gas coin refs for `owner` (never synthetic ids). */
   static async fromChain(rpc, { owner, coinType, maxCoins, ...opts } = {}) {
     const coins = await SuiGasCoinPoolN16.loadCoinsFromChain(rpc, {
@@ -318,27 +433,42 @@ export class SuiGasCoinPoolN16 {
     return pool;
   }
 
+  _findCoin(rawId) {
+    const direct = this._coins.get(rawId);
+    if (direct) return direct;
+    const norm = canonicalCoinId(rawId);
+    const byNorm = this._coins.get(norm);
+    if (byNorm) return byNorm;
+    for (const c of this._coins.values()) {
+      if (canonicalCoinId(c.coinId) === norm) return c;
+    }
+    return null;
+  }
+
   /** Re-sync chain refs, excluding coins locked by the durable submission journal. */
   resyncCoins(coins = [], submissionQuarantines = this._submissionQuarantines) {
     if (!Array.isArray(coins)) throw new SuiGasPoolError("INVALID_COIN_SPEC", "coins must be an array");
-    this._submissionQuarantines = submissionQuarantines;
+    const lockedNorm = new Set();
     for (const id of submissionQuarantines) {
-      const coin = this._coins.get(id);
+      lockedNorm.add(canonicalCoinId(id));
+      const coin = this._findCoin(id);
       if (coin) coin.needsResync = true;
     }
+    this._submissionQuarantines = lockedNorm;
     let resynced = 0;
     for (const c of coins) {
-      const coinId = strictStr(c?.coinId ?? c?.coinObjectId, "coinId");
-      const coin = this._coins.get(coinId);
-      if (!coin || coin.leasedByPtb !== null || submissionQuarantines.has(coinId)) continue;
-      const version = strictMist(typeof c.version === "string" ? BigInt(c.version) : c.version, `coin ${coinId} version`, 1n);
+      const rawId = strictStr(c?.coinId ?? c?.coinObjectId, "coinId");
+      const normId = canonicalCoinId(rawId);
+      const coin = this._findCoin(rawId);
+      if (!coin || coin.leasedByPtb !== null || lockedNorm.has(normId)) continue;
+      const version = strictMist(typeof c.version === "string" ? BigInt(c.version) : c.version, `coin ${rawId} version`, 1n);
       if (version < coin.version) continue;
       coin.version = version;
       coin.digest = typeof c.digest === "string" && c.digest ? c.digest : null;
       const bal = c.balanceMist ?? c.balance;
-      if (bal !== undefined) coin.balanceMist = strictMist(typeof bal === "string" ? BigInt(bal) : bal, `coin ${coinId} balance`, 0n);
+      if (bal !== undefined) coin.balanceMist = strictMist(typeof bal === "string" ? BigInt(bal) : bal, `coin ${rawId} balance`, 0n);
       coin.needsResync = false;
-      this._committedOwnedVersions.set(coinId, coin.version);
+      this._committedOwnedVersions.set(coin.coinId, coin.version);
       resynced++;
     }
     return { resynced, needsResync: this.needsResyncCount() };
@@ -351,6 +481,12 @@ export class SuiGasCoinPoolN16 {
     this._committedOwnedVersions.set(oid, ver);
     this._quarantinedObjects.delete(oid);
     return { objectId: oid, version: ver };
+  }
+
+  needsResyncCoinIds() {
+    const ids = [];
+    for (const c of this._coins.values()) if (c.needsResync) ids.push(c.coinId);
+    return ids;
   }
 
   needsResyncCount() {
