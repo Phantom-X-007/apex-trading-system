@@ -126,6 +126,81 @@ recovery.
 7. **Stop at any time.** `touch state/paper/mev_bot/HALT` stops sending immediately. From a cold wallet, the owner
    can also `pause()` the contract on chain.
 
+## v3 fast layer (`mev_bot/v3/`, additive, ships disarmed)
+
+`mev_bot/v3/` wraps the sealed v2.5 engine (same gates, same breaker, same executor) with a WS `newHeads` trigger, local
+sizing, one batched verification round trip, an in-memory nonce and a parallel multi-endpoint broadcast. It edits none of
+the 18 sealed files. `env.example` is sealed and does not list its settings, so they are listed here; add the ones you
+need to `mev_bot/.env` (the v3 keepers read the same file).
+
+- **It is not in the frozen bundle.** `npm run export-bundle` packs the sealed v2.5 kit only (no `v3/`). v3 runs from a
+  repository checkout: `npm ci --omit=dev`, `npm run compile`, then `node v3/verify_v3_seal.mjs` (9 v3 files clean and the
+  18/18 lock). The V3 / Atom contracts are separate: `node v3/deploy_v3_and_atom.mjs --compile`, then
+  `node v3/deploy_v3_and_atom.mjs --dry-run` prints the deployment plan and signs nothing.
+- **Dry run first.** `node v3/v3_fast_keeper.mjs --once` (one scan) or `node v3/v3_fast_keeper.mjs` (continuous). With
+  no executor it prices the virtual sealed bytecode exactly as v2.5 does. State is separate from v2.5:
+  `state/paper/mev_bot_v3/` (`v3_keeper_status.json`, `v3_events.jsonl`, `breaker_state.json`, `v3_pending_tx.json`).
+  Felix on `newHeads`: `node v3/v3_felix_ws_keeper.mjs --once`.
+- **Arming needs both switches.** The v3 arbitrage / liquidation keeper signs only with `APEX_MEV_V3_LIVE_ARMED=1` AND
+  `APEX_MEV_LIVE_ARMED=1`; the v3 Felix keeper with `APEX_MEV_V3_LIVE_ARMED=1` AND `APEX_FELIX_LIVE_ARMED=1` (its key is
+  `APEX_FELIX_KEEPER_KEY`). Either switch alone is a dry run. Armed, both refuse to start unless every RPC URL is
+  `https://` (or loopback `http://`) and `APEX_HYPEREVM_WS_URL` is `wss://` (or loopback `ws://`), with no `user:pass@`,
+  the launch lock is intact, and the process holds the signer lock `state/paper/.signer_lock_999_<address>.lock` (one v3
+  signer per key). The arbitrage keeper also needs `APEX_EXECUTOR_ADDRESS` and `APEX_TREASURY_ADDRESS` (the treasury may
+  be neither the operator key nor the executor), and its key (`APEX_OPERATOR_KEY`, else the v1 name
+  `APEX_SEARCHER_KEY`, else `APEX_DEPLOYER_KEY`) must be the executor's on-chain operator.
+- **Run v2.5 or v3 on a key, never both.** An armed v3 refuses every send while `state/paper/mev_bot/keeper_status.json`
+  shows an armed v2.5 keeper written in the last 5 minutes. The sealed v2.5 keeper does not know v3 exists and performs no
+  such check, so stop v3 (`pm2 stop`) before you start an armed v2.5 on the same key.
+- **Stop at any time.** `touch state/paper/mev_bot_v3/HALT` stops v3 (arbitrage and Felix v3 share this file);
+  `state/paper/mev_bot/HALT` and `state/paper/GLOBAL_HALT` stop it too. A send whose outcome is unknown leaves
+  `state/paper/mev_bot_v3/v3_pending_tx.json` (Felix v3: `felix_pending_tx.json` beside it): every send stays refused
+  until that record reconciles on chain (its receipt, or a later nonce mined). Check the wallet before removing a
+  corrupt one.
+- **Planning-only modules.** `v3_oracle_push_liquidator.mjs`, `v3_flashloan_optimizer.mjs`, `v3_split_swap_router.mjs` and
+  `v3_cascade_scheduler.mjs` return plans and never sign (`LIVE_ORDER_CAPABLE = false`). No keeper command calls them:
+  they are library hooks (`createFastKeeper(...).overdrive`) for a caller that passes
+  `overdriveEnv: { APEX_V3_OVERDRIVE_PLANNING: "1" }`; setting that name, or `APEX_V3_ORACLE_PUSH_ARMED`, in `.env`
+  changes nothing.
+- **RedStone Atom OEV solver (`v3/atom_oev_solver.mjs`): do not arm yet.** Its auction wire format is unverified until
+  RedStone solver onboarding, and both bid caps default to 0 (no bid). It would sign only with
+  `APEX_ATOM_OEV_LIVE_ARMED=1` AND `APEX_MEV_V3_LIVE_ARMED=1` plus `APEX_ATOM_ADAPTER_ADDRESS`, `APEX_ATOM_SOLVER_KEY`
+  (the adapter's operator key), `APEX_ATOM_BOND_CONTRACT`, `APEX_ATOM_AUCTION_WS_URL` (`wss://`), `APEX_ATOM_BID_URL`
+  (`https://`), optional `APEX_ATOM_API_KEY`, and `APEX_ATOM_PLANNER_MODULE`, a path to JavaScript that is imported and run
+  with the key loaded: point it only at a file you have read.
+
+```
+# --- v3 switches (0 = dry run). Arming also needs the matching v2.5 switch in env.example section 5.
+APEX_MEV_V3_LIVE_ARMED=0
+APEX_ATOM_OEV_LIVE_ARMED=0
+# --- v3 risk settings (owner decisions; unset keeps the v2.5 value)
+APEX_V3_MIN_PROFIT_USD=            # replaces APEX_MIN_PROFIT_USD for v3 when set (0.01 or more)
+APEX_V3_GAS_FLOOR_WEI=             # operator HYPE floor reported to the fleet supervisor (default 0.5 HYPE in wei)
+APEX_ATOM_PER_TX_BID_CAP_WEI=0     # Atom: 0 = never bid
+APEX_ATOM_DAILY_BID_CAP_WEI=0
+# --- v3 deploy (deploy_v3_and_atom.mjs; default: APEX_HYPEREVM_RPC_URL on chain 999)
+APEX_V3_DEPLOY_RPC_URL=
+# --- v3 extra venues: JSON arrays of owner-verified entries, EIP-55 addresses, decimals checked on chain at start
+APEX_V3_EXTRA_TOKENS=              # [{"sym":"feUSD","address":"0x...","decimals":18,"usdPeg":1}]
+APEX_V3_EXTRA_POOLS=               # [{"label":"hyperswap_feusd_usdc","dex":"hyperswap","address":"0x..."}]
+```
+
+Timing knobs (defaults in `v3/v3_fast_keeper.mjs` `loadV3Config`; a value out of range refuses to start):
+`APEX_V3_MAX_HEAD_SERVE_MS` (2000: a `newHeads` header older than this is re-read from the RPC),
+`APEX_V3_MIDS_REFRESH_MS` / `APEX_V3_MIDS_MAX_AGE_MS` (3000 / 20000: a price snapshot older than the second is no price,
+so nothing is sent), `APEX_V3_ORACLE_REFRESH_MS`, `APEX_V3_WOOFI_PREFETCH_MS`, `APEX_V3_VERIFY_POINTS` (`1,0.5`),
+`APEX_V3_VERIFY_BATCH_MAX`, `APEX_V3_PRESEND_BATCH_MAX`, `APEX_V3_PLAN_CONCURRENCY`, `APEX_V3_BROADCAST_TIMEOUT_MS`,
+`APEX_V3_RECEIPT_POLL_MS`, `APEX_V3_RECONCILE_MS`, `APEX_V3_MIRROR_DEBOUNCE_MS` / `APEX_V3_MIRROR_MAX_AGE_MS`,
+`APEX_V3_HEARTBEAT_MS`, `APEX_V3_WS_SILENT_TIMEOUT_MS`, `APEX_V3_GAS_REFRESH_MS` / `APEX_V3_GAS_MAX_AGE_MS`. Atom bid
+rule: `APEX_ATOM_BID_SHARE_FLOOR_BPS` / `APEX_ATOM_BID_SHARE_CEIL_BPS` (7800 / 8600), `APEX_ATOM_EXPECTED_SOLVERS`,
+`APEX_ATOM_MIN_NET_WEI`, `APEX_ATOM_MIN_BOND_WEI`, `APEX_ATOM_MIN_GAS_WEI`, `APEX_ATOM_MAX_QUOTE_AGE_MS`,
+`APEX_ATOM_MAX_BALANCE_AGE_MS`, `APEX_ATOM_BOND_VIEW`. The optional Rust kernels are switched off with
+`APEX_NAPI_DISABLE=1` or `APEX_RUST_CORE=0` (the exact JavaScript twins then decide).
+
+Two v2.5 switches `env.example` does not list: `APEX_ALLOW_HOT_OWNER=1` lets `npm run deploy:live` accept an owner or
+treasury that equals the hot deployer key (leave it unset: those are cold wallets), and `APEX_JITO_LIVE_ARMED` is read by
+the Solana watcher only to report it, since that watcher has no signing code.
+
 ## Felix CDP keeper (kit v2.4, `felix_cdp_keeper.mjs`)
 
 A separate process that liquidates Felix (feUSD, a Liquity V2 fork) troves straight from its own EOA with

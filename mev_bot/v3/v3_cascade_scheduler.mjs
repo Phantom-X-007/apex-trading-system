@@ -14,9 +14,13 @@
  * plus split-swap routing) and ranks by knapsack density netProfitWei / gasUnits. packCascade picks the exact
  * highest-margin set under the count / gas caps (branch and bound over the density order with the fractional-knapsack
  * bound), keeping every position strictly profitable on its own and the batch above gas + priority bid + minProfit.
+ *
+ * Identity: a borrower id and a feed id are compared by canonicalId() (trimmed, lower-cased), so "0xAbC…" and "0xabc…"
+ * are ONE borrower / ONE feed everywhere (tracking, the NOT_NEWER rule, crossings, the batch). Outputs keep the caller's
+ * spelling.
  */
 import { optimizeFlashloan, repriceBaseMarket } from "./v3_flashloan_optimizer.mjs";
-import { splitSwap } from "./v3_split_swap_router.mjs";
+import { canonicalId, splitSwap } from "./v3_split_swap_router.mjs";
 
 export const LIVE_ORDER_CAPABLE = false;
 const WAD = 10n ** 18n;
@@ -35,8 +39,11 @@ export function classifyTier(hfWad, { hotHfWad = HOT_HF_WAD, warmHfWad = WARM_HF
   return hfWad < hotHfWad ? "hot" : hfWad < warmHfWad ? "warm" : "cold";
 }
 
+/** A feed's entry in a price Map: under its canonical key (the scheduler's book), else under the raw spelling. */
+const priceOf = (prices, feedId) => prices.get(canonicalId(feedId)) ?? prices.get(feedId);
+
 function value(position, prices) {
-  const price = prices.get(position.feedId)?.priceWad;
+  const price = priceOf(prices, position.feedId)?.priceWad;
   if (!nonnegative(position.amount) || !positive(position.unit) || UNIT_SCALE % position.unit !== 0n || !positive(price)) throw new RangeError("invalid position");
   return position.amount * price * (UNIT_SCALE / position.unit);
 }
@@ -57,7 +64,7 @@ export function healthFactorWad(borrower, prices) {
   }
 }
 
-const feedsOf = (b) => new Set([...b.collateral, ...b.debt].map((p) => p.feedId));
+const feedsOf = (b) => new Set([...b.collateral, ...b.debt].map((p) => canonicalId(p.feedId)));
 
 /**
  * createCascadeScheduler({ prices, intervals, hotHfWad, warmHfWad, maxOracleAgeSec, minDeltaBps })
@@ -72,16 +79,23 @@ export function createCascadeScheduler({
   for (const tier of ["hot", "warm", "cold"]) {
     if (!Number.isSafeInteger(intervals[tier]) || intervals[tier] < 1) throw new RangeError("invalid tier interval");
   }
-  const book = new Map(Object.entries(prices).map(([feed, p]) => [feed, { priceWad: p.priceWad, publishTime: p.publishTime ?? 0 }]));
+  const book = new Map();
+  for (const [feed, p] of Object.entries(prices)) {
+    const key = canonicalId(feed);
+    // two spellings of one feed in the seed book: ambiguous which price is on chain, so refuse rather than pick one
+    if (!key || book.has(key)) throw new RangeError("invalid or duplicate price feed id");
+    book.set(key, { priceWad: p.priceWad, publishTime: p.publishTime ?? 0 });
+  }
   const tracked = new Map();
   const tierOf = (hf) => (hf === null ? "hot" : classifyTier(hf, { hotHfWad, warmHfWad }));   // unpriceable: check every block
 
   function upsert(borrower) {
-    if (typeof borrower?.id !== "string" || !borrower.id) throw new RangeError("borrower id");
+    const key = canonicalId(borrower?.id);
+    if (!key) throw new RangeError("borrower id");
     const hfWad = healthFactorWad(borrower, book);
-    const prev = tracked.get(borrower.id);
+    const prev = tracked.get(key);
     const entry = { borrower, feeds: feedsOf(borrower), hfWad, tier: tierOf(hfWad), lastCheckedBlock: prev?.lastCheckedBlock ?? null };
-    tracked.set(borrower.id, entry);
+    tracked.set(key, entry);
     return { id: borrower.id, hfWad, tier: entry.tier };
   }
 
@@ -101,7 +115,7 @@ export function createCascadeScheduler({
   function checked(borrower, blockNumber) {
     if (!Number.isSafeInteger(blockNumber) || blockNumber < 0) throw new RangeError("block number");
     const res = upsert(borrower);
-    tracked.get(borrower.id).lastCheckedBlock = blockNumber;
+    tracked.get(canonicalId(borrower.id)).lastCheckedBlock = blockNumber;
     return res;
   }
 
@@ -115,19 +129,20 @@ export function createCascadeScheduler({
     const reject = (reason) => ({ accepted: false, reason, triggered: [], crossings: [], retiered: [] });
     if (!update || typeof update !== "object") return reject("INVALID");
     const { feedId, newPrice, publishTime } = update;
-    if (typeof feedId !== "string" || !feedId || !positive(newPrice) || !Number.isSafeInteger(publishTime) || publishTime < 0 ||
+    const feedKey = canonicalId(feedId);
+    if (!feedKey || !positive(newPrice) || !Number.isSafeInteger(publishTime) || publishTime < 0 ||
         !Number.isSafeInteger(nowSec) || nowSec < 0) return reject("INVALID");
     if (publishTime > nowSec) return reject("FUTURE");
     if (nowSec - publishTime > maxOracleAgeSec) return reject("STALE");
-    const prev = book.get(feedId);
+    const prev = book.get(feedKey);
     if (prev && publishTime <= prev.publishTime) return reject("NOT_NEWER");
     const deltaBps = prev?.priceWad ? ((newPrice > prev.priceWad ? newPrice - prev.priceWad : prev.priceWad - newPrice) * 10_000n) / prev.priceWad : null;
-    book.set(feedId, { priceWad: newPrice, publishTime });
+    book.set(feedKey, { priceWad: newPrice, publishTime });
     const triggered = [];
     const crossings = [];
     const retiered = [];
     for (const e of [...tracked.values()].sort(order)) {
-      if (!e.feeds.has(feedId)) continue;
+      if (!e.feeds.has(feedKey)) continue;
       const before = e.hfWad;
       e.hfWad = healthFactorWad(e.borrower, book);
       const tier = tierOf(e.hfWad);
@@ -148,12 +163,12 @@ export function createCascadeScheduler({
 
   return {
     upsert, checked, due, onOracleUpdate, tiers,
-    remove: (id) => tracked.delete(id),
+    remove: (id) => tracked.delete(canonicalId(id)),
     get: (id) => {
-      const e = tracked.get(id);
-      return e ? { id, hfWad: e.hfWad, tier: e.tier, lastCheckedBlock: e.lastCheckedBlock, borrower: e.borrower } : null;
+      const e = tracked.get(canonicalId(id));
+      return e ? { id: e.borrower.id, hfWad: e.hfWad, tier: e.tier, lastCheckedBlock: e.lastCheckedBlock, borrower: e.borrower } : null;
     },
-    price: (feedId) => book.get(feedId) ?? null,
+    price: (feedId) => book.get(canonicalId(feedId)) ?? null,
     prices: () => new Map(book),
   };
 }
@@ -192,15 +207,16 @@ export function sizeWithSplitRouter(borrower, context = null) {
 export function crossingMarket(borrower, market, { hfWad, feedId, priceWad, previousPriceWad, prices } = {}) {
   if (!market || !nonnegative(hfWad)) return null;
   const opp = borrower.opportunity ?? {};
-  const collateralFeed = opp.collateralFeedId ?? borrower.collateral?.[0]?.feedId;
-  const debtFeed = opp.debtFeedId ?? borrower.debt?.[0]?.feedId;
+  const collateralFeed = canonicalId(opp.collateralFeedId ?? borrower.collateral?.[0]?.feedId);
+  const debtFeed = canonicalId(opp.debtFeedId ?? borrower.debt?.[0]?.feedId);
+  const movedFeed = canonicalId(feedId);
   let next = { ...market, hfWad };
-  const moved = feedId !== undefined && (feedId === collateralFeed || feedId === debtFeed);
+  const moved = movedFeed !== "" && (movedFeed === collateralFeed || movedFeed === debtFeed);
   if (!moved) return next;
   if (!positive(priceWad) || !positive(previousPriceWad)) return null;
   const pair = [priceWad, previousPriceWad];
-  const onCollateral = feedId === collateralFeed;
-  const onDebt = feedId === debtFeed;
+  const onCollateral = movedFeed === collateralFeed;
+  const onDebt = movedFeed === debtFeed;
   if (next.protocol === "hyperlend" && positive(next.collateralPerDebtNumerator) && positive(next.collateralPerDebtDenominator)) {
     // collateral per debt = debtPrice / collateralPrice (numerator ~ debt price, denominator ~ collateral price)
     let num = next.collateralPerDebtNumerator;
@@ -219,7 +235,8 @@ export function crossingMarket(borrower, market, { hfWad, feedId, priceWad, prev
   let totalDebt = null;
   if (positive(next.totalDebtBase) && prices instanceof Map && onDebt) {
     const before = new Map(prices);
-    before.set(feedId, { priceWad: previousPriceWad });
+    before.delete(feedId);
+    before.set(movedFeed, { priceWad: previousPriceWad });
     const sum = (book) => borrower.debt.reduce((acc, d) => acc + value(d, book), 0n);
     totalDebt = [sum(prices), sum(before)];
   }
@@ -237,19 +254,22 @@ export function byDensity(a, b) {
  * prices } so a borrower that was healthy on chain is sized at the price that makes it liquidatable.
  */
 export function precomputeCascade({ crossings, borrowers, size = sizeWithSplitRouter, tick = null }) {
-  const byId = borrowers instanceof Map ? borrowers : new Map((borrowers ?? []).map((b) => [b.id, b]));
+  const byId = new Map((borrowers instanceof Map ? [...borrowers] : (borrowers ?? []).map((b) => [b?.id, b])).map(([id, b]) => [canonicalId(id), b]));
   const out = [];
+  const sized = new Set();
   for (const crossing of crossings ?? []) {
     const { id } = crossing;
-    const borrower = byId.get(id);
-    if (!borrower) continue;
-    let sized = null;
+    const key = canonicalId(id);
+    const borrower = key ? byId.get(key) : null;
+    if (!borrower || sized.has(key)) continue;        // one position is sized (and can be packed) once
+    sized.add(key);
+    let quote = null;
     try {
-      sized = size(borrower, { ...(tick ?? {}), hfWad: crossing.hfWadAfter });
+      quote = size(borrower, { ...(tick ?? {}), hfWad: crossing.hfWadAfter });
     } catch {
-      sized = null;
+      quote = null;
     }
-    if (sized && positive(sized.netProfitWei) && positive(sized.gasUnits)) out.push({ id, ...sized });
+    if (quote && positive(quote.netProfitWei) && positive(quote.gasUnits)) out.push({ id, ...quote });
   }
   return out.sort(byDensity);
 }
@@ -272,10 +292,11 @@ export function packCascade(candidates, {
   const seen = new Set();
   const items = [];
   for (const c of candidates) {
-    if (!c || typeof c.id !== "string" || !c.id || seen.has(c.id) || !positive(c.netProfitWei) || !positive(c.gasUnits) || c.gasUnits > room) continue;
+    const key = canonicalId(c?.id);                     // one borrower under two spellings is ONE position (liquidated once)
+    if (!key || seen.has(key) || !positive(c.netProfitWei) || !positive(c.gasUnits) || c.gasUnits > room) continue;
     const v = c.netProfitWei - c.gasUnits * priorityFeeWei;
     if (v <= 0n) continue;
-    seen.add(c.id);
+    seen.add(key);
     items.push({ c, v, g: c.gasUnits });
   }
   items.sort((a, b) => cmpBig(b.v * a.g, a.v * b.g) || cmpBig(b.v, a.v) || (a.c.id < b.c.id ? -1 : 1));

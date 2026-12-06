@@ -24,6 +24,13 @@ const positive = (n) => typeof n === "bigint" && n > 0n;
 const nonnegative = (n) => typeof n === "bigint" && n >= 0n;
 const mulDivUp = (a, b, d) => (a * b + d - 1n) / d;
 
+/**
+ * The comparison key of a pool / bridge / borrower / feed id: trimmed and lower-cased ("" for anything that is not a
+ * string). Ids are addresses or hex feed ids, so "0xAbC…", "0xabc…" and " 0xabc… " name the SAME object: every duplicate
+ * check compares this key, never the raw spelling (the raw id is kept for output).
+ */
+export const canonicalId = (id) => (typeof id === "string" ? id.trim().toLowerCase() : "");
+
 function validV2(p) {
   return positive(p.reserveIn) && positive(p.reserveOut) && nonnegative(p.feeBps) && p.feeBps < BPS;
 }
@@ -44,7 +51,7 @@ function validV3(p) {
 
 /** Validates a pool; null when it is unusable (fail closed). */
 export function normalizePool(pool) {
-  if (!pool || typeof pool.id !== "string" || !pool.id) return null;
+  if (!pool || !canonicalId(pool.id)) return null;
   if (pool.kind === "v2") return validV2(pool) ? pool : null;
   if (pool.kind === "v3") return validV3(pool) ? pool : null;
   return null;
@@ -224,8 +231,9 @@ export function splitSwap({ amountIn, pools = [], bridges = [], chunks = 64, inn
   const ids = new Set();
   const claim = (pool) => {
     const ok = normalizePool(pool);
-    if (!ok || ids.has(ok.id)) throw new RangeError("invalid or duplicate pool");
-    ids.add(ok.id);
+    // one pool under two spellings would be quoted as two independent pools (its depth counted twice)
+    if (!ok || ids.has(canonicalId(ok.id))) throw new RangeError("invalid or duplicate pool");
+    ids.add(canonicalId(ok.id));
     return ok;
   };
   let direct;
@@ -234,13 +242,14 @@ export function splitSwap({ amountIn, pools = [], bridges = [], chunks = 64, inn
     direct = pools.map(claim);
     const bridgeIds = new Set();
     bridged = bridges.map((bridge) => {
-      if (typeof bridge?.id !== "string" || !bridge.id || bridgeIds.has(bridge.id) || !Array.isArray(bridge.hops) ||
+      const key = canonicalId(bridge?.id);
+      if (!key || bridgeIds.has(key) || !Array.isArray(bridge.hops) ||
           bridge.hops.length !== 2 || bridge.hops.some((hop) => !Array.isArray(hop) || !hop.length)) throw new RangeError("invalid bridge");
-      bridgeIds.add(bridge.id);
+      bridgeIds.add(key);
       return { id: bridge.id, via: bridge.via ?? null, hops: bridge.hops.map((hop) => hop.map(claim)) };
     });
     // A leg is named by its venue id: a bridge id may not shadow any pool id.
-    if (bridged.some((bridge) => ids.has(bridge.id))) throw new RangeError("bridge id collides with a pool id");
+    if (bridged.some((bridge) => ids.has(canonicalId(bridge.id)))) throw new RangeError("bridge id collides with a pool id");
   } catch {
     return null;
   }
