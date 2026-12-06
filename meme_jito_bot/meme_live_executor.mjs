@@ -39,6 +39,13 @@
  *     exit's for PENDING_EXIT), zero or non-zero alike. A lagging RPC shows either side of a landing (a false zero
  *     behind the buy, the pre-sale balance behind a sale), so any other read (no context slot, unknown landed slot,
  *     earlier slot) is ignored: no state change, no loss booked, no re-sell; it is re-read next tick.
+ *   W69 round 5: ONE slot-gated multi-RPC reader serves every held-balance read (PENDING moves, the pre-sign read of
+ *     every exit, the phantom reconcile) and the executor's pre-state reads: endpoints in configured order,
+ *     minContextSlot passed, context.slot required, an endpoint behind the slot skipped; none at the slot = unknown (no
+ *     move, nothing signed). Every position carries lastLandedSlot (its newest landing, entry or exit) and no read below
+ *     it sizes a sell. A landing whose status carried no slot is resolved from its confirmed delta row or getTransaction
+ *     before it is judged; until then the position stays PENDING and is retried every tick, shown in status as
+ *     EXIT_WAITING_FOR_SLOT (slot awaited + lagging endpoints) when an exit is wanted.
  * Exit triggers: the shadow book's `exit_fill` actions (half on take-profit, all otherwise), its `pendingExit`, and a
  * per-strategy maximum holding time so a live position never outlives its strategy when the feed goes quiet.
  *
@@ -89,8 +96,6 @@ import {
   makeIntentKey,
   parseHttpsEndpoints,
   parseJsonExact,
-  readAccountSnapshots,
-  readAccountSnapshotsWithContext,
   resolveBlockEngineUrls,
   runArmedNetworkPreflight,
   tokenAmountOf,
@@ -316,11 +321,15 @@ const SIGNED_INT = /^-?\d{1,30}$/;
 export function createLiveRiskLedger({ file, latchFile, nowFn = () => Date.now() }) {
   const rows = [];
   const sigs = new Set();
+  const deltaSlots = new Map(); // txSignature -> landed slot from its confirmed getTransaction (W69 round 5)
   const closed = new Set();
   let unreadable = null;
   const keep = (row) => {
     rows.push(row);
-    if (row.kind === "delta") sigs.add(row.txSignature);
+    if (row.kind === "delta") {
+      sigs.add(row.txSignature);
+      if (typeof row.slot === "string" && /^\d{1,20}$/.test(row.slot)) deltaSlots.set(row.txSignature, BigInt(row.slot));
+    }
     if (row.kind === "close") closed.add(row.positionId);
   };
   try {
@@ -383,6 +392,8 @@ export function createLiveRiskLedger({ file, latchFile, nowFn = () => Date.now()
       return unreadable;
     },
     hasDelta: (sig) => sigs.has(sig),
+    /** W69 round 5: the landed slot a confirmed delta row recorded for `sig` (from getTransaction), or null. */
+    slotOf: (sig) => deltaSlots.get(sig) ?? null,
     hasDeltas: (positionId) => deltas(positionId).length > 0,
     isClosed: (positionId) => closed.has(positionId),
     pnlOf,
@@ -429,12 +440,14 @@ export function createLiveRiskLedger({ file, latchFile, nowFn = () => Date.now()
 }
 
 /**
- * Read-only confirmed `getTransaction` over the meme RPC endpoints in order (null = not confirmed yet). It never sends;
- * errors never carry an endpoint. Kept here so the shared broadcaster's RPC allowlist is unchanged.
+ * Read-only confirmed `getTransaction` over the meme RPC endpoints in order (null = not confirmed yet on ANY endpoint:
+ * W69 round 5, a lagging endpoint's null no longer hides the transaction from the next one). It never sends; errors
+ * never carry an endpoint. Kept here so the shared broadcaster's RPC allowlist is unchanged.
  */
 function createConfirmedTxReader({ rpcUrls, fetchImpl, timeoutMs = 4_000 }) {
   let id = 0;
   return async (signature) => {
+    let answered = false;
     for (const url of rpcUrls) {
       try {
         const res = await fetchImpl(url, {
@@ -444,13 +457,87 @@ function createConfirmedTxReader({ rpcUrls, fetchImpl, timeoutMs = 4_000 }) {
           body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "getTransaction", params: [signature, { commitment: "confirmed", encoding: "json", maxSupportedTransactionVersion: 0 }] }),
         });
         const body = res.ok ? parseJsonExact(await res.text()) : null;
-        if (body && body.error === undefined) return body.result ?? null;
+        if (body && body.error === undefined) {
+          if (body.result) return body.result;
+          answered = true; // null here: maybe a lagging endpoint, ask the next one
+        }
       } catch {
         // next endpoint
       }
     }
+    if (answered) return null;
     throw new Error("CONFIRMED_TX_UNREADABLE");
   };
+}
+
+/** An exact non-negative slot (number, decimal string or bigint) as a BigInt, or null. */
+export function exactSlot(value) {
+  if (typeof value === "bigint") return value >= 0n ? value : null;
+  if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+  if (typeof value === "string" && /^\d{1,20}$/.test(value)) return BigInt(value);
+  return null;
+}
+const maxSlot = (...slots) => slots.reduce((m, s) => (typeof s === "bigint" && (m === null || s > m) ? s : m), null);
+
+/**
+ * W69 round 5: the slot-gated multi-RPC reader. `call(method, params, { minSlot })` asks the configured endpoints IN
+ * ORDER and returns the first answer that carries `context.slot` at or past `minSlot` ({ result, contextSlot, endpoint });
+ * an endpoint that errors, omits the slot or answers below `minSlot` is skipped, never trusted. When none can, it throws
+ * a SLOT_NOT_REACHED refusal whose `.lagging` lists each endpoint (redacted) and what it answered. Read-only; never sends.
+ */
+export function createSlotGatedReader({ rpcUrls, redactedUrls = null, fetchImpl, timeoutMs = 2_000 }) {
+  const safe = rpcUrls.map((u, i) => redactedUrls?.[i] ?? redactUrlSafe(u));
+  let id = 0;
+  async function call(method, params, { minSlot = null } = {}) {
+    const lagging = [];
+    for (let i = 0; i < rpcUrls.length; i++) {
+      let result;
+      try {
+        const reqId = ++id;
+        const res = await fetchImpl(rpcUrls[i], {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json" },
+          redirect: "error",
+          signal: AbortSignal.timeout(timeoutMs),
+          body: JSON.stringify({ jsonrpc: "2.0", id: reqId, method, params }),
+        });
+        if (!res?.ok) throw Object.assign(new Error("http"), { code: `HTTP_${res?.status ?? "ERR"}` });
+        const text = await res.text();
+        if (typeof text !== "string" || text.length > 2_000_000) throw Object.assign(new Error("size"), { code: "OVERSIZED" });
+        const body = parseJsonExact(text);
+        if (!body || body.jsonrpc !== "2.0" || String(body.id) !== String(reqId)) throw Object.assign(new Error("envelope"), { code: "MALFORMED" });
+        if (body.error) throw Object.assign(new Error("rpc"), { code: `RPC_${exactSlot(Math.abs(Number(body.error.code))) ?? "ERROR"}` });
+        result = body.result;
+      } catch (err) {
+        lagging.push({ endpoint: safe[i], slot: null, reason: typeof err?.code === "string" ? err.code.slice(0, 24) : "UNREACHABLE" });
+        continue;
+      }
+      const contextSlot = exactSlot(result?.context?.slot);
+      if (contextSlot === null) {
+        lagging.push({ endpoint: safe[i], slot: null, reason: "NO_CONTEXT_SLOT" });
+        continue;
+      }
+      if (minSlot !== null && contextSlot < minSlot) {
+        lagging.push({ endpoint: safe[i], slot: contextSlot.toString(), reason: "BEHIND" });
+        continue;
+      }
+      return { result, contextSlot, endpoint: i };
+    }
+    throw Object.assign(new LiveExecutionRefusal("SLOT_NOT_REACHED", `no RPC answered at or past slot ${minSlot ?? "?"}`), {
+      minSlot: minSlot === null ? null : minSlot.toString(),
+      lagging,
+    });
+  }
+  return { call, redactedUrls: safe };
+}
+
+function redactUrlSafe(u) {
+  try {
+    const url = new URL(u);
+    return `${url.protocol}//${url.host}/[redacted]`;
+  } catch {
+    return "[redacted URL]";
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -713,7 +800,26 @@ export async function createMemeLiveRuntime({
   if (!lock.ok) throw refusal([lock.reason]);
   try {
     const scannerEnv = deriveScannerEnv(env);
-    const rpc = createLiveSolanaRpcClient({ rpcUrls, fetchImpl, nowFn });
+    const baseRpc = createLiveSolanaRpcClient({ rpcUrls, fetchImpl, nowFn });
+    // W69 round 5: ONE slot-gated multi-RPC reader for every account read that decides anything. `slotFloor` is the
+    // newest landed slot this process knows for any of its transactions: the executor's pre-state reads (the guard's
+    // token and lamport balances) are refused below it and fail over to the next endpoint instead of trusting a
+    // lagging one (the shared client stays on whichever endpoint last answered).
+    const gated = createSlotGatedReader({ rpcUrls, redactedUrls: baseRpc.redactedUrls, fetchImpl, timeoutMs: 2_000 });
+    let slotFloor = null;
+    const raiseFloor = (slot) => {
+      if (typeof slot === "bigint" && (slotFloor === null || slot > slotFloor)) slotFloor = slot;
+    };
+    const rpc = {
+      ...baseRpc,
+      async getMultipleAccounts(pubkeys, opts = { encoding: "base64", commitment: "processed" }) {
+        const floor = maxSlot(slotFloor, exactSlot(opts?.minContextSlot));
+        if (floor === null) return baseRpc.getMultipleAccounts(pubkeys, opts);
+        if (!Array.isArray(pubkeys) || pubkeys.length > MAX_ACCOUNTS_PER_READ) throw new RangeError("getMultipleAccounts takes at most 100 keys");
+        const { result } = await gated.call("getMultipleAccounts", [pubkeys.map(String), { ...opts, minContextSlot: Number(floor) }], { minSlot: floor });
+        return result;
+      },
+    };
     const blockEngine = createJitoBlockEngineClient({ urls: beUrls, fetchImpl, authUuid: env.MEME_JITO_AUTH_UUID ?? null, nowFn, ourSigner: signer.publicKey });
     const floor = env.MEME_JITO_MIN_SOL_BALANCE_LAMPORTS ? big(env.MEME_JITO_MIN_SOL_BALANCE_LAMPORTS, "MEME_JITO_MIN_SOL_BALANCE_LAMPORTS", { min: 1n }) : DEFAULT_SOL_GAS_FLOOR_LAMPORTS;
     const gas = createSolGasTelemetry({ rpc, pubkey: signer.publicKey, floorLamports: floor, nowFn });
@@ -721,6 +827,7 @@ export async function createMemeLiveRuntime({
     const halts = haltPaths ?? defaultHaltPaths({ stateDir });
     const journal = createPreSendJournal({ dir: path.join(stateDir, "live_journal"), nowFn });
     const ledger = createLivePositionLedger({ file: path.join(stateDir, "live_positions.json"), nowFn });
+    for (const p of ledger.list()) raiseFloor(maxSlot(slotOf(p.lastLandedSlot), slotOf(p.entryLandedSlot)));
     const recoveredAtStart = recoverFromJournal(); // before the preflight: the start rule below reads the recovered ledger
     const pre = await runArmedNetworkPreflight({ rpc, blockEngine, gas, blockhashSource: cache, haltPaths: halts, requireMainnetGenesis });
     // REDUCE-ONLY START: with open or pending positions in the durable ledger, a start refused ONLY for a halt and / or
@@ -845,6 +952,11 @@ export async function createMemeLiveRuntime({
       /** OPEN positions whose last exit build found no tokens to sell: their balance is re-read at finalized next tick. */
       nothingToSell: new Set(),
       balanceReconcileAtMs: -Infinity,
+      /** W69 round 5: positions whose next move waits for a landed slot or a read at it (surfaced in status). */
+      slotWaits: new Map(),
+      /** W69 round 5: landed slots resolved by getTransaction for landings whose status carried none (sig -> slot). */
+      resolvedSlots: new Map(),
+      slotLookupAtMs: new Map(),
     };
     /** Single-flight background risk settlement off the serialized execution queue (never delays exits). */
     function kickSettleRisk() {
@@ -866,6 +978,114 @@ export async function createMemeLiveRuntime({
       stats.skipped[reason] = (stats.skipped[reason] ?? 0) + 1;
       return { ok: false, reason };
     };
+
+    // -------------------------------------------------------------------------------------------------------------
+    // W69 round 5: landed slots and the ONE held-balance reader
+    // -------------------------------------------------------------------------------------------------------------
+
+    /**
+     * The landed slot of a LANDED journal entry: its status slot, else the slot its confirmed delta row recorded, else
+     * one resolved by getTransaction (asked over every endpoint, at most once a second per signature). Null = unknown
+     * yet: whatever waits on it stays non-final and is retried next tick. A landing is never judged without its slot.
+     */
+    async function landedSlotFor(entry) {
+      const sig = entry?.txSignature;
+      const known = landedSlotOf(entry) ?? (sig ? risk.slotOf(sig) ?? state.resolvedSlots.get(sig) ?? null : null);
+      if (known !== null || !sig) return known;
+      if (nowFn() < (state.slotLookupAtMs.get(sig) ?? 0)) return null;
+      state.slotLookupAtMs.set(sig, nowFn() + 1_000);
+      try {
+        const slot = exactSlot((await readTx(sig))?.slot);
+        if (slot !== null) {
+          state.resolvedSlots.set(sig, slot);
+          state.slotLookupAtMs.delete(sig);
+          stats.landedSlotResolved = (stats.landedSlotResolved ?? 0) + 1;
+        }
+        return slot;
+      } catch {
+        return null;
+      }
+    }
+
+    /**
+     * The slot every balance read about `p` must reach: the newest landing of its entry or any of its exits
+     * (`lastLandedSlot`, written with every PENDING -> OPEN / CLOSED move). A record from before round 5 derives it from
+     * its entry slot and every LANDED journal entry of its own; any of those with an unknown slot makes it unknown.
+     */
+    async function positionMinSlot(p) {
+      const last = slotOf(p.lastLandedSlot);
+      if (last !== null) return last;
+      let min = slotOf(p.entryLandedSlot);
+      for (const e of journal.list()) {
+        if (e.meta?.bot !== "meme_jito_bot" || e.meta?.positionId !== p.positionId || e.state !== "LANDED") continue;
+        const slot = await landedSlotFor(e);
+        if (slot === null) return null;
+        min = maxSlot(min, slot);
+      }
+      return min;
+    }
+
+    /**
+     * readHeldBalance for a batch: the payer's units of each position's mint in its token account, from ONE
+     * getMultipleAccounts answered at or past `minSlot` by the first endpoint that can (configured order; minContextSlot
+     * passed, context.slot required). { ok: true, contextSlot, held: [bigint | null] } or, when no endpoint reached
+     * `minSlot` this tick, { ok: false, minSlot, lagging }: unknown, so nothing moves and nothing is signed.
+     */
+    async function readHeldBalances(positions, { minSlot, commitment = "confirmed" }) {
+      if (typeof minSlot !== "bigint") return { ok: false, minSlot: null, lagging: [] };
+      let answer;
+      try {
+        answer = await gated.call("getMultipleAccounts", [positions.map((p) => p.tokenAta), { encoding: "base64", commitment, minContextSlot: Number(minSlot) }], { minSlot });
+      } catch (err) {
+        return { ok: false, minSlot, lagging: Array.isArray(err?.lagging) ? err.lagging : [] };
+      }
+      const values = answer.result?.value;
+      if (!Array.isArray(values) || values.length !== positions.length) return { ok: false, minSlot, lagging: [] };
+      const held = positions.map((p, i) => {
+        try {
+          return tokenAmountOf(decodeAccountSnapshot(values[i], `held[${i}]`), { mint: p.mint, owner: signer.publicKey });
+        } catch {
+          return null;
+        }
+      });
+      return { ok: true, contextSlot: answer.contextSlot, held };
+    }
+    /** The one held-balance reader (every path: PENDING moves, the pre-sign exit read, the phantom reconcile). */
+    async function readHeldBalance(position, { minSlot, commitment = "confirmed" }) {
+      const r = await readHeldBalances([position], { minSlot, commitment });
+      if (!r.ok) return r;
+      if (r.held[0] === null) return { ok: false, minSlot, lagging: [] };
+      return { ok: true, contextSlot: r.contextSlot, held: r.held[0] };
+    }
+
+    /**
+     * Records why `p` cannot move this tick. With an exit requested (or reduce-only latched) it is EXIT_WAITING_FOR_SLOT:
+     * the slot it waits for and which endpoints lag are in status, and an event fires once per episode, so an exit is
+     * never waiting silently. Retried every tick; never sells blind.
+     */
+    function noteSlotWait(p, { phase, waitingForSlot = null, lagging = [] }) {
+      const prev = state.slotWaits.get(p.positionId);
+      const exitWanted = Boolean(p.exitRequested) || Boolean(state.reduceOnly);
+      const status = exitWanted ? "EXIT_WAITING_FOR_SLOT" : "WAITING_FOR_SLOT";
+      const wait = {
+        positionId: p.positionId,
+        status,
+        positionStatus: p.status,
+        phase,
+        waitingForSlot: typeof waitingForSlot === "bigint" ? waitingForSlot.toString() : null,
+        laggingEndpoints: lagging.slice(0, 8),
+        exitReason: p.exitRequested?.reason ?? (state.reduceOnly ? `reduce_only:${state.reduceOnly}` : null),
+        sinceMs: prev?.sinceMs ?? nowFn(),
+        lastTryMs: nowFn(),
+        tries: (prev?.tries ?? 0) + 1,
+      };
+      state.slotWaits.set(p.positionId, wait);
+      if (status === "EXIT_WAITING_FOR_SLOT") stats.exitWaitingForSlot = (stats.exitWaitingForSlot ?? 0) + 1;
+      if (status === "EXIT_WAITING_FOR_SLOT" && prev?.status !== status && typeof onEvent === "function") {
+        onEvent("LIVE_EXIT_WAITING_FOR_SLOT", { positionId: p.positionId, phase, waitingForSlot: wait.waitingForSlot, laggingEndpoints: wait.laggingEndpoints });
+      }
+    }
+    const clearSlotWait = (positionId) => state.slotWaits.delete(positionId);
 
     /**
      * Single-flight live floor refresh, at most one attempt per TIP_FLOOR_REFRESH_MS. Never throws. Only a successful
@@ -1063,29 +1283,39 @@ export async function createMemeLiveRuntime({
      */
     async function reconcileOpenBalances(now) {
       const due = Boolean(state.reduceOnly) && now - state.balanceReconcileAtMs >= BALANCE_RECONCILE_MS;
-      const open = ledger.list().filter((p) => p.status === "OPEN" && (due || state.nothingToSell.has(p.positionId)));
+      const candidates = ledger.list().filter((p) => p.status === "OPEN" && (due || state.nothingToSell.has(p.positionId)));
       if (due) state.balanceReconcileAtMs = now;
+      // W69 round 5: through the one reader, at FINALIZED, at or past each record's newest landing (lastLandedSlot); a
+      // record whose newest landing has no known slot is not judged at all.
+      const open = [];
+      const minSlots = new Map();
+      for (const p of candidates) {
+        const min = await positionMinSlot(p);
+        if (min === null) {
+          stats.phantomDeferred = (stats.phantomDeferred ?? 0) + 1;
+          continue;
+        }
+        minSlots.set(p.positionId, min);
+        open.push(p);
+      }
       let closed = 0;
       for (let i = 0; i < open.length; i += MAX_ACCOUNTS_PER_READ) {
         const batch = open.slice(i, i + MAX_ACCOUNTS_PER_READ);
-        let read;
-        try {
-          read = await readAccountSnapshotsWithContext(rpc, batch.map((p) => p.tokenAta), { commitment: "finalized", requireContextSlot: true });
-        } catch {
-          continue; // unreadable or no context slot: never closes anything, retried next time
+        const read = await readHeldBalances(batch, { minSlot: maxSlot(...batch.map((p) => minSlots.get(p.positionId))), commitment: "finalized" });
+        if (!read.ok) {
+          // finality has not reached the newest landing on any endpoint (or none answered with a slot): the balance
+          // proves nothing yet; nothing closes, re-read next time
+          stats.phantomDeferred = (stats.phantomDeferred ?? 0) + batch.length;
+          continue;
         }
         batch.forEach((p, j) => {
-          let held;
-          try {
-            held = tokenAmountOf(read.snapshots[j], { mint: p.mint, owner: signer.publicKey });
-          } catch {
-            return;
-          }
+          const held = read.held[j];
+          if (held === null) return;
           if (held !== 0n) {
             state.nothingToSell.delete(p.positionId);
             return;
           }
-          const entryLandedSlot = slotOf(p.entryLandedSlot) ?? landedSlotOf(journal.get(p.entryTxSignature));
+          const entryLandedSlot = minSlots.get(p.positionId);
           if (!finalizedZeroMayClose({ contextSlot: read.contextSlot, entryLandedSlot })) {
             // Finality has not reached the buy yet (or either slot is unknown): the zero proves nothing. Keep the record
             // OPEN with its exit request; it is re-read next tick.
@@ -1126,8 +1356,17 @@ export async function createMemeLiveRuntime({
         },
         guard: memeExitGuard({ payer: signer.publicKey, tokenAta: position.tokenAta, mint: position.mint }),
         buildInstructions: async ({ payer, tipAccount }) => {
-          const [snap] = await readAccountSnapshots(rpc, [position.tokenAta], { commitment: "confirmed" });
-          const held = tokenAmountOf(snap, { mint: position.mint, owner: payer });
+          // W69 round 5: the sell is sized ONLY from a balance read at or past the position's newest landing (entry or
+          // any partial exit); an older read would size a doomed sell of tokens already sold. Unknown -> nothing signed.
+          const minSlot = await positionMinSlot(position);
+          const read = minSlot === null ? { ok: false, minSlot: null, lagging: [] } : await readHeldBalance(position, { minSlot });
+          if (!read.ok) {
+            noteSlotWait(position, { phase: "PRE_SIGN_READ", waitingForSlot: minSlot, lagging: read.lagging });
+            throw new LiveExecutionRefusal("EXIT_WAITING_FOR_SLOT", `no balance read at or past slot ${minSlot ?? "unknown"}`);
+          }
+          clearSlotWait(position.positionId);
+          if (payer !== signer.publicKey) throw new LiveExecutionRefusal("PAYER_MISMATCH");
+          const held = read.held;
           const amount = request?.fraction === "half" ? held / 2n : held;
           if (amount < 1n) throw new LiveExecutionRefusal("EXIT_NOTHING_TO_SELL");
           const quote = await provider.quote({ inputMint: position.mint, outputMint: WSOL_MINT, amount, slippageBps: cfg.exitSlippageBps });
@@ -1207,36 +1446,42 @@ export async function createMemeLiveRuntime({
       // after a sale), so every read that moves a position must carry its context slot and be at or past the landed slot
       // of the transaction it judges. A missing / unknown landed slot, a read without a context slot, a read behind the
       // landed slot, or an unreadable balance returns null: the position stays where it is and is re-read next tick.
-      const heldUnits = async (p, landedSlot) => {
-        if (landedSlot === null) {
+      // W69 round 5: every such read goes through the ONE reader (configured endpoints in order, minContextSlot, the
+      // first answer at or past the slot wins), and a landing whose status carried no slot is resolved from its
+      // confirmed transaction first. Unknown -> the position stays PENDING (EXIT_WAITING_FOR_SLOT in status when an exit
+      // is wanted) and is retried next tick.
+      const heldUnits = async (p, minSlot, phase) => {
+        if (minSlot === null) {
           stats.landedReadDeferred = (stats.landedReadDeferred ?? 0) + 1;
+          noteSlotWait(p, { phase: `${phase}_SLOT_UNKNOWN` });
           return null;
         }
-        try {
-          const { snapshots, contextSlot } = await readAccountSnapshotsWithContext(rpc, [p.tokenAta], { commitment: "confirmed", requireContextSlot: true });
-          if (!landedReadMayJudge({ contextSlot, landedSlot })) {
-            stats.landedReadDeferred = (stats.landedReadDeferred ?? 0) + 1;
-            return null;
-          }
-          return tokenAmountOf(snapshots[0], { mint: p.mint, owner: signer.publicKey });
-        } catch {
+        const read = await readHeldBalance(p, { minSlot });
+        if (!read.ok || !landedReadMayJudge({ contextSlot: read.contextSlot, landedSlot: minSlot })) {
+          stats.landedReadDeferred = (stats.landedReadDeferred ?? 0) + 1;
+          noteSlotWait(p, { phase: `${phase}_READ`, waitingForSlot: minSlot, lagging: read.lagging ?? [] });
           return null;
         }
+        clearSlotWait(p.positionId);
+        raiseFloor(minSlot);
+        return read.held;
       };
       for (const p of ledger.list()) {
         if (p.status === "PENDING_ENTRY") {
           const e = journal.get(p.entryTxSignature);
           if (e?.state === "LANDED") {
-            const entryLandedSlot = landedSlotOf(e);
-            const held = await heldUnits(p, entryLandedSlot);
+            const entryLandedSlot = await landedSlotFor(e);
+            const held = await heldUnits(p, entryLandedSlot, "ENTRY");
             if (held === null) continue;
             ledger.patch(p.positionId, {
               status: held > 0n ? "OPEN" : "CLOSED",
               heldUnits: held.toString(),
               openedAtMs: now,
-              entryLandedSlot: entryLandedSlot === null ? null : entryLandedSlot.toString(),
+              entryLandedSlot: entryLandedSlot.toString(),
+              lastLandedSlot: entryLandedSlot.toString(),
             });
           } else if (e && ["EXPIRED", "FAILED_ONCHAIN"].includes(e.state)) {
+            clearSlotWait(p.positionId);
             ledger.patch(p.positionId, { status: "ENTRY_ABANDONED" });
           }
         } else if (p.status === "PENDING_EXIT") {
@@ -1245,20 +1490,29 @@ export async function createMemeLiveRuntime({
             // Self-heal any un-journaled PENDING_EXIT so an exit can never wedge a live position.
             ledger.patch(p.positionId, { status: "OPEN", exitTxSignature: null });
           } else if (e.state === "LANDED") {
-            // Judged against the EXIT's landed slot: a lagging read would show the pre-sale balance (re-selling sold
-            // tokens) or, behind the buy, a false zero (stranding a half take-profit's remainder).
-            const held = await heldUnits(p, landedSlotOf(e));
+            // Judged at or past the EXIT's landed slot (and the position's newest earlier landing): a lagging read would
+            // show the pre-sale balance (re-selling sold tokens) or, behind the buy, a false zero.
+            const exitSlot = await landedSlotFor(e);
+            const before = exitSlot === null ? null : await positionMinSlot(p);
+            const minSlot = exitSlot === null ? null : maxSlot(exitSlot, before);
+            const held = await heldUnits(p, minSlot, "EXIT");
             if (held === null) continue;
             ledger.patch(p.positionId, {
               status: held > 0n ? "OPEN" : "CLOSED",
               heldUnits: held.toString(),
               exitTxSignature: null,
               exitRequested: held > 0n && p.exitRequested?.fraction === "all" ? p.exitRequested : null,
+              lastLandedSlot: minSlot.toString(),
             });
           } else if (["EXPIRED", "FAILED_ONCHAIN"].includes(e.state)) {
+            clearSlotWait(p.positionId);
             ledger.patch(p.positionId, { status: "OPEN", exitTxSignature: null });
           }
         }
+      }
+      for (const id of state.slotWaits.keys()) {
+        const p = ledger.get(id);
+        if (!p || !OPEN_STATES.has(p.status)) state.slotWaits.delete(id);
       }
       await reconcileOpenBalances(now);
       for (const p of ledger.list()) {
@@ -1463,6 +1717,11 @@ export async function createMemeLiveRuntime({
             stats: { ...ex.stats, ...stats, skipped: { ...stats.skipped }, recoveredAtStart },
             journal: ex.journal,
             positions: { open: by("OPEN"), pendingEntry: by("PENDING_ENTRY"), pendingExit: by("PENDING_EXIT"), closed: by("CLOSED"), abandoned: by("ENTRY_ABANDONED") },
+            // W69 round 5: why a position cannot move yet (EXIT_WAITING_FOR_SLOT when an exit is wanted): the slot it
+            // waits for and what each endpoint answered. Empty when nothing waits.
+            slotWaits: [...state.slotWaits.values()].map((w) => ({ ...w, laggingEndpoints: w.laggingEndpoints.map((l) => ({ ...l })) })),
+            exitWaitingForSlot: [...state.slotWaits.values()].filter((w) => w.status === "EXIT_WAITING_FOR_SLOT").map((w) => w.positionId),
+            slotFloor: slotFloor === null ? null : slotFloor.toString(),
             lastRefusals: ex.lastRefusals,
           },
         };

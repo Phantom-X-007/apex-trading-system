@@ -119,7 +119,7 @@ export function world(tune = {}) {
         history.push({ slot, key: k, prev: net.accounts.get(k) ?? null });
         net.accounts.set(k, v);
       }
-      confirmed.set(sig, { pre, post: net.accounts.get(PAYER).lamports, preTokenBalances: tokenBalance(mint, preUnits), postTokenBalances: tokenBalance(mint, held(net.accounts.get(ataOf(mint)))) });
+      confirmed.set(sig, { slot: Number(slot), pre, post: net.accounts.get(PAYER).lamports, preTokenBalances: tokenBalance(mint, preUnits), postTokenBalances: tokenBalance(mint, held(net.accounts.get(ataOf(mint)))) });
     }
   };
   /** The account as of `slot`: the current value replayed back through every landing write after that slot. */
@@ -149,7 +149,9 @@ export function world(tune = {}) {
     }
     return net.fetch(url, init);
   };
-  const rpcFetch = withConfirmedTx(commitmentFetch, PAYER, (sig) => confirmed.get(sig) ?? null);
+  // W69 round 5: getTransaction carries the real landed slot; `hiddenTx` makes it answer null (not confirmed anywhere yet).
+  const hiddenTx = new Set();
+  const rpcFetch = withConfirmedTx(commitmentFetch, PAYER, (sig) => (hiddenTx.has(sig) ? null : confirmed.get(sig) ?? null));
   const hung = [];
   const fetch = async (url, init) => {
     if (String(url) !== F.TIP_FLOOR_URL) return rpcFetch(url, init);
@@ -163,7 +165,7 @@ export function world(tune = {}) {
     net.setAccount(mint, { lamports: 1_461_600n, owner: S.SPL_TOKEN_PROGRAM_ID, data: mintData(options) });
     return mint;
   };
-  return { net, provider, value, landAll, fetch, ataOf, addMint, tune, finality, drop: (sig) => sims.delete(sig), releaseTip: () => hung.splice(0).forEach((resolve) => resolve()) };
+  return { net, provider, value, landAll, fetch, ataOf, addMint, tune, finality, hiddenTx, drop: (sig) => sims.delete(sig), releaseTip: () => hung.splice(0).forEach((resolve) => resolve()) };
 }
 
 export const liveEnv = (extra = {}) => ({

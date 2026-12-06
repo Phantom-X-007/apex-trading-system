@@ -196,7 +196,8 @@ test('R4 A-R4-1 (1B): a read behind the buy, or a buy whose landed slot is unkno
     await live.tick({ force: true });
     assert.deepEqual(live.ledger.list().map((q) => [q.status, q.heldUnits]), [['OPEN', '200000000000']]);
   }
-  // Landed slot unknown (the status carried no slot): no read judges it; the record waits.
+  // Landed slot unknown (the status carried no slot, R5: and getTransaction has it nowhere yet): no read judges it; the
+  // record waits. Once getTransaction confirms it, the slot is resolved and the record moves (R5 A-R5-2B).
   {
     const dir = temp(t);
     const w = world();
@@ -206,12 +207,17 @@ test('R4 A-R4-1 (1B): a read behind the buy, or a buy whose landed slot is unkno
     await live.onRecords([entryRecord(mint, clock)]);
     w.landAll();
     for (const status of w.net.signatureStatuses.values()) delete status.slot;
+    for (const sig of w.net.signatureStatuses.keys()) w.hiddenTx.add(sig);
     clock.now += 1_000;
     await live.tick({ force: true });
     const p = live.ledger.list()[0];
     assert.equal(p.status, 'PENDING_ENTRY');
     assert.equal(p.heldUnits, '0');
     assert.equal(live.statusFields().liveRisk.consecutiveLosses, 0);
+    w.hiddenTx.clear();
+    clock.now += 1_000;
+    await live.tick({ force: true });
+    assert.deepEqual(live.ledger.list().map((q) => [q.status, q.heldUnits]), [['OPEN', '200000000000']]);
   }
 });
 
@@ -262,9 +268,16 @@ test('R4 A-R4-1 (1C): an exit landing with an unknown slot keeps PENDING_EXIT (n
   const exitSig = live.ledger.list()[0].exitTxSignature;
   w.landAll();
   delete w.net.signatureStatuses.get(exitSig).slot;
+  w.hiddenTx.add(exitSig); // R5: nor has getTransaction confirmed it anywhere yet
   clock.now += 1_000;
   await live.tick({ force: true });
   assert.equal(live.ledger.list()[0].status, 'PENDING_EXIT');
+  assert.deepEqual(sides(w), ['BUY', 'SELL']);
+  // R5 A-R5-2B: once the exit's slot resolves from its confirmed transaction, the record settles (no re-sell).
+  w.hiddenTx.clear();
+  clock.now += 1_000;
+  await live.tick({ force: true });
+  assert.deepEqual(live.ledger.list().map((q) => [q.status, q.heldUnits]), [['CLOSED', '0']]);
   assert.deepEqual(sides(w), ['BUY', 'SELL']);
 });
 

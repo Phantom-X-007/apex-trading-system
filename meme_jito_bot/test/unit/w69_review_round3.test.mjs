@@ -119,7 +119,8 @@ test('R3 A-1 (1C): a lagging confirmed read plus the finality lag never closes a
   clock.now += 2_500; // past the M2 max hold: the exit build's confirmed read hits a failover one slot behind the buy
   w.finality.confirmedLag = 1;
   await live.tick({ force: true });
-  assert.equal(live.statusFields().live.lastRefusals[0].reason, 'EXIT_NOTHING_TO_SELL');
+  // R5: the lagging read is not trusted at all (it is behind the buy's landed slot): nothing is signed, the exit waits.
+  assert.equal(live.statusFields().live.lastRefusals[0].reason, 'EXIT_WAITING_FOR_SLOT');
   clock.now += 1_000;
   await live.tick({ force: true });
   const [p] = live.ledger.list();
@@ -141,12 +142,20 @@ test('R3 A-1: a finalized zero without a context slot, or with an unknown buy la
   assert.equal(await armed(a.w, a.dir, a.clock, a.logs), 0);
   assert.deepEqual(positions(a.dir).map((p) => [p.status, p.closedBy]), [['OPEN', undefined]]);
 
-  // (b) the record and its journal entry carry no usable landed slot
+  // (b) the record and its journal entry carry no usable landed slot (R5: nor do the risk ledger's delta rows, and
+  // getTransaction has not confirmed it anywhere: otherwise the slot would be resolved from them)
   const b = await heldInsideFinalityLag(t, 'r3-no-landed-slot');
   b.w.finality.lagSlots = 0;
   emptyAta(b.w, b.mint);
+  for (const bundle of b.w.net.calls.sentBundles) for (const sig of bundle.sigs) b.w.hiddenTx.add(sig);
+  const riskFile = join(b.dir, 'live_risk_ledger.jsonl');
+  const rows = readFileSync(riskFile, 'utf8').split('\n').filter(Boolean).map((r) => JSON.parse(r));
+  writeFileSync(riskFile, rows.map((r) => JSON.stringify({ ...r, slot: undefined })).join('\n') + '\n');
   const doc = JSON.parse(readFileSync(join(b.dir, 'live_positions.json'), 'utf8'));
-  for (const p of Object.values(doc.positions)) delete p.entryLandedSlot;
+  for (const p of Object.values(doc.positions)) {
+    delete p.entryLandedSlot;
+    delete p.lastLandedSlot;
+  }
   writeFileSync(join(b.dir, 'live_positions.json'), JSON.stringify(doc));
   for (const name of readdirSync(join(b.dir, 'live_journal')).filter((n) => n.endsWith('.json'))) {
     const entry = JSON.parse(readFileSync(join(b.dir, 'live_journal', name), 'utf8'));
