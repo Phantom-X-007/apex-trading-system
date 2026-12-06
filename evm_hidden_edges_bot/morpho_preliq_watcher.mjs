@@ -984,8 +984,22 @@ export function morphoDiscoveryRequestBudget(overlapBlocks, chunk) {
   const bound = BigInt(MORPHO_DISCOVERY_MAX_REQUESTS_BOUND);
   return Number(need < BigInt(MORPHO_DISCOVERY_MAX_REQUESTS) ? BigInt(MORPHO_DISCOVERY_MAX_REQUESTS) : need > bound ? bound : need);
 }
-/** Requests the overlap re-read leaves for the new blocks at the tip (at most this many; see the tail below). */
+/**
+ * The tip reserve while catching up (the new blocks alone need the whole budget or more). In steady state the reserve is
+ * every request the new blocks need at this cycle's span (morphoDiscoveryTipReserve; W68 round 3, P2-3: a fixed 2
+ * starved the tip whenever a cycle brought more than 2 x chunk new blocks, e.g. +30 blocks a cycle at 100 ms behind a
+ * 10-block provider cap).
+ */
 export const MORPHO_DISCOVERY_TIP_RESERVE = 2;
+/** The requests the tip reserve keeps for `newBlocks` new blocks at span `chunk`: ceil(newBlocks / chunk), >= 0. */
+export function morphoDiscoveryTipReserve(newBlocks, chunk) {
+  const n = BigInt(newBlocks);
+  const c = BigInt(chunk);
+  if (n <= 0n) return 0;
+  if (c < 1n) throw new SafetyError("INVALID_INPUT", "chunk must be >= 1");
+  const need = (n + c - 1n) / c;
+  return Number(need > BigInt(MORPHO_DISCOVERY_MAX_REQUESTS_BOUND) ? BigInt(MORPHO_DISCOVERY_MAX_REQUESTS_BOUND) : need);
+}
 /** Accepted reads after which a remembered refused span is forgotten and the chunk may probe above it again. */
 export const MORPHO_DISCOVERY_CEILING_FORGET_READS = 16;
 /** Consecutive DISCOVERY_HEAD_LAGGING cycles after which the stored range is dropped and the window read afresh. */
@@ -1017,10 +1031,16 @@ export const MORPHO_DISCOVERY_LAG_RESET_CYCLES = 64;
  *             needs more reads at this span; never above MORPHO_DISCOVERY_MAX_REQUESTS_BOUND); blocks below the window
  *             are dropped.
  *   tip       the re-read of the stored tail [fin, previous hi] never starves the new blocks: when the next re-read
- *             would leave fewer requests than the new blocks need (at most MORPHO_DISCOVERY_TIP_RESERVE), the re-read
- *             stops there and the new blocks up to the head are read, so the tip is scanned every cycle. `fin` then
- *             stays where the re-read stopped and the cycle reports DISCOVERY_BEHIND (never complete); the next cycle
- *             resumes the re-read at `fin`.
+ *             would leave fewer requests than the new blocks need (morphoDiscoveryTipReserve: ceil(new blocks / chunk);
+ *             MORPHO_DISCOVERY_TIP_RESERVE while catching up, when that alone is the whole budget), the re-read stops
+ *             there and the new blocks up to the head are read, so the tip is scanned every cycle.
+ *             `fin` then stays where the re-read stopped and the cycle reports DISCOVERY_BEHIND (never complete).
+ *   rolling   (W68 round 3, P2-3) a cut re-read leaves `cursor` where it stopped. When the whole tail cannot fit this
+ *             cycle's budget, the next cycle resumes the re-read at `cursor` (not at `fin`), so the overlap is re-read
+ *             end to end over consecutive cycles and a shallow reorg near the tip is seen within a few cycles instead
+ *             of only once it sinks to `fin`. A pass that reaches the previous hi clears `cursor` and the next pass
+ *             starts again at `fin` (the only start that moves `fin`). A cycle that started at `cursor` did not re-read
+ *             [fin, cursor) and is never complete (DISCOVERY_BEHIND).
  *
  * Invariant: when a cycle returns no error and no backlog, [lo, hi] is the whole window and the borrowers are exactly
  * those of a stateless scan of that window at this head, as long as no reorg replaces a block more than `overlapBlocks` below the
@@ -1091,29 +1111,46 @@ async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumbe
       }
     }
   };
+  let midTail = false;
   try {
     const hiBefore = st.hi;
-    for (let from = st.fin > start ? st.fin : start; from <= head;) {
+    const tail0 = st.fin > start ? st.fin : start;
+    let from = tail0;
+    const newBlocks = head > hiBefore ? head - hiBefore : 0n;
+    if (typeof st.cursor === "bigint" && st.cursor > tail0 && st.cursor <= hiBefore) {
+      // resume the rolling re-read where the last cut left it, unless this cycle can afford the whole tail from `fin`
+      const tailNeed = morphoDiscoveryTipReserve(hiBefore + 1n - tail0, st.chunk) + morphoDiscoveryTipReserve(newBlocks, st.chunk);
+      if (tailNeed > budget) {
+        from = st.cursor;
+        midTail = true;
+      }
+    }
+    st.cursor = null;
+    while (from <= head) {
       if (!rereadCut && from <= hiBefore && head > hiBefore) {
         // the tip first: stop the re-read where it would leave the new blocks without their requests
-        const tipNeed = (head - hiBefore + st.chunk - 1n) / st.chunk;
-        const reserve = tipNeed > BigInt(MORPHO_DISCOVERY_TIP_RESERVE) ? MORPHO_DISCOVERY_TIP_RESERVE : Number(tipNeed);
+        // steady state (the new blocks fit this cycle's budget): reserve every request they need. Catch-up (they do
+        // not): keep the small fixed reserve so the short overlap re-read and the new blocks are read as one contiguous
+        // pass, which moves `fin` along with `hi` (a full reserve would take the whole budget and never settle `fin`)
+        const tipNeed = morphoDiscoveryTipReserve(newBlocks, st.chunk);
+        const reserve = tipNeed < budget ? tipNeed : MORPHO_DISCOVERY_TIP_RESERVE;
         if (requests + 1 + reserve > budget) {
           rereadCut = true;
+          st.cursor = from; // the next cycle resumes the re-read here (rolling), not at `fin`
           from = hiBefore + 1n;
           continue;
         }
       }
       const [, b] = await readChunk(from, head, false);
       if (b > st.hi) st.hi = b;
-      if (!rereadCut) {
-        // `fin` moves only over a contiguous re-read: never past a stored block this cycle skipped
+      if (!rereadCut && !midTail) {
+        // `fin` moves only over a contiguous re-read from `fin`: never past a stored block this cycle skipped
         const settled = b + 1n < deep ? b + 1n : deep;
         if (settled > st.fin) st.fin = settled;
       }
       from = b + 1n;
     }
-    if (rereadCut) throw new SafetyError("DISCOVERY_BEHIND", `the reorg-overlap re-read stopped at block ${st.fin} to scan the tip; it resumes next cycle`);
+    if (rereadCut) throw new SafetyError("DISCOVERY_BEHIND", `the reorg-overlap re-read stopped at block ${st.cursor ?? st.fin} to scan the tip; it resumes there next cycle`);
     if (st.hi > head) {
       // this head is behind the last scan (a lagging endpoint): the answer is this head's window, nothing above it
       for (const blk of st.byBlock.keys()) if (blk > head) st.byBlock.delete(blk);
@@ -1126,6 +1163,7 @@ async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumbe
       if (b >= deep && shallow < st.fin) st.fin = shallow;
       if (halved) break;
     }
+    if (midTail) throw new SafetyError("DISCOVERY_BEHIND", `the rolling reorg-overlap re-read pass reached the tip; the next pass restarts at block ${st.fin}`);
   } catch (e) {
     error = { code: e?.code || "DISCOVERY_FAILED", detail: String(e?.message ?? e).slice(0, 120) };
   }

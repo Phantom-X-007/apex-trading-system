@@ -1764,6 +1764,9 @@ export function landedRollupFeeWei(rec, rc) {
  * W67 KEEPERS-A-2: validate a plan's optional realised-reward probe { to, data, scaleNum, scaleDen } into its journal
  * form (strings only). `data` is a uint256 view call (e.g. balanceOf(beneficiary), vat.dai(beneficiary)); the realised
  * reward in native wei is (value at the receipt block - value one block earlier) x scaleNum / scaleDen.
+ * Optional `chargeUnknown: true` (W68): a reading that cannot be taken (every endpoint failed, a malformed / empty
+ * return, a block-hash mismatch) is charged as a whole-gas SUCCESS_NET_LOSS instead of the default "unknown: no charge,
+ * no streak reset". Absent / false keeps the default.
  */
 export function normalizeRealizedProbe(p) {
   if (p === undefined || p === null) return null;
@@ -1775,7 +1778,8 @@ export function normalizeRealizedProbe(p) {
   const num = big(p.scaleNum);
   const den = big(p.scaleDen);
   if (num <= 0n || den <= 0n) throw new LiveSignerError("PLAN_INVALID", "realizedProbe.scaleNum / scaleDen must be positive integers");
-  return { to: lc(p.to), data, scaleNum: num.toString(), scaleDen: den.toString() };
+  if (p.chargeUnknown !== undefined && typeof p.chargeUnknown !== "boolean") throw new LiveSignerError("PLAN_INVALID", "realizedProbe.chargeUnknown must be true or false");
+  return { to: lc(p.to), data, scaleNum: num.toString(), scaleDen: den.toString(), ...(p.chargeUnknown === true ? { chargeUnknown: true } : {}) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2228,7 +2232,8 @@ function createNonceMark(file, fsImpl) {
  *   breaker: { check() -> { ok, reason }, recordRevert({ chainId, gasCostWei, outcome, hash }),
  *              recordSuccess({ chainId, gasCostWei, expectedProfitWei, realizedProfitWei, hash }) }
  *     recordRevert outcomes (W67): REVERTED (gasUsed x effectiveGasPrice), SUCCESS_NET_LOSS (mined status 1 whose measured
- *     realised reward was below its gas: gas - reward), UNKNOWN_OUTCOME (nonce consumed, no receipt on any endpoint:
+ *     realised reward was below its gas: gas - reward; W68: with no probe, a landed cost above the gated expected profit:
+ *     cost - expected; a chargeUnknown probe that could not be read: the whole cost), UNKNOWN_OUTCOME (nonce consumed, no receipt on any endpoint:
  *     gasLimit x maxFeePerGas). A measured winner calls recordSuccess and is never charged.
  */
 export async function openEvmLiveSession({ config, env = process.env, stateDir, deps = {} }) {
@@ -2458,8 +2463,22 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       stats.succeeded += 1;
       realized = await realizedProfitOf(ch, rec, rc, servedBy);
       if (realized.probed && realized.wei === null) {
-        // the reward could not be measured: never reset the revert streak on an unproven win (and never charge a winner)
         emit("LIVE_TX_REALIZED_UNKNOWN", { chainId, hash: rec.hash, nonce: rec.nonce, gasCostWei: gasCostWei.toString() });
+        if (rec.realizedProbe?.chargeUnknown === true && gasCostWei > 0n) {
+          // W68: this probe fails toward the breaker: an unreadable reward is charged as if it delivered nothing
+          netLossWei = gasCostWei;
+          stats.netLoss = (stats.netLoss ?? 0) + 1;
+          breaker.recordRevert({ chainId, gasCostWei: netLossWei, outcome: "SUCCESS_NET_LOSS", hash: rec.hash });
+        }
+        // default: the reward could not be measured: never reset the revert streak on an unproven win (and never charge
+        // a winner)
+      } else if (!realized.probed && expectedProfitWei !== null && gasCostWei > expectedProfitWei) {
+        // W68: no probe, but the landed cost (gas at the price actually paid plus the rollup fee the receipt shows)
+        // exceeds the profit the plan was gated on (for a V3 plan, the signed on-chain minProfit floor): a delayed
+        // inclusion at the signed maxFeePerGas or an L1 data-fee spike made it a loss by the plan's own numbers
+        netLossWei = gasCostWei - expectedProfitWei;
+        stats.netLoss = (stats.netLoss ?? 0) + 1;
+        breaker.recordRevert({ chainId, gasCostWei: netLossWei, outcome: "SUCCESS_NET_LOSS", hash: rec.hash });
       } else if (realized.probed && gasCostWei > realized.wei) {
         // KEEPERS-A-2: it succeeded but delivered less than its gas -> the net loss is charged like reverted gas
         netLossWei = gasCostWei - realized.wei;
@@ -2777,10 +2796,13 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         });
         maxFee = maxFeeBase + priority;
       } else {
-        // inclusive cap (every other bot, unchanged): maxFeePerGas <= maxFeeWei, a cap-pinned bid shrinks to the headroom
+        // inclusive cap (every other bot): maxFeePerGas <= maxFeeWei, a cap-pinned bid shrinks to the headroom. The bid
+        // keeps the minimum net profit too (W68 round 3): a plan whose pre-tip net clears the floor never bids itself
+        // under it (NET_BELOW_MIN) by a flat profit share.
         priority = computePriorityBid({
           expectedProfitWei: profitAfterFeeWei, gasLimit, baseFeeWei: windowBaseFee, minPriorityWei: c.minPriorityFeeWei,
           maxPriorityWei: c.maxPriorityFeeWei, bidBps: config.priorityBidBps ?? 0, hintWei: plan.priorityFeeHintWei ?? null,
+          minNetProfitWei: c.minNetProfitWei,
         });
         if (windowBaseFee + priority > c.maxFeeWei) priority = c.maxFeeWei - windowBaseFee;
         maxFee = baseHeadroom + priority;

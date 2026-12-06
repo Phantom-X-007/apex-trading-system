@@ -34,6 +34,7 @@ import {
   encodeFunctionCall,
   encodeVerifyDebtMax,
   isWrappedNativeToken,
+  NATIVE,
   parseRouteTable,
   usdMicroToWei,
 } from "../keepers_evm/executor_v3_encoder.mjs";
@@ -80,6 +81,15 @@ export function armedChainRefusal(chainId) {
  * (a malformed value refuses the start); any other chain's is read on demand and a malformed one is null.
  */
 export function nativeUsdResolver(env, chainIds) {
+  // W68 round 3 follow-up: a per-chain key whose suffix is not the canonical decimal chain id (HIDDEN_EDGES_NATIVE_USD_08453,
+  // _0x2105, _8453 ) is never read by the lookup below, so the owner's price would silently fall back to the global one:
+  // refuse it instead
+  for (const [k, v] of Object.entries(env ?? {})) {
+    const m = /^HIDDEN_EDGES_NATIVE_USD_(.+)$/.exec(k);
+    if (m && String(v ?? "").trim() !== "" && !(/^[1-9]\d{0,15}$/.test(m[1]) && Number.isSafeInteger(Number(m[1])))) {
+      throw new LiveSignerError("CONFIG_INVALID", `${k.slice(0, 48)}: the suffix must be the decimal chain id with no leading zeros (e.g. HIDDEN_EDGES_NATIVE_USD_8453)`);
+    }
+  }
   const ids = [...new Set([...chainIds].filter((cid) => strictInt(cid, 1, Number.MAX_SAFE_INTEGER)))];
   const perChainEnv = { ...env, HIDDEN_EDGES_NATIVE_USD: "" };
   const single = ids.length === 1 ? ids[0] : null;
@@ -348,27 +358,81 @@ export function createSimRevertCooldown({ maxCycles = SIM_REVERT_COOLDOWN_MAX_CY
 
 const SEL_BALANCE_OF = functionSelector("balanceOf(address)");
 
+export const EULER_PROFIT_ACCOUNTS = Object.freeze(["$OWNER", "$LIQUIDATOR"]);
+
+/**
+ * Which account an Euler route's surplus lands in (W68 round 3, P1-1): route `profitAccount` is "$OWNER" (the signer
+ * EOA) or "$LIQUIDATOR" (the EVC sub-account owner XOR EULER_LIQUIDATOR_SUB_ID). A sub-account other than 0 is an
+ * address with no key: only EVC-aware vault shares held there can be moved by the owner (through the EVC), a plain
+ * ERC-20 (USDC, WETH...) sent there is stuck. So "$LIQUIDATOR" is accepted for a plain token only when the sub-account
+ * IS the owner (id 0); a route vault (the liability vault or a listed collateral) may use either. Default: "$LIQUIDATOR"
+ * for a route vault's shares, "$OWNER" for every plain ERC-20.
+ */
+export function eulerProfitAccount(route, { liquidator, owner, liabilityVault = null }) {
+  const token = lc(route?.profitToken);
+  const vaults = new Set([lc(liabilityVault), ...(Array.isArray(route?.collaterals) ? route.collaterals : []).map(lc)].filter((v) => isValidAddress(v)));
+  const isRouteVault = vaults.has(token);
+  const raw = route?.profitAccount;
+  if (!absent(raw) && !EULER_PROFIT_ACCOUNTS.includes(raw)) throw new LiveSignerError("ROUTES_INVALID", 'route profitAccount must be "$OWNER" or "$LIQUIDATOR"');
+  const which = absent(raw) ? (isRouteVault ? "$LIQUIDATOR" : "$OWNER") : raw;
+  if (which === "$OWNER") return lc(owner);
+  if (!isRouteVault && lc(liquidator) !== lc(owner)) {
+    throw new LiveSignerError("ROUTES_INVALID", "PROFIT_ACCOUNT_UNSPENDABLE: a plain ERC-20 profitToken cannot be left in a liquidator sub-account other than 0 (no key spends it); use profitAccount \"$OWNER\"");
+  }
+  return lc(liquidator);
+}
+
 /**
  * The realised-reward probe of an Euler plan (W67 KEEPERS-A-2 form, read by the signer at the receipt block and the
- * block before): balanceOf(liquidator sub-account) of the route's `profitToken`, the token the unwind leaves the
- * surplus in, valued in native wei. The chain's wrapped native token counts 1:1; any other token needs
+ * block before): balanceOf(profit account, see eulerProfitAccount) of the route's `profitToken`, the token the unwind
+ * leaves the surplus in, valued in native wei. The chain's wrapped native token counts 1:1; any other token needs
  * `profitTokenDecimals` (an integer in [0, 36]) and `profitTokenPriceUsd` (a decimal string) and the chain's native
  * price: wei = delta x priceMicro x 1e18 / (10^decimals x nativeUsdMicro). Required: a route without one is refused
  * (NO_REALIZED_PROBE), so every mined Euler batch that delivered less than its gas is charged to the breaker as
- * SUCCESS_NET_LOSS. A probe that names the wrong token reads 0 and charges the whole gas: it fails toward the breaker.
+ * SUCCESS_NET_LOSS. The native-currency sentinel (0xeeee...) has no balanceOf and is refused; the runner checks at
+ * session open that every route's profitToken answers balanceOf. The probe is `chargeUnknown`: a reading the signer
+ * cannot take is charged as the whole gas, so a mis-targeted probe fails toward the breaker, never past it.
  */
-export function eulerRealizedProbe(route, { chainId, liquidator, nativeUsdMicro }) {
+export function eulerRealizedProbe(route, { chainId, liquidator, owner = liquidator, liabilityVault = null, nativeUsdMicro }) {
   const token = route?.profitToken;
   if (absent(token)) throw new LiveSignerError("NO_REALIZED_PROBE", "the Euler route needs profitToken (the token its unwind leaves the surplus in)");
   if (!isValidAddress(token)) throw new LiveSignerError("ROUTES_INVALID", "route profitToken must be a valid non-zero address");
-  const data = `${SEL_BALANCE_OF}${lc(liquidator).replace(/^0x/, "").padStart(64, "0")}`;
-  if (isWrappedNativeToken(chainId, token)) return { to: lc(token), data, scaleNum: 1n, scaleDen: 1n };
+  if (lc(token) === NATIVE) throw new LiveSignerError("ROUTES_INVALID", "route profitToken may not be the native-currency sentinel (it has no balanceOf); name the ERC-20 the unwind leaves");
+  const account = eulerProfitAccount(route, { liquidator, owner, liabilityVault });
+  const data = `${SEL_BALANCE_OF}${account.replace(/^0x/, "").padStart(64, "0")}`;
+  if (isWrappedNativeToken(chainId, token)) return { to: lc(token), data, scaleNum: 1n, scaleDen: 1n, chargeUnknown: true };
   if (!strictInt(route.profitTokenDecimals, 0, 36)) throw new LiveSignerError("ROUTES_INVALID", "route profitTokenDecimals must be an integer in [0, 36]");
   if (typeof route.profitTokenPriceUsd !== "string") throw new LiveSignerError("ROUTES_INVALID", "route profitTokenPriceUsd must be a decimal string");
   const priceMicro = parseDecimalToScaled("profitTokenPriceUsd", route.profitTokenPriceUsd, 6);
   if (typeof priceMicro !== "bigint" || priceMicro <= 0n) throw new LiveSignerError("ROUTES_INVALID", "route profitTokenPriceUsd must be > 0");
   if (typeof nativeUsdMicro !== "bigint" || nativeUsdMicro <= 0n) throw new LiveSignerError("NO_NATIVE_PRICE", "the realized probe needs this chain's native USD price");
-  return { to: lc(token), data, scaleNum: priceMicro * 10n ** 18n, scaleDen: 10n ** BigInt(route.profitTokenDecimals) * nativeUsdMicro };
+  return { to: lc(token), data, scaleNum: priceMicro * 10n ** 18n, scaleDen: 10n ** BigInt(route.profitTokenDecimals) * nativeUsdMicro, chargeUnknown: true };
+}
+
+/**
+ * Session-open check (W68 round 3, P1-1): every Euler route that names a profitToken must name a contract that answers
+ * balanceOf(profit account) with one uint256 word on the armed Euler chain. A codeless address (an EOA, a typo, the
+ * native sentinel) answers "0x", which the signer could never read: the armed start is refused instead. Returns the
+ * problems (empty when every route answers); routes without profitToken are left to the per-plan NO_REALIZED_PROBE.
+ */
+export async function eulerProfitTokenProblems({ routes, chainId, ethCall, signerAddress, liquidatorSubAccountId }) {
+  const problems = [];
+  const liquidator = evcSubAccount(signerAddress, liquidatorSubAccountId);
+  for (const [vault, route] of routes ?? new Map()) {
+    if (absent(route?.profitToken)) continue;
+    const where = `HIDDEN_EDGES_EULER_ROUTES_JSON.${vault.slice(0, 42)}`;
+    try {
+      if (!isValidAddress(route.profitToken)) throw new LiveSignerError("ROUTES_INVALID", "profitToken must be a valid non-zero address");
+      if (lc(route.profitToken) === NATIVE) throw new LiveSignerError("ROUTES_INVALID", "profitToken may not be the native-currency sentinel");
+      const account = eulerProfitAccount(route, { liquidator, owner: signerAddress, liabilityVault: vault });
+      const ret = await ethCall(chainId, { to: route.profitToken, data: `${SEL_BALANCE_OF}${account.replace(/^0x/, "").padStart(64, "0")}` });
+      if (typeof ret !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(ret)) throw new LiveSignerError("PROFIT_TOKEN_NO_CODE", "profitToken did not answer balanceOf with one uint256 word (no contract at that address?)");
+    } catch (err) {
+      const msg = String(err?.message ?? "");
+      problems.push(`${where}: ${(err instanceof LiveSignerError ? msg : `PROFIT_TOKEN_UNREADABLE: ${msg}`).slice(0, 200)}`);
+    }
+  }
+  return problems;
 }
 
 const collateralVaultsOf = (plan) => [...new Set((plan.steps ?? []).filter((s) => s?.op === "Vault.liquidate").map((s) => lc(s.collateral)))];
@@ -433,7 +497,7 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
       const listed = new Set((Array.isArray(route.collaterals) ? route.collaterals : []).map(lc));
       if (collaterals.some((c) => !listed.has(c))) throw new LiveSignerError("COLLATERAL_NOT_LISTED", "a collateral leg is not in this route's collaterals");
       if (!absent(route.minYieldBps) && !strictInt(route.minYieldBps, 1, 10_000)) throw new LiveSignerError("ROUTES_INVALID", "minYieldBps must be an integer in (0, 10000]");
-      const realizedProbe = eulerRealizedProbe(route, { chainId, liquidator, nativeUsdMicro: chainNativeUsd });
+      const realizedProbe = eulerRealizedProbe(route, { chainId, liquidator, owner: signerAddress, liabilityVault: p.vault, nativeUsdMicro: chainNativeUsd });
       ready.push({ p, id, coolKey, route, liquidator, collaterals, expectedProfitWei, realizedProbe, minYieldBps: BigInt(route.minYieldBps ?? 9_950) });
     } catch (err) {
       fail(id, err);

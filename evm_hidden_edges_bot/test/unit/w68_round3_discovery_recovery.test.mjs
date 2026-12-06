@@ -294,7 +294,9 @@ const sentCount = (mock) => mock.state.relayLog.length + mock.state.sequencerLog
 
 async function withArmed({ euler, onCall }, run) {
   const dir = tempDir();
-  const mock = createMockEvm({ chainId: 1, executor: EXECUTOR, baseFeeWei: 5n * GWEI, onCall });
+  // the route's profit token is a contract that answers balanceOf (checked at session open since W68 round 3)
+  const token = (c) => (c.to === "0x0000000000000000000000000000000000000010" && String(c.data).startsWith(SG.functionSelector("balanceOf(address)")) ? { result: `0x${w64(0n)}` } : null);
+  const mock = createMockEvm({ chainId: 1, executor: EXECUTOR, baseFeeWei: 5n * GWEI, onCall: (c) => onCall(c) ?? token(c) });
   try {
     const keyFile = writeKeyFile(dir);
     const env = {

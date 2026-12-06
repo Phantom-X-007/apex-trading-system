@@ -195,6 +195,9 @@ const firstOf = (...handlers) => (call) => {
 };
 const sentCount = (mock) => mock.state.relayLog.length + mock.state.sequencerLog.length;
 
+/** The Euler routes' profit token (USDC) is a contract: balanceOf answers one word (W68 round 3: checked at session open). */
+const profitTokenBalance = ({ to, data }) => (to === USDC && String(data).startsWith(SG.functionSelector("balanceOf(address)")) ? { result: `0x${w64(0n)}` } : null);
+
 /** Open an armed session on one chain against the in-memory EVM, relay and sequencer, and hand it to `run`. */
 async function withArmed({ chainId = 1, morpho = null, euler = null, env: extra = {}, onCall = () => null, wrapFetch = (f) => f, baseFeeWei = null }, run) {
   const dir = tempDir();
@@ -203,7 +206,7 @@ async function withArmed({ chainId = 1, morpho = null, euler = null, env: extra 
     chainId, executor: EXECUTOR, baseFeeWei: baseFeeWei ?? (chainId === 1 ? 5n * GWEI : 10_000_000n),
     onCall: (c) => {
       calls.push(c.to);
-      return onCall(c);
+      return onCall(c) ?? profitTokenBalance(c);
     },
   });
   try {

@@ -211,10 +211,11 @@ describe("W68 round 5 P1-2a: Euler EOA batches only where there is no L1 data fe
     assert.deepEqual(ok.skipped, []);
     const probe = ok.plans[0].realizedProbe;
     assert.equal(probe.to, USDC);
-    assert.equal(probe.data, `${SG.functionSelector("balanceOf(address)")}${liquidator.slice(2).padStart(64, "0")}`, "balanceOf(liquidator sub-account)");
+    // W68 round 3 (P1-1): a plain ERC-20 surplus is read at the owner EOA (a sub-account 255 address has no key)
+    assert.equal(probe.data, `${SG.functionSelector("balanceOf(address)")}${signer.address.slice(2).toLowerCase().padStart(64, "0")}`, "balanceOf(owner)");
     assert.equal(probe.scaleNum, 1_000_000n * 10n ** 18n);
     assert.equal(probe.scaleDen, 10n ** 6n * ETH_USD);
-    assert.deepEqual(SG.normalizeRealizedProbe(probe), { to: USDC, data: probe.data, scaleNum: probe.scaleNum.toString(), scaleDen: probe.scaleDen.toString() }, "the signer accepts it");
+    assert.deepEqual(SG.normalizeRealizedProbe(probe), { to: USDC, data: probe.data, scaleNum: probe.scaleNum.toString(), scaleDen: probe.scaleDen.toString(), chargeUnknown: true }, "the signer accepts it");
     // 1 USDC of surplus = 1/3000 ETH
     assert.equal((1_000_000n * probe.scaleNum) / probe.scaleDen, 10n ** 18n / 3_000n);
     const weth = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";

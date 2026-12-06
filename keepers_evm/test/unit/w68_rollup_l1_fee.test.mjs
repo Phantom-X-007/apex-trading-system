@@ -385,7 +385,8 @@ test("landed cost: a mined rollup transaction is accounted at gas + the receipt'
     const gas = 210_000n * 12n * GWEI;
     const bound = carry(10n ** 12n) + 5n;
     // 1. the receipt reports what the chain actually debited for L1 data
-    let r = await session.executeOne(plan(mock, { id: "a" }));
+    // (expected profit above the landed cost: W68 round 3 charges a probe-less win that cost more than its gated profit)
+    let r = await session.executeOne(plan(mock, { id: "a", expectedProfitWei: 10n ** 16n }));
     mock.mine(r.txHash, 1);
     mock.state.receipts.get(r.txHash).l1Fee = S.toQuantity(9n * 10n ** 11n);
     assert.equal((await session.reconcile(8453)).gasCostWei, (gas + 9n * 10n ** 11n + 5n).toString(), "gas + receipt l1Fee + operator-fee bound");

@@ -36,6 +36,7 @@ import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 const HIDDEN_EDGES_SOAK_METRICS = new SoakMetrics();
 import {
   SCAN_ONLY_REASON, TWELVE_SECOND_CHAIN_IDS, armedChainRefusal, buildEulerEvcPlans, createSimRevertCooldown, buildMorphoPreLiqPlans, eulerChainRefusal,
+  eulerProfitTokenProblems,
   hiddenEdgesLiveSpec, isArmedExecutionChain, loadHiddenEdgesRoutes, nativeUsdResolver,
 } from "./hidden_edges_live_plans.mjs";
 import { usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
@@ -1799,6 +1800,24 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
       },
     },
   });
+  // W68 round 3 (P1-1): every Euler route's profitToken must be a contract that answers balanceOf on the armed Euler
+  // chain, or the realised-reward probe could never be read; refuse the armed start rather than sign blind.
+  const eulerChain = cfg.euler?.enabled ? cfg.euler.chainId : null;
+  if (eulerChain !== null && armedConfig.chains.has(eulerChain) && eulerChainRefusal(eulerChain) === null && routes.euler.size) {
+    let problems;
+    try {
+      problems = await eulerProfitTokenProblems({
+        routes: routes.euler, chainId: eulerChain, ethCall: session.ethCall, signerAddress: session.signerAddress,
+        liquidatorSubAccountId: cfg.euler.liquidatorSubAccountId,
+      });
+    } catch (err) {
+      problems = [`PROFIT_TOKEN_UNREADABLE: ${String(err?.message ?? "").slice(0, 160)}`];
+    }
+    if (problems.length) {
+      session.close();
+      throw new LiveSignerError("CONFIG_INVALID", `Euler route profitToken check failed (nothing was signed): ${problems.slice(0, 4).join("; ")}`);
+    }
+  }
   const executorByChain = new Map([...armedConfig.chains.values()].filter((c) => c.executorV3).map((c) => [c.chainId, c.executorV3]));
   // Armed chains this bot only scans: the shared signer has no L1 fee model for them (isArmedExecutionChain). The
   // scan plane, alerts and dry-run output on them are unchanged.

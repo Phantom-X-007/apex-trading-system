@@ -71,20 +71,30 @@ Scanners that are not configured report `UNCONFIGURED` (never a crash). Run one 
   `MORPHO_DISCOVERY_BLOCKS` adds borrowers seen in recent `Borrow` logs: default one day of blocks at `MORPHO_BLOCK_TIME_MS`,
   capped at 10,000 (7,200 at 12 s), `0` = off) plus `MORPHO_NATIVE_PRICE_USD` for gas in USD. A position is priced with the
   `PreLiquidation` contract's own `preLiquidationOracle`, which can differ from the market's oracle. In the loop, discovery is
-  incremental: after the first window a market is asked only for its new blocks plus a 64-block overlap that is re-read and
-  replaced every cycle (a `Borrow` a short reorg moved or removed follows it). Every request is at most the span the provider
-  accepts (a range-limit answer halves the span and retries, so a lag larger than the provider's cap is walked in chunks;
-  every accepted read doubles the span back toward the window, and a refused span is asked again only after 16 accepted
-  reads, so a burst of range-limit answers never leaves discovery permanently behind), at most 16 `eth_getLogs` per market
-  per cycle. No window above the cycle's head is ever asked: a lagging endpoint whose head is below the range already
+  incremental: after the first window a market is asked only for its new blocks plus a reorg overlap that is re-read and
+  replaced (a `Borrow` a short reorg moved or removed follows it). The overlap is 64 blocks at 12 s kept as time
+  (`morphoDiscoveryOverlapBlocks`: 384 at 2 s, 3,072 at 250 ms, never above the window). Every request is at most the span
+  the provider accepts (a range-limit answer halves the span and retries, so a lag larger than the provider's cap is walked
+  in chunks; every accepted read doubles the span back toward the window, and a refused span is asked again only after 16
+  accepted reads, so a burst of range-limit answers never leaves discovery permanently behind). The per-market, per-cycle
+  `eth_getLogs` budget is 16, scaled up to cover the overlap at the provider's span (`morphoDiscoveryRequestBudget`, at most
+  128). The new blocks at the tip are always read first (their requests are reserved: ceil(new blocks / span)); when the
+  rest of the budget cannot re-read the whole overlap, the re-read stops, the cycle is not complete, and the next cycle
+  resumes the re-read where it stopped (a rolling cursor), so the whole overlap is re-read over a few consecutive cycles.
+  No window above the cycle's head is ever asked: a lagging endpoint whose head is below the range already
   scanned reads nothing and reports `DISCOVERY_HEAD_LAGGING` (never complete) until its head reaches that range (after 64
   such cycles in a row the window of its own head is read afresh). A "beyond current head" answer is an error, never a
   range limit. Window blocks not read yet are reported as `discoveryBacklogBlocks` and read by
   the next cycles; a failed read is reported in `discoveryErrors` and keeps the borrowers already known. Reorgs deeper than
-  64 blocks are outside this guarantee. A single `--once` run on a provider that caps the range reads the newest accepted
+  the overlap are outside this guarantee. A single `--once` run on a provider that caps the range reads the newest accepted
   span only (the backlog is reported); the loop completes it.
 - **Euler:** `EULER_EVC`, `EULER_VAULTS`, and owners via `EULER_OWNERS` / `EULER_OWNERS_FILE`; `EULER_LIQUIDATOR_OWNER` is an
-  address only (never a key).
+  address only (never a key). Armed, each `HIDDEN_EDGES_EULER_ROUTES_JSON` route names its `profitToken` and where the surplus
+  lands (`profitAccount`: `"$OWNER"`, the signer EOA, the default for a plain ERC-20; `"$LIQUIDATOR"`, the default only for a
+  route vault's shares). A liquidator sub-account other than 0 (`EULER_LIQUIDATOR_SUB_ID`, default 255) is an address with no
+  key: a plain ERC-20 left there is stuck, so `"$LIQUIDATOR"` with a plain token is refused. The armed start checks that every
+  `profitToken` answers `balanceOf` (a codeless address or the `0xeeee…` native sentinel refuses it), and a reward reading that
+  cannot be taken is charged to the breaker.
 
 ## Reading an alert
 
