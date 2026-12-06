@@ -1,9 +1,15 @@
-/** Snapshot/adapter inputs are read-only. The output is unsigned and tied to the simulated HyperEVM head. */
+/**
+ * Snapshot/adapter inputs are read-only. The output is unsigned and tied to the simulated HyperEVM head.
+ * Feed ids (reserve / position `feed`, the keys of snapshot.currentPricesWad and of update.prices) are compared by
+ * canonicalId (v3_split_swap_router.mjs), never by raw spelling: a 32-byte feed id is one feed under any case, with or
+ * without 0x. A price table that spells one feed twice, or holds a key that is not an id, gives no plan.
+ */
 import { Interface, isAddress, isHexString, keccak256, MaxUint256, toQuantity, ZeroAddress } from "ethers";
 import { MULTICALL3, ORACLE_PRICE_SCALE, WAD, positionHealth } from "../morpho_scanner.mjs";
 import { checkCoreOracle, FELIX_IFACE } from "../felix_cdp_keeper.mjs";
 import { revertDataOf } from "../hyperevm_common.mjs";
 import { ceilDiv, optimizeFlashloan, positive, priorityBid, repriceBaseMarket } from "./v3_flashloan_optimizer.mjs";
+import { canonicalId } from "./v3_split_swap_router.mjs";
 
 export const LIVE_ORDER_CAPABLE = false;
 export const DEFAULT_ORACLE_PUSH_ARMED = "0";
@@ -23,16 +29,31 @@ const time = (t) => Number.isSafeInteger(t) && t >= 0;
 const same = (a, b) => a.toLowerCase() === b.toLowerCase();
 const plainStep = (target, callData) => ({ target, callData, tokenIn: ZeroAddress, tokenOut: ZeroAddress, mode: 0, amountIn: 0n, patchOffset: 0n });
 
+/** { feedId: entry } re-keyed by canonicalId; null when a key is not an id or one feed is spelled twice (ambiguous). */
+function feedBook(byFeed) {
+  if (!byFeed || typeof byFeed !== "object") return null;
+  const book = new Map();
+  for (const [feed, entry] of Object.entries(byFeed)) {
+    const key = canonicalId(feed);
+    if (!key || book.has(key)) return null;
+    book.set(key, entry);
+  }
+  return book;
+}
+
+/** The entry of `feed` in a feedBook (every book here is keyed by canonicalId). */
+const priceAt = (book, feed) => book.get(canonicalId(feed));
+
 function reserveValue({ feed, amount, unit }, prices) {
-  const price = prices.get(feed);
+  const price = priceAt(prices, feed);
   if (!positive(amount) || !positive(unit) || UNIT_SCALE % unit !== 0n || !positive(price)) throw new RangeError("invalid reserve");
   return amount * price * (UNIT_SCALE / unit);
 }
 
 function pendingMarket(snapshot, prices) {
   const { market, protocol, collateralReserve, debtReserve } = snapshot;
-  const collateralPrice = prices.get(collateralReserve.feed);
-  const debtPrice = prices.get(debtReserve.feed);
+  const collateralPrice = priceAt(prices, collateralReserve.feed);
+  const debtPrice = priceAt(prices, debtReserve.feed);
   reserveValue(collateralReserve, prices);
   reserveValue(debtReserve, prices);
   const num = collateralReserve.unit * debtPrice;
@@ -57,10 +78,11 @@ function pendingMarket(snapshot, prices) {
     return sum + reserveValue(reserve, prices) * threshold;
   }, 0n);
   // V3.2 close-factor and dust limits are evaluated at the PUSHED prices: Aave reads its oracle after the update step.
-  const before = new Map(Object.entries(snapshot.currentPricesWad));
+  const before = feedBook(snapshot.currentPricesWad);
+  if (!before) return null;
   const debtValueBefore = snapshot.debtPositions.reduce((sum, reserve) => sum + reserveValue(reserve, before), 0n);
   const repriced = repriceBaseMarket(market, {
-    collateral: [collateralPrice, before.get(collateralReserve.feed)], debt: [debtPrice, before.get(debtReserve.feed)],
+    collateral: [collateralPrice, priceAt(before, collateralReserve.feed)], debt: [debtPrice, priceAt(before, debtReserve.feed)],
     totalDebt: [debtValue, debtValueBefore],
   });
   return {
@@ -72,10 +94,10 @@ function pendingMarket(snapshot, prices) {
 function mergePrices(snapshot, update, nowMs, maxAgeMs) {
   if (!time(nowMs) || !["pyth", "redstone"].includes(update?.source) || !calldata(update.calldata) ||
       (update.valueWei ?? 0n) !== 0n) return null;
-  const used = new Set([...snapshot.collateralPositions, ...snapshot.debtPositions].map(({ feed }) => feed));
-  const prices = new Map(Object.entries(snapshot.currentPricesWad));
-  const updates = Object.entries(update.prices);
-  if (!updates.some(([feed]) => used.has(feed))) return null;
+  const used = new Set([...snapshot.collateralPositions, ...snapshot.debtPositions].map(({ feed }) => canonicalId(feed)));
+  const prices = feedBook(snapshot.currentPricesWad);
+  const updates = feedBook(update.prices);
+  if (!prices || !updates || ![...updates.keys()].some((feed) => used.has(feed))) return null;
   for (const [feed, { priceWad, publishedAtMs }] of updates) {
     if (!positive(priceWad) || !time(publishedAtMs) || publishedAtMs > nowMs || nowMs - publishedAtMs > maxAgeMs) return null;
     prices.set(feed, priceWad);
@@ -166,7 +188,7 @@ export async function buildOraclePushPlan({
     const prices = mergePrices(snapshot, update, now(), maxOracleAgeMs);
     const market = prices && pendingMarket(snapshot, prices);
     if (!market || market.hfWad >= WAD) return null;
-    if (market.protocol === "felix" && !await validateFelixPrice(call, snapshot, update, prices.get(snapshot.collateralReserve.feed))) return null;
+    if (market.protocol === "felix" && !await validateFelixPrice(call, snapshot, update, priceAt(prices, snapshot.collateralReserve.feed))) return null;
     const { profitUnit, profitUnitWei } = snapshot;
     const baseCostWei = gasLimit * baseFeeWei;
     const quote = optimizeFlashloan({

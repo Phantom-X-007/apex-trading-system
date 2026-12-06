@@ -555,8 +555,20 @@ const GAS_OBSERVATION_MAX_AGE_MS = 180_000;
  * (disarmed: UNREPORTED_PAPER; armed: MISSING_TELEMETRY_FAIL_CLOSED), never a malformed value that breaches a disarmed fleet.
  */
 const hasGasReading = (value) => value !== undefined && value !== null;
+/** The time a gas reading was taken, as the bot stamped it (undefined: no stamp). */
+const gasObservedStamp = (telemetry) => telemetry.gasObservedAtMs ?? telemetry.gasObservedMs ?? telemetry.gasBalanceObservedAtMs
+  ?? telemetry.gasBalanceObservedMs ?? telemetry.observedAtMs ?? telemetry.observedMs ?? telemetry.observed_ms ?? telemetry.observed_at_ms;
 
-export function evaluateGasFloor(spec, telemetry, { liveArmed = false, floors = null, now = Date.now() } = {}) {
+/** readGasTelemetry()'s answer for an armed bot under the opt-in grace whose status file exists but is not a JSON object. */
+export const GAS_TELEMETRY_UNPARSEABLE = Object.freeze({ gas_status_file: "UNPARSEABLE" });
+
+/**
+ * `graceActive` (the opt-in first-reading grace is on; the default false is the strict classification, unchanged): the grace
+ * covers MISSING and STALE, so those two must then mean "no reading" and nothing else. With it, for an armed bot: an
+ * unparseable status file is INVALID, and a balance reported under the floor is GAS_FLOOR_BREACHED even with no timestamp
+ * (or in a decimal key an armed bot's reading is otherwise never taken from). A stamped, stale reading stays STALE.
+ */
+export function evaluateGasFloor(spec, telemetry, { liveArmed = false, floors = null, now = Date.now(), graceActive = false } = {}) {
   const asset = String((spec && spec.gasAsset) || "ETH").toUpperCase();
   const floorSpec = resolveGasFloorSpec(asset, floors);
   const base = {
@@ -564,6 +576,9 @@ export function evaluateGasFloor(spec, telemetry, { liveArmed = false, floors = 
     floor: floorSpec.minBalance,
     floor_base_units: floorSpec.minBaseUnits.toString(),
   };
+  if (liveArmed && telemetry === GAS_TELEMETRY_UNPARSEABLE) {
+    return { ...base, observed: "STATUS_FILE_UNPARSEABLE", observed_base_units: null, status: "INVALID_TELEMETRY_FAIL_CLOSED", ok: false, breached: true };
+  }
 
   let rawVal;
   let isBaseUnits = false;
@@ -572,7 +587,7 @@ export function evaluateGasFloor(spec, telemetry, { liveArmed = false, floors = 
     if (baseKey !== undefined) {
       rawVal = telemetry[baseKey];
       isBaseUnits = true;
-    } else if (!liveArmed && telemetry.gas_balance !== undefined && telemetry.gas_balance !== null) {
+    } else if ((!liveArmed || graceActive) && telemetry.gas_balance !== undefined && telemetry.gas_balance !== null) {
       rawVal = telemetry.gas_balance;
     } else if (telemetry.native_balance !== undefined && telemetry.native_balance !== null) {
       rawVal = telemetry.native_balance;
@@ -590,6 +605,10 @@ export function evaluateGasFloor(spec, telemetry, { liveArmed = false, floors = 
 
   if (rawVal === undefined || (liveArmed && !isBaseUnits)) {
     if (liveArmed) {
+      const decimalUnits = graceActive && rawVal !== undefined ? parseDecimalToBaseUnits(rawVal, floorSpec.decimals) : null;
+      if (decimalUnits !== null && decimalUnits < floorSpec.minBaseUnits) {
+        return { ...base, observed: String(rawVal), observed_base_units: decimalUnits.toString(), status: "GAS_FLOOR_BREACHED", ok: false, breached: true };
+      }
       return {
         ...base,
         observed: null,
@@ -630,11 +649,11 @@ export function evaluateGasFloor(spec, telemetry, { liveArmed = false, floors = 
   }
 
   if (liveArmed) {
-    const observedMs = telemetry.gasObservedAtMs ?? telemetry.gasObservedMs ?? telemetry.gasBalanceObservedAtMs
-      ?? telemetry.gasBalanceObservedMs ?? telemetry.observedAtMs ?? telemetry.observedMs ?? telemetry.observed_ms
-      ?? telemetry.observed_at_ms;
+    const observedMs = gasObservedStamp(telemetry);
     const timestamp = typeof observedMs === "string" && /^\d+$/.test(observedMs) ? Number(observedMs) : observedMs;
-    const status = timestamp === undefined ? "MISSING_TELEMETRY_FAIL_CLOSED"
+    const unstampedLow = graceActive && timestamp === undefined && observedUnits < floorSpec.minBaseUnits;
+    const status = unstampedLow ? null
+      : timestamp === undefined ? "MISSING_TELEMETRY_FAIL_CLOSED"
       : !Number.isSafeInteger(timestamp) || timestamp < 0 || timestamp > now ? "INVALID_TELEMETRY_FAIL_CLOSED"
         : now - timestamp > GAS_OBSERVATION_MAX_AGE_MS ? "STALE_TELEMETRY_FAIL_CLOSED" : null;
     if (status) return { ...base, observed: null, observed_base_units: null, status, ok: false, breached: true };
@@ -1013,6 +1032,9 @@ export const DEFAULTS = Object.freeze({
   stableRunMs: 60_000,
   heartbeatStaleMs: 120_000,
   heartbeatGraceMs: 60_000,
+  // 0 = strict (the default): an ARMED bot with no fresh gas reading is halted at once, before its first spawn too.
+  // An owner sets it in --config (with allowLive) so an armed bot may start and publish its first reading: gasGraceCovers().
+  gasTelemetryGraceMs: 0,
   drainDeadlineMs: DEFAULT_DRAIN_DEADLINE_MS,
   diskMinFreeBytes: DEFAULT_DISK_FREE_MIN_BYTES,
   diskCheckIntervalMs: 60_000,
@@ -1035,6 +1057,7 @@ const LIMITS = Object.freeze({
   stableRunMs: [100, 3_600_000],
   heartbeatStaleMs: [100, 3_600_000],
   heartbeatGraceMs: [0, 3_600_000],
+  gasTelemetryGraceMs: [0, 600_000],
   drainDeadlineMs: [50, 1_860_000],
   diskMinFreeBytes: [0, 1_099_511_627_776],
   diskCheckIntervalMs: [10, 3_600_000],
@@ -1582,6 +1605,7 @@ export function resolveConfig(input = {}) {
     globalHardKillDefault: path.join(defaultStateRoot, "HARD_KILL"),
     releaseDir: path.join(stateRoot, "fleet_release"),
     quarantineDir: path.join(stateRoot, "fleet_quarantine"),
+    gasGraceDir: path.join(stateRoot, "fleet_gas_grace"), // one file per open first-reading grace episode (opt-in grace only)
     lock: path.join(stateRoot, "fleet_supervisor.lock"),
     ownerLease: path.join(stateRoot, "fleet_owner.json"),
     gasBalances: path.join(stateRoot, "gas_balances.json"),
@@ -1627,6 +1651,29 @@ export function loadConfigFile(file) {
 // rewritten, as the PGA advisory is), so: a recognised JSON stamp wins, else the file's mtime.
 // ------------------------------------------------------------------------------------------------------------------
 const MAX_STATUS_BYTES = 1024 * 1024;
+
+/**
+ * One look at a bot's status file. OK: its JSON object. ABSENT: there is no file. UNPARSEABLE: something is there and it is
+ * not a JSON object (bad or cut-off JSON, empty, over 1 MiB, not a regular file). UNREADABLE: the look itself failed (EBUSY /
+ * EPERM / EACCES while a writer renames over it on Windows, EIO): nothing was read, so nothing is known about its content.
+ */
+function readStatusObject(file) {
+  const failed = (e) => ({ kind: e && (e.code === "ENOENT" || e.code === "ENOTDIR") ? "ABSENT" : "UNREADABLE" });
+  let text;
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size > MAX_STATUS_BYTES) return { kind: "UNPARSEABLE" };
+    text = fs.readFileSync(file, "utf8");
+  } catch (e) {
+    return failed(e);
+  }
+  try {
+    const parsed = JSON.parse(text);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? { kind: "OK", parsed } : { kind: "UNPARSEABLE" };
+  } catch {
+    return { kind: "UNPARSEABLE" };
+  }
+}
 
 function stampFromJson(obj) {
   if (obj === null || typeof obj !== "object") return null;
@@ -2002,6 +2049,10 @@ class BotRuntime {
     this.pid = null;
     this.gen = 0;
     this.handledGen = 0;
+    this.gasGrace = null; // the open first-reading grace episode (opt-in grace only): see gasGraceCovers()
+    this.gasGraceStale = false; // its file could not be deleted when the episode ended: retried
+    this.startedMonoMs = null; // this run's start on the monotonic clock, and whether this run has published a gas reading
+    this.gasReadSinceStart = false; // of its own yet (opt-in grace only)
     this.startedMs = null;
     this.nextStartMs = 0;
     this.backoffMs = 0;
@@ -2050,6 +2101,10 @@ function delay(ms) {
   });
   return { promise, cancel: () => clearTimeout(timer) };
 }
+
+/** Milliseconds on the host's monotonic clock (CLOCK_MONOTONIC / QueryPerformanceCounter): one clock for every process of a boot. */
+const monotonicMs = () => Number(process.hrtime.bigint() / 1_000_000n);
+const GAS_GRACE_SCHEMA = "apex.fleet_supervisor.gas_grace.v1";
 
 function bootMs() {
   return Math.round((Date.now() - os.uptime() * 1000) / 1000) * 1000;
@@ -2224,6 +2279,7 @@ export class FleetSupervisor {
    * @param {object} o.cfg       result of resolveConfig()
    * @param {object} [o.env]     the operator's environment (children get a hardened copy)
    * @param {Function} [o.clock] ms wall clock
+   * @param {Function} [o.monoClock] ms monotonic clock (the gas first-reading grace deadline)
    * @param {Function} [o.echo]  receives every event as one JSON line (stdout under systemd -> journald)
    * @param {boolean} [o.lock]   single-instance lock (default true)
    * @param {Function} [o.probe] existence probe, fail-closed (injectable for tests)
@@ -2232,6 +2288,7 @@ export class FleetSupervisor {
     cfg,
     env = process.env,
     clock = Date.now,
+    monoClock = monotonicMs,
     echo = null,
     lock = true,
     probe = probeFile,
@@ -2248,6 +2305,7 @@ export class FleetSupervisor {
     this.paths = cfg.paths;
     this.env = env;
     this.clock = clock;
+    this.monoClock = monoClock;
     this.echo = echo;
     this.useLock = lock;
     this.lockHeld = false;
@@ -2955,6 +3013,8 @@ export class FleetSupervisor {
         b.quarantinedSinceMs = Number.isSafeInteger(saved) && saved > 0 ? saved : this.startedMs;
       }
       if (b.liveEffective === "1") this.emit("LIVE_ARMED_PASSTHROUGH", { bot: b.spec.id, key: b.spec.liveArmedKey, keys: b.spec.requiredArmedKeys ?? [b.spec.liveArmedKey] });
+      // before any HALT of ours is released: a supervisor restart continues an open grace episode, it never begins a new one
+      if (mode === "run" && this.t.gasTelemetryGraceMs > 0 && b.spec.enabled && b.spec.deployed) this.restoreGasGrace(b, this.startedMs);
     }
     if (!this.checkGlobalHalt().present) this.releaseOwnHaltMarkers();
     this.tick();
@@ -3524,12 +3584,14 @@ export class FleetSupervisor {
 
   leaveGlobalHalt(now) {
     if (this.checkGlobalHalt().present) return;
+    const ownerCleared = this.haltError === null; // a GLOBAL_HALT file that was there and is deleted; not a probe error that passed
     this.state = "RUNNING";
     this.haltSinceMs = null;
     this.haltNote = null;
     this.haltError = null;
     this.releaseOwnHaltMarkers();
     for (const bot of this.bots.values()) {
+      if (ownerCleared) this.resetGasGrace(bot, "GLOBAL_HALT_CLEARED");
       if (bot.state === "DRAINING" && bot.alive() && bot.drainReason === "GLOBAL_HALT") {
         bot.state = "RUNNING";
         bot.drainReason = null;
@@ -3638,27 +3700,32 @@ export class FleetSupervisor {
     }
     const gasPath = bot.spec.gasStatusPath ?? bot.spec.statusPath;
     if (gasPath) {
-      try {
-        const st = fs.statSync(gasPath);
-        if (st.isFile() && st.size <= MAX_STATUS_BYTES) {
-          const parsed = JSON.parse(fs.readFileSync(gasPath, "utf8"));
-          // a status whose gas fields are all null holds no reading: fall through to the shared gas_balances.json
-          if (
-            parsed &&
-            typeof parsed === "object" &&
-            (hasGasReading(parsed.gas_balance) ||
-              hasGasReading(parsed.native_balance) ||
-              hasGasReading(parsed.wallet_gas_balance) ||
-              GAS_BALANCE_KEYS.some((key) => Object.hasOwn(parsed, key) && hasGasReading(parsed[key])) ||
-              hasGasReading(parsed.gas) ||
-              hasGasReading(parsed.gas_balances))
-          ) {
-            return parsed;
-          }
-        }
-      } catch {
-        /* ignore unreadable/unparsable status for gas extraction */
+      // Strict mode (the default): one look, and an unreadable or unparsable status is ignored for gas extraction, as before.
+      // Opt-in grace, armed bot: a status file that EXISTS and is not a JSON object is INVALID telemetry, never "no reading
+      // yet". Every fleet bot writes its status by temp file + rename, so that is a real fault; but one look can lose a race
+      // (Windows: EBUSY / EPERM against the rename; a half file from a writer that is not atomic), so it is declared only
+      // after three looks 4 ms apart all fail. A look that could not read at all (UNREADABLE) says nothing about the content:
+      // it stays "no reading", which the grace bounds by its one deadline and which halts at once outside the grace.
+      const armedGrace = this.t.gasTelemetryGraceMs > 0 && bot.liveEffective === "1";
+      let look = readStatusObject(gasPath);
+      for (let again = 0; armedGrace && again < 2 && (look.kind === "UNPARSEABLE" || look.kind === "UNREADABLE"); again++) {
+        sleepSync(4);
+        look = readStatusObject(gasPath);
       }
+      const parsed = look.kind === "OK" ? look.parsed : null;
+      // a status whose gas fields are all null holds no reading: fall through to the shared gas_balances.json
+      if (
+        parsed &&
+        (hasGasReading(parsed.gas_balance) ||
+          hasGasReading(parsed.native_balance) ||
+          hasGasReading(parsed.wallet_gas_balance) ||
+          GAS_BALANCE_KEYS.some((key) => Object.hasOwn(parsed, key) && hasGasReading(parsed[key])) ||
+          hasGasReading(parsed.gas) ||
+          hasGasReading(parsed.gas_balances))
+      ) {
+        return parsed;
+      }
+      if (armedGrace && look.kind === "UNPARSEABLE") return GAS_TELEMETRY_UNPARSEABLE;
     }
     if (this.paths.gasBalances) {
       try {
@@ -3682,14 +3749,166 @@ export class FleetSupervisor {
     return null;
   }
 
+  /**
+   * Opt-in first-reading grace (tunables.gasTelemetryGraceMs = G > 0; the default 0 keeps the strict behaviour and none of this
+   * runs). An armed bot's own status file is the only producer of its gas reading, so on a first arm, or a restart more than
+   * GAS_OBSERVATION_MAX_AGE_MS after its last reading, strict mode writes its HALT before it has ever run, and again each time
+   * the owner deletes that HALT. The grace lets it start and publish that reading, inside ONE deadline per episode.
+   *
+   * EPISODE: the stretch in which an armed bot has no valid gas reading (MISSING or STALE; with the grace on those mean an
+   * absent status, one with no reading in it, or a stamped reading gone stale, and nothing else: evaluateGasFloor graceActive).
+   *   opens    at the first start attempt of the episode (trySpawn, just before the spawn): the anchor is taken on the monotonic
+   *            clock and written to fleet_gas_grace/<bot> first. If that file cannot be written there is no grace: HALT.
+   *            A run that started on its predecessor's still-fresh reading and has published none of its own when that one is
+   *            overwritten or goes stale opens the episode then, anchored at THAT RUN'S START (a restarted bot blanks its
+   *            status before its first balance read; without this a healthy restart inside 180 s would be halted).
+   *   covers   a bot that is not running yet, and the running bot, while elapsed < G. A run that HAS published a reading of
+   *            its own (stamped at or after its start) and loses it is halted at once, as in strict mode: its episode opens
+   *            already expired, so that halt too holds until the owner acts.
+   *   elapsed  the larger of the monotonic time since the anchor and the forward movement of the wall clock seen since then, so
+   *            a backward wall-clock step cannot extend it and a forward step can only end it early.
+   *   is NOT reset by a crash restart, a deadman restart, backoff, a signer-collision retry or a supervisor restart (the file
+   *            carries the anchor and the boot id; an anchor from another boot, or an unreadable file, counts as expired).
+   *   ends     with a valid OK reading, or with an explicit owner action: the bot's HALT deleted (seen present, then gone), a
+   *            GLOBAL_HALT file deleted, a quarantine release. The next start attempt without a reading opens a new episode.
+   *   expires  at elapsed >= G: HALT (GAS_FLOOR_HALT_MARKER) and a stop, like any gas breach, and it stays halted until the owner acts.
+   * WORST CASE, armed with no valid gas reading, per episode and across any number of restarts: the HALT is written and the
+   * stop begun no later than G + one tick (tickMs) after the episode's first start; the child is gone at most gracefulStopMs
+   * later (a bot that drains inventory on halt gets ENTRIES_OFF at that same moment and exits within its drain deadline).
+   * Defaults: G + 0.5 s to the HALT, + 10 s to the SIGKILL. An INVALID reading, a balance under the floor, GLOBAL_HALT and
+   * the bot's own HALT are never covered: they stop the bot at once, in or out of the grace.
+   */
+  gasGraceCovers(bot, result, now) {
+    const graceMs = this.t.gasTelemetryGraceMs ?? 0;
+    if (!(graceMs > 0) || bot.liveEffective !== "1") return false;
+    if (result.status !== "MISSING_TELEMETRY_FAIL_CLOSED" && result.status !== "STALE_TELEMETRY_FAIL_CLOSED") return false;
+    if (!bot.gasGrace) {
+      if (!bot.alive()) return true; // nothing started yet in this episode: trySpawn opens it at the spawn
+      // a running child: anchored at ITS start; already expired when this run had a reading of its own and lost it, or when the
+      // deadline cannot be persisted. Either way the episode exists, so the halt that follows holds until the owner acts.
+      const open = this.openGasGrace(bot, now, { monoMs: bot.startedMonoMs, wallMs: bot.startedMs, expired: bot.gasReadSinceStart });
+      if (!open) bot.gasGrace = { anchorMonoMs: bot.startedMonoMs, anchorWallMs: bot.startedMs, wallSeenMs: now, wallForwardMs: 0, expired: true, haltSeen: false, noted: false, resumed: false };
+    }
+    const g = bot.gasGrace;
+    if (!g.expired && this.gasGraceElapsedMs(g, now) >= graceMs) {
+      g.expired = true;
+      this.persistGasGrace(bot);
+      this.emit("GAS_TELEMETRY_GRACE_EXPIRED", { bot: bot.spec.id, status: result.status, grace_ms: graceMs });
+    }
+    if (!g.expired && bot.alive()) this.noteGasGrace(bot, now);
+    return !g.expired;
+  }
+
+  /** Once per episode (and once more by a supervisor that resumed it), only with the child running: an armed bot has no gas reading. */
+  noteGasGrace(bot, now) {
+    const g = bot.gasGrace;
+    if (g.noted) return;
+    g.noted = true;
+    this.emit("GAS_TELEMETRY_GRACE", {
+      bot: bot.spec.id,
+      status: bot.gasWatchdog.status,
+      grace_ms: this.t.gasTelemetryGraceMs,
+      remaining_ms: Math.max(0, this.t.gasTelemetryGraceMs - this.gasGraceElapsedMs(g, now)),
+      start_no: bot.totalStarts,
+      ...(g.resumed ? { resumed: true } : {}),
+    });
+  }
+
+  gasGraceElapsedMs(g, now) {
+    if (now > g.wallSeenMs) g.wallForwardMs += now - g.wallSeenMs;
+    g.wallSeenMs = now;
+    return Math.max(this.monoClock() - g.anchorMonoMs, g.wallForwardMs);
+  }
+
+  gasGraceFile(bot) {
+    return path.join(this.paths.gasGraceDir, bot.spec.id);
+  }
+
+  /** Write the episode to disk (the anchor on both clocks, the boot id, expired, HALT seen). False: it is not on disk. */
+  persistGasGrace(bot) {
+    const g = bot.gasGrace;
+    const body = { schema: GAS_GRACE_SCHEMA, bot: bot.spec.id, boot_id: bootId(), mono_ms: g.anchorMonoMs, wall_ms: g.anchorWallMs, expired: g.expired, halted: g.haltSeen };
+    try {
+      atomicWriteFileSync(this.gasGraceFile(bot), `${JSON.stringify(body)}\n`);
+      return true;
+    } catch (e) {
+      this.emit("GAS_GRACE_WRITE_FAILED", { bot: bot.spec.id, error: scrubSecrets((e && e.code) || "EIO") });
+      return false;
+    }
+  }
+
+  /** Open the episode, anchored at this start attempt or at the running child's start. False: the deadline could not be persisted, so there is no grace. */
+  openGasGrace(bot, now, { monoMs = this.monoClock(), wallMs = now, expired = false } = {}) {
+    bot.gasGrace = { anchorMonoMs: monoMs, anchorWallMs: wallMs, wallSeenMs: now, wallForwardMs: Math.max(0, now - wallMs), expired, haltSeen: false, noted: false, resumed: false };
+    if (this.persistGasGrace(bot)) return true;
+    bot.gasGrace = null;
+    return false;
+  }
+
+  /** A supervisor restart continues the episode on disk. Anything that cannot be continued (other boot, bad file) is expired. */
+  restoreGasGrace(bot, now) {
+    let rec = null;
+    try {
+      rec = JSON.parse(fs.readFileSync(this.gasGraceFile(bot), "utf8"));
+    } catch (e) {
+      if (e && e.code === "ENOENT") return;
+    }
+    const halted = Boolean(rec) && rec.halted === true;
+    if (halted && !this.safeProbe(bot.spec.haltFile).present) {
+      this.resetGasGrace(bot, "HALT_CLEARED", true); // the owner deleted the HALT this episode sat on while the supervisor was down
+      return;
+    }
+    const mono = this.monoClock();
+    const sound = Boolean(rec) && typeof rec === "object" && rec.schema === GAS_GRACE_SCHEMA && rec.expired === false
+      && Number.isFinite(rec.mono_ms) && Number.isSafeInteger(rec.wall_ms) && sameBootId(rec.boot_id, bootId()) && mono >= rec.mono_ms;
+    // not sound: elapsed is infinite, so the first check says GAS_TELEMETRY_GRACE_EXPIRED and halts
+    bot.gasGrace = sound
+      ? { anchorMonoMs: rec.mono_ms, anchorWallMs: rec.wall_ms, wallSeenMs: now, wallForwardMs: Math.max(0, now - rec.wall_ms), expired: false, haltSeen: halted, noted: false, resumed: true }
+      : { anchorMonoMs: mono, anchorWallMs: now, wallSeenMs: now, wallForwardMs: Infinity, expired: false, haltSeen: halted, noted: false, resumed: true };
+  }
+
+  /** The episode is over (a valid reading, or the owner's action): forget it and its file. */
+  clearGasGrace(bot) {
+    bot.gasGrace = null;
+    try {
+      fs.rmSync(this.gasGraceFile(bot), { force: true });
+      bot.gasGraceStale = false;
+    } catch {
+      bot.gasGraceStale = true; // retried on the next valid reading; left behind it would read as an old, expired episode
+    }
+  }
+
+  resetGasGrace(bot, reason, onDisk = false) {
+    if (!bot.gasGrace && !bot.gasGraceStale && !onDisk) return;
+    this.clearGasGrace(bot);
+    this.emit("GAS_TELEMETRY_GRACE_RESET", { bot: bot.spec.id, reason });
+  }
+
+  /** The owner's restart of a halted bot: its HALT was seen in place and is deleted again. The episode starts afresh. */
+  watchGasGraceHalt(bot) {
+    const g = bot.gasGrace;
+    const halt = this.safeProbe(bot.spec.haltFile);
+    if (halt.present) {
+      if (!halt.error && !g.haltSeen) {
+        g.haltSeen = true;
+        this.persistGasGrace(bot);
+      }
+    } else if (g.haltSeen) {
+      this.resetGasGrace(bot, "HALT_CLEARED");
+    }
+  }
+
   /** Evaluate native gas floor for one bot; emit alerts and fail closed on real breach when armed or halt-on-breach is enabled. */
   checkGasFloor(bot, now) {
     const prevBreached = bot.gasWatchdog?.breached === true;
     const telemetry = this.readGasTelemetry(bot);
+    // `now` was sampled when this tick began; a reading the bot stamped after that and wrote before the read just above is not
+    // "from the future" (that judged a healthy armed bot INVALID_TELEMETRY and halted it): judge its stamp by a clock read after it.
     const result = evaluateGasFloor(bot.spec, telemetry, {
       liveArmed: bot.liveEffective === "1",
       floors: this.gasFloors,
-      now,
+      now: Math.max(now, this.clock()),
+      graceActive: this.t.gasTelemetryGraceMs > 0,
     });
     bot.gasWatchdog = result;
     const nowBreached = result.breached;
@@ -3709,24 +3928,31 @@ export class FleetSupervisor {
         observed: result.observed,
       });
     }
+    if (!nowBreached && (bot.gasGrace || bot.gasGraceStale)) this.clearGasGrace(bot); // a valid reading ends the episode
+    if (result.status === "OK" && this.t.gasTelemetryGraceMs > 0 && bot.alive() && Number(gasObservedStamp(telemetry)) >= bot.startedMs) bot.gasReadSinceStart = true;
     const shouldHalt = nowBreached && (this.gasFloorHaltOnBreach || bot.liveEffective === "1");
+    if (shouldHalt && this.gasGraceCovers(bot, result, now)) return true;
     if (shouldHalt) {
-      const drainable = this.shouldDrainOnHalt(bot);
-      if (drainable && !this.safeProbe(bot.spec.entriesOffFile).present) {
-        this.writeBotEntriesOff(bot, now, `GAS_FLOOR_BREACHED:${result.asset}:${result.status}`, GAS_FLOOR_ENTRIES_OFF_MARKER);
-      }
-      if (!this.safeProbe(bot.spec.haltFile).present) {
-        this.writeBotHalt(bot, now, `GAS_FLOOR_BREACHED:${result.asset}:${result.status}`, GAS_FLOOR_HALT_MARKER);
-      }
-      if (bot.alive()) {
-        if (drainable) this.beginOrContinueDrain(bot, "GAS_FLOOR_BREACHED", now);
-        else this.requestStop(bot, "GAS_FLOOR_BREACHED", now);
-      } else if (["PENDING", "BACKOFF", "REFUSED_SIGNER_COLLISION"].includes(bot.state)) {
-        bot.state = "BOT_HALTED";
-      }
+      this.haltForGasFloor(bot, now, result);
       return false;
     }
     return true;
+  }
+
+  haltForGasFloor(bot, now, result) {
+    const drainable = this.shouldDrainOnHalt(bot);
+    if (drainable && !this.safeProbe(bot.spec.entriesOffFile).present) {
+      this.writeBotEntriesOff(bot, now, `GAS_FLOOR_BREACHED:${result.asset}:${result.status}`, GAS_FLOOR_ENTRIES_OFF_MARKER);
+    }
+    if (!this.safeProbe(bot.spec.haltFile).present) {
+      this.writeBotHalt(bot, now, `GAS_FLOOR_BREACHED:${result.asset}:${result.status}`, GAS_FLOOR_HALT_MARKER);
+    }
+    if (bot.alive()) {
+      if (drainable) this.beginOrContinueDrain(bot, "GAS_FLOOR_BREACHED", now);
+      else this.requestStop(bot, "GAS_FLOOR_BREACHED", now);
+    } else if (["PENDING", "BACKOFF", "REFUSED_SIGNER_COLLISION"].includes(bot.state)) {
+      bot.state = "BOT_HALTED";
+    }
   }
 
   // ---- per-bot supervision ---------------------------------------------------------------------------------------
@@ -3756,6 +3982,7 @@ export class FleetSupervisor {
         this.checkRelease(bot, now);
         return;
       case "BOT_HALTED":
+        if (bot.gasGrace && this.mode === "run") this.watchGasGraceHalt(bot);
         if (bot.gasWatchdog?.breached && !this.checkGasFloor(bot, now)) return;
         if (this.mode === "run" && !this.safeProbe(bot.spec.haltFile).present && !this.checkImmediateKill(bot).present) {
           this.releaseBotGasFloorEntriesOff(bot);
@@ -3821,6 +4048,7 @@ export class FleetSupervisor {
     bot.backoffMs = 0;
     bot.nextStartMs = now;
     this.emit("QUARANTINE_RELEASED", { bot: bot.spec.id });
+    this.resetGasGrace(bot, "QUARANTINE_RELEASED");
   }
 
   watchRunning(bot, now) {
@@ -3925,6 +4153,13 @@ export class FleetSupervisor {
       bot.signerRefusal = null;
       this.emit("SIGNER_COLLISION_CLEARED", { bot: bot.spec.id });
     }
+    // Armed and still without a valid gas reading here means the opt-in grace let this start through (checkGasFloor above):
+    // the episode's one deadline is anchored, on disk, at its first start attempt. Every later start runs against the same one.
+    const onGasGrace = this.mode !== "once" && bot.liveEffective === "1" && bot.gasWatchdog?.breached === true;
+    if (onGasGrace && !bot.gasGrace && !this.openGasGrace(bot, now)) {
+      this.haltForGasFloor(bot, now, bot.gasWatchdog);
+      return;
+    }
     const argv = this.mode === "once" ? bot.spec.onceArgv : bot.spec.runArgv;
     const gen = ++bot.gen;
     let child;
@@ -3938,6 +4173,8 @@ export class FleetSupervisor {
     bot.child = child;
     bot.pid = child.pid ?? null;
     bot.startedMs = now;
+    bot.startedMonoMs = this.monoClock();
+    bot.gasReadSinceStart = false;
     bot.stopReason = null;
     bot.stopRequestedMs = null;
     bot.forceKilled = false;
@@ -3962,7 +4199,8 @@ export class FleetSupervisor {
     child.once("close", () => {
       // stdio fully drained: the scrubbed last lines of a failed run go to the event log
       if (bot.gen === gen && bot.tail.length > 0 && bot.lastExit && (bot.lastExit.code !== 0 || bot.lastExit.signal)) {
-        this.emit("BOT_OUTPUT_TAIL", { bot: bot.spec.id, lines: bot.tail.slice(-3) });
+        // every kept line: the last three of a Node crash are "url: ...", "}" and the version banner, never the cause
+        this.emit("BOT_OUTPUT_TAIL", { bot: bot.spec.id, lines: bot.tail.slice() });
       }
     });
     for (const stream of [child.stdout, child.stderr]) {
@@ -3978,11 +4216,12 @@ export class FleetSupervisor {
       stream.on("error", () => {});
     }
     this.emit("BOT_STARTED", { bot: bot.spec.id, pid: bot.pid, mode: this.mode, live_armed_effective: bot.liveEffective, start_no: bot.totalStarts });
+    if (onGasGrace && bot.pid !== null) this.noteGasGrace(bot, now); // at a real spawn only
   }
 
   pushTail(bot, line) {
     bot.tail.push(scrubSecrets(line).slice(0, 200));
-    if (bot.tail.length > 10) bot.tail.shift();
+    if (bot.tail.length > 24) bot.tail.shift(); // an uncaught Node error prints its cause about 14 lines before the end
     this.dirty = true;
   }
 

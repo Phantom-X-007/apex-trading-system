@@ -52,7 +52,7 @@ function fixture(t, { coinCount = 1, config: overrides = {}, minProfitUnits = '6
       simulated.push(bytes);
       const tx = decodeTransactionData(bytes);
       const computation = chain.exactComputation ?? (BigInt(tx.gasData.price) * 1_000n).toString();
-      return { ...simulation(tx.kind), executed: effects(bytes, computation) };
+      return { ...simulation(tx.kind), executed: effects(bytes, computation), balanceChanges: balanceChanges(computation) };
     },
     executeTransaction: async (bytes) => {
       submitted.push(bytes);
@@ -77,6 +77,14 @@ function fixture(t, { coinCount = 1, config: overrides = {}, minProfitUnits = '6
     }));
     return { effects: { status: { status: 'success' }, gasUsed }, results };
   }
+  // What a real dry run reports: the operator pays net gas, the treasury receives the profit.
+  function balanceChanges(computationCost = gasUsed.computationCost) {
+    const netGas = BigInt(computationCost) + BigInt(gasUsed.storageCost) - BigInt(gasUsed.storageRebate);
+    return [
+      { owner: { AddressOwner: KEY.address }, coinType: SUI, amount: (-netGas).toString() },
+      { owner: { AddressOwner: TREASURY }, coinType: SUI, amount: chain.profit.toString() },
+    ];
+  }
   function effects(bytes, computationCost = gasUsed.computationCost) {
     return { digest: suiTransactionDigest(Buffer.from(bytes, 'base64')), status: 'success',
       gasUsed: { ...gasUsed, computationCost }, effects: null };
@@ -97,7 +105,7 @@ function fixture(t, { coinCount = 1, config: overrides = {}, minProfitUnits = '6
       signer.close();
     }
   }
-  return { stateDir, chain, coins, submitted, simulated, rpc, tick, now, effects };
+  return { stateDir, chain, coins, submitted, simulated, rpc, tick, now, effects, balanceChanges };
 }
 
 test('Shio configuration is refused before arming or using a transport', () => {
@@ -143,7 +151,7 @@ test('JSON-RPC dry run without command results cannot sign a profit-checked PTB'
     if (method === 'sui_getChainIdentifier') result = '35834a8a';
     else {
       assert.equal(method, 'sui_dryRunTransactionBlock');
-      result = { digest: fx.effects(params[0]).digest, effects: { status: { status: 'success' }, gasUsed } };
+      result = { digest: fx.effects(params[0]).digest, effects: { status: { status: 'success' }, gasUsed }, balanceChanges: fx.balanceChanges() };
     }
     return { ok: true, json: async () => ({ jsonrpc: '2.0', id, result }) };
   } });
