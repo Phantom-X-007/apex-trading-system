@@ -27,6 +27,8 @@ import {
   quoteUniV4MultiTick,
   sizeFlashloan,
   tickToSqrtPriceX96,
+  V4_MIN_SQRT_PRICE_LIMIT,
+  V4_MIN_SQRT_PRICE_X96,
   v4TickPriceLimit,
 } from "../../flashloan_optimal_sizer.mjs";
 import {
@@ -679,11 +681,11 @@ function makeFullMainnetFixture({
   const methodsSeen = [];
   let tickInfoQueries = 0;
   let bitmapQueries = 0;
+  let extraVaultProbeCalls = 0;
 
-  // Fluid vault cascade ceilings: vaultA has 2 branches (initial 10e18 -> cascade ceiling 35e18 at 1.07x col/debt),
-  // vaultB has single branch (3e18 at 1.04x col/debt).
+  // On Fluid mainnet, getVaultLiquidation(vault, 0) already returns the protocol maximum liquidatable ceiling.
+  // vaultA spans 2 adjacent underwater branches (ceiling 35e18 at 1.07x); vaultB is single-branch (3e18 at 1.04x).
   const vaultACeiling = 35n * 10n ** 18n;
-  const vaultAInitial = 10n * 10n ** 18n;
   const vaultBCeiling = 3n * 10n ** 18n;
 
   // Fluid DEX T1 pool has moderate 12-decimal reserves so whale liquidation benefits strongly from splitting with UniV4!
@@ -751,8 +753,9 @@ function makeFullMainnetFixture({
         if (target === vaultResolver && sel === functionSelector("getVaultLiquidation(address,uint256)")) {
           const v = `0x${words[0].slice(24)}`;
           const reqAmt = BigInt(`0x${words[1]}`);
+          if (reqAmt > 0n) extraVaultProbeCalls++;
           if (v === vaultA) {
-            const debt = reqAmt === 0n ? vaultAInitial : (reqAmt > vaultACeiling ? vaultACeiling : reqAmt);
+            const debt = reqAmt === 0n ? vaultACeiling : (reqAmt > vaultACeiling ? vaultACeiling : reqAmt);
             const col = (debt * 107n) / 100n;
             return {
               success: true,
@@ -777,12 +780,12 @@ function makeFullMainnetFixture({
         if (target === vaultResolver && sel === functionSelector("getVaultState(address)")) {
           const v = `0x${words[0].slice(24)}`;
           if (v === vaultA) {
-            // Multi-branch cascade: branch 5 -> baseBranchId 4, totalBorrow 60e18 > initial 10e18
+            // Multi-branch cascade: branch 5 -> baseBranchId 4, totalBorrow 60e18
             return {
               success: true,
               returnData: abiEncode(
                 ["uint256", "int256", "uint256", "uint256", "uint256", "uint256", "uint256", "int256", "uint256", "uint256", "uint256", "uint256", "int256"],
-                [18n, -10n, 5n, 5n, 60n * 10n ** 18n, 100n * 10n ** 18n, 0n, -40n, 10n ** 18n, 0n, vaultAInitial, 4n, -95n],
+                [18n, -10n, 5n, 5n, 60n * 10n ** 18n, 100n * 10n ** 18n, 0n, -40n, 10n ** 18n, 0n, 10n * 10n ** 18n, 4n, -95n],
               ),
             };
           }
@@ -869,7 +872,7 @@ function makeFullMainnetFixture({
     topK: 10,
     tokenWei: { [tokenDebt]: { numerator: "1", denominator: "1" } },
   };
-  return { rpc, config, poolId, stats: () => ({ methodsSeen, tickInfoQueries, bitmapQueries }) };
+  return { rpc, config, poolId, stats: () => ({ methodsSeen, tickInfoQueries, bitmapQueries, extraVaultProbeCalls }) };
 }
 
 test("discoverFluidOpportunities performs bounded tick-bitmap reads, Fluid cascade aggregation, and Aave bit-flag checks", async () => {
@@ -878,14 +881,16 @@ test("discoverFluidOpportunities performs bounded tick-bitmap reads, Fluid casca
   const scan = await discoverFluidOpportunities({ rpc: dense.rpc, config: dense.config, nowMs: NOW_MS });
   assert.ok(dense.stats().bitmapQueries <= 9, `bitmap queries must be <= 9, got ${dense.stats().bitmapQueries}`);
   assert.ok(dense.stats().tickInfoQueries <= 16, `tick info queries must be <= 16, got ${dense.stats().tickInfoQueries}`);
+  assert.equal(dense.stats().extraVaultProbeCalls, 0, "P2-3: zero redundant extra getVaultLiquidation(vault, amount>0) probes by default");
 
-  // Fluid cascade: vaultA upgraded from 10e18 -> 35e18 across 2 branches and ranked #1 ahead of vaultB (3e18)!
+  // Fluid cascade: vaultA reports full 35e18 ceiling across 2 branches and ranks #1 ahead of vaultB (3e18)!
   assert.equal(scan.liquidations.length, 2);
   assert.equal(scan.liquidations[0].vault, vaultA);
   assert.equal(scan.liquidations[0].debtAmt, 35n * 10n ** 18n);
   assert.equal(scan.liquidations[0].isMultiBranchCascade, true);
   assert.equal(scan.liquidations[0].cascadeBranchCount, 2n);
   assert.equal(scan.liquidations[0].cascadeTickSpan, 85n);
+  assert.equal(scan.liquidations[0].branchSummarySource, "vault_state_ceiling");
   assert.equal(scan.liquidations[0].liquidationPenaltyBps, 700n);
   assert.equal(scan.liquidations[1].vault, vaultB);
   assert.equal(scan.liquidations[1].debtAmt, 3n * 10n ** 18n);
@@ -997,19 +1002,27 @@ test("runner end-to-end captures multi-tick + split-exit profit, preserves disar
     assert.match(staleRes.status.discovery.error, /DISCOVERY_STALE_HEAD/);
     assert.ok(!staleFx.stats().methodsSeen.includes("eth_call"));
 
-    // Split-exit bindDiscoveredFlashPlan binds per-leg split inputs/outputs + multi-tick price limit
+    // Split-exit bindDiscoveredFlashPlan binds per-leg split inputs/outputs + multi-tick price limit (P1-1, P2-2)
     const executor = addr(0x500);
     const multiLimit = tickToSqrtPriceX96(300n) - 1n;
     const splitAmounts = [1000n, 1060n];
     splitAmounts.splitDetail = { allocations: [600n, 400n], outputs: [635n, 425n] };
+    const liquidateCallData = `${functionSelector("liquidate(uint256,uint256,address,bool)")}${abiEncode(
+      ["uint256", "uint256", "address", "bool"],
+      [1n, 1n, executor, true],
+    ).slice(2)}`;
     const splitRoute = {
       chainId: 1, path: "FLASH_STEPS", profitToken: tokenDebt, minProfit: "1",
       profitTokenDecimals: 18, profitTokenPriceUsd: "1",
       flash: { amount: "FROM_PLAN", kind: "FROM_SOURCE", provider: "FROM_SOURCE", loanToken: tokenDebt },
       steps: [
         {
+          kind: "raw", target: vaultA, tokenIn: tokenDebt, tokenOut: tokenCol,
+          mode: 0, amountIn: "FROM_BORROW", patchOffset: 4, callData: liquidateCallData,
+        },
+        {
           kind: "fluidSwapIn", dex: fluidDex, swap0to1: false, tokenIn: tokenCol, tokenOut: tokenDebt,
-          amountIn: "FROM_BORROW", amountOutMin: "FROM_LEG_0_OUT", to: "$EXECUTOR",
+          amountIn: "FROM_LEG_0_IN", amountOutMin: "FROM_LEG_0_OUT", to: "$EXECUTOR",
         },
         {
           kind: "v4Swap", poolManager: manager, currency0: tokenDebt, currency1: tokenCol,
@@ -1024,15 +1037,368 @@ test("runner end-to-end captures multi-tick + split-exit profit, preserves disar
       rollingBudgetWei: 1_000_000n,
       candidate: {
         opportunityId: "fluid-liq:split:fixture",
+        vault: vaultA,
         splitExit: true,
-        legs: [{ venue: "fluid" }, { venue: "univ4", tick: 20, spacing: 60n, zeroForOne: false, sqrtPriceLimitX96: multiLimit }],
+        legs: [
+          { venue: "fluid" },
+          { venue: "univ4", tick: 20, spacing: 60n, zeroForOne: false, sqrtPriceX96: tickToSqrtPriceX96(20n), sqrtPriceLimitX96: multiLimit },
+        ],
       },
       amounts: splitAmounts,
       sized: { source: { kind: "MORPHO", provider: morphoLender, token: tokenDebt }, borrowAmount: 1000n, grossProfitWei: 500_000n, priorityFeePerGasWei: 2n },
     });
-    assert.ok(plan.data.includes(padUint256(multiLimit)), "bound plan must embed widened multi-tick sqrtPriceLimitX96");
+    assert.ok(plan.data.includes(padUint256(600n)), "bound plan must embed split leg 0 input");
     assert.ok(plan.data.includes(padUint256(635n)), "bound plan must embed split leg 0 output");
+    assert.ok(plan.data.includes(padUint256(multiLimit)), "bound plan must embed widened multi-tick sqrtPriceLimitX96");
   } finally {
     fs.rmSync(stateDir, { force: true, recursive: true });
   }
+});
+
+// -----------------------------------------------------------------------------
+// 6. Adversarial Review Regression Tests (P1-1, P1-2, P2-1, P2-2, P2-3, P2-5)
+// -----------------------------------------------------------------------------
+
+test("P1-1 & P2-2: 3-leg split strips 0n-allocation leg in ranking, refuses zero legs and incoherent routes in bind", async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "univ4-p1-1-"));
+  try {
+    // End-to-end 3-leg split where 3rd pool (high-fee 10% V4 pool) receives 0n allocation and must be stripped!
+    const badPoolKey = { currency0: tokenDebt, currency1: tokenCol, fee: 100_000, tickSpacing: 60, hooks: ZERO_ADDRESS };
+    const badPoolId = computePoolId(badPoolKey);
+    const fx = makeFullMainnetFixture();
+    const baseRpc = fx.rpc;
+    const rpc3 = {
+      call: (...args) => baseRpc.call(...args),
+      async multicall3(batch, opts) {
+        const res = [];
+        for (const item of batch) {
+          const sel = item.callData.slice(0, 10);
+          const words = item.callData.slice(10).match(/.{64}/g) ?? [];
+          if (item.target === view && `0x${words[0]}` === badPoolId) {
+            if (sel === functionSelector("getSlot0(bytes32)")) {
+              res.push({ success: true, returnData: asWords(tickToSqrtPriceX96(20n), 20n, 0n, 100_000n) });
+              continue;
+            }
+            if (sel === functionSelector("getLiquidity(bytes32)")) {
+              res.push({ success: true, returnData: asWords(10n ** 15n) });
+              continue;
+            }
+            if (sel === STATE_VIEW_GET_TICK_BITMAP_SELECTOR) {
+              res.push({ success: true, returnData: abiEncode(["uint256"], [0n]) });
+              continue;
+            }
+          }
+          const [single] = await baseRpc.multicall3([item], opts);
+          res.push(single);
+        }
+        return res;
+      },
+    };
+    const cfg3 = { ...fx.config, v4Pools: [...fx.config.v4Pools, badPoolKey] };
+    const env = {
+      UNIV4_FLUID_LIVE_ARMED: "0",
+      UNIV4_FLUID_DISCOVERY_JSON: JSON.stringify(cfg3),
+      UNIV4_RPC_URLS: "http://127.0.0.1:8545",
+    };
+    const res = await runScanOnce({
+      config: loadRunnerConfig(env, { stateDir }),
+      env,
+      rpc: rpc3,
+      now: () => NOW_MS,
+      inputs: {},
+    });
+    const splitTop = res.status.discovery.top.find((r) => r.splitExit === true && r.opportunityId.startsWith(`fluid-liq:1:${vaultA}:split:`));
+    assert.ok(splitTop, "expected active split candidate for vaultA");
+    assert.equal(splitTop.splitAllocations.length, 2, "0-allocation 3rd leg must be stripped from split candidate");
+    assert.ok(splitTop.splitAllocations.every((x) => x > 0n), "every retained split allocation must be strictly > 0n");
+    assert.ok(splitTop.splitOutputs.every((x) => x > 0n), "every retained split output must be strictly > 0n");
+    assert.ok(!splitTop.opportunityId.includes(badPoolId), "stripped 0-allocation leg must not appear in split opportunityId");
+
+    // bindDiscoveredFlashPlan fail-closed guards (P1-1 zero leg, P2-2 incoherent routes)
+    const executor = addr(0x500);
+    const multiLimit = tickToSqrtPriceX96(300n) - 1n;
+    const liquidateCallData = `${functionSelector("liquidate(uint256,uint256,address,bool)")}${abiEncode(
+      ["uint256", "uint256", "address", "bool"],
+      [1n, 1n, executor, true],
+    ).slice(2)}`;
+    const baseBindArgs = {
+      executor,
+      scan: { chainId: 1, baseFeePerGasWei: 1n },
+      config: { gasUnits: "100000" },
+      chain: { maxGasLimit: 500_000n, maxFeeWei: 10n, maxTxCostWei: 1_000_000n },
+      nativeUsdMicro: 3_000_000_000n,
+      rollingBudgetWei: 1_000_000n,
+      sized: { source: { kind: "MORPHO", provider: morphoLender, token: tokenDebt }, borrowAmount: 1000n, grossProfitWei: 500_000n, priorityFeePerGasWei: 2n },
+    };
+    const validSplitRoute = {
+      chainId: 1, path: "FLASH_STEPS", profitToken: tokenDebt, minProfit: "1",
+      profitTokenDecimals: 18, profitTokenPriceUsd: "1",
+      flash: { amount: "FROM_PLAN", kind: "FROM_SOURCE", provider: "FROM_SOURCE", loanToken: tokenDebt },
+      steps: [
+        { kind: "raw", target: vaultA, tokenIn: tokenDebt, tokenOut: tokenCol, mode: 0, amountIn: "FROM_BORROW", patchOffset: 4, callData: liquidateCallData },
+        { kind: "fluidSwapIn", dex: fluidDex, swap0to1: false, tokenIn: tokenCol, tokenOut: tokenDebt, amountIn: "FROM_LEG_0_IN", amountOutMin: "FROM_LEG_0_OUT", to: "$EXECUTOR" },
+        { kind: "v4Swap", poolManager: manager, currency0: tokenDebt, currency1: tokenCol, fee: 500, tickSpacing: 60, hooks: ZERO_ADDRESS, zeroForOne: false, amountSpecified: "FROM_LEG_1_IN", sqrtPriceLimitX96: "FROM_LEG_1_PRICE_LIMIT" },
+      ],
+    };
+
+    // P1-1: 3-leg split with a 0n allocation refused fail-closed in bindDiscoveredFlashPlan
+    const zeroAllocAmounts = [1000n, 1060n];
+    zeroAllocAmounts.splitDetail = { allocations: [600n, 400n, 0n], outputs: [635n, 425n, 0n] };
+    assert.throws(() => bindDiscoveredFlashPlan({
+      ...baseBindArgs,
+      route: validSplitRoute,
+      candidate: {
+        opportunityId: "fluid-liq:split:zero",
+        vault: vaultA,
+        splitExit: true,
+        legs: [
+          { venue: "fluid" },
+          { venue: "univ4", tick: 20, spacing: 60n, zeroForOne: false, sqrtPriceX96: tickToSqrtPriceX96(20n), sqrtPriceLimitX96: multiLimit },
+          { venue: "fluid" },
+        ],
+      },
+      amounts: zeroAllocAmounts,
+    }), /DISCOVERY_SPLIT_ZERO_LEG/);
+
+    // P2-2: Incoherent operator route binding FROM_BORROW on fluidSwapIn leg 0 alongside FROM_LEG_0_OUT refused!
+    const goodAmounts = [1000n, 1060n];
+    goodAmounts.splitDetail = { allocations: [600n, 400n], outputs: [635n, 425n] };
+    const goodCandidate = {
+      opportunityId: "fluid-liq:split:coherence",
+      vault: vaultA,
+      splitExit: true,
+      legs: [
+        { venue: "fluid" },
+        { venue: "univ4", tick: 20, spacing: 60n, zeroForOne: false, sqrtPriceX96: tickToSqrtPriceX96(20n), sqrtPriceLimitX96: multiLimit },
+      ],
+    };
+    const incoherentBorrowOnSplitLeg = {
+      ...validSplitRoute,
+      steps: [
+        { kind: "fluidSwapIn", dex: fluidDex, swap0to1: false, tokenIn: tokenCol, tokenOut: tokenDebt, amountIn: "FROM_BORROW", amountOutMin: "FROM_LEG_0_OUT", to: "$EXECUTOR" },
+        { kind: "v4Swap", poolManager: manager, currency0: tokenDebt, currency1: tokenCol, fee: 500, tickSpacing: 60, hooks: ZERO_ADDRESS, zeroForOne: false, amountSpecified: "FROM_LEG_1_IN", sqrtPriceLimitX96: "FROM_LEG_1_PRICE_LIMIT" },
+      ],
+    };
+    assert.throws(() => bindDiscoveredFlashPlan({
+      ...baseBindArgs, route: incoherentBorrowOnSplitLeg, candidate: goodCandidate, amounts: goodAmounts,
+    }), /DISCOVERY_SPLIT_ROUTE_INCOHERENT/);
+
+    // P2-2: Fluid split leg missing amountOutMin: "FROM_LEG_0_OUT" refused!
+    const missingFluidSlippage = {
+      ...validSplitRoute,
+      steps: [
+        validSplitRoute.steps[0],
+        { kind: "fluidSwapIn", dex: fluidDex, swap0to1: false, tokenIn: tokenCol, tokenOut: tokenDebt, amountIn: "FROM_LEG_0_IN", amountOutMin: "1", to: "$EXECUTOR" },
+        validSplitRoute.steps[2],
+      ],
+    };
+    assert.throws(() => bindDiscoveredFlashPlan({
+      ...baseBindArgs, route: missingFluidSlippage, candidate: goodCandidate, amounts: goodAmounts,
+    }), /DISCOVERY_SPLIT_ROUTE_INCOHERENT/);
+
+    // P2-2: 3-leg route template bound to a 2-leg stripped split refused!
+    const staleThreeLegTemplate = {
+      ...validSplitRoute,
+      steps: [
+        ...validSplitRoute.steps,
+        { kind: "fluidSwapIn", dex: fluidDex, swap0to1: false, tokenIn: tokenCol, tokenOut: tokenDebt, amountIn: "FROM_LEG_2_IN", amountOutMin: "FROM_LEG_2_OUT", to: "$EXECUTOR" },
+      ],
+    };
+    assert.throws(() => bindDiscoveredFlashPlan({
+      ...baseBindArgs, route: staleThreeLegTemplate, candidate: goodCandidate, amounts: goodAmounts,
+    }), /DISCOVERY_SPLIT_ROUTE_INCOHERENT/);
+  } finally {
+    fs.rmSync(stateDir, { force: true, recursive: true });
+  }
+});
+
+test("P1-2: zeroForOne price limit near MIN_TICK stays strictly > V4_MIN_SQRT_PRICE_X96 (V4_MIN_SQRT_PRICE_X96 + 1n)", async () => {
+  const spacing = 200;
+  const lowTick = -800_000n;
+  const lowSqrtP = tickToSqrtPriceX96(lowTick);
+  const lowPoolKey = { currency0: tokenDebt, currency1: tokenCol, fee: 3000, tickSpacing: spacing, hooks: ZERO_ADDRESS };
+  const lowPoolId = computePoolId(lowPoolKey);
+
+  const rpc = {
+    async call(method) {
+      if (method === "eth_chainId") return "0x1";
+      return { number: "0x100", hash: BLOCK_HASH, timestamp: `0x${NOW_S.toString(16)}`, baseFeePerGas: "0x3b9aca00" };
+    },
+    async multicall3(batch) {
+      return batch.map(({ target, callData }) => {
+        const sel = callData.slice(0, 10);
+        if (target === view && sel === functionSelector("poolManager()")) return { success: true, returnData: asWords(manager) };
+        if (target === view && sel === functionSelector("getSlot0(bytes32)")) return { success: true, returnData: asWords(lowSqrtP, lowTick, 0n, 3000n) };
+        if (target === view && sel === functionSelector("getLiquidity(bytes32)")) return { success: true, returnData: asWords(10n ** 18n) };
+        if (target === view && sel === STATE_VIEW_GET_TICK_BITMAP_SELECTOR) return { success: true, returnData: abiEncode(["uint256"], [0n]) };
+        throw new Error(`unexpected call ${target} ${sel}`);
+      });
+    },
+  };
+
+  const scan = await discoverFluidOpportunities({
+    rpc,
+    nowMs: NOW_MS,
+    config: { chainId: 1, vaults: [], poolManager: manager, stateView: view, v4Pools: [lowPoolKey], fluidPools: [], flashSources: [] },
+  });
+  const downLeg = scan.legs.find((l) => l.id === lowPoolId && l.zeroForOne);
+  assert.ok(downLeg, "expected zeroForOne leg for low-tick pool");
+  assert.equal(downLeg.sqrtPriceLimitX96, V4_MIN_SQRT_PRICE_LIMIT);
+  assert.equal(downLeg.sqrtPriceLimitX96, V4_MIN_SQRT_PRICE_X96 + 1n);
+  assert.ok(downLeg.sqrtPriceLimitX96 > V4_MIN_SQRT_PRICE_X96 && downLeg.sqrtPriceLimitX96 < downLeg.sqrtPriceX96);
+  assert.equal(downLeg.multiTickEnabled, true);
+
+  // Verify default makeUniV4MultiTickQuote limit is also strictly > V4_MIN_SQRT_PRICE_X96
+  const q = makeUniV4MultiTickQuote({
+    sqrtPriceX96: lowSqrtP, liquidity: 10n ** 18n, feePpm: 3000n, zeroForOne: true,
+    ticks: [{ tick: -800_200n, liquidityNet: -(10n ** 17n) }],
+  });
+  assert.equal(q.sqrtPriceLimitX96, V4_MIN_SQRT_PRICE_X96 + 1n);
+
+  // Verify bindDiscoveredFlashPlan refuses tampered limit === V4_MIN_SQRT_PRICE_X96
+  const executor = addr(0x500);
+  assert.throws(() => bindDiscoveredFlashPlan({
+    route: {
+      chainId: 1, path: "FLASH_STEPS", profitToken: tokenDebt, minProfit: "1",
+      profitTokenDecimals: 18, profitTokenPriceUsd: "1",
+      flash: { amount: "FROM_PLAN", kind: "FROM_SOURCE", provider: "FROM_SOURCE", loanToken: tokenDebt },
+      steps: [{ kind: "v4Swap", poolManager: manager, currency0: tokenDebt, currency1: tokenCol, fee: 3000, tickSpacing: 200, hooks: ZERO_ADDRESS, zeroForOne: true, amountSpecified: "FROM_BORROW", sqrtPriceLimitX96: "FROM_LEG_0_PRICE_LIMIT" }],
+    },
+    executor,
+    scan: { chainId: 1, baseFeePerGasWei: 1n },
+    config: { gasUnits: "100000" },
+    chain: { maxGasLimit: 500_000n, maxFeeWei: 10n, maxTxCostWei: 1_000_000n },
+    nativeUsdMicro: 3_000_000_000n,
+    rollingBudgetWei: 1_000_000n,
+    candidate: {
+      opportunityId: "fluid-spread:p1-2",
+      legs: [{ venue: "univ4", zeroForOne: true, sqrtPriceX96: lowSqrtP, sqrtPriceLimitX96: V4_MIN_SQRT_PRICE_X96 }],
+    },
+    amounts: [100n, 120n],
+    sized: { source: { kind: "MORPHO", provider: morphoLender, token: tokenDebt }, borrowAmount: 100n, grossProfitWei: 500_000n, priorityFeePerGasWei: 2n },
+  }), /DISCOVERY_V4_PRICE_LIMIT_OUT_OF_BOUNDS/);
+});
+
+test("P2-1: dead / zero-output venues get zero capacity and 0n allocation in quoteSplitExit & makeSplitExitQuote", () => {
+  const liveA = (x) => (x <= 400n ? (x * 1000n) / (500n + x) : null);
+  const liveB = (x) => (x <= 400n ? (x * 1000n) / (500n + x) : null);
+  const dead = () => 0n;
+
+  // 2-venue [liveA, dead]: within liveA cap -> 100% to liveA, 0n to dead
+  const det2 = quoteSplitExit(300n, [liveA, dead]);
+  assert.ok(det2 !== null);
+  assert.deepEqual(det2.allocations, [300n, 0n]);
+  assert.equal(det2.outputs[1], 0n);
+
+  // 2-venue [liveA, dead]: above liveA cap -> returns null (never dumps overflow into dead venue!)
+  assert.equal(quoteSplitExit(500n, [liveA, dead]), null);
+
+  // 3-venue [liveA, liveB, dead]: water-filling splits across liveA + liveB only, dead gets 0n!
+  const det3 = quoteSplitExit(600n, [liveA, liveB, dead]);
+  assert.ok(det3 !== null);
+  assert.equal(det3.allocations[2], 0n);
+  assert.equal(det3.outputs[2], 0n);
+  assert.equal(det3.allocations[0] + det3.allocations[1], 600n);
+  assert.ok(det3.allocations[0] > 0n && det3.allocations[1] > 0n);
+
+  // 3-venue [liveA, liveB, dead]: above liveA + liveB combined cap -> returns null (never wastes into dead!)
+  assert.equal(quoteSplitExit(900n, [liveA, liveB, dead]), null);
+
+  // All-dead venues -> returns null for positive input
+  assert.equal(quoteSplitExit(100n, [dead, dead]), null);
+
+  // makeSplitExitQuote + sizeFlashloan with a dead venue never throws and ignores dead venue
+  const splitFn = makeSplitExitQuote([liveA, liveB, dead]);
+  assert.equal(splitFn(900n), null);
+  assert.ok(splitFn(600n) > 0n);
+  const sized = sizeFlashloan({
+    sources: [{ kind: "MORPHO", provider: morphoLender, token: tokenDebt, capacity: 1000n, feeBps: 0n }],
+    quote: splitFn,
+    maxBorrow: 1000n,
+    gasUnits: 2n,
+    baseFeePerGasWei: 1n,
+    l1DataFeeWei: 0n,
+    weiNumerator: 1n,
+    weiDenominator: 1n,
+  });
+  assert.ok(sized !== null && sized.borrowAmount <= 800n);
+  assert.equal(splitFn.detail(sized.borrowAmount).allocations[2], 0n);
+});
+
+test("P2-5: exact tick-boundary sqrtP === sqrt(T) at tick = T - 1 swapping up (zeroForOne: false) quotes cleanly", async () => {
+  const spacing = 60n;
+  const boundaryTick = 60n;
+  const sqrtAtBoundary = tickToSqrtPriceX96(boundaryTick);
+  const poolKey = { currency0: tokenDebt, currency1: tokenCol, fee: 500, tickSpacing: Number(spacing), hooks: ZERO_ADDRESS };
+  const pid = computePoolId(poolKey);
+  const L0 = 5n * 10n ** 18n;
+  const LAdd60 = 10n * 10n ** 18n;
+  const LAdd120 = 15n * 10n ** 18n;
+
+  function makeBoundaryRpc({ init60 = true, failInfo60 = false } = {}) {
+    const initialized = init60 ? [60n, 120n] : [120n];
+    const bitmaps = packBitmapWords(initialized, spacing);
+    return {
+      async call(method) {
+        if (method === "eth_chainId") return "0x1";
+        return { number: "0x100", hash: BLOCK_HASH, timestamp: `0x${NOW_S.toString(16)}`, baseFeePerGas: "0x3b9aca00" };
+      },
+      async multicall3(batch) {
+        return batch.map(({ target, callData }) => {
+          const sel = callData.slice(0, 10);
+          const words = callData.slice(10).match(/.{64}/g) ?? [];
+          if (target === view && sel === functionSelector("poolManager()")) return { success: true, returnData: asWords(manager) };
+          if (target === view && sel === functionSelector("getSlot0(bytes32)")) {
+            // slot0.tick = T - 1 = 59 while sqrtPriceX96 === sqrt(60)
+            return { success: true, returnData: asWords(sqrtAtBoundary, boundaryTick - 1n, 0n, 500n) };
+          }
+          if (target === view && sel === functionSelector("getLiquidity(bytes32)")) return { success: true, returnData: asWords(L0) };
+          if (target === view && sel === STATE_VIEW_GET_TICK_BITMAP_SELECTOR) {
+            const wp = BigInt.asIntN(256, BigInt(`0x${words[1]}`));
+            return { success: true, returnData: abiEncode(["uint256"], [bitmaps.get(wp) ?? 0n]) };
+          }
+          if (target === view && sel === STATE_VIEW_GET_TICK_INFO_SELECTOR) {
+            const t = BigInt.asIntN(256, BigInt(`0x${words[1]}`));
+            if (t === 60n && failInfo60) return { success: false, returnData: "0x" };
+            const net = t === 60n ? LAdd60 : LAdd120;
+            return { success: true, returnData: abiEncode(["uint128", "int128", "uint256", "uint256"], [net + 10n ** 18n, net, 0n, 0n]) };
+          }
+          throw new Error(`unexpected call ${target} ${sel}`);
+        });
+      },
+    };
+  }
+
+  const baseCfg = { chainId: 1, vaults: [], poolManager: manager, stateView: view, v4Pools: [poolKey], fluidPools: [], flashSources: [] };
+
+  // Case A: tick 60 initialized & readable -> crosses tick 60 cleanly (liquidity -> L0 + LAdd60), limit > sqrtP, quotes exact!
+  const scanA = await discoverFluidOpportunities({ rpc: makeBoundaryRpc({ init60: true }), config: baseCfg, nowMs: NOW_MS });
+  const upA = scanA.legs.find((l) => l.id === pid && !l.zeroForOne);
+  assert.equal(upA.multiTickEnabled, true);
+  assert.ok(upA.sqrtPriceLimitX96 > sqrtAtBoundary, "safeLimit must lie strictly above sqrt(T)");
+  assert.equal(upA.liquidity, L0 + LAdd60);
+  assert.deepEqual(upA.ticks.map((t) => t.tick), [120n]);
+  const quoteA = makeUniV4MultiTickQuote(upA);
+  const outA = quoteA(10n ** 17n);
+  assert.ok(outA !== null && outA > 0n);
+  // Bit-exact match with Rust twin at post-crossing liquidity L0 + LAdd60
+  const rustA = quoteEvmV3V4ExactTwin(10n ** 17n, {
+    sqrt_price_x96: sqrtAtBoundary, liquidity: L0 + LAdd60, fee_ppm: 500n, zero_for_one: false,
+    sqrt_price_limit_x96: upA.sqrtPriceLimitX96, ticks: [[tickToSqrtPriceX96(120n), LAdd120]],
+  });
+  assert.equal(outA, rustA.amount_out);
+
+  // Case B: tick 60 NOT initialized -> keeps L0, advances limit past sqrt(60)
+  const scanB = await discoverFluidOpportunities({ rpc: makeBoundaryRpc({ init60: false }), config: baseCfg, nowMs: NOW_MS });
+  const upB = scanB.legs.find((l) => l.id === pid && !l.zeroForOne);
+  assert.equal(upB.multiTickEnabled, true);
+  assert.ok(upB.sqrtPriceLimitX96 > sqrtAtBoundary);
+  assert.equal(upB.liquidity, L0);
+  assert.ok(makeUniV4MultiTickQuote(upB)(10n ** 16n) > 0n);
+
+  // Case C: tick 60 initialized but getTickInfo(60) fails -> fails closed without crossing unknown tick!
+  const scanC = await discoverFluidOpportunities({ rpc: makeBoundaryRpc({ init60: true, failInfo60: true }), config: baseCfg, nowMs: NOW_MS });
+  const upC = scanC.legs.find((l) => l.id === pid && !l.zeroForOne);
+  assert.equal(upC.multiTickEnabled, false);
+  assert.equal(makeUniV4MultiTickQuote(upC)(10n ** 16n), null);
 });

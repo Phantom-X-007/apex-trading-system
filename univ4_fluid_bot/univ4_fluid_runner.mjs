@@ -55,7 +55,10 @@ import {
 } from "./univ4_scanner.mjs";
 import { FLUID_VAULT_SMART_BOTH, scanFluidOpportunities } from "./fluid_dex_scanner.mjs";
 import { discoverFluidOpportunities } from "./fluid_live_discovery.mjs";
-import { makeFluidSwapQuote, makeSplitExitQuote, makeUniV4MultiTickQuote, sizeFlashloan, v4TickPriceLimit } from "./flashloan_optimal_sizer.mjs";
+import {
+  makeFluidSwapQuote, makeSplitExitQuote, makeUniV4MultiTickQuote, sizeFlashloan,
+  V4_MIN_SQRT_PRICE_X96, v4TickPriceLimit,
+} from "./flashloan_optimal_sizer.mjs";
 import { bindV3Route, NATIVE } from "../keepers_evm/executor_v3_encoder.mjs";
 import {
   LiveSignerError, defaultHaltFiles, keccak256Hex, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
@@ -1686,23 +1689,55 @@ async function rankDiscoveredFlashPlans({ rpc, config, env, live, now }) {
       });
       if (sized) {
         const amounts = quote(sized.borrowAmount);
+        let effectiveCandidate = candidate;
+        let effectiveAmounts = amounts;
+        let effectiveId = id;
         if (candidate.splitExit) {
-          const activeLegs = amounts?.splitDetail?.allocations?.filter((x) => x > 0n).length ?? 0;
-          if (activeLegs < 2) continue;
+          const detail = amounts?.splitDetail;
+          if (!detail || !Array.isArray(detail.allocations) || !Array.isArray(detail.outputs)
+            || detail.allocations.length !== candidate.legs.length
+            || detail.outputs.length !== candidate.legs.length) {
+            continue;
+          }
+          const activeIndices = [];
+          for (let i = 0; i < candidate.legs.length; i++) {
+            if (detail.allocations[i] > 0n && detail.outputs[i] > 0n) activeIndices.push(i);
+          }
+          if (activeIndices.length < 2) continue;
+          const activeLegs = activeIndices.map((i) => candidate.legs[i]);
+          const activeAllocs = activeIndices.map((i) => detail.allocations[i]);
+          const activeOuts = activeIndices.map((i) => detail.outputs[i]);
+          if (activeAllocs.reduce((acc, v) => acc + v, 0n) !== amounts[0]) continue;
+          const splitTagIdx = id.indexOf(":split:");
+          const baseId = splitTagIdx >= 0 ? id.slice(0, splitTagIdx) : id;
+          effectiveId = `${baseId}:split:${activeLegs.map((l) => l.id).join("+")}`;
+          if (effectiveId !== id && live?.discoverySourceMatches
+            && !live.discoverySourceMatches(effectiveId, scan.chainId, sized.source)) {
+            continue;
+          }
+          const activeTotalOut = activeOuts.reduce((acc, v) => acc + v, 0n);
+          effectiveAmounts = [amounts[0], activeTotalOut];
+          effectiveAmounts.splitDetail = {
+            ...detail,
+            totalOut: activeTotalOut,
+            allocations: activeAllocs,
+            outputs: activeOuts,
+          };
+          effectiveCandidate = { ...candidate, opportunityId: effectiveId, legs: activeLegs };
         }
         ranked.push({
           ...sized,
-          opportunityId: id,
-          candidate,
-          amounts,
-          ...(candidate.splitExit && amounts?.splitDetail ? {
+          opportunityId: effectiveId,
+          candidate: effectiveCandidate,
+          amounts: effectiveAmounts,
+          ...(effectiveCandidate.splitExit && effectiveAmounts?.splitDetail ? {
             splitExit: true,
-            splitAllocations: amounts.splitDetail.allocations,
-            splitOutputs: amounts.splitDetail.outputs,
+            splitAllocations: effectiveAmounts.splitDetail.allocations,
+            splitOutputs: effectiveAmounts.splitDetail.outputs,
           } : {}),
-          ...(candidate.vault ? {
-            cascadeBranchCount: candidate.cascadeBranchCount ?? 1n,
-            isMultiBranchCascade: Boolean(candidate.isMultiBranchCascade),
+          ...(effectiveCandidate.vault ? {
+            cascadeBranchCount: effectiveCandidate.cascadeBranchCount ?? 1n,
+            isMultiBranchCascade: Boolean(effectiveCandidate.isMultiBranchCascade),
           } : {}),
         });
       }
@@ -2567,21 +2602,86 @@ export function bindDiscoveredFlashPlan({
   const reservedCostWei = gasUnits * feeCapWei + l1Fee;
   const params = new Map([["FROM_BORROW", borrowAmount], ["FROM_PROFIT", amounts.at(-1) - borrowAmount - (sized.flashFee ?? 0n)]]);
   const splitDetail = amounts?.splitDetail;
+  if (candidate.splitExit) {
+    if (!splitDetail || !Array.isArray(splitDetail.allocations) || !Array.isArray(splitDetail.outputs)
+      || candidate.legs.length < 2
+      || splitDetail.allocations.length !== candidate.legs.length
+      || splitDetail.outputs.length !== candidate.legs.length) {
+      throw new Error("DISCOVERY_SPLIT_DETAIL_INVALID");
+    }
+    let sumIn = 0n;
+    let sumOut = 0n;
+    for (let i = 0; i < candidate.legs.length; i++) {
+      const alloc = splitDetail.allocations[i];
+      const out = splitDetail.outputs[i];
+      if (typeof alloc !== "bigint" || typeof out !== "bigint" || alloc <= 0n || out <= 0n) {
+        throw new Error("DISCOVERY_SPLIT_ZERO_LEG");
+      }
+      sumIn += alloc;
+      sumOut += out;
+    }
+    if (sumIn !== amounts[0] || sumOut !== amounts[1]) {
+      throw new Error("DISCOVERY_SPLIT_CONSERVATION_MISMATCH");
+    }
+  }
   candidate.legs.forEach((leg, i) => {
-    params.set(`FROM_LEG_${i}_IN`, candidate.splitExit && splitDetail ? splitDetail.allocations[i] : amounts[i]);
-    params.set(`FROM_LEG_${i}_OUT`, candidate.splitExit && splitDetail ? splitDetail.outputs[i] : amounts[i + 1]);
-    if (leg.venue === "univ4") params.set(`FROM_LEG_${i}_PRICE_LIMIT`, leg.sqrtPriceLimitX96 ?? v4TickPriceLimit(leg));
+    params.set(`FROM_LEG_${i}_IN`, candidate.splitExit ? splitDetail.allocations[i] : amounts[i]);
+    params.set(`FROM_LEG_${i}_OUT`, candidate.splitExit ? splitDetail.outputs[i] : amounts[i + 1]);
+    if (leg.venue === "univ4") {
+      const limit = leg.sqrtPriceLimitX96 ?? v4TickPriceLimit(leg);
+      if (limit <= V4_MIN_SQRT_PRICE_X96
+        || (leg.sqrtPriceX96 !== undefined && (leg.zeroForOne ? limit >= leg.sqrtPriceX96 : limit <= leg.sqrtPriceX96))) {
+        throw new Error("DISCOVERY_V4_PRICE_LIMIT_OUT_OF_BOUNDS");
+      }
+      params.set(`FROM_LEG_${i}_PRICE_LIMIT`, limit);
+    }
   });
   let usesBorrow = false;
   let v4Borrow = false;
+  const boundSplitIn = new Set();
+  const boundSplitOut = new Set();
+  const boundSplitLimit = new Set();
+  const LEG_KEY_RE = /^FROM_LEG_(\d+)_(IN|OUT|PRICE_LIMIT)$/;
   const steps = route.steps.map((step) => {
     const bound = { ...step };
+    let stepUsesBorrow = false;
+    let stepLegIn = null;
+    let stepHasAnyLegRef = false;
+    const stepLegRefs = [];
     for (const field of ["amount", "amountIn", "amountSpecified", "amountOutMin", "sqrtPriceLimitX96"]) {
       const key = step[field];
+      const legMatch = typeof key === "string" ? LEG_KEY_RE.exec(key) : null;
+      if (candidate.splitExit && legMatch) {
+        const legIdx = Number(legMatch[1]);
+        const kind = legMatch[2];
+        stepHasAnyLegRef = true;
+        if (legIdx >= candidate.legs.length) throw new Error("DISCOVERY_SPLIT_ROUTE_INCOHERENT");
+        if (kind === "IN") {
+          if (!["amount", "amountIn", "amountSpecified"].includes(field) || stepLegIn !== null || boundSplitIn.has(legIdx)) {
+            throw new Error("DISCOVERY_SPLIT_ROUTE_INCOHERENT");
+          }
+          stepLegIn = legIdx;
+          boundSplitIn.add(legIdx);
+        } else {
+          stepLegRefs.push({ legIdx, kind, field });
+        }
+      }
       if (!params.has(key)) continue;
-      if (key === "FROM_BORROW" && ["amount", "amountIn", "amountSpecified"].includes(field)) usesBorrow = true;
+      if (key === "FROM_BORROW" && ["amount", "amountIn", "amountSpecified"].includes(field)) {
+        usesBorrow = true;
+        stepUsesBorrow = true;
+      }
       const amount = params.get(key);
       bound[field] = field === "amountSpecified" ? -amount : amount;
+    }
+    if (candidate.splitExit) {
+      if (stepUsesBorrow && stepHasAnyLegRef) throw new Error("DISCOVERY_SPLIT_ROUTE_INCOHERENT");
+      for (const { legIdx, kind, field } of stepLegRefs) {
+        if (stepLegIn !== legIdx) throw new Error("DISCOVERY_SPLIT_ROUTE_INCOHERENT");
+        if (kind === "OUT" && field === "amountOutMin") boundSplitOut.add(legIdx);
+        else if (kind === "PRICE_LIMIT" && field === "sqrtPriceLimitX96") boundSplitLimit.add(legIdx);
+        else throw new Error("DISCOVERY_SPLIT_ROUTE_INCOHERENT");
+      }
     }
     if (step.kind === "v4Take" && step.amount === "FROM_BORROW" && step.to === "$EXECUTOR"
       && String(step.currency).toLowerCase() === source.token && String(step.poolManager).toLowerCase() === source.provider) v4Borrow = true;
@@ -2591,6 +2691,13 @@ export function bindDiscoveredFlashPlan({
     return bound;
   });
   if (!usesBorrow || (source.kind === "UNIV4" && !v4Borrow)) throw new Error("DISCOVERY_ROUTE_MUST_BIND_BORROW");
+  if (candidate.splitExit) {
+    for (let i = 0; i < candidate.legs.length; i++) {
+      if (!boundSplitIn.has(i)) throw new Error("DISCOVERY_SPLIT_ROUTE_INCOHERENT");
+      if (candidate.legs[i].venue === "fluid" && !boundSplitOut.has(i)) throw new Error("DISCOVERY_SPLIT_ROUTE_INCOHERENT");
+      if (candidate.legs[i].venue === "univ4" && !boundSplitLimit.has(i)) throw new Error("DISCOVERY_SPLIT_ROUTE_INCOHERENT");
+    }
+  }
   const flash = source.kind === "UNIV4" ? undefined
     : { ...route.flash, kind: source.kind, provider: source.provider };
   const { binding } = bindV3Route({ ...route, flash, steps },

@@ -23,6 +23,7 @@ const uint = (v, label, minVal = 0n, maxVal = MAX_UNITS) => toStrictBigInt(v, la
 export const V4_MIN_TICK = -887_272n;
 export const V4_MAX_TICK = 887_272n;
 export const V4_MIN_SQRT_PRICE_X96 = 4_295_128_739n;
+export const V4_MIN_SQRT_PRICE_LIMIT = V4_MIN_SQRT_PRICE_X96 + 1n; // Uniswap V4 Pool.swap requires strictly > MIN_SQRT_PRICE
 export const V4_MAX_SQRT_PRICE_X96 = 170_141_183_460_469_231_731_687_303_715_884_105_727n;
 
 // Q128.128 multipliers for sqrt(1.0001^-2^bit), from Uniswap v4-core TickMath.
@@ -131,7 +132,9 @@ export function sizeFlashloan({
     let bestGross = 0n;
     function probe(i) {
       const amount = amountAt(i);
-      const gross = toWei(receive(amount) - repayment(amount));
+      const out = receive(amount);
+      if (out === null) return -gasCostWei - 1n;
+      const gross = toWei(out - repayment(amount));
       const net = gross - gasCostWei;
       if (net > bestNet || (net === bestNet && net > 0n && amount < bestAmount)) {
         bestAmount = amount;
@@ -152,7 +155,9 @@ export function sizeFlashloan({
     const intervals = [[1n, last]];
     while (intervals.length) {
       const [left, right] = intervals.pop();
-      const upperNet = toWei(receive(amountAt(right)) - repayment(amountAt(left))) - gasCostWei;
+      const rightOut = receive(amountAt(right));
+      if (rightOut === null) continue;
+      const upperNet = toWei(rightOut - repayment(amountAt(left))) - gasCostWei;
       if (upperNet < bestNet || (upperNet === bestNet && (bestNet === 0n || amountAt(left) >= bestAmount))) continue;
       const mid = (left + right) / 2n;
       probe(mid);
@@ -283,9 +288,9 @@ function parseV4Pool(rawPool, { allowBoundaryLockedLimit = false } = {}) {
     limit = uint(rawLimit, "sqrtPriceLimitX96", V4_MIN_SQRT_PRICE_X96, V4_MAX_SQRT_PRICE_X96);
   } else if (ticks.length === 0 && rawPool.tick !== undefined && rawPool.tick !== null
     && rawPool.spacing !== undefined && rawPool.spacing !== null) {
-    limit = max(V4_MIN_SQRT_PRICE_X96, min(v4TickPriceLimit({ tick: rawPool.tick, spacing: rawPool.spacing, zeroForOne }), V4_MAX_SQRT_PRICE_X96));
+    limit = max(V4_MIN_SQRT_PRICE_LIMIT, min(v4TickPriceLimit({ tick: rawPool.tick, spacing: rawPool.spacing, zeroForOne }), V4_MAX_SQRT_PRICE_X96));
   } else {
-    limit = zeroForOne ? V4_MIN_SQRT_PRICE_X96 : V4_MAX_SQRT_PRICE_X96;
+    limit = zeroForOne ? V4_MIN_SQRT_PRICE_LIMIT : V4_MAX_SQRT_PRICE_X96;
   }
   const boundaryLocked = zeroForOne ? limit >= s0 : limit <= s0;
   if (boundaryLocked && !allowBoundaryLockedLimit) {
@@ -456,20 +461,28 @@ function makeCachedEval(fn) {
 }
 
 function findVenueCapacity(evalFn, maxInput, capState = null) {
+  if (maxInput === 0n) return { cap: 0n, outAtMax: 0n };
   if (capState?.exactCap !== null && capState?.exactCap !== undefined) {
     if (maxInput <= capState.exactCap) {
       const atMax = evalFn(maxInput);
-      if (atMax !== null) return { cap: maxInput, outAtMax: atMax };
+      if (atMax !== null) {
+        return atMax > 0n ? { cap: maxInput, outAtMax: atMax } : { cap: 0n, outAtMax: null };
+      }
     } else {
-      return { cap: capState.exactCap, outAtMax: null };
+      if (capState.exactCap === 0n) return { cap: 0n, outAtMax: null };
+      const outAtCap = evalFn(capState.exactCap);
+      return outAtCap !== null && outAtCap > 0n
+        ? { cap: capState.exactCap, outAtMax: null }
+        : { cap: 0n, outAtMax: null };
     }
   }
   const atMax = evalFn(maxInput);
   if (atMax !== null) {
+    if (atMax === 0n) return { cap: 0n, outAtMax: null };
     if (capState && maxInput > capState.knownFeasible) capState.knownFeasible = maxInput;
     return { cap: maxInput, outAtMax: atMax };
   }
-  if (maxInput === 0n || evalFn(1n) === null) {
+  if (evalFn(1n) === null) {
     if (capState) capState.exactCap = 0n;
     return { cap: 0n, outAtMax: null };
   }
@@ -484,6 +497,8 @@ function findVenueCapacity(evalFn, maxInput, capState = null) {
     capState.exactCap = lo;
     if (lo > capState.knownFeasible) capState.knownFeasible = lo;
   }
+  const outAtCap = evalFn(lo);
+  if (outAtCap === null || outAtCap === 0n) return { cap: 0n, outAtMax: null };
   return { cap: lo, outAtMax: null };
 }
 

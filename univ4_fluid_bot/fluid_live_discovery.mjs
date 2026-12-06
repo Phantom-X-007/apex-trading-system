@@ -6,7 +6,8 @@ import {
 } from "./rpc_safety.mjs";
 import { decodeUniV4Slot0, STATE_VIEW_GET_LIQUIDITY_SELECTOR, STATE_VIEW_GET_SLOT0_SELECTOR } from "./univ4_scanner.mjs";
 import {
-  tickToSqrtPriceX96, v4TickPriceLimit, V4_MAX_SQRT_PRICE_X96, V4_MAX_TICK, V4_MIN_SQRT_PRICE_X96, V4_MIN_TICK,
+  tickToSqrtPriceX96, v4TickPriceLimit, V4_MAX_SQRT_PRICE_X96, V4_MAX_TICK,
+  V4_MIN_SQRT_PRICE_LIMIT, V4_MIN_SQRT_PRICE_X96, V4_MIN_TICK,
 } from "./flashloan_optimal_sizer.mjs";
 
 // Fluid's published deployments/{mainnet,arbitrum,base} and Uniswap v4's deployment registry.
@@ -57,7 +58,7 @@ const DEFAULT_TICK_BITMAP_WORDS = 4n;
 const MAX_TICK_BITMAP_WORDS = 4n;
 const DEFAULT_MAX_TICKS_PER_POOL = 16n;
 const MAX_TICKS_PER_POOL_LIMIT = 16n;
-const DEFAULT_CASCADE_PROBES_PER_VAULT = 3n;
+const DEFAULT_CASCADE_PROBES_PER_VAULT = 0n;
 const MAX_CASCADE_PROBES_PER_VAULT = 4n;
 const NATIVE_FLUID = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const configInt = (v, label, min, max) => toStrictBigInt(v, label, { min, max });
@@ -65,7 +66,8 @@ const floorDiv = (a, b) => {
   const q = a / b;
   return a % b < 0n ? q - 1n : q;
 };
-const clampSqrtPrice = (v) => v < V4_MIN_SQRT_PRICE_X96 ? V4_MIN_SQRT_PRICE_X96
+// Uniswap V4 Pool.swap requires strictly MIN_SQRT_PRICE < sqrtPriceLimitX96 < MAX_SQRT_PRICE.
+const clampSqrtPrice = (v) => v < V4_MIN_SQRT_PRICE_LIMIT ? V4_MIN_SQRT_PRICE_LIMIT
   : v > V4_MAX_SQRT_PRICE_X96 ? V4_MAX_SQRT_PRICE_X96 : v;
 const address = (value) => {
   const addr = normalizeAddress(value);
@@ -133,7 +135,16 @@ function parseConfig(config) {
       vaultBranches.set(vAddr, bounded(list, `vaultBranches[${vAddr}]`, 16));
     }
   }
-  return { chainId, vaults, v4Pools, fluidPools, sources, manager, vaultBranches,
+  const cascadeProbeAmounts = new Map();
+  if (config.cascadeProbeAmounts && typeof config.cascadeProbeAmounts === "object") {
+    for (const [rawVault, list] of Object.entries(config.cascadeProbeAmounts)) {
+      const vAddr = address(rawVault);
+      const amounts = bounded(list, `cascadeProbeAmounts[${vAddr}]`, Number(MAX_CASCADE_PROBES_PER_VAULT))
+        .map((amt, i) => configInt(amt, `cascadeProbeAmounts[${vAddr}][${i}]`, 1n, MAX_SIZE));
+      if (amounts.length > 0) cascadeProbeAmounts.set(vAddr, amounts);
+    }
+  }
+  return { chainId, vaults, v4Pools, fluidPools, sources, manager, vaultBranches, cascadeProbeAmounts,
     view: address(config.stateView ?? defaults.view),
     vaultResolver: address(config.vaultResolver ?? defaults.resolver),
     dexResolver: address(config.dexReservesResolver ?? DEX_RESOLVER),
@@ -263,8 +274,13 @@ export function decodeAaveV3ReserveConfig(data) {
 }
 
 /**
- * Aggregate total liquidatable debt and collateral across consecutive underwater Fluid vault branches/ticks
- * strictly within the on-chain `getVaultLiquidation(vault, amount)` ceiling.
+ * Aggregate liquidatable debt and collateral across consecutive underwater Fluid vault branches/ticks
+ * strictly within the on-chain `getVaultLiquidation(vault, 0)` protocol ceiling.
+ *
+ * `branches` (from `config.vaultBranches[vault]`) is an optional **explicit pre-decoded branch-summary**
+ * input whose `debtAmt` / `colAmt` are already denominated in raw debt/collateral token units.
+ * When `branches` is omitted, we keep the verified on-chain `VaultState` ceiling intact without mixing
+ * vault-internal `branchDebtLiquidity` units into debt-token amounts.
  * Pure exact-BigInt; never exceeds `ceilingDebtAmt` or `ceilingColAmt`.
  */
 export function aggregateFluidBranchCascade({
@@ -276,7 +292,6 @@ export function aggregateFluidBranchCascade({
   branchMinTick = 0n,
   baseBranchId = 0n,
   baseBranchMinima = 0n,
-  branchDebtLiquidity = 0n,
   liquidationPenaltyBps = 0n,
 }) {
   const maxDebt = toStrictBigInt(ceilingDebtAmt, "ceilingDebtAmt", { min: 0n });
@@ -286,50 +301,57 @@ export function aggregateFluidBranchCascade({
     return {
       debtAmt: 0n, colAmt: 0n, ceilingDebtAmt: maxDebt, ceilingColAmt: maxCol,
       cascadeBranchCount: 0n, cascadeTickSpan: 0n, isMultiBranchCascade: false,
-      cascadeBranches: [], liquidationPenaltyBps: penalty,
+      cascadeBranches: [], branchSummarySource: "empty", liquidationPenaltyBps: penalty,
     };
   }
 
-  let ordered;
-  if (Array.isArray(branches) && branches.length > 0) {
-    ordered = bounded(branches, "branches", 64).map((b, idx) => {
-      const bTop = toStrictBigInt(b.topTick ?? b.tick ?? 0n, `branches[${idx}].topTick`);
-      const bMin = toStrictBigInt(b.minimaTick ?? b.branchMinTick ?? bTop, `branches[${idx}].minimaTick`);
-      const bDebt = toStrictBigInt(b.debtAmt ?? b.debtLiquidity ?? 0n, `branches[${idx}].debtAmt`, { min: 0n });
-      const bCol = b.colAmt !== undefined && b.colAmt !== null
-        ? toStrictBigInt(b.colAmt, `branches[${idx}].colAmt`, { min: 0n })
-        : null;
-      return {
-        branchId: toStrictBigInt(b.branchId ?? b.branch ?? BigInt(idx + 1), `branches[${idx}].branchId`, { min: 0n }),
-        topTick: bTop,
-        minimaTick: bMin,
-        debtAmt: bDebt,
-        colAmt: bCol,
-      };
-    }).sort((a, b) => (b.topTick > a.topTick ? 1 : b.topTick < a.topTick ? -1
-      : b.branchId > a.branchId ? 1 : b.branchId < a.branchId ? -1 : 0));
-  } else {
+  const hasExplicitBranches = Array.isArray(branches) && branches.length > 0;
+  if (!hasExplicitBranches) {
     const tTop = toStrictBigInt(topTick, "topTick");
     const tMin = toStrictBigInt(branchMinTick, "branchMinTick");
     const curBranch = toStrictBigInt(branch, "branch", { min: 0n });
     const baseId = toStrictBigInt(baseBranchId, "baseBranchId", { min: 0n });
     const baseMin = toStrictBigInt(baseBranchMinima, "baseBranchMinima");
-    const topLiq = toStrictBigInt(branchDebtLiquidity, "branchDebtLiquidity", { min: 0n });
-    if (baseId > 0n && topLiq > 0n && topLiq < maxDebt) {
-      ordered = [
-        { branchId: curBranch, topTick: tTop, minimaTick: tMin, debtAmt: topLiq, colAmt: null },
-        { branchId: baseId, topTick: tMin, minimaTick: baseMin < tMin ? baseMin : tMin, debtAmt: maxDebt - topLiq, colAmt: null },
-      ];
-    } else if (baseId > 0n && topLiq === 0n && baseMin < tMin) {
-      const halfDebt = maxDebt / 2n;
-      ordered = [
-        { branchId: curBranch, topTick: tTop, minimaTick: tMin, debtAmt: halfDebt, colAmt: null },
-        { branchId: baseId, topTick: tMin, minimaTick: baseMin, debtAmt: maxDebt - halfDebt, colAmt: null },
-      ];
-    } else {
-      ordered = [{ branchId: curBranch, topTick: tTop, minimaTick: tMin, debtAmt: maxDebt, colAmt: maxCol }];
-    }
+    const lowestMinima = baseId > 0n && baseMin < tMin ? baseMin : tMin;
+    const tickSpan = tTop > lowestMinima ? tTop - lowestMinima : 0n;
+    const cascadeBranchCount = baseId > 0n ? 2n : 1n;
+    return {
+      debtAmt: maxDebt,
+      colAmt: maxCol,
+      ceilingDebtAmt: maxDebt,
+      ceilingColAmt: maxCol,
+      cascadeBranchCount,
+      cascadeTickSpan: tickSpan,
+      isMultiBranchCascade: cascadeBranchCount > 1n,
+      cascadeBranches: [{
+        branchId: curBranch,
+        topTick: tTop,
+        minimaTick: lowestMinima,
+        tickSpan,
+        absorbedDebtAmt: maxDebt,
+        absorbedColAmt: maxCol,
+      }],
+      branchSummarySource: "vault_state_ceiling",
+      liquidationPenaltyBps: penalty,
+    };
   }
+
+  const ordered = bounded(branches, "branches", 64).map((b, idx) => {
+    const bTop = toStrictBigInt(b.topTick ?? b.tick ?? 0n, `branches[${idx}].topTick`);
+    const bMin = toStrictBigInt(b.minimaTick ?? b.branchMinTick ?? bTop, `branches[${idx}].minimaTick`);
+    const bDebt = toStrictBigInt(b.debtAmt ?? b.debtLiquidity ?? 0n, `branches[${idx}].debtAmt`, { min: 0n });
+    const bCol = b.colAmt !== undefined && b.colAmt !== null
+      ? toStrictBigInt(b.colAmt, `branches[${idx}].colAmt`, { min: 0n })
+      : null;
+    return {
+      branchId: toStrictBigInt(b.branchId ?? b.branch ?? BigInt(idx + 1), `branches[${idx}].branchId`, { min: 0n }),
+      topTick: bTop,
+      minimaTick: bMin,
+      debtAmt: bDebt,
+      colAmt: bCol,
+    };
+  }).sort((a, b) => (b.topTick > a.topTick ? 1 : b.topTick < a.topTick ? -1
+    : b.branchId > a.branchId ? 1 : b.branchId < a.branchId ? -1 : 0));
 
   let remDebt = maxDebt;
   let remCol = maxCol;
@@ -387,6 +409,7 @@ export function aggregateFluidBranchCascade({
     cascadeTickSpan: totalTickSpan,
     isMultiBranchCascade: absorbed.length > 1,
     cascadeBranches: absorbed,
+    branchSummarySource: "explicit_branches",
     liquidationPenaltyBps: penalty,
   };
 }
@@ -437,6 +460,7 @@ function directions(pool, scales) {
       leg.rateDen = (zeroForOne ? Q192 : squared) * PPM;
       const dirState = pool.directionTicks?.[zeroForOne ? "zeroForOne" : "oneForZero"];
       const singleLimit = clampSqrtPrice(v4TickPriceLimit({ tick: pool.tick, spacing: pool.spacing, zeroForOne }));
+      if (dirState?.effectiveLiquidity !== undefined) leg.liquidity = dirState.effectiveLiquidity;
       leg.ticks = dirState?.ticks ?? [];
       leg.sqrtPriceLimitX96 = dirState?.sqrtPriceLimitX96 ?? singleLimit;
       leg.multiTickEnabled = Boolean(dirState?.multiTickEnabled);
@@ -565,29 +589,35 @@ export async function discoverFluidOpportunities({ rpc, config, nowMs = Date.now
       failures.push(token);
     }
   });
-  // Bounded canonical-block-pinned multi-branch cascade ceiling probes for vaults with deeper branches.
-  if (cfg.maxCascadeProbesPerVault > 0n) {
+  // Fluid's getVaultLiquidation(vault, 0) already returns the protocol maximum liquidatable ceiling.
+  // Skip redundant extra eth_calls unless caller explicitly configures custom sub-probes or opts into cascade probes.
+  if (cfg.cascadeProbeAmounts.size > 0 || cfg.maxCascadeProbesPerVault > 0n) {
     const cascadeCalls = [];
     const cascadeMeta = [];
     const maxProbes = Number(cfg.maxCascadeProbesPerVault);
     for (let liqIdx = 0; liqIdx < liquidations.length; liqIdx++) {
       const liq = liquidations[liqIdx];
-      if (liq.usesShares || liq.totalBorrow <= liq.debtAmt) continue;
-      if (liq.baseBranchId === 0n && liq.totalBranch <= 1n) continue;
-      const probeAmounts = [];
-      const seenAmt = new Set([liq.debtAmt]);
-      let mult = 2n;
-      for (let p = 0; p < maxProbes - 1; p++) {
-        const candidateAmt = liq.debtAmt * mult;
-        const clamped = candidateAmt < liq.totalBorrow ? candidateAmt : liq.totalBorrow;
-        if (!seenAmt.has(clamped)) {
-          seenAmt.add(clamped);
-          probeAmounts.push(clamped);
+      if (liq.usesShares) continue;
+      const customProbes = cfg.cascadeProbeAmounts.get(liq.vault);
+      let probeAmounts = [];
+      if (customProbes && customProbes.length > 0) {
+        probeAmounts = [...new Set(customProbes)];
+      } else if (maxProbes > 0 && liq.totalBorrow > liq.debtAmt && (liq.baseBranchId > 0n || liq.totalBranch > 1n)) {
+        const seenAmt = new Set([liq.debtAmt]);
+        let mult = 2n;
+        for (let p = 0; p < maxProbes - 1; p++) {
+          const candidateAmt = liq.debtAmt * mult;
+          const clamped = candidateAmt < liq.totalBorrow ? candidateAmt : liq.totalBorrow;
+          if (!seenAmt.has(clamped)) {
+            seenAmt.add(clamped);
+            probeAmounts.push(clamped);
+          }
+          mult *= 2n;
         }
-        mult *= 2n;
+        if (!seenAmt.has(liq.totalBorrow)) probeAmounts.push(liq.totalBorrow);
+        probeAmounts = probeAmounts.slice(0, maxProbes);
       }
-      if (!seenAmt.has(liq.totalBorrow)) probeAmounts.push(liq.totalBorrow);
-      for (const probeAmt of probeAmounts.slice(0, maxProbes)) {
+      for (const probeAmt of probeAmounts) {
         cascadeCalls.push(vaultProbe(cfg.vaultResolver, liq.vault, probeAmt));
         cascadeMeta.push({ liqIdx, probeAmt });
       }
@@ -627,7 +657,6 @@ export async function discoverFluidOpportunities({ rpc, config, nowMs = Date.now
       branchMinTick: liq.branchMinTick,
       baseBranchId: liq.baseBranchId,
       baseBranchMinima: liq.baseBranchMinima,
-      branchDebtLiquidity: liq.branchDebtLiquidity,
       liquidationPenaltyBps: liq.liquidationPenaltyBps,
     });
     liquidations[i] = { ...liq, ...cascade };
@@ -779,9 +808,14 @@ export async function discoverFluidOpportunities({ rpc, config, nowMs = Date.now
         const buildDirectionState = (pool, zeroForOne, dirPlan) => {
           const singleLimit = clampSqrtPrice(v4TickPriceLimit({ tick: pool.tick, spacing: pool.spacing, zeroForOne }));
           if (!dirPlan.contiguous) {
-            return { ticks: [], sqrtPriceLimitX96: singleLimit, multiTickEnabled: false, bitmapWordsScanned: 0 };
+            return {
+              ticks: [], sqrtPriceLimitX96: singleLimit, effectiveLiquidity: pool.liquidity,
+              multiTickEnabled: false, bitmapWordsScanned: 0,
+            };
           }
           const verified = [];
+          let effectiveLiquidity = pool.liquidity;
+          let consumedCount = 0;
           let prev = pool.sqrtPriceX96;
           for (let idx = 0; idx < dirPlan.quota; idx++) {
             const t = dirPlan.candidates[idx];
@@ -789,6 +823,16 @@ export async function discoverFluidOpportunities({ rpc, config, nowMs = Date.now
             if (!info) break;
             const sTick = tickToSqrtPriceX96(t);
             if (sTick < V4_MIN_SQRT_PRICE_X96 || sTick > V4_MAX_SQRT_PRICE_X96) break;
+            // Exact upper tick-boundary case: slot0.tick = T - 1 with sqrtP === sqrt(T) swapping up.
+            // Uniswap V4 crosses T at zero input before advancing above sqrt(T); apply its liquidityNet
+            // up front so emitted ticks stay strictly > sqrtP (matching rust/apex-core/src/multichain_amm.rs).
+            if (!zeroForOne && idx === 0 && sTick === prev) {
+              const nextLiq = effectiveLiquidity + info.liquidityNet;
+              if (nextLiq < 0n || nextLiq > MAX_UINT128) break;
+              effectiveLiquidity = nextLiq;
+              consumedCount += 1;
+              continue;
+            }
             const ordered = zeroForOne ? (verified.length === 0 ? sTick <= prev : sTick < prev) : sTick > prev;
             if (!ordered) break;
             verified.push({
@@ -798,18 +842,19 @@ export async function discoverFluidOpportunities({ rpc, config, nowMs = Date.now
               liquidityNet: info.liquidityNet,
             });
             prev = sTick;
+            consumedCount += 1;
           }
 
           let safeLimit;
-          if (verified.length < dirPlan.candidates.length) {
-            const stopTick = dirPlan.candidates[verified.length];
+          if (consumedCount < dirPlan.candidates.length) {
+            const stopTick = dirPlan.candidates[consumedCount];
             const stopSqrt = tickToSqrtPriceX96(stopTick);
             safeLimit = clampSqrtPrice(stopSqrt + (zeroForOne ? 1n : -1n));
           } else if (zeroForOne) {
             const unseenTick = ((dirPlan.edgeWord << 8n) - 1n) * pool.spacing;
             const boundTick = unseenTick < V4_MIN_TICK ? V4_MIN_TICK : unseenTick;
             safeLimit = boundTick === V4_MIN_TICK
-              ? V4_MIN_SQRT_PRICE_X96
+              ? V4_MIN_SQRT_PRICE_LIMIT
               : clampSqrtPrice(tickToSqrtPriceX96(boundTick) + 1n);
           } else {
             const unseenTick = ((dirPlan.edgeWord + 1n) << 8n) * pool.spacing;
@@ -819,10 +864,19 @@ export async function discoverFluidOpportunities({ rpc, config, nowMs = Date.now
               : clampSqrtPrice(tickToSqrtPriceX96(boundTick) - 1n);
           }
 
+          const limitInDirection = zeroForOne ? safeLimit < pool.sqrtPriceX96 : safeLimit > pool.sqrtPriceX96;
+          if (!limitInDirection) {
+            return {
+              ticks: [], sqrtPriceLimitX96: safeLimit, effectiveLiquidity: pool.liquidity,
+              multiTickEnabled: false, bitmapWordsScanned: dirPlan.wordsScanned,
+            };
+          }
+
           const clippedTicks = verified.filter((tk) => (zeroForOne ? tk.sqrtPriceX96 >= safeLimit : tk.sqrtPriceX96 <= safeLimit));
           return {
             ticks: clippedTicks,
             sqrtPriceLimitX96: safeLimit,
+            effectiveLiquidity,
             multiTickEnabled: true,
             bitmapWordsScanned: dirPlan.wordsScanned,
           };
