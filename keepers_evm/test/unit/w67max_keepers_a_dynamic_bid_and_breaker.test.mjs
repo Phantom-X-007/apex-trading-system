@@ -504,7 +504,7 @@ const TESTBOT = { botId: "testbot", prefix: "TESTBOT", armedKey: "TESTBOT_LIVE_A
 const testbotSpec = () => TESTBOT;
 const testbotCalls = { TESTBOT_ALLOWED_CALLS_JSON: JSON.stringify([{ to: POOL, selector: S.POLICY_SELECTORS.pegKeeperUpdate, maxValueWei: "0" }]) };
 /** univ4_fluid_bot narrows the session copy per cycle: maxFeeWei = feeCapWei, maxTxCostWei = gasUnits x feeCapWei. */
-const reserve = (feeCapWei, gasUnits) => (cfg) => ({ ...cfg, chains: new Map([...cfg.chains].map(([id, c]) => [id, { ...c, maxFeeWei: feeCapWei, maxTxCostWei: gasUnits * feeCapWei }])) });
+const reserve = (feeCapWei, gasUnits, rollupFeeRoomWei = 0n) => (cfg) => ({ ...cfg, chains: new Map([...cfg.chains].map(([id, c]) => [id, { ...c, maxFeeWei: feeCapWei, maxTxCostWei: gasUnits * feeCapWei + rollupFeeRoomWei }])) });
 
 test("P1 #3: bots that do not opt in keep the inclusive cap: ETH high-base-fee reservation signs with maxFeePerGas <= feeCap", () => withDir(async (dir) => {
   // 2 x 25 gwei base >= the 50 gwei reservation; the base-fee-only rule would leave no room and refuse TX_COST_ABOVE_CAP
@@ -527,7 +527,9 @@ test("P1 #3: an L2 reservation (min tip 0) keeps a positive tip under the inclus
   const mock = createMockEvm({ chainId: 8453, baseFeeWei: 9n * GWEI / 10n, onCall: () => ({ result: `0x${word(1n)}` }) });
   const extra = { ...testbotCalls, TESTBOT_SUBMIT_MODE_8453: "sequencer", TESTBOT_SEQUENCER_URLS_8453: SEQUENCER_URL };
   const spec = () => ({ ...TESTBOT, defaultChainIds: [8453] });
-  const { session } = await openKeeperSession(dir, mock, { prefix: "TESTBOT", chainId: 8453, spec, extra, mapConfig: reserve(18n * GWEI / 10n, 300_000n) });
+  // W68: on a rollup the reservation must also hold the L1 data fee (the mock oracle's 1 wei, carried one block = 2 wei);
+  // gasUnits x feeCap alone leaves no room for it and is refused TX_COST_ABOVE_CAP (w68_rollup_l1_fee.test.mjs)
+  const { session } = await openKeeperSession(dir, mock, { prefix: "TESTBOT", chainId: 8453, spec, extra, mapConfig: reserve(18n * GWEI / 10n, 300_000n, 2n) });
   try {
     const r = (await session.executePlans([{ ...pkPlan(mock), chainId: 8453 }])).results[0];
     assert.equal(r.outcome, "BROADCAST", JSON.stringify(r));

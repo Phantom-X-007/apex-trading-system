@@ -97,6 +97,129 @@ export const FORBIDDEN_ALGO_ASSETS = Object.freeze(
   new Set(["UST", "USTC", "IRON", "TITAN", "USN", "USDN", "AMPL", "ESD", "BAC"]),
 );
 
+/**
+ * Wrapper / bridge / version tags that real tickers glue onto a base name WITHOUT a separator ("wUST", "aUST",
+ * "axlUST", "anyUST", "USTpo", "USTv2", "WAMPL", "sUSDN"), and stack ("wsUST", "axlwUST", "USTv2po", "wUSTwhv2").
+ * Any run of prefix tags and any run of suffix tags around a forbidden base name is still that asset. "USTB"
+ * (Superstate T-bill) and "TRUST" are not: "B" and "TR" are not tags.
+ */
+const WRAPPER_PREFIXES = Object.freeze(new Set([
+  "W", "A", "S", "C", "V", "B", "P", "ST", "AM", "AV", "YV", "CE", "LZ", "WH", "AXL", "ANY", "MULTI", "BRIDGED", "WRAPPED", "STAKED", "WORMHOLE",
+  "TERRA", "PORTAL", "SHUTTLE", "CLASSIC",
+]));
+const WRAPPER_SUFFIX_RE = /^(?:V?\d{1,3}|W|E|ET|SO|PO|BS|AV|WH|POS|AXL|BRIDGED|WRAPPED|WORMHOLE|TERRA|PORTAL|SHUTTLE|CLASSIC)$/;
+const MAX_TAG_LENGTH = 8; // "WORMHOLE"
+
+/** True when `s` is empty or splits completely into tags (`isTag`), e.g. "AXLW" = AXL + W, "WHV2" = WH + V2. */
+function isTagRun(s, isTag) {
+  const ok = [true];
+  for (let end = 1; end <= s.length; end++) {
+    ok[end] = false;
+    for (let start = Math.max(0, end - MAX_TAG_LENGTH); start < end && !ok[end]; start++) {
+      ok[end] = ok[start] && isTag(s.slice(start, end));
+    }
+  }
+  return ok[s.length];
+}
+const isPrefixTag = (t) => WRAPPER_PREFIXES.has(t);
+const isSuffixTag = (t) => WRAPPER_SUFFIX_RE.test(t);
+
+/**
+ * Canonical ticker for matching: Unicode NFKC (full-width U+FF35 U+FF33 U+FF34 -> "UST"), format / zero-width
+ * characters removed (U+200B, U+200C, U+FEFF ...), trimmed, upper-cased. Returns "" for an empty / non-string input and
+ * null when the result is not printable ASCII (Cyrillic or other look-alikes): the caller refuses those.
+ */
+export function normalizeStableSymbol(symbol) {
+  if (typeof symbol !== "string") return "";
+  const s = symbol.normalize("NFKC").replace(/\p{Cf}/gu, "").trim();
+  if (s === "") return "";
+  return /^[!-~]+(?: [!-~]+)*$/.test(s) ? s.toUpperCase() : null;
+}
+
+function partNamesForbiddenAsset(part) {
+  for (const base of FORBIDDEN_ALGO_ASSETS) {
+    for (let at = part.indexOf(base); at !== -1; at = part.indexOf(base, at + 1)) {
+      const pre = part.slice(0, at);
+      const suf = part.slice(at + base.length);
+      if (isTagRun(pre, isPrefixTag) && isTagRun(suf, isSuffixTag)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The THIRD layer, behind the mandatory token allowlist and the forbidden-address set of depeg_live_plans.mjs (a
+ * symbol is free text; addresses are the control). A symbol names a forbidden algorithmic asset when, after
+ * normalizeStableSymbol, the whole symbol or any separator-delimited part of it is a forbidden base name, bare or
+ * inside any run of wrapper prefixes / suffixes: "UST.e", "UST-WORMHOLE", "axl_UST", "USTC:1", "wUST", "aUST",
+ * "axlUSTC", "USTpo", "USTv2", "WAMPL", "sUSDN", "wsUST", "axlwUST", "USTv2po", "wUSTwhv2", "TERRAUST", "USTclassic".
+ * A symbol that is not plain ASCII after normalization is refused too (fail closed). The match is by ticker only, so
+ * it also refuses unrelated tokens that reuse a forbidden ticker (Noble / SmarDex "USDN", Noon "USN").
+ */
+export function isForbiddenAlgoSymbol(symbol) {
+  const sym = normalizeStableSymbol(symbol);
+  if (sym === null) return true;
+  // only invisible characters: not a ticker
+  if (sym === "") return typeof symbol === "string" && symbol.trim() !== "";
+  return sym.split(/[^A-Z0-9]+/).some((part) => part !== "" && partNamesForbiddenAsset(part));
+}
+
+/**
+ * Forbidden token ADDRESSES per chain (canonical lower case): the second layer behind the mandatory token allowlist,
+ * enforced on every bound route by buildDepegLivePlans whatever the pools file calls the token (and on the allowlist
+ * itself: a forbidden address cannot be allowlisted). Every entry was read from a published source:
+ *   [W] Wormhole token list  github.com/wormhole-foundation/wormhole-token-list  content/by_source.csv ("UST (Portal)",
+ *       "AnchorUST (Portal)")
+ *   [T] Terra asset list     github.com/terra-money/assets  shuttle/eth.json, shuttle/bsc.json ("uusd"; AnchorUST is
+ *       terra1hzh9vpxhsk8253se0vv5jj6etdvxu3nv8z07zu)
+ *   [X] Axelar asset config  axelar-mainnet.s3.us-east-2.amazonaws.com/mainnet-asset-config.json ("uusd")
+ *   [A] Ampleforth           github.com/ampleforth/ampleforth-contracts README (ERC-20 Token, WAMPL)
+ *   [G] CoinGecko token list tokens.coingecko.com/{ethereum,polygon-pos}/all.json (2026-12-05 snapshot)
+ * A blocklist is never complete (Base, HyperEVM, X Layer and Plasma have no entries at all), which is why
+ * STABLE_DEPEG_TOKEN_ALLOWLIST_JSON (depeg_live_plans.mjs) is required to arm.
+ */
+export const FORBIDDEN_TOKEN_ADDRESSES_BY_CHAIN = Object.freeze({
+  1: Object.freeze(new Set([
+    "0xa693b19d2931d498c5b318df961919bb4aee87a5", // UST (Wormhole) [W][G]
+    "0xa47c8bf37f92abed4a126bda807a7b7498661acd", // UST / USTC (Terra Shuttle) [T][G]
+    "0xa8de3e3c934e2a1bb08b010104ccabbd4d6293ab", // aUST (Terra Shuttle AnchorUST) [T]
+    "0x085416975fe14c2a731a97ec38b9bf8135231f62", // UST (Axelar) [X]
+    "0xd46ba6d942050d489dbd938a2c909a5d5039a161", // AMPL [A][W][G]
+    "0xedb171c18ce90b633db442f2a6f72874093b49ef", // WAMPL [A][G]
+    "0x674c6ad92fd080e4004b2312b45f796a192d27a0", // Neutrino USDN, now "XTN Neutrino Index Token" [G]
+    "0x3449fc1cd036255ba1eb19d65ff4ba2b8903a69a", // BAC (Basis Cash) [G]
+  ])),
+  56: Object.freeze(new Set([
+    "0x3d4350cd54aef9f9b2c29435e0fa809957b3f30a", // UST (Wormhole) [W]
+    "0x23396cf899ca06c4472205fc903bdb4de249d6fc", // UST (Terra Shuttle) [T]
+    "0x8b04e56a8cd5f4d465b784ccf564899f30aaf88c", // aUST (Wormhole) [W]
+  ])),
+  137: Object.freeze(new Set([
+    "0xe6469ba6d2fd6130788e0ea9c0a0515900563b59", // UST (Wormhole) [W][G]
+    "0xeddc6ede8f3af9b4971e1fa9639314905458be87", // UST (Axelar) [X]
+    "0x692597b009d13c4049a947cab2239b7d6517875f", // Wrapped USTC [G]
+    "0xaaa5b9e6c589642f98a1cda99b9d024b8407285a", // TITAN (IRON Titanium) [G]
+  ])),
+  250: Object.freeze(new Set([
+    "0x846e4d51d7e2043c1a87e0ab7490b93fb940357b", // UST (Wormhole) [W]
+    "0x2b9d3f168905067d88d93f094c938bacee02b0cb", // UST (Axelar) [X]
+  ])),
+  1284: Object.freeze(new Set([
+    "0x085416975fe14c2a731a97ec38b9bf8135231f62", // UST (Axelar) [X]
+  ])),
+  43114: Object.freeze(new Set([
+    "0xb599c3590f42f8f995ecfa0f85d2980b76862fc1", // UST (Wormhole) [W][G]
+    "0x260bbf5698121eb85e7a74f2e45e16ce762ebe11", // UST (Axelar) [X]
+  ])),
+});
+
+/** True when `address` is a forbidden token on `chainId`. Fails closed: a malformed chain id or address is forbidden. */
+export function isForbiddenTokenAddress(chainId, address) {
+  if (!Number.isSafeInteger(chainId) || chainId <= 0) return true;
+  if (typeof address !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(address)) return true;
+  return Object.hasOwn(FORBIDDEN_TOKEN_ADDRESSES_BY_CHAIN, chainId) && FORBIDDEN_TOKEN_ADDRESSES_BY_CHAIN[chainId].has(address.toLowerCase());
+}
+
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 
@@ -369,7 +492,7 @@ export function evaluateRedemptionParArbGate({
   }
 
   // 1. Hard anti-knife-catching solvency & backing model checks
-  if (FORBIDDEN_ALGO_ASSETS.has(sym) || FORBIDDEN_BACKING_MODELS.has(modelKey) || algoFlag || !backedFlag) {
+  if (isForbiddenAlgoSymbol(sym) || FORBIDDEN_BACKING_MODELS.has(modelKey) || algoFlag || !backedFlag) {
     reasons.push("ALGORITHMIC_OR_UNBACKED_STABLECOIN_HARD_REFUSED");
     hardKnifeCatchBlocked = true;
   }
@@ -532,7 +655,7 @@ export function evaluateAtomicDepegRouteGate({
     reasons.push("BROKEN_PEG_CIRCUIT_BREAKER");
     hardKnifeCatchBlocked = true;
   }
-  if (syms.some((s) => FORBIDDEN_ALGO_ASSETS.has(s))) {
+  if (syms.some(isForbiddenAlgoSymbol)) {
     reasons.push("ALGORITHMIC_OR_UNBACKED_STABLECOIN_HARD_REFUSED");
     hardKnifeCatchBlocked = true;
   }

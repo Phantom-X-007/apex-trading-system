@@ -17,8 +17,8 @@ import {
   rpcUrlsFromEnv,
 } from './sui_rpc.mjs';
 import {
-  buildDeepBookLstArbPtb, buildLendingLiquidationPtb, encodePtb, epochMs, evaluatePtbProfitability,
-  exactUint, normalizeAddress,
+  buildDeepBookLstArbPtb, buildLendingLiquidationPtb, buildOptimizedFlashloanPtb, encodePtb, epochMs,
+  evaluatePtbProfitability, exactUint, normalizeAddress,
 } from './ptb_builder.mjs';
 import {
   prescreenDeepBookCandidate,
@@ -46,7 +46,7 @@ import {
   resolveSignerSeam,
   verifySignablePtb,
 } from './ptb_signer_seam.mjs';
-import { digestBytes } from './sui_bcs_ptb.mjs';
+import { digestBytes, sameTypeTag } from './sui_bcs_ptb.mjs';
 import { loadSuiKeypairFromEnv } from './sui_ed25519_signer.mjs';
 import { createSuiLiveCandidateProducer, loadSuiRouteRegistry } from './sui_live_candidate_producer.mjs';
 import {
@@ -72,6 +72,7 @@ import {
   SUI_MIN_POOL_GAS_RESERVE_MIST,
   SuiGasCoinPoolN16,
   assertSuiDisarmed,
+  checkCandidateObjectSets,
   computeConcurrentPtbThroughput,
 } from './gas_coin_pool_n16.mjs';
 import {
@@ -601,7 +602,8 @@ function writeStatus(stateDir, report) {
 }
 
 function valueInMist(units, assetType, valuation) {
-  if (/^0x0*2::sui::SUI$/.test(assetType.trim())) return units;
+  // Canonical BCS type identity: whitespace / short-address aliases of SUI can never pick up a spoofed valuation.
+  if (sameTypeTag(assetType, SUI_TYPE)) return units;
   return units * amount(valuation?.numerator, 'price numerator') / amount(valuation?.denominator, 'price denominator');
 }
 
@@ -681,61 +683,90 @@ function decodeOptimizerLenderEntry(rawEntry) {
   return decodeFlashloanLenderSnapshot(rawObj, opts);
 }
 
+const SUI_CANDIDATE_OBJECTS_MALFORMED = 'SUI_CANDIDATE_OBJECTS_MALFORMED';
+
+/** A candidate whose object lists break the pool's rule: refused before any simulation, schedule, lease or signature. */
+class SuiCandidateObjectsError extends Error {
+  constructor(reason, detail) {
+    super(`${reason}: ${detail}`);
+    this.name = 'SuiCandidateObjectsError';
+    this.code = reason;
+    this.reason = reason;
+  }
+}
+
+const malformedObjects = (detail) => new SuiCandidateObjectsError(SUI_CANDIDATE_OBJECTS_MALFORMED, detail);
+
+/**
+ * The shared objects an optimizer candidate locks: the candidate's own `sharedObjects` (the pool's rule, unchanged),
+ * plus the ids it lists as mutable / read-only, the compiled PTB's shared inputs and the optimizer's pools. Nothing is
+ * rewritten, coerced or dropped: a version that is not a u64 >= 1, a `mutable` that is not a boolean, an id that is not
+ * a non-empty string, a list that is not a list, or any item the pool would refuse makes the candidate malformed
+ * (`SuiCandidateObjectsError`). An absent (undefined / null) version is 1 and an absent `mutable` is true, exactly as
+ * the pool reads an object-form item.
+ */
 function mergeOpportunitySharedObjects(entry, optimization, ptb) {
   const byId = new Map();
-  const addShared = (rawId, rawVersion = 1n, mutable = true) => {
-    if (rawId === undefined || rawId === null || String(rawId).trim() === '') return;
-    const oid = canonicalSharedObjectId(rawId);
-    let ver = 1n;
+  const listOf = (raw, label) => {
+    if (raw === undefined) return [];
+    if (!Array.isArray(raw)) throw malformedObjects(`${label} must be a list`);
+    return raw;
+  };
+  const versionOf = (raw, label) => {
+    if (raw === undefined || raw === null) return 1n;
     try {
-      ver = rawVersion !== undefined && rawVersion !== null
-        ? amount(typeof rawVersion === 'number' && Number.isSafeInteger(rawVersion) ? BigInt(rawVersion) : rawVersion, 'shared version', 1n)
-        : 1n;
+      return exactUint(typeof raw === 'number' && Number.isSafeInteger(raw) ? BigInt(raw) : raw, label, 1n);
     } catch {
-      ver = 1n;
-    }
-    const prev = byId.get(oid);
-    if (!prev) {
-      byId.set(oid, { version: ver, mutable: Boolean(mutable) });
-    } else {
-      byId.set(oid, {
-        version: ver > prev.version ? ver : prev.version,
-        mutable: prev.mutable || Boolean(mutable),
-      });
+      throw malformedObjects(`${label} must be a version >= 1`);
     }
   };
+  const mutableOf = (raw, label) => {
+    if (raw === undefined || raw === null) return true;
+    if (typeof raw !== 'boolean') throw malformedObjects(`${label} must be a boolean`);
+    return raw;
+  };
+  const addShared = (rawId, version, mutable, label) => {
+    if (typeof rawId !== 'string' || rawId.trim() === '') throw malformedObjects(`${label} must be an object id`);
+    const oid = canonicalSharedObjectId(rawId);
+    const prev = byId.get(oid);
+    byId.set(oid, prev
+      ? { version: version > prev.version ? version : prev.version, mutable: prev.mutable || mutable }
+      : { version, mutable });
+  };
 
-  if (Array.isArray(entry?.sharedObjects)) {
-    for (const item of entry.sharedObjects) {
-      if (Array.isArray(item) && item.length >= 2) {
-        addShared(item[0], item[1], item.length >= 3 ? Boolean(item[2]) : true);
-      } else if (item && typeof item === 'object') {
-        addShared(item.objectId ?? item.object_id ?? item.id, item.version ?? item.initialSharedVersion ?? 1n, item.mutable !== false);
-      } else if (typeof item === 'string') {
-        addShared(item, 1n, true);
+  // The candidate's own list must pass the pool's rule as written (ids are checked again, with the pool's
+  // strictness, before scheduling); its items are then read exactly the way the pool reads them.
+  if (entry?.sharedObjects !== undefined) {
+    const own = checkCandidateObjectSets({ sharedObjects: entry.sharedObjects }, { strict: false });
+    if (!own.ok) throw new SuiCandidateObjectsError(own.reason, `sharedObjects (${own.detail})`);
+    entry.sharedObjects.forEach((item, i) => {
+      if (Array.isArray(item)) {
+        addShared(item[0], versionOf(item[1], `sharedObjects[${i}][1]`), item[2], `sharedObjects[${i}][0]`);
+      } else {
+        addShared(item.objectId ?? item.object_id, versionOf(item.version, `sharedObjects[${i}].version`),
+          mutableOf(item.mutable, `sharedObjects[${i}].mutable`), `sharedObjects[${i}].objectId`);
       }
-    }
+    });
   }
-  if (Array.isArray(entry?.mutableSharedObjectIds)) {
-    for (const id of entry.mutableSharedObjectIds) addShared(id, 1n, true);
-  }
-  if (Array.isArray(entry?.readonlySharedObjectIds)) {
-    for (const id of entry.readonlySharedObjectIds) addShared(id, 1n, false);
-  }
+  listOf(entry?.mutableSharedObjectIds, 'mutableSharedObjectIds')
+    .forEach((id, i) => addShared(id, 1n, true, `mutableSharedObjectIds[${i}]`));
+  listOf(entry?.readonlySharedObjectIds, 'readonlySharedObjectIds')
+    .forEach((id, i) => addShared(id, 1n, false, `readonlySharedObjectIds[${i}]`));
   if (Array.isArray(ptb?.inputs)) {
-    for (const inp of ptb.inputs) {
-      if (inp?.kind === 'shared' && inp.objectId) {
-        addShared(inp.objectId, inp.initialSharedVersion ?? 1n, inp.mutable !== false);
-      }
-    }
+    ptb.inputs.forEach((inp, i) => {
+      if (inp?.kind !== 'shared') return;
+      addShared(inp.objectId, versionOf(inp.initialSharedVersion, `ptb.inputs[${i}].initialSharedVersion`),
+        mutableOf(inp.mutable, `ptb.inputs[${i}].mutable`), `ptb.inputs[${i}].objectId`);
+    });
   }
   if (optimization) {
-    if (optimization.poolId) {
-      addShared(optimization.poolId, optimization.initialSharedVersion ?? 1n, true);
+    if (optimization.poolId !== undefined && optimization.poolId !== null) {
+      addShared(optimization.poolId, versionOf(optimization.initialSharedVersion, 'optimization.initialSharedVersion'),
+        true, 'optimization.poolId');
     }
     for (const hop of optimization.cycle?.hopQuotes ?? []) {
       for (const alloc of hop.allocations ?? []) {
-        if (alloc.poolId) addShared(alloc.poolId, 1n, true);
+        if (alloc.poolId !== undefined && alloc.poolId !== null) addShared(alloc.poolId, 1n, true, 'optimization hop poolId');
       }
     }
   }
@@ -860,7 +891,49 @@ function verifyPrebuiltPtbParity(ptb, suppliedBytes, expectedTreasury, allowedPa
  * Pure exact-BigInt evaluation of a single candidate against `sui_pool_snapshot_decoder.mjs`
  * and `sui_flashloan_optimizer.mjs` (`optimizeSuiFlashloan` + multi-hop split-route solver).
  */
-function evaluateOptimizerCandidate(entry, { gasPrice, config }) {
+/**
+ * Descriptor-compiled routes (W68): resolves the valuation the optimizer may use and the minimum on-chain profit
+ * floor in `coinType` base units, BEFORE optimizing, simulating or scheduling. SUI ignores any supplied valuation;
+ * every other coin needs an exact `entry.valuation` (MIST per unit), and the floor is
+ * ceilDiv((minNetProfitMist + maxGasBudgetMist) * denominator, numerator) so the seam's gross floor always holds.
+ */
+function resolveDescriptorRoute(entry, config) {
+  const descriptors = entry.routeDescriptors;
+  const requiredMist = config.minNetProfitMist + config.maxGasBudgetMist;
+  const isSui = typeof descriptors.coinType === 'string' && sameTypeTag(descriptors.coinType, SUI_TYPE);
+  let valuation = null;
+  let requiredFloorUnits = requiredMist;
+  if (!isSui) {
+    const raw = entry.valuation;
+    let numerator;
+    let denominator;
+    try {
+      numerator = amount(raw?.numerator, 'price numerator');
+      denominator = amount(raw?.denominator, 'price denominator');
+    } catch {
+      throw error('VALUATION_REQUIRED');
+    }
+    const spec = entry.optimizer && typeof entry.optimizer === 'object' ? entry.optimizer : entry;
+    if (spec.valuation !== undefined && spec.valuation !== raw) {
+      let same = false;
+      try {
+        same = amount(spec.valuation?.numerator, 'price numerator') === numerator &&
+          amount(spec.valuation?.denominator, 'price denominator') === denominator;
+      } catch {
+        same = false;
+      }
+      if (!same) throw error('VALUATION_MISMATCH');
+    }
+    valuation = { numerator, denominator };
+    requiredFloorUnits = (requiredMist * denominator + numerator - 1n) / numerator;
+  }
+  const explicit = descriptors.minProfitUnits ?? entry.minProfitUnits;
+  const explicitUnits = explicit === undefined || explicit === null ? 0n : exactUint(explicit, 'minimum profit', 1n);
+  // An untrusted descriptor may raise the floor, never lower it below the required one.
+  return { valuation, minProfitUnits: explicitUnits > requiredFloorUnits ? explicitUnits : requiredFloorUnits };
+}
+
+function evaluateOptimizerCandidate(entry, { gasPrice, config, valuation = undefined }) {
   const spec = entry.optimizer && typeof entry.optimizer === 'object' ? entry.optimizer : entry;
   const decoderRejections = [];
 
@@ -931,7 +1004,7 @@ function evaluateOptimizerCandidate(entry, { gasPrice, config }) {
     maxBorrow: spec.maxBorrow ?? null,
     gasCostMist: baseGasMist,
     minNetProfitMist: config.minNetProfitMist,
-    valuation: spec.valuation ?? entry.valuation ?? null,
+    valuation: valuation !== undefined ? valuation : (spec.valuation ?? entry.valuation ?? null),
     allowSplit: spec.allowSplit !== false,
     requireFullFill: spec.requireFullFill !== false,
   });
@@ -1299,6 +1372,38 @@ export function createSuiKeeper({
     });
   }
 
+  // Dry-run (disarmed) leases of the scan in progress. `tickOnce` releases them in a `finally`, so no exit path of a
+  // scan (a reservation that throws, a malformed candidate, a failed read) leaves a gas coin or an object lock held.
+  const dryRunLeaseIds = [];
+  /** One dry-run lease. A reservation that is refused or throws is one skipped candidate with a reason code. */
+  function reserveDryRun(report, opts) {
+    let lease;
+    try {
+      lease = activeGasPool.reservePtb({ ...opts, env: { SUI_MEV_LIVE_ARMED: '0' } });
+    } catch {
+      lease = { reserved: false, reasons: ['GAS_POOL_RESERVE_FAILED'] };
+    }
+    if (lease.reserved) {
+      dryRunLeaseIds.push(opts.ptbId);
+    } else {
+      report.rejected += 1;
+      report.gasPoolRejected = lease.reasons;
+      report.gasPoolStatus = activeGasPool.poolStatus();
+    }
+    return lease;
+  }
+  function releaseDryRunLeases(report) {
+    if (dryRunLeaseIds.length === 0) return;
+    for (const ptbId of dryRunLeaseIds.splice(0)) {
+      try {
+        activeGasPool.releasePtb({ ptbId, gasSpentMist: 0n, settled: false, env: { SUI_MEV_LIVE_ARMED: '0' } });
+      } catch {
+        // One lease that cannot be released must not keep the others held.
+      }
+    }
+    try { report.gasPoolStatus = activeGasPool.poolStatus(); } catch { /* telemetry only; the leases are released */ }
+  }
+
   /** Read-through gasPool observer proxy capturing the exact `leasedGasCoinId` reserved by `createPtbSubmissionSeam` (P2-6). */
   function createLeaseObserverGasPool(onReserved) {
     return () => {
@@ -1584,6 +1689,7 @@ export function createSuiKeeper({
     const optimizerRejections = [];
     let optimizerEvaluatedCount = 0;
     let ptbBytesRejectedCount = 0;
+    let compiledFromOptimizerCount = 0;
 
     for (let idx = 0; idx < entries.length; idx += 1) {
       const entry = entries[idx];
@@ -1602,9 +1708,15 @@ export function createSuiKeeper({
 
         let optimization = null;
         let optEval = null;
+        const descriptorRoute = config.optimizerEnabled && entry.routeDescriptors !== null &&
+          typeof entry.routeDescriptors === 'object' && !Array.isArray(entry.routeDescriptors) &&
+          !entry.plan && typeof entry.buildPtb !== 'function' && !entry.ptb
+          ? resolveDescriptorRoute(entry, config) : null;
         if (config.optimizerEnabled && isOptimizerCandidateEntry(entry)) {
           optimizerEvaluatedCount += 1;
-          optEval = evaluateOptimizerCandidate(entry, { gasPrice, config });
+          optEval = evaluateOptimizerCandidate(entry, {
+            gasPrice, config, ...(descriptorRoute ? { valuation: descriptorRoute.valuation } : {}),
+          });
           if (!optEval.ok || !optEval.optimization) {
             report.rejected += 1;
             optimizerRejections.push({
@@ -1621,11 +1733,29 @@ export function createSuiKeeper({
         const hasClassicPlan = (entry.kind === 'lst' || entry.kind === 'lending') && entry.plan;
         const hasPlanBuilder = config.optimizerEnabled && typeof entry.buildPtb === 'function';
         const hasPrebuiltPtb = config.optimizerEnabled && entry.ptb && typeof entry.bytes === 'string';
+        // W68: optimizer-native routes with declarative Move descriptors compile to real BCS PTB bytes in-process.
+        const hasRouteDescriptors = !hasClassicPlan && !hasPlanBuilder && !hasPrebuiltPtb &&
+          optimization !== null && descriptorRoute !== null;
 
-        if (hasClassicPlan || hasPlanBuilder || hasPrebuiltPtb) {
+        if (hasClassicPlan || hasPlanBuilder || hasPrebuiltPtb || hasRouteDescriptors) {
           let ptb;
           let bytes;
-          if (hasPrebuiltPtb) {
+          if (hasRouteDescriptors) {
+            const compiled = buildOptimizedFlashloanPtb({
+              optimization,
+              routeDescriptors: entry.routeDescriptors,
+              treasury: config.treasury,
+              operator: config.operator,
+              // Clamped floor: covers the net floor even if gas burns the whole budget (never below it).
+              minProfitMist: descriptorRoute.minProfitUnits,
+              allowedPackages: config.allowedPackages,
+            });
+            // Same fail-closed parity pipeline as builder-supplied PTBs: re-encode, treasury, floor, allowlist.
+            const verified = verifyPrebuiltPtbParity(compiled.ptb, compiled.bytes, config.treasury, config.allowedPackages);
+            ptb = verified.ptb;
+            bytes = verified.bytes;
+            compiledFromOptimizerCount += 1;
+          } else if (hasPrebuiltPtb) {
             // P1-3: NEVER trust untrusted `entry.bytes` from a candidate feed without deterministic
             // byte-for-byte parity against `encodePtb(entry.ptb)` + treasury & profit-floor checks!
             const verified = verifyPrebuiltPtbParity(entry.ptb, entry.bytes, config.treasury, config.allowedPackages);
@@ -1646,9 +1776,7 @@ export function createSuiKeeper({
             ptb = build({ ...plan, treasury: config.treasury });
             bytes = encodePtb(ptb);
           }
-          const mergedShared = config.optimizerEnabled
-            ? mergeOpportunitySharedObjects(entry, optimization, ptb)
-            : (Array.isArray(entry.sharedObjects) ? entry.sharedObjects : []);
+          // Object lists (`ownedObjects` / `sharedObjects`) are set by `admitCandidateObjects` once the gas pool is known.
           prepared.push({
             index: idx,
             entry,
@@ -1658,7 +1786,6 @@ export function createSuiKeeper({
             bytes,
             prescreen,
             optimization,
-            sharedObjects: mergedShared,
           });
           continue;
         }
@@ -1686,7 +1813,6 @@ export function createSuiKeeper({
             });
             continue;
           }
-          const mergedShared = mergeOpportunitySharedObjects(entry, optimization, null);
           const item = {
             index: idx,
             entry,
@@ -1696,7 +1822,6 @@ export function createSuiKeeper({
             bytes: null,
             prescreen,
             optimization,
-            sharedObjects: mergedShared,
           };
           optimizerDirectCandidates.push({
             item,
@@ -1727,6 +1852,8 @@ export function createSuiKeeper({
       }
     }
 
+    if (config.optimizerEnabled) report.compiledFromOptimizerCount = compiledFromOptimizerCount;
+
     if (!prepared.length && !optimizerDirectCandidates.length) {
       if (config.optimizerEnabled) {
         report.optimizerEnabled = true;
@@ -1739,6 +1866,7 @@ export function createSuiKeeper({
           rejectedCount: report.rejected,
           congestionRejectedCount: 0,
           ptbBytesRejectedCount,
+          compiledFromOptimizerCount,
           waveCount: 0,
           wave0ScheduledCount: 0,
           deferredCount: 0,
@@ -1762,6 +1890,56 @@ export function createSuiKeeper({
     if (config.operator) {
       await ensureGasPool();
     }
+
+    // Every candidate's object lists pass the gas pool's own rule here, before any simulation, schedule, lease or
+    // signature, in both optimizer settings. The lists are carried unchanged (an absent list stays absent) to the
+    // pool's `reservePtb`, which applies the same rule again. A refused candidate is one rejected candidate with the
+    // pool's reason; the others go on as if it were not in the feed, and it never fails the tick.
+    const candidateObjectRejections = [];
+    const admitCandidateObjects = (item) => {
+      const ownedObjects = item.entry.ownedObjects;
+      let sharedObjects = item.entry.sharedObjects;
+      if (config.optimizerEnabled) {
+        try {
+          sharedObjects = mergeOpportunitySharedObjects(item.entry, item.optimization, item.ptb);
+        } catch (err) {
+          if (err instanceof SuiCandidateObjectsError) return err.reason;
+          throw err;
+        }
+      }
+      // The loaded pool's own rule (strict ids for every pool holding real coins). With no pool this tick nothing is
+      // leased or signed (armed ends GAS_COINS_UNAVAILABLE), so only the structure is checked; a pool loaded on a
+      // later tick applies its own rule then.
+      const verdict = activeGasPool && typeof activeGasPool.checkCandidateObjects === 'function'
+        ? activeGasPool.checkCandidateObjects({ ownedObjects, sharedObjects })
+        : checkCandidateObjectSets({ ownedObjects, sharedObjects }, { strict: activeGasPool?._strictIds === true });
+      if (!verdict.ok) return verdict.reason;
+      item.ownedObjects = ownedObjects;
+      item.sharedObjects = sharedObjects;
+      return null;
+    };
+    const keepAdmitted = (list, itemOf) => {
+      const kept = list.filter((row) => {
+        const item = itemOf(row);
+        const refused = admitCandidateObjects(item);
+        if (!refused) return true;
+        const rejection = {
+          index: item.index,
+          id: item.entry?.id ?? item.entry?.routeId ?? `sui_opt_${head.seq.toString()}_${item.index + 1}`,
+          reason: refused,
+        };
+        report.rejected += 1;
+        report.gasPoolRejected = [refused];
+        candidateObjectRejections.push(rejection);
+        if (config.optimizerEnabled) optimizerRejections.push(rejection);
+        return false;
+      });
+      list.splice(0, list.length, ...kept);
+    };
+    keepAdmitted(prepared, (item) => item);
+    keepAdmitted(optimizerDirectCandidates, (direct) => direct.item);
+    if (candidateObjectRejections.length > 0) report.candidateObjectRejections = candidateObjectRejections;
+
     let simGasCoin = null;
     if (activeGasPool && typeof activeGasPool.peekSimulationGasCoin === 'function') {
       const candidateCoin = activeGasPool.peekSimulationGasCoin(config.maxGasBudgetMist);
@@ -1923,10 +2101,8 @@ export function createSuiKeeper({
           continue;
         }
 
-        const sharedObjects = Array.isArray(cand.item.sharedObjects)
-          ? cand.item.sharedObjects
-          : mergeOpportunitySharedObjects(cand.item.entry, cand.optimization, cand.item.ptb);
-        const ownedObjects = Array.isArray(cand.item.entry.ownedObjects) ? cand.item.entry.ownedObjects : [];
+        // Admitted by `admitCandidateObjects` (the pool's rule) before simulation: passed on unchanged.
+        const { sharedObjects, ownedObjects } = cand.item;
 
         bidQualified.push({
           id: oppId,
@@ -1950,6 +2126,8 @@ export function createSuiKeeper({
           rejectedCount: report.rejected,
           congestionRejectedCount,
           budgetRejectedCount,
+          ptbBytesRejectedCount,
+          compiledFromOptimizerCount,
           waveCount: 0,
           wave0ScheduledCount: 0,
           deferredCount: 0,
@@ -2006,6 +2184,11 @@ export function createSuiKeeper({
       if (!schedule.disjointMutableSharedVerified) {
         return finalizeMetrics('PARALLEL_SCHEDULE_DISJOINT_FAILED');
       }
+      // An opportunity the scheduler itself refused is a rejected candidate with the scheduler's reason.
+      for (const r of schedule.rejected ?? []) {
+        report.rejected += 1;
+        optimizerRejections.push({ index: bidQualified[r.index]?.cand.item.index ?? r.index, id: r.id, reason: r.reason });
+      }
 
       const formatWaveLanes = (waveScheduled) => waveScheduled.map((s) => ({
         laneIndex: s.laneIndex,
@@ -2055,6 +2238,7 @@ export function createSuiKeeper({
         congestionRejectedCount,
         budgetRejectedCount,
         ptbBytesRejectedCount,
+        compiledFromOptimizerCount,
         armedWaveLaneCap: config.liveArmed ? effectiveMaxLanes : null,
         waveCount: schedule.waves.length,
         wave0ScheduledCount: schedule.scheduledCount,
@@ -2081,7 +2265,6 @@ export function createSuiKeeper({
       // Disarmed (`SUI_MEV_LIVE_ARMED=0`): deterministic multi-wave telemetry + dry-run gas coin
       // reservation/release verification, strictly ZERO signing and ZERO broadcasting!
       if (!config.liveArmed) {
-        const leasedPtbIds = [];
         const leasesSummary = [];
         const currentTick = ++tickSeq;
         const wave0 = schedule.scheduled.slice(0, effectiveMaxLanes);
@@ -2090,7 +2273,7 @@ export function createSuiKeeper({
           const lane = wave0[i];
           const opp = lane.opportunity;
           const dryPtbId = `sui_opt_dryrun_${head.seq.toString()}_${currentTick}_w0_l${lane.laneIndex}`;
-          const lease = activeGasPool.reservePtb({
+          const lease = reserveDryRun(report, {
             ptbId: dryPtbId,
             requiredGasBudgetMist: lane.requiredGasBudgetMist,
             ownedObjects: opp.ownedObjects,
@@ -2098,15 +2281,8 @@ export function createSuiKeeper({
             nowMs: epochMs(now()),
             checkpointTsMs: head.timestamp,
             maxCheckpointAgeMs: config.maxAgeMs,
-            env: { SUI_MEV_LIVE_ARMED: '0' },
           });
-          if (!lease.reserved) {
-            report.rejected += 1;
-            report.gasPoolRejected = lease.reasons;
-            report.gasPoolStatus = activeGasPool.poolStatus();
-            continue;
-          }
-          leasedPtbIds.push(dryPtbId);
+          if (!lease.reserved) continue;
           const gasPoolLease = {
             ptbId: dryPtbId,
             laneIndex: lane.laneIndex,
@@ -2144,17 +2320,9 @@ export function createSuiKeeper({
           };
         }
 
-        if (leasedPtbIds.length > 0) {
+        if (leasesSummary.length > 0) {
           report.gasPoolLeases = leasesSummary;
-          for (const pid of leasedPtbIds) {
-            activeGasPool.releasePtb({
-              ptbId: pid,
-              gasSpentMist: 0n,
-              settled: false,
-              env: { SUI_MEV_LIVE_ARMED: '0' },
-            });
-          }
-          report.gasPoolStatus = activeGasPool.poolStatus();
+          releaseDryRunLeases(report);
         }
         return finalizeMetrics(report.reason);
       }
@@ -2391,7 +2559,6 @@ export function createSuiKeeper({
     //   - Releases all dry-run leases cleanly at end of tick (activeLeases === 0)
     // -------------------------------------------------------------------------
     if (!config.liveArmed) {
-      const leasedPtbIds = [];
       const leasesSummary = [];
       const currentTick = ++tickSeq;
 
@@ -2401,23 +2568,16 @@ export function createSuiKeeper({
         let gasPoolLease = null;
         if (activeGasPool) {
           const leaseBudget = quote.gasMist > 0n ? quote.gasMist : config.maxGasBudgetMist;
-          const lease = activeGasPool.reservePtb({
+          const lease = reserveDryRun(report, {
             ptbId: dryPtbId,
             requiredGasBudgetMist: leaseBudget,
-            ownedObjects: Array.isArray(item.entry.ownedObjects) ? item.entry.ownedObjects : [],
-            sharedObjects: Array.isArray(item.entry.sharedObjects) ? item.entry.sharedObjects : [],
+            ownedObjects: item.ownedObjects,
+            sharedObjects: item.sharedObjects,
             nowMs: epochMs(now()),
             checkpointTsMs: head.timestamp,
             maxCheckpointAgeMs: config.maxAgeMs,
-            env: { SUI_MEV_LIVE_ARMED: '0' },
           });
-          if (!lease.reserved) {
-            report.rejected += 1;
-            report.gasPoolRejected = lease.reasons;
-            report.gasPoolStatus = activeGasPool.poolStatus();
-            continue;
-          }
-          leasedPtbIds.push(dryPtbId);
+          if (!lease.reserved) continue;
           gasPoolLease = {
             ptbId: dryPtbId,
             leasedGasCoinId: lease.leasedGasCoinId,
@@ -2434,17 +2594,9 @@ export function createSuiKeeper({
         };
       }
 
-      if (leasedPtbIds.length > 0 && activeGasPool) {
+      if (leasesSummary.length > 0) {
         report.gasPoolLeases = leasesSummary;
-        for (const pid of leasedPtbIds) {
-          activeGasPool.releasePtb({
-            ptbId: pid,
-            gasSpentMist: 0n,
-            settled: false,
-            env: { SUI_MEV_LIVE_ARMED: '0' },
-          });
-        }
-        report.gasPoolStatus = activeGasPool.poolStatus();
+        releaseDryRunLeases(report);
       }
       return finalizeMetrics(report.reason);
     }
@@ -2490,8 +2642,8 @@ export function createSuiKeeper({
         oracleMs: winner.item.oracleMs,
         ptb: winner.item.ptb,
         valuation: winner.item.entry.valuation,
-        ownedObjects: winner.item.entry.ownedObjects,
-        sharedObjects: winner.item.entry.sharedObjects,
+        ownedObjects: winner.item.ownedObjects,
+        sharedObjects: winner.item.sharedObjects,
       },
       bytes: winner.item.bytes,
       gasPrice: bid,
@@ -2590,7 +2742,7 @@ export function createSuiKeeper({
     // Reconcile any ambiguous `submission_pending` lock on every tick (never blindly resend).
     const rec = await reconcile();
     if (rec.action !== 'NONE') report.pendingReconciliation = rec;
-    try { report.reason = await scan(report); } catch { report.reason = 'SCAN_FAILED_CLOSED'; }
+    try { report.reason = await scan(report); } catch { report.reason = 'SCAN_FAILED_CLOSED'; } finally { releaseDryRunLeases(report); }
     Object.assign(report, gasTelemetry.fields());
     if (liveSignerWired) {
       try { report.liveSigner = signer.describe(); } catch { report.liveSigner = { error: 'LIVE_SIGNER_DESCRIBE_FAILED' }; }

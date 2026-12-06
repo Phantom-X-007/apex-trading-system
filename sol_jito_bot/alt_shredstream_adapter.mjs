@@ -31,6 +31,7 @@ import {
   SOL_BASE_SIGNATURE_FEE_LAMPORTS,
   enforceDisarmedMode,
   isBlockedProtocol,
+  isBlockedUnreferencedTableEntry,
   redactUrl,
   toStrictBigInt,
 } from "./sol_rpc_safety.mjs";
@@ -273,8 +274,11 @@ export function packSolanaV0AltTransaction({
       if (isBlockedProtocol(meta.accountId)) driftBlocked = true;
     }
   }
+  // A table is refused for its id or for a Drift program entry anywhere in it. The dSOL mint only counts where an
+  // instruction references it, and the loop above has already refused every referenced account: an unreferenced entry of
+  // a shared table cannot be loaded by this transaction.
   for (const [altId, entries] of parsedAlts.entries()) {
-    if (isBlockedProtocol(altId) || entries.some((e) => isBlockedProtocol(e))) driftBlocked = true;
+    if (isBlockedProtocol(altId) || entries.some((e) => isBlockedUnreferencedTableEntry(e))) driftBlocked = true;
   }
   if (driftBlocked) {
     return {
@@ -1018,8 +1022,12 @@ export function altBase58DecodePubkey(text) {
 /**
  * Decodes an on-chain Address Lookup Table account (`AddressLookupTab1e...` program state): u32 state (1 = LookupTable),
  * u64 deactivation slot (u64::MAX = active), u64 last extended slot, u8 start index, Option<Pubkey> authority, then
- * 32-byte addresses from byte 56. Fails closed (never throws) on a wrong owner, a wrong state, a torn length, or any Drift
- * address inside the table.
+ * 32-byte addresses from byte 56. Fails closed (never throws) on a wrong owner, a wrong state, a torn length, or the Drift
+ * program id anywhere in the table.
+ *
+ * The dSOL mint as an entry does not fail the table: this decoder cannot know which indexes a transaction will reference,
+ * and a shared Jupiter / Sanctum table lists the mint of every LST it serves. Whoever builds a transaction from the table
+ * refuses the mint where an instruction references it (`findDriftInLivePlan`, `packSolanaV0AltTransaction`, the signer).
  */
 export function decodeAddressLookupTableAccount(data, { owner = null } = {}) {
   const reject = (reason) => ({ ok: false, reason, active: false, addresses: [] });
@@ -1046,7 +1054,7 @@ export function decodeAddressLookupTableAccount(data, { owner = null } = {}) {
     addresses.push(altBase58Encode(buf.subarray(off, off + SOLANA_PUBKEY_BYTES)));
   }
   if (addresses.length > SOLANA_MAX_ALT_TABLE_ENTRIES) return reject("ALT_TOO_MANY_ENTRIES");
-  if (addresses.some((a) => isBlockedProtocol(a))) return reject("ALT_CONTAINS_DRIFT");
+  if (addresses.some((a) => isBlockedUnreferencedTableEntry(a))) return reject("ALT_CONTAINS_DRIFT");
   return {
     ok: true,
     reason: "OK",

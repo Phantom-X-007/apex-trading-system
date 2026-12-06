@@ -92,6 +92,7 @@ import {
   scanLstClmmOpportunities,
 } from "./lst_clmm_scanner.mjs";
 import {
+  TRIANGULAR_KIND,
   createLiveOpportunityProducer,
   createPoolSnapshotFileSource,
   loadProducerConfig,
@@ -143,7 +144,9 @@ import {
   SOL_ARMED_KEY,
   calibrateFlashArbTipLamports,
   createSolLiveRuntime,
+  readLiveTriangularFlag,
   readOpportunitySnapshot,
+  validateTriangularOpportunity,
 } from "./sol_live_executor.mjs";
 import {
   DRIFT_DSOL_MINT,
@@ -1610,6 +1613,7 @@ export async function runScanOnce({
   rpcClient = null,
   obligations = null,
   lstOpportunities = null,
+  triangularOpportunities = null,
   catalogFeeder = null,
   fetchImpl = globalThis.fetch,
   nowFn = () => Date.now(),
@@ -1827,6 +1831,13 @@ export async function runScanOnce({
   const totalExecutableNetLamports = executableCandidates.reduce((acc, r) => acc + r.netProfitLamports, 0n);
 
   // 3b. Armed only: live execution of the executable candidates (fail closed per candidate; never while halted).
+  const rawTriangular = Array.isArray(triangularOpportunities)
+    ? triangularOpportunities
+    : Array.isArray(producerCycle?.triangularOpportunities)
+      ? producerCycle.triangularOpportunities
+      : [];
+  const liveTriangularEnabled = Boolean(live && live.liveTriangularEnabled === true);
+  const promotedTriangularIds = new Set();
   let liveCycle = null;
   let liveError = null;
   if (live && breakerStatus.ok && !rpcError) {
@@ -1836,10 +1847,28 @@ export async function runScanOnce({
       const inputById = new Map(
         [...lendingInputs, ...lstInputs].map((o) => [String(o?.obligationId ?? o?.opportunityId ?? ""), o]),
       );
-      const liveCandidates = executableCandidates.map((c) => {
-        const src = inputById.get(String(c.obligationId ?? c.opportunityId ?? ""));
-        return src?.execution ? { ...c, execution: src.execution } : c;
-      });
+      const promotedTriangular = [];
+      if (liveTriangularEnabled && rawTriangular.length) {
+        for (const tri of rawTriangular) {
+          const check = validateTriangularOpportunity(tri, {
+            currentSlot: effectiveJitoConfig.currentSlot,
+            maxSlotLag: effectiveJitoConfig.maxSlotLag,
+          });
+          if (!check.ok) continue;
+          if (typeof tri.netProfitLamports !== "bigint" || tri.netProfitLamports < effectiveJitoConfig.minProfitLamports) continue;
+          const tid = String(tri.opportunityId ?? "");
+          if (!tid || promotedTriangularIds.has(tid)) continue;
+          promotedTriangularIds.add(tid);
+          promotedTriangular.push({ ...tri, executable: true, executionStatus: "LIVE_TRIANGULAR_ENABLED" });
+        }
+      }
+      const liveCandidates = [
+        ...executableCandidates.map((c) => {
+          const src = inputById.get(String(c.obligationId ?? c.opportunityId ?? ""));
+          return src?.execution ? { ...c, execution: src.execution } : c;
+        }),
+        ...promotedTriangular,
+      ];
       // SOLJITO-9: a refused #1 no longer ends the cycle; the walk stops at the first sent bundle or a global refusal.
       liveCycle = await runLiveCycleTopK({
         live,
@@ -1855,6 +1884,9 @@ export async function runScanOnce({
       breakerStatus = safetyBreaker.recordFailure({ kind: "SOL_LIVE_CYCLE_ERROR", detail: liveError, revertBurnLamports: 0n });
     }
   }
+  const triangularSubmittedThisCycle = (liveCycle?.results ?? []).filter(
+    (r) => (promotedTriangularIds.has(r.id) || r.kind === TRIANGULAR_KIND) && r.status === "SENT",
+  ).length;
 
   const nextgenAcceptedCount = nextgenBundleEvaluations.filter((b) => b.accepted).length;
   const nextgenDriftBlockedCount = nextgenBundleEvaluations.filter((b) => b.driftBlocked).length;
@@ -1941,8 +1973,10 @@ export async function runScanOnce({
             ...(producerSkipped ? { skipped: producerSkipped } : {}),
             ...(producerCycle?.reason === "PRODUCER_ERROR" ? { ok: false, reason: "PRODUCER_ERROR" } : {}),
             producedThisCycle: Array.isArray(producerCycle?.lstOpportunities) ? producerCycle.lstOpportunities.length : 0,
-            // W68: 3-hop cycles are shadow telemetry (no 3-hop route builder in the live executor yet); never sent.
+            // W68: 3-hop cycles stay shadow telemetry unless SOL_JITO_LIVE_ARMED=1 AND SOL_JITO_LIVE_TRIANGULAR=1.
             triangularThisCycle: Array.isArray(producerCycle?.triangularOpportunities) ? producerCycle.triangularOpportunities.length : 0,
+            triangularLiveEnabled: liveTriangularEnabled,
+            triangularSubmittedThisCycle,
           },
         }
       : {}),
@@ -2002,6 +2036,8 @@ export async function runScanOnce({
       ...(live
         ? {
             liveArmed: true,
+            liveTriangularEnabled,
+            liveTriangularSubmitted: triangularSubmittedThisCycle,
             liveSubmitted: liveCycle?.submitted ?? 0,
             liveAttempted: liveCycle?.attempted ?? 0,
             liveStopReason: liveCycle?.stopReason ?? null,
@@ -2078,11 +2114,11 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
   const runtimeEnv = liveSlippageExplicit ? env : { ...env, SOL_JITO_LIVE_SLIPPAGE_BPS: String(cfg.jitoConfig.lstSlippageBufferBp) };
   // W68 (PR #707 P2-1): with a snapshot-backed producer the live floor re-checks the KLend fee against that snapshot
   // (SOLJITO-8 enforced instead of null). SOL_JITO_KLEND_FEE_FROM_SNAPSHOT=0 opts out; anything but 0 / 1 refuses.
-  let klendFlashFeeReader = null;
+  let klendFlashFeeReader = deps.klendFlashFeeReader !== undefined ? deps.klendFlashFeeReader : null;
   try {
     const feeFlag = String(env.SOL_JITO_KLEND_FEE_FROM_SNAPSHOT ?? "1").trim() || "1";
     if (feeFlag !== "0" && feeFlag !== "1") throw new RangeError("SOL_JITO_KLEND_FEE_FROM_SNAPSHOT must be 0 or 1");
-    if (feeFlag === "1" && opportunityProducer && typeof opportunityProducer.latestSnapshot === "function") {
+    if (klendFlashFeeReader === null && feeFlag === "1" && opportunityProducer && typeof opportunityProducer.latestSnapshot === "function") {
       klendFlashFeeReader = createSnapshotKlendFlashFeeReader({
         latestSnapshot: () => opportunityProducer.latestSnapshot(),
         latestHeadSlot: typeof opportunityProducer.latestHeadSlot === "function" ? () => opportunityProducer.latestHeadSlot() : null,
@@ -2092,8 +2128,7 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
       });
     }
   } catch (err) {
-    log(`[sol_jito_runner] ARMED PREFLIGHT REFUSED (${SOL_ARMED_KEY}=1): ${errText(err, 200)}
-`);
+    log(`[sol_jito_runner] ARMED PREFLIGHT REFUSED (${SOL_ARMED_KEY}=1): ${errText(err, 200)}\n`);
     process.exitCode = 2;
     return { ok: false, exitCode: 2, armed: true, problems: [`KLEND_FEE_READER_CONFIG_INVALID (${errText(err, 160)})`] };
   }
@@ -2109,6 +2144,7 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
       breaker,
       requireMainnetGenesis: deps.requireMainnetGenesis ?? true,
       klendFlashFeeReader,
+      triangularLegBuilders: deps.triangularLegBuilders ?? null,
       onEvent: (type, payload) => {
         try {
           appendRotatedEvent(cfg.eventsPath, { ts: new Date().toISOString(), event: type, ...payload }, { maxBytes: cfg.maxLogBytes, maxFiles: cfg.maxLogFiles });
@@ -2176,6 +2212,7 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
     opportunityProducer,
     obligations: deps.obligations ?? null,
     lstOpportunities: deps.lstOpportunities ?? null,
+    triangularOpportunities: deps.triangularOpportunities ?? null,
   };
   // Candidate source when armed: SOL_JITO_OPPORTUNITY_FILE (fresh snapshot per cycle; stale / missing = no candidates).
   const opportunityFile = env.SOL_JITO_OPPORTUNITY_FILE ? path.resolve(String(env.SOL_JITO_OPPORTUNITY_FILE)) : null;
@@ -2235,6 +2272,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     // Hard fail-closed arm check BEFORE any CLI/RPC/file side effects: "0"/unset = disarmed, "1" = armed live,
     // anything else exits 2. Armed runs are live-only: the offline modes would silently skip the live preflight.
     armed = readLiveArmFlag(env, SOL_ARMED_KEY);
+    // W68: SOL_JITO_LIVE_TRIANGULAR must be unset/"0"/"1" (any other value exits 2 before I/O); never arms by itself.
+    readLiveTriangularFlag(env);
     if (!armed) enforceDisarmedMode(env);
     cli = parseCliArgs(argv);
     if (armed && (cli.useSample || cli.emitShadowTelemetryDir)) {

@@ -98,10 +98,44 @@ function strictMist(value, name, min = 0n, max = U64_MAX) {
   }
 }
 
-function canonicalCoinId(value, label = "coinId") {
+/**
+ * The pool's one id rule, applied wherever an id enters, is stored, compared, leased, refilled or released.
+ * A Sui object id is accepted only as `0x` + 1..64 hex and becomes `0x` + 64 lower-case hex, so a case or short-form
+ * alias is the same object. The other two spellings of a 32-byte id (`0X` prefix, bare 64 hex) are refused, exactly
+ * as `normalizeSuiAddress` refuses them, and so is every other string that starts with `0x` / `0X` (65 hex, bare `0x`,
+ * `0xzzzz`): it claims to be an id and is not one. A string that makes no such claim is an offline-fixture label,
+ * compared verbatim, and exists only in a pool built with `offlineFixture: true`; with `strict` (every pool that holds
+ * real coins, and every row read from chain) it is refused too.
+ */
+function canonicalCoinId(value, label = "coinId", strict = false) {
   const s = strictStr(value, label);
   if (/^0x[0-9a-fA-F]{1,64}$/.test(s)) return normalizeSuiAddress(s);
+  if (strict || /^0x/i.test(s) || /^[0-9a-fA-F]{64}$/.test(s)) {
+    throw new SuiGasPoolError("INVALID_OBJECT_ID", `${label} must spell an object id as 0x + 1..64 hex`);
+  }
   return s;
+}
+
+/** Caller-supplied `{ objectId: version }` re-keyed by canonical id; two spellings of one object are refused. */
+function canonicalVersionMap(raw, label, strict = false) {
+  const out = new Map();
+  if (raw === null || raw === undefined) return out;
+  if (typeof raw !== "object" || Array.isArray(raw)) throw new SuiGasPoolError("INVALID_VERSION_MAP", `${label} must be an object`);
+  for (const [key, version] of Object.entries(raw)) {
+    const oid = canonicalCoinId(key, `${label} key`, strict);
+    if (out.has(oid)) throw new SuiGasPoolError("DUPLICATE_OBJECT_ID", `${label} names ${oid} twice`);
+    out.set(oid, version);
+  }
+  return out;
+}
+
+/** An object's `{ version, digest }` in an effects map (keys: lower-cased ids), matching short and full 0x forms alike. */
+function effectsRef(mutated, id) {
+  const direct = mutated.get(id.toLowerCase());
+  if (direct || !/^0x[0-9a-fA-F]{1,64}$/.test(id)) return direct;
+  const wanted = normalizeSuiAddress(id);
+  for (const [key, ref] of mutated) if (/^0x[0-9a-f]{1,64}$/.test(key) && normalizeSuiAddress(key) === wanted) return ref;
+  return undefined;
 }
 
 function extractCoinBalanceFromRow(row) {
@@ -115,25 +149,34 @@ function extractCoinBalanceFromRow(row) {
   return strictMist(typeof raw === "number" && Number.isSafeInteger(raw) ? BigInt(raw) : raw, "coin balance", 0n);
 }
 
+/** True when `raw` spells a real object id (strict rule) equal to `expected`; any other spelling is not a match. */
+function sameStrictId(raw, expected) {
+  try {
+    return canonicalCoinId(raw, "row.owner", true) === expected;
+  } catch {
+    return false;
+  }
+}
+
 function parseCoinObjectRow(rawRow, expectedId, { owner = null, coinType = "0x2::sui::SUI" } = {}) {
   if (!rawRow || typeof rawRow !== "object") return null;
   if (rawRow.error && !rawRow.data) return null;
   const row = rawRow.data && typeof rawRow.data === "object" ? rawRow.data : rawRow;
   const rawId = row.objectId ?? row.coinObjectId ?? row.coinId ?? row.address;
   if (typeof rawId !== "string" || !rawId.trim()) return null;
-  const actualId = canonicalCoinId(rawId, "objectId");
+  const actualId = canonicalCoinId(rawId, "objectId", true); // a chain row: strict ids only
   if (actualId !== expectedId) {
     throw new SuiGasPoolError("COIN_OBJECT_ID_MISMATCH", `multiGetObjects returned ${actualId} for requested ${expectedId}`);
   }
   if (owner && row.owner !== undefined && row.owner !== null) {
     if (typeof row.owner !== "object") return null;
-    const expectedOwner = canonicalCoinId(owner, "owner");
+    const expectedOwner = canonicalCoinId(owner, "owner", true);
     const rowOwner = row.owner.kind === "AddressOwner"
       ? row.owner.address
       : typeof row.owner.AddressOwner === "string"
         ? row.owner.AddressOwner
         : null;
-    if (!rowOwner || canonicalCoinId(rowOwner, "row.owner") !== expectedOwner) return null;
+    if (!rowOwner || !sameStrictId(rowOwner, expectedOwner)) return null;
   }
   if (typeof row.type === "string" && row.type.trim().length > 0) {
     if (!sameTypeTag(row.type, `0x2::coin::Coin<${coinType}>`)) return null;
@@ -156,7 +199,7 @@ function formatScaled2(scaledInt2) {
   return `${whole}.${frac}`;
 }
 
-function parseOwnedObjects(rawObjects = []) {
+function parseOwnedObjects(rawObjects = [], strict = false) {
   if (!Array.isArray(rawObjects)) {
     throw new SuiGasPoolError("INVALID_OWNED_OBJECTS", "ownedObjects must be an array");
   }
@@ -166,10 +209,10 @@ function parseOwnedObjects(rawObjects = []) {
     let oid;
     let ver;
     if (Array.isArray(item) && item.length === 2) {
-      oid = strictStr(item[0], `ownedObjects[${i}][0]`);
+      oid = canonicalCoinId(item[0], `ownedObjects[${i}][0]`, strict);
       ver = strictMist(typeof item[1] === "number" && Number.isSafeInteger(item[1]) ? BigInt(item[1]) : item[1], `ownedObjects[${i}][1]`, 1n);
     } else if (item && typeof item === "object") {
-      oid = strictStr(item.objectId ?? item.object_id, `ownedObjects[${i}].objectId`);
+      oid = canonicalCoinId(item.objectId ?? item.object_id, `ownedObjects[${i}].objectId`, strict);
       const rawVer = item.version;
       ver = strictMist(typeof rawVer === "number" && Number.isSafeInteger(rawVer) ? BigInt(rawVer) : rawVer, `ownedObjects[${i}].version`, 1n);
     } else {
@@ -183,7 +226,7 @@ function parseOwnedObjects(rawObjects = []) {
   return out;
 }
 
-function parseSharedObjects(rawObjects = []) {
+function parseSharedObjects(rawObjects = [], strict = false) {
   if (!Array.isArray(rawObjects)) {
     throw new SuiGasPoolError("INVALID_SHARED_OBJECTS", "sharedObjects must be an array");
   }
@@ -194,11 +237,11 @@ function parseSharedObjects(rawObjects = []) {
     let ver;
     let mut;
     if (Array.isArray(item) && item.length === 3) {
-      oid = strictStr(item[0], `sharedObjects[${i}][0]`);
+      oid = canonicalCoinId(item[0], `sharedObjects[${i}][0]`, strict);
       ver = strictMist(typeof item[1] === "number" && Number.isSafeInteger(item[1]) ? BigInt(item[1]) : item[1], `sharedObjects[${i}][1]`, 1n);
       mut = strictBool(item[2], `sharedObjects[${i}][2]`);
     } else if (item && typeof item === "object") {
-      oid = strictStr(item.objectId ?? item.object_id, `sharedObjects[${i}].objectId`);
+      oid = canonicalCoinId(item.objectId ?? item.object_id, `sharedObjects[${i}].objectId`, strict);
       const rawVer = item.version ?? 1n;
       ver = strictMist(typeof rawVer === "number" && Number.isSafeInteger(rawVer) ? BigInt(rawVer) : rawVer, `sharedObjects[${i}].version`, 1n);
       mut = strictBool(item.mutable ?? true, `sharedObjects[${i}].mutable`);
@@ -215,6 +258,42 @@ function parseSharedObjects(rawObjects = []) {
   return [...seen.entries()]
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([objectId, info]) => ({ objectId, version: info.version, mutable: info.mutable }));
+}
+
+/**
+ * The one rule for a candidate's object lists, used by `reservePtb` and by every caller that must refuse a candidate
+ * before it is scheduled, simulated, leased or signed. Absent (`undefined`) is an empty list; anything else that is
+ * not a well-formed list (a non-list, a bad item, version 0, a non-boolean `mutable`, two versions of one owned
+ * object, a refused id spelling) is refused with the reason the pool reports. Never throws on candidate data.
+ */
+function parseCandidateObjectSets(ownedObjects, sharedObjects, strict) {
+  try {
+    return {
+      refused: null,
+      detail: null,
+      owned: parseOwnedObjects(ownedObjects === undefined ? [] : ownedObjects, strict),
+      shared: parseSharedObjects(sharedObjects === undefined ? [] : sharedObjects, strict),
+    };
+  } catch (err) {
+    if (!(err instanceof SuiGasPoolError)) throw err;
+    return {
+      refused: err.code === "INVALID_OBJECT_ID" ? "SUI_OBJECT_ID_SPELLING_REFUSED" : "SUI_CANDIDATE_OBJECTS_MALFORMED",
+      detail: err.code,
+      owned: new Map(),
+      shared: [],
+    };
+  }
+}
+
+/**
+ * Pre-schedule verdict on a candidate's `{ ownedObjects, sharedObjects }` under the pool's rule (`strict`: real object
+ * ids only, as in every pool that holds real coins). `{ ok: true }` or `{ ok: false, reason, detail }`.
+ */
+export function checkCandidateObjectSets({ ownedObjects, sharedObjects } = {}, { strict = true } = {}) {
+  const parsed = parseCandidateObjectSets(ownedObjects, sharedObjects, strict === true);
+  return parsed.refused
+    ? Object.freeze({ ok: false, reason: parsed.refused, detail: parsed.detail })
+    : Object.freeze({ ok: true, reason: null, detail: null });
 }
 
 // -----------------------------------------------------------------------------
@@ -278,6 +357,13 @@ export class SuiGasCoinPoolN16 {
     }
     this.source = coins === null || coins === undefined ? "OFFLINE_FIXTURE" : "CONFIGURED_COINS";
     this.sender = sender ?? null;
+    // Fixture labels live only in an explicit offline-fixture pool (never one with a sender, never one from chain,
+    // never one holding a real coin: one real `0x` coin id makes the whole pool strict, `offlineFixture` or not).
+    const holdsRealCoin = Array.isArray(coins) && coins.some((c) => {
+      const id = c?.coinId ?? c?.coin_id;
+      return typeof id === "string" && /^0x[0-9a-fA-F]{1,64}$/.test(id.trim());
+    });
+    this._strictIds = !(offlineFixture === true && !sender) || holdsRealCoin;
 
     this._coins = new Map();
     if (coins !== null && coins !== undefined) {
@@ -287,7 +373,8 @@ export class SuiGasCoinPoolN16 {
       for (let i = 0; i < coins.length; i++) {
         const c = coins[i];
         if (!c || typeof c !== "object") throw new SuiGasPoolError("INVALID_COIN_SPEC", `coins[${i}] must be object`);
-        const coinId = strictStr(c.coinId ?? c.coin_id, `coins[${i}].coinId`);
+        // Keyed by canonical id: two spellings of one coin would be leased to two transactions at once (equivocation).
+        const coinId = this._id(c.coinId ?? c.coin_id, `coins[${i}].coinId`);
         if (this._coins.has(coinId)) throw new SuiGasPoolError("DUPLICATE_COIN_ID", `duplicate coinId ${coinId}`);
         const balanceMist = strictMist(c.balanceMist ?? c.balance_mist, `coins[${i}].balanceMist`, 0n);
         if (c.version === undefined || c.version === null) {
@@ -336,13 +423,17 @@ export class SuiGasCoinPoolN16 {
     const limit = strictSafeInt(maxCoins, "maxCoins", 1, 256);
     const floor = strictMist(minBalanceMist, "minBalanceMist", 0n);
     const coins = [];
+    const seen = new Set();
     let cursor = null;
     for (let page = 0; page < maxPages && coins.length < limit; page++) {
       const res = await rpc.suix_getCoins(owner, coinType, cursor, 50);
       const rows = Array.isArray(res?.data) ? res.data : null;
       if (!rows) throw new SuiGasPoolError("INVALID_COINS_PAGE", "suix_getCoins returned no data array");
       for (const row of rows) {
-        const coinId = strictStr(row?.coinObjectId, "coinObjectId");
+        const coinId = canonicalCoinId(row?.coinObjectId, "coinObjectId", true);
+        // One coin listed twice (any spelling, any page) is a broken listing: refused, never merged.
+        if (seen.has(coinId)) throw new SuiGasPoolError("DUPLICATE_COIN_ID", `suix_getCoins listed ${coinId} twice`);
+        seen.add(coinId);
         const version = strictMist(typeof row?.version === "string" ? BigInt(row.version) : row?.version, `coin ${coinId} version`, 1n);
         const balanceMist = strictMist(typeof row?.balance === "string" ? BigInt(row.balance) : row?.balance, `coin ${coinId} balance`, 0n);
         const digest = strictStr(row?.digest, `coin ${coinId} digest`);
@@ -369,7 +460,7 @@ export class SuiGasCoinPoolN16 {
     { owner = null, coinType = "0x2::sui::SUI", chunkSize = MAX_OBJECTS_PER_QUERY, maxFallbackPages = 64 } = {},
   ) {
     if (!Array.isArray(coinIds)) throw new SuiGasPoolError("INVALID_COIN_IDS", "coinIds must be an array");
-    const uniqueIds = [...new Set(coinIds.map((id, i) => canonicalCoinId(id, `coinIds[${i}]`)))];
+    const uniqueIds = [...new Set(coinIds.map((id, i) => canonicalCoinId(id, `coinIds[${i}]`, true)))];
     if (uniqueIds.length === 0) return [];
     const step = strictSafeInt(chunkSize, "chunkSize", 1, MAX_OBJECTS_PER_QUERY);
 
@@ -406,7 +497,7 @@ export class SuiGasCoinPoolN16 {
       const rows = Array.isArray(res?.data) ? res.data : null;
       if (!rows) throw new SuiGasPoolError("INVALID_COINS_PAGE", "suix_getCoins returned no data array");
       for (const row of rows) {
-        const coinId = canonicalCoinId(row?.coinObjectId, "coinObjectId");
+        const coinId = canonicalCoinId(row?.coinObjectId, "coinObjectId", true);
         if (!wanted.has(coinId) || found.has(coinId)) continue;
         const version = strictMist(typeof row?.version === "string" ? BigInt(row.version) : row?.version, `coin ${coinId} version`, 1n);
         const balanceMist = strictMist(typeof row?.balance === "string" ? BigInt(row.balance) : row?.balance, `coin ${coinId} balance`, 0n);
@@ -427,22 +518,20 @@ export class SuiGasCoinPoolN16 {
       maxCoins,
       minBalanceMist: opts.minCoinBalanceMist ?? SUI_DEFAULT_MIN_COIN_BALANCE_MIST,
     });
-    const pool = new SuiGasCoinPoolN16({ ...opts, coins, sender: null });
+    const pool = new SuiGasCoinPoolN16({ ...opts, coins, sender: null, offlineFixture: false });
     pool.source = "CHAIN";
     pool.sender = owner;
     return pool;
   }
 
+  /** The id rule of this pool: strict object ids, unless it is an explicit offline-fixture pool. */
+  _id(value, label = "coinId") {
+    return canonicalCoinId(value, label, this._strictIds);
+  }
+
+  /** `_coins` is keyed by canonical id, so one canonical lookup finds a coin under any accepted spelling. */
   _findCoin(rawId) {
-    const direct = this._coins.get(rawId);
-    if (direct) return direct;
-    const norm = canonicalCoinId(rawId);
-    const byNorm = this._coins.get(norm);
-    if (byNorm) return byNorm;
-    for (const c of this._coins.values()) {
-      if (canonicalCoinId(c.coinId) === norm) return c;
-    }
-    return null;
+    return this._coins.get(this._id(rawId)) ?? null;
   }
 
   /** Re-sync chain refs, excluding coins locked by the durable submission journal. */
@@ -450,7 +539,7 @@ export class SuiGasCoinPoolN16 {
     if (!Array.isArray(coins)) throw new SuiGasPoolError("INVALID_COIN_SPEC", "coins must be an array");
     const lockedNorm = new Set();
     for (const id of submissionQuarantines) {
-      lockedNorm.add(canonicalCoinId(id));
+      lockedNorm.add(this._id(id));
       const coin = this._findCoin(id);
       if (coin) coin.needsResync = true;
     }
@@ -458,7 +547,7 @@ export class SuiGasCoinPoolN16 {
     let resynced = 0;
     for (const c of coins) {
       const rawId = strictStr(c?.coinId ?? c?.coinObjectId, "coinId");
-      const normId = canonicalCoinId(rawId);
+      const normId = this._id(rawId);
       const coin = this._findCoin(rawId);
       if (!coin || coin.leasedByPtb !== null || lockedNorm.has(normId)) continue;
       const version = strictMist(typeof c.version === "string" ? BigInt(c.version) : c.version, `coin ${rawId} version`, 1n);
@@ -476,7 +565,7 @@ export class SuiGasCoinPoolN16 {
 
   /** Re-sync one owned object's version from chain (clears its quarantine). */
   resyncOwnedObject(objectId, version) {
-    const oid = strictStr(objectId, "objectId");
+    const oid = this._id(objectId, "objectId");
     const ver = strictMist(typeof version === "string" ? BigInt(version) : version, "version", 1n);
     this._committedOwnedVersions.set(oid, ver);
     this._quarantinedObjects.delete(oid);
@@ -559,6 +648,11 @@ export class SuiGasCoinPoolN16 {
     return this._activeLeases.size;
   }
 
+  /** `reservePtb`'s verdict on a candidate's object lists, with no lease and no state change (pre-schedule check). */
+  checkCandidateObjects({ ownedObjects, sharedObjects } = {}) {
+    return checkCandidateObjectSets({ ownedObjects, sharedObjects }, { strict: this._strictIds });
+  }
+
   _peekGasCoin(requiredBudgetMist) {
     const needed = requiredBudgetMist > this.minCoinBalanceMist ? requiredBudgetMist : this.minCoinBalanceMist;
     const n = this._coinOrder.length;
@@ -615,10 +709,16 @@ export class SuiGasCoinPoolN16 {
     const clockMs = strictSafeInt(nowMs, "nowMs", 1);
     const maxAge = strictSafeInt(maxCheckpointAgeMs, "maxCheckpointAgeMs", 0, 60_000);
     const allowOverlap = strictBool(allowSharedMutableOverlap, "allowSharedMutableOverlap");
-    const parsedOwned = parseOwnedObjects(ownedObjects);
-    const parsedShared = parseSharedObjects(sharedObjects);
+    // The object lists come from a candidate. A refused id spelling or any other malformed entry (version 0, a
+    // non-list, two versions of one object) is a rejected reservation with zero state change, not a throw into the
+    // caller, which may already hold leases for earlier candidates or be one lane of a wave.
+    const objectSets = parseCandidateObjectSets(ownedObjects, sharedObjects, this._strictIds);
+    const parsedOwned = objectSets.owned;
+    const parsedShared = objectSets.shared;
+    const objectsRefused = objectSets.refused;
 
     const reasons = [];
+    if (objectsRefused) reasons.push(objectsRefused);
     const conflictingObjects = [];
     let equivocationConflict = false;
     let sharedContention = false;
@@ -644,7 +744,7 @@ export class SuiGasCoinPoolN16 {
 
     // Owned-object FastPath equivocation & stale version checks
     for (const [oid, ver] of [...parsedOwned.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-      if (this._coins.has(oid)) {
+      if (this._findCoin(oid)) {
         equivocationConflict = true;
         conflictingObjects.push(oid);
         reasons.push("SUI_GAS_COIN_MANUAL_OWNED_CONFLICT");
@@ -805,6 +905,7 @@ export class SuiGasCoinPoolN16 {
     const pid = strictStr(ptbId, "ptbId");
     const spent = strictMist(gasSpentMist, "gasSpentMist", 0n, SUI_MAX_GAS_BUDGET_MIST);
     const didSettle = strictBool(settled, "settled");
+    const bumped = canonicalVersionMap(bumpedOwnedVersions, "bumpedOwnedVersions", this._strictIds); // before any state changes
     const lease = this._activeLeases.get(pid);
     if (!lease) {
       throw new SuiGasPoolError("UNKNOWN_PTB_LEASE", `ptbId ${pid} has no active lease`);
@@ -820,7 +921,7 @@ export class SuiGasCoinPoolN16 {
     if (didSettle) {
       const mutated = extractMutatedVersionsFromEffects(effects);
       coin.balanceMist -= spent;
-      const coinRef = mutated.get(coin.coinId.toLowerCase());
+      const coinRef = effectsRef(mutated, coin.coinId);
       if (coinRef && coinRef.version > lease.gasCoinVersion) {
         coin.version = coinRef.version;
         coin.digest = coinRef.digest;
@@ -833,13 +934,13 @@ export class SuiGasCoinPoolN16 {
       this._totalGasSpentMist += spent;
       for (const [oid, ver] of lease.ownedObjects.entries()) {
         const prevCommitted = this._committedOwnedVersions.get(oid) ?? 1n;
-        const ref = mutated.get(oid.toLowerCase());
+        const ref = effectsRef(mutated, oid);
         let nextVer = null;
         if (ref) {
           nextVer = ref.version;
-        } else if (bumpedOwnedVersions && Object.hasOwn(bumpedOwnedVersions, oid)) {
+        } else if (bumped.has(oid)) {
           // Caller-provided versions must themselves come from the effects of the executed transaction.
-          const rawB = bumpedOwnedVersions[oid];
+          const rawB = bumped.get(oid);
           nextVer = strictMist(typeof rawB === "number" && Number.isSafeInteger(rawB) ? BigInt(rawB) : rawB, `bumpedOwnedVersions[${oid}]`, ver + 1n);
         }
         if (nextVer !== null && nextVer > ver) {
@@ -876,13 +977,13 @@ export class SuiGasCoinPoolN16 {
 
   refillCoin({ coinId, addedMist, effects = null, env = process.env } = {}) {
     assertSuiDisarmed(env);
-    const cid = strictStr(coinId, "coinId");
+    const cid = this._id(coinId, "coinId");
     const add = strictMist(addedMist, "addedMist", 1n);
     const coin = this._coins.get(cid);
     if (!coin) throw new SuiGasPoolError("UNKNOWN_GAS_COIN", `unknown gas coinId ${cid}`);
     if (coin.leasedByPtb !== null) throw new SuiGasPoolError("COIN_CURRENTLY_LEASED", `cannot refill leased coin ${cid}`);
     coin.balanceMist += add;
-    const ref = extractMutatedVersionsFromEffects(effects).get(cid.toLowerCase());
+    const ref = effectsRef(extractMutatedVersionsFromEffects(effects), cid);
     if (ref && ref.version > coin.version) {
       coin.version = ref.version;
       coin.digest = ref.digest;
