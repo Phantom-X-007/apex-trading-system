@@ -72,10 +72,12 @@ describe("KEEPERS-B-1: atomic rebase / Pendle plans are judged by the signer's o
       assert.ok(sim.length >= 4 && sim.every((e) => e.scanner !== "oracle_lag" && e.accepted));
       assert.ok(sim.some((e) => e.scanner === "rebase_arb") && sim.some((e) => e.scanner === "pendle_arb"));
       assert.ok(evals.filter((e) => e.scanner === "oracle_lag").every((e) => e.evidenceSource !== "SIGNER_SIMULATION"));
-      // W69: an armed cycle with no L1-data-fee evidence keeps the L1 plans and vetoes every rollup plan before the signer
+      // W70: an armed cycle with no L1-data-fee evidence hands every simulated plan, rollup ones included, to the signer,
+      // which reads and charges the L1 data fee itself (one charge); nothing simulated is vetoed for a missing fee record
       const vetoed = new Map(doc.oracleEvidenceGate.evaluations.filter((e) => e.status === "VETOED").map((e) => [e.opportunityId, e.reason]));
       for (const e of sim) assert.equal(acceptedIds.has(e.opportunityId), !vetoed.has(e.opportunityId));
-      assert.ok(sim.some((e) => acceptedIds.has(e.opportunityId)) && sim.some((e) => vetoed.get(e.opportunityId) === "L2_L1_DATA_FEE_UNACCOUNTED"));
+      assert.ok(sim.every((e) => acceptedIds.has(e.opportunityId)), JSON.stringify([...vetoed]));
+      assert.ok(doc.oracleEvidenceGate.evaluations.some((e) => e.status === "PASSED" && e.chainId === 8453), "the Base plan reaches the signer");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
