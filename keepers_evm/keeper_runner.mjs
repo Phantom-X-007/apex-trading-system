@@ -28,7 +28,10 @@ import { fileURLToPath } from "node:url";
 import {
   GWEI,
   MULTICALL3_ADDRESS,
+  MULTICALL3_ATTESTATION_EXCEPTIONS,
   MULTICALL3_GET_BLOCK_NUMBER_SELECTOR,
+  MULTICALL3_GET_CHAIN_ID_SELECTOR,
+  MULTICALL3_GET_LAST_BLOCK_HASH_SELECTOR,
   WAD,
   ZERO_ADDRESS,
   atomicWriteJson,
@@ -36,6 +39,7 @@ import {
   decodeAddressAt,
   decodeAggregate3,
   decodeUint256At,
+  encodeAggregate3,
   errText,
   isValidAddress,
   makeFailoverEvmRpc,
@@ -78,6 +82,7 @@ import {
   LiveSignerError,
   POLICY_SELECTORS,
   buildEvmCallPolicy,
+  createLiveReadRpc,
   defaultHaltFiles,
   functionSelector,
   isValidAddress as isChecksummedAddress,
@@ -1302,12 +1307,13 @@ export async function runKeeperCycle({
           });
           cascadePlans = overdriveRanking.plans;
         }
-        // the block each chain's plans were priced at: the cycle's one scan of that chain (null: none opened)
-        const [ethScanned, baseScanned] = await Promise.all([settledScan(ethScanP), settledScan(baseScanP)]);
-        const scanHeads = new Map([
-          [Number(ETH_L1_CHAIN_ID), typeof ethScanned?.block?.number === "bigint" ? ethScanned.block.number : null],
-          [Number(BASE_CHAIN_ID), typeof baseScanned?.block?.number === "bigint" ? baseScanned.block.number : null],
-        ]);
+        // Each chain's cycle scan, as the armed boundary reads it: the head block the keeper scanners priced at, or a
+        // FAILED scan ({ failed }: it threw, or its head was refused as not fresh), which refuses every plan of that
+        // chain (SCAN_FAILED) and is never read as "not scanned". A chain with no scan configured has no entry.
+        const scanHeads = new Map();
+        const [ethStatus, baseStatus] = await Promise.all([cycleScanStatus(ethScanP), cycleScanStatus(baseScanP)]);
+        if (ethStatus !== undefined) scanHeads.set(Number(ETH_L1_CHAIN_ID), ethStatus);
+        if (baseStatus !== undefined) scanHeads.set(Number(BASE_CHAIN_ID), baseStatus);
         liveExecution = await live.execute({ keepers, ethPriceUsdWad: liveEthPriceUsdWad, scanHeads, ...(cascadePlans.length ? { cascadePlans } : {}) });
       } catch (err) {
         liveExecution = { error: errText(err, 200), planned: 0, broadcast: 0, results: [] };
@@ -2095,6 +2101,8 @@ export function keeperCascadeSettings(env = {}) {
 }
 
 const lcStr = (v) => String(v ?? "").toLowerCase();
+/** A block number as plans carry it: a non-negative BigInt. */
+const isBlockNumber = (v) => typeof v === "bigint" && v >= 0n;
 
 /** A cascade candidate's prebuilt signer plan: only a well-formed EOA call or a bound V3 call is ever forwarded. */
 function cascadeLivePlanProblem(lp) {
@@ -2149,9 +2157,13 @@ function sizeCascadeCandidate(source, c) {
  * Clipper Dutch-auction snipe), pack the non-conflicting ones strictly by profit per gas (packCascadeBatch) and bid each
  * packed entry with computeKeeperPriorityBid; the bid's per-gas tip becomes the signer's `priorityFeeHintWei`.
  *
- *   candidates = { aaveV3: [{ id, input, conflictKey?, livePlan? }], compoundV3: [...], skyClipper: [{ ..., gasUnits, clipper? }] }
+ *   candidates = { aaveV3: [{ id, input, conflictKey?, livePlan?, pricedAtBlock? }], compoundV3: [...], skyClipper: [{ ..., gasUnits, clipper? }] }
  *   baseFeeWei (BigInt, required), revertBudgetRemainingWei? (BigInt), baseNonce? (relative offset; the signer owns
- *   real nonces), settings (keeperCascadeSettings).
+ *   real nonces), pricedAtBlock? (BigInt: the block of the source snapshot every candidate was priced at; a candidate's
+ *   own pricedAtBlock wins), settings (keeperCascadeSettings).
+ *
+ * Every signer plan carries the chain id (its livePlan's) and the block it was priced at (`pricedAtBlock`); a plan
+ * without one is still planned but the armed boundary refuses it (SCAN_SIGNER_HEAD_UNBOUND, see signerHeadGate).
  *
  * Fail closed: a malformed or unprofitable candidate is rejected (never packed), a refused bid vetoes its entry, a
  * packed entry without a valid prebuilt livePlan is planning evidence only, and the revert budget shrinks by every
@@ -2163,9 +2175,11 @@ export function planKeeperCascadeOverdrive({
   baseFeeHeadroomWei,
   revertBudgetRemainingWei,
   baseNonce = 0n,
+  pricedAtBlock,
   settings = keeperCascadeSettings({}),
 } = {}) {
   if (typeof baseFeeWei !== "bigint" || baseFeeWei < 0n) throw new RangeError("cascade baseFeeWei must be a non-negative BigInt");
+  if (pricedAtBlock !== undefined && !isBlockNumber(pricedAtBlock)) throw new RangeError("cascade pricedAtBlock must be a non-negative BigInt block number");
   if (!candidates || typeof candidates !== "object" || Array.isArray(candidates)) throw new RangeError("cascade candidates must be an object");
   for (const key of Object.keys(candidates)) {
     if (!CASCADE_SOURCES.includes(key)) throw new RangeError(`unknown cascade source ${String(key).slice(0, 32)}`);
@@ -2264,8 +2278,13 @@ export function planKeeperCascadeOverdrive({
     if (budget !== null) budget -= bid.worstCaseTxCostWei;
     const lp = candidate.livePlan;
     const prior = typeof lp.expectedProfitWei === "bigint" ? lp.expectedProfitWei : null;
+    // the block whose state priced this candidate: its own (candidate or livePlan), else the source snapshot's (never
+    // the runner's scan: a cascade source does not read the cycle's scan); absent -> the armed boundary refuses it
+    const priced = [candidate.pricedAtBlock, lp.pricedAtBlock, pricedAtBlock].find(isBlockNumber);
+    const { pricedAtBlock: _lpPriced, ...lpRest } = lp;
     signerPlans.push({
-      ...lp,
+      ...lpRest,
+      ...(priced !== undefined ? { pricedAtBlock: priced } : {}),
       id: `cascade:${e.id}`,
       source: `cascade_${source}`,
       // never overstate: the planner's exact net (after its own gas model) caps any prebuilt figure
@@ -2671,6 +2690,11 @@ function normalizeAuctionContext(src, settings) {
   }
   const builders = Array.isArray(ctx.builders) ? ctx.builders : [];
   const builderNames = builders.map((b) => validateBuilderEndpoint(b).name); // SSRF: pinned https builder hosts only
+  // the block the auction targets is part of what the armed boundary checks (signerHeadGate): a stated one must be a
+  // positive BigInt, never silently dropped
+  if (ctx.targetBlock !== undefined && ctx.targetBlock !== null && (typeof ctx.targetBlock !== "bigint" || ctx.targetBlock <= 0n)) {
+    brRefuse("TARGET_BLOCK_INVALID", "auctionContext.targetBlock must be a positive BigInt");
+  }
   if (ctx.revertBudgetRemainingWei !== undefined && (typeof ctx.revertBudgetRemainingWei !== "bigint" || ctx.revertBudgetRemainingWei < 0n)) {
     brRefuse("REVERT_BUDGET_INVALID", "revertBudgetRemainingWei must be a non-negative BigInt");
   }
@@ -2678,7 +2702,7 @@ function normalizeAuctionContext(src, settings) {
     chainId, isL1, baseFeeWei: ctx.baseFeeWei, l1DataFeeWei: typeof fee === "bigint" ? fee : 0n, maxBidShareBps, builders, builderNames,
     history: Array.isArray(ctx.history) ? ctx.history.slice(-64) : [], venue: typeof ctx.venue === "string" && ctx.venue ? ctx.venue.slice(0, 32) : "private_relays",
     radarPriorBps: ctx.radarPriorBps, nativeUsdWad: ctx.nativeUsdWad,
-    targetBlock: typeof ctx.targetBlock === "bigint" && ctx.targetBlock > 0n ? ctx.targetBlock : null,
+    targetBlock: ctx.targetBlock === undefined || ctx.targetBlock === null ? null : ctx.targetBlock > 0n ? ctx.targetBlock : null,
     revertBudgetRemainingWei: typeof ctx.revertBudgetRemainingWei === "bigint" ? ctx.revertBudgetRemainingWei : null,
   };
 }
@@ -2761,7 +2785,11 @@ const byNetDesc = (a, b) => {
  *           dirtyPools | dirtyPoolIds, anchors [{ token, decimals, weiPerTokenWad }], lenders [{ name, feeBps,
  *           liquidity, flashKind, provider }], maxHops, backrunTargets [{ id, pendingSwap, order?, chainId? }],
  *           auctionContext { chainId, baseFeeWei, l1DataFeeWei (every chain off the L1 allowlist), builders, history,
- *           radarPriorBps, maxBidShareBps, revertBudgetRemainingWei, nativeUsdWad, targetBlock }, nativeCycleSizer? }
+ *           radarPriorBps, maxBidShareBps, revertBudgetRemainingWei, nativeUsdWad, targetBlock }, nativeCycleSizer?,
+ *           pricedAtBlock? (BigInt: the block of the graph / anchor snapshot) }
+ *
+ * Every signer plan carries its chain id, the snapshot block it was priced at (`pricedAtBlock`) and the auction's
+ * `targetBlock` when stated; the armed boundary refuses a plan without `pricedAtBlock` (see signerHeadGate).
  *
  * src.tokens is the one token registry ({ SYMBOL | address: { address, decimals } }, see buildTokenIndex): every
  * anchor, loan / profit token and leg token is resolved to its contract address and read from it, whether the source
@@ -2775,6 +2803,9 @@ const byNetDesc = (a, b) => {
 export function planKeeperBackrunMultihopOverdrive(src = {}, settings = keeperBackrunMultihopSettings({})) {
   if (!src || typeof src !== "object") brRefuse("INPUT_INVALID", "backrunMultihop must be an object");
   const ctx = normalizeAuctionContext(src, settings);
+  // the block of the graph snapshot every candidate is priced at (absent -> its plans are refused at the armed boundary)
+  if (src.pricedAtBlock !== undefined && !isBlockNumber(src.pricedAtBlock)) brRefuse("PRICED_AT_BLOCK_INVALID", "pricedAtBlock must be a non-negative BigInt block number");
+  const pricedAtBlock = isBlockNumber(src.pricedAtBlock) ? src.pricedAtBlock : undefined;
   const revertBudgetWei = sharedRevertBudgetOf(src); // a malformed budget refuses; it never reads as unlimited
   const tokens = buildTokenIndex(src.tokens); // one registry keyed by contract address, built from every entry
   const rawPools = Array.isArray(src.pools) ? src.pools : Array.isArray(src.graphState?.pools) ? src.graphState.pools : [];
@@ -2866,6 +2897,9 @@ export function planKeeperBackrunMultihopOverdrive(src = {}, settings = keeperBa
         // read by the forwarding gate: the plan's own per-transaction cost cap and its stated L1 data fee
         maxTxCostCapWei: settings.maxTxCostCapWei,
         l1DataFeeWei: l1,
+        // read by the armed boundary (signerHeadGate): the snapshot block that priced it and the block it targets
+        ...(pricedAtBlock !== undefined ? { pricedAtBlock } : {}),
+        ...(ctx.targetBlock !== null ? { targetBlock: ctx.targetBlock } : {}),
       },
     });
     return null;
@@ -3128,51 +3162,170 @@ export async function resolvePegKeeperLpTokens({ pools = [], pegKeepers = [], et
   return cache;
 }
 
-/** The signer may be at most this many blocks past the scan block a cycle's plans were priced at. */
+/** A plan may reach the signer only while the signer's head is at most this many blocks past the block it was priced at. */
 export const SCAN_SIGNER_MAX_HEAD_DRIFT_BLOCKS = 3n;
 
 /**
- * The signer-side head of `chainId`, read through the armed session's own read-only `ethCall` (Multicall3
- * `getBlockNumber()` at "latest" on the signer's RPC). Throws when it cannot be read.
+ * The cycle scan of one chain as the armed boundary reads it (see runKeeperCycle): undefined = no scan configured;
+ * a BigInt = the head block it was opened on (fresh); { failed } = it threw, or its head was refused as not fresh.
  */
-async function readSignerHead(session, chainId) {
-  const ret = await session.ethCall(chainId, { to: MULTICALL3_ADDRESS, data: MULTICALL3_GET_BLOCK_NUMBER_SELECTOR });
-  if (typeof ret !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(ret)) throw new Error("MALFORMED_SIGNER_HEAD");
-  return decodeUint256At(ret, 0);
+async function cycleScanStatus(scanP) {
+  if (!scanP) return undefined;
+  try {
+    const scan = await scanP;
+    if (scan?.staleReason) return { failed: `HEAD_${String(scan.staleReason).slice(0, 48)}` };
+    return typeof scan?.block?.number === "bigint" ? scan.block.number : { failed: "NO_HEAD" };
+  } catch (err) {
+    return { failed: errText(err, 100) };
+  }
+}
+
+/** Multicall3's own views in ONE aggregate3: the chain id and block number the answering backend executes at. */
+const SIGNER_HEAD_BATCH = encodeAggregate3([
+  { target: MULTICALL3_ADDRESS, allowFailure: false, callData: MULTICALL3_GET_CHAIN_ID_SELECTOR },
+  { target: MULTICALL3_ADDRESS, allowFailure: false, callData: MULTICALL3_GET_BLOCK_NUMBER_SELECTOR },
+  // (the scans' third attestation read, unused here: it keeps the batch the shape every attesting node fixture knows)
+  { target: MULTICALL3_ADDRESS, allowFailure: false, callData: MULTICALL3_GET_LAST_BLOCK_HASH_SELECTOR },
+]);
+
+/**
+ * The signer-side head of `chainId`: `Multicall3.aggregate3([getChainId(), getBlockNumber()])` at "latest" on EVERY
+ * read URL of the armed chain (`probes`: one read client per URL), all in parallel. An answer from another chain id
+ * (or a malformed one) is refused; the head is the HIGHEST chain-verified block number, so a lagging or load-balanced
+ * replica can only make the gate stricter. Throws SCAN_SIGNER_HEAD_UNREADABLE when no URL answers a chain-verified
+ * head, and on a chain whose Multicall3 `block.number` is not the chain's own (Arbitrum Nitro: the parent chain's).
+ */
+export async function readMaxSignerHead(probes, chainId) {
+  const want = BigInt(chainId);
+  const unreadable = (detail) => Object.assign(new Error(`SCAN_SIGNER_HEAD_UNREADABLE: chain ${want}: ${detail}`), { code: "SCAN_SIGNER_HEAD_UNREADABLE" });
+  if (MULTICALL3_ATTESTATION_EXCEPTIONS.get(want)?.blockNumber === "PARENT_CHAIN") throw unreadable("Multicall3 block.number is the parent chain's");
+  const list = Array.isArray(probes) ? probes.filter((p) => p && typeof p.call === "function") : [];
+  if (!list.length) throw unreadable("no read URL");
+  const answers = await Promise.allSettled(list.map((p) => p.call("eth_call", [{ to: MULTICALL3_ADDRESS.toLowerCase(), data: SIGNER_HEAD_BATCH }, "latest"])));
+  let head = null;
+  let wrongChain = 0;
+  let failed = 0;
+  for (const a of answers) {
+    try {
+      if (a.status !== "fulfilled") throw a.reason;
+      const res = decodeAggregate3(a.value);
+      if (res.length !== 3 || !res[0]?.success || !res[1]?.success) throw new Error("malformed");
+      const chain = decodeUint256At(res[0].returnData, 0);
+      const number = decodeUint256At(res[1].returnData, 0);
+      if (chain !== want) {
+        wrongChain += 1;
+        continue;
+      }
+      if (head === null || number > head) head = number;
+    } catch {
+      failed += 1;
+    }
+  }
+  if (head === null) throw unreadable(`no read URL answered a chain-verified head (${wrongChain} on another chain, ${failed} failed)`);
+  return head;
 }
 
 /**
- * Armed boundary: may this cycle's plans reach the signer, which simulates and signs at ITS head? null = yes. Else the
- * reason the WHOLE cycle is refused. Checked: every chain of a `scanPriced` plan (priced at this cycle's scan of its
- * chain: the keeper scanners' plans) and every chain of an `other` plan (an overdrive source's) that this cycle scanned.
- * Refusals: a scan-priced plan on a chain with no scan block (SCAN_SIGNER_HEAD_UNBOUND), a signer head that cannot be
- * read (SCAN_SIGNER_HEAD_UNREADABLE: fail closed) or one more than `SCAN_SIGNER_MAX_HEAD_DRIFT_BLOCKS` past the scan
- * block (SCAN_SIGNER_HEAD_DRIFT: the scan served a lagging head). An `other` plan on a chain this cycle did not scan was
- * priced at no scan block: nothing to compare (the signer re-simulates it at its own head, as every plan).
- * `scanHeads`: Map chain id (number) -> scan block number (bigint | null). `readHead(chainId)` -> bigint.
+ * The ONE rule of the armed boundary (PR #731 review r5). A plan reaches the signer only if it carries its chain id and
+ * the block it was priced at (`pricedAtBlock`, a BigInt) and `signerHead − pricedAtBlock ≤ SCAN_SIGNER_MAX_HEAD_DRIFT_BLOCKS`,
+ * where signerHead is the highest chain-verified head of the armed chain's read URLs (readHead). No plan kind is exempt
+ * (keeper, cascade, backrun, multi-hop). In order, per plan:
+ *   - SCAN_FAILED: this cycle's scan of the plan's chain failed or its head was refused (`scanHeads` entry { failed }
+ *     or null): that chain's view this cycle is broken, so none of its plans is forwarded, whoever priced them;
+ *   - SCAN_SIGNER_HEAD_UNBOUND: no chain id, or no `pricedAtBlock`;
+ *   - SCAN_SIGNER_TARGET_BLOCK_STALE: a stated `targetBlock` not after `pricedAtBlock`;
+ *   - SCAN_SIGNER_HEAD_UNREADABLE: the signer head of a chain with a plan to forward could not be read: the WHOLE cycle
+ *     is refused (fail closed);
+ *   - SCAN_SIGNER_HEAD_DRIFT: signerHead − pricedAtBlock > 3;
+ *   - SCAN_SIGNER_TARGET_BLOCK_AHEAD / SCAN_SIGNER_TARGET_BLOCK_STALE: a stated `targetBlock` above signerHead + 1, or
+ *     more than 3 blocks below it (bound like the source block).
+ * `scanHeads`: Map chain id (number) -> BigInt | { failed } | null (absent: the cycle has no scan of that chain).
+ * Returns { forward, refused: [{ plan, reason, detail, chainId, pricedAtBlock, signerHead }], first } (first: the first
+ * refusal, or null). readHead(chainId) -> Promise<BigInt> (throws when unreadable).
  */
-export async function scanSignerHeadDriftRefusal({ scanPriced = [], other = [], scanHeads, readHead }) {
-  const scanBlockOf = (chainId) => (scanHeads instanceof Map ? scanHeads.get(chainId) : null);
-  const chains = [...new Set([
-    ...(Array.isArray(scanPriced) ? scanPriced : []).map((p) => Number(p?.chainId)),
-    ...(Array.isArray(other) ? other : []).map((p) => Number(p?.chainId)).filter((cid) => typeof scanBlockOf(cid) === "bigint"),
-  ])];
-  const heads = await Promise.all(chains.map(async (chainId) => {
-    const scanBlock = scanBlockOf(chainId);
-    if (typeof scanBlock !== "bigint") return { chainId, reason: "SCAN_SIGNER_HEAD_UNBOUND", detail: `chain ${chainId}: no scan block this cycle` };
-    let signerHead;
+export async function signerHeadGate({ plans = [], scanHeads = null, readHead }) {
+  const list = Array.isArray(plans) ? plans : [];
+  const refused = [];
+  const refuse = (plan, reason, detail, extra = {}) => refused.push({ plan, reason, detail, chainId: Number.isSafeInteger(plan?.chainId) ? plan.chainId : null, pricedAtBlock: plan?.pricedAtBlock ?? null, ...extra });
+  const pending = [];
+  for (const p of list) {
+    const cid = p?.chainId;
+    if (!Number.isSafeInteger(cid) || cid <= 0) {
+      refuse(p, "SCAN_SIGNER_HEAD_UNBOUND", "plan has no chain id");
+      continue;
+    }
+    const scan = scanHeads instanceof Map && scanHeads.has(cid) ? scanHeads.get(cid) : undefined;
+    if (scan !== undefined && typeof scan !== "bigint") {
+      refuse(p, "SCAN_FAILED", `chain ${cid}: this cycle's scan failed (${String(scan?.failed ?? "no head").slice(0, 100)})`);
+      continue;
+    }
+    if (typeof p.pricedAtBlock !== "bigint" || p.pricedAtBlock < 0n) {
+      refuse(p, "SCAN_SIGNER_HEAD_UNBOUND", `chain ${cid}: plan carries no pricedAtBlock`);
+      continue;
+    }
+    if (p.targetBlock !== undefined && (typeof p.targetBlock !== "bigint" || p.targetBlock <= p.pricedAtBlock)) {
+      refuse(p, "SCAN_SIGNER_TARGET_BLOCK_STALE", `chain ${cid}: targetBlock ${String(p.targetBlock).slice(0, 24)} is not after pricedAtBlock ${p.pricedAtBlock}`);
+      continue;
+    }
+    pending.push(p);
+  }
+  const chains = [...new Set(pending.map((p) => p.chainId))];
+  const heads = new Map();
+  const unreadable = [];
+  await Promise.all(chains.map(async (cid) => {
     try {
-      signerHead = await readHead(chainId);
+      const h = await readHead(cid);
+      if (typeof h !== "bigint" || h < 0n) throw new Error("no head");
+      heads.set(cid, h);
     } catch (err) {
-      return { chainId, scanBlock, reason: "SCAN_SIGNER_HEAD_UNREADABLE", detail: `chain ${chainId}: ${errText(err, 100)}` };
+      unreadable.push({ cid, detail: `chain ${cid}: ${errText(err, 140)}` });
     }
-    if (typeof signerHead !== "bigint") return { chainId, scanBlock, reason: "SCAN_SIGNER_HEAD_UNREADABLE", detail: `chain ${chainId}: no head` };
-    if (signerHead - scanBlock > SCAN_SIGNER_MAX_HEAD_DRIFT_BLOCKS) {
-      return { chainId, scanBlock, signerHead, reason: "SCAN_SIGNER_HEAD_DRIFT", detail: `chain ${chainId}: signer head ${signerHead} is ${signerHead - scanBlock} blocks past scan block ${scanBlock}` };
-    }
-    return { chainId, scanBlock, signerHead, reason: null };
   }));
-  return heads.find((h) => h.reason !== null) ?? null;
+  const forward = [];
+  if (unreadable.length) {
+    const why = unreadable.sort((a, b) => a.cid - b.cid)[0];
+    for (const p of pending) refuse(p, "SCAN_SIGNER_HEAD_UNREADABLE", why.detail);
+  } else {
+    for (const p of pending) {
+      const signerHead = heads.get(p.chainId);
+      const max = SCAN_SIGNER_MAX_HEAD_DRIFT_BLOCKS;
+      if (signerHead - p.pricedAtBlock > max) {
+        refuse(p, "SCAN_SIGNER_HEAD_DRIFT", `chain ${p.chainId}: signer head ${signerHead} is ${signerHead - p.pricedAtBlock} blocks past pricedAtBlock ${p.pricedAtBlock}`, { signerHead });
+      } else if (typeof p.targetBlock === "bigint" && p.targetBlock > signerHead + 1n) {
+        refuse(p, "SCAN_SIGNER_TARGET_BLOCK_AHEAD", `chain ${p.chainId}: targetBlock ${p.targetBlock} is past signer head ${signerHead} + 1`, { signerHead });
+      } else if (typeof p.targetBlock === "bigint" && signerHead + 1n - p.targetBlock > max) {
+        refuse(p, "SCAN_SIGNER_TARGET_BLOCK_STALE", `chain ${p.chainId}: targetBlock ${p.targetBlock} is ${signerHead + 1n - p.targetBlock} blocks before signer head ${signerHead} + 1`, { signerHead });
+      } else {
+        forward.push(p);
+      }
+    }
+  }
+  // the first refusal in plan order (the status file's headDriftRefusal)
+  const order = new Map(list.map((p, i) => [p, i]));
+  refused.sort((a, b) => (order.get(a.plan) ?? 0) - (order.get(b.plan) ?? 0));
+  return { forward, refused, first: refused[0] ?? null };
+}
+
+/**
+ * Armed preflight (PR #731 review r5): every armed chain needs read URLs on at least two DISTINCT hosts, so the signer
+ * head is never one provider's word (a non-expiring submit mode such as a sequencer or a raw relay can land a
+ * stale-priced transaction on the live tip). Returns the problems (empty: none).
+ */
+export function armedChainRpcHostProblems(armedConfig) {
+  const problems = [];
+  const chains = armedConfig?.chains instanceof Map ? [...armedConfig.chains.values()] : [];
+  for (const c of chains) {
+    const hosts = new Set();
+    for (const u of Array.isArray(c?.readRpcUrls) ? c.readRpcUrls : []) {
+      try {
+        hosts.add(new URL(String(u)).hostname.toLowerCase());
+      } catch {
+        // an unparseable URL counts for no host (the signer's own preflight refuses it anyway)
+      }
+    }
+    if (hosts.size < 2) problems.push(`ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS: chain ${c?.chainId}: ${hosts.size} distinct read RPC host(s); set <PREFIX>_LIVE_RPC_URLS_${c?.chainId} to at least two providers`);
+  }
+  return problems;
 }
 
 /**
@@ -3226,6 +3379,33 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
     config.keeperAddress = beneficiary;
     /** Reason a backrun / multi-hop plan may not reach this armed session's signer, else null (see the gate's doc). */
     const overdrivePlanRefusal = (p) => backrunSignerForwardRefusal(p, armedConfig?.chains instanceof Map ? armedConfig.chains.get(p?.chainId)?.maxTxCostWei : undefined);
+    // One read client per configured read URL of each armed chain (the signer's own failover client asks one URL at a
+    // time): the signer head is read from ALL of them each cycle that forwards a plan (readMaxSignerHead).
+    const headProbes = new Map();
+    for (const c of armedConfig?.chains instanceof Map ? armedConfig.chains.values() : []) {
+      headProbes.set(c.chainId, deps.live?.readRpcFactory
+        ? [deps.live.readRpcFactory(c)]
+        : c.readRpcUrls.map((u) => createLiveReadRpc([u], { ...(deps.live?.fetchImpl ? { fetchImpl: deps.live.fetchImpl } : {}) })));
+    }
+    const readHead = (cid) => {
+      if (!headProbes.has(cid)) throw new LiveSignerError("CHAIN_NOT_ARMED", `chain ${cid} is not armed`);
+      return readMaxSignerHead(headProbes.get(cid), cid);
+    };
+    /** The block a keeper scanner's plan was priced at: its scan result's own block, else the cycle scan of its chain. */
+    const keeperPricedAt = (p, keepers, scanHeads) => {
+      if (typeof p.pricedAtBlock === "bigint") return p.pricedAtBlock;
+      const res = p.source === "curve_pegkeeper_v2" ? keepers?.curve_pegkeeper_v2 : String(p.source).startsWith("sky_") && p.source !== "sky_clipper_take" ? keepers?.sky_bark_redo : null;
+      try {
+        if (res && res.blockNumber !== undefined && res.blockNumber !== null) {
+          const b = BigInt(String(res.blockNumber));
+          if (b >= 0n) return b;
+        }
+      } catch {
+        // an unparseable block is no block: fall through
+      }
+      const scan = scanHeads instanceof Map ? scanHeads.get(p.chainId) : undefined;
+      return typeof scan === "bigint" ? scan : undefined;
+    };
     return {
       signerAddress: session.signerAddress,
       chains: session.chains,
@@ -3251,19 +3431,25 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
           if (!why) overdrive.push(p);
           else refused.push({ id: String(p?.id ?? "?").slice(0, 120), chainId: p?.chainId ?? null, kind: p?.kind ?? null, source: p?.source ?? null, outcome: "SKIPPED", reason: why });
         }
-        const forward = [...poked.plans, ...overdrive];
-        // The signer simulates and signs at its own head: plans priced at a scan block it is far past are refused as a
-        // whole (one lagging scan priced all of them). The session still reconciles its chains (executePlans([])).
-        const drift = forward.length ? await scanSignerHeadDriftRefusal({ scanPriced: poked.plans, other: overdrive, scanHeads, readHead: (cid) => readSignerHead(session, cid) }) : null;
-        if (drift) {
-          for (const p of forward) {
-            refused.push({ id: String(p?.id ?? "?").slice(0, 120), chainId: p?.chainId ?? null, kind: p?.kind ?? null, source: p?.source ?? null, outcome: "SKIPPED", reason: drift.reason, detail: drift.detail });
-          }
+        // Every keeper plan is priced at its scan's block; overdrive plans carry the block their planner priced at.
+        const keeperPlans = poked.plans.map((p) => {
+          const at = keeperPricedAt(p, keepers, scanHeads);
+          return at === undefined ? p : { ...p, pricedAtBlock: at };
+        });
+        // The signer simulates and signs at its own head: ONE rule for every plan kind (signerHeadGate). The session
+        // still reconciles its chains when nothing is forwarded (executePlans([])).
+        const gate = keeperPlans.length || overdrive.length
+          ? await signerHeadGate({ plans: [...keeperPlans, ...overdrive], scanHeads, readHead })
+          : { forward: [], refused: [], first: null };
+        for (const r of gate.refused) {
+          const p = r.plan;
+          refused.push({ id: String(p?.id ?? "?").slice(0, 120), chainId: p?.chainId ?? null, kind: p?.kind ?? null, source: p?.source ?? null, outcome: "SKIPPED", reason: r.reason, detail: r.detail });
         }
-        const res = await session.executePlans(drift ? [] : forward);
+        const res = await session.executePlans(gate.forward);
         const gated = refused.length ? { planned: res.planned + refused.length, skipped: res.skipped + refused.length, results: [...res.results, ...refused] } : {};
-        const headGate = drift
-          ? { headDriftRefusal: { reason: drift.reason, chainId: drift.chainId, scanBlock: drift.scanBlock?.toString() ?? null, signerHead: drift.signerHead?.toString() ?? null } }
+        const f = gate.first;
+        const headGate = f
+          ? { headDriftRefusal: { reason: f.reason, chainId: f.chainId, pricedAtBlock: typeof f.pricedAtBlock === "bigint" ? f.pricedAtBlock.toString() : null, signerHead: typeof f.signerHead === "bigint" ? f.signerHead.toString() : null } }
           : {};
         return { ...res, ...gated, ...headGate, planSkips: [...built.skipped, ...poked.skipped] };
       },
@@ -3288,6 +3474,11 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     // "0" / unset run the dry-run scan plane; any other value is refused by assertKeeperDisarmed exactly as before.
     arming = resolveLiveArming(env, keeperLiveSpec(env));
     if (!arming.armed) assertKeeperDisarmed(env);
+    if (arming.armed) {
+      // every armed chain reads its signer head from at least two providers (before any I/O)
+      const hostProblems = armedChainRpcHostProblems(arming.config);
+      if (hostProblems.length) throw new LiveSignerError("LIVE_ARMED_REFUSED", `armed preflight failed: ${hostProblems.join("; ")}`);
+    }
     cli = parseCliArgs(argv);
     if (cli.help) {
       stdout.write(

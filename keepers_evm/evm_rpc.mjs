@@ -1004,7 +1004,10 @@ function isEndpointFault(err) {
  * read is pinned to the head's hash; a caller may name no other block. `eth_chainId` / `eth_blockNumber` /
  * `eth_getBlockByNumber("latest")` are answered from the verified head; `eth_gasPrice` cannot be pinned and is refused.
  */
-function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError = null, onStaleHead = null, attest = false, headEvidence = null, onAttested = null }) {
+function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError = null, onStaleHead = null, attest = false, headEvidence = null, onAttested = null, onWithholdEvidence = null }) {
+  // set by openScan when the endpoint's `Date` or the monotonic anchor puts this head in the future: its attested
+  // batches then never raise the chain's floor or anchor (a lying or forked endpoint cannot idle an honest one)
+  let evidenceWithheld = false;
   const blockTag = blockHashTag(block.hash);
   const pin = (tag, what) => {
     if (tag == null || tag === "latest" || tag === blockTag) return blockTag;
@@ -1041,7 +1044,7 @@ function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError =
       attestFailure ??= err;
       throw err;
     }
-    if (!attested) onAttested?.(); // the head is now evidence for later scans of this chain (floor + anchor)
+    if (!attested && !evidenceWithheld) onAttested?.(); // the head is now evidence for later scans of this chain (floor + anchor)
     attested = true;
     return res.slice(head.length);
   };
@@ -1065,6 +1068,14 @@ function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError =
      */
     ...(attest ? { attestHead: () => read(() => attestedMulticall([], {}, blockTag)) } : {}),
     reportStaleHead: () => onStaleHead?.(),
+    /** This head never raises the chain's floor or anchor (see openScan); one-way. */
+    withholdEvidence: () => {
+      evidenceWithheld = true;
+      onWithholdEvidence?.();
+    },
+    get evidenceWithheld() {
+      return evidenceWithheld;
+    },
     eth_chainId: async () => chainId,
     verifyChainId: async (expected) => {
       if (BigInt(expected) !== chainId) throw chainMismatch(BigInt(expected), chainId, endpoint);
@@ -1123,13 +1134,15 @@ function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError =
  *   - STALE_HEAD: older than `maxHeadAgeS` on the monotonic anchor (the freshest attested head's `timestamp − monotonic
  *     now`, decayed by `MONOTONIC_DRIFT_PER_S`): catches a stale head while this PC's wall clock is wrong, once one fresh
  *     head was attested.
- *   - STALE_HEAD_HTTP_DATE: older than `maxHeadAgeS` against the `Date` header of the response that carried the head
- *     (per response; absent -> nothing).
- *   - STALE_BLOCK_TELEMETRY / FUTURE_BLOCK_TIMESTAMP: older than `maxHeadAgeS`, or more than 15 s ahead, on the wall
- *     clock (`nowS` when given, else the client's own).
+ *   - FUTURE_HEAD_ANCHOR: the head leads the anchor (drifted toward newer heads) by more than `anchorFutureLeadS`.
+ *   - STALE_HEAD_HTTP_DATE / FUTURE_HEAD_HTTP_DATE: older than `maxHeadAgeS`, or more than `FUTURE_SKEW_S` ahead,
+ *     against the `Date` header of the response that carried the head (per response; absent -> nothing).
+ *   - STALE_BLOCK_TELEMETRY / FUTURE_BLOCK_TIMESTAMP: older than `maxHeadAgeS`, or more than `FUTURE_SKEW_S` ahead, on
+ *     the wall clock (`nowS` when given, else the client's own).
  * With no evidence at all (a cold start on one endpoint without a `Date` header) the wall clock is the only judge.
- * A head the wall clock alone refuses as FUTURE_BLOCK_TIMESTAMP still gets one attestation-only batch (this PC's clock
- * may be slow), so it can serve later scans as evidence. A head without `baseFeePerGas` is refused (the fee would have to
+ * A head the endpoint's `Date` or the anchor puts in the future never becomes evidence (its batches never raise the
+ * chain's floor or anchor). A head ONLY the wall clock refuses as FUTURE_BLOCK_TIMESTAMP still gets one
+ * attestation-only batch (this PC's clock may be slow), so it can serve later scans as evidence. A head without `baseFeePerGas` is refused (the fee would have to
  * come from `eth_gasPrice`, which cannot be pinned) unless `requireBaseFee` is false.
  */
 export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS = 30, requireBaseFee = true } = {}) {
@@ -1143,7 +1156,13 @@ export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS 
     const [, head] = await allInOrder([rpc.verifyChainId(want), rpc.eth_getBlockByNumber("latest", false)]);
     // a scan handed in as `rpc` keeps its own clock and head evidence (and its reads keep its pin and attestation: they
     // go through it)
-    scan = makeScan(rpc, { chainId: want, block: scanHead(head, rpc.redacted ?? "rpc"), endpoint: rpc.redacted ?? "rpc", nowS: rpc.nowS ?? null, headEvidence: rpc.headEvidence ?? null });
+    scan = makeScan(rpc, {
+      chainId: want, block: scanHead(head, rpc.redacted ?? "rpc"), endpoint: rpc.redacted ?? "rpc", nowS: rpc.nowS ?? null, headEvidence: rpc.headEvidence ?? null,
+      // routing and evidence belong to the wrapped scan: a stale head reported here re-routes ITS client's next scan,
+      // and a head refused as future here never becomes evidence through the wrapped scan's attested batches
+      onStaleHead: () => rpc.reportStaleHead?.(),
+      onWithholdEvidence: () => rpc.withholdEvidence?.(),
+    });
   }
   if (requireBaseFee && typeof scan.block.baseFeePerGas !== "bigint") {
     throw new Error(`HEAD_BASE_FEE_MISSING: head block ${scan.block.number} from ${scan.endpoint} has no baseFeePerGas (eth_gasPrice is not read: it cannot be pinned to the scan block)`);
@@ -1157,23 +1176,50 @@ export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS 
   if (clockS !== null) {
     if (!Number.isFinite(clockS)) throw new RangeError("openScan nowS must be a finite number of seconds");
     headAgeS = clockS - ts;
-    if (headAgeS < -15) clockReason = "FUTURE_BLOCK_TIMESTAMP";
+    if (headAgeS < -FUTURE_SKEW_S) clockReason = "FUTURE_BLOCK_TIMESTAMP";
     else if (headAgeS > maxAge) clockReason = "STALE_BLOCK_TELEMETRY";
   }
   const ev = scan.headEvidence ?? null;
   const anchorAgeS = ev && Number.isFinite(ev.anchorAgeS) ? ev.anchorAgeS : null;
+  const anchorLeadS = ev && Number.isFinite(ev.anchorLeadS) ? ev.anchorLeadS : null;
   const httpDateAgeS = ev && Number.isFinite(ev.httpDateS) ? ev.httpDateS - ts : null;
+  // The clocks independent of this PC's wall clock: the endpoint's own `Date` and the monotonic anchor. A head either
+  // of them puts in the future never becomes evidence (never raises the chain's floor or anchor), whatever is reported.
+  const httpDateFuture = httpDateAgeS !== null && httpDateAgeS < -FUTURE_SKEW_S;
+  const anchorFuture = anchorLeadS !== null && anchorLeadS > anchorFutureLeadS(maxAge);
   let staleReason = null;
   if (ev?.regressed === true) staleReason = "HEAD_REGRESSED";
   else if (anchorAgeS !== null && anchorAgeS > maxAge) staleReason = "STALE_HEAD";
+  else if (anchorFuture) staleReason = "FUTURE_HEAD_ANCHOR";
   else if (httpDateAgeS !== null && httpDateAgeS > maxAge) staleReason = "STALE_HEAD_HTTP_DATE";
+  else if (httpDateFuture) staleReason = "FUTURE_HEAD_HTTP_DATE";
   else staleReason = clockReason;
+  // Evidence comes only from a head this scan admits, or one only the wall clock refused as future (below). A refused
+  // head read by a caller that does not check `staleReason` (e.g. Sky auction discovery) never moves the evidence: a
+  // stale head would set the anchor low (fresh heads would then look "future"), a future one would set floor and
+  // anchor high (honest heads would then look regressed / stale).
+  if (httpDateFuture || anchorFuture || (staleReason !== null && staleReason !== "FUTURE_BLOCK_TIMESTAMP")) scan.withholdEvidence?.();
+  // only the WALL clock says "future" (Date and anchor do not): this PC's clock may be slow, so the head may still
+  // become evidence through one attestation-only batch
   if (staleReason === "FUTURE_BLOCK_TIMESTAMP" && typeof scan.attestHead === "function" && !scan.attested) {
     // one batch, on a scan that is refused anyway: its failure only feeds routing (onReadError)
     await scan.attestHead().catch(() => {});
   }
   if (staleReason) scan.reportStaleHead?.(); // routing only: the next scan asks every endpoint for its head
-  return Object.assign(scan, { clockS, headAgeS, staleReason, anchorAgeS, httpDateAgeS });
+  return Object.assign(scan, { clockS, headAgeS, staleReason, anchorAgeS, anchorLeadS, httpDateAgeS });
+}
+
+/** A head more than this many seconds ahead of a clock (wall clock, endpoint `Date`) is in the future. */
+export const FUTURE_SKEW_S = 15;
+
+/**
+ * How far a head may lead the monotonic anchor before the anchor calls it "future": the anchor is the timestamp of an
+ * attested head that was itself up to `maxAgeS` old when it was attested (an admitted scan's age limit), so a fresh
+ * head legitimately leads it by up to `maxAgeS`; beyond that plus `FUTURE_SKEW_S` the head is ahead of real time.
+ */
+export function anchorFutureLeadS(maxAgeS = 30) {
+  const m = Number(maxAgeS);
+  return (Number.isFinite(m) && m > 0 ? m : 30) + FUTURE_SKEW_S;
 }
 
 /**
@@ -1239,6 +1285,12 @@ function chainHeadEvidence(health, chainId) {
 function anchorAt(ev, monoS) {
   if (ev.anchorOffsetS === null) return null;
   return ev.anchorOffsetS - MONOTONIC_DRIFT_PER_S * Math.max(0, monoS - ev.anchorMonoS);
+}
+
+/** The anchor as of `monoS`, drifted the other way (toward newer heads): the bound a "future" verdict uses; null if none. */
+function anchorUpAt(ev, monoS) {
+  if (ev.anchorOffsetS === null) return null;
+  return ev.anchorOffsetS + MONOTONIC_DRIFT_PER_S * Math.max(0, monoS - ev.anchorMonoS);
 }
 
 function recordAttestedHead(ev, block, monoS) {
@@ -1450,10 +1502,25 @@ export function makeFailoverEvmRpc(
       throw errors.find((err) => err.chainMismatch) ?? errors.at(-1);
     }
 
-    let freshest = verified[0].block.number;
-    for (const v of verified) if (v.block.number > freshest) freshest = v.block.number;
+    // What the process already knows about this chain's head, fixed now (it may only refuse this scan: see openScan)
+    const monoS = Number(monotonicNow()) / 1000;
+    if (!Number.isFinite(monoS)) throw new RangeError("makeFailoverEvmRpc monotonicNow must return finite milliseconds");
+    const chainEv = chainHeadEvidence(health, want);
+    const anchor = anchorAt(chainEv, monoS);
+    const anchorUp = anchorUpAt(chainEv, monoS);
+    // A head its own `Date` or the monotonic anchor puts in the future (a fork or a lying endpoint) is never preferred
+    // over a verified head neither puts there. This PC's wall clock does not demote a head: a slow PC clock makes every
+    // fresh head look "future" and a stale one look valid, which a wall-clock preference would invert.
+    const futureDated = (v) => {
+      const ts = Number(v.block.timestamp);
+      return (v.httpDateS !== null && ts - v.httpDateS > FUTURE_SKEW_S) || (anchorUp !== null && ts - monoS - anchorUp > anchorFutureLeadS());
+    };
+    const dated = verified.filter((v) => !futureDated(v));
+    const eligible = dated.length ? dated : verified;
+    let freshest = eligible[0].block.number;
+    for (const v of eligible) if (v.block.number > freshest) freshest = v.block.number;
     const t = now();
-    const chosen = verified
+    const chosen = eligible
       .filter((v) => v.block.number + PREFERRED_MAX_LAG_BLOCKS >= freshest)
       .sort((a, b) => Number(t < eps[a.idx].penaltyUntil) - Number(t < eps[b.idx].penaltyUntil) || a.idx - b.idx)[0];
     eps[chosen.idx].penaltyUntil = 0;
@@ -1475,16 +1542,15 @@ export function makeFailoverEvmRpc(
 
     const scanEpoch = state.epoch;
     const idx = chosen.idx;
-    // What the process already knows about this chain's head, fixed now (it may only refuse this scan: see openScan)
-    const monoS = Number(monotonicNow()) / 1000;
-    if (!Number.isFinite(monoS)) throw new RangeError("makeFailoverEvmRpc monotonicNow must return finite milliseconds");
-    const chainEv = chainHeadEvidence(health, want);
-    const anchor = anchorAt(chainEv, monoS);
     const headEvidence = Object.freeze({
       floorNumber: chainEv.maxNumber,
       regressed: chainEv.maxNumber !== null && chosen.block.number + HEAD_REORG_TOLERANCE_BLOCKS < chainEv.maxNumber,
-      // the head's age on the anchor's clock (null before any head of this chain was attested)
+      // the head's age on the anchor's clock (null before any head of this chain was attested), decayed toward
+      // admitting older heads (a stale verdict needs the anchor to be sure)
       anchorAgeS: anchor === null ? null : anchor - (Number(chosen.block.timestamp) - monoS),
+      // how far the head leads the anchor, the anchor drifted toward admitting newer heads (a future verdict needs the
+      // anchor to be sure too); see anchorFutureLeadS
+      anchorLeadS: anchorUp === null ? null : Number(chosen.block.timestamp) - monoS - anchorUp,
       httpDateS: chosen.httpDateS,
     });
     return makeScan(readers[idx], {

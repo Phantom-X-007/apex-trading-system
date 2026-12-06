@@ -553,7 +553,8 @@ test("review r2 liveness: a stale serving endpoint makes the NEXT scan ask every
   assert.deepEqual(asked, [2, 0, 0, 0]);
   // ...until the fallback goes stale: then the very next scan asks the primary again instead of waiting out the interval
   backupAge = 120;
-  assert.deepEqual(row(await cycle2()), ["101", 0, "STALE_BLOCK_TELEMETRY"]);
+  // (review r5: PegKeeper now skips on the scan's own verdict, where the monotonic anchor outranks the wall clock)
+  assert.deepEqual(row(await cycle2()), ["101", 0, "STALE_HEAD"]);
   const before = steady.hits("primary");
   await cycle2();
   assert.equal(steady.hits("primary") - before, 2, "one opening round trip, in parallel with the fallback's");

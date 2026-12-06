@@ -36,7 +36,7 @@ import {
   loadRunnerConfig,
   openKeeperLive,
   runKeeperCycle,
-  scanSignerHeadDriftRefusal,
+  signerHeadGate,
 } from "../../keeper_runner.mjs";
 import { resolveLiveArming, scanPlaneEnv } from "../../evm_live_signer.mjs";
 import { answerBatch, decodeAggregate3Calls, isAttested, parentOf } from "./attested_multicall_fixture.mjs";
@@ -219,17 +219,18 @@ test("armed boundary: plans priced at block 70 while the signer's head is 101 ->
     const c = await cycle();
     assert.deepEqual([c.ethUsdOracle.ethereum.ok, c.ethUsdOracle.ethereum.blockNumber], [true, "70"], "residual: no evidence on the scan side, the wall clock admits block 70");
     assert.equal(c.keepers.curve_pegkeeper_v2.ready, 1);
-    assert.deepEqual(c.liveExecution.headDriftRefusal, { reason: "SCAN_SIGNER_HEAD_DRIFT", chainId: 1, scanBlock: "70", signerHead: "101" });
+    // (review r5: the plan carries pricedAtBlock; the head is read from every signer read URL in one aggregate3)
+    assert.deepEqual(c.liveExecution.headDriftRefusal, { reason: "SCAN_SIGNER_HEAD_DRIFT", chainId: 1, pricedAtBlock: "70", signerHead: "101" });
     assert.deepEqual(c.liveExecution.results.map((r) => [r.outcome, r.reason]), [["SKIPPED", "SCAN_SIGNER_HEAD_DRIFT"]]);
     assert.equal(c.liveExecution.broadcast, 0);
     assert.deepEqual(bundles, []);
-    assert.ok(signerReads.includes(`eth_call:${GET_BLOCK_NUMBER}`), "the signer-side head was read through the session's ethCall");
+    assert.ok(signerReads.includes("eth_call:0x82ad56cb"), "the signer-side head was read with Multicall3.aggregate3([getChainId, getBlockNumber, ...])");
     assert.ok(signerReads.includes("eth_getTransactionCount") || signerReads.length > 0);
     assert.equal(signerReads.includes("eth_estimateGas"), false, "nothing was simulated for signing");
   });
 });
 
-test("RESIDUAL (stated, not hidden): one URL, no Date header, PC clock as slow as the endpoint lags, signer on the SAME lagging URL -> admitted and forwarded; its bundles target blocks 71-73, long past on the real chain", async () => {
+test("RESIDUAL (stated, not hidden; main() now refuses this configuration: ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS): one URL, no Date header, PC clock as slow as the endpoint lags, signer on the SAME lagging URL -> admitted and forwarded when openKeeperLive is driven directly; its bundles target blocks 71-73", async () => {
   const fetchImpl = async (_url, _init, body) => nodeReply(body, LAGGING_NODE);
   await withArmedKeeper({ ethUrls: [PRIMARY], fetchImpl, pcNowMs: T_OLD_S * 1_000 }, async ({ cycle, bundles }) => {
     const c = await cycle();
@@ -239,24 +240,37 @@ test("RESIDUAL (stated, not hidden): one URL, no Date header, PC clock as slow a
   });
 });
 
-test("SCAN_SIGNER_HEAD_DRIFT: 3 blocks ahead forwards, 4 refuses; unreadable or unbound refuses (fail closed); an overdrive plan on an unscanned chain is not compared", async () => {
-  const plan = (chainId = 1) => ({ id: "p", chainId });
-  const heads = new Map([[1, 100n], [8453, null]]);
+test("signerHeadGate: 3 blocks back forwards, 4 refuses; unreadable refuses the cycle; unbound / failed scan refuse; no plan kind is exempt", async () => {
+  const plan = (chainId = 1, pricedAtBlock = 100n, extra = {}) => ({ id: `p${chainId}:${pricedAtBlock}`, chainId, pricedAtBlock, ...extra });
+  const heads = new Map([[1, 100n], [8453, { failed: "HTTP 503" }]]);
+  const gate = (plans, readHead, scanHeads = heads) => signerHeadGate({ plans, scanHeads, readHead });
+  const reasons = (g) => g.refused.map((r) => r.reason);
   assert.equal(SCAN_SIGNER_MAX_HEAD_DRIFT_BLOCKS, 3n);
-  assert.equal(await scanSignerHeadDriftRefusal({ scanPriced: [plan()], scanHeads: heads, readHead: async () => 103n }), null);
-  assert.equal(await scanSignerHeadDriftRefusal({ scanPriced: [plan()], scanHeads: heads, readHead: async () => 95n }), null, "a signer behind the scan is not drift");
-  assert.equal((await scanSignerHeadDriftRefusal({ scanPriced: [plan()], scanHeads: heads, readHead: async () => 104n })).reason, "SCAN_SIGNER_HEAD_DRIFT");
-  assert.equal((await scanSignerHeadDriftRefusal({ other: [plan()], scanHeads: heads, readHead: async () => 104n })).reason, "SCAN_SIGNER_HEAD_DRIFT", "an overdrive plan on a scanned chain is compared too");
-  assert.equal((await scanSignerHeadDriftRefusal({ scanPriced: [plan()], scanHeads: heads, readHead: async () => { throw new Error("ECONNREFUSED"); } })).reason, "SCAN_SIGNER_HEAD_UNREADABLE");
-  assert.equal((await scanSignerHeadDriftRefusal({ scanPriced: [plan()], scanHeads: heads, readHead: async () => null })).reason, "SCAN_SIGNER_HEAD_UNREADABLE");
-  assert.equal((await scanSignerHeadDriftRefusal({ scanPriced: [plan(8453)], scanHeads: heads, readHead: async () => 1n })).reason, "SCAN_SIGNER_HEAD_UNBOUND");
-  assert.equal((await scanSignerHeadDriftRefusal({ scanPriced: [plan()], scanHeads: null, readHead: async () => 100n })).reason, "SCAN_SIGNER_HEAD_UNBOUND");
+  assert.equal((await gate([plan()], async () => 103n)).forward.length, 1, "3 blocks back forwards");
+  assert.deepEqual(reasons(await gate([plan()], async () => 104n)), ["SCAN_SIGNER_HEAD_DRIFT"], "4 blocks back refuses");
+  assert.equal((await gate([plan()], async () => 95n)).forward.length, 1, "a signer behind the plan is not drift");
+  assert.deepEqual(reasons(await gate([plan()], async () => { throw new Error("ECONNREFUSED"); })), ["SCAN_SIGNER_HEAD_UNREADABLE"]);
+  assert.deepEqual(reasons(await gate([plan()], async () => null)), ["SCAN_SIGNER_HEAD_UNREADABLE"]);
+  // a chain whose cycle scan FAILED refuses every plan of it, whoever priced it (never "not scanned")
   let asked = 0;
-  assert.equal(await scanSignerHeadDriftRefusal({ other: [plan(8453)], scanHeads: heads, readHead: async () => { asked += 1; return 1n; } }), null);
-  assert.equal(asked, 0, "priced at no scan block: nothing to compare");
-  // one refused chain refuses the whole cycle
-  const mixed = await scanSignerHeadDriftRefusal({ scanPriced: [plan(1)], other: [plan(1)], scanHeads: new Map([[1, 100n]]), readHead: async () => 200n });
-  assert.deepEqual([mixed.reason, mixed.chainId, mixed.scanBlock, mixed.signerHead], ["SCAN_SIGNER_HEAD_DRIFT", 1, 100n, 200n]);
+  const failed = await gate([plan(8453, 5n, { source: "cascade_compoundV3" })], async () => { asked += 1; return 5n; });
+  assert.deepEqual([reasons(failed), asked], [["SCAN_FAILED"], 0]);
+  assert.deepEqual(reasons(await gate([plan(1)], async () => 100n, new Map([[1, null]]))), ["SCAN_FAILED"], "null is a failed scan too");
+  // a chain with no scan at all is judged by the plan's own block; without one it is refused
+  assert.equal((await gate([plan(43114, 50n)], async () => 52n)).forward.length, 1, "unscanned chain + source block -> compared");
+  assert.deepEqual(reasons(await gate([plan(43114, 50n)], async () => 54n)), ["SCAN_SIGNER_HEAD_DRIFT"]);
+  assert.deepEqual(reasons(await gate([{ id: "x", chainId: 43114 }], async () => 54n)), ["SCAN_SIGNER_HEAD_UNBOUND"]);
+  assert.deepEqual(reasons(await gate([{ id: "x", chainId: 1, pricedAtBlock: 100 }], async () => 100n)), ["SCAN_SIGNER_HEAD_UNBOUND"], "a Number is not a block");
+  assert.deepEqual(reasons(await gate([{ id: "x", pricedAtBlock: 100n }], async () => 100n)), ["SCAN_SIGNER_HEAD_UNBOUND"], "no chain id");
+  // targetBlock: after the priced block, at most signerHead + 1, at most 3 below it
+  assert.equal((await gate([plan(1, 100n, { targetBlock: 101n })], async () => 100n)).forward.length, 1);
+  assert.deepEqual(reasons(await gate([plan(1, 100n, { targetBlock: 103n })], async () => 100n)), ["SCAN_SIGNER_TARGET_BLOCK_AHEAD"]);
+  assert.deepEqual(reasons(await gate([plan(1, 100n, { targetBlock: 71n })], async () => 100n)), ["SCAN_SIGNER_TARGET_BLOCK_STALE"]);
+  // one unreadable chain refuses the whole cycle; one drifting plan refuses only itself
+  const mixed = await gate([plan(1, 100n), plan(1, 90n)], async () => 102n);
+  assert.deepEqual([mixed.forward.map((p) => p.pricedAtBlock), reasons(mixed), mixed.first.signerHead], [[100n], ["SCAN_SIGNER_HEAD_DRIFT"], 102n]);
+  const whole = await gate([plan(1, 100n), plan(43114, 7n)], async (cid) => { if (cid === 43114) throw new Error("down"); return 100n; });
+  assert.deepEqual([whole.forward.length, reasons(whole)], [0, ["SCAN_SIGNER_HEAD_UNREADABLE", "SCAN_SIGNER_HEAD_UNREADABLE"]]);
 });
 
 // =====================================================================================================================

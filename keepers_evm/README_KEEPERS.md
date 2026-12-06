@@ -99,18 +99,39 @@ npm run watch:keepers
   next scan moves to another endpoint; if every endpoint rejects it, nothing is ever ready. `eth_gasPrice` is never
   read (it cannot be pinned): a head without `baseFeePerGas` fails the scan with `HEAD_BASE_FEE_MISSING`.
 - **Stale head:** a head older than 30 s (or more than 15 s ahead of the clock) makes every scanner skip every item
-  with `STALE_BLOCK_TELEMETRY` / `FUTURE_BLOCK_TIMESTAMP`, PegKeeper, Sky and Avantis alike. This PC's wall clock can
-  refuse a head but never admit one on its own (review r4): a head more than 2 blocks below the highest attested head
-  of its chain is `HEAD_REGRESSED` (any endpoint); a head more than 30 s old on the monotonic anchor (the freshest
-  attested head's `timestamp - performance.now()`, decayed 1,000 ppm) is `STALE_HEAD`; a head more than 30 s older than
-  the `Date` header of the response that carried it is `STALE_HEAD_HTTP_DATE` (refuse-only, per response). A head the
-  clock calls future still gets one attestation-only batch so it counts as evidence. **Residual:** a process with no
-  evidence at all (fresh start, one URL, no `Date` header, a clock as slow as that URL lags) is judged by the wall clock
-  alone; the armed boundary below then still needs the signer's head within 3 blocks of the scan block.
-- **Armed boundary (scan vs signer head):** before a cycle's plans reach the signer, the signer-side head is read
-  (`Multicall3.getBlockNumber()` through the session's `ethCall`). More than 3 blocks past the scan block the plans were
-  priced at refuses the whole cycle (`SCAN_SIGNER_HEAD_DRIFT`); an unreadable head or a scan-priced plan with no scan
-  refuses it too (`SCAN_SIGNER_HEAD_UNREADABLE` / `SCAN_SIGNER_HEAD_UNBOUND`). The session still reconciles.
+  with `STALE_BLOCK_TELEMETRY` / `FUTURE_BLOCK_TIMESTAMP`, PegKeeper, Sky and Avantis alike (each skips on the scan's
+  own `staleReason` before any read, so every reason below refuses all three). This PC's wall clock can refuse a head
+  but never admit one on its own (review r4): a head more than 2 blocks below the highest attested head of its chain is
+  `HEAD_REGRESSED` (any endpoint); a head more than 30 s old on the monotonic anchor (the freshest attested head's
+  `timestamp - performance.now()`, decayed 1,000 ppm) is `STALE_HEAD`; a head more than 30 s older than the `Date`
+  header of the response that carried it is `STALE_HEAD_HTTP_DATE` (refuse-only, per response).
+- **Future head (review r5):** a head more than 15 s ahead of its response's `Date` is `FUTURE_HEAD_HTTP_DATE`; one
+  leading the monotonic anchor by more than 45 s (the anchored head may itself have been up to 30 s old) is
+  `FUTURE_HEAD_ANCHOR`. Only a head the scan admits, or one ONLY the wall clock calls future (this PC's clock may be
+  slow), becomes evidence (raises the floor and the anchor); a head `Date` or the anchor puts in the future never does,
+  so a same-chain fork or a lying backup cannot idle an honest endpoint. With several URLs, a head its `Date` or the
+  anchor puts in the future is never chosen over one neither does. **Residuals:** a process with no evidence at all
+  (fresh start, one answering URL, no `Date` header) is judged by the wall clock alone: a clock as slow as that URL lags
+  admits it, and a fork 24 h ahead is attested once as a slow-clock head (round 4 behaviour). If a stale head was ever
+  admitted that way, a later honest head leads the anchor and is refused (`FUTURE_HEAD_ANCHOR`) until restart. The
+  armed boundary below still holds the signer to the plan's block.
+- **Armed boundary: ONE rule for every plan (review r5):** every plan forwarded to the signer (keeper, cascade, backrun,
+  multi-hop) carries its chain id and the block it was priced at (`pricedAtBlock`, a BigInt: the keeper scan's head,
+  or the cascade / backrun source snapshot's own block, `src.pricedAtBlock` / a candidate's `pricedAtBlock`), and is
+  forwarded only if `signerHead - pricedAtBlock <= 3`. `signerHead` is read each cycle that forwards a plan with
+  `Multicall3.aggregate3([getChainId(), getBlockNumber(), ...])` on EVERY read URL of the armed chain in parallel; a URL
+  on another chain id is refused and the highest chain-verified block wins. Refusals (per plan): `SCAN_FAILED` (this
+  cycle's scan of the plan's chain threw or its head was refused: never read as "not scanned"),
+  `SCAN_SIGNER_HEAD_UNBOUND` (no chain id or no `pricedAtBlock`: no exemptions), `SCAN_SIGNER_HEAD_DRIFT`,
+  `SCAN_SIGNER_TARGET_BLOCK_STALE` / `SCAN_SIGNER_TARGET_BLOCK_AHEAD` (a backrun's `auctionContext.targetBlock` must be
+  after `pricedAtBlock`, at most `signerHead + 1` and at most 3 below it); no URL answering refuses the whole cycle
+  (`SCAN_SIGNER_HEAD_UNREADABLE`). The session still reconciles.
+- **Two read providers per armed chain (review r5):** `main()` refuses an armed start (exit 2, before any I/O) unless
+  every armed chain's `KEEPER_LIVE_RPC_URLS_<id>` (or the scan list it falls back to) names at least two DISTINCT hosts
+  (`ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS`): non-expiring submit modes (sequencer, raw relay) can land a stale-priced
+  transaction on the live tip, so the signer head is never one provider's word. **Residual:** one load-balanced URL per
+  provider can still answer the head read from one replica and the signer's simulation from another; the highest head
+  across providers bounds it.
 - **PegKeeper cooldown:** a pool whose `last_change` or `action_delay` cannot be read is skipped
   (`LAST_CHANGE_UNREADABLE` / `ACTION_DELAY_UNREADABLE`); `actionDelayS` in the pool's JSON is used when the
   `action_delay` read fails.

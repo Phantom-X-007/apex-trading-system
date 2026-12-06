@@ -243,6 +243,36 @@ export async function scanPegKeepersV2({
     };
   });
 
+  const result = (opportunities) => ({
+    keeper: "curve_pegkeeper_v2",
+    chainId: scan.chainId.toString(),
+    blockNumber: block.number.toString(),
+    blockHash: block.hash,
+    blockTimestampS: block.timestamp.toString(),
+    baseFeeWei: baseFeeWei.toString(),
+    scanned: validatedPools.length,
+    ready: opportunities.filter((o) => o.executable).length,
+    ...(scan.staleReason ? { staleReason: scan.staleReason } : {}),
+    opportunities,
+  });
+
+  // A head that is not fresh decides nothing (HEAD_REGRESSED, STALE_HEAD, FUTURE_HEAD_ANCHOR, STALE_HEAD_HTTP_DATE,
+  // FUTURE_HEAD_HTTP_DATE, STALE_BLOCK_TELEMETRY, FUTURE_BLOCK_TIMESTAMP): every pool is skipped and nothing is read,
+  // whatever ETH/USD price (an operator's static override included) the caller supplied.
+  if (scan.staleReason) {
+    return result(validatedPools.map((pool) => ({
+      keeper: "curve_pegkeeper_v2",
+      poolId: pool.id,
+      poolAddress: pool.address,
+      action: "SKIP",
+      executable: false,
+      skipReason: scan.staleReason,
+      blockAgeS: scan.headAgeS,
+      zeroCollateralRequired: true,
+      zeroFlashLoanRequired: true,
+    })));
+  }
+
   const mcCalls = [];
   for (const p of validatedPools) {
     mcCalls.push(
@@ -397,15 +427,5 @@ export async function scanPegKeepersV2({
     };
   });
 
-  return {
-    keeper: "curve_pegkeeper_v2",
-    chainId: scan.chainId.toString(),
-    blockNumber: block.number.toString(),
-    blockHash: block.hash,
-    blockTimestampS: block.timestamp.toString(),
-    baseFeeWei: baseFeeWei.toString(),
-    scanned: validatedPools.length,
-    ready: opportunities.filter((o) => o.executable).length,
-    opportunities,
-  };
+  return result(opportunities);
 }

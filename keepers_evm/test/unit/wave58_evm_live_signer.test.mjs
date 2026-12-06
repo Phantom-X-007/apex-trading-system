@@ -18,7 +18,7 @@ import { buildKeeperLivePlans, keeperLiveSpec, parseSkyTakes, resolveKeeperBenef
 import { attestingFetch } from "./attested_multicall_fixture.mjs";
 import { CHAINLINK_ETH_USD_MAINNET, LIVE_BROADCAST_CAPABLE, loadRunnerConfig, main as runKeeperMain, openKeeperLive, runKeeperCycle } from "../../keeper_runner.mjs";
 import { MULTICALL3_ADDRESS, createKeeperBreaker, encodeDynamicBytes, makeEvmRpc, padBool, padUint256 } from "../../evm_rpc.mjs";
-import { GWEI, RELAY_URL, RELAY2_URL, RPC_URL, SEQUENCER_URL, armedEnv, createMockEvm, tempDir, testKey, word, writeKeyFile } from "./live_harness.mjs";
+import { GWEI, RELAY_URL, RELAY2_URL, RPC_URL, RPC_URL_B, SEQUENCER_URL, armedEnv, createMockEvm, tempDir, testKey, word, writeKeyFile } from "./live_harness.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..", "..", "..");
@@ -849,7 +849,8 @@ test("keepers_evm main() armed end to end: PegKeeperV2.update(beneficiary) SIMUL
   const mock = createMockEvm({ onCall: ({ to }) => (to === pool ? { result: `0x${word(50n * WAD)}` } : null) });
   const stateDir = path.join(dir, "state", "keepers_evm");
   const keyFile = writeKeyFile(dir);
-  const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: stateDir, KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ id: "crvusd-usdc", address: pool }]), KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0" } });
+  // review r5: an armed chain reads its signer head from two providers on distinct hosts (main()'s preflight)
+  const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: stateDir, KEEPER_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}`, KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ id: "crvusd-usdc", address: pool }]), KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0" } });
   const deps = () => ({
     ethRpc: pegKeeperScanRpc(blockTs), now: () => Number(blockTs) * 1000, stdout: { write: () => {} }, stderr: { write: () => {} },
     live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [path.join(dir, "GLOBAL_HALT")] },

@@ -470,6 +470,7 @@ describe("P0-3: V3 cascade plans use the signer's { to, data, v3: { encode, floo
         ],
       },
       baseFeeWei: 10n * GWEI,
+      pricedAtBlock: 20_000_000n, // review r5: the snapshot block (the mock signer's head), carried by every signer plan
       settings: settings(),
     });
     const why = Object.fromEntries(out.entries.map((e) => [e.id, e.vetoReason]));
@@ -487,7 +488,7 @@ describe("P0-3: V3 cascade plans use the signer's { to, data, v3: { encode, floo
       const live = await openKeeperLive({ env, config, armedConfig: S.resolveLiveArming(env, keeperDynamicBidSpec(env)).config, breaker, deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } } });
       try {
         // the stub, had it been forwarded, is refused by the signer before any signature
-        const stub = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers: {}, ethPriceUsdWad: 3_000n * WAD, cascadePlans: [{ id: "x", source: "cascade_aaveV3", chainId: 1, kind: "V3", binding: {}, expectedProfitWei: WAD }] });
+        const stub = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers: {}, ethPriceUsdWad: 3_000n * WAD, cascadePlans: [{ id: "x", source: "cascade_aaveV3", chainId: 1, kind: "V3", binding: {}, expectedProfitWei: WAD, pricedAtBlock: mock.state.headNumber }] });
         assert.equal(stub.broadcast, 0);
         assert.equal(stub.results[0].outcome, "PLAN_INVALID");
         assert.equal(mock.state.relayLog.length, 0);
