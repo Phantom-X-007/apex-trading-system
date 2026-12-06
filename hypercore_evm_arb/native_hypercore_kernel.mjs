@@ -34,6 +34,8 @@ export const NATIVE_DISABLE_SWITCH = "APEX_NAPI_DISABLE";
 export const RUST_CORE_SWITCH = "APEX_RUST_CORE";
 export const ENV_LIVE_ARMED_KEY = "HYPERCORE_ARB_LIVE_ARMED";
 export const LIVE_BROADCAST_CAPABLE = BROADCAST_CAPABLE; // strictly false
+export const ACTIVE_ENGINE_NATIVE = "native_rust_napi";
+export const ACTIVE_ENGINE_JS_TWIN = "js_twin";
 
 export const DEFAULT_HYPERCORE_PERP_FEE_PPM = 450n; // exact 4.5 bp HyperCore base perp taker
 export const DEFAULT_HYPERCORE_SPOT_FEE_PPM = 700n; // exact 7.0 bp HyperCore base spot taker
@@ -399,8 +401,12 @@ export async function loadNativeHypercoreKernel({
   baseUrl = import.meta.url,
   crossCheck = false,
   force = false,
+  allowArmedEnv = false,
 } = {}) {
-  assertDisarmed(env);
+  // Pure read-only integer math only (no RPC, no signer, liveBroadcastCapable === false).
+  // Unrelated armed env flags never block loading; caller-level ENV_LIVE_ARMED_KEY refusal
+  // stays enforced unless allowArmedEnv is explicitly set (e.g. module-init math auto-load).
+  if (!allowArmedEnv) assertDisarmed(env);
   if (registry.loaded && !force) return nativeHypercoreKernelStatus();
   resetNativeHypercoreKernel();
   registry.loaded = true;
@@ -505,11 +511,13 @@ export async function loadNativeHypercoreKernel({
 }
 
 export function nativeHypercoreKernelStatus() {
+  const activeEngine = registry.fn ? ACTIVE_ENGINE_NATIVE : ACTIVE_ENGINE_JS_TWIN;
   return {
     schema: NATIVE_HYPERCORE_SCHEMA,
     kernel: NATIVE_KERNEL_NAME,
     impl: registry.fn ? "native" : "js",
     engine: registry.fn ? "rust_napi" : "js_twin",
+    activeEngine,
     nativeLoaded: registry.fn !== null,
     loaded: registry.loaded,
     addon: registry.addon,
@@ -557,11 +565,11 @@ export function quoteHypercoreEvmArb(input) {
   return { ...mcHypercoreEvmArbQuoteTwin(input), engine: "js_twin" };
 }
 
-// Best-effort fail-closed auto-load at module init when disarmed.
-if (!process.env[ENV_LIVE_ARMED_KEY] || process.env[ENV_LIVE_ARMED_KEY] === "0") {
-  try {
-    await loadNativeHypercoreKernel({ env: process.env });
-  } catch {
-    resetNativeHypercoreKernel();
-  }
+// SPEED-8: best-effort fail-closed auto-load at module init regardless of unrelated/armed env flags.
+// This module performs pure read-only BigInt/Rust math only (zero RPC, zero signing, deterministic
+// contract & startup parity self-check enforced). The runner enforces HYPERCORE_ARB_LIVE_ARMED=0.
+try {
+  await loadNativeHypercoreKernel({ env: process.env, allowArmedEnv: true });
+} catch {
+  resetNativeHypercoreKernel();
 }
