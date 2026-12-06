@@ -319,8 +319,10 @@ def test_sol_jito_runner_alt_shredstream_wiring_and_fail_closed_gates(tmp_path: 
     assert res["zeroBp"]["accepted"] is False and "KAMINO_UNVERIFIED_ZERO_BP_REFUSED" in res["zeroBp"]["reasons"]
     assert res["armedErr"] == "LiveArmViolationError"
 
-    assert res["scanNextgen"]["evaluatedCount"] == 7
-    assert res["scanNextgen"]["acceptedCount"] == 7
+    # 6, not 7: the --sample dSOL arb (Drift's staked SOL) is refused by the LST scanner under Hard Line 5, so it never
+    # reaches the next-gen shadow bundle evaluation (3 lending + 3 LST executable samples).
+    assert res["scanNextgen"]["evaluatedCount"] == 6
+    assert res["scanNextgen"]["acceptedCount"] == 6
     assert res["scanNextgen"]["rejectedCount"] == 0
     assert res["scanBroadcasts"] == 0
     # Opt-in guarantee: normal --sample run never emits shadow_replay_summary.json

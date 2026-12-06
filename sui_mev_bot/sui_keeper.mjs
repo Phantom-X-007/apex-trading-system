@@ -17,8 +17,8 @@ import {
   rpcUrlsFromEnv,
 } from './sui_rpc.mjs';
 import {
-  buildDeepBookLstArbPtb, buildLendingLiquidationPtb, encodePtb, epochMs, evaluatePtbProfitability,
-  exactUint, normalizeAddress,
+  buildDeepBookLstArbPtb, buildLendingLiquidationPtb, buildOptimizedFlashloanPtb, encodePtb, epochMs,
+  evaluatePtbProfitability, exactUint, normalizeAddress,
 } from './ptb_builder.mjs';
 import {
   prescreenDeepBookCandidate,
@@ -46,7 +46,7 @@ import {
   resolveSignerSeam,
   verifySignablePtb,
 } from './ptb_signer_seam.mjs';
-import { digestBytes } from './sui_bcs_ptb.mjs';
+import { digestBytes, sameTypeTag } from './sui_bcs_ptb.mjs';
 import { loadSuiKeypairFromEnv } from './sui_ed25519_signer.mjs';
 import { createSuiLiveCandidateProducer, loadSuiRouteRegistry } from './sui_live_candidate_producer.mjs';
 import {
@@ -601,7 +601,8 @@ function writeStatus(stateDir, report) {
 }
 
 function valueInMist(units, assetType, valuation) {
-  if (/^0x0*2::sui::SUI$/.test(assetType.trim())) return units;
+  // Canonical BCS type identity: whitespace / short-address aliases of SUI can never pick up a spoofed valuation.
+  if (sameTypeTag(assetType, SUI_TYPE)) return units;
   return units * amount(valuation?.numerator, 'price numerator') / amount(valuation?.denominator, 'price denominator');
 }
 
@@ -860,7 +861,49 @@ function verifyPrebuiltPtbParity(ptb, suppliedBytes, expectedTreasury, allowedPa
  * Pure exact-BigInt evaluation of a single candidate against `sui_pool_snapshot_decoder.mjs`
  * and `sui_flashloan_optimizer.mjs` (`optimizeSuiFlashloan` + multi-hop split-route solver).
  */
-function evaluateOptimizerCandidate(entry, { gasPrice, config }) {
+/**
+ * Descriptor-compiled routes (W68): resolves the valuation the optimizer may use and the minimum on-chain profit
+ * floor in `coinType` base units, BEFORE optimizing, simulating or scheduling. SUI ignores any supplied valuation;
+ * every other coin needs an exact `entry.valuation` (MIST per unit), and the floor is
+ * ceilDiv((minNetProfitMist + maxGasBudgetMist) * denominator, numerator) so the seam's gross floor always holds.
+ */
+function resolveDescriptorRoute(entry, config) {
+  const descriptors = entry.routeDescriptors;
+  const requiredMist = config.minNetProfitMist + config.maxGasBudgetMist;
+  const isSui = typeof descriptors.coinType === 'string' && sameTypeTag(descriptors.coinType, SUI_TYPE);
+  let valuation = null;
+  let requiredFloorUnits = requiredMist;
+  if (!isSui) {
+    const raw = entry.valuation;
+    let numerator;
+    let denominator;
+    try {
+      numerator = amount(raw?.numerator, 'price numerator');
+      denominator = amount(raw?.denominator, 'price denominator');
+    } catch {
+      throw error('VALUATION_REQUIRED');
+    }
+    const spec = entry.optimizer && typeof entry.optimizer === 'object' ? entry.optimizer : entry;
+    if (spec.valuation !== undefined && spec.valuation !== raw) {
+      let same = false;
+      try {
+        same = amount(spec.valuation?.numerator, 'price numerator') === numerator &&
+          amount(spec.valuation?.denominator, 'price denominator') === denominator;
+      } catch {
+        same = false;
+      }
+      if (!same) throw error('VALUATION_MISMATCH');
+    }
+    valuation = { numerator, denominator };
+    requiredFloorUnits = (requiredMist * denominator + numerator - 1n) / numerator;
+  }
+  const explicit = descriptors.minProfitUnits ?? entry.minProfitUnits;
+  const explicitUnits = explicit === undefined || explicit === null ? 0n : exactUint(explicit, 'minimum profit', 1n);
+  // An untrusted descriptor may raise the floor, never lower it below the required one.
+  return { valuation, minProfitUnits: explicitUnits > requiredFloorUnits ? explicitUnits : requiredFloorUnits };
+}
+
+function evaluateOptimizerCandidate(entry, { gasPrice, config, valuation = undefined }) {
   const spec = entry.optimizer && typeof entry.optimizer === 'object' ? entry.optimizer : entry;
   const decoderRejections = [];
 
@@ -931,7 +974,7 @@ function evaluateOptimizerCandidate(entry, { gasPrice, config }) {
     maxBorrow: spec.maxBorrow ?? null,
     gasCostMist: baseGasMist,
     minNetProfitMist: config.minNetProfitMist,
-    valuation: spec.valuation ?? entry.valuation ?? null,
+    valuation: valuation !== undefined ? valuation : (spec.valuation ?? entry.valuation ?? null),
     allowSplit: spec.allowSplit !== false,
     requireFullFill: spec.requireFullFill !== false,
   });
@@ -1584,6 +1627,7 @@ export function createSuiKeeper({
     const optimizerRejections = [];
     let optimizerEvaluatedCount = 0;
     let ptbBytesRejectedCount = 0;
+    let compiledFromOptimizerCount = 0;
 
     for (let idx = 0; idx < entries.length; idx += 1) {
       const entry = entries[idx];
@@ -1602,9 +1646,15 @@ export function createSuiKeeper({
 
         let optimization = null;
         let optEval = null;
+        const descriptorRoute = config.optimizerEnabled && entry.routeDescriptors !== null &&
+          typeof entry.routeDescriptors === 'object' && !Array.isArray(entry.routeDescriptors) &&
+          !entry.plan && typeof entry.buildPtb !== 'function' && !entry.ptb
+          ? resolveDescriptorRoute(entry, config) : null;
         if (config.optimizerEnabled && isOptimizerCandidateEntry(entry)) {
           optimizerEvaluatedCount += 1;
-          optEval = evaluateOptimizerCandidate(entry, { gasPrice, config });
+          optEval = evaluateOptimizerCandidate(entry, {
+            gasPrice, config, ...(descriptorRoute ? { valuation: descriptorRoute.valuation } : {}),
+          });
           if (!optEval.ok || !optEval.optimization) {
             report.rejected += 1;
             optimizerRejections.push({
@@ -1621,11 +1671,29 @@ export function createSuiKeeper({
         const hasClassicPlan = (entry.kind === 'lst' || entry.kind === 'lending') && entry.plan;
         const hasPlanBuilder = config.optimizerEnabled && typeof entry.buildPtb === 'function';
         const hasPrebuiltPtb = config.optimizerEnabled && entry.ptb && typeof entry.bytes === 'string';
+        // W68: optimizer-native routes with declarative Move descriptors compile to real BCS PTB bytes in-process.
+        const hasRouteDescriptors = !hasClassicPlan && !hasPlanBuilder && !hasPrebuiltPtb &&
+          optimization !== null && descriptorRoute !== null;
 
-        if (hasClassicPlan || hasPlanBuilder || hasPrebuiltPtb) {
+        if (hasClassicPlan || hasPlanBuilder || hasPrebuiltPtb || hasRouteDescriptors) {
           let ptb;
           let bytes;
-          if (hasPrebuiltPtb) {
+          if (hasRouteDescriptors) {
+            const compiled = buildOptimizedFlashloanPtb({
+              optimization,
+              routeDescriptors: entry.routeDescriptors,
+              treasury: config.treasury,
+              operator: config.operator,
+              // Clamped floor: covers the net floor even if gas burns the whole budget (never below it).
+              minProfitMist: descriptorRoute.minProfitUnits,
+              allowedPackages: config.allowedPackages,
+            });
+            // Same fail-closed parity pipeline as builder-supplied PTBs: re-encode, treasury, floor, allowlist.
+            const verified = verifyPrebuiltPtbParity(compiled.ptb, compiled.bytes, config.treasury, config.allowedPackages);
+            ptb = verified.ptb;
+            bytes = verified.bytes;
+            compiledFromOptimizerCount += 1;
+          } else if (hasPrebuiltPtb) {
             // P1-3: NEVER trust untrusted `entry.bytes` from a candidate feed without deterministic
             // byte-for-byte parity against `encodePtb(entry.ptb)` + treasury & profit-floor checks!
             const verified = verifyPrebuiltPtbParity(entry.ptb, entry.bytes, config.treasury, config.allowedPackages);
@@ -1727,6 +1795,8 @@ export function createSuiKeeper({
       }
     }
 
+    if (config.optimizerEnabled) report.compiledFromOptimizerCount = compiledFromOptimizerCount;
+
     if (!prepared.length && !optimizerDirectCandidates.length) {
       if (config.optimizerEnabled) {
         report.optimizerEnabled = true;
@@ -1739,6 +1809,7 @@ export function createSuiKeeper({
           rejectedCount: report.rejected,
           congestionRejectedCount: 0,
           ptbBytesRejectedCount,
+          compiledFromOptimizerCount,
           waveCount: 0,
           wave0ScheduledCount: 0,
           deferredCount: 0,
@@ -1950,6 +2021,8 @@ export function createSuiKeeper({
           rejectedCount: report.rejected,
           congestionRejectedCount,
           budgetRejectedCount,
+          ptbBytesRejectedCount,
+          compiledFromOptimizerCount,
           waveCount: 0,
           wave0ScheduledCount: 0,
           deferredCount: 0,
@@ -2055,6 +2128,7 @@ export function createSuiKeeper({
         congestionRejectedCount,
         budgetRejectedCount,
         ptbBytesRejectedCount,
+        compiledFromOptimizerCount,
         armedWaveLaneCap: config.liveArmed ? effectiveMaxLanes : null,
         waveCount: schedule.waves.length,
         wave0ScheduledCount: schedule.scheduledCount,

@@ -253,8 +253,8 @@ async function makeBareExecutor(t, net, { fetchImpl = net.fetch, requireContextS
   return { executor, journal, rpc, cache, dir };
 }
 
-function arbSub(intentKey = "w67max-intent-1") {
-  const instructions = twoHopArbInstructions();
+function arbSub(intentKey = "w67max-intent-1", ix = {}) {
+  const instructions = twoHopArbInstructions(ix);
   return {
     intentKey,
     layout: "flash_arb",
@@ -264,7 +264,7 @@ function arbSub(intentKey = "w67max-intent-1") {
     buildInstructions: async () => ({
       instructions,
       addressLookupTables: [],
-      expectedTip: { account: TIP, lamports: 25_000n },
+      expectedTip: { account: ix.tipAccount ?? TIP, lamports: ix.tipLamports ?? 25_000n },
     }),
   };
 }
@@ -739,7 +739,13 @@ test("SOLJITO-4 (P1-2): unread/pending/errored/malformed settlement blocks new e
   assert.equal(rt.statusFields().live.riskLedger.pendingSettlements, 1);
 
   // Risk reduction (reduceOnly: true) MUST proceed without waiting on the in-flight getTransaction!
-  const reduceRes = await rt.executor.submit({ ...arbSub("p12-reduce-only-during-slow-gettx"), reduceOnly: true });
+  // The reduce-only tx must differ in bytes from cycle 1's tx: the runtime picks 1 of 8 Jito tip accounts at random, and
+  // when it picked TIP the two were byte-identical, so ed25519 gave the same signature and the journal (correctly) refused
+  // the second as ALREADY_JOURNALED. That failed this test 1 run in 8. A 1-lamport-higher tip keeps the two distinct.
+  const reduceRes = await rt.executor.submit({
+    ...arbSub("p12-reduce-only-during-slow-gettx", { tipLamports: 25_001n, leg2MinOut: BORROW + 25_001n + FEE + MIN_PROFIT }),
+    reduceOnly: true,
+  });
   assert.equal(reduceRes.ok, true, "reduceOnly bypasses unread-settlement gate and runs outside settlement wait");
   assert.equal(typeof releaseGetTx, "function", "getTransaction was still pending while reduceOnly completed");
   // Expire the reduceOnly bundle cleanly so it doesn't add a 2nd unsettled LANDED entry

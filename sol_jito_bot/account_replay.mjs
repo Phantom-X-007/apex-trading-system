@@ -1843,8 +1843,9 @@ export function createAccountReplayStore(replay) {
   for (const entry of replay.poolCatalog) {
     const id = String(entry.id ?? "").trim();
     const venue = String(entry.venue ?? "").trim();
-    const programId = String(entry.programId ?? VENUE_PROGRAM_IDS[venue] ?? "").trim();
-    if (!id || !VENUE_PROGRAM_IDS[venue] || programId !== VENUE_PROGRAM_IDS[venue]) {
+    const venueProgramId = Object.hasOwn(VENUE_PROGRAM_IDS, venue) ? VENUE_PROGRAM_IDS[venue] : null; // own keys only
+    const programId = String(entry.programId ?? venueProgramId ?? "").trim();
+    if (!id || !venueProgramId || programId !== venueProgramId) {
       throw new ReplayValidationError(
         `Unsupported or mismatched poolCatalog entry: id=${id} venue=${venue} programId=${programId}`,
       );

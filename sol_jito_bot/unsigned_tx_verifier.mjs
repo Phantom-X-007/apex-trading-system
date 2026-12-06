@@ -52,6 +52,7 @@ import {
   enforceDisarmedMode,
   errText,
   isBlockedProtocol,
+  isBlockedUnreferencedTableEntry,
   mulDivUp,
   redactUrl,
   toStrictBigInt,
@@ -955,10 +956,13 @@ export function verifyPreSimInvariants({ plan, unsignedTx, lookupTables = [] } =
   ctx.all.forEach((k, i) => {
     if (k === DRIFT_PROGRAM_ID || isBlockedProtocol(k)) add("BLOCKED_PROTOCOL_DRIFT", `Drift account key at resolved index ${i}`);
   });
+  // Whole-table rule: a blocked table key, or the Drift program id at any index, loaded or not. The dSOL mint is refused
+  // where the message loads it (it is then in `ctx.all`, checked just above), not for sitting in a shared table at an
+  // index this message never references.
   for (const t of tables) {
     if (isBlockedProtocol(t.key)) add("BLOCKED_PROTOCOL_DRIFT", `Drift identifier used as lookup table key ${t.key}`);
     t.addresses.forEach((a, i) => {
-      if (a === DRIFT_PROGRAM_ID || isBlockedProtocol(a)) add("BLOCKED_PROTOCOL_DRIFT", `Drift address in lookup table ${t.key} entry #${i}`);
+      if (a === DRIFT_PROGRAM_ID || isBlockedUnreferencedTableEntry(a)) add("BLOCKED_PROTOCOL_DRIFT", `Drift address in lookup table ${t.key} entry #${i}`);
     });
   }
   if (rawMessage.includes(DRIFT_KEY_BYTES)) add("BLOCKED_PROTOCOL_DRIFT", "Drift program id bytes present in the raw message");
