@@ -327,23 +327,25 @@ describe("W68 runCycle evidence wiring", () => {
     statusFields: () => ({}),
   });
 
-  it("absent evidence: unchanged; supplied (empty) evidence vetoes every oracle-lag plan and every L2 plan", async () => {
+  it("disarmed + no evidence: no gate; armed with no / empty evidence vetoes every oracle-lag plan and every L2 plan", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "w68-oracle-"));
     try {
+      const d0 = await runCycle(ctx(dir));
+      assert.equal("oracleEvidenceGate" in d0, false, "a disarmed cycle with no evidence source is unchanged");
+      const L1_ONLY = ["pendle-eth-weeth-parity-mint-02", "rebase-eth-wsteth-daily-01", "rebase-hyperevm-khype-03"];
+
+      // W69: an armed session with NO evidence source (the CLI wires none) still runs the gate, on empty evidence
       const base = {};
-      const d0 = await runCycle(ctx(dir, { live: mkLive(base) }));
-      assert.equal("oracleEvidenceGate" in d0, false);
-      assert.equal("profitCapsWei" in base.args, false);
+      const d1 = await runCycle(ctx(dir, { live: mkLive(base) }));
+      assert.deepEqual([...base.args.acceptedIds].sort(), L1_ONLY, "no evidence source never lets an L2 plan reach the signer");
+      const by = Object.fromEntries(d1.oracleEvidenceGate.evaluations.map((e) => [e.opportunityId, e.reason ?? e.status]));
+      assert.equal(by["rebase-base-susds-drip-02"], "L2_L1_DATA_FEE_UNACCOUNTED");
+      assert.equal(by["pendle-arb-susde-parity-buy-01"], "L2_L1_DATA_FEE_UNACCOUNTED");
+      assert.ok(d1.nextgenPendlePythGate.acceptedCount >= 6, "the sample latency gate still accepts oracle-lag, L1 and L2 plans");
 
       const sink = {};
       const doc = await runCycle(ctx(dir, { live: mkLive(sink), oracleEvidence: async () => ({ byOpportunity: {} }) }));
-      assert.ok(base.args.acceptedIds.size >= 6, "sample baseline accepts oracle-lag, L1 and L2 plans");
-      assert.deepEqual(
-        [...sink.args.acceptedIds].sort(),
-        ["pendle-eth-weeth-parity-mint-02", "rebase-eth-wsteth-daily-01", "rebase-hyperevm-khype-03"],
-        "only evidence-free L1 (ethereum / hyperevm) non-oracle-lag plans survive",
-      );
-      for (const id of sink.args.acceptedIds) assert.ok(base.args.acceptedIds.has(id), "the evidence gate never widens the latency gate");
+      assert.deepEqual([...sink.args.acceptedIds].sort(), L1_ONLY, "only evidence-free L1 (ethereum / hyperevm) non-oracle-lag plans survive");
       assert.equal(doc.oracleEvidenceGate.schema, ORACLE_EVIDENCE_WIRING_SCHEMA);
       const disk = JSON.parse(fs.readFileSync(path.join(dir, "keeper_status.json"), "utf8"));
       assert.equal(disk.oracleEvidenceGate.passedCount + disk.oracleEvidenceGate.vetoedCount, doc.oracleEvidenceGate.evaluations.length);

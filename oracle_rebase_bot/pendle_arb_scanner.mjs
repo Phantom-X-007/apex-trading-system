@@ -36,8 +36,8 @@ import {
   reqId,
   reqAddress,
   freshnessSkip,
-  callMany,
-  getHead,
+  assertHeadLive,
+  callManyWithHead,
   readJsonFile,
   splitList,
   errText,
@@ -600,7 +600,6 @@ export async function scanPendleArb({ cfg, rpc, nowMs = Date.now(), sample = fal
     if (!Array.isArray(markets) || !markets.length) {
       throw new SafetyError("INPUT_FILE_INVALID", "markets file must be a non-empty JSON array");
     }
-    const head = await getHead(rpc);
     const calls = [];
     const callMeta = [];
 
@@ -617,10 +616,13 @@ export async function scanPendleArb({ cfg, rpc, nowMs = Date.now(), sample = fal
       }
     }
 
-    const replies = await callMany(rpc, calls, { blockTag: `0x${head.number.toString(16)}` });
+    const { head, replies } = await callManyWithHead(rpc, calls, { chainId: cfg.chainId });
+    assertHeadLive(head, nowMs, cfg.maxTelemetryAgeMs ?? 30_000n);
     const onChain = markets.map((m) => ({
       expiryS: m.maturityS !== undefined ? BigInt(m.maturityS) : null,
-      ptRateWad: m.ptPriceInSy ? parseDecimalToScaled("ptPriceInSy", m.ptPriceInSy, 18) : null,
+      // A configured on-chain PT oracle is the only PT price source: a failed read leaves null (INVALID_PT_PRICE), it
+      // never falls back to the static `ptPriceInSy` typed into the markets file.
+      ptRateWad: !m.oracleAddress && m.ptPriceInSy ? parseDecimalToScaled("ptPriceInSy", m.ptPriceInSy, 18) : null,
     }));
 
     for (let i = 0; i < replies.length; i++) {

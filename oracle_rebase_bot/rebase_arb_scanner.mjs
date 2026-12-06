@@ -36,8 +36,8 @@ import {
   reqId,
   reqAddress,
   freshnessSkip,
-  callMany,
-  getHead,
+  assertHeadLive,
+  callManyWithHead,
   readJsonFile,
   splitList,
   errText,
@@ -513,7 +513,6 @@ export async function scanRebaseArb({ cfg, rpc, nowMs = Date.now(), sample = fal
     if (!Array.isArray(vaults) || !vaults.length) {
       throw new SafetyError("INPUT_FILE_INVALID", "vaults file must be a non-empty JSON array");
     }
-    const head = await getHead(rpc);
     const calls = [];
     const callMeta = [];
 
@@ -535,7 +534,9 @@ export async function scanRebaseArb({ cfg, rpc, nowMs = Date.now(), sample = fal
       }
     }
 
-    const replies = await callMany(rpc, calls, { blockTag: `0x${head.number.toString(16)}` });
+    // Vault rate and pool price come from one block; a head the local clock calls stale is our lagging read, not an edge.
+    const { head, replies } = await callManyWithHead(rpc, calls, { chainId: cfg.chainId });
+    assertHeadLive(head, nowMs, cfg.maxTelemetryAgeMs ?? 30_000n);
     const perVault = vaults.map(() => ({ rateWad: null, sqrtPriceX96: null, poolRateWad: null, error: null }));
 
     for (let i = 0; i < replies.length; i++) {
@@ -556,7 +557,9 @@ export async function scanRebaseArb({ cfg, rpc, nowMs = Date.now(), sample = fal
         perVault[idx].poolRateWad = poolRateWadFromReserves(
           vaultIsToken0 ? r0 : r1,
           vaultIsToken0 ? r1 : r0,
-          { vaultDecimals: v.token0Decimals ?? 18, assetDecimals: v.token1Decimals ?? 18 },
+          vaultIsToken0
+            ? { vaultDecimals: v.token0Decimals ?? 18, assetDecimals: v.token1Decimals ?? 18 }
+            : { vaultDecimals: v.token1Decimals ?? 18, assetDecimals: v.token0Decimals ?? 18 },
         );
       }
     }

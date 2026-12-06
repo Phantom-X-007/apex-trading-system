@@ -547,12 +547,15 @@ export async function runCycle(ctx) {
   // are supplied; absent, the cycle is unchanged). Any failed verification removes the opportunity before the signer.
   const latencyAcceptedIds = new Set(latencyEvaluations.filter((e) => e.accepted && e.opportunityId).map((e) => e.opportunityId));
   let evidenceGate = null;
-  if (oracleEvidence) {
+  // An armed session ALWAYS runs this gate. With no evidence source (the CLI wires none) it runs on empty evidence, so a
+  // plan on a rollup or an unknown chain is vetoed (L2_L1_DATA_FEE_UNACCOUNTED / PLAN_CHAIN_UNKNOWN) instead of reaching
+  // the signer with the L1 data fee missing from its net-profit check.
+  if (oracleEvidence || live) {
     if (evidenceError) {
       evidenceGate = { schema: ORACLE_EVIDENCE_WIRING_SCHEMA, error: evidenceError, acceptedIds: new Set(), profitCapsWei: new Map(), evaluations: [] };
     } else {
       try {
-        evidenceGate = applyOracleRebaseEvidenceGates({ scans: [oracleLag, rebaseArb, pendleArb], acceptedIds: latencyAcceptedIds, evidence: evidenceSrc, nowMs, oracleResults });
+        evidenceGate = applyOracleRebaseEvidenceGates({ scans: [oracleLag, rebaseArb, pendleArb], acceptedIds: latencyAcceptedIds, evidence: evidenceSrc ?? {}, nowMs, oracleResults });
       } catch (e) {
         evidenceGate = { schema: ORACLE_EVIDENCE_WIRING_SCHEMA, error: errText(e), acceptedIds: new Set(), profitCapsWei: new Map(), evaluations: [] };
         appendEvent(eventsFile, { ts: nowMs, type: "ORACLE_EVIDENCE_ERROR", cycle, error: errText(e) });

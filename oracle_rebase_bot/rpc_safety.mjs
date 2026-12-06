@@ -844,6 +844,58 @@ export async function callMany(rpc, items, opts = {}) {
   });
 }
 
+// Multicall3 exposes its own block: read with the data, the head and every value come from ONE block in ONE round trip.
+export const FN_MC_GET_BLOCK_NUMBER = defineFn("getBlockNumber()", [], ["uint256"]);
+export const FN_MC_GET_BLOCK_TIMESTAMP = defineFn("getCurrentBlockTimestamp()", [], ["uint256"]);
+/** Chains whose EVM `block.number` is not their own block height (Arbitrum reports the L1 block; zkSync Era differs). */
+export const EVM_BLOCK_NUMBER_NOT_CANONICAL = Object.freeze(new Set([324, 42161, 42170, 421614]));
+const NO_MULTICALL_HEAD = new WeakSet(); // rpc clients whose Multicall3 did not answer the head calls
+
+/**
+ * `items` plus the head they were read at: { head: { number, timestampS, baseFeePerGas }, replies }. Fast path: one
+ * aggregate3 at "latest" carrying getBlockNumber() + getCurrentBlockTimestamp() in front of the items (one round trip,
+ * one block). Slow path (two round trips, the same atomic snapshot): eth_getBlockByNumber, then the items pinned to
+ * that block. The slow path is used on chains in EVM_BLOCK_NUMBER_NOT_CANONICAL, when the batch would not fit one
+ * aggregate3, and once the Multicall3 head calls have failed on this client.
+ */
+export async function callManyWithHead(rpc, items, { chainId = null, chunkSize = 150 } = {}) {
+  if (!EVM_BLOCK_NUMBER_NOT_CANONICAL.has(Number(chainId)) && items.length + 2 <= chunkSize && !NO_MULTICALL_HEAD.has(rpc)) {
+    const headItems = [FN_MC_GET_BLOCK_NUMBER, FN_MC_GET_BLOCK_TIMESTAMP].map((fn) => ({ target: MULTICALL3_ADDRESS, fn }));
+    const [num, ts, ...replies] = await callMany(rpc, [...headItems, ...items], { chunkSize });
+    if (num.ok && ts.ok && num.value[0] > 0n && ts.value[0] > 0n) {
+      return { head: { number: num.value[0], timestampS: ts.value[0], baseFeePerGas: null }, replies };
+    }
+    NO_MULTICALL_HEAD.add(rpc);
+  }
+  const head = await getHead(rpc);
+  return { head, replies: await callMany(rpc, items, { blockTag: toQuantity(head.number) }) };
+}
+
+export const HEAD_MAX_AHEAD_MS = 15_000n;
+
+/**
+ * Liveness bound on OUR OWN chain read: the block timestamp every value was read at, against the local clock. This is
+ * the only place a chain clock meets the PC clock, and only as a tolerance; oracle ages stay chain time against chain
+ * time. A head older than maxAgeMs means the RPC is lagging (or the sequencer has stopped), so a "lagging oracle" or a
+ * "lagging pool" seen at it is our stale read, not an edge. A head more than HEAD_MAX_AHEAD_MS in front of the PC clock
+ * means one of the two clocks is wrong. Throws SafetyError (STALE_HEAD / HEAD_AHEAD_OF_CLOCK / INVALID_HEAD) so the
+ * scanner reports ERROR and emits no plan.
+ */
+export function assertHeadLive(head, nowMs, maxAgeMs) {
+  const headMs = typeof head?.timestampS === "bigint" && head.timestampS > 0n ? head.timestampS * 1_000n : null;
+  if (headMs === null || !Number.isFinite(Number(nowMs)) || Number(nowMs) <= 0) {
+    throw new SafetyError("INVALID_HEAD", "head timestamp or local clock is not usable");
+  }
+  const now = BigInt(Math.floor(Number(nowMs)));
+  if (headMs > now + HEAD_MAX_AHEAD_MS) {
+    throw new SafetyError("HEAD_AHEAD_OF_CLOCK", `block ${head.number} is ${headMs - now} ms ahead of the local clock`);
+  }
+  if (now - headMs > BigInt(maxAgeMs)) {
+    throw new SafetyError("STALE_HEAD", `block ${head.number} is ${now - headMs} ms old (max ${maxAgeMs}); RPC lagging or sequencer down`);
+  }
+  return head;
+}
+
 /** Read-only HTTP JSON fetch for public reference feeds (e.g. Hyperliquid allMids). Never leaks URLs. */
 export async function fetchPublicJson(url, { method = "GET", body = undefined, fetchImpl = globalThis.fetch, timeoutMs = 6000 } = {}) {
   if (typeof url !== "string" || !/^https?:\/\//i.test(url)) {

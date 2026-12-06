@@ -88,6 +88,38 @@ or `--state-dir`):
 > Unconfigured scanners report `UNCONFIGURED` cleanly without crashing other scanners. Any future live-execution adapter
 > belongs in a separate small **Lane B** PR with explicit owner sign-off, never by flipping flags in this Lane A package.
 
+## Deploy unit, clocks and refusals (W69)
+
+**Files to copy.** This folder does not run alone: it imports four files from its siblings. A host needs
+`oracle_rebase_bot/` plus `keepers_evm/evm_live_signer.mjs`, `keepers_evm/executor_v3_encoder.mjs`,
+`keepers_evm/soak_metrics.mjs` and `deploy/multichain_route_cache_engine.mjs`, at the same relative paths. No `npm install`.
+`rust/apex-napi` is optional (the BigInt twin answers without it). Dry run first:
+`node oracle_rebase_bot/oracle_rebase_runner.mjs --once --offline-sample`, then `--once` with the read-only env filled in.
+
+**Clocks.** Oracle age is the oracle's own time against the block timestamp of the block it was read at. The local clock
+is used for two bounds only:
+- **Our own read:** each scanner reads the head and its data in one Multicall3 call (one round trip, one block; two on
+  Arbitrum / zkSync, where `block.number` is not the chain's height). A head older than `ORACLE_LAG_MAX_HEAD_AGE_MS` /
+  `REBASE_ARB_MAX_TELEMETRY_AGE_MS` / `PENDLE_ARB_MAX_TELEMETRY_AGE_MS` (30 s each), or more than 15 s ahead of the local
+  clock, makes that scanner report `ERROR` (`STALE_HEAD` / `HEAD_AHEAD_OF_CLOCK`) with no plans. A lagging RPC or a
+  stopped sequencer is never read as a lagging oracle. Keep the host on NTP.
+- **Reference age:** a stream price is fresh by its receipt time, and a Pyth Hermes price also by its own `publish_time`.
+
+**Reference must be newer.** A reference published before the on-chain oracle's own update is refused
+(`REF_OLDER_THAN_ORACLE` in the watcher, `REFERENCE_OLDER_THAN_ORACLE` in the evidence record).
+
+**Refusals an operator will meet.**
+- `ORACLE_LAG_WS_PROTOCOL=pyth_hermes` without `ORACLE_LAG_WS_URL` or with empty `ORACLE_LAG_WS_PRICE_IDS_JSON`: exit 2
+  (`BAD_CONFIG`). A keyed Hermes endpoint carries its key in the URL path; it is redacted in every log line.
+- Armed, plan on a rollup (anything except Ethereum, its testnets and HyperEVM): vetoed `L2_L1_DATA_FEE_UNACCOUNTED`. The
+  shared signer does not price the L1 data fee and this CLI wires no fee source yet, so rollup plans are scanned and
+  logged but never sent.
+- Oracle-lag and pull-to-par plans need verified Pyth + Chainlink evidence and a simulation record that this CLI does not
+  yet produce: they stay `ORACLE_EVIDENCE_MISSING` and are never sent. Rebase, Pendle parity and matured-PT plans on an
+  owner route are the plans an armed run can send.
+- A failed `decimals()` read skips the feed (`INVALID_ORACLE_DECIMALS`); a failed Pendle PT oracle read skips the market
+  (`INVALID_PT_PRICE`). Neither falls back to a default.
+
 ## Wave 58 PR-B8 — live signer (Lane B)
 
 This folder is Lane B (`scripts/check_lane_guard.py`). It still ships disarmed: `ORACLE_REBASE_LIVE_ARMED=0` runs only the

@@ -506,6 +506,14 @@ export function buildOracleLagEvidence({
     }
   }
 
+  // The reference must be the newer observation. One published BEFORE the on-chain oracle's own update is the older
+  // side: the oracle has already moved past it, so the divergence is our stale reference, never a pending push.
+  const refPublishS = normalizedPyth?.publishTimeS ?? normalizedDexSpot?.publishTimeS ?? null;
+  if (refPublishS !== null && normalizedChainlink !== null && refPublishS < normalizedChainlink.updatedAtS) {
+    reasons.push("REFERENCE_OLDER_THAN_ORACLE");
+    stale = true;
+  }
+
   const verified = reasons.length === 0;
   let oracleLagDetected = false;
   let primaryReason;

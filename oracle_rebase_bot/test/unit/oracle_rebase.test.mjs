@@ -1243,9 +1243,12 @@ test("PR #8: continuous runner wakes immediately on live WS allMids price push a
           return { number: "0x65", timestamp: `0x${FIXED_NOW_S.toString(16)}`, baseFeePerGas: "0x3b9aca00" };
         }
         if (method === "eth_call") {
-          return abiEncode(FN_AGGREGATE3.outTypes, [
-            [[true, abiEncode(FN_LATEST_ROUND_DATA.outTypes, [55n, 320_000_000_000n, FIXED_NOW_S - 100n, FIXED_NOW_S - 100n, 55n])]],
-          ]);
+          // head (getBlockNumber, getCurrentBlockTimestamp) + the feed read arrive in ONE aggregate3
+          return abiEncode(FN_AGGREGATE3.outTypes, [[
+            [true, abiEncode(["uint256"], [0x65n])],
+            [true, abiEncode(["uint256"], [FIXED_NOW_S])],
+            [true, abiEncode(FN_LATEST_ROUND_DATA.outTypes, [55n, 320_000_000_000n, FIXED_NOW_S - 100n, FIXED_NOW_S - 100n, 55n])],
+          ]]);
         }
         throw new Error(`unexpected method ${method}`);
       },
