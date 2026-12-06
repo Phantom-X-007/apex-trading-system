@@ -73,6 +73,8 @@ import {
   reqPos,
   reqSignedBig,
   scaleTokenAmount,
+  toQuantity,
+  MULTICALL3_ADDRESS,
 } from "./rpc_safety.mjs";
 import {
   ampFromA,
@@ -792,25 +794,47 @@ const V3_MAX_TICK = 887_272n;
  * One CLMM swap leg in WAD units. With a verified tick window (`clmm.multiTick`: raw sqrtPriceX96 + liquidity, current
  * tick, every initialized tick's liquidityNet between lowTick and highTick) the exact multi-tick quoter crosses ticks
  * and returns null past the verified window (fail closed). Without one: the single-band virtual-reserve model.
+ *
+ * W69 round 3 (P1-2): a V3 / V4 pool can sit exactly on an initialized tick T with `tick == T - 1` (a zeroForOne swap
+ * that stopped on T has already crossed it). A oneForZero swap from there first re-crosses T at zero cost, so that
+ * crossing is applied up front (liquidity += liquidityNet) and T is dropped from the list; a crossing that drives the
+ * liquidity below 0 or above u128 refuses the pool. Any multi-tick input the exact quoter rejects refuses the pool with
+ * a typed reason (CLMM_MULTI_TICK_INVALID) instead of an untyped RangeError, and a quote that throws returns null.
  */
 export function makeClmmLegQuoteWad({ multiTick = null, price0In1Wad, activeLiquidityWad, feePips, zeroForOne, decimalsIn, decimalsOut }) {
   if (!multiTick) return (amountInWad) => clmmSwapOutWad({ amountInWad, price0In1Wad, activeLiquidityWad, feePips, zeroForOne });
   const cur = reqSignedBig("clmm.multiTick.tick", multiTick.tick, { min: V3_MIN_TICK, max: V3_MAX_TICK });
-  const edge = zeroForOne ? multiTick.lowTick : multiTick.highTick;
-  const ticks = (multiTick.ticks ?? [])
-    .filter((t) => (zeroForOne ? t.tick <= cur && t.tick >= edge : t.tick > cur && t.tick <= edge))
-    .sort((a, b) => (zeroForOne ? (a.tick > b.tick ? -1 : 1) : a.tick < b.tick ? -1 : 1))
-    .map((t) => ({ tick: t.tick, liquidityNet: t.liquidityNet }));
-  const quote = makeUniV4MultiTickQuote({
-    sqrtPriceX96: multiTick.sqrtPriceX96, liquidity: multiTick.liquidity, zeroForOne, feePpm: feePips, ticks, sqrtPriceLimitX96: tickToSqrtPriceX96(edge),
-  });
   const inScale = 10n ** BigInt(reqInt("clmm.decimalsIn", decimalsIn, { min: 0, max: 36 }));
   const outScale = 10n ** BigInt(reqInt("clmm.decimalsOut", decimalsOut, { min: 0, max: 36 }));
+  let quote;
+  try {
+    const edge = zeroForOne ? multiTick.lowTick : multiTick.highTick;
+    let ticks = (multiTick.ticks ?? [])
+      .filter((t) => (zeroForOne ? t.tick <= cur && t.tick >= edge : t.tick > cur && t.tick <= edge))
+      .sort((a, b) => (zeroForOne ? (a.tick > b.tick ? -1 : 1) : a.tick < b.tick ? -1 : 1))
+      .map((t) => ({ tick: t.tick, liquidityNet: t.liquidityNet }));
+    let liquidity = multiTick.liquidity;
+    if (typeof liquidity !== "bigint" || liquidity < 0n || liquidity > MAX_U128) throw new RangeError("liquidity must be a u128 bigint");
+    if (!zeroForOne && ticks.length > 0 && tickToSqrtPriceX96(ticks[0].tick) === BigInt(multiTick.sqrtPriceX96)) {
+      liquidity += BigInt(ticks[0].liquidityNet);
+      if (liquidity < 0n || liquidity > MAX_U128) throw new RangeError(`crossing boundary tick ${ticks[0].tick} drives liquidity out of u128 range`);
+      ticks = ticks.slice(1);
+    }
+    quote = makeUniV4MultiTickQuote({
+      sqrtPriceX96: multiTick.sqrtPriceX96, liquidity, zeroForOne, feePpm: feePips, ticks, sqrtPriceLimitX96: tickToSqrtPriceX96(edge),
+    });
+  } catch (e) {
+    throw new SafetyError("CLMM_MULTI_TICK_INVALID", `CLMM multi-tick window refused (${zeroForOne ? "zeroForOne" : "oneForZero"}): ${errText(e, 120)}`);
+  }
   return (amountInWad) => {
-    const raw = (amountInWad * inScale) / WAD;
-    if (raw === 0n) return 0n;
-    const out = quote(raw);
-    return out === null ? null : (out * WAD) / outScale;
+    try {
+      const raw = (amountInWad * inScale) / WAD;
+      if (raw === 0n) return 0n;
+      const out = quote(raw);
+      return out === null ? null : (out * WAD) / outScale;
+    } catch {
+      return null;
+    }
   };
 }
 
@@ -1293,11 +1317,15 @@ export function evaluatePsmDexArb(opp, cfg = {}, nowMs = null) {
     // tick runs on the real pool orientation: with the stable as token1, gem -> stable is zeroForOne. A leg past the
     // verified tick window quotes 0 (an unprofitable size).
     const stableIsToken0 = dex.stableIsToken0 !== false;
+    // W69 round 3 (P2-3): the multi-tick leg takes the same resolved decimals as the price above (decimalsStable /
+    // decimalsGem, else decimals0 / decimals1 by stableIsToken0), never only the first form.
+    const legDecStable = dex.decimalsStable ?? (stableIsToken0 ? dex.decimals0 : dex.decimals1);
+    const legDecGem = dex.decimalsGem ?? (stableIsToken0 ? dex.decimals1 : dex.decimals0);
     const leg = (stableIn) => {
       const q = makeClmmLegQuoteWad({
         multiTick: dex.multiTick ?? null, price0In1Wad: dexStablePriceInGemWad, activeLiquidityWad, feePips,
         zeroForOne: dex.multiTick ? stableIn === stableIsToken0 : stableIn,
-        decimalsIn: stableIn ? dex.decimalsStable : dex.decimalsGem, decimalsOut: stableIn ? dex.decimalsGem : dex.decimalsStable,
+        decimalsIn: stableIn ? legDecStable : legDecGem, decimalsOut: stableIn ? legDecGem : legDecStable,
       });
       return (amountInWad) => q(amountInWad) ?? 0n;
     };
@@ -1631,6 +1659,11 @@ const FN_POOL_TOKEN0 = defineFn("token0()", [], ["address"]);
 const FN_POOL_TOKEN1 = defineFn("token1()", [], ["address"]);
 const FN_TICK_SPACING = defineFn("tickSpacing()", [], ["int24"]);
 const FN_TICKS = defineFn("ticks(int24)", ["int24"], ["uint128", "int128"]); // (liquidityGross, liquidityNet, ...)
+/** Scan-block readers for pinning a CLMM tick window: Multicall3 block.number, or ArbSys (Arbitrum's block.number is L1). */
+const FN_MC3_BLOCK_NUMBER = defineFn("getBlockNumber()", [], ["uint256"]);
+const FN_ARB_BLOCK_NUMBER = defineFn("arbBlockNumber()", [], ["uint256"]);
+export const ARBSYS_ADDRESS = "0x0000000000000000000000000000000000000064";
+const ARBITRUM_CHAIN_IDS = new Set([42161, 42170]);
 const CLMM_DECIMALS_CACHE = new WeakMap(); // rpc client -> Map(pool address -> [decimals0, decimals1])
 
 /**
@@ -1651,14 +1684,22 @@ export function psmFeeWadToBps(row, label) {
   return { halted: false, bps: bps >= BPS ? BPS - 1n : bps, wad };
 }
 
-export async function fetchClmmPoolOnChain(rpc, poolCfg) {
+/**
+ * W69 round 3 (P2-4): with the multi-tick model on, round trip 1 also reads the block it executed in (Multicall3
+ * getBlockNumber(), or ArbSys.arbBlockNumber() on Arbitrum, whose EVM block.number is the L1 number) and every ticks()
+ * chunk is read AT that block, so slot0 / liquidity and the tick window are one block's state. An unreadable block
+ * number, or a failed pinned read, refuses the pool (never falls back to "latest").
+ */
+export async function fetchClmmPoolOnChain(rpc, poolCfg, { chainId = null } = {}) {
   const addr = reqAddress("clmm.poolAddress", poolCfg.poolAddress);
   const multiTickOn = poolCfg.multiTick !== false;
+  const cid = Number.isSafeInteger(chainId) ? chainId : Number.isSafeInteger(rpc?.chainId) ? rpc.chainId : null;
+  const blockRead = ARBITRUM_CHAIN_IDS.has(cid) ? { target: ARBSYS_ADDRESS, fn: FN_ARB_BLOCK_NUMBER } : { target: MULTICALL3_ADDRESS, fn: FN_MC3_BLOCK_NUMBER };
   const res = await callMany(rpc, [
     { target: addr, fn: FN_SLOT0 },
     { target: addr, fn: FN_LIQUIDITY },
     { target: addr, fn: FN_FEE },
-    ...(multiTickOn ? [{ target: addr, fn: FN_TICK_SPACING }] : []),
+    ...(multiTickOn ? [{ target: addr, fn: FN_TICK_SPACING }, blockRead] : []),
   ]);
   if (!res[0].ok || !res[1].ok) {
     throw new SafetyError("RPC_POOL_READ_FAILED", `CLMM pool read failed for ${addr}`);
@@ -1667,6 +1708,10 @@ export async function fetchClmmPoolOnChain(rpc, poolCfg) {
   // tickSpacing() getter keeps the single-band model; a failed tick read refuses the pool (never a guessed liquidity).
   let multiTick = null;
   if (multiTickOn && res[3]?.ok && res[3].value[0] > 0n) {
+    const pinned = res[4]?.ok ? res[4].value[0] : null;
+    if (typeof pinned !== "bigint" || pinned <= 0n) {
+      throw new SafetyError("RPC_POOL_READ_FAILED", `CLMM scan block unreadable for ${addr}: the tick window cannot be pinned to slot0's block`);
+    }
     const spacing = res[3].value[0];
     const tick = res[0].value[1];
     const window = BigInt(reqInt("clmm.tickWindow", poolCfg.tickWindow ?? CLMM_TICK_WINDOW_DEFAULT, { min: 1, max: CLMM_TICK_WINDOW_MAX }));
@@ -1676,10 +1721,15 @@ export async function fetchClmmPoolOnChain(rpc, poolCfg) {
       const t = lower + k * spacing;
       if (t >= V3_MIN_TICK && t <= V3_MAX_TICK) ticks.push(t);
     }
-    const rows = await callMany(rpc, ticks.map((t) => ({ target: addr, fn: FN_TICKS, args: [t] })));
+    let rows;
+    try {
+      rows = await callMany(rpc, ticks.map((t) => ({ target: addr, fn: FN_TICKS, args: [t] })), { blockTag: toQuantity(pinned) });
+    } catch (e) {
+      throw new SafetyError("RPC_POOL_READ_FAILED", `CLMM ticks() read at block ${pinned} failed for ${addr}: ${errText(e, 80)}`);
+    }
     if (rows.some((r) => !r.ok)) throw new SafetyError("RPC_POOL_READ_FAILED", `CLMM ticks() read failed for ${addr}`);
     multiTick = {
-      sqrtPriceX96: res[0].value[0], liquidity: res[1].value[0], tick, spacing, lowTick: ticks[0], highTick: ticks[ticks.length - 1],
+      sqrtPriceX96: res[0].value[0], liquidity: res[1].value[0], tick, spacing, lowTick: ticks[0], highTick: ticks[ticks.length - 1], blockNumber: pinned,
       ticks: ticks.map((t, i) => ({ tick: t, liquidityGross: rows[i].value[0], liquidityNet: rows[i].value[1] })).filter((t) => t.liquidityGross > 0n),
     };
   }
@@ -2170,11 +2220,11 @@ async function hydrateOnChainOpportunity(rawOpp, rpc, nowMs, { feePromise = null
   // path instead of three (head -> tip -> pools). Promise.all owns every promise, so a failure rejects once, handled.
   const kind = rawOpp.routeKind;
   const reads = kind === "CURVE_CLMM_ARB"
-    ? [fetchCurvePoolOnChain(rpc, rawOpp.curve), fetchClmmPoolOnChain(rpc, rawOpp.clmm)]
+    ? [fetchCurvePoolOnChain(rpc, rawOpp.curve), fetchClmmPoolOnChain(rpc, rawOpp.clmm, { chainId: rawOpp.chainId })]
     : kind === "PSM_DEX_ARB"
       ? [
           fetchPsmOnChain(rpc, rawOpp.psm),
-          rawOpp.dex?.kind === "curve_stableswap_ng" ? fetchCurvePoolOnChain(rpc, rawOpp.dex) : fetchClmmPoolOnChain(rpc, rawOpp.dex),
+          rawOpp.dex?.kind === "curve_stableswap_ng" ? fetchCurvePoolOnChain(rpc, rawOpp.dex) : fetchClmmPoolOnChain(rpc, rawOpp.dex, { chainId: rawOpp.chainId }),
         ]
       : [];
   const [feeData, first, second] = await Promise.all([feePromise ?? getEip1559FeeWei(rpc), ...reads]);

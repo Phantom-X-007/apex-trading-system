@@ -11,12 +11,23 @@
  */
 import { FN_BALANCE_OF, USD_MICRO, callMany, defineFn, quantityToBig, toQuantity } from "./rpc_safety.mjs";
 import { SUPPORTED_CHAINS, getPlanSizingModel } from "./psm_depeg_scanner.mjs";
-import { OP_GAS_PRICE_ORACLE, l1FeeModelOf } from "../keepers_evm/evm_live_signer.mjs";
+import { OP_GAS_PRICE_ORACLE, isValidAddress, l1FeeModelOf } from "../keepers_evm/evm_live_signer.mjs";
 import { usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
 
 const lc = (s) => String(s ?? "").toLowerCase();
-const ADDR_RE = /^0x[0-9a-f]{40}$/;
-const isAddr = (v) => typeof v === "string" && ADDR_RE.test(v.toLowerCase()) && !/^0x0{40}$/.test(v);
+/** W69 round 3: a non-zero 20-byte address, lower / upper case or valid EIP-55 (a bad checksum is refused). */
+const isAddr = (v) => isValidAddress(v);
+
+/**
+ * W69 round 3: a route's `flashUsdMicroToRaw` scale, strictly: a positive bigint, a positive safe integer, or its
+ * canonical decimal string. BigInt("") / BigInt(" 1 ") / BigInt("0x10") / BigInt(true) coerce; they are refused (null).
+ */
+export function parseFlashUsdMicroToRaw(v) {
+  if (typeof v === "bigint") return v > 0n ? v : null;
+  if (typeof v === "number") return Number.isSafeInteger(v) && v > 0 ? BigInt(v) : null;
+  if (typeof v === "string" && /^[1-9]\d{0,36}$/.test(v)) return BigInt(v);
+  return null;
+}
 const FN_EVK_CASH = defineFn("cash()", [], ["uint256"]);
 const FN_EVK_ASSET = defineFn("asset()", [], ["address"]);
 const FN_AAVE_PREMIUM = defineFn("FLASHLOAN_PREMIUM_TOTAL()", [], ["uint128"]);
@@ -98,7 +109,11 @@ export async function readDepegLenderLiquidity(rpc, { forms, loanToken, chainId,
   for (const [id, f] of forms) {
     let capacity = row(id === "EULER" ? `${id}:cash` : `${id}:bal`);
     let feeBps;
-    if (id === "EULER" && lc(row(`${id}:asset`)) !== lc(loanToken)) capacity = null;
+    // P2-5: a reverted / undecodable asset() (null) never matches; both sides must be real addresses
+    if (id === "EULER") {
+      const asset = row(`${id}:asset`);
+      if (!isAddr(asset) || !isAddr(loanToken) || lc(asset) !== lc(loanToken)) capacity = null;
+    }
     if (id === "AAVE_V3") {
       feeBps = row(`${id}:fee`);
       if (!f.aToken) {
@@ -149,13 +164,10 @@ export function createDepegProductionSizing({ routes, rpcByChain, nativeUsdFor, 
     const veto = (vetoReason, extra = {}) => ({ chainId: plan.chainId, vetoReason, ...extra });
     const model = getPlanSizingModel(plan);
     if (!model) return veto("SIZING_MODEL_UNAVAILABLE");
-    let scale;
-    try {
-      scale = BigInt(route.flashUsdMicroToRaw);
-    } catch {
-      scale = 0n;
-    }
-    const tokenDecimals = scale > 0n ? loanTokenDecimals(scale) : null;
+    // P2-5: the loan token must be a real address before any lender read is built around it
+    if (!isAddr(route.flash?.loanToken)) return veto("LOAN_TOKEN_INVALID");
+    const scale = parseFlashUsdMicroToRaw(route.flashUsdMicroToRaw);
+    const tokenDecimals = scale !== null ? loanTokenDecimals(scale) : null;
     if (tokenDecimals === null) return veto("LOAN_TOKEN_DECIMALS_UNKNOWN");
     const rpc = rpcByChain?.get?.(plan.chainName);
     if (!rpc || SUPPORTED_CHAINS[plan.chainName]?.chainId !== plan.chainId || !(await rpcChainOk(plan.chainName, plan.chainId, rpc))) {

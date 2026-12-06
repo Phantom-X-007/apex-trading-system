@@ -196,7 +196,7 @@ export function assertDepegRouteTokens(route, { executor, tokenAllowlist = null 
  * flash provider is the PoolManager. Every other route is returned unchanged.
  */
 export function depegBindableRoute(route, planAmount) {
-  if (route?.path !== "FLASH_STEPS" || String(route.flash?.kind ?? "").toUpperCase() !== "UNIV4") return route;
+  if (route?.path !== "FLASH_STEPS" || String(route.flash?.kind ?? "").trim().toUpperCase() !== "UNIV4") return route;
   const amount = route.flash.amount === "FROM_PLAN" ? planAmount : route.flash.amount;
   const pm = route.flash.provider;
   const cur = route.flash.loanToken;
@@ -233,6 +233,33 @@ export function isBindableAtomicDepegRoute(route, { executorByChain, nativeUsdMi
       amount = 1n;
     }
     bindV3Route(depegBindableRoute(route, amount), { executor, overrides: { amount }, nativeUsdMicro: resolveNativeUsd(nativeUsdMicro, chainId) });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Stand-in `$EXECUTOR` for reading a dry-run route's token operands (no token operand depends on the executor). */
+const DRY_RUN_EXECUTOR = "0x000000000000000000000000000000000000dead";
+
+/**
+ * W69 review round 3 (P1-1): the dry-run twin of isBindableAtomicDepegRoute, for a disarmed process that loaded
+ * STABLE_DEPEG_EXECUTION_ROUTES_JSON but has no armed executor. A route counts as atomic only when it is a FLASH_STEPS /
+ * BATCH_STEPS route on a valid chain whose every token is named (depegRouteTokenAddresses), none is a forbidden
+ * address on that chain and, when STABLE_DEPEG_TOKEN_ALLOWLIST_JSON is set, every token is on it (assertDepegRouteTokens).
+ * Nothing can sign in dry run; this only decides which gate judges the plan, so the report matches what armed would do.
+ */
+export function isDryRunAtomicDepegRoute(route, { tokenAllowlist = null } = {}) {
+  if (!isAtomicDepegRoute(route)) return false;
+  try {
+    const chainId = depegRouteChainId(route);
+    if (tokenAllowlist !== null && tokenAllowlist !== undefined) {
+      assertDepegRouteTokens(route, { executor: DRY_RUN_EXECUTOR, tokenAllowlist });
+      return true;
+    }
+    for (const token of depegRouteTokenAddresses(route, { executor: DRY_RUN_EXECUTOR })) {
+      if (isForbiddenTokenAddress(chainId, token)) return false;
+    }
     return true;
   } catch {
     return false;

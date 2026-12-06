@@ -63,8 +63,8 @@ import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const DEPEG_SOAK_METRICS = new SoakMetrics();
-import { createDepegProductionSizing, rebindDepegRouteFlash } from "./depeg_lender_liquidity.mjs";
-import { buildDepegLivePlans, depegLiveSpec, hasDepegTokenAllowlistFor, isBindableAtomicDepegRoute, loadDepegRoutes, loadDepegTokenAllowlist } from "./depeg_live_plans.mjs";
+import { createDepegProductionSizing, parseFlashUsdMicroToRaw, rebindDepegRouteFlash } from "./depeg_lender_liquidity.mjs";
+import { buildDepegLivePlans, depegLiveSpec, hasDepegTokenAllowlistFor, isBindableAtomicDepegRoute, isDryRunAtomicDepegRoute, loadDepegRoutes, loadDepegTokenAllowlist } from "./depeg_live_plans.mjs";
 import {
   SCHEMA as DEPEG_OPTIMIZER_SCHEMA,
   computeDepegGasAccounting,
@@ -585,8 +585,13 @@ export async function runCycle({
   live = null,
   soakMetrics = DEPEG_SOAK_METRICS,
   flashloanSizing = null,
+  isAtomicRoute = null,
 } = {}) {
   const nowMs = now();
+  // W69 round 3 (P1-1): armed, the session's bindable-route predicate decides the gate; disarmed, main() may hand the
+  // dry-run twin (isDryRunAtomicDepegRoute over STABLE_DEPEG_EXECUTION_ROUTES_JSON) so the report matches armed. A
+  // predicate never arms anything: without `live` nothing can sign.
+  const atomicRouteOf = typeof live?.isAtomicRoute === "function" ? live.isAtomicRoute : typeof isAtomicRoute === "function" ? isAtomicRoute : null;
   const soakStartNs = process.hrtime.bigint();
   const haltedSoak = () => {
     soakMetrics.recordCycle({ latencyMs: elapsedMs(soakStartNs), opportunities: 0 });
@@ -646,7 +651,7 @@ export async function runCycle({
     const inferred = inferRedemptionRailForPlan(plan);
     // R-118 / KEEPERS-B-2: a plan bound to an owner atomic V3 route (ends flat, on-chain minProfit) is judged by the
     // atomic gate (hard broken-peg breaker + scanner hurdle); anything else keeps the full redemption-solvency gate.
-    const atomicRoute = typeof live?.isAtomicRoute === "function" && live.isAtomicRoute(plan.opportunityId) === true;
+    const atomicRoute = atomicRouteOf !== null && atomicRouteOf(plan.opportunityId) === true;
     const gated = atomicRoute
       ? evaluateAtomicDepegRouteGate({
           asset: inferred.asset,
@@ -745,7 +750,9 @@ export async function runCycle({
   let flashSizing = null;
   if (flashloanSizing) {
     try {
-      const src = typeof flashloanSizing === "function" ? await flashloanSizing({ plans: scan.plans, nowMs }) : flashloanSizing;
+      // only gate-accepted plans reach the sizing source: a rejected plan never costs a lender RPC read
+      const sizingPlans = scan.plans.filter((p) => typeof p?.opportunityId === "string" && gateAcceptedIds.has(p.opportunityId));
+      const src = typeof flashloanSizing === "function" ? await flashloanSizing({ plans: sizingPlans, nowMs }) : flashloanSizing;
       if (!src || typeof src !== "object") {
         // a configured sizing source that returns nothing vetoes every candidate (never falls back to unsized)
         flashSizing = { schema: DEPEG_SIZING_WIRING_SCHEMA, error: "FLASHLOAN_SIZING_SOURCE_EMPTY", acceptedIds: new Set(), hints: new Map(), evaluations: [] };
@@ -978,14 +985,9 @@ export function applyDepegSizedBorrow(plans, hints, routes) {
   return (Array.isArray(plans) ? plans : []).map((p) => {
     const h = hints?.get?.(p?.opportunityId);
     const route = routes?.get?.(String(p?.opportunityId ?? "").toLowerCase());
-    if (!h || !route || route.path !== "FLASH_STEPS" || route.flash?.amount !== "FROM_PLAN" || !route.flashUsdMicroToRaw) return p;
-    let scale;
-    try {
-      scale = BigInt(route.flashUsdMicroToRaw);
-    } catch {
-      return p;
-    }
-    if (scale <= 0n) return p;
+    if (!h || !route || route.path !== "FLASH_STEPS" || route.flash?.amount !== "FROM_PLAN") return p;
+    const scale = parseFlashUsdMicroToRaw(route.flashUsdMicroToRaw);
+    if (scale === null) return p;
     return { ...p, optimalFlashUsdMicro: h.borrowAmount / scale };
   });
 }
@@ -1095,13 +1097,8 @@ export function reconcileDepegSizingWithRoutes(plans, acceptedIds, hints, routes
         continue;
       }
     } else {
-      let scale = null;
-      try {
-        scale = BigInt(route.flashUsdMicroToRaw);
-      } catch {
-        scale = null;
-      }
-      if (scale === null || scale <= 0n || h.borrowAmount / scale <= 0n) {
+      const scale = parseFlashUsdMicroToRaw(route.flashUsdMicroToRaw);
+      if (scale === null || h.borrowAmount / scale <= 0n) {
         veto(id, "SIZING_FROM_PLAN_UNSCALABLE");
         continue;
       }
@@ -1674,15 +1671,33 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     // W69: the production multi-lender flash sizing source (on-chain lender liquidity at the scan block). Routes come from
     // the armed session, or (dry run) from STABLE_DEPEG_EXECUTION_ROUTES_JSON when set; a test may inject its own source.
     let flashloanSizing = deps.flashloanSizing ?? null;
-    if (!flashloanSizing && !args.offlineSample) {
-      let sizingRoutes = live?.routes ?? null;
-      if (!sizingRoutes && String(scanEnv.STABLE_DEPEG_EXECUTION_ROUTES_JSON ?? "").trim()) {
+    // P1-1: a disarmed process with routes classifies each plan's gate as armed would (dry-run route predicate); live
+    // stays null, so nothing can sign.
+    let dryRunRoutes = null;
+    let dryRunIsAtomicRoute = null;
+    if (!live && !args.offlineSample && String(scanEnv.STABLE_DEPEG_EXECUTION_ROUTES_JSON ?? "").trim()) {
+      try {
+        dryRunRoutes = loadDepegRoutes(scanEnv);
+      } catch (e) {
+        say(`flash sizing off (dry run): routes unreadable (${errText(e)})`);
+      }
+      if (dryRunRoutes) {
+        let tokenAllowlist = null;
+        let allowlistOk = true;
         try {
-          sizingRoutes = loadDepegRoutes(scanEnv);
+          tokenAllowlist = loadDepegTokenAllowlist(scanEnv);
         } catch (e) {
-          say(`flash sizing off (dry run): routes unreadable (${errText(e)})`);
+          allowlistOk = false;
+          say(`dry run: token allowlist unreadable, every plan stays on the solvency gate (${errText(e)})`);
+        }
+        if (allowlistOk) {
+          const atomicIds = new Set([...dryRunRoutes].filter(([, r]) => isDryRunAtomicDepegRoute(r, { tokenAllowlist })).map(([k]) => k));
+          dryRunIsAtomicRoute = (opportunityId) => atomicIds.has(String(opportunityId ?? "").toLowerCase());
         }
       }
+    }
+    if (!flashloanSizing && !args.offlineSample) {
+      const sizingRoutes = live?.routes ?? dryRunRoutes;
       if (sizingRoutes && sizingRoutes.size > 0) {
         flashloanSizing = createDepegProductionSizing({
           routes: sizingRoutes,
@@ -1713,6 +1728,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
           curveQuoteHook,
           live,
           flashloanSizing,
+          isAtomicRoute: dryRunIsAtomicRoute,
         });
       },
       {

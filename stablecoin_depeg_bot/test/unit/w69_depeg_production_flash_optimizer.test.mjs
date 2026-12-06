@@ -259,7 +259,7 @@ describe("W69 lender forms and re-binding", () => {
     });
   });
 
-  it("the source refuses a plan whose RPC answers another chain and leaves route-less plans unsized", async () => {
+  it("a plan without a sizing model is vetoed SIZING_MODEL_UNAVAILABLE and route-less plans stay unsized (the chain-mismatch veto on a real plan: w69_depeg_review_round3)", async () => {
     const plan = { opportunityId: "arbitrum-usds-usdc", chainName: "arbitrum", chainId: 42161 };
     const src = createDepegProductionSizing({
       routes: new Map([["arbitrum-usds-usdc", route()]]),
