@@ -23,7 +23,7 @@ use serde_json::{json, Map, Value};
 use crate::multichain_amm::{self, EvmTick, EvmV3V4Pool, MC_MAX_SQRT_PRICE_X96, MC_MAX_TICKS, MC_MIN_SQRT_PRICE_X96};
 
 /// Bumped whenever an input field, a rule or a constant below changes.
-pub const CONTRACT_VERSION: u32 = 1;
+pub const CONTRACT_VERSION: u32 = 2;
 
 /// Curve StableSwap-NG constants (same names and values as `stablecoin_depeg_bot/rpc_safety.mjs`).
 pub const W67_A_PRECISION: u64 = 100;
@@ -43,8 +43,8 @@ pub const W67_GOLDEN_NUM: u128 = 618_033_988_749;
 pub const W67_GOLDEN_DEN: u128 = 1_000_000_000_000;
 pub const W67_DEFAULT_GRID_POINTS: u32 = 12;
 pub const W67_DEFAULT_MAX_STEPS: u32 = 28;
-/// Flash sizer (`sizeFlashloan`) constants.
-pub const W67_DEFAULT_LOTS: u128 = 4_096;
+/// Flash sizer (`sizeFlashloan`) constants: golden-section stops at <= `W67_SCAN_WIDTH` lattice points, then scans them.
+pub const W67_SCAN_WIDTH: u128 = 8;
 pub const W67_BPS: u128 = 10_000;
 pub const W67_PPM: u128 = 1_000_000;
 /// Batch limits.
@@ -1802,6 +1802,57 @@ fn to_wei(profit: i128, num: u128, den: u128) -> Option<i128> {
     }
 }
 
+/// Exact `a * ma < b * mb` for signed `i128` profits (the JS BigInt `vals[k] * 20n < vals[best] * 19n`).
+fn scaled_lt(a: i128, ma: u128, b: i128, mb: u128) -> bool {
+    let mag = |v: i128, m: u128| W::from_u128(v.unsigned_abs()).mul(&W::from_u128(m)).unwrap_or(W::ZERO);
+    let (na, nb) = (a < 0 && ma != 0, b < 0 && mb != 0);
+    let (pa, pb) = (mag(a, ma), mag(b, mb));
+    match (na, nb) {
+        (true, false) => true,
+        (false, true) => false,
+        (false, false) => pa < pb,
+        (true, true) => pa > pb,
+    }
+}
+
+/// `sizeFlashloan`'s `refine(a, b)`: golden-section on lattice indices `[a, b]` until at most `W67_SCAN_WIDTH`
+/// points remain, then every remaining index is probed exactly. `None` (no quote) sorts below every profit.
+fn golden_refine(mut a: u128, mut b: u128, probe: &mut impl FnMut(u128) -> R<Option<i128>>) -> R<()> {
+    if b - a > W67_SCAN_WIDTH {
+        let mut c = b - golden_step(b - a);
+        let mut e = a + golden_step(b - a);
+        let mut fc = probe(c)?;
+        let mut fe = probe(e)?;
+        while b - a > W67_SCAN_WIDTH {
+            if fc >= fe {
+                b = e;
+                e = c;
+                fe = fc;
+                c = b - golden_step(b - a);
+                if c <= a || c >= e {
+                    c = (a + e) >> 1;
+                }
+                fc = probe(c)?;
+            } else {
+                a = c;
+                c = e;
+                fc = fe;
+                e = a + golden_step(b - a);
+                if e <= c || e >= b {
+                    e = (c + b) >> 1;
+                }
+                fe = probe(e)?;
+            }
+        }
+    }
+    let mut i = a;
+    while i <= b {
+        probe(i)?;
+        i += 1;
+    }
+    Ok(())
+}
+
 fn utf16_cmp(a: &str, b: &str) -> Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
@@ -1868,81 +1919,68 @@ pub fn size_cycle(cycle: &Cycle, lenders: &[Lender], gas: &GasCfg) -> R<Option<S
         if cap == 0 {
             continue;
         }
-        let step = match cycle.lot_size {
-            None => ceil_div(cap, W67_DEFAULT_LOTS).ok_or_else(ovf)?,
-            Some(s) => s,
-        };
+        // lot = lotSize, else one raw token unit (the lattice is then every integer amount up to `cap`).
+        let step = cycle.lot_size.unwrap_or(1);
         let last = ceil_div(cap, step).ok_or_else(ovf)?;
-        if last > W67_DEFAULT_LOTS {
-            return refuse("lotSize exceeds the maximum number of borrow lots");
-        }
         let amount_at = |i: u128| -> u128 { i.checked_mul(step).map_or(cap, |v| v.min(cap)) };
         let repayment = |amount: u128| -> R<u128> {
             let fee = repay_fee(amount, src.fee_bps, aave).ok_or_else(ovf)?;
             amount.checked_add(fee).ok_or_else(ovf)
         };
-        let gross_of = |out: u128, amount: u128| -> R<i128> {
+        // Raw repayment-token profit; `None` is the JS `NO_QUOTE` (below every real profit, as `Option`'s order is).
+        // Gas is one constant per source and `to_wei` is monotone, so raw profit orders lattice points as net wei does.
+        let mut best: (u128, Option<i128>) = (0, None);
+        let mut probe = |i: u128| -> R<Option<i128>> {
+            let amount = amount_at(i);
+            let Some(out) = receive(amount) else { return Ok(None) };
             let rep = repayment(amount)?;
             let profit = if out >= rep {
                 i128::try_from(out - rep).map_err(|_| ovf())?
             } else {
                 -i128::try_from(rep - out).map_err(|_| ovf())?
             };
-            to_wei(profit, num, den).ok_or_else(ovf)
+            if best.1.map_or(true, |bp| profit > bp || (profit == bp && amount < best.0)) {
+                best = (amount, Some(profit));
+            }
+            Ok(Some(profit))
         };
-        let probe = |i: u128,
-                         receive: &mut dyn FnMut(u128) -> Option<u128>,
-                         best: &mut (u128, i128, i128)|
-         -> R<i128> {
-            let amount = amount_at(i);
-            let Some(out) = receive(amount) else { return Ok(-gas_i - 1) };
-            let gross = gross_of(out, amount)?;
-            let net = gross.checked_sub(gas_i).ok_or_else(ovf)?;
-            if net > best.1 || (net == best.1 && net > 0 && amount < best.0) {
-                *best = (amount, net, gross);
+        // Geometric seeds 1, 2, 4, ... plus the capacity endpoint bracket the peak at any capacity.
+        let mut seeds: Vec<u128> = Vec::new();
+        let mut i = 1u128;
+        while i < last {
+            seeds.push(i);
+            i <<= 1;
+        }
+        seeds.push(last);
+        let mut vals: Vec<Option<i128>> = Vec::with_capacity(seeds.len());
+        for &sd in &seeds {
+            vals.push(probe(sd)?);
+        }
+        let n = seeds.len();
+        let mut peaks: Vec<usize> = (0..n)
+            .filter(|&k| vals[k].is_some() && (k == 0 || vals[k] >= vals[k - 1]) && (k + 1 == n || vals[k] >= vals[k + 1]))
+            .collect();
+        peaks.sort_by(|&x, &y| vals[y].cmp(&vals[x]).then(x.cmp(&y)));
+        // Refine the best local peak, and a runner-up within 5% (non-concave multi-tick curves).
+        for (rank, &k) in peaks.iter().take(2).enumerate() {
+            if rank > 0 && k != peaks[0] {
+                let (vk, v0) = (vals[k].unwrap_or(0), vals[peaks[0]].unwrap_or(0));
+                if scaled_lt(vk, 20, v0, 19) {
+                    continue;
+                }
             }
-            Ok(net)
+            let a = seeds[if k > 0 { k - 1 } else { 0 }];
+            let b = seeds[if k + 1 < n { k + 1 } else { k }];
+            golden_refine(a, b, &mut probe)?;
+        }
+        let (best_amount, best_profit) = best;
+        let best_gross = match best_profit {
+            Some(p) => to_wei(p, num, den).ok_or_else(ovf)?,
+            None => 0,
         };
-        let mut best = (0u128, 0i128, 0i128);
-        let (mut lo, mut hi) = (1u128, last);
-        while hi - lo > 6 {
-            let third = (hi - lo) / 3;
-            let p1 = probe(lo + third, &mut receive, &mut best)?;
-            let p2 = probe(hi - third, &mut receive, &mut best)?;
-            if p1 < p2 {
-                lo += third;
-            } else {
-                hi -= third;
-            }
-        }
-        let mut i = lo;
-        while i <= hi {
-            probe(i, &mut receive, &mut best)?;
-            i += 1;
-        }
-        let mut intervals: Vec<(u128, u128)> = vec![(1, last)];
-        while let Some((left, right)) = intervals.pop() {
-            let Some(right_out) = receive(amount_at(right)) else { continue };
-            let upper = gross_of(right_out, amount_at(left))?.checked_sub(gas_i).ok_or_else(ovf)?;
-            if upper < best.1 || (upper == best.1 && (best.1 == 0 || amount_at(left) >= best.0)) {
-                continue;
-            }
-            let mid = left + (right - left) / 2;
-            probe(mid, &mut receive, &mut best)?;
-            if mid < right {
-                intervals.push((mid + 1, right));
-            }
-            if left < mid {
-                intervals.push((left, mid - 1));
-            }
-        }
-        let (best_amount, best_net, best_gross) = best;
-        if best_amount > 0 && winner.as_ref().map_or(true, |w| best_net > w.net_profit_wei) {
-            let bid = if best_net > 0 {
-                bid_cap.min(mul_div_floor(best_net as u128, gas.bid_share_bps, W67_BPS).ok_or_else(ovf)?)
-            } else {
-                0
-            };
+        let best_net = best_gross.checked_sub(gas_i).ok_or_else(ovf)?;
+        if best_amount > 0 && best_net > 0 && winner.as_ref().map_or(true, |w| best_net > w.net_profit_wei) {
+            let bid = bid_cap.min(mul_div_floor(best_net as u128, gas.bid_share_bps, W67_BPS).ok_or_else(ovf)?);
             let expected_out = receive(best_amount).ok_or("internal: winning borrow lost its quote")?;
             winner = Some(Sized {
                 lender_index: src.index,
@@ -2161,7 +2199,7 @@ pub fn contract() -> String {
         ("W67_GOLDEN_DEN", W67_GOLDEN_DEN),
         ("W67_DEFAULT_GRID_POINTS", W67_DEFAULT_GRID_POINTS as u128),
         ("W67_DEFAULT_MAX_STEPS", W67_DEFAULT_MAX_STEPS as u128),
-        ("W67_DEFAULT_LOTS", W67_DEFAULT_LOTS),
+        ("W67_SCAN_WIDTH", W67_SCAN_WIDTH),
         ("W67_MIN_HOPS", W67_MIN_HOPS as u128),
         ("W67_MAX_HOPS", W67_MAX_HOPS as u128),
         ("W67_MAX_CYCLES", W67_MAX_CYCLES as u128),
@@ -2464,11 +2502,12 @@ mod tests {
     fn dai_usdc_wbtc_dai_mixed_decimal_cycle_matches_js_twin() {
         let out: Value = serde_json::from_str(&multihop_cycle_eval_and_size_json(&batch(vec![dai_usdc_wbtc_dai()]).to_string()).unwrap()).unwrap();
         let b = &out["best"];
+        // PR #759 search (one-raw-unit lattice): vs the old 4,096-lot grid's 32592.77 DAI it nets 11,236,956,400 wei more.
         let want = [
-            ("cycleIndex", "0"), ("lenderIndex", "1"), ("lenderKind", "BALANCER"), ("borrowAmount", "32592773437500000000000"),
-            ("expectedOut", "32672467339893393093664"), ("lotSize", "73242187500000000000"), ("flashFee", "0"),
-            ("grossProfitWei", "26564634131131031"), ("gasCostWei", "2250000000000000"), ("netProfitWei", "24314634131131031"),
-            ("priorityBidWei", "12157317065565515"), ("priorityFeePerGasWei", "27016260145"),
+            ("cycleIndex", "0"), ("lenderIndex", "1"), ("lenderKind", "BALANCER"), ("borrowAmount", "32619090267697483105592"),
+            ("expectedOut", "32698784203801745400500"), ("lotSize", "1"), ("flashFee", "0"),
+            ("grossProfitWei", "26564645368087431"), ("gasCostWei", "2250000000000000"), ("netProfitWei", "24314645368087431"),
+            ("priorityBidWei", "12157322684043715"), ("priorityFeePerGasWei", "27016272631"),
         ];
         for (k, w) in want {
             assert_eq!(get(b, k), w, "{k}");
@@ -2513,7 +2552,9 @@ mod tests {
         let cycles = vec![weak, dai_usdc_wbtc_dai(), rejected, too_big, lots, gas_ovf, dai_usdc_wbtc_dai()];
         let out: Value = serde_json::from_str(&multihop_cycle_eval_and_size_json(&batch(cycles).to_string()).unwrap()).unwrap();
         let st: Vec<&str> = out["cycles"].as_array().unwrap().iter().map(|c| get(c, "status")).collect();
-        assert_eq!(st, ["sized", "sized", "prefilter_reject", "refused", "refused", "no_profit", "sized"]);
+        // lotSize 1 is the default lattice now (no lot-count ceiling), so it sizes identically to cycle 1.
+        assert_eq!(st, ["sized", "sized", "prefilter_reject", "refused", "sized", "no_profit", "sized"]);
+        assert_eq!(out["cycles"][4]["sized"], out["cycles"][1]["sized"]);
         assert_eq!(get(&out["best"], "cycleIndex"), "1", "strictly best net; ties keep the earlier cycle");
         let n0: i128 = get(&out["cycles"][0]["sized"], "netProfitWei").parse().unwrap();
         let n1: i128 = get(&out["best"], "netProfitWei").parse().unwrap();
@@ -2727,10 +2768,98 @@ mod tests {
         assert!(multihop_cycle_eval_and_size_json(&batch(vec![bad]).to_string()).is_err());
     }
 
+    // ------------------------------------------------------------------ PR #759 capacity-independent sizer
+    const E6: u128 = 1_000_000;
+
+    fn cpmm_cycle(cap: u128) -> Value {
+        // the audit's CPMM pair (USDC -> ETH 40M/13k, ETH -> USDC 13k/41M, 5 bp each) on one Morpho source of `cap`
+        json!({
+            "hops": [v2(40_000_000 * E6, 13_000 * E18, 500), v2(13_000 * E18, 41_000_000 * E6, 500)],
+            "maxBorrow": "1000000000000000000000000000000", "weiNumerator": (1_000_000_000_000u128 / 3_000).to_string(),
+            "weiDenominator": "1", "lenders": [{"kind":"MORPHO","provider":"0x01","capacity":cap.to_string()}],
+        })
+    }
+
+    fn sized_of(cycles: Vec<Value>) -> Vec<Value> {
+        let b = json!({"cycles":cycles,"lenders":[{"kind":"AAVE","capacity":"1"}],"gasUnits":"400000","baseFeePerGasWei":"1000000000","prefilter":false});
+        let out: Value = serde_json::from_str(&multihop_cycle_eval_and_size_json(&b.to_string()).unwrap()).unwrap();
+        out["cycles"].as_array().unwrap().iter().map(|c| c["sized"].clone()).collect()
+    }
+
+    #[test]
+    fn sizer_finds_the_optimum_at_any_capacity() {
+        // the old 4,096-lot grid returned nothing at $2B (its first lot was $488k); the optimum sits near $238k
+        let caps = [1_000_000 * E6, 10_000_000 * E6, 100_000_000 * E6, 1_000_000_000 * E6, 2_000_000_000 * E6, 2_550_000_000 * E6];
+        let sized = sized_of(caps.iter().map(|&c| cpmm_cycle(c)).collect());
+        let hops: Vec<Venue> = cpmm_cycle(1)["hops"].as_array().unwrap().iter().map(|h| parse_venue(h, "h").unwrap()).collect();
+        let profit = |x: u128| chain_quote(&hops, x).unwrap() as i128 - x as i128;
+        for (s, cap) in sized.iter().zip(caps) {
+            let x: u128 = get(s, "borrowAmount").parse().unwrap();
+            assert!(x > 230_000 * E6 && x < 245_000 * E6 && x <= cap, "borrow {x}");
+            assert_eq!(get(s, "lotSize"), "1");
+            // a local optimum at one-raw-unit resolution, and at least as good as $1 and $1k either side
+            for d in [1, E6, 1_000 * E6] {
+                assert!(profit(x) >= profit(x - d) && profit(x) >= profit(x + d), "borrow {x} not optimal at +/-{d}");
+            }
+        }
+        // the found profit is the same to within 4 raw units for every capacity (capacity independence)
+        let p: Vec<i128> = sized.iter().map(|s| profit(get(s, "borrowAmount").parse().unwrap())).collect();
+        let (lo, hi) = (*p.iter().min().unwrap(), *p.iter().max().unwrap());
+        assert!(hi - lo <= 4, "profits {p:?}");
+    }
+
+    #[test]
+    fn sizer_caps_the_search_at_the_last_quotable_size() {
+        // V4 USDC -> USDT at tick 60 with two verified ticks and a limit at tick 52 (~$36k fillable), deep 1:1 exit
+        let tick = |t: i32| crate::stage_kernels::cl_sqrt_ratio_at_tick(t).unwrap(); // Uniswap TickMath, as tickToSqrtPriceX96
+        let v4 = json!({"kind":"v4","sqrtPriceX96":tick(60).to_string(),"liquidity":(89 * 1_000_000_000_000u128).to_string(),
+            "feePpm":"100","zeroForOne":true,"sqrtPriceLimitX96":(tick(52) + 1).to_string(),
+            "ticks":[{"sqrtPriceX96":tick(58).to_string(),"liquidityNet":"-10000000000000"},
+                     {"sqrtPriceX96":tick(55).to_string(),"liquidityNet":"-5000000000000"}]});
+        let exit = v2(5_000_000_000 * E6, 5_000_000_000 * E6, 100);
+        let hops = vec![parse_venue(&v4, "v4").unwrap(), parse_venue(&exit, "exit").unwrap()];
+        let (mut lo, mut hi) = (1u128, 2_000_000_000 * E6);
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if chain_quote(&hops, mid).is_none() { hi = mid } else { lo = mid }
+        }
+        assert!(lo < 60_000 * E6 && chain_quote(&hops, lo + 1).is_none());
+        let caps = [100_000_000 * E6, 1_000_000_000 * E6, 2_000_000_000 * E6];
+        let cyc = |cap: u128| json!({"hops":[v4.clone(), exit.clone()],"maxBorrow":"1000000000000000000000000000000",
+            "weiNumerator":"333333333","weiDenominator":"1","lenders":[{"kind":"MORPHO","capacity":cap.to_string()}]});
+        for s in sized_of(caps.iter().map(|&c| cyc(c)).collect()) {
+            let x: u128 = get(&s, "borrowAmount").parse().unwrap();
+            assert!(x <= lo && x + 16 >= lo, "borrow {x} vs frontier {lo}");
+        }
+    }
+
+    #[test]
+    fn sizer_explicit_lot_size_stays_on_its_lattice_beyond_4096_lots() {
+        let mut c = cpmm_cycle(2_000_000_000 * E6);
+        c["lotSize"] = json!((1_000 * E6).to_string()); // 2,000,000 lots: the old grid refused this
+        let s = &sized_of(vec![c])[0];
+        let x: u128 = get(s, "borrowAmount").parse().unwrap();
+        assert_eq!(x % (1_000 * E6), 0);
+        assert_eq!(get(s, "lotSize"), (1_000 * E6).to_string());
+        assert!(x > 230_000 * E6 && x < 245_000 * E6);
+    }
+
+    #[test]
+    fn scaled_lt_is_exact_across_signs_and_i128_extremes() {
+        assert!(scaled_lt(94, 20, 100, 19)); // 1880 < 1900
+        assert!(!scaled_lt(95, 20, 100, 19)); // 1900 == 1900
+        assert!(scaled_lt(-1, 20, 0, 19));
+        assert!(!scaled_lt(0, 20, -1, 19));
+        assert!(scaled_lt(-100, 20, -100, 19)); // -2000 < -1900
+        assert!(!scaled_lt(i128::MAX, 20, i128::MAX, 19));
+        assert!(scaled_lt(i128::MIN, 20, i128::MIN, 19));
+        assert!(scaled_lt(i128::MAX - 1, 19, i128::MAX, 19));
+    }
+
     #[test]
     fn contract_text_is_stable() {
         let c = contract();
-        assert!(c.starts_with("w67max_kernels/1;W67_A_PRECISION=100;W67_FEE_DENOMINATOR=10000000000;"));
+        assert!(c.starts_with("w67max_kernels/2;W67_A_PRECISION=100;W67_FEE_DENOMINATOR=10000000000;"));
         assert!(c.ends_with(";W67_MAX_BORROW_BITS=120;W67_JSON_ABI=1"));
     }
 }

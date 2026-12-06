@@ -185,7 +185,7 @@ const W67MAX_CONSTS = [
   ["W67_GOLDEN_DEN", 1_000_000_000_000n],
   ["W67_DEFAULT_GRID_POINTS", 12n],
   ["W67_DEFAULT_MAX_STEPS", 28n],
-  ["W67_DEFAULT_LOTS", 4_096n],
+  ["W67_SCAN_WIDTH", 8n],
   ["W67_MIN_HOPS", 2n],
   ["W67_MAX_HOPS", 4n],
   ["W67_MAX_CYCLES", 256n],
@@ -195,7 +195,7 @@ const W67MAX_CONSTS = [
 ];
 
 export const EXPECTED_W67MAX_CONTRACTS = Object.freeze({
-  w67max_kernels: buildContract("w67max_kernels/1", W67MAX_CONSTS),
+  w67max_kernels: buildContract("w67max_kernels/2", W67MAX_CONSTS),
 });
 
 /** All 17 kernels: the 16 core kernels, then the Stage 1 group. */

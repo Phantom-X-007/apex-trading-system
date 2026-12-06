@@ -24,6 +24,7 @@ import {
   makeUniV4MultiTickQuote,
   quoteSplitExit,
   sizeFlashloan,
+  tickToSqrtPriceX96,
 } from "../../univ4_fluid_bot/flashloan_optimal_sizer.mjs";
 
 const U128_MAX = (1n << 128n) - 1n;
@@ -597,6 +598,83 @@ export function runReviewRegressions(bridge, fail) {
   return out;
 }
 
+// ------------------------------------------------------------------------------------------------ PR #759 sizer cases
+const E6 = 10n ** 6n;
+const usd = (n) => n * E6; // USDC, 6 decimals: the borrowed and repaid token
+/** UniV4 USDC -> USDT at tick 60 (USDT ~0.6% cheap), the #759 fixture's first leg; `limited` adds 2 ticks + a limit at 52. */
+function sizerV4Hop(limited) {
+  const hop = { kind: "v4", sqrtPriceX96: tickToSqrtPriceX96(60n), liquidity: 89n * 10n ** 12n, feePpm: 100n, zeroForOne: true };
+  if (!limited) return hop;
+  return {
+    ...hop,
+    ticks: [
+      { sqrtPriceX96: tickToSqrtPriceX96(58n), liquidityNet: -10n * 10n ** 12n },
+      { sqrtPriceX96: tickToSqrtPriceX96(55n), liquidityNet: -5n * 10n ** 12n },
+    ],
+    sqrtPriceLimitX96: tickToSqrtPriceX96(52n) + 1n,
+  };
+}
+/** Deep 1:1 USDT -> USDC exit (stands in for the #759 Fluid T1 leg, which has no native venue twin). */
+const sizerExitHop = () => ({ kind: "v2", reserveIn: usd(5_000_000_000n), reserveOut: usd(5_000_000_000n), feePpm: 100n });
+/** The audit's CPMM pair: USDC -> ETH 40M/13k, ETH -> USDC 13k/41M, both 5 bp. */
+const sizerCpmmHops = () => [
+  { kind: "v2", reserveIn: 40_000_000n * E6, reserveOut: 13_000n * E18, feePpm: 500n },
+  { kind: "v2", reserveIn: 13_000n * E18, reserveOut: 41_000_000n * E6, feePpm: 500n },
+];
+const SIZER_CAPS = [usd(1_000_000n), usd(10_000_000n), usd(100_000_000n), usd(1_000_000_000n), usd(2_000_000_000n), usd(2_550_000_000n)];
+
+/**
+ * The PR #759 search (geometric brackets, golden-section to <= 8 lots, quote-failure capping) at capacities
+ * $1M..$2.55B, native vs JS twin, plus the expected outcomes: every cycle sizes, never above its capacity, and the
+ * tick-limited route stays at or below its last quotable size.
+ */
+export function runSizerExactOptimumCases(bridge, fail) {
+  const out = { cases: 0, cycles: 0, mismatches: 0 };
+  const morpho = (capacity) => [{ kind: "MORPHO", provider: "0x01", capacity }];
+  const base = { maxBorrow: 10n ** 30n, weiNumerator: 10n ** 12n / 3000n, weiDenominator: 1n };
+  const cycles = [];
+  for (const cap of SIZER_CAPS) {
+    cycles.push({ ...base, hops: [sizerV4Hop(false), sizerExitHop()], lenders: morpho(cap) });
+    cycles.push({ ...base, hops: [sizerV4Hop(true), sizerExitHop()], lenders: morpho(cap) });
+    cycles.push({ ...base, hops: sizerCpmmHops(), lenders: morpho(cap) });
+  }
+  // a capacity below the optimum, an explicit $1,000 lot at $2B, and Aave 5 bp vs capped 0 bp sources
+  cycles.push({ ...base, hops: [sizerV4Hop(false), sizerExitHop()], lenders: morpho(usd(100_000n)) });
+  cycles.push({ ...base, hops: [sizerV4Hop(false), sizerExitHop()], lotSize: usd(1_000n), lenders: morpho(usd(2_000_000_000n)) });
+  cycles.push({ ...base, hops: [sizerV4Hop(false), sizerExitHop()], lenders: [
+    { kind: "AAVE", provider: "0x03", capacity: usd(2_000_000_000n) },
+    { kind: "BALANCER", provider: "0x02", capacity: usd(120_000n) },
+    { kind: "UNIV4", provider: "0x04", capacity: usd(50_000n) },
+  ] });
+  const input = { cycles, lenders: morpho(usd(1_000_000n)), gasUnits: 400_000n, baseFeePerGasWei: 10n ** 9n, prefilter: false };
+  const r = both(bridge.multihop_cycle_eval_and_size, jsCycleBatch, input);
+  out.cases += 1;
+  out.cycles += cycles.length;
+  if (r.n.ok !== r.j.ok || (r.n.ok && JSON.stringify(r.n.value) !== JSON.stringify(r.j.value))) {
+    out.mismatches += 1;
+    fail("sizer #759 cases", input, r);
+  }
+  assert.ok(r.n.ok, "sizer #759 batch must evaluate");
+  // frontier of the tick-limited route: the largest quotable borrow
+  const v4 = makeJsVenue(sizerV4Hop(true));
+  let lo = 1n;
+  let hi = usd(2_000_000_000n);
+  while (lo + 1n < hi) {
+    const mid = (lo + hi) / 2n;
+    if (v4(mid) === null) hi = mid; else lo = mid;
+  }
+  r.n.value.cycles.forEach((row, k) => {
+    assert.equal(row.status, "sized", `sizer #759 cycle ${k} must size`);
+    const borrow = BigInt(row.sized.borrowAmount);
+    const caps = cycles[k].lenders.map((l) => l.capacity);
+    assert.ok(caps.some((c) => borrow <= c), `sizer #759 cycle ${k} borrow above capacity`);
+    if (k < SIZER_CAPS.length * 3 && k % 3 === 1) {
+      assert.ok(borrow <= lo && borrow >= lo - 16n, `sizer #759 limited cycle ${k}: ${borrow} vs frontier ${lo}`);
+    }
+  });
+  return out;
+}
+
 // ------------------------------------------------------------------------------------------------ the sweep
 export function runW67MaxParity(bridge, { curveCases = 1_500, splitCases = 300, batches = 4, batchSize = 120, seed = 0x5eed_6805 } = {}) {
   assert.equal(bridge.w67maxLoaded, true, `Expected the w67max kernel group to load (${bridge.w67maxLoadReason})`);
@@ -679,6 +757,8 @@ export function runW67MaxParity(bridge, { curveCases = 1_500, splitCases = 300, 
 
   // 4. PR #724 review regressions: every item checked native vs JS twin, plus the expected native outcome.
   report.regressions = runReviewRegressions(bridge, fail);
+  // 4b. PR #759 capacity-independent sizer: capacities $1M..$2.55B, quote failure past the verified ticks.
+  report.sizerExactOptimum = runSizerExactOptimumCases(bridge, fail);
 
   // 5. latency (hrtime.bigint) on representative inputs
   const lat = {};
@@ -694,7 +774,8 @@ export function runW67MaxParity(bridge, { curveCases = 1_500, splitCases = 300, 
   const jsBatchUs = latency(() => jsCycleBatch(batch), { warmup: 1, samples: 5 });
   report.latency = lat;
   report.jsTwinLatency = { multihop_cycle_eval_and_size_100cycles: jsBatchUs };
-  report.mismatches = report.curve.mismatches + report.split.mismatches + report.cycles.mismatches + report.regressions.mismatches;
+  report.mismatches = report.curve.mismatches + report.split.mismatches + report.cycles.mismatches + report.regressions.mismatches
+    + report.sizerExactOptimum.mismatches;
   return report;
 }
 
