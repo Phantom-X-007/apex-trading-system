@@ -33,3 +33,12 @@ include = ["apex*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+# Bug-only lint (W68 BP PR 6): pyflakes (F: undefined/unused names, redefinitions), E9 (syntax/IO errors that stop the
+# file from running) and B006 (mutable default arguments). No style rules, so no formatting churn across the repo.
+[tool.ruff]
+target-version = "py311"
+exclude = ["data", "state", "logs", "docs", "Claude outputs", "rust", ".venv", ".git"]
+
+[tool.ruff.lint]
+select = ["F", "E9", "B006"]
