@@ -796,7 +796,7 @@ export function createOverdrivePlanning({ env = process.env, scheduler = null, s
     armed: false,
     scheduler: queue,
     // the oracle-push plan's own `armed` stays false while LIVE_ORDER_CAPABLE is false; the env flag passed is neutral
-    planOraclePush: (options) => buildOraclePushPlan({ ...options, env: { ...env, APEX_V3_ORACLE_PUSH_ARMED: "0" } }),
+    planOraclePush: (options) => buildOraclePushPlan({ ...options, env: { ...env, ...options?.env, APEX_V3_ORACLE_PUSH_ARMED: "0" } }),
     routeSplit: (request) => splitSwap(request),
     planOracleTick: (update, options) => planOracleTick(queue, update, options),
     precomputeCascade,

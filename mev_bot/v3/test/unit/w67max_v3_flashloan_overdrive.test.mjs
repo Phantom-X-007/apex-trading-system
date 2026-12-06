@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import test, { describe } from "node:test";
 import { Interface, keccak256 } from "ethers";
-import { liquidationIncentiveFactor, toAssetsUp, wMulDown, wTaylorCompounded } from "../../../morpho_scanner.mjs";
+import { liquidationByShares, liquidationIncentiveFactor, toAssetsUp, wMulDown, wTaylorCompounded } from "../../../morpho_scanner.mjs";
 import {
   CLOSE_FACTOR_HF_THRESHOLD, MIN_BASE_MAX_CLOSE, MIN_LEFTOVER_BASE, aaveDustAllowed, aaveMaxLiquidatableDebt, flashFee, optimizeFlashloan,
-  repayBuffer,
+  repayBuffer, repriceBaseMarket,
 } from "../../v3_flashloan_optimizer.mjs";
 import { LIVE_ORDER_CAPABLE as PUSH_CAPABLE, buildOraclePushPlan, flashPrincipal } from "../../v3_oracle_push_liquidator.mjs";
 import { LIVE_ORDER_CAPABLE as SPLIT_CAPABLE, legAmounts, quotePool, quoteV3, splitSwap } from "../../v3_split_swap_router.mjs";
 import {
   LIVE_ORDER_CAPABLE as CASCADE_CAPABLE, HOT_HF_WAD, WARM_HF_WAD, byDensity, classifyTier, createCascadeScheduler, healthFactorWad,
-  packCascade, planOracleTick,
+  crossingMarket, packCascade, planOracleTick, precomputeCascade,
 } from "../../v3_cascade_scheduler.mjs";
 import { swapExactIn, Q96 } from "../../v3_local_sizer.mjs";
 import { V3_OVERDRIVE_LIVE_ORDER_CAPABLE, createOverdrivePlanning } from "../../v3_fast_keeper.mjs";
@@ -530,3 +530,275 @@ function pushFixture({ snapshot }) {
 test("Morpho LIF used by the fixture matches the protocol (sanity)", () => {
   assert.equal(liquidationIncentiveFactor(86n * WAD / 100n) > WAD, true);
 });
+
+// ============================================================================================= review round 1 (PR #704)
+describe("PR #704 review: P1 profit / revert fixes", () => {
+  test("P1-1: a 50% close whose capped repayment seizes exactly all collateral is a dust-valid full-collateral candidate", () => {
+    // debt 4,000, close 2,000, gross(2,000) = 2,100 = collateral: leaving $1,000 of collateral would cap the partial at 1,047.
+    const market = aaveMarket({ debt: 4_000n, collateral: 2_100n, hfWad: 97n * WAD / 100n });
+    assert.deepEqual(aaveMaxLiquidatableDebt(market), { maxDebt: 2_000n, full: false });
+    const quote = optimizeFlashloan({ market, amm: deep, providers: zeroFee, baseGasCost: 1n });
+    assert.equal(quote.optimalDebtToCover, 2_000n);
+    assert.equal(quote.seizedAssets, 2_100n);
+    assert.ok(aaveExecute(market, quote.debtToRequest ?? quote.optimalDebtToCover), "passes MustNotLeaveDustBehind");
+    assert.equal(quote.netProfit, bruteAave(market).best);
+  });
+
+  test("P1-2: the oracle-push plan sizes V3.2 close-factor and dust limits at the PUSHED base prices", async () => {
+    const collateral = { feed: "COLL", amount: 2_050n, unit: 1n, liquidationThresholdWad: 95n * WAD / 100n };
+    const debt = { feed: "DEBT", amount: 2_020n, unit: 1n };
+    const market = { debt: 2_020n, dustDebt: 0n, liquidationBonusBps: 10_500n, protocolFeeBps: 0n,
+      debtPriceBase: usd(1n), debtUnit: 1n, collateralPriceBase: usd(2n), collateralUnit: 1n };   // pre-push: COLL = $2
+    const snapshot = {
+      ...morphoSnapshot(), protocol: "hyperlend", market, collateralPositions: [collateral], debtPositions: [debt],
+      collateralReserve: collateral, debtReserve: debt, currentPricesWad: { COLL: 2n * WAD, DEBT: WAD },
+      amm: deep, providers: zeroFee,
+    };
+    const plan = await buildOraclePushPlan(pushFixture({ snapshot }).config);          // the push sets COLL = $1
+    const pushed = aaveMarket({ debt: 2_020n, collateral: 2_050n, hfWad: 964n * WAD / 1_000n });
+    assert.equal(plan.optimalDebtToCover, 1_000n);
+    assert.ok(aaveExecute(pushed, plan.optimalDebtToCover), "dust-safe at the pushed price");
+    // Sized at the stale $2 collateral base price, the same position picks 1,010 and reverts MustNotLeaveDustBehind.
+    const stale = optimizeFlashloan({ market: { ...pushed, collateralPriceBase: usd(2n) }, amm: deep, providers: zeroFee, baseGasCost: 1n });
+    assert.equal(stale.optimalDebtToCover, 1_010n);
+    assert.equal(aaveExecute(pushed, stale.optimalDebtToCover), null);
+    assert.deepEqual(repriceBaseMarket({ debtPriceBase: 10n, collateralPriceBase: 20n, totalDebtBase: 30n },
+      { collateral: [1n, 2n], debt: [3n, 1n], totalDebt: [2n, 1n] }), { debtPriceBase: 30n, collateralPriceBase: 10n, totalDebtBase: 60n });
+    assert.deepEqual(repriceBaseMarket({ debt: 1n }, { collateral: [1n, 2n] }), { debt: 1n }, "pre-V3.2 markets unchanged");
+  });
+
+  test("P1-3: exact-accrual Morpho repays up to the exact liquidity boundary (lower-bound trimming)", () => {
+    const base = morphoMarket();
+    const market = { ...base, collateral: 1_300_000_000_000n, oraclePrice: 10n ** 36n, hfWad: 93n * WAD / 100n };
+    const cfg = { borrowRatePerSecWad: 20n * RATE_10_APR, elapsedSec: 2n };              // 200% APR: a visible buffer
+    const next = accrued(market, cfg.borrowRatePerSecWad, cfg.elapsedSec);
+    const sharesOf = (x) => x * (base.totalBorrowShares + SHARE) / (base.totalBorrowAssets + 1n);
+    const principal = (x) => {
+      const delta = toAssetsUp(sharesOf(x), next.totalBorrowAssets, next.totalBorrowShares) - x;
+      return x + (delta > 2n ? delta : 2n);
+    };
+    for (const liquidity of [600_000_000_000n, 600_000_000_007n, 777_777_777_777n]) {
+      let lo = 1n;
+      let hi = liquidity;
+      while (lo < hi) {
+        const mid = (lo + hi + 1n) / 2n;
+        if (principal(mid) <= liquidity) lo = mid;
+        else hi = mid - 1n;
+      }
+      // The AMM pays 2x the oracle price: every repaid unit adds > 1 unit of profit, so no plateau hides the boundary.
+      const amm = { reserveIn: 10n ** 15n, reserveOut: 2n * 10n ** 15n, feeBps: 30n };
+      const quote = optimizeFlashloan({ market, amm, providers: [{ kind: "morpho", provider: lender, liquidity }], baseGasCost: 1n, repayBuffer: cfg, workLimit: 100_000 });
+      // Profit rises ~0.04 per repaid unit here, so integer profit plateaus: compare the exact best net profit over the
+      // feasible window below the boundary (the old +2 upper-bound trim cut this window off).
+      const lif = liquidationIncentiveFactor(market.lltv);
+      let best = 0n;
+      for (let x = lo - 3_000n; x <= lo; x++) {
+        const q = liquidationByShares(sharesOf(x), market, market.oraclePrice, lif);
+        if (q.repaidAssets !== x) continue;
+        const inWithFee = q.seizedAssets * (BPS - amm.feeBps);
+        const net = amm.reserveOut * inWithFee / (amm.reserveIn * BPS + inWithFee) - x - 1n;
+        if (net > best) best = net;
+      }
+      assert.equal(quote.netProfit, best, `liquidity ${liquidity}`);
+      assert.equal(quote.optimalDebtToCover, lo, "repays right up to the liquidity boundary");
+      assert.equal(quote.flashAmount, principal(quote.optimalDebtToCover));
+      assert.ok(quote.flashAmount <= liquidity);
+    }
+  });
+
+  test("P1-4: Euler EVK (push-repaid principal only) and Morpho must be fee-free; Euler at 0 bps is eligible", () => {
+    const market = aaveMarket({ debt: 5_000n, collateral: 6_000n, hfWad: 936n * WAD / 1_000n });
+    const run = (providers) => optimizeFlashloan({ market, amm: deep, providers, baseGasCost: 1n });
+    assert.equal(run([{ kind: "euler", provider: lender, liquidity: 10n ** 9n, feeBps: 5n }]), null);
+    assert.equal(run([{ kind: "morpho", provider: lender, liquidity: 10n ** 9n, feeBps: 1n }]), null);
+    assert.equal(run([{ kind: "felix", provider: lender, liquidity: 10n ** 9n, feeBps: 1n }]), null);
+    const euler = run([{ kind: "euler", provider: lender, liquidity: 10n ** 9n }]);
+    assert.equal(euler.flashKind, 3);
+    assert.equal(euler.flashFee, 0n);
+  });
+
+  /** Brute force over every repayment and lender: (net desc, fee wei asc, provider order asc). Aave model, no protocol fee. */
+  function bruteTie({ market, amm, providers, baseGasCost }) {
+    let best = null;
+    const num = market.collateralPerDebtNumerator;
+    const den = market.collateralPerDebtDenominator;
+    const close = (market.debt * 5_000n + 5_000n) / 10_000n;
+    for (let x = 1n; x <= close; x++) {
+      const seized = (x * num / den * market.liquidationBonusBps + 5_000n) / 10_000n;
+      if (seized > market.collateral) break;
+      const inWithFee = seized * (BPS - amm.feeBps);
+      const out = amm.reserveOut * inWithFee / (amm.reserveIn * BPS + inWithFee);
+      providers.forEach((p, order) => {
+        const fee = flashFee(x, { flashKind: p.kind === "balancer" ? 1 : 2, feeBps: p.feeBps });
+        const net = out - x - fee - baseGasCost;
+        if (net > 0n && (!best || net > best.net || (net === best.net && (fee < best.fee || (fee === best.fee && order < best.order))))) {
+          best = { net, fee, order };
+        }
+      });
+    }
+    return best;
+  }
+
+  test("P1-5: pinned markets where pruning exact ties dropped the lower-fee lender (found against the pre-fix search)", () => {
+    const lenders = (feeBps) => [
+      { kind: "balancer", provider: lender, liquidity: 10n ** 12n, feeBps }, { kind: "hyperlend", provider: liquidator, liquidity: 10n ** 12n, feeBps },
+    ];
+    const hl = (debt, collateral, num, den, bonus) => ({ protocol: "hyperlend", debt, collateral, hfWad: 96n * WAD / 100n, dustDebt: 0n,
+      collateralPerDebtNumerator: num, collateralPerDebtDenominator: den, liquidationBonusBps: bonus, protocolFeeBps: 0n });
+    const cases = [
+      [{ market: hl(4_420n, 5_237n, 1n, 3n, 10_350n), amm: { reserveIn: 452_920n, reserveOut: 1_321_723n, feeBps: 22n }, providers: lenders(27n), baseGasCost: 1n }, [1n, 0n]],
+      [{ market: hl(1_273n, 1_316n, 2n, 2n, 11_000n), amm: { reserveIn: 802_956n, reserveOut: 741_895n, feeBps: 44n }, providers: lenders(9n), baseGasCost: 0n }, [6n, 0n]],
+      [{ market: hl(3_700n, 4_340n, 3n, 3n, 10_350n), amm: { reserveIn: 845_521n, reserveOut: 829_286n, feeBps: 17n }, providers: lenders(27n), baseGasCost: 2n }, [13n, 4n]],
+    ];
+    for (const [args, [net, fee]] of cases) {
+      const quote = optimizeFlashloan({ ...args, workLimit: 100_000 });
+      const brute = bruteTie(args);
+      assert.deepEqual([quote.netProfit, quote.flashFee], [brute.net, brute.fee]);
+      assert.deepEqual([quote.netProfit, quote.flashFee, quote.flashloanSource], [net, fee, "hyperlend"]);
+    }
+  });
+
+  test("P1-5: equal-bps lenders: the lower-fee-wei tie is never pruned (220 brute-forced markets)", () => {
+    const rand = rng(1_704);
+    for (let c = 0; c < 220; c++) {
+      const feeBps = 1n + rand(20n);
+      const providers = [
+        { kind: "balancer", provider: lender, liquidity: 10n ** 9n, feeBps },
+        { kind: "hyperlend", provider: liquidator, liquidity: 10n ** 9n, feeBps },
+      ];
+      const debt = 200n + rand(800n);
+      const market = { protocol: "hyperlend", debt, collateral: debt * (1_000n + rand(200n)) / 1_000n, hfWad: 96n * WAD / 100n, dustDebt: 0n,
+        collateralPerDebtNumerator: 1n, collateralPerDebtDenominator: 1n, liquidationBonusBps: 10_000n + 100n * (1n + rand(10n)), protocolFeeBps: 0n };
+      const amm = { reserveIn: 1_000n + rand(100_000n), reserveOut: 1_000n + rand(150_000n), feeBps: rand(50n) };
+      const quote = optimizeFlashloan({ market, amm, providers, baseGasCost: 0n, workLimit: 100_000 });
+      let best = null;
+      const close = (debt * 5_000n + 5_000n) / 10_000n;
+      for (let x = 1n; x <= close; x++) {
+        const seized = (x * market.liquidationBonusBps + 5_000n) / 10_000n;
+        if (seized > market.collateral) break;
+        const inWithFee = seized * (BPS - amm.feeBps);
+        const out = amm.reserveOut * inWithFee / (amm.reserveIn * BPS + inWithFee);
+        providers.forEach((p, order) => {
+          const fee = flashFee(x, { flashKind: order === 0 ? 1 : 2, feeBps });
+          const net = out - x - fee;
+          if (net > 0n && (!best || net > best.net || (net === best.net && (fee < best.fee || (fee === best.fee && order < best.order))))) {
+            best = { net, fee, order };
+          }
+        });
+      }
+      if (!best) {
+        assert.equal(quote, null, `case ${c}`);
+        continue;
+      }
+      assert.equal(quote.netProfit, best.net, `case ${c}`);
+      assert.equal(quote.flashFee, best.fee, `case ${c}`);
+      assert.equal(quote.flashloanSource, best.order === 0 ? "balancer" : "hyperlend", `case ${c}`);
+    }
+  });
+});
+
+describe("PR #704 review: P2 edge cases and nit", () => {
+  test("P2-1: aaveDustAllowed validates inputs and rejects over-repayment before the equality short-circuit", () => {
+    const base = { debt: 100n, collateral: 100n, debtPriceBase: usd(1n), debtUnit: 1n, collateralPriceBase: usd(1n), collateralUnit: 1n };
+    assert.equal(aaveDustAllowed({ ...base, debtToCover: 101n, seized: 100n }), false, "seized === collateral cannot excuse debtToCover > debt");
+    assert.equal(aaveDustAllowed({ ...base, debtToCover: 100n, seized: 101n }), false);
+    assert.equal(aaveDustAllowed({ ...base, debtToCover: 100n, seized: 50n }), true);
+    assert.equal(aaveDustAllowed({ ...base, debtUnit: 0n, debtToCover: 100n, seized: 50n }), false);
+    assert.equal(aaveDustAllowed({ ...base, collateralUnit: 0n, debtToCover: 100n, seized: 50n }), false);
+    assert.equal(aaveDustAllowed({ ...base, debtToCover: -1n, seized: 50n }), false);
+    assert.equal(aaveDustAllowed({ ...base, debtPriceBase: undefined, debtToCover: 100n, seized: 50n }), false);
+  });
+
+  test("P2-2: dust bridges and bad bridge ids fail closed; near-capacity V3 splits succeed; workLimit is a hard cap", () => {
+    const dust = splitSwap({ amountIn: 1n, pools: [], bridges: [{ id: "b", hops: [[v2("x", 10n ** 6n, 1n)], [v2("y", 10n, 10n)]] }] });
+    assert.equal(dust, null, "no amountOut 0n route with an empty second hop");
+    const pool = v2("p", 10n ** 6n, 10n ** 6n);
+    const hops = [[v2("h1", 10n ** 6n, 10n ** 6n)], [v2("h2", 10n ** 6n, 10n ** 6n)]];
+    assert.equal(splitSwap({ amountIn: 100n, pools: [pool], bridges: [{ id: "", hops }] }), null);
+    assert.equal(splitSwap({ amountIn: 100n, pools: [pool], bridges: [{ id: "p", hops }] }), null, "bridge id = pool id");
+    assert.equal(splitSwap({ amountIn: 100n, pools: [pool], bridges: [{ id: "b", hops }, { id: "b", hops: [[v2("h3", 9n, 9n)], [v2("h4", 9n, 9n)]] }] }), null);
+    // Two V3 pools whose last tick each absorbs exactly C: the split of 2C needs chunks down to a few raw units.
+    const a = v3pool("a", 10n ** 9n, 3_000, [99n]);
+    const b = v3pool("b", 10n ** 9n, 3_000, [98n]);
+    const capacity = (p) => {
+      let lo = 1n;
+      let hi = 10n ** 12n;
+      while (lo < hi) {
+        const mid = (lo + hi + 1n) / 2n;
+        if (quoteV3(p, mid) !== null) lo = mid;
+        else hi = mid - 1n;
+      }
+      return lo;
+    };
+    const total = capacity(a) + capacity(b);
+    assert.equal(quoteV3(a, total), null);
+    assert.equal(quoteV3(b, total), null);
+    const route = splitSwap({ amountIn: total, pools: [a, b] });
+    assert.ok(route, "feasible near-capacity split");
+    assert.equal(sum(route.legs.map((l) => l.amountIn)), total);
+    assert.ok(route.legs.every((l) => quoteV3(l.poolId === "a" ? a : b, l.amountIn) === l.amountOut));
+    const R = 10n ** 24n;
+    const capped = splitSwap({ amountIn: R / 2n, pools: [v2("u", R, R), v2("v", R, R)], workLimit: 3 });
+    assert.equal(capped.exhausted, true);
+    assert.equal(capped.legs.length, 1, "budget out mid-greedy: the all-in single venue stands");
+  });
+
+  test("P2-3: a healthy borrower that crosses on a tick is sized at the tick's HF and prices and packed", () => {
+    const R = 10n ** 9n;
+    const s = createCascadeScheduler({ prices });
+    // On chain (stale snapshot) HF 1.01: the opportunity's market still says healthy.
+    const opportunity = {
+      market: { protocol: "hyperlend", debt: 3_200_000n, collateral: 101_000n, hfWad: 101n * WAD / 100n, dustDebt: 0n,
+        collateralPerDebtNumerator: 1n, collateralPerDebtDenominator: 40n, liquidationBonusBps: 10_500n, protocolFeeBps: 0n,
+        debtPriceBase: usd(1n), debtUnit: 1n, collateralPriceBase: usd(40n), collateralUnit: 1n },
+      amm: { reserveIn: R, reserveOut: 40n * R, feeBps: 30n }, providers: zeroFee, baseGasCost: 0n, gasUnits: 500_000n,
+      profitUnit: 1n, profitUnitWei: 10n ** 9n, routing: { pools: [v2("main", R, 40n * R), v2("alt", R, 40n * R)] },
+    };
+    s.upsert(borrower("flip", 101_000n, 3_200_000n, { opportunity }));
+    assert.equal(sizeWithSplitRouterStale(opportunity), null, "unsized at the stale HF");
+    const out = planOracleTick(s, { feedId: "HYPE", newPrice: 38n * WAD, publishTime: 1_001 }, {
+      nowSec: 1_002, pack: { maxBatchCount: 2, maxBatchGas: 1_000_000n, blockGasLimit: 30_000_000n },
+    });
+    assert.deepEqual(out.crossings.map((c) => c.id), ["flip"]);
+    assert.equal(out.ranked.length, 1);
+    assert.deepEqual(out.batch.positions, ["flip"]);
+    const m = crossingMarket(s.get("flip").borrower, opportunity.market,
+      { hfWad: out.crossings[0].hfWadAfter, feedId: "HYPE", priceWad: 38n * WAD, previousPriceWad: 40n * WAD });
+    assert.equal(m.hfWad, out.crossings[0].hfWadAfter);
+    assert.equal(m.collateralPriceBase, usd(38n));
+    assert.deepEqual([m.collateralPerDebtNumerator, m.collateralPerDebtDenominator], [40n * WAD, 40n * 38n * WAD]);
+    assert.equal(crossingMarket(s.get("flip").borrower, opportunity.market, { hfWad: WAD / 2n, feedId: "HYPE", priceWad: WAD }), null,
+      "no previous price: fail closed");
+    // precomputeCascade passes the crossing context to custom sizers too.
+    const seen = [];
+    precomputeCascade({ crossings: out.crossings, borrowers: [s.get("flip").borrower], size: (_b, ctx) => (seen.push(ctx), null) });
+    assert.equal(seen[0].hfWad, out.crossings[0].hfWadAfter);
+  });
+
+  test("P2-3: scheduler and packer input guards", () => {
+    const s = createCascadeScheduler({ prices });
+    s.upsert(borrower("b", 101n, 3_200n));
+    for (const update of [null, undefined, 7, { feedId: "", newPrice: WAD, publishTime: 1_001 }, { feedId: "HYPE", newPrice: WAD, publishTime: -1 }]) {
+      assert.equal(s.onOracleUpdate(update, { nowSec: 1_002 }).reason, "INVALID");
+    }
+    assert.equal(s.onOracleUpdate({ feedId: "HYPE", newPrice: WAD, publishTime: 1_001 }, { nowSec: -1 }).reason, "INVALID");
+    assert.throws(() => s.checked(borrower("b", 101n, 3_200n), -1), RangeError);
+    assert.throws(() => s.checked(borrower("b", 101n, 3_200n), 1.5), RangeError);
+    const cands = [{ id: "", netProfitWei: 900n, gasUnits: 10n }, { id: 7, netProfitWei: 900n, gasUnits: 10n }, { id: "ok", netProfitWei: 5n, gasUnits: 10n }];
+    assert.deepEqual(packCascade(cands, { maxBatchGas: 100n, blockGasLimit: 100n }).positions, ["ok"]);
+    for (const nodeLimit of [0, -1, 1.5, Infinity]) assert.equal(packCascade(cands, { maxBatchGas: 100n, blockGasLimit: 100n, nodeLimit }), null);
+  });
+
+  test("nit: planOraclePush merges the caller's env (gas caps) while forcing the plan disarmed", async () => {
+    const hooks = createOverdrivePlanning({ env: { APEX_V3_OVERDRIVE_PLANNING: "1" } });
+    const config = pushFixture({ snapshot: morphoSnapshot() }).config;
+    const loose = await hooks.planOraclePush(config);
+    const capped = await hooks.planOraclePush({ ...config, env: { APEX_MAX_PRIORITY_SPEND_USD: "0.000003", APEX_V3_ORACLE_PUSH_ARMED: "1" } });
+    assert.ok(capped.priorityBidWei < loose.priorityBidWei, "the caller's priority cap applies");
+    assert.equal(capped.armed, false);
+  });
+});
+
+function sizeWithSplitRouterStale(opportunity) {
+  return optimizeFlashloan(opportunity);
+}

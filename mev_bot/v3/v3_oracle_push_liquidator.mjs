@@ -3,7 +3,7 @@ import { Interface, isAddress, isHexString, keccak256, MaxUint256, toQuantity, Z
 import { MULTICALL3, ORACLE_PRICE_SCALE, WAD, positionHealth } from "../morpho_scanner.mjs";
 import { checkCoreOracle, FELIX_IFACE } from "../felix_cdp_keeper.mjs";
 import { revertDataOf } from "../hyperevm_common.mjs";
-import { ceilDiv, optimizeFlashloan, positive, priorityBid } from "./v3_flashloan_optimizer.mjs";
+import { ceilDiv, optimizeFlashloan, positive, priorityBid, repriceBaseMarket } from "./v3_flashloan_optimizer.mjs";
 
 export const LIVE_ORDER_CAPABLE = false;
 export const DEFAULT_ORACLE_PUSH_ARMED = "0";
@@ -56,8 +56,15 @@ function pendingMarket(snapshot, prices) {
     if (typeof threshold !== "bigint" || threshold < 0n || threshold > WAD) throw new RangeError("invalid liquidation threshold");
     return sum + reserveValue(reserve, prices) * threshold;
   }, 0n);
+  // V3.2 close-factor and dust limits are evaluated at the PUSHED prices: Aave reads its oracle after the update step.
+  const before = new Map(Object.entries(snapshot.currentPricesWad));
+  const debtValueBefore = snapshot.debtPositions.reduce((sum, reserve) => sum + reserveValue(reserve, before), 0n);
+  const repriced = repriceBaseMarket(market, {
+    collateral: [collateralPrice, before.get(collateralReserve.feed)], debt: [debtPrice, before.get(debtReserve.feed)],
+    totalDebt: [debtValue, debtValueBefore],
+  });
   return {
-    ...market, protocol, hfWad: adjusted / debtValue, debt: debtReserve.amount, collateral: collateralReserve.amount,
+    ...repriced, protocol, hfWad: adjusted / debtValue, debt: debtReserve.amount, collateral: collateralReserve.amount,
     collateralPerDebtNumerator: num, collateralPerDebtDenominator: den,
   };
 }

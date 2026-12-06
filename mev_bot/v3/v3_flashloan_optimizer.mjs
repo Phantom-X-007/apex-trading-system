@@ -55,10 +55,32 @@ export function aaveMaxLiquidatableDebt({ hfWad, debt, debtPriceBase, debtUnit, 
   return { maxDebt: percent(debt, BPS / 2n), full: false };
 }
 
+/**
+ * Re-prices a V3.2 market's base-currency fields after an oracle move: each [newPrice, oldPrice] pair scales the
+ * matching base price (Aave's base price is proportional to the feed price). totalDebt: [newDebtValue, oldDebtValue].
+ * Markets without V3.2 base prices are returned unchanged. Throws on a non-positive pair.
+ */
+export function repriceBaseMarket(market, { collateral = null, debt = null, totalDebt = null } = {}) {
+  if (![market?.debtPriceBase, market?.collateralPriceBase].every(positive)) return market;
+  const scale = (value, pair) => {
+    if (!pair) return value;
+    if (!pair.every(positive)) throw new RangeError("invalid repricing pair");
+    return value * pair[0] / pair[1];
+  };
+  return {
+    ...market,
+    collateralPriceBase: scale(market.collateralPriceBase, collateral),
+    debtPriceBase: scale(market.debtPriceBase, debt),
+    ...(positive(market.totalDebtBase) ? { totalDebtBase: scale(market.totalDebtBase, totalDebt) } : {}),
+  };
+}
+
 /** Aave V3.3 MustNotLeaveDustBehind: true when (debtToCover, seized incl. protocol fee) would pass the dust check. */
 export function aaveDustAllowed({ debt, collateral, debtToCover, seized, debtPriceBase, debtUnit, collateralPriceBase, collateralUnit }) {
-  if (debtToCover === debt || seized === collateral) return true;
+  if (![debt, debtPriceBase, debtUnit, collateralPriceBase, collateralUnit].every(positive) ||
+      ![collateral, debtToCover, seized].every(nonnegative)) return false;
   if (debtToCover > debt || seized > collateral) return false;
+  if (debtToCover === debt || seized === collateral) return true;
   return (debt - debtToCover) * debtPriceBase / debtUnit >= MIN_LEFTOVER_BASE &&
     (collateral - seized) * collateralPriceBase / collateralUnit >= MIN_LEFTOVER_BASE;
 }
@@ -127,8 +149,12 @@ function liquidationModel(market) {
       const minLeftCollateral = ceilDiv(MIN_LEFTOVER_BASE * market.collateralUnit, market.collateralPriceBase);
       const debtRoom = market.debt > minLeftDebt ? market.debt - minLeftDebt : 0n;
       max = collateral > minLeftCollateral ? lastTrue(0n, min(fits, debtRoom), (debt) => gross(debt) <= collateral - minLeftCollateral) : 0n;
-      if (limit.full && close === market.debt && fits === close) {
+      const fullDebt = limit.full && close === market.debt && fits === close;
+      if (fullDebt) {
         fulls.push({ repaidAssets: market.debt, seizedAssets: afterFee(gross(market.debt)), fullClose: true });
+      } else if (fits > 0n && fits === close && gross(fits) === collateral) {
+        // The capped repayment seizes exactly all collateral: no collateral is left, so the dust check passes.
+        fulls.push({ repaidAssets: fits, seizedAssets: afterFee(collateral) });
       }
     }
     const effectiveBonus = bonus * (BPS - fee) + BPS * fee;
@@ -179,7 +205,8 @@ function providersByFee(providers) {
     if (!spec || !isAddress(source.provider) || source.provider === ZeroAddress || !positive(source.liquidity)) return [];
     const [flashKind, defaultFee] = spec;
     const feeBps = source.feeBps ?? defaultFee;
-    if (!validBps(feeBps) || (flashKind === 0 && feeBps !== 0n)) return [];
+    // Morpho pulls and Euler EVK is pushed back exactly the principal: the V3 executor cannot pay a fee on either.
+    if (!validBps(feeBps) || ((flashKind === 0 || flashKind === 3) && feeBps !== 0n)) return [];
     return [{ flashKind, feeBps, flashloanSource: source.kind, provider: source.provider.toLowerCase(), liquidity: source.liquidity, order }];
   }).sort((a, b) => a.feeBps === b.feeBps ? a.order - b.order : a.feeBps < b.feeBps ? -1 : 1);
 }
@@ -243,18 +270,20 @@ export function optimizeFlashloan({ market, amm, providers = [], minDebt = 1n, b
   const exactAccrual = nonnegative(bufferConfig.borrowRatePerSecWad) && nonnegative(bufferConfig.elapsedSec);
   const bufferBps = market.protocol === "morpho" && !exactAccrual && validBps(bufferConfig.bps ?? DEFAULT_REPAY_BUFFER_BPS)
     ? bufferConfig.bps ?? DEFAULT_REPAY_BUFFER_BPS : 0n;
-  // An upper bound of the Morpho buffer for a repayment of x (exact accrual: x x interest / assets, rounded up, + 2).
+  // A LOWER bound of the Morpho buffer for a repayment of x, so trimming hi never drops a feasible repayment; score()
+  // applies the exact flashAmount <= liquidity check. bps mode: the buffer itself. Exact accrual: repaid = toAssetsUp(s)
+  // gives s / (shares + 1e6) >= (x - 1) / (assets + 1), so the re-quote grows by >= (x - 1) x interest / (assets + 1) - 1.
   const minWei = nonnegative(bufferConfig.minWei) ? bufferConfig.minWei : DEFAULT_REPAY_BUFFER_MIN_WEI;
   const interest = exactAccrual && market.protocol === "morpho"
     ? wMulDown(market.totalBorrowAssets, wTaylorCompounded(bufferConfig.borrowRatePerSecWad, bufferConfig.elapsedSec)) : 0n;
-  const bufferUpper = (x) => {
-    const b = exactAccrual ? ceilDiv(x * interest, market.totalBorrowAssets + 1n) + 2n : ceilDiv(x * bufferBps, BPS);
+  const bufferLower = (x) => {
+    const b = exactAccrual ? (x > 0n ? (x - 1n) * interest / (market.totalBorrowAssets + 1n) : 0n) - 1n : ceilDiv(x * bufferBps, BPS);
     return b > minWei ? b : minWei;
   };
   for (const source of providersByFee(providers)) {
     const lo = minDebt;
     let hi = min(model.max, source.liquidity);
-    if (market.protocol === "morpho" && hi >= lo) hi = lastTrue(lo - 1n, hi, (x) => x + bufferUpper(x) <= source.liquidity);
+    if (market.protocol === "morpho" && hi >= lo) hi = lastTrue(lo - 1n, hi, (x) => x + bufferLower(x) <= source.liquidity);
     for (const full of model.fulls) if (full.repaidAssets >= lo && full.repaidAssets <= source.liquidity) score(full, source);
     if (lo > hi) continue;
     // Relax only rounding to get a concave upper bound, then bisect to certify integer plateaus.
@@ -266,23 +295,26 @@ export function optimizeFlashloan({ market, amm, providers = [], minDebt = 1n, b
     // buffers are only known to be >= 0). Scaled by 1e8 so the bound stays an exact rational upper bound.
     const SCALE = BPS * BPS;
     const repayment = SCALE + source.feeBps * (BPS + bufferBps);
-    const rounding = source.flashKind === 2 && source.feeBps > 0n ? SCALE / 2n : 0n;
+    const rounding = source.flashKind !== 1 && source.feeBps > 0n ? SCALE / 2n : 0n;
     const peak = lastTrue(lo, hi, (x) => reserveOut * d * a * SCALE >= repayment * (d + a * (x - 1n) + c) * (d + a * x + c));
     const bound = (x) => {
       const input = a * x + c;
       const depth = d + input;
       return (reserveOut * input * SCALE + (rounding - x * repayment) * depth) / (depth * SCALE) - baseGasCost;
     };
+    // An interval whose bound only TIES the best can still win the tie on a lower flash fee (e.g. a half-up fee of 0
+    // wei against a rounded-up 1 wei at equal bps), so it is pruned only when the best already pays no fee.
+    const prune = (value) => (best && best.flashFee > 0n ? value < best.netProfit : value <= (best?.netProfit ?? 0n));
     score(model.at(peak), source);
     const radius = model.seedRadius ?? 32n;
-    for (let delta = -radius; delta <= radius && bound(peak) > (best?.netProfit ?? 0n); delta++) {
+    for (let delta = -radius; delta <= radius && !prune(bound(peak)); delta++) {
       const seed = model.seedAt ? model.seedAt(peak, delta) : peak + delta;
       if (seed >= lo && seed <= hi) score(model.at(seed), source);
     }
     const stack = [[lo, hi]];
     while (stack.length) {
       const [left, right] = stack.pop();
-      if (bound(peak < left ? left : min(peak, right)) <= (best?.netProfit ?? 0n)) continue;
+      if (prune(bound(peak < left ? left : min(peak, right)))) continue;
       if (--workLimit < 0) return null;
       const mid = (left + right) / 2n;
       score(model.at(mid), source);

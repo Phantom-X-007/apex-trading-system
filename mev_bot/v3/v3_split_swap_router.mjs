@@ -120,8 +120,10 @@ function waterFill(venues, amount, { chunks, budget, refineBits = 256 }) {
   let step = amount / BigInt(chunks);
   if (step === 0n) step = 1n;
   let remaining = amount;
+  let chunk = step;
   while (remaining > 0n) {
-    const c = remaining < step ? remaining : step;
+    if (budget.left <= 0) return null;                   // workLimit is a hard cap: the singles remain candidates
+    const c = remaining < chunk ? remaining : chunk;
     let pick = -1;
     let pickOut = 0n;
     let pickGain = 0n;
@@ -132,7 +134,12 @@ function waterFill(venues, amount, { chunks, budget, refineBits = 256 }) {
       const gain = next - out[i];
       if (pick < 0 || gain > pickGain) [pick, pickOut, pickGain] = [i, next, gain];
     }
-    if (pick < 0) return null;
+    if (pick < 0) {
+      // Near capacity no venue may absorb a whole chunk: halve it down to one raw unit before giving up.
+      if (c === 1n) return null;
+      chunk = c / 2n;
+      continue;
+    }
     alloc[pick] += c;
     out[pick] = pickOut;
     remaining -= c;
@@ -225,11 +232,15 @@ export function splitSwap({ amountIn, pools = [], bridges = [], chunks = 64, inn
   let bridged;
   try {
     direct = pools.map(claim);
+    const bridgeIds = new Set();
     bridged = bridges.map((bridge) => {
-      if (typeof bridge?.id !== "string" || !Array.isArray(bridge.hops) || bridge.hops.length !== 2 ||
-          bridge.hops.some((hop) => !Array.isArray(hop) || !hop.length)) throw new RangeError("invalid bridge");
+      if (typeof bridge?.id !== "string" || !bridge.id || bridgeIds.has(bridge.id) || !Array.isArray(bridge.hops) ||
+          bridge.hops.length !== 2 || bridge.hops.some((hop) => !Array.isArray(hop) || !hop.length)) throw new RangeError("invalid bridge");
+      bridgeIds.add(bridge.id);
       return { id: bridge.id, via: bridge.via ?? null, hops: bridge.hops.map((hop) => hop.map(claim)) };
     });
+    // A leg is named by its venue id: a bridge id may not shadow any pool id.
+    if (bridged.some((bridge) => ids.has(bridge.id))) throw new RangeError("bridge id collides with a pool id");
   } catch {
     return null;
   }
@@ -257,7 +268,9 @@ export function splitSwap({ amountIn, pools = [], bridges = [], chunks = 64, inn
       best = { ...directOnly, alloc: [...directOnly.alloc, ...bridgeVenues.map(() => 0n)], out: [...directOnly.out, ...bridgeVenues.map(() => 0n)] };
     }
   }
-  if (!best) return null;
+  // Fail closed on a route that turns collateral into nothing: zero output overall, or any leg with zero output (e.g. a
+  // dust bridge whose first hop rounds to 0 and leaves an empty second hop).
+  if (!best || best.total === 0n || best.alloc.some((a, i) => a > 0n && best.out[i] === 0n)) return null;
   let bestSingle = null;
   for (const venue of directVenues) {
     const out = venue.quote(amountIn);

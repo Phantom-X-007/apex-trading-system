@@ -15,7 +15,7 @@
  * highest-margin set under the count / gas caps (branch and bound over the density order with the fractional-knapsack
  * bound), keeping every position strictly profitable on its own and the batch above gas + priority bid + minProfit.
  */
-import { optimizeFlashloan } from "./v3_flashloan_optimizer.mjs";
+import { optimizeFlashloan, repriceBaseMarket } from "./v3_flashloan_optimizer.mjs";
 import { splitSwap } from "./v3_split_swap_router.mjs";
 
 export const LIVE_ORDER_CAPABLE = false;
@@ -99,6 +99,7 @@ export function createCascadeScheduler({
 
   /** Re-read a borrower after an on-chain check (fresh positions); keeps its check block. */
   function checked(borrower, blockNumber) {
+    if (!Number.isSafeInteger(blockNumber) || blockNumber < 0) throw new RangeError("block number");
     const res = upsert(borrower);
     tracked.get(borrower.id).lastCheckedBlock = blockNumber;
     return res;
@@ -110,9 +111,12 @@ export function createCascadeScheduler({
    * triggered = exposed hot borrowers to check NOW (when |delta| >= minDeltaBps), crossings = exposed borrowers whose
    * pending-price HF is under 1.0 (lowest first).
    */
-  function onOracleUpdate({ feedId, newPrice, publishTime }, { nowSec } = {}) {
+  function onOracleUpdate(update, { nowSec } = {}) {
     const reject = (reason) => ({ accepted: false, reason, triggered: [], crossings: [], retiered: [] });
-    if (typeof feedId !== "string" || !positive(newPrice) || !Number.isSafeInteger(publishTime) || !Number.isSafeInteger(nowSec)) return reject("INVALID");
+    if (!update || typeof update !== "object") return reject("INVALID");
+    const { feedId, newPrice, publishTime } = update;
+    if (typeof feedId !== "string" || !feedId || !positive(newPrice) || !Number.isSafeInteger(publishTime) || publishTime < 0 ||
+        !Number.isSafeInteger(nowSec) || nowSec < 0) return reject("INVALID");
     if (publishTime > nowSec) return reject("FUTURE");
     if (nowSec - publishTime > maxOracleAgeSec) return reject("STALE");
     const prev = book.get(feedId);
@@ -133,7 +137,7 @@ export function createCascadeScheduler({
       if (e.hfWad !== null && e.hfWad < WAD) crossings.push({ id: e.borrower.id, hfWadBefore: before, hfWadAfter: e.hfWad });
     }
     crossings.sort((a, b) => cmpBig(a.hfWadAfter, b.hfWadAfter) || (a.id < b.id ? -1 : 1));
-    return { accepted: true, deltaBps, triggered, crossings, retiered };
+    return { accepted: true, feedId, priceWad: newPrice, previousPriceWad: prev?.priceWad ?? null, deltaBps, triggered, crossings, retiered };
   }
 
   const tiers = () => {
@@ -161,10 +165,12 @@ export function createCascadeScheduler({
  * Returns { netProfitWei, gasUnits, quote, route } or null. netProfitWei is net of the flash fee and of the position's
  * own base-fee gas (opportunity.baseGasCost, in profit units), converted with profitUnitWei / profitUnit.
  */
-export function sizeWithSplitRouter(borrower) {
+export function sizeWithSplitRouter(borrower, context = null) {
   const opp = borrower?.opportunity;
   if (!opp || !positive(opp.profitUnit) || !positive(opp.profitUnitWei) || !positive(opp.gasUnits)) return null;
-  const quote = optimizeFlashloan(opp);
+  const market = context ? crossingMarket(borrower, opp.market, context) : opp.market;
+  if (!market) return null;
+  const quote = optimizeFlashloan({ ...opp, market });
   if (!quote) return null;
   let netProfit = quote.netProfit;
   let route = null;
@@ -177,21 +183,69 @@ export function sizeWithSplitRouter(borrower) {
   return { netProfitWei: netProfit * opp.profitUnitWei / opp.profitUnit, gasUnits: opp.gasUnits, quote, route };
 }
 
+/**
+ * The opportunity's market as of a crossing: the pending-price HF, and for the moved feed the collateral-per-debt ratio
+ * (HyperLend), the oracle price (Morpho) and the V3.2 base prices / total debt. Feeds: opportunity.collateralFeedId /
+ * debtFeedId, else the borrower's first collateral / debt position. null (fail closed) when the moved feed prices this
+ * market but there is no previous price to scale from.
+ */
+export function crossingMarket(borrower, market, { hfWad, feedId, priceWad, previousPriceWad, prices } = {}) {
+  if (!market || !nonnegative(hfWad)) return null;
+  const opp = borrower.opportunity ?? {};
+  const collateralFeed = opp.collateralFeedId ?? borrower.collateral?.[0]?.feedId;
+  const debtFeed = opp.debtFeedId ?? borrower.debt?.[0]?.feedId;
+  let next = { ...market, hfWad };
+  const moved = feedId !== undefined && (feedId === collateralFeed || feedId === debtFeed);
+  if (!moved) return next;
+  if (!positive(priceWad) || !positive(previousPriceWad)) return null;
+  const pair = [priceWad, previousPriceWad];
+  const onCollateral = feedId === collateralFeed;
+  const onDebt = feedId === debtFeed;
+  if (next.protocol === "hyperlend" && positive(next.collateralPerDebtNumerator) && positive(next.collateralPerDebtDenominator)) {
+    // collateral per debt = debtPrice / collateralPrice (numerator ~ debt price, denominator ~ collateral price)
+    let num = next.collateralPerDebtNumerator;
+    let den = next.collateralPerDebtDenominator;
+    if (onCollateral) [num, den] = [num * previousPriceWad, den * priceWad];
+    if (onDebt) [num, den] = [num * priceWad, den * previousPriceWad];
+    next = { ...next, collateralPerDebtNumerator: num, collateralPerDebtDenominator: den };
+  }
+  if (next.protocol === "morpho" && positive(next.oraclePrice)) {
+    let oraclePrice = next.oraclePrice;
+    if (onCollateral) oraclePrice = oraclePrice * priceWad / previousPriceWad;
+    if (onDebt) oraclePrice = oraclePrice * previousPriceWad / priceWad;
+    if (!positive(oraclePrice)) return null;
+    next = { ...next, oraclePrice };
+  }
+  let totalDebt = null;
+  if (positive(next.totalDebtBase) && prices instanceof Map && onDebt) {
+    const before = new Map(prices);
+    before.set(feedId, { priceWad: previousPriceWad });
+    const sum = (book) => borrower.debt.reduce((acc, d) => acc + value(d, book), 0n);
+    totalDebt = [sum(prices), sum(before)];
+  }
+  return repriceBaseMarket(next, { collateral: onCollateral ? pair : null, debt: onDebt ? pair : null, totalDebt });
+}
+
 /** Knapsack density order: netProfitWei / gasUnits descending (exact cross-multiplication), then profit, then id. */
 export function byDensity(a, b) {
   return cmpBig(b.netProfitWei * a.gasUnits, a.netProfitWei * b.gasUnits) || cmpBig(b.netProfitWei, a.netProfitWei) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
-/** Size every crossing borrower and rank by density. size(borrower) defaults to sizeWithSplitRouter. */
-export function precomputeCascade({ crossings, borrowers, size = sizeWithSplitRouter }) {
+/**
+ * Size every crossing borrower and rank by density. size(borrower, context) defaults to sizeWithSplitRouter; context
+ * carries the crossing's pending-price HF (hfWadAfter) and, from an oracle tick, { feedId, priceWad, previousPriceWad,
+ * prices } so a borrower that was healthy on chain is sized at the price that makes it liquidatable.
+ */
+export function precomputeCascade({ crossings, borrowers, size = sizeWithSplitRouter, tick = null }) {
   const byId = borrowers instanceof Map ? borrowers : new Map((borrowers ?? []).map((b) => [b.id, b]));
   const out = [];
-  for (const { id } of crossings ?? []) {
+  for (const crossing of crossings ?? []) {
+    const { id } = crossing;
     const borrower = byId.get(id);
     if (!borrower) continue;
     let sized = null;
     try {
-      sized = size(borrower);
+      sized = size(borrower, { ...(tick ?? {}), hfWad: crossing.hfWadAfter });
     } catch {
       sized = null;
     }
@@ -210,7 +264,7 @@ export function precomputeCascade({ crossings, borrowers, size = sizeWithSplitRo
 export function packCascade(candidates, {
   maxBatchCount = 8, maxBatchGas, blockGasLimit, overheadGas = 0n, baseFeeWei = 0n, priorityFeeWei = 0n, minProfitWei = 0n, nodeLimit = 250_000,
 } = {}) {
-  if (!Number.isSafeInteger(maxBatchCount) || maxBatchCount < 1 || !positive(maxBatchGas) || !positive(blockGasLimit) ||
+  if (!Number.isSafeInteger(maxBatchCount) || maxBatchCount < 1 || !Number.isSafeInteger(nodeLimit) || nodeLimit < 1 || !positive(maxBatchGas) || !positive(blockGasLimit) ||
       ![overheadGas, baseFeeWei, priorityFeeWei, minProfitWei].every(nonnegative) || !Array.isArray(candidates)) return null;
   const gasCap = maxBatchGas < blockGasLimit ? maxBatchGas : blockGasLimit;
   if (overheadGas >= gasCap) return null;
@@ -218,7 +272,7 @@ export function packCascade(candidates, {
   const seen = new Set();
   const items = [];
   for (const c of candidates) {
-    if (!c || seen.has(c.id) || !positive(c.netProfitWei) || !positive(c.gasUnits) || c.gasUnits > room) continue;
+    if (!c || typeof c.id !== "string" || !c.id || seen.has(c.id) || !positive(c.netProfitWei) || !positive(c.gasUnits) || c.gasUnits > room) continue;
     const v = c.netProfitWei - c.gasUnits * priorityFeeWei;
     if (v <= 0n) continue;
     seen.add(c.id);
@@ -270,6 +324,9 @@ export function planOracleTick(scheduler, update, { nowSec, size = sizeWithSplit
   const tick = scheduler.onOracleUpdate(update, { nowSec });
   if (!tick.accepted) return { ...tick, ranked: [], batch: null };
   const borrowers = new Map(tick.crossings.map(({ id }) => [id, scheduler.get(id).borrower]));
-  const ranked = precomputeCascade({ crossings: tick.crossings, borrowers, size });
+  const ranked = precomputeCascade({
+    crossings: tick.crossings, borrowers, size,
+    tick: { feedId: tick.feedId, priceWad: tick.priceWad, previousPriceWad: tick.previousPriceWad, prices: scheduler.prices() },
+  });
   return { ...tick, ranked, batch: pack ? packCascade(ranked, pack) : null };
 }
