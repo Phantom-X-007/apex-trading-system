@@ -949,12 +949,19 @@ export async function postJson(url, body, { fetchImpl = globalThis.fetch, timeou
  * words. Another endpoint (or the same one a moment later) can answer it. A contract revert (code 3, revert data, or
  * "execution reverted") is never one: every endpoint would give the same answer.
  */
+const CALL_ERROR_WORDING_RE = /revert|invalid opcode|out of gas|gas required exceeds|insufficient funds|nonce/i;
 export function isProviderRpcError(error) {
   if (!error || typeof error !== "object") return false;
+  // W68 round 5 (P1): revert data anywhere a node puts it (even a bare "0x": a require with no reason string) is the call's own
+  // answer. -32603 wrapping { code: 3, message: "execution reverted", data } (Infura / QuickNode / Bor / Anvil) is a
+  // revert: failing it over to a lagging endpoint could simulate a doomed transaction as a success.
+  if (revertDataOf(error) !== null) return false;
+  for (const e of [error, error.data, error.data?.originalError, error.error]) {
+    if (!e || typeof e !== "object") continue;
+    if (Number(e.code) === 3 || CALL_ERROR_WORDING_RE.test(String(e.message ?? ""))) return false;
+  }
   const code = Number(error.code);
   const msg = String(error.message ?? "");
-  if (code === 3 || /revert|invalid opcode|out of gas|gas required exceeds|insufficient funds|nonce/i.test(msg)) return false;
-  if (typeof error.data === "string" && /^0x[0-9a-fA-F]{8,}$/.test(error.data)) return false;
   if (code === -32005 || code === -32603 || code === -32002) return true;
   return /rate.?limit|too many requests|limit exceeded|timeout|timed out|header not found|busy|overloaded|unavailable|internal error|upstream|capacity|try again|temporar/i.test(msg);
 }
@@ -987,7 +994,6 @@ export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutM
         lastErr = err;
         continue;
       }
-      active = idx;
       if (!out || typeof out !== "object" || Array.isArray(out)) {
         lastErr = transportError("malformed JSON-RPC answer");
         continue;
@@ -1002,12 +1008,14 @@ export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutM
           lastErr = e;
           continue;
         }
+        active = idx; // the call's own answer (a revert): this endpoint is healthy
         throw e;
       }
       if (!("result" in out)) {
         lastErr = transportError("JSON-RPC answer has no result");
         continue;
       }
+      active = idx; // only an endpoint that gave a usable answer becomes the one asked first next time
       return out.result;
     }
     throw lastErr ?? transportError("no endpoint answered");
@@ -2714,7 +2722,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
           const rd = revertDataOf(err);
           const dec = rd && typeof plan.v3.decodeRevert === "function" ? plan.v3.decodeRevert(rd) : null;
           if (!dec || dec.name !== "InsufficientProfit") {
-            return skip("SIMULATION_FAILED", dec ? `${dec.name}${dec.args?.length ? `(${dec.args.map(String).join(",")})` : ""}` : `PROBE_REVERT_UNDECODED${err?.transport ? "_TRANSPORT" : ""}`);
+            return skip("SIMULATION_FAILED", dec ? `${dec.name}${dec.args?.length ? `(${dec.args.map(String).join(",")})` : ""}` : `PROBE_REVERT_UNDECODED${err?.transport || err?.provider ? "_TRANSPORT" : ""}`);
           }
           actual = BigInt(dec.args[0]);
         }
@@ -2749,7 +2757,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       } catch (err) {
         const rd = revertDataOf(err);
         const dec = rd && typeof plan.v3?.decodeRevert === "function" ? plan.v3.decodeRevert(rd) : null;
-        return skip("SIMULATION_FAILED", dec ? dec.name : `REVERTED${err?.transport ? "_TRANSPORT" : ""}`);
+        return skip("SIMULATION_FAILED", dec ? dec.name : `REVERTED${err?.transport || err?.provider ? "_TRANSPORT" : ""}`);
       }
       if (typeof plan.checkReturn === "function") {
         const why = plan.checkReturn(ret);

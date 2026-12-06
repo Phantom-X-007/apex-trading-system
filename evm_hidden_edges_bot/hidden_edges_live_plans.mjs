@@ -502,7 +502,12 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
       if (!route) throw new LiveSignerError("NO_UNWIND_ROUTE", "no HIDDEN_EDGES_EULER_ROUTES_JSON entry for this liability vault");
       if (!absent(route.chainId) && route.chainId !== chainId) throw new LiveSignerError("PLAN_INVALID", "route chainId is not the integer id of the Euler chain");
       const chainNativeUsd = resolveNativeUsd(nativeUsdMicro, chainId);
-      const expectedProfitWei = typeof p.expectedNetUsdMicro === "bigint" ? usdMicroToWei(p.expectedNetUsdMicro, chainNativeUsd) : null;
+      // W68 round 5 (P2): like Morpho, the signer gates on the profit BEFORE gas (net of the DEX unwind and the flash
+      // fee) and deducts the landed gas itself; the after-gas net only orders the plans (rankProfitWei). A plan with
+      // no before-gas figure keeps its net (refuses conservatively, never over-states).
+      const netWei = typeof p.expectedNetUsdMicro === "bigint" ? usdMicroToWei(p.expectedNetUsdMicro, chainNativeUsd) : null;
+      const grossWei = typeof p.expectedGrossUsdMicro === "bigint" ? usdMicroToWei(p.expectedGrossUsdMicro, chainNativeUsd) : null;
+      const expectedProfitWei = grossWei !== null && netWei !== null && grossWei > netWei ? grossWei : netWei;
       if (expectedProfitWei === null) throw new LiveSignerError("NO_NATIVE_PRICE", "EOA Euler plans need HIDDEN_EDGES_NATIVE_USD to price the expected profit");
       const collaterals = collateralVaultsOf(p);
       if (!collaterals.length) throw new LiveSignerError("PLAN_INVALID", "no collateral legs");
@@ -511,7 +516,7 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
       if (collaterals.some((c) => !listed.has(c))) throw new LiveSignerError("COLLATERAL_NOT_LISTED", "a collateral leg is not in this route's collaterals");
       if (!absent(route.minYieldBps) && !strictInt(route.minYieldBps, 1, 10_000)) throw new LiveSignerError("ROUTES_INVALID", "minYieldBps must be an integer in (0, 10000]");
       const realizedProbe = eulerRealizedProbe(route, { chainId, liquidator, owner: signerAddress, liabilityVault: p.vault, nativeUsdMicro: chainNativeUsd });
-      ready.push({ p, id, coolKey, route, liquidator, collaterals, expectedProfitWei, realizedProbe, minYieldBps: BigInt(route.minYieldBps ?? 9_950) });
+      ready.push({ p, id, coolKey, route, liquidator, collaterals, expectedProfitWei, rankProfitWei: netWei, realizedProbe, minYieldBps: BigInt(route.minYieldBps ?? 9_950) });
     } catch (err) {
       fail(id, err);
     }
@@ -547,7 +552,7 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
         ];
         plans.push({
           id: r.id, source: "euler_evc", chainId, kind: "EOA", to: lc(evc), data: encodeEvcBatch(items, { evcAddress: evc }), value: 0n,
-          expectedProfitWei: r.expectedProfitWei, realizedProbe: r.realizedProbe,
+          expectedProfitWei: r.expectedProfitWei, rankProfitWei: r.rankProfitWei, realizedProbe: r.realizedProbe,
         });
         cooldownKeys.set(r.id, r.coolKey);
       } catch (err) {

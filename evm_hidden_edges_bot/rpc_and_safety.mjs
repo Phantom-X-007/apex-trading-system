@@ -562,9 +562,31 @@ export function makeRpc(url, { fetchImpl = globalThis.fetch, timeoutMs = 8000, r
   return { call, url: undefined, redacted };
 }
 
+const HEX_ANY_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
+const CALL_ERROR_WORDING_RE = /revert|invalid opcode|out of gas|gas required exceeds|insufficient funds|nonce/i;
+/**
+ * W68 round 5: a JSON-RPC error that belongs to the provider, not to the call (same rules as the live signer's
+ * isProviderRpcError in keepers_evm/evm_live_signer.mjs, kept local so the scan plane imports nothing from the signer).
+ * Revert data anywhere (even "0x"), code 3, or revert / gas / nonce wording at any nesting level is the call's answer.
+ */
+export function isProviderAnswerError(error) {
+  if (!error || typeof error !== "object") return false;
+  for (const d of [error.data, error.data?.data, error.data?.originalError?.data, error.error?.data]) {
+    if (typeof d === "string" && HEX_ANY_RE.test(d)) return false;
+  }
+  for (const e of [error, error.data, error.data?.originalError, error.error]) {
+    if (!e || typeof e !== "object") continue;
+    if (Number(e.code) === 3 || CALL_ERROR_WORDING_RE.test(String(e.message ?? ""))) return false;
+  }
+  const code = Number(error.code);
+  if (code === -32005 || code === -32603 || code === -32002) return true;
+  return /rate.?limit|too many requests|limit exceeded|timeout|timed out|header not found|busy|overloaded|unavailable|internal error|upstream|capacity|try again|temporar/i.test(String(error.message ?? ""));
+}
+
 /**
  * Several endpoints behind one read-only interface. Transport failures move to the next endpoint (the primary is
- * retried first again after primaryRetryMs); a JSON-RPC error is an answer and is thrown as is. With expectChainId
+ * retried first again after primaryRetryMs); a JSON-RPC error is an answer and is thrown as is, unless it is the
+ * provider's own (isProviderAnswerError), which moves to the next endpoint like a transport failure. With expectChainId
  * every endpoint must answer that chain id once or it is never used (fail closed on a mispointed RPC).
  */
 export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now = () => Date.now(), primaryRetryMs = 60_000, clientFactory = makeRpc, ...opts } = {}) {
@@ -591,6 +613,7 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
     assertReadOnlyMethod(method);
     if (active !== 0 && now() - lastSwitchAt >= primaryRetryMs && !banned[0]) active = 0;
     let lastErr;
+    let providerAnswer = null; // the last provider error answered in an HTTP 200 (rethrown as is if no endpoint answers)
     for (let step = 0; step < list.length; step++) {
       const i = (active + step) % list.length;
       if (banned[i]) continue;
@@ -604,7 +627,15 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
         }
         return out;
       } catch (e) {
-        if (e instanceof RpcAnswerError) throw e; // a revert / invalid param is an answer, not an outage
+        if (e instanceof RpcAnswerError) {
+          // a revert / invalid param is an answer, not an outage; a provider error in an HTTP 200 (-32005 rate or
+          // range limit, -32603 internal, -32002 unavailable / timeout) is the endpoint's, so the next one is asked
+          if (!isProviderAnswerError(e)) throw e;
+          failures[i]++;
+          providerAnswer = e;
+          lastErr = e;
+          continue;
+        }
         if (e instanceof SafetyError && e.code === "RPC_WRONG_CHAIN") {
           lastErr = e;
           continue;
@@ -614,6 +645,9 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
         lastErr = e;
       }
     }
+    // every endpoint failed: when one answered with a provider error, that answer is thrown as is, so a caller that
+    // reads it (Morpho discovery shrinks its getLogs span on a -32005 range limit) sees what it saw before failover
+    if (providerAnswer) throw providerAnswer;
     throw new SafetyError("RPC_ALL_ENDPOINTS_FAILED", `${list.length} endpoint(s) failed: ${errText(lastErr, 140)}`);
   }
   return { call, endpoints: clients.map((c) => c.redacted), get activeEndpoint() { return clients[active].redacted; }, failures };
