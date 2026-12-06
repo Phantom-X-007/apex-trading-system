@@ -359,10 +359,17 @@ export function createLiveRiskLedger({ file, latchFile, nowFn = () => Date.now()
         });
       }
     },
-    /** Latch file first, then the row: a crash in between still reads latched (fail closed); a failed write never appends a latch row that restart could misread as an owner clear. */
+    /** Latch file first, then the row: a crash in between still reads latched (fail closed); a failed stat/write never appends a latch row that restart could misread as an owner clear. */
     latch(reason) {
       try {
-        if (!present(latchFile)) writeDurableJson(latchFile, { schema: RISK_SCHEMA, reason, atMs: nowFn() });
+        let exists = false;
+        try {
+          fs.lstatSync(latchFile);
+          exists = true;
+        } catch (err) {
+          if (err?.code !== "ENOENT") throw err;
+        }
+        if (!exists) writeDurableJson(latchFile, { schema: RISK_SCHEMA, reason, atMs: nowFn() });
       } catch {
         unreadable = "LIVE_LOSS_LATCH_WRITE_FAILED";
         return;

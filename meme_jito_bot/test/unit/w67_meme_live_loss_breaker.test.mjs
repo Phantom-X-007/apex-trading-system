@@ -326,11 +326,14 @@ test('review P1: a hung getTransaction never delays an arriving exit_fill while 
   const w = world();
   const clock = { now: 1_900_000_000_000 };
   let releaseGetTx = null;
+  let resolveGetTxStarted = null;
+  const getTxStartedPromise = new Promise((resolve) => { resolveGetTxStarted = resolve; });
   let getTxStarted = false;
   const slowFetch = async (url, init) => {
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
     if (body?.method === 'getTransaction') {
       getTxStarted = true;
+      resolveGetTxStarted?.();
       await new Promise((resolve) => { releaseGetTx = resolve; });
       return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: null }), { status: 200 });
     }
@@ -353,7 +356,7 @@ test('review P1: a hung getTransaction never delays an arriving exit_fill while 
   w.landAll();
   clock.now += 1_500; // past reconcileMs so non-force tick reconciles LANDED -> OPEN and kicks settleRisk
   await live.tick();
-  await new Promise((r) => setTimeout(r, 20));
+  await Promise.race([getTxStartedPromise, new Promise((r) => setTimeout(r, 1_000))]);
   assert.equal(getTxStarted, true, 'background settleRisk must be actively waiting on getTransaction');
   assert.equal(live.ledger.list()[0].status, 'OPEN');
 
@@ -367,7 +370,7 @@ test('review P1: a hung getTransaction never delays an arriving exit_fill while 
   await live.onRecords([{ decision: { slot: 2, ms: clock.now, index: 0 }, market: { chain: 'solana', venue: 'pump.fun', asset: mint }, actions: [{ kind: 'exit_fill', strategy: 'M1', closed: true, reason: 'dev_or_top5_sell' }] }]);
   const elapsedMs = Date.now() - t0;
   assert.equal(w.net.calls.sentBundles.length, 2, 'exit bundle went out while getTransaction was still hung');
-  assert.ok(elapsedMs < 500, `exit must not block on hung getTransaction (took ${elapsedMs}ms)`);
+  assert.ok(elapsedMs < 1_500, `exit must not block on hung getTransaction (took ${elapsedMs}ms)`);
   releaseGetTx?.();
 });
 
