@@ -373,8 +373,9 @@ impl<const L: usize> PartialOrd for Big<L> {
 /// 1792-bit Curve working width (dividends up to 1728 bits): the widest JS intermediate for 4 coins at `MAX_SANE`
 /// balances is ~1,000 bits; anything wider is refused, never wrapped.
 pub type C = Big<28>;
-/// 320-bit helper for u128 x u128 products (one spare limb for division).
-type W = Big<5>;
+/// 384-bit helper: u128 x u128 products and the V2 `amount * (1e6 - fee) * reserveOut` numerator (<= 276 bits) all
+/// stay below the 320-bit division ceiling (one spare limb for Knuth D).
+type W = Big<6>;
 /// 6144-bit width for the product of up to 4 hop marginal-rate rationals.
 type P = Big<96>;
 
@@ -1041,12 +1042,12 @@ impl Venue {
                 p(*reserve_out).mul(&p(W67_PPM - *fee_ppm as u128)).ok_or_else(o)?,
                 p(*reserve_in).mul(&p(W67_PPM)).ok_or_else(o)?,
             )),
-            Venue::V4 { pool, .. } => {
-                if pool.liquidity == 0 {
+            Venue::V4 { pool, locked } => {
+                let Some(s) = v4_first_active_sqrt(pool, *locked) else {
                     return Ok((P::ZERO, P::from_u64(1)));
-                }
+                };
                 let fee = (pool.fee_ppm as u128) + (pool.hook_fee_ppm as u128);
-                let s2 = p(pool.sqrt_price_x96).mul(&p(pool.sqrt_price_x96)).ok_or_else(o)?;
+                let s2 = p(s).mul(&p(s)).ok_or_else(o)?;
                 let mut q192 = P::from_u64(1);
                 for _ in 0..3 {
                     q192 = q192.mul(&P::from_u128(1u128 << 64)).ok_or_else(o)?;
@@ -1076,7 +1077,14 @@ impl Venue {
                     h = h.mul(&dd).ok_or_else(o)?;
                 }
                 let (xi, xj) = (w(&pool.xp[*i])?, w(&pool.xp[*j])?);
-                let fee = curve_dynamic_fee(&pool.xp[*i], &pool.xp[*j], pool.fee1e10, pool.offpeg1e10)?;
+                // An off-peg rebalancing swap (xp[i] < xp[j]) lowers the dynamic fee as dx grows, so the zero-size fee is
+                // not a lower bound there: use the base fee (the dynamic fee's floor) to keep the pre-filter a sound upper
+                // bound. Otherwise the swap moves away from balance and the zero-size fee is the minimum.
+                let fee = if pool.xp[*i] < pool.xp[*j] && pool.offpeg1e10 > W67_FEE_DENOMINATOR {
+                    C::from_u64(pool.fee1e10)
+                } else {
+                    curve_dynamic_fee(&pool.xp[*i], &pool.xp[*j], pool.fee1e10, pool.offpeg1e10)?
+                };
                 let fee = w(&fee)?;
                 let fd = P::from_u64(W67_FEE_DENOMINATOR);
                 let keep = fd.sub(&fee).unwrap_or(P::ZERO);
@@ -1104,6 +1112,43 @@ impl Venue {
     }
 }
 
+/// The sqrt price where the first unit of input actually trades, walking exactly like `evm_v3_v4_run`: ticks sitting at
+/// the current price are crossed first, zero-liquidity stretches jump free to the next listed tick (crossing it).
+/// `None` when the pool is boundary-locked, reaches its limit, runs out of listed ticks with no liquidity, or a crossing
+/// drives liquidity out of range (every such quote refuses, so the hop is dead at the margin).
+fn v4_first_active_sqrt(pool: &EvmV3V4Pool, locked: bool) -> Option<u128> {
+    if locked {
+        return None;
+    }
+    let limit = pool.sqrt_price_limit_x96;
+    let (mut s, mut liq, mut i) = (pool.sqrt_price_x96, pool.liquidity, 0usize);
+    loop {
+        if s == limit {
+            return None;
+        }
+        let tick = pool.ticks.get(i).filter(|t| {
+            if pool.zero_for_one {
+                t.sqrt_price_x96 >= limit
+            } else {
+                t.sqrt_price_x96 <= limit
+            }
+        });
+        let target = tick.map_or(limit, |t| t.sqrt_price_x96);
+        if target != s && liq > 0 {
+            return Some(s);
+        }
+        let t = tick?;
+        s = target;
+        let net = t.liquidity_net;
+        liq = if (net >= 0) != pool.zero_for_one {
+            liq.checked_add(net.unsigned_abs())?
+        } else {
+            liq.checked_sub(net.unsigned_abs())?
+        };
+        i += 1;
+    }
+}
+
 fn parse_v4(o: &Map<String, Value>) -> R<Venue> {
     let in_range = |v: u128| (MC_MIN_SQRT_PRICE_X96..=MC_MAX_SQRT_PRICE_X96).contains(&v);
     let s0 = as_u128(req(o, "sqrtPriceX96")?, "sqrtPriceX96")?;
@@ -1112,7 +1157,7 @@ fn parse_v4(o: &Map<String, Value>) -> R<Venue> {
     }
     let liquidity = as_u128(req(o, "liquidity")?, "liquidity")?;
     let zero_for_one = as_bool(req(o, "zeroForOne")?, "zeroForOne")?;
-    let fee_ppm = opt_u128(o, "feePpm", 0)?;
+    let fee_ppm = as_u128(req(o, "feePpm")?, "feePpm")?;
     let hook_fee_ppm = opt_u128(o, "hookFeePpm", 0)?;
     if fee_ppm >= W67_PPM || hook_fee_ppm >= W67_PPM || fee_ppm + hook_fee_ppm >= W67_PPM {
         return refuse("total fee (feePpm + hookFeePpm) must be below 1,000,000");
@@ -1308,11 +1353,12 @@ fn optimize_two(
     let r = pair(hi, ev);
     consider(&mut best, r);
     if hi - lo <= 8 {
-        let mut x = lo + 1;
-        while x < hi {
-            let r = pair(x, ev);
-            consider(&mut best, r);
-            x += 1;
+        // JS `for (x = lo + 1n; x < hi; x++)`; never forms lo + 1 when lo == hi (lo may be u128::MAX).
+        if lo < hi {
+            for x in (lo + 1)..hi {
+                let r = pair(x, ev);
+                consider(&mut best, r);
+            }
         }
         return best;
     }
@@ -1674,6 +1720,8 @@ pub struct Cycle {
     pub wei_denominator: u128,
     pub gas_units: Option<u128>,
     pub lenders: Option<Vec<Lender>>,
+    /// The first repeated non-empty canonical hop pool id (`poolId`, else `address`; trimmed, lowercased), if any.
+    pub duplicate_pool: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1763,7 +1811,7 @@ pub fn size_cycle(cycle: &Cycle, lenders: &[Lender], gas: &GasCfg) -> R<Option<S
     let ovf = || "overflow: sizer value exceeds i128".to_string();
     let limit = cycle.max_borrow;
     if limit == 0 || limit >> W67_MAX_BORROW_BITS != 0 {
-        return refuse(format!("maxBorrow must be in [1, 2^{W67_MAX_BORROW_BITS}]"));
+        return refuse(format!("maxBorrow must be in [1, 2^{W67_MAX_BORROW_BITS} - 1]"));
     }
     let units = cycle.gas_units.unwrap_or(gas.gas_units);
     if units == 0 || gas.base_fee_per_gas_wei == 0 {
@@ -1924,6 +1972,10 @@ pub fn multihop_cycle_eval_and_size(
     let mut outcomes = Vec::with_capacity(cycles.len());
     let mut best: Option<(usize, Sized)> = None;
     for (ci, cyc) in cycles.iter().enumerate() {
+        if let Some(id) = &cyc.duplicate_pool {
+            outcomes.push(CycleOutcome::Refused(format!("pool {id} appears twice in one cycle (stale-reserve reuse)")));
+            continue;
+        }
         if prefilter {
             match cycle_marginal_rational(&cyc.hops) {
                 Err(e) => {
@@ -1952,6 +2004,21 @@ pub fn multihop_cycle_eval_and_size(
     (outcomes, best)
 }
 
+/// Optional hop identity: `poolId`, else `address`; canonical form is trimmed and ASCII-lowercased; empty means none.
+fn hop_pool_id(v: &Value, what: &str) -> R<Option<String>> {
+    let o = obj(v, what)?;
+    let raw = match (field(o, "poolId"), field(o, "address")) {
+        (Some(x), _) | (None, Some(x)) => x,
+        (None, None) => return Ok(None),
+    };
+    let s = raw.as_str().ok_or_else(|| format!("{what}.poolId / address must be a string"))?;
+    if s.len() > 128 {
+        return refuse(format!("{what}.poolId / address exceeds 128 bytes"));
+    }
+    let id = s.trim().to_ascii_lowercase();
+    Ok(if id.is_empty() { None } else { Some(id) })
+}
+
 fn parse_lenders(v: &Value, what: &str) -> R<Vec<Lender>> {
     let a = as_arr(v, what, 1, W67_MAX_LENDERS)?;
     let mut out = Vec::with_capacity(a.len());
@@ -1963,8 +2030,10 @@ fn parse_lenders(v: &Value, what: &str) -> R<Vec<Lender>> {
         if fee_bps > W67_BPS {
             return refuse("flash feeBps must be in [0, 10000]");
         }
-        let provider = match field(o, "provider") {
+        // JS `String(provider)`: absent -> "undefined", null -> "null".
+        let provider = match o.get("provider") {
             None => "undefined".to_string(),
+            Some(Value::Null) => "null".to_string(),
             Some(Value::String(s)) if s.len() <= 128 => s.clone(),
             Some(_) => return refuse("lender provider must be a string of at most 128 bytes"),
         };
@@ -2023,6 +2092,15 @@ pub fn multihop_cycle_eval_and_size_json(input: &str) -> R<String> {
             .enumerate()
             .map(|(h, v)| parse_venue(v, &format!("{what}.hops[{h}]")))
             .collect::<R<Vec<_>>>()?;
+        let mut seen: Vec<String> = Vec::with_capacity(hops_v.len());
+        let mut duplicate_pool = None;
+        for (h, hv) in hops_v.iter().enumerate() {
+            let Some(id) = hop_pool_id(hv, &format!("{what}.hops[{h}]"))? else { continue };
+            if duplicate_pool.is_none() && seen.contains(&id) {
+                duplicate_pool = Some(id.clone());
+            }
+            seen.push(id);
+        }
         let lot_size = field(co, "lotSize").map(|v| as_u128(v, "lotSize")).transpose()?;
         if lot_size == Some(0) {
             return refuse(format!("{what}.lotSize must be >= 1"));
@@ -2039,6 +2117,7 @@ pub fn multihop_cycle_eval_and_size_json(input: &str) -> R<String> {
             wei_denominator: as_u128(req(co, "weiDenominator")?, "weiDenominator")?,
             gas_units,
             lenders: field(co, "lenders").map(|v| parse_lenders(v, &format!("{what}.lenders"))).transpose()?,
+            duplicate_pool,
         });
     }
     let (outcomes, best) = multihop_cycle_eval_and_size(&cycles, &lenders, &gas, prefilter);
@@ -2166,7 +2245,8 @@ mod tests {
         assert_eq!(C::pow10(60).unwrap(), max_sane());
         assert!(C::from_u64(5).divrem(&C::ZERO).is_none());
         assert!(C::from_u64(5).divrem_u64(0).is_none());
-        assert!(W::from_u128(u128::MAX).mul(&W::from_u128(u128::MAX)).unwrap().mul(&W::from_u128(u128::MAX)).is_none());
+        let m = W::from_u128(u128::MAX);
+        assert!(m.mul(&m).unwrap().mul(&m).unwrap().mul(&m).is_none(), "a 512-bit product exceeds the 384-bit W");
         assert_eq!(mul_div_floor(u128::MAX, u128::MAX, u128::MAX), Some(u128::MAX));
         assert_eq!(mul_div_floor(1, 1, 0), None);
         assert_eq!(mul_div_ceil(u128::MAX, 2, 1), None);
@@ -2331,7 +2411,7 @@ mod tests {
             parse_venue(&v2(huge, huge, 0), "a").unwrap(),
             parse_venue(&v2(1, huge, 999_999), "b").unwrap(),
             parse_venue(&json!({"kind":"curve","i":0,"j":1,"xp":["1","1000000000000000000000000000000000000000000000000000000000000"],"amp":"100"}), "c").unwrap(),
-            parse_venue(&json!({"kind":"v4","sqrtPriceX96":"4295128739","liquidity":"0","zeroForOne":true}), "d").unwrap(),
+            parse_venue(&json!({"kind":"v4","sqrtPriceX96":"4295128739","liquidity":"0","zeroForOne":true,"feePpm":"3000"}), "d").unwrap(),
         ];
         for amount in [0, 1, 2, huge / 2, huge - 1, huge] {
             let _ = split_swap_waterfill(amount, &pools, 12, 28);
@@ -2340,7 +2420,7 @@ mod tests {
         }
         // dead (0-output) and boundary-locked pools are skipped, the live pool takes everything
         let dead = vec![
-            parse_venue(&json!({"kind":"v4","sqrtPriceX96":"4295128740","liquidity":"1000","zeroForOne":true}), "locked").unwrap(),
+            parse_venue(&json!({"kind":"v4","sqrtPriceX96":"4295128740","liquidity":"1000","zeroForOne":true,"feePpm":"3000"}), "locked").unwrap(),
             parse_venue(&v2(E18, 1, 3_000), "dust").unwrap(),
             parse_venue(&v2(1_000 * E18, 1_000 * E18, 3_000), "live").unwrap(),
         ];
@@ -2472,6 +2552,179 @@ mod tests {
                 assert!(get(s, "netProfitWei").parse::<i128>().unwrap() > 0);
             }
         }
+    }
+
+    // ------------------------------------------------------------------ PR #724 review regressions (P0-1 .. P2-8)
+    fn dead_v4() -> Value {
+        json!({"kind":"v4","sqrtPriceX96":(1u128 << 96).to_string(),"liquidity":"0","zeroForOne":true,"feePpm":"3000"})
+    }
+
+    #[test]
+    fn p0_1_split_at_u128_max_with_dead_pool_terminates() {
+        let live = parse_venue(&v2(10u128.pow(30), 10u128.pow(30), 3_000), "live").unwrap();
+        let dead = parse_venue(&dead_v4(), "dead").unwrap();
+        assert_eq!(dead.quote(1), None);
+        // k = 2: lo == hi == u128::MAX inside optimize_two (debug used to panic on lo + 1, release looped forever)
+        let q = split_swap_waterfill(u128::MAX, &[live.clone(), dead.clone()], 12, 28).unwrap().unwrap();
+        assert_eq!(q.allocations, vec![u128::MAX, 0]);
+        assert_eq!(q.outputs[0], live.quote(u128::MAX).unwrap());
+        // k = 3: water-fill + pairwise refinement on the same edge
+        let q = split_swap_waterfill(u128::MAX, &[dead.clone(), live.clone(), dead], 12, 28).unwrap().unwrap();
+        assert_eq!(q.allocations, vec![0, u128::MAX, 0]);
+        let out: Value = serde_json::from_str(
+            &split_swap_waterfill_quote_json(&json!({"amountIn":u128::MAX.to_string(),"pools":[v2(10u128.pow(30), 10u128.pow(30), 3_000), dead_v4()]}).to_string()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out["allocations"], json!([u128::MAX.to_string(), "0"]));
+    }
+
+    #[test]
+    fn p1_2_v2_quote_exact_beyond_256_bit_numerator() {
+        let (r_in, r_out, fee) = (10u128.pow(36), 10u128.pow(36) + 7, 3_000u128);
+        let venue = parse_venue(&v2(r_in, r_out, fee), "deep").unwrap();
+        for amount in [10u128.pow(36), u128::MAX, 10u128.pow(35) + 12_345] {
+            // amount * 997000 * reserveOut needs up to ~276 bits; recompute it at 1792 bits
+            let net = C::from_u128(amount).mul(&C::from_u128(W67_PPM - fee)).unwrap();
+            let want = net
+                .mul(&C::from_u128(r_out))
+                .unwrap()
+                .div(&C::from_u128(r_in).mul(&C::from_u128(W67_PPM)).unwrap().add(&net).unwrap())
+                .unwrap()
+                .to_u128();
+            assert!(want.is_some());
+            assert_eq!(venue.quote(amount), want, "amount {amount}");
+        }
+        let q = split_swap_waterfill(10u128.pow(36), &[venue.clone(), parse_venue(&v2(r_in, r_out, 500), "b").unwrap()], 12, 28)
+            .unwrap()
+            .unwrap();
+        assert_eq!(q.allocations.iter().sum::<u128>(), 10u128.pow(36));
+        assert!(q.outputs.iter().all(|o| *o > 0));
+    }
+
+    #[test]
+    fn p1_3_v4_prefilter_walks_to_first_active_liquidity() {
+        let s0 = 1u128 << 96;
+        let keep = P::from_u128(W67_PPM - 3_000);
+        // liquidity 0 at s0 with a tick AT s0 that activates 1e24 (zeroForOne subtracts a negative net)
+        let at_s0 = parse_venue(
+            &json!({"kind":"v4","sqrtPriceX96":s0.to_string(),"liquidity":"0","zeroForOne":true,"feePpm":"3000",
+                    "ticks":[{"sqrtPriceX96":s0.to_string(),"liquidityNet":"-1000000000000000000000000"}]}),
+            "a",
+        )
+        .unwrap();
+        assert!(at_s0.quote(10u128.pow(18)).unwrap() > 0, "the pool does trade");
+        let (n, _) = at_s0.marginal_rate().unwrap();
+        assert_eq!(n, P::from_u128(s0).mul(&P::from_u128(s0)).unwrap().mul(&keep).unwrap());
+        // liquidity 0 with the first active tick further down: the marginal price is that tick's
+        let s1 = s0 - s0 / 100;
+        let ahead = parse_venue(
+            &json!({"kind":"v4","sqrtPriceX96":s0.to_string(),"liquidity":"0","zeroForOne":true,"feePpm":"3000",
+                    "ticks":[{"sqrtPriceX96":s1.to_string(),"liquidityNet":"-1000000000000000000000000"}]}),
+            "b",
+        )
+        .unwrap();
+        let (n, _) = ahead.marginal_rate().unwrap();
+        assert_eq!(n, P::from_u128(s1).mul(&P::from_u128(s1)).unwrap().mul(&keep).unwrap());
+        // no liquidity anywhere, and a locked pool: dead at the margin
+        assert_eq!(parse_venue(&dead_v4(), "c").unwrap().marginal_rate().unwrap().0, P::ZERO);
+        let locked = parse_venue(&json!({"kind":"v4","sqrtPriceX96":s0.to_string(),"liquidity":"5","zeroForOne":true,"feePpm":"3000",
+                                         "sqrtPriceLimitX96":s0.to_string()}), "d").unwrap();
+        assert_eq!(locked.marginal_rate().unwrap().0, P::ZERO);
+        // a profitable cycle through the liquidity-0 pool is no longer pre-filter rejected
+        let cyc = json!({"hops":[
+            {"kind":"v4","sqrtPriceX96":s0.to_string(),"liquidity":"0","zeroForOne":true,"feePpm":"500",
+             "ticks":[{"sqrtPriceX96":s0.to_string(),"liquidityNet":"-1000000000000000000000000"}]},
+            v2(10u128.pow(27), 10u128.pow(27) + 10u128.pow(25), 500)],
+            "maxBorrow":(1_000 * E18).to_string(),"weiNumerator":"1","weiDenominator":"1"});
+        let mut b = batch(vec![cyc]);
+        b["gasUnits"] = json!("1");
+        b["baseFeePerGasWei"] = json!("1");
+        let out: Value = serde_json::from_str(&multihop_cycle_eval_and_size_json(&b.to_string()).unwrap()).unwrap();
+        assert_eq!(get(&out["cycles"][0], "status"), "sized");
+    }
+
+    #[test]
+    fn p1_4_offpeg_rebalancing_curve_prefilter_is_sound() {
+        let xp = [2_000_000 * E18, 8_000_000 * E18];
+        let curve = json!({"kind":"curve","i":0,"j":1,"xp":[xp[0].to_string(),xp[1].to_string()],"amp":"100000",
+                           "fee1e10":"100000000","offpegFeeMultiplier":"100000000000"});
+        // back leg priced between the old zero-size-dynamic-fee bound and the real 75k-swap average (built in JS)
+        let back = v2(10u128.pow(36), 1_012_023_739_409_917_026_480_598_805_101_370_874, 0);
+        let hops = vec![parse_venue(&curve, "c").unwrap(), parse_venue(&back, "v").unwrap()];
+        let (n, d) = cycle_marginal_rational(&hops).unwrap();
+        assert!(n > d, "sound pre-filter keeps the cycle");
+        // the old rule (zero-size dynamic fee) rejected it
+        let Venue::Curve { pool, d: dd, .. } = &hops[0] else { unreachable!() };
+        let old_fee = curve_dynamic_fee(&pool.xp[0], &pool.xp[1], pool.fee1e10, pool.offpeg1e10).unwrap();
+        assert!(old_fee > C::from_u64(pool.fee1e10));
+        let dd = dd.as_ref().unwrap().resize::<96>().unwrap();
+        let (x0, x1) = (P::from_u128(xp[0]), P::from_u128(xp[1]));
+        let mut g = P::from_u64(100_000 * 8);
+        g = g.mul(&x0).unwrap().mul(&x1).unwrap();
+        let h = P::from_u64(100).mul(&dd).unwrap().mul(&dd).unwrap().mul(&dd).unwrap();
+        let keep_old = P::from_u64(W67_FEE_DENOMINATOR - old_fee.to_u128().unwrap() as u64);
+        let (bn, bd) = hops[1].marginal_rate().unwrap();
+        let old_num = x1.mul(&g.mul(&x0).unwrap().add(&h).unwrap()).unwrap().mul(&keep_old).unwrap().mul(&bn).unwrap();
+        let old_den = x0.mul(&g.mul(&x1).unwrap().add(&h).unwrap()).unwrap().mul(&P::from_u64(W67_FEE_DENOMINATOR)).unwrap().mul(&bd).unwrap();
+        assert!(old_num <= old_den, "the old pre-filter rejected a profitable cycle");
+        let cyc = json!({"hops":[curve, back],"maxBorrow":(1_000_000 * E18).to_string(),"weiNumerator":"1","weiDenominator":"1"});
+        let input = json!({"cycles":[cyc],"lenders":[{"kind":"BALANCER","capacity":"1000000000000000000000000000000"}],"gasUnits":"1","baseFeePerGasWei":"1"});
+        let out: Value = serde_json::from_str(&multihop_cycle_eval_and_size_json(&input.to_string()).unwrap()).unwrap();
+        assert_eq!(get(&out["best"], "netProfitWei"), "821127422275682538460");
+    }
+
+    #[test]
+    fn p2_5_v4_requires_fee_ppm() {
+        let e = parse_venue(&json!({"kind":"v4","sqrtPriceX96":(1u128 << 96).to_string(),"liquidity":"1","zeroForOne":true}), "x").unwrap_err();
+        assert!(e.contains("feePpm"), "{e}");
+    }
+
+    #[test]
+    fn p2_6_provider_null_and_absent_sort_like_js_string() {
+        // two identical MORPHO lenders: JS sorts String(null) = "null" before String(undefined) = "undefined"
+        let mut b = batch(vec![dai_usdc_wbtc_dai()]);
+        b["lenders"] = json!([{"kind":"MORPHO","capacity":(300_000 * E18).to_string()},
+                              {"kind":"MORPHO","capacity":(300_000 * E18).to_string(),"provider":null}]);
+        let out: Value = serde_json::from_str(&multihop_cycle_eval_and_size_json(&b.to_string()).unwrap()).unwrap();
+        assert_eq!(get(&out["best"], "lenderIndex"), "1");
+        let ls = parse_lenders(&b["lenders"], "l").unwrap();
+        assert_eq!((ls[0].provider.as_str(), ls[1].provider.as_str()), ("undefined", "null"));
+    }
+
+    #[test]
+    fn p2_7_max_borrow_message_names_the_real_bound() {
+        let mut c = dai_usdc_wbtc_dai();
+        c["maxBorrow"] = json!((1u128 << 120).to_string());
+        let out: Value = serde_json::from_str(&multihop_cycle_eval_and_size_json(&batch(vec![c]).to_string()).unwrap()).unwrap();
+        assert_eq!(get(&out["cycles"][0], "status"), "refused");
+        assert!(get(&out["cycles"][0], "reason").contains("[1, 2^120 - 1]"));
+        let mut c = dai_usdc_wbtc_dai();
+        c["maxBorrow"] = json!(((1u128 << 120) - 1).to_string());
+        let out: Value = serde_json::from_str(&multihop_cycle_eval_and_size_json(&batch(vec![c]).to_string()).unwrap()).unwrap();
+        assert_ne!(get(&out["cycles"][0], "status"), "refused");
+    }
+
+    #[test]
+    fn p2_8_duplicate_pool_ids_refuse_the_cycle() {
+        let with_ids = |a: &str, b: &str, c: &str| {
+            let mut cyc = dai_usdc_wbtc_dai();
+            cyc["hops"][0]["poolId"] = json!(a);
+            cyc["hops"][1]["address"] = json!(b);
+            cyc["hops"][2]["poolId"] = json!(c);
+            cyc
+        };
+        let cycles = vec![
+            with_ids("0xAbC", "0xdef", " 0xabc "), // poolId repeats after trim + lowercase
+            with_ids("0xabc", "0xdef", "0x123"),   // distinct ids: priced normally
+            with_ids("", "0xdef", ""),             // empty ids are ignored
+        ];
+        let out: Value = serde_json::from_str(&multihop_cycle_eval_and_size_json(&batch(cycles).to_string()).unwrap()).unwrap();
+        let st: Vec<&str> = out["cycles"].as_array().unwrap().iter().map(|c| get(c, "status")).collect();
+        assert_eq!(st, ["refused", "sized", "sized"]);
+        assert!(get(&out["cycles"][0], "reason").contains("0xabc"));
+        let mut bad = dai_usdc_wbtc_dai();
+        bad["hops"][0]["poolId"] = json!(7);
+        assert!(multihop_cycle_eval_and_size_json(&batch(vec![bad]).to_string()).is_err());
     }
 
     #[test]

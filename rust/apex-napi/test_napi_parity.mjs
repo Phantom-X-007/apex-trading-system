@@ -1589,7 +1589,7 @@ function main() {
   } else {
     console.log(`[APEX-NAPI PARITY PASS] ${summary.allKernelsVerified}/${ALL_KERNELS.length} kernels (${summary.kernelsVerified} core + ${summary.stageKernelsVerified} stage), ${summary.vectorsTotal} vectors (${passedCount} value parity, ${refusalCount} refusal parity), 0 mismatches`);
     console.log(`  stage kernel randomized sweep: ${stageSweep.vectors} vectors (${stageSweep.refusals} refusals), ${stageSweep.mismatches} native vs JS twin mismatches`);
-    console.log(`  w67max kernels: curve ${w67.curve.cases} cases (${w67.curve.refusals} refusals), split ${w67.split.cases} cases (${w67.split.feasible} feasible, ${w67.split.splitWins} multi-venue), cycles ${w67.cycles.cycles} in ${w67.cycles.batches} batches (${w67.cycles.sized} sized, ${w67.cycles.prefilterRejects} pre-filter rejects), ${w67.mismatches} native vs JS twin mismatches`);
+    console.log(`  w67max kernels: curve ${w67.curve.cases} cases (${w67.curve.refusals} refusals), split ${w67.split.cases} cases (${w67.split.feasible} feasible, ${w67.split.splitWins} multi-venue), cycles ${w67.cycles.cycles} in ${w67.cycles.batches} batches (${w67.cycles.sized} sized, ${w67.cycles.prefilterRejects} pre-filter rejects), review regressions ${w67.regressions.cases}, ${w67.mismatches} native vs JS twin mismatches`);
     for (const [k, r] of Object.entries(w67.latency)) {
       console.log(`    ${k.padEnd(40)} p50=${String(r.p50_us).padStart(9)} us  p95=${String(r.p95_us).padStart(9)} us  p99=${String(r.p99_us).padStart(9)} us`);
     }

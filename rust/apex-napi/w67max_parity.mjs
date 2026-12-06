@@ -100,6 +100,38 @@ export function makeJsVenue(spec) {
   throw new RangeError("unknown venue kind");
 }
 
+/**
+ * Twin of `v4_first_active_sqrt`: the sqrt price where input first trades, walking like runUniV4MultiTick (ticks at the
+ * current price are crossed first; zero-liquidity stretches jump to the next tick). `null` when nothing can trade.
+ */
+function v4FirstActiveSqrt(spec) {
+  const q = makeUniV4MultiTickQuote(spec);
+  const limit = q.sqrtPriceLimitX96;
+  const ticks = q.ticks;
+  const zeroForOne = spec.zeroForOne;
+  let s = BigInt(spec.sqrtPriceX96);
+  let liq = BigInt(spec.liquidity);
+  if (zeroForOne ? limit >= s : limit <= s) return null;
+  for (let i = 0; ; i++) {
+    if (s === limit) return null;
+    const tick = i < ticks.length && (zeroForOne ? ticks[i][0] >= limit : ticks[i][0] <= limit) ? ticks[i] : null;
+    const target = tick === null ? limit : tick[0];
+    if (target !== s && liq > 0n) return s;
+    if (tick === null) return null;
+    s = target;
+    liq = zeroForOne ? liq - tick[1] : liq + tick[1];
+    if (liq < 0n || liq > U128_MAX) return null;
+  }
+}
+
+/** Canonical hop pool id (poolId, else address; trimmed, lowercased); null when absent or empty. */
+function hopPoolId(spec) {
+  const raw = spec.poolId ?? spec.address;
+  if (raw === undefined || raw === null) return null;
+  const id = String(raw).trim().toLowerCase();
+  return id === "" ? null : id;
+}
+
 /** Exact marginal output/input rational at zero size (twin of `Venue::marginal_rate`). */
 function jsMarginalRate(spec) {
   if (spec.kind === "v2") {
@@ -107,9 +139,10 @@ function jsMarginalRate(spec) {
     return [BigInt(spec.reserveOut) * (PPM - fee), BigInt(spec.reserveIn) * PPM];
   }
   if (spec.kind === "v4" || spec.kind === "v3") {
-    if (BigInt(spec.liquidity) === 0n) return [0n, 1n];
-    const fee = BigInt(spec.feePpm ?? 0n) + BigInt(spec.hookFeePpm ?? 0n);
-    const s2 = BigInt(spec.sqrtPriceX96) ** 2n;
+    const s = v4FirstActiveSqrt(spec);
+    if (s === null) return [0n, 1n];
+    const fee = BigInt(spec.feePpm) + BigInt(spec.hookFeePpm ?? 0n);
+    const s2 = s ** 2n;
     return spec.zeroForOne ? [s2 * (PPM - fee), Q192 * PPM] : [Q192 * (PPM - fee), s2 * PPM];
   }
   const xp = spec.xp ?? balancesToXp(spec.balances, { rates: spec.rates });
@@ -121,7 +154,9 @@ function jsMarginalRate(spec) {
   for (const x of xp) g *= x;
   const h = 100n * D ** (n + 1n);
   const { i, j } = spec;
-  const f = dynamicFee(xp[i], xp[j], fee, spec.offpegFeeMultiplier ?? 0n);
+  const offpeg = spec.offpegFeeMultiplier ?? 0n;
+  // Off-peg rebalancing (xp[i] < xp[j]) lowers the dynamic fee as dx grows: use its floor, the base fee.
+  const f = xp[i] < xp[j] && offpeg > FEE_DEN ? fee : dynamicFee(xp[i], xp[j], fee, offpeg);
   const keep = FEE_DEN > f ? FEE_DEN - f : 0n;
   const ri = spec.rates ? spec.rates[i] : 1n;
   const rj = spec.rates ? spec.rates[j] : 1n;
@@ -135,6 +170,11 @@ export function jsCycleBatch(input) {
   let best = null;
   input.cycles.forEach((c, ci) => {
     const index = BigInt(ci);
+    const ids = c.hops.map(hopPoolId).filter((x) => x !== null);
+    if (new Set(ids).size !== ids.length) {
+      rows.push({ index, status: "refused" });
+      return;
+    }
     if (prefilter) {
       let num = 1n;
       let den = 1n;
@@ -476,6 +516,87 @@ function latency(fn, { warmup = 200, samples = 1000 } = {}) {
   return { p50_us: at(0.5), p95_us: at(0.95), p99_us: at(0.99) };
 }
 
+// ------------------------------------------------------------------------------------------------ review regressions
+const S0 = 1n << 96n;
+const deadV4 = () => ({ kind: "v4", sqrtPriceX96: S0, liquidity: 0n, zeroForOne: true, feePpm: 3000n });
+const liveV2 = () => ({ kind: "v2", reserveIn: 10n ** 30n, reserveOut: 10n ** 30n, feePpm: 3000n });
+const DAI_CYCLE_LENDERS = [{ kind: "AAVE", capacity: 10n ** 30n }];
+
+function regressionBatch(cycles, extra = {}) {
+  return { cycles, lenders: DAI_CYCLE_LENDERS, gasUnits: 450_000n, baseFeePerGasWei: 5_000_000_000n, ...extra };
+}
+
+/** One check per review item: native and JS twin must agree, and the native result must be the fixed behaviour. */
+export function runReviewRegressions(bridge, fail) {
+  const out = { cases: 0, mismatches: 0 };
+  const check = (label, nativeFn, jsFn, input, expect) => {
+    const r = both(nativeFn, jsFn, input);
+    out.cases += 1;
+    if (r.n.ok !== r.j.ok || (r.n.ok && JSON.stringify(r.n.value) !== JSON.stringify(r.j.value))) {
+      out.mismatches += 1;
+      fail(`regression ${label}`, input, r);
+    }
+    expect(r.n);
+  };
+  const U = U128_MAX;
+  // P0-1: [live_v2, dead_v4] (k = 2) and [dead, live, dead] (k = 3) at amountIn == u128::MAX
+  check("P0-1 k=2", bridge.split_swap_waterfill_quote, jsSplit, { amountIn: U, pools: [liveV2(), deadV4()] },
+    (n) => assert.deepEqual(n.value.allocations, [U.toString(), "0"]));
+  check("P0-1 k=3", bridge.split_swap_waterfill_quote, jsSplit, { amountIn: U, pools: [deadV4(), liveV2(), deadV4()] },
+    (n) => assert.deepEqual(n.value.allocations, ["0", U.toString(), "0"]));
+  // P1-2: 10^36 V2 reserves (numerator > 256 bits) in a split and in a cycle
+  const deep = (fee, extra = 0n) => ({ kind: "v2", reserveIn: 10n ** 36n, reserveOut: 10n ** 36n + extra, feePpm: fee });
+  check("P1-2 split", bridge.split_swap_waterfill_quote, jsSplit, { amountIn: 10n ** 36n, pools: [deep(3000n), deep(500n, 7n)] },
+    (n) => assert.ok(n.value.feasible && n.value.outputs.every((o) => o !== "0")));
+  check("P1-2 cycle", bridge.multihop_cycle_eval_and_size, jsCycleBatch,
+    regressionBatch([{ hops: [deep(500n, 10n ** 34n), deep(500n)], maxBorrow: 10n ** 35n, weiNumerator: 1n, weiDenominator: 10n ** 9n }],
+      { lenders: [{ kind: "BALANCER", capacity: 10n ** 36n }], gasUnits: 1n, baseFeePerGasWei: 1n }),
+    (n) => assert.equal(n.value.cycles[0].status, "sized"));
+  // P1-3: V4 hop at liquidity 0 with an activating tick at s0
+  const v4Zero = { kind: "v4", sqrtPriceX96: S0, liquidity: 0n, zeroForOne: true, feePpm: 500n,
+    ticks: [{ sqrtPriceX96: S0, liquidityNet: -(10n ** 24n) }] };
+  check("P1-3", bridge.multihop_cycle_eval_and_size, jsCycleBatch,
+    regressionBatch([{ hops: [v4Zero, { kind: "v2", reserveIn: 10n ** 27n, reserveOut: 10n ** 27n + 10n ** 25n, feePpm: 500n }],
+      maxBorrow: 1_000n * E18, weiNumerator: 1n, weiDenominator: 1n }], { gasUnits: 1n, baseFeePerGasWei: 1n }),
+    (n) => assert.equal(n.value.cycles[0].status, "sized"));
+  // P1-4: off-peg rebalancing Curve NG hop (xp[i] < xp[j], 10x multiplier)
+  check("P1-4", bridge.multihop_cycle_eval_and_size, jsCycleBatch,
+    regressionBatch([{ hops: [
+      { kind: "curve", i: 0, j: 1, xp: [2_000_000n * E18, 8_000_000n * E18], amp: 100_000n, fee1e10: 100_000_000n, offpegFeeMultiplier: 100_000_000_000n },
+      { kind: "v2", reserveIn: 10n ** 36n, reserveOut: 1_012_023_739_409_917_026_480_598_805_101_370_874n, feePpm: 0n }],
+      maxBorrow: 1_000_000n * E18, weiNumerator: 1n, weiDenominator: 1n }],
+      { lenders: [{ kind: "BALANCER", capacity: 10n ** 30n }], gasUnits: 1n, baseFeePerGasWei: 1n }),
+    (n) => assert.equal(n.value.best.netProfitWei, "821127422275682538460"));
+  // P2-5: a V4 venue without feePpm is refused on both sides
+  const noFee = { kind: "v4", sqrtPriceX96: S0, liquidity: 10n ** 24n, zeroForOne: true };
+  check("P2-5", bridge.split_swap_waterfill_quote, jsSplit, { amountIn: E18, pools: [noFee, liveV2()] },
+    (n) => assert.equal(n.ok, false));
+  // P2-6: provider null sorts as "null" before an absent provider ("undefined")
+  check("P2-6", bridge.multihop_cycle_eval_and_size, jsCycleBatch,
+    regressionBatch([{ ...daiUsdcWbtcCycle(), lenders: [
+      { kind: "MORPHO", capacity: 300_000n * E18 }, { kind: "MORPHO", capacity: 300_000n * E18, provider: null }] }]),
+    (n) => assert.equal(n.value.best.lenderIndex, "1"));
+  // P2-7: maxBorrow = 2^120 refused, 2^120 - 1 accepted (identical status on both sides)
+  check("P2-7", bridge.multihop_cycle_eval_and_size, (input) => {
+    const res = jsCycleBatch({ ...input, cycles: [input.cycles[1]] });
+    return { ...res, cycles: [{ index: 0n, status: "refused" }, { ...res.cycles[0], index: 1n }], best: res.best && { ...res.best, cycleIndex: 1n }, evaluated: 2n };
+  }, regressionBatch([{ ...daiUsdcWbtcCycle(), maxBorrow: 1n << 120n }, { ...daiUsdcWbtcCycle(), maxBorrow: (1n << 120n) - 1n }]),
+    (n) => {
+      assert.equal(n.value.cycles[0].status, "refused");
+      assert.notEqual(n.value.cycles[1].status, "refused");
+    });
+  // P2-8: duplicate canonical pool ids within one cycle refuse that cycle only
+  const ids = (a, b, c) => {
+    const cyc = daiUsdcWbtcCycle();
+    cyc.hops = [{ ...cyc.hops[0], poolId: a }, { ...cyc.hops[1], address: b }, { ...cyc.hops[2], poolId: c }];
+    return cyc;
+  };
+  check("P2-8", bridge.multihop_cycle_eval_and_size, jsCycleBatch,
+    regressionBatch([ids("0xAbC", "0xdef", " 0xabc "), ids("0xabc", "0xdef", "0x123"), ids("", "0xdef", "")]),
+    (n) => assert.deepEqual(n.value.cycles.map((c) => c.status), ["refused", "sized", "sized"]));
+  return out;
+}
+
 // ------------------------------------------------------------------------------------------------ the sweep
 export function runW67MaxParity(bridge, { curveCases = 1_500, splitCases = 300, batches = 4, batchSize = 120, seed = 0x5eed_6805 } = {}) {
   assert.equal(bridge.w67maxLoaded, true, `Expected the w67max kernel group to load (${bridge.w67maxLoadReason})`);
@@ -556,7 +677,10 @@ export function runW67MaxParity(bridge, { curveCases = 1_500, splitCases = 300, 
     }
   }
 
-  // 4. latency (hrtime.bigint) on representative inputs
+  // 4. PR #724 review regressions: every item checked native vs JS twin, plus the expected native outcome.
+  report.regressions = runReviewRegressions(bridge, fail);
+
+  // 5. latency (hrtime.bigint) on representative inputs
   const lat = {};
   const curveVec = { i: 0, j: 1, dx: 1_000n * 10n ** 6n, balances: [10n ** 30n, 10n ** 18n], rates: [E18, 10n ** 30n], A: 2_000n, fee1e10: 1_000_000n, offpegFeeMultiplier: 20_000_000_000n };
   lat.curve_stableswap_ng_quote = latency(() => bridge.curve_stableswap_ng_quote(curveVec));
@@ -570,7 +694,7 @@ export function runW67MaxParity(bridge, { curveCases = 1_500, splitCases = 300, 
   const jsBatchUs = latency(() => jsCycleBatch(batch), { warmup: 1, samples: 5 });
   report.latency = lat;
   report.jsTwinLatency = { multihop_cycle_eval_and_size_100cycles: jsBatchUs };
-  report.mismatches = report.curve.mismatches + report.split.mismatches + report.cycles.mismatches;
+  report.mismatches = report.curve.mismatches + report.split.mismatches + report.cycles.mismatches + report.regressions.mismatches;
   return report;
 }
 
