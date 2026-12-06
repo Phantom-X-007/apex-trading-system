@@ -4,8 +4,11 @@ Run from the repository root with Node 22 (zero external npm dependencies — No
 
 **Deploying this folder on its own:** `sui_keeper.mjs` imports 2 files from sibling folders, so copy them next to `sui_mev_bot/` at the same relative paths: `deploy/multichain_route_cache_engine.mjs` and `keepers_evm/soak_metrics.mjs` (both dependency-free). Without them the keeper stops at start-up with `ERR_MODULE_NOT_FOUND`. State defaults to `../state/paper/` beside the folder (`SUI_MEV_STATE_DIR`, `SUI_MEV_SIGNER_LOCK_DIR` and `--state-dir` move it). Rehearse disarmed first: `node sui_keeper.mjs --once` prints one JSON report and exits `0` (`SCAN_COMPLETE` / `NO_CANDIDATES` / `HALT`), `1` on a failed scan, `2` on a refused configuration.
 
+**Offline sample (`--sample`, implies `--once`):** with no endpoint at all, run one full disarmed cycle on the shipped config. Before any client exists the keeper swaps in the offline fixture transport and candidate feed from `sui_sample_fixture.mjs` (the unit-test chain data: checkpoint 42, reference gas price 750, two 2 SUI gas coins, fixture operator / treasury addresses, simulation results) and runs the real scan → simulate → gate → plan path. No socket is opened, no signer is built and nothing is sent. It writes `keeper_status.json` and `keeper_status.sample.json`, prints the report with a `sample` block (`candidatesFound`, `plansBuilt`, `refusals` by reason, `transportCalls`) and exits `0` on `SCAN_COMPLETE`. The fixture has 4 candidates: 1 plans, and 3 are refused (`STALE_CANDIDATE`, `NET_PROFIT_BELOW_MINIMUM`, `SIMULATION_REVERTED`). `--sample` exits `2` when `SUI_MEV_LIVE_ARMED` is anything but unset / `0`, and with `--stream`. Every scan now also counts its refused candidates by reason in `keeper_status.json` (`rejectionReasons`).
+
 ~~~shell
 node --test "sui_mev_bot/test/unit/*.test.mjs"
+node sui_mev_bot/sui_keeper.mjs --sample --once
 node sui_mev_bot/sui_keeper.mjs --once
 node sui_mev_bot/sui_keeper.mjs --poll-ms 250
 node sui_mev_bot/sui_keeper.mjs --stream --poll-ms 250

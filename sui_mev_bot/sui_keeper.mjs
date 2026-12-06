@@ -49,6 +49,7 @@ import {
 import { digestBytes, sameTypeTag } from './sui_bcs_ptb.mjs';
 import { loadSuiKeypairFromEnv } from './sui_ed25519_signer.mjs';
 import { createSuiLiveCandidateProducer, loadSuiRouteRegistry } from './sui_live_candidate_producer.mjs';
+import { createSuiSampleFixture } from './sui_sample_fixture.mjs';
 import {
   BPS as MC_BPS,
   DeterministicFailureCache,
@@ -112,6 +113,12 @@ const stringify = (value) => JSON.stringify(value, (_, entry) => typeof entry ==
 
 function error(message) { return new Error(redactUrl(message)); }
 function amount(value, label, minimum = 1n) { return exactUint(value, label, minimum); }
+/** One refused candidate, counted under its gate reason (`rejectionReasons` in keeper_status.json; observation only). */
+function refuse(report, reason) {
+  report.rejected += 1;
+  report.rejectionReasons ??= {};
+  report.rejectionReasons[reason] = (report.rejectionReasons[reason] ?? 0) + 1;
+}
 
 export function loadSuiConfig(env = process.env) {
   const armed = env.SUI_MEV_LIVE_ARMED ?? '0';
@@ -1386,7 +1393,7 @@ export function createSuiKeeper({
     if (lease.reserved) {
       dryRunLeaseIds.push(opts.ptbId);
     } else {
-      report.rejected += 1;
+      refuse(report, lease.reasons?.[0] ?? 'GAS_POOL_RESERVE_FAILED');
       report.gasPoolRejected = lease.reasons;
       report.gasPoolStatus = activeGasPool.poolStatus();
     }
@@ -1702,7 +1709,7 @@ export function createSuiKeeper({
         const prescreen = prescreenDeepBookCandidate(entry);
         if (!prescreen.passed) {
           report.prescreenedOut += 1;
-          report.rejected += 1;
+          refuse(report, prescreen.reason ?? 'DEEPBOOK_PRESCREEN_FAILED');
           continue;
         }
 
@@ -1718,7 +1725,7 @@ export function createSuiKeeper({
             gasPrice, config, ...(descriptorRoute ? { valuation: descriptorRoute.valuation } : {}),
           });
           if (!optEval.ok || !optEval.optimization) {
-            report.rejected += 1;
+            refuse(report, optEval.reason ?? 'OPTIMIZER_NO_PROFITABLE_LENDER');
             optimizerRejections.push({
               index: idx,
               id: entryId,
@@ -1795,7 +1802,7 @@ export function createSuiKeeper({
           // executable PTB BEFORE Wave-0 lane scheduling, gas leasing, or counting in `report.profitable`!
           if (config.liveArmed && seamRequiresCompiledPtb) {
             ptbBytesRejectedCount += 1;
-            report.rejected += 1;
+            refuse(report, 'PTB_BYTES_REQUIRED');
             optimizerRejections.push({
               index: idx,
               id: entryId,
@@ -1805,7 +1812,7 @@ export function createSuiKeeper({
           }
           const grossEdgeMist = optimization.grossProfitMist;
           if (grossEdgeMist <= 0n || optimization.netProfitMist < config.minNetProfitMist) {
-            report.rejected += 1;
+            refuse(report, 'NET_PROFIT_BELOW_MINIMUM');
             optimizerRejections.push({
               index: idx,
               id: entryId,
@@ -1841,7 +1848,7 @@ export function createSuiKeeper({
 
         throw error('Invalid Sui candidate kind');
       } catch (err) {
-        report.rejected += 1;
+        refuse(report, err?.message === 'Stale Sui candidate' ? 'STALE_CANDIDATE' : 'CANDIDATE_INVALID');
         if (config.optimizerEnabled) {
           optimizerRejections.push({
             index: idx,
@@ -1928,7 +1935,7 @@ export function createSuiKeeper({
           id: item.entry?.id ?? item.entry?.routeId ?? `sui_opt_${head.seq.toString()}_${item.index + 1}`,
           reason: refused,
         };
-        report.rejected += 1;
+        refuse(report, refused);
         report.gasPoolRejected = [refused];
         candidateObjectRejections.push(rejection);
         if (config.optimizerEnabled) optimizerRejections.push(rejection);
@@ -1982,7 +1989,7 @@ export function createSuiKeeper({
 
       for (const sim of simOutcomes) {
         if (!sim.ok) {
-          report.rejected += 1;
+          refuse(report, 'SIMULATION_FAILED');
           continue;
         }
         const { item, inspection } = sim;
@@ -2005,7 +2012,7 @@ export function createSuiKeeper({
             maxAgeMs: config.maxAgeMs,
           });
           if (!quote.ok) {
-            report.rejected += 1;
+            refuse(report, quote.reason ?? 'NET_PROFIT_BELOW_MINIMUM');
             continue;
           }
           profitableCandidates.push({
@@ -2018,7 +2025,7 @@ export function createSuiKeeper({
             optimization: item.optimization ?? null,
           });
         } catch {
-          report.rejected += 1;
+          refuse(report, 'SIMULATED_PROFIT_UNREADABLE');
         }
       }
     }
@@ -2062,7 +2069,7 @@ export function createSuiKeeper({
 
         if (cand.grossGasMist > config.maxGasBudgetMist) {
           budgetRejectedCount += 1;
-          report.rejected += 1;
+          refuse(report, 'SIMULATED_GAS_ABOVE_BUDGET');
           optimizerRejections.push({ index: cand.item.index, id: oppId, reason: 'SIMULATED_GAS_ABOVE_BUDGET' });
           continue;
         }
@@ -2070,7 +2077,7 @@ export function createSuiKeeper({
         const bidInfo = competitiveGasBid(gasPrice, cand, config);
         if (bidInfo.congestionFloorMist > 0n && !bidInfo.clearsCongestionFloor) {
           congestionRejectedCount += 1;
-          report.rejected += 1;
+          refuse(report, 'CONGESTION_FLOOR_UNMET');
           optimizerRejections.push({
             index: cand.item.index,
             id: oppId,
@@ -2086,7 +2093,7 @@ export function createSuiKeeper({
             : (bidInfo.reason === 'GAS_ABOVE_BUDGET' ? 'SIMULATED_GAS_ABOVE_BUDGET' : bidInfo.reason);
           if (failReason === 'CONGESTION_FLOOR_UNMET') congestionRejectedCount += 1;
           if (failReason === 'SIMULATED_GAS_ABOVE_BUDGET') budgetRejectedCount += 1;
-          report.rejected += 1;
+          refuse(report, failReason);
           optimizerRejections.push({ index: cand.item.index, id: oppId, reason: failReason });
           continue;
         }
@@ -2096,7 +2103,7 @@ export function createSuiKeeper({
         if (reqBudget < bidInfo.projectedGrossGasMist) reqBudget = bidInfo.projectedGrossGasMist;
         if (reqBudget > config.maxGasBudgetMist) {
           budgetRejectedCount += 1;
-          report.rejected += 1;
+          refuse(report, 'SIMULATED_GAS_ABOVE_BUDGET');
           optimizerRejections.push({ index: cand.item.index, id: oppId, reason: 'SIMULATED_GAS_ABOVE_BUDGET' });
           continue;
         }
@@ -2186,7 +2193,7 @@ export function createSuiKeeper({
       }
       // An opportunity the scheduler itself refused is a rejected candidate with the scheduler's reason.
       for (const r of schedule.rejected ?? []) {
-        report.rejected += 1;
+        refuse(report, r.reason ?? 'SCHEDULER_REJECTED');
         optimizerRejections.push({ index: bidQualified[r.index]?.cand.item.index ?? r.index, id: r.id, reason: r.reason });
       }
 
@@ -3354,7 +3361,7 @@ export function scanMultiHopSuiBeamRoutes({
 // Strictly Disarmed CLI Entry Point (Exits 2 BEFORE Any Network or Disk I/O)
 // -----------------------------------------------------------------------------
 
-const CLI_USAGE = 'Usage: node sui_keeper.mjs [--once] [--poll-ms <ms>] [--stream] [--concurrency <1..32>] [--state-dir <dir>] [--help]';
+const CLI_USAGE = 'Usage: node sui_keeper.mjs [--once] [--sample] [--poll-ms <ms>] [--stream] [--concurrency <1..32>] [--state-dir <dir>] [--help]';
 
 const ONCE_SUCCESS_REASONS = new Set(['SCAN_COMPLETE', 'NO_CANDIDATES', 'HALT', 'SUBMISSION_CONFIRMED']);
 
@@ -3476,6 +3483,38 @@ async function runArmedCli({ once, streamMode, pollMs, effectiveEnv, deps, stdou
   }
 }
 
+/**
+ * Offline `--sample` cycle (disarmed only): the fixture transport and candidate feed of `sui_sample_fixture.mjs` are
+ * injected before any client exists, so no endpoint is contacted; no signer is built and nothing is sent. Runs one real
+ * scan -> simulate -> gate -> plan tick, writes keeper_status.json + keeper_status.sample.json, exits 0 on SCAN_COMPLETE.
+ */
+async function runSampleCli({ effectiveEnv, stdout }) {
+  const sample = createSuiSampleFixture();
+  const config = loadSuiConfig({ ...effectiveEnv, ...sample.env });
+  const keeper = createSuiKeeper({ config, rpc: sample.rpc, candidates: sample.candidates, now: sample.now });
+  const report = await keeper.tick();
+  const refusals = { ...(report.rejectionReasons ?? {}) };
+  if (report.reverted > 0) refusals.SIMULATION_REVERTED = report.reverted;
+  const summary = {
+    offlineFixture: true,
+    candidatesFound: report.candidates,
+    plansBuilt: report.profitable,
+    refused: report.rejected + report.reverted,
+    refusals,
+    submitted: report.submitted,
+    transportCalls: { ...sample.calls },
+  };
+  const ok = report.reason === 'SCAN_COMPLETE' && report.submitted === 0 && report.liveBroadcastCapable === false;
+  const payload = { ...report, sample: summary };
+  try {
+    writeAtomic(join(config.stateDir, 'keeper_status.sample.json'), `${stringify(payload)}\n`);
+  } catch {
+    payload.reason = 'TELEMETRY_WRITE_FAILED';
+  }
+  stdout(`${redactUrl(stringify(payload))}\n`);
+  return ok && payload.reason === 'SCAN_COMPLETE' ? 0 : 1;
+}
+
 export async function runCli(args = process.argv.slice(2), deps = {}) {
   const env = deps.env ?? process.env;
   const stdout = deps.stdout ?? ((line) => process.stdout.write(line));
@@ -3484,6 +3523,11 @@ export async function runCli(args = process.argv.slice(2), deps = {}) {
   // CRITICAL FAIL-CLOSED INVARIANT (before parsing args, reading disk, or opening network):
   // unset / "0" -> dry run; "1" -> only with every static live gate (key source, operator + distinct treasury, strict
   // HTTPS endpoints, candidate source, package allowlist); anything else -> exit 2.
+  // The offline --sample mode is disarmed-only: any arming value other than unset / "0" refuses it (exit 2, no I/O).
+  if (args.includes('--sample') && (env.SUI_MEV_LIVE_ARMED ?? '0') !== '0') {
+    stderr('SUI_MEV_LIVE_ARMED must be 0 for the offline --sample mode (refused)\n');
+    return DISARMED_EXIT_CODE;
+  }
   let arming;
   try {
     arming = enforceLiveArmingPreflight(env);
@@ -3497,6 +3541,7 @@ export async function runCli(args = process.argv.slice(2), deps = {}) {
   let pollMs = DEFAULT_POLL_MS;
   let concurrencyOverride = null;
   let stateDirOverride = null;
+  let sampleMode = false;
 
   try {
     for (let i = 0; i < args.length; i += 1) {
@@ -3504,6 +3549,9 @@ export async function runCli(args = process.argv.slice(2), deps = {}) {
         stdout(`${CLI_USAGE}\n`);
         return 0;
       } else if (args[i] === '--once') {
+        once = true;
+      } else if (args[i] === '--sample') {
+        sampleMode = true;
         once = true;
       } else if (args[i] === '--stream') {
         streamMode = true;
@@ -3520,6 +3568,10 @@ export async function runCli(args = process.argv.slice(2), deps = {}) {
         return DISARMED_EXIT_CODE;
       }
     }
+    if (sampleMode && streamMode) {
+      stderr('--sample cannot be combined with --stream\n');
+      return DISARMED_EXIT_CODE;
+    }
     if (pollMs < 50 || pollMs > 2_147_483_647) {
       stderr('Polling interval must be in [50, 2147483647] ms\n');
       return DISARMED_EXIT_CODE;
@@ -3534,6 +3586,7 @@ export async function runCli(args = process.argv.slice(2), deps = {}) {
   if (stateDirOverride !== null) effectiveEnv.SUI_MEV_STATE_DIR = stateDirOverride;
 
   if (arming.armed) return runArmedCli({ once, streamMode, pollMs, effectiveEnv, deps, stdout, stderr });
+  if (sampleMode) return runSampleCli({ effectiveEnv, stdout });
 
   const config = deps.config ?? loadSuiConfig(effectiveEnv);
   const keeper = deps.keeper ?? createSuiKeeper({
