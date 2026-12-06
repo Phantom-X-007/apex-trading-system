@@ -3,6 +3,8 @@
 //      no sizing source, so the fee used to be skipped entirely).
 //   2. Curve hydration never assumes 18 decimals when stored_rates() is unreadable.
 //   3. Scan latency: fee and pool reads run in one round trip; immutable CLMM token decimals are read once.
+//   4. STABLE_DEPEG_MIN_NET_PROFIT_USD is the live net-profit floor; a PSM stable that is the CLMM token1 is priced;
+//      bridged / suffixed spellings of a forbidden algorithmic stable are refused.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -22,6 +24,7 @@ import {
 } from "../../depeg_runner.mjs";
 import { isL2RollupChain } from "../../depeg_flashloan_optimizer.mjs";
 import { fetchClmmPoolOnChain, scanStableDepegs } from "../../psm_depeg_scanner.mjs";
+import { evaluateAtomicDepegRouteGate, evaluateRedemptionParArbGate, isForbiddenAlgoSymbol } from "../../redemption_par_arb_gate.mjs";
 import {
   FN_BALANCE_OF, FN_CURVE_A_PRECISE, FN_CURVE_FEE, FN_CURVE_GET_BALANCES, FN_CURVE_OFFPEG_FEE_MULT, FN_CURVE_STORED_RATES, FN_DECIMALS,
   FN_LIQUIDITY, FN_PSM_TIN, FN_PSM_TOUT, FN_SLOT0, abiDecode, abiEncode, createCircuitBreaker, getEip1559FeeWei, isqrt, selector,
@@ -312,6 +315,35 @@ describe("W69: Curve hydration never assumes 18 decimals", () => {
   it("a zero stored rate for one coin falls back to its configured decimals, else fails closed", async () => {
     const res = await scan(mockRpc({ storedRates: [10n ** 30n, 0n] }));
     assert.equal(res.results[0].skipReason, "RPC_POOL_READ_FAILED");
+  });
+});
+
+describe("W69: bridged / suffixed spellings of a forbidden algorithmic stable are refused", () => {
+  const env = { STABLE_DEPEG_LIVE_ARMED: "0" };
+  const atomic = (leg) => evaluateAtomicDepegRouteGate({
+    asset: leg, legs: [leg, "USDC"], regime: "DEPEG_PANIC_ALERT", depegBp: 900n, netProfitUsdMicro: 5_000_000n, netMarginBps: 10n, env,
+  });
+
+  it("atomic gate: UST.e / UST-WORMHOLE / axl_UST / USTC:1 at 900 bp are knife-catch blocked (were accepted)", () => {
+    for (const leg of ["UST", " ust ", "UST.e", "UST-WORMHOLE", "axl_UST", "USTC:1", "bridged/IRON"]) {
+      const g = atomic(leg);
+      assert.equal(g.accepted, false, leg);
+      assert.equal(g.hardKnifeCatchBlocked, true, leg);
+      assert.ok(g.reasons.includes("ALGORITHMIC_OR_UNBACKED_STABLECOIN_HARD_REFUSED"), leg);
+    }
+  });
+
+  it("no false positives: symbols that only contain the letters are still accepted", () => {
+    for (const leg of ["USDC", "USDC.e", "USDT0", "crvUSD", "USDbC", "AUSD", "sUSDe", "TRUST", "USTB"]) {
+      assert.equal(isForbiddenAlgoSymbol(leg), false, leg);
+      assert.equal(atomic(leg).accepted, true, leg);
+    }
+  });
+
+  it("the redemption-solvency gate uses the same match", () => {
+    const g = evaluateRedemptionParArbGate({ asset: "UST.e", redemptionRail: "SKY_PSM", parDiscountBps: 900n, env });
+    assert.ok(g.reasons.includes("ALGORITHMIC_OR_UNBACKED_STABLECOIN_HARD_REFUSED"));
+    assert.equal(g.hardKnifeCatchBlocked, true);
   });
 });
 

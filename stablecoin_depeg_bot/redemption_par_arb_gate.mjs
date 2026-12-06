@@ -97,6 +97,16 @@ export const FORBIDDEN_ALGO_ASSETS = Object.freeze(
   new Set(["UST", "USTC", "IRON", "TITAN", "USN", "USDN", "AMPL", "ESD", "BAC"]),
 );
 
+/**
+ * A symbol names a forbidden algorithmic asset when the whole symbol or any `.` `-` `_` `:` `/` separated part of it
+ * does: the bridged / wrapped spellings "UST.e", "UST-WORMHOLE", "axl_UST", "USTC:1" are the same asset as "UST" /
+ * "USTC" and used to pass an exact-match check.
+ */
+export function isForbiddenAlgoSymbol(symbol) {
+  const sym = typeof symbol === "string" ? symbol.trim().toUpperCase() : "";
+  return sym.split(/[^A-Z0-9]+/).some((part) => FORBIDDEN_ALGO_ASSETS.has(part));
+}
+
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 
@@ -369,7 +379,7 @@ export function evaluateRedemptionParArbGate({
   }
 
   // 1. Hard anti-knife-catching solvency & backing model checks
-  if (FORBIDDEN_ALGO_ASSETS.has(sym) || FORBIDDEN_BACKING_MODELS.has(modelKey) || algoFlag || !backedFlag) {
+  if (isForbiddenAlgoSymbol(sym) || FORBIDDEN_BACKING_MODELS.has(modelKey) || algoFlag || !backedFlag) {
     reasons.push("ALGORITHMIC_OR_UNBACKED_STABLECOIN_HARD_REFUSED");
     hardKnifeCatchBlocked = true;
   }
@@ -532,7 +542,7 @@ export function evaluateAtomicDepegRouteGate({
     reasons.push("BROKEN_PEG_CIRCUIT_BREAKER");
     hardKnifeCatchBlocked = true;
   }
-  if (syms.some((s) => FORBIDDEN_ALGO_ASSETS.has(s))) {
+  if (syms.some(isForbiddenAlgoSymbol)) {
     reasons.push("ALGORITHMIC_OR_UNBACKED_STABLECOIN_HARD_REFUSED");
     hardKnifeCatchBlocked = true;
   }
