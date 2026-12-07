@@ -237,3 +237,12 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
 - **One signer per key:** `state/paper/.signer_lock_<chainId>_<address>.lock`, the same lock mev_bot/v3 uses.
 - **Supervisor telemetry:** `keeper_status.json` carries `gas_balance_base_units` (exact wei) and `gasObservedAtMs` only while
   the operator balance reading is under 30 s old. A missing or stale reading omits both, so the fleet supervisor fails closed.
+- **Realized profit (W69):** while armed, the status of every bot on this signer carries a `realizedProfit` block
+  (`apex.realized_profit.v1`) beside `soakMetrics`. `soakMetrics.simulated*` is what scans estimated. `realizedProfit` is
+  what landed: for each chain with a V3 executor, `sweptByToken` sums the executor's own `ProfitSwept` logs in token base
+  units, `gasPaidWei` is the gas those transactions paid (rollup fee included), and `netNativeWei` is the native and
+  wrapped-native sweeps minus that gas. Other tokens stay in their own units (no price is applied). It is recorded once
+  per transaction hash in `realized_profit_<chainId>_<address>.json`, before the pending record is settled. A reverted
+  transaction, a log from another address and a malformed log record nothing. Gas burned by reverted transactions is
+  not in this block (the circuit breaker counts it). If the file is unreadable the next sweep is not settled until the
+  file is moved aside (`realizedProfit.chains.<id>.problem` says so).
