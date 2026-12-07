@@ -1424,9 +1424,34 @@ const sameAccount = (a, b) =>
   a === null || b === null ? a === b : a.owner === b.owner && a.executable === b.executable && a.data.equals(b.data);
 
 /**
+ * W69 #822 review fix 2: the Clock sysvars of the quorum views, as the KLend feed checks them (checkProviderClocks). Two
+ * views whose Clocks sit at the same slot (the Clock's own slot or its read's context slot) carry byte-identical Clocks;
+ * against the lowest Clock, slot, epoch and unix time never go back and time advances <= 1 s per slot (+1 s).
+ */
+function checkViewClocks(views) {
+  const clocks = views.map((v) => {
+    const acc = v.accounts.get(SYSVAR_CLOCK_ADDRESS);
+    return { acc, c: decodeClock(acc), ctx: v.accountSlots.get(SYSVAR_CLOCK_ADDRESS) };
+  });
+  const base = clocks.reduce((m, v) => (v.c.slot < m.c.slot ? v : m));
+  for (const v of clocks) {
+    if (v === base) continue;
+    if (v.c.slot === base.c.slot || v.ctx === base.ctx) {
+      if (!sameAccount(v.acc, base.acc)) refuse("SNAPSHOT_PROVIDER_DISAGREEMENT", `different Clock sysvars at slot ${v.c.slot}`);
+      continue;
+    }
+    const dSlot = v.c.slot - base.c.slot;
+    const dTime = v.c.unixTimestamp - base.c.unixTimestamp;
+    if (v.c.epoch < base.c.epoch || dTime < 0n || dTime > dSlot + 1n) {
+      refuse("SNAPSHOT_PROVIDER_DISAGREEMENT", `Clock not monotonic between slots ${base.c.slot} / ${v.c.slot} (time +${dTime} s)`);
+    }
+  }
+}
+
+/**
  * W69 quorum: every distinct provider builds its own view in parallel. Views more than maxSlotLag behind the newest head
  * are dropped (SNAPSHOT_STALE below 2). The snapshot is the view at the LOWEST remaining slot, and every other view must
- * list the same accounts with identical bytes (the Clock excepted: it moves every slot and is checked per view), so an
+ * list the same accounts with identical bytes (the Clock excepted: it moves every slot and is checked by checkViewClocks), so an
  * honest provider one slot ahead confirms it whenever the priced state did not change in between. One answering provider
  * is never a quorum: a lie is refused by the hostile view's own code, a silence as SNAPSHOT_QUORUM_UNMET.
  */
@@ -1455,6 +1480,7 @@ async function quorumSnapshotView(providers, cfg) {
       }
     }
   }
+  checkViewClocks(fresh);
   return { ...base, head };
 }
 

@@ -488,7 +488,8 @@ const tipRow = {
   },
   cells: {
     SINGLE_PROVIDER: refused("LIVE_TIP_FLOOR_JUMP", async () => {
-      // 0.5 / 0.6 / 0.9 SOL: > 20x the owner's fixed floors, so the fixed floors are used (a deflated triple likewise)
+      // 0.5 / 0.6 / 0.9 SOL: > 200x the owner's fixed floors, so the fixed floors are used (#822 review 2: a deflated
+      // triple only lowers the bid, never below Jito's minimum tip, so it is no longer a jump)
       return tipVerdict(jitoTipFloorFetch({ rows: [tipFloorRow({ p50: "0.5", p75: "0.6", p95: "0.9" })] }));
     }),
     FORKED_HEAD: na("one fixed endpoint: there is no second provider to disagree with (the SINGLE_PROVIDER cell)"),
@@ -707,6 +708,42 @@ test("W69 snapshot quorum 5. a missing answer is never agreement: an absent acco
   await assert.rejects(snap([solPersona.down(w), solPersona.honest(w)]), code("SNAPSHOT_QUORUM_UNMET"));
   await assert.rejects(snap([solPersona.honest(w), solPersona.down(w)]), code("SNAPSHOT_QUORUM_UNMET"));
   await assert.rejects(snap([solPersona.honest(w)]), code("SNAPSHOT_QUORUM_UNMET"));
+});
+
+test("W69 snapshot quorum 6 (#822 review 2). a different Clock at the SAME slot is refused, and no opportunity is produced", async () => {
+  const w = solWorld({ tick: DISLOCATED_TICK });
+  /** A provider whose Clock lies about the unix time by `dt` seconds (same slot, same epoch, every other byte honest). */
+  const clockLiar = (dt, lead = 0) =>
+    solPersona.forked(w, {
+      lead,
+      label: `clock${dt}`,
+      edit: (m) => m.set(W.SYSVAR_CLOCK_ADDRESS, (slot) => {
+        const c = clockAt(slot);
+        const data = Buffer.from(c.data);
+        data.writeBigInt64LE(data.readBigInt64LE(32) + BigInt(dt), 32);
+        return { ...c, data };
+      }),
+    });
+  for (const dt of [1, 3, -2]) {
+    for (const nodes of [[clockLiar(dt), solPersona.honest(w)], [solPersona.honest(w), clockLiar(dt)], [solPersona.honest(w), solPersona.honest(w), clockLiar(dt)]]) {
+      await assert.rejects(snap(nodes), code("SNAPSHOT_PROVIDER_DISAGREEMENT"), `Clock +${dt} s at position ${nodes.findIndex((n) => n.name === "forked")}`);
+    }
+    // the producer cycle refuses instead of pricing the real edge on an unconfirmed chain time
+    const r = await produce([clockLiar(dt), solPersona.honest(w)]);
+    assert.equal(r.ok, false);
+    assert.equal(r.reason, "SNAPSHOT_PROVIDER_DISAGREEMENT");
+    assert.equal(r.producedCount, 0);
+  }
+  // one slot apart, a Clock that goes back in time or jumps more than 1 s per slot (+1 s) is refused too
+  for (const dt of [-5, 3]) {
+    for (const nodes of [[clockLiar(dt, -1), solPersona.honest(w)], [solPersona.honest(w), clockLiar(dt, -1)]]) {
+      await assert.rejects(snap(nodes), code("SNAPSHOT_PROVIDER_DISAGREEMENT"), `Clock ${dt} s one slot behind`);
+    }
+  }
+  // honest baseline: identical Clocks at the same slot still produce the real edge
+  const ok = await produce([solPersona.honest(w), solPersona.honest(w)]);
+  assert.equal(ok.ok, true);
+  assert.ok(ok.producedCount >= 1);
 });
 
 test("W69 snapshot chain time: providers that agree on an old state are refused by the Clock's own time, not re-stamped as now", async () => {

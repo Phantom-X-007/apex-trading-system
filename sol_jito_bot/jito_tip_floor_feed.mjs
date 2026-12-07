@@ -16,8 +16,21 @@ export const DEFAULT_LIVE_TIP_FLOOR_REFRESH_MS = 10_000;
 export const DEFAULT_LIVE_TIP_FLOOR_TIMEOUT_MS = 2_500;
 /** A published floor above 1 SOL is treated as malformed (it is never a floor anyone should anchor on). */
 export const MAX_SANE_LIVE_TIP_FLOOR_LAMPORTS = 1_000_000_000n;
-/** Single-endpoint jump bound: live percentiles outside [anchor / ratio, anchor * ratio] fail closed to fixed floors. */
-export const DEFAULT_MAX_TIP_FLOOR_JUMP_RATIO = 20n;
+/**
+ * W69 #822 review 2. Measured on the public endpoint (2026-12-07, 152 read-only reads over 14 min): a new row every 26-34 s,
+ * already 38.5-70.7 s old when read. `maxAgeMs` (env) bounds the time since the last good fetch; this bounds the row's own `time` (its age at
+ * fetch plus the time since): the slowest observed row, one missed publish (+30 s) and a refresh (+10 s), rounded up.
+ */
+export const DEFAULT_LIVE_TIP_FLOOR_MAX_ROW_AGE_MS = 120_000;
+/**
+ * Upward bound against the owner's fixed floors: a live percentile above `fixed * ratio` falls back to the fixed floors
+ * (LIVE_TIP_FLOOR_JUMP). Measured genuine P95 reached 97x the default fixed P95 (0.0243 SOL); 200x is twice that. Past it,
+ * the fixed floors bid lower than the market: the bundle may not land, which costs nothing (zero revert burn). Below the
+ * band, one endpoint can lift the bid, but never past the share-of-profit cap and the profit floor. There is no lower ratio
+ * and no refresh-to-refresh step bound: genuine P75 sat 34x below the default fixed P75 and genuine P95 moved 637x between
+ * two consecutive rows. A lower floor only lowers the bid, and the tip engine never bids below Jito's 1000-lamport minimum.
+ */
+export const DEFAULT_MAX_TIP_FLOOR_JUMP_RATIO = 200n;
 const MAX_FUTURE_ROW_SKEW_MS = 5_000;
 const ISO_UTC_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 const MAX_BODY_CHARS = 65_536;
@@ -73,13 +86,11 @@ export function parseJitoTipFloorBody(body) {
   return Object.freeze(out);
 }
 
-function exceedsTipFloorJump(candidate, anchor, ratio) {
+function exceedsTipFloorJump(candidate, fixed, ratio) {
   if (ratio === null) return false;
   for (const [key] of FIELDS) {
-    const c = candidate[key];
-    const a = anchor?.[key];
-    if (typeof a !== "bigint" || a < 1n) continue;
-    if (c > a * ratio || c * ratio < a) return true;
+    const a = fixed?.[key];
+    if (typeof a === "bigint" && a >= 1n && candidate[key] > a * ratio) return true;
   }
   return false;
 }
@@ -145,6 +156,7 @@ export function createLiveTipFloorFeed({
   maxAgeMs = DEFAULT_LIVE_TIP_FLOOR_MAX_AGE_MS,
   refreshMs = DEFAULT_LIVE_TIP_FLOOR_REFRESH_MS,
   timeoutMs = DEFAULT_LIVE_TIP_FLOOR_TIMEOUT_MS,
+  maxRowAgeMs = DEFAULT_LIVE_TIP_FLOOR_MAX_ROW_AGE_MS,
   maxJumpRatio = DEFAULT_MAX_TIP_FLOOR_JUMP_RATIO,
   nowMs = () => Date.now(),
   monoNowMs = () => performance.now(),
@@ -155,6 +167,7 @@ export function createLiveTipFloorFeed({
   positiveInt(maxAgeMs, "maxAgeMs");
   positiveInt(refreshMs, "refreshMs");
   positiveInt(timeoutMs, "timeoutMs");
+  positiveInt(maxRowAgeMs, "maxRowAgeMs");
   if (maxJumpRatio !== null && (typeof maxJumpRatio !== "bigint" || maxJumpRatio < 1n)) {
     throw new RangeError("maxJumpRatio must be a positive BigInt or null");
   }
@@ -183,16 +196,9 @@ export function createLiveTipFloorFeed({
         stage = "LIVE_READ_MALFORMED";
         const parsed = parseJitoTipFloorBody(text);
         const wallAgeMs = nowMs() - parsed.rowTimeMs;
-        if (!Number.isFinite(wallAgeMs) || wallAgeMs > maxAgeMs || wallAgeMs < -MAX_FUTURE_ROW_SKEW_MS) {
+        if (!Number.isFinite(wallAgeMs) || wallAgeMs > maxRowAgeMs || wallAgeMs < -MAX_FUTURE_ROW_SKEW_MS) {
           stage = "LIVE_READ_STALE";
           throw new RangeError("tip floor row time is stale or future-skewed");
-        }
-        if (floors !== null && exceedsTipFloorJump(parsed, floors, maxJumpRatio)) {
-          stage = "LIVE_TIP_FLOOR_JUMP";
-          floors = null;
-          fetchedAtMono = null;
-          rowAgeAtFetchMs = 0;
-          throw new RangeError("tip floor refresh exceeded jump bound");
         }
         floors = parsed;
         fetchedAtMono = monoNowMs();
@@ -224,7 +230,7 @@ export function createLiveTipFloorFeed({
     }
     const age = monoNowMs() - fetchedAtMono;
     const ageMs = Number.isFinite(age) ? Math.floor(age) : null;
-    if (!Number.isFinite(age) || age < 0 || age + rowAgeAtFetchMs > maxAgeMs) {
+    if (!Number.isFinite(age) || age < 0 || age > maxAgeMs || age + rowAgeAtFetchMs > maxRowAgeMs) {
       return { floors: fixedFloors, status: { source: "fixed_fallback", reason: "LIVE_READ_STALE", ageMs, ...base } };
     }
     if (exceedsTipFloorJump(floors, fixedFloors, maxJumpRatio)) {

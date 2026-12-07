@@ -302,7 +302,7 @@ test("runner: no feed in --sample or when off (status says fixed_fallback / LIVE
   assert.equal(res.status.jitoEconomics.tipFloorP50Lamports, "15000");
 });
 
-test("W69 trust: stale or future row.time refuses as LIVE_READ_STALE, and single-provider floor jumps >20x refuse as LIVE_TIP_FLOOR_JUMP", async () => {
+test("W69 trust: stale or future row.time refuses as LIVE_READ_STALE; a floor > 200x above fixed refuses as LIVE_TIP_FLOOR_JUMP", async () => {
   const now = Date.parse("2026-12-06T06:00:00Z");
   const staleRow = harness({ responses: [body("1e-05", "5e-05", "2e-04", "2026-12-06T00:00:00Z")], nowMs: () => now });
   await staleRow.feed.refresh();
@@ -319,11 +319,15 @@ test("W69 trust: stale or future row.time refuses as LIVE_READ_STALE, and single
   assert.equal(spike.feed.resolve(FIXED).status.reason, "LIVE_TIP_FLOOR_JUMP");
   assert.deepEqual(spike.feed.resolve(FIXED).floors, FIXED);
 
-  const stepJump = harness({ responses: [body("3e-06", "5e-06", "2e-05"), body("1e-04", "3e-04", "4e-04")] });
+  // #822 review 2: no step bound (genuine P95 moved 637x between two rows); a step inside the band stays live, a step
+  // past 200x above fixed falls back by the band
+  const stepJump = harness({ responses: [body("3e-06", "5e-06", "2e-05"), body("1e-04", "6e-04", "8e-04"), body("1e-04", "6e-04", "0.06")] });
   await stepJump.feed.refresh();
   assert.equal(stepJump.feed.resolve(FIXED).status.source, "live");
-  await stepJump.feed.refresh(); // 60x step jump in P75 (5_000 -> 300_000, both within 20x of FIXED 60_000) fails closed to FIXED
-  assert.equal(stepJump.feed.resolve(FIXED).status.source, "fixed_fallback");
+  await stepJump.feed.refresh(); // 120x step in P75 (5_000 -> 600_000, 10x above FIXED 60_000)
+  assert.equal(stepJump.feed.resolve(FIXED).status.source, "live");
+  assert.equal(stepJump.feed.resolve(FIXED).floors.tipFloorP75Lamports, 600_000n);
+  await stepJump.feed.refresh(); // P95 60_000_000 > 200 x 250_000
   assert.equal(stepJump.feed.resolve(FIXED).status.reason, "LIVE_TIP_FLOOR_JUMP");
   assert.deepEqual(stepJump.feed.resolve(FIXED).floors, FIXED);
 });
