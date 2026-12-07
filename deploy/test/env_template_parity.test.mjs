@@ -16,33 +16,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
-const TEMPLATES = Object.freeze({
-  tokyo: "deploy/env_templates/stage1_7_tokyo.env.example",
-  eu: "deploy/env_templates/stage1_7_eu.env.example",
-});
+import { SOL_RELAY_ENV_NAMES, SOL_SNAPSHOT_WRITER_ENV_NAMES } from "../fleet_supervisor.mjs";
+// W69 env forwarding: the scanner (BOTS, the file walk, readsOf) and the template reader live in one shared module, so the
+// end-to-end forwarding test (tests/node/w69_env_forwarding_chain.test.mjs) pushes exactly these READS through compose /
+// systemd and the supervisor.
+import {
+  BOTS, CHAIN, COMPOSE_TEMPLATE_PATH, ROOT, SYSTEMD_TEMPLATE_PATH, TEMPLATES, documented, inNs, listFiles, readsOf, templateDoc,
+} from "../../tests/node/env_reads_scanner.mjs";
 
-// Which host runs which bot (deploy/fleet_supervisor.mjs profiles: tokyo = the Tokyo sleeves, eu-solana-meme = the two
-// Solana bots; deploy/compose.yml x-vps-profiles). `ns` mirrors the bot's CHILD_SECRET_POLICIES namespaces in
-// deploy/fleet_supervisor.mjs (the env names that belong to it). `signerPrefix` is the bot's keepers_evm/evm_live_signer.mjs
-// prefix. `chainHelpers` capture literals the bot turns into NAME_<chainId>.
-const BOTS = Object.freeze({
-  keepers_evm: { host: "tokyo", ns: [/^KEEPER_/], signerPrefix: "KEEPER" },
-  evm_hidden_edges_bot: { host: "tokyo", ns: [/^HIDDEN_EDGES_/, /^EULER_/, /^FIREPIT_/, /^MORPHO_/], signerPrefix: "HIDDEN_EDGES" },
-  oracle_rebase_bot: { host: "tokyo", ns: [/^ORACLE_REBASE_/, /^ORACLE_LAG_/, /^PENDLE_ARB_/, /^REBASE_ARB_/], signerPrefix: "ORACLE_REBASE" },
-  stablecoin_depeg_bot: { host: "tokyo", ns: [/^STABLE_DEPEG_/], signerPrefix: "STABLE_DEPEG" },
-  // univ4_fluid_live_plans.mjs parseChainAddressLists(env, "X") reads X_<chainId>
-  univ4_fluid_bot: { host: "tokyo", ns: [/^UNIV4_/, /^FLUID_/, /^OEV_/], signerPrefix: "UNIV4_FLUID",
-    chainHelpers: [/\bparseChainAddressLists\(\s*\w+\s*,\s*["']([A-Z][A-Z0-9_]+)["']\s*\)/g] },
-  sui_mev_bot: { host: "tokyo", ns: [/^APEX_SUI_/, /^SUI_MEV_/] },
-  hypercore_evm_arb: { host: "tokyo", ns: [/^HYPERCORE_ARB_/] },
-  // pga_runner.mjs loadConfig k("PGA_X") reads PGA_X_<chainId>
-  pga_gas_optimizer: { host: "tokyo", ns: [/^PGA_/], chainHelpers: [/\bk\(\s*["']([A-Z][A-Z0-9_]+)["']\s*\)/g] },
-  sol_jito_bot: { host: "eu", ns: [/^SOL_JITO_/, /^SOL_RPC_/, /^APEX_SOL_/, /^JITO_/] },
-  meme_jito_bot: { host: "eu", ns: [/^MEME_JITO_/] },
-});
+// BOTS (which host runs which bot, its namespaces, signer prefix and chainHelpers) is in tests/node/env_reads_scanner.mjs.
 
 // Read by a bot but deliberately left out of the templates. Every entry says why.
 const SECRET_INLINE = "inline secret: templates document only the *_FILE path form; a raw key never goes in a deploy env";
@@ -113,117 +96,6 @@ const PENDING = Object.freeze({
   KEEPER_SKY_CLIPPERS_FILE: { pr: "#791", kind: "template" },
   KEEPER_BACKRUN_MULTIHOP_POOLS_FILE: { pr: "#788", kind: "template" },
 });
-
-const SKIP_DIR = new Set(["node_modules", "test", "tests", "fixtures", "__fixtures__", "target", ".git", "__pycache__"]);
-const CODE_RE = /\.(?:mjs|js|cjs)$/;
-const isTestFile = (name) => /(?:^|[._-])(?:test|spec|fixture)s?(?:[._-]|$)/i.test(name);
-
-function listFiles(dir, re) {
-  const out = [];
-  const walk = (d) => {
-    let ents;
-    try {
-      ents = fs.readdirSync(d, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const ent of ents) {
-      if (ent.isDirectory()) {
-        if (!SKIP_DIR.has(ent.name)) walk(path.join(d, ent.name));
-      } else if (re.test(ent.name) && !isTestFile(ent.name)) {
-        out.push(path.join(d, ent.name));
-      }
-    }
-  };
-  walk(dir);
-  return out;
-}
-
-/** The bot's own code files plus every sibling-folder module they import (transitively), never mev_bot/ or a test. */
-function botFiles(bot) {
-  const seen = new Set();
-  const queue = listFiles(path.join(ROOT, bot), CODE_RE);
-  while (queue.length) {
-    const f = queue.pop();
-    if (seen.has(f)) continue;
-    seen.add(f);
-    const src = fs.readFileSync(f, "utf8");
-    for (const m of src.matchAll(/(?:from\s+|import\(\s*)["'](\.{1,2}\/[^"']+)["']/g)) {
-      const dep = path.resolve(path.dirname(f), m[1]);
-      if (CODE_RE.test(dep) && fs.existsSync(dep) && !isTestFile(path.basename(dep)) && !dep.includes(`${path.sep}mev_bot${path.sep}`)) queue.push(dep);
-    }
-  }
-  return [...seen];
-}
-
-const SIGNER_PREFIXES = new Set(Object.values(BOTS).map((s) => s.signerPrefix).filter(Boolean));
-const inNs = (name, ns) => ns.some((re) => re.test(name) && name.replace(re, "").length > 0);
-const CHAIN = "_<chainId>";
-
-/**
- * Env names a bot reads, as Map(name -> { file, generic }). Static: X.NAME / X?.NAME / X["NAME"] on any *env / *Env
- * object; a namespace-shaped string literal on a line that mentions env or inside a call opened up to two lines above
- * (intEnv(env, "NAME", ...)); `const K = "NAME"` read as env[K]. Patterns: the shared signer's `${P}_NAME[_${cid}]`
- * (generic "<PREFIX>_NAME[_<chainId>]", expanded with the bot's prefix) and a chainHelper literal (NAME_<chainId>).
- */
-function readsOf(bot) {
-  const spec = BOTS[bot];
-  const names = new Map();
-  const add = (n, f, generic = null) => {
-    if (!names.has(n)) names.set(n, { file: path.relative(ROOT, f).replace(/\\/g, "/"), generic });
-  };
-  const helperStems = new Map();
-  const consts = new Map();
-  const indexIdents = new Set();
-  for (const f of botFiles(bot)) {
-    const src = fs.readFileSync(f, "utf8");
-    for (const m of src.matchAll(/\b[A-Za-z_$]*[eE]nv\??\.([A-Z][A-Z0-9_]{2,})\b/g)) add(m[1], f);
-    for (const m of src.matchAll(/\b[A-Za-z_$]*[eE]nv\??\.?\[\s*(["'`])([A-Z][A-Z0-9_]{2,})\1\s*\]/g)) add(m[2], f);
-    for (const m of src.matchAll(/\b[A-Za-z_$]*[eE]nv\??\.?\[\s*([A-Za-z_$][\w$]*)\s*\]/g)) indexIdents.add(m[1]);
-    for (const m of src.matchAll(/\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*(["'`])([A-Z][A-Z0-9_]{3,})\2\s*;/g)) consts.set(m[1], [m[3], f]);
-    const lines = src.split("\n");
-    lines.forEach((line, i) => {
-      if (/env/i.test(lines.slice(Math.max(0, i - 2), i + 1).join("\n"))) {
-        for (const m of line.matchAll(/(["'`])([A-Z][A-Z0-9_]{3,})\1/g)) if (inNs(m[2], spec.ns)) add(m[2], f);
-      }
-      if (spec.signerPrefix) {
-        for (const m of line.matchAll(/`\$\{\s*(?:P|prefix)\s*\}((?:_[A-Z0-9]+)+)(_\$\{\s*(?:cid|chainId|id)\s*\})?`/g)) {
-          const tail = `${m[1]}${m[2] ? CHAIN : ""}`;
-          add(`${spec.signerPrefix}${tail}`, f, `<PREFIX>${tail}`);
-        }
-      }
-    });
-    for (const re of spec.chainHelpers ?? []) for (const m of src.matchAll(re)) if (!helperStems.has(m[1])) helperStems.set(m[1], f);
-  }
-  for (const id of indexIdents) if (consts.has(id)) add(...consts.get(id));
-  // a chainHelper literal (k("PGA_RPC_URLS")) is read as PGA_RPC_URLS_<chainId>; its bare name is not an input
-  for (const [stem, f] of helperStems) {
-    names.delete(stem);
-    add(`${stem}${CHAIN}`, f);
-  }
-  // a bare signer prefix ("UNIV4_FLUID") is an argument, not a variable
-  return new Map([...names].filter(([n]) => !SIGNER_PREFIXES.has(n) && inNs(n.replace(/_<chainId>$/, ""), spec.ns)));
-}
-
-function templateDoc(host) {
-  const text = fs.readFileSync(path.join(ROOT, TEMPLATES[host]), "utf8");
-  const lines = text.split(/\r?\n/);
-  const assigned = new Map(); // name -> { active, line, value }
-  lines.forEach((line, i) => {
-    const m = /^(#\s*)?([A-Z<][A-Za-z0-9_<>]*)=(.*)$/.exec(line);
-    if (m && !assigned.has(m[2])) assigned.set(m[2], { active: !m[1], line: i + 1, value: m[3] });
-  });
-  return { text, lines, assigned };
-}
-
-function documented(name, info, doc) {
-  if (doc.assigned.has(name)) return true;
-  if (info.generic && doc.assigned.has(info.generic)) return true;
-  if (!name.endsWith(CHAIN)) return false;
-  const stem = name.slice(0, -"<chainId>".length);
-  for (const n of doc.assigned.keys()) if (n.startsWith(stem) && /^\d+$/.test(n.slice(stem.length))) return true;
-  return false;
-}
 
 const READS = Object.fromEntries(Object.keys(BOTS).map((b) => [b, readsOf(b)]));
 const DOCS = Object.fromEntries(Object.keys(TEMPLATES).map((h) => [h, templateDoc(h)]));
@@ -343,4 +215,20 @@ test("templates name the fleet unit's real service user", () => {
     assert.ok(named.length > 0, `${TEMPLATES[host]} no longer names the service user`);
     for (const u of named) assert.equal(u, user, `${TEMPLATES[host]} says User=${u}; deploy/systemd/apex-mev-fleet.service runs User=${user}`);
   }
+});
+
+test("each template tells the operator to install it where compose and systemd load it", () => {
+  for (const [host, rel] of Object.entries(TEMPLATES)) {
+    const doc = DOCS[host];
+    const usage = doc.lines.slice(0, doc.lines.findIndex((l) => /ZERO-TRUST POSTURE/.test(l)));
+    const says = (cmd) => usage.some((l) => l.replace(/^#\s*/, "").trim() === cmd);
+    assert.ok(says(`install -m 600 ${rel} ${COMPOSE_TEMPLATE_PATH}`), `${rel}: USAGE must install it as ${COMPOSE_TEMPLATE_PATH} (compose)`);
+    assert.ok(says(`sudo install -m 600 -o root -g root ${rel} ${SYSTEMD_TEMPLATE_PATH}`), `${rel}: USAGE must install it as ${SYSTEMD_TEMPLATE_PATH} (systemd)`);
+  }
+});
+
+test("the EU template documents every variable the read-only Solana sidecars read", () => {
+  const doc = DOCS.eu;
+  const missing = [...SOL_RELAY_ENV_NAMES, ...SOL_SNAPSHOT_WRITER_ENV_NAMES].filter((n) => !doc.assigned.has(n));
+  assert.deepEqual(missing, [], `${TEMPLATES.eu} does not document sidecar variable(s): ${missing.join(", ")}`);
 });
