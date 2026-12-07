@@ -135,6 +135,7 @@ import {
   splitBidPriorityAndCoinbase,
   validateBuilderEndpoint,
 } from "./backrun_multihop_auction_engine.mjs";
+import { keeperLiveOverdriveSources } from "./multihop_live_source.mjs";
 import { FLASH_KIND, bindV3Call, buildStepsFromTemplate, isWrappedNativeToken, ownDispatch } from "./executor_v3_encoder.mjs";
 import { createEvmPushSet, drainInFlight, evmHeadToGateHead, SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE, SHUTDOWN_DRAIN_TIMEOUT_MS, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "./push_trigger.mjs";
 
@@ -1086,6 +1087,13 @@ export async function runKeeperCycle({
     };
     const ethScanP = openCycleScan(resolvedEthRpc, ETH_L1_CHAIN_ID);
     const baseScanP = openCycleScan(resolvedBaseRpc, BASE_CHAIN_ID);
+    // W69: a function backrun / multi-hop source starts NOW with this cycle's scans, so its reads (one batch pinned to
+    // the scan block, multihop_live_source.mjs) run alongside the ETH/USD read and the keeper scans: 0 sequential round
+    // trips on the scan path. Awaited (and its failure handled) at the planning step below, exactly as before.
+    const backrunSrcP = typeof backrunMultihop === "function"
+      ? Promise.resolve().then(() => backrunMultihop({ nowMs: startedMs, scans: new Map([[Number(ETH_L1_CHAIN_ID), ethScanP], [Number(BASE_CHAIN_ID), baseScanP]]) }))
+      : null;
+    backrunSrcP?.catch(() => {});
     const settledScan = async (p) => {
       if (!p) return null;
       try {
@@ -1377,7 +1385,7 @@ export async function runKeeperCycle({
       try {
         // A source that THROWS has supplied no budget: its plans are not forwarded, and the cascade proceeds under its
         // own revertBudgetRemainingWei and the persisted breaker (a flaky feed never starves live liquidations).
-        const src = typeof backrunMultihop === "function" ? await backrunMultihop({ nowMs: startedMs }) : backrunMultihop;
+        const src = backrunSrcP ? await backrunSrcP : backrunMultihop;
         if (src) {
           if (backrunLive) {
             // The source has answered: until its budget has been read the shared budget is 0, so a MALFORMED explicit
@@ -1389,6 +1397,7 @@ export async function runKeeperCycle({
           }
           const brSettings = { ...keeperBackrunMultihopSettings({}), ...(config.backrunMultihop ?? {}), liveForwarding: backrunLive };
           backrunOverdrive = planKeeperBackrunMultihopOverdrive(src, brSettings);
+          if (src.liveInputs && typeof src.liveInputs === "object") backrunOverdrive.liveInputs = src.liveInputs;
         }
       } catch (err) {
         backrunOverdrive = { schema: BACKRUN_MULTIHOP_SCHEMA, error: `${refusalCode(err)}: ${errText(err, 160)}`, accepted: [], rejected: [], signerPlans: [] };
@@ -3193,6 +3202,8 @@ export function summarizeBackrunMultihop(o) {
     signerPlanIds: o.signerPlans.map((p) => p.id),
     // planner signer plans the armed session's forwarding gate refused this cycle (e.g. SIGNER_COST_CAP_ABOVE_PLAN_CAP)
     signerGateRefused: Array.isArray(o.signerGateRefused) ? o.signerGateRefused.map((r) => ({ id: r.id, reason: r.reason })) : [],
+    // W69: what the live source read at the scan block (pool / lender counts and each dropped pool or lender, with why)
+    ...(o.liveInputs ? { liveInputs: o.liveInputs } : {}),
   };
 }
 
@@ -4128,9 +4139,12 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     now: deps.now,
   });
   const scanEnv = arming.armed ? scanPlaneEnv(env, "KEEPER_LIVE_ARMED") : env;
+  let liveSources;
   try {
     config.cascade = keeperCascadeSettings(env);
     config.backrunMultihop = keeperBackrunMultihopSettings(env);
+    // W69: real planner inputs (null unless KEEPER_BACKRUN_MULTIHOP_LIVE_PLANS=1 and its pool registry file is set)
+    liveSources = keeperLiveOverdriveSources(env, config);
   } catch (err) {
     stderr.write(`${redactUrl(`[keeper_runner] refused: ${errText(err, 240)}`)}\n`);
     return 2;
@@ -4166,8 +4180,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
         baseRpc: deps.baseRpc ?? null,
         now: deps.now ?? (() => Date.now()),
         live,
-        cascade: deps.cascade ?? null,
-        backrunMultihop: deps.backrunMultihop ?? null,
+        cascade: deps.cascade ?? liveSources.cascade,
+        backrunMultihop: deps.backrunMultihop ?? liveSources.backrunMultihop,
       });
       stdout.write(`${redactUrl(JSON.stringify(out))}\n`);
       return out.breaker?.ok === false ? 3 : 0;
@@ -4214,8 +4228,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
           baseRpc: deps.baseRpc ?? null,
           now: deps.now ?? (() => Date.now()),
           live,
-          cascade: deps.cascade ?? null,
-          backrunMultihop: deps.backrunMultihop ?? null,
+          cascade: deps.cascade ?? liveSources.cascade,
+          backrunMultihop: deps.backrunMultihop ?? liveSources.backrunMultihop,
         });
         stdout.write(
           `${redactUrl(JSON.stringify({ ts: out.updatedUtc, mode: out.mode, halted: out.breaker.halted, totalReady: out.totalReady, durationMs: out.durationMs }))}\n`,

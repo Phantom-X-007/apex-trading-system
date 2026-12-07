@@ -188,6 +188,30 @@ npm run watch:keepers
   `APEX_EVM_RELAYS_<chainId>` / `APEX_EVM_SEQUENCER_URLS_<chainId>`.
 - **HALT file:** a `HALT` path that cannot be read (any error other than "not found") counts as halted.
 
+## W69 live overdrive inputs (Lane B)
+
+`main()` used to hand `runKeeperCycle` `cascade: null` and `backrunMultihop: null`, so neither W68 planner ran outside tests.
+
+- **Standalone multi-hop flash arb: wired.** With `KEEPER_BACKRUN_MULTIHOP_LIVE_PLANS=1` and
+  `KEEPER_BACKRUN_MULTIHOP_POOLS_FILE` set, `multihop_live_source.mjs` builds the planner's `src` from the cycle's
+  Ethereum scan: one attested Multicall3 batch at the scan block (pool `slot0` / `liquidity` / `tickSpacing` / `token0` /
+  `token1` / `fee`, lender `balanceOf`), the scan block's `baseFeePerGas`, and `pricedAtBlock` / `pricedAtBlockHash` =
+  the scan block (#774). It starts as soon as the scans are opened and runs alongside the ETH/USD read and the keeper
+  scans: 0 sequential round trips. Each V3 pool is one exact segment (the tick-spacing interval holding the current tick
+  at `liquidity()`); beyond it the engine fails closed, so capacity can be understated, never price. Status:
+  `backrunMultihop.liveInputs` (pool / lender counts, each dropped pool with its reason). Flag at 0: nothing is read.
+- **Not wired (owner asks, no feed exists):**
+  - whale backrun targets need a pending-transaction feed (MEV-Share hints or a mempool stream), and the signer would
+    still refuse them (`BACKRUN_BUNDLE_SIGNER_REQUIRED`);
+  - cascade `aaveV3` / `compoundV3` candidates need a borrower-discovery feed (an indexer or event-log backfill of
+    positions near liquidation) and per-asset swap pools; the runner reads neither;
+  - cascade `skyClipper` candidates: the Sky scan already reads each auction's `sales` / `tail` / `cusp` / `chost`, but
+    a snipe also needs the Clipper's abacus (`calc` + `cut` / `step` or `tau`), collateral-to-DAI pools, DssFlash
+    capacity and, to be forwardable at all, an owner-approved exchange callee for `Clipper.take(..., who, data)` (an
+    EOA take without one needs DAI already in the Vat, i.e. capital);
+  - V3 pools beyond one tick interval (tick-bitmap reads), Curve / Fluid pools and USD-stable anchors (an attested
+    per-token price) for the multi-hop source.
+
 ## Wave 58 PR-B8 — live signer (Lane B)
 
 This folder is Lane B (`scripts/check_lane_guard.py`). It still ships disarmed: `KEEPER_LIVE_ARMED=0` runs only the
