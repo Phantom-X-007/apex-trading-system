@@ -20,7 +20,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 
-import { createMockEvm, tempDir } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { createMockEvm as createMockEvmAt, tempDir } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import { toChecksumAddress } from "../../../keepers_evm/evm_live_signer.mjs";
 import { tickToSqrtPriceX96 } from "../../../univ4_fluid_bot/flashloan_optimal_sizer.mjs";
 import {
@@ -39,6 +39,8 @@ import { ampFromA } from "../../stableswap_math.mjs";
 
 const WAD = 10n ** 18n;
 const NOW = 1_800_000_000_000;
+// W68 round 8 (R7-2b): the mock chain stamps its head from this file's fixed clock, not the wall clock
+const createMockEvm = (o = {}) => createMockEvmAt({ now: () => NOW, ...o });
 const A = (n) => `0x${n.toString(16).padStart(40, "0")}`;
 const ROUTER = A(0x33);
 const VAULT = A(0x31);

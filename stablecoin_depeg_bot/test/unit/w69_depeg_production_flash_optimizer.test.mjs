@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { SEQUENCER_URL, armedEnv, createMockEvm, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import { tickToSqrtPriceX96 } from "../../../univ4_fluid_bot/flashloan_optimal_sizer.mjs";
 import {
   SKY_FLASH_REFUSAL, createDepegProductionSizing, depegRouteLenderForms, readDepegLenderLiquidity, rebindDepegRouteFlash,
@@ -27,6 +27,8 @@ import { ampFromA } from "../../stableswap_math.mjs";
 const WAD = 10n ** 18n;
 const Q96 = 1n << 96n;
 const NOW = 1_800_000_000_000;
+// W68 round 8 (R7-2b): the mock chain stamps its head from this file's fixed clock, not the wall clock
+const createMockEvm = (o = {}) => createMockEvmAt({ now: () => NOW, ...o });
 const A = (n) => `0x${n.toString(16).padStart(40, "0")}`;
 const EXECUTOR = A(0xe8e8);
 const ROUTER = A(0x33);
