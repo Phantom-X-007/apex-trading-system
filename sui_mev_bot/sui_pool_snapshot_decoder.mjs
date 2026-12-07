@@ -966,6 +966,125 @@ export function orientClmmPoolSnapshot(pool, aToB) {
 }
 
 // -----------------------------------------------------------------------------
+// 3b. W69 sizing soundness: Cetus tick math + a quote leg bounded to its KNOWN tick range
+// -----------------------------------------------------------------------------
+
+// Cetus `tick_math::get_sqrt_price_at_tick` (Q64.64), bit for bit: entry i is sqrt(1.0001)^(-/+ 2^i) as Q64 / Q96.
+// Checked 2026-12-07 against 173 of 173 live ticks of mainnet pool 0x6c545e78... (index -> stored sqrt_price).
+const CETUS_NEG_TICK_RATIOS = Object.freeze([
+  18445821805675392311n, 18444899583751176498n, 18443055278223354162n, 18439367220385604838n, 18431993317065449817n,
+  18417254355718160513n, 18387811781193591352n, 18329067761203520168n, 18212142134806087854n, 17980523815641551639n,
+  17526086738831147013n, 16651378430235024244n, 15030750278693429944n, 12247334978882834399n, 8131365268884726200n,
+  3584323654723342297n, 696457651847595233n, 26294789957452057n, 37481735321082n]);
+const CETUS_POS_TICK_RATIOS = Object.freeze([
+  79232123823359799118286999567n, 79236085330515764027303304731n, 79244008939048815603706035061n,
+  79259858533276714757314932305n, 79291567232598584799939703904n, 79355022692464371645785046466n,
+  79482085999252804386437311141n, 79736823300114093921829183326n, 80248749790819932309965073892n,
+  81282483887344747381513967011n, 83390072131320151908154831281n, 87770609709833776024991924138n,
+  97234110755111693312479820773n, 119332217159966728226237229890n, 179736315981702064433883588727n,
+  407748233172238350107850275304n, 2098478828474011932436660412517n, 55581415166113811149459800483533n,
+  38992368544603139932233054999993551n]);
+
+export function cetusSqrtPriceAtTick(tick) {
+  if (typeof tick !== 'bigint' || tick < MIN_TICK_X64 || tick > MAX_TICK_X64) {
+    throw new SuiPoolSnapshotDecoderError('TICK_OUT_OF_RANGE', 'Cetus tick index out of range');
+  }
+  const abs = tick < 0n ? -tick : tick;
+  const [table, shift] = tick < 0n ? [CETUS_NEG_TICK_RATIOS, 64n] : [CETUS_POS_TICK_RATIOS, 96n];
+  let ratio = abs & 1n ? table[0] : 1n << shift;
+  for (let i = 1; i < table.length; i += 1) if (abs & (1n << BigInt(i))) ratio = (ratio * table[i]) >> shift;
+  return tick < 0n ? ratio : ratio >> 32n;
+}
+
+const tickNodeError = (message) => new SuiPoolSnapshotDecoderError('INVALID_TICK_NODE', message);
+function optionScore(raw) { // skip_list `OptionU64 { is_none, v }` of a tick score (index + 443636)
+  const option = unwrapFields(raw);
+  if (!option || typeof option.is_none !== 'boolean') throw tickNodeError('tick node link is not an OptionU64');
+  return option.is_none ? null : strictUint(option.v, 'tick node link', 0n, 2n * MAX_TICK_X64);
+}
+
+/**
+ * One Cetus tick skip-list node (`dynamic_field::Field<u64, skip_list::Node<tick::Tick>>`) -> { score, prev, next,
+ * nexts, tick }. Refused unless it is the tick its score names, priced by the venue's own tick math.
+ */
+export function decodeCetusTickNode(rawObject) {
+  const node = unwrapFields(extractMoveObjectEnvelope(rawObject).fields?.value);
+  const tick = unwrapFields(node?.value);
+  if (!tick || !Array.isArray(node.nexts) || node.nexts.length === 0 || node.nexts.length > 64) throw tickNodeError('not a tick skip-list node');
+  const score = strictUint(node.score, 'tick node score', 0n, 2n * MAX_TICK_X64);
+  if (decodeSuiI32(tick.index, 'tick node index') + MAX_TICK_X64 !== score ||
+      strictUint(tick.sqrt_price, 'tick node sqrt_price') !== cetusSqrtPriceAtTick(score - MAX_TICK_X64)) {
+    throw tickNodeError('tick node does not match its score');
+  }
+  const nexts = node.nexts.map(optionScore);
+  return Object.freeze({ score, prev: optionScore(node.prev), next: nexts[0], nexts: Object.freeze(nexts.filter((v) => v !== null)), tick });
+}
+
+/** A Cetus pool's tick skip list: the table id its nodes hang under, its entry scores and the current tick's score. */
+export function decodeCetusTickTable(rawObject, expectedObjectId = null) {
+  const fields = extractMoveObjectEnvelope(rawObject, { expectedObjectId }).fields;
+  const table = unwrapFields(unwrapFields(fields?.tick_manager)?.ticks);
+  const parent = typeof table?.id === 'string' ? table.id : unwrapFields(table?.id)?.id;
+  if (typeof parent !== 'string' || !/^0x[0-9a-f]{64}$/.test(parent) || !Array.isArray(table.head) || table.head.length > 64) {
+    throw tickNodeError('pool has no Cetus tick table');
+  }
+  return Object.freeze({
+    parent,
+    heads: Object.freeze(table.head.map(optionScore).filter((v) => v !== null)),
+    score: decodeSuiI32(fields.current_tick_index, 'pool.current_tick_index') + MAX_TICK_X64,
+  });
+}
+
+/**
+ * Decodes an oriented Cetus pool as a quote leg that can never leave the price range its tick state is KNOWN for.
+ * With no `tickNodes` that range is the current tick-spacing interval [lower, upper): initialized ticks sit only on
+ * spacing multiples, so pool liquidity is constant inside it. Tick nodes read in the same batch extend it only by
+ * positive proof: the node whose own link brackets the current tick is the first tick crossed, each node's link names
+ * the next one, and the range ends at the first linked tick whose node was not read (or disagrees). A missing row
+ * never counts as "no tick". Boundaries use exact Cetus tick math; a leg with no room left in its range, a non-Cetus
+ * venue or a Q64.96 pool throws (the route is refused).
+ */
+export function decodeCetusClmmWithinKnownRange(rawObject, { aToB, venue = null, expectedObjectId = null, tickNodes = [] } = {}) {
+  const pool = decodeClmmPoolSnapshot(rawObject, { venue, aToB, expectedObjectId });
+  if (typeof aToB !== 'boolean' || pool.venue !== 'cetus' || pool.priceShift !== 64) {
+    throw new SuiPoolSnapshotDecoderError('CLMM_TICK_RANGE_UNKNOWN', 'tick math is verified for Cetus Q64.64 pools only');
+  }
+  const { currentTickIndex: current, tickSpacing: spacing, sqrtPriceX64: price } = pool;
+  const floor = current - (((current % spacing) + spacing) % spacing);
+  const lower = floor < MIN_TICK_X64 ? MIN_TICK_X64 : floor;
+  const upper = floor + spacing > MAX_TICK_X64 ? MAX_TICK_X64 : floor + spacing;
+  if (price < cetusSqrtPriceAtTick(lower) || price > cetusSqrtPriceAtTick(upper)) {
+    throw new SuiPoolSnapshotDecoderError('TICK_PRICE_INCONSISTENT', 'pool sqrt price lies outside its current tick range');
+  }
+  const score = current + MAX_TICK_X64;
+  const byScore = new Map(tickNodes.map((node) => [node.score, node]));
+  const firsts = tickNodes.filter((node) => (aToB
+    ? node.score <= score && (node.next === null || node.next > score)
+    : node.score > score && (node.prev === null || node.prev <= score)));
+  const ticks = [];
+  let limit = aToB ? cetusSqrtPriceAtTick(lower) : cetusSqrtPriceAtTick(upper) - 1n;
+  if (firsts.length === 1) {
+    // b -> a with the price already ON the first tick: the swap crosses it at zero input, which this quote cannot model.
+    if (!aToB && cetusSqrtPriceAtTick(firsts[0].score - MAX_TICK_X64) <= price) {
+      throw new SuiPoolSnapshotDecoderError('CLMM_TICK_RANGE_UNKNOWN', 'price sits on an uncrossed tick');
+    }
+    for (let node = firsts[0]; ;) {
+      ticks.push(node.tick);
+      const beyond = aToB ? node.prev : node.next;
+      const following = beyond === null ? null : byScore.get(beyond);
+      if (following && (aToB ? beyond < node.score : beyond > node.score) && (aToB ? following.next : following.prev) === node.score) {
+        node = following;
+        continue;
+      }
+      // Ends on the first linked tick that was not read; at the end of the list, on the last known tick itself.
+      limit = cetusSqrtPriceAtTick((beyond ?? node.score) - MAX_TICK_X64) - (aToB ? 0n : 1n);
+      break;
+    }
+  }
+  return decodeClmmPoolSnapshot(rawObject, { venue, aToB, expectedObjectId, ticks, sqrtPriceLimit: limit });
+}
+
+// -----------------------------------------------------------------------------
 // 4. DeepBook V3 CLOB Pool + 0-bps Hot-Potato Flashloan Vault Decoder
 // -----------------------------------------------------------------------------
 

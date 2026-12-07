@@ -1651,7 +1651,18 @@ export function createSuiKeeper({
       if (blocked) return finalizeMetrics(blocked);
     }
 
-    const entries = await candidates({ rpc, checkpoint: head.seq, checkpointMs: head.timestamp });
+    // W69: sized registry routes charge the gas budget before their floor; with no reference gas price read for this
+    // epoch they are refused this tick (NO_GAS_PRICE), never sized on an assumed price.
+    let sizingGasPrice = gasPriceCache.peek({ epoch: head.epoch });
+    if (sizingGasPrice === null && producer && useSnapshotApi) { // the snapshot head carried no price: read it now
+      rttMetrics.gasPriceRtts += 1;
+      rttMetrics.sequentialRounds += 1;
+      sizingGasPrice = await gasPriceCache.get({ epoch: head.epoch }).catch(() => null);
+    }
+    const entries = await candidates({
+      rpc, checkpoint: head.seq, checkpointMs: head.timestamp,
+      gas: { referenceGasPrice: sizingGasPrice, gasBudgetMist: config.maxGasBudgetMist },
+    });
     if (!Array.isArray(entries) || entries.length > MAX_CANDIDATES) {
       return finalizeMetrics('INVALID_CANDIDATE_FEED');
     }

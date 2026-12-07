@@ -22,7 +22,10 @@ import { lstatSync, readFileSync } from 'node:fs';
 
 import { FRAMEWORK_CALL_ALLOWLIST } from './ptb_signer_seam.mjs';
 import { normalizeFlashloanSource, waterFillSuiFlashloan } from './sui_flashloan_optimizer.mjs';
-import { SUPPORTED_CLMM_VENUES, decodeClmmPoolSnapshot, decodeFlashloanLenderSnapshot } from './sui_pool_snapshot_decoder.mjs';
+import {
+  SUPPORTED_CLMM_VENUES, decodeCetusClmmWithinKnownRange, decodeCetusTickNode, decodeCetusTickTable, decodeFlashloanLenderSnapshot,
+} from './sui_pool_snapshot_decoder.mjs';
+import { blake2b256 } from './sui_ed25519_signer.mjs';
 import {
   normalizeSuiAddress, parseTypeTag, sameTypeTag, u128, u16, u256, u32, u8,
 } from './sui_bcs_ptb.mjs';
@@ -55,6 +58,8 @@ const PATH_RE = /^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+){0,15}$/;
 const BCS_HEX_RE = /^(?:[a-f0-9]{2}){1,8192}$/i;
 const FLASH_CALL_RE = /^(borrow|return)_flashloan_(base|quote)$/; // DeepBook V3 pool flash-loan calls (composer-only)
 const BPS = 10_000n;
+const TICK_NODES_PER_SIDE = 8; // tick skip-list nodes read per CLMM leg and side of the current tick, every tick
+const SIZING_MAX_EVALUATIONS = 1_024; // cycle quotes one sized route may spend (the proven worst case is < 510)
 const FRAMEWORK_PACKAGE_IDS = Object.freeze(['0x1', '0x2', '0x3'].map(normalizeSuiAddress));
 
 export class SuiRegistryError extends Error {
@@ -715,20 +720,74 @@ function mergeSharedRows(rows) {
   return [...byId.values()];
 }
 
+// Object id of the dynamic field keyed `score: u64` under `parent` (Sui `derive_dynamic_field_id`):
+// blake2b256(0xf0 || parent || len(key) as u64 LE || key || BCS(TypeTag::U64)). Checked against 173 live Cetus nodes.
+function tickNodeId(parent, score) {
+  const key = Buffer.alloc(16);
+  key.writeBigUInt64LE(8n, 0);
+  key.writeBigUInt64LE(score, 8);
+  return `0x${blake2b256(Buffer.concat([Buffer.from([0xf0]), Buffer.from(parent.slice(2), 'hex'), key, Buffer.from([0x02])])).toString('hex')}`;
+}
+
+/**
+ * W69: the tick nodes of one CLMM pool read in THIS batch, and the plan for the next one. The plan is the nearest
+ * scores on each side of the current tick among the list's entry points and every link of a node just read, so it
+ * walks the skip list towards the current tick over a few ticks (nothing is read on the first). A pool without a
+ * Cetus tick table has no plan: its leg stays bounded to the current tick range.
+ */
+function readTickNodes(poolId, fetched, plans) {
+  const nodes = [];
+  for (const id of plans.get(poolId) ?? []) {
+    try {
+      nodes.push(decodeCetusTickNode(fetched.get(id)));
+    } catch { /* a missing or unreadable node proves nothing */ }
+  }
+  try {
+    const table = decodeCetusTickTable(fetched.get(poolId), poolId);
+    const known = [...new Set([...table.heads, ...nodes.flatMap((node) => [node.score, node.prev ?? node.score, ...node.nexts])])]
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const at = known.findLastIndex((value) => value <= table.score) + 1;
+    plans.set(poolId, known.slice(Math.max(0, at - TICK_NODES_PER_SIDE), at + TICK_NODES_PER_SIDE).map((value) => tickNodeId(table.parent, value)));
+  } catch {
+    plans.delete(poolId);
+  }
+  return nodes;
+}
+
+// W69: the gas a sized route is charged, in its settle (profit) token: the keeper's gas budget (the most the PTB can
+// be charged, in MIST), priced with the route's own valuation (MIST per unit) when it does not settle in SUI. Null
+// (-> NO_GAS_PRICE) without the keeper's reference gas price read, a budget, or that valuation: never an assumed one.
+function sizingGasUnits(route, gas) {
+  try {
+    const mist = BigInt(gas.gasBudgetMist);
+    if (BigInt(gas.referenceGasPrice) < 1n || mist < 1n) return null;
+    if (sameTypeTag(route.flash.side === 'base' ? route.flash.baseType : route.flash.quoteType, SUI_TYPE)) return mist;
+    const [num, den] = [BigInt(route.valuation.numerator), BigInt(route.valuation.denominator)];
+    return num < 1n || den < 1n ? null : (mist * den + num - 1n) / num;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Sizes one registry route against this tick's object state: exact quote legs, the lender ladder decoded from chain
  * (the flash pool first, then `sizing.lenders`), water-filled by `waterFillSuiFlashloan` with the owner's listed
  * amounts as grid hints, `flash.maxBorrow` as the cap and the route floor as u64 headroom. Returns the loans for ONE
  * PTB plus the shared / owned objects of the lenders it actually borrows from, or a refusal reason.
+ *
+ * W69: a CLMM leg quotes only inside its known tick range; the floor is profit NET of gas; a search that stops before
+ * its optimality tolerance is refused (`SIZING_NOT_CONVERGED`).
  */
-function sizeRoute(route, fetched, routeInputs, pool, sharedCache, operator) {
+function sizeRoute(route, fetched, routeInputs, pool, sharedCache, operator, gas, tickNodes) {
   const { sizing, flash } = route;
   const rejected = [];
+  const gasUnits = sizingGasUnits(route, gas);
+  if (gasUnits === null) return { ok: false, reason: 'NO_GAS_PRICE', rejected };
   const legs = [];
   try {
     for (const leg of sizing.legs) {
       if (leg.kind === 'clmm') {
-        legs.push(decodeClmmPoolSnapshot(fetched.get(leg.object), { venue: leg.venue, aToB: leg.aToB, expectedObjectId: leg.object }));
+        legs.push(decodeCetusClmmWithinKnownRange(fetched.get(leg.object), { venue: leg.venue, aToB: leg.aToB, expectedObjectId: leg.object, tickNodes: tickNodes.get(leg.object) ?? [] }));
         continue;
       }
       const [a, b] = leg.kind === 'cpmm' ? ['reserveIn', 'reserveOut'] : ['rateNum', 'rateDen'];
@@ -770,14 +829,17 @@ function sizeRoute(route, fetched, routeInputs, pool, sharedCache, operator) {
   if (decoded.length === 0) return { ok: false, reason: 'SIZING_NO_USABLE_LENDER', rejected };
   let result;
   try {
-    result = waterFillSuiFlashloan({ lenders: decoded, legs, maxBorrow: flash.maxBorrow, borrowHints: flash.amounts, minProfitUnits: route.minProfitUnits });
+    result = waterFillSuiFlashloan({
+      lenders: decoded, legs, maxBorrow: flash.maxBorrow, borrowHints: flash.amounts, minProfitUnits: route.minProfitUnits,
+      gasCostMist: gasUnits, maxEvaluations: SIZING_MAX_EVALUATIONS, // no valuation: profit and gas are both settle-token units
+    });
   } catch {
     return { ok: false, reason: 'SIZING_FAILED', rejected };
   }
   for (const r of result.rejectedLenders) rejected.push({ lender: Number(r.lenderId.slice(7)), source: r.source, reason: r.reason });
   if (!result.ok) return { ok: false, reason: `SIZING_${result.reason}`, rejected };
   const best = result.best;
-  if (best.grossProfitUnits < BigInt(route.minProfitUnits)) return { ok: false, reason: 'SIZED_PROFIT_BELOW_FLOOR', rejected };
+  if (best.netProfitMist < BigInt(route.minProfitUnits)) return { ok: false, reason: 'SIZED_PROFIT_BELOW_FLOOR', rejected };
   const shared = [];
   const owned = [];
   const loans = best.loans.map((loan) => {
@@ -807,6 +869,8 @@ function sizeRoute(route, fetched, routeInputs, pool, sharedCache, operator) {
     sizing: {
       borrowAmount: best.borrowAmount.toString(),
       expectedProfitUnits: best.grossProfitUnits.toString(),
+      gasCostUnits: best.gasCostMist.toString(),
+      netProfitUnits: best.netProfitMist.toString(),
       flashFeeUnits: best.flashFee.toString(),
       evaluations: result.evaluations,
       lenders: best.loans.map((loan) => ({ source: loan.source, amount: loan.borrowAmount.toString(), fee: loan.flashFee.toString() })),
@@ -815,17 +879,19 @@ function sizeRoute(route, fetched, routeInputs, pool, sharedCache, operator) {
 }
 
 /**
- * Registry-driven live candidate producer. `produce({ rpc, checkpoint, checkpointMs })` returns keeper feed entries
+ * Registry-driven live candidate producer. `produce({ rpc, checkpoint, checkpointMs, gas })` returns keeper feed entries
  * (`{ kind, routeId, plan, checkpoint, oracleMs, valuation?, sharedObjects, ownedObjects }`), at most `maxCandidates`.
+ * `gas` = `{ referenceGasPrice, gasBudgetMist }` from the keeper; a sized route without it is refused (`NO_GAS_PRICE`).
  */
 export function createSuiLiveCandidateProducer({ registry, operator = null, maxCandidates = 100, sizing = true } = {}) {
   if (!registry || !Array.isArray(registry.routes)) throw new SuiRegistryError('INVALID_REGISTRY', 'a validated route registry is required');
   if (!Number.isInteger(maxCandidates) || maxCandidates < 1 || maxCandidates > 100) throw new SuiRegistryError('INVALID_REGISTRY', 'maxCandidates must be 1..100');
   const owner = operator ? normalizeSuiAddress(operator) : null;
   const sharedCache = new Map(); // objectId -> { initialSharedVersion, type } (immutable once shared)
+  const tickPlans = new Map(); // CLMM pool id -> tick-node object ids to read in the next batch
   let last = { ticks: 0, routes: registry.routes.length, objectsFetched: 0, candidates: 0, sized: 0, skipped: [], lenderRejections: [] };
 
-  async function produce({ rpc, checkpoint, checkpointMs } = {}) {
+  async function produce({ rpc, checkpoint, checkpointMs, gas = null } = {}) {
     if (!rpc || typeof rpc.multiGetObjects !== 'function') throw new SuiRegistryError('RPC_OBJECTS_UNSUPPORTED', 'rpc.multiGetObjects is required');
     const routes = registry.routes.filter((route) => route.enabled);
     const need = new Set();
@@ -836,6 +902,7 @@ export function createSuiLiveCandidateProducer({ registry, operator = null, maxC
       if (sizing && route.sizing) { // sizing reads + lender objects: only while sizing is on
         for (const objectId of route.sizingObjectIds) need.add(objectId);
         for (const lender of route.sizing.lenders) for (const objectId of lender.refs.keys()) if (!sharedCache.has(objectId)) need.add(objectId);
+        for (const leg of route.sizing.legs) for (const objectId of tickPlans.get(leg.object) ?? []) need.add(objectId);
       }
     }
     const fetched = new Map();
@@ -861,6 +928,14 @@ export function createSuiLiveCandidateProducer({ registry, operator = null, maxC
     const skipped = [];
     const lenderRejections = [];
     let sizedCount = 0;
+    const tickNodes = new Map(); // every tick, gate or no gate: the tick walk is warm when a route opens
+    if (sizing) {
+      for (const route of routes) {
+        for (const leg of route.sizing?.legs ?? []) {
+          if (leg.kind === 'clmm' && !tickNodes.has(leg.object)) tickNodes.set(leg.object, readTickNodes(leg.object, fetched, tickPlans));
+        }
+      }
+    }
     for (const route of routes) {
       const resolved = resolveRoute(route, fetched, sharedCache, owner);
       if (!resolved.ok) {
@@ -877,7 +952,7 @@ export function createSuiLiveCandidateProducer({ registry, operator = null, maxC
       // a route without one (or with SUI_MEV_REGISTRY_SIZING=0) keeps its listed fixed amounts.
       let sizes = route.flash.amounts.map((amount) => ({ amount, loans: null, sizing: null, shared: [], owned: [] }));
       if (sizing && route.sizing) {
-        const sized = sizeRoute(route, fetched, resolved.inputs, pool, sharedCache, owner);
+        const sized = sizeRoute(route, fetched, resolved.inputs, pool, sharedCache, owner, gas, tickNodes);
         for (const row of sized.rejected) lenderRejections.push({ routeId: route.id, ...row });
         if (!sized.ok) {
           skipped.push({ routeId: route.id, reason: sized.reason });
