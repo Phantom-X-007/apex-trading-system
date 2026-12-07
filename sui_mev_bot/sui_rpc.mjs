@@ -602,6 +602,41 @@ const GQL_TX_EFFECTS_QUERY = `query ApexTransactionEffects($digest: String!) {
   }
 }`;
 
+// W69 round 2: a package's upgrade lineage (every version of the package at `address`), read once at armed startup to prove
+// each registry package descends from a pinned original. Read-only.
+const GQL_PACKAGE_VERSIONS_QUERY = `query ApexPackageVersions($address: SuiAddress!, $after: String) {
+  packageVersions(address: $address, first: 50, after: $after) {
+    nodes {
+      address
+      version
+    }
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+  }
+}`;
+/** Upper bound on lineage pages (50 versions each) one `packageLineage` call reads. */
+const MAX_PACKAGE_VERSION_PAGES = 8;
+
+/**
+ * Normalize `packageVersions` nodes to `{ original, latest, versions: [{ address, version }] }` (sorted by version).
+ * Fails closed on an empty lineage, a malformed node, duplicate versions, or a lineage that does not contain `pkg`.
+ */
+export function normalizePackageLineage(pkg, nodes) {
+  const want = normalizeSuiAddress(String(pkg));
+  if (!Array.isArray(nodes) || nodes.length === 0) throw error('Empty package lineage');
+  const versions = nodes.map((node) => ({
+    address: normalizeSuiAddress(String(node?.address ?? '')),
+    version: Number(parseExactUint(node?.version, 'package version', 1n)),
+  })).sort((a, b) => a.version - b.version);
+  for (let i = 1; i < versions.length; i += 1) {
+    if (versions[i].version === versions[i - 1].version) throw error('Duplicate package version');
+  }
+  if (!versions.some((v) => v.address === want)) throw error('Package lineage does not contain the package');
+  return Object.freeze({ original: versions[0].address, latest: versions.at(-1).address, versions: Object.freeze(versions) });
+}
+
 const GQL_MULTI_GET_OBJECTS_QUERY = `query ApexMultiGetObjects($keys: [ObjectKey!]!) {
   multiGetObjects(keys: $keys) {
     address
@@ -1188,6 +1223,23 @@ export function makeSuiGraphqlClient(url, {
     return data.multiGetObjects.map(normalizeGraphqlObject);
   }
 
+  async function packageLineage(pkg) {
+    await verify();
+    const address = normalizeSuiAddress(String(pkg));
+    const nodes = [];
+    let after = null;
+    for (let page = 0; page < MAX_PACKAGE_VERSION_PAGES; page += 1) {
+      const data = await gql(GQL_PACKAGE_VERSIONS_QUERY, { address, after }, 'packageVersions');
+      const conn = data.packageVersions;
+      if (!conn || !Array.isArray(conn.nodes)) throw error('Invalid packageVersions reply');
+      nodes.push(...conn.nodes);
+      if (!conn.pageInfo?.hasNextPage) return normalizePackageLineage(address, nodes);
+      after = String(conn.pageInfo.endCursor ?? '');
+      if (!after) throw error('Invalid packageVersions cursor');
+    }
+    throw error('Package lineage too long');
+  }
+
   async function dispatch(method, params) {
     const chain = await verify();
     switch (method) {
@@ -1240,6 +1292,7 @@ export function makeSuiGraphqlClient(url, {
     executeTransaction,
     getTransactionEffects,
     multiGetObjects,
+    packageLineage,
     stats: () => Object.freeze({ requests, errors, transportKind: 'graphql', origin }),
   });
 }
@@ -1776,6 +1829,14 @@ export function createSuiStreamingTransport({
     return callWithFailover('multiGetObjects', (ep) => ep.multiGetObjects(ids));
   }
 
+  /** A package's upgrade lineage (GraphQL endpoints only; a JSON-RPC fullnode has no lineage read and is skipped). */
+  async function packageLineage(pkg) {
+    return callWithFailover('packageLineage', (ep) => {
+      if (typeof ep.packageLineage !== 'function') throw error('packageLineage needs a GraphQL endpoint');
+      return ep.packageLineage(pkg);
+    });
+  }
+
   /**
    * Submit signed TransactionData exactly once, never failing over (an ambiguous error is reconciled by digest lookup,
    * never re-sent). GraphQL `executeTransaction` is the primary path; a JSON-RPC fullnode is used only with
@@ -1933,6 +1994,7 @@ export function createSuiStreamingTransport({
       executeTransaction,
       getTransactionEffects,
       multiGetObjects,
+      packageLineage,
       simulateBatch,
       pushCheckpoint,
       getLatestPushedCheckpoint,

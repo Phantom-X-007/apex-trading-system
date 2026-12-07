@@ -7,7 +7,11 @@
  *                                       (validated by the bot's own validateSuiRouteRegistry before it is written)
  *   sui_route_registry.provenance.json  every package, object and Move function: role, source, the checkpoint it was
  *                                       read at, the checks it passed; what was left out and why; the owner asks;
- *                                       the SUI_MEV_ALLOWED_PACKAGES value (exactly the registry's package set)
+ *                                       the SUI_MEV_ALLOWED_PACKAGES value (exactly the registry's package set).
+ *                                       Ids that the registry and hints do not use (excluded pools / LSTs, unused
+ *                                       lenders, dynamic-field ids) are written in display form only (0x1a4850..74e94)
+ *   reviewed_public_ids.json            the exact-value list apex/security_audit.py reads (REVIEWED_PUBLIC_ID_LISTS):
+ *                                       per file, every full 0x + 64-hex id in it, so a reviewer sees each one in the diff
  * and, with --fixture FILE, the recorded multiGetObjects rows (the bot's own normalizeGraphqlObject shape) of every
  * object the producer reads, for the offline dry-load test.
  *
@@ -48,6 +52,7 @@ import { verifySignablePtb } from '../ptb_signer_seam.mjs';
 import { normalizeSuiAddress, parseTypeTag } from '../sui_bcs_ptb.mjs';
 import { SUI_ROUTE_REGISTRY_SCHEMA, createSuiLiveCandidateProducer, validateSuiRouteRegistry } from '../sui_live_candidate_producer.mjs';
 import { decodeClmmPoolSnapshot } from '../sui_pool_snapshot_decoder.mjs';
+import { SUI_REGISTRY_LINEAGE_ORIGINALS } from '../sui_registry_onchain_proof.mjs';
 import { normalizeGraphqlObject } from '../sui_rpc.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -83,6 +88,15 @@ const CETUS_MAX_SQRT_PRICE = '79226673515401279992447579055';
  * starting point only: the generator re-reads every one on chain and refuses to write anything that does not match.
  */
 export const HINTS_FILE = 'sui_registry_hints.json';
+export const REVIEWED_IDS_FILE = 'reviewed_public_ids.json';
+export const REVIEWED_IDS_SCHEMA = 'apex.reviewed_public_ids.v1';
+/** Repo paths of the files the reviewed id list covers (apex/security_audit.py keys its exact-value lists by these). */
+export const REVIEWED_ID_PATHS = Object.freeze({
+  registry: 'sui_mev_bot/targets/sui_route_registry.json',
+  provenance: 'sui_mev_bot/targets/sui_route_registry.provenance.json',
+  hints: 'sui_mev_bot/targets/sui_registry_hints.json',
+  lineagePins: 'sui_mev_bot/sui_registry_onchain_proof.mjs',
+});
 export const HINTS = Object.freeze(JSON.parse(fs.readFileSync(path.join(SCRIPT_DIR, HINTS_FILE), 'utf8')).hints);
 
 /** Venues the bot names (PRODUCER_VENUES.dex) that this generator has no verified swap template for. */
@@ -744,6 +758,60 @@ export function stableJson(value) {
   return `${JSON.stringify(value, (_, v) => (typeof v === 'bigint' ? v.toString() : v), 2)}\n`;
 }
 
+// W69 round 2 (P1-1): the security audit exempts a 0x + 64-hex value only by exact value, from the list below. To keep
+// that list to ids the bot actually uses, provenance writes every other id in display form.
+const HEX64_G = /0x[0-9a-f]{64}/gi;
+// Sui framework / system addresses (0x1 std, 0x2 sui, 0x3 system, 0x5 SuiSystemState, 0x6 Clock) in full form stay full.
+const SYSTEM_FULL_IDS = Object.freeze(['0x1', '0x2', '0x3', '0x5', '0x6'].map(normalizeSuiAddress));
+/** Every full 0x + 64-hex id in a text, lowercased (sorted, unique). */
+export function fullIdsIn(text) {
+  return [...new Set((String(text).match(HEX64_G) ?? []).map((h) => h.toLowerCase()))].sort();
+}
+/** Display form of an id the bot does not use: `0x1a4850..74e94` (first 6 and last 5 hex digits); never a full id. */
+export function displayId(id) {
+  const hex = String(id).toLowerCase().slice(2);
+  return `0x${hex.slice(0, 6)}..${hex.slice(-5)}`;
+}
+/** The ids a provenance file may carry in full: every id the registry or hints file holds, the lineage pins, and system ids. */
+export function usedFullIds(registryJson, hints) {
+  const pins = Object.values(SUI_REGISTRY_LINEAGE_ORIGINALS).map((id) => id.toLowerCase());
+  return new Set([...fullIdsIn(stableJson(registryJson)), ...fullIdsIn(stableJson(hints)), ...pins, ...SYSTEM_FULL_IDS]);
+}
+/** Provenance with every id outside `used` in display form (strings only; idempotent). */
+export function renderProvenanceIds(provenance, used) {
+  const walk = (v) => {
+    if (typeof v === 'string') return v.replace(HEX64_G, (h) => (used.has(h.toLowerCase()) ? h : displayId(h)));
+    if (Array.isArray(v)) return v.map(walk);
+    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)]));
+    return v;
+  };
+  return walk(provenance);
+}
+/**
+ * The reviewed exact-value id list (`reviewed_public_ids.json`): per covered file, every full id it holds. The lineage
+ * pins of the armed-start proof (sui_registry_onchain_proof.mjs) must be the provenance package originals exactly.
+ */
+export function buildReviewedPublicIds({ registryJson, hints, provenance }) {
+  const used = usedFullIds(registryJson, hints);
+  const rendered = renderProvenanceIds(provenance, used);
+  const pins = Object.values(SUI_REGISTRY_LINEAGE_ORIGINALS).map((id) => id.toLowerCase()).sort();
+  const originals = [...new Set(rendered.packages.map((p) => p.original.toLowerCase()))].sort();
+  if (JSON.stringify(pins) !== JSON.stringify(originals)) throw new Error('lineage pins differ from the provenance package originals');
+  return {
+    provenance: rendered,
+    list: {
+      schema: REVIEWED_IDS_SCHEMA,
+      generator: 'sui_mev_bot/targets/generate_sui_registry.mjs',
+      files: {
+        [REVIEWED_ID_PATHS.registry]: fullIdsIn(stableJson(registryJson)),
+        [REVIEWED_ID_PATHS.provenance]: fullIdsIn(stableJson(rendered)),
+        [REVIEWED_ID_PATHS.hints]: fullIdsIn(stableJson(hints)),
+        [REVIEWED_ID_PATHS.lineagePins]: pins,
+      },
+    },
+  };
+}
+
 /** Offline self-check of a generated registry against recorded rows: the bot's loader, producer, PTB builder, signer policy. */
 export async function dryLoad(registryJson, rowsById, { treasury = `0x${'b'.repeat(64)}`, checkpoint = '1', checkpointMs = Date.now() } = {}) {
   const registry = validateSuiRouteRegistry(registryJson);
@@ -756,6 +824,71 @@ export async function dryLoad(registryJson, rowsById, { treasury = `0x${'b'.repe
     return { routeId: entry.routeId, commands: ptb.commands.length, signable: verdict.ok, problems: verdict.problems ?? [] };
   });
   return { registry, entries, describe: producer.describe(), ptbs };
+}
+
+// Key names the audit refuses anywhere in a reviewed-id file (KEY_NAME_RE and the key-variable names of
+// apex/security_audit.py, case-insensitive here): public-id data never needs one.
+const KEY_NAME_IN_DATA_RE = /private[_ -]?key|secret[_ -]?key|mnemonic|seed[_ -]?phrase|\bsecret\b|\bpk\b|suiprivkey|[A-Za-z0-9]_(?:KEY|TOKEN)\b|AUTH_UUID/i;
+const HEX_RUN_G = /(0[xX])?[0-9a-fA-F]{64,}/g;
+
+/**
+ * Offline self-check of the reviewed-id files (W69 round 2, P1-1), the node-side twin of the audit's closed-file rules plus
+ * the provenance cross-checks the audit cannot do: every 64+ hex run is a lowercase `0x` + 64-hex id (no `0X`, no bare
+ * hex), no key name appears, each file's full ids are exactly its list entry, the list is what the generator rebuilds
+ * from the committed files, provenance carries in full only ids the registry / hints / lineage pins use, every registry
+ * id has a verified provenance row, every hint id has an on-chain check row, and every registry object has a recorded
+ * chain row of its declared type. `texts` maps the REVIEWED_ID_PATHS keys to file text. Returns problem strings.
+ */
+export function reviewedIdFileProblems({ texts, listJson, fixtureRows }) {
+  const problems = [];
+  const files = listJson?.files ?? {};
+  for (const [key, rel] of Object.entries(REVIEWED_ID_PATHS)) {
+    const text = String(texts[key] ?? '');
+    for (const m of text.matchAll(HEX_RUN_G)) {
+      if (m[1] !== '0x' || m[0].length !== 66 || m[0] !== m[0].toLowerCase()) problems.push(`${rel}: hex run that is not a lowercase 0x + 64-hex id`);
+    }
+    if (KEY_NAME_IN_DATA_RE.test(text)) problems.push(`${rel}: names a key`);
+    const listed = Array.isArray(files[rel]) ? files[rel] : [];
+    if (JSON.stringify(fullIdsIn(text)) !== JSON.stringify([...listed].sort())) problems.push(`${rel}: full ids differ from its reviewed list`);
+  }
+  let registryJson;
+  let provenance;
+  let hints;
+  try {
+    registryJson = JSON.parse(texts.registry);
+    provenance = JSON.parse(texts.provenance);
+    hints = JSON.parse(texts.hints);
+  } catch {
+    return [...problems, 'a covered data file is not JSON'];
+  }
+  try {
+    const rebuilt = buildReviewedPublicIds({ registryJson, hints, provenance });
+    if (stableJson(rebuilt.list) !== stableJson(listJson)) problems.push('reviewed list is not what the generator rebuilds');
+    if (stableJson(rebuilt.provenance) !== stableJson(provenance)) problems.push('provenance carries a full id the registry / hints / pins do not use');
+  } catch (err) {
+    problems.push(`rebuild failed: ${err.message}`);
+  }
+  const verified = new Set();
+  for (const p of provenance.packages ?? []) for (const h of fullIdsIn(`${p.address} ${p.original}`)) verified.add(h);
+  for (const o of provenance.objects ?? []) for (const h of fullIdsIn(`${o.address} ${o.type}`)) verified.add(h);
+  for (const f of provenance.functions ?? []) for (const h of fullIdsIn(JSON.stringify([f.target, f.parameters, f.returns]))) verified.add(h);
+  for (const h of fullIdsIn(texts.registry)) if (!verified.has(h)) problems.push(`registry id ${displayId(h)} has no verified provenance row`);
+  const hintRows = new Map((provenance.hints ?? []).map((h) => [String(h.id).toLowerCase(), h]));
+  for (const h of fullIdsIn(texts.hints)) if (!(String(hintRows.get(h)?.check ?? '').length > 10)) problems.push(`hint ${displayId(h)} has no on-chain check row`);
+  let registry;
+  try {
+    registry = validateSuiRouteRegistry(registryJson);
+  } catch {
+    return [...problems, 'registry does not validate'];
+  }
+  for (const route of registry.routes) {
+    for (const id of new Set([...route.objectRefs.keys(), ...route.objectTypes.keys()])) {
+      const row = fixtureRows?.[id];
+      if (!row || row.owner?.kind !== 'Shared') problems.push(`${route.id}: object ${displayId(id)} has no recorded shared chain row`);
+      else if (route.objectTypes.has(id) && canon(row.type) !== canon(route.objectTypes.get(id))) problems.push(`${route.id}: object ${displayId(id)} type differs from the recorded row`);
+    }
+  }
+  return problems;
 }
 
 function parseArgs(argv) {
@@ -894,10 +1027,13 @@ export async function generate({ graphql = DEFAULT_GRAPHQL_URL, minSuiReserve = 
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const { registryJson, provenance, fixture, proof, stats } = await generate({ ...args, log: (m) => process.stderr.write(`${m}\n`) });
+  const { registryJson, provenance: rawProvenance, fixture, proof, stats } = await generate({ ...args, log: (m) => process.stderr.write(`${m}\n`) });
+  const hints = JSON.parse(fs.readFileSync(path.join(SCRIPT_DIR, HINTS_FILE), 'utf8'));
+  const { provenance, list } = buildReviewedPublicIds({ registryJson, hints, provenance: rawProvenance });
   fs.mkdirSync(args.out, { recursive: true });
   fs.writeFileSync(path.join(args.out, REGISTRY_FILE), stableJson(registryJson));
   fs.writeFileSync(path.join(args.out, PROVENANCE_FILE), stableJson(provenance));
+  fs.writeFileSync(path.join(args.out, REVIEWED_IDS_FILE), stableJson(list));
   if (args.fixture) {
     fs.mkdirSync(path.dirname(args.fixture), { recursive: true });
     fs.writeFileSync(args.fixture, stableJson(fixture));

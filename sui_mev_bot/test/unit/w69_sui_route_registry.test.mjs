@@ -18,7 +18,8 @@ import { createSuiKeeper, loadSuiConfig } from '../../sui_keeper.mjs';
 import { createSuiLiveCandidateProducer, loadSuiRouteRegistry, validateSuiRouteRegistry } from '../../sui_live_candidate_producer.mjs';
 import { createSuiSampleFixture } from '../../sui_sample_fixture.mjs';
 import {
-  BORROW_AMOUNTS_MIST, MIN_PROFIT_MIST, assertGeneratorReadOnly, cetusSwapStage, dryLoad,
+  BORROW_AMOUNTS_MIST, MIN_PROFIT_MIST, REVIEWED_ID_PATHS, assertGeneratorReadOnly, buildReviewedPublicIds, cetusSwapStage, dryLoad,
+  reviewedIdFileProblems,
 } from '../../targets/generate_sui_registry.mjs';
 
 globalThis.fetch = () => { throw new Error('network trap: this test is offline'); };
@@ -109,50 +110,74 @@ test('env.example points SUI_MEV_REGISTRY_FILE at the committed file (shipped co
   const registryPath = registryLine[0].split('=')[1];
   assert.equal(resolve(REPO, registryPath), REGISTRY_FILE);
   assert.deepEqual(lines.filter((l) => l.startsWith('#SUI_MEV_ALLOWED_PACKAGES=')), ['#SUI_MEV_ALLOWED_PACKAGES=']);
-  // The registry alone forms the allowlist; the pinned form, when an operator wants it, parses to exactly the same set.
+  // W69 round 2: the pin is the operator's, never the registry's. env.example names where the exact verified line is.
+  assert.ok(lines.some((l) => /provenance\.allowedPackagesEnvLine/.test(l)), 'env.example points at the verified pin line');
+  assert.ok(!lines.some((l) => /allowlists exactly the registry|needs no\s*$|paste that line here only to pin/.test(l)), 'the round-1 union wording is gone');
   assert.deepEqual([...loadSuiRouteRegistry({ file: resolve(REPO, registryPath) }).packages].sort(), provenance.allowedPackages);
   assert.ok(provenance.allowedPackagesEnvLine.startsWith('SUI_MEV_ALLOWED_PACKAGES=0x'));
   assert.deepEqual([...parseAllowedPackages(provenance.allowedPackagesEnvLine.split('=')[1])].sort(), provenance.allowedPackages);
-  // Arming preflight accepts the registry as the package allowlist (static gates only; no key is loaded here).
-  assert.doesNotThrow(() => enforceLiveArmingPreflight({
+  const armed = {
     SUI_MEV_LIVE_ARMED: '1', APEX_SUI_PRIVATE_KEY_FILE: '/nonexistent/never-read', SUI_MEV_OPERATOR: `0x${'a'.repeat(64)}`,
-    SUI_MEV_TREASURY: `0x${'c'.repeat(64)}`, SUI_MEV_REGISTRY_FILE: registryPath, SUI_MEV_ALLOWED_PACKAGES: '',
-  }));
+    SUI_MEV_TREASURY: `0x${'c'.repeat(64)}`, SUI_MEV_REGISTRY_FILE: registryPath,
+  };
+  // A registry no longer stands in for the pin (static gates only; no key is loaded here).
+  assert.throws(() => enforceLiveArmingPreflight({ ...armed, SUI_MEV_ALLOWED_PACKAGES: '' }), /PACKAGE_ALLOWLIST_REQUIRED/);
+  assert.doesNotThrow(() => enforceLiveArmingPreflight({ ...armed, SUI_MEV_ALLOWED_PACKAGES: provenance.allowedPackagesEnvLine.split('=')[1] }));
 });
 
-// apex/security_audit.py REVIEWED_PUBLIC_SUI_ID_FILES waives the 0x 64-hex rule for these three files only. This test is
-// the compensating control: every 64-hex value in them must be a public id the generator verified on chain.
-test('every 0x 64-hex value in the reviewed Sui data files is a chain-verified public id', () => {
-  const HEX = /0x[0-9a-fA-F]{64}/g;
-  const hexIn = (text) => new Set((String(text).match(HEX) ?? []).map((h) => h.toLowerCase()));
-  const verified = new Set();
-  const add = (text) => { for (const h of hexIn(text)) verified.add(h); };
-  for (const p of provenance.packages) { add(p.address); add(p.original); }
-  for (const o of provenance.objects) { add(o.address); add(o.type); }
-  for (const f of provenance.functions) { add(f.target); add(JSON.stringify(f.parameters)); add(JSON.stringify(f.returns)); }
-  add(provenance.flashLender.primary.object); add(provenance.flashLender.primary.poolInnerField);
-  for (const l of provenance.flashLender.verifiedButUnused) add(l.object);
-  // Excluded rows name objects / coin types read from chain and refused, never written to the registry.
-  for (const e of provenance.excluded) { add(e.object); add(e.coinType); }
-  for (const [id, row] of Object.entries(fixture.rows)) { add(id); add(row?.type); }
-  const registryText = readFileSync(REGISTRY_FILE, 'utf8');
-  const registryStrict = new Set();
-  for (const p of provenance.packages) registryStrict.add(p.address);
-  for (const o of provenance.objects) { registryStrict.add(o.address); for (const h of hexIn(o.type)) registryStrict.add(h); }
-  for (const f of provenance.functions) for (const h of hexIn(JSON.stringify([f.parameters, f.returns]))) registryStrict.add(h);
-  for (const h of hexIn(registryText)) assert.ok(registryStrict.has(h), `registry id ${h} has no verified provenance row`);
-  const hints = readFileSync(join(BOT, 'targets', 'sui_registry_hints.json'), 'utf8');
-  // Every hint id was read on chain by the generator (provenance.hints names the check), and nothing else is in the file.
-  const hintRows = new Map(provenance.hints.map((h) => [h.id, h]));
-  for (const h of hexIn(hints)) {
-    assert.ok(hintRows.has(h), `hint ${h} has no on-chain check row`);
-    assert.ok(hintRows.get(h).check.length > 10, `hint ${h} check is described`);
+// W69 round 2 (P1-1): apex/security_audit.py exempts a 0x + 64-hex value only by exact value, per file, from
+// targets/reviewed_public_ids.json. This is its node-side twin plus the provenance / chain-row cross-checks.
+const readText = (rel) => readFileSync(join(REPO, rel), 'utf8');
+const committedTexts = () => Object.fromEntries(Object.entries(REVIEWED_ID_PATHS).map(([k, rel]) => [k, readText(rel)]));
+const reviewedList = JSON.parse(readFileSync(join(BOT, 'targets', 'reviewed_public_ids.json'), 'utf8'));
+const KEY_HEX = 'ab'.repeat(32); // synthetic key-shaped value
+
+test('reviewed-id files: exact list, rebuilt by the generator, closed to unlisted hex and key names', () => {
+  assert.deepEqual(reviewedIdFileProblems({ texts: committedTexts(), listJson: reviewedList, fixtureRows: fixture.rows }), []);
+  const rebuilt = buildReviewedPublicIds({ registryJson: raw, hints: JSON.parse(committedTexts().hints), provenance });
+  assert.deepEqual(rebuilt.list, reviewedList);
+  const union = new Set(Object.values(reviewedList.files).flat());
+  assert.ok(union.size <= 41, `${union.size} full ids (round 1 carried 153)`);
+  // Excluded and unused ids are display form only.
+  for (const e of provenance.excluded) if (e.object) assert.match(e.object, /^0x[0-9a-f]{6}\.\.[0-9a-f]{5}$/);
+  for (const l of provenance.flashLender.verifiedButUnused) assert.match(l.object, /^0x[0-9a-f]{6}\.\.[0-9a-f]{5}$/);
+  // The hex scan is case-insensitive and refuses 0X.
+  for (const text of Object.values(committedTexts())) assert.doesNotMatch(text, /0X[0-9a-fA-F]/);
+});
+
+test('reviewed-id bypasses A / B / C (Gemini round 1) are each refused offline', () => {
+  const problems = (mutate) => {
+    const texts = committedTexts();
+    const list = structuredClone(reviewedList);
+    mutate(texts, list);
+    return reviewedIdFileProblems({ texts, listJson: list, fixtureRows: fixture.rows });
+  };
+  const json = (text, fn) => { const doc = JSON.parse(text); fn(doc); return `${JSON.stringify(doc, null, 2)}\n`; };
+  // A: one fake `excluded` row with a key as its object (and, a step further, the key added to the list too).
+  for (const alsoList of [false, true]) {
+    const found = problems((t, list) => {
+      t.provenance = json(t.provenance, (d) => d.excluded.push({ kind: 'dex-pool', venue: 'cetus', object: `0x${KEY_HEX}`, reason: 'x' }));
+      if (alsoList) list.files[REVIEWED_ID_PATHS.provenance] = [...list.files[REVIEWED_ID_PATHS.provenance], `0x${KEY_HEX}`].sort();
+    });
+    assert.ok(found.some((p) => /provenance carries a full id/.test(p)), JSON.stringify(found));
   }
-  for (const h of provenance.hints) { add(h.id); add(h.check); }
-  const provText = readFileSync(join(BOT, 'targets', 'sui_route_registry.provenance.json'), 'utf8');
-  for (const h of hexIn(provText)) assert.ok(verified.has(h), `provenance id ${h} is not in any verified / excluded field`);
-  // No key-shaped field anywhere in the three files.
-  for (const text of [registryText, provText, hints]) assert.doesNotMatch(text, /private[_-]?key|secret[_-]?key|suiprivkey/i);
+  // B: key name on one line, uppercase-0X value on the next, an unknown JSON key the loader would have ignored.
+  const b = problems((t) => { t.registry = t.registry.replace('"routes": [', `"HL_MAINNET_AGENT_KEY":\n    "0X${KEY_HEX}",\n  "routes": [`); });
+  assert.ok(b.some((p) => /names a key/.test(p)), JSON.stringify(b));
+  assert.ok(b.some((p) => /not a lowercase 0x/.test(p)), JSON.stringify(b));
+  assert.ok(b.some((p) => /registry does not validate/.test(p)), 'the strict loader refuses the unknown key');
+  assert.throws(() => validateSuiRouteRegistry({ ...raw, HL_MAINNET_AGENT_KEY: `0X${KEY_HEX}` }), /unknown key/);
+  // C: a registry entry plus a matching provenance row, and the list updated to match: no recorded chain row.
+  const fake = `0x${KEY_HEX}`;
+  const c = problems((t, list) => {
+    t.registry = json(t.registry, (d) => { d.routes[0].objectTypes[fake] = `${fake}::pool::Pool`; });
+    t.provenance = json(t.provenance, (d) => d.objects.push({ address: fake, type: `${fake}::pool::Pool`, checks: ['shared'], usedBy: [] }));
+    for (const key of ['registry', 'provenance']) list.files[REVIEWED_ID_PATHS[key]] = [...list.files[REVIEWED_ID_PATHS[key]], fake].sort();
+  });
+  assert.ok(c.some((p) => /has no recorded shared chain row/.test(p)), JSON.stringify(c));
+  // Bare 64-hex (no 0x) and a key word anywhere are refused too.
+  assert.ok(problems((t) => { t.hints = t.hints.replace('"hints": {', `"c": "${KEY_HEX}",\n  "hints": {`); }).some((p) => /hex run/.test(p)));
+  assert.ok(problems((t) => { t.hints = t.hints.replace('"hints": {', '"c": "the mnemonic",\n  "hints": {'); }).some((p) => /names a key/.test(p)));
 });
 
 test('dry load from the recorded mainnet rows: one candidate per route x amount, each PTB passes the live signer policy', async () => {

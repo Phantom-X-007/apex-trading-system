@@ -74,6 +74,25 @@ function plainObject(value, label) {
   return value;
 }
 
+// W69 round 2: every registry object has a closed key set (an unknown key is refused, never ignored), so a field the
+// loader does not read cannot ride along in a tampered file. Messages name the object, never the key or its value.
+function onlyKeys(value, allowed, label) {
+  for (const key of Object.keys(value)) if (!allowed.includes(key)) bad(`${label} has an unknown key`);
+  return value;
+}
+const REGISTRY_KEYS = ['schema', 'routes'];
+const ROUTE_KEYS = ['id', 'kind', 'enabled', 'protocol', 'dex', 'direction', 'action', 'flash', 'stages', 'minProfitUnits', 'valuation', 'sizing', 'objectTypes', 'gates'];
+const FLASH_KEYS = ['venue', 'packageId', 'poolId', 'baseType', 'quoteType', 'side', 'amounts', 'maxBorrow'];
+const STAGE_KEYS = ['inputType', 'outputType', 'calls', 'output'];
+const CALL_KEYS = ['target', 'typeArgs', 'args'];
+const SIZING_KEYS = ['legs', 'flashState', 'lenders'];
+const LEG_KEYS = {
+  cpmm: ['kind', 'feeBps', 'reserveIn', 'reserveOut'],
+  linear: ['kind', 'feeBps', 'rateNum', 'rateDen'],
+  clmm: ['kind', 'feeBps', 'object', 'aToB', 'venue'],
+};
+const LENDER_KEYS = ['source', 'object', 'state', 'borrow', 'repay', 'side', 'baseType', 'quoteType', 'packageId'];
+
 function address(value, label) {
   try {
     return normalizeSuiAddress(String(value));
@@ -115,6 +134,7 @@ function moveTarget(value, label, packages) {
 }
 
 function pureArg(raw, label) {
+  onlyKeys(raw, ['pure', 'value'], label);
   const type = raw.pure;
   switch (type) {
     case 'u64': return { kind: 'pure', type: 'u64', value: decimal(raw.value, `${label}.value`) };
@@ -135,13 +155,13 @@ function pureArg(raw, label) {
 }
 
 function normalizeStage(raw, label, ctx) {
-  const stage = plainObject(raw, label);
+  const stage = onlyKeys(plainObject(raw, label), STAGE_KEYS, label);
   const inputType = moveType(stage.inputType, `${label}.inputType`);
   const outputType = moveType(stage.outputType, `${label}.outputType`);
   if (!Array.isArray(stage.calls) || stage.calls.length === 0 || stage.calls.length > MAX_CALLS) bad(`${label}.calls must hold 1..${MAX_CALLS} calls`);
   let usesCoin = false;
   const calls = stage.calls.map((rawCall, callIndex) => {
-    const call = plainObject(rawCall, `${label}.calls[${callIndex}]`);
+    const call = onlyKeys(plainObject(rawCall, `${label}.calls[${callIndex}]`), CALL_KEYS, `${label}.calls[${callIndex}]`);
     const target = moveTarget(call.target, `${label}.calls[${callIndex}].target`, ctx.packages);
     ctx.stageTargets.add(target);
     const typeArgs = call.typeArgs ?? [];
@@ -155,11 +175,13 @@ function normalizeStage(raw, label, ctx) {
       }
       const spec = plainObject(arg, where);
       if (Object.hasOwn(spec, 'call')) {
+        onlyKeys(spec, ['call', 'index'], where);
         if (!Number.isInteger(spec.call) || spec.call < 0 || spec.call >= callIndex) bad(`${where}.call must reference an earlier call`);
         if (spec.index !== undefined && (!Number.isInteger(spec.index) || spec.index < 0 || spec.index > 65_535)) bad(`${where}.index is invalid`);
         return spec.index === undefined ? { call: spec.call } : { call: spec.call, index: spec.index };
       }
       if (Object.hasOwn(spec, 'object')) {
+        onlyKeys(spec, ['object', 'mutable'], where);
         const objectId = address(spec.object, `${where}.object`);
         if (spec.mutable !== undefined && typeof spec.mutable !== 'boolean') bad(`${where}.mutable must be a boolean`);
         const mutable = spec.mutable !== false;
@@ -174,7 +196,7 @@ function normalizeStage(raw, label, ctx) {
   if (!usesCoin) bad(`${label} never uses its input "$coin"`);
   let output;
   if (stage.output !== undefined) {
-    const out = plainObject(stage.output, `${label}.output`);
+    const out = onlyKeys(plainObject(stage.output, `${label}.output`), ['call', 'index'], `${label}.output`);
     if (!Number.isInteger(out.call) || out.call < 0 || out.call >= calls.length) bad(`${label}.output.call is invalid`);
     if (out.index !== undefined && (!Number.isInteger(out.index) || out.index < 0 || out.index > 65_535)) bad(`${label}.output.index is invalid`);
     output = out.index === undefined ? { call: out.call } : { call: out.call, index: out.index };
@@ -184,6 +206,7 @@ function normalizeStage(raw, label, ctx) {
 
 function normalizeField(raw, label, ctx) {
   const field = plainObject(raw, label);
+  onlyKeys(field, Object.hasOwn(field, 'value') ? ['value'] : ['object', 'path', 'square'], label);
   if (Object.hasOwn(field, 'value')) return { value: decimal(field.value, `${label}.value`, 0n, (1n << 256n) - 1n) };
   const objectId = address(field.object, `${label}.object`);
   if (typeof field.path !== 'string' || !PATH_RE.test(field.path)) bad(`${label}.path must be a dotted field path`);
@@ -195,6 +218,7 @@ function normalizeField(raw, label, ctx) {
 function normalizeOperand(raw, label, ctx) {
   const operand = plainObject(raw, label);
   if (Object.hasOwn(operand, 'num')) {
+    onlyKeys(operand, ['num', 'den'], label);
     return {
       num: normalizeField(operand.num, `${label}.num`, ctx),
       den: operand.den === undefined ? { value: '1' } : normalizeField(operand.den, `${label}.den`, ctx),
@@ -221,7 +245,7 @@ function lenderTarget(value, label) {
 }
 
 function normalizeLenderCall(raw, label, tokens, objects) {
-  const step = plainObject(raw, label);
+  const step = onlyKeys(plainObject(raw, label), CALL_KEYS, label);
   const target = lenderTarget(step.target, `${label}.target`);
   const typeArgs = step.typeArgs ?? [];
   if (!Array.isArray(typeArgs) || typeArgs.length > MAX_TYPE_ARGS) bad(`${label}.typeArgs is invalid`);
@@ -236,6 +260,7 @@ function normalizeLenderCall(raw, label, tokens, objects) {
     }
     const spec = plainObject(arg, where);
     if (Object.hasOwn(spec, 'object')) {
+      onlyKeys(spec, ['object', 'mutable'], where);
       const objectId = address(spec.object, `${where}.object`);
       if (spec.mutable !== undefined && typeof spec.mutable !== 'boolean') bad(`${where}.mutable must be a boolean`);
       objects.set(objectId, { mutable: (objects.get(objectId)?.mutable ?? false) || spec.mutable !== false, where });
@@ -275,12 +300,13 @@ function addLenderPair(ctx, borrowTarget, repayTarget, label) {
  * lender object may not be a stage object, the flash pool, another lender, or an extra argument of a lender call.
  */
 function normalizeSizing(raw, label, ctx, flash, assetType) {
-  const sizing = plainObject(raw, `${label}.sizing`);
+  const sizing = onlyKeys(plainObject(raw, `${label}.sizing`), SIZING_KEYS, `${label}.sizing`);
   const sizingCtx = { gateObjectIds: ctx.sizingObjectIds };
   if (!Array.isArray(sizing.legs) || sizing.legs.length < 2 || sizing.legs.length > 4) bad(`${label}.sizing.legs must hold 2..4 legs`);
   const legs = sizing.legs.map((rawLeg, i) => {
     const where = `${label}.sizing.legs[${i}]`;
     const leg = plainObject(rawLeg, where);
+    onlyKeys(leg, Object.hasOwn(LEG_KEYS, leg.kind) ? LEG_KEYS[leg.kind] : ['kind'], where);
     const feeBps = leg.feeBps === undefined ? '0' : decimal(leg.feeBps, `${where}.feeBps`, 0n, 9_999n);
     if (leg.kind === 'cpmm' || leg.kind === 'linear') {
       const [a, b] = leg.kind === 'cpmm' ? ['reserveIn', 'reserveOut'] : ['rateNum', 'rateDen'];
@@ -300,7 +326,7 @@ function normalizeSizing(raw, label, ctx, flash, assetType) {
   const mains = new Set([flash.poolId]);
   const lenders = lendersRaw.map((rawLender, i) => {
     const where = `${label}.sizing.lenders[${i}]`;
-    const lender = plainObject(rawLender, where);
+    const lender = onlyKeys(plainObject(rawLender, where), LENDER_KEYS, where);
     let source;
     try {
       source = normalizeFlashloanSource(lender.source);
@@ -353,7 +379,7 @@ function normalizeSizing(raw, label, ctx, flash, assetType) {
 
 function normalizeRoute(raw, index, seen) {
   const label = `routes[${index}]`;
-  const route = plainObject(raw, label);
+  const route = onlyKeys(plainObject(raw, label), ROUTE_KEYS, label);
   if (typeof route.id !== 'string' || !ROUTE_ID_RE.test(route.id)) bad(`${label}.id is invalid`);
   if (seen.has(route.id)) bad(`${label}.id is duplicated`);
   seen.add(route.id);
@@ -366,7 +392,7 @@ function normalizeRoute(raw, index, seen) {
     stageTargets: new Set(), lenderCalls: new Map(), lenderPairs: new Map(), sizingObjectIds: new Set(),
   };
 
-  const flashRaw = plainObject(route.flash, `${label}.flash`);
+  const flashRaw = onlyKeys(plainObject(route.flash, `${label}.flash`), FLASH_KEYS, `${label}.flash`);
   if ((flashRaw.venue ?? 'deepbook_v3') !== 'deepbook_v3') bad(`${label}.flash.venue must be deepbook_v3`);
   if (flashRaw.side !== 'base' && flashRaw.side !== 'quote') bad(`${label}.flash.side must be base or quote`);
   if (!Array.isArray(flashRaw.amounts) || flashRaw.amounts.length === 0 || flashRaw.amounts.length > MAX_AMOUNTS) {
@@ -389,7 +415,7 @@ function normalizeRoute(raw, index, seen) {
 
   let protocol;
   let plan;
-  const stagesRaw = plainObject(route.stages, `${label}.stages`);
+  const stagesRaw = onlyKeys(plainObject(route.stages, `${label}.stages`), kind === 'lst' ? ['swap', 'conversion'] : ['liquidation', 'unwind'], `${label}.stages`);
   if (kind === 'lst') {
     if (!PRODUCER_VENUES.lst.includes(route.protocol)) bad(`${label}.protocol is not a supported LST`);
     if (!PRODUCER_VENUES.dex.includes(route.dex)) bad(`${label}.dex is not a supported DEX`);
@@ -419,7 +445,7 @@ function normalizeRoute(raw, index, seen) {
   const profitType = flash.side === 'base' ? flash.baseType : flash.quoteType;
   let valuation = null;
   if (route.valuation !== undefined) {
-    const v = plainObject(route.valuation, `${label}.valuation`);
+    const v = onlyKeys(plainObject(route.valuation, `${label}.valuation`), ['numerator', 'denominator'], `${label}.valuation`);
     valuation = { numerator: decimal(v.numerator, `${label}.valuation.numerator`, 1n), denominator: decimal(v.denominator, `${label}.valuation.denominator`, 1n) };
   }
   if (!sameTypeTag(profitType, SUI_TYPE) && !valuation) bad(`${label}.valuation is required when the profit asset is not SUI`);
@@ -435,7 +461,7 @@ function normalizeRoute(raw, index, seen) {
   const gatesRaw = route.gates ?? [];
   if (!Array.isArray(gatesRaw) || gatesRaw.length > MAX_GATES) bad(`${label}.gates must hold at most ${MAX_GATES} gates`);
   const gates = gatesRaw.map((rawGate, i) => {
-    const gate = plainObject(rawGate, `${label}.gates[${i}]`);
+    const gate = onlyKeys(plainObject(rawGate, `${label}.gates[${i}]`), ['left', 'op', 'right', 'marginBps'], `${label}.gates[${i}]`);
     if (!['gt', 'gte', 'lt', 'lte'].includes(gate.op)) bad(`${label}.gates[${i}].op must be gt, gte, lt or lte`);
     return {
       left: normalizeOperand(gate.left, `${label}.gates[${i}].left`, ctx),
@@ -470,13 +496,16 @@ function normalizeRoute(raw, index, seen) {
 
 /** Strictly validate a parsed route registry. Throws `SuiRegistryError` (field labels only, never values). */
 export function validateSuiRouteRegistry(raw) {
-  const registry = plainObject(raw, 'registry');
+  const registry = onlyKeys(plainObject(raw, 'registry'), REGISTRY_KEYS, 'registry');
   if (registry.schema !== SUI_ROUTE_REGISTRY_SCHEMA) bad(`registry.schema must be ${SUI_ROUTE_REGISTRY_SCHEMA}`);
   if (!Array.isArray(registry.routes) || registry.routes.length > MAX_ROUTES) bad(`registry.routes must hold at most ${MAX_ROUTES} routes`);
   const seen = new Set();
   const routes = registry.routes.map((route, i) => normalizeRoute(route, i, seen));
+  // W69 round 2: the Move packages and lender pairs the live signer may admit come from ENABLED routes only; a disabled
+  // (watch-only, never produced) route contributes nothing to the allowlist. Every route is still validated, and the
+  // lender-call isolation below still spans all routes.
   const packages = new Set();
-  for (const route of routes) for (const pkg of route.packages) packages.add(pkg);
+  for (const route of routes) if (route.enabled) for (const pkg of route.packages) packages.add(pkg);
   // Lender calls are registry-wide: no stage of ANY route may call one (a sibling's borrow / repay included), and one
   // target is never both a borrow and a repay. The live signer allowlists them by exact target, only as pairs.
   const lenderCalls = new Map();
@@ -491,7 +520,7 @@ export function validateSuiRouteRegistry(raw) {
       if (lenderCalls.has(target) && lenderCalls.get(target) !== role) bad(`routes[${i}].sizing.lenders: a call is both a borrow and a repay`);
       lenderCalls.set(target, role);
     }
-    for (const [key, pair] of route.lenderPairs) lenderPairs.set(key, pair);
+    if (route.enabled) for (const [key, pair] of route.lenderPairs) lenderPairs.set(key, pair);
   });
   routes.forEach((route, i) => {
     for (const target of route.stageTargets) {

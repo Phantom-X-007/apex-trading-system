@@ -58,6 +58,11 @@ const OPERATOR_SEED_BYTE = 0x42;
 const operatorKeypair = () => createSuiEd25519Keypair(Buffer.alloc(32, OPERATOR_SEED_BYTE));
 const OPERATOR = operatorKeypair().address;
 const OPERATOR_SUIPRIVKEY = encodeSuiPrivateKey(Buffer.alloc(32, OPERATOR_SEED_BYTE));
+// W69 round 2: armed needs the operator's package pin (the registry never widens it), and the armed CLI proves each pinned
+// package's lineage on chain against these test originals (DeepBook types live at its v1 package, calls at v2).
+const PINNED_PACKAGES = [DEEPBOOK_PKG, CETUS_PKG, HAEDAL_PKG, SUILEND_PKG].join(',');
+const TEST_LINEAGE_ORIGINALS = Object.freeze({ deepbook: DEEPBOOK_TYPE_PKG, cetus: CETUS_PKG, haedal: HAEDAL_PKG, suilend: SUILEND_PKG });
+const TEST_LINEAGES = Object.freeze({ [DEEPBOOK_PKG]: [[DEEPBOOK_TYPE_PKG, 1], [DEEPBOOK_PKG, 2]] });
 const le64 = (n) => {
   const b = Buffer.alloc(8);
   b.writeBigUInt64LE(BigInt(n));
@@ -381,6 +386,7 @@ function armedEnv(overrides = {}) {
     SUI_MEV_TREASURY: TREASURY,
     APEX_SUI_RPC_URL: 'https://sui-gql.test/graphql',
     SUI_MEV_REGISTRY_FILE: '/registry/routes.json',
+    SUI_MEV_ALLOWED_PACKAGES: PINNED_PACKAGES,
     ...overrides,
   };
 }
@@ -405,7 +411,9 @@ test('disarmed by default: static posture false, preflight dry-runs "0"/unset an
   refused(armedEnv({ APEX_SUI_RPC_URL: 'https://private-fullnode.example.com' }), /GRAPHQL_EXECUTION_ENDPOINT_REQUIRED/);
   assert.equal(enforceLiveArmingPreflight(armedEnv({ APEX_SUI_RPC_URL: 'https://private-fullnode.example.com', APEX_SUI_ALLOW_LEGACY_JSONRPC: '1' })).armed, true);
   refused(armedEnv({ SUI_MEV_REGISTRY_FILE: '' }), /CANDIDATE_SOURCE_REQUIRED/);
-  refused(armedEnv({ SUI_MEV_REGISTRY_FILE: '', SUI_MEV_CANDIDATES_FILE: '/feed.json' }), /PACKAGE_ALLOWLIST_REQUIRED/);
+  refused(armedEnv({ SUI_MEV_REGISTRY_FILE: '', SUI_MEV_CANDIDATES_FILE: '/feed.json', SUI_MEV_ALLOWED_PACKAGES: '' }), /PACKAGE_ALLOWLIST_REQUIRED/);
+  // W69 round 2: a registry no longer stands in for the pin.
+  refused(armedEnv({ SUI_MEV_ALLOWED_PACKAGES: '' }), /PACKAGE_ALLOWLIST_REQUIRED/);
   refused(armedEnv({ SUI_MEV_ALLOWED_PACKAGES: '0x2' }), /INVALID_PACKAGE_ALLOWLIST/);
 });
 
@@ -1064,6 +1072,10 @@ function makeChainMock({
       case 'ApexCheckpointHeader': return gqlReply({ checkpoint: checkpoint() });
       case 'ApexRefGasPrice': return gqlReply({ epoch: { epochId: 700, referenceGasPrice: '750' } });
       case 'ApexMultiGetObjects': return gqlReply({ multiGetObjects: body.variables.keys.map((k) => objects[k.address] ?? null) });
+      case 'ApexPackageVersions': {
+        const lineage = TEST_LINEAGES[body.variables.address] ?? [[body.variables.address, 1]];
+        return gqlReply({ packageVersions: { nodes: lineage.map(([address, version]) => ({ address, version })), pageInfo: { hasNextPage: false, endCursor: null } } });
+      }
       case 'ApexCoins': return gqlReply({ address: { objects: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [COIN_A, COIN_B].map((id, i) => ({
         address: id, version: 700 + i, digest: digestOf(3 + i), contents: { type: { repr: `0x${'0'.repeat(63)}2::coin::Coin<${SUI_FULL}>` }, bcs: coinBcs(id) },
       })) } } });
@@ -1108,7 +1120,19 @@ function makeChainMock({
   return { fetch, calls, landed, pendingAtExecute, get lastExecuted() { return lastExecuted; }, ops: (name) => calls.filter((c) => c.op === name) };
 }
 
-function cliFixture(t, { registry = registryDoc() } = {}) {
+// The armed CLI refuses any referenced object without a declared on-chain type (W69 round 2): the CLI registry declares all.
+function armedRegistryDoc() {
+  const doc = registryDoc();
+  doc.routes[0].objectTypes = { ...doc.routes[0].objectTypes, [CETUS_POOL]: `${CETUS_PKG}::pool::Pool<${HASUI}, ${SUI_FULL}>`, [CLOCK]: '0x2::clock::Clock' };
+  doc.routes[1].objectTypes = {
+    [CETUS_POOL]: `${CETUS_PKG}::pool::Pool<${HASUI}, ${SUI_FULL}>`, [CLOCK]: '0x2::clock::Clock',
+    [LENDING_MARKET]: `${SUILEND_PKG}::lending_market::LendingMarket<${hexAddr('77')}::main::MAIN>`,
+    [OBLIGATION]: `${SUILEND_PKG}::obligation::Obligation<${hexAddr('77')}::main::MAIN>`,
+  };
+  return doc;
+}
+
+function cliFixture(t, { registry = armedRegistryDoc() } = {}) {
   const dir = temp(t, 'sui-b7-cli-');
   const stateDir = join(dir, 'state', 'paper', 'sui_mev_bot');
   const registryFile = join(dir, 'routes.json');
@@ -1122,6 +1146,7 @@ function cliFixture(t, { registry = registryDoc() } = {}) {
     SUI_MEV_STATE_DIR: stateDir,
     SUI_MEV_SIGNER_LOCK_DIR: join(dir, 'locks'),
     SUI_MEV_REGISTRY_FILE: registryFile,
+    SUI_MEV_ALLOWED_PACKAGES: PINNED_PACKAGES,
     SUI_MEV_MAX_GAS_BUDGET_MIST: '5000000',
   };
   return { dir, stateDir, env, haltFiles: [join(dir, 'state', 'paper', 'GLOBAL_HALT'), join(stateDir, 'HALT')] };
@@ -1138,6 +1163,7 @@ async function runArmedOnce(fx, mock, extraDeps = {}) {
     haltFiles: fx.haltFiles,
     stdout: (line) => out.push(line),
     stderr: (line) => err.push(line),
+    registryLineageOriginals: TEST_LINEAGE_ORIGINALS,
     ...extraDeps,
   });
   return { code, report: out.length ? JSON.parse(out.join('').trim()) : null, stderr: err.join('') };
@@ -1155,7 +1181,9 @@ test('E2E armed: producer builds the PTB from mocked GraphQL state, journals the
   assert.equal(report.submitted, 1);
   assert.equal(report.candidates, 3);
   assert.equal(report.simulated, 3);
-  assert.equal(mock.ops('ApexMultiGetObjects').length, 1);
+  // One page for the armed-start on-chain registry proof, one for the tick.
+  assert.equal(mock.ops('ApexMultiGetObjects').length, 2);
+  assert.equal(mock.ops('ApexPackageVersions').length, 4, 'one lineage read per pinned package, once at startup');
   assert.equal(mock.ops('ApexSimulateExactTransaction').length, 1, 'exact dry run of the bytes that get signed');
 
   assert.equal(mock.ops('ApexTransactionEffects').length, 0);
