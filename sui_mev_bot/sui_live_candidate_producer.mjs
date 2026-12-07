@@ -722,11 +722,14 @@ function mergeSharedRows(rows) {
 
 /**
  * W69: the tick nodes of one CLMM pool read in THIS page (same `multiGetObjects` call as the pool), and the plan for
- * the next tick. Every node must belong to this pool's `tick_manager.ticks.id` and sit in the same `multiGetObjects`
- * page as `poolId`; if any planned node was not co-located in the pool's page, returns `[]` so the leg falls back to
- * the bounded `[lower, upper)` interval with zero extension. A pool without a Cetus tick table has no plan.
+ * the next tick. Every node must belong to this pool's `tick_manager.ticks.id`, and nodes extend the range only when
+ * they share ONE proven snapshot with the pool: `snapshotOf` maps each object id to the snapshot of the page it came
+ * from (`<page>@<checkpoint>`), set only when the transport proved that every row of that page was read at one
+ * checkpoint (GraphQL). JSON-RPC `sui_multiGetObjects` reads each object separately and proves nothing (null), so its
+ * pool reads no tick nodes and keeps the bounded `[lower, upper)` interval. A node in another page also returns `[]`.
+ * A pool without a Cetus tick table has no plan.
  */
-export function readCetusPoolTickNodes(poolId, fetched, plans, pageOf = null) {
+export function readCetusPoolTickNodes(poolId, fetched, plans, snapshotOf = null) {
   let table;
   try {
     table = decodeCetusTickTable(fetched.get(poolId), poolId);
@@ -734,11 +737,14 @@ export function readCetusPoolTickNodes(poolId, fetched, plans, pageOf = null) {
     plans.delete(poolId);
     return [];
   }
+  const snapshot = snapshotOf?.get(poolId) ?? null;
+  if (snapshot === null) { // W69 R3: no shared-snapshot proof for this page: no extension, and no node reads planned
+    plans.delete(poolId);
+    return [];
+  }
   const planned = plans.get(poolId) ?? [];
-  const poolPage = pageOf ? pageOf.get(poolId) : 0;
-  const samePage = !pageOf || (poolPage !== undefined && planned.every((id) => pageOf.get(id) === poolPage));
   const nodes = [];
-  if (samePage) {
+  if (planned.every((id) => snapshotOf.get(id) === snapshot)) {
     for (const id of planned) {
       const row = fetched.get(id);
       if (!row) continue;
@@ -930,18 +936,21 @@ export function createSuiLiveCandidateProducer({ registry, operator = null, maxC
       else chunks.push([id]);
     }
     const fetched = new Map();
-    const pageOf = new Map();
+    const snapshotOf = new Map(); // objectId -> `<page>@<checkpoint>` when the transport proved the page's snapshot
     // The pages are independent reads: fetch them concurrently (one round-trip time for the tick, not one per page).
     const pages = await mapWithConcurrency(chunks, OBJECT_PAGE_CONCURRENCY, (chunk) => rpc.multiGetObjects(chunk));
     for (let c = 0; c < chunks.length; c += 1) {
       const chunk = chunks[c];
       const rows = pages[c];
       if (!Array.isArray(rows) || rows.length !== chunk.length) throw new SuiRegistryError('RPC_OBJECTS_INVALID', 'multiGetObjects returned a mismatched page');
+      const checkpointRead = typeof rows.snapshotCheckpoint === 'string' && DECIMAL_RE.test(rows.snapshotCheckpoint)
+        ? `${c}@${rows.snapshotCheckpoint}`
+        : null;
       chunk.forEach((objectId, j) => {
         const row = rows[j] ?? null;
         if (row && row.objectId !== objectId) throw new SuiRegistryError('RPC_OBJECTS_INVALID', 'multiGetObjects returned a different object');
         fetched.set(objectId, row);
-        pageOf.set(objectId, c);
+        snapshotOf.set(objectId, checkpointRead);
         if (row?.owner?.kind === 'Shared' && !sharedCache.has(objectId)) {
           sharedCache.set(objectId, Object.freeze({ initialSharedVersion: row.owner.initialSharedVersion, type: row.type }));
         }
@@ -956,7 +965,7 @@ export function createSuiLiveCandidateProducer({ registry, operator = null, maxC
       for (const route of routes) {
         for (const leg of route.sizing?.legs ?? []) {
           if (leg.kind === 'clmm' && !tickNodes.has(leg.object)) {
-            tickNodes.set(leg.object, readCetusPoolTickNodes(leg.object, fetched, tickPlans, pageOf));
+            tickNodes.set(leg.object, readCetusPoolTickNodes(leg.object, fetched, tickPlans, snapshotOf));
           }
         }
       }

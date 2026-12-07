@@ -20,6 +20,7 @@ import * as optimizer from '../../sui_flashloan_optimizer.mjs';
 import { createSuiKeeper, loadSuiConfig } from '../../sui_keeper.mjs';
 import * as producerMod from '../../sui_live_candidate_producer.mjs';
 import * as decoder from '../../sui_pool_snapshot_decoder.mjs';
+import * as rpcMod from '../../sui_rpc.mjs';
 import { MAX_OBJECTS_PER_QUERY, ReferenceGasPriceCache } from '../../sui_rpc.mjs';
 import { SAMPLE_NOW_MS, createSuiSampleFixture } from '../../sui_sample_fixture.mjs';
 
@@ -79,9 +80,12 @@ const registry = (...routes) => validateSuiRouteRegistry({ schema: 'apex.sui_mev
 const LINEAR = { kind: 'linear', rateNum: { object: STAKING, path: 'rate_num' }, rateDen: { object: STAKING, path: 'rate_den' } };
 const REAL_ROUTE = () => registry(route({ dex: POOL, legs: [{ kind: 'clmm', object: POOL, aToB: false, venue: 'cetus' }, LINEAR] }));
 
+// W69 R3: a GraphQL page proves every row was read at ONE checkpoint (makeSuiGraphqlClient sets `snapshotCheckpoint`);
+// only such a page lets tick nodes extend a CLMM range. The mocks below model that transport unless a test says not.
+const atCheckpoint = (rows, seq = '42') => Object.defineProperty(rows, 'snapshotCheckpoint', { value: String(seq) });
 function mockRpc(objects) {
   const requested = [];
-  return { requested, multiGetObjects: async (ids) => { requested.push(ids); return ids.map((id) => structuredClone(objects.get(id) ?? null)); } };
+  return { requested, multiGetObjects: async (ids) => { requested.push(ids); return atCheckpoint(ids.map((id) => structuredClone(objects.get(id) ?? null))); } };
 }
 async function ticks(reg, objects, count, gas = GAS) {
   const producer = createSuiLiveCandidateProducer({ registry: reg });
@@ -446,7 +450,7 @@ function makeSyntheticTickRow({
     objectId,
     version: '100',
     digest: 'Fixture1111111111111111111111111111111111111',
-    owner: overrideOwner ?? { kind: 'ObjectOwner', parent },
+    owner: overrideOwner ?? { kind: 'ObjectOwner', parentOwner: parent },
     type: overrideType ?? fixture.nodeType,
     json: {
       id: objectId,
@@ -519,7 +523,7 @@ test('round 2 finding 1: multi-page (>50 IDs) multiGetObjects keeps each CLMM po
 
   // Tick 1 at Checkpoint C discovers tick-table heads (>50 IDs planned for Tick 2).
   const stateC = new Map([...baseObjects, [poolHi, poolC], [node600C.objectId, node600C], [node684C.objectId, node684C], [node700C.objectId, node700C]]);
-  await producer.produce({ rpc: { multiGetObjects: async (ids) => ids.map((id) => structuredClone(stateC.get(id) ?? null)) }, checkpoint: 100n, checkpointMs: SAMPLE_NOW_MS - 20, gas: GAS });
+  await producer.produce({ rpc: { multiGetObjects: async (ids) => atCheckpoint(ids.map((id) => structuredClone(stateC.get(id) ?? null)), '100') }, checkpoint: 100n, checkpointMs: SAMPLE_NOW_MS - 20, gas: GAS });
 
   // Tick 2: pages not containing poolHi are served at Checkpoint C; the page containing poolHi is served at Checkpoint C+1.
   const stateC1 = new Map([...baseObjects, [poolHi, poolC1], [node600C.objectId, node600C], [node680C1.objectId, node680C1], [node682C1.objectId, node682C1], [node684C1.objectId, node684C1], [node700C.objectId, node700C]]);
@@ -529,7 +533,7 @@ test('round 2 finding 1: multi-page (>50 IDs) multiGetObjects keeps each CLMM po
       multiGetObjects: async (ids) => {
         pagesRequested.push([...ids]);
         const snap = ids.includes(poolHi) ? stateC1 : stateC;
-        return ids.map((id) => structuredClone(snap.get(id) ?? null));
+        return atCheckpoint(ids.map((id) => structuredClone(snap.get(id) ?? null)), ids.includes(poolHi) ? '101' : '100');
       },
     },
     checkpoint: 101n,
@@ -560,7 +564,7 @@ test('round 2 finding 1: multi-page (>50 IDs) multiGetObjects keeps each CLMM po
   assert.equal(typeof producerMod.readCetusPoolTickNodes, 'function');
   const splitFetched = new Map([[POOL, structuredClone(fixture.pool)], ...ABOVE.slice(0, 3).map((row) => [row.objectId, structuredClone(row)])]);
   const splitPlans = new Map([[POOL, ABOVE.slice(0, 3).map((row) => row.objectId)]]);
-  const splitPages = new Map([[POOL, 0], ...ABOVE.slice(0, 3).map((row, idx) => [row.objectId, idx === 0 ? 1 : 0])]);
+  const splitPages = new Map([[POOL, '0@100'], ...ABOVE.slice(0, 3).map((row, idx) => [row.objectId, idx === 0 ? '1@100' : '0@100'])]);
   const fallbackNodes = producerMod.readCetusPoolTickNodes(POOL, splitFetched, splitPlans, splitPages);
   assert.deepEqual(fallbackNodes, [], 'tick nodes split across pages must be dropped so the pool falls back to [lower, upper)');
 });
@@ -593,7 +597,7 @@ test('round 2 finding 2a: wrong-pool tick nodes are refused by decodeCetusClmmWi
     nextTicks: [684],
     liqNet: 1_000n,
     liqGross: 1_000n,
-    overrideOwner: { kind: 'ObjectOwner', parent: otherPoolParent },
+    overrideOwner: { kind: 'ObjectOwner', parentOwner: otherPoolParent },
   }));
   assert.throws(
     () => decoder.decodeCetusClmmWithinKnownRange(structuredClone(fixture.pool), {
@@ -667,7 +671,8 @@ test('round 2 finding 3a: ReferenceGasPriceCache.peek/get require an exact epoch
   assert.equal(await cache.get(), '750');
   assert.equal(cache.peek(), '750');
   assert.equal(cache.peek({ epoch: '991' }), null, 'un-epoched read must not satisfy an epoch-pinned peek');
-  fetched = '5000';
+  // W69 R3: a bare scalar proves no epoch, so an epoch-pinned get refuses it rather than labelling it 991.
+  fetched = { epoch: '991', referenceGasPrice: '5000' };
   assert.equal(await cache.get({ epoch: '991' }), '5000', 'epoch-pinned get must refresh when cached epoch was null');
   assert.equal(cache.peek({ epoch: '991' }), '5000');
   assert.equal(cache.peek({ epoch: '992' }), null);
@@ -682,6 +687,7 @@ test('round 2 finding 3a: ReferenceGasPriceCache.peek/get require an exact epoch
   const snapRpc = {
     sui_getChainIdentifier: async () => '35834a8a',
     sui_getReferenceGasPrice: async () => chainGasPrice,
+    getReferenceGasPriceWithEpoch: async () => ({ epoch: currentEpoch, referenceGasPrice: chainGasPrice }),
     fetchTickSnapshot: async () => ({
       checkpoint: { sequenceNumber: '101', timestampMs: String(nowMs - 20), epoch: currentEpoch, referenceGasPrice: null },
       balance: { coinType: SUI, totalBalance: String(10n * S) },
@@ -728,11 +734,12 @@ test('round 2 finding 3b: legacy JSON-RPC keeper refreshes referenceGasPrice acr
   let currentEpoch = '990';
   let chainRefGasPrice = '750';
 
+  // W69 R3: an epoch-proving gas read (price + epoch in ONE reply, like suix_getLatestSuiSystemState).
   const sharedGasCache = new ReferenceGasPriceCache({
     ttlMs: 300_000,
     refreshLeadMs: 30_000,
     now: () => nowMs,
-    fetcher: async () => chainRefGasPrice,
+    fetcher: async () => ({ epoch: currentEpoch, referenceGasPrice: chainRefGasPrice }),
   });
   const legacyRpc = {
     gasPriceCache: sharedGasCache,
@@ -810,7 +817,7 @@ test('round 2 finding 3b: legacy JSON-RPC keeper refreshes referenceGasPrice acr
     ttlMs: 300_000,
     refreshLeadMs: 30_000,
     now: () => nowMs,
-    fetcher: async () => chainRefGasPrice,
+    fetcher: async () => ({ epoch: currentEpoch, referenceGasPrice: chainRefGasPrice }),
   });
   currentEpoch = '990';
   chainRefGasPrice = '750';
@@ -823,7 +830,7 @@ test('round 2 finding 3b: legacy JSON-RPC keeper refreshes referenceGasPrice acr
     now: () => nowMs,
   });
   await warmKeeper.warmup();
-  assert.equal(warmCache.stats().cachedEpoch, '990', 'legacy warmup seeds known checkpoint epoch');
+  assert.equal(warmCache.stats().cachedEpoch, '990', 'legacy warmup caches the epoch its gas reply proved');
   const wr1 = await warmKeeper.tick();
   assert.equal(wr1.rttMetrics.gasPriceRtts, 0, 'warmed same-epoch legacy tick takes 0 gas price RTTs');
   nowMs += 10_000;
@@ -833,4 +840,313 @@ test('round 2 finding 3b: legacy JSON-RPC keeper refreshes referenceGasPrice acr
   const wr2 = await warmKeeper.tick();
   assert.equal(wr2.candidates, 1);
   assert.deepEqual(warmSeen, ['750', '5000']);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// 5. W69 round 3 cross-vendor review fixes (deployed GraphQL owner shape, shared-snapshot proof, proven gas epoch)
+// ---------------------------------------------------------------------------------------------------------------
+
+const { createSuiStreamingTransport, makeSuiGraphqlClient, makeSuiRpc } = rpcMod;
+const CHAIN_ID = '35834a8a';
+const TABLE_PARENT = fixture.pool.json.tick_manager.ticks.id;
+const GQL_DIGEST = '11111111111111111111111111111111';
+const reply = (body) => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
+// Wire shapes of one object on each transport (GraphQL: the schema deployed on mainnet, read-only check 2026-12-07).
+const gqlOwnerOf = (row) => (row.owner.kind === 'Shared'
+  ? { __typename: 'Shared', initialSharedVersion: row.owner.initialSharedVersion }
+  : { __typename: 'ObjectOwner', address: { address: TABLE_PARENT } });
+const rpcOwnerOf = (row) => (row.owner.kind === 'Shared'
+  ? { Shared: { initial_shared_version: row.owner.initialSharedVersion } }
+  : { ObjectOwner: TABLE_PARENT });
+const asGql = (row) => (row ? {
+  address: row.objectId, version: row.version, digest: GQL_DIGEST, owner: gqlOwnerOf(row),
+  asMoveObject: { contents: { type: { repr: row.type }, json: row.json } },
+} : null);
+const asRpc = (row, objectId) => (row ? {
+  data: { objectId: row.objectId, version: row.version, digest: GQL_DIGEST, owner: rpcOwnerOf(row), type: row.type, content: { dataType: 'moveObject', fields: row.json } },
+} : { error: { code: 'notExists', object_id: objectId } });
+
+// A GraphQL endpoint that validates owner fragments against the DEPLOYED schema: mainnet answers a query naming the
+// removed `Parent` type with `Unknown type "Parent"` (GRAPHQL_VALIDATION_FAILED) and no data.
+function gqlEndpoint(stateAt, { checkpointSeq = () => 353_384_919 } = {}) {
+  const queries = [];
+  const fetch = async (_url, options) => {
+    const { query, variables } = JSON.parse(options.body);
+    queries.push(query);
+    if (/\bon Parent\b/.test(query)) return reply({ data: null, errors: [{ message: 'Unknown type "Parent"', extensions: { code: 'GRAPHQL_VALIDATION_FAILED' } }] });
+    if (query.includes('ApexChainId')) return reply({ data: { chainIdentifier: CHAIN_ID } });
+    if (query.includes('ApexMultiGetObjects')) {
+      const seq = checkpointSeq();
+      const state = stateAt(seq);
+      const rows = variables.keys.map(({ address }) => asGql(state.get(address) ?? null));
+      return reply({ data: { ...(seq === null ? {} : { checkpoint: { sequenceNumber: seq } }), multiGetObjects: rows } });
+    }
+    throw new Error(`unexpected query ${query.slice(0, 40)}`);
+  };
+  return { fetch, queries };
+}
+
+test('round 3 finding 1: GraphQL object reads use the deployed ObjectOwner { address { address } } shape (query text pinned)', async () => {
+  const ownerFragment = '      ... on ObjectOwner {\n        address {\n          address\n        }\n      }\n';
+  const query = rpcMod.GQL_MULTI_GET_OBJECTS_QUERY;
+  assert.equal(typeof query, 'string', 'the transport query is exported so its text is pinned');
+  assert.ok(query.includes(ownerFragment), 'ObjectOwner { address { address } }');
+  assert.ok(query.startsWith('query ApexMultiGetObjects($keys: [ObjectKey!]!) {\n  checkpoint {\n    sequenceNumber\n  }\n  multiGetObjects(keys: $keys) {'));
+  assert.doesNotMatch(query, /\bParent\b|\bparent\b/, 'no Parent type: mainnet rejects the whole query');
+  // The decoder's read-only object fetch sends the same owner fragment.
+  let decoderQuery = null;
+  await decoder.fetchReadOnlySuiObjects({ objectIds: [POOL], graphqlCall: async (q) => { decoderQuery = q; return { multiGetObjects: [null] }; } });
+  assert.ok(decoderQuery.includes(ownerFragment));
+  assert.doesNotMatch(decoderQuery, /\bParent\b|\bparent\b/);
+
+  // Both transports read the real pool + first tick node; both normalize the owner to ONE `parentOwner` field.
+  const state = new Map([[POOL, structuredClone(fixture.pool)], [FIRST_ABOVE.objectId, FIRST_ABOVE]]);
+  const endpoint = gqlEndpoint(() => state);
+  const gql = makeSuiGraphqlClient('https://review.invalid/graphql', { fetch: endpoint.fetch });
+  const rpc = makeSuiRpc('https://review.invalid/', {
+    fetch: async (_url, options) => {
+      const { id, method, params } = JSON.parse(options.body);
+      const result = method === 'sui_getChainIdentifier' ? CHAIN_ID : params[0].map((objectId) => asRpc(state.get(objectId), objectId));
+      return reply({ jsonrpc: '2.0', id, result });
+    },
+  });
+  const legs = [];
+  for (const client of [gql, rpc]) {
+    const [pool, node] = await client.multiGetObjects([POOL, FIRST_ABOVE.objectId]);
+    assert.deepEqual(node.owner, { kind: 'ObjectOwner', parentOwner: TABLE_PARENT }, client.transportKind);
+    const decoded = decoder.decodeCetusTickNode(node);
+    assert.equal(decoded.parentOwner, TABLE_PARENT);
+    legs.push(decoder.decodeCetusClmmWithinKnownRange(pool, { venue: 'cetus', aToB: false, expectedObjectId: POOL, tickNodes: [decoded] }));
+  }
+  assert.equal(legs[0].sqrtPriceLimitX64, legs[1].sqrtPriceLimitX64);
+  assert.ok(legs[0].sqrtPriceLimitX64 > P_FIRST_ABOVE, 'the proven node extends the range on both transports');
+  // The removed `Parent` owner shape is not an object owner any more: such a row is refused, never trusted.
+  const parentShaped = { ...FIRST_ABOVE, owner: { kind: 'Parent', parent: TABLE_PARENT } };
+  assert.throws(() => decoder.decodeCetusTickNode(parentShaped), /INVALID_TICK_NODE/);
+  // Raw wire shapes decode to the same parent (raw JSON-RPC `{ ObjectOwner }`, raw GraphQL `ObjectOwner { address }`).
+  for (const owner of [{ ObjectOwner: TABLE_PARENT }, { __typename: 'ObjectOwner', address: { address: TABLE_PARENT } }]) {
+    assert.equal(decoder.decodeCetusTickNode({ ...FIRST_ABOVE, owner }).parentOwner, TABLE_PARENT);
+  }
+});
+
+// The reviewer's mixed-version replay: an LP mints a +1,000T [680, 682) position between the pool read and the
+// tick-node reads of ONE JSON-RPC sui_multiGetObjects response (the node reads each object separately).
+function mixedVersionScenario() {
+  const poolHi = normalizeSuiAddress('0xff545e78638c8c1db7a48b282bb8ca79da107993fcb185f75cedc1f5adb2f535');
+  const lBase = 10_000_000_000_000n;
+  const lSpike = 1_000_000_000_000_000n;
+  const makePoolAt = (version, activeLiq, heads) => {
+    const p = structuredClone(fixture.pool);
+    Object.assign(p, { objectId: poolHi, version: String(version) });
+    p.json.id = poolHi;
+    p.json.liquidity = String(activeLiq);
+    p.json.current_tick_index = { bits: 681 };
+    p.json.current_sqrt_price = decoder.cetusSqrtPriceAtTick(681n).toString();
+    p.json.tick_manager.ticks.head = heads.map((t) => option(String(BigInt(t) + TICK_BOUND)));
+    return p;
+  };
+  const tick = (tickIndex, prevTick, nextTicks, liqNet, liqGross) => makeSyntheticTickRow({ parent: TABLE_PARENT, tickIndex, prevTick, nextTicks, liqNet, liqGross });
+  const node600 = tick(600, null, [684], lBase, lBase);
+  const node684C = tick(684, 600, [700], 5_000_000_000_000n, 5_000_000_000_000n);
+  const node700 = tick(700, 684, [null], -(lBase + 5_000_000_000_000n), lBase + 5_000_000_000_000n);
+  const node680 = tick(680, 600, [682], lSpike, lSpike);
+  const node682 = tick(682, 680, [684], -lSpike, lSpike);
+  const node684C1 = tick(684, 682, [700], 5_000_000_000_000n, 5_000_000_000_000n);
+  const poolC = makePoolAt(100, lBase, [600, 684, 700]);
+  const poolC1 = makePoolAt(101, lBase + lSpike, [600, 680, 684, 700]);
+  const base = new Map([
+    [FLASH, sharedRow(FLASH, 11, `${DEEPBOOK_PKG}::pool::Pool<${SUI}, ${USDC}>`, { vault: { base_balance: String(10_000_000n * S) } })],
+    [STAKING, sharedRow(STAKING, 14, `${LST_PKG}::staking::Staking`, { rate_num: '1080000', rate_den: '1000000' })],
+  ]);
+  const routes = [];
+  for (let r = 0; r < 12; r += 1) { // 12 sibling CLMM routes: the tick's reads span more than one 50-object page
+    const pId = normalizeSuiAddress(`0x1000${r.toString(16).padStart(2, '0')}`);
+    const dummy = structuredClone(poolC);
+    Object.assign(dummy, { objectId: pId });
+    dummy.json.id = pId;
+    dummy.json.tick_manager.ticks.id = normalizeSuiAddress(`0x2000${r.toString(16).padStart(2, '0')}`);
+    dummy.json.tick_manager.ticks.head = [0, 100, 200, 300, 400].map((t) => option(String(BigInt(t) + TICK_BOUND)));
+    base.set(pId, dummy);
+    routes.push(route({ id: `dummy-${r}`, dex: pId, legs: [{ kind: 'clmm', object: pId, aToB: false, venue: 'cetus' }, LINEAR] }));
+  }
+  const main = route({ id: 'target-vsui', dex: poolHi, legs: [{ kind: 'clmm', object: poolHi, aToB: false, venue: 'cetus' }, LINEAR] });
+  const stateC = new Map([...base, [poolHi, poolC], ...[node600, node684C, node700].map((r) => [r.objectId, r])]);
+  const stateC1 = new Map([...base, [poolHi, poolC1], ...[node600, node680, node682, node684C1, node700].map((r) => [r.objectId, r])]);
+  const truePoolC1 = decoder.decodeClmmPoolSnapshot(structuredClone(poolC1), {
+    venue: 'cetus', aToB: false, expectedObjectId: poolHi, ticks: [node600, node680, node682, node684C1, node700].map(tickOf),
+  });
+  // Gross profit of a borrow against the consistent C+1 state (swap on the pool, redeem at 1.08).
+  const trueGross = (borrow) => (quoteSuiClmmSwap(borrow, truePoolC1).amountOut * 1_080_000n) / 1_000_000n - borrow;
+  return { poolHi, reg: () => registry(main, ...routes), stateC, stateC1, main, trueGross };
+}
+
+test('round 3 finding 2: one JSON-RPC page proves no shared snapshot, so a mixed-version page falls back to [lower, upper)', async () => {
+  const sc = mixedVersionScenario();
+  // Tick 1 (a GraphQL page at checkpoint C) plans the pool's tick nodes into the pool's page for the next tick.
+  const producer = createSuiLiveCandidateProducer({ registry: sc.reg() });
+  await producer.produce({ rpc: { multiGetObjects: async (ids) => atCheckpoint(ids.map((id) => structuredClone(sc.stateC.get(id) ?? null)), '100') }, checkpoint: 100n, checkpointMs: SAMPLE_NOW_MS - 20, gas: GAS });
+  // Tick 2 through the real JSON-RPC client: ONE response carries the newer pool (C+1) with the older tick nodes (C).
+  let poolResponses = 0;
+  const torn = makeSuiRpc('https://review.invalid/', {
+    fetch: async (_url, options) => {
+      const { id, method, params } = JSON.parse(options.body);
+      if (method === 'sui_getChainIdentifier') return reply({ jsonrpc: '2.0', id, result: CHAIN_ID });
+      assert.equal(method, 'sui_multiGetObjects');
+      const ids = params[0];
+      if (ids.includes(sc.poolHi)) {
+        poolResponses += 1;
+        assert.ok(ids.some((oid) => sc.stateC.get(oid)?.json?.value?.score), 'the planned tick nodes sit in the pool response');
+      }
+      return reply({ jsonrpc: '2.0', id, result: ids.map((oid) => asRpc((oid === sc.poolHi ? sc.stateC1 : sc.stateC).get(oid), oid)) });
+    },
+  });
+  const entries = await producer.produce({ rpc: torn, checkpoint: 101n, checkpointMs: SAMPLE_NOW_MS - 10, gas: GAS });
+  assert.equal(poolResponses, 1);
+  const borrow = BigInt(entries.find((e) => e.routeId === 'target-vsui').plan.flash.amount);
+  // Base 63a16688 sized 997.394239625 SUI here, predicting +7.82 SUI gross; the consistent C+1 state gives -931.12 SUI.
+  assert.notEqual(borrow, 997_394_239_625n);
+  assert.ok(sc.trueGross(borrow) >= BigInt(sc.main.minProfitUnits), `borrow ${borrow} MIST nets ${sc.trueGross(borrow)} MIST at C+1`);
+  // Exactly the bounded [lower, upper) size: the same producer state with no tick node read at all.
+  const bounded = createSuiLiveCandidateProducer({ registry: sc.reg(), sizing: true });
+  const plain = { multiGetObjects: async (ids) => ids.map((oid) => structuredClone((oid === sc.poolHi ? sc.stateC1 : sc.stateC).get(oid) ?? null)) };
+  const ref = await bounded.produce({ rpc: plain, checkpoint: 101n, checkpointMs: SAMPLE_NOW_MS - 10, gas: GAS });
+  assert.equal(borrow, BigInt(ref.find((e) => e.routeId === 'target-vsui').plan.flash.amount));
+  // A JSON-RPC page plans no tick-node reads for the next tick (they could never be used).
+  const asked = [];
+  await producer.produce({ rpc: { multiGetObjects: async (ids) => { asked.push(...ids); return plain.multiGetObjects(ids); } }, checkpoint: 102n, checkpointMs: SAMPLE_NOW_MS - 5, gas: GAS });
+  assert.ok(asked.every((oid) => !sc.stateC1.get(oid)?.json?.value?.score), 'no tick node is read after an unproven page');
+});
+
+test('round 3 finding 2 (honest path): GraphQL pages read at ONE checkpoint still extend the range past [lower, upper)', async () => {
+  const sizeOf = (entries, id) => BigInt(entries.find((e) => e.routeId === id).plan.flash.amount);
+  // The real recorded pool through the real GraphQL client: proven pages walk the tick list and grow the size.
+  const walk = async (checkpointSeq) => {
+    const client = makeSuiGraphqlClient('https://review.invalid/graphql', { fetch: gqlEndpoint(() => realChain(), { checkpointSeq }).fetch });
+    const producer = createSuiLiveCandidateProducer({ registry: REAL_ROUTE() });
+    const sizes = [];
+    for (let i = 0; i < 24; i += 1) sizes.push(sizeOf(await producer.produce({ rpc: client, checkpoint: 42n, checkpointMs: SAMPLE_NOW_MS - 10, gas: GAS }), 'sized'));
+    return sizes;
+  };
+  const proven = await walk(() => 353_384_919);
+  assert.ok(proven.at(-1) > proven[0], `proven nodes extend the range: ${proven.at(-1)} > ${proven[0]}`);
+  // A GraphQL reply without its checkpoint proves nothing: every tick stays at the [lower, upper) size.
+  const unproven = await walk(() => null);
+  assert.deepEqual(new Set(unproven), new Set([proven[0]]));
+  // The mixed-version scenario on GraphQL: each response is one snapshot, so the C+1 pool always comes with its
+  // C+1 tick nodes, and the size it produces is profitable against the consistent C+1 state.
+  const sc = mixedVersionScenario();
+  let seq = 100;
+  const client = makeSuiGraphqlClient('https://review.invalid/graphql', { fetch: gqlEndpoint((cp) => (cp >= 101 ? sc.stateC1 : sc.stateC), { checkpointSeq: () => seq }).fetch });
+  const producer = createSuiLiveCandidateProducer({ registry: sc.reg() });
+  await producer.produce({ rpc: client, checkpoint: 100n, checkpointMs: SAMPLE_NOW_MS - 20, gas: GAS });
+  seq = 101;
+  for (let i = 0; i < 3; i += 1) {
+    const borrow = sizeOf(await producer.produce({ rpc: client, checkpoint: 101n, checkpointMs: SAMPLE_NOW_MS - 10, gas: GAS }), 'target-vsui');
+    assert.ok(sc.trueGross(borrow) >= BigInt(sc.main.minProfitUnits), `borrow ${borrow} nets ${sc.trueGross(borrow)} at C+1`);
+  }
+});
+
+test('round 3 finding 3: the gas cache never labels a price with an epoch its reply did not prove', async () => {
+  let reply3 = '750';
+  const cache = new ReferenceGasPriceCache({ now: () => SAMPLE_NOW_MS, ttlMs: 300_000, fetcher: async () => reply3 });
+  assert.equal(await cache.get(), '750');
+  assert.equal(cache.stats().cachedEpoch, null, 'a bare scalar proves no epoch');
+  // Asked for 991: a scalar (no epoch) and an epoch-990 reply are both refused and leave the cache as it was.
+  for (const wrong of ['5000', { epoch: '990', referenceGasPrice: '5000' }, { referenceGasPrice: '5000' }]) {
+    reply3 = wrong;
+    await assert.rejects(cache.get({ epoch: '991' }), /epoch mismatch/);
+    assert.equal(cache.peek({ epoch: '991' }), null);
+    assert.equal(cache.peek(), '750');
+  }
+  reply3 = { epoch: '991', referenceGasPrice: '5000' };
+  assert.equal(await cache.get({ epoch: '991' }), '5000');
+  assert.equal(cache.peek({ epoch: '991' }), '5000');
+  // JSON-RPC reads the price and its epoch from ONE suix_getLatestSuiSystemState reply.
+  const methods = [];
+  const rpc = makeSuiRpc('https://review.invalid/', {
+    fetch: async (_url, options) => {
+      const { id, method } = JSON.parse(options.body);
+      methods.push(method);
+      const result = method === 'sui_getChainIdentifier' ? CHAIN_ID : { epoch: '992', referenceGasPrice: '9000', protocolVersion: '99' };
+      return reply({ jsonrpc: '2.0', id, result });
+    },
+  });
+  assert.deepEqual(await rpc.getReferenceGasPriceWithEpoch(), { referenceGasPrice: '9000', epoch: '992' });
+  assert.deepEqual(methods, ['sui_getChainIdentifier', 'suix_getLatestSuiSystemState']);
+});
+
+test('round 3 finding 3: checkpoint at epoch 992 while the gas endpoint still serves epoch 991 at 5000 is NO_GAS_PRICE on both transports', async (t) => {
+  for (const transportKind of ['graphql', 'json-rpc', 'graphql failover']) {
+    await t.test(transportKind, async (t) => {
+      const dir = mkdtempSync(join(tmpdir(), 'w69-r3-gas-epoch-'));
+      t.after(() => rmSync(dir, { recursive: true, force: true }));
+      const objects = cpmmChain();
+      let epoch = '990';
+      let priceEpoch = '990';
+      let price = '750';
+      let seq = 100;
+      let nowMs = SAMPLE_NOW_MS;
+      const endpointFetch = (lagging) => async (_url, options) => {
+        const request = JSON.parse(options.body);
+        const ts = nowMs - 20;
+        const [gasEpoch, gasPrice] = lagging ? [priceEpoch, price] : [epoch, price === '5000' && epoch === '992' ? '9000' : price];
+        if (request.query) {
+          let data;
+          if (request.query.includes('ApexChainId')) data = { chainIdentifier: CHAIN_ID };
+          else if (request.query.includes('ApexRefGasPrice')) data = { epoch: { epochId: gasEpoch, referenceGasPrice: gasPrice } };
+          else if (request.query.includes('ApexMultiGetObjects')) {
+            data = { checkpoint: { sequenceNumber: seq }, multiGetObjects: request.variables.keys.map(({ address }) => asGql(objects.get(address))) };
+          } else if (/ApexTickSnapshot|ApexCheckpointHeader/.test(request.query)) {
+            data = {
+              checkpoint: { sequenceNumber: String(seq), timestamp: new Date(ts).toISOString(), epoch: { epochId: epoch, referenceGasPrice: null } },
+              address: { balance: { totalBalance: String(10n * S), coinType: { repr: SUI } } },
+            };
+          } else throw new Error(`unexpected query ${request.query.slice(0, 40)}`);
+          return reply({ data });
+        }
+        let result;
+        switch (request.method) {
+          case 'sui_getChainIdentifier': result = CHAIN_ID; break;
+          case 'sui_getLatestCheckpointSequenceNumber': result = String(seq); break;
+          case 'sui_getCheckpoint': result = { sequenceNumber: String(seq), timestampMs: String(ts), epoch }; break;
+          case 'sui_getReferenceGasPrice': result = gasPrice; break; // the scalar reply carries no epoch
+          case 'suix_getLatestSuiSystemState': result = { epoch: gasEpoch, referenceGasPrice: gasPrice }; break;
+          case 'suix_getBalance': result = { coinType: SUI, totalBalance: String(10n * S) }; break;
+          case 'sui_multiGetObjects': result = request.params[0].map((id) => asRpc(objects.get(id), id)); break;
+          default: throw new Error(`unexpected method ${request.method}`);
+        }
+        return reply({ jsonrpc: '2.0', id: request.id, result });
+      };
+      const failover = transportKind === 'graphql failover';
+      const urls = transportKind === 'json-rpc' ? ['https://lag.invalid/'] : ['https://lag.invalid/graphql', ...(failover ? ['https://fresh.invalid/graphql'] : [])];
+      const rpc = createSuiStreamingTransport({
+        urls, now: () => nowMs,
+        fetch: async (url, options) => endpointFetch(!String(url).includes('fresh'))(url, options),
+      });
+      const inner = createSuiLiveCandidateProducer({ registry: registry(route({ legs: [CPMM, LINEAR] })) });
+      const seen = [];
+      const keeper = createSuiKeeper({
+        config: loadSuiConfig({ SUI_MEV_LIVE_ARMED: '0', SUI_MEV_STATE_DIR: dir }), rpc, now: () => nowMs,
+        producer: { ...inner, produce: async (ctx) => { const out = await inner.produce(ctx); seen.push({ price: ctx.gas.referenceGasPrice, candidates: out.length, skipped: inner.describe().skipped }); return out; } },
+      });
+      await keeper.warmup();
+      // Endpoints agree on 991: the price refreshes to 5000.
+      nowMs += 10_000; seq += 1; epoch = '991'; priceEpoch = '991'; price = '5000';
+      await keeper.tick();
+      assert.deepEqual(seen.at(-1), { price: '5000', candidates: 1, skipped: [] });
+      // Checkpoint at 992, the (only / preferred) gas endpoint still at 991 with 5000.
+      nowMs += 10_000; seq += 1; epoch = '992';
+      await keeper.tick();
+      if (failover) {
+        assert.deepEqual(seen.at(-1), { price: '9000', candidates: 1, skipped: [] }, 'the lagging endpoint is skipped for one at 992');
+        return;
+      }
+      assert.deepEqual(seen.at(-1), { price: null, candidates: 0, skipped: [{ routeId: 'sized', reason: 'NO_GAS_PRICE' }] });
+      assert.equal(rpc.gasPriceCache.peek({ epoch: '992' }), null, 'nothing cached under 992');
+      // The endpoint reaches 992 (9000): the next tick sizes with the 992 price.
+      nowMs += 10_000; seq += 1; priceEpoch = '992'; price = '9000';
+      await keeper.tick();
+      assert.deepEqual(seen.at(-1), { price: '9000', candidates: 1, skipped: [] });
+    });
+  }
 });

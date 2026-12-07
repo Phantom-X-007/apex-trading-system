@@ -297,11 +297,15 @@ export class ReferenceGasPriceCache {
     const prev = this._inFlight;
     this._inFlightEpoch = epochHint;
     const run = (prev ? prev.catch(() => {}) : Promise.resolve())
-      .then(() => this._fetcher())
+      .then(() => this._fetcher(epochHint))
       .then((raw) => {
-        const value = (raw && typeof raw === 'object') ? raw.gasPrice ?? raw.referenceGasPrice : raw;
-        const resolvedEpoch = (raw && typeof raw === 'object' && raw.epoch !== undefined) ? raw.epoch : epochHint;
-        return this.seed({ gasPrice: value, epoch: resolvedEpoch, nowMs: this._now() });
+        const isObject = raw !== null && typeof raw === 'object';
+        const value = isObject ? raw.gasPrice ?? raw.referenceGasPrice : raw;
+        // W69 R3: a price is labelled only with the epoch its own reply carries (a bare scalar proves none), and a
+        // reply for another epoch than the one asked for is refused, never cached: no previous-epoch price leaks in.
+        const provenEpoch = isObject ? parseOptionalEpoch(raw.epoch) : null;
+        if (epochHint !== null && provenEpoch !== epochHint) throw error('Sui reference gas price epoch mismatch');
+        return this.seed({ gasPrice: value, epoch: provenEpoch, nowMs: this._now() });
       })
       .catch((cause) => {
         this._errors += 1;
@@ -643,7 +647,14 @@ export function normalizePackageLineage(pkg, nodes) {
   return Object.freeze({ original: versions[0].address, latest: versions.at(-1).address, versions: Object.freeze(versions) });
 }
 
-const GQL_MULTI_GET_OBJECTS_QUERY = `query ApexMultiGetObjects($keys: [ObjectKey!]!) {
+/**
+ * W69 R3: one GraphQL query is served at one checkpoint ("the checkpoint being viewed"): `checkpoint` with no argument
+ * is that checkpoint and every un-versioned key is read at it, so the page carries proof of a shared snapshot.
+ */
+export const GQL_MULTI_GET_OBJECTS_QUERY = `query ApexMultiGetObjects($keys: [ObjectKey!]!) {
+  checkpoint {
+    sequenceNumber
+  }
   multiGetObjects(keys: $keys) {
     address
     version
@@ -658,8 +669,8 @@ const GQL_MULTI_GET_OBJECTS_QUERY = `query ApexMultiGetObjects($keys: [ObjectKey
           address
         }
       }
-      ... on Parent {
-        parent {
+      ... on ObjectOwner {
+        address {
           address
         }
       }
@@ -885,7 +896,8 @@ export function normalizeJsonRpcEffects(raw, digestHint = null) {
 
 /**
  * Normalize a GraphQL `multiGetObjects` row: `{ objectId, version, digest, owner: { kind, initialSharedVersion?,
- * address? }, type, json }` (null when the object does not exist / was pruned).
+ * address?, parentOwner? }, type, json }` (null when the object does not exist / was pruned). An object-owned row
+ * (`ObjectOwner { address { address } }`) carries its parent as `owner.parentOwner`, the same field as on JSON-RPC.
  */
 export function normalizeGraphqlObject(raw) {
   if (raw === null || raw === undefined) return null;
@@ -898,8 +910,8 @@ export function normalizeGraphqlObject(raw) {
   const owner = { kind: ownerKind };
   if (ownerKind === 'Shared') owner.initialSharedVersion = parseExactUint(raw.owner.initialSharedVersion, 'initial shared version', 1n).toString();
   if (ownerKind === 'AddressOwner') owner.address = normalizeSuiAddress(String(raw.owner.address?.address ?? ''));
-  if (ownerKind === 'Parent' && raw.owner.parent?.address !== undefined && raw.owner.parent?.address !== null) {
-    owner.parent = normalizeSuiAddress(String(raw.owner.parent.address));
+  if (ownerKind === 'ObjectOwner' && raw.owner.address?.address !== undefined && raw.owner.address?.address !== null) {
+    owner.parentOwner = normalizeSuiAddress(String(raw.owner.address.address));
   }
   const contents = raw.asMoveObject?.contents ?? null;
   return Object.freeze({
@@ -922,7 +934,7 @@ function normalizeJsonRpcObject(row) {
   } else if (owner && typeof owner === 'object' && typeof owner.AddressOwner === 'string') {
     normalizedOwner = { kind: 'AddressOwner', address: normalizeSuiAddress(owner.AddressOwner) };
   } else if (owner && typeof owner === 'object' && typeof owner.ObjectOwner === 'string') {
-    normalizedOwner = { kind: 'ObjectOwner', parent: normalizeSuiAddress(owner.ObjectOwner) };
+    normalizedOwner = { kind: 'ObjectOwner', parentOwner: normalizeSuiAddress(owner.ObjectOwner) };
   } else if (owner === 'Immutable') {
     normalizedOwner = { kind: 'Immutable' };
   }
@@ -1236,7 +1248,13 @@ export function makeSuiGraphqlClient(url, {
     const keys = validateObjectIds(ids).map((address) => ({ address }));
     const data = await gql(GQL_MULTI_GET_OBJECTS_QUERY, { keys }, 'multiGetObjects');
     if (!Array.isArray(data.multiGetObjects) || data.multiGetObjects.length !== keys.length) throw error('Invalid multiGetObjects reply');
-    return data.multiGetObjects.map(normalizeGraphqlObject);
+    const rows = data.multiGetObjects.map((raw) => normalizeGraphqlObject(raw));
+    // W69 R3: every row of this page was read at this one checkpoint (non-enumerable: rows compare as before).
+    const seq = data.checkpoint?.sequenceNumber;
+    if (seq !== undefined && seq !== null) {
+      Object.defineProperty(rows, 'snapshotCheckpoint', { value: parseExactUint(seq, 'checkpoint sequence', 0n).toString() });
+    }
+    return rows;
   }
 
   async function packageLineage(pkg) {
@@ -1427,7 +1445,18 @@ export function makeSuiRpc(url, {
     await verify();
     const rows = await send('sui_multiGetObjects', [validateObjectIds(ids), { showOwner: true, showType: true, showContent: true }]);
     if (!Array.isArray(rows) || rows.length !== ids.length) throw error('Invalid sui_multiGetObjects reply');
+    // Each id is a separate latest-object read on the node: a JSON-RPC page carries NO shared-snapshot proof.
     return rows.map(normalizeJsonRpcObject);
+  }
+
+  /** W69 R3: the reference gas price with the epoch it belongs to, both read from ONE system-state reply. */
+  async function getReferenceGasPriceWithEpoch() {
+    await verify();
+    const state = await send('suix_getLatestSuiSystemState', []);
+    return Object.freeze({
+      referenceGasPrice: parseExactUint(state?.referenceGasPrice, 'reference gas price', 1n).toString(),
+      epoch: parseExactUint(state?.epoch, 'epoch', 0n).toString(),
+    });
   }
 
   function verify() {
@@ -1457,6 +1486,7 @@ export function makeSuiRpc(url, {
     executeTransaction,
     getTransactionEffects,
     multiGetObjects,
+    getReferenceGasPriceWithEpoch,
     stats: () => Object.freeze({ requests, errors, transportKind: 'json-rpc', origin }),
   });
 }
@@ -1624,10 +1654,13 @@ export function createSuiStreamingTransport({
     ttlMs: gasPriceTtlMs,
     refreshLeadMs: gasPriceRefreshLeadMs,
     now,
-    fetcher: () => callWithFailover(
-      'sui_getReferenceGasPrice',
-      (ep) => (typeof ep.getReferenceGasPriceWithEpoch === 'function' ? ep.getReferenceGasPriceWithEpoch() : ep.sui_getReferenceGasPrice()),
-    ),
+    fetcher: (expectedEpoch = null) => callWithFailover('sui_getReferenceGasPrice', async (ep) => {
+      if (typeof ep.getReferenceGasPriceWithEpoch !== 'function') return ep.sui_getReferenceGasPrice();
+      const reply = await ep.getReferenceGasPriceWithEpoch();
+      // W69 R3: an endpoint still serving another epoch is skipped (failover), never cached under this one.
+      if (expectedEpoch !== null && reply.epoch !== expectedEpoch) throw error('Sui reference gas price epoch mismatch');
+      return reply;
+    }),
   });
 
   /**

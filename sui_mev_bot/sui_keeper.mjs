@@ -1162,7 +1162,10 @@ export function createSuiKeeper({
   const gasPriceCache = rpc?.gasPriceCache instanceof ReferenceGasPriceCache
     ? rpc.gasPriceCache
     : new ReferenceGasPriceCache({
-      fetcher: () => rpc.sui_getReferenceGasPrice(),
+      // W69 R3: price + epoch from one reply when the client can prove it; a bare scalar is cached with no epoch.
+      fetcher: () => (typeof rpc.getReferenceGasPriceWithEpoch === 'function'
+        ? rpc.getReferenceGasPriceWithEpoch()
+        : rpc.sui_getReferenceGasPrice()),
       ttlMs: config.gasPriceTtlMs ?? 300_000,
       refreshLeadMs: Math.min(config.gasPriceRefreshLeadMs ?? 30_000, config.gasPriceTtlMs ?? 300_000),
       now,
@@ -1477,31 +1480,11 @@ export function createSuiKeeper({
         }),
       );
     }
-    let warmedGasPrice = gasPriceCache.peek();
-    let warmedEpoch = null;
-    if (warmedGasPrice === null) {
-      tasks.push(
-        gasPriceCache.get().then((price) => {
-          warmedGasPrice = price;
-        }),
-      );
-      if (typeof rpc.fetchTickSnapshot !== 'function') {
-        if (typeof rpc.getLatestCheckpointHeader === 'function') {
-          tasks.push(Promise.resolve(rpc.getLatestCheckpointHeader()).then((h) => { warmedEpoch = h?.epoch ?? null; }).catch(() => {}));
-        } else if (typeof rpc.sui_getLatestCheckpointSequenceNumber === 'function' && typeof rpc.sui_getCheckpoint === 'function') {
-          tasks.push(
-            Promise.resolve(rpc.sui_getLatestCheckpointSequenceNumber())
-              .then((seq) => rpc.sui_getCheckpoint(String(seq)))
-              .then((cp) => { warmedEpoch = cp?.epoch ?? null; })
-              .catch(() => {}),
-          );
-        }
-      }
+    // W69 R3: the cache labels the price only with the epoch its own reply proves (never a separately read checkpoint).
+    if (gasPriceCache.peek() === null) {
+      tasks.push(gasPriceCache.get());
     }
     await Promise.all(tasks);
-    if (warmedGasPrice !== null && warmedEpoch !== null && gasPriceCache.stats().cachedEpoch === null) {
-      gasPriceCache.seed({ gasPrice: warmedGasPrice, epoch: warmedEpoch, nowMs: now() });
-    }
     return Object.freeze({
       chainIdentifier: cachedChainId,
       referenceGasPrice: gasPriceCache.peek(),
@@ -1659,10 +1642,6 @@ export function createSuiKeeper({
 
     const headFetchedAtMs = epochMs(now());
     rttMetrics.sequentialRounds += wave1Rounds;
-    if (!useSnapshotApi && !gasWarmBeforeWave1 && gasSettled.status === 'fulfilled' &&
-        head.epoch !== null && head.epoch !== undefined && gasPriceCache.stats().cachedEpoch === null) {
-      gasPriceCache.seed({ gasPrice: gasSettled.value, epoch: head.epoch, nowMs: headFetchedAtMs });
-    }
 
     // Fleet supervisor gas telemetry: exact MIST + observation time of the operator's SUI balance (every tick that
     // read one, before any candidate early-return). Stale / unread readings are omitted from keeper_status.json.

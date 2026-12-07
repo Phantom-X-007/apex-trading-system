@@ -278,8 +278,8 @@ const DEFAULT_GQL_OBJECTS_QUERY = `query ApexReadOnlyPoolObjects($keys: [ObjectK
           address
         }
       }
-      ... on Parent {
-        parent {
+      ... on ObjectOwner {
+        address {
           address
         }
       }
@@ -1009,7 +1009,6 @@ const tickNodeError = (message) => new SuiPoolSnapshotDecoderError('INVALID_TICK
 const FRAMEWORK_0X2 = normalizeSuiAddress('0x2');
 const FRAMEWORK_ADDR_SET = new Set(['0x1', '0x2', '0x3'].map(normalizeSuiAddress));
 const CETUS_ORIGINAL_PKG = normalizeSuiAddress(SUI_REGISTRY_LINEAGE_ORIGINALS.cetus_clmm);
-const NON_DYNAMIC_FIELD_OWNERS = new Set(['Shared', 'AddressOwner', 'Immutable', 'ConsensusAddressOwner']);
 const VALID_CETUS_NODE_TYPES = new Set();
 
 /**
@@ -1055,14 +1054,16 @@ function extractTickNodeParentOwner(rawObject) {
   if (owner === 'Immutable') throw tickNodeError('tick node cannot be immutable');
   if (!owner || typeof owner !== 'object') return null;
   const kind = owner.kind ?? owner.__typename ?? null;
-  if ((typeof kind === 'string' && NON_DYNAMIC_FIELD_OWNERS.has(kind)) ||
+  // W69 R3: the only object-owned shape is `ObjectOwner` (sui_rpc normalized `{ kind, parentOwner }`, raw JSON-RPC
+  // `{ ObjectOwner: id }`, raw GraphQL `ObjectOwner { address { address } }`); any other kind is refused.
+  if ((kind !== null && kind !== 'ObjectOwner') ||
       owner.Shared !== undefined || owner.AddressOwner !== undefined || owner.ConsensusAddressOwner !== undefined) {
     throw tickNodeError('tick node is not an object-owned dynamic field');
   }
   const rawParent =
-    (typeof owner.parent === 'string' ? owner.parent : owner.parent?.address) ??
+    (typeof owner.parentOwner === 'string' ? owner.parentOwner : null) ??
     (typeof owner.ObjectOwner === 'string' ? owner.ObjectOwner : null) ??
-    ((kind === 'ObjectOwner' || kind === 'Parent') && typeof owner.address === 'string' ? owner.address : null);
+    (kind === 'ObjectOwner' && typeof owner.address?.address === 'string' ? owner.address.address : null);
   if (rawParent === undefined || rawParent === null) return null;
   try {
     return normalizeCanonicalSuiObjectId(String(rawParent), 'tick node parent owner');
