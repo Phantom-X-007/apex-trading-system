@@ -49,13 +49,14 @@ function mintBytes({ mintAuthority = null, freezeAuthority = null, supply = 10n 
   return Buffer.concat([base, Buffer.alloc(83), Buffer.from([1]), ...tlv]); // pad to 165, AccountType::Mint, TLV
 }
 function curveBytes({ vtr = 900_000_000_000_000n, vsr = 33_000_000_000n, rtr = 600_000_000_000_000n, rsr = 3_000_000_000n,
-  supply = 10n ** 15n, complete = 0, creator = WALLETS[0], quote = null, length = 206, disc = BONDING_CURVE_DISCRIMINATOR } = {}) {
+  supply = 10n ** 15n, complete = 0, creator = WALLETS[0], quote = null, length = 206, disc = BONDING_CURVE_DISCRIMINATOR, taxExempt = null } = {}) {
   const b = Buffer.alloc(length < 81 ? 81 : length);
   disc.copy(b, 0);
   [vtr, vsr, rtr, rsr, supply].forEach((v, i) => b.writeBigUInt64LE(v, 8 + i * 8));
   b[48] = complete;
   key(creator).copy(b, 49);
   if (quote && length >= 115) key(quote).copy(b, 83);
+  if (taxExempt && length >= 206) key(taxExempt).copy(b, 174);
   return b.subarray(0, length);
 }
 function tokenAccountBytes({ mint, owner, amount, state = 1, t22 = true, length = null }) {
@@ -80,19 +81,31 @@ const FRAME = realFrame();
 const L = FRAME.launch;
 const T0 = CREATE.blockTime * 1000 + 450;
 
-/** A healthy world for FRAME; `over` replaces pieces. Holders: curve ATA, deployer, three wallets. */
+/**
+ * A healthy world for FRAME; `over` replaces pieces. Holders: curve ATA, deployer, three wallets; they sum to supply as
+ * on chain (a short largest-accounts list is every account), and the curve ATA (read with the mint + curve) holds more
+ * than the curve's realTokenReserves (600 M).
+ */
+const tokenAcct = (owner, amount, mint = L.asset) => acct(TOKEN_2022_PROGRAM_ID, tokenAccountBytes({ mint, owner, amount }));
 function world(over = {}) {
   const holders = over.holderAccounts ?? [
-    [L.bondingCurve, 600_000_000_000_000n], [L.deployer, 20_000_000_000_000n], [WALLETS[0], 9_000_000_000_000n],
+    [L.bondingCurve, 956_000_000_000_000n], [L.deployer, 20_000_000_000_000n], [WALLETS[0], 9_000_000_000_000n],
     [WALLETS[1], 8_000_000_000_000n], [WALLETS[2], 7_000_000_000_000n],
   ].map(([owner, amount]) => acct(TOKEN_2022_PROGRAM_ID, tokenAccountBytes({ mint: L.asset, owner, amount })));
   return {
     mint: over.mint === undefined ? real('mint_v2_dev_buy') : over.mint,
     curve: over.curve === undefined ? acct(PUMP_PROGRAM_ID, curveBytes()) : over.curve,
+    ata: over.ata === undefined ? tokenAcct(L.bondingCurve, 956_000_000_000_000n) : over.ata,
     holders,
+    listed: over.listed ?? holders.map(listedAmount),
     slots: { accounts: CREATE.slot + 1, largest: CREATE.slot + 1, holders: CREATE.slot + 2, ...over.slots },
     fail: over.fail ?? null,
   };
+}
+/** What getTokenLargestAccounts reports for an account: its amount (u64 at 64), or '0' for a missing / short one. */
+function listedAmount(raw) {
+  const b = raw?.data ? Buffer.from(raw.data[0], 'base64') : Buffer.alloc(0);
+  return b.length >= 72 ? b.readBigUInt64LE(64).toString() : '0';
 }
 function mockRpc(w, calls = []) {
   return {
@@ -101,10 +114,10 @@ function mockRpc(w, calls = []) {
       await new Promise((r) => setImmediate(r));
       if (w.fail === method) throw new Error('Read-only RPC failed on 1 endpoints');
       if (method === 'getTokenLargestAccounts') {
-        return { context: { slot: w.slots.largest }, value: w.holders.map((_, i) => ({ address: WALLETS[i % 3].slice(0, 40) + i, amount: '1', decimals: 6 })) };
+        return { context: { slot: w.slots.largest }, value: w.holders.map((_, i) => ({ address: WALLETS[i % 3].slice(0, 40) + i, amount: w.listed[i], decimals: 6 })) };
       }
       if (method !== 'getMultipleAccounts') throw new Error('unexpected ' + method);
-      if (params[0][0] === L.asset) return { context: { slot: w.slots.accounts }, value: [w.mint, w.curve] };
+      if (params[0][0] === L.asset) return { context: { slot: w.slots.accounts }, value: [w.mint, w.curve, w.ata] };
       return { context: { slot: w.slots.holders }, value: w.holders };
     },
   };
@@ -112,8 +125,8 @@ function mockRpc(w, calls = []) {
 function readsFor(w, { startMs = T0, readMs = T0 + 120, headSlot = CREATE.slot + 2 } = {}) {
   return {
     startMs, headSlot,
-    accounts: { context: { slot: w.slots.accounts }, value: [w.mint, w.curve], readMs },
-    largest: { context: { slot: w.slots.largest }, value: w.holders.map((_, i) => ({ address: 'x' + i, amount: '1' })), readMs },
+    accounts: { context: { slot: w.slots.accounts }, value: [w.mint, w.curve, w.ata], readMs },
+    largest: { context: { slot: w.slots.largest }, value: w.holders.map((_, i) => ({ address: 'x' + i, amount: w.listed[i] })), readMs },
     holders: { context: { slot: w.slots.holders }, value: w.holders, readMs },
   };
 }
@@ -136,7 +149,10 @@ async function enrichOnce(w, extra = {}) {
 test('real mainnet bytes: Token-2022 pump mint, live bonding curve, completed curve, curve token account', () => {
   assert.deepEqual([...BONDING_CURVE_DISCRIMINATOR], [23, 183, 248, 55, 96, 216, 172, 96], 'IDL BondingCurve discriminator');
   const mint = decodeMintAccount(real('mint_v2_dev_buy'));
-  assert.deepEqual(mint, { program: TOKEN_2022_PROGRAM_ID, mintAuthority: null, supply: 10n ** 15n, decimals: 6, freezeAuthority: null, extensions: [18, 19] });
+  assert.deepEqual(mint, {
+    program: TOKEN_2022_PROGRAM_ID, mintAuthority: null, supply: 10n ** 15n, decimals: 6, freezeAuthority: null, extensions: [18, 19],
+    metadataPointerKeys: [L.asset], // MetadataPointer: no authority, metadata stored in the mint itself
+  });
   assert.equal(decodeMintAccount(real('mint_v2_c')).supply, BigInt(TX.create_v2_c.expected.events[0].fields.token_total_supply));
   const curve = decodeBondingCurveAccount(real('curve_v2_dev_buy'));
   assert.equal(curve.complete, false);
@@ -145,6 +161,7 @@ test('real mainnet bytes: Token-2022 pump mint, live bonding curve, completed cu
   assert.equal(curve.realSolReserves, 1n);
   assert.equal(curve.quoteMint, SYSTEM);
   assert.equal(curve.creator, CREATE.expected.events[0].fields.creator);
+  assert.equal(curve.taxExemptCreator, CREATE.expected.events[0].fields.creator, 'bytes 174..206 of the 206-byte curve');
   assert.equal(decodeBondingCurveAccount(real('curve_completed')).complete, true);
   const ata = decodeTokenAccount(real('curve_ata_v2_dev_buy'), TOKEN_2022_PROGRAM_ID);
   assert.deepEqual(ata, { mint: L.asset, owner: L.bondingCurve, amount: 10n ** 15n, frozen: false });
@@ -153,7 +170,7 @@ test('real mainnet bytes: Token-2022 pump mint, live bonding curve, completed cu
 
 test('documented layouts decode: SPL mint with live authorities, legacy short curve, SPL token account', () => {
   const spl = decodeMintAccount(acct(TOKEN_PROGRAM_ID, mintBytes({ mintAuthority: WALLETS[0], freezeAuthority: WALLETS[1], supply: 5n })));
-  assert.deepEqual(spl, { program: TOKEN_PROGRAM_ID, mintAuthority: WALLETS[0], supply: 5n, decimals: 6, freezeAuthority: WALLETS[1], extensions: [] });
+  assert.deepEqual(spl, { program: TOKEN_PROGRAM_ID, mintAuthority: WALLETS[0], supply: 5n, decimals: 6, freezeAuthority: WALLETS[1], extensions: [], metadataPointerKeys: [] });
   const short = decodeBondingCurveAccount(acct(PUMP_PROGRAM_ID, curveBytes({ length: 81 })));
   assert.equal(short.quoteMint, SYSTEM, 'a pre-quote_mint curve is SOL-quoted');
   assert.equal(decodeTokenAccount(acct(TOKEN_PROGRAM_ID, tokenAccountBytes({ mint: L.asset, owner: WALLETS[2], amount: 7n, state: 2, t22: false })), TOKEN_PROGRAM_ID).frozen, true);
@@ -179,9 +196,9 @@ test('clean world: authority, curve liquidity and holders evidence, each stamped
 });
 
 test('one owner with two token accounts is summed, never a duplicate holder row', () => {
-  const two = [WALLETS[0], WALLETS[0]].map((owner) => acct(TOKEN_2022_PROGRAM_ID, tokenAccountBytes({ mint: L.asset, owner, amount: 5n })));
+  const two = [[L.bondingCurve, 10n ** 15n - 10n], [WALLETS[0], 5n], [WALLETS[0], 5n]].map(([owner, amount]) => tokenAcct(owner, amount));
   const { events } = pumpEvidenceFromReads(FRAME, readsFor(world({ holderAccounts: two })));
-  assert.deepEqual(events[2].balances, [[WALLETS[0], '10']]);
+  assert.deepEqual(events[2].balances, [[L.bondingCurve, (10n ** 15n - 10n).toString()], [WALLETS[0], '10']]);
 });
 
 test('fail closed: missing / wrong owner / wrong size / malformed / stale / ambiguous reads give NO evidence', () => {
@@ -201,6 +218,13 @@ test('fail closed: missing / wrong owner / wrong size / malformed / stale / ambi
     NON_SOL_QUOTE: world({ curve: acct(PUMP_PROGRAM_ID, curveBytes({ quote: OTHER_MINT })) }),
     SUPPLY_MISMATCH: world({ mint: t22([[18, 64]], { supply: 10n ** 15n + 1n }) }),
     BLOCKED_PROTOCOL_DRIFT: world({ holderAccounts: [acct(TOKEN_2022_PROGRAM_ID, tokenAccountBytes({ mint: L.asset, owner: DRIFT_PROGRAM_ID, amount: 1n }))] }),
+    // Round 2 (Gemini F-1 / F-2): curve token account binding, holder re-read consistency
+    CURVE_ATA_MISSING: world({ ata: null }),
+    CURVE_ATA_WRONG_OWNER: world({ ata: acct(TOKEN_PROGRAM_ID, tokenAccountBytes({ mint: L.asset, owner: L.bondingCurve, amount: 10n ** 15n, t22: false })) }),
+    CURVE_ATA_MISMATCH: world({ ata: tokenAcct(L.bondingCurve, 10n ** 15n, OTHER_MINT) }),
+    CURVE_RESERVES_UNBACKED: world({ ata: tokenAcct(L.bondingCurve, 600_000_000_000_000n - 1n) }),
+    HOLDER_SKEW: world({ listed: ['956000000000001', '20000000000000', '9000000000000', '8000000000000', '7000000000000'] }),
+    LARGEST_MALFORMED: world({ listed: ['956000000000000', '20000000000000', '9e12', '8000000000000', '7000000000000'] }),
   };
   for (const [code, w] of Object.entries(cases)) assert.equal(refusal(w), code, code);
   // Token-2022: only MetadataPointer / TokenMetadata pass; transfer fee, permanent delegate, transfer hook ... refuse
@@ -216,6 +240,16 @@ test('fail closed: missing / wrong owner / wrong size / malformed / stale / ambi
   assert.equal(refusal(world(), { headSlot: CREATE.slot + 6 }), 'STALE_READ');
   assert.equal(refusal(world(), { readMs: T0 + 2_001 }), 'STALE_READ');
   assert.equal(refusal(world(), { headSlot: CREATE.slot + 5 }), null, 'exactly maxSlotLag behind is still fresh');
+  // Round 2: a short list that misses supply; the Drift blocklist also covers the tax-exempt creator and MetadataPointer keys
+  const short = [[L.bondingCurve, 956_000_000_000_000n], [L.deployer, 20_000_000_000_000n]].map(([o, a]) => tokenAcct(o, a));
+  assert.equal(refusal(world({ holderAccounts: short })), 'HOLDER_SKEW', 'short list below supply');
+  assert.equal(refusal(world({ curve: acct(PUMP_PROGRAM_ID, curveBytes({ taxExempt: DRIFT_PROGRAM_ID })) })), 'BLOCKED_PROTOCOL_DRIFT', 'tax-exempt creator');
+  const pointer = mintBytes({ extensions: [[18, 64]] });
+  key(DRIFT_PROGRAM_ID).copy(pointer, 166 + 4 + 32); // MetadataPointer.metadata_address
+  assert.equal(refusal(world({ mint: acct(TOKEN_2022_PROGRAM_ID, pointer) })), 'BLOCKED_PROTOCOL_DRIFT', 'metadata pointer');
+  let wrongCurve = null;
+  try { pumpEvidenceFromReads({ ...FRAME, launch: { ...L, bondingCurve: ACC.curve_v2_c.address } }, readsFor(world())); } catch (error) { wrongCurve = error.code; }
+  assert.equal(wrongCurve, 'CURVE_NOT_CANONICAL', 'a curve that is not PDA(["bonding-curve", mint])');
 });
 
 test('live authorities are evidence the shield refuses (freeze / mint authority set)', () => {
@@ -253,7 +287,7 @@ test('runner shield receives the enriched evidence and still refuses when any fi
       world({ mint: acct(TOKEN_2022_PROGRAM_ID, mintBytes({ freezeAuthority: WALLETS[1], extensions: [[18, 64]] })) }),
       world({ mint: acct(TOKEN_2022_PROGRAM_ID, mintBytes({ extensions: [[18, 64], [1, 108]] })) }),
       world({ curve: real('curve_completed') }),
-      world({ holderAccounts: [[WALLETS[0], 400_000_000_000_000n]].map(([owner, amount]) => acct(TOKEN_2022_PROGRAM_ID, tokenAccountBytes({ mint: L.asset, owner, amount }))) }),
+      world({ holderAccounts: [[L.bondingCurve, 600_000_000_000_000n], [WALLETS[0], 400_000_000_000_000n]].map(([owner, amount]) => tokenAcct(owner, amount)) }),
     ];
     // One enricher per stream (as in production): its clock carries the decision slot / ms across refused frames too.
     let now = T0;

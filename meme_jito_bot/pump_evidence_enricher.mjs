@@ -18,11 +18,16 @@
  * REFUSED = emitted WITHOUT evidence (`enrichment.reason`), which the shield refuses exactly as before. Invariants:
  * per-mint arrival order; decisions never decrease; evidence stamped with source slot + read time; BigInt amounts.
  * Failure modes (each -> no evidence): see the README section and the EvidenceRefusal codes below.
+ * Binding (Round 2, Gemini F-1/F-2/F-3): the 206-byte BondingCurve carries no mint, so the curve must be the canonical PDA
+ * ["bonding-curve", mint] and its associated token account (read in the same request) must hold >= realTokenReserves of
+ * the mint; holder re-reads must equal the listed amounts, a short list must sum to supply, a full list must not show one
+ * owner twice; every read is bounded to maxSlotLag of the others and of the head; no evidence is ever stamped before launch.
  */
 import { createHash } from 'node:crypto';
 import { assertDisarmed, jsonExact } from './meme_rpc_jito.mjs';
 import { isBlockedProtocol } from '../sol_jito_bot/sol_rpc_safety.mjs';
-import { DEFAULT_PUBKEY, PUMP_PROGRAM_ID, WSOL_MINT, base58Encode, base64Strict } from './pump_event_decoder.mjs';
+import { DEFAULT_PUBKEY, PUMP_PROGRAM_ID, WSOL_MINT, base58Decode, base58Encode, base64Strict } from './pump_event_decoder.mjs';
+import { associatedTokenAddress, findProgramAddress } from './solana_pda.mjs';
 
 export const PUMP_EVIDENCE_SCHEMA = 'apex.meme_jito.pump_evidence.v1';
 export const LIVE_BROADCAST_CAPABLE = false;
@@ -39,7 +44,8 @@ export class EvidenceRefusal extends Error {
 const refuse = (code) => { throw new EvidenceRefusal(code); };
 const [MINT_LEN, ACCOUNT_LEN] = [82, 165];
 // BondingCurve: discriminator + 5 x u64 + complete + creator = 81 bytes; + is_mayhem_mode + is_cashback_coin + quote_mint = 115
-const [CURVE_CORE, CURVE_QUOTE_END] = [81, 115];
+// 206-byte curves end with a pubkey at 174..206 (tax_exempt_creator); it is only checked against the Drift blocklist.
+const [CURVE_CORE, CURVE_QUOTE_END, CURVE_TAX_EXEMPT, CURVE_FULL] = [81, 115, 174, 206];
 
 function accountBytes(account, owner, code) {
   if (account === null || account === undefined) refuse(`${code}_MISSING`);
@@ -61,6 +67,7 @@ export function decodeMintAccount(account) {
   if (buf.length !== MINT_LEN && !(t22 && buf.length > ACCOUNT_LEN + 1)) refuse('MINT_WRONG_SIZE');
   if (buf[45] !== 1) refuse('MINT_MALFORMED');
   const extensions = [];
+  const pointer = []; // MetadataPointer { authority, metadata_address } (OptionalNonZeroPubkey: zeros = none)
   if (buf.length > MINT_LEN) {
     if (buf.subarray(MINT_LEN, ACCOUNT_LEN).some((b) => b !== 0) || buf[ACCOUNT_LEN] !== 1) refuse('MINT_MALFORMED');
     let o = ACCOUNT_LEN + 1;
@@ -70,23 +77,24 @@ export function decodeMintAccount(account) {
       if (type === 0) break;
       if (o + 4 + length > buf.length || extensions.includes(type)) refuse('MINT_MALFORMED');
       extensions.push(type);
+      if (type === 18 && length === 64) pointer.push(base58Encode(buf, o + 4, o + 36), base58Encode(buf, o + 36, o + 68));
       o += 4 + length;
     }
     if (buf.subarray(o).some((b) => b !== 0)) refuse('MINT_MALFORMED');
   }
   return {
     program: account.owner, mintAuthority: coption(buf, 0, 'MINT'), supply: buf.readBigUInt64LE(36), decimals: buf[44],
-    freezeAuthority: coption(buf, 46, 'MINT'), extensions,
+    freezeAuthority: coption(buf, 46, 'MINT'), extensions, metadataPointerKeys: pointer.filter((k) => k !== DEFAULT_PUBKEY),
   };
 }
 
 /** SPL Token / Token-2022 token account (base 165 bytes; Token-2022 TLV after AccountType = 2 is not needed here). */
-export function decodeTokenAccount(account, program) {
-  const buf = accountBytes(account, [program], 'HOLDER');
+export function decodeTokenAccount(account, program, code = 'HOLDER') {
+  const buf = accountBytes(account, [program], code);
   if (buf.length !== ACCOUNT_LEN && !(program === TOKEN_2022_PROGRAM_ID && buf.length > ACCOUNT_LEN && buf[ACCOUNT_LEN] === 2)) {
-    refuse('HOLDER_WRONG_SIZE');
+    refuse(`${code}_WRONG_SIZE`);
   }
-  if (buf[108] !== 1 && buf[108] !== 2) refuse('HOLDER_MALFORMED');
+  if (buf[108] !== 1 && buf[108] !== 2) refuse(`${code}_MALFORMED`);
   return { mint: base58Encode(buf, 0, 32), owner: base58Encode(buf, 32, 64), amount: buf.readBigUInt64LE(64), frozen: buf[108] === 2 };
 }
 
@@ -102,27 +110,60 @@ export function decodeBondingCurveAccount(account) {
     tokenTotalSupply: u64(4), complete: bool(48), creator: base58Encode(buf, 49, 81), quoteMint: DEFAULT_PUBKEY,
   };
   if (buf.length >= CURVE_QUOTE_END) curve.quoteMint = (bool(81), bool(82), base58Encode(buf, 83, 115));
+  if (buf.length >= CURVE_FULL) curve.taxExemptCreator = base58Encode(buf, CURVE_TAX_EXEMPT, CURVE_FULL);
   return curve;
 }
 
 const slotOf = (result, code) => (Number.isSafeInteger(result?.context?.slot) ? result.context.slot : refuse(`${code}_MALFORMED`));
+const BONDING_CURVE_SEED = Buffer.from('bonding-curve');
+
+/** Canonical pump bonding curve PDA for a mint (findProgramAddress(["bonding-curve", mint], PUMP_PROGRAM_ID)). */
+export const bondingCurveAddress = (mint) => findProgramAddress([BONDING_CURVE_SEED, base58Decode(mint, 32)], PUMP_PROGRAM_ID).address;
+
+const addressCache = new Map(); // `${mint}|${tokenProgram}` -> { curve, curveAta }; bounded FIFO, pure (derived values only)
+
+/** The addresses a frame's reads must use: the canonical curve and the curve's associated token account for the mint. */
+export function pumpAddresses(launch) {
+  const program = launch.tokenProgram ?? TOKEN_PROGRAM_ID;
+  const cacheKey = `${launch.asset}|${program}`;
+  let derived = addressCache.get(cacheKey);
+  if (!derived) {
+    try {
+      const curve = bondingCurveAddress(launch.asset);
+      derived = Object.freeze({ curve, curveAta: associatedTokenAddress(curve, launch.asset, program) });
+    } catch {
+      return refuse('CURVE_NOT_CANONICAL');
+    }
+    if (addressCache.size >= 8_192) addressCache.delete(addressCache.keys().next().value);
+    addressCache.set(cacheKey, derived);
+  }
+  if (launch.bondingCurve !== derived.curve) refuse('CURVE_NOT_CANONICAL');
+  return derived;
+}
 
 /**
  * Pure: frame + raw RPC results -> evidence events, or throws EvidenceRefusal. `reads` = { accounts, largest, holders }
- * (getMultipleAccounts [mint, curve], getTokenLargestAccounts, getMultipleAccounts [largest addresses]), each with
- * `readMs`; `startMs` when the first request left; `headSlot` the chain head when the reads finished.
+ * (getMultipleAccounts [mint, curve, curve ATA], getTokenLargestAccounts, getMultipleAccounts [largest addresses]), each
+ * with `readMs`; `startMs` when the first request left; `headSlot` the chain head when the reads finished.
  */
 export function pumpEvidenceFromReads(frame, reads, { maxSlotLag = ENRICHER_DEFAULTS.maxSlotLag, maxReadMs = ENRICHER_DEFAULTS.maxReadMs } = {}) {
   const { launch } = frame;
-  const minSlot = frame.candidateSource?.slot ?? launch.at.slot;
-  const head = Math.max(reads.headSlot ?? 0, frame.decision.slot);
+  if (typeof launch.bondingCurve !== 'string') refuse('CURVE_ADDRESS_MISSING');
+  const { curveAta } = pumpAddresses(launch);
+  const launchAt = launch.at;
+  const minSlot = Math.max(frame.candidateSource?.slot ?? launchAt.slot, launchAt.slot);
+  const slots = [slotOf(reads.accounts, 'MINT'), slotOf(reads.largest, 'LARGEST'), slotOf(reads.holders, 'HOLDER')];
+  const head = Math.max(reads.headSlot ?? 0, frame.decision.slot, ...slots);
+  if (Math.max(...slots) - Math.min(...slots) > maxSlotLag || slots[2] < slots[1]) refuse('STALE_READ'); // F-2 (2)
   const fresh = (slot, readMs) => {
+    if (!Number.isFinite(readMs) || readMs < launchAt.ms) refuse('STALE_READ'); // F-3: never stamp evidence before launch
     if (slot < minSlot || head - slot > maxSlotLag || readMs - reads.startMs > maxReadMs || readMs < reads.startMs) refuse('STALE_READ');
     return { slot, readMs };
   };
-  if (typeof launch.bondingCurve !== 'string') refuse('CURVE_ADDRESS_MISSING');
-  const accSrc = fresh(slotOf(reads.accounts, 'MINT'), reads.accounts.readMs);
-  const [mintAcc, curveAcc] = Array.isArray(reads.accounts.value) && reads.accounts.value.length === 2 ? reads.accounts.value : refuse('MINT_MALFORMED');
+  const accSrc = fresh(slots[0], reads.accounts.readMs);
+  const listSrc = fresh(slots[1], reads.largest.readMs);
+  const holdSrc = fresh(slots[2], reads.holders.readMs);
+  const [mintAcc, curveAcc, ataAcc] = Array.isArray(reads.accounts.value) && reads.accounts.value.length === 3 ? reads.accounts.value : refuse('MINT_MALFORMED');
   const mint = decodeMintAccount(mintAcc);
   if (launch.tokenProgram && launch.tokenProgram !== mint.program) refuse('MINT_WRONG_OWNER');
   const bad = mint.extensions.find((type) => !SAFE_MINT_EXTENSIONS.has(type));
@@ -132,25 +173,35 @@ export function pumpEvidenceFromReads(frame, reads, { maxSlotLag = ENRICHER_DEFA
   if (curve.complete) refuse('CURVE_COMPLETE');
   if (curve.quoteMint !== DEFAULT_PUBKEY && curve.quoteMint !== WSOL_MINT) refuse('NON_SOL_QUOTE');
   if (curve.tokenTotalSupply !== mint.supply || curve.virtualTokenReserves < 1n) refuse('SUPPLY_MISMATCH');
+  // F-1: the curve's own token account (same request, same slot) is for this mint and backs the curve's real reserves.
+  const ata = decodeTokenAccount(ataAcc, mint.program, 'CURVE_ATA');
+  if (ata.mint !== launch.asset || ata.owner !== launch.bondingCurve) refuse('CURVE_ATA_MISMATCH');
+  if (ata.amount < curve.realTokenReserves) refuse('CURVE_RESERVES_UNBACKED');
 
-  const listSrc = fresh(slotOf(reads.largest, 'LARGEST'), reads.largest.readMs);
   const list = reads.largest.value;
-  if (!Array.isArray(list) || !list.length || list.length > ENRICHER_DEFAULTS.maxHolders) refuse('LARGEST_MALFORMED');
-  const holdSrc = fresh(slotOf(reads.holders, 'HOLDER'), reads.holders.readMs);
+  const maxHolders = ENRICHER_DEFAULTS.maxHolders;
+  if (!Array.isArray(list) || !list.length || list.length > maxHolders) refuse('LARGEST_MALFORMED');
+  const listed = list.map((row) => (typeof row?.address === 'string' && typeof row.amount === 'string' && /^\d{1,20}$/.test(row.amount)
+    ? BigInt(row.amount) : refuse('LARGEST_MALFORMED')));
+  if (new Set(list.map((row) => row.address)).size !== list.length) refuse('LARGEST_MALFORMED');
   if (!Array.isArray(reads.holders.value) || reads.holders.value.length !== list.length) refuse('HOLDER_MALFORMED');
   const byOwner = new Map();
   let total = 0n;
-  reads.holders.value.forEach((raw) => {
+  reads.holders.value.forEach((raw, i) => {
     const acct = decodeTokenAccount(raw, mint.program);
     if (acct.mint !== launch.asset) refuse('HOLDER_WRONG_MINT');
+    if (acct.amount !== listed[i]) refuse('HOLDER_SKEW'); // F-2 (1): the re-read must be the state that was listed
     byOwner.set(acct.owner, (byOwner.get(acct.owner) ?? 0n) + acct.amount);
     total += acct.amount;
   });
-  if (total > mint.supply) refuse('HOLDER_MALFORMED');
-  for (const key of [mint.mintAuthority, mint.freezeAuthority, curve.creator, ...byOwner.keys()]) {
+  for (const key of [mint.mintAuthority, mint.freezeAuthority, curve.creator, curve.taxExemptCreator, ...mint.metadataPointerKeys, ...byOwner.keys()]) {
     if (key && isBlockedProtocol(key)) refuse('BLOCKED_PROTOCOL_DRIFT');
   }
-  const stampAt = (src) => ({ slot: src.slot, ms: src.readMs, index: 0 });
+  if (total > mint.supply) refuse('HOLDER_MALFORMED');
+  if (list.length < maxHolders && total !== mint.supply) refuse('HOLDER_SKEW'); // a short list is every account
+  if (list.length === maxHolders && total < mint.supply && byOwner.size < list.length) refuse('HOLDER_SPLIT'); // F-2 (3)
+  // F-3: a read in launch's own millisecond sorts at or after the launch event, never before it.
+  const stampAt = (src) => ({ slot: src.slot, ms: src.readMs, index: src.readMs === launchAt.ms ? launchAt.index ?? 0 : 0 });
   const tag = `pe:${accSrc.slot}:${launch.asset.slice(0, 20)}`;
   const authority = {
     kind: 'authority', ref: `${tag}:auth`, at: stampAt(accSrc), seen: stampAt(accSrc),
@@ -168,23 +219,31 @@ export function pumpEvidenceFromReads(frame, reads, { maxSlotLag = ENRICHER_DEFA
   };
   const summary = {
     schema: PUMP_EVIDENCE_SCHEMA, ok: true, tokenProgram: mint.program, decimals: mint.decimals, extensions: mint.extensions,
+    curveAta, curveAtaAmount: ata.amount.toString(),
     curve: Object.fromEntries(Object.entries(curve).map(([k, v]) => [k, typeof v === 'bigint' ? v.toString() : v])),
   };
-  return { events: [authority, liquidity, holders], summary, maxSlot: Math.max(accSrc.slot, listSrc.slot, holdSrc.slot), maxMs: holdSrc.readMs };
+  const maxMs = Math.max(accSrc.readMs, listSrc.readMs, holdSrc.readMs);
+  return {
+    events: [authority, liquidity, holders], summary, maxSlot: Math.max(...slots), maxMs,
+    maxIndex: maxMs === launchAt.ms ? launchAt.index ?? 0 : 0,
+  };
 }
 
-/** The thin reader: one parallel round-trip (mint + curve, largest accounts), then one for the holder owners. */
+/** The thin reader: one parallel round-trip (mint + curve + curve ATA, largest accounts), then one for the holder owners. */
 export async function readPumpAccounts(rpc, frame, { commitment = 'processed', nowFn = () => Date.now() } = {}) {
+  if (typeof frame.launch.bondingCurve !== 'string') refuse('CURVE_ADDRESS_MISSING');
+  const { curveAta } = pumpAddresses(frame.launch); // refuses a non-canonical curve before any request
   const minContextSlot = frame.candidateSource?.slot ?? frame.launch.at.slot;
   const startMs = nowFn();
   const stamped = (promise) => promise.then((result) => ({ ...result, readMs: nowFn() }));
   const [accounts, largest] = await Promise.all([
-    stamped(rpc.call('getMultipleAccounts', [[frame.launch.asset, frame.launch.bondingCurve], { encoding: 'base64', commitment, minContextSlot }])),
+    stamped(rpc.call('getMultipleAccounts', [[frame.launch.asset, frame.launch.bondingCurve, curveAta], { encoding: 'base64', commitment, minContextSlot }])),
     stamped(rpc.call('getTokenLargestAccounts', [frame.launch.asset, { commitment }])),
   ]);
   const addresses = Array.isArray(largest.value) ? largest.value.slice(0, ENRICHER_DEFAULTS.maxHolders).map((row) => row?.address) : [];
   if (!addresses.length || addresses.some((a) => typeof a !== 'string')) refuse('LARGEST_MALFORMED');
-  const holders = await stamped(rpc.call('getMultipleAccounts', [addresses, { encoding: 'base64', commitment, minContextSlot }]));
+  const listSlot = slotOf(largest, 'LARGEST');
+  const holders = await stamped(rpc.call('getMultipleAccounts', [addresses, { encoding: 'base64', commitment, minContextSlot: Math.max(minContextSlot, listSlot) }]));
   return { startMs, accounts, largest, holders };
 }
 
@@ -251,7 +310,7 @@ export class PumpEvidenceEnricher {
     const d = frame.decision;
     const prev = this.clock;
     const ms = Math.max(prev.ms, this.nowFn(), d.ms, ok ? result.maxMs : 0);
-    const index = Math.max(ms === prev.ms ? prev.index + 1 : 0, ms === d.ms ? d.index : 0);
+    const index = Math.max(ms === prev.ms ? prev.index + 1 : 0, ms === d.ms ? d.index : 0, ok && ms === result.maxMs ? result.maxIndex : 0);
     this.clock = { slot: Math.max(prev.slot, d.slot, ok ? result.maxSlot : 0), ms, index };
     const out = ok
       ? { ...frame, complete: true, decision: { ...this.clock }, events: [...frame.events, ...result.events], enrichment: result.summary }
