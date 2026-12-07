@@ -77,6 +77,7 @@ export function evaluatePendleParityArb(input, cfg = {}) {
 
   const base = {
     scanner: SCANNER_NAME,
+    ...PENDLE_STATIC_SIZING,
     subStrategy: "pendle_parity_arb",
     opportunityId,
     chain,
@@ -253,6 +254,7 @@ export function evaluatePtMaturityConvergence(input, cfg = {}) {
 
   const base = {
     scanner: SCANNER_NAME,
+    ...PENDLE_STATIC_SIZING,
     subStrategy: "pendle_maturity_convergence",
     opportunityId,
     chain,
@@ -407,11 +409,18 @@ export function evaluatePtMaturityConvergence(input, cfg = {}) {
   };
 }
 
+/**
+ * Pendle sizing still uses the configured AMM depth: this bot has no exact Pendle market-math quoter (the logit curve
+ * needs LogExpMath), so a numeric optimum against a live read is not possible here. Every Pendle result and plan says so.
+ */
+export const PENDLE_STATIC_SIZING = Object.freeze({ sizing: "static_fallback", sizingFallbackReason: "NO_EXACT_PENDLE_QUOTER" });
+
 export function buildPendlePlan(result) {
   if (result.subStrategy === "pendle_parity_arb") {
     return {
       kind: "PENDLE_PARITY_ARB_PLAN",
       scanner: SCANNER_NAME,
+      ...PENDLE_STATIC_SIZING,
       opportunityId: result.opportunityId,
       chain: result.chain,
       chainId: result.chainId ?? null,
@@ -443,6 +452,7 @@ export function buildPendlePlan(result) {
   return {
     kind: "PENDLE_MATURITY_CONVERGENCE_PLAN",
     scanner: SCANNER_NAME,
+    ...PENDLE_STATIC_SIZING,
     opportunityId: result.opportunityId,
     chain: result.chain,
     chainId: result.chainId ?? null,
