@@ -1,0 +1,389 @@
+{
+  "arb-usdc-usdt0-curve-49b720-univ3-100:CLMM_TO_CURVE": {
+    "direction": "CLMM_TO_CURVE",
+    "chainId": 42161,
+    "path": "FLASH_STEPS",
+    "flash": {
+      "kind": "UNIV4",
+      "provider": "0x360e68faccca8ca495c1b759fd9eee466db9fb32",
+      "loanToken": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+      "amount": "FROM_PLAN"
+    },
+    "flashLenders": {
+      "MORPHO": {
+        "provider": "0x6c247b1f6182318877311737bac0844baa518f5e"
+      },
+      "BALANCER": {
+        "provider": "0xba12222222228d8ba445958a75a0704d566bf2c8"
+      }
+    },
+    "flashUsdMicroToRaw": "1",
+    "profitToken": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+    "profitTokenDecimals": 6,
+    "profitTokenPriceUsd": "1",
+    "minProfit": "1000000",
+    "steps": [
+      {
+        "kind": "uniV3ExactInputSingle",
+        "router": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
+        "tokenIn": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+        "tokenOut": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+        "fee": "100",
+        "recipient": "$EXECUTOR",
+        "amountOutMinimum": "0"
+      },
+      {
+        "kind": "curveExchange",
+        "pool": "0x49b720f1aab26260beaec93a7beb5bf2925b2a8f",
+        "i": "1",
+        "j": "0",
+        "tokenIn": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+        "tokenOut": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+        "minDy": "0"
+      }
+    ]
+  },
+  "arb-usdc-usdt0-curve-49b720-univ3-100:CURVE_TO_CLMM": {
+    "direction": "CURVE_TO_CLMM",
+    "chainId": 42161,
+    "path": "FLASH_STEPS",
+    "flash": {
+      "kind": "UNIV4",
+      "provider": "0x360e68faccca8ca495c1b759fd9eee466db9fb32",
+      "loanToken": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+      "amount": "FROM_PLAN"
+    },
+    "flashLenders": {
+      "MORPHO": {
+        "provider": "0x6c247b1f6182318877311737bac0844baa518f5e"
+      },
+      "BALANCER": {
+        "provider": "0xba12222222228d8ba445958a75a0704d566bf2c8"
+      }
+    },
+    "flashUsdMicroToRaw": "1",
+    "profitToken": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+    "profitTokenDecimals": 6,
+    "profitTokenPriceUsd": "1",
+    "minProfit": "1000000",
+    "steps": [
+      {
+        "kind": "curveExchange",
+        "pool": "0x49b720f1aab26260beaec93a7beb5bf2925b2a8f",
+        "i": "0",
+        "j": "1",
+        "tokenIn": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+        "tokenOut": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+        "minDy": "0"
+      },
+      {
+        "kind": "uniV3ExactInputSingle",
+        "router": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
+        "tokenIn": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+        "tokenOut": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+        "fee": "100",
+        "recipient": "$EXECUTOR",
+        "amountOutMinimum": "0"
+      }
+    ]
+  },
+  "eth-bold-usdc-curve-efc651-univ3-500:CLMM_TO_CURVE": {
+    "direction": "CLMM_TO_CURVE",
+    "chainId": 1,
+    "path": "FLASH_STEPS",
+    "flash": {
+      "kind": "UNIV4",
+      "provider": "0x000000000004444c5dc75cb358380d2e3de08a90",
+      "loanToken": "0x6440f144b7e50d6a8439336510312d2f54beb01d",
+      "amount": "FROM_PLAN"
+    },
+    "flashLenders": {
+      "MORPHO": {
+        "provider": "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb"
+      },
+      "BALANCER": {
+        "provider": "0xba12222222228d8ba445958a75a0704d566bf2c8"
+      }
+    },
+    "flashUsdMicroToRaw": "1000000000000",
+    "profitToken": "0x6440f144b7e50d6a8439336510312d2f54beb01d",
+    "profitTokenDecimals": 18,
+    "profitTokenPriceUsd": "1",
+    "minProfit": "1000000000000000000",
+    "steps": [
+      {
+        "kind": "uniV3ExactInputSingle",
+        "router": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
+        "tokenIn": "0x6440f144b7e50d6a8439336510312d2f54beb01d",
+        "tokenOut": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "fee": "500",
+        "recipient": "$EXECUTOR",
+        "amountOutMinimum": "0"
+      },
+      {
+        "kind": "curveExchange",
+        "pool": "0xefc6516323fbd28e80b85a497b65a86243a54b3e",
+        "i": "1",
+        "j": "0",
+        "tokenIn": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "tokenOut": "0x6440f144b7e50d6a8439336510312d2f54beb01d",
+        "minDy": "0"
+      }
+    ]
+  },
+  "eth-bold-usdc-curve-efc651-univ3-500:CURVE_TO_CLMM": {
+    "direction": "CURVE_TO_CLMM",
+    "chainId": 1,
+    "path": "FLASH_STEPS",
+    "flash": {
+      "kind": "UNIV4",
+      "provider": "0x000000000004444c5dc75cb358380d2e3de08a90",
+      "loanToken": "0x6440f144b7e50d6a8439336510312d2f54beb01d",
+      "amount": "FROM_PLAN"
+    },
+    "flashLenders": {
+      "MORPHO": {
+        "provider": "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb"
+      },
+      "BALANCER": {
+        "provider": "0xba12222222228d8ba445958a75a0704d566bf2c8"
+      }
+    },
+    "flashUsdMicroToRaw": "1000000000000",
+    "profitToken": "0x6440f144b7e50d6a8439336510312d2f54beb01d",
+    "profitTokenDecimals": 18,
+    "profitTokenPriceUsd": "1",
+    "minProfit": "1000000000000000000",
+    "steps": [
+      {
+        "kind": "curveExchange",
+        "pool": "0xefc6516323fbd28e80b85a497b65a86243a54b3e",
+        "i": "0",
+        "j": "1",
+        "tokenIn": "0x6440f144b7e50d6a8439336510312d2f54beb01d",
+        "tokenOut": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "minDy": "0"
+      },
+      {
+        "kind": "uniV3ExactInputSingle",
+        "router": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
+        "tokenIn": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "tokenOut": "0x6440f144b7e50d6a8439336510312d2f54beb01d",
+        "fee": "500",
+        "recipient": "$EXECUTOR",
+        "amountOutMinimum": "0"
+      }
+    ]
+  },
+  "eth-dai-usdc-mcdlitepsmusdca-univ3-100:REDEEM_VIA_PSM": {
+    "direction": "REDEEM_VIA_PSM",
+    "chainId": 1,
+    "path": "FLASH_STEPS",
+    "flash": {
+      "kind": "MORPHO",
+      "provider": "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb",
+      "loanToken": "0x6b175474e89094c44da98b954eedeac495271d0f",
+      "amount": "10000000000000000000000"
+    },
+    "profitToken": "0x6b175474e89094c44da98b954eedeac495271d0f",
+    "profitTokenDecimals": 18,
+    "profitTokenPriceUsd": "1",
+    "minProfit": "1000000000000000000",
+    "steps": [
+      {
+        "kind": "psmBuyGem",
+        "psm": "0xf6e72db5454dd049d0788e411b06cfaf16853042",
+        "inToken": "0x6b175474e89094c44da98b954eedeac495271d0f",
+        "gem": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "usr": "$EXECUTOR",
+        "gemAmt": "10000000000",
+        "amountIn": "10000000000000000000000"
+      },
+      {
+        "kind": "uniV3ExactInputSingle",
+        "router": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
+        "tokenIn": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "tokenOut": "0x6b175474e89094c44da98b954eedeac495271d0f",
+        "fee": "100",
+        "recipient": "$EXECUTOR",
+        "amountOutMinimum": "0"
+      }
+    ]
+  },
+  "eth-usdc-usdt-curve-4f493b-univ3-100:CLMM_TO_CURVE": {
+    "direction": "CLMM_TO_CURVE",
+    "chainId": 1,
+    "path": "FLASH_STEPS",
+    "flash": {
+      "kind": "MORPHO",
+      "provider": "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "amount": "FROM_PLAN"
+    },
+    "flashLenders": {
+      "BALANCER": {
+        "provider": "0xba12222222228d8ba445958a75a0704d566bf2c8"
+      },
+      "UNIV4": {
+        "provider": "0x000000000004444c5dc75cb358380d2e3de08a90"
+      }
+    },
+    "flashUsdMicroToRaw": "1",
+    "profitToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+    "profitTokenDecimals": 6,
+    "profitTokenPriceUsd": "1",
+    "minProfit": "1000000",
+    "steps": [
+      {
+        "kind": "uniV3ExactInputSingle",
+        "router": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
+        "tokenIn": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "tokenOut": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+        "fee": "100",
+        "recipient": "$EXECUTOR",
+        "amountOutMinimum": "0"
+      },
+      {
+        "kind": "curveExchange",
+        "pool": "0x4f493b7de8aac7d55f71853688b1f7c8f0243c85",
+        "i": "1",
+        "j": "0",
+        "tokenIn": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+        "tokenOut": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "minDy": "0"
+      }
+    ]
+  },
+  "eth-usdc-usdt-curve-4f493b-univ3-100:CURVE_TO_CLMM": {
+    "direction": "CURVE_TO_CLMM",
+    "chainId": 1,
+    "path": "FLASH_STEPS",
+    "flash": {
+      "kind": "MORPHO",
+      "provider": "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "amount": "FROM_PLAN"
+    },
+    "flashLenders": {
+      "BALANCER": {
+        "provider": "0xba12222222228d8ba445958a75a0704d566bf2c8"
+      },
+      "UNIV4": {
+        "provider": "0x000000000004444c5dc75cb358380d2e3de08a90"
+      }
+    },
+    "flashUsdMicroToRaw": "1",
+    "profitToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+    "profitTokenDecimals": 6,
+    "profitTokenPriceUsd": "1",
+    "minProfit": "1000000",
+    "steps": [
+      {
+        "kind": "curveExchange",
+        "pool": "0x4f493b7de8aac7d55f71853688b1f7c8f0243c85",
+        "i": "0",
+        "j": "1",
+        "tokenIn": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "tokenOut": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+        "minDy": "0"
+      },
+      {
+        "kind": "uniV3ExactInputSingle",
+        "router": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
+        "tokenIn": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+        "tokenOut": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "fee": "100",
+        "recipient": "$EXECUTOR",
+        "amountOutMinimum": "0"
+      }
+    ]
+  },
+  "eth-usde-usdc-curve-029504-univ3-100:CLMM_TO_CURVE": {
+    "direction": "CLMM_TO_CURVE",
+    "chainId": 1,
+    "path": "FLASH_STEPS",
+    "flash": {
+      "kind": "MORPHO",
+      "provider": "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb",
+      "loanToken": "0x4c9edd5852cd905f086c759e8383e09bff1e68b3",
+      "amount": "FROM_PLAN"
+    },
+    "flashLenders": {
+      "BALANCER": {
+        "provider": "0xba12222222228d8ba445958a75a0704d566bf2c8"
+      },
+      "UNIV4": {
+        "provider": "0x000000000004444c5dc75cb358380d2e3de08a90"
+      }
+    },
+    "flashUsdMicroToRaw": "1000000000000",
+    "profitToken": "0x4c9edd5852cd905f086c759e8383e09bff1e68b3",
+    "profitTokenDecimals": 18,
+    "profitTokenPriceUsd": "1",
+    "minProfit": "1000000000000000000",
+    "steps": [
+      {
+        "kind": "uniV3ExactInputSingle",
+        "router": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
+        "tokenIn": "0x4c9edd5852cd905f086c759e8383e09bff1e68b3",
+        "tokenOut": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "fee": "100",
+        "recipient": "$EXECUTOR",
+        "amountOutMinimum": "0"
+      },
+      {
+        "kind": "curveExchange",
+        "pool": "0x02950460e2b9529d0e00284a5fa2d7bdf3fa4d72",
+        "i": "1",
+        "j": "0",
+        "tokenIn": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "tokenOut": "0x4c9edd5852cd905f086c759e8383e09bff1e68b3",
+        "minDy": "0"
+      }
+    ]
+  },
+  "eth-usde-usdc-curve-029504-univ3-100:CURVE_TO_CLMM": {
+    "direction": "CURVE_TO_CLMM",
+    "chainId": 1,
+    "path": "FLASH_STEPS",
+    "flash": {
+      "kind": "MORPHO",
+      "provider": "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb",
+      "loanToken": "0x4c9edd5852cd905f086c759e8383e09bff1e68b3",
+      "amount": "FROM_PLAN"
+    },
+    "flashLenders": {
+      "BALANCER": {
+        "provider": "0xba12222222228d8ba445958a75a0704d566bf2c8"
+      },
+      "UNIV4": {
+        "provider": "0x000000000004444c5dc75cb358380d2e3de08a90"
+      }
+    },
+    "flashUsdMicroToRaw": "1000000000000",
+    "profitToken": "0x4c9edd5852cd905f086c759e8383e09bff1e68b3",
+    "profitTokenDecimals": 18,
+    "profitTokenPriceUsd": "1",
+    "minProfit": "1000000000000000000",
+    "steps": [
+      {
+        "kind": "curveExchange",
+        "pool": "0x02950460e2b9529d0e00284a5fa2d7bdf3fa4d72",
+        "i": "0",
+        "j": "1",
+        "tokenIn": "0x4c9edd5852cd905f086c759e8383e09bff1e68b3",
+        "tokenOut": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "minDy": "0"
+      },
+      {
+        "kind": "uniV3ExactInputSingle",
+        "router": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
+        "tokenIn": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "tokenOut": "0x4c9edd5852cd905f086c759e8383e09bff1e68b3",
+        "fee": "100",
+        "recipient": "$EXECUTOR",
+        "amountOutMinimum": "0"
+      }
+    ]
+  }
+}

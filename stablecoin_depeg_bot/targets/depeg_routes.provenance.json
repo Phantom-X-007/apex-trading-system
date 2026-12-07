@@ -1,0 +1,484 @@
+{
+  "schema": "apex.evm_bot_targets.v1",
+  "bot": "stablecoin_depeg_bot",
+  "envVars": {
+    "routes": "STABLE_DEPEG_EXECUTION_ROUTES_FILE",
+    "allowlist": "STABLE_DEPEG_TOKEN_ALLOWLIST_FILE"
+  },
+  "files": {
+    "routes": "depeg_routes.json",
+    "allowlist": "token_allowlist.json"
+  },
+  "regenerate": "node stablecoin_depeg_bot/targets/generate_depeg_routes.mjs",
+  "params": {
+    "minProfitTokens": "1",
+    "psmRedeemFixedDai": "10000",
+    "lenderOrder": [
+      "MORPHO",
+      "BALANCER",
+      "UNIV4"
+    ]
+  },
+  "counts": {
+    "routes": 9,
+    "addresses": 8,
+    "omitted": 1
+  },
+  "chains": {
+    "1": {
+      "chainName": "ethereum",
+      "blockNumber": 26576667,
+      "verifiedOn": "2026-12-07"
+    },
+    "42161": {
+      "chainName": "arbitrum",
+      "blockNumber": 531027071,
+      "verifiedOn": "2026-12-07"
+    }
+  },
+  "addresses": [
+    {
+      "chainId": 1,
+      "address": "0xba12222222228d8ba445958a75a0704d566bf2c8",
+      "role": "flash-lender-balancer-v2-vault",
+      "source": "balancer/balancer-deployments v2 20210418-vault output (https://raw.githubusercontent.com/balancer/balancer-deployments/master/v2/tasks/20210418-vault/output/mainnet.json)",
+      "blockNumber": 26576667,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "WETH()=0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+        "getProtocolFeesCollector()=0xce88686553686da562ce7cea497ce749da109f9f"
+      ],
+      "usedBy": [
+        "arb-usdc-usdt0-curve-49b720-univ3-100:CLMM_TO_CURVE",
+        "arb-usdc-usdt0-curve-49b720-univ3-100:CURVE_TO_CLMM",
+        "eth-bold-usdc-curve-efc651-univ3-500:CLMM_TO_CURVE",
+        "eth-bold-usdc-curve-efc651-univ3-500:CURVE_TO_CLMM",
+        "eth-usdc-usdt-curve-4f493b-univ3-100:CLMM_TO_CURVE",
+        "eth-usdc-usdt-curve-4f493b-univ3-100:CURVE_TO_CLMM",
+        "eth-usde-usdc-curve-029504-univ3-100:CLMM_TO_CURVE",
+        "eth-usde-usdc-curve-029504-univ3-100:CURVE_TO_CLMM"
+      ]
+    },
+    {
+      "chainId": 1,
+      "address": "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb",
+      "role": "flash-lender-morpho-blue",
+      "source": "morpho-org/sdks morpho-ts addresses.ts blue (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts)",
+      "blockNumber": 26576667,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "DOMAIN_SEPARATOR() = keccak256(abi.encode(EIP712Domain(uint256 chainId,address verifyingContract), 1, this address))"
+      ],
+      "usedBy": [
+        "eth-bold-usdc-curve-efc651-univ3-500:CLMM_TO_CURVE",
+        "eth-bold-usdc-curve-efc651-univ3-500:CURVE_TO_CLMM",
+        "eth-dai-usdc-mcdlitepsmusdca-univ3-100:REDEEM_VIA_PSM",
+        "eth-usdc-usdt-curve-4f493b-univ3-100:CLMM_TO_CURVE",
+        "eth-usdc-usdt-curve-4f493b-univ3-100:CURVE_TO_CLMM",
+        "eth-usde-usdc-curve-029504-univ3-100:CLMM_TO_CURVE",
+        "eth-usde-usdc-curve-029504-univ3-100:CURVE_TO_CLMM"
+      ]
+    },
+    {
+      "chainId": 1,
+      "address": "0x000000000004444c5dc75cb358380d2e3de08a90",
+      "role": "flash-lender-univ4-poolmanager",
+      "source": "Uniswap docs v4 deployments PoolManager (https://raw.githubusercontent.com/Uniswap/docs/main/content/protocols/v4/deployments.mdx); also univ4_fluid_bot/fluid_live_discovery.mjs",
+      "blockNumber": 26576667,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "owner()=0x1a9c8182c09f50c8318d769245bea52c32be35bc"
+      ],
+      "usedBy": [
+        "eth-bold-usdc-curve-efc651-univ3-500:CLMM_TO_CURVE",
+        "eth-bold-usdc-curve-efc651-univ3-500:CURVE_TO_CLMM",
+        "eth-usdc-usdt-curve-4f493b-univ3-100:CLMM_TO_CURVE",
+        "eth-usdc-usdt-curve-4f493b-univ3-100:CURVE_TO_CLMM",
+        "eth-usde-usdc-curve-029504-univ3-100:CLMM_TO_CURVE",
+        "eth-usde-usdc-curve-029504-univ3-100:CURVE_TO_CLMM"
+      ]
+    },
+    {
+      "chainId": 1,
+      "address": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
+      "role": "univ3-swaprouter02",
+      "source": "Uniswap/sdk-core src/addresses.ts SWAP_ROUTER_02_ADDRESSES (https://raw.githubusercontent.com/Uniswap/sdk-core/main/src/addresses.ts)",
+      "blockNumber": 26576667,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "factory()=0x1f98431c8ad98523631ae4a59f267346ea31f984",
+        "WETH9()=0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+      ],
+      "usedBy": [
+        "arb-usdc-usdt0-curve-49b720-univ3-100:CLMM_TO_CURVE",
+        "arb-usdc-usdt0-curve-49b720-univ3-100:CURVE_TO_CLMM",
+        "eth-bold-usdc-curve-efc651-univ3-500:CLMM_TO_CURVE",
+        "eth-bold-usdc-curve-efc651-univ3-500:CURVE_TO_CLMM",
+        "eth-dai-usdc-mcdlitepsmusdca-univ3-100:REDEEM_VIA_PSM",
+        "eth-usdc-usdt-curve-4f493b-univ3-100:CLMM_TO_CURVE",
+        "eth-usdc-usdt-curve-4f493b-univ3-100:CURVE_TO_CLMM",
+        "eth-usde-usdc-curve-029504-univ3-100:CLMM_TO_CURVE",
+        "eth-usde-usdc-curve-029504-univ3-100:CURVE_TO_CLMM"
+      ]
+    },
+    {
+      "chainId": 42161,
+      "address": "0xba12222222228d8ba445958a75a0704d566bf2c8",
+      "role": "flash-lender-balancer-v2-vault",
+      "source": "balancer/balancer-deployments v2 20210418-vault output (https://raw.githubusercontent.com/balancer/balancer-deployments/master/v2/tasks/20210418-vault/output/arbitrum.json)",
+      "blockNumber": 531027071,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "WETH()=0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
+        "getProtocolFeesCollector()=0xce88686553686da562ce7cea497ce749da109f9f"
+      ],
+      "usedBy": [
+        "arb-usdc-usdt0-curve-49b720-univ3-100:CLMM_TO_CURVE",
+        "arb-usdc-usdt0-curve-49b720-univ3-100:CURVE_TO_CLMM",
+        "eth-bold-usdc-curve-efc651-univ3-500:CLMM_TO_CURVE",
+        "eth-bold-usdc-curve-efc651-univ3-500:CURVE_TO_CLMM",
+        "eth-usdc-usdt-curve-4f493b-univ3-100:CLMM_TO_CURVE",
+        "eth-usdc-usdt-curve-4f493b-univ3-100:CURVE_TO_CLMM",
+        "eth-usde-usdc-curve-029504-univ3-100:CLMM_TO_CURVE",
+        "eth-usde-usdc-curve-029504-univ3-100:CURVE_TO_CLMM"
+      ]
+    },
+    {
+      "chainId": 42161,
+      "address": "0x6c247b1f6182318877311737bac0844baa518f5e",
+      "role": "flash-lender-morpho-blue",
+      "source": "morpho-org/sdks morpho-ts addresses.ts blue (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts)",
+      "blockNumber": 531027071,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "DOMAIN_SEPARATOR() = keccak256(abi.encode(EIP712Domain(uint256 chainId,address verifyingContract), 42161, this address))"
+      ],
+      "usedBy": [
+        "arb-usdc-usdt0-curve-49b720-univ3-100:CLMM_TO_CURVE",
+        "arb-usdc-usdt0-curve-49b720-univ3-100:CURVE_TO_CLMM"
+      ]
+    },
+    {
+      "chainId": 42161,
+      "address": "0x360e68faccca8ca495c1b759fd9eee466db9fb32",
+      "role": "flash-lender-univ4-poolmanager",
+      "source": "Uniswap docs v4 deployments PoolManager (https://raw.githubusercontent.com/Uniswap/docs/main/content/protocols/v4/deployments.mdx); also univ4_fluid_bot/fluid_live_discovery.mjs",
+      "blockNumber": 531027071,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "owner()=0x2bad8182c09f50c8318d769245bea52c32be46cd"
+      ],
+      "usedBy": [
+        "arb-usdc-usdt0-curve-49b720-univ3-100:CLMM_TO_CURVE",
+        "arb-usdc-usdt0-curve-49b720-univ3-100:CURVE_TO_CLMM"
+      ]
+    },
+    {
+      "chainId": 42161,
+      "address": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
+      "role": "univ3-swaprouter02",
+      "source": "Uniswap/sdk-core src/addresses.ts SWAP_ROUTER_02_ADDRESSES (https://raw.githubusercontent.com/Uniswap/sdk-core/main/src/addresses.ts)",
+      "blockNumber": 531027071,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "factory()=0x1f98431c8ad98523631ae4a59f267346ea31f984",
+        "WETH9()=0x82af49447d8a07e3bd95bd0d56f35241523fbab1"
+      ],
+      "usedBy": [
+        "arb-usdc-usdt0-curve-49b720-univ3-100:CLMM_TO_CURVE",
+        "arb-usdc-usdt0-curve-49b720-univ3-100:CURVE_TO_CLMM",
+        "eth-bold-usdc-curve-efc651-univ3-500:CLMM_TO_CURVE",
+        "eth-bold-usdc-curve-efc651-univ3-500:CURVE_TO_CLMM",
+        "eth-dai-usdc-mcdlitepsmusdca-univ3-100:REDEEM_VIA_PSM",
+        "eth-usdc-usdt-curve-4f493b-univ3-100:CLMM_TO_CURVE",
+        "eth-usdc-usdt-curve-4f493b-univ3-100:CURVE_TO_CLMM",
+        "eth-usde-usdc-curve-029504-univ3-100:CLMM_TO_CURVE",
+        "eth-usde-usdc-curve-029504-univ3-100:CURVE_TO_CLMM"
+      ]
+    }
+  ],
+  "poolChecks": [
+    {
+      "opportunityId": "eth-bold-usdc-curve-efc651-univ3-500",
+      "chainId": 1,
+      "blockNumber": 26576667,
+      "checks": [
+        "univ3 token0()=0x6440f144b7e50d6a8439336510312d2f54beb01d",
+        "univ3 token1()=0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "univ3 fee()=500",
+        "factory.getPool(token0,token1,500) (SwapRouter02 resolves to the scanned pool)=0x1e4dbb639ebbf725fd243a6190df5440ee38740e",
+        "curve coins(0)=0x6440f144b7e50d6a8439336510312d2f54beb01d",
+        "curve coins(1)=0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "curve bytecode dispatches exchange(int128,int128,uint256,uint256) 0x3df02124",
+        "curve get_dy(0,1,1000 BOLD)=1007526887",
+        "curve get_dy(1,0,1000 USDC)=991573000638599578316"
+      ]
+    },
+    {
+      "opportunityId": "eth-dai-usdc-mcdlitepsmusdca-univ3-100",
+      "chainId": 1,
+      "blockNumber": 26576667,
+      "checks": [
+        "univ3 token0()=0x6b175474e89094c44da98b954eedeac495271d0f",
+        "univ3 token1()=0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "univ3 fee()=100",
+        "factory.getPool(token0,token1,100) (SwapRouter02 resolves to the scanned pool)=0x5777d92f208679db4b9778590fa3cab3ac9e2168",
+        "psm gem()=0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "psm dai()=0x6b175474e89094c44da98b954eedeac495271d0f",
+        "psm pocket()=0x37305b1cd40574e4c5ce33f8e8306be057fd7341",
+        "psm tin()=0",
+        "psm tout()=0",
+        "psm to18ConversionFactor()=1000000000000",
+        "pocket USDC balance=3036270336788537"
+      ]
+    },
+    {
+      "opportunityId": "eth-usdc-usdt-curve-4f493b-univ3-100",
+      "chainId": 1,
+      "blockNumber": 26576667,
+      "checks": [
+        "univ3 token0()=0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "univ3 token1()=0xdac17f958d2ee523a2206206994597c13d831ec7",
+        "univ3 fee()=100",
+        "factory.getPool(token0,token1,100) (SwapRouter02 resolves to the scanned pool)=0x3416cf6c708da44db2624d63ea0aaef7113527c6",
+        "curve coins(0)=0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "curve coins(1)=0xdac17f958d2ee523a2206206994597c13d831ec7",
+        "curve bytecode dispatches exchange(int128,int128,uint256,uint256) 0x3df02124",
+        "curve get_dy(0,1,1000 USDC)=1000520883",
+        "curve get_dy(1,0,1000 USDT)=999440436"
+      ]
+    },
+    {
+      "opportunityId": "eth-usde-usdc-curve-029504-univ3-100",
+      "chainId": 1,
+      "blockNumber": 26576667,
+      "checks": [
+        "univ3 token0()=0x4c9edd5852cd905f086c759e8383e09bff1e68b3",
+        "univ3 token1()=0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "univ3 fee()=100",
+        "factory.getPool(token0,token1,100) (SwapRouter02 resolves to the scanned pool)=0xe6d7ebb9f1a9519dc06d557e03c522d53520e76a",
+        "curve coins(0)=0x4c9edd5852cd905f086c759e8383e09bff1e68b3",
+        "curve coins(1)=0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "curve bytecode dispatches exchange(int128,int128,uint256,uint256) 0x3df02124",
+        "curve get_dy(0,1,1000 USDe)=999434019",
+        "curve get_dy(1,0,1000 USDC)=1000348686859592747831"
+      ]
+    },
+    {
+      "opportunityId": "arb-usdc-usdt0-curve-49b720-univ3-100",
+      "chainId": 42161,
+      "blockNumber": 531027071,
+      "checks": [
+        "univ3 token0()=0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+        "univ3 token1()=0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+        "univ3 fee()=100",
+        "factory.getPool(token0,token1,100) (SwapRouter02 resolves to the scanned pool)=0xbe3ad6a5669dc0b8b12febc03608860c31e2eef6",
+        "curve coins(0)=0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+        "curve coins(1)=0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+        "curve bytecode dispatches exchange(int128,int128,uint256,uint256) 0x3df02124",
+        "curve get_dy(0,1,1000 USDC)=1000451181",
+        "curve get_dy(1,0,1000 USDT0)=999298419"
+      ]
+    }
+  ],
+  "facts": {
+    "venues": {
+      "1": {
+        "swapRouter02": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
+        "MORPHO": "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb",
+        "BALANCER": "0xba12222222228d8ba445958a75a0704d566bf2c8",
+        "UNIV4": "0x000000000004444c5dc75cb358380d2e3de08a90"
+      },
+      "42161": {
+        "swapRouter02": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
+        "MORPHO": "0x6c247b1f6182318877311737bac0844baa518f5e",
+        "BALANCER": "0xba12222222228d8ba445958a75a0704d566bf2c8",
+        "UNIV4": "0x360e68faccca8ca495c1b759fd9eee466db9fb32"
+      }
+    },
+    "pools": {
+      "eth-bold-usdc-curve-efc651-univ3-500": {
+        "clmmFeePips": "500"
+      },
+      "eth-dai-usdc-mcdlitepsmusdca-univ3-100": {
+        "clmmFeePips": "100",
+        "psmTin": "0",
+        "psmTout": "0",
+        "psmConv": "1000000000000"
+      },
+      "eth-usdc-usdt-curve-4f493b-univ3-100": {
+        "clmmFeePips": "100"
+      },
+      "eth-usde-usdc-curve-029504-univ3-100": {
+        "clmmFeePips": "100"
+      },
+      "arb-usdc-usdt0-curve-49b720-univ3-100": {
+        "clmmFeePips": "100"
+      }
+    },
+    "lenders": {
+      "1": {
+        "0x4c9edd5852cd905f086c759e8383e09bff1e68b3": {
+          "MORPHO": "91185346002198561859735256",
+          "BALANCER": "0",
+          "UNIV4": "645827881519536576244913"
+        },
+        "0x6440f144b7e50d6a8439336510312d2f54beb01d": {
+          "MORPHO": "911356403108238122975",
+          "BALANCER": "0",
+          "UNIV4": "258633520330752853959558"
+        },
+        "0x6b175474e89094c44da98b954eedeac495271d0f": {
+          "MORPHO": "1972435557420198883485221",
+          "BALANCER": "71265406637912987401746",
+          "UNIV4": "430186145336405028874147"
+        },
+        "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": {
+          "MORPHO": "179061941479330",
+          "BALANCER": "246404927773",
+          "UNIV4": "39649531787263"
+        },
+        "0xdac17f958d2ee523a2206206994597c13d831ec7": {
+          "MORPHO": "31950351104538",
+          "BALANCER": "71419423672",
+          "UNIV4": "32692557586746"
+        }
+      },
+      "42161": {
+        "0xaf88d065e77c8cc2239327c5edb3a432268e5831": {
+          "MORPHO": "386121640992",
+          "BALANCER": "6187938558",
+          "UNIV4": "7334537348217"
+        },
+        "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9": {
+          "MORPHO": "276116239703",
+          "BALANCER": "68501994474",
+          "UNIV4": "928327622309"
+        }
+      }
+    }
+  },
+  "routeLegs": [
+    {
+      "key": "eth-bold-usdc-curve-efc651-univ3-500:CURVE_TO_CLMM",
+      "chainId": 1,
+      "pair": "BOLD/USDC",
+      "borrow": "BOLD (18 dp)",
+      "flashKind": "UNIV4",
+      "legs": [
+        "Curve 0xefc6516323fbd28e80b85a497b65a86243a54b3e exchange(i=0, j=1) BOLD->USDC",
+        "UniV3 0x1e4dbb639ebbf725fd243a6190df5440ee38740e fee 500 via SwapRouter02 USDC->BOLD (zeroForOne=false)"
+      ]
+    },
+    {
+      "key": "eth-bold-usdc-curve-efc651-univ3-500:CLMM_TO_CURVE",
+      "chainId": 1,
+      "pair": "BOLD/USDC",
+      "borrow": "BOLD (18 dp)",
+      "flashKind": "UNIV4",
+      "legs": [
+        "UniV3 0x1e4dbb639ebbf725fd243a6190df5440ee38740e fee 500 via SwapRouter02 BOLD->USDC (zeroForOne=true)",
+        "Curve 0xefc6516323fbd28e80b85a497b65a86243a54b3e exchange(i=1, j=0) USDC->BOLD"
+      ]
+    },
+    {
+      "key": "eth-dai-usdc-mcdlitepsmusdca-univ3-100:REDEEM_VIA_PSM",
+      "chainId": 1,
+      "pair": "DAI/USDC",
+      "borrow": "DAI (18 dp), fixed 10000",
+      "flashKind": "MORPHO",
+      "legs": [
+        "Sky LitePSM 0xf6e72db5454dd049d0788e411b06cfaf16853042 buyGem(usr=$EXECUTOR, gemAmt=10000000000) DAI->USDC (tout 0, pulls 10000000000000000000000 DAI raw)",
+        "UniV3 0x5777d92f208679db4b9778590fa3cab3ac9e2168 fee 100 via SwapRouter02 USDC->DAI (zeroForOne=false)"
+      ]
+    },
+    {
+      "key": "eth-usdc-usdt-curve-4f493b-univ3-100:CURVE_TO_CLMM",
+      "chainId": 1,
+      "pair": "USDC/USDT",
+      "borrow": "USDC (6 dp)",
+      "flashKind": "MORPHO",
+      "legs": [
+        "Curve 0x4f493b7de8aac7d55f71853688b1f7c8f0243c85 exchange(i=0, j=1) USDC->USDT",
+        "UniV3 0x3416cf6c708da44db2624d63ea0aaef7113527c6 fee 100 via SwapRouter02 USDT->USDC (zeroForOne=false)"
+      ]
+    },
+    {
+      "key": "eth-usdc-usdt-curve-4f493b-univ3-100:CLMM_TO_CURVE",
+      "chainId": 1,
+      "pair": "USDC/USDT",
+      "borrow": "USDC (6 dp)",
+      "flashKind": "MORPHO",
+      "legs": [
+        "UniV3 0x3416cf6c708da44db2624d63ea0aaef7113527c6 fee 100 via SwapRouter02 USDC->USDT (zeroForOne=true)",
+        "Curve 0x4f493b7de8aac7d55f71853688b1f7c8f0243c85 exchange(i=1, j=0) USDT->USDC"
+      ]
+    },
+    {
+      "key": "eth-usde-usdc-curve-029504-univ3-100:CURVE_TO_CLMM",
+      "chainId": 1,
+      "pair": "USDe/USDC",
+      "borrow": "USDe (18 dp)",
+      "flashKind": "MORPHO",
+      "legs": [
+        "Curve 0x02950460e2b9529d0e00284a5fa2d7bdf3fa4d72 exchange(i=0, j=1) USDe->USDC",
+        "UniV3 0xe6d7ebb9f1a9519dc06d557e03c522d53520e76a fee 100 via SwapRouter02 USDC->USDe (zeroForOne=false)"
+      ]
+    },
+    {
+      "key": "eth-usde-usdc-curve-029504-univ3-100:CLMM_TO_CURVE",
+      "chainId": 1,
+      "pair": "USDe/USDC",
+      "borrow": "USDe (18 dp)",
+      "flashKind": "MORPHO",
+      "legs": [
+        "UniV3 0xe6d7ebb9f1a9519dc06d557e03c522d53520e76a fee 100 via SwapRouter02 USDe->USDC (zeroForOne=true)",
+        "Curve 0x02950460e2b9529d0e00284a5fa2d7bdf3fa4d72 exchange(i=1, j=0) USDC->USDe"
+      ]
+    },
+    {
+      "key": "arb-usdc-usdt0-curve-49b720-univ3-100:CURVE_TO_CLMM",
+      "chainId": 42161,
+      "pair": "USDC/USDT0",
+      "borrow": "USDC (6 dp)",
+      "flashKind": "UNIV4",
+      "legs": [
+        "Curve 0x49b720f1aab26260beaec93a7beb5bf2925b2a8f exchange(i=0, j=1) USDC->USDT0",
+        "UniV3 0xbe3ad6a5669dc0b8b12febc03608860c31e2eef6 fee 100 via SwapRouter02 USDT0->USDC (zeroForOne=false)"
+      ]
+    },
+    {
+      "key": "arb-usdc-usdt0-curve-49b720-univ3-100:CLMM_TO_CURVE",
+      "chainId": 42161,
+      "pair": "USDC/USDT0",
+      "borrow": "USDC (6 dp)",
+      "flashKind": "UNIV4",
+      "legs": [
+        "UniV3 0xbe3ad6a5669dc0b8b12febc03608860c31e2eef6 fee 100 via SwapRouter02 USDC->USDT0 (zeroForOne=true)",
+        "Curve 0x49b720f1aab26260beaec93a7beb5bf2925b2a8f exchange(i=1, j=0) USDT0->USDC"
+      ]
+    }
+  ],
+  "omitted": [
+    {
+      "opportunityId": "eth-dai-usdc-mcdlitepsmusdca-univ3-100",
+      "direction": "MINT_VIA_PSM",
+      "reason": "PSM mint (sellGem) stays off: the pools file keeps mintCapRemainingUsdMicro \"0\" (owner decision)"
+    }
+  ],
+  "ownerAsks": [
+    "Arming: these routes make the 5 pools armable, nothing more. Arming still needs STABLE_DEPEG_LIVE_ARMED=1 with the owner's explicit yes, this bot's own deployed ApexAtomicFlashExecutorV3 (STABLE_DEPEG_EXECUTOR_V3_ADDRESS_1 / _42161, none exists yet) whose allowedTargets include every step target below (the Curve pools, SwapRouter02, the LitePSM), native USD prices, keys and relays.",
+    "PSM mint direction: stays OFF. The pools file keeps mintCapRemainingUsdMicro \"0\", so the scanner never plans MINT_VIA_PSM and no sellGem route exists. Turning it on is an owner decision (read the ilk's remaining debt ceiling first).",
+    "PSM redeem size: the LitePSM redeem route borrows a FIXED 10,000 DAI (buyGem takes a fixed gemAmt; the flash sizer skips fixed routes). A larger size, or a tout change on chain, needs a regenerated route.",
+    "Profit floors: every route's on-chain minProfit is 1 token unit (1 USD at par); the signer's USD floor STABLE_DEPEG_MIN_NET_PROFIT_USD (default 2) after gas still applies on top. profitTokenPriceUsd is \"1\" for every route, including BOLD and USDe profit: within the scanner's 10 % hard breaker this misvalues at most that much.",
+    "Tokens: token_allowlist.json lists exactly the tokens the routes touch (all 7 of #776's proposal). STABLE_DEPEG_TOKEN_ALLOWLIST_FILE points at it in env.example; remove a token there to stop every route that touches it."
+  ]
+}

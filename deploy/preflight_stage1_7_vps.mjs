@@ -99,6 +99,7 @@ export const FLEET_PROFILE_BOTS = Object.freeze({
   "tokyo-sui": Object.freeze(["sui_mev_bot"]),
   "tokyo-atom": Object.freeze(["mev_bot_atom"]),
   "eu-solana-meme": SOLANA_JITO_BOTS,
+  "eu-solana-push": Object.freeze(["sol_laserstream_relay", "sol_snapshot_writer", ...SOLANA_JITO_BOTS]),
 });
 
 /** ONLY bots that APEX_FLEET_PROFILE would silently drop (empty when either is unset or the profile is not a fleet preset). */
