@@ -739,8 +739,10 @@ export const CHILD_SECRET_KEY_RE = new RegExp(
   "i",
 );
 export const CHILD_TELEGRAM_KEY_RE = /TELEGRAM/i;
-// R-062: the supervisor's own alert channel (an ntfy topic is a secret) never reaches a child, whatever its spelling
-export const FLEET_ALERT_ENV_RE = /^APEX_FLEET_(?:ALERT_URL|NTFY_TOKEN|HEARTBEAT_URL)$/i;
+// R-062: the supervisor's own alert channel (an ntfy topic is a secret) never reaches a child, whatever its spelling. W69 env
+// forwarding: the host's private alert webhook / dead-man URL (APEX_ALERT_URL, APEX_HEARTBEAT_URL) now reach the supervisor with the
+// whole filled stage1_7 template (fleet.env / deploy/.env), and no bot reads them, so they stay with the supervisor too.
+export const FLEET_ALERT_ENV_RE = /^APEX_(?:FLEET_)?(?:ALERT_URL|NTFY_TOKEN|HEARTBEAT_URL)$/i;
 // A Telegram bot token anywhere in a value: bare (TG_BOT=<id>:<secret>) or inside https://api.telegram.org/bot<token>/...
 export const TELEGRAM_BOT_TOKEN_VALUE_RE = /(?:^|\/|\b)(?:bot)?\d{6,14}:[A-Za-z0-9_-]{20,80}\b/i;
 

@@ -83,8 +83,9 @@ def test_the_mainnet_key_comes_only_from_an_env_file_outside_the_repo():
     assert s["tick"]["env_file"] == [{"path": "${APEX_TESTNET_ENV_FILE:-/etc/apex/testnet.env}", "required": False}]
     assert s["watch"]["env_file"] == [{"path": "${APEX_TESTNET_ENV_FILE:-/etc/apex/testnet.env}", "required": False}]
     assert s["telegram-killswitch"]["env_file"] == [{"path": "${APEX_TELEGRAM_ENV_FILE:-/etc/apex/telegram.env}", "required": True}]
-    # Wave 58 (S1-D): the fleet's bot secrets, external and optional (its image no longer mounts mev_bot/.env)
-    assert s["fleet-supervisor"]["env_file"] == [{"path": "${APEX_FLEET_ENV_FILE:-/etc/apex/mev-fleet.env}", "required": False}]
+    # Wave 58 (S1-D): the fleet's bot secrets, external and optional (its image no longer mounts mev_bot/.env); W69: after the filled
+    # host template (deploy/.env), so the secrets file wins over the template's blank lines (tests/node/w69_env_forwarding_chain.test.mjs)
+    assert s["fleet-supervisor"]["env_file"] == [{"path": ".env", "required": False}, {"path": "${APEX_FLEET_ENV_FILE:-/etc/apex/mev-fleet.env}", "required": False}]
     assert set(n for n, c in s.items() if "env_file" in c) == {"tick", "watch", "mainnet", "telegram-killswitch", "fleet-supervisor"}
     for name, c in s.items():                                                      # never through `environment:`, which reads deploy/.env and the shell
         assert not any(str(k).startswith("HL_MAINNET") for k in c.get("environment", {})), name

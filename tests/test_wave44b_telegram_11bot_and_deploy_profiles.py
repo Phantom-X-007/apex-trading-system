@@ -554,7 +554,7 @@ def test_new_services_are_disarmed_keyless_and_secret_free():
         if name == "telegram-killswitch":
             assert c["env_file"] == [{"path": "${APEX_TELEGRAM_ENV_FILE:-/etc/apex/telegram.env}", "required": True}]
         elif name == "fleet-supervisor":                                                 # Wave 58 (S1-D): this host's bot secrets, external and optional
-            assert c["env_file"] == [{"path": "${APEX_FLEET_ENV_FILE:-/etc/apex/mev-fleet.env}", "required": False}]
+            assert c["env_file"] == [{"path": ".env", "required": False}, {"path": "${APEX_FLEET_ENV_FILE:-/etc/apex/mev-fleet.env}", "required": False}]   # W69: after the filled template
         else:
             assert "env_file" not in c, name
         env = c.get("environment") or {}

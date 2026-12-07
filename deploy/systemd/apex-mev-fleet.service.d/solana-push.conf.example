@@ -4,7 +4,7 @@
 # a crash or a stale heartbeat (15 s), and hands them an ALLOWLISTED env: no *_ARMED flag (not even "0"), no signing key,
 # only the ten SOL_RELAY_* settings the relay reads (relay) or SOL_JITO_SNAPSHOT_* + SOL_JITO_POOL_SNAPSHOT_FILE (writer), and
 # no value holding key material. Nothing here arms anything.
-# Their settings live in /etc/apex/fleet.env (see deploy/env_templates/stage1_7_eu.env.example); the supervisor refuses to
+# Their settings live in /etc/apex/fleet.env (the filled deploy/env_templates/stage1_7_eu.env.example); the supervisor refuses to
 # start (exit 2) when SOL_JITO_EVENT_BUS_* is unset or differs from SOL_RELAY_EVENT_BUS_* (port 1..65535 or socket, one per
 # side), when the writer has no config / output file or SOL_JITO_PRODUCER=0, or when SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE
 # would make the bot a second writer of the same file.
@@ -13,6 +13,14 @@
 #   sudo install -m 644 deploy/systemd/apex-mev-fleet.service.d/solana-push.conf.example /etc/systemd/system/apex-mev-fleet.service.d/solana-push.conf
 #   sudo systemctl daemon-reload && sudo systemctl restart apex-mev-fleet.service
 # Compose: set APEX_FLEET_PROFILE=eu-solana-push and an empty APEX_FLEET_ONLY for the fleet-supervisor service instead.
+# W69 env forwarding: /etc/apex/fleet.env is the filled EU template, which sets APEX_FLEET_PROFILE=eu-solana-meme and an
+# APEX_FLEET_ONLY list, and systemd lets an EnvironmentFile= value override every Environment= line, this drop-in's included
+# (the old Environment=APEX_FLEET_PROFILE=eu-solana-push here silently lost to the template). So this drop-in passes the profile
+# on the command line, which the supervisor reads before the environment (--profile beats APEX_FLEET_PROFILE), and removes the
+# template's ONLY list, which would otherwise intersect the push profile down to the two bots and drop both sidecars. The
+# ExecStart below is the unit's own ExecStart plus --profile (the empty ExecStart= first clears the unit's line; keep them equal).
+# The alternative, without this drop-in: set APEX_FLEET_PROFILE=eu-solana-push and APEX_FLEET_ONLY= in /etc/apex/fleet.env.
 [Service]
-Environment=APEX_FLEET_PROFILE=eu-solana-push
-Environment=APEX_FLEET_ONLY=
+ExecStart=
+ExecStart=/usr/bin/env node deploy/fleet_supervisor.mjs --run --profile eu-solana-push
+UnsetEnvironment=APEX_FLEET_ONLY
