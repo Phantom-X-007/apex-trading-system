@@ -22,7 +22,7 @@ import {
   MIN_ATTESTING_PROVIDERS, createLiveOracleLagEvidenceSource, decodeBlockHeader, guardExclusiveResult,
   readAttestedLatestHead, readAttestedOracleRounds,
 } from "./oracle_lag_live_inputs.mjs";
-import { MAX_UINT256, functionSelector, isUnknownBlockRpcError, isValidAddress, revertDataOf } from "../keepers_evm/evm_live_signer.mjs";
+import { MAX_UINT256, functionSelector, isProviderRpcError, isUnknownBlockRpcError, isValidAddress, revertDataOf } from "../keepers_evm/evm_live_signer.mjs";
 import { abiDecode } from "../keepers_evm/executor_v3_encoder.mjs";
 
 export const SIM_EVIDENCE_SCHEMA = "apex.oracle_rebase_bot.oracle_lag_sim_evidence.v1";
@@ -35,21 +35,13 @@ const HEX_BYTES_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
 const settled = (fn) => Promise.resolve().then(fn).then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
 const refuse = (refusedReason, detail = null) => ({ refusedReason, ...(detail ? { detail: String(detail).slice(0, 96) } : {}) });
 const maxBig = (xs) => xs.reduce((a, b) => (b > a ? b : a));
-// W69 #815 follow-up (N2): only an answer shaped like the call's own result vetoes: revert data (even a bare "0x"), code 3,
-// or revert / call-failure wording anywhere a node puts it. A provider's own fault (rate limit -32005, internal -32603,
-// a bare -32000 without call wording, a timeout) is no answer from that provider, so it can neither veto nor attest:
-// the >= 2 distinct attesting providers rule still has to be met by the others.
-const CALL_ANSWER_WORDING_RE = /revert|invalid opcode|out of gas|gas required exceeds|insufficient funds|nonce/i;
-function isCallAnswerError(err) {
-  if (revertDataOf(err) !== null) return true;
-  for (const e of [err, err?.data, err?.data?.originalError, err?.error]) {
-    if (typeof e === "string") { if (CALL_ANSWER_WORDING_RE.test(e)) return true; continue; }
-    if (!e || typeof e !== "object") continue;
-    if (Number(e.code) === 3 || CALL_ANSWER_WORDING_RE.test(String(e.message ?? ""))) return true;
-  }
-  return false;
-}
-const isUnansweredError = (err) => Boolean(err?.transport === true || isUnknownBlockRpcError(err) || !isCallAnswerError(err));
+// W69 #815 follow-up (N2): an error is "no answer" from that provider (it can neither veto nor attest; the >= 2 distinct
+// attesting providers rule still has to be met by the others) ONLY when it is positively a provider fault: transport,
+// unknown block, or isProviderRpcError (rate limit -32005, internal -32603 / -32002, timeout / busy / upstream wording;
+// it is false for anything revert-shaped, incl. -32603 wrapping code 3 or revert data). Everything else fails closed and
+// vetoes: revert data, code 3, revert wording, and any unrecognised execution error (e.g. Geth -32000 "invalid jump
+// destination", "stack underflow", which carry no revert data).
+const isUnansweredError = (err) => Boolean(err?.transport === true || isUnknownBlockRpcError(err) || isProviderRpcError(err));
 
 /** Enforce strict XOR on a simulation result: `{ simulation }` OR `{ refusedReason }`, never both and never neither. */
 export const guardSimulationResult = (res) => guardExclusiveResult(res, "simulation", "SIM_RESULT_INVALID");
@@ -124,9 +116,17 @@ export async function simulatePlanAtBlock({ probes = [], built, block, fromHint 
     const from = opRes.ok && WORD_RE.test(opRes.hex) ? `0x${opRes.hex.slice(26)}` : null;
     if (!from || !/^0x0{24}/.test(opRes.hex) || !isValidAddress(from)) return { provider: p.provider, ...refuse("SIM_EXECUTOR_UNREADABLE", "operator() is not a non-zero address") };
     const [probe, exact, gas] = await (early && from === fromHint ? early : sim(from));
-    // only transport / unknown-block errors count as unanswered; every other error (including a data-less revert) vetoes
-    for (const [r, what] of [[probe, "probe"], [exact, "plan"], [gas, "gas"]]) {
-      if (!r.ok && isUnansweredError(r.error)) return out(`${what.toUpperCase()}_UNANSWERED`);
+    // a vetoing error on ANY of the three calls takes precedence over a provider fault on a sibling call (a rate-limited
+    // gas estimate must not hide the same provider's revert on the exact call); only when no call vetoes does a
+    // provider fault make this provider unanswered
+    // (the probe is MEANT to revert InsufficientProfit at minProfit = MAX; any other probe outcome counts as a veto signal)
+    const vetoing = (r) => !r.ok && !isUnansweredError(r.error);
+    const probeData = probe.ok ? null : revertDataOf(probe.error);
+    const probeVetoes = probe.ok || (vetoing(probe) && (!probeData || built.v3.decodeRevert(probeData)?.name !== "InsufficientProfit"));
+    if (!(probeVetoes || vetoing(exact) || vetoing(gas))) {
+      for (const [r, what] of [[probe, "probe"], [exact, "plan"], [gas, "gas"]]) {
+        if (!r.ok && isUnansweredError(r.error)) return out(`${what.toUpperCase()}_UNANSWERED`);
+      }
     }
     let probeRevertHex;
     if (probe.ok) {

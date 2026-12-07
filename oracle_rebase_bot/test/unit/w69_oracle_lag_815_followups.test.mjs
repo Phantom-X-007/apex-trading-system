@@ -74,13 +74,17 @@ const simulate = (probes) => S.simulatePlanAtBlock({ probes, built: builtPlan(),
 const PROVIDER_FAULTS = {
   "rate limit -32005": () => new RS.RpcAnswerError("too many requests", -32005),
   "internal error -32603": () => new RS.RpcAnswerError("internal error", -32603),
-  "bare -32000 server error": () => new RS.RpcAnswerError("server error", -32000),
+  "-32000 request timed out": () => new RS.RpcAnswerError("request timed out", -32000),
 };
+// fail closed: anything not positively a provider fault vetoes (Codex review of #816 at a8e32147)
 const CALL_ANSWERS = {
   "data-less revert, code 3": () => new RS.RpcAnswerError("execution reverted", 3),
   "-32000 with revert wording": () => new RS.RpcAnswerError("execution reverted: StepFailed", -32000),
   "-32603 wrapping revert data": () => new RS.RpcAnswerError("internal error", -32603, E.encodeV3Error("StepFailed(uint256)", [0n])),
   "out of gas": () => new RS.RpcAnswerError("out of gas", -32000),
+  "Geth -32000 invalid jump destination (no revert data)": () => new RS.RpcAnswerError("invalid jump destination", -32000),
+  "Geth -32000 stack underflow": () => new RS.RpcAnswerError("stack underflow (0 <=> 1)", -32000),
+  "unrecognised -32000 server error": () => new RS.RpcAnswerError("server error", -32000),
 };
 
 describe("N2: a provider's own RPC fault is no answer, never a veto", () => {
@@ -107,6 +111,40 @@ describe("N2: a provider's own RPC fault is no answer, never a veto", () => {
       assert.equal(res.simulation, undefined);
     });
   }
+
+  it("a sibling call's provider fault never hides the same provider's revert (code 3 0x on plan + -32005 on gas)", async () => {
+    const mixed = {
+      provider: "c.example",
+      async call(method, params) {
+        const p = probe("c.example");
+        if (method === "eth_estimateGas") throw new RS.RpcAnswerError("too many requests", -32005);
+        if (method === "eth_call" && params[0].data !== SEL_OPERATOR) {
+          const [, , minProfit] = E.abiDecode(BATCH_IN, `0x${params[0].data.slice(10)}`);
+          if (minProfit !== Signer.MAX_UINT256) throw new RS.RpcAnswerError("execution reverted", 3, "0x");
+        }
+        return p.call(method, params);
+      },
+    };
+    const res = await simulate([probe("a.example"), probe("b.example"), mixed]);
+    assert.equal(res.refusedReason, "SIM_REVERTED", RS.safeJson(res));
+    assert.equal(res.simulation, undefined);
+  });
+
+  it("a probe that reverts with anything but InsufficientProfit still vetoes when a sibling call has a provider fault", async () => {
+    const wrongProbe = {
+      provider: "c.example",
+      async call(method, params) {
+        if (method === "eth_estimateGas") throw new RS.RpcAnswerError("too many requests", -32005);
+        if (method === "eth_call" && params[0].data !== SEL_OPERATOR) {
+          const [, , minProfit] = E.abiDecode(BATCH_IN, `0x${params[0].data.slice(10)}`);
+          if (minProfit === Signer.MAX_UINT256) throw revertErr("StepFailed(uint256)", [1n]);
+        }
+        return probe("c.example").call(method, params);
+      },
+    };
+    const res = await simulate([probe("a.example"), probe("b.example"), wrongProbe]);
+    assert.equal(res.refusedReason, "SIM_REVERTED", RS.safeJson(res));
+  });
 
   it("a call-shaped revert from operator() still refuses SIM_EXECUTOR_UNREADABLE", async () => {
     const res = await simulate([probe("a.example"), probe("b.example"), probe("c.example", { fault: CALL_ANSWERS["data-less revert, code 3"], faultOn: "operator" })]);
