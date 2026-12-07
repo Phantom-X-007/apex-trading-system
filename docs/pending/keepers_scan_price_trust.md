@@ -4,6 +4,44 @@ Status: **built (W68, Lane B, ships disarmed)**. Branch `w68/keepers-scan-price-
 (contains #731, #755, #768). Write-up moved from the parked branch `w68/keepers-head-plausibility` and updated to
 describe what was built.
 
+## Review round 2 (Gemini REQUEST_CHANGES on head 5123def7)
+
+Each finding was reproduced as a test in `keepers_evm/test/unit/w68_scan_price_trust_r2.test.mjs` (15 tests, all 15
+fail on 5123def7, all pass now).
+
+- **F1 [P1] the ETH/USD block skipped the freshness gates.** Every historical block is canonical, so a stale price
+  block (block 10,000,000, or a lagging backup 48 s old, at $200/ETH) passed the hash proof, set the breaker divisor,
+  bypassed `ETH_USD_UNVERIFIED` and let a $7.56 revert be charged $0.504 (breaker escape). Now an extra block passes
+  the same gates as a plan's block: its chain's head is read in the same round (even with no plan there), and it is
+  proven only with no unreadable head, no failed scan of its chain, `−1 ≤ signerHead − number ≤ 3`, then canonical
+  (`extraRefused` names the reason; `ETH_USD_UNVERIFIED` carries it). The divisor also moves only AFTER the cycle's
+  reconciliation (`executePlans`), so a revert settled now is charged at the price verified when it was sent.
+- **F2 [P1] non-L1 armed chains.** The scanned ETH/USD that may move the divisor comes only from a chain the session
+  probes: chain 1 when armed, else Base 8453 (its own feed, proven on 8453's signer URLs; `runKeeperCycle` now passes
+  `basePriceUsdWad` / `basePriceAt`). An L1 read in a session without chain 1 is ignored, never "unverified". A plan
+  on a chain the session does not arm is refused alone (`CHAIN_NOT_ARMED`) instead of refusing every plan as
+  `SCAN_SIGNER_HEAD_UNREADABLE`. **Breaker per chain:** `recordRevert` prices each chain's gas in its own token
+  (`keeperNativeUsdResolver`): ETH-gas chains (1, 8453, 42161, 10, 130, 480, testnets) the proven ETH/USD, else
+  `KEEPER_NATIVE_USD_<chainId>`, else `KEEPER_NATIVE_USD` (ETH-gas chains, or the single armed chain); $5,000 only as
+  the last-resort fallback. **New armed preflight** `ARMED_CHAIN_NEEDS_NATIVE_USD`: an armed chain without a scanned
+  ETH/USD feed (ETH-gas chains) or its own price (any other chain) refuses `KEEPER_LIVE_ARMED=1` before any I/O.
+- **F3 [P1] forwarded plans now carry `minBlockNumber = max(minBlockNumber, pricedAtBlock)`.** The signer's active
+  endpoint on a fork at N-1 (null for N, counted missing) is `HEAD_BEHIND_PLAN` and the signer asks its other
+  endpoints in parallel; nothing is simulated on the fork. **Decision:** a null answer stays "missing", not a
+  contradiction, even from a provider whose head is at or past the block: load-balanced and pruned replicas answer
+  null for blocks they have a moment later, so one flaky provider could veto every plan. Safety rests on the 2
+  distinct confirmations plus the minBlockNumber floor.
+- **F4 [P2] the probes prove their chain id.** Each probe is `createLiveReadRpc([url], { chainId, now })` (chain
+  checked on a 30 s TTL, pre-verified in the background at session open), and `readCanonicalBlockHashes` also asks
+  `eth_chainId` in the SAME parallel round as the block reads (a URL rerouted after its last check is no answer, never
+  a contradiction). Each read is `callAt(0, …)`: no single-URL 150 ms retry pause.
+- **F5 [P2] malformed inputs refuse.** (a) A scanner result naming a block without a usable (number, hash) pair is
+  unbound (`SCAN_BLOCK_HASH_UNBOUND`), never re-stamped; under a static price it carries no block. (b) A block object
+  with a missing or malformed number contradicts the block (`SCAN_BLOCK_NOT_CANONICAL`).
+- Latency (same bench, 20-30 ms mock RPCs): gate p50 31.0 ms (base 31.0, round 1 31.0); execute p50 354.0 ms (base
+  353.5, round 1 354.6). Requests per cycle 20 -> 22.1 (one `eth_chainId` per signer provider, same round): 0 added
+  sequential round trips.
+
 ## The gap (pre-existing at #731 head e45980b2, unchanged until this PR)
 
 1. **`openScan` admits a fork that stays within every clock's tolerance.** A head no more than `FUTURE_SKEW_S` (15 s)

@@ -4,7 +4,8 @@
  *   node keepers_evm/test/bench/scan_price_trust_latency_bench.mjs [path/to/keeper_runner.mjs] [gateRuns] [executeRuns]
  * Point it at a base checkout's keeper_runner.mjs for the "before" numbers (a base module without
  * readCanonicalBlockHashes simply skips the proof). Prints one JSON line.
- *   gate:    signerHeadGate on one PegKeeper-shaped plan, 2 signer providers (head batch || block-hash reads)
+ *   gate:    signerHeadGate on one PegKeeper-shaped plan, 2 signer providers (head batch || block-hash reads ||
+ *            eth_chainId per provider: review round 2 F4, same round)
  *   execute: openKeeperLive(...).execute over the in-memory chain (live_harness) behind the same latency, one
  *            PegKeeper plan per cycle, mined between cycles: gate + reconcile + simulate + sign + submit
  */
@@ -42,6 +43,7 @@ const probe = (provider) => ({
   call: async (method, params) => {
     await sleep(jitterMs());
     if (method === "eth_call") return aggregate3WordsReturn([1n, HEAD, 0xabcdefn]);
+    if (method === "eth_chainId") return "0x1";
     if (method === "eth_getBlockByNumber") return { number: params[0], hash: headHashOf(BigInt(params[0])) };
     throw new Error(method);
   },
@@ -55,7 +57,7 @@ for (let i = 0; i < GATE_RUNS; i++) {
   const t = now();
   const g = await KR.signerHeadGate({
     plans: [plan], scanHeads: new Map([[1, HEAD]]), readHead: (cid) => KR.readMaxSignerHead(probes, cid),
-    ...(hasProof ? { readBlockHashes: (_cid, nums) => KR.readCanonicalBlockHashes(probes, nums), extraBlocks: [{ chainId: 1, number: HEAD, hash: headHashOf(HEAD) }] } : {}),
+    ...(hasProof ? { readBlockHashes: (cid, nums) => KR.readCanonicalBlockHashes(probes, nums, { chainId: cid }), extraBlocks: [{ chainId: 1, number: HEAD, hash: headHashOf(HEAD) }] } : {}),
   });
   gateMs.push(now() - t);
   gateForwarded += g.forward.length;

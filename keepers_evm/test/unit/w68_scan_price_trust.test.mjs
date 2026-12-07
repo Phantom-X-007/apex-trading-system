@@ -243,7 +243,7 @@ test("canonical proof: a single provider (two URLs, one registrable domain), mis
   assert.deepEqual(asked, [96n], "only bound plans' blocks are read");
 });
 
-test("the ETH/USD price block is proven in the same round even when only another chain has plans; the head is read only for chains with plans; an idle cycle reads nothing", async () => {
+test("the ETH/USD price block is proven in the same round even when only another chain has plans; the head is read for every chain with a plan or a price block (review round 2 F1: the price block is gated by its own chain's head); an idle cycle reads nothing", async () => {
   const heads = [];
   const hashes = [];
   const readBlockHashes = async (cid, nums) => {
@@ -252,10 +252,10 @@ test("the ETH/USD price block is proven in the same round even when only another
   };
   const g = await signerHeadGate({
     plans: [{ id: "avax", chainId: 43114, pricedAtBlock: 50n, pricedAtBlockHash: H(50n) }], scanHeads: new Map(),
-    readHead: async (cid) => { heads.push(cid); return 50n; }, readBlockHashes, extraBlocks: [{ chainId: 1, number: 100n, hash: H(100n) }],
+    readHead: async (cid) => { heads.push(cid); return cid === 1 ? 100n : 50n; }, readBlockHashes, extraBlocks: [{ chainId: 1, number: 100n, hash: H(100n) }],
   });
   assert.deepEqual([g.forward.length, [...g.canonical].sort()], [1, [`1:100:${H(100n)}`, `43114:50:${H(50n)}`]]);
-  assert.deepEqual([heads, hashes.sort((a, b) => a[0] - b[0])], [[43114], [[1, [100n]], [43114, [50n]]]]);
+  assert.deepEqual([heads.sort((a, b) => a - b), hashes.sort((a, b) => a[0] - b[0])], [[1, 43114], [[1, [100n]], [43114, [50n]]]]);
   hashes.length = 0;
   const idle = await signerHeadGate({ plans: [], readHead: async () => 1n, readBlockHashes, extraBlocks: [{ chainId: 1, number: 100n, hash: H(100n) }] });
   assert.deepEqual([idle.canonical.size, hashes.length], [0, 0]);
