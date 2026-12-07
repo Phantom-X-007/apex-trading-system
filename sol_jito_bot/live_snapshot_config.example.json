@@ -1,0 +1,16 @@
+{
+  "kaminoWsolReserve": { "address": "d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q", "referralFeeBps": 0 },
+  "lsts": [
+    {
+      "lstSymbol": "JitoSOL",
+      "stakePool": { "address": "Jito4APyf642JPZPx3hGc6WWJ8zPKtRbRs4P815Awbb" },
+      "sanctum": { "venue": "sanctum_infinity", "unstakeFeeBp": 0, "mintFeeBp": 0 },
+      "pools": [
+        { "dexVenue": "orca_whirlpool", "address": "Hp53XEtt4S8SvPCXarsLSdGfZBuUr5mMmZmX2DRNXQKp", "arrayRadius": 2 }
+      ]
+    }
+  ],
+  "maxSlotSpread": 2,
+  "maxSlotLag": 10,
+  "commitment": "confirmed"
+}

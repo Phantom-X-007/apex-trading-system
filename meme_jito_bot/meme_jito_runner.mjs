@@ -1307,6 +1307,19 @@ function argumentsFor(args) {
   return options;
 }
 
+/**
+ * W69: MEME_JITO_BUS_PORT / MEME_JITO_BUS_SOCKET are read and reported, never silently ignored. They do NOT switch the
+ * runner to bus mode: PR #769 pulled meme bus push as a default trigger (a relay restart resets the bus seq and the
+ * session would drop every frame: docs/pending/meme_bus_default.md). The supervised host feeds the bot through its
+ * feed.jsonl instead (the relay's SOL_RELAY_MEME_FEED). Returns the notice, or null when neither is set.
+ */
+export function memeBusEnvNotice(env = process.env, busMode = false) {
+  const set = ['MEME_JITO_BUS_PORT', 'MEME_JITO_BUS_SOCKET'].filter((k) => String(env?.[k] ?? '').trim() !== '');
+  if (!set.length || busMode) return null;
+  return set.join(' / ') + ' is set but is not a push trigger yet (docs/pending/meme_bus_default.md): reading feed.jsonl ' +
+    '(written by the relay via SOL_RELAY_MEME_FEED); pass --bus-port / --bus-socket explicitly for bus mode.';
+}
+
 export async function main(args, { env = process.env, log = console.log, signals = process, deps = {} } = {}) {
   const print = (message) => log(scrubSecrets(message));
   // Arm check first, before any I/O: "0"/unset = disarmed shadow runner (unchanged), "1" = armed live, anything else
@@ -1349,6 +1362,8 @@ export async function main(args, { env = process.env, log = console.log, signals
   try {
     const { pollMs, once, sample, stateDir = runEnv.APEX_FLEET_STATE_DIR, busPort, busSocket, flushMs, batch } = argumentsFor(args);
     const busMode = busPort !== undefined || busSocket !== undefined;
+    const busNotice = memeBusEnvNotice(runEnv, busMode);
+    if (busNotice) print(busNotice);
     if (armed) {
       if (sample) {
         print(`${MEME_ARMED_KEY}=1 refuses the offline --sample mode (disarm with ${MEME_ARMED_KEY}=0)`);

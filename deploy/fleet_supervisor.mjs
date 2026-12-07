@@ -525,6 +525,9 @@ export const VPS_PROFILES = Object.freeze({
   ]),
   // ... and the RedStone Atom OEV solver alone (its own solver key; it shares no key or arming flag with the v2.5 mev_bot).
   "tokyo-atom": Object.freeze(["mev_bot_atom"]),
+  // Opt-in (W69): the EU Solana host with its two read-only feed sidecars (SOLANA_FEED_SIDECARS): the LaserStream relay
+  // (push bus for sol_jito_bot, feed.jsonl for meme_jito_bot) and the live pool snapshot writer.
+  "eu-solana-push": Object.freeze(["sol_laserstream_relay", "sol_snapshot_writer", "sol_jito_bot", "meme_jito_bot"]),
 });
 
 /** Parse a non-negative decimal balance string/bigint/integer into exact BigInt base units. Fail-closed -> null. */
@@ -934,6 +937,85 @@ export const V3_EXTENDED_FLEET = Object.freeze([
   extendedFleetSpec({ id: "mev_bot_atom", label: "RedStone Atom OEV solver (sealed-bid liquidation auctions)", entry: "mev_bot/v3/atom_oev_solver.mjs", runArgs: [], liveArmedKey: "APEX_ATOM_OEV_LIVE_ARMED", requiredArmedKeys: ["APEX_ATOM_OEV_LIVE_ARMED", "APEX_MEV_V3_LIVE_ARMED"], stateDir: "mev_bot_atom", statusFile: "atom_status.json", idleExitWhenDisarmed: true }),
 ]);
 
+/**
+ * W69: the opt-in READ-ONLY feed sidecars of the Solana host (docs/solana_feed_sidecars.md). Neither signs, holds a key or
+ * reads an arming flag: their env is an allowlist (buildReadOnlySidecarEnv: no `*_ARMED` variable at all, no secret name
+ * but the relay's own provider x-token, no key-shaped value), `allowLive` on them is a config error, and they take no gas
+ * floor. Their deadman is the status heartbeat each rewrites every second (`heartbeat_ms`); a stale or dead sidecar only
+ * degrades the bots to their safe path (sol_jito: poll fallback; a stale snapshot is refused, never priced).
+ */
+const SIDECAR_BASE_ENV = Object.freeze([/^(?:PATH|PATHEXT|HOME|USER|LOGNAME|LANG|LC_[A-Z]+|TZ|TMPDIR|TEMP|TMP|SYSTEMROOT|WINDIR|COMSPEC|USERPROFILE|NODE_ENV)$/i]);
+function sidecarSpec(o) {
+  return Object.freeze({
+    hostProfile: "solana",
+    gasAsset: "SOL",
+    onceArgs: Object.freeze([]),
+    heartbeatStaleMs: 15_000,
+    ...o,
+    stateDir: o.stateDir ?? o.id,
+    runArgs: Object.freeze([...(o.runArgs ?? [])]),
+    liveArmedKey: null,
+    requiredArmedKeys: Object.freeze([]),
+    readOnlySidecar: true,
+    optIn: true,
+    envAllow: Object.freeze([...SIDECAR_BASE_ENV, ...o.envAllow]),
+    allowedSecretPatterns: Object.freeze([...(o.allowedSecretPatterns ?? [])]),
+    ownEnvPatterns: Object.freeze([...(o.ownEnvPatterns ?? [])]),
+  });
+}
+
+export const SOLANA_FEED_SIDECARS = Object.freeze([
+  sidecarSpec({ id: "sol_laserstream_relay", label: "Solana LaserStream / Yellowstone relay (read-only push bus + meme feed)", entry: "deploy/solana_laserstream_relay.mjs", statusFile: "relay_status.json", envAllow: [/^SOL_RELAY_/], allowedSecretPatterns: [/^SOL_RELAY_X_TOKEN$/], ownEnvPatterns: [/^SOL_RELAY_(?:ENDPOINT|X_TOKEN)$/] }),
+  sidecarSpec({ id: "sol_snapshot_writer", label: "Solana live pool snapshot writer (read-only RPC, atomic file)", entry: "sol_jito_bot/live_pool_snapshot_writer.mjs", statusFile: "writer_status.json", envAllow: [/^SOL_JITO_SNAPSHOT_(?:CONFIG|RPC_URLS)$/, /^SOL_JITO_POOL_SNAPSHOT_FILE$/], ownEnvPatterns: [/^SOL_JITO_SNAPSHOT_RPC_URLS$/] }),
+]);
+const SIDECAR_IDS = new Set(SOLANA_FEED_SIDECARS.map((b) => b.id));
+
+/**
+ * The whole env of a read-only sidecar: allowlisted names only, then (whatever the allowlist says) no arming flag of any
+ * kind, no secret-named variable outside `allowedSecretPatterns`, and no secret-shaped value except a credentialed URL under
+ * `ownEnvPatterns` (a provider endpoint). Plus the supervisor's own markers and the sidecar's state directory.
+ */
+export function buildReadOnlySidecarEnv(parentEnv, spec) {
+  const env = {};
+  const matches = (list, name) => list.some((re) => re.test(name));
+  for (const [k, v] of Object.entries(parentEnv ?? {})) {
+    if (v === undefined || v === null) continue;
+    const up = k.toUpperCase();
+    const val = String(v);
+    if (ARMED_KEY_RE.test(up) || up === FLEET_ARM_ENV || FLEET_ALERT_ENV_RE.test(up) || /ARMED/.test(up)) continue;
+    if (!matches(spec.envAllow, k) || CHILD_TELEGRAM_KEY_RE.test(up) || TELEGRAM_BOT_TOKEN_VALUE_RE.test(val)) continue;
+    if (isSecretEnvName(up) && !matches(spec.allowedSecretPatterns, up)) continue;
+    if (isSecretEnvValue(val) && !(val.includes("://") && matches(spec.ownEnvPatterns, up))) {
+      if (!matches(spec.allowedSecretPatterns, up)) continue;
+      if (PEM_PRIVATE_KEY_VALUE_RE.test(val) || KEYPAIR_ARRAY_VALUE_RE.test(val) || BASE58_KEYPAIR_VALUE_RE.test(val) || MNEMONIC_VALUE_RE.test(val.trim())) continue;
+    }
+    env[k] = val;
+  }
+  env.APEX_FLEET_SUPERVISED = "1";
+  env.APEX_FLEET_BOT_ID = String(spec.id);
+  if (spec.stateDir) env.APEX_FLEET_STATE_DIR = String(spec.stateDir);
+  return env;
+}
+
+/**
+ * W69 (fail closed at start): an eu-solana-push host must be wired consistently. The snapshot writer needs its config and
+ * output file, and it must be the file's only writer (the bot's in-process refresh, SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE,
+ * writes the same file); a relay serving sol_jito_bot must serve the bus address the bot reads. Returns the wiring.
+ */
+export function assertSolanaFeedWiring(cfg, env = process.env) {
+  const on = (id) => cfg.bots.some((b) => b.id === id && b.enabled && b.deployed);
+  const v = (k) => (env?.[k] === undefined || env?.[k] === null ? "" : String(env[k]).trim());
+  const wiring = { relay: on("sol_laserstream_relay"), writer: on("sol_snapshot_writer"), relayBus: v("SOL_RELAY_EVENT_BUS_PORT") || v("SOL_RELAY_EVENT_BUS_SOCKET") || null, botBus: v("SOL_JITO_EVENT_BUS_PORT") || v("SOL_JITO_EVENT_BUS_SOCKET") || null };
+  if (wiring.writer) {
+    if (!v("SOL_JITO_SNAPSHOT_CONFIG") || !v("SOL_JITO_POOL_SNAPSHOT_FILE")) throw new ConfigError("sol_snapshot_writer needs SOL_JITO_SNAPSHOT_CONFIG and SOL_JITO_POOL_SNAPSHOT_FILE");
+    if (v("SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE")) throw new ConfigError("sol_snapshot_writer and SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE would both write the snapshot file: unset the bot's in-process refresh");
+  }
+  if (wiring.relay && on("sol_jito_bot") && wiring.botBus !== wiring.relayBus) {
+    throw new ConfigError("SOL_JITO_EVENT_BUS_PORT / _SOCKET must equal the relay's SOL_RELAY_EVENT_BUS_PORT / _SOCKET");
+  }
+  return wiring;
+}
+
 const ARMED_KEY_RE = /(?:^|_)ARMED$/i;
 const EXTRA_ARMED_KEYS = [FLEET_ARM_ENV, "APEX_JITO_LIVE_ARMED", "APEX_FELIX_LIVE_ARMED", "APEX_DEPLOY_ARMED"];
 const ALL_ARMED_KEYS = Object.freeze([...new Set([...[...FLEET, ...V3_EXTENDED_FLEET].flatMap((b) => b.requiredArmedKeys), ...EXTRA_ARMED_KEYS])]);
@@ -944,7 +1026,7 @@ for (const spec of [...FLEET, ...V3_EXTENDED_FLEET]) {
   // fail closed at load: a production bot without a secret policy would receive every sibling's keys
   if (!spec.allowedSecretPatterns || !spec.ownEnvPatterns) throw new Error(`fleet_supervisor: ${spec.id} has no child secret policy`);
 }
-if (new Set([...FLEET, ...V3_EXTENDED_FLEET].map((b) => b.id)).size !== FLEET.length + V3_EXTENDED_FLEET.length) {
+if (new Set([...FLEET, ...V3_EXTENDED_FLEET, ...SOLANA_FEED_SIDECARS].map((b) => b.id)).size !== FLEET.length + V3_EXTENDED_FLEET.length + SOLANA_FEED_SIDECARS.length) {
   throw new Error("fleet_supervisor: duplicate bot id across FLEET and V3_EXTENDED_FLEET");
 }
 
@@ -1012,6 +1094,7 @@ function requiredArmedKeysOf(spec) {
  * spelling it appears. Every other variable passes the per-bot secret filter (childEnvAdmits, SAFETY CONTRACT 4).
  */
 export function buildChildEnv(parentEnv, spec, { fleetLiveArmed = false } = {}) {
+  if (spec && spec.readOnlySidecar === true) return buildReadOnlySidecarEnv(parentEnv, spec);
   const env = {};
   const seen = new Map();
   const policy = childSecretPolicy(spec);
@@ -1217,6 +1300,7 @@ function resolveBot(spec, override, { root, stateRoot, relocated, only, tunables
   const ov = override ?? {};
   for (const k of Object.keys(ov)) if (!BOT_OVERRIDE_KEYS.includes(k)) throw new ConfigError(`bot ${spec.id}: unsupported override "${scrubSecrets(k)}"`);
   for (const k of ["enabled", "allowLive"]) if (ov[k] !== undefined && typeof ov[k] !== "boolean") throw new ConfigError(`bot ${spec.id}: ${k} must be a boolean`);
+  if (spec.readOnlySidecar === true && ov.allowLive !== undefined) throw new ConfigError(`${spec.id} is a read-only sidecar: allowLive is not a setting it has`);
   let enabled = (ov.enabled ?? spec.enabled ?? true) === true && (only ? only.has(spec.id) : true);
   // A bot whose own code fixes its state folder under <root>/state/paper cannot follow a --state-root elsewhere: its HALT,
   // status and keys would stay in the real paper state while the supervisor watched (and halted) an empty folder. Under any
@@ -1320,6 +1404,8 @@ function resolveBot(spec, override, { root, stateRoot, relocated, only, tunables
     exclusiveWith: Object.freeze([...(Array.isArray(spec.exclusiveWith) ? spec.exclusiveWith : [])].map(String)),
     idleExitWhenDisarmed: spec.idleExitWhenDisarmed === true,
     optIn: spec.optIn === true,
+    readOnlySidecar: spec.readOnlySidecar === true,
+    envAllow: spec.readOnlySidecar === true ? spec.envAllow : null,
     heartbeatStaleMs,
   });
 }
@@ -1616,14 +1702,17 @@ export function resolveConfig(input = {}) {
   }
   const onlyList = input.only ? [...input.only] : null;
   const optInIds = new Set(V3_EXTENDED_FLEET.map((b) => b.id));
-  const optIn = !input.fleet && [...(profile ? VPS_PROFILES[profile] : []), ...(onlyList ?? [])].some((id) => optInIds.has(id));
-  const table = input.fleet ?? (optIn ? [...FLEET, ...V3_EXTENDED_FLEET] : FLEET);
+  const selected = [...(profile ? VPS_PROFILES[profile] : []), ...(onlyList ?? [])];
+  const optIn = !input.fleet && selected.some((id) => optInIds.has(id));
+  const sidecars = !input.fleet && selected.some((id) => SIDECAR_IDS.has(id));
+  const table = input.fleet ?? [...FLEET, ...(optIn ? V3_EXTENDED_FLEET : []), ...(sidecars ? SOLANA_FEED_SIDECARS : [])];
   const ids = new Set(table.map((b) => b.id));
   if (ids.size !== table.length) throw new ConfigError("duplicate bot id in fleet table");
   const overrides = input.bots ?? {};
   for (const id of Object.keys(overrides)) {
     if (ids.has(id)) continue;
     if (optInIds.has(id)) throw new ConfigError(`config names ${id}, an opt-in v3 bot: select it with --profile tokyo-v3 / tokyo-atom or --only`);
+    if (SIDECAR_IDS.has(id)) throw new ConfigError(`config names ${id}, an opt-in Solana feed sidecar: select it with --profile eu-solana-push or --only`);
     throw new ConfigError(`config names an unknown bot: ${scrubSecrets(id)}`);
   }
   const profileOnly = profile ? new Set(VPS_PROFILES[profile].filter((id) => ids.has(id))) : null;
@@ -4218,6 +4307,7 @@ export class FleetSupervisor {
 
   /** Evaluate native gas floor for one bot; emit alerts and fail closed on real breach when armed or halt-on-breach is enabled. */
   checkGasFloor(bot, now) {
+    if (bot.spec.readOnlySidecar === true) return true; // a read-only sidecar holds no wallet: no gas floor to keep
     const prevBreached = bot.gasWatchdog?.breached === true;
     const telemetry = this.readGasTelemetry(bot);
     // `now` was sampled when this tick began; a reading the bot stamped after that and wrote before the read just above is not
@@ -5436,6 +5526,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       if (bot.enabled && bot.deployed) buildChildEnv(env, bot);
     }
     if (args.mode === "run") assertArmedSignersDistinct(cfg, env);
+    if (args.mode !== "dry-run-plan") assertSolanaFeedWiring(cfg, env);
   } catch (e) {
     stderr(`config error: ${scrubSecrets(e && e.message)}\n`);
     return EXIT.USAGE;

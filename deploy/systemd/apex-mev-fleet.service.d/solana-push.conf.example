@@ -1,0 +1,16 @@
+# W69: run the EU Solana host WITH its two read-only feed sidecars (docs/solana_feed_sidecars.md) under this same unit:
+# sol_laserstream_relay (LaserStream / Yellowstone -> loopback push bus for sol_jito_bot + meme_jito_bot's feed.jsonl) and
+# sol_snapshot_writer (live pool snapshot file for sol_jito_bot). The supervisor starts them like the bots, restarts them on
+# a crash or a stale heartbeat (15 s), and hands them an ALLOWLISTED env: no *_ARMED flag (not even "0"), no signing key,
+# only SOL_RELAY_* (relay) or SOL_JITO_SNAPSHOT_* + SOL_JITO_POOL_SNAPSHOT_FILE (writer). Nothing here arms anything.
+# Their settings live in /etc/apex/fleet.env (see deploy/env_templates/stage1_7_eu.env.example); the supervisor refuses to
+# start (exit 2) when SOL_JITO_EVENT_BUS_PORT differs from SOL_RELAY_EVENT_BUS_PORT, or when the writer has no config / output
+# file, or when SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE would make the bot a second writer of the same file.
+# Install on the EU Solana host only, then reload:
+#   sudo install -d -m 755 /etc/systemd/system/apex-mev-fleet.service.d
+#   sudo install -m 644 deploy/systemd/apex-mev-fleet.service.d/solana-push.conf.example /etc/systemd/system/apex-mev-fleet.service.d/solana-push.conf
+#   sudo systemctl daemon-reload && sudo systemctl restart apex-mev-fleet.service
+# Compose: set APEX_FLEET_PROFILE=eu-solana-push and an empty APEX_FLEET_ONLY for the fleet-supervisor service instead.
+[Service]
+Environment=APEX_FLEET_PROFILE=eu-solana-push
+Environment=APEX_FLEET_ONLY=

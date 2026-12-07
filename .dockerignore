@@ -20,6 +20,8 @@ rust/apex-napi/*.node
 !deploy/fleet_supervisor.mjs
 !deploy/multichain_route_cache_engine.mjs
 !deploy/multiregion_vps_orchestrator.mjs
+!deploy/solana_laserstream_relay.mjs
+!deploy/shield_calibration_probe.mjs
 !contracts
 !mev_bot
 !sui_mev_bot

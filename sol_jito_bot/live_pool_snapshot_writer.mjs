@@ -1575,48 +1575,129 @@ export function readLivePoolSnapshotFile(filePath, { fsImpl = fs, maxBytes = 8 *
 
 // -----------------------------------------------------------------------------
 // CLI: node sol_jito_bot/live_pool_snapshot_writer.mjs --config cfg.json --out snapshot.json [--once] [--interval-ms 400]
-// RPC URLs come from SOL_JITO_SNAPSHOT_RPC_URLS (comma separated); they are never printed.
+//        [--status FILE]
+// Config / output default to SOL_JITO_SNAPSHOT_CONFIG / SOL_JITO_POOL_SNAPSHOT_FILE. RPC URLs come from
+// SOL_JITO_SNAPSHOT_RPC_URLS (comma separated); they are never printed. W69: supervisable (deploy/fleet_supervisor.mjs
+// `sol_snapshot_writer`): every loop iteration rewrites a status heartbeat (`--status`, else
+// $APEX_FLEET_STATE_DIR/writer_status.json) with `heartbeat_ms`, the last good slot and the failure streak; SIGINT / SIGTERM
+// end the loop (exit 0). A failed fetch writes NO snapshot: the old file ages past the reader's max age
+// (`POOL_SNAPSHOT_STALE`), so a consumer never prices a stale document as fresh.
 // -----------------------------------------------------------------------------
 
-function parseArgs(argv) {
-  const out = { once: false, intervalMs: 400, config: null, out: null };
+export const WRITER_STATUS_SCHEMA = "apex.sol_jito_bot.live_pool_snapshot_writer.status.v1";
+// Same rule as the supervisor's sidecar env: this read-only process refuses to run with an arming flag that is not "0"
+// or with a signing key in its env (it never needs either; their presence means the env scoping is wrong).
+const ARMED_ENV_RE = /(?:^|_)ARMED$/i;
+const KEY_ENV_RE = /PRIVATE_?KEY|KEY_?PAIR|MNEMONIC|SEED_?PHRASE|SECRET_?KEY|SIGN(?:ER|ING)_?KEY/i;
+
+export function assertWriterEnvReadOnly(env = process.env) {
+  for (const [k, v] of Object.entries(env ?? {})) {
+    if (v === undefined || v === null) continue;
+    const val = String(v).trim();
+    if (ARMED_ENV_RE.test(k) && val !== "" && val !== "0") refuse("ENV_NOT_READ_ONLY", `${k} must be unset or 0 for the read-only writer`);
+    if (KEY_ENV_RE.test(k) && val !== "") refuse("ENV_NOT_READ_ONLY", `${k}: the read-only writer never receives a signing key`);
+  }
+}
+
+export function parseWriterArgs(argv) {
+  const out = { once: false, intervalMs: 400, config: null, out: null, status: null };
+  const value = (i, flag) => {
+    const v = argv[i];
+    if (v === undefined || String(v).startsWith("--")) refuse("CONFIG_INVALID", `${flag} requires a value`);
+    return String(v);
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--once") out.once = true;
-    else if (a === "--config") out.config = argv[++i];
-    else if (a === "--out") out.out = argv[++i];
-    else if (a === "--interval-ms") out.intervalMs = Number.parseInt(argv[++i], 10);
+    else if (a === "--config") out.config = value(++i, a);
+    else if (a === "--out") out.out = value(++i, a);
+    else if (a === "--status") out.status = value(++i, a);
+    else if (a === "--interval-ms") out.intervalMs = Number.parseInt(value(++i, a), 10);
     else refuse("CONFIG_INVALID", `unknown argument ${String(a).slice(0, 40)}`);
   }
   if (!Number.isSafeInteger(out.intervalMs) || out.intervalMs < 100 || out.intervalMs > 60_000) refuse("CONFIG_INVALID", "--interval-ms");
   return out;
 }
 
-async function main(argv = process.argv.slice(2), env = process.env) {
-  const args = parseArgs(argv);
-  const configPath = args.config ?? env.SOL_JITO_SNAPSHOT_CONFIG;
-  const outFile = args.out ?? env.SOL_JITO_POOL_SNAPSHOT_FILE;
-  if (!configPath || !outFile) refuse("CONFIG_INVALID", "--config and --out (or SOL_JITO_SNAPSHOT_CONFIG / SOL_JITO_POOL_SNAPSHOT_FILE) are required");
-  const config = normalizeWriterConfig(JSON.parse(fs.readFileSync(configPath, "utf8")));
-  const rpc = createSnapshotRpcClient({ rpcUrls: env.SOL_JITO_SNAPSHOT_RPC_URLS });
-  for (;;) {
-    const started = Date.now();
-    try {
-      const doc = await fetchLivePoolSnapshot({ config, rpc });
-      const w = writeLivePoolSnapshotAtomic(outFile, doc);
-      process.stdout.write(`${JSON.stringify({ ok: true, slot: String(doc.slot), lsts: doc.lsts.length, rejections: doc.rejections.length, bytes: w.bytes })}\n`);
-    } catch (err) {
-      process.stdout.write(`${JSON.stringify({ ok: false, code: err?.code ?? "ERROR", detail: errText(err, 200) })}\n`);
-      if (args.once) return 1;
-    }
-    if (args.once) return 0;
-    const wait = Math.max(0, args.intervalMs - (Date.now() - started));
-    await new Promise((r) => setTimeout(r, wait));
-  }
+function writeStatusAtomic(file, status) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(tmp, `${JSON.stringify(status)}\n`, { mode: 0o600 });
+  fs.renameSync(tmp, file);
 }
 
+/**
+ * Runs the writer loop. `deps` (tests): `rpc`, `nowFn`, `sleep`, `signals` (an EventEmitter standing in for process),
+ * `stdout`, `maxIterations`. Resolves to the exit code: 0 (stopped / --once ok), 1 (--once failed), 2 (refused config / env).
+ */
+export async function runSnapshotWriter(argv = process.argv.slice(2), env = process.env, deps = {}) {
+  const stdout = deps.stdout ?? process.stdout;
+  const nowFn = deps.nowFn ?? Date.now;
+  const sleep = deps.sleep ?? ((ms, signal) => new Promise((r) => {
+    const t = setTimeout(r, ms);
+    signal?.addEventListener("abort", () => { clearTimeout(t); r(); }, { once: true });
+  }));
+  let args;
+  let config;
+  let rpc;
+  let outFile;
+  let statusFile;
+  try {
+    assertWriterEnvReadOnly(env);
+    args = parseWriterArgs(argv);
+    const configPath = args.config ?? env.SOL_JITO_SNAPSHOT_CONFIG;
+    outFile = args.out ?? env.SOL_JITO_POOL_SNAPSHOT_FILE;
+    if (!configPath || !outFile) refuse("CONFIG_INVALID", "--config and --out (or SOL_JITO_SNAPSHOT_CONFIG / SOL_JITO_POOL_SNAPSHOT_FILE) are required");
+    config = normalizeWriterConfig(JSON.parse(fs.readFileSync(configPath, "utf8")));
+    rpc = deps.rpc ?? createSnapshotRpcClient({ rpcUrls: env.SOL_JITO_SNAPSHOT_RPC_URLS });
+    statusFile = args.status ?? (env.APEX_FLEET_STATE_DIR ? path.join(String(env.APEX_FLEET_STATE_DIR), "writer_status.json") : null);
+  } catch (err) {
+    stdout.write(`${JSON.stringify({ ok: false, code: err?.code ?? "CONFIG_INVALID", detail: errText(err, 200) })}\n`);
+    return 2;
+  }
+  const stop = new AbortController();
+  const signals = deps.signals ?? (args.once ? null : process);
+  const onSignal = () => stop.abort();
+  for (const sig of ["SIGINT", "SIGTERM"]) signals?.once?.(sig, onSignal);
+  const status = { schema: WRITER_STATUS_SCHEMA, heartbeat_ms: null, pid: process.pid, iterations: 0, ok: 0, failures: 0,
+    consecutiveFailures: 0, lastOkMs: null, lastSlot: null, lastCode: null, liveBroadcastCapable: false };
+  let code = 0;
+  try {
+    for (let i = 0; !stop.signal.aborted && (deps.maxIterations === undefined || i < deps.maxIterations); i++) {
+      const started = nowFn();
+      status.iterations += 1;
+      try {
+        const doc = await fetchLivePoolSnapshot({ config, rpc, nowMs: nowFn });
+        const w = writeLivePoolSnapshotAtomic(outFile, doc);
+        Object.assign(status, { ok: status.ok + 1, consecutiveFailures: 0, lastOkMs: nowFn(), lastSlot: String(doc.slot), lastCode: "OK" });
+        stdout.write(`${JSON.stringify({ ok: true, slot: String(doc.slot), lsts: doc.lsts.length, rejections: doc.rejections.length, bytes: w.bytes })}\n`);
+      } catch (err) {
+        const errCode = SNAPSHOT_REASON_CODE_RE.test(String(err?.code ?? "")) ? String(err.code) : "ERROR";
+        Object.assign(status, { failures: status.failures + 1, consecutiveFailures: status.consecutiveFailures + 1, lastCode: errCode });
+        stdout.write(`${JSON.stringify({ ok: false, code: errCode, detail: errText(err, 200) })}\n`);
+        if (args.once) code = 1;
+      }
+      status.heartbeat_ms = nowFn();
+      if (statusFile) {
+        try {
+          writeStatusAtomic(statusFile, status);
+        } catch {
+          /* the supervisor's deadman sees a missing heartbeat; the loop keeps writing snapshots */
+        }
+      }
+      if (args.once) break;
+      await sleep(Math.max(0, args.intervalMs - (nowFn() - started)), stop.signal);
+    }
+  } finally {
+    for (const sig of ["SIGINT", "SIGTERM"]) signals?.removeListener?.(sig, onSignal);
+  }
+  return code;
+}
+
+const SNAPSHOT_REASON_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  main().then(
+  runSnapshotWriter().then(
     (code) => process.exit(code ?? 0),
     (err) => {
       process.stderr.write(`${errText(err, 200)}\n`);

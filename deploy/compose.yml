@@ -396,6 +396,9 @@ services:
       # armed only when both of its flags are "1".
       APEX_FLEET_PROFILE: ${APEX_FLEET_PROFILE:-}
       APEX_FLEET_ONLY: ${APEX_FLEET_ONLY:-}   # which bots this host runs (Tokyo 9, Solana 2; a v3 id opts into the v3 table); empty means the profile's, or all eleven
+      # W69 opt-in eu-solana-push (empty APEX_FLEET_ONLY): the two Solana bots plus the read-only sol_laserstream_relay and
+      # sol_snapshot_writer sidecars (docs/solana_feed_sidecars.md); their SOL_RELAY_* / SOL_JITO_SNAPSHOT_* settings come from
+      # the env_file, and the supervisor gives them no *_ARMED flag and no key.
       # Risk caps and cold addresses from deploy/.env.example / env_templates/stage1_7_*.env.example (non-secret). Compose environment:
       # overrides env_file: even when empty, and the keeper's code defaults are far looser (12.5 HYPE/day gas, $75 rolling revert gas),
       # so each cap defaults to the tight Day-1 template value: a missing value is never looser than deploy/.env.example. The minimum
