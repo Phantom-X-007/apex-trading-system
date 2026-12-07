@@ -135,6 +135,11 @@ export function createMockEvm({
       case "eth_chainId":
         return { result: toQuantity(BigInt(state.chainId)) };
       case "eth_getBlockByNumber":
+        // W68 scan price trust: a numbered block below the head is history (headHashOf), past it does not exist yet
+        if (/^0x[0-9a-fA-F]+$/.test(String(params?.[0])) && BigInt(params[0]) !== state.headNumber) {
+          const n = BigInt(params[0]);
+          return { result: n > state.headNumber ? null : { number: toQuantity(n), hash: headHashOf(n), baseFeePerGas: toQuantity(state.baseFeeWei), timestamp: toQuantity(state.headTimestamp ?? BigInt(Math.floor(now() / 1_000))) } };
+        }
         return { result: { number: toQuantity(state.headNumber), hash: state.headHash ?? headHashOf(state.headNumber), baseFeePerGas: toQuantity(state.baseFeeWei), timestamp: toQuantity(state.headTimestamp ?? BigInt(Math.floor(now() / 1_000))) } };
       case "eth_getCode":
         return { result: state.executor && params[0].toLowerCase() === state.executor ? "0x6080604052" : "0x" };

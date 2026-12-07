@@ -184,6 +184,7 @@ async function avaxSequencerMain({ readUrls, headOf }) {
     const cascade = {
       baseFeeWei: 25n * GWEI,
       pricedAtBlock: 90n,
+      pricedAtBlockHash: hashOf("avax-90"), // W68 scan price trust: the hash of block 90 on the signer hosts' chain
       candidates: {
         compoundV3: [{
           id: "avax-comet-90",

@@ -51,7 +51,7 @@ import {
 import * as S from "../../evm_live_signer.mjs";
 import { readHeartbeat } from "../../../deploy/fleet_supervisor.mjs";
 import { answerBatch, parentOf } from "./attested_multicall_fixture.mjs";
-import { armedEnv, createMockEvm, tempDir, writeKeyFile } from "./live_harness.mjs";
+import { RPC_URL, RPC_URL_B, armedEnv, createMockEvm, headHashOf, tempDir, writeKeyFile } from "./live_harness.mjs";
 
 const w = (n) => padUint256(BigInt(n));
 const wire = (n) => `0x${BigInt(n).toString(16)}`;
@@ -68,6 +68,8 @@ const ABSORB_SEL = "0x82cde6e8";
 const E6 = 1_000_000n;
 const E8 = 100_000_000n;
 const breakerOk = () => ({ check: () => ({ ok: true, halted: false }), recordRevert: () => {}, recordSuccess: () => {} });
+/** W68 scan price trust: the honest chain's hash of a historical block (the same on every honest host). */
+const histHash = (chain, n) => `0x${Buffer.from(`hist-${chain}-${n}`).toString("hex").padEnd(64, "0").slice(0, 64)}`;
 const httpDate = (s) => new Date(s * 1_000).toUTCString();
 
 function reply(body, payload, date = null) {
@@ -83,7 +85,15 @@ function nodeReply(body, node, date = null) {
   const ok = (result) => reply(body, { result }, date);
   switch (body.method) {
     case "eth_chainId": return ok(wire(chain));
-    case "eth_getBlockByNumber": return ok({ number: wire(node.number), hash: node.hash, parentHash, timestamp: wire(node.timestamp), baseFeePerGas: wire(node.baseFeeWei ?? 25n * GWEI) });
+    case "eth_getBlockByNumber": {
+      // W68 scan price trust: a numbered block other than the head is history (histHash), past the head it is null
+      const tag = body.params?.[0];
+      if (/^0x[0-9a-fA-F]+$/.test(String(tag)) && BigInt(tag) !== BigInt(node.number)) {
+        const n = BigInt(tag);
+        return ok(n > BigInt(node.number) ? null : { number: wire(n), hash: histHash(chain, n), parentHash: histHash(chain, n - 1n), timestamp: wire(node.timestamp), baseFeePerGas: wire(node.baseFeeWei ?? 25n * GWEI) });
+      }
+      return ok({ number: wire(node.number), hash: node.hash, parentHash, timestamp: wire(node.timestamp), baseFeePerGas: wire(node.baseFeeWei ?? 25n * GWEI) });
+    }
     case "eth_getBalance": return ok(wire(WAD));
     case "eth_getTransactionCount": return ok("0x0");
     case "eth_getTransactionReceipt": return ok(null);
@@ -169,10 +179,11 @@ async function withArmedKeeper({ env: extraEnv, fetchImpl, nowMs }, fn) {
 }
 
 /** A healthy Compound V3 absorb candidate (the reviewer's POC_2A / POC_1B source) priced at `block` on `chainId`. */
-function cometCascade(block, { chainId = 1, asset = "WETH", price = 3_000n, debt = 28_000n * E6, collateral = 10n * WAD, minNet = 50n * E6 } = {}) {
+function cometCascade(block, { chainId = 1, asset = "WETH", price = 3_000n, debt = 28_000n * E6, collateral = 10n * WAD, minNet = 50n * E6, hash = hashOf(`b-${block}`) } = {}) {
   return {
     baseFeeWei: 25n * GWEI,
     pricedAtBlock: BigInt(block),
+    pricedAtBlockHash: hash, // W68 scan price trust: the hash of that block on the source's chain
     candidates: {
       compoundV3: [{
         id: `comet-${block}`,
@@ -196,8 +207,11 @@ function cometCascade(block, { chainId = 1, asset = "WETH", price = 3_000n, debt
 // =====================================================================================================================
 test("r6 P1-1 signerHeadGate: priced at signer head + 1 forwards; head + 2 and a fork 1,000,000 blocks ahead refuse SCAN_SIGNER_HEAD_AHEAD", async () => {
   assert.equal(SCAN_SIGNER_MAX_HEAD_LEAD_BLOCKS, 1n);
-  const plan = (pricedAtBlock) => ({ id: `p${pricedAtBlock}`, chainId: 1, pricedAtBlock });
-  const gate = (plans, head) => signerHeadGate({ plans, scanHeads: new Map([[1, 101n]]), readHead: async () => head });
+  // W68 scan price trust: the plan's hash, confirmed by two distinct providers (the number window is what is tested here)
+  const H = (n) => `0x${BigInt(n).toString(16).padStart(64, "0")}`;
+  const plan = (pricedAtBlock) => ({ id: `p${pricedAtBlock}`, chainId: 1, pricedAtBlock, pricedAtBlockHash: H(pricedAtBlock) });
+  const readBlockHashes = async (_cid, nums) => new Map(nums.map((n) => [n, ["a", "b"].map((provider) => ({ provider, number: n, hash: H(n) }))]));
+  const gate = (plans, head) => signerHeadGate({ plans, scanHeads: new Map([[1, 101n]]), readHead: async () => head, readBlockHashes });
   assert.equal((await gate([plan(101n)], 100n)).forward.length, 1, "head + 1: the propagation race forwards");
   assert.equal((await gate([plan(100n)], 100n)).forward.length, 1, "at the head forwards");
   const two = await gate([plan(102n)], 100n);
@@ -286,7 +300,7 @@ async function runAvaxSequencerCascade({ signerBlock, pricedAtBlock }) {
       };
       const code = await runKeeperMain(["--once"], env, {
         now: () => T * 1_000,
-        cascade: cometCascade(pricedAtBlock, { chainId: 43114, asset: "WAVAX", price: 30n, debt: 280n * E6, minNet: 5n * E6 }),
+        cascade: cometCascade(pricedAtBlock, { chainId: 43114, asset: "WAVAX", price: 30n, debt: 280n * E6, minNet: 5n * E6, hash: hashOf(`avax-${pricedAtBlock}`) }),
         stdout: { write: (s) => out.push(s) }, stderr: { write: () => {} },
         live: { fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] },
       });
@@ -305,8 +319,11 @@ test("r6 P1-1 repro POC_1B: an honest cascade plan at block 105 while BOTH signe
   assert.deepEqual(rawSent, []);
 });
 
-test("r6 P1-1 control: the same cascade plan priced at signer head + 1 (105 vs 104: the propagation race) still forwards one raw transaction", async () => {
-  const { code, doc, rawSent } = await runAvaxSequencerCascade({ signerBlock: 104, pricedAtBlock: 105 });
+test("r6 P1-1 control, W68 scan price trust: priced at signer head + 1 (105 vs 104: the propagation race) passes the number window but the signer hosts do not have block 105 yet -> SCAN_BLOCK_UNCONFIRMED this cycle (never admitted on trust); once they do (105 vs 105) it forwards one raw transaction", async () => {
+  const race = await runAvaxSequencerCascade({ signerBlock: 104, pricedAtBlock: 105 });
+  assert.equal(race.code, 0);
+  assert.deepEqual([race.doc.liveExecution.headDriftRefusal?.reason, race.doc.liveExecution.broadcast, race.rawSent.length], ["SCAN_BLOCK_UNCONFIRMED", 0, 0], JSON.stringify(race.doc.liveExecution));
+  const { code, doc, rawSent } = await runAvaxSequencerCascade({ signerBlock: 105, pricedAtBlock: 105 });
   assert.equal(code, 0);
   assert.equal(doc.liveExecution.headDriftRefusal, undefined, JSON.stringify(doc.liveExecution));
   assert.equal(doc.liveExecution.broadcast, 1);
@@ -635,7 +652,7 @@ const clipperCand = (currentBlock, daiUnitsPerEth, extra = {}) => ({
     calc: { kind: "LinearDecrease", tau: 3_600n },
     pools: [{ kind: "V2", id: "p", reserveIn: 10_000n * WAD, reserveOut: 30_000_000n * WAD, feeBps: 30n }],
     lenders: [{ id: "BALANCER", capacity: 1_000_000n * WAD }],
-    nowTs: 1_800_000_600n, currentBlock, blockTimeSecs: 12n, gasCostWad: 5n * WAD, minNetProfitWad: 1n * WAD, daiUnitsPerEth, minNetProfitWei: 1_000_000_000_000_000n,
+    nowTs: 1_800_000_600n, currentBlock, currentBlockHash: headHashOf(currentBlock), blockTimeSecs: 12n, gasCostWad: 5n * WAD, minNetProfitWad: 1n * WAD, daiUnitsPerEth, minNetProfitWei: 1_000_000_000_000_000n,
   },
   livePlan: { chainId: 1, kind: "EOA", to: CLIPPER, data: TAKE_DATA, value: 0n },
   ...extra,
@@ -670,6 +687,7 @@ test("r6 P2-1 repro POC_3 (armed, signer head 101): the healthy candidate forwar
         keyFile: writeKeyFile(dir),
         extra: {
           KEEPER_STATE_DIR: path.join(dir, "state"), KEEPER_ENABLE_PEGKEEPER: "0", KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0", KEEPER_SKY_TAKE_CALLEES: CALLEE,
+          KEEPER_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}`, // W68 scan price trust: two providers prove the snapshot block
           KEEPER_ALLOWED_CALLS_JSON: JSON.stringify([{ chainId: 1, to: CLIPPER, selector: TAKE_DATA.slice(0, 10), maxValueWei: "0" }]),
         },
       });

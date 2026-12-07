@@ -1333,7 +1333,15 @@ export async function runKeeperCycle({
         const [ethStatus, baseStatus] = await Promise.all([cycleScanStatus(ethScanP), cycleScanStatus(baseScanP)]);
         if (ethStatus !== undefined) scanHeads.set(Number(ETH_L1_CHAIN_ID), ethStatus);
         if (baseStatus !== undefined) scanHeads.set(Number(BASE_CHAIN_ID), baseStatus);
-        liveExecution = await live.execute({ keepers, ethPriceUsdWad: liveEthPriceUsdWad, scanHeads, ...(cascadePlans.length ? { cascadePlans } : {}) });
+        // W68 scan price trust: the hash of every scan block, and the block the ETH/USD price was read at (the armed
+        // boundary proves it canonical before the price prices a plan or the breaker); STATIC: an operator override
+        const scanBlocks = new Map();
+        for (const [cid, p] of [[ETH_L1_CHAIN_ID, ethScanP], [BASE_CHAIN_ID, baseScanP]]) {
+          const blk = (await settledScan(p))?.block;
+          if (typeof blk?.number === "bigint" && typeof blk.hash === "string") scanBlocks.set(Number(cid), { number: blk.number, hash: blk.hash });
+        }
+        const ethPriceAt = staticPrice ? "STATIC" : ethOracle.ok ? { number: ethOracle.blockNumber, hash: ethOracle.blockHash } : null;
+        liveExecution = await live.execute({ keepers, ethPriceUsdWad: liveEthPriceUsdWad, ethPriceAt, scanBlocks, scanHeads, ...(cascadePlans.length ? { cascadePlans } : {}) });
       } catch (err) {
         liveExecution = { error: errText(err, 200), planned: 0, broadcast: 0, results: [] };
         events.push({ ts: new Date(now()).toISOString(), level: "error", event: "live_execution_error", error: errText(err, 180) });
@@ -2207,6 +2215,7 @@ export function planKeeperCascadeOverdrive({
   revertBudgetRemainingWei,
   baseNonce = 0n,
   pricedAtBlock,
+  pricedAtBlockHash,
   settings = keeperCascadeSettings({}),
 } = {}) {
   if (typeof baseFeeWei !== "bigint" || baseFeeWei < 0n) throw new RangeError("cascade baseFeeWei must be a non-negative BigInt");
@@ -2327,10 +2336,17 @@ export function planKeeperCascadeOverdrive({
     // the runner's scan: a cascade source does not read the cycle's scan); absent -> the armed boundary refuses it.
     // A Sky Clipper snipe's is always its input.currentBlock (checked against every stated one above).
     const priced = isBlockNumber(ownPricedAt) ? ownPricedAt : [candidate.pricedAtBlock, lp.pricedAtBlock, pricedAtBlock].find(isBlockNumber);
-    const { pricedAtBlock: _lpPriced, ...lpRest } = lp;
+    // W68 scan price trust: the hash of that block, from the same place as its number (the armed boundary proves the
+    // pair canonical; a hash from another block than the number is refused there, never repaired here)
+    const pairs = [[candidate.pricedAtBlock, candidate.pricedAtBlockHash], [lp.pricedAtBlock, lp.pricedAtBlockHash], [pricedAtBlock, pricedAtBlockHash]];
+    const pricedHash = isBlockNumber(ownPricedAt)
+      ? [candidate.input?.currentBlockHash, ...pairs.filter(([b]) => b === ownPricedAt).map(([, h]) => h)].find((h) => h !== undefined && h !== null)
+      : pairs.find(([b]) => isBlockNumber(b))?.[1];
+    const { pricedAtBlock: _lpPriced, pricedAtBlockHash: _lpHash, ...lpRest } = lp;
     signerPlans.push({
       ...lpRest,
       ...(priced !== undefined ? { pricedAtBlock: priced } : {}),
+      ...(priced !== undefined && pricedHash !== undefined ? { pricedAtBlockHash: pricedHash } : {}),
       id: `cascade:${e.id}`,
       source: `cascade_${source}`,
       // never overstate: the planner's exact net (after its own gas model) caps any prebuilt figure
@@ -2852,6 +2868,8 @@ export function planKeeperBackrunMultihopOverdrive(src = {}, settings = keeperBa
   // the block of the graph snapshot every candidate is priced at (absent -> its plans are refused at the armed boundary)
   if (src.pricedAtBlock !== undefined && !isBlockNumber(src.pricedAtBlock)) brRefuse("PRICED_AT_BLOCK_INVALID", "pricedAtBlock must be a non-negative BigInt block number");
   const pricedAtBlock = isBlockNumber(src.pricedAtBlock) ? src.pricedAtBlock : undefined;
+  // W68 scan price trust: the snapshot block's hash (absent -> SCAN_BLOCK_HASH_UNBOUND at the armed boundary)
+  const pricedAtBlockHash = pricedAtBlock !== undefined && src.pricedAtBlockHash !== undefined ? src.pricedAtBlockHash : undefined;
   const revertBudgetWei = sharedRevertBudgetOf(src); // a malformed budget refuses; it never reads as unlimited
   const tokens = buildTokenIndex(src.tokens); // one registry keyed by contract address, built from every entry
   const rawPools = Array.isArray(src.pools) ? src.pools : Array.isArray(src.graphState?.pools) ? src.graphState.pools : [];
@@ -2945,6 +2963,7 @@ export function planKeeperBackrunMultihopOverdrive(src = {}, settings = keeperBa
         l1DataFeeWei: l1,
         // read by the armed boundary (signerHeadGate): the snapshot block that priced it and the block it targets
         ...(pricedAtBlock !== undefined ? { pricedAtBlock } : {}),
+        ...(pricedAtBlockHash !== undefined ? { pricedAtBlockHash } : {}),
         ...(ctx.targetBlock !== null ? { targetBlock: ctx.targetBlock } : {}),
       },
     });
@@ -3289,11 +3308,20 @@ export async function readMaxSignerHead(probes, chainId) {
  *   - SCAN_SIGNER_HEAD_DRIFT: signerHead − pricedAtBlock > 3;
  *   - SCAN_SIGNER_TARGET_BLOCK_AHEAD / SCAN_SIGNER_TARGET_BLOCK_STALE: a stated `targetBlock` above signerHead + 1, or
  *     more than 3 blocks below it (bound like the source block).
+ * W68 scan price trust: the number alone never proves the plan's prices came from the signer's chain (a consistent fork
+ * inside every clock tolerance passes the window). Every plan also carries `pricedAtBlockHash`, and the signer's read
+ * URLs must agree that it IS block `pricedAtBlock`, read in the SAME parallel round as the head (0 added round trips):
+ *   - SCAN_BLOCK_HASH_UNBOUND: no 32-byte `pricedAtBlockHash` (its block is never read);
+ *   - SCAN_BLOCK_NOT_CANONICAL: a signer URL answered another hash (or another block) for pricedAtBlock;
+ *   - SCAN_BLOCK_UNCONFIRMED: fewer than 2 DISTINCT providers (rpcProviderKey) answered it (missing, error, one host).
  * `scanHeads`: Map chain id (number) -> BigInt | { failed } | null (absent: the cycle has no scan of that chain).
- * Returns { forward, refused: [{ plan, reason, detail, chainId, pricedAtBlock, signerHead }], first } (first: the first
- * refusal, or null). readHead(chainId) -> Promise<BigInt> (throws when unreadable).
+ * readBlockHashes(chainId, numbers BigInt[]) -> Promise<Map<BigInt, [{ provider, number, hash }]>> (absent: every plan
+ * is UNCONFIRMED). extraBlocks [{ chainId, number, hash }]: other blocks to prove in the same round (the ETH/USD read's).
+ * Returns { forward, refused: [{ plan, reason, detail, chainId, pricedAtBlock, signerHead }], first, canonical } (first:
+ * the first refusal, or null; canonical: Set of `chainId:number:hash` proven this cycle). readHead(chainId) ->
+ * Promise<BigInt> (throws when unreadable).
  */
-export async function signerHeadGate({ plans = [], scanHeads = null, readHead }) {
+export async function signerHeadGate({ plans = [], scanHeads = null, readHead, readBlockHashes = null, extraBlocks = [] }) {
   const list = Array.isArray(plans) ? plans : [];
   const refused = [];
   const refuse = (plan, reason, detail, extra = {}) => refused.push({ plan, reason, detail, chainId: Number.isSafeInteger(plan?.chainId) ? plan.chainId : null, pricedAtBlock: plan?.pricedAtBlock ?? null, ...extra });
@@ -3320,17 +3348,38 @@ export async function signerHeadGate({ plans = [], scanHeads = null, readHead })
     pending.push(p);
   }
   const chains = [...new Set(pending.map((p) => p.chainId))];
+  // (extra blocks are proven only in a cycle with a plan to forward: an idle cycle sends nothing new)
+  const extras = pending.length ? (Array.isArray(extraBlocks) ? extraBlocks : []).filter((b) => Number.isSafeInteger(b?.chainId) && isBlockNumber(b.number) && isBlockHash(b.hash)) : [];
   const heads = new Map();
+  const answersOf = new Map(); // chain id -> Map(number -> [{ provider, number, hash }])
   const unreadable = [];
-  await Promise.all(chains.map(async (cid) => {
-    try {
-      const h = await readHead(cid);
-      if (typeof h !== "bigint" || h < 0n) throw new Error("no head");
-      heads.set(cid, h);
-    } catch (err) {
-      unreadable.push({ cid, detail: `chain ${cid}: ${errText(err, 140)}` });
+  // one parallel round per chain: the head batch and every canonical-block read go out together (0 added round trips)
+  await Promise.all([...new Set([...chains, ...extras.map((b) => b.chainId)])].map(async (cid) => {
+    const numbers = [...new Set([...pending.filter((p) => isBlockHash(p.pricedAtBlockHash)), ...extras].filter((x) => x.chainId === cid).map((x) => x.pricedAtBlock ?? x.number))];
+    const hashesP = typeof readBlockHashes === "function" ? Promise.resolve().then(() => readBlockHashes(cid, numbers)) : Promise.resolve(new Map());
+    hashesP.catch(() => {});
+    if (chains.includes(cid)) {
+      try {
+        const h = await readHead(cid);
+        if (typeof h !== "bigint" || h < 0n) throw new Error("no head");
+        heads.set(cid, h);
+      } catch (err) {
+        unreadable.push({ cid, detail: `chain ${cid}: ${errText(err, 140)}` });
+      }
     }
+    answersOf.set(cid, await hashesP.catch(() => new Map()));
   }));
+  /** null when (number, hash) is proven on 2+ distinct providers and contradicted by none, else [reason, detail]. */
+  const canonicalProblem = (cid, number, hash) => {
+    const got = answersOf.get(cid)?.get(number) ?? [];
+    const want = lcHash(hash);
+    const wrong = got.find((a) => a?.hash != null && (a.number !== number || lcHash(a.hash) !== want));
+    if (wrong) return ["SCAN_BLOCK_NOT_CANONICAL", `chain ${cid}: signer provider ${String(wrong.provider).slice(0, 48)} has block ${number} as ${String(wrong.hash).slice(0, 18)}…, the plan was priced on ${want.slice(0, 18)}…`];
+    const confirmed = new Set(got.filter((a) => a?.number === number && lcHash(a.hash) === want && a.provider).map((a) => a.provider));
+    return confirmed.size >= 2 ? null : ["SCAN_BLOCK_UNCONFIRMED", `chain ${cid}: block ${number} ${want.slice(0, 18)}… confirmed by ${confirmed.size} distinct signer provider(s), 2 required`];
+  };
+  const canonical = new Set();
+  for (const b of extras) if (!canonicalProblem(b.chainId, b.number, b.hash)) canonical.add(`${b.chainId}:${b.number}:${lcHash(b.hash)}`);
   const forward = [];
   if (unreadable.length) {
     const why = unreadable.sort((a, b) => a.cid - b.cid)[0];
@@ -3350,15 +3399,51 @@ export async function signerHeadGate({ plans = [], scanHeads = null, readHead })
         refuse(p, "SCAN_SIGNER_TARGET_BLOCK_AHEAD", `chain ${p.chainId}: targetBlock ${p.targetBlock} is past signer head ${signerHead} + 1`, { signerHead });
       } else if (typeof p.targetBlock === "bigint" && signerHead + 1n - p.targetBlock > max) {
         refuse(p, "SCAN_SIGNER_TARGET_BLOCK_STALE", `chain ${p.chainId}: targetBlock ${p.targetBlock} is ${signerHead + 1n - p.targetBlock} blocks before signer head ${signerHead} + 1`, { signerHead });
+      } else if (!isBlockHash(p.pricedAtBlockHash)) {
+        refuse(p, "SCAN_BLOCK_HASH_UNBOUND", `chain ${p.chainId}: plan carries no pricedAtBlockHash for block ${p.pricedAtBlock}`, { signerHead });
       } else {
-        forward.push(p);
+        const bad = canonicalProblem(p.chainId, p.pricedAtBlock, p.pricedAtBlockHash);
+        if (bad) {
+          refuse(p, bad[0], bad[1], { signerHead });
+        } else {
+          canonical.add(`${p.chainId}:${p.pricedAtBlock}:${lcHash(p.pricedAtBlockHash)}`);
+          forward.push(p);
+        }
       }
     }
   }
   // the first refusal in plan order (the status file's headDriftRefusal)
   const order = new Map(list.map((p, i) => [p, i]));
   refused.sort((a, b) => (order.get(a.plan) ?? 0) - (order.get(b.plan) ?? 0));
-  return { forward, refused, first: refused[0] ?? null };
+  return { forward, refused, first: refused[0] ?? null, canonical };
+}
+
+const isBlockHash = (h) => typeof h === "string" && /^0x[0-9a-fA-F]{64}$/.test(h);
+const lcHash = (h) => String(h ?? "").toLowerCase();
+
+/**
+ * The signer side of the canonical-block proof: `eth_getBlockByNumber(n, false)` for every n on every probe (one read
+ * client per signer URL, tagged with its `provider` = rpcProviderKey), all in parallel. Returns Map(n -> [{ provider,
+ * number, hash }]): hash null for a missing block or a failed read (counts as no answer, never as a confirmation).
+ */
+export async function readCanonicalBlockHashes(probes, numbers) {
+  const out = new Map(numbers.map((n) => [n, []]));
+  const list = Array.isArray(probes) ? probes.filter((p) => p && typeof p.call === "function") : [];
+  await Promise.all(list.flatMap((p) => numbers.map(async (n) => {
+    let number = null;
+    let hash = null;
+    try {
+      const b = await p.call("eth_getBlockByNumber", [`0x${n.toString(16)}`, false]);
+      if (b && typeof b === "object") {
+        number = BigInt(b.number);
+        hash = isBlockHash(b.hash) ? lcHash(b.hash) : `malformed:${String(b.hash).slice(0, 18)}`;
+      }
+    } catch {
+      hash = null;
+    }
+    out.get(n).push({ provider: p.provider ?? null, number, hash });
+  })));
+  return out;
 }
 
 /**
@@ -3463,37 +3548,53 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
     const overdrivePlanRefusal = (p) => backrunSignerForwardRefusal(p, armedConfig?.chains instanceof Map ? armedConfig.chains.get(p?.chainId)?.maxTxCostWei : undefined);
     // One read client per configured read URL of each armed chain (the signer's own failover client asks one URL at a
     // time): the signer head is read from ALL of them each cycle that forwards a plan (readMaxSignerHead).
+    // Each probe is tagged with its provider (rpcProviderKey): the canonical-block proof counts DISTINCT providers.
     const headProbes = new Map();
     for (const c of armedConfig?.chains instanceof Map ? armedConfig.chains.values() : []) {
       headProbes.set(c.chainId, deps.live?.readRpcFactory
-        ? [deps.live.readRpcFactory(c)]
-        : c.readRpcUrls.map((u) => createLiveReadRpc([u], { ...(deps.live?.fetchImpl ? { fetchImpl: deps.live.fetchImpl } : {}) })));
+        ? [Object.assign(deps.live.readRpcFactory(c), { provider: "readRpcFactory" })]
+        : c.readRpcUrls.map((u) => Object.assign(createLiveReadRpc([u], { ...(deps.live?.fetchImpl ? { fetchImpl: deps.live.fetchImpl } : {}) }), { provider: rpcProviderKey(u) })));
     }
     const readHead = (cid) => {
       if (!headProbes.has(cid)) throw new LiveSignerError("CHAIN_NOT_ARMED", `chain ${cid} is not armed`);
       return readMaxSignerHead(headProbes.get(cid), cid);
     };
-    /** The block a keeper scanner's plan was priced at: its scan result's own block, else the cycle scan of its chain. */
-    const keeperPricedAt = (p, keepers, scanHeads) => {
-      if (typeof p.pricedAtBlock === "bigint") return p.pricedAtBlock;
-      const res = p.source === "curve_pegkeeper_v2" ? keepers?.curve_pegkeeper_v2 : String(p.source).startsWith("sky_") && p.source !== "sky_clipper_take" ? keepers?.sky_bark_redo : null;
+    const readBlockHashes = (cid, numbers) => readCanonicalBlockHashes(headProbes.get(cid) ?? [], numbers);
+    /** A block reference { number, hash } from a scan result / oracle summary (null when either is unusable). */
+    const blockRef = (number, hash) => {
       try {
-        if (res && res.blockNumber !== undefined && res.blockNumber !== null) {
-          const b = BigInt(String(res.blockNumber));
-          if (b >= 0n) return b;
-        }
+        const n = BigInt(String(number));
+        return n >= 0n && isBlockHash(hash) ? { number: n, hash: lcHash(hash) } : null;
       } catch {
-        // an unparseable block is no block: fall through
+        return null;
       }
-      const scan = scanHeads instanceof Map ? scanHeads.get(p.chainId) : undefined;
-      return typeof scan === "bigint" ? scan : undefined;
+    };
+    /**
+     * The block a keeper plan was priced at, number AND hash. Every keeper plan is converted to wei at the cycle's
+     * ETH/USD read, so it binds to THAT read's block (`priceAt`); a scanner result (PegKeeper / Sky) on another block
+     * leaves it unbound (refused). Under an operator static price (no read) it binds to its scanner's block, else the
+     * cycle scan of its chain.
+     */
+    const keeperPricedAt = (p, keepers, priceAt, scanBlocks) => {
+      const res = p.source === "curve_pegkeeper_v2" ? keepers?.curve_pegkeeper_v2 : String(p.source).startsWith("sky_") && p.source !== "sky_clipper_take" ? keepers?.sky_bark_redo : null;
+      const own = res && res.blockNumber !== undefined && res.blockNumber !== null ? blockRef(res.blockNumber, res.blockHash) : null;
+      const scan = scanBlocks instanceof Map ? scanBlocks.get(p.chainId) ?? null : null;
+      if (priceAt === "STATIC") return own ?? scan;
+      if (!priceAt || p.chainId !== Number(ETH_L1_CHAIN_ID)) return null;
+      if (own && (own.number !== priceAt.number || own.hash !== priceAt.hash)) return { number: priceAt.number, hash: null };
+      return priceAt;
     };
     return {
       signerAddress: session.signerAddress,
       chains: session.chains,
       session,
-      async execute({ keepers, ethPriceUsdWad, cascadePlans = [], scanHeads = null }) {
-        if (typeof ethPriceUsdWad === "bigint" && ethPriceUsdWad > 0n) state.ethUsdWad = ethPriceUsdWad;
+      async execute({ keepers, ethPriceUsdWad, ethPriceAt = null, scanBlocks = null, cascadePlans = [], scanHeads = null }) {
+        // W68 scan price trust: the breaker's USD divisor (state.ethUsdWad) only moves once the price's block is proven
+        // canonical below (or the price is the operator's static override, not a read); until then it keeps the last
+        // verified value.
+        const pricedOk = typeof ethPriceUsdWad === "bigint" && ethPriceUsdWad > 0n;
+        const priceAt = ethPriceAt === "STATIC" ? "STATIC" : blockRef(ethPriceAt?.number, ethPriceAt?.hash);
+        if (pricedOk && priceAt === "STATIC") state.ethUsdWad = ethPriceUsdWad;
         const built = buildKeeperLivePlans({ keepers, ethPriceUsdWad, beneficiary, takes });
         const pegKeepers = built.plans.filter((p) => p.source === "curve_pegkeeper_v2").map((p) => p.to);
         if (pegKeepers.length) {
@@ -3513,16 +3614,27 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
           if (!why) overdrive.push(p);
           else refused.push({ id: String(p?.id ?? "?").slice(0, 120), chainId: p?.chainId ?? null, kind: p?.kind ?? null, source: p?.source ?? null, outcome: "SKIPPED", reason: why });
         }
-        // Every keeper plan is priced at its scan's block; overdrive plans carry the block their planner priced at.
+        // Every keeper plan is priced at the ETH/USD read's block (number + hash); overdrive plans carry the block (and
+        // its hash) their planner priced at.
         const keeperPlans = poked.plans.map((p) => {
-          const at = keeperPricedAt(p, keepers, scanHeads);
-          return at === undefined ? p : { ...p, pricedAtBlock: at };
+          const at = keeperPricedAt(p, keepers, priceAt, scanBlocks);
+          return at ? { ...p, pricedAtBlock: at.number, pricedAtBlockHash: at.hash ?? undefined } : p;
         });
-        // The signer simulates and signs at its own head: ONE rule for every plan kind (signerHeadGate). The session
-        // still reconciles its chains when nothing is forwarded (executePlans([])).
+        // The signer simulates and signs at its own head: ONE rule for every plan kind (signerHeadGate), which also
+        // proves each plan's block (and the ETH/USD read's) canonical on 2+ signer providers in the same round. The
+        // session still reconciles its chains when nothing is forwarded (executePlans([])).
+        const priceBlock = priceAt && priceAt !== "STATIC" ? { chainId: Number(ETH_L1_CHAIN_ID), ...priceAt } : null;
         const gate = keeperPlans.length || overdrive.length
-          ? await signerHeadGate({ plans: [...keeperPlans, ...overdrive], scanHeads, readHead })
-          : { forward: [], refused: [], first: null };
+          ? await signerHeadGate({ plans: [...keeperPlans, ...overdrive], scanHeads, readHead, readBlockHashes, extraBlocks: priceBlock ? [priceBlock] : [] })
+          : { forward: [], refused: [], first: null, canonical: new Set() };
+        const proven = pricedOk && priceBlock !== null && gate.canonical.has(`${priceBlock.chainId}:${priceBlock.number}:${priceBlock.hash}`);
+        if (proven) state.ethUsdWad = ethPriceUsdWad;
+        // fail closed: a scan price was offered but not proven, and no earlier one was -> no plan opens risk this cycle
+        // (with no scan price at all the breaker keeps the operator's configured native price, never a read)
+        if (pricedOk && priceAt !== "STATIC" && !proven && state.ethUsdWad === null && gate.forward.length) {
+          for (const p of gate.forward.splice(0)) gate.refused.push({ plan: p, reason: "ETH_USD_UNVERIFIED", detail: "no ETH/USD price from a canonical block yet", chainId: p.chainId, pricedAtBlock: p.pricedAtBlock ?? null });
+          gate.first = gate.first ?? gate.refused[0];
+        }
         for (const r of gate.refused) {
           const p = r.plan;
           refused.push({ id: String(p?.id ?? "?").slice(0, 120), chainId: p?.chainId ?? null, kind: p?.kind ?? null, source: p?.source ?? null, outcome: "SKIPPED", reason: r.reason, detail: r.detail });
