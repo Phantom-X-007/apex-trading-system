@@ -38,11 +38,13 @@
  * idle socket (no message for `idleTimeoutMs`) -> forced reconnect; malformed / partial / truncated -> tx refused;
  * replay (same signature) -> DUPLICATE; second CreateEvent for a tracked mint -> DUPLICATE_LAUNCH; stale -> STALE_AGE /
  * STALE_SLOT; failed tx -> FAILED_TX; non-SOL quote -> NON_SOL_QUOTE; Drift anywhere -> BLOCKED_PROTOCOL_DRIFT.
+ * A dropped logs notification has no sequence number to show it, so each market keeps the curve reserves every delivered
+ * create / trade left (bounded); the enricher refuses evidence whose on-chain reserves are not one of them (STREAM_TRADE_GAP).
  * Processed commitment (the default, for M1's launch-slot window) can show a create from a fork that is later dropped;
  * such a mint cannot be quoted, so the executor's own Jupiter quote refuses it. Use `confirmed` to trade latency for that.
  */
 import { ReadOnlyRpc, assertDisarmed, normalizeEventFrame, redactUrl, scrubSecrets } from './meme_rpc_jito.mjs';
-import { PumpEvidenceEnricher } from './pump_evidence_enricher.mjs';
+import { EvidenceRefusal, PumpEvidenceEnricher, curveStateKey } from './pump_evidence_enricher.mjs';
 import { DRIFT_PROGRAM_ID, isBlockedProtocol } from '../sol_jito_bot/sol_rpc_safety.mjs';
 import {
   DEFAULT_PUBKEY, PUMP_IDL_TAG, PUMP_PROGRAM_ID, PumpDecodeError, WSOL_MINT, extractPumpEventsFromInnerInstructions,
@@ -251,7 +253,11 @@ export class PumpCandidateSource {
         const liquidity = this.#liquidity(`${ref}:liq`, at, seen, fields.virtual_sol_reserves, fields.virtual_token_reserves,
           0n, fields.token_total_supply);
         created.set(mint, { launch, supply: fields.token_total_supply });
-        changes.push({ mint, create: launch, liquidity, trigger: 'create' });
+        const curveState = curveStateKey({
+          virtualSolReserves: fields.virtual_sol_reserves, virtualTokenReserves: fields.virtual_token_reserves,
+          realSolReserves: 0n, realTokenReserves: fields.real_token_reserves,
+        });
+        changes.push({ mint, create: launch, liquidity, curveState, trigger: 'create' });
         continue;
       }
       const market = this.markets.get(mint) ?? created.get(mint);
@@ -271,7 +277,11 @@ export class PumpCandidateSource {
           : { kind: 'sell', ref, at, seen, seller: fields.user, quantity: fields.token_amount.toString(), lamports: fields.sol_amount.toString() };
         const liquidity = this.#liquidity(`${ref}:liq`, at, seen, fields.virtual_sol_reserves, fields.virtual_token_reserves,
           fields.real_sol_reserves, market.supply);
-        changes.push({ mint, trade, liquidity, trigger: fields.is_buy ? 'buy' : 'sell' });
+        const curveState = curveStateKey({
+          virtualSolReserves: fields.virtual_sol_reserves, virtualTokenReserves: fields.virtual_token_reserves,
+          realSolReserves: fields.real_sol_reserves, realTokenReserves: fields.real_token_reserves,
+        });
+        changes.push({ mint, trade, liquidity, curveState, trigger: fields.is_buy ? 'buy' : 'sell' });
       } else if (name === 'PostCompleteBuyEvent') {
         if (fields.base_out === 0n) {
           changes.push({ mint, zeroTrade: true });
@@ -327,7 +337,10 @@ export class PumpCandidateSource {
       }
       let market = this.markets.get(change.mint);
       if (change.create) {
-        market = { launch: change.create, supply: BigInt(change.create.supply), trades: [], liquidity: null, migration: null, completeRef: null };
+        market = {
+          launch: change.create, supply: BigInt(change.create.supply), trades: [], liquidity: null, migration: null, completeRef: null,
+          curveStates: new Set(),
+        };
       } else if (!market) {
         this.stats.untrackedEvents++; // evicted by a create earlier in this same tx (only with a tiny maxMarkets)
         continue;
@@ -337,6 +350,10 @@ export class PumpCandidateSource {
         if (market.trades.length > this.maxEventsPerMarket) market.trades.shift();
       }
       if (change.liquidity) market.liquidity = change.liquidity;
+      if (change.curveState) {
+        market.curveStates.add(change.curveState);
+        if (market.curveStates.size > Math.max(16, this.maxEventsPerMarket)) market.curveStates.delete(market.curveStates.values().next().value);
+      }
       if (change.complete) market.completeRef = change.complete.ref;
       if (change.migration) market.migration = change.migration;
       this.#touch(change.mint, market);
@@ -391,6 +408,11 @@ export class PumpCandidateSource {
         curveComplete: market.completeRef !== null || market.migration !== null,
       },
     };
+  }
+
+  /** The curve reserve states (curveStateKey) the delivered events of a tracked mint left, or null. */
+  curveStatesOf(mint) {
+    return this.markets.get(mint)?.curveStates ?? null;
   }
 
   /** Per-event decode time over the last 4096 decoded events, in microseconds. */
@@ -630,21 +652,23 @@ export function createPumpLogsWsClient({
  * A `streamFactory` for the relay's `createYellowstoneStreamTransport({ streamFactory })`. The relay calls it with
  * `{ endpoint, xToken, provider, onData, onError }`; frames go out as `onData({ memeFrame })` and chain slots as
  * `onData({ slot })`, so the relay validates, journals and fans out every frame with no relay change.
- * Evidence: `rpc` (a read-only transport with `call`) defaults to a `ReadOnlyRpc` over MEME_JITO_RPC_URLS; when set,
- * every frame goes through `PumpEvidenceEnricher` first (same commitment as the logs stream). `rpc: null` or no URLs ->
- * frames go out unenriched and the shield refuses them as before.
+ * Evidence: `rpc` (a read-only transport with `providerCount` / `callProvider`) defaults to a `ReadOnlyRpc` over
+ * MEME_JITO_RPC_URLS; when set, every frame goes through `PumpEvidenceEnricher` first (same commitment as the logs
+ * stream), and start refuses EVIDENCE_NEEDS_TWO_RPC_HOSTS unless it spans >= 2 distinct providers (registrable domains).
+ * `rpc: null` or no URLs -> frames go out unenriched and the shield refuses them as before.
  */
 export function createPumpRelayStreamFactory({ sourceOptions = {}, clientOptions = {}, rpc, enricherOptions = {}, env = process.env } = {}) {
   assertDisarmed(env);
   const urls = env.MEME_JITO_RPC_URLS?.split(',').map((value) => value.trim()).filter(Boolean) ?? [];
   const transport = rpc !== undefined ? rpc : urls.length ? new ReadOnlyRpc(urls, { env }) : null;
+  if (transport && !(transport.providerCount >= 2)) throw new EvidenceRefusal('EVIDENCE_NEEDS_TWO_RPC_HOSTS');
   return async ({ endpoint, xToken = null, provider = 'relay', onData, onError } = {}) => {
     if (typeof onData !== 'function') throw new TypeError('streamFactory needs onData');
     const emit = (frame) => onData({ memeFrame: frame });
     let source = null;
     const enricher = transport ? new PumpEvidenceEnricher({
       commitment: clientOptions.commitment ?? (env.MEME_JITO_PUMP_COMMITMENT || 'processed'), ...enricherOptions,
-      rpc: transport, env, onFrame: emit, headSlotFn: () => source?.headSlot ?? 0,
+      rpc: transport, env, onFrame: emit, headSlotFn: () => source?.headSlot ?? 0, streamCurveStates: (mint) => source?.curveStatesOf(mint) ?? null,
     }) : null;
     source = new PumpCandidateSource({
       ...sourceOptions, env, provider: PROVIDERS.has(provider) ? provider : 'relay',

@@ -15,6 +15,7 @@ import { PumpCandidateSource } from '../../pump_candidate_source.mjs';
 import { PUMP_PROGRAM_ID, base58Decode, base58Encode } from '../../pump_event_decoder.mjs';
 import { BONDING_CURVE_DISCRIMINATOR, PumpEvidenceEnricher, TOKEN_2022_PROGRAM_ID, pumpAddresses } from '../../pump_evidence_enricher.mjs';
 import { associatedTokenAddress, findProgramAddress, isOnCurve, legendre, legendreLadder } from '../../solana_pda.mjs';
+import { mirroredProviders } from './w69_two_provider_mirror.mjs';
 
 const ENV0 = { MEME_JITO_LIVE_ARMED: '0' };
 const EVT = JSON.parse(readFileSync(new URL('../fixtures/w69_pump_mainnet_events.json', import.meta.url), 'utf8'));
@@ -67,8 +68,7 @@ const CURVE_ATA = associatedTokenAddress(CURVE, MINT, TOKEN_2022_PROGRAM_ID);
 function chain({ accounts, accounts2 = accounts, largest, slots = {}, calls = [] }) {
   const s = { mint: C.slot + 1, largest: C.slot + 1, holders: C.slot + 2, ...slots };
   let multi = 0;
-  return {
-    calls,
+  return Object.assign(mirroredProviders({
     async call(method, params) {
       calls.push([method, params]);
       await new Promise((r) => setImmediate(r));
@@ -76,7 +76,7 @@ function chain({ accounts, accounts2 = accounts, largest, slots = {}, calls = []
       const state = multi++ === 0 ? accounts : accounts2;
       return { context: { slot: multi === 1 ? s.mint : s.holders }, value: params[0].map((a) => state.get(a) ?? null) };
     },
-  };
+  }), { calls });
 }
 /** Token accounts `[address, owner, amount]` -> account map entries + the largest list (sorted as the RPC sorts). */
 function holdersOf(rows) {

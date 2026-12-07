@@ -33,10 +33,10 @@ Use `--state-dir PATH` to choose a dedicated state directory. The default is `st
 
 ## Deploying outside the monorepo
 
-The folder has no npm dependencies, but it is not self-contained: the runner imports seventeen files from two sibling folders. Copy `meme_jito_bot/` together with these, at the same relative paths (the unit suite checks this list against the import graph):
+The folder has no npm dependencies, but it is not self-contained: the runner imports eighteen files from two sibling folders. Copy `meme_jito_bot/` together with these, at the same relative paths (the unit suite checks this list against the import graph):
 
 - `sol_jito_bot/`: `sol_live_tx_signer.mjs`, `jito_bundle_broadcaster.mjs`, `sol_live_executor.mjs`, `blockhash_leader_cache.mjs`, `sol_rpc_safety.mjs`, `jito_bundle_order_guard.mjs`, `jito_tip_engine.mjs`, `quote_parity_and_canary.mjs`, `alt_shredstream_adapter.mjs`, `lending_liq_scanner.mjs`, `lst_clmm_scanner.mjs`, `live_pool_snapshot_writer.mjs`, `live_opportunity_producer.mjs`, `native_speed_kernels.mjs`
-- `keepers_evm/`: `soak_metrics.mjs`, `bundle_order_guard.mjs`, `evm_live_signer.mjs`, `realized_profit.mjs`
+- `keepers_evm/`: `soak_metrics.mjs`, `bundle_order_guard.mjs`, `evm_live_signer.mjs`, `realized_profit.mjs`, `evm_rpc.mjs` (provider keys only)
 
 `rust/apex-napi/` is optional (the exact JS twin decides without it). Dry run before any key exists: `node meme_jito_bot/meme_jito_runner.mjs --sample` replays the fixed frames offline, and `MEME_JITO_LIVE_ARMED=0` with a real feed runs the full decision path in shadow. The armed preflight has no separate dry-run flag: with `MEME_JITO_LIVE_ARMED=1` it runs first and exits 2 with every refusal named before anything is decided or signed.
 
@@ -75,6 +75,10 @@ The source invents no evidence:
 Its frames are therefore decided and skipped by the shield until an enricher adds real evidence. All existing gates still apply.
 
 `pump_evidence_enricher.mjs` adds that evidence from real account reads. It is keyless and read-only. When `MEME_JITO_RPC_URLS` is set, `createPumpRelayStreamFactory()` sends every frame through it before the relay, using the same commitment as the logs stream (`MEME_JITO_PUMP_COMMITMENT`). Per frame it makes two dependent round trips: `getMultipleAccounts` for the mint, the bonding curve and the curve's associated token account, run in parallel with `getTokenLargestAccounts`, then `getMultipleAccounts` for the owners of those token accounts (`minContextSlot` = the later of the trigger slot and the list slot).
+
+Quorum: `MEME_JITO_RPC_URLS` must span at least two providers (registrable domains); otherwise the stream factory refuses to start with `EVIDENCE_NEEDS_TWO_RPC_HOSTS`. Every provider is read in parallel at the same `minContextSlot` (one provider's own URLs are failover for each other). Each answer is checked alone. All answers must then carry the same state: the decoded account bytes and exact listed amounts, ignoring JSON encoding and the order of equal-amount rows. Every configured provider must answer. A provider that is down, returns an RPC error or is below `minContextSlot` never counts as agreement, and the reason is `EVIDENCE_QUORUM_UNMET`. Differing states get one re-read of the lagging providers at the leader's slot (honest providers one slot apart), and then `EVIDENCE_PROVIDER_MISMATCH`. A provider that is down is asked again on the next frame.
+
+Stream gaps: logsSubscribe has no sequence number, so the source keeps the curve reserves each delivered create or trade left. If the curve reserves the providers agree on are not one of those states, the stream missed a trade and the reason is `STREAM_TRADE_GAP`. The check runs when the reads complete, so a trade the stream delivered in the meantime counts. An omitted buy and sell that net to an exact earlier state cannot be seen.
 
 The 206-byte BondingCurve has no mint field, so the curve is bound to its mint by address: it must be the canonical PDA `["bonding-curve", mint]` under the pump program (`solana_pda.mjs`, pure sha256 + Ed25519 decompression; about 0.3 ms the first time a mint is seen, then cached), and its token account for the mint must hold at least `realTokenReserves`.
 

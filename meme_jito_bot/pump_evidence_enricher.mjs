@@ -22,6 +22,14 @@
  * ["bonding-curve", mint] and its associated token account (read in the same request) must hold >= realTokenReserves of
  * the mint; holder re-reads must equal the listed amounts, a short list must sum to supply, a full list must not show one
  * owner twice; every read is bounded to maxSlotLag of the others and of the head; no evidence is ever stamped before launch.
+ * Quorum (W69 attack matrix): every distinct provider (registrable domain) of the transport is read in parallel at the
+ * same minContextSlot; each answer is checked alone, then all must carry the same state fingerprint (decoded account
+ * bytes + exact listed amounts; JSON encoding and equal-amount row order ignored). A provider that answers nothing (down,
+ * RPC error, below minContextSlot) is never agreement -> EVIDENCE_QUORUM_UNMET, and is asked again on the next frame;
+ * differing states -> one re-read of the
+ * lagging providers at the leader's slot, then EVIDENCE_PROVIDER_MISMATCH; any provider whose answer refuses -> that code.
+ * Stream continuity: with `streamCurveStates`, the agreed curve reserves must equal a post-trade state the logs stream
+ * delivered for that mint (a dropped trade leaves the chain's reserves outside that set) -> else STREAM_TRADE_GAP.
  */
 import { createHash } from 'node:crypto';
 import { assertDisarmed, jsonExact } from './meme_rpc_jito.mjs';
@@ -42,6 +50,8 @@ export class EvidenceRefusal extends Error {
   constructor(code) { super(code); this.code = code; }
 }
 const refuse = (code) => { throw new EvidenceRefusal(code); };
+/** Curve reserves as one exact key (the source records one per CreateEvent / TradeEvent it delivers). */
+export const curveStateKey = (c) => [c.virtualSolReserves, c.virtualTokenReserves, c.realSolReserves, c.realTokenReserves].map(String).join(':');
 const [MINT_LEN, ACCOUNT_LEN] = [82, 165];
 // BondingCurve: discriminator + 5 x u64 + complete + creator = 81 bytes; + is_mayhem_mode + is_cashback_coin + quote_mint = 115
 // 206-byte curves end with a pubkey at 174..206 (tax_exempt_creator); it is only checked against the Drift blocklist.
@@ -194,6 +204,15 @@ export function pumpEvidenceFromReads(frame, reads, { maxSlotLag = ENRICHER_DEFA
     byOwner.set(acct.owner, (byOwner.get(acct.owner) ?? 0n) + acct.amount);
     total += acct.amount;
   });
+  // State fingerprint for the provider quorum: decoded bytes and exact amounts only, holder rows sorted by address.
+  const fp = createHash('sha256');
+  const addBytes = (acc) => fp.update(`${acc.owner}\0`).update(Buffer.from(acc.data[0], 'base64')).update('\0');
+  [mintAcc, curveAcc, ataAcc].forEach(addBytes);
+  const rows = list.map((row, i) => [row.address, listed[i], reads.holders.value[i]]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  for (const [address, amount, raw] of rows) {
+    fp.update(`${address}=${amount}\0`);
+    addBytes(raw);
+  }
   for (const key of [mint.mintAuthority, mint.freezeAuthority, curve.creator, curve.taxExemptCreator, ...mint.metadataPointerKeys, ...byOwner.keys()]) {
     if (key && isBlockedProtocol(key)) refuse('BLOCKED_PROTOCOL_DRIFT');
   }
@@ -225,15 +244,66 @@ export function pumpEvidenceFromReads(frame, reads, { maxSlotLag = ENRICHER_DEFA
   const maxMs = Math.max(accSrc.readMs, listSrc.readMs, holdSrc.readMs);
   return {
     events: [authority, liquidity, holders], summary, maxSlot: Math.max(...slots), maxMs,
-    maxIndex: maxMs === launchAt.ms ? launchAt.index ?? 0 : 0,
+    maxIndex: maxMs === launchAt.ms ? launchAt.index ?? 0 : 0, fingerprint: fp.digest('hex'),
   };
 }
 
+/**
+ * Pure quorum. `outcomes[i]` per provider: { reads } | { refusal } | null (no answer: transport / RPC error). Returns the
+ * agreed evidence, or (only with `canRetry`) { retry: [provider indices], retryAt } when valid answers differ and some
+ * were read below the highest slot.
+ */
+export function pumpEvidenceFromQuorum(frame, outcomes, { startMs, headSlot, canRetry = false }, limits = {}) {
+  const answers = outcomes.map((o) => {
+    if (!o?.reads) return o ?? null;
+    try {
+      return { evidence: pumpEvidenceFromReads(frame, { ...o.reads, startMs, headSlot }, limits) };
+    } catch (error) {
+      if (error instanceof EvidenceRefusal) return { refusal: error.code };
+      throw error;
+    }
+  });
+  if (answers.every((a) => a === null)) throw new Error('no RPC provider answered');
+  const refused = answers.find((a) => a?.refusal);
+  if (refused) refuse(refused.refusal); // one provider reading an unprovable state is enough to refuse (fail closed)
+  const valid = answers.flatMap((a) => (a?.evidence ? [a.evidence] : []));
+  if (new Set(valid.map((e) => e.fingerprint)).size > 1) {
+    const retryAt = Math.max(...valid.map((e) => e.maxSlot));
+    const retry = answers.flatMap((a, i) => (a?.evidence && a.evidence.maxSlot < retryAt ? [i] : []));
+    if (canRetry && retry.length) return { retry, retryAt };
+    refuse('EVIDENCE_PROVIDER_MISMATCH');
+  }
+  // every configured provider must answer: a missing answer is never agreement (nor outvoted by two that agree)
+  if (valid.length < 2 || valid.length < answers.length) refuse('EVIDENCE_QUORUM_UNMET');
+  const latest = valid.reduce((a, b) => (b.maxMs > a.maxMs ? b : a)); // evidence exists once the last answer is in
+  return { ...latest, maxSlot: Math.max(...valid.map((e) => e.maxSlot)) };
+}
+
+/** Reads every distinct provider in parallel (nothing about a provider is cached between frames), then the quorum. */
+export async function readPumpQuorum(rpc, frame, { commitment = 'processed', nowFn = () => Date.now(), headSlotFn = () => 0, limits = {} } = {}) {
+  if (!(rpc?.providerCount >= 2) || typeof rpc.callProvider !== 'function') refuse('EVIDENCE_NEEDS_TWO_RPC_HOSTS');
+  const startMs = nowFn();
+  const readOne = (i, minContextSlot) => readPumpAccounts({ call: (m, p) => rpc.callProvider(i, m, p) }, frame, { commitment, nowFn, minContextSlot })
+    .then((reads) => ({ reads }), (error) => (error instanceof EvidenceRefusal ? { refusal: error.code } : null));
+  const outcomes = await Promise.all(Array.from({ length: rpc.providerCount }, (_, i) => readOne(i)));
+  let t0 = process.hrtime.bigint();
+  let result = pumpEvidenceFromQuorum(frame, outcomes, { startMs, headSlot: headSlotFn(), canRetry: true }, limits);
+  let decodeNs = process.hrtime.bigint() - t0;
+  if (result.retry) { // honest providers one slot apart: the lagging ones re-read once at the leader's slot
+    const again = await Promise.all(result.retry.map((i) => readOne(i, result.retryAt)));
+    result.retry.forEach((i, k) => { outcomes[i] = again[k]; });
+    t0 = process.hrtime.bigint();
+    result = pumpEvidenceFromQuorum(frame, outcomes, { startMs, headSlot: headSlotFn() }, limits);
+    decodeNs += process.hrtime.bigint() - t0;
+  }
+  return { ...result, startMs, decodeUs: Number(decodeNs) / 1_000 };
+}
+
 /** The thin reader: one parallel round-trip (mint + curve + curve ATA, largest accounts), then one for the holder owners. */
-export async function readPumpAccounts(rpc, frame, { commitment = 'processed', nowFn = () => Date.now() } = {}) {
+export async function readPumpAccounts(rpc, frame, { commitment = 'processed', nowFn = () => Date.now(), minContextSlot: pinned } = {}) {
   if (typeof frame.launch.bondingCurve !== 'string') refuse('CURVE_ADDRESS_MISSING');
   const { curveAta } = pumpAddresses(frame.launch); // refuses a non-canonical curve before any request
-  const minContextSlot = frame.candidateSource?.slot ?? frame.launch.at.slot;
+  const minContextSlot = pinned ?? frame.candidateSource?.slot ?? frame.launch.at.slot;
   const startMs = nowFn();
   const stamped = (promise) => promise.then((result) => ({ ...result, readMs: nowFn() }));
   const [accounts, largest] = await Promise.all([
@@ -252,11 +322,11 @@ export async function readPumpAccounts(rpc, frame, { commitment = 'processed', n
  * frame (enriched or refused-without-evidence) to `onFrame`. Never relaxes a gate: a refusal only means no evidence.
  */
 export class PumpEvidenceEnricher {
-  constructor({ rpc, commitment = 'processed', headSlotFn = () => 0, nowFn = () => Date.now(), onFrame, env = process.env, ...limits } = {}) {
+  constructor({ rpc, commitment = 'processed', headSlotFn = () => 0, nowFn = () => Date.now(), onFrame, streamCurveStates = null, env = process.env, ...limits } = {}) {
     assertDisarmed(env);
-    if (!rpc || typeof rpc.call !== 'function') throw new TypeError('a read-only RPC transport is required');
+    if (!rpc || (typeof rpc.call !== 'function' && typeof rpc.callProvider !== 'function')) throw new TypeError('a read-only RPC transport is required');
     if (!['processed', 'confirmed'].includes(commitment)) throw new RangeError('commitment must be processed or confirmed');
-    Object.assign(this, { rpc, commitment, headSlotFn, nowFn, env, onFrame, limits: { ...ENRICHER_DEFAULTS, ...limits } });
+    Object.assign(this, { rpc, commitment, headSlotFn, nowFn, env, onFrame, streamCurveStates, limits: { ...ENRICHER_DEFAULTS, ...limits } });
     this.inFlight = new Set();
     this.waiters = [];
     this.pending = new Map();
@@ -285,11 +355,11 @@ export class PumpEvidenceEnricher {
     let result;
     try {
       assertDisarmed(this.env);
-      const reads = await readPumpAccounts(this.rpc, frame, { commitment: this.commitment, nowFn: this.nowFn });
-      const t0 = process.hrtime.bigint();
-      result = pumpEvidenceFromReads(frame, { ...reads, headSlot: this.headSlotFn() }, this.limits);
-      this.#sample('decodeUs', Number(process.hrtime.bigint() - t0) / 1_000);
-      this.#sample('batchMs', result.maxMs - reads.startMs);
+      result = await readPumpQuorum(this.rpc, frame, { commitment: this.commitment, nowFn: this.nowFn, headSlotFn: this.headSlotFn, limits: this.limits });
+      // checked when the reads are in, so trades the stream delivered meanwhile count; an omitted one never does
+      if (this.streamCurveStates && !this.streamCurveStates(frame.launch.asset)?.has(curveStateKey(result.summary.curve))) refuse('STREAM_TRADE_GAP');
+      this.#sample('decodeUs', result.decodeUs);
+      this.#sample('batchMs', result.maxMs - result.startMs);
     } catch (error) {
       result = { reason: error instanceof EvidenceRefusal ? error.code : 'RPC_ERROR' };
       this.stats.refused[result.reason] = (this.stats.refused[result.reason] ?? 0) + 1;

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { BlockedProtocolError, isBlockedProtocol } from '../sol_jito_bot/sol_rpc_safety.mjs';
+import { rpcProviderKey } from '../keepers_evm/evm_rpc.mjs';
 
 export const LAMPORTS_PER_SOL = 1_000_000_000n;
 export const BPS = 10_000n;
@@ -116,6 +117,7 @@ function httpsEndpoint(endpoint) {
 
 export class ReadOnlyRpc {
   #endpoints;
+  #providers;
   #fetcher;
   #env;
   #timeoutMs;
@@ -126,12 +128,36 @@ export class ReadOnlyRpc {
     assertDisarmed(env);
     if (!Array.isArray(endpoints) || endpoints.length === 0) throw new Error('RPC endpoints required');
     this.#endpoints = endpoints.map(httpsEndpoint);
+    // One provider per registrable domain (two URLs of one domain are one witness), in configured order.
+    const groups = new Map();
+    for (const endpoint of this.#endpoints) {
+      const key = rpcProviderKey(endpoint) ?? endpoint;
+      groups.set(key, [...(groups.get(key) ?? []), endpoint]);
+    }
+    this.#providers = [...groups.values()];
     this.#fetcher = fetcher;
     this.#env = env;
     this.#timeoutMs = counter(timeoutMs, 'timeout');
   }
 
-  async call(method, params = []) {
+  /** Distinct providers (registrable domains) among the endpoints; evidence needs >= 2 that agree. */
+  get providerCount() {
+    return this.#providers.length;
+  }
+
+  /** Ordered failover over every endpoint (a later URL is asked only when an earlier one fails). */
+  call(method, params = []) {
+    return this.#post(this.#endpoints, method, params, true);
+  }
+
+  /** The same call answered by provider `index` alone (failover only between that provider's own URLs; never cached). */
+  callProvider(index, method, params = []) {
+    const endpoints = this.#providers[index];
+    if (!endpoints) throw new RangeError('Unknown RPC provider');
+    return this.#post(endpoints, method, params, false);
+  }
+
+  async #post(endpoints, method, params, prefer) {
     assertDisarmed(this.#env);
     if (!METHODS.has(method)) throw new Error('RPC method is outside the read-only allowlist');
     if (!Array.isArray(params)) throw new Error('Invalid RPC parameters');
@@ -142,24 +168,24 @@ export class ReadOnlyRpc {
     } catch {
       throw new Error('Invalid RPC parameters');
     }
-    for (let attempt = 0, start = this.#preferred; attempt < this.#endpoints.length; attempt++) {
+    for (let attempt = 0, start = prefer ? this.#preferred : 0; attempt < endpoints.length; attempt++) {
       assertDisarmed(this.#env);
-      const index = (start + attempt) % this.#endpoints.length;
+      const index = (start + attempt) % endpoints.length;
       try {
-        const reply = await this.#fetcher(this.#endpoints[index], {
+        const reply = await this.#fetcher(endpoints[index], {
           method: 'POST', headers: { 'content-type': 'application/json' }, body, redirect: 'error',
           signal: AbortSignal.timeout(this.#timeoutMs),
         });
         if (!reply.ok) continue;
         const data = parseWire(await reply.text());
         if (data?.jsonrpc !== '2.0' || data.id !== id || data.error || !Object.hasOwn(data, 'result')) continue;
-        this.#preferred = index;
+        if (prefer) this.#preferred = index;
         return data.result;
       } catch {
         // Provider errors may echo credentials or opaque request data.
       }
     }
-    throw new Error('Read-only RPC failed on ' + this.#endpoints.length + ' endpoints');
+    throw new Error('Read-only RPC failed on ' + endpoints.length + ' endpoints');
   }
 }
 
