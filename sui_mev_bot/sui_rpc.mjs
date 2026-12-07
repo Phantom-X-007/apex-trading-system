@@ -41,6 +41,9 @@ export const DRY_RUN_REPROBE_MS = 30_000;
 // An endpoint down at start-up (or later failing verification) is re-probed in the background with this backoff.
 export const ENDPOINT_REPROBE_BASE_MS = 1_000;
 export const ENDPOINT_REPROBE_MAX_MS = 30_000;
+// Quorum reads wait this long past the second reply for the remaining providers (so the confirmed checkpoint does not
+// depend on reply order), and treat a by-number read unanswered this long past the head RTT as stalled.
+export const DEFAULT_QUORUM_GRACE_MS = 25;
 const TX_DIGEST_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
 const METHODS = [
@@ -1647,9 +1650,11 @@ export function createSuiStreamingTransport({
   simulationGasBudgetMist = DEFAULT_SIMULATION_GAS_BUDGET_MIST,
   executeTimeoutMs = 15_000,
   requireQuorum = false,
+  quorumGraceMs = DEFAULT_QUORUM_GRACE_MS,
   now = Date.now,
 } = {}) {
   if (!/^[a-f0-9]{8}$/.test(chainIdentifier)) throw error('Invalid Sui chain identifier');
+  if (!Number.isInteger(quorumGraceMs) || quorumGraceMs < 0 || quorumGraceMs > 1_000) throw error('Invalid Sui quorum grace');
   if (!Number.isInteger(fastPollMs) || fastPollMs < 50 || fastPollMs > 10_000) {
     throw error('Invalid Sui stream fast-poll interval');
   }
@@ -1698,14 +1703,20 @@ export function createSuiStreamingTransport({
   }
 
   /**
-   * One call per provider, in parallel. Resolves with every provider's outcome so far (`undefined` = still pending) as
-   * soon as `enough(outcomes)` holds or all have settled: a quorum that has answered never waits on a slow provider.
+   * One call per provider, in parallel. Resolves with every provider's outcome so far (`undefined` = still pending) once
+   * all have settled or `final(outcomes)` holds, else `graceMs` after `enough(outcomes)` first held: a slow provider
+   * costs a quorum at most the grace (nothing at all once the pending replies can no longer change the answer).
    */
-  function settleUntil(tasks, enough) {
+  function settleUntil(tasks, enough, { graceMs = 0, final = enough } = {}) {
     return new Promise((resolve) => {
       const outcomes = tasks.map(() => undefined);
       let left = tasks.length;
-      const done = () => { if (left === 0 || enough(outcomes)) resolve(outcomes); };
+      let timer = null;
+      const finish = () => { clearTimeout(timer); resolve(outcomes); };
+      const done = () => {
+        if (left === 0 || final(outcomes)) finish();
+        else if (timer === null && enough(outcomes)) timer = setTimeout(finish, graceMs);
+      };
       if (!tasks.length) resolve(outcomes);
       tasks.forEach((task, i) => task.then(
         (value) => { outcomes[i] = { status: 'fulfilled', value }; left -= 1; done(); },
@@ -1772,7 +1783,7 @@ export function createSuiStreamingTransport({
     const nowMs = parseSuiTimestampMs(now());
     const due = endpoints.filter((ep) => health.get(ep)?.up === false && health.get(ep).nextProbeMs <= nowMs);
     if (!due.length) return;
-    reprobeTask = Promise.allSettled(due.map((ep) => ep.verify().then(() => readEndpointCheckpoint(ep))))
+    reprobeTask = Promise.allSettled(due.map((ep) => ep.verify().then(() => probeFullRead(ep))))
       .then((results) => results.forEach((r, i) => markProbe(due[i], r.status === 'fulfilled')))
       .catch(() => {})
       .finally(() => { reprobeTask = null; });
@@ -1801,7 +1812,8 @@ export function createSuiStreamingTransport({
 
   async function callWithFailover(fnName, invoker) {
     const active = await ready();
-    const ordered = preferred ? [preferred, ...active.filter((ep) => ep !== preferred)] : active;
+    // `preferred` leads only while it is in the active set (one marked down is left to the background re-probe).
+    const ordered = preferred && active.includes(preferred) ? [preferred, ...active.filter((ep) => ep !== preferred)] : active;
     for (let i = 0; i < ordered.length; i += 1) {
       const ep = ordered[i];
       try {
@@ -1921,47 +1933,127 @@ export function createSuiStreamingTransport({
     return { checkpoint, balance, source: 'jsonrpc_poll', checkpointRtts: 2, balanceRtts: owner ? 1 : 0, bundledRtts: 2 };
   }
 
+  async function readCheckpointOn(ep, seq) {
+    const raw = await ep.sui_getCheckpoint(seq.toString());
+    const cp = raw?.timestampNum !== undefined ? raw : normalizeCheckpointNode(raw);
+    if (cp.sequenceNumber !== seq.toString()) throw error('Sui checkpoint mismatch');
+    return cp;
+  }
+
   /** Checkpoint `seq` from one provider (the endpoint that answered its head first, then the rest of its bucket). */
   async function readCheckpointAt(bucket, ep, seq) {
     const ordered = { providerKey: bucket.providerKey, endpoints: [ep, ...bucket.endpoints.filter((e) => e !== ep)] };
-    return (await callBucket(ordered, async (e) => {
-      const raw = await e.sui_getCheckpoint(seq.toString());
-      const cp = raw?.timestampNum !== undefined ? raw : normalizeCheckpointNode(raw);
-      if (cp.sequenceNumber !== seq.toString()) throw error('Sui checkpoint mismatch');
-      return cp;
-    })).value;
+    return (await callBucket(ordered, (e) => readCheckpointOn(e, seq))).value;
+  }
+
+  /** A re-probe readmits an endpoint only after a full read: its head AND that checkpoint by number (same digest). */
+  async function probeFullRead(ep) {
+    const head = await readEndpointCheckpoint(ep);
+    if (typeof ep.getLatestCheckpointHeader !== 'function') return head; // JSON-RPC: the head read is already by number
+    const cp = await readCheckpointOn(ep, BigInt(head.sequenceNumber));
+    if (!head.digest || cp.digest !== head.digest) throw error('Sui checkpoint mismatch');
+    return head;
   }
 
   /**
-   * Checkpoint quorum in <= 2 parallel waves. Wave 1: every provider's head (the first configured one also bundles the
-   * operator balance). The confirmed checkpoint is the highest one >= 2 providers have reached (with two providers, the
-   * lower head), so honest providers a checkpoint apart agree. Wave 2 (only when heads differ): each provider ahead
-   * reads that checkpoint by number; a provider behind it is not a witness. Every witness must report the same digest,
-   * timestamp and epoch (compared provider vs provider: a missing digest or epoch is a disagreement, in any order); the
-   * reference gas price is kept only when >= 2 witnesses report it and all agree. Wave 1 stops waiting once 2 answered.
+   * Headers for checkpoint `seq`: witnesses at it answer from their head; only while those are < 2, the ones ahead read it
+   * by number. Resolves once >= 2 headers are in or every read settled. When the reads in flight can no longer make 2
+   * (one failed), or one is unanswered after `stallMs`, the late providers (head missed the bound) are asked as well.
+   */
+  function confirmAt(seq, witnesses, late, failed, stallMs) {
+    return new Promise((resolve) => {
+      const headers = witnesses.filter((a) => a.seq === seq).map((a) => a.value.checkpoint);
+      let inflight = 0;
+      let reads = 0;
+      let fellBack = false;
+      let done = false;
+      let stallTimer = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(stallTimer);
+        resolve({ headers: [...headers], waves: reads ? 1 + (fellBack ? 1 : 0) : 0 });
+      };
+      const check = () => {
+        if (done) return;
+        if (headers.length >= 2) return finish();
+        if (headers.length + inflight < 2) fallBack();
+        if (!inflight) finish();
+      };
+      function ask(bucket, ep) {
+        inflight += 1;
+        reads += 1;
+        readCheckpointAt(bucket, ep, seq)
+          .then((cp) => { if (!done) headers.push(cp); }, () => { failed.add(bucket); })
+          .finally(() => { inflight -= 1; check(); });
+      }
+      function fallBack() {
+        if (fellBack || !late.length) return;
+        fellBack = true;
+        for (const bucket of late) ask(bucket, bucket.endpoints[0]);
+      }
+      if (headers.length < 2) {
+        for (const a of witnesses) if (a.seq > seq) ask(a.bucket, a.ep);
+        if (inflight) stallTimer = setTimeout(() => { if (!done) { fallBack(); check(); } }, stallMs);
+      }
+      check();
+    });
+  }
+
+  /**
+   * Checkpoint quorum. Wave 1: every provider's head in parallel (the first configured one also bundles the operator
+   * balance); replies are taken until all answered, or the pending ones can no longer change the result, or
+   * `quorumGraceMs` past the second, so the result does not depend on reply order. The confirmed checkpoint is the highest one >= 2 of those providers reached and can confirm: those at it
+   * answer from their head, those ahead read it by number (wave 2, only when heads differ). A witness that fails or stalls
+   * on that read is replaced by a provider whose head missed the bound; if the checkpoint still lacks 2 headers, the next
+   * lower one >= 2 healthy providers reached is tried. Every header received must report the same digest, timestamp and
+   * epoch (provider vs provider: a missing digest or epoch is a disagreement, in any order); the reference gas price is
+   * kept only when >= 2 witnesses report it and all agree.
    */
   async function fetchQuorumSnapshot(active, { owner = null, coinType = SUI_COIN_TYPE } = {}) {
     const { buckets, pinned } = quorumBuckets(active);
     if (buckets.length < 2) throw new SuiQuorumError('QUORUM_NEEDS_TWO_PROVIDERS', 'Sui checkpoint quorum requires >= 2 distinct providers');
-    const settled = await settleUntil(buckets.map((bucket, idx) => callBucket(bucket, (ep) => readEndpointSnapshot(ep, idx === 0 ? { owner, coinType } : {}))), twoAnswered);
+    const waveStart = performance.now();
+    let headRttMs = null;
+    const desc = (x, y) => (x > y ? -1 : x < y ? 1 : 0);
+    // The target is the 2nd-highest head: one pending reply cannot raise it once the top two answered heads are equal.
+    const headsFinal = (o) => {
+      const seqs = o.filter((x) => x?.status === 'fulfilled').map((x) => x.value.seq).sort(desc);
+      const pending = o.filter((x) => x === undefined).length;
+      return seqs.length >= 2 && (pending === 0 || (pending === 1 && seqs[0] === seqs[1]));
+    };
+    const settled = await settleUntil(
+      buckets.map((bucket, idx) => callBucket(bucket, (ep) => readEndpointSnapshot(ep, idx === 0 ? { owner, coinType } : {}))
+        .then((r) => ({ ...r, seq: parseExactUint(r.value.checkpoint.sequenceNumber, 'checkpoint sequence', 0n) }))),
+      (o) => { const ok = twoAnswered(o); if (ok) headRttMs ??= performance.now() - waveStart; return ok; },
+      { graceMs: quorumGraceMs, final: headsFinal },
+    );
     const answered = settled.flatMap((s, idx) => (s?.status === 'fulfilled' ? [{ ...s.value, bucket: buckets[idx] }] : []));
     if (answered.length < 2) throw new SuiQuorumError('CHECKPOINT_QUORUM_UNCONFIRMED', 'Fewer than 2 distinct Sui providers answered checkpoint head');
-    const seqOf = (a) => parseExactUint(a.value.checkpoint.sequenceNumber, 'checkpoint sequence', 0n);
-    const target = answered.map(seqOf).sort((x, y) => (x > y ? -1 : x < y ? 1 : 0))[1];
-    const witnesses = answered.filter((a) => seqOf(a) >= target);
+    const late = buckets.filter((_, idx) => settled[idx] === undefined);
     const primary = answered[0];
     const needBalance = Boolean(owner) && primary.value.balance === null;
-    const [headers, balance] = await Promise.all([
-      Promise.all(witnesses.map((a) => (seqOf(a) === target ? a.value.checkpoint : readCheckpointAt(a.bucket, a.ep, target).catch(() => null)))),
-      needBalance ? callBucket(primary.bucket, (ep) => ep.suix_getBalance(owner, coinType)).then((r) => r.value) : primary.value.balance,
-    ]);
-    const confirmed = headers.filter(Boolean);
-    const ref = confirmed[0];
-    if (confirmed.some((cp) => !cp.digest || cp.digest !== ref.digest || cp.timestampNum !== ref.timestampNum ||
-        cp.epoch === null || cp.epoch !== ref.epoch)) {
-      throw new SuiQuorumError('CHECKPOINT_QUORUM_MISMATCH', 'Sui providers disagreed on checkpoint header');
+    const balanceTask = needBalance ? callBucket(primary.bucket, (ep) => ep.suix_getBalance(owner, coinType)).then((r) => r.value) : Promise.resolve(primary.value.balance);
+    balanceTask.catch(() => {}); // awaited below; never an unhandled rejection when the checkpoint refuses first
+    const failed = new Set();
+    let confirmed = [];
+    let target = null;
+    let waves = 0;
+    for (const seq of [...new Set(answered.map((a) => a.seq))].sort(desc)) {
+      const witnesses = answered.filter((a) => a.seq >= seq && !failed.has(a.bucket));
+      if (witnesses.length < 2) continue;
+      const round = await confirmAt(seq, witnesses, late.filter((b) => !failed.has(b)), failed, quorumGraceMs + (headRttMs ?? 0));
+      waves += round.waves;
+      const ref = round.headers[0];
+      if (round.headers.some((cp) => !cp.digest || cp.digest !== ref.digest || cp.timestampNum !== ref.timestampNum ||
+          cp.epoch === null || cp.epoch !== ref.epoch)) {
+        throw new SuiQuorumError('CHECKPOINT_QUORUM_MISMATCH', 'Sui providers disagreed on checkpoint header');
+      }
+      if (round.headers.length >= 2) { confirmed = round.headers; target = seq; break; }
     }
     if (confirmed.length < 2) throw new SuiQuorumError('CHECKPOINT_QUORUM_UNCONFIRMED', 'Fewer than 2 distinct Sui providers confirmed checkpoint');
+    const balance = await balanceTask;
+    const ref = confirmed[0];
     const rgps = confirmed.map((cp) => cp.referenceGasPrice).filter((v) => v !== null);
     if (new Set(rgps).size > 1) throw new SuiQuorumError('GAS_PRICE_QUORUM_MISMATCH', 'Sui providers disagreed on the reference gas price');
     const checkpoint = Object.freeze({ ...ref, referenceGasPrice: rgps.length >= 2 ? rgps[0] : null });
@@ -1969,7 +2061,7 @@ export function createSuiStreamingTransport({
     if (checkpoint.referenceGasPrice) gasPriceCache.seed({ gasPrice: checkpoint.referenceGasPrice, epoch: checkpoint.epoch, nowMs: now() });
     if (preferred && preferred !== primary.ep) failovers += 1;
     preferred = primary.ep;
-    const extra = witnesses.some((a) => seqOf(a) !== target) || needBalance ? 1 : 0;
+    const extra = Math.max(waves, needBalance ? 1 : 0);
     const snap = {
       checkpoint, balance, source: primary.value.source, checkpointRtts: primary.value.checkpointRtts + extra,
       balanceRtts: primary.value.balanceRtts, bundledRtts: primary.value.bundledRtts + extra,
