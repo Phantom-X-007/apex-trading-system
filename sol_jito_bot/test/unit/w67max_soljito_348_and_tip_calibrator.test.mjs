@@ -145,7 +145,10 @@ function makeConfirmedTxResponse({
   fee = 5_000n,
   err = null,
   slot = 310_000_110n,
-  blockTime = 1_796_515_200,
+  // The live risk ledger buckets a confirmed loss into the UTC day of its blockTime and compares it with today's UTC day.
+  // This default was the fixed 1_796_515_200 (2026-12-06T00:00Z), so from 2026-12-07T00:00Z the SOLJITO-4 loss landed on
+  // "yesterday", the daily cap never tripped, and the test failed on every branch. "Now" keeps the loss on today's ledger.
+  blockTime = Math.floor(Date.now() / 1000),
   useJsonParsedKeys = false,
   useLoadedWritableWsol = false,
 } = {}) {
