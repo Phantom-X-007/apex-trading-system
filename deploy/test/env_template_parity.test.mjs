@@ -107,6 +107,8 @@ const PENDING = Object.freeze({
   SUI_MEV_TEST_STDIN_STOP: { pr: "#769", kind: "internal" },
   MEME_JITO_BUS_PORT: { pr: "#779", kind: "template" },
   MEME_JITO_BUS_SOCKET: { pr: "#779", kind: "template" },
+  STABLE_DEPEG_EXECUTION_ROUTES_FILE: { pr: "#784", kind: "template" },
+  STABLE_DEPEG_TOKEN_ALLOWLIST_FILE: { pr: "#784", kind: "template" },
 });
 
 const SKIP_DIR = new Set(["node_modules", "test", "tests", "fixtures", "__fixtures__", "target", ".git", "__pycache__"]);
