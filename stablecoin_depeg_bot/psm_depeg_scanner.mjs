@@ -949,6 +949,11 @@ function flashFeeWad(sizeWad, flashLoanFeeBps) {
  * owner's maxFlashUsdMicro and the venue depth caps; the sizer never searches above them), the gas inputs and the scan
  * block. Held off the plan object so status / events JSON never carries it.
  */
+/** The plan's scan-block fields: { scanBlockNumber, scanBlockHash } of a hydrated row (null when not read on chain). */
+const scanBlockFields = (opp) => ({
+  scanBlockNumber: typeof opp?.scanBlockNumber === "bigint" ? opp.scanBlockNumber : null,
+  scanBlockHash: typeof opp?.scanBlockHash === "string" ? opp.scanBlockHash : null,
+});
 const PLAN_SIZING_MODEL = new WeakMap();
 export function getPlanSizingModel(plan) {
   return plan && typeof plan === "object" ? PLAN_SIZING_MODEL.get(plan) ?? null : null;
@@ -962,7 +967,8 @@ function recordSizingModel(plan, opp, roundTripWad, minSearchWad, maxSearchWad) 
     gasUnits: toBigField("gasUnits", opp.gasUnits, chainMeta.defaultGasUnits),
     baseFeeWei: toBigField("baseFeeWei", opp.baseFeeWei, chainMeta.defaultBaseFeeWei),
     blockNumber: typeof opp.scanBlockNumber === "bigint" ? opp.scanBlockNumber : null,
-    // W69: the scan block's hash (pinned on >= 2 providers when the client has them): the lender reads bind to it
+    // W69: the scan block's hash (pinned on >= 2 providers when the client has them): lender reads and the armed
+    // boundary's canonical-block proof (signerHeadGate) bind to it
     blockHash: typeof opp.scanBlockHash === "string" ? opp.scanBlockHash : null,
   });
 }
@@ -1149,6 +1155,9 @@ export function evaluateCurveClmmArb(opp, cfg = {}, nowMs = null) {
   const plan = actionable
     ? {
         kind: "ATOMIC_FLASH_ARB_PLAN",
+        // W69: the scan block the plan was priced at (number + hash; null on offline rows): the armed boundary proves it
+        // canonical on >= 2 signer providers (signerHeadGate) before anything is signed
+        ...scanBlockFields(opp),
         routeKind: "CURVE_CLMM_ARB",
         dryRunOnly: true,
         opportunityId,
@@ -1544,6 +1553,9 @@ export function evaluatePsmDexArb(opp, cfg = {}, nowMs = null) {
   const plan = actionable
     ? {
         kind: "ATOMIC_FLASH_PSM_PLAN",
+        // W69: the scan block the plan was priced at (number + hash; null on offline rows): the armed boundary proves it
+        // canonical on >= 2 signer providers (signerHeadGate) before anything is signed
+        ...scanBlockFields(opp),
         routeKind: "PSM_DEX_ARB",
         dryRunOnly: true,
         opportunityId,

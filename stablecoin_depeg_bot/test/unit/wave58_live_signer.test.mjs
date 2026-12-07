@@ -11,6 +11,7 @@ import path from "node:path";
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
 import { armedEnv, createMockEvm as createMockEvmAt, tempDir, relayAuthAddress, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { scanBlockAt, stampScanBlock, twoSignerHosts } from "./two_provider_fixture.mjs";
 import { buildDepegLivePlans, depegLiveSpec } from "../../depeg_live_plans.mjs";
 import { buildConfig, main, openDepegLive, runCycle } from "../../depeg_runner.mjs";
 import { createCircuitBreaker } from "../../rpc_safety.mjs";
@@ -91,13 +92,13 @@ describe("runCycle armed end to end", () => {
     const mock = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor(30_000_000n) }); // $30 USDC -> $27 minProfit = 0.009 ETH > ~0.0053 ETH gas
     try {
       const keyFile = writeKeyFile(dir);
-      const env = { ...armedEnv("STABLE_DEPEG", { keyFile, executor: EXECUTOR }), STABLE_DEPEG_NATIVE_USD: "3000", STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: TOKEN_ALLOWLIST_JSON, STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ "eth-usds-usdc-sky-litepsm": psmRoute() }) };
+      const env = { ...armedEnv("STABLE_DEPEG", { keyFile, executor: EXECUTOR }), ...twoSignerHosts(1), STABLE_DEPEG_NATIVE_USD: "3000", STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: TOKEN_ALLOWLIST_JSON, STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ "eth-usds-usdc-sky-litepsm": psmRoute() }) };
       const arming = S.resolveLiveArming(env, depegLiveSpec(env));
       const cfg = buildConfig({ ...env, STABLE_DEPEG_LIVE_ARMED: "0" }, { stateDir: dir });
       const breaker = createCircuitBreaker({ stateDir: dir, ...cfg.breaker, now: () => NOW });
       const live = await openDepegLive({ env, cfg, armedConfig: arming.config, breaker, deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } }, now: () => NOW });
       try {
-        const doc = await runCycle({ cfg, now: () => NOW, cycle: 1, sample: true, breaker, say: () => {}, live });
+        const doc = await runCycle({ cfg, now: () => NOW, cycle: 1, sample: true, breaker, say: () => {}, live: stampScanBlock(live, mock) });
         assert.equal(doc.liveArmed, true);
         assert.equal(doc.dryRunOnly, false);
         assert.equal(doc.gas_balance_base_units, "3000000000000000000");
@@ -130,7 +131,7 @@ describe("runCycle armed end to end", () => {
       // (a) unset STABLE_DEPEG_NATIVE_USD: the USD net-profit floor cannot be converted -> the armed start is refused
       //     (review P1-2); with it set, a profit token that has no USD price -> PROFIT_WEI_UNKNOWN
       const mockUnp = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor(30_000_000n) });
-      const envNoUsd = { ...armedEnv("STABLE_DEPEG", { keyFile, executor: EXECUTOR }), STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: TOKEN_ALLOWLIST_JSON, STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ "eth-usds-usdc-sky-litepsm": psmRoute() }) };
+      const envNoUsd = { ...armedEnv("STABLE_DEPEG", { keyFile, executor: EXECUTOR }), ...twoSignerHosts(1), STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: TOKEN_ALLOWLIST_JSON, STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ "eth-usds-usdc-sky-litepsm": psmRoute() }) };
       const cfgUnp = buildConfig({ ...envNoUsd, STABLE_DEPEG_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "sUnp") });
       await assert.rejects(
         openDepegLive({ env: envNoUsd, cfg: cfgUnp, armedConfig: S.resolveLiveArming(envNoUsd, depegLiveSpec(envNoUsd)).config, breaker: createCircuitBreaker({ stateDir: cfgUnp.stateDir, ...cfgUnp.breaker, now: () => NOW }), deps: { live: { fetchImpl: mockUnp.fetchImpl, lockDir: path.join(dir, "lNoUsd"), haltFiles: [] } }, now: () => NOW }),
@@ -138,7 +139,7 @@ describe("runCycle armed end to end", () => {
       );
       const envUnp = { ...envNoUsd, STABLE_DEPEG_NATIVE_USD: "3000", STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ "eth-usds-usdc-sky-litepsm": { ...psmRoute(), profitTokenPriceUsd: undefined } }) };
       const liveUnp = await openDepegLive({ env: envUnp, cfg: cfgUnp, armedConfig: S.resolveLiveArming(envUnp, depegLiveSpec(envUnp)).config, breaker: createCircuitBreaker({ stateDir: cfgUnp.stateDir, ...cfgUnp.breaker, now: () => NOW }), deps: { live: { fetchImpl: mockUnp.fetchImpl, lockDir: path.join(dir, "lUnp"), haltFiles: [] } }, now: () => NOW });
-      const outUnp = await liveUnp.execute({ plans: [samplePlan], acceptedIds: new Set(["eth-usds-usdc-sky-litepsm"]) });
+      const outUnp = await liveUnp.execute({ plans: [{ ...samplePlan, ...scanBlockAt(mockUnp) }], acceptedIds: new Set(["eth-usds-usdc-sky-litepsm"]) });
       liveUnp.close();
       assert.equal(outUnp.broadcast, 0);
       assert.match(outUnp.results[0].reason, /^PROFIT_WEI_UNKNOWN/);
@@ -149,7 +150,7 @@ describe("runCycle armed end to end", () => {
       const envNeg = { ...envNoUsd, STABLE_DEPEG_NATIVE_USD: "3000" };
       const cfgNeg = buildConfig({ ...envNeg, STABLE_DEPEG_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "sNeg") });
       const liveNeg = await openDepegLive({ env: envNeg, cfg: cfgNeg, armedConfig: S.resolveLiveArming(envNeg, depegLiveSpec(envNeg)).config, breaker: createCircuitBreaker({ stateDir: cfgNeg.stateDir, ...cfgNeg.breaker, now: () => NOW }), deps: { live: { fetchImpl: mockNeg.fetchImpl, lockDir: path.join(dir, "lNeg"), haltFiles: [] } }, now: () => NOW });
-      const outNeg = await liveNeg.execute({ plans: [samplePlan], acceptedIds: new Set(["eth-usds-usdc-sky-litepsm"]) });
+      const outNeg = await liveNeg.execute({ plans: [{ ...samplePlan, ...scanBlockAt(mockNeg) }], acceptedIds: new Set(["eth-usds-usdc-sky-litepsm"]) });
       liveNeg.close();
       assert.equal(outNeg.broadcast, 0);
       assert.equal(outNeg.results[0].outcome, "UNPROFITABLE");

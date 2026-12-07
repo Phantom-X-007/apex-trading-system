@@ -9,6 +9,7 @@ import path from "node:path";
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
 import { SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { scanBlockAt, twoSignerHosts } from "./two_provider_fixture.mjs";
 import { depegLiveSpec } from "../../depeg_live_plans.mjs";
 import {
   DEPEG_SIZING_WIRING_SCHEMA,
@@ -270,7 +271,7 @@ async function runBaseLive({ actual, route = baseFlashRoute(), sizing = baseSizi
   try {
     const keyFile = writeKeyFile(dir);
     const env = {
-      ...armedEnv("STABLE_DEPEG", { keyFile, chainId: 8453, executor: EXECUTOR, extra: { STABLE_DEPEG_SUBMIT_MODE_8453: "sequencer", STABLE_DEPEG_SEQUENCER_URLS_8453: SEQUENCER_URL, STABLE_DEPEG_NATIVE_USD: "3000", STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: JSON.stringify({ 8453: [BASE_WETH, A(0x31)] }) } }),
+      ...armedEnv("STABLE_DEPEG", { keyFile, chainId: 8453, executor: EXECUTOR, extra: { ...twoSignerHosts(8453), STABLE_DEPEG_SUBMIT_MODE_8453: "sequencer", STABLE_DEPEG_SEQUENCER_URLS_8453: SEQUENCER_URL, STABLE_DEPEG_NATIVE_USD: "3000", STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: JSON.stringify({ 8453: [BASE_WETH, A(0x31)] }) } }),
       STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ "base-x": route }),
     };
     const cfg = buildConfig({ ...env, STABLE_DEPEG_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "s") });
@@ -280,7 +281,7 @@ async function runBaseLive({ actual, route = baseFlashRoute(), sizing = baseSizi
       deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } }, now: () => NOW,
     });
     try {
-      const plans = [{ opportunityId: "base-x", chainId: 8453, optimalFlashUsdMicro: 1n }];
+      const plans = [{ opportunityId: "base-x", chainId: 8453, optimalFlashUsdMicro: 1n, ...scanBlockAt(mock) }];
       const gated = applyDepegFlashloanSizing({ plans, acceptedIds: new Set(["base-x"]), sizing: { byOpportunity: { "base-x": sizing } } });
       const out = await live.execute({ plans, acceptedIds: gated.acceptedIds, flashSizing: gated.hints });
       return { out, mock, gated };
