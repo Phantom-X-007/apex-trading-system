@@ -52,6 +52,7 @@ describe("W67-MAX depeg_flashloan_optimizer: safety invariants & strict BigInt v
       UNIV4: 0n,
       SKY_FLASH: 0n,
       AAVE_V3: 5n,
+      EULER: 0n,
     });
 
     assert.throws(
