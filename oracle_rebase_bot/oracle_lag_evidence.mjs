@@ -562,6 +562,11 @@ export function buildOracleLagEvidence({
     heartbeatS: hbS,
     heartbeatRemainingS,
     confidenceRatioBps,
+    // the bounds this record was verified under (the latency gate re-checks under the same ones, never its legacy defaults)
+    maxChainlinkAgeS: clMaxAgeS,
+    maxPythAgeS: pythMaxAgeS,
+    maxConfidenceRatioBps: maxConfBps,
+    maxSanityDivergenceBps: maxSanityDivBps,
     deviationTriggered,
     heartbeatTriggered,
     stale,

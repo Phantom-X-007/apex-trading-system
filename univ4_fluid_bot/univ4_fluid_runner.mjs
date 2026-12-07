@@ -62,7 +62,7 @@ import {
   makeFluidSwapQuote, makeSplitExitQuote, makeUniV4MultiTickQuote, sizeFlashloan,
   V4_MIN_SQRT_PRICE_X96, v4TickPriceLimit,
 } from "./flashloan_optimal_sizer.mjs";
-import { bindV3Route, NATIVE, usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
+import { bindV3Route, isWrappedNativeToken, NATIVE, usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
 import {
   LiveSignerError, defaultHaltFiles, keccak256Hex, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
@@ -3233,6 +3233,7 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
       haltFiles,
       now: deps.now,
       breaker: bridge,
+      isNativeProfitToken: isWrappedNativeToken, // W69: realized profit nets the wrapped native coin against gas
       onEvent: (ev) => {
         // a discovery plan signed and handed to an endpoint (accepted or not, it may land) spends its reservation
         const r = planScope?.reservation;
