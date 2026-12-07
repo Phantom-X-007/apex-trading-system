@@ -161,9 +161,16 @@ closed: inside one file the scan errors (`INPUT_FILE_INVALID`), across scanners 
   fee itself (an `l2.l1DataFeeWei` in evidence is ignored; its profit cap is gross of the fee), because doing both
   refused plans that were profitable after one charge. Chain-identity vetoes are unchanged (`PLAN_CHAIN_*`,
   `L2_CHAIN_MISMATCH`, `ROUTE_CHAIN_MISMATCH`, `DUPLICATE_OPPORTUNITY_ID`).
-- Oracle-lag and pull-to-par plans need verified Pyth + Chainlink evidence and a simulation record that this CLI does not
-  yet produce: they stay `ORACLE_EVIDENCE_MISSING` and are never sent. Rebase, Pendle parity and matured-PT plans on an
-  owner route are the plans an armed run can send.
+- Oracle-lag and pull-to-par plans need verified Pyth + Chainlink evidence and a simulation record. W69: the CLI now
+  produces the oracle evidence from live reads (`oracle_lag_live_inputs.mjs`): each oracle-lag plan's Chainlink /
+  RedStone `latestRoundData()` + `decimals()` are read in one Multicall3 call per provider at the scan's own block,
+  whose hash and time at least 2 distinct providers in `ORACLE_LAG_RPC_URLS` must confirm (one URL per provider
+  counts; list two providers or every plan is refused `ONCHAIN_UNATTESTED`). Each read is paired with the newest
+  Hermes quote at or before that block's time. Any doubt refuses that feed with a coded reason in `keeper_status.json`
+  `oracleEvidenceVerdicts` (`ONCHAIN_PROVIDER_DISAGREE`, `ONCHAIN_BLOCK_NOT_CANONICAL`, `ONCHAIN_ROUND_STALE`,
+  `HERMES_STALE`, `HERMES_WIDE_CONFIDENCE`, `HERMES_NONE_AT_BLOCK`, `DECIMALS_MISMATCH`, `CLOCK_SKEW`, ...). No
+  simulation record is produced yet, so these plans still stop at `NO_SIMULATION_EVIDENCE` and are never sent.
+  Rebase, Pendle parity and matured-PT plans on an owner route are the plans an armed run can send.
 - Nothing defaults: a failed `decimals()` read, or a stated `decimals` that is not a plain integer, skips the feed
   (`INVALID_ORACLE_DECIMALS`); a vault row without `token0Decimals`, `token1Decimals` and `vaultIsToken0` is skipped
   (`POOL_DECIMALS_REQUIRED`); a failed Pendle PT oracle read skips the market (`INVALID_PT_PRICE`); a failed `expiry()`

@@ -50,6 +50,7 @@ import {
 } from "./oracle_lag_watcher.mjs";
 import { rebaseArbConfigFromEnv, scanRebaseArb } from "./rebase_arb_scanner.mjs";
 import { O3_ONCHAIN_AGE_FILE, appendO3OnchainAgeRows } from "./o3_onchain_age_log.mjs";
+import { liveOracleLagEvidenceFromConfig } from "./oracle_lag_live_inputs.mjs";
 import {
   LiveSignerError, isValidAddress, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
@@ -469,6 +470,7 @@ export async function runCycle(ctx) {
   let evidenceSrc = null;
   let evidenceError = null;
   let planVerdicts = null;
+  let oracleVerdicts = null; // W69 status: every oracle-lag plan's evidence verdict, before the latency gate decides
   if (oracleEvidence) {
     try {
       evidenceSrc = typeof oracleEvidence === "function" ? await oracleEvidence({ scans: [oracleLag, rebaseArb, pendleArb], nowMs }) : oracleEvidence;
@@ -476,7 +478,7 @@ export async function runCycle(ctx) {
         evidenceSrc = null;
         evidenceError = "ORACLE_EVIDENCE_SOURCE_EMPTY"; // a configured source returning nothing vetoes everything
       } else {
-        planVerdicts = attachOracleEvidenceToScans({ scans: [oracleLag, rebaseArb, pendleArb], evidence: evidenceSrc }).planVerdicts;
+        ({ planVerdicts, oracleResults: oracleVerdicts } = attachOracleEvidenceToScans({ scans: [oracleLag, rebaseArb, pendleArb], evidence: evidenceSrc }));
       }
     } catch (e) {
       evidenceSrc = null;
@@ -649,6 +651,7 @@ export async function runCycle(ctx) {
     scanners,
     nextgenPendlePythGate,
     ...(evidenceGate ? { oracleEvidenceGate: summarizeOracleEvidenceGate(evidenceGate) } : {}),
+    ...(oracleVerdicts ? { oracleEvidenceVerdicts: Object.fromEntries(oracleVerdicts) } : {}),
     nativeFleetKernel: nativeFleetStatus(),
     alerts,
     ...(o3OnchainLog ? { o3OnchainLog } : {}),
@@ -749,7 +752,9 @@ export function attachOracleEvidenceToScans({ scans = [], evidence = {} } = {}) 
         return out;
       };
       const entry = ownEvidenceEntry(byOpportunity, plan.opportunityId);
-      if (!entry?.oracle || typeof entry.oracle !== "object") return settle(plan, { qualified: false, reason: "ORACLE_EVIDENCE_MISSING" });
+      // W69: a live source that refused this feed says why (oracle_lag_live_inputs.mjs); still no evidence, still a veto
+      const refused = typeof entry?.refusedReason === "string" && /^[A-Z0-9_]{1,48}$/.test(entry.refusedReason) ? entry.refusedReason : null;
+      if (!entry?.oracle || typeof entry.oracle !== "object") return settle(plan, { qualified: false, reason: refused ?? "ORACLE_EVIDENCE_MISSING" });
       const nowS = scanBlockS ?? (typeof entry.oracle.nowS === "bigint" && entry.oracle.nowS > 0n ? entry.oracle.nowS : null);
       if (nowS === null) return settle(plan, { qualified: false, reason: "EVIDENCE_BLOCK_TIME_MISSING" });
       try {
@@ -1492,6 +1497,7 @@ export function withoutHeadWitnesses(stream) {
     active: stream.active,
     protocol: stream.protocol,
     getFreshMids: (...a) => stream.getFreshMids(...a),
+    getFreshPythQuotes: (...a) => (typeof stream.getFreshPythQuotes === "function" ? stream.getFreshPythQuotes(...a) : {}),
     trustedTimes: () => [],
     close: () => stream.close(),
     stats: () => (typeof stream.stats === "function" ? stream.stats() : {}),
@@ -1587,6 +1593,13 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
           : `DRY RUN ONLY, ORACLE_REBASE_LIVE_ARMED=0, broadcast_capable=${BROADCAST_CAPABLE}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}${args.offlineSample ? ", offline sample" : ""}`,
       );
 
+      // W69: the live oracle-lag evidence source (on-chain rounds attested by >= 2 providers + the Hermes stream's exact
+      // quote); an injected deps.oracleEvidence wins. With deps.rpcFactory (mock scans) and no deps.oracleEvidenceProbes
+      // it gets no probe, so it never reaches a real network: every oracle-lag plan is refused ONCHAIN_UNATTESTED.
+      const oracleEvidence = deps.oracleEvidence ?? liveOracleLagEvidenceFromConfig({
+        cfg: cfg.oracleLag, sample: args.offlineSample, fetchImpl: deps.fetchImpl ?? globalThis.fetch,
+        probes: deps.oracleEvidenceProbes ?? (deps.rpcFactory ? [] : null), refStream: () => refStream, now,
+      });
       const lastAlerts = new Map();
       const rateHistory = new Map();
       const decimalsCache = deps.decimalsCache ?? new Map();
@@ -1635,7 +1648,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
             decimalsCache,
             triggerSource: triggeredByWs ? "ws_ref_stream" : "http_poll",
             live,
-            oracleEvidence: deps.oracleEvidence ?? null,
+            oracleEvidence,
             headLivenessFor: deps.headLivenessFor ?? null,
           });
         },

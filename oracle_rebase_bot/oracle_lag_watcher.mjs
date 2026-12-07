@@ -62,6 +62,7 @@ export const TRIGGER_BOTH = "DEVIATION_AND_HEARTBEAT";
 export const BUNDLE_LIQUIDATION_BACKRUN = "LIQUIDATION_BACKRUN";
 export const BUNDLE_PMM_BACKRUN = "PMM_ORACLE_BACKRUN";
 
+const PYTH_HISTORY_MAX = 64; // ~25 s of one Hermes feed at 400 ms: covers the block time a scan reads at
 export const SUPPORTED_WS_REF_PROTOCOLS = Object.freeze(new Set(["hyperliquid_allmids", "pyth_hermes", "cex_ticker"]));
 const WS_LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const DECIMAL_POS_RE = /^\d+(?:\.\d+)?$/;
@@ -180,6 +181,7 @@ export function createLiveRefPriceStreamAdapter({
       active: false,
       protocol: proto,
       getFreshMids: () => ({ source: `ws_${proto}`, mids: {} }),
+      getFreshPythQuotes: () => ({}),
       close: () => {},
       stats: () => ({
         active: false,
@@ -211,13 +213,18 @@ export function createLiveRefPriceStreamAdapter({
   let rejectedPublishTime = 0;
   let errorCount = 0;
 
-  function applyMid(symbol, priceWad, recvMonoBig, providerPublishTimeS = null, frameConn = null) {
+  function applyMid(symbol, priceWad, recvMonoBig, providerPublishTimeS = null, frameConn = null, pyth = null) {
     if (!symbol || typeof priceWad !== "bigint" || priceWad <= 0n) return false;
+    // W69: the last PYTH_HISTORY_MAX accepted Hermes frames of this symbol with their exact fields (ascending publish
+    // time: an out-of-order frame was rejected above), so evidence can pair a block with the quote as of its time
+    const prevHist = cache.get(symbol.toUpperCase())?.pythHist ?? [];
+    const pythHist = pyth ? [...prevHist.slice(1 - PYTH_HISTORY_MAX), { ...pyth, publishTimeS: providerPublishTimeS, recvMonoMs: recvMonoBig }] : [];
     cache.set(symbol.toUpperCase(), {
       priceWad,
       recvMonoMs: recvMonoBig,
       providerPublishTimeS,
       conn: frameConn,
+      pythHist,
     });
     updatesApplied++;
     return true;
@@ -229,9 +236,12 @@ export function createLiveRefPriceStreamAdapter({
     const sym = idToSym.get(idKey);
     const pObj = feed.price;
     if (!sym || !pObj || typeof pObj !== "object") return false;
-    const rawPx = String(pObj.price ?? "");
-    const rawConf = String(pObj.conf ?? "0");
-    const expo = Number(pObj.expo);
+    // Hermes sends price and conf as decimal strings and expo as a JSON integer. Nothing is defaulted or coerced: a
+    // missing / null conf is NOT 0 (that would pass every confidence gate), and a null / "" / false / [] expo is NOT 0.
+    if (typeof pObj.price !== "string" || typeof pObj.conf !== "string" || typeof pObj.expo !== "number") return false;
+    const rawPx = pObj.price;
+    const rawConf = pObj.conf;
+    const expo = pObj.expo;
     if (!INT_SIGNED_RE.test(rawPx) || !/^\d{1,38}$/.test(rawConf) || !Number.isSafeInteger(expo)) return false;
     const price = BigInt(rawPx);
     const conf = BigInt(rawConf);
@@ -267,7 +277,7 @@ export function createLiveRefPriceStreamAdapter({
       frameConn.seen.add(idKey);
       if (frameConn.baselineS === null || pub > frameConn.baselineS) frameConn.baselineS = pub;
     }
-    return applyMid(sym, priceWad, recvMonoBig, pub, frameConn);
+    return applyMid(sym, priceWad, recvMonoBig, pub, frameConn, { priceId: `0x${idKey}`, price, conf, expo });
   }
 
   function processFrame(rawData, frameConn = null) {
@@ -486,6 +496,29 @@ export function createLiveRefPriceStreamAdapter({
   }
 
   /**
+   * W69: per symbol, the NEWEST held Hermes quote with publish_time <= atOrBeforeS (any, when null) that passes every
+   * getFreshMids check, with the publisher's exact fields: { SYMBOL: { priceId, price, conf, expo, publishTimeS,
+   * heldMs } } (BigInt except expo). Only pyth_hermes frames are held here.
+   */
+  function getFreshPythQuotes({ nowMs: evalNowMs = nowMs(), maxAgeMs = 15_000n, atOrBeforeS = null } = {}) {
+    const nowBig = BigInt(Math.floor(evalNowMs));
+    const maxAgeBig = typeof maxAgeMs === "bigint" ? maxAgeMs : BigInt(maxAgeMs);
+    const m = monoNow();
+    const out = {};
+    for (const [sym, entry] of cache.entries()) {
+      for (let i = entry.pythHist.length - 1; i >= 0; i--) {
+        const { recvMonoMs, ...q } = entry.pythHist[i];
+        if (atOrBeforeS !== null && q.publishTimeS > atOrBeforeS) continue;
+        const heldMs = holdAgeMs({ recvMonoMs }, m);
+        if (!entryFresh({ providerPublishTimeS: q.publishTimeS }, nowBig, heldMs, maxAgeBig)) break; // older ones are older still
+        out[sym] = { ...q, heldMs };
+        break;
+      }
+    }
+    return out;
+  }
+
+  /**
    * Head-liveness WITNESSES: [{ timeS, heldMs }], the publisher's own publish_time of quotes that (1) pass every check
    * getFreshMids applies (received within maxAgeMs; publish_time neither stale nor ahead of this PC), (2) arrived on
    * the CURRENT connection, and (3) are strictly newer than every publish_time of that connection's first frames (the
@@ -526,6 +559,7 @@ export function createLiveRefPriceStreamAdapter({
     active: true,
     protocol: proto,
     getFreshMids,
+    getFreshPythQuotes,
     trustedTimes,
     close,
     stats: () => ({
@@ -940,6 +974,9 @@ function parseOptionalJsonObject(name, raw) {
   return parsed;
 }
 
+/** The opportunity id of each feeds-file row (the scan and the evidence supplier derive it the same way). */
+export const oracleLagFeedIds = (feeds, chainName) => feeds.map((f, idx) => f.opportunityId || `oracle-${chainName}-${String(f.asset || "").toLowerCase()}-${idx}`);
+
 /**
  * Head-liveness witnesses a reference stream holds: the stream's own `trustedTimes()` (the Hermes adapter: fresh,
  * post-connect-snapshot publish times only), else none. A stream without publisher times (allMids, CEX tickers)
@@ -1313,7 +1350,7 @@ export async function scanOracleLag({
     }
 
     const nowBigMs = BigInt(nowMs);
-    const ids = feeds.map((f, idx) => f.opportunityId || `oracle-${chainName}-${String(f.asset || "").toLowerCase()}-${idx}`);
+    const ids = oracleLagFeedIds(feeds, chainName);
     assertUniqueOpportunityIds(ids, "feeds file");
     const results = feeds.map((f, idx) => {
       const assetKey = String(f.asset || "").toUpperCase();
