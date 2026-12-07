@@ -19,6 +19,7 @@ import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
 import * as SG from "../../../keepers_evm/evm_live_signer.mjs";
 import { GWEI, RPC_URL, RPC_URL_B, armedEnv, createMockEvm as createMockEvmAt, headHashOf, tempDir, word, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import { eulerProfitTokenProblems, evcSubAccount, hiddenEdgesLiveSpec, quorumEthCall } from "../../hidden_edges_live_plans.mjs";
+import { signerQuorumEnforced } from "./armed_morpho_fixture.mjs";
 import { buildConfig, openHiddenEdgesLive } from "../../hidden_edges_runner.mjs";
 import { ABI as MORPHO_ABI, BORROW_EVENT_SIG, discoverMarketBorrowersBounded } from "../../morpho_preliq_watcher.mjs";
 import { FN_AGGREGATE3, MULTICALL3_ADDRESS, abiDecode, abiEncode, createCircuitBreaker, defineFn, eventTopic, makeFailoverRpc, openScanQuorum, toQuantity } from "../../rpc_and_safety.mjs";
@@ -493,14 +494,7 @@ describe("W69 r2 #824: the signer-plane proof is judged at submit time, and any 
 
 // ---- #824 P1-2: the shared signer's fee and gas limit (keepers_evm #827 signer quorum) --------------------------------
 /** Whether the shared signer has keepers_evm #827's quorumProviders (it refuses 0 before anything else when it does). */
-const SIGNER_QUORUM_AVAILABLE = await (async () => {
-  try {
-    await SG.openEvmLiveSession({ config: { chains: new Map() }, stateDir: tempDir("apex-w69-he-q827-"), deps: { quorumProviders: 0, haltFiles: [], lockDir: tempDir("apex-w69-he-q827-lk-") } });
-  } catch (err) {
-    return /quorumProviders/.test(String(err?.message));
-  }
-  return false;
-})();
+const SIGNER_QUORUM_AVAILABLE = await signerQuorumEnforced();
 
 describe("W69 r2 #824 P1-2: the shared signer is opened with a 2-provider quorum (keepers_evm #827)", () => {
   it("openHiddenEdgesLive asks the signer for quorumProviders 2 over distinct provider keys (deps.live cannot lower it)", async () => {
@@ -517,14 +511,17 @@ describe("W69 r2 #824 P1-2: the shared signer is opened with a 2-provider quorum
     assert.equal(seen.providerKeyOf("https://a.onehost.io/k"), seen.providerKeyOf("https://b.onehost.io/k"), "one registrable domain is one witness");
   });
 
-  it("with #827: one endpoint's gas estimate or later base fee never moves the signed transaction", { skip: SIGNER_QUORUM_AVAILABLE ? false : "keepers_evm #827 (quorumProviders) is not on this base yet" }, async () => {
+  it("with #827: one endpoint's gas estimate or later base fee is refused, never signed", { skip: SIGNER_QUORUM_AVAILABLE ? false : "keepers_evm #827 (quorumProviders) is not on this base yet" }, async () => {
     const signed = async (rewrite) => withSession({ rewrite }, async (live) => (await morphoCycle(live)).results ?? []);
     const terms = (results) => results.filter((r) => r.outcome === "BROADCAST").map((r) => [r.gasLimit, r.maxFeePerGas, r.maxPriorityFeePerGas]);
     const honest = terms(await signed(() => null));
     assert.deepEqual(honest, [["300000", "15000000000", "5000000000"]]);
-    // provider 1 alone answers a 48,000 gas estimate: the signed limit is the agreed one (before #827: 48,000-based)
+    // provider 1 alone answers a 48,000 gas estimate (before #827: a 48,000-based limit was signed). #827 round 2
+    // requires the estimates to agree within 2%: the lone lie is refused, nothing signed (not signed at the baseline)
     const estimate = await signed((host, body) => (host === HOST_1 && body.method === "eth_estimateGas" ? { result: toQuantity(48_000n) } : null));
-    assert.deepEqual(terms(estimate), honest, JSON.stringify(estimate));
+    assert.deepEqual(terms(estimate), [], JSON.stringify(estimate));
+    assert.deepEqual(estimate.map((r) => r.outcome), ["SIMULATION_FAILED"], JSON.stringify(estimate));
+    assert.match(estimate[0].reason, /^ESTIMATE_PROVIDER_DISAGREEMENT: /);
     // provider 1 answers the armed boundary honestly, then a 3 gwei base fee to the signer's own head read (before
     // #827: a 13 gwei cap was signed): refused, nothing signed
     let latestReads = 0;

@@ -1,8 +1,10 @@
 /**
- * Shared offline 2-provider scan + signer fixture for armed `runCycle` tests (`wave58_live_signer`, `w69_realized_profit_status`, `w69_status_truth`).
+ * Shared offline 2-provider scan + signer fixture for armed `runCycle` tests (`wave58_live_signer`, `w69_realized_profit_status`, `w69_status_truth`), and the signer-quorum probe (`signerQuorumEnforced`).
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { openEvmLiveSession } from "../../../keepers_evm/evm_live_signer.mjs";
 import { GWEI, RPC_URL, RPC_URL_B, headHashOf, word } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import { ABI as EULER_ABI } from "../../euler_evc_scanner.mjs";
 import { ABI as MORPHO_ABI, SECONDS_PER_YEAR } from "../../morpho_preliq_watcher.mjs";
@@ -111,4 +113,22 @@ export function armedScanFixture(dir, { headNumber = 24_000_000n, nowMs = 1_800_
   });
   const rpcFor = (_name, scfg) => (!scfg?.enabled || !scfg.rpcUrls?.length ? null : makeFailoverRpc(scfg.rpcUrls, { expectChainId: scfg.chainId, clientFactory: (u) => node(u) }));
   return { env, rpcFor };
+}
+
+/**
+ * Whether the shared signer enforces keepers_evm #827's signer quorum (`deps.quorumProviders`): with it, 0 is refused
+ * before anything opens; without it the option is ignored and an empty session opens (closed here). Tests whose
+ * expectations change once the quorum is enforced branch on this, so they hold both before and after #827 lands.
+ */
+export async function signerQuorumEnforced() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-w69-he-q827-"));
+  try {
+    const session = await openEvmLiveSession({ config: { chains: new Map() }, stateDir: path.join(dir, "state"), deps: { quorumProviders: 0, haltFiles: [], lockDir: path.join(dir, "locks") } });
+    session?.close?.();
+    return false;
+  } catch (err) {
+    return /quorumProviders/.test(String(err?.message));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
