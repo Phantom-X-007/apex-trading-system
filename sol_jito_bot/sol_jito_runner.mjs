@@ -2422,15 +2422,27 @@ export function solPushBusConfig(env = process.env) {
 }
 
 /**
+ * W69 r3 (#779): how long after the last account delta (`sol_delta`, changed or not) the bus's other topics (slot heartbeats,
+ * meme frames, logs) still count as proof that the push is live. A relay that streams slots but no account (subscribed to
+ * nothing, a wrong program id, an x-token the account stream refuses) never proves it: the poll fallback keeps running.
+ */
+export const SOL_PUSH_DELTA_LIVENESS_MS = 10_000;
+
+/**
  * Push trigger over the relay bus. A changed account delta (`sol_delta`) wakes a cycle (wake-up only: every cycle takes
- * its own single-slot RPC snapshot); every other topic (slot heartbeats, meme frames, logs) only proves the stream live.
+ * its own single-slot RPC snapshot); every other topic (slot heartbeats, meme frames, logs) only proves the stream live,
+ * and (W69 r3) only within `deltaLivenessMs` of the last sol_delta: slot heartbeats alone never mark the push healthy.
  * W68 round 4: no sequence bookkeeping (a relay reconnect restarting its seq can never wedge the trigger). A socket close
  * marks the stream down at once and no event for 2 s marks it stale: either way the poll timer (its own setInterval)
  * runs cycles again and keeper_status.json reports soakMetrics.pushTrigger.healthy=false. Wake-driven cycles are spaced
  * at least `minWakeSpacingMs` apart. Every candidate still passes the snapshot slot-freshness and
  * SOL_JITO_OPPORTUNITY_MAX_AGE_MS gates.
  */
-export function createSolPushTrigger({ busConfig = null, pollMs = null, onTrigger = () => {}, log = () => {}, now = Date.now, connectImpl = undefined, minWakeSpacingMs = undefined } = {}) {
+export function createSolPushTrigger({ busConfig = null, pollMs = null, onTrigger = () => {}, log = () => {}, now = Date.now, connectImpl = undefined, minWakeSpacingMs = undefined, deltaLivenessMs = SOL_PUSH_DELTA_LIVENESS_MS } = {}) {
+  const livenessMs = Number(deltaLivenessMs);
+  if (!Number.isSafeInteger(livenessMs) || livenessMs <= 0) throw new RangeError("deltaLivenessMs must be a positive integer");
+  let lastDeltaMs = null;
+  let unprovenEvents = 0; // non-delta events that arrived with no recent delta (a slot-only stream)
   const gate = busConfig ? createPushHeadGate({ label: "relay_event_bus", unit: "bus_event", expectedIntervalMs: 400, staleAfterMs: 2_000, requireSeq: false, now }) : null;
   const set = createPushTriggerSet({ gates: [gate], coversAllChains: true, pollMs, now, ...(minWakeSpacingMs !== undefined ? { minWakeSpacingMs } : {}) });
   SOL_JITO_SOAK_METRICS.attachPushTrigger(() => set.health());
@@ -2442,6 +2454,12 @@ export function createSolPushTrigger({ busConfig = null, pollMs = null, onTrigge
         ...(connectImpl ? { connectImpl } : {}),
         onClose: () => gate.markDown(),
         onEvent: ({ topic, payload }) => {
+          const t = Number(now());
+          if (topic === "sol_delta") lastDeltaMs = t;
+          else if (lastDeltaMs === null || !(t - lastDeltaMs <= livenessMs)) {
+            unprovenEvents += 1;
+            return; // a heartbeat with no account delta behind it proves nothing about the deltas the bot waits for
+          }
           const trigger = topic === "sol_delta" && payload?.contentChanged !== false;
           if (gate.offer({ topic }, { trigger })) {
             set.notePush();
@@ -2467,6 +2485,8 @@ export function createSolPushTrigger({ busConfig = null, pollMs = null, onTrigge
       pollDue = true;
       return true;
     },
+    /** W69 r3: the delta-liveness view (non-delta events ignored for want of a recent sol_delta). */
+    liveness: () => ({ lastDeltaMs, deltaLivenessMs: livenessMs, unprovenEvents }),
     close: () => bus?.close(),
   };
 }

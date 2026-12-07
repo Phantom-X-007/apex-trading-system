@@ -42,10 +42,16 @@ every `--interval-ms` (400); a failed fetch writes no snapshot (the old one ages
    `_COMMITMENT`, `_MEME_FEED`, `_ENDPOINT`, `_X_TOKEN`), the writer its three; a key-file path (`SOL_RELAY_KEYFILE`,
    `_SIGNER_FILE`, `_ID_JSON`, ...) reaches neither. No `*_ARMED` variable at all (not even "0"), no secret-named
    variable except the relay's own `SOL_RELAY_X_TOKEN` (a secret name, never an "own URL"), and no private-key material
-   ANYWHERE in a value under any name (`containsPrivateKeyMaterial`, checked before every exception: PEM, JSON keypair,
-   80-92 base58, 0x / bare hex64 / hex128, `suiprivkey1`, a 12-24 word mnemonic in any case; trimmed, URL-decoded,
-   unanchored, so a key appended to a provider URL or inside JSON is caught; 32-44 base58 pubkeys, UUID / opaque
-   x-tokens and api-key URLs pass). The relay keeps its own refusal (`enforceRelayDisarmed`), which an absent flag
+   ANYWHERE in a value under any name. Round 3 (#779): key material is recognised by EXACT MATCH, not by shape (a 64-hex
+   Yellowstone x-token and a 32-byte hex key are the same shape). `collectHostKeyIndex` reads every signing key the host
+   configures for any bot (inline `*_PRIVATE_KEY` / `*_KEY` values and the files behind `*_PRIVATE_KEY_FILE`,
+   `APEX_SOL_KEYPAIR_FILE`, `APEX_SUI_PRIVATE_KEY_FILE`, `*_KEYSTORE`, ...; never an API-key / token / UUID name), parses
+   each to raw bytes (seed, Sui flag || seed, 64-byte keypair) and fingerprints them in hex, base58, base64 / base64url,
+   decimal byte list and `suiprivkey` bech32; public keys are never fingerprints. A value is unwrapped (NFKC, zero-width
+   characters, JSON `\u` escapes, %XX up to 4 levels, lower-case / whitespace-free copies) and refused when any
+   fingerprint is a substring, when it names a configured key file, or on the three unambiguous shapes (PEM block,
+   `suiprivkey1`, 12-24 word mnemonic). The key buffers are zeroed after fingerprinting; an unreadable key file is
+   reported by variable NAME and skipped. The relay keeps its own refusal (`enforceRelayDisarmed`), which an absent flag
    passes, so it runs next to armed bots without ever seeing their flags.
 2. `allowLive` on a sidecar is a config error; a sidecar never counts as an armed bot, never takes the gas floor and
    never touches a signer lock.
@@ -58,7 +64,11 @@ every `--interval-ms` (400); a failed fetch writes no snapshot (the old one ages
 6. Wiring is typed (`assertSolanaFeedWiring`, before anything spawns): each bus side is `{kind: "port", port 1..65535}`
    or `{kind: "socket", path}` (resolved against the root). Refused: `_PORT` and `_SOCKET` both set on one side, a port
    that is 0 / out of range / not an integer, relay + `sol_jito_bot` with either side unset or different in kind or
-   value, and the writer + `sol_jito_bot` with `SOL_JITO_PRODUCER=0`.
+   value, and the writer + `sol_jito_bot` with `SOL_JITO_PRODUCER=0`. Round 3: nothing is dropped silently. A variable of
+   a sidecar's closed list that is set but would not reach it (for ANY filter) fails the start, naming the variable and
+   a reason code (`CONFIGURED_SIGNING_KEY`, `KEY_FILE_PATH`, `PEM_PRIVATE_KEY`, `SUI_PRIVATE_KEY`, `MNEMONIC`,
+   `TELEGRAM_TOKEN`), never the value; the relay needs `SOL_RELAY_ENDPOINT`, the writer `SOL_JITO_SNAPSHOT_RPC_URLS`, and
+   a relay feeding `sol_jito_bot` needs `SOL_RELAY_PROGRAMS` or `SOL_RELAY_ACCOUNTS`.
 7. `--once` is bounded for both: the writer runs `--once`, the relay `--duration-sec 1` (a one-second run of the same
    live stream under the Lane A supervised mode, then a clean stop), so a `--once --profile eu-solana-push` smoke
    finishes instead of waiting for `ONCE_TIMEOUT`.
@@ -69,6 +79,7 @@ every `--interval-ms` (400); a failed fetch writes no snapshot (the old one ages
 |---|---|---|
 | relay crash | bus socket closes; status heartbeat stops | push gate down at once -> poll (1 s); supervisor respawns relay |
 | relay hang / upstream stream dead | no bus events | bus stale after 2 s -> poll; hung process -> deadman restart after 15 s |
+| relay streams slots but no account delta | heartbeats only | heartbeats count only within 10 s of the last `sol_delta` (`SOL_PUSH_DELTA_LIVENESS_MS`): push unhealthy -> poll |
 | relay restart (seq resets) | new connection | #769 gate keeps no seq state: resumes push, nothing wedged |
 | writer crash / RPC down | snapshot stops updating | `POOL_SNAPSHOT_STALE` after 2 s: zero candidates, never stale prices |
 | torn snapshot write | impossible: temp file + rename | — |

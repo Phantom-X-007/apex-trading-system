@@ -146,8 +146,9 @@ describe("W69 Solana feed sidecars: supervisor entries", () => {
 
   it("inconsistent wiring is refused before any spawn: bus mismatch, a second snapshot writer, a writer without config", async () => {
     const cfg = fleet.resolveConfig({ profile: "eu-solana-push" });
-    const ok = { SOL_RELAY_EVENT_BUS_PORT: "7311", SOL_JITO_EVENT_BUS_PORT: "7311", SOL_JITO_SNAPSHOT_CONFIG: "c.json", SOL_JITO_POOL_SNAPSHOT_FILE: "s.json" };
-    assert.deepEqual(fleet.assertSolanaFeedWiring(cfg, ok), { relay: true, writer: true, relayBus: { kind: "port", port: 7311 }, botBus: { kind: "port", port: 7311 } });
+    // W69 r3: a complete push host also names the relay endpoint, its subscription and the writer's RPC list
+    const ok = { SOL_RELAY_EVENT_BUS_PORT: "7311", SOL_JITO_EVENT_BUS_PORT: "7311", SOL_JITO_SNAPSHOT_CONFIG: "c.json", SOL_JITO_POOL_SNAPSHOT_FILE: "s.json", SOL_RELAY_ENDPOINT: "https://eu.laserstream.example.invalid", SOL_RELAY_PROGRAMS: "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc", SOL_JITO_SNAPSHOT_RPC_URLS: "https://eu-sol.example.invalid" };
+    assert.deepEqual(fleet.assertSolanaFeedWiring(cfg, ok), { relay: true, writer: true, relayBus: { kind: "port", port: 7311 }, botBus: { kind: "port", port: 7311 }, hostKeys: { keys: 0, unreadable: [] } });
     assert.throws(() => fleet.assertSolanaFeedWiring(cfg, { ...ok, SOL_JITO_EVENT_BUS_PORT: "7312" }), /must equal the relay/);
     assert.throws(() => fleet.assertSolanaFeedWiring(cfg, { ...ok, SOL_JITO_EVENT_BUS_PORT: "" }), /is unset: the bot would silently poll/);
     assert.throws(() => fleet.assertSolanaFeedWiring(cfg, { ...ok, SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE: "w.json" }), /both write/);

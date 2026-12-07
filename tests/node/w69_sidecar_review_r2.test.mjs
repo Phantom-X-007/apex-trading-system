@@ -19,6 +19,7 @@ import { after, describe, it } from "node:test";
 import * as fleet from "../../deploy/fleet_supervisor.mjs";
 import * as relayMod from "../../deploy/solana_laserstream_relay.mjs";
 import { assertWriterEnvReadOnly } from "../../sol_jito_bot/live_pool_snapshot_writer.mjs";
+import { base58Encode } from "../../sol_jito_bot/sol_live_tx_signer.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const tmpDirs = [];
@@ -43,7 +44,7 @@ const b58Shape = (len) => Array.from(crypto.randomBytes(len), (b) => B58_ALPHABE
 const HEX64 = crypto.randomBytes(32).toString("hex");
 const HEX128 = crypto.randomBytes(64).toString("hex");
 const SUI_PRIV = ["suiprivkey1", "q".repeat(4), crypto.randomBytes(24).toString("hex").replace(/[^a-z0-9]/g, "")].join("");
-const BASE58_KEY = b58Shape(88);
+const BASE58_KEY = base58Encode(crypto.randomBytes(64));
 const KEYPAIR_ARRAY = `[${Array.from({ length: 64 }, (_, i) => (i * 7) % 256).join(",")}]`;
 const PEM = ["-----BEGIN", "PRIVATE KEY-----"].join(" ") + "\nMC4CAQAwBQYDK2VwBCIEI\n" + ["-----END", "PRIVATE KEY-----"].join(" ");
 const WORDS = ["abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "absurd", "abuse", "access", "accident"];
@@ -57,17 +58,25 @@ const ACCOUNTS = ["So11111111111111111111111111111111111111112", "J1toso1uCk3RLm
 const pushCfg = () => fleet.resolveConfig({ profile: "eu-solana-push" });
 const relaySpec = () => pushCfg().bots.find((b) => b.id === "sol_laserstream_relay");
 const writerSpec = () => pushCfg().bots.find((b) => b.id === "sol_snapshot_writer");
-const relayEnv = (extra) => fleet.buildChildEnv(baseEnv(extra), relaySpec(), { fleetLiveArmed: true });
-const writerEnv = (extra) => fleet.buildChildEnv(baseEnv(extra), writerSpec(), { fleetLiveArmed: true });
+// W69 r3: the filter is an exact match against the keys the HOST configures, no longer a shape guess. Every key below is
+// configured for a bot on this host, so each encoding of it must be refused; the same shapes that are NOT a configured key
+// are a token / an id and pass ((a') below).
+const HOST_KEYS = { APEX_SUI_PRIVATE_KEY: HEX64, ORACLE_REBASE_PRIVATE_KEY: HEX128, APEX_SOL_PRIVATE_KEY: BASE58_KEY, MEME_JITO_PRIVATE_KEY: KEYPAIR_ARRAY };
+const relayEnv = (extra, keys = HOST_KEYS) => fleet.buildChildEnv(baseEnv({ ...keys, ...extra }), relaySpec(), { fleetLiveArmed: true });
+const writerEnv = (extra, keys = HOST_KEYS) => fleet.buildChildEnv(baseEnv({ ...keys, ...extra }), writerSpec(), { fleetLiveArmed: true });
 
-describe("W69 r2 F1: key-shaped values never reach a read-only sidecar", () => {
-  it("(a) hex64 / hex128 / suiprivkey under the relay's x-token are dropped", () => {
+describe("W69 r2 F1 (r3 contract): a configured host key never reaches a read-only sidecar", () => {
+  it("(a) a configured hex64 / hex128 key, and any suiprivkey, under the relay's x-token are dropped", () => {
     for (const val of [HEX64, `0x${HEX64}`, HEX128, SUI_PRIV]) {
       assert.equal(relayEnv({ SOL_RELAY_X_TOKEN: val }).SOL_RELAY_X_TOKEN, undefined, `x-token ${val.slice(0, 12)}...`);
     }
   });
 
-  it("(b) whitespace-padded base58 key / keypair array under the x-token are dropped", () => {
+  it("(a') r3: the same hex / base58 / array shapes that are NO configured key pass (a 64-hex x-token is a token)", () => {
+    for (const val of [HEX64, HEX128, BASE58_KEY, KEYPAIR_ARRAY]) assert.equal(relayEnv({ SOL_RELAY_X_TOKEN: val }, {}).SOL_RELAY_X_TOKEN, val);
+  });
+
+  it("(b) a whitespace-padded configured base58 key / keypair array under the x-token is dropped", () => {
     for (const val of [` ${BASE58_KEY}`, `${BASE58_KEY}\n`, `\t${KEYPAIR_ARRAY} `, `${KEYPAIR_ARRAY}\n`]) {
       assert.equal(relayEnv({ SOL_RELAY_X_TOKEN: val }).SOL_RELAY_X_TOKEN, undefined);
     }
@@ -84,7 +93,7 @@ describe("W69 r2 F1: key-shaped values never reach a read-only sidecar", () => {
     assert.equal(fleet.isSecretEnvValue(MIXED_MNEMONIC), true, "isSecretEnvValue sees any case too");
   });
 
-  it("(d) a key appended to an own provider URL (endpoint, RPC list) or embedded in JSON is dropped", () => {
+  it("(d) a configured key (or a PEM / mnemonic / suiprivkey) appended to an own provider URL or embedded in JSON is dropped", () => {
     const leaks = [
       `${PROVIDER_URL}&k=${BASE58_KEY}`,
       `${PROVIDER_URL}#${HEX64}`,
@@ -168,8 +177,10 @@ describe("W69 r2 F2: the relay's env is a closed list; key-file paths never reac
 });
 
 describe("W69 r2 F3: assertSolanaFeedWiring parses each bus side into a typed descriptor", () => {
-  const ok = { SOL_RELAY_EVENT_BUS_PORT: "7311", SOL_JITO_EVENT_BUS_PORT: "7311", SOL_JITO_SNAPSHOT_CONFIG: "c.json", SOL_JITO_POOL_SNAPSHOT_FILE: "s.json" };
-  const noBus = { SOL_JITO_SNAPSHOT_CONFIG: "c.json", SOL_JITO_POOL_SNAPSHOT_FILE: "s.json" };
+  // r3: every fixture also names what a push host now requires (relay endpoint + subscription, writer RPC list)
+  const required = { SOL_RELAY_ENDPOINT: PROVIDER_URL, SOL_RELAY_PROGRAMS: PROGRAMS, SOL_JITO_SNAPSHOT_RPC_URLS: PROVIDER_URL };
+  const ok = { ...required, SOL_RELAY_EVENT_BUS_PORT: "7311", SOL_JITO_EVENT_BUS_PORT: "7311", SOL_JITO_SNAPSHOT_CONFIG: "c.json", SOL_JITO_POOL_SNAPSHOT_FILE: "s.json" };
+  const noBus = { ...required, SOL_JITO_SNAPSHOT_CONFIG: "c.json", SOL_JITO_POOL_SNAPSHOT_FILE: "s.json" };
 
   it("both buses unset on a relay + sol_jito_bot host is refused (it used to pass as null === null)", () => {
     assert.throws(() => fleet.assertSolanaFeedWiring(pushCfg(), noBus), /is unset: the bot would silently poll/);
@@ -209,7 +220,7 @@ describe("W69 r2 F3: assertSolanaFeedWiring parses each bus side into a typed de
   it("hosts without the sidecars are untouched; a relay without sol_jito_bot needs no bus", () => {
     assert.equal(fleet.assertSolanaFeedWiring(fleet.resolveConfig({ profile: "eu-solana-meme" }), { SOL_JITO_EVENT_BUS_PORT: "0" }).relay, false);
     const relayOnly = fleet.resolveConfig({ only: ["sol_laserstream_relay", "meme_jito_bot"] });
-    assert.equal(fleet.assertSolanaFeedWiring(relayOnly, {}).relayBus, null);
+    assert.equal(fleet.assertSolanaFeedWiring(relayOnly, { SOL_RELAY_ENDPOINT: PROVIDER_URL }).relayBus, null);
   });
   // (fleet.main --run reaching assertSolanaFeedWiring before any spawn is covered in w69_solana_feed_sidecars.test.mjs; a
   // main() call here would START a real supervisor on unfixed code instead of failing.)

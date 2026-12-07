@@ -83,7 +83,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { createHmac, randomBytes } from "node:crypto";
+import { createHmac, createPrivateKey, createPublicKey, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -942,7 +942,7 @@ export const V3_EXTENDED_FLEET = Object.freeze([
 /**
  * W69: the opt-in READ-ONLY feed sidecars of the Solana host (docs/solana_feed_sidecars.md). Neither signs, holds a key or
  * reads an arming flag: their env is an allowlist (buildReadOnlySidecarEnv: no `*_ARMED` variable at all, no secret name
- * but the relay's own provider x-token, no key-shaped value), `allowLive` on them is a config error, and they take no gas
+ * but the relay's own provider x-token, no configured host key in any encoding), `allowLive` on them is a config error, and they take no gas
  * floor. Their deadman is the status heartbeat each rewrites every second (`heartbeat_ms`); a stale or dead sidecar only
  * degrades the bots to their safe path (sol_jito: poll fallback; a stale snapshot is refused, never priced).
  */
@@ -950,6 +950,8 @@ const SIDECAR_BASE_ENV = Object.freeze([/^(?:PATH|PATHEXT|HOME|USER|LOGNAME|LANG
 function sidecarSpec(o) {
   // W69 r2: every sidecar states its bounded --once argv (an empty one ran the live loop until ONCE_TIMEOUT, exit 1)
   if (!Array.isArray(o.onceArgs) || o.onceArgs.length === 0) throw new Error(`fleet_supervisor: sidecar ${o.id} has no bounded onceArgs`);
+  // W69 r3: and its CLOSED variable list (what it reads): each one set but refused fails the start (assertSolanaFeedWiring)
+  if (!Array.isArray(o.envNames) || o.envNames.length === 0) throw new Error(`fleet_supervisor: sidecar ${o.id} has no closed envNames`);
   return Object.freeze({
     hostProfile: "solana",
     gasAsset: "SOL",
@@ -963,6 +965,7 @@ function sidecarSpec(o) {
     readOnlySidecar: true,
     optIn: true,
     envAllow: Object.freeze([...SIDECAR_BASE_ENV, ...o.envAllow]),
+    envNames: Object.freeze([...(o.envNames ?? [])]),
     allowedSecretPatterns: Object.freeze([...(o.allowedSecretPatterns ?? [])]),
     ownEnvPatterns: Object.freeze([...(o.ownEnvPatterns ?? [])]),
   });
@@ -983,60 +986,429 @@ const exactNames = (names) => new RegExp(`^(?:${names.join("|")})$`);
 export const SOLANA_FEED_SIDECARS = Object.freeze([
   // --once: a bounded 1 s run of the same stream (relay --duration-sec), never an unbounded live relay that only ONCE_TIMEOUT ends.
   // The x-token is a header value, not a URL: it is an admitted secret NAME only, never an `ownEnvPatterns` credentialed URL.
-  sidecarSpec({ id: "sol_laserstream_relay", label: "Solana LaserStream / Yellowstone relay (read-only push bus + meme feed)", entry: "deploy/solana_laserstream_relay.mjs", statusFile: "relay_status.json", onceArgs: ["--duration-sec", "1"], envAllow: [exactNames(SOL_RELAY_ENV_NAMES)], allowedSecretPatterns: [/^SOL_RELAY_X_TOKEN$/], ownEnvPatterns: [/^SOL_RELAY_ENDPOINT$/] }),
-  sidecarSpec({ id: "sol_snapshot_writer", label: "Solana live pool snapshot writer (read-only RPC, atomic file)", entry: "sol_jito_bot/live_pool_snapshot_writer.mjs", statusFile: "writer_status.json", onceArgs: ["--once"], envAllow: [exactNames(SOL_SNAPSHOT_WRITER_ENV_NAMES)], ownEnvPatterns: [/^SOL_JITO_SNAPSHOT_RPC_URLS$/] }),
+  sidecarSpec({ id: "sol_laserstream_relay", label: "Solana LaserStream / Yellowstone relay (read-only push bus + meme feed)", entry: "deploy/solana_laserstream_relay.mjs", statusFile: "relay_status.json", onceArgs: ["--duration-sec", "1"], envNames: SOL_RELAY_ENV_NAMES, envAllow: [exactNames(SOL_RELAY_ENV_NAMES)], allowedSecretPatterns: [/^SOL_RELAY_X_TOKEN$/], ownEnvPatterns: [/^SOL_RELAY_ENDPOINT$/] }),
+  sidecarSpec({ id: "sol_snapshot_writer", label: "Solana live pool snapshot writer (read-only RPC, atomic file)", entry: "sol_jito_bot/live_pool_snapshot_writer.mjs", statusFile: "writer_status.json", onceArgs: ["--once"], envNames: SOL_SNAPSHOT_WRITER_ENV_NAMES, envAllow: [exactNames(SOL_SNAPSHOT_WRITER_ENV_NAMES)], ownEnvPatterns: [/^SOL_JITO_SNAPSHOT_RPC_URLS$/] }),
 ]);
 const SIDECAR_IDS = new Set(SOLANA_FEED_SIDECARS.map((b) => b.id));
 
-// W69 r2: private-key shapes found ANYWHERE in a value (unanchored, token-bounded), not only as the whole value: a key
-// appended to a provider URL, padded with whitespace, inside a JSON blob or a comma list. Token bounds keep the legitimate
-// values passing: a pubkey / mint / program id is 32-44 base58 (a 64-byte key is 80-92), a UUID x-token or api-key is
-// dash-separated hex groups, and a run of hex longer than 128 (or between 64 and 128) is no key.
-const B58 = "1-9A-HJ-NP-Za-km-z";
-const EMBEDDED_KEY_MATERIAL_RES = Object.freeze([
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i, // PEM
-  /\[\s*(?:\d{1,3}\s*,\s*){31,63}\d{1,3}\s*\]/, // JSON keypair byte array (32 or 64 bytes)
-  new RegExp(`(?<![${B58}])[${B58}]{80,92}(?![${B58}])`), // base58 64-byte Solana key
-  /(?<![0-9A-Za-z])(?:0x)?[0-9a-fA-F]{64}(?:[0-9a-fA-F]{64})?(?![0-9A-Za-z])/, // 32-byte key / seed or 64-byte Ed25519 key, 0x or bare
-  /suiprivkey1[0-9a-z]{20,}/i, // Sui bech32 private key
-  /(?<![A-Za-z])(?:[A-Za-z]{3,10}\s+){11,23}[A-Za-z]{3,10}(?![A-Za-z])/, // 12-24 word mnemonic, any case
-]);
+// W69 r3 (#779, third round on this filter): a private key cannot be recognised by the SHAPE of a value. A 64-hex
+// Yellowstone x-token and a 32-byte hex key are the same shape, and the encodings a key can hide in are unbounded, so the
+// round-1 / round-2 hex, base58, base64 and byte-array regexes both refused real tokens (silently: the relay then ran
+// without its x-token) and passed real keys (base64, the Sui keystore form, double URL-encoding, \u escapes, zero-width
+// splits). The sidecar filter now compares against the signing keys THIS HOST actually configures:
+//   1. collectHostKeyIndex() reads every signing key the parent env configures for any bot (inline *_PRIVATE_KEY / *_KEY /
+//      mnemonic-named values, and the files behind *_PRIVATE_KEY_FILE / *_KEYPAIR_FILE / *_KEY_FILE / key-path names),
+//      parses each into raw secret bytes (32-byte seed, 33-byte Sui flag || seed, 64-byte Solana keypair; from a Solana
+//      JSON array, base58, hex, base64 / base64url, a suiprivkey bech32, a sui.keystore JSON array or a PKCS#8 PEM) and
+//      builds fingerprints: each byte form in hex, base58, base64 and base64url (unpadded, so the padded form matches too),
+//      its decimal byte list, and the suiprivkey bech32. The buffers are zeroed once the fingerprints exist; an unreadable
+//      key file is recorded by NAME and skipped (the bot's own preflight refuses a missing key).
+//   2. normalizedForms() unwraps a candidate value (NFKC, zero-width / format characters stripped, JSON \u / \x escapes,
+//      %XX decoded, repeated up to SIDECAR_NORMALIZE_ROUNDS times) and adds lower-case, whitespace-free and +/space copies.
+//   3. any fingerprint found as a SUBSTRING of any form refuses the value. Exact key bytes, so a token is never refused for
+//      looking like a key, and a configured key is refused in every encoding fingerprinted.
+// Only the shape checks that cannot be a token stay: a PEM private-key block, a suiprivkey1 bech32 string and a 12-24 word
+// mnemonic (any case); plus a value naming a configured key FILE.
+const SIDECAR_NORMALIZE_ROUNDS = 4;
+const SIDECAR_MAX_KEY_FILE_BYTES = 64 * 1024;
+const SIDECAR_MAX_KEY_SOURCES = 256;
+const B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const B58_INDEX = new Map([...B58_ALPHABET].map((c, i) => [c, i]));
+const BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+const BECH32_GENERATOR = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+const PKCS8_ED25519_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
+const SPKI_ED25519_PREFIX_LEN = 12;
+// The variable names a bot reads a SIGNING key (or its file) from: <PREFIX>_PRIVATE_KEY[_FILE], APEX_SOL_KEYPAIR_FILE,
+// APEX_SUI_PRIVATE_KEY[_FILE], MEME_JITO_PRIVATE_KEY[_FILE], *_RELAY_AUTH_KEY[_FILE], APEX_OPERATOR_KEY, *_SOLVER_KEY, ...
+// Never a token / API-key / UUID name: only bytes that parse as a 32/33/64-byte key become fingerprints anyway.
+const SIGNING_KEY_NAME_RE = /PRIVATE_?KEY|PRIV_?KEY|SECRET_?KEY|KEY_?PAIR|KEY_?STORE|MNEMONIC|SEED|SIGN(?:ER|ING)_?KEY|AUTH_?KEY|KEY_?(?:FILE|PATH)|(?:SIGNER|SIGNING|WALLET)_(?:FILE|PATH)|(?:^|_)KEYS?$/i;
+// ... but an API key, access key, token, UUID or password is a provider credential, never read as a signing key: a 64-hex
+// API key a sidecar legitimately carries in its RPC URL must not become a fingerprint
+const NOT_SIGNING_KEY_NAME_RE = /API_?KEY|ACCESS_?KEY|(?:^|_)X_?TOKEN|(?:^|_)TOKEN(?:_|$)|UUID|PASS_?(?:WORD|PHRASE)/i;
+const KEY_FILE_NAME_RE = /(?:FILE|PATH|KEY_?STORE)$/i;
+const PEM_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i;
+const SUI_BECH32_RE = /suiprivkey1[0-9a-z]{20,}/gi; // the literal prefix is no token: refused even when not valid bech32
+const SUI_BECH32_TEST_RE = /suiprivkey1[0-9a-z]{20,}/i;
+const BIP39_SHAPED_MNEMONIC_RE = /(?<![A-Za-z])(?:[A-Za-z]{3,8}\s+){11,23}[A-Za-z]{3,8}(?![A-Za-z])/;
+// invisible code points a key can be split with: Unicode format characters (ZWSP, ZWNJ, ZWJ, WJ, BOM, soft hyphen, bidi
+// marks, ...), the combining grapheme joiner, Hangul fillers and variation selectors
+const INVISIBLE_RE = /[\p{Cf}͏ᅟᅠㅤﾠ︀-️\u{E0100}-\u{E01EF}]/gu;
+const ESCAPE_RE = /\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})/g;
+const KEY_TOKEN_RE = /(?:0x)?[0-9A-Za-z+/_-]{40,}={0,2}/g;
 
-/** True when `value` holds private-key material anywhere in it (also URL-decoded: `%20`, `+`). Never throws. */
-export function containsPrivateKeyMaterial(value) {
-  const s = String(value ?? "").trim();
-  if (!s) return false;
-  const forms = [s];
-  if (/[%+]/.test(s)) {
-    const plus = s.replace(/\+/g, " ");
-    forms.push(plus);
-    try {
-      forms.push(decodeURIComponent(plus));
-    } catch {
-      return true; // a value that does not even decode is treated as key-bearing (fail closed)
+function base58Encode(bytes) {
+  const digits = [0];
+  for (const byte of bytes) {
+    let carry = byte;
+    for (let i = 0; i < digits.length; i += 1) {
+      carry += digits[i] << 8;
+      digits[i] = carry % 58;
+      carry = Math.floor(carry / 58);
+    }
+    while (carry > 0) {
+      digits.push(carry % 58);
+      carry = Math.floor(carry / 58);
     }
   }
-  return forms.some((f) => EMBEDDED_KEY_MATERIAL_RES.some((re) => re.test(f)));
+  let out = "";
+  for (let i = 0; i < bytes.length && bytes[i] === 0; i += 1) out += "1";
+  for (let i = digits.length - 1; i >= 0; i -= 1) out += B58_ALPHABET[digits[i]];
+  return out;
+}
+
+function base58Decode(text) {
+  if (!text || text.length > 128) return null;
+  const bytes = [0];
+  for (const ch of text) {
+    let carry = B58_INDEX.get(ch);
+    if (carry === undefined) return null;
+    for (let i = 0; i < bytes.length; i += 1) {
+      carry += bytes[i] * 58;
+      bytes[i] = carry & 0xff;
+      carry >>= 8;
+    }
+    while (carry > 0) {
+      bytes.push(carry & 0xff);
+      carry >>= 8;
+    }
+  }
+  for (let i = 0; i < text.length && text[i] === "1"; i += 1) bytes.push(0);
+  const out = Buffer.from(bytes.reverse());
+  bytes.fill(0);
+  return out;
+}
+
+function bech32Polymod(values) {
+  let chk = 1;
+  for (const value of values) {
+    const top = chk >>> 25;
+    chk = ((chk & 0x1ffffff) << 5) ^ value;
+    for (let i = 0; i < 5; i += 1) if ((top >>> i) & 1) chk ^= BECH32_GENERATOR[i];
+  }
+  return chk >>> 0;
+}
+
+function convertBits(data, fromBits, toBits, pad) {
+  let acc = 0;
+  let bits = 0;
+  const out = [];
+  const max = (1 << toBits) - 1;
+  for (const value of data) {
+    acc = ((acc << fromBits) | value) & 0xffff;
+    bits += fromBits;
+    while (bits >= toBits) {
+      bits -= toBits;
+      out.push((acc >> bits) & max);
+    }
+  }
+  if (pad && bits > 0) out.push((acc << (toBits - bits)) & max);
+  return out;
+}
+
+/** The bech32 string (Sui `suiprivkey`) of a payload; lower case. */
+function bech32Encode(hrp, payload) {
+  const words = convertBits(payload, 8, 5, true);
+  const hrpExpanded = [...[...hrp].map((c) => c.charCodeAt(0) >> 5), 0, ...[...hrp].map((c) => c.charCodeAt(0) & 31)];
+  const polymod = bech32Polymod([...hrpExpanded, ...words, 0, 0, 0, 0, 0, 0]) ^ 1;
+  const checksum = Array.from({ length: 6 }, (_, i) => (polymod >>> (5 * (5 - i))) & 31);
+  return `${hrp}1${[...words, ...checksum].map((w) => BECH32_CHARSET[w]).join("")}`;
+}
+
+/** The payload bytes of a bech32 string (checksum not verified: a configured key is parsed, not validated), or null. */
+function bech32Payload(text) {
+  const lower = String(text).toLowerCase();
+  const sep = lower.lastIndexOf("1");
+  if (sep < 1 || lower.length - sep < 8) return null;
+  const words = [];
+  for (const ch of lower.slice(sep + 1, -6)) {
+    const w = BECH32_CHARSET.indexOf(ch);
+    if (w < 0) return null;
+    words.push(w);
+  }
+  return Buffer.from(convertBits(words, 5, 8, false));
+}
+
+/** Decodes one token (hex, base58, base64 / base64url) into every 32 / 33 / 64-byte reading it has. */
+function keyBytesFromToken(token, out) {
+  const t = String(token).trim();
+  const hex = t.replace(/^0x/i, "");
+  if (/^[0-9a-fA-F]+$/.test(hex) && (hex.length === 64 || hex.length === 66 || hex.length === 128)) out.push(Buffer.from(hex, "hex"));
+  const b58 = base58Decode(t);
+  if (b58) {
+    if (b58.length === 32 || b58.length === 64) out.push(b58);
+    else b58.fill(0);
+  }
+  if (/^[A-Za-z0-9+/_-]+={0,2}$/.test(t)) {
+    const b64 = Buffer.from(t.replace(/-/g, "+").replace(/_/g, "/"), "base64");
+    if (b64.length === 32 || b64.length === 33 || b64.length === 64) out.push(b64);
+    else b64.fill(0);
+  }
+}
+
+function keyBytesFromJson(value, out, depth = 0) {
+  if (depth > 6 || out.length > SIDECAR_MAX_KEY_SOURCES) return;
+  if (Array.isArray(value)) {
+    if ((value.length === 32 || value.length === 64) && value.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+      out.push(Buffer.from(value));
+      return;
+    }
+    for (const v of value) keyBytesFromJson(v, out, depth + 1);
+  } else if (value && typeof value === "object") {
+    for (const v of Object.values(value)) keyBytesFromJson(v, out, depth + 1);
+  } else if (typeof value === "string") {
+    keyBytesFromText(value, out, depth + 1);
+  }
+}
+
+/** Every raw key reading of a key's text (an inline value or a key file's content). Never throws. */
+function keyBytesFromText(text, out, depth = 0) {
+  const t = String(text ?? "").trim();
+  if (!t || t.length > SIDECAR_MAX_KEY_FILE_BYTES) return;
+  if (PEM_BLOCK_RE.test(t)) {
+    try {
+      const d = createPrivateKey(t).export({ format: "jwk" }).d;
+      if (d) out.push(Buffer.from(d, "base64url"));
+    } catch {
+      // not a key node:crypto reads: the PEM shape check still refuses the block itself
+    }
+  }
+  if (depth < 6 && /^[[{"]/.test(t)) {
+    try {
+      keyBytesFromJson(JSON.parse(t), out, depth);
+    } catch {
+      // not JSON: the token scan below still reads it
+    }
+  }
+  for (const m of t.matchAll(SUI_BECH32_RE)) {
+    const p = bech32Payload(m[0]);
+    if (p && p.length === 33) out.push(p);
+    else p?.fill(0);
+  }
+  for (const m of t.matchAll(KEY_TOKEN_RE)) keyBytesFromToken(m[0], out);
+}
+
+const ed25519PublicKey = (seed) => {
+  const der = Buffer.concat([PKCS8_ED25519_PREFIX, seed]);
+  try {
+    return Buffer.from(createPublicKey(createPrivateKey({ key: der, format: "der", type: "pkcs8" })).export({ format: "der", type: "spki" }).subarray(SPKI_ED25519_PREFIX_LEN));
+  } catch {
+    return null;
+  } finally {
+    der.fill(0);
+  }
+};
+
+/** The fingerprints of one raw key: its seed, Sui flag || seed and 64-byte keypair forms, each in every encoding. */
+function addKeyFingerprints(raw, fingerprints) {
+  const forms = [];
+  const seed = Buffer.from(raw.length === 33 ? raw.subarray(1) : raw.subarray(0, 32));
+  const pub = ed25519PublicKey(seed);
+  forms.push(seed, Buffer.concat([Buffer.from([0]), seed]));
+  if (pub) forms.push(Buffer.concat([seed, pub]));
+  if (raw.length === 33 || raw.length === 64) forms.push(Buffer.from(raw));
+  for (const f of forms) {
+    fingerprints.add(f.toString("hex"));
+    fingerprints.add(base58Encode(f));
+    fingerprints.add(f.toString("base64").replace(/=+$/, ""));
+    fingerprints.add(f.toString("base64url"));
+    fingerprints.add([...f].join(","));
+    if (f.length === 33) fingerprints.add(bech32Encode("suiprivkey", f));
+  }
+  for (const f of forms) f.fill(0);
+  seed.fill(0);
+  pub?.fill(0);
 }
 
 /**
- * The whole env of a read-only sidecar: allowlisted names only, then (whatever the allowlist says) no arming flag of any
- * kind, no secret-named variable outside `allowedSecretPatterns`, and no secret-shaped value except a credentialed URL under
- * `ownEnvPatterns` (a provider endpoint). Plus the supervisor's own markers and the sidecar's state directory.
+ * W69 r3: the signing keys the host configures for ANY bot, as fingerprints. `exclude` = names never read as a key (the
+ * sidecars' own variables). Returns { fingerprints, keyFiles, keys, unreadable }: `keys` counts the parsed key readings,
+ * `unreadable` lists the NAMES whose key file could not be read (never a path or a value). Never throws.
  */
-export function buildReadOnlySidecarEnv(parentEnv, spec) {
+export function collectHostKeyIndex(parentEnv, { exclude = [], cwd = process.cwd(), readFile = (p) => fs.readFileSync(p) } = {}) {
+  const fingerprints = new Set();
+  const keyFiles = new Set();
+  const unreadable = [];
+  const allRaws = [];
+  let keys = 0;
+  const skip = new Set(exclude.map((n) => String(n).toUpperCase()));
+  const readKeyFile = (name, p) => {
+    const resolved = path.resolve(cwd, p);
+    keyFiles.add(process.platform === "win32" ? resolved.toLowerCase() : resolved);
+    let buf = null;
+    try {
+      buf = readFile(resolved);
+      if (buf.length > SIDECAR_MAX_KEY_FILE_BYTES) {
+        unreadable.push(name);
+        return null;
+      }
+      return buf.toString("utf8");
+    } catch {
+      unreadable.push(name);
+      return null;
+    } finally {
+      buf?.fill?.(0);
+    }
+  };
+  for (const [name, value] of Object.entries(parentEnv ?? {})) {
+    if (value === undefined || value === null) continue;
+    const up = String(name).toUpperCase();
+    if (skip.has(up) || !SIGNING_KEY_NAME_RE.test(up) || NOT_SIGNING_KEY_NAME_RE.test(up)) continue;
+    const text = String(value).trim();
+    if (!text) continue;
+    const raws = [];
+    if (KEY_FILE_NAME_RE.test(up)) {
+      const content = readKeyFile(name, text);
+      if (content !== null) keyBytesFromText(content, raws);
+    } else {
+      keyBytesFromText(text, raws);
+      // an inline-named variable that holds a path (APEX_SUI_KEYSTORE=/root/.sui/sui.keystore) is read as one
+      if (raws.length === 0 && !/[\r\n]/.test(text) && /[\\/]/.test(text) && !text.includes("://")) {
+        const content = readKeyFile(name, text);
+        if (content !== null) keyBytesFromText(content, raws);
+      }
+    }
+    allRaws.push(...raws);
+  }
+  // A key file can hold its PUBLIC key too ({"publicKey": "<base58>", ...}); a public key is no secret and a sidecar may
+  // name it (SOL_RELAY_ACCOUNTS = the bot's own wallet), so a 32-byte reading equal to any derived public key is dropped.
+  const publicKeys = new Set();
+  for (const raw of allRaws) {
+    const seed = raw.length === 33 ? raw.subarray(1) : raw.subarray(0, 32);
+    const seedCopy = Buffer.from(seed);
+    const pub = ed25519PublicKey(seedCopy);
+    seedCopy.fill(0);
+    if (pub) publicKeys.add(pub.toString("hex"));
+    pub?.fill(0);
+    if (raw.length === 64) publicKeys.add(raw.subarray(32).toString("hex"));
+  }
+  for (const raw of allRaws.slice(0, SIDECAR_MAX_KEY_SOURCES)) {
+    if (raw.length === 32 && publicKeys.has(raw.toString("hex"))) continue;
+    addKeyFingerprints(raw, fingerprints);
+    keys += 1;
+  }
+  for (const raw of allRaws) raw.fill(0);
+  // ... and no fingerprint may match a public key's text either: the base58 of a 32-byte public key also decodes as base64
+  // to 33 bytes, whose base64 fingerprint IS that public key's text
+  const publicTexts = [];
+  for (const hex of publicKeys) {
+    const pub = Buffer.from(hex, "hex");
+    for (const t of [hex, base58Encode(pub), pub.toString("base64"), pub.toString("base64url"), [...pub].join(",")]) publicTexts.push(t, t.toLowerCase());
+  }
+  for (const fp of [...fingerprints]) if (publicTexts.some((t) => t.includes(fp))) fingerprints.delete(fp);
+  return { fingerprints, keyFiles, keys, unreadable, cwd };
+}
+
+function tolerantUrlDecode(s) {
+  return s.replace(/(?:%[0-9a-fA-F]{2})+/g, (m) => {
+    try {
+      return decodeURIComponent(m);
+    } catch {
+      return m.replace(/%([0-9a-fA-F]{2})/g, (e, h) => (parseInt(h, 16) < 0x80 ? String.fromCharCode(parseInt(h, 16)) : e));
+    }
+  });
+}
+
+function unescapeOnce(s) {
+  return s.replace(ESCAPE_RE, (m, cp, u, x) => {
+    const n = parseInt(cp ?? u ?? x, 16);
+    if (cp !== undefined) return n <= 0x10ffff ? String.fromCodePoint(n) : m;
+    return String.fromCharCode(n);
+  });
+}
+
+/**
+ * Every form a value can hide a key in, unwrapped: NFKC, invisible characters stripped, \u / \x escapes, %XX (one level
+ * per round, up to SIDECAR_NORMALIZE_ROUNDS), each also lower-case, whitespace / control-free, and with + and space swapped.
+ */
+export function normalizedForms(value) {
+  const unwrapped = new Set();
+  let cur = String(value ?? "");
+  for (let round = 0; round <= SIDECAR_NORMALIZE_ROUNDS; round += 1) {
+    unwrapped.add(cur);
+    const next = tolerantUrlDecode(unescapeOnce(cur.normalize("NFKC").replace(INVISIBLE_RE, "")));
+    if (next === cur) break;
+    cur = next;
+  }
+  const out = new Set();
+  for (const f of unwrapped) {
+    for (const g of [f, f.replace(/[\s\p{Cc}]+/gu, ""), f.replace(/ /g, "+"), f.replace(/\+/g, " ")]) {
+      out.add(g);
+      out.add(g.toLowerCase());
+    }
+  }
+  return [...out];
+}
+
+/**
+ * Why a sidecar value must not reach the child, or null: CONFIGURED_SIGNING_KEY (a host key, any fingerprinted encoding),
+ * KEY_FILE_PATH (names a configured key file), PEM_PRIVATE_KEY, SUI_PRIVATE_KEY, MNEMONIC. A reason code only, never the value.
+ */
+export function sidecarKeyMaterialReason(value, keyIndex = null) {
+  const s = String(value ?? "");
+  if (!s.trim()) return null;
+  const forms = normalizedForms(s);
+  if (keyIndex && keyIndex.fingerprints.size > 0) {
+    for (const f of forms) for (const fp of keyIndex.fingerprints) if (f.includes(fp)) return "CONFIGURED_SIGNING_KEY";
+  }
+  if (keyIndex && keyIndex.keyFiles.size > 0) {
+    for (const piece of s.split(/[,;\s]+/)) {
+      if (!piece) continue;
+      const p = path.resolve(keyIndex.cwd ?? process.cwd(), piece);
+      if (keyIndex.keyFiles.has(process.platform === "win32" ? p.toLowerCase() : p)) return "KEY_FILE_PATH";
+    }
+  }
+  for (const f of forms) {
+    if (PEM_BLOCK_RE.test(f)) return "PEM_PRIVATE_KEY";
+    if (SUI_BECH32_TEST_RE.test(f)) return "SUI_PRIVATE_KEY";
+    if (BIP39_SHAPED_MNEMONIC_RE.test(f)) return "MNEMONIC";
+  }
+  return null;
+}
+
+/** True when `value` holds private-key material: a configured host key (with `keyIndex`), a PEM, a suiprivkey or a mnemonic. */
+export function containsPrivateKeyMaterial(value, keyIndex = null) {
+  return sidecarKeyMaterialReason(value, keyIndex) !== null;
+}
+
+const SIDECAR_OWN_ENV_NAMES = () => SOLANA_FEED_SIDECARS.flatMap((s) => s.envNames);
+
+/**
+ * The whole env of a read-only sidecar: allowlisted names only, then (whatever the allowlist says) no arming flag of any
+ * kind, no secret-named variable outside `allowedSecretPatterns`, and no private-key material (sidecarKeyMaterialReason,
+ * against the host's own configured keys). The sidecar's OWN closed list (`envNames`) takes no other shape check: a token or
+ * an endpoint is never refused for its shape. Every other allowlisted name (PATH, HOME, ...) also keeps the generic
+ * isSecretEnvValue filter. `rejected` (optional array) receives { name, reason } for each own variable refused; `keyIndex`
+ * reuses a collectHostKeyIndex() result. Plus the supervisor's own markers and the sidecar's state directory.
+ */
+export function buildReadOnlySidecarEnv(parentEnv, spec, { rejected = null, keyIndex = null } = {}) {
   const env = {};
   const matches = (list, name) => list.some((re) => re.test(name));
+  const ownNames = new Set(spec.envNames ?? []);
+  const index = keyIndex ?? collectHostKeyIndex(parentEnv, { exclude: SIDECAR_OWN_ENV_NAMES(), cwd: spec.cwd ?? process.cwd() });
+  const refuse = (k, reason) => {
+    if (ownNames.has(k) && Array.isArray(rejected)) rejected.push({ name: k, reason });
+  };
   for (const [k, v] of Object.entries(parentEnv ?? {})) {
     if (v === undefined || v === null) continue;
     const up = k.toUpperCase();
     const val = String(v);
     if (ARMED_KEY_RE.test(up) || up === FLEET_ARM_ENV || FLEET_ALERT_ENV_RE.test(up) || /ARMED/.test(up)) continue;
-    if (!matches(spec.envAllow, k) || CHILD_TELEGRAM_KEY_RE.test(up) || TELEGRAM_BOT_TOKEN_VALUE_RE.test(val)) continue;
-    if (isSecretEnvName(up) && !matches(spec.allowedSecretPatterns, up)) continue;
-    // W69 r2: private-key material ANYWHERE in the value drops it, before (and whatever) any name or own-URL exception says
-    if (containsPrivateKeyMaterial(val)) continue;
-    if (isSecretEnvValue(val) && !(val.includes("://") && matches(spec.ownEnvPatterns, up)) && !matches(spec.allowedSecretPatterns, up)) continue;
+    if (!matches(spec.envAllow, k)) continue;
+    if (CHILD_TELEGRAM_KEY_RE.test(up)) continue;
+    if (TELEGRAM_BOT_TOKEN_VALUE_RE.test(val)) {
+      refuse(k, "TELEGRAM_TOKEN");
+      continue;
+    }
+    if (isSecretEnvName(up) && !matches(spec.allowedSecretPatterns, up)) {
+      refuse(k, "SECRET_NAME");
+      continue;
+    }
+    const keyReason = sidecarKeyMaterialReason(val, index);
+    if (keyReason) {
+      refuse(k, keyReason);
+      continue;
+    }
+    if (!ownNames.has(k) && isSecretEnvValue(val) && !(val.includes("://") && matches(spec.ownEnvPatterns, up)) && !matches(spec.allowedSecretPatterns, up)) continue;
     env[k] = val;
   }
   env.APEX_FLEET_SUPERVISED = "1";
@@ -1052,6 +1424,12 @@ export function buildReadOnlySidecarEnv(parentEnv, spec) {
  * must serve the bus the bot reads. W69 r2: each side of the bus is parsed into a typed descriptor ({kind:"port", port} with
  * port 1..65535, or {kind:"socket", path} resolved against the root) and they must be equal in kind and value; both _PORT
  * and _SOCKET on one side, a bad port, or no bus at all on a relay + sol_jito_bot host is refused. Returns the wiring.
+ * W69 r3 (refuse loudly, never drop silently): for each enabled sidecar, a variable of its closed list (`envNames`) that is
+ * set but would not reach the child (key material, a key-file path, a Telegram token, any filter) is a ConfigError naming
+ * the VARIABLE and the reason code, never the value; the relay needs SOL_RELAY_ENDPOINT, the writer needs
+ * SOL_JITO_SNAPSHOT_RPC_URLS, and a relay feeding sol_jito_bot needs SOL_RELAY_PROGRAMS or SOL_RELAY_ACCOUNTS (a relay
+ * subscribed to nothing publishes only slot heartbeats). `wiring.hostKeys` reports how many host signing keys were
+ * fingerprinted and which key-file variables could not be read (names only; the bots' own preflight refuses a missing key).
  */
 export function assertSolanaFeedWiring(cfg, env = process.env) {
   const on = (id) => cfg.bots.some((b) => b.id === id && b.enabled && b.deployed);
@@ -1071,7 +1449,29 @@ export function assertSolanaFeedWiring(cfg, env = process.env) {
   const relay = on("sol_laserstream_relay");
   const writer = on("sol_snapshot_writer");
   const bot = on("sol_jito_bot");
-  const wiring = { relay, writer, relayBus: relay ? busOf("SOL_RELAY_EVENT_BUS") : null, botBus: bot && (relay || writer) ? busOf("SOL_JITO_EVENT_BUS") : null };
+  const sidecars = cfg.bots.filter((b) => b.readOnlySidecar === true && b.enabled && b.deployed);
+  let hostKeys = null;
+  if (sidecars.length > 0) {
+    const keyIndex = collectHostKeyIndex(env, { exclude: SIDECAR_OWN_ENV_NAMES(), cwd: root });
+    hostKeys = Object.freeze({ keys: keyIndex.keys, unreadable: Object.freeze([...keyIndex.unreadable].sort()) });
+    for (const sc of sidecars) {
+      const rejected = [];
+      const childEnv = buildReadOnlySidecarEnv(env ?? {}, sc, { rejected, keyIndex });
+      const why = new Map(rejected.map((r) => [r.name, r.reason]));
+      const lost = (sc.envNames ?? []).filter((k) => v(k) !== "" && childEnv[k] !== String(env[k]));
+      if (lost.length > 0) {
+        const list = lost.map((k) => `${k} (${why.get(k) ?? "FILTERED"})`).join(", ");
+        throw new ConfigError(`${sc.id}: ${list} is set but refused, so the sidecar would start without it: remove the key material / key path from it (the value is never logged)`);
+      }
+    }
+    keyIndex.fingerprints.clear();
+  }
+  if (relay && !v("SOL_RELAY_ENDPOINT")) throw new ConfigError("sol_laserstream_relay needs SOL_RELAY_ENDPOINT (its LaserStream / Yellowstone endpoint)");
+  if (writer && !v("SOL_JITO_SNAPSHOT_RPC_URLS")) throw new ConfigError("sol_snapshot_writer needs SOL_JITO_SNAPSHOT_RPC_URLS (its read-only RPC list)");
+  if (relay && bot && !v("SOL_RELAY_PROGRAMS") && !v("SOL_RELAY_ACCOUNTS")) {
+    throw new ConfigError("the relay feeds sol_jito_bot but subscribes to nothing (SOL_RELAY_PROGRAMS and SOL_RELAY_ACCOUNTS unset): it would publish slot heartbeats only, never an account delta");
+  }
+  const wiring = { relay, writer, relayBus: relay ? busOf("SOL_RELAY_EVENT_BUS") : null, botBus: bot && (relay || writer) ? busOf("SOL_JITO_EVENT_BUS") : null, hostKeys };
   if (writer) {
     if (!v("SOL_JITO_SNAPSHOT_CONFIG") || !v("SOL_JITO_POOL_SNAPSHOT_FILE")) throw new ConfigError("sol_snapshot_writer needs SOL_JITO_SNAPSHOT_CONFIG and SOL_JITO_POOL_SNAPSHOT_FILE");
     if (v("SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE")) throw new ConfigError("sol_snapshot_writer and SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE would both write the snapshot file: unset the bot's in-process refresh");
@@ -1478,6 +1878,7 @@ function resolveBot(spec, override, { root, stateRoot, relocated, only, tunables
     optIn: spec.optIn === true,
     readOnlySidecar: spec.readOnlySidecar === true,
     envAllow: spec.readOnlySidecar === true ? spec.envAllow : null,
+    envNames: spec.readOnlySidecar === true ? Object.freeze([...(spec.envNames ?? [])]) : null,
     heartbeatStaleMs,
   });
 }
@@ -5598,7 +5999,11 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       if (bot.enabled && bot.deployed) buildChildEnv(env, bot);
     }
     if (args.mode === "run") assertArmedSignersDistinct(cfg, env);
-    if (args.mode !== "dry-run-plan") assertSolanaFeedWiring(cfg, env);
+    if (args.mode !== "dry-run-plan") {
+      const wiring = assertSolanaFeedWiring(cfg, env);
+      // W69 r3: a key file the sidecar filter could not fingerprint is reported (names only), never fatal here
+      if (wiring.hostKeys?.unreadable.length) stderr(`notice: sidecar key filter could not read ${wiring.hostKeys.unreadable.join(", ")} (not fingerprinted; the bots' own preflight checks their keys)\n`);
+    }
   } catch (e) {
     stderr(`config error: ${scrubSecrets(e && e.message)}\n`);
     return EXIT.USAGE;

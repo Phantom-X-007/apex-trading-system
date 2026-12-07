@@ -56,10 +56,11 @@ test("SOL_JITO_EVENT_BUS_PORT is read: the bot's push trigger connects to the re
   assert.equal(await push.beginCycle(), true, "the first cycle always runs (polled)");
   await until(() => relay.eventBus.getStats().socketClients === 1, "bot connected to the relay bus");
   relay.eventBus.publish("heartbeat", { slot: "478455183" });
-  await until(() => push.gate.health().healthy === true, "heartbeat proves the stream live");
-  assert.equal(wakes, 0, "a heartbeat is liveness, never a wake");
-  delta(relay, false);
   await sleep(30);
+  assert.equal(push.gate.health().healthy, false, "W69 r3: a heartbeat with no delta behind it proves nothing");
+  assert.equal(wakes, 0, "a heartbeat is never a wake");
+  delta(relay, false);
+  await until(() => push.gate.health().healthy === true, "an (unchanged) account delta proves the stream live");
   assert.equal(wakes, 0, "an unchanged delta is not a wake");
   delta(relay, true);
   await until(() => wakes === 1, "changed delta wakes a cycle");
@@ -74,7 +75,7 @@ test("relay crash: the bus closes and the very next poll tick runs a cycle (fall
   t.after(() => push.close());
   await push.beginCycle();
   await until(() => relay.eventBus.getStats().socketClients === 1, "connected");
-  relay.eventBus.publish("heartbeat", { slot: "1" });
+  delta(relay, false);
   await until(() => push.pollTick() === false, "push healthy");
   await relay.stop("crash"); // closes the bus server and every client socket
   await until(() => push.gate.health().healthy === false, "stream marked down on close");
@@ -90,7 +91,7 @@ test("relay stall: a connected bus silent for more than 2 s returns the bot to p
   t.after(() => push.close());
   await push.beginCycle();
   await until(() => relay.eventBus.getStats().socketClients === 1, "connected");
-  relay.eventBus.publish("heartbeat", { slot: "1" });
+  delta(relay, false); // W69 r3: a delta first; the heartbeat below then counts (within SOL_PUSH_DELTA_LIVENESS_MS of it)
   await until(() => push.gate.health().healthy === true, "live");
   assert.equal(push.pollTick(), false);
   clock += 2_500; // no event for 2.5 s (stalled upstream stream / hung relay)
