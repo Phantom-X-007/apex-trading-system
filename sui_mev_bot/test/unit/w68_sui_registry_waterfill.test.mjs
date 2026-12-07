@@ -98,7 +98,8 @@ function objectRpc(objects) {
 
 async function produce(reg, objects, options = {}) {
   const producer = createSuiLiveCandidateProducer({ registry: reg, ...options });
-  const entries = await producer.produce({ rpc: objectRpc(objects), checkpoint: 42n, checkpointMs: SAMPLE_NOW_MS - 10 });
+  // W69: a sized route needs the keeper's gas read (0.05 SUI budget here), else it is refused with NO_GAS_PRICE.
+  const entries = await producer.produce({ rpc: objectRpc(objects), checkpoint: 42n, checkpointMs: SAMPLE_NOW_MS - 10, gas: { referenceGasPrice: '750', gasBudgetMist: '50000000' } });
   return { entries, describe: producer.describe() };
 }
 
@@ -217,8 +218,10 @@ test('lenders the builder cannot encode are refused with a reason and never ente
 test('a CLMM leg is decoded from the pool object every tick and sizes the same route', async () => {
   const objects = chain();
   objects.set(DEX, row(DEX, 13, `${DEX_PKG}::pool::Pool<${SUI}, ${LST}>`, {
-    current_sqrt_price: (1n << 64n).toString(), current_tick_index: { bits: 0 }, liquidity: String(RESERVE),
-    fee_rate: '0', tick_spacing: '60', is_pause: false,
+    // W69: a CLMM leg quotes only inside its current tick range, so the model's range is made wide enough for the
+    // optimum: tick -1 of a 6000-spacing pool, price on the upper edge (was tick 0, spacing 60, unbounded quote).
+    current_sqrt_price: (1n << 64n).toString(), current_tick_index: { bits: 4294967295 }, liquidity: String(RESERVE),
+    fee_rate: '0', tick_spacing: '6000', is_pause: false,
   }));
   const doc = registry();
   const raw = {
