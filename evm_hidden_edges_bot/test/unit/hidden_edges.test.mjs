@@ -179,10 +179,11 @@ describe("keccak256, ABI and strict validators", () => {
     assert.equal(S.mulDivFloor(10n, 1n, 3n), 3n);
     assert.throws(() => S.mulDivCeil(1n, 1n, 0n), /INVALID_INPUT/);
   });
-  it("strict RPC quantities: no leading zeros, no empty, no non-hex", () => {
+  it("strict RPC quantities: no empty, no non-hex, no > 256 bits (W69 r2: leading zeros are the same number)", () => {
     assert.equal(S.quantityToBig("0x0"), 0n);
     assert.equal(S.quantityToBig("0x10"), 16n);
-    for (const bad of ["0x", "0x01", "10", "0xzz", null, 5]) assert.throws(() => S.quantityToBig(bad), /RPC_MALFORMED/, String(bad));
+    assert.equal(S.quantityToBig("0x01"), 1n);
+    for (const bad of ["0x", "10", "0xzz", `0x${"0".repeat(65)}`, null, 5]) assert.throws(() => S.quantityToBig(bad), /RPC_MALFORMED/, String(bad));
   });
 });
 
