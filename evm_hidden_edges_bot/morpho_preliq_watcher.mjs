@@ -26,10 +26,12 @@
  */
 import {
   BPS, WAD, RAY, SafetyError, reqAddress, reqBig, reqBool, reqBps, reqBytes32, reqId, reqInt, reqPos, mulDivCeil, ceilDiv,
-  freshnessSkip, getHead, getGasPriceWei, callMany, defineFn, eventTopic, parseDecimalToScaled, readJsonFile,
+  freshnessSkip, getHead, getGasPriceWei, callMany, defineFn, eventTopic, parseDecimalToScaled,
   splitList, parseFlag01, rawToUsdMicro, toQuantity, mapLimit, quantityToBig,
 } from "./rpc_and_safety.mjs";
+import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { borrowersForMarket, isRangeLimitError, reorgLookbackBlocksFor, runBorrowerIndexer, DEFAULT_MAX_BORROWERS_PER_MARKET, DEFAULT_MAX_CHUNKS_PER_MARKET } from "./morpho_borrower_indexer.mjs";
 import {
   loanRawToWei, morphoBlueLiquidationIncentiveFactorWad, normalizeFlashSources, planFlashloanLiquidationGlobal, profitSharePriorityFee,
@@ -492,17 +494,98 @@ export function planPreLiquidation(result, cfg = MORPHO_DEFAULTS) {
 // ---------------------------------------------------------------------------------------------------------------
 // Operator-supplied targets + config + I/O collection
 // ---------------------------------------------------------------------------------------------------------------
-export function parseTargets(json) {
-  const rows = json && Array.isArray(json.targets) ? json.targets : null;
-  if (!rows || rows.length === 0 || rows.length > 2000) throw new SafetyError("INPUT_FILE_INVALID", "targets file needs a non-empty targets array (max 2000)");
-  return rows.map((t, i) => ({
-    marketId: reqBytes32(`targets[${i}].marketId`, t.marketId),
-    borrower: reqAddress(`targets[${i}].borrower`, t.borrower),
-    preLiquidation: reqAddress(`targets[${i}].preLiquidation`, t.preLiquidation),
-    loanPriceUsdWad: reqPos(`targets[${i}].loanPriceUsd`, parseDecimalToScaled(`targets[${i}].loanPriceUsd`, t.loanPriceUsd, 18)),
-    // W67-MAX optional exit route for the flash-loan sizer: collateral -> loan CPMM reserves (raw decimal strings).
-    ...(t.exitCpmm == null ? {} : { exitCpmm: parseExitCpmm(`targets[${i}].exitCpmm`, t.exitCpmm) }),
-  }));
+/**
+ * MORPHO_TARGETS_FILE: { [chainId], [morphoBlue], targets: [row, ...] } (1..2000 rows). Two row forms:
+ *   per-borrower  { marketId, borrower, preLiquidation, loanPriceUsd, [exitCpmm], [label] }: always scanned, first;
+ *   market-only   { marketId, preLiquidation, loanPriceUsd, [exitCpmm], [label] } (W69): no borrower of its own. It is
+ *                 the market's template: the borrowers of that market come from the bot's own Borrow-log discovery
+ *                 (MORPHO_DISCOVERY_BLOCKS) and durable index (HIDDEN_EDGES_MORPHO_INDEX_*), never from the file.
+ * Fail closed (INPUT_FILE_INVALID / INVALID_INPUT), nothing skipped: a plain-object file and rows; no key outside the
+ * row form (a typo such as "borower" would otherwise turn a borrower row into a market row); non-zero addresses; no
+ * duplicate (marketId, borrower) and at most one market-only row per marketId (discovered borrowers inherit exactly one
+ * PreLiquidation contract). A top-level chainId / morphoBlue, when present, must equal MORPHO_CHAIN_ID / MORPHO_BLUE
+ * (pass `expect`), so a file generated for another chain or Morpho deployment is refused rather than scanned.
+ */
+export const MORPHO_TARGET_ROW_KEYS = Object.freeze(["marketId", "borrower", "preLiquidation", "loanPriceUsd", "exitCpmm", "label"]);
+export const MORPHO_TARGETS_FILE_KEYS = Object.freeze(["chainId", "morphoBlue", "targets"]);
+export const MORPHO_TARGETS_MAX_ROWS = 2000;
+const ZERO_ADDR = "0x0000000000000000000000000000000000000000";
+const isPlainObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
+function reqNonZeroAddress(name, v) {
+  const a = reqAddress(name, v);
+  if (a === ZERO_ADDR) throw new SafetyError("INVALID_INPUT", `${name} must not be the zero address`);
+  return a;
+}
+export function parseTargets(json, expect = {}) {
+  const bad = (why) => new SafetyError("INPUT_FILE_INVALID", `MORPHO_TARGETS_FILE: ${why}`);
+  if (!isPlainObject(json)) throw bad("must be a JSON object with a targets array");
+  const extraTop = Object.keys(json).filter((k) => !MORPHO_TARGETS_FILE_KEYS.includes(k));
+  if (extraTop.length) throw bad(`unsupported top-level key(s) ${extraTop.slice(0, 3).map((k) => JSON.stringify(String(k).slice(0, 40))).join(", ")}`);
+  if (json.chainId !== undefined) {
+    if (!Number.isSafeInteger(json.chainId) || json.chainId <= 0) throw bad("chainId must be a positive JSON integer");
+    if (expect.chainId !== undefined && expect.chainId !== null && json.chainId !== Number(expect.chainId)) throw bad(`chainId ${json.chainId} is not MORPHO_CHAIN_ID ${expect.chainId}`);
+  }
+  if (json.morphoBlue !== undefined) {
+    const mb = reqNonZeroAddress("MORPHO_TARGETS_FILE.morphoBlue", json.morphoBlue);
+    if (expect.morpho && mb !== String(expect.morpho).toLowerCase()) throw bad("morphoBlue is not MORPHO_BLUE");
+  }
+  const rows = Array.isArray(json.targets) ? json.targets : null;
+  if (!rows || rows.length === 0 || rows.length > MORPHO_TARGETS_MAX_ROWS) throw new SafetyError("INPUT_FILE_INVALID", "targets file needs a non-empty targets array (max 2000)");
+  const seenPairs = new Set();
+  const seenMarkets = new Set();
+  return rows.map((t, i) => {
+    if (!isPlainObject(t)) throw bad(`targets[${i}] must be a plain object`);
+    const extra = Object.keys(t).filter((k) => !MORPHO_TARGET_ROW_KEYS.includes(k));
+    if (extra.length) throw bad(`targets[${i}] has unsupported key(s) ${extra.slice(0, 3).map((k) => JSON.stringify(String(k).slice(0, 40))).join(", ")} (allowed: ${MORPHO_TARGET_ROW_KEYS.join(", ")})`);
+    if (t.label !== undefined) reqId(`targets[${i}].label`, t.label);
+    const marketId = reqBytes32(`targets[${i}].marketId`, t.marketId);
+    const marketOnly = t.borrower === undefined;
+    const borrower = marketOnly ? null : reqNonZeroAddress(`targets[${i}].borrower`, t.borrower);
+    if (marketOnly) {
+      if (seenMarkets.has(marketId)) throw bad(`targets[${i}]: a second market-only row for market ${marketId.slice(0, 10)}`);
+      seenMarkets.add(marketId);
+    } else {
+      const k = `${marketId}:${borrower}`;
+      if (seenPairs.has(k)) throw bad(`targets[${i}]: duplicate (marketId, borrower)`);
+      seenPairs.add(k);
+    }
+    return {
+      marketId,
+      ...(marketOnly ? { marketOnly: true } : { borrower }),
+      preLiquidation: reqNonZeroAddress(`targets[${i}].preLiquidation`, t.preLiquidation),
+      loanPriceUsdWad: reqPos(`targets[${i}].loanPriceUsd`, parseDecimalToScaled(`targets[${i}].loanPriceUsd`, t.loanPriceUsd, 18)),
+      // W67-MAX optional exit route for the flash-loan sizer: collateral -> loan CPMM reserves (raw decimal strings).
+      ...(t.exitCpmm == null ? {} : { exitCpmm: parseExitCpmm(`targets[${i}].exitCpmm`, t.exitCpmm) }),
+    };
+  });
+}
+
+/**
+ * W69: the strict MORPHO_TARGETS_FILE reader (the scan's default). lstat, never stat: a symlink, a non-regular file or
+ * one over 1 MiB is refused before it is opened (a 2,000-row file is about 0.5 MiB).
+ */
+export const MORPHO_TARGETS_FILE_MAX_BYTES = 1024 * 1024;
+export function readMorphoTargetsFile(name, file) {
+  let st;
+  try {
+    st = fs.lstatSync(file);
+  } catch (e) {
+    throw new SafetyError("INPUT_FILE_MISSING", `${name}: ${e.code || "stat failed"}`);
+  }
+  if (st.isSymbolicLink()) throw new SafetyError("INPUT_FILE_INVALID", `${name}: must not be a symlink`);
+  if (!st.isFile() || st.size > MORPHO_TARGETS_FILE_MAX_BYTES) throw new SafetyError("INPUT_FILE_INVALID", `${name}: not a regular file under ${MORPHO_TARGETS_FILE_MAX_BYTES} bytes`);
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    throw new SafetyError("INPUT_FILE_INVALID", `${name}: not valid JSON`);
+  }
+}
+
+/** Startup check (buildConfig): an enabled Morpho scanner's file must load and parse before any I/O (else exit 2). */
+export function checkMorphoTargetsFile(cfg, readFile = readMorphoTargetsFile) {
+  if (!cfg?.enabled || !cfg.targetsFile) return null;
+  const rows = parseTargets(readFile("MORPHO_TARGETS_FILE", cfg.targetsFile), { chainId: cfg.chainId, morpho: cfg.morpho });
+  return { rows: rows.length, markets: new Set(rows.map((r) => r.marketId)).size, marketOnlyRows: rows.filter((r) => r.marketOnly).length };
 }
 
 const DEC_INT_RE = /^(0|[1-9][0-9]{0,77})$/;
@@ -540,6 +623,13 @@ export function defaultMorphoDiscoveryBlocks(blockTimeMs) {
   return Number(n > BigInt(MORPHO_DISCOVERY_MAX_BLOCKS) ? BigInt(MORPHO_DISCOVERY_MAX_BLOCKS) : n < 1n ? 1n : n);
 }
 
+/**
+ * W69: a relative MORPHO_TARGETS_FILE is relative to the repo root (the fleet supervisor's working directory and what
+ * env.example documents), whatever the process cwd; an absolute path is used as given.
+ */
+export const MORPHO_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+export const resolveMorphoTargetsPath = (p) => (p ? path.resolve(MORPHO_REPO_ROOT, String(p)) : null);
+
 export function morphoConfigFromEnv(env = process.env) {
   const blockTimeMs = BigInt(reqInt("MORPHO_BLOCK_TIME_MS", Number(env.MORPHO_BLOCK_TIME_MS || 12_000), { min: 100, max: 3_600_000 }));
   const discoveryRaw = String(env.MORPHO_DISCOVERY_BLOCKS ?? "").trim();
@@ -549,7 +639,7 @@ export function morphoConfigFromEnv(env = process.env) {
     chainId: reqInt("MORPHO_CHAIN_ID", Number(env.MORPHO_CHAIN_ID || 1), { min: 1 }),
     chain: String(env.MORPHO_CHAIN_NAME || "ethereum").toLowerCase(),
     morpho: env.MORPHO_BLUE ? reqAddress("MORPHO_BLUE", env.MORPHO_BLUE) : null,
-    targetsFile: env.MORPHO_TARGETS_FILE || null,
+    targetsFile: resolveMorphoTargetsPath(env.MORPHO_TARGETS_FILE || null),
     blockTimeMs,
     gasUnits: BigInt(reqInt("MORPHO_GAS_UNITS", Number(env.MORPHO_GAS_UNITS || 600_000), { min: 21_000, max: 30_000_000 })),
     nativePriceUsdWad: env.MORPHO_NATIVE_PRICE_USD ? reqPos("MORPHO_NATIVE_PRICE_USD", parseDecimalToScaled("MORPHO_NATIVE_PRICE_USD", env.MORPHO_NATIVE_PRICE_USD, 18)) : null,
@@ -1339,9 +1429,15 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
 
   // Canonical (lower-case) market:borrower keys; operator-listed targets are always scanned and always first.
   const keyOf = (marketId, borrower) => `${String(marketId).toLowerCase()}:${String(borrower).toLowerCase()}`;
+  // W69: a market-only row (no borrower) is a template only: it names the market's PreLiquidation contract and loan
+  // price, and that market's borrowers come from the index / discovery below. A market's market-only row is its
+  // template; without one, its first per-borrower row is (as before).
+  const marketRows = targets.filter((t) => t.marketOnly === true);
+  targets = targets.filter((t) => t.marketOnly !== true);
   const staticKeys = new Set(targets.map((t) => keyOf(t.marketId, t.borrower)));
   const known = new Set(staticKeys);
   const templates = new Map();
+  for (const t of marketRows) if (!templates.has(t.marketId)) templates.set(t.marketId, t);
   for (const t of targets) if (!templates.has(t.marketId)) templates.set(t.marketId, t);
   const extraOf = (marketId, borrower, tmpl) => ({
     marketId, borrower, preLiquidation: tmpl.preLiquidation, loanPriceUsdWad: tmpl.loanPriceUsdWad, ...(tmpl.exitCpmm ? { exitCpmm: tmpl.exitCpmm } : {}),
@@ -1668,7 +1764,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
     skippedRows: skipped,
     gasPriceWei,
     meta: {
-      block: head.number, markets: markets.length, skipped: skipped.length, staticCacheHits, staticCacheMisses, discoveryErrors, discoveryBacklogBlocks,
+      block: head.number, markets: markets.length, templateMarkets: templates.size, marketOnlyRows: marketRows.length, skipped: skipped.length, staticCacheHits, staticCacheMisses, discoveryErrors, discoveryBacklogBlocks,
       ...(cfg.discoveryBlocks > 0 ? { discoveryWaves, discoveryRequests, discoveryCoverage } : {}),
       ...(morphoIndex ? { morphoIndex } : {}), ...(tierMemory ? { tierDeferred, oracleInvalidated } : {}),
     },
@@ -1793,7 +1889,7 @@ function enrichMorphoScan({ cfg, positions, results, skippedRows = [], gasPriceW
   return { plans: ordered, ranking, tiers, sizedExecutable: sized.length };
 }
 
-export async function scanMorpho({ cfg, rpc = null, nowMs, sample = false, readFile = readJsonFile, staticCache = null, cycle = 1, morphoState = null }) {
+export async function scanMorpho({ cfg, rpc = null, nowMs, sample = false, readFile = readMorphoTargetsFile, staticCache = null, cycle = 1, morphoState = null }) {
   const base = { scanner: "morpho", results: [], plans: [], summary: {} };
   if (!cfg.enabled) return { ...base, status: "DISABLED" };
   try {
@@ -1810,7 +1906,7 @@ export async function scanMorpho({ cfg, rpc = null, nowMs, sample = false, readF
       if (!cfg.targetsFile) missing.push("targetsFile");
       if (!cfg.nativePriceUsdWad) missing.push("nativePriceUsd");
       if (missing.length || !rpc) return { ...base, status: "UNCONFIGURED", summary: { missing } };
-      const targets = parseTargets(readFile("MORPHO_TARGETS_FILE", cfg.targetsFile));
+      const targets = parseTargets(readFile("MORPHO_TARGETS_FILE", cfg.targetsFile), { chainId: cfg.chainId, morpho: cfg.morpho });
       collected = await collectMorpho({ cfg, rpc, nowMs, targets, staticCache, cycle, morphoState });
       ({ positions, meta } = collected);
     }

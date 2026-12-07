@@ -1,0 +1,2113 @@
+{
+  "schema": "apex.evm_bot_targets.v1",
+  "bot": "evm_hidden_edges_bot",
+  "envVar": "MORPHO_BLUE + MORPHO_TARGETS_FILE (one chain per bot instance: MORPHO_CHAIN_ID)",
+  "regenerate": "node evm_hidden_edges_bot/targets/generate_morpho_targets.mjs",
+  "bytes32Format": "committed rows' market ids are 0x-prefixed (and listed in apex/security_audit.py KNOWN_PUBLIC_EVM_BYTES32); excluded market ids and tx hashes are bare hex",
+  "sources": {
+    "addresses": "https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts",
+    "tokenLists": [
+      "https://tokens.uniswap.org",
+      "CoinGecko per-chain token list"
+    ]
+  },
+  "chains": {
+    "1": {
+      "chainName": "ethereum",
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "morphoBlue": "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb",
+      "file": "morpho_markets_1.json",
+      "rows": 12,
+      "marketsSupported": true,
+      "marketsScanned": true,
+      "logScanFrom": "PreLiquidationFactory first block with code (binary search on eth_getCode via eth.drpc.org)",
+      "preLiquidationFactoryFirstBlock": 21414664,
+      "createPreLiquidationLogs": 122,
+      "setAuthorizationLogs": 984,
+      "loanAnchors": 8,
+      "candidates": 14
+    },
+    "10": {
+      "chainName": "optimism",
+      "blockNumber": 160516463,
+      "verifiedOn": "2026-12-07",
+      "morphoBlue": "0xce95afbb8ea029495c66020883f87aae8864af92",
+      "file": null,
+      "rows": 0,
+      "marketsSupported": false,
+      "marketsScanned": false,
+      "note": "MORPHO_BLUE verified only; no USD-stablecoin loan-token allowlist (TOKEN_ANCHORS) for this chain, so no market rows"
+    },
+    "130": {
+      "chainName": "unichain",
+      "blockNumber": 65883352,
+      "verifiedOn": "2026-12-07",
+      "morphoBlue": "0x8f5ae9cddb9f68de460c77730b018ae7e04a140a",
+      "file": null,
+      "rows": 0,
+      "marketsSupported": false,
+      "marketsScanned": false,
+      "note": "MORPHO_BLUE verified only; no USD-stablecoin loan-token allowlist (TOKEN_ANCHORS) for this chain, so no market rows"
+    },
+    "480": {
+      "chainName": "worldchain",
+      "blockNumber": 38648034,
+      "verifiedOn": "2026-12-07",
+      "morphoBlue": "0xe741bc7c34758b4cae05062794e8ae24978af432",
+      "file": null,
+      "rows": 0,
+      "marketsSupported": false,
+      "marketsScanned": false,
+      "note": "MORPHO_BLUE verified only; no USD-stablecoin loan-token allowlist (TOKEN_ANCHORS) for this chain, so no market rows"
+    },
+    "999": {
+      "chainName": "hyperevm",
+      "blockNumber": 53247499,
+      "verifiedOn": "2026-12-07",
+      "morphoBlue": "0x68e37de8d93d3496ae143f2e900490f6280c57cd",
+      "file": null,
+      "rows": 0,
+      "marketsSupported": false,
+      "marketsScanned": false,
+      "note": "MORPHO_BLUE verified only; no USD-stablecoin loan-token allowlist (TOKEN_ANCHORS) for this chain, so no market rows"
+    },
+    "8453": {
+      "chainName": "base",
+      "blockNumber": 67206663,
+      "verifiedOn": "2026-12-07",
+      "morphoBlue": "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb",
+      "file": null,
+      "rows": 0,
+      "marketsSupported": true,
+      "marketsScanned": false,
+      "note": "MORPHO_BLUE verified only; markets not scanned (needs an archive eth_getLogs RPC: --chains <id> --rpc-<id> <url>)"
+    },
+    "42161": {
+      "chainName": "arbitrum",
+      "blockNumber": 531046911,
+      "verifiedOn": "2026-12-07",
+      "morphoBlue": "0x6c247b1f6182318877311737bac0844baa518f5e",
+      "file": null,
+      "rows": 0,
+      "marketsSupported": true,
+      "marketsScanned": false,
+      "note": "MORPHO_BLUE verified only; markets not scanned (needs an archive eth_getLogs RPC: --chains <id> --rpc-<id> <url>)"
+    }
+  },
+  "addresses": [
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb",
+      "role": "morpho-blue (MORPHO_BLUE)",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `blue`",
+      "checks": [
+        "code",
+        "owner()=0xcba28b38103307ec8da98377fff9816c164f9afa",
+        "isIrmEnabled(adaptiveCurveIrm)=true",
+        "PreLiquidationFactory.MORPHO()=self"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x6ff33615e792e35ed1026ea7caccf42d9bf83476",
+      "role": "morpho-preliquidation-factory",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `preLiquidationFactory`",
+      "checks": [
+        "code",
+        "MORPHO()=MORPHO_BLUE"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x3a7bb36ee3f3ee32a60e9f2b33c1e5f2e83ad766",
+      "role": "morpho-chainlink-oracle-v2-factory",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `chainlinkOracleFactory`",
+      "checks": [
+        "code"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x870ac11d48b15db9a138cf899d20f13f79ba00bc",
+      "role": "morpho-adaptive-curve-irm",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `adaptiveCurveIrm`",
+      "checks": [
+        "code",
+        "Morpho.isIrmEnabled()=true"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0xea1660c99b365218e9a6c86cee0e876c50d25610",
+      "role": "morpho-preliquidation",
+      "usedBy": [
+        "morpho-ethereum-DAI-sUSDe-1247f1"
+      ],
+      "marketId": "0x1247f1c237eceae0602eab1470a5061a6dd8f734ba88c7cdc5d6109fb0026b28",
+      "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 22274328, tx 25953b6f1e421239134491ef3e22489fb123db7ee2f617e67dbca171073dd74c)",
+      "checks": [
+        "code",
+        "factory.isPreLiquidation()=true",
+        "MORPHO()=MORPHO_BLUE",
+        "ID()=marketId",
+        "preLiquidationParams()=log (preLltv 897868776651447149, preLCF 1135586186384195..239205538157954887, preLIF 1026167265264238070..1026167265264238070)",
+        "preLltv < lltv 915000000000000000",
+        "market: keccak256(abi.encode(idToMarketParams))=0x1247f1c237eceae0602eab1470a5061a6dd8f734ba88c7cdc5d6109fb0026b28, irm=AdaptiveCurveIRM",
+        "market(id): totalSupplyAssets=2022317 USD, totalBorrowAssets=393780 USD (DAI at 1)",
+        "current opt-ins (Morpho.isAuthorized)=1"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x5d916980d5ae1737a8330bf24df812b2911aae25",
+      "role": "morpho-market-oracle",
+      "usedBy": [
+        "morpho-ethereum-DAI-sUSDe-1247f1"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).oracle",
+      "checks": [
+        "code",
+        "chainlinkOracleFactory.isMorphoChainlinkOracleV2()=true",
+        "price()=1262123434152111086000000000000000000"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x6b175474e89094c44da98b954eedeac495271d0f",
+      "role": "morpho-loan-token",
+      "usedBy": [
+        "morpho-ethereum-DAI-sUSDe-1247f1"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).loanToken; on the allowlist: TOKEN_ANCHORS DAI (uniswap + coingecko token list)",
+      "checks": [
+        "code",
+        "symbol()=DAI",
+        "decimals()=18"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x9d39a5de30e57443bff2a8307a4256c8797a3497",
+      "role": "morpho-collateral-token",
+      "usedBy": [
+        "morpho-ethereum-DAI-sUSDe-1247f1"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).collateralToken",
+      "checks": [
+        "symbol()=sUSDe"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x5aabedb7e3bfc99f23930e950c330ffa2ebfc1b0",
+      "role": "morpho-preliquidation",
+      "usedBy": [
+        "morpho-ethereum-USDT-sUSDS-327464"
+      ],
+      "marketId": "0x3274643db77a064abd3bc851de77556a4ad2e2f502f4f0c80845fa8f909ecf0b",
+      "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 22274328, tx db6aa21e644a868372288c67d14f8944c662cdcb4aed13b4837542ce9793470a)",
+      "checks": [
+        "code",
+        "factory.isPreLiquidation()=true",
+        "MORPHO()=MORPHO_BLUE",
+        "ID()=marketId",
+        "preLiquidationParams()=log (preLltv 957768981497388846, preLCF 441038514876104..234108264807531861, preLIF 1010611419909044972..1010611419909044972)",
+        "preLltv < lltv 965000000000000000",
+        "market: keccak256(abi.encode(idToMarketParams))=0x3274643db77a064abd3bc851de77556a4ad2e2f502f4f0c80845fa8f909ecf0b, irm=AdaptiveCurveIRM",
+        "market(id): totalSupplyAssets=3544352 USD, totalBorrowAssets=3104663 USD (USDT at 1)",
+        "current opt-ins (Morpho.isAuthorized)=9"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x0c426d174fc88b7a25d59945ab2f7274bf7b4c79",
+      "role": "morpho-market-oracle",
+      "usedBy": [
+        "morpho-ethereum-USDT-sUSDS-327464"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).oracle",
+      "checks": [
+        "code",
+        "chainlinkOracleFactory.isMorphoChainlinkOracleV2()=true",
+        "price()=1119177878362745655525539"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+      "role": "morpho-loan-token",
+      "usedBy": [
+        "morpho-ethereum-USDT-cbBTC-45671f",
+        "morpho-ethereum-USDT-sUSDS-327464"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).loanToken; on the allowlist: TOKEN_ANCHORS USDT (uniswap + coingecko token list)",
+      "checks": [
+        "code",
+        "symbol()=USDT",
+        "decimals()=6"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0xa3931d71877c0e7a3148cb7eb4463524fec27fbd",
+      "role": "morpho-collateral-token",
+      "usedBy": [
+        "morpho-ethereum-USDT-sUSDS-327464"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).collateralToken",
+      "checks": [
+        "symbol()=sUSDS"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0xf2b653f65bb2ebd06a04d6c6d8b306e709d9c646",
+      "role": "morpho-preliquidation",
+      "usedBy": [
+        "morpho-ethereum-USDT-cbBTC-45671f"
+      ],
+      "marketId": "0x45671fb8d5dea1c4fbca0b8548ad742f6643300eeb8dbd34ad64a658b2b05bca",
+      "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 23783968, tx 3119644e22777098a25eda86e3825795f8679763061fd70a023737472ca54693)",
+      "checks": [
+        "code",
+        "factory.isPreLiquidation()=true",
+        "MORPHO()=MORPHO_BLUE",
+        "ID()=marketId",
+        "preLiquidationParams()=log (preLltv 832603694978499652, preLCF 2001493508968667..245311807032632372, preLIF 1043841336116910229..1043841336116910229)",
+        "preLltv < lltv 860000000000000000",
+        "market: keccak256(abi.encode(idToMarketParams))=0x45671fb8d5dea1c4fbca0b8548ad742f6643300eeb8dbd34ad64a658b2b05bca, irm=AdaptiveCurveIRM",
+        "market(id): totalSupplyAssets=1212267 USD, totalBorrowAssets=1065887 USD (USDT at 1)",
+        "current opt-ins (Morpho.isAuthorized)=3"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x0e053750dfa4e809e5f7b119832c799c2aa138ac",
+      "role": "morpho-market-oracle",
+      "usedBy": [
+        "morpho-ethereum-USDT-cbBTC-45671f"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).oracle",
+      "checks": [
+        "code",
+        "chainlinkOracleFactory.isMorphoChainlinkOracleV2()=true",
+        "price()=480501762855600000000000000000000000000"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+      "role": "morpho-collateral-token",
+      "usedBy": [
+        "morpho-ethereum-USDC-cbBTC-64d65c",
+        "morpho-ethereum-USDC-cbBTC-ba3ba0",
+        "morpho-ethereum-USDT-cbBTC-45671f"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).collateralToken",
+      "checks": [
+        "symbol()=cbBTC"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x6016e38424ca8651062fb75ba1ee7bf90c754872",
+      "role": "morpho-preliquidation",
+      "usedBy": [
+        "morpho-ethereum-USDC-weETH-617656"
+      ],
+      "marketId": "0x61765602144e91e5ac9f9e98b8584eae308f9951596fd7f5e0f59f21cd2bf664",
+      "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 22182427, tx 8a3642a14bda0a1b5a8a7689c0d621c186f724483de5d22751192a0f4c316ab4)",
+      "checks": [
+        "code",
+        "factory.isPreLiquidation()=true",
+        "MORPHO()=MORPHO_BLUE",
+        "ID()=marketId",
+        "preLiquidationParams()=log (preLltv 832603694978499652, preLCF 2001493508968667..245311807032632372, preLIF 1043841336116910229..1043841336116910229)",
+        "preLltv < lltv 860000000000000000",
+        "market: keccak256(abi.encode(idToMarketParams))=0x61765602144e91e5ac9f9e98b8584eae308f9951596fd7f5e0f59f21cd2bf664, irm=AdaptiveCurveIRM",
+        "market(id): totalSupplyAssets=782270 USD, totalBorrowAssets=527503 USD (USDC at 1)",
+        "current opt-ins (Morpho.isAuthorized)=3"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x5635a2f38c5dfd1d8fdb176d9cb5aefa07bf6a68",
+      "role": "morpho-market-oracle",
+      "usedBy": [
+        "morpho-ethereum-USDC-weETH-617656"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).oracle",
+      "checks": [
+        "code",
+        "chainlinkOracleFactory.isMorphoChainlinkOracleV2()=true",
+        "price()=1646941058480000000000000000"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "role": "morpho-loan-token",
+      "usedBy": [
+        "morpho-ethereum-USDC-LBTC-bf02d6",
+        "morpho-ethereum-USDC-OETH-b8fef9",
+        "morpho-ethereum-USDC-RLP-e1b653",
+        "morpho-ethereum-USDC-USR-8e7cc0",
+        "morpho-ethereum-USDC-cbBTC-64d65c",
+        "morpho-ethereum-USDC-cbBTC-ba3ba0",
+        "morpho-ethereum-USDC-siUSD-bbf7ce",
+        "morpho-ethereum-USDC-weETH-617656",
+        "morpho-ethereum-USDC-wstETH-6d2fba"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).loanToken; on the allowlist: TOKEN_ANCHORS USDC (uniswap + coingecko token list)",
+      "checks": [
+        "code",
+        "symbol()=USDC",
+        "decimals()=6"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0xcd5fe23c85820f7b72d0926fc9b05b43e359b7ee",
+      "role": "morpho-collateral-token",
+      "usedBy": [
+        "morpho-ethereum-USDC-weETH-617656"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).collateralToken",
+      "checks": [
+        "symbol()=weETH"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0xbfa7f9c1983ae40738ea0f128e58aa704461aa3a",
+      "role": "morpho-preliquidation",
+      "usedBy": [
+        "morpho-ethereum-USDC-cbBTC-64d65c"
+      ],
+      "marketId": "0x64d65c9a2d91c36d56fbc42d69e979335320169b3df63bf92789e2c8883fcc64",
+      "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 22182427, tx eea243ff71461fab5bcb48abf23589f585c57acb2ba6e328423556bdc05812dc)",
+      "checks": [
+        "code",
+        "factory.isPreLiquidation()=true",
+        "MORPHO()=MORPHO_BLUE",
+        "ID()=marketId",
+        "preLiquidationParams()=log (preLltv 832603694978499652, preLCF 2001493508968667..245311807032632372, preLIF 1043841336116910229..1043841336116910229)",
+        "preLltv < lltv 860000000000000000",
+        "market: keccak256(abi.encode(idToMarketParams))=0x64d65c9a2d91c36d56fbc42d69e979335320169b3df63bf92789e2c8883fcc64, irm=AdaptiveCurveIRM",
+        "market(id): totalSupplyAssets=193331482 USD, totalBorrowAssets=131144032 USD (USDC at 1)",
+        "current opt-ins (Morpho.isAuthorized)=71"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0xa6d6950c9f177f1de7f7757fb33539e3ec60182a",
+      "role": "morpho-market-oracle",
+      "usedBy": [
+        "morpho-ethereum-USDC-cbBTC-64d65c"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).oracle",
+      "checks": [
+        "code",
+        "chainlinkOracleFactory.isMorphoChainlinkOracleV2()=true",
+        "price()=480501762855600000000000000000000000000"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0xbb34cd53a209c65d6450c4f0512ae6c390925cde",
+      "role": "morpho-preliquidation",
+      "usedBy": [
+        "morpho-ethereum-USDC-wstETH-6d2fba"
+      ],
+      "marketId": "0x6d2fba32b8649d92432d036c16aa80779034b7469b63abc259b17678857f31c2",
+      "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 23783968, tx be2a9d16332251127039128d3239d9248d356593404b63561a20428d7e32c29a)",
+      "checks": [
+        "code",
+        "factory.isPreLiquidation()=true",
+        "MORPHO()=MORPHO_BLUE",
+        "ID()=marketId",
+        "preLiquidationParams()=log (preLltv 832603694978499652, preLCF 2001493508968667..245311807032632372, preLIF 1043841336116910229..1043841336116910229)",
+        "preLltv < lltv 860000000000000000",
+        "market: keccak256(abi.encode(idToMarketParams))=0x6d2fba32b8649d92432d036c16aa80779034b7469b63abc259b17678857f31c2, irm=AdaptiveCurveIRM",
+        "market(id): totalSupplyAssets=170134 USD, totalBorrowAssets=153306 USD (USDC at 1)",
+        "current opt-ins (Morpho.isAuthorized)=5"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x167d283acac1b9ff39466a75aa82902f340f1f4d",
+      "role": "morpho-market-oracle",
+      "usedBy": [
+        "morpho-ethereum-USDC-wstETH-6d2fba"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).oracle",
+      "checks": [
+        "code",
+        "chainlinkOracleFactory.isMorphoChainlinkOracleV2()=true",
+        "price()=1873617407843161572249786200"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0",
+      "role": "morpho-collateral-token",
+      "usedBy": [
+        "morpho-ethereum-USDC-wstETH-6d2fba"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).collateralToken",
+      "checks": [
+        "symbol()=wstETH"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x012aa7f060231f7eb595c1001361b65e88fbd1b3",
+      "role": "morpho-preliquidation",
+      "usedBy": [
+        "morpho-ethereum-USDC-USR-8e7cc0"
+      ],
+      "marketId": "0x8e7cc042d739a365c43d0a52d5f24160fa7ae9b7e7c9a479bd02a56041d4cf77",
+      "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 22182427, tx 33a41052e28b379c1aaabd2157db231b487978b6fd036bd7cc423c738b9e000c)",
+      "checks": [
+        "code",
+        "factory.isPreLiquidation()=true",
+        "MORPHO()=MORPHO_BLUE",
+        "ID()=marketId",
+        "preLiquidationParams()=log (preLltv 897868776651447149, preLCF 1135586186384195..239205538157954887, preLIF 1026167265264238070..1026167265264238070)",
+        "preLltv < lltv 915000000000000000",
+        "market: keccak256(abi.encode(idToMarketParams))=0x8e7cc042d739a365c43d0a52d5f24160fa7ae9b7e7c9a479bd02a56041d4cf77, irm=AdaptiveCurveIRM",
+        "market(id): totalSupplyAssets=49386696 USD, totalBorrowAssets=49386696 USD (USDC at 1)",
+        "current opt-ins (Morpho.isAuthorized)=3"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x8875ceb24e656fca062759bdcf870f59a2b0187b",
+      "role": "morpho-market-oracle",
+      "usedBy": [
+        "morpho-ethereum-USDC-USR-8e7cc0"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).oracle",
+      "checks": [
+        "code",
+        "chainlinkOracleFactory.isMorphoChainlinkOracleV2()=true",
+        "price()=1000000000000000000000000"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x66a1e37c9b0eaddca17d3662d6c05f4decf3e110",
+      "role": "morpho-collateral-token",
+      "usedBy": [
+        "morpho-ethereum-USDC-USR-8e7cc0"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).collateralToken",
+      "checks": [
+        "symbol()=USR"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x7e2c2561a6b6cbede449fb41adfdf4d7ccfd20fe",
+      "role": "morpho-preliquidation",
+      "usedBy": [
+        "morpho-ethereum-USDC-OETH-b8fef9"
+      ],
+      "marketId": "0xb8fef900b383db2dbbf4458c7f46acf5b140f26d603a6d1829963f241b82510e",
+      "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 23784073, tx aaa327bebd14ef81209a39766509a3afc708af51eacf2b4c17abed86d0ea97ba)",
+      "checks": [
+        "code",
+        "factory.isPreLiquidation()=true",
+        "MORPHO()=MORPHO_BLUE",
+        "ID()=marketId",
+        "preLiquidationParams()=log (preLltv 832603694978499652, preLCF 2001493508968667..245311807032632372, preLIF 1043841336116910229..1043841336116910229)",
+        "preLltv < lltv 860000000000000000",
+        "market: keccak256(abi.encode(idToMarketParams))=0xb8fef900b383db2dbbf4458c7f46acf5b140f26d603a6d1829963f241b82510e, irm=AdaptiveCurveIRM",
+        "market(id): totalSupplyAssets=7642034 USD, totalBorrowAssets=6159524 USD (USDC at 1)",
+        "current opt-ins (Morpho.isAuthorized)=5"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0xe8adff9117151fb5ad7313873780b87cc56eedb0",
+      "role": "morpho-market-oracle",
+      "usedBy": [
+        "morpho-ethereum-USDC-OETH-b8fef9"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).oracle",
+      "checks": [
+        "code",
+        "chainlinkOracleFactory.isMorphoChainlinkOracleV2()=true",
+        "price()=1494752179640227102714498963"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x856c4efb76c1d1ae02e20ceb03a2a6a08b0b8dc3",
+      "role": "morpho-collateral-token",
+      "usedBy": [
+        "morpho-ethereum-USDC-OETH-b8fef9"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).collateralToken",
+      "checks": [
+        "symbol()=OETH"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x3ed3ebd4b87c45288e2e34813367620e9684092a",
+      "role": "morpho-preliquidation",
+      "usedBy": [
+        "morpho-ethereum-USDC-cbBTC-ba3ba0"
+      ],
+      "marketId": "0xba3ba077d9c838696b76e29a394ae9f0d1517a372e30fd9a0fc19c516fb4c5a7",
+      "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 23784073, tx a7e52fe96752335f9319d92b871ffa29e396ee3bfea1dcd53a405bd864d34fa3)",
+      "checks": [
+        "code",
+        "factory.isPreLiquidation()=true",
+        "MORPHO()=MORPHO_BLUE",
+        "ID()=marketId",
+        "preLiquidationParams()=log (preLltv 832603694978499652, preLCF 2001493508968667..245311807032632372, preLIF 1043841336116910229..1043841336116910229)",
+        "preLltv < lltv 860000000000000000",
+        "market: keccak256(abi.encode(idToMarketParams))=0xba3ba077d9c838696b76e29a394ae9f0d1517a372e30fd9a0fc19c516fb4c5a7, irm=AdaptiveCurveIRM",
+        "market(id): totalSupplyAssets=243059 USD, totalBorrowAssets=217437 USD (USDC at 1)",
+        "current opt-ins (Morpho.isAuthorized)=2"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0xc7be7593fd5453db5adcc1d7103f2211d4f2e40d",
+      "role": "morpho-market-oracle",
+      "usedBy": [
+        "morpho-ethereum-USDC-cbBTC-ba3ba0"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).oracle",
+      "checks": [
+        "code",
+        "chainlinkOracleFactory.isMorphoChainlinkOracleV2()=true",
+        "price()=480098518539197593560766414726568524747"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x9ec0722a0bc021685ad3c5b895241c345a829c9a",
+      "role": "morpho-preliquidation",
+      "usedBy": [
+        "morpho-ethereum-USDC-siUSD-bbf7ce"
+      ],
+      "marketId": "0xbbf7ce1b40d32d3e3048f5cf27eeaa6de8cb27b80194690aab191a63381d8c99",
+      "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 23784073, tx d46f1f2fa0d1deb65522ad6bf7305903d2e19b125a5a6bf26960f0ba995961e4)",
+      "checks": [
+        "code",
+        "factory.isPreLiquidation()=true",
+        "MORPHO()=MORPHO_BLUE",
+        "ID()=marketId",
+        "preLiquidationParams()=log (preLltv 897868776651447149, preLCF 1135586186384195..239205538157954887, preLIF 1026167265264238070..1026167265264238070)",
+        "preLltv < lltv 915000000000000000",
+        "market: keccak256(abi.encode(idToMarketParams))=0xbbf7ce1b40d32d3e3048f5cf27eeaa6de8cb27b80194690aab191a63381d8c99, irm=AdaptiveCurveIRM",
+        "market(id): totalSupplyAssets=452727 USD, totalBorrowAssets=354344 USD (USDC at 1)",
+        "current opt-ins (Morpho.isAuthorized)=2"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0xd2cc46b9b2d761502ef933320ecf0268ec0dfa6d",
+      "role": "morpho-market-oracle",
+      "usedBy": [
+        "morpho-ethereum-USDC-siUSD-bbf7ce"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).oracle",
+      "checks": [
+        "code",
+        "chainlinkOracleFactory.isMorphoChainlinkOracleV2()=true",
+        "price()=1104706420000000000000000"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0xdbdc1ef57537e34680b898e1febd3d68c7389bcb",
+      "role": "morpho-collateral-token",
+      "usedBy": [
+        "morpho-ethereum-USDC-siUSD-bbf7ce"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).collateralToken",
+      "checks": [
+        "symbol()=siUSD"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x34ede59541b2a53cb15dfeb6acd5c85901568e95",
+      "role": "morpho-preliquidation",
+      "usedBy": [
+        "morpho-ethereum-USDC-LBTC-bf02d6"
+      ],
+      "marketId": "0xbf02d6c6852fa0b8247d5514d0c91e6c1fbde9a168ac3fd2033028b5ee5ce6d0",
+      "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 22182426, tx 529c5c901512e06a013e64383b2d5900818d1b7877749ccbb1f43d4805222a7e)",
+      "checks": [
+        "code",
+        "factory.isPreLiquidation()=true",
+        "MORPHO()=MORPHO_BLUE",
+        "ID()=marketId",
+        "preLiquidationParams()=log (preLltv 832603694978499652, preLCF 2001493508968667..245311807032632372, preLIF 1043841336116910229..1043841336116910229)",
+        "preLltv < lltv 860000000000000000",
+        "market: keccak256(abi.encode(idToMarketParams))=0xbf02d6c6852fa0b8247d5514d0c91e6c1fbde9a168ac3fd2033028b5ee5ce6d0, irm=AdaptiveCurveIRM",
+        "market(id): totalSupplyAssets=1714733 USD, totalBorrowAssets=1506516 USD (USDC at 1)",
+        "current opt-ins (Morpho.isAuthorized)=8"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0xdcc04ffacd7b49035ccdbbba59a5f955944129db",
+      "role": "morpho-market-oracle",
+      "usedBy": [
+        "morpho-ethereum-USDC-LBTC-bf02d6"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).oracle",
+      "checks": [
+        "code",
+        "chainlinkOracleFactory.isMorphoChainlinkOracleV2()=true",
+        "price()=483870666425368439832000000000000000000"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x8236a87084f8b84306f72007f36f2618a5634494",
+      "role": "morpho-collateral-token",
+      "usedBy": [
+        "morpho-ethereum-USDC-LBTC-bf02d6"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).collateralToken",
+      "checks": [
+        "symbol()=LBTC"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x2131185a294508d724594a68ef03a75c4e0d80bd",
+      "role": "morpho-preliquidation",
+      "usedBy": [
+        "morpho-ethereum-USDC-RLP-e1b653"
+      ],
+      "marketId": "0xe1b65304edd8ceaea9b629df4c3c926a37d1216e27900505c04f14b2ed279f33",
+      "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 22182376, tx 6a10a356d6b5542179e6c61cfd56a86399eafe2547a45543c9013261ae40f89c)",
+      "checks": [
+        "code",
+        "factory.isPreLiquidation()=true",
+        "MORPHO()=MORPHO_BLUE",
+        "ID()=marketId",
+        "preLiquidationParams()=log (preLltv 832603694978499652, preLCF 2001493508968667..245311807032632372, preLIF 1043841336116910229..1043841336116910229)",
+        "preLltv < lltv 860000000000000000",
+        "market: keccak256(abi.encode(idToMarketParams))=0xe1b65304edd8ceaea9b629df4c3c926a37d1216e27900505c04f14b2ed279f33, irm=AdaptiveCurveIRM",
+        "market(id): totalSupplyAssets=345225114 USD, totalBorrowAssets=345225114 USD (USDC at 1)",
+        "current opt-ins (Morpho.isAuthorized)=8"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x19018450a02bc5c1994ead517498311f64b2626a",
+      "role": "morpho-market-oracle",
+      "usedBy": [
+        "morpho-ethereum-USDC-RLP-e1b653"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).oracle",
+      "checks": [
+        "code",
+        "chainlinkOracleFactory.isMorphoChainlinkOracleV2()=true",
+        "price()=1287181930000000000000000"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577105,
+      "verifiedOn": "2026-12-07",
+      "address": "0x4956b52ae2ff65d74ca2d61207523288e4528f96",
+      "role": "morpho-collateral-token",
+      "usedBy": [
+        "morpho-ethereum-USDC-RLP-e1b653"
+      ],
+      "source": "Morpho.idToMarketParams(marketId).collateralToken",
+      "checks": [
+        "symbol()=RLP"
+      ]
+    },
+    {
+      "chainId": 8453,
+      "blockNumber": 67206663,
+      "verifiedOn": "2026-12-07",
+      "address": "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb",
+      "role": "morpho-blue (MORPHO_BLUE)",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `blue`",
+      "checks": [
+        "code",
+        "owner()=0xcba28b38103307ec8da98377fff9816c164f9afa",
+        "isIrmEnabled(adaptiveCurveIrm)=true",
+        "PreLiquidationFactory.MORPHO()=self"
+      ]
+    },
+    {
+      "chainId": 8453,
+      "blockNumber": 67206663,
+      "verifiedOn": "2026-12-07",
+      "address": "0x8cd16b62e170ee0ba83d80e1f80e6085367e2aef",
+      "role": "morpho-preliquidation-factory",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `preLiquidationFactory`",
+      "checks": [
+        "code",
+        "MORPHO()=MORPHO_BLUE"
+      ]
+    },
+    {
+      "chainId": 8453,
+      "blockNumber": 67206663,
+      "verifiedOn": "2026-12-07",
+      "address": "0x2dc205f24bcb6b311e5cdf0745b0741648aebd3d",
+      "role": "morpho-chainlink-oracle-v2-factory",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `chainlinkOracleFactory`",
+      "checks": [
+        "code"
+      ]
+    },
+    {
+      "chainId": 8453,
+      "blockNumber": 67206663,
+      "verifiedOn": "2026-12-07",
+      "address": "0x46415998764c29ab2a25cbea6254146d50d22687",
+      "role": "morpho-adaptive-curve-irm",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `adaptiveCurveIrm`",
+      "checks": [
+        "code",
+        "Morpho.isIrmEnabled()=true"
+      ]
+    },
+    {
+      "chainId": 42161,
+      "blockNumber": 531046911,
+      "verifiedOn": "2026-12-07",
+      "address": "0x6c247b1f6182318877311737bac0844baa518f5e",
+      "role": "morpho-blue (MORPHO_BLUE)",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `blue`",
+      "checks": [
+        "code",
+        "owner()=0xfd358f49678bd408fbce0cf6bb9dfa5857d5d9b2",
+        "isIrmEnabled(adaptiveCurveIrm)=true",
+        "PreLiquidationFactory.MORPHO()=self"
+      ]
+    },
+    {
+      "chainId": 42161,
+      "blockNumber": 531046911,
+      "verifiedOn": "2026-12-07",
+      "address": "0x635c31b5df1f7efbcbc07e302335ef4230758e3d",
+      "role": "morpho-preliquidation-factory",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `preLiquidationFactory`",
+      "checks": [
+        "code",
+        "MORPHO()=MORPHO_BLUE"
+      ]
+    },
+    {
+      "chainId": 42161,
+      "blockNumber": 531046911,
+      "verifiedOn": "2026-12-07",
+      "address": "0x98ce5d183dc0c176f54d37162f87e7ed7f2e41b5",
+      "role": "morpho-chainlink-oracle-v2-factory",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `chainlinkOracleFactory`",
+      "checks": [
+        "code"
+      ]
+    },
+    {
+      "chainId": 42161,
+      "blockNumber": 531046911,
+      "verifiedOn": "2026-12-07",
+      "address": "0x66f30587fb8d4206918deb78eca7d5ebbafd06da",
+      "role": "morpho-adaptive-curve-irm",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `adaptiveCurveIrm`",
+      "checks": [
+        "code",
+        "Morpho.isIrmEnabled()=true"
+      ]
+    },
+    {
+      "chainId": 10,
+      "blockNumber": 160516463,
+      "verifiedOn": "2026-12-07",
+      "address": "0xce95afbb8ea029495c66020883f87aae8864af92",
+      "role": "morpho-blue (MORPHO_BLUE)",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `blue`",
+      "checks": [
+        "code",
+        "owner()=0xd1b93516f8809876f41a70011bc680de9f8e6b44",
+        "isIrmEnabled(adaptiveCurveIrm)=true",
+        "PreLiquidationFactory.MORPHO()=self"
+      ]
+    },
+    {
+      "chainId": 10,
+      "blockNumber": 160516463,
+      "verifiedOn": "2026-12-07",
+      "address": "0x3d05c01ee8e97361b9e19d172128255eae5f98b9",
+      "role": "morpho-preliquidation-factory",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `preLiquidationFactory`",
+      "checks": [
+        "code",
+        "MORPHO()=MORPHO_BLUE"
+      ]
+    },
+    {
+      "chainId": 10,
+      "blockNumber": 160516463,
+      "verifiedOn": "2026-12-07",
+      "address": "0x1ec408d4131686f727f3fd6245cf85bc5c9dad70",
+      "role": "morpho-chainlink-oracle-v2-factory",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `chainlinkOracleFactory`",
+      "checks": [
+        "code"
+      ]
+    },
+    {
+      "chainId": 10,
+      "blockNumber": 160516463,
+      "verifiedOn": "2026-12-07",
+      "address": "0x8cd70a8f399428456b29546bc5dbe10ab6a06ef6",
+      "role": "morpho-adaptive-curve-irm",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `adaptiveCurveIrm`",
+      "checks": [
+        "code",
+        "Morpho.isIrmEnabled()=true"
+      ]
+    },
+    {
+      "chainId": 130,
+      "blockNumber": 65883352,
+      "verifiedOn": "2026-12-07",
+      "address": "0x8f5ae9cddb9f68de460c77730b018ae7e04a140a",
+      "role": "morpho-blue (MORPHO_BLUE)",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `blue`",
+      "checks": [
+        "code",
+        "owner()=0xee2ef0382f1023033c8c7b28cc8a7c67278eb372",
+        "isIrmEnabled(adaptiveCurveIrm)=true",
+        "PreLiquidationFactory.MORPHO()=self"
+      ]
+    },
+    {
+      "chainId": 130,
+      "blockNumber": 65883352,
+      "verifiedOn": "2026-12-07",
+      "address": "0xb04e4d3d59ee47ca9ba192707af13a7d02969911",
+      "role": "morpho-preliquidation-factory",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `preLiquidationFactory`",
+      "checks": [
+        "code",
+        "MORPHO()=MORPHO_BLUE"
+      ]
+    },
+    {
+      "chainId": 130,
+      "blockNumber": 65883352,
+      "verifiedOn": "2026-12-07",
+      "address": "0x43269546e1d586a1f7200a0ac07e26f9631f7539",
+      "role": "morpho-chainlink-oracle-v2-factory",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `chainlinkOracleFactory`",
+      "checks": [
+        "code"
+      ]
+    },
+    {
+      "chainId": 130,
+      "blockNumber": 65883352,
+      "verifiedOn": "2026-12-07",
+      "address": "0x9a6061d51743b31d2c3be75d83781fa423f53f0e",
+      "role": "morpho-adaptive-curve-irm",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `adaptiveCurveIrm`",
+      "checks": [
+        "code",
+        "Morpho.isIrmEnabled()=true"
+      ]
+    },
+    {
+      "chainId": 480,
+      "blockNumber": 38648034,
+      "verifiedOn": "2026-12-07",
+      "address": "0xe741bc7c34758b4cae05062794e8ae24978af432",
+      "role": "morpho-blue (MORPHO_BLUE)",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `blue`",
+      "checks": [
+        "code",
+        "owner()=0x67012f01008330ed921d5352ea1b49a1e81aaa22",
+        "isIrmEnabled(adaptiveCurveIrm)=true",
+        "PreLiquidationFactory.MORPHO()=self"
+      ]
+    },
+    {
+      "chainId": 480,
+      "blockNumber": 38648034,
+      "verifiedOn": "2026-12-07",
+      "address": "0xe3ce2051a24e58dbfc0efbe4c2d9e89c5eae4695",
+      "role": "morpho-preliquidation-factory",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `preLiquidationFactory`",
+      "checks": [
+        "code",
+        "MORPHO()=MORPHO_BLUE"
+      ]
+    },
+    {
+      "chainId": 480,
+      "blockNumber": 38648034,
+      "verifiedOn": "2026-12-07",
+      "address": "0xd706690ba1fe26b70c4ad89e60ff62ceb3a2ed02",
+      "role": "morpho-chainlink-oracle-v2-factory",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `chainlinkOracleFactory`",
+      "checks": [
+        "code"
+      ]
+    },
+    {
+      "chainId": 480,
+      "blockNumber": 38648034,
+      "verifiedOn": "2026-12-07",
+      "address": "0x34e99d604751a72cf8d0cfdf87069292d82de472",
+      "role": "morpho-adaptive-curve-irm",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `adaptiveCurveIrm`",
+      "checks": [
+        "code",
+        "Morpho.isIrmEnabled()=true"
+      ]
+    },
+    {
+      "chainId": 999,
+      "blockNumber": 53247499,
+      "verifiedOn": "2026-12-07",
+      "address": "0x68e37de8d93d3496ae143f2e900490f6280c57cd",
+      "role": "morpho-blue (MORPHO_BLUE)",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `blue`",
+      "checks": [
+        "code",
+        "owner()=0x34edae4f1fd1b5947f6be560ca371a56042dacba",
+        "isIrmEnabled(adaptiveCurveIrm)=true",
+        "PreLiquidationFactory.MORPHO()=self"
+      ]
+    },
+    {
+      "chainId": 999,
+      "blockNumber": 53247499,
+      "verifiedOn": "2026-12-07",
+      "address": "0x1b6782ac7a859503ce953fbf4736311cc335b8f0",
+      "role": "morpho-preliquidation-factory",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `preLiquidationFactory`",
+      "checks": [
+        "code",
+        "MORPHO()=MORPHO_BLUE"
+      ]
+    },
+    {
+      "chainId": 999,
+      "blockNumber": 53247499,
+      "verifiedOn": "2026-12-07",
+      "address": "0xeb476f124fad625178759d13557a72394a6f9af5",
+      "role": "morpho-chainlink-oracle-v2-factory",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `chainlinkOracleFactory`",
+      "checks": [
+        "code"
+      ]
+    },
+    {
+      "chainId": 999,
+      "blockNumber": 53247499,
+      "verifiedOn": "2026-12-07",
+      "address": "0xd4a426f010986dcad727e8dd6eed44ca4a9b7483",
+      "role": "morpho-adaptive-curve-irm",
+      "source": "morpho-org/sdks packages/morpho-ts/src/addresses.ts (https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts) `adaptiveCurveIrm`",
+      "checks": [
+        "code",
+        "Morpho.isIrmEnabled()=true"
+      ]
+    }
+  ],
+  "excluded": [
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 138eec0e4a1937eb92ebc70043ed539661dd7ed5a89fb92a720b341650288a40",
+      "address": "0x44d302c2affca85cb6ed1967e6d433780ccba19b",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "138eec0e4a1937eb92ebc70043ed539661dd7ed5a89fb92a720b341650288a40",
+      "loanToken": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "collateralToken": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 2cbfb38723a8d9a2ad1607015591a78cfe3a5949561b39bde42c242b22874ec0",
+      "address": "0xbd502e1b5235a3a6bcb97f6e4a5b9d6317d80bb7",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "2cbfb38723a8d9a2ad1607015591a78cfe3a5949561b39bde42c242b22874ec0",
+      "loanToken": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "collateralToken": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market b323495f7e4148be5643a4ea4a8221eef163e4bccfdedc2a6f4696baacbc86cc",
+      "address": "0x11b0f28028e3659c1ae18e153625c4f1c95698c8",
+      "reason": "market oracle 0x48f7e36eb6b826b2df4b2e630b62cd25e89e40e2: not a MorphoChainlinkOracleV2 of the chain's factory",
+      "marketId": "b323495f7e4148be5643a4ea4a8221eef163e4bccfdedc2a6f4696baacbc86cc",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market f6afd03c76ba631ff376892050a6bb0d50431644c57a6dd98e61891ca90bbe41",
+      "address": "0x0008871e95e0b9004e797879a827c733a0b40f15",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "f6afd03c76ba631ff376892050a6bb0d50431644c57a6dd98e61891ca90bbe41",
+      "loanToken": "0x73a15fed60bf67631dc6cd7bc5b6e8da8190acf5",
+      "collateralToken": "0x35d8949372d46b7a3d5a56006ae77b215fc69bc0"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market eea9a2431eba248f1cc4d8d3d2a34b31cbf4884ecc602f9270372f892a2ba185",
+      "address": "0x0a032468c5a6904b0464a6a09e45307845638e53",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "eea9a2431eba248f1cc4d8d3d2a34b31cbf4884ecc602f9270372f892a2ba185",
+      "loanToken": "0x6c3ea9036406852006290770bedfcaba0e23a0e8",
+      "collateralToken": "0x45804880de22913dafe09f4980848ece6ecbaf78"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market f0edbb36183591ff28c56fdb283fdd6896cf1298990e5913208902adb87d2b75",
+      "address": "0x133e96d7822ffaa343ff45dfa353b6982a6c2138",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "f0edbb36183591ff28c56fdb283fdd6896cf1298990e5913208902adb87d2b75",
+      "loanToken": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "collateralToken": "0x657d9aba1dbb59e53f9f3ecaa878447dcfc96dcb"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market e95187ba4e7668ab4434bbb17d1dfd7b87e878242eee3e73dac9fdb79a4d0d99",
+      "address": "0x25b1b281f403e40233cd122ca19cecfd2a2e4b21",
+      "reason": "liquidity below the floor: supply 2996 / borrow 7 USD (floors 100000 / 50000)",
+      "marketId": "e95187ba4e7668ab4434bbb17d1dfd7b87e878242eee3e73dac9fdb79a4d0d99",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0xec53bf9167f50cdeb3ae105f56099aaab9061f83"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market dc5333039bcf15f1237133f74d5806675d83d9cf19cfd4cfdd9be674842651bf",
+      "address": "0x418bf2a7b8f6536b90716bbdd26553d1aa86600c",
+      "reason": "liquidity below the floor: supply 10293 / borrow 9093 USD (floors 100000 / 50000)",
+      "marketId": "dc5333039bcf15f1237133f74d5806675d83d9cf19cfd4cfdd9be674842651bf",
+      "loanToken": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+      "collateralToken": "0x9d39a5de30e57443bff2a8307a4256c8797a3497"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market f78b7d3a62437f78097745a5e3117a50c56a02ec5f072cba8d988a129c6d4fb6",
+      "address": "0x4c2401b490cec2ac30f54c9c4f3c65c2677ae07f",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "f78b7d3a62437f78097745a5e3117a50c56a02ec5f072cba8d988a129c6d4fb6",
+      "loanToken": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "collateralToken": "0x97ad75064b20fb2b2447fed4fa953bf7f007a706"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market e4cfbee9af4ad713b41bf79f009ca02b17c001a0c0e7bd2e6a89b1111b3d3f08",
+      "address": "0x6bd241caf6f8f6ec00c8dc7f3c030844b33fdb2f",
+      "reason": "no borrower currently authorizes this PreLiquidation contract (Morpho.isAuthorized)",
+      "marketId": "e4cfbee9af4ad713b41bf79f009ca02b17c001a0c0e7bd2e6a89b1111b3d3f08",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x18084fba666a33d37592fa2633fd49a74dd93a88"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market f6a056627a51e511ec7f48332421432ea6971fc148d8f3c451e14ea108026549",
+      "address": "0x94cbd5633172dcacbd21509624a73c9f53c02c5e",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "f6a056627a51e511ec7f48332421432ea6971fc148d8f3c451e14ea108026549",
+      "loanToken": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+      "collateralToken": "0x8236a87084f8b84306f72007f36f2618a5634494"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market ddac4d5caa0b1923ef338d53e01876af69c5b68ebf8e268082c7d3e2be2e7f8e",
+      "address": "0xa906bf6366f5fc3d6da5b3d9ddcd488dbb0ebda6",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "ddac4d5caa0b1923ef338d53e01876af69c5b68ebf8e268082c7d3e2be2e7f8e",
+      "loanToken": "0x73a15fed60bf67631dc6cd7bc5b6e8da8190acf5",
+      "collateralToken": "0x1d08e7adc263cfc70b1babe6dc5bb339c16eec52"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market e3a65a68d203a3e3cbd4a59e4604db431439ee6eeb3f88268d7f57e415df7e94",
+      "address": "0xb22ab6fba71d5064a3246875c46dd521d9b00515",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "e3a65a68d203a3e3cbd4a59e4604db431439ee6eeb3f88268d7f57e415df7e94",
+      "loanToken": "0xb58e61c3098d85632df34eecfb899a1ed80921cb",
+      "collateralToken": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market e475337d11be1db07f7c5a156e511f05d1844308e66e17d2ba5da0839d3b34d9",
+      "address": "0xb5347b3d0daebd2553844d80b4cfc96d5df2b378",
+      "reason": "liquidity below the floor: supply 28467 / borrow 25820 USD (floors 100000 / 50000)",
+      "marketId": "e475337d11be1db07f7c5a156e511f05d1844308e66e17d2ba5da0839d3b34d9",
+      "loanToken": "0x6b175474e89094c44da98b954eedeac495271d0f",
+      "collateralToken": "0x9d39a5de30e57443bff2a8307a4256c8797a3497"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market e7e9694b754c4d4f7e21faf7223f6fa71abaeb10296a4c43a54a7977149687d2",
+      "address": "0xd1a6a3b4f22bbe611be31a0e7ec359c4de1d6902",
+      "reason": "market oracle 0x95db30fab9a3754e42423000df27732cb2396992: not a MorphoChainlinkOracleV2 of the chain's factory",
+      "marketId": "e7e9694b754c4d4f7e21faf7223f6fa71abaeb10296a4c43a54a7977149687d2",
+      "loanToken": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+      "collateralToken": "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market dcfd3558f75a13a3c430ee71df056b5570cbd628da91e33c27eec7c42603247b",
+      "address": "0xf9deac8aea00080e922c58a71c3f0bc981cdfefb",
+      "reason": "liquidity below the floor: supply 14 / borrow 1 USD (floors 100000 / 50000)",
+      "marketId": "dcfd3558f75a13a3c430ee71df056b5570cbd628da91e33c27eec7c42603247b",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0xa3931d71877c0e7a3148cb7eb4463524fec27fbd"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market d925961ad5df1d12f677ff14cf20bac37ea5ef3b325d64d5a9f4c0cc013a1d47",
+      "address": "0x2b2b959811221e047d93db9795e6edcf0334b530",
+      "reason": "liquidity below the floor: supply 0 / borrow 0 USD (floors 100000 / 50000)",
+      "marketId": "d925961ad5df1d12f677ff14cf20bac37ea5ef3b325d64d5a9f4c0cc013a1d47",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x0022228a2cc5e7ef0274a7baa600d44da5ab5776"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market d9e34b1eed46d123ac1b69b224de1881dbc88798bc7b70f504920f62f58f28cc",
+      "address": "0xe5fae31638fc6755348958861e1b9e72dcbc8b70",
+      "reason": "no borrower currently authorizes this PreLiquidation contract (Morpho.isAuthorized)",
+      "marketId": "d9e34b1eed46d123ac1b69b224de1881dbc88798bc7b70f504920f62f58f28cc",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x1202f5c7b4b9e47a1a484e8b270be34dbbc75055"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market c9098061d437a9dd53b0070cb33df6fca1a0a5ead288588c88699b0420c1c078",
+      "address": "0x5096b368f81568294fd47d7bf4db0bf868b3f7ce",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "c9098061d437a9dd53b0070cb33df6fca1a0a5ead288588c88699b0420c1c078",
+      "loanToken": "0xab5eb14c09d416f0ac63661e57edb7aecdb9befa",
+      "collateralToken": "0x9d39a5de30e57443bff2a8307a4256c8797a3497"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market c54d7acf14de29e0e5527cabd7a576506870346a78a11a6762e2cca66322ec41",
+      "address": "0x5eefc7eab6459398d7d8017e4834a14ee74ba5ff",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "c54d7acf14de29e0e5527cabd7a576506870346a78a11a6762e2cca66322ec41",
+      "loanToken": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "collateralToken": "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market c4e18eb6d0e9b0fa90a15bc0a98190cbf3d5ba763af410346f5174b014cefd8d",
+      "address": "0x83ad5a0f177d3824f2e9aa12bfce3d1cab354354",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "c4e18eb6d0e9b0fa90a15bc0a98190cbf3d5ba763af410346f5174b014cefd8d",
+      "loanToken": "0x00000000efe302beaa2b3e6e1b18d08d69a9012a",
+      "collateralToken": "0x9d39a5de30e57443bff2a8307a4256c8797a3497"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market c581c5f70bd1afa283eed57d1418c6432cbff1d862f94eaf58fdd4e46afbb67f",
+      "address": "0x94e0cab7e141c5e77952ccaea593986ff5e56daa",
+      "reason": "liquidity below the floor: supply 39670 / borrow 370 USD (floors 100000 / 50000)",
+      "marketId": "c581c5f70bd1afa283eed57d1418c6432cbff1d862f94eaf58fdd4e46afbb67f",
+      "loanToken": "0x6b175474e89094c44da98b954eedeac495271d0f",
+      "collateralToken": "0x4c9edd5852cd905f086c759e8383e09bff1e68b3"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market cfe8238ad5567886652ced15ee29a431c161a5904e5a6f380baaa1b4fdc8e302",
+      "address": "0xa3081677c37b9b165c975fa204b4e699e7f9dd46",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "cfe8238ad5567886652ced15ee29a431c161a5904e5a6f380baaa1b4fdc8e302",
+      "loanToken": "0x66a1e37c9b0eaddca17d3662d6c05f4decf3e110",
+      "collateralToken": "0x1202f5c7b4b9e47a1a484e8b270be34dbbc75055"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market ca35ba8a7dfbb886b1e5ca7f5a600484518788feb038bf59b906e7f1e86fdbb4",
+      "address": "0xb06b3ddce496ce6a5b154034ee33d71ec4e4ce2f",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "ca35ba8a7dfbb886b1e5ca7f5a600484518788feb038bf59b906e7f1e86fdbb4",
+      "loanToken": "0x8236a87084f8b84306f72007f36f2618a5634494",
+      "collateralToken": "0x657e8c867d8b37dcc18fa4caead9c45eb088c642"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market d0e50cdac92fe2172043f5e0c36532c6369d24947e40968f34a5e8819ca9ec5d",
+      "address": "0xcc20c3d32592c5d3a07742b0f8ad573d60b4bcdd",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "d0e50cdac92fe2172043f5e0c36532c6369d24947e40968f34a5e8819ca9ec5d",
+      "loanToken": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "collateralToken": "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market cacd4c39af872ddecd48b650557ff5bcc7d3338194c0f5b2038e0d4dec5dc022",
+      "address": "0xd33c4233414794154a5d68fbfdd2db99be61f901",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "cacd4c39af872ddecd48b650557ff5bcc7d3338194c0f5b2038e0d4dec5dc022",
+      "loanToken": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "collateralToken": "0xfae103dc9cf190ed75350761e95403b7b8afa6c0"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market a921ef34e2fc7a27ccc50ae7e4b154e16c9799d3387076c421423ef52ac4df99",
+      "address": "0x0e09ce5c48b48bf72bb667715cbe6977489042cb",
+      "reason": "market oracle 0x008bf4b1cda0cc9f0e882e0697f036667652e1ef: not a MorphoChainlinkOracleV2 of the chain's factory",
+      "marketId": "a921ef34e2fc7a27ccc50ae7e4b154e16c9799d3387076c421423ef52ac4df99",
+      "loanToken": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+      "collateralToken": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 935faae97f5784dc97fba3c6ec072186ad9dbbf16368431c38f6a8b7fc3ec9a3",
+      "address": "0x14059dd212f4957f7ac6f9b02024f18459dcc24d",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "935faae97f5784dc97fba3c6ec072186ad9dbbf16368431c38f6a8b7fc3ec9a3",
+      "loanToken": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "collateralToken": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market b7ad412532006bf876534ccae59900ddd9d1d1e394959065cb39b12b22f94ff5",
+      "address": "0x22167c244bd8151db07c38b0812cdda7a9bdd235",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "b7ad412532006bf876534ccae59900ddd9d1d1e394959065cb39b12b22f94ff5",
+      "loanToken": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "collateralToken": "0xe1b4d34e8754600962cd944b535180bd758e6c2e"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market bd1ad3b968f5f0552dbd8cf1989a62881407c5cccf9e49fb3657c8731caf0c1f",
+      "address": "0x2e6759597a49f4decc2611d31f004e3c672190dd",
+      "reason": "no borrower currently authorizes this PreLiquidation contract (Morpho.isAuthorized)",
+      "marketId": "bd1ad3b968f5f0552dbd8cf1989a62881407c5cccf9e49fb3657c8731caf0c1f",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x15700b564ca08d9439c58ca5053166e8317aa138"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 97bb820669a19ba5fa6de964a466292edd67957849f9631eb8b830c382f58b7f",
+      "address": "0x3b98316eff44cd81e4fa3df2c072c84e735a862c",
+      "reason": "liquidity below the floor: supply 12 / borrow 0 USD (floors 100000 / 50000)",
+      "marketId": "97bb820669a19ba5fa6de964a466292edd67957849f9631eb8b830c382f58b7f",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x9f8f72aa9304c8b593d555f12ef6589cc3a579a2"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market a6c4cbcfa20ec490e4ed3091a41a9c7cbefab586728fdde59ac3907e64c41989",
+      "address": "0x3e835fa889cd54a1e92477cc4aa3e86bebe99e22",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "a6c4cbcfa20ec490e4ed3091a41a9c7cbefab586728fdde59ac3907e64c41989",
+      "loanToken": "0x73a15fed60bf67631dc6cd7bc5b6e8da8190acf5",
+      "collateralToken": "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market b5b0ff0fccf16dff5bef6d2d001d60f5c4ab49df1020a01073d3ad635c80e8d5",
+      "address": "0x86f69590c42725d0e31e40a1dfd30d5c1a7da07d",
+      "reason": "liquidity below the floor: supply 1 / borrow 0 USD (floors 100000 / 50000)",
+      "marketId": "b5b0ff0fccf16dff5bef6d2d001d60f5c4ab49df1020a01073d3ad635c80e8d5",
+      "loanToken": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+      "collateralToken": "0xa3931d71877c0e7a3148cb7eb4463524fec27fbd"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 9c765f69d8a8e40d2174824bc5107d05d7f0d0f81181048c9403262aeb1ab457",
+      "address": "0x951ee1b93348532fcaaf6b9b240336c1f03763bb",
+      "reason": "liquidity below the floor: supply 124 / borrow 1 USD (floors 100000 / 50000)",
+      "marketId": "9c765f69d8a8e40d2174824bc5107d05d7f0d0f81181048c9403262aeb1ab457",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x514910771af9ca656af840dff83e8264ecf986ca"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market ba761af4134efb0855adfba638945f454f0a704af11fc93439e20c7c5ebab942",
+      "address": "0x95e02c1af3796fea07d9463bfb43df540097f248",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "ba761af4134efb0855adfba638945f454f0a704af11fc93439e20c7c5ebab942",
+      "loanToken": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "collateralToken": "0xa1290d69c65a6fe4df752f95823fae25cb99e5a7"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market a59b6c3c6d1df322195bfb48ddcdcca1a4c0890540e8ee75815765096c1e8971",
+      "address": "0xabf10683ca5ee91ae67bc9d99e915f94e87431f0",
+      "reason": "liquidity below the floor: supply 6 / borrow 0 USD (floors 100000 / 50000)",
+      "marketId": "a59b6c3c6d1df322195bfb48ddcdcca1a4c0890540e8ee75815765096c1e8971",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x1d08e7adc263cfc70b1babe6dc5bb339c16eec52"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 92e5fe774a581e52428b4f8d6a775f35619a2e0a184363ae123fae478056d1cd",
+      "address": "0xc255fd08371d754775d2c3b2865695fc10307def",
+      "reason": "liquidity below the floor: supply 5 / borrow 5 USD (floors 100000 / 50000)",
+      "marketId": "92e5fe774a581e52428b4f8d6a775f35619a2e0a184363ae123fae478056d1cd",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x35d8949372d46b7a3d5a56006ae77b215fc69bc0"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market c1f8ab27abbe4defca7ba1cbc02f695df1f637760b490ff1466887dc3af6f398",
+      "address": "0xc46253edc8adbd49e9286d07deafe0186789fbca",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "c1f8ab27abbe4defca7ba1cbc02f695df1f637760b490ff1466887dc3af6f398",
+      "loanToken": "0x73a15fed60bf67631dc6cd7bc5b6e8da8190acf5",
+      "collateralToken": "0x66a1e37c9b0eaddca17d3662d6c05f4decf3e110"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market b6f4eebd60871f99bf464ae0b67045a26797cf7ef57c458d57e08c205f84feac",
+      "address": "0xc9b2ad82e70843c27ae4ec17a3363bcdc9093321",
+      "reason": "liquidity below the floor: supply 1 / borrow 0 USD (floors 100000 / 50000)",
+      "marketId": "b6f4eebd60871f99bf464ae0b67045a26797cf7ef57c458d57e08c205f84feac",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x657e8c867d8b37dcc18fa4caead9c45eb088c642"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market a0534c78620867b7c8706e3b6df9e69a2bc67c783281b7a77e034ed75cee012e",
+      "address": "0xcd9eb0e024695429f7fd56c4df2bfc3e07707e0d",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "a0534c78620867b7c8706e3b6df9e69a2bc67c783281b7a77e034ed75cee012e",
+      "loanToken": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "collateralToken": "0xbf5495efe5db9ce00f80364c8b423567e58d2110"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market b8fc70e82bc5bb53e773626fcc6a23f7eefa036918d7ef216ecfb1950a94a85e",
+      "address": "0xd2a7fcc10e5333f88eb2363881ac2f2593320660",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "b8fc70e82bc5bb53e773626fcc6a23f7eefa036918d7ef216ecfb1950a94a85e",
+      "loanToken": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "collateralToken": "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 9337a95dcb09d10abb33fdb955dd27b46e345f5510d54d9403f570f8f37b5983",
+      "address": "0xf888c589f13dc46e91407873dcda180d37329ff4",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "9337a95dcb09d10abb33fdb955dd27b46e345f5510d54d9403f570f8f37b5983",
+      "loanToken": "0x6c3ea9036406852006290770bedfcaba0e23a0e8",
+      "collateralToken": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 698fe98247a40c5771537b5786b2f3f9d78eb487b4ce4d75533cd0e94d88a115",
+      "address": "0x0f1476917b09532159fd55befe22df04d440a92e",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "698fe98247a40c5771537b5786b2f3f9d78eb487b4ce4d75533cd0e94d88a115",
+      "loanToken": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "collateralToken": "0xcd5fe23c85820f7b72d0926fc9b05b43e359b7ee"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 85c7f4374f3a403b36d54cc284983b2b02bbd8581ee0f3c36494447b87d9fcab",
+      "address": "0x26a9df308a91fe5d9fc72c662af88fd5a3f2f4e8",
+      "reason": "liquidity below the floor: supply 9547 / borrow 8685 USD (floors 100000 / 50000)",
+      "marketId": "85c7f4374f3a403b36d54cc284983b2b02bbd8581ee0f3c36494447b87d9fcab",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x9d39a5de30e57443bff2a8307a4256c8797a3497"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 85ab69d50add7daa0934b5224889af0a882f2e3b4572d82c771dd0875f4eaa9b",
+      "address": "0x474e4c83c0ef760493d4dde881bde07906e48c19",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "85ab69d50add7daa0934b5224889af0a882f2e3b4572d82c771dd0875f4eaa9b",
+      "loanToken": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "collateralToken": "0xd9a442856c234a39a81a089c06451ebaa4306a72"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 6029eea874791e01e2f3ce361f2e08839cd18b1e26eea6243fa3e43fe8f6fa23",
+      "address": "0x904f246f0fbfebfb80029dbd6ded38c611e21798",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "6029eea874791e01e2f3ce361f2e08839cd18b1e26eea6243fa3e43fe8f6fa23",
+      "loanToken": "0xa0d69e286b938e21cbf7e51d71f6a4c8918f482f",
+      "collateralToken": "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 6cd5fd13ae90d2e4ecc70032e64ca48b263d94763168a7e7e11ecbf9dbe56c19",
+      "address": "0xbd43ecee34699d387809f5b76c30c1f3f353e88b",
+      "reason": "liquidity below the floor: supply 0 / borrow 0 USD (floors 100000 / 50000)",
+      "marketId": "6cd5fd13ae90d2e4ecc70032e64ca48b263d94763168a7e7e11ecbf9dbe56c19",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x57f5e098cad7a3d1eed53991d4d66c45c9af7812"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 8e6aeb10c401de3279ac79b4b2ea15fc94b7d9cfc098d6c2a1ff7b2b26d9d02c",
+      "address": "0xdc8cba68fb1b548ea7f4a3d313ba95c4692b9904",
+      "reason": "liquidity below the floor: supply 35117 / borrow 31631 USD (floors 100000 / 50000)",
+      "marketId": "8e6aeb10c401de3279ac79b4b2ea15fc94b7d9cfc098d6c2a1ff7b2b26d9d02c",
+      "loanToken": "0x6b175474e89094c44da98b954eedeac495271d0f",
+      "collateralToken": "0x4c9edd5852cd905f086c759e8383e09bff1e68b3"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 5f8a138ba332398a9116910f4d5e5dcd9b207024c5290ce5bc87bc2dbd8e4a86",
+      "address": "0x081a5971a66308634b1748df39f75b561b895621",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "5f8a138ba332398a9116910f4d5e5dcd9b207024c5290ce5bc87bc2dbd8e4a86",
+      "loanToken": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "collateralToken": "0xe72b141df173b999ae7c1adcbf60cc9833ce56a8"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 39d11026eae1c6ec02aa4c0910778664089cdd97c3fd23f68f7cd05e2e95af48",
+      "address": "0x1efc7fe5dfe86066bcf3231e4ab619fdeb354a05",
+      "reason": "liquidity below the floor: supply 89794 / borrow 842 USD (floors 100000 / 50000)",
+      "marketId": "39d11026eae1c6ec02aa4c0910778664089cdd97c3fd23f68f7cd05e2e95af48",
+      "loanToken": "0x6b175474e89094c44da98b954eedeac495271d0f",
+      "collateralToken": "0x9d39a5de30e57443bff2a8307a4256c8797a3497"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 4ef32e4877329436968f4a29b0c8285531d113dad29b727d88beafe5ed45be6a",
+      "address": "0x2935d0b4b2c7808ff62c652dd041bec0f6743b76",
+      "reason": "liquidity below the floor: supply 1 / borrow 0 USD (floors 100000 / 50000)",
+      "marketId": "4ef32e4877329436968f4a29b0c8285531d113dad29b727d88beafe5ed45be6a",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0xb4b8925c4cbce692f37c9d946883f2e330a042a9"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 514efda728a646dcafe4fdc9afe4ea214709e110ac1b2b78185ae00c1782cc82",
+      "address": "0x312294002ddee5d1c2d57e4ef19e0e6b276f6d0c",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "514efda728a646dcafe4fdc9afe4ea214709e110ac1b2b78185ae00c1782cc82",
+      "loanToken": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+      "collateralToken": "0x8db2350d78abc13f5673a411d4700bcf87864dde"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 3f4d007982a480dd99052c05d811cf6838ce61b2a2be8dc52fca107f783d1f15",
+      "address": "0x61c007fd72a4658379cf1816ab291a393013cf86",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "3f4d007982a480dd99052c05d811cf6838ce61b2a2be8dc52fca107f783d1f15",
+      "loanToken": "0xa0d69e286b938e21cbf7e51d71f6a4c8918f482f",
+      "collateralToken": "0xe72b141df173b999ae7c1adcbf60cc9833ce56a8"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 444bbce85350aae535b037d090c8bdf6cc4cfc6d79e17725413b4cb0f6183ad4",
+      "address": "0x6fad75bcb6e10652a24ce8fc6c87863d82bbe421",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "444bbce85350aae535b037d090c8bdf6cc4cfc6d79e17725413b4cb0f6183ad4",
+      "loanToken": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+      "collateralToken": "0x8236a87084f8b84306f72007f36f2618a5634494"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 3a85e619751152991742810df6ec69ce473daef99e28a64ab2340d7b7ccfee49",
+      "address": "0xa28ee7ec4756b4c3340c30a8c8cb8bd708e1dcdc",
+      "reason": "market oracle 0xdddd770badd886df3864029e4b377b5f6a2b6b83: not a MorphoChainlinkOracleV2 of the chain's factory",
+      "marketId": "3a85e619751152991742810df6ec69ce473daef99e28a64ab2340d7b7ccfee49",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 5109cda72b0603e1bac4631ddebd3104bea6414e686c3f7aa2cb3c65795602f0",
+      "address": "0xb2b8ae9a20c1ff0ca12bfe14644052d196548ec3",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "5109cda72b0603e1bac4631ddebd3104bea6414e686c3f7aa2cb3c65795602f0",
+      "loanToken": "0x853d955acef822db058eb8505911ed77f175b99e",
+      "collateralToken": "0x4c9edd5852cd905f086c759e8383e09bff1e68b3"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 37e7484d642d90f14451f1910ba4b7b8e4c3ccdd0ec28f8b2bdb35479e472ba7",
+      "address": "0xbf790b0c6126625f4bf3452ca48996cb1fb0a745",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "37e7484d642d90f14451f1910ba4b7b8e4c3ccdd0ec28f8b2bdb35479e472ba7",
+      "loanToken": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "collateralToken": "0xcd5fe23c85820f7b72d0926fc9b05b43e359b7ee"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 3c16c2d107caade490b1d513ccc54cbd06a30f20ad6a9aaad8c744413872514a",
+      "address": "0xd0513833518b45cdb0f4c08dde470d324ab6a117",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "3c16c2d107caade490b1d513ccc54cbd06a30f20ad6a9aaad8c744413872514a",
+      "loanToken": "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0",
+      "collateralToken": "0x657d9aba1dbb59e53f9f3ecaa878447dcfc96dcb"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 461da96754b33fec844fc5e5718bf24298a2c832d8216c5ffd17a5230548f01f",
+      "address": "0xd2c334ead25f006e98d927fba7452dad481f9ee6",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "461da96754b33fec844fc5e5718bf24298a2c832d8216c5ffd17a5230548f01f",
+      "loanToken": "0xa0d69e286b938e21cbf7e51d71f6a4c8918f482f",
+      "collateralToken": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 0ec590b250f171c22d39958a55a0589091431fe90599d55409c39aeb01363cb0",
+      "address": "0x1486cb7d4fb9753f2719abfaf47eb443a888b6d9",
+      "reason": "liquidity below the floor: supply 12 / borrow 12 USD (floors 100000 / 50000)",
+      "marketId": "0ec590b250f171c22d39958a55a0589091431fe90599d55409c39aeb01363cb0",
+      "loanToken": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+      "collateralToken": "0x66a1e37c9b0eaddca17d3662d6c05f4decf3e110"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 124ddf1fa02a94085d1fcc35c46c7e180ddb8a0d3ec1181cf67a75341501c9e6",
+      "address": "0x22ef8ebe37485e6cd93feeb81f9645962be64f6b",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "124ddf1fa02a94085d1fcc35c46c7e180ddb8a0d3ec1181cf67a75341501c9e6",
+      "loanToken": "0x6c3ea9036406852006290770bedfcaba0e23a0e8",
+      "collateralToken": "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 0d55c325847ed87d53506c2aca7de046cb59d8c22928fd55fb2790c4811d20db",
+      "address": "0x3e1b16158d20a9ae66749e9f1a39a03a0b5e0b59",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "0d55c325847ed87d53506c2aca7de046cb59d8c22928fd55fb2790c4811d20db",
+      "loanToken": "0x64351fc9810adad17a690e4e1717df5e7e085160",
+      "collateralToken": "0xfae103dc9cf190ed75350761e95403b7b8afa6c0"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 1eda1b67414336cab3914316cb58339ddaef9e43f939af1fed162a989c98bc20",
+      "address": "0x505fb7bf834a87ec07aa87d27319de6a0fd883aa",
+      "reason": "liquidity below the floor: supply 29060 / borrow 5206 USD (floors 100000 / 50000)",
+      "marketId": "1eda1b67414336cab3914316cb58339ddaef9e43f939af1fed162a989c98bc20",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x35d8949372d46b7a3d5a56006ae77b215fc69bc0"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 1def309fa6c5b6ee7044b67154f15872af6c7e240f1e103f6a46cd82fb351688",
+      "address": "0x72a86acb084a413714db384cb4789160db01d23a",
+      "reason": "liquidity below the floor: supply 5 / borrow 5 USD (floors 100000 / 50000)",
+      "marketId": "1def309fa6c5b6ee7044b67154f15872af6c7e240f1e103f6a46cd82fb351688",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x5085dd6fad07c12e38fae01bc2a4938d2c08b1bc"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 1ca7ff6b26581fe3155f391f3960d32a033b5f7d537b1f1932b2021a6cf4f706",
+      "address": "0x7328a771580b6e050a9ab85150807e73a94e5800",
+      "reason": "liquidity below the floor: supply 1 / borrow 0 USD (floors 100000 / 50000)",
+      "marketId": "1ca7ff6b26581fe3155f391f3960d32a033b5f7d537b1f1932b2021a6cf4f706",
+      "loanToken": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+      "collateralToken": "0x83f20f44975d03b1b09e64809b757c47f942beea"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 18b52e40c13af881209b78e14bdd5f094a6c7fa39ce411e0d119e9201f71dc20",
+      "address": "0x7d53e127357f153d94f304c2840562b50978ac45",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "18b52e40c13af881209b78e14bdd5f094a6c7fa39ce411e0d119e9201f71dc20",
+      "loanToken": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+      "collateralToken": "0xf469fbd2abcd6b9de8e169d128226c0fc90a012e"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 140fe48783fe88d2a52b31705577d917628caaf74ff79865b39d4c2aa6c2fd3c",
+      "address": "0x860ce7e3b7a8e96df54ef9b733494e0804ef0ce5",
+      "reason": "liquidity below the floor: supply 57219 / borrow 46214 USD (floors 100000 / 50000)",
+      "marketId": "140fe48783fe88d2a52b31705577d917628caaf74ff79865b39d4c2aa6c2fd3c",
+      "loanToken": "0x4c9edd5852cd905f086c759e8383e09bff1e68b3",
+      "collateralToken": "0x90d2af7d622ca3141efa4d8f1f24d86e5974cc8f"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 0f9563442d64ab3bd3bcb27058db0b0d4046a4c46f0acd811dacae9551d2b129",
+      "address": "0x9c080b03f6497bb656d40dcc425317b2279173e4",
+      "reason": "market oracle 0x65f9f6d537c2d628d1c2663896436817440edb72: price() unreadable or 0",
+      "marketId": "0f9563442d64ab3bd3bcb27058db0b0d4046a4c46f0acd811dacae9551d2b129",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x5c5b196abe0d54485975d1ec29617d42d9198326"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 308cb8d01d8fe656ceaf4841abc62cee6587f9e46533622e30a0053337953432",
+      "address": "0xc96e696ba60a0eef3b74de142e0a6e67f83738cd",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "308cb8d01d8fe656ceaf4841abc62cee6587f9e46533622e30a0053337953432",
+      "loanToken": "0x66a1e37c9b0eaddca17d3662d6c05f4decf3e110",
+      "collateralToken": "0x4956b52ae2ff65d74ca2d61207523288e4528f96"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 138344aa9c48c519090b4f450b7c79c3d42909f9feac1b17c3808768db8c4ed4",
+      "address": "0xdff5497d5733a603d4c9162dc5bd83c6306ebd5d",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "138344aa9c48c519090b4f450b7c79c3d42909f9feac1b17c3808768db8c4ed4",
+      "loanToken": "0x18084fba666a33d37592fa2633fd49a74dd93a88",
+      "collateralToken": "0x657e8c867d8b37dcc18fa4caead9c45eb088c642"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 407d8c123443d362ffdfe73208068ef158a21d1a44a988c9acc23a51bade7905",
+      "address": "0x650ef38b2526e0bfa662e4a14161ff5808b48c33",
+      "reason": "liquidity below the floor: supply 59 / borrow 9 USD (floors 100000 / 50000)",
+      "marketId": "407d8c123443d362ffdfe73208068ef158a21d1a44a988c9acc23a51bade7905",
+      "loanToken": "0x6b175474e89094c44da98b954eedeac495271d0f",
+      "collateralToken": "0xb7de5dfcb74d25c2f21841fbd6230355c50d9308"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 185df29d35001b5657c9c964284ddbeee83a40c83e6c6e89432463e2157e075c",
+      "address": "0x9c76611f0cb2b45f988da600dea245cddc80ac6b",
+      "reason": "liquidity below the floor: supply 1056 / borrow 947 USD (floors 100000 / 50000)",
+      "marketId": "185df29d35001b5657c9c964284ddbeee83a40c83e6c6e89432463e2157e075c",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x9bca74f805ab0a22ddd0886db0942199a0feba71"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 973e9dd45799efe8775417bcc420a3ab84a583587b2108985746e2fe201d0c83",
+      "address": "0x3a8af647fe8996f939fd1a9164297bfbff67efdd",
+      "reason": "no borrower currently authorizes this PreLiquidation contract (Morpho.isAuthorized)",
+      "marketId": "973e9dd45799efe8775417bcc420a3ab84a583587b2108985746e2fe201d0c83",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x0bc529c00c6401aef6d220be8c6ea1667f6ad93e"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 54cebd0c5d5ad84f551a883991c39c470e081a20452eaef47eec2377ffae9f98",
+      "address": "0x02f335b09b8886a7efee6573fdf6dea28cf5a4d3",
+      "reason": "liquidity below the floor: supply 110 / borrow 13 USD (floors 100000 / 50000)",
+      "marketId": "54cebd0c5d5ad84f551a883991c39c470e081a20452eaef47eec2377ffae9f98",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0xc58d044404d8b14e953c115e67823784dea53d8f"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 60154d71ec96b7aee2864326662cb731172f1ebd6ca0e64af9bc8659831ed0ff",
+      "address": "0x0dc79891d996731837971517c54dc3fe1fe7e6cc",
+      "reason": "liquidity below the floor: supply 7794 / borrow 7794 USD (floors 100000 / 50000)",
+      "marketId": "60154d71ec96b7aee2864326662cb731172f1ebd6ca0e64af9bc8659831ed0ff",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x19ebd191f7a24ece672ba13a302212b5ef7f35cb"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 6894e287c615cf987993975d4ede5c30e469e4bc901ff8d0f4fd67eb8189f2a8",
+      "address": "0x1095bfe95d4beee8752d3003d0049bf508885bc8",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "6894e287c615cf987993975d4ede5c30e469e4bc901ff8d0f4fd67eb8189f2a8",
+      "loanToken": "0xc4441c2be5d8fa8126822b9929ca0b81ea0de38e",
+      "collateralToken": "0x06b964d96f5dcf7eae9d7c559b09edce244d4b8e"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 7421c2741e064e8c53fcb5de9faf7f0025dce75bc1caf26774dd878291c81dac",
+      "address": "0x1ac73015626cb8941f83f83f1039102d87fb7838",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "7421c2741e064e8c53fcb5de9faf7f0025dce75bc1caf26774dd878291c81dac",
+      "loanToken": "0x1abaea1f7c830bd89acc67ec4af516284b1bc33c",
+      "collateralToken": "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 3f5ae84a3b35a3533114b30e6e8c61a3d6469828f237a55e13e4c6a187391574",
+      "address": "0x254041e2334f9be351ad968daac4c7d8bdf1023b",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "3f5ae84a3b35a3533114b30e6e8c61a3d6469828f237a55e13e4c6a187391574",
+      "loanToken": "0x5f7827fdeb7c20b443265fc2f40845b715385ff2",
+      "collateralToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 4565ac05d38b19374ccbb04c17cca60ca9353cd41824f0803d0fc7704f60eaed",
+      "address": "0x4a87c9cdd4effe302534b2919eb676d272baa525",
+      "reason": "no borrower currently authorizes this PreLiquidation contract (Morpho.isAuthorized)",
+      "marketId": "4565ac05d38b19374ccbb04c17cca60ca9353cd41824f0803d0fc7704f60eaed",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x5086bf358635b81d8c47c66d1c8b9e567db70c72"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 8aa8614fca17b7efd787e3677bab78fce4a4928866375e86275001515b1f8114",
+      "address": "0x6b99b52f98e4e3c74dc34d613271fd008317c577",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "8aa8614fca17b7efd787e3677bab78fce4a4928866375e86275001515b1f8114",
+      "loanToken": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "collateralToken": "0x734eec7930bc84ec5732022b9eb949a81fb89abe"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 704e020b95cbf452e7a30545d5f72a241c4238eebf9d1c67657fdd4a488581e0",
+      "address": "0xbc1b97a5d44e69c86a3e7f1920acedf04ed99813",
+      "reason": "liquidity below the floor: supply 1 / borrow 0 USD (floors 100000 / 50000)",
+      "marketId": "704e020b95cbf452e7a30545d5f72a241c4238eebf9d1c67657fdd4a488581e0",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 4987abb1971947da9be3a47a58cb846a57b8a33bb3db1b0b2c6a3599c8b3a576",
+      "address": "0xc372075bdecf92a132754b67b8f8a1430d2f9f23",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "4987abb1971947da9be3a47a58cb846a57b8a33bb3db1b0b2c6a3599c8b3a576",
+      "loanToken": "0x66a1e37c9b0eaddca17d3662d6c05f4decf3e110",
+      "collateralToken": "0x030b69280892c888670edcdcd8b69fd8026a0bf3"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 9551f52490815c3dd64dcd349050ce6f42ef64d70f5805c14920b4fd6d3b2544",
+      "address": "0xd42dcd0f5fd239acc9cb6845e544eaaee51f11ca",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "9551f52490815c3dd64dcd349050ce6f42ef64d70f5805c14920b4fd6d3b2544",
+      "loanToken": "0x5f7827fdeb7c20b443265fc2f40845b715385ff2",
+      "collateralToken": "0x8236a87084f8b84306f72007f36f2618a5634494"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 729badf297ee9f2f6b3f717b96fd355fc6ec00422284ce1968e76647b258cf44",
+      "address": "0xf680086ee52194ad55dc61117e8a84ab17e874c0",
+      "reason": "liquidity below the floor: supply 36966 / borrow 24971 USD (floors 100000 / 50000)",
+      "marketId": "729badf297ee9f2f6b3f717b96fd355fc6ec00422284ce1968e76647b258cf44",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x80ac24aa929eaf5013f6436cda2a7ba190f5cc0b"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 2e09b73c35e0769bdf589a9556e6ac3c892485ea502ac8c445cec9e79b0378af",
+      "address": "0xe658571c45dcfc380c44ec17aac1e2560bee10ac",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "2e09b73c35e0769bdf589a9556e6ac3c892485ea502ac8c445cec9e79b0378af",
+      "loanToken": "0xfa2b947eec368f42195f24f36d2af29f7c24cec2",
+      "collateralToken": "0xc8cf6d7991f15525488b2a83df53468d682ba4b0"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 278ca5513e54e0718a93515d453442f8ecc9a3640dfaf3a88db69f4c8a4880d9",
+      "address": "0x5bec958bbafdde05df24eb286787a7baf0709da0",
+      "reason": "liquidity below the floor: supply 773 / borrow 757 USD (floors 100000 / 50000)",
+      "marketId": "278ca5513e54e0718a93515d453442f8ecc9a3640dfaf3a88db69f4c8a4880d9",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x12b004719fb632f1e7c010c6f5d6009fb4258442"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 13dd22c3111106f703052d5f9166812f0bf1f4679f3db7dfd82037971ce5468f",
+      "address": "0x2bc7128122e3e97f42756efdc118875ff2a361df",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "13dd22c3111106f703052d5f9166812f0bf1f4679f3db7dfd82037971ce5468f",
+      "loanToken": "0xa3931d71877c0e7a3148cb7eb4463524fec27fbd",
+      "collateralToken": "0x4956b52ae2ff65d74ca2d61207523288e4528f96"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 2287407f0f42ad5ad224f70e4d9da37f02770f79959df703d6cfee8afc548e0d",
+      "address": "0x6196ff2b973983defa84e65a03ad27408e9ecf40",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "2287407f0f42ad5ad224f70e4d9da37f02770f79959df703d6cfee8afc548e0d",
+      "loanToken": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "collateralToken": "0x7122985656e38bdc0302db86685bb972b145bd3c"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 0fc05005f1a0346bc2f29bd5e1da2023d7f93b4a95e211526ea3205329c9d079",
+      "address": "0x607923c2ba80b5fb8b4d556652c35af7c6408b1a",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "0fc05005f1a0346bc2f29bd5e1da2023d7f93b4a95e211526ea3205329c9d079",
+      "loanToken": "0x8236a87084f8b84306f72007f36f2618a5634494",
+      "collateralToken": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market fb8315a8e5a80db41a33bb9f7d9eaf14e2110c1f2aebdba16383c07c19dc6e28",
+      "address": "0xf9f71fc4dde80719d31e178b359ab7862e8eb5df",
+      "reason": "liquidity below the floor: supply 1 / borrow 1 USD (floors 100000 / 50000)",
+      "marketId": "fb8315a8e5a80db41a33bb9f7d9eaf14e2110c1f2aebdba16383c07c19dc6e28",
+      "loanToken": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+      "collateralToken": "0x5fa487bca6158c64046b2813623e20755091da0b"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market ec97655fab06b53bfad9d8c2358768aed5a1c97b204d3e51e2a7cb0cb786a264",
+      "address": "0x45c9eb12af80eee0979dd7ed673de5b00e0a1012",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "ec97655fab06b53bfad9d8c2358768aed5a1c97b204d3e51e2a7cb0cb786a264",
+      "loanToken": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "collateralToken": "0xc824a08db624942c5e5f330d56530cd1598859fd"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market f93f7e4fef01b912b261262977fcc30fcd91095d5708732bbe141f4a41778f4d",
+      "address": "0x6d520e0c7cad1592dc10dca4fb9ef906ca83460f",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "f93f7e4fef01b912b261262977fcc30fcd91095d5708732bbe141f4a41778f4d",
+      "loanToken": "0xb58e61c3098d85632df34eecfb899a1ed80921cb",
+      "collateralToken": "0x637f00cab9665cb07d91bfb9c6f3fa8fabfef8bc"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market cc39b6c92fd03ac608b9239618db8b80a4a2034b0450bdf47b404229571312da",
+      "address": "0x184a2ec7807aef26ae68c0cddd65e26096e41776",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "cc39b6c92fd03ac608b9239618db8b80a4a2034b0450bdf47b404229571312da",
+      "loanToken": "0x73a15fed60bf67631dc6cd7bc5b6e8da8190acf5",
+      "collateralToken": "0xd50da5f859811a91fd1876c9461fd39c23c747ad"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market d2630c0ebf33ba83c82e8cd400a8e6345370238ca695ce58773b2d3e43de1b0a",
+      "address": "0x341c9e644f8fc7d0ee9349fc35c4492fd559aca5",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "d2630c0ebf33ba83c82e8cd400a8e6345370238ca695ce58773b2d3e43de1b0a",
+      "loanToken": "0x64351fc9810adad17a690e4e1717df5e7e085160",
+      "collateralToken": "0x657d9aba1dbb59e53f9f3ecaa878447dcfc96dcb"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market b3e1073bd0f794b671d967d6cc9fb4d2c228093ddcbcacfd98c4f95169cf9299",
+      "address": "0x3752eecb2558f666d704ce94b2ca35c6668199b3",
+      "reason": "liquidity below the floor: supply 9 / borrow 9 USD (floors 100000 / 50000)",
+      "marketId": "b3e1073bd0f794b671d967d6cc9fb4d2c228093ddcbcacfd98c4f95169cf9299",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x6503de9fe77d256d9d823f2d335ce83ece9e153f"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market c8f153a103074144c5c21acbe6f0659d99a7921d1be7ec1fa0f29a78d20ecca2",
+      "address": "0x5aea3c7aa933f60218dae632ea4eddb708c2ffc3",
+      "reason": "liquidity below the floor: supply 130 / borrow 120 USD (floors 100000 / 50000)",
+      "marketId": "c8f153a103074144c5c21acbe6f0659d99a7921d1be7ec1fa0f29a78d20ecca2",
+      "loanToken": "0x6440f144b7e50d6a8439336510312d2f54beb01d",
+      "collateralToken": "0x1ff893c9071d04f8a965a90fcb0de22406a3eeaa"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market ac357133ae9d12a9507faeeeb5af0087cf83ad17732bdab2abf95781d3b130a9",
+      "address": "0x60566a64085bc0ffcf0ec89fa01ae811fdb878a1",
+      "reason": "liquidity below the floor: supply 1 / borrow 0 USD (floors 100000 / 50000)",
+      "marketId": "ac357133ae9d12a9507faeeeb5af0087cf83ad17732bdab2abf95781d3b130a9",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x52317a47585a6acdfbd7a29b494c3e2baae96abc"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market e8c9d076ee7e6fcadd34165c44c08fe61533e7ab4accbed76d7e7f7d5a011708",
+      "address": "0x67cd0dd5e1da7a72c3a27346d0240eef45135b05",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "e8c9d076ee7e6fcadd34165c44c08fe61533e7ab4accbed76d7e7f7d5a011708",
+      "loanToken": "0xfa2b947eec368f42195f24f36d2af29f7c24cec2",
+      "collateralToken": "0xc8cf6d7991f15525488b2a83df53468d682ba4b0"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market b7a75cabc2e8eadd0bc661340a9e359d9828bed6d5cbbcd64188bca8c01e399e",
+      "address": "0x6c1176b55d9282d1d7d23c42fe089fde69b143f3",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "b7a75cabc2e8eadd0bc661340a9e359d9828bed6d5cbbcd64188bca8c01e399e",
+      "loanToken": "0x5f7827fdeb7c20b443265fc2f40845b715385ff2",
+      "collateralToken": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market a0c6499787a7d046f91f2687558c021e2baae5a378885280a448183a926ef5f7",
+      "address": "0x6da028cc8029eb2781e1d6cf2ccdbc47e67882b3",
+      "reason": "liquidity below the floor: supply 62 / borrow 59 USD (floors 100000 / 50000)",
+      "marketId": "a0c6499787a7d046f91f2687558c021e2baae5a378885280a448183a926ef5f7",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x80e1048ede66ec4c364b4f22c8768fc657ff6a42"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market b8ec89ee1370e74df246d09bed040e11a00f658daab5f993ffd739040a1553be",
+      "address": "0xc3c1498b9dd530e643e0b3718ebf0ed28429655c",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "b8ec89ee1370e74df246d09bed040e11a00f658daab5f993ffd739040a1553be",
+      "loanToken": "0xdd468a1ddc392dcdbef6db6e34e89aa338f9f186",
+      "collateralToken": "0x18084fba666a33d37592fa2633fd49a74dd93a88"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market ce68c7aa336675e42bbc8eaa8b5ecc7ebd816bf8625b5316330c6ac2dabc4cf2",
+      "address": "0xc81fd3ef5039d433e6015ee51e2019e59962fa34",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "ce68c7aa336675e42bbc8eaa8b5ecc7ebd816bf8625b5316330c6ac2dabc4cf2",
+      "loanToken": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+      "collateralToken": "0x7a56e1c57c7475ccf742a1832b028f0456652f97"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market eb17955ea422baeddbfb0b8d8c9086c5be7a9cfdefb292119a102e981a30062e",
+      "address": "0xd34cd67dbe8e029093cb9369bc1543787fd0b49a",
+      "reason": "liquidity below the floor: supply 4 / borrow 4 USD (floors 100000 / 50000)",
+      "marketId": "eb17955ea422baeddbfb0b8d8c9086c5be7a9cfdefb292119a102e981a30062e",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x88887be419578051ff9f4eb6c858a951921d8888"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market b37c30f34bff11c81ee8400133965f450a5f7c5d81ba2cf5740076f49eabc95c",
+      "address": "0x77dcf9b046abbc358cf1c536bdb25ad406476689",
+      "reason": "liquidity below the floor: supply 46814 / borrow 40690 USD (floors 100000 / 50000)",
+      "marketId": "b37c30f34bff11c81ee8400133965f450a5f7c5d81ba2cf5740076f49eabc95c",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0xb5be35d8ff83d431899b95851cb17a2b4bcef150"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 908b037029b5c0671ba3b362eaf289c3199560d1d4632e6cb527cc7240fa006e",
+      "address": "0xb791d25654bd99fadbd1db707f67103778136db9",
+      "reason": "liquidity below the floor: supply 196 / borrow 115 USD (floors 100000 / 50000)",
+      "marketId": "908b037029b5c0671ba3b362eaf289c3199560d1d4632e6cb527cc7240fa006e",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0xaf687b5ecb525ccea96115088999b4ed80c388b6"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 582fdc4176da0ab5c65e086603ab9ecd9188e889e16efef6e35854cf14e15065",
+      "address": "0x39d110bc0cce238dc252e4327c2927c907da4035",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "582fdc4176da0ab5c65e086603ab9ecd9188e889e16efef6e35854cf14e15065",
+      "loanToken": "0x00000000efe302beaa2b3e6e1b18d08d69a9012a",
+      "collateralToken": "0xd166337499e176bbc38a1fbd113ab144e5bd2df7"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 9c28c8fa039a8df548a7f27adf062d751b0f2e9b9131931810535543adb23291",
+      "address": "0x5c6a6ce88a87565e43ec67084cffb072ab84e383",
+      "reason": "no borrower currently authorizes this PreLiquidation contract (Morpho.isAuthorized)",
+      "marketId": "9c28c8fa039a8df548a7f27adf062d751b0f2e9b9131931810535543adb23291",
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x38eeb52f0771140d10c4e9a9a72349a329fe8a6a"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 97264babaf7b93dc90795065806297912bfe157fe9c8be691f00fa38b36f04e3",
+      "address": "0x9654b98a72753c543dc9a6e004690ce611b66913",
+      "reason": "loan token is not on the USD-stablecoin allowlist (TOKEN_ANCHORS): loanPriceUsd would be a guess",
+      "marketId": "97264babaf7b93dc90795065806297912bfe157fe9c8be691f00fa38b36f04e3",
+      "loanToken": "0x68749665ff8d2d112fa859aa293f07a622782f38",
+      "collateralToken": "0x697e7043dfa03e43e93f6426dcaaac19a4da69fc"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 64d65c9a2d91c36d56fbc42d69e979335320169b3df63bf92789e2c8883fcc64",
+      "address": "0xd212297ea3e344f1a4f33b34163d11aa324806ce",
+      "reason": "another PreLiquidation contract on this market has more current opt-ins (71 vs 2); the market-only row takes one",
+      "marketId": "64d65c9a2d91c36d56fbc42d69e979335320169b3df63bf92789e2c8883fcc64"
+    },
+    {
+      "chainId": 1,
+      "what": "PreLiquidation for market 64d65c9a2d91c36d56fbc42d69e979335320169b3df63bf92789e2c8883fcc64",
+      "address": "0x5628209491f931836b9c0e5ee17acba672a5492e",
+      "reason": "another PreLiquidation contract on this market has more current opt-ins (71 vs 1); the market-only row takes one",
+      "marketId": "64d65c9a2d91c36d56fbc42d69e979335320169b3df63bf92789e2c8883fcc64"
+    }
+  ],
+  "ownerAsks": [
+    "Trade vs watch: market-only rows are scan targets. Disarmed, nothing executes. Armed, only a market with an owner route in HIDDEN_EDGES_MORPHO_ROUTES_JSON can execute (executeMorphoPreLiq on this bot's own V3 executor, on-chain minProfit). Remove a row to stop scanning a market.",
+    "Routes: draft them with scripts/generate_bot_routes.mjs --bot evm_hidden_edges_bot --owner-book <a copy of morpho_owner_book.markets.json> from READY plans in the bot's events.jsonl. The book carries the on-chain loan / collateral tokens and loan-token decimals; add per market `unwindFee` (the collateral -> loan Uniswap V3 fee tier you trust), per chain `minProfit.<loanToken>` (raw loan units), the router / flash settings, and review every draft before pasting.",
+    "Borrowers: none are listed. Set HIDDEN_EDGES_MORPHO_INDEX_PATH (+ HIDDEN_EDGES_MORPHO_INDEX_START_BLOCK or per-market start blocks) for the durable index, or rely on Borrow-log discovery (MORPHO_DISCOVERY_BLOCKS, on by default, one day of blocks).",
+    "Base (8453) / Arbitrum (42161) markets: MORPHO_BLUE is verified, but their market files need an archive RPC that serves years of eth_getLogs (no key-free endpoint did on 2026-12-07). Run: node evm_hidden_edges_bot/targets/generate_morpho_targets.mjs --chains 1,8453 --rpc-8453 <archive url> (the key stays in your shell, never in a file), then point that chain's bot instance (MORPHO_CHAIN_ID=8453, MORPHO_BLOCK_TIME_MS=2000) at morpho_markets_8453.json.",
+    "Floors: market supply >= 100,000 USD and borrow >= 50,000 USD (USD stablecoin loan tokens at 1); --min-supply-usd / --min-borrow-usd change them.",
+    "Loan tokens: only the USD stablecoins of TOKEN_ANCHORS (loanPriceUsd \"1\"). WETH / wstETH / cbBTC loan markets are left out because the bot's row needs a static loanPriceUsd; scanning them needs a live loan price first.",
+    "Pre-liquidation is marked deprecated in morpho-org/sdks (\"will be removed in the next major\"); the contracts stay on chain, but new opt-ins may slow. Regenerate before arming and watch the opt-in counts in this file."
+  ],
+  "counts": {
+    "chains": 7,
+    "rows": 12,
+    "addresses": 65,
+    "excluded": 110
+  }
+}

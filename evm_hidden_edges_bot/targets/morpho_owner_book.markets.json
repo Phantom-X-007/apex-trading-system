@@ -1,0 +1,85 @@
+{
+  "chains": {
+    "1": {
+      "tokens": {
+        "DAI": {
+          "address": "0x6b175474e89094c44da98b954eedeac495271d0f",
+          "decimals": 18,
+          "priceUsd": "1"
+        },
+        "USDT": {
+          "address": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+          "decimals": 6,
+          "priceUsd": "1"
+        },
+        "USDC": {
+          "address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+          "decimals": 6,
+          "priceUsd": "1"
+        }
+      }
+    }
+  },
+  "morphoMarkets": {
+    "0x1247f1c237eceae0602eab1470a5061a6dd8f734ba88c7cdc5d6109fb0026b28": {
+      "chainId": 1,
+      "loanToken": "0x6b175474e89094c44da98b954eedeac495271d0f",
+      "collateralToken": "0x9d39a5de30e57443bff2a8307a4256c8797a3497"
+    },
+    "0x3274643db77a064abd3bc851de77556a4ad2e2f502f4f0c80845fa8f909ecf0b": {
+      "chainId": 1,
+      "loanToken": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+      "collateralToken": "0xa3931d71877c0e7a3148cb7eb4463524fec27fbd"
+    },
+    "0x45671fb8d5dea1c4fbca0b8548ad742f6643300eeb8dbd34ad64a658b2b05bca": {
+      "chainId": 1,
+      "loanToken": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+      "collateralToken": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
+    },
+    "0x61765602144e91e5ac9f9e98b8584eae308f9951596fd7f5e0f59f21cd2bf664": {
+      "chainId": 1,
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0xcd5fe23c85820f7b72d0926fc9b05b43e359b7ee"
+    },
+    "0x64d65c9a2d91c36d56fbc42d69e979335320169b3df63bf92789e2c8883fcc64": {
+      "chainId": 1,
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
+    },
+    "0x6d2fba32b8649d92432d036c16aa80779034b7469b63abc259b17678857f31c2": {
+      "chainId": 1,
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0"
+    },
+    "0x8e7cc042d739a365c43d0a52d5f24160fa7ae9b7e7c9a479bd02a56041d4cf77": {
+      "chainId": 1,
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x66a1e37c9b0eaddca17d3662d6c05f4decf3e110"
+    },
+    "0xb8fef900b383db2dbbf4458c7f46acf5b140f26d603a6d1829963f241b82510e": {
+      "chainId": 1,
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x856c4efb76c1d1ae02e20ceb03a2a6a08b0b8dc3"
+    },
+    "0xba3ba077d9c838696b76e29a394ae9f0d1517a372e30fd9a0fc19c516fb4c5a7": {
+      "chainId": 1,
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
+    },
+    "0xbbf7ce1b40d32d3e3048f5cf27eeaa6de8cb27b80194690aab191a63381d8c99": {
+      "chainId": 1,
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0xdbdc1ef57537e34680b898e1febd3d68c7389bcb"
+    },
+    "0xbf02d6c6852fa0b8247d5514d0c91e6c1fbde9a168ac3fd2033028b5ee5ce6d0": {
+      "chainId": 1,
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x8236a87084f8b84306f72007f36f2618a5634494"
+    },
+    "0xe1b65304edd8ceaea9b629df4c3c926a37d1216e27900505c04f14b2ed279f33": {
+      "chainId": 1,
+      "loanToken": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "collateralToken": "0x4956b52ae2ff65d74ca2d61207523288e4528f96"
+    }
+  }
+}

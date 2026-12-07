@@ -246,7 +246,8 @@ _SOL_KEYPAIR_TEXT_RE = re.compile(
     rf"""(?:\b(?:{_KEY_VAR_NAMES})\b['"\)\]]*\s*(?:[:=]|\|\||\?\?|\bor\b)\s*['"]?\[\s*(?:{_U8}\s*,\s*){{31,63}}{_U8}\s*,?\s*\]["']?|\[\s*(?:{_U8}\s*,\s*){{63}}{_U8}\s*,?\s*\])"""
 )
 
-# Reviewed public on-chain bytes32 digests in mev_bot/ (Aave V3 Borrow topic0 + 12 Morpho Blue market IDs).
+# Reviewed public on-chain bytes32 digests in mev_bot/ (Aave V3 Borrow topic0 + 12 Morpho Blue market IDs) and the W69 Morpho
+# target file (below).
 KNOWN_PUBLIC_EVM_BYTES32 = frozenset({
     "0xb3d084820fb1a9decffb176436bd02558d15fac9b0ddfed8c465bc7359d7dce0", "0xd7d38220652d19c87099c3b23de9a70a1893620a050c635d1a94bd947c9c59a8",
     "0x96c47d3797394dd25e33f814216793a89d2e6edcc54d1dac3ab4c2b2d82a73b9", "0xe7aa046832007a975d4619260d221229e99cc27da2e6ef162881202b4cd2349b",
@@ -255,6 +256,15 @@ KNOWN_PUBLIC_EVM_BYTES32 = frozenset({
     "0xd2e8f6fd195556222d7a0314d4fb93fdf84ae920faaebba6dbcf584ac865e1f5", "0xf1c3d487f417d00952e037e551fa01ec663092139d90e31fc901b3cd83f84ebb",
     "0xd5a9fba2309a0b85972a96f2cc45f9784e786d712944d8fc0b31a6d9cb4f21d3", "0x45af9c72aa97978e143a646498c8922058b7c6f18b6f7b05d7316c8cf7ab942f",
     "0x707dddc200e95dc984feb185abf1321cabec8486dca5a9a96fb5202184106e54",
+    # W69: the 12 Morpho Blue market ids of evm_hidden_edges_bot/targets/morpho_markets_1.json (keccak256 of public market
+    # params; tests/node/w69_morpho_targets.test.mjs re-derives each from its provenance). Regenerating that file with a
+    # different market set needs this list reviewed again (the audit then names the new id).
+    "0x1247f1c237eceae0602eab1470a5061a6dd8f734ba88c7cdc5d6109fb0026b28", "0xbf02d6c6852fa0b8247d5514d0c91e6c1fbde9a168ac3fd2033028b5ee5ce6d0",
+    "0xb8fef900b383db2dbbf4458c7f46acf5b140f26d603a6d1829963f241b82510e", "0xe1b65304edd8ceaea9b629df4c3c926a37d1216e27900505c04f14b2ed279f33",
+    "0x8e7cc042d739a365c43d0a52d5f24160fa7ae9b7e7c9a479bd02a56041d4cf77", "0x64d65c9a2d91c36d56fbc42d69e979335320169b3df63bf92789e2c8883fcc64",
+    "0xba3ba077d9c838696b76e29a394ae9f0d1517a372e30fd9a0fc19c516fb4c5a7", "0xbbf7ce1b40d32d3e3048f5cf27eeaa6de8cb27b80194690aab191a63381d8c99",
+    "0x61765602144e91e5ac9f9e98b8584eae308f9951596fd7f5e0f59f21cd2bf664", "0x6d2fba32b8649d92432d036c16aa80779034b7469b63abc259b17678857f31c2",
+    "0x45671fb8d5dea1c4fbca0b8548ad742f6643300eeb8dbd34ad64a658b2b05bca", "0x3274643db77a064abd3bc851de77556a4ad2e2f502f4f0c80845fa8f909ecf0b",
 })
 
 # Reviewed public cryptographic curve parameters (SEC 2 secp256k1 order n and generator Gx/Gy
