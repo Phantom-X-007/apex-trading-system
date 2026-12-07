@@ -776,6 +776,7 @@ app_phase() {
 
 App setup for role '$ROLE' complete. Everything is still disarmed (APEX_FLEET_LIVE_ARMED=0, APEX_UNIVERSAL_FLEET_MASTER_ARMED=0).
 Copy the template:  install -m 600 deploy/env_templates/stage1_7_${ROLE}.env.example deploy/.env
+  (systemd fleet unit instead: sudo install -m 600 -o root -g root deploy/env_templates/stage1_7_${ROLE}.env.example /etc/apex/fleet.env)
 Measure venue RTT:  node deploy/preflight_stage1_7_vps.mjs --host $ROLE --probe-rtt
 NEXT
 }
