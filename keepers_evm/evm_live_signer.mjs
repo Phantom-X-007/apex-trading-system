@@ -3004,6 +3004,15 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
   const haltFiles = deps.haltFiles ?? defaultHaltFiles({ stateDir, ...(deps.repoRoot ? { repoRoot: deps.repoRoot } : {}) });
   const lockDir = deps.lockDir ?? DEFAULT_SIGNER_LOCK_DIR;
   const breaker = deps.breaker ?? { check: () => ({ ok: true, reason: null }), recordRevert: () => {}, recordSuccess: () => {} };
+  // W69 keepers trust: quorumProviders >= 2 makes the head, the pre-send probe, the simulation and the estimate agree on
+  // that many DISTINCT providers (deps.providerKeyOf(url): one registrable domain is one witness). Default 1: unchanged.
+  const quorumProviders = deps.quorumProviders ?? 1;
+  if (!Number.isSafeInteger(quorumProviders) || quorumProviders < 1 || quorumProviders > 8) {
+    throw new LiveSignerError("CONFIG_INVALID", "quorumProviders must be an integer in 1..8");
+  }
+  if (quorumProviders >= 2 && (typeof deps.providerKeyOf !== "function" || deps.readRpcFactory)) {
+    throw new LiveSignerError("CONFIG_INVALID", "quorumProviders >= 2 needs deps.providerKeyOf and per-URL read clients");
+  }
   const signer = deps.signer ?? loadSignerFromSource(env, config.keySource, { fsImpl });
   const relayAuthSigner = deps.relayAuthSigner ?? (config.relayAuthKeySource ? loadSignerFromSource(env, config.relayAuthKeySource, { fsImpl }) : null);
   // W62 B4: never sign relay auth with the funds key, and never open a relays-mode chain without a dedicated auth key
@@ -3085,9 +3094,10 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       const mark = createNonceMark(nonceMarkPath(stateDir, c.chainId, signer.address), fsImpl);
       // W67 KEEPERS-A-3: one client per read endpoint, so a receipt one lagging backend hides is still found
       const receiptRpcs = deps.receiptRpcsFactory ? deps.receiptRpcsFactory(c) : probes.length > 1 ? probes : [];
+      const providers = quorumProviders >= 2 ? c.readRpcUrls.map((u) => deps.providerKeyOf(u) ?? null) : null;
       // headFloor { number, atMs }: the head the last SIGNED transaction on this chain was simulated at (W68 round 8: set
       // only once a transaction is journalled, never by a plan that was refused; it binds for maxHeadAgeMs, then lapses)
-      chains.set(c.chainId, { cfg: c, rpc, receiptRpcs, submitter, journal, mark, telemetry, last: null, lastReconcile: null, headFloor: null });
+      chains.set(c.chainId, { cfg: c, rpc, providers, quorum: quorumProviders, receiptRpcs, submitter, journal, mark, telemetry, last: null, lastReconcile: null, headFloor: null });
     }
   } catch (err) {
     releaseAll();
@@ -3597,6 +3607,71 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
   const liveHeadFloor = (ch) => (ch.headFloor && now() - ch.headFloor.atMs <= maxHeadAgeMsOf() ? ch.headFloor.number : 0n);
 
   /**
+   * W69 keepers trust (quorum >= 2, BASE_FEE_SPOOF / REORG_BETWEEN_READS): the head is never one endpoint's word. Every
+   * read endpoint is asked for its latest block in one parallel round; `quorum` DISTINCT providers (ch.providers,
+   * deps.providerKeyOf) must report the same (number, hash, baseFeePerGas), compared as values (hash lower-cased, quantities
+   * as integers: hex case and leading zeros never split honest providers). Providers a block or more apart are
+   * confirmed at the LOWER common block: the ones ahead are asked for it (one more parallel round, only then). A
+   * provider that names the chosen number with another hash or base fee refuses the plan; a failed or unusable answer,
+   * or one from an endpoint whose eth_chainId (asked in the same round) is not this chain's, is no answer, never
+   * agreement. Returns { head, number, hash, baseFee, idx, idxs (one endpoint per agreeing provider) }
+   * or { problem }. An endpoint down earlier is asked again every call (nothing is cached across cycles).
+   */
+  async function readQuorumHead(ch, judge) {
+    const { rpc, quorum: need } = ch;
+    const providerOf = (idx) => ch.providers?.[idx] ?? null;
+    const askAll = async (idxs, tag) => (await Promise.allSettled(idxs.map((idx) => rpc.callAt(idx, "eth_getBlockByNumber", [tag, false])))).map((r, k) => ({ r, idx: idxs[k] }));
+    const valid = [];
+    let firstProblem = null;
+    let transportErr = null;
+    const take = (answers, wantNumber = null) => {
+      for (const { r, idx } of answers) {
+        if (r.status !== "fulfilled") {
+          transportErr ??= r.reason;
+          continue;
+        }
+        const w = judge(r.value, true);
+        if (w.problem) firstProblem ??= w;
+        else if (providerOf(idx) && (wantNumber === null || w.number === wantNumber)) valid.push({ ...w, idx, provider: providerOf(idx) });
+      }
+    };
+    const all = Array.from({ length: rpc.size }, (_, idx) => idx);
+    const onChain = (r) => {
+      try {
+        return parseQuantity(r, "eth_chainId") === BigInt(ch.cfg.chainId);
+      } catch {
+        return false;
+      }
+    };
+    const [heads, chainIds] = await Promise.all([askAll(all, "latest"), Promise.allSettled(all.map((idx) => rpc.callAt(idx, "eth_chainId", [])))]);
+    const wrongChain = new Set(all.filter((idx) => chainIds[idx].status !== "fulfilled" || !onChain(chainIds[idx].value)));
+    take(heads.filter((a) => !wrongChain.has(a.idx)));
+    const tops = new Map();
+    for (const e of valid) if (!(tops.get(e.provider) >= e.number)) tops.set(e.provider, e.number);
+    const target = [...tops.values()].sort((x, y) => (x > y ? -1 : x < y ? 1 : 0))[need - 1];
+    if (target === undefined) {
+      if (firstProblem) return firstProblem;
+      if (!valid.length) throw transportErr ?? transportError("no endpoint answered");
+      return { problem: `HEAD_QUORUM_UNMET: ${tops.size} distinct signer provider(s) gave a usable head, ${need} required` };
+    }
+    // the providers ahead of the common block are asked for it (their own copy of that block, not their head)
+    const ahead = valid.filter((e) => e.number > target).map((e) => e.idx);
+    if (ahead.length) take(await askAll(ahead, toQuantity(target)), target);
+    const atTarget = valid.filter((e) => e.number === target);
+    const ref = atTarget[0];
+    const other = atTarget.find((e) => e.hash !== ref.hash || e.baseFee !== ref.baseFee);
+    if (other) {
+      const what = other.hash !== ref.hash ? ["HEAD_HASH_MISMATCH", "block hash"] : ["HEAD_BASE_FEE_MISMATCH", "baseFeePerGas"];
+      return { problem: `${what[0]}: signer providers ${String(ref.provider).slice(0, 48)} and ${String(other.provider).slice(0, 48)} disagree on the ${what[1]} of block ${target}`, number: target };
+    }
+    const byProvider = new Map();
+    for (const e of atTarget) if (!byProvider.has(e.provider)) byProvider.set(e.provider, e.idx);
+    const idxs = [...byProvider.values()];
+    if (idxs.length < need) return { problem: `HEAD_QUORUM_UNMET: block ${target} confirmed by ${idxs.length} distinct signer provider(s), ${need} required`, number: target };
+    return { head: ref.head, number: target, hash: ref.hash, baseFee: ref.baseFee, idx: idxs[0], idxs };
+  }
+
+  /**
    * W68 round 7 (P1-1): the head block executeOne simulates and signs against. Read with transport-only failover (an
    * error answer never moves the shared `active`), then judged: it must carry a timestamp no older than maxHeadAgeMs
    * and (W68 round 8) no more than MAX_HEAD_AHEAD_MS ahead of the PC clock (HEAD_AHEAD_OF_CLOCK: a future stamp on old
@@ -3613,7 +3688,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     const maxAgeMs = BigInt(maxHeadAgeMsOf());
     const floor = liveHeadFloor(ch);
     const required = typeof minBlockNumber === "bigint" && minBlockNumber > floor ? minBlockNumber : floor;
-    const judge = (head) => {
+    const judge = (head, requireBaseFee = false) => {
       if (!head || typeof head !== "object") return { problem: "HEAD_MISSING: no latest block" };
       let number;
       let ts;
@@ -3636,8 +3711,19 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         const why = typeof minBlockNumber === "bigint" && minBlockNumber === required ? "HEAD_BEHIND_PLAN" : "HEAD_REGRESSED";
         return { problem: `${why}: block ${number} < ${required}`, number };
       }
-      return { head, number };
+      if (!requireBaseFee) return { head, number };
+      if (head.baseFeePerGas === undefined || head.baseFeePerGas === null) {
+        return { problem: `HEAD_BASE_FEE_MISSING: block ${number} has no baseFeePerGas`, number };
+      }
+      let baseFee;
+      try {
+        baseFee = parseQuantity(head.baseFeePerGas, "baseFeePerGas");
+      } catch {
+        return { problem: `HEAD_BASE_FEE_MALFORMED: block ${number} baseFeePerGas`, number };
+      }
+      return { head, number, hash: lc(head.hash), baseFee };
     };
+    if ((ch.quorum ?? 1) >= 2 && typeof rpc.callAt === "function") return readQuorumHead(ch, judge);
     let first;
     if (typeof rpc.callWithIndex === "function") {
       first = await rpc.callWithIndex("eth_getBlockByNumber", ["latest", false], { transportOnly: true });
@@ -3718,7 +3804,11 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       const got = await readSignerHead(ch, minBlockNumber);
       if (got.problem) return skip("STALE_HEAD", `${got.problem} (nothing was signed)`);
       const { head, idx: headIdx } = got;
-      const baseFee = parseQuantity(head?.baseFeePerGas ?? "0x0", "baseFeePerGas");
+      const quorumIdxs = (ch.quorum ?? 1) >= 2 && Array.isArray(got.idxs) ? got.idxs : null;
+      if ((ch.quorum ?? 1) >= 2 && (!quorumIdxs || quorumIdxs.length < ch.quorum)) {
+        return skip("STALE_HEAD", `HEAD_QUORUM_UNMET: fewer than ${ch.quorum} distinct signer providers confirmed head (nothing was signed)`);
+      }
+      const baseFee = typeof got.baseFee === "bigint" ? got.baseFee : parseQuantity(head?.baseFeePerGas ?? "0x0", "baseFeePerGas");
       const headNum = got.number;
       // W68 round 8 (P1-1): no ratchet here; the floor moves only once a transaction is journalled (below)
       if (baseFee > c.maxFeeWei) return skip("GAS_CAP", `BASE_FEE_ABOVE_CAP: ${baseFee} > ${c.maxFeeWei}`);
@@ -3733,19 +3823,52 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       const simTag = { blockHash: headHash };
       const estTag = toQuantity(headNum);
       const lagged = (err) => err?.transport === true || err?.unknownBlock === true;
+      // quorum calls (callAt: one endpoint, no failover): a transport failure or "unknown block" is NO answer, never agreement
+      const noAnswer = (err) => lagged(err) || isUnknownBlockRpcError(err);
       if (plan.kind === "V3") {
         const probeData = plan.v3.encode(MAX_UINT256);
         let actual = null;
-        try {
-          await ch.rpc.call("eth_call", [{ from, to: plan.to, data: probeData, value: toQuantity(value) }, simTag], { pinned: true, start: headIdx });
-          return skip("SIMULATION_FAILED", "PROBE_DID_NOT_REVERT");
-        } catch (err) {
-          const rd = revertDataOf(err);
-          const dec = rd && typeof plan.v3.decodeRevert === "function" ? plan.v3.decodeRevert(rd) : null;
-          if (!dec || dec.name !== "InsufficientProfit") {
-            return skip("SIMULATION_FAILED", dec ? `${dec.name}${dec.args?.length ? `(${dec.args.map(String).join(",")})` : ""}` : `PROBE_REVERT_UNDECODED${lagged(err) ? "_TRANSPORT" : ""}`);
+        if (quorumIdxs) {
+          const probeCalls = await Promise.allSettled(
+            quorumIdxs.map((idx) => ch.rpc.callAt(idx, "eth_call", [{ from, to: plan.to, data: probeData, value: toQuantity(value) }, simTag])),
+          );
+          if (probeCalls.some((r) => r.status === "fulfilled")) return skip("SIMULATION_FAILED", "PROBE_DID_NOT_REVERT");
+          const evmOutcomes = [];
+          probeCalls.forEach((r, k) => {
+            const err = r.reason;
+            if (noAnswer(err)) return;
+            const rd = revertDataOf(err);
+            const dec = rd && typeof plan.v3.decodeRevert === "function" ? plan.v3.decodeRevert(rd) : null;
+            const ok = Boolean(dec && dec.name === "InsufficientProfit");
+            evmOutcomes.push({
+              provider: ch.providers?.[quorumIdxs[k]] ?? null,
+              ok,
+              actual: ok ? BigInt(dec.args[0]) : null,
+              reason: dec ? `${dec.name}${dec.args?.length ? `(${dec.args.map(String).join(",")})` : ""}` : "PROBE_REVERT_UNDECODED",
+            });
+          });
+          const okProbes = evmOutcomes.filter((o) => o.ok);
+          if (okProbes.length > 0 && (okProbes.length !== evmOutcomes.length || okProbes.some((o) => o.actual !== okProbes[0].actual))) {
+            return skip("SIMULATION_FAILED", "PROBE_PROVIDER_DISAGREEMENT: signer providers disagreed on V3 probed profit");
           }
-          actual = BigInt(dec.args[0]);
+          if (!okProbes.length && evmOutcomes.length) return skip("SIMULATION_FAILED", evmOutcomes[0].reason);
+          const probeProviders = new Set(okProbes.map((o) => o.provider).filter(Boolean));
+          if (probeProviders.size < ch.quorum) {
+            return skip("SIMULATION_FAILED", `PROBE_QUORUM_UNMET: ${probeProviders.size} distinct signer provider(s) confirmed V3 probe, ${ch.quorum} required`);
+          }
+          actual = okProbes[0].actual;
+        } else {
+          try {
+            await ch.rpc.call("eth_call", [{ from, to: plan.to, data: probeData, value: toQuantity(value) }, simTag], { pinned: true, start: headIdx });
+            return skip("SIMULATION_FAILED", "PROBE_DID_NOT_REVERT");
+          } catch (err) {
+            const rd = revertDataOf(err);
+            const dec = rd && typeof plan.v3.decodeRevert === "function" ? plan.v3.decodeRevert(rd) : null;
+            if (!dec || dec.name !== "InsufficientProfit") {
+              return skip("SIMULATION_FAILED", dec ? `${dec.name}${dec.args?.length ? `(${dec.args.map(String).join(",")})` : ""}` : `PROBE_REVERT_UNDECODED${lagged(err) ? "_TRANSPORT" : ""}`);
+            }
+            actual = BigInt(dec.args[0]);
+          }
         }
         if (actual < plan.v3.floor) return skip("UNPROFITABLE", `PROBED_PROFIT_BELOW_FLOOR: ${actual} < ${plan.v3.floor}`);
         const tol = BigInt(config.profitToleranceBps ?? 1_000);
@@ -3773,12 +3896,41 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         };
       }
       let ret;
-      try {
-        ret = await ch.rpc.call("eth_call", [{ from, to: plan.to, data, value: toQuantity(value) }, simTag], { pinned: true, start: headIdx });
-      } catch (err) {
-        const rd = revertDataOf(err);
-        const dec = rd && typeof plan.v3?.decodeRevert === "function" ? plan.v3.decodeRevert(rd) : null;
-        return skip("SIMULATION_FAILED", dec ? dec.name : `REVERTED${lagged(err) ? "_TRANSPORT" : ""}`);
+      let simIdxs = quorumIdxs;
+      if (quorumIdxs) {
+        const simCalls = await Promise.allSettled(
+          quorumIdxs.map((idx) => ch.rpc.callAt(idx, "eth_call", [{ from, to: plan.to, data, value: toQuantity(value) }, simTag])),
+        );
+        const evmSims = [];
+        simCalls.forEach((r, k) => {
+          const idx = quorumIdxs[k];
+          const provider = ch.providers?.[idx] ?? null;
+          if (r.status === "fulfilled") evmSims.push({ idx, provider, ok: true, raw: r.value, norm: lc(String(r.value)) });
+          else if (!noAnswer(r.reason)) evmSims.push({ idx, provider, ok: false, err: r.reason });
+        });
+        const okSims = evmSims.filter((s) => s.ok);
+        if (okSims.length > 0 && (okSims.length !== evmSims.length || okSims.some((s) => s.norm !== okSims[0].norm))) {
+          return skip("SIMULATION_FAILED", "SIMULATION_PROVIDER_DISAGREEMENT: signer providers disagreed on eth_call simulation");
+        }
+        if (!okSims.length && evmSims.length) {
+          const rd = revertDataOf(evmSims[0].err);
+          const dec = rd && typeof plan.v3?.decodeRevert === "function" ? plan.v3.decodeRevert(rd) : null;
+          return skip("SIMULATION_FAILED", dec ? dec.name : "REVERTED");
+        }
+        const simProviders = new Set(okSims.map((s) => s.provider).filter(Boolean));
+        if (simProviders.size < ch.quorum) {
+          return skip("SIMULATION_FAILED", `SIMULATION_QUORUM_UNMET: ${simProviders.size} distinct signer provider(s) confirmed eth_call, ${ch.quorum} required`);
+        }
+        ret = okSims[0].raw;
+        simIdxs = okSims.map((s) => s.idx);
+      } else {
+        try {
+          ret = await ch.rpc.call("eth_call", [{ from, to: plan.to, data, value: toQuantity(value) }, simTag], { pinned: true, start: headIdx });
+        } catch (err) {
+          const rd = revertDataOf(err);
+          const dec = rd && typeof plan.v3?.decodeRevert === "function" ? plan.v3.decodeRevert(rd) : null;
+          return skip("SIMULATION_FAILED", dec ? dec.name : `REVERTED${lagged(err) ? "_TRANSPORT" : ""}`);
+        }
       }
       if (typeof plan.checkReturn === "function") {
         const why = plan.checkReturn(ret);
@@ -3806,25 +3958,54 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       // failover) is used only if that endpoint's block at this number carries the accepted head hash, else the plan
       // is refused (ESTIMATE_BLOCK_MISMATCH, nothing signed). Healthy path: no added round trip.
       const estParams = [{ from, to: plan.to, data, value: toQuantity(value) }, estTag];
-      let estHex;
-      if (typeof ch.rpc.callWithIndex === "function" && typeof ch.rpc.callAt === "function" && Number.isSafeInteger(headIdx)) {
-        const got = await ch.rpc.callWithIndex("eth_estimateGas", estParams, { pinned: true, start: headIdx });
-        if (got.idx !== headIdx) {
-          let blk = null;
-          try {
-            blk = await ch.rpc.callAt(got.idx, "eth_getBlockByNumber", [estTag, false]);
-          } catch {
-            blk = null;
+      let est;
+      if (simIdxs) {
+        const estCalls = await Promise.allSettled(simIdxs.map((idx) => ch.rpc.callAt(idx, "eth_estimateGas", estParams)));
+        const evmEsts = [];
+        estCalls.forEach((r, k) => {
+          const provider = ch.providers?.[simIdxs[k]] ?? null;
+          if (r.status === "fulfilled") {
+            try {
+              const g = parseQuantity(r.value, "gas estimate");
+              if (g > 0n) evmEsts.push({ provider, ok: true, est: g });
+            } catch {
+              // malformed answer counts as no confirmation
+            }
+          } else if (!noAnswer(r.reason)) {
+            evmEsts.push({ provider, ok: false, err: r.reason });
           }
-          if (!blk || typeof blk.hash !== "string" || lc(blk.hash) !== headHash) {
-            return skip("SIMULATION_FAILED", `ESTIMATE_BLOCK_MISMATCH: the endpoint that estimated block ${headNum} is not on the accepted head block (nothing was signed)`);
-          }
+        });
+        const okEsts = evmEsts.filter((e) => e.ok);
+        if (okEsts.length > 0 && okEsts.length !== evmEsts.length) {
+          return skip("SIMULATION_FAILED", "SIMULATION_PROVIDER_DISAGREEMENT: signer providers disagreed on eth_estimateGas");
         }
-        estHex = got.result;
+        if (!okEsts.length && evmEsts.length) throw evmEsts[0].err;
+        const estProviders = new Set(okEsts.map((e) => e.provider).filter(Boolean));
+        if (estProviders.size < ch.quorum) {
+          return skip("SIMULATION_FAILED", `SIMULATION_QUORUM_UNMET: ${estProviders.size} distinct signer provider(s) confirmed eth_estimateGas, ${ch.quorum} required`);
+        }
+        est = okEsts.reduce((m, e) => (e.est > m ? e.est : m), 0n);
       } else {
-        estHex = await ch.rpc.call("eth_estimateGas", estParams, { pinned: true, start: headIdx });
+        let estHex;
+        if (typeof ch.rpc.callWithIndex === "function" && typeof ch.rpc.callAt === "function" && Number.isSafeInteger(headIdx)) {
+          const gotEst = await ch.rpc.callWithIndex("eth_estimateGas", estParams, { pinned: true, start: headIdx });
+          if (gotEst.idx !== headIdx) {
+            let blk = null;
+            try {
+              blk = await ch.rpc.callAt(gotEst.idx, "eth_getBlockByNumber", [estTag, false]);
+            } catch {
+              blk = null;
+            }
+            if (!blk || typeof blk.hash !== "string" || lc(blk.hash) !== headHash) {
+              return skip("SIMULATION_FAILED", `ESTIMATE_BLOCK_MISMATCH: the endpoint that estimated block ${headNum} is not on the accepted head block (nothing was signed)`);
+            }
+          }
+          estHex = gotEst.result;
+        } else {
+          estHex = await ch.rpc.call("eth_estimateGas", estParams, { pinned: true, start: headIdx });
+        }
+        est = parseQuantity(estHex, "gas estimate");
       }
-      const est = parseQuantity(estHex, "gas estimate");
       const gasLimit = (est * BigInt(config.gasBufferBps ?? 12_000) + 9_999n) / 10_000n;
       if (gasLimit > c.maxGasLimit || gasLimit > planCap) return skip("GAS_CAP", `GAS_LIMIT_ABOVE_CAP: ${gasLimit}`);
       // ---- fees & profit -------------------------------------------------------------------------------------

@@ -700,6 +700,23 @@ const upperHex = (h) => (typeof h === "string" && /^0x[0-9a-fA-F]*$/.test(h) ? `
 const zeroPad = (q) => (typeof q === "string" && /^0x[0-9a-fA-F]+$/.test(q) ? `0x00${q.slice(2)}` : q);
 
 describe("keepers_evm W69 trust fix: >= 2 distinct providers confirm state, base fee and the pre-send probe", () => {
+  it("signer plane: a base fee one signer provider forges on its head is refused (HEAD_BASE_FEE_MISMATCH), not signed", async () => {
+    // scan plane honest (the plan's own base fee is right); only KEEPER_LIVE_RPC_URLS_1[0] lies about latest.baseFeePerGas
+    const world = keeperWorld({ lp: 150n * WAD });
+    const res = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], live: [feeLiar(world), evmPersona.honest(world)] });
+    assert.equal(res.bundles.length, 0, jsonBig(res.c?.liveExecution));
+    assert.ok(hasRefusal(res, "HEAD_BASE_FEE_MISMATCH"), jsonBig(refusalsOf(res)));
+  });
+
+  it("mistake 1 (comparing a field with itself): provider A's probe is compared with provider B's, so their disagreement refuses", async () => {
+    // A executes executeFlashSteps on a sibling where the executor pays 2x what the canonical block pays; pools identical
+    const world = keeperWorld({ edge: true });
+    const richer = evmPersona.reorgBetweenReads(world, { contracts: (m) => m.set(EXECUTOR, flashExecutor(2n * 10n ** 21n)) });
+    const res = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], live: [richer, evmPersona.honest(world)], multihop: true });
+    assert.equal(res.bundles.length, 0, jsonBig(res.c?.liveExecution));
+    assert.ok(hasRefusal(res, "PROBE_PROVIDER_DISAGREEMENT"), jsonBig(refusalsOf(res)));
+  });
+
   it("mistake 1 (comparing a field with itself): the scan's bytes are compared with another provider's, one flipped byte refuses", async () => {
     const world = keeperWorld({ lp: 150n * WAD });
     // B answers every Multicall3 batch with its last byte changed (one subcall's return data differs)
@@ -752,6 +769,15 @@ describe("keepers_evm W69 trust fix: >= 2 distinct providers confirm state, base
     const r1 = await armedCycle({ world: w1, scan: [evmPersona.honest(w1), evmPersona.honest(w1)], live: [evmPersona.honest(w1), nullState], multihop: true });
     assert.equal(r1.bundles.length, 0, jsonBig(r1.c?.liveExecution));
     assert.ok(hasRefusal(r1, "SCAN_STATE_UNCONFIRMED"), jsonBig(refusalsOf(r1)));
+  });
+
+  it("mistake 5 (a missing answer counted as agreement): no pre-send probe answer from provider B refuses (PROBE_QUORUM_UNMET)", async () => {
+    // B answers the state batches but says "header not found" for the executor probe: 1 provider confirmed the probe
+    const w2 = keeperWorld({ edge: true });
+    const noProbe = honestWith(w2, { request: (m, p) => (m === "eth_call" && String(p?.[0]?.to).toLowerCase() === EXECUTOR ? { error: { code: -32000, message: "header not found" } } : undefined) });
+    const r2 = await armedCycle({ world: w2, scan: [evmPersona.honest(w2), evmPersona.honest(w2)], live: [evmPersona.honest(w2), noProbe], multihop: true });
+    assert.equal(r2.bundles.length, 0, jsonBig(r2.c?.liveExecution));
+    assert.ok(hasRefusal(r2, "PROBE_QUORUM_UNMET"), jsonBig(refusalsOf(r2)));
   });
 
   it("latency: the armed cycle adds no sequential round trip (every quorum read runs in parallel)", { skip: process.env.APEX_TRUST_LATENCY !== "1" && "set APEX_TRUST_LATENCY=1 to measure" }, async () => {
