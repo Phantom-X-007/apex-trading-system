@@ -200,7 +200,8 @@ export function createSuiNode({ view, name = 'node', hooks = {} } = {}) {
           const raw = graphqlObject((at.view ?? view).object(address, at));
           return hooks.row ? hooks.row(raw, { id: normId(address), checkpoint: at }) : raw;
         });
-        return { data: { multiGetObjects: rows } };
+        // as the live schema: the root `checkpoint` is the node's head, whatever the keys are pinned to
+        return { data: { checkpoint: { sequenceNumber: Number(head.seq) }, multiGetObjects: rows } };
       }
       case 'ApexPackageVersions': {
         let nodes = (head.view ?? view).lineage(variables.address);
