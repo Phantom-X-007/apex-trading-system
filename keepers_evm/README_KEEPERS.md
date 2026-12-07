@@ -200,6 +200,11 @@ npm run watch:keepers
   scans: 0 sequential round trips. Each V3 pool is one exact segment (the tick-spacing interval holding the current tick
   at `liquidity()`); beyond it the engine fails closed, so capacity can be understated, never price. Status:
   `backrunMultihop.liveInputs` (pool / lender counts, each dropped pool with its reason). Flag at 0: nothing is read.
+  Review r2: a scan whose head was refused (`staleReason`) or that does not attest is never read
+  (`MULTIHOP_SCAN_STALE` / `MULTIHOP_SCAN_UNATTESTED`, 0 pool reads), and the armed ranking puts any plan of a chain
+  whose scan failed after every other plan without spending the revert budget (`overdriveRanking.unranked`), so it can
+  never starve another chain's live plan. The registry holds only its listed keys (plain objects), unique lender names,
+  the canonical WETH anchor (never `NATIVE`), and an optional pool `routerVersion` (`"01"` SwapRouter, `"02"` default).
 - **Not wired (owner asks, no feed exists):**
   - whale backrun targets need a pending-transaction feed (MEV-Share hints or a mempool stream), and the signer would
     still refuse them (`BACKRUN_BUNDLE_SIGNER_REQUIRED`);
