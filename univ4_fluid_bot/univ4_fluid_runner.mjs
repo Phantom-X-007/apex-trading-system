@@ -1514,7 +1514,8 @@ function hookLiveFeedFromEnv(env, rpcUrls, scanChainId, fileRows) {
   const raw = parseJsonEnv(env.UNIV4_HOOK_LIVE_FEED_JSON, null, "UNIV4_HOOK_LIVE_FEED_JSON");
   if (raw === null) return null;
   const config = parseUniV4HookLiveFeedConfig(raw);
-  if (Array.isArray(fileRows) && fileRows.length) throw new RangeError("set UNIV4_HOOK_LIVE_FEED_JSON or UNIV4_OPPORTUNITIES_JSON, not both");
+  if (!Array.isArray(fileRows)) throw new RangeError("UNIV4_OPPORTUNITIES_JSON must be unset or [] when UNIV4_HOOK_LIVE_FEED_JSON is set");
+  if (fileRows.length) throw new RangeError("set UNIV4_HOOK_LIVE_FEED_JSON or UNIV4_OPPORTUNITIES_JSON, not both");
   if (config.chainId !== scanChainId) throw new RangeError("UNIV4_HOOK_LIVE_FEED_JSON chainId must equal UNIV4_FLUID_SCAN_CHAIN_ID");
   const byProvider = new Map();
   for (const url of rpcUrls) if (rpcProviderKey(url) && !byProvider.has(rpcProviderKey(url))) byProvider.set(rpcProviderKey(url), url);

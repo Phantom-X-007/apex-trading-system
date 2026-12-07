@@ -116,7 +116,7 @@ describe("readUniV4HookLiveFeed: one quorum-attested pinned read", () => {
     assert.equal(row.baseFeePerGasWei, BigInt(BLOCK.baseFeePerGas));
     assert.equal(row.priorityFeePerGasWei, 10_000_000n);
     assert.equal(row.nativePriceUsdMicros, 1_505_697_515n);
-    assert.equal(row.settlementTokenPriceUsdMicros, 1_505_697_515n); // native settlement: the ETH/USD feed
+    assert.equal(row.settlementTokenPriceUsdMicros, 1_505_697_514n); // native settlement: the ETH/USD feed, rounded DOWN (profit)
     assert.ok(row.maxFlashAmountWad > 0n && row.maxFlashAmountWad <= 50n * WAD);
     assert.equal(row.maxFlashAmountWad, row.hops[0].inRangeInputCapWad, "the 0.05% pool's tick range binds first");
     for (const h of row.hops) {

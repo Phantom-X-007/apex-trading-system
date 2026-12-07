@@ -148,5 +148,10 @@ identical. Rows and hops carry the `blockNumber` / `blockHash` they were read at
 short-quorum head, diverging heads, a reverted, malformed or disagreeing batch refuse the whole sleeve for that cycle
 (`keeper_status.json` `hookLiveFeed.error`); a bad pool, token or price fails only its own cycle. Hop depth is the
 virtual reserve of the current tick range and the cycle input is capped so no hop leaves it; the V4 protocol fee is
-taken out of the price. Read-only check against public RPCs: `node univ4_fluid_bot/test/live/univ4_hook_live_feed_mainnet_check.mjs`;
+taken out of the price. The pinned head is one provider's claim (EIP-1898 binds only its hash to the canonical chain),
+so the batch opens with Multicall3 `getChainId` / `getBlockNumber` / `getCurrentBlockTimestamp` / `getBasefee` and is
+sent with `gasPrice` = the claimed base fee (an `eth_call` without one runs at BASEFEE 0): every quorum provider's EVM
+attests the header inside the byte-compared bytes, and a claim that differs is `LIVE_FEED_HEADER_MISMATCH` (round 2,
+Gemini P1). Only settlement tokens and the native token read a USD feed, each under its own bound (`tokens.SYM.maxFeedAgeS`,
+else `maxFeedAgeS`, default 3600 s). Read-only check against public RPCs: `node univ4_fluid_bot/test/live/univ4_hook_live_feed_mainnet_check.mjs`;
 latency: `node univ4_fluid_bot/test/bench/univ4_hook_live_feed_bench.mjs`.

@@ -33,7 +33,7 @@ export const REAL = Object.freeze({
 
 const hop = (fee, tickSpacing, zeroForOne, extra = {}) => ({ currency0: ZERO, currency1: USDC, fee, tickSpacing, hooks: ZERO, zeroForOne, ...extra });
 export const feedConfig = (over = {}) => ({
-  chainId: 1, stateView: SV, poolManager: PM, nativeUsdFeed: ETH_USD, maxHeadAgeMs: 15_000, maxFeedAgeS: 90_000, priorityFeeGwei: "0.01",
+  chainId: 1, stateView: SV, poolManager: PM, nativeUsdFeed: ETH_USD, maxHeadAgeMs: 15_000, priorityFeeGwei: "0.01",
   tokens: { ETH: { address: ZERO, decimals: 18 }, USDC: { address: USDC, decimals: 6, usdFeed: USDC_USD } },
   cycles: [{ id: "eth-usdc-500-3000", settlementToken: "ETH", maxFlashAmount: "50", hops: [hop(500, 10, true), hop(3000, 60, false)] }],
   ...over,
@@ -90,12 +90,23 @@ export function decodeAggregate3Calls(data) {
   });
 }
 
+const HEADER_GETTERS = Object.freeze({
+  [SEL.getChainId]: (h, chainId) => BigInt(chainId), [SEL.getBlockNumber]: (h) => BigInt(h.number),
+  [SEL.getCurrentBlockTimestamp]: (h) => BigInt(h.timestamp), [SEL.getBasefee]: (h, _c, gasPrice) => (gasPrice === null ? 0n : BigInt(h.baseFeePerGas)),
+});
+
 /**
- * One mock provider. `block` its latest block, `state` its state map, `chainId` what it reports; `onCall` may
- * override any answer (return undefined to fall through). Records every request in `log`.
+ * One mock provider. `block` its latest block (what it CLAIMS), `state` its state map, `chainId` what it reports;
+ * `onCall` may override any answer (return undefined to fall through). Records every request in `log`.
+ * Its EVM is honest: an eth_call at a canonical hash executes in that block's REAL header, looked up in `headers`
+ * (default: the real BLOCK, plus `block` when its hash is new), so Multicall3's header getters answer the header the
+ * call ran in, never the claim. Like geth: no gasPrice -> BASEFEE 0; a gasPrice below the base fee is refused
+ * unless `enforceBaseFee` is false (some public endpoints skip that check).
  */
-export function mockProvider({ block = BLOCK, state = realState(), chainId = "0x1", onCall = null, canonical = [BLOCK.hash] } = {}) {
+export function mockProvider({ block = BLOCK, state = realState(), chainId = "0x1", onCall = null, canonical = [BLOCK.hash], headers = [], enforceBaseFee = true } = {}) {
   const log = [];
+  const byHash = new Map();
+  for (const h of [...headers, BLOCK, block]) if (!byHash.has(h.hash)) byHash.set(h.hash, h);
   return {
     log,
     async call(method, params = []) {
@@ -107,7 +118,14 @@ export function mockProvider({ block = BLOCK, state = realState(), chainId = "0x
       if (method === "eth_call") {
         const tag = params[1];
         if (!tag?.requireCanonical || !canonical.includes(tag.blockHash)) throw Object.assign(new Error("block not canonical"), { code: -32000 });
+        const header = byHash.get(tag.blockHash);
+        const gasPrice = params[0].gasPrice === undefined ? null : BigInt(params[0].gasPrice);
+        if (enforceBaseFee && gasPrice !== null && gasPrice < BigInt(header.baseFeePerGas)) {
+          throw Object.assign(new Error("max fee per gas less than block base fee"), { code: -32000 });
+        }
         const rows = decodeAggregate3Calls(params[0].data).map(({ target, callData }) => {
+          const getter = target === MC3 ? HEADER_GETTERS[callData] : undefined;
+          if (getter) return { success: true, returnData: u256(getter(header, chainId, gasPrice)) };
           const v = state.get(k(target, callData));
           return v ? { success: true, returnData: v } : { success: false, returnData: "0x" };
         });
