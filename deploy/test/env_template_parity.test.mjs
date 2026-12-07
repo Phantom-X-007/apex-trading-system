@@ -109,6 +109,8 @@ const PENDING = Object.freeze({
   MEME_JITO_BUS_SOCKET: { pr: "#779", kind: "template" },
   STABLE_DEPEG_EXECUTION_ROUTES_FILE: { pr: "#784", kind: "template" },
   STABLE_DEPEG_TOKEN_ALLOWLIST_FILE: { pr: "#784", kind: "template" },
+  KEEPER_SKY_CLIPPERS_JSON: { pr: "#791", kind: "template" },
+  KEEPER_SKY_CLIPPERS_FILE: { pr: "#791", kind: "template" },
   KEEPER_BACKRUN_MULTIHOP_POOLS_FILE: { pr: "#788", kind: "template" },
 });
 
