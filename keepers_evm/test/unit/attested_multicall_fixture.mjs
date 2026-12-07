@@ -168,3 +168,22 @@ export function answerBatch(data, node, answerRest) {
   const answers = typeof answerRest === "function" ? answerRest(rest) : answerRest;
   return aggregate3Return([...(attested ? attestationResults(node) : []), ...answers]);
 }
+
+/**
+ * W69 keepers trust: the signer hosts of a fixture are the SAME chain as its scan node. The armed boundary re-runs every
+ * pinned scan read at its block hash (eth_call, `requireCanonical: true`) on each signer read URL and needs the scan's
+ * exact bytes back; a fixture whose signer mock answers those reads from other state models two chains, not one. This
+ * wraps the signer mock's fetch so those re-reads are answered by the scan node itself (`scan()` -> { fetchImpl, url },
+ * read at call time; null: the signer mock answers as before). Everything else reaches the signer mock unchanged.
+ */
+export function signerSeesScan(signerFetch, scan) {
+  return async (url, init) => {
+    const body = JSON.parse(init.body);
+    const s = typeof scan === "function" ? scan() : scan;
+    if (s && body.method === "eth_call" && body.params?.[1]?.requireCanonical === true) {
+      const text = await (await s.fetchImpl(s.url, init)).text(); // the scan node's own answer, as a full HTTP 200
+      return { ok: true, status: 200, headers: new Headers({ "Content-Type": "application/json" }), text: async () => text, json: async () => JSON.parse(text) };
+    }
+    return signerFetch(url, init);
+  };
+}
