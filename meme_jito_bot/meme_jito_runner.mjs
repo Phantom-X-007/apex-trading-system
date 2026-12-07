@@ -8,10 +8,10 @@ import {
   BPS, DAY_MS, ReadOnlyRpc, assertDisarmed, atomicJson, availableBy, breakerReason,
   breakerTotals, canonicalHash, ceilDiv, counter, exact, fetchTipFloor, haltPresent, initialBreaker, jsonExact,
   minBig, normalizeEventFrame, parseFeedJson, pathPresent, readState, receipt, recordCashflow, recordOutcome, requireCausal,
-  scrubSecrets, stamp, stampOrder,
+  identity, normalizeLaunchpad, scrubSecrets, stamp, stampOrder,
 } from './meme_rpc_jito.mjs';
 import {
-  bundlerOverhang, exitTriggers, fastShield, fastShieldGate, memeShieldBitmaskInputs, washVolumeRadar,
+  bundlerOverhang, fastShieldGate, isNoopShieldEvent, isNoopTokenMove, memeShieldBitmaskInputs, shieldReports, washVolumeRadar,
 } from './fast_shield.mjs';
 import { evalMemeShieldBitmask, loadNativeShieldKernel, nativeShieldStatus } from './native_shield_kernel.mjs';
 import { detectWashCessation, washFeaturesWire, washHistoryRow, washTapeFeatures } from './wash_tape.mjs';
@@ -38,6 +38,13 @@ const TICK_LIMIT = 32;
 // Wave 61 B10 (G2): keeper_status.json is otherwise rewritten only on change; the poll loop refreshes a heartbeat +
 // soak totals block at this cadence so a hung loop goes stale instead of looking like a quiet market.
 export const MEME_HEARTBEAT_MS = 15_000;
+/**
+ * Longest the armed runner keeps selling after an error stop before it exits 1 while still holding (one forced executor
+ * tick per second). An unlanded exit bundle is only known expired ~75-90 s after it was sent, so this covers at least
+ * three send -> expire -> resend rounds, and it equals the fleet supervisor's crash window (5 exits in 300 s quarantine
+ * a bot): a runner that still holds a position exits at most once per window and is never quarantined mid-reduction.
+ */
+export const FLATTEN_MAX_MS = 300_000;
 const marketKey = ({ chain, venue, asset }) => [chain, venue, asset].join('|');
 const cleanJson = (value) => jsonExact(value).replace(/"(?:[^"\\]|\\.)*"/g, (token) =>
   JSON.stringify(scrubSecrets(JSON.parse(token))));
@@ -165,24 +172,58 @@ function readFeed(path, book) {
     const ticks = [];
     let start = 0;
     let offset = book.offset;
+    // A frame longer than READ_BYTES is one market's oversized data, never a fault of our state or the feed's order: it
+    // is dropped and counted (`oversized`), never decided and never a stop (so never a flatten). Its bytes are consumed
+    // window by window (`skipping` in the checkpoint) through its terminating newline.
+    let skipping = book.skipping === true;
     while (ticks.length < TICK_LIMIT) {
       const newline = bytes.indexOf(10, start);
       if (newline < 0) break;
       const raw = bytes.subarray(start, newline + 1);
       offset += raw.length;
-      ticks.push({ raw, offset });
+      ticks.push(skipping ? { raw, offset, drop: { counted: true, skipping: false } } : { raw, offset });
+      skipping = false;
       start = newline + 1;
     }
-    if (!ticks.length && bytes.length === READ_BYTES) throw new Error('Decoded feed frame exceeds byte limit');
+    if (!ticks.length && (skipping ? bytes.length > 0 : bytes.length === READ_BYTES)) {
+      ticks.push({ raw: bytes, offset: offset + bytes.length, drop: { counted: skipping, skipping: true } });
+    }
     return { ticks, feedId };
   } finally {
     closeSync(fd);
   }
 }
 
+// No-op token moves (self-funding edges, self-transfers, zero-quantity transfers) and zero-notional wash trades (a
+// 1-base-unit sell with min out 0) cost anyone about $0.001 for any token and carry no evidence: they are dropped here,
+// before every shield check, so they can never latch a market as anomalous. Raw values are compared as given: a
+// malformed trade or move is not a no-op and is still validated.
+export function isZeroNotionalTrade(trade) {
+  if (!trade || typeof trade !== 'object') return false;
+  try {
+    return exact(trade.notionalLamports, 'wash notional', 0n) === 0n;
+  } catch {
+    return false;
+  }
+}
+
+function withoutNoopMoves(window) {
+  if (!window || typeof window !== 'object') return window;
+  const out = { ...window };
+  if (Array.isArray(window.transfers)) out.transfers = window.transfers.filter((move) => !isNoopTokenMove(move));
+  if (Array.isArray(window.trades)) out.trades = window.trades.filter((trade) => !isZeroNotionalTrade(trade));
+  return out;
+}
+
 function normalizeTick({ provider = 'relay', launch, decision, events, quote, ...rest }) {
   const normalize = (value) => normalizeEventFrame(value.provider ? value : { provider, event: value });
-  const view = { ...rest, launch: normalize(launch), decision: stamp(decision), events: events.map(normalize) };
+  if (rest.wash && typeof rest.wash === 'object') {
+    rest.wash = { ...rest.wash, previous: withoutNoopMoves(rest.wash.previous), current: withoutNoopMoves(rest.wash.current) };
+  }
+  const view = {
+    ...rest, launch: normalize(launch), decision: stamp(decision),
+    events: events.map(normalize).filter((event) => !isNoopShieldEvent(event)),
+  };
   if (!quote) return { view, quote: null };
   requireCausal(view.decision, [quote]);
   if (!availableBy(view.launch.at, stamp(quote.at))) throw new Error('Executable quote predates launch');
@@ -298,9 +339,12 @@ function prune(book, atMs) {
 
 function buildH1H2InputsFromTick(view, authority, now) {
   const source = view.h1H2 && typeof view.h1H2 === 'object' ? view.h1H2 : view;
+  // The clock is ours. The freshness ceiling is the shield's own: scoreH1 / scoreH2 let a supplied maxAgeMs tighten their
+  // 1 h default and never widen it, for every caller.
+  const own = (input) => ({ ...input, nowMs: now.ms });
   return {
-    h1: source.h1 ? { ...source.h1, nowMs: now.ms } : undefined,
-    h2: source.h2 ? { ...source.h2, nowMs: now.ms } : undefined,
+    h1: source.h1 ? own(source.h1) : undefined,
+    h2: source.h2 ? own(source.h2) : undefined,
     authority: authority ? { ...authority, observedMs: authority.at.ms } : null,
   };
 }
@@ -317,7 +361,7 @@ export function evaluateMemeCandidateWithH1H2Shield({
   candidate = null,
   authority,
   requireAuthority = false,
-  shieldSnapshot = null,
+  shieldSnapshot,
   env = process.env,
 } = {}) {
   assertDisarmed(env);
@@ -330,7 +374,8 @@ export function evaluateMemeCandidateWithH1H2Shield({
   if (candidate !== null && candidate !== undefined) {
     try {
       // Evidence shield + (with a screener snapshot) the instant bitmask: native N-API when loaded, exact JS twin otherwise.
-      fastReport = fastShieldGate(candidate, { shieldSnapshot: shieldSnapshot ?? undefined });
+      // An absent snapshot falls back to the candidate's own; a present but empty one fails closed in fastShieldGate.
+      fastReport = fastShieldGate(candidate, { shieldSnapshot });
       if (!fastReport.allowed) fastBlocked = true;
     } catch {
       fastBlocked = true;
@@ -406,13 +451,123 @@ function washFromTape(book, row, key, view, now) {
   };
 }
 
+/** A fault in the bot's own state or in the feed's order (never in one frame's content): the runner stops and flattens. */
+class RunnerStateError extends Error {}
+
+// Everything one frame can change in the book, so a frame that proves undecidable half way through leaves no trace:
+// the book's scalars, this market's row, and (pushed by decide() as it clears them) other markets' pending entries.
+function snapshot(book, key) {
+  return {
+    key, lastMs: book.lastMs, factoryBlacklist: book.factoryBlacklist, washCount: book.washBlacklist.length, breaker: book.breaker,
+    row: Object.hasOwn(book.markets, key) ? structuredClone(book.markets[key]) : null, pendings: [],
+  };
+}
+
+function restore(book, undo) {
+  Object.assign(book, { lastMs: undo.lastMs, factoryBlacklist: undo.factoryBlacklist, breaker: undo.breaker });
+  book.washBlacklist.length = undo.washCount;
+  if (undo.row) book.markets[undo.key] = undo.row;
+  else delete book.markets[undo.key];
+  for (const [other, pending] of undo.pendings) other.pending = pending;
+}
+
+/**
+ * A frame the book cannot decide because of what is IN it (an observation anyone can put on chain for an unrelated
+ * token: balances or trades above the declared supply, a blocked program, a malformed quote). It is a fail-closed
+ * shield verdict on THAT market's ENTRIES only: the frame is consumed (the cursor and watermarks advance), the market is
+ * latched (`row.anomaly`: no entry there again; its pending entry is cancelled). An anomaly never forces an exit by
+ * itself (whoever can make a frame anomalous could otherwise force our sale at exit slippage): a position held there
+ * keeps its real exit triggers (stop, take-profit, rug evidence on the next decidable frame; the live max hold). No other
+ * market is touched and nothing is thrown. A frame without a usable decision stamp or market is consumed and recorded
+ * with no latch. No-op moves never get here: normalizeTick drops them first.
+ *
+ * W69 round 3: an anomaly must never BLIND an exit either. When the quarantined market holds a position, the frame's
+ * causal core (launch, decision stamp, the quote validated exactly as normalizeTick does, `liquidityDrained`) still runs
+ * through settleExit with a NEUTRAL shield report, so the price stops (trailing / take-profit), the liquidity-drain exit
+ * and the slot / time exits fire as on a decidable frame; the frame's events, wash window and holders (what made it
+ * undecidable) are never read, so nothing in them can force a sale. A quote that is itself malformed is dropped and the
+ * slot / time exits still run.
+ */
+const NEUTRAL_SHIELD_REPORT = Object.freeze({ ready: true, risks: Object.freeze([]) });
+
+function quarantinedExit(book, row, key, input, limits) {
+  const core = { provider: input.provider, launch: input.launch, decision: input.decision, events: [] };
+  let normalized = null;
+  try {
+    normalized = normalizeTick({ ...core, quote: input.quote });
+  } catch {
+    try { normalized = normalizeTick(core); } catch { return null; }
+  }
+  const { view, quote } = normalized;
+  const forceExit = input.liquidityDrained === true ? 'liquidity_drained' : book.washBlacklist.includes(key) ? 'wash_blacklist' : null;
+  const saved = { position: structuredClone(row.position), breaker: book.breaker };
+  try {
+    return settleExit(book, row, view, quote, NEUTRAL_SHIELD_REPORT, forceExit, limits);
+  } catch {
+    row.position = saved.position; // leave the position exactly as it was; the next decidable frame or max hold exits it
+    book.breaker = saved.breaker;
+    return null;
+  }
+}
+
+function quarantine(book, input, error, start, limits) {
+  const reason = scrubSecrets(String(error?.message ?? 'undecidable frame')).slice(0, 96);
+  let now = null;
+  let market = null;
+  try { now = stamp(input.decision); } catch { /* no usable decision stamp */ }
+  try {
+    const launch = input.launch?.provider ? input.launch.event : input.launch;
+    market = { ...normalizeLaunchpad(launch.chain, launch.venue), asset: identity(launch.asset, 'asset') };
+  } catch { /* no identifiable market */ }
+  const actions = [];
+  let row = null;
+  if (now) {
+    if (now.ms < book.lastMs) throw new RunnerStateError('Runner frame timestamp regressed');
+    const key = market ? marketKey(market) : null;
+    row = key ? book.markets[key] ?? { position: null, pending: null, fired: [], last: null, graduated: false } : null;
+    if (row?.last && (!availableBy(row.last, now) || stampOrder(row.last, now) === 0)) {
+      if (stampOrder(row.last, now) === 0 && row.lastHash === canonicalHash(input)) return null;
+      throw new RunnerStateError('Duplicate or regressing market watermark');
+    }
+    book.lastMs = now.ms;
+  }
+  if (row) {
+    const key = marketKey(market);
+    book.markets[key] = row;
+    Object.assign(row, { last: now, lastHash: canonicalHash(input), anomaly: row.anomaly ?? reason });
+    if (row.pending) actions.push({ kind: 'entry_miss', strategy: row.pending.strategy, reason: 'risk' });
+    row.pending = null;
+    const exit = row.position ? quarantinedExit(book, row, key, input, limits) : null;
+    if (exit) actions.push(exit);
+  }
+  return {
+    market, decision: now, launchRef: null, decisionMs: performance.now() - start, createToDecisionFeedMs: null,
+    shield: { flags: ['frame_anomaly'], evidence: {}, metrics: {}, snapshotSha256: null }, anomaly: reason,
+    candidates: [], actions, pendingExit: row?.position?.exitReason ?? null,
+  };
+}
+
+/** Decides one frame. Throws only RunnerStateError (our own state, the feed's order); a bad frame is quarantined. */
 function tick(book, input, limits, halted) {
+  const start = performance.now();
+  const txn = { undo: null };
+  try {
+    return decide(book, input, limits, halted, txn);
+  } catch (error) {
+    if (error instanceof RunnerStateError) throw error;
+    if (txn.undo) restore(book, txn.undo);
+    return quarantine(book, input, error, start, limits);
+  }
+}
+
+function decide(book, input, limits, halted, txn) {
   const start = performance.now();
   const { view, quote } = normalizeTick(input);
   const now = view.decision;
-  if (now.ms < book.lastMs) throw new Error('Runner frame timestamp regressed');
-  const fast = fastShield(view);
-  const plan = planStrategies(view, { ...limits, fastReport: fast, factoryBlacklist: book.factoryBlacklist });
+  if (now.ms < book.lastMs) throw new RunnerStateError('Runner frame timestamp regressed');
+  // One shield pass yields both reports (fast + continuous) and one snapshot hash; the strategies reuse them.
+  const { fast, continuous: report } = shieldReports(view);
+  const plan = planStrategies(view, { ...limits, fastReport: fast, continuousReport: report, factoryBlacklist: book.factoryBlacklist });
   const decisionMs = performance.now() - start;
   const market = { chain: view.launch.chain, venue: view.launch.venue, asset: view.launch.asset };
   const key = marketKey(market);
@@ -420,11 +575,17 @@ function tick(book, input, limits, halted) {
   const actions = [];
   if (row.last && (!availableBy(row.last, now) || stampOrder(row.last, now) === 0)) {
     if (stampOrder(row.last, now) === 0 && row.lastHash === canonicalHash(input)) return null;
-    throw new Error('Duplicate or regressing market watermark');
+    throw new RunnerStateError('Duplicate or regressing market watermark');
   }
-  const report = exitTriggers(view);
+  // Our own breaker state is checked before the frame can touch it: a fault there stops the runner (the rest of the book
+  // is covered by the checkpoint checksum at load). Past this line the book changes, and anything thrown is the
+  // frame's: rolled back and quarantined by tick().
+  try { breakerTotals(book.breaker, now.ms); } catch (error) { throw new RunnerStateError(error.message); }
+  txn.undo = snapshot(book, key);
   // Instant bitmask (native N-API when loaded) only when an upstream screener snapshot rides on the frame.
-  const bitmask = view.shieldSnapshot ? evalMemeShieldBitmask(memeShieldBitmaskInputs(report, view.shieldSnapshot)) : null;
+  // Only an ABSENT snapshot skips it: a present but empty one (null, false, 0, "") is a screener that had no answer and
+  // fails closed as FAIL_INVALID_INPUT, like any other missing field.
+  const bitmask = view.shieldSnapshot !== undefined ? evalMemeShieldBitmask(memeShieldBitmaskInputs(report, view.shieldSnapshot)) : null;
   const bitmaskBlocks = bitmask !== null && !bitmask.passed;
   const wash = view.wash ? washFromTape(book, row, key, view, now) : null;
   const evaluateOverhang = view.bundlerProjection || fast.bundlerWallets.size && view.events.some((item) => item.kind === 'holders');
@@ -458,13 +619,14 @@ function tick(book, input, limits, halted) {
     const reason = halted ? 'halt' : now.ms > other.pending.expiresMs ? 'expired' : null;
     if (!reason) continue;
     actions.push({ kind: 'entry_miss', strategy: other.pending.strategy, market: other.pending.market, reason });
+    txn.undo.pendings.push([other, other.pending]);
     other.pending = null;
   }
 
   if (row.pending) {
     const pending = row.pending;
     const blocked = capReason(book, now.ms, limits, halted);
-    const risk = !report.ready || washBlocked || h1h2BlocksLong || bitmaskBlocks || view.liquidityDrained === true ||
+    const risk = !report.ready || washBlocked || h1h2BlocksLong || bitmaskBlocks || view.liquidityDrained === true || Boolean(row.anomaly) ||
       report.risks.some((name) => !pending.shieldExemptions?.includes(name)) ||
       (pending.strategy === 'M2' ? !plan.factory.speedQualified : book.factoryBlacklist.includes(view.launch.deployer)) ||
       (pending.wallet && (book.factoryBlacklist.includes(pending.wallet) || report.factoryWallets.has(pending.wallet) ||
@@ -487,7 +649,7 @@ function tick(book, input, limits, halted) {
     const key = signal.strategy + ':' + signal.triggerRef;
     if (row.fired.includes(key)) continue;
     const blocked = capReason(book, now.ms, limits, halted, signal.budgetLamports);
-    const risk = !report.ready || washBlocked || h1h2BlocksLong || bitmaskBlocks || view.liquidityDrained === true ||
+    const risk = !report.ready || washBlocked || h1h2BlocksLong || bitmaskBlocks || view.liquidityDrained === true || Boolean(row.anomaly) ||
       report.risks.some((name) => !signal.shieldExemptions?.includes(name));
     if (!h1h2Unverified) row.fired.push(key);
     if (blocked || risk) {
@@ -562,6 +724,8 @@ function status(book, limits, halted, mode, telemetry) {
     blocked: capReason(book, book.lastMs, limits, halted),
     consecutiveLosses: book.breaker.losses, ...totals,
     openCount: rows.filter((row) => row.position).length, pendingCount: rows.filter((row) => row.pending).length,
+    anomalousMarkets: rows.filter((row) => row.anomaly).length,
+    ...(book.oversized ? { oversizedFramesDropped: book.oversized } : {}),
     ...telemetry,
   };
 }
@@ -569,6 +733,16 @@ function status(book, limits, halted, mode, telemetry) {
 function publishStatus(path, result) {
   const previous = pathPresent(path) ? readFileSync(path, 'utf8') : null;
   if (previous !== jsonExact(result) + '\n') atomicJson(path, result);
+}
+
+/** After a stop: the last status with the live fields re-read from the ledger, journal and wallet (temp + rename). */
+function publishStoppedStatus(dir, live, reason) {
+  const path = join(dir, 'keeper_status.json');
+  let last = null;
+  try { last = JSON.parse(readFileSync(path, 'utf8')); } catch { /* none yet, or unreadable: the live fields stand alone */ }
+  try {
+    publishStatus(path, { ...(last && typeof last === 'object' && !Array.isArray(last) ? last : {}), ...live.statusFields(), runnerStopped: reason });
+  } catch { /* a status write never blocks a reduction */ }
 }
 
 async function probeNetwork(env, fetcher) {
@@ -725,7 +899,14 @@ export async function runOnce({
     const feed = readFeed(source, book);
     const previous = book.sequence;
     const records = [];
-    for (const { raw, offset } of feed?.ticks ?? []) {
+    for (const { raw, offset, drop } of feed?.ticks ?? []) {
+      if (drop) {
+        if (!drop.counted) book.oversized = (book.oversized ?? 0) + 1;
+        book.skipping = drop.skipping;
+        book.offset = offset;
+        book.anchor = { length: raw.length, hash: canonicalHash(raw.toString('base64')) };
+        continue;
+      }
       let frame;
       try { frame = parseFeedJson(raw.toString('utf8')); } catch { throw new Error('Malformed or inexact decoded feed JSON'); }
       const record = tick(book, frame, limits, haltPresent(stateDir));
@@ -777,7 +958,11 @@ export async function runOnce({
 export const DEFAULT_BUS_DIR = fileURLToPath(new URL('../state/paper/meme_jito_bot/bus/', import.meta.url));
 export const BUS_TOPIC_MEME = 'meme_frame';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
-const MAX_BUS_LINE_BYTES = 1_048_576;
+/** Largest decoded frame either feed decides (the file feed's read window): a longer one is dropped and counted. */
+export const MAX_FRAME_BYTES = READ_BYTES;
+/** Largest bus envelope line kept in memory (JSON escaping of the inner frame line can grow it): longer is discarded. */
+const MAX_BUS_LINE_BYTES = 4 * MAX_FRAME_BYTES;
+const oversizedText = (text) => text.length > MAX_FRAME_BYTES || (text.length * 3 > MAX_FRAME_BYTES && Buffer.byteLength(text) > MAX_FRAME_BYTES);
 
 export function createMemeBusSession({
   stateDir = DEFAULT_BUS_DIR,
@@ -828,7 +1013,18 @@ export function createMemeBusSession({
   let decisionFailure = null; // decision failure: nothing more may be decided
   let haltCachedAt = -Infinity;
   let haltCached = false;
-  const stats = { pushed: 0, decided: 0, duplicatesSkipped: 0, rejected: 0, flushes: 0, journaledRecords: 0, maxDecisionUs: 0 };
+  const stats = { pushed: 0, decided: 0, duplicatesSkipped: 0, rejected: 0, oversizedDropped: 0, flushes: 0, journaledRecords: 0, maxDecisionUs: 0 };
+  // Any error out of push() stops the session, and main() then flattens. The live executor is latched reduce-only HERE,
+  // synchronously, before the error leaves push(): an entry intent decided earlier and still queued (or being quoted)
+  // can never be signed or sent between this failure and the flatten.
+  const stopLive = (error) => {
+    try {
+      live?.latchReduceOnly?.('runner_stopped');
+    } catch {
+      /* the latch is a plain assignment; nothing here may mask the stop */
+    }
+    return error;
+  };
 
   const halted = () => {
     const now = nowFn();
@@ -889,18 +1085,26 @@ export function createMemeBusSession({
     stateDir,
     /** Decide one bus frame now. `seq` is the bus sequence (strictly increasing; re-delivered sequences are skipped). */
     push(seq, frameOrLine) {
-      if (closed) throw new Error('Bus session closed');
-      if (failure) throw failure;
-      if (decisionFailure) throw decisionFailure;
-      if (!Number.isSafeInteger(seq) || seq < 1) throw new Error('Bus sequence must be a positive safe integer');
+      if (closed) throw stopLive(new Error('Bus session closed'));
+      if (failure) throw stopLive(failure);
+      if (decisionFailure) throw stopLive(decisionFailure);
+      if (!Number.isSafeInteger(seq) || seq < 1) throw stopLive(new Error('Bus sequence must be a positive safe integer'));
       stats.pushed += 1;
       if (seq <= book.busSeq) {
         stats.duplicatesSkipped += 1;
         return { accepted: false, duplicate: true, record: null };
       }
+      // One market's oversized frame is dropped and counted, never decided and never a stop (so never a flatten).
+      if (typeof frameOrLine === 'string' && oversizedText(frameOrLine)) {
+        stats.oversizedDropped += 1;
+        book.oversized = (book.oversized ?? 0) + 1;
+        book.busSeq = seq;
+        return { accepted: false, duplicate: false, oversized: true, record: null };
+      }
       const started = process.hrtime.bigint();
-      // A malformed frame or a decision error (regressed watermark, invalid observation) stops the session fail-closed,
-      // exactly as runOnce stops on the same frame; the bus sequence does not advance past it.
+      // A malformed line or a fault in the feed's order or our own state (regressed watermark, breaker) stops the session
+      // fail-closed, exactly as runOnce stops on the same frame; the bus sequence does not advance past it. A frame
+      // whose CONTENT cannot be decided is not an error here: tick() quarantines it and the sequence moves on.
       let record;
       try {
         let frame;
@@ -914,7 +1118,7 @@ export function createMemeBusSession({
       } catch (error) {
         stats.rejected += 1;
         decisionFailure = error instanceof Error ? error : new Error('Bus decision failed');
-        throw decisionFailure;
+        throw stopLive(decisionFailure);
       }
       book.busSeq = seq;
       const elapsedUs = Number(process.hrtime.bigint() - started) / 1000;
@@ -941,11 +1145,21 @@ export function createMemeBusSession({
           }
         }
       }
-      if (pending.length >= maxBatchFrames) flushNow();
-      else if (pending.length) schedule();
+      if (pending.length >= maxBatchFrames) {
+        try {
+          flushNow();
+        } catch (error) {
+          throw stopLive(error);
+        }
+      } else if (pending.length) schedule();
       return { accepted: true, duplicate: false, record: out, decisionUs: elapsedUs };
     },
     flush: flushNow,
+    /** Counts an envelope the bus client dropped as oversized before it could be parsed (its sequence is unknown). */
+    dropOversized() {
+      stats.oversizedDropped += 1;
+      book.oversized = (book.oversized ?? 0) + 1;
+    },
     get busSeq() {
       return book.busSeq;
     },
@@ -993,6 +1207,7 @@ export function connectMemeBus(session, { port = null, host = '127.0.0.1', socke
   return new Promise((resolveDone, rejectDone) => {
     const socket = socketPath !== null ? connectImpl({ path: socketPath }) : connectImpl({ port, host });
     let buffer = '';
+    let discarding = false; // inside an envelope line longer than MAX_BUS_LINE_BYTES: dropped through its newline
     let failed = null;
     let aborted = false;
     const onAbort = () => {
@@ -1004,17 +1219,32 @@ export function connectMemeBus(session, { port = null, host = '127.0.0.1', socke
     socket.on('data', (chunk) => {
       if (failed || aborted) return;
       buffer += chunk;
-      if (buffer.length > MAX_BUS_LINE_BYTES && !buffer.includes('\n')) {
-        failed = new Error('Meme bus line exceeds byte limit');
-        socket.destroy();
-        return;
+      if (discarding) {
+        const end = buffer.indexOf('\n');
+        if (end < 0) {
+          buffer = '';
+          return;
+        }
+        buffer = buffer.slice(end + 1);
+        discarding = false;
       }
       let newline = buffer.indexOf('\n');
+      if (newline < 0 && buffer.length > MAX_BUS_LINE_BYTES) {
+        // One oversized envelope: dropped and counted, never a stop (memory stays bounded while the rest streams in).
+        buffer = '';
+        discarding = true;
+        session.dropOversized?.();
+        return;
+      }
       while (newline >= 0) {
         const raw = buffer.slice(0, newline);
         buffer = buffer.slice(newline + 1);
         newline = buffer.indexOf('\n');
         if (!raw.trim()) continue;
+        if (raw.length > MAX_BUS_LINE_BYTES) {
+          session.dropOversized?.();
+          continue;
+        }
         let msg;
         try {
           msg = JSON.parse(raw);
@@ -1091,6 +1321,7 @@ export async function main(args, { env = process.env, log = console.log, signals
   }
   const runEnv = armed ? deriveScannerEnv(env) : env;
   let live = null;
+  let liveDir = null;
   let liveTimer = null;
   let stopping = false;
   let wakeSleep = null;
@@ -1123,7 +1354,7 @@ export async function main(args, { env = process.env, log = console.log, signals
         print(`${MEME_ARMED_KEY}=1 refuses the offline --sample mode (disarm with ${MEME_ARMED_KEY}=0)`);
         return 2;
       }
-      const liveDir = stateDir ?? (busMode ? DEFAULT_BUS_DIR : DEFAULT_DIR);
+      liveDir = stateDir ?? (busMode ? DEFAULT_BUS_DIR : DEFAULT_DIR);
       try {
         live = await (deps.createRuntime ?? createMemeLiveRuntime)({
           env,
@@ -1143,8 +1374,12 @@ export async function main(args, { env = process.env, log = console.log, signals
         return 2;
       }
       live.start();
+      if (live.reduceOnlyStart) print(`ARMED REDUCE-ONLY START (${MEME_ARMED_KEY}=1): ${live.reduceOnly()}; exits only, no entry, exit 3 when flat`);
       await loadNativeShieldKernel({ env: runEnv }).catch(() => null);
     }
+    // A reduce-only start is a wind-down: once the ledger is flat the process ends (3), so trading resumes only through
+    // a fresh start and its full preflight.
+    const woundDown = () => Boolean(live?.reduceOnlyStart) && live.ledger.open().length === 0;
     if (busMode) {
       // Low-latency bus mode: decisions in memory per frame, journal in batches (see createMemeBusSession).
       await loadNativeShieldKernel({ env: runEnv });
@@ -1154,6 +1389,7 @@ export async function main(args, { env = process.env, log = console.log, signals
       if (live) {
         liveTimer = setInterval(() => {
           live.tick().catch((error) => print('Meme Jito live tick error. ' + error.message));
+          if (woundDown()) busAbort?.abort();
         }, 500);
         liveTimer.unref?.();
       }
@@ -1176,7 +1412,7 @@ export async function main(args, { env = process.env, log = console.log, signals
       } finally {
         stop();
       }
-      return 0;
+      return woundDown() ? 3 : 0;
     }
     let probe = true;
     let lastSequence = null;
@@ -1220,6 +1456,7 @@ export async function main(args, { env = process.env, log = console.log, signals
         }
       }
       if (result.sequence !== lastSequence || once || sample) print(cleanJson(result));
+      if (woundDown()) return 3;
       probe = false;
       lastSequence = result.sequence;
       if (once || sample || stopping) break;
@@ -1239,6 +1476,17 @@ export async function main(args, { env = process.env, log = console.log, signals
     return 0;
   } catch (error) {
     print('Meme Jito runner stopped. ' + error.message);
+    // Armed: the book has stopped (its own state or the feed's order is broken) and can no longer watch the live positions.
+    // Reductions are never blocked: the first flatten() latches reduce-only at once, then one forced tick per second
+    // reconciles the exits and re-sends an expired one, until flat, a stop signal, or FLATTEN_MAX_MS. Exit 1 either way.
+    const reason = scrubSecrets(String(error.message)).slice(0, 160);
+    const deadline = performance.now() + (deps.flattenMaxMs ?? FLATTEN_MAX_MS);
+    for (let attempt = 0; live?.flatten && attempt < (deps.flattenAttempts ?? Infinity); attempt++) {
+      const open = await live.flatten('runner_stopped').catch(() => null);
+      publishStoppedStatus(liveDir, live, reason);
+      if (open === 0 || stopping || performance.now() >= deadline) break;
+      await new Promise((resolveWait) => setTimeout(resolveWait, deps.flattenWaitMs ?? 1_000));
+    }
     return 1;
   } finally {
     if (liveTimer) clearInterval(liveTimer);
