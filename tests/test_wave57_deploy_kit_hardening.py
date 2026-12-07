@@ -323,21 +323,16 @@ def test_compose_fleet_supervisor_mount_isolation_and_rpc_env_mapping() -> None:
     ):
         assert required in fleet_stage, required
 
-    # Approved HyperEVM / PGA / HyperCore RPC env vars mapped, every *_ARMED "0" by default (master pinned), zero keys
+    # W69: the RPC / WS endpoints reach the container through env_file: (the filled host template, deploy/.env, then the secrets
+    # file), never a `${NAME:-}` forward under environment:, which blanked a value the secrets file set. environment: keeps only the
+    # non-empty defaults; every *_ARMED "0" by default (master pinned), zero keys
     env = fleet["environment"]
-    for rpc_var in (
-        "APEX_HYPEREVM_RPC_URL",
-        "APEX_HYPEREVM_RPC_URLS",
-        "APEX_HYPEREVM_WS_URL",
-        "APEX_HYPEREVM_INDEX_RPC_URL",
-        "PGA_CHAINS",
-        "PGA_RPC_URLS_999",
-        "PGA_WS_URLS_999",
-        "HYPERCORE_ARB_RPC_URLS",
-        "HYPERCORE_ARB_WS_URLS",
-        "HYPERCORE_ARB_PGA_ADVISORY_FILE",
-    ):
-        assert rpc_var in env, f"missing approved RPC env var {rpc_var}"
+    assert fleet["env_file"][0] == {"path": ".env", "required": False}
+    for rpc_var in ("APEX_HYPEREVM_RPC_URL", "APEX_HYPEREVM_RPC_URLS", "APEX_HYPEREVM_WS_URL", "APEX_HYPEREVM_INDEX_RPC_URL",
+                    "PGA_RPC_URLS_999", "PGA_WS_URLS_999", "HYPERCORE_ARB_RPC_URLS", "HYPERCORE_ARB_WS_URLS"):
+        assert rpc_var not in env, f"{rpc_var} must come from env_file:, not a blanking forward"
+    for default_var in ("PGA_CHAINS", "HYPERCORE_ARB_PGA_ADVISORY_FILE"):
+        assert default_var in env and ":-}" not in env[default_var], default_var
     armed = {k: v for k, v in env.items() if "ARMED" in k}
     master_keys = {"APEX_FLEET_LIVE_ARMED", "APEX_UNIVERSAL_FLEET_MASTER_ARMED"}
     assert len(armed) == 15 and all(armed[k] == "0" for k in master_keys)

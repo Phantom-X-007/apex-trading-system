@@ -277,8 +277,9 @@ def test_compose_fleet_supervisor_runs_the_fleet_image_with_only_state_paper_mou
     assert c["read_only"] is True and c["cap_drop"] == ["ALL"] and c["security_opt"] == ["no-new-privileges:true"]
     assert c["tmpfs"] == ["/tmp"] and c["user"] == "1000:1000" and c["init"] is True and c["working_dir"] == "/app"
     assert c["command"] == ["node", "deploy/fleet_supervisor.mjs", "--run"] and "ports" not in c and "network_mode" not in c
-    # bot secrets only from an optional, external, root-owned file; none of their names under environment:
-    assert c["env_file"] == [{"path": "${APEX_FLEET_ENV_FILE:-/etc/apex/mev-fleet.env}", "required": False}]
+    # bot secrets only from an optional, external, root-owned file (W69: after the filled zero-secret host template, deploy/.env, which
+    # replaced the hand-kept forward list); none of their names under environment:
+    assert c["env_file"] == [{"path": ".env", "required": False}, {"path": "${APEX_FLEET_ENV_FILE:-/etc/apex/mev-fleet.env}", "required": False}]
     assert not [k for k in c["environment"] if SECRET_NAME.search(k)]
     assert ":?" not in json.dumps(c)                                                # a profiled service must never block the default six
 
@@ -308,11 +309,10 @@ def test_compose_fleet_supervisor_wires_the_stage1_env_and_stays_disarmed_by_def
     per_chain = ("PGA_RPC_URLS", "PGA_WS_URLS", "PGA_NATIVE_USD_MICROS")              # read per chain id by loadConfig: k("<NAME>") = <NAME>_<id>
     for name in per_chain:
         assert f'k("{name}")' in pga, name
-        for cid in chains.split(","):                                               # all eight, or deploy/.env values for that chain never reach the bot
-            assert env[f"{name}_{cid}"] == "${%s_%s:-}" % (name, cid), (name, cid)
-    stray = {k for k in env if re.fullmatch(r"PGA_[A-Z_]+_\d+", k) and k.rsplit("_", 1)[1] not in chains.split(",")}
-    assert not stray, stray
-    assert env["PGA_ARB_EXPRESS_LANE_RESERVE_WEI"] == "${PGA_ARB_EXPRESS_LANE_RESERVE_WEI:-}"     # Arbitrum Timeboost: empty is UNVERIFIED
+    # W69: every per-chain value (and the Arbitrum Timeboost reserve, empty = UNVERIFIED) reaches the bot through env_file: deploy/.env,
+    # never a hand-kept `${NAME:-}` forward, which blanked a value set in the secrets file (tests/node/w69_env_forwarding_chain.test.mjs)
+    assert not {k for k in env if re.fullmatch(r"PGA_[A-Z_]+_\d+", k)}
+    assert "PGA_ARB_EXPRESS_LANE_RESERVE_WEI" not in env
     assert "env.PGA_ARB_EXPRESS_LANE_RESERVE_WEI" in pga and "!reserveRaw" in pga
     # host identity: never a shared default (tests/test_deploy_server.py), so it falls back to this server's own APEX_HOST_ID
     assert env["APEX_FLEET_HOST_ID"] == "${APEX_FLEET_HOST_ID:-${APEX_HOST_ID}}" and "APEX_HOST_ID:-" not in COMPOSE.read_text(encoding="utf-8")

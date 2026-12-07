@@ -124,7 +124,7 @@ def test_compose_has_5_vps_profiles_hardening_and_zero_armed_defaults() -> None:
     master_keys = {"APEX_FLEET_LIVE_ARMED", "APEX_UNIVERSAL_FLEET_MASTER_ARMED"}
     assert len(armed_keys) == 15 and all(fleet_env[k] == "0" for k in master_keys)
     assert all(fleet_env[k] == "${%s:-0}" % k for k in armed_keys - master_keys)
-    assert "APEX_FLEET_PROFILE" in fleet_env
+    assert "APEX_FLEET_PROFILE" not in fleet_env                     # W69: from env_file: deploy/.env (the filled host template)
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")

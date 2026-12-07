@@ -2,6 +2,7 @@
 # Provision the apex-mev account and state ACLs first (deploy/systemd/README.md).
 # Install:  sudo install -m 644 deploy/systemd/apex-mev-fleet.service /etc/systemd/system/
 #           sudo install -d -m 700 -o root -g root /etc/apex
+#           sudo install -m 600 -o root -g root deploy/env_templates/stage1_7_<host>.env.example /etc/apex/fleet.env && sudoedit /etc/apex/fleet.env
 #           sudo install -m 600 -o root -g root /dev/null /etc/apex/mev-fleet.env && sudoedit /etc/apex/mev-fleet.env   # only if this host's bots need a secret
 #           sudo systemctl daemon-reload && sudo systemctl enable --now apex-mev-fleet
 # Adjust paths / host selection with `sudo systemctl edit apex-mev-fleet` (a drop-in), never by editing this file.
@@ -45,10 +46,20 @@ Environment=APEX_FLEET_LIVE_ARMED=0
 Environment=APEX_UNIVERSAL_FLEET_MASTER_ARMED=0
 Environment=NODE_ENV=production
 Environment=APEX_FLEET_HOST_ID=%H
-# Optional, root-owned, mode 600, outside the checkout (a leading '-' makes a missing file harmless). fleet.env: RPC endpoints and other
-# bot settings. mev-fleet.env: this host's bot secrets (e.g. the mev_bot operator hot key instead of a mev_bot/.env in the checkout),
-# the same file the compose `fleet` profile reads. The supervisor passes its environment (every *_ARMED forced to "0") to all the bots it
-# starts, so keep only this host's own bots' secrets there. Never point EnvironmentFile= into the repository.
+# Optional, root-owned, mode 600, outside the checkout (a leading '-' makes a missing file harmless). Never point EnvironmentFile= into
+# the repository. W69 env forwarding: these two files ARE the bots' configuration, read in this order (the later file wins):
+#   fleet.env      this host's FILLED deploy/env_templates/stage1_7_<host>.env.example (zero secrets): every target file, route,
+#                  per-chain price, signer setting, push-bus and sidecar setting the template documents, the fleet profile included.
+#                  On a compose host the same filled template is deploy/.env instead (deploy/compose.yml fleet-supervisor env_file).
+#   mev-fleet.env  this host's bot secrets (the mev_bot operator hot key instead of a mev_bot/.env in the checkout, each bot's own
+#                  *_PRIVATE_KEY_FILE / keypair path, provider API keys, credentialed RPC URLs), the same file the compose `fleet`
+#                  profile reads; it fills the lines the template leaves blank.
+# systemd lets an EnvironmentFile= value override an Environment= line, in this unit AND in any drop-in: so the template never sets
+# APEX_FLEET_HOST_ID or the variables below to another value (tests/node/w69_env_forwarding_chain.test.mjs checks it), and a drop-in
+# that must win over the template passes a command-line flag instead (apex-mev-fleet.service.d/solana-push.conf.example).
+# The supervisor is the only filter after that: every *_ARMED forced to "0" unless the master switch, allowLive and the bot's own flags
+# agree, and each bot gets only the secret names its own policy admits (fleet_supervisor.mjs CHILD_SECRET_POLICIES). Still keep only
+# this host's own bots' secrets in mev-fleet.env.
 EnvironmentFile=-/etc/apex/fleet.env
 EnvironmentFile=-/etc/apex/mev-fleet.env
 

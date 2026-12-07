@@ -307,7 +307,7 @@ def test_build_child_env_hands_each_bot_only_its_own_secrets(tmp_path: Path) -> 
     for bot_id in bots:                                                                   # W62 B2: no bot holds a shared EVM key
         assert not set(bots[bot_id]["secrets"]) & EVM_SHARED_WITHHELD, bot_id
     every = set().union(*EXPECTED_SECRETS.values()) | NEVER | EVM_SHARED_WITHHELD
-    legacy_want = every - TELEGRAM_BY_NAME - TELEGRAM_BY_VALUE
+    legacy_want = every - TELEGRAM_BY_NAME - TELEGRAM_BY_VALUE - {"APEX_HEARTBEAT_URL"}   # W69: the alert / dead-man URLs stay with the supervisor
     assert set(out["legacy"]["null_spec"]) == legacy_want and set(out["legacy"]["unknown_id"]) == legacy_want
     assert out["legacy_admits_telegram_value"] is False
     assert set(out["legacy"]["production_id_plain_object"]) == EXPECTED_SECRETS["pga_gas_optimizer"]
@@ -990,16 +990,18 @@ def test_compose_documents_the_v3_profiles_with_the_master_switch_pinned() -> No
     doc = yaml.safe_load(text)
     c = doc["services"]["fleet-supervisor"]
     env = c["environment"]
-    assert env["APEX_FLEET_LIVE_ARMED"] == "0" and env["APEX_FLEET_PROFILE"] == "${APEX_FLEET_PROFILE:-}"
+    assert env["APEX_FLEET_LIVE_ARMED"] == "0" and "APEX_FLEET_PROFILE" not in env      # W69: the profile comes from env_file: deploy/.env
     assert env["APEX_UNIVERSAL_FLEET_MASTER_ARMED"] == "0"
     armed = {k for k in env if "ARMED" in k}
     assert len(armed) == 15 and "APEX_FELIX_LIVE_ARMED" not in armed
     assert all(env[k] == "${%s:-0}" % k for k in armed - {"APEX_FLEET_LIVE_ARMED", "APEX_UNIVERSAL_FLEET_MASTER_ARMED"})
     assert not [k for k in env if re.search(r"KEY|SECRET|TOKEN|PASSWORD|MNEMONIC|SEED", k, re.I)]
-    assert env["APEX_ATOM_AUCTION_WS_URL"] == "${APEX_ATOM_AUCTION_WS_URL:-}" and env["APEX_ATOM_BID_URL"] == "${APEX_ATOM_BID_URL:-}"
-    # oracle_rebase reads its WS reference protocol and Pyth Hermes feeds from deploy/.env; without these an armed bot is refused under Compose
+    assert "APEX_ATOM_AUCTION_WS_URL" not in env and "APEX_ATOM_BID_URL" not in env  # W69: endpoints come from env_file:, never a blanking forward
+    # oracle_rebase reads its WS reference protocol and Pyth Hermes feeds from deploy/.env; W69: they arrive through env_file: (deploy/.env,
+    # then the secrets file), so a plain `${NAME:-}` forward here would only blank a secrets-file value
+    assert c["env_file"][0] == {"path": ".env", "required": False}
     for k in ("ORACLE_REBASE_RPC_URLS", "ORACLE_LAG_WS_URL", "ORACLE_LAG_HL_INFO_URL", "ORACLE_LAG_WS_PROTOCOL", "ORACLE_LAG_WS_PRICE_SYMBOLS", "ORACLE_LAG_WS_PRICE_IDS_JSON"):
-        assert env[k] == "${%s:-}" % k, k
+        assert k not in env, k
     # The fleet image has no bot .env, and compose environment: overrides env_file: even when empty, so a cap missing from deploy/.env
     # would run at the bot's (looser) code default: each mev_bot cap defaults to the tight Day-1 template value instead. The cold
     # addresses have no static default (keeper_engine addr() reads "" as unset). The strict parsers that refuse ""
@@ -1010,8 +1012,8 @@ def test_compose_documents_the_v3_profiles_with_the_master_switch_pinned() -> No
              "SUI_MEV_MIN_OPERATOR_MIST": "1000000000"}
     for k, default in tight.items():
         assert env[k] == "${%s:-%s}" % (k, default), k
-    for k in ("APEX_TREASURY_ADDRESS", "APEX_EXECUTOR_ADDRESS"):
-        assert env[k] == "${%s:-}" % k, k
+    for k in ("APEX_TREASURY_ADDRESS", "APEX_EXECUTOR_ADDRESS"):                       # W69: from env_file:; unset is still ""
+        assert k not in env, k
 
     def resolve(value: str, vars_: dict[str, str]) -> str:
         # Compose ${VAR:-default}: the default when VAR is unset or empty (nested ${...} in the default resolved first)
@@ -1042,8 +1044,8 @@ def test_compose_documents_the_v3_profiles_with_the_master_switch_pinned() -> No
         assert int(got["APEX_MAX_CONSECUTIVE_REVERTS"]) <= 3, (name, got)
         assert float(got["APEX_MAX_DAILY_PRIORITY_SPEND_USD"]) <= 250, (name, got)
     lines = text.splitlines()
-    i = next(n for n, line in enumerate(lines) if line.strip().startswith("APEX_FLEET_PROFILE:"))
-    block = "\n".join(lines[i - 4:i + 1])
+    i = next(n for n, line in enumerate(lines) if line.strip().startswith("# APEX_FLEET_PROFILE / APEX_FLEET_ONLY come from deploy/.env"))
+    block = "\n".join(lines[i:i + 5])
     for needle in ("tokyo-v3", "tokyo-atom", "mev_bot_v3", "mev_bot_felix_v3", "mev_bot_atom", "tokyo-mev", "eu-solana-meme"):
         assert needle in block, needle
     assert "APEX_FELIX_LIVE_ARMED" in text and "CHILD_SECRET_POLICIES" in text and "IDLE_DISARMED" in c["healthcheck"]["test"][-1]
