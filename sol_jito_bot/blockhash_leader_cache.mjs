@@ -479,19 +479,30 @@ export function createBlockhashLeaderCache({
       if (!state.fees) return { ok: false, reason: "FEES_UNAVAILABLE" };
       return { ok: true, reason: "OK", ...state.fees };
     },
-    /** Chain head in `runScanOnce`'s `rpcHead` shape, from cache (null when the blockhash or fee quorum is unavailable / refused). */
-    getChainHead({ nowMs = nowFn() } = {}) {
+    /**
+     * Why the priced head is (not) served: the blockhash refusal, the fee refusal, or FEE_QUORUM_NOT_READY while no fee
+     * read has succeeded yet (W69 #818 round 3: a confirmed blockhash alone is never a priced head).
+     */
+    chainHeadStatus({ nowMs = nowFn() } = {}) {
       const bh = this.getBlockhash({ nowMs });
-      if (!bh.ok || state.feeRefusalReason !== null) return null;
-      const fees = state.fees;
+      if (!bh.ok) return { ok: false, reason: bh.reason };
+      if (state.feeRefusalReason !== null) return { ok: false, reason: state.feeRefusalReason };
+      if (!state.fees) return { ok: false, reason: "FEE_QUORUM_NOT_READY" };
+      return { ok: true, reason: "OK", bh, fees: state.fees };
+    },
+    /** Chain head in `runScanOnce`'s `rpcHead` shape, from cache (null unless chainHeadStatus is ok). */
+    getChainHead({ nowMs = nowFn() } = {}) {
+      const st = this.chainHeadStatus({ nowMs });
+      if (!st.ok) return null;
+      const { bh, fees } = st;
       return {
         slot: bh.contextSlot ?? state.lastKnownSlot ?? 0n,
         blockhash: bh.blockhash,
         blockHeight: bh.currentBlockHeight,
         lastValidBlockHeight: bh.lastValidBlockHeight,
-        recentFeeSamples: fees ? fees.samples : 0,
-        p50MicroLamportsPerCu: fees ? fees.p50 : 0n,
-        p75MicroLamportsPerCu: fees ? fees.p75 : 0n,
+        recentFeeSamples: fees.samples,
+        p50MicroLamportsPerCu: fees.p50,
+        p75MicroLamportsPerCu: fees.p75,
         cached: true,
         blockhashAgeMs: bh.ageMs,
       };
