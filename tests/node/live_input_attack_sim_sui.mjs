@@ -46,7 +46,7 @@ export function graphqlObject(row) {
   const o = row.owner ?? {};
   const owner = o.kind === 'Shared' ? { __typename: 'Shared', initialSharedVersion: o.initialSharedVersion }
     : o.kind === 'AddressOwner' ? { __typename: 'AddressOwner', address: { address: o.address } }
-      : o.kind === 'ObjectOwner' ? { __typename: 'ObjectOwner', address: { address: o.parent } }
+      : o.kind === 'ObjectOwner' ? { __typename: 'ObjectOwner', address: { address: o.parentOwner } }
         : o.kind ? { __typename: o.kind } : null;
   return {
     address: row.objectId, version: row.version, digest: row.digest, owner,

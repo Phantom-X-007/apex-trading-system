@@ -35,7 +35,7 @@ const hotPool = ({ checkpoint }) => suiRow(POOL, { isv: 13, version: String(1000
 const mkWorld = () => createSuiWorld({ headSeq: HEAD, headTimestampMs: BigInt(NOW_MS - 250), objects: new Map([
   [POOL, hotPool],
   [OWNED, suiRow(OWNED, { version: '77', type: `${addr('d2')}::cap::Cap`, json: { n: '1' }, owner: { kind: 'AddressOwner', address: OTHER } })],
-  [FIELD, suiRow(FIELD, { version: '9', type: `0x2::dynamic_field::Field<u64, u64>`, json: { id: FIELD, name: '1', value: '2' }, owner: { kind: 'ObjectOwner', parent: addr('e7') } })],
+  [FIELD, suiRow(FIELD, { version: '9', type: `0x2::dynamic_field::Field<u64, u64>`, json: { id: FIELD, name: '1', value: '2' }, owner: { kind: 'ObjectOwner', parentOwner: addr('e7') } })],
 ]) });
 const mk = (nodes, urls = [A, B], extra = {}) => createSuiStreamingTransport({
   urls, fetch: suiFetch(new Map(nodes.map((n, i) => [urls[i], n]))), allowLoopbackHttp: false, now: () => NOW_MS, ...extra,
@@ -93,7 +93,7 @@ test('B1 S3/S3b/S7: object rows must agree on the owner address and the parent o
   // honest control: both providers agree, the owner (address / parent) is returned exactly
   const ok = await tickThenObjects(mk([suiPersona.honest(w), suiPersona.honest(w)]), [OWNED, FIELD]);
   assert.deepEqual({ ...ok.rows[0].owner }, { kind: 'AddressOwner', address: OTHER });
-  assert.deepEqual({ ...ok.rows[1].owner }, { kind: 'ObjectOwner', parent: addr('e7') });
+  assert.deepEqual({ ...ok.rows[1].owner }, { kind: 'ObjectOwner', parentOwner: addr('e7') });
 });
 
 test('B3 S6: an endpoint down at start-up is re-probed off the hot path and rejoins; a still-down one backs off', async () => {

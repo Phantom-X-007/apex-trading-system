@@ -1163,7 +1163,10 @@ export function createSuiKeeper({
   const gasPriceCache = rpc?.gasPriceCache instanceof ReferenceGasPriceCache
     ? rpc.gasPriceCache
     : new ReferenceGasPriceCache({
-      fetcher: () => rpc.sui_getReferenceGasPrice(),
+      // W69 R3: price + epoch from one reply when the client can prove it; a bare scalar is cached with no epoch.
+      fetcher: () => (typeof rpc.getReferenceGasPriceWithEpoch === 'function'
+        ? rpc.getReferenceGasPriceWithEpoch()
+        : rpc.sui_getReferenceGasPrice()),
       ttlMs: config.gasPriceTtlMs ?? 300_000,
       refreshLeadMs: Math.min(config.gasPriceRefreshLeadMs ?? 30_000, config.gasPriceTtlMs ?? 300_000),
       now,
@@ -1478,6 +1481,7 @@ export function createSuiKeeper({
         }),
       );
     }
+    // W69 R3: the cache labels the price only with the epoch its own reply proves (never a separately read checkpoint).
     if (gasPriceCache.peek() === null) {
       tasks.push(gasPriceCache.get());
     }
@@ -1652,7 +1656,18 @@ export function createSuiKeeper({
       if (blocked) return finalizeMetrics(blocked);
     }
 
-    const entries = await candidates({ rpc, checkpoint: head.seq, checkpointMs: head.timestamp });
+    // W69: sized registry routes charge the gas budget before their floor; with no reference gas price read for this
+    // epoch they are refused this tick (NO_GAS_PRICE), never sized on an assumed price.
+    let sizingGasPrice = gasPriceCache.peek({ epoch: head.epoch });
+    if (sizingGasPrice === null && producer) { // head carried no price or epoch rolled over: read it now
+      rttMetrics.gasPriceRtts += 1;
+      rttMetrics.sequentialRounds += 1;
+      sizingGasPrice = await gasPriceCache.get({ epoch: head.epoch }).catch(() => null);
+    }
+    const entries = await candidates({
+      rpc, checkpoint: head.seq, checkpointMs: head.timestamp,
+      gas: { referenceGasPrice: sizingGasPrice, gasBudgetMist: config.maxGasBudgetMist },
+    });
     if (!Array.isArray(entries) || entries.length > MAX_CANDIDATES) {
       return finalizeMetrics('INVALID_CANDIDATE_FEED');
     }
@@ -1680,7 +1695,7 @@ export function createSuiKeeper({
     } else {
       const peeked = gasPriceCache.peek({ epoch: head.epoch });
       if (peeked !== null) {
-        rttMetrics.cacheHits.gasPrice = true;
+        if (rttMetrics.gasPriceRtts === 0) rttMetrics.cacheHits.gasPrice = true;
         gasPrice = await gasPriceCache.get({ epoch: head.epoch });
       } else {
         rttMetrics.gasPriceRtts += 1;
