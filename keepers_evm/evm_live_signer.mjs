@@ -2255,6 +2255,15 @@ export const OP_GAS_PRICE_ORACLE = "0x420000000000000000000000000000000000000f";
 const SEL_L1_FEE_UPPER_BOUND = functionSelector("getL1FeeUpperBound(uint256)");
 const SEL_OPERATOR_FEE = functionSelector("getOperatorFee(uint256)");
 const WORD_RE = /^0x[0-9a-fA-F]{64}$/;
+/**
+ * W69 round 2 (quorum >= 2 only): how far apart two providers' eth_estimateGas for the same call at the same block may
+ * be (bps of the lower). Not exact on purpose: geth (since v1.13) stops its estimate's binary search once within 1.5% of
+ * the lowest passing gas (estimateGasErrorRatio), other clients search to the unit, so two honest providers on
+ * different clients can differ by up to 1.5%. 2% admits that; anything wider refuses (ESTIMATE_PROVIDER_DISAGREEMENT).
+ * The signer signs the HIGHER estimate x gasBufferBps, so the most one provider can move the gas limit is 2%, inside the
+ * per-transaction cost cap and the plan's own estimate ceiling, which still bind.
+ */
+const QUORUM_ESTIMATE_TOLERANCE_BPS = 200n;
 
 /**
  * What a mined transaction cost: gasUsed x effectiveGasPrice (the signed maxFeePerGas when the receipt has no price)
@@ -3583,8 +3592,11 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
    * caught-up one), and any other error answer (a rate limit included) is final -> L1_FEE_UNAVAILABLE, nothing signed.
    * An older block's L1 price can never stand in for the head's.
    * Never throws: { l1Wei, operatorWei, sizeBound } or { problem } (missing, malformed or zero -> the caller refuses).
+   * W69 round 2 (quorum, `idxs`): both views are asked of EVERY endpoint that confirmed the simulation, in one parallel
+   * round; only a well-formed pair counts, every pair must be the same (exact: two views of one block's state), and
+   * `quorum` distinct providers must have answered (L1_FEE_PROVIDER_DISAGREEMENT / L1_FEE_QUORUM_UNMET).
    */
-  async function readOpStackFee(ch, { to, value, data, gasCap, blockTag, start = null }) {
+  async function readOpStackFee(ch, { to, value, data, gasCap, blockTag, start = null, idxs = null }) {
     try {
       const c = ch.cfg;
       const sizeBound = BigInt(unsignedEip1559Length({
@@ -3592,8 +3604,22 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         gasLimit: c.maxGasLimit, to, value, data,
       }));
       if (blockTag === undefined || blockTag === null || blockTag === "latest") return { problem: "L1_FEE_UNPINNED: no simulation block to read the fee at" };
-      const view = (sel, arg) => ch.rpc.call("eth_call", [{ to: OP_GAS_PRICE_ORACLE, data: `${sel}${arg.toString(16).padStart(64, "0")}` }, blockTag], { pinned: true, start });
-      const [l1Hex, opHex] = await Promise.all([view(SEL_L1_FEE_UPPER_BOUND, opFeeSizeArg(sizeBound)), view(SEL_OPERATOR_FEE, gasCap)]);
+      const call = (sel, arg) => ["eth_call", [{ to: OP_GAS_PRICE_ORACLE, data: `${sel}${arg.toString(16).padStart(64, "0")}` }, blockTag]];
+      const reads = [call(SEL_L1_FEE_UPPER_BOUND, opFeeSizeArg(sizeBound)), call(SEL_OPERATOR_FEE, gasCap)];
+      let l1Hex;
+      let opHex;
+      if (Array.isArray(idxs)) {
+        const well = (h) => typeof h === "string" && WORD_RE.test(h);
+        const got = (await Promise.all(idxs.map((idx) => Promise.all(reads.map(([m, p]) => ch.rpc.callAt(idx, m, p))).then((v) => ({ idx, v }), () => null))))
+          .filter((x) => x && well(x.v[0]) && well(x.v[1]));
+        const odd = got.find((x) => BigInt(x.v[0]) !== BigInt(got[0].v[0]) || BigInt(x.v[1]) !== BigInt(got[0].v[1]));
+        if (odd) return { problem: `L1_FEE_PROVIDER_DISAGREEMENT: signer providers quote L1 fee ${BigInt(got[0].v[0])} and ${BigInt(odd.v[0])} (operator fee ${BigInt(got[0].v[1])} and ${BigInt(odd.v[1])})` };
+        const n = new Set(got.map((x) => ch.providers?.[x.idx]).filter(Boolean)).size;
+        if (n < ch.quorum) return { problem: `L1_FEE_QUORUM_UNMET: ${n} distinct signer provider(s) quoted the L1 fee, ${ch.quorum} required` };
+        [l1Hex, opHex] = got[0].v;
+      } else {
+        [l1Hex, opHex] = await Promise.all(reads.map(([m, p]) => ch.rpc.call(m, p, { pinned: true, start })));
+      }
       if (typeof l1Hex !== "string" || typeof opHex !== "string" || !WORD_RE.test(l1Hex) || !WORD_RE.test(opHex)) return { problem: "L1_FEE_MALFORMED" };
       if (BigInt(l1Hex) === 0n) return { problem: "L1_FEE_ZERO: the oracle priced a rollup transaction at 0" };
       return { l1Wei: BigInt(l1Hex), operatorWei: BigInt(opHex), sizeBound };
@@ -3905,8 +3931,11 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         simCalls.forEach((r, k) => {
           const idx = quorumIdxs[k];
           const provider = ch.providers?.[idx] ?? null;
-          if (r.status === "fulfilled") evmSims.push({ idx, provider, ok: true, raw: r.value, norm: lc(String(r.value)) });
-          else if (!noAnswer(r.reason)) evmSims.push({ idx, provider, ok: false, err: r.reason });
+          // W69 round 2: only well-formed return data attests (hex bytes; "0x" is a void call's success). A null, absent
+          // or non-hex result is no answer, never agreement
+          if (r.status === "fulfilled") {
+            if (typeof r.value === "string" && HEX_RE.test(r.value)) evmSims.push({ idx, provider, ok: true, raw: r.value, norm: lc(r.value) });
+          } else if (!noAnswer(r.reason)) evmSims.push({ idx, provider, ok: false, err: r.reason });
         });
         const okSims = evmSims.filter((s) => s.ok);
         if (okSims.length > 0 && (okSims.length !== evmSims.length || okSims.some((s) => s.norm !== okSims[0].norm))) {
@@ -3952,7 +3981,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       // the rollup fee read is in flight while eth_estimateGas runs: no sequential round trip, and none at all off OP
       // W68 round 7 (P1-2): pinned to the simulation block like every other gate. Arbitrum (IN_GAS) has no separate fee
       // read: the parent-chain data fee is inside this eth_estimateGas, which is pinned to the head block number.
-      const feeRead = feeModel === "OP" ? readOpStackFee(ch, { to: plan.to, value, data, gasCap: planCap < c.maxGasLimit ? planCap : c.maxGasLimit, blockTag: simTag, start: headIdx }) : null;
+      const feeRead = feeModel === "OP" ? readOpStackFee(ch, { to: plan.to, value, data, gasCap: planCap < c.maxGasLimit ? planCap : c.maxGasLimit, blockTag: simTag, start: headIdx, ...(simIdxs ? { idxs: simIdxs } : {}) }) : null;
       // W68 round 8 (R7-4): eth_estimateGas names its block by number (the form every client takes), and a number does
       // not tell two forks apart. It is asked of the head endpoint first; an answer from any other endpoint (a pinned
       // failover) is used only if that endpoint's block at this number carries the accepted head hash, else the plan
@@ -3979,12 +4008,19 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         if (okEsts.length > 0 && okEsts.length !== evmEsts.length) {
           return skip("SIMULATION_FAILED", "SIMULATION_PROVIDER_DISAGREEMENT: signer providers disagreed on eth_estimateGas");
         }
+        // W69 round 2: the estimates must agree within QUORUM_ESTIMATE_TOLERANCE_BPS of the lowest (see there); the
+        // signer then takes the highest, so a gas limit is never below what any agreeing provider asked for
+        const lowEst = okEsts.reduce((m, e) => (m === null || e.est < m ? e.est : m), null);
+        const highEst = okEsts.reduce((m, e) => (e.est > m ? e.est : m), 0n);
+        if (lowEst !== null && (highEst - lowEst) * 10_000n > lowEst * QUORUM_ESTIMATE_TOLERANCE_BPS) {
+          return skip("SIMULATION_FAILED", `ESTIMATE_PROVIDER_DISAGREEMENT: signer providers estimated ${lowEst} and ${highEst} gas, more than ${QUORUM_ESTIMATE_TOLERANCE_BPS} bps apart`);
+        }
         if (!okEsts.length && evmEsts.length) throw evmEsts[0].err;
         const estProviders = new Set(okEsts.map((e) => e.provider).filter(Boolean));
         if (estProviders.size < ch.quorum) {
           return skip("SIMULATION_FAILED", `SIMULATION_QUORUM_UNMET: ${estProviders.size} distinct signer provider(s) confirmed eth_estimateGas, ${ch.quorum} required`);
         }
-        est = okEsts.reduce((m, e) => (e.est > m ? e.est : m), 0n);
+        est = highEst;
       } else {
         let estHex;
         if (typeof ch.rpc.callWithIndex === "function" && typeof ch.rpc.callAt === "function" && Number.isSafeInteger(headIdx)) {
@@ -4089,13 +4125,32 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       // disagreement with the pinned count still refuses (NONCE_RPC_DISAGREE / UNKNOWN_PENDING_TX).
       let latestHex;
       let pendingHex;
-      try {
-        [latestHex, pendingHex] = await Promise.all([
-          ch.rpc.call("eth_getTransactionCount", [from, simTag], { pinned: true, start: headIdx }),
-          ch.rpc.call("eth_getTransactionCount", [from, "pending"], { start: headIdx }),
-        ]);
-      } catch (err) {
-        return skip("NONCE_UNAVAILABLE", `${err?.code || "ERROR"}${err?.rpcCode !== undefined ? ` ${err.rpcCode}` : ""} (nothing was signed)`);
+      if (simIdxs) {
+        // W69 round 2 (quorum): both counts from EVERY endpoint that confirmed the simulation, in one parallel round.
+        // Only a well-formed pair counts; the committed count (pinned to the simulation block) must be the same on all
+        // of them (exact: one integer of one block's state), and `quorum` distinct providers must have answered
+        const pairs = await Promise.all(simIdxs.map((idx) => Promise.all([
+          ch.rpc.callAt(idx, "eth_getTransactionCount", [from, simTag]),
+          ch.rpc.callAt(idx, "eth_getTransactionCount", [from, "pending"]),
+        ]).then(([l, p]) => ({ idx, latest: parseQuantity(l, "nonce"), pending: parseQuantity(p, "pending nonce") }), () => null)));
+        const okPairs = pairs.filter(Boolean);
+        const odd = okPairs.find((x) => x.latest !== okPairs[0].latest);
+        if (odd) return skip("NONCE_UNAVAILABLE", `NONCE_PROVIDER_DISAGREEMENT: signer providers report nonce ${okPairs[0].latest} and ${odd.latest} at block ${headNum} (nothing was signed)`);
+        const nonceProviders = new Set(okPairs.map((x) => ch.providers?.[x.idx]).filter(Boolean));
+        if (nonceProviders.size < ch.quorum) return skip("NONCE_UNAVAILABLE", `NONCE_QUORUM_UNMET: ${nonceProviders.size} distinct signer provider(s) gave a nonce, ${ch.quorum} required (nothing was signed)`);
+        // any provider's pending count above (below) the committed one refuses as on one endpoint, below
+        const ahead = okPairs.find((x) => x.pending !== x.latest);
+        latestHex = toQuantity(okPairs[0].latest);
+        pendingHex = toQuantity(ahead ? ahead.pending : okPairs[0].pending);
+      } else {
+        try {
+          [latestHex, pendingHex] = await Promise.all([
+            ch.rpc.call("eth_getTransactionCount", [from, simTag], { pinned: true, start: headIdx }),
+            ch.rpc.call("eth_getTransactionCount", [from, "pending"], { start: headIdx }),
+          ]);
+        } catch (err) {
+          return skip("NONCE_UNAVAILABLE", `${err?.code || "ERROR"}${err?.rpcCode !== undefined ? ` ${err.rpcCode}` : ""} (nothing was signed)`);
+        }
       }
       const nonce = parseQuantity(latestHex, "nonce");
       const pending = parseQuantity(pendingHex, "pending nonce");

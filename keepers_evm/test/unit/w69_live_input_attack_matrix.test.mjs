@@ -824,6 +824,37 @@ describe("keepers_evm W69 trust fix: >= 2 distinct providers confirm state, base
     }
   });
 
+  // ---- W69 round 2 (OpenAI review of #827 at 4a412ebd): the signer's quorum reads; each repro broadcast on that head --
+  it("round 2 #827-1: two signer providers' eth_estimateGas 20% apart refuse (ESTIMATE_PROVIDER_DISAGREEMENT); 1.2% apart sign the higher", async () => {
+    const world = keeperWorld({ lp: 150n * WAD });
+    const scan = () => [evmPersona.honest(world), evmPersona.honest(world)];
+    const far = await armedCycle({ world, scan: scan(), live: [evmPersona.honest(world), pegEstimate(world, 300_000n)] }); // 250,000 vs 300,000
+    assert.equal(far.bundles.length, 0, jsonBig(far.c?.liveExecution));
+    assert.ok(hasRefusal(far, "ESTIMATE_PROVIDER_DISAGREEMENT"), jsonBig(refusalsOf(far)));
+    // inside the 2% tolerance (geth's estimate search stops within 1.5%): signed, at the HIGHER estimate x 1.2
+    const near = await armedCycle({ world, scan: scan(), live: [evmPersona.honest(world), pegEstimate(world, 253_000n)] });
+    assert.equal(near.bundles.length, 1, jsonBig(refusalsOf(near)));
+    assert.equal(S.parseSignedEip1559(near.bundles[0].params[0].txs[0]).tx.gasLimit, 303_600n);
+  });
+
+  it("round 2 #827-2: a null final simulation on both signer providers is no answer (SIMULATION_QUORUM_UNMET), never agreement", async () => {
+    const world = keeperWorld({ edge: true });
+    // the pre-send probe (minProfit = 2^256 - 1) still reverts InsufficientProfit; the final executeFlashSteps call answers null
+    const MAX_WORD = "f".repeat(64);
+    const nullSim = () => honestWith(world, { request: (m, p) => (m === "eth_call" && String(p?.[0]?.to).toLowerCase() === EXECUTOR && String(p[0].data).startsWith(E.V3_SELECTORS.executeFlashSteps) && String(p[0].data).slice(10 + 64 * 6, 10 + 64 * 7) !== MAX_WORD ? { result: null } : undefined) }, "null-sim");
+    const res = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], live: [nullSim(), nullSim()], multihop: true });
+    assert.equal(res.bundles.length, 0, jsonBig(res.c?.liveExecution));
+    assert.ok(hasRefusal(res, "SIMULATION_QUORUM_UNMET"), jsonBig(refusalsOf(res)));
+  });
+
+  it("round 2 #827-3: a nonce one signer provider alone reports refuses (NONCE_PROVIDER_DISAGREEMENT), never signed", async () => {
+    const world = keeperWorld({ lp: 150n * WAD });
+    const nonceOne = honestWith(world, { request: (m) => (m === "eth_getTransactionCount" ? { result: "0x1" } : undefined) }, "nonce-1");
+    const res = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], live: [nonceOne, evmPersona.honest(world)] });
+    assert.equal(res.bundles.length, 0, jsonBig(res.c?.liveExecution));
+    assert.ok(hasRefusal(res, "NONCE_PROVIDER_DISAGREEMENT"), jsonBig(refusalsOf(res)));
+  });
+
   it("latency: the armed cycle adds no sequential round trip (every quorum read runs in parallel)", { skip: process.env.APEX_TRUST_LATENCY !== "1" && "set APEX_TRUST_LATENCY=1 to measure" }, async () => {
     for (const multihop of [false, true]) {
       const world = multihop ? keeperWorld({ edge: true }) : keeperWorld({ lp: 150n * WAD });
