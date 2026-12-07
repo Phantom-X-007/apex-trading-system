@@ -18,7 +18,7 @@ import { describe, it } from "node:test";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
 import * as SG from "../../../keepers_evm/evm_live_signer.mjs";
 import { GWEI, RPC_URL, RPC_URL_B, armedEnv, createMockEvm as createMockEvmAt, headHashOf, tempDir, word, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
-import { evcSubAccount, hiddenEdgesLiveSpec, quorumEthCall } from "../../hidden_edges_live_plans.mjs";
+import { eulerProfitTokenProblems, evcSubAccount, hiddenEdgesLiveSpec, quorumEthCall } from "../../hidden_edges_live_plans.mjs";
 import { buildConfig, openHiddenEdgesLive } from "../../hidden_edges_runner.mjs";
 import { ABI as MORPHO_ABI, BORROW_EVENT_SIG, discoverMarketBorrowersBounded } from "../../morpho_preliq_watcher.mjs";
 import { FN_AGGREGATE3, MULTICALL3_ADDRESS, abiDecode, abiEncode, createCircuitBreaker, defineFn, eventTopic, makeFailoverRpc, openScanQuorum, toQuantity } from "../../rpc_and_safety.mjs";
@@ -430,5 +430,63 @@ describe("W69 signer plane: the scan block is canonical on >= 2 providers, the b
     await assert.rejects(quorumEthCall([probe("a", CHECK_LIQ), probe("b", null)], { to: VAULT, data: "0x" }, H), (e) => e.code === "SCAN_STATE_MISMATCH", "a non-hex answer is a contradiction");
     assert.equal(await quorumEthCall([probe("a", CHECK_LIQ), probe("b", upper(CHECK_LIQ))], { to: VAULT, data: "0x" }, H), CHECK_LIQ.toLowerCase());
     await assert.rejects(quorumEthCall([probe("a", CHECK_LIQ), probe("b", CHECK_LIQ)], { to: VAULT, data: "0x" }, undefined), (e) => e.code === "SCAN_BLOCK_HASH_UNBOUND");
+  });
+});
+
+// =====================================================================================================================
+// W69 review round 2 (#824, OpenAI cross-vendor review): each finding's repro, failing on the round-1 head (759e02fa)
+// =====================================================================================================================
+describe("W69 r2 #824: the signer-plane proof is judged at submit time, and any answered disagreement refuses", () => {
+  it("P1-1: a block proven early, then the signer head moves 4 blocks before execute: SCAN_SIGNER_HEAD_DRIFT, nothing signed", async () => {
+    await withSession({}, async (live, mock) => {
+      live.proveEarly({ chainId: 1, number: N, hash: headHashOf(N) });
+      await new Promise((r) => setImmediate(r)); // (the early proof has started)
+      mock.state.headNumber = N + 4n;
+      assert.deepEqual(codesOf(await morphoCycle(live)), ["SCAN_SIGNER_HEAD_DRIFT"]);
+      assert.equal(mock.state.relayLog.length, 0);
+      // inside the limit (head N + 3) the same early proof is used and the plan is signed
+      live.proveEarly({ chainId: 1, number: N, hash: headHashOf(N) });
+      mock.state.headNumber = N + 3n;
+      const res = await morphoCycle(live, morphoPlan({ opportunityId: "m-in-limit" }));
+      assert.equal(res.broadcast, 1, JSON.stringify(res.planSkips ?? res.results));
+    });
+  });
+
+  it("P1-1 (#823 merged): the plan targets the scan's newest head: one the signer plane has not reached is refused", async () => {
+    await withSession({}, async (live, mock) => {
+      assert.deepEqual(codesOf(await morphoCycle(live, morphoPlan({ freshBlock: N + 2n }))), ["SCAN_SIGNER_TARGET_BLOCK_AHEAD"]);
+      assert.equal(mock.state.relayLog.length, 0);
+      const res = await morphoCycle(live, morphoPlan({ opportunityId: "m-fresh", freshBlock: N + 1n }));
+      assert.equal(res.broadcast, 0, "minBlockNumber N + 1: the signer at N signs nothing");
+      assert.match(JSON.stringify(res.results), /HEAD_BEHIND_PLAN/);
+    });
+  });
+
+  it("P2-3: an explicit revert is an answer: two successes never outvote it; an agreed revert or empty answer is no state", async () => {
+    const H = headHashOf(N);
+    const probe = (provider, answer) => ({ provider, call: async () => (answer instanceof Error ? Promise.reject(answer) : answer) });
+    const reverted = () => Object.assign(new Error("execution reverted"), { rpcCode: 3, data: "0x08c379a0" });
+    const call = { to: VAULT, data: "0x" };
+    await assert.rejects(quorumEthCall([probe("a", CHECK_LIQ), probe("b", CHECK_LIQ), probe("c", reverted())], call, H), (e) => e.code === "SCAN_STATE_MISMATCH");
+    await assert.rejects(quorumEthCall([probe("c", reverted()), probe("a", CHECK_LIQ), probe("b", CHECK_LIQ)], call, H), (e) => e.code === "SCAN_STATE_MISMATCH");
+    await assert.rejects(quorumEthCall([probe("a", reverted()), probe("b", reverted())], call, H), (e) => e.code === "SCAN_STATE_EMPTY");
+    await assert.rejects(quorumEthCall([probe("a", "0x"), probe("b", "0x")], call, H), (e) => e.code === "SCAN_STATE_EMPTY");
+    // a transport failure is still no answer (never a disagreement): the other two agree
+    assert.equal(await quorumEthCall([probe("a", CHECK_LIQ), probe("b", CHECK_LIQ), probe("c", transportDown())], call, H), CHECK_LIQ.toLowerCase());
+  });
+
+  it("P2-3: at startup a provider that sees no profitToken code refuses, even when its balanceOf timed out", async () => {
+    const ok = (provider) => ({ provider, call: async (m) => (m === "eth_getCode" ? "0x6080604052" : `0x${word(0n)}`) });
+    const route = { profitToken: LOAN, minYieldBps: 9_950, collaterals: [COLL] };
+    const run = (c) => eulerProfitTokenProblems({ routes: new Map([[VAULT, route]]), chainId: 1, ethCall: null, probes: [ok("a"), ok("b"), c], signerAddress: A(0x5151), liquidatorSubAccountId: 255 });
+    assert.deepEqual(await run(ok("c")), [], "honest: all three see a contract");
+    for (const c of [
+      { provider: "c", call: async (m) => (m === "eth_getCode" ? "0x" : Promise.reject(transportDown())) }, // no code, balanceOf timed out
+      { provider: "c", call: async (m) => (m === "eth_getCode" ? Promise.reject(transportDown()) : Promise.reject(Object.assign(new Error("execution reverted"), { rpcCode: 3 }))) },
+    ]) {
+      const problems = await run(c);
+      assert.equal(problems.length, 1, JSON.stringify(problems));
+      assert.match(problems[0], /PROFIT_TOKEN_NO_CODE/);
+    }
   });
 });

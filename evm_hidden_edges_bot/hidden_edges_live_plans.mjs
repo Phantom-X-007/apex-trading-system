@@ -89,25 +89,35 @@ export function armedScanHostProblems(armedConfig, cfg) {
 
 const HASH_RE = /^0x[0-9a-fA-F]{64}$/;
 const askOnce = (p, method, params) => (typeof p.callAt === "function" ? p.callAt(0, method, params) : p.call(method, params));
+/** W69 r2: an explicit EVM revert (code 3, revert data, "execution reverted") is an ANSWER, never "no answer". */
+const isRevertAnswer = (err) => err?.transport !== true && (err?.rpcCode === 3 || revertDataOf(err) !== null || /execution reverted/i.test(String(err?.message ?? "")));
 /**
  * W69 attack matrix: one eth_call at block `blockHash` (EIP-1898, requireCanonical) on EVERY probe (one read client
  * per signer URL, tagged with its `provider`), all in parallel. The answer is returned only when >= 2 DISTINCT
- * providers answered the same bytes (hex case ignored) and no probe answered other bytes. A probe that fails, has no
- * such block or reverts is no answer, never agreement. Refusals: SCAN_BLOCK_HASH_UNBOUND (no hash), SCAN_STATE_MISMATCH
- * (two answers differ), SCAN_STATE_UNCONFIRMED (fewer than 2 distinct providers answered).
+ * providers answered the same bytes (hex case ignored) and no probe answered anything else. A probe that fails or has
+ * no such block is no answer, never agreement. r2: any well-formed disagreement among the providers that answered
+ * refuses, an explicit revert included (two successes never outvote one revert), and an agreed revert or an agreed
+ * empty answer is no state at all. Refusals: SCAN_BLOCK_HASH_UNBOUND (no hash), SCAN_STATE_MISMATCH (two answers
+ * differ), SCAN_STATE_EMPTY (every answer reverted or empty), SCAN_STATE_UNCONFIRMED (fewer than 2 distinct providers).
  */
 export async function quorumEthCall(probes, call, blockHash) {
   if (typeof blockHash !== "string" || !HASH_RE.test(blockHash)) throw new LiveSignerError("SCAN_BLOCK_HASH_UNBOUND", "a priced read needs the scan block's hash");
   const list = Array.isArray(probes) ? probes : [];
   const got = await Promise.allSettled(list.map((p) => askOnce(p, "eth_call", [call, { blockHash: lc(blockHash), requireCanonical: true }])));
-  const answers = got.flatMap((g, i) => (g.status === "fulfilled" ? [{ provider: list[i].provider ?? null, data: typeof g.value === "string" && /^0x([0-9a-fA-F]{2})*$/.test(g.value) ? lc(g.value) : null }] : []));
+  const answers = got.flatMap((g, i) => {
+    const provider = list[i].provider ?? null;
+    if (g.status === "fulfilled") return [{ provider, data: typeof g.value === "string" && /^0x([0-9a-fA-F]{2})*$/.test(g.value) ? lc(g.value) : null }];
+    return isRevertAnswer(g.reason) ? [{ provider, data: `revert:${revertDataOf(g.reason) ?? ""}` }] : [];
+  });
+  const at = `${String(call?.to).slice(0, 42)} at block ${blockHash.slice(0, 18)}`;
   const odd = answers.find((a) => a.data === null || a.data !== answers[0].data);
-  if (odd) throw new LiveSignerError("SCAN_STATE_MISMATCH", `signer providers answered ${String(call?.to).slice(0, 42)} differently at block ${blockHash.slice(0, 18)}`);
+  if (odd) throw new LiveSignerError("SCAN_STATE_MISMATCH", `signer providers answered ${at} differently${String(odd.data).startsWith("revert:") || String(answers[0].data).startsWith("revert:") ? " (one reverted)" : ""}`);
   const providers = new Set(answers.map((a) => a.provider).filter(Boolean));
   if (providers.size < 2) {
     const why = got.find((g) => g.status === "rejected")?.reason;
-    throw new LiveSignerError("SCAN_STATE_UNCONFIRMED", `${providers.size} distinct signer provider(s) answered ${String(call?.to).slice(0, 42)} at block ${blockHash.slice(0, 18)}, 2 required${why ? ` (${String(why?.message ?? why).slice(0, 80)})` : ""}`);
+    throw new LiveSignerError("SCAN_STATE_UNCONFIRMED", `${providers.size} distinct signer provider(s) answered ${at}, 2 required${why ? ` (${String(why?.message ?? why).slice(0, 80)})` : ""}`);
   }
+  if (answers[0].data === "0x" || answers[0].data.startsWith("revert:")) throw new LiveSignerError("SCAN_STATE_EMPTY", `signer providers agree ${at} ${answers[0].data === "0x" ? "returned no data" : "reverted"}`);
   return answers[0].data;
 }
 
@@ -505,14 +515,16 @@ export async function eulerProfitTokenProblems({ routes, chainId, ethCall, probe
       if (Array.isArray(probes)) {
         // (session open, not the hot path: a probe whose read fails is asked once more before it counts as no answer)
         const ask = (p, method, params) => askOnce(p, method, params).catch(() => askOnce(p, method, params));
+        // r2: eth_getCode and balanceOf are judged apart: one well-formed "no" (no code, no word, a revert) refuses
+        // whatever the other read did (a no-code answer next to a timed-out balanceOf is still a no)
         const got = await Promise.allSettled(probes.map(async (p) => {
-          try {
-            const [code, ret] = await Promise.all([ask(p, "eth_getCode", [lc(route.profitToken), "latest"]), ask(p, "eth_call", [call, "latest"])]);
-            return { provider: p.provider ?? null, ok: typeof code === "string" && /^0x([0-9a-fA-F]{2})+$/.test(code) && word(ret) };
-          } catch (err) {
-            if (revertDataOf(err) !== null || err?.rpcCode === 3) return { provider: p.provider ?? null, ok: false }; // balanceOf reverted: an answer
-            throw err;
-          }
+          const [code, ret] = await Promise.allSettled([ask(p, "eth_getCode", [lc(route.profitToken), "latest"]), ask(p, "eth_call", [call, "latest"])]);
+          const codeNo = code.status === "fulfilled" && !(typeof code.value === "string" && /^0x([0-9a-fA-F]{2})+$/.test(code.value));
+          const retNo = ret.status === "fulfilled" ? !word(ret.value) : isRevertAnswer(ret.reason);
+          if (codeNo || retNo) return { provider: p.provider ?? null, ok: false };
+          if (code.status === "rejected") throw code.reason;
+          if (ret.status === "rejected") throw ret.reason;
+          return { provider: p.provider ?? null, ok: true };
         }));
         const answers = got.filter((g) => g.status === "fulfilled").map((g) => g.value);
         if (answers.some((a) => !a.ok)) throw new LiveSignerError("PROFIT_TOKEN_NO_CODE", "a signer provider sees no contract code or no balanceOf word at profitToken");

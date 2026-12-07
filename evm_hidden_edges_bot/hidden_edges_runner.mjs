@@ -1792,27 +1792,32 @@ export function createHiddenEdgesAccelerator({
   });
 }
 
-const blockKey = (cid, n, hash) => `${cid}:${n}:${String(hash).toLowerCase()}`;
+const blockKey = (cid, n, hash, target = null) => `${cid}:${n}:${String(hash).toLowerCase()}${typeof target === "bigint" && target > n ? `>${target}` : ""}`;
 const isHash = (h) => typeof h === "string" && /^0x[0-9a-fA-F]{64}$/.test(h);
 
 /**
- * W69 attack matrix, the armed boundary's proof of the scan blocks ({ chainId, number, hash }), all in ONE parallel
- * round over every signer probe of each chain (probesFor(chainId): one read client per URL, tagged with its provider):
+ * W69 attack matrix, the armed boundary's proof of the scan blocks ({ chainId, number, hash, target? }), all in ONE
+ * parallel round over every signer probe of each chain (probesFor(chainId): one read client per URL, tagged with its
+ * provider):
  *   - keepers_evm signerHeadGate: (number, hash) canonical on >= 2 DISTINCT providers and contradicted by none
  *     (SCAN_BLOCK_NOT_CANONICAL / SCAN_BLOCK_UNCONFIRMED), and within -1..3 blocks of the highest chain-verified signer
- *     head (SCAN_SIGNER_HEAD_AHEAD / _DRIFT / _UNREADABLE). On a chain whose Multicall3 block.number is the parent
+ *     head (SCAN_SIGNER_HEAD_AHEAD / _DRIFT / _UNREADABLE); r2: `target` (the scan's newest head, when above the pin)
+ *     is bound the same way (SCAN_SIGNER_TARGET_BLOCK_*). On a chain whose Multicall3 block.number is the parent
  *     chain's (Arbitrum) that head is the highest latest-block number the probes answer;
- *   - base fee: two distinct providers answering one latest block hash with two base fees refuse that chain
- *     (BASE_FEE_MISMATCH: the signer prices its fee caps from a latest-block base fee).
- * Returns Map(blockKey -> null (proven) | "CODE: detail"). A block missing a number or hash is never proven.
+ *   - base fee: two distinct providers answering one latest block hash with two base fees, or a latest block with no
+ *     base fee, refuse that chain (BASE_FEE_MISMATCH / BASE_FEE_UNATTESTED).
+ * r2 (#824 P1-1): the head, drift and base-fee reads are made HERE, at submit time, every call. Only the canonical-hash
+ * answers may have been read earlier (hashesFor: a scan's early read), so an early proof can never outlive the drift
+ * limit. Returns Map(blockKey -> null (proven) | "CODE: detail"). A block missing a number or hash is never proven.
  */
-export async function proveScanBlocks({ blocks, probesFor }) {
+export async function proveScanBlocks({ blocks, probesFor, hashesFor = null }) {
   const out = new Map();
   const list = [];
   for (const b of blocks) {
     if (!Number.isSafeInteger(b?.chainId) || typeof b.number !== "bigint" || !isHash(b.hash)) continue;
-    const k = blockKey(b.chainId, b.number, b.hash);
-    if (!out.has(k)) list.push({ id: k, chainId: b.chainId, pricedAtBlock: b.number, pricedAtBlockHash: b.hash.toLowerCase() });
+    const target = typeof b.target === "bigint" && b.target > b.number ? b.target : undefined;
+    const k = blockKey(b.chainId, b.number, b.hash, target);
+    if (!out.has(k)) list.push({ id: k, chainId: b.chainId, pricedAtBlock: b.number, pricedAtBlockHash: b.hash.toLowerCase(), ...(target ? { targetBlock: target } : {}) });
     out.set(k, null);
   }
   if (!list.length) return out;
@@ -1827,20 +1832,25 @@ export async function proveScanBlocks({ blocks, probesFor }) {
     if (!ns.length) throw new Error(`SCAN_SIGNER_HEAD_UNREADABLE: chain ${cid}: no latest block`);
     return ns.reduce((a, b) => (a > b ? a : b));
   };
-  const gate = await signerHeadGate({ plans: list, readHead, readBlockHashes: (cid, numbers) => readCanonicalBlockHashes(probesFor(cid), numbers, { chainId: cid }) });
+  const readBlockHashes = (cid, numbers) => (hashesFor ?? ((c, ns) => readCanonicalBlockHashes(probesFor(c), ns, { chainId: c })))(cid, numbers);
+  const gate = await signerHeadGate({ plans: list, readHead, readBlockHashes });
   for (const r of gate.refused) out.set(r.plan.id, `${r.reason}: ${String(r.detail ?? "").slice(0, 160)}`);
   for (const cid of chains) {
     const hs = await heads(cid);
+    const missing = hs.find((a) => isHash(a.hash) && a.fee === null);
     const clash = hs.find((a) => hs.some((b) => b.provider !== a.provider && b.hash === a.hash && b.fee !== a.fee));
-    if (!clash) continue;
-    for (const b of list) if (b.chainId === cid && out.get(b.id) === null) out.set(b.id, `BASE_FEE_MISMATCH: chain ${cid}: signer providers disagree on the base fee of block ${clash.number}`);
+    if (!missing && !clash) continue;
+    const why = missing ? `BASE_FEE_UNATTESTED: chain ${cid}: a signer provider's latest block has no base fee` : `BASE_FEE_MISMATCH: chain ${cid}: signer providers disagree on the base fee of block ${clash.number}`;
+    for (const b of list) if (b.chainId === cid && out.get(b.id) === null) out.set(b.id, why);
   }
   return out;
 }
+/** The block a plan is proven at: its scan pin, targeting its minBlockNumber (the scan's newest head) when higher. */
+const planBlock = (plan) => ({ chainId: plan.chainId, number: plan.pricedAtBlock, hash: plan.pricedAtBlockHash, target: plan.minBlockNumber });
 /** The armed boundary's verdict on one plan's scan block (proveScanBlocks), or null when it is proven. */
 function scanBlockRefusal(proven, plan) {
   if (typeof plan.pricedAtBlock !== "bigint" || !isHash(plan.pricedAtBlockHash)) return "SCAN_BLOCK_HASH_UNBOUND: the plan carries no scan block number and hash";
-  const v = proven.get(blockKey(plan.chainId, plan.pricedAtBlock, plan.pricedAtBlockHash));
+  const v = proven.get(blockKey(plan.chainId, plan.pricedAtBlock, plan.pricedAtBlockHash, plan.minBlockNumber));
   return v === undefined ? "SCAN_BLOCK_UNCONFIRMED: the plan's block is not its scan's block" : v;
 }
 
@@ -1967,15 +1977,16 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
   // per-cycle slots every cycle and starve the healthy plans ranked below them.
   const eulerCooldown = createSimRevertCooldown();
   let executeCycle = 0;
-  let earlyProofs = new Map(); // blockKey -> Promise<Map> started by a scan of this cycle (proveEarly)
+  // `${chainId}:${number}` -> Promise<Map> of canonical-hash answers a scan of this cycle started (proveEarly). r2: only
+  // these reads start early; the head, drift and base fee are read again by every execute (proveScanBlocks)
+  let earlyHashes = new Map();
   return {
     signerAddress: session.signerAddress,
-    /** A scan pinned { chainId, number, hash }: its signer-plane proof starts now, in the background (used by execute). */
+    /** A scan pinned { chainId, number, hash }: its canonical-hash reads start now, in the background (used by execute). */
     proveEarly(b) {
       if (!Number.isSafeInteger(b?.chainId) || typeof b.number !== "bigint" || !isHash(b.hash)) return;
-      const p = proveScanBlocks({ blocks: [b], probesFor });
-      p.catch(() => {});
-      earlyProofs.set(blockKey(b.chainId, b.number, b.hash), p);
+      const p = readCanonicalBlockHashes(probesFor(b.chainId), [b.number], { chainId: b.chainId }).catch(() => new Map());
+      earlyHashes.set(`${b.chainId}:${b.number}`, p);
     },
     chains: session.chains,
     scanOnlyChains,
@@ -1990,18 +2001,24 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
         morphoPlans: morpho?.plans ?? [], routes: routes.morpho, executorByChain, nativeUsdMicro: nativeUsdFor, chainId: cfg.morpho?.chainId,
       });
       // W69: the scan blocks are proven on the signer plane (canonical on >= 2 providers, fresh, base fee agreed) in
-      // parallel with the Euler build (0 added round trips there); the scan read every price on >= 2 providers itself
+      // parallel with the Euler build (0 added round trips there); the scan read every price on >= 2 providers itself.
+      // r2: each targets the scan's newest head (the plan's minBlockNumber; Euler: the summary's freshBlock)
+      const eulerFresh = euler?.summary?.freshBlock;
       const scanBlocks = [
-        ...m.plans.map((p) => ({ chainId: p.chainId, number: p.pricedAtBlock, hash: p.pricedAtBlockHash })),
-        ...(cfg.euler?.enabled && (euler?.plans ?? []).length ? [{ chainId: cfg.euler.chainId, number: euler.summary?.block, hash: euler.summary?.blockHash }] : []),
+        ...m.plans.map(planBlock),
+        ...(cfg.euler?.enabled && (euler?.plans ?? []).length ? [{ chainId: cfg.euler.chainId, number: euler.summary?.block, hash: euler.summary?.blockHash, target: eulerFresh }] : []),
       ];
-      // (a block a scan already handed over with proveEarly this cycle is not read again)
-      const started = earlyProofs;
-      earlyProofs = new Map();
-      const provenP = Promise.all([
-        proveScanBlocks({ blocks: scanBlocks.filter((b) => !started.has(blockKey(b.chainId, b.number, b.hash))), probesFor }),
-        ...[...started].filter(([k]) => scanBlocks.some((b) => blockKey(b.chainId, b.number, b.hash) === k)).map(([, p]) => p),
-      ]).then((maps) => new Map(maps.flatMap((m) => [...m])));
+      // (a block whose hashes a scan already started reading with proveEarly this cycle is not read again)
+      const early = earlyHashes;
+      earlyHashes = new Map();
+      const hashesFor = (cid, numbers) => {
+        const rest = numbers.filter((n) => !early.has(`${cid}:${n}`));
+        return Promise.all([
+          rest.length ? readCanonicalBlockHashes(probesFor(cid), rest, { chainId: cid }).catch(() => new Map()) : new Map(),
+          ...numbers.filter((n) => early.has(`${cid}:${n}`)).map((n) => early.get(`${cid}:${n}`)),
+        ]).then((maps) => new Map(maps.flatMap((mp) => [...mp])));
+      };
+      const provenP = proveScanBlocks({ blocks: scanBlocks, probesFor, hashesFor });
       provenP.catch(() => {});
       const e = cfg.euler?.enabled
         ? await buildEulerEvcPlans({
@@ -2023,7 +2040,8 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
         const reason = (plan.source === "euler_evc" ? eulerChainRefusal(plan.chainId) : armedChainRefusal(plan.chainId))
           ?? scanBlockRefusal(proven, plan);
         if (reason) refused.push({ id: plan.id, reason });
-        else forward.push({ ...plan, minBlockNumber: plan.pricedAtBlock });
+        // (minBlockNumber: the scan's newest head, never below its pin)
+        else forward.push({ ...plan, minBlockNumber: typeof plan.minBlockNumber === "bigint" && plan.minBlockNumber > plan.pricedAtBlock ? plan.minBlockNumber : plan.pricedAtBlock });
       }
       const res = await session.executePlans(forward);
       eulerCooldown.record(res?.results, cycle, e.cooldownKeys);
