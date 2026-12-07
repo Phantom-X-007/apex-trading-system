@@ -38,8 +38,13 @@
  * idle socket (no message for `idleTimeoutMs`) -> forced reconnect; malformed / partial / truncated -> tx refused;
  * replay (same signature) -> DUPLICATE; second CreateEvent for a tracked mint -> DUPLICATE_LAUNCH; stale -> STALE_AGE /
  * STALE_SLOT; failed tx -> FAILED_TX; non-SOL quote -> NON_SOL_QUOTE; Drift anywhere -> BLOCKED_PROTOCOL_DRIFT.
- * A dropped logs notification has no sequence number to show it, so each market keeps the curve reserves every delivered
- * create / trade left (bounded); the enricher refuses evidence whose on-chain reserves are not one of them (STREAM_TRADE_GAP).
+ * A dropped logs notification has no sequence number to show it, so each market keeps a reserve CHAIN: the create's reserves,
+ * then every delivered TradeEvent as an exact transition pre -> post (pre = post minus the trade's own sol / token amounts),
+ * linked in on-chain order (slot, then pre == previous post: logsSubscribe carries no in-block tx index, so the reserves
+ * themselves order a slot's trades). The enricher refuses evidence whose agreed reserves the chain does not reach
+ * (STREAM_TRADE_GAP): an omitted trade anywhere before that state leaves every later transition unlinked. Honest
+ * out-of-order delivery is not a gap: a trade delivered before its create is buffered (bounded) and replayed when the
+ * create arrives, and `whenChained` waits (bounded) for a trade delivered after the evidence reads.
  * Processed commitment (the default, for M1's launch-slot window) can show a create from a fork that is later dropped;
  * such a mint cannot be quoted, so the executor's own Jupiter quote refuses it. Use `confirmed` to trade latency for that.
  */
@@ -63,6 +68,7 @@ export const PUMP_SOURCE_DEFAULTS = Object.freeze({
 const PROVIDERS = new Set(['yellowstone', 'helius-laserstream', 'relay']);
 const SIGNATURE_RE = /^[1-9A-HJ-NP-Za-km-z]{64,88}$/;
 const LATENCY_SAMPLES = 4_096;
+const [ORPHAN_MINTS, ORPHAN_TXS] = [1_024, 8]; // trades seen before their create: bounded FIFO by mint, txs per mint
 
 const isSafeUint = (v) => Number.isSafeInteger(v) && v >= 0;
 
@@ -148,6 +154,8 @@ export class PumpCandidateSource {
     this.nowFn = nowFn;
     this.onFrame = typeof onFrame === 'function' ? onFrame : null;
     this.seen = new BoundedSet(boundedInt(dedupCapacity, 'dedupCapacity', 16, 10_000_000));
+    this.orphans = new Map(); // mint -> [{ note, receivedAtMs, events }] delivered before the mint's create
+    this.chainWaiters = new Set();
     this.markets = new Map(); // mint -> market (insertion order = LRU order)
     this.headSlot = 0;
     this.clock = { slot: 0, ms: 0, index: -1 };
@@ -155,7 +163,7 @@ export class PumpCandidateSource {
     this.latencyCount = 0;
     this.stats = {
       notifications: 0, txAccepted: 0, txWithoutPumpEvents: 0, framesEmitted: 0, onFrameErrors: 0, untrackedEvents: 0,
-      zeroQuantityTrades: 0, marketsEvicted: 0, eventsDecoded: {}, refused: {},
+      zeroQuantityTrades: 0, marketsEvicted: 0, orphansReplayed: 0, eventsDecoded: {}, refused: {},
     };
   }
 
@@ -222,9 +230,24 @@ export class PumpCandidateSource {
 
   /** Validates every event of the tx and builds the changes WITHOUT touching state (all-or-nothing per transaction). */
   #plan(events, note, receivedAtMs) {
+    const created = new Map();
+    const changes = this.#planEvents(events, note, receivedAtMs, created);
+    for (const mint of created.keys()) { // trades delivered before this create (later on chain): replayed after it
+      for (const orphan of this.orphans.get(mint) ?? []) {
+        if (orphan.note.slot < note.slot) continue; // cannot follow this create on-chain
+        try {
+          changes.push(...this.#planEvents(orphan.events, orphan.note, orphan.receivedAtMs, created).map((c) => ({ ...c, replayed: true })));
+        } catch (error) {
+          this.stats.refused[error.code ?? 'INTERNAL_ERROR'] = (this.stats.refused[error.code ?? 'INTERNAL_ERROR'] ?? 0) + 1; // that tx alone
+        }
+      }
+    }
+    return changes;
+  }
+
+  #planEvents(events, note, receivedAtMs, created) {
     const sig20 = note.signature.slice(0, 20);
     const changes = [];
-    const created = new Map();
     for (const event of events) {
       const { name, fields } = event;
       for (const key of pubkeyFields(fields)) {
@@ -253,16 +276,18 @@ export class PumpCandidateSource {
         const liquidity = this.#liquidity(`${ref}:liq`, at, seen, fields.virtual_sol_reserves, fields.virtual_token_reserves,
           0n, fields.token_total_supply);
         created.set(mint, { launch, supply: fields.token_total_supply });
-        const curveState = curveStateKey({
-          virtualSolReserves: fields.virtual_sol_reserves, virtualTokenReserves: fields.virtual_token_reserves,
-          realSolReserves: 0n, realTokenReserves: fields.real_token_reserves,
-        });
-        changes.push({ mint, create: launch, liquidity, curveState, trigger: 'create' });
+        const curveStep = {
+          slot: note.slot, root: curveStateKey({
+            virtualSolReserves: fields.virtual_sol_reserves, virtualTokenReserves: fields.virtual_token_reserves,
+            realSolReserves: 0n, realTokenReserves: fields.real_token_reserves,
+          }),
+        };
+        changes.push({ mint, create: launch, liquidity, curveStep, trigger: 'create' });
         continue;
       }
       const market = this.markets.get(mint) ?? created.get(mint);
       if (!market) {
-        changes.push({ mint, untracked: true });
+        changes.push({ mint, untracked: true, orphan: event });
         continue;
       }
       if (atMs < market.launch.at.ms || note.slot < market.launch.at.slot) throw new Refusal('INCONSISTENT_EVENT');
@@ -277,11 +302,20 @@ export class PumpCandidateSource {
           : { kind: 'sell', ref, at, seen, seller: fields.user, quantity: fields.token_amount.toString(), lamports: fields.sol_amount.toString() };
         const liquidity = this.#liquidity(`${ref}:liq`, at, seen, fields.virtual_sol_reserves, fields.virtual_token_reserves,
           fields.real_sol_reserves, market.supply);
-        const curveState = curveStateKey({
-          virtualSolReserves: fields.virtual_sol_reserves, virtualTokenReserves: fields.virtual_token_reserves,
-          realSolReserves: fields.real_sol_reserves, realTokenReserves: fields.real_token_reserves,
-        });
-        changes.push({ mint, trade, liquidity, curveState, trigger: fields.is_buy ? 'buy' : 'sell' });
+        // exact pump curve arithmetic: a buy adds sol_amount and removes token_amount from both virtual and real reserves
+        const [sol, tok] = fields.is_buy ? [fields.sol_amount, -fields.token_amount] : [-fields.sol_amount, fields.token_amount];
+        const curveStep = {
+          slot: note.slot,
+          pre: curveStateKey({
+            virtualSolReserves: fields.virtual_sol_reserves - sol, virtualTokenReserves: fields.virtual_token_reserves - tok,
+            realSolReserves: fields.real_sol_reserves - sol, realTokenReserves: fields.real_token_reserves - tok,
+          }),
+          post: curveStateKey({
+            virtualSolReserves: fields.virtual_sol_reserves, virtualTokenReserves: fields.virtual_token_reserves,
+            realSolReserves: fields.real_sol_reserves, realTokenReserves: fields.real_token_reserves,
+          }),
+        };
+        changes.push({ mint, trade, liquidity, curveStep, trigger: fields.is_buy ? 'buy' : 'sell' });
       } else if (name === 'PostCompleteBuyEvent') {
         if (fields.base_out === 0n) {
           changes.push({ mint, zeroTrade: true });
@@ -326,11 +360,14 @@ export class PumpCandidateSource {
 
   #commit(changes, note, receivedAtMs) {
     const touched = new Map();
+    const orphaned = new Map();
     for (const change of changes) {
       if (change.untracked) {
         this.stats.untrackedEvents++;
+        if (change.orphan) orphaned.set(change.mint, [...(orphaned.get(change.mint) ?? []), change.orphan]);
         continue;
       }
+      if (change.replayed && change.trade) this.stats.orphansReplayed++;
       if (change.zeroTrade) {
         this.stats.zeroQuantityTrades++;
         continue;
@@ -339,8 +376,9 @@ export class PumpCandidateSource {
       if (change.create) {
         market = {
           launch: change.create, supply: BigInt(change.create.supply), trades: [], liquidity: null, migration: null, completeRef: null,
-          curveStates: new Set(),
+          chain: { tip: null, tipSlot: 0, linked: new Map(), pending: [] },
         };
+        this.orphans.delete(change.mint);
       } else if (!market) {
         this.stats.untrackedEvents++; // evicted by a create earlier in this same tx (only with a tiny maxMarkets)
         continue;
@@ -350,10 +388,7 @@ export class PumpCandidateSource {
         if (market.trades.length > this.maxEventsPerMarket) market.trades.shift();
       }
       if (change.liquidity) market.liquidity = change.liquidity;
-      if (change.curveState) {
-        market.curveStates.add(change.curveState);
-        if (market.curveStates.size > Math.max(16, this.maxEventsPerMarket)) market.curveStates.delete(market.curveStates.values().next().value);
-      }
+      if (change.curveStep) this.#chain(market.chain, change.curveStep);
       if (change.complete) market.completeRef = change.complete.ref;
       if (change.migration) market.migration = change.migration;
       this.#touch(change.mint, market);
@@ -366,6 +401,16 @@ export class PumpCandidateSource {
         }
       }
       touched.set(change.mint, entry);
+    }
+    for (const [mint, events] of orphaned) {
+      const list = this.orphans.get(mint) ?? [];
+      if (list.length < ORPHAN_TXS) list.push({ note: { signature: note.signature, slot: note.slot }, receivedAtMs, events });
+      this.orphans.delete(mint);
+      this.orphans.set(mint, list);
+      if (this.orphans.size > ORPHAN_MINTS) this.orphans.delete(this.orphans.keys().next().value);
+    }
+    for (const waiter of this.chainWaiters) {
+      if (touched.has(waiter.mint) && touched.get(waiter.mint).market.chain.linked.has(waiter.state)) waiter.done(true);
     }
     const frames = [];
     for (const [, { market, triggers, maxIndex, newEvents }] of touched) {
@@ -410,9 +455,47 @@ export class PumpCandidateSource {
     };
   }
 
-  /** The curve reserve states (curveStateKey) the delivered events of a tracked mint left, or null. */
-  curveStatesOf(mint) {
-    return this.markets.get(mint)?.curveStates ?? null;
+  /** Links a create (root) or trade transition into the market's reserve chain (bounded; an unlinkable step stays pending). */
+  #chain(chain, step) {
+    const cap = Math.max(16, this.maxEventsPerMarket);
+    if (step.root) {
+      Object.assign(chain, { tip: step.root, tipSlot: step.slot });
+      chain.linked.set(step.root, step.slot);
+    } else if (chain.pending.push(step) > cap) {
+      chain.pending.shift();
+    }
+    for (;;) {
+      let next = -1;
+      chain.pending.forEach((p, i) => {
+        if (chain.tip !== null && p.pre === chain.tip && p.slot >= chain.tipSlot && (next < 0 || p.slot < chain.pending[next].slot)) next = i;
+      });
+      if (next < 0) return;
+      const [p] = chain.pending.splice(next, 1);
+      Object.assign(chain, { tip: p.post, tipSlot: p.slot });
+      chain.linked.delete(p.post);
+      chain.linked.set(p.post, p.slot);
+      if (chain.linked.size > cap) chain.linked.delete(chain.linked.keys().next().value);
+    }
+  }
+
+  /**
+   * Resolves true once `state` (curveStateKey) is on the mint's reserve chain: every transition from the create to it was
+   * delivered. Waits up to `waitMs` for a late notification; false at once for an untracked mint or a chain with a step
+   * older than maxSlotLag that never linked (its missing predecessor would now be refused STALE_SLOT, so it can never close).
+   */
+  whenChained(mint, state, waitMs = 0) {
+    const chain = this.markets.get(mint)?.chain;
+    if (!chain) return Promise.resolve(false);
+    if (chain.linked.has(state)) return Promise.resolve(true);
+    if (!(waitMs > 0) || chain.pending.some((p) => p.slot + this.maxSlotLag < this.headSlot)) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const waiter = {
+        mint, state,
+        done: (ok) => { clearTimeout(waiter.timer); this.chainWaiters.delete(waiter); resolve(ok); },
+      };
+      waiter.timer = setTimeout(() => waiter.done(false), waitMs);
+      this.chainWaiters.add(waiter);
+    });
   }
 
   /** Per-event decode time over the last 4096 decoded events, in microseconds. */
@@ -668,7 +751,8 @@ export function createPumpRelayStreamFactory({ sourceOptions = {}, clientOptions
     let source = null;
     const enricher = transport ? new PumpEvidenceEnricher({
       commitment: clientOptions.commitment ?? (env.MEME_JITO_PUMP_COMMITMENT || 'processed'), ...enricherOptions,
-      rpc: transport, env, onFrame: emit, headSlotFn: () => source?.headSlot ?? 0, streamCurveStates: (mint) => source?.curveStatesOf(mint) ?? null,
+      rpc: transport, env, onFrame: emit, headSlotFn: () => source?.headSlot ?? 0,
+      streamChain: { whenChained: (mint, state, ms) => (source ? source.whenChained(mint, state, ms) : Promise.resolve(false)) },
     }) : null;
     source = new PumpCandidateSource({
       ...sourceOptions, env, provider: PROVIDERS.has(provider) ? provider : 'relay',

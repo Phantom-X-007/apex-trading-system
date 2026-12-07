@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { BlockedProtocolError, isBlockedProtocol } from '../sol_jito_bot/sol_rpc_safety.mjs';
-import { rpcProviderKey } from '../keepers_evm/evm_rpc.mjs';
 
 export const LAMPORTS_PER_SOL = 1_000_000_000n;
 export const BPS = 10_000n;
@@ -113,6 +112,31 @@ function httpsEndpoint(endpoint) {
     // Keep raw endpoint strings out of exceptions.
   }
   throw new Error('Invalid read-only HTTPS endpoint ' + redactUrl(endpoint));
+}
+
+/**
+ * Provider identity of an RPC URL: the registrable domain, lower-cased, so two subdomains of one provider are one witness.
+ * A second-level label from CC_PUBLIC_SLD under a two-letter ccTLD is a public suffix (co.uk, com.au, co.tz, com.gh, ...),
+ * so rpc.provider-a.co.tz and rpc.provider-b.co.tz stay two providers. Local twin of keepers_evm's rpcProviderKey, whose
+ * fixed suffix list misses suffixes such as co.tz (follow-up there; this rule covers every entry of that list). Residual:
+ * a domain registered as e.g. com.io would split into two witnesses; two domains of one provider still count as two.
+ * An IP literal, a reserved name (.invalid / .test / .example / localhost / example.com) keeps its full host. null: unparseable.
+ */
+const CC_PUBLIC_SLD = new Set(['ac', 'ad', 'asn', 'biz', 'co', 'com', 'ed', 'edu', 'firm', 'gen', 'go', 'gov', 'govt', 'gr',
+  'id', 'in', 'ind', 'info', 'lg', 'ltd', 'me', 'mil', 'ne', 'net', 'nom', 'or', 'org', 'plc', 're', 'sch', 'web']);
+const RESERVED_HOSTS = /(^|\.)(invalid|test|example|localhost|local|example\.(com|net|org))$/;
+export function rpcProviderKey(url) {
+  let host;
+  try {
+    host = new URL(String(url)).hostname.toLowerCase().replace(/\.+$/, '');
+  } catch {
+    return null;
+  }
+  if (!host) return null;
+  if (host.startsWith('[') || /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || RESERVED_HOSTS.test(host)) return host;
+  const labels = host.split('.');
+  const take = labels.length > 2 && labels.at(-1).length === 2 && CC_PUBLIC_SLD.has(labels.at(-2)) ? 3 : 2;
+  return labels.slice(-take).join('.');
 }
 
 export class ReadOnlyRpc {

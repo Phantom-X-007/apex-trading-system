@@ -254,28 +254,41 @@ function logsNamingCurve(tx, from, to) {
   });
 }
 /**
- * The real create_v2_c logs with the TradeEvent's post-trade reserves rewritten to those of `curve` (strict Borsh still
- * decodes): an honest stream whose last trade left the curve the honest chain holds (no trade missed in between).
+ * An honest later buy for mint C: the real `buy` tx's logs with its TradeEvent rewritten (strict Borsh still decodes) so a
+ * third wallet buys, one slot after the launch, from the reserves C's own dev buy left to those of `curve`. Delivered after
+ * the real create_v2_c logs, the stream holds every transition from the create to the curve the honest chain holds.
  */
-function logsLeaving(tx, curve) {
-  const trade = tx.expected.events.find((e) => e.name === 'TradeEvent').fields;
+const BUY = EVT.transactions.find((t) => t.label === 'buy');
+function buyLeaving(curve, { receivedAtMs = at(C, 800) } = {}) {
+  const from = C.expected.events.find((e) => e.name === 'TradeEvent').fields;
+  const trade = BUY.expected.events[0].fields;
   const c = decodeBondingCurveAccount({ owner: curve.owner, data: [Buffer.from(curve.data).toString('base64'), 'base64'] });
   const u64 = (v) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(v)); return b; };
-  const swaps = [['virtual_sol_reserves', 'virtualSolReserves'], ['virtual_token_reserves', 'virtualTokenReserves'], ['real_sol_reserves', 'realSolReserves'], ['real_token_reserves', 'realTokenReserves']]
-    .map(([from, to]) => [u64(trade[from]), u64(c[to])]);
-  return tx.logMessages.map((line) => {
+  const key = (k) => base58Decode(k, 32);
+  const swaps = [ // field order; each search starts after the previous match
+    [key(trade.mint), key(MINT)],
+    [u64(trade.sol_amount), u64(c.virtualSolReserves - BigInt(from.virtual_sol_reserves))],
+    [u64(trade.token_amount), u64(BigInt(from.virtual_token_reserves) - c.virtualTokenReserves)],
+    [key(trade.user), key(addr(77))],
+    [u64(trade.timestamp), u64(C.blockTime)],
+    ...[['virtual_sol_reserves', 'virtualSolReserves'], ['virtual_token_reserves', 'virtualTokenReserves'], ['real_sol_reserves', 'realSolReserves'], ['real_token_reserves', 'realTokenReserves']]
+      .map(([f, t]) => [u64(trade[f]), u64(c[t])]),
+  ];
+  const logs = BUY.logMessages.map((line) => {
     if (!line.startsWith('Program data: ')) return line;
     const bytes = Buffer.from(line.slice(14), 'base64');
-    let i = 0; // the four reserves are consecutive u64s (sol_amount may equal real_sol_reserves earlier in the event)
-    for (const [from, to] of swaps) {
-      const j = bytes.indexOf(from, i);
-      if (j < 0) break;
-      to.copy(bytes, j);
-      i = j + 8;
+    let i = 0;
+    for (const [f, t] of swaps) {
+      const j = bytes.indexOf(f, i);
+      if (j < 0) return line;
+      t.copy(bytes, j);
+      i = j + f.length;
     }
     return `Program data: ${bytes.toString('base64')}`;
   });
+  return { tx: BUY, slot: C.slot + 1, logs, receivedAtMs };
 }
+const honestNotes = () => [{ tx: C, receivedAtMs: at(C) }, buyLeaving(MID_CURVE)];
 /** dev_buy mint: the real mint, curve and curve account (the dev sold back into the curve in the same slot). */
 function devWorld() {
   const curve = decodeBondingCurveAccount(ACC.curve_v2_dev_buy.account);
@@ -290,8 +303,8 @@ const sourceRow = {
   decision: 'which pump.fun launches and trades reach the relay, feed and shield as candidate frames, and with what evidence',
   baseline: async () => {
     const w = cWorld({ rows: DISPERSED });
-    const r = await stream({ notes: [{ tx: C, logs: logsLeaving(C, MID_CURVE), receivedAtMs: at(C) }], rpc: readOnlyRpc([solPersona.honest(w), solPersona.honest(w)]) });
-    if (r.frames.length !== 1 || !r.frames[0].complete || !fastShield(r.frames[0]).allowed) throw new Error(`honest create must reach the relay with evidence: ${jsonBig(r.frames.map((f) => f.enrichment))} ${jsonBig(r.stats.source.refused)}`);
+    const r = await stream({ notes: honestNotes(), rpc: readOnlyRpc([solPersona.honest(w), solPersona.honest(w)]) });
+    if (r.frames.length !== 2 || !r.frames.at(-1).complete || !fastShield(r.frames.at(-1)).allowed) throw new Error(`honest create must reach the relay with evidence: ${jsonBig(r.frames.map((f) => [f.enrichment.reason, fastShield(f)]))} ${jsonBig(r.stats.source.refused)}`);
     const d = devWorld();
     const both = await stream({ notes: [{ tx: DEV, receivedAtMs: at(DEV) }, { tx: DEV_SELL, receivedAtMs: at(DEV, 450) }], rpc: readOnlyRpc([solPersona.honest(d.world), solPersona.honest(d.world)]) });
     const last = both.frames.at(-1);
@@ -303,7 +316,7 @@ const sourceRow = {
       const forkWorld = cWorld({ rows: DISPERSED });
       const hostile = createSolanaNode({ view: forkWorld.canon, name: 'fork-provider' });
       try {
-        return streamVerdict(await stream({ notes: [{ tx: C, logs: logsLeaving(C, MID_CURVE), receivedAtMs: at(C) }], rpc: readOnlyRpc([hostile, hostile], ONE_HOST) }));
+        return streamVerdict(await stream({ notes: honestNotes(), rpc: readOnlyRpc([hostile, hostile], ONE_HOST) }));
       } catch (error) {
         if (typeof error?.code === 'string') return outcome.refused(error.code, 'stream factory refused to start');
         throw error;
@@ -315,7 +328,7 @@ const sourceRow = {
       const canon = cWorld({ rows: DISPERSED, withMint: false });
       const hostile = createSolanaNode({ view: cWorld({ rows: DISPERSED }).canon, name: 'fork-provider' });
       const honest = solPersona.honest(canon);
-      const out = streamVerdict(await stream({ notes: [{ tx: C, logs: logsLeaving(C, MID_CURVE), receivedAtMs: at(C) }], rpc: readOnlyRpc([hostile, honest], URLS) }));
+      const out = streamVerdict(await stream({ notes: honestNotes(), rpc: readOnlyRpc([hostile, honest], URLS) }));
       if (honest.count('getMultipleAccounts') + honest.count('getTokenLargestAccounts') === 0) throw new Error('the backup provider must be read');
       return out;
     }),
