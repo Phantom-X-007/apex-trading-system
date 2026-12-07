@@ -90,11 +90,23 @@ const INTERNAL = Object.freeze({
 // Bot-namespace template lines that no code reads yet. The template keeps them (older filled copies stay valid) and its
 // comment must say NOT READ.
 const UNREAD_TEMPLATE_LINES = Object.freeze({
-  SUI_MEV_STREAM: "stream mode is only sui_keeper.mjs --stream; nothing reads this name",
-  SOL_JITO_EVENT_BUS_PORT: "relay event bus not wired into sol_jito_bot yet (separate PR)",
-  SOL_JITO_EVENT_BUS_SOCKET: "relay event bus not wired into sol_jito_bot yet (separate PR)",
-  MEME_JITO_BUS_PORT: "relay event bus not wired into meme_jito_bot yet (separate PR)",
-  MEME_JITO_BUS_SOCKET: "relay event bus not wired into meme_jito_bot yet (separate PR)",
+});
+
+// Template lines (or internal names) for an open PR that is about to start reading them. A Lane A template change cannot
+// share a PR with the Lane B code that reads the variable, so the documentation lands first. A PENDING name is exempt
+// from the "read by nothing" and "no longer unread" checks in both states; kind "internal" also exempts it from the
+// "documented" check (a test-only switch the PR adds). Drop an entry once its PR has merged.
+const PENDING = Object.freeze({
+  KEEPER_PEGKEEPER_POOLS_FILE: { pr: "#776", kind: "template" },
+  MEME_JITO_PUMP_WS_URL: { pr: "#778", kind: "template" },
+  MEME_JITO_PUMP_COMMITMENT: { pr: "#778", kind: "template" },
+  MEME_JITO_PUMP_STALE_MS: { pr: "#778", kind: "template" },
+  SUI_MEV_STREAM: { pr: "#769", kind: "template" },
+  SOL_JITO_EVENT_BUS_PORT: { pr: "#769", kind: "template" },
+  SOL_JITO_EVENT_BUS_SOCKET: { pr: "#769", kind: "template" },
+  SUI_MEV_TEST_STDIN_STOP: { pr: "#769", kind: "internal" },
+  MEME_JITO_BUS_PORT: { pr: "#779", kind: "template" },
+  MEME_JITO_BUS_SOCKET: { pr: "#779", kind: "template" },
 });
 
 const SKIP_DIR = new Set(["node_modules", "test", "tests", "fixtures", "__fixtures__", "target", ".git", "__pycache__"]);
@@ -237,13 +249,25 @@ test("the scanner still sees each bot's known opportunity inputs", () => {
 for (const [bot, spec] of Object.entries(BOTS)) {
   test(`${bot}: every operator variable it reads is documented in ${TEMPLATES[spec.host]}`, () => {
     const doc = DOCS[spec.host];
-    const missing = [...READS[bot]].filter(([n, info]) => !documented(n, info, doc) && !Object.hasOwn(INTERNAL, n))
+    const missing = [...READS[bot]].filter(([n, info]) => !documented(n, info, doc) && !Object.hasOwn(INTERNAL, n)
+      && PENDING[n]?.kind !== "internal")
       .map(([n, info]) => `${n} (${info.file})`);
     assert.equal(missing.length, 0,
       `${bot} reads ${missing.length} variable(s) no line of ${TEMPLATES[spec.host]} documents. Add each to that template `
       + `(or, if internal, to INTERNAL with a reason):\n  ${missing.join("\n  ")}`);
   });
 }
+
+test("PENDING names belong to a bot namespace and say which PR reads them", () => {
+  const nsAll = Object.values(BOTS).flatMap((s) => s.ns);
+  for (const [n, { pr, kind }] of Object.entries(PENDING)) {
+    assert.ok(inNs(n, nsAll), `${n} is not in any bot namespace`);
+    assert.match(pr, /^#\d+$/, `${n}: pr must be a PR number`);
+    assert.ok(kind === "template" || kind === "internal", `${n}: kind`);
+    if (kind === "template") assert.ok(Object.values(DOCS).some((d) => d.assigned.has(n)), `${n}: a template line is required`);
+    else assert.ok(Object.values(DOCS).every((d) => !d.assigned.has(n)), `${n}: an internal name never goes in a template`);
+  }
+});
 
 test("INTERNAL names are still read and never assigned in a template", () => {
   const stale = Object.keys(INTERNAL).filter((n) => !ALL_READS.has(n));
@@ -278,7 +302,8 @@ test("no template assigns a bot-namespace variable that nothing reads, unless ma
   const isReadPattern = (n) => [...ALL_READS].some((r) => r.endsWith(CHAIN)
     && n.startsWith(r.slice(0, -"<chainId>".length)) && /^\d+$/.test(n.slice(r.length - "<chainId>".length)));
   for (const [host, doc] of Object.entries(DOCS)) {
-    const candidates = [...doc.assigned.keys()].filter((n) => !n.includes("<") && inNs(n, nsAll) && !ALL_READS.has(n) && !isReadPattern(n));
+    const candidates = [...doc.assigned.keys()].filter((n) => !n.includes("<") && inNs(n, nsAll) && !ALL_READS.has(n)
+      && !isReadPattern(n) && !Object.hasOwn(PENDING, n));
     const elsewhere = readElsewhere(candidates);
     const unread = candidates.filter((n) => !elsewhere.has(n));
     const unmarked = unread.filter((n) => !Object.hasOwn(UNREAD_TEMPLATE_LINES, n));
