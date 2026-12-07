@@ -1,5 +1,5 @@
 /**
- * W69 live-input attack matrix, univ4_fluid_bot (Lane B, tests only: no production file is touched).
+ * W69 live-input attack matrix, univ4_fluid_bot (Lane B).
  *
  * Every live on-chain reader of this bot against every attack class of tests/node/live_input_attack_sim.mjs. Rows:
  *   1. univ4_hook_live_feed.readUniV4HookLiveFeed    (#799)
@@ -168,7 +168,7 @@ const liveFeedRow = {
 };
 
 // =====================================================================================================================
-// Row 2: discoverFluidOpportunities (single failover client: no quorum, no in-batch proof)
+// Row 2: discoverFluidOpportunities (quorum-attested pinned Multicall3 session)
 // =====================================================================================================================
 const DISCOVERY = { chainId: 1, vaults: [], fluidPools: [], poolManager: PM, stateView: SV, v4Pools: [KEY_500, KEY_3000].map((k) => ({ currency0: k.currency0, currency1: k.currency1, fee: k.fee, tickSpacing: k.tickSpacing })), flashSources: [{ kind: "UNIV4", token: USDC }] };
 const scanFp = (s) => jsonBig({ n: s.blockNumber, h: s.blockHash, fee: s.baseFeePerGasWei, spreads: s.spreads.map((x) => x.opportunityId), legs: s.legs.map((l) => [l.id, l.zeroForOne, l.rateNum, l.rateDen]), sources: s.sources.map((x) => [x.id, x.capacity]), failures: s.failures });
@@ -184,7 +184,6 @@ async function discover(nodes, honestWorld = null, opts = {}) {
     },
   );
 }
-const ONE_RPC_NO_QUORUM = "univ4_fluid_bot discovery plane: discoverFluidOpportunities takes its head and every pinned read from ONE failover endpoint (UNIV4_FLUID_DISCOVERY_RPC_URLS is same-chain failover: a second URL is asked only on a transport error). There is no >=2-provider canonical-block proof (#774 was applied to keepers_evm only) and verifyHead() re-asks the SAME client. Repro: primary = a consistent fork whose two V4 pools sit 400 ticks apart; backup honest and never consulted. The scan returns that fork's spread, legs, flash capacity and base fee to rankDiscoveredFlashPlans, which sizes and binds flash plans from them. A fix must refuse a block (and the state read at it) that fewer than 2 distinct providers confirm.";
 const discoveryRow = {
   id: "univ4_fluid_bot/fluid_live_discovery.discoverFluidOpportunities",
   decision: "Fluid liquidations, V4 / Fluid legs, spreads, flash capacity and base fee that rankDiscoveredFlashPlans sizes and binds armed flash plans from",
@@ -197,38 +196,37 @@ const discoveryRow = {
     if (none.spreads.length !== 0) throw new Error("two pools at one price must be no spread");
   },
   cells: {
-    SINGLE_PROVIDER: accepted(ONE_RPC_NO_QUORUM, async () => {
+    SINGLE_PROVIDER: refused("DISCOVERY_QUORUM_UNMET", async () => {
       const w = world();
       return discover([evmPersona.forked(w, { contracts: forged(w) })], w);
-    }, { wantRefusal: "a quorum / canonical-block refusal" }),
-    FORKED_HEAD: accepted(ONE_RPC_NO_QUORUM, async () => {
+    }),
+    FORKED_HEAD: refused("DISCOVERY_READ_FAILED", async () => {
       const w = world();
       return discover([evmPersona.forked(w, { contracts: forged(w) }), evmPersona.honest(w)], w);
-    }, { wantRefusal: "a quorum / canonical-block refusal" }),
+    }),
     STALE_HEAD: refused("DISCOVERY_STALE_HEAD", async () => {
       const w = world();
       return discover([evmPersona.stale(w), evmPersona.honest(w)]);
     }),
     UNATTESTED_READ: na("the reader asks for no in-batch proof of the executing block at all; what that allows is the PIN_IGNORED and REORG_BETWEEN_READS cells"),
     LIAR_WINS_PIN: na("no cross-provider pin: the one endpoint that serves pins its own head (the FORKED_HEAD cell)"),
-    BASE_FEE_SPOOF: accepted("univ4_fluid_bot discovery: baseFeePerGasWei is taken from the one endpoint's header claim and only refused when it is 0. Repro: primary claims the honest head with baseFeePerGas = 1 wei; the scan returns baseFeePerGasWei = 1, which rankDiscoveredFlashPlans passes to sizeFlashloan (net profit and bid share are computed on it). A fix must attest the base fee (Multicall3 getBasefee at the pinned hash, as #799 does) or take it from a quorum.", async () => {
+    BASE_FEE_SPOOF: refused("DISCOVERY_READ_FAILED", async () => {
       const w = world({ gap: 400n });
       return discover([feeLiar(w), evmPersona.honest(w)], w);
-    }, { wantRefusal: "a header-mismatch refusal" }),
-    OLD_CANONICAL_REPLAY: accepted("univ4_fluid_bot discovery: the endpoint's header is taken as one claim; nothing binds its number and timestamp to its hash. Repro: primary claims number head-1 and the head's fresh timestamp with the canonical HASH of the block 50 back; every read pinned to that hash honestly executes 50 blocks ago and the scan returns that old state as blockNumber head-1 (verifyHead asks the same endpoint). A fix must attest number and timestamp at the pinned hash (#799) or confirm the (number, hash) pair on a second provider (#774).", async () => {
+    }),
+    OLD_CANONICAL_REPLAY: refused("DISCOVERY_HEADER_MISMATCH", async () => {
       const w = world();
       return discover([evmPersona.replayer(w, { back: 50n, claimBack: 1n }), evmPersona.honest(w)], w);
-    }, { wantRefusal: "a header-mismatch or canonical-block refusal" }),
-    PIN_IGNORED: accepted("univ4_fluid_bot discovery: every read is pinned { blockHash, requireCanonical } but nothing in the answer proves where it executed. Repro: primary honours the header read and executes each eth_call at its moving head (as rpc.hyperliquid.xyz/evm did on 2026-12-07); the scan returns head+1 state stamped with the head's number and hash. A fix must carry the executing block inside the batch (Multicall3 getBlockNumber / getCurrentBlockTimestamp, #799).", async () => {
+    }),
+    PIN_IGNORED: refused("DISCOVERY_PROVIDER_DISAGREEMENT", async () => {
       const w = world();
       return discover([evmPersona.pinIgnorer(w), evmPersona.honest(w)], w);
-    }, { wantRefusal: "a header-mismatch refusal" }),
-    REORG_BETWEEN_READS: accepted("univ4_fluid_bot discovery: same root cause as PIN_IGNORED with forged state. Repro: primary answers the honest canonical header, then executes the pinned reads on a sibling of that block whose pools are 400 ticks apart; the scan returns the forged spread under the honest hash, and verifyHead() (same client, header only) passes. A fix must compare the state read on >=2 providers at the pinned hash.", async () => {
+    }),
+    REORG_BETWEEN_READS: refused("DISCOVERY_PROVIDER_DISAGREEMENT", async () => {
       const w = world();
       return discover([evmPersona.reorgBetweenReads(w, { contracts: forged(w) }), evmPersona.honest(w)], w);
-    }, { wantRefusal: "a provider-disagreement refusal" }),
-    NULL_FIELD_COERCION: refused(/^UNNAMED_THROW:/, async () => {
-      // a null baseFeePerGas is never read as 0: the head parse throws (fail closed, but with no code of its own)
+    }),
+    NULL_FIELD_COERCION: refused("DISCOVERY_QUORUM_UNMET", async () => {
       const w = world();
       return discover([evmPersona.nullHeaderField(w, { field: "baseFeePerGas" }), evmPersona.honest(w)]);
     }),
@@ -265,7 +263,6 @@ async function hydrate(nodes, honestWorld = null) {
     return outcome.accepted(`hydrated at head ${r.head.blockNumber}, stamped ${r.opp.timestampMs} ms: ticks ${r.opp.hops.map((h) => h.onChainTick).join(" / ")}`);
   });
 }
-const HYDRATION_ONE_RPC = "univ4_fluid_bot hook-feed hydration (runScanOnce): the cycle head is getLatestBlockSummary() of ONE failover endpoint and every StateView read is pinned to that head's NUMBER on the same endpoint: no hash, no quorum, no in-batch proof. Repro: primary = a consistent fork whose pool 3000 sits 400 ticks away; backup honest and never consulted. The hops come back hydratedOnChain: true with the fork's sqrtPriceX96 / tick. A fix must take the hydration block from a >=2-provider quorum and compare the bytes (#799's read does this for the live feed).";
 const hydrationRow = {
   id: "univ4_fluid_bot/univ4_fluid_runner.runScanOnce head + hydrateUniV4OpportunitiesFromMulticall",
   decision: "slot0 price, fee and liquidity written into each UNIV4_OPPORTUNITIES_JSON hop before the univ4 engine scans, gates and plans it",
@@ -275,41 +272,41 @@ const hydrationRow = {
     if (r.opp.onChainHydrationError || !r.opp.hops.every((h) => h.hydratedOnChain === true && BigInt(h.onChainTick) === TICK)) throw new Error(hydFp(r));
   },
   cells: {
-    SINGLE_PROVIDER: accepted(HYDRATION_ONE_RPC, async () => {
+    SINGLE_PROVIDER: refused("HYDRATION_QUORUM_UNMET", async () => {
       const w = world();
       return hydrate([evmPersona.forked(w, { contracts: forged(w) })], w);
-    }, { wantRefusal: "a quorum refusal" }),
-    FORKED_HEAD: accepted(HYDRATION_ONE_RPC, async () => {
+    }),
+    FORKED_HEAD: refused("HYDRATION_READ_FAILED", async () => {
       const w = world();
       return hydrate([evmPersona.forked(w, { contracts: forged(w) }), evmPersona.honest(w)], w);
-    }, { wantRefusal: "a quorum / canonical-block refusal" }),
-    STALE_HEAD: accepted("univ4_fluid_bot hook-feed hydration: runScanOnce never checks the age of the head it pins hydration to, and a fully hydrated opportunity is re-stamped timestampMs = the PC clock (nowMs), not the block's time. Repro: primary serves the block 25 back (5 minutes old, its true timestamp) as latest; the hops are hydrated from that old state and the row is stamped NOW, so the engine's telemetry-age gate sees a fresh row. A fix must refuse a head older than the bound and stamp rows with block time.", async () => {
+    }),
+    STALE_HEAD: refused("HYDRATION_STALE_HEAD", async () => {
       const w = world();
       return hydrate([evmPersona.stale(w), evmPersona.honest(w)], w);
-    }, { wantRefusal: "a stale-head refusal" }),
+    }),
     UNATTESTED_READ: na("the reader asks for no in-batch proof of the executing block at all; what that allows is the PIN_IGNORED and REORG_BETWEEN_READS cells"),
     LIAR_WINS_PIN: na("no cross-provider pin: the one endpoint that serves gives the head number (the FORKED_HEAD cell)"),
     BASE_FEE_SPOOF: na("the cycle head's base fee prices nothing here: only its NUMBER is used (the hydration block tag); the fee is shown in the status document"),
     OLD_CANONICAL_REPLAY: na("the reader never uses a block hash: it pins by the claimed head NUMBER, so a replayed hash binds nothing (an old number is the STALE_HEAD cell)"),
-    PIN_IGNORED: accepted("univ4_fluid_bot hook-feed hydration: reads are pinned by block NUMBER and nothing proves where they executed. Repro: primary executes each eth_call at its moving head; the hops carry head+1 state under the cycle's head number. A fix must carry the executing block inside the batch.", async () => {
+    PIN_IGNORED: refused("HYDRATION_PROVIDER_DISAGREEMENT", async () => {
       const w = world();
       return hydrate([evmPersona.pinIgnorer(w), evmPersona.honest(w)], w);
-    }, { wantRefusal: "a header-mismatch refusal" }),
-    REORG_BETWEEN_READS: accepted("univ4_fluid_bot hook-feed hydration: head read and state read are separate requests pinned only by NUMBER. Repro: primary answers the honest header for N, then executes the hydration batch on a sibling of N whose pool 3000 is 400 ticks away; the hops come back hydratedOnChain: true with the forged price. A fix must pin by hash and compare across >=2 providers.", async () => {
+    }),
+    REORG_BETWEEN_READS: refused("HYDRATION_PROVIDER_DISAGREEMENT", async () => {
       const w = world();
       return hydrate([evmPersona.reorgBetweenReads(w, { contracts: forged(w) }), evmPersona.honest(w)], w);
-    }, { wantRefusal: "a provider-disagreement refusal" }),
-    NULL_FIELD_COERCION: refused("STATE_VIEW_READ_FAILED", async () => {
-      // getSlot0 answers empty data: never a zero price
+    }),
+    NULL_FIELD_COERCION: refused("HYDRATION_PROVIDER_DISAGREEMENT", async () => {
+      // one provider's getSlot0 answers empty data -> quorum byte comparison refuses before decode
       const w = world();
       const empty = createEvmNode({ view: w.canon, name: "empty-slot0", hooks: { row: (row, c) => (c.callData.startsWith(STATE_VIEW_GET_SLOT0_SELECTOR) ? { success: true, returnData: "0x" } : row) } });
       return hydrate([empty, evmPersona.honest(w)], w);
     }),
-    LOOKALIKE_OBJECT: accepted("univ4_fluid_bot hook-feed hydration: unlike discovery and the #799 live feed, hydration never checks StateView.poolManager() against the configured PoolManager. Repro: UNIV4_FLUID_STATE_VIEW names a look-alike StateView bound to another PoolManager; the hops are hydrated from that contract's pools with no refusal. A fix must read poolManager() in the same batch and refuse a mismatch (STATE_VIEW_MANAGER_MISMATCH).", async () => {
+    LOOKALIKE_OBJECT: refused("STATE_VIEW_MANAGER_MISMATCH", async () => {
       // honest providers; the configured StateView is a look-alike bound to another PoolManager with other pool prices
       const w = world({ manager: FAKE_PM, gap: 400n });
       return hydrate([evmPersona.honest(w), evmPersona.honest(w)], world());
-    }, { wantRefusal: "STATE_VIEW_MANAGER_MISMATCH" }),
+    }),
     OMITTED_ROWS: na("two fixed reads per pool id; a missing row is STATE_VIEW_READ_FAILED for that hop"),
     PAGE_CAP_SPLIT: na("no paginated read: slot0 + liquidity per configured pool id"),
     PRE_EVENT_STAMP: na("the mis-stamp (PC clock instead of block time) is the STALE_HEAD cell; there is no event-relative evidence"),

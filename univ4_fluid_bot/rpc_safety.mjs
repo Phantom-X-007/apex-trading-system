@@ -16,6 +16,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { rpcProviderKey } from "../keepers_evm/evm_rpc.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1017,6 +1018,12 @@ export function makeFailoverReadOnlyRpc(
     throw new RangeError("makeFailoverReadOnlyRpc requires at least one RPC URL");
   }
   const clients = list.map((u) => clientFactory(u, opts));
+  const byProvider = new Map();
+  list.forEach((u, idx) => {
+    const key = rpcProviderKey(u);
+    if (key && !byProvider.has(key)) byProvider.set(key, clients[idx]);
+  });
+  const providers = Object.freeze([...byProvider.values()]);
   let active = 0;
   let lastPrimaryProbeAt = 0;
 
@@ -1120,6 +1127,7 @@ export function makeFailoverReadOnlyRpc(
   return attachReadOnlyHelpers({
     call,
     batch,
+    providers,
     redactedUrls: clients.map((c, i) => c.redacted ?? redactUrl(list[i])),
     get redacted() {
       return clients[active].redacted ?? redactUrl(list[active]);

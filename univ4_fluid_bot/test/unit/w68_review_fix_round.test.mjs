@@ -17,10 +17,13 @@ import path from "node:path";
 
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { armedEnv, createMockEvm, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { RPC_URL, RPC_URL_B, armedEnv, createMockEvm, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { MC3 } from "../../../tests/node/live_input_attack_sim.mjs";
+import { FLUID_VAULT_REGISTRY } from "../../fluid_live_discovery.mjs";
 import * as P from "../../univ4_fluid_live_plans.mjs";
 import * as R from "../../univ4_fluid_runner.mjs";
 import * as RS from "../../rpc_safety.mjs";
+import { asQuorumRpc } from "./_quorum_rpc_fixture.mjs";
 
 const A = (n) => `0x${n.toString(16).padStart(40, "0")}`;
 const NOW = 1_800_000_000_000;
@@ -327,10 +330,10 @@ describe("P1-4: the allow-list is per chain, and the gates' pools are the route'
   });
 
   it("hydration: the declared PoolKey fee must agree with the pool id and with slot0 on a static pool", async () => {
-    const slot0 = (lpFee) => ({ multicall3: async () => [
+    const slot0 = (lpFee) => asQuorumRpc({ multicall3: async () => [
       { success: true, returnData: `0x${RS.padUint256(1n << 96n)}${RS.padUint256(0n)}${RS.padUint256(0n)}${RS.padUint256(lpFee)}` },
       { success: true, returnData: `0x${RS.padUint256(10n ** 24n)}` },
-    ] });
+    ] }, { timestampS: BigInt(NOW / 1000), answerPoolManager: true });
     const id = P.v4PoolKey(poolKey()).id;
     const hydrate = async (hop, lpFee) => (await R.hydrateUniV4OpportunitiesFromMulticall({
       rpc: slot0(lpFee), stateViewAddress: A(0x3333), opportunities: [{ opportunityId: "o", hops: [{ hopId: "h", venue: "univ4", ...hop }] }], nowMs: NOW, env: DISARMED,
@@ -365,7 +368,11 @@ describe("P1-3: the USD floors fail closed", () => {
     const mock = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor(30_000_000n) });
     const prev = process.exitCode;
     try {
-      const env = { ...armedEnv("UNIV4_FLUID", { keyFile: writeKeyFile(dir), executor: EXECUTOR }), UNIV4_FLUID_STATE_DIR: dir };
+      const env = {
+        ...armedEnv("UNIV4_FLUID", { keyFile: writeKeyFile(dir), executor: EXECUTOR }),
+        UNIV4_FLUID_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}`,
+        UNIV4_FLUID_STATE_DIR: dir,
+      };
       const res = await R.main(["--once"], env, { inputs: feedOf({ univ4: [univ4Opp(poolKey(), { execution: v4Route() })] }), now: () => NOW,
         live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } });
       assert.equal(res.exitCode, 2);
@@ -486,10 +493,10 @@ describe("P1-1 / P1-2: no plan is forwarded on a chain with a separate L1 data f
 // ---------------------------------------------------------------------------------------------------------------
 describe("P2-1: one poisoned candidate never throws out of the scan cycle", () => {
   const head = async () => ({ blockNumber: 100n, timestampS: 1_800_000_000n, timestampMs: BigInt(NOW), baseFeePerGasWei: 10n, gasLimit: 30_000_000n });
-  const stateRpc = (lpFee) => ({ getLatestBlockSummary: head, multicall3: async () => [
+  const stateRpc = (lpFee) => asQuorumRpc({ getLatestBlockSummary: head, multicall3: async () => [
     { success: true, returnData: `0x${RS.padUint256(1n << 96n)}${RS.padUint256(0n)}${RS.padUint256(0n)}${RS.padUint256(lpFee)}` },
     { success: true, returnData: `0x${RS.padUint256(10n ** 24n)}` },
-  ] });
+  ] }, { blockNumber: 100n, timestampS: 1_800_000_000n, baseFeeWei: 10n, answerPoolManager: true });
   const dynHop = (fee) => (h) => ({ ...h, onChainPoolId: `0x${"dd".repeat(32)}`, poolKey: { fee: 0x800000n }, poolKeyFee: undefined, hookAddress: DELTA_HOOK, beforeSwapFeePpm: fee });
   const scan = async ({ poisoned, rpc = null, extra = {} }) => {
     const dir = tempDir();
@@ -552,26 +559,46 @@ describe("P2-2: one block per hydration, and a failover client that cannot settl
       { hopId: "h1", poolId: hop1Pool, venue: "univ4", tokenIn: "WETH", tokenOut: "USDC", token0Decimals: 18, token1Decimals: 18, zeroForOne: true, poolKey: { fee: 500n }, hookAddress: ZERO },
     ],
   });
-  // a chain that moves between two reads: block 0x64 prices at 1.0, anything read at "latest" after it at 4.0
+  // a chain that moves between two reads: block HASH_64 prices at 1.0, anything read at "latest" after it at 4.0
+  const HASH_64 = `0x${"64".repeat(32)}`;
+  const PIN_64 = { blockHash: HASH_64, requireCanonical: true };
   const movingChain = ({ headFails = false } = {}) => {
     const tags = [];
-    let ethCalls = 0;
-    const fetchImpl = async (_url, init) => {
+    const callsByHost = new Map();
+    const fetchImpl = async (url, init) => {
       const req = JSON.parse(init.body);
       const reply = (result) => ({ status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id: req.id, result }) });
+      if (req.method === "eth_chainId") return reply("0x1");
       if (req.method === "eth_getBlockByNumber") {
         if (headFails) return { status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32000, message: "head unavailable" } }) };
-        return reply({ number: "0x64", timestamp: "0x6b49d200", baseFeePerGas: "0x1", gasLimit: "0x1c9c380" });
+        return reply({ number: "0x64", hash: HASH_64, timestamp: "0x6b49d200", baseFeePerGas: "0x1", gasLimit: "0x1c9c380" });
       }
-      const nth = ethCalls++;
-      tags.push(req.params[1]);
+      const host = new URL(url).hostname;
+      const nth = callsByHost.get(host) ?? 0;
+      callsByHost.set(host, nth + 1);
+      if (host === "rpc-a.good.invalid") tags.push(req.params[1]);
       await new Promise((r) => setImmediate(r));
       const [calls] = E.abiDecode(["(address,bool,bytes)[]"], `0x${req.params[0].data.slice(10)}`);
-      const sqrtP = req.params[1] === "0x64" || nth === 0 ? 1n << 96n : 2n << 96n;
-      return reply(E.abiEncode(["(bool,bytes)[]"], [calls.map(([, , cd]) => [true, cd.startsWith("0xc815641c")
-        ? `0x${RS.padUint256(sqrtP)}${RS.padUint256(0n)}${RS.padUint256(0n)}${RS.padUint256(500n)}` : `0x${RS.padUint256(10n ** 24n)}`])]));
+      const pinned = req.params[1]?.blockHash === HASH_64 && req.params[1]?.requireCanonical === true;
+      const sqrtP = pinned || nth === 0 ? 1n << 96n : 2n << 96n;
+      const hdr = {
+        [MC3.getChainId]: `0x${RS.padUint256(1n)}`,
+        [MC3.getBlockNumber]: `0x${RS.padUint256(0x64n)}`,
+        [MC3.getCurrentBlockTimestamp]: `0x${RS.padUint256(0x6b49d200n)}`,
+        [MC3.getBasefee]: `0x${RS.padUint256(1n)}`,
+      };
+      return reply(E.abiEncode(["(bool,bytes)[]"], [calls.map(([, , cd]) => {
+        const lower = cd.toLowerCase();
+        if (hdr[lower]) return [true, hdr[lower]];
+        if (lower === "0xdc4c90d3") return [true, `0x${RS.padAddress(FLUID_VAULT_REGISTRY[1].manager)}`];
+        if (lower.startsWith("0xc815641c")) return [true, `0x${RS.padUint256(sqrtP)}${RS.padUint256(0n)}${RS.padUint256(0n)}${RS.padUint256(500n)}`];
+        return [true, `0x${RS.padUint256(10n ** 24n)}`];
+      })]));
     };
-    return { tags, rpc: RS.makeReadOnlyRpc("https://rpc.good.invalid", { fetchImpl, retries: 0 }) };
+    return {
+      tags,
+      rpc: RS.makeFailoverReadOnlyRpc(["https://rpc-a.good.invalid", "https://rpc-b.good.invalid"], { fetchImpl, retries: 0 }),
+    };
   };
   const ids = Array.from({ length: 101 }, (_, i) => `0x${(i + 1).toString(16).padStart(64, "0")}`);
   const mixedFeed = () => feedOf({ univ4: [
@@ -592,7 +619,7 @@ describe("P2-2: one block per hydration, and a failover client that cannot settl
     const chain = movingChain();
     const out = await run(chain);
     assert.equal(out.status.rpcHead.blockNumber, 100n);
-    assert.deepEqual(chain.tags, ["0x64", "0x64"], "both chunks read block 100, never `latest`");
+    assert.deepEqual(chain.tags, [PIN_64, PIN_64], "both chunks read the canonical pinned blockHash, never `latest`");
     const target = out.univ4Summary.results.find((r) => r.opportunityId === "target");
     assert.equal(target.cyclicSpotMultiplierWad, 10n ** 18n, "both hops priced at one block: no 4x phantom spread");
     assert.equal(target.executable, false);
@@ -609,27 +636,20 @@ describe("P2-2: one block per hydration, and a failover client that cannot settl
       const out = await R.runScanOnce({ env: DISARMED, config: cfg, rpc: chain.rpc, inputs: mixedFeed(), now: () => NOW, wsHead: forkedWsHead });
       assert.equal(out.status.triggerSource, "ws_newHeads");
       assert.equal(out.status.rpcHead.blockNumber, 100n, "the cycle head comes from the HTTP RPC");
-      assert.deepEqual(chain.tags, ["0x64", "0x64"], "hydration pinned to the RPC head, never the WS number");
+      assert.deepEqual(chain.tags, [PIN_64, PIN_64], "hydration pinned to the RPC head hash, never the WS number");
       assert.equal(out.univ4Summary.executableCount, 0);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("with no head to pin to, the hydration is one atomic aggregate call, or nothing", async () => {
+  it("with no head to pin to, hydration refuses closed with HYDRATION_QUORUM_UNMET instead of reading unpinned latest", async () => {
     const chain = movingChain({ headFails: true });
     const out = await run(chain);
-    assert.ok(out.status.rpcError);
-    assert.deepEqual(chain.tags, ["latest"], "one eth_call is one block");
-    assert.equal(out.univ4Summary.results.find((r) => r.opportunityId === "target").cyclicSpotMultiplierWad, 10n ** 18n);
-    // and when that one call fails, every pool fails closed instead of falling back to per-call reads at a moving head
-    const dead = { getLatestBlockSummary: async () => { throw new Error("down"); }, multicall3: async (_calls, opts) => {
-      assert.deepEqual([opts.allowFallbackBatch, opts.chunkSize], [false, 202], "101 pools, two reads each, one call");
-      throw new Error("aggregate too large");
-    } };
-    const failed = await run({ rpc: dead });
-    assert.deepEqual([failed.status.multicallHydration.hydratedPools, failed.univ4Summary.executableCount], [0, 0]);
-    assert.equal(failed.univ4Summary.results.find((r) => r.opportunityId === "target").skipReason, "STATE_VIEW_READ_FAILED");
+    assert.equal(out.status.rpcError, "HYDRATION_QUORUM_UNMET");
+    assert.deepEqual(chain.tags, [], "no unpinned eth_call is sent when head quorum fails");
+    assert.deepEqual([out.status.multicallHydration.hydratedPools, out.univ4Summary.executableCount], [0, 0]);
+    assert.equal(out.univ4Summary.results.find((r) => r.opportunityId === "target").skipReason, "HYDRATION_QUORUM_UNMET");
   });
 
   it("failover client: a wrong-chain backup is dead, the clock is live, the primary is re-adopted, a dead primary is not retried every call", async () => {
@@ -680,20 +700,37 @@ describe("P2-2: one block per hydration, and a failover client that cannot settl
     let primaryCalls = 0;
     globalThis.fetch = async (url, init) => {
       const req = JSON.parse(init.body);
-      const primary = String(url).includes("primary");
+      const u = String(url);
+      const primary = u.includes("primary");
+      const wrong = u.includes("secondary-wrongchain");
       if (primary) primaryCalls += 1;
       if (primary && primaryFail) throw new Error("transient ETIMEDOUT");
-      const result = req.method === "eth_chainId" ? (primary ? "0x1" : "0x2105")
-        : { number: "0x10", hash: `0x${(primary ? "ab" : "cd").repeat(32)}`, timestamp: "0x6b49d200", baseFeePerGas: "0x1", gasLimit: "0x1" };
+      if (req.method === "eth_call") {
+        const [calls] = E.abiDecode(["(address,bool,bytes)[]"], `0x${req.params[0].data.slice(10)}`);
+        const hdr = {
+          [MC3.getChainId]: `0x${RS.padUint256(1n)}`,
+          [MC3.getBlockNumber]: `0x${RS.padUint256(0x10n)}`,
+          [MC3.getCurrentBlockTimestamp]: `0x${RS.padUint256(0x6b49d200n)}`,
+          [MC3.getBasefee]: `0x${RS.padUint256(1n)}`,
+        };
+        const result = E.abiEncode(["(bool,bytes)[]"], [calls.map(([, , cd]) => {
+          const lower = cd.toLowerCase();
+          return hdr[lower] ? [true, hdr[lower]] : [false, "0x"];
+        })]);
+        return { status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id: req.id, result }) };
+      }
+      const result = req.method === "eth_chainId" ? (wrong ? "0x2105" : "0x1")
+        : { number: "0x10", hash: `0x${(wrong ? "cd" : "ab").repeat(32)}`, timestamp: "0x6b49d200", baseFeePerGas: "0x1", gasLimit: "0x1" };
       return { status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id: req.id, result }) };
     };
     try {
       const cfg = R.loadRunnerConfig({
-        ...DISARMED, UNIV4_FLUID_STATE_DIR: dir, UNIV4_RPC_URLS: "https://primary.invalid,https://secondary-wrongchain.invalid",
+        ...DISARMED, UNIV4_FLUID_STATE_DIR: dir,
+        UNIV4_RPC_URLS: "https://primary.invalid,https://secondary-wrongchain.invalid,https://backup-good.invalid",
         UNIV4_FLUID_DISCOVERY_JSON: JSON.stringify({ chainId: 1, vaults: [A(1)] }),
       });
       const cycle = async (at) => (await R.runScanOnce({ env: DISARMED, config: cfg, inputs: feedOf({}), now: () => at })).status.discovery.error;
-      assert.match(await cycle(NOW), /not on chain 1/, "the backup is refused for its chain, not adopted");
+      assert.match(await cycle(NOW), /DISCOVERY_CHAIN_MISMATCH/, "the wrong-chain backup is refused, never adopted for quorum");
       primaryFail = false;
       const seen = primaryCalls;
       assert.doesNotMatch(String(await cycle(NOW + 3_000)), /DISCOVERY_CHAIN_MISMATCH|not on chain 1/, "the next cycle is back on the primary");
