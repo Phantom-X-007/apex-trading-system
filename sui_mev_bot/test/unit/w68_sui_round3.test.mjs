@@ -83,7 +83,7 @@ const registry = (...routes) => validateSuiRouteRegistry({ schema: 'apex.sui_mev
 async function produce(reg, objects, options = {}) {
   const rpc = { multiGetObjects: async (ids) => ids.map((id) => structuredClone(objects.get(id) ?? null)) };
   const producer = createSuiLiveCandidateProducer({ registry: reg, operator: OPERATOR, ...options });
-  const entries = await producer.produce({ rpc, checkpoint: 42n, checkpointMs: SAMPLE_NOW_MS - 10 });
+  const entries = await producer.produce({ rpc, checkpoint: 42n, checkpointMs: SAMPLE_NOW_MS - 10, gas: { referenceGasPrice: '750', gasBudgetMist: '50000000' } }); // W69: gas read
   return { entries, describe: producer.describe() };
 }
 
