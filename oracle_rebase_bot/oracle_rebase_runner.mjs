@@ -57,6 +57,7 @@ import {
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 import { createPollDeadline, createPushHeadGate, createPushTriggerSet } from "../keepers_evm/push_trigger.mjs";
 import { evmStatusModeFields } from "../keepers_evm/evm_status_mode.mjs";
+import { isWrappedNativeToken } from "../keepers_evm/executor_v3_encoder.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const ORACLE_REBASE_SOAK_METRICS = new SoakMetrics();
@@ -1438,6 +1439,7 @@ export async function openOracleRebaseLive({ env, cfg, armedConfig, breaker, dep
       ...(deps.live ?? {}),
       now,
       breaker: bridge,
+      isNativeProfitToken: isWrappedNativeToken, // W69: realized profit nets the wrapped native coin against gas
       onEvent: (ev) => {
         try {
           appendEvent(eventsFile, ev);
