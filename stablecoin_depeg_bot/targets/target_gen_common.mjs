@@ -80,6 +80,11 @@ export async function openChainReader(chainId, url, { fetchImpl = globalThis.fet
       const c = await rpc.call("eth_getCode", [address, blockTag]);
       return typeof c === "string" && c.length > 2;
     },
+    /** The deployed bytecode at the pinned block ("0x" when none). */
+    async codeHex(address) {
+      const c = await rpc.call("eth_getCode", [address, blockTag]);
+      return typeof c === "string" ? c : "0x";
+    },
     /** eth_call at the pinned block; returns { ok, value } (a revert / empty return is ok:false, never a default). */
     async tryCall(to, fn, args = []) {
       try {
