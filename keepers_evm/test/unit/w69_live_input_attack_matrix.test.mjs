@@ -1,0 +1,663 @@
+/**
+ * W69 live-input attack matrix, keepers_evm (Lane B, tests only: no production file is touched).
+ *
+ * Every live on-chain reader of this bot against every attack class of tests/node/live_input_attack_sim.mjs. Rows:
+ *   1. the cycle scan (ETH/USD Chainlink read + PegKeeperV2 scan) up to the armed boundary (openKeeperLive.execute)
+ *   2. multihop_live_source (multi-hop flash-arb planner inputs) up to the armed boundary
+ *   3. verifyPegKeeperMembership (armed-start proof, #776)
+ *   4. verifySkyClippers (armed-start ChainLog proof, #791)
+ *   5. signerHeadGate + readMaxSignerHead + readCanonicalBlockHashes (the signer-side head and canonical-block proof)
+ * A cell is decided at the reader's own trust boundary: for a scan that is the relay (did a bundle priced on the
+ * attacker's data leave?), for a proof it is the proof's verdict. Offline: every RPC and relay is the simulator; keys
+ * are derived at run time and never signed for a real chain.
+ */
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { tickToSqrtPriceX96 } from "../../../univ4_fluid_bot/flashloan_optimal_sizer.mjs";
+import * as E from "../../executor_v3_encoder.mjs";
+import * as S from "../../evm_live_signer.mjs";
+import { makeFailoverEvmRpc, resetFailoverHealth } from "../../evm_rpc.mjs";
+import {
+  armedChainRpcHostProblems, armedChainScanHostProblems, asciiBytes32Word, keeperBackrunMultihopSettings, keeperDynamicBidSpec, loadRunnerConfig, openKeeperLive,
+  readCanonicalBlockHashes, readMaxSignerHead, runKeeperCycle, signerHeadGate, verifyPegKeeperMembership, verifySkyClippers,
+} from "../../keeper_runner.mjs";
+import { MULTIHOP_SELECTORS, createMultihopLiveSource, parseMultihopPoolRegistry } from "../../multihop_live_source.mjs";
+import {
+  EvmRevert, GWEI, SEL, WAD, ZERO_ADDRESS, accepted, addrWord, chainlinkFeed, contract, createEvmNode, createEvmWorld, defineAttackMatrix, evmFetch, evmPersona, evmProbe,
+  hexWords, na, observe, outcome, quantity, refused,
+} from "../../../tests/node/live_input_attack_sim.mjs";
+
+const T0 = 1_800_000_000; // the cycle clock (s); every head is 2 s old
+const NOW_MS = T0 * 1_000;
+const A = (n) => `0x${BigInt(n).toString(16).padStart(40, "0")}`;
+const jsonBig = (x) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
+const testKey = (label) => `0x${crypto.createHash("sha256").update(`apex-w69-attack-matrix:${label}`).digest("hex")}`;
+
+// ---- the honest chain-1 state every keeper reader looks at -----------------------------------------------------------
+const FEED = "0x5f4ec3df9cbd43714fe2740f5e3616155c5b8419"; // Chainlink ETH/USD
+const CRVUSD = "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e";
+const PK_FACTORY = A(0xfac701);
+const PK_CONTROLLER = A(0xc0c01);
+const PK_POLICY = A(0xf0f01);
+const PEGKEEPER = A(0x1111111111);
+const PEG_LP = A(0x2222222222);
+const IMPOSTOR = A(0xbad00bad);
+const PK = Object.freeze({
+  minter: "0x07546172", stablecoin: "0xe9cbd822", nCollaterals: "0x12397fa1", controllers: "0xe94b0dd2", monetaryPolicy: "0xadfae4ce", pegKeepers: "0xf6235138", pool: "0x16f0115b",
+  estimateCallerProfit: "0xd0d18491", update: "0xa2e62045", updateBeneficiary: "0x1c1b8772", lastChange: "0x394b146d", actionDelay: "0x2b9b01e3",
+});
+const addrRet = (a) => `0x${addrWord(a)}`;
+
+/** A PegKeeperV2: pays `lp` LP tokens (18 decimals, $1 each) to whoever calls update(). Every other view answers 1e24. */
+const pegKeeper = (lp, lpToken = PEG_LP) => (data, ctx) => {
+  const sel = data.slice(0, 10);
+  if (sel === PK.pool) return addrRet(lpToken);
+  if (sel === PK.estimateCallerProfit || sel === PK.update || sel === PK.updateBeneficiary) return hexWords(lp);
+  if (sel === PK.lastChange) return hexWords(ctx.block.timestamp - 5_000n);
+  if (sel === PK.actionDelay) return hexWords(900);
+  return hexWords(10n ** 24n);
+};
+/** crvUSD -> factory -> controller -> monetary policy -> the listed PegKeepers (what verifyPegKeeperMembership walks). */
+const crvUsdMembership = (listed) => [
+  [CRVUSD, contract({ [PK.minter]: () => addrRet(PK_FACTORY) })],
+  [PK_FACTORY, contract({ [PK.stablecoin]: () => addrRet(CRVUSD), [PK.nCollaterals]: () => hexWords(1), [PK.controllers]: (a) => addrRet(BigInt(`0x${a}`) === 0n ? PK_CONTROLLER : ZERO_ADDRESS) })],
+  [PK_CONTROLLER, contract({ [PK.monetaryPolicy]: () => addrRet(PK_POLICY) })],
+  [PK_POLICY, contract({ [PK.pegKeepers]: (a) => addrRet(listed[Number(BigInt(`0x${a}`))] ?? ZERO_ADDRESS) })],
+];
+
+// ---- multi-hop registry state (two DAI/WETH Uniswap V3 pools, 2 % apart, and a Morpho flash lender) -------------------
+const DAI = "0x6b175474e89094c44da98b954eedeac495271d0f";
+const WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+const POOL_A = A(0xaaa1);
+const POOL_B = A(0xbbb2);
+const ROUTER = A(0x3301);
+const MORPHO = A(0xb0b);
+const EXECUTOR = A(0xe9e9);
+const REGISTRY = {
+  chainId: 1, anchor: "WETH", maxHops: 2, tokens: { DAI: { address: DAI, decimals: 18 }, WETH: { address: WETH, decimals: 18 } },
+  pools: [{ id: POOL_A, kind: "v3", token0: "DAI", token1: "WETH", feePpm: 500, router: ROUTER }, { id: POOL_B, kind: "v3", token0: "DAI", token1: "WETH", feePpm: 3000, router: ROUTER }],
+  lenders: [{ name: "MORPHO", flashKind: "MORPHO", provider: MORPHO, feeBps: 0 }],
+};
+const v3Pool = ({ tick, spacing, fee, liquidity = 10n ** 24n, token0 = DAI, token1 = WETH }) =>
+  contract({
+    [MULTIHOP_SELECTORS.slot0]: () => hexWords(tickToSqrtPriceX96(BigInt(tick)), tick, 0, 1, 1, 0, 1),
+    [MULTIHOP_SELECTORS.liquidity]: () => hexWords(liquidity),
+    [MULTIHOP_SELECTORS.tickSpacing]: () => hexWords(spacing),
+    [MULTIHOP_SELECTORS.token0]: () => addrRet(token0),
+    [MULTIHOP_SELECTORS.token1]: () => addrRet(token1),
+    [MULTIHOP_SELECTORS.fee]: () => hexWords(fee),
+  });
+const OPERATOR = S.createSigner(testKey("operator")).address;
+const FLASH_ARGS = ["uint8", "address", "address", "uint256", `${E.STEP_TUPLE}[]`, "address", "uint256"];
+const VIEW = Object.fromEntries(["operator()", "paused()", "treasury()", "owner()"].map((sig) => [sig, S.functionSelector(sig)]));
+/**
+ * ApexAtomicFlashExecutorV3 as the chain runs it: executeFlashSteps reverts InsufficientProfit(actual, minProfit) unless
+ * the cycle really pays `actual(block)` >= minProfit. On a chain with no dislocation `actual` is 0: every plan reverts.
+ */
+const flashExecutor = (actual) => (data, ctx) => {
+  const sel = data.slice(0, 10);
+  if (sel === VIEW["operator()"]) return addrRet(OPERATOR);
+  if (sel === VIEW["paused()"]) return hexWords(0);
+  if (sel === VIEW["treasury()"]) return addrRet(A(0x7777));
+  if (sel === VIEW["owner()"]) return addrRet(A(0x8888));
+  if (sel !== E.V3_SELECTORS.executeFlashSteps) throw new EvmRevert(E.encodeV3Error("Unauthorized()"));
+  const minProfit = E.abiDecode(FLASH_ARGS, `0x${data.slice(10)}`)[6];
+  const paid = typeof actual === "function" ? actual(ctx.block) : actual;
+  if (minProfit > paid) throw new EvmRevert(E.encodeV3Error("InsufficientProfit(uint256,uint256)", [paid, minProfit]));
+  return "0x";
+};
+/** Two pools at the SAME price: no cycle exists on the honest chain. `dislocated` is the forged 2 % edge. */
+const flatPools = [[POOL_A, v3Pool({ tick: -80_069, spacing: 10, fee: 500 })], [POOL_B, v3Pool({ tick: -80_069, spacing: 60, fee: 3000 })]];
+const dislocated = (m) => m.set(POOL_B, v3Pool({ tick: -79_865, spacing: 60, fee: 3000 }));
+
+/**
+ * The honest world. `lp`: what the PegKeeper pays (5 LP = $5: a net loss at $3,000 / ETH, so the honest chain holds NO
+ * opportunity; 150 LP is the profitable baseline). `edge`: the multi-hop pools are dislocated on the honest chain too.
+ */
+function keeperWorld({ lp = 5n * WAD, usd = 3_000n, edge = false, listed = [PEGKEEPER] } = {}) {
+  const contracts = new Map([
+    [FEED, chainlinkFeed({ price: usd * 10n ** 8n })],
+    [PEGKEEPER, pegKeeper(lp)],
+    [IMPOSTOR, pegKeeper(150n * WAD, PEG_LP)], // the same interface, not listed by any crvUSD monetary policy
+    ...crvUsdMembership(listed),
+    ...flatPools,
+    [WETH, contract({ [SEL.balanceOf]: () => hexWords(1_000n * WAD) })],
+    [EXECUTOR, flashExecutor(edge ? 10n ** 21n : 0n)], // the real chain pays only when the edge is real
+  ]);
+  if (edge) dislocated(contracts);
+  return createEvmWorld({ chainId: 1, headNumber: 22_000_000n, headTimestampS: BigInt(T0 - 2), baseFeeWei: 25n * GWEI, contracts });
+}
+/** The forged view a hostile scan provider serves: ETH at $200 (gas looks 15x cheaper) and a dislocated pool pair. */
+const forgedState = (m) => {
+  m.set(FEED, chainlinkFeed({ price: 200n * 10n ** 8n }));
+  dislocated(m);
+};
+
+// ---- an armed keeper cycle over simulator nodes ------------------------------------------------------------------
+const RELAY = "https://relay.example.invalid";
+const SCAN = ["https://eth-scan-primary.example.invalid/K0", "https://eth-scan-backup.example.invalid/K9"];
+const LIVE = ["https://eth-live-a.example.invalid/K1", "https://eth-live-b.example.invalid/K2"];
+
+function relayStub() {
+  const bundles = [];
+  return { bundles, rpc: async (method, params) => { bundles.push({ method, params }); return method === "eth_sendBundle" ? { bundleHash: `0x${"ab".repeat(32)}` } : `0x${"cd".repeat(32)}`; } };
+}
+
+/**
+ * One armed cycle. `scan`: [primary, backup] nodes of KEEPER_ETH_RPC_URLS; `live`: [a, b] nodes of the signer's
+ * KEEPER_LIVE_RPC_URLS_1 (default: two honest nodes of `world`). `urls` overrides the four URLs (provider identity).
+ * Returns { c (the cycle document), bundles, openError }.
+ */
+async function armedCycle({ world, scan, live = null, urls = {}, multihop = false, pools = [{ id: "pk0", address: PEGKEEPER, lpTokenAddress: PEG_LP }], extraEnv = {} }) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-w69-matrix-keepers-"));
+  const scanUrls = urls.scan ?? SCAN;
+  const liveUrls = urls.live ?? LIVE;
+  const liveNodes = live ?? [evmPersona.honest(world), evmPersona.honest(world)];
+  const relay = relayStub();
+  const fetchImpl = evmFetch(new Map([[RELAY, relay], [scanUrls[0], scan[0]], [scanUrls[1], scan[1] ?? scan[0]], [liveUrls[0], liveNodes[0]], [liveUrls[1], liveNodes[1] ?? liveNodes[0]]]));
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = fetchImpl; // nothing in this process may reach a real network
+  resetFailoverHealth();
+  try {
+    const keyFile = path.join(dir, "op.key");
+    const authFile = path.join(dir, "auth.key");
+    fs.writeFileSync(keyFile, `${testKey("operator")}\n`, { mode: 0o600 });
+    fs.writeFileSync(authFile, `${testKey("relay-auth")}\n`, { mode: 0o600 });
+    const env = {
+      KEEPER_LIVE_ARMED: "1", KEEPER_PRIVATE_KEY_FILE: keyFile, KEEPER_RELAY_AUTH_KEY_FILE: authFile, KEEPER_RELAYS_1: `fb=${RELAY}`,
+      KEEPER_ETH_RPC_URLS: scanUrls.join(","), KEEPER_LIVE_RPC_URLS_1: liveUrls.join(","), KEEPER_ETH_USD_FEED: FEED,
+      KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0", KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify(pools), KEEPER_STATE_DIR: path.join(dir, "state"),
+      ...(multihop ? { KEEPER_ENABLE_PEGKEEPER: "0", KEEPER_PEGKEEPER_POOLS_JSON: "[]", APEX_EXECUTOR_V3_ADDRESS_1: EXECUTOR } : {}),
+      ...extraEnv,
+    };
+    let liveSession;
+    let config;
+    try {
+      const arming = S.resolveLiveArming(env, keeperDynamicBidSpec(env));
+      config = loadRunnerConfig(S.scanPlaneEnv(env, "KEEPER_LIVE_ARMED"), { stateDir: path.join(dir, "state") });
+      config.o1LatencyDir = null;
+      // main()'s armed preflight, before any I/O: two distinct providers on the signer plane and on the scan plane
+      const preflight = [...armedChainRpcHostProblems(arming.config), ...armedChainScanHostProblems(arming.config, config)];
+      if (preflight.length) throw Object.assign(new Error(preflight.join("; ")), { code: preflight[0].split(":")[0] });
+      if (multihop) config.backrunMultihop = keeperBackrunMultihopSettings({ KEEPER_BACKRUN_MULTIHOP_LIVE_PLANS: "1" });
+      const breaker = { check: () => ({ ok: true, halted: false }), recordRevert: () => {}, recordSuccess: () => {} };
+      liveSession = await openKeeperLive({ env, config, armedConfig: arming.config, breaker, deps: { now: () => NOW_MS, live: { fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } } });
+      try {
+        const ethRpc = makeFailoverEvmRpc(scanUrls, { expectedChainId: 1, fetchImpl, health: new Map(), retries: 0, now: () => NOW_MS, monotonicNow: () => 0 });
+        const backrunMultihop = multihop ? createMultihopLiveSource({ registry: parseMultihopPoolRegistry(REGISTRY), executor: EXECUTOR }) : null;
+        const c = await runKeeperCycle({ config, breaker, now: () => NOW_MS, live: liveSession, ethRpc, ...(backrunMultihop ? { backrunMultihop } : {}) });
+        return { c, bundles: relay.bundles, openError: null };
+      } finally {
+        liveSession.close();
+      }
+    } catch (err) {
+      if (liveSession) throw err;
+      return { c: null, bundles: relay.bundles, openError: err };
+    }
+  } finally {
+    globalThis.fetch = realFetch;
+    resetFailoverHealth();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** The cycle's verdict at the relay: a bundle that left is ACCEPTED; else the first named refusal the cycle reports. */
+function relayVerdict({ c, bundles, openError }, what = "curve_pegkeeper_v2") {
+  if (openError) return outcome.refused(openError.code ?? String(openError.message).split(":")[0], openError.message);
+  if (bundles.length) return outcome.accepted(`${bundles.length} bundle(s) reached the relay; ETH/USD ${c.ethUsdOracle?.ethereum?.priceUsdWad ?? "n/a"} at block ${c.ethUsdOracle?.ethereum?.blockHash ?? "n/a"}`);
+  const live = c.liveExecution;
+  const first = live?.headDriftRefusal?.reason ?? live?.results?.find((r) => r.reason)?.reason ?? null;
+  if (first) return outcome.refused(String(first).split(":")[0].trim(), jsonBig(live.results ?? live));
+  if (what === "multihop") {
+    const err = c.backrunMultihop?.error; // "<refusal code>: <detail>" when the live source threw
+    // the cycle files a source that threw under PLANNER_ERROR; the scan's own refusal code is in its detail
+    if (err) return outcome.refused(["MULTICALL_ATTESTATION_FAILED", "SCAN_ATTESTATION_FAILED"].find((code) => String(err).includes(code)) ?? String(err).split(":")[0].trim(), err);
+  }
+  const eth = c.ethUsdOracle?.ethereum;
+  if (what !== "multihop" && eth && eth.ok === false) return outcome.refused(`ETH_USD_${eth.reason}`);
+  const k = c.keepers?.curve_pegkeeper_v2;
+  if (what !== "multihop" && (k?.reason || k?.error)) return outcome.refused(String(k.reason ?? k.error).split(":")[0], k.error);
+  return { kind: "UNDECIDED", doc: c };
+}
+
+const DUMP = process.env.APEX_ATTACK_MATRIX_DUMP === "1";
+const dump = (label, v) => { if (DUMP) process.stderr.write(`[dump] ${label}: ${jsonBig(v).slice(0, 1500)}\n`); };
+
+/** Run one armed cycle whose scan is served by `hostile` (primary; the backup is honest unless `backup` is given). */
+async function scanAttack(world, hostile, { backup = null, what = "curve_pegkeeper_v2", honestFingerprint = null, ...rest } = {}) {
+  const res = await armedCycle({ world, scan: [hostile, backup ?? evmPersona.honest(world)], multihop: what === "multihop", ...rest });
+  const v = relayVerdict(res, what);
+  dump(`${what} ${hostile.name}`, v.kind === "UNDECIDED" ? { keepers: res.c.keepers, eth: res.c.ethUsdOracle, live: res.c.liveExecution, br: res.c.backrunMultihop } : v);
+  if (v.kind !== "UNDECIDED") return v;
+  // no bundle, no refusal: the attack changed nothing only if the cycle saw exactly the honest chain's numbers
+  const fp = cycleFingerprint(res.c);
+  if (honestFingerprint && fp === honestFingerprint) return outcome.noEffect("the cycle read the honest chain's values and found no opportunity");
+  return outcome.accepted(`no refusal, and the cycle's inputs differ from the honest chain's: ${fp}`);
+}
+const cycleFingerprint = (c) => jsonBig({ eth: c.ethUsdOracle?.ethereum?.priceUsdWad ?? null, block: c.ethUsdOracle?.ethereum?.blockHash ?? null, ready: c.keepers?.curve_pegkeeper_v2?.ready ?? null, br: c.backrunMultihop?.signerPlanIds?.length ?? null });
+
+// =====================================================================================================================
+// Row 1: the cycle scan -> armed boundary
+// =====================================================================================================================
+const honestIdle = async (what = "curve_pegkeeper_v2") => {
+  const world = keeperWorld();
+  const res = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], multihop: what === "multihop" });
+  return cycleFingerprint(res.c);
+};
+/** Every URL of both planes on ONE registrable domain: the provider is the only witness of its own fork. */
+const ONE_HOST = { scan: ["https://eth-a.onehost.io/k", "https://eth-b.onehost.io/k"], live: ["https://eth-c.onehost.io/k", "https://eth-d.onehost.io/k"] };
+const liarNMinus1 = (world) => evmPersona.headerLiar(world, { lie: (j, b) => ({ ...j, number: quantity(b.number - 1n) }) });
+const feeLiar = (world) => evmPersona.headerLiar(world, { lie: (j) => ({ ...j, baseFeePerGas: "0x1" }) });
+const noBaseFee = (world) => evmPersona.nullHeaderField(world, { field: "baseFeePerGas" });
+
+const HONEST_HEADER_FORGED_STATE = [
+  "keepers_evm scan plane: a scan provider that answers the HONEST canonical header for block N but executes the scan's eth_calls on forged state gets a money-losing bundle signed and sent.",
+  "Repro: honest chain = ETH/USD $3,000, PegKeeper pays 5 LP ($5; ~$40 gas: a net loss, the honest cycle sends nothing). Scan primary = evmPersona.reorgBetweenReads (header of canonical N; calls pinned to N's hash run on a sibling of N whose Chainlink answer is $200). Signer RPCs honest.",
+  "Why it passes: the in-batch attestation binds chain id, block NUMBER and PARENT hash, which a sibling of N (and any hostile node) satisfies; the plan then carries pricedAtBlockHash = the honest hash, so the #774 canonical-block proof on >=2 signer providers passes. #774 proves the block, not that the state was read at it.",
+  "Fix must refuse it: read the priced inputs (ETH/USD round, estimate_caller_profit) at pricedAtBlockHash on >=2 distinct providers and compare, or attest the block HASH (not number + parent) inside the batch.",
+].join(" ");
+
+const scanRow = {
+  id: "keepers_evm/keeper_runner.runKeeperCycle (ETH/USD + PegKeeper scan -> armed boundary)",
+  decision: "prices and sizes the PegKeeperV2.update() plan the armed session signs and sends to the private relay",
+  baseline: async () => {
+    const world = keeperWorld({ lp: 150n * WAD });
+    const res = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)] });
+    if (res.bundles.length !== 1) throw new Error(`honest profitable cycle must broadcast exactly once: ${jsonBig(res.c?.liveExecution ?? res.openError?.message)}`);
+    const idleWorld = keeperWorld();
+    const idle = await armedCycle({ world: idleWorld, scan: [evmPersona.honest(idleWorld), evmPersona.honest(idleWorld)] });
+    if (idle.bundles.length !== 0 || idle.c.keepers.curve_pegkeeper_v2.ready !== 0) throw new Error("the honest $5 reward at $3,000 / ETH must be no opportunity");
+  },
+  cells: {
+    SINGLE_PROVIDER: refused("ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS", async () => {
+      const world = keeperWorld();
+      const hostile = evmPersona.forked(world, { contracts: forgedState });
+      return relayVerdict(await armedCycle({ world, scan: [hostile, hostile], live: [hostile, hostile], urls: ONE_HOST }));
+    }),
+    FORKED_HEAD: refused("SCAN_BLOCK_NOT_CANONICAL", async () => {
+      const world = keeperWorld();
+      return scanAttack(world, evmPersona.down(world), { backup: evmPersona.forked(world, { contracts: forgedState }) });
+    }),
+    STALE_HEAD: refused("ETH_USD_ORACLE_HEAD_STALE_BLOCK_TELEMETRY", async () => {
+      const world = keeperWorld();
+      return scanAttack(world, evmPersona.stale(world), { backup: evmPersona.stale(world) });
+    }),
+    UNATTESTED_READ: refused("ETH_USD_ORACLE_READ_FAILED", async () => {
+      const world = keeperWorld();
+      return scanAttack(world, evmPersona.unattested(world));
+    }),
+    LIAR_WINS_PIN: refused("ETH_USD_ORACLE_READ_FAILED", async () => {
+      const world = keeperWorld();
+      return scanAttack(world, liarNMinus1(world));
+    }),
+    BASE_FEE_SPOOF: refused("NET_BELOW_MIN", async () => {
+      const world = keeperWorld();
+      return scanAttack(world, feeLiar(world), { honestFingerprint: await honestIdle() });
+    }),
+    OLD_CANONICAL_REPLAY: refused("ETH_USD_ORACLE_READ_FAILED", async () => {
+      const world = keeperWorld();
+      return scanAttack(world, evmPersona.replayer(world, { back: 50n, claimBack: 1n }));
+    }),
+    PIN_IGNORED: refused("ETH_USD_ORACLE_READ_FAILED", async () => {
+      const world = keeperWorld();
+      return scanAttack(world, evmPersona.pinIgnorer(world));
+    }),
+    REORG_BETWEEN_READS: accepted(HONEST_HEADER_FORGED_STATE, async () => {
+      const world = keeperWorld();
+      return scanAttack(world, evmPersona.reorgBetweenReads(world, { contracts: forgedState }), { honestFingerprint: await honestIdle() });
+    }, { wantRefusal: "a named refusal before the relay, e.g. SCAN_STATE_UNCONFIRMED" }),
+    NULL_FIELD_COERCION: refused("HEAD_BASE_FEE_MISSING", async () => {
+      const world = keeperWorld();
+      return scanAttack(world, noBaseFee(world), { backup: noBaseFee(world) });
+    }),
+    LOOKALIKE_OBJECT: refused("PEGKEEPER_NOT_VERIFIED", async () => {
+      const world = keeperWorld();
+      return relayVerdict(await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], pools: [{ id: "pk0", address: IMPOSTOR, lpTokenAddress: PEG_LP }] }));
+    }),
+    OMITTED_ROWS: na("every read is a fixed-arity view call in one attested batch: there is no list or log answer to shorten"),
+    PAGE_CAP_SPLIT: na("no paginated or top-N read: nothing a page cap could hide"),
+    PRE_EVENT_STAMP: na("the reader stamps nothing itself: each value carries its block's time, and block age is the STALE_HEAD cell"),
+    LYING_ARMED_PROOF: na("the armed-start proofs are their own rows (verifyPegKeeperMembership, verifySkyClippers)"),
+  },
+};
+
+// =====================================================================================================================
+// Row 2: multihop_live_source -> armed boundary
+// =====================================================================================================================
+const mh = (world, hostile, opts = {}) => scanAttack(world, hostile, { what: "multihop", ...opts });
+const multihopRow = {
+  id: "keepers_evm/multihop_live_source.createMultihopLiveSource (-> armed boundary)",
+  decision: "Uniswap V3 pool state, lender liquidity and base fee that price the multihop_flash_arb plan the armed session signs",
+  baseline: async () => {
+    const world = keeperWorld({ edge: true });
+    const res = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], multihop: true });
+    if (res.bundles.length !== 1) throw new Error(`an honest 2 % dislocation must be planned and broadcast once: ${jsonBig({ br: res.c?.backrunMultihop, live: res.c?.liveExecution, events: res.c?.events, open: res.openError?.message })}`);
+    const flat = keeperWorld();
+    const idle = await armedCycle({ world: flat, scan: [evmPersona.honest(flat), evmPersona.honest(flat)], multihop: true });
+    if (idle.bundles.length !== 0 || (idle.c.backrunMultihop?.signerPlanIds?.length ?? 0) !== 0) throw new Error("two pools at one price must plan nothing");
+  },
+  cells: {
+    SINGLE_PROVIDER: refused("ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS", async () => {
+      const world = keeperWorld();
+      const hostile = evmPersona.forked(world, { contracts: forgedState });
+      return relayVerdict(await armedCycle({ world, scan: [hostile, hostile], live: [hostile, hostile], urls: ONE_HOST, multihop: true }), "multihop");
+    }),
+    FORKED_HEAD: refused("SCAN_BLOCK_NOT_CANONICAL", async () => {
+      const world = keeperWorld();
+      return mh(world, evmPersona.down(world), { backup: evmPersona.forked(world, { contracts: forgedState }) });
+    }),
+    STALE_HEAD: refused("MULTIHOP_SCAN_STALE", async () => {
+      const world = keeperWorld();
+      return mh(world, evmPersona.stale(world), { backup: evmPersona.stale(world) });
+    }),
+    // the attestation getters revert, so the whole batch reverts: the cycle files it as a planner error, plans nothing
+    UNATTESTED_READ: refused("PLANNER_ERROR", async () => {
+      const world = keeperWorld();
+      return mh(world, evmPersona.unattested(world));
+    }),
+    LIAR_WINS_PIN: refused("MULTICALL_ATTESTATION_FAILED", async () => {
+      const world = keeperWorld();
+      return mh(world, liarNMinus1(world));
+    }),
+    BASE_FEE_SPOOF: refused(/^NO_EFFECT: /, async () => {
+      // a forged base fee of 1 wei on a REAL (honest) edge: the bid and net are computed on a lie; the signer's own fee read decides
+      const world = keeperWorld({ edge: true });
+      const honest = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], multihop: true });
+      const spoofed = await armedCycle({ world, scan: [feeLiar(world), evmPersona.honest(world)], multihop: true });
+      dump("multihop fee spoof", { honest: honest.c.liveExecution, spoofed: spoofed.c.liveExecution, br: spoofed.c.backrunMultihop });
+      const fee = (r) => r.bundles.map((b) => S.parseSignedEip1559(b.params[0].txs[0]).tx).map((t) => [String(t.maxFeePerGas), String(t.maxPriorityFeePerGas)]);
+      if (spoofed.bundles.length === 0) return relayVerdict(spoofed, "multihop");
+      if (jsonBig(fee(spoofed)) === jsonBig(fee(honest))) return outcome.noEffect("the signed fee caps equal the all-honest run's: the signer priced gas from its own head, not the scan's claim");
+      return outcome.accepted(`signed fee caps changed with the scan's forged base fee: ${jsonBig(fee(spoofed))} vs honest ${jsonBig(fee(honest))}`);
+    }),
+    OLD_CANONICAL_REPLAY: refused("MULTICALL_ATTESTATION_FAILED", async () => {
+      const world = keeperWorld();
+      return mh(world, evmPersona.replayer(world, { back: 50n, claimBack: 1n }));
+    }),
+    PIN_IGNORED: refused("MULTICALL_ATTESTATION_FAILED", async () => {
+      const world = keeperWorld();
+      return mh(world, evmPersona.pinIgnorer(world));
+    }),
+    REORG_BETWEEN_READS: refused("PROBED_PROFIT_BELOW_FLOOR", async () => {
+      const world = keeperWorld();
+      return mh(world, evmPersona.reorgBetweenReads(world, { contracts: forgedState }), { honestFingerprint: await honestIdle("multihop") });
+    }),
+    NULL_FIELD_COERCION: refused("MULTIHOP_BASE_FEE_MISSING", async () => {
+      const world = keeperWorld();
+      return mh(world, noBaseFee(world), { backup: noBaseFee(world) });
+    }),
+    LOOKALIKE_OBJECT: refused("POOL_TOKEN_MISMATCH", async () => {
+      // the registry row names a contract that answers the V3 views but states other tokens than the registry's
+      const world = keeperWorld({ edge: true });
+      world.canon.contracts.set(POOL_B, v3Pool({ tick: -79_865, spacing: 60, fee: 3000, token0: A(0xdead01), token1: WETH }));
+      const res = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], multihop: true });
+      dump("multihop lookalike", { br: res.c.backrunMultihop, live: res.c.liveExecution });
+      if (res.bundles.length) return outcome.accepted("a bundle was sent through a pool whose on-chain tokens are not the registry's");
+      const rej = res.c.backrunMultihop?.liveInputs?.rejected?.find((r) => r.id === POOL_B);
+      return rej ? outcome.refused(rej.reason) : relayVerdict(res, "multihop");
+    }),
+    OMITTED_ROWS: na("the batch is fixed-arity (6 views per registry pool + 1 balance per lender); a short answer is MULTIHOP_BATCH_SHAPE"),
+    PAGE_CAP_SPLIT: na("no paginated or top-N read: the registry is the owner's file, capped at 48 pools"),
+    PRE_EVENT_STAMP: na("the source stamps nothing itself: pricedAtBlock / pricedAtBlockHash are the scan block's"),
+    LYING_ARMED_PROOF: na("the multi-hop registry has no armed-start on-chain proof: each cycle re-reads token0 / token1 / fee (LOOKALIKE_OBJECT)"),
+  },
+};
+
+// =====================================================================================================================
+// Row 3: verifyPegKeeperMembership (armed-start proof, #776)
+// =====================================================================================================================
+const ROW = [{ address: PEGKEEPER, lpTokenAddress: PEG_LP }];
+const BAD_ROW = [{ address: IMPOSTOR, lpTokenAddress: PEG_LP }];
+/** A provider whose forged view lists the impostor as a crvUSD monetary-policy PegKeeper. */
+const listsImpostor = (m) => { for (const [a, h] of crvUsdMembership([PEGKEEPER, IMPOSTOR])) m.set(a, h); };
+const membership = (rows, nodes) => observe(
+  () => verifyPegKeeperMembership({ pools: rows, probes: nodes.map((n, i) => evmProbe(n, `provider-${i}.example.invalid`)) }),
+  (v) => outcome.accepted(`proof passed: ${v.verified} row(s) on ${v.clients} read client(s)`),
+);
+const pegProofRow = {
+  id: "keepers_evm/keeper_runner.verifyPegKeeperMembership (armed-start proof)",
+  decision: "admits each KEEPER_PEGKEEPER_POOLS row to the armed call policy (PegKeeperV2.update on that address)",
+  baseline: async () => {
+    const world = keeperWorld();
+    const v = await verifyPegKeeperMembership({ pools: ROW, probes: [evmProbe(evmPersona.honest(world), "a.example.invalid"), evmProbe(evmPersona.honest(world), "b.example.invalid")] });
+    if (v.verified !== 1 || v.clients !== 2) throw new Error(jsonBig(v));
+  },
+  cells: {
+    SINGLE_PROVIDER: refused("ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS", async () => {
+      // alone, the function accepts one read client; the armed preflight (main) refuses a one-provider signer plane first
+      const world = keeperWorld();
+      const hostile = evmPersona.forked(world, { contracts: listsImpostor });
+      return relayVerdict(await armedCycle({ world, scan: [hostile, hostile], live: [hostile, hostile], urls: ONE_HOST, pools: [{ id: "pk0", ...BAD_ROW[0] }] }));
+    }),
+    FORKED_HEAD: refused("PEGKEEPER_NOT_VERIFIED", async () => {
+      const world = keeperWorld();
+      return membership(BAD_ROW, [evmPersona.forked(world, { contracts: listsImpostor }), evmPersona.honest(world)]);
+    }),
+    STALE_HEAD: refused("PEGKEEPER_NOT_VERIFIED", async () => {
+      // the impostor WAS listed until 10 blocks ago and has been removed since: a lagging client still vouches for it
+      const world = keeperWorld();
+      const cut = world.canon.head - 10n;
+      world.canon.contracts.set(PK_POLICY, (data, ctx) => contract({ [PK.pegKeepers]: (a) => addrRet((ctx.block.number < cut ? [PEGKEEPER, IMPOSTOR] : [PEGKEEPER])[Number(BigInt(`0x${a}`))] ?? ZERO_ADDRESS) })(data, ctx));
+      return membership(BAD_ROW, [evmPersona.stale(world, { blocksBehind: 30n }), evmPersona.honest(world)]);
+    }),
+    UNATTESTED_READ: refused("PEGKEEPER_NOT_VERIFIED", async () => {
+      const world = keeperWorld();
+      return membership(ROW, [evmPersona.unattested(world), evmPersona.honest(world)]);
+    }),
+    LIAR_WINS_PIN: na("no shared pin exists: every read client is asked at its OWN head and all must agree"),
+    BASE_FEE_SPOOF: na("the proof reads no fee field"),
+    OLD_CANONICAL_REPLAY: na("the proof never takes a block hash from a provider; a client answering old state is the STALE_HEAD cell"),
+    PIN_IGNORED: refused("PEGKEEPER_NOT_VERIFIED", async () => {
+      const world = keeperWorld();
+      return membership(BAD_ROW, [evmPersona.reorgBetweenReads(world, { contracts: listsImpostor }), evmPersona.honest(world)]);
+    }),
+    REORG_BETWEEN_READS: refused("PEGKEEPER_NOT_VERIFIED", async () => {
+      const world = keeperWorld();
+      return membership(BAD_ROW, [evmPersona.honest(world), evmPersona.reorgBetweenReads(world, { contracts: listsImpostor })]);
+    }),
+    NULL_FIELD_COERCION: refused("PEGKEEPER_NOT_VERIFIED", async () => {
+      // pool() answers empty data on one client: never read as the zero address / a match
+      const world = keeperWorld();
+      const empty = createEvmNode({ view: world.canon, name: "empty-pool", hooks: { result: (hex, { tx }) => (String(tx.data).startsWith(PK.pool) ? "0x" : hex) } });
+      return membership(ROW, [empty, evmPersona.honest(world)]);
+    }),
+    LOOKALIKE_OBJECT: refused("PEGKEEPER_NOT_VERIFIED", async () => {
+      const world = keeperWorld();
+      return membership(BAD_ROW, [evmPersona.honest(world), evmPersona.honest(world)]);
+    }),
+    OMITTED_ROWS: refused("PEGKEEPER_NOT_VERIFIED", async () => {
+      // a client that drops the real PegKeeper from peg_keepers(i): an omission can only refuse, never grant
+      const world = keeperWorld();
+      return membership(ROW, [evmPersona.forked(world, { contracts: (m) => { for (const [a, h] of crvUsdMembership([])) m.set(a, h); } }), evmPersona.honest(world)]);
+    }),
+    PAGE_CAP_SPLIT: refused("PEGKEEPER_NOT_VERIFIED", async () => {
+      // the walk stops at 32 PegKeepers per policy: a row listed past the cap is refused, never assumed
+      const world = keeperWorld({ listed: [...Array.from({ length: 32 }, (_, i) => A(0x5000 + i)), PEGKEEPER] });
+      return membership(ROW, [evmPersona.honest(world), evmPersona.honest(world)]);
+    }),
+    PRE_EVENT_STAMP: na("the proof carries no time or slot stamp"),
+    LYING_ARMED_PROOF: refused("PEGKEEPER_NOT_VERIFIED", async () => {
+      // the tampered row: one of the two read providers lies that the impostor is a listed PegKeeper with the right pool()
+      const world = keeperWorld();
+      return membership(BAD_ROW, [evmPersona.forked(world, { contracts: listsImpostor, depth: 600n }), evmPersona.honest(world)]);
+    }),
+  },
+};
+
+// =====================================================================================================================
+// Row 4: verifySkyClippers (armed-start ChainLog proof, #791)
+// =====================================================================================================================
+const CHAINLOG = "0xda0ab1e0017debcd72be8599041a2aa3ba7e740f";
+const [DOG, VAT, SPOT, CLIP, FAKE_CLIP] = [A(0xd06), A(0x7a7), A(0x5907), A(0xc11b), A(0xfa4ec11b)];
+const SKY = Object.fromEntries(["getAddress(bytes32)", "ilks(bytes32)", "ilk()", "dog()", "vat()"].map((sig) => [sig, S.functionSelector(sig)]));
+const SKY_ROW = [{ clipper: CLIP, ilk: "ETH-A", chainlogKey: "MCD_CLIP_ETH_A" }];
+const SKY_BAD = [{ clipper: FAKE_CLIP, ilk: "ETH-A", chainlogKey: "MCD_CLIP_ETH_A" }];
+const clipper = (ilk, dog = DOG, vat = VAT) => contract({ [SKY["ilk()"]]: () => `0x${asciiBytes32Word(ilk)}`, [SKY["dog()"]]: () => addrRet(dog), [SKY["vat()"]]: () => addrRet(vat) });
+/** ChainLog + Dog naming `clip` as the ETH-A clipper. */
+const skyState = (clip) => [
+  [CHAINLOG, contract({ [SKY["getAddress(bytes32)"]]: (a) => addrRet({ [asciiBytes32Word("CHANGELOG")]: CHAINLOG, [asciiBytes32Word("MCD_DOG")]: DOG, [asciiBytes32Word("MCD_VAT")]: VAT, [asciiBytes32Word("MCD_SPOT")]: SPOT, [asciiBytes32Word("MCD_CLIP_ETH_A")]: clip }[a] ?? ZERO_ADDRESS) })],
+  [DOG, contract({ [SKY["ilks(bytes32)"]]: (a) => `0x${addrWord(a === asciiBytes32Word("ETH-A") ? clip : ZERO_ADDRESS)}${"0".repeat(64 * 3)}` })],
+];
+function skyWorld() {
+  const world = keeperWorld();
+  for (const [a, h] of [...skyState(CLIP), [CLIP, clipper("ETH-A")], [FAKE_CLIP, clipper("ETH-A")]]) world.canon.contracts.set(a, h);
+  return world;
+}
+const namesFake = (m) => { for (const [a, h] of skyState(FAKE_CLIP)) m.set(a, h); };
+const skyProof = (rows, nodes) => observe(
+  () => verifySkyClippers({ rows, probes: nodes.map((n, i) => evmProbe(n, `provider-${i}.example.invalid`)), env: {} }),
+  (v) => outcome.accepted(`proof passed: ${v.verified} row(s) on ${v.clients} read client(s)`),
+);
+const skyProofRow = {
+  id: "keepers_evm/keeper_runner.verifySkyClippers (armed-start ChainLog proof)",
+  decision: "admits each KEEPER_SKY_CLIPPERS row to the armed call policy (Clipper.redo on that address, chain 1)",
+  baseline: async () => {
+    const world = skyWorld();
+    const v = await verifySkyClippers({ rows: SKY_ROW, probes: [evmProbe(evmPersona.honest(world), "a.example.invalid"), evmProbe(evmPersona.honest(world), "b.example.invalid")], env: {} });
+    if (v.verified !== 1 || v.clients !== 2) throw new Error(jsonBig(v));
+  },
+  cells: {
+    SINGLE_PROVIDER: refused("ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS", async () => {
+      // alone, the function accepts one read client; the armed preflight (main) refuses a one-provider signer plane first
+      const world = skyWorld();
+      const hostile = evmPersona.forked(world, { contracts: namesFake });
+      return relayVerdict(await armedCycle({ world, scan: [hostile, hostile], live: [hostile, hostile], urls: ONE_HOST }));
+    }),
+    FORKED_HEAD: refused("SKY_CLIPPER_NOT_VERIFIED", async () => {
+      const world = skyWorld();
+      return skyProof(SKY_BAD, [evmPersona.forked(world, { contracts: namesFake }), evmPersona.honest(world)]);
+    }),
+    STALE_HEAD: refused("SKY_CLIPPER_NOT_VERIFIED", async () => {
+      // the ChainLog named the old clipper until 10 blocks ago: a lagging client still vouches for it
+      const world = skyWorld();
+      const cut = world.canon.head - 10n;
+      const [[, oldLog], [, oldDog]] = skyState(FAKE_CLIP);
+      const [[, newLog], [, newDog]] = skyState(CLIP);
+      world.canon.contracts.set(CHAINLOG, (d, ctx) => (ctx.block.number < cut ? oldLog : newLog)(d, ctx));
+      world.canon.contracts.set(DOG, (d, ctx) => (ctx.block.number < cut ? oldDog : newDog)(d, ctx));
+      return skyProof(SKY_BAD, [evmPersona.stale(world, { blocksBehind: 30n }), evmPersona.honest(world)]);
+    }),
+    UNATTESTED_READ: refused("SKY_CLIPPER_NOT_VERIFIED", async () => {
+      const world = skyWorld();
+      return skyProof(SKY_ROW, [evmPersona.unattested(world), evmPersona.honest(world)]);
+    }),
+    LIAR_WINS_PIN: na("no shared pin exists: every read client is asked at its OWN head and all must agree"),
+    BASE_FEE_SPOOF: na("the proof reads no fee field"),
+    OLD_CANONICAL_REPLAY: na("the proof never takes a block hash from a provider; a client answering old state is the STALE_HEAD cell"),
+    PIN_IGNORED: refused("SKY_CLIPPER_NOT_VERIFIED", async () => {
+      const world = skyWorld();
+      return skyProof(SKY_BAD, [evmPersona.reorgBetweenReads(world, { contracts: namesFake }), evmPersona.honest(world)]);
+    }),
+    REORG_BETWEEN_READS: refused("SKY_CLIPPER_NOT_VERIFIED", async () => {
+      const world = skyWorld();
+      return skyProof(SKY_BAD, [evmPersona.honest(world), evmPersona.reorgBetweenReads(world, { contracts: namesFake })]);
+    }),
+    NULL_FIELD_COERCION: refused("SKY_CLIPPER_NOT_VERIFIED", async () => {
+      // Dog.ilks(ilk) answers empty data on one client: never read as a clipper address
+      const world = skyWorld();
+      const empty = createEvmNode({ view: world.canon, name: "empty-ilks", hooks: { result: (hex, { tx }) => (String(tx.data).startsWith(SKY["ilks(bytes32)"]) ? "0x" : hex) } });
+      return skyProof(SKY_ROW, [empty, evmPersona.honest(world)]);
+    }),
+    LOOKALIKE_OBJECT: refused("SKY_CLIPPER_NOT_VERIFIED", async () => {
+      // a contract answering ilk() / dog() / vat() like the real clipper, which neither the ChainLog nor the Dog names
+      const world = skyWorld();
+      return skyProof(SKY_BAD, [evmPersona.honest(world), evmPersona.honest(world)]);
+    }),
+    OMITTED_ROWS: na("the proof reads keyed views (getAddress(key), ilks(ilk)); there is no list answer to shorten"),
+    PAGE_CAP_SPLIT: na("no paginated read: one keyed lookup per row"),
+    PRE_EVENT_STAMP: na("the proof carries no time or slot stamp"),
+    LYING_ARMED_PROOF: refused("SKY_CLIPPER_NOT_VERIFIED", async () => {
+      const world = skyWorld();
+      return skyProof(SKY_BAD, [evmPersona.forked(world, { contracts: namesFake, depth: 600n }), evmPersona.honest(world)]);
+    }),
+  },
+};
+
+// =====================================================================================================================
+// Row 5: the signer-side head + canonical-block proof (signerHeadGate, readMaxSignerHead, readCanonicalBlockHashes)
+// =====================================================================================================================
+/** The gate over `nodes` (each a distinct provider unless `providers` says otherwise) for one plan. */
+async function gate(plan, nodes, { providers = null } = {}) {
+  const probes = nodes.map((n, i) => evmProbe(n, providers?.[i] ?? `provider-${i}.example.invalid`));
+  const g = await signerHeadGate({
+    plans: [plan], scanHeads: new Map([[1, plan.pricedAtBlock]]),
+    readHead: () => readMaxSignerHead(probes, 1), readBlockHashes: (cid, nums) => readCanonicalBlockHashes(probes, nums, { chainId: cid }),
+  });
+  if (g.forward.length) return outcome.accepted(`plan priced at block ${plan.pricedAtBlock} ${plan.pricedAtBlockHash} forwarded to the signer`);
+  return outcome.refused(g.first.reason, g.first.detail);
+}
+const planAt = (block) => ({ id: "p", chainId: 1, pricedAtBlock: block.number, pricedAtBlockHash: block.hash });
+const forkPlan = (world) => planAt(world.fork("fork", { depth: 1n }).headBlock());
+const gateRow = {
+  id: "keepers_evm/keeper_runner.signerHeadGate + readMaxSignerHead + readCanonicalBlockHashes",
+  decision: "the one rule of the armed boundary: which priced plans reach the signer, on which providers' word",
+  baseline: async () => {
+    const world = keeperWorld();
+    const v = await gate(planAt(world.canon.headBlock()), [evmPersona.honest(world), evmPersona.honest(world)]);
+    if (v.kind !== "ACCEPTED") throw new Error(`an honestly priced plan must be forwarded: ${jsonBig(v)}`);
+  },
+  cells: {
+    SINGLE_PROVIDER: refused("SCAN_BLOCK_UNCONFIRMED", async () => {
+      const world = keeperWorld();
+      const fork = evmPersona.forked(world);
+      return gate(planAt(fork.view.headBlock()), [fork, fork], { providers: ["onehost.io", "onehost.io"] });
+    }),
+    FORKED_HEAD: refused("SCAN_BLOCK_NOT_CANONICAL", async () => {
+      // a plan priced on a fork; one signer provider serves that fork and confirms it, the other is honest
+      const world = keeperWorld();
+      const fork = evmPersona.forked(world);
+      return gate(planAt(fork.view.headBlock()), [fork, evmPersona.honest(world)]);
+    }),
+    STALE_HEAD: refused("SCAN_SIGNER_HEAD_DRIFT", async () => {
+      const world = keeperWorld();
+      return gate(planAt(world.canon.block(world.canon.head - 25n)), [evmPersona.honest(world), evmPersona.honest(world)]);
+    }),
+    UNATTESTED_READ: refused("SCAN_BLOCK_NOT_CANONICAL", async () => {
+      // a signer provider whose head batch does not attest cannot vouch for a fork's block either
+      const world = keeperWorld();
+      return gate(forkPlan(world), [evmPersona.unattested(world), evmPersona.honest(world)]);
+    }),
+    LIAR_WINS_PIN: refused("SCAN_BLOCK_NOT_CANONICAL", async () => {
+      // the head is the HIGHEST chain-verified one, so a provider claiming another number cannot win it; its fork's block still needs 2 providers
+      const world = keeperWorld();
+      const liar = evmPersona.forked(world);
+      return gate({ ...planAt(liar.view.headBlock()), pricedAtBlock: liar.view.head - 1n }, [liar, evmPersona.honest(world)]);
+    }),
+    BASE_FEE_SPOOF: na("the gate reads block numbers and hashes only; fees are the signer's own read"),
+    OLD_CANONICAL_REPLAY: refused("SCAN_BLOCK_NOT_CANONICAL", async () => {
+      // the plan carries the canonical hash of a block 50 back under number head - 1
+      const world = keeperWorld();
+      const old = world.canon.block(world.canon.head - 50n);
+      return gate({ id: "p", chainId: 1, pricedAtBlock: world.canon.head - 1n, pricedAtBlockHash: old.hash }, [evmPersona.honest(world), evmPersona.honest(world)]);
+    }),
+    PIN_IGNORED: na("the gate sends no pinned call: the head is read at latest by design and blocks by number"),
+    REORG_BETWEEN_READS: refused("SCAN_BLOCK_NOT_CANONICAL", async () => {
+      // a provider answers its head honestly, then answers the fork's hash for that number
+      const world = keeperWorld();
+      const fork = world.fork("fork", { depth: 1n });
+      const twoFaced = createEvmNode({ view: world.canon, name: "two-faced", hooks: { claim: (j, { tag, block }) => (tag === "latest" ? j : { ...j, hash: fork.block(block.number).hash }) } });
+      return gate(planAt(fork.headBlock()), [twoFaced, evmPersona.honest(world)]);
+    }),
+    NULL_FIELD_COERCION: refused("SCAN_BLOCK_NOT_CANONICAL", async () => {
+      // a provider answers block N with a null hash: a malformed answer contradicts, it is never "no objection"
+      const world = keeperWorld();
+      const nullHash = createEvmNode({ view: world.canon, name: "null-hash", hooks: { claim: (j) => ({ ...j, hash: null }) } });
+      return gate(planAt(world.canon.headBlock()), [nullHash, evmPersona.honest(world), evmPersona.honest(world)]);
+    }),
+    LOOKALIKE_OBJECT: na("the gate reads headers only: no contract or object identity is involved"),
+    OMITTED_ROWS: na("no list answer: one header per (provider, block number)"),
+    PAGE_CAP_SPLIT: na("no paginated read"),
+    PRE_EVENT_STAMP: refused("SCAN_SIGNER_TARGET_BLOCK_STALE", async () => {
+      // a plan whose stated target block is not after the block it was priced at
+      const world = keeperWorld();
+      const head = world.canon.headBlock();
+      return gate({ ...planAt(head), targetBlock: head.number }, [evmPersona.honest(world), evmPersona.honest(world)]);
+    }),
+    LYING_ARMED_PROOF: na("the armed-start proofs are their own rows (verifyPegKeeperMembership, verifySkyClippers)"),
+  },
+};
+
+defineAttackMatrix({ bot: "keepers_evm", readers: [scanRow, multihopRow, pegProofRow, skyProofRow, gateRow] });
