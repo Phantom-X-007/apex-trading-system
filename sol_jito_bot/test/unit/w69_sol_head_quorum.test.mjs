@@ -138,6 +138,22 @@ test("5. a missing answer is never agreement: no / null / non-boolean confirmati
   await assert.rejects(client([solPersona.honest(w)]).fetchChainHead("confirmed"), refusal("HEAD_QUORUM_UNMET"));
 });
 
+test("5b. an isBlockhashValid 'true' without its own context.slot >= the confirmed slot is no confirmation (review fix)", async () => {
+  const w = world();
+  const behind = () => solPersona.stale(w, { slotsBehind: 1 });
+  const confirmed = HEAD - 1; // the common (lower) slot the ahead provider is asked to confirm
+  const confirmWith = (context) => solPersona.liar(w, { lie: (m, out) => (m === "isBlockhashValid" ? { ...(context === undefined ? {} : { context }), value: true } : undefined) });
+  for (const context of [undefined, null, {}, { apiVersion: "2.2.7" }, { slot: null }, { slot: "x" }, { slot: 1.5 }, { slot: confirmed - 1 }, { slot: 0 }]) {
+    await assert.rejects(head([behind(), confirmWith(context)]), refusal("HEAD_QUORUM_UNMET"), `context ${JSON.stringify(context)}`);
+    await assert.rejects(head([confirmWith(context), behind()]), refusal("HEAD_QUORUM_UNMET"), `context ${JSON.stringify(context)} (swapped)`);
+  }
+  // honest: answered at the confirmed slot or past it (integer or integer string) is a confirmation
+  for (const slot of [confirmed, HEAD, String(HEAD)]) {
+    const got = await head([behind(), confirmWith({ slot })]);
+    assert.equal(got.slot, BigInt(confirmed));
+  }
+});
+
 test("latency: same slot = 1 parallel wave over both providers; one slot apart = exactly 1 more wave (isBlockhashValid only)", async () => {
   const w = world();
   const waves = async (nodes) => {
