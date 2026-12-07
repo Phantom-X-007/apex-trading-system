@@ -318,3 +318,79 @@ test("MarginFi stays refused and a feed plan is not executable until the liquida
   assert.equal(exec.ok, false);
   assert.equal(exec.reason, "EXECUTION_UNRESOLVED: NO_VERIFIED_ENCODER");
 });
+
+// ----------------------------------------------------------------------------------------------- W69 provider quorum
+
+/** A `providers`-shaped client (as createKlendFeedRpcClient builds) over per-provider mocks. */
+const quorumOf = (...mocks) => ({ providers: mocks.map((m, i) => ({ provider: `p${i}.invalid`, call: (method, params) => m.call(method, params) })), call: () => assert.fail("quorum reads never use the failover call") });
+/** A mock whose answers are rewritten by `edit(method, result)`. */
+const rewrite = (mock, edit) => ({ ...mock, call: async (m, p) => edit(m, await mock.call(m, p)) ?? (await mock.call(m, p)) });
+
+test("W69 KLend quorum 1. list reads: an obligation list that differs between providers is INDEX_INCOMPLETE (never 'absent'), in either position", async () => {
+  const acc = world({ obligation: scaledObligation(130n, 100n) });
+  const omit = rewrite(mockRpc(acc), (m, r) => (m === "getProgramAccounts" ? { ...r, value: [] } : undefined));
+  const extra = rewrite(mockRpc(acc), (m, r) => (m === "getProgramAccounts" ? { ...r, value: [...r.value, { pubkey: "11111111111111111111111111111112", account: r.value[0].account }] } : undefined));
+  for (const hostile of [omit, extra]) {
+    await assert.rejects(K.createKlendLiquidationFeed({ rpc: quorumOf(hostile, mockRpc(acc)) }).scan({ headSlot: SLOT }), { code: "INDEX_INCOMPLETE" });
+    await assert.rejects(K.createKlendLiquidationFeed({ rpc: quorumOf(mockRpc(acc), hostile) }).scan({ headSlot: SLOT }), { code: "INDEX_INCOMPLETE" });
+  }
+  // the same list, listed in another order, agrees (the list is a set)
+  const reordered = rewrite(mockRpc(acc), (m, r) => (m === "getProgramAccounts" ? { ...r, value: [...r.value].reverse() } : undefined));
+  const out = await K.createKlendLiquidationFeed({ rpc: quorumOf(reordered, mockRpc(acc)) }).scan({ headSlot: SLOT });
+  assert.equal(out.obligations.length, 1);
+});
+
+test("W69 KLend quorum 2. A vs B: a forged obligation or reserve is PROVIDER_DISAGREEMENT whichever provider serves it", async () => {
+  const honest = world({ obligation: scaledObligation(130n, 100n) });
+  const forgedObl = world({ obligation: scaledObligation(200n, 100n) });
+  const forgedReserve = world({ obligation: scaledObligation(130n, 100n), mutate: (m) => { const r = m.get(COLL); const d = Buffer.from(r.data); d[200] ^= 1; m.set(COLL, { ...r, data: d }); } });
+  for (const forged of [forgedObl, forgedReserve]) {
+    await assert.rejects(K.createKlendLiquidationFeed({ rpc: quorumOf(mockRpc(forged), mockRpc(honest)) }).scan({ headSlot: SLOT }), { code: "PROVIDER_DISAGREEMENT" });
+    await assert.rejects(K.createKlendLiquidationFeed({ rpc: quorumOf(mockRpc(honest), mockRpc(forged)) }).scan({ headSlot: SLOT }), { code: "PROVIDER_DISAGREEMENT" });
+  }
+});
+
+test("W69 KLend quorum 3. honest providers one slot apart agree at the lower slot; equivalent encodings agree", async () => {
+  const acc = world({ obligation: scaledObligation(130n, 100n) });
+  const out = await K.createKlendLiquidationFeed({ rpc: quorumOf(mockRpc(acc, { slot: SLOT + 1n }), mockRpc(acc)) }).scan({ headSlot: SLOT + 1n });
+  assert.equal(out.observedSlot, SLOT, "the lower common slot");
+  assert.equal(out.obligations.length, 1);
+  // same bytes, other encoding: non-canonical base64 tail bits and different lamports metadata
+  const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let flipped = 0;
+  const reenc = rewrite(mockRpc(acc), (m, r) => {
+    if (m !== "getMultipleAccounts") return undefined;
+    return { ...r, value: r.value.map((a) => {
+      if (!a) return a;
+      let s = a.data[0];
+      const pad = s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0;
+      if (pad) {
+        const i = B64.indexOf(s.at(-1 - pad));
+        s = `${s.slice(0, -1 - pad)}${B64[i ^ (pad === 2 ? 15 : 3)]}${"=".repeat(pad)}`;
+        flipped += 1;
+      }
+      return { ...a, data: [s, "base64"], lamports: 999 };
+    }) };
+  });
+  const same = await K.createKlendLiquidationFeed({ rpc: quorumOf(reenc, mockRpc(acc)) }).scan({ headSlot: SLOT });
+  assert.ok(flipped > 0);
+  assert.deepEqual(same.obligations, (await K.createKlendLiquidationFeed({ rpc: quorumOf(mockRpc(acc), mockRpc(acc)) }).scan({ headSlot: SLOT })).obligations);
+});
+
+test("W69 KLend quorum 4. a provider down once is asked again next scan; a missing answer or account is never agreement", async () => {
+  const acc = world({ obligation: scaledObligation(130n, 100n) });
+  let down = true;
+  const flaky = { call: async (m, p) => { if (down) throw new K.KlendFeedRefusal("RPC_FAILED", "HTTP 503"); return mockRpc(acc).call(m, p); } };
+  const feed = K.createKlendLiquidationFeed({ rpc: quorumOf(flaky, mockRpc(acc)) });
+  await assert.rejects(feed.scan({ headSlot: SLOT }), { code: "RPC_QUORUM_UNMET" });
+  down = false;
+  assert.equal((await feed.scan({ headSlot: SLOT })).obligations.length, 1);
+  // an account one provider answers null for is a disagreement, not "absent"
+  const hides = rewrite(mockRpc(acc), (m, r) => (m === "getMultipleAccounts" ? { ...r, value: r.value.map((a, i) => (i === 0 ? null : a)) } : undefined));
+  await assert.rejects(K.createKlendLiquidationFeed({ rpc: quorumOf(mockRpc(acc), hides) }).scan({ headSlot: SLOT }), { code: "PROVIDER_DISAGREEMENT" });
+  // one distinct provider (two URLs on one host) is no quorum: refused before any fetch
+  let fetches = 0;
+  const oneHost = K.createKlendFeedRpcClient({ rpcUrls: ["https://a.one-host.io/1", "https://b.one-host.io/2"], fetchImpl: async () => { fetches += 1; throw new Error("no"); } });
+  await assert.rejects(K.createKlendLiquidationFeed({ rpc: oneHost }).scan({ headSlot: SLOT }), { code: "RPC_QUORUM_UNMET" });
+  assert.equal(fetches, 0);
+});

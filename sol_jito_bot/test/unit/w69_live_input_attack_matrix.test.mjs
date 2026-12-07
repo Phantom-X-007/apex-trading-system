@@ -28,8 +28,8 @@ import { createSolLiveRuntime } from "../../sol_live_executor.mjs";
 import { solanaSignerFromSeed } from "../../sol_live_tx_signer.mjs";
 import { createSolanaReadOnlyRpcClient } from "../../sol_rpc_safety.mjs";
 import { FAKE_FALLBACK_RPC_URL, FAKE_RPC_URL, createFakeSolanaNetwork, seedFor } from "../helpers/fake_solana_network.mjs";
-import { accepted, defineAttackMatrix, na, observe, outcome, refused } from "../../../tests/node/live_input_attack_sim.mjs";
-import { createSolanaNode, createSolanaWorld, jitoTipFloorFetch, solPersona, solanaFetch, tipFloorRow } from "../../../tests/node/live_input_attack_sim_solana.mjs";
+import { defineAttackMatrix, na, observe, outcome, refused } from "../../../tests/node/live_input_attack_sim.mjs";
+import { SolTransportDown, createSolanaNode, createSolanaWorld, jitoTipFloorFetch, solPersona, solanaFetch, tipFloorRow } from "../../../tests/node/live_input_attack_sim_solana.mjs";
 
 const ENV0 = Object.freeze({ SOL_JITO_LIVE_ARMED: "0" });
 const SOL = 1_000_000_000n;
@@ -232,19 +232,6 @@ async function snapshotVerdict(nodes, opts = {}) {
   if (prodFp(r) === prodFp(honest)) return outcome.noEffect("the producer priced exactly the all-honest snapshot");
   return outcome.accepted(`${r.producedCount} opportunity(ies) produced (honest chain: ${honest.producedCount}), best net ${r.bestNetProfitLamports} lamports at snapshot slot ${r.snapshotSlot}`);
 }
-const SNAPSHOT_ONE_RPC = [
-  "sol_jito_bot live snapshot: fetchLivePoolSnapshot reads every pool, stake pool, KLend reserve and the Clock from ONE endpoint (createSnapshotRpcClient: SOL_JITO_SNAPSHOT_RPC_URLS is ordered failover, the next URL is asked only on an error).",
-  "Its slot checks (phase A / B skew, clock inside the chunk slots, head lag) all compare that endpoint with itself, so a consistent fork passes them. Repro: honest chain = JitoSOL on Orca at its stake-pool fair value (no round trip pays);",
-  "primary = a consistent fork at the same slots with the Orca pool ~2 % off fair. The producer emits KLend flash round-trip opportunities priced on the fork. The live path re-quotes, floors leg 2 on chain and simulates before any bundle, so the forged edge reverts rather than pays,",
-  "but forged state still crosses the reader. A fix must confirm the snapshot's account bytes at one slot on >= 2 distinct providers (or refuse).",
-].join(" ");
-const SNAPSHOT_STALE_ONE_RPC = [
-  "sol_jito_bot live snapshot: fetchLivePoolSnapshot decodes SysvarClock.unixTimestamp inside phase B yet never checks it against nowMs (doc.asOfMs = nowMs, the PC wall clock),",
-  "and its head lag is measured against its own endpoint's getSlot. Repro: Orca held a 2 % JitoSOL dislocation until 10 slots ago and is at fair value now (honest chain: 0 opportunities);",
-  "provider X (first on SOL_JITO_SNAPSHOT_RPC_URLS) lags 25 slots (~10 s); the runner hands the producer head HEAD-25. The scan-head plane of this cell is closed (fetchChainHead refuses",
-  "STALE_HEAD on [stale, honest], see the cross-plane test below), but fetchLivePoolSnapshot itself still reads slot HEAD-25 (Clock 10 s old) and the producer emits the closed dislocation.",
-  "A fix must bound SysvarClock.unixTimestamp against nowMs (SNAPSHOT_STALE) and take the snapshot head from >= 2 distinct providers.",
-].join(" ");
 const snapshotRow = {
   id: "sol_jito_bot/sol_jito_runner.createLiveSnapshotRefreshSource -> live_pool_snapshot_writer.fetchLivePoolSnapshot -> producer",
   decision: "pool, stake-pool and KLend reserve state the live producer prices KLend flash LST round trips from (lstOpportunities for the armed scanner)",
@@ -257,15 +244,18 @@ const snapshotRow = {
     if (!flat.ok || flat.producedCount !== 0) throw new Error(`a pool at fair value must produce nothing: ${jsonBig({ ok: flat.ok, reason: flat.reason, n: flat.producedCount })}`);
   },
   cells: {
-    SINGLE_PROVIDER: accepted(SNAPSHOT_ONE_RPC, async () => {
+    SINGLE_PROVIDER: refused("SNAPSHOT_QUORUM_UNMET", async () => {
+      // two URLs on one host are one provider: no quorum, whatever it serves
       const hostile = solPersona.forked(solWorld(), { edit: dislocate });
       return snapshotVerdict([hostile, hostile], { urls: ONE_HOST });
-    }, { wantRefusal: "a >= 2-provider snapshot quorum refusal" }),
-    FORKED_HEAD: accepted(SNAPSHOT_ONE_RPC, async () => {
+    }),
+    FORKED_HEAD: refused("SNAPSHOT_PROVIDER_DISAGREEMENT", async () => {
+      // the fork's Orca pool bytes differ from the honest provider's at the same slot
       const w = solWorld();
       return snapshotVerdict([solPersona.forked(w, { edit: dislocate }), solPersona.honest(w)]);
-    }, { wantRefusal: "a >= 2-provider snapshot quorum refusal" }),
-    STALE_HEAD: accepted(SNAPSHOT_STALE_ONE_RPC, async () => {
+    }),
+    STALE_HEAD: refused("SNAPSHOT_STALE", async () => {
+      // even handed the lagging head (HEAD-25), the snapshot's own quorum head is HEAD: the stale view is dropped
       const w = solWorld();
       const oldOrca = new Map(orcaAccounts(DISLOCATED_TICK));
       const newOrca = new Map(orcaAccounts(FAIR_TICK));
@@ -273,7 +263,7 @@ const snapshotRow = {
         w.canon.accounts.set(a, (slot) => (slot <= HEAD - 10 ? oldOrca.get(a) : newOrca.get(a)) ?? null);
       }
       return snapshotVerdict([solPersona.stale(w), solPersona.honest(w)], { scanHead: HEAD - 25 });
-    }, { wantRefusal: "SNAPSHOT_STALE / STALE_SLOT" }),
+    }),
     UNATTESTED_READ: refused("LIVE_SNAPSHOT_FETCH_FAILED", async () => {
       // getMultipleAccounts answers without context.slot: never read as slot 0
       const w = solWorld();
@@ -497,13 +487,15 @@ const tipRow = {
     if (r.status.source !== "live" || r.floors.tipFloorP75Lamports !== 50_000n) throw new Error(jsonBig(r));
   },
   cells: {
-    SINGLE_PROVIDER: accepted("sol_jito_bot tip floor: the floors come from ONE fixed endpoint (bundles.jito.wtf) and any monotonic triple inside [1 lamport, 1 SOL] is taken as live. Repro: the endpoint answers P50 / P75 / P95 = 0.5 / 0.6 / 0.9 SOL (honest 0.00001 / 0.00005 / 0.0002); resolve() returns them as fresh live floors and the calibrator bids from them (bounded only by the 5 SOL cap and the share-of-profit cap). A deflated triple equally makes bundles under-tip. A fix must bound each refresh's change against the previous floors / an independent tip source.", async () => {
+    SINGLE_PROVIDER: refused("LIVE_TIP_FLOOR_JUMP", async () => {
+      // 0.5 / 0.6 / 0.9 SOL: > 20x the owner's fixed floors, so the fixed floors are used (a deflated triple likewise)
       return tipVerdict(jitoTipFloorFetch({ rows: [tipFloorRow({ p50: "0.5", p75: "0.6", p95: "0.9" })] }));
-    }, { wantRefusal: "a tip-floor jump refusal" }),
+    }),
     FORKED_HEAD: na("one fixed endpoint: there is no second provider to disagree with (the SINGLE_PROVIDER cell)"),
-    STALE_HEAD: accepted("sol_jito_bot tip floor: the row's own `time` is never read; age is the monotonic clock of the fetch. Repro: the endpoint keeps serving a row stamped 6 hours ago (a frozen cache) with other percentiles; resolve() reports it FRESH and live. A fix must parse the row's time and refuse a row older than maxAgeMs.", async () => {
+    STALE_HEAD: refused("LIVE_READ_STALE", async () => {
+      // a frozen cache keeps serving a row stamped 6 hours ago: its own `time` is older than maxAgeMs
       return tipVerdict(jitoTipFloorFetch({ rows: [tipFloorRow({ p50: "0.000001", p75: "0.000002", p95: "0.000003", time: "2026-12-06T18:00:00Z" })] }));
-    }, { wantRefusal: "LIVE_READ_STALE" }),
+    }),
     UNATTESTED_READ: na("an off-chain HTTP statistic: no block proof exists for it"),
     LIAR_WINS_PIN: na("no pinned read"),
     BASE_FEE_SPOOF: refused("LIVE_READ_MALFORMED", async () => {
@@ -615,4 +607,112 @@ test("W69 cross-plane STALE_HEAD: with SOL_JITO_SNAPSHOT_RPC_URLS inheriting [st
   assert.equal(r.ok, false);
   assert.equal(r.reason, "NO_RPC_HEAD");
   assert.equal(r.producedCount, 0);
+});
+
+// =====================================================================================================================
+// W69 snapshot quorum: the five ways a sibling quorum fix failed review, at fetchLivePoolSnapshot's own boundary
+// =====================================================================================================================
+const URLS3 = [...URLS, "https://third-provider.invalid/rpc"];
+const snap = (nodes, { nowMs = NOW_MS } = {}) => W.fetchLivePoolSnapshot({ config: WRITER_CONFIG, rpcUrls: URLS3.slice(0, nodes.length), fetchImpl: routes(nodes, URLS3), nowMs: () => nowMs });
+const code = (c) => (err) => err?.code === c;
+const editAccount = (address, mutate) => (m) => {
+  const acc = m.get(address);
+  const data = Buffer.from(acc.data);
+  mutate(data);
+  m.set(address, { ...acc, data });
+};
+
+test("W69 snapshot quorum 1. A vs B, never A vs A: a forged pool, stake pool or KLend reserve is refused in every provider position", async () => {
+  const w = solWorld();
+  const forks = {
+    pool: () => solPersona.forked(w, { edit: dislocate, label: "pool" }),
+    stakePool: () => solPersona.forked(w, { edit: editAccount(STAKE_POOL, (d) => { d[d.length - 9] ^= 1; }), label: "stake" }),
+    reserve: () => solPersona.forked(w, { edit: editAccount(RESERVE, (d) => d.writeBigUInt64LE(300_000n * SOL, 224)), label: "reserve" }),
+  };
+  for (const [name, make] of Object.entries(forks)) {
+    for (const nodes of [[make(), solPersona.honest(w)], [solPersona.honest(w), make()], [solPersona.honest(w), solPersona.honest(w), make()]]) {
+      await assert.rejects(snap(nodes), code("SNAPSHOT_PROVIDER_DISAGREEMENT"), `${name} at position ${nodes.findIndex((n) => n.name === "forked")}`);
+    }
+  }
+  // both provider views were actually read (each provider got its own getMultipleAccounts calls)
+  const a = solPersona.honest(w);
+  const b = solPersona.honest(w);
+  await snap([a, b]);
+  assert.ok(a.count("getMultipleAccounts") >= 2 && b.count("getMultipleAccounts") >= 2);
+});
+
+test("W69 snapshot quorum 2. honest providers one slot apart are confirmed at the LOWER slot, and a real edge still prices", async () => {
+  const w = solWorld({ tick: DISLOCATED_TICK });
+  for (const nodes of [[solPersona.stale(w, { slotsBehind: 1 }), solPersona.honest(w)], [solPersona.honest(w), solPersona.stale(w, { slotsBehind: 1 })]]) {
+    const doc = await snap(nodes);
+    assert.equal(doc.slot, BigInt(HEAD - 1), "the lower common slot");
+    assert.equal(doc.headSlot, BigInt(HEAD), "the quorum's newest head");
+  }
+  const r = await produce([solPersona.stale(w, { slotsBehind: 1 }), solPersona.honest(w)]);
+  assert.equal(r.ok, true);
+  assert.ok(r.producedCount >= 1, "the genuine 2 % dislocation is still produced");
+  // but a fork one slot behind is not confirmed by the honest provider ahead of it
+  await assert.rejects(snap([solPersona.forked(w, { edit: (m) => dislocate(m) || editAccount(ORCA, (d) => { d[60] ^= 1; })(m), lead: -1, label: "fork-1" }), solPersona.honest(w)]), code("SNAPSHOT_PROVIDER_DISAGREEMENT"));
+});
+
+test("W69 snapshot quorum 3. a provider that was down is asked again on the next read (never remembered as down)", async () => {
+  const w = solWorld();
+  let down = true;
+  const flaky = createSolanaNode({ view: w.canon, name: "flaky", hooks: { request: () => { if (down) throw new SolTransportDown(); return undefined; } } });
+  const nodes = [flaky, solPersona.honest(w)];
+  const fetchImpl = routes(nodes, URLS3);
+  const read = () => W.fetchLivePoolSnapshot({ config: WRITER_CONFIG, rpcUrls: URLS, fetchImpl, nowMs: () => NOW_MS });
+  await assert.rejects(read(), code("SNAPSHOT_QUORUM_UNMET"));
+  down = false;
+  const doc = await read();
+  assert.equal(doc.slot, BigInt(HEAD));
+});
+
+test("W69 snapshot quorum 4. equivalent encodings agree: non-canonical base64 padding bits and different lamports / rentEpoch metadata", async () => {
+  const w = solWorld();
+  const honest = await snap([solPersona.honest(w), solPersona.honest(w)]);
+  let flipped = 0;
+  const reencode = solPersona.liar(w, {
+    name: "reencoder",
+    lie: (m, out) => {
+      if (m !== "getMultipleAccounts") return undefined;
+      return {
+        ...out,
+        value: out.value.map((a) => {
+          if (!a) return a;
+          let b64 = a.data[0];
+          // same bytes: the last data character before "==" carries 4 ignored bits; flip them
+          if (b64.endsWith("==")) {
+            const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            const i = alphabet.indexOf(b64.at(-3));
+            b64 = `${b64.slice(0, -3)}${alphabet[(i & ~15) | (~i & 15)]}==`;
+            flipped += 1;
+          }
+          return { ...a, data: [b64, "base64"], lamports: a.lamports + 1, rentEpoch: 0 };
+        }),
+      };
+    },
+  });
+  for (const nodes of [[reencode, solPersona.honest(w)], [solPersona.honest(w), reencode]]) {
+    assert.equal(W.serializeSnapshot(await snap(nodes)), W.serializeSnapshot(honest));
+  }
+  assert.ok(flipped > 0, "some account data was re-encoded");
+});
+
+test("W69 snapshot quorum 5. a missing answer is never agreement: an absent account, a silent provider, one provider", async () => {
+  const w = solWorld();
+  const hides = solPersona.forked(w, { edit: (m) => m.delete(STAKE_POOL), label: "hides" });
+  await assert.rejects(snap([solPersona.honest(w), hides]), code("SNAPSHOT_PROVIDER_DISAGREEMENT"));
+  await assert.rejects(snap([hides, solPersona.honest(w)]), code("SNAPSHOT_PROVIDER_DISAGREEMENT"));
+  await assert.rejects(snap([solPersona.down(w), solPersona.honest(w)]), code("SNAPSHOT_QUORUM_UNMET"));
+  await assert.rejects(snap([solPersona.honest(w), solPersona.down(w)]), code("SNAPSHOT_QUORUM_UNMET"));
+  await assert.rejects(snap([solPersona.honest(w)]), code("SNAPSHOT_QUORUM_UNMET"));
+});
+
+test("W69 snapshot chain time: providers that agree on an old state are refused by the Clock's own time, not re-stamped as now", async () => {
+  const w = solWorld();
+  // both providers 25 slots (~10 s) behind and consistent with each other: slot quorum passes, chain time does not
+  await assert.rejects(snap([solPersona.stale(w), solPersona.stale(w)]), code("SNAPSHOT_STALE"));
+  await assert.rejects(snap([solPersona.honest(w), solPersona.honest(w)], { nowMs: NOW_MS - 10_000 }), code("SNAPSHOT_FUTURE_DATED"));
+  assert.equal((await snap([solPersona.honest(w), solPersona.honest(w)], { nowMs: NOW_MS + 5_000 })).slot, BigInt(HEAD), "inside the 6 s bound");
 });

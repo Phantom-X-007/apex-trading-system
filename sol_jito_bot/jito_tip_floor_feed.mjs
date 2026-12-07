@@ -16,6 +16,10 @@ export const DEFAULT_LIVE_TIP_FLOOR_REFRESH_MS = 10_000;
 export const DEFAULT_LIVE_TIP_FLOOR_TIMEOUT_MS = 2_500;
 /** A published floor above 1 SOL is treated as malformed (it is never a floor anyone should anchor on). */
 export const MAX_SANE_LIVE_TIP_FLOOR_LAMPORTS = 1_000_000_000n;
+/** Single-endpoint jump bound: live percentiles outside [anchor / ratio, anchor * ratio] fail closed to fixed floors. */
+export const DEFAULT_MAX_TIP_FLOOR_JUMP_RATIO = 20n;
+const MAX_FUTURE_ROW_SKEW_MS = 5_000;
+const ISO_UTC_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 const MAX_BODY_CHARS = 65_536;
 /** Byte bound on the HTTP body while it streams (the read is cancelled past it, never buffered whole). */
 export const MAX_TIP_FLOOR_BODY_BYTES = 65_536;
@@ -53,6 +57,9 @@ export function parseJitoTipFloorBody(body) {
   const data = JSON.parse(body.replace(TOKEN_RE, (t) => (t.startsWith('"') ? t : JSON.stringify(t))));
   const row = Array.isArray(data) ? data[0] : null;
   if (!row || typeof row !== "object" || Array.isArray(row)) throw new RangeError("tip floor body has no percentile row");
+  if (typeof row.time !== "string" || !ISO_UTC_TIME_RE.test(row.time)) throw new RangeError("tip floor row time missing or invalid");
+  const rowTimeMs = Date.parse(row.time);
+  if (!Number.isFinite(rowTimeMs)) throw new RangeError("tip floor row time invalid");
   const out = {};
   for (const [key, field] of FIELDS) {
     const lamports = solLiteralToLamports(row[field]);
@@ -62,7 +69,19 @@ export function parseJitoTipFloorBody(body) {
   if (out.tipFloorP50Lamports > out.tipFloorP75Lamports || out.tipFloorP75Lamports > out.tipFloorP95Lamports) {
     throw new RangeError("tip floor percentiles are not monotonic");
   }
+  Object.defineProperty(out, "rowTimeMs", { value: rowTimeMs, enumerable: false });
   return Object.freeze(out);
+}
+
+function exceedsTipFloorJump(candidate, anchor, ratio) {
+  if (ratio === null) return false;
+  for (const [key] of FIELDS) {
+    const c = candidate[key];
+    const a = anchor?.[key];
+    if (typeof a !== "bigint" || a < 1n) continue;
+    if (c > a * ratio || c * ratio < a) return true;
+  }
+  return false;
 }
 
 function readOnlyEndpoint(endpoint) {
@@ -126,6 +145,8 @@ export function createLiveTipFloorFeed({
   maxAgeMs = DEFAULT_LIVE_TIP_FLOOR_MAX_AGE_MS,
   refreshMs = DEFAULT_LIVE_TIP_FLOOR_REFRESH_MS,
   timeoutMs = DEFAULT_LIVE_TIP_FLOOR_TIMEOUT_MS,
+  maxJumpRatio = DEFAULT_MAX_TIP_FLOOR_JUMP_RATIO,
+  nowMs = () => Date.now(),
   monoNowMs = () => performance.now(),
   setIntervalFn = setInterval,
   clearIntervalFn = clearInterval,
@@ -134,8 +155,12 @@ export function createLiveTipFloorFeed({
   positiveInt(maxAgeMs, "maxAgeMs");
   positiveInt(refreshMs, "refreshMs");
   positiveInt(timeoutMs, "timeoutMs");
+  if (maxJumpRatio !== null && (typeof maxJumpRatio !== "bigint" || maxJumpRatio < 1n)) {
+    throw new RangeError("maxJumpRatio must be a positive BigInt or null");
+  }
   let floors = null;
   let fetchedAtMono = null;
+  let rowAgeAtFetchMs = 0;
   let lastError = null;
   let inFlight = null;
   let inFlightAbort = null;
@@ -157,8 +182,21 @@ export function createLiveTipFloorFeed({
         const text = await readBoundedBodyText(res);
         stage = "LIVE_READ_MALFORMED";
         const parsed = parseJitoTipFloorBody(text);
+        const wallAgeMs = nowMs() - parsed.rowTimeMs;
+        if (!Number.isFinite(wallAgeMs) || wallAgeMs > maxAgeMs || wallAgeMs < -MAX_FUTURE_ROW_SKEW_MS) {
+          stage = "LIVE_READ_STALE";
+          throw new RangeError("tip floor row time is stale or future-skewed");
+        }
+        if (floors !== null && exceedsTipFloorJump(parsed, floors, maxJumpRatio)) {
+          stage = "LIVE_TIP_FLOOR_JUMP";
+          floors = null;
+          fetchedAtMono = null;
+          rowAgeAtFetchMs = 0;
+          throw new RangeError("tip floor refresh exceeded jump bound");
+        }
         floors = parsed;
         fetchedAtMono = monoNowMs();
+        rowAgeAtFetchMs = Math.max(0, Math.floor(wallAgeMs));
         lastError = null;
         stats.reads += 1;
       } catch {
@@ -186,8 +224,11 @@ export function createLiveTipFloorFeed({
     }
     const age = monoNowMs() - fetchedAtMono;
     const ageMs = Number.isFinite(age) ? Math.floor(age) : null;
-    if (!Number.isFinite(age) || age < 0 || age > maxAgeMs) {
+    if (!Number.isFinite(age) || age < 0 || age + rowAgeAtFetchMs > maxAgeMs) {
       return { floors: fixedFloors, status: { source: "fixed_fallback", reason: "LIVE_READ_STALE", ageMs, ...base } };
+    }
+    if (exceedsTipFloorJump(floors, fixedFloors, maxJumpRatio)) {
+      return { floors: fixedFloors, status: { source: "fixed_fallback", reason: "LIVE_TIP_FLOOR_JUMP", ageMs, ...base } };
     }
     return { floors: { ...floors }, status: { source: "live", reason: "FRESH", ageMs, ...base } };
   }

@@ -23,13 +23,16 @@ import { SAMPLE_LST_CLMM_OPPORTUNITIES } from "../../lst_clmm_scanner.mjs";
 import { buildRunnerTipFloorFeed, loadRunnerConfig, runScanOnce } from "../../sol_jito_runner.mjs";
 import { DEFAULT_FLASH_MAX_TIP_LAMPORTS, calibrateFlashArbTipLamports, resolveSolExecution } from "../../sol_live_executor.mjs";
 
+const NOW_ISO = "2026-12-06T00:00:00Z";
 const body = (p50, p75, p95) =>
-  `[{"landed_tips_50th_percentile":${p50},"landed_tips_75th_percentile":${p75},"landed_tips_95th_percentile":${p95}}]`;
+  `[{"time":"${NOW_ISO}","landed_tips_50th_percentile":${p50},"landed_tips_75th_percentile":${p75},"landed_tips_95th_percentile":${p95}}]`;
 
 async function readyFeed(jsonBody) {
   const feed = createLiveTipFloorFeed({
     fetchImpl: async () => ({ ok: true, status: 200, text: async () => jsonBody }),
     monoNowMs: () => 1_000,
+    nowMs: () => Date.parse(NOW_ISO),
+    maxJumpRatio: null,
     setIntervalFn: () => ({ unref() {} }),
     clearIntervalFn: () => {},
   });

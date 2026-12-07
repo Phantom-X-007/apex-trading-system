@@ -28,10 +28,11 @@ const JITO_BODY =
   '"landed_tips_75th_percentile":3.6196500000000005e-05,"landed_tips_95th_percentile":0.0014479055000000002,' +
   '"landed_tips_99th_percentile":0.010007999,"ema_landed_tips_50th_percentile":1.0752e-05}]';
 const LIVE = Object.freeze({ tipFloorP50Lamports: 10_000n, tipFloorP75Lamports: 36_197n, tipFloorP95Lamports: 1_447_906n });
-const body = (p50, p75, p95) =>
-  `[{"landed_tips_50th_percentile":${p50},"landed_tips_75th_percentile":${p75},"landed_tips_95th_percentile":${p95}}]`;
+const NOW_ISO = "2026-12-06T00:00:00Z";
+const body = (p50, p75, p95, time = NOW_ISO) =>
+  `[{"time":${JSON.stringify(time)},"landed_tips_50th_percentile":${p50},"landed_tips_75th_percentile":${p75},"landed_tips_95th_percentile":${p95}}]`;
 
-function harness({ responses = [JITO_BODY], maxAgeMs = 60_000 } = {}) {
+function harness({ responses = [JITO_BODY], maxAgeMs = 60_000, nowMs = () => Date.parse(NOW_ISO), maxJumpRatio } = {}) {
   const clock = { mono: 1_000 };
   const calls = [];
   const timers = [];
@@ -47,6 +48,8 @@ function harness({ responses = [JITO_BODY], maxAgeMs = 60_000 } = {}) {
     fetchImpl,
     maxAgeMs,
     monoNowMs: () => clock.mono,
+    nowMs,
+    ...(maxJumpRatio !== undefined ? { maxJumpRatio } : {}),
     setIntervalFn: (fn, ms) => {
       const t = { fn, ms, cleared: false };
       timers.push(t);
@@ -92,7 +95,9 @@ test("parse: malformed, negative, zero, absurd, non-monotonic or oversized bodie
     body("1e-05", "1e-05", "2"), // 2 SOL P95 > 1 SOL sanity bound
     body("1e-04", "1e-05", "1e-03"), // P50 > P75
     body('"abc"', "1e-05", "1e-05"),
-    '[{"landed_tips_50th_percentile":1e-05,"landed_tips_75th_percentile":2e-05}]', // missing P95
+    '[{"time":"2026-12-06T00:00:00Z","landed_tips_50th_percentile":1e-05,"landed_tips_75th_percentile":2e-05}]', // missing P95
+    '[{"landed_tips_50th_percentile":1e-05,"landed_tips_75th_percentile":2e-05,"landed_tips_95th_percentile":3e-05}]', // missing time
+    body("1e-05", "2e-05", "3e-05", "not-a-date"),
     `[{"landed_tips_50th_percentile":1e-05,"pad":"${"x".repeat(70_000)}"}]`,
   ];
   for (const b of bad) assert.throws(() => parseJitoTipFloorBody(b), `refuses ${b.slice(0, 60)}`);
@@ -203,7 +208,7 @@ test("feed: disabled feed never fetches; start() refreshes on the injected timer
 // =============================================================================
 
 test("caps: a live floor far above the caps is still capped by SOL_JITO_MAX_TIP_LAMPORTS, the share cap and the profit floor", async () => {
-  const h = harness({ responses: [body("0.9", "0.95", "1")] }); // 0.9 / 0.95 / 1 SOL floors: sane but huge
+  const h = harness({ responses: [body("0.9", "0.95", "1")], maxJumpRatio: null }); // 0.9 / 0.95 / 1 SOL floors: sane but huge
   await h.feed.refresh();
   const { floors, status } = h.feed.resolve(FIXED);
   assert.equal(status.source, "live");
@@ -295,4 +300,30 @@ test("runner: no feed in --sample or when off (status says fixed_fallback / LIVE
   const res = await runScanOnce({ env: { SOL_JITO_LIVE_ARMED: "0" }, config: sampleCfg });
   assert.deepEqual(res.status.jitoEconomics.tipFloorSource, { source: "fixed_fallback", reason: "LIVE_TIP_FLOOR_DISABLED", ageMs: null });
   assert.equal(res.status.jitoEconomics.tipFloorP50Lamports, "15000");
+});
+
+test("W69 trust: stale or future row.time refuses as LIVE_READ_STALE, and single-provider floor jumps >20x refuse as LIVE_TIP_FLOOR_JUMP", async () => {
+  const now = Date.parse("2026-12-06T06:00:00Z");
+  const staleRow = harness({ responses: [body("1e-05", "5e-05", "2e-04", "2026-12-06T00:00:00Z")], nowMs: () => now });
+  await staleRow.feed.refresh();
+  assert.equal(staleRow.feed.resolve(FIXED).status.source, "fixed_fallback");
+  assert.equal(staleRow.feed.resolve(FIXED).status.reason, "LIVE_READ_STALE");
+
+  const futureRow = harness({ responses: [body("1e-05", "5e-05", "2e-04", "2026-12-06T06:01:00Z")], nowMs: () => now });
+  await futureRow.feed.refresh();
+  assert.equal(futureRow.feed.resolve(FIXED).status.reason, "LIVE_READ_STALE");
+
+  const spike = harness({ responses: [body("0.5", "0.6", "0.9")] });
+  await spike.feed.refresh();
+  assert.equal(spike.feed.resolve(FIXED).status.source, "fixed_fallback");
+  assert.equal(spike.feed.resolve(FIXED).status.reason, "LIVE_TIP_FLOOR_JUMP");
+  assert.deepEqual(spike.feed.resolve(FIXED).floors, FIXED);
+
+  const stepJump = harness({ responses: [body("3e-06", "5e-06", "2e-05"), body("1e-04", "3e-04", "4e-04")] });
+  await stepJump.feed.refresh();
+  assert.equal(stepJump.feed.resolve(FIXED).status.source, "live");
+  await stepJump.feed.refresh(); // 60x step jump in P75 (5_000 -> 300_000, both within 20x of FIXED 60_000) fails closed to FIXED
+  assert.equal(stepJump.feed.resolve(FIXED).status.source, "fixed_fallback");
+  assert.equal(stepJump.feed.resolve(FIXED).status.reason, "LIVE_TIP_FLOOR_JUMP");
+  assert.deepEqual(stepJump.feed.resolve(FIXED).floors, FIXED);
 });
