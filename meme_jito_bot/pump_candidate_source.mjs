@@ -1,0 +1,654 @@
+/**
+ * W69 — production candidate source for meme_jito_bot: live pump.fun launches, bonding-curve trades (and the post-complete
+ * buy of the completing trade), curve completions and PumpSwap migrations, decoded from mainnet program events into the runner's exact decoded-frame schema.
+ * Lane B (`meme_jito_bot/`). Keyless and read-only: the only network calls are `logsSubscribe` / `slotSubscribe`
+ * (JSON-RPC PubSub). Nothing here reads a key, signs or sends a transaction; MEME_JITO_LIVE_ARMED must be "0".
+ *
+ * Wiring (no relay edits): `createPumpRelayStreamFactory()` is a `streamFactory` for the relay's existing
+ * `createYellowstoneStreamTransport({ streamFactory })`; each frame goes out as `onData({ memeFrame })`, so the relay's own
+ * MemeFeedEmitter validates it (Drift, causality, exact integers, watermarks) and fans it to feed.jsonl and the bus. A
+ * caller can also take frames straight from `PumpCandidateSource#onFrame` (e.g. into `createMemeBusSession().push`).
+ * The relay's built-in WS `onLogs` path is not used: it cuts every log line at 512 chars and a real pump TradeEvent
+ * `Program data:` line is 546 chars, so every trade would be refused as partial.
+ *
+ * State transitions, per logs notification (each refusal increments `refused[reason]`; nothing partial is emitted):
+ *   RECEIVED -> shape (signature, slot, logs) -> tx succeeded (err == null) -> signature not seen (bounded FIFO dedup)
+ *   -> pump events extracted (invoke-stack attributed, strict Borsh; LOG_TRUNCATED / MALFORMED_* / PARTIAL_* refuse)
+ *   -> EVERY event of the tx passes: no Drift pubkey (Hard Line 5), SOL quote mint, chain time <= receipt, not stale
+ *      (receipt age <= staleAfterMs and head slot - slot <= maxSlotLag), consistent with its tracked market
+ *   -> applied to the bounded market table (CreateEvent opens a market; Trade / Complete / Migration update a tracked one;
+ *      events for a market created before this process started are counted `untrackedEvents` and dropped)
+ *   -> one frame per touched market, stamped by a monotonic decision clock, self-checked with the bot's own
+ *      `normalizeEventFrame` -> EMITTED.
+ *
+ * Invariants:
+ *   - decision.ms never decreases across all frames; the per-market decision stamp strictly increases (a regression would
+ *     stop the runner); decision.slot >= every event slot in the frame.
+ *   - Clock domains are separate fields: `at` = chain (slot, on-chain unix timestamp x 1000, event index), `seen` =
+ *     receipt (PC ms). at.ms <= seen.ms <= decision.ms or the tx is refused (CLOCK_AHEAD).
+ *   - Refs never carry a full signature (the feed redactors mangle base58 runs of 64+ chars): `pf:<slot>:<sig[0..20]>:<i>`.
+ *   - Amounts are exact decimal strings; no executable quote is emitted (the live executor quotes and sets min-out itself).
+ *   - The source invents no evidence: `complete: false`, `metadataBps: '0'`, no authority / social / H1-H2 fields, so the
+ *     runner's shield and H1/H2 gate fail closed on these frames until an enricher supplies real evidence.
+ *   - Memory is bounded: dedup FIFO (`dedupCapacity`), market LRU (`maxMarkets`), per-market event ring
+ *     (`maxEventsPerMarket`), latency ring (4096 samples), message / line caps in the transport and decoder.
+ *
+ * Failure modes: disconnect -> reconnect with capped exponential backoff + jitter, `gaps` counted, nothing back-filled;
+ * idle socket (no message for `idleTimeoutMs`) -> forced reconnect; malformed / partial / truncated -> tx refused;
+ * replay (same signature) -> DUPLICATE; second CreateEvent for a tracked mint -> DUPLICATE_LAUNCH; stale -> STALE_AGE /
+ * STALE_SLOT; failed tx -> FAILED_TX; non-SOL quote -> NON_SOL_QUOTE; Drift anywhere -> BLOCKED_PROTOCOL_DRIFT.
+ * Processed commitment (the default, for M1's launch-slot window) can show a create from a fork that is later dropped;
+ * such a mint cannot be quoted, so the executor's own Jupiter quote refuses it. Use `confirmed` to trade latency for that.
+ */
+import { assertDisarmed, normalizeEventFrame, redactUrl, scrubSecrets } from './meme_rpc_jito.mjs';
+import { DRIFT_PROGRAM_ID, isBlockedProtocol } from '../sol_jito_bot/sol_rpc_safety.mjs';
+import {
+  DEFAULT_PUBKEY, PUMP_IDL_TAG, PUMP_PROGRAM_ID, PumpDecodeError, WSOL_MINT, extractPumpEventsFromInnerInstructions,
+  extractPumpEventsFromLogs,
+} from './pump_event_decoder.mjs';
+
+export const PUMP_CANDIDATE_SCHEMA = 'apex.meme_jito.pump_candidate.v1';
+export const LIVE_BROADCAST_CAPABLE = false;
+export const PUMP_SOURCE_DEFAULTS = Object.freeze({
+  staleAfterMs: 4_000,
+  maxSlotLag: 8,
+  maxMarkets: 2_048,
+  maxEventsPerMarket: 64,
+  dedupCapacity: 65_536,
+});
+const PROVIDERS = new Set(['yellowstone', 'helius-laserstream', 'relay']);
+const SIGNATURE_RE = /^[1-9A-HJ-NP-Za-km-z]{64,88}$/;
+const LATENCY_SAMPLES = 4_096;
+
+const isSafeUint = (v) => Number.isSafeInteger(v) && v >= 0;
+
+function boundedInt(value, name, min, max) {
+  if (!Number.isSafeInteger(value) || value < min || value > max) throw new RangeError(`${name} must be an integer ${min}-${max}`);
+  return value;
+}
+
+/** Strict env parsing for the source (documented in meme_jito_bot/env.example). Unset -> default; anything bad throws. */
+export function pumpSourceConfigFromEnv(env = process.env) {
+  assertDisarmed(env);
+  const int = (name, fallback, min, max) => {
+    const raw = env[name];
+    if (raw === undefined || raw === '') return fallback;
+    if (!/^\d{1,9}$/.test(raw)) throw new RangeError(`${name} must be an integer ${min}-${max}`);
+    return boundedInt(Number(raw), name, min, max);
+  };
+  const commitment = env.MEME_JITO_PUMP_COMMITMENT || 'processed';
+  if (!['processed', 'confirmed'].includes(commitment)) throw new RangeError('MEME_JITO_PUMP_COMMITMENT must be processed or confirmed');
+  return {
+    endpoint: env.MEME_JITO_PUMP_WS_URL || null,
+    commitment,
+    staleAfterMs: int('MEME_JITO_PUMP_STALE_MS', PUMP_SOURCE_DEFAULTS.staleAfterMs, 500, 60_000),
+    maxSlotLag: int('MEME_JITO_PUMP_MAX_SLOT_LAG', PUMP_SOURCE_DEFAULTS.maxSlotLag, 1, 150),
+  };
+}
+
+/** Bounded insertion-ordered set: the oldest key is evicted past `capacity`. */
+class BoundedSet {
+  constructor(capacity) {
+    this.capacity = capacity;
+    this.set = new Set();
+    this.evicted = 0;
+  }
+  has(key) { return this.set.has(key); }
+  add(key) {
+    this.set.add(key);
+    if (this.set.size > this.capacity) {
+      this.set.delete(this.set.values().next().value);
+      this.evicted++;
+    }
+  }
+  get size() { return this.set.size; }
+}
+
+class Refusal extends Error {
+  constructor(code) {
+    super(code);
+    this.code = code;
+  }
+}
+
+const pubkeyFields = (fields) => {
+  const keys = [];
+  for (const [name, value] of Object.entries(fields)) {
+    if (typeof value === 'string' && /^(mint|user|creator|bonding_curve|pool|fee_recipient|token_program|quote_mint)$/.test(name)) keys.push(value);
+  }
+  for (const holder of fields.shareholders ?? []) keys.push(holder.address);
+  return keys;
+};
+
+export class PumpCandidateSource {
+  constructor({
+    provider = 'relay',
+    staleAfterMs = PUMP_SOURCE_DEFAULTS.staleAfterMs,
+    maxSlotLag = PUMP_SOURCE_DEFAULTS.maxSlotLag,
+    maxMarkets = PUMP_SOURCE_DEFAULTS.maxMarkets,
+    maxEventsPerMarket = PUMP_SOURCE_DEFAULTS.maxEventsPerMarket,
+    dedupCapacity = PUMP_SOURCE_DEFAULTS.dedupCapacity,
+    nowFn = () => Date.now(),
+    onFrame = null,
+    env = process.env,
+    programId = PUMP_PROGRAM_ID,
+  } = {}) {
+    assertDisarmed(env);
+    if (!PROVIDERS.has(provider)) throw new RangeError('provider must be yellowstone, helius-laserstream or relay');
+    this.provider = provider;
+    this.staleAfterMs = boundedInt(staleAfterMs, 'staleAfterMs', 1, 600_000);
+    this.maxSlotLag = boundedInt(maxSlotLag, 'maxSlotLag', 0, 10_000);
+    this.maxMarkets = boundedInt(maxMarkets, 'maxMarkets', 1, 1_000_000);
+    this.maxEventsPerMarket = boundedInt(maxEventsPerMarket, 'maxEventsPerMarket', 1, 4_096);
+    this.programId = programId;
+    this.nowFn = nowFn;
+    this.onFrame = typeof onFrame === 'function' ? onFrame : null;
+    this.seen = new BoundedSet(boundedInt(dedupCapacity, 'dedupCapacity', 16, 10_000_000));
+    this.markets = new Map(); // mint -> market (insertion order = LRU order)
+    this.headSlot = 0;
+    this.clock = { slot: 0, ms: 0, index: -1 };
+    this.latencyUs = new Float64Array(LATENCY_SAMPLES);
+    this.latencyCount = 0;
+    this.stats = {
+      notifications: 0, txAccepted: 0, txWithoutPumpEvents: 0, framesEmitted: 0, onFrameErrors: 0, untrackedEvents: 0,
+      zeroQuantityTrades: 0, marketsEvicted: 0, eventsDecoded: {}, refused: {},
+    };
+  }
+
+  /** Chain head from slot notifications (one clock domain: slots). */
+  onSlot(slot) {
+    if (isSafeUint(slot) && slot > this.headSlot) this.headSlot = slot;
+  }
+
+  /** One logsSubscribe notification `{ signature, slot, err, logs, receivedAtMs }`. Returns `{ ok, reason?, frames }`. */
+  ingestLogs(note) {
+    return this.#ingest(note, () => extractPumpEventsFromLogs(note.logs, { programId: this.programId }).events);
+  }
+
+  /** One transaction-shaped update (getTransaction json / gRPC): events from the emit_cpi inner instructions. */
+  ingestTransaction(tx, { receivedAtMs } = {}) {
+    const note = { signature: tx?.transaction?.signatures?.[0], slot: tx?.slot, err: tx?.meta?.err ?? null, receivedAtMs };
+    return this.#ingest(note, () => extractPumpEventsFromInnerInstructions(tx, { programId: this.programId }).events);
+  }
+
+  #refuse(code) {
+    this.stats.refused[code] = (this.stats.refused[code] ?? 0) + 1;
+    return { ok: false, reason: code, frames: [] };
+  }
+
+  #ingest(note, extract) {
+    this.stats.notifications++;
+    if (!note || typeof note !== 'object' || typeof note.signature !== 'string' || !SIGNATURE_RE.test(note.signature) ||
+        !isSafeUint(note.slot)) return this.#refuse('MALFORMED_NOTIFICATION');
+    const receivedAtMs = note.receivedAtMs ?? this.nowFn();
+    if (!isSafeUint(receivedAtMs)) return this.#refuse('MALFORMED_NOTIFICATION');
+    if (note.err !== null && note.err !== undefined) return this.#refuse('FAILED_TX');
+    if (this.seen.has(note.signature)) return this.#refuse('DUPLICATE');
+    this.seen.add(note.signature);
+    this.onSlot(note.slot);
+    if (this.headSlot - note.slot > this.maxSlotLag) return this.#refuse('STALE_SLOT');
+    const started = process.hrtime.bigint();
+    let events;
+    try {
+      events = extract();
+    } catch (error) {
+      return this.#refuse(error instanceof PumpDecodeError ? error.code : 'MALFORMED_EVENT');
+    }
+    const elapsedUs = Number(process.hrtime.bigint() - started) / 1_000;
+    if (!events.length) {
+      this.stats.txWithoutPumpEvents++;
+      return { ok: true, frames: [] };
+    }
+    for (let i = 0; i < events.length; i++) this.#recordLatency(elapsedUs / events.length);
+    let plan;
+    try {
+      plan = this.#plan(events, note, receivedAtMs);
+    } catch (error) {
+      return this.#refuse(error instanceof Refusal ? error.code : 'INTERNAL_ERROR'); // never thrown into the socket listener
+    }
+    this.stats.txAccepted++;
+    for (const event of events) this.stats.eventsDecoded[event.name] = (this.stats.eventsDecoded[event.name] ?? 0) + 1;
+    return this.#commit(plan, note, receivedAtMs);
+  }
+
+  #recordLatency(us) {
+    this.latencyUs[this.latencyCount % LATENCY_SAMPLES] = us;
+    this.latencyCount++;
+  }
+
+  /** Validates every event of the tx and builds the changes WITHOUT touching state (all-or-nothing per transaction). */
+  #plan(events, note, receivedAtMs) {
+    const sig20 = note.signature.slice(0, 20);
+    const changes = [];
+    const created = new Map();
+    for (const event of events) {
+      const { name, fields } = event;
+      for (const key of pubkeyFields(fields)) {
+        if (key === DRIFT_PROGRAM_ID || isBlockedProtocol(key)) throw new Refusal('BLOCKED_PROTOCOL_DRIFT');
+      }
+      if (fields.quote_mint !== undefined && fields.quote_mint !== DEFAULT_PUBKEY && fields.quote_mint !== WSOL_MINT) {
+        throw new Refusal('NON_SOL_QUOTE');
+      }
+      const seconds = fields.timestamp;
+      if (typeof seconds !== 'bigint' || seconds <= 0n || seconds > 9_000_000_000_000n / 1000n) throw new Refusal('MALFORMED_EVENT');
+      const atMs = Number(seconds) * 1000;
+      if (atMs > receivedAtMs) throw new Refusal('CLOCK_AHEAD');
+      if (receivedAtMs - atMs > this.staleAfterMs) throw new Refusal('STALE_AGE');
+      const ref = `pf:${note.slot}:${sig20}:${event.index}`;
+      const at = { slot: note.slot, ms: atMs, index: event.index };
+      const seen = { slot: note.slot, ms: receivedAtMs, index: event.index };
+      const mint = fields.mint;
+      if (name === 'CreateEvent') {
+        if (this.markets.has(mint) || created.has(mint)) throw new Refusal('DUPLICATE_LAUNCH');
+        if (fields.token_total_supply < 1n || fields.virtual_token_reserves < 1n) throw new Refusal('MALFORMED_EVENT');
+        const launch = {
+          kind: 'launch', ref, at, seen, chain: 'solana', venue: 'pump.fun', asset: mint, deployer: fields.user,
+          creator: fields.creator, supply: fields.token_total_supply.toString(), metadataBps: '0',
+          bondingCurve: fields.bonding_curve, ...(fields.token_program ? { tokenProgram: fields.token_program } : {}),
+        };
+        const liquidity = this.#liquidity(`${ref}:liq`, at, seen, fields.virtual_sol_reserves, fields.virtual_token_reserves,
+          0n, fields.token_total_supply);
+        created.set(mint, { launch, supply: fields.token_total_supply });
+        changes.push({ mint, create: launch, liquidity, trigger: 'create' });
+        continue;
+      }
+      const market = this.markets.get(mint) ?? created.get(mint);
+      if (!market) {
+        changes.push({ mint, untracked: true });
+        continue;
+      }
+      if (atMs < market.launch.at.ms || note.slot < market.launch.at.slot) throw new Refusal('INCONSISTENT_EVENT');
+      if (name === 'TradeEvent') {
+        if (fields.token_amount === 0n) {
+          changes.push({ mint, zeroTrade: true });
+          continue;
+        }
+        if (fields.token_amount > market.supply || fields.virtual_token_reserves < 1n) throw new Refusal('INCONSISTENT_EVENT');
+        const trade = fields.is_buy
+          ? { kind: 'buy', ref, at, seen, buyer: fields.user, quantity: fields.token_amount.toString(), lamports: fields.sol_amount.toString() }
+          : { kind: 'sell', ref, at, seen, seller: fields.user, quantity: fields.token_amount.toString(), lamports: fields.sol_amount.toString() };
+        const liquidity = this.#liquidity(`${ref}:liq`, at, seen, fields.virtual_sol_reserves, fields.virtual_token_reserves,
+          fields.real_sol_reserves, market.supply);
+        changes.push({ mint, trade, liquidity, trigger: fields.is_buy ? 'buy' : 'sell' });
+      } else if (name === 'PostCompleteBuyEvent') {
+        if (fields.base_out === 0n) {
+          changes.push({ mint, zeroTrade: true });
+          continue;
+        }
+        if (fields.base_out > market.supply) throw new Refusal('INCONSISTENT_EVENT');
+        const trade = { kind: 'buy', ref, at, seen, buyer: fields.user, quantity: fields.base_out.toString(), lamports: fields.quote_in.toString() };
+        changes.push({ mint, trade, trigger: 'post_complete_buy' });
+      } else if (name === 'CompleteEvent') {
+        changes.push({ mint, complete: { ref, at, seen }, trigger: 'curve_complete' });
+      } else {
+        changes.push({
+          mint, trigger: 'migration',
+          migration: { kind: 'migration', ref, at, seen, pool: 'pumpswap', poolAddress: fields.pool },
+        });
+      }
+    }
+    return changes;
+  }
+
+  #liquidity(ref, at, seen, virtualSol, virtualToken, realSol, supply) {
+    return { kind: 'liquidity', ref, at, seen, fdvLamports: (virtualSol * supply / virtualToken).toString(), realLamports: realSol.toString() };
+  }
+
+  #touch(mint, market) {
+    this.markets.delete(mint);
+    this.markets.set(mint, market);
+    while (this.markets.size > this.maxMarkets) {
+      this.markets.delete(this.markets.keys().next().value);
+      this.stats.marketsEvicted++;
+    }
+  }
+
+  #nextDecision(receivedAtMs, minIndex) {
+    const prev = this.clock;
+    const ms = Math.max(receivedAtMs, prev.ms);
+    const index = ms === prev.ms ? Math.max(prev.index + 1, minIndex) : minIndex;
+    const slot = Math.max(prev.slot, this.headSlot);
+    this.clock = { slot, ms, index };
+    return { slot, ms, index };
+  }
+
+  #commit(changes, note, receivedAtMs) {
+    const touched = new Map();
+    for (const change of changes) {
+      if (change.untracked) {
+        this.stats.untrackedEvents++;
+        continue;
+      }
+      if (change.zeroTrade) {
+        this.stats.zeroQuantityTrades++;
+        continue;
+      }
+      let market = this.markets.get(change.mint);
+      if (change.create) {
+        market = { launch: change.create, supply: BigInt(change.create.supply), trades: [], liquidity: null, migration: null, completeRef: null };
+      } else if (!market) {
+        this.stats.untrackedEvents++; // evicted by a create earlier in this same tx (only with a tiny maxMarkets)
+        continue;
+      }
+      if (change.trade) {
+        market.trades.push(change.trade);
+        if (market.trades.length > this.maxEventsPerMarket) market.trades.shift();
+      }
+      if (change.liquidity) market.liquidity = change.liquidity;
+      if (change.complete) market.completeRef = change.complete.ref;
+      if (change.migration) market.migration = change.migration;
+      this.#touch(change.mint, market);
+      const entry = touched.get(change.mint) ?? { market, triggers: [], maxIndex: 0, newEvents: [] };
+      entry.triggers.push(change.trigger);
+      for (const item of [change.create, change.trade, change.liquidity, change.migration]) {
+        if (item) {
+          entry.newEvents.push(item);
+          entry.maxIndex = Math.max(entry.maxIndex, item.at.index);
+        }
+      }
+      touched.set(change.mint, entry);
+    }
+    const frames = [];
+    for (const [, { market, triggers, maxIndex, newEvents }] of touched) {
+      const frame = this.#frame(market, triggers, note, receivedAtMs, maxIndex);
+      try {
+        // Self-check with the bot's own normalizer: a frame the runner would quarantine (and latch the market for) is
+        // refused here instead. Only the observations new in this tx are checked; older ones passed when they arrived.
+        for (const item of newEvents) normalizeEventFrame({ provider: this.provider, event: item });
+        normalizeEventFrame({ provider: this.provider, event: frame.launch });
+      } catch {
+        this.#refuse('FRAME_SELF_CHECK');
+        continue;
+      }
+      frames.push(frame);
+      this.stats.framesEmitted++;
+      if (this.onFrame) {
+        try {
+          this.onFrame(frame);
+        } catch {
+          this.stats.onFrameErrors++;
+        }
+      }
+    }
+    return { ok: true, frames };
+  }
+
+  #frame(market, triggers, note, receivedAtMs, maxIndex) {
+    const decision = this.#nextDecision(receivedAtMs, maxIndex);
+    const events = market.liquidity ? [...market.trades, market.liquidity] : [...market.trades];
+    return {
+      provider: this.provider,
+      launch: market.launch,
+      decision,
+      events,
+      complete: false,
+      ...(market.migration ? { migration: market.migration } : {}),
+      candidateSource: {
+        schema: PUMP_CANDIDATE_SCHEMA, programId: this.programId, idl: PUMP_IDL_TAG, triggers, slot: note.slot,
+        slotLag: this.headSlot - note.slot, launchAgeMs: receivedAtMs - market.launch.at.ms,
+        curveComplete: market.completeRef !== null || market.migration !== null,
+      },
+    };
+  }
+
+  /** Per-event decode time over the last 4096 decoded events, in microseconds. */
+  latency() {
+    const n = Math.min(this.latencyCount, LATENCY_SAMPLES);
+    if (!n) return { samples: 0, p50Us: null, p99Us: null, maxUs: null };
+    const sorted = Array.from(this.latencyUs.subarray(0, n)).sort((a, b) => a - b);
+    const pick = (q) => sorted[Math.min(n - 1, Math.floor(q * n))];
+    return { samples: n, p50Us: pick(0.5), p99Us: pick(0.99), maxUs: sorted[n - 1] };
+  }
+
+  getStats() {
+    return {
+      ...this.stats, eventsDecoded: { ...this.stats.eventsDecoded }, refused: { ...this.stats.refused },
+      headSlot: this.headSlot, marketsTracked: this.markets.size, dedupSize: this.seen.size, dedupEvicted: this.seen.evicted,
+      latency: this.latency(), liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Keyless read-only PubSub transport: logsSubscribe(mentions: [pump]) + slotSubscribe, reconnect with backoff.
+// ---------------------------------------------------------------------------------------------------------------------
+export const PUMP_WS_METHODS = Object.freeze(new Set(['logsSubscribe', 'slotSubscribe']));
+
+export function validatePumpWsEndpoint(endpoint) {
+  let url;
+  try {
+    url = new URL(String(endpoint));
+  } catch {
+    throw new TypeError('pump WS endpoint must be a wss:// URL');
+  }
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (!(url.protocol === 'wss:' || (url.protocol === 'ws:' && loopback)) || url.username || url.password || url.hash) {
+    throw new TypeError('pump WS endpoint must be wss:// (or loopback ws://) without credentials in the authority: ' + redactUrl(url.href));
+  }
+  return url;
+}
+
+export function createPumpLogsWsClient({
+  endpoint,
+  xToken = null,
+  commitment = 'processed',
+  programId = PUMP_PROGRAM_ID,
+  WebSocketImpl = globalThis.WebSocket,
+  reconnectBaseMs = 250,
+  reconnectMaxMs = 10_000,
+  idleTimeoutMs = 30_000,
+  maxMessageBytes = 1_048_576,
+  nowFn = () => Date.now(),
+  random = Math.random,
+  onLogs,
+  onSlot = () => {},
+  onStatus = () => {},
+  env = process.env,
+} = {}) {
+  assertDisarmed(env);
+  const url = validatePumpWsEndpoint(endpoint);
+  if (!['processed', 'confirmed'].includes(commitment)) throw new RangeError('commitment must be processed or confirmed');
+  if (typeof WebSocketImpl !== 'function') throw new TypeError('a WebSocket implementation is required (Node 22 global WebSocket)');
+  if (typeof onLogs !== 'function') throw new TypeError('onLogs handler required');
+  const safeEndpoint = redactUrl(url.href);
+  const stats = {
+    connects: 0, reconnects: 0, gaps: 0, messages: 0, malformed: 0, oversized: 0, subscribeErrors: 0, idleResets: 0, handlerErrors: 0,
+  };
+  const deliver = (fn, ...args) => {
+    try { fn(...args); } catch { stats.handlerErrors++; } // a consumer fault never escapes into the socket listener
+  };
+  let socket = null;
+  let stopped = true;
+  let attempt = 0;
+  let retryTimer = null;
+  let idleTimer = null;
+  let reqId = 0;
+  let lastMessageMs = 0;
+  let everConnected = false;
+  const pending = new Map();
+  const subscriptions = new Map();
+
+  const send = (ws, method, params) => {
+    if (!PUMP_WS_METHODS.has(method)) throw new Error('pump WS method outside the read-only allowlist');
+    const id = ++reqId;
+    pending.set(id, method);
+    ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+  };
+
+  const status = (event, detail = {}) => {
+    try { onStatus({ event, endpoint: safeEndpoint, ...detail }); } catch { /* status observers never break the stream */ }
+  };
+
+  const handle = (raw) => {
+    let text;
+    if (typeof raw === 'string') text = raw;
+    else if (raw instanceof ArrayBuffer) text = Buffer.from(raw).toString('utf8');
+    else if (ArrayBuffer.isView(raw)) text = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('utf8');
+    else { stats.malformed++; return; }
+    if (text.length > maxMessageBytes) { stats.oversized++; return; }
+    let msg;
+    try { msg = JSON.parse(text); } catch { stats.malformed++; return; }
+    stats.messages++;
+    lastMessageMs = nowFn();
+    if (msg && msg.id !== undefined && pending.has(msg.id)) {
+      const method = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error || !Number.isSafeInteger(msg.result)) {
+        stats.subscribeErrors++;
+        status('subscribe_refused', { method, error: scrubSecrets(String(msg.error?.message ?? 'no subscription id')).slice(0, 120) });
+      } else subscriptions.set(msg.result, method);
+      return;
+    }
+    const params = msg?.params;
+    const kind = params ? subscriptions.get(params.subscription) : null;
+    if (!kind) { stats.malformed++; return; }
+    if (msg.method === 'slotNotification' && kind === 'slotSubscribe') {
+      const slot = params.result?.slot;
+      if (Number.isSafeInteger(slot) && slot >= 0) {
+        attempt = 0; // a live stream: the next disconnect starts from the base backoff again
+        deliver(onSlot, slot, lastMessageMs);
+      } else stats.malformed++;
+      return;
+    }
+    if (msg.method === 'logsNotification' && kind === 'logsSubscribe') {
+      const value = params.result?.value;
+      const slot = params.result?.context?.slot;
+      if (!value || typeof value !== 'object' || !Array.isArray(value.logs)) { stats.malformed++; return; }
+      attempt = 0;
+      deliver(onLogs, { signature: value.signature, slot, err: value.err ?? null, logs: value.logs, receivedAtMs: lastMessageMs });
+      return;
+    }
+    stats.malformed++;
+  };
+
+  const clearTimers = () => {
+    if (retryTimer) clearTimeout(retryTimer);
+    if (idleTimer) clearInterval(idleTimer);
+    retryTimer = null;
+    idleTimer = null;
+  };
+
+  const scheduleReconnect = () => {
+    if (stopped || retryTimer) return;
+    const backoff = Math.min(reconnectMaxMs, reconnectBaseMs * 2 ** Math.min(attempt, 16));
+    const delay = Math.max(1, Math.round(backoff * (0.5 + random() / 2)));
+    attempt++;
+    stats.reconnects++;
+    status('reconnect_scheduled', { delayMs: delay, attempt });
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      open();
+    }, delay);
+    retryTimer.unref?.();
+  };
+
+  const onClosed = (ws) => {
+    if (socket !== ws) return;
+    socket = null;
+    pending.clear();
+    subscriptions.clear();
+    if (idleTimer) clearInterval(idleTimer);
+    idleTimer = null;
+    if (everConnected) stats.gaps++; // logsSubscribe never replays: events while disconnected are lost, not back-filled
+    status('disconnected');
+    scheduleReconnect();
+  };
+
+  function open() {
+    if (stopped) return;
+    let ws;
+    try {
+      ws = xToken ? new WebSocketImpl(url.href, { headers: { 'x-token': xToken } }) : new WebSocketImpl(url.href);
+    } catch (error) {
+      status('connect_failed', { error: scrubSecrets(String(error?.message ?? error)).slice(0, 120) });
+      scheduleReconnect();
+      return;
+    }
+    socket = ws;
+    ws.binaryType = 'arraybuffer';
+    ws.addEventListener('open', () => {
+      if (socket !== ws) return;
+      stats.connects++;
+      everConnected = true;
+      lastMessageMs = nowFn();
+      try {
+        send(ws, 'logsSubscribe', [{ mentions: [programId] }, { commitment }]);
+        send(ws, 'slotSubscribe', []);
+      } catch {
+        try { ws.close(); } catch { /* closing */ }
+        return;
+      }
+      status('connected');
+      idleTimer = setInterval(() => {
+        if (socket === ws && nowFn() - lastMessageMs > idleTimeoutMs) {
+          stats.idleResets++;
+          try { ws.close(); } catch { /* closing */ }
+          onClosed(ws);
+        }
+      }, Math.max(250, Math.min(idleTimeoutMs, 5_000)));
+      idleTimer.unref?.();
+    });
+    ws.addEventListener('message', (event) => {
+      if (socket === ws) handle(event.data);
+    });
+    ws.addEventListener('error', () => status('socket_error'));
+    ws.addEventListener('close', () => onClosed(ws));
+  }
+
+  return {
+    safeEndpoint,
+    start() {
+      if (!stopped) return;
+      stopped = false;
+      open();
+    },
+    stop() {
+      stopped = true;
+      clearTimers();
+      const ws = socket;
+      socket = null;
+      try { ws?.close(); } catch { /* best effort */ }
+    },
+    getStats() {
+      return { ...stats, connected: socket !== null && subscriptions.size > 0, safeEndpoint };
+    },
+  };
+}
+
+/**
+ * A `streamFactory` for the relay's `createYellowstoneStreamTransport({ streamFactory })`. The relay calls it with
+ * `{ endpoint, xToken, provider, onData, onError }`; frames go out as `onData({ memeFrame })` and chain slots as
+ * `onData({ slot })`, so the relay validates, journals and fans out every frame with no relay change.
+ */
+export function createPumpRelayStreamFactory({ sourceOptions = {}, clientOptions = {}, env = process.env } = {}) {
+  assertDisarmed(env);
+  return async ({ endpoint, xToken = null, provider = 'relay', onData, onError } = {}) => {
+    if (typeof onData !== 'function') throw new TypeError('streamFactory needs onData');
+    const source = new PumpCandidateSource({
+      ...sourceOptions, env, provider: PROVIDERS.has(provider) ? provider : 'relay',
+      onFrame: (frame) => onData({ memeFrame: frame }),
+    });
+    const client = createPumpLogsWsClient({
+      ...clientOptions, env, endpoint, xToken,
+      onLogs: (note) => source.ingestLogs(note),
+      onSlot: (slot, receivedAtMs) => {
+        source.onSlot(slot);
+        onData({ slot, receivedAtMs });
+      },
+      onStatus: (status) => {
+        if (status.event === 'subscribe_refused' || status.event === 'connect_failed') onError?.(new Error(`pump source ${status.event}`));
+      },
+    });
+    client.start();
+    return {
+      source,
+      client,
+      close() {
+        client.stop();
+      },
+      getStats() {
+        return { source: source.getStats(), transport: client.getStats() };
+      },
+    };
+  };
+}
