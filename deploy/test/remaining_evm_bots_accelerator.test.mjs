@@ -278,7 +278,7 @@ test("keepers_evm: sanitizeWorkerEnv strips secrets/RPC URLs, enforces KEEPER_LI
   try {
     const cfg = loadKeeperConfig({
       KEEPER_STATE_DIR: dir,
-      KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ id: "usdc-pk", address: "0x9999999999999999999999999999999999999991" }]),
+      KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ id: "usdc-pk", address: "0x9999999999999999999999999999999999999991", lpTokenAddress: "0x9999999999999999999999999999999999999992" }]),
     });
     const blockTs = 1_795_737_600n;
     const ethRpc = makeEvmRpc("https://eth.example.invalid/v2/SUPER_SECRET_KEY_ABC", {
