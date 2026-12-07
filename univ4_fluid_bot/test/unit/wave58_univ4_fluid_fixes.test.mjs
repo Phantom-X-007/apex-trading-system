@@ -1,6 +1,7 @@
 // Wave 58 PR-A1 — UniV4 PoolKey.fee dynamic flag, per-leg freshness, Fluid selector, evidence-only gate inputs.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { asQuorumRpc } from "./_quorum_rpc_fixture.mjs";
 import { createHash } from "node:crypto";
 
 import { LP_FEE_DYNAMIC_FLAG, decodeUniV4Slot0, isDynamicFeePoolKeyFee } from "../../univ4_scanner.mjs";
@@ -29,14 +30,14 @@ test("Fluid getVaultEntireData(address) selector is 0x09c062e2", () => {
 test("hydrating one V4 hop never refreshes a stale non-V4 leg's opportunity timestamp", async () => {
   const poolA = `0x${"aa".repeat(32)}`;
   const slot = `0x${padUint256(Q96)}${padUint256(0n)}${padUint256(0n)}${padUint256(500n)}`;
-  const rpc = {
+  const rpc = asQuorumRpc({
     async multicall3() {
       return [
         { success: true, returnData: slot },
         { success: true, returnData: `0x${padUint256(10n ** 24n)}` },
       ];
     },
-  };
+  }, { timestampS: BigInt(NOW / 1000), answerPoolManager: true });
   const staleTs = BigInt(NOW - 60_000);
   const opp = {
     opportunityId: "mixed",

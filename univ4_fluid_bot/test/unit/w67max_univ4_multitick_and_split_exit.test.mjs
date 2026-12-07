@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { asQuorumRpc } from "./_quorum_rpc_fixture.mjs";
 import { abiEncode } from "../../../keepers_evm/executor_v3_encoder.mjs";
 import { functionSelector, keccak256Hex } from "../../../keepers_evm/evm_live_signer.mjs";
 import { v4PoolKey } from "../../univ4_fluid_live_plans.mjs";
@@ -731,10 +732,10 @@ function makeFullMainnetFixture({
     ],
   );
 
-  const rpc = {
+  const makeRawRpc = (countStats) => ({
     async call(method, [tag] = []) {
       assert.ok(READ_ONLY_RPC_METHODS.has(method), `non-read-only RPC method: ${method}`);
-      methodsSeen.push(method);
+      if (countStats) methodsSeen.push(method);
       if (method === "eth_chainId") return "0x1";
       assert.equal(method, "eth_getBlockByNumber");
       return {
@@ -746,7 +747,7 @@ function makeFullMainnetFixture({
     },
     async multicall3(batch, { blockTag }) {
       assert.deepEqual(blockTag, { blockHash: BLOCK_HASH, requireCanonical: true });
-      methodsSeen.push("eth_call");
+      if (countStats) methodsSeen.push("eth_call");
       return batch.map(({ target, callData, allowFailure }) => {
         assert.equal(allowFailure, true);
         const sel = callData.slice(0, 10);
@@ -754,7 +755,7 @@ function makeFullMainnetFixture({
         if (target === vaultResolver && sel === functionSelector("getVaultLiquidation(address,uint256)")) {
           const v = `0x${words[0].slice(24)}`;
           const reqAmt = BigInt(`0x${words[1]}`);
-          if (reqAmt > 0n) extraVaultProbeCalls++;
+          if (countStats && reqAmt > 0n) extraVaultProbeCalls++;
           if (v === vaultA) {
             const debt = reqAmt === 0n ? vaultACeiling : (reqAmt > vaultACeiling ? vaultACeiling : reqAmt);
             const col = (debt * 107n) / 100n;
@@ -814,13 +815,13 @@ function makeFullMainnetFixture({
           return { success: true, returnData: asWords(4n * 10n ** 18n) };
         }
         if (target === view && sel === STATE_VIEW_GET_TICK_BITMAP_SELECTOR) {
-          bitmapQueries++;
+          if (countStats) bitmapQueries++;
           if (!tickBitmapAvailable) return { success: false, returnData: "0x" };
           const wordPos = BigInt.asIntN(256, BigInt(`0x${words[1]}`));
           return { success: true, returnData: abiEncode(["uint256"], [bitmapWords.get(wordPos) ?? 0n]) };
         }
         if (target === view && sel === STATE_VIEW_GET_TICK_INFO_SELECTOR) {
-          tickInfoQueries++;
+          if (countStats) tickInfoQueries++;
           const t = BigInt.asIntN(256, BigInt(`0x${words[1]}`));
           if (failTickAt !== null && t === failTickAt) return { success: false, returnData: "0x" };
           const net = tickNetMap.get(t) ?? 0n;
@@ -854,7 +855,8 @@ function makeFullMainnetFixture({
         throw new Error(`unhandled mock call ${target} ${sel}`);
       });
     },
-  };
+  });
+  const rpc = asQuorumRpc((idx) => makeRawRpc(idx === 0));
 
   const config = {
     chainId: 1,
@@ -1072,7 +1074,7 @@ test("P1-1 & P2-2: 3-leg split strips 0n-allocation leg in ranking, refuses zero
     const badPoolId = computePoolId(badPoolKey);
     const fx = makeFullMainnetFixture();
     const baseRpc = fx.rpc;
-    const rpc3 = {
+    const rpc3 = asQuorumRpc({
       call: (...args) => baseRpc.call(...args),
       async multicall3(batch, opts) {
         const res = [];
@@ -1098,7 +1100,7 @@ test("P1-1 & P2-2: 3-leg split strips 0n-allocation leg in ranking, refuses zero
         }
         return res;
       },
-    };
+    });
     const cfg3 = { ...fx.config, v4Pools: [...fx.config.v4Pools, badPoolKey] };
     const env = {
       UNIV4_FLUID_LIVE_ARMED: "0",
@@ -1224,7 +1226,7 @@ test("P1-2: zeroForOne price limit near MIN_TICK stays strictly > V4_MIN_SQRT_PR
   const lowPoolKey = { currency0: tokenDebt, currency1: tokenCol, fee: 3000, tickSpacing: spacing, hooks: ZERO_ADDRESS };
   const lowPoolId = computePoolId(lowPoolKey);
 
-  const rpc = {
+  const rpc = asQuorumRpc({
     async call(method) {
       if (method === "eth_chainId") return "0x1";
       return { number: "0x100", hash: BLOCK_HASH, timestamp: `0x${NOW_S.toString(16)}`, baseFeePerGas: "0x3b9aca00" };
@@ -1239,7 +1241,7 @@ test("P1-2: zeroForOne price limit near MIN_TICK stays strictly > V4_MIN_SQRT_PR
         throw new Error(`unexpected call ${target} ${sel}`);
       });
     },
-  };
+  });
 
   const scan = await discoverFluidOpportunities({
     rpc,
@@ -1343,7 +1345,7 @@ test("P2-5: exact tick-boundary sqrtP === sqrt(T) at tick = T - 1 swapping up (z
   function makeBoundaryRpc({ init60 = true, failInfo60 = false } = {}) {
     const initialized = init60 ? [60n, 120n] : [120n];
     const bitmaps = packBitmapWords(initialized, spacing);
-    return {
+    return asQuorumRpc({
       async call(method) {
         if (method === "eth_chainId") return "0x1";
         return { number: "0x100", hash: BLOCK_HASH, timestamp: `0x${NOW_S.toString(16)}`, baseFeePerGas: "0x3b9aca00" };
@@ -1371,7 +1373,7 @@ test("P2-5: exact tick-boundary sqrtP === sqrt(T) at tick = T - 1 swapping up (z
           throw new Error(`unexpected call ${target} ${sel}`);
         });
       },
-    };
+    });
   }
 
   const baseCfg = { chainId: 1, vaults: [], poolManager: manager, stateView: view, v4Pools: [poolKey], fluidPools: [], flashSources: [] };

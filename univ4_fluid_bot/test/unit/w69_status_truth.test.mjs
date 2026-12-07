@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { armedEnv as harnessArmedEnv, createMockEvm, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { RPC_URL, RPC_URL_B, armedEnv as harnessArmedEnv, createMockEvm, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import { buildSampleOpportunities, main } from "../../univ4_fluid_runner.mjs";
 
 const A = (n) => `0x${n.toString(16).padStart(40, "0")}`;
@@ -19,7 +19,11 @@ const EXECUTOR = A(0xe6e6);
 const PM = A(0x4444);
 const USDC = A(0x10);
 const WETH = A(0x20);
-const armedEnv = (prefix, opts) => ({ ...harnessArmedEnv(prefix, opts), UNIV4_FLUID_HOOK_ALLOWLIST_1: A(0x80) });
+const armedEnv = (prefix, opts) => ({
+  ...harnessArmedEnv(prefix, opts),
+  UNIV4_FLUID_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}`,
+  UNIV4_FLUID_HOOK_ALLOWLIST_1: A(0x80),
+});
 const HOOKED_POOL = { currency0: USDC, currency1: WETH, fee: 8_388_608, tickSpacing: 60, hooks: A(0x80) };
 const STATIC_POOL = { currency0: USDC, currency1: WETH, fee: 500, tickSpacing: 10, hooks: `0x${"0".repeat(40)}` };
 const univ4Route = () => ({
