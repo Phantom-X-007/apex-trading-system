@@ -37,9 +37,15 @@ every `--interval-ms` (400); a failed fetch writes no snapshot (the old one ages
 
 ## Invariants
 
-1. The sidecars' env is an allowlist (`buildReadOnlySidecarEnv`): no `*_ARMED` variable at all (not even "0"), no
-   secret-named variable except the relay's own `SOL_RELAY_X_TOKEN`, and no key-shaped value (keypair, hex / base58
-   key, mnemonic, PEM) under any name. The relay keeps its own refusal (`enforceRelayDisarmed`), which an absent flag
+1. The sidecars' env is a closed allowlist (`buildReadOnlySidecarEnv`): the relay gets exactly the ten names it reads
+   (`SOL_RELAY_ENV_NAMES`: `SOL_RELAY_STREAM`, `_EVENT_BUS_PORT` / `_SOCKET`, `_PROGRAMS`, `_ACCOUNTS`, `_LOGS_MENTIONS`,
+   `_COMMITMENT`, `_MEME_FEED`, `_ENDPOINT`, `_X_TOKEN`), the writer its three; a key-file path (`SOL_RELAY_KEYFILE`,
+   `_SIGNER_FILE`, `_ID_JSON`, ...) reaches neither. No `*_ARMED` variable at all (not even "0"), no secret-named
+   variable except the relay's own `SOL_RELAY_X_TOKEN` (a secret name, never an "own URL"), and no private-key material
+   ANYWHERE in a value under any name (`containsPrivateKeyMaterial`, checked before every exception: PEM, JSON keypair,
+   80-92 base58, 0x / bare hex64 / hex128, `suiprivkey1`, a 12-24 word mnemonic in any case; trimmed, URL-decoded,
+   unanchored, so a key appended to a provider URL or inside JSON is caught; 32-44 base58 pubkeys, UUID / opaque
+   x-tokens and api-key URLs pass). The relay keeps its own refusal (`enforceRelayDisarmed`), which an absent flag
    passes, so it runs next to armed bots without ever seeing their flags.
 2. `allowLive` on a sidecar is a config error; a sidecar never counts as an armed bot, never takes the gas floor and
    never touches a signer lock.
@@ -49,6 +55,13 @@ every `--interval-ms` (400); a failed fetch writes no snapshot (the old one ages
    its poll timer. Both are visible (`soakMetrics.pushTrigger.healthy`, producer `lastReason`).
 5. One writer per snapshot file: the supervisor refuses `eu-solana-push` with `sol_snapshot_writer` enabled while the
    bot's env also sets `SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE` (the bot would write the same file in-process).
+6. Wiring is typed (`assertSolanaFeedWiring`, before anything spawns): each bus side is `{kind: "port", port 1..65535}`
+   or `{kind: "socket", path}` (resolved against the root). Refused: `_PORT` and `_SOCKET` both set on one side, a port
+   that is 0 / out of range / not an integer, relay + `sol_jito_bot` with either side unset or different in kind or
+   value, and the writer + `sol_jito_bot` with `SOL_JITO_PRODUCER=0`.
+7. `--once` is bounded for both: the writer runs `--once`, the relay `--duration-sec 1` (a one-second run of the same
+   live stream under the Lane A supervised mode, then a clean stop), so a `--once --profile eu-solana-push` smoke
+   finishes instead of waiting for `ONCE_TIMEOUT`.
 
 ## Failure modes
 

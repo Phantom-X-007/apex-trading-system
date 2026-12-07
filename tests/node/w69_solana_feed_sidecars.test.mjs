@@ -76,7 +76,7 @@ const ARMED_HOST_ENV = {
   SOL_RELAY_LEAKED_KEYPAIR: KEYPAIR_ARRAY,
   SOL_RELAY_ENDPOINT: "https://eu.laserstream.example.invalid/?api-key=0123456789abcdef0123",
   SOL_RELAY_X_TOKEN: "relay-x-token-0123456789",
-  SOL_RELAY_MODE: "live-grpc",
+  SOL_RELAY_STREAM: "live-grpc",
   SOL_RELAY_EVENT_BUS_PORT: "7311",
   SOL_JITO_EVENT_BUS_PORT: "7311",
   SOL_JITO_SNAPSHOT_CONFIG: "sol_jito_bot/live_snapshot_config.example.json",
@@ -147,9 +147,9 @@ describe("W69 Solana feed sidecars: supervisor entries", () => {
   it("inconsistent wiring is refused before any spawn: bus mismatch, a second snapshot writer, a writer without config", async () => {
     const cfg = fleet.resolveConfig({ profile: "eu-solana-push" });
     const ok = { SOL_RELAY_EVENT_BUS_PORT: "7311", SOL_JITO_EVENT_BUS_PORT: "7311", SOL_JITO_SNAPSHOT_CONFIG: "c.json", SOL_JITO_POOL_SNAPSHOT_FILE: "s.json" };
-    assert.deepEqual(fleet.assertSolanaFeedWiring(cfg, ok), { relay: true, writer: true, relayBus: "7311", botBus: "7311" });
+    assert.deepEqual(fleet.assertSolanaFeedWiring(cfg, ok), { relay: true, writer: true, relayBus: { kind: "port", port: 7311 }, botBus: { kind: "port", port: 7311 } });
     assert.throws(() => fleet.assertSolanaFeedWiring(cfg, { ...ok, SOL_JITO_EVENT_BUS_PORT: "7312" }), /must equal the relay/);
-    assert.throws(() => fleet.assertSolanaFeedWiring(cfg, { ...ok, SOL_JITO_EVENT_BUS_PORT: "" }), /must equal the relay/);
+    assert.throws(() => fleet.assertSolanaFeedWiring(cfg, { ...ok, SOL_JITO_EVENT_BUS_PORT: "" }), /is unset: the bot would silently poll/);
     assert.throws(() => fleet.assertSolanaFeedWiring(cfg, { ...ok, SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE: "w.json" }), /both write/);
     assert.throws(() => fleet.assertSolanaFeedWiring(cfg, { ...ok, SOL_JITO_SNAPSHOT_CONFIG: "" }), /needs SOL_JITO_SNAPSHOT_CONFIG/);
     // a host without the sidecars is untouched by the rule
@@ -207,7 +207,7 @@ describe("W69 Solana feed sidecars: run mode", () => {
       assert.deepEqual(Object.keys(dumps[id]).filter((k) => /ARMED/i.test(k)), [], `${id}: no arming flag`);
       assert.deepEqual(Object.keys(dumps[id]).filter((k) => KEY_NAME_RE.test(k)), [], `${id}: no key`);
     }
-    assert.equal(dumps.sol_laserstream_relay.SOL_RELAY_MODE, "live-grpc");
+    assert.equal(dumps.sol_laserstream_relay.SOL_RELAY_STREAM, "live-grpc");
     assert.equal(dumps.sol_snapshot_writer.SOL_JITO_POOL_SNAPSHOT_FILE, ARMED_HOST_ENV.SOL_JITO_POOL_SNAPSHOT_FILE);
     await sup.shutdown("test_done");
   });

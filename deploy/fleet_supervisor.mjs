@@ -733,6 +733,8 @@ export const CHILD_SECRET_KEY_RE = new RegExp(
     "(?:AUTH|ACCESS|API|BOT|REFRESH|SESSION)_?TOKEN", "BEARER", "FLASHBOTS_SIGNER", "TELEGRAM", "CREDENTIAL", "SIGN(?:ER|ING)_?KEY",
     "(?:^|_)JWT(?:_|$)", "COOKIE", "(?:^|_)(?:OPERATOR|DEPLOYER|SEARCHER|KEEPER|SOLVER|HOT|WALLET|OWNER|RELAY|BUILDER|ADMIN|MASTER)_KEYS?(?:_|$)",
     "(?:^|_)KEYS?(?:_FILE|_PATH)?$", "(?:^|_)TOKEN$",
+    // W69 r2: a key-file PATH is a key too (SOL_RELAY_KEYFILE, *_KEYPATH, *_SIGNER_FILE, *_WALLET_PATH)
+    "KEY_?(?:FILE|PATH)", "(?:SIGNER|SIGNING|WALLET)_(?:FILE|PATH)",
   ].join("|"),
   "i",
 );
@@ -747,7 +749,7 @@ const HEX_SECRET_VALUE_RE = /^(?:0x)?[0-9a-fA-F]{64}(?:[0-9a-fA-F]{64})?$/;     
 const KEYPAIR_ARRAY_VALUE_RE = /^\[\s*(?:\d{1,3}\s*,\s*){31,63}\d{1,3}\s*\]$/;
 const BASE58_KEYPAIR_VALUE_RE = /^[1-9A-HJ-NP-Za-km-z]{80,92}$/;                   // a 64-byte Solana key (a pubkey / mint is 32-44)
 const SUI_PRIVKEY_VALUE_RE = /suiprivkey1[0-9a-z]{20,}/i;
-const MNEMONIC_VALUE_RE = /^(?:[a-z]{3,10}\s+){11,23}[a-z]{3,10}$/;
+const MNEMONIC_VALUE_RE = /^(?:[a-z]{3,10}\s+){11,23}[a-z]{3,10}$/i;               // W69 r2: any case ("Abandon ABILITY ...")
 const AUTH_TOKEN_VALUE_RE = /^(?:Bearer\s+\S+|Basic\s+[A-Za-z0-9+/=]{8,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})$/i;
 // the same token shapes scrubSecrets() redacts anywhere in log text, e.g. inside a JSON header blob
 const EMBEDDED_TOKEN_VALUE_RE = /\b[Bb]earer\s+[A-Za-z0-9._~+/=-]{8,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b|\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bAKIA[0-9A-Z]{16}\b/;
@@ -946,14 +948,16 @@ export const V3_EXTENDED_FLEET = Object.freeze([
  */
 const SIDECAR_BASE_ENV = Object.freeze([/^(?:PATH|PATHEXT|HOME|USER|LOGNAME|LANG|LC_[A-Z]+|TZ|TMPDIR|TEMP|TMP|SYSTEMROOT|WINDIR|COMSPEC|USERPROFILE|NODE_ENV)$/i]);
 function sidecarSpec(o) {
+  // W69 r2: every sidecar states its bounded --once argv (an empty one ran the live loop until ONCE_TIMEOUT, exit 1)
+  if (!Array.isArray(o.onceArgs) || o.onceArgs.length === 0) throw new Error(`fleet_supervisor: sidecar ${o.id} has no bounded onceArgs`);
   return Object.freeze({
     hostProfile: "solana",
     gasAsset: "SOL",
-    onceArgs: Object.freeze([]),
     heartbeatStaleMs: 15_000,
     ...o,
     stateDir: o.stateDir ?? o.id,
     runArgs: Object.freeze([...(o.runArgs ?? [])]),
+    onceArgs: Object.freeze([...o.onceArgs]),
     liveArmedKey: null,
     requiredArmedKeys: Object.freeze([]),
     readOnlySidecar: true,
@@ -964,11 +968,56 @@ function sidecarSpec(o) {
   });
 }
 
+/**
+ * W69 r2: the CLOSED list of variables the supervised relay reads (deploy/solana_laserstream_relay.mjs: relayArgvFromEnv's
+ * settings, plus the endpoint / x-token it reads by name, DEFAULT_ENDPOINT_ENV / DEFAULT_X_TOKEN_ENV). Nothing else under
+ * SOL_RELAY_* reaches it: a key-file path (SOL_RELAY_KEYFILE, _SIGNER_FILE, _ID_JSON, ...) has no reader there.
+ */
+export const SOL_RELAY_ENV_NAMES = Object.freeze([
+  "SOL_RELAY_STREAM", "SOL_RELAY_EVENT_BUS_PORT", "SOL_RELAY_EVENT_BUS_SOCKET", "SOL_RELAY_PROGRAMS", "SOL_RELAY_ACCOUNTS",
+  "SOL_RELAY_LOGS_MENTIONS", "SOL_RELAY_COMMITMENT", "SOL_RELAY_MEME_FEED", "SOL_RELAY_ENDPOINT", "SOL_RELAY_X_TOKEN",
+]);
+export const SOL_SNAPSHOT_WRITER_ENV_NAMES = Object.freeze(["SOL_JITO_SNAPSHOT_CONFIG", "SOL_JITO_SNAPSHOT_RPC_URLS", "SOL_JITO_POOL_SNAPSHOT_FILE"]);
+const exactNames = (names) => new RegExp(`^(?:${names.join("|")})$`);
+
 export const SOLANA_FEED_SIDECARS = Object.freeze([
-  sidecarSpec({ id: "sol_laserstream_relay", label: "Solana LaserStream / Yellowstone relay (read-only push bus + meme feed)", entry: "deploy/solana_laserstream_relay.mjs", statusFile: "relay_status.json", envAllow: [/^SOL_RELAY_/], allowedSecretPatterns: [/^SOL_RELAY_X_TOKEN$/], ownEnvPatterns: [/^SOL_RELAY_(?:ENDPOINT|X_TOKEN)$/] }),
-  sidecarSpec({ id: "sol_snapshot_writer", label: "Solana live pool snapshot writer (read-only RPC, atomic file)", entry: "sol_jito_bot/live_pool_snapshot_writer.mjs", statusFile: "writer_status.json", envAllow: [/^SOL_JITO_SNAPSHOT_(?:CONFIG|RPC_URLS)$/, /^SOL_JITO_POOL_SNAPSHOT_FILE$/], ownEnvPatterns: [/^SOL_JITO_SNAPSHOT_RPC_URLS$/] }),
+  // --once: a bounded 1 s run of the same stream (relay --duration-sec), never an unbounded live relay that only ONCE_TIMEOUT ends.
+  // The x-token is a header value, not a URL: it is an admitted secret NAME only, never an `ownEnvPatterns` credentialed URL.
+  sidecarSpec({ id: "sol_laserstream_relay", label: "Solana LaserStream / Yellowstone relay (read-only push bus + meme feed)", entry: "deploy/solana_laserstream_relay.mjs", statusFile: "relay_status.json", onceArgs: ["--duration-sec", "1"], envAllow: [exactNames(SOL_RELAY_ENV_NAMES)], allowedSecretPatterns: [/^SOL_RELAY_X_TOKEN$/], ownEnvPatterns: [/^SOL_RELAY_ENDPOINT$/] }),
+  sidecarSpec({ id: "sol_snapshot_writer", label: "Solana live pool snapshot writer (read-only RPC, atomic file)", entry: "sol_jito_bot/live_pool_snapshot_writer.mjs", statusFile: "writer_status.json", onceArgs: ["--once"], envAllow: [exactNames(SOL_SNAPSHOT_WRITER_ENV_NAMES)], ownEnvPatterns: [/^SOL_JITO_SNAPSHOT_RPC_URLS$/] }),
 ]);
 const SIDECAR_IDS = new Set(SOLANA_FEED_SIDECARS.map((b) => b.id));
+
+// W69 r2: private-key shapes found ANYWHERE in a value (unanchored, token-bounded), not only as the whole value: a key
+// appended to a provider URL, padded with whitespace, inside a JSON blob or a comma list. Token bounds keep the legitimate
+// values passing: a pubkey / mint / program id is 32-44 base58 (a 64-byte key is 80-92), a UUID x-token or api-key is
+// dash-separated hex groups, and a run of hex longer than 128 (or between 64 and 128) is no key.
+const B58 = "1-9A-HJ-NP-Za-km-z";
+const EMBEDDED_KEY_MATERIAL_RES = Object.freeze([
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i, // PEM
+  /\[\s*(?:\d{1,3}\s*,\s*){31,63}\d{1,3}\s*\]/, // JSON keypair byte array (32 or 64 bytes)
+  new RegExp(`(?<![${B58}])[${B58}]{80,92}(?![${B58}])`), // base58 64-byte Solana key
+  /(?<![0-9A-Za-z])(?:0x)?[0-9a-fA-F]{64}(?:[0-9a-fA-F]{64})?(?![0-9A-Za-z])/, // 32-byte key / seed or 64-byte Ed25519 key, 0x or bare
+  /suiprivkey1[0-9a-z]{20,}/i, // Sui bech32 private key
+  /(?<![A-Za-z])(?:[A-Za-z]{3,10}\s+){11,23}[A-Za-z]{3,10}(?![A-Za-z])/, // 12-24 word mnemonic, any case
+]);
+
+/** True when `value` holds private-key material anywhere in it (also URL-decoded: `%20`, `+`). Never throws. */
+export function containsPrivateKeyMaterial(value) {
+  const s = String(value ?? "").trim();
+  if (!s) return false;
+  const forms = [s];
+  if (/[%+]/.test(s)) {
+    const plus = s.replace(/\+/g, " ");
+    forms.push(plus);
+    try {
+      forms.push(decodeURIComponent(plus));
+    } catch {
+      return true; // a value that does not even decode is treated as key-bearing (fail closed)
+    }
+  }
+  return forms.some((f) => EMBEDDED_KEY_MATERIAL_RES.some((re) => re.test(f)));
+}
 
 /**
  * The whole env of a read-only sidecar: allowlisted names only, then (whatever the allowlist says) no arming flag of any
@@ -985,10 +1034,9 @@ export function buildReadOnlySidecarEnv(parentEnv, spec) {
     if (ARMED_KEY_RE.test(up) || up === FLEET_ARM_ENV || FLEET_ALERT_ENV_RE.test(up) || /ARMED/.test(up)) continue;
     if (!matches(spec.envAllow, k) || CHILD_TELEGRAM_KEY_RE.test(up) || TELEGRAM_BOT_TOKEN_VALUE_RE.test(val)) continue;
     if (isSecretEnvName(up) && !matches(spec.allowedSecretPatterns, up)) continue;
-    if (isSecretEnvValue(val) && !(val.includes("://") && matches(spec.ownEnvPatterns, up))) {
-      if (!matches(spec.allowedSecretPatterns, up)) continue;
-      if (PEM_PRIVATE_KEY_VALUE_RE.test(val) || KEYPAIR_ARRAY_VALUE_RE.test(val) || BASE58_KEYPAIR_VALUE_RE.test(val) || MNEMONIC_VALUE_RE.test(val.trim())) continue;
-    }
+    // W69 r2: private-key material ANYWHERE in the value drops it, before (and whatever) any name or own-URL exception says
+    if (containsPrivateKeyMaterial(val)) continue;
+    if (isSecretEnvValue(val) && !(val.includes("://") && matches(spec.ownEnvPatterns, up)) && !matches(spec.allowedSecretPatterns, up)) continue;
     env[k] = val;
   }
   env.APEX_FLEET_SUPERVISED = "1";
@@ -1000,18 +1048,42 @@ export function buildReadOnlySidecarEnv(parentEnv, spec) {
 /**
  * W69 (fail closed at start): an eu-solana-push host must be wired consistently. The snapshot writer needs its config and
  * output file, and it must be the file's only writer (the bot's in-process refresh, SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE,
- * writes the same file); a relay serving sol_jito_bot must serve the bus address the bot reads. Returns the wiring.
+ * writes the same file), and it is pointless with the bot's producer off (SOL_JITO_PRODUCER=0); a relay serving sol_jito_bot
+ * must serve the bus the bot reads. W69 r2: each side of the bus is parsed into a typed descriptor ({kind:"port", port} with
+ * port 1..65535, or {kind:"socket", path} resolved against the root) and they must be equal in kind and value; both _PORT
+ * and _SOCKET on one side, a bad port, or no bus at all on a relay + sol_jito_bot host is refused. Returns the wiring.
  */
 export function assertSolanaFeedWiring(cfg, env = process.env) {
   const on = (id) => cfg.bots.some((b) => b.id === id && b.enabled && b.deployed);
   const v = (k) => (env?.[k] === undefined || env?.[k] === null ? "" : String(env[k]).trim());
-  const wiring = { relay: on("sol_laserstream_relay"), writer: on("sol_snapshot_writer"), relayBus: v("SOL_RELAY_EVENT_BUS_PORT") || v("SOL_RELAY_EVENT_BUS_SOCKET") || null, botBus: v("SOL_JITO_EVENT_BUS_PORT") || v("SOL_JITO_EVENT_BUS_SOCKET") || null };
-  if (wiring.writer) {
+  const root = cfg.root ?? process.cwd();
+  const busOf = (prefix) => {
+    const port = v(`${prefix}_PORT`);
+    const socket = v(`${prefix}_SOCKET`);
+    if (port && socket) throw new ConfigError(`${prefix}_PORT and ${prefix}_SOCKET are both set: set one`);
+    if (port) {
+      const n = /^\d{1,5}$/.test(port) ? Number(port) : NaN;
+      if (!(n >= 1 && n <= 65_535)) throw new ConfigError(`${prefix}_PORT must be an integer port in 1..65535`);
+      return Object.freeze({ kind: "port", port: n });
+    }
+    return socket ? Object.freeze({ kind: "socket", path: path.resolve(root, socket) }) : null;
+  };
+  const relay = on("sol_laserstream_relay");
+  const writer = on("sol_snapshot_writer");
+  const bot = on("sol_jito_bot");
+  const wiring = { relay, writer, relayBus: relay ? busOf("SOL_RELAY_EVENT_BUS") : null, botBus: bot && (relay || writer) ? busOf("SOL_JITO_EVENT_BUS") : null };
+  if (writer) {
     if (!v("SOL_JITO_SNAPSHOT_CONFIG") || !v("SOL_JITO_POOL_SNAPSHOT_FILE")) throw new ConfigError("sol_snapshot_writer needs SOL_JITO_SNAPSHOT_CONFIG and SOL_JITO_POOL_SNAPSHOT_FILE");
     if (v("SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE")) throw new ConfigError("sol_snapshot_writer and SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE would both write the snapshot file: unset the bot's in-process refresh");
+    if (bot && v("SOL_JITO_PRODUCER") === "0") throw new ConfigError("sol_snapshot_writer feeds sol_jito_bot's producer, but SOL_JITO_PRODUCER=0 turns it off: unset it or drop the writer");
   }
-  if (wiring.relay && on("sol_jito_bot") && wiring.botBus !== wiring.relayBus) {
-    throw new ConfigError("SOL_JITO_EVENT_BUS_PORT / _SOCKET must equal the relay's SOL_RELAY_EVENT_BUS_PORT / _SOCKET");
+  if (relay && bot) {
+    const a = wiring.relayBus;
+    const b = wiring.botBus;
+    if (!a || !b) throw new ConfigError("the relay and sol_jito_bot both run but SOL_RELAY_EVENT_BUS_* / SOL_JITO_EVENT_BUS_* is unset: the bot would silently poll");
+    if (a.kind !== b.kind || (a.kind === "port" ? a.port !== b.port : !samePath(a.path, b.path))) {
+      throw new ConfigError("SOL_JITO_EVENT_BUS_PORT / _SOCKET must equal the relay's SOL_RELAY_EVENT_BUS_PORT / _SOCKET (same kind and value)");
+    }
   }
   return wiring;
 }

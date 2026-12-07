@@ -1588,7 +1588,8 @@ export const WRITER_STATUS_SCHEMA = "apex.sol_jito_bot.live_pool_snapshot_writer
 // Same rule as the supervisor's sidecar env: this read-only process refuses to run with an arming flag that is not "0"
 // or with a signing key in its env (it never needs either; their presence means the env scoping is wrong).
 const ARMED_ENV_RE = /(?:^|_)ARMED$/i;
-const KEY_ENV_RE = /PRIVATE_?KEY|KEY_?PAIR|MNEMONIC|SEED_?PHRASE|SECRET_?KEY|SIGN(?:ER|ING)_?KEY/i;
+// W69 r2: a key-file PATH is refused too (SOL_RELAY_KEYFILE, *_KEY_PATH, *_SIGNER_FILE, *_WALLET_PATH), as in the supervisor.
+const KEY_ENV_RE = /PRIVATE_?KEY|KEY_?PAIR|MNEMONIC|SEED_?PHRASE|SECRET_?KEY|SIGN(?:ER|ING)_?KEY|KEY_?(?:FILE|PATH)|(?:SIGNER|SIGNING|WALLET)_(?:FILE|PATH)/i;
 
 export function assertWriterEnvReadOnly(env = process.env) {
   for (const [k, v] of Object.entries(env ?? {})) {
