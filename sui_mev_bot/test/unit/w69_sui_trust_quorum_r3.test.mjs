@@ -153,8 +153,9 @@ test('F3b: the default (disarmed) GraphQL + JSON-RPC transport never takes the G
   const asked = [];
   const t = createSuiStreamingTransport({ urls: [A, R], now: () => NOW_MS, fetch: legacyFetch(w, new Map([[A, suiPersona.gasPriceLiar(w, { referenceGasPrice: '5000' })]]), asked) });
   const snap = await t.fetchTickSnapshot({});
-  assert.equal(snap.checkpoint.referenceGasPrice, '5000'); // what the one provider claims in its header...
-  assert.equal(t.gasPriceCache.stats().cachedGasPrice, null); // ...is never cached on its word
+  // what the one provider claims in its header no longer rides on the head (the keeper seeds from the head)...
+  assert.equal(snap.checkpoint.referenceGasPrice ?? null, null);
+  assert.equal(t.gasPriceCache.stats().cachedGasPrice, null); // ...and is never cached on its word
   await assert.rejects(t.sui_getReferenceGasPrice(), code('GAS_PRICE_QUORUM_MISMATCH'));
   assert.ok(asked.includes('suix_getLatestSuiSystemState'), 'the JSON-RPC provider was asked');
   // honest control on the same topology
