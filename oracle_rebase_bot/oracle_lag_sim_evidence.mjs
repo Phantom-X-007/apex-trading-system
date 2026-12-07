@@ -45,19 +45,27 @@ const maxBig = (xs) => xs.reduce((a, b) => (b > a ? b : a));
 // so a -32603 envelope with data "execution reverted", or code 3 under error.data.data, still read as a provider fault.
 // A provider fault must carry NO revert evidence anywhere in the error: code 3, call-failure wording, or a hex data
 // string (revert bytes, even a bare "0x") at any depth.
-const CALL_EVIDENCE_WORDING_RE = /revert|invalid opcode|invalid jump|out of gas|gas required exceeds|insufficient (?:funds|balance)|nonce|stack (?:underflow|overflow|limit)|vm execution|execution error|write protection|call depth|return data out of bounds/i;
-// Hex counts as revert bytes only under the keys nodes put revert data in (never under metadata such as a request id);
-// call-failure wording counts in any string. Cycle-safe, depth-bounded at 32.
+const CALL_EVIDENCE_WORDING_RE = /revert|invalid opcode|invalid jump|out of gas|gas required exceeds|insufficient (?:funds|balance)|nonce|stack (?:underflow|overflow|limit)|vm execution|execution error|write protection|call depth|return data out of bounds|max code size|contract creation|precompile|invalid code/i;
+// #816 round 5: revert evidence anywhere in an error, by an ALLOW-list for faults rather than a list of bad shapes:
+//  - any nested error-shaped object (it has a numeric code) must itself be a recognised provider fault or unknown-block
+//    answer; an unrecognised nested error (e.g. -32000 "max code size exceeded" under data.originalError) is evidence
+//  - structured revert markers (reverted: true, success: false, status 0) and code 3 are evidence
+//  - call-failure wording in any string is evidence; hex counts as revert bytes only under revert-data keys
+//  - request echoes (request / params / body / payload ...) are the caller's own calldata, never evidence
 const REVERT_DATA_KEYS = new Set(["data", "returnData", "output", "result", "revert", "revertData", "error", "originalError", "cause"]);
+const ECHO_KEYS = new Set(["request", "requests", "params", "body", "payload", "requestBody", "call", "tx", "transaction", "url", "headers", "stack"]);
+const isFaultShape = (o) => isProviderRpcError(o) || isUnknownBlockRpcError(o);
 function hasCallEvidence(v, depth = 0, seen = new Set(), key = "data") {
   if (depth > 32 || v === null || v === undefined) return false;
   if (typeof v === "string") return CALL_EVIDENCE_WORDING_RE.test(v) || (REVERT_DATA_KEYS.has(key) && /^0x(?:[0-9a-fA-F]{2})*$/.test(v));
   if (typeof v !== "object" || seen.has(v)) return false;
   seen.add(v);
   if (Number(v.code) === 3) return true;
+  if (v.reverted === true || v.success === false || v.status === 0 || v.status === "0x0" || v.status === false) return true;
   if (typeof v.message === "string" && CALL_EVIDENCE_WORDING_RE.test(v.message)) return true;
+  if (depth > 0 && v.code !== undefined && v.code !== null && Number.isFinite(Number(v.code)) && !isFaultShape(v)) return true;
   for (const k of Object.keys(v)) {
-    if (k === "code" || k === "stack") continue;
+    if (k === "code" || ECHO_KEYS.has(k)) continue;
     if (hasCallEvidence(v[k], depth + 1, seen, k)) return true;
   }
   return false;
@@ -171,8 +179,11 @@ export async function simulatePlanAtBlock({ probes = [], built, block, fromHint 
     if (op.ok && unwrapCallResult(op.value).reverted) return veto("SIM_EXECUTOR_UNREADABLE", "operator() reverted");
     // #816 round 4: on the warm path the plan calls were already sent with the cached operator; a veto they returned must
     // not be dropped when this provider's header or operator() read faulted
+    // (only when the early calls used THIS round's operator: if operator() answered a different address, the early
+    // calls ran from a stale operator and their reverts say nothing about the plan)
+    const opNow = (() => { if (!op.ok) return null; const r = unwrapCallResult(op.value); return r.ok && WORD_RE.test(r.hex) ? `0x${r.hex.slice(26)}` : null; })();
     const earlyVeto = async () => {
-      if (!early) return null;
+      if (!early || (op.ok && opNow !== fromHint)) return null;
       const [ep, ee, eg] = await early;
       const c = [isFault(ep) ? null : checkProbe(built, ep), isFault(ee) ? null : checkExact(built, ee), isFault(eg) ? null : checkGas(built, eg)];
       const v = c.find((x) => x?.refusedReason);

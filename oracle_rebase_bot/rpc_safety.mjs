@@ -694,6 +694,18 @@ export function makeRpc(url, { fetchImpl = globalThis.fetch, timeoutMs = 8000, r
           signal: AbortSignal.timeout(timeoutMs),
         });
         if (!res || !res.ok) {
+          // #816 round 5: some nodes / gateways send a JSON-RPC error answer (e.g. an explicit revert) with a non-2xx
+          // status. A well-formed error answer for THIS request id is the node's answer, never a transport fault.
+          let answer = null;
+          try {
+            const parsed = res && typeof res.text === "function" ? JSON.parse(await res.text()) : null;
+            const e = parsed?.error;
+            // only a CALL-shaped error (code 3, revert data, execution-failure wording) is promoted to an answer; a
+            // provider fault (429 / 5xx rate limit, overload) stays a transport fault so retry and failover still apply
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.id === body.id && e && typeof e === "object"
+              && (Number(e.code) === 3 || e.data !== undefined || /revert|invalid opcode|invalid jump|out of gas|stack (?:underflow|overflow)|max code size|vm execution|execution error/i.test(String(e.message ?? "")))) answer = parsed;
+          } catch { answer = null; }
+          if (answer) return answer;
           throw new RpcTransportError(`RPC HTTP ${res?.status ?? "?"} from ${redacted}`, {
             network: !res || res.status >= 500 || res.status === 429,
           });

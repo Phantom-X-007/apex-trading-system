@@ -266,6 +266,61 @@ describe("N2: a provider's own RPC fault is no answer, never a veto", () => {
     assert.deepEqual(res.simulation.providers, ["a.example", "b.example"]);
   });
 
+  // Codex review of 03327eaf (round 4)
+  it("R4-1: a JSON-RPC revert answer sent with HTTP 400 is the node's answer; a 429 rate-limit body stays a transport fault", async () => {
+    const httpRpc = (status, error) => RS.makeRpc("https://c.example/rpc", {
+      retries: 0,
+      fetchImpl: async (_u, init) => ({ ok: status < 300, status, headers: { get: () => null }, text: async () => JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(init.body).id, error }) }),
+    });
+    await assert.rejects(httpRpc(400, { code: 3, message: "execution reverted", data: "0x" }).call("eth_call", [{ to: EXECUTOR, data: "0x" }, "latest"]),
+      (e) => e instanceof RS.RpcAnswerError && e.code === 3);
+    await assert.rejects(httpRpc(429, { code: -32005, message: "too many requests" }).call("eth_call", [{ to: EXECUTOR, data: "0x" }, "latest"]),
+      (e) => e instanceof RS.RpcTransportError);
+    // end to end: provider c's 400 revert vetoes
+    const c400 = { provider: "c.example", call: (m, p) => (m === "eth_call" && p[0].data !== SEL_OPERATOR && E.abiDecode(BATCH_IN, `0x${p[0].data.slice(10)}`)[2] !== Signer.MAX_UINT256
+      ? httpRpc(400, { code: 3, message: "execution reverted", data: "0x" }).call(m, p) : probe("c.example").call(m, p)) };
+    const res = await three(c400);
+    assert.equal(res.refusedReason, "SIM_REVERTED", RS.safeJson(res));
+  });
+
+  it("R4-2: an execution failure wrapped in a provider-fault envelope vetoes (nested originalError / cause)", async () => {
+    for (const mk of [
+      () => new RS.RpcAnswerError("internal error", -32603, { originalError: { code: -32000, message: "max code size exceeded" } }),
+      () => new RS.RpcAnswerError("internal error", -32603, { cause: { reverted: true } }),
+      () => new RS.RpcAnswerError("too many requests", -32005, { originalError: { code: -32015, message: "something odd" } }),
+    ]) {
+      const res = await three(custom("c.example", { exactFn: throws(mk) }));
+      assert.equal(res.refusedReason, "SIM_REVERTED", RS.safeJson(res));
+    }
+  });
+
+  it("R4-3: an unknown-block answer that echoes the request calldata is no answer (not a veto)", async () => {
+    const echo = () => new RS.RpcAnswerError("resource not found", -32001, { request: { method: "eth_call", params: [{ to: EXECUTOR, data: "0xdeadbeef" }] } });
+    const res = await three(custom("c.example", { exactFn: throws(echo) }));
+    assert.equal(res.refusedReason, undefined, RS.safeJson(res));
+    assert.deepEqual(res.simulation.providers, ["a.example", "b.example"]);
+  });
+
+  it("R4-4: warm path, operator changed and the header timed out: the stale operator's early revert does not veto", async () => {
+    const STALE = A(0x0a0a);
+    // every provider rejects plan calls sent from the stale operator (Unauthorized), like the real executor
+    const opAware = (provider, { headTimeout = false } = {}) => ({
+      provider,
+      async call(method, params) {
+        if (method === "eth_blockNumber" && headTimeout) throw TIMEOUT();
+        const tx = params[0];
+        if ((method === "eth_call" || method === "eth_estimateGas") && tx?.data !== SEL_OPERATOR && tx?.from && tx.from.toLowerCase() !== OPERATOR.toLowerCase()) {
+          throw revertErr("Unauthorized()");
+        }
+        return probe(provider).call(method, params);
+      },
+    });
+    const res = await simulate([opAware("a.example"), opAware("b.example"), opAware("c.example", { headTimeout: true })], { fromHint: STALE });
+    // a and b answer operator() = OPERATOR (!= STALE), re-simulate from OPERATOR and attest; c timed out on its header
+    assert.equal(res.refusedReason, undefined, RS.safeJson(res));
+    assert.deepEqual(res.simulation.providers, ["a.example", "b.example"]);
+  });
+
   it("a call-shaped revert from operator() still refuses SIM_EXECUTOR_UNREADABLE", async () => {
     const res = await simulate([probe("a.example"), probe("b.example"), probe("c.example", { fault: CALL_ANSWERS["data-less revert, code 3"], faultOn: "operator" })]);
     assert.equal(res.refusedReason, "SIM_EXECUTOR_UNREADABLE", RS.safeJson(res));
