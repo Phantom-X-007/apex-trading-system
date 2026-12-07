@@ -24,13 +24,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   SCHEMA_VERSION, BROADCAST_CAPABLE, DEFAULT_STATE_DIR, SafetyError, assertDryRunOnly, atomicWriteFileSync, appendEvent,
   checkHalt, createCircuitBreaker, errText, loadEnvFile, makeFailoverRpc, parseDecimalToScaled, redactUrl, reqInt, safeJson, sleep,
-  maskAddress, splitList, toQuantity,
+  maskAddress, splitList, toQuantity, MULTICALL3_ATTESTATION_EXCEPTIONS, rpcProviderKey,
 } from "./rpc_and_safety.mjs";
 import { firepitConfigFromEnv, scanFirepit } from "./firepit_basket_scanner.mjs";
 import {
-  LiveSignerError, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
+  LiveSignerError, createLiveReadRpc, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
-import { armedChainRpcHostProblems } from "../keepers_evm/keeper_runner.mjs";
+import { armedChainRpcHostProblems, readCanonicalBlockHashes, readMaxSignerHead, signerHeadGate } from "../keepers_evm/keeper_runner.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 import { createEvmPushSet, createPollDeadline, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "../keepers_evm/push_trigger.mjs";
 import { evmStatusModeFields } from "../keepers_evm/evm_status_mode.mjs";
@@ -38,7 +38,7 @@ import { evmStatusModeFields } from "../keepers_evm/evm_status_mode.mjs";
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const HIDDEN_EDGES_SOAK_METRICS = new SoakMetrics();
 import {
-  SCAN_ONLY_REASON, TWELVE_SECOND_CHAIN_IDS, armedChainRefusal, armedScanHostProblems, buildEulerEvcPlans, createSimRevertCooldown, buildMorphoPreLiqPlans, eulerChainRefusal,
+  SCAN_ONLY_REASON, TWELVE_SECOND_CHAIN_IDS, armedChainRefusal, armedScanHostProblems, buildEulerEvcPlans, quorumEthCall, createSimRevertCooldown, buildMorphoPreLiqPlans, eulerChainRefusal,
   eulerProfitTokenProblems,
   hiddenEdgesLiveSpec, isArmedExecutionChain, loadHiddenEdgesRoutes, nativeUsdResolver,
 } from "./hidden_edges_live_plans.mjs";
@@ -825,7 +825,9 @@ export async function runCycle(ctx) {
     }
     // W69: a scan of an armed chain reads through the >= 2-provider quorum (its plans may reach the signer)
     const quorum = Boolean(live) && Array.isArray(live.chains) && live.chains.includes(scfg?.chainId);
-    return fn({ cfg: scfg, rpc, nowMs, sample, staticCache: contextCache?.staticMeta ?? null, cycle, morphoState, quorum });
+    // the scan block is proven on the signer plane while the scan's own batches run (live.proveEarly): 0 added RTT
+    const onPin = quorum && typeof live.proveEarly === "function" ? (b) => live.proveEarly({ chainId: scfg.chainId, ...b }) : null;
+    return fn({ cfg: scfg, rpc, nowMs, sample, staticCache: contextCache?.staticMeta ?? null, cycle, morphoState, quorum, onPin });
   };
   const [firepit, morpho, euler] = await Promise.all([
     run("firepit", scanFirepit, cfg.firepit),
@@ -1790,6 +1792,58 @@ export function createHiddenEdgesAccelerator({
   });
 }
 
+const blockKey = (cid, n, hash) => `${cid}:${n}:${String(hash).toLowerCase()}`;
+const isHash = (h) => typeof h === "string" && /^0x[0-9a-fA-F]{64}$/.test(h);
+
+/**
+ * W69 attack matrix, the armed boundary's proof of the scan blocks ({ chainId, number, hash }), all in ONE parallel
+ * round over every signer probe of each chain (probesFor(chainId): one read client per URL, tagged with its provider):
+ *   - keepers_evm signerHeadGate: (number, hash) canonical on >= 2 DISTINCT providers and contradicted by none
+ *     (SCAN_BLOCK_NOT_CANONICAL / SCAN_BLOCK_UNCONFIRMED), and within -1..3 blocks of the highest chain-verified signer
+ *     head (SCAN_SIGNER_HEAD_AHEAD / _DRIFT / _UNREADABLE). On a chain whose Multicall3 block.number is the parent
+ *     chain's (Arbitrum) that head is the highest latest-block number the probes answer;
+ *   - base fee: two distinct providers answering one latest block hash with two base fees refuse that chain
+ *     (BASE_FEE_MISMATCH: the signer prices its fee caps from a latest-block base fee).
+ * Returns Map(blockKey -> null (proven) | "CODE: detail"). A block missing a number or hash is never proven.
+ */
+export async function proveScanBlocks({ blocks, probesFor }) {
+  const out = new Map();
+  const list = [];
+  for (const b of blocks) {
+    if (!Number.isSafeInteger(b?.chainId) || typeof b.number !== "bigint" || !isHash(b.hash)) continue;
+    const k = blockKey(b.chainId, b.number, b.hash);
+    if (!out.has(k)) list.push({ id: k, chainId: b.chainId, pricedAtBlock: b.number, pricedAtBlockHash: b.hash.toLowerCase() });
+    out.set(k, null);
+  }
+  if (!list.length) return out;
+  const chains = [...new Set(list.map((b) => b.chainId))];
+  const latest = new Map(chains.map((cid) => [cid, Promise.allSettled(probesFor(cid).map((p) => (typeof p.callAt === "function" ? p.callAt(0, "eth_getBlockByNumber", ["latest", false]) : p.call("eth_getBlockByNumber", ["latest", false]))))]));
+  const num = (q) => (typeof q === "string" && /^0x[0-9a-fA-F]{1,64}$/.test(q) ? BigInt(q) : null);
+  const heads = async (cid) => (await latest.get(cid)).map((r, i) => (r.status === "fulfilled" && r.value && typeof r.value === "object"
+    ? { provider: probesFor(cid)[i].provider ?? null, number: num(r.value.number), hash: String(r.value.hash).toLowerCase(), fee: num(r.value.baseFeePerGas) } : null)).filter(Boolean);
+  const readHead = async (cid) => {
+    if (MULTICALL3_ATTESTATION_EXCEPTIONS.get(BigInt(cid))?.blockNumber !== "PARENT_CHAIN") return readMaxSignerHead(probesFor(cid), cid);
+    const ns = (await heads(cid)).map((h) => h.number).filter((n) => n !== null);
+    if (!ns.length) throw new Error(`SCAN_SIGNER_HEAD_UNREADABLE: chain ${cid}: no latest block`);
+    return ns.reduce((a, b) => (a > b ? a : b));
+  };
+  const gate = await signerHeadGate({ plans: list, readHead, readBlockHashes: (cid, numbers) => readCanonicalBlockHashes(probesFor(cid), numbers, { chainId: cid }) });
+  for (const r of gate.refused) out.set(r.plan.id, `${r.reason}: ${String(r.detail ?? "").slice(0, 160)}`);
+  for (const cid of chains) {
+    const hs = await heads(cid);
+    const clash = hs.find((a) => hs.some((b) => b.provider !== a.provider && b.hash === a.hash && b.fee !== a.fee));
+    if (!clash) continue;
+    for (const b of list) if (b.chainId === cid && out.get(b.id) === null) out.set(b.id, `BASE_FEE_MISMATCH: chain ${cid}: signer providers disagree on the base fee of block ${clash.number}`);
+  }
+  return out;
+}
+/** The armed boundary's verdict on one plan's scan block (proveScanBlocks), or null when it is proven. */
+function scanBlockRefusal(proven, plan) {
+  if (typeof plan.pricedAtBlock !== "bigint" || !isHash(plan.pricedAtBlockHash)) return "SCAN_BLOCK_HASH_UNBOUND: the plan carries no scan block number and hash";
+  const v = proven.get(blockKey(plan.chainId, plan.pricedAtBlock, plan.pricedAtBlockHash));
+  return v === undefined ? "SCAN_BLOCK_UNCONFIRMED: the plan's block is not its scan's block" : v;
+}
+
 /**
  * CLI entry. Returns the process exit code: 0 ok, 2 refused / bad config / bad usage, 3 halted or breaker tripped.
  * Dependencies are injectable so the tests run it offline.
@@ -1866,6 +1920,15 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
       },
     },
   });
+  // W69: one read client per signer URL of each armed chain, tagged with its provider (keepers_evm headProbes): the
+  // armed boundary reads every one of them in parallel. Each proves its chain id before its first use and again after
+  // a failure, so a URL down now is asked again next time, never written off.
+  const probesByChain = new Map([...armedConfig.chains.values()].map((c) => [c.chainId, deps.live?.readRpcFactory
+    ? [Object.assign(deps.live.readRpcFactory(c), { provider: "readRpcFactory" })]
+    : c.readRpcUrls.map((u) => Object.assign(createLiveReadRpc([u], { ...(deps.live?.fetchImpl ? { fetchImpl: deps.live.fetchImpl } : {}), now, chainId: c.chainId }), { provider: rpcProviderKey(u) }))]));
+  const probesFor = (cid) => probesByChain.get(cid) ?? [];
+  // (each probe's chain id is proven now, in the background: the first cycle that forwards a plan does not wait for it)
+  for (const p of [...probesByChain.values()].flat()) if (typeof p.verifyEndpoint === "function") p.verifyEndpoint(0).catch(() => {});
   // W68 round 3 (P1-1): every Euler route's profitToken must be a contract that answers balanceOf on the armed Euler
   // chain, or the realised-reward probe could never be read; refuse the armed start rather than sign blind.
   const eulerChain = cfg.euler?.enabled ? cfg.euler.chainId : null;
@@ -1873,7 +1936,7 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
     let problems;
     try {
       problems = await eulerProfitTokenProblems({
-        routes: routes.euler, chainId: eulerChain, ethCall: session.ethCall, signerAddress: session.signerAddress,
+        routes: routes.euler, chainId: eulerChain, ethCall: session.ethCall, probes: probesFor(eulerChain), signerAddress: session.signerAddress,
         liquidatorSubAccountId: cfg.euler.liquidatorSubAccountId,
       });
     } catch (err) {
@@ -1904,8 +1967,16 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
   // per-cycle slots every cycle and starve the healthy plans ranked below them.
   const eulerCooldown = createSimRevertCooldown();
   let executeCycle = 0;
+  let earlyProofs = new Map(); // blockKey -> Promise<Map> started by a scan of this cycle (proveEarly)
   return {
     signerAddress: session.signerAddress,
+    /** A scan pinned { chainId, number, hash }: its signer-plane proof starts now, in the background (used by execute). */
+    proveEarly(b) {
+      if (!Number.isSafeInteger(b?.chainId) || typeof b.number !== "bigint" || !isHash(b.hash)) return;
+      const p = proveScanBlocks({ blocks: [b], probesFor });
+      p.catch(() => {});
+      earlyProofs.set(blockKey(b.chainId, b.number, b.hash), p);
+    },
     chains: session.chains,
     scanOnlyChains,
     session,
@@ -1918,23 +1989,41 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
       const m = buildMorphoPreLiqPlans({
         morphoPlans: morpho?.plans ?? [], routes: routes.morpho, executorByChain, nativeUsdMicro: nativeUsdFor, chainId: cfg.morpho?.chainId,
       });
+      // W69: the scan blocks are proven on the signer plane (canonical on >= 2 providers, fresh, base fee agreed) in
+      // parallel with the Euler build (0 added round trips there); the scan read every price on >= 2 providers itself
+      const scanBlocks = [
+        ...m.plans.map((p) => ({ chainId: p.chainId, number: p.pricedAtBlock, hash: p.pricedAtBlockHash })),
+        ...(cfg.euler?.enabled && (euler?.plans ?? []).length ? [{ chainId: cfg.euler.chainId, number: euler.summary?.block, hash: euler.summary?.blockHash }] : []),
+      ];
+      // (a block a scan already handed over with proveEarly this cycle is not read again)
+      const started = earlyProofs;
+      earlyProofs = new Map();
+      const provenP = Promise.all([
+        proveScanBlocks({ blocks: scanBlocks.filter((b) => !started.has(blockKey(b.chainId, b.number, b.hash))), probesFor }),
+        ...[...started].filter(([k]) => scanBlocks.some((b) => blockKey(b.chainId, b.number, b.hash) === k)).map(([, p]) => p),
+      ]).then((maps) => new Map(maps.flatMap((m) => [...m])));
+      provenP.catch(() => {});
       const e = cfg.euler?.enabled
         ? await buildEulerEvcPlans({
           eulerPlans: euler?.plans ?? [], routes: routes.euler, evc: cfg.euler.evc, chainId: cfg.euler.chainId, signerAddress: session.signerAddress,
-          liquidatorSubAccountId: cfg.euler.liquidatorSubAccountId, ethCall: session.ethCall, nowMs, nativeUsdMicro: nativeUsdFor,
+          liquidatorSubAccountId: cfg.euler.liquidatorSubAccountId, nowMs, nativeUsdMicro: nativeUsdFor,
+          // W69: checkLiquidation at the scan block's hash on every signer provider, used only when >= 2 agree
+          ethCall: (cid, call, opts) => quorumEthCall(probesFor(cid), call, opts?.blockHash),
           maxPlans: armedConfig.maxPlansPerCycle ?? 4, cooldown: (id) => eulerCooldown.reasonFor(id, cycle),
           // W68 round 7: checkLiquidation is pinned to the block the Euler scan read (its head), never "latest"
-          scanBlock: euler?.summary?.block ?? null,
+          scanBlock: euler?.summary?.block ?? null, scanBlockHash: euler?.summary?.blockHash ?? null,
         })
         : { plans: [], skipped: [] };
+      const proven = await provenP;
       // Last gate before the signer, on the built plan itself: whatever produced it, a plan whose chain id is not a
       // plain integer the signer has an L1 fee model for never leaves this function.
       const forward = [];
       const refused = [];
       for (const plan of [...m.plans, ...e.plans]) {
-        const reason = plan.source === "euler_evc" ? eulerChainRefusal(plan.chainId) : armedChainRefusal(plan.chainId);
+        const reason = (plan.source === "euler_evc" ? eulerChainRefusal(plan.chainId) : armedChainRefusal(plan.chainId))
+          ?? scanBlockRefusal(proven, plan);
         if (reason) refused.push({ id: plan.id, reason });
-        else forward.push(plan);
+        else forward.push({ ...plan, minBlockNumber: plan.pricedAtBlock });
       }
       const res = await session.executePlans(forward);
       eulerCooldown.record(res?.results, cycle, e.cooldownKeys);

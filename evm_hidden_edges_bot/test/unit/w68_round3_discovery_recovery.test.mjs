@@ -17,7 +17,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 
 import * as SG from "../../../keepers_evm/evm_live_signer.mjs";
-import { GWEI, RPC_URL, RPC_URL_B, armedEnv, createMockEvm as createMockEvmAt, tempDir, word as w64, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { GWEI, RPC_URL, RPC_URL_B, armedEnv, createMockEvm as createMockEvmAt, headHashOf, tempDir, word as w64, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import * as LP from "../../hidden_edges_live_plans.mjs";
 import * as R from "../../hidden_edges_runner.mjs";
 import * as S from "../../rpc_and_safety.mjs";
@@ -302,6 +302,13 @@ async function withArmed({ euler, onCall }, run) {
   // the route's profit token is a contract that answers balanceOf (checked at session open since W68 round 3)
   const token = (c) => (c.to === "0x0000000000000000000000000000000000000010" && String(c.data).startsWith(SG.functionSelector("balanceOf(address)")) ? { result: `0x${w64(0n)}` } : null);
   const mock = createMockEvm({ chainId: 1, executor: EXECUTOR, baseFeeWei: 5n * GWEI, onCall: (c) => onCall(c) ?? token(c) });
+  const fetchWithCode = async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.method === "eth_getCode" && String(body.params?.[0]).toLowerCase() === "0x0000000000000000000000000000000000000010") {
+      return { status: 200, ok: true, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: "0x6080604052" }) };
+    }
+    return mock.fetchImpl(url, init);
+  };
   try {
     const keyFile = writeKeyFile(dir);
     const env = {
@@ -315,7 +322,7 @@ async function withArmed({ euler, onCall }, run) {
     const cfg = R.buildConfig({ ...env, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "state") });
     const breaker = S.createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now: () => NOW });
     const live = await R.openHiddenEdgesLive({
-      env, cfg, armedConfig: arming.config, breaker, deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } }, now: () => NOW,
+      env, cfg, armedConfig: arming.config, breaker, deps: { live: { fetchImpl: fetchWithCode, lockDir: path.join(dir, "locks"), haltFiles: [] } }, now: () => NOW,
     });
     try {
       return await run({ live, mock, liquidator: LP.evcSubAccount(mock.signer.address, 255) });
@@ -346,12 +353,12 @@ describe("W68 round 3 P2-a: an Euler plan whose batch simulation reverts cannot 
         ...BAD.map((v, i) => readyEuler(liquidator, { opportunityId: `bad-${i}`, violator: v, expectedNetUsdMicro: 1_000_000_000n })),
         readyEuler(liquidator, { opportunityId: "good", violator: GOOD, expectedNetUsdMicro: 80_000_000n }),
       ];
-      const c1 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans }, nowMs: NOW });
+      const c1 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n, blockHash: headHashOf(20_000_000n) }, plans }, nowMs: NOW });
       assert.deepEqual(c1.results.map((r) => [r.id, r.outcome]), BAD.map((_, i) => [`euler_evc:bad-${i}`, "SIMULATION_FAILED"]));
       assert.deepEqual(c1.planSkips.map((s) => [s.id, s.reason.split(":")[0]]), [["euler_evc:good", "MAX_PLANS_PER_CYCLE"]]);
       assert.equal(sentCount(mock), 0);
       // cycle 2: the reverting plans sit out, the healthy one takes a slot and is signed
-      const c2 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans }, nowMs: NOW });
+      const c2 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n, blockHash: headHashOf(20_000_000n) }, plans }, nowMs: NOW });
       assert.deepEqual(c2.results.map((r) => [r.id, r.outcome]), [["euler_evc:good", "BROADCAST"]], JSON.stringify(c2.results));
       assert.deepEqual(c2.planSkips.map((s) => [s.id, s.reason.split(":")[0]]), BAD.map((_, i) => [`euler_evc:bad-${i}`, "SIM_REVERT_COOLDOWN"]));
       assert.equal(c2.broadcast, 1);
@@ -429,9 +436,9 @@ describe("W68 round 3 P2-a: an Euler plan whose batch simulation reverts cannot 
     await withArmed({ euler: eulerRoute(1), onCall }, async ({ live, mock, liquidator }) => {
       const p0 = readyEuler(liquidator, { opportunityId: EUL.eulerOpportunityId("ethereum", VAULT, sub0), violator: sub0, expectedNetUsdMicro: 1_000_000_000n });
       const p1 = readyEuler(liquidator, { opportunityId: EUL.eulerOpportunityId("ethereum", VAULT, sub1), violator: sub1, expectedNetUsdMicro: 80_000_000n });
-      const c1 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [p0] }, nowMs: NOW });
+      const c1 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n, blockHash: headHashOf(20_000_000n) }, plans: [p0] }, nowMs: NOW });
       assert.deepEqual(c1.results.map((r) => r.outcome), ["SIMULATION_FAILED"]);
-      const c2 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [p0, p1] }, nowMs: NOW });
+      const c2 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n, blockHash: headHashOf(20_000_000n) }, plans: [p0, p1] }, nowMs: NOW });
       assert.deepEqual(c2.results.map((r) => [r.id, r.outcome]), [[`euler_evc:${p1.opportunityId}`, "BROADCAST"]], JSON.stringify(c2));
       assert.deepEqual(c2.planSkips.map((s) => [s.id, s.reason.split(":")[0]]), [[`euler_evc:${p0.opportunityId}`, "SIM_REVERT_COOLDOWN"]]);
       assert.equal(sentCount(mock) > 0, true);

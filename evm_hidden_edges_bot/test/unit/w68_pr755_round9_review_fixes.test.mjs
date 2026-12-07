@@ -60,9 +60,14 @@ async function withLive({ mock, fetchImpl, clock, extra = {} }, fn) {
     const arming = SG.resolveLiveArming(env, LP.hiddenEdgesLiveSpec(env));
     const cfg = R.buildConfig({ ...env, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "state") });
     const breaker = S.createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now: clock });
+    const wrappedFetch = async (url, init) => {
+      const b = JSON.parse(init.body);
+      if (b.method === "eth_getCode" && String(b.params?.[0]).toLowerCase() === USDC) return reply(b.id, { result: "0x6080604052" });
+      return fetchImpl(url, init);
+    };
     const live = await R.openHiddenEdgesLive({
       env, cfg, armedConfig: arming.config, breaker,
-      deps: { live: { fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } },
+      deps: { live: { fetchImpl: wrappedFetch, lockDir: path.join(dir, "locks"), haltFiles: [] } },
       now: clock,
     });
     try {
@@ -75,7 +80,7 @@ async function withLive({ mock, fetchImpl, clock, extra = {} }, fn) {
   }
 }
 
-const cycle = (live, mock, head, nowMs, plans) => live.execute({ morpho: { plans: [] }, euler: { summary: { block: head }, plans }, nowMs });
+const cycle = (live, mock, head, nowMs, plans) => live.execute({ morpho: { plans: [] }, euler: { summary: { block: head, blockHash: headHashOf(head) }, plans }, nowMs });
 
 describe("W68 round 9: hidden_edges live bundles expire by blocks, not by the clock (R8-1a, R8-1d)", () => {
   it("R8-1a: a 12-block Euler bundle still inside its window at t+121 s stays PENDING (no second nonce-0 signature); it mines as a clean MINED_SUCCESS and the breaker stays clear (before: ROLLING_REVERT_GAS_EXCEEDED on a winning trade)", async () => {
@@ -152,7 +157,7 @@ describe("W68 round 9: an expired chain-id proof is re-taken (R8-2a)", () => {
         return mock.fetchImpl(RPC_URL, init);
       }
       if (host === "rpc2.live.invalid") {
-        asked2.push(b.method);
+        asked2.push(b.method === "eth_call" ? `eth_call:${String(b.params?.[0]?.to).toLowerCase()}` : b.method);
         if (phase === "open") return b.method === "eth_getBlockByNumber" ? head(b.id, 20_000_000n, nowS) : mock.fetchImpl(RPC_URL, init);
         if (b.method === "eth_chainId") return reply(b.id, { result: "0x2105" });
         if (b.method === "eth_getBlockByNumber") return head(b.id, 28_000_000n, nowS, 5_000_000n);
@@ -167,12 +172,14 @@ describe("W68 round 9: an expired chain-id proof is re-taken (R8-2a)", () => {
       phase = "rerouted";
       t += 331_000;
       const res = await cycle(live, mock, 20_000_025n, t, [eulerPlan(mock.signer.address, "euler-post-reroute")]);
-      const r = res.results[0];
-      assert.equal(r.outcome, "STALE_HEAD", S.safeJson(r));
+      // W69: checkLiquidation needs >= 2 signer providers at the scan block; rpc2 fails its re-taken chain-id proof, so
+      // rpc1 alone confirms nothing and the plan never reaches the signer (before W69: the signer's STALE_HEAD)
+      assert.equal(res.results.length, 0, S.safeJson(res.results));
+      assert.match(res.planSkips[0].reason, /^SCAN_STATE_UNCONFIRMED/, S.safeJson(res.planSkips));
       assert.equal(mock.state.relayLog.length, 0);
       assert.equal(live.session.journal(1).record(), null);
       assert.ok(asked2.includes("eth_chainId"), "the expired proof was re-taken");
-      assert.ok(!asked2.includes("eth_call") && !asked2.includes("eth_estimateGas"), "nothing was simulated on Base");
+      assert.ok(!asked2.includes(`eth_call:${EVC}`) && !asked2.includes("eth_estimateGas"), "nothing was simulated on Base");
     });
   });
 });

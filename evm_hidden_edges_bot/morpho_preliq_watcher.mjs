@@ -1447,9 +1447,10 @@ export async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, he
  * `quorum` (W69, armed): the head, every pinned read and every Borrow-log window come from >= 2 distinct scan
  * providers that must agree (openScanQuorum); the plans are pinned to that block's hash.
  */
-export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, staticCache = null, cycle = 1, morphoState = null, quorum = false }) {
+export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, staticCache = null, cycle = 1, morphoState = null, quorum = false, onPin = null }) {
   let targets = inputTargets;
   const q = quorum ? await openScanQuorum(rpc, { chainId: cfg.chainId, nowMs, maxHeadLagS: cfg.maxHeadLagS, withGasPrice: true }) : null;
+  if (q && typeof onPin === "function") onPin({ number: q.head.number, hash: q.head.hash }); // (the armed boundary starts its proof now)
   const [head, gasPriceWei] = q ? [q.head, q.gasPriceWei] : await Promise.all([getHead(rpc), getGasPriceWei(rpc)]);
   const lag = BigInt(Math.floor(nowMs / 1000)) - head.timestampS;
   if (lag > BigInt(cfg.maxHeadLagS)) throw new SafetyError("STALE_HEAD", `head is ${lag}s behind the PC clock`);
@@ -1920,7 +1921,7 @@ function enrichMorphoScan({ cfg, positions, results, skippedRows = [], gasPriceW
   return { plans: ordered, ranking, tiers, sizedExecutable: sized.length };
 }
 
-export async function scanMorpho({ cfg, rpc = null, nowMs, sample = false, readFile = readMorphoTargetsFile, staticCache = null, cycle = 1, morphoState = null, quorum = false }) {
+export async function scanMorpho({ cfg, rpc = null, nowMs, sample = false, readFile = readMorphoTargetsFile, staticCache = null, cycle = 1, morphoState = null, quorum = false, onPin = null }) {
   const base = { scanner: "morpho", results: [], plans: [], summary: {} };
   if (!cfg.enabled) return { ...base, status: "DISABLED" };
   try {
@@ -1938,7 +1939,7 @@ export async function scanMorpho({ cfg, rpc = null, nowMs, sample = false, readF
       if (!cfg.nativePriceUsdWad) missing.push("nativePriceUsd");
       if (missing.length || !rpc) return { ...base, status: "UNCONFIGURED", summary: { missing } };
       const targets = parseTargets(readFile("MORPHO_TARGETS_FILE", cfg.targetsFile), { chainId: cfg.chainId, morpho: cfg.morpho });
-      collected = await collectMorpho({ cfg, rpc, nowMs, targets, staticCache, cycle, morphoState, quorum });
+      collected = await collectMorpho({ cfg, rpc, nowMs, targets, staticCache, cycle, morphoState, quorum, onPin });
       ({ positions, meta } = collected);
     }
     const results = positions.map((p) => {

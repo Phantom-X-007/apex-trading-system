@@ -20,7 +20,7 @@ import { describe, it } from "node:test";
 
 import * as SG from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { RPC_URL, RPC_URL_B, SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, tempDir, word as w64, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { RPC_URL, RPC_URL_B, SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, headHashOf, tempDir, word as w64, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import * as IDX from "../../morpho_borrower_indexer.mjs";
 import * as LP from "../../hidden_edges_live_plans.mjs";
 import * as R from "../../hidden_edges_runner.mjs";
@@ -52,11 +52,12 @@ const eulerRoute = (chainId, over = {}) => ({
 });
 const readyMorpho = (over = {}) => ({
   kind: "MORPHO_PRELIQ_ALERT", level: "READY", wouldExecute: true, opportunityId: "m1", marketId: MARKET, borrower: addr(0x1), target: addr(0xcc),
-  calldata: W.ABI.preLiquidate.data([addr(0x1), 777n, 0n, "0x"]), expectedNetUsdMicro: 50_000_000n, loanToken: USDC, loanDecimals: 6, ...over,
+  calldata: W.ABI.preLiquidate.data([addr(0x1), 777n, 0n, "0x"]), expectedNetUsdMicro: 50_000_000n, loanToken: USDC, loanDecimals: 6,
+  pricedAtBlock: 20_000_000n, pricedAtBlockHash: headHashOf(20_000_000n), ...over,
 });
 const readyEuler = (liquidator, over = {}) => ({
   kind: "EULER_EVC_BATCH_PLAN", wouldExecute: true, opportunityId: "e1", vault: VAULT, violator: addr(0x77), liquidatorSubAccount: liquidator,
-  expectedNetUsdMicro: 80_000_000n, steps: [{ op: "Vault.liquidate", collateral: COLL }], ...over,
+  expectedNetUsdMicro: 80_000_000n, steps: [{ op: "Vault.liquidate", collateral: COLL }], pricedAtBlockHash: headHashOf(20_000_000n), ...over,
 });
 const codes = (skipped) => skipped.map((s) => s.reason.split(":")[0]);
 const v3Probe = (probed) => ({ to, data }) => {
@@ -85,8 +86,15 @@ async function withArmed({ chainId, env: extra = {}, mock: mockOpts = {} }, run 
     assert.equal(arming.armed, true, JSON.stringify(arming.problems));
     const cfg = R.buildConfig({ ...env, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "state") });
     const breaker = S.createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now: () => NOW });
+    const fetchWithCode = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === "eth_getCode" && String(body.params?.[0]).toLowerCase() === USDC) {
+        return { status: 200, ok: true, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: "0x6080604052" }) };
+      }
+      return mock.fetchImpl(url, init);
+    };
     const live = await R.openHiddenEdgesLive({
-      env, cfg, armedConfig: arming.config, breaker, deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } }, now: () => NOW,
+      env, cfg, armedConfig: arming.config, breaker, deps: { live: { fetchImpl: fetchWithCode, lockDir: path.join(dir, "locks"), haltFiles: [] } }, now: () => NOW,
     });
     reads.length = 0;
     try {
@@ -240,7 +248,7 @@ describe("W68 round 5 P1-2a: Euler EOA batches only where there is no L1 data fe
     // the profit token's balanceOf reads the same at the mined block and the block before: the batch delivered nothing
     const onCall = (c) => dustCheckLiquidation(c) ?? (c.to === USDC ? { result: `0x${w64(5n)}` } : null);
     await withArmed({ chainId: 1, env, mock: { onCall, baseFeeWei: 1_000_000_000n } }, async ({ live, mock, breaker }) => {
-      const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [readyEuler(LP.evcSubAccount(owner, 255))] }, nowMs: NOW });
+      const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n, blockHash: headHashOf(20_000_000n) }, plans: [readyEuler(LP.evcSubAccount(owner, 255))] }, nowMs: NOW });
       assert.equal(res.broadcast, 1, JSON.stringify(res.results));
       mock.mine(res.results[0].txHash, 1, 300_000n, 2_000_000_000n);
       await live.session.reconcile(1);

@@ -61,7 +61,8 @@ describe("W68 round 8 R7-1b: a backup routed to another chain never signs an Eth
       const body = JSON.parse(init.body);
       const host = new URL(url).host;
       const nowS = BigInt(Math.floor(clockMs / 1000));
-      if (host === "rpc1.live.invalid") {
+      if (body.method === "eth_getCode" && String(body.params?.[0]).toLowerCase() === USDC) return reply(body.id, { result: "0x6080604052" });
+      if (host === "rpc1.live.invalid" || host === "rpc3.live.invalid") {
         const ts = phase === "two_missed_slots" ? nowS - 31n : nowS;
         const n = phase === "recovered" ? 20_000_005n : 20_000_000n;
         if (body.method === "eth_getBlockByNumber") return head(body.id, n, hashOf("aa", n), ts, 20n * GWEI);
@@ -81,7 +82,7 @@ describe("W68 round 8 R7-1b: a backup routed to another chain never signs an Eth
     };
     try {
       const env = {
-        ...LH.armedEnv("HIDDEN_EDGES", { keyFile: LH.writeKeyFile(dir), chainId: 1, executor: EXECUTOR, extra: { HIDDEN_EDGES_LIVE_RPC_URLS_1: "https://rpc1.live.invalid,https://rpc2.live.invalid" } }),
+        ...LH.armedEnv("HIDDEN_EDGES", { keyFile: LH.writeKeyFile(dir), chainId: 1, executor: EXECUTOR, extra: { HIDDEN_EDGES_LIVE_RPC_URLS_1: "https://rpc1.live.invalid,https://rpc2.live.invalid,https://rpc3.live.invalid" } }),
         HIDDEN_EDGES_NATIVE_USD_1: "3000", MORPHO_ENABLED: "0", EULER_ENABLED: "1", EULER_CHAIN_ID: "1", EULER_EVC: EVC,
         EULER_LIQUIDATOR_OWNER: mock.signer.address, FIREPIT_ENABLED: "0", HIDDEN_EDGES_EULER_ROUTES_JSON: JSON.stringify({ [VAULT]: EULER_ROUTE }),
       };
@@ -99,7 +100,7 @@ describe("W68 round 8 R7-1b: a backup routed to another chain never signs an Eth
       try {
         phase = "two_missed_slots";
         clockMs += 31_000;
-        const res = await live1.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [plan] }, nowMs: clockMs });
+        const res = await live1.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n, blockHash: hashOf("aa", 20_000_000n) }, plans: [plan] }, nowMs: clockMs });
         assert.equal(res.results[0]?.outcome, "STALE_HEAD", JSON.stringify(res, (_, v) => (typeof v === "bigint" ? String(v) : v)));
         assert.equal(mock.state.relayLog.length, 0, "no bundle sent");
         assert.equal(live1.session.journal(1).record(), null, "nothing journalled");
@@ -112,7 +113,7 @@ describe("W68 round 8 R7-1b: a backup routed to another chain never signs an Eth
       clockMs += 3_600_000;
       const live2 = await open();
       try {
-        const res2 = await live2.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_005n }, plans: [plan] }, nowMs: clockMs });
+        const res2 = await live2.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_005n, blockHash: hashOf("aa", 20_000_005n) }, plans: [plan] }, nowMs: clockMs });
         assert.notEqual(res2.results[0]?.outcome, "BLOCKED_PENDING");
         assert.notEqual(res2.results[0]?.outcome, "STALE_HEAD");
         assert.deepEqual(await live2.session.reconcile(1), { state: "CLEAR" });
@@ -135,12 +136,12 @@ describe("W68 round 8 R7-2a: a future-stamped stale head is refused", () => {
       const mp = E.abiDecode(["address", "bytes", `${E.STEP_TUPLE}[]`, "address", "uint256"], `0x${data.slice(10)}`)[4];
       return mp > actual ? { revert: E.encodeV3Error("InsufficientProfit(uint256,uint256)", [actual, mp]) } : { result: "0x" };
     };
-    const mock = LH.createMockEvm({ chainId: 8453, executor: EXECUTOR, baseFeeWei: 10_000_000n, estimateGas: 500_000n, headNumber: N_STALE, l1FeeUpperBoundWei: 10_000_000_000n, onCall: v3Probe(12_000_000n), now: () => NOW });
+    const mock = LH.createMockEvm({ chainId: 8453, executor: EXECUTOR, baseFeeWei: 10_000_000n, estimateGas: 500_000n, headNumber: N_LIVE, l1FeeUpperBoundWei: 10_000_000_000n, onCall: v3Probe(12_000_000n), now: () => NOW });
     let blip = false;
     const fetchImpl = async (url, init) => {
       const body = JSON.parse(init.body);
       const host = new URL(url).host;
-      if (host === "rpc1.live.invalid") {
+      if (host === "rpc1.live.invalid" || host === "rpc3.live.invalid") {
         if (blip) return { status: 503, ok: false, text: async () => "blip" };
         if (body.method === "eth_getBlockByNumber") return head(body.id, N_LIVE, hashOf("11", N_LIVE), NOW_S, 10_000_000n);
         // on the live state the trade is gone: the profit probe reverts InsufficientProfit(0, ...)
@@ -150,14 +151,18 @@ describe("W68 round 8 R7-2a: a future-stamped stale head is refused", () => {
         return mock.fetchImpl(LH.RPC_URL, init);
       }
       if (host === "rpc2.live.invalid") {
-        if (body.method === "eth_getBlockByNumber") return head(body.id, N_STALE, hashOf("22", N_STALE), NOW_S + 7_200n, 10_000_000n);
+        if (body.method === "eth_getBlockByNumber") {
+          const tag = body.params?.[0];
+          if (typeof tag === "string" && /^0x[0-9a-f]+$/i.test(tag) && BigInt(tag) > N_STALE) return reply(body.id, { result: null });
+          return head(body.id, N_STALE, hashOf("22", N_STALE), NOW_S + 7_200n, 10_000_000n);
+        }
         return mock.fetchImpl(LH.RPC_URL, init);
       }
       return mock.fetchImpl(url, init);
     };
     try {
       const env = {
-        ...LH.armedEnv("HIDDEN_EDGES", { keyFile: LH.writeKeyFile(dir), chainId: 8453, executor: EXECUTOR, extra: { HIDDEN_EDGES_LIVE_RPC_URLS_8453: "https://rpc1.live.invalid,https://rpc2.live.invalid", HIDDEN_EDGES_SUBMIT_MODE_8453: "sequencer", HIDDEN_EDGES_SEQUENCER_URLS_8453: LH.SEQUENCER_URL } }),
+        ...LH.armedEnv("HIDDEN_EDGES", { keyFile: LH.writeKeyFile(dir), chainId: 8453, executor: EXECUTOR, extra: { HIDDEN_EDGES_LIVE_RPC_URLS_8453: "https://rpc1.live.invalid,https://rpc2.live.invalid,https://rpc3.live.invalid", HIDDEN_EDGES_SUBMIT_MODE_8453: "sequencer", HIDDEN_EDGES_SEQUENCER_URLS_8453: LH.SEQUENCER_URL } }),
         HIDDEN_EDGES_NATIVE_USD_8453: "3000", MORPHO_MIN_NET_PROFIT_USD: "1", MORPHO_CHAIN_ID: "8453", MORPHO_BLOCK_TIME_MS: "2000",
         EULER_ENABLED: "0", FIREPIT_ENABLED: "0", HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [MARKET]: MORPHO_ROUTE }),
       };
@@ -171,7 +176,7 @@ describe("W68 round 8 R7-2a: a future-stamped stale head is refused", () => {
         await live.session.refreshTelemetry(); // one 503: rpc2 becomes the endpoint asked first
         blip = false;
         const res = await live.execute({
-          morpho: { plans: [{ kind: "MORPHO_PRELIQ_ALERT", level: "READY", wouldExecute: true, opportunityId: "no-floor", marketId: MARKET, borrower: addr(1), target: addr(0xcc), calldata: W.ABI.preLiquidate.data([addr(1), 777n, 0n, "0x"]), expectedNetUsdMicro: 7_500_000n, expectedGrossUsdMicro: 12_000_000n, loanToken: USDC, loanDecimals: 6 }] },
+          morpho: { plans: [{ kind: "MORPHO_PRELIQ_ALERT", level: "READY", wouldExecute: true, opportunityId: "no-floor", marketId: MARKET, borrower: addr(1), target: addr(0xcc), calldata: W.ABI.preLiquidate.data([addr(1), 777n, 0n, "0x"]), expectedNetUsdMicro: 7_500_000n, expectedGrossUsdMicro: 12_000_000n, loanToken: USDC, loanDecimals: 6, pricedAtBlock: N_LIVE, pricedAtBlockHash: hashOf("11", N_LIVE) }] },
           euler: { plans: [] }, nowMs: NOW,
         });
         const r = res.results[0];

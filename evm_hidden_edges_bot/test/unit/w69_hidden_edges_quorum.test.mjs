@@ -3,7 +3,9 @@
  * whole cycles with one hostile provider first on every plane).
  *   1. armed preflight: every plane (signer, Morpho scan, Euler scan) names >= 2 distinct providers, before any I/O;
  *   2. scan plane (openScanQuorum, Borrow-log discovery): head, pinned reads and log windows from every provider;
- *   3. the five ways a sibling quorum fix failed review: a field compared with itself, honest providers a block apart
+ *   3. signer plane (openHiddenEdgesLive.execute): scan block canonical on >= 2 providers, base fee agreed,
+ *      checkLiquidation at the scan block's hash on >= 2 providers;
+ *   4. the five ways a sibling quorum fix failed review: a field compared with itself, honest providers a block apart
  *      refused, a provider down at start written off for good, equivalent encodings compared as different, and a
  *      missing answer counted as agreement.
  * Offline: every RPC is an in-memory node; keys are derived at run time and never signed for a real chain.
@@ -13,11 +15,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 
+import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
 import * as SG from "../../../keepers_evm/evm_live_signer.mjs";
-import { GWEI, RPC_URL, RPC_URL_B, armedEnv, headHashOf, tempDir, word, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
-import { hiddenEdgesLiveSpec } from "../../hidden_edges_live_plans.mjs";
+import { GWEI, RPC_URL, RPC_URL_B, armedEnv, createMockEvm as createMockEvmAt, headHashOf, tempDir, word, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { evcSubAccount, hiddenEdgesLiveSpec, quorumEthCall } from "../../hidden_edges_live_plans.mjs";
 import { buildConfig, openHiddenEdgesLive } from "../../hidden_edges_runner.mjs";
-import { BORROW_EVENT_SIG, discoverMarketBorrowersBounded } from "../../morpho_preliq_watcher.mjs";
+import { ABI as MORPHO_ABI, BORROW_EVENT_SIG, discoverMarketBorrowersBounded } from "../../morpho_preliq_watcher.mjs";
 import { FN_AGGREGATE3, MULTICALL3_ADDRESS, abiDecode, abiEncode, createCircuitBreaker, defineFn, eventTopic, makeFailoverRpc, openScanQuorum, toQuantity } from "../../rpc_and_safety.mjs";
 
 const NOW = 1_800_000_000_000;
@@ -25,12 +28,16 @@ const NOW_S = BigInt(NOW / 1_000);
 const N = 22_000_000n;
 const A = (n) => `0x${BigInt(n).toString(16).padStart(40, "0")}`;
 const EXECUTOR = A(0xe5e5);
+const LOAN = A(0x10);
+const COLL = A(0x30);
 const EVC = A(0xec0);
+const VAULT = A(0xee);
 const MARKET = `0x${"ab".repeat(32)}`;
 const MORPHO = A(0xb10);
 const HOST_A = "https://rpc-a.provider-a.invalid/k";
 const HOST_B = "https://rpc-b.provider-b.invalid/k";
 const upper = (h) => `0x${String(h).slice(2).toUpperCase()}`;
+const reply = (id, payload) => ({ status: 200, ok: true, text: async () => JSON.stringify({ jsonrpc: "2.0", id, ...payload }) });
 const transportDown = () => Object.assign(new Error("connect ECONNREFUSED"), { transport: true });
 
 // =====================================================================================================================
@@ -89,6 +96,82 @@ const scanRpc = (a, b) => {
 };
 const quorum = (rpc) => openScanQuorum(rpc, { chainId: 1, nowMs: NOW, maxHeadLagS: 30, withGasPrice: true });
 const probeItems = [1n, 2n, 3n].map((x) => ({ target: A(0x5555), fn: PROBE, args: [x] }));
+
+// =====================================================================================================================
+// Signer-plane session over the in-memory EVM (both read URLs on one mock chain unless a test rewrites one)
+// =====================================================================================================================
+const morphoRoute = () => ({
+  chainId: 1, loanToken: LOAN, profitTokenDecimals: 6, profitTokenPriceUsd: "1", minProfit: "1000",
+  unwind: [{ kind: "uniV3ExactInputSingle", router: A(0x20), tokenIn: COLL, tokenOut: LOAN, fee: 500, recipient: "$EXECUTOR" }],
+});
+const eulerRoute = () => ({
+  chainId: 1, minYieldBps: 9_950, collaterals: [COLL], profitToken: LOAN, profitTokenDecimals: 6, profitTokenPriceUsd: "1",
+  items: [{ kind: "verifyDebtMax", verifier: A(0x5f), vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR", amountMax: "0" }],
+});
+const CHECK_LIQ = `0x${word(1_000_000_000n)}${word(1_050_000_000n)}`;
+/** The chain: the V3 executor pays 50 loan units, checkLiquidation answers CHECK_LIQ, the profit token is a contract. */
+const chainAnswers = ({ to, data }) => {
+  if (to === LOAN) return { result: `0x${word(0n)}` };
+  if (to === VAULT) return { result: CHECK_LIQ };
+  if (to === EVC) return { result: "0x" };
+  if (to !== EXECUTOR) return null;
+  if (data.slice(0, 10) !== E.V3_SELECTORS.executeMorphoPreLiq) return { revert: E.encodeV3Error("Unauthorized()") };
+  const minProfit = E.abiDecode(["address", "bytes", `${E.STEP_TUPLE}[]`, "address", "uint256"], `0x${data.slice(10)}`)[4];
+  return minProfit > 50_000_000n ? { revert: E.encodeV3Error("InsufficientProfit(uint256,uint256)", [50_000_000n, minProfit]) } : { result: "0x" };
+};
+const morphoPlan = (over = {}) => ({
+  kind: "MORPHO_PRELIQ_ALERT", level: "READY", wouldExecute: true, opportunityId: "m-direct", marketId: MARKET,
+  borrower: A(0x1), target: A(0xcc), calldata: MORPHO_ABI.preLiquidate.data([A(0x1), 777n, 0n, "0x"]),
+  expectedNetUsdMicro: 30_000_000n, expectedGrossUsdMicro: 40_000_000n, loanToken: LOAN, loanDecimals: 6,
+  pricedAtBlock: N, pricedAtBlockHash: headHashOf(N), ...over,
+});
+const eulerPlan = (signer) => ({
+  kind: "EULER_EVC_BATCH_PLAN", wouldExecute: true, opportunityId: "e-direct", vault: VAULT, violator: A(0x77),
+  liquidatorSubAccount: evcSubAccount(signer, 255), expectedNetUsdMicro: 50_000_000n, expectedGrossUsdMicro: 60_000_000n,
+  steps: [{ op: "Vault.liquidate", vault: VAULT, violator: A(0x77), collateral: COLL }],
+});
+const eulerScan = (signer, blockHash = headHashOf(N)) => ({ summary: { block: N, blockHash }, plans: [eulerPlan(signer)] });
+const codesOf = (res) => (res.planSkips ?? []).map((s) => String(s.reason).split(":")[0]);
+
+/**
+ * An armed session on chain 1 over RPC_URL (provider 1) and RPC_URL_B (provider 2). rewrite(host, body, mock) answers
+ * a request itself (a payload object) or returns null to let the mock chain answer it.
+ */
+async function withSession({ euler = false, rewrite = () => null }, fn) {
+  const dir = tempDir("apex-w69-he-quorum-");
+  const mock = createMockEvmAt({ now: () => NOW, headNumber: N, baseFeeWei: 5n * GWEI, executor: EXECUTOR, onCall: chainAnswers });
+  try {
+    const keyFile = writeKeyFile(dir);
+    const env = {
+      ...armedEnv("HIDDEN_EDGES", { keyFile, chainId: 1, executor: EXECUTOR, extra: { HIDDEN_EDGES_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}` } }),
+      HIDDEN_EDGES_NATIVE_USD_1: "3000", FIREPIT_ENABLED: "0", MORPHO_ENABLED: euler ? "0" : "1", EULER_ENABLED: euler ? "1" : "0",
+      EULER_EVC: EVC, EULER_LIQUIDATOR_OWNER: mock.signer.address,
+      HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [MARKET]: morphoRoute() }),
+      ...(euler ? { HIDDEN_EDGES_EULER_ROUTES_JSON: JSON.stringify({ [VAULT]: eulerRoute() }) } : {}),
+    };
+    const fetchImpl = async (url, init) => {
+      const body = JSON.parse(init.body);
+      const own = await rewrite(new URL(url).host, body, mock);
+      if (own) return reply(body.id, own);
+      if (body.method === "eth_getCode" && String(body.params?.[0]).toLowerCase() === LOAN) return reply(body.id, { result: "0x6080604052" });
+      return mock.fetchImpl(url, init);
+    };
+    const arming = SG.resolveLiveArming(env, hiddenEdgesLiveSpec(env));
+    const cfg = buildConfig({ ...env, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "state") });
+    const breaker = createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now: () => NOW });
+    const live = await openHiddenEdgesLive({ env, cfg, armedConfig: arming.config, breaker, deps: { live: { fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } }, now: () => NOW });
+    try {
+      return await fn(live, mock);
+    } finally {
+      live.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+const HOST_1 = new URL(RPC_URL).host;
+const HOST_2 = new URL(RPC_URL_B).host;
+const morphoCycle = (live, plan = morphoPlan()) => live.execute({ morpho: { plans: [plan] }, euler: { plans: [] }, nowMs: NOW });
 
 // =====================================================================================================================
 describe("W69 armed preflight: every plane of an armed chain names >= 2 distinct providers, refused before any I/O", () => {
@@ -213,5 +296,138 @@ describe("W69 scan plane: openScanQuorum and Borrow-log discovery read every pro
         assert.equal(d.error?.code, "DISCOVERY_BEHIND", JSON.stringify(d.error));
       }
     });
+  });
+});
+
+// =====================================================================================================================
+describe("W69 signer plane: the scan block is canonical on >= 2 providers, the base fee agreed, checkLiquidation quorum-read", () => {
+  it("honest baseline: a Morpho plan and an Euler plan are each proven and signed", async () => {
+    await withSession({}, async (live, mock) => {
+      const res = await morphoCycle(live);
+      assert.equal(res.broadcast, 1, JSON.stringify(res.planSkips ?? res.results));
+      assert.equal(res.results[0].outcome, "BROADCAST");
+      assert.ok(mock.state.relayLog.length > 0);
+    });
+    await withSession({ euler: true }, async (live, mock) => {
+      const res = await live.execute({ morpho: { plans: [] }, euler: eulerScan(mock.signer.address), nowMs: NOW });
+      assert.equal(res.broadcast, 1, JSON.stringify(res.planSkips ?? res.results));
+    });
+  });
+
+  it("no hash, a hash no provider has, or a hash only ONE provider confirms: refused before the signer", async () => {
+    await withSession({}, async (live, mock) => {
+      assert.deepEqual(codesOf(await morphoCycle(live, morphoPlan({ pricedAtBlockHash: undefined }))), ["SCAN_BLOCK_HASH_UNBOUND"]);
+      assert.deepEqual(codesOf(await morphoCycle(live, morphoPlan({ pricedAtBlockHash: `0x${"ff".repeat(32)}` }))), ["SCAN_BLOCK_NOT_CANONICAL"]);
+      assert.equal(mock.state.relayLog.length, 0);
+    });
+    // provider 2 answers another hash for block N: provider 1's confirmation alone never proves it
+    const forkOn2 = (host, body) => (host === HOST_2 && body.method === "eth_getBlockByNumber" && body.params?.[0] === toQuantity(N)
+      ? { result: { number: toQuantity(N), hash: `0x${"ee".repeat(32)}`, timestamp: toQuantity(NOW_S), baseFeePerGas: toQuantity(5n * GWEI) } } : null);
+    await withSession({ rewrite: forkOn2 }, async (live, mock) => {
+      assert.deepEqual(codesOf(await morphoCycle(live)), ["SCAN_BLOCK_NOT_CANONICAL"]);
+      assert.equal(mock.state.relayLog.length, 0);
+    });
+  });
+
+  it("provider A vs provider B: a base fee only the SECOND provider spoofs on the latest block refuses (BASE_FEE_MISMATCH)", async () => {
+    for (const liar of [HOST_2, HOST_1]) {
+      const spoof = (host, body, mock) => (host === liar && body.method === "eth_getBlockByNumber" && body.params?.[0] === "latest"
+        ? { result: { number: toQuantity(mock.state.headNumber), hash: headHashOf(mock.state.headNumber), timestamp: toQuantity(NOW_S), baseFeePerGas: "0x1" } } : null);
+      await withSession({ rewrite: spoof }, async (live, mock) => {
+        assert.deepEqual(codesOf(await morphoCycle(live)), ["BASE_FEE_MISMATCH"], liar);
+        assert.equal(mock.state.relayLog.length, 0);
+      });
+    }
+  });
+
+  it("provider A vs provider B: checkLiquidation only the SECOND provider answers differently refuses (SCAN_STATE_MISMATCH)", async () => {
+    const otherOn2 = (host, body) => (host === HOST_2 && body.method === "eth_call" && String(body.params?.[0]?.to).toLowerCase() === VAULT ? { result: `0x${word(0n)}${word(0n)}` } : null);
+    await withSession({ euler: true, rewrite: otherOn2 }, async (live, mock) => {
+      const res = await live.execute({ morpho: { plans: [] }, euler: eulerScan(mock.signer.address), nowMs: NOW });
+      assert.deepEqual(codesOf(res), ["SCAN_STATE_MISMATCH"]);
+      assert.equal(mock.state.relayLog.length, 0);
+    });
+  });
+
+  it("honest providers one block apart: provider 2 at N + 1 (block N canonical on both) is never refused", async () => {
+    const ahead = (host, body) => {
+      if (host !== HOST_2) return null;
+      if (body.method === "eth_getBlockByNumber" && body.params?.[0] === "latest") return { result: { number: toQuantity(N + 1n), hash: headHashOf(N + 1n), timestamp: toQuantity(NOW_S), baseFeePerGas: toQuantity(5n * GWEI) } };
+      return null;
+    };
+    await withSession({ rewrite: ahead }, async (live) => {
+      const res = await morphoCycle(live);
+      assert.equal(res.broadcast, 1, JSON.stringify(res.planSkips));
+    });
+  });
+
+  it("a signer provider down at session open is asked again later: refused while down, signed once it answers", async () => {
+    let down = true;
+    const outage = (host) => (host === HOST_2 && down ? { error: { code: -32603, message: "upstream unavailable" } } : null);
+    await withSession({ rewrite: outage }, async (live, mock) => {
+      assert.deepEqual(codesOf(await morphoCycle(live)), ["SCAN_BLOCK_UNCONFIRMED"]);
+      assert.equal(mock.state.relayLog.length, 0);
+      down = false;
+      const res = await morphoCycle(live, morphoPlan({ opportunityId: "m-after-outage" }));
+      assert.equal(res.broadcast, 1, JSON.stringify(res.planSkips));
+    });
+  });
+
+  it("equivalent encodings agree: upper-case hashes, return data and a zero-padded base fee from provider 2", async () => {
+    const shout = async (host, body, mock) => {
+      if (host !== HOST_2) return null;
+      const res = JSON.parse(await (await mock.fetchImpl(RPC_URL, { body: JSON.stringify(body) })).text());
+      if (body.method === "eth_getBlockByNumber" && res.result) return { result: { ...res.result, hash: upper(res.result.hash), baseFeePerGas: `0x00${res.result.baseFeePerGas.slice(2)}` } };
+      if (body.method === "eth_call" && typeof res.result === "string") return { result: upper(res.result) };
+      return null;
+    };
+    await withSession({ euler: true, rewrite: shout }, async (live, mock) => {
+      const res = await live.execute({ morpho: { plans: [] }, euler: eulerScan(mock.signer.address), nowMs: NOW });
+      assert.equal(res.broadcast, 1, JSON.stringify(res.planSkips));
+    });
+  });
+
+  it("a missing answer is never agreement: provider 2 silent on checkLiquidation or on block N refuses", async () => {
+    const silentCheck = (host, body) => (host === HOST_2 && body.method === "eth_call" && String(body.params?.[0]?.to).toLowerCase() === VAULT ? { error: { code: -32000, message: "header not found" } } : null);
+    await withSession({ euler: true, rewrite: silentCheck }, async (live, mock) => {
+      const res = await live.execute({ morpho: { plans: [] }, euler: eulerScan(mock.signer.address), nowMs: NOW });
+      assert.deepEqual(codesOf(res), ["SCAN_STATE_UNCONFIRMED"]);
+      assert.equal(mock.state.relayLog.length, 0);
+    });
+    const noBlock = (host, body) => (host === HOST_2 && body.method === "eth_getBlockByNumber" && body.params?.[0] === toQuantity(N) ? { result: null } : null);
+    await withSession({ rewrite: noBlock }, async (live, mock) => {
+      assert.deepEqual(codesOf(await morphoCycle(live)), ["SCAN_BLOCK_UNCONFIRMED"]);
+      assert.equal(mock.state.relayLog.length, 0);
+    });
+  });
+
+  it("proveEarly: a block a scan hands over is proven once, in the background, and that proof is the one execute uses", async () => {
+    const blockReads = [];
+    const count = (host, body) => {
+      if (body.method === "eth_getBlockByNumber" && body.params?.[0] === toQuantity(N)) blockReads.push(host);
+      return null;
+    };
+    await withSession({ rewrite: count }, async (live) => {
+      live.proveEarly({ chainId: 1, number: N, hash: headHashOf(N) });
+      live.proveEarly({ chainId: 1, number: N, hash: "0xnot-a-hash" }); // ignored
+      const res = await morphoCycle(live);
+      assert.equal(res.broadcast, 1, JSON.stringify(res.planSkips));
+      assert.deepEqual(blockReads.sort(), [HOST_1, HOST_2], "block N read once per provider (the early proof), not again in execute");
+      // a later cycle proves its own blocks again (an early proof is used by one execute only)
+      blockReads.length = 0;
+      await morphoCycle(live, morphoPlan({ opportunityId: "m-next" }));
+      assert.deepEqual(blockReads.sort(), [HOST_1, HOST_2]);
+    });
+  });
+
+  it("quorumEthCall: one answer and one error is unconfirmed; one upper-case twin is agreement; no hash is unbound", async () => {
+    const probe = (provider, answer) => ({ provider, call: async () => (answer instanceof Error ? Promise.reject(answer) : answer) });
+    const H = headHashOf(N);
+    await assert.rejects(quorumEthCall([probe("a", CHECK_LIQ), probe("b", new Error("timeout"))], { to: VAULT, data: "0x" }, H), (e) => e.code === "SCAN_STATE_UNCONFIRMED");
+    await assert.rejects(quorumEthCall([probe("a", CHECK_LIQ), probe("a", CHECK_LIQ)], { to: VAULT, data: "0x" }, H), (e) => e.code === "SCAN_STATE_UNCONFIRMED", "two URLs of one provider are one witness");
+    await assert.rejects(quorumEthCall([probe("a", CHECK_LIQ), probe("b", `0x${word(0n)}${word(0n)}`)], { to: VAULT, data: "0x" }, H), (e) => e.code === "SCAN_STATE_MISMATCH");
+    await assert.rejects(quorumEthCall([probe("a", CHECK_LIQ), probe("b", null)], { to: VAULT, data: "0x" }, H), (e) => e.code === "SCAN_STATE_MISMATCH", "a non-hex answer is a contradiction");
+    assert.equal(await quorumEthCall([probe("a", CHECK_LIQ), probe("b", upper(CHECK_LIQ))], { to: VAULT, data: "0x" }, H), CHECK_LIQ.toLowerCase());
+    await assert.rejects(quorumEthCall([probe("a", CHECK_LIQ), probe("b", CHECK_LIQ)], { to: VAULT, data: "0x" }, undefined), (e) => e.code === "SCAN_BLOCK_HASH_UNBOUND");
   });
 });
