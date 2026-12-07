@@ -1,0 +1,39 @@
+{
+  "schema": "apex.sui_mev_bot.route_registry_hints.v1",
+  "note": "Discovery hints only (public SDK constants). generate_sui_registry.mjs re-verifies every id on Sui mainnet before writing it; nothing here is trusted as-is.",
+  "hints": {
+    "deepbook": {
+      "package": "0xbca0cefe720330e7bb4f2283438b68de6a0e656688db4ac90d61e71fe6151fe8",
+      "registry": "0xaf16199a2dff736e9f07a845f23c5da6df6f756eddb631aed9d24a93efc4549d",
+      "source": "MystenLabs/ts-sdks packages/deepbook-v3/src/utils/constants.ts (mainnetPackageIds)"
+    },
+    "cetus": {
+      "package": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb",
+      "globalConfig": "0xdaa46292632c3c4d8f31f23ea0f9b36a28ff3677e9684980e4438403a67a3d8f",
+      "source": "CetusProtocol/cetus-clmm-sui-sdk src/config/mainnet.ts (clmm_pool.package_id, global_config_id)"
+    },
+    "spring_sui": {
+      "package": "0xb0575765166030556a6eafd3b1b970eba8183ff748860680245b9edd41c716e7",
+      "registryTable": "0x06d6b6881ef14ad1a8cc29d1f97ba3397ecea56af5afa0642093e981b1fda3f4",
+      "source": "npm @suilend/springsui-sdk 5.0.1 (_generated/_envs originalId, network.js registryTableId)"
+    },
+    "alphafi": {
+      "package": "0xc35ee7fee75782806890cf8ed8536b52b4ba0ace0fb46b944f1155cc5945baa3",
+      "coinType": "0xd1b72982e40348d069bb1ff701e634c117bb5f741f44dff91e472d3b01461e55::stsui::STSUI",
+      "source": "AlphaFi stSUI public constants (LiquidStakingInfo<STSUI> package and coin type); discovered by type on chain"
+    },
+    "haedal": {
+      "package": "0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d",
+      "source": "Haedal haSUI public constants (hasui package = staking package); Staking discovered by type on chain"
+    },
+    "volo": {
+      "package": "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55",
+      "source": "Volo vSUI public constants (cert package; v2 stake_pool upgrade); StakePool / Metadata discovered by type on chain"
+    },
+    "aftermath": {
+      "package": "0x7f6ce7ade63857c4fd16ef7783fed2dfc4d7fb7e40615abdb653030b76aef0c6",
+      "afsuiPackage": "0xf325ce1300e8dac124071d3152c5c5ee6174914f8bc2161e88329cf579246efc",
+      "source": "Aftermath afSUI public constants (staked_sui_vault + afsui packages); Safe / ReferralVault / Treasury taken from the verified function signature"
+    }
+  }
+}

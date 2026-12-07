@@ -1,0 +1,709 @@
+{
+  "schema": "apex.sui_mev_bot.route_registry.v1",
+  "routes": [
+    {
+      "id": "lst-haedal-cetus-871d8a-discount",
+      "kind": "lst",
+      "protocol": "haedal",
+      "dex": "cetus",
+      "direction": "discount",
+      "enabled": true,
+      "flash": {
+        "packageId": "0xbca0cefe720330e7bb4f2283438b68de6a0e656688db4ac90d61e71fe6151fe8",
+        "poolId": "0xe05dafb5133bcffb8d59f4e12465dc0e9faeaa05e3e342a08fe135800e3e4407",
+        "baseType": "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI",
+        "quoteType": "0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC",
+        "side": "base",
+        "amounts": [
+          "10000000000",
+          "100000000000"
+        ]
+      },
+      "stages": {
+        "swap": {
+          "inputType": "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI",
+          "outputType": "0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d::hasui::HASUI",
+          "calls": [
+            {
+              "target": "0x2::coin::value",
+              "typeArgs": [
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
+              ],
+              "args": [
+                "$coin"
+              ]
+            },
+            {
+              "target": "0x276cc3060ce52f746c711627dcc72fb859d75f0f31f6a0ed4cfe0ff32c7fdacd::pool::flash_swap",
+              "typeArgs": [
+                "0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d::hasui::HASUI",
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
+              ],
+              "args": [
+                {
+                  "object": "0xdaa46292632c3c4d8f31f23ea0f9b36a28ff3677e9684980e4438403a67a3d8f",
+                  "mutable": false
+                },
+                {
+                  "object": "0x871d8a227114f375170f149f7e9d45be822dd003eba225e83c05ac80828596bc",
+                  "mutable": true
+                },
+                {
+                  "pure": "bool",
+                  "value": false
+                },
+                {
+                  "pure": "bool",
+                  "value": true
+                },
+                {
+                  "call": 0
+                },
+                {
+                  "pure": "u128",
+                  "value": "79226673515401279992447579055"
+                },
+                {
+                  "object": "0x0000000000000000000000000000000000000000000000000000000000000006",
+                  "mutable": false
+                }
+              ]
+            },
+            {
+              "target": "0x2::coin::into_balance",
+              "typeArgs": [
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
+              ],
+              "args": [
+                "$coin"
+              ]
+            },
+            {
+              "target": "0x2::balance::zero",
+              "typeArgs": [
+                "0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d::hasui::HASUI"
+              ],
+              "args": []
+            },
+            {
+              "target": "0x276cc3060ce52f746c711627dcc72fb859d75f0f31f6a0ed4cfe0ff32c7fdacd::pool::repay_flash_swap",
+              "typeArgs": [
+                "0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d::hasui::HASUI",
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
+              ],
+              "args": [
+                {
+                  "object": "0xdaa46292632c3c4d8f31f23ea0f9b36a28ff3677e9684980e4438403a67a3d8f",
+                  "mutable": false
+                },
+                {
+                  "object": "0x871d8a227114f375170f149f7e9d45be822dd003eba225e83c05ac80828596bc",
+                  "mutable": true
+                },
+                {
+                  "call": 3
+                },
+                {
+                  "call": 2
+                },
+                {
+                  "call": 1,
+                  "index": 2
+                }
+              ]
+            },
+            {
+              "target": "0x2::balance::destroy_zero",
+              "typeArgs": [
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
+              ],
+              "args": [
+                {
+                  "call": 1,
+                  "index": 1
+                }
+              ]
+            },
+            {
+              "target": "0x2::coin::from_balance",
+              "typeArgs": [
+                "0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d::hasui::HASUI"
+              ],
+              "args": [
+                {
+                  "call": 1,
+                  "index": 0
+                }
+              ]
+            }
+          ],
+          "output": {
+            "call": 6
+          }
+        },
+        "conversion": {
+          "inputType": "0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d::hasui::HASUI",
+          "outputType": "0x2::sui::SUI",
+          "calls": [
+            {
+              "target": "0x126e4cfb051cad744706df590ec399e8c02b6feae195c35b8b496280d5442a62::staking::request_unstake_instant_coin",
+              "typeArgs": [],
+              "args": [
+                {
+                  "object": "0x0000000000000000000000000000000000000000000000000000000000000005",
+                  "mutable": true
+                },
+                {
+                  "object": "0x47b224762220393057ebf4f70501b6e657c3e56684737568439a04f80849b2ca",
+                  "mutable": true
+                },
+                "$coin"
+              ]
+            }
+          ]
+        }
+      },
+      "minProfitUnits": "50000000",
+      "objectTypes": {
+        "0xdaa46292632c3c4d8f31f23ea0f9b36a28ff3677e9684980e4438403a67a3d8f": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::config::GlobalConfig",
+        "0x871d8a227114f375170f149f7e9d45be822dd003eba225e83c05ac80828596bc": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::Pool<0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d::hasui::HASUI,0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>",
+        "0x0000000000000000000000000000000000000000000000000000000000000006": "0x2::clock::Clock",
+        "0x47b224762220393057ebf4f70501b6e657c3e56684737568439a04f80849b2ca": "0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d::staking::Staking",
+        "0x0000000000000000000000000000000000000000000000000000000000000005": "0x3::sui_system::SuiSystemState"
+      }
+    },
+    {
+      "id": "lst-volo-cetus-6c545e-discount",
+      "kind": "lst",
+      "protocol": "volo",
+      "dex": "cetus",
+      "direction": "discount",
+      "enabled": true,
+      "flash": {
+        "packageId": "0xbca0cefe720330e7bb4f2283438b68de6a0e656688db4ac90d61e71fe6151fe8",
+        "poolId": "0xe05dafb5133bcffb8d59f4e12465dc0e9faeaa05e3e342a08fe135800e3e4407",
+        "baseType": "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI",
+        "quoteType": "0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC",
+        "side": "base",
+        "amounts": [
+          "10000000000",
+          "100000000000"
+        ]
+      },
+      "stages": {
+        "swap": {
+          "inputType": "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI",
+          "outputType": "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT",
+          "calls": [
+            {
+              "target": "0x2::coin::value",
+              "typeArgs": [
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
+              ],
+              "args": [
+                "$coin"
+              ]
+            },
+            {
+              "target": "0x276cc3060ce52f746c711627dcc72fb859d75f0f31f6a0ed4cfe0ff32c7fdacd::pool::flash_swap",
+              "typeArgs": [
+                "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT",
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
+              ],
+              "args": [
+                {
+                  "object": "0xdaa46292632c3c4d8f31f23ea0f9b36a28ff3677e9684980e4438403a67a3d8f",
+                  "mutable": false
+                },
+                {
+                  "object": "0x6c545e78638c8c1db7a48b282bb8ca79da107993fcb185f75cedc1f5adb2f535",
+                  "mutable": true
+                },
+                {
+                  "pure": "bool",
+                  "value": false
+                },
+                {
+                  "pure": "bool",
+                  "value": true
+                },
+                {
+                  "call": 0
+                },
+                {
+                  "pure": "u128",
+                  "value": "79226673515401279992447579055"
+                },
+                {
+                  "object": "0x0000000000000000000000000000000000000000000000000000000000000006",
+                  "mutable": false
+                }
+              ]
+            },
+            {
+              "target": "0x2::coin::into_balance",
+              "typeArgs": [
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
+              ],
+              "args": [
+                "$coin"
+              ]
+            },
+            {
+              "target": "0x2::balance::zero",
+              "typeArgs": [
+                "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT"
+              ],
+              "args": []
+            },
+            {
+              "target": "0x276cc3060ce52f746c711627dcc72fb859d75f0f31f6a0ed4cfe0ff32c7fdacd::pool::repay_flash_swap",
+              "typeArgs": [
+                "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT",
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
+              ],
+              "args": [
+                {
+                  "object": "0xdaa46292632c3c4d8f31f23ea0f9b36a28ff3677e9684980e4438403a67a3d8f",
+                  "mutable": false
+                },
+                {
+                  "object": "0x6c545e78638c8c1db7a48b282bb8ca79da107993fcb185f75cedc1f5adb2f535",
+                  "mutable": true
+                },
+                {
+                  "call": 3
+                },
+                {
+                  "call": 2
+                },
+                {
+                  "call": 1,
+                  "index": 2
+                }
+              ]
+            },
+            {
+              "target": "0x2::balance::destroy_zero",
+              "typeArgs": [
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
+              ],
+              "args": [
+                {
+                  "call": 1,
+                  "index": 1
+                }
+              ]
+            },
+            {
+              "target": "0x2::coin::from_balance",
+              "typeArgs": [
+                "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT"
+              ],
+              "args": [
+                {
+                  "call": 1,
+                  "index": 0
+                }
+              ]
+            }
+          ],
+          "output": {
+            "call": 6
+          }
+        },
+        "conversion": {
+          "inputType": "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT",
+          "outputType": "0x2::sui::SUI",
+          "calls": [
+            {
+              "target": "0x68d22cf8bdbcd11ecba1e094922873e4080d4d11133e2443fddda0bfd11dae20::stake_pool::unstake",
+              "typeArgs": [],
+              "args": [
+                {
+                  "object": "0x2d914e23d82fedef1b5f56a32d5c64bdcc3087ccfea2b4d6ea51a71f587840e5",
+                  "mutable": true
+                },
+                {
+                  "object": "0x680cd26af32b2bde8d3361e804c53ec1d1cfe24c7f039eb7f549e8dfde389a60",
+                  "mutable": true
+                },
+                {
+                  "object": "0x0000000000000000000000000000000000000000000000000000000000000005",
+                  "mutable": true
+                },
+                "$coin"
+              ]
+            }
+          ]
+        }
+      },
+      "minProfitUnits": "50000000",
+      "objectTypes": {
+        "0xdaa46292632c3c4d8f31f23ea0f9b36a28ff3677e9684980e4438403a67a3d8f": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::config::GlobalConfig",
+        "0x6c545e78638c8c1db7a48b282bb8ca79da107993fcb185f75cedc1f5adb2f535": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::Pool<0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT,0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>",
+        "0x0000000000000000000000000000000000000000000000000000000000000006": "0x2::clock::Clock",
+        "0x2d914e23d82fedef1b5f56a32d5c64bdcc3087ccfea2b4d6ea51a71f587840e5": "0x68d22cf8bdbcd11ecba1e094922873e4080d4d11133e2443fddda0bfd11dae20::stake_pool::StakePool",
+        "0x680cd26af32b2bde8d3361e804c53ec1d1cfe24c7f039eb7f549e8dfde389a60": "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::Metadata<0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT>",
+        "0x0000000000000000000000000000000000000000000000000000000000000005": "0x3::sui_system::SuiSystemState"
+      }
+    },
+    {
+      "id": "lst-volo-cetus-6c545e-premium",
+      "kind": "lst",
+      "protocol": "volo",
+      "dex": "cetus",
+      "direction": "premium",
+      "enabled": true,
+      "flash": {
+        "packageId": "0xbca0cefe720330e7bb4f2283438b68de6a0e656688db4ac90d61e71fe6151fe8",
+        "poolId": "0xe05dafb5133bcffb8d59f4e12465dc0e9faeaa05e3e342a08fe135800e3e4407",
+        "baseType": "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI",
+        "quoteType": "0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC",
+        "side": "base",
+        "amounts": [
+          "10000000000",
+          "100000000000"
+        ]
+      },
+      "stages": {
+        "swap": {
+          "inputType": "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT",
+          "outputType": "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI",
+          "calls": [
+            {
+              "target": "0x2::coin::value",
+              "typeArgs": [
+                "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT"
+              ],
+              "args": [
+                "$coin"
+              ]
+            },
+            {
+              "target": "0x276cc3060ce52f746c711627dcc72fb859d75f0f31f6a0ed4cfe0ff32c7fdacd::pool::flash_swap",
+              "typeArgs": [
+                "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT",
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
+              ],
+              "args": [
+                {
+                  "object": "0xdaa46292632c3c4d8f31f23ea0f9b36a28ff3677e9684980e4438403a67a3d8f",
+                  "mutable": false
+                },
+                {
+                  "object": "0x6c545e78638c8c1db7a48b282bb8ca79da107993fcb185f75cedc1f5adb2f535",
+                  "mutable": true
+                },
+                {
+                  "pure": "bool",
+                  "value": true
+                },
+                {
+                  "pure": "bool",
+                  "value": true
+                },
+                {
+                  "call": 0
+                },
+                {
+                  "pure": "u128",
+                  "value": "4295048016"
+                },
+                {
+                  "object": "0x0000000000000000000000000000000000000000000000000000000000000006",
+                  "mutable": false
+                }
+              ]
+            },
+            {
+              "target": "0x2::coin::into_balance",
+              "typeArgs": [
+                "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT"
+              ],
+              "args": [
+                "$coin"
+              ]
+            },
+            {
+              "target": "0x2::balance::zero",
+              "typeArgs": [
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
+              ],
+              "args": []
+            },
+            {
+              "target": "0x276cc3060ce52f746c711627dcc72fb859d75f0f31f6a0ed4cfe0ff32c7fdacd::pool::repay_flash_swap",
+              "typeArgs": [
+                "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT",
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
+              ],
+              "args": [
+                {
+                  "object": "0xdaa46292632c3c4d8f31f23ea0f9b36a28ff3677e9684980e4438403a67a3d8f",
+                  "mutable": false
+                },
+                {
+                  "object": "0x6c545e78638c8c1db7a48b282bb8ca79da107993fcb185f75cedc1f5adb2f535",
+                  "mutable": true
+                },
+                {
+                  "call": 2
+                },
+                {
+                  "call": 3
+                },
+                {
+                  "call": 1,
+                  "index": 2
+                }
+              ]
+            },
+            {
+              "target": "0x2::balance::destroy_zero",
+              "typeArgs": [
+                "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT"
+              ],
+              "args": [
+                {
+                  "call": 1,
+                  "index": 0
+                }
+              ]
+            },
+            {
+              "target": "0x2::coin::from_balance",
+              "typeArgs": [
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
+              ],
+              "args": [
+                {
+                  "call": 1,
+                  "index": 1
+                }
+              ]
+            }
+          ],
+          "output": {
+            "call": 6
+          }
+        },
+        "conversion": {
+          "inputType": "0x2::sui::SUI",
+          "outputType": "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT",
+          "calls": [
+            {
+              "target": "0x68d22cf8bdbcd11ecba1e094922873e4080d4d11133e2443fddda0bfd11dae20::stake_pool::stake",
+              "typeArgs": [],
+              "args": [
+                {
+                  "object": "0x2d914e23d82fedef1b5f56a32d5c64bdcc3087ccfea2b4d6ea51a71f587840e5",
+                  "mutable": true
+                },
+                {
+                  "object": "0x680cd26af32b2bde8d3361e804c53ec1d1cfe24c7f039eb7f549e8dfde389a60",
+                  "mutable": true
+                },
+                {
+                  "object": "0x0000000000000000000000000000000000000000000000000000000000000005",
+                  "mutable": true
+                },
+                "$coin"
+              ]
+            }
+          ]
+        }
+      },
+      "minProfitUnits": "50000000",
+      "objectTypes": {
+        "0xdaa46292632c3c4d8f31f23ea0f9b36a28ff3677e9684980e4438403a67a3d8f": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::config::GlobalConfig",
+        "0x6c545e78638c8c1db7a48b282bb8ca79da107993fcb185f75cedc1f5adb2f535": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::Pool<0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT,0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>",
+        "0x0000000000000000000000000000000000000000000000000000000000000006": "0x2::clock::Clock",
+        "0x2d914e23d82fedef1b5f56a32d5c64bdcc3087ccfea2b4d6ea51a71f587840e5": "0x68d22cf8bdbcd11ecba1e094922873e4080d4d11133e2443fddda0bfd11dae20::stake_pool::StakePool",
+        "0x680cd26af32b2bde8d3361e804c53ec1d1cfe24c7f039eb7f549e8dfde389a60": "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::Metadata<0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT>",
+        "0x0000000000000000000000000000000000000000000000000000000000000005": "0x3::sui_system::SuiSystemState"
+      }
+    },
+    {
+      "id": "lst-aftermath-cetus-a528b2-discount",
+      "kind": "lst",
+      "protocol": "aftermath",
+      "dex": "cetus",
+      "direction": "discount",
+      "enabled": true,
+      "flash": {
+        "packageId": "0xbca0cefe720330e7bb4f2283438b68de6a0e656688db4ac90d61e71fe6151fe8",
+        "poolId": "0xe05dafb5133bcffb8d59f4e12465dc0e9faeaa05e3e342a08fe135800e3e4407",
+        "baseType": "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI",
+        "quoteType": "0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC",
+        "side": "base",
+        "amounts": [
+          "10000000000",
+          "100000000000"
+        ]
+      },
+      "stages": {
+        "swap": {
+          "inputType": "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI",
+          "outputType": "0xf325ce1300e8dac124071d3152c5c5ee6174914f8bc2161e88329cf579246efc::afsui::AFSUI",
+          "calls": [
+            {
+              "target": "0x2::coin::value",
+              "typeArgs": [
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
+              ],
+              "args": [
+                "$coin"
+              ]
+            },
+            {
+              "target": "0x276cc3060ce52f746c711627dcc72fb859d75f0f31f6a0ed4cfe0ff32c7fdacd::pool::flash_swap",
+              "typeArgs": [
+                "0xf325ce1300e8dac124071d3152c5c5ee6174914f8bc2161e88329cf579246efc::afsui::AFSUI",
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
+              ],
+              "args": [
+                {
+                  "object": "0xdaa46292632c3c4d8f31f23ea0f9b36a28ff3677e9684980e4438403a67a3d8f",
+                  "mutable": false
+                },
+                {
+                  "object": "0xa528b26eae41bcfca488a9feaa3dca614b2a1d9b9b5c78c256918ced051d4c50",
+                  "mutable": true
+                },
+                {
+                  "pure": "bool",
+                  "value": false
+                },
+                {
+                  "pure": "bool",
+                  "value": true
+                },
+                {
+                  "call": 0
+                },
+                {
+                  "pure": "u128",
+                  "value": "79226673515401279992447579055"
+                },
+                {
+                  "object": "0x0000000000000000000000000000000000000000000000000000000000000006",
+                  "mutable": false
+                }
+              ]
+            },
+            {
+              "target": "0x2::coin::into_balance",
+              "typeArgs": [
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
+              ],
+              "args": [
+                "$coin"
+              ]
+            },
+            {
+              "target": "0x2::balance::zero",
+              "typeArgs": [
+                "0xf325ce1300e8dac124071d3152c5c5ee6174914f8bc2161e88329cf579246efc::afsui::AFSUI"
+              ],
+              "args": []
+            },
+            {
+              "target": "0x276cc3060ce52f746c711627dcc72fb859d75f0f31f6a0ed4cfe0ff32c7fdacd::pool::repay_flash_swap",
+              "typeArgs": [
+                "0xf325ce1300e8dac124071d3152c5c5ee6174914f8bc2161e88329cf579246efc::afsui::AFSUI",
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
+              ],
+              "args": [
+                {
+                  "object": "0xdaa46292632c3c4d8f31f23ea0f9b36a28ff3677e9684980e4438403a67a3d8f",
+                  "mutable": false
+                },
+                {
+                  "object": "0xa528b26eae41bcfca488a9feaa3dca614b2a1d9b9b5c78c256918ced051d4c50",
+                  "mutable": true
+                },
+                {
+                  "call": 3
+                },
+                {
+                  "call": 2
+                },
+                {
+                  "call": 1,
+                  "index": 2
+                }
+              ]
+            },
+            {
+              "target": "0x2::balance::destroy_zero",
+              "typeArgs": [
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
+              ],
+              "args": [
+                {
+                  "call": 1,
+                  "index": 1
+                }
+              ]
+            },
+            {
+              "target": "0x2::coin::from_balance",
+              "typeArgs": [
+                "0xf325ce1300e8dac124071d3152c5c5ee6174914f8bc2161e88329cf579246efc::afsui::AFSUI"
+              ],
+              "args": [
+                {
+                  "call": 1,
+                  "index": 0
+                }
+              ]
+            }
+          ],
+          "output": {
+            "call": 6
+          }
+        },
+        "conversion": {
+          "inputType": "0xf325ce1300e8dac124071d3152c5c5ee6174914f8bc2161e88329cf579246efc::afsui::AFSUI",
+          "outputType": "0x2::sui::SUI",
+          "calls": [
+            {
+              "target": "0x1575034d2729907aefca1ac757d6ccfcd3fc7e9e77927523c06007d8353ad836::staked_sui_vault::request_unstake_atomic",
+              "typeArgs": [],
+              "args": [
+                {
+                  "object": "0x2f8f6d5da7f13ea37daa397724280483ed062769813b6f31e9788e59cc88994d",
+                  "mutable": true
+                },
+                {
+                  "object": "0xeb685899830dd5837b47007809c76d91a098d52aabbf61e8ac467c59e5cc4610",
+                  "mutable": false
+                },
+                {
+                  "object": "0x4ce9a19b594599536c53edb25d22532f82f18038dc8ef618afd00fbbfb9845ef",
+                  "mutable": false
+                },
+                {
+                  "object": "0xd2b95022244757b0ab9f74e2ee2fb2c3bf29dce5590fa6993a85d64bd219d7e8",
+                  "mutable": true
+                },
+                "$coin"
+              ]
+            }
+          ]
+        }
+      },
+      "minProfitUnits": "50000000",
+      "objectTypes": {
+        "0xdaa46292632c3c4d8f31f23ea0f9b36a28ff3677e9684980e4438403a67a3d8f": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::config::GlobalConfig",
+        "0xa528b26eae41bcfca488a9feaa3dca614b2a1d9b9b5c78c256918ced051d4c50": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::Pool<0xf325ce1300e8dac124071d3152c5c5ee6174914f8bc2161e88329cf579246efc::afsui::AFSUI,0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>",
+        "0x0000000000000000000000000000000000000000000000000000000000000006": "0x2::clock::Clock",
+        "0x2f8f6d5da7f13ea37daa397724280483ed062769813b6f31e9788e59cc88994d": "0x7f6ce7ade63857c4fd16ef7783fed2dfc4d7fb7e40615abdb653030b76aef0c6::staked_sui_vault::StakedSuiVault",
+        "0xeb685899830dd5837b47007809c76d91a098d52aabbf61e8ac467c59e5cc4610": "0x0b572349baf4526c92c4e5242306e07a1658fa329ae93d1b9db0fc38b8a592bb::safe::Safe<0x0000000000000000000000000000000000000000000000000000000000000002::coin::TreasuryCap<0xf325ce1300e8dac124071d3152c5c5ee6174914f8bc2161e88329cf579246efc::afsui::AFSUI>>",
+        "0x4ce9a19b594599536c53edb25d22532f82f18038dc8ef618afd00fbbfb9845ef": "0xb196672db3293fdebdbd4cbea950823ff84805547c7345710a1cf9d0db52938f::referral_vault::ReferralVault",
+        "0xd2b95022244757b0ab9f74e2ee2fb2c3bf29dce5590fa6993a85d64bd219d7e8": "0xceb3b6f35b71dbd0296cd96f8c00959c230854c7797294148b413094b9621b0e::treasury::Treasury"
+      }
+    }
+  ]
+}

@@ -21,8 +21,11 @@ excludes it elsewhere, so apex/data/ is scanned. Every check with a required fil
    64-byte base58 and byte arrays) under SOURCE_DIRS, in any file that loads or uses a private
    key (SIGNER_FILE_RE) and in any file that names a key (KEY_NAME_RE, or a file name with
    key/secret/wallet/mnemonic/seed in it); raw 64-hex and quoted 12/24-word mnemonics only in
-   signer files, with reviewed hash pins counted in REVIEWED_SIGNER_FILE_HEX64. Every snippet
-   has each matched value replaced by <redacted>.
+   signer files, with reviewed hash pins counted in REVIEWED_SIGNER_FILE_HEX64. The 0x 64-hex
+   rule alone is waived in the exact generated data files of REVIEWED_PUBLIC_SUI_ID_FILES (public
+   Sui object / package ids, Sui's native 0x + 64-hex address form) on lines naming no key
+   variable; every other rule still reads them. Every snippet has each matched value replaced by
+   <redacted>.
 2. static_v2_external_urls - apex/app/static/v2/ web assets only: no host outside
    ALLOWED_V2_HOSTS.
 3. static_v2_xss - every .html/.htm/.js/.mjs under apex/app/static/ (the unified v2
@@ -442,6 +445,19 @@ REVIEWED_SIGNER_FILE_HEX64: Dict[str, Tuple[int, str]] = {
         1, "SEALED_RUNTIME_KECCAK: keccak256 of the sealed executor's deployed runtime bytecode (public on chain)."),
 }
 
+# Reviewed generated data files whose 0x + 64-hex values are public Sui object / package ids (Sui's native address form):
+# exact path -> reason. Each id is read from Sui mainnet by the file's generator, which writes it only after an on-chain
+# check, and sui_mev_bot/test/unit/w69_sui_route_registry.test.mjs fails if any 64-hex value in these files is not a
+# chain-verified id from the provenance file. Only hex64_key is waived, and only on lines naming no key variable.
+REVIEWED_PUBLIC_SUI_ID_FILES: Dict[str, str] = {
+    "sui_mev_bot/targets/sui_route_registry.json": (
+        "W69 sui_mev_bot route registry: public DeepBook / Cetus / LST package and shared-object ids, generated read-only."),
+    "sui_mev_bot/targets/sui_route_registry.provenance.json": (
+        "W69 provenance of that registry: the same public ids plus the excluded pools / LSTs and the reason for each."),
+    "sui_mev_bot/targets/sui_registry_hints.json": (
+        "W69 generator discovery hints: public SDK package / registry ids the generator re-verifies on chain every run."),
+}
+
 HTTP_URL_RE = re.compile(r"https?://[^\s'\"`<>)]+")
 PROTO_REL_LOAD_RE = re.compile(
     r"""(?:src|href|url)\s*(?:=|\()\s*['"]?//([A-Za-z0-9.-]+\.[A-Za-z]{2,})""",
@@ -715,6 +731,12 @@ def _reviewed_hex_pin(rel: str) -> int:
     return count if isinstance(reason, str) and reason.strip() else 0
 
 
+def _reviewed_sui_id_file(rel: str) -> bool:
+    """True only for an exact REVIEWED_PUBLIC_SUI_ID_FILES path whose reason is a real review (>= 40 characters)."""
+    reason = REVIEWED_PUBLIC_SUI_ID_FILES.get(rel)
+    return isinstance(reason, str) and len(reason.strip()) >= 40
+
+
 def check_hardcoded_secrets(root: Path) -> Tuple[List[Finding], int]:
     findings: List[Finding] = []
     files = _scan_files(root, (), SECRET_SCAN_SUFFIXES)
@@ -760,7 +782,8 @@ def check_hardcoded_secrets(root: Path) -> Tuple[List[Finding], int]:
                             raw_hex_lines.append(lineno)
                             break
                     elif rule_id == "hex64_key":
-                        if m.group(0).rstrip("n").lower() in _KNOWN_PUBLIC_HEX64 and not _KEY_VAR_RE.search(line):
+                        public = m.group(0).rstrip("n").lower() in _KNOWN_PUBLIC_HEX64 or _reviewed_sui_id_file(rel)
+                        if public and not _KEY_VAR_RE.search(line):
                             continue
                     elif rule_id in _PLACEHOLDER_FILTERED_RULES:
                         token_val = next((g for g in m.groups() if g), m.group(0)).upper()
