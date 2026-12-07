@@ -42,6 +42,7 @@ import {
   errText,
   isValidBytes32,
   makeFailoverReadOnlyRpc,
+  makeReadOnlyRpc,
   parseDecimalToBigInt,
   redactUrl,
   serializeJsonSafe,
@@ -55,6 +56,8 @@ import {
 } from "./univ4_scanner.mjs";
 import { FLUID_VAULT_SMART_BOTH, scanFluidOpportunities } from "./fluid_dex_scanner.mjs";
 import { discoverFluidOpportunities } from "./fluid_live_discovery.mjs";
+import { parseUniV4HookLiveFeedConfig, readUniV4HookLiveFeed } from "./univ4_hook_live_feed.mjs";
+import { rpcProviderKey } from "../keepers_evm/evm_rpc.mjs";
 import {
   makeFluidSwapQuote, makeSplitExitQuote, makeUniV4MultiTickQuote, sizeFlashloan,
   V4_MIN_SQRT_PRICE_X96, v4TickPriceLimit,
@@ -1502,6 +1505,25 @@ function scanChainIdFromEnv(env) {
   return id;
 }
 
+/**
+ * W69: the live UniV4 cycle feed (univ4_hook_live_feed.mjs) replaces UNIV4_OPPORTUNITIES_JSON when
+ * UNIV4_HOOK_LIVE_FEED_JSON is set. It reads over the scan list (UNIV4_FLUID_RPC_URLS): its chain must be the scan
+ * chain and the list must hold at least `quorum` distinct providers, one client per provider. Both feeds at once refuse.
+ */
+function hookLiveFeedFromEnv(env, rpcUrls, scanChainId, fileRows) {
+  const raw = parseJsonEnv(env.UNIV4_HOOK_LIVE_FEED_JSON, null, "UNIV4_HOOK_LIVE_FEED_JSON");
+  if (raw === null) return null;
+  const config = parseUniV4HookLiveFeedConfig(raw);
+  if (Array.isArray(fileRows) && fileRows.length) throw new RangeError("set UNIV4_HOOK_LIVE_FEED_JSON or UNIV4_OPPORTUNITIES_JSON, not both");
+  if (config.chainId !== scanChainId) throw new RangeError("UNIV4_HOOK_LIVE_FEED_JSON chainId must equal UNIV4_FLUID_SCAN_CHAIN_ID");
+  const byProvider = new Map();
+  for (const url of rpcUrls) if (rpcProviderKey(url) && !byProvider.has(rpcProviderKey(url))) byProvider.set(rpcProviderKey(url), url);
+  if (byProvider.size < config.quorum) {
+    throw new RangeError(`UNIV4_HOOK_LIVE_FEED_JSON needs UNIV4_FLUID_RPC_URLS on at least ${config.quorum} distinct providers (${byProvider.size} found)`);
+  }
+  return { config, providerUrls: [...byProvider.values()] };
+}
+
 export function loadRunnerConfig(env = process.env, overrides = {}) {
   // Fail-closed disarmed validation
   const posture = enforceDisarmedMode(env);
@@ -1565,6 +1587,8 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
       maxOracleAgeMs: BigInt(Number(env.UNIV4_FLUID_OEV_MAX_ORACLE_AGE_MS || 5000)),
     },
     univ4Opportunities: parseJsonEnv(env.UNIV4_OPPORTUNITIES_JSON, [], "UNIV4_OPPORTUNITIES_JSON"),
+    hookLiveFeed: hookLiveFeedFromEnv(env, parseUrlList(env.UNIV4_FLUID_RPC_URLS || env.UNIV4_FLUID_RPC_URL), scanChainIdFromEnv(env),
+      parseJsonEnv(env.UNIV4_OPPORTUNITIES_JSON, [], "UNIV4_OPPORTUNITIES_JSON")),
     fluidDexSpreads: parseJsonEnv(env.FLUID_DEX_SPREADS_JSON, [], "FLUID_DEX_SPREADS_JSON"),
     fluidVaultLiquidations: parseJsonEnv(env.FLUID_VAULT_LIQS_JSON, [], "FLUID_VAULT_LIQS_JSON"),
     oevAuctions: parseJsonEnv(env.OEV_AUCTIONS_JSON, [], "OEV_AUCTIONS_JSON"),
@@ -2012,11 +2036,20 @@ function sharedFailoverRpc(cfg, urls, now, expectedChainId = null) {
   return entry.rpc;
 }
 
+// One single-endpoint client per live-feed provider, kept across cycles (the feed needs each provider's own answer).
+const LIVE_FEED_CLIENTS = new WeakMap();
+function liveFeedClients(cfg) {
+  let list = LIVE_FEED_CLIENTS.get(cfg);
+  if (!list) LIVE_FEED_CLIENTS.set(cfg, (list = cfg.hookLiveFeed.providerUrls.map((u) => makeReadOnlyRpc(u, { retries: 0, timeoutMs: 4000 }))));
+  return list;
+}
+
 export async function runScanOnce({
   env = process.env,
   config = null,
   rpc = null,
   inputs = null,
+  liveFeedProviders = null,
   breaker = null,
   wsHead = null,
   now = () => Date.now(),
@@ -2063,6 +2096,13 @@ export async function runScanOnce({
       return { plans: [], status: { enabled: true, top: [], error: errText(err, 180) } };
     }
   })() : null;
+
+  // W69: the live UniV4 cycle feed reads its own quorum-attested pinned block, alongside the head fetch.
+  const hookLiveEnabled = Boolean(cfg.hookLiveFeed && !cfg.useSample && !inputs);
+  let hookLiveFeed = { enabled: hookLiveEnabled };
+  const hookLiveTask = breakerStatus.ok && hookLiveEnabled ? readUniV4HookLiveFeed({
+    providers: liveFeedProviders ?? liveFeedClients(cfg), config: cfg.hookLiveFeed.config, nowMs: scanAtMs,
+  }).then((r) => r, (err) => ({ error: err?.code ?? errText(err, 120) })) : null;
 
   if (activeRpc && breakerStatus.ok) {
     try {
@@ -2136,9 +2176,19 @@ export async function runScanOnce({
       };
     }
 
+    // Live-feed rows are already read at one quorum-attested block: they are never re-hydrated at another one. A feed
+    // that cannot be trusted contributes no row (fail closed) and says why in keeper_status.json.
+    let hookLiveRows = [];
+    if (hookLiveTask) {
+      const res = await hookLiveTask;
+      hookLiveRows = res.error ? [] : res.rows;
+      hookLiveFeed = res.error ? { enabled: true, ok: false, error: res.error }
+        : { enabled: true, ok: true, blockNumber: res.blockNumber, blockHash: res.blockHash, providersAgreed: res.providersAgreed,
+          rows: res.rows.length, failedRows: res.rows.filter((r) => r.onChainHydrationError).length, timings: res.timings };
+    }
     const hydrationFailedOpps = [];
     const scannableUniv4Inputs = [];
-    for (const opp of univ4Inputs) {
+    for (const opp of [...univ4Inputs, ...hookLiveRows]) {
       if (opp?.onChainHydrationError) {
         hydrationFailedOpps.push({
           opportunityId: opp.opportunityId || null,
@@ -2317,6 +2367,7 @@ export async function runScanOnce({
     rpcHead,
     rpcError,
     multicallHydration,
+    hookLiveFeed,
     discovery,
     rejectedCandidates,
     breaker: breakerStatus,
