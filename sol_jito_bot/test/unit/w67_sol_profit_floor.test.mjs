@@ -41,6 +41,7 @@ function fakeJupiter(edgeBp, quotes) {
       const amount = BigInt(q.amount);
       const out = q.inputMint === S.WSOL_MINT ? amount : (amount * (10_000n + edgeBp)) / 10_000n;
       const r = { inputMint: q.inputMint, outputMint: q.outputMint, inAmount: String(amount), outAmount: String(out), swapMode: "ExactIn", platformFee: null,
+        contextSlot: 310_000_100, // Jupiter's priced-at slot (W68 #766: required on 2-hop legs)
         otherAmountThreshold: String((out * (10_000n - BigInt(q.slippageBps))) / 10_000n), slippageBps: Number(q.slippageBps),
         routePlan: [{ swapInfo: { ammKey: POOL, label: "Whirlpool", inputMint: q.inputMint, outputMint: q.outputMint }, percent: 100 }] };
       quotes.push(r);
@@ -112,8 +113,14 @@ function sentFinalSwapMinOut(net) {
 }
 
 test("R-219: the audit's losing bundles (200 SOL borrow, 30 bps) now carry a final-swap minimum-out >= repay + tip + fee + min profit", async (t) => {
-  // R2 rows: 65 bps gap with a 0.65 SOL tip (worst measured -0.556 SOL), and the small-tip 35 / 50 bps rows.
-  for (const [edgeBp, tip] of [[65n, 650_000_000n], [35n, 60_000n], [50n, 60_000n]]) {
+  // R2 rows: 65 bps gap with a large tip, and the small-tip 35 / 50 bps rows. W68 #766 P1-3: the audit's 0.65 SOL tip is 93 %
+  // of that bundle's ~0.696 SOL surplus, above the #748 75 % tip-share cap, so it is now refused at build; the floor property
+  // is checked with a 0.5 SOL tip (72 %) instead.
+  const overTipped = await cycle(t, { edgeBp: 65n, tip: 650_000_000n });
+  assert.equal(overTipped.r.status, "REFUSED");
+  assert.deepEqual([overTipped.r.stage, overTipped.r.reason], ["build", "TIP_SHARE_EXCEEDS_CAP"]);
+  assert.equal(overTipped.net.calls.sentBundles.length, 0);
+  for (const [edgeBp, tip] of [[65n, 500_000_000n], [35n, 60_000n], [50n, 60_000n]]) {
     const { r, net } = await cycle(t, { edgeBp, tip });
     assert.equal(r.status, "SENT", JSON.stringify(r));
     const minOut = sentFinalSwapMinOut(net);
@@ -141,7 +148,7 @@ test("R-219: a gap that cannot cover the floor is refused before signing; an uns
 });
 
 test("R-222: a plan that lowers a payer token account (LST inventory) is refused even when the WSOL net shows profit", async (t) => {
-  const { r, net } = await cycle(t, { edgeBp: 65n, tip: 650_000_000n, lstPre: 5n * SOL, lstDrain: SOL });
+  const { r, net } = await cycle(t, { edgeBp: 65n, tip: 500_000_000n, lstPre: 5n * SOL, lstDrain: SOL });
   assert.equal(r.status, "REFUSED");
   assert.equal(r.stage, "guard");
   assert.match(r.reason, /^PAYER_TOKEN_DECREASE/);
