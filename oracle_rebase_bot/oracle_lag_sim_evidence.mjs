@@ -46,18 +46,24 @@ const maxBig = (xs) => xs.reduce((a, b) => (b > a ? b : a));
 // A provider fault must carry NO revert evidence anywhere in the error: code 3, call-failure wording, or a hex data
 // string (revert bytes, even a bare "0x") at any depth.
 const CALL_EVIDENCE_WORDING_RE = /revert|invalid opcode|invalid jump|out of gas|gas required exceeds|insufficient (?:funds|balance)|nonce|stack (?:underflow|overflow|limit)|vm execution|execution error|write protection|call depth|return data out of bounds/i;
-function hasCallEvidence(v, depth = 0) {
-  if (depth > 6 || v === null || v === undefined) return false;
-  if (typeof v === "string") return CALL_EVIDENCE_WORDING_RE.test(v) || /^0x(?:[0-9a-fA-F]{2})*$/.test(v);
-  if (typeof v !== "object") return false;
+// Hex counts as revert bytes only under the keys nodes put revert data in (never under metadata such as a request id);
+// call-failure wording counts in any string. Cycle-safe, depth-bounded at 32.
+const REVERT_DATA_KEYS = new Set(["data", "returnData", "output", "result", "revert", "revertData", "error", "originalError", "cause"]);
+function hasCallEvidence(v, depth = 0, seen = new Set(), key = "data") {
+  if (depth > 32 || v === null || v === undefined) return false;
+  if (typeof v === "string") return CALL_EVIDENCE_WORDING_RE.test(v) || (REVERT_DATA_KEYS.has(key) && /^0x(?:[0-9a-fA-F]{2})*$/.test(v));
+  if (typeof v !== "object" || seen.has(v)) return false;
+  seen.add(v);
   if (Number(v.code) === 3) return true;
+  if (typeof v.message === "string" && CALL_EVIDENCE_WORDING_RE.test(v.message)) return true;
   for (const k of Object.keys(v)) {
     if (k === "code" || k === "stack") continue;
-    if (hasCallEvidence(v[k], depth + 1)) return true;
+    if (hasCallEvidence(v[k], depth + 1, seen, k)) return true;
   }
-  return typeof v.message === "string" && CALL_EVIDENCE_WORDING_RE.test(v.message);
+  return false;
 }
-const isUnansweredError = (err) => Boolean(err?.transport === true || isUnknownBlockRpcError(err) || (isProviderRpcError(err) && !hasCallEvidence(err)));
+// #816 round 4: the unknown-block class gets the same deep revert-evidence scan as the provider-fault class
+const isUnansweredError = (err) => Boolean(err?.transport === true || ((isUnknownBlockRpcError(err) || isProviderRpcError(err)) && !hasCallEvidence(err)));
 
 /** Enforce strict XOR on a simulation result: `{ simulation }` OR `{ refusedReason }`, never both and never neither. */
 export const guardSimulationResult = (res) => guardExclusiveResult(res, "simulation", "SIM_RESULT_INVALID");
@@ -161,8 +167,19 @@ export async function simulatePlanAtBlock({ probes = [], built, block, fromHint 
     const isFault = (r) => !r.ok && isUnansweredError(r.error);
     // #816 round 3: an operator() call answer vetoes even when this provider's header reads failed
     if (!op.ok && !isFault(op)) return veto("SIM_EXECUTOR_UNREADABLE", "operator() reverted");
-    if (!blk.ok || !blk.value || !head.ok) return out(!blk.ok || !blk.value ? "BLOCK_UNAVAILABLE" : "HEAD_UNREADABLE");
-    if (!op.ok) return out("OPERATOR_UNREADABLE");
+    // #816 round 4: a structured reverted result from operator() vetoes too, before any header fault can exclude this provider
+    if (op.ok && unwrapCallResult(op.value).reverted) return veto("SIM_EXECUTOR_UNREADABLE", "operator() reverted");
+    // #816 round 4: on the warm path the plan calls were already sent with the cached operator; a veto they returned must
+    // not be dropped when this provider's header or operator() read faulted
+    const earlyVeto = async () => {
+      if (!early) return null;
+      const [ep, ee, eg] = await early;
+      const c = [isFault(ep) ? null : checkProbe(built, ep), isFault(ee) ? null : checkExact(built, ee), isFault(eg) ? null : checkGas(built, eg)];
+      const v = c.find((x) => x?.refusedReason);
+      return v ? { provider: p.provider, ...v } : null;
+    };
+    if (!blk.ok || !blk.value || !head.ok) return (await earlyVeto()) ?? out(!blk.ok || !blk.value ? "BLOCK_UNAVAILABLE" : "HEAD_UNREADABLE");
+    if (!op.ok) return (await earlyVeto()) ?? out("OPERATOR_UNREADABLE");
     let header, headBlock, baseFee;
     try {
       header = pre ? pre.header : decodeBlockHeader(blk.value);

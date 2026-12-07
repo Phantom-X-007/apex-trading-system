@@ -69,7 +69,7 @@ function probe(provider, { fault = null, faultOn = "exact" } = {}) {
     },
   };
 }
-const simulate = (probes) => S.simulatePlanAtBlock({ probes, built: builtPlan(), block: { number: BLOCK, hash: hashOf(BLOCK) }, now: () => NOW_MS });
+const simulate = (probes, { fromHint = null } = {}) => S.simulatePlanAtBlock({ probes, built: builtPlan(), block: { number: BLOCK, hash: hashOf(BLOCK) }, fromHint, now: () => NOW_MS });
 
 const PROVIDER_FAULTS = {
   "rate limit -32005": () => new RS.RpcAnswerError("too many requests", -32005),
@@ -169,7 +169,7 @@ describe("N2: a provider's own RPC fault is no answer, never a veto", () => {
     };
   }
   const throws = (mk) => () => { throw mk(); };
-  const three = (c) => simulate([probe("a.example"), probe("b.example"), c]);
+  const three = (c, opts) => simulate([probe("a.example"), probe("b.example"), c], opts);
 
   it("R2-1: a structured {reverted:true} exact result vetoes even with a sibling gas fault or probe timeout", async () => {
     const reverted = () => ({ reverted: true, returnData: "0x" });
@@ -210,7 +210,7 @@ describe("N2: a provider's own RPC fault is no answer, never a veto", () => {
     assert.equal(res.refusedReason, "SIM_EXECUTOR_UNREADABLE", RS.safeJson(res));
   });
 
-  it("exhaustive: over every (operator, probe, exact, gas) outcome mix of provider c, any veto refuses, faults alone never veto", async () => {
+  for (const warm of [false, true]) it(`exhaustive (${warm ? "warm: operator cached, plan calls sent early" : "cold"}): over every (operator, probe, exact, gas) outcome mix of provider c, any veto refuses, faults alone never veto`, async () => {
     const IP_MAX = E.encodeV3Error("InsufficientProfit(uint256,uint256)", [PROFIT, Signer.MAX_UINT256]);
     const code3 = () => new RS.RpcAnswerError("execution reverted", 3);
     const OP = { normal: null, fault: throws(RATE), veto: throws(code3) };
@@ -225,15 +225,45 @@ describe("N2: a provider's own RPC fault is no answer, never a veto", () => {
       const names = [on, pn, en, gn];
       const anyVeto = names.some((n) => n.startsWith("veto"));
       const anyFault = names.includes("fault");
-      const res = await three(custom("c.example", { opFn: of ?? undefined, probeFn: pf ?? undefined, exactFn: ef ?? undefined, gasFn: gf ?? undefined }));
+      const res = await three(custom("c.example", { opFn: of ?? undefined, probeFn: pf ?? undefined, exactFn: ef ?? undefined, gasFn: gf ?? undefined }), { fromHint: warm ? OPERATOR : null });
       const label = names.join("/");
       // an operator() fault stops that provider before the plan calls run, so its later vetoes are never asked for
-      const vetoAsked = on === "veto" || (on !== "fault" && anyVeto);
+      // (on the warm path the plan calls are sent with the cached operator in parallel, so their vetoes ARE asked)
+      const vetoAsked = on === "veto" || (anyVeto && (on !== "fault" || warm));
       if (vetoAsked) { if (!res.refusedReason) bad.push(`${label}: passed`); continue; }
       const want = anyFault ? ["a.example", "b.example"] : ["a.example", "b.example", "c.example"];
       if (res.refusedReason || JSON.stringify(res.simulation.providers) !== JSON.stringify(want)) bad.push(`${label}: ${res.refusedReason ?? res.simulation.providers}`);
     }
     assert.deepEqual(bad, []);
+  });
+
+  // Codex review of 29ce6d87 (round 3)
+  it("R3-1: warm path, operator() rate-limited and the exact call reverted: SIM_REVERTED (the early answer is judged)", async () => {
+    const res = await three(custom("c.example", { opFn: throws(RATE), exactFn: throws(() => new RS.RpcAnswerError("execution reverted", 3, "0x")) }), { fromHint: OPERATOR });
+    assert.equal(res.refusedReason, "SIM_REVERTED", RS.safeJson(res));
+  });
+
+  it("R3-2: a structured reverted operator() result vetoes even when the header read timed out", async () => {
+    const res = await three(custom("c.example", { headFn: throws(TIMEOUT), opFn: () => ({ reverted: true, returnData: "0x" }) }));
+    assert.equal(res.refusedReason, "SIM_EXECUTOR_UNREADABLE", RS.safeJson(res));
+  });
+
+  it("R3-3: nested revert evidence vetoes inside an unknown-block-shaped error and at any depth", async () => {
+    let deep = { code: 3, data: "0x" };
+    for (let i = 0; i < 10; i++) deep = { data: deep };
+    for (const mk of [
+      () => new RS.RpcAnswerError("resource not found", -32001, { data: { code: 3, data: "0x" } }),
+      () => new RS.RpcAnswerError("internal error", -32603, deep),
+    ]) {
+      const res = await three(custom("c.example", { exactFn: throws(mk) }));
+      assert.equal(res.refusedReason, "SIM_REVERTED", RS.safeJson(res));
+    }
+  });
+
+  it("R3-over-refusal: hex metadata (a request id) in a provider fault is not revert evidence", async () => {
+    const res = await three(custom("c.example", { exactFn: throws(() => new RS.RpcAnswerError("too many requests", -32005, { requestId: "0xabcdef01" })) }));
+    assert.equal(res.refusedReason, undefined, RS.safeJson(res));
+    assert.deepEqual(res.simulation.providers, ["a.example", "b.example"]);
   });
 
   it("a call-shaped revert from operator() still refuses SIM_EXECUTOR_UNREADABLE", async () => {
