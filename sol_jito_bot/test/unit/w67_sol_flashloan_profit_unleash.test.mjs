@@ -725,6 +725,7 @@ const ARMED_ENV = Object.freeze({
   SOL_JITO_LIVE_ARMED: "1",
   APEX_SOL_PRIVATE_KEY: "never-read-by-the-stub-runtime",
   SOL_RPC_PRIMARY_URL: "https://rpc.fake-solana.test/",
+  SOL_RPC_FALLBACK_URL: "https://rpc-backup.fake-solana-b.test/",
 });
 
 test("armed --once: the producer is the live candidate source; runtime gets the 8 bp live slippage; kernels load keyless + self-tested", async (t) => {

@@ -40,6 +40,7 @@ import { BLOCKHASH_VALIDITY_BLOCKS, createBlockhashLeaderCache } from "../../blo
 import { loadRunnerConfig, runScanOnce } from "../../sol_jito_runner.mjs";
 import {
   FAKE_BLOCK_ENGINE_URL,
+  FAKE_FALLBACK_RPC_URL,
   FAKE_JUPITER_BASE,
   FAKE_RPC_URL,
   createFakeSolanaNetwork,
@@ -107,6 +108,7 @@ function armedEnv(extra = {}) {
     SOL_JITO_LIVE_ARMED: "1",
     APEX_SOL_PRIVATE_KEY: JSON.stringify([...seedFor("sol-operator"), ...SIGNER.publicKeyBytes]),
     SOL_RPC_PRIMARY_URL: FAKE_RPC_URL,
+    SOL_RPC_FALLBACK_URL: FAKE_FALLBACK_RPC_URL,
     SOL_JITO_BLOCK_ENGINE_REGIONS: "frankfurt",
     SOL_JITO_KLEND_FLASH_FEE_BPS: "0",
     ...extra,
@@ -187,7 +189,7 @@ async function liveRuntime(t, net, env = armedEnv(), extra = {}) {
 async function armedScan(t, { net = makeNet(), env = armedEnv(), obligations = [], lstOpportunities = [], runtimeExtra = {} } = {}) {
   const { rt, cfg } = await liveRuntime(t, net, env, runtimeExtra);
   const scannerEnv = B.deriveScannerEnv(env);
-  const rpcClient = createSolanaReadOnlyRpcClient({ rpcUrls: [FAKE_RPC_URL], env: scannerEnv, fetchImpl: net.fetch });
+  const rpcClient = createSolanaReadOnlyRpcClient({ rpcUrls: [FAKE_RPC_URL, FAKE_FALLBACK_RPC_URL], env: scannerEnv, fetchImpl: net.fetch });
   const res = await runScanOnce({ env: scannerEnv, config: cfg, rpcClient, live: rt, obligations, lstOpportunities });
   return { res, net, rt };
 }
@@ -631,7 +633,7 @@ test("live plan gate: findDriftInLivePlan sees mint bytes in instruction data an
 async function countingExecutor(t, net) {
   const signs = { count: 0 };
   const signer = Object.create(SIGNER, { sign: { value: (...args) => ((signs.count += 1), SIGNER.sign(...args)) } });
-  const rpc = B.createLiveSolanaRpcClient({ rpcUrls: [FAKE_RPC_URL], fetchImpl: net.fetch });
+  const rpc = B.createLiveSolanaRpcClient({ rpcUrls: [FAKE_RPC_URL, FAKE_FALLBACK_RPC_URL], fetchImpl: net.fetch });
   const lock = B.acquireSolSignerLock({ pubkey: PAYER, dir: tmp(t, "w68-hl5-l-") });
   t.after(() => lock.release());
   const executor = B.createLiveBundleExecutor({

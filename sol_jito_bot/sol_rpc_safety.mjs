@@ -20,6 +20,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { rpcProviderKey } from "../keepers_evm/evm_rpc.mjs";
+
+export { rpcProviderKey };
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -78,6 +82,14 @@ export class BlockedProtocolError extends Error {
     this.code = "BLOCKED_PROTOCOL_DRIFT";
     this.protocol = String(protocol ?? "");
     this.context = String(context ?? "venue");
+  }
+}
+
+export class SolRpcHeadRefusal extends Error {
+  constructor(code, detail = "") {
+    super(`${code}${detail ? `: ${errText(detail, 180)}` : ""}`);
+    this.name = "SolRpcHeadRefusal";
+    this.code = code;
   }
 }
 
@@ -140,10 +152,13 @@ export const READ_ONLY_SOL_RPC_METHODS = Object.freeze(
     // sends nothing, and mutates no account or cluster state.
     "getGenesisHash",
     "simulateTransaction",
+    // W69: pure read (is this blockhash still valid on this node?) so a head seen at a lower slot on one provider can be
+    // confirmed by a provider already ahead of it. Signs, sends and mutates nothing.
+    "isBlockhashValid",
   ]),
 );
 
-/** Throws ReadOnlyRpcError BEFORE any network I/O if method is not in the 8-method read-only allowlist. */
+/** Throws ReadOnlyRpcError BEFORE any network I/O if method is not in the 9-method read-only allowlist. */
 export function assertReadOnlyRpcMethod(method) {
   if (typeof method !== "string" || !READ_ONLY_SOL_RPC_METHODS.has(method)) {
     throw new ReadOnlyRpcError(method);
@@ -717,6 +732,181 @@ export function appendRotatedEvent(
 }
 
 // -----------------------------------------------------------------------------
+// W69: cross-provider head quorum (slot, blockhash, block height, priority fees)
+// -----------------------------------------------------------------------------
+
+/** A blockhash is valid for this many blocks after its own (lastValidBlockHeight = its block height + 150). */
+const BLOCKHASH_VALIDITY_BLOCKS = 150n;
+const cmpBig = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const headRefuse = (code, detail) => {
+  throw new SolRpcHeadRefusal(code, detail);
+};
+
+/** Distinct providers among `urls` (registrable domain, the same key keepers_evm's armed preflight uses). */
+export function distinctSolRpcHosts(urls) {
+  const hosts = new Set();
+  for (const u of Array.isArray(urls) ? urls : []) {
+    const k = rpcProviderKey(u);
+    if (k) hosts.add(k);
+  }
+  return hosts;
+}
+
+/** Endpoint indices grouped by provider in configured order: failover stays inside one provider, never across two. */
+export function groupSolRpcProviders(urls) {
+  const byKey = new Map();
+  (Array.isArray(urls) ? urls : []).forEach((u, idx) => {
+    const key = rpcProviderKey(u) ?? String(u).toLowerCase();
+    if (!byKey.has(key)) byKey.set(key, { provider: key, indices: [] });
+    byKey.get(key).indices.push(idx);
+  });
+  return [...byKey.values()];
+}
+
+function parseLatestBlockhashPayload(res) {
+  const val = res?.value ?? res;
+  if (!val || typeof val.blockhash !== "string" || !val.blockhash) throw new Error("Malformed getLatestBlockhash response");
+  return {
+    blockhash: val.blockhash,
+    lastValidBlockHeight: toStrictBigInt(val.lastValidBlockHeight, "lastValidBlockHeight", { min: 0n }),
+    contextSlot: res?.context?.slot != null ? toStrictBigInt(res.context.slot, "contextSlot", { min: 0n }) : null,
+  };
+}
+
+/** One provider's fee window: every row parsed exactly, one row per slot, never empty (an empty window is not "fee 0"). */
+function parseFeeWindow(rows) {
+  if (!Array.isArray(rows) || !rows.length) headRefuse("HEAD_FEE_WINDOW_INCOMPLETE", "empty prioritization fee window");
+  const slots = new Set();
+  const fees = [];
+  let maxSlot = 0n;
+  for (const row of rows) {
+    const slot = toStrictBigInt(row?.slot, "fee.slot", { min: 0n });
+    if (slots.has(slot)) headRefuse("HEAD_FEE_WINDOW_INCOMPLETE", `duplicate fee slot ${slot}`);
+    slots.add(slot);
+    if (slot > maxSlot) maxSlot = slot;
+    fees.push(toStrictBigInt(row?.prioritizationFee, "fee.prioritizationFee", { min: 0n }));
+  }
+  fees.sort(cmpBig);
+  const pick = (num, den) => fees[Math.floor(((fees.length - 1) * num) / den)];
+  return { samples: fees.length, maxSlot, p50: pick(1, 2), p75: pick(3, 4) };
+}
+
+/**
+ * Fee windows of >= 2 providers: each within `maxSlotLag` of the newest window, the same length (+-2 rows), and p50 / p75
+ * within 2x + 1,000 micro-lamports / CU of each other. The lower middle value is used (the lower one with 2 providers).
+ */
+function quorumFees(windows, maxSlotLag) {
+  const newest = windows.reduce((m, w) => (w.maxSlot > m ? w.maxSlot : m), 0n);
+  const fresh = windows.filter((w) => newest - w.maxSlot <= maxSlotLag);
+  if (fresh.length < 2) headRefuse("STALE_HEAD", `fewer than 2 fee windows within ${maxSlotLag} slots of ${newest}`);
+  const mid = Math.floor((fresh.length - 1) / 2);
+  const sorted = (k) => fresh.map((w) => w[k]).sort(k === "samples" ? (a, b) => a - b : cmpBig);
+  const [samples, p50, p75] = [sorted("samples"), sorted("p50"), sorted("p75")];
+  if (samples.at(-1) - samples[0] > 2) headRefuse("HEAD_FEE_WINDOW_INCOMPLETE", `fee window ${samples[0]} vs ${samples.at(-1)} rows`);
+  for (const [name, v] of [["p50", p50], ["p75", p75]]) {
+    if (v.at(-1) > v[0] * 2n + 1_000n) headRefuse("HEAD_FEE_DISAGREEMENT", `${name} ${v[0]}..${v.at(-1)} micro-lamports/CU`);
+  }
+  return { recentFeeSamples: samples[mid], p50MicroLamportsPerCu: p50[mid], p75MicroLamportsPerCu: p75[mid] };
+}
+
+/**
+ * Runs `read(provider)` on every provider in parallel. >= 2 answers are returned; otherwise the first provider's own named
+ * refusal is thrown (a hostile provider's lie is refused by name), else HEAD_QUORUM_UNMET. Nothing is cached between calls:
+ * a provider that was down for one read is asked again on the next.
+ */
+async function settleProviders(providerCalls, read) {
+  const n = Array.isArray(providerCalls) ? providerCalls.length : 0;
+  if (n < 2) headRefuse("HEAD_QUORUM_UNMET", `${n} distinct provider(s) configured`);
+  const settled = await Promise.allSettled(providerCalls.map(read));
+  const ok = settled.filter((s) => s.status === "fulfilled").map((s) => s.value);
+  if (ok.length >= 2) return ok;
+  const named = settled.find((s) => s.status === "rejected" && !s.reason?.isTransport);
+  if (named) throw named.reason;
+  return headRefuse("HEAD_QUORUM_UNMET", `${ok.length} of ${n} distinct provider(s) answered`);
+}
+
+/** Awaits every read (no unobserved rejection) and throws the first failure. */
+async function allOrThrow(promises) {
+  const settled = await Promise.allSettled(promises);
+  const failed = settled.find((s) => s.status === "rejected");
+  if (failed) throw failed.reason;
+  return settled.map((s) => s.value);
+}
+
+/** Priority-fee percentiles confirmed by >= 2 distinct providers (one parallel round trip). */
+export async function fetchQuorumSolFees(providerCalls, { maxSlotLag = DEFAULT_MAX_SLOT_LAG } = {}) {
+  const windows = await settleProviders(providerCalls, async (p) => parseFeeWindow(await p.call("getRecentPrioritizationFees", [])));
+  return quorumFees(windows, maxSlotLag);
+}
+
+/**
+ * The chain head confirmed by >= 2 distinct providers. Round trip 1 (all providers in parallel): block height, latest
+ * blockhash with its context slot, and optionally getSlot and the fee window. Each answer must carry its context slot, its
+ * getSlot within 2 slots of it, and a block height <= its own lastValidBlockHeight (BLOCKHASH_EXPIRED). Providers more than
+ * `maxSlotLag` slots behind the newest are dropped (STALE_HEAD below 2). The head is the LOWEST remaining context slot:
+ * providers at that slot must report the same blockhash, and each provider ahead of it must confirm that blockhash with
+ * `isBlockhashValid` pinned at that slot (round trip 2, only when the providers are not on the same slot). Honest providers
+ * one slot apart are therefore confirmed at the lower slot, not refused.
+ */
+export async function fetchQuorumSolHead(
+  providerCalls,
+  { commitment = "confirmed", withSlot = false, withFees = false, maxSlotLag = DEFAULT_MAX_SLOT_LAG } = {},
+) {
+  const views = await settleProviders(providerCalls, async (p) => {
+    const [heightRaw, latestRaw, slotRaw, feesRaw] = await allOrThrow([
+      p.call("getBlockHeight", [{ commitment }]),
+      p.call("getLatestBlockhash", [{ commitment }]),
+      withSlot ? p.call("getSlot", [{ commitment }]) : null,
+      withFees ? p.call("getRecentPrioritizationFees", []) : null,
+    ]);
+    const latest = parseLatestBlockhashPayload(latestRaw);
+    if (latest.contextSlot === null || latest.contextSlot < 1n) headRefuse("HEAD_CONTEXT_SLOT_MISSING", "getLatestBlockhash without context.slot");
+    const height = toStrictBigInt(heightRaw, "blockHeight", { min: 0n });
+    if (withSlot) {
+      const slot = toStrictBigInt(slotRaw, "slot", { min: 1n });
+      const skew = slot > latest.contextSlot ? slot - latest.contextSlot : latest.contextSlot - slot;
+      if (skew > 2n) headRefuse("HEAD_SLOT_SKEW", `getSlot ${slot} vs blockhash context slot ${latest.contextSlot}`);
+    }
+    if (height > latest.lastValidBlockHeight) headRefuse("BLOCKHASH_EXPIRED", `block height ${height} > lastValidBlockHeight ${latest.lastValidBlockHeight}`);
+    return { p, latest, height, fees: withFees ? parseFeeWindow(feesRaw) : null };
+  });
+  const top = views.reduce((m, v) => (v.latest.contextSlot > m ? v.latest.contextSlot : m), 0n);
+  const fresh = views.filter((v) => top - v.latest.contextSlot <= maxSlotLag);
+  if (fresh.length < 2) headRefuse("STALE_HEAD", `fewer than 2 providers within ${maxSlotLag} slots of ${top}`);
+  const base = fresh.reduce((m, v) => (v.latest.contextSlot < m.latest.contextSlot ? v : m));
+  const { blockhash, lastValidBlockHeight, contextSlot } = base.latest;
+  for (const v of fresh) {
+    if (v.latest.contextSlot === contextSlot && (v.latest.blockhash !== blockhash || v.latest.lastValidBlockHeight !== lastValidBlockHeight)) {
+      headRefuse("HEAD_PROVIDER_DISAGREEMENT", `blockhash conflict at slot ${contextSlot}`);
+    }
+  }
+  const ahead = fresh.filter((v) => v.latest.contextSlot > contextSlot);
+  const verdicts = await Promise.allSettled(
+    ahead.map((v) => v.p.call("isBlockhashValid", [blockhash, { commitment, minContextSlot: Number(contextSlot) }])),
+  );
+  for (const r of verdicts) {
+    // a missing / malformed answer is never agreement
+    if (r.status !== "fulfilled" || typeof r.value?.value !== "boolean") headRefuse("HEAD_QUORUM_UNMET", "a provider ahead of the common slot did not answer isBlockhashValid");
+    if (r.value.value !== true) headRefuse("HEAD_PROVIDER_DISAGREEMENT", `blockhash of slot ${contextSlot} is not valid on a provider ahead of it`);
+  }
+  const blockHeight = fresh.reduce((m, v) => (v.height > m ? v.height : m), 0n);
+  if (blockHeight > lastValidBlockHeight) headRefuse("BLOCKHASH_EXPIRED", `block height ${blockHeight} > lastValidBlockHeight ${lastValidBlockHeight}`);
+  // isBlockhashValid confirms the blockhash, not its lastValidBlockHeight: one provider's alone is bounded by the heights seen.
+  const atBase = fresh.filter((v) => v.latest.contextSlot === contextSlot).length;
+  if (atBase < 2 && lastValidBlockHeight > blockHeight + BLOCKHASH_VALIDITY_BLOCKS + maxSlotLag) {
+    headRefuse("HEAD_PROVIDER_DISAGREEMENT", `unconfirmed lastValidBlockHeight ${lastValidBlockHeight} beyond block height ${blockHeight} + 150`);
+  }
+  return {
+    slot: contextSlot,
+    contextSlot,
+    blockHeight,
+    blockhash,
+    lastValidBlockHeight,
+    ...(withFees ? quorumFees(fresh.map((v) => v.fees), maxSlotLag) : {}),
+  };
+}
+
+// -----------------------------------------------------------------------------
 // Read-Only Solana JSON-RPC Failover Client
 // -----------------------------------------------------------------------------
 
@@ -770,13 +960,15 @@ export function createSolanaReadOnlyRpcClient({
   const cooldownUntil = endpoints.map(() => 0);
   const redactedUrls = endpoints.map((u) => redactUrl(u));
 
-  async function call(method, params = []) {
+  const providerGroups = groupSolRpcProviders(endpoints);
+
+  async function callIndices(indices, method, params = [], rotateActive = false) {
     enforceDisarmedMode(env);
     assertReadOnlyRpcMethod(method);
     const errors = [];
 
-    for (let offset = 0; offset < endpoints.length; offset++) {
-      const idx = (activeIndex + offset) % endpoints.length;
+    for (let offset = 0; offset < indices.length; offset++) {
+      const idx = rotateActive ? indices[(activeIndex + offset) % indices.length] : indices[offset];
       const endpoint = endpoints[idx];
       const safeUrl = redactedUrls[idx];
       if (nowFn() < cooldownUntil[idx]) {
@@ -820,7 +1012,7 @@ export function createSolanaReadOnlyRpcClient({
           const msg = redactUrl(json.error.message ?? "RPC error");
           throw new Error(`RPC error ${code} from ${safeUrl}: ${msg}`);
         }
-        activeIndex = idx;
+        if (rotateActive) activeIndex = idx;
         return json.result;
       } catch (err) {
         errors.push(`${safeUrl}: ${errText(err, 140)}`);
@@ -829,13 +1021,22 @@ export function createSolanaReadOnlyRpcClient({
       }
     }
 
-    throw new Error(
-      `All ${endpoints.length} Solana read-only RPC endpoint(s) failed for ${method}: ${errors.join(" | ")}`,
+    throw Object.assign(
+      new Error(`All ${indices.length} Solana read-only RPC endpoint(s) failed for ${method}: ${errors.join(" | ")}`),
+      { isTransport: true },
     );
   }
 
+  const allIndices = endpoints.map((_, i) => i);
+  const call = (method, params = []) => callIndices(allIndices, method, params, true);
+  const providerCalls = providerGroups.map((g) => ({
+    provider: g.provider,
+    call: (method, params = []) => callIndices(g.indices, method, params, false),
+  }));
+
   return {
     redactedUrls,
+    providers: providerCalls,
     call,
     async getSlot(commitment = "confirmed") {
       const raw = await call("getSlot", [{ commitment }]);
@@ -847,18 +1048,7 @@ export function createSolanaReadOnlyRpcClient({
     },
     async getLatestBlockhash(commitment = "confirmed") {
       const res = await call("getLatestBlockhash", [{ commitment }]);
-      const val = res?.value ?? res;
-      if (!val || typeof val.blockhash !== "string") {
-        throw new Error("Malformed getLatestBlockhash response");
-      }
-      return {
-        blockhash: val.blockhash,
-        lastValidBlockHeight: toStrictBigInt(val.lastValidBlockHeight, "lastValidBlockHeight", {
-          min: 0n,
-        }),
-        contextSlot:
-          res?.context?.slot != null ? toStrictBigInt(res.context.slot, "contextSlot", { min: 0n }) : null,
-      };
+      return parseLatestBlockhashPayload(res);
     },
     async getAccountInfo(pubkey, opts = { encoding: "base64", commitment: "confirmed" }) {
       return call("getAccountInfo", [String(pubkey), opts]);
@@ -881,31 +1071,18 @@ export function createSolanaReadOnlyRpcClient({
     async simulateTransaction(encodedTx, opts = { encoding: "base64", commitment: "processed" }) {
       return call("simulateTransaction", [String(encodedTx), opts]);
     },
+    /** W69: blockhash + block height confirmed by >= 2 distinct providers (the speed-stack cache's refresh). */
+    async fetchQuorumBlockhash(commitment = "confirmed") {
+      return fetchQuorumSolHead(providerCalls, { commitment });
+    },
+    /** W69: priority-fee percentiles confirmed by >= 2 distinct providers. */
+    async fetchQuorumPrioritizationFees() {
+      return fetchQuorumSolFees(providerCalls);
+    },
+    /** W69: the scan head (slot, blockhash, block height, fees) confirmed by >= 2 distinct providers, or a named refusal. */
     async fetchChainHead(commitment = "confirmed") {
-      const [slot, blockHeight, latest, fees] = await Promise.all([
-        this.getSlot(commitment),
-        this.getBlockHeight(commitment),
-        this.getLatestBlockhash(commitment),
-        this.getRecentPrioritizationFees([]),
-      ]);
-      const sortedFees = fees
-        .map((f) => f.prioritizationFee)
-        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-      const p50MicroLamportsPerCu = sortedFees.length
-        ? sortedFees[Math.floor((sortedFees.length - 1) * 0.5)]
-        : 0n;
-      const p75MicroLamportsPerCu = sortedFees.length
-        ? sortedFees[Math.floor((sortedFees.length - 1) * 0.75)]
-        : 0n;
-      return {
-        slot,
-        blockHeight,
-        blockhash: latest.blockhash,
-        lastValidBlockHeight: latest.lastValidBlockHeight,
-        recentFeeSamples: sortedFees.length,
-        p50MicroLamportsPerCu,
-        p75MicroLamportsPerCu,
-      };
+      const { contextSlot: _contextSlot, ...head } = await fetchQuorumSolHead(providerCalls, { commitment, withSlot: true, withFees: true });
+      return head;
     },
     // Defense-in-depth fail-closed traps
     async sendTransaction() {
