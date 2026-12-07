@@ -1095,8 +1095,9 @@ describe("runner: disarmed by default, dry-run only, fail-closed, no leaks", () 
 describe("supply chain and lane hygiene", () => {
   const sources = ["rpc_and_safety.mjs", "firepit_basket_scanner.mjs", "morpho_preliq_watcher.mjs", "euler_evc_scanner.mjs", "hidden_edges_runner.mjs", "hidden_edges_live_plans.mjs"];
   it("uses only Node built-ins and relative imports: zero npm packages, signing only via the shared Lane B keepers_evm signer, no child processes", () => {
-    // Wave 58 PR-B8: the only parent-directory imports are the shared Lane B modules (signer + V3/EOA encoder; W61 B10 soak metrics; W69 status mode fields).
-    const allowed = new Set(["node:fs", "node:path", "node:crypto", "node:buffer", "node:url", "../keepers_evm/evm_live_signer.mjs", "../keepers_evm/executor_v3_encoder.mjs", "../keepers_evm/soak_metrics.mjs", "../keepers_evm/evm_status_mode.mjs"]);
+    // Wave 58 PR-B8: the only parent-directory imports are the shared Lane B modules (signer + V3/EOA encoder; W61 B10 soak metrics;
+    // W68 push-trigger gate, which loads no socket module; W69 status mode fields).
+    const allowed = new Set(["node:fs", "node:path", "node:crypto", "node:buffer", "node:url", "../keepers_evm/evm_live_signer.mjs", "../keepers_evm/executor_v3_encoder.mjs", "../keepers_evm/soak_metrics.mjs", "../keepers_evm/push_trigger.mjs", "../keepers_evm/evm_status_mode.mjs"]);
     for (const f of sources) {
       const text = fs.readFileSync(path.join(BOT_DIR, f), "utf8");
       const specs = [...text.matchAll(/(?:^|\n)\s*(?:import|export)\b[^;'"]*?from\s+["']([^"']+)["']/g)].map((m) => m[1]);
@@ -1331,7 +1332,7 @@ describe("PR #8: WS newHeads trigger, PGA fee advisory consumer & cached chain/g
     assert.equal(status.pgaAdvisory["1"].applied, true);
   });
 
-  it("wakes continuous runner immediately on WS newHeads, seeds cached head, and enforces URL/disarmed safety", async () => {
+  it("wakes continuous runner immediately on WS newHeads (wake-up only: the cycle head is re-read from the HTTP RPC) and enforces URL/disarmed safety", async () => {
     assert.throws(() => R.validateWsUrl("ws://public.example.invalid/ws"), /wss:\/\//);
     assert.throws(() => R.validateWsUrl("wss://user:pass@rpc.example.invalid/ws"), /credentials/);
     assert.equal(R.validateWsUrl("ws://127.0.0.1:8546").loopback, true);
@@ -1354,7 +1355,7 @@ describe("PR #8: WS newHeads trigger, PGA fee advisory consumer & cached chain/g
         if (!this.listeners.has(type)) this.listeners.set(type, []);
         this.listeners.get(type).push(fn);
       }
-      send(payload) { this.sent.push(payload); }
+      send(payload) { this.sent.push(payload); const m = JSON.parse(payload); if (m.method === "eth_chainId") queueMicrotask(() => this.emit("message", { data: JSON.stringify({ jsonrpc: "2.0", id: m.id, result: "0x1" }) })); }
       close() { this.closed = true; }
       emit(type, ev) {
         for (const fn of this.listeners.get(type) ?? []) fn(ev);
@@ -1393,7 +1394,8 @@ describe("PR #8: WS newHeads trigger, PGA fee advisory consumer & cached chain/g
 
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(sockets.length, 1);
-    assert.deepEqual(JSON.parse(sockets[0].sent[0]).params, ["newHeads"]);
+    assert.equal(JSON.parse(sockets[0].sent[0]).method, "eth_chainId", "W68 round 3: the socket proves its chain first");
+    assert.deepEqual(JSON.parse(sockets[0].sent[1]).params, ["newHeads"]);
 
     sockets[0].emit("message", {
       data: JSON.stringify({
@@ -1413,8 +1415,70 @@ describe("PR #8: WS newHeads trigger, PGA fee advisory consumer & cached chain/g
     assert.equal(sockets[0].closed, true);
     const status = JSON.parse(fs.readFileSync(path.join(dir, "keeper_status.json"), "utf8"));
     assert.equal(status.triggerSource, "ws_newHeads");
-    assert.equal(status.scanners.firepit.summary.block, "24000005");
-    assert.equal(chain.methods.filter((m) => m === "eth_getBlockByNumber").length, 1, "Cycle 2 must use seeded WS head without HTTP eth_getBlockByNumber");
+    // W68 round 2: the WS head (24000005) only woke the runner; the cycle's head is the HTTP RPC's (24000000).
+    assert.equal(status.scanners.firepit.summary.block, "24000000");
+    assert.equal(chain.methods.filter((m) => m === "eth_getBlockByNumber").length, 2, "every cycle reads its head from the HTTP RPC (one RTT), never from the WS head");
+  });
+
+  it("W68 round 2: a fresh WS head never masks a 1-hour-stale HTTP RPC head (STALE_HEAD still fires on the WS-woken cycle)", async () => {
+    const sockets = [];
+    class MockWs {
+      constructor(url) {
+        this.url = url;
+        this.sent = [];
+        this.closed = false;
+        this.listeners = new Map();
+        sockets.push(this);
+        queueMicrotask(() => this.emit("open", {}));
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      send(payload) { this.sent.push(payload); const m = JSON.parse(payload); if (m.method === "eth_chainId") queueMicrotask(() => this.emit("message", { data: JSON.stringify({ jsonrpc: "2.0", id: m.id, result: "0x1" }) })); }
+      close() { this.closed = true; }
+      emit(type, ev) {
+        for (const fn of this.listeners.get(type) ?? []) fn(ev);
+      }
+    }
+    const dir = path.join(tmp(), "state");
+    const files = tmp();
+    const jar = addr(0x1a1);
+    const weth = addr(0xe1);
+    fs.writeFileSync(path.join(files, "tl.json"), JSON.stringify([{ address: weth, symbol: "WETH", decimals: 18 }]));
+    fs.writeFileSync(path.join(files, "q.json"), JSON.stringify({ generatedAtMs: NOW - 1000, uniPriceUsd: "7.5", uniBuySlippageBps: "25", baseReleaseGasUsd: "40", tokens: { [weth]: { priceUsd: "5000", unwindSlippageBps: "10", swapFeeBps: "5", marginalGasUsd: "3" } } }));
+    const chain = mockChain({ headTs: NOW_S - 3_600n }); // the HTTP RPC is stuck one hour behind
+    chain.on(weth, F.ABI.balanceOf, () => [20n * WAD]).on(weth, F.ABI.decimals, () => [18n]);
+    const runPromise = R.main(["--poll-ms", "60000", "--state-dir", dir], {
+      env: {
+        HIDDEN_EDGES_LIVE_ARMED: "0",
+        HIDDEN_EDGES_WS_URLS: "wss://eth-ws.example.invalid/v2/secret",
+        FIREPIT_RPC_URLS: "https://rpc.example.invalid/key",
+        FIREPIT_TOKEN_JAR: jar,
+        FIREPIT_TOKEN_LIST_FILE: path.join(files, "tl.json"),
+        FIREPIT_QUOTES_FILE: path.join(files, "q.json"),
+        MORPHO_ENABLED: "0",
+        EULER_ENABLED: "0",
+      },
+      now: () => NOW,
+      stdout: capture().stdout,
+      loadDotenv: false,
+      rpcFactory: () => chain,
+      WebSocketImpl: MockWs,
+      maxCycles: 2,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    sockets[0].emit("message", {
+      data: JSON.stringify({
+        jsonrpc: "2.0",
+        method: "eth_subscription",
+        params: { subscription: "0x1", result: { number: S.toQuantity(24_000_005n), timestamp: S.toQuantity(NOW_S), baseFeePerGas: "0x2540be400" } },
+      }),
+    });
+    assert.equal(await runPromise, 0);
+    const status = JSON.parse(fs.readFileSync(path.join(dir, "keeper_status.json"), "utf8"));
+    assert.equal(status.triggerSource, "ws_newHeads");
+    assert.equal(status.scanners.firepit.error, "STALE_HEAD", "the WS head must not stand in for the stale RPC head");
   });
 });
 

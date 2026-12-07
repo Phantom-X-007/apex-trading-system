@@ -136,6 +136,7 @@ import {
   validateBuilderEndpoint,
 } from "./backrun_multihop_auction_engine.mjs";
 import { FLASH_KIND, bindV3Call, buildStepsFromTemplate, isWrappedNativeToken, ownDispatch } from "./executor_v3_encoder.mjs";
+import { createEvmPushSet, drainInFlight, evmHeadToGateHead, SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE, SHUTDOWN_DRAIN_TIMEOUT_MS, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "./push_trigger.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -340,14 +341,19 @@ export function validateWsUrl(url) {
  * (injectable via `WebSocketImpl` for deterministic tests). Falls back gracefully to HTTP polling
  * when WS URLs are empty or connections drop. Strictly disarmed (`KEEPER_LIVE_ARMED=0`).
  */
+const NEW_HEADS_SUBSCRIBE = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] });
+
 export function createWsNewHeadsTrigger({
   urls = [],
   label = "evm",
   onHead = () => {},
   onError = () => {},
+  onClose = () => {}, // W68: { endpoint, openSockets } on every socket close (0 open => the stream is down)
+  expectedChainId = null, // W68 round 3: each socket must prove this chain (eth_chainId) before it subscribes
   WebSocketImpl = globalThis.WebSocket,
   reconnectDelayMs = 2_000,
   maxReconnectDelayMs = 30_000,
+  chainIdTimeoutMs = WS_CHAIN_ID_TIMEOUT_MS,
   env = process.env,
 } = {}) {
   assertKeeperDisarmed(env);
@@ -356,12 +362,18 @@ export function createWsNewHeadsTrigger({
     return Object.freeze({
       active: false,
       close: () => {},
-      stats: () => ({ active: false, label, endpoints: [], highestBlock: null, headsReceived: 0, triggersEmitted: 0, errors: 0 }),
+      stats: () => ({ active: false, label, endpoints: [], lastAcceptedBlock: null, refusedEndpoints: 0, headsReceived: 0, triggersEmitted: 0, errors: 0 }),
     });
   }
 
   let closed = false;
-  let highestBlock = null;
+  // W68 round 4: a pushed head is a wake-up only (every cycle reads its own head over HTTP). The trigger filters nothing
+  // but an exact repeat (same number + hash) of the last head it passed on (multi-endpoint fan-in); it never refuses a
+  // different head. `lastAcceptedBlock` is observation only.
+  const wantChainId = parseExpectedChainId(expectedChainId);
+  const refusedEndpoints = new Set(); // wrong-chain sockets: closed and never reconnected
+  let lastAcceptedBlock = null;
+  let lastAcceptedHash = null;
   let headsReceived = 0;
   let triggersEmitted = 0;
   let errorCount = 0;
@@ -396,15 +408,33 @@ export function createWsNewHeadsTrigger({
       return;
     }
     sockets.set(idx, ws);
+    let chainOk = wantChainId === null; // per connection: a reconnect proves its chain again
+    // W68 round 4: an unproven socket must answer eth_chainId within chainIdTimeoutMs (from construction, so a socket that
+    // never opens is covered too); silence closes it and the normal backoff reconnects it.
+    let chainTimer = null;
+    const clearChainTimer = () => {
+      if (chainTimer) clearTimeout(chainTimer);
+      chainTimer = null;
+    };
+    if (!chainOk) {
+      chainTimer = setTimeout(() => {
+        chainTimer = null;
+        if (closed || chainOk) return;
+        errorCount++;
+        onError({ label, endpoint: ep.redacted, error: "CHAIN_ID_TIMEOUT: no eth_chainId reply, reconnecting" });
+        try { ws.close(); } catch { /* ignore */ }
+      }, chainIdTimeoutMs);
+      if (typeof chainTimer.unref === "function") chainTimer.unref();
+    }
 
     const handleOpen = () => {
       if (closed) {
         try { ws.close(); } catch { /* ignore */ }
         return;
       }
-      retries.set(idx, 0);
+      if (chainOk) retries.set(idx, 0);
       try {
-        ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] }));
+        ws.send(chainOk ? NEW_HEADS_SUBSCRIBE : WS_CHAIN_ID_REQUEST);
       } catch (err) {
         errorCount++;
         onError({ label, endpoint: ep.redacted, error: errText(err, 160) });
@@ -420,18 +450,40 @@ export function createWsNewHeadsTrigger({
       } catch {
         return;
       }
+      if (!chainOk) {
+        const verdict = wsChainIdVerdict(msg, wantChainId);
+        if (verdict === null) return; // nothing is read from a socket before its chain is proven
+        clearChainTimer();
+        if (verdict !== "OK") {
+          errorCount++;
+          if (verdict === "WRONG_CHAIN") refusedEndpoints.add(idx);
+          onError({ label, endpoint: ep.redacted, error: verdict === "WRONG_CHAIN" ? `WRONG_CHAIN: socket refused (expected chain ${wantChainId})` : "CHAIN_ID_UNVERIFIED: reconnecting" });
+          try { ws.close(); } catch { /* ignore */ }
+          return;
+        }
+        chainOk = true;
+        retries.set(idx, 0);
+        try {
+          ws.send(NEW_HEADS_SUBSCRIBE);
+        } catch (err) {
+          errorCount++;
+          onError({ label, endpoint: ep.redacted, error: errText(err, 160) });
+        }
+        return;
+      }
       if (!msg || msg.method !== "eth_subscription") return;
       const res = msg.params?.result;
       if (!res || typeof res.number !== "string" || !HEX_QTY_RE.test(res.number)) return;
       const blockNumber = BigInt(res.number);
       const timestampS = typeof res.timestamp === "string" && HEX_QTY_RE.test(res.timestamp) ? BigInt(res.timestamp) : null;
       const baseFeePerGas = typeof res.baseFeePerGas === "string" && HEX_QTY_RE.test(res.baseFeePerGas) ? BigInt(res.baseFeePerGas) : null;
+      const hash = typeof res.hash === "string" && /^0x[0-9a-fA-F]{64}$/.test(res.hash) ? res.hash.toLowerCase() : null;
       headsReceived++;
-      if (highestBlock === null || blockNumber > highestBlock) {
-        highestBlock = blockNumber;
-        triggersEmitted++;
-        onHead({ label, endpoint: ep.redacted, blockNumber, timestampS, baseFeePerGas });
-      }
+      if (lastAcceptedBlock !== null && blockNumber === lastAcceptedBlock && hash === lastAcceptedHash) return; // fan-in repeat
+      triggersEmitted++;
+      lastAcceptedBlock = blockNumber; // fan-in filter + observation (never a refusal of a different head)
+      lastAcceptedHash = hash;
+      onHead({ label, endpoint: ep.redacted, blockNumber, timestampS, baseFeePerGas, hash });
     };
 
     const handleError = (ev) => {
@@ -440,8 +492,12 @@ export function createWsNewHeadsTrigger({
     };
 
     const handleClose = () => {
+      clearChainTimer();
       if (sockets.get(idx) === ws) sockets.delete(idx);
-      if (!closed) schedule(idx, ep);
+      if (!closed) {
+        try { onClose({ endpoint: ep.redacted, openSockets: sockets.size }); } catch { /* observer never breaks reconnects */ }
+      }
+      if (!closed && !refusedEndpoints.has(idx)) schedule(idx, ep);
     };
 
     if (typeof ws.addEventListener === "function") {
@@ -477,7 +533,8 @@ export function createWsNewHeadsTrigger({
       active: !closed,
       label,
       endpoints: normalized.map((e) => e.redacted),
-      highestBlock: highestBlock === null ? null : highestBlock.toString(),
+      lastAcceptedBlock: lastAcceptedBlock === null ? null : lastAcceptedBlock.toString(),
+      refusedEndpoints: refusedEndpoints.size,
       headsReceived,
       triggersEmitted,
       errors: errorCount,
@@ -528,8 +585,14 @@ export function createCoalescedLoop(task, { onError = () => {} } = {}) {
     return active;
   }
 
+  /** Resolves once no cycle is running (immediately when idle). Never rejects (task errors go to onError). */
+  async function idle() {
+    while (active) await active;
+  }
+
   return {
     trigger,
+    idle,
     isRunning: () => Boolean(active),
     stats: () => ({ ...stats }),
   };
@@ -698,7 +761,9 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
   const statusPath = path.join(stateDir, "keeper_status.json");
   const eventsPath = path.join(stateDir, "events.jsonl");
 
-  const pollMsRaw = overrides.pollMs ?? (env.KEEPER_POLL_MS ? Number(env.KEEPER_POLL_MS) : 3000);
+  // W68: 1,000 ms is the FALLBACK poll (no WS configured, or the newHeads stream went stale); a healthy push stream
+  // suppresses it. Base blocks are 2 s, so a 3 s poll missed heads outright (cost: ~3x the polled RPC reads).
+  const pollMsRaw = overrides.pollMs ?? (env.KEEPER_POLL_MS ? Number(env.KEEPER_POLL_MS) : 1000);
   if (!Number.isFinite(pollMsRaw) || pollMsRaw < 250 || pollMsRaw > 3_600_000) {
     throw new RangeError(`invalid pollMs: ${pollMsRaw} (must be in [250, 3600000])`);
   }
@@ -4111,25 +4176,53 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     }
   }
 
+  // W68 push-by-default: a configured newHeads stream wakes cycles (each cycle reads its own head over HTTP); the poll
+  // timer runs on its own interval and starts a cycle while some scanned chain has no healthy stream. See push_trigger.mjs.
+  const push = createEvmPushSet({
+    chains: [
+      { label: "ethereum", wsUrls: config.ethWsUrls, rpcUrls: config.ethRpcUrls },
+      { label: "base", wsUrls: config.baseWsUrls, rpcUrls: config.baseRpcUrls },
+    ],
+    pollMs: config.pollMs,
+    now: deps.now ?? Date.now,
+    ...(deps.pushMinWakeSpacingMs !== undefined ? { minWakeSpacingMs: deps.pushMinWakeSpacingMs } : {}),
+  });
+  KEEPER_SOAK_METRICS.attachPushTrigger(() => push.set.health());
+  let pollDue = true; // the first cycle always runs
+
+  // W68 round 5 (Gemini P1, starvation): the poll timer, the SIGINT / SIGTERM handlers and the maxCycles check are all in
+  // place BEFORE any stream opens, and nothing on the startup or control path awaits the coalesced loop (its trigger()
+  // drains until idle, which a steady stream of wakes can postpone forever). `stopped` makes every run queued after
+  // shutdown a no-op, so a stream can never extend the process past SIGTERM / maxCycles.
   let cycles = 0;
+  let stopped = false;
   let onCycleDone = null;
   const loop = createCoalescedLoop(
     async () => {
+      if (stopped) return;
+      const woken = await push.set.takeWakes();
+      if (stopped) return; // shut down during the wake spacing
+      const polled = pollDue;
+      pollDue = false;
+      if (!polled && Object.keys(woken).length === 0) return; // a queued run whose wake an earlier cycle consumed
       cycles += 1;
-      const out = await runKeeperCycle({
-        config,
-        breaker,
-        ethRpc: deps.ethRpc ?? null,
-        baseRpc: deps.baseRpc ?? null,
-        now: deps.now ?? (() => Date.now()),
-        live,
-        cascade: deps.cascade ?? null,
-        backrunMultihop: deps.backrunMultihop ?? null,
-      });
-      stdout.write(
-        `${redactUrl(JSON.stringify({ ts: out.updatedUtc, mode: out.mode, halted: out.breaker.halted, totalReady: out.totalReady, durationMs: out.durationMs }))}\n`,
-      );
-      if (typeof onCycleDone === "function") onCycleDone();
+      try {
+        const out = await runKeeperCycle({
+          config,
+          breaker,
+          ethRpc: deps.ethRpc ?? null,
+          baseRpc: deps.baseRpc ?? null,
+          now: deps.now ?? (() => Date.now()),
+          live,
+          cascade: deps.cascade ?? null,
+          backrunMultihop: deps.backrunMultihop ?? null,
+        });
+        stdout.write(
+          `${redactUrl(JSON.stringify({ ts: out.updatedUtc, mode: out.mode, halted: out.breaker.halted, totalReady: out.totalReady, durationMs: out.durationMs }))}\n`,
+        );
+      } finally {
+        if (typeof onCycleDone === "function") onCycleDone(); // a failed cycle still counts toward maxCycles
+      }
     },
     {
       onError: (err) => {
@@ -4139,15 +4232,24 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   );
 
   const wsTriggers = [];
-  const startWs = (urls, label) => {
+  const startWs = (urls, label, expectedChainId) => {
     if (!urls.length) return;
     const trig = createWsNewHeadsTrigger({
       urls,
       label,
+      expectedChainId,
       WebSocketImpl: deps.WebSocketImpl ?? globalThis.WebSocket,
       env: scanEnv,
-      onHead: () => {
+      onHead: (h) => {
+        if (stopped) return false;
+        const gate = push.gates[label];
+        if (gate && !gate.offer(evmHeadToGateHead(h))) return false; // exact repeat (fan-in): no extra wake
+        push.set.notePush();
         void loop.trigger();
+        return true;
+      },
+      onClose: ({ openSockets }) => {
+        if (openSockets === 0) push.gates[label]?.markDown();
       },
       onError: (e) => {
         stderr.write(`${redactUrl(`[keeper_runner] ws(${e.label}) ${e.endpoint}: ${e.error}`)}\n`);
@@ -4155,45 +4257,65 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     });
     wsTriggers.push(trig);
   };
-  startWs(config.ethWsUrls, "ethereum");
-  startWs(config.baseWsUrls, "base");
 
-  await loop.trigger();
-  if (deps.maxCycles !== undefined && cycles >= deps.maxCycles) {
-    for (const t of wsTriggers) t.close();
-    live?.close();
-    return 0;
-  }
-
-  return await new Promise((resolve) => {
-    let settled = false;
-    const finish = (code) => {
-      if (settled) return;
-      settled = true;
-      clearInterval(timer);
-      onCycleDone = null;
-      for (const t of wsTriggers) t.close();
-      live?.close();
-      process.removeListener("SIGINT", shutdown);
-      process.removeListener("SIGTERM", shutdown);
-      resolve(code);
-    };
-    const checkMax = () => {
-      if (deps.maxCycles !== undefined && cycles >= deps.maxCycles) finish(0);
-    };
-    onCycleDone = checkMax;
-    const timer = setInterval(() => {
-      void loop.trigger();
-    }, config.pollMs);
-
-    const shutdown = () => {
-      stdout.write("[keeper_runner] shutting down cleanly\n");
-      finish(0);
-    };
-    process.on("SIGINT", shutdown);
-    process.on("SIGTERM", shutdown);
-    checkMax();
+  let resolveDone;
+  const done = new Promise((resolve) => {
+    resolveDone = resolve;
   });
+  let timer = null;
+  // W68 round 6 (Gemini P1, finding 2): drain BEFORE release. Synchronously: stop (queued runs become no-ops), clear the
+  // poll timer, close the newHeads sockets, drop the signal handlers. Then await the ONE in-flight cycle and only then
+  // close the live session (which releases the signer lock): a replacement process can never take the lock while this
+  // one is still between sign and broadcast, and an in-flight reduce-only / FLATTEN finishes with the lock held. The
+  // drain is bounded (SHUTDOWN_DRAIN_TIMEOUT_MS): on timeout the lock is NOT released here; main() resolves
+  // SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE and the direct run exits the process (the session's exit hook then removes the lock
+  // when no JS can sign any more; otherwise a dead holder's lock is reaped by the stale-lock takeover).
+  let finishing = null;
+  const finish = (code) => {
+    if (finishing) return finishing;
+    stopped = true;
+    clearInterval(timer);
+    onCycleDone = null;
+    for (const t of wsTriggers) t.close();
+    process.removeListener("SIGINT", shutdown);
+    process.removeListener("SIGTERM", shutdown);
+    finishing = (async () => {
+      const { drained } = await drainInFlight(() => loop.idle(), { timeoutMs: deps.shutdownDrainTimeoutMs ?? SHUTDOWN_DRAIN_TIMEOUT_MS });
+      if (!drained) {
+        stderr.write("[keeper_runner] SHUTDOWN_DRAIN_TIMEOUT: the in-flight cycle did not finish; exiting with the signer lock held\n");
+        resolveDone(SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE);
+        return;
+      }
+      live?.close();
+      resolveDone(code);
+    })();
+    return finishing;
+  };
+  const shutdown = () => {
+    stdout.write("[keeper_runner] shutting down cleanly\n");
+    finish(0);
+  };
+  onCycleDone = () => {
+    if (deps.maxCycles !== undefined && cycles >= deps.maxCycles) finish(0);
+  };
+  timer = setInterval(() => {
+    if (stopped || !push.set.onPollTick()) return;
+    pollDue = true;
+    void loop.trigger();
+  }, config.pollMs);
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+
+  // Streams open only now, with every control already armed; the first cycle is started, never awaited.
+  try {
+    startWs(config.ethWsUrls, "ethereum", 1);
+    startWs(config.baseWsUrls, "base", 8453);
+  } catch (err) {
+    finish(1);
+    throw err;
+  }
+  void loop.trigger();
+  return await done;
 }
 
 const isDirectRun =
@@ -4203,6 +4325,8 @@ const isDirectRun =
 if (isDirectRun) {
   main().then(
     (code) => {
+      // a timed-out shutdown drain leaves a hung cycle holding the event loop: exit now (the lock is never released early)
+      if (code === SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE) process.exit(code);
       process.exitCode = code;
     },
     (err) => {

@@ -842,7 +842,7 @@ test("SPEED-2: the armed loop runs the speed stack built from the keyless scanne
     assert.equal(live.started, 1);
     assert.deepEqual(live.calls, [[]], "empty cycle still reconciles + refreshes gas");
   } finally {
-    res.stop();
+    await res.stop(); // W68 round 6: stop() drains the in-flight cycle, then releases (a promise)
   }
   assert.equal(stopped, 1);
   assert.equal(live.released, 1);
@@ -1075,7 +1075,7 @@ test("review P1: disarmed main() hands only the keyless env to the producer and 
     assert.equal(status.speedStack.chainHeadSource, "background_cache");
     assert.ok(!JSON.stringify(status).includes("auth-uuid") && !JSON.stringify(status).includes("[1,2,3,4]"));
   } finally {
-    res.stop();
+    await res.stop(); // W68 round 6: stop() drains the in-flight cycle, then releases (a promise)
   }
   assert.equal(stopped, 1);
   process.exitCode = 0;

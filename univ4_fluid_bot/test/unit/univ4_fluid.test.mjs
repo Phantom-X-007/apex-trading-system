@@ -1468,7 +1468,7 @@ describe("PR #8: UniV4 Multicall3 hydration, Hooks.sol flags, Rust N-API quote h
         if (!this.listeners.has(type)) this.listeners.set(type, []);
         this.listeners.get(type).push(fn);
       }
-      send(payload) { this.sent.push(payload); }
+      send(payload) { this.sent.push(payload); const m = JSON.parse(payload); if (m.method === "eth_chainId") queueMicrotask(() => this.emit("message", { data: JSON.stringify({ jsonrpc: "2.0", id: m.id, result: "0x1" }) })); }
       close() { this.closed = true; }
       emit(type, ev) {
         for (const fn of this.listeners.get(type) ?? []) fn(ev);
@@ -1491,7 +1491,22 @@ describe("PR #8: UniV4 Multicall3 hydration, Hooks.sol flags, Rust N-API quote h
         assert.equal(handle.wsTrigger.active, true);
         await new Promise((r) => setTimeout(r, 25));
         assert.equal(sockets.length, 1);
-        assert.deepEqual(JSON.parse(sockets[0].sent[0]).params, ["newHeads"]);
+        assert.equal(JSON.parse(sockets[0].sent[0]).method, "eth_chainId", "W68 round 3: the socket proves its chain first");
+        assert.deepEqual(JSON.parse(sockets[0].sent[1]).params, ["newHeads"]);
+
+        // W68 round 4: a head older than the 15 s head bound still only WAKES a scan (the scan reads its own head over
+        // HTTP and never pins to the WS head); it just never proves the stream healthy.
+        const runsStale = handle.loop.stats().runs;
+        sockets[0].emit("message", {
+          data: JSON.stringify({
+            jsonrpc: "2.0",
+            method: "eth_subscription",
+            params: { subscription: "0x1", result: { number: "0x17d7844", timestamp: "0x69279680", baseFeePerGas: "0x2faf080" } },
+          }),
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        assert.ok(handle.loop.stats().runs > runsStale, "a stale WS head is still a wake-up");
+        await new Promise((r) => setTimeout(r, 120)); // past the 100 ms min wake spacing
 
         const runsBefore = handle.loop.stats().runs;
         sockets[0].emit("message", {
@@ -1500,7 +1515,7 @@ describe("PR #8: UniV4 Multicall3 hydration, Hooks.sol flags, Rust N-API quote h
             method: "eth_subscription",
             params: {
               subscription: "0x1",
-              result: { number: "0x17d7845", timestamp: "0x69279680", baseFeePerGas: "0x2faf080" },
+              result: { number: "0x17d7845", timestamp: "0x6b08c7ff", baseFeePerGas: "0x2faf080" },
             },
           }),
         });
@@ -1508,7 +1523,9 @@ describe("PR #8: UniV4 Multicall3 hydration, Hooks.sol flags, Rust N-API quote h
         assert.ok(handle.loop.stats().runs > runsBefore, "WS newHeads must trigger scan loop immediately");
         const status = JSON.parse(fs.readFileSync(path.join(tmp, "keeper_status.json"), "utf8"));
         assert.equal(status.triggerSource, "ws_newHeads");
-        assert.equal(status.rpcHead.number, "25000005");
+        // W68 round 2: the WS head only woke the scan; it is never adopted (or reported) as the cycle head. No HTTP RPC is
+        // configured here, so the cycle has no head at all.
+        assert.equal(status.rpcHead, null);
       } finally {
         handle.stop();
       }

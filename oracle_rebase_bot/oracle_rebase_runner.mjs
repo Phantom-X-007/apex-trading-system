@@ -54,6 +54,7 @@ import {
   LiveSignerError, isValidAddress, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
+import { createPollDeadline, createPushHeadGate, createPushTriggerSet } from "../keepers_evm/push_trigger.mjs";
 import { evmStatusModeFields } from "../keepers_evm/evm_status_mode.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
@@ -113,7 +114,8 @@ STRICTLY DISARMED by default: ORACLE_REBASE_LIVE_ARMED=0 runs read-only and cann
 arms only with a complete live preflight (key, https RPC, private relay, caps, V3 executor), never with --offline-sample.`;
 
 export function parseArgs(argv) {
-  const out = { once: false, pollMs: 3000, offlineSample: false, stateDir: null, help: false };
+  // W68: 1,000 ms is the FALLBACK poll (no reference stream, or it went stale); a live stream suppresses it.
+  const out = { once: false, pollMs: 1000, offlineSample: false, stateDir: null, help: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--once") out.once = true;
@@ -1593,8 +1595,28 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       let failed = false;
       let pendingWsUpdate = false;
 
+      // W68 push-by-default: the reference stream (Pyth Hermes by default) triggers cycles; the poll timer runs a cycle
+      // only while the stream is missing or silent for 5 s. Frames carry no sequence (no gap rule) and publish-time
+      // freshness is already enforced when a frame is parsed, so this gate tracks liveness and latest-wins only.
+      const streamGate = !args.offlineSample && !args.once && !refStream && cfg.oracleLag.wsUrl
+        ? createPushHeadGate({ label: `ref_stream:${cfg.oracleLag.wsProtocol}`, unit: "update", expectedIntervalMs: 1_000, staleAfterMs: 5_000, requireSeq: false, now })
+        : null;
+      const push = createPushTriggerSet({
+        gates: [streamGate],
+        coversAllChains: true,
+        pollMs: args.pollMs,
+        now,
+        ...(deps.pushMinWakeSpacingMs !== undefined ? { minWakeSpacingMs: deps.pushMinWakeSpacingMs } : {}),
+      });
+      ORACLE_REBASE_SOAK_METRICS.attachPushTrigger(() => push.health());
+      let pollDue = true; // the first cycle always runs
+
       const runner = createCoalescedRunner(
         async () => {
+          await push.takeWakes(); // min wake spacing; the frame itself carries nothing the cycle uses
+          const polled = pollDue;
+          pollDue = false;
+          if (!polled && !pendingWsUpdate) return; // wake with nothing new: no cycle
           cycle++;
           const triggeredByWs = pendingWsUpdate;
           pendingWsUpdate = false;
@@ -1638,14 +1660,14 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         if (deps.sleep) return deps.sleep(ms);
         return new Promise((resolve) => {
           let done = false;
-          const finish = () => {
+          const finish = (why = "wake") => {
             if (done) return;
             done = true;
             clearTimeout(timer);
             if (wakeWait === finish) wakeWait = null;
-            resolve();
+            resolve(why);
           };
-          const timer = setTimeout(finish, ms);
+          const timer = setTimeout(() => finish("timeout"), ms);
           wakeWait = finish;
         });
       };
@@ -1663,9 +1685,12 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
           maxPublishAgeMs: cfg.oracleLag.maxRefAgeMs ?? 15_000n,
           env: scanEnv,
           onPriceUpdate: () => {
+            if (streamGate && !streamGate.offer({})) return;
+            if (streamGate) push.notePush();
             pendingWsUpdate = true;
             if (!stop) triggerWake();
           },
+          onClose: () => streamGate?.markDown(),
           onError: ({ endpoint, error }) => say(`ws ref stream warning (${endpoint}): ${error}`),
         });
         ownedStream = true;
@@ -1703,13 +1728,16 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       process.once("SIGINT", onStop);
       process.once("SIGTERM", onStop);
 
+      // W68 round 4: the fallback poll has its own deadline; a wake neither resets nor postpones it.
+      const pollClock = createPollDeadline({ pollMs: args.pollMs, ...(deps.monoNow ? { monoNow: deps.monoNow } : {}) });
       try {
         while (!stop) {
           await runner.trigger();
           if (deps.maxCycles && cycle >= deps.maxCycles) break;
           if (stop) break;
-          if (pendingWsUpdate) continue;
-          await waitPollOrWake(args.pollMs);
+          let elapsed = false;
+          if (!pendingWsUpdate) elapsed = (await waitPollOrWake(pollClock.remainingMs())) !== "wake";
+          if (pollClock.consumeIfDue(elapsed) && push.onPollTick()) pollDue = true;
         }
       } finally {
         process.removeListener("SIGINT", onStop);

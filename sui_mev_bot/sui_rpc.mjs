@@ -1418,6 +1418,9 @@ export function makeFailoverSuiRpc(urls, opts = {}) {
 // Zero-Dependency Sui GraphQL + gRPC-Ready Streaming Transport Adapter
 // -----------------------------------------------------------------------------
 
+/** Checkpoint timestamps have ms resolution but PC clocks drift: a pushed header up to this far ahead is accepted. */
+export const PUSHED_MAX_AHEAD_MS = 3_000;
+
 function normalizePushedHeader(header, nowMs, defaultSource = 'grpc_stream') {
   if (!header || typeof header !== 'object') throw error('Invalid pushed checkpoint header');
   const seq = parseExactUint(header.sequenceNumber ?? header.seq, 'checkpoint sequence', 0n);
@@ -1456,6 +1459,8 @@ export function createSuiStreamingTransport({
   timeoutMs = 4000,
   allowLoopbackHttp = true,
   fastPollMs = DEFAULT_FAST_POLL_MS,
+  // W68 round 3: a pushed checkpoint older than this (or > PUSHED_MAX_AHEAD_MS in the future) is refused at ingestion.
+  pushMaxAgeMs = 5_000,
   gasPriceTtlMs = DEFAULT_GAS_PRICE_TTL_MS,
   gasPriceRefreshLeadMs = DEFAULT_GAS_PRICE_REFRESH_LEAD_MS,
   simulationGasBudgetMist = DEFAULT_SIMULATION_GAS_BUDGET_MIST,
@@ -1493,6 +1498,10 @@ export function createSuiStreamingTransport({
   // GraphQL endpoint -> when its exact dry run last failed (or was last re-probed). Asked after the healthy ones.
   const dryRunDemoted = new Map();
   let latestPushed = null;
+  let latestReadEpoch = null; // epoch of the last checkpoint READ from a verified endpoint (never from a pushed header)
+  const pushRejected = { future: 0, stale: 0, invalid: 0 };
+  const pushMaxAge = Math.floor(Number(pushMaxAgeMs));
+  if (!Number.isSafeInteger(pushMaxAge) || pushMaxAge <= 0) throw error('pushMaxAgeMs must be a positive integer');
   let streamAbort = null;
   let streamTask = null;
   let streamActive = false;
@@ -1540,24 +1549,33 @@ export function createSuiStreamingTransport({
     fetcher: () => callWithFailover('sui_getReferenceGasPrice', (ep) => ep.sui_getReferenceGasPrice()),
   });
 
+  /**
+   * W68: a pushed checkpoint is a WAKE-UP only. It is validated (shape, not in the future, not older than pushMaxAgeMs)
+   * BEFORE it touches any state; a refused header returns null and changes nothing but a counter. Round 4: there is no
+   * sequence watermark (a bogus high header can never hold back a later one). An accepted header only becomes
+   * `latestPushed` (telemetry / explicit offline benches) and wakes the listeners: it never seeds the gas price cache
+   * and never becomes a tick's checkpoint.
+   */
   function pushCheckpoint(rawHeader) {
-    const header = normalizePushedHeader(
-      rawHeader,
-      now(),
-      grpcStream ? 'grpc_stream' : 'graphql_stream',
-    );
-    if (latestPushed !== null && header.seq < latestPushed.seq) {
-      throw error('Regressed Sui streamed checkpoint sequence');
+    const nowMs = now();
+    let header;
+    try {
+      header = normalizePushedHeader(rawHeader, nowMs, grpcStream ? 'grpc_stream' : 'graphql_stream');
+    } catch {
+      pushRejected.invalid += 1;
+      return null;
+    }
+    const age = parseSuiTimestampMs(nowMs) - header.timestampNum;
+    if (age < -PUSHED_MAX_AHEAD_MS) {
+      pushRejected.future += 1;
+      return null;
+    }
+    if (age > pushMaxAge) {
+      pushRejected.stale += 1;
+      return null;
     }
     latestPushed = header;
     streamCheckpointsReceived += 1;
-    if (header.referenceGasPrice) {
-      gasPriceCache.seed({
-        gasPrice: header.referenceGasPrice,
-        epoch: header.epoch,
-        nowMs: now(),
-      });
-    }
     for (const listener of listeners) {
       try {
         listener(header);
@@ -1585,6 +1603,7 @@ export function createSuiStreamingTransport({
     return callWithFailover('getLatestCheckpointHeader', async (ep) => {
       if (typeof ep.getLatestCheckpointHeader === 'function') {
         const head = await ep.getLatestCheckpointHeader();
+        latestReadEpoch = head.epoch ?? latestReadEpoch;
         if (head.referenceGasPrice) {
           gasPriceCache.seed({ gasPrice: head.referenceGasPrice, epoch: head.epoch, nowMs: now() });
         }
@@ -1618,7 +1637,8 @@ export function createSuiStreamingTransport({
     owner = null,
     coinType = SUI_COIN_TYPE,
     maxAgeMs = 5_000,
-    preferPushed = true,
+    // W68 round 3: pushed checkpoints are wake-ups only; the keeper never opts in. Kept for explicit offline benches.
+    preferPushed = false,
   } = {}) {
     await ready();
     const pushed = preferPushed ? getLatestPushedCheckpoint(maxAgeMs) : null;
@@ -1642,6 +1662,7 @@ export function createSuiStreamingTransport({
     return callWithFailover('fetchTickSnapshot', async (ep) => {
       if (typeof ep.fetchTickSnapshot === 'function') {
         const snap = await ep.fetchTickSnapshot({ owner, coinType });
+        latestReadEpoch = snap.checkpoint.epoch ?? latestReadEpoch;
         if (snap.checkpoint.referenceGasPrice) {
           gasPriceCache.seed({
             gasPrice: snap.checkpoint.referenceGasPrice,
@@ -1678,6 +1699,7 @@ export function createSuiStreamingTransport({
       })();
       const balPromise = owner ? ep.suix_getBalance(owner, coinType) : Promise.resolve(null);
       const [checkpoint, balance] = await Promise.all([cpPromise, balPromise]);
+      latestReadEpoch = checkpoint.epoch ?? latestReadEpoch;
       return {
         checkpoint,
         balance,
@@ -1821,9 +1843,8 @@ export function createSuiStreamingTransport({
       while (!signal.aborted) {
         try {
           const head = await getLatestCheckpointHeader();
-          if (!latestPushed || BigInt(head.sequenceNumber) >= latestPushed.seq) {
-            pushCheckpoint({ ...head, source: preferred?.transportKind === 'graphql' ? 'graphql_poll' : 'jsonrpc_poll' });
-          }
+          // Every read is offered; the keeper's wake gate skips an exact repeat (same sequence + digest).
+          pushCheckpoint({ ...head, source: preferred?.transportKind === 'graphql' ? 'graphql_poll' : 'jsonrpc_poll' });
         } catch {
           streamErrors += 1;
         }
@@ -1885,6 +1906,7 @@ export function createSuiStreamingTransport({
       streamCheckpointsReceived,
       streamErrors,
       latestPushedCheckpointSeq: latestPushed ? latestPushed.sequenceNumber : null,
+      pushedCheckpointsRejected: { ...pushRejected },
       gasPriceCache: gasPriceCache.stats(),
     });
   }
@@ -1893,7 +1915,7 @@ export function createSuiStreamingTransport({
     async () => (await ready())[0].verify(),
     async (method, params) => {
       if (method === 'sui_getReferenceGasPrice') {
-        return gasPriceCache.get({ epoch: latestPushed?.epoch ?? null });
+        return gasPriceCache.get({ epoch: latestReadEpoch });
       }
       if (method === 'sui_devInspectTransactionBlock') {
         return simulateTransaction(params[0], params[1], params[2]);

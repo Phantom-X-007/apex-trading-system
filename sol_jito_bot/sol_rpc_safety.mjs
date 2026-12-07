@@ -1133,13 +1133,27 @@ export function createSolanaSafetyBreaker({
 export function createCoalescedLoop(fn, { onError = null } = {}) {
   let running = false;
   let queued = false;
+  let active = null;
 
-  async function trigger() {
+  function trigger() {
     if (running) {
       queued = true;
-      return;
+      return Promise.resolve();
     }
     running = true;
+    const run = drain().finally(() => {
+      if (active === run) active = null;
+    });
+    active = run;
+    return run;
+  }
+
+  /** W68 round 6: resolves once no cycle is running (immediately when idle). Never rejects. */
+  async function idle() {
+    while (active) await active.catch(() => {});
+  }
+
+  async function drain() {
     try {
       do {
         queued = false;
@@ -1158,6 +1172,7 @@ export function createCoalescedLoop(fn, { onError = null } = {}) {
 
   return {
     trigger,
+    idle,
     isRunning: () => running,
   };
 }

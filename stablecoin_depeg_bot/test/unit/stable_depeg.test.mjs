@@ -1094,7 +1094,7 @@ describe("PR #8: Bounded Concurrent Hydration, WS newHeads & Rust N-API mc_curve
         if (!this.listeners.has(type)) this.listeners.set(type, []);
         this.listeners.get(type).push(fn);
       }
-      send(s) { this.sent.push(JSON.parse(s)); }
+      send(s) { const m = JSON.parse(s); this.sent.push(m); if (m.method === "eth_chainId") queueMicrotask(() => this.emit("message", { data: JSON.stringify({ jsonrpc: "2.0", id: m.id, result: "0x1" }) })); }
       emit(type, ev) { for (const fn of this.listeners.get(type) ?? []) fn(ev); }
       close() { this.closed = true; }
     }
@@ -1112,8 +1112,10 @@ describe("PR #8: Bounded Concurrent Hydration, WS newHeads & Rust N-API mc_curve
       });
       await new Promise((r) => setTimeout(r, 25));
       assert.equal(sockets.length, 1);
-      assert.deepEqual(sockets[0].sent[0], { jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] });
-      sockets[0].emit("message", { data: JSON.stringify({ jsonrpc: "2.0", method: "eth_subscription", params: { result: { number: "0x1555555" } } }) });
+      assert.equal(sockets[0].sent[0].method, "eth_chainId", "W68 round 3: the socket proves its chain first");
+      assert.deepEqual(sockets[0].sent[1], { jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] });
+      // W68 round 2: an undated head is refused by the push gate (no fail-open), so the fixture head carries a fresh timestamp.
+      sockets[0].emit("message", { data: JSON.stringify({ jsonrpc: "2.0", method: "eth_subscription", params: { result: { number: "0x1555555", timestamp: `0x${Math.floor(Date.now() / 1000).toString(16)}` } } }) });
       const code = await runP;
       assert.equal(code, 0);
       assert.ok(Date.now() - t0 < 5_000);

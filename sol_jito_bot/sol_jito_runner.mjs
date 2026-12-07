@@ -70,6 +70,8 @@ import {
   toStrictBigInt,
 } from "./sol_rpc_safety.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
+import { createPushHeadGate, createPushTriggerSet, drainInFlight, SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE, SHUTDOWN_DRAIN_TIMEOUT_MS } from "../keepers_evm/push_trigger.mjs";
+import { createLoopbackBusTrigger } from "../keepers_evm/loopback_bus_trigger.mjs";
 import {
   DEFAULT_MAX_TIP_SHARE_BP,
   DEFAULT_MIN_PROFIT_LAMPORTS,
@@ -2321,31 +2323,174 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
 
   runtime.start();
   if (tipFloorFeed) tipFloorFeed.start();
+  const { loop, stop: shutdown } = await startSolPushLoop({
+    cfg,
+    deps,
+    log,
+    label: "armed scan",
+    runCycle: () => runScanOnce(argsForCycle()),
+    onStop: () => {
+      if (speedStack) speedStack.stop();
+      if (tipFloorFeed) tipFloorFeed.stop();
+      runtime.release();
+      process.removeListener("exit", releaseOnExit);
+    },
+  });
+  return { ok: true, exitCode: 0, armed: true, loop, stop: shutdown, runtime, speedStack, opportunityProducer, tipFloorFeed };
+}
+
+/**
+ * W68 round 5 (Gemini P1, starvation): the one loop shape both sol_jito main() paths (armed and disarmed) run. The poll
+ * timer and the SIGINT / SIGTERM handlers are in place BEFORE the relay bus opens; the first cycle is started and only
+ * IT is awaited (a one-shot latch), never the coalesced loop going idle (its trigger() drains until idle, which a steady
+ * stream of bus wakes can postpone forever). After stop() every queued run is a no-op and no bus event wakes anything.
+ * Resolves to { loop, solPush, stop } once the first cycle is done.
+ */
+async function startSolPushLoop({ cfg, deps, log, label, runCycle, onStop }) {
+  let stopped = false;
+  let solPush = null;
+  let firstCycleDone;
+  const firstCycle = new Promise((resolve) => {
+    firstCycleDone = resolve;
+  });
   const loop = createCoalescedLoop(
     async () => {
-      await runScanOnce(argsForCycle());
+      try {
+        if (stopped || !(await solPush.beginCycle()) || stopped) return;
+        await runCycle();
+      } finally {
+        firstCycleDone();
+      }
     },
     {
       onError: (err) => {
-        log(`[sol_jito_runner] armed scan error: ${errText(err, 200)}\n`);
+        log(`[sol_jito_runner] ${label} error: ${errText(err, 200)}\n`);
       },
     },
   );
-  await loop.trigger();
   const timer = setInterval(() => {
-    void loop.trigger();
+    if (!stopped && solPush?.pollTick()) void loop.trigger();
   }, cfg.pollMs);
-  const shutdown = () => {
+  // W68 round 6 (Gemini P1, finding 2): drain BEFORE release. Synchronously stop (queued runs become no-ops), clear the
+  // poll timer, close the relay bus and drop the signal handlers; then await the ONE in-flight cycle and only then run
+  // onStop (which releases the armed runtime's signer lock): a replacement can never take the lock while a bundle of
+  // this process is between sign and send, and an in-flight reduce-only bundle finishes with the lock held. Bounded by
+  // SHUTDOWN_DRAIN_TIMEOUT_MS: on timeout onStop is NOT run (the lock stays held) and a direct run exits the process
+  // (see push_trigger.mjs for the trade-off). Returns a promise resolving { drained }.
+  let stopping = null;
+  const stop = () => {
+    if (stopping) return stopping;
+    stopped = true;
     clearInterval(timer);
-    if (speedStack) speedStack.stop();
-    if (tipFloorFeed) tipFloorFeed.stop();
-    runtime.release();
-    process.removeListener("exit", releaseOnExit);
-    process.exitCode = 0;
+    solPush?.close();
+    process.removeListener("SIGINT", stop);
+    process.removeListener("SIGTERM", stop);
+    stopping = (async () => {
+      const { drained } = await drainInFlight(() => loop.idle(), { timeoutMs: deps.shutdownDrainTimeoutMs ?? SHUTDOWN_DRAIN_TIMEOUT_MS });
+      if (!drained) {
+        log("[sol_jito_runner] SHUTDOWN_DRAIN_TIMEOUT: the in-flight cycle did not finish; exiting with the signer lock held\n");
+        process.exitCode = SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE;
+        const exit = deps.exitOnDrainTimeout ?? (isDirectRun ? (c) => process.exit(c) : null);
+        if (typeof exit === "function") exit(SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE);
+        return { drained: false };
+      }
+      onStop();
+      process.exitCode = 0;
+      return { drained: true };
+    })();
+    return stopping;
   };
-  process.once("SIGINT", shutdown);
-  process.once("SIGTERM", shutdown);
-  return { ok: true, exitCode: 0, armed: true, loop, stop: shutdown, runtime, speedStack, opportunityProducer, tipFloorFeed };
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+  try {
+    solPush = createSolPushTrigger({
+      busConfig: cfg.pushBus ?? null,
+      pollMs: cfg.pollMs,
+      onTrigger: () => {
+        if (!stopped) void loop.trigger();
+      },
+      log,
+      ...(deps.nowFn ? { now: deps.nowFn } : {}),
+      connectImpl: deps.busConnectImpl,
+      ...(deps.pushMinWakeSpacingMs !== undefined ? { minWakeSpacingMs: deps.pushMinWakeSpacingMs } : {}),
+    });
+  } catch (err) {
+    stop();
+    throw err;
+  }
+  void loop.trigger(); // the first cycle (polled)
+  await firstCycle;
+  return { loop, solPush, stop };
+}
+
+// -----------------------------------------------------------------------------
+// W68 push trigger: the relay's loopback event bus (account deltas + slot heartbeats)
+// -----------------------------------------------------------------------------
+
+/**
+ * `SOL_JITO_EVENT_BUS_PORT` (loopback TCP) or `SOL_JITO_EVENT_BUS_SOCKET` (unix socket) of
+ * deploy/solana_laserstream_relay.mjs `--event-bus-port / --event-bus-socket`. Set => push is the default trigger.
+ * Both set, or a port outside 1-65535, is refused. Empty => null (poll only, unchanged).
+ */
+export function solPushBusConfig(env = process.env) {
+  const portRaw = String(env.SOL_JITO_EVENT_BUS_PORT ?? "").trim();
+  const socketRaw = String(env.SOL_JITO_EVENT_BUS_SOCKET ?? "").trim();
+  if (portRaw && socketRaw) throw new RangeError("set only one of SOL_JITO_EVENT_BUS_PORT / SOL_JITO_EVENT_BUS_SOCKET");
+  if (socketRaw) return { socketPath: path.resolve(socketRaw) };
+  if (!portRaw) return null;
+  const port = /^\d{1,5}$/.test(portRaw) ? Number(portRaw) : NaN;
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65_535) throw new RangeError("SOL_JITO_EVENT_BUS_PORT must be 1-65535");
+  return { port, host: "127.0.0.1" };
+}
+
+/**
+ * Push trigger over the relay bus. A changed account delta (`sol_delta`) wakes a cycle (wake-up only: every cycle takes
+ * its own single-slot RPC snapshot); every other topic (slot heartbeats, meme frames, logs) only proves the stream live.
+ * W68 round 4: no sequence bookkeeping (a relay reconnect restarting its seq can never wedge the trigger). A socket close
+ * marks the stream down at once and no event for 2 s marks it stale: either way the poll timer (its own setInterval)
+ * runs cycles again and keeper_status.json reports soakMetrics.pushTrigger.healthy=false. Wake-driven cycles are spaced
+ * at least `minWakeSpacingMs` apart. Every candidate still passes the snapshot slot-freshness and
+ * SOL_JITO_OPPORTUNITY_MAX_AGE_MS gates.
+ */
+export function createSolPushTrigger({ busConfig = null, pollMs = null, onTrigger = () => {}, log = () => {}, now = Date.now, connectImpl = undefined, minWakeSpacingMs = undefined } = {}) {
+  const gate = busConfig ? createPushHeadGate({ label: "relay_event_bus", unit: "bus_event", expectedIntervalMs: 400, staleAfterMs: 2_000, requireSeq: false, now }) : null;
+  const set = createPushTriggerSet({ gates: [gate], coversAllChains: true, pollMs, now, ...(minWakeSpacingMs !== undefined ? { minWakeSpacingMs } : {}) });
+  SOL_JITO_SOAK_METRICS.attachPushTrigger(() => set.health());
+  let pollDue = true; // the first cycle always runs
+  const bus = gate
+    ? createLoopbackBusTrigger({
+        ...busConfig,
+        topics: null, // every topic proves the stream live; only a changed sol_delta wakes a cycle
+        ...(connectImpl ? { connectImpl } : {}),
+        onClose: () => gate.markDown(),
+        onEvent: ({ topic, payload }) => {
+          const trigger = topic === "sol_delta" && payload?.contentChanged !== false;
+          if (gate.offer({ topic }, { trigger })) {
+            set.notePush();
+            onTrigger();
+          }
+        },
+        onError: ({ error }) => log(`[sol_jito_runner] event bus: ${error}\n`),
+      })
+    : null;
+  return {
+    set,
+    gate,
+    /** Cycle start: consumes the pending wake; false => a queued run whose wake an earlier cycle consumed (skip). */
+    async beginCycle() {
+      const woken = await set.takeWakes();
+      const polled = pollDue;
+      pollDue = false;
+      return polled || Object.keys(woken).length > 0;
+    },
+    /** Poll-timer tick: true => run a polled cycle now (no bus, or the bus is stale). */
+    pollTick() {
+      if (!set.onPollTick()) return false;
+      pollDue = true;
+      return true;
+    },
+    close: () => bus?.close(),
+  };
 }
 
 // -----------------------------------------------------------------------------
@@ -2377,6 +2522,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
         useSample: false,
         liveCatalog: Boolean(cli.liveCatalog),
       });
+      cfg.pushBus = solPushBusConfig(env); // W68: a configured relay bus is the default trigger (bad value exits here)
       return await runArmedMain({ cli, cfg, env, scannerEnv, deps });
     }
     if (cli.emitShadowTelemetryDir) {
@@ -2393,6 +2539,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       useSample: cli.useSample,
       liveCatalog: Boolean(cli.liveCatalog),
     });
+    cfg.pushBus = cfg.useSample ? null : solPushBusConfig(env); // W68: a configured relay bus is the default trigger
   } catch (err) {
     const code = err instanceof LiveArmViolationError ? 2 : 1;
     process.stderr.write(`[sol_jito_runner] FATAL: ${errText(err, 240)}\n`);
@@ -2487,30 +2634,17 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   }
 
   if (tipFloorFeed) tipFloorFeed.start();
-  const loop = createCoalescedLoop(
-    async () => {
-      await runScanOnce(scanArgs);
+  const { loop, stop: shutdown } = await startSolPushLoop({
+    cfg,
+    deps,
+    log: (s) => process.stderr.write(s),
+    label: "scan",
+    runCycle: () => runScanOnce(scanArgs),
+    onStop: () => {
+      if (speedStack) speedStack.stop();
+      if (tipFloorFeed) tipFloorFeed.stop();
     },
-    {
-      onError: (err) => {
-        process.stderr.write(`[sol_jito_runner] scan error: ${errText(err, 200)}\n`);
-      },
-    },
-  );
-
-  await loop.trigger();
-  const timer = setInterval(() => {
-    void loop.trigger();
-  }, cfg.pollMs);
-
-  const shutdown = () => {
-    clearInterval(timer);
-    if (speedStack) speedStack.stop();
-    if (tipFloorFeed) tipFloorFeed.stop();
-    process.exitCode = 0;
-  };
-  process.once("SIGINT", shutdown);
-  process.once("SIGTERM", shutdown);
+  });
   return { ok: true, exitCode: 0, loop, stop: shutdown, speedStack, tipFloorFeed };
 }
 

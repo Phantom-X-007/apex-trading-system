@@ -1853,7 +1853,10 @@ export function acquireSignerLock({ chainId, address, dir = DEFAULT_SIGNER_LOCK_
     if (readLockPid(fsImpl, file) === pid) fsImpl.rmSync(file, { force: true });
     return true;
   };
-  const refuse = (reason) => ({ ok: false, file, reason });
+  // W68 round 6 (Gemini P1, finding 2): still held = not released by this handle AND the lock file still names this pid
+  // (reaped, replaced or unreadable => not held: fail closed). executeOne re-checks it right before signing.
+  const held = () => !released && readLockPid(fsImpl, file) === pid;
+  const refuse = (reason) => ({ ok: false, file, reason, held: () => false });
   try {
     fsImpl.mkdirSync(dir, { recursive: true });
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -1868,7 +1871,7 @@ export function acquireSignerLock({ chainId, address, dir = DEFAULT_SIGNER_LOCK_
         fsImpl.rmSync(tmp, { force: true });
       }
       const holder = code === "EEXIST" ? readLockPid(fsImpl, file) : null;
-      if (!code || holder === pid) return { ok: true, file, release };
+      if (!code || holder === pid) return { ok: true, file, release, held };
       if (code !== "EEXIST") return refuse(`SIGNER_LOCK_UNAVAILABLE (${code})`);
       if (holder == null) return refuse("SIGNER_LOCK_CORRUPT: delete it once no keeper signs with this key");
       if (isAlive(holder)) return refuse(`SIGNER_LOCK_HELD: pid ${holder} already signs for this key on chain ${chainId}`);
@@ -2934,6 +2937,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     }
   };
   const onExit = () => releaseAll();
+  const locksHeld = () => locks.length > 0 && locks.every((l) => typeof l.held !== "function" || l.held());
   process.once("exit", onExit);
   let telemetryTimer = null;
   try {
@@ -3769,6 +3773,10 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       // without writing a HALT file; a tripped breaker must stop this pass before anything is signed
       const b1 = breaker.check();
       if (!b1?.ok) return skip("BREAKER", b1?.reason ?? "BREAKER_TRIPPED");
+      // W68 round 6 (Gemini P1, finding 2): the session may have been closed (signer lock released) while this pass awaited
+      // its RPC reads; a replacement may already sign with this key at the same nonce. Synchronous from here through the
+      // sign, the nonce mark and the journal write to the submit call: not held => nothing is signed or written.
+      if (closed || !locksHeld()) return skip("SIGNER_LOCK_NOT_HELD", "the session closed or lost its signer lock (nothing was signed)");
       const txFields = { chainId: c.chainId, nonce, maxPriorityFeePerGas: priority, maxFeePerGas: maxFee, gasLimit, to: plan.to, value, data };
       if (fee && BigInt(unsignedEip1559Length(txFields)) > fee.sizeBound) return skip("L1_FEE_UNAVAILABLE", "L1_FEE_SIZE_BOUND_EXCEEDED (nothing was signed)");
       const signed = signer.signEip1559(txFields);

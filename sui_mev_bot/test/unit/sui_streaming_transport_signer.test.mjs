@@ -324,23 +324,29 @@ test('createSuiStreamingTransport prefers GraphQL, falls back to private JSON-RP
   assert.equal(snap2.source, 'jsonrpc_poll');
   assert.equal(transport.getTelemetry().failovers, 1);
 
-  // Start injectable gRPC stream -> consume pushed checkpoint with 0 checkpoint RTTs!
+  // Start injectable gRPC stream -> a pushed checkpoint wakes the listeners (W68 round 3: wake-up only).
   const unsub = transport.onCheckpoint((h) => pushedEvents.push(h));
   await transport.startStream();
   emitPush({ sequenceNumber: '501', timestampMs: String(NOW - 5), epoch: '516', referenceGasPrice: '810' });
   assert.equal(pushedEvents.length, 1);
-  assert.equal(transport.gasPriceCache.peek({ epoch: '516' }), '810'); // seeded for 0 RTTs!
+  assert.equal(transport.gasPriceCache.peek({ epoch: '516' }), null, 'a streamed header never seeds the gas price');
 
-  // Regressed checkpoint is strictly refused
-  assert.throws(
-    () => transport.pushCheckpoint({ sequenceNumber: '500', timestampMs: String(NOW - 2) }),
-    /Regressed/,
-  );
+  // W68 round 4: a lower checkpoint is no error and is not refused either (no sequence watermark that could wedge the
+  // stream): it is only a wake-up. The next higher one flows as usual.
+  assert.ok(transport.pushCheckpoint({ sequenceNumber: '500', timestampMs: String(NOW - 2) }));
+  assert.equal(pushedEvents.length, 2);
+  assert.equal(transport.getTelemetry().pushedCheckpointsRejected.regressed, undefined);
+  assert.ok(transport.pushCheckpoint({ sequenceNumber: '501', timestampMs: String(NOW - 1), epoch: '516' }));
+  assert.equal(pushedEvents.length, 3);
+  assert.equal(transport.getTelemetry().latestPushedCheckpointSeq, '501');
 
-  // Snapshot now consumes pushed checkpoint directly (0 checkpoint RTTs!)
-  const snapPushed = await transport.fetchTickSnapshot({ owner: null });
+  // The tick snapshot reads its own checkpoint: a pushed one is never consumed by default
+  const snapDefault = await transport.fetchTickSnapshot({ owner: null });
+  assert.equal(snapDefault.checkpointRtts > 0, true);
+  assert.notEqual(snapDefault.source, 'grpc_stream');
+  // (explicit opt-in kept for offline benches only)
+  const snapPushed = await transport.fetchTickSnapshot({ owner: null, preferPushed: true });
   assert.equal(snapPushed.checkpointRtts, 0);
-  assert.equal(snapPushed.bundledRtts, 0);
   assert.equal(snapPushed.checkpoint.sequenceNumber, '501');
 
   unsub();
@@ -405,7 +411,7 @@ test('ReferenceGasPriceCache caches within TTL, refreshes in background with zer
 // 4. RTT-Reduction & Latency Benchmark (8+ Sequential RTTs -> <= 2 RTTs, Parallel devInspect)
 // =============================================================================
 
-test('BENCHMARK: GraphQL fast-poll reduces 6-candidate scan to <= 2 RTT waves (~30-60ms), and gRPC stream reaches 1 RTT wave', async (t) => {
+test('BENCHMARK: GraphQL fast-poll reduces 6-candidate scan to <= 2 RTT waves (~30-60ms), and a gRPC-stream-woken tick still reads its own checkpoint (W68 round 3: wake-up only)', async (t) => {
   const stateDir = tempDir(t);
   const RTT_MS = 15;
   const CANDIDATE_COUNT = 6;
@@ -490,7 +496,8 @@ test('BENCHMARK: GraphQL fast-poll reduces 6-candidate scan to <= 2 RTT waves (~
   assert.deepEqual([serialFx.peakInFlightSim, serialTick.rttMetrics.devInspectParallelWaves], [1, CANDIDATE_COUNT], 'serial control: one request at a time');
   t.diagnostic(`serial control: ${serialTick.rttMetrics.elapsedMs.toFixed(1)} ms (informational, not asserted)`);
 
-  // Pushed gRPC checkpoint stream tick -> 0 checkpoint RTTs + 0 cached balance RTTs + 1 parallel sim wave = 1 RTT wave!
+  // Pushed gRPC checkpoint: W68 round 3 makes it a wake-up only, so the woken tick still reads its own checkpoint from
+  // the verified endpoint (1 bundled GraphQL RTT) and a pushed header (here with a gas price) seeds nothing.
   transport.pushCheckpoint({
     sequenceNumber: '901',
     timestampMs: String(NOW - 5),
@@ -501,10 +508,10 @@ test('BENCHMARK: GraphQL fast-poll reduces 6-candidate scan to <= 2 RTT waves (~
   const tickStream = await keeper.tick();
   assert.equal(tickStream.reason, 'SCAN_COMPLETE');
   assert.equal(tickStream.profitable, CANDIDATE_COUNT);
-  assert.equal(tickStream.rttMetrics.checkpointRtts, 0, 'pushed stream checkpoint -> 0 RTTs');
+  assert.equal(tickStream.rttMetrics.checkpointRtts, 1, 'a pushed checkpoint is never the tick head: 1 bundled read');
   assert.equal(tickStream.rttMetrics.balanceRtts, 0, 'cached balance -> 0 RTTs');
-  assert.equal(tickStream.rttMetrics.sequentialRounds, 1, 'stream steady-state -> 1 RTT wave total!');
-  assert.equal(fx.calls.length - callsBeforeStreamTick, CANDIDATE_COUNT, 'only the 6 parallel simulations hit network');
+  assert.ok(tickStream.rttMetrics.sequentialRounds <= 2, `expected <= 2 RTT waves, got ${tickStream.rttMetrics.sequentialRounds}`);
+  assert.equal(fx.calls.length - callsBeforeStreamTick, CANDIDATE_COUNT + 1, 'the snapshot read + the 6 parallel simulations');
 
   // Verify bounded concurrency cap (e.g. concurrency=3 across 9 items -> peakInFlight === 3)
   let inFlight = 0;
