@@ -35,7 +35,21 @@ const HEX_BYTES_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
 const settled = (fn) => Promise.resolve().then(fn).then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
 const refuse = (refusedReason, detail = null) => ({ refusedReason, ...(detail ? { detail: String(detail).slice(0, 96) } : {}) });
 const maxBig = (xs) => xs.reduce((a, b) => (b > a ? b : a));
-const isUnansweredError = (err) => Boolean(err?.transport === true || isUnknownBlockRpcError(err));
+// W69 #815 follow-up (N2): only an answer shaped like the call's own result vetoes: revert data (even a bare "0x"), code 3,
+// or revert / call-failure wording anywhere a node puts it. A provider's own fault (rate limit -32005, internal -32603,
+// a bare -32000 without call wording, a timeout) is no answer from that provider, so it can neither veto nor attest:
+// the >= 2 distinct attesting providers rule still has to be met by the others.
+const CALL_ANSWER_WORDING_RE = /revert|invalid opcode|out of gas|gas required exceeds|insufficient funds|nonce/i;
+function isCallAnswerError(err) {
+  if (revertDataOf(err) !== null) return true;
+  for (const e of [err, err?.data, err?.data?.originalError, err?.error]) {
+    if (typeof e === "string") { if (CALL_ANSWER_WORDING_RE.test(e)) return true; continue; }
+    if (!e || typeof e !== "object") continue;
+    if (Number(e.code) === 3 || CALL_ANSWER_WORDING_RE.test(String(e.message ?? ""))) return true;
+  }
+  return false;
+}
+const isUnansweredError = (err) => Boolean(err?.transport === true || isUnknownBlockRpcError(err) || !isCallAnswerError(err));
 
 /** Enforce strict XOR on a simulation result: `{ simulation }` OR `{ refusedReason }`, never both and never neither. */
 export const guardSimulationResult = (res) => guardExclusiveResult(res, "simulation", "SIM_RESULT_INVALID");
