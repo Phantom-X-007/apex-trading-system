@@ -132,6 +132,7 @@ const intBig = (v, def) => (v === undefined || v === null ? def : Number.isSafeI
 function hermesProblem(q, blockS, pcNowS, b) {
   if (!q) return "HERMES_NONE_AT_BLOCK";
   if (typeof q.price !== "bigint" || typeof q.conf !== "bigint" || typeof q.publishTimeS !== "bigint" || !Number.isSafeInteger(q.expo) || q.price <= 0n || q.conf < 0n) return "HERMES_MALFORMED";
+  if (q.publishTimeS > blockS) return "HERMES_NONE_AT_BLOCK";
   if (q.publishTimeS > pcNowS + b.maxClockSkewS) return "CLOCK_SKEW";
   if (blockS - q.publishTimeS > b.maxHermesLagS) return "HERMES_STALE";
   return mulDivCeil(q.conf, BPS, q.price) > b.maxConfidenceRatioBps ? "HERMES_WIDE_CONFIDENCE" : null;

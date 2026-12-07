@@ -236,9 +236,12 @@ export function createLiveRefPriceStreamAdapter({
     const sym = idToSym.get(idKey);
     const pObj = feed.price;
     if (!sym || !pObj || typeof pObj !== "object") return false;
-    const rawPx = String(pObj.price ?? "");
-    const rawConf = String(pObj.conf ?? "0");
-    const expo = Number(pObj.expo);
+    // Hermes sends price and conf as decimal strings and expo as a JSON integer. Nothing is defaulted or coerced: a
+    // missing / null conf is NOT 0 (that would pass every confidence gate), and a null / "" / false / [] expo is NOT 0.
+    if (typeof pObj.price !== "string" || typeof pObj.conf !== "string" || typeof pObj.expo !== "number") return false;
+    const rawPx = pObj.price;
+    const rawConf = pObj.conf;
+    const expo = pObj.expo;
     if (!INT_SIGNED_RE.test(rawPx) || !/^\d{1,38}$/.test(rawConf) || !Number.isSafeInteger(expo)) return false;
     const price = BigInt(rawPx);
     const conf = BigInt(rawConf);

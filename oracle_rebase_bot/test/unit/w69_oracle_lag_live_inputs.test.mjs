@@ -118,6 +118,40 @@ describe("W69 decoders on real ABI layouts", () => {
     assert.deepEqual(s.getFreshPythQuotes({ nowMs, atOrBeforeS: TS - 2n }), {}, "nothing that old is held");
     s.close();
   });
+
+  it("Gemini #802 P1: a Hermes frame with a missing / null conf or a null / empty / non-number expo is dropped, never defaulted", () => {
+    class Ws {
+      static last = null;
+      constructor() { this.h = {}; Ws.last = this; }
+      addEventListener(t, fn) { this.h[t] = fn; }
+      send() {}
+      close() {}
+    }
+    const nowMs = NOW_MS;
+    const s = createLiveRefPriceStreamAdapter({ url: "wss://hermes.example.invalid/ws", protocol: "pyth_hermes", priceIdToSymbol: { [PRICE_ID]: "ETH" }, WebSocketImpl: Ws, nowMs: () => nowMs, env: {} });
+    const send = (price) => Ws.last.h.message({ data: JSON.stringify({ type: "price_update", price_feed: { id: PRICE_ID, price } }) });
+    const base = { price: "322000000000", conf: "100000000", expo: -8, publish_time: Number(TS - 1n) };
+    const bad = [
+      { ...base, conf: undefined }, // missing conf (would have defaulted to 0: no confidence width at all)
+      { ...base, conf: null },
+      { ...base, conf: 100000000 }, // conf as a JSON number, not Hermes' decimal string
+      { ...base, expo: null }, // Number(null) === 0: a 10^8 scale error
+      { ...base, expo: "" },
+      { ...base, expo: false },
+      { ...base, expo: [] },
+      { ...base, expo: "-8" },
+      { ...base, price: ["322000000000"] }, // String([x]) === x
+      { ...base, conf: ["100000000"] },
+      { ...base, price: 322000000000 },
+    ];
+    for (const p of bad) {
+      send(p);
+      assert.deepEqual(s.getFreshPythQuotes({ nowMs, atOrBeforeS: TS }), {}, `dropped: ${JSON.stringify(p)}`);
+    }
+    send(base);
+    assert.equal(s.getFreshPythQuotes({ nowMs, atOrBeforeS: TS }).ETH.conf, 100_000_000n, "a well-formed frame is still kept");
+    s.close();
+  });
 });
 
 describe("W69 live supplier: evidence from attested live inputs", () => {
