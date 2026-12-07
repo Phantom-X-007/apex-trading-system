@@ -114,9 +114,10 @@ async function withEulerSession(fetchFor, fn) {
     const arming = SG.resolveLiveArming(env, LP.hiddenEdgesLiveSpec(env));
     const cfg = R.buildConfig({ ...env, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "state") });
     const breaker = S.createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now: () => NOW });
+    // (signerQuorum 1: these cases pin the W68 single-endpoint signer; the W69 #827 quorum signer is w69_hidden_edges_quorum)
     const live = await R.openHiddenEdgesLive({
       env, cfg, armedConfig: arming.config, breaker,
-      deps: { live: { fetchImpl: fetchFor(mock), lockDir: path.join(dir, "locks"), haltFiles: [] } },
+      deps: { live: { fetchImpl: fetchFor(mock), lockDir: path.join(dir, "locks"), haltFiles: [] }, signerQuorum: 1 },
       now: () => NOW,
     });
     try {

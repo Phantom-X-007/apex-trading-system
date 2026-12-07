@@ -1792,6 +1792,8 @@ export function createHiddenEdgesAccelerator({
   });
 }
 
+/** Distinct signer providers that must agree before the shared signer prices, simulates or signs (keepers_evm #827). */
+export const HIDDEN_EDGES_SIGNER_QUORUM = 2;
 const blockKey = (cid, n, hash, target = null) => `${cid}:${n}:${String(hash).toLowerCase()}${typeof target === "bigint" && target > n ? `>${target}` : ""}`;
 const isHash = (h) => typeof h === "string" && /^0x[0-9a-fA-F]{64}$/.test(h);
 
@@ -1912,12 +1914,18 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
     recordSuccess: () => breaker.recordSuccess(),
   };
   const eventsFile = path.join(cfg.stateDir, "events.jsonl");
-  const session = await openEvmLiveSession({
+  // W69 r2 (#824 P1-2): the shared signer's head, base fee, V3 probe, simulation and gas estimate must agree on 2
+  // DISTINCT providers (keepers_evm #827 quorumProviders / providerKeyOf; set after deps.live, which cannot lower it;
+  // only deps.signerQuorum, a test seam the CLI never sets, can). A signer without #827 ignores both (its fee window
+  // and worst-case caps still bind); with #827 they are enforced.
+  const session = await (deps.openSession ?? openEvmLiveSession)({
     config: armedConfig,
     env,
     stateDir: cfg.stateDir,
     deps: {
       ...(deps.live ?? {}),
+      quorumProviders: deps.signerQuorum ?? HIDDEN_EDGES_SIGNER_QUORUM,
+      providerKeyOf: rpcProviderKey,
       now,
       breaker: bridge,
       isNativeProfitToken: isWrappedNativeToken, // W69: realized profit nets the wrapped native coin against gas

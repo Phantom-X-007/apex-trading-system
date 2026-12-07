@@ -137,7 +137,7 @@ const codesOf = (res) => (res.planSkips ?? []).map((s) => String(s.reason).split
  * An armed session on chain 1 over RPC_URL (provider 1) and RPC_URL_B (provider 2). rewrite(host, body, mock) answers
  * a request itself (a payload object) or returns null to let the mock chain answer it.
  */
-async function withSession({ euler = false, rewrite = () => null }, fn) {
+async function withSession({ euler = false, rewrite = () => null, openSession = null }, fn) {
   const dir = tempDir("apex-w69-he-quorum-");
   const mock = createMockEvmAt({ now: () => NOW, headNumber: N, baseFeeWei: 5n * GWEI, executor: EXECUTOR, onCall: chainAnswers });
   try {
@@ -159,7 +159,7 @@ async function withSession({ euler = false, rewrite = () => null }, fn) {
     const arming = SG.resolveLiveArming(env, hiddenEdgesLiveSpec(env));
     const cfg = buildConfig({ ...env, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "state") });
     const breaker = createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now: () => NOW });
-    const live = await openHiddenEdgesLive({ env, cfg, armedConfig: arming.config, breaker, deps: { live: { fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } }, now: () => NOW });
+    const live = await openHiddenEdgesLive({ env, cfg, armedConfig: arming.config, breaker, deps: { live: { fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] }, ...(openSession ? { openSession } : {}) }, now: () => NOW });
     try {
       return await fn(live, mock);
     } finally {
@@ -488,5 +488,52 @@ describe("W69 r2 #824: the signer-plane proof is judged at submit time, and any 
       assert.equal(problems.length, 1, JSON.stringify(problems));
       assert.match(problems[0], /PROFIT_TOKEN_NO_CODE/);
     }
+  });
+});
+
+// ---- #824 P1-2: the shared signer's fee and gas limit (keepers_evm #827 signer quorum) --------------------------------
+/** Whether the shared signer has keepers_evm #827's quorumProviders (it refuses 0 before anything else when it does). */
+const SIGNER_QUORUM_AVAILABLE = await (async () => {
+  try {
+    await SG.openEvmLiveSession({ config: { chains: new Map() }, stateDir: tempDir("apex-w69-he-q827-"), deps: { quorumProviders: 0, haltFiles: [], lockDir: tempDir("apex-w69-he-q827-lk-") } });
+  } catch (err) {
+    return /quorumProviders/.test(String(err?.message));
+  }
+  return false;
+})();
+
+describe("W69 r2 #824 P1-2: the shared signer is opened with a 2-provider quorum (keepers_evm #827)", () => {
+  it("openHiddenEdgesLive asks the signer for quorumProviders 2 over distinct provider keys (deps.live cannot lower it)", async () => {
+    let seen = null;
+    const openSession = async (args) => {
+      seen = args.deps;
+      return SG.openEvmLiveSession(args);
+    };
+    await withSession({ openSession }, async () => {});
+    assert.equal(seen?.quorumProviders, 2);
+    assert.equal(typeof seen.providerKeyOf, "function");
+    const [k1, k2] = [seen.providerKeyOf(RPC_URL), seen.providerKeyOf(RPC_URL_B)];
+    assert.ok(k1 && k2 && k1 !== k2, `${k1} / ${k2}`);
+    assert.equal(seen.providerKeyOf("https://a.onehost.io/k"), seen.providerKeyOf("https://b.onehost.io/k"), "one registrable domain is one witness");
+  });
+
+  it("with #827: one endpoint's gas estimate or later base fee never moves the signed transaction", { skip: SIGNER_QUORUM_AVAILABLE ? false : "keepers_evm #827 (quorumProviders) is not on this base yet" }, async () => {
+    const signed = async (rewrite) => withSession({ rewrite }, async (live) => (await morphoCycle(live)).results ?? []);
+    const terms = (results) => results.filter((r) => r.outcome === "BROADCAST").map((r) => [r.gasLimit, r.maxFeePerGas, r.maxPriorityFeePerGas]);
+    const honest = terms(await signed(() => null));
+    assert.deepEqual(honest, [["300000", "15000000000", "5000000000"]]);
+    // provider 1 alone answers a 48,000 gas estimate: the signed limit is the agreed one (before #827: 48,000-based)
+    const estimate = await signed((host, body) => (host === HOST_1 && body.method === "eth_estimateGas" ? { result: toQuantity(48_000n) } : null));
+    assert.deepEqual(terms(estimate), honest, JSON.stringify(estimate));
+    // provider 1 answers the armed boundary honestly, then a 3 gwei base fee to the signer's own head read (before
+    // #827: a 13 gwei cap was signed): refused, nothing signed
+    let latestReads = 0;
+    const laterFee = await signed((host, body, mock) => {
+      if (host !== HOST_1 || body.method !== "eth_getBlockByNumber" || body.params?.[0] !== "latest") return null;
+      latestReads += 1;
+      return latestReads <= 1 ? null : { result: { number: toQuantity(mock.state.headNumber), hash: headHashOf(mock.state.headNumber), timestamp: toQuantity(NOW_S), baseFeePerGas: toQuantity(3n * GWEI) } };
+    });
+    assert.deepEqual(terms(laterFee), [], JSON.stringify(laterFee));
+    assert.match(JSON.stringify(laterFee), /BASE_FEE_MISMATCH/);
   });
 });

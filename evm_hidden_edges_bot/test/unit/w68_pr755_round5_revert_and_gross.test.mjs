@@ -77,9 +77,10 @@ async function withEulerSession({ mockOpts = {}, extraEnv = {}, envOverrides = {
       }
       return innerFetch(url, init);
     };
+    // (signerQuorum 1: these cases pin the W68 single-endpoint signer; the W69 #827 quorum signer is w69_hidden_edges_quorum)
     const live = await R.openHiddenEdgesLive({
       env, cfg, armedConfig: arming.config, breaker,
-      deps: { live: { fetchImpl: fetchWithCode, lockDir: path.join(dir, "locks"), haltFiles: [] } },
+      deps: { live: { fetchImpl: fetchWithCode, lockDir: path.join(dir, "locks"), haltFiles: [] }, signerQuorum: 1 },
       now: () => NOW,
     });
     try {

@@ -115,7 +115,8 @@ async function withLive({ chainId, mock, fetchImpl, now = () => NOW, extra = {} 
       }
       return fetchImpl(url, init);
     };
-    const live = await R.openHiddenEdgesLive({ env, cfg, armedConfig: arming.config, breaker, deps: { live: { fetchImpl: wrappedFetch, lockDir: path.join(dir, "locks"), haltFiles: [] } }, now });
+    // (signerQuorum 1: these cases pin the W68 single-endpoint signer; the W69 #827 quorum signer is w69_hidden_edges_quorum)
+    const live = await R.openHiddenEdgesLive({ env, cfg, armedConfig: arming.config, breaker, deps: { live: { fetchImpl: wrappedFetch, lockDir: path.join(dir, "locks"), haltFiles: [] }, signerQuorum: 1 }, now });
     try {
       return await fn(live);
     } finally {
