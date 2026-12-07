@@ -11,8 +11,9 @@
  *   - profit probe: eth_call of encode(type(uint256).max) must revert InsufficientProfit(actual, max) -> `actual` is
  *     the profit in profitToken raw units, exact BigInt;
  *   - the exact plan calldata (minProfit = the owner's floor) must return without reverting;
- *   - every eth_call is pinned by EIP-1898 { blockHash, requireCanonical: true }; eth_estimateGas names the block by
- *     number (the form every client takes) on a provider whose block at that number carries the evidence hash.
+ *   - every eth_call AND eth_estimateGas is pinned by EIP-1898 { blockHash, requireCanonical: true } (#816 round 7: a
+ *     number let a same-height reorg between the calls price gas on another block); a provider that does not accept
+ *     the hash form simply does not attest.
  * Fail closed, never a default: a revert, a provider disagreement, a head past the simulated block, a block that is
  * not the evidence block, a missing executor or route, or fewer than 2 providers each leave NO simulation record, only
  * `refusedReason` (+ `detail`). The record is stamped with block number, block hash and providers.
@@ -52,10 +53,18 @@ function unwrapCallResult(val) {
   if (typeof val === "string") return HEX_BYTES_RE.test(val) ? { ok: true, hex: val.toLowerCase() } : { ok: false, reverted: false, detail: "non-hex return data" };
   if (val && typeof val === "object" && !Array.isArray(val)) {
     if (val.error !== undefined) return { ok: false, reverted: false, detail: "result object also carries an error" };
-    const raw = val.returnData ?? val.output ?? val.data;
+    // #816 round 7: one payload and one consistent outcome, or the answer is malformed (never read the convenient half)
+    const payloads = ["returnData", "output", "data"].filter((k) => val[k] !== undefined).map((k) => val[k]);
+    if (payloads.length > 1 && !payloads.every((x) => typeof x === "string" && x.toLowerCase() === String(payloads[0]).toLowerCase())) {
+      return { ok: false, reverted: false, detail: "conflicting return payloads" };
+    }
+    const raw = payloads[0];
     const hex = typeof raw === "string" && HEX_BYTES_RE.test(raw) ? raw.toLowerCase() : null;
-    if (val.reverted === true || val.success === false || val.status === 0 || val.status === "0x0" || val.status === false) return { ok: false, reverted: true, data: hex };
-    if (!(val.reverted === false || val.success === true || val.status === 1 || val.status === "0x1" || val.status === true)) return { ok: false, reverted: false, detail: "missing explicit non-reverted status" };
+    const failedFlag = val.reverted === true || val.success === false || val.status === 0 || val.status === "0x0" || val.status === false;
+    const okFlag = val.reverted === false || val.success === true || val.status === 1 || val.status === "0x1" || val.status === true;
+    if (failedFlag && okFlag) return { ok: false, reverted: false, detail: "conflicting status flags" };
+    if (failedFlag) return { ok: false, reverted: true, data: hex };
+    if (!okFlag) return { ok: false, reverted: false, detail: "missing explicit non-reverted status" };
     return hex !== null ? { ok: true, hex } : { ok: false, reverted: false, detail: "malformed returnData" };
   }
   return { ok: false, reverted: false, detail: "empty or non-string return data" };
@@ -104,7 +113,8 @@ function checkProbe(built, probe) {
 
 /** The exact plan call must succeed with well-formed return data: null (ok) or a refusal. */
 // label only: an error answer with revert evidence is a revert, anything else is no answer (neither attests)
-const isRevertAnswer = (err) => Number(err?.code) === 3 || revertDataOf(err) !== null;
+const codeOf = (e) => { try { return Number(e?.code); } catch { return NaN; } };
+const isRevertAnswer = (err) => { try { return codeOf(err) === 3 || revertDataOf(err) !== null; } catch { return false; } };
 function checkExact(built, exact) {
   if (!exact.ok) return isRevertAnswer(exact.error) ? refuse("SIM_REVERTED", `plan:${built.v3.decodeRevert(revertDataOf(exact.error) ?? "0x")?.name ?? "UNDECODED"}`) : refuse("PLAN_UNANSWERED");
   const res = unwrapCallResult(exact.value);
@@ -117,7 +127,8 @@ function checkGas(built, gas) {
   if (!gas.ok) return isRevertAnswer(gas.error) ? refuse("SIM_REVERTED", `gas:${built.v3.decodeRevert(revertDataOf(gas.error) ?? "0x")?.name ?? "UNDECODED"}`) : refuse("GAS_UNANSWERED");
   try {
     const gasUsed = quantityToBig(gas.value, "eth_estimateGas");
-    if (gasUsed <= 0n) throw new Error("zero");
+    // #816 round 7: below the 21,000 intrinsic gas of any transaction is not an estimate (it must not supply a vote)
+    if (gasUsed < 21_000n || gasUsed > 60_000_000n) throw new Error("implausible");
     return { gasUsed };
   } catch {
     return refuse("SIM_GAS_MALFORMED");
@@ -137,11 +148,16 @@ export async function simulatePlanAtBlock({ probes = [], built, block, fromHint 
   const excluded = [];
   const revertedPlan = [];
   const reads = await Promise.all(probes.map(async (p) => {
-    const ask = (method, params) => settled(() => p.call(method, params));
     const out = (reason) => { excluded.push({ provider: p.provider, reason }); return null; }; // no witness, never a contradiction
+    // #816 round 7: any exception while judging ONE provider's answers (a malformed error object, a throwing getter)
+    // only excludes that provider; it never fails the whole simulation for the others
+    try { return await judgeProvider(p, out); } catch { return out("MALFORMED_ANSWER"); }
+  }));
+  async function judgeProvider(p, out) {
+    const ask = (method, params) => settled(() => p.call(method, params));
     const sim = (from) => {
       const tx = { from, to: built.to, data: built.data, value: "0x0" };
-      return Promise.all([ask("eth_call", [{ ...tx, data: built.v3.encode(MAX_UINT256) }, tag]), ask("eth_call", [tx, tag]), ask("eth_estimateGas", [tx, numTag])]);
+      return Promise.all([ask("eth_call", [{ ...tx, data: built.v3.encode(MAX_UINT256) }, tag]), ask("eth_call", [tx, tag]), ask("eth_estimateGas", [tx, tag])]);
     };
     const early = fromHint ? sim(fromHint) : null;
     const pre = attestedByProvider?.get(p.provider) ?? null;
@@ -152,7 +168,7 @@ export async function simulatePlanAtBlock({ probes = [], built, block, fromHint 
     // well-formed revert of the PLAN itself is remembered only to label a refusal SIM_REVERTED when too few attest.
     if (!blk.ok || !blk.value || !head.ok) return out(!blk.ok || !blk.value ? "BLOCK_UNAVAILABLE" : "HEAD_UNREADABLE");
     // (label only: a revert says the address is not an executor; anything else is just no answer)
-    if (!op.ok) return out(Number(op.error?.code) === 3 || revertDataOf(op.error) !== null ? "SIM_EXECUTOR_UNREADABLE operator() reverted" : "OPERATOR_UNREADABLE");
+    if (!op.ok) return out(isRevertAnswer(op.error) ? "SIM_EXECUTOR_UNREADABLE operator() reverted" : "OPERATOR_UNREADABLE");
     let header, headBlock, baseFee;
     try {
       header = pre ? pre.header : decodeBlockHeader(blk.value);
@@ -180,7 +196,7 @@ export async function simulatePlanAtBlock({ probes = [], built, block, fromHint 
       return out(`${failed.refusedReason}${failed.detail ? ` ${failed.detail}` : ""}`);
     }
     return { provider: p.provider, from, headBlock, baseFee, actual: probeCheck.actual, gasUsed: gasCheck.gasUsed };
-  }));
+  }
   const answered = reads.filter(Boolean);
   const providers = [...new Set(answered.map((r) => r.provider))].sort();
   if (providers.length < minProviders) {

@@ -137,8 +137,6 @@ describe("#816 round 6: one provider can neither veto nor pass; >= 2 agreeing we
       const bad = [];
       for (const call of CALLS) {
         for (const [name, fn] of Object.entries(SHAPES)) {
-          // a hex gas estimate is a well-formed answer (the max of attesting estimates is used: it can only overstate cost)
-          if (call === "gas" && (name === "odd hex" || name === "unexpected bytes")) continue;
           // a head ABOVE the block is a well-formed (if inflated) head: covered by the dedicated staleness test below
           if (call === "head" && name === "unexpected bytes") continue;
           const opts = { fromHint: warm ? OPERATOR : null };
@@ -162,6 +160,47 @@ describe("#816 round 6: one provider can neither veto nor pass; >= 2 agreeing we
     assert.equal(inflated.simulation, undefined);
     const below = await simulate([probe("a.example"), shaped("c.example", "head", () => q(BLOCK - 1n))]);
     assert.notEqual(below.refusedReason, undefined, "a provider whose head is below the block it served does not attest");
+  });
+
+  // Codex review of e3bd828d (round 6)
+  it("R6-1: a malformed error object on one provider excludes only that provider (no SIM_FAILED for everyone)", async () => {
+    const weird = () => { const e = new Error("invalid"); e.code = { toString: null, valueOf: null }; throw e; };
+    for (const call of ["exact", "probe", "gas", "operator"]) {
+      const r = await simulate([probe("a.example"), probe("b.example"), shaped("c.example", call, weird)]);
+      assert.equal(r.refusedReason, undefined, `${call}: ${RS.safeJson(r)}`);
+      assert.deepEqual(r.simulation.providers, ["a.example", "b.example"]);
+    }
+  });
+
+  it("R6-2: contradictory answers never attest (conflicting flags, conflicting payloads, result+error envelope)", async () => {
+    const both = () => ({ success: true, reverted: true, returnData: IP_MAX });
+    const twoPayloads = () => ({ success: true, returnData: "0x", output: E.encodeV3Error("StepFailed(uint256)", [1n]) });
+    for (const [call, fn] of [["probe", both], ["exact", twoPayloads]]) {
+      const r = await simulate([probe("a.example"), shaped("c.example", call, fn)]);
+      assert.notEqual(r.refusedReason, undefined, `${call}: a contradictory answer must not supply the second vote`);
+    }
+    const envelope = RS.makeRpc("https://c.example/rpc", { retries: 0, fetchImpl: async (_u, init) => ({
+      ok: true, status: 200, headers: { get: () => null },
+      text: async () => JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(init.body).id, result: "0x", error: { code: 3, message: "execution reverted", data: IP_MAX } }),
+    }) });
+    await assert.rejects(envelope.call("eth_call", [{ to: EXECUTOR, data: "0x" }, "latest"]), (e) => e instanceof RS.RpcTransportError);
+  });
+
+  it("R6-3: an implausible gas estimate (< 21,000 or > 60M) never supplies a vote", async () => {
+    for (const g of ["0x1", "0x5207", "0xdeadbeef"]) {
+      const r = await simulate([probe("a.example"), shaped("c.example", "gas", () => g)]);
+      assert.notEqual(r.refusedReason, undefined, `gas ${g} attested`);
+    }
+    const ok = await simulate([probe("a.example"), shaped("c.example", "gas", () => "0x5208")]); // exactly 21,000
+    assert.equal(ok.refusedReason, undefined, RS.safeJson(ok));
+  });
+
+  it("R6-4: eth_estimateGas is pinned to the evidence block HASH (EIP-1898), like every eth_call", async () => {
+    const seen = [];
+    const spy = { provider: "a.example", async call(method, params) { if (method === "eth_estimateGas") seen.push(params[1]); return probe("a.example").call(method, params); } };
+    await simulate([spy, probe("b.example")]);
+    assert.ok(seen.length > 0);
+    for (const tagArg of seen) assert.deepEqual(tagArg, { blockHash: hashOf(BLOCK), requireCanonical: true });
   });
 
   it("a forged well-formed success (different probed profit) refuses SIM_PROVIDER_DISAGREE with 3 or 2 providers", async () => {

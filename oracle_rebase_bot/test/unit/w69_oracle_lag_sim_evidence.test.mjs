@@ -83,7 +83,7 @@ function simProbe(provider, o = {}) {
       const [tx, at] = params;
       assert.equal(tx.to, EXECUTOR, "only the executor is called");
       if (method === "eth_estimateGas") {
-        assert.equal(at, q(BLOCK), "eth_estimateGas names the block by number");
+        assert.deepEqual(at, TAG, "eth_estimateGas is pinned by EIP-1898 to the evidence block hash too (#816 round 7)");
         executorAnswer(tx, o);
         return q(gas);
       }
