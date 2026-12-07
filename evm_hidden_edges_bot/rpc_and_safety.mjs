@@ -19,6 +19,9 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 import { fileURLToPath } from "node:url";
+import { MULTICALL3_ATTESTATION_EXCEPTIONS, rpcProviderKey } from "../keepers_evm/evm_rpc.mjs";
+
+export { MULTICALL3_ATTESTATION_EXCEPTIONS, rpcProviderKey };
 
 export const SCHEMA_VERSION = "apex.evm_hidden_edges_bot.v1";
 export const BROADCAST_CAPABLE = false;
@@ -611,7 +614,9 @@ export function isPinnedRead(method, params) {
  * The one exception is a read pinned to one block (isPinnedRead: a hex number or an EIP-1898 hash): there a provider
  * error (isProviderAnswerError) asks the next endpoint, which can only answer for that same block or fail. eth_getLogs
  * is never pinned. With expectChainId every endpoint must answer that chain id once or it is never used (fail closed on
- * a mispointed RPC).
+ * a mispointed RPC); one that has not answered yet (down) is asked again on its next use.
+ * W69: `providers` = one such failover client per DISTINCT provider (rpcProviderKey: one per registrable domain) over
+ * that provider's own URLs, for the armed scan quorum (openScanQuorum). Each keeps its own rotation; none notifies.
  */
 export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now = () => Date.now(), primaryRetryMs = 60_000, clientFactory = makeRpc, ...opts } = {}) {
   const list = [...new Set((urls || []).map((u) => String(u || "").trim()).filter(Boolean))];
@@ -619,8 +624,6 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
   const clients = list.map((u) => clientFactory(u, opts));
   const verified = new Array(list.length).fill(expectChainId === undefined);
   const banned = new Array(list.length).fill(false);
-  let active = 0;
-  let lastSwitchAt = 0;
   const failures = new Array(list.length).fill(0);
 
   async function verifyChain(i) {
@@ -633,22 +636,24 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
     verified[i] = true;
     return true;
   }
-  async function call(method, params = []) {
+  /** One read over the endpoints `idxs` (in rotation order from `st.pos`); `notify`: report a switch (onSwitch). */
+  async function callOver(idxs, st, method, params, notify) {
     assertReadOnlyMethod(method);
-    if (active !== 0 && now() - lastSwitchAt >= primaryRetryMs && !banned[0]) active = 0;
+    if (st.pos !== 0 && now() - st.at >= primaryRetryMs && !banned[idxs[0]]) st.pos = 0;
     let lastErr;
     const pinned = isPinnedRead(method, params);
     let providerAnswer = null; // a pinned read's first provider error in an HTTP 200 (rethrown as is if no endpoint answers)
-    for (let step = 0; step < list.length; step++) {
-      const i = (active + step) % list.length;
+    for (let step = 0; step < idxs.length; step++) {
+      const k = (st.pos + step) % idxs.length;
+      const i = idxs[k];
       if (banned[i]) continue;
       try {
         await verifyChain(i);
         const out = await clients[i].call(method, params);
-        if (i !== active) {
-          onSwitch(clients[active].redacted, clients[i].redacted);
-          active = i;
-          lastSwitchAt = now();
+        if (k !== st.pos) {
+          if (notify) onSwitch(clients[idxs[st.pos]].redacted, clients[i].redacted);
+          st.pos = k;
+          st.at = now();
         }
         return out;
       } catch (e) {
@@ -673,9 +678,23 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
     }
     // every endpoint failed: when one answered a pinned read with a provider error, the first such answer is thrown as is
     if (providerAnswer) throw providerAnswer;
-    throw new SafetyError("RPC_ALL_ENDPOINTS_FAILED", `${list.length} endpoint(s) failed: ${errText(lastErr, 140)}`);
+    throw new SafetyError("RPC_ALL_ENDPOINTS_FAILED", `${idxs.length} endpoint(s) failed: ${errText(lastErr, 140)}`);
   }
-  return { call, endpoints: clients.map((c) => c.redacted), get activeEndpoint() { return clients[active].redacted; }, failures };
+  const main = { pos: 0, at: 0 };
+  const all = list.map((_, i) => i);
+  const groups = new Map();
+  list.forEach((u, i) => {
+    const key = rpcProviderKey(u) ?? clients[i].redacted;
+    (groups.get(key) ?? groups.set(key, []).get(key)).push(i);
+  });
+  const providers = [...groups].map(([provider, idxs]) => {
+    const st = { pos: 0, at: 0 };
+    return { provider, call: (method, params = []) => callOver(idxs, st, method, params, false) };
+  });
+  return {
+    call: (method, params = []) => callOver(all, main, method, params, true),
+    providers, endpoints: clients.map((c) => c.redacted), get activeEndpoint() { return clients[main.pos].redacted; }, failures,
+  };
 }
 
 const HEX_DATA_RE = /^0x([0-9a-fA-F]{2})*$/;
@@ -686,7 +705,8 @@ export async function getHead(rpc) {
   const timestampS = quantityToBig(b.timestamp, "block.timestamp");
   if (timestampS <= 0n) throw new SafetyError("RPC_MALFORMED", "block.timestamp is zero");
   const baseFeePerGas = b.baseFeePerGas == null ? null : quantityToBig(b.baseFeePerGas, "block.baseFeePerGas");
-  return { number, timestampS, baseFeePerGas };
+  if (b.hash != null && (typeof b.hash !== "string" || !BLOCK_HASH_RE.test(b.hash))) throw new SafetyError("RPC_MALFORMED", "block.hash is not 32 bytes");
+  return { number, timestampS, baseFeePerGas, hash: b.hash == null ? null : b.hash.toLowerCase() };
 }
 export async function getGasPriceWei(rpc) {
   const p = quantityToBig(await rpc.call("eth_gasPrice", []), "gasPrice");
@@ -697,6 +717,113 @@ export async function ethCall(rpc, to, data, blockTag = "latest") {
   const out = await rpc.call("eth_call", [{ to, data }, blockTag]);
   if (typeof out !== "string" || !HEX_DATA_RE.test(out)) throw new SafetyError("RPC_MALFORMED", "eth_call result is not hex data");
   return out;
+}
+
+// Multicall3's own views, executed first in every quorum batch: the chain, block, timestamp and BASEFEE it ran at.
+const MC3_HEADER = ["getChainId()", "getBlockNumber()", "getCurrentBlockTimestamp()", "getBasefee()"].map((sig) => [MULTICALL3_ADDRESS, true, selector(sig)]);
+const NOT_CANONICAL_RE = /not currently canonical|unknown block|header not found|block not found|missing trie node/i;
+// a provider answering one of these contradicts the others: the read is refused, whoever else answered
+const QUORUM_REFUSALS = new Set(["RPC_MALFORMED", "RPC_WRONG_CHAIN", "SCAN_BLOCK_NOT_CANONICAL", "SCAN_HEADER_MISMATCH", "SCAN_HEADER_UNATTESTED", "BASE_FEE_MISMATCH", "MULTICALL_LENGTH_MISMATCH"]);
+/**
+ * Settled per-provider answers -> the answers. Throws a contradiction (QUORUM_REFUSALS, first in provider order), or,
+ * when fewer than 2 providers answered, the first named reason (STALE_HEAD, ...) or SCAN_QUORUM_UNMET. A provider
+ * that did not answer (down, lagging) is never counted as agreeing.
+ */
+function quorumAnswers(settled, what) {
+  const hard = settled.find((r) => r.status === "rejected" && QUORUM_REFUSALS.has(r.reason?.code));
+  if (hard) throw hard.reason;
+  const ok = settled.filter((r) => r.status === "fulfilled").map((r) => r.value);
+  if (ok.length >= 2) return ok;
+  const why = settled.find((r) => r.status === "rejected" && r.reason instanceof SafetyError)?.reason ?? settled.find((r) => r.status === "rejected")?.reason;
+  if (why instanceof SafetyError && why.code !== "RPC_ALL_ENDPOINTS_FAILED") throw why;
+  throw new SafetyError("SCAN_QUORUM_UNMET", `${what}: ${ok.length} distinct provider(s) answered, 2 required${why ? ` (${errText(why, 100)})` : ""}`);
+}
+
+/**
+ * W69 attack matrix (armed scans). The scan block and every state read behind a plan come from >= 2 DISTINCT
+ * providers (rpc.providers, makeFailoverRpc), all asked in parallel, never from the first URL that answers:
+ *   - head: every provider's latest block (with its hash and a fresh timestamp); a provider that is down, stale or
+ *     ahead of the clock is no answer (fewer than 2 answers: refused). Two answers at one number with two hashes are
+ *     SCAN_BLOCK_NOT_CANONICAL; one hash with two headers SCAN_HEADER_MISMATCH, or BASE_FEE_MISMATCH. The pin is the
+ *     LOWEST head answered (honest providers a block apart agree on it), named by its hash;
+ *   - callMany(items): one Multicall3 batch per chunk on every answering provider, pinned to that hash (EIP-1898,
+ *     requireCanonical) and led by getChainId / getBlockNumber / getCurrentBlockTimestamp / getBasefee (gasPrice = the
+ *     pinned base fee, so BASEFEE is the block's): each provider's own execution must state the pinned header (an old
+ *     block replayed as the head, a moving head or a spoofed base fee is SCAN_HEADER_MISMATCH / BASE_FEE_MISMATCH), a
+ *     provider without that block refuses (SCAN_BLOCK_NOT_CANONICAL), and every row must be the same bytes on every
+ *     provider that answered (case-insensitive), else `mismatchCode`. A provider that does not answer is never counted.
+ * gasPriceWei (withGasPrice): the scan client's eth_gasPrice, never below the pinned (attested) base fee.
+ */
+export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGasPrice = false, chunkSize = 150, concurrency = 8 }) {
+  const providers = Array.isArray(rpc?.providers) ? rpc.providers : [];
+  if (providers.length < 2) throw new SafetyError("SCAN_QUORUM_UNMET", `${providers.length} distinct scan provider(s); 2 required`);
+  const nowS = BigInt(Math.floor(nowMs / 1000));
+  const gasP = withGasPrice ? getGasPriceWei(rpc) : null;
+  gasP?.catch(() => {});
+  const heads = quorumAnswers(await Promise.allSettled(providers.map(async (p) => {
+    const h = await getHead(p);
+    if (h.hash === null) throw new SafetyError("RPC_MALFORMED", "latest block has no hash");
+    const lag = nowS - h.timestampS;
+    if (lag > BigInt(maxHeadLagS)) throw new SafetyError("STALE_HEAD", `head is ${lag}s behind the PC clock`);
+    if (lag < -30n) throw new SafetyError("FUTURE_HEAD", "head timestamp is ahead of the PC clock by more than 30s");
+    return { p, h };
+  })), "scan head");
+  for (const { h: a } of heads) {
+    for (const { h: b } of heads) {
+      if (a.number === b.number && a.hash !== b.hash) throw new SafetyError("SCAN_BLOCK_NOT_CANONICAL", `scan providers disagree on block ${a.number}`);
+      if (a.hash === b.hash && (a.number !== b.number || a.timestampS !== b.timestampS)) throw new SafetyError("SCAN_HEADER_MISMATCH", `scan providers disagree on the header of ${a.hash.slice(0, 18)}`);
+      if (a.hash === b.hash && a.baseFeePerGas !== b.baseFeePerGas) throw new SafetyError("BASE_FEE_MISMATCH", `scan providers disagree on the base fee of block ${a.number}`);
+    }
+  }
+  const head = heads.reduce((lo, x) => (x.h.number < lo.number ? x.h : lo), heads[0].h);
+  const parentNumber = MULTICALL3_ATTESTATION_EXCEPTIONS.get(BigInt(chainId))?.blockNumber === "PARENT_CHAIN";
+  const tag = { blockHash: head.hash, requireCanonical: true };
+  const step = Math.max(1, chunkSize - MC3_HEADER.length);
+  const batchOn = async (p, items) => {
+    const chunks = [];
+    for (let i = 0; i < items.length; i += step) chunks.push(items.slice(i, i + step));
+    const parts = await mapLimit(chunks, concurrency, async (chunk) => {
+      const data = FN_AGGREGATE3.data([[...MC3_HEADER, ...chunk.map((it) => [reqAddress("call.target", it.target), true, it.fn.data(it.args ?? [])])]]);
+      const tx = { to: MULTICALL3_ADDRESS, data, ...(head.baseFeePerGas !== null ? { gas: "0x1c9c380", gasPrice: toQuantity(head.baseFeePerGas) } : {}) };
+      let raw;
+      try {
+        raw = await p.call("eth_call", [tx, tag]);
+      } catch (e) {
+        if (NOT_CANONICAL_RE.test(String(e?.message ?? ""))) throw new SafetyError("SCAN_BLOCK_NOT_CANONICAL", `a scan provider does not have block ${head.number} ${head.hash.slice(0, 18)}`);
+        throw e;
+      }
+      if (typeof raw !== "string" || !HEX_DATA_RE.test(raw)) throw new SafetyError("RPC_MALFORMED", "eth_call result is not hex data");
+      const [rows] = FN_AGGREGATE3.decode(raw);
+      if (rows.length !== chunk.length + MC3_HEADER.length) throw new SafetyError("MULTICALL_LENGTH_MISMATCH", `${rows.length} results for ${chunk.length + MC3_HEADER.length} calls`);
+      const hdr = rows.slice(0, MC3_HEADER.length);
+      if (hdr.some(([ok, hex]) => !ok || typeof hex !== "string" || !BLOCK_HASH_RE.test(hex))) throw new SafetyError("SCAN_HEADER_UNATTESTED", "Multicall3 header views missing or reverted");
+      const [gotChain, gotNumber, gotTs, gotFee] = hdr.map(([, hex]) => BigInt(hex));
+      if (gotChain !== BigInt(chainId)) throw new SafetyError("RPC_WRONG_CHAIN", `batch ran on chain ${gotChain}, expected ${chainId}`);
+      if ((!parentNumber && gotNumber !== head.number) || gotTs !== head.timestampS) throw new SafetyError("SCAN_HEADER_MISMATCH", `batch ran at block ${gotNumber} (ts ${gotTs}), pinned ${head.number} (ts ${head.timestampS})`);
+      if (head.baseFeePerGas !== null && gotFee !== head.baseFeePerGas) throw new SafetyError("BASE_FEE_MISMATCH", `batch BASEFEE ${gotFee}, pinned head claims ${head.baseFeePerGas}`);
+      return rows.slice(MC3_HEADER.length).map(([ok, returnData]) => ({ ok, returnData: String(returnData).toLowerCase() }));
+    });
+    return parts.flat();
+  };
+  const callMany = async (items, { mismatchCode = "SCAN_STATE_MISMATCH" } = {}) => {
+    if (!items.length) return [];
+    const answers = quorumAnswers(await Promise.allSettled(heads.map(({ p }) => batchOn(p, items))), "pinned scan read");
+    const [first, ...rest] = answers;
+    for (const other of rest) {
+      const i = first.findIndex((r, k) => r.ok !== other[k].ok || r.returnData !== other[k].returnData);
+      if (i >= 0) throw new SafetyError(mismatchCode, `scan providers answered call ${i} differently at block ${head.number} ${head.hash.slice(0, 18)}`);
+    }
+    return first.map((r, i) => {
+      if (!r.ok) return { ok: false, error: "CALL_REVERTED", value: null };
+      try {
+        return { ok: true, value: items[i].fn.decode(r.returnData) };
+      } catch (e) {
+        return { ok: false, error: e.code || "DECODE_FAILED", value: null };
+      }
+    });
+  };
+  const gasPriceWei = gasP ? await gasP.then((g) => (head.baseFeePerGas !== null && g < head.baseFeePerGas ? head.baseFeePerGas : g)) : null;
+  return { head, gasPriceWei, providers: heads.length, callMany };
 }
 
 /**

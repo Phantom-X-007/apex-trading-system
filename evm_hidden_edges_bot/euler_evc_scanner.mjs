@@ -19,7 +19,7 @@
  */
 import {
   BPS, WAD, SafetyError, reqAddress, reqBig, reqBps, reqId, reqInt, reqPos, mulDivCeil,
-  getHead, callMany, defineFn, parseDecimalToScaled, readJsonFile, splitList, parseFlag01, toQuantity,
+  getHead, callMany, openScanQuorum, defineFn, parseDecimalToScaled, readJsonFile, splitList, parseFlag01, toQuantity,
 } from "./rpc_and_safety.mjs";
 
 export const VERTICAL = "euler_evc_batch_liquidation";
@@ -355,20 +355,26 @@ export function eulerConfigFromEnv(env = process.env) {
   };
 }
 
-/** Scan all 256 sub-accounts of every owner: controllers first, then liquidity only for accounts we can liquidate. */
-export async function collectEuler({ cfg, rpc, nowMs, owners, staticCache = null }) {
-  const head = await getHead(rpc);
+/**
+ * Scan all 256 sub-accounts of every owner: controllers first, then liquidity only for accounts we can liquidate.
+ * `quorum` (W69, armed): the head and every pinned read (the controller lists included: an empty list one provider
+ * answers alone never clears an account) come from >= 2 distinct scan providers that must agree (openScanQuorum).
+ */
+export async function collectEuler({ cfg, rpc, nowMs, owners, staticCache = null, quorum = false }) {
+  const q = quorum ? await openScanQuorum(rpc, { chainId: cfg.chainId, nowMs, maxHeadLagS: cfg.maxHeadLagS }) : null;
+  const head = q ? q.head : await getHead(rpc);
   const lag = BigInt(Math.floor(nowMs / 1000)) - head.timestampS;
   if (lag > BigInt(cfg.maxHeadLagS)) throw new SafetyError("STALE_HEAD", `head is ${lag}s behind the PC clock`);
   if (lag < -30n) throw new SafetyError("FUTURE_HEAD", "head timestamp is ahead of the PC clock by more than 30s");
   const blockTag = toQuantity(head.number);
+  const readMany = (items, opts) => (q ? q.callMany(items, opts) : callMany(rpc, items, { blockTag }));
   const vaultSet = new Set(cfg.vaults);
   let staticCacheHits = 0;
   let staticCacheMisses = 0;
 
   const accounts = [];
   for (const owner of owners.slice(0, cfg.maxOwners)) for (const s of enumerateSubAccounts(owner)) accounts.push({ owner, subAccountId: s.id, account: s.address });
-  const ctrl = await callMany(rpc, accounts.map((a) => ({ target: cfg.evc, fn: ABI.getControllers, args: [a.account] })), { blockTag });
+  const ctrl = await readMany(accounts.map((a) => ({ target: cfg.evc, fn: ABI.getControllers, args: [a.account] })), { mismatchCode: "CONTROLLER_QUORUM_MISMATCH" });
   const indebted = [];
   accounts.forEach((a, i) => {
     if (!ctrl[i].ok) return;
@@ -396,7 +402,7 @@ export async function collectEuler({ cfg, rpc, nowMs, owners, staticCache = null
       s2.push({ target: v, fn: ABI.maxLiquidationDiscount, args: [] }, { target: v, fn: ABI.coolOffTime, args: [] });
     }
   }
-  const r2 = await callMany(rpc, s2, { blockTag });
+  const r2 = await readMany(s2);
   for (const { v, vKey, dIdx, cIdx } of uncachedVaults) {
     const d = r2[dIdx];
     const c = r2[cIdx];
@@ -428,7 +434,7 @@ export async function collectEuler({ cfg, rpc, nowMs, owners, staticCache = null
       }
     }
   });
-  const r3 = s3.length > 0 ? await callMany(rpc, s3, { blockTag }) : [];
+  const r3 = s3.length > 0 ? await readMany(s3) : [];
   for (const [key, { idx, ltvCacheKey }] of s3Index) {
     const r = r3[idx];
     if (r && r.ok && r.value[0] > 0n) {
@@ -479,7 +485,7 @@ export async function collectEuler({ cfg, rpc, nowMs, owners, staticCache = null
       timestampMs: nowMs, // receipt clock
     });
   });
-  return { opportunities, meta: { block: head.number, accountsScanned: accounts.length, indebted: indebted.length, unreadable, staticCacheHits, staticCacheMisses } };
+  return { opportunities, meta: { block: head.number, ...(q ? { blockHash: head.hash } : {}), accountsScanned: accounts.length, indebted: indebted.length, unreadable, staticCacheHits, staticCacheMisses } };
 }
 
 /** Deterministic offline fixtures: single-collateral sub 0, multi-collateral sub 7, healthy, cool-off, dust. */
@@ -517,7 +523,7 @@ export function sampleEulerOpportunities(nowMs) {
   ];
 }
 
-export async function scanEuler({ cfg, rpc = null, nowMs, sample = false, readFile = readJsonFile, staticCache = null }) {
+export async function scanEuler({ cfg, rpc = null, nowMs, sample = false, readFile = readJsonFile, staticCache = null, quorum = false }) {
   const base = { scanner: "euler", results: [], plans: [], summary: {} };
   if (!cfg.enabled) return { ...base, status: "DISABLED" };
   try {
@@ -541,7 +547,7 @@ export async function scanEuler({ cfg, rpc = null, nowMs, sample = false, readFi
       if (!cfg.vaults.length) missing.push("vaults");
       if (!owners.length) missing.push("owners");
       if (missing.length || !rpc) return { ...base, status: "UNCONFIGURED", summary: { missing } };
-      ({ opportunities, meta } = await collectEuler({ cfg, rpc, nowMs, owners, staticCache }));
+      ({ opportunities, meta } = await collectEuler({ cfg, rpc, nowMs, owners, staticCache, quorum }));
     }
     const results = opportunities.map((o) => {
       try {

@@ -41,7 +41,7 @@ import {
 import {
   LiveSignerError, ZERO_ADDRESS, functionSelector, isValidAddress, l1FeeModelOf, nativeUsdMicroForChain, nativeUsdMicroFromEnv, parseUrlList,
 } from "../keepers_evm/evm_live_signer.mjs";
-import { mapLimit, parseDecimalToScaled } from "./rpc_and_safety.mjs";
+import { mapLimit, parseDecimalToScaled, rpcProviderKey } from "./rpc_and_safety.mjs";
 
 const lc = (s) => String(s ?? "").toLowerCase();
 const CHECK_LIQUIDATION_SIG = "checkLiquidation(address,address,address)";
@@ -63,6 +63,23 @@ export const isArmedExecutionChain = (chainId) => strictInt(chainId, 1, Number.M
 
 /** Chains whose block time is Ethereum's 12 s slot, the Morpho scanner's default; any other armed Morpho chain must set MORPHO_BLOCK_TIME_MS. */
 export const TWELVE_SECOND_CHAIN_IDS = Object.freeze([1, 11155111]);
+
+/**
+ * W69 armed preflight (as keepers_evm's ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS): every enabled Morpho / Euler scan plane
+ * on an armed chain needs URLs on >= 2 DISTINCT providers (rpcProviderKey: two subdomains of one provider are one), so
+ * the scan quorum always has a second witness. Returns the problems (empty: none). No I/O.
+ */
+export function armedScanHostProblems(armedConfig, cfg) {
+  const problems = [];
+  const armed = armedConfig?.chains instanceof Map ? armedConfig.chains : new Map();
+  for (const [sc, env] of [[cfg?.morpho, "MORPHO_RPC_URLS"], [cfg?.euler, "EULER_RPC_URLS"]]) {
+    // (no URL: no scan plane, the scanner reports UNCONFIGURED and plans nothing)
+    if (!sc?.enabled || !armed.has(sc.chainId) || !Array.isArray(sc.rpcUrls) || !sc.rpcUrls.length) continue;
+    const hosts = new Set(sc.rpcUrls.map(rpcProviderKey).filter(Boolean));
+    if (hosts.size < 2) problems.push(`ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS: chain ${sc.chainId}: ${hosts.size} distinct scan RPC host(s); set ${env} to at least two providers`);
+  }
+  return problems;
+}
 
 /** null when a plan on `chainId` may go to the signer, else the skip reason. Only a safe integer chain id can pass. */
 export function armedChainRefusal(chainId) {

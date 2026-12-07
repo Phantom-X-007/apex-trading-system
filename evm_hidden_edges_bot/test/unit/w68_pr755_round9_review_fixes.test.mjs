@@ -18,7 +18,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 
 import * as SG from "../../../keepers_evm/evm_live_signer.mjs";
-import { GWEI, RPC_URL, armedEnv, createMockEvm, headHashOf, tempDir, word, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { GWEI, RPC_URL, RPC_URL_B, armedEnv, createMockEvm, headHashOf, tempDir, word, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import * as LP from "../../hidden_edges_live_plans.mjs";
 import * as R from "../../hidden_edges_runner.mjs";
 import * as S from "../../rpc_and_safety.mjs";
@@ -52,7 +52,7 @@ async function withLive({ mock, fetchImpl, clock, extra = {} }, fn) {
   const dir = tempDir("apex-w68-he-r9-");
   try {
     const env = {
-      ...armedEnv("HIDDEN_EDGES", { keyFile: writeKeyFile(dir), chainId: 1, executor: EXECUTOR, extra }),
+      ...armedEnv("HIDDEN_EDGES", { keyFile: writeKeyFile(dir), chainId: 1, executor: EXECUTOR, extra: { HIDDEN_EDGES_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}`, ...extra } }),
       HIDDEN_EDGES_NATIVE_USD_1: "3000", MORPHO_ENABLED: "0", EULER_ENABLED: "1", EULER_CHAIN_ID: "1", EULER_EVC: EVC,
       EULER_LIQUIDATOR_OWNER: mock.signer.address, FIREPIT_ENABLED: "0",
       HIDDEN_EDGES_EULER_ROUTES_JSON: JSON.stringify({ [VAULT]: EULER_ROUTE }),

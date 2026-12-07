@@ -60,7 +60,7 @@ async function withEulerSession({ mockOpts = {}, extraEnv = {}, envOverrides = {
   try {
     const keyFile = LH.writeKeyFile(dir);
     const env = {
-      ...LH.armedEnv("HIDDEN_EDGES", { keyFile, chainId: 1, executor: EXECUTOR, extra: extraEnv }),
+      ...LH.armedEnv("HIDDEN_EDGES", { keyFile, chainId: 1, executor: EXECUTOR, extra: { HIDDEN_EDGES_LIVE_RPC_URLS_1: `${LH.RPC_URL},${LH.RPC_URL_B}`, ...extraEnv } }),
       HIDDEN_EDGES_NATIVE_USD_1: "3000", MORPHO_ENABLED: "0", EULER_ENABLED: "1", EULER_CHAIN_ID: "1",
       EULER_EVC: EVC, EULER_LIQUIDATOR_OWNER: mock.signer.address, FIREPIT_ENABLED: "0",
       HIDDEN_EDGES_EULER_ROUTES_JSON: JSON.stringify({ [VAULT]: ROUTE }),

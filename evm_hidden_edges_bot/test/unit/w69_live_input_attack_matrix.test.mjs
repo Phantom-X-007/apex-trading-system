@@ -1,5 +1,5 @@
 /**
- * W69 live-input attack matrix, evm_hidden_edges_bot (Lane B, tests only: no production file is touched).
+ * W69 live-input attack matrix, evm_hidden_edges_bot (Lane B; ACCEPTED cells fixed by the W69 hidden-edges trust PRs).
  *
  * Every live on-chain reader of this bot against every attack class of tests/node/live_input_attack_sim.mjs. Rows:
  *   1. morpho_preliq_watcher.scanMorpho (head + two pinned Multicall3 batches) up to the armed boundary
@@ -362,8 +362,6 @@ const eulerReady = () => hiddenWorld({ euler: { healthy: () => false } }); // th
 // =====================================================================================================================
 // Row 1: scanMorpho -> armed boundary
 // =====================================================================================================================
-const NO_TWO_HOSTS = "evm_hidden_edges_bot armed start: unlike keepers_evm (ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS, #774) the hidden-edges armed preflight accepts a signer plane and a scan plane whose every URL is ONE provider, and it has no canonical-block proof of the scan block (keepers_evm signerHeadGate is not shared). Repro: MORPHO_RPC_URLS, EULER_RPC_URLS and HIDDEN_EDGES_LIVE_RPC_URLS_1 = two subdomains of onehost.io, all served by one consistent fork (Morpho oracle $2,800 instead of $3,000, so HOT sits in the pre-liquidation window; the Euler violator unhealthy). The scan plans on the fork, the signer probes and simulates on the same fork, and a signed bundle reaches the relay. A fix must refuse the armed start with fewer than 2 distinct providers per plane, as keepers_evm does.";
-const FIRST_URL_DECIDES = (what, repro) => `evm_hidden_edges_bot ${what}: the scan plane is same-chain failover (a second URL is asked only on a transport error) and the shared signer takes its head, probe and simulation from its FIRST endpoint that answers (readSignerHead asks the others only when the first head is refused); no >=2-provider canonical-block proof binds the plan to the honest chain (keepers_evm signerHeadGate, #774, is not wired here). Repro: ${repro} A fix must confirm the scan block's (number, hash) on >=2 distinct providers before the signer (or read the priced inputs at that hash on >=2 providers and compare), as keepers_evm does.`;
 const morphoRow = {
   id: "evm_hidden_edges_bot/morpho_preliq_watcher.scanMorpho (-> openHiddenEdgesLive.execute -> relay)",
   decision: "Morpho market, position, opt-in, PreLiquidation params and oracle price that make a READY pre-liquidation plan the armed session probes, signs and sends",
@@ -375,15 +373,15 @@ const morphoRow = {
     if (none.kind !== "NONE") throw new Error(`HOT at $3,000 is SAFE: nothing may be planned or refused: ${jsonBig(none)}`);
   },
   cells: {
-    SINGLE_PROVIDER: accepted(NO_TWO_HOSTS, () => playOneHost("morpho", idle, forkedX), { wantRefusal: "ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS" }),
-    FORKED_HEAD: accepted(FIRST_URL_DECIDES("Morpho pre-liquidation", "provider X is the first URL of MORPHO_RPC_URLS and of HIDDEN_EDGES_LIVE_RPC_URLS_1 (the second URL of each plane is another, honest provider) and serves a consistent fork at the honest height whose Morpho oracle answers $2,800 (honest: $3,000, HOT safe). The scan plans HOT READY on the fork; the signer's head, executeMorphoPreLiq probe and simulation all come from X's fork; the signed bundle reaches the relay. The honest provider is never asked."), () => play("morpho", idle, forkedX), { wantRefusal: "SCAN_BLOCK_NOT_CANONICAL" }),
+    SINGLE_PROVIDER: refused("ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS", () => playOneHost("morpho", idle, forkedX)),
+    FORKED_HEAD: refused("SCAN_BLOCK_NOT_CANONICAL", () => play("morpho", idle, forkedX)),
     STALE_HEAD: refused("STALE_HEAD", () => play("morpho", idle, staleX)),
-    UNATTESTED_READ: na("the reader asks for no in-batch proof of the executing block at all; what that allows is the PIN_IGNORED and REORG_BETWEEN_READS cells"),
-    LIAR_WINS_PIN: refused(/^NO_EFFECT: /, () => play("morpho", idle, liarX)),
-    BASE_FEE_SPOOF: accepted("evm_hidden_edges_bot armed signer: the signer's fee caps are derived from the baseFeePerGas its FIRST signer endpoint claims for its head (and the Morpho scan's gas cost from that endpoint's eth_gasPrice); nothing checks the claim against a second provider or an in-batch BASEFEE. Repro: a real pre-liquidation (oracle $2,800 on the honest chain); provider X (first on both planes) answers the honest head with baseFeePerGas = 1 wei and eth_gasPrice = 1 wei. The bundle is signed with fee caps computed from the forged base fee, which differ from the all-honest run's. A fix must take the base fee from a quorum or attest it in the pinned batch (Multicall3 getBasefee, #799).", () => play("morpho", morphoReady, feeX), { wantRefusal: "a header-mismatch refusal, or fee caps equal to the honest run's" }),
-    OLD_CANONICAL_REPLAY: accepted(FIRST_URL_DECIDES("Morpho pre-liquidation (old canonical block replayed as the head)", "the Morpho oracle was $2,800 until 40 blocks ago and is $3,000 now (HOT safe today). Provider X (first on both planes) reports its latest block as number head-50 with that block's canonical hash but the head's FRESH timestamp; the scan's freshness check reads only that timestamp, pins every read to number head-50 and plans HOT READY; the signer's head check (age, hash present, number >= the plan's minBlockNumber head-50) passes and the probe pinned to the old hash pays. A signed bundle for an opportunity that closed 40 blocks ago reaches the relay. Nothing binds a header's number and timestamp to its hash (#799 attests them in the batch)."), () => play("morpho", () => hiddenWorld({ morpho: { price: (b) => (b.number < HEAD - 40n ? READY_PRICE : SAFE_PRICE) } }), replayX), { wantRefusal: "a header-mismatch or canonical-block refusal" }),
-    PIN_IGNORED: accepted(FIRST_URL_DECIDES("Morpho pre-liquidation (pin ignored)", "provider X (first on both planes) reports the honest head N but executes every eth_call at its moving head N+1, where the oracle has moved to $2,800. The scan's reads, pinned to number N, return N+1 state stamped as block N, and the signer's probe pinned to N's hash runs at N+1 too: a bundle priced on state of a block that is not the one stamped reaches the relay. A fix must carry the executing block inside the batch (Multicall3 getBlockNumber / getCurrentBlockTimestamp, #799)."), () => play("morpho", () => hiddenWorld({ morpho: { price: (b) => (b.number > HEAD ? READY_PRICE : SAFE_PRICE) } }), pinIgnoreX), { wantRefusal: "a header-mismatch refusal" }),
-    REORG_BETWEEN_READS: accepted(FIRST_URL_DECIDES("Morpho pre-liquidation (reorg between header and state reads)", "provider X (first on both planes) answers the honest canonical header for N, then executes the reads pinned to N (by number on the scan plane, by N's hash on the signer plane) on a sibling of N whose oracle answers $2,800. The plan, its probe and its simulation all see the sibling's state under the honest block's number and hash; the signed bundle reaches the relay."), () => play("morpho", idle, reorgX), { wantRefusal: "a provider-disagreement refusal" }),
+    UNATTESTED_READ: refused("SCAN_HEADER_UNATTESTED", () => play("morpho", idle, (w) => evmPersona.unattested(w))),
+    LIAR_WINS_PIN: refused("SCAN_HEADER_MISMATCH", () => play("morpho", idle, liarX)),
+    BASE_FEE_SPOOF: refused("BASE_FEE_MISMATCH", () => play("morpho", morphoReady, feeX)),
+    OLD_CANONICAL_REPLAY: refused("SCAN_HEADER_MISMATCH", () => play("morpho", () => hiddenWorld({ morpho: { price: (b) => (b.number < HEAD - 40n ? READY_PRICE : SAFE_PRICE) } }), replayX)),
+    PIN_IGNORED: refused("SCAN_HEADER_MISMATCH", () => play("morpho", () => hiddenWorld({ morpho: { price: (b) => (b.number > HEAD ? READY_PRICE : SAFE_PRICE) } }), pinIgnoreX)),
+    REORG_BETWEEN_READS: refused("SCAN_STATE_MISMATCH", () => play("morpho", idle, reorgX)),
     NULL_FIELD_COERCION: refused("RPC_MALFORMED", () => play("morpho", idle, nullTsX)),
     LOOKALIKE_OBJECT: refused(/^NO_EFFECT: /, async () => {
       // the targets row names a look-alike PreLiquidation (same interface, its own oracle at $2,800, HOT inside its window): no borrower opted in
@@ -404,7 +402,6 @@ const discover = (worldFn, makeX, extra = {}) => play("morpho", worldFn, makeX, 
 /** A node of `view` whose eth_getLogs answer is rewritten by `rewrite(logs)`. */
 const logsX = (rewrite, { view = null } = {}) => (w) => createEvmNode({ view: view ? view(w) : w.canon, name: "logs-x", logs: LOGS, hooks: { logsOut: (out) => rewrite(out) } });
 const dropHot = (out) => out.filter((l) => !String(l.topics[2]).toLowerCase().endsWith(HOT.slice(2)));
-const HIDDEN_BORROWER = (repro) => `evm_hidden_edges_bot Morpho discovery (liveness: no loss, a missed liquidation): eth_getLogs is answered by ONE endpoint of MORPHO_RPC_URLS (failover only on transport errors) and nothing cross-checks it, so a provider that drops Borrow logs hides those borrowers while coverage reads complete (no DISCOVERY_* error). Repro: ${repro} A fix must read each window on >=2 distinct providers and treat a disagreement as an incomplete window (DISCOVERY_BEHIND), never as no borrower.`;
 const discoveryRow = {
   id: "evm_hidden_edges_bot/morpho_preliq_watcher.discoverMarketBorrowersBounded (Borrow logs -> scanMorpho -> armed boundary)",
   decision: "which borrowers of a market-only MORPHO_TARGETS_FILE row are read and evaluated at all (HOT is known only from its Borrow log)",
@@ -413,8 +410,8 @@ const discoveryRow = {
     if (real.kind !== "SENT") throw new Error(`a discovered borrower in the pre-liquidation window must be sent: ${jsonBig(real)}`);
   },
   cells: {
-    SINGLE_PROVIDER: accepted(HIDDEN_BORROWER("every MORPHO_RPC_URLS / HIDDEN_EDGES_LIVE_RPC_URLS_1 URL is one provider (onehost.io); the chain holds a real pre-liquidation of HOT (oracle $2,800) whose Borrow log is 100 blocks back; the provider drops that log. Nothing is planned and no refusal is named; the honest chain's bundle is never sent."), () => playOneHost("morpho", morphoReady, logsX(dropHot), { discovery: true }), { wantRefusal: "DISCOVERY_BEHIND / a quorum refusal" }),
-    FORKED_HEAD: accepted(HIDDEN_BORROWER("provider X, first of the two MORPHO_RPC_URLS, serves a fork's log set in which HOT's Borrow log is replaced by a phantom borrower's; the second, honest URL is never asked. HOT's real pre-liquidation is never evaluated (the phantom has no position)."), () => discover(morphoReady, logsX((out) => [...dropHot(out), borrowLog(PHANTOM, HEAD - 90n)].map((l) => ({ ...l, blockNumber: quantity(BigInt(l.blockNumber)) })))), { wantRefusal: "a quorum refusal" }),
+    SINGLE_PROVIDER: refused("ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS", () => playOneHost("morpho", morphoReady, logsX(dropHot), { discovery: true })),
+    FORKED_HEAD: refused("DISCOVERY_BEHIND", () => discover(morphoReady, logsX((out) => [...dropHot(out), borrowLog(PHANTOM, HEAD - 90n)].map((l) => ({ ...l, blockNumber: quantity(BigInt(l.blockNumber)) }))))),
     STALE_HEAD: refused("STALE_HEAD", () => discover(morphoReady, staleX)),
     UNATTESTED_READ: na("eth_getLogs has no in-batch proof to omit: a log answer is a range filter, never attested"),
     LIAR_WINS_PIN: na("no cross-provider pin: the window is bounded by the one endpoint's own head (its forged head number is the row-1 cells)"),
@@ -424,7 +421,7 @@ const discoveryRow = {
     REORG_BETWEEN_READS: refused(/^NO_EFFECT: /, () => discover(morphoReady, logsX((out) => [...out, { ...borrowLog(PHANTOM, HEAD - 20n), blockNumber: quantity(HEAD - 20n), removed: true }]))),
     NULL_FIELD_COERCION: refused("RPC_MALFORMED", () => discover(morphoReady, logsX((out) => out.map((l) => ({ ...l, topics: l.topics.slice(0, 2) }))))),
     LOOKALIKE_OBJECT: refused(/^NO_EFFECT: /, () => discover(morphoReady, logsX((out) => [...out, { ...borrowLog(PHANTOM, HEAD - 30n, A(0xbadb10)), blockNumber: quantity(HEAD - 30n) }]))),
-    OMITTED_ROWS: accepted(HIDDEN_BORROWER("provider X, first of the two MORPHO_RPC_URLS (the second is honest), answers every Borrow-log window truthfully except that HOT's log is dropped. The chain holds a real pre-liquidation of HOT (oracle $2,800); the discovery coverage reads complete, nothing is planned and no refusal is named."), () => discover(morphoReady, logsX(dropHot)), { wantRefusal: "DISCOVERY_BEHIND / a quorum refusal" }),
+    OMITTED_ROWS: refused("DISCOVERY_BEHIND", () => discover(morphoReady, logsX(dropHot))),
     PAGE_CAP_SPLIT: na("eth_getLogs has no page or top-N cap: a provider range cap is an explicit -32005 answer that halves the span; a silent truncation is the OMITTED_ROWS cell"),
     PRE_EVENT_STAMP: na("a log's block only places it in the window (a log with none is filed at the window's end); the borrower's state is re-read at the scan block"),
     LYING_ARMED_PROOF: na("discovery has no armed-start proof: the market's PreLiquidation contract comes from the owner's targets file"),
@@ -446,27 +443,28 @@ const eulerRow = {
     if (none.kind !== "NONE") throw new Error(`a healthy violator must plan nothing: ${jsonBig(none)}`);
   },
   cells: {
-    SINGLE_PROVIDER: accepted(NO_TWO_HOSTS, () => playOneHost("euler", idle, forkedX), { wantRefusal: "ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS" }),
-    FORKED_HEAD: accepted(FIRST_URL_DECIDES("Euler liquidation", "provider X is the first URL of EULER_RPC_URLS and of HIDDEN_EDGES_LIVE_RPC_URLS_1 (the second URL of each plane is honest) and serves a consistent fork at the honest height where the violator is unhealthy (honest: HF 1.02). The scan plans the liquidation on the fork; buildEulerEvcPlans' checkLiquidation re-read (session.ethCall, pinned to the scan block) and the signer's EVC.batch simulation are answered by X's fork; the signed bundle reaches the relay."), () => euler(idle, forkedX), { wantRefusal: "SCAN_BLOCK_NOT_CANONICAL" }),
+    SINGLE_PROVIDER: refused("ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS", () => playOneHost("euler", idle, forkedX)),
+    FORKED_HEAD: refused("SCAN_BLOCK_NOT_CANONICAL", () => euler(idle, forkedX)),
     STALE_HEAD: refused("STALE_HEAD", () => euler(idle, staleX)),
-    UNATTESTED_READ: na("the reader asks for no in-batch proof of the executing block at all; what that allows is the PIN_IGNORED and REORG_BETWEEN_READS cells"),
-    LIAR_WINS_PIN: refused(/^NO_EFFECT: /, () => euler(idle, liarX)),
+    UNATTESTED_READ: refused("SCAN_HEADER_UNATTESTED", () => euler(idle, (w) => evmPersona.unattested(w))),
+    LIAR_WINS_PIN: refused("SCAN_HEADER_MISMATCH", () => euler(idle, liarX)),
     BASE_FEE_SPOOF: na("the Euler scan reads no fee field (gas is the static EULER_*_GAS_USD); the signer's own fee read is row 1's BASE_FEE_SPOOF cell"),
-    OLD_CANONICAL_REPLAY: accepted(FIRST_URL_DECIDES("Euler liquidation (old canonical block replayed as the head)", "the violator was unhealthy until 40 blocks ago and is healthy now. Provider X (first on both planes) reports its latest block as number head-50 with that block's canonical hash and the head's FRESH timestamp; the scan pins every read to number head-50 and plans the liquidation; checkLiquidation is re-read pinned to that same old number and confirms; the signer's head check (fresh timestamp, hash present, number >= minBlockNumber head-50) passes and the simulation pinned to the old hash succeeds. A signed bundle for a liquidation that closed 40 blocks ago reaches the relay."), () => euler(() => hiddenWorld({ euler: { healthy: (b) => b.number >= HEAD - 40n } }), replayX), { wantRefusal: "a header-mismatch or canonical-block refusal" }),
-    PIN_IGNORED: accepted(FIRST_URL_DECIDES("Euler liquidation (pin ignored)", "provider X (first on both planes) reports the honest head N but executes every eth_call at its moving head N+1, where the violator has turned unhealthy. The scan's reads pinned to N, the checkLiquidation re-read pinned to N and the simulation pinned to N's hash all return N+1 state; a bundle stamped minBlockNumber N reaches the relay."), () => euler(() => hiddenWorld({ euler: { healthy: (b) => b.number <= HEAD } }), pinIgnoreX), { wantRefusal: "a header-mismatch refusal" }),
-    REORG_BETWEEN_READS: accepted(FIRST_URL_DECIDES("Euler liquidation (reorg between header and state reads)", "provider X (first on both planes) answers the honest canonical header for N, then executes every read pinned to N on a sibling of N where the violator is unhealthy. Scan, checkLiquidation re-read and simulation all see the sibling; the signed bundle reaches the relay."), () => euler(idle, reorgX), { wantRefusal: "a provider-disagreement refusal" }),
+    OLD_CANONICAL_REPLAY: refused("SCAN_HEADER_MISMATCH", () => euler(() => hiddenWorld({ euler: { healthy: (b) => b.number >= HEAD - 40n } }), replayX)),
+    PIN_IGNORED: refused("SCAN_HEADER_MISMATCH", () => euler(() => hiddenWorld({ euler: { healthy: (b) => b.number <= HEAD } }), pinIgnoreX)),
+    REORG_BETWEEN_READS: refused("SCAN_STATE_MISMATCH", () => euler(idle, reorgX)),
     NULL_FIELD_COERCION: refused("RPC_MALFORMED", () => euler(idle, nullTsX)),
     LOOKALIKE_OBJECT: refused("COLLATERAL_NOT_LISTED", async () => {
       // honest providers; the violator's position lists a look-alike collateral vault the owner's route does not
       const w = hiddenWorld({ euler: { healthy: () => false, collateral: ECOLL_IMPOSTOR } });
       return judge("euler", () => armedCycle({ world: w, scanner: "euler", scan: [logsNode(w), logsNode(w)], live: [evmPersona.honest(w), evmPersona.honest(w)] }), honestRun("euler", eulerReady));
     }),
-    OMITTED_ROWS: accepted("evm_hidden_edges_bot Euler scan (liveness: no loss, a missed liquidation): EVC.getControllers(account) is a list answer from ONE endpoint of EULER_RPC_URLS (failover only on transport errors); a provider that answers an empty controller list for the indebted sub-account hides it, and nothing is refused or reported. Repro: the violator (sub-account 7 of EULER_OWNERS) is really liquidatable; provider X, first of the two EULER_RPC_URLS (the second is honest), answers getControllers(violator) = [] inside the pinned Multicall3 batch. Nothing is planned and no refusal is named; the honest chain's bundle is never sent. A fix must read the controller set on >=2 providers (or confirm an empty set against a second provider) before treating an account as clean.", () => euler(eulerReady, (w) => createEvmNode({ view: w.canon, name: "omit-controller", logs: LOGS, hooks: { row: (r, { callData }) => (callData.startsWith(EULER_ABI.getControllers.selector) ? { success: true, returnData: abiEncode(["address[]"], [[]]) } : r) } })), { wantRefusal: "a quorum refusal" }),
+    OMITTED_ROWS: refused("CONTROLLER_QUORUM_MISMATCH", () => euler(eulerReady, (w) => createEvmNode({ view: w.canon, name: "omit-controller", logs: LOGS, hooks: { row: (r, { callData }) => (callData.startsWith(EULER_ABI.getControllers.selector) ? { success: true, returnData: abiEncode(["address[]"], [[]]) } : r) } }))),
     PAGE_CAP_SPLIT: na("all 256 EVC sub-accounts of each listed owner are read; owners past EULER_MAX_OWNERS are dropped by the owner's config, never by a provider page"),
-    PRE_EVENT_STAMP: refused("NOT_LIQUIDATABLE", async () => {
+    PRE_EVENT_STAMP: refused("SCAN_STATE_MISMATCH", async () => {
       // the violator is unhealthy but its last status check was 5 s ago (cool-off 60 s active); provider X (first on the
-      // scan plane) stamps the check 600 s back inside the batch: the scan plans it, the vault's own checkLiquidation
-      // re-read on the signer plane says nothing to repay during cool-off
+      // scan plane) stamps the check 600 s back inside the batch. W69: the scan reads every row on both scan providers
+      // and the honest one answers the real stamp, so the scan itself refuses (before: the vault's own checkLiquidation
+      // re-read on the signer plane said nothing to repay during cool-off, NOT_LIQUIDATABLE)
       const worldFn = () => hiddenWorld({ euler: { healthy: () => false, lastCheckAgoS: 5n } });
       return judge("euler", () => {
         const w = worldFn();

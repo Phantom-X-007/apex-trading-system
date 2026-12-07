@@ -1097,7 +1097,7 @@ describe("supply chain and lane hygiene", () => {
   it("uses only Node built-ins and relative imports: zero npm packages, signing only via the shared Lane B keepers_evm signer, no child processes", () => {
     // Wave 58 PR-B8: the only parent-directory imports are the shared Lane B modules (signer + V3/EOA encoder; W61 B10 soak metrics;
     // W68 push-trigger gate, which loads no socket module; W69 status mode fields).
-    const allowed = new Set(["node:fs", "node:path", "node:crypto", "node:buffer", "node:url", "../keepers_evm/evm_live_signer.mjs", "../keepers_evm/executor_v3_encoder.mjs", "../keepers_evm/soak_metrics.mjs", "../keepers_evm/push_trigger.mjs", "../keepers_evm/evm_status_mode.mjs"]);
+    const allowed = new Set(["node:fs", "node:path", "node:crypto", "node:buffer", "node:url", "../keepers_evm/evm_live_signer.mjs", "../keepers_evm/executor_v3_encoder.mjs", "../keepers_evm/soak_metrics.mjs", "../keepers_evm/push_trigger.mjs", "../keepers_evm/evm_status_mode.mjs", "../keepers_evm/keeper_runner.mjs", "../keepers_evm/evm_rpc.mjs"]);
     for (const f of sources) {
       const text = fs.readFileSync(path.join(BOT_DIR, f), "utf8");
       const specs = [...text.matchAll(/(?:^|\n)\s*(?:import|export)\b[^;'"]*?from\s+["']([^"']+)["']/g)].map((m) => m[1]);
