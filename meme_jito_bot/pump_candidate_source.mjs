@@ -464,6 +464,7 @@ export function createPumpLogsWsClient({
   let idleTimer = null;
   let reqId = 0;
   let lastMessageMs = 0;
+  let openedAtMs = 0;
   let everConnected = false;
   const pending = new Map();
   const subscriptions = new Map();
@@ -496,6 +497,11 @@ export function createPumpLogsWsClient({
       if (msg.error || !Number.isSafeInteger(msg.result)) {
         stats.subscribeErrors++;
         status('subscribe_refused', { method, error: scrubSecrets(String(msg.error?.message ?? 'no subscription id')).slice(0, 120) });
+        // Review F-1: a half-subscribed socket (slots flowing, logs refused) would look live forever while deaf to
+        // pump.fun. Drop it and resubscribe both through the capped backoff (attempt only resets on live notifications).
+        const ws = socket;
+        try { ws?.close(); } catch { /* closing */ }
+        if (ws) onClosed(ws);
       } else subscriptions.set(msg.result, method);
       return;
     }
@@ -571,6 +577,7 @@ export function createPumpLogsWsClient({
       stats.connects++;
       everConnected = true;
       lastMessageMs = nowFn();
+      openedAtMs = lastMessageMs;
       try {
         send(ws, 'logsSubscribe', [{ mentions: [programId] }, { commitment }]);
         send(ws, 'slotSubscribe', []);
@@ -580,7 +587,9 @@ export function createPumpLogsWsClient({
       }
       status('connected');
       idleTimer = setInterval(() => {
-        if (socket === ws && nowFn() - lastMessageMs > idleTimeoutMs) {
+        const now = nowFn();
+        // idle, or a subscribe request never acknowledged (review F-1: the sibling stream's traffic must not hide it)
+        if (socket === ws && (now - lastMessageMs > idleTimeoutMs || (pending.size > 0 && now - openedAtMs > idleTimeoutMs))) {
           stats.idleResets++;
           try { ws.close(); } catch { /* closing */ }
           onClosed(ws);
@@ -610,7 +619,7 @@ export function createPumpLogsWsClient({
       try { ws?.close(); } catch { /* best effort */ }
     },
     getStats() {
-      return { ...stats, connected: socket !== null && subscriptions.size > 0, safeEndpoint };
+      return { ...stats, connected: socket !== null && subscriptions.size === 2 && pending.size === 0, safeEndpoint };
     },
   };
 }

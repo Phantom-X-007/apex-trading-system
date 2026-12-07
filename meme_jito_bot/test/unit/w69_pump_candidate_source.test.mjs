@@ -570,6 +570,46 @@ test('WS client: an idle socket (no message within idleTimeoutMs) is reset and r
   client.stop();
 });
 
+test('WS client (review F-1): a refused or never-acknowledged logsSubscribe is not hidden by slot traffic', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  // (a) logsSubscribe refused (-32005) while slotSubscribe succeeds and slots keep flowing every 400 ms
+  FakeWS.all = [];
+  let now = 1_000_000;
+  const client = createPumpLogsWsClient({
+    endpoint: 'wss://rpc.example/ws', env: ENV0, WebSocketImpl: FakeWS, random: () => 1, reconnectBaseMs: 100,
+    idleTimeoutMs: 5_000, nowFn: () => now, onLogs() {},
+  });
+  client.start();
+  const ws = FakeWS.all[0];
+  ws.emit('open');
+  const [logsReq, slotReq] = ws.sent;
+  ws.msg({ jsonrpc: '2.0', id: logsReq.id, error: { code: -32005, message: 'Node is behind' } });
+  ws.msg({ jsonrpc: '2.0', id: slotReq.id, result: 12 });
+  assert.equal(ws.closed, true, 'a half-subscribed socket is dropped at once');
+  assert.equal(client.getStats().subscribeErrors, 1);
+  assert.equal(client.getStats().connected, false);
+  t.mock.timers.tick(100);
+  assert.equal(FakeWS.all.length, 2, 'both subscriptions are retried on a fresh socket');
+  client.stop();
+
+  // (b) logsSubscribe never acknowledged while slot notifications keep the socket "busy"
+  FakeWS.all = [];
+  now = 2_000_000;
+  const silent = createPumpLogsWsClient({
+    endpoint: 'wss://rpc.example/ws', env: ENV0, WebSocketImpl: FakeWS, random: () => 1, reconnectBaseMs: 100,
+    idleTimeoutMs: 5_000, nowFn: () => now, onLogs() {},
+  });
+  silent.start();
+  const ws2 = FakeWS.all[0];
+  ws2.emit('open');
+  ws2.msg({ jsonrpc: '2.0', id: ws2.sent[1].id, result: 12 }); // only slotSubscribe answers
+  assert.equal(silent.getStats().connected, false, 'not connected until BOTH subscriptions are live');
+  for (let i = 0; i < 20; i++) { now += 400; ws2.slot(500 + i); t.mock.timers.tick(400); }
+  assert.equal(ws2.closed, true, 'an unacknowledged subscribe past idleTimeoutMs resets the socket');
+  assert.equal(silent.getStats().idleResets, 1);
+  silent.stop();
+});
+
 test('relay wiring: the pump streamFactory feeds the unmodified relay, which validates and fans frames to meme subscribers', async () => {
   FakeWS.all = [];
   const dir = temp('w69-pump-relay-');
