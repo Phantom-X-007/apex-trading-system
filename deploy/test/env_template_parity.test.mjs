@@ -81,8 +81,6 @@ const UNREAD_TEMPLATE_LINES = Object.freeze({
 // "documented" check (a test-only switch the PR adds). Drop an entry once its PR has merged.
 const PENDING = Object.freeze({
   SUI_MEV_TEST_STDIN_STOP: { pr: "#769", kind: "internal" },
-  SOL_JITO_KLEND_LIQ_SCAN: { pr: "#803", kind: "template" },
-  SOL_JITO_KLEND_LIQ_MAX_OBLIGATIONS: { pr: "#803", kind: "template" },
 });
 
 const READS = Object.fromEntries(Object.keys(BOTS).map((b) => [b, readsOf(b)]));
