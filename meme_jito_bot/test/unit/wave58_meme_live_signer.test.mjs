@@ -17,6 +17,7 @@ import { createAtaIdempotentIx } from '../../../sol_jito_bot/sol_live_executor.m
 import {
   FAKE_BLOCK_ENGINE_URL,
   FAKE_JUPITER_BASE,
+  FAKE_FALLBACK_RPC_URL,
   FAKE_RPC_URL,
   createFakeSolanaNetwork,
   pubkeyFor,
@@ -168,7 +169,7 @@ function armedEnv(extra = {}) {
   return {
     MEME_JITO_LIVE_ARMED: '1',
     MEME_JITO_PRIVATE_KEY: JSON.stringify([...seedFor('meme-operator'), ...SIGNER.publicKeyBytes]),
-    MEME_JITO_RPC_URLS: FAKE_RPC_URL,
+    MEME_JITO_RPC_URLS: `${FAKE_RPC_URL},${FAKE_FALLBACK_RPC_URL}`, // two providers serving the same chain (W69 head quorum)
     MEME_JITO_BLOCK_ENGINE_URLS: FAKE_BLOCK_ENGINE_URL,
     ...extra,
   };

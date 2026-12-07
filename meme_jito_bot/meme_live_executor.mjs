@@ -162,7 +162,7 @@ import {
 } from "../sol_jito_bot/jito_bundle_broadcaster.mjs";
 import { createJupiterSwapClient, fetchLookupTables } from "../sol_jito_bot/sol_live_executor.mjs";
 import { BLOCKHASH_VALIDITY_BLOCKS, createBlockhashLeaderCache } from "../sol_jito_bot/blockhash_leader_cache.mjs";
-import { isBlockedProtocol } from "../sol_jito_bot/sol_rpc_safety.mjs";
+import { distinctSolRpcHosts, isBlockedProtocol } from "../sol_jito_bot/sol_rpc_safety.mjs";
 import { calibrateTip, fetchTipFloor, scrubSecrets } from "./meme_rpc_jito.mjs";
 
 export const MEME_LIVE_SCHEMA = "apex.meme_jito_bot.live_runtime.v1";
@@ -1767,6 +1767,16 @@ export async function createMemeLiveRuntime({
         const { result } = await gated.call("getMultipleAccounts", [pubkeys.map(String), { ...opts, minContextSlot: Number(floor) }], { minSlot: floor, key: (r) => JSON.stringify(r?.value ?? null) });
         return result;
       },
+      // W69 (#818): the blockhash cache's head is confirmed by >= 2 distinct providers of MEME_JITO_RPC_URLS (endpoints
+      // grouped by registrable domain, every request through verifiedFetch), HEAD_QUORUM_UNMET with fewer. Named here so
+      // the cache never falls back to one endpoint's getLatestBlockhash if the spread above changes.
+      fetchQuorumBlockhash: (commitment) => baseRpc.fetchQuorumBlockhash(commitment),
+      // the start's genesis check is verifyGenesis' per-endpoint verdict (every endpoint that answered is mainnet, one that
+      // is not refuses the start as GENESIS_NOT_MAINNET); a provider down at a reduce-only restart never blocks the exits
+      async getGenesisHash() {
+        if (!verified.includes(true)) throw new Error("GENESIS_UNVERIFIED: no Solana RPC endpoint read as mainnet-beta");
+        return SOLANA_MAINNET_GENESIS_HASH;
+      },
     };
     const blockEngine = createJitoBlockEngineClient({ urls: beUrls, fetchImpl, authUuid: env.MEME_JITO_AUTH_UUID ?? null, nowFn, ourSigner: signer.publicKey });
     const floor = env.MEME_JITO_MIN_SOL_BALANCE_LAMPORTS ? big(env.MEME_JITO_MIN_SOL_BALANCE_LAMPORTS, "MEME_JITO_MIN_SOL_BALANCE_LAMPORTS", { min: 1n }) : DEFAULT_SOL_GAS_FLOOR_LAMPORTS;
@@ -1804,6 +1814,12 @@ export async function createMemeLiveRuntime({
       pre.ok = false;
       pre.problems.push(...genesisProblems);
     }
+    // W69 (#818): an entry signs only on a head two distinct providers confirm; fewer configured is a named refusal
+    const providers = distinctSolRpcHosts(rpcUrls).size;
+    if (providers < 2) {
+      pre.ok = false;
+      pre.problems.push(`MEME_JITO_NEEDS_TWO_RPC_HOSTS: ${providers} distinct Solana RPC provider(s) in MEME_JITO_RPC_URLS; set at least two`);
+    }
     // REDUCE-ONLY START: with open or pending positions in the durable ledger, a start refused ONLY for a halt, the gas
     // floor, (W69 round 8, A-R7-1) a blockhash not fresh right now and / or (W69 round 9, A-R8-1A) a wallet balance no
     // endpoint could read still comes up, latched reduce-only for the life of the process, so the positions can be
@@ -1811,7 +1827,8 @@ export async function createMemeLiveRuntime({
     // signs without them. Every other refusal stands (a non-mainnet endpoint among them), and so does a halted,
     // under-funded, blockhash-less or balance-less start with a flat ledger.
     const exitable = (problem) => problem.startsWith("HALTED (") || problem.startsWith("GAS_BELOW_FLOOR: ")
-      || problem.startsWith("BLOCKHASH_NOT_FRESH (") || problem === "BLOCKHASH_EXPIRY_MARGIN" || problem.startsWith("GAS_TELEMETRY_UNREAD");
+      || problem.startsWith("BLOCKHASH_NOT_FRESH (") || problem === "BLOCKHASH_EXPIRY_MARGIN" || problem.startsWith("GAS_TELEMETRY_UNREAD")
+      || problem.startsWith("MEME_JITO_NEEDS_TWO_RPC_HOSTS: ");
     const reduceOnlyStart = !pre.ok && pre.problems.every(exitable) && ledger.open().length > 0;
     if (!pre.ok && !reduceOnlyStart) throw refusal(pre.problems);
     started = true; // from here a non-mainnet verdict blocks its endpoint and alerts (verifyGenesis)
