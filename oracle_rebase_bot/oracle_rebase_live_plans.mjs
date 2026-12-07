@@ -145,10 +145,14 @@ export function buildOracleRebaseLivePlans({ accepted = [], routes = new Map(), 
       const scannerUsd = typeof p.grossProfitUsdMicro === "bigint"
         ? p.grossProfitUsdMicro
         : typeof p.netProfitUsdMicro === "bigint" ? p.netProfitUsdMicro : null;
+      const minBlockNumber = p.minBlockNumber !== undefined && p.minBlockNumber !== null
+        ? p.minBlockNumber
+        : entry.minBlockNumber !== undefined && entry.minBlockNumber !== null ? entry.minBlockNumber : null;
       plans.push({
         id, source: entry.scanner, chainId: entry.chainId, kind: "V3", to: executor, data: binding.data, value: 0n, v3: binding,
         expectedProfitWei: expectedProfitWei ?? (scannerUsd !== null ? usdMicroToWei(scannerUsd, chainNativeUsd) : null),
         profitCap: entry.profitCap ?? null,
+        ...(minBlockNumber !== null ? { minBlockNumber } : {}),
       });
     } catch (err) {
       skipped.push({ id, reason: `${err?.code || "ROUTE_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });

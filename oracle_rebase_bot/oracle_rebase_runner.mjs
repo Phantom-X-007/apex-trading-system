@@ -50,8 +50,8 @@ import {
 } from "./oracle_lag_watcher.mjs";
 import { rebaseArbConfigFromEnv, scanRebaseArb } from "./rebase_arb_scanner.mjs";
 import { O3_ONCHAIN_AGE_FILE, appendO3OnchainAgeRows } from "./o3_onchain_age_log.mjs";
-import { liveOracleLagEvidenceFromConfig, oracleLagEvidenceProbes } from "./oracle_lag_live_inputs.mjs";
-import { createLiveOracleLagSimulationSource } from "./oracle_lag_sim_evidence.mjs";
+import { guardExclusiveResult, liveOracleLagEvidenceFromConfig, oracleLagEvidenceProbes } from "./oracle_lag_live_inputs.mjs";
+import { createCoalescedOracleLagSource, createLiveOracleLagSimulationSource, guardSimulationResult } from "./oracle_lag_sim_evidence.mjs";
 import {
   LiveSignerError, isValidAddress, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
@@ -231,7 +231,7 @@ const gateBp = (v) => (typeof v === "bigint" && v >= 0n ? (v > 10_000n ? 10_000n
  *     re-checked under the bounds it was verified under (its feed's heartbeat + grace, Pyth age, confidence, sanity
  *     divergence), clamped to the gate's own maxima; evidence that names none keeps the gate's legacy defaults.
  */
-export function latencyGateInputsForPlan(plan, { sample = false, evalNowMs, cycle = 1, isPendle = false, livePendleState = null, simulation = null, gateNowMs = evalNowMs } = {}) {
+export function latencyGateInputsForPlan(plan, { sample = false, evalNowMs, cycle = 1, isPendle = false, livePendleState = null, simulation = undefined, gateNowMs = evalNowMs } = {}) {
   if (sample) {
     const gasUsed = 300_000n;
     const gasPriceWei = 10n * NEXTGEN_GWEI;
@@ -295,10 +295,12 @@ export function latencyGateInputsForPlan(plan, { sample = false, evalNowMs, cycl
           pendleLiveState: livePendleState,
         }
       : null;
-  const sim = simulation ?? plan?.simulation;
+  const sim = simulation !== undefined ? simulation : plan?.simulation;
+  const simBlockOk = (typeof sim?.blockNumber === "bigint" || typeof sim?.blockNumber === "number") &&
+    Number.isSafeInteger(Number(sim.blockNumber)) && Number(sim.blockNumber) > 0;
   const revm =
     sim && typeof sim === "object" && typeof sim.simReverted === "boolean" && typeof sim.gasUsed === "bigint" && sim.gasUsed > 0n &&
-    Number.isSafeInteger(Number(sim.blockNumber)) && Number(sim.blockNumber) > 0 &&
+    simBlockOk &&
     typeof sim.gasPriceWei === "bigint" && typeof sim.grossProfitWei === "bigint"
       ? {
           chain: String(plan.chain || "ethereum").toLowerCase(),
@@ -411,6 +413,7 @@ export async function runCycle(ctx) {
     soakMetrics = ORACLE_REBASE_SOAK_METRICS,
     oracleEvidence = null,
     simulationEvidence = null, // W69: ({ scans, evidence }) => Map(plan object -> { simulation } | { refusedReason })
+    oracleLagCoalesced = null, // W69 (#808): ({ scans }) => { evidence, simulations } pinned to latest >=2-provider head
     headLivenessFor = null, // (scannerName) => head-liveness tracker; default: one per RPC client (rpc_safety)
   } = ctx;
   const nowMs = now();
@@ -485,7 +488,25 @@ export async function runCycle(ctx) {
   let evidenceError = null;
   let planVerdicts = null;
   let oracleVerdicts = null; // W69 status: every oracle-lag plan's evidence verdict, before the latency gate decides
-  if (oracleEvidence) {
+  let simFor = null;
+  let simulationMs = null;
+  if (oracleLagCoalesced) {
+    const [simStartNs, origLagPlans] = [process.hrtime.bigint(), Array.isArray(oracleLag?.plans) ? [...oracleLag.plans] : []];
+    try {
+      const coal = await oracleLagCoalesced({ scans: [oracleLag, rebaseArb, pendleArb], nowMs });
+      evidenceSrc = coal?.evidence && typeof coal.evidence === "object" ? coal.evidence : null;
+      if (!evidenceSrc) evidenceError = "ORACLE_EVIDENCE_SOURCE_EMPTY";
+      else {
+        ({ planVerdicts, oracleResults: oracleVerdicts } = attachOracleEvidenceToScans({ scans: [oracleLag, rebaseArb, pendleArb], evidence: evidenceSrc }));
+        if (coal.simulations instanceof Map) {
+          simFor = new Map(origLagPlans.flatMap((orig, i) => (oracleLag.plans[i]?.oracleEvidence && coal.simulations.has(orig) ? [[oracleLag.plans[i], guardSimulationResult(coal.simulations.get(orig))]] : [])));
+        }
+      }
+    } catch (e) { evidenceSrc = null; evidenceError = errText(e); }
+    simulationMs = elapsedMs(simStartNs);
+    if (evidenceError) appendEvent(eventsFile, { ts: nowMs, type: "ORACLE_EVIDENCE_ERROR", cycle, error: evidenceError });
+  }
+  if (!oracleLagCoalesced && oracleEvidence) {
     try {
       evidenceSrc = typeof oracleEvidence === "function" ? await oracleEvidence({ scans: [oracleLag, rebaseArb, pendleArb], nowMs }) : oracleEvidence;
       if (!evidenceSrc || typeof evidenceSrc !== "object") {
@@ -503,13 +524,11 @@ export async function runCycle(ctx) {
 
   // W69: simulate every oracle-lag plan that now carries verified evidence, at that evidence's own attested block
   // (read-only eth_call on >= 2 providers). A supplier fault leaves no record: the gate refuses NO_SIMULATION_EVIDENCE.
-  let simFor = null;
-  let simulationMs = null;
-  if (simulationEvidence && evidenceSrc) {
+  if (!oracleLagCoalesced && simulationEvidence && evidenceSrc) {
     const simStartNs = process.hrtime.bigint();
     try {
       const got = await simulationEvidence({ scans: [oracleLag, rebaseArb, pendleArb], evidence: evidenceSrc });
-      simFor = got instanceof Map ? got : null;
+      simFor = got instanceof Map ? new Map([...got].map(([p, r]) => [p, guardSimulationResult(r)])) : null;
     } catch (e) {
       appendEvent(eventsFile, { ts: nowMs, type: "SIMULATION_EVIDENCE_ERROR", cycle, error: errText(e) });
     }
@@ -548,8 +567,13 @@ export async function runCycle(ctx) {
         // Wave 58: live scans never receive the $3,200 Pyth / $3,200.5 Chainlink / fixed Pendle APY / fabricated sim
         // fixtures; only `--sample` mode uses them (labelled SAMPLE_FIXTURE). Live gate inputs come from the plan's
         // own evidence, and missing evidence fails the gate closed.
-        const simRes = simFor?.get(plan) ?? null;
-        const gateInputs = latencyGateInputsForPlan(plan, { sample, evalNowMs, cycle, isPendle, livePendleState, simulation: simRes?.simulation ?? null, gateNowMs });
+        const rawSim = simFor?.get(plan);
+        const simRes = rawSim !== undefined ? guardSimulationResult(rawSim) : null;
+        const simBlock = typeof simRes?.simulation?.blockNumber === "bigint" && simRes.simulation.blockNumber > 0n ? simRes.simulation.blockNumber : null;
+        if (simBlock !== null && !Object.isFrozen(plan) && (typeof plan.minBlockNumber !== "bigint" || simBlock > plan.minBlockNumber)) {
+          plan.minBlockNumber = simBlock;
+        }
+        const gateInputs = latencyGateInputsForPlan(plan, { sample, evalNowMs, cycle, isPendle, livePendleState, simulation: simFor ? (simRes?.simulation ?? null) : undefined, gateNowMs });
         const { missingEvidence = [], evidenceSource, ...gateArgs } = gateInputs;
         const gated = evaluateOracleRebaseWithLatencyGate({ ...gateArgs, env: { ORACLE_REBASE_LIVE_ARMED: "0" } });
         latencyEvaluations.push({
@@ -608,7 +632,7 @@ export async function runCycle(ctx) {
   // An armed session ALWAYS runs this gate. With no evidence source (the CLI wires none) it runs on empty evidence, so a
   // plan on an unverified or unknown chain is vetoed (PLAN_CHAIN_UNVERIFIED / PLAN_CHAIN_UNKNOWN) before the signer. The
   // rollup L1 data fee is NOT charged here: the signer reads it for the exact transaction and charges it once (W70).
-  if (oracleEvidence || live) {
+  if (oracleLagCoalesced || oracleEvidence || live) {
     if (evidenceError) {
       evidenceGate = gateRefused(evidenceError);
     } else {
@@ -774,6 +798,7 @@ export function attachOracleEvidenceToScans({ scans = [], evidence = {} } = {}) 
   const planVerdicts = new Map();
   for (const scan of Array.isArray(scans) ? scans : []) {
     if (!Array.isArray(scan?.plans)) continue;
+    const scanBlock = typeof scan.summary?.blockNumber === "bigint" && scan.summary.blockNumber > 0n ? scan.summary.blockNumber : null;
     const scanBlockS = typeof scan.summary?.blockTimestampS === "bigint" && scan.summary.blockTimestampS > 0n ? scan.summary.blockTimestampS : null;
     scan.plans = scan.plans.map((plan) => {
       if (plan?.kind !== "ORACLE_LAG_PRESTAGE_PLAN" || typeof plan.opportunityId !== "string") return plan;
@@ -784,17 +809,27 @@ export function attachOracleEvidenceToScans({ scans = [], evidence = {} } = {}) 
         return out;
       };
       const entry = ownEvidenceEntry(byOpportunity, plan.opportunityId);
-      // W69: a live source that refused this feed says why (oracle_lag_live_inputs.mjs); still no evidence, still a veto
-      const refused = typeof entry?.refusedReason === "string" && /^[A-Z0-9_]{1,48}$/.test(entry.refusedReason) ? entry.refusedReason : null;
-      if (!entry?.oracle || typeof entry.oracle !== "object") return settle(plan, { qualified: false, reason: refused ?? "ORACLE_EVIDENCE_MISSING" });
-      const nowS = scanBlockS ?? (typeof entry.oracle.nowS === "bigint" && entry.oracle.nowS > 0n ? entry.oracle.nowS : null);
+      // W69: a live source that refused this feed says why (oracle_lag_live_inputs.mjs); enforce strict XOR guard
+      if (entry === undefined) return settle(plan, { qualified: false, reason: "ORACLE_EVIDENCE_MISSING" });
+      const guarded = guardExclusiveResult(entry, "oracle", "ORACLE_EVIDENCE_RESULT_INVALID");
+      if (guarded.refusedReason) return settle(plan, { qualified: false, reason: guarded.refusedReason });
+      const prov = guarded.provenance?.chainlink;
+      const provBlock = typeof prov?.blockNumber === "bigint" && prov.blockNumber > 0n ? prov.blockNumber : null;
+      const attestedBlock = provBlock !== null && (scanBlock === null || provBlock >= scanBlock) ? provBlock : scanBlock;
+      const coalescedS = provBlock !== null && scanBlock !== null && provBlock > scanBlock &&
+        Array.isArray(prov?.providers) && prov.providers.length >= 2 &&
+        typeof prov?.blockTimestampS === "bigint" && (scanBlockS === null || prov.blockTimestampS >= scanBlockS)
+        ? prov.blockTimestampS
+        : null;
+      const nowS = coalescedS ?? scanBlockS ?? (typeof guarded.oracle.nowS === "bigint" && guarded.oracle.nowS > 0n ? guarded.oracle.nowS : null);
       if (nowS === null) return settle(plan, { qualified: false, reason: "EVIDENCE_BLOCK_TIME_MISSING" });
       try {
-        const { nowMs: _pcClockNeverUsed, ...inputs } = entry.oracle;
+        const { nowMs: _pcClockNeverUsed, ...inputs } = guarded.oracle;
         const built = buildOracleLagEvidence({ ...inputs, nowS });
         const att = attachVerifiedOracleLagEvidence(plan, built);
+        const nextPlan = att.qualified && attestedBlock !== null ? { ...att.plan, minBlockNumber: attestedBlock } : (att.qualified ? att.plan : plan);
         const summary = { divergenceBps: built.divergenceBps, chainlinkAgeS: built.chainlinkAgeS, pythAgeS: built.pythAgeS, reasons: built.reasons };
-        return settle(att.qualified ? att.plan : plan, { qualified: att.qualified, reason: att.qualified ? null : att.reason || "ORACLE_EVIDENCE_UNVERIFIED", summary });
+        return settle(nextPlan, { qualified: att.qualified, reason: att.qualified ? null : att.reason || "ORACLE_EVIDENCE_UNVERIFIED", summary });
       } catch (err) {
         return settle(plan, { qualified: false, reason: String(err?.code || "ORACLE_EVIDENCE_ERROR"), detail: errText(err).slice(0, 160) });
       }
@@ -935,7 +970,10 @@ export function applyOracleRebaseEvidenceGates({ candidates = [], scans = [], ev
 }
 
 /** Status view of one simulation verdict: the record as supplied, its two addresses masked like every other status address. */
-const simulationStatusView = (r) => (r?.simulation ? { simulation: { ...r.simulation, from: maskAddress(r.simulation.from), to: maskAddress(r.simulation.to) } } : r);
+const simulationStatusView = (r) => {
+  const g = guardSimulationResult(r);
+  return g.simulation ? { simulation: { ...g.simulation, from: maskAddress(g.simulation.from), to: maskAddress(g.simulation.to) } } : g;
+};
 
 /** Status view of an evidence-gate pass (Sets/Maps flattened). */
 export function summarizeOracleEvidenceGate(g) {
@@ -1656,11 +1694,15 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       // it gets no probe, so it never reaches a real network: every oracle-lag plan is refused ONCHAIN_UNATTESTED.
       const lagLive = !args.offlineSample && cfg.oracleLag.enabled && Boolean(cfg.oracleLag.feedsFile) && cfg.oracleLag.rpcUrls?.length > 0;
       const lagProbes = deps.oracleEvidenceProbes ?? (deps.rpcFactory || !lagLive ? [] : oracleLagEvidenceProbes(cfg.oracleLag.rpcUrls, { fetchImpl: deps.fetchImpl ?? globalThis.fetch }));
-      const oracleEvidence = deps.oracleEvidence ?? liveOracleLagEvidenceFromConfig({
+      const lagPlanBuilder = lagLive ? oracleLagSimPlanBuilder(env) : null;
+      const oracleLagCoalesced = deps.oracleLagCoalesced ?? (lagLive && !deps.oracleEvidence && !deps.simulationEvidence
+        ? createCoalescedOracleLagSource({ cfg: cfg.oracleLag, probes: lagProbes, buildPlan: lagPlanBuilder, refStream: () => refStream, now })
+        : null);
+      const oracleEvidence = oracleLagCoalesced ? null : (deps.oracleEvidence ?? liveOracleLagEvidenceFromConfig({
         cfg: cfg.oracleLag, sample: args.offlineSample, fetchImpl: deps.fetchImpl ?? globalThis.fetch, probes: lagProbes, refStream: () => refStream, now,
-      });
+      }));
       // W69: the live simulation supplier, on the same per-provider read clients (read-only; nothing is signed or sent)
-      const simulationEvidence = deps.simulationEvidence ?? (lagLive ? createLiveOracleLagSimulationSource({ probes: lagProbes, buildPlan: oracleLagSimPlanBuilder(env), now }) : null);
+      const simulationEvidence = oracleLagCoalesced ? null : (deps.simulationEvidence ?? (lagLive ? createLiveOracleLagSimulationSource({ probes: lagProbes, buildPlan: lagPlanBuilder, now }) : null));
       const lastAlerts = new Map();
       const rateHistory = new Map();
       const decimalsCache = deps.decimalsCache ?? new Map();
@@ -1711,6 +1753,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
             live,
             oracleEvidence,
             simulationEvidence,
+            oracleLagCoalesced,
             headLivenessFor: deps.headLivenessFor ?? null,
           });
         },
