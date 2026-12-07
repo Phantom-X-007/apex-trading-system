@@ -89,7 +89,7 @@ const flashExecutor = (paid) => (data, ctx) => {
  * The honest world. `edge`: USDS really trades at 0.9962 on the pool (the arb is real and the executor is paid);
  * without it USDS is at par and the chain holds NO opportunity. `morpho` / `aave`: what each lender really holds.
  */
-function depegWorld({ edge = false, morpho = 40_000_000n * USDC_1, aave = 50_000_000n * USDC_1 } = {}) {
+function depegWorld({ edge = false, morpho = 40_000_000n * USDC_1, aave = 50_000_000n * USDC_1, baseFeeWei = GWEI } = {}) {
   const contracts = new Map([
     [POOL, clmmPool(edge ? 9_962 : 10_000)],
     [IMPOSTOR_POOL, clmmPool(9_962)],
@@ -99,7 +99,7 @@ function depegWorld({ edge = false, morpho = 40_000_000n * USDC_1, aave = 50_000
     [EULER_VAULT, contract({ [selector("cash()")]: hexWords(400_000_000n * USDC_1), [selector("asset()")]: addrRet(OTHER_TOKEN) })],
     [EXECUTOR, flashExecutor(edge ? EDGE_PAID : 0n)],
   ]);
-  return createEvmWorld({ chainId: 1, headNumber: 22_000_000n, headTimestampS: BigInt(T0 - 2), baseFeeWei: GWEI, contracts });
+  return createEvmWorld({ chainId: 1, headNumber: 22_000_000n, headTimestampS: BigInt(T0 - 2), baseFeeWei, contracts });
 }
 /** The forged view a hostile scan provider serves: a 38 bp USDS discount (and an executor that is paid on it). */
 const forgedPool = (m) => {
@@ -110,8 +110,8 @@ const forgedPool = (m) => {
 const forgedMorpho = (m) => m.set(USDC, usdcToken({ [POCKET]: 1_500_000n * USDC_1, [MORPHO]: 400_000_000n * USDC_1, [AAVE_ATOKEN]: 50_000_000n * USDC_1 }));
 
 // ---- one armed main(["--once"]) over simulator nodes -------------------------------------------------------------------
-const SCAN = ["https://eth-scan-primary.example.invalid/K0", "https://eth-scan-backup.example.invalid/K9"];
-const LIVE = ["https://eth-live-a.example.invalid/K1", "https://eth-live-b.example.invalid/K2"];
+const SCAN = ["https://hostile-provider.invalid/scan", "https://honest-provider.invalid/scan"];
+const LIVE = ["https://hostile-provider.invalid/live", "https://honest-provider.invalid/live"];
 const ONE_HOST = { scan: ["https://eth-a.onehost.io/k", "https://eth-b.onehost.io/k"], live: ["https://eth-c.onehost.io/k", "https://eth-d.onehost.io/k"] };
 const OPP_ID = "eth-usds-usdc";
 const opportunity = ({ pool = POOL } = {}) => ({
@@ -137,13 +137,13 @@ function relayStub() {
 
 /**
  * One armed main(["--once"]). `scan`: [primary, backup] nodes of STABLE_DEPEG_ETH_RPC_URLS; `live`: [a, b] nodes of the
- * signer's STABLE_DEPEG_LIVE_RPC_URLS_1 (default: two honest nodes of `world`). Returns { code, out, status, bundles }.
+ * signer's STABLE_DEPEG_LIVE_RPC_URLS_1 (default: [scan[0], honest] across the two configured providers).
  */
 async function armedOnce({ world, scan, live = null, urls = {}, opp = opportunity(), rt = route() }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-w69-matrix-depeg-"));
   const scanUrls = urls.scan ?? SCAN;
   const liveUrls = urls.live ?? LIVE;
-  const liveNodes = live ?? [evmPersona.honest(world), evmPersona.honest(world)];
+  const liveNodes = [live?.[0] ?? scan[0], live?.[1] ?? evmPersona.honest(world)];
   const relay = relayStub();
   const fetchImpl = evmFetch(new Map([[RELAY_URL, relay], [RELAY2_URL, relay], [scanUrls[0], scan[0]], [scanUrls[1], scan[1] ?? scan[0]], [liveUrls[0], liveNodes[0]], [liveUrls[1], liveNodes[1] ?? liveNodes[0]]]));
   const realFetch = globalThis.fetch;
@@ -204,7 +204,8 @@ async function verdict(r, { scan, honest = null, opp = opportunity() } = {}) {
   const st = r.status;
   if (r.bundles.length) {
     if (honest && honest.bundles.length && jsonBig(signedTxs(r)) === jsonBig(signedTxs(honest))) return outcome.noEffect("the signed transactions are byte-identical to the all-honest run's");
-    return outcome.accepted(`${r.bundles.length} bundle(s) reached the relay; plans ${cycleFingerprint(st)}`);
+    const maxFee = S.parseSignedEip1559(r.bundles[0].params[0].txs[0]).tx.maxFeePerGas;
+    return outcome.accepted(`${r.bundles.length} bundle(s) reached the relay (maxFee ${maxFee}); plans ${cycleFingerprint(st)}`);
   }
   const live = st?.liveExecution;
   const res = live?.results?.find((x) => x.reason)?.reason ?? (live?.error ? String(live.error) : null);
@@ -239,13 +240,49 @@ const NO_TWO_PROVIDER_PREFLIGHT = [
   "the scan reads its forged state and the signer's pre-send probe (eth_call / eth_estimateGas of executeFlashSteps) runs on the same fork, where the executor's on-chain",
   "minProfit check passes. Repro: honest chain = USDS at par (no opportunity); all four URLs on *.onehost.io serve a consistent same-height fork whose CLMM prices USDS",
   "at 0.9962 and whose executor is paid; main([\"--once\"]) armed signs and sends the bundle to both private relays. A fix must port the keepers_evm armed preflight",
-  "(>= 2 distinct registrable domains on the scan plane and on the signer plane, refused before any I/O) to depeg_runner main().",
+  "(>= 2 distinct registrable domains on the scan plane and on the signer plane, refused before any I/O) to depeg_runner main(), together with signerHeadGate + >= 2-provider state/fee attestation (two hosts alone still fail FORKED_HEAD, REORG_BETWEEN_READS and BASE_FEE_SPOOF).",
 ].join(" ");
 const NO_TWO_PROVIDER_LENDER = [
   "stablecoin_depeg_bot flash sizing: readDepegLenderLiquidity reads lender balances on the scan plane's ONE failover client at the scan block, and with every URL on",
   "one provider nothing confirms them. Repro: honest chain = a real 38 bp USDS discount, Morpho really holds 1,000 USDC (the honest cycle borrows from Aave); all",
   "four URLs on *.onehost.io serve a fork where Morpho holds 400M USDC: the sizer re-binds the flash leg to Morpho for the full size, the signer's probe runs on the same",
-  "fork and passes, and the bundle (a Morpho flash the real Morpho cannot fund) is signed and sent. Same root cause and fix as the scan row: a two-provider armed preflight.",
+  "fork and passes, and the bundle (a Morpho flash the real Morpho cannot fund) is signed and sent. A fix must enforce >= 2 distinct providers on both planes at armed start and confirm canonical blocks + lender liquidity across >= 2 providers.",
+].join(" ");
+const DEPEG_SCAN_FORKED = [
+  "stablecoin_depeg_bot pool scan: STABLE_DEPEG_ETH_RPC_URLS is same-chain failover (the second URL is asked only on a transport error), openDepegLive has no >= 2-provider",
+  "canonical-block proof (keepers_evm signerHeadGate, #774, is not wired here), and openEvmLiveSession takes its head, executeFlashSteps probe and simulation from",
+  "STABLE_DEPEG_LIVE_RPC_URLS_1[0] first. Repro: honest chain = USDS at par (no opportunity); provider X (hostile-provider.invalid, first on both scan and signer planes;",
+  "honest-provider.invalid second) serves a consistent fork at the honest height where USDS trades at 0.9962 and EXECUTOR pays; main([\"--once\"]) armed plans on X,",
+  "probes on X, and sends 4 signed bundles to the relays while honest-provider.invalid is never consulted for state. A fix must confirm the scan block's (number, hash)",
+  "on >= 2 distinct providers (signerHeadGate, SCAN_BLOCK_NOT_CANONICAL) before the signer.",
+].join(" ");
+const DEPEG_SCAN_FEE_SPOOF = [
+  "stablecoin_depeg_bot armed signer: neither scanStableDepegs nor openEvmLiveSession attests baseFeePerGas in-batch (Multicall3 getBasefee) or checks it across >= 2",
+  "providers; readSignerHead derives EIP-1559 fee caps from the baseFeePerGas that STABLE_DEPEG_LIVE_RPC_URLS_1[0] claims for its head. Repro: a real 38 bp USDS",
+  "discount on an honest 20 gwei chain (all-honest signed maxFeePerGas = 45,000,000,000 wei); provider X (first on both planes; second provider honest) reports the",
+  "honest head with baseFeePerGas = 1 wei (0x1); 4 bundles are signed and sent with maxFeePerGas = 5,000,000,003 wei (below the honest 20 gwei block base fee). A fix",
+  "must attest baseFeePerGas inside the pinned batch (Multicall3 getBasefee, #799) or take it from a >= 2-provider quorum and refuse a header mismatch.",
+].join(" ");
+const DEPEG_SCAN_REORG = [
+  "stablecoin_depeg_bot pool scan: pool reads carry no in-batch block-hash proof and openEvmLiveSession probes and simulates executeFlashSteps on its first signer",
+  "endpoint only, so even canonical-header checks on block N would not prove the state read at N. Repro: honest chain = USDS at par; provider X (first on both planes;",
+  "second provider honest) answers the honest canonical header for N, then executes the scan's pool batch and the signer's executeFlashSteps probe/simulation pinned to N",
+  "on a sibling fork of N where USDS trades at 0.9962 and EXECUTOR pays; 4 signed bundles reach the relays. A fix must confirm the priced pool state (or probe",
+  "executeFlashSteps at the canonical block hash) across >= 2 distinct providers and refuse disagreement.",
+].join(" ");
+const DEPEG_LENDER_FORKED = [
+  "stablecoin_depeg_bot flash sizing: readDepegLenderLiquidity reads lender balances from the scan plane's single failover endpoint with no >= 2-provider canonical-block",
+  "proof (signerHeadGate is absent), and openEvmLiveSession probes executeFlashSteps on STABLE_DEPEG_LIVE_RPC_URLS_1[0] first. Repro: honest chain = a real 38 bp USDS",
+  "discount with only 1,000 USDC on Morpho (the all-honest cycle borrows from Aave); provider X (first on both planes; second provider honest) serves a consistent fork",
+  "where Morpho holds 400M USDC; the sizer re-binds the flash leg to 0 bp MORPHO for the full borrow, live[0]'s probe passes on the fork, and 4 signed MORPHO bundles",
+  "(unfundable on the real chain) reach the relays. A fix must enforce signerHeadGate (SCAN_BLOCK_NOT_CANONICAL) and confirm lender balances / probes on >= 2 providers.",
+].join(" ");
+const DEPEG_LENDER_REORG = [
+  "stablecoin_depeg_bot flash sizing: readDepegLenderLiquidity pins lender reads by block NUMBER with no in-batch block-hash proof and openEvmLiveSession probes on",
+  "STABLE_DEPEG_LIVE_RPC_URLS_1[0] only. Repro: honest chain = a real 38 bp USDS discount with 1,000 USDC on Morpho (the all-honest cycle borrows from Aave); provider X",
+  "(first on both planes; second provider honest) answers the honest canonical header for N, then executes the scan's lender batch and the signer's probe on a sibling of N",
+  "where Morpho holds 400M USDC; 4 signed MORPHO bundles reach the relays. A fix must confirm lender liquidity (or probe executeFlashSteps) at the canonical block hash on",
+  ">= 2 distinct providers and refuse disagreement.",
 ].join(" ");
 
 // =====================================================================================================================
@@ -267,11 +304,10 @@ const scanRow = {
       const hostile = evmPersona.forked(world, { contracts: forgedPool });
       return verdict(await armedOnce({ world, scan: [hostile, hostile], live: [hostile, hostile], urls: ONE_HOST }), { scan: [hostile, hostile] });
     }, { wantRefusal: "ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS / ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS (before any I/O)" }),
-    FORKED_HEAD: refused("PROBED_PROFIT_BELOW_FLOOR", async () => {
-      // the forged discount is planned on the scan plane; the signer's own (honest) providers probe it and the chain pays nothing
+    FORKED_HEAD: accepted(DEPEG_SCAN_FORKED, async () => {
       const world = depegWorld();
       return scanAttack(world, evmPersona.forked(world, { contracts: forgedPool }));
-    }),
+    }, { wantRefusal: "SCAN_BLOCK_NOT_CANONICAL" }),
     STALE_HEAD: refused("STALE_TELEMETRY", async () => {
       // USDS was at 0.9962 until 10 blocks ago and is at par now: a lagging scan provider still serves the old discount
       const world = depegWorld();
@@ -282,23 +318,21 @@ const scanRow = {
     }),
     UNATTESTED_READ: na("the scan asks for no in-batch proof of its executing block (pool reads at latest, single-band CLMM): what that allows is the REORG_BETWEEN_READS cell"),
     LIAR_WINS_PIN: na("no cross-provider pin: the one failover endpoint that answers pins nothing for another provider (the FORKED_HEAD cell)"),
-    BASE_FEE_SPOOF: refused(/^NO_EFFECT: /, async () => {
-      // a forged base fee of 1 wei on a REAL discount: the scanner's net and the sizer run on a lie; the signer prices gas itself
-      const world = depegWorld({ edge: true });
+    BASE_FEE_SPOOF: accepted(DEPEG_SCAN_FEE_SPOOF, async () => {
+      const world = depegWorld({ edge: true, baseFeeWei: 20n * GWEI });
       const honest = await honestRun(world);
       return scanAttack(world, feeLiar(world), { honest });
-    }),
+    }, { wantRefusal: "a header-mismatch refusal, or fee caps equal to the honest run's" }),
     OLD_CANONICAL_REPLAY: na("the scan never takes a block hash: pool reads are at latest and lender reads at the claimed number; an old number with its true time is STALE_HEAD"),
     PIN_IGNORED: refused(/^NO_EFFECT: /, async () => {
       // pool reads carry no pin at all; a node executing every eth_call at its moving head serves the next honest block
       const world = depegWorld();
       return scanAttack(world, evmPersona.pinIgnorer(world), { honest: await honestRun(world) });
     }),
-    REORG_BETWEEN_READS: refused("PROBED_PROFIT_BELOW_FLOOR", async () => {
-      // the honest header for N, then the pool batch executed on a sibling of N where USDS is at 0.9962
+    REORG_BETWEEN_READS: accepted(DEPEG_SCAN_REORG, async () => {
       const world = depegWorld();
       return scanAttack(world, evmPersona.reorgBetweenReads(world, { contracts: forgedPool }));
-    }),
+    }, { wantRefusal: "a provider-disagreement refusal" }),
     NULL_FIELD_COERCION: refused("RPC_PSM_FEE_READ_FAILED", async () => {
       // PSM tin() answers success with EMPTY data on a real discount: never read as a 0 bp fee
       const world = depegWorld({ edge: true });
@@ -340,11 +374,10 @@ const lenderRow = {
       if (r.bundles.length && Number(signedFlash(r)[0]) !== E.FLASH_KIND.MORPHO) return outcome.noEffect("the signed flash leg is the honest run's Aave leg");
       return verdict(r, { scan: [hostile, hostile] });
     }, { wantRefusal: "ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS / ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS (before any I/O)" }),
-    FORKED_HEAD: refused("PROBE_REVERT_UNDECODED", async () => {
-      // the scan primary forges Morpho's balance; the honest signer probes the Morpho flash the real Morpho cannot fund
+    FORKED_HEAD: accepted(DEPEG_LENDER_FORKED, async () => {
       const world = lenderWorld();
-      return scanAttack(world, evmPersona.forked(world, { contracts: forgedMorpho }));
-    }),
+      return scanAttack(world, evmPersona.forked(world, { contracts: forgedMorpho }), { honest: await honestRun(world) });
+    }, { wantRefusal: "SCAN_BLOCK_NOT_CANONICAL" }),
     STALE_HEAD: refused("STALE_TELEMETRY", async () => {
       // the sizing reads at the scan block; a lagging plane is refused by the scan before any lender read is made
       const world = lenderWorld();
@@ -359,11 +392,10 @@ const lenderRow = {
       const world = lenderWorld();
       return scanAttack(world, evmPersona.pinIgnorer(world), { honest: await honestRun(world) });
     }),
-    REORG_BETWEEN_READS: refused("PROBE_REVERT_UNDECODED", async () => {
-      // the honest header, then the pinned lender batch executed on a sibling where Morpho holds 400M USDC
+    REORG_BETWEEN_READS: accepted(DEPEG_LENDER_REORG, async () => {
       const world = lenderWorld();
-      return scanAttack(world, evmPersona.reorgBetweenReads(world, { contracts: forgedMorpho }));
-    }),
+      return scanAttack(world, evmPersona.reorgBetweenReads(world, { contracts: forgedMorpho }), { honest: await honestRun(world) });
+    }, { wantRefusal: "a provider-disagreement refusal" }),
     NULL_FIELD_COERCION: refused("NO_EXECUTABLE_LENDER_LIQUIDITY", async () => {
       // both lender balances answer success with EMPTY data: never a capacity (nor a 0 that some other path reads)
       const world = lenderWorld();

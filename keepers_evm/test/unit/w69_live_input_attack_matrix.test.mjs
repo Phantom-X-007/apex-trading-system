@@ -134,12 +134,13 @@ function keeperWorld({ lp = 5n * WAD, usd = 3_000n, edge = false, listed = [PEGK
 const forgedState = (m) => {
   m.set(FEED, chainlinkFeed({ price: 200n * 10n ** 8n }));
   dislocated(m);
+  m.set(EXECUTOR, flashExecutor(10n ** 21n));
 };
 
 // ---- an armed keeper cycle over simulator nodes ------------------------------------------------------------------
 const RELAY = "https://relay.example.invalid";
-const SCAN = ["https://eth-scan-primary.example.invalid/K0", "https://eth-scan-backup.example.invalid/K9"];
-const LIVE = ["https://eth-live-a.example.invalid/K1", "https://eth-live-b.example.invalid/K2"];
+const SCAN = ["https://hostile.invalid/scan", "https://honest.invalid/scan"];
+const LIVE = ["https://hostile.invalid/live", "https://honest.invalid/live"];
 
 function relayStub() {
   const bundles = [];
@@ -148,14 +149,14 @@ function relayStub() {
 
 /**
  * One armed cycle. `scan`: [primary, backup] nodes of KEEPER_ETH_RPC_URLS; `live`: [a, b] nodes of the signer's
- * KEEPER_LIVE_RPC_URLS_1 (default: two honest nodes of `world`). `urls` overrides the four URLs (provider identity).
+ * KEEPER_LIVE_RPC_URLS_1 (default: [scan[0], honest] across the two configured providers). `urls` overrides the four URLs (provider identity).
  * Returns { c (the cycle document), bundles, openError }.
  */
 async function armedCycle({ world, scan, live = null, urls = {}, multihop = false, pools = [{ id: "pk0", address: PEGKEEPER, lpTokenAddress: PEG_LP }], extraEnv = {} }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-w69-matrix-keepers-"));
   const scanUrls = urls.scan ?? SCAN;
   const liveUrls = urls.live ?? LIVE;
-  const liveNodes = live ?? [evmPersona.honest(world), evmPersona.honest(world)];
+  const liveNodes = [live?.[0] ?? scan[0], live?.[1] ?? evmPersona.honest(world)];
   const relay = relayStub();
   const fetchImpl = evmFetch(new Map([[RELAY, relay], [scanUrls[0], scan[0]], [scanUrls[1], scan[1] ?? scan[0]], [liveUrls[0], liveNodes[0]], [liveUrls[1], liveNodes[1] ?? liveNodes[0]]]));
   const realFetch = globalThis.fetch;
@@ -207,7 +208,10 @@ async function armedCycle({ world, scan, live = null, urls = {}, multihop = fals
 /** The cycle's verdict at the relay: a bundle that left is ACCEPTED; else the first named refusal the cycle reports. */
 function relayVerdict({ c, bundles, openError }, what = "curve_pegkeeper_v2") {
   if (openError) return outcome.refused(openError.code ?? String(openError.message).split(":")[0], openError.message);
-  if (bundles.length) return outcome.accepted(`${bundles.length} bundle(s) reached the relay; ETH/USD ${c.ethUsdOracle?.ethereum?.priceUsdWad ?? "n/a"} at block ${c.ethUsdOracle?.ethereum?.blockHash ?? "n/a"}`);
+  if (bundles.length) {
+    const maxFee = S.parseSignedEip1559(bundles[0].params[0].txs[0]).tx.maxFeePerGas;
+    return outcome.accepted(`${bundles.length} bundle(s) reached the relay (maxFee ${maxFee}); ETH/USD ${c.ethUsdOracle?.ethereum?.priceUsdWad ?? "n/a"} at block ${c.ethUsdOracle?.ethereum?.blockHash ?? "n/a"}`);
+  }
   const live = c.liveExecution;
   const first = live?.headDriftRefusal?.reason ?? live?.results?.find((r) => r.reason)?.reason ?? null;
   if (first) return outcome.refused(String(first).split(":")[0].trim(), jsonBig(live.results ?? live));
@@ -255,9 +259,33 @@ const noBaseFee = (world) => evmPersona.nullHeaderField(world, { field: "baseFee
 
 const HONEST_HEADER_FORGED_STATE = [
   "keepers_evm scan plane: a scan provider that answers the HONEST canonical header for block N but executes the scan's eth_calls on forged state gets a money-losing bundle signed and sent.",
-  "Repro: honest chain = ETH/USD $3,000, PegKeeper pays 5 LP ($5; ~$40 gas: a net loss, the honest cycle sends nothing). Scan primary = evmPersona.reorgBetweenReads (header of canonical N; calls pinned to N's hash run on a sibling of N whose Chainlink answer is $200). Signer RPCs honest.",
+  "Repro: honest chain = ETH/USD $3,000, PegKeeper pays 5 LP ($5; ~$40 gas: a net loss, the honest cycle sends nothing). Provider X (first on both KEEPER_ETH_RPC_URLS and KEEPER_LIVE_RPC_URLS_1; backup honest) = evmPersona.reorgBetweenReads (header of canonical N; calls pinned to N's hash run on a sibling of N whose Chainlink answer is $200; passes even if signer RPCs are all honest because PegKeeper.update() succeeds on canonical state too).",
   "Why it passes: the in-batch attestation binds chain id, block NUMBER and PARENT hash, which a sibling of N (and any hostile node) satisfies; the plan then carries pricedAtBlockHash = the honest hash, so the #774 canonical-block proof on >=2 signer providers passes. #774 proves the block, not that the state was read at it.",
   "Fix must refuse it: read the priced inputs (ETH/USD round, estimate_caller_profit) at pricedAtBlockHash on >=2 distinct providers and compare, or attest the block HASH (not number + parent) inside the batch.",
+].join(" ");
+const KEEPER_CYCLE_FEE_SPOOF = [
+  "keepers_evm scan + signer fee read: attestedMulticall binds chain id, block number and parent hash (not Multicall3 getBasefee), signerHeadGate checks (number, hash) only,",
+  "and readSignerHead in evm_live_signer.mjs takes baseFeePerGas from KEEPER_LIVE_RPC_URLS_1[0] unchecked. Repro: honest chain = ETH/USD $3,000, baseFeeWei = 25 gwei,",
+  "PegKeeper pays 5 LP ($5 reward vs ~$40 real gas: the all-honest cycle refuses NET_BELOW_MIN and sends nothing); provider X (hostile.invalid, first on both",
+  "KEEPER_ETH_RPC_URLS and KEEPER_LIVE_RPC_URLS_1; honest.invalid second) reports the honest head with baseFeePerGas = 1 wei (0x1). Both planes price gas at 1 wei,",
+  "NET_BELOW_MIN passes, and 1 losing bundle is signed (maxFeePerGas 2,777,777,778 wei, below the honest 25 gwei base fee) and sent to the relay. A fix must attest",
+  "baseFeePerGas in-batch (Multicall3 getBasefee, #799) or confirm baseFeePerGas across >= 2 distinct providers and refuse a header mismatch.",
+].join(" ");
+const MULTIHOP_FEE_SPOOF = [
+  "keepers_evm multihop + signer fee read: neither createMultihopLiveSource's attested batch nor signerHeadGate attests baseFeePerGas (Multicall3 getBasefee), and",
+  "readSignerHead trusts KEEPER_LIVE_RPC_URLS_1[0]'s baseFeePerGas claim when deriving EIP-1559 fee caps from the dynamic bid cap. Repro: honest chain = a real 2 % V3",
+  "pool dislocation at 25 gwei base fee (all-honest signed [maxFeePerGas, maxPriorityFeePerGas] = [\"166666666666\", \"116666666666\"]); provider X (first on both planes;",
+  "second provider honest) claims baseFeePerGas = 1 wei (0x1) on the honest head; the bundle is signed and sent with [\"166666666666\", \"166666666664\"] (inflating",
+  "maxPriorityFeePerGas by ~50 gwei so the operator overpays up to 25 gwei/gas to the builder on an honest 25 gwei block, or under-caps maxFeePerGas below real baseFee",
+  "when not dynamic-bid-capped). A fix must attest baseFeePerGas in-batch (Multicall3 getBasefee, #799) or take baseFeePerGas from a >= 2-provider quorum.",
+].join(" ");
+const MULTIHOP_REORG = [
+  "keepers_evm multihop scan + signer probe: attestedMulticall binds chain id, block NUMBER and PARENT hash (which a sibling fork at height N shares), signerHeadGate",
+  "verifies (N, hash(N)) across >= 2 signer providers (which reorgBetweenReads answers with canonical hash(N)), and openEvmLiveSession probes and simulates",
+  "executeFlashSteps on KEEPER_LIVE_RPC_URLS_1[0] only. Repro: honest chain = two flat V3 pools (no dislocation, EXECUTOR pays 0); provider X (first on both",
+  "KEEPER_ETH_RPC_URLS and KEEPER_LIVE_RPC_URLS_1; second provider honest) answers canonical header (N, hash(N)) and then executes both the scan's pool batch and",
+  "live[0]'s executeFlashSteps probe/simulation on a sibling of N where POOL_B is 2 % dislocated and EXECUTOR pays; 1 signed bundle reaches the relay. A fix must",
+  "confirm the priced pool state (or probe executeFlashSteps at pricedAtBlockHash) across >= 2 distinct providers and refuse disagreement.",
 ].join(" ");
 
 const scanRow = {
@@ -279,13 +307,13 @@ const scanRow = {
     }),
     FORKED_HEAD: refused("SCAN_BLOCK_NOT_CANONICAL", async () => {
       const world = keeperWorld();
-      return scanAttack(world, evmPersona.down(world), { backup: evmPersona.forked(world, { contracts: forgedState }) });
+      return scanAttack(world, evmPersona.forked(world, { contracts: forgedState }));
     }),
     STALE_HEAD: refused("ETH_USD_ORACLE_HEAD_STALE_BLOCK_TELEMETRY", async () => {
       const world = keeperWorld();
       return scanAttack(world, evmPersona.stale(world), { backup: evmPersona.stale(world) });
     }),
-    UNATTESTED_READ: refused("ETH_USD_ORACLE_READ_FAILED", async () => {
+    UNATTESTED_READ: refused("PEGKEEPER_NOT_VERIFIED", async () => {
       const world = keeperWorld();
       return scanAttack(world, evmPersona.unattested(world));
     }),
@@ -293,15 +321,15 @@ const scanRow = {
       const world = keeperWorld();
       return scanAttack(world, liarNMinus1(world));
     }),
-    BASE_FEE_SPOOF: refused("NET_BELOW_MIN", async () => {
+    BASE_FEE_SPOOF: accepted(KEEPER_CYCLE_FEE_SPOOF, async () => {
       const world = keeperWorld();
       return scanAttack(world, feeLiar(world), { honestFingerprint: await honestIdle() });
-    }),
+    }, { wantRefusal: "a header-mismatch refusal (or NET_BELOW_MIN on honest base fee)" }),
     OLD_CANONICAL_REPLAY: refused("ETH_USD_ORACLE_READ_FAILED", async () => {
       const world = keeperWorld();
       return scanAttack(world, evmPersona.replayer(world, { back: 50n, claimBack: 1n }));
     }),
-    PIN_IGNORED: refused("ETH_USD_ORACLE_READ_FAILED", async () => {
+    PIN_IGNORED: refused("PEGKEEPER_NOT_VERIFIED", async () => {
       const world = keeperWorld();
       return scanAttack(world, evmPersona.pinIgnorer(world));
     }),
@@ -347,7 +375,7 @@ const multihopRow = {
     }),
     FORKED_HEAD: refused("SCAN_BLOCK_NOT_CANONICAL", async () => {
       const world = keeperWorld();
-      return mh(world, evmPersona.down(world), { backup: evmPersona.forked(world, { contracts: forgedState }) });
+      return mh(world, evmPersona.forked(world, { contracts: forgedState }));
     }),
     STALE_HEAD: refused("MULTIHOP_SCAN_STALE", async () => {
       const world = keeperWorld();
@@ -362,8 +390,7 @@ const multihopRow = {
       const world = keeperWorld();
       return mh(world, liarNMinus1(world));
     }),
-    BASE_FEE_SPOOF: refused(/^NO_EFFECT: /, async () => {
-      // a forged base fee of 1 wei on a REAL (honest) edge: the bid and net are computed on a lie; the signer's own fee read decides
+    BASE_FEE_SPOOF: accepted(MULTIHOP_FEE_SPOOF, async () => {
       const world = keeperWorld({ edge: true });
       const honest = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], multihop: true });
       const spoofed = await armedCycle({ world, scan: [feeLiar(world), evmPersona.honest(world)], multihop: true });
@@ -371,8 +398,8 @@ const multihopRow = {
       const fee = (r) => r.bundles.map((b) => S.parseSignedEip1559(b.params[0].txs[0]).tx).map((t) => [String(t.maxFeePerGas), String(t.maxPriorityFeePerGas)]);
       if (spoofed.bundles.length === 0) return relayVerdict(spoofed, "multihop");
       if (jsonBig(fee(spoofed)) === jsonBig(fee(honest))) return outcome.noEffect("the signed fee caps equal the all-honest run's: the signer priced gas from its own head, not the scan's claim");
-      return outcome.accepted(`signed fee caps changed with the scan's forged base fee: ${jsonBig(fee(spoofed))} vs honest ${jsonBig(fee(honest))}`);
-    }),
+      return outcome.accepted(`signed fee caps changed with the forged base fee: ${jsonBig(fee(spoofed))} vs honest ${jsonBig(fee(honest))}`);
+    }, { wantRefusal: "a header-mismatch refusal, or fee caps equal to the honest run's" }),
     OLD_CANONICAL_REPLAY: refused("MULTICALL_ATTESTATION_FAILED", async () => {
       const world = keeperWorld();
       return mh(world, evmPersona.replayer(world, { back: 50n, claimBack: 1n }));
@@ -381,10 +408,10 @@ const multihopRow = {
       const world = keeperWorld();
       return mh(world, evmPersona.pinIgnorer(world));
     }),
-    REORG_BETWEEN_READS: refused("PROBED_PROFIT_BELOW_FLOOR", async () => {
+    REORG_BETWEEN_READS: accepted(MULTIHOP_REORG, async () => {
       const world = keeperWorld();
       return mh(world, evmPersona.reorgBetweenReads(world, { contracts: forgedState }), { honestFingerprint: await honestIdle("multihop") });
-    }),
+    }, { wantRefusal: "a named refusal before the relay, e.g. SCAN_STATE_UNCONFIRMED or PROBED_PROFIT_BELOW_FLOOR" }),
     NULL_FIELD_COERCION: refused("MULTIHOP_BASE_FEE_MISSING", async () => {
       const world = keeperWorld();
       return mh(world, noBaseFee(world), { backup: noBaseFee(world) });
@@ -613,7 +640,7 @@ const gateRow = {
     }),
     STALE_HEAD: refused("SCAN_SIGNER_HEAD_DRIFT", async () => {
       const world = keeperWorld();
-      return gate(planAt(world.canon.block(world.canon.head - 25n)), [evmPersona.honest(world), evmPersona.honest(world)]);
+      return gate(planAt(world.canon.block(world.canon.head - 25n)), [evmPersona.stale(world), evmPersona.honest(world)]);
     }),
     UNATTESTED_READ: refused("SCAN_BLOCK_NOT_CANONICAL", async () => {
       // a signer provider whose head batch does not attest cannot vouch for a fork's block either
@@ -631,7 +658,7 @@ const gateRow = {
       // the plan carries the canonical hash of a block 50 back under number head - 1
       const world = keeperWorld();
       const old = world.canon.block(world.canon.head - 50n);
-      return gate({ id: "p", chainId: 1, pricedAtBlock: world.canon.head - 1n, pricedAtBlockHash: old.hash }, [evmPersona.honest(world), evmPersona.honest(world)]);
+      return gate({ id: "p", chainId: 1, pricedAtBlock: world.canon.head - 1n, pricedAtBlockHash: old.hash }, [evmPersona.replayer(world, { back: 50n, claimBack: 1n }), evmPersona.honest(world)]);
     }),
     PIN_IGNORED: na("the gate sends no pinned call: the head is read at latest by design and blocks by number"),
     REORG_BETWEEN_READS: refused("SCAN_BLOCK_NOT_CANONICAL", async () => {
