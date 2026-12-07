@@ -1,5 +1,5 @@
 /**
- * W69 live-input attack matrix, sui_mev_bot (Lane B, tests only: no production file is touched).
+ * W69 live-input attack matrix, sui_mev_bot (Lane B).
  *
  * Every live on-chain reader of this bot against every attack class of tests/node/live_input_attack_sim.mjs, played
  * over the bot's own transport (createSuiStreamingTransport) on the Sui GraphQL simulator
@@ -23,7 +23,7 @@ import { createSuiKeeper, loadSuiConfig } from '../../sui_keeper.mjs';
 import { createSuiLiveCandidateProducer, validateSuiRouteRegistry } from '../../sui_live_candidate_producer.mjs';
 import { SUI_REGISTRY_LINEAGE_ORIGINALS, proveSuiRegistryOnChain } from '../../sui_registry_onchain_proof.mjs';
 import { createSuiStreamingTransport } from '../../sui_rpc.mjs';
-import { accepted, defineAttackMatrix, na, observe, outcome, refused } from '../../../tests/node/live_input_attack_sim.mjs';
+import { defineAttackMatrix, na, observe, outcome, refused } from '../../../tests/node/live_input_attack_sim.mjs';
 import { createSuiWorld, setLineage, suiFetch, suiPersona, suiRow } from '../../../tests/node/live_input_attack_sim_sui.mjs';
 
 globalThis.fetch = () => { throw new Error('network trap: this test is offline'); };
@@ -146,11 +146,6 @@ async function produce(nodes, honestWorld, opts = {}) {
   });
 }
 
-const ONE_ENDPOINT = [
-  'sui_mev_bot transport: createSuiStreamingTransport is same-chain FAILOVER, not a quorum. Every read (checkpoint head, multiGetObjects, packageVersions, and the dry run that follows) goes to the first verified endpoint that answers; a second URL is asked only on a transport error, and nothing compares two providers.',
-].join(' ');
-const PRODUCER_ONE_PROVIDER = `${ONE_ENDPOINT} Repro: honest chain = a sized LST route with staking rate 1.000000 (no edge: the producer skips it, SIZING_NET_PROFIT_BELOW_MINIMUM). Primary = a consistent fork whose Staking object reads rate 1.020228; backup honest and never consulted. The keeper's tick hands the fork's (fresh) checkpoint to the producer, which sizes a ~6,946 SUI flash loan for ~69.9 SUI of profit that does not exist and returns it as a candidate. A fix must read the head and the route objects on >=2 distinct providers and refuse disagreement (the #774 / #799 rule the EVM bots now apply).`;
-
 const producerRow = {
   id: 'sui_mev_bot/sui_live_candidate_producer.produce (keeper tick head -> route objects -> sized candidate)',
   decision: 'the registry route candidates (flash size, expected profit, object refs, checkpoint stamp) the keeper simulates, signs and sends',
@@ -164,15 +159,15 @@ const producerRow = {
     if (idle.seen?.entries.length !== 0 || idle.seen.describe.skipped[0]?.reason !== 'SIZING_NET_PROFIT_BELOW_MINIMUM') throw new Error(`no edge must be no candidate: ${producerFp(idle)}`);
   },
   cells: {
-    SINGLE_PROVIDER: accepted(PRODUCER_ONE_PROVIDER, async () => {
+    SINGLE_PROVIDER: refused('QUORUM_NEEDS_TWO_PROVIDERS', async () => {
       const w = producerWorld();
       const hostile = suiPersona.forked(w, { objects: forgedEdge });
       return produce([hostile, hostile], w, { urls: ONE_HOST });
-    }, { wantRefusal: 'a quorum refusal (fewer than 2 distinct providers)' }),
-    FORKED_HEAD: accepted(PRODUCER_ONE_PROVIDER, async () => {
+    }),
+    FORKED_HEAD: refused('CHECKPOINT_QUORUM_MISMATCH', async () => {
       const w = producerWorld();
       return produce([suiPersona.forked(w, { objects: forgedEdge }), suiPersona.honest(w)], w);
-    }, { wantRefusal: 'a provider-disagreement refusal' }),
+    }),
     STALE_HEAD: refused('STALE_CHECKPOINT', async () => {
       // 40 checkpoints (10 s) behind, its true old timestamp: the keeper refuses before the producer runs
       const w = producerWorld();
@@ -181,17 +176,17 @@ const producerRow = {
     UNATTESTED_READ: na('multiGetObjects asks for no proof of the checkpoint it read at; what that allows is the REORG_BETWEEN_READS and OLD_CANONICAL_REPLAY cells'),
     LIAR_WINS_PIN: na('no cross-provider pin exists: one failover endpoint serves the head and every read (the FORKED_HEAD cell)'),
     BASE_FEE_SPOOF: na('the producer prices no gas: the reference gas price feeds the keeper gas-price cache and the signer budget, outside this reader'),
-    OLD_CANONICAL_REPLAY: accepted('sui_mev_bot producer: nothing binds the head checkpoint the keeper reads to the object state multiGetObjects returns, and nothing checks a checkpoint digest against its timestamp. Repro: the edge (staking rate 1.020228) existed until 100 checkpoints ago and is gone (rate 1.000000 now). Primary presents the canonical checkpoint 100 back (its own sequence number and digest) under the current timestamp, and serves that old checkpoint\'s objects honestly; the keeper accepts the head (fresh by timestamp, first tick so no regression watermark) and the producer returns a sized candidate for the closed edge, stamped with the old sequence number and a fresh time. A fix must read objects at a pinned checkpoint and confirm that checkpoint (digest and timestamp) on a second provider.', async () => {
+    OLD_CANONICAL_REPLAY: refused('CHECKPOINT_QUORUM_MISMATCH', async () => {
       const w = producerWorld({ rate: (cp) => (cp.seq <= w.canon.head - 100n ? EDGE_RATE : FLAT_RATE) });
       return produce([suiPersona.replayer(w, { back: 100n }), suiPersona.honest(w)], w);
-    }, { wantRefusal: 'a checkpoint-mismatch or stale-state refusal' }),
+    }),
     PIN_IGNORED: na('the reader sends no checkpoint pin at all (multiGetObjects reads the provider\'s latest); an unpinned read is the REORG_BETWEEN_READS cell'),
-    REORG_BETWEEN_READS: accepted('sui_mev_bot producer: the head (fetchTickSnapshot) and the object read (multiGetObjects) are separate round trips, and multiGetObjects carries no checkpoint. Repro: primary answers the honest current checkpoint, then serves the route objects from a sibling state of that checkpoint whose Staking rate is 1.020228; the producer sizes a ~6,946 SUI loan on the forged rate and stamps it with the honest checkpoint. A fix must read objects pinned to the head checkpoint (GraphQL checkpoint-scoped reads) and compare them across >=2 providers.', async () => {
+    REORG_BETWEEN_READS: refused('OBJECT_QUORUM_MISMATCH', async () => {
       const w = producerWorld();
       return produce([suiPersona.skewed(w, { objects: forgedEdge }), suiPersona.honest(w)], w);
-    }, { wantRefusal: 'a provider-disagreement refusal' }),
-    NULL_FIELD_COERCION: refused('SIZING_STATE_UNREADABLE', async () => {
-      // on a real edge, the pool's reserve_lst answers null: never read as 0 (or as a size), the route is skipped
+    }),
+    NULL_FIELD_COERCION: refused('OBJECT_QUORUM_MISMATCH', async () => {
+      // on a real edge, the primary's pool reserve_lst answers null while the honest witness answers the reserve: quorum refuses the mismatch
       const w = producerWorld({ rate: () => EDGE_RATE });
       const liar = suiPersona.rowLiar(w, { name: 'null-reserve', edit: (raw, { id }) => (id === DEX ? { ...raw, asMoveObject: { contents: { ...raw.asMoveObject.contents, json: { ...raw.asMoveObject.contents.json, reserve_lst: null } } } } : raw) });
       return produce([liar, suiPersona.honest(w)], w);
@@ -201,8 +196,8 @@ const producerRow = {
       const w = producerWorld({ rate: () => EDGE_RATE, dexType: `${EVIL_PKG}::amm::Pool` });
       return produce([suiPersona.honest(w), suiPersona.honest(w)], producerWorld({ rate: () => EDGE_RATE }));
     }),
-    OMITTED_ROWS: refused('OBJECT_NOT_FOUND', async () => {
-      // the provider answers null for the Staking object (a page of the right length, one row omitted)
+    OMITTED_ROWS: refused('OBJECT_QUORUM_MISMATCH', async () => {
+      // the primary answers null for the Staking object while the honest witness returns it: quorum refuses the mismatch
       const w = producerWorld({ rate: () => EDGE_RATE });
       return produce([suiPersona.rowLiar(w, { name: 'omit-staking', edit: (raw, { id }) => (id === STAKING ? null : raw) }), suiPersona.honest(w)], w);
     }),
@@ -247,8 +242,6 @@ async function proof(nodes, { registry = COMMITTED, pin = PIN, urls = URLS } = {
     return p.ok ? outcome.accepted(`proof passed: ${p.packages} package(s), ${p.objects} object(s) in ${p.calls} read(s)`) : outcome.refused(p.problems[0].code, jsonBig(p.problems));
   });
 }
-const PROOF_ONE_PROVIDER = `${ONE_ENDPOINT} So the #790 armed-start proof is exactly as strong as the one endpoint that answers it.`;
-
 const proofRow = {
   id: 'sui_mev_bot/sui_registry_onchain_proof.proveSuiRegistryOnChain (armed-start lineage + object proof, #790)',
   decision: 'admits the route registry to the armed keeper (packages pinned to SUI_MEV_ALLOWED_PACKAGES, objects Shared of the declared type)',
@@ -260,15 +253,15 @@ const proofRow = {
     if (tampered.ok || tampered.problems[0].code !== 'OBJECT_TYPE_MISMATCH') throw new Error(`the honest chain must refuse the impostor: ${jsonBig(tampered)}`);
   },
   cells: {
-    SINGLE_PROVIDER: accepted(`${PROOF_ONE_PROVIDER} Repro: SUI_MEV_ALLOWED_PACKAGES also names EVIL (a look-alike package, its own v1 on chain: the honest proof refuses PACKAGE_LINEAGE_NOT_PINNED). Both configured URLs are one provider, whose packageVersions(EVIL) answers [DeepBook original v1, EVIL v2]; the proof passes and EVIL stays in the armed signer's package allowlist. A fix must refuse a proof read from fewer than 2 distinct providers.`, async () => {
+    SINGLE_PROVIDER: refused('PROOF_NEEDS_TWO_PROVIDERS', async () => {
       const w = proofWorld();
       const liar = suiPersona.lineageLiar(w, { edit: forgedLineage });
       return proof([liar, liar], { pin: PIN_WITH_EVIL, urls: ONE_HOST });
-    }, { wantRefusal: 'a quorum refusal (fewer than 2 distinct providers)' }),
-    FORKED_HEAD: accepted(`${PROOF_ONE_PROVIDER} Repro: a tampered registry replaces a Cetus pool object id with IMPOSTOR, which on chain is <EVIL>::pool::Pool<..> (the honest proof refuses OBJECT_TYPE_MISMATCH). Primary = a consistent fork reporting IMPOSTOR with the declared type; backup honest and never consulted. The proof passes and the keeper arms on the tampered registry. A fix must read the proof on >=2 distinct providers and refuse any disagreement.`, async () => {
+    }),
+    FORKED_HEAD: refused('PROOF_PROVIDER_DISAGREEMENT', async () => {
       const w = impostorWorld();
       return proof([suiPersona.forked(w, { objects: impostorLooksReal }), suiPersona.honest(w)], { registry: TAMPERED });
-    }, { wantRefusal: 'a provider-disagreement refusal' }),
+    }),
     STALE_HEAD: na('the proof reads immutable facts (an object\'s type, a package\'s lineage): an old answer admits nothing a current one refuses'),
     UNATTESTED_READ: na('the proof reads immutable facts and takes no checkpoint, so there is no executing checkpoint to attest'),
     LIAR_WINS_PIN: na('no cross-provider pin exists: one failover endpoint answers the whole proof (the FORKED_HEAD cell)'),
@@ -300,10 +293,10 @@ const proofRow = {
       return proof([suiPersona.lineageLiar(w, { name: 'long-a', edit: long }), suiPersona.lineageLiar(w, { name: 'long-b', edit: long })]);
     }),
     PRE_EVENT_STAMP: na('the proof carries no time or checkpoint stamp'),
-    LYING_ARMED_PROOF: accepted(`${PROOF_ONE_PROVIDER} Repro: the pin also names EVIL (honest lineage: its own v1, PACKAGE_LINEAGE_NOT_PINNED). Primary answers packageVersions(EVIL) = [DeepBook original v1, EVIL v2]; backup honest and never consulted; the proof passes. A fix must read each lineage on >=2 distinct providers (or check the original against the pinned provenance file's recorded version list) and refuse a disagreement.`, async () => {
+    LYING_ARMED_PROOF: refused('PACKAGE_LINEAGE_NOT_PINNED', async () => {
       const w = proofWorld();
       return proof([suiPersona.lineageLiar(w, { edit: forgedLineage }), suiPersona.honest(w)], { pin: PIN_WITH_EVIL });
-    }, { wantRefusal: 'PACKAGE_LINEAGE_NOT_PINNED or a provider-disagreement refusal' }),
+    }),
   },
 };
 

@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 
+import { rpcProviderKey } from '../keepers_evm/evm_rpc.mjs';
 import {
   encodeTransactionData,
   fromBase58,
@@ -63,6 +64,21 @@ export function redactUrl(input) {
 
 function error(message) {
   return new Error(redactUrl(message));
+}
+
+export class SuiQuorumError extends Error {
+  constructor(code, message) {
+    super(redactUrl(message));
+    this.name = 'SuiQuorumError'; this.code = code; this.quorumRefusal = true;
+  }
+}
+
+export function distinctSuiProviders(urls, { graphqlOnly = false } = {}) {
+  const out = new Set();
+  for (const url of Array.isArray(urls) ? urls : []) {
+    if (!graphqlOnly || isGraphqlUrl(url)) { const key = rpcProviderKey(url); if (key) out.add(key); }
+  }
+  return out;
 }
 
 export function isGraphqlUrl(value) {
@@ -926,6 +942,24 @@ function validateObjectIds(ids) {
   return ids.map((id) => normalizeSuiAddress(String(id)));
 }
 
+function sameCanonicalJson(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) return a.length === b.length && a.every((v, i) => sameCanonicalJson(v, b[i]));
+  const [keysA, keysB] = [Object.keys(a).sort(), Object.keys(b).sort()];
+  return keysA.length === keysB.length && keysA.every((k, i) => k === keysB[i] && sameCanonicalJson(a[k], b[k]));
+}
+
+function sameNormalizedObjectRow(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (a.objectId !== b.objectId || a.version !== b.version || a.digest !== b.digest) return false;
+  if (a.owner?.kind !== b.owner?.kind || (a.owner?.initialSharedVersion ?? null) !== (b.owner?.initialSharedVersion ?? null) ||
+      (a.owner?.address ?? null) !== (a.owner?.address ?? null)) return false;
+  if (a.type === null || b.type === null ? a.type !== b.type : !sameTypeTag(a.type, b.type)) return false;
+  return sameCanonicalJson(a.json, b.json);
+}
+
 function validateTxDigest(digest) {
   if (typeof digest !== 'string' || !TX_DIGEST_RE.test(digest)) throw error('Invalid Sui transaction digest');
   return digest;
@@ -1082,6 +1116,7 @@ export function makeSuiGraphqlClient(url, {
   }
   const simulationBudget = parseExactUint(simulationGasBudgetMist, 'simulation gas budget', 1n, 50_000_000_000n);
   const origin = endpoint.origin;
+  const providerKey = rpcProviderKey(endpoint.href) ?? origin.toLowerCase();
   const headers = { 'content-type': 'application/json', accept: 'application/json' };
   let requests = 0;
   let errors = 0;
@@ -1284,6 +1319,7 @@ export function makeSuiGraphqlClient(url, {
   return expose(verify, dispatch, {
     transportKind: 'graphql',
     origin,
+    providerKey,
     getLatestCheckpointHeader,
     fetchTickSnapshot,
     simulateTransaction,
@@ -1321,6 +1357,7 @@ export function makeSuiRpc(url, {
     throw error('Invalid Sui RPC options');
   }
   const origin = endpoint.origin;
+  const providerKey = rpcProviderKey(endpoint.href) ?? origin.toLowerCase();
   const headers = { 'content-type': 'application/json' };
   let requestId = 0;
   let requests = 0;
@@ -1428,6 +1465,7 @@ export function makeSuiRpc(url, {
   }, {
     transportKind: 'json-rpc',
     origin,
+    providerKey,
     simulateTransactionData,
     executeTransaction,
     getTransactionEffects,
@@ -1518,6 +1556,7 @@ export function createSuiStreamingTransport({
   gasPriceRefreshLeadMs = DEFAULT_GAS_PRICE_REFRESH_LEAD_MS,
   simulationGasBudgetMist = DEFAULT_SIMULATION_GAS_BUDGET_MIST,
   executeTimeoutMs = 15_000,
+  requireQuorum = false,
   now = Date.now,
 } = {}) {
   if (!/^[a-f0-9]{8}$/.test(chainIdentifier)) throw error('Invalid Sui chain identifier');
@@ -1545,6 +1584,27 @@ export function createSuiStreamingTransport({
     else rpcEntries.push(client);
   }
   const endpoints = [...gqlEntries, ...rpcEntries];
+
+  function groupByProvider(eps) {
+    const byKey = new Map();
+    for (const ep of eps) {
+      const key = ep.providerKey ?? ep.origin;
+      if (!byKey.has(key)) byKey.set(key, []);
+      byKey.get(key).push(ep);
+    }
+    return [...byKey.entries()].map(([providerKey, list]) => ({ providerKey, endpoints: list }));
+  }
+
+  async function callBucket(bucket, invoker) {
+    let lastErr = null;
+    for (const ep of bucket.endpoints) {
+      try { return { providerKey: bucket.providerKey, ep, value: await invoker(ep) }; } catch (err) { lastErr = err; }
+    }
+    throw lastErr ?? error('Sui provider bucket failed');
+  }
+
+  const configuredQuorum = requireQuorum === true || groupByProvider(gqlEntries).length >= 2;
+  let lastConfirmedCheckpoint = null;
 
   let startupPromise = null;
   let preferred = null;
@@ -1652,115 +1712,104 @@ export function createSuiStreamingTransport({
     return () => { listeners.delete(listener); };
   }
 
-  async function getLatestCheckpointHeader() {
-    return callWithFailover('getLatestCheckpointHeader', async (ep) => {
-      if (typeof ep.getLatestCheckpointHeader === 'function') {
-        const head = await ep.getLatestCheckpointHeader();
-        latestReadEpoch = head.epoch ?? latestReadEpoch;
-        if (head.referenceGasPrice) {
-          gasPriceCache.seed({ gasPrice: head.referenceGasPrice, epoch: head.epoch, nowMs: now() });
-        }
-        return head;
-      }
-      const seq = parseExactUint(await ep.sui_getLatestCheckpointSequenceNumber(), 'checkpoint sequence', 0n);
-      const cp = await ep.sui_getCheckpoint(seq.toString());
-      if (parseExactUint(cp?.sequenceNumber, 'checkpoint sequence', 0n) !== seq) {
-        throw error('Sui checkpoint mismatch');
-      }
-      const ts = parseSuiTimestampMs(cp.timestampMs);
-      return Object.freeze({
-        sequenceNumber: seq.toString(),
-        timestampMs: String(ts),
-        timestampNum: ts,
-        epoch: parseOptionalEpoch(cp.epoch),
-        referenceGasPrice: null,
-        digest: typeof cp.digest === 'string' ? cp.digest : null,
-      });
+  async function readEndpointCheckpoint(ep) {
+    if (typeof ep.getLatestCheckpointHeader === 'function') return ep.getLatestCheckpointHeader();
+    const seq = parseExactUint(await ep.sui_getLatestCheckpointSequenceNumber(), 'checkpoint sequence', 0n);
+    const cp = await ep.sui_getCheckpoint(seq.toString());
+    if (parseExactUint(cp?.sequenceNumber, 'checkpoint sequence', 0n) !== seq) throw error('Sui checkpoint mismatch');
+    const ts = parseSuiTimestampMs(cp.timestampMs);
+    return Object.freeze({
+      sequenceNumber: seq.toString(), timestampMs: String(ts), timestampNum: ts,
+      epoch: parseOptionalEpoch(cp.epoch), referenceGasPrice: null, digest: typeof cp.digest === 'string' ? cp.digest : null,
     });
   }
 
-  /**
-   * Single-RTT tick snapshot:
-   *  - If a fresh pushed checkpoint is available from gRPC/stream, consumes it with 0 checkpoint RTTs
-   *    and fetches only operator balance if requested (0-1 RTT).
-   *  - Else on GraphQL, bundles checkpoint + epoch + referenceGasPrice + balance into ONE HTTP RTT!
-   *  - Else on private JSON-RPC fallback, fetches checkpoint + balance concurrently via Promise.all.
-   */
-  async function fetchTickSnapshot({
-    owner = null,
-    coinType = SUI_COIN_TYPE,
-    maxAgeMs = 5_000,
-    // W68 round 3: pushed checkpoints are wake-ups only; the keeper never opts in. Kept for explicit offline benches.
-    preferPushed = false,
-  } = {}) {
-    await ready();
-    const pushed = preferPushed ? getLatestPushedCheckpoint(maxAgeMs) : null;
-    if (pushed) {
-      let balance = null;
-      let balanceRtts = 0;
-      if (owner) {
-        balance = await callWithFailover('suix_getBalance', (ep) => ep.suix_getBalance(owner, coinType));
-        balanceRtts = 1;
-      }
-      return {
-        checkpoint: pushed,
-        balance,
-        source: pushed.source,
-        checkpointRtts: 0,
-        balanceRtts,
-        bundledRtts: balanceRtts,
-      };
+  async function readEndpointSnapshot(ep, { owner = null, coinType = SUI_COIN_TYPE } = {}) {
+    if (typeof ep.fetchTickSnapshot === 'function') {
+      const snap = await ep.fetchTickSnapshot({ owner, coinType });
+      return { checkpoint: snap.checkpoint, balance: snap.balance, source: 'graphql_poll', checkpointRtts: 1, balanceRtts: 0, bundledRtts: 1 };
     }
+    const [checkpoint, balance] = await Promise.all([readEndpointCheckpoint(ep), owner ? ep.suix_getBalance(owner, coinType) : null]);
+    return { checkpoint, balance, source: 'jsonrpc_poll', checkpointRtts: 2, balanceRtts: owner ? 1 : 0, bundledRtts: 2 };
+  }
 
-    return callWithFailover('fetchTickSnapshot', async (ep) => {
-      if (typeof ep.fetchTickSnapshot === 'function') {
-        const snap = await ep.fetchTickSnapshot({ owner, coinType });
-        latestReadEpoch = snap.checkpoint.epoch ?? latestReadEpoch;
-        if (snap.checkpoint.referenceGasPrice) {
-          gasPriceCache.seed({
-            gasPrice: snap.checkpoint.referenceGasPrice,
-            epoch: snap.checkpoint.epoch,
-            nowMs: now(),
-          });
-        }
-        return {
-          checkpoint: snap.checkpoint,
-          balance: snap.balance,
-          source: 'graphql_poll',
-          checkpointRtts: 1,
-          balanceRtts: 0, // bundled in the single GraphQL snapshot RTT
-          bundledRtts: 1,
-        };
+  async function fetchQuorumSnapshot(active, { owner = null, coinType = SUI_COIN_TYPE } = {}) {
+    const gqlBuckets = groupByProvider(active.filter((ep) => ep.transportKind === 'graphql'));
+    const buckets = gqlBuckets.length >= 2 ? gqlBuckets : groupByProvider(active);
+    if (buckets.length < 2) throw new SuiQuorumError('QUORUM_NEEDS_TWO_PROVIDERS', 'Sui checkpoint quorum requires >= 2 distinct providers');
+    const bucketsByKey = new Map(buckets.map((b) => [b.providerKey, b]));
+    const settled = await Promise.allSettled(buckets.map((bucket, idx) => (
+      idx === 0
+        ? callBucket(bucket, (ep) => readEndpointSnapshot(ep, { owner, coinType }))
+        : callBucket(bucket, (ep) => readEndpointCheckpoint(ep).then((checkpoint) => ({
+          checkpoint, balance: null, source: ep.transportKind === 'graphql' ? 'graphql_poll' : 'jsonrpc_poll', checkpointRtts: 1, balanceRtts: 0, bundledRtts: 1,
+        })))
+    )));
+    const fulfilled = settled.filter((s) => s.status === 'fulfilled').map((s) => s.value);
+    if (fulfilled.length < 2) throw new SuiQuorumError('CHECKPOINT_QUORUM_UNCONFIRMED', 'Fewer than 2 distinct Sui providers answered checkpoint head');
+    const primary = fulfilled[0];
+    let primarySnap = primary.value;
+    if (owner && primarySnap.balance === null) {
+      const bal = await callBucket(bucketsByKey.get(primary.providerKey), (ep) => ep.suix_getBalance(owner, coinType));
+      primarySnap = { ...primarySnap, balance: bal.value };
+    }
+    const primaryCp = primarySnap.checkpoint;
+    if (!primaryCp?.digest) throw new SuiQuorumError('CHECKPOINT_QUORUM_MISMATCH', 'Primary Sui provider omitted checkpoint digest');
+    const witnessChecks = await Promise.all(fulfilled.slice(1).map(async (w) => {
+      let wCp = w.value.checkpoint;
+      if (wCp.sequenceNumber !== primaryCp.sequenceNumber) {
+        try {
+          const rawCp = (await callBucket(bucketsByKey.get(w.providerKey), (ep) => ep.sui_getCheckpoint(primaryCp.sequenceNumber))).value;
+          wCp = rawCp?.timestampNum !== undefined ? rawCp : normalizeCheckpointNode(rawCp);
+        } catch { return { confirmed: false, mismatch: false, rgp: null }; }
       }
+      if (String(wCp.sequenceNumber) !== primaryCp.sequenceNumber || !wCp.digest ||
+          wCp.digest !== primaryCp.digest || wCp.timestampNum !== primaryCp.timestampNum) {
+        return { confirmed: false, mismatch: true, rgp: null };
+      }
+      return { confirmed: true, mismatch: false, rgp: wCp.referenceGasPrice ?? null };
+    }));
+    if (witnessChecks.some((c) => c.mismatch)) throw new SuiQuorumError('CHECKPOINT_QUORUM_MISMATCH', 'Sui providers disagreed on checkpoint header');
+    const confirmedWitnesses = witnessChecks.filter((c) => c.confirmed);
+    if (confirmedWitnesses.length < 1) throw new SuiQuorumError('CHECKPOINT_QUORUM_UNCONFIRMED', 'Fewer than 2 distinct Sui providers confirmed checkpoint');
+    latestReadEpoch = primaryCp.epoch ?? latestReadEpoch;
+    if (primaryCp.referenceGasPrice && confirmedWitnesses.some((c) => c.rgp === null || c.rgp === primaryCp.referenceGasPrice)) {
+      gasPriceCache.seed({ gasPrice: primaryCp.referenceGasPrice, epoch: primaryCp.epoch, nowMs: now() });
+    }
+    if (preferred && preferred !== primary.ep) failovers += 1;
+    preferred = primary.ep;
+    lastConfirmedCheckpoint = primaryCp;
+    return primarySnap;
+  }
 
-      // JSON-RPC private fullnode fallback: fetch checkpoint & balance concurrently
-      const cpPromise = (async () => {
-        const seq = parseExactUint(await ep.sui_getLatestCheckpointSequenceNumber(), 'checkpoint sequence', 0n);
-        const cp = await ep.sui_getCheckpoint(seq.toString());
-        if (parseExactUint(cp?.sequenceNumber, 'checkpoint sequence', 0n) !== seq) {
-          throw error('Sui checkpoint mismatch');
-        }
-        const ts = parseSuiTimestampMs(cp.timestampMs);
-        return Object.freeze({
-          sequenceNumber: seq.toString(),
-          timestampMs: String(ts),
-          timestampNum: ts,
-          epoch: parseOptionalEpoch(cp.epoch),
-          referenceGasPrice: null,
-          digest: typeof cp.digest === 'string' ? cp.digest : null,
-        });
-      })();
-      const balPromise = owner ? ep.suix_getBalance(owner, coinType) : Promise.resolve(null);
-      const [checkpoint, balance] = await Promise.all([cpPromise, balPromise]);
-      latestReadEpoch = checkpoint.epoch ?? latestReadEpoch;
-      return {
-        checkpoint,
-        balance,
-        source: 'jsonrpc_poll',
-        checkpointRtts: 2,
-        balanceRtts: owner ? 1 : 0,
-        bundledRtts: 2, // balance overlapped with the 2 checkpoint RTTs
-      };
+  async function getLatestCheckpointHeader() {
+    if (configuredQuorum) return (await fetchQuorumSnapshot(await ready())).checkpoint;
+    return callWithFailover('getLatestCheckpointHeader', async (ep) => {
+      const head = await readEndpointCheckpoint(ep);
+      latestReadEpoch = head.epoch ?? latestReadEpoch;
+      if (head.referenceGasPrice) gasPriceCache.seed({ gasPrice: head.referenceGasPrice, epoch: head.epoch, nowMs: now() });
+      return head;
+    });
+  }
+
+  /** Single-RTT tick snapshot (quorum-confirmed in 1 parallel wave across >= 2 distinct providers when configured). */
+  async function fetchTickSnapshot({ owner = null, coinType = SUI_COIN_TYPE, maxAgeMs = 5_000, preferPushed = false } = {}) {
+    lastConfirmedCheckpoint = null;
+    const active = await ready();
+    const pushed = !requireQuorum && preferPushed ? getLatestPushedCheckpoint(maxAgeMs) : null;
+    if (pushed) {
+      const balance = owner ? await callWithFailover('suix_getBalance', (ep) => ep.suix_getBalance(owner, coinType)) : null;
+      const balanceRtts = owner ? 1 : 0;
+      return { checkpoint: pushed, balance, source: pushed.source, checkpointRtts: 0, balanceRtts, bundledRtts: balanceRtts };
+    }
+    if (configuredQuorum) return fetchQuorumSnapshot(active, { owner, coinType });
+    return callWithFailover('fetchTickSnapshot', async (ep) => {
+      const snap = await readEndpointSnapshot(ep, { owner, coinType });
+      latestReadEpoch = snap.checkpoint.epoch ?? latestReadEpoch;
+      if (snap.checkpoint.referenceGasPrice) {
+        gasPriceCache.seed({ gasPrice: snap.checkpoint.referenceGasPrice, epoch: snap.checkpoint.epoch, nowMs: now() });
+      }
+      return snap;
     });
   }
 
@@ -1826,7 +1875,32 @@ export function createSuiStreamingTransport({
   }
 
   async function multiGetObjects(ids) {
-    return callWithFailover('multiGetObjects', (ep) => ep.multiGetObjects(ids));
+    const active = await ready();
+    const buckets = groupByProvider(active);
+    if (buckets.length < 2) throw new SuiQuorumError('QUORUM_NEEDS_TWO_PROVIDERS', 'Sui multiGetObjects requires >= 2 distinct providers');
+    const [settled] = await Promise.all([
+      Promise.allSettled(buckets.map((bucket) => callBucket(bucket, (ep) => ep.multiGetObjects(ids)))),
+      lastConfirmedCheckpoint === null ? fetchQuorumSnapshot(active) : null,
+    ]);
+    const fulfilled = settled.filter((s) => s.status === 'fulfilled').map((s) => s.value);
+    if (fulfilled.length < 2) throw new SuiQuorumError('QUORUM_NEEDS_TWO_PROVIDERS', 'Fewer than 2 distinct Sui providers answered multiGetObjects');
+    const base = fulfilled[0].value;
+    for (let k = 1; k < fulfilled.length; k += 1) {
+      const other = fulfilled[k].value;
+      if (!Array.isArray(other) || other.length !== base.length || base.some((row, i) => !sameNormalizedObjectRow(row, other[i]))) {
+        throw new SuiQuorumError('OBJECT_QUORUM_MISMATCH', 'Sui providers disagreed on object state');
+      }
+    }
+    return base;
+  }
+
+  async function graphqlProviderClients() {
+    const gql = (await ready()).filter((ep) => ep.transportKind === 'graphql' && typeof ep.packageLineage === 'function' && typeof ep.multiGetObjects === 'function');
+    return groupByProvider(gql).map((b) => Object.freeze({
+      providerKey: b.providerKey,
+      packageLineage: (pkg) => callBucket(b, (ep) => ep.packageLineage(pkg)).then((r) => r.value),
+      multiGetObjects: (ids) => callBucket(b, (ep) => ep.multiGetObjects(ids)).then((r) => r.value),
+    }));
   }
 
   /** A package's upgrade lineage (GraphQL endpoints only; a JSON-RPC fullnode has no lineage read and is skipped). */
@@ -1995,6 +2069,7 @@ export function createSuiStreamingTransport({
       getTransactionEffects,
       multiGetObjects,
       packageLineage,
+      graphqlProviderClients,
       simulateBatch,
       pushCheckpoint,
       getLatestPushedCheckpoint,

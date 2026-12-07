@@ -95,65 +95,128 @@ function isLineagePool(typeRepr, original, baseType, quoteType) {
   }
 }
 
+function sameLineage(a, b) {
+  const va = Array.isArray(a?.versions) ? a.versions : null;
+  const vb = Array.isArray(b?.versions) ? b.versions : null;
+  if (!va || !vb || a.original !== b.original || va.length !== vb.length) return false;
+  return va.every((v, i) => v.version === vb[i].version && v.address === vb[i].address);
+}
+
 /**
- * The on-chain half (steps 2 and 3) through `rpc` (the keeper's chain-verified transport: `packageLineage`,
+ * The on-chain half (steps 2 and 3) through `rpc` across >= 2 distinct GraphQL providers in parallel (`packageLineage`,
  * `multiGetObjects`). Returns { ok, problems: [{ code, id }], packages, objects, calls, ms }; never throws for chain
  * disagreement (a transport error is a PROOF_READ_FAILED problem).
  */
 export async function proveSuiRegistryOnChain({ rpc, registry, pin, originals = SUI_REGISTRY_LINEAGE_ORIGINALS, now = () => performance.now() }) {
   const started = now();
   const problems = [];
-  const add = (code, id) => problems.push({ code, id: id ? short(id) : null });
+  const seenProblems = new Set();
+  const add = (code, id = null) => {
+    const shortId = id ? short(id) : null;
+    const key = `${code}|${shortId ?? ''}`;
+    if (!seenProblems.has(key)) { seenProblems.add(key); problems.push({ code, id: shortId }); }
+  };
   const allowedOriginals = new Set(Object.values(originals).map((id) => normalizeSuiAddress(String(id))));
   const packages = [...new Set([...[...pin].map((pkg) => normalizeSuiAddress(String(pkg))), ...registryRequiredPackages(registry)])].sort();
   const expectations = registryObjectExpectations(registry);
   const objectIds = [...expectations.keys()].sort();
   let calls = 0;
   const finish = () => Object.freeze({ ok: problems.length === 0, problems: Object.freeze(problems), packages: packages.length, objects: objectIds.length, calls, ms: Math.max(0, now() - started) });
-  if (typeof rpc?.packageLineage !== 'function' || typeof rpc?.multiGetObjects !== 'function') {
+  if (typeof rpc?.graphqlProviderClients !== 'function' && !Array.isArray(rpc?.providers) &&
+      (typeof rpc?.packageLineage !== 'function' || typeof rpc?.multiGetObjects !== 'function')) {
     add('PROOF_READ_UNAVAILABLE');
     return finish();
   }
-  const pages = [];
-  for (let i = 0; i < objectIds.length; i += MAX_OBJECTS_PER_QUERY) pages.push(objectIds.slice(i, i + MAX_OBJECTS_PER_QUERY));
-  let lineages;
-  let rows;
+  let rawProviders;
   try {
-    calls = packages.length + pages.length;
-    [lineages, rows] = await Promise.all([
-      Promise.all(packages.map((pkg) => rpc.packageLineage(pkg))),
-      Promise.all(pages.map((ids) => rpc.multiGetObjects(ids))).then((chunks) => chunks.flat()),
-    ]);
+    rawProviders = typeof rpc.graphqlProviderClients === 'function'
+      ? await rpc.graphqlProviderClients()
+      : (Array.isArray(rpc.providers) ? rpc.providers : [rpc]);
   } catch {
     add('PROOF_READ_FAILED');
     return finish();
   }
-  const originalOf = new Map();
-  packages.forEach((pkg, i) => {
-    const lineage = lineages[i];
-    const versions = Array.isArray(lineage?.versions) ? lineage.versions.map((v) => v.address) : [];
-    if (FRAMEWORK.has(pkg)) add('FRAMEWORK_PACKAGE_PINNED', pkg);
-    else if (!lineage || !versions.includes(pkg)) add('PACKAGE_LINEAGE_UNREADABLE', pkg);
-    else if (!allowedOriginals.has(lineage.original)) add('PACKAGE_LINEAGE_NOT_PINNED', pkg);
-    else originalOf.set(pkg, lineage.original);
-  });
-  if (!Array.isArray(rows) || rows.length !== objectIds.length) {
-    add('PROOF_READ_FAILED');
-    return finish();
+  const providers = [];
+  const seenKeys = new Set();
+  for (const p of rawProviders) {
+    if (typeof p?.packageLineage !== 'function' || typeof p?.multiGetObjects !== 'function') { add('PROOF_READ_UNAVAILABLE'); return finish(); }
+    if (p.providerKey && seenKeys.has(String(p.providerKey))) continue;
+    if (p.providerKey) seenKeys.add(String(p.providerKey));
+    providers.push(p);
   }
-  objectIds.forEach((id, i) => {
-    const row = rows[i];
-    const want = expectations.get(id);
-    if (!row || row.objectId !== id) return add('OBJECT_NOT_FOUND', id);
-    if (row.owner?.kind !== 'Shared') return add('OBJECT_NOT_SHARED', id);
-    if (typeof row.type !== 'string') return add('OBJECT_TYPE_UNREADABLE', id);
-    if (!want.declared.size && !want.pools.length) return add('OBJECT_TYPE_UNDECLARED', id);
-    for (const type of want.declared) if (!sameTypeTag(row.type, type)) return add('OBJECT_TYPE_MISMATCH', id);
-    for (const pool of want.pools) {
-      const original = originalOf.get(pool.packageId);
-      if (!original || !isLineagePool(row.type, original, pool.baseType, pool.quoteType)) return add('FLASH_POOL_NOT_OF_LINEAGE', id);
-    }
+  if (providers.length === 0) { add('PROOF_NEEDS_TWO_PROVIDERS'); return finish(); }
+  const pages = [];
+  for (let i = 0; i < objectIds.length; i += MAX_OBJECTS_PER_QUERY) pages.push(objectIds.slice(i, i + MAX_OBJECTS_PER_QUERY));
+  calls = providers.length * (packages.length + pages.length);
+  const settled = await Promise.allSettled(providers.map(async (p) => {
+    const [lineages, rows] = await Promise.all([
+      Promise.all(packages.map((pkg) => p.packageLineage(pkg))),
+      Promise.all(pages.map((ids) => p.multiGetObjects(ids))).then((chunks) => chunks.flat()),
+    ]);
+    if (!Array.isArray(rows) || rows.length !== objectIds.length) throw new Error('short rows');
+    return { lineages, rows };
+  }));
+  const results = settled.filter((s) => s.status === 'fulfilled').map((s) => s.value);
+  if (results.length === 0) { add('PROOF_READ_FAILED'); return finish(); }
+
+  // Step A: structural / readability checks across every answering provider.
+  const hasPkg = (lineage, pkg) => Array.isArray(lineage?.versions) && lineage.versions.some((v) => v.address === pkg);
+  packages.forEach((pkg, i) => {
+    if (FRAMEWORK.has(pkg)) return add('FRAMEWORK_PACKAGE_PINNED', pkg);
+    for (const res of results) if (!hasPkg(res.lineages[i], pkg)) add('PACKAGE_LINEAGE_UNREADABLE', pkg);
     return undefined;
   });
+  objectIds.forEach((id, i) => {
+    const want = expectations.get(id);
+    for (const res of results) {
+      const row = res.rows[i];
+      if (!row || row.objectId !== id) add('OBJECT_NOT_FOUND', id);
+      else if (row.owner?.kind !== 'Shared') add('OBJECT_NOT_SHARED', id);
+      else if (typeof row.type !== 'string') add('OBJECT_TYPE_UNREADABLE', id);
+      else if (!want.declared.size && !want.pools.length) add('OBJECT_TYPE_UNDECLARED', id);
+    }
+  });
+  // Step B: pinned lineage original checks across every answering provider.
+  const originalOf = new Map();
+  packages.forEach((pkg, i) => {
+    if (FRAMEWORK.has(pkg)) return;
+    for (const res of results) {
+      const lineage = res.lineages[i];
+      if (hasPkg(lineage, pkg) && !allowedOriginals.has(lineage.original)) add('PACKAGE_LINEAGE_NOT_PINNED', pkg);
+      else if (hasPkg(lineage, pkg) && !originalOf.has(pkg)) originalOf.set(pkg, lineage.original);
+    }
+  });
+  // Step C: cross-provider agreement across all answering providers.
+  if (results.length >= 2) {
+    const base = results[0];
+    packages.forEach((pkg, i) => {
+      if (FRAMEWORK.has(pkg)) return;
+      for (const res of results.slice(1)) if (!sameLineage(base.lineages[i], res.lineages[i])) { add('PROOF_PROVIDER_DISAGREEMENT', pkg); originalOf.delete(pkg); }
+    });
+    const typedShared = (row, id) => Boolean(row && row.objectId === id && row.owner?.kind === 'Shared' && typeof row.type === 'string');
+    objectIds.forEach((id, i) => {
+      const row0 = base.rows[i];
+      if (!typedShared(row0, id)) return;
+      for (const res of results.slice(1)) {
+        const rowK = res.rows[i];
+        if (typedShared(rowK, id) && (row0.owner.initialSharedVersion !== rowK.owner.initialSharedVersion || !sameTypeTag(row0.type, rowK.type))) add('PROOF_PROVIDER_DISAGREEMENT', id);
+      }
+    });
+  }
+  // Step D: declared object types and DeepBook flash-pool lineage across every answering provider.
+  objectIds.forEach((id, i) => {
+    const want = expectations.get(id);
+    for (const res of results) {
+      const row = res.rows[i];
+      if (!row || row.objectId !== id || row.owner?.kind !== 'Shared' || typeof row.type !== 'string') continue;
+      for (const type of want.declared) if (!sameTypeTag(row.type, type)) add('OBJECT_TYPE_MISMATCH', id);
+      for (const pool of want.pools) {
+        const original = originalOf.get(pool.packageId);
+        if (!original || !isLineagePool(row.type, original, pool.baseType, pool.quoteType)) add('FLASH_POOL_NOT_OF_LINEAGE', id);
+      }
+    }
+  });
+  // Step E: require >= 2 distinct answering providers.
+  if (results.length < 2) add('PROOF_NEEDS_TWO_PROVIDERS');
   return finish();
 }

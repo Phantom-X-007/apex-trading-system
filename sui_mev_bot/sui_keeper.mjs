@@ -9,6 +9,7 @@ import {
   MAINNET_CHAIN_IDENTIFIER,
   ReferenceGasPriceCache,
   createSuiStreamingTransport,
+  distinctSuiProviders,
   graphqlUrlsFromEnv,
   grpcUrlFromEnv,
   mapWithConcurrency,
@@ -2755,7 +2756,15 @@ export function createSuiKeeper({
     // Reconcile any ambiguous `submission_pending` lock on every tick (never blindly resend).
     const rec = await reconcile();
     if (rec.action !== 'NONE') report.pendingReconciliation = rec;
-    try { report.reason = await scan(report); } catch { report.reason = 'SCAN_FAILED_CLOSED'; } finally { releaseDryRunLeases(report); }
+    let quorumRefused = false;
+    try {
+      report.reason = await scan(report);
+    } catch (err) {
+      quorumRefused = err?.quorumRefusal === true && typeof err.code === 'string';
+      report.reason = quorumRefused ? err.code : 'SCAN_FAILED_CLOSED';
+    } finally {
+      releaseDryRunLeases(report);
+    }
     Object.assign(report, gasTelemetry.fields());
     if (liveSignerWired) {
       try { report.liveSigner = signer.describe(); } catch { report.liveSigner = { error: 'LIVE_SIGNER_DESCRIBE_FAILED' }; }
@@ -2763,14 +2772,14 @@ export function createSuiKeeper({
     if (producer) {
       try { report.producer = producer.describe(); } catch { report.producer = { error: 'PRODUCER_DESCRIBE_FAILED' }; }
     }
-    const failedClosed = report.reason === 'SCAN_FAILED_CLOSED';
+    const failedClosed = report.reason === 'SCAN_FAILED_CLOSED' || quorumRefused;
     soakMetrics.recordCycle({
       latencyMs: elapsedMs(soakStartNs),
       opportunities: report.profitable,
       profit: typeof report.latestQuote?.directNetMist === 'bigint' ? { baseUnits: report.latestQuote.directNetMist, unit: 'mist' } : null,
       rpcOk: failedClosed ? false : report.rttMetrics?.totalRtts > 0 ? true : null,
       rpcCalls: report.rttMetrics?.totalRtts,
-      errors: failedClosed ? ['SCAN_FAILED_CLOSED'] : [],
+      errors: failedClosed ? [report.reason] : [],
     });
     report.soakMetrics = soakMetrics.snapshot();
     try {
@@ -3525,6 +3534,9 @@ async function runArmedCli({ once, streamMode, pollMs, effectiveEnv, deps, stdou
     const config = deps.config ?? loadSuiConfig(effectiveEnv);
     if (config.maxAgeMs) streamMaxHeadAgeMs = config.maxAgeMs;
     if (!config.liveArmed) throw new SuiLiveArmViolationError('Sui live arming refused: configuration is not armed');
+    if (distinctSuiProviders([...config.rpcUrls, ...config.graphqlUrls], { graphqlOnly: !config.allowLegacyJsonRpc }).size < 2) {
+      throw new SuiLiveArmViolationError(`Sui live arming refused: ${config.allowLegacyJsonRpc ? 'ARMED_NEEDS_TWO_RPC_HOSTS' : 'ARMED_NEEDS_TWO_GRAPHQL_HOSTS'}`);
+    }
     // The pin is the operator's exact package set. A registry is held to it and never adds to it.
     const pin = new Set(config.allowedPackages);
     if (pin.size === 0) throw new SuiLiveArmViolationError('Sui live arming refused: PACKAGE_ALLOWLIST_REQUIRED');
@@ -3549,6 +3561,7 @@ async function runArmedCli({ once, streamMode, pollMs, effectiveEnv, deps, stdou
       gasPriceTtlMs: config.gasPriceTtlMs,
       gasPriceRefreshLeadMs: config.gasPriceRefreshLeadMs,
       simulationGasBudgetMist: config.maxGasBudgetMist,
+      requireQuorum: true,
     });
     const now = deps.now ?? Date.now;
     const gasTelemetry = createSuiGasTelemetry({ now, floorMist: config.minOperatorSui });
