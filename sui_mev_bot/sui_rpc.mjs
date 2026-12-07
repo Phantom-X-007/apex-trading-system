@@ -38,6 +38,9 @@ export const MAX_OBJECTS_PER_QUERY = 50;
 export const MAX_BALANCE_CHANGES = 50;
 /** How long a GraphQL endpoint whose exact dry run failed stays demoted before it is re-probed in the background. */
 export const DRY_RUN_REPROBE_MS = 30_000;
+// An endpoint down at start-up (or later failing verification) is re-probed in the background with this backoff.
+export const ENDPOINT_REPROBE_BASE_MS = 1_000;
+export const ENDPOINT_REPROBE_MAX_MS = 30_000;
 const TX_DIGEST_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
 const METHODS = [
@@ -668,6 +671,11 @@ const GQL_MULTI_GET_OBJECTS_QUERY = `query ApexMultiGetObjects($keys: [ObjectKey
           address
         }
       }
+      ... on ObjectOwner {
+        address {
+          address
+        }
+      }
     }
     asMoveObject {
       contents {
@@ -903,6 +911,8 @@ export function normalizeGraphqlObject(raw) {
   const owner = { kind: ownerKind };
   if (ownerKind === 'Shared') owner.initialSharedVersion = parseExactUint(raw.owner.initialSharedVersion, 'initial shared version', 1n).toString();
   if (ownerKind === 'AddressOwner') owner.address = normalizeSuiAddress(String(raw.owner.address?.address ?? ''));
+  // Live schema (read 2026-12-07): an object owned by an object is `ObjectOwner { address { address } }` (no `Parent`).
+  if (ownerKind === 'ObjectOwner') owner.parent = normalizeSuiAddress(String(raw.owner.address?.address ?? ''));
   const contents = raw.asMoveObject?.contents ?? null;
   return Object.freeze({
     objectId,
@@ -923,6 +933,8 @@ function normalizeJsonRpcObject(row) {
     normalizedOwner = { kind: 'Shared', initialSharedVersion: parseExactUint(owner.Shared.initial_shared_version, 'initial shared version', 1n).toString() };
   } else if (owner && typeof owner === 'object' && typeof owner.AddressOwner === 'string') {
     normalizedOwner = { kind: 'AddressOwner', address: normalizeSuiAddress(owner.AddressOwner) };
+  } else if (owner && typeof owner === 'object' && typeof owner.ObjectOwner === 'string') {
+    normalizedOwner = { kind: 'ObjectOwner', parent: normalizeSuiAddress(owner.ObjectOwner) };
   } else if (owner === 'Immutable') {
     normalizedOwner = { kind: 'Immutable' };
   }
@@ -950,14 +962,30 @@ function sameCanonicalJson(a, b) {
   return keysA.length === keysB.length && keysA.every((k, i) => k === keysB[i] && sameCanonicalJson(a[k], b[k]));
 }
 
-function sameNormalizedObjectRow(a, b) {
+/**
+ * JSON-RPC renders a Move struct as `{ type, fields }`, a UID as `{ id }` and small integers as numbers; GraphQL Move
+ * JSON renders structs and UIDs bare. Both sides go through this before a GraphQL row is compared with a JSON-RPC row.
+ */
+function canonicalMoveJson(value) {
+  if (typeof value === 'number' || typeof value === 'bigint') return String(value);
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(canonicalMoveJson);
+  const keys = Object.keys(value);
+  if (keys.length === 2 && typeof value.type === 'string' && value.fields && typeof value.fields === 'object' && !Array.isArray(value.fields)) {
+    return canonicalMoveJson(value.fields);
+  }
+  const out = Object.fromEntries(keys.map((k) => [k, canonicalMoveJson(value[k])]));
+  return keys.length === 1 && keys[0] === 'id' && typeof out.id === 'string' ? out.id : out;
+}
+
+/** Two providers' rows of one object agree on every normalized field (the whole owner, the type and the Move JSON). */
+function sameNormalizedObjectRow(a, b, { crossTransport = false } = {}) {
   if (a === b) return true;
   if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
   if (a.objectId !== b.objectId || a.version !== b.version || a.digest !== b.digest) return false;
-  if (a.owner?.kind !== b.owner?.kind || (a.owner?.initialSharedVersion ?? null) !== (b.owner?.initialSharedVersion ?? null) ||
-      (a.owner?.address ?? null) !== (a.owner?.address ?? null)) return false;
+  if (!sameCanonicalJson(a.owner ?? null, b.owner ?? null)) return false;
   if (a.type === null || b.type === null ? a.type !== b.type : !sameTypeTag(a.type, b.type)) return false;
-  return sameCanonicalJson(a.json, b.json);
+  return crossTransport ? sameCanonicalJson(canonicalMoveJson(a.json), canonicalMoveJson(b.json)) : sameCanonicalJson(a.json, b.json);
 }
 
 function validateTxDigest(digest) {
@@ -1250,9 +1278,14 @@ export function makeSuiGraphqlClient(url, {
     return executed;
   }
 
-  async function multiGetObjects(ids) {
+  /**
+   * `atCheckpoint` pins every key to that checkpoint (`ObjectKey.atCheckpoint`, live schema read 2026-12-07): the same
+   * checkpoint answers the same version on every provider; one past the provider's head is a GraphQL error.
+   */
+  async function multiGetObjects(ids, { atCheckpoint = null } = {}) {
     await verify();
-    const keys = validateObjectIds(ids).map((address) => ({ address }));
+    const at = atCheckpoint === null ? null : Number(parseExactUint(atCheckpoint, 'checkpoint sequence', 0n, BigInt(Number.MAX_SAFE_INTEGER)));
+    const keys = validateObjectIds(ids).map((address) => (at === null ? { address } : { address, atCheckpoint: at }));
     const data = await gql(GQL_MULTI_GET_OBJECTS_QUERY, { keys }, 'multiGetObjects');
     if (!Array.isArray(data.multiGetObjects) || data.multiGetObjects.length !== keys.length) throw error('Invalid multiGetObjects reply');
     return data.multiGetObjects.map(normalizeGraphqlObject);
@@ -1603,8 +1636,18 @@ export function createSuiStreamingTransport({
     throw lastErr ?? error('Sui provider bucket failed');
   }
 
+  /**
+   * The quorum: >= 2 GraphQL providers when configured (compared among themselves, object reads pinned to the confirmed
+   * checkpoint); else every provider (legacy JSON-RPC quorum: no checkpoint pin, rows compared across shapes).
+   */
+  function quorumBuckets(active) {
+    const gql = groupByProvider(active.filter((ep) => ep.transportKind === 'graphql'));
+    return gql.length >= 2 ? { buckets: gql, pinned: true } : { buckets: groupByProvider(active), pinned: false };
+  }
+
   const configuredQuorum = requireQuorum === true || groupByProvider(gqlEntries).length >= 2;
-  let lastConfirmedCheckpoint = null;
+  let tickPin = null; // { seq, pinned }: the checkpoint this tick's object reads are pinned to
+  let pinTask = null;
 
   let startupPromise = null;
   let preferred = null;
@@ -1624,13 +1667,48 @@ export function createSuiStreamingTransport({
   let chainVerified = false;
   const listeners = new Set();
 
+  // Endpoint health: one that failed chain verification is re-probed in the background (never awaited by a read) on the
+  // next call, then after 1 s, 2 s, ... capped at ENDPOINT_REPROBE_MAX_MS, and rejoins the active set when it answers.
+  const health = new Map();
+  let startupDone = false;
+  let reprobeTask = null;
+  let endpointRecoveries = 0;
+  const activeEndpoints = () => endpoints.filter((ep) => health.get(ep)?.up === true);
+  function markProbe(ep, ok) {
+    const h = health.get(ep) ?? { up: false, failures: 0, nextProbeMs: 0 };
+    if (ok && startupDone && !h.up) endpointRecoveries += 1;
+    if (ok) Object.assign(h, { up: true, failures: 0 });
+    else {
+      h.failures += 1;
+      h.nextProbeMs = parseSuiTimestampMs(now()) + (h.failures === 1 ? 0 : Math.min(ENDPOINT_REPROBE_BASE_MS * 2 ** (h.failures - 2), ENDPOINT_REPROBE_MAX_MS));
+    }
+    health.set(ep, h);
+  }
+  function reprobeDownEndpoints() {
+    if (reprobeTask) return;
+    const nowMs = parseSuiTimestampMs(now());
+    const due = endpoints.filter((ep) => health.get(ep)?.up === false && health.get(ep).nextProbeMs <= nowMs);
+    if (!due.length) return;
+    reprobeTask = Promise.allSettled(due.map((ep) => ep.verify()))
+      .then((results) => results.forEach((r, i) => markProbe(due[i], r.status === 'fulfilled')))
+      .catch(() => {})
+      .finally(() => { reprobeTask = null; });
+  }
+
   function ready() {
+    if (startupDone) {
+      reprobeDownEndpoints();
+      return Promise.resolve(activeEndpoints());
+    }
     startupPromise ??= Promise.allSettled(endpoints.map((ep) => ep.verify())).then((results) => {
-      const active = endpoints.filter((_, index) => results[index].status === 'fulfilled');
+      results.forEach((r, i) => markProbe(endpoints[i], r.status === 'fulfilled'));
+      const active = activeEndpoints();
       if (!active.length) {
         startupPromise = null;
+        health.clear();
         throw error('No Sui endpoints passed startup chain verification');
       }
+      startupDone = true;
       chainVerified = true;
       preferred ??= active[0];
       return active;
@@ -1659,8 +1737,19 @@ export function createSuiStreamingTransport({
     ttlMs: gasPriceTtlMs,
     refreshLeadMs: gasPriceRefreshLeadMs,
     now,
-    fetcher: () => callWithFailover('sui_getReferenceGasPrice', (ep) => ep.sui_getReferenceGasPrice()),
+    fetcher: () => (configuredQuorum ? fetchQuorumGasPrice() : callWithFailover('sui_getReferenceGasPrice', (ep) => ep.sui_getReferenceGasPrice())),
   });
+
+  /** Reference gas price agreed by >= 2 distinct providers (a provider without an answer is not agreement). */
+  async function fetchQuorumGasPrice() {
+    const { buckets } = quorumBuckets(await ready());
+    if (buckets.length < 2) throw new SuiQuorumError('QUORUM_NEEDS_TWO_PROVIDERS', 'Sui gas price quorum requires >= 2 distinct providers');
+    const settled = await Promise.allSettled(buckets.map((b) => callBucket(b, async (ep) => parseExactUint(await ep.sui_getReferenceGasPrice(), 'reference gas price', 1n).toString())));
+    const prices = settled.filter((s) => s.status === 'fulfilled').map((s) => s.value.value);
+    if (new Set(prices).size > 1) throw new SuiQuorumError('GAS_PRICE_QUORUM_MISMATCH', 'Sui providers disagreed on the reference gas price');
+    if (prices.length < 2) throw new SuiQuorumError('GAS_PRICE_QUORUM_UNCONFIRMED', 'Fewer than 2 distinct Sui providers answered the reference gas price');
+    return prices[0];
+  }
 
   /**
    * W68: a pushed checkpoint is a WAKE-UP only. It is validated (shape, not in the future, not older than pushMaxAgeMs)
@@ -1733,57 +1822,66 @@ export function createSuiStreamingTransport({
     return { checkpoint, balance, source: 'jsonrpc_poll', checkpointRtts: 2, balanceRtts: owner ? 1 : 0, bundledRtts: 2 };
   }
 
+  /** Checkpoint `seq` from one provider (the endpoint that answered its head first, then the rest of its bucket). */
+  async function readCheckpointAt(bucket, ep, seq) {
+    const ordered = { providerKey: bucket.providerKey, endpoints: [ep, ...bucket.endpoints.filter((e) => e !== ep)] };
+    return (await callBucket(ordered, async (e) => {
+      const raw = await e.sui_getCheckpoint(seq.toString());
+      const cp = raw?.timestampNum !== undefined ? raw : normalizeCheckpointNode(raw);
+      if (cp.sequenceNumber !== seq.toString()) throw error('Sui checkpoint mismatch');
+      return cp;
+    })).value;
+  }
+
+  /**
+   * Checkpoint quorum in <= 2 parallel waves. Wave 1: every provider's head (the first configured one also bundles the
+   * operator balance). The confirmed checkpoint is the highest one >= 2 providers have reached (with two providers, the
+   * lower head), so honest providers a checkpoint apart agree. Wave 2 (only when heads differ): each provider ahead
+   * reads that checkpoint by number; a provider behind it is not a witness. Every witness must report the same digest,
+   * timestamp and epoch; the reference gas price is kept only when >= 2 witnesses report it and all agree.
+   */
   async function fetchQuorumSnapshot(active, { owner = null, coinType = SUI_COIN_TYPE } = {}) {
-    const gqlBuckets = groupByProvider(active.filter((ep) => ep.transportKind === 'graphql'));
-    const buckets = gqlBuckets.length >= 2 ? gqlBuckets : groupByProvider(active);
+    const { buckets, pinned } = quorumBuckets(active);
     if (buckets.length < 2) throw new SuiQuorumError('QUORUM_NEEDS_TWO_PROVIDERS', 'Sui checkpoint quorum requires >= 2 distinct providers');
-    const bucketsByKey = new Map(buckets.map((b) => [b.providerKey, b]));
-    const settled = await Promise.allSettled(buckets.map((bucket, idx) => (
-      idx === 0
-        ? callBucket(bucket, (ep) => readEndpointSnapshot(ep, { owner, coinType }))
-        : callBucket(bucket, (ep) => readEndpointCheckpoint(ep).then((checkpoint) => ({
-          checkpoint, balance: null, source: ep.transportKind === 'graphql' ? 'graphql_poll' : 'jsonrpc_poll', checkpointRtts: 1, balanceRtts: 0, bundledRtts: 1,
-        })))
-    )));
-    const fulfilled = settled.filter((s) => s.status === 'fulfilled').map((s) => s.value);
-    if (fulfilled.length < 2) throw new SuiQuorumError('CHECKPOINT_QUORUM_UNCONFIRMED', 'Fewer than 2 distinct Sui providers answered checkpoint head');
-    const primary = fulfilled[0];
-    let primarySnap = primary.value;
-    if (owner && primarySnap.balance === null) {
-      const bal = await callBucket(bucketsByKey.get(primary.providerKey), (ep) => ep.suix_getBalance(owner, coinType));
-      primarySnap = { ...primarySnap, balance: bal.value };
+    const settled = await Promise.allSettled(buckets.map((bucket, idx) => callBucket(bucket, (ep) => readEndpointSnapshot(ep, idx === 0 ? { owner, coinType } : {}))));
+    const answered = settled.flatMap((s, idx) => (s.status === 'fulfilled' ? [{ ...s.value, bucket: buckets[idx] }] : []));
+    if (answered.length < 2) throw new SuiQuorumError('CHECKPOINT_QUORUM_UNCONFIRMED', 'Fewer than 2 distinct Sui providers answered checkpoint head');
+    const seqOf = (a) => parseExactUint(a.value.checkpoint.sequenceNumber, 'checkpoint sequence', 0n);
+    const target = answered.map(seqOf).sort((x, y) => (x > y ? -1 : x < y ? 1 : 0))[1];
+    const witnesses = answered.filter((a) => seqOf(a) >= target);
+    const primary = answered[0];
+    const needBalance = Boolean(owner) && primary.value.balance === null;
+    const [headers, balance] = await Promise.all([
+      Promise.all(witnesses.map((a) => (seqOf(a) === target ? a.value.checkpoint : readCheckpointAt(a.bucket, a.ep, target).catch(() => null)))),
+      needBalance ? callBucket(primary.bucket, (ep) => ep.suix_getBalance(owner, coinType)).then((r) => r.value) : primary.value.balance,
+    ]);
+    const confirmed = headers.filter(Boolean);
+    const ref = confirmed[0];
+    if (confirmed.some((cp) => !cp.digest || cp.digest !== ref.digest || cp.timestampNum !== ref.timestampNum ||
+        (cp.epoch !== null && ref.epoch !== null && cp.epoch !== ref.epoch))) {
+      throw new SuiQuorumError('CHECKPOINT_QUORUM_MISMATCH', 'Sui providers disagreed on checkpoint header');
     }
-    const primaryCp = primarySnap.checkpoint;
-    if (!primaryCp?.digest) throw new SuiQuorumError('CHECKPOINT_QUORUM_MISMATCH', 'Primary Sui provider omitted checkpoint digest');
-    const witnessChecks = await Promise.all(fulfilled.slice(1).map(async (w) => {
-      let wCp = w.value.checkpoint;
-      if (wCp.sequenceNumber !== primaryCp.sequenceNumber) {
-        try {
-          const rawCp = (await callBucket(bucketsByKey.get(w.providerKey), (ep) => ep.sui_getCheckpoint(primaryCp.sequenceNumber))).value;
-          wCp = rawCp?.timestampNum !== undefined ? rawCp : normalizeCheckpointNode(rawCp);
-        } catch { return { confirmed: false, mismatch: false, rgp: null }; }
-      }
-      if (String(wCp.sequenceNumber) !== primaryCp.sequenceNumber || !wCp.digest ||
-          wCp.digest !== primaryCp.digest || wCp.timestampNum !== primaryCp.timestampNum) {
-        return { confirmed: false, mismatch: true, rgp: null };
-      }
-      return { confirmed: true, mismatch: false, rgp: wCp.referenceGasPrice ?? null };
-    }));
-    if (witnessChecks.some((c) => c.mismatch)) throw new SuiQuorumError('CHECKPOINT_QUORUM_MISMATCH', 'Sui providers disagreed on checkpoint header');
-    const confirmedWitnesses = witnessChecks.filter((c) => c.confirmed);
-    if (confirmedWitnesses.length < 1) throw new SuiQuorumError('CHECKPOINT_QUORUM_UNCONFIRMED', 'Fewer than 2 distinct Sui providers confirmed checkpoint');
-    latestReadEpoch = primaryCp.epoch ?? latestReadEpoch;
-    if (primaryCp.referenceGasPrice && confirmedWitnesses.some((c) => c.rgp === null || c.rgp === primaryCp.referenceGasPrice)) {
-      gasPriceCache.seed({ gasPrice: primaryCp.referenceGasPrice, epoch: primaryCp.epoch, nowMs: now() });
-    }
+    if (confirmed.length < 2) throw new SuiQuorumError('CHECKPOINT_QUORUM_UNCONFIRMED', 'Fewer than 2 distinct Sui providers confirmed checkpoint');
+    const rgps = confirmed.map((cp) => cp.referenceGasPrice).filter((v) => v !== null);
+    if (new Set(rgps).size > 1) throw new SuiQuorumError('GAS_PRICE_QUORUM_MISMATCH', 'Sui providers disagreed on the reference gas price');
+    const checkpoint = Object.freeze({
+      ...ref, epoch: ref.epoch ?? confirmed.find((cp) => cp.epoch !== null)?.epoch ?? null, referenceGasPrice: rgps.length >= 2 ? rgps[0] : null,
+    });
+    latestReadEpoch = checkpoint.epoch ?? latestReadEpoch;
+    if (checkpoint.referenceGasPrice) gasPriceCache.seed({ gasPrice: checkpoint.referenceGasPrice, epoch: checkpoint.epoch, nowMs: now() });
     if (preferred && preferred !== primary.ep) failovers += 1;
     preferred = primary.ep;
-    lastConfirmedCheckpoint = primaryCp;
-    return primarySnap;
+    const extra = witnesses.some((a) => seqOf(a) !== target) || needBalance ? 1 : 0;
+    const snap = {
+      checkpoint, balance, source: primary.value.source, checkpointRtts: primary.value.checkpointRtts + extra,
+      balanceRtts: primary.value.balanceRtts, bundledRtts: primary.value.bundledRtts + extra,
+      quorum: Object.freeze({ checkpoint: checkpoint.sequenceNumber, providers: confirmed.length, pinnedReads: pinned }),
+    };
+    return { snap, pin: Object.freeze({ seq: target, pinned }) };
   }
 
   async function getLatestCheckpointHeader() {
-    if (configuredQuorum) return (await fetchQuorumSnapshot(await ready())).checkpoint;
+    if (configuredQuorum) return (await fetchQuorumSnapshot(await ready())).snap.checkpoint;
     return callWithFailover('getLatestCheckpointHeader', async (ep) => {
       const head = await readEndpointCheckpoint(ep);
       latestReadEpoch = head.epoch ?? latestReadEpoch;
@@ -1794,7 +1892,7 @@ export function createSuiStreamingTransport({
 
   /** Single-RTT tick snapshot (quorum-confirmed in 1 parallel wave across >= 2 distinct providers when configured). */
   async function fetchTickSnapshot({ owner = null, coinType = SUI_COIN_TYPE, maxAgeMs = 5_000, preferPushed = false } = {}) {
-    lastConfirmedCheckpoint = null;
+    tickPin = null;
     const active = await ready();
     const pushed = !requireQuorum && preferPushed ? getLatestPushedCheckpoint(maxAgeMs) : null;
     if (pushed) {
@@ -1802,7 +1900,11 @@ export function createSuiStreamingTransport({
       const balanceRtts = owner ? 1 : 0;
       return { checkpoint: pushed, balance, source: pushed.source, checkpointRtts: 0, balanceRtts, bundledRtts: balanceRtts };
     }
-    if (configuredQuorum) return fetchQuorumSnapshot(active, { owner, coinType });
+    if (configuredQuorum) {
+      const { snap, pin } = await fetchQuorumSnapshot(active, { owner, coinType });
+      tickPin = pin;
+      return snap;
+    }
     return callWithFailover('fetchTickSnapshot', async (ep) => {
       const snap = await readEndpointSnapshot(ep, { owner, coinType });
       latestReadEpoch = snap.checkpoint.epoch ?? latestReadEpoch;
@@ -1874,24 +1976,35 @@ export function createSuiStreamingTransport({
     return callWithFailover('getTransactionEffects', (ep) => ep.getTransactionEffects(digest));
   }
 
+  /** The checkpoint object reads are pinned to: this tick's confirmed one, else one confirmed now (shared by concurrent pages). */
+  async function objectPin(active) {
+    if (tickPin) return tickPin;
+    pinTask ??= fetchQuorumSnapshot(active).then(({ pin }) => { tickPin = pin; return pin; }).finally(() => { pinTask = null; });
+    return pinTask;
+  }
+
+  /**
+   * Object rows confirmed by >= 2 distinct providers. With >= 2 GraphQL providers every read is pinned to the confirmed
+   * checkpoint (`atCheckpoint`), so a busy pool answers the same version on providers at different heads; rows must agree
+   * on version, digest, the whole owner, type and Move JSON (JSON-RPC rows are compared in GraphQL's JSON shape).
+   */
   async function multiGetObjects(ids) {
     const active = await ready();
-    const buckets = groupByProvider(active);
+    const { buckets } = quorumBuckets(active);
     if (buckets.length < 2) throw new SuiQuorumError('QUORUM_NEEDS_TWO_PROVIDERS', 'Sui multiGetObjects requires >= 2 distinct providers');
-    const [settled] = await Promise.all([
-      Promise.allSettled(buckets.map((bucket) => callBucket(bucket, (ep) => ep.multiGetObjects(ids)))),
-      lastConfirmedCheckpoint === null ? fetchQuorumSnapshot(active) : null,
-    ]);
-    const fulfilled = settled.filter((s) => s.status === 'fulfilled').map((s) => s.value);
-    if (fulfilled.length < 2) throw new SuiQuorumError('QUORUM_NEEDS_TWO_PROVIDERS', 'Fewer than 2 distinct Sui providers answered multiGetObjects');
-    const base = fulfilled[0].value;
-    for (let k = 1; k < fulfilled.length; k += 1) {
-      const other = fulfilled[k].value;
-      if (!Array.isArray(other) || other.length !== base.length || base.some((row, i) => !sameNormalizedObjectRow(row, other[i]))) {
+    const pin = await objectPin(active);
+    const opts = pin.pinned ? { atCheckpoint: pin.seq } : undefined;
+    const settled = await Promise.allSettled(buckets.map((bucket) => callBucket(bucket, (ep) => (opts ? ep.multiGetObjects(ids, opts) : ep.multiGetObjects(ids)))));
+    const [base, ...others] = settled.filter((s) => s.status === 'fulfilled').map((s) => s.value);
+    if (others.length < 1) throw new SuiQuorumError('QUORUM_NEEDS_TWO_PROVIDERS', 'Fewer than 2 distinct Sui providers answered multiGetObjects');
+    for (const other of others) {
+      const crossTransport = other.ep.transportKind !== base.ep.transportKind;
+      if (!Array.isArray(other.value) || other.value.length !== base.value.length ||
+          base.value.some((row, i) => !sameNormalizedObjectRow(row, other.value[i], { crossTransport }))) {
         throw new SuiQuorumError('OBJECT_QUORUM_MISMATCH', 'Sui providers disagreed on object state');
       }
     }
-    return base;
+    return base.value;
   }
 
   async function graphqlProviderClients() {
@@ -2038,6 +2151,8 @@ export function createSuiStreamingTransport({
       jsonRpcRequests,
       totalErrors,
       failovers,
+      endpointsDown: startupDone ? endpoints.length - activeEndpoints().length : null,
+      endpointRecoveries,
       streamCheckpointsReceived,
       streamErrors,
       latestPushedCheckpointSeq: latestPushed ? latestPushed.sequenceNumber : null,

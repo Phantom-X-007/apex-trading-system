@@ -197,10 +197,11 @@ test('transport quorum refuses [honest, down] downgrade, forked lead head, and d
     (err) => err.code === 'QUORUM_NEEDS_TWO_PROVIDERS' || err.code === 'CHECKPOINT_QUORUM_UNCONFIRMED',
   );
 
-  // 2. Forked provider ahead of honest head (lead: +3 checkpoints) -> honest witness cannot confirm future fork checkpoint.
+  // 2. Forked provider ahead of honest head (lead: +3 checkpoints) -> the quorum confirms the honest head's checkpoint,
+  //    which the fork reads by number with its own digest (round 2: the provider ahead reads the lower checkpoint).
   await assert.rejects(
     mkRpc([suiPersona.forked(w, { lead: 3n }), suiPersona.honest(w)]).fetchTickSnapshot({ owner: OPERATOR }),
-    (err) => err.code === 'CHECKPOINT_QUORUM_UNCONFIRMED',
+    (err) => err.code === 'CHECKPOINT_QUORUM_MISMATCH',
   );
 
   // 3. 3 providers configured with 1 down and 2 honest -> succeeds cleanly!

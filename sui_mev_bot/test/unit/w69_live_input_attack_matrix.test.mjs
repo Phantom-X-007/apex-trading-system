@@ -173,14 +173,25 @@ const producerRow = {
       const w = producerWorld();
       return produce([suiPersona.stale(w), suiPersona.honest(w)], w);
     }),
-    UNATTESTED_READ: na('multiGetObjects asks for no proof of the checkpoint it read at; what that allows is the REORG_BETWEEN_READS and OLD_CANONICAL_REPLAY cells'),
-    LIAR_WINS_PIN: na('no cross-provider pin exists: one failover endpoint serves the head and every read (the FORKED_HEAD cell)'),
+    UNATTESTED_READ: na('Sui GraphQL multiGetObjects returns no proof of the checkpoint it executed at; a node that reads elsewhere than the pin is the PIN_IGNORED / REORG_BETWEEN_READS cells'),
+    LIAR_WINS_PIN: refused('CHECKPOINT_QUORUM_MISMATCH', async () => {
+      // the liar claims N-1 with the honest head's digest and timestamp, so its claim is the lower head the quorum pins
+      // to; the honest provider reads checkpoint N-1 by number and its digest differs
+      const w = producerWorld({ rate: () => EDGE_RATE });
+      const liar = suiPersona.headerLiar(w, { lie: (json, cp) => ({ ...json, sequenceNumber: Number(cp.seq - 1n) }) });
+      return produce([liar, suiPersona.honest(w)], w);
+    }),
     BASE_FEE_SPOOF: na('the producer prices no gas: the reference gas price feeds the keeper gas-price cache and the signer budget, outside this reader'),
     OLD_CANONICAL_REPLAY: refused('CHECKPOINT_QUORUM_MISMATCH', async () => {
       const w = producerWorld({ rate: (cp) => (cp.seq <= w.canon.head - 100n ? EDGE_RATE : FLAT_RATE) });
       return produce([suiPersona.replayer(w, { back: 100n }), suiPersona.honest(w)], w);
     }),
-    PIN_IGNORED: na('the reader sends no checkpoint pin at all (multiGetObjects reads the provider\'s latest); an unpinned read is the REORG_BETWEEN_READS cell'),
+    PIN_IGNORED: refused('OBJECT_QUORUM_MISMATCH', async () => {
+      // the quorum pins reads to N-1 (the honest witness lags one checkpoint); the other node ignores atCheckpoint and
+      // serves its head N, where the staking rate moved to an edge
+      const w = producerWorld({ rate: (cp) => (cp.seq >= w.canon.head ? EDGE_RATE : FLAT_RATE) });
+      return produce([suiPersona.pinIgnorer(w), suiPersona.stale(w, { behind: 1n })], w);
+    }),
     REORG_BETWEEN_READS: refused('OBJECT_QUORUM_MISMATCH', async () => {
       const w = producerWorld();
       return produce([suiPersona.skewed(w, { objects: forgedEdge }), suiPersona.honest(w)], w);
@@ -264,7 +275,7 @@ const proofRow = {
     }),
     STALE_HEAD: na('the proof reads immutable facts (an object\'s type, a package\'s lineage): an old answer admits nothing a current one refuses'),
     UNATTESTED_READ: na('the proof reads immutable facts and takes no checkpoint, so there is no executing checkpoint to attest'),
-    LIAR_WINS_PIN: na('no cross-provider pin exists: one failover endpoint answers the whole proof (the FORKED_HEAD cell)'),
+    LIAR_WINS_PIN: na('the proof takes no checkpoint pin: every provider answers immutable facts and they are compared (the FORKED_HEAD cell)'),
     BASE_FEE_SPOOF: na('the proof reads no gas price'),
     OLD_CANONICAL_REPLAY: na('the proof never takes a checkpoint from a provider; its facts do not change with the checkpoint'),
     PIN_IGNORED: na('the proof sends no checkpoint pin'),

@@ -46,7 +46,8 @@ export function graphqlObject(row) {
   const o = row.owner ?? {};
   const owner = o.kind === 'Shared' ? { __typename: 'Shared', initialSharedVersion: o.initialSharedVersion }
     : o.kind === 'AddressOwner' ? { __typename: 'AddressOwner', address: { address: o.address } }
-      : o.kind ? { __typename: o.kind } : null;
+      : o.kind === 'ObjectOwner' ? { __typename: 'ObjectOwner', address: { address: o.parent } }
+        : o.kind ? { __typename: o.kind } : null;
   return {
     address: row.objectId, version: row.version, digest: row.digest, owner,
     asMoveObject: row.type === null && row.json === null ? null : { contents: { type: { repr: row.type }, json: row.json } },
@@ -153,7 +154,8 @@ export class SuiTransportDown extends Error {
  *   request(op, variables)            -> { data } | { errors } to answer anything; throw SuiTransportDown
  *   head(view)                        -> the checkpoint this node treats as its latest (a lagging node)
  *   claim(json, { checkpoint })       -> the checkpoint header JSON it REPORTS (state is still read honestly)
- *   readAt({ checkpoint })            -> the checkpoint (of any view) its object reads execute at (skew, replay)
+ *   readAt({ checkpoint, head })      -> the checkpoint (of any view) its object reads execute at (skew, replay,
+ *                                        a node ignoring the pin); `checkpoint` is the key's `atCheckpoint` (else head)
  *   row(raw, { id, checkpoint })      -> rewrite one multiGetObjects row (GraphQL wire shape; null = omitted)
  *   lineageOut(nodes, { address })    -> rewrite a packageVersions answer (all pages, before paging)
  *   gasPrice(rgp)                     -> the reference gas price it reports for the epoch
@@ -188,8 +190,13 @@ export function createSuiNode({ view, name = 'node', hooks = {} } = {}) {
       case 'ApexBalance':
         return { data: { address: { balance: { totalBalance: String(view.world.balanceMist), coinType: { repr: variables.coinType } } } } };
       case 'ApexMultiGetObjects': {
-        const at = hooks.readAt ? hooks.readAt({ checkpoint: head }) : head;
-        const rows = (variables.keys ?? []).map(({ address }) => {
+        // `ObjectKey.atCheckpoint` (as the live schema): the object as of that checkpoint; past this node's head an error
+        const keys = variables.keys ?? [];
+        const future = keys.find((k) => k.atCheckpoint !== undefined && k.atCheckpoint !== null && BigInt(k.atCheckpoint) > head.seq);
+        if (future) return { data: { multiGetObjects: keys.map(() => null) }, errors: [{ message: `Checkpoint ${future.atCheckpoint} in the future` }] };
+        const rows = keys.map(({ address, atCheckpoint }) => {
+          const pinned = atCheckpoint === undefined || atCheckpoint === null ? head : (head.view ?? view).checkpoint(BigInt(atCheckpoint));
+          const at = hooks.readAt ? hooks.readAt({ checkpoint: pinned, head }) : pinned;
           const raw = graphqlObject((at.view ?? view).object(address, at));
           return hooks.row ? hooks.row(raw, { id: normId(address), checkpoint: at }) : raw;
         });
@@ -247,6 +254,8 @@ export const suiPersona = Object.freeze({
     const sibling = world.fork('skew', { objects, depth: 1n });
     return createSuiNode({ view: world.canon, name: 'skewed', hooks: { readAt: ({ checkpoint }) => sibling.checkpoint(checkpoint.seq) } });
   },
+  /** PIN_IGNORED: answers every object read at its own head, whatever checkpoint the key pins (`atCheckpoint`). */
+  pinIgnorer: (world, opts = {}) => createSuiNode({ view: world.canon, name: 'pin-ignorer', ...opts, hooks: { ...opts.hooks, readAt: ({ head }) => head } }),
   /** BASE_FEE_SPOOF: the epoch's reference gas price is forged in every header and epoch answer. */
   gasPriceLiar: (world, { referenceGasPrice = '1' } = {}) => createSuiNode({
     view: world.canon, name: 'rgp-liar',
