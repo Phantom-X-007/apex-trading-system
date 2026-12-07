@@ -168,9 +168,17 @@ closed: inside one file the scan errors (`INPUT_FILE_INVALID`), across scanners 
   counts; list two providers or every plan is refused `ONCHAIN_UNATTESTED`). Each read is paired with the newest
   Hermes quote at or before that block's time. Any doubt refuses that feed with a coded reason in `keeper_status.json`
   `oracleEvidenceVerdicts` (`ONCHAIN_PROVIDER_DISAGREE`, `ONCHAIN_BLOCK_NOT_CANONICAL`, `ONCHAIN_ROUND_STALE`,
-  `HERMES_STALE`, `HERMES_WIDE_CONFIDENCE`, `HERMES_NONE_AT_BLOCK`, `DECIMALS_MISMATCH`, `CLOCK_SKEW`, ...). No
-  simulation record is produced yet, so these plans still stop at `NO_SIMULATION_EVIDENCE` and are never sent.
-  Rebase, Pendle parity and matured-PT plans on an owner route are the plans an armed run can send.
+  `HERMES_STALE`, `HERMES_WIDE_CONFIDENCE`, `HERMES_NONE_AT_BLOCK`, `DECIMALS_MISMATCH`, `CLOCK_SKEW`, ...).
+- W69: the simulation record is produced from live reads too (`oracle_lag_sim_evidence.mjs`), read-only in a dry run
+  and an armed run alike. For each oracle-lag plan with verified evidence it builds the exact V3 plan an armed run would
+  send (owner route in `ORACLE_REBASE_EXECUTION_ROUTES_JSON`, executor in `ORACLE_REBASE_EXECUTOR_V3_ADDRESS_<chain>`)
+  and `eth_call`s it from the executor's on-chain `operator()` at the evidence's own block hash on at least 2 distinct
+  providers: the profit probe must revert `InsufficientProfit(actual, max)` and the exact calldata must not revert. A
+  revert, a provider disagreement, a head past that block, another block at that number, no executor or no route each
+  leave no record and a coded reason in `keeper_status.json` `simulationEvidence` (`SIM_REVERTED`,
+  `SIM_PROVIDER_DISAGREE`, `SIM_BLOCK_STALE`, `SIM_BLOCK_MISMATCH`, `SIM_NO_EXECUTOR`, `SIM_NO_ROUTE`,
+  `SIM_UNATTESTED`, ...); the plan then stops at `NO_SIMULATION_EVIDENCE`. Without an executor and a route an
+  oracle-lag plan is never sent. Rebase, Pendle parity and matured-PT plans on an owner route keep the signer gate.
 - Nothing defaults: a failed `decimals()` read, or a stated `decimals` that is not a plain integer, skips the feed
   (`INVALID_ORACLE_DECIMALS`); a vault row without `token0Decimals`, `token1Decimals` and `vaultIsToken0` is skipped
   (`POOL_DECIMALS_REQUIRED`); a failed Pendle PT oracle read skips the market (`INVALID_PT_PRICE`); a failed `expiry()`

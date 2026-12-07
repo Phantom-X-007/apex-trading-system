@@ -1327,8 +1327,11 @@ export function isUnknownBlockRpcError(error) {
  * refreshed in the background (not awaited), so an endpoint in steady use never waits on it.
  * Healthy path: no added sequential round trip; at most one background eth_chainId per endpoint per 15 s; an endpoint
  * idle for more than 30 s answers in max(its call, its eth_chainId) instead of its call alone.
+ * W69 (#755 nit): a verification's age is the LARGER of the wall-clock (`now`) and the monotonic (`monoNow`) time since
+ * it, and a wall clock that reads earlier than the verification expires it. A clock step (NTP) can only bring the
+ * re-check forward, never keep a proof trusted for more than verifyTtlMs of real time.
  */
-export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutMs = 4_000, allow = LIVE_READ_METHODS, retryDelayMs = 150, primaryRetryMs = 30_000, now = () => Date.now(), chainId = null, verifyTtlMs = DEFAULT_CHAIN_VERIFY_TTL_MS } = {}) {
+export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutMs = 4_000, allow = LIVE_READ_METHODS, retryDelayMs = 150, primaryRetryMs = 30_000, now = () => Date.now(), monoNow = () => performance.now(), chainId = null, verifyTtlMs = DEFAULT_CHAIN_VERIFY_TTL_MS } = {}) {
   const list = (Array.isArray(urls) ? urls : [urls]).map((u) => String(u ?? "").trim()).filter(Boolean);
   if (!list.length) throw new LiveSignerError("NO_RPC", "no read RPC endpoint");
   for (const u of list) {
@@ -1343,10 +1346,16 @@ export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutM
     active = idx;
   };
   const expectChain = chainId === null || chainId === undefined ? null : BigInt(chainId);
-  // when each endpoint last answered eth_chainId == chainId (null: never / failed since); unused without chainId
+  // when each endpoint last answered eth_chainId == chainId, on both clocks { wall, mono } (null: never / failed since);
+  // unused without chainId
   const verifiedAt = list.map(() => null);
   const ttl = Number.isSafeInteger(verifyTtlMs) && verifyTtlMs > 0 ? verifyTtlMs : DEFAULT_CHAIN_VERIFY_TTL_MS;
-  const ageOf = (idx) => (verifiedAt[idx] === null ? Infinity : now() - verifiedAt[idx]);
+  const ageOf = (idx) => {
+    const v = verifiedAt[idx];
+    if (v === null) return Infinity;
+    const wall = now() - v.wall;
+    return wall < 0 ? Infinity : Math.max(wall, monoNow() - v.mono); // NaN (a broken clock) reads as expired below
+  };
   const fresh = (idx) => expectChain === null || ageOf(idx) < ttl;
   const verifying = new Map();
   const unverify = (idx) => {
@@ -1373,7 +1382,7 @@ export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutM
           if (got !== expectChain) {
             throw Object.assign(new LiveSignerError("WRONG_CHAIN", `read endpoint ${idx} answered chain id ${got}, not ${expectChain}`), { wrongChain: true });
           }
-          verifiedAt[idx] = now();
+          verifiedAt[idx] = { wall: now(), mono: monoNow() };
           return true;
         } catch (err) {
           unverify(idx);
@@ -2570,7 +2579,6 @@ export function buildEvmCallPolicy({ config, env = {}, signerAddress = null }) {
     if (isValidAddress(to)) rules.set(`${chainId}|${lc(to)}|${selector}`, maxValueWei);
   };
   const chainIds = [...(config.chains?.keys?.() ?? [])];
-  const everywhere = (to, selector) => chainIds.forEach((cid) => add(cid, to, selector));
   for (const c of config.chains?.values?.() ?? []) if (c.executorV3) V3_ENTRY_SELECTORS.forEach((s) => add(c.chainId, c.executorV3, s));
   let skyPokeBark = null;
   if (config.prefix === "KEEPER") {
@@ -2919,7 +2927,7 @@ function createNonceMark(file, fsImpl) {
      * replacing them: an earlier same-nonce transaction that still lands is our own, never foreign. A new `next`
      * (or no hash) clears them. A mark with one candidate is byte-identical to before.
      */
-    write(next, lastHash = null, { lastHashCharged = false, rec = null } = {}) {
+    write(next, lastHash = null, { lastHashCharged = false, rec = null, chargedHash = null } = {}) {
       try {
         const h = lastHash ? lc(lastHash) : null;
         let prior = [];
@@ -2931,6 +2939,7 @@ function createNonceMark(file, fsImpl) {
             const cands = nonceMarkCandidates(prev);
             same = cands.find((c) => c.hash === h) ?? null;
             prior = cands.filter((c) => c.hash !== h).slice(-(NONCE_MARK_MAX_CANDIDATES - 1));
+            if (chargedHash) prior = prior.map((c) => (c.hash === chargedHash ? { ...c, charged: true } : c));
             if (same?.charged) charged = true;
           }
         }
@@ -2948,6 +2957,21 @@ function createNonceMark(file, fsImpl) {
       } catch {
         return false;
       }
+    },
+    /**
+     * W69 (#755 nit): fsync `charged` onto the candidate `hash` signed at nonce `next`, every other field kept. true
+     * when the flag is on disk, or the mark names no such candidate (nothing a restart could charge again); false when
+     * the mark is unreadable or the write failed: the caller must not settle.
+     */
+    noteCharged(next, hash) {
+      const prev = read();
+      if (prev?.corrupt) return false;
+      const h = lc(hash);
+      const cands = prev && prev.next === next ? nonceMarkCandidates(prev) : [];
+      const cand = cands.find((c) => c.hash === h);
+      if (!cand || cand.charged) return true;
+      const last = cands[cands.length - 1].hash;
+      return this.write(next, last, { lastHashCharged: last === h, chargedHash: h });
     },
   };
 }
@@ -3087,17 +3111,24 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
   /**
    * W67 P2 #7: hashes already charged to the breaker. In memory for this session, plus a best-effort `breakerCharged`
    * flag on the journal record, so a transient SETTLE_FAILED retry (even after a restart) never charges twice.
+   * W69 (#755 nit): the flag is also fsync'd onto the nonce mark's candidate, which outlives the journal record (a
+   * restart after the record is removed finds the hash through the mark). true only when both are on disk: the caller
+   * settles only then. Always called AFTER the breaker call, so a crash in between can repeat a charge, never lose one.
    */
   const chargedHashes = new Set();
   const alreadyCharged = (rec) => chargedHashes.has(lc(rec.hash)) || rec.breakerCharged === true;
   const noteCharged = (ch, rec) => {
     chargedHashes.add(lc(rec.hash));
+    let journalled = false;
     try {
-      ch.journal.update({ breakerCharged: true });
+      journalled = ch.journal.update({ breakerCharged: true });
     } catch {
       // the in-memory set still holds for this session
     }
+    return ch.mark.noteCharged(rec.nonce, rec.hash) && journalled;
   };
+  /** SETTLE_FAILED (retried next pass); `flagged` false: `charged` is not on disk yet, so nothing was removed. */
+  const settleFailed = (ch, rec, flagged = true) => (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash, ...(flagged ? {} : { reason: "CHARGED_FLAG_UNWRITABLE" }) });
 
   /** null when the chain's latest nonce is the one this journal accounts for; else refuse (and record) FOREIGN_NONCE. */
   async function foreignNonceProblem(ch, latest) {
@@ -3115,7 +3146,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     if (found) {
       // our own transaction did land after all (a lagging read node / a late landing): account for it, nothing foreign
       // happened
-      await accountLateLanding(ch, Number(m.next), found);
+      if (!(await accountLateLanding(ch, Number(m.next), found))) return "NONCE_MARK_UNWRITABLE (nothing was signed)";
       // the healed mark names no hash: the found one was mined at m.next, so it can never explain the chain moving past
       // `latest` (a transaction at `latest` that this signer did not mark first is foreign: FOREIGN_NONCE)
       if (!ch.mark.write(Number(latest), null)) return "NONCE_MARK_UNWRITABLE (nothing was signed)";
@@ -3223,11 +3254,15 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
    * W67 KEEPERS-A-3: a REVERT is charged by the rule settleMined uses (landedCostWei) on the bounds the mark kept.
    * W68 round 9 (P1-1d): a SUCCESS is measured like settleMined does (realizedProfitOf on the probe the mark kept) and a
    * net loss is charged; a measured or unprobed winner is not recorded (an unproven late win never resets the streak).
+   * W69 (#755 nit): returns whether the caller may settle. Once the breaker call returned, `charged` is fsync'd onto the
+   * mark's candidate BEFORE any settle, so a crash or a failed settle after it never charges again on restart. false:
+   * the flag is not on disk; nothing is settled and the next pass retries the flag (never the charge, this session).
    */
   async function accountLateLanding(ch, nonce, { cand, rc, rpc }) {
     noteRealizedProfit(ch, cand.hash, rc, lateGasPaidWei(ch, cand, rc));
     const chainId = ch.cfg.chainId;
-    if (cand.charged || chargedHashes.has(cand.hash)) return;
+    if (cand.charged) return true;
+    if (chargedHashes.has(cand.hash)) return ch.mark.noteCharged(nonce, cand.hash);
     const bounds = cand.bounds;
     let gasCostWei = landedCostWei(bounds ?? {}, rc);
     if (!bounds && l1FeeModelOf(chainId) === "OP") {
@@ -3237,20 +3272,27 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       if (typeof rc.l1Fee === "string" && HEX_QTY_RE.test(rc.l1Fee)) gasCostWei += BigInt(rc.l1Fee);
       if (gasCostWei < ch.cfg.maxTxCostWei) gasCostWei = ch.cfg.maxTxCostWei;
     }
-    chargedHashes.add(cand.hash);
-    if (rc.status === "0x0") {
-      stats.reverted += 1;
-      breaker.recordRevert({ chainId, gasCostWei, outcome: "REVERTED", hash: cand.hash });
-      emit("LIVE_TX_REVERTED", { chainId, hash: cand.hash, nonce, gasCostWei: gasCostWei.toString(), late: true });
-      return;
+    chargedHashes.add(cand.hash); // before any await: a concurrent pass never charges it too
+    try {
+      if (rc.status === "0x0") {
+        stats.reverted += 1;
+        breaker.recordRevert({ chainId, gasCostWei, outcome: "REVERTED", hash: cand.hash });
+        emit("LIVE_TX_REVERTED", { chainId, hash: cand.hash, nonce, gasCostWei: gasCostWei.toString(), late: true });
+      } else if (cand.probe) {
+        const rec = { hash: cand.hash, nonce, realizedProbe: cand.probe.realizedProbe, expectedProfitWei: cand.probe.expectedProfitWei };
+        const { realized, netLossWei } = await chargeNetLoss(ch, rec, rc, gasCostWei, rpc);
+        emit(netLossWei > 0n ? "LIVE_TX_NET_LOSS" : "LIVE_TX_MINED", {
+          chainId, hash: cand.hash, nonce, gasCostWei: gasCostWei.toString(), late: true,
+          realizedProfitWei: realized.wei === null ? null : realized.wei.toString(), ...(netLossWei > 0n ? { netLossWei: netLossWei.toString() } : {}),
+        });
+      } else {
+        return true; // an unprobed success: nothing is charged, so there is nothing a restart could charge again
+      }
+    } catch (err) {
+      chargedHashes.delete(cand.hash); // the charge did not complete: nothing is flagged, the next pass makes it
+      throw err;
     }
-    if (!cand.probe) return;
-    const rec = { hash: cand.hash, nonce, realizedProbe: cand.probe.realizedProbe, expectedProfitWei: cand.probe.expectedProfitWei };
-    const { realized, netLossWei } = await chargeNetLoss(ch, rec, rc, gasCostWei, rpc);
-    emit(netLossWei > 0n ? "LIVE_TX_NET_LOSS" : "LIVE_TX_MINED", {
-      chainId, hash: cand.hash, nonce, gasCostWei: gasCostWei.toString(), late: true,
-      realizedProfitWei: realized.wei === null ? null : realized.wei.toString(), ...(netLossWei > 0n ? { netLossWei: netLossWei.toString() } : {}),
-    });
+    return ch.mark.noteCharged(nonce, cand.hash);
   }
 
   /**
@@ -3341,7 +3383,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     let netLossWei = 0n;
     const charged = alreadyCharged(rec);
     if (charged) {
-      // a SETTLE_FAILED retry: the breaker already saw this hash; only the settle is retried
+      // a SETTLE_FAILED retry: the breaker already saw this hash; only the flags and the settle are retried
     } else if (ok) {
       stats.succeeded += 1;
       const measured = await chargeNetLoss(ch, rec, rc, gasCostWei, servedBy);
@@ -3351,14 +3393,17 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       if (!measured.unknown && netLossWei === 0n) {
         breaker.recordSuccess({ chainId, gasCostWei, expectedProfitWei, realizedProfitWei: realized.wei, hash: rec.hash });
       }
-      noteCharged(ch, rec);
     } else {
       stats.reverted += 1;
       breaker.recordRevert({ chainId, gasCostWei, outcome: "REVERTED", hash: rec.hash });
-      noteCharged(ch, rec);
     }
+    // W69 (#755 nit): `charged` is on disk (journal record AND nonce mark) before the record is removed. It is written
+    // BEFORE the realized-profit ledger, so a ledger write that fails (and blocks the settle) never makes the retry
+    // charge the breaker again; the ledger record is idempotent per hash, so the retry only re-attempts it.
+    const flagged = noteCharged(ch, rec);
+    if (!flagged) return settleFailed(ch, rec, flagged);
     noteRealizedProfit(ch, rec.hash, rc, gasCostWei);
-    if (!ch.journal.settle(rec.hash)) return (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash });
+    if (!ch.journal.settle(rec.hash)) return settleFailed(ch, rec, flagged);
     markSettled(ch, rec, true);
     stats.reconciled += 1;
     const fields = { chainId, hash: rec.hash, nonce: rec.nonce, gasCostWei: gasCostWei.toString() };
@@ -3399,8 +3444,8 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         if (own) {
           // our own earlier transaction mined at this nonce: account it exactly (late landing), and settle this record
           // uncharged (it can never land now); the mark moves past the nonce
-          await accountLateLanding(ch, rec.nonce, own);
-          if (!ch.journal.settle(rec.hash)) return (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash });
+          const flagged = await accountLateLanding(ch, rec.nonce, own);
+          if (!flagged || !ch.journal.settle(rec.hash)) return settleFailed(ch, rec, flagged);
           ch.mark.write(rec.nonce + 1, null); // if this write is lost, the next send heals from the candidates
           stats.reconciled += 1;
           emit("LIVE_TX_SUPERSEDED_BY_OWN", { chainId, hash: rec.hash, nonce: rec.nonce, minedHash: own.cand.hash });
@@ -3411,15 +3456,16 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         // counts toward the revert streak, so repeated consumed-by-other trips it), then settle (the nonce can never
         // carry our transaction now) and alert loudly.
         let chargedWei = 0n;
+        let flagged = true;
         if (rec.state !== "SIGNED_NOT_SENT") {
           chargedWei = worstCaseGasWei(rec);
           if (!alreadyCharged(rec)) {
             stats.unknownOutcome = (stats.unknownOutcome ?? 0) + 1;
             breaker.recordRevert({ chainId, gasCostWei: chargedWei, outcome: "UNKNOWN_OUTCOME", hash: rec.hash });
-            noteCharged(ch, rec);
           }
+          flagged = noteCharged(ch, rec);
         }
-        if (!ch.journal.settle(rec.hash)) return (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash });
+        if (!flagged || !ch.journal.settle(rec.hash)) return settleFailed(ch, rec, flagged);
         // the mark stays at rec.nonce: the next send sees FOREIGN_NONCE until our hash is found (and, if found reverted,
         // is not charged again: lastHashCharged)
         markSettled(ch, rec, false, chargedWei > 0n);
@@ -3978,7 +4024,10 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
           submitMode: ch.cfg.submitMode,
           endpoints: ch.submitter.endpoints,
           executorV3: ch.cfg.executorV3 ? maskAddress(ch.cfg.executorV3) : null,
-          pending: ch.journal.record() ? { hash: ch.journal.record().hash, nonce: ch.journal.record().nonce, state: ch.journal.record().state ?? null } : null,
+          pending: ch.journal.record() ? {
+            hash: ch.journal.record().hash, nonce: ch.journal.record().nonce, state: ch.journal.record().state ?? null,
+            signedAtMs: Number.isSafeInteger(ch.journal.record().signedAtMs) ? ch.journal.record().signedAtMs : null,
+          } : null,
           blocked: ch.journal.blockReason(),
           lastReconcile: ch.lastReconcile,
           gas: ch.telemetry.fields(),

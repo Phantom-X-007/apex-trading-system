@@ -2,6 +2,7 @@
 // (KEEPER_SKY_DOG_ADDRESS), legacy Clipper.redo rows (KEEPER_SKY_AUCTIONS_JSON) and Clipper.take rows
 // (KEEPER_SKY_TAKES_JSON) must grant chain 1 call-policy rules only, never one per configured chain.
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
 
 import * as S from "../../evm_live_signer.mjs";
@@ -10,7 +11,7 @@ const A = (n) => `0x${n.toString(16).padStart(40, "0")}`;
 const DOG = A(0xd06);
 const CLIP_REDO = A(0xc1a);
 const CLIP_TAKE = A(0xc1b);
-const SEL = Object.freeze({ bark: "0xed998908", redo: "0x0d8adfb6", take: "0x5ff5a7f8" });
+const SEL = Object.freeze({ bark: "0xed998908", redo: "0xd843416d", take: "0x81a794cb" });
 const policyOf = (env, chains) => S.buildEvmCallPolicy({ config: { prefix: "KEEPER", chains: new Map(chains.map((c) => [c, { chainId: c }])) }, env });
 const env = {
   KEEPER_ENABLE_PEGKEEPER: "0",
@@ -22,6 +23,13 @@ const skyKeys = (policy) => [...policy.rules.keys()].filter((k) => [DOG, CLIP_RE
 
 test("selectors used here are the real ones (pinned against the signer's own table)", () => {
   assert.equal(S.POLICY_SELECTORS.dogBark, SEL.bark);
+  assert.equal(S.POLICY_SELECTORS.clipperRedo, SEL.redo);
+  assert.equal(S.POLICY_SELECTORS.clipperTake, SEL.take);
+});
+
+test("buildEvmCallPolicy keeps no one-rule-per-configured-chain helper (`everywhere` had no caller left after #795)", () => {
+  const src = fs.readFileSync(new URL("../../evm_live_signer.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(src, /\b(?:const|let|var|function)\s+everywhere\b/);
 });
 
 test("Dog.bark, legacy redo and take rows grant chain 1 rules only on a multi-chain session", () => {
