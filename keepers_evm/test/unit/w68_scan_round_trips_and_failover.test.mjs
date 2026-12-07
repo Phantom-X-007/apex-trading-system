@@ -49,7 +49,7 @@ const KEEPER = "0x9999999999999999999999999999999999999999";
 const w = (n) => padUint256(BigInt(n));
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const POOLS = ["0x1111111111111111111111111111111111111111", "0x2222222222222222222222222222222222222222", "0x3333333333333333333333333333333333333333"]
-  .map((address, i) => ({ id: `pk${i}`, address }));
+  .map((address, i) => ({ id: `pk${i}`, address, lpTokenAddress: `0x${"abc"[i].repeat(40)}` }));
 
 // ---------------------------------------------------------------------------------------------------------------
 // 1. RPC layer: mock chain nodes

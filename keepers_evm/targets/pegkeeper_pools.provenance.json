@@ -1,0 +1,213 @@
+{
+  "schema": "apex.evm_bot_targets.v1",
+  "bot": "keepers_evm",
+  "envVar": "KEEPER_PEGKEEPER_POOLS_FILE (or the same array in KEEPER_PEGKEEPER_POOLS_JSON)",
+  "file": "pegkeeper_pools.json",
+  "regenerate": "node keepers_evm/targets/generate_pegkeeper_targets.mjs",
+  "counts": {
+    "rows": 2,
+    "addresses": 8,
+    "excluded": 3
+  },
+  "chains": {
+    "1": {
+      "chainName": "ethereum",
+      "blockNumber": 26576084,
+      "verifiedOn": "2026-12-07"
+    }
+  },
+  "addresses": [
+    {
+      "chainId": 1,
+      "blockNumber": 26576084,
+      "verifiedOn": "2026-12-07",
+      "address": "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e",
+      "role": "token",
+      "source": "token anchor (https://tokens.coingecko.com/ethereum/all.json)",
+      "checks": [
+        "code",
+        "symbol()=crvUSD",
+        "decimals()=18"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26576084,
+      "verifiedOn": "2026-12-07",
+      "address": "0xc9332fdcb1c491dcc683bae86fe3cb70360738bc",
+      "role": "crvusd-controller-factory",
+      "source": "crvUSD.minter()",
+      "checks": [
+        "code",
+        "stablecoin()=crvUSD",
+        "n_collaterals()=9"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26576084,
+      "verifiedOn": "2026-12-07",
+      "address": "0x07491d124ddb3ef59a8938fcb3ee50f9fa0b9251",
+      "role": "crvusd-monetary-policy",
+      "source": "monetary_policy() of 8 crvUSD controller(s) from ControllerFactory.controllers(i)",
+      "checks": [
+        "code",
+        "peg_keepers(0..4) listed, then the zero address"
+      ],
+      "controllers": [
+        "0x100daa78fc509db39ef7d04de0c1abd299f4c6ce",
+        "0x1c91da0223c763d2e0173243eadaa0a2ea47e704",
+        "0x4e59541306910ad6dc1dac0ac9dfb29bd9f15c67",
+        "0x652aea6b22310c89dcc506710cad24d2dba56b11",
+        "0x8aca5a776a878ea1f8967e70a23b8563008f58ef",
+        "0xa920de414ea4ab66b97da1bfe9e6eca7d4219635",
+        "0xec0820efafc41d8943ee8de495fc9ba8495b15cf",
+        "0xf8c786b1064889ffd3c8a08b48d5e0c159f4cbe3"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26576084,
+      "verifiedOn": "2026-12-07",
+      "address": "0xc684432fd6322c6d58b6bc5d28b18569aa0ad0a1",
+      "role": "crvusd-monetary-policy",
+      "source": "monetary_policy() of 1 crvUSD controller(s) from ControllerFactory.controllers(i)",
+      "checks": [
+        "code",
+        "peg_keepers(0..3) listed, then the zero address"
+      ],
+      "controllers": [
+        "0x8472a9a7632b173c8cf3a86d3afec50c35548e76"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26576084,
+      "verifiedOn": "2026-12-07",
+      "address": "0x338cb2d827112d989a861cde87cd9ffd913a1f9d",
+      "role": "crvusd-pegkeeper-v2",
+      "source": "peg_keepers(i) of monetary policies 0x07491d124ddb3ef59a8938fcb3ee50f9fa0b9251, 0xc684432fd6322c6d58b6bc5d28b18569aa0ad0a1",
+      "usedBy": [
+        "crvusd-pegkeeper-frxusd-338cb2"
+      ],
+      "checks": [
+        "code",
+        "pool()=0x13e12bb0e6a2f1a3d6901a59a9d585e89a6243e1",
+        "regulator()=0x36a04caffc681fa179558b2aaba30395cddd855f",
+        "estimate_caller_profit()=0",
+        "last_change()=1789483247",
+        "action_delay()=12",
+        "debt()=0",
+        "caller_share()=50000"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26576084,
+      "verifiedOn": "2026-12-07",
+      "address": "0x13e12bb0e6a2f1a3d6901a59a9d585e89a6243e1",
+      "role": "curve-pool-lp-token",
+      "source": "PegKeeper(0x338cb2d827112d989a861cde87cd9ffd913a1f9d).pool()",
+      "usedBy": [
+        "crvusd-pegkeeper-frxusd-338cb2"
+      ],
+      "checks": [
+        "code",
+        "coins(0)=0xcacd6fd266af91b8aed52accc382b4e165586e29",
+        "coins(1)=0xf939e0a03fb07f59a73314e73794be0e57ac1b4e",
+        "decimals()=18",
+        "totalSupply()=7550565201472875072164429",
+        "get_virtual_price()=1006304219925208052"
+      ],
+      "pairedToken": {
+        "address": "0xcacd6fd266af91b8aed52accc382b4e165586e29",
+        "symbol": "frxUSD"
+      }
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26576084,
+      "verifiedOn": "2026-12-07",
+      "address": "0x53876b157decf04389eed66c7c29d73863f8c50b",
+      "role": "crvusd-pegkeeper-v2",
+      "source": "peg_keepers(i) of monetary policy 0x07491d124ddb3ef59a8938fcb3ee50f9fa0b9251",
+      "usedBy": [
+        "crvusd-pegkeeper-gho-53876b"
+      ],
+      "checks": [
+        "code",
+        "pool()=0x635ef0056a597d13863b73825cca297236578595",
+        "regulator()=0x36a04caffc681fa179558b2aaba30395cddd855f",
+        "estimate_caller_profit()=0",
+        "last_change()=1779030203",
+        "action_delay()=12",
+        "debt()=0",
+        "caller_share()=50000"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26576084,
+      "verifiedOn": "2026-12-07",
+      "address": "0x635ef0056a597d13863b73825cca297236578595",
+      "role": "curve-pool-lp-token",
+      "source": "PegKeeper(0x53876b157decf04389eed66c7c29d73863f8c50b).pool()",
+      "usedBy": [
+        "crvusd-pegkeeper-gho-53876b"
+      ],
+      "checks": [
+        "code",
+        "coins(0)=0x40d16fc0246ad3160ccc09b8d0d3a2cd28ae6c2f",
+        "coins(1)=0xf939e0a03fb07f59a73314e73794be0e57ac1b4e",
+        "decimals()=18",
+        "totalSupply()=892151045075302487392019",
+        "get_virtual_price()=1015505295452925219"
+      ],
+      "pairedToken": {
+        "address": "0x40d16fc0246ad3160ccc09b8d0d3a2cd28ae6c2f",
+        "symbol": "GHO"
+      }
+    }
+  ],
+  "excluded": [
+    {
+      "chainId": 1,
+      "address": "0x3fa20eaa107de08b38a8734063d605d5842fe09c",
+      "what": "crvUSD PegKeeper (pool 0x625e92624bc2d88619accc1788365a69767f6200, paired with PYUSD 0x6c3ea9036406852006290770bedfcaba0e23a0e8)",
+      "reason": "actionDelay unreadable: no action_delay() getter; the keeper skips it (ACTION_DELAY_UNREADABLE) unless the row carries an owner actionDelayS (regenerate with --action-delay <PegKeeper>=<seconds>)",
+      "listedBy": [
+        "0x07491d124ddb3ef59a8938fcb3ee50f9fa0b9251",
+        "0xc684432fd6322c6d58b6bc5d28b18569aa0ad0a1"
+      ]
+    },
+    {
+      "chainId": 1,
+      "address": "0x9201da0d97caaaff53f01b2fb56767c7072de340",
+      "what": "crvUSD PegKeeper (pool 0x4dece678ceceb27446b35c672dc7d61f30bad69e, paired with USDC 0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48)",
+      "reason": "actionDelay unreadable: no action_delay() getter; the keeper skips it (ACTION_DELAY_UNREADABLE) unless the row carries an owner actionDelayS (regenerate with --action-delay <PegKeeper>=<seconds>)",
+      "listedBy": [
+        "0x07491d124ddb3ef59a8938fcb3ee50f9fa0b9251",
+        "0xc684432fd6322c6d58b6bc5d28b18569aa0ad0a1"
+      ]
+    },
+    {
+      "chainId": 1,
+      "address": "0xfb726f57d251ab5c731e5c64ed4f5f94351ef9f3",
+      "what": "crvUSD PegKeeper (pool 0x390f3595bca2df7d23783dfd126427cceb997bf4, paired with USDT 0xdac17f958d2ee523a2206206994597c13d831ec7)",
+      "reason": "actionDelay unreadable: no action_delay() getter; the keeper skips it (ACTION_DELAY_UNREADABLE) unless the row carries an owner actionDelayS (regenerate with --action-delay <PegKeeper>=<seconds>)",
+      "listedBy": [
+        "0x07491d124ddb3ef59a8938fcb3ee50f9fa0b9251",
+        "0xc684432fd6322c6d58b6bc5d28b18569aa0ad0a1"
+      ]
+    }
+  ],
+  "notIncluded": [
+    "Base (8453) and Arbitrum (42161): crvUSD there is a bridged token with no ControllerFactory or PegKeepers; the keeper scans PegKeepers on chain 1 only."
+  ],
+  "ownerAsks": [
+    "Trade vs watch: the row schema has no watch-only flag. Disarmed, every row is scanned and simulated only. Armed, the live signer allows PegKeeperV2.update() on every row's address (evm_live_signer KEEPER policy), so remove a row to stop acting on that PegKeeper.",
+    "Reward valuation: rewardTokenPriceUsd is \"1\" for every row (the LP token's get_virtual_price() is >= 1, recorded in the provenance), which slightly undervalues the caller reward. Keep it or set your own valuation.",
+    "PegKeepers without an action_delay() getter (listed under excluded, with their pools): the keeper can only scan them with an owner-set actionDelayS. Confirm the contract's ACTION_DELAY constant from its verified source and regenerate with --action-delay <PegKeeper>=<seconds>.",
+    "Size / profit caps: unchanged. KEEPER_PEG_MIN_PROFIT_USD (2.00), KEEPER_ETH_MAX_GAS_GWEI and the rolling revert-gas breaker in env.example still gate every update()."
+  ]
+}

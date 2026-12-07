@@ -22,6 +22,7 @@ import * as S from "../../evm_live_signer.mjs";
 import * as E from "../../executor_v3_encoder.mjs";
 import { keeperLiveSpec } from "../../keeper_live_plans.mjs";
 import { RPC_URL, armedEnv, createMockEvm, tempDir, writeKeyFile } from "./live_harness.mjs";
+import { pegKeeperRow } from "./pegkeeper_membership_fixture.mjs";
 
 const A = (n) => `0x${BigInt(n).toString(16).padStart(40, "0")}`;
 const URL_A = "https://rpc-a.live.invalid/v2/KEY_A";
@@ -183,7 +184,7 @@ async function withV3Session(mock, fetchImpl, fn) {
     const executor = mock.state.executor;
     const env = armedEnv("KEEPER", {
       keyFile: writeKeyFile(dir), executor,
-      extra: { KEEPER_LIVE_RPC_URLS_1: `${RPC_URL},https://${SECONDARY}/x`, KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ address: A(0x9001) }]) },
+      extra: { KEEPER_LIVE_RPC_URLS_1: `${RPC_URL},https://${SECONDARY}/x`, KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([pegKeeperRow(A(0x9001))]) },
     });
     const arming = S.resolveLiveArming(env, { ...keeperLiveSpec({}), requiresV3: () => true });
     const session = await S.openEvmLiveSession({ config: arming.config, env, stateDir: path.join(dir, "state"), deps: { fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } });

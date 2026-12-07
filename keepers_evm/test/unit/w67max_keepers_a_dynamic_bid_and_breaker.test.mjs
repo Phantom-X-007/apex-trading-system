@@ -18,13 +18,14 @@ import { keeperLiveSpec } from "../../keeper_live_plans.mjs";
 import { attachKeeperRealizedProbes, keeperDynamicBidSpec, loadRunnerConfig, openKeeperLive, resolvePegKeeperLpTokens } from "../../keeper_runner.mjs";
 import { createKeeperBreaker } from "../../evm_rpc.mjs";
 import { GWEI, RPC_URL, SEQUENCER_URL, armedEnv, createMockEvm, tempDir, word, wordAddr, writeKeyFile } from "./live_harness.mjs";
+import { answerPegKeeperMembership, pegKeeperRow } from "./pegkeeper_membership_fixture.mjs";
 
 const A = (n) => `0x${BigInt(n).toString(16).padStart(40, "0")}`;
 const WAD = 10n ** 18n;
 const ETH = WAD;
 const POOL = A(0x9001); // the PegKeeperV2 contract (plan.to): update(address), pool(); NOT an ERC-20
 const LP = A(0x4dec); // its Curve StableSwap pool = the LP token that update(beneficiary) pays
-const POOLS = { KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ address: POOL }]) };
+const POOLS = { KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([pegKeeperRow(POOL, { lpTokenAddress: LP })]) };
 const SEL_BALANCE_OF = S.functionSelector("balanceOf(address)");
 const SEL_POOL = S.functionSelector("pool()");
 const blockHashOf = (n) => `0x${(BigInt(n) + 0xb10c_0000n).toString(16).padStart(64, "0")}`;
@@ -73,6 +74,8 @@ function lagFetch(mock, { hide = { lag: () => false, all: () => false }, balance
       }
       // a historical reward probe (no `from`); the signer's own simulation carries `from` and, since W68 round 6, is
       // pinned to the head block, so it is served by the mock chain like a "latest" call
+      // W69 r2: the armed startup PegKeeper membership proof (pinned, no `from`) is served by the mock chain, never a probe
+      if (body.method === "eth_call" && answerPegKeeperMembership(p[0] ?? {})) return mock.fetchImpl(RPC_URL, init);
       if (body.method === "eth_call" && p[1] !== "latest" && !p[0]?.from) {
         if (lagging && lagNoHistory()) return reply(body.id, { error: { code: -32000, message: "header not found" } });
         const to = String(p[0]?.to ?? "").toLowerCase();

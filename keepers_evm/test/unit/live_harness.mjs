@@ -15,6 +15,7 @@ import {
   toQuantity,
   verifyFlashbotsSignatureHeader,
 } from "../../evm_live_signer.mjs";
+import { LISTED_PEGKEEPERS, answerPegKeeperMembership } from "./pegkeeper_membership_fixture.mjs";
 
 export const RPC_URL = "https://rpc.live.invalid/v2/SECRET_TOKEN_SHOULD_NEVER_LEAK";
 /** A second read provider (another host) answering from the SAME mock chain state (the armed two-host preflight). */
@@ -83,6 +84,8 @@ const SEL = {
  * the wall clock) at the moment of the read, so a test that never injects a clock can never age into STALE_HEAD
  * (the old fixed 1_800_000_000 stamp became 60 s old on 2027-01-15T08:01Z). A test with a fixed session clock passes the
  * same `now` (or a `headTimestamp`). Every head carries a 32-byte hash: state.headHash, else one derived from the number.
+ * W69 round 2: `pegKeepers` (state.pegKeepers; default every pegKeeperRow() of this process) is the crvUSD monetary
+ * policy's PegKeeper list the armed keeper proves its rows against at startup; those reads are answered before onCall.
  */
 export function createMockEvm({
   chainId = 1,
@@ -100,6 +103,7 @@ export function createMockEvm({
   operatorFeeWei = 0n,
   now = () => Date.now(),
   headTimestamp = null,
+  pegKeepers = LISTED_PEGKEEPERS,
 } = {}) {
   const signer = createSigner(operatorKey);
   const state = {
@@ -126,6 +130,8 @@ export function createMockEvm({
     operatorFeeWei,
     l1FeeLog: [],
     failBalance: false,
+    // W69 round 2: the crvUSD monetary policy's PegKeeper list the armed startup proof reads (pegkeeper_membership_fixture)
+    pegKeepers,
   };
   const reply = (id, payload) => ({ status: 200, ok: true, text: async () => JSON.stringify({ jsonrpc: "2.0", id, ...payload }) });
   function handleRead(body) {
@@ -182,6 +188,8 @@ export function createMockEvm({
           if (call.data === SEL.treasury) return { result: `0x${wordAddr(state.treasury)}` };
           if (call.data === SEL.owner) return { result: `0x${wordAddr(state.owner)}` };
         }
+        const membership = state.pegKeepers ? answerPegKeeperMembership({ to, data: call.data }, state.pegKeepers) : null;
+        if (membership) return { result: membership };
         const out = onCall({ from: call.from, to, data: call.data, value: call.value });
         if (out?.revert) return { error: { code: 3, message: "execution reverted", data: out.revert } };
         return { result: out?.result ?? "0x" };
