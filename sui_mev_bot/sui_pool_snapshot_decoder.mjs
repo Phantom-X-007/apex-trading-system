@@ -24,11 +24,15 @@
  *        borrowing-enabled flags (failing closed on paused/disabled reserves).
  */
 
+import { Buffer } from 'node:buffer';
+
 import {
   MC_MAX_LEVELS,
   quoteDeepBookV3Clob,
 } from './deepbook_v3_prescreen.mjs';
-import { parseTypeTag } from './sui_bcs_ptb.mjs';
+import { normalizeSuiAddress, parseTypeTag } from './sui_bcs_ptb.mjs';
+import { blake2b256 } from './sui_ed25519_signer.mjs';
+import { SUI_REGISTRY_LINEAGE_ORIGINALS } from './sui_registry_onchain_proof.mjs';
 import { MAX_OBJECTS_PER_QUERY, redactUrl } from './sui_rpc.mjs';
 import {
   BPS,
@@ -271,6 +275,11 @@ const DEFAULT_GQL_OBJECTS_QUERY = `query ApexReadOnlyPoolObjects($keys: [ObjectK
       }
       ... on AddressOwner {
         address {
+          address
+        }
+      }
+      ... on Parent {
+        parent {
           address
         }
       }
@@ -997,6 +1006,71 @@ export function cetusSqrtPriceAtTick(tick) {
 }
 
 const tickNodeError = (message) => new SuiPoolSnapshotDecoderError('INVALID_TICK_NODE', message);
+const FRAMEWORK_0X2 = normalizeSuiAddress('0x2');
+const FRAMEWORK_ADDR_SET = new Set(['0x1', '0x2', '0x3'].map(normalizeSuiAddress));
+const CETUS_ORIGINAL_PKG = normalizeSuiAddress(SUI_REGISTRY_LINEAGE_ORIGINALS.cetus_clmm);
+const NON_DYNAMIC_FIELD_OWNERS = new Set(['Shared', 'AddressOwner', 'Immutable', 'ConsensusAddressOwner']);
+const VALID_CETUS_NODE_TYPES = new Set();
+
+/**
+ * Dynamic-field object id of the Cetus skip-list node keyed `score: u64` under `parent` (`derive_dynamic_field_id`):
+ * `blake2b256(0xf0 || parent || len(key) as u64 LE || key || BCS(TypeTag::U64))`. Checked against 173 live Cetus nodes.
+ */
+export function cetusTickNodeId(parent, score) {
+  const canonicalParent = normalizeCanonicalSuiObjectId(parent, 'tick table parent');
+  const canonicalScore = strictUint(score, 'tick node score', 0n, 2n * MAX_TICK_X64);
+  const key = Buffer.alloc(16);
+  key.writeBigUInt64LE(8n, 0);
+  key.writeBigUInt64LE(canonicalScore, 8);
+  return `0x${blake2b256(Buffer.concat([Buffer.from([0xf0]), Buffer.from(canonicalParent.slice(2), 'hex'), key, Buffer.from([0x02])])).toString('hex')}`;
+}
+
+function isCetusTickNodeType(typeRepr) {
+  if (typeof typeRepr !== 'string') return false;
+  if (VALID_CETUS_NODE_TYPES.has(typeRepr)) return true;
+  try {
+    const ast = parseTypeTag(typeRepr);
+    if (ast.kind !== 'struct' || ast.address !== FRAMEWORK_0X2 ||
+        ast.module !== 'dynamic_field' || ast.name !== 'Field' || ast.typeParams.length !== 2) {
+      return false;
+    }
+    const [keyTag, valTag] = ast.typeParams;
+    if (keyTag.kind !== 'u64') return false;
+    if (valTag.kind !== 'struct' || FRAMEWORK_ADDR_SET.has(valTag.address) || BigInt(valTag.address) === 0n ||
+        valTag.module !== 'skip_list' || valTag.name !== 'Node' || valTag.typeParams.length !== 1) {
+      return false;
+    }
+    const tickTag = valTag.typeParams[0];
+    const ok = tickTag.kind === 'struct' && tickTag.address === CETUS_ORIGINAL_PKG &&
+      tickTag.module === 'tick' && tickTag.name === 'Tick' && tickTag.typeParams.length === 0;
+    if (ok && VALID_CETUS_NODE_TYPES.size < 64) VALID_CETUS_NODE_TYPES.add(typeRepr);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function extractTickNodeParentOwner(rawObject) {
+  const owner = (rawObject?.data && typeof rawObject.data === 'object' ? rawObject.data.owner : null) ?? rawObject?.owner;
+  if (owner === 'Immutable') throw tickNodeError('tick node cannot be immutable');
+  if (!owner || typeof owner !== 'object') return null;
+  const kind = owner.kind ?? owner.__typename ?? null;
+  if ((typeof kind === 'string' && NON_DYNAMIC_FIELD_OWNERS.has(kind)) ||
+      owner.Shared !== undefined || owner.AddressOwner !== undefined || owner.ConsensusAddressOwner !== undefined) {
+    throw tickNodeError('tick node is not an object-owned dynamic field');
+  }
+  const rawParent =
+    (typeof owner.parent === 'string' ? owner.parent : owner.parent?.address) ??
+    (typeof owner.ObjectOwner === 'string' ? owner.ObjectOwner : null) ??
+    ((kind === 'ObjectOwner' || kind === 'Parent') && typeof owner.address === 'string' ? owner.address : null);
+  if (rawParent === undefined || rawParent === null) return null;
+  try {
+    return normalizeCanonicalSuiObjectId(String(rawParent), 'tick node parent owner');
+  } catch {
+    throw tickNodeError('tick node has an invalid parent owner');
+  }
+}
+
 function optionScore(raw) { // skip_list `OptionU64 { is_none, v }` of a tick score (index + 443636)
   const option = unwrapFields(raw);
   if (!option || typeof option.is_none !== 'boolean') throw tickNodeError('tick node link is not an OptionU64');
@@ -1004,28 +1078,52 @@ function optionScore(raw) { // skip_list `OptionU64 { is_none, v }` of a tick sc
 }
 
 /**
- * One Cetus tick skip-list node (`dynamic_field::Field<u64, skip_list::Node<tick::Tick>>`) -> { score, prev, next,
- * nexts, tick }. Refused unless it is the tick its score names, priced by the venue's own tick math.
+ * One Cetus tick skip-list node (`dynamic_field::Field<u64, skip_list::Node<tick::Tick>>`) -> { objectId, parentOwner,
+ * score, prev, next, nexts, tick }. Refused unless its Move type, dynamic-field key, owner, and tick math all agree.
  */
 export function decodeCetusTickNode(rawObject) {
-  const node = unwrapFields(extractMoveObjectEnvelope(rawObject).fields?.value);
+  const env = extractMoveObjectEnvelope(rawObject);
+  if (!isCetusTickNodeType(env.type)) throw tickNodeError('not a Cetus tick dynamic-field Move type');
+  const parentOwner = extractTickNodeParentOwner(rawObject);
+  const node = unwrapFields(env.fields?.value);
   const tick = unwrapFields(node?.value);
   if (!tick || !Array.isArray(node.nexts) || node.nexts.length === 0 || node.nexts.length > 64) throw tickNodeError('not a tick skip-list node');
   const score = strictUint(node.score, 'tick node score', 0n, 2n * MAX_TICK_X64);
-  if (decodeSuiI32(tick.index, 'tick node index') + MAX_TICK_X64 !== score ||
+  let fieldName;
+  try {
+    fieldName = strictUint(env.fields?.name, 'tick node field name', 0n, 2n * MAX_TICK_X64);
+  } catch {
+    throw tickNodeError('tick node dynamic-field name is invalid');
+  }
+  if (fieldName !== score ||
+      decodeSuiI32(tick.index, 'tick node index') + MAX_TICK_X64 !== score ||
       strictUint(tick.sqrt_price, 'tick node sqrt_price') !== cetusSqrtPriceAtTick(score - MAX_TICK_X64)) {
     throw tickNodeError('tick node does not match its score');
   }
   const nexts = node.nexts.map(optionScore);
-  return Object.freeze({ score, prev: optionScore(node.prev), next: nexts[0], nexts: Object.freeze(nexts.filter((v) => v !== null)), tick });
+  return Object.freeze({
+    objectId: env.objectId,
+    parentOwner,
+    score,
+    prev: optionScore(node.prev),
+    next: nexts[0],
+    nexts: Object.freeze(nexts.filter((v) => v !== null)),
+    tick,
+  });
 }
 
 /** A Cetus pool's tick skip list: the table id its nodes hang under, its entry scores and the current tick's score. */
 export function decodeCetusTickTable(rawObject, expectedObjectId = null) {
   const fields = extractMoveObjectEnvelope(rawObject, { expectedObjectId }).fields;
   const table = unwrapFields(unwrapFields(fields?.tick_manager)?.ticks);
-  const parent = typeof table?.id === 'string' ? table.id : unwrapFields(table?.id)?.id;
-  if (typeof parent !== 'string' || !/^0x[0-9a-f]{64}$/.test(parent) || !Array.isArray(table.head) || table.head.length > 64) {
+  const rawParent = typeof table?.id === 'string' ? table.id : unwrapFields(table?.id)?.id;
+  let parent;
+  try {
+    parent = normalizeCanonicalSuiObjectId(rawParent, 'pool tick table id');
+  } catch {
+    throw tickNodeError('pool has no Cetus tick table');
+  }
+  if (!Array.isArray(table?.head) || table.head.length > 64) {
     throw tickNodeError('pool has no Cetus tick table');
   }
   return Object.freeze({
@@ -1039,12 +1137,13 @@ export function decodeCetusTickTable(rawObject, expectedObjectId = null) {
  * Decodes an oriented Cetus pool as a quote leg that can never leave the price range its tick state is KNOWN for.
  * With no `tickNodes` that range is the current tick-spacing interval [lower, upper): initialized ticks sit only on
  * spacing multiples, so pool liquidity is constant inside it. Tick nodes read in the same batch extend it only by
- * positive proof: the node whose own link brackets the current tick is the first tick crossed, each node's link names
- * the next one, and the range ends at the first linked tick whose node was not read (or disagrees). A missing row
- * never counts as "no tick". Boundaries use exact Cetus tick math; a leg with no room left in its range, a non-Cetus
- * venue or a Q64.96 pool throws (the route is refused).
+ * positive proof: every node must derive under this pool's `tick_manager.ticks.id`, the node whose own link brackets
+ * the current tick is the first tick crossed, each node's link names the next one, and the range ends at the first
+ * linked tick whose node was not read (or disagrees). A missing row never counts as "no tick". Boundaries use exact
+ * Cetus tick math; a leg with no room left in its range, a non-Cetus venue or a Q64.96 pool throws (route refused).
  */
 export function decodeCetusClmmWithinKnownRange(rawObject, { aToB, venue = null, expectedObjectId = null, tickNodes = [] } = {}) {
+  if (!Array.isArray(tickNodes)) throw tickNodeError('tickNodes must be an array');
   const pool = decodeClmmPoolSnapshot(rawObject, { venue, aToB, expectedObjectId });
   if (typeof aToB !== 'boolean' || pool.venue !== 'cetus' || pool.priceShift !== 64) {
     throw new SuiPoolSnapshotDecoderError('CLMM_TICK_RANGE_UNKNOWN', 'tick math is verified for Cetus Q64.64 pools only');
@@ -1055,6 +1154,20 @@ export function decodeCetusClmmWithinKnownRange(rawObject, { aToB, venue = null,
   const upper = floor + spacing > MAX_TICK_X64 ? MAX_TICK_X64 : floor + spacing;
   if (price < cetusSqrtPriceAtTick(lower) || price > cetusSqrtPriceAtTick(upper)) {
     throw new SuiPoolSnapshotDecoderError('TICK_PRICE_INCONSISTENT', 'pool sqrt price lies outside its current tick range');
+  }
+  const env = extractMoveObjectEnvelope(rawObject, { expectedObjectId });
+  const table = (tickNodes.length > 0 || env.fields?.tick_manager !== undefined)
+    ? decodeCetusTickTable(rawObject, expectedObjectId)
+    : null;
+  for (const node of tickNodes) {
+    if (!node || typeof node !== 'object' || typeof node.objectId !== 'string' || typeof node.score !== 'bigint' ||
+        node.score < 0n || node.score > 2n * MAX_TICK_X64 || !table ||
+        node.objectId !== cetusTickNodeId(table.parent, node.score) ||
+        (node.parentOwner !== null && node.parentOwner !== undefined && node.parentOwner !== table.parent) ||
+        decodeSuiI32(node.tick?.index, 'tick node index') + MAX_TICK_X64 !== node.score ||
+        strictUint(node.tick?.sqrt_price, 'tick node sqrt_price') !== cetusSqrtPriceAtTick(node.score - MAX_TICK_X64)) {
+      throw tickNodeError('tick node does not belong to pool tick table');
+    }
   }
   const score = current + MAX_TICK_X64;
   const byScore = new Map(tickNodes.map((node) => [node.score, node]));

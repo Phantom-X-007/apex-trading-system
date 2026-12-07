@@ -263,6 +263,7 @@ export class ReferenceGasPriceCache {
     this._epoch = null;
     this._fetchedAtMs = null;
     this._inFlight = null;
+    this._inFlightEpoch = null;
     this._hits = 0;
     this._misses = 0;
     this._backgroundRefreshes = 0;
@@ -274,7 +275,7 @@ export class ReferenceGasPriceCache {
     const validated = parseExactUint(gasPrice, 'reference gas price', 1n).toString();
     const ts = parseSuiTimestampMs(nowMs);
     this._gasPrice = validated;
-    if (epoch !== null && epoch !== undefined) this._epoch = parseOptionalEpoch(epoch);
+    this._epoch = parseOptionalEpoch(epoch);
     this._fetchedAtMs = ts;
     return validated;
   }
@@ -285,15 +286,17 @@ export class ReferenceGasPriceCache {
     const age = ts - this._fetchedAtMs;
     if (age < 0 || age > this._ttlMs) return null;
     const normalizedEpoch = parseOptionalEpoch(epoch);
-    if (normalizedEpoch !== null && this._epoch !== null && normalizedEpoch !== this._epoch) return null;
+    if (normalizedEpoch !== null && this._epoch !== normalizedEpoch) return null;
     return this._gasPrice;
   }
 
   _runRefresh(epochHint, isBackground) {
-    if (this._inFlight) return this._inFlight;
+    if (this._inFlight && (epochHint === null || this._inFlightEpoch === epochHint)) return this._inFlight;
     if (isBackground) this._backgroundRefreshes += 1;
     this._refreshes += 1;
-    const run = Promise.resolve()
+    const prev = this._inFlight;
+    this._inFlightEpoch = epochHint;
+    const run = (prev ? prev.catch(() => {}) : Promise.resolve())
       .then(() => this._fetcher())
       .then((raw) => {
         const value = (raw && typeof raw === 'object') ? raw.gasPrice ?? raw.referenceGasPrice : raw;
@@ -305,7 +308,10 @@ export class ReferenceGasPriceCache {
         throw cause;
       })
       .finally(() => {
-        if (this._inFlight === run) this._inFlight = null;
+        if (this._inFlight === run) {
+          this._inFlight = null;
+          this._inFlightEpoch = null;
+        }
       });
     this._inFlight = run;
     return run;
@@ -316,13 +322,13 @@ export class ReferenceGasPriceCache {
     const nowMs = parseSuiTimestampMs(this._now());
     const hasValue = this._gasPrice !== null && this._fetchedAtMs !== null;
     const age = hasValue ? nowMs - this._fetchedAtMs : Infinity;
-    const epochChanged = normalizedEpoch !== null && this._epoch !== null && normalizedEpoch !== this._epoch;
+    const epochMismatch = normalizedEpoch !== null && this._epoch !== normalizedEpoch;
 
-    if (!forceRefresh && hasValue && !epochChanged && age >= 0 && age <= this._ttlMs) {
+    if (!forceRefresh && hasValue && !epochMismatch && age >= 0 && age <= this._ttlMs) {
       this._hits += 1;
       if (this._refreshLeadMs > 0 && age >= this._ttlMs - this._refreshLeadMs) {
         // Non-blocking background refresh — zero hot-path stall
-        this._runRefresh(normalizedEpoch, true).catch(() => {});
+        this._runRefresh(normalizedEpoch ?? this._epoch, true).catch(() => {});
       }
       return this._gasPrice;
     }
@@ -652,6 +658,11 @@ const GQL_MULTI_GET_OBJECTS_QUERY = `query ApexMultiGetObjects($keys: [ObjectKey
           address
         }
       }
+      ... on Parent {
+        parent {
+          address
+        }
+      }
     }
     asMoveObject {
       contents {
@@ -887,6 +898,9 @@ export function normalizeGraphqlObject(raw) {
   const owner = { kind: ownerKind };
   if (ownerKind === 'Shared') owner.initialSharedVersion = parseExactUint(raw.owner.initialSharedVersion, 'initial shared version', 1n).toString();
   if (ownerKind === 'AddressOwner') owner.address = normalizeSuiAddress(String(raw.owner.address?.address ?? ''));
+  if (ownerKind === 'Parent' && raw.owner.parent?.address !== undefined && raw.owner.parent?.address !== null) {
+    owner.parent = normalizeSuiAddress(String(raw.owner.parent.address));
+  }
   const contents = raw.asMoveObject?.contents ?? null;
   return Object.freeze({
     objectId,
@@ -907,6 +921,8 @@ function normalizeJsonRpcObject(row) {
     normalizedOwner = { kind: 'Shared', initialSharedVersion: parseExactUint(owner.Shared.initial_shared_version, 'initial shared version', 1n).toString() };
   } else if (owner && typeof owner === 'object' && typeof owner.AddressOwner === 'string') {
     normalizedOwner = { kind: 'AddressOwner', address: normalizeSuiAddress(owner.AddressOwner) };
+  } else if (owner && typeof owner === 'object' && typeof owner.ObjectOwner === 'string') {
+    normalizedOwner = { kind: 'ObjectOwner', parent: normalizeSuiAddress(owner.ObjectOwner) };
   } else if (owner === 'Immutable') {
     normalizedOwner = { kind: 'Immutable' };
   }
@@ -1240,6 +1256,15 @@ export function makeSuiGraphqlClient(url, {
     throw error('Package lineage too long');
   }
 
+  async function getReferenceGasPriceWithEpoch() {
+    await verify();
+    const data = await gql(GQL_REF_GAS_PRICE_QUERY, undefined, 'referenceGasPrice');
+    return Object.freeze({
+      referenceGasPrice: parseExactUint(data.epoch?.referenceGasPrice, 'reference gas price', 1n).toString(),
+      epoch: parseOptionalEpoch(data.epoch?.epochId),
+    });
+  }
+
   async function dispatch(method, params) {
     const chain = await verify();
     switch (method) {
@@ -1255,8 +1280,7 @@ export function makeSuiGraphqlClient(url, {
         return normalizeCheckpointNode(data.checkpoint);
       }
       case 'sui_getReferenceGasPrice': {
-        const data = await gql(GQL_REF_GAS_PRICE_QUERY, undefined, 'referenceGasPrice');
-        return parseExactUint(data.epoch?.referenceGasPrice, 'reference gas price', 1n).toString();
+        return (await getReferenceGasPriceWithEpoch()).referenceGasPrice;
       }
       case 'suix_getBalance': {
         const [owner, coinType = SUI_COIN_TYPE] = params;
@@ -1285,6 +1309,7 @@ export function makeSuiGraphqlClient(url, {
     transportKind: 'graphql',
     origin,
     getLatestCheckpointHeader,
+    getReferenceGasPriceWithEpoch,
     fetchTickSnapshot,
     simulateTransaction,
     simulateKind,
@@ -1599,7 +1624,10 @@ export function createSuiStreamingTransport({
     ttlMs: gasPriceTtlMs,
     refreshLeadMs: gasPriceRefreshLeadMs,
     now,
-    fetcher: () => callWithFailover('sui_getReferenceGasPrice', (ep) => ep.sui_getReferenceGasPrice()),
+    fetcher: () => callWithFailover(
+      'sui_getReferenceGasPrice',
+      (ep) => (typeof ep.getReferenceGasPriceWithEpoch === 'function' ? ep.getReferenceGasPriceWithEpoch() : ep.sui_getReferenceGasPrice()),
+    ),
   });
 
   /**

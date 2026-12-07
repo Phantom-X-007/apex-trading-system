@@ -1477,10 +1477,31 @@ export function createSuiKeeper({
         }),
       );
     }
-    if (gasPriceCache.peek() === null) {
-      tasks.push(gasPriceCache.get());
+    let warmedGasPrice = gasPriceCache.peek();
+    let warmedEpoch = null;
+    if (warmedGasPrice === null) {
+      tasks.push(
+        gasPriceCache.get().then((price) => {
+          warmedGasPrice = price;
+        }),
+      );
+      if (typeof rpc.fetchTickSnapshot !== 'function') {
+        if (typeof rpc.getLatestCheckpointHeader === 'function') {
+          tasks.push(Promise.resolve(rpc.getLatestCheckpointHeader()).then((h) => { warmedEpoch = h?.epoch ?? null; }).catch(() => {}));
+        } else if (typeof rpc.sui_getLatestCheckpointSequenceNumber === 'function' && typeof rpc.sui_getCheckpoint === 'function') {
+          tasks.push(
+            Promise.resolve(rpc.sui_getLatestCheckpointSequenceNumber())
+              .then((seq) => rpc.sui_getCheckpoint(String(seq)))
+              .then((cp) => { warmedEpoch = cp?.epoch ?? null; })
+              .catch(() => {}),
+          );
+        }
+      }
     }
     await Promise.all(tasks);
+    if (warmedGasPrice !== null && warmedEpoch !== null && gasPriceCache.stats().cachedEpoch === null) {
+      gasPriceCache.seed({ gasPrice: warmedGasPrice, epoch: warmedEpoch, nowMs: now() });
+    }
     return Object.freeze({
       chainIdentifier: cachedChainId,
       referenceGasPrice: gasPriceCache.peek(),
@@ -1638,6 +1659,10 @@ export function createSuiKeeper({
 
     const headFetchedAtMs = epochMs(now());
     rttMetrics.sequentialRounds += wave1Rounds;
+    if (!useSnapshotApi && !gasWarmBeforeWave1 && gasSettled.status === 'fulfilled' &&
+        head.epoch !== null && head.epoch !== undefined && gasPriceCache.stats().cachedEpoch === null) {
+      gasPriceCache.seed({ gasPrice: gasSettled.value, epoch: head.epoch, nowMs: headFetchedAtMs });
+    }
 
     // Fleet supervisor gas telemetry: exact MIST + observation time of the operator's SUI balance (every tick that
     // read one, before any candidate early-return). Stale / unread readings are omitted from keeper_status.json.
@@ -1654,7 +1679,7 @@ export function createSuiKeeper({
     // W69: sized registry routes charge the gas budget before their floor; with no reference gas price read for this
     // epoch they are refused this tick (NO_GAS_PRICE), never sized on an assumed price.
     let sizingGasPrice = gasPriceCache.peek({ epoch: head.epoch });
-    if (sizingGasPrice === null && producer && useSnapshotApi) { // the snapshot head carried no price: read it now
+    if (sizingGasPrice === null && producer) { // head carried no price or epoch rolled over: read it now
       rttMetrics.gasPriceRtts += 1;
       rttMetrics.sequentialRounds += 1;
       sizingGasPrice = await gasPriceCache.get({ epoch: head.epoch }).catch(() => null);
@@ -1690,7 +1715,7 @@ export function createSuiKeeper({
     } else {
       const peeked = gasPriceCache.peek({ epoch: head.epoch });
       if (peeked !== null) {
-        rttMetrics.cacheHits.gasPrice = true;
+        if (rttMetrics.gasPriceRtts === 0) rttMetrics.cacheHits.gasPrice = true;
         gasPrice = await gasPriceCache.get({ epoch: head.epoch });
       } else {
         rttMetrics.gasPriceRtts += 1;

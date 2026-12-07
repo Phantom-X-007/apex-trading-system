@@ -23,9 +23,9 @@ import { lstatSync, readFileSync } from 'node:fs';
 import { FRAMEWORK_CALL_ALLOWLIST } from './ptb_signer_seam.mjs';
 import { normalizeFlashloanSource, waterFillSuiFlashloan } from './sui_flashloan_optimizer.mjs';
 import {
-  SUPPORTED_CLMM_VENUES, decodeCetusClmmWithinKnownRange, decodeCetusTickNode, decodeCetusTickTable, decodeFlashloanLenderSnapshot,
+  SUPPORTED_CLMM_VENUES, cetusTickNodeId, decodeCetusClmmWithinKnownRange, decodeCetusTickNode, decodeCetusTickTable,
+  decodeFlashloanLenderSnapshot,
 } from './sui_pool_snapshot_decoder.mjs';
-import { blake2b256 } from './sui_ed25519_signer.mjs';
 import {
   normalizeSuiAddress, parseTypeTag, sameTypeTag, u128, u16, u256, u32, u8,
 } from './sui_bcs_ptb.mjs';
@@ -720,37 +720,41 @@ function mergeSharedRows(rows) {
   return [...byId.values()];
 }
 
-// Object id of the dynamic field keyed `score: u64` under `parent` (Sui `derive_dynamic_field_id`):
-// blake2b256(0xf0 || parent || len(key) as u64 LE || key || BCS(TypeTag::U64)). Checked against 173 live Cetus nodes.
-function tickNodeId(parent, score) {
-  const key = Buffer.alloc(16);
-  key.writeBigUInt64LE(8n, 0);
-  key.writeBigUInt64LE(score, 8);
-  return `0x${blake2b256(Buffer.concat([Buffer.from([0xf0]), Buffer.from(parent.slice(2), 'hex'), key, Buffer.from([0x02])])).toString('hex')}`;
-}
-
 /**
- * W69: the tick nodes of one CLMM pool read in THIS batch, and the plan for the next one. The plan is the nearest
- * scores on each side of the current tick among the list's entry points and every link of a node just read, so it
- * walks the skip list towards the current tick over a few ticks (nothing is read on the first). A pool without a
- * Cetus tick table has no plan: its leg stays bounded to the current tick range.
+ * W69: the tick nodes of one CLMM pool read in THIS page (same `multiGetObjects` call as the pool), and the plan for
+ * the next tick. Every node must belong to this pool's `tick_manager.ticks.id` and sit in the same `multiGetObjects`
+ * page as `poolId`; if any planned node was not co-located in the pool's page, returns `[]` so the leg falls back to
+ * the bounded `[lower, upper)` interval with zero extension. A pool without a Cetus tick table has no plan.
  */
-function readTickNodes(poolId, fetched, plans) {
-  const nodes = [];
-  for (const id of plans.get(poolId) ?? []) {
-    try {
-      nodes.push(decodeCetusTickNode(fetched.get(id)));
-    } catch { /* a missing or unreadable node proves nothing */ }
-  }
+export function readCetusPoolTickNodes(poolId, fetched, plans, pageOf = null) {
+  let table;
   try {
-    const table = decodeCetusTickTable(fetched.get(poolId), poolId);
-    const known = [...new Set([...table.heads, ...nodes.flatMap((node) => [node.score, node.prev ?? node.score, ...node.nexts])])]
-      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    const at = known.findLastIndex((value) => value <= table.score) + 1;
-    plans.set(poolId, known.slice(Math.max(0, at - TICK_NODES_PER_SIDE), at + TICK_NODES_PER_SIDE).map((value) => tickNodeId(table.parent, value)));
+    table = decodeCetusTickTable(fetched.get(poolId), poolId);
   } catch {
     plans.delete(poolId);
+    return [];
   }
+  const planned = plans.get(poolId) ?? [];
+  const poolPage = pageOf ? pageOf.get(poolId) : 0;
+  const samePage = !pageOf || (poolPage !== undefined && planned.every((id) => pageOf.get(id) === poolPage));
+  const nodes = [];
+  if (samePage) {
+    for (const id of planned) {
+      const row = fetched.get(id);
+      if (!row) continue;
+      try {
+        const node = decodeCetusTickNode(row);
+        if (node.objectId === cetusTickNodeId(table.parent, node.score) &&
+            (!node.parentOwner || node.parentOwner === table.parent)) {
+          nodes.push(node);
+        }
+      } catch { /* a missing or unreadable node proves nothing */ }
+    }
+  }
+  const known = [...new Set([...table.heads, ...nodes.flatMap((node) => [node.score, node.prev ?? node.score, ...node.nexts])])]
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const at = known.findLastIndex((value) => value <= table.score) + 1;
+  plans.set(poolId, known.slice(Math.max(0, at - TICK_NODES_PER_SIDE), at + TICK_NODES_PER_SIDE).map((value) => cetusTickNodeId(table.parent, value)));
   return nodes;
 }
 
@@ -895,6 +899,7 @@ export function createSuiLiveCandidateProducer({ registry, operator = null, maxC
     if (!rpc || typeof rpc.multiGetObjects !== 'function') throw new SuiRegistryError('RPC_OBJECTS_UNSUPPORTED', 'rpc.multiGetObjects is required');
     const routes = registry.routes.filter((route) => route.enabled);
     const need = new Set();
+    const clmmPools = new Set();
     for (const route of routes) {
       for (const objectId of route.objectRefs.keys()) if (!sharedCache.has(objectId)) need.add(objectId);
       for (const objectId of route.gateObjectIds) need.add(objectId);
@@ -902,13 +907,30 @@ export function createSuiLiveCandidateProducer({ registry, operator = null, maxC
       if (sizing && route.sizing) { // sizing reads + lender objects: only while sizing is on
         for (const objectId of route.sizingObjectIds) need.add(objectId);
         for (const lender of route.sizing.lenders) for (const objectId of lender.refs.keys()) if (!sharedCache.has(objectId)) need.add(objectId);
-        for (const leg of route.sizing.legs) for (const objectId of tickPlans.get(leg.object) ?? []) need.add(objectId);
+        for (const leg of route.sizing.legs) if (leg.kind === 'clmm') clmmPools.add(leg.object);
       }
     }
-    const fetched = new Map();
-    const ids = [...need].sort();
+    // W69 round 2: pack each CLMM pool with its planned tick nodes (1 + <=16 <= 50) into ONE multiGetObjects chunk so a
+    // pool and its skip-list proof are never torn across pages.
     const chunks = [];
-    for (let i = 0; i < ids.length; i += MAX_OBJECTS_PER_QUERY) chunks.push(ids.slice(i, i + MAX_OBJECTS_PER_QUERY));
+    const claimed = new Set();
+    for (const poolId of [...clmmPools].sort()) {
+      const planned = [...new Set(tickPlans.get(poolId) ?? [])].filter((id) => id !== poolId && !clmmPools.has(id)).sort();
+      const group = 1 + planned.length <= MAX_OBJECTS_PER_QUERY
+        ? [poolId, ...planned.filter((id) => !claimed.has(id))]
+        : [poolId];
+      for (const id of group) claimed.add(id);
+      const dst = chunks.find((chunk) => chunk.length + group.length <= MAX_OBJECTS_PER_QUERY);
+      if (dst) dst.push(...group);
+      else chunks.push(group);
+    }
+    for (const id of [...need].filter((objectId) => !claimed.has(objectId)).sort()) {
+      const dst = chunks.find((chunk) => chunk.length < MAX_OBJECTS_PER_QUERY);
+      if (dst) dst.push(id);
+      else chunks.push([id]);
+    }
+    const fetched = new Map();
+    const pageOf = new Map();
     // The pages are independent reads: fetch them concurrently (one round-trip time for the tick, not one per page).
     const pages = await mapWithConcurrency(chunks, OBJECT_PAGE_CONCURRENCY, (chunk) => rpc.multiGetObjects(chunk));
     for (let c = 0; c < chunks.length; c += 1) {
@@ -919,6 +941,7 @@ export function createSuiLiveCandidateProducer({ registry, operator = null, maxC
         const row = rows[j] ?? null;
         if (row && row.objectId !== objectId) throw new SuiRegistryError('RPC_OBJECTS_INVALID', 'multiGetObjects returned a different object');
         fetched.set(objectId, row);
+        pageOf.set(objectId, c);
         if (row?.owner?.kind === 'Shared' && !sharedCache.has(objectId)) {
           sharedCache.set(objectId, Object.freeze({ initialSharedVersion: row.owner.initialSharedVersion, type: row.type }));
         }
@@ -932,7 +955,9 @@ export function createSuiLiveCandidateProducer({ registry, operator = null, maxC
     if (sizing) {
       for (const route of routes) {
         for (const leg of route.sizing?.legs ?? []) {
-          if (leg.kind === 'clmm' && !tickNodes.has(leg.object)) tickNodes.set(leg.object, readTickNodes(leg.object, fetched, tickPlans));
+          if (leg.kind === 'clmm' && !tickNodes.has(leg.object)) {
+            tickNodes.set(leg.object, readCetusPoolTickNodes(leg.object, fetched, tickPlans, pageOf));
+          }
         }
       }
     }

@@ -15,11 +15,15 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import { normalizeSuiAddress } from '../../sui_bcs_ptb.mjs';
+import { blake2b256 } from '../../sui_ed25519_signer.mjs';
 import * as optimizer from '../../sui_flashloan_optimizer.mjs';
 import { createSuiKeeper, loadSuiConfig } from '../../sui_keeper.mjs';
-import { createSuiLiveCandidateProducer, validateSuiRouteRegistry } from '../../sui_live_candidate_producer.mjs';
+import * as producerMod from '../../sui_live_candidate_producer.mjs';
 import * as decoder from '../../sui_pool_snapshot_decoder.mjs';
+import { MAX_OBJECTS_PER_QUERY, ReferenceGasPriceCache } from '../../sui_rpc.mjs';
 import { SAMPLE_NOW_MS, createSuiSampleFixture } from '../../sui_sample_fixture.mjs';
+
+const { createSuiLiveCandidateProducer, validateSuiRouteRegistry } = producerMod;
 
 const { quoteMultiHopCycle, quoteSuiClmmSwap, waterFillSuiFlashloan, optimizeSuiFlashloan } = optimizer;
 const S = 1_000_000_000n; // MIST per SUI
@@ -383,7 +387,7 @@ test('the sized optimum is within 1 unit of a brute force over every borrow, on 
     { name: 'cpmm -> linear, interior optimum', lenders: [db(60_000n)], legs: [{ kind: 'cpmm', reserveIn: 2_000_000n, reserveOut: 2_000_000n, feeBps: 5n }, { kind: 'linear', rateNum: 1_030n, rateDen: 1_000n }] },
     { name: 'cpmm -> cpmm, lender-capped optimum', lenders: [db(9_000n)], legs: [{ kind: 'cpmm', reserveIn: 900_000n, reserveOut: 1_000_000n }, { kind: 'cpmm', reserveIn: 1_000_000n, reserveOut: 1_000_000n, feeBps: 30n }] },
     { name: 'two lenders, the second one paid', lenders: [db(3_000n), { source: 'NAVI', liquidity: 40_000n, feeBps: 6n }], legs: [{ kind: 'cpmm', reserveIn: 1_500_000n, reserveOut: 1_500_000n }, { kind: 'linear', rateNum: 1_025n, rateDen: 1_000n }] },
-    { name: 'bounded clmm b->a, range-capped optimum, gas', lenders: [db(80_000n)], gasCostMist: 7n, legs: [bounded(smallPool({ tick: 120, spacing: 60, liquidity: 40_000_000n }), false), { kind: 'linear', rateNum: 1_020n, rateDen: 1_000n }] },
+    { name: 'bounded clmm b->a, lender-capped optimum, gas', lenders: [db(80_000n)], gasCostMist: 7n, legs: [bounded(smallPool({ tick: 120, spacing: 60, liquidity: 40_000_000n }), false), { kind: 'linear', rateNum: 1_020n, rateDen: 1_000n }] },
     { name: 'bounded clmm a->b, interior optimum', lenders: [db(80_000n)], gasCostMist: 3n, legs: [bounded(smallPool({ tick: -1, spacing: 200, liquidity: 3_000_000n, fee: '500', sqrtPrice: 1n << 64n }), true), { kind: 'linear', rateNum: 1_012n, rateDen: 1_000n }] },
     { name: 'linear -> bounded clmm (cap on the SECOND leg)', lenders: [db(80_000n)], legs: [{ kind: 'linear', rateNum: 1_015n, rateDen: 1_000n }, bounded(smallPool({ tick: -37, spacing: 10, liquidity: 60_000_000n, fee: '0' }), true)] },
   ];
@@ -416,4 +420,417 @@ test('NOT_CONVERGED: a search stopped by its bound before the optimality toleran
   const single = optimizeSuiFlashloan({ lenders, legs: MODEL_LEGS, maxEvaluations: 50 });
   assert.deepEqual([single.ok, single.best, single.rejectedLenders.map((r) => r.reason)], [false, null, ['NOT_CONVERGED']]);
   assert.equal(optimizeSuiFlashloan({ lenders, legs: MODEL_LEGS }).ok, true);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// 4. W69 round 2 cross-vendor review fixes (batch co-location, tick-node integrity, epoch gas freshness)
+// ---------------------------------------------------------------------------------------------------------------
+
+function deriveTickNodeId(parent, score) {
+  const key = Buffer.alloc(16);
+  key.writeBigUInt64LE(8n, 0);
+  key.writeBigUInt64LE(BigInt(score), 8);
+  return `0x${blake2b256(Buffer.concat([Buffer.from([0xf0]), Buffer.from(parent.slice(2), 'hex'), key, Buffer.from([0x02])])).toString('hex')}`;
+}
+
+function makeSyntheticTickRow({
+  parent, tickIndex, prevTick, nextTicks, liqNet, liqGross,
+  overrideId = null, overrideOwner = null, overrideType = null, overrideName = null,
+}) {
+  const score = BigInt(tickIndex) + TICK_BOUND;
+  const objectId = overrideId ?? deriveTickNodeId(parent, score);
+  const bits = tickIndex < 0 ? 4294967296 + tickIndex : tickIndex;
+  const netBig = BigInt(liqNet);
+  const netBits = (netBig < 0n ? (1n << 128n) + netBig : netBig).toString();
+  return {
+    objectId,
+    version: '100',
+    digest: 'Fixture1111111111111111111111111111111111111',
+    owner: overrideOwner ?? { kind: 'ObjectOwner', parent },
+    type: overrideType ?? fixture.nodeType,
+    json: {
+      id: objectId,
+      name: overrideName ?? score.toString(),
+      value: {
+        score: score.toString(),
+        nexts: nextTicks.map((t) => option(t === null ? null : String(BigInt(t) + TICK_BOUND))),
+        prev: option(prevTick === null ? null : String(BigInt(prevTick) + TICK_BOUND)),
+        value: {
+          index: { bits },
+          sqrt_price: decoder.cetusSqrtPriceAtTick(BigInt(tickIndex)).toString(),
+          liquidity_net: { bits: netBits },
+          liquidity_gross: String(liqGross),
+        },
+      },
+    },
+  };
+}
+
+test('round 2 finding 1: multi-page (>50 IDs) multiGetObjects keeps each CLMM pool in the same page as its tick nodes and falls back to [lower, upper) on any page split', async () => {
+  // High-lexicographic pool id (0xff54...) with blake2b tick-node ids (< 0xff...), plus 12 sibling CLMM routes so total needed IDs > 50.
+  const poolHi = normalizeSuiAddress(`0xff${POOL.slice(4)}`);
+  const tableParent = fixture.pool.json.tick_manager.ticks.id;
+  const lBase = 10_000_000_000_000n;
+  const lSpike = 1_000_000_000_000_000n;
+
+  const makePoolAt = (version, activeLiq, heads) => {
+    const p = structuredClone(fixture.pool);
+    p.objectId = poolHi;
+    p.version = String(version);
+    p.json.id = poolHi;
+    p.json.liquidity = String(activeLiq);
+    p.json.current_tick_index = { bits: 681 };
+    p.json.current_sqrt_price = decoder.cetusSqrtPriceAtTick(681n).toString();
+    p.json.tick_manager.ticks.head = heads.map((t) => option(String(BigInt(t) + TICK_BOUND)));
+    return p;
+  };
+
+  // Checkpoint C: 600 <-> 684 <-> 700, active liquidity 10T.
+  const node600C = makeSyntheticTickRow({ parent: tableParent, tickIndex: 600, prevTick: null, nextTicks: [684], liqNet: lBase, liqGross: lBase });
+  const node684C = makeSyntheticTickRow({ parent: tableParent, tickIndex: 684, prevTick: 600, nextTicks: [700], liqNet: 5_000_000_000_000n, liqGross: 5_000_000_000_000n });
+  const node700C = makeSyntheticTickRow({ parent: tableParent, tickIndex: 700, prevTick: 684, nextTicks: [null], liqNet: -(lBase + 5_000_000_000_000n), liqGross: lBase + 5_000_000_000_000n });
+  const poolC = makePoolAt(100, lBase, [600, 684, 700]);
+
+  // Checkpoint C+1: LP mints narrow [680, 682) position adding +1,000T liquidity (drops back to 10T above tick 682).
+  const node680C1 = makeSyntheticTickRow({ parent: tableParent, tickIndex: 680, prevTick: 600, nextTicks: [682], liqNet: lSpike, liqGross: lSpike });
+  const node682C1 = makeSyntheticTickRow({ parent: tableParent, tickIndex: 682, prevTick: 680, nextTicks: [684], liqNet: -lSpike, liqGross: lSpike });
+  const node684C1 = makeSyntheticTickRow({ parent: tableParent, tickIndex: 684, prevTick: 682, nextTicks: [700], liqNet: 5_000_000_000_000n, liqGross: 5_000_000_000_000n });
+  const poolC1 = makePoolAt(101, lBase + lSpike, [600, 680, 684, 700]);
+
+  const baseObjects = new Map([
+    [FLASH, sharedRow(FLASH, 11, `${DEEPBOOK_PKG}::pool::Pool<${SUI}, ${USDC}>`, { vault: { base_balance: String(10_000_000n * S) } })],
+    [STAKING, sharedRow(STAKING, 14, `${LST_PKG}::staking::Staking`, { rate_num: '1080000', rate_den: '1000000' })],
+  ]);
+  const extraRoutes = [];
+  for (let r = 0; r < 12; r += 1) {
+    const pId = normalizeSuiAddress(`0x1000${r.toString(16).padStart(2, '0')}`);
+    const parentId = normalizeSuiAddress(`0x2000${r.toString(16).padStart(2, '0')}`);
+    const dummyPool = structuredClone(poolC);
+    dummyPool.objectId = pId;
+    dummyPool.json.id = pId;
+    dummyPool.json.tick_manager.ticks.id = parentId;
+    dummyPool.json.tick_manager.ticks.head = [0, 100, 200, 300, 400].map((t) => option(String(BigInt(t) + TICK_BOUND)));
+    baseObjects.set(pId, dummyPool);
+    extraRoutes.push(route({ id: `dummy-${r}`, dex: pId, legs: [{ kind: 'clmm', object: pId, aToB: false, venue: 'cetus' }, LINEAR] }));
+  }
+  const mainRoute = route({ id: 'target-vsui', dex: poolHi, legs: [{ kind: 'clmm', object: poolHi, aToB: false, venue: 'cetus' }, LINEAR] });
+  const reg = registry(mainRoute, ...extraRoutes);
+  const producer = createSuiLiveCandidateProducer({ registry: reg });
+
+  // Tick 1 at Checkpoint C discovers tick-table heads (>50 IDs planned for Tick 2).
+  const stateC = new Map([...baseObjects, [poolHi, poolC], [node600C.objectId, node600C], [node684C.objectId, node684C], [node700C.objectId, node700C]]);
+  await producer.produce({ rpc: { multiGetObjects: async (ids) => ids.map((id) => structuredClone(stateC.get(id) ?? null)) }, checkpoint: 100n, checkpointMs: SAMPLE_NOW_MS - 20, gas: GAS });
+
+  // Tick 2: pages not containing poolHi are served at Checkpoint C; the page containing poolHi is served at Checkpoint C+1.
+  const stateC1 = new Map([...baseObjects, [poolHi, poolC1], [node600C.objectId, node600C], [node680C1.objectId, node680C1], [node682C1.objectId, node682C1], [node684C1.objectId, node684C1], [node700C.objectId, node700C]]);
+  const pagesRequested = [];
+  const entries = await producer.produce({
+    rpc: {
+      multiGetObjects: async (ids) => {
+        pagesRequested.push([...ids]);
+        const snap = ids.includes(poolHi) ? stateC1 : stateC;
+        return ids.map((id) => structuredClone(snap.get(id) ?? null));
+      },
+    },
+    checkpoint: 101n,
+    checkpointMs: SAMPLE_NOW_MS - 10,
+    gas: GAS,
+  });
+
+  assert.ok(pagesRequested.length >= 2, `expected multi-page fetch (>50 IDs), got ${pagesRequested.length} page(s)`);
+  for (const page of pagesRequested) assert.ok(page.length <= MAX_OBJECTS_PER_QUERY, `page length ${page.length} > ${MAX_OBJECTS_PER_QUERY}`);
+  const poolPage = pagesRequested.find((page) => page.includes(poolHi));
+  assert.ok(poolPage, 'poolHi was fetched');
+  for (const node of [node600C, node684C, node700C]) {
+    assert.ok(poolPage.includes(node.objectId), `planned tick node ${node.objectId} must sit in the same page as poolHi`);
+  }
+
+  const sized = entries.find((e) => e.routeId === 'target-vsui');
+  assert.ok(sized, 'target-vsui route produced');
+  const borrow = BigInt(sized.plan.flash.amount);
+  const truePoolC1 = decoder.decodeClmmPoolSnapshot(structuredClone(poolC1), {
+    venue: 'cetus', aToB: false, expectedObjectId: poolHi,
+    ticks: [node600C, node680C1, node682C1, node684C1, node700C].map((r) => r.json.value.value),
+  });
+  const trueSwap = quoteSuiClmmSwap(borrow, truePoolC1);
+  const trueGrossProfit = (trueSwap.amountOut * 1_080_000n) / 1_000_000n - borrow;
+  assert.ok(trueGrossProfit >= BigInt(mainRoute.minProfitUnits), `torn batch over-sized: borrow=${borrow} MIST gave true profit ${trueGrossProfit} MIST`);
+
+  // Explicit co-location fallback guard: if a pool's tick nodes were ever fetched on a different page than the pool, no extension is allowed.
+  assert.equal(typeof producerMod.readCetusPoolTickNodes, 'function');
+  const splitFetched = new Map([[POOL, structuredClone(fixture.pool)], ...ABOVE.slice(0, 3).map((row) => [row.objectId, structuredClone(row)])]);
+  const splitPlans = new Map([[POOL, ABOVE.slice(0, 3).map((row) => row.objectId)]]);
+  const splitPages = new Map([[POOL, 0], ...ABOVE.slice(0, 3).map((row, idx) => [row.objectId, idx === 0 ? 1 : 0])]);
+  const fallbackNodes = producerMod.readCetusPoolTickNodes(POOL, splitFetched, splitPlans, splitPages);
+  assert.deepEqual(fallbackNodes, [], 'tick nodes split across pages must be dropped so the pool falls back to [lower, upper)');
+});
+
+test('round 2 finding 2a: wrong-pool tick nodes are refused by decodeCetusClmmWithinKnownRange and never widen the range', () => {
+  const otherPoolParent = normalizeSuiAddress('0x9999999999999999999999999999999999999999999999999999999999999999');
+  const wrongPoolNode = decoder.decodeCetusTickNode(makeSyntheticTickRow({
+    parent: otherPoolParent,
+    tickIndex: 2000,
+    prevTick: 600,
+    nextTicks: [4000],
+    liqNet: 100_000_000_000_000_000n,
+    liqGross: 100_000_000_000_000n,
+  }));
+  assert.equal(wrongPoolNode.objectId, deriveTickNodeId(otherPoolParent, 2000n + TICK_BOUND));
+  assert.equal(wrongPoolNode.parentOwner, otherPoolParent);
+
+  assert.throws(
+    () => decoder.decodeCetusClmmWithinKnownRange(structuredClone(fixture.pool), {
+      venue: 'cetus', aToB: false, expectedObjectId: POOL, tickNodes: [wrongPoolNode],
+    }),
+    /INVALID_TICK_NODE/,
+  );
+
+  // Even if objectId matched the derived id, a conflicting explicit parent owner is refused.
+  const rightIdWrongOwner = decoder.decodeCetusTickNode(makeSyntheticTickRow({
+    parent: fixture.pool.json.tick_manager.ticks.id,
+    tickIndex: 682,
+    prevTick: 680,
+    nextTicks: [684],
+    liqNet: 1_000n,
+    liqGross: 1_000n,
+    overrideOwner: { kind: 'ObjectOwner', parent: otherPoolParent },
+  }));
+  assert.throws(
+    () => decoder.decodeCetusClmmWithinKnownRange(structuredClone(fixture.pool), {
+      venue: 'cetus', aToB: false, expectedObjectId: POOL, tickNodes: [rightIdWrongOwner],
+    }),
+    /INVALID_TICK_NODE/,
+  );
+});
+
+test('round 2 finding 2b: crafted tick-node rows (spoofed Move type, owner, field name, or score-for-objectId) are refused and never widen producer quotes', async () => {
+  const tableParent = fixture.pool.json.tick_manager.ticks.id;
+  const askedScore = 443_916n; // head score (+280)
+  const askedId = deriveTickNodeId(tableParent, askedScore);
+
+  // Reviewer Repro 2: crafted row at askedId claiming score 445636 (tick 2000, prev=600), AddressOwner, fake Move type.
+  const craftedRow = makeSyntheticTickRow({
+    parent: tableParent,
+    tickIndex: 2000,
+    prevTick: 600,
+    nextTicks: [4000],
+    liqNet: 0n,
+    liqGross: 0n,
+    overrideId: askedId,
+    overrideOwner: { kind: 'AddressOwner', address: normalizeSuiAddress('0xdead') },
+    overrideType: `${normalizeSuiAddress('0xbeef')}::fake::SpoofedNode`,
+  });
+  assert.throws(() => decoder.decodeCetusTickNode(craftedRow), /INVALID_TICK_NODE/);
+
+  // Isolate each integrity check on decodeCetusTickNode: wrong Move package, wrong dynamic-field name, non-object owner.
+  const wrongPkgType = fixture.nodeType.replace(/::tick::Tick>>$/, `::tick::FakeTick>>`);
+  const wrongPkgRow = makeSyntheticTickRow({ parent: tableParent, tickIndex: 682, prevTick: 680, nextTicks: [684], liqNet: 0n, liqGross: 0n, overrideType: wrongPkgType });
+  const unallowlistedCetusPkg = fixture.nodeType.replace(/0x[0-9a-f]{64}::tick::Tick>>$/i, `${normalizeSuiAddress('0xbeef')}::tick::Tick>>`);
+  const unallowlistedRow = makeSyntheticTickRow({ parent: tableParent, tickIndex: 682, prevTick: 680, nextTicks: [684], liqNet: 0n, liqGross: 0n, overrideType: unallowlistedCetusPkg });
+  const wrongNameRow = makeSyntheticTickRow({ parent: tableParent, tickIndex: 682, prevTick: 680, nextTicks: [684], liqNet: 0n, liqGross: 0n, overrideName: '0' });
+  const sharedOwnerRow = makeSyntheticTickRow({ parent: tableParent, tickIndex: 682, prevTick: 680, nextTicks: [684], liqNet: 0n, liqGross: 0n, overrideOwner: { kind: 'Shared', initialSharedVersion: '1' } });
+  for (const badRow of [wrongPkgRow, unallowlistedRow, wrongNameRow, sharedOwnerRow]) {
+    assert.throws(() => decoder.decodeCetusTickNode(badRow), /INVALID_TICK_NODE/);
+  }
+
+  // Subtle score-for-id mismatch: valid Cetus Move type, ObjectOwner, and matching name===score (tick 2000), returned at askedId (score 443916).
+  const subtleSpoof = makeSyntheticTickRow({
+    parent: tableParent,
+    tickIndex: 2000,
+    prevTick: 600,
+    nextTicks: [4000],
+    liqNet: 0n,
+    liqGross: 0n,
+    overrideId: askedId,
+  });
+  const objects = realChain({ nodes: [] });
+  objects.set(askedId, subtleSpoof);
+  const run = await ticks(REAL_ROUTE(), objects, 1);
+  const baselineBorrow = BigInt(run.entries[0].plan.flash.amount);
+  const tick2 = await run.producer.produce({ rpc: run.rpc, checkpoint: 43n, checkpointMs: SAMPLE_NOW_MS - 5, gas: GAS });
+  assert.equal(BigInt(tick2[0].plan.flash.amount), baselineBorrow, 'spoofed score at queried tickNodeId must not widen [680, 682)');
+  await run.producer.produce({ rpc: run.rpc, checkpoint: 44n, checkpointMs: SAMPLE_NOW_MS - 2, gas: GAS });
+  const spoofedFollowupId = deriveTickNodeId(tableParent, 4000n + TICK_BOUND);
+  assert.ok(!run.rpc.requested.at(-1).includes(spoofedFollowupId), 'spoofed node links must never enter next tick plan');
+});
+
+test('round 2 finding 3a: ReferenceGasPriceCache.peek/get require an exact epoch match (un-epoched warmup never satisfies a new epoch)', async (t) => {
+  let nowMs = SAMPLE_NOW_MS;
+  let fetched = '750';
+  const cache = new ReferenceGasPriceCache({
+    ttlMs: 300_000,
+    refreshLeadMs: 30_000,
+    now: () => nowMs,
+    fetcher: async () => fetched,
+  });
+  // Un-epoched warmup read leaves _epoch = null.
+  assert.equal(await cache.get(), '750');
+  assert.equal(cache.peek(), '750');
+  assert.equal(cache.peek({ epoch: '991' }), null, 'un-epoched read must not satisfy an epoch-pinned peek');
+  fetched = '5000';
+  assert.equal(await cache.get({ epoch: '991' }), '5000', 'epoch-pinned get must refresh when cached epoch was null');
+  assert.equal(cache.peek({ epoch: '991' }), '5000');
+  assert.equal(cache.peek({ epoch: '992' }), null);
+
+  // Keeper warmup at Epoch 990 (750) -> scan at Epoch 991 (5000, snapshot head omits referenceGasPrice) must refresh to 5000.
+  const dir = mkdtempSync(join(tmpdir(), 'sui-gas-warmup-rollover-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let currentEpoch = '990';
+  let chainGasPrice = '750';
+  const reg = registry(route({ legs: [CPMM, LINEAR] }));
+  const objects = cpmmChain();
+  const snapRpc = {
+    sui_getChainIdentifier: async () => '35834a8a',
+    sui_getReferenceGasPrice: async () => chainGasPrice,
+    fetchTickSnapshot: async () => ({
+      checkpoint: { sequenceNumber: '101', timestampMs: String(nowMs - 20), epoch: currentEpoch, referenceGasPrice: null },
+      balance: { coinType: SUI, totalBalance: String(10n * S) },
+      source: 'jsonrpc_fallback',
+      checkpointRtts: 2,
+      balanceRtts: 1,
+      bundledRtts: 2,
+    }),
+    multiGetObjects: async (ids) => ids.map((id) => structuredClone(objects.get(id) ?? null)),
+    sui_devInspectTransactionBlock: async () => ({
+      effects: { status: { status: 'failure', error: 'stop_at_sim' }, gasUsed: { computationCost: '1000000', storageCost: '0', storageRebate: '0' } },
+      results: [],
+    }),
+  };
+  const config = loadSuiConfig({
+    SUI_MEV_LIVE_ARMED: '0',
+    SUI_MEV_STATE_DIR: dir,
+    SUI_MEV_OPERATOR: addr('11'),
+    SUI_MEV_TREASURY: addr('22'),
+    SUI_MEV_GAS_PRICE_TTL_MS: '300000',
+  });
+  const inner = createSuiLiveCandidateProducer({ registry: reg, operator: config.operator });
+  const seen = [];
+  const producer = { ...inner, produce: async (ctx) => { seen.push(ctx.gas); return inner.produce(ctx); } };
+  const keeper = createSuiKeeper({ config, rpc: snapRpc, producer, now: () => nowMs });
+
+  await keeper.warmup(); // Epoch 990 -> 750
+  nowMs += 10_000;
+  currentEpoch = '991';
+  chainGasPrice = '5000';
+  const rep = await keeper.tick();
+  assert.equal(rep.candidates, 1);
+  assert.equal(seen[0].referenceGasPrice, '5000', 'stale Epoch-990 warmup price 750 must not leak into Epoch 991');
+});
+
+test('round 2 finding 3b: legacy JSON-RPC keeper refreshes referenceGasPrice across 990->991 and 991->992 without stale leak or NO_GAS_PRICE deadlock', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'sui-gas-legacy-rollover-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const reg = registry(route({ legs: [CPMM, LINEAR] }));
+  const objects = cpmmChain();
+
+  let nowMs = SAMPLE_NOW_MS;
+  let currentSeq = 100n;
+  let currentEpoch = '990';
+  let chainRefGasPrice = '750';
+
+  const sharedGasCache = new ReferenceGasPriceCache({
+    ttlMs: 300_000,
+    refreshLeadMs: 30_000,
+    now: () => nowMs,
+    fetcher: async () => chainRefGasPrice,
+  });
+  const legacyRpc = {
+    gasPriceCache: sharedGasCache,
+    sui_getChainIdentifier: async () => '35834a8a',
+    sui_getLatestCheckpointSequenceNumber: async () => String(currentSeq),
+    sui_getCheckpoint: async (seq) => ({ sequenceNumber: String(seq), timestampMs: String(nowMs - 50), epoch: currentEpoch }),
+    sui_getReferenceGasPrice: async () => chainRefGasPrice,
+    suix_getBalance: async () => ({ coinType: SUI, totalBalance: String(10n * S) }),
+    multiGetObjects: async (ids) => ids.map((id) => structuredClone(objects.get(id) ?? null)),
+    sui_devInspectTransactionBlock: async () => ({
+      effects: { status: { status: 'failure', error: 'stop_at_sim' }, gasUsed: { computationCost: '1000000', storageCost: '0', storageRebate: '0' } },
+      results: [],
+    }),
+  };
+
+  const config = loadSuiConfig({
+    SUI_MEV_LIVE_ARMED: '0',
+    SUI_MEV_STATE_DIR: dir,
+    SUI_MEV_OPERATOR: addr('11'),
+    SUI_MEV_TREASURY: addr('22'),
+    SUI_MEV_GAS_PRICE_TTL_MS: '300000',
+  });
+  const inner = createSuiLiveCandidateProducer({ registry: reg, operator: config.operator });
+  const seenGas = [];
+  const producer = {
+    ...inner,
+    produce: async (ctx) => {
+      seenGas.push({ epoch: currentEpoch, referenceGasPrice: ctx.gas?.referenceGasPrice ?? null });
+      return inner.produce(ctx);
+    },
+  };
+  const keeper = createSuiKeeper({ config, rpc: legacyRpc, producer, now: () => nowMs });
+
+  // Tick 1: Epoch 990 (750)
+  const r1 = await keeper.tick();
+  // Tick 2: +10s, Epoch 990 -> 991, chain gas price jumps 750 -> 5000
+  nowMs += 10_000;
+  currentSeq += 1n;
+  currentEpoch = '991';
+  chainRefGasPrice = '5000';
+  const r2 = await keeper.tick();
+  // Tick 3: +305s (past TTL), Epoch 991 seeded explicitly with its epoch (as after a snapshot/epoch-aware refresh)
+  nowMs += 305_000;
+  currentSeq += 1n;
+  const r3 = await keeper.tick();
+  sharedGasCache.seed({ gasPrice: '5000', epoch: '991', nowMs });
+  // Tick 4: +10s, Epoch 991 -> 992, chain gas price jumps 5000 -> 9000 (on efeb9a8e, legacy !useSnapshotApi deadlocks in NO_GAS_PRICE!)
+  nowMs += 10_000;
+  currentSeq += 1n;
+  currentEpoch = '992';
+  chainRefGasPrice = '9000';
+  const r4 = await keeper.tick();
+  // Tick 5: +10s, still Epoch 992 (9000, warm cache -> 0 gas RTTs)
+  nowMs += 10_000;
+  currentSeq += 1n;
+  const r5 = await keeper.tick();
+
+  assert.deepEqual(
+    seenGas,
+    [
+      { epoch: '990', referenceGasPrice: '750' },
+      { epoch: '991', referenceGasPrice: '5000' },
+      { epoch: '991', referenceGasPrice: '5000' },
+      { epoch: '992', referenceGasPrice: '9000' },
+      { epoch: '992', referenceGasPrice: '9000' },
+    ],
+  );
+  assert.deepEqual([r1.candidates, r2.candidates, r3.candidates, r4.candidates, r5.candidates], [1, 1, 1, 1, 1]);
+  assert.equal(r5.rttMetrics.gasPriceRtts, 0, 'warm same-epoch legacy tick takes 0 gas price RTTs');
+
+  // Also verify legacy warmup() seeds the current checkpoint epoch (0 gas RTTs on same-epoch tick 1, refreshes on rollover).
+  const dir2 = mkdtempSync(join(tmpdir(), 'sui-gas-legacy-warmup-'));
+  t.after(() => rmSync(dir2, { recursive: true, force: true }));
+  const warmCache = new ReferenceGasPriceCache({
+    ttlMs: 300_000,
+    refreshLeadMs: 30_000,
+    now: () => nowMs,
+    fetcher: async () => chainRefGasPrice,
+  });
+  currentEpoch = '990';
+  chainRefGasPrice = '750';
+  currentSeq += 1n;
+  const warmSeen = [];
+  const warmKeeper = createSuiKeeper({
+    config: loadSuiConfig({ SUI_MEV_LIVE_ARMED: '0', SUI_MEV_STATE_DIR: dir2, SUI_MEV_OPERATOR: addr('11'), SUI_MEV_TREASURY: addr('22'), SUI_MEV_GAS_PRICE_TTL_MS: '300000' }),
+    rpc: { ...legacyRpc, gasPriceCache: warmCache },
+    producer: { ...inner, produce: async (ctx) => { warmSeen.push(ctx.gas?.referenceGasPrice ?? null); return inner.produce(ctx); } },
+    now: () => nowMs,
+  });
+  await warmKeeper.warmup();
+  assert.equal(warmCache.stats().cachedEpoch, '990', 'legacy warmup seeds known checkpoint epoch');
+  const wr1 = await warmKeeper.tick();
+  assert.equal(wr1.rttMetrics.gasPriceRtts, 0, 'warmed same-epoch legacy tick takes 0 gas price RTTs');
+  nowMs += 10_000;
+  currentSeq += 1n;
+  currentEpoch = '991';
+  chainRefGasPrice = '5000';
+  const wr2 = await warmKeeper.tick();
+  assert.equal(wr2.candidates, 1);
+  assert.deepEqual(warmSeen, ['750', '5000']);
 });
