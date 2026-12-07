@@ -169,10 +169,12 @@ test('P1c: a witness that stalls on the by-number read is replaced by a late pro
     const { value: snap, ms } = await timed(() => transport.fetchTickSnapshot({}));
     assert.equal(snap.checkpoint.sequenceNumber, String(HEAD - 2n));
     assert.equal(snap.checkpoint.digest, w.canon.checkpoint(HEAD - 2n).digest);
+    // r5: the step-down no longer waits out A's stalled read; it times out in the background and marks A down
+    await wait(TIMEOUT_MS + 20);
     const next = await timed(() => transport.fetchTickSnapshot({})); // A is down now: B + C answer at once
     assert.equal(next.value.checkpoint.sequenceNumber, String(HEAD - 2n));
     assert.ok(next.ms < TIMEOUT_MS / 2, `next tick took ${next.ms.toFixed(1)} ms`);
-    t.diagnostic(`P1c step-down: first ${ms.toFixed(1)} ms (one by-number timeout), next ${next.ms.toFixed(1)} ms`);
+    t.diagnostic(`P1c step-down: first ${ms.toFixed(1)} ms (steps down at the stall bound), next ${next.ms.toFixed(1)} ms`);
   }
   // control: a provider whose by-number read disagrees is still a mismatch, never skipped
   {

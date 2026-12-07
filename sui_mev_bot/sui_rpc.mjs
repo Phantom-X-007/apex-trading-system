@@ -1712,7 +1712,7 @@ export function createSuiStreamingTransport({
       const outcomes = tasks.map(() => undefined);
       let left = tasks.length;
       let timer = null;
-      const finish = () => { clearTimeout(timer); resolve(outcomes); };
+      const finish = () => { clearTimeout(timer); resolve([...outcomes]); }; // a copy: a reply after the bound stays out
       const done = () => {
         if (left === 0 || final(outcomes)) finish();
         else if (timer === null && enough(outcomes)) timer = setTimeout(finish, graceMs);
@@ -1957,15 +1957,19 @@ export function createSuiStreamingTransport({
 
   /**
    * Headers for checkpoint `seq`: witnesses at it answer from their head; only while those are < 2, the ones ahead read it
-   * by number. Resolves once >= 2 headers are in or every read settled. When the reads in flight can no longer make 2
-   * (one failed), or one is unanswered after `stallMs`, the late providers (head missed the bound) are asked as well.
+   * by number. Resolves once >= 2 headers are in or nothing left can make 2. When the reads in flight can no longer make 2
+   * (one failed), or one is unanswered after `stallMs`, the providers without a known head (`others`: late or failed
+   * head read, not marked down) are asked as well. Past `stallMs` only those fallback reads are awaited: a stalled read
+   * never holds the step-down (its provider stays a candidate lower down until a timeout marks it down).
    */
-  function confirmAt(seq, witnesses, late, failed, stallMs) {
+  function confirmAt(seq, witnesses, others, stallMs) {
     return new Promise((resolve) => {
       const headers = witnesses.filter((a) => a.seq === seq).map((a) => a.value.checkpoint);
       let inflight = 0;
+      let fallbackInflight = 0;
       let reads = 0;
       let fellBack = false;
+      let stalled = false;
       let done = false;
       let stallTimer = null;
       const finish = () => {
@@ -1978,23 +1982,24 @@ export function createSuiStreamingTransport({
         if (done) return;
         if (headers.length >= 2) return finish();
         if (headers.length + inflight < 2) fallBack();
-        if (!inflight) finish();
+        if (stalled ? !fallbackInflight : !inflight) finish();
       };
-      function ask(bucket, ep) {
+      function ask(bucket, ep, fallback) {
         inflight += 1;
+        if (fallback) fallbackInflight += 1;
         reads += 1;
         readCheckpointAt(bucket, ep, seq)
-          .then((cp) => { if (!done) headers.push(cp); }, () => { failed.add(bucket); })
-          .finally(() => { inflight -= 1; check(); });
+          .then((cp) => { if (!done) headers.push(cp); }, () => {}) // a transport failure marked it down in callBucket
+          .finally(() => { inflight -= 1; if (fallback) fallbackInflight -= 1; check(); });
       }
       function fallBack() {
-        if (fellBack || !late.length) return;
+        if (fellBack || !others.length) return;
         fellBack = true;
-        for (const bucket of late) ask(bucket, bucket.endpoints[0]);
+        for (const bucket of others) ask(bucket, bucket.endpoints[0], true);
       }
       if (headers.length < 2) {
-        for (const a of witnesses) if (a.seq > seq) ask(a.bucket, a.ep);
-        if (inflight) stallTimer = setTimeout(() => { if (!done) { fallBack(); check(); } }, stallMs);
+        for (const a of witnesses) if (a.seq > seq) ask(a.bucket, a.ep, false);
+        if (inflight) stallTimer = setTimeout(() => { if (!done) { stalled = true; fallBack(); check(); } }, stallMs);
       }
       check();
     });
@@ -2006,7 +2011,8 @@ export function createSuiStreamingTransport({
    * `quorumGraceMs` past the second, so the result does not depend on reply order. The confirmed checkpoint is the highest one >= 2 of those providers reached and can confirm: those at it
    * answer from their head, those ahead read it by number (wave 2, only when heads differ). A witness that fails or stalls
    * on that read is replaced by a provider whose head missed the bound; if the checkpoint still lacks 2 headers, the next
-   * lower one >= 2 healthy providers reached is tried. Every header received must report the same digest, timestamp and
+   * lower head reported this tick (late replies included) is tried with every provider not marked down, until one has 2
+   * headers or none is left that 2 providers could serve. Every header received must report the same digest, timestamp and
    * epoch (provider vs provider: a missing digest or epoch is a disagreement, in any order); the reference gas price is
    * kept only when >= 2 witnesses report it and all agree.
    */
@@ -2022,27 +2028,49 @@ export function createSuiStreamingTransport({
       const pending = o.filter((x) => x === undefined).length;
       return seqs.length >= 2 && (pending === 0 || (pending === 1 && seqs[0] === seqs[1]));
     };
+    const headTasks = buckets.map((bucket, idx) => callBucket(bucket, (ep) => readEndpointSnapshot(ep, idx === 0 ? { owner, coinType } : {}))
+      .then((r) => ({ ...r, seq: parseExactUint(r.value.checkpoint.sequenceNumber, 'checkpoint sequence', 0n), bucket })));
     const settled = await settleUntil(
-      buckets.map((bucket, idx) => callBucket(bucket, (ep) => readEndpointSnapshot(ep, idx === 0 ? { owner, coinType } : {}))
-        .then((r) => ({ ...r, seq: parseExactUint(r.value.checkpoint.sequenceNumber, 'checkpoint sequence', 0n) }))),
+      headTasks,
       (o) => { const ok = twoAnswered(o); if (ok) headRttMs ??= performance.now() - waveStart; return ok; },
       { graceMs: quorumGraceMs, final: headsFinal },
     );
-    const answered = settled.flatMap((s, idx) => (s?.status === 'fulfilled' ? [{ ...s.value, bucket: buckets[idx] }] : []));
+    const answered = settled.flatMap((s) => (s?.status === 'fulfilled' ? [s.value] : []));
     if (answered.length < 2) throw new SuiQuorumError('CHECKPOINT_QUORUM_UNCONFIRMED', 'Fewer than 2 distinct Sui providers answered checkpoint head');
-    const late = buckets.filter((_, idx) => settled[idx] === undefined);
     const primary = answered[0];
     const needBalance = Boolean(owner) && primary.value.balance === null;
     const balanceTask = needBalance ? callBucket(primary.bucket, (ep) => ep.suix_getBalance(owner, coinType)).then((r) => r.value) : Promise.resolve(primary.value.balance);
     balanceTask.catch(() => {}); // awaited below; never an unhandled rejection when the checkpoint refuses first
-    const failed = new Set();
+    // Heads past the bound never move the first target (chosen from the replies inside it), but once in they are
+    // witnesses and step-down candidates like any other.
+    const heads = new Map(answered.map((a) => [a.bucket, a]));
+    const pending = new Set();
+    headTasks.forEach((task, idx) => {
+      if (settled[idx] !== undefined) return;
+      const p = task.then((a) => { heads.set(a.bucket, a); }, () => {}).finally(() => pending.delete(p));
+      pending.add(p);
+    });
+    // Every provider not marked down is a candidate at every step (a failed by-number read refuses only that checkpoint).
+    const isUp = (bucket) => bucket.endpoints.some((ep) => health.get(ep)?.up === true);
+    const canServe = (bucket, seq) => isUp(bucket) && (!heads.has(bucket) || heads.get(bucket).seq >= seq);
+    // Next checkpoint to try below `seq`: the highest head reported this tick that >= 2 candidates can serve; while none
+    // is, a head still in flight may add one. null = no 2 providers can confirm any checkpoint left in range.
+    async function nextBelow(seq) {
+      for (;;) {
+        const lower = [...new Set([...heads.values()].map((a) => a.seq).filter((s) => s < seq))].sort(desc);
+        const s = lower.find((x) => buckets.filter((b) => canServe(b, x)).length >= 2);
+        if (s !== undefined) return s;
+        if (!pending.size) return null;
+        await Promise.race(pending);
+      }
+    }
     let confirmed = [];
     let target = null;
     let waves = 0;
-    for (const seq of [...new Set(answered.map((a) => a.seq))].sort(desc)) {
-      const witnesses = answered.filter((a) => a.seq >= seq && !failed.has(a.bucket));
-      if (witnesses.length < 2) continue;
-      const round = await confirmAt(seq, witnesses, late.filter((b) => !failed.has(b)), failed, quorumGraceMs + (headRttMs ?? 0));
+    for (let seq = answered.map((a) => a.seq).sort(desc)[1]; seq !== null; seq = await nextBelow(seq)) {
+      const witnesses = [...heads.values()].filter((a) => a.seq >= seq && isUp(a.bucket));
+      const others = buckets.filter((b) => !heads.has(b) && isUp(b));
+      const round = await confirmAt(seq, witnesses, others, quorumGraceMs + (headRttMs ?? 0));
       waves += round.waves;
       const ref = round.headers[0];
       if (round.headers.some((cp) => !cp.digest || cp.digest !== ref.digest || cp.timestampNum !== ref.timestampNum ||
