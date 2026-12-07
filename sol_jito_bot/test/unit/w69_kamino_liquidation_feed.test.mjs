@@ -394,3 +394,56 @@ test("W69 KLend quorum 4. a provider down once is asked again next scan; a missi
   await assert.rejects(K.createKlendLiquidationFeed({ rpc: oneHost }).scan({ headSlot: SLOT }), { code: "RPC_QUORUM_UNMET" });
   assert.equal(fetches, 0);
 });
+
+/** The world as a provider `dSlot` slots ahead sees it: its own Clock sysvar (slot + dSlot, unix time + dSec). */
+const clockAhead = (accounts, dSlot, dSec = 0n, { epoch = 0n } = {}) => {
+  const out = new Map(accounts);
+  const c = Buffer.from(accounts.get(CLOCK).data);
+  c.writeBigUInt64LE(c.readBigUInt64LE(0) + dSlot, 0);
+  c.writeBigUInt64LE(c.readBigUInt64LE(16) + epoch, 16);
+  c.writeBigInt64LE(c.readBigInt64LE(32) + dSec, 32);
+  out.set(CLOCK, { ...accounts.get(CLOCK), data: c });
+  return out;
+};
+
+test("W69 KLend quorum 5. honest providers one slot apart, each with its OWN Clock sysvar: 0 refusals (review fix)", async () => {
+  const acc = world({ obligation: scaledObligation(130n, 100n) });
+  for (const dSec of [0n, 1n]) {
+    const ahead = mockRpc(clockAhead(acc, 1n, dSec), { slot: SLOT + 1n });
+    for (const rpc of [quorumOf(ahead, mockRpc(acc)), quorumOf(mockRpc(acc), ahead)]) {
+      const out = await K.createKlendLiquidationFeed({ rpc }).scan({ headSlot: SLOT + 1n });
+      assert.equal(out.observedSlot, SLOT, "the lower common slot");
+      assert.equal(out.obligations.length, 1);
+      assert.deepEqual(out.stats.refused, {}, `0 refusals (clock +1 slot, +${dSec} s)`);
+      assert.equal(out.obligations[0].source.clockUnixTs, decodeAll(acc).clock.unixTimestamp, "the lower read's own clock");
+    }
+  }
+});
+
+test("W69 KLend quorum 6. one slot apart with honest Clocks, a forged obligation or reserve is still PROVIDER_DISAGREEMENT", async () => {
+  const honest = world({ obligation: scaledObligation(130n, 100n) });
+  const forgedObl = clockAhead(world({ obligation: scaledObligation(200n, 100n) }), 1n, 1n);
+  const forgedReserve = clockAhead(world({ obligation: scaledObligation(130n, 100n), mutate: (m) => { const r = m.get(COLL); const d = Buffer.from(r.data); d[200] ^= 1; m.set(COLL, { ...r, data: d }); } }), 1n, 1n);
+  for (const forged of [forgedObl, forgedReserve]) {
+    const f = mockRpc(forged, { slot: SLOT + 1n });
+    await assert.rejects(K.createKlendLiquidationFeed({ rpc: quorumOf(f, mockRpc(honest)) }).scan({ headSlot: SLOT + 1n }), { code: "PROVIDER_DISAGREEMENT" });
+    await assert.rejects(K.createKlendLiquidationFeed({ rpc: quorumOf(mockRpc(honest), mockRpc(forged, { slot: SLOT + 1n })) }).scan({ headSlot: SLOT + 1n }), { code: "PROVIDER_DISAGREEMENT" });
+  }
+});
+
+test("W69 KLend quorum 7. the Clock is checked for consistency, not ignored: same-slot forgery, time / slot / epoch going back, a time jump", async () => {
+  const acc = world({ obligation: scaledObligation(130n, 100n) });
+  const cases = [
+    { name: "same context slot, other clock time", other: mockRpc(clockAhead(acc, 0n, 1n)), head: SLOT, code: "PROVIDER_DISAGREEMENT" },
+    { name: "ahead, time goes back", other: mockRpc(clockAhead(acc, 1n, -1n), { slot: SLOT + 1n }), head: SLOT + 1n, code: "PROVIDER_DISAGREEMENT" },
+    { name: "ahead, clock slot goes back", other: mockRpc(clockAhead(acc, -1n), { slot: SLOT + 1n }), head: SLOT + 1n, code: "PROVIDER_DISAGREEMENT" },
+    { name: "ahead, epoch goes back", other: mockRpc(clockAhead(acc, 1n, 0n, { epoch: -1n }), { slot: SLOT + 1n }), head: SLOT + 1n, code: "PROVIDER_DISAGREEMENT" },
+    { name: "ahead, +1 slot but +60 s", other: mockRpc(clockAhead(acc, 1n, 60n), { slot: SLOT + 1n }), head: SLOT + 1n, code: "PROVIDER_DISAGREEMENT" },
+    { name: "ahead, clock newer than its read", other: mockRpc(clockAhead(acc, 2n), { slot: SLOT + 1n }), head: SLOT + 1n, code: "STALE_SLOT" },
+  ];
+  for (const { name, other, head, code } of cases) {
+    await assert.rejects(K.createKlendLiquidationFeed({ rpc: quorumOf(other, mockRpc(acc)) }).scan({ headSlot: head }), { code }, name);
+    await assert.rejects(K.createKlendLiquidationFeed({ rpc: quorumOf(mockRpc(acc), other) }).scan({ headSlot: head }), { code }, `${name} (swapped)`);
+  }
+  assert.throws(() => K.checkProviderClocks([{ slot: SLOT, clock: acc.get(CLOCK) }, { slot: SLOT + 1n, clock: null }], 10n), { code: "PROVIDER_DISAGREEMENT" });
+});

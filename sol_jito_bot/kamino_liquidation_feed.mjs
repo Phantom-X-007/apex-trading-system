@@ -319,6 +319,35 @@ function lowerBound(sorted, key) {
 }
 
 const toAccount = (v) => (v && Array.isArray(v.data) && v.data[1] === "base64" ? { owner: String(v.owner ?? ""), data: Buffer.from(String(v.data[0]), "base64") } : null);
+/**
+ * W69: the Clock sysvar of each provider's read (`[{ slot: context slot, clock: account }]`). Every Clock decodes, is no
+ * newer than its own read and within `maxSlotSpread` of it; reads at the same context slot carry identical Clock bytes;
+ * against the lowest read, the Clock slot, epoch and unix time never go back, and time advances <= 1 s per slot (+1 s).
+ */
+export function checkProviderClocks(reads, maxSlotSpread) {
+  const decoded = reads.map(({ slot, clock }) => {
+    let c;
+    try {
+      c = decodeClock(clock);
+    } catch (err) {
+      refuse("PROVIDER_DISAGREEMENT", `clock sysvar unreadable at slot ${slot}: ${errText(err, 80)}`);
+    }
+    if (c.slot > slot || slot - c.slot > maxSlotSpread) refuse("STALE_SLOT", `clock sysvar slot ${c.slot} vs read slot ${slot}`);
+    return { slot, clock, c };
+  });
+  const base = decoded.reduce((m, v) => (v.slot < m.slot ? v : m));
+  for (const v of decoded) {
+    if (v.slot === base.slot) {
+      if (!v.clock.data.equals(base.clock.data)) refuse("PROVIDER_DISAGREEMENT", `different clock sysvars at slot ${v.slot}`);
+      continue;
+    }
+    const dSlot = v.c.slot - base.c.slot;
+    const dTime = v.c.unixTimestamp - base.c.unixTimestamp;
+    if (dSlot < 0n || v.c.epoch < base.c.epoch || dTime < 0n || dTime > dSlot + 1n) {
+      refuse("PROVIDER_DISAGREEMENT", `clock not monotonic between slots ${base.slot} / ${v.slot} (slot +${dSlot}, time +${dTime} s)`);
+    }
+  }
+}
 const ctxSlot = (res) => (Number.isSafeInteger(res?.context?.slot) && res.context.slot > 0 ? BigInt(res.context.slot) : refuse("RPC_MALFORMED", "context.slot"));
 
 export function createKlendLiquidationFeed({ rpc, maxObligations = 500, indexRefreshMs = 300_000, maxSlotSpread = 10n, maxIndex = 250_000, nowFn = Date.now, swapVenue = "orca_whirlpool" }) {
@@ -348,9 +377,12 @@ export function createKlendLiquidationFeed({ rpc, maxObligations = 500, indexRef
       if (!Array.isArray(res?.value) || res.value.length !== keys.length) refuse("RPC_MALFORMED", "getMultipleAccounts");
       return { slot: ctxSlot(res), accounts: res.value.map(toAccount) };
     });
-    // the lowest slot's view, confirmed byte for byte (decoded, never the encoding) by every other provider
+    // the lowest slot's view, confirmed byte for byte (decoded, never the encoding) by every other provider. The Clock sysvar
+    // is the exception (it changes every slot): it must be identical at the same context slot and otherwise consistent.
     const base = got.reduce((m, v) => (v.slot < m.slot ? v : m));
-    for (const v of got) if (v.accounts.some((a, i) => !sameAcc(a, base.accounts[i]))) refuse("PROVIDER_DISAGREEMENT", `getMultipleAccounts slots ${base.slot} / ${v.slot}`);
+    const ci = keys.indexOf(SYSVAR_CLOCK_ADDRESS);
+    for (const v of got) if (v.accounts.some((a, i) => i !== ci && !sameAcc(a, base.accounts[i]))) refuse("PROVIDER_DISAGREEMENT", `getMultipleAccounts slots ${base.slot} / ${v.slot}`);
+    if (ci >= 0 && got.length > 1) checkProviderClocks(got.map((v) => ({ slot: v.slot, clock: v.accounts[ci] })), maxSlotSpread);
     return base;
   };
   async function scan({ headSlot }) {
