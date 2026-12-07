@@ -1423,6 +1423,15 @@ export async function runKeeperCycle({
         }
         const backrunFwd = backrunAccepted.map((a) => a.signerPlan);
         let cascadePlans = cascadeFwd;
+        // Each chain's cycle scan, as the armed boundary reads it: the head block the keeper scanners priced at, or a
+        // FAILED scan ({ failed }: it threw, or its head was refused as not fresh), which refuses every plan of that
+        // chain (SCAN_FAILED) and is never read as "not scanned". A chain with no scan configured has no entry.
+        // Round 2 P1-1: read BEFORE the ranking (both scans have settled by now: 0 added round trips), so a plan the gate
+        // will refuse SCAN_FAILED never spends the shared revert budget ahead of another chain's live plan.
+        const scanHeads = new Map();
+        const [ethStatus, baseStatus] = await Promise.all([cycleScanStatus(ethScanP), cycleScanStatus(baseScanP)]);
+        if (ethStatus !== undefined) scanHeads.set(Number(ETH_L1_CHAIN_ID), ethStatus);
+        if (baseStatus !== undefined) scanHeads.set(Number(BASE_CHAIN_ID), baseStatus);
         // A shared budget supplied by a live-forwarding backrun source binds whichever planner produced plans: cascade
         // plans are ranked under it even when the backrun planner forwards nothing (budget exhausted, no edge, refusal).
         if (backrunFwd.length || (sharedRevertBudgetWei !== null && cascadeFwd.length)) {
@@ -1441,16 +1450,10 @@ export async function runKeeperCycle({
               ...backrunAccepted.map((a) => ({ plan: a.signerPlan, netProfitWei: a.netProfitWei, gasUnits: a.gasUnits, worstCaseTxCostWei: a.worstCaseTxCostWei })),
             ],
             revertBudgetRemainingWei: budget,
+            scanHeads,
           });
           cascadePlans = overdriveRanking.plans;
         }
-        // Each chain's cycle scan, as the armed boundary reads it: the head block the keeper scanners priced at, or a
-        // FAILED scan ({ failed }: it threw, or its head was refused as not fresh), which refuses every plan of that
-        // chain (SCAN_FAILED) and is never read as "not scanned". A chain with no scan configured has no entry.
-        const scanHeads = new Map();
-        const [ethStatus, baseStatus] = await Promise.all([cycleScanStatus(ethScanP), cycleScanStatus(baseScanP)]);
-        if (ethStatus !== undefined) scanHeads.set(Number(ETH_L1_CHAIN_ID), ethStatus);
-        if (baseStatus !== undefined) scanHeads.set(Number(BASE_CHAIN_ID), baseStatus);
         // W68 scan price trust: the hash of every scan block, and the block the ETH/USD price was read at (the armed
         // boundary proves it canonical before the price prices a plan or the breaker); STATIC: an operator override
         const scanBlocks = new Map();
@@ -1541,7 +1544,7 @@ export async function runKeeperCycle({
     nativeFleetKernels: nativeKeeperKernelsStatus(),
     ...(cascadeOverdrive ? { cascadeOverdrive: summarizeCascadeOverdrive(cascadeOverdrive) } : {}),
     ...(backrunOverdrive ? { backrunMultihop: summarizeBackrunMultihop(backrunOverdrive) } : {}),
-    ...(overdriveRanking ? { overdriveRanking: { forwardedIds: overdriveRanking.ids, dropped: overdriveRanking.dropped } } : {}),
+    ...(overdriveRanking ? { overdriveRanking: { forwardedIds: overdriveRanking.ids, dropped: overdriveRanking.dropped, ...(overdriveRanking.unranked ? { unranked: overdriveRanking.unranked } : {}) } } : {}),
     ...(live ? { liveExecution, ...live.statusFields() } : {}),
     soakMetrics: soakMetrics.snapshot(),
   });
@@ -3212,12 +3215,23 @@ export function summarizeBackrunMultihop(o) {
  * net profit (ties: higher profit per gas, then id); a supplied shared revert budget is spent in that order by each
  * plan's worst-case cost, and a plan that no longer fits is dropped (REVERT_BUDGET_EXHAUSTED). null / undefined mean
  * "no budget"; any other value must be a non-negative BigInt (REVERT_BUDGET_INVALID: never read as unlimited).
+ * W69 round 2 P1-1 (defense in depth): `scanHeads` is the armed boundary's own map (see cycleScanStatus). A plan whose
+ * chain's cycle scan FAILED (it threw, or its head was refused: staleReason) is one signerHeadGate refuses SCAN_FAILED
+ * by the same predicate, so it never competes: it is ranked after every other plan, spends no budget, and is passed on
+ * only so the boundary records that refusal (`unranked`). A phantom plan from a stale chain can never starve a live one.
  */
-export function rankKeeperOverdrivePlans({ candidates = [], revertBudgetRemainingWei = null } = {}) {
+export function rankKeeperOverdrivePlans({ candidates = [], revertBudgetRemainingWei = null, scanHeads = null } = {}) {
   if (revertBudgetRemainingWei !== null && revertBudgetRemainingWei !== undefined && (typeof revertBudgetRemainingWei !== "bigint" || revertBudgetRemainingWei < 0n)) {
     brRefuse("REVERT_BUDGET_INVALID", "revertBudgetRemainingWei must be a non-negative BigInt");
   }
-  const list = candidates.filter((c) => c && typeof c.netProfitWei === "bigint" && c.netProfitWei > 0n && typeof c.gasUnits === "bigint" && c.gasUnits > 0n);
+  const valid = candidates.filter((c) => c && typeof c.netProfitWei === "bigint" && c.netProfitWei > 0n && typeof c.gasUnits === "bigint" && c.gasUnits > 0n);
+  const scanFailed = (c) => {
+    const cid = c.plan?.chainId;
+    if (!(scanHeads instanceof Map) || !scanHeads.has(cid)) return false;
+    return typeof scanHeads.get(cid) !== "bigint";
+  };
+  const unrankedList = valid.filter(scanFailed);
+  const list = valid.filter((c) => !scanFailed(c));
   list.sort((a, b) => {
     if (a.netProfitWei !== b.netProfitWei) return b.netProfitWei > a.netProfitWei ? 1 : -1;
     const l = a.netProfitWei * b.gasUnits;
@@ -3240,7 +3254,9 @@ export function rankKeeperOverdrivePlans({ candidates = [], revertBudgetRemainin
     }
     plans.push(c.plan);
   }
-  return { plans, dropped, ids: plans.map((p) => p.id) };
+  const unranked = unrankedList.map((c) => ({ id: c.plan.id, reason: "SCAN_FAILED" }));
+  for (const c of unrankedList) plans.push(c.plan);
+  return { plans, dropped, ids: plans.map((p) => p.id), ...(unranked.length ? { unranked } : {}) };
 }
 
 // -----------------------------------------------------------------------------

@@ -15,10 +15,10 @@ import { describe, it } from "node:test";
 import { tickToSqrtPriceX96 } from "../../../univ4_fluid_bot/flashloan_optimal_sizer.mjs";
 import * as E from "../../executor_v3_encoder.mjs";
 import * as S from "../../evm_live_signer.mjs";
-import { GWEI, MULTICALL3_ADDRESS, createKeeperBreaker, makeFailoverEvmRpc, padAddress, padUint256, resetFailoverHealth } from "../../evm_rpc.mjs";
+import { GWEI, MULTICALL3_ADDRESS, createKeeperBreaker, makeFailoverEvmRpc, openScan, padAddress, padUint256, resetFailoverHealth } from "../../evm_rpc.mjs";
 import {
-  CHAINLINK_ETH_USD_MAINNET, keeperBackrunMultihopSettings, keeperDynamicBidSpec, loadRunnerConfig, main, openKeeperLive,
-  planKeeperBackrunMultihopOverdrive, runKeeperCycle,
+  CHAINLINK_ETH_USD_MAINNET, keeperBackrunMultihopSettings, keeperCascadeSettings, keeperDynamicBidSpec, loadRunnerConfig, main, openKeeperLive,
+  planKeeperBackrunMultihopOverdrive, planKeeperCascadeOverdrive, rankKeeperOverdrivePlans, runKeeperCycle,
 } from "../../keeper_runner.mjs";
 import {
   MULTIHOP_SELECTORS, createMultihopLiveSource, keeperLiveOverdriveSources, parseMultihopPoolRegistry,
@@ -54,7 +54,7 @@ const CHAIN_POOLS = {
 };
 
 /** What a mainnet node answers for one non-attestation call of the batch (pool views, WETH.balanceOf, Chainlink). */
-function answerCall(c, pools = CHAIN_POOLS) {
+function answerCall(c, pools = CHAIN_POOLS, balances = {}) {
   const t = c.target.toLowerCase();
   const sel = c.callData.slice(0, 10);
   const p = pools[t];
@@ -69,7 +69,7 @@ function answerCall(c, pools = CHAIN_POOLS) {
     }[sel];
     return r ? { success: true, returnData: `0x${r()}` } : { success: false, returnData: "0x" };
   }
-  if (t === WETH && sel === MULTIHOP_SELECTORS.balanceOf) return { success: true, returnData: `0x${word(1_000n * W)}` };
+  if (t === WETH && sel === MULTIHOP_SELECTORS.balanceOf) return { success: true, returnData: `0x${word(balances[`0x${c.callData.slice(-40)}`] ?? 1_000n * W)}` };
   if (t === CHAINLINK_ETH_USD_MAINNET.toLowerCase()) {
     if (sel === "0x313ce567") return { success: true, returnData: `0x${word(8n)}` };
     const ts = BigInt(Math.floor(Date.now() / 1_000)) - 5n;
@@ -78,18 +78,28 @@ function answerCall(c, pools = CHAIN_POOLS) {
   return { success: false, returnData: "0x" };
 }
 
-/** A minimal opened scan (unit level): block + a multicall3 that records every batch. */
-const fakeScan = (pools = CHAIN_POOLS, block = { number: HEAD, hash: headHashOf(HEAD), baseFeePerGas: 10n * GWEI }) => {
+/**
+ * A minimal opened scan (unit level): block + a multicall3 that records every batch. Like a real attesting scan
+ * (makeFailoverEvmRpc + openScan) it carries `attests: true`, `staleReason: null`, and `attested` turns true once a
+ * batch has attested (`attestBatch: false`: the batch never attests).
+ */
+const fakeScan = (pools = CHAIN_POOLS, block = { number: HEAD, hash: headHashOf(HEAD), baseFeePerGas: 10n * GWEI }, { attests = true, attestBatch = true, staleReason = null, balances = {} } = {}) => {
   const batches = [];
-  return { batches, scan: { block, async multicall3(calls) { batches.push(calls); return calls.map((c) => answerCall(c, pools)); } } };
+  let attested = false;
+  const scan = {
+    block, attests, staleReason,
+    get attested() { return attested; },
+    async multicall3(calls) { batches.push(calls); if (attests && attestBatch) attested = true; return calls.map((c) => answerCall(c, pools, balances)); },
+  };
+  return { batches, scan };
 };
 const brOn = () => keeperBackrunMultihopSettings({ KEEPER_BACKRUN_MULTIHOP_LIVE_PLANS: "1" });
 const noKeepers = { KEEPER_ENABLE_PEGKEEPER: "0", KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0" };
 const jsonBig = (x) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
 
-/** A scan RPC (makeFailoverEvmRpc, attested batches) for one chain-1 node at `block`. Counts requests. */
-function scanRpc({ hash = headHashOf(HEAD), pools = CHAIN_POOLS, latencyMs = 0 } = {}) {
-  const url = "https://eth-scan.example.invalid/K0";
+/** A scan RPC (makeFailoverEvmRpc, attested batches) for one node at `head` (chain 1 by default; `ageS`: head age). Counts requests. */
+function scanRpc({ hash, pools = CHAIN_POOLS, latencyMs = 0, ageS = 0, chainId = 1, head = HEAD, url = "https://eth-scan.example.invalid/K0" } = {}) {
+  hash ??= headHashOf(head);
   const stats = { requests: 0, batches: [] };
   const wire = (n) => `0x${BigInt(n).toString(16)}`;
   const fetchImpl = async (u, init) => {
@@ -97,12 +107,12 @@ function scanRpc({ hash = headHashOf(HEAD), pools = CHAIN_POOLS, latencyMs = 0 }
     if (latencyMs) await new Promise((r) => setTimeout(r, latencyMs));
     const body = JSON.parse(init.body);
     const ok = (result) => ({ ok: true, status: 200, headers: new Headers({ "Content-Type": "application/json" }), text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result }) });
-    if (body.method === "eth_chainId") return ok("0x1");
+    if (body.method === "eth_chainId") return ok(wire(chainId));
     if (body.method === "eth_getBlockByNumber") {
-      return ok({ number: wire(HEAD), hash, parentHash: parentOf(hash), timestamp: wire(Math.floor(Date.now() / 1_000)), baseFeePerGas: wire(10n * GWEI) });
+      return ok({ number: wire(head), hash, parentHash: parentOf(hash), timestamp: wire(Math.floor(Date.now() / 1_000) - ageS), baseFeePerGas: wire(10n * GWEI) });
     }
     if (body.method === "eth_call" && String(body.params[0].to).toLowerCase() === MULTICALL3_ADDRESS.toLowerCase()) {
-      return ok(answerBatch(body.params[0].data, { chain: 1, number: Number(HEAD), parentHash: parentOf(hash) }, (calls) => {
+      return ok(answerBatch(body.params[0].data, { chain: chainId, number: Number(head), parentHash: parentOf(hash) }, (calls) => {
         stats.batches.push(calls);
         return calls.map((c) => answerCall(c, pools));
       }));
@@ -110,7 +120,7 @@ function scanRpc({ hash = headHashOf(HEAD), pools = CHAIN_POOLS, latencyMs = 0 }
     throw new Error(`scan fixture: ${body.method}`);
   };
   resetFailoverHealth();
-  return { stats, rpc: makeFailoverEvmRpc([url], { expectedChainId: 1, fetchImpl, health: new Map(), retries: 0, now: () => Date.now(), monotonicNow: () => 0 }) };
+  return { stats, rpc: makeFailoverEvmRpc([url], { expectedChainId: chainId, fetchImpl, health: new Map(), retries: 0, now: () => Date.now(), monotonicNow: () => 0 }) };
 }
 
 /** Mock ApexAtomicFlashExecutorV3: probe (minProfit = max) -> InsufficientProfit(actual, max); a real minProfit passes. */
@@ -299,5 +309,236 @@ describe("main() wiring", () => {
     assert.equal(missing.code, 2);
     assert.match(missing.err, /KEEPER_BACKRUN_MULTIHOP_POOLS_FILE/);
     assert.equal(missing.stats.requests, 0, "no I/O");
+  });
+});
+
+// =====================================================================================================================
+// Round 2 (Gemini cross-vendor review of 9dae7294): P1-1 a stale / unattested scan never prices a plan; P1-2 the
+// registry gets #776-class validation (unique lender names, canonical wrapped-native anchor, routerVersion, exact keys)
+// =====================================================================================================================
+const SCAN_NOW_S = () => Math.floor(Date.now() / 1_000);
+const openChain1Scan = (rpc) => openScan(rpc, { expectedChainId: 1, nowS: SCAN_NOW_S(), maxHeadAgeS: 30, requireBaseFee: false });
+const poolBatches = (batches) => batches.filter((b) => b.some((c) => c.target.toLowerCase() in CHAIN_POOLS));
+
+describe("round 2 P1-1: a refused or unattested scan prices nothing (0 pool reads)", () => {
+  it("a REAL stale openScan head (timestamp now - 120 s) resolves with staleReason: the source throws MULTIHOP_SCAN_STALE before any pool read", async () => {
+    const { rpc, stats } = scanRpc({ ageS: 120 });
+    const scan = await openChain1Scan(rpc);
+    assert.notEqual(scan.staleReason, null, "openScan resolves (never rejects) a refused head");
+    const source = createMultihopLiveSource({ registry: parseMultihopPoolRegistry(REGISTRY), executor: EXECUTOR });
+    await assert.rejects(source({ scans: new Map([[1, Promise.resolve(scan)]]) }), { code: "MULTIHOP_SCAN_STALE" });
+    assert.equal(poolBatches(stats.batches).length, 0, "0 pool multicalls on a refused head");
+  });
+
+  it("every staleReason refuses before the batch, whatever the scan otherwise looks like", async () => {
+    for (const staleReason of ["STALE_HEAD", "HEAD_REGRESSED", "FUTURE_HEAD_ANCHOR", "FUTURE_BLOCK_TIMESTAMP", "STALE_BLOCK_TELEMETRY", "STALE_HEAD_HTTP_DATE"]) {
+      const { scan, batches } = fakeScan(CHAIN_POOLS, undefined, { staleReason });
+      const source = createMultihopLiveSource({ registry: parseMultihopPoolRegistry(REGISTRY), executor: EXECUTOR });
+      await assert.rejects(source({ scans: new Map([[1, Promise.resolve(scan)]]) }), { code: "MULTIHOP_SCAN_STALE" }, staleReason);
+      assert.equal(batches.length, 0, staleReason);
+    }
+  });
+
+  it("a scan that does not attest refuses before the batch; a batch that did not attest refuses after it", async () => {
+    const source = createMultihopLiveSource({ registry: parseMultihopPoolRegistry(REGISTRY), executor: EXECUTOR });
+    const notAttesting = fakeScan(CHAIN_POOLS, undefined, { attests: false });
+    await assert.rejects(source({ scans: new Map([[1, Promise.resolve(notAttesting.scan)]]) }), { code: "MULTIHOP_SCAN_UNATTESTED" });
+    assert.equal(notAttesting.batches.length, 0, "0 pool multicalls");
+    const noKey = fakeScan();
+    delete noKey.scan.attests; // a client that never attests (no attests property at all) is not trusted either
+    await assert.rejects(source({ scans: new Map([[1, Promise.resolve(noKey.scan)]]) }), { code: "MULTIHOP_SCAN_UNATTESTED" });
+    assert.equal(noKey.batches.length, 0);
+    const unattestedBatch = fakeScan(CHAIN_POOLS, undefined, { attestBatch: false });
+    await assert.rejects(source({ scans: new Map([[1, Promise.resolve(unattestedBatch.scan)]]) }), { code: "MULTIHOP_SCAN_UNATTESTED" });
+  });
+
+  it("disarmed main() on a stale chain-1 head: no pool read, nothing accepted, the error is recorded (base: 1 accepted)", async () => {
+    const dir = tempDir("w69-multihop-r2-main-");
+    try {
+      const file = path.join(dir, "multihop_pools.json");
+      fs.writeFileSync(file, JSON.stringify(REGISTRY));
+      const scan = scanRpc({ ageS: 120 });
+      let out = "";
+      let err = "";
+      const env = { KEEPER_LIVE_ARMED: "0", KEEPER_STATE_DIR: path.join(dir, "state"), ...noKeepers, KEEPER_BACKRUN_MULTIHOP_POOLS_FILE: file, APEX_EXECUTOR_V3_ADDRESS_1: EXECUTOR, KEEPER_BACKRUN_MULTIHOP_LIVE_PLANS: "1" };
+      const code = await main(["--once"], env, { ethRpc: scan.rpc, now: () => Date.now(), stdout: { write: (x) => { out += x; } }, stderr: { write: (x) => { err += x; } } });
+      assert.equal(code, 0, err);
+      const status = JSON.parse(out);
+      assert.match(String(status.backrunMultihop.error), /MULTIHOP_SCAN_STALE/, jsonBig(status.backrunMultihop));
+      assert.equal(status.backrunMultihop.acceptedCount ?? 0, 0);
+      assert.deepEqual(status.backrunMultihop.signerPlanIds ?? [], []);
+      assert.equal(poolBatches(scan.stats.batches).length, 0, "0 pool multicalls");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("round 2 P1-1: ranking never lets a plan from a failed / stale scan spend the shared budget (defense in depth)", () => {
+  const plan = (id, chainId) => ({ id, chainId });
+  const cand = (id, chainId, net, worst) => ({ plan: plan(id, chainId), netProfitWei: net, gasUnits: 300_000n, worstCaseTxCostWei: worst });
+
+  it("a stale chain-1 plan is ranked last and spends no budget: the fresh Base plan keeps it (base: Base dropped REVERT_BUDGET_EXHAUSTED)", () => {
+    const scanHeads = new Map([[1, { failed: "HEAD_STALE_HEAD" }], [8453, 30_000_000n]]);
+    const r = rankKeeperOverdrivePlans({ candidates: [cand("l1", 1, 10n * W, 5n), cand("base", 8453, W, 5n)], revertBudgetRemainingWei: 5n, scanHeads });
+    assert.deepEqual(r.plans.map((p) => p.id), ["base", "l1"], "the stale plan only reaches the gate, which refuses it SCAN_FAILED");
+    assert.deepEqual(r.dropped, []);
+    assert.deepEqual(r.unranked, [{ id: "l1", reason: "SCAN_FAILED" }]);
+  });
+
+  it("fresh scans (or no scan map) rank exactly as before", () => {
+    const cands = [cand("l1", 1, 10n * W, 5n), cand("base", 8453, W, 5n)];
+    for (const scanHeads of [null, new Map([[1, 20_000_000n], [8453, 30_000_000n]]), new Map()]) {
+      const r = rankKeeperOverdrivePlans({ candidates: cands, revertBudgetRemainingWei: 5n, scanHeads });
+      assert.deepEqual([r.ids, r.dropped, r.unranked], [["l1"], [{ id: "base", reason: "REVERT_BUDGET_EXHAUSTED" }], undefined]);
+    }
+  });
+});
+
+describe("round 2 P1-1: Gemini's multi-chain starvation repro (armed chains 1 + 8453)", () => {
+  const BASE_HEAD = 30_000_000n;
+  const TO = "0x00000000000000000000000000000000000000c1";
+  const BASE_HOSTS = { "base-rpc.invalid": "rpc.live.invalid", "base-rpc2.invalid": "rpc2.live.invalid", "base-relay.invalid": "relay.live.invalid", "base-relay2.invalid": "relay2.live.invalid" };
+  const aave = {
+    debt: { decimals: 6n, priceBase: 100_000_000n, userDebt: 2_000_000n * 1_000_000n },
+    collateral: { decimals: 18n, priceBase: 3_000n * 100_000_000n, userBalance: 700n * W, liquidationBonusBps: 10_500n, protocolFeeBps: 1_000n },
+    healthFactorE18: 980_000_000_000_000_000n,
+    lenders: [{ id: "AAVE_V3", capacity: 10_000_000n * 1_000_000n }],
+    pools: [{ kind: "V2", id: "uni-v2-deep", reserveIn: 20_000n * W, reserveOut: 60_000_000n * 1_000_000n, feeBps: 30n }],
+    debtUnitsPerEth: 3_000n * 1_000_000n, gasUnits: 1_200_000n, gasPriceWei: 20n * GWEI, minNetProfitDebt: 100n * 1_000_000n, grid: 8n, splitChunks: 8n,
+  };
+  const baseCascade = (expectedProfitWei, extra = {}) => ({
+    candidates: { aaveV3: [{ id: "base-liq", input: aave, livePlan: { chainId: 8453, kind: "EOA", to: TO, data: "0x12345678", value: 0n, expectedProfitWei } }] },
+    baseFeeWei: 10n * GWEI, pricedAtBlock: BASE_HEAD, pricedAtBlockHash: headHashOf(BASE_HEAD), ...extra,
+  });
+
+  async function withTwoChainSession(onCall, fn) {
+    const dir = tempDir("w69-multihop-r2-2chain-");
+    const eth = createMockEvm({ chainId: 1, executor: EXECUTOR, onCall, baseFeeWei: 10n * GWEI, headNumber: HEAD });
+    const base = createMockEvm({ chainId: 8453, headNumber: BASE_HEAD, baseFeeWei: 10n * GWEI });
+    const fetchImpl = async (url, init) => {
+      const u = new URL(url);
+      const mapped = BASE_HOSTS[u.host];
+      if (!mapped) return eth.fetchImpl(url, init);
+      u.host = mapped;
+      return base.fetchImpl(u.toString(), init);
+    };
+    try {
+      const env = armedEnv("KEEPER", {
+        chainId: 1, keyFile: writeKeyFile(dir), executor: EXECUTOR,
+        extra: {
+          KEEPER_STATE_DIR: path.join(dir, "state"), KEEPER_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}`, ...noKeepers,
+          KEEPER_LIVE_CHAIN_IDS: "1,8453",
+          KEEPER_LIVE_RPC_URLS_8453: "https://base-rpc.invalid/K,https://base-rpc2.invalid/K",
+          KEEPER_SUBMIT_MODE_8453: "relays",
+          KEEPER_RELAYS_8453: "flashbots=https://base-relay.invalid,titan=https://base-relay2.invalid",
+          KEEPER_MAX_FEE_GWEI_8453: "50", KEEPER_MAX_PRIORITY_GWEI_8453: "2",
+          KEEPER_ALLOWED_CALLS_JSON: JSON.stringify([{ chainId: 8453, to: TO, selector: "0x12345678", maxValueWei: "0" }]),
+        },
+      });
+      const config = loadRunnerConfig({ ...env, KEEPER_LIVE_ARMED: "0" });
+      config.o1LatencyDir = null;
+      const breaker = createKeeperBreaker({ statePath: config.breakerStatePath, haltPath: config.haltPath });
+      const live = await openKeeperLive({
+        env, config, armedConfig: S.resolveLiveArming(env, keeperDynamicBidSpec(env)).config, breaker,
+        deps: { live: { fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } },
+      });
+      try {
+        return await fn({ live, eth, base, config, breaker });
+      } finally {
+        live.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("stale L1 scan + fresh Base aaveV3 cascade under a tight revert budget: the Base liquidation broadcasts (base 9dae7294: 0 broadcasts, REVERT_BUDGET_EXHAUSTED then SCAN_FAILED)", async () => {
+    // what the multi-hop planner WOULD plan on the chain-1 pools (its net and worst case), and the Base plan's worst case
+    const { scan } = fakeScan();
+    const brAccepted = planKeeperBackrunMultihopOverdrive(await createMultihopLiveSource({ registry: parseMultihopPoolRegistry(REGISTRY), executor: EXECUTOR })({ scans: new Map([[1, Promise.resolve(scan)]]) }), brOn()).accepted[0];
+    const cascadeProfit = brAccepted.netProfitWei / 4n; // the multi-hop plan would outrank the Base liquidation
+    const casSettings = { ...keeperCascadeSettings({ KEEPER_CASCADE_LIVE_PLANS: "1" }), liveForwarding: true };
+    const cWorst = BigInt(planKeeperCascadeOverdrive({ ...baseCascade(cascadeProfit), settings: casSettings }).entries[0].worstCaseTxCostWei);
+    const budget = brAccepted.worstCaseTxCostWei > cWorst ? brAccepted.worstCaseTxCostWei : cWorst; // fits ONE plan, never both
+    assert.ok(budget < brAccepted.worstCaseTxCostWei + cWorst);
+
+    await withTwoChainSession(flashExecutor(brAccepted.minProfit * 2n), async ({ live, eth, base, config, breaker }) => {
+      config.backrunMultihop = brOn();
+      config.cascade = keeperCascadeSettings({ KEEPER_CASCADE_LIVE_PLANS: "1" });
+      config.ethPriceUsdWad = 3_000n * W;
+      const ethScan = scanRpc({ ageS: 120 }); // the chain-1 head is 120 s old: openScan resolves it with staleReason
+      const baseScan = scanRpc({ chainId: 8453, head: BASE_HEAD, url: "https://base-scan.example.invalid/K0" });
+      const source = createMultihopLiveSource({ registry: parseMultihopPoolRegistry(REGISTRY), executor: EXECUTOR });
+      const cyc = await runKeeperCycle({ config, breaker, live, ethRpc: ethScan.rpc, baseRpc: baseScan.rpc, backrunMultihop: source, cascade: baseCascade(cascadeProfit, { revertBudgetRemainingWei: budget }), now: () => Date.now() });
+      assert.deepEqual(cyc.cascadeOverdrive.signerPlanIds, ["cascade:aaveV3:base-liq"], jsonBig(cyc.cascadeOverdrive));
+      assert.equal(cyc.liveExecution.broadcast, 1, jsonBig({ ranking: cyc.overdriveRanking, live: cyc.liveExecution }));
+      assert.equal(base.bundleTxs().length > 0, true, "the Base liquidation went to Base's private relays");
+      assert.equal(eth.bundleTxs().length, 0, "nothing on chain 1");
+      assert.match(String(cyc.backrunMultihop.error), /MULTIHOP_SCAN_STALE/, "no phantom chain-1 plan");
+      assert.equal(poolBatches(ethScan.stats.batches).length, 0, "0 pool reads on the stale head");
+    });
+  });
+});
+
+describe("round 2 P1-2: the registry refuses what would misbind a plan (#776-class validation)", () => {
+  const AAVE_POOL = A(0xaa7e);
+  const ROUTER_V1 = "0xE592427A0AEce92De3Edee1F18E0157C05861564"; // Uniswap V3 SwapRouter (v1), EIP-55
+  const refused = (raw, label) => assert.throws(() => parseMultihopPoolRegistry(raw), { code: "CONFIG_INVALID" }, label);
+
+  it("(a) two lenders with one name are refused: the plan binds its lender by name (base: sized on Morpho, encoded AAVE)", async () => {
+    const dup = [
+      { name: "SAME_NAME", flashKind: "AAVE", provider: AAVE_POOL, feeBps: 9 },
+      { name: "SAME_NAME", flashKind: "MORPHO", provider: MORPHO, feeBps: 0 },
+    ];
+    refused({ ...REGISTRY, lenders: dup }, "duplicate lender name");
+    // control: with distinct names the cheap, liquid lender is the one sized AND encoded
+    const lenders = [{ ...dup[0], name: "AAVE" }, { ...dup[1], name: "MORPHO" }];
+    const { scan } = fakeScan(CHAIN_POOLS, undefined, { balances: { [AAVE_POOL]: 1n, [MORPHO]: 1_000n * W } });
+    const src = await createMultihopLiveSource({ registry: parseMultihopPoolRegistry({ ...REGISTRY, lenders }), executor: EXECUTOR })({ scans: new Map([[1, Promise.resolve(scan)]]) });
+    const plan = planKeeperBackrunMultihopOverdrive(src, brOn()).signerPlans[0];
+    const [flashKind, provider] = decodeFlash(plan.data);
+    assert.deepEqual([Number(flashKind), provider], [E.FLASH_KIND.MORPHO, MORPHO]);
+  });
+
+  it("(b) routerVersion \"01\" reaches the step (SwapRouter v1 selector 0x414bf389, amountIn at 164); unknown or bad values are refused", async () => {
+    const reg = { ...REGISTRY, pools: REGISTRY.pools.map((p) => ({ ...p, router: ROUTER_V1, routerVersion: "01" })) };
+    const parsed = parseMultihopPoolRegistry(reg);
+    assert.deepEqual(parsed.pools.map((p) => p.routerVersion), ["01", "01"]);
+    const { scan } = fakeScan();
+    const src = await createMultihopLiveSource({ registry: parsed, executor: EXECUTOR })({ scans: new Map([[1, Promise.resolve(scan)]]) });
+    assert.equal(src.poolSteps[POOL_A].routerVersion, "01");
+    const plan = planKeeperBackrunMultihopOverdrive(src, brOn()).signerPlans[0];
+    const steps = decodeFlash(plan.data)[4];
+    assert.ok(steps.length >= 2);
+    for (const st of steps) {
+      assert.equal(String(st[0]).toLowerCase(), ROUTER_V1.toLowerCase());
+      assert.equal(String(st[6]).slice(0, 10), "0x414bf389", "SwapRouter v1 exactInputSingle (with deadline)");
+      assert.equal(BigInt(st[5]), 164n, "live amountIn patched at byte 164");
+    }
+    // SwapRouter02 stays the default and "02" is accepted
+    assert.equal(parseMultihopPoolRegistry({ ...REGISTRY, pools: REGISTRY.pools.map((p) => ({ ...p, routerVersion: "02" })) }).pools[0].routerVersion, "02");
+    assert.equal("routerVersion" in parseMultihopPoolRegistry(REGISTRY).pools[0], false);
+    for (const v of ["1", "03", 1, null, ""]) refused({ ...REGISTRY, pools: [{ ...REGISTRY.pools[0], routerVersion: v }] }, `routerVersion ${String(v)}`);
+  });
+
+  it("(b) unknown keys and non-plain objects are refused at every level", () => {
+    refused({ ...REGISTRY, routerVersion: "01" }, "root key");
+    refused({ ...REGISTRY, pools: [{ ...REGISTRY.pools[0], routerVerison: "01" }] }, "misspelt pool key");
+    refused({ ...REGISTRY, tokens: { ...REGISTRY.tokens, DAI: { ...REGISTRY.tokens.DAI, priceUsd: 1 } } }, "token key");
+    refused({ ...REGISTRY, lenders: [{ ...REGISTRY.lenders[0], liquidity: "1" }] }, "lender key");
+    refused({ ...REGISTRY, pools: [["v3"]] }, "array pool");
+    refused({ ...REGISTRY, lenders: [null] }, "null lender");
+    refused({ ...REGISTRY, tokens: { ...REGISTRY.tokens, DAI: "0x6b175474e89094c44da98b954eedeac495271d0f" } }, "string token");
+    refused(Object.assign(Object.create({ inherited: 1 }), REGISTRY), "non-plain root");
+    refused({ ...REGISTRY, tokens: [] }, "array tokens");
+  });
+
+  it("(c) the anchor must be the canonical WETH: the NATIVE sentinel is refused (base: accepted, the executor refuses loanToken == NATIVE)", () => {
+    const NATIVE_ADDR = "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE";
+    refused({ ...REGISTRY, tokens: { DAI: REGISTRY.tokens.DAI, WETH: { address: NATIVE_ADDR, decimals: 18 } } }, "NATIVE as the anchor");
+    refused({ ...REGISTRY, tokens: { ...REGISTRY.tokens, ETH: { address: NATIVE_ADDR, decimals: 18 } } }, "NATIVE as any token");
+    refused({ ...REGISTRY, tokens: { DAI: REGISTRY.tokens.DAI, WETH: { address: A(0x1234), decimals: 18 } } }, "a non-canonical wrapped native");
+    assert.equal(parseMultihopPoolRegistry(REGISTRY).tokens.WETH.address, WETH);
   });
 });
