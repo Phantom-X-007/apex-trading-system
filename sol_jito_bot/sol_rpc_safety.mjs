@@ -887,6 +887,14 @@ export async function fetchQuorumSolHead(
   for (const r of verdicts) {
     // a missing / malformed answer is never agreement
     if (r.status !== "fulfilled" || typeof r.value?.value !== "boolean") headRefuse("HEAD_QUORUM_UNMET", "a provider ahead of the common slot did not answer isBlockhashValid");
+    // ... and an answer without its own context slot at or past the confirmed slot is no confirmation either
+    let answeredAt = null;
+    try {
+      answeredAt = toStrictBigInt(r.value.context?.slot, "isBlockhashValid context.slot", { min: 1n });
+    } catch {
+      answeredAt = null;
+    }
+    if (answeredAt === null || answeredAt < contextSlot) headRefuse("HEAD_QUORUM_UNMET", `isBlockhashValid answered without a context slot >= ${contextSlot}`);
     if (r.value.value !== true) headRefuse("HEAD_PROVIDER_DISAGREEMENT", `blockhash of slot ${contextSlot} is not valid on a provider ahead of it`);
   }
   const blockHeight = fresh.reduce((m, v) => (v.height > m ? v.height : m), 0n);
