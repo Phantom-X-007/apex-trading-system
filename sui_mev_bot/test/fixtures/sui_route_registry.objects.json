@@ -1,0 +1,1064 @@
+{
+  "schema": "apex.sui_mev_bot.route_registry_fixture.v1",
+  "chainIdentifier": "4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S",
+  "checkpoint": "353292926",
+  "checkpointTimestamp": "2026-12-07T08:16:53.854Z",
+  "rows": {
+    "0x0000000000000000000000000000000000000000000000000000000000000005": {
+      "objectId": "0x0000000000000000000000000000000000000000000000000000000000000005",
+      "version": "1132816227",
+      "digest": "v5FijeQianpHfMtoiX497huu2a3XvEcM6fHAUL7uFY1",
+      "owner": {
+        "kind": "Shared",
+        "initialSharedVersion": "1"
+      },
+      "type": "0x0000000000000000000000000000000000000000000000000000000000000003::sui_system::SuiSystemState",
+      "json": {
+        "id": "0x0000000000000000000000000000000000000000000000000000000000000005",
+        "version": "2"
+      }
+    },
+    "0x0000000000000000000000000000000000000000000000000000000000000006": {
+      "objectId": "0x0000000000000000000000000000000000000000000000000000000000000006",
+      "version": "1061533527",
+      "digest": "AmT2YEyvpANf4PWgzCoX65Gyfcp6LM7qUEWkoYaGGS2f",
+      "owner": {
+        "kind": "Shared",
+        "initialSharedVersion": "1"
+      },
+      "type": "0x0000000000000000000000000000000000000000000000000000000000000002::clock::Clock",
+      "json": {
+        "id": "0x0000000000000000000000000000000000000000000000000000000000000006",
+        "timestamp_ms": "1796631414821"
+      }
+    },
+    "0x2d914e23d82fedef1b5f56a32d5c64bdcc3087ccfea2b4d6ea51a71f587840e5": {
+      "objectId": "0x2d914e23d82fedef1b5f56a32d5c64bdcc3087ccfea2b4d6ea51a71f587840e5",
+      "version": "1132813905",
+      "digest": "5VWF12K3f1m4AuHJsJtT2sAMZtRMcHMkN2Q37jLREbEi",
+      "owner": {
+        "kind": "Shared",
+        "initialSharedVersion": "552477718"
+      },
+      "type": "0x68d22cf8bdbcd11ecba1e094922873e4080d4d11133e2443fddda0bfd11dae20::stake_pool::StakePool",
+      "json": {
+        "id": "0x2d914e23d82fedef1b5f56a32d5c64bdcc3087ccfea2b4d6ea51a71f587840e5",
+        "fee_config": {
+          "stake_fee_bps": "0",
+          "unstake_fee_bps": "3",
+          "reward_fee_bps": "1000",
+          "unstake_fee_redistribution_bps": "0",
+          "extra_fields": {
+            "id": "0xf5bef5c815d6e4b3ca34a8c9ba4848ec3bec7aaad4da4a9333b32054f4ce6da7",
+            "size": "0"
+          }
+        },
+        "fees": "34751126829978",
+        "boosted_balance": "0",
+        "boosted_reward_amount": "0",
+        "accrued_reward_fees": "42320275980273",
+        "validator_pool": {
+          "sui_pool": "587663196",
+          "validator_infos": [
+            {
+              "staking_pool_id": "0x3a42798e217450688d4f09bcb722924ef5bc24d752da2c710c38a67774116cb7",
+              "validator_address": "0xa92837bac51949cd6bac41dcec57d2a769f3c2cd2e8c0512f3eea0a2a2102b94",
+              "active_stake": {
+                "id": "0x9d567ae37d5ea372e14d9915ca2907e751d1940692ae4cd0c8375df36ae5ef16",
+                "pool_id": "0x3a42798e217450688d4f09bcb722924ef5bc24d752da2c710c38a67774116cb7",
+                "value": "941409572817659"
+              },
+              "inactive_stake": {
+                "id": "0x93eb8a00a1608bdb909ac0d69db9641761f9390dfdc6e0246f4a053b33e8baed",
+                "pool_id": "0x3a42798e217450688d4f09bcb722924ef5bc24d752da2c710c38a67774116cb7",
+                "stake_activation_epoch": "1335",
+                "principal": "6858020008825"
+              },
+              "exchange_rate": {
+                "sui_amount": "73832382253764434",
+                "pool_token_amount": "67167105759079031"
+              },
+              "total_sui_amount": "1041687653534179",
+              "assigned_weight": "5",
+              "last_refresh_epoch": "1334",
+              "extra_fields": {
+                "id": "0xfd6497c7445f4bea9b17c6e9bcb79cd549590061d41f17348a19580d4be3d6f6",
+                "size": "0"
+              }
+            },
+            {
+              "staking_pool_id": "0xcf99f5ac976b572ff9b49a0bf08abd0c9f51f3e6327edec4275d9e38b64797d3",
+              "validator_address": "0xb7ccff74eb345067c050f6f3d91d2def9cc89219558f5a1bdac866b2414ec248",
+              "active_stake": {
+                "id": "0x38363e5092acfdc2b02280e20443aa7b3822a4fde79ef04a5e26925e95f1167a",
+                "pool_id": "0xcf99f5ac976b572ff9b49a0bf08abd0c9f51f3e6327edec4275d9e38b64797d3",
+                "value": "19618441812129223"
+              },
+              "inactive_stake": {
+                "id": "0xe8cf00fc428c74faed9af852026071b02445e78b39568ee1ea8e2100962ec6bc",
+                "pool_id": "0xcf99f5ac976b572ff9b49a0bf08abd0c9f51f3e6327edec4275d9e38b64797d3",
+                "stake_activation_epoch": "1335",
+                "principal": "130432155852342"
+              },
+              "exchange_rate": {
+                "sui_amount": "55179122533109842",
+                "pool_token_amount": "53496965027749776"
+              },
+              "total_sui_amount": "20365755862508190",
+              "assigned_weight": "95",
+              "last_refresh_epoch": "1334",
+              "extra_fields": {
+                "id": "0x323d78259f03c72e67e8b9b4587628c70bafded2f1321d894571075b03d77b77",
+                "size": "0"
+              }
+            }
+          ],
+          "total_sui_supply": "21407444103705565",
+          "last_refresh_epoch": "1334",
+          "total_weight": "100",
+          "manage": {
+            "version": "2",
+            "paused": true
+          },
+          "extra_fields": {
+            "id": "0x2ae9ed181c8af86fdb7e550e812ca18c133b4c3a04ddaf4d9f6e11acae39cc36",
+            "size": "0"
+          }
+        },
+        "manage": {
+          "version": "2",
+          "paused": false
+        },
+        "extra_fields": {
+          "id": "0xb677682a7ebb5169ef505c42a1072a5ff9fc90e010d6c8f83e09935145a71f00",
+          "size": "0"
+        }
+      }
+    },
+    "0x2f8f6d5da7f13ea37daa397724280483ed062769813b6f31e9788e59cc88994d": {
+      "objectId": "0x2f8f6d5da7f13ea37daa397724280483ed062769813b6f31e9788e59cc88994d",
+      "version": "1132420854",
+      "digest": "3QGMuk8MfaMwfy5DinmCwXgV88sj89vYfF7LwYdy6SND",
+      "owner": {
+        "kind": "Shared",
+        "initialSharedVersion": "32696040"
+      },
+      "type": "0x7f6ce7ade63857c4fd16ef7783fed2dfc4d7fb7e40615abdb653030b76aef0c6::staked_sui_vault::StakedSuiVault",
+      "json": {
+        "id": "0x2f8f6d5da7f13ea37daa397724280483ed062769813b6f31e9788e59cc88994d",
+        "version": "1"
+      }
+    },
+    "0x47b224762220393057ebf4f70501b6e657c3e56684737568439a04f80849b2ca": {
+      "objectId": "0x47b224762220393057ebf4f70501b6e657c3e56684737568439a04f80849b2ca",
+      "version": "1132814225",
+      "digest": "8uccyWowpQ579iwmbRSpgXwmdSnVz22May7vPu5VAicT",
+      "owner": {
+        "kind": "Shared",
+        "initialSharedVersion": "24060192"
+      },
+      "type": "0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d::staking::Staking",
+      "json": {
+        "id": "0x47b224762220393057ebf4f70501b6e657c3e56684737568439a04f80849b2ca",
+        "version": "5",
+        "config": {
+          "deposit_fee": "0",
+          "reward_fee": "600000",
+          "validator_reward_fee": "0",
+          "service_fee": "2000",
+          "withdraw_time_limit": "72000000",
+          "validator_count": "4"
+        },
+        "sui_vault": {
+          "id": "0x3c657a8b32668b6352e2782ba55d989327bd2c450f926ecd45bc26e4c3ae6e57",
+          "cache_pool": "9620975984384"
+        },
+        "claim_sui_vault": {
+          "id": "0x5fececbdbf603477c4deb3eefb1c7870869100abaf80b4e979cebc4856dc8257",
+          "cache_pool": "0"
+        },
+        "protocol_sui_vault": {
+          "id": "0x2c7a6964767127d8bc2a2801f8da2e6428b5753dd141fbaa23ed92056afe1530",
+          "cache_pool": "0"
+        },
+        "service_sui_vault": {
+          "id": "0x0fd1bfb6d4bf7c235ad517ebfdf8772852c37c95ef4190fe6b73b6bafaeaed8e",
+          "cache_pool": "24633975561202"
+        },
+        "stsui_treasury_cap": {
+          "id": "0xd2fa2481a1a62a608b51fcca8b0eee1f0ec0c3f1519d1cf756daf7a44510618c",
+          "total_supply": {
+            "value": "31146099872631777"
+          }
+        },
+        "unstake_epochs": [
+          {
+            "epoch": "147",
+            "amount": "999999999",
+            "approved": true
+          },
+          {
+            "epoch": "148",
+            "amount": "2999999997",
+            "approved": true
+          },
+          {
+            "epoch": "150",
+            "amount": "999999999",
+            "approved": true
+          },
+          {
+            "epoch": "152",
+            "amount": "999999999",
+            "approved": true
+          },
+          {
+            "epoch": "159",
+            "amount": "20026866666",
+            "approved": true
+          },
+          {
+            "epoch": "170",
+            "amount": "2007431202",
+            "approved": true
+          },
+          {
+            "epoch": "186",
+            "amount": "3999999999",
+            "approved": true
+          },
+          {
+            "epoch": "201",
+            "amount": "1000685318",
+            "approved": true
+          },
+          {
+            "epoch": "209",
+            "amount": "15015959942",
+            "approved": true
+          },
+          {
+            "epoch": "210",
+            "amount": "101693017764",
+            "approved": true
+          },
+          {
+            "epoch": "211",
+            "amount": "89607547057",
+            "approved": true
+          },
+          {
+            "epoch": "221",
+            "amount": "5099066660",
+            "approved": true
+          },
+          {
+            "epoch": "224",
+            "amount": "5047875434",
+            "approved": true
+          },
+          {
+            "epoch": "231",
+            "amount": "999999999",
+            "approved": true
+          },
+          {
+            "epoch": "243",
+            "amount": "9092526660",
+            "approved": true
+          },
+          {
+            "epoch": "247",
+            "amount": "42826755865",
+            "approved": true
+          },
+          {
+            "epoch": "249",
+            "amount": "19999999999",
+            "approved": true
+          },
+          {
+            "epoch": "250",
+            "amount": "202391654",
+            "approved": true
+          },
+          {
+            "epoch": "251",
+            "amount": "58986722137",
+            "approved": true
+          },
+          {
+            "epoch": "252",
+            "amount": "99056193239",
+            "approved": true
+          },
+          {
+            "epoch": "253",
+            "amount": "29879573925",
+            "approved": true
+          },
+          {
+            "epoch": "255",
+            "amount": "392948519910",
+            "approved": true
+          },
+          {
+            "epoch": "257",
+            "amount": "253164191013",
+            "approved": true
+          },
+          {
+            "epoch": "258",
+            "amount": "20128648076",
+            "approved": true
+          },
+          {
+            "epoch": "259",
+            "amount": "39382318870",
+            "approved": true
+          },
+          {
+            "epoch": "260",
+            "amount": "312683412249",
+            "approved": true
+          },
+          {
+            "epoch": "261",
+            "amount": "250803851689",
+            "approved": true
+          },
+          {
+            "epoch": "262",
+            "amount": "154006196340",
+            "approved": true
+          },
+          {
+            "epoch": "263",
+            "amount": "1999999999",
+            "approved": true
+          },
+          {
+            "epoch": "266",
+            "amount": "738032362222",
+            "approved": true
+          },
+          {
+            "epoch": "267",
+            "amount": "196612483297",
+            "approved": true
+          },
+          {
+            "epoch": "268",
+            "amount": "432081309522",
+            "approved": true
+          },
+          {
+            "epoch": "270",
+            "amount": "78692004491",
+            "approved": true
+          },
+          {
+            "epoch": "271",
+            "amount": "9939773905",
+            "approved": true
+          },
+          {
+            "epoch": "272",
+            "amount": "897875625800",
+            "approved": true
+          },
+          {
+            "epoch": "273",
+            "amount": "110155167865",
+            "approved": true
+          },
+          {
+            "epoch": "274",
+            "amount": "32650180605",
+            "approved": true
+          },
+          {
+            "epoch": "275",
+            "amount": "73570216668",
+            "approved": true
+          },
+          {
+            "epoch": "276",
+            "amount": "20294666841",
+            "approved": true
+          },
+          {
+            "epoch": "277",
+            "amount": "119025840337",
+            "approved": true
+          },
+          {
+            "epoch": "278",
+            "amount": "1771399707631",
+            "approved": true
+          },
+          {
+            "epoch": "279",
+            "amount": "623135159759",
+            "approved": true
+          },
+          {
+            "epoch": "280",
+            "amount": "218245543974",
+            "approved": true
+          },
+          {
+            "epoch": "281",
+            "amount": "1229598649343",
+            "approved": true
+          },
+          {
+            "epoch": "282",
+            "amount": "1204528280001",
+            "approved": true
+          },
+          {
+            "epoch": "283",
+            "amount": "414724192748",
+            "approved": true
+          },
+          {
+            "epoch": "284",
+            "amount": "6108096190876",
+            "approved": true
+          },
+          {
+            "epoch": "285",
+            "amount": "5963245181901",
+            "approved": true
+          },
+          {
+            "epoch": "286",
+            "amount": "9596725047508",
+            "approved": true
+          },
+          {
+            "epoch": "287",
+            "amount": "81285226413011",
+            "approved": false
+          },
+          {
+            "epoch": "288",
+            "amount": "59236399390134",
+            "approved": false
+          },
+          {
+            "epoch": "289",
+            "amount": "40927886108600",
+            "approved": false
+          },
+          {
+            "epoch": "290",
+            "amount": "39107633779756",
+            "approved": false
+          }
+        ],
+        "total_staked": "469865385236661004",
+        "total_unstaked": "438632998985792355",
+        "total_rewards": "2706508218576703",
+        "total_protocol_fees": "83828492729546",
+        "uncollected_protocol_fees": "70918328451916",
+        "stsui_supply": "31146099872631777",
+        "unclaimed_sui_amount": "264975306365798",
+        "pause_stake": false,
+        "pause_unstake": false,
+        "validators": [
+          "0x4fffd0005522be4bc029724c7f0f6ed7093a6bf3a09b90e62f61dc15181e1a3e",
+          "0x00ae78d3e5ba5d6b8de32455474f52811b95617cbad39ebf4f9e2daf67187407",
+          "0xc8a57a7ae3b814afc15a907d963a288454b2c0f1a323fd556cb2d56d85a94583",
+          "0xd939e3fe7ea4d503f84767dca0c58b7ec1c71f085638a4c0611aa64aa71b5fcf"
+        ],
+        "pools": {
+          "id": "0xa6dbf46499e09be2d0149cdaa2dfc64d5be018def478fb8661b504704f96a652",
+          "size": "4"
+        },
+        "user_selected_validator_bals": {
+          "contents": [
+            {
+              "key": "0x4fffd0005522be4bc029724c7f0f6ed7093a6bf3a09b90e62f61dc15181e1a3e",
+              "value": "121183991575"
+            }
+          ]
+        },
+        "rewards_last_updated_epoch": "286"
+      }
+    },
+    "0x4ce9a19b594599536c53edb25d22532f82f18038dc8ef618afd00fbbfb9845ef": {
+      "objectId": "0x4ce9a19b594599536c53edb25d22532f82f18038dc8ef618afd00fbbfb9845ef",
+      "version": "1119313399",
+      "digest": "8VQetiJexNwDCpArDth84GZPADUMszm3GzYHCtEz6nPo",
+      "owner": {
+        "kind": "Shared",
+        "initialSharedVersion": "32347696"
+      },
+      "type": "0xb196672db3293fdebdbd4cbea950823ff84805547c7345710a1cf9d0db52938f::referral_vault::ReferralVault",
+      "json": {
+        "id": "0x4ce9a19b594599536c53edb25d22532f82f18038dc8ef618afd00fbbfb9845ef",
+        "version": "1",
+        "referrer_addresses": {
+          "id": "0x5250fe89b06456b9e2c667f02d6e6f1030a113b27eec5b6c1f96246e5d085198",
+          "size": "0"
+        },
+        "rebates": {
+          "id": "0xfde70b661a0f4bb28d91d3fd5ef841582ecb9c8800f189d030c450cfdef1ea9f",
+          "size": "0"
+        }
+      }
+    },
+    "0x680cd26af32b2bde8d3361e804c53ec1d1cfe24c7f039eb7f549e8dfde389a60": {
+      "objectId": "0x680cd26af32b2bde8d3361e804c53ec1d1cfe24c7f039eb7f549e8dfde389a60",
+      "version": "1132813905",
+      "digest": "E4Xvixb76fTy86aDQcqYijxm8KxXnV2Nv7NiGV8rpyZo",
+      "owner": {
+        "kind": "Shared",
+        "initialSharedVersion": "34377055"
+      },
+      "type": "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::Metadata<0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT>",
+      "json": {
+        "id": "0x680cd26af32b2bde8d3361e804c53ec1d1cfe24c7f039eb7f549e8dfde389a60",
+        "version": "1",
+        "total_supply": {
+          "value": "20113230963016441"
+        }
+      }
+    },
+    "0x6c545e78638c8c1db7a48b282bb8ca79da107993fcb185f75cedc1f5adb2f535": {
+      "objectId": "0x6c545e78638c8c1db7a48b282bb8ca79da107993fcb185f75cedc1f5adb2f535",
+      "version": "1132819319",
+      "digest": "6fHNPYtx5imABD8tjYQSLJWfuF1pymrqdUccAW414SLM",
+      "owner": {
+        "kind": "Shared",
+        "initialSharedVersion": "34395748"
+      },
+      "type": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::Pool<0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT,0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>",
+      "json": {
+        "id": "0x6c545e78638c8c1db7a48b282bb8ca79da107993fcb185f75cedc1f5adb2f535",
+        "coin_a": "16828565425655",
+        "coin_b": "44015606249973",
+        "tick_spacing": 2,
+        "fee_rate": "100",
+        "liquidity": "31985656776563613",
+        "current_sqrt_price": "19086016232129842287",
+        "current_tick_index": {
+          "bits": 681
+        },
+        "fee_growth_global_a": "3765938217098687",
+        "fee_growth_global_b": "28110725455147677",
+        "fee_protocol_coin_a": "8364487131",
+        "fee_protocol_coin_b": "12237074935",
+        "tick_manager": {
+          "tick_spacing": 2,
+          "ticks": {
+            "id": "0xb7ff45155afe7a987ae061f3e8b126b0b31c4c6c4c7d1d33f4155f4012024c21",
+            "head": [
+              {
+                "is_none": false,
+                "v": "0"
+              },
+              {
+                "is_none": false,
+                "v": "436704"
+              },
+              {
+                "is_none": false,
+                "v": "441324"
+              },
+              {
+                "is_none": false,
+                "v": "443390"
+              },
+              {
+                "is_none": false,
+                "v": "443390"
+              },
+              {
+                "is_none": false,
+                "v": "443718"
+              },
+              {
+                "is_none": false,
+                "v": "443718"
+              },
+              {
+                "is_none": false,
+                "v": "443916"
+              },
+              {
+                "is_none": false,
+                "v": "443916"
+              },
+              {
+                "is_none": false,
+                "v": "443916"
+              }
+            ],
+            "tail": {
+              "is_none": false,
+              "v": "887272"
+            },
+            "level": "10",
+            "max_level": "16",
+            "list_p": "2",
+            "size": "173",
+            "random": {
+              "seed": "17351348271393073098"
+            }
+          }
+        },
+        "rewarder_manager": {
+          "rewarders": [
+            {
+              "reward_coin": "0000000000000000000000000000000000000000000000000000000000000002::sui::SUI",
+              "emissions_per_second": "0",
+              "growth_global": "1622087936923460"
+            }
+          ],
+          "points_released": "1800821589873823950668038144000000",
+          "points_growth_global": "61739644052038923",
+          "last_updated_time": "1796631489"
+        },
+        "position_manager": {
+          "tick_spacing": 2,
+          "position_index": "6618",
+          "positions": {
+            "id": "0x27f42662b9a9d7a1a5f92302ac79740dd427a8e1ec56a087c23a8bb15b188906",
+            "head": "0xc72e6923a52ddfea7ada6843f473bc141984235a144c97eaab0e4ed47c12855c",
+            "tail": "0xfbfd4cd467ad1a9ac96e254bed192079b52c2cfee85ac77dd357f7c6e21ccfb5",
+            "size": "710"
+          }
+        },
+        "is_pause": false,
+        "index": "175",
+        "url": "https://bq7bkvdje7gvgmv66hrxdy7wx5h5ggtrrnmt66rdkkehb64rvz3q.arweave.net/DD4VVGknzVMyvvHjceP2v0_TGnGLWT96I1KIcPuRrnc"
+      }
+    },
+    "0x871d8a227114f375170f149f7e9d45be822dd003eba225e83c05ac80828596bc": {
+      "objectId": "0x871d8a227114f375170f149f7e9d45be822dd003eba225e83c05ac80828596bc",
+      "version": "1132806716",
+      "digest": "Adpa1K6m91645Y7gZxBRrZ4unxcAQG5KdWYsfwpszYRy",
+      "owner": {
+        "kind": "Shared",
+        "initialSharedVersion": "29297877"
+      },
+      "type": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::Pool<0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d::hasui::HASUI,0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>",
+      "json": {
+        "id": "0x871d8a227114f375170f149f7e9d45be822dd003eba225e83c05ac80828596bc",
+        "coin_a": "1511499430136588",
+        "coin_b": "1528009114540976",
+        "tick_spacing": 2,
+        "fee_rate": "100",
+        "liquidity": "2127582613307372989",
+        "current_sqrt_price": "19210365891170809614",
+        "current_tick_index": {
+          "bits": 811
+        },
+        "fee_growth_global_a": "1476285011003641190",
+        "fee_growth_global_b": "220200283056475",
+        "fee_protocol_coin_a": "8903603990",
+        "fee_protocol_coin_b": "23525388758",
+        "tick_manager": {
+          "tick_spacing": 2,
+          "ticks": {
+            "id": "0x826f09b95ea134f30364d58c807fef95d9bc9d9ba13c4ca0acd7b57d8a80fe09",
+            "head": [
+              {
+                "is_none": false,
+                "v": "0"
+              },
+              {
+                "is_none": false,
+                "v": "436788"
+              },
+              {
+                "is_none": false,
+                "v": "437182"
+              },
+              {
+                "is_none": false,
+                "v": "443334"
+              },
+              {
+                "is_none": false,
+                "v": "443646"
+              },
+              {
+                "is_none": false,
+                "v": "443646"
+              },
+              {
+                "is_none": false,
+                "v": "443646"
+              },
+              {
+                "is_none": false,
+                "v": "443646"
+              },
+              {
+                "is_none": false,
+                "v": "443646"
+              },
+              {
+                "is_none": true,
+                "v": "0"
+              },
+              {
+                "is_none": true,
+                "v": "0"
+              }
+            ],
+            "tail": {
+              "is_none": false,
+              "v": "887272"
+            },
+            "level": "11",
+            "max_level": "16",
+            "list_p": "2",
+            "size": "380",
+            "random": {
+              "seed": "974958830086764705"
+            }
+          }
+        },
+        "rewarder_manager": {
+          "rewarders": [
+            {
+              "reward_coin": "0000000000000000000000000000000000000000000000000000000000000002::sui::SUI",
+              "emissions_per_second": "0",
+              "growth_global": "1257881454428453"
+            }
+          ],
+          "points_released": "1893551435424234127138750464000000",
+          "points_growth_global": "5329353032820533680",
+          "last_updated_time": "1796630841"
+        },
+        "position_manager": {
+          "tick_spacing": 2,
+          "position_index": "168071",
+          "positions": {
+            "id": "0x858dace9b6058b2821785add787f0d9dbd5f8f0314d56beba68c3bffeeae4d7f",
+            "head": "0x7ff08d5fcd8dcd90cfbb74a6dcb91c12b53f763ae1a1dbc9ff04d955c2f5d02d",
+            "tail": "0x446743732f510b399c8fc1657410ef5b0f136c2b3a9414ffcf4e0b35d3cac5c9",
+            "size": "110042"
+          }
+        },
+        "is_pause": false,
+        "index": "171",
+        "url": "https://7wpmm4xmi74jnnjjkbpmywe6c4nykvgta3ebi4zomwpcab2eqcba.arweave.net/_Z7GcuxH-Ja1KVBezFieFxuFVNMGyBRzLmWeIAdEgII"
+      }
+    },
+    "0xa528b26eae41bcfca488a9feaa3dca614b2a1d9b9b5c78c256918ced051d4c50": {
+      "objectId": "0xa528b26eae41bcfca488a9feaa3dca614b2a1d9b9b5c78c256918ced051d4c50",
+      "version": "1132814164",
+      "digest": "86oz9xeYKWWDKnVfXLvQtr7mz78MkSBJyZi1oSHNT2Cy",
+      "owner": {
+        "kind": "Shared",
+        "initialSharedVersion": "34566974"
+      },
+      "type": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::Pool<0xf325ce1300e8dac124071d3152c5c5ee6174914f8bc2161e88329cf579246efc::afsui::AFSUI,0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>",
+      "json": {
+        "id": "0xa528b26eae41bcfca488a9feaa3dca614b2a1d9b9b5c78c256918ced051d4c50",
+        "coin_a": "6703611012123",
+        "coin_b": "12620832687401",
+        "tick_spacing": 2,
+        "fee_rate": "100",
+        "liquidity": "2244166901151896",
+        "current_sqrt_price": "19118921985045048213",
+        "current_tick_index": {
+          "bits": 715
+        },
+        "fee_growth_global_a": "16514772485471173",
+        "fee_growth_global_b": "12847686064521002",
+        "fee_protocol_coin_a": "9850505375",
+        "fee_protocol_coin_b": "11849345107",
+        "tick_manager": {
+          "tick_spacing": 2,
+          "ticks": {
+            "id": "0x433c0d0b82a9c50cc1e43b49257f05294f756cc5bbf7506ea31dd16c0a35d20a",
+            "head": [
+              {
+                "is_none": false,
+                "v": "0"
+              },
+              {
+                "is_none": false,
+                "v": "438528"
+              },
+              {
+                "is_none": false,
+                "v": "438528"
+              },
+              {
+                "is_none": false,
+                "v": "443522"
+              },
+              {
+                "is_none": false,
+                "v": "443626"
+              },
+              {
+                "is_none": false,
+                "v": "443626"
+              },
+              {
+                "is_none": false,
+                "v": "443626"
+              },
+              {
+                "is_none": false,
+                "v": "443626"
+              },
+              {
+                "is_none": false,
+                "v": "443626"
+              },
+              {
+                "is_none": false,
+                "v": "443626"
+              },
+              {
+                "is_none": true,
+                "v": "0"
+              }
+            ],
+            "tail": {
+              "is_none": false,
+              "v": "887272"
+            },
+            "level": "11",
+            "max_level": "16",
+            "list_p": "2",
+            "size": "122",
+            "random": {
+              "seed": "12136383871048572413"
+            }
+          }
+        },
+        "rewarder_manager": {
+          "rewarders": [
+            {
+              "reward_coin": "0000000000000000000000000000000000000000000000000000000000000002::sui::SUI",
+              "emissions_per_second": "0",
+              "growth_global": "116212414799563023"
+            }
+          ],
+          "points_released": "1809482834278520575309643776000000",
+          "points_growth_global": "17079774576041681825",
+          "last_updated_time": "1796631221"
+        },
+        "position_manager": {
+          "tick_spacing": 2,
+          "position_index": "3368",
+          "positions": {
+            "id": "0xd16b57796cc9c924321603c90e3020d3929328bd6c870ee474faf5dae0a8f2fa",
+            "head": "0x9153209c0632fdf24fdbf9f9c08393f1ecc34986254188dbbb12ea48a5c69a72",
+            "tail": "0xb753d0af32b5695b087ad0574ceec8033ed92ffc462914e27f6b37e0dc974196",
+            "size": "404"
+          }
+        },
+        "is_pause": false,
+        "index": "177",
+        "url": "https://bq7bkvdje7gvgmv66hrxdy7wx5h5ggtrrnmt66rdkkehb64rvz3q.arweave.net/DD4VVGknzVMyvvHjceP2v0_TGnGLWT96I1KIcPuRrnc"
+      }
+    },
+    "0xd2b95022244757b0ab9f74e2ee2fb2c3bf29dce5590fa6993a85d64bd219d7e8": {
+      "objectId": "0xd2b95022244757b0ab9f74e2ee2fb2c3bf29dce5590fa6993a85d64bd219d7e8",
+      "version": "1132306711",
+      "digest": "7AtKJxnCooBf7TUu3ZXXridKJe8PwLuxdY4UodeYe7mo",
+      "owner": {
+        "kind": "Shared",
+        "initialSharedVersion": "32347697"
+      },
+      "type": "0xceb3b6f35b71dbd0296cd96f8c00959c230854c7797294148b413094b9621b0e::treasury::Treasury",
+      "json": {
+        "id": "0xd2b95022244757b0ab9f74e2ee2fb2c3bf29dce5590fa6993a85d64bd219d7e8",
+        "version": "1",
+        "funds": {
+          "id": "0x42ff53d1d6e9f354a1cafe70237bf7381eba6a5747260ac6e463881fdf1f22c1",
+          "size": "1"
+        }
+      }
+    },
+    "0xdaa46292632c3c4d8f31f23ea0f9b36a28ff3677e9684980e4438403a67a3d8f": {
+      "objectId": "0xdaa46292632c3c4d8f31f23ea0f9b36a28ff3677e9684980e4438403a67a3d8f",
+      "version": "1132817365",
+      "digest": "DvvTYQ8DUJYN5mrdQRKL5r4k1Exmr3kRMcitCasNhbBk",
+      "owner": {
+        "kind": "Shared",
+        "initialSharedVersion": "1574190"
+      },
+      "type": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::config::GlobalConfig",
+      "json": {
+        "id": "0xdaa46292632c3c4d8f31f23ea0f9b36a28ff3677e9684980e4438403a67a3d8f",
+        "protocol_fee_rate": "2000",
+        "fee_tiers": {
+          "contents": [
+            {
+              "key": 2,
+              "value": {
+                "tick_spacing": 2,
+                "fee_rate": "100"
+              }
+            },
+            {
+              "key": 10,
+              "value": {
+                "tick_spacing": 10,
+                "fee_rate": "500"
+              }
+            },
+            {
+              "key": 60,
+              "value": {
+                "tick_spacing": 60,
+                "fee_rate": "2500"
+              }
+            },
+            {
+              "key": 200,
+              "value": {
+                "tick_spacing": 200,
+                "fee_rate": "10000"
+              }
+            },
+            {
+              "key": 20,
+              "value": {
+                "tick_spacing": 20,
+                "fee_rate": "1000"
+              }
+            },
+            {
+              "key": 220,
+              "value": {
+                "tick_spacing": 220,
+                "fee_rate": "20000"
+              }
+            },
+            {
+              "key": 4,
+              "value": {
+                "tick_spacing": 4,
+                "fee_rate": "200"
+              }
+            },
+            {
+              "key": 6,
+              "value": {
+                "tick_spacing": 6,
+                "fee_rate": "300"
+              }
+            },
+            {
+              "key": 8,
+              "value": {
+                "tick_spacing": 8,
+                "fee_rate": "400"
+              }
+            },
+            {
+              "key": 30,
+              "value": {
+                "tick_spacing": 30,
+                "fee_rate": "1500"
+              }
+            },
+            {
+              "key": 40,
+              "value": {
+                "tick_spacing": 40,
+                "fee_rate": "2000"
+              }
+            },
+            {
+              "key": 80,
+              "value": {
+                "tick_spacing": 80,
+                "fee_rate": "3000"
+              }
+            },
+            {
+              "key": 100,
+              "value": {
+                "tick_spacing": 100,
+                "fee_rate": "4000"
+              }
+            },
+            {
+              "key": 120,
+              "value": {
+                "tick_spacing": 120,
+                "fee_rate": "6000"
+              }
+            },
+            {
+              "key": 160,
+              "value": {
+                "tick_spacing": 160,
+                "fee_rate": "8000"
+              }
+            },
+            {
+              "key": 260,
+              "value": {
+                "tick_spacing": 260,
+                "fee_rate": "40000"
+              }
+            }
+          ]
+        },
+        "acl": {
+          "permissions": {
+            "id": "0xcf1897ae0793665f0e3f676d86450675bbf31842fde1aa02613b7b53f34b764c",
+            "head": "0xaabf2fedcb36146db164bec930b74a47969c4df98216e049342a3c49b6d11580",
+            "tail": "0xdbfd0b17fa804c98f51d552b050fb7f850b85db96fa2a0d79e50119525814a47",
+            "size": "7"
+          }
+        },
+        "package_version": "15"
+      }
+    },
+    "0xe05dafb5133bcffb8d59f4e12465dc0e9faeaa05e3e342a08fe135800e3e4407": {
+      "objectId": "0xe05dafb5133bcffb8d59f4e12465dc0e9faeaa05e3e342a08fe135800e3e4407",
+      "version": "1132817564",
+      "digest": "Hza21W9APB6kG6cZPf6enfJF4LcCx6GLNy7xxLWKnkWn",
+      "owner": {
+        "kind": "Shared",
+        "initialSharedVersion": "389750322"
+      },
+      "type": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809::pool::Pool<0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI,0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC>",
+      "json": {
+        "id": "0xe05dafb5133bcffb8d59f4e12465dc0e9faeaa05e3e342a08fe135800e3e4407",
+        "inner": {
+          "id": "0x50997b5f1f6401674d3d881a61e09a71776ee19cd8b83114a0a21b3a82f130b5",
+          "version": "1"
+        }
+      }
+    },
+    "0xeb685899830dd5837b47007809c76d91a098d52aabbf61e8ac467c59e5cc4610": {
+      "objectId": "0xeb685899830dd5837b47007809c76d91a098d52aabbf61e8ac467c59e5cc4610",
+      "version": "1132420854",
+      "digest": "83JqSCLmLq2qSvTGRBhBF3g8ytEdRmwYLCzJbEDtGa82",
+      "owner": {
+        "kind": "Shared",
+        "initialSharedVersion": "32347695"
+      },
+      "type": "0x0b572349baf4526c92c4e5242306e07a1658fa329ae93d1b9db0fc38b8a592bb::safe::Safe<0x0000000000000000000000000000000000000000000000000000000000000002::coin::TreasuryCap<0xf325ce1300e8dac124071d3152c5c5ee6174914f8bc2161e88329cf579246efc::afsui::AFSUI>>",
+      "json": {
+        "id": "0xeb685899830dd5837b47007809c76d91a098d52aabbf61e8ac467c59e5cc4610",
+        "owner_cap_id": "0x64beac9c2d7a1daec3f12dad095c83d8bc62ceea2e11c648dab0809736fa13e6",
+        "authorized_object_id": "0x55486449e41d89cfbdb20e005c1c5c1007858ad5b4d5d7c047d2b3b592fe8791",
+        "obj": {
+          "id": "0xb45e29ed6d6dc4d151cb0355814efd3b4172e4decf97ed6802b7421c4f7a34c9",
+          "total_supply": {
+            "value": "1697727954709021"
+          }
+        }
+      }
+    }
+  }
+}

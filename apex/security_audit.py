@@ -21,8 +21,12 @@ excludes it elsewhere, so apex/data/ is scanned. Every check with a required fil
    64-byte base58 and byte arrays) under SOURCE_DIRS, in any file that loads or uses a private
    key (SIGNER_FILE_RE) and in any file that names a key (KEY_NAME_RE, or a file name with
    key/secret/wallet/mnemonic/seed in it); raw 64-hex and quoted 12/24-word mnemonics only in
-   signer files, with reviewed hash pins counted in REVIEWED_SIGNER_FILE_HEX64. Every snippet
-   has each matched value replaced by <redacted>.
+   signer files, with reviewed hash pins counted in REVIEWED_SIGNER_FILE_HEX64. Public on-chain
+   ids (Sui object / package ids are 0x + 64 hex by design) pass the 0x 64-hex rule only by
+   EXACT VALUE, per file, from a reviewed id list named in REVIEWED_PUBLIC_ID_LISTS; nothing is
+   waived per file. A file such a list covers is closed: every 64+ hex run in it must be a listed
+   0x id, and any key name in it (KEY_NAME_RE or a key variable) fails it. Every snippet has each
+   matched value replaced by <redacted>.
 2. static_v2_external_urls - apex/app/static/v2/ web assets only: no host outside
    ALLOWED_V2_HOSTS.
 3. static_v2_xss - every .html/.htm/.js/.mjs under apex/app/static/ (the unified v2
@@ -452,6 +456,23 @@ REVIEWED_SIGNER_FILE_HEX64: Dict[str, Tuple[int, str]] = {
         1, "SEALED_RUNTIME_KECCAK: keccak256 of the sealed executor's deployed runtime bytecode (public on chain)."),
 }
 
+# W69 round 2: reviewed EXACT-VALUE lists of public on-chain ids (0x + 64 hex), one data file per list: list path -> reason.
+# A list file is {"schema": REVIEWED_PUBLIC_IDS_SCHEMA, "generator": "<repo path>", "files": {"<repo path>": ["0x<64 hex,
+# lowercase>", ...]}}. Each covered path sits under the list's own top-level folder, and each id is exempt from hex64_key
+# ONLY in the file that lists it, ONLY as that exact value (case-insensitive); every other 64-hex value there still fails.
+# A covered file is closed: every 64+ hex run in it must be a listed 0x id (bare or 0X runs fail), any key name anywhere
+# in it fails (they hold public data only), and every listed id must still appear in it (no pre-authorised ids). A
+# missing list waives nothing; a malformed one waives nothing and fails. The full id set is in the diff of the list file.
+# Generated lists are written by the named generator; a new list here is a reviewed code change.
+REVIEWED_PUBLIC_IDS_SCHEMA = "apex.reviewed_public_ids.v1"
+REVIEWED_PUBLIC_ID_LISTS: Dict[str, str] = {
+    "sui_mev_bot/targets/reviewed_public_ids.json": (
+        "W69 sui_mev_bot route registry, provenance, generator hints and the armed-start lineage pins: public Sui package "
+        "/ shared-object / type ids, each read on Sui mainnet by targets/generate_sui_registry.mjs (read-only GraphQL)."),
+}
+_REVIEWED_ID_RE = re.compile(r"0x[0-9a-f]{64}")
+_HEX64_RUN_RE = re.compile(r"(0[xX])?[0-9a-fA-F]{64,}")
+
 HTTP_URL_RE = re.compile(r"https?://[^\s'\"`<>)]+")
 PROTO_REL_LOAD_RE = re.compile(
     r"""(?:src|href|url)\s*(?:=|\()\s*['"]?//([A-Za-z0-9.-]+\.[A-Za-z]{2,})""",
@@ -725,17 +746,88 @@ def _reviewed_hex_pin(rel: str) -> int:
     return count if isinstance(reason, str) and reason.strip() else 0
 
 
+def _parse_reviewed_id_list(list_rel: str, text: str) -> Dict[str, frozenset]:
+    """Strictly parse one REVIEWED_PUBLIC_ID_LISTS file: covered repo path -> frozenset of exact lowercase 0x ids.
+    Raises ValueError (no detail) on any deviation; the list file itself is covered by the union of its ids."""
+    doc = json.loads(text)
+    if not isinstance(doc, dict) or set(doc) != {"schema", "generator", "files"} or doc["schema"] != REVIEWED_PUBLIC_IDS_SCHEMA:
+        raise ValueError("shape")
+    files = doc["files"]
+    if not isinstance(doc["generator"], str) or not isinstance(files, dict) or not files:
+        raise ValueError("files")
+    top = list_rel.split("/", 1)[0] + "/"
+    out: Dict[str, frozenset] = {}
+    for rel, ids in files.items():
+        parts = rel.split("/") if isinstance(rel, str) else []
+        if (not rel.startswith(top) or "\\" in rel or any(p in ("", ".", "..") for p in parts) or rel == list_rel
+                or not isinstance(ids, list) or not ids or len(set(ids)) != len(ids)
+                or not all(isinstance(i, str) and _REVIEWED_ID_RE.fullmatch(i) for i in ids)):
+            raise ValueError("entry")
+        out[rel] = frozenset(ids)
+    out[list_rel] = frozenset().union(*out.values())
+    return out
+
+
+def _reviewed_public_ids(root: Path) -> Tuple[Dict[str, frozenset], List[Finding]]:
+    """Covered file -> its exact reviewed ids, from every REVIEWED_PUBLIC_ID_LISTS file that exists and is well formed."""
+    covered: Dict[str, frozenset] = {}
+    findings: List[Finding] = []
+    for list_rel, reason in REVIEWED_PUBLIC_ID_LISTS.items():
+        path = root / list_rel
+        if not (isinstance(reason, str) and len(reason.strip()) >= 40) or not path.is_file():
+            continue   # no review or no list: nothing is exempt, so every id in the data files still fails hex64_key
+        try:
+            parsed = _parse_reviewed_id_list(list_rel, _read_text_safe(path))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            findings.append(Finding("hardcoded_secrets.reviewed_public_ids_invalid", "CRITICAL", list_rel, 1,
+                                    f"{list_rel}: not a well-formed {REVIEWED_PUBLIC_IDS_SCHEMA} list; it exempts nothing"))
+            continue
+        for rel, ids in parsed.items():
+            if rel in covered:
+                findings.append(Finding("hardcoded_secrets.reviewed_public_ids_invalid", "CRITICAL", list_rel, 1,
+                                        f"{rel} is covered by more than one reviewed id list"))
+                continue
+            covered[rel] = ids
+    return covered, findings
+
+
+def _reviewed_id_file_findings(rel: str, lines: List[str], text: str, ids: frozenset) -> List[Finding]:
+    """A file a reviewed id list covers holds public data only: no key name, no unlisted 64+ hex run, no stale id."""
+    out: List[Finding] = []
+    for lineno, line in enumerate(lines, 1):
+        if _KEY_VAR_RE.search(line) or KEY_NAME_RE.search(line):
+            out.append(Finding("hardcoded_secrets.reviewed_public_id_file_key_name", "CRITICAL", rel, lineno,
+                               "A file of public on-chain ids names a key (they never need one)", _redact_secrets(line.strip())[:120]))
+        for m in _HEX64_RUN_RE.finditer(line):
+            if m.group(1) != "0x" or m.group(0).lower() not in ids or len(m.group(0)) != 66:
+                out.append(Finding("hardcoded_secrets.reviewed_public_id_file_unlisted_hex", "CRITICAL", rel, lineno,
+                                   "64+ hex run that is not an exact reviewed 0x id of this file", "<redacted>"))
+    present = {m.group(0).lower() for m in _HEX64_RUN_RE.finditer(text)}
+    stale = sorted(ids - present)
+    if stale:
+        out.append(Finding("hardcoded_secrets.reviewed_public_id_unused", "CRITICAL", rel, 1,
+                           f"{len(stale)} reviewed id(s) listed for {rel} no longer appear in it: regenerate the list"))
+    return out
+
+
 def check_hardcoded_secrets(root: Path) -> Tuple[List[Finding], int]:
     findings: List[Finding] = []
     files = _scan_files(root, (), SECRET_SCAN_SUFFIXES)
     if not files:
         return [_empty_scan("hardcoded_secrets", "the repo file set")], 0
+    reviewed_ids, list_findings = _reviewed_public_ids(root)
+    findings.extend(list_findings)
+    seen_reviewed = set()
     for path in files:
         rel = _rel_posix(path, root)
         text = _read_listed(path)
         if text is None:
             continue
         lines = text.splitlines()
+        exact_ids = reviewed_ids.get(rel, frozenset())
+        if rel in reviewed_ids:
+            seen_reviewed.add(rel)
+            findings.extend(_reviewed_id_file_findings(rel, lines, text, exact_ids))
         joined = "\n".join(lines)
         lowb = joined.encode("ascii", "replace").lower()   # one byte per character: offsets match joined's
         signer = bool(SIGNER_FILE_RE.search(text))
@@ -770,7 +862,8 @@ def check_hardcoded_secrets(root: Path) -> Tuple[List[Finding], int]:
                             raw_hex_lines.append(lineno)
                             break
                     elif rule_id == "hex64_key":
-                        if m.group(0).rstrip("n").lower() in _KNOWN_PUBLIC_HEX64 and not _KEY_VAR_RE.search(line):
+                        value = m.group(0).rstrip("n").lower()
+                        if (value in _KNOWN_PUBLIC_HEX64 or value in exact_ids) and not _KEY_VAR_RE.search(line):
                             continue
                     elif rule_id in _PLACEHOLDER_FILTERED_RULES:
                         token_val = next((g for g in m.groups() if g), m.group(0)).upper()
@@ -807,6 +900,9 @@ def check_hardcoded_secrets(root: Path) -> Tuple[List[Finding], int]:
                     snippet=_redact_secrets(" ".join(m.group(0).split()))[:120],
                 )
             )
+    for rel in sorted(set(reviewed_ids) - seen_reviewed):
+        findings.append(Finding("hardcoded_secrets.reviewed_public_id_unused", "CRITICAL", rel, 1,
+                                f"{rel} is in a reviewed id list but is not a scanned file: regenerate the list"))
     return findings, len(files)
 
 

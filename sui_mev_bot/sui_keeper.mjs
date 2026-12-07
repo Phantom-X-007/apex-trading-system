@@ -49,6 +49,9 @@ import {
 import { digestBytes, sameTypeTag } from './sui_bcs_ptb.mjs';
 import { loadSuiKeypairFromEnv } from './sui_ed25519_signer.mjs';
 import { createSuiLiveCandidateProducer, loadSuiRouteRegistry } from './sui_live_candidate_producer.mjs';
+import {
+  proveSuiRegistryOnChain, registryLenderOnlyPackages, registryPackagesOutsidePin,
+} from './sui_registry_onchain_proof.mjs';
 import { createSuiSampleFixture } from './sui_sample_fixture.mjs';
 import {
   BPS as MC_BPS,
@@ -3506,9 +3509,12 @@ async function runKeeperLoop({ keeper, once, streamMode, pollMs, stdout, maxHead
 }
 
 /**
- * Armed path (SUI_MEV_LIVE_ARMED=1 after the static preflight passed). Disk / network I/O starts here: load the key,
- * require it to be SUI_MEV_OPERATOR, take the exclusive signer lock, then build the live signer + keeper. Any failure
- * releases the lock and exits 2; the lock is released on stop, SIGINT / SIGTERM and process exit.
+ * Armed path (SUI_MEV_LIVE_ARMED=1 after the static preflight passed). Disk / network I/O starts here. W69 round 2
+ * order: load and strictly validate the registry and check it against the SUI_MEV_ALLOWED_PACKAGES pin (no key, no
+ * lock yet), load the key, require it to be SUI_MEV_OPERATOR, take the exclusive signer lock, prove the registry on
+ * chain once through the keeper's own verified transport (sui_registry_onchain_proof.mjs), then build the live
+ * signer + keeper. Any failure releases the lock and exits 2 before a signer exists; the lock is released on stop,
+ * SIGINT / SIGTERM and process exit.
  */
 async function runArmedCli({ once, streamMode, pollMs, effectiveEnv, deps, stdout, stderr }) {
   let lock = null;
@@ -3519,6 +3525,13 @@ async function runArmedCli({ once, streamMode, pollMs, effectiveEnv, deps, stdou
     const config = deps.config ?? loadSuiConfig(effectiveEnv);
     if (config.maxAgeMs) streamMaxHeadAgeMs = config.maxAgeMs;
     if (!config.liveArmed) throw new SuiLiveArmViolationError('Sui live arming refused: configuration is not armed');
+    // The pin is the operator's exact package set. A registry is held to it and never adds to it.
+    const pin = new Set(config.allowedPackages);
+    if (pin.size === 0) throw new SuiLiveArmViolationError('Sui live arming refused: PACKAGE_ALLOWLIST_REQUIRED');
+    const registry = config.registryFile ? loadSuiRouteRegistry({ file: config.registryFile }) : null;
+    if (registry && registryPackagesOutsidePin(registry, pin).length) {
+      throw new SuiLiveArmViolationError('Sui live arming refused: REGISTRY_PACKAGE_NOT_ALLOWLISTED');
+    }
     const keypair = deps.keypair ?? loadSuiKeypairFromEnv(effectiveEnv);
     if (keypair.address !== config.operator) {
       throw new SuiLiveArmViolationError('Sui live arming refused: SUI_MEV_OPERATOR is not the signing key address');
@@ -3539,9 +3552,18 @@ async function runArmedCli({ once, streamMode, pollMs, effectiveEnv, deps, stdou
     });
     const now = deps.now ?? Date.now;
     const gasTelemetry = createSuiGasTelemetry({ now, floorMist: config.minOperatorSui });
-    const registry = config.registryFile ? loadSuiRouteRegistry({ file: config.registryFile }) : null;
+    if (registry) {
+      const proof = await proveSuiRegistryOnChain({ rpc, registry, pin, ...(deps.registryLineageOriginals ? { originals: deps.registryLineageOriginals } : {}) });
+      deps.onRegistryProof?.(proof);
+      if (!proof.ok) {
+        const first = proof.problems[0];
+        throw new SuiLiveArmViolationError(`Sui live arming refused: REGISTRY_ONCHAIN_PROOF_FAILED (${first.code}${first.id ? ` ${first.id}` : ''}; ${proof.problems.length} problem(s))`);
+      }
+    }
     const producer = deps.producer ?? (registry ? createSuiLiveCandidateProducer({ registry, operator: config.operator, sizing: config.registrySizing }) : null);
-    const allowedPackages = new Set([...config.allowedPackages, ...(registry?.packages ?? [])]);
+    // Exactly the pin, minus lender-only packages (those are admitted by exact borrow / repay target, never whole).
+    const lenderOnly = registry ? registryLenderOnlyPackages(registry) : new Set();
+    const allowedPackages = new Set([...pin].filter((pkg) => !lenderOnly.has(pkg)));
     signer = createLiveSuiSigner({
       config,
       rpc,

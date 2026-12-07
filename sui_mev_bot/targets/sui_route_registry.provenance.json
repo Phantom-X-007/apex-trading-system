@@ -1,0 +1,1476 @@
+{
+  "schema": "apex.sui_mev_bot.route_registry_provenance.v1",
+  "bot": "sui_mev_bot",
+  "envVar": "SUI_MEV_REGISTRY_FILE",
+  "file": "sui_route_registry.json",
+  "regenerate": "node sui_mev_bot/targets/generate_sui_registry.mjs --fixture sui_mev_bot/test/fixtures/sui_route_registry.objects.json",
+  "chain": {
+    "chainIdentifier": "4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S",
+    "checkpoint": "353292926",
+    "checkpointTimestamp": "2026-12-07T08:16:53.854Z",
+    "verifiedOn": "2026-12-07",
+    "graphql": "graphql.mainnet.sui.io"
+  },
+  "params": {
+    "borrowAmountsMist": [
+      "10000000000",
+      "100000000000"
+    ],
+    "minProfitUnitsMist": "50000000",
+    "minSuiReserve": "10000",
+    "poolsPerLst": 2,
+    "sizing": "none (fixed amounts)"
+  },
+  "counts": {
+    "routes": 4,
+    "candidatesPerTick": 8,
+    "packages": 5,
+    "objects": 14,
+    "functions": 14,
+    "excluded": 77,
+    "springSuiLstsWithoutLiquidCetusPool": 107,
+    "byProtocol": {
+      "spring_sui": 0,
+      "alphafi": 0,
+      "haedal": 1,
+      "volo": 2,
+      "aftermath": 1
+    },
+    "venues": {
+      "cetus": {
+        "discovered": 58,
+        "passedChecks": 3,
+        "included": 3,
+        "excludedByReason": {
+          "SUI reserve below minimum": 21,
+          "active liquidity 0": 34
+        }
+      },
+      "turbos": {
+        "discovered": "not searched",
+        "included": 0,
+        "reason": "swap_router swaps take vector<Coin<T>>; a registry stage is MoveCalls only (no MakeMoveVec), so no verified template"
+      },
+      "bluefin": {
+        "discovered": "not searched",
+        "included": 0,
+        "reason": "no Bluefin swap template verified in this generator yet (engineering follow-up)"
+      },
+      "momentum": {
+        "discovered": "not searched",
+        "included": 0,
+        "reason": "no Momentum swap template verified in this generator yet (engineering follow-up)"
+      },
+      "aftermath": {
+        "discovered": "not searched",
+        "included": 0,
+        "reason": "Aftermath AMM swaps take a vector-based pool interface; no verified template in this generator"
+      },
+      "deepbook_v3": {
+        "discovered": "not searched",
+        "included": 0,
+        "reason": "DeepBook V3 is the flash lender; LST/SUI books are not listed in the DeepBook registry"
+      }
+    },
+    "flashLenders": {
+      "deepbookRegistryPools": 93,
+      "deepbookSuiPoolsVerified": 42,
+      "used": 1
+    }
+  },
+  "allowedPackages": [
+    "0x126e4cfb051cad744706df590ec399e8c02b6feae195c35b8b496280d5442a62",
+    "0x1575034d2729907aefca1ac757d6ccfcd3fc7e9e77927523c06007d8353ad836",
+    "0x276cc3060ce52f746c711627dcc72fb859d75f0f31f6a0ed4cfe0ff32c7fdacd",
+    "0x68d22cf8bdbcd11ecba1e094922873e4080d4d11133e2443fddda0bfd11dae20",
+    "0xbca0cefe720330e7bb4f2283438b68de6a0e656688db4ac90d61e71fe6151fe8"
+  ],
+  "allowedPackagesEnvLine": "SUI_MEV_ALLOWED_PACKAGES=0x126e4cfb051cad744706df590ec399e8c02b6feae195c35b8b496280d5442a62,0x1575034d2729907aefca1ac757d6ccfcd3fc7e9e77927523c06007d8353ad836,0x276cc3060ce52f746c711627dcc72fb859d75f0f31f6a0ed4cfe0ff32c7fdacd,0x68d22cf8bdbcd11ecba1e094922873e4080d4d11133e2443fddda0bfd11dae20,0xbca0cefe720330e7bb4f2283438b68de6a0e656688db4ac90d61e71fe6151fe8",
+  "flashLender": {
+    "primary": {
+      "object": "0xe05dafb5133bcffb8d59f4e12465dc0e9faeaa05e3e342a08fe135800e3e4407",
+      "side": "base",
+      "vaultSuiMist": "605396776086894",
+      "poolInnerField": "0x5c44ce..7dddb"
+    },
+    "verifiedButUnused": [
+      {
+        "object": "0xb66382..9fc22",
+        "side": "quote",
+        "vaultSuiMist": "143910846580000"
+      },
+      {
+        "object": "0x826eea..dc03f",
+        "side": "base",
+        "vaultSuiMist": "89334831915202"
+      },
+      {
+        "object": "0x81f533..4d08b",
+        "side": "quote",
+        "vaultSuiMist": "9196028458668"
+      },
+      {
+        "object": "0x034f3a..b4fd7",
+        "side": "base",
+        "vaultSuiMist": "5258571439568"
+      },
+      {
+        "object": "0x27c4fd..253e8",
+        "side": "quote",
+        "vaultSuiMist": "3366743462105"
+      },
+      {
+        "object": "0x183df6..809c8",
+        "side": "base",
+        "vaultSuiMist": "2770452223642"
+      },
+      {
+        "object": "0x847529..21d89",
+        "side": "quote",
+        "vaultSuiMist": "668350961365"
+      },
+      {
+        "object": "0xcf8d0d..e5e7c",
+        "side": "quote",
+        "vaultSuiMist": "135805297933"
+      },
+      {
+        "object": "0x93dcd3..2c807",
+        "side": "quote",
+        "vaultSuiMist": "69800672125"
+      },
+      {
+        "object": "0x4937ae..41fe9",
+        "side": "quote",
+        "vaultSuiMist": "65564188110"
+      },
+      {
+        "object": "0xe8e56f..00eec",
+        "side": "quote",
+        "vaultSuiMist": "45192806072"
+      },
+      {
+        "object": "0xb29ef5..2bbc6",
+        "side": "quote",
+        "vaultSuiMist": "20012499199"
+      },
+      {
+        "object": "0xe79016..daa31",
+        "side": "quote",
+        "vaultSuiMist": "19036685131"
+      },
+      {
+        "object": "0x126865..e2af2",
+        "side": "quote",
+        "vaultSuiMist": "17494286250"
+      },
+      {
+        "object": "0x2ce044..87108",
+        "side": "quote",
+        "vaultSuiMist": "16614270515"
+      },
+      {
+        "object": "0xe63ea8..d3ec1",
+        "side": "quote",
+        "vaultSuiMist": "13883230000"
+      },
+      {
+        "object": "0x9bf0ca..a086f",
+        "side": "quote",
+        "vaultSuiMist": "12009065604"
+      },
+      {
+        "object": "0xd90e0a..fc4d8",
+        "side": "quote",
+        "vaultSuiMist": "4364186797"
+      },
+      {
+        "object": "0x1a95a5..eb0cb",
+        "side": "quote",
+        "vaultSuiMist": "2762416374"
+      },
+      {
+        "object": "0xc4679c..b3864",
+        "side": "quote",
+        "vaultSuiMist": "2079098625"
+      },
+      {
+        "object": "0x4fcc82..2153a",
+        "side": "quote",
+        "vaultSuiMist": "1085187500"
+      },
+      {
+        "object": "0x9a4b2d..c928c",
+        "side": "quote",
+        "vaultSuiMist": "1000625000"
+      },
+      {
+        "object": "0x0699c1..43a16",
+        "side": "quote",
+        "vaultSuiMist": "982390000"
+      },
+      {
+        "object": "0xa01557..b0695",
+        "side": "quote",
+        "vaultSuiMist": "102668325"
+      },
+      {
+        "object": "0xbd6543..cae08",
+        "side": "quote",
+        "vaultSuiMist": "50000000"
+      },
+      {
+        "object": "0x2646de..32a8f",
+        "side": "quote",
+        "vaultSuiMist": "23000000"
+      },
+      {
+        "object": "0x1a3da8..98d99",
+        "side": "quote",
+        "vaultSuiMist": "19869837"
+      },
+      {
+        "object": "0xe8df0f..526a8",
+        "side": "quote",
+        "vaultSuiMist": "19682122"
+      },
+      {
+        "object": "0xebe783..86388",
+        "side": "quote",
+        "vaultSuiMist": "11250000"
+      },
+      {
+        "object": "0x00e0d1..eb9f3",
+        "side": "quote",
+        "vaultSuiMist": "1201512"
+      },
+      {
+        "object": "0x732f48..c3e64",
+        "side": "quote",
+        "vaultSuiMist": "12475"
+      },
+      {
+        "object": "0x5f27a0..465e1",
+        "side": "quote",
+        "vaultSuiMist": "125"
+      },
+      {
+        "object": "0x5ada88..26249",
+        "side": "quote",
+        "vaultSuiMist": "0"
+      },
+      {
+        "object": "0x10a65b..3698b",
+        "side": "quote",
+        "vaultSuiMist": "0"
+      },
+      {
+        "object": "0x263bee..a8d29",
+        "side": "quote",
+        "vaultSuiMist": "0"
+      },
+      {
+        "object": "0x74aebb..64c51",
+        "side": "quote",
+        "vaultSuiMist": "0"
+      },
+      {
+        "object": "0xcf6c36..33bb6",
+        "side": "quote",
+        "vaultSuiMist": "0"
+      },
+      {
+        "object": "0xb7e4a8..b1c08",
+        "side": "quote",
+        "vaultSuiMist": "0"
+      },
+      {
+        "object": "0xdac0fb..710c8",
+        "side": "quote",
+        "vaultSuiMist": "0"
+      },
+      {
+        "object": "0xd53462..58b8e",
+        "side": "quote",
+        "vaultSuiMist": "0"
+      },
+      {
+        "object": "0xa180f4..9fec3",
+        "side": "quote",
+        "vaultSuiMist": "0"
+      }
+    ],
+    "unusedReason": "routes carry no `sizing` model, so the producer borrows only from route.flash; NAVI / Scallop / other lenders enter only through sizing.lenders (owner ask 4)"
+  },
+  "packages": [
+    {
+      "address": "0x126e4cfb051cad744706df590ec399e8c02b6feae195c35b8b496280d5442a62",
+      "role": "haedal-latest",
+      "version": 8,
+      "original": "0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d",
+      "source": "Haedal haSUI public constants (hasui package = staking package); Staking discovered by type on chain; packageVersions on chain",
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07"
+    },
+    {
+      "address": "0x1575034d2729907aefca1ac757d6ccfcd3fc7e9e77927523c06007d8353ad836",
+      "role": "aftermath-lst-latest",
+      "version": 2,
+      "original": "0x7f6ce7ade63857c4fd16ef7783fed2dfc4d7fb7e40615abdb653030b76aef0c6",
+      "source": "Aftermath afSUI public constants (staked_sui_vault + afsui packages); Safe / ReferralVault / Treasury taken from the verified function signature; packageVersions on chain",
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07"
+    },
+    {
+      "address": "0x276cc3060ce52f746c711627dcc72fb859d75f0f31f6a0ed4cfe0ff32c7fdacd",
+      "role": "cetus-clmm-latest",
+      "version": 16,
+      "original": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb",
+      "source": "CetusProtocol/cetus-clmm-sui-sdk src/config/mainnet.ts (clmm_pool.package_id, global_config_id); packageVersions(0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb) on chain (the SDK's published_at is older)",
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07"
+    },
+    {
+      "address": "0x68d22cf8bdbcd11ecba1e094922873e4080d4d11133e2443fddda0bfd11dae20",
+      "role": "volo-latest",
+      "version": 2,
+      "original": "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55",
+      "source": "Volo vSUI public constants (cert package; v2 stake_pool upgrade); StakePool / Metadata discovered by type on chain; packageVersions on chain",
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07"
+    },
+    {
+      "address": "0xbca0cefe720330e7bb4f2283438b68de6a0e656688db4ac90d61e71fe6151fe8",
+      "role": "deepbook-v3-latest",
+      "version": 9,
+      "original": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+      "source": "MystenLabs/ts-sdks packages/deepbook-v3/src/utils/constants.ts (mainnetPackageIds); packageVersions(0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809) on chain",
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07"
+    }
+  ],
+  "objects": [
+    {
+      "address": "0x0000000000000000000000000000000000000000000000000000000000000005",
+      "role": "sui-system-state",
+      "type": "0x0000000000000000000000000000000000000000000000000000000000000003::sui_system::SuiSystemState",
+      "source": "Sui framework (0x5)",
+      "checks": [
+        "shared",
+        "type=0x0000000000000000000000000000000000000000000000000000000000000003::sui_system::SuiSystemState"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07",
+      "usedBy": [
+        "lst-haedal-cetus-871d8a-discount",
+        "lst-volo-cetus-6c545e-discount",
+        "lst-volo-cetus-6c545e-premium"
+      ]
+    },
+    {
+      "address": "0x0000000000000000000000000000000000000000000000000000000000000006",
+      "role": "clock",
+      "type": "0x0000000000000000000000000000000000000000000000000000000000000002::clock::Clock",
+      "source": "Sui framework (0x6)",
+      "checks": [
+        "shared",
+        "type=0x0000000000000000000000000000000000000000000000000000000000000002::clock::Clock"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07",
+      "usedBy": [
+        "lst-haedal-cetus-871d8a-discount",
+        "lst-volo-cetus-6c545e-discount",
+        "lst-volo-cetus-6c545e-premium",
+        "lst-aftermath-cetus-a528b2-discount"
+      ]
+    },
+    {
+      "address": "0x2d914e23d82fedef1b5f56a32d5c64bdcc3087ccfea2b4d6ea51a71f587840e5",
+      "role": "volo-stake-pool",
+      "type": "0x68d22cf8bdbcd11ecba1e094922873e4080d4d11133e2443fddda0bfd11dae20::stake_pool::StakePool",
+      "source": "Volo vSUI public constants (cert package; v2 stake_pool upgrade); StakePool / Metadata discovered by type on chain; the only 0x68d22cf8bdbcd11ecba1e094922873e4080d4d11133e2443fddda0bfd11dae20::stake_pool::StakePool",
+      "checks": [
+        "shared",
+        "initialSharedVersion=552477718",
+        "type=0x68d22cf8bdbcd11ecba1e094922873e4080d4d11133e2443fddda0bfd11dae20::stake_pool::StakePool",
+        "manage.paused=false, manage.version=2",
+        "stake/unstake call manage::check_not_paused on StakePool.manage (disassembly); other pause flags read but never checked by them: validator_pool.manage.paused"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07",
+      "usedBy": [
+        "lst-volo-cetus-6c545e-discount",
+        "lst-volo-cetus-6c545e-premium"
+      ]
+    },
+    {
+      "address": "0x2f8f6d5da7f13ea37daa397724280483ed062769813b6f31e9788e59cc88994d",
+      "role": "aftermath-staked-sui-vault",
+      "type": "0x7f6ce7ade63857c4fd16ef7783fed2dfc4d7fb7e40615abdb653030b76aef0c6::staked_sui_vault::StakedSuiVault",
+      "source": "the only object of this type on chain (type taken from request_unstake_atomic's verified signature); Aftermath afSUI public constants (staked_sui_vault + afsui packages); Safe / ReferralVault / Treasury taken from the verified function signature",
+      "checks": [
+        "shared",
+        "initialSharedVersion=32696040",
+        "type=0x7f6ce7ade63857c4fd16ef7783fed2dfc4d7fb7e40615abdb653030b76aef0c6::staked_sui_vault::StakedSuiVault"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07",
+      "usedBy": [
+        "lst-aftermath-cetus-a528b2-discount"
+      ]
+    },
+    {
+      "address": "0x47b224762220393057ebf4f70501b6e657c3e56684737568439a04f80849b2ca",
+      "role": "haedal-staking",
+      "type": "0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d::staking::Staking",
+      "source": "Haedal haSUI public constants (hasui package = staking package); Staking discovered by type on chain; the only 0xbde4ba4c..::staking::Staking",
+      "checks": [
+        "shared",
+        "initialSharedVersion=24060192",
+        "type=0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d::staking::Staking",
+        "pause flags set: none"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07",
+      "usedBy": [
+        "lst-haedal-cetus-871d8a-discount"
+      ]
+    },
+    {
+      "address": "0x4ce9a19b594599536c53edb25d22532f82f18038dc8ef618afd00fbbfb9845ef",
+      "role": "aftermath-referral-vault",
+      "type": "0xb196672db3293fdebdbd4cbea950823ff84805547c7345710a1cf9d0db52938f::referral_vault::ReferralVault",
+      "source": "the only object of this type on chain (type taken from request_unstake_atomic's verified signature); Aftermath afSUI public constants (staked_sui_vault + afsui packages); Safe / ReferralVault / Treasury taken from the verified function signature",
+      "checks": [
+        "shared",
+        "initialSharedVersion=32347696",
+        "type=0xb196672db3293fdebdbd4cbea950823ff84805547c7345710a1cf9d0db52938f::referral_vault::ReferralVault"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07",
+      "usedBy": [
+        "lst-aftermath-cetus-a528b2-discount"
+      ]
+    },
+    {
+      "address": "0x680cd26af32b2bde8d3361e804c53ec1d1cfe24c7f039eb7f549e8dfde389a60",
+      "role": "volo-cert-metadata",
+      "type": "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::Metadata<0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT>",
+      "source": "the only 0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::Metadata<0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT> on chain",
+      "checks": [
+        "shared",
+        "initialSharedVersion=34377055",
+        "type=0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::Metadata<0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT>"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07",
+      "usedBy": [
+        "lst-volo-cetus-6c545e-discount",
+        "lst-volo-cetus-6c545e-premium"
+      ]
+    },
+    {
+      "address": "0x6c545e78638c8c1db7a48b282bb8ca79da107993fcb185f75cedc1f5adb2f535",
+      "role": "cetus-clmm-pool",
+      "type": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::Pool<0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT,0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>",
+      "source": "on-chain objects(filter: type 0x1eabed72..::pool::Pool<CERT, SUI> both orders)",
+      "checks": [
+        "shared",
+        "initialSharedVersion=34395748",
+        "type=0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::Pool<0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT,0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>",
+        "decodeClmmPoolSnapshot(venue cetus): is_pause=false",
+        "fee_rate=100 ppm matches GlobalConfig fee tier for tick_spacing 2",
+        "liquidity=31985656776563613",
+        "reserve SUI=44015606249973 MIST, CERT=16828565425655 (>= 10000 SUI)",
+        "current_sqrt_price=19086016232129842287"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07",
+      "usedBy": [
+        "lst-volo-cetus-6c545e-discount",
+        "lst-volo-cetus-6c545e-premium"
+      ]
+    },
+    {
+      "address": "0x871d8a227114f375170f149f7e9d45be822dd003eba225e83c05ac80828596bc",
+      "role": "cetus-clmm-pool",
+      "type": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::Pool<0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d::hasui::HASUI,0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>",
+      "source": "on-chain objects(filter: type 0x1eabed72..::pool::Pool<HASUI, SUI> both orders)",
+      "checks": [
+        "shared",
+        "initialSharedVersion=29297877",
+        "type=0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::Pool<0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d::hasui::HASUI,0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>",
+        "decodeClmmPoolSnapshot(venue cetus): is_pause=false",
+        "fee_rate=100 ppm matches GlobalConfig fee tier for tick_spacing 2",
+        "liquidity=2127582613307372989",
+        "reserve SUI=1528009114540976 MIST, HASUI=1511499430136588 (>= 10000 SUI)",
+        "current_sqrt_price=19210365891170809614"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07",
+      "usedBy": [
+        "lst-haedal-cetus-871d8a-discount"
+      ]
+    },
+    {
+      "address": "0xa528b26eae41bcfca488a9feaa3dca614b2a1d9b9b5c78c256918ced051d4c50",
+      "role": "cetus-clmm-pool",
+      "type": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::Pool<0xf325ce1300e8dac124071d3152c5c5ee6174914f8bc2161e88329cf579246efc::afsui::AFSUI,0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>",
+      "source": "on-chain objects(filter: type 0x1eabed72..::pool::Pool<AFSUI, SUI> both orders)",
+      "checks": [
+        "shared",
+        "initialSharedVersion=34566974",
+        "type=0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::Pool<0xf325ce1300e8dac124071d3152c5c5ee6174914f8bc2161e88329cf579246efc::afsui::AFSUI,0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>",
+        "decodeClmmPoolSnapshot(venue cetus): is_pause=false",
+        "fee_rate=100 ppm matches GlobalConfig fee tier for tick_spacing 2",
+        "liquidity=2244166901151896",
+        "reserve SUI=12620832687401 MIST, AFSUI=6703611012123 (>= 10000 SUI)",
+        "current_sqrt_price=19118921985045048213"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07",
+      "usedBy": [
+        "lst-aftermath-cetus-a528b2-discount"
+      ]
+    },
+    {
+      "address": "0xd2b95022244757b0ab9f74e2ee2fb2c3bf29dce5590fa6993a85d64bd219d7e8",
+      "role": "aftermath-treasury",
+      "type": "0xceb3b6f35b71dbd0296cd96f8c00959c230854c7797294148b413094b9621b0e::treasury::Treasury",
+      "source": "the only object of this type on chain (type taken from request_unstake_atomic's verified signature); Aftermath afSUI public constants (staked_sui_vault + afsui packages); Safe / ReferralVault / Treasury taken from the verified function signature",
+      "checks": [
+        "shared",
+        "initialSharedVersion=32347697",
+        "type=0xceb3b6f35b71dbd0296cd96f8c00959c230854c7797294148b413094b9621b0e::treasury::Treasury"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07",
+      "usedBy": [
+        "lst-aftermath-cetus-a528b2-discount"
+      ]
+    },
+    {
+      "address": "0xdaa46292632c3c4d8f31f23ea0f9b36a28ff3677e9684980e4438403a67a3d8f",
+      "role": "cetus-global-config",
+      "type": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::config::GlobalConfig",
+      "source": "CetusProtocol/cetus-clmm-sui-sdk src/config/mainnet.ts (clmm_pool.package_id, global_config_id); the only object of type 0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::config::GlobalConfig on chain",
+      "checks": [
+        "shared",
+        "initialSharedVersion=1574190",
+        "type=0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::config::GlobalConfig",
+        "package_version=15; latest package checked_package_version accepts it (16 >= 15)"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07",
+      "usedBy": [
+        "lst-haedal-cetus-871d8a-discount",
+        "lst-volo-cetus-6c545e-discount",
+        "lst-volo-cetus-6c545e-premium",
+        "lst-aftermath-cetus-a528b2-discount"
+      ]
+    },
+    {
+      "address": "0xe05dafb5133bcffb8d59f4e12465dc0e9faeaa05e3e342a08fe135800e3e4407",
+      "role": "deepbook-v3-flash-pool",
+      "type": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809::pool::Pool<0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI,0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC>",
+      "source": "DeepBook registry af1619 pools bag (PoolKey sui::SUI/usdc::USDC); verified on chain",
+      "checks": [
+        "shared",
+        "initialSharedVersion=389750322",
+        "type=0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809::pool::Pool<0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI,0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC>",
+        "PoolInner allowed_versions=[2,3,4,5,6,8,9] includes latest v9",
+        "registered_pool=true",
+        "vault.base_balance=605396776086894 MIST SUI",
+        "flash fee: DeepBook V3 flash loans carry no fee (return_flashloan takes exactly the borrowed coin)"
+      ],
+      "flash": {
+        "side": "base",
+        "vaultSuiMist": "605396776086894",
+        "poolInnerField": "0x5c44ce..7dddb"
+      },
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07",
+      "usedBy": [
+        "lst-haedal-cetus-871d8a-discount",
+        "lst-volo-cetus-6c545e-discount",
+        "lst-volo-cetus-6c545e-premium",
+        "lst-aftermath-cetus-a528b2-discount"
+      ]
+    },
+    {
+      "address": "0xeb685899830dd5837b47007809c76d91a098d52aabbf61e8ac467c59e5cc4610",
+      "role": "aftermath-afsui-safe",
+      "type": "0x0b572349baf4526c92c4e5242306e07a1658fa329ae93d1b9db0fc38b8a592bb::safe::Safe<0x0000000000000000000000000000000000000000000000000000000000000002::coin::TreasuryCap<0xf325ce1300e8dac124071d3152c5c5ee6174914f8bc2161e88329cf579246efc::afsui::AFSUI>>",
+      "source": "the only object of this type on chain (type taken from request_unstake_atomic's verified signature); Aftermath afSUI public constants (staked_sui_vault + afsui packages); Safe / ReferralVault / Treasury taken from the verified function signature",
+      "checks": [
+        "shared",
+        "initialSharedVersion=32347695",
+        "type=0x0b572349baf4526c92c4e5242306e07a1658fa329ae93d1b9db0fc38b8a592bb::safe::Safe<0x0000000000000000000000000000000000000000000000000000000000000002::coin::TreasuryCap<0xf325ce1300e8dac124071d3152c5c5ee6174914f8bc2161e88329cf579246efc::afsui::AFSUI>>"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07",
+      "usedBy": [
+        "lst-aftermath-cetus-a528b2-discount"
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "target": "0x059f94..e2700::liquid_staking::mint",
+      "role": "lst-mint",
+      "visibility": "PUBLIC",
+      "isEntry": false,
+      "parameters": [
+        "&mut 0xc35ee7fee75782806890cf8ed8536b52b4ba0ace0fb46b944f1155cc5945baa3::liquid_staking::LiquidStakingInfo<$0>",
+        "&mut 0x0000000000000000000000000000000000000000000000000000000000000003::sui_system::SuiSystemState",
+        "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>",
+        "&mut 0x0000000000000000000000000000000000000000000000000000000000000002::tx_context::TxContext"
+      ],
+      "returns": [
+        "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<$0>"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07"
+    },
+    {
+      "target": "0x059f94..e2700::liquid_staking::redeem",
+      "role": "lst-redeem",
+      "visibility": "PUBLIC",
+      "isEntry": false,
+      "parameters": [
+        "&mut 0xc35ee7fee75782806890cf8ed8536b52b4ba0ace0fb46b944f1155cc5945baa3::liquid_staking::LiquidStakingInfo<$0>",
+        "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<$0>",
+        "&mut 0x0000000000000000000000000000000000000000000000000000000000000003::sui_system::SuiSystemState",
+        "&mut 0x0000000000000000000000000000000000000000000000000000000000000002::tx_context::TxContext"
+      ],
+      "returns": [
+        "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07"
+    },
+    {
+      "target": "0x126e4cfb051cad744706df590ec399e8c02b6feae195c35b8b496280d5442a62::staking::request_unstake_instant_coin",
+      "role": "lst-redeem",
+      "visibility": "PUBLIC",
+      "isEntry": false,
+      "parameters": [
+        "&mut 0x0000000000000000000000000000000000000000000000000000000000000003::sui_system::SuiSystemState",
+        "&mut 0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d::staking::Staking",
+        "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d::hasui::HASUI>",
+        "&mut 0x0000000000000000000000000000000000000000000000000000000000000002::tx_context::TxContext"
+      ],
+      "returns": [
+        "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07"
+    },
+    {
+      "target": "0x1575034d2729907aefca1ac757d6ccfcd3fc7e9e77927523c06007d8353ad836::staked_sui_vault::request_unstake_atomic",
+      "role": "lst-redeem",
+      "visibility": "PUBLIC",
+      "isEntry": false,
+      "parameters": [
+        "&mut 0x7f6ce7ade63857c4fd16ef7783fed2dfc4d7fb7e40615abdb653030b76aef0c6::staked_sui_vault::StakedSuiVault",
+        "&0x0b572349baf4526c92c4e5242306e07a1658fa329ae93d1b9db0fc38b8a592bb::safe::Safe<0x0000000000000000000000000000000000000000000000000000000000000002::coin::TreasuryCap<0xf325ce1300e8dac124071d3152c5c5ee6174914f8bc2161e88329cf579246efc::afsui::AFSUI>>",
+        "&0xb196672db3293fdebdbd4cbea950823ff84805547c7345710a1cf9d0db52938f::referral_vault::ReferralVault",
+        "&mut 0xceb3b6f35b71dbd0296cd96f8c00959c230854c7797294148b413094b9621b0e::treasury::Treasury",
+        "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0xf325ce1300e8dac124071d3152c5c5ee6174914f8bc2161e88329cf579246efc::afsui::AFSUI>",
+        "&mut 0x0000000000000000000000000000000000000000000000000000000000000002::tx_context::TxContext"
+      ],
+      "returns": [
+        "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07"
+    },
+    {
+      "target": "0x276cc3060ce52f746c711627dcc72fb859d75f0f31f6a0ed4cfe0ff32c7fdacd::pool::flash_swap",
+      "role": "dex-swap",
+      "visibility": "PUBLIC",
+      "isEntry": false,
+      "parameters": [
+        "&0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::config::GlobalConfig",
+        "&mut 0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::Pool<$0, $1>",
+        "bool",
+        "bool",
+        "u64",
+        "u128",
+        "&0x0000000000000000000000000000000000000000000000000000000000000002::clock::Clock"
+      ],
+      "returns": [
+        "0x0000000000000000000000000000000000000000000000000000000000000002::balance::Balance<$0>",
+        "0x0000000000000000000000000000000000000000000000000000000000000002::balance::Balance<$1>",
+        "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::FlashSwapReceipt<$0, $1>"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07"
+    },
+    {
+      "target": "0x276cc3060ce52f746c711627dcc72fb859d75f0f31f6a0ed4cfe0ff32c7fdacd::pool::repay_flash_swap",
+      "role": "dex-swap",
+      "visibility": "PUBLIC",
+      "isEntry": false,
+      "parameters": [
+        "&0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::config::GlobalConfig",
+        "&mut 0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::Pool<$0, $1>",
+        "0x0000000000000000000000000000000000000000000000000000000000000002::balance::Balance<$0>",
+        "0x0000000000000000000000000000000000000000000000000000000000000002::balance::Balance<$1>",
+        "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::FlashSwapReceipt<$0, $1>"
+      ],
+      "returns": [],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07"
+    },
+    {
+      "target": "0x47c4b6..e19ab::liquid_staking::mint",
+      "role": "lst-mint",
+      "visibility": "PUBLIC",
+      "isEntry": false,
+      "parameters": [
+        "&mut 0xb0575765166030556a6eafd3b1b970eba8183ff748860680245b9edd41c716e7::liquid_staking::LiquidStakingInfo<$0>",
+        "&mut 0x0000000000000000000000000000000000000000000000000000000000000003::sui_system::SuiSystemState",
+        "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>",
+        "&mut 0x0000000000000000000000000000000000000000000000000000000000000002::tx_context::TxContext"
+      ],
+      "returns": [
+        "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<$0>"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07"
+    },
+    {
+      "target": "0x47c4b6..e19ab::liquid_staking::redeem",
+      "role": "lst-redeem",
+      "visibility": "PUBLIC",
+      "isEntry": false,
+      "parameters": [
+        "&mut 0xb0575765166030556a6eafd3b1b970eba8183ff748860680245b9edd41c716e7::liquid_staking::LiquidStakingInfo<$0>",
+        "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<$0>",
+        "&mut 0x0000000000000000000000000000000000000000000000000000000000000003::sui_system::SuiSystemState",
+        "&mut 0x0000000000000000000000000000000000000000000000000000000000000002::tx_context::TxContext"
+      ],
+      "returns": [
+        "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07"
+    },
+    {
+      "target": "0x68d22cf8bdbcd11ecba1e094922873e4080d4d11133e2443fddda0bfd11dae20::stake_pool::stake",
+      "role": "lst-mint",
+      "visibility": "PUBLIC",
+      "isEntry": false,
+      "parameters": [
+        "&mut 0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::stake_pool::StakePool",
+        "&mut 0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::Metadata<0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT>",
+        "&mut 0x0000000000000000000000000000000000000000000000000000000000000003::sui_system::SuiSystemState",
+        "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>",
+        "&mut 0x0000000000000000000000000000000000000000000000000000000000000002::tx_context::TxContext"
+      ],
+      "returns": [
+        "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT>"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07"
+    },
+    {
+      "target": "0x68d22cf8bdbcd11ecba1e094922873e4080d4d11133e2443fddda0bfd11dae20::stake_pool::unstake",
+      "role": "lst-redeem",
+      "visibility": "PUBLIC",
+      "isEntry": false,
+      "parameters": [
+        "&mut 0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::stake_pool::StakePool",
+        "&mut 0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::Metadata<0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT>",
+        "&mut 0x0000000000000000000000000000000000000000000000000000000000000003::sui_system::SuiSystemState",
+        "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT>",
+        "&mut 0x0000000000000000000000000000000000000000000000000000000000000002::tx_context::TxContext"
+      ],
+      "returns": [
+        "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07"
+    },
+    {
+      "target": "0xbca0cefe720330e7bb4f2283438b68de6a0e656688db4ac90d61e71fe6151fe8::pool::borrow_flashloan_base",
+      "role": "flash-borrow",
+      "visibility": "PUBLIC",
+      "isEntry": false,
+      "parameters": [
+        "&mut 0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809::pool::Pool<$0, $1>",
+        "u64",
+        "&mut 0x0000000000000000000000000000000000000000000000000000000000000002::tx_context::TxContext"
+      ],
+      "returns": [
+        "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<$0>",
+        "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809::vault::FlashLoan"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07"
+    },
+    {
+      "target": "0xbca0cefe720330e7bb4f2283438b68de6a0e656688db4ac90d61e71fe6151fe8::pool::borrow_flashloan_quote",
+      "role": "flash-borrow",
+      "visibility": "PUBLIC",
+      "isEntry": false,
+      "parameters": [
+        "&mut 0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809::pool::Pool<$0, $1>",
+        "u64",
+        "&mut 0x0000000000000000000000000000000000000000000000000000000000000002::tx_context::TxContext"
+      ],
+      "returns": [
+        "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<$1>",
+        "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809::vault::FlashLoan"
+      ],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07"
+    },
+    {
+      "target": "0xbca0cefe720330e7bb4f2283438b68de6a0e656688db4ac90d61e71fe6151fe8::pool::return_flashloan_base",
+      "role": "flash-repay",
+      "visibility": "PUBLIC",
+      "isEntry": false,
+      "parameters": [
+        "&mut 0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809::pool::Pool<$0, $1>",
+        "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<$0>",
+        "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809::vault::FlashLoan"
+      ],
+      "returns": [],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07"
+    },
+    {
+      "target": "0xbca0cefe720330e7bb4f2283438b68de6a0e656688db4ac90d61e71fe6151fe8::pool::return_flashloan_quote",
+      "role": "flash-repay",
+      "visibility": "PUBLIC",
+      "isEntry": false,
+      "parameters": [
+        "&mut 0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809::pool::Pool<$0, $1>",
+        "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<$1>",
+        "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809::vault::FlashLoan"
+      ],
+      "returns": [],
+      "checkpoint": "353292926",
+      "verifiedOn": "2026-12-07"
+    }
+  ],
+  "frameworkCalls": [
+    "0x2::coin::value",
+    "0x2::coin::into_balance",
+    "0x2::coin::from_balance",
+    "0x2::balance::zero",
+    "0x2::balance::destroy_zero"
+  ],
+  "hints": [
+    {
+      "protocol": "deepbook",
+      "field": "package",
+      "id": "0xbca0cefe720330e7bb4f2283438b68de6a0e656688db4ac90d61e71fe6151fe8",
+      "check": "package lineage 0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809: 9 versions, latest v9 0xbca0cefe720330e7bb4f2283438b68de6a0e656688db4ac90d61e71fe6151fe8"
+    },
+    {
+      "protocol": "deepbook",
+      "field": "registry",
+      "id": "0xaf16199a2dff736e9f07a845f23c5da6df6f756eddb631aed9d24a93efc4549d",
+      "check": "shared 0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809::registry::Registry"
+    },
+    {
+      "protocol": "cetus",
+      "field": "package",
+      "id": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb",
+      "check": "package lineage 0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb: latest v16 0x276cc3060ce52f746c711627dcc72fb859d75f0f31f6a0ed4cfe0ff32c7fdacd"
+    },
+    {
+      "protocol": "cetus",
+      "field": "globalConfig",
+      "id": "0xdaa46292632c3c4d8f31f23ea0f9b36a28ff3677e9684980e4438403a67a3d8f",
+      "check": "shared 0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::config::GlobalConfig, the only object of that type"
+    },
+    {
+      "protocol": "spring_sui",
+      "field": "registryTable",
+      "id": "0x06d6b6881ef14ad1a8cc29d1f97ba3397ecea56af5afa0642093e981b1fda3f4",
+      "check": "285 registry entries (coin type -> LiquidStakingInfo) read"
+    },
+    {
+      "protocol": "spring_sui",
+      "field": "package",
+      "id": "0xb0575765166030556a6eafd3b1b970eba8183ff748860680245b9edd41c716e7",
+      "check": "package lineage 0xb0575765166030556a6eafd3b1b970eba8183ff748860680245b9edd41c716e7: latest v10 0x47c4b6..e19ab; mint / redeem verified"
+    },
+    {
+      "protocol": "alphafi",
+      "field": "coinType",
+      "id": "0xd1b72982e40348d069bb1ff701e634c117bb5f741f44dff91e472d3b01461e55",
+      "check": "coin package of 0xc35ee7fee75782806890cf8ed8536b52b4ba0ace0fb46b944f1155cc5945baa3::liquid_staking::LiquidStakingInfo<0xd1b72982e40348d069bb1ff701e634c117bb5f741f44dff91e472d3b01461e55::stsui::STSUI>"
+    },
+    {
+      "protocol": "alphafi",
+      "field": "package",
+      "id": "0xc35ee7fee75782806890cf8ed8536b52b4ba0ace0fb46b944f1155cc5945baa3",
+      "check": "package lineage 0xc35ee7fee75782806890cf8ed8536b52b4ba0ace0fb46b944f1155cc5945baa3: latest v2 0x059f94..e2700; mint / redeem verified"
+    },
+    {
+      "protocol": "haedal",
+      "field": "package",
+      "id": "0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d",
+      "check": "package lineage 0xbde4ba4c2e274a60ce15c1cfff9e5c42e41654ac8b6d906a57efa4bd3c29f47d: latest v8 0x126e4cfb051cad744706df590ec399e8c02b6feae195c35b8b496280d5442a62; Staking 0x47b224762220393057ebf4f70501b6e657c3e56684737568439a04f80849b2ca"
+    },
+    {
+      "protocol": "volo",
+      "field": "package",
+      "id": "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55",
+      "check": "package lineage 0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55: latest v2 0x68d22cf8bdbcd11ecba1e094922873e4080d4d11133e2443fddda0bfd11dae20"
+    },
+    {
+      "protocol": "aftermath",
+      "field": "package",
+      "id": "0x7f6ce7ade63857c4fd16ef7783fed2dfc4d7fb7e40615abdb653030b76aef0c6",
+      "check": "package lineage 0x7f6ce7ade63857c4fd16ef7783fed2dfc4d7fb7e40615abdb653030b76aef0c6: latest v2 0x1575034d2729907aefca1ac757d6ccfcd3fc7e9e77927523c06007d8353ad836"
+    },
+    {
+      "protocol": "aftermath",
+      "field": "afsuiPackage",
+      "id": "0xf325ce1300e8dac124071d3152c5c5ee6174914f8bc2161e88329cf579246efc",
+      "check": "coin package of 0xf325ce1300e8dac124071d3152c5c5ee6174914f8bc2161e88329cf579246efc::afsui::AFSUI in request_unstake_atomic's verified signature"
+    }
+  ],
+  "excluded": [
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "UPSUI",
+      "object": "0x634fb7..4873d",
+      "reason": "SUI reserve 2552300382 MIST < 10000 SUI"
+    },
+    {
+      "kind": "lst",
+      "protocol": "spring_sui",
+      "coinType": "0xe68fad..0f404::upsui::UPSUI",
+      "reason": "no Cetus UPSUI/SUI pool with >= 10000 SUI on its SUI side (1 found)"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "PUMPKIN_SUI",
+      "object": "0x2b66d7..29ba6",
+      "reason": "SUI reserve 1230447932 MIST < 10000 SUI"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "PUMPKIN_SUI",
+      "object": "0x2d9c6c..c7274",
+      "reason": "SUI reserve 519176205 MIST < 10000 SUI"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "PUMPKIN_SUI",
+      "object": "0xa7521e..7a298",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "PUMPKIN_SUI",
+      "object": "0xb8f732..de6af",
+      "reason": "SUI reserve 529354172 MIST < 10000 SUI"
+    },
+    {
+      "kind": "lst",
+      "protocol": "spring_sui",
+      "coinType": "0xdf2910..abe21::pumpkin_sui::PUMPKIN_SUI",
+      "reason": "no Cetus PUMPKIN_SUI/SUI pool with >= 10000 SUI on its SUI side (4 found)"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "OINK_SUI",
+      "object": "0x65f15e..b3d17",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "OINK_SUI",
+      "object": "0x9302e9..31dc5",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "lst",
+      "protocol": "spring_sui",
+      "coinType": "0x820ad3..f9d0e::oink_sui::OINK_SUI",
+      "reason": "no Cetus OINK_SUI/SUI pool with >= 10000 SUI on its SUI side (2 found)"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "WEST_SUI",
+      "object": "0xd72401..1b10b",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "lst",
+      "protocol": "spring_sui",
+      "coinType": "0x0dc0ac..7a3af::west_sui::WEST_SUI",
+      "reason": "no Cetus WEST_SUI/SUI pool with >= 10000 SUI on its SUI side (1 found)"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "O_SUI",
+      "object": "0xc1add0..58ef9",
+      "reason": "SUI reserve 216870303 MIST < 10000 SUI"
+    },
+    {
+      "kind": "lst",
+      "protocol": "spring_sui",
+      "coinType": "0x5a7153..3c267::o_sui::O_SUI",
+      "reason": "no Cetus O_SUI/SUI pool with >= 10000 SUI on its SUI side (1 found)"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "KSUI",
+      "object": "0xd3599f..5e933",
+      "reason": "SUI reserve 1716380828 MIST < 10000 SUI"
+    },
+    {
+      "kind": "lst",
+      "protocol": "spring_sui",
+      "coinType": "0x41ff22..c0ad4::ksui::KSUI",
+      "reason": "no Cetus KSUI/SUI pool with >= 10000 SUI on its SUI side (1 found)"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "X_SUI",
+      "object": "0x534129..f7fbf",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "X_SUI",
+      "object": "0x80b2c2..b65e2",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "X_SUI",
+      "object": "0xa23065..d0b73",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "X_SUI",
+      "object": "0xc00d6b..6c87e",
+      "reason": "SUI reserve 7455347517 MIST < 10000 SUI"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "X_SUI",
+      "object": "0xddcb8d..687f8",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "lst",
+      "protocol": "spring_sui",
+      "coinType": "0x2b6602..6c717::x_sui::X_SUI",
+      "reason": "no Cetus X_SUI/SUI pool with >= 10000 SUI on its SUI side (5 found)"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "FL_SUI",
+      "object": "0x1f7790..579f6",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "FL_SUI",
+      "object": "0xe4b9a5..165eb",
+      "reason": "SUI reserve 85485 MIST < 10000 SUI"
+    },
+    {
+      "kind": "lst",
+      "protocol": "spring_sui",
+      "coinType": "0xaded77..0fd52::fl_sui::FL_SUI",
+      "reason": "no Cetus FL_SUI/SUI pool with >= 10000 SUI on its SUI side (2 found)"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "MOT_SUI",
+      "object": "0x1459ee..55274",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "lst",
+      "protocol": "spring_sui",
+      "coinType": "0x5dc1f8..52f58::mot_sui::MOT_SUI",
+      "reason": "no Cetus MOT_SUI/SUI pool with >= 10000 SUI on its SUI side (1 found)"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "SCA_SUI",
+      "object": "0x7e4bc5..74cde",
+      "reason": "SUI reserve 270772130 MIST < 10000 SUI"
+    },
+    {
+      "kind": "lst",
+      "protocol": "spring_sui",
+      "coinType": "0xda008a..336b2::sca_sui::SCA_SUI",
+      "reason": "no Cetus SCA_SUI/SUI pool with >= 10000 SUI on its SUI side (1 found)"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "JUG_SUI",
+      "object": "0xc7b842..e97cf",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "lst",
+      "protocol": "spring_sui",
+      "coinType": "0xb2d912..8fc78::jug_sui::JUG_SUI",
+      "reason": "no Cetus JUG_SUI/SUI pool with >= 10000 SUI on its SUI side (1 found)"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "YAP_SUI",
+      "object": "0x29129a..88752",
+      "reason": "SUI reserve 5026752184 MIST < 10000 SUI"
+    },
+    {
+      "kind": "lst",
+      "protocol": "spring_sui",
+      "coinType": "0x83f1bb..17d65::yap_sui::YAP_SUI",
+      "reason": "no Cetus YAP_SUI/SUI pool with >= 10000 SUI on its SUI side (1 found)"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "MSUI",
+      "object": "0x5c1674..edd4e",
+      "reason": "SUI reserve 2196650072 MIST < 10000 SUI"
+    },
+    {
+      "kind": "lst",
+      "protocol": "spring_sui",
+      "coinType": "0x922d15..b274f::msui::MSUI",
+      "reason": "no Cetus MSUI/SUI pool with >= 10000 SUI on its SUI side (1 found)"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "FUD_SUI",
+      "object": "0xdafc7b..74b06",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "FUD_SUI",
+      "object": "0xdcf94e..b236a",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "lst",
+      "protocol": "spring_sui",
+      "coinType": "0x023581..0f603::fud_sui::FUD_SUI",
+      "reason": "no Cetus FUD_SUI/SUI pool with >= 10000 SUI on its SUI side (2 found)"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "I_SUI",
+      "object": "0x181e65..85a6d",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "I_SUI",
+      "object": "0x1a4850..74e94",
+      "reason": "SUI reserve 22070099098 MIST < 10000 SUI"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "I_SUI",
+      "object": "0x4d60d1..26aad",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "I_SUI",
+      "object": "0x6546c7..e4a80",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "I_SUI",
+      "object": "0x674338..66d6f",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "lst",
+      "protocol": "spring_sui",
+      "coinType": "0x285b49..f2c29::i_sui::I_SUI",
+      "reason": "no Cetus I_SUI/SUI pool with >= 10000 SUI on its SUI side (5 found)"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "NOFEE_SUI",
+      "object": "0x2c6e15..047b8",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "lst",
+      "protocol": "spring_sui",
+      "coinType": "0x449757..6e373::nofee_sui::NOFEE_SUI",
+      "reason": "no Cetus NOFEE_SUI/SUI pool with >= 10000 SUI on its SUI side (1 found)"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "TREVIN_SUI",
+      "object": "0xcd962e..42239",
+      "reason": "SUI reserve 1642924913 MIST < 10000 SUI"
+    },
+    {
+      "kind": "lst",
+      "protocol": "spring_sui",
+      "coinType": "0x502867..1c7fa::trevin_sui::TREVIN_SUI",
+      "reason": "no Cetus TREVIN_SUI/SUI pool with >= 10000 SUI on its SUI side (1 found)"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "SPRING_SUI",
+      "object": "0x1cfff7..cb13a",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "SPRING_SUI",
+      "object": "0x5c5e87..66f3a",
+      "reason": "SUI reserve 120173200627 MIST < 10000 SUI"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "SPRING_SUI",
+      "object": "0x7052f5..7e07e",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "SPRING_SUI",
+      "object": "0x9a4ef0..8711c",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "lst",
+      "protocol": "spring_sui",
+      "coinType": "0x835568..ef4bf::spring_sui::SPRING_SUI",
+      "reason": "no Cetus SPRING_SUI/SUI pool with >= 10000 SUI on its SUI side (4 found)"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "STSUI",
+      "object": "0x134edd..e25a7",
+      "reason": "SUI reserve 49387672221 MIST < 10000 SUI"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "STSUI",
+      "object": "0xb5c52a..bfa89",
+      "reason": "SUI reserve 80460830 MIST < 10000 SUI"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "STSUI",
+      "object": "0xdbe722..02e10",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "STSUI",
+      "object": "0xe02d02..6857a",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "lst",
+      "protocol": "alphafi",
+      "coinType": "0xd1b72982e40348d069bb1ff701e634c117bb5f741f44dff91e472d3b01461e55::stsui::STSUI",
+      "reason": "no Cetus STSUI/SUI pool with >= 10000 SUI on its SUI side (4 found)"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "HASUI",
+      "object": "0x14e76f..edd88",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "HASUI",
+      "object": "0x2537d3..9e013",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "HASUI",
+      "object": "0x30996f..96fb2",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "HASUI",
+      "object": "0x354942..23cc9",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "HASUI",
+      "object": "0x3a0b87..1d388",
+      "reason": "SUI reserve 39951362387 MIST < 10000 SUI"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "HASUI",
+      "object": "0x413cb7..84988",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "HASUI",
+      "object": "0x56c075..4f747",
+      "reason": "SUI reserve 1002666930 MIST < 10000 SUI"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "HASUI",
+      "object": "0x97ddf1..cf3ab",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "HASUI",
+      "object": "0xa6bd09..eb7b8",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "HASUI",
+      "object": "0xda2311..5d407",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "route-direction",
+      "protocol": "haedal",
+      "direction": "premium",
+      "reason": "staking::request_stake_coin takes a validator address; choosing one is an owner decision"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "CERT",
+      "object": "0x0d5398..4efe6",
+      "reason": "SUI reserve 2307685 MIST < 10000 SUI"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "CERT",
+      "object": "0x11999c..fb56c",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "CERT",
+      "object": "0x22db6d..542e6",
+      "reason": "SUI reserve 2607809861 MIST < 10000 SUI"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "CERT",
+      "object": "0x48ab2d..5fe8a",
+      "reason": "SUI reserve 20647959452 MIST < 10000 SUI"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "CERT",
+      "object": "0xe6441f..6ed24",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "dex-pool",
+      "venue": "cetus",
+      "lst": "CERT",
+      "object": "0xfd3c03..46290",
+      "reason": "active liquidity 0"
+    },
+    {
+      "kind": "route-direction",
+      "protocol": "aftermath",
+      "direction": "premium",
+      "reason": "staked_sui_vault::request_stake takes a validator address; choosing one is an owner decision"
+    },
+    {
+      "kind": "lst",
+      "protocol": "spring_sui",
+      "reason": "empty LST (total_sui_supply or LST supply is 0) in the SpringSui registry",
+      "count": 178
+    }
+  ],
+  "dryLoad": {
+    "candidates": 8,
+    "signablePtbs": 8,
+    "commandsPerPtb": [
+      15
+    ]
+  },
+  "ownerAsks": [
+    "Borrow sizes: every route uses fixed flash amounts 10 SUI / 100 SUI (no sizing model, no maxBorrow). Raise only by owner decision.",
+    "Profit floor: minProfitUnits = 50000000 MIST (0.05 SUI) per route, equal to the keeper's default SUI_MEV_MAX_GAS_BUDGET_MIST. SUI_MEV_MIN_NET_PROFIT_MIST stays at its default.",
+    "Trade vs watch: every route ships enabled so the DISARMED keeper scans and simulates it; arming (SUI_MEV_LIVE_ARMED=1) is the only switch that trades. Set \"enabled\": false on any route the owner wants watched only.",
+    "Sizing ladder / extra lenders (NAVI, Scallop, a second DeepBook pool): not added. They need a per-route `sizing` model and lender borrow/repay encodings; owner to approve before any route borrows from more than one lender.",
+    "Haedal and Aftermath premium routes (mint then sell) need a validator address for request_stake_coin / request_stake; owner to choose one (or leave discount-only).",
+    "Gates: routes carry no pre-simulation price gate, so every tick simulates routes x amounts candidates. A redemption-rate vs sqrt_price^2 gate would cut that load; its fee margins are an owner call.",
+    "Not yet simulated: this run made read-only calls only. The first disarmed scan with a funded operator (SUI_MEV_OPERATOR >= SUI_MEV_MIN_OPERATOR_MIST) is the first simulation of these PTBs; expect most candidates to fail the 0.05 SUI floor in a calm market."
+  ]
+}

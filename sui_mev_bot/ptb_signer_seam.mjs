@@ -148,7 +148,9 @@ export function enforceLiveArmingPreflight(env = process.env) {
   } catch {
     problems.push('INVALID_PACKAGE_ALLOWLIST');
   }
-  if (!registry && allowed.size === 0) problems.push('PACKAGE_ALLOWLIST_REQUIRED');
+  // W69 round 2: armed always needs the operator's package PIN, registry or not. A registry never widens it; the armed
+  // CLI refuses to start (REGISTRY_PACKAGE_NOT_ALLOWLISTED) if an enabled route or lender pair needs a package outside it.
+  if (allowed.size === 0) problems.push('PACKAGE_ALLOWLIST_REQUIRED');
   if (problems.length) throw new SuiLiveArmViolationError(`Sui live arming refused: ${[...new Set(problems)].join(', ')}`);
   return Object.freeze({ armed: true, operator, treasury });
 }
