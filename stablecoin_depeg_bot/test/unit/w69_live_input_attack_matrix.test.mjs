@@ -1,9 +1,9 @@
 /**
- * W69 live-input attack matrix, stablecoin_depeg_bot (Lane B). w69/fix-depeg-trust closes 5 of the 7 cells #810 committed
- * as ACCEPTED: the scan block is pinned by hash on >= 2 providers with the header (hash, time, base fee) taken only
- * where they agree (pinQuorumBlock), and pool and lender state are read at that hash on every provider and compared
- * (callManyQuorum). The 2 SINGLE_PROVIDER cells (one provider behind every URL) stay ACCEPTED until the armed preflight
- * and signerHeadGate land (stacked PR).
+ * W69 live-input attack matrix, stablecoin_depeg_bot (Lane B). The 7 cells #810 committed as ACCEPTED are closed by
+ * w69/fix-depeg-trust: the armed two-provider preflight on both planes (ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS /
+ * ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS), the scan block pinned by hash on >= 2 providers with the header (hash, time,
+ * base fee) taken only where they agree (pinQuorumBlock), pool and lender state read at that hash on every provider and
+ * compared (callManyQuorum), and keepers_evm signerHeadGate before the signer.
  *
  * Every live on-chain reader of this bot against every attack class of tests/node/live_input_attack_sim.mjs. Rows:
  *   1. the pool scan (scanStableDepegs: PSM tin / tout / pocket + CLMM slot0 / liquidity / fee, head + fee read) as
@@ -29,7 +29,7 @@ import { main } from "../../depeg_runner.mjs";
 import { scanStableDepegs } from "../../psm_depeg_scanner.mjs";
 import { FN_BALANCE_OF, FN_FEE, FN_LIQUIDITY, FN_PSM_TIN, FN_PSM_TOUT, FN_SLOT0, isqrt, makeFailoverRpc, selector } from "../../rpc_safety.mjs";
 import {
-  EvmRevert, GWEI, TransportDown, accepted, addrWord, contract, createEvmNode, createEvmWorld, defineAttackMatrix, evmFetch, evmPersona, hexWords, na, outcome, refused,
+  EvmRevert, GWEI, TransportDown, addrWord, contract, createEvmNode, createEvmWorld, defineAttackMatrix, evmFetch, evmPersona, hexWords, na, outcome, refused,
 } from "../../../tests/node/live_input_attack_sim.mjs";
 
 const T0 = 1_800_000_000; // the cycle clock (s); every honest head is 2 s old
@@ -240,21 +240,6 @@ const honestRun = (world, opts = {}) => armedOnce({ world, scan: [evmPersona.hon
 const feeLiar = (world) => evmPersona.headerLiar(world, { lie: (j) => ({ ...j, baseFeePerGas: "0x1" }) });
 const signedFlash = (r) => E.abiDecode(FLASH_ARGS, `0x${S.parseSignedEip1559(r.bundles[0].params[0].txs[0]).tx.data.slice(10)}`);
 
-const NO_TWO_PROVIDER_PREFLIGHT = [
-  "stablecoin_depeg_bot armed start: unlike keepers_evm (#774: ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS / ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS), main() arms with every scan URL",
-  "(STABLE_DEPEG_ETH_RPC_URLS) and every signer read URL (STABLE_DEPEG_LIVE_RPC_URLS_1) on ONE provider, so that provider is the only witness of its own fork:",
-  "the scan reads its forged state and the signer's pre-send probe (eth_call / eth_estimateGas of executeFlashSteps) runs on the same fork, where the executor's on-chain",
-  "minProfit check passes. Repro: honest chain = USDS at par (no opportunity); all four URLs on *.onehost.io serve a consistent same-height fork whose CLMM prices USDS",
-  "at 0.9962 and whose executor is paid; main([\"--once\"]) armed signs and sends the bundle to both private relays. A fix must port the keepers_evm armed preflight",
-  "(>= 2 distinct registrable domains on the scan plane and on the signer plane, refused before any I/O) to depeg_runner main(), together with signerHeadGate + >= 2-provider state/fee attestation (two hosts alone still fail FORKED_HEAD, REORG_BETWEEN_READS and BASE_FEE_SPOOF).",
-].join(" ");
-const NO_TWO_PROVIDER_LENDER = [
-  "stablecoin_depeg_bot flash sizing: readDepegLenderLiquidity reads lender balances on the scan plane's ONE failover client at the scan block, and with every URL on",
-  "one provider nothing confirms them. Repro: honest chain = a real 38 bp USDS discount, Morpho really holds 1,000 USDC (the honest cycle borrows from Aave); all",
-  "four URLs on *.onehost.io serve a fork where Morpho holds 400M USDC: the sizer re-binds the flash leg to Morpho for the full size, the signer's probe runs on the same",
-  "fork and passes, and the bundle (a Morpho flash the real Morpho cannot fund) is signed and sent. A fix must enforce >= 2 distinct providers on both planes at armed start and confirm canonical blocks + lender liquidity across >= 2 providers.",
-].join(" ");
-
 // =====================================================================================================================
 // Row 1: the pool scan -> armed boundary
 // =====================================================================================================================
@@ -269,11 +254,13 @@ const scanRow = {
     if (idle.bundles.length !== 0 || (idle.status?.scanner?.plans ?? []).length !== 0) throw new Error("USDS at par must be no opportunity");
   },
   cells: {
-    SINGLE_PROVIDER: accepted(NO_TWO_PROVIDER_PREFLIGHT, async () => {
+    SINGLE_PROVIDER: refused("ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS", async () => {
+      // every scan and signer URL on *.onehost.io serving a consistent fork (USDS at 0.9962, executor paid): refused
+      // by the armed preflight before any I/O (was ACCEPTED in #810: 4 bundles reached the relays)
       const world = depegWorld();
       const hostile = evmPersona.forked(world, { contracts: forgedPool });
       return verdict(await armedOnce({ world, scan: [hostile, hostile], live: [hostile, hostile], urls: ONE_HOST }), { scan: [hostile, hostile] });
-    }, { wantRefusal: "ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS / ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS (before any I/O)" }),
+    }),
     FORKED_HEAD: refused("SCAN_BLOCK_NOT_CANONICAL", async () => {
       // the first provider serves a consistent same-height fork: its head hash is not the second provider's (pinQuorumBlock)
       const world = depegWorld();
@@ -341,13 +328,14 @@ const lenderRow = {
     if (Number(signedFlash(rich)[0]) !== E.FLASH_KIND.MORPHO) throw new Error("with 40M USDC on Morpho the sizer must re-bind to the 0 bp lender");
   },
   cells: {
-    SINGLE_PROVIDER: accepted(NO_TWO_PROVIDER_LENDER, async () => {
+    SINGLE_PROVIDER: refused("ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS", async () => {
+      // one provider forging Morpho's balance on every URL: refused by the armed preflight before any I/O
       const world = lenderWorld();
       const hostile = evmPersona.forked(world, { contracts: forgedMorpho });
       const r = await armedOnce({ world, scan: [hostile, hostile], live: [hostile, hostile], urls: ONE_HOST });
       if (r.bundles.length && Number(signedFlash(r)[0]) !== E.FLASH_KIND.MORPHO) return outcome.noEffect("the signed flash leg is the honest run's Aave leg");
       return verdict(r, { scan: [hostile, hostile] });
-    }, { wantRefusal: "ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS / ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS (before any I/O)" }),
+    }),
     FORKED_HEAD: refused("SCAN_BLOCK_NOT_CANONICAL", async () => {
       // the forked provider's scan block is refused before any lender read is made
       const world = lenderWorld();
@@ -402,7 +390,7 @@ defineAttackMatrix({ bot: "stablecoin_depeg_bot", readers: [scanRow, lenderRow] 
 // =====================================================================================================================
 // W69 fix guards: each one a mistake a sibling fix made (the quorum must compare provider A with provider B, confirm
 // honest providers one block apart at the lower common block, ask a provider that was down again on the next cycle,
-// treat equivalent encodings as equal, and never count a missing answer as agreement).
+// treat equivalent encodings as equal, and never count a missing answer as agreement), plus the two armed-boundary gates.
 // =====================================================================================================================
 /** One scan of the matrix opportunity over `nodes` (one per distinct provider) on ONE reusable client. */
 const scanClient = (nodes) => {
@@ -483,5 +471,26 @@ describe("W69 fix guards: stablecoin_depeg_bot >= 2-provider quorum reads", () =
     // an empty (null) field from one provider is never outvoted into the other's value: the typed refusal fires
     const emptyTin = evmPersona.emptyReturn(world, { match: (c) => c.callData.startsWith(FN_PSM_TIN.selector) });
     assert.equal((await scanClient([evmPersona.honest(world), emptyTin])()).skipReason, "RPC_PSM_FEE_READ_FAILED");
+  });
+});
+
+describe("W69 fix guards: the armed boundary of stablecoin_depeg_bot", () => {
+  it("scan URLs on one provider refuse the armed start (ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS) before any I/O", async () => {
+    const world = depegWorld({ edge: true });
+    const nodes = [evmPersona.honest(world), evmPersona.honest(world)];
+    const r = await armedOnce({ world, scan: nodes, live: nodes, urls: { scan: ONE_HOST.scan, live: LIVE } });
+    assert.equal(r.code, 2);
+    assert.match(r.out, /LIVE_ARMED_REFUSED: live preflight failed \(ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS: chain 1/);
+    assert.equal(r.bundles.length, 0);
+    assert.deepEqual(nodes.map((n) => n.log.length), [0, 0], "no RPC was asked anything");
+  });
+
+  it("signerHeadGate: a signer provider that has another hash for the priced block refuses it (SCAN_BLOCK_NOT_CANONICAL)", async () => {
+    // the scan plane is honest on both providers (a real discount); the FIRST signer provider serves a same-height fork
+    const world = depegWorld({ edge: true });
+    const r = await armedOnce({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], live: [evmPersona.forked(world, { contracts: forgedPool }), evmPersona.honest(world)] });
+    assert.equal(r.bundles.length, 0, "nothing is signed for the relays");
+    const reasons = (r.status?.liveExecution?.results ?? []).map((x) => String(x.reason).split(":")[0]);
+    assert.deepEqual(reasons, ["SCAN_BLOCK_NOT_CANONICAL"], jsonBig(r.status?.liveExecution));
   });
 });

@@ -13,6 +13,7 @@ import path from "node:path";
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
 import { SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { scanBlockAt, twoSignerHosts } from "./two_provider_fixture.mjs";
 import { depegLiveSpec } from "../../depeg_live_plans.mjs";
 import { buildConfig, openDepegLive } from "../../depeg_runner.mjs";
 import { isL2RollupChain } from "../../depeg_flashloan_optimizer.mjs";
@@ -69,7 +70,7 @@ async function runLiveNoSizing({ chainId = 8453, actual, l1Fee, extra = {}, esti
         // every armed chain needs a native USD price: the USD net-profit floor is converted with it (review P1-2)
         // and a token allowlist naming every token of its routes (review round 2)
         extra: {
-          [`STABLE_DEPEG_SUBMIT_MODE_${chainId}`]: "sequencer", [`STABLE_DEPEG_SEQUENCER_URLS_${chainId}`]: SEQUENCER_URL, ...(nativeUsd === null ? {} : { STABLE_DEPEG_NATIVE_USD: nativeUsd }),
+          ...twoSignerHosts(chainId), [`STABLE_DEPEG_SUBMIT_MODE_${chainId}`]: "sequencer", [`STABLE_DEPEG_SEQUENCER_URLS_${chainId}`]: SEQUENCER_URL, ...(nativeUsd === null ? {} : { STABLE_DEPEG_NATIVE_USD: nativeUsd }),
           STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: JSON.stringify({ [chainId]: allow }), ...extra,
         },
       }),
@@ -82,7 +83,7 @@ async function runLiveNoSizing({ chainId = 8453, actual, l1Fee, extra = {}, esti
       deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } }, now: () => NOW,
     });
     try {
-      const plans = [{ opportunityId: "l2-x", chainId, optimalFlashUsdMicro: 1_000_000n }];
+      const plans = [{ opportunityId: "l2-x", chainId, optimalFlashUsdMicro: 1_000_000n, ...scanBlockAt(mock) }];
       const estimatesBefore = mock.state.readLog.filter((m) => m === "eth_estimateGas").length;
       const out = await live.execute({ plans, acceptedIds: new Set(["l2-x"]) });
       const estimates = mock.state.readLog.filter((m) => m === "eth_estimateGas").length - estimatesBefore;

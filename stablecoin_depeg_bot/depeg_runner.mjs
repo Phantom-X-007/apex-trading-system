@@ -55,9 +55,11 @@ import {
 } from "./psm_depeg_scanner.mjs";
 import { computeD, getDyDetailed, getSpotPriceWad } from "./stableswap_math.mjs";
 import {
-  LiveSignerError, l1FeeModelOf, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv,
+  LiveSignerError, createLiveReadRpc, l1FeeModelOf, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv,
   openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
+import { armedChainRpcHostProblems, readCanonicalBlockHashes, readMaxSignerHead, signerHeadGate } from "../keepers_evm/keeper_runner.mjs";
+import { MULTICALL3_ATTESTATION_EXCEPTIONS, rpcProviderKey } from "../keepers_evm/evm_rpc.mjs";
 import { isWrappedNativeToken, usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 import { createEvmPushSet, createPollDeadline, evmHeadToGateHead, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "../keepers_evm/push_trigger.mjs";
@@ -1582,6 +1584,49 @@ export function breakerAlertHandler({ stateDir, now = () => Date.now(), say = ()
 }
 
 /**
+ * The signer head of `chainId` for signerHeadGate: keepers_evm readMaxSignerHead (Multicall3 chain id + block number on
+ * every signer URL), except on a chain whose Multicall3 block.number is the parent chain's (Arbitrum: readMaxSignerHead
+ * refuses it), where it is the highest latest-block number of the chain-bound probes. A high claim there only makes the
+ * drift window stricter; the plan's block is still proven by (number, hash) on 2 distinct providers.
+ */
+export async function readDepegSignerHead(probes, chainId) {
+  if (MULTICALL3_ATTESTATION_EXCEPTIONS.get(BigInt(chainId))?.blockNumber !== "PARENT_CHAIN") return readMaxSignerHead(probes, chainId);
+  const got = await Promise.allSettled((Array.isArray(probes) ? probes : []).map((p) => p.call("eth_getBlockByNumber", ["latest", false])));
+  let head = null;
+  for (const g of got) {
+    const q = g.status === "fulfilled" ? g.value?.number : null;
+    const n = typeof q === "string" && /^0x[0-9a-fA-F]{1,16}$/.test(q) ? BigInt(q) : null;
+    if (n !== null && (head === null || n > head)) head = n;
+  }
+  if (head === null) throw Object.assign(new Error(`SCAN_SIGNER_HEAD_UNREADABLE: chain ${chainId}: no read URL answered a latest block number`), { code: "SCAN_SIGNER_HEAD_UNREADABLE" });
+  return head;
+}
+
+/** The env list each scanned chain's URLs come from (buildConfig). */
+const SCAN_URL_ENV = Object.freeze({
+  ethereum: "STABLE_DEPEG_ETH_RPC_URLS", hyperevm: "STABLE_DEPEG_HYPEREVM_RPC_URLS", avalanche: "STABLE_DEPEG_AVAX_RPC_URLS", xlayer: "STABLE_DEPEG_XLAYER_RPC_URLS",
+  base: "STABLE_DEPEG_BASE_RPC_URLS", plasma: "STABLE_DEPEG_PLASMA_RPC_URLS", arbitrum: "STABLE_DEPEG_ARBITRUM_RPC_URLS",
+});
+
+/**
+ * W69 attack matrix (keepers_evm armedChainScanHostProblems, #774): every armed chain this process scans needs scan URLs
+ * on at least two DISTINCT providers (rpcProviderKey: two subdomains of one provider are one), so its pool and lender
+ * reads are always a >= 2-provider quorum (pinQuorumScan). An armed chain with no scan list prices nothing. Returns the
+ * problems (empty: none).
+ */
+export function depegArmedScanHostProblems(armedConfig, cfg) {
+  const problems = [];
+  for (const c of armedConfig?.chains instanceof Map ? armedConfig.chains.values() : []) {
+    const name = Object.keys(SUPPORTED_CHAINS).find((n) => SUPPORTED_CHAINS[n].chainId === Number(c?.chainId));
+    const urls = name ? cfg?.chainRpcUrls?.[name] ?? [] : [];
+    if (!urls.length) continue;
+    const hosts = new Set(urls.map((u) => rpcProviderKey(u)).filter(Boolean));
+    if (hosts.size < 2) problems.push(`ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS: chain ${c.chainId}: ${hosts.size} distinct scan RPC host(s); set ${SCAN_URL_ENV[name]} to at least two providers`);
+  }
+  return problems;
+}
+
+/**
  * CLI entry point. Exit codes:
  *   0 = OK
  *   1 = internal runtime error
@@ -1641,6 +1686,24 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
     },
   });
   const executorByChain = new Map([...armedConfig.chains.values()].filter((c) => c.executorV3).map((c) => [c.chainId, c.executorV3]));
+  // W69 attack matrix (keepers_evm signerHeadGate, #774): one chain-bound read client per signer read URL, tagged with
+  // its provider (rpcProviderKey). Before anything is signed, the block every plan was priced at must be canonical on
+  // >= 2 DISTINCT signer providers and within the signer head's drift window, all in one parallel round.
+  const headProbes = new Map();
+  for (const c of armedConfig.chains.values()) {
+    const probes = c.readRpcUrls.map((u) => Object.assign(createLiveReadRpc([u], {
+      ...(deps.live?.fetchImpl ? { fetchImpl: deps.live.fetchImpl } : {}),
+      now,
+      chainId: c.chainId,
+    }), { provider: rpcProviderKey(u) }));
+    for (const p of probes) if (typeof p.verifyEndpoint === "function") Promise.resolve().then(() => p.verifyEndpoint(0)).catch(() => {});
+    headProbes.set(c.chainId, probes);
+  }
+  const readHead = (cid) => {
+    if (!headProbes.has(cid)) throw new LiveSignerError("CHAIN_NOT_ARMED", `chain ${cid} is not armed`);
+    return readDepegSignerHead(headProbes.get(cid), cid);
+  };
+  const readBlockHashes = (cid, numbers) => readCanonicalBlockHashes(headProbes.get(cid) ?? [], numbers, { chainId: cid });
   // P2-2: only routes that bind on an armed executor count as atomic (routes are fixed for the process lifetime). W69:
   // judged on the route for the plan's own direction (resolveDepegRoute).
   const isAtomicRoute = depegRoutePredicate(routes, (r) => isBindableAtomicDepegRoute(r, { executorByChain, nativeUsdMicro: nativeUsdFor, tokenAllowlist }));
@@ -1662,8 +1725,19 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
       const sizedPlans = flashSizing ? applyDepegSizedBorrow(plans, flashSizing, rec.routes) : plans;
       const built = buildDepegLivePlans({ plans: sizedPlans, acceptedIds: rec.acceptedIds, routes: rec.routes, executorByChain, nativeUsdMicro: nativeUsdFor, tokenAllowlist });
       const priced = gateDepegSignerFeeModels(flashSizing ? applyDepegSizingHints(built.plans, flashSizing) : built.plans);
-      const res = await session.executePlans(priced.plans);
-      return { ...res, planSkips: [...cycle.skipped, ...chainChecked.skipped, ...rec.skipped, ...built.skipped, ...priced.skipped], lenderRebinds: rec.rebound };
+      // W69: each live plan carries the scan block (number AND hash) its prices were read at; signerHeadGate proves it
+      // canonical on >= 2 distinct signer providers, and the signer never simulates or signs below it (minBlockNumber).
+      const scanBlockOf = new Map(plans.map((p) => [`stable_depeg:${p?.opportunityId}`, p]));
+      const gatePlans = priced.plans.map((lp) => {
+        const sp = scanBlockOf.get(lp.id);
+        return typeof sp?.scanBlockNumber === "bigint" ? { ...lp, pricedAtBlock: sp.scanBlockNumber, ...(typeof sp.scanBlockHash === "string" ? { pricedAtBlockHash: sp.scanBlockHash } : {}) } : lp;
+      });
+      const gate = gatePlans.length ? await signerHeadGate({ plans: gatePlans, readHead, readBlockHashes }) : { forward: [], refused: [] };
+      const forward = gate.forward.map((p) => (p.pricedAtBlock > 0n && (typeof p.minBlockNumber !== "bigint" || p.minBlockNumber < p.pricedAtBlock) ? { ...p, minBlockNumber: p.pricedAtBlock } : p));
+      const gateRefused = gate.refused.map((r) => ({ id: String(r.plan?.id ?? "?").slice(0, 120), chainId: r.plan?.chainId ?? null, kind: r.plan?.kind ?? null, source: r.plan?.source ?? null, outcome: "SKIPPED", reason: `${r.reason}: ${String(r.detail ?? "").slice(0, 160)}` }));
+      const res = await session.executePlans(forward);
+      const gated = gateRefused.length ? { planned: res.planned + gateRefused.length, skipped: res.skipped + gateRefused.length, results: [...res.results, ...gateRefused] } : {};
+      return { ...res, ...gated, planSkips: [...cycle.skipped, ...chainChecked.skipped, ...rec.skipped, ...built.skipped, ...priced.skipped], lenderRebinds: rec.rebound };
     },
     statusFields: () => session.statusFields(),
     close: () => session.close(),
@@ -1690,12 +1764,27 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     // exit 2) BEFORE any network or disk I/O; every other non-"0" value is refused by assertDisarmed exactly as before.
     const arming = resolveLiveArming(env, depegLiveSpec(env), { sampleMode: args.offlineSample });
     if (!arming.armed) assertDisarmed(env);
+    // W69 attack matrix (keepers_evm #774 port): an armed chain's signer read URLs span >= 2 distinct providers
+    // (registrable domains), refused before any I/O
+    const refuseArmed = (problems) => {
+      say(`refused: LIVE_ARMED_REFUSED: live preflight failed (${problems.join("; ")})`);
+      return 2;
+    };
+    if (arming.armed) {
+      const hostProblems = armedChainRpcHostProblems(arming.config);
+      if (hostProblems.length) return refuseArmed(hostProblems);
+    }
     const scanEnv = arming.armed ? scanPlaneEnv(env, "STABLE_DEPEG_LIVE_ARMED") : env;
     if (args.help) {
       stdout.write(`${HELP}\n`);
       return 0;
     }
     const cfg = buildConfig(scanEnv, args);
+    // ...and so do the scan URLs of every armed chain this process scans (before any network I/O or state write)
+    if (arming.armed) {
+      const scanProblems = depegArmedScanHostProblems(arming.config, cfg);
+      if (scanProblems.length) return refuseArmed(scanProblems);
+    }
     const breaker = createCircuitBreaker({
       stateDir: cfg.stateDir,
       ...cfg.breaker,

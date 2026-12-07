@@ -11,6 +11,7 @@ import path from "node:path";
 
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
 import { SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { twoSignerHosts } from "./two_provider_fixture.mjs";
 import { tickToSqrtPriceX96 } from "../../../univ4_fluid_bot/flashloan_optimal_sizer.mjs";
 import {
   SKY_FLASH_REFUSAL, createDepegProductionSizing, depegRouteLenderForms, readDepegLenderLiquidity, rebindDepegRouteFlash,
@@ -105,14 +106,16 @@ async function runMainOnce({ rt = route(), balances }) {
     const scanFetch = async (url, init) => {
       const body = JSON.parse(init.body);
       if (body.method === "eth_call") blockTags.push(body.params[1]);
-      return mock.fetchImpl(url.replace("arb-scan.live.invalid", "rpc.live.invalid"), init);
+      // W69: two scan providers (the armed preflight refuses one); both are the same mock chain
+      return mock.fetchImpl(url.replace(/arb-scan2?\.live\.invalid/, "rpc.live.invalid"), init);
     };
     const poolsFile = path.join(dir, "pools.json");
     fs.writeFileSync(poolsFile, JSON.stringify([arbPool()]));
     const env = armedEnv("STABLE_DEPEG", {
       keyFile: writeKeyFile(dir), chainId: 42161, executor: EXECUTOR,
       extra: {
-        STABLE_DEPEG_ARBITRUM_RPC_URLS: "https://arb-scan.live.invalid/v2/key",
+        ...twoSignerHosts(42161),
+        STABLE_DEPEG_ARBITRUM_RPC_URLS: "https://arb-scan.live.invalid/v2/key,https://arb-scan2.live.invalid/v2/key",
         STABLE_DEPEG_SUBMIT_MODE_42161: "sequencer",
         STABLE_DEPEG_SEQUENCER_URLS_42161: SEQUENCER_URL,
         STABLE_DEPEG_NATIVE_USD: "3000",
@@ -151,8 +154,8 @@ describe("W69 production flash sizing in main(['--once']) (armed Arbitrum, mocke
     assert.ok(BigInt(by.MORPHO.netProfitWei) > BigInt(by.AAVE_V3.netProfitWei), "0 bp beats the 5 bp premium at the optimum");
     assert.ok(ev.lenderLiquidity.skipped.some((s) => s.lenderId === "SKY_FLASH" && s.reason === SKY_FLASH_REFUSAL));
     assert.ok(!ev.lenderLiquidity.offered.some((l) => l.id === "SKY_FLASH"));
-    // lender reads are pinned to the scan head (0x... block number), never "latest"
-    assert.ok(blockTags.some((t) => /^0x[0-9a-f]+$/.test(t)), json(blockTags));
+    // W69: pool and lender reads are pinned to the scan head's HASH (EIP-1898, canonical required), never "latest"
+    assert.ok(blockTags.length > 0 && blockTags.every((t) => /^0x[0-9a-f]{64}$/.test(t?.blockHash ?? "") && t.requireCanonical === true), json(blockTags));
     // re-bound, not vetoed: one transaction, a Morpho flash of exactly the sized amount
     assert.equal(status.liveExecution.broadcast, 1, json(status.liveExecution));
     assert.deepEqual(status.liveExecution.lenderRebinds.map((r) => r.lenderId), ["MORPHO"]);

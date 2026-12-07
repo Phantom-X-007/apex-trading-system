@@ -25,6 +25,7 @@ import path from "node:path";
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
 import { SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { scanBlockAt, twoSignerHosts } from "./two_provider_fixture.mjs";
 import * as P from "../../depeg_live_plans.mjs";
 import { buildConfig, main, openDepegLive } from "../../depeg_runner.mjs";
 import { fetchClmmPoolOnChain, fetchCurvePoolOnChain } from "../../psm_depeg_scanner.mjs";
@@ -102,7 +103,7 @@ function armedEnvFor({ dir, chainId, route, allowlist }) {
   return {
     ...armedEnv("STABLE_DEPEG", {
       keyFile, chainId, executor: EXECUTOR,
-      extra: { ...mode, STABLE_DEPEG_NATIVE_USD: "3000", ...(allowlist === undefined ? {} : { STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: typeof allowlist === "string" ? allowlist : allowJson(allowlist) }) },
+      extra: { ...twoSignerHosts(chainId), ...mode, STABLE_DEPEG_NATIVE_USD: "3000", ...(allowlist === undefined ? {} : { STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: typeof allowlist === "string" ? allowlist : allowJson(allowlist) }) },
     }),
     STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ "opp-1": route }),
   };
@@ -126,7 +127,7 @@ async function runArmed(route, { chainId = 1, allowlist, actual = 50_000_000n } 
       return { refusedStart: err, sent: sent(), signerReads: mock.state.readLog.length };
     }
     try {
-      const out = await live.execute({ plans: [{ opportunityId: "opp-1", chainId, optimalFlashUsdMicro: 1_000_000n }], acceptedIds: new Set(["opp-1"]) });
+      const out = await live.execute({ plans: [{ opportunityId: "opp-1", chainId, optimalFlashUsdMicro: 1_000_000n, ...scanBlockAt(mock) }], acceptedIds: new Set(["opp-1"]) });
       return { out, sent: sent(), atomic: live.isAtomicRoute("opp-1") };
     } finally {
       live.close();
