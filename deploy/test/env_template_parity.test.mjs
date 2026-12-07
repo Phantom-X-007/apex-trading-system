@@ -109,6 +109,7 @@ const PENDING = Object.freeze({
   MEME_JITO_BUS_SOCKET: { pr: "#779", kind: "template" },
   STABLE_DEPEG_EXECUTION_ROUTES_FILE: { pr: "#784", kind: "template" },
   STABLE_DEPEG_TOKEN_ALLOWLIST_FILE: { pr: "#784", kind: "template" },
+  KEEPER_BACKRUN_MULTIHOP_POOLS_FILE: { pr: "#788", kind: "template" },
 });
 
 const SKIP_DIR = new Set(["node_modules", "test", "tests", "fixtures", "__fixtures__", "target", ".git", "__pycache__"]);
