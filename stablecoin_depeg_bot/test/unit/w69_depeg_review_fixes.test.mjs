@@ -16,7 +16,7 @@ import path from "node:path";
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
 import { SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, headHashOf, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
-import { scanBlockAt, twoSignerHosts } from "./two_provider_fixture.mjs";
+import { scanBlockAt, twoScanHosts, twoSignerHosts } from "./two_provider_fixture.mjs";
 import {
   assertDepegRouteTokens, buildDepegLivePlans, depegLiveSpec, depegRouteTokenAddresses, isBindableAtomicDepegRoute, loadDepegTokenAllowlist,
 } from "../../depeg_live_plans.mjs";
@@ -383,7 +383,7 @@ describe("P1-2: a zero or unconvertible STABLE_DEPEG_MIN_NET_PROFIT_USD refuses 
     const dir = tempDir();
     const mock = createMockEvm({ chainId: 1, executor: EXECUTOR, onCall: executorCalls({ actual: 10n ** 18n }) });
     try {
-      const env = { ...armed({ dir, route: nativeRoute(1), nativeUsd: null }), STABLE_DEPEG_STATE_DIR: path.join(dir, "s") };
+      const env = { ...armed({ dir, route: nativeRoute(1), nativeUsd: null }), ...twoScanHosts(1), STABLE_DEPEG_STATE_DIR: path.join(dir, "s") };
       let text = "";
       const code = await main(["--once"], { env, loadDotenv: false, stdout: { write: (s) => { text += s; } }, live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] }, now: () => NOW });
       assert.equal(code, 2, text);

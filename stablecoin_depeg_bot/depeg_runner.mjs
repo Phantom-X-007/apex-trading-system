@@ -408,6 +408,20 @@ function parseMinNetProfitUsdMicro(raw) {
   return v;
 }
 
+/** Every chain's scan RPC URL list, from the env alone (no I/O: the armed scan preflight reads it before any file). */
+export function depegChainRpcUrls(env = process.env) {
+  const own = (v) => splitList(env[v] || "");
+  return {
+    ethereum: own("STABLE_DEPEG_ETH_RPC_URLS").length ? own("STABLE_DEPEG_ETH_RPC_URLS") : splitList(env.STABLE_DEPEG_RPC_URLS),
+    hyperevm: own("STABLE_DEPEG_HYPEREVM_RPC_URLS"),
+    avalanche: own("STABLE_DEPEG_AVAX_RPC_URLS"),
+    xlayer: own("STABLE_DEPEG_XLAYER_RPC_URLS"),
+    base: own("STABLE_DEPEG_BASE_RPC_URLS"),
+    plasma: own("STABLE_DEPEG_PLASMA_RPC_URLS"),
+    arbitrum: own("STABLE_DEPEG_ARBITRUM_RPC_URLS"),
+  };
+}
+
 export function buildConfig(env = process.env, args = {}) {
   const stateDir = args.stateDir
     ? path.resolve(args.stateDir)
@@ -415,16 +429,7 @@ export function buildConfig(env = process.env, args = {}) {
       ? path.resolve(env.STABLE_DEPEG_STATE_DIR)
       : DEFAULT_STATE_DIR;
 
-  const fallbackRpcUrls = splitList(env.STABLE_DEPEG_RPC_URLS);
-  const chainRpcUrls = {
-    ethereum: splitList(env.STABLE_DEPEG_ETH_RPC_URLS || "").length ? splitList(env.STABLE_DEPEG_ETH_RPC_URLS) : fallbackRpcUrls,
-    hyperevm: splitList(env.STABLE_DEPEG_HYPEREVM_RPC_URLS || ""),
-    avalanche: splitList(env.STABLE_DEPEG_AVAX_RPC_URLS || ""),
-    xlayer: splitList(env.STABLE_DEPEG_XLAYER_RPC_URLS || ""),
-    base: splitList(env.STABLE_DEPEG_BASE_RPC_URLS || ""),
-    plasma: splitList(env.STABLE_DEPEG_PLASMA_RPC_URLS || ""),
-    arbitrum: splitList(env.STABLE_DEPEG_ARBITRUM_RPC_URLS || ""),
-  };
+  const chainRpcUrls = depegChainRpcUrls(env);
 
   const poolsFile = env.STABLE_DEPEG_POOLS_FILE ? path.resolve(env.STABLE_DEPEG_POOLS_FILE) : null;
   const opportunities = poolsFile ? readJsonFile("STABLE_DEPEG_POOLS_FILE", poolsFile) : [];
@@ -1611,17 +1616,17 @@ const SCAN_URL_ENV = Object.freeze({
 /**
  * W69 attack matrix (keepers_evm armedChainScanHostProblems, #774): every armed chain this process scans needs scan URLs
  * on at least two DISTINCT providers (rpcProviderKey: two subdomains of one provider are one), so its pool and lender
- * reads are always a >= 2-provider quorum (pinQuorumScan). An armed chain with no scan list prices nothing. Returns the
- * problems (empty: none).
+ * reads are always a >= 2-provider quorum (pinQuorumScan). An empty scan list is 0 hosts and refused like one host
+ * (W69 review round 2: it was skipped). `cfg.chainRpcUrls`: depegChainRpcUrls(env), read before any file or network
+ * I/O. Returns the problems (empty: none).
  */
 export function depegArmedScanHostProblems(armedConfig, cfg) {
   const problems = [];
   for (const c of armedConfig?.chains instanceof Map ? armedConfig.chains.values() : []) {
     const name = Object.keys(SUPPORTED_CHAINS).find((n) => SUPPORTED_CHAINS[n].chainId === Number(c?.chainId));
     const urls = name ? cfg?.chainRpcUrls?.[name] ?? [] : [];
-    if (!urls.length) continue;
     const hosts = new Set(urls.map((u) => rpcProviderKey(u)).filter(Boolean));
-    if (hosts.size < 2) problems.push(`ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS: chain ${c.chainId}: ${hosts.size} distinct scan RPC host(s); set ${SCAN_URL_ENV[name]} to at least two providers`);
+    if (hosts.size < 2) problems.push(`ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS: chain ${c?.chainId}: ${hosts.size} distinct scan RPC host(s); set ${SCAN_URL_ENV[name] ?? "its scan RPC list"} to at least two providers`);
   }
   return problems;
 }
@@ -1752,39 +1757,36 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
 
   try {
     if (deps.loadDotenv !== false && rawEnv === process.env) loadEnvFile(path.join(MODULE_DIR, ".env"), rawEnv);
-    // W69: *_FILE target tables are inlined before anything reads the env; ambiguous / bad input exits 2 before I/O
+    const args = parseArgs(argv);
+    // STABLE_DEPEG_LIVE_ARMED=1 needs the complete live preflight and is never honoured with --sample (LIVE_ARMED_REFUSED,
+    // exit 2) BEFORE any network or disk I/O; every other non-"0" value is refused by assertDisarmed exactly as before.
+    // The arming shape and both host checks read the env alone (no *_FILE table: loadEvmLiveConfig reads none of them).
+    const arming = resolveLiveArming(rawEnv, depegLiveSpec(rawEnv), { sampleMode: args.offlineSample });
+    // W69 attack matrix (keepers_evm #774 port): an armed chain's signer read URLs AND its scan URLs each span >= 2
+    // distinct providers (registrable domains); an empty scan list is 0. Refused before any file read, network I/O or
+    // state write (W69 review round 2: the scan check ran after the pools file was read).
+    const refuseArmed = (problems) => {
+      say(`refused: LIVE_ARMED_REFUSED: live preflight failed (${problems.join("; ")})`);
+      return 2;
+    };
+    if (arming.armed) {
+      const hostProblems = [...armedChainRpcHostProblems(arming.config), ...depegArmedScanHostProblems(arming.config, { chainRpcUrls: depegChainRpcUrls(rawEnv) })];
+      if (hostProblems.length) return refuseArmed(hostProblems);
+    }
+    // W69: *_FILE target tables are inlined before anything else reads the env; ambiguous / bad input exits 2
     let env;
     try {
       env = resolveDepegTargetFiles(rawEnv);
     } catch (e) {
       throw new SafetyError("BAD_CONFIG", errText(e));
     }
-    const args = parseArgs(argv);
-    // STABLE_DEPEG_LIVE_ARMED=1 needs the complete live preflight and is never honoured with --sample (LIVE_ARMED_REFUSED,
-    // exit 2) BEFORE any network or disk I/O; every other non-"0" value is refused by assertDisarmed exactly as before.
-    const arming = resolveLiveArming(env, depegLiveSpec(env), { sampleMode: args.offlineSample });
     if (!arming.armed) assertDisarmed(env);
-    // W69 attack matrix (keepers_evm #774 port): an armed chain's signer read URLs span >= 2 distinct providers
-    // (registrable domains), refused before any I/O
-    const refuseArmed = (problems) => {
-      say(`refused: LIVE_ARMED_REFUSED: live preflight failed (${problems.join("; ")})`);
-      return 2;
-    };
-    if (arming.armed) {
-      const hostProblems = armedChainRpcHostProblems(arming.config);
-      if (hostProblems.length) return refuseArmed(hostProblems);
-    }
     const scanEnv = arming.armed ? scanPlaneEnv(env, "STABLE_DEPEG_LIVE_ARMED") : env;
     if (args.help) {
       stdout.write(`${HELP}\n`);
       return 0;
     }
     const cfg = buildConfig(scanEnv, args);
-    // ...and so do the scan URLs of every armed chain this process scans (before any network I/O or state write)
-    if (arming.armed) {
-      const scanProblems = depegArmedScanHostProblems(arming.config, cfg);
-      if (scanProblems.length) return refuseArmed(scanProblems);
-    }
     const breaker = createCircuitBreaker({
       stateDir: cfg.stateDir,
       ...cfg.breaker,

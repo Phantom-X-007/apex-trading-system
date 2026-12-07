@@ -145,7 +145,7 @@ function relayStub() {
  * One armed main(["--once"]). `scan`: [primary, backup] nodes of STABLE_DEPEG_ETH_RPC_URLS; `live`: [a, b] nodes of the
  * signer's STABLE_DEPEG_LIVE_RPC_URLS_1 (default: [scan[0], honest] across the two configured providers).
  */
-async function armedOnce({ world, scan, live = null, urls = {}, opp = opportunity(), rt = route() }) {
+async function armedOnce({ world, scan, live = null, urls = {}, opp = opportunity(), rt = route(), envOverride = null }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-w69-matrix-depeg-"));
   const scanUrls = urls.scan ?? SCAN;
   const liveUrls = urls.live ?? LIVE;
@@ -166,6 +166,7 @@ async function armedOnce({ world, scan, live = null, urls = {}, opp = opportunit
         STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ [OPP_ID]: rt }),
       },
     });
+    if (envOverride) Object.assign(env, envOverride(dir));
     let out = "";
     const code = await main(["--once"], {
       env, loadDotenv: false, now: () => NOW_MS, fetchImpl, stdout: { write: (s) => { out += s; } },
@@ -561,6 +562,31 @@ describe("W69 fix guards: the armed boundary of stablecoin_depeg_bot", () => {
     assert.match(r.out, /LIVE_ARMED_REFUSED: live preflight failed \(ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS: chain 1/);
     assert.equal(r.bundles.length, 0);
     assert.deepEqual(nodes.map((n) => n.log.length), [0, 0], "no RPC was asked anything");
+  });
+
+  // W69 review round 2 (#820 finding 3); each failed on the round-1 head 90a66faf
+  it("an EMPTY scan URL list is 0 scan hosts: the armed start refuses before any RPC request or state write", async () => {
+    const world = depegWorld({ edge: true });
+    const nodes = [evmPersona.honest(world), evmPersona.honest(world)];
+    const r = await armedOnce({ world, scan: nodes, live: nodes, urls: { scan: [], live: LIVE } });
+    assert.equal(r.code, 2, r.out);
+    assert.match(r.out, /LIVE_ARMED_REFUSED: live preflight failed \(ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS: chain 1: 0 distinct/);
+    assert.deepEqual(nodes.map((n) => n.log.length), [0, 0], "no RPC was asked anything");
+    assert.equal(r.status, null, "no status document was written");
+  });
+
+  it("the scan host preflight runs before any target or pools file is read (a missing file never answers first)", async () => {
+    const world = depegWorld({ edge: true });
+    for (const missing of ["STABLE_DEPEG_POOLS_FILE", "STABLE_DEPEG_EXECUTION_ROUTES_FILE"]) {
+      const nodes = [evmPersona.honest(world), evmPersona.honest(world)];
+      const r = await armedOnce({
+        world, scan: nodes, live: nodes, urls: { scan: ONE_HOST.scan, live: LIVE },
+        envOverride: (dir) => ({ [missing]: path.join(dir, "does-not-exist.json"), ...(missing === "STABLE_DEPEG_EXECUTION_ROUTES_FILE" ? { STABLE_DEPEG_EXECUTION_ROUTES_JSON: "" } : {}) }),
+      });
+      assert.equal(r.code, 2, r.out);
+      assert.match(r.out, /LIVE_ARMED_REFUSED: live preflight failed \(ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS: chain 1: 1 distinct/, `${missing}: ${r.out}`);
+      assert.deepEqual(nodes.map((n) => n.log.length), [0, 0]);
+    }
   });
 
   it("signerHeadGate: a signer provider that has another hash for the priced block refuses it (SCAN_BLOCK_NOT_CANONICAL)", async () => {

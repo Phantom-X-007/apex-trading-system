@@ -9,6 +9,10 @@ import { RPC_URL, RPC_URL_B, headHashOf } from "../../../keepers_evm/test/unit/l
 
 export const twoSignerHosts = (chainId = 1) => ({ [`STABLE_DEPEG_LIVE_RPC_URLS_${chainId}`]: `${RPC_URL},${RPC_URL_B}` });
 
+/** The chain's SCAN URL list on two distinct providers (an armed chain with an empty or one-host scan list is refused). */
+const SCAN_ENV = { 1: "STABLE_DEPEG_ETH_RPC_URLS", 999: "STABLE_DEPEG_HYPEREVM_RPC_URLS", 43114: "STABLE_DEPEG_AVAX_RPC_URLS", 196: "STABLE_DEPEG_XLAYER_RPC_URLS", 8453: "STABLE_DEPEG_BASE_RPC_URLS", 9745: "STABLE_DEPEG_PLASMA_RPC_URLS", 42161: "STABLE_DEPEG_ARBITRUM_RPC_URLS" };
+export const twoScanHosts = (chainId = 1) => ({ [SCAN_ENV[chainId]]: `${RPC_URL},${RPC_URL_B}` });
+
 export const scanBlockAt = (mock) => ({ scanBlockNumber: mock.state.headNumber, scanBlockHash: mock.state.headHash ?? headHashOf(mock.state.headNumber) });
 
 /**

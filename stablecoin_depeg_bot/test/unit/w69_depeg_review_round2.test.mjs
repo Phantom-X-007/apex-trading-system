@@ -25,7 +25,7 @@ import path from "node:path";
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
 import { SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
-import { scanBlockAt, twoSignerHosts } from "./two_provider_fixture.mjs";
+import { scanBlockAt, twoScanHosts, twoSignerHosts } from "./two_provider_fixture.mjs";
 import * as P from "../../depeg_live_plans.mjs";
 import { buildConfig, main, openDepegLive } from "../../depeg_runner.mjs";
 import { fetchClmmPoolOnChain, fetchCurvePoolOnChain } from "../../psm_depeg_scanner.mjs";
@@ -388,7 +388,7 @@ describe("rule 1: STABLE_DEPEG_TOKEN_ALLOWLIST_JSON is required to arm; nothing 
       const dir = tempDir();
       const mock = createMockEvm({ chainId, executor: EXECUTOR, l1FeeUpperBoundWei: 1_000n, onCall: executorCalls({ actual: 50_000_000n }) });
       try {
-        const env = { ...armedEnvFor({ dir, chainId, route: healthy(chainId) }), STABLE_DEPEG_STATE_DIR: path.join(dir, "s") };
+        const env = { ...armedEnvFor({ dir, chainId, route: healthy(chainId) }), ...twoScanHosts(chainId), STABLE_DEPEG_STATE_DIR: path.join(dir, "s") };
         let text = "";
         const code = await main(["--once"], { env, loadDotenv: false, stdout: { write: (s) => { text += s; } }, live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] }, now: () => NOW });
         assert.equal(code, 2, text);
