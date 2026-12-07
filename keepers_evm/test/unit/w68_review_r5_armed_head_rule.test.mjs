@@ -46,7 +46,7 @@ import * as S from "../../evm_live_signer.mjs";
 import * as E from "../../executor_v3_encoder.mjs";
 import * as BE from "../../backrun_multihop_auction_engine.mjs";
 import { answerBatch, decodeAggregate3Calls, isAttested, parentOf } from "./attested_multicall_fixture.mjs";
-import { RPC_URL, RPC_URL_B, SIGNER_HEAD_BATCH, aggregate3WordsReturn, armedEnv, createMockEvm, tempDir, writeKeyFile } from "./live_harness.mjs";
+import { RPC_URL, RPC_URL_B, SIGNER_HEAD_BATCH, aggregate3WordsReturn, armedEnv, createMockEvm, headHashOf, tempDir, writeKeyFile } from "./live_harness.mjs";
 
 const w = (n) => padUint256(BigInt(n));
 const wire = (n) => `0x${BigInt(n).toString(16)}`;
@@ -68,6 +68,8 @@ function reply(body, payload, date = null) {
   if (date) headers.set("Date", date);
   return { ok: true, status: 200, headers, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, ...payload }) };
 }
+/** W68 scan price trust: the honest chain's hash of a historical block (the same on every honest host). */
+const histHash = (chain, n) => `0x${Buffer.from(`hist-${chain}-${n}`).toString("hex").padEnd(64, "0").slice(0, 64)}`;
 const http503 = () => ({ ok: false, status: 503, headers: new Headers(), text: async () => "{}" });
 
 /**
@@ -79,7 +81,15 @@ function nodeReply(body, node, date = null) {
   const ok = (result) => reply(body, { result }, date);
   switch (body.method) {
     case "eth_chainId": return ok(wire(node.chain ?? 1));
-    case "eth_getBlockByNumber": return ok({ number: wire(node.number), hash: node.hash, parentHash, timestamp: wire(node.timestamp), baseFeePerGas: wire(25n * GWEI) });
+    case "eth_getBlockByNumber": {
+      // W68 scan price trust: a numbered block other than the head is history (histHash), past the head it is null
+      const tag = body.params?.[0];
+      if (/^0x[0-9a-fA-F]+$/.test(String(tag)) && BigInt(tag) !== BigInt(node.number)) {
+        const n = BigInt(tag);
+        return ok(n > BigInt(node.number) ? null : { number: wire(n), hash: histHash(node.chain ?? 1, n), parentHash: histHash(node.chain ?? 1, n - 1n), timestamp: wire(node.timestamp), baseFeePerGas: wire(25n * GWEI) });
+      }
+      return ok({ number: wire(node.number), hash: node.hash, parentHash, timestamp: wire(node.timestamp), baseFeePerGas: wire(25n * GWEI) });
+    }
     case "eth_getBalance": return ok(wire(WAD));
     case "eth_getTransactionCount": return ok("0x0");
     case "eth_getTransactionReceipt": return ok(null);
@@ -231,7 +241,7 @@ const E6 = 1_000_000n;
 const E8 = 100_000_000n;
 const cometSource = (pricedAtBlock) => ({
   baseFeeWei: 10n * GWEI,
-  ...(pricedAtBlock === undefined ? {} : { pricedAtBlock }),
+  ...(pricedAtBlock === undefined ? {} : { pricedAtBlock, pricedAtBlockHash: headHashOf(pricedAtBlock) }),
   candidates: {
     compoundV3: [{
       id: "comet-70",
@@ -261,7 +271,7 @@ async function withMockSession({ extraEnv = {}, executor = null, onCall = () => 
     const env = armedEnv("KEEPER", {
       chainId: 1, keyFile: writeKeyFile(dir), ...(executor ? { executor } : {}),
       extra: {
-        KEEPER_STATE_DIR: path.join(dir, "state"), KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0",
+        KEEPER_STATE_DIR: path.join(dir, "state"), KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0", KEEPER_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}`,
         ...(scanUrl ? { KEEPER_ETH_RPC_URLS: scanUrl, KEEPER_ENABLE_PEGKEEPER: "1", KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([POOL]) } : { KEEPER_ENABLE_PEGKEEPER: "0" }),
         ...extraEnv,
       },
@@ -344,7 +354,7 @@ const arbSource = ({ pricedAtBlock, targetBlock = 71n, ethUsd = 1_000n, baseFeeW
   anchors: [{ token: "DAI", decimals: 18, weiPerTokenWad: WAD / ethUsd }],
   lenders: [{ name: "MORPHO", feeBps: 0n, liquidity: { DAI: 100_000_000n * WAD }, flashKind: "MORPHO", provider: A(0xb0b) }],
   maxHops: 3n,
-  ...(pricedAtBlock === undefined ? {} : { pricedAtBlock }),
+  ...(pricedAtBlock === undefined ? {} : { pricedAtBlock, pricedAtBlockHash: headHashOf(pricedAtBlock) }),
   auctionContext: { chainId: 1, baseFeeWei, ...(targetBlock === null ? {} : { targetBlock }), builders: [{ name: "flashbots", url: "https://relay.flashbots.net" }] },
 });
 const arbExecutor = (actualDai) => ({ to, data }) => {
@@ -384,6 +394,7 @@ test("planners carry pricedAtBlock and targetBlock exactly as their source state
   const { planKeeperBackrunMultihopOverdrive, planKeeperCascadeOverdrive } = await import("../../keeper_runner.mjs");
   const br = planKeeperBackrunMultihopOverdrive(arbSource({ pricedAtBlock: 100n, targetBlock: 101n }), keeperBackrunMultihopSettings({ KEEPER_BACKRUN_MULTIHOP_LIVE_PLANS: "1" }));
   assert.deepEqual([br.signerPlans[0].chainId, br.signerPlans[0].pricedAtBlock, br.signerPlans[0].targetBlock], [1, 100n, 101n]);
+  assert.equal(br.signerPlans[0].pricedAtBlockHash, headHashOf(100n), "W68 scan price trust: and the hash of that block");
   assert.equal("pricedAtBlock" in planKeeperBackrunMultihopOverdrive(arbSource({}), keeperBackrunMultihopSettings({})).signerPlans[0], false);
   assert.throws(() => planKeeperBackrunMultihopOverdrive(arbSource({ pricedAtBlock: 100 }), keeperBackrunMultihopSettings({})), /PRICED_AT_BLOCK_INVALID/);
   assert.throws(() => planKeeperBackrunMultihopOverdrive(arbSource({ pricedAtBlock: 100n, targetBlock: 101 }), keeperBackrunMultihopSettings({})), /TARGET_BLOCK_INVALID/);

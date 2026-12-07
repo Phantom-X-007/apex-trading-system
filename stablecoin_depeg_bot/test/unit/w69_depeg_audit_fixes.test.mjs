@@ -12,7 +12,7 @@ import path from "node:path";
 
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { SEQUENCER_URL, armedEnv, createMockEvm, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import { depegLiveSpec } from "../../depeg_live_plans.mjs";
 import { buildConfig, openDepegLive } from "../../depeg_runner.mjs";
 import { isL2RollupChain } from "../../depeg_flashloan_optimizer.mjs";
@@ -24,6 +24,8 @@ import {
 } from "../../rpc_safety.mjs";
 
 const NOW = 1_800_000_000_000;
+// W68 round 8 (R7-2b): the mock chain stamps its head from this file's fixed clock, not the wall clock
+const createMockEvm = (o = {}) => createMockEvmAt({ now: () => NOW, ...o });
 const GWEI = 1_000_000_000n;
 const A = (n) => `0x${n.toString(16).padStart(40, "0")}`;
 const EXECUTOR = A(0xe8e8);

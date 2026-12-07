@@ -43,6 +43,14 @@ export const EVM_LIVE_SIGNER_SCHEMA = "APEX_EVM_LIVE_SIGNER_V1";
 export const PENDING_TX_SCHEMA = "APEX_EVM_LIVE_PENDING_TX_V1";
 export const DEFAULT_SIGNER_LOCK_DIR = path.join(REPO_ROOT, "state", "paper");
 export const DEFAULT_TELEMETRY_MAX_AGE_MS = 30_000;
+/** W68 round 7: default bound on the age of the head block executeOne signs against (STALE_HEAD beyond it). */
+export const DEFAULT_MAX_HEAD_AGE_MS = 30_000;
+/** W68 round 8 (P1-2): a signer head stamped more than this far ahead of the PC clock is refused (the scanners' bound). */
+export const MAX_HEAD_AHEAD_MS = 30_000n;
+/** W68 round 9 (P1-2b): a read endpoint's eth_chainId proof expires after this long (re-checked off the hot path). */
+export const DEFAULT_CHAIN_VERIFY_TTL_MS = 30_000;
+/** W68 round 9 (P1-1c): at most this many same-nonce transactions a nonce mark remembers (the newest are kept). */
+export const NONCE_MARK_MAX_CANDIDATES = 8;
 export const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 export const MAX_UINT256 = (1n << 256n) - 1n;
 export const GWEI = 1_000_000_000n;
@@ -1240,7 +1248,85 @@ export async function postJson(url, body, { fetchImpl = globalThis.fetch, timeou
  * balances). Only LIVE_READ_METHODS pass; a send method throws before any I/O. A transport failure moves to the next
  * endpoint; a JSON-RPC error (e.g. a revert) is returned to the caller as a thrown error with `code` / `data` kept.
  */
-export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutMs = 4_000, allow = LIVE_READ_METHODS } = {}) {
+/**
+ * W68 round 4 (P2-3): a JSON-RPC error that belongs to the provider, not to the call: a rate limit (-32005), an
+ * internal error (-32603), a resource that is unavailable or a request that timed out (-32002), or the same said in
+ * words. Another endpoint (or the same one a moment later) can answer it. A contract revert (code 3, revert data, or
+ * "execution reverted") is never one: every endpoint would give the same answer.
+ * W68 round 6: read ONLY for unpinned, non-gating reads (session open, telemetry balances, receipts, nonces), where a
+ * misread cannot lead to a broadcast. The simulation / profit-gate calls (eth_call, eth_estimateGas and, W68 round 7,
+ * the OP Stack L1 / operator fee reads) are `pinned` and never consult it; executeOne's head read is transport-only and
+ * never consults it either (createLiveReadRpc).
+ */
+const CALL_ERROR_WORDING_RE = /revert|invalid opcode|out of gas|gas required exceeds|insufficient funds|nonce/i;
+export function isProviderRpcError(error) {
+  if (!error || typeof error !== "object") return false;
+  // W68 round 5 (P1): revert data anywhere a node puts it (even a bare "0x": a require with no reason string) is the call's own
+  // answer. -32603 wrapping { code: 3, message: "execution reverted", data } (Infura / QuickNode / Bor / Anvil) is a
+  // revert: failing it over to a lagging endpoint could simulate a doomed transaction as a success.
+  if (revertDataOf(error) !== null) return false;
+  for (const e of [error, error.data, error.data?.originalError, error.error]) {
+    if (!e || typeof e !== "object") continue;
+    if (Number(e.code) === 3 || CALL_ERROR_WORDING_RE.test(String(e.message ?? ""))) return false;
+  }
+  const code = Number(error.code);
+  const msg = String(error.message ?? "");
+  if (code === -32005 || code === -32603 || code === -32002) return true;
+  return /rate.?limit|too many requests|limit exceeded|timeout|timed out|header not found|busy|overloaded|unavailable|internal error|upstream|capacity|try again|temporar/i.test(msg);
+}
+
+/**
+ * W68 round 6: an answer that says the endpoint does not have the requested block (yet): a lagging endpoint asked for a
+ * block it has not imported. Only a call pinned to one block (EIP-1898 { blockHash } or a block number) reads it; such
+ * a call may then fail over, because every endpoint that answers at all answers for that same block (a node without
+ * the state of that block, "missing trie node" / "state not available", is the same case). A revert-shaped
+ * answer is never one. Misreading some other answer as this one is still safe: the next endpoint is asked for the
+ * same pinned block, so it can only give the same answer or an error.
+ */
+const UNKNOWN_BLOCK_RE = /unknown block|header not found|block not found|missing block|could not be found|resource not found|block (?:is )?not (?:yet )?available|requested block|beyond (?:the )?(?:current )?head|state (?:is )?not available|missing trie node/i;
+export function isUnknownBlockRpcError(error) {
+  if (!error || typeof error !== "object") return false;
+  if (revertDataOf(error) !== null) return false;
+  for (const e of [error, error.data, error.data?.originalError, error.error]) {
+    if (typeof e === "string" && CALL_ERROR_WORDING_RE.test(e)) return false;
+    if (!e || typeof e !== "object") continue;
+    if (Number(e.code) === 3 || CALL_ERROR_WORDING_RE.test(String(e.message ?? ""))) return false;
+  }
+  return Number(error.code) === -32001 || UNKNOWN_BLOCK_RE.test(String(error.message ?? ""));
+}
+
+/**
+ * call(method, params, { pinned }):
+ *   default   a transport failure or a provider error (isProviderRpcError) moves to the next endpoint; any other JSON-RPC
+ *             error is the call's answer and is thrown. For reads whose misreading cannot lead to a broadcast (session
+ *             open balanceOf, telemetry, receipts, nonces). Rollup fee reads are pinned since W68 round 7.
+ *   pinned    W68 round 6, for the simulation / profit-gate calls of executeOne, whose params name the exact block the
+ *             plan is signed against. Only a transport failure (network, HTTP, timeout, malformed answer) or an answer
+ *             that the block is unknown (isUnknownBlockRpcError) moves to the next endpoint. ANY other JSON-RPC error, of
+ *             whatever shape (-32603 with string / nested / JSON data, code 3, -32000, ...), is final for this call:
+ *             thrown with `pinnedFinal`, never failed over, never retried. No error-shape classification sits between a
+ *             revert and a broadcast.
+ *   transportOnly  W68 round 7, for executeOne's head read: only a transport failure moves to the next endpoint; ANY
+ *             JSON-RPC error is thrown as is and never moves `active`.
+ *   start     the endpoint index to ask first (executeOne asks the endpoint whose head it accepted); default `active`.
+ * W68 round 7: `active` (the endpoint asked first) returns to the primary (index 0) once primaryRetryMs has passed since
+ * it moved off it, like the scan plane's makeFailoverRpc: one transient blip never pins every later read to a backup.
+ * callWithIndex(...) is call(...) that also says which endpoint answered ({ result, idx }); callAt(idx, method, params)
+ * asks exactly one endpoint once (no failover, `active` untouched).
+ * W68 round 8 (P1-1): with `chainId`, an endpoint is asked anything only after its own eth_chainId answered that chain
+ * id (verifyEndpoint(idx): lazily on first use, cached). An endpoint that fails in transport, or answers with a provider
+ * / unknown-block error, loses its verification and is checked again before its next use: one that was silent at
+ * session open, or comes back from an outage routed to another chain, can never serve a head, a simulation, a nonce or
+ * a fallback read. A wrong chain id counts as that endpoint failing (WRONG_CHAIN, `wrongChain`); the next one is asked.
+ * W68 round 9 (P1-2b): a verification also EXPIRES. A clean HTTP 200 never proves the endpoint is still on this chain
+ * (a DNS / load-balancer / proxy reroute raises no error), so a verification older than verifyTtlMs (30 s) is taken
+ * again, IN PARALLEL with the request it gates: the answer is used only if that eth_chainId still names this chain,
+ * else it is discarded and the endpoint counts as failed. Between verifyTtlMs / 2 and verifyTtlMs the check is
+ * refreshed in the background (not awaited), so an endpoint in steady use never waits on it.
+ * Healthy path: no added sequential round trip; at most one background eth_chainId per endpoint per 15 s; an endpoint
+ * idle for more than 30 s answers in max(its call, its eth_chainId) instead of its call alone.
+ */
+export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutMs = 4_000, allow = LIVE_READ_METHODS, retryDelayMs = 150, primaryRetryMs = 30_000, now = () => Date.now(), chainId = null, verifyTtlMs = DEFAULT_CHAIN_VERIFY_TTL_MS } = {}) {
   const list = (Array.isArray(urls) ? urls : [urls]).map((u) => String(u ?? "").trim()).filter(Boolean);
   if (!list.length) throw new LiveSignerError("NO_RPC", "no read RPC endpoint");
   for (const u of list) {
@@ -1249,20 +1335,103 @@ export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutM
   }
   let id = 1;
   let active = 0;
-  async function call(method, params = []) {
+  let movedAt = 0; // when `active` last moved off the primary
+  const setActive = (idx) => {
+    if (idx !== active) movedAt = now();
+    active = idx;
+  };
+  const expectChain = chainId === null || chainId === undefined ? null : BigInt(chainId);
+  // when each endpoint last answered eth_chainId == chainId (null: never / failed since); unused without chainId
+  const verifiedAt = list.map(() => null);
+  const ttl = Number.isSafeInteger(verifyTtlMs) && verifyTtlMs > 0 ? verifyTtlMs : DEFAULT_CHAIN_VERIFY_TTL_MS;
+  const ageOf = (idx) => (verifiedAt[idx] === null ? Infinity : now() - verifiedAt[idx]);
+  const fresh = (idx) => expectChain === null || ageOf(idx) < ttl;
+  const verifying = new Map();
+  const unverify = (idx) => {
+    if (expectChain !== null) verifiedAt[idx] = null;
+  };
+  // an error answer that says the endpoint (not the call) is unwell: it is checked again before its next use
+  const noteErrorAnswer = (idx, rpcError) => {
+    if (isProviderRpcError(rpcError) || isUnknownBlockRpcError(rpcError)) unverify(idx);
+  };
+  /** Resolves true once endpoint idx answered eth_chainId == chainId; throws (transport / WRONG_CHAIN) otherwise. */
+  function verifyEndpoint(idx, { force = false } = {}) {
+    if (!force && fresh(idx)) return Promise.resolve(true);
+    if (!verifying.has(idx)) {
+      verifying.set(idx, (async () => {
+        try {
+          const out = await postJson(list[idx], { jsonrpc: "2.0", id: id++, method: "eth_chainId", params: [] }, { fetchImpl, timeoutMs });
+          if (!out || typeof out !== "object" || Array.isArray(out) || out.error || !("result" in out)) throw transportError("eth_chainId not answered");
+          let got;
+          try {
+            got = parseQuantity(out.result, "eth_chainId");
+          } catch {
+            throw transportError("eth_chainId malformed");
+          }
+          if (got !== expectChain) {
+            throw Object.assign(new LiveSignerError("WRONG_CHAIN", `read endpoint ${idx} answered chain id ${got}, not ${expectChain}`), { wrongChain: true });
+          }
+          verifiedAt[idx] = now();
+          return true;
+        } catch (err) {
+          unverify(idx);
+          throw err;
+        } finally {
+          verifying.delete(idx);
+        }
+      })());
+    }
+    return verifying.get(idx);
+  }
+  /**
+   * W68 round 9: one request to endpoint idx, gated on its chain id. Fresh (< ttl / 2): the request alone. Ageing
+   * (ttl / 2 .. ttl): the request alone, plus a background re-check. Never verified, or failed since (round 8): the
+   * check first, then the request (that endpoint is never even asked until it proves its chain). Expired (verified
+   * once, idle > ttl): the re-check runs in parallel with the request and the answer is discarded (the check's error
+   * thrown) unless the check passes.
+   */
+  async function gatedPost(idx, body) {
+    const age = expectChain === null ? 0 : ageOf(idx);
+    if (age < ttl / 2) return postJson(list[idx], body, { fetchImpl, timeoutMs });
+    if (age < ttl) {
+      verifyEndpoint(idx, { force: true }).catch(() => {}); // a failure unverifies it before its next use
+      return postJson(list[idx], body, { fetchImpl, timeoutMs });
+    }
+    if (verifiedAt[idx] === null) {
+      await verifyEndpoint(idx);
+      return postJson(list[idx], body, { fetchImpl, timeoutMs });
+    }
+    const [check, answer] = await Promise.allSettled([verifyEndpoint(idx), postJson(list[idx], body, { fetchImpl, timeoutMs })]);
+    if (check.status === "rejected") throw check.reason;
+    if (answer.status === "rejected") throw answer.reason;
+    return answer.value;
+  }
+  async function callWithIndex(method, params = [], { pinned = false, transportOnly = false, start = null } = {}) {
     if (!allow.has(method)) throw new LiveSignerError("METHOD_NOT_ALLOWED", `${String(method).slice(0, 40)} is not a live read method`);
+    // W68 round 7: back to the primary once primaryRetryMs has passed since `active` moved off it
+    if (active !== 0 && now() - movedAt >= primaryRetryMs) active = 0;
     let lastErr = null;
-    for (let attempt = 0; attempt < list.length; attempt++) {
-      const idx = (active + attempt) % list.length;
+    // a provider error fails over to the next endpoint; with a single endpoint it is asked once more after a short pause
+    const attempts = list.length === 1 ? 2 : list.length;
+    // every endpoint is tried once from the one that last answered (or the one the caller names), whatever `active` becomes
+    const first = Number.isSafeInteger(start) && start >= 0 && start < list.length ? start : active;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (attempt >= list.length) {
+        if (!lastErr?.provider) break;
+        await new Promise((r) => setTimeout(r, retryDelayMs));
+      }
+      const idx = (first + attempt) % list.length;
       let out;
       try {
-        out = await postJson(list[idx], { jsonrpc: "2.0", id: id++, method, params }, { fetchImpl, timeoutMs });
+        // W68 round 8/9: never use an answer from an endpoint not (recently) proven to be on this chain
+        out = await gatedPost(idx, { jsonrpc: "2.0", id: id++, method, params });
       } catch (err) {
+        unverify(idx);
         lastErr = err;
         continue;
       }
-      active = idx;
       if (!out || typeof out !== "object" || Array.isArray(out)) {
+        unverify(idx);
         lastErr = transportError("malformed JSON-RPC answer");
         continue;
       }
@@ -1270,17 +1439,74 @@ export function createLiveReadRpc(urls, { fetchImpl = globalThis.fetch, timeoutM
         const e = new LiveSignerError("RPC_ERROR", sanitizeText(out.error.message ?? "rpc error"));
         e.rpcCode = out.error.code;
         e.data = out.error.data;
+        noteErrorAnswer(idx, out.error);
+        if (pinned) {
+          if (isUnknownBlockRpcError(out.error)) {
+            // a lagging endpoint: it does not have the pinned block yet, so another one is asked for that same block
+            e.unknownBlock = true;
+            e.provider = true; // a single URL is asked once more after a short pause
+            lastErr = e;
+            continue;
+          }
+          e.pinnedFinal = true; // the answer for this block, whatever its shape: final, no failover
+          throw e;
+        }
+        if (transportOnly) throw e; // W68 round 7 (head read): an error answer is final and never moves `active`
+        if (isProviderRpcError(out.error)) {
+          // the provider's error, in an HTTP 200: try the next endpoint instead of failing the call
+          e.provider = true;
+          lastErr = e;
+          continue;
+        }
+        setActive(idx); // the call's own answer (a revert): this endpoint is healthy
         throw e;
       }
       if (!("result" in out)) {
+        unverify(idx);
         lastErr = transportError("JSON-RPC answer has no result");
         continue;
       }
-      return out.result;
+      setActive(idx); // only an endpoint that gave a usable answer becomes the one asked first next time
+      return { result: out.result, idx };
     }
     throw lastErr ?? transportError("no endpoint answered");
   }
-  return { call, endpoints: list.map(redactUrl), size: list.length };
+  const call = async (method, params = [], opts = {}) => (await callWithIndex(method, params, opts)).result;
+  /** One endpoint, one attempt: no failover, no retry, `active` untouched. Any error (transport or JSON-RPC) is thrown. */
+  async function callAt(idx, method, params = []) {
+    if (!allow.has(method)) throw new LiveSignerError("METHOD_NOT_ALLOWED", `${String(method).slice(0, 40)} is not a live read method`);
+    if (!Number.isSafeInteger(idx) || idx < 0 || idx >= list.length) throw new LiveSignerError("NO_RPC", "no such read endpoint");
+    let out;
+    try {
+      out = await gatedPost(idx, { jsonrpc: "2.0", id: id++, method, params });
+    } catch (err) {
+      unverify(idx);
+      throw err;
+    }
+    if (!out || typeof out !== "object" || Array.isArray(out)) {
+      unverify(idx);
+      throw transportError("malformed JSON-RPC answer");
+    }
+    if (out.error) {
+      const e = new LiveSignerError("RPC_ERROR", sanitizeText(out.error.message ?? "rpc error"));
+      e.rpcCode = out.error.code;
+      e.data = out.error.data;
+      noteErrorAnswer(idx, out.error);
+      throw e;
+    }
+    if (!("result" in out)) {
+      unverify(idx);
+      throw transportError("JSON-RPC answer has no result");
+    }
+    return out.result;
+  }
+  return {
+    call, callWithIndex, callAt, verifyEndpoint, endpoints: list.map(redactUrl), size: list.length,
+    isVerified: (idx) => expectChain === null || ageOf(idx) < ttl,
+    get activeIndex() {
+      return active;
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1828,6 +2054,9 @@ export function loadEvmLiveConfig(env, spec) {
   config.bundleBlocks = guard(() => intEnv(env, `${P}_BUNDLE_BLOCKS`, DEFAULT_BUNDLE_BLOCKS, { min: 1, max: 25 })) ?? DEFAULT_BUNDLE_BLOCKS;
   config.maxPlansPerCycle = guard(() => intEnv(env, `${P}_MAX_PLANS_PER_CYCLE`, 4, { min: 1, max: 32 })) ?? 4;
   config.telemetryRefreshMs = guard(() => intEnv(env, `${P}_GAS_REFRESH_MS`, 10_000, { min: 1_000, max: 25_000 })) ?? 10_000;
+  // W68 round 7: the oldest signer head (PC clock - head.timestamp) executeOne simulates against; capped at the scan
+  // plane's own STALE_HEAD default (90 s), so the signer never acts on a head the scanners would refuse
+  config.maxHeadAgeMs = guard(() => intEnv(env, `${P}_MAX_HEAD_AGE_MS`, DEFAULT_MAX_HEAD_AGE_MS, { min: 2_000, max: 90_000 })) ?? DEFAULT_MAX_HEAD_AGE_MS;
   config.dropAfterMs = guard(() => intEnv(env, `${P}_DROP_AFTER_MS`, 120_000, { min: 10_000, max: 3_600_000 })) ?? 120_000;
   config.gasFloorWei = guard(() => (env?.[`${P}_GAS_FLOOR_ETH`] ? parseDecimalUnits(env[`${P}_GAS_FLOOR_ETH`], 18, `${P}_GAS_FLOOR_ETH`) : 0n)) ?? 0n;
   const treasury = String(env?.APEX_TREASURY_ADDRESS ?? "").trim();
@@ -2033,12 +2262,41 @@ export function landedCostWei(rec, rc) {
  */
 const markBoundsOf = (rec) => (decWei(rec?.l1FeeWei) > 0n
   ? { lastBounds: { maxFeePerGas: String(rec.maxFeePerGas), l1FeeWei: String(rec.l1FeeWei), operatorFeeWei: String(rec.operatorFeeWei ?? "0") } } : {});
-/** The bounds of a mark read back from disk, or null when it has none or any field is not a decimal string. */
-const readMarkBounds = (m) => {
-  const b = m?.lastBounds;
-  const dec = (v) => typeof v === "string" && /^\d{1,78}$/.test(v);
-  return b && typeof b === "object" && dec(b.maxFeePerGas) && dec(b.l1FeeWei) && BigInt(b.l1FeeWei) > 0n && dec(b.operatorFeeWei) ? b : null;
+const isDecString = (v) => typeof v === "string" && /^\d{1,78}$/.test(v);
+/** Bounds read back from disk, or null when absent or any field is not a decimal string. */
+const parseMarkBounds = (b) => (b && typeof b === "object" && isDecString(b.maxFeePerGas) && isDecString(b.l1FeeWei) && BigInt(b.l1FeeWei) > 0n && isDecString(b.operatorFeeWei) ? b : null);
+/**
+ * W68 round 9 (P1-1d): what a mark keeps to measure a late-landing SUCCESS the way settleMined would (realizedProfitOf):
+ * the journalled realizedProbe and gated profit. Written only for a record that had a probe, so every other mark keeps
+ * the bytes it had.
+ */
+const markProbeOf = (rec) => (rec?.realizedProbe
+  ? { realizedProbe: rec.realizedProbe, expectedProfitWei: isDecString(String(rec.expectedProfitWei ?? "")) ? String(rec.expectedProfitWei) : null } : null);
+const parseMarkProbe = (p) => {
+  if (!p || typeof p !== "object") return null;
+  try {
+    const realizedProbe = normalizeRealizedProbe(p.realizedProbe);
+    return realizedProbe ? { realizedProbe, expectedProfitWei: isDecString(p.expectedProfitWei) ? p.expectedProfitWei : null } : null;
+  } catch {
+    return null;
+  }
 };
+/**
+ * W68 round 9 (P1-1c/e): every transaction this signer signed at the mark's nonce `next` that is not proven dead, oldest
+ * first: the mark's `prior` list, then its lastHash. [{ hash, charged, bounds, probe }]. A malformed entry is skipped.
+ */
+export function nonceMarkCandidates(m) {
+  if (!m || m.corrupt) return [];
+  const out = [];
+  const add = (hash, charged, bounds, probe) => {
+    const h = lc(hash);
+    if (!HASH_RE.test(h) || out.some((c) => c.hash === h)) return;
+    out.push({ hash: h, charged: charged === true, bounds: parseMarkBounds(bounds), probe: parseMarkProbe(probe) });
+  };
+  for (const p of Array.isArray(m.prior) ? m.prior : []) if (p && typeof p === "object") add(p.hash, p.charged, p.bounds, p.probe);
+  if (m.lastHash) add(m.lastHash, m.lastHashCharged, m.lastBounds, m.lastProbe);
+  return out;
+}
 
 /**
  * The size to hand getL1FeeUpperBound(uint256) so its answer bounds the L1 fee of EVERY signed transaction of at
@@ -2064,6 +2322,9 @@ export function landedRollupFeeWei(rec, rc) {
  * W67 KEEPERS-A-2: validate a plan's optional realised-reward probe { to, data, scaleNum, scaleDen } into its journal
  * form (strings only). `data` is a uint256 view call (e.g. balanceOf(beneficiary), vat.dai(beneficiary)); the realised
  * reward in native wei is (value at the receipt block - value one block earlier) x scaleNum / scaleDen.
+ * Optional `chargeUnknown: true` (W68): a reading that cannot be taken (every endpoint failed, a malformed / empty
+ * return, a block-hash mismatch) is charged as a whole-gas SUCCESS_NET_LOSS instead of the default "unknown: no charge,
+ * no streak reset". Absent / false keeps the default.
  */
 export function normalizeRealizedProbe(p) {
   if (p === undefined || p === null) return null;
@@ -2075,7 +2336,8 @@ export function normalizeRealizedProbe(p) {
   const num = big(p.scaleNum);
   const den = big(p.scaleDen);
   if (num <= 0n || den <= 0n) throw new LiveSignerError("PLAN_INVALID", "realizedProbe.scaleNum / scaleDen must be positive integers");
-  return { to: lc(p.to), data, scaleNum: num.toString(), scaleDen: den.toString() };
+  if (p.chargeUnknown !== undefined && typeof p.chargeUnknown !== "boolean") throw new LiveSignerError("PLAN_INVALID", "realizedProbe.chargeUnknown must be true or false");
+  return { to: lc(p.to), data, scaleNum: num.toString(), scaleDen: den.toString(), ...(p.chargeUnknown === true ? { chargeUnknown: true } : {}) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2491,25 +2753,53 @@ export function callPolicyProblem(policy, { chainId, to, data, value = 0n }) {
  */
 export const nonceMarkPath = (stateDir, chainId, address) => path.join(stateDir, `live_nonce_mark_${chainId}_${lc(address)}.json`);
 function createNonceMark(file, fsImpl) {
+  function read() {
+    let raw;
+    try {
+      raw = fsImpl.readFileSync(file, "utf8");
+    } catch (err) {
+      return err?.code === "ENOENT" ? null : { corrupt: true };
+    }
+    try {
+      const m = JSON.parse(raw);
+      return Number.isSafeInteger(m?.next) && m.next >= 0 ? m : { corrupt: true };
+    } catch {
+      return { corrupt: true };
+    }
+  }
   return {
     file,
-    read() {
-      let raw;
-      try {
-        raw = fsImpl.readFileSync(file, "utf8");
-      } catch (err) {
-        return err?.code === "ENOENT" ? null : { corrupt: true };
-      }
-      try {
-        const m = JSON.parse(raw);
-        return Number.isSafeInteger(m?.next) && m.next >= 0 ? m : { corrupt: true };
-      } catch {
-        return { corrupt: true };
-      }
-    },
+    read,
+    /**
+     * W68 round 9 (P1-1c/e): writing a hash at the SAME `next` the mark already has appends it to the candidates
+     * (the earlier ones move to `prior`, newest NONCE_MARK_MAX_CANDIDATES kept, an existing `charged` kept) instead of
+     * replacing them: an earlier same-nonce transaction that still lands is our own, never foreign. A new `next`
+     * (or no hash) clears them. A mark with one candidate is byte-identical to before.
+     */
     write(next, lastHash = null, { lastHashCharged = false, rec = null } = {}) {
       try {
-        const doc = { schema: "APEX_EVM_LIVE_NONCE_MARK_V1", next, lastHash, ...(lastHashCharged ? { lastHashCharged: true } : {}), ...(lastHash ? markBoundsOf(rec) : {}) };
+        const h = lastHash ? lc(lastHash) : null;
+        let prior = [];
+        let charged = lastHashCharged === true;
+        let same = null;
+        if (h) {
+          const prev = read();
+          if (prev && !prev.corrupt && prev.next === next) {
+            const cands = nonceMarkCandidates(prev);
+            same = cands.find((c) => c.hash === h) ?? null;
+            prior = cands.filter((c) => c.hash !== h).slice(-(NONCE_MARK_MAX_CANDIDATES - 1));
+            if (same?.charged) charged = true;
+          }
+        }
+        const bounds = rec ? (markBoundsOf(rec).lastBounds ?? null) : (same?.bounds ?? null);
+        const probe = rec ? markProbeOf(rec) : (same?.probe ?? null);
+        const doc = {
+          schema: "APEX_EVM_LIVE_NONCE_MARK_V1", next, lastHash: h, ...(h && charged ? { lastHashCharged: true } : {}),
+          ...(h && bounds ? { lastBounds: bounds } : {}), ...(h && probe ? { lastProbe: probe } : {}),
+          ...(prior.length ? {
+            prior: prior.map((c) => ({ hash: c.hash, ...(c.charged ? { charged: true } : {}), ...(c.bounds ? { bounds: c.bounds } : {}), ...(c.probe ? { probe: c.probe } : {}) })),
+          } : {}),
+        };
         fsyncWrite(fsImpl, file, `${JSON.stringify(doc)}\n`);
         return true;
       } catch {
@@ -2528,8 +2818,10 @@ function createNonceMark(file, fsImpl) {
  *   breaker: { check() -> { ok, reason }, recordRevert({ chainId, gasCostWei, outcome, hash }),
  *              recordSuccess({ chainId, gasCostWei, expectedProfitWei, realizedProfitWei, hash }) }
  *     recordRevert outcomes (W67): REVERTED (gasUsed x effectiveGasPrice), SUCCESS_NET_LOSS (mined status 1 whose measured
- *     realised reward was below its gas: gas - reward), UNKNOWN_OUTCOME (nonce consumed, no receipt on any endpoint:
- *     gasLimit x maxFeePerGas). A measured winner calls recordSuccess and is never charged.
+ *     realised reward was below its gas: gas - reward; W68: a chargeUnknown probe that could not be read: the whole cost),
+ *     UNKNOWN_OUTCOME (nonce consumed, no receipt on any endpoint: gasLimit x maxFeePerGas). A measured winner calls
+ *     recordSuccess and is never charged. A mined success with NO probe is never charged: rec.expectedProfitWei is the
+ *     clamped gate budget (min(plan profit, live minProfit), often already net of gas), not realised profit (W68 round 4).
  */
 export async function openEvmLiveSession({ config, env = process.env, stateDir, deps = {} }) {
   const now = deps.now ?? (() => Date.now());
@@ -2577,14 +2869,30 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       locks.push(lock);
     }
     for (const c of config.chains.values()) {
-      const rpc = deps.readRpcFactory ? deps.readRpcFactory(c) : createLiveReadRpc(c.readRpcUrls, { fetchImpl: deps.fetchImpl });
-      // every endpoint that answers must be on this chain (a silent one is tolerated: failover skips it); none -> refuse
-      const probes = deps.readRpcFactory ? [rpc] : c.readRpcUrls.map((u) => createLiveReadRpc([u], { fetchImpl: deps.fetchImpl }));
-      const ids = await Promise.allSettled(probes.map((p) => p.call("eth_chainId", [])));
-      const answered = ids.filter((r) => r.status === "fulfilled");
-      if (!answered.length) throw new LiveSignerError("RPC_UNAVAILABLE", `no RPC for chain ${c.chainId} answered eth_chainId`);
-      for (const r of answered) {
-        if (parseQuantity(r.value, "eth_chainId") !== BigInt(c.chainId)) throw new LiveSignerError("WRONG_CHAIN", `an RPC for chain ${c.chainId} answered another chain id`);
+      // W68 round 8 (P1-1): the read client checks each endpoint's eth_chainId before its first use and again after it
+      // fails, so an endpoint silent here is only used later once it proves it is on this chain
+      const rpc = deps.readRpcFactory ? deps.readRpcFactory(c) : createLiveReadRpc(c.readRpcUrls, { fetchImpl: deps.fetchImpl, now, chainId: c.chainId });
+      // every endpoint that answers must be on this chain (a silent one is tolerated: it is verified on first use); none -> refuse
+      // W68 round 9 (P1-2a): one view per read endpoint over the SAME chain-verified client (callAt: that endpoint, once,
+      // gated on its eth_chainId like every other read), never a second client that skips the chain-id check
+      const probes = deps.readRpcFactory ? [rpc] : c.readRpcUrls.map((_, i) => ({ call: (method, params = []) => rpc.callAt(i, method, params) }));
+      if (typeof rpc.verifyEndpoint === "function" && !deps.readRpcFactory) {
+        let ids = await Promise.allSettled(c.readRpcUrls.map((_, i) => rpc.verifyEndpoint(i)));
+        if (ids.some((r) => r.status === "rejected" && r.reason?.wrongChain)) throw new LiveSignerError("WRONG_CHAIN", `an RPC for chain ${c.chainId} answered another chain id`);
+        // none answered: once more after a short pause (the single-endpoint retry the per-URL probes used to give)
+        if (!ids.some((r) => r.status === "fulfilled")) {
+          await new Promise((r) => setTimeout(r, 150));
+          ids = await Promise.allSettled(c.readRpcUrls.map((_, i) => rpc.verifyEndpoint(i)));
+          if (ids.some((r) => r.status === "rejected" && r.reason?.wrongChain)) throw new LiveSignerError("WRONG_CHAIN", `an RPC for chain ${c.chainId} answered another chain id`);
+        }
+        if (!ids.some((r) => r.status === "fulfilled")) throw new LiveSignerError("RPC_UNAVAILABLE", `no RPC for chain ${c.chainId} answered eth_chainId`);
+      } else {
+        const ids = await Promise.allSettled(probes.map((p) => p.call("eth_chainId", [])));
+        const answered = ids.filter((r) => r.status === "fulfilled");
+        if (!answered.length) throw new LiveSignerError("RPC_UNAVAILABLE", `no RPC for chain ${c.chainId} answered eth_chainId`);
+        for (const r of answered) {
+          if (parseQuantity(r.value, "eth_chainId") !== BigInt(c.chainId)) throw new LiveSignerError("WRONG_CHAIN", `an RPC for chain ${c.chainId} answered another chain id`);
+        }
       }
       if (c.executorV3) {
         const code = await rpc.call("eth_getCode", [c.executorV3, "latest"]);
@@ -2610,7 +2918,9 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       const mark = createNonceMark(nonceMarkPath(stateDir, c.chainId, signer.address), fsImpl);
       // W67 KEEPERS-A-3: one client per read endpoint, so a receipt one lagging backend hides is still found
       const receiptRpcs = deps.receiptRpcsFactory ? deps.receiptRpcsFactory(c) : probes.length > 1 ? probes : [];
-      chains.set(c.chainId, { cfg: c, rpc, receiptRpcs, submitter, journal, mark, telemetry, last: null, lastReconcile: null });
+      // headFloor { number, atMs }: the head the last SIGNED transaction on this chain was simulated at (W68 round 8: set
+      // only once a transaction is journalled, never by a plan that was refused; it binds for maxHeadAgeMs, then lapses)
+      chains.set(c.chainId, { cfg: c, rpc, receiptRpcs, submitter, journal, mark, telemetry, last: null, lastReconcile: null, headFloor: null });
     }
   } catch (err) {
     releaseAll();
@@ -2657,32 +2967,16 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       return null;
     }
     if (BigInt(m.next) === latest) return null;
-    const found = latest === BigInt(m.next) + 1n && m.lastHash ? await receiptFromAnyEndpoint(ch, m.lastHash) : null;
+    // W68 round 9 (P1-1c/e): EVERY transaction signed at m.next that the mark remembers, not only the newest
+    const found = latest === BigInt(m.next) + 1n ? await minedCandidate(ch, nonceMarkCandidates(m)) : null;
     if (found) {
-      // our own last transaction did land after all (a lagging read node / a late landing): account for it, nothing
-      // foreign happened. W67 KEEPERS-A-3: a REVERT found here was settled uncharged (expired / dropped) unless the mark
-      // says it was already charged (UNKNOWN_OUTCOME worst case): charge it exactly once, by the rule settleMined uses
-      // (landedCostWei) on the bounds the mark kept for this hash.
-      const rc = found.rc;
-      if (rc.status === "0x0" && m.lastHashCharged !== true && !chargedHashes.has(lc(m.lastHash))) {
-        const bounds = readMarkBounds(m);
-        let gasCostWei = landedCostWei(bounds ?? {}, rc);
-        if (!bounds && l1FeeModelOf(ch.cfg.chainId) === "OP") {
-          // Fail safe: a mark written before the bounds existed (or whose bounds do not parse) cannot say what this rollup
-          // transaction was signed against. Charge what the receipt shows, and never less than the session's whole
-          // per-transaction cost cap (the most the signer's own gate lets one transaction cost).
-          if (typeof rc.l1Fee === "string" && HEX_QTY_RE.test(rc.l1Fee)) gasCostWei += BigInt(rc.l1Fee);
-          if (gasCostWei < ch.cfg.maxTxCostWei) gasCostWei = ch.cfg.maxTxCostWei;
-        }
-        chargedHashes.add(lc(m.lastHash));
-        stats.reverted += 1;
-        breaker.recordRevert({ chainId: ch.cfg.chainId, gasCostWei, outcome: "REVERTED", hash: m.lastHash });
-        emit("LIVE_TX_REVERTED", { chainId: ch.cfg.chainId, hash: m.lastHash, nonce: Number(m.next), gasCostWei: gasCostWei.toString(), late: true });
-      }
-      // the healed mark names no hash: m.lastHash was mined at m.next, so it can never explain the chain moving past
+      // our own transaction did land after all (a lagging read node / a late landing): account for it, nothing foreign
+      // happened
+      await accountLateLanding(ch, Number(m.next), found);
+      // the healed mark names no hash: the found one was mined at m.next, so it can never explain the chain moving past
       // `latest` (a transaction at `latest` that this signer did not mark first is foreign: FOREIGN_NONCE)
       if (!ch.mark.write(Number(latest), null)) return "NONCE_MARK_UNWRITABLE (nothing was signed)";
-      emit("LIVE_NONCE_MARK_HEALED", { chainId: ch.cfg.chainId, hash: m.lastHash, nonce: Number(latest) });
+      emit("LIVE_NONCE_MARK_HEALED", { chainId: ch.cfg.chainId, hash: found.cand.hash, nonce: Number(latest) });
       return null;
     }
     emit("LIVE_FOREIGN_NONCE", { chainId: ch.cfg.chainId, expected: m.next, latest: Number(latest) });
@@ -2701,6 +2995,118 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       if (a.status === "fulfilled" && isValidMinedReceipt(a.value, hash)) return { rc: a.value, rpc: clients[i] };
     }
     return null;
+  }
+
+  /**
+   * W68 round 9: the one of `cands` (nonce mark candidates, all signed at the same nonce, so at most one can be mined)
+   * that has a valid receipt on any endpoint, as { cand, rc, rpc }, else null. All looked up in parallel.
+   */
+  async function minedCandidate(ch, cands) {
+    if (!cands.length) return null;
+    const got = await Promise.all(cands.map((c) => receiptFromAnyEndpoint(ch, c.hash)));
+    const k = got.findIndex(Boolean);
+    return k < 0 ? null : { cand: cands[k], rc: got[k].rc, rpc: got[k].rpc };
+  }
+
+  /**
+   * W68 round 9 (P1-1c): whether ANY read endpoint still knows `hash` (eth_getTransactionByHash), asked of every endpoint
+   * in parallel. "KNOWN": one returned it. "UNSEEN": at least one answered null, none returned it, none answered
+   * anything else. "UNSURE": otherwise (none answered, or an answer that is neither). Only UNSEEN may settle a record
+   * as dropped / expired: one endpoint that evicted the transaction never speaks for another that still has it.
+   */
+  async function txSeenAnywhere(ch, hash) {
+    const clients = ch.receiptRpcs?.length ? ch.receiptRpcs : [ch.rpc];
+    const answers = await Promise.allSettled(clients.map((r) => r.call("eth_getTransactionByHash", [hash])));
+    let nulls = 0;
+    for (const a of answers) {
+      if (a.status !== "fulfilled") continue;
+      if (a.value && typeof a.value === "object" && lc(a.value.hash) === lc(hash)) return "KNOWN";
+      if (a.value === null) nulls += 1;
+      else return "UNSURE";
+    }
+    return nulls > 0 ? "UNSEEN" : "UNSURE";
+  }
+
+  /**
+   * W68 round 9 (P1-1a): the highest head number any read endpoint answers (each once, in parallel, chain-verified),
+   * never below `seen` (the head the failover client already gave). One frozen or lagging endpoint never decides how
+   * far the chain has come.
+   */
+  async function highestHead(ch, seen) {
+    const rpc = ch.rpc;
+    if (typeof rpc.callAt !== "function" || !(rpc.size > 1)) return seen;
+    const got = await Promise.allSettled(Array.from({ length: rpc.size }, (_, i) => rpc.callAt(i, "eth_getBlockByNumber", ["latest", false])));
+    let top = seen;
+    for (const g of got) {
+      if (g.status !== "fulfilled") continue;
+      try {
+        const n = parseQuantity(g.value?.number, "block number");
+        if (n > top) top = n;
+      } catch {
+        // an endpoint without a usable head says nothing
+      }
+    }
+    return top;
+  }
+
+  /**
+   * Charge a mined status-1 transaction whose measured reward (realizedProfitOf) is below its landed cost, or whose
+   * chargeUnknown probe cannot be read (W68), as SUCCESS_NET_LOSS. Returns { realized, netLossWei, unknown }; the caller
+   * decides about recordSuccess. ONE rule for a journalled record (settleMined) and a late landing (accountLateLanding).
+   */
+  async function chargeNetLoss(ch, rec, rc, gasCostWei, servedBy) {
+    const chainId = ch.cfg.chainId;
+    const realized = await realizedProfitOf(ch, rec, rc, servedBy);
+    let netLossWei = 0n;
+    const unknown = realized.probed && realized.wei === null;
+    if (unknown) {
+      emit("LIVE_TX_REALIZED_UNKNOWN", { chainId, hash: rec.hash, nonce: rec.nonce, gasCostWei: gasCostWei.toString() });
+      // W68: this probe fails toward the breaker: an unreadable reward is charged as if it delivered nothing
+      if (rec.realizedProbe?.chargeUnknown === true && gasCostWei > 0n) netLossWei = gasCostWei;
+    } else if (realized.probed && gasCostWei > realized.wei) {
+      // KEEPERS-A-2: it succeeded but delivered less than its gas -> the net loss is charged like reverted gas
+      netLossWei = gasCostWei - realized.wei;
+    }
+    if (netLossWei > 0n) {
+      stats.netLoss = (stats.netLoss ?? 0) + 1;
+      breaker.recordRevert({ chainId, gasCostWei: netLossWei, outcome: "SUCCESS_NET_LOSS", hash: rec.hash });
+    }
+    return { realized, netLossWei, unknown };
+  }
+
+  /**
+   * A transaction found mined through the nonce mark (settled unmined earlier, or superseded by a later same-nonce
+   * signature), charged exactly once unless already charged (the UNKNOWN_OUTCOME worst case, or this session).
+   * W67 KEEPERS-A-3: a REVERT is charged by the rule settleMined uses (landedCostWei) on the bounds the mark kept.
+   * W68 round 9 (P1-1d): a SUCCESS is measured like settleMined does (realizedProfitOf on the probe the mark kept) and a
+   * net loss is charged; a measured or unprobed winner is not recorded (an unproven late win never resets the streak).
+   */
+  async function accountLateLanding(ch, nonce, { cand, rc, rpc }) {
+    const chainId = ch.cfg.chainId;
+    if (cand.charged || chargedHashes.has(cand.hash)) return;
+    const bounds = cand.bounds;
+    let gasCostWei = landedCostWei(bounds ?? {}, rc);
+    if (!bounds && l1FeeModelOf(chainId) === "OP") {
+      // Fail safe: a mark written before the bounds existed (or whose bounds do not parse) cannot say what this rollup
+      // transaction was signed against. Charge what the receipt shows, and never less than the session's whole
+      // per-transaction cost cap (the most the signer's own gate lets one transaction cost).
+      if (typeof rc.l1Fee === "string" && HEX_QTY_RE.test(rc.l1Fee)) gasCostWei += BigInt(rc.l1Fee);
+      if (gasCostWei < ch.cfg.maxTxCostWei) gasCostWei = ch.cfg.maxTxCostWei;
+    }
+    chargedHashes.add(cand.hash);
+    if (rc.status === "0x0") {
+      stats.reverted += 1;
+      breaker.recordRevert({ chainId, gasCostWei, outcome: "REVERTED", hash: cand.hash });
+      emit("LIVE_TX_REVERTED", { chainId, hash: cand.hash, nonce, gasCostWei: gasCostWei.toString(), late: true });
+      return;
+    }
+    if (!cand.probe) return;
+    const rec = { hash: cand.hash, nonce, realizedProbe: cand.probe.realizedProbe, expectedProfitWei: cand.probe.expectedProfitWei };
+    const { realized, netLossWei } = await chargeNetLoss(ch, rec, rc, gasCostWei, rpc);
+    emit(netLossWei > 0n ? "LIVE_TX_NET_LOSS" : "LIVE_TX_MINED", {
+      chainId, hash: cand.hash, nonce, gasCostWei: gasCostWei.toString(), late: true,
+      realizedProfitWei: realized.wei === null ? null : realized.wei.toString(), ...(netLossWei > 0n ? { netLossWei: netLossWei.toString() } : {}),
+    });
   }
 
   /**
@@ -2757,16 +3163,11 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       // a SETTLE_FAILED retry: the breaker already saw this hash; only the settle is retried
     } else if (ok) {
       stats.succeeded += 1;
-      realized = await realizedProfitOf(ch, rec, rc, servedBy);
-      if (realized.probed && realized.wei === null) {
-        // the reward could not be measured: never reset the revert streak on an unproven win (and never charge a winner)
-        emit("LIVE_TX_REALIZED_UNKNOWN", { chainId, hash: rec.hash, nonce: rec.nonce, gasCostWei: gasCostWei.toString() });
-      } else if (realized.probed && gasCostWei > realized.wei) {
-        // KEEPERS-A-2: it succeeded but delivered less than its gas -> the net loss is charged like reverted gas
-        netLossWei = gasCostWei - realized.wei;
-        stats.netLoss = (stats.netLoss ?? 0) + 1;
-        breaker.recordRevert({ chainId, gasCostWei: netLossWei, outcome: "SUCCESS_NET_LOSS", hash: rec.hash });
-      } else {
+      const measured = await chargeNetLoss(ch, rec, rc, gasCostWei, servedBy);
+      realized = measured.realized;
+      netLossWei = measured.netLossWei;
+      // an unmeasurable reward never resets the revert streak (an unproven win), and a winner is never charged
+      if (!measured.unknown && netLossWei === 0n) {
         breaker.recordSuccess({ chainId, gasCostWei, expectedProfitWei, realizedProfitWei: realized.wei, hash: rec.hash });
       }
       noteCharged(ch, rec);
@@ -2807,8 +3208,22 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         // the nonce is consumed but the failover read gave no receipt for our hash. W67 KEEPERS-A-3: receipts and nonces
         // can come from different (lagging / load-balanced) backends, so ask EVERY configured read endpoint first; a
         // receipt found anywhere is accounted exactly (a revert charges gasUsed x effectiveGasPrice to the breaker).
-        const again = await receiptFromAnyEndpoint(ch, rec.hash);
+        // W68 round 9 (P1-1c/e): in parallel, every EARLIER transaction this signer signed at the same nonce (settled
+        // unmined, then re-signed): if one of them is the one that mined, the nonce went to us, not to another sender
+        const m = ch.mark.read();
+        const earlier = m && !m.corrupt && m.next === rec.nonce ? nonceMarkCandidates(m).filter((c) => c.hash !== lc(rec.hash)) : [];
+        const [again, own] = await Promise.all([receiptFromAnyEndpoint(ch, rec.hash), minedCandidate(ch, earlier)]);
         if (again) return await settleMined(ch, rec, again.rc, again.rpc);
+        if (own) {
+          // our own earlier transaction mined at this nonce: account it exactly (late landing), and settle this record
+          // uncharged (it can never land now); the mark moves past the nonce
+          await accountLateLanding(ch, rec.nonce, own);
+          if (!ch.journal.settle(rec.hash)) return (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash });
+          ch.mark.write(rec.nonce + 1, null); // if this write is lost, the next send heals from the candidates
+          stats.reconciled += 1;
+          emit("LIVE_TX_SUPERSEDED_BY_OWN", { chainId, hash: rec.hash, nonce: rec.nonce, minedHash: own.cand.hash });
+          return (ch.lastReconcile = { state: "SUPERSEDED_BY_OWN", hash: rec.hash, minedHash: own.cand.hash });
+        }
         // Still unseen: another transaction used the nonce, or every endpoint lags. Fail closed: unless the bytes never
         // left this process, charge the worst case (gasLimit x maxFeePerGas) to the breaker as an UNKNOWN_OUTCOME (it
         // counts toward the revert streak, so repeated consumed-by-other trips it), then settle (the nonce can never
@@ -2850,13 +3265,46 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
           emit("LIVE_TX_EXPIRED_UNMINED", { chainId, hash: rec.hash, nonce: rec.nonce, maxBlockNumber: maxBlock.toString() });
           return (ch.lastReconcile = { state: "EXPIRED_UNMINED", hash: rec.hash });
         }
+        // W68 round 8 (P1-1) / round 9 (P1-1a): the head has not passed maxBlockNumber + 1. A private bundle never shows
+        // in a read node's mempool, so "no endpoint knows it" says nothing while its target blocks are still ahead:
+        // builders keep it until maxBlockNumber. Expiry is decided by BLOCKS, never by the wall clock alone (block times
+        // run from 250 ms to 12 s+, and the PC clock may be off). Past dropAfterMs (a grace period only), every endpoint's
+        // head is read once in parallel and the record expires only when
+        //   (1) some verified endpoint's head is past maxBlockNumber + 1 (the failover client's head is frozen or lags), or
+        //   (2) every endpoint's head is still BELOW the head it was signed at: that head was bogus (another chain's, far
+        //       ahead), so its maxBlockNumber can never be reached in a useful time, and then only when no endpoint knows
+        //       the transaction and no receipt exists anywhere.
+        // A head in [signed head, maxBlockNumber + 1] is a live window: PENDING, whatever the clock says.
+        if (now() - Number(rec.signedAtMs ?? now()) > config.dropAfterMs) {
+          const top = await highestHead(ch, headNum);
+          const signedHead = isDecString(String(rec.headBlock ?? "")) ? BigInt(rec.headBlock) : null;
+          const passed = top > maxBlock + 1n;
+          const belowSigned = !passed && signedHead !== null && top < signedHead;
+          const [late, anywhere] = passed || belowSigned
+            ? await Promise.all([receiptFromAnyEndpoint(ch, rec.hash), belowSigned ? txSeenAnywhere(ch, rec.hash) : null])
+            : [null, null];
+          if (late) return await settleMined(ch, rec, late.rc, late.rpc);
+          const bogusAhead = belowSigned && anywhere === "UNSEEN";
+          if (passed || bogusAhead) {
+            if (!ch.journal.settle(rec.hash)) return (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash });
+            markSettled(ch, rec, false);
+            stats.reconciled += 1;
+            stats.dropped += 1;
+            emit("LIVE_TX_EXPIRED_UNMINED", { chainId, hash: rec.hash, nonce: rec.nonce, maxBlockNumber: maxBlock.toString(), headBlock: top.toString(), ...(bogusAhead ? { stuckHead: true } : {}) });
+            return (ch.lastReconcile = { state: "EXPIRED_UNMINED", hash: rec.hash, ...(bogusAhead ? { stuckHead: true } : {}) });
+          }
+        }
         return (ch.lastReconcile = { state: "PENDING", hash: rec.hash, untilBlock: maxBlock.toString() });
       }
       const known = await ch.rpc.call("eth_getTransactionByHash", [rec.hash]);
       if (known && typeof known === "object" && lc(known.hash) === lc(rec.hash)) return (ch.lastReconcile = { state: "PENDING_KNOWN", hash: rec.hash });
       if (known === null && now() - Number(rec.signedAtMs ?? now()) > config.dropAfterMs) {
-        const late = await receiptFromAnyEndpoint(ch, rec.hash);
+        // W68 round 9 (P1-1c): the failover client's null is one endpoint's view; before dropping, ask every endpoint for
+        // a receipt and for the transaction, in parallel (a receipt wins: a mined transaction is "known" too)
+        const [late, anywhere] = await Promise.all([receiptFromAnyEndpoint(ch, rec.hash), txSeenAnywhere(ch, rec.hash)]);
         if (late) return await settleMined(ch, rec, late.rc, late.rpc);
+        if (anywhere === "KNOWN") return (ch.lastReconcile = { state: "PENDING_KNOWN", hash: rec.hash });
+        if (anywhere !== "UNSEEN") return (ch.lastReconcile = { state: "PENDING_UNSEEN", hash: rec.hash });
         if (!ch.journal.settle(rec.hash)) return (ch.lastReconcile = { state: "SETTLE_FAILED", hash: rec.hash });
         markSettled(ch, rec, false);
         stats.reconciled += 1;
@@ -2892,16 +3340,21 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
    * OP Stack: an upper bound, at the head block's L1 prices, on what the chain debits on top of gas for ANY type-2
    * transaction to (to, value, data) that this chain's caps allow: getL1FeeUpperBound(size bound) and
    * getOperatorFee(gas cap), both monotonic, so the bound holds whatever nonce, fees and gas limit are signed.
+   * W68 round 7 (P1-2): this IS a profit / cost gate, so both reads are pinned to the simulation block (`blockTag`, the
+   * head executeOne accepted) and sent `pinned`: a lagging endpoint can only say it lacks that block (failover to a
+   * caught-up one), and any other error answer (a rate limit included) is final -> L1_FEE_UNAVAILABLE, nothing signed.
+   * An older block's L1 price can never stand in for the head's.
    * Never throws: { l1Wei, operatorWei, sizeBound } or { problem } (missing, malformed or zero -> the caller refuses).
    */
-  async function readOpStackFee(ch, { to, value, data, gasCap }) {
+  async function readOpStackFee(ch, { to, value, data, gasCap, blockTag, start = null }) {
     try {
       const c = ch.cfg;
       const sizeBound = BigInt(unsignedEip1559Length({
         chainId: c.chainId, nonce: 2n ** 64n - 2n, maxPriorityFeePerGas: c.maxPriorityFeeWei, maxFeePerGas: c.maxFeeWei + c.maxPriorityFeeWei,
         gasLimit: c.maxGasLimit, to, value, data,
       }));
-      const view = (sel, arg) => ch.rpc.call("eth_call", [{ to: OP_GAS_PRICE_ORACLE, data: `${sel}${arg.toString(16).padStart(64, "0")}` }, "latest"]);
+      if (blockTag === undefined || blockTag === null || blockTag === "latest") return { problem: "L1_FEE_UNPINNED: no simulation block to read the fee at" };
+      const view = (sel, arg) => ch.rpc.call("eth_call", [{ to: OP_GAS_PRICE_ORACLE, data: `${sel}${arg.toString(16).padStart(64, "0")}` }, blockTag], { pinned: true, start });
       const [l1Hex, opHex] = await Promise.all([view(SEL_L1_FEE_UPPER_BOUND, opFeeSizeArg(sizeBound)), view(SEL_OPERATOR_FEE, gasCap)]);
       if (typeof l1Hex !== "string" || typeof opHex !== "string" || !WORD_RE.test(l1Hex) || !WORD_RE.test(opHex)) return { problem: "L1_FEE_MALFORMED" };
       if (BigInt(l1Hex) === 0n) return { problem: "L1_FEE_ZERO: the oracle priced a rollup transaction at 0" };
@@ -2909,6 +3362,76 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     } catch (err) {
       return { problem: `L1_FEE_READ_FAILED: ${String(err?.code || "ERROR").slice(0, 40)}` };
     }
+  }
+
+  const maxHeadAgeMsOf = () => (Number.isSafeInteger(config.maxHeadAgeMs) && config.maxHeadAgeMs > 0 ? config.maxHeadAgeMs : DEFAULT_MAX_HEAD_AGE_MS);
+  /** The floor the last signed transaction set (W68 round 8): binding for maxHeadAgeMs after it was signed, then 0. */
+  const liveHeadFloor = (ch) => (ch.headFloor && now() - ch.headFloor.atMs <= maxHeadAgeMsOf() ? ch.headFloor.number : 0n);
+
+  /**
+   * W68 round 7 (P1-1): the head block executeOne simulates and signs against. Read with transport-only failover (an
+   * error answer never moves the shared `active`), then judged: it must carry a timestamp no older than maxHeadAgeMs
+   * and (W68 round 8) no more than MAX_HEAD_AHEAD_MS ahead of the PC clock (HEAD_AHEAD_OF_CLOCK: a future stamp on old
+   * state), a 32-byte block hash (every pinned call names that exact block), and a number at least `required` =
+   * max(the plan's scan / build block, the head the last signed transaction used while that floor is live). A head
+   * that fails is not refused yet: every other read endpoint is asked once, in parallel, and the highest head that
+   * passes is used (its endpoint is asked first by every pinned call). Only when none passes is the plan refused
+   * (STALE_HEAD). Every endpoint asked has proven its chain id (createLiveReadRpc `chainId`).
+   * Healthy path: one eth_getBlockByNumber, exactly as before.
+   * Returns { head, number, idx } or { problem }.
+   */
+  async function readSignerHead(ch, minBlockNumber) {
+    const rpc = ch.rpc;
+    const maxAgeMs = BigInt(maxHeadAgeMsOf());
+    const floor = liveHeadFloor(ch);
+    const required = typeof minBlockNumber === "bigint" && minBlockNumber > floor ? minBlockNumber : floor;
+    const judge = (head) => {
+      if (!head || typeof head !== "object") return { problem: "HEAD_MISSING: no latest block" };
+      let number;
+      let ts;
+      try {
+        number = parseQuantity(head.number, "block number");
+      } catch {
+        return { problem: "HEAD_MALFORMED: block number" };
+      }
+      if (head.timestamp === undefined || head.timestamp === null) return { problem: "HEAD_TIMESTAMP_MISSING", number };
+      try {
+        ts = parseQuantity(head.timestamp, "block timestamp");
+      } catch {
+        return { problem: "HEAD_TIMESTAMP_MALFORMED", number };
+      }
+      const ageMs = BigInt(Math.floor(now())) - ts * 1_000n;
+      if (ageMs > maxAgeMs) return { problem: `HEAD_TOO_OLD: block ${number} is ${ageMs / 1_000n}s old (max ${maxAgeMs / 1_000n}s)`, number };
+      if (ageMs < -MAX_HEAD_AHEAD_MS) return { problem: `HEAD_AHEAD_OF_CLOCK: block ${number} is stamped ${-ageMs / 1_000n}s ahead of the clock (max ${MAX_HEAD_AHEAD_MS / 1_000n}s)`, number };
+      if (typeof head.hash !== "string" || !HASH_RE.test(head.hash)) return { problem: `HEAD_HASH_MISSING: block ${number} has no 32-byte hash`, number };
+      if (number < required) {
+        const why = typeof minBlockNumber === "bigint" && minBlockNumber === required ? "HEAD_BEHIND_PLAN" : "HEAD_REGRESSED";
+        return { problem: `${why}: block ${number} < ${required}`, number };
+      }
+      return { head, number };
+    };
+    let first;
+    if (typeof rpc.callWithIndex === "function") {
+      first = await rpc.callWithIndex("eth_getBlockByNumber", ["latest", false], { transportOnly: true });
+    } else {
+      first = { result: await rpc.call("eth_getBlockByNumber", ["latest", false], { transportOnly: true }), idx: null };
+    }
+    const v = judge(first.result);
+    if (!v.problem) return { ...v, idx: first.idx };
+    // before refusing: every other endpoint, once, in parallel (no failover, `active` untouched)
+    if (Number.isSafeInteger(first.idx) && typeof rpc.callAt === "function" && rpc.size > 1) {
+      const others = [];
+      for (let k = 1; k < rpc.size; k++) others.push((first.idx + k) % rpc.size);
+      const got = await Promise.allSettled(others.map((idx) => rpc.callAt(idx, "eth_getBlockByNumber", ["latest", false])));
+      let best = null;
+      got.forEach((g, k) => {
+        if (g.status !== "fulfilled") return;
+        const w = judge(g.value);
+        if (!w.problem && (best === null || w.number > best.number)) best = { ...w, idx: others[k] };
+      });
+      if (best) return best;
+    }
+    return v;
   }
 
   /** One plan through every gate. Never throws; returns { id, chainId, outcome, reason, ... }. */
@@ -2952,28 +3475,47 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     if (!feeModel) return skip("L1_FEE_UNAVAILABLE", `NO_L1_FEE_SOURCE: chain ${c.chainId} has no verified L1 data fee source (nothing was signed)`);
     const planL1FeeWei = plan.l1DataFeeWei ?? 0n;
     if (typeof planL1FeeWei !== "bigint" || planL1FeeWei < 0n) return skip("PLAN_INVALID", "L1_FEE_INVALID: plan.l1DataFeeWei must be a non-negative BigInt");
+    // W68 round 7: the block the plan was scanned / built at (optional); the signer never simulates below it
+    const minBlockNumber = plan.minBlockNumber ?? null;
+    if (minBlockNumber !== null && (typeof minBlockNumber !== "bigint" || minBlockNumber <= 0n)) {
+      return skip("PLAN_INVALID", "MIN_BLOCK_INVALID: plan.minBlockNumber must be a positive BigInt");
+    }
     const from = lc(signer.address);
     const value = typeof plan.value === "bigint" ? plan.value : 0n;
     let data = plan.data;
     let probe = null;
     let effectiveProfitWei = typeof plan.expectedProfitWei === "bigint" ? plan.expectedProfitWei : null;
     try {
-      const head = await ch.rpc.call("eth_getBlockByNumber", ["latest", false]);
+      // W68 round 7 (P1-1): a fresh head, never below one this chain already accepted or the plan's own scan block
+      const got = await readSignerHead(ch, minBlockNumber);
+      if (got.problem) return skip("STALE_HEAD", `${got.problem} (nothing was signed)`);
+      const { head, idx: headIdx } = got;
       const baseFee = parseQuantity(head?.baseFeePerGas ?? "0x0", "baseFeePerGas");
-      const headNum = parseQuantity(head?.number, "block number");
+      const headNum = got.number;
+      // W68 round 8 (P1-1): no ratchet here; the floor moves only once a transaction is journalled (below)
       if (baseFee > c.maxFeeWei) return skip("GAS_CAP", `BASE_FEE_ABOVE_CAP: ${baseFee} > ${c.maxFeeWei}`);
       // ---- simulation (eth_call) -----------------------------------------------------------------------------
+      // W68 round 6: every simulation / profit-gate call is pinned to the head block read above (EIP-1898 blockHash;
+      // W68 round 8: readSignerHead refuses a head without one, so this never degrades to a block number) and sent
+      // `pinned`: a lagging endpoint can only answer for this block or say it does not have it, so a failover can never
+      // simulate older state, and any other error answer is final (SIMULATION_FAILED, nothing signed). Same calls,
+      // same count: no added round trip.
+      const headHash = typeof head?.hash === "string" && HASH_RE.test(head.hash) ? lc(head.hash) : null;
+      if (!headHash) return skip("STALE_HEAD", "HEAD_HASH_MISSING (nothing was signed)");
+      const simTag = { blockHash: headHash };
+      const estTag = toQuantity(headNum);
+      const lagged = (err) => err?.transport === true || err?.unknownBlock === true;
       if (plan.kind === "V3") {
         const probeData = plan.v3.encode(MAX_UINT256);
         let actual = null;
         try {
-          await ch.rpc.call("eth_call", [{ from, to: plan.to, data: probeData, value: toQuantity(value) }, "latest"]);
+          await ch.rpc.call("eth_call", [{ from, to: plan.to, data: probeData, value: toQuantity(value) }, simTag], { pinned: true, start: headIdx });
           return skip("SIMULATION_FAILED", "PROBE_DID_NOT_REVERT");
         } catch (err) {
           const rd = revertDataOf(err);
           const dec = rd && typeof plan.v3.decodeRevert === "function" ? plan.v3.decodeRevert(rd) : null;
           if (!dec || dec.name !== "InsufficientProfit") {
-            return skip("SIMULATION_FAILED", dec ? `${dec.name}${dec.args?.length ? `(${dec.args.map(String).join(",")})` : ""}` : `PROBE_REVERT_UNDECODED${err?.transport ? "_TRANSPORT" : ""}`);
+            return skip("SIMULATION_FAILED", dec ? `${dec.name}${dec.args?.length ? `(${dec.args.map(String).join(",")})` : ""}` : `PROBE_REVERT_UNDECODED${lagged(err) ? "_TRANSPORT" : ""}`);
           }
           actual = BigInt(dec.args[0]);
         }
@@ -3004,11 +3546,11 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       }
       let ret;
       try {
-        ret = await ch.rpc.call("eth_call", [{ from, to: plan.to, data, value: toQuantity(value) }, "latest"]);
+        ret = await ch.rpc.call("eth_call", [{ from, to: plan.to, data, value: toQuantity(value) }, simTag], { pinned: true, start: headIdx });
       } catch (err) {
         const rd = revertDataOf(err);
         const dec = rd && typeof plan.v3?.decodeRevert === "function" ? plan.v3.decodeRevert(rd) : null;
-        return skip("SIMULATION_FAILED", dec ? dec.name : `REVERTED${err?.transport ? "_TRANSPORT" : ""}`);
+        return skip("SIMULATION_FAILED", dec ? dec.name : `REVERTED${lagged(err) ? "_TRANSPORT" : ""}`);
       }
       if (typeof plan.checkReturn === "function") {
         const why = plan.checkReturn(ret);
@@ -3028,8 +3570,33 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       }
       const planCap = typeof plan.gasLimitCap === "bigint" && plan.gasLimitCap > 0n ? plan.gasLimitCap : c.maxGasLimit;
       // the rollup fee read is in flight while eth_estimateGas runs: no sequential round trip, and none at all off OP
-      const feeRead = feeModel === "OP" ? readOpStackFee(ch, { to: plan.to, value, data, gasCap: planCap < c.maxGasLimit ? planCap : c.maxGasLimit }) : null;
-      const est = parseQuantity(await ch.rpc.call("eth_estimateGas", [{ from, to: plan.to, data, value: toQuantity(value) }, "latest"]), "gas estimate");
+      // W68 round 7 (P1-2): pinned to the simulation block like every other gate. Arbitrum (IN_GAS) has no separate fee
+      // read: the parent-chain data fee is inside this eth_estimateGas, which is pinned to the head block number.
+      const feeRead = feeModel === "OP" ? readOpStackFee(ch, { to: plan.to, value, data, gasCap: planCap < c.maxGasLimit ? planCap : c.maxGasLimit, blockTag: simTag, start: headIdx }) : null;
+      // W68 round 8 (R7-4): eth_estimateGas names its block by number (the form every client takes), and a number does
+      // not tell two forks apart. It is asked of the head endpoint first; an answer from any other endpoint (a pinned
+      // failover) is used only if that endpoint's block at this number carries the accepted head hash, else the plan
+      // is refused (ESTIMATE_BLOCK_MISMATCH, nothing signed). Healthy path: no added round trip.
+      const estParams = [{ from, to: plan.to, data, value: toQuantity(value) }, estTag];
+      let estHex;
+      if (typeof ch.rpc.callWithIndex === "function" && typeof ch.rpc.callAt === "function" && Number.isSafeInteger(headIdx)) {
+        const got = await ch.rpc.callWithIndex("eth_estimateGas", estParams, { pinned: true, start: headIdx });
+        if (got.idx !== headIdx) {
+          let blk = null;
+          try {
+            blk = await ch.rpc.callAt(got.idx, "eth_getBlockByNumber", [estTag, false]);
+          } catch {
+            blk = null;
+          }
+          if (!blk || typeof blk.hash !== "string" || lc(blk.hash) !== headHash) {
+            return skip("SIMULATION_FAILED", `ESTIMATE_BLOCK_MISMATCH: the endpoint that estimated block ${headNum} is not on the accepted head block (nothing was signed)`);
+          }
+        }
+        estHex = got.result;
+      } else {
+        estHex = await ch.rpc.call("eth_estimateGas", estParams, { pinned: true, start: headIdx });
+      }
+      const est = parseQuantity(estHex, "gas estimate");
       const gasLimit = (est * BigInt(config.gasBufferBps ?? 12_000) + 9_999n) / 10_000n;
       if (gasLimit > c.maxGasLimit || gasLimit > planCap) return skip("GAS_CAP", `GAS_LIMIT_ABOVE_CAP: ${gasLimit}`);
       // ---- fees & profit -------------------------------------------------------------------------------------
@@ -3078,10 +3645,13 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         });
         maxFee = maxFeeBase + priority;
       } else {
-        // inclusive cap (every other bot, unchanged): maxFeePerGas <= maxFeeWei, a cap-pinned bid shrinks to the headroom
+        // inclusive cap (every other bot): maxFeePerGas <= maxFeeWei, a cap-pinned bid shrinks to the headroom. The bid
+        // keeps the minimum net profit too (W68 round 3): a plan whose pre-tip net clears the floor never bids itself
+        // under it (NET_BELOW_MIN) by a flat profit share.
         priority = computePriorityBid({
           expectedProfitWei: profitAfterFeeWei, gasLimit, baseFeeWei: windowBaseFee, minPriorityWei: c.minPriorityFeeWei,
           maxPriorityWei: c.maxPriorityFeeWei, bidBps: config.priorityBidBps ?? 0, hintWei: plan.priorityFeeHintWei ?? null,
+          minNetProfitWei: c.minNetProfitWei,
         });
         if (windowBaseFee + priority > c.maxFeeWei) priority = c.maxFeeWei - windowBaseFee;
         maxFee = baseHeadroom + priority;
@@ -3098,10 +3668,20 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         return skip("POLICY_REFUSED", refused);
       }
       // ---- nonce ---------------------------------------------------------------------------------------------
-      const [latestHex, pendingHex] = await Promise.all([
-        ch.rpc.call("eth_getTransactionCount", [from, "latest"]),
-        ch.rpc.call("eth_getTransactionCount", [from, "pending"]),
-      ]);
+      // W68 round 8 (P2-3): the committed nonce is read pinned to the simulation block, starting at the head endpoint:
+      // a failover can only answer for that same block, and any other error answer (a -32005 included) is final, so a
+      // stale backup's nonce is never signed. "pending" cannot be pinned; it starts at the head endpoint too, and any
+      // disagreement with the pinned count still refuses (NONCE_RPC_DISAGREE / UNKNOWN_PENDING_TX).
+      let latestHex;
+      let pendingHex;
+      try {
+        [latestHex, pendingHex] = await Promise.all([
+          ch.rpc.call("eth_getTransactionCount", [from, simTag], { pinned: true, start: headIdx }),
+          ch.rpc.call("eth_getTransactionCount", [from, "pending"], { start: headIdx }),
+        ]);
+      } catch (err) {
+        return skip("NONCE_UNAVAILABLE", `${err?.code || "ERROR"}${err?.rpcCode !== undefined ? ` ${err.rpcCode}` : ""} (nothing was signed)`);
+      }
       const nonce = parseQuantity(latestHex, "nonce");
       const pending = parseQuantity(pendingHex, "pending nonce");
       if (pending > nonce) return skip("BLOCKED_PENDING", `UNKNOWN_PENDING_TX: pending ${pending} > latest ${nonce}`);
@@ -3137,6 +3717,9 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       // disk, crash) then heals on the next pass (our hash found mined) instead of blocking the chain as FOREIGN_NONCE forever
       if (!ch.mark.write(Number(nonce), lc(signed.txHash), { rec: journalRec })) return skip("NONCE_MARK_UNWRITABLE", "nothing was sent");
       if (!ch.journal.write(journalRec)) return skip("JOURNAL_FAILED", "PENDING_RECORD_UNWRITABLE (nothing was sent)");
+      // W68 round 8 (P1-1): the head floor moves only here, once a transaction is journalled, and lapses after
+      // maxHeadAgeMs (a refused or reverting plan never moves it; plan.minBlockNumber stays an unconditional floor)
+      ch.headFloor = { number: headNum, atMs: now() };
       // ---- broadcast (HALT re-checked once more; a refusal here provably never left the process) ----------------
       const h2 = halt();
       if (h2.halted) {
@@ -3169,7 +3752,9 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
   async function executePlans(plans) {
     stats.cycles += 1;
     const list = (Array.isArray(plans) ? plans : []).filter(Boolean);
-    const score = (p) => (typeof p.expectedProfitWei === "bigint" ? p.expectedProfitWei : 0n);
+    // an optional plan.rankProfitWei (W68 round 4: hidden_edges Morpho's net-after-gas) orders the plans; the gate and
+    // the bid still use expectedProfitWei (before gas: executeOne deducts the landed gas itself)
+    const score = (p) => (typeof p.rankProfitWei === "bigint" ? p.rankProfitWei : typeof p.expectedProfitWei === "bigint" ? p.expectedProfitWei : 0n);
     list.sort((a, b) => (score(b) > score(a) ? 1 : score(b) < score(a) ? -1 : 0));
     const results = [];
     const sentOn = new Set();
@@ -3245,11 +3830,24 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     halt,
     refreshTelemetry: () => Promise.all([...chains.values()].map((ch) => ch.telemetry.refresh())),
     journal: (cid) => chains.get(cid)?.journal ?? null,
-    /** A read-only eth_call on one armed chain (from = the signer), for plan builders that need fresh on-chain facts. */
-    ethCall: async (chainId, call) => {
+    /**
+     * A read-only eth_call on one armed chain (from = the signer), for plan builders that need fresh on-chain facts.
+     * W68 round 7: { blockTag, pinned: true } reads at that one block (a positive BigInt or a hex quantity) as a pinned
+     * call: only a transport failure or "unknown block" moves to another endpoint, any other error answer is final and
+     * never moves the endpoint later reads (and executeOne's head read) start from. Default: "latest", unpinned.
+     */
+    ethCall: async (chainId, call, { blockTag = "latest", pinned = false } = {}) => {
       const ch = chains.get(chainId);
       if (!ch) throw new LiveSignerError("CHAIN_NOT_ARMED", `chain ${chainId} is not armed`);
-      return ch.rpc.call("eth_call", [{ from: lc(signer.address), to: normalizeAddress(call?.to, "call.to"), data: call?.data ?? "0x" }, "latest"]);
+      let tag = "latest";
+      if (pinned) {
+        if (typeof blockTag === "bigint" && blockTag > 0n) tag = toQuantity(blockTag);
+        else if (typeof blockTag === "string" && /^0x[0-9a-f]{1,16}$/i.test(blockTag) && BigInt(blockTag) > 0n) tag = lc(blockTag);
+        else throw new LiveSignerError("PLAN_INVALID", "a pinned ethCall needs a block number");
+      } else if (blockTag !== "latest") {
+        throw new LiveSignerError("PLAN_INVALID", "a block tag other than latest needs pinned: true");
+      }
+      return ch.rpc.call("eth_call", [{ from: lc(signer.address), to: normalizeAddress(call?.to, "call.to"), data: call?.data ?? "0x" }, tag], { pinned });
     },
     close,
     get closed() {

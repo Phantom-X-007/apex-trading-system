@@ -68,6 +68,9 @@ const MAX_HOPS = 4;
 const GOLDEN_NUM = 618_033_988_749n;
 const GOLDEN_DEN = 1_000_000_000_000n;
 const SEARCH_BRUTE_WIDTH = 8n;
+// Golden-section always runs until the bracket is at most SEARCH_BRUTE_WIDTH wide (never a per-unit scan of a huge
+// range). Each step keeps <= max(0.618 w, w / 2 + 1) of the bracket, so 200 steps close any width below 2^138.
+const MAX_GOLDEN_ITERS = 200;
 
 export const SUI_FLASHLOAN_LENDERS = Object.freeze({
   DEEPBOOK_V3: Object.freeze({
@@ -1569,7 +1572,7 @@ function buildCoarseGrid(lo, hi, extraHints = [], points = 32) {
   return [...set].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
-function optimizeBorrowOnInterval(lo, hi, scoreFn, { extraHints = [], coarseGridPoints = 32, maxSearchIters = 80 } = {}) {
+function optimizeBorrowOnInterval(lo, hi, scoreFn, { extraHints = [], coarseGridPoints = 32, maxSearchIters = 80, stats = null } = {}) {
   const cache = new Map();
   const evalAt = (x) => {
     const key = x.toString();
@@ -1622,7 +1625,8 @@ function optimizeBorrowOnInterval(lo, hi, scoreFn, { extraHints = [], coarseGrid
   for (const [initL, initR] of brackets) {
     let a = initL;
     let b = initR;
-    for (let iter = 0; iter < maxSearchIters && b - a > SEARCH_BRUTE_WIDTH; iter += 1) {
+    const iterCap = Math.max(maxSearchIters, MAX_GOLDEN_ITERS);
+    for (let iter = 0; iter < iterCap && b - a > SEARCH_BRUTE_WIDTH; iter += 1) {
       const w = b - a;
       const step = maxBig((w * GOLDEN_NUM) / GOLDEN_DEN, (w >> 1n) + 1n);
       const x1 = b - step;
@@ -1643,7 +1647,11 @@ function optimizeBorrowOnInterval(lo, hi, scoreFn, { extraHints = [], coarseGrid
         a = c1;
       }
     }
-    for (let x = a; x <= b; x += 1n) {
+    // Bounded final scan: every unit of a <= SEARCH_BRUTE_WIDTH bracket, else (width > 2^138 only) its ends + middle.
+    const finalPoints = [];
+    if (b - a <= SEARCH_BRUTE_WIDTH) for (let x = a; x <= b; x += 1n) finalPoints.push(x);
+    else finalPoints.push(a, a + ((b - a) >> 1n), b);
+    for (const x of finalPoints) {
       const v = evalAt(x);
       if (v.netProfitMist > bestVal.netProfitMist || (v.netProfitMist === bestVal.netProfitMist && v.ok && !bestVal.ok)) {
         bestVal = v;
@@ -1656,6 +1664,7 @@ function optimizeBorrowOnInterval(lo, hi, scoreFn, { extraHints = [], coarseGrid
   if (hiVal.netProfitMist > bestVal.netProfitMist || (hiVal.netProfitMist === bestVal.netProfitMist && hiVal.ok && !bestVal.ok)) {
     bestVal = hiVal;
   }
+  if (stats) stats.evaluations = cache.size;
 
   return bestVal;
 }
@@ -1913,6 +1922,103 @@ export function optimizeSuiFlashloan({
     rejectedLenders: Object.freeze(rejectedLenders),
     lendersEvaluated: evaluatedLenders.length,
   });
+}
+
+/**
+ * Multi-lender water-filling (W68): ONE total borrow X is filled from the cheapest lender first (fee ppm, then
+ * canonical source order, then list order), each up to its live liquidity, and every part is a loan in the same
+ * PTB. X maximises exact net profit = cycle out - X - every part's fee - gas - each used lender's overhead, so the
+ * next lender takes units only while the marginal unit still pays its fee. Disabled lenders and lenders whose
+ * liquidity is below their minimum borrow are skipped with a reason. `borrowHints` (e.g. the owner's listed sizes)
+ * and the cumulative liquidity breakpoints seed the coarse grid; `maxBorrow` bounds the total.
+ *
+ * u64 bounds (Sui `Coin` values are u64): the total is capped at U64_MAX - minProfitUnits, and a total whose
+ * repayment (principal + every fee) + minProfitUnits, cycle output, or any intermediate hop output exceeds U64_MAX is
+ * infeasible. A lender
+ * whose minimum borrow exceeds what is left of the total is skipped for that total (the next lender fills it).
+ * Worst case over a u64 range: <= 66 log + 32 linear + 16 hint coarse points, then 2 brackets x (2 x <= 89 golden
+ * + <= 9 final) points, i.e. < 510 cycle quotes (measured <= ~430, including u128 decoded liquidity).
+ */
+export function waterFillSuiFlashloan({
+  lenders, legs, minBorrow = 1n, maxBorrow = null, gasCostMist = 0n, minNetProfitMist = 1n, valuation = null,
+  borrowHints = [], allowSplit = true, requireFullFill = true, coarseGridPoints = 32, maxSearchIters = 80,
+  minProfitUnits = 0n,
+} = {}) {
+  if (!Array.isArray(lenders) || lenders.length === 0 || lenders.length > 8) {
+    throw new SuiFlashloanOptimizerError('NO_LENDERS', 'lenders must hold 1..8 lenders');
+  }
+  const minB = toExactBigInt(minBorrow, 'minBorrow', { min: 1n });
+  const maxB = maxBorrow !== null && maxBorrow !== undefined ? toExactBigInt(maxBorrow, 'maxBorrow', { min: 1n }) : null;
+  const baseGasMist = toExactBigInt(gasCostMist, 'gasCostMist', { min: 0n });
+  const minNet = toExactBigInt(minNetProfitMist, 'minNetProfitMist', { min: 1n });
+  const floorUnits = toExactBigInt(minProfitUnits, 'minProfitUnits', { min: 0n, max: U64_MAX - 1n });
+  const u64Room = U64_MAX - floorUnits; // repayment and every coin amount stay <= this
+  const rejectedLenders = [];
+  const ladder = [];
+  lenders.forEach((raw, i) => {
+    const lender = normalizeFlashloanLender(raw, i);
+    const reason = !lender.enabled ? 'LENDER_DISABLED'
+      : lender.liquidity < lender.minBorrow ? 'INSUFFICIENT_LENDER_LIQUIDITY' : null;
+    if (reason) rejectedLenders.push(Object.freeze({ lenderId: lender.id, source: lender.source, reason }));
+    else ladder.push(lender);
+  });
+  ladder.sort((a, b) => (a.feePpm !== b.feePpm ? (a.feePpm < b.feePpm ? -1 : 1)
+    : a.sourceRank - b.sourceRank || a.sourceIndex - b.sourceIndex));
+  const result = (best, reason, evaluations = 0) => Object.freeze({
+    schema: SCHEMA, liveArmed: false, liveBroadcastCapable: LIVE_BROADCAST_CAPABLE, ok: reason === null,
+    reason: reason ?? 'OPTIMAL_WATER_FILL_FOUND', best, rejectedLenders: Object.freeze(rejectedLenders), evaluations,
+  });
+  const liquidity = ladder.reduce((sum, lender) => sum + lender.liquidity, 0n);
+  const hi = minBig(maxB !== null && maxB < liquidity ? maxB : liquidity, u64Room);
+  const lo = ladder.length ? maxBig(minB, ladder.reduce((m, lender) => minBig(m, lender.minBorrow), ladder[0].minBorrow)) : minB;
+  if (ladder.length === 0 || hi < lo) return result(null, 'NO_LENDER_LIQUIDITY');
+  // Valued like a real loss (units -> MIST), so an infeasible point always ranks below every feasible one.
+  const infeasible = (borrow) => ({ ok: false, borrowAmount: borrow, netProfitMist: valueUnitsInMist(-borrow, valuation) - baseGasMist - 1n });
+
+  const scoreAt = (borrow) => {
+    const loans = [];
+    let left = borrow;
+    let flashFee = 0n;
+    let gas = baseGasMist;
+    for (const lender of ladder) {
+      if (left === 0n) break;
+      const part = minBig(left, lender.liquidity);
+      // A remainder below this lender's minimum skips it; the next lender in fee order may still place it.
+      if (part < lender.minBorrow) continue;
+      const fee = computeFlashloanFee(part, lender);
+      loans.push(Object.freeze({
+        lenderId: lender.id, source: lender.source, protocol: lender.protocol, poolId: lender.poolId,
+        feePpm: lender.feePpm, borrowAmount: part, flashFee: fee, repayment: part + fee,
+      }));
+      left -= part;
+      flashFee += fee;
+      gas += lender.gasOverheadMist;
+    }
+    // Unplaceable remainder, or a repayment that cannot fit a u64 coin with the floor on top: not fillable.
+    if (left !== 0n || borrow + flashFee > u64Room) return infeasible(borrow);
+    const cycle = quoteMultiHopCycle(legs, borrow, { allowSplit, requireFullFill });
+    // Every Coin<T> of the route is a u64: the final output AND each intermediate hop's output (W68 round 3).
+    if (cycle.ok && (cycle.amountOut > U64_MAX || (cycle.hopQuotes ?? []).some((hop) => hop.amountOut > U64_MAX))) return infeasible(borrow);
+    const repayment = borrow + flashFee;
+    const grossProfitUnits = (cycle.ok ? cycle.amountOut : 0n) - repayment;
+    const grossProfitMist = valueUnitsInMist(grossProfitUnits, valuation);
+    return {
+      ok: cycle.ok, borrowAmount: borrow, loans: Object.freeze(loans), amountOut: cycle.ok ? cycle.amountOut : 0n,
+      flashFee, repayment, grossProfitUnits, grossProfitMist, gasCostMist: gas, netProfitMist: grossProfitMist - gas, cycle,
+    };
+  };
+  const hints = [];
+  let cumulative = 0n;
+  for (const lender of ladder) {
+    cumulative += lender.liquidity;
+    hints.push(cumulative);
+  }
+  for (const raw of borrowHints) hints.push(toExactBigInt(raw, 'borrowHint', { min: 1n }));
+  const stats = { evaluations: 0 };
+  const best = optimizeBorrowOnInterval(lo, hi, scoreAt, { extraHints: hints, coarseGridPoints, maxSearchIters, stats });
+  if (!best.ok) return result(null, 'CYCLE_INFEASIBLE', stats.evaluations);
+  if (best.netProfitMist < minNet) return result(null, 'NET_PROFIT_BELOW_MINIMUM', stats.evaluations);
+  return result(Object.freeze({ ...best, lenderCount: best.loans.length }), null, stats.evaluations);
 }
 
 // -----------------------------------------------------------------------------

@@ -13,7 +13,7 @@ import { GWEI, WAD } from "../../flashloan_cascade_planner.mjs";
 import * as S from "../../evm_live_signer.mjs";
 import * as E from "../../executor_v3_encoder.mjs";
 import { createKeeperBreaker } from "../../evm_rpc.mjs";
-import { armedEnv, createMockEvm, tempDir, writeKeyFile } from "./live_harness.mjs";
+import { RPC_URL, RPC_URL_B, armedEnv, createMockEvm, headHashOf, tempDir, writeKeyFile } from "./live_harness.mjs";
 import {
   CASCADE_OVERDRIVE_SCHEMA,
   LIVE_BROADCAST_CAPABLE,
@@ -471,6 +471,7 @@ describe("P0-3: V3 cascade plans use the signer's { to, data, v3: { encode, floo
       },
       baseFeeWei: 10n * GWEI,
       pricedAtBlock: 20_000_000n, // review r5: the snapshot block (the mock signer's head), carried by every signer plan
+      pricedAtBlockHash: headHashOf(20_000_000n), // W68 scan price trust: and its hash
       settings: settings(),
     });
     const why = Object.fromEntries(out.entries.map((e) => [e.id, e.vetoReason]));
@@ -482,17 +483,17 @@ describe("P0-3: V3 cascade plans use the signer's { to, data, v3: { encode, floo
     const dir = tempDir();
     const mock = createMockEvm({ executor: EXECUTOR, onCall: flashExecutor(WAD) });
     try {
-      const env = armedEnv("KEEPER", { keyFile: writeKeyFile(dir), executor: EXECUTOR, extra: { KEEPER_STATE_DIR: path.join(dir, "state") } });
+      const env = armedEnv("KEEPER", { keyFile: writeKeyFile(dir), executor: EXECUTOR, extra: { KEEPER_STATE_DIR: path.join(dir, "state"), KEEPER_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}` } });
       const config = loadRunnerConfig({ ...env, KEEPER_LIVE_ARMED: "0" });
       const breaker = createKeeperBreaker({ statePath: config.breakerStatePath, haltPath: config.haltPath });
       const live = await openKeeperLive({ env, config, armedConfig: S.resolveLiveArming(env, keeperDynamicBidSpec(env)).config, breaker, deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } } });
       try {
         // the stub, had it been forwarded, is refused by the signer before any signature
-        const stub = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers: {}, ethPriceUsdWad: 3_000n * WAD, cascadePlans: [{ id: "x", source: "cascade_aaveV3", chainId: 1, kind: "V3", binding: {}, expectedProfitWei: WAD, pricedAtBlock: mock.state.headNumber }] });
+        const stub = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers: {}, ethPriceUsdWad: 3_000n * WAD, cascadePlans: [{ id: "x", source: "cascade_aaveV3", chainId: 1, kind: "V3", binding: {}, expectedProfitWei: WAD, pricedAtBlock: mock.state.headNumber, pricedAtBlockHash: headHashOf(mock.state.headNumber) }], ethPriceAt: { number: mock.state.headNumber, hash: headHashOf(mock.state.headNumber) } });
         assert.equal(stub.broadcast, 0);
         assert.equal(stub.results[0].outcome, "PLAN_INVALID");
         assert.equal(mock.state.relayLog.length, 0);
-        const res = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers: {}, ethPriceUsdWad: 3_000n * WAD, cascadePlans: out.signerPlans });
+        const res = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers: {}, ethPriceUsdWad: 3_000n * WAD, ethPriceAt: { number: mock.state.headNumber, hash: headHashOf(mock.state.headNumber) }, cascadePlans: out.signerPlans });
         assert.equal(res.broadcast, 1, jsonBig(res.results));
         const sent = S.parseSignedEip1559(mock.bundleTxs()[0]);
         assert.equal(sent.tx.data.slice(0, 10), E.V3_SELECTORS.executeFlashSteps);

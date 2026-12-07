@@ -126,6 +126,8 @@ export function loadSuiConfig(env = process.env) {
   if (armed !== '0' && armed !== '1') throw error('Invalid Sui live arming value');
   const optimizerEnabledRaw = env.SUI_MEV_OPTIMIZER_ENABLED ?? '0';
   if (optimizerEnabledRaw !== '0' && optimizerEnabledRaw !== '1') throw error('Invalid SUI_MEV_OPTIMIZER_ENABLED value');
+  const registrySizingRaw = env.SUI_MEV_REGISTRY_SIZING ?? '1';
+  if (registrySizingRaw !== '0' && registrySizingRaw !== '1') throw error('Invalid SUI_MEV_REGISTRY_SIZING value');
   const maxParallelLanes = Number(
     exactUint(env.SUI_MEV_MAX_PARALLEL_LANES ?? String(SUI_DEFAULT_POOL_SIZE), 'max parallel lanes', 1n, BigInt(SUI_DEFAULT_POOL_SIZE)),
   );
@@ -173,6 +175,8 @@ export function loadSuiConfig(env = process.env) {
     streamPollMs: Number(exactUint(env.SUI_MEV_STREAM_POLL_MS ?? '250', 'stream poll ms', 50n, 10_000n)),
     // Wave 58 PR-B7 live signer / producer settings (none of them arms anything; SUI_MEV_LIVE_ARMED=1 + the CLI preflight do).
     registryFile: env.SUI_MEV_REGISTRY_FILE ? resolve(env.SUI_MEV_REGISTRY_FILE) : null,
+    // W68: registry routes with a sizing model borrow the water-filled optimum (default on; 0 = listed fixed amounts).
+    registrySizing: registrySizingRaw === '1',
     allowedPackages: Object.freeze([...allowedPackages]),
     allowLegacyJsonRpc: env.APEX_SUI_ALLOW_LEGACY_JSONRPC === '1',
     signerLockDir: env.SUI_MEV_SIGNER_LOCK_DIR ? resolve(env.SUI_MEV_SIGNER_LOCK_DIR) : DEFAULT_SIGNER_LOCK_DIR,
@@ -1062,7 +1066,7 @@ export function createSuiKeeper({
   }),
   // Registry-driven live candidate producer (SUI_MEV_REGISTRY_FILE); the JSON feed file stays supported alongside it.
   producer = config.registryFile
-    ? createSuiLiveCandidateProducer({ registry: loadSuiRouteRegistry({ file: config.registryFile }), operator: config.operator })
+    ? createSuiLiveCandidateProducer({ registry: loadSuiRouteRegistry({ file: config.registryFile }), operator: config.operator, sizing: config.registrySizing })
     : null,
   candidates = async (context) => {
     const produced = producer ? await producer.produce(context) : [];
@@ -3536,7 +3540,7 @@ async function runArmedCli({ once, streamMode, pollMs, effectiveEnv, deps, stdou
     const now = deps.now ?? Date.now;
     const gasTelemetry = createSuiGasTelemetry({ now, floorMist: config.minOperatorSui });
     const registry = config.registryFile ? loadSuiRouteRegistry({ file: config.registryFile }) : null;
-    const producer = deps.producer ?? (registry ? createSuiLiveCandidateProducer({ registry, operator: config.operator }) : null);
+    const producer = deps.producer ?? (registry ? createSuiLiveCandidateProducer({ registry, operator: config.operator, sizing: config.registrySizing }) : null);
     const allowedPackages = new Set([...config.allowedPackages, ...(registry?.packages ?? [])]);
     signer = createLiveSuiSigner({
       config,
@@ -3546,6 +3550,8 @@ async function runArmedCli({ once, streamMode, pollMs, effectiveEnv, deps, stdou
       lock,
       env: effectiveEnv,
       allowedPackages,
+      // W68: registry flash-loan lender pairs, allowlisted by exact target and only as a bijective borrow -> repay pair.
+      lenderPairs: registry?.lenderPairs ?? null,
       allowLegacyJsonRpc: config.allowLegacyJsonRpc,
       now,
       ...(deps.haltFiles ? { haltFiles: deps.haltFiles } : {}),

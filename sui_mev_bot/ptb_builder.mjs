@@ -11,6 +11,8 @@ const LSTS = ['spring_sui', 'haedal', 'alphafi', 'volo', 'aftermath'];
 const DEXES = ['cetus', 'deepbook_v3', 'turbos', 'aftermath', 'bluefin', 'momentum'];
 const LENDERS = ['current', 'suilend', 'navi', 'scallop', 'fluid_sui', 'bucket_v2'];
 const FLASH_CALL = /^(borrow|return)_flashloan_(base|quote)$/;
+// Move framework packages (0x1 std, 0x2 sui, 0x3 sui_system): never a flash-loan lender.
+const FRAMEWORK_PACKAGES = new Set(['0x1', '0x2', '0x3'].map((id) => '0x' + id.slice(2).padStart(64, '0')));
 
 function requireValue(condition, message) {
   if (!condition) throw new Error(redactUrl(message));
@@ -301,7 +303,16 @@ function buildFlashPtb({ flash, treasury, minProfitUnits }, legs) {
       const id = normalizeAddress(clean.objectId);
       const existing = objects.get(id);
       if (existing) {
-        requireValue(bytes.equals(existing.bytes), 'Conflicting PTB object inputs');
+        if (!bytes.equals(existing.bytes)) {
+          // W68: one shared object taken read-only by a stage and mutably by a lender this PTB borrows from (or the
+          // reverse) is one mutable CallArg, exactly as buildOptimizedFlashloanPtb merges it. Anything else conflicts.
+          const prior = ptb.inputs[existing.reference.input];
+          requireValue(clean.kind === 'shared' && prior.kind === 'shared' &&
+            exactUint(clean.initialSharedVersion, 'shared object version', 1n) ===
+            exactUint(prior.initialSharedVersion, 'shared object version', 1n), 'Conflicting PTB object inputs');
+          prior.mutable = true;
+          existing.bytes = inputBytes(prior);
+        }
         return existing.reference;
       }
       objects.set(id, { bytes, reference: { input: ptb.inputs.length } });
@@ -318,15 +329,88 @@ function buildFlashPtb({ flash, treasury, minProfitUnits }, legs) {
   const call = (target, typeArgs, args) => add({ kind: 'MoveCall', target, typeArgs: [...typeArgs], args });
   const pure = (type, value) => input({ kind: 'pure', type, value });
   const split = (coin, amountArg) => ({ result: add({ kind: 'SplitCoins', coin, amounts: [amountArg] }), index: 0 });
-  const pool = input({ ...flash.pool, kind: 'shared' });
-  const principal = pure('u64', amount);
-  const target = normalizeAddress(flash.packageId) + '::pool::';
-  const loan = call(target + 'borrow_flashloan_' + flash.side, typeArgs, [pool, principal]);
-  const { coin, type } = legs.reduce((previous, stage) => stageCoin(stage, previous, call, input),
-    { coin: { result: loan, index: 0 }, type: assetType });
+  // W68 water-fill: up to 8 loans in this one PTB (`flash.loans`; absent = the single DeepBook loan of `flash`). A
+  // DeepBook V3 loan uses pool::borrow_flashloan_<side> / return_flashloan_<side> (fee 0); a `call` loan uses the
+  // registry's allowlisted borrow(..$amount) -> (Coin<T>, Receipt) and repay(..$repayCoin, $receipt). Each loan repays
+  // exactly principal + fee, and its receipt is consumed once, by its own repay call (audited below).
+  const loans = flash.loans === undefined ? [{ ...flash, kind: 'deepbook_v3' }] : flash.loans;
+  requireValue(Array.isArray(loans) && loans.length >= 1 && loans.length <= MAX_LOANS, 'Invalid flash-loan list');
+  const reserved = new Set();
+  // Lender / pool objects of this PTB's loans that a stage may not take as an input (the route's own flash pool keeps
+  // its pre-W68 behaviour: a stage may trade on it).
+  const ownPool = flash.pool?.objectId ? normalizeAddress(flash.pool.objectId) : null;
+  const loanObjects = new Set();
+  let total = 0n;
+  let owed = 0n;
+  const taken = loans.map((loan) => {
+    const principal = exactUint(loan?.amount, 'borrow amount', 1n);
+    const fee = exactUint(loan.fee ?? '0', 'flash-loan fee');
+    total += principal;
+    owed += principal + fee;
+    if (loan.kind === 'deepbook_v3') {
+      requireValue(['base', 'quote'].includes(loan.side) && !sameType(loan.baseType, loan.quoteType) && fee === 0n &&
+        sameType(loan.side === 'base' ? loan.baseType : loan.quoteType, assetType), 'Invalid DeepBook flash loan');
+      const target = normalizeAddress(loan.packageId) + '::pool::';
+      const types = [loan.baseType, loan.quoteType];
+      const pool = input({ ...loan.pool, kind: 'shared' });
+      if (normalizeAddress(loan.pool.objectId) !== ownPool) loanObjects.add(normalizeAddress(loan.pool.objectId));
+      const owedArg = pure('u64', principal); // one input for borrow and repay, as before multi-loan support
+      const at = call(target + 'borrow_flashloan_' + loan.side, types, [pool, owedArg]);
+      return { at, owedArg, repay: (part) => call(target + 'return_flashloan_' + loan.side, types, [pool, part, { result: at, index: 1 }]) };
+    }
+    requireValue(loan.kind === 'call' && sameType(loan.coinType, assetType) && loan.lender?.kind === 'shared' &&
+      loan.lender.mutable === true && loan.borrow && loan.repay, 'Invalid flash loan');
+    const [borrowTarget, repayTarget] = [loan.borrow, loan.repay].map((step) => {
+      const [pkg, , fun] = abi(step.target);
+      requireValue(Array.isArray(step.args) && !fun.match(FLASH_CALL) && !FRAMEWORK_PACKAGES.has(pkg), 'Invalid flash loan');
+      return abi(step.target).join('::');
+    });
+    requireValue(borrowTarget !== repayTarget, 'Invalid flash loan');
+    reserved.add(borrowTarget);
+    reserved.add(repayTarget);
+    const lender = input(loan.lender);
+    loanObjects.add(normalizeAddress(loan.lender.objectId));
+    const fill = (step, tokens) => {
+      const used = new Set();
+      const args = step.args.map((arg) => {
+        if (typeof arg !== 'string') return input(arg);
+        requireValue(Object.hasOwn(tokens, arg) && !used.has(arg), 'Invalid flash-loan call arguments');
+        used.add(arg);
+        return tokens[arg];
+      });
+      requireValue(used.size === Object.keys(tokens).length, 'Invalid flash-loan call arguments');
+      return args;
+    };
+    const at = call(loan.borrow.target, loan.borrow.typeArgs ?? [], fill(loan.borrow, { $lender: lender, $amount: pure('u64', principal) }));
+    return {
+      at,
+      owedArg: null,
+      owed: principal + fee,
+      repay: (part) => call(loan.repay.target, loan.repay.typeArgs ?? [],
+        fill(loan.repay, { $lender: lender, $repayCoin: part, $receipt: { result: at, index: 1 } })),
+    };
+  });
+  requireValue(total === amount && owed + minimum <= U64_MAX, 'Flash-loan amounts do not match the borrow');
+  const first = { result: taken[0].at, index: 0 };
+  if (taken.length > 1) add({ kind: 'MergeCoins', destination: first, sources: taken.slice(1).map((t) => ({ result: t.at, index: 0 })) });
+  const stageCall = (target, typeArgs, args) => {
+    requireValue(!reserved.has(abi(target).join('::')), 'Flash-loan receipt calls belong to the composer');
+    return call(target, typeArgs, args);
+  };
+  const stageInput = (arg) => {
+    requireValue(arg?.kind === 'pure' || !loanObjects.has(normalizeAddress(arg?.objectId)),
+      'A route stage may not use a flash-loan lender object');
+    return input(arg);
+  };
+  const { coin, type } = legs.reduce((previous, stage) => stageCoin(stage, previous, stageCall, stageInput),
+    { coin: first, type: assetType });
   requireValue(sameType(assetType, type), 'Route asset does not match repayment asset');
-  const repayment = split(coin, principal);
-  call(target + 'return_flashloan_' + flash.side, typeArgs, [pool, repayment, { result: loan, index: 1 }]);
+  const repaidAt = taken.map((loan) => loan.repay(split(coin, loan.owedArg ?? pure('u64', loan.owed))));
+  taken.forEach((loan, i) => {
+    const uses = ptb.commands.flatMap((command, at) => commandArgs(command)
+      .filter((arg) => arg.result === loan.at && arg.index === 1).map(() => at));
+    requireValue(uses.length === 1 && uses[0] === repaidAt[i], 'Unreturned flash-loan receipt');
+  });
   // Splitting and merging makes the profit floor an on-chain abort condition.
   const floor = split(coin, pure('u64', minimum));
   add({ kind: 'MergeCoins', destination: coin, sources: [floor] });

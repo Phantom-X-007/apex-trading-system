@@ -18,6 +18,7 @@
 // review findings (rent, slot pin, mint allowlist, size cap, pool reuse, ranking) live in w68_sol_3hop_review_fixes.test.mjs.
 
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -274,7 +275,7 @@ function armedEnv(extra = {}) {
     SOL_JITO_KLEND_WSOL_FEE_RECEIVER: ADDR.klendFee,
     SOL_JITO_KLEND_FLASH_FEE_BPS: "1",
     SOL_JITO_LIVE_SLIPPAGE_BPS: "8",
-    SOL_JITO_PRODUCER_MAX_BORROW_LAMPORTS: (2_000n * SOL).toString(),
+    SOL_JITO_PRODUCER_MAX_BORROW_LAMPORTS: (50n * SOL).toString(), // #766 round 3: the 50 SOL live-producer cap binds 3-hop too
     SOL_JITO_PRODUCER_BORROW_STEP_LAMPORTS: SOL.toString(),
     ...extra,
   };
@@ -345,6 +346,7 @@ function makeFakeJupiter({
         outAmount: String(out),
         swapMode: "ExactIn",
         platformFee: null,
+        contextSlot: 310_000_100, // Jupiter's priced-at slot (W68 #766: required on 2-hop legs)
         otherAmountThreshold: String((out * (10_000n - slip)) / 10_000n),
         slippageBps: Number(slip),
         routePlan,
@@ -435,7 +437,14 @@ function makeMainnet({
       const flashFee = (borrow * flashFeeBps + 9_999n) / 10_000n;
 
       const swapCount = ixs.filter((c) => staticKeys[c.programIdIndex] === S.JUPITER_V6_PROGRAM_ID).length;
-      const legQuotes = quotes.slice(-swapCount);
+      // A 2-hop live-producer candidate is re-sized with parallel quotes (W68 #766), so its legs are matched by the borrowed
+      // amount (leg 1 in = borrow, leg 2 in = leg 1's minimum out), not taken as the last two quotes.
+      let legQuotes = quotes.slice(-swapCount);
+      if (swapCount === 2) {
+        const leg1 = quotes.findLast((q) => q.inputMint === S.WSOL_MINT && q.inAmount === String(borrow));
+        const leg2 = leg1 && quotes.findLast((q) => q.inputMint === leg1.outputMint && q.inAmount === leg1.otherAmountThreshold);
+        if (leg1 && leg2) legQuotes = [leg1, leg2];
+      }
       const finalQuote = legQuotes.at(-1);
       const wsolGain = simWsolProfitOverride !== null ? simWsolProfitOverride : BigInt(finalQuote.outAmount) - borrow - flashFee;
 
@@ -476,7 +485,7 @@ function makeMainnet({
 /** Produce one real 3-hop opportunity from `live_opportunity_producer.mjs`. */
 function produceWhale3Hop(doc = whaleSnapshot({ asOfMs: 50_000 }), envExtra = {}) {
   const cfg = P.loadProducerConfig({
-    SOL_JITO_PRODUCER_MAX_BORROW_LAMPORTS: (2_000n * SOL).toString(),
+    SOL_JITO_PRODUCER_MAX_BORROW_LAMPORTS: (50n * SOL).toString(), // #766 round 3: the 50 SOL live-producer cap binds 3-hop too
     SOL_JITO_PRODUCER_BORROW_STEP_LAMPORTS: SOL.toString(),
     ...envExtra,
   });
@@ -668,7 +677,7 @@ test("W68 3-hop flag safety: default off (0/unset) keeps 3-hop shadow-only & 2-h
     assert.equal(res.ok, true);
     assert.equal(res.status.liveProducer.triangularLiveEnabled, false);
     assert.equal(res.status.liveProducer.triangularSubmittedThisCycle, 0);
-    assert.equal(net.calls.sentBundles.length, 1, "2-hop still executes unchanged");
+    assert.equal(net.calls.sentBundles.length, 1, `2-hop still executes unchanged: ${JSON.stringify(res.liveCycle?.results ?? res.liveCycle, (k, v) => (typeof v === "bigint" ? String(v) : v))}`);
     assert.equal(res.liveCycle.results[0].kind, "SOL_LST_CLMM_ARB");
     const decoded = S.decodeV0Transaction(net.calls.sentBundles[0].txs[0]);
     const swapCount = decoded.message.compiledInstructions.filter(
@@ -1166,6 +1175,7 @@ test("W68 3-hop direct DEX legBuilders path: builds verified 3-leg Orca exact-in
     expectedTip: built.expectedTip,
     labels: built.labels,
   });
+  assert.equal(crypto.createHash("sha256").update(Buffer.from(signed.base64, "base64")).digest("hex"), "79a77c0f56dafee2333882aa5c731a864267131582fa0eeda7eccde5a42f4160");
   assert.equal(S.verifySignedV0Transaction(signed.base64).ok, true);
   assert.ok(signed.serializedBytes <= S.SOLANA_MAX_TX_BYTES);
 });

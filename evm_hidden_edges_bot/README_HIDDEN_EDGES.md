@@ -71,20 +71,35 @@ Scanners that are not configured report `UNCONFIGURED` (never a crash). Run one 
   `MORPHO_DISCOVERY_BLOCKS` adds borrowers seen in recent `Borrow` logs: default one day of blocks at `MORPHO_BLOCK_TIME_MS`,
   capped at 10,000 (7,200 at 12 s), `0` = off) plus `MORPHO_NATIVE_PRICE_USD` for gas in USD. A position is priced with the
   `PreLiquidation` contract's own `preLiquidationOracle`, which can differ from the market's oracle. In the loop, discovery is
-  incremental: after the first window a market is asked only for its new blocks plus a 64-block overlap that is re-read and
-  replaced every cycle (a `Borrow` a short reorg moved or removed follows it). Every request is at most the span the provider
-  accepts (a range-limit answer halves the span and retries, so a lag larger than the provider's cap is walked in chunks;
-  every accepted read doubles the span back toward the window, and a refused span is asked again only after 16 accepted
-  reads, so a burst of range-limit answers never leaves discovery permanently behind), at most 16 `eth_getLogs` per market
-  per cycle. No window above the cycle's head is ever asked: a lagging endpoint whose head is below the range already
+  incremental: after the first window a market is asked only for its new blocks plus a reorg overlap that is re-read and
+  replaced (a `Borrow` a short reorg moved or removed follows it). The overlap is 64 blocks at 12 s kept as time
+  (`morphoDiscoveryOverlapBlocks`: 384 at 2 s, 3,072 at 250 ms, never above the window). Every request is at most the span
+  the provider accepts (a range-limit answer halves the span and retries, so a lag larger than the provider's cap is walked
+  in chunks; every accepted read doubles the span back toward the window, and a refused span is asked again only after 16
+  accepted reads, so a burst of range-limit answers never leaves discovery permanently behind). The per-market, per-cycle
+  `eth_getLogs` budget is 16, scaled up to cover the overlap at the provider's span (`morphoDiscoveryRequestBudget`, at most
+  128). Each cycle reads the tip first: the new blocks plus the previous cycle's new blocks (the hot band, so a reorg of
+  the last tip is seen the next cycle), in one wave of up to 8 windows sent together, never probing a span above the one
+  the provider last accepted. The overlap re-read and the backfill follow with what is left, also in parallel waves (at
+  most 8 waves each per cycle); when the overlap does not fit, the re-read stops, the cycle is not complete, and the next
+  cycle resumes where it stopped (a rolling cursor kept on every cut), so the whole overlap is re-read over a few
+  consecutive cycles. A steady 12 s / 2 s chain is one request in one wave, as before; 100 ms behind a 10-block cap went
+  from ~124 sequential `eth_getLogs` a cycle to ~8 waves with the tip in the first. Each scan reports `discoveryWaves`,
+  `discoveryRequests` and per-market `discoveryCoverage` (tip and re-read ranges, `fin`, cursor, complete).
+  No window above the cycle's head is ever asked: a lagging endpoint whose head is below the range already
   scanned reads nothing and reports `DISCOVERY_HEAD_LAGGING` (never complete) until its head reaches that range (after 64
   such cycles in a row the window of its own head is read afresh). A "beyond current head" answer is an error, never a
   range limit. Window blocks not read yet are reported as `discoveryBacklogBlocks` and read by
   the next cycles; a failed read is reported in `discoveryErrors` and keeps the borrowers already known. Reorgs deeper than
-  64 blocks are outside this guarantee. A single `--once` run on a provider that caps the range reads the newest accepted
+  the overlap are outside this guarantee. A single `--once` run on a provider that caps the range reads the newest accepted
   span only (the backlog is reported); the loop completes it.
 - **Euler:** `EULER_EVC`, `EULER_VAULTS`, and owners via `EULER_OWNERS` / `EULER_OWNERS_FILE`; `EULER_LIQUIDATOR_OWNER` is an
-  address only (never a key).
+  address only (never a key). Armed, each `HIDDEN_EDGES_EULER_ROUTES_JSON` route names its `profitToken` and where the surplus
+  lands (`profitAccount`: `"$OWNER"`, the signer EOA, the default for a plain ERC-20; `"$LIQUIDATOR"`, the default only for a
+  route vault's shares). A liquidator sub-account other than 0 (`EULER_LIQUIDATOR_SUB_ID`, default 255) is an address with no
+  key: a plain ERC-20 left there is stuck, so `"$LIQUIDATOR"` with a plain token is refused. The armed start checks that every
+  `profitToken` answers `balanceOf` (a codeless address or the `0xeeee…` native sentinel refuses it), and a reward reading that
+  cannot be taken is charged to the breaker.
 
 ## Reading an alert
 
@@ -113,17 +128,45 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   route per market), and Euler V2 liquidations through a direct-EOA `EVC.batch` (enableController, enableCollateral,
   liquidate with fresh `checkLiquidation` amounts, then the owner unwind, which must end in `verifyDebtMax(vault, liquidator, 0)`).
   The EVC is never allowlisted on V3. Firepit stays dry-run.
-- **Where it sends (armed):** only on chains that bill no data fee outside execution gas: Ethereum `1`, HyperEVM `999`,
-  Avalanche C-Chain `43114`, and the Sepolia testnet `11155111` (`ARMED_EXECUTION_CHAIN_IDS` in
-  `hidden_edges_live_plans.mjs`; each one is an L1 row of the shared signer's own fee table, which refuses every other id,
-  so Holesky `17000` and Hoodi `560048` are not on it). An Euler plan whose batch simulation reverts in the signer sits out
-  `min(2^n, 64)` cycles after its n-th revert in a row, so it cannot take a signer slot every cycle. **Every other chain is scan-only when armed**: Arbitrum, Base, OP Mainnet, Unichain, World
-  Chain, Blast and any chain id not on that list. The shared signer judges a plan on its execution gas alone, so on a rollup
-  the L1 data fee would be missing from its profit gate, its cost cap and its revert accounting. On such a chain the scan,
-  the alerts and the dry-run output are unchanged; no plan is handed to the signer, each one is listed in
+- **Where it sends (armed):** on every chain the shared signer has an L1 fee model for (`l1FeeModelOf` in
+  `keepers_evm/evm_live_signer.mjs`, imported by `isArmedExecutionChain` in `hidden_edges_live_plans.mjs`, never copied):
+  today Ethereum `1`, HyperEVM `999`, Avalanche `43114`, Sepolia `11155111` (L1), Arbitrum `42161` (fee inside gas), and
+  the OP Stack chains OP `10`, Base `8453`, Unichain `130`, World Chain `480`, Base Sepolia `84532`, OP Sepolia `11155420`.
+  **The signer charges the rollup L1 data fee** (OP Stack: `GasPriceOracle.getL1FeeUpperBound` + `getOperatorFee`, carried
+  over the submission window) and deducts it from the expected profit in every money check; this bot never deducts it
+  itself. Any chain the signer has no model for (Blast, Linea, Scroll, zkSync, Holesky, Hoodi, an unknown id) stays
+  scan-only when armed: the scan and alerts are unchanged, no plan reaches the signer, each is listed in
   `liveExecution.planSkips` with `L2_L1_DATA_FEE_UNACCOUNTED`, and `liveExecution.scanOnlyChains`, the start line and a
-  `LIVE_CHAIN_SCAN_ONLY` event name the chain. No env var, route or plan field changes this. **Rollup execution for this bot
-  unlocks in a follow-up, once the signer-level L1 data fee (PR #742) has merged.**
+  `LIVE_CHAIN_SCAN_ONLY` event name the chain. No env var, route or plan field adds a chain. An Euler plan whose batch
+  simulation reverts in the signer sits out `min(2^n, 64)` cycles after its n-th revert in a row.
+- **Morpho everywhere, Euler on L1-fee-free chains only (W68 round 5):** Morpho V3 plans carry an on-chain `minProfit` and
+  run on every chain above. An Euler `EVC.batch` has no on-chain profit floor (`verifyDebtMax` only proves the debt is
+  repaid) and its expected profit is the scanner's static estimate, so Euler plans are armed only where `l1FeeModelOf` is
+  `L1` (`1`, `999`, `43114`, `11155111`) and refused on every rollup with `EULER_ROLLUP_NO_PROFIT_FLOOR`. Every Euler route
+  must name its `profitToken` (the token the unwind leaves the surplus in): the plan carries a realized-reward probe
+  (`balanceOf(liquidator sub-account)` at the mined block and the block before), so a batch that lands but delivers less
+  than its gas is charged to the breaker as `SUCCESS_NET_LOSS`.
+- **Minimum net profit per chain:** the signer's `minNetProfitWei` (default 1 wei) is lifted on every armed execution chain
+  to the highest of `MORPHO_MIN_NET_PROFIT_USD` / `EULER_MIN_NET_PROFIT_USD` of the engines on that chain, at that chain's
+  own native price; a higher `HIDDEN_EDGES_MIN_NET_PROFIT_WEI_<id>` still wins. A chain with no price refuses the armed start.
+- **What the owner configures per armed chain** (no address is defaulted or invented): `HIDDEN_EDGES_LIVE_CHAIN_IDS`,
+  `HIDDEN_EDGES_LIVE_RPC_URLS_<id>`, a private sequencer endpoint `HIDDEN_EDGES_SEQUENCER_URLS_<id>` (every chain but 1),
+  `MORPHO_BLUE` / `EULER_EVC` / `EULER_VAULTS` of that chain, this bot's V3 executor `HIDDEN_EDGES_EXECUTOR_V3_ADDRESS_<id>`,
+  route tables whose `chainId` is that chain, and `MORPHO_BLOCK_TIME_MS` (required to arm Morpho on any chain but 1 /
+  11155111: the discovery window, its reorg overlap and the alert horizon are counted in blocks). Each chain's native price
+  is `HIDDEN_EDGES_NATIVE_USD_<id>`; the un-suffixed `HIDDEN_EDGES_NATIVE_USD` prices only a session whose armed chains and
+  enabled scan chains (`MORPHO_CHAIN_ID`, `EULER_CHAIN_ID`, `FIREPIT_CHAIN_ID`) are one chain, and never any other chain.
+  `profitTokenIsNative` holds only for the chain's own wrapped native token (`WRAPPED_NATIVE_BY_CHAIN`; Base / OP
+  `0x4200…0006`, Arbitrum WETH; the testnets are not listed, so the flag is refused there). Gas caps on rollups are the
+  signer's defaults (2 gwei base-fee cap, 0.5 gwei priority, 8 M gas, 0.01 ETH per transaction including the L1 fee):
+  no cap row was added or raised.
+- **Discovery on fast chains:** the reorg overlap keeps Ethereum's 12.8 min as time (64 blocks at 12 s, 384 at 2 s, 3,072
+  at 250 ms) and the alert horizon defaults to one day of blocks. The discovery window stays capped at 10,000 blocks per
+  eth_getLogs (about 5.6 h on Base / OP, about 42 min at Arbitrum's 250 ms), so on a rollup use the durable borrower index
+  (`HIDDEN_EDGES_MORPHO_INDEX_*`) for full coverage. The per-cycle eth_getLogs budget scales with the overlap at the
+  provider's accepted span (`ceil(overlap / span) + 8`, at least 16, at most 128), and the new blocks at the tip are read
+  every cycle even when the overlap re-read cannot finish (that cycle reports `DISCOVERY_BEHIND`, never complete). The
+  borrower index's reorg re-read keeps its 144 s as time (12 blocks at 12 s, 72 at 2 s, 500 at 250 ms).
 - **Before a plan reaches the signer:** a Morpho route is refused unless its `chainId` is the scan chain's integer id and its
   `loanToken` is the market's own. The loan token and its decimals come from the scanner's on-chain read and are what is
   bound: a route's `profitTokenDecimals` may only agree with them, and `profitTokenIsNative` is honoured only when that loan
@@ -134,7 +177,20 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
 - **Before signing:** the halt files (`state/paper/GLOBAL_HALT`, `state/paper/mev_bot/HALT`, this bot's `HALT`; any stat error
   other than ENOENT counts as halted), the bot's circuit breaker, `eth_call` + `eth_estimateGas` of the exact calldata,
   the V3 profit probe (`minProfit = type(uint256).max` -> `InsufficientProfit(actual)`, then `minProfit` just under it),
-  the fee / gas-limit / per-transaction cost caps, and the net profit after gas.
+  the fee / gas-limit / per-transaction cost caps, and the net profit after gas. **RPC failover (W68 round 6):** the
+  probe, the final `eth_call` and `eth_estimateGas` are pinned to the head block the plan is signed against (EIP-1898
+  `{ blockHash }`, `eth_estimateGas` by number), so a lagging endpoint can only answer for that block or say it does not
+  have it. They fail over only on a transport failure or an unknown-block answer; any other JSON-RPC error, whatever its
+  shape, is final (`SIMULATION_FAILED`, nothing signed). In the scan plane (`makeFailoverRpc`) an `eth_getLogs` error
+  answer is never failed over (the first endpoint's range / size limit reaches Morpho discovery unchanged), and only a
+  read pinned to a block number or hash fails over on a provider error; every other read fails over on transport only.
+  **Signer head (W68 round 7):** the head the plan is signed against must carry a timestamp no older than
+  `HIDDEN_EDGES_MAX_HEAD_AGE_MS` (default 30 s) and a number no lower than the highest head this chain already accepted
+  and the plan's scan block (`minBlockNumber`: Morpho's forecast head, Euler's scan head); a head that fails is checked
+  against every other read endpoint once before the plan is refused (`STALE_HEAD`). The head read fails over on transport
+  only, the read client returns to the primary endpoint 30 s after a failover, Euler `checkLiquidation` is pinned to the
+  scan block (an error answer drops the plan; no scan block, `NO_SCAN_BLOCK`), and the OP Stack L1 / operator fee is read
+  pinned to the simulation block (any error answer: `L1_FEE_UNAVAILABLE`, nothing signed).
 - **Signing and sending:** a pure-JS secp256k1 EIP-1559 signature (RFC 6979, low-s), a durable journal record keyed by the
   transaction hash and written with fsync BEFORE the broadcast, and private submission with `X-Flashbots-Signature`.
   On start and every tick the journal is reconciled by receipt, nonce and lookup. A transaction is never blindly resent.

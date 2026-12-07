@@ -64,6 +64,7 @@ export const DEPEG_FLASHLOAN_LENDER_FEES_BPS = Object.freeze({
   UNIV4: 0n,
   SKY_FLASH: 0n,
   AAVE_V3: 5n,
+  EULER: 0n, // Euler V2 EVK vault flashLoan: no fee
 });
 
 export const DEPEG_FLASHLOAN_LENDER_ORDER = Object.freeze(Object.keys(DEPEG_FLASHLOAN_LENDER_FEES_BPS));

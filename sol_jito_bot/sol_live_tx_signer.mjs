@@ -332,6 +332,24 @@ export function isOnEd25519Curve(bytes) {
 }
 
 const PDA_MARKER = Buffer.from("ProgramDerivedAddress", "utf8");
+const ADDRESS_CACHE_LIMIT = 2_048;
+const pdaAddresses = new Map();
+const ataAddresses = new Map();
+
+function readAddressCache(cache, key) {
+  const value = cache.get(key);
+  if (value !== undefined) {
+    cache.delete(key);
+    cache.set(key, value);
+  }
+  return value;
+}
+
+function rememberAddress(cache, key, value) {
+  cache.set(key, value);
+  if (cache.size > ADDRESS_CACHE_LIMIT) cache.delete(cache.keys().next().value);
+  return value;
+}
 
 function seedBuffer(seed, i) {
   const buf = typeof seed === "string" ? Buffer.from(seed, "utf8") : toBuffer(seed, `seed[${i}]`);
@@ -339,37 +357,58 @@ function seedBuffer(seed, i) {
   return buf;
 }
 
+function deriveAddress(seedBytes, programBytes) {
+  const hash = crypto
+    .createHash("sha256")
+    .update(Buffer.concat([...seedBytes, programBytes, PDA_MARKER]))
+    .digest();
+  return isOnEd25519Curve(hash) ? null : base58Encode(hash);
+}
+
 /** Solana `create_program_address`: sha256(seeds || program_id || "ProgramDerivedAddress"), refused when on the curve. */
 export function createProgramAddress(seeds, programId) {
   if (!Array.isArray(seeds) || seeds.length > 16) throw new SolanaSignerError("INVALID_SEEDS", "at most 16 seeds");
-  const hash = crypto
-    .createHash("sha256")
-    .update(Buffer.concat([...seeds.map(seedBuffer), decodePubkey(programId, "programId"), PDA_MARKER]))
-    .digest();
-  if (isOnEd25519Curve(hash)) throw new SolanaSignerError("PDA_ON_CURVE", "derived address is on the ed25519 curve");
-  return base58Encode(hash);
+  const address = deriveAddress(seeds.map(seedBuffer), decodePubkey(programId, "programId"));
+  if (address === null) throw new SolanaSignerError("PDA_ON_CURVE", "derived address is on the ed25519 curve");
+  return address;
+}
+
+function findDerivedAddress(seedBytes, programBytes) {
+  for (let bump = 255; bump >= 0; bump--) {
+    const address = deriveAddress([...seedBytes, Buffer.of(bump)], programBytes);
+    if (address !== null) return { address, bump };
+  }
+  throw new SolanaSignerError("PDA_NOT_FOUND", "no viable bump seed");
 }
 
 /** Solana `find_program_address`: the first off-curve address for bump 255 down to 0. */
 export function findProgramAddress(seeds, programId) {
   if (!Array.isArray(seeds) || seeds.length > 15) throw new SolanaSignerError("INVALID_SEEDS", "at most 15 seeds before the bump");
-  for (let bump = 255; bump >= 0; bump--) {
-    try {
-      return { address: createProgramAddress([...seeds, Buffer.from([bump])], programId), bump };
-    } catch (err) {
-      if (err?.code !== "PDA_ON_CURVE") throw err;
-    }
-  }
-  throw new SolanaSignerError("PDA_NOT_FOUND", "no viable bump seed");
+  const inputs = [...seeds];
+  if (inputs.length > 15) throw new SolanaSignerError("INVALID_SEEDS", "at most 15 seeds before the bump");
+  // Snapshot bytes so the cache key and hash see the same seeds, even for shared buffers.
+  const seedBytes = inputs.map((seed, i) => Buffer.copyBytesFrom(seedBuffer(seed, i)));
+  const programBytes = decodePubkey(programId, "programId");
+  const key = JSON.stringify([programId, ...seedBytes.map((seed) => seed.toString("hex"))]);
+  const result = readAddressCache(pdaAddresses, key)
+    ?? rememberAddress(pdaAddresses, key, findDerivedAddress(seedBytes, programBytes));
+  return { ...result };
 }
 
 /** Associated token account of `owner` for `mint` under `tokenProgram` (classic SPL Token by default). */
 export function getAssociatedTokenAddress({ owner, mint, tokenProgram = SPL_TOKEN_PROGRAM_ID }) {
   if (!TOKEN_PROGRAM_IDS.has(tokenProgram)) throw new SolanaSignerError("INVALID_TOKEN_PROGRAM", "token program must be SPL Token or Token-2022");
-  return findProgramAddress(
+  // The ATA program is fixed. Only exact, previously validated public key strings can hit this cache.
+  const key = typeof owner === "string" && owner.length <= 44 && typeof mint === "string" && mint.length <= 44
+    ? `${owner}:${mint}:${tokenProgram}`
+    : null;
+  const cached = readAddressCache(ataAddresses, key);
+  if (cached !== undefined) return cached;
+  const { address } = findDerivedAddress(
     [decodePubkey(owner, "owner"), decodePubkey(tokenProgram, "tokenProgram"), decodePubkey(mint, "mint")],
-    ASSOCIATED_TOKEN_PROGRAM_ID,
-  ).address;
+    decodePubkey(ASSOCIATED_TOKEN_PROGRAM_ID, "programId"),
+  );
+  return rememberAddress(ataAddresses, key, address);
 }
 
 // -----------------------------------------------------------------------------
@@ -1573,7 +1612,7 @@ function assertSigner(signer) {
  *   2. Hard Line 5 Drift guard over programs, accounts, lookup tables (all entries), data and labels;
  *   3. atomic envelope validation (`validateAtomicLayout`);
  *   4. v0 compilation, serialization, 1,232-byte size check, Drift bytes re-check on the final message;
- *   5. Ed25519 sign + self-verify; wire bytes, base64, base58, `txSignature = base58(signature)`.
+ *   5. Ed25519 sign + self-verify; eager base64 and `txSignature = base58(signature)`, lazy full-wire base58.
  */
 export function buildSignedV0Transaction({
   signer,
@@ -1601,13 +1640,17 @@ export function buildSignedV0Transaction({
   const signature = s.sign(messageBytes);
   if (!s.verify(messageBytes, signature)) throw new SolanaSignerError("SIGNATURE_INVALID", "self-verification failed");
   const wire = Buffer.concat([encodeShortVec(1), signature, messageBytes]);
+  let wireBase58;
   return Object.freeze({
     schema: SIGNER_SCHEMA,
     txSignature: base58Encode(signature),
     payer: s.publicKey,
     recentBlockhash,
     base64: wire.toString("base64"),
-    base58: base58Encode(wire),
+    get base58() {
+      wireBase58 ??= base58Encode(wire);
+      return wireBase58;
+    },
     serializedBytes: wire.length,
     messageSha256: crypto.createHash("sha256").update(messageBytes).digest("hex"),
     header: { ...message.header },
