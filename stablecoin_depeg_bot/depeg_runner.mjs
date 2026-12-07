@@ -1631,6 +1631,40 @@ export function depegArmedScanHostProblems(armedConfig, cfg) {
   return problems;
 }
 
+/** The env keys a chain's scan URL list is resolved from (depegChainRpcUrls). */
+const SCAN_URL_KEYS = Object.freeze({ ethereum: ["STABLE_DEPEG_ETH_RPC_URLS", "STABLE_DEPEG_RPC_URLS"] });
+
+/**
+ * The armed scan-host problems decidable from the process environment alone, before any file is read: only for a run
+ * that the raw env already arms, and only for chains whose every scan-URL key is already set in that env (an unset key
+ * could still come from .env, so it is left to the full check after loading it). Never throws: anything undecidable
+ * here is decided by the full preflight.
+ */
+function earlyArmedScanHostProblems(rawEnv, argv) {
+  try {
+    const args = parseArgs(argv);
+    const arming = resolveLiveArming(rawEnv, depegLiveSpec(rawEnv), { sampleMode: args.offlineSample });
+    if (!arming.armed) return [];
+    const urls = depegChainRpcUrls(rawEnv);
+    const finalUrls = {};
+    for (const [name, list] of Object.entries(urls)) {
+      const keys = SCAN_URL_KEYS[name] ?? [SCAN_URL_ENV[name]];
+      // final when every key is set, or (ethereum) the chain's own key is set and non-empty
+      const ownSet = rawEnv[keys[0]] !== undefined && splitList(rawEnv[keys[0]] || "").length > 0;
+      if (ownSet || keys.every((k) => rawEnv[k] !== undefined)) finalUrls[name] = list;
+    }
+    const problems = depegArmedScanHostProblems(arming.config, { chainRpcUrls: finalUrls });
+    // a chain missing from finalUrls was undecidable here (its list may come from .env): drop its problem
+    return problems.filter((p) => {
+      const id = /chain (\d+):/.exec(p)?.[1];
+      const name = Object.keys(SUPPORTED_CHAINS).find((n) => String(SUPPORTED_CHAINS[n].chainId) === id);
+      return name && Object.hasOwn(finalUrls, name);
+    });
+  } catch {
+    return [];
+  }
+}
+
 /**
  * CLI entry point. Exit codes:
  *   0 = OK
@@ -1756,7 +1790,17 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   const say = (line) => stdout.write(`${redactUrl(`[stable-depeg] ${line}`)}\n`);
 
   try {
-    if (deps.loadDotenv !== false && rawEnv === process.env) loadEnvFile(path.join(MODULE_DIR, ".env"), rawEnv);
+    // W69 review round 3: when the process environment alone already arms this run and already fixes an armed chain's
+    // scan URL list, that list is final (loadEnvFile only fills UNSET keys), so a < 2-host list is refused BEFORE the
+    // .env file is even read. Lists that .env could still supply are checked after it, below.
+    if (deps.loadDotenv !== false && rawEnv === process.env) {
+      const early = earlyArmedScanHostProblems(rawEnv, argv);
+      if (early.length) {
+        say(`refused: LIVE_ARMED_REFUSED: live preflight failed (${early.join("; ")})`);
+        return 2;
+      }
+      loadEnvFile(path.join(MODULE_DIR, ".env"), rawEnv);
+    }
     const args = parseArgs(argv);
     // STABLE_DEPEG_LIVE_ARMED=1 needs the complete live preflight and is never honoured with --sample (LIVE_ARMED_REFUSED,
     // exit 2) BEFORE any network or disk I/O; every other non-"0" value is refused by assertDisarmed exactly as before.
