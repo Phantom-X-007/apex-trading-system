@@ -161,6 +161,16 @@ const SEL_DECIMALS = "0x313ce567";
 export const DEFAULT_SCAN_MAX_HEAD_AGE_S = 30;
 
 /**
+ * W69 round 2: the gas ceiling the PegKeeper and Sky scans qualify a trade on (TX_GAS_ABOVE_CAP: the scan's
+ * eth_estimateGas x 1.15 above 1.5M). That estimate is ONE scan provider's word, so each such plan also carries the
+ * largest raw estimate this ceiling admits (maxEstimateGas) and the signer refuses when its own estimate is above it.
+ */
+export const KEEPER_SCAN_MAX_TX_GAS = 1_500_000n;
+export const KEEPER_SCAN_GAS_BUFFER_BPS = 11_500n;
+export const KEEPER_SCAN_MAX_ESTIMATE_GAS = (KEEPER_SCAN_MAX_TX_GAS * 10_000n) / KEEPER_SCAN_GAS_BUFFER_BPS;
+const SCAN_ESTIMATED_SOURCES = new Set(["curve_pegkeeper_v2", "sky_dog_bark", "sky_clipper_redo"]);
+
+/**
  * Read a Chainlink AggregatorV3 ETH/USD price as 1e18 WAD INSIDE `scan` (an `openScan` scan): latestRoundData() and
  * decimals() are one Multicall3 batch at the scan's block hash, so the price comes from the same endpoint and the same
  * block as the state the scanners price with it; on a scan of this module's clients the batch also attests chain id,
@@ -1203,6 +1213,8 @@ export async function runKeeperCycle({
           minProfitUsdWad: config.pegKeeper.minProfitUsdWad,
           maxBaseFeeWei: config.pegKeeper.maxBaseFeeWei,
           priorityFeeWei: ethPriorityFeeWei,
+          maxTxGas: KEEPER_SCAN_MAX_TX_GAS,
+          gasBufferBps: KEEPER_SCAN_GAS_BUFFER_BPS,
           nowS: () => Math.floor(now() / 1000),
         })),
       });
@@ -1238,6 +1250,8 @@ export async function runKeeperCycle({
             minProfitUsdWad: config.sky.minProfitUsdWad,
             maxBaseFeeWei: config.sky.maxBaseFeeWei,
             priorityFeeWei: skyPriorityFeeWei,
+            maxTxGas: KEEPER_SCAN_MAX_TX_GAS,
+            gasBufferBps: KEEPER_SCAN_GAS_BUFFER_BPS,
           });
           return { ...res, discovery: disc.summary };
         }),
@@ -3742,7 +3756,7 @@ export async function signerHeadGate({ plans = [], scanHeads = null, readHead, r
     return confirmed.size >= 2 ? null : ["SCAN_BLOCK_UNCONFIRMED", `chain ${cid}: block ${number} ${want.slice(0, 18)}… confirmed by ${confirmed.size} distinct signer provider(s), 2 required`];
   };
   const baseFeeProblem = (cid, number, hash, wantFee) => {
-    if (typeof wantFee !== "bigint" || wantFee < 0n) return ["SCAN_BASE_FEE_UNBOUND", `chain ${cid}: plan carries invalid pricedAtBaseFeeWei`];
+    if (typeof wantFee !== "bigint" || wantFee < 0n) return ["SCAN_BASE_FEE_UNBOUND", `chain ${cid}: plan carries ${wantFee === null ? "no" : "an invalid"} base fee for block ${number}`];
     const got = answersOf.get(cid)?.get(number) ?? [];
     const want = lcHash(hash);
     const matching = got.filter((a) => a?.number === number && lcHash(a.hash) === want);
@@ -4214,8 +4228,11 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
         // its hash) their planner priced at.
         const keeperPlans = poked.plans.map((p) => {
           const at = keeperPricedAt(p, keepers, priceAt, scanBlocks);
-          const bf = keeperBaseFeeOf(p, keepers, scanBlocks);
-          return at ? { ...p, pricedAtBlock: at.number, pricedAtBlockHash: at.hash ?? undefined, ...(bf !== undefined ? { pricedAtBaseFeeWei: bf } : {}) } : p;
+          // W69 round 2: a plan bound to a scan block always states that block's base fee; none known (a scan header
+          // without baseFeePerGas) is null, which the gate refuses (SCAN_BASE_FEE_UNBOUND), never "nothing to check"
+          const bf = keeperBaseFeeOf(p, keepers, scanBlocks) ?? null;
+          const ceil = SCAN_ESTIMATED_SOURCES.has(p.source) ? { maxEstimateGas: KEEPER_SCAN_MAX_ESTIMATE_GAS } : {};
+          return at ? { ...p, ...ceil, pricedAtBlock: at.number, pricedAtBlockHash: at.hash ?? undefined, pricedAtBaseFeeWei: bf } : { ...p, ...ceil };
         });
         // A plan on a chain this session does not arm can never be signed: it is refused alone, so it never refuses the
         // armed chains' plans as SCAN_SIGNER_HEAD_UNREADABLE (round 2: an L1 keeper plan in a Base-only session).

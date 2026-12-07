@@ -4006,6 +4006,12 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         }
         est = parseQuantity(estHex, "gas estimate");
       }
+      // W69 round 2: a plan qualified on a scan's eth_estimateGas carries that scan's ceiling (maxEstimateGas); the
+      // signer's own estimate must clear it too, so one scan provider's low estimate never bypasses it
+      if (plan.maxEstimateGas !== undefined) {
+        if (typeof plan.maxEstimateGas !== "bigint" || plan.maxEstimateGas <= 0n) return skip("PLAN_INVALID", "MAX_ESTIMATE_GAS_INVALID: plan.maxEstimateGas must be a positive BigInt");
+        if (est > plan.maxEstimateGas) return skip("GAS_CAP", `TX_GAS_ABOVE_CAP: signer estimate ${est} > the scan's ceiling ${plan.maxEstimateGas}`);
+      }
       const gasLimit = (est * BigInt(config.gasBufferBps ?? 12_000) + 9_999n) / 10_000n;
       if (gasLimit > c.maxGasLimit || gasLimit > planCap) return skip("GAS_CAP", `GAS_LIMIT_ABOVE_CAP: ${gasLimit}`);
       // ---- fees & profit -------------------------------------------------------------------------------------

@@ -300,7 +300,7 @@ async function withMockKeeper({ urls = [RPC_URL, RPC_URL_B], extraEnv = {}, halt
       recordSuccess: () => {},
     };
     const live = await openKeeperLive({ env, config, armedConfig: S.resolveLiveArming(env, keeperDynamicBidSpec(env)).config, breaker, deps: { live: { fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: haltFile ? [haltFile(dir)] : [] } } });
-    const exec = (l, m, ethPriceAt, extra = {}) => l.execute({ scanHeads: new Map([[1, m.state.headNumber]]), keepers: { curve_pegkeeper_v2: { opportunities: [pegOpp] } }, ethPriceUsdWad: 3_000n * WAD, ethPriceAt, ...extra });
+    const exec = (l, m, ethPriceAt, extra = {}) => l.execute({ scanHeads: new Map([[1, m.state.headNumber]]), keepers: { curve_pegkeeper_v2: { baseFeeWei: String(m.state.baseFeeWei), opportunities: [pegOpp] } }, ethPriceUsdWad: 3_000n * WAD, ethPriceAt, ...extra });
     try {
       return await fn({ live, mock, exec, dir, config });
     } finally {
@@ -314,7 +314,7 @@ async function withMockKeeper({ urls = [RPC_URL, RPC_URL_B], extraEnv = {}, halt
 test("Part D PegKeeper: a PegKeeper plan binds to the ETH/USD read's block; a scanner result on another block than the price's is unbound (SCAN_BLOCK_HASH_UNBOUND), never re-stamped", async () => {
   await withMockKeeper({}, async ({ live, mock }) => {
     const head = mock.state.headNumber;
-    const keepers = (blockHash) => ({ curve_pegkeeper_v2: { blockNumber: head.toString(), blockHash, opportunities: [pegOpp] } });
+    const keepers = (blockHash) => ({ curve_pegkeeper_v2: { blockNumber: head.toString(), blockHash, baseFeeWei: String(mock.state.baseFeeWei), opportunities: [pegOpp] } });
     const off = await live.execute({ scanHeads: new Map([[1, head]]), keepers: keepers(hashOf("another-scan")), ethPriceUsdWad: 3_000n * WAD, ethPriceAt: honestPrice(mock) });
     assert.deepEqual(off.results.map((r) => [r.source, r.reason]), [["curve_pegkeeper_v2", "SCAN_BLOCK_HASH_UNBOUND"]]);
     const fork = await live.execute({ scanHeads: new Map([[1, head]]), keepers: keepers(forkPrice(mock).hash), ethPriceUsdWad: 3_000n * WAD, ethPriceAt: forkPrice(mock) });
@@ -336,7 +336,9 @@ test("Part C sky_clipper_take: the owner take, priced with the scan's ETH/USD, b
     KEEPER_SKY_TAKES_JSON: JSON.stringify([{ clipper: CLIPPER, auctionId: "42", amt: "1000000000000000000", max: "3000000000000000000000000000000", who: CALLEE, data: "0x1234", minProfitDaiWad: "25000000000000000000" }]),
   };
   await withMockKeeper({ extraEnv, onCall: () => ({ result: "0x" }) }, async ({ live, mock }) => {
-    const run = (ethPriceAt) => live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers: {}, ethPriceUsdWad: 3_000n * WAD, ethPriceAt });
+    // the cycle's scan block, as runKeeperCycle hands it over (W69 round 2: its base fee is part of what the gate proves)
+    const scanBlocks = new Map([[1, { number: mock.state.headNumber, hash: headHashOf(mock.state.headNumber), baseFeePerGas: mock.state.baseFeeWei }]]);
+    const run = (ethPriceAt) => live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers: {}, ethPriceUsdWad: 3_000n * WAD, ethPriceAt, scanBlocks });
     const fork = await run(forkPrice(mock));
     assert.deepEqual(fork.results.map((r) => [r.source, r.outcome, r.reason]), [["sky_clipper_take", "SKIPPED", "SCAN_BLOCK_NOT_CANONICAL"]]);
     assert.equal(mock.state.readLog.includes("eth_estimateGas"), false, "nothing was simulated for signing");
