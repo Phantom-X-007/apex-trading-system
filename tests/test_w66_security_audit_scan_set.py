@@ -168,7 +168,13 @@ def test_every_reviewed_hex_pin_matches_the_real_tree() -> None:
 _K = secrets.token_hex(32)           # random synthetic 64-hex, regenerated every run
 
 
-@pytest.mark.parametrize(("rel", "text", "rule"), [
+def _stable_ids(cases: list[tuple]) -> list[str]:
+    """Test ids that never contain _K: each pytest-xdist worker imports this module and draws its own _K, and xdist
+    aborts the whole run ("Different tests were collected between gw0 and gw1") if the ids differ between workers."""
+    return [f"{i}-{c[0]}" + (f"-{c[2]}" if len(c) > 2 else "") for i, c in enumerate(cases)]
+
+
+_KEY_IN_KEY_FILE_CASES = [
     ("configs/hl.json", f'{{"private_key": "0x{_K}"}}\n', "hex64_key"),
     ("configs/keys.py", f'KEY = "0x{_K}"\n', "hex64_key"),                       # the file name names the key
     ("configs/wallet.yaml", f'privateKey: "0x{_K}"\n', "hex64_key"),
@@ -180,7 +186,10 @@ _K = secrets.token_hex(32)           # random synthetic 64-hex, regenerated ever
     ("research/k.py", f'pk = "0x{_K}"\n', "hex64_key"),
     ("docs/restore.md", f"seed phrase backup for 0x{_K}\n", "hex64_key"),
     ("docs/ops.md", f"the mnemonic wallet: `0x{_K}`\n", "hex64_key"),
-])
+]
+
+
+@pytest.mark.parametrize(("rel", "text", "rule"), _KEY_IN_KEY_FILE_CASES, ids=_stable_ids(_KEY_IN_KEY_FILE_CASES))
 def test_a_key_in_a_file_that_names_a_key_is_caught_and_redacted(tmp_path: Path, rel: str, text: str, rule: str) -> None:
     _make_clean_repo(tmp_path)
     _put(tmp_path, rel, text)
@@ -190,11 +199,14 @@ def test_a_key_in_a_file_that_names_a_key_is_caught_and_redacted(tmp_path: Path,
     assert all(_K not in f["snippet"] for f in report["findings"])
 
 
-@pytest.mark.parametrize(("rel", "text"), [
+_NO_VALUE_CASES = [
     ("configs/topics.json", f'{{"topic": "0x{_K}"}}\n'),                       # a hash in a file naming no key
     ("docs/hashes.md", f"snapshot_sha256 `0x{_K}` keyboard monkey keystone\n"),
     ("configs/app.yaml", 'privateKeyPath: "/etc/apex/key.json"\nprivate_key: "${APEX_PRIVATE_KEY}"\n'),
-])
+]
+
+
+@pytest.mark.parametrize(("rel", "text"), _NO_VALUE_CASES, ids=_stable_ids(_NO_VALUE_CASES))
 def test_hashes_and_key_references_without_a_value_pass(tmp_path: Path, rel: str, text: str) -> None:
     _make_clean_repo(tmp_path)
     _put(tmp_path, rel, text)

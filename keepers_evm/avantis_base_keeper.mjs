@@ -24,12 +24,17 @@ import {
   errText,
   formatBigIntDecimal,
   isValidSelector,
+  mapLimit,
   mulDivDown,
   mulDivUp,
   normalizeAddress,
+  assertPriceOnScanBlock,
+  openScan,
   padAddress,
   padUint256,
   parseDecimalToBigInt,
+  SCAN_SIM_CONCURRENCY,
+  simulateCallAndGas,
   weiToUsdWadCeil,
 } from "./evm_rpc.mjs";
 
@@ -394,8 +399,9 @@ export async function scanAvantisBase({
   trades = [],
   oracleQuotes = {}, // keyed by market or pairIndex -> { priceUsdWad, publishTimeS, priceUpdateData? }
   ethPriceUsdWad,
+  ethPriceBlockHash = null, // the block ethPriceUsdWad was read at: must be this scan's block (keeper_runner always passes it)
   expectedChainId = BASE_CHAIN_ID,
-  skipChainIdCheck = false,
+  maxBlockAgeS = 30,
   maxOracleAgeS = 15,
   minProfitUsdWad = parseDecimalToBigInt("0.25", 18),
   minGasCoverageBps = DEFAULT_MIN_GAS_COVERAGE_BPS,
@@ -415,17 +421,33 @@ export async function scanAvantisBase({
   const fromAddr = normalizeAddress(keeperAddress, "keeperAddress");
   const gasOracleAddr = normalizeAddress(gasOracleAddress, "gasOracleAddress");
 
-  if (!skipChainIdCheck) {
-    await rpc.verifyChainId(expectedChainId);
-  }
-
-  const block = await rpc.eth_getBlockByNumber("latest", false);
-  const l2BaseFeeWei = block.baseFeePerGas ?? (await rpc.eth_gasPrice());
-  const clockS = typeof nowS === "function" ? nowS() : Number(nowS);
+  // Round trip 1 opens the scan: chain-id check + head block of ONE endpoint (a wrong chain still fails the scan).
+  // The simulations and the L1 data fee read below go through `scan`: that endpoint only, at that head's hash.
+  const scan = await openScan(rpc, { expectedChainId, nowS, maxHeadAgeS: maxBlockAgeS });
+  assertPriceOnScanBlock(scan, ethPriceBlockHash);
+  const block = scan.block;
+  const l2BaseFeeWei = block.baseFeePerGas;
+  const clockS = scan.clockS;
   const quoteMap = oracleQuotes instanceof Map ? oracleQuotes : new Map(Object.entries(oracleQuotes || {}));
-  const opportunities = [];
 
-  for (const t of trades || []) {
+  // Triggered trades simulate concurrently (bounded); results keep the configured trade order.
+  const opportunities = await mapLimit([...(trades || [])], SCAN_SIM_CONCURRENCY, async (t) => {
+    // A head that is not fresh decides nothing: a fresh oracle quote does not make old chain state current.
+    if (scan.staleReason) {
+      return {
+        keeper: "avantis_base",
+        chainId: scan.chainId.toString(),
+        tradeId: String(t?.tradeId || "invalid"),
+        action: "SKIP",
+        executable: false,
+        triggered: false,
+        skipReason: scan.staleReason,
+        blockAgeS: scan.headAgeS,
+        zeroCollateralRequired: true,
+        zeroFlashLoanRequired: true,
+      };
+    }
+
     const quote =
       t.oracleQuote ??
       quoteMap.get(String(t.market ?? "")) ??
@@ -452,9 +474,9 @@ export async function scanAvantisBase({
         minGasCoverageBps,
       });
     } catch (err) {
-      opportunities.push({
+      return {
         keeper: "avantis_base",
-        chainId: expectedChainId.toString(),
+        chainId: scan.chainId.toString(),
         tradeId: String(t?.tradeId || "invalid"),
         action: "SKIP",
         executable: false,
@@ -462,14 +484,10 @@ export async function scanAvantisBase({
         skipReason: `INVALID_TRADE_PARAMS: ${errText(err, 120)}`,
         zeroCollateralRequired: true,
         zeroFlashLoanRequired: true,
-      });
-      continue;
+      };
     }
 
-    if (!pre.executable) {
-      opportunities.push(pre);
-      continue;
-    }
+    if (!pre.executable) return pre;
 
     const priceUpdateData = t.priceUpdateData ?? quote?.priceUpdateData ?? [];
     const callData = encodeAvantisExecuteOrder({
@@ -481,39 +499,40 @@ export async function scanAvantisBase({
       selector: executeSelector,
     });
 
+    // The simulation (eth_call + eth_estimateGas) and the L1 data fee read leave in the same round trip.
+    const tx = { from: fromAddr, to: targetContract, data: callData };
+    const simP = simulateCallAndGas(scan, tx);
+    simP.catch(() => {}); // awaited below; never an unhandled rejection when the L1 fee read fails first
+
     // Query Base OP-Stack GasPriceOracle.getL1Fee(callData) when L1 fee is not explicitly injected
     let resolvedL1FeeWei = preL1FeeWei;
     if (t.l1DataFeeWei == null && defaultL1DataFeeWei == null) {
       try {
-        const l1Hex = await rpc.eth_call({ to: gasOracleAddr, data: encodeGetL1Fee(callData) }, "latest");
+        const l1Hex = await scan.eth_call({ to: gasOracleAddr, data: encodeGetL1Fee(callData) });
         resolvedL1FeeWei = decodeUint256At(l1Hex, 0);
       } catch (err) {
-        opportunities.push({
+        return {
           ...pre,
           action: "SKIP",
           executable: false,
           skipReason: `L1_FEE_ORACLE_FAILED: ${errText(err, 100)}`,
           tx: { to: targetContract, data: callData },
-        });
-        continue;
+        };
       }
     }
 
-    const tx = { from: fromAddr, to: targetContract, data: callData };
     let simGasRaw;
     try {
-      await rpc.eth_call(tx, "latest");
-      simGasRaw = await rpc.eth_estimateGas(tx, "latest");
+      simGasRaw = (await simP).gas;
     } catch (err) {
       const rev = err?.data ? decodeRevertReason(err.data) : errText(err, 120);
-      opportunities.push({
+      return {
         ...pre,
         action: "SKIP",
         executable: false,
         skipReason: `SIMULATION_FAILED: ${rev}`,
         tx: { to: targetContract, data: callData },
-      });
-      continue;
+      };
     }
 
     const bufferedL2Gas = mulDivUp(simGasRaw, BigInt(gasBufferBps), BPS);
@@ -533,20 +552,21 @@ export async function scanAvantisBase({
       minGasCoverageBps,
     });
 
-    opportunities.push({
+    return {
       ...post,
       action: post.executable ? "SIMULATED_READY" : "SKIP",
       simulated: true,
       simRawL2GasUnits: simGasRaw.toString(),
       simBufferedL2GasUnits: bufferedL2Gas.toString(),
       tx: { to: targetContract, data: callData },
-    });
-  }
+    };
+  });
 
   return {
     keeper: "avantis_base",
-    chainId: expectedChainId.toString(),
+    chainId: scan.chainId.toString(),
     blockNumber: block.number.toString(),
+    blockHash: block.hash,
     blockTimestampS: block.timestamp.toString(),
     l2BaseFeeWei: l2BaseFeeWei.toString(),
     scanned: Array.isArray(trades) ? trades.length : 0,

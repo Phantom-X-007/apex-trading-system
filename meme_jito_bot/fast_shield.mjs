@@ -16,6 +16,28 @@ export function authorityCheckFailed(item) {
   if (item.rpcError !== undefined && item.rpcError !== null && item.rpcError !== false) return true;
   return typeof item.status === 'string' && AUTHORITY_FAILURE_STATUSES.has(item.status.toLowerCase());
 }
+/**
+ * A token move that moves nothing: a self-transfer (sender === recipient) or a zero-quantity transfer. Anyone can put
+ * one on chain for any token for about $0.001, so it carries no evidence and every shield check ignores it (it is never
+ * an anomaly). Raw values are compared as given: a malformed move is not a no-op and is still validated.
+ */
+export function isNoopTokenMove(move) {
+  if (!move || typeof move !== 'object') return false;
+  if (typeof move.sender === 'string' && move.sender === move.recipient) return true;
+  try {
+    return exact(move.quantity, 'token quantity', 0n) === 0n;
+  } catch {
+    return false;
+  }
+}
+
+/** A shield observation that carries no evidence: a self-funding edge, a self-transfer or a zero-quantity transfer. */
+export function isNoopShieldEvent(event) {
+  if (!event || typeof event !== 'object') return false;
+  if (event.kind === 'funding') return typeof event.sender === 'string' && event.sender === event.recipient;
+  return event.kind === 'transfer' && isNoopTokenMove(event);
+}
+
 const sum = (values) => values.reduce((total, value) => total + value, 0n);
 const quantity = (event) => exact(event.quantity, 'token quantity', 1n);
 const byStamp = (a, b) => stampOrder(stamp(a.at), stamp(b.at)) || compare(a.ref, b.ref);
@@ -30,6 +52,7 @@ function fundingGraphs(links) {
   const graph = new Map();
   const parents = new Map();
   for (const link of links) {
+    if (isNoopShieldEvent({ ...link, kind: 'funding' })) continue;
     const a = identity(link.sender, 'funder');
     const b = identity(link.recipient, 'funding recipient');
     if (a === b) throw new Error('Invalid self funding edge');
@@ -87,6 +110,7 @@ function bucketEvents(view) {
   const refs = new Set([launch.ref]);
   const buckets = new Map();
   for (const event of events) {
+    if (isNoopShieldEvent(event)) continue;
     if (!TYPES.has(event.kind)) throw new Error('Unknown shield observation');
     if (refs.has(event.ref)) throw new Error('Duplicate shield observation');
     refs.add(event.ref);
@@ -113,7 +137,9 @@ function bucketEvents(view) {
   return { decision, launchAt, deployer, supply, get: (kind) => buckets.get(kind) ?? [] };
 }
 
-function evaluate(view, continuous) {
+// `mode`: false = fast report, true = continuous report, 'both' = { fast, continuous } from ONE pass over the frame (the
+// continuous checks only add flags and metrics on top of the fast ones, and the snapshot hash is the same for both).
+function evaluate(view, mode) {
   const { launch, events, complete } = view;
   const { decision, launchAt, deployer, supply, get } = bucketEvents(view);
   const { graph, parents } = fundingGraphs(get('funding'));
@@ -190,7 +216,23 @@ function evaluate(view, continuous) {
   });
   if (social.length) flag('social_timing', social.map((item) => item.ref));
 
-  if (continuous) {
+  let snapshotSha256;
+  const report = () => {
+    const flags = Object.keys(evidence).sort();
+    const risks = flags.filter((name) => name !== 'social_timing');
+    const ready = complete === true && Boolean(authority);
+    const factory = risks.includes('deployer_history') || risks.includes('network_membership');
+    snapshotSha256 ??= canonicalHash({ launch, decision, events: [...events].sort(byStamp), seeds, complete, seedEvidence: view.seedEvidence });
+    return {
+      flags, risks, evidence: { ...evidence }, metrics: { ...metrics }, ready, allowed: ready && !risks.length,
+      exitRequired: Boolean(risks.length), score: 12 - risks.length, bundlerWallets, knownFactoryWallets: seedNetwork.wallets, authority,
+      factoryWallets: new Set([...seedNetwork.wallets, ...(factory ? neighbors.wallets : []), ...bundlerWallets]),
+      snapshotSha256,
+    };
+  };
+  const fast = mode === true ? null : report();
+  if (mode === false) return fast;
+  {
     const handoffs = new Map();
     for (const move of get('transfer')) {
       if (move.sender === deployer && move.recipient !== deployer && Number(move.at.ms) - launchAt.ms <= 120_000) {
@@ -224,21 +266,13 @@ function evaluate(view, continuous) {
     const dumps = get('sell').filter((sell) => sell.seller === deployer && Number(sell.at.ms) - launchAt.ms <= 60_000);
     if (dumps.length) flag('dump_clock', dumps.map((sell) => sell.ref));
   }
-
-  const flags = Object.keys(evidence).sort();
-  const risks = flags.filter((name) => name !== 'social_timing');
-  const ready = complete === true && Boolean(authority);
-  const factory = risks.includes('deployer_history') || risks.includes('network_membership');
-  return {
-    flags, risks, evidence, metrics, ready, allowed: ready && !risks.length, exitRequired: Boolean(risks.length),
-    score: 12 - risks.length, bundlerWallets, knownFactoryWallets: seedNetwork.wallets, authority,
-    factoryWallets: new Set([...seedNetwork.wallets, ...(factory ? neighbors.wallets : []), ...bundlerWallets]),
-    snapshotSha256: canonicalHash({ launch, decision, events: [...events].sort(byStamp), seeds, complete, seedEvidence: view.seedEvidence }),
-  };
+  return mode === true ? report() : { fast, continuous: report() };
 }
 
 export const fastShield = (view) => evaluate(view, false);
 export const exitTriggers = (view) => evaluate(view, true);
+/** Both reports from one pass (the runner's hot path): exactly `{ fast: fastShield(view), continuous: exitTriggers(view) }`. */
+export const shieldReports = (view) => evaluate(view, 'both');
 
 export function washVolumeRadar(decision, previous, current, { funding = [], status, perpListed = false } = {}) {
   requireCausal(decision, [previous, current, ...funding, ...(status ? [status] : [])]);
@@ -358,14 +392,15 @@ export function memeShieldBitmaskInputs(report, snapshot = {}) {
 
 /**
  * Fast shield + instant bitmask in one synchronous call (native bitmask when the N-API addon is loaded, exact JS twin
- * otherwise). `allowed` requires BOTH the evidence shield and the bitmask; without a screener snapshot the bitmask is
- * skipped unless `requireBitmask` is true, in which case it fails closed.
+ * otherwise). `allowed` requires BOTH the evidence shield and the bitmask. Only an ABSENT snapshot (undefined) skips the
+ * bitmask, unless `requireBitmask` is true; a present but empty one (null, false, 0, "") is a screener with no answer and
+ * fails closed as FAIL_INVALID_INPUT, the rule the runner's tick() applies.
  */
-export function fastShieldGate(view, { shieldSnapshot = view?.shieldSnapshot ?? null, requireBitmask = false } = {}) {
+export function fastShieldGate(view, { shieldSnapshot = view?.shieldSnapshot, requireBitmask = false } = {}) {
   const t0 = process.hrtime.bigint();
   const report = fastShield(view);
   let bitmask = null;
-  if (shieldSnapshot !== null || requireBitmask === true) {
+  if (shieldSnapshot !== undefined || requireBitmask === true) {
     bitmask = evalMemeShieldBitmask(memeShieldBitmaskInputs(report, shieldSnapshot ?? {}));
   }
   const allowed = report.allowed && (bitmask === null || bitmask.passed);

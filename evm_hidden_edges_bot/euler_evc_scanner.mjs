@@ -281,6 +281,9 @@ export function evaluateEulerBatchLiquidation(rawOpp, rawCfg = EULER_DEFAULTS, n
     gasCostUsdMicro: gas,
     totalCostUsdMicro: totalCost,
     rawNetProfitUsdMicro: net,
+    // W68 round 5 (P2): before gas, still net of the DEX unwind and the flash fee (= net + gas): the live signer
+    // deducts the landed gas itself, so it is handed this figure, never the after-gas net (gas charged twice)
+    profitBeforeGasUsdMicro: net + gas,
     executableNetProfitUsdMicro: executable ? net : 0n,
     postCheck,
     telemetryTimestampMs: opp.timestampMs,
@@ -316,6 +319,7 @@ export function simulateEulerBatch(result, cfg = EULER_DEFAULTS) {
     postCheck: result.postCheck,
     minProfitUsdMicro: c.minNetProfitUsdMicro,
     expectedNetUsdMicro: result.rawNetProfitUsdMicro,
+    expectedGrossUsdMicro: result.profitBeforeGasUsdMicro,
     deferredChecks: "EVC defers the account status check to the end of batch(); the liquidator sub-account must be healthy then",
   };
 }

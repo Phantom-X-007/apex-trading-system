@@ -124,6 +124,19 @@ function envBig(env, key, fallback, bounds) {
   return toStrictBigInt(String(raw).trim(), key, bounds);
 }
 
+/**
+ * #766 round 4: strict SOL_JITO_MAX_BORROW_LAMPORTS (the operator's borrow cap: integer lamports in [1, u64 max]; unset or
+ * blank = null, no operator cap). "12.5", "1e10", "-1", "0", "12 SOL" throw. One parser for the runner config, the live
+ * runtime preflight (re-exported by sol_live_executor.mjs) and this producer.
+ */
+export function parseMaxBorrowLamportsEnv(env) {
+  const raw = env?.SOL_JITO_MAX_BORROW_LAMPORTS;
+  if (raw === undefined || raw === null || String(raw).trim() === "") return null;
+  const s = String(raw).trim();
+  if (!/^\d{1,20}$/.test(s)) throw new RangeError("SOL_JITO_MAX_BORROW_LAMPORTS must be an integer number of lamports");
+  return toStrictBigInt(s, "SOL_JITO_MAX_BORROW_LAMPORTS", { min: 1n, max: KAMINO_U64_MAX });
+}
+
 /** Producer knobs from env (all optional). Slippage, tip share, tip cap and profit floor come from the runner's jitoConfig. */
 export function loadProducerConfig(env = process.env) {
   const minBorrowLamports = envBig(env, "SOL_JITO_PRODUCER_MIN_BORROW_LAMPORTS", DEFAULT_PRODUCER_MIN_BORROW_LAMPORTS, {
@@ -159,18 +172,51 @@ export function loadProducerConfig(env = process.env) {
       max: BigInt(MAX_TRIANGULAR_CYCLES_CEILING),
     }),
   );
+  // #766 round 4 P1-2: the operator cap bounds the search (a legal cap below minBorrowLamports does not fail startup; each
+  // pair / cycle then refuses BORROW_CAP_BELOW_MIN_BORROW).
+  const operatorMaxBorrowLamports = parseMaxBorrowLamportsEnv(env);
   return Object.freeze({
     enabled: env?.SOL_JITO_PRODUCER !== "0",
     snapshotFile: file || null,
     snapshotMaxAgeMs,
     minBorrowLamports,
     maxBorrowLamports,
+    operatorMaxBorrowLamports,
     borrowStepLamports,
     // W68: strict 0 / 1 switches (anything else refuses the config: fail closed).
     dynamicTip: envFlag(env, "SOL_JITO_PRODUCER_DYNAMIC_TIP", false),
     triangular: envFlag(env, "SOL_JITO_PRODUCER_TRIANGULAR", true),
     maxTriangularCycles,
   });
+}
+
+/**
+ * #766 round 4 P1-2: the borrow ceiling the producer may search = min(producer max, operator cap from env, the runner's
+ * jitoConfig.maxBorrowLamports, live KLend liquidity), so every emitted size is one the scanner / executor accept. A cap
+ * below minBorrowLamports refuses this pair / cycle (BORROW_CAP_BELOW_MIN_BORROW); a malformed cap is INVALID_PRODUCER_CONFIG.
+ */
+export function producerSearchMaxBorrow({ config, jitoConfig = {}, reserve }) {
+  let cap = config.maxBorrowLamports;
+  try {
+    if (config.operatorMaxBorrowLamports !== undefined && config.operatorMaxBorrowLamports !== null) {
+      const op = toStrictBigInt(config.operatorMaxBorrowLamports, "operatorMaxBorrowLamports", { min: 1n, max: KAMINO_U64_MAX });
+      if (op < cap) cap = op;
+    }
+    if (jitoConfig?.maxBorrowLamports !== undefined && jitoConfig?.maxBorrowLamports !== null) {
+      const jc = toStrictBigInt(jitoConfig.maxBorrowLamports, "jitoConfig.maxBorrowLamports", { min: 1n, max: KAMINO_U64_MAX });
+      if (jc < cap) cap = jc;
+    }
+  } catch (err) {
+    return { ok: false, reason: "INVALID_PRODUCER_CONFIG", detail: errText(err, 100) };
+  }
+  if (cap < config.minBorrowLamports) {
+    return { ok: false, reason: "BORROW_CAP_BELOW_MIN_BORROW", detail: `borrow cap ${cap} < minBorrowLamports ${config.minBorrowLamports}` };
+  }
+  const maxBorrow = cap < reserve.availableLiquidityLamports ? cap : reserve.availableLiquidityLamports;
+  if (maxBorrow < config.minBorrowLamports) {
+    return { ok: false, reason: "KLEND_LIQUIDITY_BELOW_MIN_BORROW", detail: `available ${reserve.availableLiquidityLamports}` };
+  }
+  return { ok: true, maxBorrow };
 }
 
 function envFlag(env, key, fallback) {
@@ -582,8 +628,9 @@ export function evaluateLstFlashPair({ lst, pool, direction, reserve, snapshotSl
     return refuse("INVALID_PRODUCER_CONFIG", errText(err, 100));
   }
 
-  const maxBorrow = config.maxBorrowLamports < reserve.availableLiquidityLamports ? config.maxBorrowLamports : reserve.availableLiquidityLamports;
-  if (maxBorrow < config.minBorrowLamports) return refuse("KLEND_LIQUIDITY_BELOW_MIN_BORROW", `available ${reserve.availableLiquidityLamports}`);
+  const ceiling = producerSearchMaxBorrow({ config, jitoConfig, reserve });
+  if (!ceiling.ok) return refuse(ceiling.reason, ceiling.detail);
+  const maxBorrow = ceiling.maxBorrow;
 
   const flashAt = (amount) =>
     computeKaminoFlashFee({ amount, flashLoanFeeSf: reserve.flashLoanFeeSf, referralFeeBps: reserve.referralFeeBps });
@@ -882,8 +929,9 @@ export function evaluateTriangularCycle({ cycle, reserve, snapshotSlot, headSlot
   } catch (err) {
     return refuse("INVALID_PRODUCER_CONFIG", errText(err, 100));
   }
-  const maxBorrow = config.maxBorrowLamports < reserve.availableLiquidityLamports ? config.maxBorrowLamports : reserve.availableLiquidityLamports;
-  if (maxBorrow < config.minBorrowLamports) return refuse("KLEND_LIQUIDITY_BELOW_MIN_BORROW", `available ${reserve.availableLiquidityLamports}`);
+  const ceiling = producerSearchMaxBorrow({ config, jitoConfig, reserve });
+  if (!ceiling.ok) return refuse(ceiling.reason, ceiling.detail);
+  const maxBorrow = ceiling.maxBorrow;
   const flashAt = (amount) => computeKaminoFlashFee({ amount, flashLoanFeeSf: reserve.flashLoanFeeSf, referralFeeBps: reserve.referralFeeBps });
   const probe = flashAt(config.minBorrowLamports);
   if (!probe.ok) return refuse(probe.reason, probe.detail ?? "");

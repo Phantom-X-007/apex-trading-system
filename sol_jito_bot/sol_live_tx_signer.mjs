@@ -332,6 +332,24 @@ export function isOnEd25519Curve(bytes) {
 }
 
 const PDA_MARKER = Buffer.from("ProgramDerivedAddress", "utf8");
+const ADDRESS_CACHE_LIMIT = 2_048;
+const pdaAddresses = new Map();
+const ataAddresses = new Map();
+
+function readAddressCache(cache, key) {
+  const value = cache.get(key);
+  if (value !== undefined) {
+    cache.delete(key);
+    cache.set(key, value);
+  }
+  return value;
+}
+
+function rememberAddress(cache, key, value) {
+  cache.set(key, value);
+  if (cache.size > ADDRESS_CACHE_LIMIT) cache.delete(cache.keys().next().value);
+  return value;
+}
 
 function seedBuffer(seed, i) {
   const buf = typeof seed === "string" ? Buffer.from(seed, "utf8") : toBuffer(seed, `seed[${i}]`);
@@ -339,37 +357,58 @@ function seedBuffer(seed, i) {
   return buf;
 }
 
+function deriveAddress(seedBytes, programBytes) {
+  const hash = crypto
+    .createHash("sha256")
+    .update(Buffer.concat([...seedBytes, programBytes, PDA_MARKER]))
+    .digest();
+  return isOnEd25519Curve(hash) ? null : base58Encode(hash);
+}
+
 /** Solana `create_program_address`: sha256(seeds || program_id || "ProgramDerivedAddress"), refused when on the curve. */
 export function createProgramAddress(seeds, programId) {
   if (!Array.isArray(seeds) || seeds.length > 16) throw new SolanaSignerError("INVALID_SEEDS", "at most 16 seeds");
-  const hash = crypto
-    .createHash("sha256")
-    .update(Buffer.concat([...seeds.map(seedBuffer), decodePubkey(programId, "programId"), PDA_MARKER]))
-    .digest();
-  if (isOnEd25519Curve(hash)) throw new SolanaSignerError("PDA_ON_CURVE", "derived address is on the ed25519 curve");
-  return base58Encode(hash);
+  const address = deriveAddress(seeds.map(seedBuffer), decodePubkey(programId, "programId"));
+  if (address === null) throw new SolanaSignerError("PDA_ON_CURVE", "derived address is on the ed25519 curve");
+  return address;
+}
+
+function findDerivedAddress(seedBytes, programBytes) {
+  for (let bump = 255; bump >= 0; bump--) {
+    const address = deriveAddress([...seedBytes, Buffer.of(bump)], programBytes);
+    if (address !== null) return { address, bump };
+  }
+  throw new SolanaSignerError("PDA_NOT_FOUND", "no viable bump seed");
 }
 
 /** Solana `find_program_address`: the first off-curve address for bump 255 down to 0. */
 export function findProgramAddress(seeds, programId) {
   if (!Array.isArray(seeds) || seeds.length > 15) throw new SolanaSignerError("INVALID_SEEDS", "at most 15 seeds before the bump");
-  for (let bump = 255; bump >= 0; bump--) {
-    try {
-      return { address: createProgramAddress([...seeds, Buffer.from([bump])], programId), bump };
-    } catch (err) {
-      if (err?.code !== "PDA_ON_CURVE") throw err;
-    }
-  }
-  throw new SolanaSignerError("PDA_NOT_FOUND", "no viable bump seed");
+  const inputs = [...seeds];
+  if (inputs.length > 15) throw new SolanaSignerError("INVALID_SEEDS", "at most 15 seeds before the bump");
+  // Snapshot bytes so the cache key and hash see the same seeds, even for shared buffers.
+  const seedBytes = inputs.map((seed, i) => Buffer.copyBytesFrom(seedBuffer(seed, i)));
+  const programBytes = decodePubkey(programId, "programId");
+  const key = JSON.stringify([programId, ...seedBytes.map((seed) => seed.toString("hex"))]);
+  const result = readAddressCache(pdaAddresses, key)
+    ?? rememberAddress(pdaAddresses, key, findDerivedAddress(seedBytes, programBytes));
+  return { ...result };
 }
 
 /** Associated token account of `owner` for `mint` under `tokenProgram` (classic SPL Token by default). */
 export function getAssociatedTokenAddress({ owner, mint, tokenProgram = SPL_TOKEN_PROGRAM_ID }) {
   if (!TOKEN_PROGRAM_IDS.has(tokenProgram)) throw new SolanaSignerError("INVALID_TOKEN_PROGRAM", "token program must be SPL Token or Token-2022");
-  return findProgramAddress(
+  // The ATA program is fixed. Only exact, previously validated public key strings can hit this cache.
+  const key = typeof owner === "string" && owner.length <= 44 && typeof mint === "string" && mint.length <= 44
+    ? `${owner}:${mint}:${tokenProgram}`
+    : null;
+  const cached = readAddressCache(ataAddresses, key);
+  if (cached !== undefined) return cached;
+  const { address } = findDerivedAddress(
     [decodePubkey(owner, "owner"), decodePubkey(tokenProgram, "tokenProgram"), decodePubkey(mint, "mint")],
-    ASSOCIATED_TOKEN_PROGRAM_ID,
-  ).address;
+    decodePubkey(ASSOCIATED_TOKEN_PROGRAM_ID, "programId"),
+  );
+  return rememberAddress(ataAddresses, key, address);
 }
 
 // -----------------------------------------------------------------------------
@@ -798,6 +837,40 @@ export function composeFlashArbInstructions({
   throw new SolanaSignerError("UNVERIFIED_FLASH_PROVIDER", "flash provider must be klend or marginfi");
 }
 
+/** SPL Token / Token-2022 `TransferChecked` instruction tag (data = [12, amount u64 LE, decimals u8]). */
+export const TOKEN_TRANSFER_CHECKED_TAG = 12;
+
+/**
+ * W69 round 9: an on-chain balance ASSERTION, not a transfer. A `TransferChecked` of `minUnits` from the owner's
+ * associated token account to ITSELF: SPL Token and Token-2022 both check `source.amount < amount -> InsufficientFunds`
+ * (and the mint and decimals) BEFORE their `if self_transfer { return Ok(()) }`, and a successful self-transfer writes
+ * nothing (Token-2022's `test_self_transfer` asserts both). So the transaction it is in fails on chain unless the account
+ * still holds at least `minUnits`: a sell sized from a balance of B that carries this with B can never execute after any
+ * other sell of that account has landed. Uses only the token program the account already belongs to; moves nothing.
+ */
+export function tokenBalanceAssertIx({ owner, mint, tokenProgram = SPL_TOKEN_PROGRAM_ID, minUnits, decimals, account = null }) {
+  if (!TOKEN_PROGRAM_IDS.has(tokenProgram)) throw new SolanaSignerError("INVALID_INSTRUCTION", "balance assert needs SPL Token or Token-2022");
+  const units = exactBigInt(minUnits, "minUnits");
+  if (units < 1n || units > U64_MAX) throw new SolanaSignerError("INVALID_INSTRUCTION", "balance assert minUnits must be 1..u64 max");
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 255) throw new SolanaSignerError("INVALID_INSTRUCTION", "balance assert decimals must be a u8");
+  // `account` (the caller's recorded ATA) skips one derivation; validateAtomicLayout re-derives it before anything is signed
+  const ata = account ?? getAssociatedTokenAddress({ owner, mint, tokenProgram });
+  const data = Buffer.alloc(10);
+  data[0] = TOKEN_TRANSFER_CHECKED_TAG;
+  data.writeBigUInt64LE(units, 1);
+  data[9] = decimals;
+  return normalizeInstruction({
+    programId: tokenProgram,
+    keys: [
+      { pubkey: ata, isSigner: false, isWritable: true },
+      { pubkey: mint, isSigner: false, isWritable: false },
+      { pubkey: ata, isSigner: false, isWritable: true },
+      { pubkey: owner, isSigner: true, isWritable: true },
+    ],
+    data,
+  }, "balanceAssert");
+}
+
 /** `[CU limit, CU price, ...setup, ...swaps, ...cleanup, tip]` for a single-signer swap (meme entry / exit). */
 export function composeSwapInstructions({
   payer,
@@ -899,6 +972,10 @@ function classify(ix, index) {
   if (TOKEN_PROGRAM_IDS.has(ix.programId)) {
     if (d.length === 1 && d[0] === 17) return { ...base, kind: "token_sync_native" };
     if (d.length === 1 && d[0] === 9) return { ...base, kind: "token_close" };
+    // W69 round 9: a self TransferChecked is a balance assertion (tokenBalanceAssertIx); validateAtomicLayout decides
+    if (d.length === 10 && d[0] === TOKEN_TRANSFER_CHECKED_TAG && ix.keys.length === 4 && ix.keys[0].pubkey === ix.keys[2].pubkey) {
+      return { ...base, kind: "token_balance_assert", minUnits: readU64(d, 1), decimals: d[9] };
+    }
     return { ...base, kind: "token_other" };
   }
   if (ix.programId === ASSOCIATED_TOKEN_PROGRAM_ID) {
@@ -999,6 +1076,13 @@ export function validateAtomicLayout(instructions, {
       if (account?.pubkey !== wsolAta || dest?.pubkey !== payer || owner?.pubkey !== payer) {
         fail("TOKEN_INSTRUCTION_FORBIDDEN", "close_account may only close the payer's WSOL account back to the payer");
       }
+    } else if (c.kind === "token_balance_assert") {
+      // W69 round 9: only in a swap, only the payer's own associated token account for that mint, authorized by the payer
+      const [account, mint, , authority] = c.ix.keys;
+      if (kind !== "swap" || authority.pubkey !== payer || !authority.isSigner || c.minUnits === null || c.minUnits < 1n
+        || getAssociatedTokenAddress({ owner: payer, mint: mint.pubkey, tokenProgram: c.programId }) !== account.pubkey) {
+        fail("TOKEN_INSTRUCTION_FORBIDDEN", `instruction #${c.index} is a forbidden top-level token instruction`);
+      }
     } else if (c.kind === "token_other" || c.kind === "ata_other") {
       fail("TOKEN_INSTRUCTION_FORBIDDEN", `instruction #${c.index} is a forbidden top-level token instruction`);
     } else if (c.kind === "ata_create") {
@@ -1022,6 +1106,8 @@ export function validateAtomicLayout(instructions, {
     tipLamports: tip.lamports,
     swapIndexes: body.filter((c) => c.kind === "swap").map((c) => c.index),
     wsolAta,
+    balanceAsserts: body.filter((c) => c.kind === "token_balance_assert")
+      .map((c) => ({ index: c.index, account: c.ix.keys[0].pubkey, mint: c.ix.keys[1].pubkey, tokenProgram: c.programId, minUnits: c.minUnits, decimals: c.decimals })),
   };
 
   if (kind === "swap") {
@@ -1526,7 +1612,7 @@ function assertSigner(signer) {
  *   2. Hard Line 5 Drift guard over programs, accounts, lookup tables (all entries), data and labels;
  *   3. atomic envelope validation (`validateAtomicLayout`);
  *   4. v0 compilation, serialization, 1,232-byte size check, Drift bytes re-check on the final message;
- *   5. Ed25519 sign + self-verify; wire bytes, base64, base58, `txSignature = base58(signature)`.
+ *   5. Ed25519 sign + self-verify; eager base64 and `txSignature = base58(signature)`, lazy full-wire base58.
  */
 export function buildSignedV0Transaction({
   signer,
@@ -1554,13 +1640,17 @@ export function buildSignedV0Transaction({
   const signature = s.sign(messageBytes);
   if (!s.verify(messageBytes, signature)) throw new SolanaSignerError("SIGNATURE_INVALID", "self-verification failed");
   const wire = Buffer.concat([encodeShortVec(1), signature, messageBytes]);
+  let wireBase58;
   return Object.freeze({
     schema: SIGNER_SCHEMA,
     txSignature: base58Encode(signature),
     payer: s.publicKey,
     recentBlockhash,
     base64: wire.toString("base64"),
-    base58: base58Encode(wire),
+    get base58() {
+      wireBase58 ??= base58Encode(wire);
+      return wireBase58;
+    },
     serializedBytes: wire.length,
     messageSha256: crypto.createHash("sha256").update(messageBytes).digest("hex"),
     header: { ...message.header },

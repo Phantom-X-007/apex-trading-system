@@ -104,7 +104,13 @@ const auction = (extra = {}) => ({
   chainId: 1, baseFeeWei: 10n * GWEI, builders: BUILDERS, targetBlock: 20_000_001n, nativeUsdWad: 3_000n * W,
   history: [{ won: false, winningBidShareBps: 7_000n }], ...extra,
 });
+/**
+ * Review r5: every plan reaching the signer carries the block it was priced at. The fixtures' snapshots are priced at
+ * the mock signer's head (createMockEvm's default headNumber), so the armed boundary's drift rule forwards them.
+ */
+const PRICED_AT = 20_000_000n;
 const whaleSrc = (extra = {}) => ({
+  pricedAtBlock: PRICED_AT,
   chainId: 1, executor: EXECUTOR, tokens: TOKENS, poolSteps: POOL_STEPS_3HOP, stepTargetAllowlist: STEP_TARGETS,
   pools: POOLS_3HOP, poolAllowlist: POOLS_3HOP.map((p) => p.id), anchors: [WETH_ANCHOR], lenders: LENDERS, maxHops: 3n,
   backrunTargets: [{ id: "whale-300", pendingSwap: whaleSwap() }],
@@ -132,6 +138,7 @@ const mixedSteps = (daiSym = "DAI") => ({
 const DAI_ANCHOR = { token: "DAI", decimals: 18, weiPerTokenWad: W / 3_000n };
 const MORPHO_DAI = { name: "MORPHO", feeBps: 0n, liquidity: { DAI: e18(100_000_000) }, flashKind: "MORPHO", provider: A(0xb0b) };
 const mixedSrc = (extra = {}, pools = MIXED) => ({
+  pricedAtBlock: PRICED_AT,
   chainId: 1, executor: EXECUTOR, tokens: TOKENS, stepTargetAllowlist: STEP_TARGETS, poolSteps: mixedSteps(),
   graphState: { pools }, poolAllowlist: pools.map((p) => p.id), dirtyPools: ["UNIV2_WBTC_DAI"],
   anchors: [DAI_ANCHOR], lenders: [MORPHO_DAI], maxHops: 3n,
@@ -629,7 +636,7 @@ describe("W68 P1-3: revert budget order and cascade + multi-hop merge", () => {
   };
   const cascadeSrc = (livePlanExtra = {}, extra = {}) => ({
     candidates: { aaveV3: [{ id: "whale", input: aave, livePlan: { chainId: 1, kind: "EOA", to: A(0x22), data: "0xdeadbeef00", value: 0n, ...livePlanExtra } }] },
-    baseFeeWei: 10n * GWEI, ...extra,
+    baseFeeWei: 10n * GWEI, pricedAtBlock: PRICED_AT, ...extra,
   });
   const fakeLive = () => {
     const box = { seen: null };
@@ -699,6 +706,7 @@ describe("W68 P1-3: revert budget order and cascade + multi-hop merge", () => {
 
 /** Reviewer round-3 fixture: a 2-hop USDC(6) -> DAI(18) -> USDC(6) arb on two v2 pools, sized by reserves. */
 const usdcArbSrc = ({ chainId = 1, planBaseFeeWei = 10n * GWEI, reservesUsd = 10_000_000n, dislocationBps = 300n, l1DataFeeWei, extra = {} } = {}) => ({
+  pricedAtBlock: PRICED_AT,
   chainId, executor: EXECUTOR, tokens: TOKENS, stepTargetAllowlist: STEP_TARGETS,
   poolSteps: { P1_USDC_DAI: { kind: "uniV3ExactInputSingle", router: ROUTER_V3, fee: 100 }, P2_DAI_USDC: { kind: "uniV3ExactInputSingle", router: ROUTER_V2, fee: 100 } },
   pools: [
@@ -783,7 +791,7 @@ describe("PR #728 round 3 (design): rollup plans are shadow-only; nothing off th
         // the session's own gate is the last check: a rollup plan handed straight to live.execute is refused as well,
         // also when it is relabelled as fee-free (the chain is not on the list) or loses its cost cap
         for (const forged of [a.signerPlan, { ...a.signerPlan, l1DataFeeWei: 0n }, { ...a.signerPlan, l1DataFeeWei: 0n, maxTxCostCapWei: undefined }]) {
-          const direct = await live.execute({ keepers: {}, cascadePlans: [forged] });
+          const direct = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers: {}, cascadePlans: [forged] });
           assert.equal(direct.broadcast, 0);
           assert.deepEqual(direct.results.map((r) => [r.outcome, r.reason]), [["SKIPPED", "ROLLUP_SIGNER_L1_FEE_REQUIRED"]]);
         }
@@ -833,6 +841,7 @@ describe("PR #728 round 3 P1-2: the profit clamp is gone; the signer is handed t
       livePlan: { chainId: 1, kind: "EOA", to: LIQ_TARGET, data: "0x1234567800", value: 0n },
     }] },
     baseFeeWei: 1n * GWEI,
+    pricedAtBlock: PRICED_AT,
   };
   const CASCADE_ID = "cascade:aaveV3:small_liq";
   const bigArb = () => usdcArbSrc({ planBaseFeeWei: 1n * GWEI, dislocationBps: 400n });
@@ -931,7 +940,7 @@ describe("PR #728 round 3 P1-2: the profit clamp is gone; the signer is handed t
     assert.deepEqual(cyc.liveExecution.results.map((r) => [r.id, r.outcome]), [[CASCADE_ID, "BROADCAST"]]);
     assert.equal(sent.length, 1);
     await withLiveSession(flashExecutor(a.signerPlan.v3.floor * 3n), async ({ live, mock }) => {
-      const direct = await live.execute({ keepers: {}, cascadePlans: [a.signerPlan] });
+      const direct = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers: {}, cascadePlans: [a.signerPlan] });
       assert.equal(direct.broadcast, 0);
       assert.equal(direct.planned, 1);
       assert.equal(direct.skipped, 1);
@@ -1249,7 +1258,7 @@ describe("PR #728 F3 / round 3 P2-1: the shared revert budget binds live planner
     pools: [{ kind: "V2", id: "uni-v2-deep", reserveIn: 20_000n * W, reserveOut: 60_000_000n * E6, feeBps: 30n }],
     debtUnitsPerEth: 3_000n * E6, gasUnits: 1_200_000n, gasPriceWei: 20n * GWEI, minNetProfitDebt: 100n * E6, grid: 8n, splitChunks: 8n,
   };
-  const cascadeSrc = (extra = {}) => ({ candidates: { aaveV3: [{ id: "whale", input: aave, livePlan: { chainId: 1, kind: "EOA", to: A(0x22), data: "0xdeadbeef00", value: 0n } }] }, baseFeeWei: 10n * GWEI, ...extra });
+  const cascadeSrc = (extra = {}) => ({ candidates: { aaveV3: [{ id: "whale", input: aave, livePlan: { chainId: 1, kind: "EOA", to: A(0x22), data: "0xdeadbeef00", value: 0n } }] }, baseFeeWei: 10n * GWEI, pricedAtBlock: PRICED_AT, ...extra });
   const CASCADE_ID = "cascade:aaveV3:whale";
   /** One cycle into a recording fake live session; cascade live-forwarding, backrun live-forwarding per `backrunLive`. */
   const cycle = async (backrunMultihop, { backrunLive = "1", cascade = cascadeSrc() } = {}) => {

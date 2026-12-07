@@ -64,6 +64,10 @@ lists the names it withheld in `meta.json`. A key-file variable (`*_KEY_FILE`, `
 `*_KEY_PATH`, `*_KEYSTORE`) that names an existing file **refuses the run** (W65): checked by variable name and file
 existence only, the file is never opened and its path and contents are never printed.
 
+Under Docker Compose `--profile fleet`, the RPC URLs and the cold-treasury / executor addresses must be in `deploy/.env`,
+not `/etc/apex/mev-fleet.env`, because compose `environment:` overrides that file even when a value is empty; systemd
+deployments read `/etc/apex/mev-fleet.env` directly and are unaffected.
+
 ## 4. Owner commands (Tokyo; repeat with `--plan eu-solana` on the EU/US host)
 
 ```bash

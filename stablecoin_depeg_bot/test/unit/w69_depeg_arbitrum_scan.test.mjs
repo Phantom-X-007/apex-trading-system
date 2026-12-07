@@ -11,7 +11,7 @@ import path from "node:path";
 
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
 import { l1FeeModelOf } from "../../../keepers_evm/evm_live_signer.mjs";
-import { RPC_URL, SEQUENCER_URL, armedEnv, createMockEvm, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { RPC_URL, SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import { depegLiveSpec, depegRouteTokenAddresses } from "../../depeg_live_plans.mjs";
 import { buildConfig, main } from "../../depeg_runner.mjs";
 import { SUPPORTED_CHAINS, evaluatePsmDexArb, scanStableDepegs } from "../../psm_depeg_scanner.mjs";
@@ -22,6 +22,8 @@ import {
 
 const WAD = 10n ** 18n;
 const NOW = 1_800_000_000_000; // the mock head's timestamp (1_800_000_000 s): the hydrated pools are fresh
+// W68 round 8 (R7-2b): the mock chain stamps its head from this file's fixed clock, not the wall clock
+const createMockEvm = (o = {}) => createMockEvmAt({ now: () => NOW, ...o });
 const A = (n) => `0x${n.toString(16).padStart(40, "0")}`;
 const EXECUTOR = A(0xe8e8);
 const PROVIDER = A(0xaa);

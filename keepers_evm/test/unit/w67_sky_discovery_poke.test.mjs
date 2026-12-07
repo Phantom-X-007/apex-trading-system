@@ -66,7 +66,7 @@ function mockRpc({ storedSpot = 2_100n * RAY, pokedSpot = 1_700n * RAY, listIds 
   return {
     log,
     verifyChainId: async () => 1n,
-    eth_getBlockByNumber: async () => ({ number: 100n, timestamp: 1_700_000_000n, baseFeePerGas: 5_000_000_000n }),
+    eth_getBlockByNumber: async () => ({ number: 100n, timestamp: 1_700_000_000n, baseFeePerGas: 5_000_000_000n, hash: `0x${"ab".repeat(32)}` }),
     eth_gasPrice: async () => 5_000_000_000n,
     eth_estimateGas: async (tx) => (log.push({ m: "estimateGas", to: tx.to, data: tx.data }), 300_000n),
     multicall3: async (calls) => {

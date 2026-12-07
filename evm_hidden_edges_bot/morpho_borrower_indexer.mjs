@@ -59,6 +59,19 @@ export const POSITION_FN = defineFn("position(bytes32,address)", ["bytes32", "ad
 export const MAX_CHUNK_BLOCKS = 10_000n;
 export const MIN_CHUNK_BLOCKS = 500n;
 export const DEFAULT_REORG_LOOKBACK_BLOCKS = 12n;
+/**
+ * W68 review round 5 follow-up: the indexer's reorg re-read in blocks for a chain's block time. The 12 blocks of the
+ * 12 s default (144 s) are kept as TIME: 72 at Base / OP's 2 s, 576 at 250 ms. Never fewer than 12 and never more than
+ * `minChunkBlocks` (the re-read must fit one chunk), so 250 ms is held at 500 blocks (125 s) with the default chunk.
+ */
+export function reorgLookbackBlocksFor(blockTimeMs = 12_000n, minChunkBlocks = MIN_CHUNK_BLOCKS) {
+  const bt = BigInt(blockTimeMs);
+  const cap = BigInt(minChunkBlocks);
+  if (bt <= 0n || cap < 1n) throw new SafetyError("INVALID_INPUT", "blockTimeMs and minChunkBlocks must be > 0");
+  const n = (DEFAULT_REORG_LOOKBACK_BLOCKS * 12_000n + bt - 1n) / bt;
+  const floor = n < DEFAULT_REORG_LOOKBACK_BLOCKS ? DEFAULT_REORG_LOOKBACK_BLOCKS : n;
+  return floor > cap ? cap : floor;
+}
 export const DEFAULT_MAX_CHUNKS_PER_MARKET = 32;
 export const DEFAULT_MAX_BORROWERS_PER_MARKET = 5_000;
 export const MAX_BORROWERS_PER_MARKET_LIMIT = 100_000;

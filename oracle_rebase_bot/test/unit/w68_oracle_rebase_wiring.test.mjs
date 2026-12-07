@@ -9,7 +9,7 @@ import path from "node:path";
 
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { SEQUENCER_URL, armedEnv, createMockEvm, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import { oracleRebaseLiveSpec } from "../../oracle_rebase_live_plans.mjs";
 import {
   ORACLE_EVIDENCE_WIRING_SCHEMA,
@@ -36,6 +36,8 @@ const BASE_WETH = E.WRAPPED_NATIVE_BY_CHAIN[8453];
 const WSTETH = A(0x31);
 const NOW_S = 1_800_000_000n;
 const NOW_MS = Number(NOW_S * 1_000n);
+// W68 round 8 (R7-2b): the mock chain stamps its head from this file's fixed clock, not the wall clock
+const createMockEvm = (o = {}) => createMockEvmAt({ now: () => NOW_MS, ...o });
 const DISARMED = { ORACLE_REBASE_LIVE_ARMED: "0" };
 const GWEI = 1_000_000_000n;
 const ETH_USD = 3_000_000_000n; // micro-USD per ETH

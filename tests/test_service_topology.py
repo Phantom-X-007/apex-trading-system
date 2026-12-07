@@ -12,7 +12,9 @@ def test_compose_supervises_every_continuous_role_and_keeps_keys_scoped():
     assert set(services) == set(expected) | {"owner"}
     for name, command in expected.items():
         config = services[name]
-        assert config["command"] == command and config["restart"] == "on-failure:5" and config["init"] is True
+        # PR #688: quiet-alert, the dead-man, restarts unless-stopped so monitoring returns after a host reboot or daemon restart
+        restart = "unless-stopped" if name == "quiet-alert" else "on-failure:5"
+        assert config["command"] == command and config["restart"] == restart and config["init"] is True
         assert config["depends_on"]["owner"]["condition"] == "service_completed_successfully"
     for name in ("recorder", "outcome-trades", "outcome-books", "quiet-alert"):
         assert "HL_TESTNET_KEY" not in services[name].get("environment", {})

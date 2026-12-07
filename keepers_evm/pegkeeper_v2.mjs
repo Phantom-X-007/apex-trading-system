@@ -22,10 +22,15 @@ import {
   errText,
   formatBigIntDecimal,
   isValidSelector,
+  assertPriceOnScanBlock,
+  mapLimit,
   mulDivUp,
   normalizeAddress,
+  openScan,
   padAddress,
   parseDecimalToBigInt,
+  SCAN_SIM_CONCURRENCY,
+  simulateCallAndGas,
   tokenToUsdWadFloor,
   weiToUsdWadCeil,
 } from "./evm_rpc.mjs";
@@ -193,9 +198,9 @@ export async function scanPegKeepersV2({
   rpc,
   pools = [],
   ethPriceUsdWad,
+  ethPriceBlockHash = null, // the block ethPriceUsdWad was read at: must be this scan's block (keeper_runner always passes it)
   keeperAddress = ZERO_ADDRESS,
   expectedChainId = 1n,
-  skipChainIdCheck = false,
   minProfitUsdWad = parseDecimalToBigInt("2.00", 18),
   priorityFeeWei = 100_000_000n, // 0.1 gwei default
   maxBaseFeeWei = null,
@@ -211,29 +216,17 @@ export async function scanPegKeepersV2({
   if (ethPx <= 0n) throw new RangeError("scanPegKeepersV2 requires ethPriceUsdWad > 0");
   const fromAddr = normalizeAddress(keeperAddress, "keeperAddress");
 
-  if (!skipChainIdCheck) {
-    await rpc.verifyChainId(expectedChainId);
-  }
+  // Round trip 1 opens the scan: the chain-id check and the head block of ONE endpoint leave together (a wrong chain
+  // is CHAIN_ID_MISMATCH whatever else is wrong: a malformed block, a bad pool config below). Every state read and
+  // simulation below goes through `scan`: that endpoint only, pinned to that head's hash, never `latest`.
+  const scan = await openScan(rpc, { expectedChainId, nowS, maxHeadAgeS: maxBlockAgeS });
+  assertPriceOnScanBlock(scan, ethPriceBlockHash);
+  const block = scan.block;
+  const baseFeeWei = block.baseFeePerGas;
+  const clockS = scan.clockS;
 
-  const block = await rpc.eth_getBlockByNumber("latest", false);
-  const baseFeeWei = block.baseFeePerGas ?? (await rpc.eth_gasPrice());
-  const clockS = typeof nowS === "function" ? nowS() : Number(nowS);
-
-  if (!Array.isArray(pools) || pools.length === 0) {
-    return {
-      keeper: "curve_pegkeeper_v2",
-      chainId: expectedChainId.toString(),
-      blockNumber: block.number.toString(),
-      blockTimestampS: block.timestamp.toString(),
-      baseFeeWei: baseFeeWei.toString(),
-      scanned: 0,
-      ready: 0,
-      opportunities: [],
-    };
-  }
-
-  // Validate pool configs upfront and assemble a single Multicall3 batch (4 reads per pool).
-  const validatedPools = pools.map((p, idx) => {
+  // Validate pool configs and assemble a single Multicall3 batch (4 reads per pool).
+  const validatedPools = (Array.isArray(pools) ? pools : []).map((p, idx) => {
     const address = normalizeAddress(p.address, `pools[${idx}].address`);
     const profitSelector = p.estimateCallerProfitSelector || PEG_KEEPER_SELECTORS.estimateCallerProfit;
     if (!isValidSelector(profitSelector)) {
@@ -245,10 +238,40 @@ export async function scanPegKeepersV2({
       decimals: p.decimals ?? 18,
       rewardTokenPriceUsdWad: p.rewardTokenPriceUsdWad != null ? BigInt(p.rewardTokenPriceUsdWad) : parseDecimalToBigInt(p.rewardTokenPriceUsd ?? "1", 18),
       beneficiary: p.beneficiary ? normalizeAddress(p.beneficiary, "beneficiary") : null,
-      fallbackActionDelayS: p.actionDelayS != null ? BigInt(p.actionDelayS) : 0n,
+      fallbackActionDelayS: p.actionDelayS != null ? BigInt(p.actionDelayS) : null,
       profitSelector,
     };
   });
+
+  const result = (opportunities) => ({
+    keeper: "curve_pegkeeper_v2",
+    chainId: scan.chainId.toString(),
+    blockNumber: block.number.toString(),
+    blockHash: block.hash,
+    blockTimestampS: block.timestamp.toString(),
+    baseFeeWei: baseFeeWei.toString(),
+    scanned: validatedPools.length,
+    ready: opportunities.filter((o) => o.executable).length,
+    ...(scan.staleReason ? { staleReason: scan.staleReason } : {}),
+    opportunities,
+  });
+
+  // A head that is not fresh decides nothing (HEAD_REGRESSED, STALE_HEAD, FUTURE_HEAD_ANCHOR, STALE_HEAD_HTTP_DATE,
+  // FUTURE_HEAD_HTTP_DATE, STALE_BLOCK_TELEMETRY, FUTURE_BLOCK_TIMESTAMP): every pool is skipped and nothing is read,
+  // whatever ETH/USD price (an operator's static override included) the caller supplied.
+  if (scan.staleReason) {
+    return result(validatedPools.map((pool) => ({
+      keeper: "curve_pegkeeper_v2",
+      poolId: pool.id,
+      poolAddress: pool.address,
+      action: "SKIP",
+      executable: false,
+      skipReason: scan.staleReason,
+      blockAgeS: scan.headAgeS,
+      zeroCollateralRequired: true,
+      zeroFlashLoanRequired: true,
+    })));
+  }
 
   const mcCalls = [];
   for (const p of validatedPools) {
@@ -260,18 +283,18 @@ export async function scanPegKeepersV2({
     );
   }
 
-  const mcRes = await rpc.multicall3(mcCalls, multicallAddress ? { multicallAddress } : {});
-  const opportunities = [];
+  // Round trip 2: all pool state at the scan block.
+  const mcRes = mcCalls.length > 0 ? await scan.multicall3(mcCalls, multicallAddress ? { multicallAddress } : {}) : [];
 
-  for (let i = 0; i < validatedPools.length; i++) {
-    const pool = validatedPools[i];
+  // Candidates simulate concurrently (bounded); results keep the configured pool order.
+  const opportunities = await mapLimit(validatedPools, SCAN_SIM_CONCURRENCY, async (pool, i) => {
     const rProfit = mcRes[i * 4];
     const rLast = mcRes[i * 4 + 1];
     const rDelay = mcRes[i * 4 + 2];
     const rDebt = mcRes[i * 4 + 3];
 
     if (!rProfit?.success) {
-      opportunities.push({
+      return {
         keeper: "curve_pegkeeper_v2",
         poolId: pool.id,
         poolAddress: pool.address,
@@ -280,21 +303,39 @@ export async function scanPegKeepersV2({
         skipReason: `ESTIMATE_CALL_REVERTED: ${decodeRevertReason(rProfit?.returnData)}`,
         zeroCollateralRequired: true,
         zeroFlashLoanRequired: true,
-      });
-      continue;
+      };
+    }
+
+    // An unreadable last_change is not "never changed", and an unreadable action_delay is not "no delay" (unless the
+    // owner configured `actionDelayS` for this pool): without both the cooldown cannot be checked.
+    const delayReadable = Boolean(rDelay?.success) && rDelay.returnData !== "0x";
+    const cooldownUnreadable = !rLast?.success || rLast.returnData === "0x"
+      ? "LAST_CHANGE_UNREADABLE"
+      : !delayReadable && pool.fallbackActionDelayS === null ? "ACTION_DELAY_UNREADABLE" : null;
+    if (cooldownUnreadable) {
+      return {
+        keeper: "curve_pegkeeper_v2",
+        poolId: pool.id,
+        poolAddress: pool.address,
+        action: "SKIP",
+        executable: false,
+        skipReason: cooldownUnreadable,
+        zeroCollateralRequired: true,
+        zeroFlashLoanRequired: true,
+      };
     }
 
     let estProfitRaw;
-    let lastChangeS = 0n;
+    let lastChangeS;
     let actionDelayS = pool.fallbackActionDelayS;
     let debtRaw = null;
     try {
       estProfitRaw = decodeUint256At(rProfit.returnData, 0);
-      if (rLast?.success && rLast.returnData !== "0x") lastChangeS = decodeUint256At(rLast.returnData, 0);
-      if (rDelay?.success && rDelay.returnData !== "0x") actionDelayS = decodeUint256At(rDelay.returnData, 0);
+      lastChangeS = decodeUint256At(rLast.returnData, 0);
+      if (delayReadable) actionDelayS = decodeUint256At(rDelay.returnData, 0);
       if (rDebt?.success && rDebt.returnData !== "0x") debtRaw = decodeUint256At(rDebt.returnData, 0);
     } catch (err) {
-      opportunities.push({
+      return {
         keeper: "curve_pegkeeper_v2",
         poolId: pool.id,
         poolAddress: pool.address,
@@ -303,8 +344,7 @@ export async function scanPegKeepersV2({
         skipReason: `MALFORMED_RETURN_DATA: ${errText(err, 100)}`,
         zeroCollateralRequired: true,
         zeroFlashLoanRequired: true,
-      });
-      continue;
+      };
     }
 
     const preEval = evaluatePegKeeperOpportunity({
@@ -328,31 +368,30 @@ export async function scanPegKeepersV2({
       debtRaw,
     });
 
-    if (!preEval.executable) {
-      opportunities.push(preEval);
-      continue;
-    }
+    if (!preEval.executable) return preEval;
 
-    // Dry-run simulate update() via eth_call + eth_estimateGas
+    // Dry-run simulate update() via eth_call + eth_estimateGas (one round trip), on the scan block's state
     const callData = encodePegKeeperUpdate(pool.beneficiary);
     const tx = { from: fromAddr, to: pool.address, data: callData };
 
     let simProfitRaw;
     let simGasRaw;
     try {
-      const simReturn = await rpc.eth_call(tx, "latest");
-      simProfitRaw = simReturn === "0x" ? estProfitRaw : decodeUint256At(simReturn, 0);
-      simGasRaw = await rpc.eth_estimateGas(tx, "latest");
+      const sim = await simulateCallAndGas(scan, tx);
+      // update() returns uint256: an empty return is no PegKeeper at that address (or a backend that ignored the pin),
+      // never the pre-evaluation's estimate
+      if (sim.ret === "0x") return { ...preEval, action: "SKIP", executable: false, skipReason: "SIMULATION_FAILED: EMPTY_RETURN", callData };
+      simProfitRaw = decodeUint256At(sim.ret, 0);
+      simGasRaw = sim.gas;
     } catch (err) {
       const revertTxt = err?.data ? decodeRevertReason(err.data) : errText(err, 120);
-      opportunities.push({
+      return {
         ...preEval,
         action: "SKIP",
         executable: false,
         skipReason: `SIMULATION_FAILED: ${revertTxt}`,
         callData,
-      });
-      continue;
+      };
     }
 
     const bufferedGasUnits = mulDivUp(simGasRaw, BigInt(gasBufferBps), BPS);
@@ -377,7 +416,7 @@ export async function scanPegKeepersV2({
       debtRaw,
     });
 
-    opportunities.push({
+    return {
       ...postEval,
       action: postEval.executable ? "SIMULATED_READY" : "SKIP",
       simulated: true,
@@ -385,17 +424,8 @@ export async function scanPegKeepersV2({
       simBufferedGasUnits: bufferedGasUnits.toString(),
       simReturnedProfitRaw: simProfitRaw.toString(),
       tx: { to: pool.address, data: callData },
-    });
-  }
+    };
+  });
 
-  return {
-    keeper: "curve_pegkeeper_v2",
-    chainId: expectedChainId.toString(),
-    blockNumber: block.number.toString(),
-    blockTimestampS: block.timestamp.toString(),
-    baseFeeWei: baseFeeWei.toString(),
-    scanned: validatedPools.length,
-    ready: opportunities.filter((o) => o.executable).length,
-    opportunities,
-  };
+  return result(opportunities);
 }
