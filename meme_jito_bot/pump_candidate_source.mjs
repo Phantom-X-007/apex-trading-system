@@ -28,8 +28,9 @@
  *     receipt (PC ms). at.ms <= seen.ms <= decision.ms or the tx is refused (CLOCK_AHEAD).
  *   - Refs never carry a full signature (the feed redactors mangle base58 runs of 64+ chars): `pf:<slot>:<sig[0..20]>:<i>`.
  *   - Amounts are exact decimal strings; no executable quote is emitted (the live executor quotes and sets min-out itself).
- *   - The source invents no evidence: `complete: false`, `metadataBps: '0'`, no authority / social / H1-H2 fields, so the
- *     runner's shield and H1/H2 gate fail closed on these frames until an enricher supplies real evidence.
+ *   - The source invents no evidence: `complete: false`, `metadataBps: '0'`, no authority / social / H1-H2 fields. With
+ *     MEME_JITO_RPC_URLS set, the relay stream factory passes every frame through pump_evidence_enricher.mjs (real mint /
+ *     curve / holder reads) before the relay, feed and runner shield; a frame it cannot prove stays without evidence.
  *   - Memory is bounded: dedup FIFO (`dedupCapacity`), market LRU (`maxMarkets`), per-market event ring
  *     (`maxEventsPerMarket`), latency ring (4096 samples), message / line caps in the transport and decoder.
  *
@@ -40,7 +41,8 @@
  * Processed commitment (the default, for M1's launch-slot window) can show a create from a fork that is later dropped;
  * such a mint cannot be quoted, so the executor's own Jupiter quote refuses it. Use `confirmed` to trade latency for that.
  */
-import { assertDisarmed, normalizeEventFrame, redactUrl, scrubSecrets } from './meme_rpc_jito.mjs';
+import { ReadOnlyRpc, assertDisarmed, normalizeEventFrame, redactUrl, scrubSecrets } from './meme_rpc_jito.mjs';
+import { PumpEvidenceEnricher } from './pump_evidence_enricher.mjs';
 import { DRIFT_PROGRAM_ID, isBlockedProtocol } from '../sol_jito_bot/sol_rpc_safety.mjs';
 import {
   DEFAULT_PUBKEY, PUMP_IDL_TAG, PUMP_PROGRAM_ID, PumpDecodeError, WSOL_MINT, extractPumpEventsFromInnerInstructions,
@@ -628,14 +630,25 @@ export function createPumpLogsWsClient({
  * A `streamFactory` for the relay's `createYellowstoneStreamTransport({ streamFactory })`. The relay calls it with
  * `{ endpoint, xToken, provider, onData, onError }`; frames go out as `onData({ memeFrame })` and chain slots as
  * `onData({ slot })`, so the relay validates, journals and fans out every frame with no relay change.
+ * Evidence: `rpc` (a read-only transport with `call`) defaults to a `ReadOnlyRpc` over MEME_JITO_RPC_URLS; when set,
+ * every frame goes through `PumpEvidenceEnricher` first (same commitment as the logs stream). `rpc: null` or no URLs ->
+ * frames go out unenriched and the shield refuses them as before.
  */
-export function createPumpRelayStreamFactory({ sourceOptions = {}, clientOptions = {}, env = process.env } = {}) {
+export function createPumpRelayStreamFactory({ sourceOptions = {}, clientOptions = {}, rpc, enricherOptions = {}, env = process.env } = {}) {
   assertDisarmed(env);
+  const urls = env.MEME_JITO_RPC_URLS?.split(',').map((value) => value.trim()).filter(Boolean) ?? [];
+  const transport = rpc !== undefined ? rpc : urls.length ? new ReadOnlyRpc(urls, { env }) : null;
   return async ({ endpoint, xToken = null, provider = 'relay', onData, onError } = {}) => {
     if (typeof onData !== 'function') throw new TypeError('streamFactory needs onData');
-    const source = new PumpCandidateSource({
+    const emit = (frame) => onData({ memeFrame: frame });
+    let source = null;
+    const enricher = transport ? new PumpEvidenceEnricher({
+      commitment: clientOptions.commitment ?? (env.MEME_JITO_PUMP_COMMITMENT || 'processed'), ...enricherOptions,
+      rpc: transport, env, onFrame: emit, headSlotFn: () => source?.headSlot ?? 0,
+    }) : null;
+    source = new PumpCandidateSource({
       ...sourceOptions, env, provider: PROVIDERS.has(provider) ? provider : 'relay',
-      onFrame: (frame) => onData({ memeFrame: frame }),
+      onFrame: enricher ? (frame) => enricher.submit(frame) : emit,
     });
     const client = createPumpLogsWsClient({
       ...clientOptions, env, endpoint, xToken,
@@ -652,11 +665,12 @@ export function createPumpRelayStreamFactory({ sourceOptions = {}, clientOptions
     return {
       source,
       client,
+      enricher,
       close() {
         client.stop();
       },
       getStats() {
-        return { source: source.getStats(), transport: client.getStats() };
+        return { source: source.getStats(), transport: client.getStats(), enricher: enricher ? enricher.getStats() : 'off' };
       },
     };
   };

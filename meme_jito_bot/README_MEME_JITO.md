@@ -74,6 +74,23 @@ The source invents no evidence:
 
 Its frames are therefore decided and skipped by the shield until an enricher adds real evidence. All existing gates still apply.
 
+`pump_evidence_enricher.mjs` adds that evidence from real account reads. It is keyless and read-only. When `MEME_JITO_RPC_URLS` is set, `createPumpRelayStreamFactory()` sends every frame through it before the relay, using the same commitment as the logs stream (`MEME_JITO_PUMP_COMMITMENT`). Per frame it makes two dependent round trips: `getMultipleAccounts` for the mint and bonding curve, run in parallel with `getTokenLargestAccounts`, then `getMultipleAccounts` for the owners of those token accounts.
+
+It adds three observations, each stamped with its source slot and read time:
+- `authority`: `mintLive` and `freezeLive` from the mint's authorities, and `lpLocked` only while the pump-owned curve is not complete.
+- `liquidity`: from the curve reserves.
+- `holders`: owner balances, with the curve excluded.
+
+It sets `complete: true` only when every read passes. A frame it cannot prove keeps no evidence, records `enrichment.reason`, and the shield refuses it as before. The refusal reasons are:
+- RPC error.
+- Missing account, wrong owner program, wrong size or layout.
+- Stale read: older than the triggering tx, more than 4 slots behind head, or slower than 2 s.
+- Supply mismatch, complete curve, non-SOL quote, or a holder account of another mint.
+- Any Token-2022 mint extension other than MetadataPointer / TokenMetadata.
+- Drift.
+
+H1/H2 wash and bundler inputs are not account data, so the H1/H2 gate still reports `h1_h2_unverified`. Public `api.mainnet-beta` rate-limits `getTokenLargestAccounts` (HTTP 429), so use an indexed RPC.
+
 Refusals are counted per reason:
 - `FAILED_TX`, `DUPLICATE` and `DUPLICATE_LAUNCH`.
 - `STALE_AGE` (`MEME_JITO_PUMP_STALE_MS`, default 4000) and `STALE_SLOT` (`MEME_JITO_PUMP_MAX_SLOT_LAG`, default 8).

@@ -7,7 +7,7 @@ export const LAMPORTS_PER_SOL = 1_000_000_000n;
 export const BPS = 10_000n;
 export const DAY_MS = 86_400_000;
 const METHODS = new Set([
-  'getSlot', 'getLatestBlockhash', 'getAccountInfo', 'getMultipleAccounts',
+  'getSlot', 'getLatestBlockhash', 'getAccountInfo', 'getMultipleAccounts', 'getTokenLargestAccounts',
   'getRecentPrioritizationFees', 'simulateTransaction',
 ]);
 const LAUNCHPADS = new Map([
