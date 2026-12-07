@@ -5,11 +5,12 @@
  *
  * Read-only: zero keys, zero signing, zero sends (every RPC client asserts rpc_safety READ_ONLY_METHODS).
  *   On-chain: AggregatorV3 `latestRoundData()` + `decimals()` of every needed feed in ONE Multicall3 aggregate3 per
- *     provider, pinned to block N = the oracle-lag scan's own block (scan.summary.blockNumber), so the evidence is read
+ *     provider, pinned by EIP-1898 { blockHash, requireCanonical } to the hash that provider answered for block N = the
+ *     oracle-lag scan's own block (scan.summary.blockNumber), so the evidence is read
  *     at the very block whose time the producer ages it against. Block N (hash AND timestamp) must be answered
  *     identically by >= 2 DISTINCT providers (keepers_evm rpcProviderKey) and contradicted by none, its timestamp must
  *     equal the scan's, and every decoded value must be identical on each provider (the keepers_evm W68
- *     scan-price-trust rule). One parallel round: eth_chainId + block N + the aggregate3 at N on every provider.
+ *     scan-price-trust rule). Per provider: eth_chainId + block N in parallel, then the aggregate3 at N's hash.
  *   Off-chain: the Pyth Hermes stream's own exact { price, conf, expo, publish_time } as of block N's time: the newest
  *     held quote with publish_time <= block time (getFreshPythQuotes atOrBeforeS).
  * Each value carries its source and time (`provenance`: chain id, feed, block number / hash / timestamp, providers;
@@ -89,7 +90,7 @@ export async function readAttestedOracleRounds({ probes = [], chainId, blockNumb
   const excluded = [];
   const reads = await Promise.all(probes.map(async (p) => {
     const ask = (method, params) => settled(() => p.call(method, params));
-    const [cid, blk, mc] = await Promise.all([ask("eth_chainId", []), ask("eth_getBlockByNumber", [tag, false]), ask("eth_call", [{ to: MULTICALL3_ADDRESS, data }, tag])]);
+    const [cid, blk] = await Promise.all([ask("eth_chainId", []), ask("eth_getBlockByNumber", [tag, false])]);
     if (!(cid.ok && /^0x[0-9a-fA-F]{1,16}$/.test(String(cid.value)) && BigInt(cid.value) === want)) {
       excluded.push({ provider: p.provider, reason: cid.ok ? "WRONG_CHAIN" : "CHAIN_UNREADABLE" });
       return null; // a probe on another chain is no answer for any block, never a contradiction
@@ -105,6 +106,9 @@ export async function readAttestedOracleRounds({ probes = [], chainId, blockNumb
       return { provider: p.provider, contradicts: true }; // an answered but malformed block contradicts
     }
     if (header.number !== blockNumber) return { provider: p.provider, contradicts: true };
+    // Gemini #802 follow-up 2: the read is pinned to the HASH this provider just answered for block N (EIP-1898), so a
+    // provider that reorgs between the header read and the call can only answer for that block or refuse.
+    const mc = await ask("eth_call", [{ to: MULTICALL3_ADDRESS, data }, { blockHash: header.hash, requireCanonical: true }]);
     try {
       const [rows] = FN_AGGREGATE3.decode(String(mc.ok ? mc.value : ""));
       if (rows.length === calls.length) return { provider: p.provider, header, rows };

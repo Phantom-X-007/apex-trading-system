@@ -35,11 +35,13 @@ const roundWords = ({ roundId = 5n, answer = 320_000_000_000n, updatedAt = TS - 
   RS.abiEncode(RS.FN_LATEST_ROUND_DATA.outTypes, [roundId, answer, updatedAt, updatedAt, answeredInRound]);
 
 /** Mock read transport for one provider at block N. `feed` overrides the round; `revert` reverts the feed's calls. */
-function probe(provider, { chainId = 1, hash = HASH, ts = TS, has = true, down = false, feed = {}, decimals = 8n, revert = false, delayMs = 0 } = {}) {
+function probe(provider, { chainId = 1, hash = HASH, ts = TS, has = true, down = false, feed = {}, decimals = 8n, revert = false, delayMs = 0, reorged = false } = {}) {
   const calls = [];
+  const tags = [];
   return {
     provider,
     calls,
+    tags,
     async call(method, params) {
       calls.push(method);
       assert.ok(RS.READ_ONLY_METHODS.has(method), `${method} is read-only`);
@@ -48,7 +50,11 @@ function probe(provider, { chainId = 1, hash = HASH, ts = TS, has = true, down =
       if (method === "eth_chainId") return q(chainId);
       if (method === "eth_getBlockByNumber") return has && params[0] === q(BLOCK) ? { number: params[0], hash, timestamp: q(ts) } : null;
       assert.equal(method, "eth_call");
-      assert.deepEqual([params[0].to, params[1]], [RS.MULTICALL3_ADDRESS, q(BLOCK)], "pinned to block N");
+      tags.push(params[1]);
+      // Gemini #802 follow-up 2: pinned by EIP-1898 to the HASH this provider answered for block N, never the number
+      assert.deepEqual([params[0].to, params[1]], [RS.MULTICALL3_ADDRESS, { blockHash: hash, requireCanonical: true }], "pinned to block N's hash");
+      assert.ok(calls.includes("eth_getBlockByNumber"), "the header is read before the call it pins");
+      if (reorged) throw new RS.RpcAnswerError("header not found", -32000); // block N's hash is no longer canonical here
       const [items] = RS.abiDecode(RS.FN_AGGREGATE3.inTypes, `0x${params[0].data.slice(10)}`);
       return RS.abiEncode(RS.FN_AGGREGATE3.outTypes, [items.map(([target, , data]) => {
         if (target !== FEED.toLowerCase() || revert) return [false, "0x"];
@@ -214,6 +220,24 @@ describe("W69 live supplier: evidence from attested live inputs", () => {
     });
   }
 
+  it("Gemini #802 follow-up 2: the aggregate3 is pinned to the block HASH the provider itself answered, after the header read", async () => {
+    const { out, probes } = await supply();
+    assert.ok(out.byOpportunity[ID].oracle);
+    for (const p of probes) {
+      assert.deepEqual(p.tags, [{ blockHash: HASH, requireCanonical: true }], "one call, by hash, requireCanonical");
+      assert.equal(p.calls.at(-1), "eth_call", "the pinned call is the last request");
+    }
+    // a provider that reorged block N away between its header answer and the call cannot answer for another block N:
+    // it is no witness (2 providers -> unattested; with a third honest one the other two still attest)
+    const two = await supply({ probes: [probe("a.example"), probe("b.example", { reorged: true })] });
+    assert.deepEqual(two.out.byOpportunity[ID], { refusedReason: "ONCHAIN_UNATTESTED" });
+    const three = await supply({ probes: [probe("a.example"), probe("b.example", { reorged: true }), probe("c.example")] });
+    assert.deepEqual(three.out.byOpportunity[ID].provenance.chainlink.providers, ["a.example", "c.example"]);
+    // a provider on a fork never receives the fork-less number: it is asked for ITS hash, and the fork is still refused
+    const fork = await supply({ probes: [probe("a.example"), probe("b.example", { hash: `0x${"cd".repeat(32)}` })] });
+    assert.deepEqual(fork.out.byOpportunity[ID], { refusedReason: "ONCHAIN_BLOCK_NOT_CANONICAL" });
+  });
+
   it("a provider that throws everywhere never throws out of the supplier", async () => {
     const boom = { provider: "c.example", call: () => { throw new Error("sync boom"); } };
     const { out } = await supply({ probes: [probe("a.example"), boom] });
@@ -301,7 +325,9 @@ describe("W69 main() --once wires the live evidence source", () => {
     const lat = status.nextgenPendlePythGate.evaluations.find((e) => e.opportunityId === ID);
     assert.equal(lat.oraclePassed, true, "the plan now carries verified oracle evidence");
     assert.ok(!lat.reasons.includes("ORACLE_EVIDENCE_MISSING"));
-    assert.ok(lat.reasons.includes("NO_SIMULATION_EVIDENCE"), "still refused: no simulation supplier is wired (separate gap)");
+    // no executor address is configured in this run: the simulation supplier refuses with its own code, no eth_call sent
+    assert.ok(lat.reasons.includes("NO_SIMULATION_EVIDENCE") && lat.reasons.includes("SIM_NO_EXECUTOR"), JSON.stringify(lat.reasons));
+    assert.deepEqual(status.simulationEvidence.byOpportunity[ID].refusedReason, "SIM_NO_EXECUTOR");
     assert.equal(status.broadcastsAttempted ?? status.nextgenPendlePythGate.broadcastsAttempted, 0);
     for (const host of ["a.lag.invalid", "b.lag.invalid"]) assert.ok(log.includes(`${host}:eth_getBlockByNumber`), `${host} attested block N`);
     assert.ok(log.every((l) => /:(eth_chainId|eth_getBlockByNumber|eth_call)$/.test(l)), "read-only methods only");
