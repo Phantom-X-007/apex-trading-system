@@ -10,13 +10,15 @@ import path from "node:path";
 
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { armedEnv, createMockEvm, tempDir, relayAuthAddress, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { armedEnv, createMockEvm as createMockEvmAt, tempDir, relayAuthAddress, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import { buildOracleRebaseLivePlans, loadOracleRebaseRoutes, oracleRebaseLiveSpec } from "../../oracle_rebase_live_plans.mjs";
 import { buildConfig, main, openOracleRebaseLive, runCycle } from "../../oracle_rebase_runner.mjs";
 import { createCircuitBreaker } from "../../rpc_safety.mjs";
 
 const A = (n) => `0x${n.toString(16).padStart(40, "0")}`;
 const NOW = 1_800_000_000_000;
+// W68 round 8 (R7-2b): the mock chain stamps its head from this file's fixed clock, not the wall clock
+const createMockEvm = (o = {}) => createMockEvmAt({ now: () => NOW, ...o });
 const EXECUTOR = A(0xe7e7);
 const WSTETH = A(0x31);
 const WETH = E.WRAPPED_NATIVE_BY_CHAIN[1]; // canonical WETH: 1:1 with ETH wei even without ORACLE_REBASE_NATIVE_USD

@@ -1209,6 +1209,7 @@ test("E2E SOLJITO-3 + SOLJITO-8 + dynamic tip: 2-hop Jupiter WSOL->JitoSOL->WSOL
         outAmount: String(out),
         swapMode: "ExactIn",
         platformFee: null,
+        contextSlot: 310_000_100, // Jupiter's priced-at slot (W68 #766: required on 2-hop legs)
         otherAmountThreshold: String((out * (10_000n - BigInt(q.slippageBps))) / 10_000n),
         slippageBps: Number(q.slippageBps),
         routePlan: [{ swapInfo: { ammKey: POOL, label: "Whirlpool", inputMint: q.inputMint, outputMint: q.outputMint }, percent: 100 }],

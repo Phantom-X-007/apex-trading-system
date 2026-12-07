@@ -61,10 +61,12 @@ import {
 import { usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 import { createEvmPushSet, createPollDeadline, evmHeadToGateHead, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "../keepers_evm/push_trigger.mjs";
+import { evmStatusModeFields } from "../keepers_evm/evm_status_mode.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const DEPEG_SOAK_METRICS = new SoakMetrics();
-import { buildDepegLivePlans, depegLiveSpec, hasDepegTokenAllowlistFor, isBindableAtomicDepegRoute, loadDepegRoutes, loadDepegTokenAllowlist } from "./depeg_live_plans.mjs";
+import { createDepegProductionSizing, parseFlashUsdMicroToRaw, rebindDepegRouteFlash } from "./depeg_lender_liquidity.mjs";
+import { buildDepegLivePlans, depegLiveSpec, hasDepegTokenAllowlistFor, isBindableAtomicDepegRoute, isDryRunAtomicDepegRoute, loadDepegRoutes, loadDepegTokenAllowlist } from "./depeg_live_plans.mjs";
 import {
   SCHEMA as DEPEG_OPTIMIZER_SCHEMA,
   computeDepegGasAccounting,
@@ -643,8 +645,13 @@ export async function runCycle({
   live = null,
   soakMetrics = DEPEG_SOAK_METRICS,
   flashloanSizing = null,
+  isAtomicRoute = null,
 } = {}) {
   const nowMs = now();
+  // W69 round 3 (P1-1): armed, the session's bindable-route predicate decides the gate; disarmed, main() may hand the
+  // dry-run twin (isDryRunAtomicDepegRoute over STABLE_DEPEG_EXECUTION_ROUTES_JSON) so the report matches armed. A
+  // predicate never arms anything: without `live` nothing can sign.
+  const atomicRouteOf = typeof live?.isAtomicRoute === "function" ? live.isAtomicRoute : typeof isAtomicRoute === "function" ? isAtomicRoute : null;
   const soakStartNs = process.hrtime.bigint();
   const haltedSoak = () => {
     soakMetrics.recordCycle({ latencyMs: elapsedMs(soakStartNs), opportunities: 0 });
@@ -657,6 +664,8 @@ export async function runCycle({
     schema: SCHEMA_VERSION,
     ts: nowMs,
     cycle,
+    // W69 status truth: the shared EVM mode fields (keepers_evm/evm_status_mode.mjs) name the effective mode.
+    ...evmStatusModeFields(live, { disarmedBroadcastCapable: BROADCAST_CAPABLE }),
     dryRunOnly: !live,
     liveArmed: Boolean(live),
     broadcastCapable: live ? true : BROADCAST_CAPABLE,
@@ -704,7 +713,7 @@ export async function runCycle({
     const inferred = inferRedemptionRailForPlan(plan);
     // R-118 / KEEPERS-B-2: a plan bound to an owner atomic V3 route (ends flat, on-chain minProfit) is judged by the
     // atomic gate (hard broken-peg breaker + scanner hurdle); anything else keeps the full redemption-solvency gate.
-    const atomicRoute = typeof live?.isAtomicRoute === "function" && live.isAtomicRoute(plan.opportunityId) === true;
+    const atomicRoute = atomicRouteOf !== null && atomicRouteOf(plan.opportunityId) === true;
     const gated = atomicRoute
       ? evaluateAtomicDepegRouteGate({
           asset: inferred.asset,
@@ -744,7 +753,7 @@ export async function runCycle({
     alerts++;
     appendEvent(eventsFile, { ts: nowMs, type: "ALERT", cycle, scanner: scan.scanner, plan });
     say(
-      `ALERT ${plan.regime} ${plan.routeKind} [${plan.chainName}] ${plan.opportunityId} dir=${plan.direction} flash=$${plan.optimalFlashUsd} net=$${plan.netProfitUsd} dry-run only`,
+      `ALERT ${plan.regime} ${plan.routeKind} [${plan.chainName}] ${plan.opportunityId} dir=${plan.direction} flash=$${plan.optimalFlashUsd} net=$${plan.netProfitUsd} ${live ? "armed session open (live outcome in liveExecution)" : "dry-run only"}`,
     );
   }
 
@@ -803,7 +812,9 @@ export async function runCycle({
   let flashSizing = null;
   if (flashloanSizing) {
     try {
-      const src = typeof flashloanSizing === "function" ? await flashloanSizing({ plans: scan.plans, nowMs }) : flashloanSizing;
+      // only gate-accepted plans reach the sizing source: a rejected plan never costs a lender RPC read
+      const sizingPlans = scan.plans.filter((p) => typeof p?.opportunityId === "string" && gateAcceptedIds.has(p.opportunityId));
+      const src = typeof flashloanSizing === "function" ? await flashloanSizing({ plans: sizingPlans, nowMs }) : flashloanSizing;
       if (!src || typeof src !== "object") {
         // a configured sizing source that returns nothing vetoes every candidate (never falls back to unsized)
         flashSizing = { schema: DEPEG_SIZING_WIRING_SCHEMA, error: "FLASHLOAN_SIZING_SOURCE_EMPTY", acceptedIds: new Set(), hints: new Map(), evaluations: [] };
@@ -832,9 +843,10 @@ export async function runCycle({
   const nextgenRedemptionParArb = {
     schema: NEXTGEN_REDEMPTION_GATE_SCHEMA,
     runnerWired: true,
-    liveArmed: false,
-    liveBroadcastCapable: BROADCAST_CAPABLE,
-    broadcastsAttempted: 0,
+    // W69 status truth: the effective mode and this cycle's real broadcast count (the gate itself never sends)
+    liveArmed: Boolean(live),
+    liveBroadcastCapable: live ? true : BROADCAST_CAPABLE,
+    broadcastsAttempted: Number.isSafeInteger(liveExecution?.broadcast) ? liveExecution.broadcast : 0,
     verifiedRails: [...VERIFIED_REDEMPTION_RAIL_IDS],
     liveStateAvailable: liveDepegState?.available === true,
     liveStateVerified: liveDepegState?.verified === true,
@@ -950,6 +962,12 @@ export function applyDepegFlashloanSizing({ plans = [], acceptedIds = new Set(),
       evaluations.push({ opportunityId: id, chainId, status: "VETOED", reason: "L2_L1_DATA_FEE_UNACCOUNTED" });
       continue;
     }
+    const lenderLiquidity = input.lenderLiquidity ? { lenderLiquidity: input.lenderLiquidity } : {};
+    if (typeof input.vetoReason === "string") {
+      // the production source could not price this plan's lenders (no liquidity, chain mismatch, unreadable fee, ...)
+      evaluations.push({ opportunityId: id, chainId, status: "VETOED", reason: input.vetoReason.slice(0, 120), ...lenderLiquidity });
+      continue;
+    }
     const requireL1FeeOnL2 = l1FeeModelOf(chainId) !== "IN_GAS";
     let sized;
     let acct;
@@ -970,7 +988,7 @@ export function applyDepegFlashloanSizing({ plans = [], acceptedIds = new Set(),
       continue;
     }
     if (!sized) {
-      evaluations.push({ opportunityId: id, chainId, status: "VETOED", reason: "FLASHLOAN_UNPROFITABLE" });
+      evaluations.push({ opportunityId: id, chainId, status: "VETOED", reason: "FLASHLOAN_UNPROFITABLE", ...lenderLiquidity });
       continue;
     }
     const netAfterAllWei = sized.grossProfitWei - acct.totalTxCostWei;
@@ -1000,6 +1018,8 @@ export function applyDepegFlashloanSizing({ plans = [], acceptedIds = new Set(),
       priorityBidWei: sized.priorityBidWei,
       netProfitAfterBidWei: sized.netProfitAfterBidWei,
       usedEntryVenues: sized.splitRoute?.entry?.usedVenueCount ?? null,
+      evaluatedLenders: sized.evaluatedLenders,
+      ...lenderLiquidity,
     });
   }
   return { schema: DEPEG_SIZING_WIRING_SCHEMA, optimizerSchema: DEPEG_OPTIMIZER_SCHEMA, acceptedIds: accepted, hints, evaluations };
@@ -1028,14 +1048,9 @@ export function applyDepegSizedBorrow(plans, hints, routes) {
   return (Array.isArray(plans) ? plans : []).map((p) => {
     const h = hints?.get?.(p?.opportunityId);
     const route = routes?.get?.(String(p?.opportunityId ?? "").toLowerCase());
-    if (!h || !route || route.path !== "FLASH_STEPS" || route.flash?.amount !== "FROM_PLAN" || !route.flashUsdMicroToRaw) return p;
-    let scale;
-    try {
-      scale = BigInt(route.flashUsdMicroToRaw);
-    } catch {
-      return p;
-    }
-    if (scale <= 0n) return p;
+    if (!h || !route || route.path !== "FLASH_STEPS" || route.flash?.amount !== "FROM_PLAN") return p;
+    const scale = parseFlashUsdMicroToRaw(route.flashUsdMicroToRaw);
+    if (scale === null) return p;
     return { ...p, optimalFlashUsdMicro: h.borrowAmount / scale };
   });
 }
@@ -1079,18 +1094,6 @@ export function gateDepegSignerFeeModels(builtPlans) {
   return { plans, skipped };
 }
 
-/** Canonical V3 flash kind of each depeg optimizer lender (UNIV4 / SKY_FLASH have no executor flash path). */
-const DEPEG_LENDER_FLASH_KIND = Object.freeze({ BALANCER: "BALANCER", MORPHO: "MORPHO", AAVE_V3: "AAVE" });
-const FLASH_KIND_NAME_BY_ID = Object.freeze({ 0: "MORPHO", 1: "BALANCER", 2: "AAVE", 3: "EULER" });
-
-function routeFlashKindName(kind) {
-  if (typeof kind === "number" && Number.isSafeInteger(kind)) return Object.hasOwn(FLASH_KIND_NAME_BY_ID, kind) ? FLASH_KIND_NAME_BY_ID[kind] : null;
-  if (typeof kind !== "string") return null;
-  if (/^\d$/.test(kind)) return Object.hasOwn(FLASH_KIND_NAME_BY_ID, kind) ? FLASH_KIND_NAME_BY_ID[kind] : null;
-  const k = kind.toUpperCase();
-  return Object.values(FLASH_KIND_NAME_BY_ID).includes(k) ? k : null;
-}
-
 /** P2-3: a route whose chain differs from its scan plan's chain never binds. */
 export function reconcileDepegRouteChains(plans, acceptedIds, routes) {
   const out = new Set(acceptedIds ?? []);
@@ -1110,12 +1113,17 @@ export function reconcileDepegRouteChains(plans, acceptedIds, routes) {
 
 /**
  * P1-5: a sized opportunity binds only to a route that executes what was sized: same chain, a FLASH_STEPS route (a
- * BATCH_STEPS route cannot carry the sized flash loan), the same lender (BALANCER / MORPHO / AAVE_V3 -> AAVE), and
- * either a FROM_PLAN amount or a fixed amount equal to the sized borrow. Anything else is vetoed.
+ * BATCH_STEPS route cannot carry the sized flash loan), the sized lender, and either a FROM_PLAN amount or a fixed
+ * amount equal to the sized borrow. W69: when the sized lender differs from the route's flash leg, the leg is RE-BOUND
+ * to the route's declared form for that lender (rebindDepegRouteFlash); SIZING_LENDER_MISMATCH only when the route has
+ * no executable form for it, SIZING_LENDER_NOT_EXECUTABLE for SKY_FLASH / unknown lenders. Returns the cycle's routes
+ * (re-bound entries replaced) for binding.
  */
 export function reconcileDepegSizingWithRoutes(plans, acceptedIds, hints, routes) {
   const out = new Set(acceptedIds ?? []);
   const skipped = [];
+  const bound = new Map(routes ?? []);
+  const rebound = [];
   const veto = (id, reason) => {
     out.delete(id);
     skipped.push({ id: `stable_depeg:${id}`, reason });
@@ -1134,13 +1142,9 @@ export function reconcileDepegSizingWithRoutes(plans, acceptedIds, hints, routes
       veto(id, "SIZING_ROUTE_NOT_FLASH");
       continue;
     }
-    const want = Object.hasOwn(DEPEG_LENDER_FLASH_KIND, h.lenderId) ? DEPEG_LENDER_FLASH_KIND[h.lenderId] : null;
-    if (want === null) {
-      veto(id, `SIZING_LENDER_NOT_EXECUTABLE: ${String(h.lenderId).slice(0, 24)}`);
-      continue;
-    }
-    if (routeFlashKindName(route.flash?.kind) !== want) {
-      veto(id, `SIZING_LENDER_MISMATCH: sized ${h.lenderId}, route ${String(route.flash?.kind).slice(0, 24)}`);
+    const rb = rebindDepegRouteFlash(route, h.lenderId);
+    if (!rb.route) {
+      veto(id, rb.reason);
       continue;
     }
     const amt = route.flash?.amount;
@@ -1156,19 +1160,18 @@ export function reconcileDepegSizingWithRoutes(plans, acceptedIds, hints, routes
         continue;
       }
     } else {
-      let scale = null;
-      try {
-        scale = BigInt(route.flashUsdMicroToRaw);
-      } catch {
-        scale = null;
-      }
-      if (scale === null || scale <= 0n || h.borrowAmount / scale <= 0n) {
+      const scale = parseFlashUsdMicroToRaw(route.flashUsdMicroToRaw);
+      if (scale === null || h.borrowAmount / scale <= 0n) {
         veto(id, "SIZING_FROM_PLAN_UNSCALABLE");
         continue;
       }
     }
+    if (rb.rebound) {
+      bound.set(String(id).toLowerCase(), rb.route);
+      rebound.push({ id: `stable_depeg:${id}`, lenderId: h.lenderId, from: String(route.flash?.kind).slice(0, 24) });
+    }
   }
-  return { acceptedIds: out, skipped };
+  return { acceptedIds: out, skipped, routes: bound, rebound };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1641,17 +1644,19 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
     chains: session.chains,
     session,
     isAtomicRoute: (opportunityId) => atomicRouteIds.has(String(opportunityId ?? "").toLowerCase()),
+    routes,
+    nativeUsdFor,
     async execute({ plans, acceptedIds, flashSizing = null }) {
       // route chain must be the plan's chain; with sizing, the route must execute exactly what was sized
       const chainChecked = reconcileDepegRouteChains(plans, acceptedIds, routes);
       const rec = flashSizing
         ? reconcileDepegSizingWithRoutes(plans, chainChecked.acceptedIds, flashSizing, routes)
-        : { acceptedIds: chainChecked.acceptedIds, skipped: [] };
-      const sizedPlans = flashSizing ? applyDepegSizedBorrow(plans, flashSizing, routes) : plans;
-      const built = buildDepegLivePlans({ plans: sizedPlans, acceptedIds: rec.acceptedIds, routes, executorByChain, nativeUsdMicro: nativeUsdFor, tokenAllowlist });
+        : { acceptedIds: chainChecked.acceptedIds, skipped: [], routes, rebound: [] };
+      const sizedPlans = flashSizing ? applyDepegSizedBorrow(plans, flashSizing, rec.routes) : plans;
+      const built = buildDepegLivePlans({ plans: sizedPlans, acceptedIds: rec.acceptedIds, routes: rec.routes, executorByChain, nativeUsdMicro: nativeUsdFor, tokenAllowlist });
       const priced = gateDepegSignerFeeModels(flashSizing ? applyDepegSizingHints(built.plans, flashSizing) : built.plans);
       const res = await session.executePlans(priced.plans);
-      return { ...res, planSkips: [...chainChecked.skipped, ...rec.skipped, ...built.skipped, ...priced.skipped] };
+      return { ...res, planSkips: [...chainChecked.skipped, ...rec.skipped, ...built.skipped, ...priced.skipped], lenderRebinds: rec.rebound };
     },
     statusFields: () => session.statusFields(),
     close: () => session.close(),
@@ -1726,6 +1731,46 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         ? createCurveStableswapQuoteHook({ nativeAddon: deps.nativeAddon ?? null, addonPath: cfg.rustNapiPath, env: scanEnv })
         : null);
 
+    // W69: the production multi-lender flash sizing source (on-chain lender liquidity at the scan block). Routes come from
+    // the armed session, or (dry run) from STABLE_DEPEG_EXECUTION_ROUTES_JSON when set; a test may inject its own source.
+    let flashloanSizing = deps.flashloanSizing ?? null;
+    // P1-1: a disarmed process with routes classifies each plan's gate as armed would (dry-run route predicate); live
+    // stays null, so nothing can sign.
+    let dryRunRoutes = null;
+    let dryRunIsAtomicRoute = null;
+    if (!live && !args.offlineSample && String(scanEnv.STABLE_DEPEG_EXECUTION_ROUTES_JSON ?? "").trim()) {
+      try {
+        dryRunRoutes = loadDepegRoutes(scanEnv);
+      } catch (e) {
+        say(`flash sizing off (dry run): routes unreadable (${errText(e)})`);
+      }
+      if (dryRunRoutes) {
+        let tokenAllowlist = null;
+        let allowlistOk = true;
+        try {
+          tokenAllowlist = loadDepegTokenAllowlist(scanEnv);
+        } catch (e) {
+          allowlistOk = false;
+          say(`dry run: token allowlist unreadable, every plan stays on the solvency gate (${errText(e)})`);
+        }
+        if (allowlistOk) {
+          const atomicIds = new Set([...dryRunRoutes].filter(([, r]) => isDryRunAtomicDepegRoute(r, { tokenAllowlist })).map(([k]) => k));
+          dryRunIsAtomicRoute = (opportunityId) => atomicIds.has(String(opportunityId ?? "").toLowerCase());
+        }
+      }
+    }
+    if (!flashloanSizing && !args.offlineSample) {
+      const sizingRoutes = live?.routes ?? dryRunRoutes;
+      if (sizingRoutes && sizingRoutes.size > 0) {
+        flashloanSizing = createDepegProductionSizing({
+          routes: sizingRoutes,
+          rpcByChain,
+          nativeUsdFor: live?.nativeUsdFor ?? ((cid) => nativeUsdMicroForChain(scanEnv, "STABLE_DEPEG", cid, nativeUsdMicroFromEnv(scanEnv, "STABLE_DEPEG", null))),
+          minNetProfitUsdMicro: cfg.scanner?.minNetProfitUsdMicro ?? USD_MICRO,
+        });
+      }
+    }
+
     const lastAlerts = new Map();
     let cycle = 0;
     let last = null;
@@ -1767,7 +1812,8 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
           say,
           curveQuoteHook,
           live,
-          flashloanSizing: deps.flashloanSizing ?? null,
+          flashloanSizing,
+          isAtomicRoute: dryRunIsAtomicRoute,
         });
       },
       {

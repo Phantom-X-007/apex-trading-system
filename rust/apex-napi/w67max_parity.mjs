@@ -24,6 +24,7 @@ import {
   makeUniV4MultiTickQuote,
   quoteSplitExit,
   sizeFlashloan,
+  tickToSqrtPriceX96,
 } from "../../univ4_fluid_bot/flashloan_optimal_sizer.mjs";
 
 const U128_MAX = (1n << 128n) - 1n;
@@ -240,6 +241,7 @@ export function jsCycleBatch(input) {
       netProfitWei: w.netProfitWei,
       priorityBidWei: w.priorityBidWei,
       priorityFeePerGasWei: w.priorityFeePerGasWei,
+      optimalityGapRaw: w.optimalityGapRaw,
     };
     rows.push({ index, status: "sized", sized });
     if (best === null || sized.netProfitWei > best.netProfitWei) best = { ...sized, cycleIndex: index };
@@ -594,6 +596,174 @@ export function runReviewRegressions(bridge, fail) {
   check("P2-8", bridge.multihop_cycle_eval_and_size, jsCycleBatch,
     regressionBatch([ids("0xAbC", "0xdef", " 0xabc "), ids("0xabc", "0xdef", "0x123"), ids("", "0xdef", "")]),
     (n) => assert.deepEqual(n.value.cycles.map((c) => c.status), ["refused", "sized", "sized"]));
+  // PR #759 review P1-1a: an off-peg Curve NG cycle whose only profitable sizes sit inside the (2^81, 2^82) octave
+  // gap (both seeds lose). The geometric-seed + golden-section search returned no_profit; the 4,096-lot grid nets
+  // 7833354622793763 wei; branch-and-bound must size it at or above that, inside the gap.
+  const offpegCurve = { kind: "curve", i: 0, j: 1, xp: [2_000_000n * E18, 8_000_000n * E18], amp: 100_000n,
+    fee1e10: 100_000_000n, offpegFeeMultiplier: 100_000_000_000n };
+  const tightV2 = { kind: "v2", reserveIn: 10n ** 36n, reserveOut: 1_009_798_040_374_237_068_391_070_668_660_172_820n, feePpm: 0n };
+  check("#759 P1-1a octave gap", bridge.multihop_cycle_eval_and_size, jsCycleBatch,
+    regressionBatch([{ hops: [offpegCurve, tightV2], maxBorrow: 20_000_000n * E18, weiNumerator: 1n, weiDenominator: 3000n }],
+      { lenders: [{ kind: "BALANCER", capacity: 20_000_000n * E18 }], gasUnits: 350_000n, baseFeePerGasWei: 10n ** 9n, prefilter: false }),
+    (n) => {
+      const s = n.value.cycles[0].sized;
+      assert.equal(n.value.cycles[0].status, "sized");
+      assert.ok(BigInt(s.netProfitWei) >= 7_833_354_622_793_763n, `net ${s.netProfitWei}`);
+      assert.ok(BigInt(s.borrowAmount) > 1n << 81n && BigInt(s.borrowAmount) < 1n << 82n, `borrow ${s.borrowAmount}`);
+    });
+  // P1-4's pool at maxBorrow 10M: the optimum is interior; the 4,096-lot grid nets 11556672307226702384873 wei.
+  check("#759 P1-4 interior", bridge.multihop_cycle_eval_and_size, jsCycleBatch,
+    regressionBatch([{ hops: [offpegCurve,
+      { kind: "v2", reserveIn: 10n ** 36n, reserveOut: 1_012_023_739_409_917_026_480_598_805_101_370_874n, feePpm: 0n }],
+    maxBorrow: 10_000_000n * E18, weiNumerator: 1n, weiDenominator: 1n }],
+    { lenders: [{ kind: "BALANCER", capacity: 10n ** 30n }], gasUnits: 1n, baseFeePerGasWei: 1n }),
+    (n) => assert.ok(BigInt(n.value.best.netProfitWei) >= 11_556_672_307_226_702_384_873n, `net ${n.value.best.netProfitWei}`));
+  return out;
+}
+
+// ------------------------------------------------------------------------------------------------ PR #759 sizer cases
+const E6 = 10n ** 6n;
+const usd = (n) => n * E6; // USDC, 6 decimals: the borrowed and repaid token
+/** UniV4 USDC -> USDT at tick 60 (USDT ~0.6% cheap), the #759 fixture's first leg; `limited` adds 2 ticks + a limit at 52. */
+function sizerV4Hop(limited) {
+  const hop = { kind: "v4", sqrtPriceX96: tickToSqrtPriceX96(60n), liquidity: 89n * 10n ** 12n, feePpm: 100n, zeroForOne: true };
+  if (!limited) return hop;
+  return {
+    ...hop,
+    ticks: [
+      { sqrtPriceX96: tickToSqrtPriceX96(58n), liquidityNet: -10n * 10n ** 12n },
+      { sqrtPriceX96: tickToSqrtPriceX96(55n), liquidityNet: -5n * 10n ** 12n },
+    ],
+    sqrtPriceLimitX96: tickToSqrtPriceX96(52n) + 1n,
+  };
+}
+/** Deep 1:1 USDT -> USDC exit (stands in for the #759 Fluid T1 leg, which has no native venue twin). */
+const sizerExitHop = () => ({ kind: "v2", reserveIn: usd(5_000_000_000n), reserveOut: usd(5_000_000_000n), feePpm: 100n });
+/** The audit's CPMM pair: USDC -> ETH 40M/13k, ETH -> USDC 13k/41M, both 5 bp. */
+const sizerCpmmHops = () => [
+  { kind: "v2", reserveIn: 40_000_000n * E6, reserveOut: 13_000n * E18, feePpm: 500n },
+  { kind: "v2", reserveIn: 13_000n * E18, reserveOut: 41_000_000n * E6, feePpm: 500n },
+];
+const SIZER_CAPS = [usd(1_000_000n), usd(10_000_000n), usd(100_000_000n), usd(1_000_000_000n), usd(2_000_000_000n), usd(2_550_000_000n)];
+
+/**
+ * The PR #759 search (geometric brackets, golden-section to <= 8 lots, quote-failure capping) at capacities
+ * $1M..$2.55B, native vs JS twin, plus the expected outcomes: every cycle sizes, never above its capacity, and the
+ * tick-limited route stays at or below its last quotable size.
+ */
+export function runSizerExactOptimumCases(bridge, fail) {
+  const out = { cases: 0, cycles: 0, mismatches: 0 };
+  const morpho = (capacity) => [{ kind: "MORPHO", provider: "0x01", capacity }];
+  const base = { maxBorrow: 10n ** 30n, weiNumerator: 10n ** 12n / 3000n, weiDenominator: 1n };
+  const cycles = [];
+  for (const cap of SIZER_CAPS) {
+    cycles.push({ ...base, hops: [sizerV4Hop(false), sizerExitHop()], lenders: morpho(cap) });
+    cycles.push({ ...base, hops: [sizerV4Hop(true), sizerExitHop()], lenders: morpho(cap) });
+    cycles.push({ ...base, hops: sizerCpmmHops(), lenders: morpho(cap) });
+  }
+  // a capacity below the optimum, an explicit $1,000 lot at $2B, and Aave 5 bp vs capped 0 bp sources
+  cycles.push({ ...base, hops: [sizerV4Hop(false), sizerExitHop()], lenders: morpho(usd(100_000n)) });
+  cycles.push({ ...base, hops: [sizerV4Hop(false), sizerExitHop()], lotSize: usd(1_000n), lenders: morpho(usd(2_000_000_000n)) });
+  cycles.push({ ...base, hops: [sizerV4Hop(false), sizerExitHop()], lenders: [
+    { kind: "AAVE", provider: "0x03", capacity: usd(2_000_000_000n) },
+    { kind: "BALANCER", provider: "0x02", capacity: usd(120_000n) },
+    { kind: "UNIV4", provider: "0x04", capacity: usd(50_000n) },
+  ] });
+  const input = { cycles, lenders: morpho(usd(1_000_000n)), gasUnits: 400_000n, baseFeePerGasWei: 10n ** 9n, prefilter: false };
+  const r = both(bridge.multihop_cycle_eval_and_size, jsCycleBatch, input);
+  out.cases += 1;
+  out.cycles += cycles.length;
+  if (r.n.ok !== r.j.ok || (r.n.ok && JSON.stringify(r.n.value) !== JSON.stringify(r.j.value))) {
+    out.mismatches += 1;
+    fail("sizer #759 cases", input, r);
+  }
+  assert.ok(r.n.ok, "sizer #759 batch must evaluate");
+  // frontier of the tick-limited route: the largest quotable borrow
+  const v4 = makeJsVenue(sizerV4Hop(true));
+  let lo = 1n;
+  let hi = usd(2_000_000_000n);
+  while (lo + 1n < hi) {
+    const mid = (lo + hi) / 2n;
+    if (v4(mid) === null) hi = mid; else lo = mid;
+  }
+  r.n.value.cycles.forEach((row, k) => {
+    assert.equal(row.status, "sized", `sizer #759 cycle ${k} must size`);
+    const borrow = BigInt(row.sized.borrowAmount);
+    const caps = cycles[k].lenders.map((l) => l.capacity);
+    assert.ok(caps.some((c) => borrow <= c), `sizer #759 cycle ${k} borrow above capacity`);
+    if (k < SIZER_CAPS.length * 3 && k % 3 === 1) {
+      assert.ok(borrow <= lo && borrow >= lo - 1_000n, `sizer #759 limited cycle ${k}: ${borrow} vs frontier ${lo}`);
+    }
+  });
+  return out;
+}
+
+// ------------------------------------------------------------------------------------------------ PR #760 round 4
+/**
+ * A non-concave cycle: an off-peg Curve StableSwap-NG leg (its dynamic fee bends the curve) and a back leg priced
+ * to break even near a random mid-scale size, so profitable pockets sit between the geometric seeds. Lenders mix a
+ * deep zero-fee MORPHO with a small BALANCER (and sometimes AAVE 5 bp, a lot size), so the relative gap order, the
+ * dropped stale gaps, the stall push-back and the re-split after an in-loop refine all run on both sides.
+ */
+function genRelativeOrderCycle(rng) {
+  const depth = 10n ** BigInt(6 + rng.int(3)); // $1M..$100M per side
+  const share = rng.big(15n, 45n);
+  const xp = [(depth * share * E18) / 100n, (depth * (100n - share) * E18) / 100n];
+  const curve = { kind: "curve", i: 0, j: 1, xp, amp: rng.pick([2_000n, 20_000n, 100_000n, rng.big(1_000n, 200_000n)]),
+    fee1e10: rng.pick([1_000_000n, 4_000_000n, 100_000_000n]), offpegFeeMultiplier: rng.pick([20_000_000_000n, 100_000_000_000n]) };
+  const x0 = (depth * E18 * rng.big(1n, 200n)) / 1_000n;
+  const dy = getDy(0, 1, x0, xp, curve.amp, curve.fee1e10, curve.offpegFeeMultiplier);
+  const premium = rng.big(9_990n, 10_030n);
+  const back = rng.int(3) === 0
+    ? genV4(rng, (x0 * premium * E18) / (dy * 10_000n), depth * E18 / 50n)
+    : { kind: "v2", reserveIn: 10n ** 36n, reserveOut: (10n ** 36n * x0 * premium) / (dy * 10_000n), feePpm: rng.pick([0n, 100n]) };
+  const cap = depth * E18 * rng.pick([50n, 2_000n]);
+  const lenders = [
+    { kind: "MORPHO", provider: "morpho-blue", capacity: cap },
+    { kind: "BALANCER", provider: "balancer-v2", capacity: (x0 * rng.big(5n, 30n)) / 10n },
+  ];
+  if (rng.int(3) === 0) lenders.push({ kind: "AAVE", provider: "aave-v3", capacity: cap });
+  const cycle = { hops: [curve, back], maxBorrow: cap, weiNumerator: 1n, weiDenominator: 3_000n, lenders };
+  if (rng.int(5) === 0) cycle.lotSize = E18 * rng.pick([1n, 1_000n]);
+  return cycle;
+}
+
+/** Tiny integer reserves: the rounded quote is a staircase, so in-loop gains make queued gaps stale (dropped unsplit). */
+function genStaircaseCycle(rng) {
+  const r = () => rng.big(200n, 5_000n);
+  const hop = () => ({ kind: "v2", reserveIn: r(), reserveOut: r(), feePpm: rng.pick([0n, 3_000n]) });
+  const cap = rng.big(500n, 4_000n);
+  return { hops: [hop(), hop()], maxBorrow: cap, weiNumerator: 1n, weiDenominator: 1n,
+    lenders: [{ kind: "MORPHO", provider: "morpho-blue", capacity: cap }, { kind: "BALANCER", provider: "balancer-v2", capacity: rng.big(1n, cap) }] };
+}
+
+/** Round 4 (bound^2 / amountAt(l) gap order, w67max_kernels/4): native vs JS twin on non-concave and staircase cycles. */
+export function runSizerRelativeOrderCases(bridge, fail, { cycles: count = 160, seed = 0x7600_0004 } = {}) {
+  const rng = makeRng(seed);
+  const out = { cases: 0, cycles: 0, sized: 0, mismatches: 0 };
+  for (let b = 0; b < 3; b++) {
+    const staircase = b === 2;
+    const cycles = Array.from({ length: count / 2 }, () => (staircase ? genStaircaseCycle(rng) : genRelativeOrderCycle(rng)));
+    const input = staircase
+      ? { cycles, lenders: [{ kind: "BALANCER", capacity: 1n }], gasUnits: 1n, baseFeePerGasWei: 1n, prefilter: false }
+      : { cycles, lenders: [{ kind: "BALANCER", capacity: E18 }], gasUnits: 350_000n,
+        baseFeePerGasWei: rng.pick([10n ** 9n, 5n * 10n ** 9n]), prefilter: false };
+    const r = both(bridge.multihop_cycle_eval_and_size, jsCycleBatch, input);
+    out.cases += 1;
+    out.cycles += cycles.length;
+    if (r.n.ok !== r.j.ok || (r.n.ok && JSON.stringify(r.n.value) !== JSON.stringify(r.j.value))) {
+      out.mismatches += 1;
+      fail("sizer #760 round 4 relative order", input, r);
+    }
+    assert.ok(r.n.ok, "sizer #760 round 4 batch must evaluate");
+    r.n.value.cycles.forEach((row, k) => {
+      if (row.status !== "sized") return;
+      out.sized += 1;
+      const borrow = BigInt(row.sized.borrowAmount);
+      assert.ok(cycles[k].lenders.some((l) => borrow <= l.capacity), `round 4 cycle ${k} borrow above capacity`);
+      assert.ok(BigInt(row.sized.netProfitWei) > 0n, `round 4 cycle ${k} net must be positive`);
+    });
+  }
   return out;
 }
 
@@ -679,6 +849,10 @@ export function runW67MaxParity(bridge, { curveCases = 1_500, splitCases = 300, 
 
   // 4. PR #724 review regressions: every item checked native vs JS twin, plus the expected native outcome.
   report.regressions = runReviewRegressions(bridge, fail);
+  // 4b. PR #759 capacity-independent sizer: capacities $1M..$2.55B, quote failure past the verified ticks.
+  report.sizerExactOptimum = runSizerExactOptimumCases(bridge, fail);
+  // 4c. PR #760 round 4: relative gap order on non-concave cycles with mixed lender sets.
+  report.sizerRelativeOrder = runSizerRelativeOrderCases(bridge, fail);
 
   // 5. latency (hrtime.bigint) on representative inputs
   const lat = {};
@@ -694,7 +868,8 @@ export function runW67MaxParity(bridge, { curveCases = 1_500, splitCases = 300, 
   const jsBatchUs = latency(() => jsCycleBatch(batch), { warmup: 1, samples: 5 });
   report.latency = lat;
   report.jsTwinLatency = { multihop_cycle_eval_and_size_100cycles: jsBatchUs };
-  report.mismatches = report.curve.mismatches + report.split.mismatches + report.cycles.mismatches + report.regressions.mismatches;
+  report.mismatches = report.curve.mismatches + report.split.mismatches + report.cycles.mismatches + report.regressions.mismatches
+    + report.sizerExactOptimum.mismatches + report.sizerRelativeOrder.mismatches;
   return report;
 }
 

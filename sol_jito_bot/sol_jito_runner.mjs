@@ -144,9 +144,13 @@ import {
 import { LiveExecutionRefusal, deriveScannerEnv, readLiveArmFlag } from "./jito_bundle_broadcaster.mjs";
 import {
   DEFAULT_FLASH_MAX_TIP_LAMPORTS,
+  RESIZE_BUDGET_MS_MAX,
+  RESIZE_BUDGET_MS_MIN,
   SOL_ARMED_KEY,
   calibrateFlashArbTipLamports,
   createSolLiveRuntime,
+  parseMaxBorrowLamportsEnv,
+  parseResizeBudgetMsEnv,
   readLiveTriangularFlag,
   readOpportunitySnapshot,
   validateTriangularOpportunity,
@@ -264,6 +268,14 @@ function parseOptionalPositiveIntEnv(env, key, fallback, min = 1) {
   }
   return n;
 }
+
+/**
+ * #766 round 3/4: SOL_JITO_MAX_BORROW_LAMPORTS / SOL_JITO_RESIZE_BUDGET_MS use the executor's strict parsers (one parser for
+ * runner config, live runtime preflight and producer). Malformed ("12.5", "1e10", "-1", "0", "12 SOL") refuses startup.
+ */
+export { RESIZE_BUDGET_MS_MIN, RESIZE_BUDGET_MS_MAX };
+const parseMaxBorrowLamports = parseMaxBorrowLamportsEnv;
+const parseResizeBudgetMs = parseResizeBudgetMsEnv;
 
 export const DEFAULT_MAX_CANDIDATES_PER_CYCLE = 5;
 export const MAX_CANDIDATES_PER_CYCLE_CEILING = 16;
@@ -390,6 +402,13 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
       }),
       // SOLJITO-6: optional absolute per-bundle tip ceiling (unset = share-of-profit tip only, never a flat low cap).
       maxTipLamports: parseOptionalBigIntEnv(env, "SOL_JITO_MAX_TIP_LAMPORTS", null, { min: 1_000n }),
+      // #766 round 3: operator borrow cap (scanner + executor final-borrow ceiling) and the re-size budget. Absent keys
+      // keep the defaults (no operator cap; 400 ms budget).
+      ...(() => {
+        const maxBorrowLamports = parseMaxBorrowLamports(env);
+        const resizeBudgetMs = parseResizeBudgetMs(env);
+        return { ...(maxBorrowLamports !== null ? { maxBorrowLamports } : {}), ...(resizeBudgetMs !== null ? { resizeBudgetMs } : {}) };
+      })(),
     },
     // W68: live Jito tip floor (background read; fixed floors above when off, missing, failed, malformed or stale).
     liveTipFloor: {
@@ -1059,6 +1078,23 @@ export function evaluateSpeedStackShadowBundle({
  * Strictly disarmed (`SOL_JITO_LIVE_ARMED=0`), zero network I/O, zero host paths / URLs / secrets.
  * Writes `shadow_replay_summary.json` matching `apex/paper_book_health_auditor.py` schema conventions.
  */
+/**
+ * W69 status truth: the SOL/USD price behind this cycle's USD figures and lending-liquidation sizing is a STATIC
+ * assumption (DEFAULT_SOL_PRICE_USD_MICROS, $150, or the operator's SOL_JITO_SOL_PRICE_USD_MICROS), never a live read.
+ * The status names it so no USD figure reads as live-priced. Status only: the price used for sizing is unchanged.
+ */
+export function solPriceStatus(solPriceUsdMicros) {
+  const usdMicros = typeof solPriceUsdMicros === "bigint" && solPriceUsdMicros > 0n ? solPriceUsdMicros : null;
+  return {
+    usdMicros: usdMicros === null ? null : usdMicros.toString(),
+    static: true,
+    live: false,
+    source: usdMicros === null ? "unavailable" : usdMicros === DEFAULT_SOL_PRICE_USD_MICROS ? "STATIC_DEFAULT_ASSUMPTION" : "STATIC_OPERATOR_ASSUMPTION",
+    usedFor: ["usd_display", "lending_liquidation_sizing"],
+    note: "static SOL/USD assumption, not a live price",
+  };
+}
+
 export function emitShadowReplayTelemetry({
   targetDir,
   nowMs = Date.now(),
@@ -1130,6 +1166,7 @@ export function emitShadowReplayTelemetry({
     sampleJitoConfig.solPriceUsdMicros,
   );
   const nextgenAcceptedCount = bundleEvals.filter((b) => b.accepted).length;
+  const solPx = solPriceStatus(sampleJitoConfig.solPriceUsdMicros);
 
   const body = {
     schema: SHADOW_TELEMETRY_SCHEMA,
@@ -1150,6 +1187,8 @@ export function emitShadowReplayTelemetry({
     zero_revert_burn_model: true,
     revert_tip_burn_lamports: "0",
     blocked_protocols: ["drift", "drift_v2"],
+    // W69 status truth: aggregate_executable_net_profit_usd below is priced at this static SOL/USD assumption
+    sol_price_usd: { usd_micros: solPx.usdMicros, static: solPx.static, live: solPx.live, source: solPx.source, note: solPx.note },
     shadow_replay_metrics: {
       replay_slot: sampleJitoConfig.currentSlot.toString(),
       lending_scanned: lendingSummary.scannedCount,
@@ -1214,6 +1253,8 @@ export function rankLiveCandidates(candidates = []) {
 }
 
 const CANDIDATE_LOCAL_STAGES = Object.freeze(new Set(["build", "guard", "bundle_order"]));
+/** W68 #766 P1-3: a Jupiter rate limit or transport failure at build is global (every candidate quotes the same API). */
+const GLOBAL_BUILD_REASON_RE = /^(?:JUPITER_RATE_LIMITED|JUPITER_TRANSPORT_ERROR)\b/;
 const CANDIDATE_LOCAL_JOURNAL_RE = /^(?:INTENT_IN_FLIGHT|INTENT_ALREADY_LANDED|INTENT_NOT_RETRYABLE|ALREADY_JOURNALED)\b/;
 
 /**
@@ -1228,6 +1269,7 @@ export function classifyLiveResult(row) {
   if (row.status === "SKIPPED") return "next";
   const reason = String(row.reason ?? "");
   if (row.stage === "send") return row.status === "SENT" ? "sent" : "stop";
+  if (row.stage === "build" && GLOBAL_BUILD_REASON_RE.test(reason)) return "stop";
   if (CANDIDATE_LOCAL_STAGES.has(row.stage)) return "next";
   if (row.stage === "simulate") return reason.startsWith("SIM_RPC_FAILED") ? "stop" : "next";
   if (row.stage === "journal") return CANDIDATE_LOCAL_JOURNAL_RE.test(reason) ? "next" : "stop";
@@ -1548,7 +1590,17 @@ export function createSnapshotKlendFlashFeeReader({
     } catch (err) {
       throw missing(errText(err, 80));
     }
-    return { flashLoanFeeSf, source: "live_pool_snapshot", snapshotSlot: String(doc.slot ?? "") };
+    // W68: the same snapshot's KLend WSOL liquidity bounds the final borrow. Absent = no live bound (and no re-size); present
+    // but malformed ("-1", "NaN", ...) refuses (#766 P1-1c: never fails open by dropping the bound).
+    let availableLiquidityLamports = null;
+    if (kr.availableLiquidityLamports !== undefined && kr.availableLiquidityLamports !== null) {
+      try {
+        availableLiquidityLamports = toStrictBigInt(kr.availableLiquidityLamports, "availableLiquidityLamports", { min: 0n, max: KAMINO_U64_MAX });
+      } catch (err) {
+        throw new LiveExecutionRefusal("KLEND_LIQUIDITY_TELEMETRY_INVALID", errText(err, 80));
+      }
+    }
+    return { flashLoanFeeSf, availableLiquidityLamports, source: "live_pool_snapshot", snapshotSlot: String(doc.slot ?? "") };
   };
 }
 
@@ -1957,6 +2009,8 @@ export async function runScanOnce({
       lstSlippageBufferBp: String(effectiveJitoConfig.lstSlippageBufferBp ?? DEFAULT_LST_SLIPPAGE_BUFFER_BP),
       maxTipLamports: effectiveJitoConfig.maxTipLamports == null ? null : String(effectiveJitoConfig.maxTipLamports),
     },
+    // W69 status truth: every USD figure below (bestNetProfitUsd, ...) is priced at this static SOL/USD assumption
+    solPriceUsd: solPriceStatus(effectiveJitoConfig.solPriceUsdMicros),
     engines: {
       lendingLiquidations: {
         scannedCount: lendingSummary.scannedCount,

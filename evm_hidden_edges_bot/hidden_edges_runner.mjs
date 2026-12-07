@@ -28,23 +28,26 @@ import {
 } from "./rpc_and_safety.mjs";
 import { firepitConfigFromEnv, scanFirepit } from "./firepit_basket_scanner.mjs";
 import {
-  LiveSignerError, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
+  LiveSignerError, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 import { createEvmPushSet, createPollDeadline, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "../keepers_evm/push_trigger.mjs";
+import { evmStatusModeFields } from "../keepers_evm/evm_status_mode.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const HIDDEN_EDGES_SOAK_METRICS = new SoakMetrics();
 import {
-  SCAN_ONLY_REASON, armedChainRefusal, buildEulerEvcPlans, createSimRevertCooldown, buildMorphoPreLiqPlans, hiddenEdgesLiveSpec, loadHiddenEdgesRoutes,
+  SCAN_ONLY_REASON, TWELVE_SECOND_CHAIN_IDS, armedChainRefusal, buildEulerEvcPlans, createSimRevertCooldown, buildMorphoPreLiqPlans, eulerChainRefusal,
+  eulerProfitTokenProblems,
+  hiddenEdgesLiveSpec, isArmedExecutionChain, loadHiddenEdgesRoutes, nativeUsdResolver,
 } from "./hidden_edges_live_plans.mjs";
+import { usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
 import { createMorphoScanState, morphoConfigFromEnv, scanMorpho } from "./morpho_preliq_watcher.mjs";
 import {
   EVC_MIN_SUB_ACCOUNT_ID, EVC_MAX_SUB_ACCOUNT_ID, deriveEvcSubAccount, eulerConfigFromEnv, scanEuler,
 } from "./euler_evc_scanner.mjs";
 import {
   FOUR_PRIVATE_BUILDERS,
-  GWEI as NEXTGEN_GWEI,
   SCHEMA as NEXTGEN_REVM_GATE_SCHEMA,
   evaluateHiddenEdgeBundle,
   planMultiBuilderPrivateFanout,
@@ -662,6 +665,64 @@ export function evaluateHiddenEdgeWithRevmGate(params = {}) {
   };
 }
 
+/**
+ * W69 status truth: the revm multi-builder gate telemetry written into keeper_status.json, built ONLY from values this
+ * cycle observed. Before W69 the cycle fed evaluateHiddenEdgeWithRevmGate a made-up simulation ($3000 ETH, 12 gwei /
+ * 0.05 gwei, head block 22_000_500 + cycle, simReverted false, a $25 net when the plan had none) and wrote the verdict.
+ * The scan plane runs no revm simulation, so no plan is accepted or rejected here: each entry says the simulation is
+ * unavailable and carries the scan's real head block (`summary.block`), the PGA advisory gas price actually applied, and
+ * the plan's own net estimate, each null when the cycle did not observe it. Status only: nothing here reaches a signer
+ * (armed plans go to live.execute before this runs).
+ */
+export function hiddenEdgesRevmGateTelemetry({ scans = [], chainIdOf = () => null, feeWeiForChain = () => null, live = null, liveExecution = null } = {}) {
+  const evaluations = [];
+  for (const scan of scans) {
+    const rawChainId = chainIdOf(scan?.scanner);
+    const chainId = Number.isSafeInteger(rawChainId) && rawChainId > 0 ? rawChainId : null;
+    const rawHead = scan?.summary?.block;
+    const headBlock = (typeof rawHead === "bigint" && rawHead > 0n) || (Number.isSafeInteger(rawHead) && rawHead > 0) ? rawHead : null;
+    const rawGas = chainId === null ? null : feeWeiForChain(chainId);
+    const gasPriceWei = typeof rawGas === "bigint" && rawGas > 0n ? rawGas : null;
+    for (const plan of Array.isArray(scan?.plans) ? scan.plans : []) {
+      const net =
+        typeof plan?.expectedNetUsdMicro === "bigint" ? plan.expectedNetUsdMicro
+          : typeof plan?.netProfitUsdMicro === "bigint" ? plan.netProfitUsdMicro
+            : null;
+      evaluations.push({
+        scanner: scan.scanner,
+        opportunityId: plan?.opportunityId ?? null,
+        chainId,
+        simulation: "unavailable",
+        accepted: null,
+        reasons: ["REVM_SIMULATION_UNAVAILABLE"],
+        headBlock,
+        gasPriceWei,
+        gasPriceSource: gasPriceWei === null ? "unavailable" : "pga_advisory",
+        nativeUsdMicro: null,
+        nativeUsdSource: "unavailable",
+        expectedNetUsdMicro: net,
+      });
+    }
+  }
+  return {
+    schema: NEXTGEN_REVM_GATE_SCHEMA,
+    runnerWired: false,
+    simulation: "unavailable",
+    liveArmed: Boolean(live),
+    liveBroadcastCapable: live ? true : BROADCAST_CAPABLE,
+    broadcastsAttempted: Number.isSafeInteger(liveExecution?.broadcast) ? liveExecution.broadcast : 0,
+    publicMempoolAllowed: false,
+    zeroMempoolLeakage: true,
+    privateBuilders: [...FOUR_PRIVATE_BUILDERS],
+    planCount: evaluations.length,
+    evaluatedCount: 0,
+    acceptedCount: 0,
+    rejectedCount: 0,
+    unavailableCount: evaluations.length,
+    evaluations,
+  };
+}
+
 export {
   FLEET_KERNELS_CONTRACT,
   FOUR_PRIVATE_BUILDERS,
@@ -707,6 +768,8 @@ export async function runCycle(ctx) {
     schema: SCHEMA_VERSION,
     ts: nowMs,
     cycle,
+    // W69 status truth: the shared EVM mode fields (keepers_evm/evm_status_mode.mjs) name the effective mode.
+    ...evmStatusModeFields(live, { disarmedBroadcastCapable: BROADCAST_CAPABLE }),
     armed: Boolean(live),
     dryRun: !live,
     broadcastCapable: live ? true : BROADCAST_CAPABLE,
@@ -774,64 +837,8 @@ export async function runCycle(ctx) {
   }
 
   let alerts = 0;
-  const revmEvaluations = [];
-  const evalNowMs = Math.max(1, Math.floor(nowMs));
   for (const scan of [firepit, morpho, euler]) {
-    const proto = scan.scanner === "morpho" ? "morpho_preliq" : scan.scanner === "euler" ? "euler_evc" : "firepit";
-    const oppKind = scan.scanner === "firepit" ? "firepit_release" : scan.scanner === "morpho" ? "preliquidation" : "liquidation";
     for (const plan of scan.plans) {
-      const planChain = String(plan.chain || "ethereum").toLowerCase();
-      const targetChain = planChain === "base" ? "base" : "ethereum";
-      const targetChainId = targetChain === "base" ? 8453 : 1;
-      const gasUsed = 280_000n;
-      const pgaGasPriceWei = feeWeiForChain(targetChainId);
-      const gasPriceWei = pgaGasPriceWei ?? (targetChain === "base" ? 50_000_000n : 12n * NEXTGEN_GWEI);
-      const gasCostWei = gasUsed * gasPriceWei;
-      const rawUsdMicro =
-        typeof plan.expectedNetUsdMicro === "bigint" && plan.expectedNetUsdMicro > 0n
-          ? plan.expectedNetUsdMicro
-          : typeof plan.netProfitUsdMicro === "bigint" && plan.netProfitUsdMicro > 0n
-            ? plan.netProfitUsdMicro
-            : 25_000_000n;
-      const estNetWei = (rawUsdMicro * 10n ** 18n) / 3_000_000_000n;
-      const netWei = estNetWei > 2_000_000_000_000_000n ? estNetWei : 2_000_000_000_000_000n;
-      const builderTipWei = netWei / 5n;
-      const safetyMarginWei = 500_000_000_000_000n;
-      const gated = evaluateHiddenEdgeWithRevmGate({
-        chain: targetChain,
-        protocol: proto,
-        opportunityKind: oppKind,
-        revm: {
-          simEngine: "local_revm",
-          simReverted: false,
-          simulatedGasUsed: gasUsed,
-          gasSafetyCeiling: 600_000n,
-          gasPriceWei,
-          builderTipWei,
-          flashFeeWei: 0n,
-          grossProfitWei: netWei + gasCostWei + builderTipWei + safetyMarginWei,
-          safetyMarginWei,
-          simStateBlock: 22_000_500 + cycle,
-          headBlock: 22_000_500 + cycle,
-          simTsMs: evalNowMs,
-          nowMs: evalNowMs,
-        },
-        flashblocksElapsedMs: 45,
-        rpcRttMs: 15,
-        env: { HIDDEN_EDGES_LIVE_ARMED: "0" },
-      });
-      revmEvaluations.push({
-        scanner: scan.scanner,
-        opportunityId: plan.opportunityId ?? null,
-        chain: gated.chain,
-        inclusionPath: gated.inclusionPath,
-        accepted: gated.accepted,
-        builderCount: gated.builderCount,
-        selectedBuilders: gated.selectedBuilders,
-        publicMempoolAllowed: gated.publicMempoolAllowed,
-        reasons: gated.reasons,
-      });
-
       const key = alertKey(plan);
       const last = lastAlerts.get(key);
       if (last !== undefined && cycle - last < REALERT_EVERY_CYCLES) continue;
@@ -839,7 +846,7 @@ export async function runCycle(ctx) {
       alerts++;
       appendEvent(eventsFile, { ts: nowMs, type: "ALERT", cycle, scanner: scan.scanner, plan });
       const who = plan.borrower ?? plan.violator ?? plan.tokenJarId;
-      say(`ALERT ${plan.kind} ${scan.scanner} ${String(who).startsWith("0x") ? maskAddress(who) : who} dry-run only, nothing broadcast`);
+      say(`ALERT ${plan.kind} ${scan.scanner} ${String(who).startsWith("0x") ? maskAddress(who) : who} ${live ? "armed session open (live outcome in liveExecution)" : "dry-run only, nothing broadcast"}`);
     }
   }
   const scanners = {};
@@ -847,20 +854,14 @@ export async function runCycle(ctx) {
     scanners[scan.scanner] = { status: scan.status, error: scan.error ?? null, evaluated: scan.results.length, plans: scan.plans.length, summary: scan.summary };
     if (scan.status === "ERROR") appendEvent(eventsFile, { ts: nowMs, type: "SCANNER_ERROR", cycle, scanner: scan.scanner, error: scan.error, detail: scan.summary?.detail });
   }
-  const nextgenRevmMultiBuilder = {
-    schema: NEXTGEN_REVM_GATE_SCHEMA,
-    runnerWired: true,
-    liveArmed: false,
-    liveBroadcastCapable: BROADCAST_CAPABLE,
-    broadcastsAttempted: 0,
-    publicMempoolAllowed: false,
-    zeroMempoolLeakage: true,
-    privateBuilders: [...FOUR_PRIVATE_BUILDERS],
-    evaluatedCount: revmEvaluations.length,
-    acceptedCount: revmEvaluations.filter((e) => e.accepted).length,
-    rejectedCount: revmEvaluations.filter((e) => !e.accepted).length,
-    evaluations: revmEvaluations,
-  };
+  const scanChainIds = { firepit: cfg.firepit?.chainId, morpho: cfg.morpho?.chainId, euler: cfg.euler?.chainId };
+  const nextgenRevmMultiBuilder = hiddenEdgesRevmGateTelemetry({
+    scans: [firepit, morpho, euler],
+    chainIdOf: (name) => scanChainIds[name] ?? null,
+    feeWeiForChain,
+    live,
+    liveExecution,
+  });
   let acceleratorTelemetry = null;
   if (accelerator && typeof accelerator.recordCycleLatency === "function" && cycleMonoStartNs !== null) {
     const cycleMonoEndNs = process.hrtime.bigint();
@@ -1790,9 +1791,38 @@ export function createHiddenEdgesAccelerator({
  */
 export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps = {}, now = () => Date.now() }) {
   const routes = loadHiddenEdgesRoutes(env);
-  const nativeUsdMicro = nativeUsdMicroFromEnv(env, "HIDDEN_EDGES", null);
-  const nativeUsdByChain = new Map([...armedConfig.chains.keys()].map((cid) => [cid, nativeUsdMicroForChain(env, "HIDDEN_EDGES", cid, null)]));
-  const nativeUsdFor = (cid) => (nativeUsdByChain.has(cid) ? nativeUsdByChain.get(cid) : nativeUsdMicro);
+  const armedChainIds = [...armedConfig.chains.keys()];
+  // The Morpho scanner's block-time default (12 s) is Ethereum's: on a faster chain it would shrink the discovery
+  // window, the reorg overlap and the alert horizon (all in blocks) to a fraction of the intended time.
+  const morphoChain = cfg.morpho?.enabled ? cfg.morpho.chainId : null;
+  if (armedChainIds.includes(morphoChain) && isArmedExecutionChain(morphoChain) && !TWELVE_SECOND_CHAIN_IDS.includes(morphoChain) && String(env.MORPHO_BLOCK_TIME_MS ?? "").trim() === "") {
+    throw new LiveSignerError("CONFIG_INVALID", `MORPHO_BLOCK_TIME_MS must be set for Morpho chain ${morphoChain} (the 12000 default is Ethereum's)`);
+  }
+  // W68 review round 5 (P1-1): prices are resolved over every chain this session touches, armed AND scanned, so the
+  // un-suffixed HIDDEN_EDGES_NATIVE_USD can price only a session that is one chain end to end.
+  const scanChainIds = [cfg.morpho, cfg.euler, cfg.firepit].filter((c) => c?.enabled).map((c) => c.chainId);
+  const nativeUsdFor = nativeUsdResolver(env, [...armedChainIds, ...scanChainIds]);
+  // W68 review round 5 (P1-2b): the scan hurdles (MORPHO_ / EULER_MIN_NET_PROFIT_USD) judge scanner estimates; the
+  // signer judges the live probed profit after gas, L1 data fee and bid against minNetProfitWei (default 1 wei). Lift
+  // it on every armed chain to the highest USD floor of the engines that plan on that chain (both engines' floors
+  // where none does), at that chain's own native price. A higher <P>_MIN_NET_PROFIT_WEI_<id> still wins; it is never
+  // lowered. A floor that is not positive, or an execution chain with no native price to convert it, refuses the armed
+  // start (a scan-only chain sends nothing and needs no floor).
+  const floorOf = (c) => c?.optimizer?.minNetProfitUsdMicro;
+  const engineFloors = [cfg.morpho, cfg.euler].filter((c) => c?.enabled).map((c) => [c.chainId, floorOf(c)]);
+  const allFloors = [floorOf(cfg.morpho), floorOf(cfg.euler)];
+  for (const c of armedConfig.chains.values()) {
+    if (armedChainRefusal(c.chainId) !== null) continue; // scan-only: nothing on it ever reaches the signer
+    const own = engineFloors.filter(([cid]) => cid === c.chainId).map(([, f]) => f);
+    const floors = own.length ? own : allFloors;
+    if (floors.some((f) => typeof f !== "bigint" || f <= 0n)) throw new LiveSignerError("CONFIG_INVALID", "MORPHO_MIN_NET_PROFIT_USD and EULER_MIN_NET_PROFIT_USD must be greater than 0");
+    const usdFloor = floors.reduce((a, b) => (a > b ? a : b));
+    const floorWei = usdMicroToWei(usdFloor, nativeUsdFor(c.chainId));
+    if (typeof floorWei !== "bigint" || floorWei <= 0n) {
+      throw new LiveSignerError("CONFIG_INVALID", `chain ${c.chainId}: the USD profit floor cannot be converted to wei; set HIDDEN_EDGES_NATIVE_USD_${c.chainId} (HIDDEN_EDGES_NATIVE_USD only prices a session whose armed and scanned chains are one chain)`);
+    }
+    if (typeof c.minNetProfitWei !== "bigint" || floorWei > c.minNetProfitWei) c.minNetProfitWei = floorWei;
+  }
   const bridge = {
     check: () => {
       const b = breaker.status();
@@ -1822,9 +1852,32 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
       },
     },
   });
+  // W68 round 3 (P1-1): every Euler route's profitToken must be a contract that answers balanceOf on the armed Euler
+  // chain, or the realised-reward probe could never be read; refuse the armed start rather than sign blind.
+  const eulerChain = cfg.euler?.enabled ? cfg.euler.chainId : null;
+  if (eulerChain !== null && armedConfig.chains.has(eulerChain) && eulerChainRefusal(eulerChain) === null && routes.euler.size) {
+    let problems;
+    try {
+      problems = await eulerProfitTokenProblems({
+        routes: routes.euler, chainId: eulerChain, ethCall: session.ethCall, signerAddress: session.signerAddress,
+        liquidatorSubAccountId: cfg.euler.liquidatorSubAccountId,
+      });
+    } catch (err) {
+      if (err?.transport === true || err?.provider === true) {
+        // every read endpoint failed to answer (after failover): not a route problem, the start is retried later
+        session.close();
+        throw new LiveSignerError("RPC_UNAVAILABLE", `Euler route profitToken check could not be read (nothing was signed): ${String(err?.message ?? "").slice(0, 160)}`);
+      }
+      problems = [`PROFIT_TOKEN_UNREADABLE: ${String(err?.message ?? "").slice(0, 160)}`];
+    }
+    if (problems.length) {
+      session.close();
+      throw new LiveSignerError("CONFIG_INVALID", `Euler route profitToken check failed (nothing was signed): ${problems.slice(0, 4).join("; ")}`);
+    }
+  }
   const executorByChain = new Map([...armedConfig.chains.values()].filter((c) => c.executorV3).map((c) => [c.chainId, c.executorV3]));
-  // Armed chains this bot only scans: the shared signer does not charge a rollup's L1 data fee yet (see
-  // ARMED_EXECUTION_CHAIN_IDS). The scan plane, alerts and dry-run output on them are unchanged.
+  // Armed chains this bot only scans: the shared signer has no L1 fee model for them (isArmedExecutionChain). The
+  // scan plane, alerts and dry-run output on them are unchanged.
   const scanOnlyChains = [...armedConfig.chains.keys()].filter((cid) => armedChainRefusal(cid) !== null).map((chainId) => ({ chainId, reason: SCAN_ONLY_REASON }));
   for (const c of scanOnlyChains) {
     try {
@@ -1856,14 +1909,16 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
           eulerPlans: euler?.plans ?? [], routes: routes.euler, evc: cfg.euler.evc, chainId: cfg.euler.chainId, signerAddress: session.signerAddress,
           liquidatorSubAccountId: cfg.euler.liquidatorSubAccountId, ethCall: session.ethCall, nowMs, nativeUsdMicro: nativeUsdFor,
           maxPlans: armedConfig.maxPlansPerCycle ?? 4, cooldown: (id) => eulerCooldown.reasonFor(id, cycle),
+          // W68 round 7: checkLiquidation is pinned to the block the Euler scan read (its head), never "latest"
+          scanBlock: euler?.summary?.block ?? null,
         })
         : { plans: [], skipped: [] };
       // Last gate before the signer, on the built plan itself: whatever produced it, a plan whose chain id is not a
-      // plain integer on the allowlist never leaves this function.
+      // plain integer the signer has an L1 fee model for never leaves this function.
       const forward = [];
       const refused = [];
       for (const plan of [...m.plans, ...e.plans]) {
-        const reason = armedChainRefusal(plan.chainId);
+        const reason = plan.source === "euler_evc" ? eulerChainRefusal(plan.chainId) : armedChainRefusal(plan.chainId);
         if (reason) refused.push({ id: plan.id, reason });
         else forward.push(plan);
       }

@@ -129,14 +129,14 @@ describe("univ4 / fluid live plans", () => {
 describe("runScanOnce / main armed end to end", () => {
   it("executable UniV4 candidate -> profit probe -> signed private bundle via the V3 executor; status carries gas telemetry", async () => {
     const dir = tempDir();
-    const mock = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor({ actual: 60_000_000n }) });
+    const mock = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor({ actual: 60_000_000n }), now: () => NOW }); // W68 round 8: the head is stamped on main()'s fixed clock
     try {
       const keyFile = writeKeyFile(dir);
       const env = { ...armedEnv("UNIV4_FLUID", { keyFile, executor: EXECUTOR }), UNIV4_FLUID_NATIVE_USD: "3000", UNIV4_FLUID_STATE_DIR: dir };
       const res = await withExitCode(() => main(["--once"], env, { inputs: feedWithRoutes(), now: () => NOW, live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [path.join(dir, "GLOBAL_HALT")] } }));
       assert.equal(res.exitCode, 0, res.error);
       const status = JSON.parse(fs.readFileSync(path.join(dir, "keeper_status.json"), "utf8"));
-      assert.equal(status.mode, "LIVE_ARMED_V3_EXECUTOR");
+      assert.equal(status.mode, "LIVE_ARMED_EOA_SIGNER"); // W69: the shared EVM mode values (keepers_evm/evm_status_mode.mjs)
       assert.equal(status.liveArmed, true);
       assert.equal(status.gas_balance_base_units, "3000000000000000000");
       assert.equal(typeof status.gasObservedAtMs, "number");

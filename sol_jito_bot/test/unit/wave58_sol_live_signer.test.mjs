@@ -265,6 +265,8 @@ test("atomic KLend flash arb: exact v0 header, canonical key order, ALT compress
     expectedTip: { account: TIP, lamports: 25_000n },
   });
   const wire = Buffer.from(signed.base64, "base64");
+  // Full wire, including the signature, as captured at bb6db26d.
+  assert.equal(crypto.createHash("sha256").update(wire).digest("hex"), "de37d3dc7ecc12ce3a0bb432bbac2d0ac2687568eb4b1851d439ff185814d4d2");
   assert.equal(wire[0], 1, "compact_u16(1) signature count");
   assert.equal(wire.length, signed.serializedBytes);
   assert.ok(wire.length <= 1232);
@@ -308,6 +310,45 @@ test("atomic KLend flash arb: exact v0 header, canonical key order, ALT compress
   assert.equal(again.txSignature, signed.txSignature);
   assert.equal(signed.analysis.flashProvider, "klend");
   assert.equal(signed.analysis.tipIndex, 5);
+});
+
+test("signed wire base58 is enumerable and encodes only once, on first access", (t) => {
+  // The base58 codec uses Math.floor for sizing and digit conversion. Start counting
+  // after signature verification to isolate wire and signature encoding from compilation.
+  const floor = Math.floor;
+  let floorCalls = 0;
+  Math.floor = (value) => {
+    floorCalls += 1;
+    return floor(value);
+  };
+  t.after(() => { Math.floor = floor; });
+  const signer = {
+    publicKey: PAYER,
+    sign: (message) => SIGNER.sign(message),
+    verify(message, signature) {
+      const ok = SIGNER.verify(message, signature);
+      floorCalls = 0;
+      return ok;
+    },
+  };
+  const signed = S.buildSignedV0Transaction({ signer, instructions: flashArbInstructions(), recentBlockhash: BLOCKHASH });
+  const eagerCalls = floorCalls;
+  const wire = Buffer.from(signed.base64, "base64");
+  floorCalls = 0;
+  assert.equal(signed.txSignature, S.base58Encode(wire.subarray(1, 65)));
+  assert.equal(eagerCalls, floorCalls, "only the signature is encoded eagerly");
+
+  const expected = S.base58Encode(wire);
+  floorCalls = 0;
+  assert.equal(Object.isFrozen(signed), true);
+  assert.ok(Object.keys(signed).includes("base58"));
+  assert.equal(floorCalls, 0);
+  const { base58 } = { ...signed };
+  assert.equal(base58, expected);
+  assert.ok(floorCalls > 0);
+  floorCalls = 0;
+  assert.equal(signed.base58, expected);
+  assert.equal(floorCalls, 0);
 });
 
 test("cross-check: the same KLend envelope passes the independent Lane A unsigned verifier's pre-sim invariants", () => {

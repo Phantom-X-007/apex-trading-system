@@ -403,6 +403,7 @@ function jupiterRouting({ viaMint = null, legMints = true } = {}) {
         outAmount: String(out),
         swapMode: "ExactIn",
         platformFee: null,
+        contextSlot: 310_000_100, // Jupiter's priced-at slot (W68 #766: required on 2-hop legs)
         otherAmountThreshold: String((out * (10_000n - BigInt(q.slippageBps))) / 10_000n),
         slippageBps: Number(q.slippageBps),
         routePlan: viaMint ? [leg(POOL1, q.inputMint, viaMint), leg(POOL2, viaMint, q.outputMint)] : [leg(POOL1, q.inputMint, q.outputMint)],

@@ -912,7 +912,13 @@ test("P1-3: SOL_JITO_PRODUCER_DYNAMIC_TIP=1 -> thin arb accepted, executor re-bi
   fatDoc.lsts[0].pools[0].buy = clmmView((SOL * SOL) / 1_100_000_000n, 400_000_000_000_000n);
   const produced = P.produceFromSnapshot({ doc: fatDoc, headSlot: HEAD, config, jitoConfig: JITO });
   assert.equal(produced.producedCount, 1);
-  const runnerJito = { ...loadRunnerConfig(ENV0).jitoConfig, currentSlot: HEAD };
+  // W68 #766: with execution-time re-sizing on (the default) a producer candidate above the 50 SOL cap is refused at scan;
+  // this tip-cap check runs the fat (> 50 SOL) arb with re-sizing off, where only the operator's cap would bound it.
+  assert.ok(produced.lstOpportunities[0].borrowSolLamports > 50n * SOL, "the fat arb borrows above the re-size cap");
+  const capped = scanLstClmmOpportunities(produced.lstOpportunities, { ...loadRunnerConfig(ENV0).jitoConfig, currentSlot: HEAD });
+  assert.equal(capped.best, null);
+  assert.equal(capped.results[0].reason, "BORROW_EXCEEDS_CAP");
+  const runnerJito = { ...loadRunnerConfig(ENV0).jitoConfig, currentSlot: HEAD, resizeBorrow: false };
   const legacy = scanLstClmmOpportunities(produced.lstOpportunities, runnerJito).best;
   const dyn = scanLstClmmOpportunities(produced.lstOpportunities, dynamicTipScanConfig(runnerJito)).best;
   assert.ok(legacy.jito.optimalTipLamports > DEFAULT_FLASH_MAX_TIP_LAMPORTS, `legacy over-tips: ${legacy.jito.optimalTipLamports}`);

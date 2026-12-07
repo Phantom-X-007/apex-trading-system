@@ -231,20 +231,23 @@ test("armed boundary: plans priced at block 70 while the signer's head is 101 ->
   });
 });
 
-test("RESIDUAL (stated, not hidden; main() now refuses this configuration: ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS): one URL, no Date header, PC clock as slow as the endpoint lags, signer on the SAME lagging URL -> admitted and forwarded when openKeeperLive is driven directly; its bundle targets block 71 (one-block window since #752)", async () => {
+test("former RESIDUAL, closed by W68 scan price trust (main() also refuses this configuration: ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS): one URL, no Date header, PC clock as slow as the endpoint lags, signer on the SAME lagging URL, openKeeperLive driven directly -> one signer provider cannot prove the scan block canonical: SCAN_BLOCK_UNCONFIRMED, 0 bundles", async () => {
   const fetchImpl = async (_url, _init, body) => nodeReply(body, LAGGING_NODE);
   await withArmedKeeper({ ethUrls: [PRIMARY], fetchImpl, pcNowMs: T_OLD_S * 1_000 }, async ({ cycle, bundles }) => {
     const c = await cycle();
     assert.deepEqual([c.ethUsdOracle.ethereum.ok, c.ethUsdOracle.ethereum.blockNumber], [true, "70"]);
-    assert.equal(c.liveExecution.headDriftRefusal, undefined, "the signer agrees with the scan: no evidence anywhere in this process");
-    assert.deepEqual(bundles.map((b) => BigInt(b)), [71n], "#752: the default private-relay bundle window is one block");
+    assert.deepEqual(c.liveExecution.headDriftRefusal, { reason: "SCAN_BLOCK_UNCONFIRMED", chainId: 1, pricedAtBlock: "70", signerHead: "70" }, "the signer agrees with the scan, but from ONE provider only");
+    assert.deepEqual(bundles, []);
   });
 });
 
 test("signerHeadGate: 3 blocks back forwards, 4 refuses; unreadable refuses the cycle; unbound / failed scan refuse; no plan kind is exempt", async () => {
-  const plan = (chainId = 1, pricedAtBlock = 100n, extra = {}) => ({ id: `p${chainId}:${pricedAtBlock}`, chainId, pricedAtBlock, ...extra });
+  // W68 scan price trust: every plan also carries its block's hash, confirmed here by two distinct signer providers
+  const H = (n) => `0x${BigInt(n).toString(16).padStart(64, "0")}`;
+  const plan = (chainId = 1, pricedAtBlock = 100n, extra = {}) => ({ id: `p${chainId}:${pricedAtBlock}`, chainId, pricedAtBlock, pricedAtBlockHash: H(pricedAtBlock), ...extra });
   const heads = new Map([[1, 100n], [8453, { failed: "HTTP 503" }]]);
-  const gate = (plans, readHead, scanHeads = heads) => signerHeadGate({ plans, scanHeads, readHead });
+  const readBlockHashes = async (_cid, nums) => new Map(nums.map((n) => [n, ["a", "b"].map((provider) => ({ provider, number: n, hash: H(n) }))]));
+  const gate = (plans, readHead, scanHeads = heads) => signerHeadGate({ plans, scanHeads, readHead, readBlockHashes });
   const reasons = (g) => g.refused.map((r) => r.reason);
   assert.equal(SCAN_SIGNER_MAX_HEAD_DRIFT_BLOCKS, 3n);
   assert.equal((await gate([plan()], async () => 103n)).forward.length, 1, "3 blocks back forwards");

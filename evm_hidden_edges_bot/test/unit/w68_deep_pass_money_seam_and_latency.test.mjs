@@ -15,7 +15,7 @@ import { describe, it } from "node:test";
 
 import * as SG from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { GWEI, SEQUENCER_URL, armedEnv, createMockEvm, tempDir, word as w64, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { GWEI, SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, tempDir, word as w64, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import * as LP from "../../hidden_edges_live_plans.mjs";
 import * as R from "../../hidden_edges_runner.mjs";
 import * as S from "../../rpc_and_safety.mjs";
@@ -24,6 +24,8 @@ import * as W from "../../morpho_preliq_watcher.mjs";
 const WAD = 10n ** 18n;
 const E6 = 10n ** 6n;
 const NOW = 1_795_737_600_000;
+// W68 round 8 (R7-2b): the mock chain stamps its head from this file's fixed clock, not the wall clock
+const createMockEvm = (o = {}) => createMockEvmAt({ now: () => NOW, ...o });
 const HEAD = 21_000_000n;
 const addr = (i) => `0x${BigInt(i).toString(16).padStart(40, "0")}`;
 const topicOf = (a) => `0x${"0".repeat(24)}${a.slice(2)}`;
@@ -159,10 +161,11 @@ const VAULT = addr(0xee);
 const COLL = addr(0xa1);
 const ETH_USD = 3_000_000_000n;
 const ROLLUPS = [8453, 130, 777_777]; // Base, Unichain, and a chain id nothing knows
+const NO_FEE_MODEL = [81457, 59144, 777_777]; // Blast, Linea, an unknown id: the shared signer has no L1 fee model for them
 const unwindTo = (token) => [{ kind: "uniV3ExactInputSingle", router: addr(0x20), tokenIn: addr(0x30), tokenOut: token, fee: 500, recipient: "$EXECUTOR" }];
 const morphoRoute = (chainId, over = {}) => ({ chainId, loanToken: USDC, profitTokenDecimals: 6, profitTokenPriceUsd: "1", minProfit: "1000", unwind: unwindTo(USDC), ...over });
 const eulerRoute = (chainId, over = {}) => ({
-  chainId, minYieldBps: 9_950, collaterals: [COLL],
+  chainId, minYieldBps: 9_950, collaterals: [COLL], profitToken: "0x0000000000000000000000000000000000000010", profitTokenDecimals: 6, profitTokenPriceUsd: "1",
   items: [{ kind: "verifyDebtMax", verifier: addr(0x5f), vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR", amountMax: "0" }], ...over,
 });
 const readyMorpho = (over = {}) => ({
@@ -194,6 +197,9 @@ const firstOf = (...handlers) => (call) => {
 };
 const sentCount = (mock) => mock.state.relayLog.length + mock.state.sequencerLog.length;
 
+/** The Euler routes' profit token (USDC) is a contract: balanceOf answers one word (W68 round 3: checked at session open). */
+const profitTokenBalance = ({ to, data }) => (to === USDC && String(data).startsWith(SG.functionSelector("balanceOf(address)")) ? { result: `0x${w64(0n)}` } : null);
+
 /** Open an armed session on one chain against the in-memory EVM, relay and sequencer, and hand it to `run`. */
 async function withArmed({ chainId = 1, morpho = null, euler = null, env: extra = {}, onCall = () => null, wrapFetch = (f) => f, baseFeeWei = null }, run) {
   const dir = tempDir();
@@ -202,7 +208,7 @@ async function withArmed({ chainId = 1, morpho = null, euler = null, env: extra 
     chainId, executor: EXECUTOR, baseFeeWei: baseFeeWei ?? (chainId === 1 ? 5n * GWEI : 10_000_000n),
     onCall: (c) => {
       calls.push(c.to);
-      return onCall(c);
+      return onCall(c) ?? profitTokenBalance(c);
     },
   });
   try {
@@ -210,7 +216,8 @@ async function withArmed({ chainId = 1, morpho = null, euler = null, env: extra 
     const seq = chainId === 1 ? {} : { [`HIDDEN_EDGES_SUBMIT_MODE_${chainId}`]: "sequencer", [`HIDDEN_EDGES_SEQUENCER_URLS_${chainId}`]: SEQUENCER_URL };
     const env = {
       ...armedEnv("HIDDEN_EDGES", { keyFile, chainId, executor: EXECUTOR, extra: seq }),
-      HIDDEN_EDGES_NATIVE_USD: "3000", MORPHO_CHAIN_ID: String(chainId), EULER_CHAIN_ID: String(chainId), EULER_ENABLED: euler ? "1" : "0",
+      HIDDEN_EDGES_NATIVE_USD: "3000", [`HIDDEN_EDGES_NATIVE_USD_${chainId}`]: "3000", MORPHO_CHAIN_ID: String(chainId), EULER_CHAIN_ID: String(chainId), EULER_ENABLED: euler ? "1" : "0",
+      ...(LP.TWELVE_SECOND_CHAIN_IDS.includes(chainId) ? {} : { MORPHO_BLOCK_TIME_MS: "2000" }),
       ...(morpho ? { HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [SAMPLE_MARKET]: morpho }) } : {}),
       ...(euler ? { HIDDEN_EDGES_EULER_ROUTES_JSON: JSON.stringify({ [VAULT]: euler }), EULER_EVC: EVC, EULER_LIQUIDATOR_OWNER: mock.signer.address } : {}),
       ...extra,
@@ -356,29 +363,31 @@ describe("W68 review P1-1: a route cannot bypass the decimals and price checks",
 });
 
 // =================================================================================================================
-describe("W68 review P1-2 / P1-4 / P1-5: armed, a plan is forwarded only where no data fee is billed outside gas", () => {
-  it("the allowlist is exact and frozen; only a safe integer on it passes; the bot-level fee mechanism is gone", () => {
-    assert.deepEqual([...LP.ARMED_EXECUTION_CHAIN_IDS], [1, 999, 43114, 11155111]);
-    assert.throws(() => LP.ARMED_EXECUTION_CHAIN_IDS.push(8453), TypeError);
-    for (const cid of LP.ARMED_EXECUTION_CHAIN_IDS) assert.equal(LP.armedChainRefusal(cid), null, String(cid));
-    // Arbitrum, Base, OP Mainnet, Unichain, World Chain, Blast, Linea, Scroll, zkSync, an unknown chain
-    for (const cid of [42161, 8453, 10, 130, 480, 81457, 59144, 534352, 324, 777_777]) assert.match(LP.armedChainRefusal(cid), /^L2_L1_DATA_FEE_UNACCOUNTED: chain \d+ is scan-only/, String(cid));
+describe("W68 review P1-2 / P1-4 / P1-5: armed, a plan is forwarded only where the shared signer has an L1 fee model", () => {
+  it("the armable set is the signer's own l1FeeModelOf; only a safe integer passes; the bot-level fee mechanism is gone", () => {
+    // Ethereum, HyperEVM, Avalanche, Sepolia, Arbitrum, OP, Base, Unichain, World Chain, Base Sepolia, OP Sepolia
+    for (const cid of [1, 999, 43114, 11155111, 42161, 10, 8453, 130, 480, 84532, 11155420]) {
+      assert.notEqual(SG.l1FeeModelOf(cid), null, String(cid));
+      assert.equal(LP.armedChainRefusal(cid), null, String(cid));
+    }
+    // Blast, Linea, Scroll, zkSync, Holesky, Hoodi, an unknown chain: no signer fee model, refused before the signer
+    for (const cid of [81457, 59144, 534352, 324, 17000, 560048, 777_777]) assert.match(LP.armedChainRefusal(cid), /^L2_L1_DATA_FEE_UNACCOUNTED: chain \d+ is scan-only/, String(cid));
     for (const cid of ["1", "8453", 1n, [1], 1.5, NaN, Infinity, true, null, undefined, 0, -1, new Number(1), { valueOf: () => 1 }]) {
       assert.match(LP.armedChainRefusal(cid), /^L2_L1_DATA_FEE_UNACCOUNTED: the chain id is not a validated integer/, String(cid));
     }
-    for (const gone of ["applyL1DataFee", "loadL1DataFeeSources", "OP_STACK_GAS_PRICE_ORACLE", "OP_STACK_CHAIN_IDS", "KNOWN_L1_CHAIN_IDS", "L1_DATA_FEE_MARGIN_BPS"]) assert.equal(gone in LP, false, gone);
+    for (const gone of ["applyL1DataFee", "loadL1DataFeeSources", "OP_STACK_GAS_PRICE_ORACLE", "OP_STACK_CHAIN_IDS", "KNOWN_L1_CHAIN_IDS", "L1_DATA_FEE_MARGIN_BPS", "ARMED_EXECUTION_CHAIN_IDS"]) assert.equal(gone in LP, false, gone);
   });
 
   it("no route or plan field can assert that a chain has no data fee: both builders refuse before any read", async () => {
     const claims = { profitTokenIsNative: true, l1DataFee: "included", l1DataFeeWei: 1, noL1DataFee: true, isL1: true };
-    for (const cid of ROLLUPS) {
+    for (const cid of NO_FEE_MODEL) {
       const m = bindMorpho(morphoRoute(cid, claims), { plan: { ...claims, chainId: 1 }, chainId: cid });
       assert.deepEqual(codes(m.skipped), ["L2_L1_DATA_FEE_UNACCOUNTED"], String(cid));
       assert.equal(m.plans.length, 0);
       let reads = 0;
       const signer = SG.createSigner(`0x${"5a".repeat(32)}`);
       const e = await LP.buildEulerEvcPlans({
-        eulerPlans: [readyEuler(LP.evcSubAccount(signer.address, 255), { ...claims, chainId: 1 })], routes: new Map([[VAULT, eulerRoute(cid, claims)]]), evc: EVC, chainId: cid,
+        scanBlock: 20_000_000n, eulerPlans: [readyEuler(LP.evcSubAccount(signer.address, 255), { ...claims, chainId: 1 })], routes: new Map([[VAULT, eulerRoute(cid, claims)]]), evc: EVC, chainId: cid,
         signerAddress: signer.address, liquidatorSubAccountId: 255, nowMs: NOW, nativeUsdMicro: ETH_USD,
         ethCall: async () => {
           reads += 1;
@@ -391,7 +400,7 @@ describe("W68 review P1-2 / P1-4 / P1-5: armed, a plan is forwarded only where n
     }
   });
 
-  for (const cid of ROLLUPS) {
+  for (const cid of NO_FEE_MODEL) {
     it(`armed on chain ${cid}: no plan reaches the signer whatever the route or the env says, and the reason is reported`, async () => {
       // reviewer case (Unichain): $50 profit, $300 L1 fee, HIDDEN_EDGES_L1_DATA_FEE_WEI_130=included -> broadcast
       const name = `HIDDEN_EDGES_L1_DATA_FEE_WEI_${cid}`;
@@ -399,7 +408,7 @@ describe("W68 review P1-2 / P1-4 / P1-5: armed, a plan is forwarded only where n
         for (const claims of [{}, { profitTokenIsNative: true, l1DataFee: "included" }]) {
           await withArmed({ chainId: cid, morpho: morphoRoute(cid, claims), euler: eulerRoute(cid, claims), env: extra, onCall: firstOf(checkLiquidationOk, v3Probe(50_000_000n)) }, async ({ live, cfg, breaker, mock, calls, liquidator }) => {
             assert.deepEqual(live.scanOnlyChains, [{ chainId: cid, reason: "L2_L1_DATA_FEE_UNACCOUNTED" }]);
-            const res = await live.execute({ morpho: { plans: [readyMorpho()] }, euler: { plans: [readyEuler(liquidator)] }, nowMs: NOW });
+            const res = await live.execute({ morpho: { plans: [readyMorpho()] }, euler: { summary: { block: 20_000_000n }, plans: [readyEuler(liquidator)] }, nowMs: NOW });
             assert.equal(res.broadcast, 0);
             assert.equal(res.planned, 0, "nothing was handed to the signer");
             assert.deepEqual(res.results, []);
@@ -451,7 +460,7 @@ describe("W68 review P1-2 / P1-4 / P1-5: armed, a plan is forwarded only where n
       assert.equal(String(signed.tx.to).toLowerCase(), EXECUTOR);
     });
     await withArmed({ euler: eulerRoute(1), onCall: checkLiquidationOk }, async ({ live, mock, calls, liquidator }) => {
-      const res = await live.execute({ morpho: { plans: [] }, euler: { plans: [readyEuler(liquidator)] }, nowMs: NOW });
+      const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [readyEuler(liquidator)] }, nowMs: NOW });
       assert.equal(res.broadcast, 1, JSON.stringify(res.results));
       assert.deepEqual(res.planSkips, []);
       assert.ok(calls.includes(VAULT), "checkLiquidation was read");
@@ -462,7 +471,7 @@ describe("W68 review P1-2 / P1-4 / P1-5: armed, a plan is forwarded only where n
   });
 
   for (const cid of [999, 43114]) {
-    it(`chain ${cid} is on the allowlist: a healthy Morpho plan is signed there too`, async () => {
+    it(`chain ${cid} has a signer fee model: a healthy Morpho plan is signed there too`, async () => {
       await withArmed({ chainId: cid, morpho: morphoRoute(cid), onCall: v3Probe(80_000_000n) }, async ({ live, mock }) => {
         assert.deepEqual(live.scanOnlyChains, []);
         const res = await live.execute({ morpho: { plans: [readyMorpho()] }, euler: { plans: [] }, nowMs: NOW });
@@ -500,7 +509,7 @@ describe("W68 review P1-4 / P2-1: Euler plans are read best first, in bounded wa
     return st;
   };
   const build = (rpc, over = {}) => LP.buildEulerEvcPlans({
-    eulerPlans: crowd(), routes: new Map([[VAULT, eulerRoute(1)]]), evc: EVC, chainId: 1, signerAddress: signer.address, liquidatorSubAccountId: 255,
+    scanBlock: 20_000_000n, eulerPlans: crowd(), routes: new Map([[VAULT, eulerRoute(1)]]), evc: EVC, chainId: 1, signerAddress: signer.address, liquidatorSubAccountId: 255,
     ethCall: rpc.ethCall, nowMs: NOW, nativeUsdMicro: ETH_USD, ...over,
   });
 
@@ -552,7 +561,7 @@ describe("W68 review P1-4 / P2-1: Euler plans are read best first, in bounded wa
     };
     await withArmed({ euler: eulerRoute(1), onCall: checkLiquidationOk, wrapFetch }, async ({ live, mock, liquidator: sub }) => {
       const plans = crowd().map((p) => ({ ...p, liquidatorSubAccount: sub }));
-      const res = await live.execute({ morpho: { plans: [] }, euler: { plans }, nowMs: NOW });
+      const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans }, nowMs: NOW });
       assert.ok(st.max <= LP.EULER_READS_IN_FLIGHT, `${st.max} reads in flight`);
       assert.equal(res.results[0].id, "euler_evc:whale");
       assert.equal(res.results[0].outcome, "BROADCAST", JSON.stringify(res.results[0]));
@@ -562,13 +571,13 @@ describe("W68 review P1-4 / P2-1: Euler plans are read best first, in bounded wa
     });
   });
 
-  it("P2-1: legs are read at 'latest' (not one pinned block); a batch built on a stale leg dies in the signer's whole-batch simulation", async () => {
-    // The session's ethCall takes no block tag, so two legs can straddle a head. Here the batch no longer simulates
-    // (EVK refuses a repay above the current maxRepay): nothing is signed.
+  it("P2-1: legs are read at the scan block (W68 round 7: pinned, one block for every leg); a batch that no longer simulates is never signed", async () => {
+    // Every checkLiquidation leg is pinned to the Euler scan head; the batch is then simulated whole at the signer's
+    // head. Here the batch no longer simulates (EVK refuses a repay above the current maxRepay): nothing is signed.
     const stale = ({ to }) => (to === EVC ? { revert: "0x" } : null);
     await withArmed({ euler: eulerRoute(1, { collaterals: [COLL, addr(0xa2)] }), onCall: firstOf(checkLiquidationOk, stale) }, async ({ live, mock, calls, liquidator: sub }) => {
       const plan = readyEuler(sub, { steps: [COLL, addr(0xa2)].map((collateral) => ({ op: "Vault.liquidate", collateral })) });
-      const res = await live.execute({ morpho: { plans: [] }, euler: { plans: [plan] }, nowMs: NOW });
+      const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [plan] }, nowMs: NOW });
       assert.equal(calls.filter((to) => to === VAULT).length, 2, "one checkLiquidation per leg");
       assert.equal(res.planned, 1);
       assert.ok(calls.includes(EVC), "the signer simulated the whole batch");
@@ -601,7 +610,7 @@ describe("W68 latency: bounded-parallel reads, delta discovery, sign before book
     const liquidator = LP.evcSubAccount(signer.address, 255);
     const vault = addr(0xee);
     const cols = [addr(0xa1), addr(0xa2)];
-    const route = { chainId: 1, minYieldBps: 9_950, collaterals: cols, items: [{ kind: "verifyDebtMax", verifier: addr(0x5f), vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR", amountMax: "0" }] };
+    const route = { chainId: 1, minYieldBps: 9_950, collaterals: cols, profitToken: "0x0000000000000000000000000000000000000010", profitTokenDecimals: 6, profitTokenPriceUsd: "1", items: [{ kind: "verifyDebtMax", verifier: addr(0x5f), vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR", amountMax: "0" }] };
     const eulerPlans = [1, 2, 3].map((i) => ({
       kind: "EULER_EVC_BATCH_PLAN", wouldExecute: true, opportunityId: `e${i}`, vault, violator: addr(0x70 + i), liquidatorSubAccount: liquidator,
       expectedNetUsdMicro: 60_000_000n, steps: cols.map((collateral) => ({ op: "Vault.liquidate", collateral })),
@@ -616,7 +625,7 @@ describe("W68 latency: bounded-parallel reads, delta discovery, sign before book
       const [, violator] = E.abiDecode(["address", "address", "address"], `0x${data.slice(10)}`);
       return violator === addr(0x72) ? `0x${w64(0n)}${w64(0n)}` : `0x${w64(1_000n)}${w64(10_000n)}`; // plan e2: nothing to liquidate
     };
-    const { plans, skipped } = await LP.buildEulerEvcPlans({ eulerPlans, routes: new Map([[vault, route]]), evc: addr(0xec0), chainId: 1, signerAddress: signer.address, liquidatorSubAccountId: 255, ethCall, nowMs: NOW, nativeUsdMicro: 3_000_000_000n });
+    const { plans, skipped } = await LP.buildEulerEvcPlans({ scanBlock: 20_000_000n, eulerPlans, routes: new Map([[vault, route]]), evc: addr(0xec0), chainId: 1, signerAddress: signer.address, liquidatorSubAccountId: 255, ethCall, nowMs: NOW, nativeUsdMicro: 3_000_000_000n });
     assert.equal(maxInflight, 6, "3 plans x 2 collaterals in one round trip (before: 6 sequential round trips)");
     assert.deepEqual(plans.map((p) => p.id), ["euler_evc:e1", "euler_evc:e3"]);
     assert.deepEqual(skipped.map((s) => [s.id, s.reason.split(":")[0]]), [["euler_evc:e2", "NOT_LIQUIDATABLE"]]);
