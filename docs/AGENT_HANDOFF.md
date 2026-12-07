@@ -12,6 +12,7 @@
 > - **2026-12-02 to 2026-12-03 Pre-W59 (Waves 51–58 detail verbatim, 111 lines):** [`docs/archive/AGENT_HANDOFF_2026-12-03_PRE_W59.md`](archive/AGENT_HANDOFF_2026-12-03_PRE_W59.md) (SHA-256 `20C7A0541BB4F71BA4F332F3F9957DCF1281C4315EA334A1D2707871B3D0156D`).
 > - **2026-12-03 to 2026-12-05 Pre-W62 (Wave 46–60 ledger, Wave 60 record, W59 PR-A3, W61 A10 / W62 A2, A17, A18, catalog notes):** [`docs/archive/AGENT_HANDOFF_2026-12-05_PRE_W62.md`](archive/AGENT_HANDOFF_2026-12-05_PRE_W62.md) (SHA-256 `C2DA3D0D74DE7BB507348E367303ED35D25D761E4A2580D5517A515A93552115`).
 > - **2026-12-04 to 2026-12-06 (Waves 61–63 full detail, operator behaviour notes, Wave 62 owner backlog, W66–W67 initial notes):** [`docs/archive/AGENT_HANDOFF_WAVES61_63_2026-12-06.md`](archive/AGENT_HANDOFF_WAVES61_63_2026-12-06.md) (SHA-256 `9055B597FFC38B3FE67C00025CEA09CFAECA14ED1DE9910938DDE07490AA731D`).
+> - **2026-12-06 (W68 Fable bot pass notes):** [`docs/archive/AGENT_HANDOFF_W68_2026-12-06.md`](archive/AGENT_HANDOFF_W68_2026-12-06.md) (SHA-256 `E5F9A2F18C3FCB8CEC463834DF444C504660213161C7E402A2A5F3BF9F719779`).
 >
 > Keep this file concise (`<= 16 KiB` and `<= 125` lines; enforced by `tests/test_w68_agent_context_budget.py`). Update current state in place and rotate completed wave diaries verbatim into `docs/archive/`.
 
@@ -40,17 +41,46 @@
 - **W64–W67 Hardening & Nightly Repair:** Fast Gate expanded to live signers, kill switch, bot node suites & readiness doctor (`#637`); `security_audit` git-ls-files & pinned HTML sinks (`#630`, `#662`); `GLOBAL_HALT` end-to-end across mainnet/UI/phone (`#665`, `#669`, `#670`, `#680`); R-197 certifier fix (`#656`); R-043 behaviour-exercised DR drills (`#671`); nightly full-suite 150m `-n logical -rfE` + `conftest.py` Decimal reset (`#681`, `#683`); `hl_core_exec.py` `flatten_incomplete` (`#690`); deploy role accounts & close-only stale-arm guard (`#688`).
 - **W67-MAX Extraction Upgrades (`#692`–`#712`, disarmed):** Multi-lender flashloan sizing, split-route exits, Morpho/Fluid/UniV4/Sui/Solana Jito/depeg/oracle-rebase/MEV v3 upgrades + confirmed-block competitor radar (`#711`).
 
-## W68 Fable Bot Pass - Live State (`2026-12-06`, orchestrator near Fable usage limit)
+## W68 Latency & Hardening Pass - Live State (`2026-12-07`)
 
-- **What ran:** one Claude Fable 5.2 (high) pass per Stage 1 bot + deploy kit; every PR gets a different-vendor review (Gemini/GPT) and merges only on APPROVE + green `Fast Gate` at the same SHA. All bots ship **DISARMED**. Do not start new Fable agents until the owner confirms quota; reviews run on Gemini.
-- **Merged today:** `#726` HyperLend fast lane, `#727` Sui PTB compiler, `#732` mev_bot v3 planner ids + README, `#736` SOLJITO-4 test deflake, `#739` Sui balance-change guard on the real transport, `#742` **signer-level rollup L1 data fee** (`keepers_evm/evm_live_signer.mjs`: OP-Stack oracle upper bound, Arbitrum in-gas, unknown chains refuse).
-- **Open, in fix round or re-review (do not merge on a green gate alone; check the review of that exact SHA):** `#728` keepers_evm multihop (round 4 review), `#729` Solana 3-hop, `#731` keepers_evm RPC (round 3 fix: per-scan chain check, block-hash pin), `#733` univ4_fluid hooks/floors, `#734` meme_jito flatten, `#735` sol_jito dSOL block, `#737` oracle_rebase, `#738` hidden_edges, `#740` deploy-kit gas-telemetry grace, `#741` depeg (round 3: mandatory token allowlist, structured steps only), `#743` signer late-revert fee accounting, plus a sui_mev_bot follow-up (stranded dry-run leases, flaky 140 ms benchmark at `sui_streaming_transport_signer.test.mjs:472`).
-- **Design rule adopted across bots:** no bot charges the L1 fee itself. `#728`/`#733`/`#738` are scan-only on rollups when armed (chains 1, 999, 43114 stay live-capable). **Next step after they merge:** one follow-up per bot to unlock rollups via the `#742` signer and drop the duplicate fee read in `#737`/`#741`; `univ4_fluid_bot` must stop narrowing its session cap to `gasUnits x feeCapWei`.
-- **CI noise (not code defects):** `Fast Gate` runs 19-25 min against a 25 min cap, so runs are often cancelled: `#730` (timeout 25 -> 50, Gemini-approved) is **HOLD: owner sign-off**. `test_wave58_deploy_hardening::test_null_gas_telemetry...` is a harness race fixed in `#740`. A cancelled duplicate run appears when a label is added after opening: `gh run rerun <id>`.
-- **Owner decisions pending:** (1) merge `#730`; (2) mev_bot sealed fixes need a reseal: both keepers price gas on a big block's base fee (patch in the `#732` agent report), fold with `#684`/`#701`; `#698` is stale (seal must cover 32 files; v3 seal is not hash-pinned); (3) confirm dSOL falls under the Drift ban (`docs/APEX_COMPLETE_TRADE_PLAN.md` Hard Line 5 names Drift Protocol only); (4) depeg: Noble `USDN` / Noon `USN` are blocked by symbol, IRON/ESD/Aurora USN addresses unverified; (5) JSON-RPC-only Sui deployments do not trade.
-- **Known gaps, no PR yet:** no bot folder runs standalone (each imports `keepers_evm/` and/or `deploy/` files; per-bot table in the `#740` agent report); all Stage 1 bots share one account and env file (R-013); cascade/backrun planners and the meme relay have no production candidate source; whale backruns stay shadow-only until the signer can submit `[targetRawTx, ourTx]` bundles.
+- **Blocker (owner only):** since about 15:44 UTC on 2026-12-06, every `Fast Gate` fails in about 2 s with "The job was not started because recent account payments have failed or your spending limit needs to be increased". That is GitHub billing, not code. Confirm with `gh api repos/Phantom-X-007/apex-trading-system/check-runs/<job-id>/annotations`. Fix it in GitHub **Settings -> Billing & plans**, then `gh run rerun <id>` each gate below. Merge only when the run is green at the exact approved SHA.
+- **Cross-vendor APPROVED, waiting only on Fast Gate (merge in this order; if a head moved, it needs a new review):**
+  - `#731` `e45980b2` (keepers_evm RPC and head-trust)
+  - `#768` `00101331` (secp256k1 comb/GLV signer, 7.35 -> 0.60 ms)
+  - `#755` `a15e98da` (hidden_edges rollups, block-based relay expiry, same-nonce candidates, 30 s chainId TTL)
+  - `#769` `d813db35` (push triggers as default, drain-before-release shutdown, pre-sign `held()` lock gate)
+  - `#734` `36df1f4b` (meme flatten)
+  - `#760` `2da84973` (eps-optimal sizer; then close `#759` as superseded)
+  - `#761` `e9fc06a0`, `#763` `978c3792`, `#765` `1c8618a6`, `#766` `c43fbc6b`, `#767` `de9d56e2`
+  - `#770` `c2aef0de` (Lane A templates)
+  - `#755`, `#768` and `#769` were checked as a 3-way merge-tree: clean, and the merged `keepers_evm` suite passes 503 of 504 with 1 skipped.
+- **Measured latency wins (offline benches):**
+  - flash sizer 4.5 -> 0.36 ms
+  - sol_jito resize 869 -> 202 ms
+  - Solana tx build 22 -> 1.5 ms
+  - EVM sign 7.35 -> 0.60 ms
+  - push wake -> cycle p50 0.043 ms, versus 450-1,500 ms polling
+  - the `held()` lock check adds p50 0.3 ms
+- **Follow-ups (no PR yet):**
+  - Head-trust redesign for the `#731` residuals: block-number plausibility vs elapsed time, long block gaps, cold-start no-Date fork.
+  - Signer nits from `#755`:
+    - clamp backward NTP steps in the chainId TTL;
+    - add `signedAtMs` to pending status;
+    - persist `charged` before settling a late landing.
+  - Document the supervisor `gracefulStopMs` of 10 s vs the 30 s drain.
+  - Make `isDirectRun` case-insensitive in univ4 and sol.
+  - Meme bus default: `docs/pending/meme_bus_default.md`.
+  - Realized profit from `ProfitSwept`.
+  - EU template keys `SOL_JITO_MAX_BORROW_LAMPORTS` / `SOL_JITO_RESIZE_BUDGET_MS`.
+  - Sui sizing in the producer.
+  - EVM head reuse.
+  - Local Solana DEX instructions.
+  - Geyser ingest: `docs/pending/geyser_ingest.md`.
+  - Sizer 1:1 alternation plus 32 linear seeds.
+- **Review practice:** Opus authors and Gemini reviews; a reviewer-written patch is reviewed by the other vendor. GPT reviews of Lane B signer code get cut off by its cyber filter. Everything ships DISARMED; arming, funds and deploys still need an explicit owner yes.
+- **Older W68 notes (2026-12-06):** [`docs/archive/AGENT_HANDOFF_W68_2026-12-06.md`](archive/AGENT_HANDOFF_W68_2026-12-06.md).
 
-## Open PRs & Owner Decisions (`2026-12-06`)
+## Open PRs & Owner Decisions (`2026-12-07`)
 
 - **Known owner-held draft PRs (verify live via `gh pr list` / PR tools):** `#548` (W62 B14 disarmed provider wiring), `#551` (W62 B17 recorder schedule), `#684` / `#687` / `#698` / `#701` (v2.5 MEV keeper reseal candidates).
 - **Go-Live Blockers (Owner Action Required Before Arming):**

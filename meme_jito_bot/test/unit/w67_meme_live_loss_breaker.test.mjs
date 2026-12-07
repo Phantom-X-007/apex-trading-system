@@ -14,7 +14,7 @@ import * as S from '../../../sol_jito_bot/sol_live_tx_signer.mjs';
 import * as B from '../../../sol_jito_bot/jito_bundle_broadcaster.mjs';
 import { createAtaIdempotentIx } from '../../../sol_jito_bot/sol_live_executor.mjs';
 import * as F from '../../../sol_jito_bot/test/helpers/fake_solana_network.mjs';
-import { withConfirmedTx } from './w67_live_risk_helpers.mjs';
+import { landAndAdvance, withConfirmedTx } from './w67_live_risk_helpers.mjs';
 
 const SIGNER = S.solanaSignerFromSeed(F.seedFor('w67-meme-loss-breaker'));
 const PAYER = SIGNER.publicKey;
@@ -91,7 +91,7 @@ function world() {
       const { post, mint } = sims.get(sig);
       const pre = net.accounts.get(PAYER).lamports;
       const preUnits = held(net.accounts.get(ataOf(mint)));
-      net.land(sig);
+      landAndAdvance(net, sig);
       for (const [k, v] of post) if (v) net.accounts.set(k, v);
       confirmed.set(sig, { pre, post: net.accounts.get(PAYER).lamports, preTokenBalances: tokenBalance(mint, preUnits), postTokenBalances: tokenBalance(mint, held(net.accounts.get(ataOf(mint)))) });
     }

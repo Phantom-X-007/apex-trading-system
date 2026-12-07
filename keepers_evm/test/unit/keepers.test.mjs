@@ -86,6 +86,7 @@ import {
   solveKeeperPgaNashTipWei,
   validateWsUrl,
 } from "../../keeper_runner.mjs";
+import { attestingFetch } from "./attested_multicall_fixture.mjs";
 
 // Helper to ABI-encode Multicall3 aggregate3 output `((bool,bytes)[])` in tests
 function encodeAggregate3Output(results) {
@@ -118,15 +119,18 @@ function chainlinkReply(tx, { updatedAtS, answer = 3_000_00000000n, decimals = 8
   return null;
 }
 
+const HEAD_HASH = `0x${"ab".repeat(32)}`; // every fixture head block: a scan is pinned to its hash
+
+// review r3: every fixture here is one honest node per URL; it answers a scan batch's in-batch attestation itself
 function makeJsonFetchMock(handler) {
-  return async (url, init) => {
+  return attestingFetch(async (url, init) => {
     const body = JSON.parse(init.body);
     const out = await handler(url, body);
     if (out instanceof Error) throw out;
     const status = out.status ?? 200;
     const text = typeof out.text === "string" ? out.text : JSON.stringify(out.json ?? { jsonrpc: "2.0", id: body.id, result: out.result });
     return { status, text: async () => text };
-  };
+  });
 }
 
 // =============================================================================
@@ -255,38 +259,47 @@ test("redactUrl scrubs RPC path tokens, query api keys, userinfo, ambiguous @ pa
 
 test("makeEvmRpc verifies chainId, retries 429 rate-limits, and fails closed on chain mismatch", async () => {
   let attempts = 0;
+  const sent = [];
   const fetchMock = makeJsonFetchMock(async (_url, body) => {
-    attempts += 1;
-    if (body.method === "eth_chainId" && attempts === 1) {
+    sent.push(body.method);
+    if (body.method === "eth_chainId" && ++attempts === 1) {
       return { status: 429, text: '{"error":{"code":-32005,"message":"rate limited"}}' };
     }
     if (body.method === "eth_chainId") return { result: "0x1" };
-    if (body.method === "eth_blockNumber") return { result: "0x1400000" };
+    if (body.method === "eth_getBlockByNumber") return { result: { number: "0x1400000", timestamp: "0x6553f100", hash: HEAD_HASH, baseFeePerGas: "0x1" } };
     return { result: "0x" };
   });
 
   const rpc = makeEvmRpc("https://eth.example.invalid/v2/SECRET_TOKEN_XYZ", {
     fetchImpl: fetchMock,
+    expectedChainId: 1,
     retryBaseMs: 1,
     retries: 2,
   });
   assert.equal(rpc.redacted, "https://eth.example.invalid/***");
   assert.equal(await rpc.verifyChainId(1n), 1n);
-  assert.equal(attempts, 2);
-  assert.equal(await rpc.eth_blockNumber(), 0x1400000n);
+  assert.equal(attempts, 2, "the rate-limited chain-id read was retried on the same endpoint");
+  assert.equal(await rpc.eth_blockNumber(), 0x1400000n, "the verified head's number");
+  assert.equal(sent.includes("eth_blockNumber"), false, "answered from the head read with the chain check, not by a separate unpinned read");
   await assert.rejects(() => rpc.verifyChainId(8453n), /CHAIN_ID_MISMATCH/);
+
+  // a client built without its chain reads nothing, and no client ever sends a transaction
+  sent.length = 0;
+  const unbound = makeEvmRpc("https://eth.example.invalid/v2/SECRET_TOKEN_XYZ", { fetchImpl: fetchMock });
+  await assert.rejects(() => unbound.eth_blockNumber(), /RPC_CHAIN_UNBOUND/);
+  await assert.rejects(() => unbound.eth_call({ to: "0x1111111111111111111111111111111111111111", data: "0x" }), /RPC_CHAIN_UNBOUND/);
+  await assert.rejects(() => rpc.call("eth_sendRawTransaction", ["0x02"]), /RPC_METHOD_REFUSED/);
+  assert.deepEqual(sent, []);
 });
 
 test("makeFailoverEvmRpc switches on transport failure with redacted logs and never fails over on EVM revert", async () => {
   const switches = [];
   let secondaryCalls = 0;
   const fetchMock = makeJsonFetchMock(async (url, body) => {
-    if (url.includes("primary")) {
-      if (body.method === "eth_blockNumber") throw new Error(`ECONNREFUSED ${url}`);
-      return { json: { jsonrpc: "2.0", id: body.id, error: { code: 3, message: "execution reverted", data: "0x" } } };
-    }
+    if (body.method === "eth_chainId") return { result: "0x1" };
+    if (url.includes("primary")) throw new Error(`ECONNREFUSED ${url}`); // the primary answers its chain id, nothing else
+    if (body.method === "eth_getBlockByNumber") return { result: { number: "0x64", timestamp: "0x6553f100", hash: HEAD_HASH, baseFeePerGas: "0x1" } };
     secondaryCalls += 1;
-    if (body.method === "eth_blockNumber") return { result: "0x64" };
     return { json: { jsonrpc: "2.0", id: body.id, error: { code: 3, message: "execution reverted", data: "0x" } } };
   });
 
@@ -294,6 +307,8 @@ test("makeFailoverEvmRpc switches on transport failure with redacted logs and ne
     ["https://primary.example.invalid/SECRET_A", "https://secondary.example.invalid/SECRET_B"],
     {
       fetchImpl: fetchMock,
+      expectedChainId: 1,
+      health: new Map(),
       retries: 0,
       onSwitch: (sw) => switches.push(sw),
     },
@@ -416,6 +431,7 @@ test("scanPegKeepersV2 batches Multicall3 reads and dry-run simulates profitable
       return {
         result: {
           number: "0x1400001",
+          hash: HEAD_HASH,
           timestamp: `0x${blockTs.toString(16)}`,
           baseFeePerGas: `0x${(10n * GWEI).toString(16)}`,
           gasLimit: "0x1c9c380",
@@ -793,6 +809,7 @@ test("scanSkyBarkRedo executes Multicall3 reads and dry-run simulates both Dog.b
       return {
         result: {
           number: "0x1400010",
+          hash: HEAD_HASH,
           timestamp: `0x${blockTs.toString(16)}`,
           baseFeePerGas: `0x${(5n * GWEI).toString(16)}`,
           gasLimit: "0x1c9c380",
@@ -884,6 +901,7 @@ test("scanSkyBarkRedo executes Multicall3 reads and dry-run simulates both Dog.b
     vaults: [{ ilk: "ETH-A", urn }],
     auctions: [{ ilk: "ETH-A", clipper: clip, auctionId: 7n }],
     ethPriceUsdWad: parseDecimalToBigInt("3000", 18),
+    nowS: () => Number(blockTs) + 3, // the fixture head is fresh on the scan's clock
   });
 
   assert.equal(res.ready, 2);
@@ -1049,6 +1067,7 @@ test("scanAvantisBase enforces Base chainId 8453, queries GasPriceOracle.getL1Fe
       return {
         result: {
           number: "0x1500000",
+          hash: HEAD_HASH,
           timestamp: `0x${nowS.toString(16)}`,
           baseFeePerGas: `0x${(5_000_000n).toString(16)}`, // 0.005 gwei
           gasLimit: "0x3938700",
@@ -1238,12 +1257,14 @@ test("KEEPER_LIVE_ARMED=0 never broadcasts; runner writes atomic status, rotates
     // Run full keeper cycle with a profitable PegKeeperV2 opportunity -> SIMULATED_READY but ZERO broadcast!
     const blockTs = 1_700_050_000n;
     const ethRpc = makeEvmRpc("https://eth.example.invalid/v2/TOP_SECRET_RPC_KEY_999", {
+      expectedChainId: 1,
       fetchImpl: makeJsonFetchMock(async (_url, body) => {
         if (body.method === "eth_chainId") return { result: "0x1" };
         if (body.method === "eth_getBlockByNumber") {
           return {
             result: {
               number: "0x1400100",
+              hash: HEAD_HASH,
               timestamp: `0x${blockTs.toString(16)}`,
               baseFeePerGas: `0x${(8n * GWEI).toString(16)}`,
               gasLimit: "0x1c9c380",
@@ -1343,6 +1364,8 @@ test("PR #8: runKeeperCycle scans PegKeeperV2, Sky, and Avantis concurrently via
     const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
     const ethRpc = makeEvmRpc("https://eth.example.invalid", {
+      expectedChainId: 1,
+      now: () => Number(blockTs) * 1000,
       fetchImpl: makeJsonFetchMock(async (_url, body) => {
         inFlight += 1;
         peakInFlight = Math.max(peakInFlight, inFlight);
@@ -1353,6 +1376,7 @@ test("PR #8: runKeeperCycle scans PegKeeperV2, Sky, and Avantis concurrently via
             return {
               result: {
                 number: "0x1400200",
+                hash: HEAD_HASH,
                 timestamp: `0x${blockTs.toString(16)}`,
                 baseFeePerGas: `0x${(8n * GWEI).toString(16)}`,
                 gasLimit: "0x1c9c380",
@@ -1387,6 +1411,7 @@ test("PR #8: runKeeperCycle scans PegKeeperV2, Sky, and Avantis concurrently via
     });
 
     const baseRpc = makeEvmRpc("https://base.example.invalid", {
+      expectedChainId: BASE_CHAIN_ID,
       fetchImpl: makeJsonFetchMock(async (_url, body) => {
         inFlight += 1;
         peakInFlight = Math.max(peakInFlight, inFlight);
@@ -1397,6 +1422,7 @@ test("PR #8: runKeeperCycle scans PegKeeperV2, Sky, and Avantis concurrently via
             return {
               result: {
                 number: "0x1500200",
+                hash: HEAD_HASH,
                 timestamp: `0x${blockTs.toString(16)}`,
                 baseFeePerGas: `0x${(5_000_000n).toString(16)}`,
                 gasLimit: "0x3938700",
@@ -1495,6 +1521,7 @@ test("W62 B16 P1-a: a cycle with no fulfilled scan still rewrites an existing O1
     fs.writeFileSync(fp, JSON.stringify(stale), "utf8");
     // Every RPC call fails: the ETH/USD oracle is unreadable, so no scan is fulfilled this cycle.
     const ethRpc = makeEvmRpc("https://eth.example.invalid", {
+      expectedChainId: 1,
       fetchImpl: makeJsonFetchMock(async () => {
         throw new Error("rpc down");
       }),

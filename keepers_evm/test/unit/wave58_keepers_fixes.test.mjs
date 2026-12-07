@@ -2,7 +2,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { padUint256 } from "../../evm_rpc.mjs";
+import { makeEvmRpc, openScan, padUint256 } from "../../evm_rpc.mjs";
+import { attestingFetch } from "./attested_multicall_fixture.mjs";
 import { SKY_SELECTORS, decodeUint256Array, discoverClipperAuctions } from "../../sky_bark_redo.mjs";
 import {
   CHAINLINK_ETH_USD_MAINNET,
@@ -14,13 +15,22 @@ import {
 const WAD = 10n ** 18n;
 const NOW_S = 1_795_996_800;
 
-function feedRpc({ updatedAtS, answer = 3_412_50000000n, decimals = 8n, answeredInRound = 9n, roundId = 9n }) {
-  return {
-    async eth_call(tx) {
-      if (tx.data === "0x313ce567") return `0x${padUint256(decimals)}`;
-      return `0x${padUint256(roundId)}${padUint256(answer)}${padUint256(BigInt(updatedAtS))}${padUint256(BigInt(updatedAtS))}${padUint256(answeredInRound)}`;
-    },
-  };
+/** Review r3: the feed is read INSIDE a scan (one attested batch at the scan's block); its age is against that block. */
+async function feedScan({ updatedAtS, answer = 3_412_50000000n, decimals = 8n, answeredInRound = 9n, roundId = 9n, down = false }) {
+  const rpc = makeEvmRpc("https://eth.example.invalid", {
+    expectedChainId: 1,
+    retries: 0,
+    fetchImpl: attestingFetch(async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const ok = (result) => ({ status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result }) });
+      if (body.method === "eth_chainId") return ok("0x1");
+      if (body.method === "eth_getBlockByNumber") return ok({ number: "0x64", hash: `0x${"ab".repeat(32)}`, timestamp: `0x${NOW_S.toString(16)}`, baseFeePerGas: "0x1" });
+      if (down) throw new Error("rpc down");
+      if (body.params[0].data === "0x313ce567") return ok(`0x${padUint256(decimals)}`);
+      return ok(`0x${padUint256(roundId)}${padUint256(answer)}${padUint256(BigInt(updatedAtS))}${padUint256(BigInt(updatedAtS))}${padUint256(answeredInRound)}`);
+    }),
+  });
+  return openScan(rpc, { expectedChainId: 1, nowS: NOW_S });
 }
 
 test("Clipper selectors: getStatus(uint256) 0x5c622a0e, chost(), list()", () => {
@@ -41,18 +51,21 @@ test("Clipper.list() discovery decodes uint256[] and drops id 0", async () => {
 });
 
 test("live Chainlink ETH/USD read: fresh ok, stale / incomplete / non-positive fail closed", async () => {
-  const ok = await readChainlinkEthUsd(feedRpc({ updatedAtS: NOW_S - 120 }), { feed: CHAINLINK_ETH_USD_MAINNET, nowS: NOW_S });
+  const feed = { feed: CHAINLINK_ETH_USD_MAINNET };
+  const ok = await readChainlinkEthUsd(await feedScan({ updatedAtS: NOW_S - 120 }), feed);
   assert.equal(ok.ok, true);
   assert.equal(ok.priceUsdWad, 3_412_50n * 10n ** 16n);
-  const stale = await readChainlinkEthUsd(feedRpc({ updatedAtS: NOW_S - 10_000 }), { feed: CHAINLINK_ETH_USD_MAINNET, nowS: NOW_S });
+  const stale = await readChainlinkEthUsd(await feedScan({ updatedAtS: NOW_S - 10_000 }), feed);
   assert.equal(stale.ok, false);
   assert.equal(stale.reason, "ORACLE_STALE");
-  const incomplete = await readChainlinkEthUsd(feedRpc({ updatedAtS: NOW_S, answeredInRound: 8n }), { feed: CHAINLINK_ETH_USD_MAINNET, nowS: NOW_S });
+  const incomplete = await readChainlinkEthUsd(await feedScan({ updatedAtS: NOW_S, answeredInRound: 8n }), feed);
   assert.equal(incomplete.reason, "ORACLE_INCOMPLETE_ROUND");
-  const zero = await readChainlinkEthUsd(feedRpc({ updatedAtS: NOW_S, answer: 0n }), { feed: CHAINLINK_ETH_USD_MAINNET, nowS: NOW_S });
+  const zero = await readChainlinkEthUsd(await feedScan({ updatedAtS: NOW_S, answer: 0n }), feed);
   assert.equal(zero.reason, "ORACLE_NON_POSITIVE_ANSWER");
-  const down = await readChainlinkEthUsd({ eth_call: async () => { throw new Error("rpc down"); } }, { feed: CHAINLINK_ETH_USD_MAINNET, nowS: NOW_S });
+  const down = await readChainlinkEthUsd(await feedScan({ updatedAtS: NOW_S, down: true }), feed);
   assert.equal(down.ok, false);
+  // a client is not a scan: the price must be pinned to the block it prices
+  assert.equal((await readChainlinkEthUsd({ eth_call: async () => "0x" }, feed)).ok, false);
 });
 
 test("runner config: no static $3,000 ETH by default; priority fee has its own cap", () => {
