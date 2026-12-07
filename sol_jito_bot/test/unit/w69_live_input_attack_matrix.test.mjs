@@ -184,7 +184,7 @@ const WRITER_CONFIG = Object.freeze({
   kaminoWsolReserve: { address: RESERVE },
   lsts: [{ lstSymbol: "JitoSOL", stakePool: { address: STAKE_POOL }, sanctum: { venue: "sanctum_infinity", unstakeFeeBp: 8, mintFeeBp: 0 }, pools: [{ dexVenue: "orca_whirlpool", address: ORCA }] }],
 });
-const URLS = ["https://sol-a.example.invalid/k", "https://sol-b.example.invalid/k"];
+const URLS = ["https://hostile-provider.invalid/rpc", "https://honest-provider.invalid/rpc"];
 const ONE_HOST = ["https://rpc-1.onehost.io/k", "https://rpc-2.onehost.io/k"];
 const routes = (nodes, urls = URLS) => solanaFetch(new Map(nodes.map((n, i) => [urls[i], n])));
 const JITO = Object.freeze({ minProfitLamports: 50_000n, microLamportsPerCu: 25_000n, lstSlippageBufferBp: 8n });
@@ -192,11 +192,24 @@ const JITO = Object.freeze({ minProfitLamports: 50_000n, microLamportsPerCu: 25_
 // =====================================================================================================================
 // Row 1: live snapshot -> producer
 // =====================================================================================================================
-/** One runner producer cycle: the snapshot from `nodes` (SOL_JITO_SNAPSHOT_RPC_URLS), priced against the scan head. */
-async function produce(nodes, { urls = URLS, scanHead = HEAD } = {}) {
+/**
+ * One runner producer cycle as runScanOnce drives it: SOL_JITO_SNAPSHOT_RPC_URLS inherits SOL_RPC_URLS by default, so
+ * with 2 configured providers [hostile, honest] both fetchChainHead (scanHead) and fetchLivePoolSnapshot share `nodes`.
+ */
+async function produce(nodes, { urls = URLS, scanHead = null } = {}) {
+  let resolvedHead = scanHead;
+  if (resolvedHead === null) {
+    try {
+      const h = await client(nodes, urls).fetchChainHead("confirmed");
+      resolvedHead = h?.slot ?? 0n;
+    } catch {
+      resolvedHead = 0n;
+    }
+  }
+  if (!resolvedHead) return { ok: false, reason: "NO_RPC_HEAD", detail: "runScanOnce skips the producer without a scan head", producedCount: 0, lstOpportunities: [], doc: null };
   const env = { ...ENV0, SOL_JITO_SNAPSHOT_RPC_URLS: urls.slice(0, nodes.length).join(","), SOL_JITO_PRODUCER_TRIANGULAR: "0", SOL_JITO_PRODUCER_MAX_BORROW_LAMPORTS: (2_000n * SOL).toString(), SOL_JITO_PRODUCER_BORROW_STEP_LAMPORTS: (SOL / 10n).toString() };
   const producer = createRunnerOpportunityProducer({ env, writerConfig: WRITER_CONFIG, fetchImpl: routes(nodes, urls) });
-  const r = await producer.produce({ headSlot: BigInt(scanHead), nowMs: NOW_MS, jitoConfig: JITO });
+  const r = await producer.produce({ headSlot: BigInt(resolvedHead), nowMs: NOW_MS, jitoConfig: JITO });
   return Object.assign(r, { doc: producer.latestSnapshot() });
 }
 const prodFp = (r) => jsonBig({ slot: r.snapshotSlot, opps: r.lstOpportunities.map((o) => [o.opportunityId, o.borrowLamports ?? o.flashBorrowLamports, o.netProfitLamports ?? o.expectedNetProfitLamports]) });
@@ -217,6 +230,13 @@ const SNAPSHOT_ONE_RPC = [
   "primary = a consistent fork at the same slots with the Orca pool ~2 % off fair. The producer emits KLend flash round-trip opportunities priced on the fork. The live path re-quotes, floors leg 2 on chain and simulates before any bundle, so the forged edge reverts rather than pays,",
   "but forged state still crosses the reader. A fix must confirm the snapshot's account bytes at one slot on >= 2 distinct providers (or refuse).",
 ].join(" ");
+const SNAPSHOT_STALE_BOTH_PLANES = [
+  "sol_jito_bot live snapshot + scan head: SOL_JITO_SNAPSHOT_RPC_URLS inherits SOL_RPC_URLS by default (snapshotRpcUrlsFrom in sol_jito_runner.mjs), and both clients are ordered failover.",
+  "fetchChainHead imposes no age bound on rpcHead.slot, while fetchLivePoolSnapshot decodes SysvarClock.unixTimestamp inside phase B yet never checks it against nowMs — stamping doc.asOfMs = nowMs (the PC wall clock) instead.",
+  "Repro: Orca held a 2 % JitoSOL dislocation until 10 slots ago and is at fair value now (honest chain: 0 opportunities); provider X (hostile-provider.invalid, first on both SOL_RPC_URLS and SOL_JITO_SNAPSHOT_RPC_URLS; honest-provider.invalid second) lags 25 slots (~10 s) behind.",
+  "fetchChainHead returns rpcHead.slot = HEAD-25, fetchLivePoolSnapshot reads slot HEAD-25 (Clock 10 s old, re-stamped asOfMs = NOW_MS), headSlot - snapshotSlot = 0 passes STALE_SLOT, and the producer emits a KLend flash opportunity for the closed 10-second-old dislocation.",
+  "A fix must bound SysvarClock.unixTimestamp against nowMs in fetchLivePoolSnapshot / createLiveSnapshotRefreshSource (SNAPSHOT_STALE) and confirm head/snapshot slots across >= 2 distinct providers.",
+].join(" ");
 const snapshotRow = {
   id: "sol_jito_bot/sol_jito_runner.createLiveSnapshotRefreshSource -> live_pool_snapshot_writer.fetchLivePoolSnapshot -> producer",
   decision: "pool, stake-pool and KLend reserve state the live producer prices KLend flash LST round trips from (lstOpportunities for the armed scanner)",
@@ -235,48 +255,53 @@ const snapshotRow = {
       const w = solWorld();
       return snapshotVerdict([solPersona.forked(w, { edit: dislocate }), solPersona.honest(w)]);
     }, { wantRefusal: "a >= 2-provider snapshot quorum refusal" }),
-    STALE_HEAD: refused("STALE_SLOT", async () => {
-      // the snapshot provider is 25 slots behind (its own head too); the scan head is honest
+    STALE_HEAD: accepted(SNAPSHOT_STALE_BOTH_PLANES, async () => {
+      // Orca was dislocated until 10 slots ago and is at fair value now; primary is 25 slots (~10 s) behind on both planes
       const w = solWorld();
-      return snapshotVerdict([solPersona.stale(w), solPersona.stale(w)]);
-    }),
+      const oldOrca = new Map(orcaAccounts(DISLOCATED_TICK));
+      const newOrca = new Map(orcaAccounts(FAIR_TICK));
+      for (const a of new Set([...oldOrca.keys(), ...newOrca.keys()])) {
+        w.canon.accounts.set(a, (slot) => (slot <= HEAD - 10 ? oldOrca.get(a) : newOrca.get(a)) ?? null);
+      }
+      return snapshotVerdict([solPersona.stale(w), solPersona.honest(w)]);
+    }, { wantRefusal: "SNAPSHOT_STALE / STALE_SLOT" }),
     UNATTESTED_READ: refused("LIVE_SNAPSHOT_FETCH_FAILED", async () => {
       // getMultipleAccounts answers without context.slot: never read as slot 0
       const w = solWorld();
-      return snapshotVerdict([solPersona.unattested(w)]);
+      return snapshotVerdict([solPersona.unattested(w), solPersona.honest(w)]);
     }),
     LIAR_WINS_PIN: refused("SNAPSHOT_SLOT_SKEW", async () => {
       // the provider's head claim (getSlot) is one slot behind the slot its own reads carry
       const w = solWorld();
-      return snapshotVerdict([solPersona.liar(w, { lie: (m, out) => (m === "getSlot" ? out - 1 : out) })]);
+      return snapshotVerdict([solPersona.liar(w, { lie: (m, out) => (m === "getSlot" ? out - 1 : out) }), solPersona.honest(w)]);
     }),
     BASE_FEE_SPOOF: na("the snapshot reads no head fee field; the KLend flash fee is reserve account state (the FORKED_HEAD cell)"),
     OLD_CANONICAL_REPLAY: na("Solana account reads carry no block hash to replay; an older slot answered as current is the PIN_IGNORED / STALE_HEAD cells"),
     PIN_IGNORED: refused("SNAPSHOT_SLOT_SKEW", async () => {
       // phase B ignores minContextSlot (= phase A's slot) and is answered 3 slots earlier
       const w = solWorld();
-      return snapshotVerdict([createSolanaNode({ view: w.canon, name: "pin-ignorer", hooks: { readAt: ({ n }) => (n >= 2 ? HEAD - 3 : null) } })]);
+      return snapshotVerdict([createSolanaNode({ view: w.canon, name: "pin-ignorer", hooks: { readAt: ({ n }) => (n >= 2 ? HEAD - 3 : null) } }), solPersona.honest(w)]);
     }),
     REORG_BETWEEN_READS: refused("SNAPSHOT_SLOT_SKEW", async () => {
       // phase B carries context slot = head, but its state (the Clock) is from 5 slots earlier
       const w = solWorld();
-      return snapshotVerdict([createSolanaNode({ view: w.canon, name: "state-skew", hooks: { readAt: ({ n }) => (n >= 2 ? { slot: HEAD - 5, contextSlot: HEAD } : null) } })]);
+      return snapshotVerdict([createSolanaNode({ view: w.canon, name: "state-skew", hooks: { readAt: ({ n }) => (n >= 2 ? { slot: HEAD - 5, contextSlot: HEAD } : null) } }), solPersona.honest(w)]);
     }),
     NULL_FIELD_COERCION: refused("LIVE_SNAPSHOT_FETCH_FAILED", async () => {
-      // the head claim is null: never read as slot 0 (which would make every snapshot look fresh)
+      // context.slot on getMultipleAccounts is null: never read as slot 0
       const w = solWorld();
-      return snapshotVerdict([solPersona.liar(w, { lie: (m, out) => (m === "getSlot" ? null : out) })]);
+      return snapshotVerdict([solPersona.liar(w, { lie: (m, out) => (m === "getMultipleAccounts" ? { ...out, context: { ...out.context, slot: null } } : out) }), solPersona.honest(w)]);
     }),
     LOOKALIKE_OBJECT: refused("POOL_MINT_MISMATCH", async () => {
       // the configured Whirlpool address holds a pool of the right layout and program for ANOTHER token (not JitoSOL)
       const w = solWorld();
       for (const [a, acc] of orcaAccounts(DISLOCATED_TICK, key("lookalike-lst-mint"))) w.canon.accounts.set(a, acc);
-      return snapshotVerdict([solPersona.honest(w)]);
+      return snapshotVerdict([solPersona.honest(w), solPersona.honest(w)]);
     }),
     OMITTED_ROWS: refused("RPC_MALFORMED", async () => {
       // getMultipleAccounts answers one row short
       const w = solWorld();
-      return snapshotVerdict([solPersona.liar(w, { lie: (m, out) => (m === "getMultipleAccounts" && out.value.length > 1 ? { ...out, value: out.value.slice(0, -1) } : out) })]);
+      return snapshotVerdict([solPersona.liar(w, { lie: (m, out) => (m === "getMultipleAccounts" && out.value.length > 1 ? { ...out, value: out.value.slice(0, -1) } : out) }), solPersona.honest(w)]);
     }),
     PAGE_CAP_SPLIT: na("the reader chunks its own fixed address list (<= 100 per call); no provider page cap can hide rows"),
     PRE_EVENT_STAMP: na("no event-relative evidence: the document is stamped with its own fetch time and its slot age is the STALE_HEAD cell"),
@@ -315,14 +340,14 @@ const headRow = {
       const w = solWorld();
       return headVerdict([solPersona.forked(w, { feeAt: (s) => 50 * (5_000 + (s % 20) * 1_000) }), solPersona.honest(w)]);
     }, { wantRefusal: "a >= 2-provider head quorum refusal" }),
-    STALE_HEAD: accepted("sol_jito_bot scan head: fetchChainHead has no age bound on the head it returns (no block-time read, no second provider). Repro: primary is 25 slots (~10 s) behind and answers its true old slot, blockhash and fees; the head comes back as current. Downstream the producer then refuses a fresher snapshot as FUTURE_SLOT_SKEW (fail closed), but the scanner's own currentSlot gates run on the old slot. A fix must bound the head's age (getBlockTime vs the receipt clock, or a second provider's slot).", async () => {
+    STALE_HEAD: accepted("sol_jito_bot scan head: fetchChainHead has no age bound on the head it returns (no block-time read, no second provider). Repro: primary is 25 slots (~10 s) behind and answers its true old slot, blockhash and fees; the head comes back as current. When SOL_JITO_SNAPSHOT_RPC_URLS shares or inherits SOL_RPC_URLS, the stale snapshot at N-25 passes STALE_SLOT too (row 1 STALE_HEAD), and the scanner's own currentSlot gates run on the old slot. A fix must bound the head's age (getBlockTime vs the receipt clock, or a second provider's slot).", async () => {
       const w = solWorld();
       return headVerdict([solPersona.stale(w), solPersona.honest(w)]);
     }, { wantRefusal: "a stale-head refusal" }),
     UNATTESTED_READ: refused(/^NO_EFFECT: /, async () => {
       // the answers carry no context slot; fetchChainHead never uses one, so nothing changes
       const w = solWorld();
-      return headVerdict([solPersona.unattested(w)]);
+      return headVerdict([solPersona.unattested(w), solPersona.honest(w)]);
     }),
     LIAR_WINS_PIN: na("no cross-provider pin: the one endpoint that answers gives the head (the FORKED_HEAD cell)"),
     BASE_FEE_SPOOF: accepted("sol_jito_bot scan head: the p75 priority fee is the endpoint's getRecentPrioritizationFees answer, unchecked. Repro: primary answers every recent fee as 5,000,000 micro-lamports / CU (honest p75 ~ 20,000); fetchChainHead returns p75 = 5,000,000 and runScanOnce prices candidates with it (an inflated fee kills real edges; a deflated one prices bundles that cannot land). A fix must take fees from >= 2 providers (median) or bound them against the Jito tip-floor / a fixed ceiling.", async () => {
@@ -341,7 +366,7 @@ const headRow = {
     NULL_FIELD_COERCION: refused(/^UNNAMED_THROW:/, async () => {
       // a null prioritizationFee is never read as 0: the strict BigInt parse throws (fail closed, no code of its own)
       const w = solWorld();
-      return headVerdict([solPersona.liar(w, { lie: (m, out) => (m === "getRecentPrioritizationFees" ? out.map((r, i) => (i === 0 ? { ...r, prioritizationFee: null } : r)) : out) })]);
+      return headVerdict([solPersona.liar(w, { lie: (m, out) => (m === "getRecentPrioritizationFees" ? out.map((r, i) => (i === 0 ? { ...r, prioritizationFee: null } : r)) : out) }), solPersona.honest(w)]);
     }),
     LOOKALIKE_OBJECT: na("the head reads no contract or account identity"),
     OMITTED_ROWS: accepted("sol_jito_bot scan head: the priority-fee percentiles are computed over whatever rows the endpoint returns. Repro: primary drops the 15 most expensive of the 20 recent slots; p75 falls to the cheapest quartile's level and the head carries it. A fix must require the full recent-slot window (one row per slot) or take fees from >= 2 providers.", async () => {
@@ -401,7 +426,7 @@ const cacheRow = {
     UNATTESTED_READ: refused("NO_RPC_HEAD", async () => {
       // getLatestBlockhash without context.slot: the cached head's slot falls back to 0, which the runner refuses as no head
       const w = solWorld();
-      return cacheVerdict([solPersona.unattested(w)]);
+      return cacheVerdict([solPersona.unattested(w), solPersona.honest(w)]);
     }),
     LIAR_WINS_PIN: na("no cross-provider pin: the cache keeps the answering endpoint's head (the FORKED_HEAD cell)"),
     BASE_FEE_SPOOF: accepted("sol_jito_bot speed-stack cache: refreshFees takes the percentiles of the endpoint's getRecentPrioritizationFees answer unchecked. Repro: primary answers every fee as 5,000,000 micro-lamports / CU; getChainHead serves p75 = 5,000,000 to runScanOnce. A fix must take fees from >= 2 providers or bound them.", async () => {
@@ -411,18 +436,18 @@ const cacheRow = {
     OLD_CANONICAL_REPLAY: refused("BLOCKHASH_EXPIRED", async () => {
       // the canonical blockhash of the slot 200 back: its lastValidBlockHeight is below the current height
       const w = solWorld();
-      return cacheVerdict([solPersona.blockhashReplayer(w, { back: 200 })]);
+      return cacheVerdict([solPersona.blockhashReplayer(w, { back: 200 }), solPersona.honest(w)]);
     }),
     PIN_IGNORED: na("the cache sends no pinned read"),
     REORG_BETWEEN_READS: refused(/^NO_EFFECT: /, async () => {
       // the height read is answered from 30 slots before the blockhash: floored at the blockhash's own implied height
       const w = solWorld();
-      return cacheVerdict([solPersona.liar(w, { lie: (m, out) => (m === "getBlockHeight" ? out - 30 : out) })]);
+      return cacheVerdict([solPersona.liar(w, { lie: (m, out) => (m === "getBlockHeight" ? out - 30 : out) }), solPersona.honest(w)]);
     }),
     NULL_FIELD_COERCION: refused("BLOCKHASH_UNAVAILABLE", async () => {
       // lastValidBlockHeight is null: the refresh fails and nothing is cached
       const w = solWorld();
-      return cacheVerdict([solPersona.liar(w, { lie: (m, out) => (m === "getLatestBlockhash" ? { ...out, value: { ...out.value, lastValidBlockHeight: null } } : out) })]);
+      return cacheVerdict([solPersona.liar(w, { lie: (m, out) => (m === "getLatestBlockhash" ? { ...out, value: { ...out.value, lastValidBlockHeight: null } } : out) }), solPersona.honest(w)]);
     }),
     LOOKALIKE_OBJECT: na("the cache reads no contract or account identity"),
     OMITTED_ROWS: accepted("sol_jito_bot speed-stack cache: fee percentiles are computed over whatever rows the endpoint returns. Repro: primary drops the 15 most expensive recent slots; the cached p75 falls to the cheapest quartile and getChainHead serves it. A fix must require the full recent-slot window or take fees from >= 2 providers.", async () => {

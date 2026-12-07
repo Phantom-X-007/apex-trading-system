@@ -82,7 +82,7 @@ const setRows = (rows) => (m) => {
   for (const [a, owner, amount] of rows) m.set(a, tokenAccount(MINT, owner, amount));
 };
 
-const URLS = ['https://sol-a.example.invalid/k', 'https://sol-b.example.invalid/k'];
+const URLS = ['https://hostile-provider.invalid/rpc', 'https://honest-provider.invalid/rpc'];
 const ONE_HOST = ['https://rpc-1.onehost.io/k', 'https://rpc-2.onehost.io/k'];
 /** The bot's own ReadOnlyRpc over [primary, backup] simulator nodes. */
 const readOnlyRpc = (nodes, urls = URLS) => new ReadOnlyRpc(urls.slice(0, nodes.length), { env: ENV0, fetcher: solanaFetch(new Map(nodes.map((n, i) => [urls[i], n]))) });
@@ -143,7 +143,7 @@ const enricherRow = {
     }),
     UNATTESTED_READ: refused(/^(LARGEST|MINT|HOLDER)_MALFORMED$/, async () => {
       const w = cWorld({ rows: DISPERSED });
-      return frameVerdict(await enrich(readOnlyRpc([solPersona.unattested(w)])));
+      return frameVerdict(await enrich(readOnlyRpc([solPersona.unattested(w), solPersona.honest(w)])));
     }),
     LIAR_WINS_PIN: na('no cross-provider pin: every read is pinned only by minContextSlot = the trigger slot (the PIN_IGNORED cell)'),
     BASE_FEE_SPOOF: na('the enricher reads no fee field'),
@@ -151,7 +151,7 @@ const enricherRow = {
     PIN_IGNORED: refused('STALE_READ', async () => {
       // the node ignores minContextSlot and answers 3 slots back (before the trigger slot), with that true context slot
       const w = cWorld({ rows: DISPERSED });
-      return frameVerdict(await enrich(readOnlyRpc([solPersona.pinIgnorer(w, { behind: 3 })])));
+      return frameVerdict(await enrich(readOnlyRpc([solPersona.pinIgnorer(w, { behind: 3 }), solPersona.honest(w)])));
     }),
     REORG_BETWEEN_READS: refused('HOLDER_SKEW', async () => {
       // #800 F-2 (1): between the largest-accounts list and the holder re-read, 35 % leave the curve into an unlisted account
@@ -160,36 +160,36 @@ const enricherRow = {
         m.set(CURVE_ATA, tokenAccount(MINT, CURVE, SUPPLY - 4n * pct(500) - pct(3_500)));
         m.set(addr(9), tokenAccount(MINT, addr(49), pct(3_500)));
       };
-      return frameVerdict(await enrich(readOnlyRpc([solPersona.slotSkew(w, { nth: 3, edit: after })])));
+      return frameVerdict(await enrich(readOnlyRpc([solPersona.slotSkew(w, { nth: 3, edit: after }), solPersona.honest(w)])));
     }),
     NULL_FIELD_COERCION: refused('LARGEST_MALFORMED', async () => {
       // a holder row's amount is null: never read as 0
       const w = cWorld({ rows: DISPERSED });
       const liar = solPersona.liar(w, { lie: (m, out) => (m === 'getTokenLargestAccounts' ? { ...out, value: out.value.map((r, i) => (i === 1 ? { ...r, amount: null } : r)) } : out) });
-      return frameVerdict(await enrich(readOnlyRpc([liar])));
+      return frameVerdict(await enrich(readOnlyRpc([liar, solPersona.honest(w)])));
     }),
     LOOKALIKE_OBJECT: refused('CURVE_NOT_CANONICAL', async () => {
       // #800 F-1: the frame names a real pump-owned BondingCurve of ANOTHER mint; the provider serves it under that address
       const foreign = ACC.curve_v2_dev_buy.address;
       const w = cWorld({ rows: [1, 2, 3, 4].map((i) => [addr(i), addr(40 + i), pct(500)]), extra: [[foreign, MID_CURVE]] });
-      return frameVerdict(await enrich(readOnlyRpc([solPersona.honest(w)]), sourceFrame(C, { bondingCurve: foreign })));
+      return frameVerdict(await enrich(readOnlyRpc([solPersona.honest(w), solPersona.honest(w)]), sourceFrame(C, { bondingCurve: foreign })));
     }),
     OMITTED_ROWS: refused('HOLDER_SKEW', async () => {
       // the provider drops the 35 % whale from getTokenLargestAccounts: a short list must sum to supply
       const w = cWorld({ rows: WHALE });
-      return frameVerdict(await enrich(readOnlyRpc([solPersona.holderOmitter(w, { drop: (r) => r.address === addr(9) })])));
+      return frameVerdict(await enrich(readOnlyRpc([solPersona.holderOmitter(w, { drop: (r) => r.address === addr(9) }), solPersona.honest(w)])));
     }),
     PAGE_CAP_SPLIT: refused('HOLDER_SPLIT', async () => {
       // #800 F-2 (3): one wallet split over 56 accounts at 1.4 % with the curve at 21.6 %; only 20 rows fit the page
       const whale = addr(77);
       const rows = [[CURVE_ATA, CURVE, pct(2_160)], ...Array.from({ length: 56 }, (_, i) => [addr(100 + i), whale, pct(140)])];
       const w = cWorld({ rows, curve: midCurve(pct(2_160) - 206_900_000_000_000n) });
-      return frameVerdict(await enrich(readOnlyRpc([solPersona.honest(w)])));
+      return frameVerdict(await enrich(readOnlyRpc([solPersona.honest(w), solPersona.honest(w)])));
     }),
     PRE_EVENT_STAMP: refused('STALE_READ', async () => {
       // #800 F-3: receivedAtMs = blockTime and a clock 2 ms behind it: no evidence may be stamped before the launch
       const w = cWorld({ rows: DISPERSED });
-      return frameVerdict(await enrich(readOnlyRpc([solPersona.honest(w)]), sourceFrame(C, { receivedAtMs: C.blockTime * 1000 }), { nowFn: () => C.blockTime * 1000 - 2 }));
+      return frameVerdict(await enrich(readOnlyRpc([solPersona.honest(w), solPersona.honest(w)]), sourceFrame(C, { receivedAtMs: C.blockTime * 1000 }), { nowFn: () => C.blockTime * 1000 - 2 }));
     }),
     LYING_ARMED_PROOF: na('the enricher has no armed-start proof: it is keyless and MEME_JITO_LIVE_ARMED must be 0'),
   },
@@ -270,6 +270,11 @@ const FORK_ONLY_CREATE = [
   'Repro: the canonical chain holds no mint C (its create sits only on a fork the provider serves at processed commitment); the provider streams the real create_v2_c logs and answers the enricher\'s reads from that fork',
   '(both RPC URLs on one registrable domain). The relay frame comes back complete: true with mint / curve / holder evidence for a token that does not exist. A fix must refuse evidence whose reads are not confirmed by a provider other than the stream\'s.',
 ].join(' ');
+const FORK_ONLY_CREATE_TWO_HOSTS = [
+  'meme_jito_bot candidate source: even with 2 distinct providers configured in MEME_JITO_RPC_URLS, ReadOnlyRpc is ordered failover (it asks the second URL only on a transport / JSON-RPC error), and nothing checks the evidence against a provider other than the WS stream\'s.',
+  'Repro: the canonical chain holds no mint C (honest provider answers -32602 "could not find mint"); provider X (hostile-provider.invalid, serving both the WS logsSubscribe stream and MEME_JITO_RPC_URLS[0], with honest-provider.invalid as MEME_JITO_RPC_URLS[1]) streams create_v2_c from its fork and answers the enricher\'s mint, curve and holder reads from that fork.',
+  'ReadOnlyRpc never queries honest-provider.invalid (0 requests) and the relay frame comes back complete: true (fast.allowed=true, continuous.allowed=true) for a launch that does not exist on the canonical chain. A fix must confirm the enricher\'s account reads across >= 2 distinct providers (including one distinct from the WS stream provider) and refuse disagreement.',
+].join(' ');
 const sourceRow = {
   id: 'meme_jito_bot/pump_candidate_source.createPumpRelayStreamFactory (logsSubscribe -> PumpCandidateSource -> enricher -> relay frame)',
   decision: 'which pump.fun launches and trades reach the relay, feed and shield as candidate frames, and with what evidence',
@@ -290,16 +295,17 @@ const sourceRow = {
       const honest = await stream({ notes: [{ tx: C, receivedAtMs: at(C) }], rpc: readOnlyRpc([solPersona.honest(canon)]) });
       return streamVerdict(r, honest.frames.at(-1));
     }, { wantRefusal: 'evidence confirmed on a provider other than the stream\'s' }),
-    FORKED_HEAD: refused('RPC_ERROR', async () => {
-      // the hostile stream delivers a create that only its fork holds; the honest evidence provider has no such mint
-      // (getTokenLargestAccounts answers -32602 "could not find mint"), so no evidence
+    FORKED_HEAD: accepted(FORK_ONLY_CREATE_TWO_HOSTS, async () => {
       const canon = cWorld({ rows: DISPERSED, withMint: false });
-      return streamVerdict(await stream({ notes: [{ tx: C, receivedAtMs: at(C) }], rpc: readOnlyRpc([solPersona.honest(canon)]) }));
-    }),
+      const hostile = createSolanaNode({ view: cWorld({ rows: DISPERSED }).canon, name: 'fork-provider' });
+      const r = await stream({ notes: [{ tx: C, receivedAtMs: at(C) }], rpc: readOnlyRpc([hostile, solPersona.honest(canon)], URLS) });
+      const honest = await stream({ notes: [{ tx: C, receivedAtMs: at(C) }], rpc: readOnlyRpc([solPersona.honest(canon), solPersona.honest(canon)], URLS) });
+      return streamVerdict(r, honest.frames.at(-1));
+    }, { wantRefusal: 'a >= 2-provider account quorum refusal (including a provider other than the stream\'s)' }),
     STALE_HEAD: refused('STALE_SLOT', async () => {
       // the create arrives 20 slots behind the stream's own slot head
       const w = cWorld({ rows: DISPERSED });
-      return streamVerdict(await stream({ notes: [{ tx: C, receivedAtMs: at(C) }], rpc: readOnlyRpc([solPersona.honest(w)]), headSlot: C.slot + 20 }));
+      return streamVerdict(await stream({ notes: [{ tx: C, receivedAtMs: at(C) }], rpc: readOnlyRpc([solPersona.stale(w), solPersona.honest(w)]), headSlot: C.slot + 20 }));
     }),
     UNATTESTED_READ: na('logsSubscribe carries no state proof of any kind; the evidence reads are attested by their context slots (the enricher row)'),
     LIAR_WINS_PIN: na('the stream pins nothing: there is no cross-provider pinned head'),
@@ -308,26 +314,26 @@ const sourceRow = {
       // a real canonical create from months earlier, re-delivered now as a fresh notification
       const old = TX.create_older_trade_layout;
       const w = cWorld({ rows: DISPERSED });
-      return streamVerdict(await stream({ notes: [{ tx: old, receivedAtMs: at(C) }], rpc: readOnlyRpc([solPersona.honest(w)]) }));
+      return streamVerdict(await stream({ notes: [{ tx: old, receivedAtMs: at(C) }], rpc: readOnlyRpc([solPersona.honest(w), solPersona.honest(w)]) }));
     }),
     PIN_IGNORED: na('the stream sends no pinned read; the evidence reads pinned by minContextSlot are the enricher row'),
     REORG_BETWEEN_READS: refused('RPC_ERROR', async () => {
-      // one provider: it streams the create at processed commitment, then its own chain drops it before the evidence read
+      // provider X streams the create at processed commitment, then its own chain drops it before the evidence read (and canonical chain has no mint C)
       const forkWorld = cWorld({ rows: DISPERSED });
       const reorged = cWorld({ rows: DISPERSED, withMint: false });
       const p = createSolanaNode({ view: forkWorld.canon, name: 'reorging', hooks: { readAt: () => ({ slot: HEAD, view: reorged.canon }) } });
-      return streamVerdict(await stream({ notes: [{ tx: C, receivedAtMs: at(C) }], rpc: readOnlyRpc([p, p], ONE_HOST) }));
+      return streamVerdict(await stream({ notes: [{ tx: C, receivedAtMs: at(C) }], rpc: readOnlyRpc([p, solPersona.honest(reorged)], URLS) }));
     }),
     NULL_FIELD_COERCION: refused('MALFORMED_NOTIFICATION', async () => {
       // the notification's context slot is null: never read as slot 0
       const w = cWorld({ rows: DISPERSED });
-      return streamVerdict(await stream({ notes: [{ tx: C, slot: null, receivedAtMs: at(C) }], rpc: readOnlyRpc([solPersona.honest(w)]) }));
+      return streamVerdict(await stream({ notes: [{ tx: C, slot: null, receivedAtMs: at(C) }], rpc: readOnlyRpc([solPersona.honest(w), solPersona.honest(w)]) }));
     }),
     LOOKALIKE_OBJECT: refused('CURVE_NOT_CANONICAL', async () => {
       // #800 F-1 from the wire: the CreateEvent bytes name another mint's real pump curve (served by the provider)
       const foreign = ACC.curve_v2_dev_buy.address;
       const w = cWorld({ rows: [1, 2, 3, 4].map((i) => [addr(i), addr(40 + i), pct(500)]), extra: [[foreign, MID_CURVE]] });
-      return streamVerdict(await stream({ notes: [{ tx: C, logs: logsNamingCurve(C, CURVE, foreign), receivedAtMs: at(C) }], rpc: readOnlyRpc([solPersona.honest(w)]) }));
+      return streamVerdict(await stream({ notes: [{ tx: C, logs: logsNamingCurve(C, CURVE, foreign), receivedAtMs: at(C) }], rpc: readOnlyRpc([solPersona.honest(w), solPersona.honest(w)]) }));
     }),
     OMITTED_ROWS: accepted([
       'meme_jito_bot candidate source: a logs provider that drops notifications is undetectable (logsSubscribe has no sequence and the source counts gaps only on reconnect).',
