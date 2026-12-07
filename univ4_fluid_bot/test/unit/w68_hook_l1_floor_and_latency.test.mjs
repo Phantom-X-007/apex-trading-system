@@ -10,6 +10,7 @@
  * Offline: every RPC and relay is an in-memory mock; nothing is signed with a real key or sent.
  */
 import { describe, it } from "node:test";
+import { asQuorumRpc } from "./_quorum_rpc_fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -141,10 +142,10 @@ describe("hook safety on the live path", () => {
   it("a hydrated dynamic-fee pool is priced and gated with the live slot0 fee, never a lower feed fee", async () => {
     const poolId = `0x${"aa".repeat(32)}`;
     const hydrate = async (liveFeePpm, declaredPpm) => {
-      const rpc = { multicall3: async () => [
+      const rpc = asQuorumRpc({ multicall3: async () => [
         { success: true, returnData: `0x${padUint256(1n << 96n)}${padUint256(0n)}${padUint256(0n)}${padUint256(liveFeePpm)}` },
         { success: true, returnData: `0x${padUint256(10n ** 24n)}` },
-      ] };
+      ] }, { timestampS: BigInt(NOW / 1000), answerPoolManager: true });
       const opp = { opportunityId: "dyn", hops: [{ hopId: "v4", poolId, venue: "univ4", poolKey: { fee: 0x800000n }, hookAddress: DELTA_HOOK, beforeSwapFeePpm: declaredPpm }] };
       const res = await hydrateUniV4OpportunitiesFromMulticall({ rpc, stateViewAddress: A(0x3333), opportunities: [opp], nowMs: NOW, env: DISARMED });
       return res.opportunities[0];
@@ -265,19 +266,23 @@ describe("latency: fewer sequential round trips, same answers", () => {
         : s === sel("estimateSwapIn(address,bool,uint256,uint256)") || (s === sel("getVaultLiquidation(address,uint256)") && batch.length <= 2) ? "verify" : "other";
     };
     const live = new Map();
-    const rpc = {
+    const makeProvider = (track) => ({
       async call(method) {
         if (method === "eth_chainId") return "0x1";
         return { number: "0x10", hash: blockHash, timestamp: `0x${(1_800_000_000n).toString(16)}`, baseFeePerGas: "0x1" };
       },
       async multicall3(batch) {
         const kind = kindOf(batch);
-        live.set(kind, (live.get(kind) ?? 0) + 1);
-        inflight += 1;
-        for (const [other, n] of live) if (n > 0 && (other !== kind || n > 1)) overlaps.add([kind, other].sort().join("+"));
+        if (track) {
+          live.set(kind, (live.get(kind) ?? 0) + 1);
+          inflight += 1;
+          for (const [other, n] of live) if (n > 0 && (other !== kind || n > 1)) overlaps.add([kind, other].sort().join("+"));
+        }
         await new Promise((resolve) => setImmediate(resolve));
-        inflight -= 1;
-        live.set(kind, live.get(kind) - 1);
+        if (track) {
+          inflight -= 1;
+          live.set(kind, live.get(kind) - 1);
+        }
         return batch.map(({ target, callData }) => {
           const s = callData.slice(0, 10);
           let data;
@@ -298,7 +303,8 @@ describe("latency: fewer sequential round trips, same answers", () => {
           return { success: true, returnData: data };
         });
       },
-    };
+    });
+    const rpc = asQuorumRpc((idx) => makeProvider(idx === 0));
     const discovery = {
       chainId: 1, vaultResolver: resolver, vaults: [vault], poolManager: manager, stateView: view,
       v4Pools: [{ currency0: token0, currency1: token1, fee: 3000, tickSpacing: 60, hooks: ZERO_ADDRESS }],

@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { asQuorumRpc } from "./_quorum_rpc_fixture.mjs";
 import { functionSelector } from "../../../keepers_evm/evm_live_signer.mjs";
 import { getDy } from "../../../stablecoin_depeg_bot/stableswap_math.mjs";
 import { aggregateFluidBranchCascade } from "../../fluid_live_discovery.mjs";
@@ -139,7 +140,7 @@ test("runScanOnce: both cascade vaults are sized at the bonus branch edge (head 
   const reserves = words(fluidDex, usdc, usdt, 100n, 10n ** 27n, REAL_ADJ, REAL_ADJ, R_ADJ, R_ADJ, 0n, 0n,
     REAL_ADJ, REAL_ADJ, R_ADJ, R_ADJ, 0n, 0n);
   const sel = (sig) => functionSelector(sig);
-  const rpc = {
+  const rpc = asQuorumRpc({
     async call(method) {
       if (method === "eth_chainId") return "0x1";
       return { number: "0x100", hash: `0x${"ab".repeat(32)}`, timestamp: `0x${BigInt(nowMs / 1000).toString(16)}`,
@@ -170,7 +171,7 @@ test("runScanOnce: both cascade vaults are sized at the bonus branch edge (head 
         throw new Error(`unhandled ${target} ${s}`);
       });
     },
-  };
+  });
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "w68-sizer-bnb-"));
   try {
     const discovery = {
