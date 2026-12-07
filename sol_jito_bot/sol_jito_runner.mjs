@@ -1826,19 +1826,15 @@ export async function runScanOnce({
       ? SAMPLE_LENDING_OBLIGATIONS
       : [];
   // W69: live Kamino obligations (never in --sample, halted or headless); explicit / file entries win on an id collision.
-  let liqFeedCycle = null;
-  if (liquidationFeed && !cfg.useSample && breakerStatus.ok && !rpcError && rpcHead?.slot) {
-    try {
-      liqFeedCycle = await liquidationFeed.scan({ headSlot: rpcHead.slot });
-      // Same rule as the producer (P1-2): reserves read after the head prove a newer head for the scanner's slot gate.
-      if (typeof liqFeedCycle?.observedSlot === "bigint" && liqFeedCycle.observedSlot > rpcHead.slot) effectiveJitoConfig.currentSlot = liqFeedCycle.observedSlot;
-    } catch (err) {
-      liqFeedCycle = { ok: false, reason: err?.code ?? "KLEND_FEED_ERROR", detail: errText(err, 160), obligations: [] };
-    }
-  }
-  const liveObligations = Array.isArray(liqFeedCycle?.obligations) ? liqFeedCycle.obligations : [];
-  const baseIds = new Set(baseLendingInputs.map((o) => String(o?.obligationId ?? "")));
-  const lendingInputs = [...baseLendingInputs, ...liveObligations.filter((o) => !baseIds.has(String(o?.obligationId ?? "")))];
+  // Round 2 F4: the feed's sequential reads run CONCURRENTLY with the opportunity producer (awaited after it), so they never
+  // sit ahead of the producer on the armed hot path. The scan never rejects here (its refusal becomes the cycle's reason).
+  const liqFeedHeadSlot = rpcHead?.slot ?? null;
+  const liqFeedPromise =
+    liquidationFeed && !cfg.useSample && breakerStatus.ok && !rpcError && liqFeedHeadSlot
+      ? Promise.resolve()
+          .then(() => liquidationFeed.scan({ headSlot: liqFeedHeadSlot }))
+          .catch((err) => ({ ok: false, reason: err?.code ?? "KLEND_FEED_ERROR", detail: errText(err, 160), obligations: [] }))
+      : null;
   const baseLstInputs = Array.isArray(lstOpportunities)
     ? lstOpportunities
     : cfg.useSample
@@ -1865,6 +1861,14 @@ export async function runScanOnce({
       }
     }
   }
+  const liqFeedCycle = liqFeedPromise ? await liqFeedPromise : null;
+  // Same rule as the producer (P1-2): reserves read after the head prove a newer head for the scanner's slot gate.
+  if (typeof liqFeedCycle?.observedSlot === "bigint" && liqFeedCycle.observedSlot > (effectiveJitoConfig.currentSlot ?? liqFeedHeadSlot)) {
+    effectiveJitoConfig.currentSlot = liqFeedCycle.observedSlot;
+  }
+  const liveObligations = Array.isArray(liqFeedCycle?.obligations) ? liqFeedCycle.obligations : [];
+  const baseIds = new Set(baseLendingInputs.map((o) => String(o?.obligationId ?? "")));
+  const lendingInputs = [...baseLendingInputs, ...liveObligations.filter((o) => !baseIds.has(String(o?.obligationId ?? "")))];
   const dynamicTip = opportunityProducer?.config?.dynamicTip === true;
   const lstInputs = mergeLstInputs(
     baseLstInputs,
@@ -1951,6 +1955,7 @@ export async function runScanOnce({
   const promotedTriangularIds = new Set();
   let liveCycle = null;
   let liveError = null;
+  let lendingShadowOnlyCount = 0;
   if (live && breakerStatus.ok && !rpcError) {
     try {
       // Upstream inputs may carry a resolved `execution` block (verified encoders); the scanners rebuild their results,
@@ -1973,10 +1978,18 @@ export async function runScanOnce({
           promotedTriangular.push({ ...tri, executable: true, executionStatus: "LIVE_TRIANGULAR_ENABLED" });
         }
       }
+      // Round 2 F4: a lending liquidation with no resolved `execution` block is refused by the executor
+      // (EXECUTION_UNRESOLVED: NO_VERIFIED_ENCODER), so it never takes one of the K live slots; it stays in lendingSummary
+      // and the shadow / keeper telemetry (counted below as shadowOnly).
       const liveCandidates = [
-        ...executableCandidates.map((c) => {
+        ...executableCandidates.flatMap((c) => {
           const src = inputById.get(String(c.obligationId ?? c.opportunityId ?? ""));
-          return src?.execution ? { ...c, execution: src.execution } : c;
+          if (src?.execution) return [{ ...c, execution: src.execution }];
+          if (c.kind === "SOL_LENDING_LIQUIDATION") {
+            lendingShadowOnlyCount += 1;
+            return [];
+          }
+          return [c];
         }),
         ...promotedTriangular,
       ];
@@ -2054,6 +2067,7 @@ export async function runScanOnce({
         bestNetProfitLamports: lendingSummary.best?.netProfitLamports?.toString() || "0",
         bestNetProfitSol: lendingSummary.best?.netProfitSol || "0",
         bestNetProfitUsd: lendingSummary.best?.netProfitUsd || "0",
+        ...(live ? { liveExcludedNoEncoderCount: lendingShadowOnlyCount } : {}),
         ...(liquidationFeed
           ? { kaminoLiveFeed: liqFeedCycle ? { ok: liqFeedCycle.ok === true, ...(liqFeedCycle.ok ? { stats: liqFeedCycle.stats } : { reason: liqFeedCycle.reason, detail: liqFeedCycle.detail }) } : { ok: false, reason: "NOT_RUN" } }
           : {}),

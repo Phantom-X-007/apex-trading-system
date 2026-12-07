@@ -103,7 +103,11 @@ export function decodeKlendLendingMarket(acc) {
     const o = 200 + i * 72;
     if (r.u8(o + 2) !== 0) groups.set(r.u8(o + 2), { maxLiquidationBonusBps: r.u16(o), liquidationThresholdPct: r.u8(o + 4), debtReserve: r.pk(o + 8) });
   }
-  return { emergencyMode: r.u8(122), closeFactorPct: r.u8(126), insolvencyLtvPct: r.u8(127), maxLiquidatableUsdAtOnce: r.u64(136), groups, priceTriggeredLiquidationDisabled: r.u8(3307) };
+  return {
+    emergencyMode: r.u8(122), closeFactorPct: r.u8(126), insolvencyLtvPct: r.u8(127),
+    // min_full_liquidation_value_threshold (whole USD): a borrow worth less must be repaid in FULL (liquidation_operations.rs).
+    minFullLiquidationUsd: r.u64(128), maxLiquidatableUsdAtOnce: r.u64(136), groups, priceTriggeredLiquidationDisabled: r.u8(3307),
+  };
 }
 
 /** Reserve price gate: the protocol's own cached oracle price, its status bits and its max age on the chain clock. */
@@ -118,6 +122,7 @@ export function checkReservePrice(res, clockUnixTs) {
 
 const mvSf = (amountSf, res) => (amountSf * res.marketPriceSf) / (10n ** res.mintDecimals * ONE);
 const micros = (sf) => (sf * 1_000_000n) >> 60n;
+const microsCeil = (sf) => (sf * 1_000_000n + ONE - 1n) >> 60n;
 const bpOf = (num, den) => (num * 10_000n) / den;
 
 /**
@@ -167,10 +172,22 @@ export function evaluateKlendObligation({ address, obligation: ob, reserves, mar
   const toBadDebt = bpOf(deposited - debt, deposited);
   if (bonus > toBadDebt) bonus = toBadDebt;
   if (bonus < 1n || bonus > 2_500n) refuse("LIQUIDATION_BONUS_OUT_OF_RANGE", String(bonus));
-  // max_liquidatable_borrowed_amount (LtvExceeded) and the seized-collateral cap of the chosen deposit.
-  const cf = bfDebt * 100n > deposited * BigInt(market.insolvencyLtvPct) ? 100n : BigInt(market.closeFactorPct);
-  let maxRepay = (debt * cf) / 100n;
-  for (const cap of [repay.value, market.maxLiquidatableUsdAtOnce << 60n, (withdraw.value * 10_000n) / (10_000n + bonus)]) if (cap < maxRepay) maxRepay = cap;
+  // calculate_liquidation: a borrow valued below min_full_liquidation_value_threshold must be repaid in FULL (a smaller repay
+  // reverts RepayTooSmallForFullLiquidation) and the close factor / at-once caps do not apply; if its bonus-inclusive value
+  // exceeds the chosen deposit, klend still settles the full debt for only that deposit (a loss), so that is refused here.
+  if (typeof market.minFullLiquidationUsd !== "bigint") refuse("MARKET_FIELD_MISSING", "minFullLiquidationUsd");
+  const fullLiquidation = repay.value < market.minFullLiquidationUsd << 60n;
+  let maxRepay;
+  if (fullLiquidation) {
+    if (withdraw.value * 10_000n < repay.value * (10_000n + bonus)) refuse("FULL_LIQUIDATION_COLLATERAL_SHORTFALL", `${micros(withdraw.value)} < ${microsCeil(repay.value)} x (1 + ${bonus} bp)`);
+    if (repay.value > market.maxLiquidatableUsdAtOnce << 60n) refuse("FULL_LIQUIDATION_ABOVE_MAX_AT_ONCE");
+    maxRepay = repay.value;
+  } else {
+    // max_liquidatable_borrowed_amount (LtvExceeded) and the seized-collateral cap of the chosen deposit.
+    const cf = bfDebt * 100n > deposited * BigInt(market.insolvencyLtvPct) ? 100n : BigInt(market.closeFactorPct);
+    maxRepay = (debt * cf) / 100n;
+    for (const cap of [repay.value, market.maxLiquidatableUsdAtOnce << 60n, (withdraw.value * 10_000n) / (10_000n + bonus)]) if (cap < maxRepay) maxRepay = cap;
+  }
   let thrBp = (unhealthy * 10_000n + deposited - 1n) / deposited;
   if (thrBp < 1n) thrBp = 1n;
   return {
@@ -178,7 +195,9 @@ export function evaluateKlendObligation({ address, obligation: ob, reserves, mar
     obligationId: address, protocol: "klend", programId: KLEND_PROGRAM_ID, flashProvider: "klend", swapVenue,
     collateralAsset: cr.mint, collateralMint: cr.mint, debtAsset: dr.mint, debtMint: dr.mint,
     collateralValueUsdMicros: micros(deposited), debtValueUsdMicros: micros(bfDebt), liqThresholdBp: thrBp > 10_000n ? 10_000n : thrBp,
-    closeFactorBp: 10_000n, liqBonusBp: bonus, protocolLiqFeeBp: BigInt(cr.protocolLiquidationFeePct) * 100n, maxRepayUsdMicros: micros(maxRepay),
+    closeFactorBp: 10_000n, liqBonusBp: bonus, protocolLiqFeeBp: BigInt(cr.protocolLiquidationFeePct) * 100n,
+    // A full liquidation rounds UP (klend clamps an over-repay to the borrowed amount; an under-repay reverts).
+    maxRepayUsdMicros: fullLiquidation ? microsCeil(maxRepay) : micros(maxRepay), fullLiquidation,
     kaminoReserve: { lendingMarket: KAMINO_MAIN_MARKET, flashLoanFeeSf: dr.flashLoanFeeSf, referralFeeBps: 0n },
     dataSlot: obligationSlot < reserveSlot ? obligationSlot : reserveSlot,
     source: { kind: "klend_live_rpc", obligationSlot, reserveSlot, clockUnixTs: BigInt(clockUnixTs) },
@@ -282,6 +301,18 @@ export function createKlendFeedRpcClient({ rpcUrls, fetchImpl = globalThis.fetch
   });
 }
 
+/** First index i with sorted[i] >= key (sorted.length when none). */
+function lowerBound(sorted, key) {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid] < key) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 const toAccount = (v) => (v && Array.isArray(v.data) && v.data[1] === "base64" ? { owner: String(v.owner ?? ""), data: Buffer.from(String(v.data[0]), "base64") } : null);
 const ctxSlot = (res) => (Number.isSafeInteger(res?.context?.slot) && res.context.slot > 0 ? BigInt(res.context.slot) : refuse("RPC_MALFORMED", "context.slot"));
 
@@ -291,6 +322,8 @@ export function createKlendLiquidationFeed({ rpc, maxObligations = 500, indexRef
   let index = [];
   let indexAtMs = -Infinity;
   let cursor = 0;
+  // F3: the next unread pubkey survives an index refresh, so a full pass resumes instead of restarting at the head.
+  let resumeKey = null;
   const multiple = async (keys, minContextSlot) => {
     const res = await call("getMultipleAccounts", [keys, { encoding: "base64", commitment: "confirmed", ...(minContextSlot ? { minContextSlot: Number(minContextSlot) } : {}) }]);
     if (!Array.isArray(res?.value) || res.value.length !== keys.length) refuse("RPC_MALFORMED", "getMultipleAccounts");
@@ -305,19 +338,21 @@ export function createKlendLiquidationFeed({ rpc, maxObligations = 500, indexRef
         filters: [{ dataSize: KLEND_LEN.obligation }, { memcmp: { offset: 0, bytes: base58Encode(KLEND_DISC.obligation) } }, { memcmp: { offset: 32, bytes: KAMINO_MAIN_MARKET } }, { memcmp: { offset: 2287, bytes: "2" } }] }]);
       if (!Array.isArray(res?.value) || res.value.length > maxIndex) refuse("RPC_MALFORMED", "getProgramAccounts index");
       ctxSlot(res);
-      index = res.value.map((v) => String(v?.pubkey ?? "")).filter((k) => /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(k));
+      // Sorted (a total order independent of the RPC's own ordering) and de-duplicated, so the round robin is stable.
+      index = [...new Set(res.value.map((v) => String(v?.pubkey ?? "")).filter((k) => /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(k)))].sort();
       indexAtMs = nowFn();
-      cursor = 0;
+      cursor = resumeKey === null ? 0 : lowerBound(index, resumeKey) % (index.length || 1);
     }
     const window = [];
     for (let i = 0; i < Math.min(maxObligations, index.length); i++) window.push(index[(cursor + i) % index.length]);
     cursor = index.length ? (cursor + window.length) % index.length : 0;
+    resumeKey = index.length ? index[cursor] : null;
     const decoded = [];
-    let minObligationSlot = null;
+    let maxObligationSlot = null;
     for (let i = 0; i < window.length; i += 100) {
       const keys = window.slice(i, i + 100);
       const got = await multiple(keys);
-      if (minObligationSlot === null || got.slot < minObligationSlot) minObligationSlot = got.slot;
+      if (maxObligationSlot === null || got.slot > maxObligationSlot) maxObligationSlot = got.slot;
       got.accounts.forEach((acc, j) => {
         try {
           decoded.push({ address: keys[j], slot: got.slot, obligation: decodeKlendObligation(acc ?? {}) });
@@ -331,11 +366,15 @@ export function createKlendLiquidationFeed({ rpc, maxObligations = 500, indexRef
     const obligations = [];
     let observedSlot = null;
     if (decoded.length) {
-      const got = await multiple([KAMINO_MAIN_MARKET, SYSVAR_CLOCK_ADDRESS, ...reserveKeys], minObligationSlot);
+      // F2: the reserves + Clock read must be at or after EVERY obligation batch (minContextSlot = the newest batch) and its
+      // own Clock sysvar no newer than the read and within the spread; an RPC that ignores minContextSlot is refused here.
+      const got = await multiple([KAMINO_MAIN_MARKET, SYSVAR_CLOCK_ADDRESS, ...reserveKeys], maxObligationSlot);
+      if (got.slot < maxObligationSlot) refuse("STALE_SLOT", "reserve read older than an obligation read");
       observedSlot = got.slot;
       const market = decodeKlendLendingMarket(got.accounts[0] ?? {});
       if (market.emergencyMode !== 0) refuse("MARKET_EMERGENCY_MODE");
       const clock = decodeClock(got.accounts[1]);
+      if (clock.slot > got.slot || got.slot - clock.slot > maxSlotSpread) refuse("STALE_SLOT", "clock sysvar vs reserve read");
       if (headSlot !== undefined && headSlot !== null && BigInt(headSlot) - got.slot > maxSlotSpread) refuse("STALE_SLOT", "reserve read behind head");
       const reserves = new Map();
       reserveKeys.forEach((k, i) => {
@@ -347,7 +386,7 @@ export function createKlendLiquidationFeed({ rpc, maxObligations = 500, indexRef
       });
       for (const d of decoded) {
         try {
-          if (got.slot - d.slot > maxSlotSpread) refuse("STALE_SLOT", "obligation vs reserve read");
+          if (got.slot < d.slot || got.slot - d.slot > maxSlotSpread) refuse("STALE_SLOT", "obligation vs reserve read");
           const row = evaluateKlendObligation({ address: d.address, obligation: d.obligation, reserves, market, clockUnixTs: clock.unixTimestamp, obligationSlot: d.slot, reserveSlot: got.slot, swapVenue });
           if (row.liquidatable) obligations.push(row);
         } catch (err) {
